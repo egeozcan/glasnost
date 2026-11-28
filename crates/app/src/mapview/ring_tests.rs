@@ -1072,7 +1072,11 @@ fn the_trace_names_a_rings_controlled_object() {
                 cell,
             },
         );
-        assert_eq!(state_hash(&c.live.world), before, "the trace changes nothing");
+        assert_eq!(
+            state_hash(&c.live.world),
+            before,
+            "the trace changes nothing"
+        );
         let all = text.join("\n");
         let rings: Vec<&String> = text
             .iter()

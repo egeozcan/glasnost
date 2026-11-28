@@ -719,7 +719,11 @@ mod tests {
                 diamond,
                 "{paint:?}: the compositor paints index 0 inside the diamond only for a diamond"
             );
-            assert_eq!(pixel(&f, 0, 0), pixel(&empty, 0, 0), "{paint:?}: the corner");
+            assert_eq!(
+                pixel(&f, 0, 0),
+                pixel(&empty, 0, 0),
+                "{paint:?}: the corner"
+            );
             assert_eq!(
                 s.items_at(30, 0, 0),
                 if diamond { vec![0] } else { vec![] },

@@ -190,7 +190,12 @@ impl<'a> Light<'a> {
 
 /// The light-alpha values of `view` (row by row) after `light`'s covers
 /// and then its glows ([`light_alpha`] with them given).
-pub fn alpha_of(light: Light<'_>, view: &View, sprites: &CoverSprites, q: &ShroudQuirks) -> Vec<u8> {
+pub fn alpha_of(
+    light: Light<'_>,
+    view: &View,
+    sprites: &CoverSprites,
+    q: &ShroudQuirks,
+) -> Vec<u8> {
     // spec: S-0110 claim 6 (the glows act on the values that the pieces of all cells produced in the same drawn frame)
     shroud::light_alpha(
         view.origin,
@@ -581,7 +586,10 @@ mod tests {
             for vx in 0..vw {
                 let i = (vy * vw + vx) as usize;
                 let (gx, gy) = (view.origin.0 + vx - glow.x, view.origin.1 + vy - glow.y);
-                let want = match image.get(gx as u32, gy as u32).filter(|_| gx >= 0 && gy >= 0) {
+                let want = match image
+                    .get(gx as u32, gy as u32)
+                    .filter(|_| gx >= 0 && gy >= 0)
+                {
                     Some(g) => {
                         lit_up += usize::from(g == 254 && plain[i] == 127);
                         black += usize::from(g == 254 && plain[i] == 0);
@@ -634,8 +642,12 @@ mod tests {
                 let kept = alpha_of(kept_light, &from, &s, &q);
                 let now = covers(&w, h, &to, &q);
                 let fresh = alpha_of(lit(&now, after), &to, &s, &q);
-                let moved = alpha_moved(kept, from.origin, kept_light, lit(&now, after), &to, &s, &q);
-                assert!(moved == fresh, "glows {before:?} to {after:?}, a move by {d:?}");
+                let moved =
+                    alpha_moved(kept, from.origin, kept_light, lit(&now, after), &to, &s, &q);
+                assert!(
+                    moved == fresh,
+                    "glows {before:?} to {after:?}, a move by {d:?}"
+                );
                 changed += usize::from(fresh != alpha_of(lit(&now, &[]), &to, &s, &q));
             }
         }

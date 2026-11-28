@@ -525,8 +525,17 @@ fn the_strike_line_hides_in_route_mode_entered_between_ticks() {
         let (shown, held, again) = (&f[0], &f[1], &f[2]);
         let r = shown_draw(shown);
         assert!(r.is_some(), "tick {}: the line", shown.tick);
-        assert_eq!(held.plain.0.color, held.plain.1.color, "tick {}: hidden", held.tick);
-        assert_eq!(shown_draw(again), r, "tick {}: the same line again", again.tick);
+        assert_eq!(
+            held.plain.0.color, held.plain.1.color,
+            "tick {}: hidden",
+            held.tick
+        );
+        assert_eq!(
+            shown_draw(again),
+            r,
+            "tick {}: the same line again",
+            again.tick
+        );
         assert!(
             again.plain.1.color == shown.plain.1.color && again.dark.1.color == shown.dark.1.color,
             "tick {}: the effects as they were",
