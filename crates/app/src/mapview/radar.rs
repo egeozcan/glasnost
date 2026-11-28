@@ -2,9 +2,11 @@
 //! placeholder sidebar): the point grid, the radar image and the terrain
 //! picture are worked out once per game, the arrivals are observed after
 //! every tick, and the pixels are composed for the controlled house when the
-//! sidebar draws. The point colours come from the cells' tile radar colours
-//! only (claim 9's tile case); terrain objects, bridges and overlays do not
-//! colour their points yet.
+//! sidebar draws. The point colours follow claim 9's precedence table for
+//! the game's first picture: terrain objects, resources and other overlays
+//! without a sprite, list position 239 and the tile colour. A bridge cell and
+//! an overlay with a sprite keep the tile colour until the frame radar
+//! colour's storage is specified (Q-3442).
 //!
 //! The cell each pixel shows (F3) is pure in the grid, the image and
 //! `quirks.radar_pixel_cell_shift`, so it is worked out once per game too:
@@ -29,7 +31,7 @@ use glasnost_sim::econ::minimap::{
 };
 use glasnost_sim::econ::{radar, shroud, victory};
 use glasnost_sim::rules::{Kind, SimRules};
-use glasnost_sim::world::{HouseId, Object, ObjectId, Pos, World};
+use glasnost_sim::world::{HouseId, Layer, Object, ObjectId, Pos, World};
 
 /// The radar map's size in pixels (S-0410 Constants).
 pub const SIZE: (i32, i32) = (140, 108); // spec: S-0410 Constants (radar map 140 × 108 pixels)
@@ -103,10 +105,27 @@ impl Radar {
     /// has no usable cell. `neutral` is the fixed neutral fallback colour
     /// of an ownerless radar object and of a disguise without a disguise
     /// house ([`super::load::Loaded::neutral_radar_colour`]).
+    ///
+    /// No overlay type has a loaded sprite here; [`Radar::new_with`] takes
+    /// the list positions of those that have one.
     pub fn new(
         w: &World,
         theater: Theater,
         tile_colours: &BTreeMap<CellXY, Rgb>,
+        colours: Vec<Rgb>,
+        neutral: Rgb,
+    ) -> Option<Self> {
+        Self::new_with(w, theater, tile_colours, &BTreeSet::new(), colours, neutral)
+    }
+
+    /// [`Radar::new`] where the overlay types at the list positions in
+    /// `overlay_sprites` have a loaded sprite
+    /// ([`super::load::Loaded::overlay_sprites`]).
+    pub fn new_with(
+        w: &World,
+        theater: Theater,
+        tile_colours: &BTreeMap<CellXY, Rgb>,
+        overlay_sprites: &BTreeSet<u8>,
         colours: Vec<Rgb>,
         neutral: Rgb,
     ) -> Option<Self> {
@@ -119,11 +138,11 @@ impl Radar {
             if !w.cells.usable(c) {
                 continue;
             }
-            // spec: S-0410 claim 9 (the tile case: the first tile radar colour of the tile cell)
-            let colour = minimap::point_colour(PointSource::Tile {
+            let tile = PointSource::Tile {
                 colour: tile_colours.get(&c).copied(),
                 snow,
-            });
+            };
+            let colour = minimap::point_colour(point_source(w, c, tile, overlay_sprites));
             for (u, v) in minimap::cell_points(grid.a, grid.b, grid.lw, c) {
                 if (0..grid.w).contains(&u) && (0..grid.n).contains(&v) {
                     points[(v * grid.w + u) as usize] = colour;
@@ -493,6 +512,61 @@ impl Readers {
             (Some(&a), Some(&b)) => &self.of[a as usize..b as usize],
             _ => &[],
         }
+    }
+}
+
+/// The source of the point colour of usable cell `c` (S-0410 claim 9): the
+/// first matching row of the claim's precedence table, `tile` (the tile
+/// row) when none matches. `overlay_sprites` holds the list positions of
+/// the overlay types with a loaded sprite.
+fn point_source(w: &World, c: CellXY, tile: PointSource, overlay_sprites: &BTreeSet<u8>) -> PointSource {
+    // spec: S-0410 claim 9 (row 1: a cell that holds a terrain object, the pale yellow)
+    let terrain_object = w
+        .cells
+        .list(c, Layer::Ground)
+        .iter()
+        .any(|&x| w.obj(x).is_some_and(|o| o.kind == Kind::Terrain));
+    if terrain_object {
+        return PointSource::TerrainObject;
+    }
+    if w.cells.is_bridge(c) {
+        // design: render (Q-3442): a high-bridge cell, which counts as a bridge here under either
+        // reading of claim 9's bridge row, needs its sprite's frame radar colour, whose storage is
+        // not specified; it keeps the tile colour until it is
+        return tile;
+    }
+    let Some(cell) = w.cells.cell(c) else {
+        return tile;
+    };
+    if cell.overlay == glasnost_map::NO_OVERLAY {
+        return tile;
+    }
+    let r = w.rules();
+    let resource = r
+        .overlays
+        .get(usize::from(cell.overlay))
+        .is_some_and(|o| o.tiberium);
+    // spec: S-0410 claim 9 and T1 (an overlay at list position 239 counts as absent, under quirks.overlay_list_position_rules)
+    let counts = minimap::overlay_rule(
+        u32::from(cell.overlay),
+        resource,
+        u32::from(cell.overlay_data),
+        r.quirks.overlay_list_position_rules,
+    );
+    if counts.is_none() {
+        return tile;
+    }
+    if overlay_sprites.contains(&cell.overlay) {
+        // design: render (Q-3442): an overlay with a sprite takes its sprite's frame radar colour,
+        // whose storage is not specified; it keeps the tile colour until it is
+        return tile;
+    }
+    if resource {
+        // spec: S-0410 claim 9 (a resource whose type has no sprite: the grey-yellow)
+        PointSource::ResourceWithoutSprite
+    } else {
+        // spec: S-0410 claim 9 (another overlay type without a loaded sprite gives (0, 0, 0))
+        PointSource::Overlay([0, 0, 0])
     }
 }
 

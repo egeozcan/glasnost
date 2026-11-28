@@ -122,6 +122,25 @@ impl Loaded {
         build::neutral_radar_colour(&self.import, super::radar::DISPLAY_BITS.0)
     }
 
+    /// The list positions of the overlay types with a loaded sprite: art
+    /// that names a sprite whose file loaded and reads as a shape file
+    /// (S-0410 claim 9's "an overlay type without a loaded sprite").
+    pub fn overlay_sprites(&self) -> std::collections::BTreeSet<u8> {
+        use glasnost_convert::kinds::Kind;
+        self.import
+            .arts
+            .iter()
+            .filter(|((k, _), _)| *k == Kind::Overlays)
+            .filter(|(_, a)| {
+                a.sprite
+                    .as_ref()
+                    .and_then(|s| self.assets.get(s))
+                    .is_some_and(|b| glasnost_fmt::shp::Shp::parse(b).is_ok())
+            })
+            .filter_map(|((_, i), _)| u8::try_from(*i).ok())
+            .collect()
+    }
+
     /// Runs one tick of the live game and redraws its objects into
     /// [`Built::scene`] (headless use; the viewer keeps its scene apart).
     pub fn tick(&mut self) {

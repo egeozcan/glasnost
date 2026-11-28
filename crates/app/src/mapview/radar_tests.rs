@@ -549,6 +549,26 @@ fn the_radar_terrain_colours_trees_resources_and_overlays() {
     });
     assert_ne!(want, picture(&tile), "the cases change the picture");
     assert_eq!(radar.terrain_colours(), want.as_slice());
+    // design: render (Q-3442): an overlay with a loaded sprite keeps the tile colour until the
+    // frame radar colour's storage is specified; the tree still takes its own colour
+    let sprites = [ORE, ROCK].into_iter().collect();
+    let with = Radar::new_with(
+        &w,
+        Theater::Temperate,
+        &tiles,
+        &sprites,
+        vec![[200, 40, 40]],
+        [250, 250, 250],
+    )
+    .expect("usable cells");
+    let want = picture(&|c| {
+        if c == tree {
+            PointSource::TerrainObject
+        } else {
+            tile(c)
+        }
+    });
+    assert_eq!(with.terrain_colours(), want.as_slice(), "with sprites");
 }
 
 // spec: S-0410 Import mapping (FlashFrameTime and RadarCombatFlashTime; absent: 7 and 21)

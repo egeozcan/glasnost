@@ -278,10 +278,11 @@ impl MapPane {
             .as_ref()
             .map_or((HouseId(0), 0), |l| (l.default_house(), l.setup.game_speed));
         let radar = loaded.live.as_ref().and_then(|l| {
-            Radar::new(
+            Radar::new_with(
                 &l.world,
                 map_theater(&loaded),
                 &loaded.tile_colours,
+                &loaded.overlay_sprites(),
                 loaded.house_radar_colours(&l.world),
                 loaded.neutral_radar_colour(),
             )

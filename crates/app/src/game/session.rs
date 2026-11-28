@@ -549,10 +549,11 @@ impl Session {
             // spec: S-0111 claim 17 (the digit and its border in the owner's house display RGB of S-0103 claim 15, at display precision)
             l.set_house_colours(house_colours.clone());
         }
-        let mut radar = Radar::new(
+        let mut radar = Radar::new_with(
             &game.world,
             loaded.map.theater,
             &loaded.tile_colours,
+            &loaded.overlay_sprites(),
             house_colours.clone(),
             loaded.neutral_radar_colour(),
         );
