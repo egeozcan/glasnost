@@ -1039,3 +1039,61 @@ fn the_gpu_draws_a_buildings_ring_as_the_cpu_does() {
     let gpu = read_texture(&device, &queue, &color, view.size.0, view.size.1);
     assert!(cpu == gpu, "the GPU and the CPU differ over {:?}", fr.rect);
 }
+
+/// #480: the animation trace names the object a control ring is attached to (the controlled
+/// object), not its controller and not `none`, for a controlled vehicle and a controlled building.
+/// Our own diagnostics: the trace changes nothing.
+/// spec: S-0601 claim 18 (the ring is an animation attached to the controlled object) and S-0109
+/// claim 22 (an attached animation follows its owner)
+#[test]
+fn the_trace_names_a_rings_controlled_object() {
+    let mut c = case(BOTH);
+    c.control(c.rv1);
+    c.live.world.mind.victims.insert(
+        c.hut,
+        Victim {
+            controller: c.rv2,
+            original_owner: None,
+            line_until: 0,
+        },
+    );
+    c.tick();
+    assert_eq!(c.rings().len(), 2, "both rings drawn");
+    for id in [c.rv1, c.hut] {
+        let cell = c.pos(id).cell();
+        let before = state_hash(&c.live.world);
+        let text = c.live.trace_report(
+            &c.scene,
+            &[],
+            super::live::TraceAt {
+                screen: (0, 0),
+                world: (0, 0),
+                top: 0,
+                cell,
+            },
+        );
+        assert_eq!(
+            state_hash(&c.live.world),
+            before,
+            "the trace changes nothing"
+        );
+        let all = text.join("\n");
+        let rings: Vec<&String> = text
+            .iter()
+            .filter(|l| l.trim_start().starts_with("animation #") && l.contains("RINGX"))
+            .collect();
+        assert!(!rings.is_empty(), "the ring's line: {all}");
+        assert!(
+            rings.iter().all(|l| !l.contains("owner none;")),
+            "a ring has an attachment: {all}"
+        );
+        assert!(
+            rings.iter().any(|l| {
+                l.contains(&format!("owner attached to object #{} ", id.0))
+                    && l.contains("(its control ring)")
+            }),
+            "object {}'s ring names it: {all}",
+            id.0
+        );
+    }
+}

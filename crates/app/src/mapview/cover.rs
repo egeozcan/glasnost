@@ -7,7 +7,7 @@ use glasnost_map::CellXY;
 use glasnost_render::projection::TERRAIN_LIFT;
 use glasnost_render::scene::View;
 use glasnost_render::shroud::{
-    self, CANVAS_HEIGHT, CANVAS_WIDTH, Cover, CoverSprite, Covered, ShroudQuirks, Sprites,
+    self, CANVAS_HEIGHT, CANVAS_WIDTH, Cover, CoverSprite, Covered, Glow, ShroudQuirks, Sprites,
 };
 use glasnost_sim::econ::shroud::explored;
 use glasnost_sim::world::{HouseId, World};
@@ -147,8 +147,8 @@ pub fn covers(world: &World, house: HouseId, view: &View, q: &ShroudQuirks) -> V
 }
 
 /// The light-alpha values of `view` (row by row) after the covers of the
-/// house's explored states (S-0110 claims 1 to 10). No light-glow images
-/// are drawn yet, so none act (claim 6).
+/// house's explored states (S-0110 claims 1 to 10), with no light-glow
+/// image (claim 6).
 pub fn light_alpha(
     world: &World,
     house: HouseId,
@@ -156,18 +156,55 @@ pub fn light_alpha(
     sprites: &CoverSprites,
     q: &ShroudQuirks,
 ) -> Vec<u8> {
-    alpha_of(&covers(world, house, view, q), view, sprites, q)
+    let covers = covers(world, house, view, q);
+    alpha_of(
+        Light {
+            covers: &covers,
+            glows: &[],
+        },
+        view,
+        sprites,
+        q,
+    )
 }
 
-/// The light-alpha values of `view` (row by row) after `covers` (the
-/// [`covers`] of the view; [`light_alpha`] with them given).
+/// What acts on the light-alpha values of a drawn frame (S-0110 claims 5
+/// and 6): the shroud covers of the view (the [`covers`] of it) and the
+/// light-glow images placed in world pixels, which act after every cover
+/// in the order given (the order among several glows is open, S-0110 Open
+/// questions; Q-3445).
+#[derive(Clone, Copy, Debug)]
+pub struct Light<'a> {
+    /// The covers, ordered as [`covers`] gives them.
+    pub covers: &'a [Cover],
+    /// The glows.
+    pub glows: &'a [Glow<'a>],
+}
+
+impl<'a> Light<'a> {
+    /// `covers` with no glow.
+    pub fn covers_only(covers: &'a [Cover]) -> Self {
+        Self { covers, glows: &[] }
+    }
+}
+
+/// The light-alpha values of `view` (row by row) after `light`'s covers
+/// and then its glows ([`light_alpha`] with them given).
 pub fn alpha_of(
-    covers: &[Cover],
+    light: Light<'_>,
     view: &View,
     sprites: &CoverSprites,
     q: &ShroudQuirks,
 ) -> Vec<u8> {
-    shroud::light_alpha(view.origin, view.size, covers, sprites_of(sprites), &[], q)
+    // spec: S-0110 claim 6 (the glows act on the values that the pieces of all cells produced in the same drawn frame)
+    shroud::light_alpha(
+        view.origin,
+        view.size,
+        light.covers,
+        sprites_of(sprites),
+        light.glows,
+        q,
+    )
 }
 
 /// The cover sprites as the light-alpha pass takes them.
@@ -181,23 +218,25 @@ fn sprites_of(sprites: &CoverSprites) -> Sprites<'_> {
 }
 
 /// [`alpha_of`] for `view`, given `kept`, the values of a view of the same
-/// size at world pixel `kept_origin` after `kept_covers` (both cover lists
+/// size at world pixel `kept_origin` after `kept_light` (both cover lists
 /// [`covers`] of their views, with the same sprites): the same values.
 ///
 /// design: render (#118) (a scrolled view moves the kept values and makes
 /// only the strips it uncovers): a pixel's value depends only on the covers
-/// whose canvas holds it, in their order (S-0110 claims 5, 7 and 10), and
+/// whose canvas holds it, in their order (S-0110 claims 5, 7 and 10), then
+/// on the glows whose rectangle holds it, in their order (claim 6), and
 /// every cover whose canvas meets the part both views show is in both lists,
-/// in the same order (State and ordering). So when those covers are the same
-/// in both lists, that part keeps its values; the strips the view uncovers
-/// are made from all of `covers`, each pixel clipped to its strip as the
-/// view clips it. Otherwise, or with no part shown by both, the view is
-/// made afresh.
+/// in the same order (State and ordering). So when those covers and those
+/// glows are the same in both, that part keeps its values; the strips the
+/// view uncovers are made from all of `light`, each pixel clipped to its
+/// strip as the view clips it. Otherwise (a glow over that part changed,
+/// came or went: #476), or with no part shown by both, the view is made
+/// afresh.
 pub fn alpha_moved(
     kept: Vec<u8>,
     kept_origin: (i32, i32),
-    kept_covers: &[Cover],
-    covers: &[Cover],
+    kept_light: Light<'_>,
+    light: Light<'_>,
     view: &View,
     sprites: &CoverSprites,
     q: &ShroudQuirks,
@@ -209,19 +248,35 @@ pub fn alpha_moved(
     let (x0, x1) = (ox.max(kx), (ox + w).min(kx + w));
     let (y0, y1) = (oy.max(ky), (oy + h).min(ky + h));
     if kept.len() != (w.max(0) * h.max(0)) as usize || x0 >= x1 || y0 >= y1 {
-        return alpha_of(covers, view, sprites, q);
+        return alpha_of(light, view, sprites, q);
     }
     // spec: S-0110 claim 7 (a cover acts only inside its 60 × 30 canvas)
     let meets = |c: &&Cover| {
         let (cl, ct) = shroud::canvas_origin(c.cell, c.level, q);
         cl < x1 && cl + CANVAS_WIDTH > x0 && ct < y1 && ct + CANVAS_HEIGHT > y0
     };
-    if !kept_covers
+    // spec: S-0110 claim 6 (a glow acts on every pixel of its image frame's rectangle, and only there)
+    let glow_meets = |g: &&Glow<'_>| {
+        let (gw, gh) = (g.image.width() as i32, g.image.height() as i32);
+        g.x < x1 && g.x + gw > x0 && g.y < y1 && g.y + gh > y0
+    };
+    fn placed<'a>(g: &Glow<'a>) -> (i32, i32, &'a glasnost_fmt::image::IndexedImage) {
+        (g.x, g.y, g.image)
+    }
+    let glows_kept = kept_light
+        .glows
         .iter()
-        .filter(meets)
-        .eq(covers.iter().filter(meets))
+        .filter(glow_meets)
+        .map(placed)
+        .eq(light.glows.iter().filter(glow_meets).map(placed));
+    if !glows_kept
+        || !kept_light
+            .covers
+            .iter()
+            .filter(meets)
+            .eq(light.covers.iter().filter(meets))
     {
-        return alpha_of(covers, view, sprites, q);
+        return alpha_of(light, view, sprites, q);
     }
     let mut a = kept;
     // Each shown row moves from its kept place to its new one; rows are
@@ -252,9 +307,9 @@ pub fn alpha_moved(
         let part = shroud::light_alpha(
             (sx, sy),
             (sw as u32, sh as u32),
-            covers,
+            light.covers,
             sprites_of(sprites),
-            &[],
+            light.glows,
             q,
         );
         for (r, values) in part.chunks_exact(sw as usize).enumerate() {
@@ -393,7 +448,7 @@ mod tests {
                 size,
                 reference: 0,
             };
-            let a = alpha_of(&[], &view, &sprite(), &q);
+            let a = alpha_of(lit(&[], &[]), &view, &sprite(), &q);
             assert_eq!(a.len(), (size.0 * size.1) as usize);
             assert!(
                 a.iter()
@@ -457,15 +512,147 @@ mod tests {
             ] {
                 let (from, to) = (view(start), view((start.0 + d.0, start.1 + d.1)));
                 let kept_covers = covers(&w, h, &from, &q);
-                let kept = alpha_of(&kept_covers, &from, &s, &q);
+                let kept = alpha_of(lit(&kept_covers, &[]), &from, &s, &q);
                 let now = covers(after, h, &to, &q);
-                let fresh = alpha_of(&now, &to, &s, &q);
-                let moved = alpha_moved(kept, from.origin, &kept_covers, &now, &to, &s, &q);
+                let fresh = alpha_of(lit(&now, &[]), &to, &s, &q);
+                let moved = alpha_moved(
+                    kept,
+                    from.origin,
+                    lit(&kept_covers, &[]),
+                    lit(&now, &[]),
+                    &to,
+                    &s,
+                    &q,
+                );
                 assert!(moved == fresh, "a move by {d:?}");
                 checked += usize::from(fresh.contains(&0) && fresh.contains(&127));
             }
         }
         assert!(checked > 20, "{checked} moves show both cover and light");
+    }
+
+    fn lit<'a>(covers: &'a [Cover], glows: &'a [Glow<'a>]) -> Light<'a> {
+        Light { covers, glows }
+    }
+
+    /// A glow image of `w` × `h` whose pixels run 0, 127, 254, 255, 64 in
+    /// turn.
+    fn glow_image(w: u32, h: u32) -> IndexedImage {
+        let values = [0, 127, 254, 255, 64];
+        IndexedImage::new(w, h, (0..w * h).map(|i| values[i as usize % 5]).collect()).unwrap()
+    }
+
+    /// The view of the moved test, around the explored area.
+    fn around(q: &ShroudQuirks) -> ((i32, i32), View) {
+        let mid = testkit::mid(40, 0, 0);
+        let (cx, cy) = canvas_origin((mid.x, mid.y), 0, q);
+        let start = (cx - 300, cy - 200);
+        (
+            (cx, cy),
+            View {
+                origin: start,
+                size: (601, 401),
+                reference: 0,
+            },
+        )
+    }
+
+    /// #476: a light-glow image acts on the values after every cover, on
+    /// every pixel of its rectangle in the view and no other, with no index
+    /// skipped: an explored pixel under a glow value of 254 is brightened,
+    /// a pixel under full shroud stays black.
+    /// spec: S-0110 claim 6 (a′ = min(255, ⌊a·g / 127⌋) on the values the pieces of all cells
+    /// produced; every pixel of the rectangle in the view takes part; a shroud value of 0 stays 0)
+    #[test]
+    fn a_glow_acts_after_every_cover() {
+        let w = game();
+        let h = HouseId(0);
+        let q = ShroudQuirks::default();
+        let s = sprite();
+        let ((cx, cy), view) = around(&q);
+        let c = covers(&w, h, &view, &q);
+        let image = glow_image(400, 160);
+        // Across the explored area and the shroud beyond it on both sides.
+        let glow = Glow {
+            image: &image,
+            x: cx - 170,
+            y: cy - 60,
+        };
+        let plain = alpha_of(lit(&c, &[]), &view, &s, &q);
+        let glowed = alpha_of(lit(&c, &[glow]), &view, &s, &q);
+        let (vw, vh) = (view.size.0 as i32, view.size.1 as i32);
+        let (mut lit_up, mut black) = (0, 0);
+        for vy in 0..vh {
+            for vx in 0..vw {
+                let i = (vy * vw + vx) as usize;
+                let (gx, gy) = (view.origin.0 + vx - glow.x, view.origin.1 + vy - glow.y);
+                let want = match image
+                    .get(gx as u32, gy as u32)
+                    .filter(|_| gx >= 0 && gy >= 0)
+                {
+                    Some(g) => {
+                        lit_up += usize::from(g == 254 && plain[i] == 127);
+                        black += usize::from(g == 254 && plain[i] == 0);
+                        shroud::glow_pixel(plain[i], g)
+                    }
+                    None => plain[i],
+                };
+                assert_eq!(glowed[i], want, "view pixel ({vx}, {vy})");
+            }
+        }
+        assert!(lit_up > 0 && black > 0, "{lit_up} lit, {black} black");
+        assert!(glowed.contains(&254) && glowed.contains(&0));
+    }
+
+    /// #476 with design: render (#118): moved values are the values made
+    /// afresh with glows too, also when a glow over the part both views
+    /// show moved, came, went or changed its image between the two frames
+    /// (no old glow value is kept).
+    /// spec: S-0110 claim 6 (the glows of the same drawn frame act)
+    #[test]
+    fn moved_alpha_with_glows_is_the_alpha_made_afresh() {
+        let w = game();
+        let h = HouseId(0);
+        let q = ShroudQuirks::default();
+        let s = sprite();
+        let ((cx, cy), from) = around(&q);
+        let (a, b) = (glow_image(200, 90), glow_image(201, 90));
+        let at = |image, dx: i32| Glow {
+            image,
+            x: cx - 100 + dx,
+            y: cy - 40,
+        };
+        let kept_covers = covers(&w, h, &from, &q);
+        let cases: [(Vec<Glow>, Vec<Glow>); 6] = [
+            (vec![at(&a, 0)], vec![at(&a, 0)]),
+            (vec![at(&a, 0)], vec![at(&a, 7)]),
+            (vec![at(&a, 0)], vec![]),
+            (vec![], vec![at(&a, 0)]),
+            (vec![at(&a, 0)], vec![at(&b, 0)]),
+            (vec![at(&a, 0), at(&b, 300)], vec![at(&b, 300), at(&a, 0)]),
+        ];
+        let mut changed = 0;
+        for (before, after) in &cases {
+            let kept_light = lit(&kept_covers, before);
+            for d in [(0, 1), (-1, 0), (37, -12), (-200, 90), (600, 0), (700, 700)] {
+                let to = View {
+                    origin: (from.origin.0 + d.0, from.origin.1 + d.1),
+                    ..from
+                };
+                let kept = alpha_of(kept_light, &from, &s, &q);
+                let now = covers(&w, h, &to, &q);
+                let fresh = alpha_of(lit(&now, after), &to, &s, &q);
+                let moved =
+                    alpha_moved(kept, from.origin, kept_light, lit(&now, after), &to, &s, &q);
+                assert!(
+                    moved == fresh,
+                    "glows {before:?} to {after:?}, a move by {d:?}"
+                );
+                changed += usize::from(fresh != alpha_of(lit(&now, &[]), &to, &s, &q));
+            }
+        }
+        // Five cases end with a glow, and four of the six moves keep it in the view.
+        assert!(changed >= 20, "{changed} views show a glow");
     }
 
     /// [`covers`] as before M8 C4 part 4: every cell of the grid asked.
