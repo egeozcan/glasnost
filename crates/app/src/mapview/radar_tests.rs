@@ -444,3 +444,62 @@ fn a_kept_radar_follows_a_point_test_outside_the_cell_range() {
         assert!(radars[0].rgba(&w, me) == before, "the first picture again");
     }
 }
+
+// spec: S-0410 Import mapping (FlashFrameTime and RadarCombatFlashTime; absent: 7 and 21)
+#[test]
+fn the_flash_times_come_from_the_rules_or_their_absent_values() {
+    use super::radar::FlashTimes;
+    use glasnost_rules::sim_econ::EconGeneral;
+    let absent = FlashTimes::of(&EconGeneral::default());
+    assert_eq!(absent, FlashTimes { frame: 7, combat: 21 });
+    assert_eq!(FlashTimes::default(), absent);
+    let set = EconGeneral {
+        flash_frame_time: Some(3),
+        radar_combat_flash_time: Some(40),
+        ..Default::default()
+    };
+    assert_eq!(FlashTimes::of(&set), FlashTimes { frame: 3, combat: 40 });
+    let one = EconGeneral {
+        radar_combat_flash_time: Some(9),
+        ..Default::default()
+    };
+    assert_eq!(FlashTimes::of(&one), FlashTimes { frame: 7, combat: 9 });
+}
+
+// spec: S-0410 claim 10, Q-3441 (design: render: a hit that took health sets the countdown to the combat flash time, every later tick takes one off, and a hit without loss starts none)
+#[test]
+fn a_flash_counts_down_from_a_hit_that_took_health() {
+    use super::radar::FlashTimes;
+    use glasnost_sim::combat::damage::HitResult;
+    use glasnost_sim::combat::effects::Effect;
+    let w = testkit::game_with(&rules(false), SIZE, 3);
+    let mut r = radar_of(&w);
+    r.set_flash_times(FlashTimes { frame: 2, combat: 3 });
+    let hit = |id: u32, health: (i32, i32)| Effect::Hit {
+        id: ObjectId(id),
+        of: glasnost_sim::econ::TypeRef {
+            kind: Kind::Vehicle,
+            index: 0,
+        },
+        owner: None,
+        pos: Default::default(),
+        result: HitResult::Unchanged,
+        attacker: None,
+        warhead: None,
+        health,
+    };
+    r.count_flashes(&[hit(1, (100, 90)), hit(2, (100, 100))]);
+    assert_eq!(r.flash_of(ObjectId(1)), 3);
+    assert_eq!(r.flash_of(ObjectId(2)), 0, "a hit that took nothing");
+    r.count_flashes(&[]);
+    assert_eq!(r.flash_of(ObjectId(1)), 2);
+    r.count_flashes(&[hit(1, (90, 80))]);
+    assert_eq!(r.flash_of(ObjectId(1)), 3, "a new hit starts it again");
+    for want in [2, 1, 0, 0] {
+        r.count_flashes(&[]);
+        assert_eq!(r.flash_of(ObjectId(1)), want);
+    }
+    r.count_flashes(&[hit(1, (80, 70))]);
+    r.end_flashes();
+    assert_eq!(r.flash_of(ObjectId(1)), 0, "ended");
+}

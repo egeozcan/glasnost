@@ -57,6 +57,9 @@ pub struct Loaded {
     /// The edge-scroll multiplier μ (S-0101 F9 and Import mapping:
     /// `[AudioVisual] ScrollMultiplier`, 1.0 when absent), presentation only.
     pub scroll_multiplier: glasnost_num::F64,
+    /// The radar's flash times (S-0410 claim 10 and Import mapping), at
+    /// their absent values when the ruleset did not resolve.
+    pub flash_times: super::radar::FlashTimes,
     /// The cells after loading, when the game was set up.
     pub cells: Option<glasnost_map::CellGrid>,
     /// The shroud and fog sprites of a skirmish game (S-0110 claim 3).
@@ -195,6 +198,8 @@ impl Loaded {
             rules: Some(rules),
             // spec: S-0101 Import mapping (ScrollMultiplier absent: 1.0)
             scroll_multiplier: glasnost_num::F64::from_i64(1, glasnost_num::Rounding::TowardZero),
+            // spec: S-0410 Import mapping (bare rules: FlashFrameTime and RadarCombatFlashTime absent)
+            flash_times: super::radar::FlashTimes::default(),
             cells,
             covers: CoverSprites::default(),
             theme: None,
@@ -378,6 +383,10 @@ pub async fn load_with(
             glasnost_num::F64::from_i64(1, glasnost_num::Rounding::TowardZero),
             |d| d.value(glasnost_num::Rounding::TowardZero),
         );
+    // spec: S-0410 Import mapping (FlashFrameTime and RadarCombatFlashTime, each at its absent value when missing)
+    let flash_times = resolved.as_ref().ok().map_or_else(Default::default, |r| {
+        super::radar::FlashTimes::of(&r.ruleset.sim.general.economy)
+    });
     let mut options = options.clone();
     if started.is_ok() && options.game == build::GameMode::Sandbox {
         // The sandbox game places every owner's objects (S-0009 claim 27 in
@@ -460,6 +469,7 @@ pub async fn load_with(
         live,
         rules,
         scroll_multiplier,
+        flash_times,
         cells,
         canvas,
         covers,

@@ -549,13 +549,17 @@ impl Session {
             // spec: S-0111 claim 17 (the digit and its border in the owner's house display RGB of S-0103 claim 15, at display precision)
             l.set_house_colours(house_colours.clone());
         }
-        let radar = Radar::new(
+        let mut radar = Radar::new(
             &game.world,
             loaded.map.theater,
             &loaded.tile_colours,
             house_colours.clone(),
             loaded.neutral_radar_colour(),
         );
+        if let Some(r) = radar.as_mut() {
+            // spec: S-0410 claim 10 and Import mapping (the rules' flash times)
+            r.set_flash_times(loaded.flash_times);
+        }
         let speed = game.world.game_speed;
         // design: watch mode (lead request 2026-11-02, an extra not in the original): the view starts over the first player house's objects
         let looked_at = local.or_else(|| {
@@ -782,6 +786,8 @@ impl Session {
         let house = self.play.local;
         if let Some(r) = self.radar.as_mut() {
             r.observe(&self.play.game.world, house);
+            // design: render (Q-3441): the radar saw none of the ticks that brought the game here, so no flash goes on
+            r.end_flashes();
         }
     }
 
@@ -849,6 +855,8 @@ impl Session {
         let house = self.play.local;
         if let Some(r) = self.radar.as_mut() {
             r.observe(&self.play.game.world, house);
+            // spec: S-0410 claim 10 (a hurt object's countdown), Q-3441 (design: render: which hits start it and how it counts)
+            r.count_flashes(&self.play.effects);
         }
         if clock.is_some() {
             self.laps = StepLaps {

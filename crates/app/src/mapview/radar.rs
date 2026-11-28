@@ -23,6 +23,7 @@ use std::sync::Arc;
 
 use glasnost_map::{CellXY, Footprint, Theater};
 use glasnost_rules::sim_econ::EconFields;
+use glasnost_sim::combat::effects::Effect;
 use glasnost_sim::econ::minimap::{
     self, Arrivals, Bits, Grid, Image, PointSource, RadarColour, Rgb, View,
 };
@@ -40,12 +41,49 @@ pub(crate) const DISPLAY_BITS: Bits = Bits([5, 6, 5]); // spec: S-0410 Terms (5 
 /// The colour of a house index the colour list lacks (our placeholder).
 const NO_HOUSE_COLOUR: Rgb = [160, 160, 160]; // nocite: placeholder colour of our viewer
 
+/// The two game-wide flash rules values of S-0410 claim 10, in ticks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FlashTimes {
+    /// The flash frame time *F*.
+    pub frame: i32,
+    /// The combat flash time a hurt object's countdown is set to.
+    pub combat: i32,
+}
+
+impl Default for FlashTimes {
+    /// The values of rules without either entry.
+    fn default() -> Self {
+        Self {
+            frame: 7,   // spec: S-0410 Import mapping (FlashFrameTime absent: 7)
+            combat: 21, // spec: S-0410 Import mapping (RadarCombatFlashTime absent: 21)
+        }
+    }
+}
+
+impl FlashTimes {
+    /// The flash times of a ruleset's game-wide values (S-0410 Import
+    /// mapping: `[General] FlashFrameTime` and `RadarCombatFlashTime`, each
+    /// at its absent value when the rules lack it).
+    pub fn of(general: &glasnost_rules::sim_econ::EconGeneral) -> Self {
+        let absent = Self::default();
+        Self {
+            frame: general.flash_frame_time.unwrap_or(absent.frame),
+            combat: general.radar_combat_flash_time.unwrap_or(absent.combat),
+        }
+    }
+}
+
 /// The radar state of one game.
 pub struct Radar {
     grid: Grid,
     img: Image,
     terrain: Vec<Rgb>,
     arrivals: Arrivals,
+    /// The flash rules values (S-0410 claim 10).
+    flash_times: FlashTimes,
+    /// Each flashing object's remaining countdown, at least 1 (S-0410
+    /// claim 10; when it starts and how it counts: Q-3441).
+    flashes: BTreeMap<ObjectId, i32>,
     /// Each house's colour, by house index (S-0410 claim 8).
     colours: Vec<Rgb>,
     /// The neutral fallback colour (S-0410 claim 8, S-0516 claim 38).
@@ -100,6 +138,8 @@ impl Radar {
             img,
             terrain,
             arrivals: Arrivals::default(),
+            flash_times: FlashTimes::default(),
+            flashes: BTreeMap::new(),
             colours,
             neutral,
             cells,
@@ -115,6 +155,52 @@ impl Radar {
             Some(h) => self.arrivals.observe(w, h, &self.grid, &self.img),
             None => self.arrivals = Arrivals::default(),
         }
+    }
+
+    /// Uses the rules' flash times (S-0410 claim 10 and Import mapping);
+    /// a new radar has their absent values.
+    pub fn set_flash_times(&mut self, times: FlashTimes) {
+        self.flash_times = times;
+    }
+
+    /// Counts the flashes on by one tick, the tick whose reported effects
+    /// are `effects` (S-0410 claim 10).
+    ///
+    /// design: render (Q-3441): every countdown first loses one, and one
+    /// that reaches 0 ends; then each reported hit that took health sets
+    /// its object's countdown to the combat flash time, whoever owns the
+    /// object (only the shown house's objects are drawn inverted). The
+    /// countdown the picture after a hit's tick reads is so the combat
+    /// flash time, and the last tick it shows is the one where it is 1.
+    pub fn count_flashes(&mut self, effects: &[Effect]) {
+        self.flashes.retain(|_, t| {
+            *t -= 1;
+            *t >= 1
+        });
+        let combat = self.flash_times.combat;
+        if combat < 1 {
+            // design: render (Q-3441): a combat flash time below 1 starts no flash
+            return;
+        }
+        for e in effects {
+            if let Effect::Hit { id, health, .. } = e
+                && health.1 < health.0
+            {
+                self.flashes.insert(*id, combat);
+            }
+        }
+    }
+
+    /// The remaining flash countdown of `id`, 0 when it does not flash.
+    #[cfg(test)]
+    pub(crate) fn flash_of(&self, id: ObjectId) -> i32 {
+        self.flashes.get(&id).copied().unwrap_or(0)
+    }
+
+    /// Ends every flash (a game the radar did not see tick, whose hits it
+    /// does not know).
+    pub fn end_flashes(&mut self) {
+        self.flashes.clear();
     }
 
     /// The radar map of `house` as RGBA pixels of [`SIZE`]: black outside
@@ -189,13 +275,15 @@ impl Radar {
                 .copied()
                 .unwrap_or(NO_HOUSE_COLOUR)
         };
-        let flash = |_| 0;
+        // spec: S-0410 claim 10 (an object's remaining flash countdown; 0 when it does not flash)
+        let flash = |id: ObjectId| self.flashes.get(&id).copied().unwrap_or(0);
         let view = View {
             house,
             house_colour: &colour,
             neutral: self.neutral,
             flash: &flash,
-            flash_frame_time: 1, // nocite: no object flashes in the viewer yet
+            // spec: S-0410 claim 10 and Import mapping (the flash frame time F)
+            flash_frame_time: self.flash_times.frame,
             bits: DISPLAY_BITS,
             // spec: S-0410 claim 6 (the radar shares S-0110's quirks.shroud_on_flat_grid)
             on_flat_grid: glasnost_render::shroud::ShroudQuirks::default().shroud_on_flat_grid,
