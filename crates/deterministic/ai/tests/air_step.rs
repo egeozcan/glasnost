@@ -14,9 +14,9 @@ use glasnost_ai::scripted::THINK_PERIOD;
 use glasnost_ai::scripts::Seat;
 use glasnost_map::CellXY;
 use glasnost_sim::orders::{self, Order};
-use glasnost_sim::world::{AiDifficulty, AiSeat};
 use glasnost_sim::rules::{Behaviour, Kind};
 use glasnost_sim::testkit;
+use glasnost_sim::world::{AiDifficulty, AiSeat};
 use glasnost_sim::world::{ObjectId, Target, World};
 
 /// Where FLAKT stands, from Beta's home: within 30 cells, on the usable
@@ -263,11 +263,7 @@ fn an_interrupted_encounter_is_not_consecutive_at_easy() {
             w.obj_mut(d).unwrap().target = None;
         }
     });
-    let fresh = |o: &Vec<Order>| {
-        o.iter()
-            .filter_map(move_cell)
-            .any(|c| !quiet.contains(&c))
-    };
+    let fresh = |o: &Vec<Order>| o.iter().filter_map(move_cell).any(|c| !quiet.contains(&c));
     let first = log.iter().position(|(_, o)| fresh(o));
     let Some(first) = first else {
         panic!("it is sent aside later: {log:?}");
