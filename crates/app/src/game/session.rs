@@ -1248,6 +1248,13 @@ impl Session {
         &self.filter
     }
 
+    /// The light-glow images of the live battlefield (S-0110 claim 6):
+    /// none yet. design: render (#476, Q-3445): no approved claim gives the
+    /// place, the image frame or the time of a building's light-glow image
+    /// (S-0007 claim 23 leaves them to S-0104 and S-0110), so none is placed;
+    /// the light-alpha pass takes them once they are given.
+    const LIGHT_GLOWS: &'static [glasnost_render::shroud::Glow<'static>] = &[];
+
     /// The light-alpha values of the view after the local player's shroud
     /// covers (S-0110); in a watch game after none.
     pub fn light_alpha(&self) -> Vec<u8> {
@@ -1275,7 +1282,10 @@ impl Session {
     /// stay the same.
     pub fn light_alpha_of(&self, covers: &[glasnost_render::shroud::Cover]) -> Vec<u8> {
         cover::alpha_of(
-            covers,
+            cover::Light {
+                covers,
+                glows: Self::LIGHT_GLOWS,
+            },
             &self.view(),
             &self.loaded.covers,
             &ShroudQuirks::default(),
@@ -1295,8 +1305,14 @@ impl Session {
         cover::alpha_moved(
             kept,
             kept_origin,
-            kept_covers,
-            covers,
+            cover::Light {
+                covers: kept_covers,
+                glows: Self::LIGHT_GLOWS,
+            },
+            cover::Light {
+                covers,
+                glows: Self::LIGHT_GLOWS,
+            },
             &self.view(),
             &self.loaded.covers,
             &ShroudQuirks::default(),

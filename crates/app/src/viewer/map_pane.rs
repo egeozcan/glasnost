@@ -413,17 +413,19 @@ impl MapPane {
             return Some((l.alpha.clone(), l.tag));
         }
         let sprites = &self.shown.as_ref()?.loaded.covers;
+        // design: render (#476, Q-3445): no light-glow image is placed yet (S-0110 claim 6; no approved claim gives a building glow's place, image frame or time)
+        let lit = cover::Light::covers_only;
         let alpha = match self.light.take() {
             Some(l) if l.generation == generation && l.size == view.size => cover::alpha_moved(
                 Rc::unwrap_or_clone(l.alpha),
                 l.origin,
-                &l.covers,
-                &covers,
+                lit(&l.covers),
+                lit(&covers),
                 &view,
                 sprites,
                 &q,
             ),
-            _ => cover::alpha_of(&covers, &view, sprites, &q),
+            _ => cover::alpha_of(lit(&covers), &view, sprites, &q),
         };
         self.light_tags += 1;
         let l = self.light.insert(PaneLight {
