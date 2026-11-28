@@ -14,7 +14,10 @@
 //!   house condition of claim 35 for the owner: none, or its own house's,
 //!   as a permanent disguiser's side default is, claim 32): it is sent to
 //!   attack the nearest seen infantry unit of the owner, or of a house the
-//!   owner allies, within [`COPY_REACH`] cells. It keeps that attack for up
+//!   owner allies, within [`COPY_REACH`] cells, judged by what the house
+//!   sees (a unit shown to it as a disguise counts as the disguise's type
+//!   and house, #471) and passed over when the cursor on it gives no
+//!   attack, for the next nearest. It keeps that attack for up
 //!   to [`COPY_TIME`] ticks; a unit whose hit gave no disguise that fools
 //!   the owner (it may have been disguised itself) is not tried again until
 //!   the spy fools the owner.
@@ -167,9 +170,32 @@ fn fooled_with(w: &World, house: HouseId, victim: HouseId, h: HouseId) -> bool {
     h != house && (h == victim || w.allied(Some(victim), Some(h)))
 }
 
-/// The nearest seen infantry unit of `victim` or a house it allies within
-/// [`COPY_REACH`] cells of spy `id`, not in `tried` and not refused by
-/// `ok`.
+/// Whether object `o` looks to `house` like an infantry unit of `victim`
+/// or of a house it allies (#471, #449): a unit the house is shown as its
+/// disguise (`crate::shown_as_disguise`, S-0516 claims 35 and 37) by its
+/// disguise's type and house, any other by its own kind and owner.
+fn looks_copyable(
+    w: &World,
+    house: HouseId,
+    victim: HouseId,
+    o: &glasnost_sim::world::Object,
+) -> bool {
+    if crate::shown_as_disguise(w, house, o.id) {
+        // design: own AI (#471): the house takes a disguised unit for what it shows (S-0516 claims 35 and 37), never for its true owner and kind
+        return o.cloak.disguise.is_some_and(|d| {
+            matches!(d.what, Some(cloak::DisguiseAs::Infantry(_)))
+                && d.house.is_some_and(|h| fooled_with(w, house, victim, h))
+        });
+    }
+    // spec: S-0516 claim 31 (an infantry firer copies only infantry)
+    o.kind == Kind::Infantry && o.owner.is_some_and(|h| fooled_with(w, house, victim, h))
+}
+
+/// The nearest seen unit within [`COPY_REACH`] cells of spy `id` that
+/// looks to the house like an infantry unit of `victim` or of a house it
+/// allies ([`looks_copyable`]), not in `tried` and not refused by `ok`
+/// (the caller's memory and cursor tests: a refused candidate gives way to
+/// the next nearest, #471).
 pub(crate) fn source(
     w: &World,
     house: HouseId,
@@ -179,20 +205,22 @@ pub(crate) fn source(
     ok: impl Fn(ObjectId) -> bool,
 ) -> Option<ObjectId> {
     let at = w.obj(id)?.pos.cell();
-    w.objects
+    let mut near: Vec<(i64, ObjectId)> = w
+        .objects
         .values()
         .filter(|o| {
-            // spec: S-0516 claim 31 (an infantry firer copies only infantry)
-            o.kind == Kind::Infantry
-                && o.on_map
+            o.on_map
                 && o.health > 0
-                && o.owner.is_some_and(|h| fooled_with(w, house, victim, h))
                 && dist2(o.pos.cell(), at) <= COPY_REACH * COPY_REACH
                 && !tried.contains(&o.id)
+                && crate::in_view(w, house, o.id)
+                && looks_copyable(w, house, victim, o)
         })
-        .map(|o| o.id)
-        .filter(|&x| crate::in_view(w, house, x) && ok(x))
-        .min_by_key(|&x| (w.obj(x).map_or(i64::MAX, |o| dist2(o.pos.cell(), at)), x))
+        .map(|o| (dist2(o.pos.cell(), at), o.id))
+        .collect();
+    near.sort_unstable();
+    // design: own AI (#471): the nearest eligible candidate the caller accepts, not only the nearest one
+    near.into_iter().map(|(_, x)| x).find(|&x| ok(x))
 }
 
 /// Whether spy `id` holds its attack on `src`.
