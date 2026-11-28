@@ -212,6 +212,74 @@ fn the_ratings_follow_the_games_in_order() {
     assert_eq!(ai_tournament::by_worth([1, 0]), GameResult::A);
 }
 
+// design: own AI (#474, #449): the house order (which entrant is house 0, and so on which think phase) is balanced on its own: for every pair, ground and seed, each entrant plays each house, each start and each country in two of the four games, and every two of the three meet in each of their four combinations once
+#[test]
+fn each_pair_plays_both_house_orders_independently_of_start_and_country() {
+    let mut o = options(1, &std::env::temp_dir());
+    o.entrants.push(AiSeat::DEFAULT);
+    o.seeds = vec![1, 2];
+    let jobs = ai_tournament::jobs(&o, 2);
+    assert_eq!(
+        jobs.len(),
+        2 * 2 * 3 * 4,
+        "four games per pair, ground and seed"
+    );
+    for ground in 0..2 {
+        for &seed in &o.seeds {
+            for p in 0..3 {
+                for q in p + 1..3 {
+                    // Entrant p's (house, start, country) in each game of the pair.
+                    let seen: Vec<[u8; 3]> = jobs
+                        .iter()
+                        .filter(|j| j.ground == ground && j.seed == seed)
+                        .filter(|j| (j.a, j.b) == (p, q) || (j.a, j.b) == (q, p))
+                        .map(|j| {
+                            let house0 = j.a == p;
+                            let flip = |x: bool| u8::from(if house0 { x } else { !x });
+                            [u8::from(!house0), flip(j.swap_start), flip(j.swap_side)]
+                        })
+                        .collect();
+                    assert_eq!(seen.len(), 4, "{p} v {q}: {seen:?}");
+                    for (x, y) in [(0, 1), (0, 2), (1, 2)] {
+                        let mut combos: Vec<(u8, u8)> = seen.iter().map(|s| (s[x], s[y])).collect();
+                        combos.sort_unstable();
+                        assert_eq!(
+                            combos,
+                            vec![(0, 0), (0, 1), (1, 0), (1, 1)],
+                            "{p} v {q} on ground {ground} seed {seed}: {seen:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+// design: own AI (#474): a game with the later-listed entrant in house 0 is credited to the entrants as they sat: its win raises that entrant, in the Elo and in the report's table
+#[test]
+fn a_game_is_credited_to_the_entrant_in_each_house() {
+    // Entrant 1 in house 0 beats entrant 0 in house 1.
+    let games = vec![played(1, 0, 1, GameResult::A)];
+    let r = ai_tournament::ratings(2, &games);
+    assert!(r[1] > r[0], "{r:?}");
+    let o = options(1, &std::env::temp_dir());
+    let results: Vec<Result<ai_tournament::Played, String>> = games.into_iter().map(Ok).collect();
+    let report = ai_tournament::report(&o, &ai_tournament::fixture_grounds(), &results);
+    let row = |name: &str| {
+        report
+            .lines()
+            .find(|l| l.starts_with(name))
+            .unwrap_or_else(|| panic!("no row for {name} in\n{report}"))
+            .split_whitespace()
+            .skip(2)
+            .take(4)
+            .collect::<Vec<_>>()
+    };
+    // games, won, drawn, lost
+    assert_eq!(row("default:hard"), vec!["1", "1", "0", "0"], "{report}");
+    assert_eq!(row("default:easy"), vec!["1", "0", "0", "1"], "{report}");
+}
+
 #[test]
 fn the_options_parse() {
     let words: Vec<String> = [

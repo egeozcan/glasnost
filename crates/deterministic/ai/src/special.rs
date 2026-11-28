@@ -1202,8 +1202,10 @@ impl Special {
                 }
             }
             let memory = &self.memory;
+            // design: own AI (#471): a candidate whose cursor gives no attack gives way to the next nearest, rather than sending the spy in undisguised
             if let Some(src) = disguise::source(w, house, id, victim, &job.tried, |x| {
                 memory.ok(w, id, Target::Object(x))
+                    && click_if(w, house, id, x, &[Action::Attack]).is_some()
             }) && let Some(orders) = click_if(w, house, id, src, &[Action::Attack])
             {
                 out.extend(orders);

@@ -782,3 +782,40 @@ fixture game 13 and install game 2 ends on the report's hash. Sim gate 17 of 17 
 |---|---|---|---|
 | #466 the tournament's replays cannot be played by the command it names | yes: on the base, `glasnost-headless replay` of a fixture tournament's `game-000.replay` stops with "saved under rules synthetic-skirmish, but the rules given are synthetic" (the testkit's sim-only replay); and the replay holds the AI seats, not orders | fixed (1cef2b5): `glasnost-headless ai-replay FILE` (`ai_tournament::replay`) takes the ground from the replay's map name (a fixture ground's name, or `install map N`: listing index N of `GLASNOST_GAME_DIR`'s install under the shell's `GLASNOST_PLAY_FIXES`; the rules hash is checked) and reruns the saved seats through `Game::run_replay`, printing the report's line form ending on the hash. The report and the module doc name it; the plain `replay` refuses a replay with AI houses and names it | `tests/ai_tournament.rs`: `the_named_replay_command_plays_a_tournament_replay_to_the_reported_hash` (through the binary, both fixture grounds, 8 games; failed on the base) |
 | #470 a reused output folder keeps old or failed games' replays | yes: on the base, 8 games then 4 into one folder leave `game-004` to `game-007.replay` | fixed (9687911): `run_on` removes the old report, then each managed replay (`game-` plus three or more digits plus `.replay`) that is not a successful game of this run, then writes the replays and the report; other files stay | `a_reused_output_folder_keeps_only_this_runs_replays` (8 then 4 games, with three user files kept), `a_failed_game_leaves_no_replay_at_an_earlier_successful_number` (the second ground's 4 games fail on a rerun); both failed on the base |
+
+## Batch 17
+
+The lead's review of batches 13 to 16: #471 to #474 and the B13 seam in the skirmish lane. Base
+165bc32 (save 228, AI game 210, wire 13). Each failing test went in before its fix. **Formats:** AI
+game 212 on main (213 on the branch, in its own commit 223f5d1; B14 took 211 first): Easy seats now step aside under a slow bomber, so an AI replay
+of such a game resolves differently, and the air step keeps one more field. Save and wire are
+unchanged. **Goldens:** the six AI duel goldens move from tick 1, because they hash the AI's state
+with the world and that state gained a field. Each keeps its length, and the skirmish golden does
+not move. Regenerated in their own commit (65964a7).
+
+**Lanes**, base then after:
+
+- The quick lane (seeds 7 to 14, maps 0, 2 and 8, sides 0,2 and 1,2, 48 games) matches line for
+  line apart from the timing lines.
+- In the Easy lane (both seats `default:easy`; seeds 7 and 8, the same maps and sides, 12 games),
+  4 games move and no winner changes. Each first differs at an air step's Move order (#472), traced
+  with `GLASNOST_AI_HASH=1` and `GLASNOST_AI_OBJS`:
+  - seed 7, sides 1,2, map 0: tick 28088, house 1's vehicle 12168;
+  - map 2: tick 20078, vehicle 4341;
+  - map 8: tick 24758, vehicle 6589;
+  - seed 8, sides 1,2, map 2: tick 13411, house 0's infantry 4433.
+- The M6c, M7a and M7b sweeps (seeds 1 to 16) match.
+- In the fixture tournament (24 games), Elo moves from hard 1611.9, normal 1522.1 and easy 1366.0
+  to 1604.9, 1531.3 and 1363.8. Order-free Elo moves from 1582.5, 1540.4 and 1377.0 to 1592.8,
+  1529.6 and 1377.6. This comes from the new house order (#474). `ai-replay` of games 0, 9 and 22
+  ends on the report's hash.
+- The AI suite with its ignored tests passes 429 on the base and 433 after. The sim gate passes 17
+  of 17 on both, the after run with the regenerated goldens.
+
+| issue | confirmed | change | test |
+|---|---|---|---|
+| #471 the disguise copy source is not checked as the house sees it, nor for a legal click | yes: with a pawn nearer the spy shown disguised as one of the spy's own house's kind, and a plain one farther, the spy went for the building (Capture) instead of copying the farther pawn | fixed (32ddc00): `disguise::source` takes the eligible units in view within reach, nearest first, judged by what the house is shown (`shown_as_disguise`: a unit shown disguised counts by its disguise), and returns the first that the memory allows and that a legal Attack click gives | `tests/spy_disguise.rs`: `a_spy_copies_the_nearest_clickable_infantry_as_the_house_sees_it` (failed on the base, aacb93b); the #454 and #467 tests stay green |
+| #472 the air step's "consecutive" ignores the seat's cadence | yes: an Easy seat's unit under a slow bomber never stepped aside (13 acting thinks, no step) | fixed (0bc6c30): `Watch` keeps the tick of the module's last think; an overhead observation counts as consecutive only if it was made at that think and within one Easy period, so an Easy seat's next acting think counts and an interrupted encounter starts again | `tests/air_step.rs`: `an_easy_seats_unit_under_a_slow_bomber_steps_aside`, `an_interrupted_encounter_is_not_consecutive_at_easy` (both failed on the base, e359e68) |
+| #473 the shroud gate compares too little | yes: a test-only script acting on a hidden observation it kept from an earlier think passed the old gate | fixed (880842b): the gate keeps the paired seats across ticks and runs until each level has planned at least twice, comparing across a later active think; the real scripts pass at every difficulty | `tests/scripts.rs`: `the_shroud_gate_catches_a_script_acting_on_a_kept_hidden_observation` (`should_panic`; did not panic on the base, 4bf1436) |
+| #474 the tournament's house order follows the entrant order | yes: the earlier-listed entrant was always house 0 | fixed (978e83b): a pair's first entrant sits in house (start XOR country), so each entrant has each house, start and country twice and any two of the three in all four combinations once; house order is aliased with the start-by-country interaction | `tests/ai_tournament.rs`: `each_pair_plays_both_house_orders_independently_of_start_and_country` (failed on the base, 5e6ade2), `a_game_is_credited_to_the_entrant_in_each_house` (passes on the base too) |
+| B13 seam: the lane's field spells skip siege seats | yes: with a default and a siege seat, the field-spell observer saw house 0 only | fixed (95b4a85): the observer reads `Game::base_brains` through `field_spell_brains` | `skirmish_lane.rs`: `tests::the_field_spells_sample_a_siege_house` (failed on the base, 9a95711) |

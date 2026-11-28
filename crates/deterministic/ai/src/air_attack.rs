@@ -35,8 +35,9 @@
 //!
 //! A unit that can hit its air attacker fights it (#443): retaliation
 //! gives it the attacker as its target (S-0215 claim 18). When the
-//! attacker is slow, still within [`OVERHEAD`] cells of the unit one think
-//! after it was, the unit steps [`STEP`] cells away from it, at most once
+//! attacker is slow, still within [`OVERHEAD`] cells of the unit at the
+//! seat's next acting think after it was (a think period later at normal
+//! and hard, `EASY_EVERY` of them at easy, #472), the unit steps [`STEP`] cells away from it, at most once
 //! in [`STEP_GAP`] ticks, so the attacker has to move to stay over it
 //! ([`Special::air_step`]). No attack order follows the step: retaliation
 //! brings the unit back to firing, as a fresh attack order would
@@ -161,6 +162,10 @@ pub struct Watch {
     /// (#443): the goal and the tick of the order.
     #[serde(default)]
     stepped: BTreeMap<ObjectId, (CellXY, i32)>,
+    /// The tick of the module's last think (#472): the seat's previous
+    /// acting think, whatever its cadence.
+    #[serde(default)]
+    last: Option<i32>,
 }
 
 impl Away {
@@ -209,14 +214,22 @@ impl Watch {
     }
 
     /// Forgets the units no longer kept back ([`Away::held`]), the attackers
-    /// over a unit seen before the last think, and the steps older than
-    /// [`STEP_GAP`].
+    /// over a unit seen at any think but the module's last one, and the
+    /// steps older than [`STEP_GAP`]; then notes this think as the last.
+    /// The last think is the seat's previous acting think: a think period
+    /// ago at normal and hard, `EASY_EVERY` of them at easy (#472), so
+    /// "over the unit at two thinks in a row" is judged on the seat's own
+    /// cadence. An observation older than the slowest cadence is not kept.
     fn prune(&mut self, w: &World) {
         self.away.retain(|&id, e| e.held(w, id));
         let t = w.tick;
+        let last = self.last;
+        // design: own AI (#472): only an observation of the previous acting think counts as consecutive, at most `EASY_EVERY` think periods old
+        let oldest = scripted::THINK_PERIOD * crate::brain::EASY_EVERY;
         self.over.retain(|&id, &mut (_, at)| {
-            w.obj(id).is_some() && t.saturating_sub(at) <= scripted::THINK_PERIOD
+            w.obj(id).is_some() && Some(at) == last && t.saturating_sub(at) <= oldest
         });
+        self.last = Some(t);
         self.stepped
             .retain(|&id, &mut (_, at)| w.obj(id).is_some() && t.saturating_sub(at) < STEP_GAP);
     }
