@@ -176,35 +176,52 @@ fn plans(level: AiDifficulty, t: i32) -> bool {
                 == 0)
 }
 
-/// The shroud gate (#449): from `base`, house 0's orders in the game's
-/// world and in that world with an enemy GUNR on the unexplored cell
-/// `hidden` are the same, tick by tick, while the game runs on.
+/// The planning ticks the shroud gate compares at least: the first, and a
+/// later one, at which a hidden observation kept from the first would show.
+const PLANNED: usize = 2; // nocite: test data of our own (#473)
+
+/// The shroud gate (#449, #473): two copies of `base`, one shown the
+/// game's world and one that world with an enemy GUNR on the unexplored
+/// cell `hidden`, each kept across the ticks (so what a copy stores at one
+/// think is still in it at the next), give the same orders tick by tick
+/// while the game runs on, until [`PLANNED`] ticks at which the seat
+/// really plans (`plans`) have been compared.
 fn same_orders<P: Player>(
     g: &mut Game,
     base: P,
     hidden: glasnost_map::CellXY,
-    _plans: impl Fn(i32) -> bool,
+    plans: impl Fn(i32) -> bool,
     label: &str,
 ) {
-    let mut thought = false;
-    for _ in 0..THINK_PERIOD {
+    let (mut a, mut b) = (base.clone(), base);
+    let mut planned = Vec::new();
+    // nocite: test data of our own (#473: room for PLANNED plans at easy's cadence, every EASY_EVERY think periods)
+    let limit = (PLANNED as i32 + 1) * glasnost_ai::brain::EASY_EVERY * THINK_PERIOD;
+    for _ in 0..limit {
         let mut other = g.world.clone();
         testkit::spawn(&mut other, Kind::Vehicle, "GUNR", 1, hidden, 0);
         assert!(!shroud::explored(&other, HouseId(0), hidden));
-        thought |= glasnost_ai::scripted::thinks_at(HouseId(0), g.world.tick);
-        let (mut a, mut b) = (base.clone(), base.clone());
         assert_eq!(
             format!("{:?}", a.orders(&g.world)),
             format!("{:?}", b.orders(&other)),
             "{label}: same orders at tick {}",
             g.world.tick
         );
+        if plans(g.world.tick) {
+            planned.push(g.world.tick);
+        }
         g.step();
+        if planned.len() >= PLANNED {
+            break;
+        }
     }
-    assert!(thought, "the period held a think tick");
+    assert!(
+        planned.len() >= PLANNED,
+        "{label}: compared planning ticks {planned:?}"
+    );
 }
 
-// design: own AI (#449): a script's inputs carry nothing a person in its seat could not see. For every registry entry at every difficulty, two worlds that differ only by an enemy unit on a cell the house has not explored give the same orders, over a whole think period, from the same state.
+// design: own AI (#449): a script's inputs carry nothing a person in its seat could not see. For every registry entry at every difficulty, two worlds that differ only by an enemy unit on a cell the house has not explored give the same orders from the same starting seat, each copy kept across the ticks, until two ticks at which the seat really plans have been compared (#473: at easy one think tick in three).
 #[test]
 fn every_script_decides_only_on_what_it_sees() {
     let map = fixture::map();

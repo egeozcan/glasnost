@@ -19,7 +19,11 @@ tuning of our own opponent or tooling (`design: own AI (#449)` or `nocite`).
 A script decides only on what it sees. `tests/scripts.rs`
 (`every_script_decides_only_on_what_it_sees`) checks it for every script and every difficulty:
 two worlds that differ only by an enemy unit on a cell the house has not explored give the same
-orders over a think period, and a think tick falls within it.
+orders tick by tick. Two copies of the starting seat, one for each world, are kept across the
+ticks, so what a copy stores at one think is still in it at the next, and the game runs on until
+two ticks at which the seat really plans have been compared (at easy one think tick in three,
+#473). A test-only script that keeps a hidden observation and acts on it one think later fails
+the gate (`the_shroud_gate_catches_a_script_acting_on_a_kept_hidden_observation`).
 
 ## The registry
 
