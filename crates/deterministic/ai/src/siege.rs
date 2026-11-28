@@ -214,9 +214,6 @@ pub fn plan_for(level: AiDifficulty) -> Plan {
 pub struct Siege {
     /// The base: the default script's brain on the siege's plan.
     brain: Brain,
-    /// The house's view, asked for its objects, the enemies it sees and the
-    /// enemy starts (it never thinks; derived answers only).
-    eyes: Script,
     /// The army.
     army: Army,
 }
@@ -276,18 +273,17 @@ impl Siege {
     pub fn start(w: &World, map: &Map, house: HouseId, level: AiDifficulty) -> Self {
         let plan = plan_for(level);
         let starts = crate::skirmish::start_cells(map);
-        let mut eyes = Script::new(house, plan.clone());
-        eyes.set_starts(w, &starts);
         Self {
             brain: Brain::with_starts(w, &starts, house, plan),
-            eyes,
             army: Army::default(),
         }
     }
 
-    /// The script the siege asks for the house's view and state.
+    // design: own AI (#469): the siege asks the base script, the one that thinks, for the house's view and the state its thinks keep (the remembered home, the sell-out latch, the spent field), not a second script that never thinks
+    /// The script the siege asks for the house's view and state: the base
+    /// brain's.
     fn eyes(&self) -> &Script {
-        &self.eyes
+        self.brain.script()
     }
 
     /// The strikes launched so far.
@@ -615,7 +611,7 @@ impl Siege {
         out: &mut Vec<Order>,
     ) {
         let t = tuning(level);
-        let eyes = &self.eyes;
+        let eyes = self.brain.script();
         let Some(home) = eyes.home(w) else { return };
         let army: Vec<ObjectId> = eyes
             .of_role(w, Role::Army)

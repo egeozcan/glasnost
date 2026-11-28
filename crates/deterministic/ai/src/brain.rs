@@ -2966,6 +2966,12 @@ pub struct BrokeProbe {
 }
 
 impl Brain {
+    /// The script the brain thinks with, read-only: its view and the state
+    /// its thinks keep (the home it remembers, the sell-out latch).
+    pub(crate) fn script(&self) -> &Script {
+        &self.script
+    }
+
     /// What a broke house waits behind now ([`BrokeProbe`], M8 step B10).
     pub fn broke_probe(&self, w: &World) -> BrokeProbe {
         let h = self.house();
