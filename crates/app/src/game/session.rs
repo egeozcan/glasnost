@@ -54,6 +54,8 @@ use crate::mapview::cover;
 use crate::mapview::live::{self, Live};
 use crate::mapview::load::{self, Loaded};
 use crate::mapview::radar::Radar;
+use glasnost_sim::econ::minimap::Arrivals;
+use glasnost_sim::tick::ticks_run;
 
 /// Image id of the battlefield in the client's draw lists.
 pub const MAP_IMAGE: u32 = 1;
@@ -80,6 +82,93 @@ fn next_stamp() -> u64 {
     NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
+/// The ticks of a rejoined game's history replayed in each tick of the
+/// game, so that the replay gains on it (design: render (#482)).
+const SHADOW_TICKS_PER_STEP: i32 = 4; // design: render (#482)
+
+/// The history of a game put in place of one of the same setup (a rejoin),
+/// replayed beside it from the replaced game on, with the radar's arrivals
+/// observed after each of its ticks (design: render (#482)): the radar
+/// observes only the world it is shown, and its arrivals (S-0410 claim 8)
+/// are not part of the game's state.
+struct Shadow {
+    /// The replaced game, carried on by the orders of the game's replay.
+    game: Game,
+    /// The radar's arrivals, observed after each of its ticks.
+    arrivals: Arrivals,
+    /// The house the radar shows.
+    house: HouseId,
+    /// The index in the game's replay of the next order to give it.
+    next: usize,
+}
+
+/// How a [`Shadow`] stands to the game after [`Shadow::follow`].
+enum Followed {
+    /// Still behind.
+    Behind,
+    /// At the game's tick with the game's state.
+    Met,
+    /// Not the game's history.
+    Astray,
+}
+
+impl Shadow {
+    /// The shadow of `game` from `old`, the game it replaced, with the
+    /// arrivals the radar observed in `old`: when `game`'s replay carries on
+    /// `old`'s (the same rules and setup, `old`'s orders first) and `game`
+    /// is not behind it.
+    fn new(old: Game, game: &Game, arrivals: Arrivals, house: HouseId) -> Option<Self> {
+        let (was, is) = (old.replay(), game.replay());
+        let carried_on = was.rules_hash == is.rules_hash
+            && was.setup == is.setup
+            && is.orders.starts_with(&was.orders);
+        let behind = ticks_run(&old.world) <= ticks_run(&game.world);
+        let next = was.orders.len();
+        (carried_on && behind).then_some(Self {
+            game: old,
+            arrivals,
+            house,
+            next,
+        })
+    }
+
+    /// Runs up to [`SHADOW_TICKS_PER_STEP`] ticks toward `game`, giving
+    /// each the orders `game`'s replay recorded for it, as
+    /// [`Game::run_replay`] does, and observing the arrivals after it.
+    fn follow(&mut self, game: &Game, r: &Radar) -> Followed {
+        let goal = ticks_run(&game.world);
+        let orders = &game.replay().orders;
+        for _ in 0..SHADOW_TICKS_PER_STEP {
+            let at = ticks_run(&self.game.world);
+            if at >= goal {
+                break;
+            }
+            let tick = self.game.world.tick;
+            while let Some((t, h, o)) = orders.get(self.next) {
+                if *t > tick {
+                    break;
+                }
+                if *t < tick || !self.game.issue(*h, o.clone()) {
+                    return Followed::Astray;
+                }
+                self.next += 1;
+            }
+            self.game.step();
+            // The game's effects are taken after every tick (`Play::step_by`).
+            self.game.world.effects.clear();
+            if ticks_run(&self.game.world) != at + 1 {
+                return Followed::Astray;
+            }
+            r.observe_into(&mut self.arrivals, &self.game.world, self.house);
+        }
+        match ticks_run(&self.game.world) {
+            t if t < goal => Followed::Behind,
+            t if t == goal && self.game.state_hash() == game.state_hash() => Followed::Met,
+            _ => Followed::Astray,
+        }
+    }
+}
+
 /// A game on a loaded map.
 pub struct Session {
     /// The map, its scene inputs and the live drawing state.
@@ -95,6 +184,13 @@ pub struct Session {
     pub play: Play,
     /// The radar map (S-0410).
     pub radar: Option<Radar>,
+    /// The ticks run when the radar has observed every tick of the game,
+    /// `None` once a game moved on without it ([`Session::catch_up`]) and
+    /// left arrivals the radar never saw (design: render (#482)).
+    radar_seen: Option<i32>,
+    /// The replay of a rejoined game's history beside it, for the radar's
+    /// arrivals (design: render (#482)).
+    shadow: Option<Shadow>,
     /// The map's content hash.
     pub map_id: String,
     /// The paced game-speed index (S-0201 claims 7, 8 and 17): in a
@@ -576,12 +672,16 @@ impl Session {
             .values()
             .find(|o| o.owner.is_some() && o.owner == looked_at && o.on_map)
             .map(|o| project_lifted(o.pos.x, o.pos.y, o.pos.z));
+        // design: render (#482): a radar made for a game that has run no tick has seen all of its history
+        let radar_seen = (glasnost_sim::tick::ticks_run(&game.world) == 0).then_some(0);
         let mut s = Self {
             loaded,
             scene,
             scene_stamp: next_stamp(),
             play: Play::new(game, local),
             radar,
+            radar_seen,
+            shadow: None,
             map_id,
             speed,
             menu_speed: speed,
@@ -767,8 +867,37 @@ impl Session {
     /// Puts `game` in place of the game (a rejoining peer's game as a live
     /// peer sent it, M9 N5) and brings the drawing and the radar up to it.
     pub fn replace_game(&mut self, game: Game) {
-        self.play.game = game;
+        let old = std::mem::replace(&mut self.play.game, game);
+        // The radar saw every tick of the game replaced.
+        let whole = self.radar_seen == Some(glasnost_sim::tick::ticks_run(&old.world));
+        let arrivals = self.radar.as_ref().map(|r| r.arrivals().clone());
         self.catch_up();
+        // design: render (#482): when the game put in place carries on the history of the one it replaces (a rejoin into a fresh game of the same setup), that history is replayed beside it, so that the radar's arrivals become the ones a peer that saw every tick keeps
+        self.shadow = match (arrivals, self.play.local) {
+            (Some(arrivals), Some(house)) if whole => {
+                Shadow::new(old, &self.play.game, arrivals, house)
+            }
+            _ => None,
+        };
+        self.follow_shadow();
+    }
+
+    /// Moves the replayed history on toward the game; once it meets the
+    /// game, the radar takes its arrivals (design: render (#482)).
+    fn follow_shadow(&mut self) {
+        let (Some(shadow), Some(r)) = (self.shadow.as_mut(), self.radar.as_mut()) else {
+            return;
+        };
+        match shadow.follow(&self.play.game, r) {
+            Followed::Behind => {}
+            Followed::Met => {
+                if let Some(s) = self.shadow.take() {
+                    r.adopt_arrivals(s.arrivals);
+                }
+                self.radar_seen = Some(ticks_run(&self.play.game.world));
+            }
+            Followed::Astray => self.shadow = None,
+        }
     }
 
     /// Brings the drawing and the radar up to a game that moved on without
@@ -790,6 +919,9 @@ impl Session {
             // design: render (Q-3441): the radar saw none of the ticks that brought the game here, so no flash goes on
             r.end_flashes();
         }
+        // design: render (#482): the radar's arrivals miss the ticks the game ran without it
+        self.radar_seen = None;
+        self.shadow = None;
     }
 
     /// Runs one tick and redraws the live objects.
@@ -859,6 +991,13 @@ impl Session {
             // spec: S-0410 claim 10 (a hurt object's countdown), Q-3441 (design: render: which hits start it and how it counts)
             r.count_flashes(&self.play.effects);
         }
+        let ticks = glasnost_sim::tick::ticks_run(&self.play.game.world);
+        // design: render (#482): the history stays whole when the radar saw this tick and every one before it (a finished game's step runs none)
+        self.radar_seen = self
+            .radar_seen
+            .filter(|&t| t + 1 == ticks || t == ticks)
+            .map(|_| ticks);
+        self.follow_shadow();
         if clock.is_some() {
             self.laps = StepLaps {
                 tick: tick_ms,

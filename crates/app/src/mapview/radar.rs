@@ -176,6 +176,24 @@ impl Radar {
         }
     }
 
+    /// The arrivals observed so far (S-0410 claim 8).
+    pub fn arrivals(&self) -> &Arrivals {
+        &self.arrivals
+    }
+
+    /// Observes into `arrivals`, kept apart from the radar's own, after a
+    /// tick of another copy of the game (design: render (#482): a rejoined
+    /// game's history replayed beside it).
+    pub fn observe_into(&self, arrivals: &mut Arrivals, w: &World, house: HouseId) {
+        arrivals.observe(w, house, &self.grid, &self.img);
+    }
+
+    /// Puts `arrivals` in place of the radar's own (design: render (#482):
+    /// those of a replayed history that met the game).
+    pub fn adopt_arrivals(&mut self, arrivals: Arrivals) {
+        self.arrivals = arrivals;
+    }
+
     /// Uses the rules' flash times (S-0410 claim 10 and Import mapping);
     /// a new radar has their absent values.
     pub fn set_flash_times(&mut self, times: FlashTimes) {
