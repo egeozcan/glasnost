@@ -696,3 +696,25 @@ gain is the combined score up at least 0.02, or 12 more victories, with no pair 
 | soldiers while a new refinery waits, while the army is weak | a watch of dev-0's early loss on map 0 (seed 7, country 0, against `siege:normal`): 11 soldiers worth 2 800 from tick 4 125; the infantry line held for a refinery by a new field (528 credits, 1 741 owed) from 5 250 to 6 750; normal strikes at 7 125 with tanks; base gone at 9 964 with 2 800 credits | `Tuning::soldiers_while_paying`: while a refinery by a new field is the only reason the brain pays for its economy first and the house's army is worth less than `Tuning::floor`, the brain's holds of infantry army items are dropped and held ones resumed; the vehicle line stays held. Dev-3, stopped after two pairs: `default:hard` 0.896, `siege:normal` 0.740 (map 0 8 to 12 losses); no clear gain, reverted | `hard_trains_soldiers_while_a_new_refinery_waits` (reverted) |
 
 Three rounds in a row with no clear gain: AS9 stopped with no code kept, and cert-0 (1914.9) stands.
+
+## Batch 15
+
+Issue #467 (a disguising spy keeps retrying a failed infiltration), from the lead's review of
+ce9ef6d; own design on top of #454 (batch 10), S-0510 and S-0516. Base ce9ef6d (save 228, AI game
+209, wire 13). The failing test went in first (fe4e85a), then the fix (992bf2c). AI game format 212
+in its own commit (99e1688): a saved game in which a disguiser's entry failed replays differently.
+Save and wire unchanged; no state added.
+
+**Goldens.** None moved and none was regenerated: the sim gate passes 17 of 17 with its ignored
+tests, as on the base.
+
+**Lanes**, base then after: the quick lane (seeds 7 to 14, maps 0, 2 and 8, sides 0,2 and 1,2, 48
+games) matches line for line apart from the timing lines, so no winner changed and there was nothing
+to trace. Disguising spies act in 9 of the 48 games (all with sides 0,2), but none reaches a failed
+entry. The M6c, M7a and M7b sweeps (seeds 1 to 16) match apart from the build lines (smallest
+minima 0, 1 and drain 3 on both). The AI suite with its ignored tests passes 422 on the base and
+424 after (the two new tests).
+
+| issue | confirmed | change | test |
+|---|---|---|---|
+| #467 a disguising spy keeps retrying a failed infiltration | yes: two seen enemy buildings, the first entry order not given to the world so the spy stands idle on its cell without firing; at the next think a plain spy goes for the other building (the memory's blocked pair), the disguiser clicked Capture on the failed building again, since the kept-job path of `Special::spies` skipped `Memory::ok` and `disguise_step` kept the job also with no legal click | `Special::disguise_step` returns whether the spy keeps its building: at the Enter step a spy not on its way in whose entry the memory refuses from its cell, or that no legal Capture click gives, drops its job; `Special::spies` then frees the building (unless another disguiser holds it) and the ordinary ranking chooses another. Copy and detour jobs are kept as before | `tests/spy_disguise.rs`: `a_disguiser_whose_entry_failed_goes_for_another_building` (failed on the base code first), `a_plain_spy_whose_entry_failed_goes_for_another_building`; the nine #454 tests stay green |
