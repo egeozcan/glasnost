@@ -379,6 +379,50 @@ fn a_disguised_spy_goes_round_a_seen_detector() {
     assert!(!covered(det, goal), "{goal:?}");
 }
 
+/// #467's scene: the spy of type `spy` sees two of house 1's SPYB, the
+/// nearer one first. The brain's first entry order is not given to the
+/// world, so the spy stays idle on its cell without firing or moving, as
+/// an entry it did not take leaves it. Returns the spy's orders over the
+/// next think period, with the two buildings, nearer first.
+fn after_a_failed_entry(spy: &str) -> (Vec<Order>, ObjectId, ObjectId, ObjectId) {
+    let g = ready();
+    let (mut w, s, b) = scene(&g, spy);
+    let home = home_of(&w);
+    let far = testkit::spawn(&mut w, Kind::Building, "SPYB", 1, at(home, 12, -14), 0);
+    reveal(&mut w, at(home, 13, -14));
+    run_to_think(&mut w, 2);
+    let mut br = Brain::new(&w, &fixture::map(), ALPHA);
+    let first = orders_to(&br.think(&w), s);
+    assert!(
+        first.iter().any(|o| enters(o, s, b)),
+        "the nearer building first: {first:?}"
+    );
+    let cell = w.obj(s).unwrap().pos.cell();
+    let mut out = Vec::new();
+    for _ in 0..THINK_PERIOD {
+        testkit::run(&mut w, 1);
+        out.extend(br.think(&w));
+    }
+    assert_eq!(w.obj(s).unwrap().pos.cell(), cell, "it stood still");
+    (orders_to(&out, s), s, b, far)
+}
+
+// design: own AI (#467, #454) and S-0510: a disguiser whose entry into a building failed (idle again on the same cell, not having fired) gives that building up and is sent into the other seen building, as a plain spy is; it does not click the failed entry again.
+#[test]
+fn a_disguiser_whose_entry_failed_goes_for_another_building() {
+    let (mine, s, b, far) = after_a_failed_entry("SPYD");
+    assert!(!mine.iter().any(|o| enters(o, s, b)), "{mine:?}");
+    assert!(mine.iter().any(|o| enters(o, s, far)), "{mine:?}");
+}
+
+// design: own AI (#467): a plain spy in the same scene already goes for the other building (the blocked-pair check of the memory); the disguiser above now does the same.
+#[test]
+fn a_plain_spy_whose_entry_failed_goes_for_another_building() {
+    let (mine, s, b, far) = after_a_failed_entry("SPYU");
+    assert!(!mine.iter().any(|o| enters(o, s, b)), "{mine:?}");
+    assert!(mine.iter().any(|o| enters(o, s, far)), "{mine:?}");
+}
+
 /// Every (script, difficulty) the registry offers.
 fn every_choice() -> Vec<AiSeat> {
     REGISTRY
