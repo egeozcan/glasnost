@@ -480,8 +480,7 @@ fn the_strike_line_shows_once_route_mode_ends_before_the_next_tick() {
         live.redraw(inputs, scene);
         vec![held, snap(live, scene)]
     });
-    for pair in frames.chunks_exact(2) {
-        let (held, released) = (&pair[0], &pair[1]);
+    for [held, released] in frames.as_chunks::<2>().0 {
         assert_eq!(held.tick, released.tick, "one tick, two drawn frames");
         assert_eq!(
             held.plain.0.color, held.plain.1.color,
@@ -521,8 +520,7 @@ fn the_strike_line_hides_in_route_mode_entered_between_ticks() {
         live.redraw(inputs, scene);
         vec![shown, held, snap(live, scene)]
     });
-    for f in frames.chunks_exact(3) {
-        let (shown, held, again) = (&f[0], &f[1], &f[2]);
+    for [shown, held, again] in frames.as_chunks::<3>().0 {
         let r = shown_draw(shown);
         assert!(r.is_some(), "tick {}: the line", shown.tick);
         assert_eq!(
