@@ -423,6 +423,31 @@ fn a_plain_spy_whose_entry_failed_goes_for_another_building() {
     assert!(mine.iter().any(|o| enters(o, s, far)), "{mine:?}");
 }
 
+// design: own AI (#471, #449, #454) and S-0516 claims 31, 35 and 37: of two seen PAWNs of the building's owner within copy reach, the nearer one shown to house 0 as a disguise of its own house (so its cursor gives no attack) is not the unit to copy, and it does not send the spy in undisguised: the spy is sent at the farther one, the nearest the house sees as the owner's infantry and can click to attack.
+#[test]
+fn a_spy_copies_the_nearest_clickable_infantry_as_the_house_sees_it() {
+    let g = ready();
+    let (mut w, s, b) = scene(&g, "SPYD");
+    let near = pawn(&mut w, 2, -12);
+    let far = pawn(&mut w, 2, -15);
+    let shown = at(home_of(&w), 2, -13);
+    reveal(&mut w, shown);
+    let p = w.rules().index_of(Kind::Infantry, "PAWN").unwrap();
+    let tick = w.tick;
+    w.obj_mut(near).unwrap().cloak.disguise = Some(Disguise {
+        what: Some(DisguiseAs::Infantry(p)),
+        house: Some(ALPHA),
+        since: tick,
+    });
+    run_to_think(&mut w, 2);
+    assert!(glasnost_ai::shown_as_disguise(&w, ALPHA, near));
+    assert!(!glasnost_ai::shown_as_disguise(&w, ALPHA, far));
+    let out = Brain::new(&w, &fixture::map(), ALPHA).think(&w);
+    let mine = orders_to(&out, s);
+    assert!(!out.iter().any(|o| enters(o, s, b)), "{out:?}");
+    assert_eq!(mine, vec![attack(s, far)], "{out:?}");
+}
+
 /// Every (script, difficulty) the registry offers.
 fn every_choice() -> Vec<AiSeat> {
     REGISTRY
