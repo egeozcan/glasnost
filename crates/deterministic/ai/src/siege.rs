@@ -611,12 +611,14 @@ impl Siege {
         out: &mut Vec<Order>,
     ) {
         let t = tuning(level);
-        let eyes = self.brain.script();
+        let brain = &self.brain;
+        let eyes = brain.script();
         let Some(home) = eyes.home(w) else { return };
+        // design: own AI (#468, #434, #445): a unit the base reserves (kept back from an air attacker, or a stalled jumpjet kept to its job) is no unit of the army while it is: it is not counted, not sent and not kept out
         let army: Vec<ObjectId> = eyes
             .of_role(w, Role::Army)
             .into_iter()
-            .filter(|&id| free(w, id))
+            .filter(|&id| free(w, id) && !brain.reserved(w, id))
             .collect();
         let alive: BTreeSet<ObjectId> = army.iter().copied().collect();
         self.army.out.retain(|id| alive.contains(id));
@@ -993,6 +995,8 @@ impl AiScript for Siege {
             self.command(w, level, &busy, &mut out);
         }
         self.eyes().end_think();
+        // design: own AI (#468, #434, #445): the siege's own orders pass the base's filters for units kept back from an air attacker or kept to a stalled jumpjet's job, as the base's orders do
+        out.retain(|o| self.brain.keeps_order(w, o));
         out
     }
 }

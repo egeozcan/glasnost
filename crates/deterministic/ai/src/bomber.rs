@@ -229,7 +229,7 @@ impl Watch {
     /// only that move; a unit kept home takes no attack and no
     /// attack-move (a person who pulled it back does not send it out
     /// again with the next wave).
-    fn keeps_order(&self, w: &World, o: &Order) -> bool {
+    pub(crate) fn keeps_order(&self, w: &World, o: &Order) -> bool {
         let Some(a) = o.actor() else { return true };
         let Some(j) = self.jobs.get(&a) else {
             return true;
@@ -250,6 +250,21 @@ impl Watch {
                 }
             ),
             _ => true,
+        }
+    }
+
+    /// Whether unit `id` is kept to its job: on its way round (the cases
+    /// [`Watch::keeps_order`] keeps it to that move), or kept home within
+    /// [`BENCH`] (no attack and no attack-move).
+    pub(crate) fn reserves(&self, w: &World, id: ObjectId) -> bool {
+        let Some(j) = self.jobs.get(&id) else {
+            return false;
+        };
+        let age = w.tick.saturating_sub(j.at);
+        match j.step {
+            Step::Round(c) => age <= scripted::THINK_PERIOD || on_way(w, id, c),
+            Step::Home(_) => age <= BENCH,
+            Step::Again => false,
         }
     }
 }
@@ -353,6 +368,69 @@ impl Special {
                     },
                 );
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fixture;
+    use glasnost_sim::load::new_game;
+    use glasnost_sim::rules::Kind;
+    use glasnost_sim::testkit;
+
+    /// The synthetic skirmish with a gun vehicle of house 0 and an enemy
+    /// one; returns the world and the two.
+    fn scene() -> (World, ObjectId, ObjectId) {
+        let mut w = new_game(
+            fixture::rules(),
+            &fixture::map(),
+            fixture::catalogue(),
+            &fixture::setup(5),
+        )
+        .expect("the synthetic skirmish loads");
+        // nocite: test data of our own (free cells by house 0's start)
+        let a = testkit::spawn(&mut w, Kind::Vehicle, "GUNR", 0, fixture::at(0, 6), 0);
+        let t = testkit::spawn(&mut w, Kind::Vehicle, "GUNR", 1, fixture::at(0, 9), 0);
+        (w, a, t)
+    }
+
+    fn attack_move(id: ObjectId, c: CellXY) -> Order {
+        Order::Behaviour {
+            actor: id,
+            behaviour: Behaviour::Move,
+            attack_move: true,
+            target: None,
+            dest: Some(Target::Cell(c)),
+        }
+    }
+
+    // design: own AI (#468, #445): a unit is reserved exactly while the brain's filter keeps it from an attack-move: sent round within a think period (the unit stands, not on its way), kept home within the bench; not once those pass, nor when sent at its target again
+    #[test]
+    fn a_job_reserves_its_unit_while_the_filter_keeps_it_from_attacks() {
+        let (w, a, t) = scene();
+        let c = w.obj(a).unwrap().pos.cell();
+        let goal = CellXY::new(c.x + 5, c.y);
+        let now = w.tick;
+        let cases = [
+            (Step::Home(c), now, true),
+            (Step::Home(c), now - BENCH, true),
+            (Step::Home(c), now - BENCH - 1, false),
+            (Step::Round(goal), now, true),
+            (Step::Round(goal), now - scripted::THINK_PERIOD - 1, false),
+            (Step::Again, now, false),
+        ];
+        for (step, at, kept) in cases {
+            let mut watch = Watch::default();
+            watch.jobs.insert(a, Job { target: t, step, at });
+            assert_eq!(watch.reserves(&w, a), kept, "{step:?} at {at}");
+            assert_eq!(
+                watch.keeps_order(&w, &attack_move(a, goal)),
+                !kept,
+                "{step:?} at {at}"
+            );
+            assert!(!watch.reserves(&w, t), "a unit without a job");
         }
     }
 }

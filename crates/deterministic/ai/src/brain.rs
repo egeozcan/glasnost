@@ -2972,6 +2972,19 @@ impl Brain {
         &self.script
     }
 
+    /// Whether unit `id` is reserved by the brain's watches: kept back from
+    /// an air attacker (#434, `air_attack`) or kept to a stalled jumpjet's
+    /// job (#445, `bomber`).
+    pub(crate) fn reserved(&self, w: &World, id: ObjectId) -> bool {
+        self.special.air.holds(w, id) || self.special.bomber.reserves(w, id)
+    }
+
+    /// Whether the brain's watches keep order `o` (the filters of its think
+    /// for #434 and #445): read-only, for orders given after its think.
+    pub(crate) fn keeps_order(&self, w: &World, o: &Order) -> bool {
+        self.special.air.keeps_order(w, o) && self.special.bomber.keeps_order(w, o)
+    }
+
     /// What a broke house waits behind now ([`BrokeProbe`], M8 step B10).
     pub fn broke_probe(&self, w: &World) -> BrokeProbe {
         let h = self.house();
