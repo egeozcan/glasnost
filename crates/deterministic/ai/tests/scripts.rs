@@ -4,10 +4,11 @@
 //! a load, the hash and a replay; a setup without choices plays as before.
 
 use glasnost_ai::scripted::THINK_PERIOD;
-use glasnost_ai::scripts::{REGISTRY, Seat};
+use glasnost_ai::scripts::{AiScript, REGISTRY, Schedule, Seat, View};
 use glasnost_ai::{fixture, game::Game};
 use glasnost_sim::econ::{TypeRef, production, shroud};
 use glasnost_sim::load::new_game;
+use glasnost_sim::orders::Order;
 use glasnost_sim::rules::Kind;
 use glasnost_sim::testkit;
 use glasnost_sim::world::{AiDifficulty, AiSeat, GameSetup, HouseId, World};
@@ -77,39 +78,164 @@ fn armed(seat: AiSeat) -> Game {
     g
 }
 
+/// What the shroud gate plays house 0 with: a registry seat, or a test
+/// script of our own.
+trait Player: Clone {
+    /// House 0's orders for the tick about to run in `w`.
+    fn orders(&mut self, w: &World) -> Vec<Order>;
+}
+
+impl Player for Seat {
+    fn orders(&mut self, w: &World) -> Vec<Order> {
+        self.think(w, None, &mut ())
+    }
+}
+
+/// A script of our own that breaks #449's rule (test data of our own): at
+/// each of house 0's think ticks it gives one order per enemy object it
+/// counted on cells the house has not explored at its previous think, then
+/// counts them again. It keeps a hidden observation and acts on it one
+/// think later.
+#[derive(Clone, Debug)]
+struct Peeker {
+    noted: usize,
+}
+
+impl AiScript for Peeker {
+    fn house(&self) -> HouseId {
+        HouseId(0)
+    }
+
+    fn think<P: glasnost_sim::probe::Probe>(
+        &mut self,
+        view: &View<'_>,
+        schedule: Schedule,
+        _level: AiDifficulty,
+        _own: Option<std::sync::Arc<[glasnost_sim::world::ObjectId]>>,
+        _p: &mut P,
+    ) -> Vec<Order> {
+        if !schedule.thinks {
+            return Vec::new();
+        }
+        let w = view.world();
+        let mine = w
+            .objects
+            .values()
+            .find(|o| o.owner == Some(HouseId(0)) && o.on_map)
+            .map(|o| o.id);
+        let out = mine
+            .map(|actor| vec![Order::Deploy { actor }; self.noted])
+            .unwrap_or_default();
+        self.noted = w
+            .objects
+            .values()
+            .filter(|o| {
+                o.on_map
+                    && o.owner.is_some_and(|h| h != HouseId(0))
+                    && !shroud::explored(w, HouseId(0), o.pos.cell())
+            })
+            .count();
+        out
+    }
+}
+
+impl Player for Peeker {
+    fn orders(&mut self, w: &World) -> Vec<Order> {
+        let h = HouseId(0);
+        AiScript::think(
+            self,
+            &View::new(w, h),
+            Schedule::of(h, w.tick),
+            AiDifficulty::Normal,
+            None,
+            &mut (),
+        )
+    }
+}
+
+/// A usable cell house 0 has not explored, with nothing on it.
+fn hidden_cell(w: &World) -> glasnost_map::CellXY {
+    (0..=2 * fixture::SIZE)
+        .flat_map(|y| (0..=2 * fixture::SIZE).map(move |x| glasnost_map::CellXY::new(x, y)))
+        .find(|&c| {
+            w.cells.usable(c)
+                && !shroud::explored(w, HouseId(0), c)
+                && w.objects.values().all(|o| o.pos.cell() != c)
+        })
+        .expect("a cell house 0 has not explored")
+}
+
+/// Whether a house 0 seat at `level` plans in tick `t`: one of its think
+/// ticks and, at easy, one of every `EASY_EVERY` of them (the default's
+/// brain and the siege's army, #449).
+fn plans(level: AiDifficulty, t: i32) -> bool {
+    glasnost_ai::scripted::thinks_at(HouseId(0), t)
+        && (level != AiDifficulty::Easy
+            || t.div_euclid(THINK_PERIOD)
+                .rem_euclid(glasnost_ai::brain::EASY_EVERY)
+                == 0)
+}
+
+/// The shroud gate (#449): from `base`, house 0's orders in the game's
+/// world and in that world with an enemy GUNR on the unexplored cell
+/// `hidden` are the same, tick by tick, while the game runs on.
+fn same_orders<P: Player>(
+    g: &mut Game,
+    base: P,
+    hidden: glasnost_map::CellXY,
+    _plans: impl Fn(i32) -> bool,
+    label: &str,
+) {
+    let mut thought = false;
+    for _ in 0..THINK_PERIOD {
+        let mut other = g.world.clone();
+        testkit::spawn(&mut other, Kind::Vehicle, "GUNR", 1, hidden, 0);
+        assert!(!shroud::explored(&other, HouseId(0), hidden));
+        thought |= glasnost_ai::scripted::thinks_at(HouseId(0), g.world.tick);
+        let (mut a, mut b) = (base.clone(), base.clone());
+        assert_eq!(
+            format!("{:?}", a.orders(&g.world)),
+            format!("{:?}", b.orders(&other)),
+            "{label}: same orders at tick {}",
+            g.world.tick
+        );
+        g.step();
+    }
+    assert!(thought, "the period held a think tick");
+}
+
 // design: own AI (#449): a script's inputs carry nothing a person in its seat could not see. For every registry entry at every difficulty, two worlds that differ only by an enemy unit on a cell the house has not explored give the same orders, over a whole think period, from the same state.
 #[test]
 fn every_script_decides_only_on_what_it_sees() {
     let map = fixture::map();
     for seat in every_choice() {
         let mut g = armed(seat);
-        let hidden = (0..=2 * fixture::SIZE)
-            .flat_map(|y| (0..=2 * fixture::SIZE).map(move |x| glasnost_map::CellXY::new(x, y)))
-            .find(|&c| {
-                g.world.cells.usable(c)
-                    && !shroud::explored(&g.world, HouseId(0), c)
-                    && g.world.objects.values().all(|o| o.pos.cell() != c)
-            })
-            .expect("a cell house 0 has not explored");
+        let hidden = hidden_cell(&g.world);
         let base = Seat::start(seat, &g.world, &map, HouseId(0));
         assert_eq!(base.choice(), seat);
-        let mut thought = false;
-        for _ in 0..THINK_PERIOD {
-            let mut other = g.world.clone();
-            testkit::spawn(&mut other, Kind::Vehicle, "GUNR", 1, hidden, 0);
-            assert!(!shroud::explored(&other, HouseId(0), hidden));
-            thought |= glasnost_ai::scripted::thinks_at(HouseId(0), g.world.tick);
-            let (mut a, mut b) = (base.clone(), base.clone());
-            assert_eq!(
-                format!("{:?}", a.think(&g.world, None, &mut ())),
-                format!("{:?}", b.think(&other, None, &mut ())),
-                "{seat:?}: same orders at tick {}",
-                g.world.tick
-            );
-            g.step();
-        }
-        assert!(thought, "the period held a think tick");
+        same_orders(
+            &mut g,
+            base,
+            hidden,
+            |t| plans(seat.difficulty, t),
+            &format!("{seat:?}"),
+        );
     }
+}
+
+// design: own AI (#473, #449): the shroud gate catches a script that keeps a hidden observation and acts on it one think later.
+#[test]
+#[should_panic(expected = "same orders")]
+fn the_shroud_gate_catches_a_script_acting_on_a_kept_hidden_observation() {
+    let mut g = armed(AiSeat::DEFAULT);
+    let hidden = hidden_cell(&g.world);
+    same_orders(
+        &mut g,
+        Peeker { noted: 0 },
+        hidden,
+        |t| plans(AiDifficulty::Normal, t),
+        "peeker",
+    );
 }
 
 // spec: S-0412 claim 5, S-0301 claim 3, S-0302 Terms and claim 3 and the glossary's *difficulty skill block* (every player house, a person's or an AI house, uses the normal row unless its handicap picks another; AI difficulty never sets it): an AI house at every difficulty has the person's house's setup row, difficulty index, combat factors and prices
