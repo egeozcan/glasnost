@@ -1074,7 +1074,7 @@ fn play_ai(
         if eco_probe > 0 {
             cycles.observe(w);
             if w.tick % glasnost_ai::scripted::THINK_PERIOD == 0 {
-                field_spells.observe(w.tick, &game.brains(), w);
+                field_spells.observe(w.tick, &field_spell_brains(&game), w);
             }
             if w.tick % BROKE_SAMPLE == 0 {
                 broke_spells.observe(w, &game.broke_probes());
@@ -2431,6 +2431,11 @@ struct FieldSpells {
 
 /// A spell longer than this many ticks is listed (M8 step B9's count).
 const LONG_SPELL: i32 = 3000;
+
+/// The brains [`FieldSpells`] samples: one per AI house.
+fn field_spell_brains(game: &AiGame) -> Vec<&glasnost_ai::brain::Brain> {
+    game.brains()
+}
 
 impl FieldSpells {
     fn observe(&mut self, tick: i32, brains: &[&glasnost_ai::brain::Brain], w: &World) {
@@ -4166,4 +4171,38 @@ fn sw_probe_line(w: &World) -> String {
         }
     }
     s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use glasnost_ai::fixture;
+    use glasnost_sim::world::{AiDifficulty, AiSeat};
+
+    /// The B13 seam: the field-refinery spells sample a siege house's base
+    /// brain too, as the other per-house diagnostics do (#465).
+    #[test]
+    fn the_field_spells_sample_a_siege_house() {
+        let mut setup = fixture::setup(5);
+        setup.ai = vec![
+            AiSeat::DEFAULT,
+            AiSeat {
+                script: glasnost_ai::siege::ID,
+                difficulty: AiDifficulty::Hard,
+            },
+        ];
+        let game = AiGame::new(
+            fixture::rules(),
+            &fixture::map(),
+            "synthetic-skirmish",
+            fixture::catalogue(),
+            setup,
+        )
+        .expect("the synthetic skirmish loads");
+        let houses: Vec<u8> = field_spell_brains(&game)
+            .iter()
+            .map(|b| b.house().0)
+            .collect();
+        assert_eq!(houses, vec![0, 1], "one brain per AI house");
+    }
 }
