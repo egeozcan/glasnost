@@ -492,7 +492,9 @@ impl Scene {
 
     /// Every item (index into [`Scene::items`], draw order) whose image has a
     /// non-transparent pixel at world pixel `(x, y)`, shadows included: the
-    /// debug trace of what covers a screen point.
+    /// debug trace of what covers a screen point. Transparency is the
+    /// compositor's (#479): index 0 is transparent except inside a tile
+    /// diamond's shape.
     pub fn items_at(&self, x: i32, y: i32, top: i32) -> Vec<usize> {
         let covers = |item: &Item| {
             item.copies(top).any(|c| {
@@ -500,9 +502,13 @@ impl Scene {
                 if x < l || y < t || x >= r || y >= b {
                     return false;
                 }
+                let (ix, iy) = (x - l, y - t);
+                // spec: S-0104 claim 6 (entry 0 is transparent in every row); S-0010 claim 22 (a
+                // diamond has no transparent index), as `Frame::draw` paints them
+                let diamond = matches!(c.paint, Paint::Diamond(_) | Paint::LitDiamond(_));
                 self.images[c.image as usize]
-                    .get((x - l) as u32, (y - t) as u32)
-                    .is_some_and(|v| v != 0)
+                    .get(ix as u32, iy as u32)
+                    .is_some_and(|v| v != 0 || (diamond && compose::in_diamond(ix, iy)))
             })
         };
         (0..self.items.len())
