@@ -598,6 +598,64 @@ fn route_mode_adds_points_and_commits_on_release() {
     assert!(matches!(orders(&c).last(), Some(Order::RouteCommit)));
 }
 
+/// #481: the route-mode key going down hides an active strike line, and going up shows it again,
+/// in the frame drawn next, with no tick between.
+/// spec: S-0519 claim 27 (a strike line in every drawn frame except while the local player is in
+/// route mode, S-0213 claim 16)
+#[test]
+fn the_route_key_hides_and_shows_the_strike_line_at_once() {
+    let mut c = client((800, 600), 100);
+    start_by_keyboard(&mut c);
+    let [a, _, _] = three_gunrs(&mut c);
+    let s = session_mut(&mut c);
+    let local = s.play.me();
+    let w = &mut s.play.game.world;
+    let t = w
+        .rules()
+        .index_of(Kind::Building, "POWR")
+        .expect("fixture type");
+    let hut = glasnost_sim::objects::create(w, Kind::Building, t, Some(local));
+    let at = w.obj(a).unwrap().pos.cell();
+    let cell = CellXY::new(at.x - 4, at.y - 4);
+    let z = w.surface_at(256 * cell.x + 128, 256 * cell.y + 128);
+    glasnost_sim::objects::place(w, hut, glasnost_sim::world::Pos::centre(cell, z), 0);
+    // A strike under way at the building (S-0519 claim 17), watching the designator's own target.
+    let o = w.obj(a).unwrap();
+    let (watched, watched_epoch) = (o.target, o.combat.target_epoch);
+    w.strike.strikes.insert(
+        a,
+        glasnost_sim::strike::Strike {
+            target: Some(hut),
+            watched,
+            watched_epoch,
+            ..Default::default()
+        },
+    );
+    // The tick's drawn frame takes the line (its draws are taken once per tick, S-0316 claim 5).
+    s.step();
+    s.draw_owed_frame();
+    assert!(
+        s.play.world().strike.strikes.contains_key(&a),
+        "set-up: the strike holds"
+    );
+    let shown = s.scene().spots.len();
+    assert!(shown > 0, "the strike line is drawn");
+    let tick = s.play.world().tick;
+    s.route_key(true);
+    assert!(s.route_held());
+    assert!(
+        s.scene().spots.len() < shown,
+        "route mode entered: the line is gone from the next frame"
+    );
+    s.route_key(false);
+    assert_eq!(s.play.world().tick, tick, "no tick between");
+    assert_eq!(
+        s.scene().spots.len(),
+        shown,
+        "route mode left: the line is back in the next frame"
+    );
+}
+
 /// Route-mode refusals share one cue per tick (S-0213 claim 16, S-0701
 /// claim 24): a second refusal before the next tick completes adds no cue;
 /// after a completed tick a new one does.
