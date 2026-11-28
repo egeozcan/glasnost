@@ -545,7 +545,12 @@ impl Readers {
 /// first matching row of the claim's precedence table, `tile` (the tile
 /// row) when none matches. `overlay_sprites` holds the list positions of
 /// the overlay types with a loaded sprite.
-fn point_source(w: &World, c: CellXY, tile: PointSource, overlay_sprites: &BTreeSet<u8>) -> PointSource {
+fn point_source(
+    w: &World,
+    c: CellXY,
+    tile: PointSource,
+    overlay_sprites: &BTreeSet<u8>,
+) -> PointSource {
     // spec: S-0410 claim 9 (row 1: a cell that holds a terrain object, the pale yellow)
     let terrain_object = w
         .cells

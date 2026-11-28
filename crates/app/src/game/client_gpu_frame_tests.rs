@@ -241,7 +241,10 @@ fn drawn_anew_then_kept(
     what: &str,
 ) {
     let (got, stats) = frame(device, queue, kept, c);
-    assert!(stats.map.passes > 0, "{what}: the battlefield is drawn anew");
+    assert!(
+        stats.map.passes > 0,
+        "{what}: the battlefield is drawn anew"
+    );
     let want = fresh(device, queue, c);
     assert_eq!(
         battlefield(c, &got),
@@ -286,12 +289,18 @@ fn a_view_without_covers_keeps_an_unchanged_battlefield() {
     // A played view with covers, then without them.
     let mut c = client((800, 600), 100);
     start_by_keyboard(&mut c);
-    assert!(!session(&c).shroud_covers().is_empty(), "a played view has covers");
+    assert!(
+        !session(&c).shroud_covers().is_empty(),
+        "a played view has covers"
+    );
     let mut kept = GpuDraw::new(&device, OFFSCREEN_FORMAT);
     for _ in 0..3 {
         frame(&device, &queue, &mut kept, &mut c);
     }
     session_mut(&mut c).play.local = None;
-    assert!(session(&c).shroud_covers().is_empty(), "the covers went away");
+    assert!(
+        session(&c).shroud_covers().is_empty(),
+        "the covers went away"
+    );
     drawn_anew_then_kept(&device, &queue, &mut kept, &mut c, "the covers gone");
 }

@@ -29,7 +29,10 @@ fn pixel_of(s: &Session, id: ObjectId) -> usize {
     let o = w.obj(id).expect("the object");
     let (p, q) = minimap::object_pixel(&g, &img, o.pos.x, o.pos.y, false);
     let (left, top, iw, ih) = s.radar.as_ref().expect("a radar").image_rect();
-    assert!((0..iw).contains(&p) && (0..ih).contains(&q), "inside the image");
+    assert!(
+        (0..iw).contains(&p) && (0..ih).contains(&q),
+        "inside the image"
+    );
     (((top + q) * crate::mapview::radar::SIZE.0 + left + p) * 4) as usize
 }
 
@@ -163,8 +166,16 @@ fn shared_pixel(s: &Session, around: CellXY) -> (CellXY, CellXY) {
 
 /// Steps until `id` stands within `near` cells of `to` (at most 300 ticks).
 fn walk(s: &mut Session, id: ObjectId, to: CellXY, near: i32) {
-    let owner = s.play.world().obj(id).and_then(|o| o.owner).expect("an owner");
-    assert!(s.play.game.issue(owner, move_order(id, to)), "the move is taken");
+    let owner = s
+        .play
+        .world()
+        .obj(id)
+        .and_then(|o| o.owner)
+        .expect("an owner");
+    assert!(
+        s.play.game.issue(owner, move_order(id, to)),
+        "the move is taken"
+    );
     let there = |c: CellXY| (c.x - to.x).abs() <= near && (c.y - to.y).abs() <= near;
     for _ in 0..300 {
         if s.play.world().obj(id).is_some_and(|o| there(o.pos.cell())) {
@@ -205,13 +216,24 @@ fn rejoin_session() -> Session {
     };
     let players = [player("One", 0), player("Two", 1), player("Three", 2)];
     let gs = setup::skirmish(&rules, &players, Settings::default(), 0, 7);
-    let loaded = crate::mapview::load::Loaded::bare(map, rules, glasnost_ai::fixture::catalogue(), &gs).expect("loads");
+    let loaded =
+        crate::mapview::load::Loaded::bare(map, rules, glasnost_ai::fixture::catalogue(), &gs)
+            .expect("loads");
     let mut s = Session::bare(loaded, "map-rejoin".into(), Some(HouseId(0))).expect("a session");
     let n = s.play.world().houses.len();
     let colours = (0..n)
-        .map(|i| [40 + 60 * (i % 4) as u8, 200 - 50 * (i % 4) as u8, 30 + 40 * (i / 4) as u8])
+        .map(|i| {
+            [
+                40 + 60 * (i % 4) as u8,
+                200 - 50 * (i % 4) as u8,
+                30 + 40 * (i / 4) as u8,
+            ]
+        })
         .collect();
-    s.radar.as_mut().expect("a radar").set_house_colours(colours);
+    s.radar
+        .as_mut()
+        .expect("a radar")
+        .set_house_colours(colours);
     radar_on(&mut s, HouseId(0));
     s
 }
@@ -268,14 +290,22 @@ fn continuous_and_rejoined(first_leaves: bool, after: i32) -> (Vec<u8>, Vec<u8>,
     let moved = before != rgb_at(&a, shared);
     let saved = a.play.game.save();
     let w = b.play.world();
-    let game = glasnost_ai::game::Game::load(&saved, w.rules_arc(), w.catalogue.clone().expect("a catalogue"))
-        .expect("the game loads");
+    let game = glasnost_ai::game::Game::load(
+        &saved,
+        w.rules_arc(),
+        w.catalogue.clone().expect("a catalogue"),
+    )
+    .expect("the game loads");
     b.replace_game(game);
     for _ in 0..after {
         a.step();
         b.step();
     }
-    assert_eq!(a.play.game.state_hash(), b.play.game.state_hash(), "the same game in both");
+    assert_eq!(
+        a.play.game.state_hash(),
+        b.play.game.state_hash(),
+        "the same game in both"
+    );
     let shown = |s: &Session| s.radar_rgba().expect("a radar picture");
     (shown(&a), shown(&b), moved)
 }
@@ -292,7 +322,13 @@ fn a_rejoined_game_shows_the_radar_of_a_continuous_one() {
             .zip(rejoined.chunks(4))
             .filter(|(x, y)| x != y)
             .count();
-        assert_eq!(differ, 0, "pixels that differ, house 1 first: {first_leaves}");
+        assert_eq!(
+            differ, 0,
+            "pixels that differ, house 1 first: {first_leaves}"
+        );
     }
-    assert!(changed, "in one of the two orders the history changes the shown colour");
+    assert!(
+        changed,
+        "in one of the two orders the history changes the shown colour"
+    );
 }

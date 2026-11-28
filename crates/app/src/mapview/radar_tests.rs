@@ -577,19 +577,37 @@ fn the_flash_times_come_from_the_rules_or_their_absent_values() {
     use super::radar::FlashTimes;
     use glasnost_rules::sim_econ::EconGeneral;
     let absent = FlashTimes::of(&EconGeneral::default());
-    assert_eq!(absent, FlashTimes { frame: 7, combat: 21 });
+    assert_eq!(
+        absent,
+        FlashTimes {
+            frame: 7,
+            combat: 21
+        }
+    );
     assert_eq!(FlashTimes::default(), absent);
     let set = EconGeneral {
         flash_frame_time: Some(3),
         radar_combat_flash_time: Some(40),
         ..Default::default()
     };
-    assert_eq!(FlashTimes::of(&set), FlashTimes { frame: 3, combat: 40 });
+    assert_eq!(
+        FlashTimes::of(&set),
+        FlashTimes {
+            frame: 3,
+            combat: 40
+        }
+    );
     let one = EconGeneral {
         radar_combat_flash_time: Some(9),
         ..Default::default()
     };
-    assert_eq!(FlashTimes::of(&one), FlashTimes { frame: 7, combat: 9 });
+    assert_eq!(
+        FlashTimes::of(&one),
+        FlashTimes {
+            frame: 7,
+            combat: 9
+        }
+    );
 }
 
 // spec: S-0410 claim 10, Q-3441 (design: render: a hit that took health sets the countdown to the combat flash time, every later tick takes one off, and a hit without loss starts none)
@@ -600,7 +618,10 @@ fn a_flash_counts_down_from_a_hit_that_took_health() {
     use glasnost_sim::combat::effects::Effect;
     let w = testkit::game_with(&rules(false), SIZE, 3);
     let mut r = radar_of(&w);
-    r.set_flash_times(FlashTimes { frame: 2, combat: 3 });
+    r.set_flash_times(FlashTimes {
+        frame: 2,
+        combat: 3,
+    });
     let hit = |id: u32, health: (i32, i32)| Effect::Hit {
         id: ObjectId(id),
         of: glasnost_sim::econ::TypeRef {
