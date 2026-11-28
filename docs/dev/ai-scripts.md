@@ -845,7 +845,11 @@ left it: no code of AS9's is kept, and cert-0 (1914.9) stands. What the rounds s
 - **Entrants:** `entrants=key:level,…` (default the default script at easy, normal and hard).
 - **Games:** every pair of entrants on every ground (`maps=`: fixture grounds 0 and 1, or the
   install's map indices with `game=install`), seed (`seeds=1-4` or a list), start assignment and
-  side assignment: four games per pair, ground and seed, in that fixed order. On the install the
+  side assignment: four games per pair, ground and seed, in that fixed order. The pair's first
+  entrant sits in house 0 when its start and country are both the first or both the second, and
+  in house 1 otherwise (#474): each entrant plays each house, start and country twice, and any two
+  of the three come in all four combinations once. Four games cannot also separate house order
+  from the start-by-country interaction. On the install the
   two sides are the first open country of each of `sides=a,b` (default the first two sides).
 - **The cap:** `ticks=` (default 27 000). A game the victory rules end (S-0414) is won by its
   winner. At the cap, each house's worth is the cost field (S-0403 claim 2) summed over its live

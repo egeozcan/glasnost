@@ -6,7 +6,11 @@
 //! on every ground (map), seed, start assignment (the first entrant on
 //! start 0, then on start 1) and side assignment (the first entrant playing
 //! the first country, then the second): four games per pair, ground and
-//! seed. Each game is a two-house skirmish of AI houses, played until it is
+//! seed. The first entrant sits in house 0 when its start and country are
+//! both the first or both the second, and in house 1 otherwise (#474), so
+//! each entrant plays each house twice and house order is balanced against
+//! start and against country; four games cannot also separate it from the
+//! start-by-country interaction. Each game is a two-house skirmish of AI houses, played until it is
 //! over (S-0414) or the tick cap.
 //!
 //! **The cap and its tiebreak.** A game still running at the cap is decided
@@ -234,23 +238,41 @@ pub struct Job {
     pub swap_side: bool,
 }
 
-/// Every game, in the fixed order.
+/// Every game, in the fixed order: ground, seed, pair (`p < q` in the
+/// entrants' order), then the first entrant's start and country. The first
+/// entrant sits in house `start XOR country` (#474), so over a pair's four
+/// games each entrant has each house, start and country twice, and any two
+/// of the three come in all four combinations once.
 pub fn jobs(o: &Options, grounds: usize) -> Vec<Job> {
     let mut out = Vec::new();
     for ground in 0..grounds {
         for &seed in &o.seeds {
-            for a in 0..o.entrants.len() {
-                for b in a + 1..o.entrants.len() {
-                    for swap_start in [false, true] {
-                        for swap_side in [false, true] {
-                            out.push(Job {
-                                ground,
-                                seed,
-                                a,
-                                b,
-                                swap_start,
-                                swap_side,
-                            });
+            for p in 0..o.entrants.len() {
+                for q in p + 1..o.entrants.len() {
+                    for p_start in [false, true] {
+                        for p_side in [false, true] {
+                            // design: own tooling (#474): a 2^(3-1) design
+                            // in house, start and country.
+                            let job = if p_start == p_side {
+                                Job {
+                                    ground,
+                                    seed,
+                                    a: p,
+                                    b: q,
+                                    swap_start: p_start,
+                                    swap_side: p_side,
+                                }
+                            } else {
+                                Job {
+                                    ground,
+                                    seed,
+                                    a: q,
+                                    b: p,
+                                    swap_start: !p_start,
+                                    swap_side: !p_side,
+                                }
+                            };
+                            out.push(job);
                         }
                     }
                 }
