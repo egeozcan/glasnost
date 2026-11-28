@@ -285,6 +285,11 @@ impl Siege {
         }
     }
 
+    /// The script the siege asks for the house's view and state.
+    fn eyes(&self) -> &Script {
+        &self.eyes
+    }
+
     /// The strikes launched so far.
     pub fn strikes(&self) -> u32 {
         self.army.strikes
@@ -323,10 +328,10 @@ impl Siege {
         let building = out
             .iter()
             .any(|o| matches!(o, Order::Build { what } if what.kind == Kind::Building));
-        if let Some(c) = self.eyes.climb(w)
+        if let Some(c) = self.eyes().climb(w)
             && !building
             && !gives_superweapon(w, c)
-            && !self.eyes.busy(w, c)
+            && !self.eyes().busy(w, c)
         {
             out.push(Order::Build { what: c });
         }
@@ -337,8 +342,8 @@ impl Siege {
     /// reaches every enemy by land. False with no such vehicle, or no
     /// enemy start.
     fn by_land(&self, w: &World) -> bool {
-        let eyes = &self.eyes;
-        let ground = eyes.own(w).iter().find_map(|&id| {
+        let eyes = self.eyes();
+        let ground =eyes.own(w).iter().find_map(|&id| {
             let o = w.obj(id)?;
             if o.kind != Kind::Vehicle {
                 return None;
@@ -380,10 +385,10 @@ impl Siege {
         {
             return;
         }
-        if let Some(c) = self.eyes.climb(w)
+        if let Some(c) = self.eyes().climb(w)
             && !naval(w, c)
             && !gives_superweapon(w, c)
-            && !self.eyes.busy(w, c)
+            && !self.eyes().busy(w, c)
         {
             out.push(Order::Build { what: c });
         }
@@ -396,7 +401,7 @@ impl Siege {
     /// refinery, S-0402 claim 14). Money in hand before then is the starting
     /// money, which a person puts into refineries first.
     fn economy_stands(&self, w: &World, refineries: usize) -> bool {
-        let eyes = &self.eyes;
+        let eyes = self.eyes();
         refineries == 0
             || (eyes.harvesters_kept(w)
                 && (eyes.slave_miners(w) || eyes.of_role(w, Role::Refinery).len() >= refineries))
@@ -418,9 +423,9 @@ impl Siege {
     /// person with money to spare builds a second war factory; the first of
     /// each kind stays the brain's plan.
     fn more_factories(&self, w: &World, rich: i32, out: &mut Vec<Order>) {
-        let eyes = &self.eyes;
+        let eyes = self.eyes();
         let house = eyes.house;
-        let credits = w.houses[usize::from(house.0)].credits;
+        let credits =w.houses[usize::from(house.0)].credits;
         if credits < rich || base_ordered(w, out) {
             return;
         }
@@ -472,7 +477,7 @@ impl Siege {
     /// fields unworked builds the next refinery early. Not for slave miners,
     /// which are their slaves' own refinery (S-0402 claim 14).
     fn more_refineries(&self, w: &World, most: usize, out: &mut Vec<Order>) {
-        let eyes = &self.eyes;
+        let eyes = self.eyes();
         let house = eyes.house;
         if eyes.selling() || eyes.slave_miners(w) || !eyes.harvesters_kept(w) {
             return;
@@ -531,7 +536,7 @@ impl Siege {
     /// the cheapest war factory stands in for it. The vehicle line is left
     /// to the harvesters.
     fn beside(&self, w: &World, out: &mut Vec<Order>) {
-        let eyes = &self.eyes;
+        let eyes = self.eyes();
         let house = eyes.house;
         if eyes.selling() || eyes.harvesters_kept(w) {
             return;
@@ -970,8 +975,8 @@ impl AiScript for Siege {
             == 0;
         let busy: BTreeSet<ObjectId> = out.iter().filter_map(Order::actor).collect();
         match own {
-            Some(own) => self.eyes.begin_think_with_own(own),
-            None => self.eyes.begin_think(),
+            Some(own) => self.eyes().begin_think_with_own(own),
+            None => self.eyes().begin_think(),
         }
         if !t.superweapons {
             self.no_superweapons(w, &mut out);
@@ -991,7 +996,7 @@ impl AiScript for Siege {
         if acts {
             self.command(w, level, &busy, &mut out);
         }
-        self.eyes.end_think();
+        self.eyes().end_think();
         out
     }
 }
@@ -1070,7 +1075,7 @@ mod tests {
             .expect("a free cell by the start");
         testkit::spawn(&mut w, Kind::Vehicle, "GUNR", 0, c, 0);
         let s = Siege::start(&w, &fixture::map(), HouseId(0), AiDifficulty::Hard);
-        s.eyes.begin_think();
+        s.eyes().begin_think();
         assert!(s.by_land(&w));
         let mut out = vec![
             Order::Build { what: navy },
@@ -1078,7 +1083,7 @@ mod tests {
             Order::Build { what: gunr },
         ];
         s.no_navy(&w, &mut out);
-        s.eyes.end_think();
+        s.eyes().end_think();
         assert!(
             !out.iter()
                 .any(|o| matches!(o, Order::Build { what } if naval(&w, *what))),
@@ -1099,7 +1104,7 @@ mod tests {
         // spec: S-0512 Terms (a building's superweapon fields)
         assert!(gives_superweapon(&w, silo) && !gives_superweapon(&w, powr));
         let s = Siege::start(&w, &fixture::map(), HouseId(0), AiDifficulty::Hard);
-        s.eyes.begin_think();
+        s.eyes().begin_think();
         let mut out = vec![Order::Build { what: silo }, Order::Build { what: powr }];
         s.no_superweapons(&w, &mut out);
         assert_eq!(
@@ -1108,11 +1113,147 @@ mod tests {
         );
         let mut out = vec![Order::Build { what: silo }];
         s.no_superweapons(&w, &mut out);
-        s.eyes.end_think();
+        s.eyes().end_think();
         assert!(
             !out.iter()
                 .any(|o| matches!(o, Order::Build { what } if gives_superweapon(&w, *what))),
             "{out:?}"
         );
+    }
+
+    /// The skirmish once house 0's yard stands, under `rules`, with no money
+    /// left to either house.
+    fn base_up(rules: Arc<glasnost_sim::rules::SimRules>) -> World {
+        let mut s = fixture::setup(5);
+        s.ai = vec![glasnost_sim::world::AiSeat::DEFAULT; 2];
+        let mut g = crate::game::Game::new(
+            rules,
+            &fixture::map(),
+            "synthetic-siege",
+            fixture::catalogue(),
+            s,
+        )
+        .expect("the synthetic skirmish loads");
+        let yard = building(&g.world, "YARD");
+        let has_yard = |w: &World| {
+            w.objects.values().any(|o| {
+                o.owner == Some(HouseId(0)) && o.on_map && tech::type_of(o) == yard
+            })
+        };
+        // nocite: test data of our own (the skirmish's yard stands well before)
+        while g.world.tick < 3000 && !has_yard(&g.world) {
+            g.step();
+        }
+        let mut w = g.world.clone();
+        assert!(has_yard(&w), "house 0's yard stands");
+        for h in &mut w.houses {
+            h.credits = 0;
+        }
+        w
+    }
+
+    /// One tick of house 0 played by `s` at `level`: its orders issued and
+    /// the world run.
+    fn step(w: &mut World, s: &mut Siege, level: AiDifficulty) {
+        let schedule = Schedule::of(HouseId(0), w.tick);
+        let view = View::new(w, HouseId(0));
+        let out = AiScript::think(s, &view, schedule, level, None, &mut ());
+        for o in out {
+            glasnost_sim::orders::issue(w, HouseId(0), o);
+        }
+        testkit::run(w, 1);
+    }
+
+    // design: own AI (#469, #449): the siege asks the base script, whose think latches the sell-out (S-0408 claims 1 and 3: the sale's refund goes to the credits), whether the house is selling out: while it is, hard trains no soldier beside the harvesters with the sale's proceeds
+    #[test]
+    fn hard_spends_no_sale_proceeds_beside_the_harvesters() {
+        let mut r = fixture::ruleset();
+        // spec: S-0408 claim 3 (a building with a build-up sprite is sellable)
+        for b in r.sim.buildings.values_mut() {
+            b.econ.buildup = Some(true);
+            b.econ.buildup_frames = Some(8);
+        }
+        let rules = Arc::new(glasnost_sim::rules::SimRules::new(&r, "synthetic-siege"));
+        let mut w = base_up(rules);
+        let at = w
+            .objects
+            .values()
+            .find(|o| o.owner == Some(HouseId(0)) && o.kind == Kind::Building)
+            .map(|o| o.pos.cell())
+            .expect("house 0's yard");
+        // A barracks, a refinery and a war factory, no harvester: the plan's
+        // harvesters do not stand, so hard's soldiers beside them are asked.
+        // nocite: test data of our own (free cells around the yard)
+        for (name, dx, dy) in [("PILL", -6, -6), ("PROC", 4, -7), ("FACT", -7, 4)] {
+            testkit::spawn(
+                &mut w,
+                Kind::Building,
+                name,
+                0,
+                CellXY::new(at.x + dx, at.y + dy),
+                0,
+            );
+        }
+        let level = AiDifficulty::Hard;
+        let mut s = Siege::start(&w, &fixture::map(), HouseId(0), level);
+        let mut asked = 0;
+        // nocite: test data of our own (past the broke patience and the sale)
+        for _ in 0..4500 {
+            // Before each think, once the base has latched the sell-out:
+            // what the soldiers beside the harvesters would order with the
+            // sale's proceeds in hand (put in for the question only).
+            if Schedule::of(HouseId(0), w.tick).thinks && s.brain.broke_probe(&w).selling {
+                asked += 1;
+                let credits = w.houses[0].credits;
+                // nocite: test data of our own (above the fixture's harvester, soldier and the lines' dues)
+                w.houses[0].credits = credits + 5000;
+                let mut out = Vec::new();
+                s.eyes().begin_think();
+                s.beside(&w, &mut out);
+                s.eyes().end_think();
+                w.houses[0].credits = credits;
+                assert!(out.is_empty(), "tick {}: {out:?}", w.tick);
+            }
+            step(&mut w, &mut s, level);
+        }
+        assert!(asked > 0, "the house sold out with proceeds in hand");
+    }
+
+    // design: own AI (#469, #12): the siege asks the base script for the house's home, which it keeps where the yard stood: once the yard and every building are lost, the strike's home stays there, not at the cell of a surviving unit far from it
+    #[test]
+    fn a_lost_yard_keeps_the_siege_home() {
+        let mut w = base_up(fixture::rules());
+        let yard = w
+            .objects
+            .values()
+            .find(|o| o.owner == Some(HouseId(0)) && o.kind == Kind::Building)
+            .map(|o| (o.id, o.pos.cell()))
+            .expect("house 0's yard");
+        // A unit of house 0 far from the yard.
+        // nocite: test data of our own (a usable free cell some way from the yard)
+        let far = (12..30)
+            .flat_map(|d| [CellXY::new(yard.1.x - d, yard.1.y + d), CellXY::new(yard.1.x, yard.1.y + d)])
+            .find(|&c| w.cells.usable(c) && w.objects.values().all(|o| o.pos.cell() != c))
+            .expect("a free cell far from the yard");
+        let level = AiDifficulty::Hard;
+        let mut s = Siege::start(&w, &fixture::map(), HouseId(0), level);
+        // nocite: test data of our own (two think periods)
+        for _ in 0..2 * scripted::THINK_PERIOD {
+            step(&mut w, &mut s, level);
+        }
+        // House 0 loses the yard and all else; the unit is all it has left.
+        for id in testkit::house_objects(&w, 0) {
+            glasnost_sim::objects::remove(&mut w, id);
+        }
+        let unit = testkit::spawn(&mut w, Kind::Vehicle, "GUNR", 0, far, 0);
+        // nocite: test data of our own (two think periods)
+        for _ in 0..2 * scripted::THINK_PERIOD {
+            step(&mut w, &mut s, level);
+        }
+        assert!(w.obj(unit).is_some());
+        s.eyes().begin_think();
+        let home = s.eyes().home(&w);
+        s.eyes().end_think();
+        assert_eq!(home, Some(yard.1), "the unit stands at {far:?}");
     }
 }
