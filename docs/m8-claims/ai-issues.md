@@ -696,3 +696,29 @@ gain is the combined score up at least 0.02, or 12 more victories, with no pair 
 | soldiers while a new refinery waits, while the army is weak | a watch of dev-0's early loss on map 0 (seed 7, country 0, against `siege:normal`): 11 soldiers worth 2 800 from tick 4 125; the infantry line held for a refinery by a new field (528 credits, 1 741 owed) from 5 250 to 6 750; normal strikes at 7 125 with tanks; base gone at 9 964 with 2 800 credits | `Tuning::soldiers_while_paying`: while a refinery by a new field is the only reason the brain pays for its economy first and the house's army is worth less than `Tuning::floor`, the brain's holds of infantry army items are dropped and held ones resumed; the vehicle line stays held. Dev-3, stopped after two pairs: `default:hard` 0.896, `siege:normal` 0.740 (map 0 8 to 12 losses); no clear gain, reverted | `hard_trains_soldiers_while_a_new_refinery_waits` (reverted) |
 
 Three rounds in a row with no clear gain: AS9 stopped with no code kept, and cert-0 (1914.9) stands.
+
+## Batch 14
+
+Two siege faults from the review of `siege.rs` on ce9ef6d (#468, #469). This is our own design, and
+it plays fair (#449). Base ce9ef6d (save 228, AI game 209, wire 13). AI game format 211 is in its
+own commit (98a24ce). The siege's state drops its second script, and its replays play differently.
+Save 228 and wire 13 are unchanged. Each failing test went in before its fix: 5b9b94b before
+b9c87a2, and 991562c before e762ee3.
+
+**Goldens.** None moved.
+
+**Lanes**, base then after:
+- **Quick lane** (default script; seeds 7 to 14, maps 0, 2 and 8, sides 0,2 and 1,2, 48 games):
+  every file is byte-equal apart from timing lines, with the same winners and ticks.
+- **Cert round** (maps 0, 2 and 8, seeds 15 to 18, cap 27 000, 720 games, the six entrants):
+  - `siege:hard` 1914.9 to 1926.1 (211-21-8 to 213-19-8; 149 end / 62 worth to 147 / 66).
+  - Order-free 1894.8 to 1903.2.
+  - Head-to-head, won-lost-drawn, base to after: `default:easy` 47-0-1 to 48-0-0, `default:normal`
+    44-0-4 to 42-0-6, `default:hard` 39-1-8 to 41-1-6, `siege:easy` 45-1-2 to 46-1-1,
+    `siege:normal` 36-6-6 to 36-6-6.
+  - Default-against-default games keep their hashes.
+
+| item | confirmed | change | test |
+|---|---|---|---|
+| #468 siege strikes bypass the base's reservations | Yes, on the synthetic M7b skirmish. Beta plays siege at normal, and a disc hits its tank near home. The base sends the tank away. Once it stands at its goal with the disc still overhead, the next strike attack-moves it, at tick 158, within the base's hold. The base's filters (#434, #445) see only the orders of its own think. The siege's `busy` set holds only the orders left, and `free` asks neither watch. | `air_attack::Watch::holds`, `bomber::Watch::reserves`, and `Brain::reserved` and `Brain::keeps_order` are read-only. The siege leaves a reserved unit out of its army: it is not counted, not sent, and not kept in `Army::out`. Every siege order then passes the two filters at the end of its think. | `tests/siege_air.rs`: `a_unit_kept_back_from_the_air_does_not_go_on_the_strike` (failed on the base code first). `bomber.rs`: `a_job_reserves_its_unit_while_the_filter_keeps_it_from_attacks` |
+| #469 siege reads state from a script that never thinks | Yes. (1) Hard with a barracks, refinery and factory and no harvester sells out. With the latch set and the proceeds in hand, the soldiers beside the harvesters still order a soldier. (2) Once the yard and every building are lost, the siege's home moves to a far surviving unit, (17, 51), not the yard's cell, (17, 39). | The siege asks the base brain's script (`Brain::script`, read-only) and drops its second one. So it sees the sell-out latch, the remembered home and the spent field. | `siege.rs`: `hard_spends_no_sale_proceeds_beside_the_harvesters` and `a_lost_yard_keeps_the_siege_home` (both failed on the base code first) |
