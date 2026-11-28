@@ -2432,9 +2432,10 @@ struct FieldSpells {
 /// A spell longer than this many ticks is listed (M8 step B9's count).
 const LONG_SPELL: i32 = 3000;
 
-/// The brains [`FieldSpells`] samples: one per AI house.
+/// The brains [`FieldSpells`] samples: one per AI house, a siege house's
+/// base brain included (#465).
 fn field_spell_brains(game: &AiGame) -> Vec<&glasnost_ai::brain::Brain> {
-    game.brains()
+    game.base_brains()
 }
 
 impl FieldSpells {
