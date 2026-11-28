@@ -423,7 +423,14 @@ mod tests {
         ];
         for (step, at, kept) in cases {
             let mut watch = Watch::default();
-            watch.jobs.insert(a, Job { target: t, step, at });
+            watch.jobs.insert(
+                a,
+                Job {
+                    target: t,
+                    step,
+                    at,
+                },
+            );
             assert_eq!(watch.reserves(&w, a), kept, "{step:?} at {at}");
             assert_eq!(
                 watch.keeps_order(&w, &attack_move(a, goal)),

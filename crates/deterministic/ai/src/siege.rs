@@ -339,7 +339,7 @@ impl Siege {
     /// enemy start.
     fn by_land(&self, w: &World) -> bool {
         let eyes = self.eyes();
-        let ground =eyes.own(w).iter().find_map(|&id| {
+        let ground = eyes.own(w).iter().find_map(|&id| {
             let o = w.obj(id)?;
             if o.kind != Kind::Vehicle {
                 return None;
@@ -421,7 +421,7 @@ impl Siege {
     fn more_factories(&self, w: &World, rich: i32, out: &mut Vec<Order>) {
         let eyes = self.eyes();
         let house = eyes.house;
-        let credits =w.houses[usize::from(house.0)].credits;
+        let credits = w.houses[usize::from(house.0)].credits;
         if credits < rich || base_ordered(w, out) {
             return;
         }
@@ -1136,9 +1136,9 @@ mod tests {
         .expect("the synthetic skirmish loads");
         let yard = building(&g.world, "YARD");
         let has_yard = |w: &World| {
-            w.objects.values().any(|o| {
-                o.owner == Some(HouseId(0)) && o.on_map && tech::type_of(o) == yard
-            })
+            w.objects
+                .values()
+                .any(|o| o.owner == Some(HouseId(0)) && o.on_map && tech::type_of(o) == yard)
         };
         // nocite: test data of our own (the skirmish's yard stands well before)
         while g.world.tick < 3000 && !has_yard(&g.world) {
@@ -1232,7 +1232,12 @@ mod tests {
         // A unit of house 0 far from the yard.
         // nocite: test data of our own (a usable free cell some way from the yard)
         let far = (12..30)
-            .flat_map(|d| [CellXY::new(yard.1.x - d, yard.1.y + d), CellXY::new(yard.1.x, yard.1.y + d)])
+            .flat_map(|d| {
+                [
+                    CellXY::new(yard.1.x - d, yard.1.y + d),
+                    CellXY::new(yard.1.x, yard.1.y + d),
+                ]
+            })
             .find(|&c| w.cells.usable(c) && w.objects.values().all(|o| o.pos.cell() != c))
             .expect("a free cell far from the yard");
         let level = AiDifficulty::Hard;

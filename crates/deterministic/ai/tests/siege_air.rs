@@ -71,8 +71,7 @@ fn tanks(w: &mut World, n: usize) -> Vec<ObjectId> {
     for dy in 3..9 {
         for dx in -6..=6 {
             let c = CellXY::new(h.x + dx, h.y + dy);
-            if out.len() < n && w.cells.usable(c) && w.objects.values().all(|o| o.pos.cell() != c)
-            {
+            if out.len() < n && w.cells.usable(c) && w.objects.values().all(|o| o.pos.cell() != c) {
                 out.push(testkit::spawn(w, Kind::Vehicle, "GUNR", 1, c, 0));
             }
         }
