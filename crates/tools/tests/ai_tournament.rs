@@ -229,21 +229,19 @@ fn each_pair_plays_both_house_orders_independently_of_start_and_country() {
             for p in 0..3 {
                 for q in p + 1..3 {
                     // Entrant p's (house, start, country) in each game of the pair.
-                    let seen: Vec<(u8, u8, u8)> = jobs
+                    let seen: Vec<[u8; 3]> = jobs
                         .iter()
                         .filter(|j| j.ground == ground && j.seed == seed)
                         .filter(|j| (j.a, j.b) == (p, q) || (j.a, j.b) == (q, p))
                         .map(|j| {
                             let house0 = j.a == p;
                             let flip = |x: bool| u8::from(if house0 { x } else { !x });
-                            (u8::from(!house0), flip(j.swap_start), flip(j.swap_side))
+                            [u8::from(!house0), flip(j.swap_start), flip(j.swap_side)]
                         })
                         .collect();
                     assert_eq!(seen.len(), 4, "{p} v {q}: {seen:?}");
-                    let pairs: [fn(&(u8, u8, u8)) -> (u8, u8); 3] =
-                        [|s| (s.0, s.1), |s| (s.0, s.2), |s| (s.1, s.2)];
-                    for f in pairs {
-                        let mut combos: Vec<(u8, u8)> = seen.iter().map(f).collect();
+                    for (x, y) in [(0, 1), (0, 2), (1, 2)] {
+                        let mut combos: Vec<(u8, u8)> = seen.iter().map(|s| (s[x], s[y])).collect();
                         combos.sort_unstable();
                         assert_eq!(
                             combos,
