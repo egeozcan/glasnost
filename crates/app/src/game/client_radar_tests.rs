@@ -121,3 +121,178 @@ fn a_hurt_own_unit_flashes_on_the_radar_and_an_enemy_does_not() {
     }
     assert!(flashed > 0, "some ticks invert");
 }
+
+/// A move order of `actor` to `to`, as its owner gives it.
+fn move_order(actor: ObjectId, to: CellXY) -> glasnost_sim::orders::Order {
+    use glasnost_sim::orders::Order;
+    use glasnost_sim::rules::Behaviour;
+    use glasnost_sim::world::Target;
+    Order::Behaviour {
+        actor,
+        behaviour: Behaviour::Move,
+        attack_move: false,
+        target: None,
+        dest: Some(Target::Cell(to)),
+    }
+}
+
+/// Two empty cells near `around` whose objects stand at one radar pixel
+/// (S-0410 F4), not the pixel of `around`.
+fn shared_pixel(s: &Session, around: CellXY) -> (CellXY, CellXY) {
+    use glasnost_sim::world::{Layer, Pos};
+    let w = s.play.world();
+    let g = minimap::grid(w).expect("usable cells");
+    let img = minimap::image(&g);
+    let px = |c: CellXY| {
+        let p = Pos::centre(c, 0);
+        minimap::object_pixel(&g, &img, p.x, p.y, false)
+    };
+    let near: Vec<CellXY> = (-4..=4)
+        .flat_map(|dy| (-4..=4).map(move |dx| CellXY::new(around.x + dx, around.y + dy)))
+        .filter(|&c| {
+            w.cells.usable(c) && w.cells.list(c, Layer::Ground).is_empty() && px(c) != px(around)
+        })
+        .collect();
+    for (i, &a) in near.iter().enumerate() {
+        if let Some(&b) = near[i + 1..].iter().find(|&&b| px(b) == px(a)) {
+            return (a, b);
+        }
+    }
+    panic!("no two cells near {around:?} share a radar pixel");
+}
+
+/// Steps until `id` stands within `near` cells of `to` (at most 300 ticks).
+fn walk(s: &mut Session, id: ObjectId, to: CellXY, near: i32) {
+    let owner = s.play.world().obj(id).and_then(|o| o.owner).expect("an owner");
+    assert!(s.play.game.issue(owner, move_order(id, to)), "the move is taken");
+    let there = |c: CellXY| (c.x - to.x).abs() <= near && (c.y - to.y).abs() <= near;
+    for _ in 0..300 {
+        if s.play.world().obj(id).is_some_and(|o| there(o.pos.cell())) {
+            return;
+        }
+        s.step();
+    }
+    let o = s.play.world().obj(id);
+    panic!(
+        "{id:?} did not reach {to:?}: at {:?}, doing {:?}",
+        o.map(|o| o.pos.cell()),
+        o.map(|o| o.beh.current)
+    );
+}
+
+/// The side of the rejoin test's map: large enough that neighbouring cells
+/// share radar pixels.
+const REJOIN_SIZE: i32 = 100;
+
+/// A session of a skirmish of three player houses with no brain on a flat
+/// clear map of side [`REJOIN_SIZE`], played from house 0, each house in a
+/// radar colour of its own.
+fn rejoin_session() -> Session {
+    use glasnost_sim::econ::setup::{self, Player, Settings};
+    use glasnost_sim::testkit;
+    let rules = glasnost_ai::fixture::rules();
+    let mut map = testkit::empty_map(REJOIN_SIZE);
+    for (k, dx, dy) in [(0u16, -30, 0), (1, 30, 0), (2, 0, 30)] {
+        let c = testkit::mid(REJOIN_SIZE, dx, dy);
+        map.waypoints.insert(k, (c.x as i16, c.y as i16));
+    }
+    let player = |name: &str, start: u32| Player {
+        name: name.into(),
+        country: "Alphaland".into(),
+        start: Some(start),
+        ai: false,
+        values: Default::default(),
+    };
+    let players = [player("One", 0), player("Two", 1), player("Three", 2)];
+    let gs = setup::skirmish(&rules, &players, Settings::default(), 0, 7);
+    let loaded = crate::mapview::load::Loaded::bare(map, rules, glasnost_ai::fixture::catalogue(), &gs).expect("loads");
+    let mut s = Session::bare(loaded, "map-rejoin".into(), Some(HouseId(0))).expect("a session");
+    let n = s.play.world().houses.len();
+    let colours = (0..n)
+        .map(|i| [40 + 60 * (i % 4) as u8, 200 - 50 * (i % 4) as u8, 30 + 40 * (i / 4) as u8])
+        .collect();
+    s.radar.as_mut().expect("a radar").set_house_colours(colours);
+    radar_on(&mut s, HouseId(0));
+    s
+}
+
+/// The radar pictures of a game observed tick by tick and of the same game
+/// put in place of a fresh one (a rejoin), after both have gone on for
+/// `after` ticks. Trucks of houses 1 and 2 stand at one radar pixel (house
+/// 1's created first when `first_leaves`, else house 2's), and in the
+/// history the fresh game never saw the first created leaves it and comes
+/// back. The third value says whether that history changed the pixel the
+/// continuous game shows.
+fn continuous_and_rejoined(first_leaves: bool, after: i32) -> (Vec<u8>, Vec<u8>, bool) {
+    let mut a = rejoin_session();
+    let mut b = rejoin_session();
+    let mut placed = Vec::new();
+    for s in [&mut a, &mut b] {
+        let me = s.play.me();
+        let mcv = s
+            .play
+            .world()
+            .objects
+            .values()
+            .find(|o| o.owner == Some(me) && o.kind == Kind::Vehicle)
+            .expect("a base unit")
+            .id;
+        let at = s.play.world().obj(mcv).unwrap().pos.cell();
+        let (p, q) = shared_pixel(s, at);
+        let order = if first_leaves { [1u8, 2] } else { [2, 1] };
+        let w = &mut s.play.game.world;
+        let ids: Vec<ObjectId> = [(order[0], p), (order[1], q)]
+            .into_iter()
+            .map(|(h, c)| glasnost_sim::testkit::spawn(w, Kind::Vehicle, "TRUK", h, c, 0))
+            .collect();
+        placed.push((ids, p, CellXY::new(at.x - 6, at.y + 6)));
+    }
+    assert_eq!(placed[0], placed[1], "the same trucks in both games");
+    assert_eq!(
+        a.play.game.state_hash(),
+        b.play.game.state_hash(),
+        "the two games start alike"
+    );
+    let (ids, home, away) = placed[0].clone();
+    // Orders are taken from the fifth tick on, as the simulation's tests open them.
+    for _ in 0..5 {
+        a.step();
+    }
+    let shared = pixel_of(&a, ids[0]);
+    assert_eq!(shared, pixel_of(&a, ids[1]), "one pixel");
+    let before = rgb_at(&a, shared);
+    walk(&mut a, ids[0], away, 1);
+    walk(&mut a, ids[0], home, 0);
+    assert_eq!(shared, pixel_of(&a, ids[0]), "back at the pixel");
+    assert_eq!(shared, pixel_of(&a, ids[1]), "the other stayed");
+    let moved = before != rgb_at(&a, shared);
+    let saved = a.play.game.save();
+    let w = b.play.world();
+    let game = glasnost_ai::game::Game::load(&saved, w.rules_arc(), w.catalogue.clone().expect("a catalogue"))
+        .expect("the game loads");
+    b.replace_game(game);
+    for _ in 0..after {
+        a.step();
+        b.step();
+    }
+    assert_eq!(a.play.game.state_hash(), b.play.game.state_hash(), "the same game in both");
+    let shown = |s: &Session| s.radar_rgba().expect("a radar picture");
+    (shown(&a), shown(&b), moved)
+}
+
+// spec: S-0410 claim 8 (objects of other houses: the earliest arrival at a pixel shows); design: render (#482): a game put in place of a fresh one of the same setup shows, once its history is replayed, the radar a peer that saw every tick shows
+#[test]
+fn a_rejoined_game_shows_the_radar_of_a_continuous_one() {
+    let mut changed = false;
+    for first_leaves in [true, false] {
+        let (continuous, rejoined, moved) = continuous_and_rejoined(first_leaves, 200);
+        changed |= moved;
+        let differ = continuous
+            .chunks(4)
+            .zip(rejoined.chunks(4))
+            .filter(|(x, y)| x != y)
+            .count();
+        assert_eq!(differ, 0, "pixels that differ, house 1 first: {first_leaves}");
+    }
+    assert!(changed, "in one of the two orders the history changes the shown colour");
+}

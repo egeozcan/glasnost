@@ -210,6 +210,14 @@ impl Radar {
         }
     }
 
+    /// Puts `colours` in place of the houses' radar colours (tests whose
+    /// synthetic import gives every house one placeholder colour).
+    #[cfg(test)]
+    pub(crate) fn set_house_colours(&mut self, colours: Vec<Rgb>) {
+        self.colours = colours;
+        *self.kept.borrow_mut() = None;
+    }
+
     /// The terrain picture: each radar image pixel's colour before shroud
     /// and objects (S-0410 claim 5), row-major.
     #[cfg(test)]
