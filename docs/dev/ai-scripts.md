@@ -266,6 +266,12 @@ its own plan, and keeps the army for itself. Every number is tuning (`design: ow
 - **The hunt (hard).** Once every enemy start has been seen and no enemy building is in sight,
   each unit goes to the nearest seen enemy, else the nearest cell the house does not see, so the
   game ends by victory (S-0414 claim 3) and not at the tournament's cap.
+- **The base's state and reservations** (#468, #469). The siege asks the brain's own script, the
+  one that thinks, for the house's view. So it reads the sell-out latch, the remembered home and
+  the spent field as the base keeps them. A unit the brain reserves is no unit of the army while
+  it is. A reserved unit is one kept back from an air attacker (#434), or a stalled jumpjet sent
+  round or kept home (#445). It is not counted for a strike, not sent, and not kept out. Every
+  siege order passes the brain's two filters for those units.
 
 **Fair play.** It reads the house's view only: its own objects, the enemies it sees
 (`Script::seen_enemies`, the default's shroud filter) and what it remembers of them, the cells it

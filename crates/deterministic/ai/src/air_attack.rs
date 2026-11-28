@@ -202,6 +202,12 @@ impl Watch {
         self.away.get(&id).is_some_and(|e| e.on_way(w, id))
     }
 
+    /// Whether unit `id` is kept back from an air attacker ([`Away::held`]):
+    /// the units [`Watch::keeps_order`] keeps to their move.
+    pub(crate) fn holds(&self, w: &World, id: ObjectId) -> bool {
+        self.away.get(&id).is_some_and(|e| e.held(w, id))
+    }
+
     /// Forgets the units no longer kept back ([`Away::held`]), the attackers
     /// over a unit seen before the last think, and the steps older than
     /// [`STEP_GAP`].
