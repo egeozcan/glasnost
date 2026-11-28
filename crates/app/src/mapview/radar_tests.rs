@@ -445,6 +445,112 @@ fn a_kept_radar_follows_a_point_test_outside_the_cell_range() {
     }
 }
 
+/// The overlay list positions the terrain test uses: a resource, another
+/// overlay, and the position that counts as no overlay (S-0410 T1).
+const ORE: u8 = 0;
+const ROCK: u8 = 1;
+const AT_239: u8 = 239;
+
+/// [`rules`] with a terrain object type TREE and 241 overlay types, ORE
+/// (position 0) the only resource; none has a sprite (no art is loaded).
+fn terrain_rules() -> Ruleset {
+    use glasnost_rules::sim::{OverlayType, TerrainObjectType};
+    let mut r = rules(false);
+    r.registries
+        .insert("terrain_objects".into(), vec!["TREE".into()]);
+    r.sim
+        .terrain_objects
+        .insert("TREE".into(), TerrainObjectType::default());
+    let names: Vec<String> = (0..241).map(|i| format!("OV{i}")).collect();
+    for (i, name) in names.iter().enumerate() {
+        r.sim.overlays.insert(
+            name.clone(),
+            OverlayType {
+                has_art: Some(true),
+                tiberium: Some(i == usize::from(ORE)),
+                ..Default::default()
+            },
+        );
+    }
+    r.registries.insert("overlays".into(), names);
+    r
+}
+
+// spec: S-0410 claim 9 (a terrain object's cell the pale yellow (200, 200, 160); a resource without a sprite the grey-yellow (170, 170, 130); another overlay without a loaded sprite (0, 0, 0); an overlay at list position 239 counts as absent, so its cell takes the tile colour; every other cell the tile colour of F7), claim 5 and F6 (the point colours scaled into the terrain picture), T1 (quirks.overlay_list_position_rules on)
+#[test]
+fn the_radar_terrain_colours_trees_resources_and_overlays() {
+    use glasnost_map::objects::TerrainObject;
+    use glasnost_sim::econ::minimap::PointSource;
+    let r = terrain_rules();
+    assert!(r.globals.quirks.overlay_list_position_rules);
+    let mut map = testkit::empty_map(SIZE);
+    let tree = testkit::mid(SIZE, 0, 0);
+    let overlaid = [
+        (testkit::mid(SIZE, 3, 0), ORE),
+        (testkit::mid(SIZE, 0, 3), ROCK),
+        (testkit::mid(SIZE, 3, 3), AT_239),
+    ];
+    map.objects.terrain.push(TerrainObject {
+        cell: tree,
+        type_name: b"TREE".to_vec(),
+    });
+    for (c, o) in overlaid {
+        let cell = map.cells.get_mut(c).expect("a map cell");
+        cell.overlay = o;
+        cell.overlay_data = 0;
+    }
+    let rules = std::sync::Arc::new(glasnost_sim::rules::SimRules::new(&r, "radar-terrain"));
+    let w = glasnost_sim::load::new_game(rules, &map, testkit::catalogue(), &testkit::setup(3))
+        .expect("the synthetic game loads");
+    assert!(
+        w.objects
+            .values()
+            .any(|o| o.kind == Kind::Terrain && o.pos.cell() == tree),
+        "the tree stands"
+    );
+    for (c, o) in overlaid {
+        assert_eq!(w.cells.cell(c).unwrap().overlay, o, "the overlay at {c:?}");
+        assert!(w.cells.usable(c));
+    }
+    let tiles = tiles(&w);
+    let radar = radar_of(&w);
+    let g = minimap::grid(&w).expect("usable cells");
+    let img = minimap::image(&g);
+    let picture = |source: &dyn Fn(CellXY) -> PointSource| {
+        // spec: S-0410 Terms (a point no usable cell covers is (0, 0, 0))
+        let mut points = vec![[0u8; 3]; (g.w * g.n) as usize];
+        for (c, _) in w.cells.grid.iter() {
+            if !w.cells.usable(c) {
+                continue;
+            }
+            let colour = minimap::point_colour(source(c));
+            for (u, v) in minimap::cell_points(g.a, g.b, g.lw, c) {
+                if (0..g.w).contains(&u) && (0..g.n).contains(&v) {
+                    points[(v * g.w + u) as usize] = colour;
+                }
+            }
+        }
+        minimap::terrain_picture(&g, &img, &points)
+    };
+    let tile = |c: CellXY| PointSource::Tile {
+        colour: tiles.get(&c).copied(),
+        snow: false,
+    };
+    let want = picture(&|c| {
+        if c == tree {
+            PointSource::TerrainObject
+        } else if c == overlaid[0].0 {
+            PointSource::ResourceWithoutSprite
+        } else if c == overlaid[1].0 {
+            PointSource::Overlay([0, 0, 0])
+        } else {
+            tile(c)
+        }
+    });
+    assert_ne!(want, picture(&tile), "the cases change the picture");
+    assert_eq!(radar.terrain_colours(), want.as_slice());
+}
+
 // spec: S-0410 Import mapping (FlashFrameTime and RadarCombatFlashTime; absent: 7 and 21)
 #[test]
 fn the_flash_times_come_from_the_rules_or_their_absent_values() {

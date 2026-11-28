@@ -191,6 +191,13 @@ impl Radar {
         }
     }
 
+    /// The terrain picture: each radar image pixel's colour before shroud
+    /// and objects (S-0410 claim 5), row-major.
+    #[cfg(test)]
+    pub(crate) fn terrain_colours(&self) -> &[Rgb] {
+        &self.terrain
+    }
+
     /// The remaining flash countdown of `id`, 0 when it does not flash.
     #[cfg(test)]
     pub(crate) fn flash_of(&self, id: ObjectId) -> i32 {
