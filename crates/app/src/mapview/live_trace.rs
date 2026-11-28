@@ -104,6 +104,9 @@ impl Live {
             format!("attached to its firer {}", self.object_text(o))
         } else if let Some(d) = a.drainer {
             format!("attached to its drainer {}", self.object_text(d))
+        } else if let Some(r) = a.ring {
+            // spec: S-0601 claim 18 (a control ring is attached to the controlled object)
+            format!("attached to {} (its control ring)", self.object_text(r))
         } else {
             "none".to_owned()
         }
