@@ -718,6 +718,28 @@ same world hash at every thousandth tick, and the same report apart from timings
 | #464 a replay keeps old effects | yes: the callbacks' effect lists grew over the replay instead of matching the live game's per-tick lists | the effects are cleared after each callback, as `Replay::run_on` (#398); signature unchanged (1fab8b3) | `a_replay_hands_each_ticks_effects_once` |
 | #465 the diagnostics skip siege seats | yes: with a siege seat, `diagnose` and the other per-house diagnostics had no row for it | new `Game::base_brains`, one brain per seat in house order (the default's brain, or the siege's base brain through the new read-only `Siege::base`); `diagnose`, `special_uses`, `antiair_probes`, `expansion_probes`, `economy_probes` and `broke_probes` use it. `Game::brains` is unchanged (the all-default AI hash uses it). The lane's field-spell observer in `crates/tools` still reads `Game::brains` (batch 16's file) (365544a) | `every_seat_has_its_diagnostic_rows` (siege and default either way round, and all siege), `a_siege_seats_rows_come_from_its_base_brain` (de39e18) |
 
+## Batch 15
+
+Issue #467 (a disguising spy keeps retrying a failed infiltration), from the lead's review of
+ce9ef6d; own design on top of #454 (batch 10), S-0510 and S-0516. Base ce9ef6d (save 228, AI game
+209, wire 13). The failing test went in first (fe4e85a), then the fix (992bf2c). AI game format 212 on the branch, 210 on main,
+in its own commit (99e1688): a saved game in which a disguiser's entry failed replays differently.
+Save and wire unchanged; no state added.
+
+**Goldens.** None moved and none was regenerated: the sim gate passes 17 of 17 with its ignored
+tests, as on the base.
+
+**Lanes**, base then after: the quick lane (seeds 7 to 14, maps 0, 2 and 8, sides 0,2 and 1,2, 48
+games) matches line for line apart from the timing lines, so no winner changed and there was nothing
+to trace. Disguising spies act in 9 of the 48 games (all with sides 0,2), but none reaches a failed
+entry. The M6c, M7a and M7b sweeps (seeds 1 to 16) match apart from the build lines (smallest
+minima 0, 1 and drain 3 on both). The AI suite with its ignored tests passes 422 on the base and
+424 after (the two new tests).
+
+| issue | confirmed | change | test |
+|---|---|---|---|
+| #467 a disguising spy keeps retrying a failed infiltration | yes: two seen enemy buildings, the first entry order not given to the world so the spy stands idle on its cell without firing; at the next think a plain spy goes for the other building (the memory's blocked pair), the disguiser clicked Capture on the failed building again, since the kept-job path of `Special::spies` skipped `Memory::ok` and `disguise_step` kept the job also with no legal click | `Special::disguise_step` returns whether the spy keeps its building: at the Enter step a spy not on its way in whose entry the memory refuses from its cell, or that no legal Capture click gives, drops its job; `Special::spies` then frees the building (unless another disguiser holds it) and the ordinary ranking chooses another. Copy and detour jobs are kept as before | `tests/spy_disguise.rs`: `a_disguiser_whose_entry_failed_goes_for_another_building` (failed on the base code first), `a_plain_spy_whose_entry_failed_goes_for_another_building`; the nine #454 tests stay green |
+
 ## Batch 16
 
 The lead's review of ce9ef6d: the AI tournament's replays (#466, #470). Tooling only
