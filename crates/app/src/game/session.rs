@@ -2638,9 +2638,11 @@ impl Session {
         }
         if down {
             // spec: S-0213 claim 16h, End of route mode (after the local player's house is defeated, route mode cannot be entered again)
-            if !self.paused && !self.route.ended {
+            if !self.paused && !self.route.ended && !self.route.held {
                 self.route.held = true;
                 self.play.route_held = true;
+                // spec: S-0519 claim 27 (no strike line in a frame drawn in route mode): the next frame is drawn without it, with no tick between (#481)
+                self.with_live(|live, inputs, scene| live.redraw(inputs, scene));
             }
             return;
         }
@@ -2649,6 +2651,8 @@ impl Session {
         }
         self.route.held = false;
         self.play.route_held = false;
+        // spec: S-0519 claim 27 (a strike line in every drawn frame outside route mode): the next frame shows it, with no tick between (#481)
+        self.with_live(|live, inputs, scene| live.redraw(inputs, scene));
         self.route.pressed = None;
         // spec: S-0213 claim 16e, The delete key (releasing the key clears the point selection)
         self.route.point = None;

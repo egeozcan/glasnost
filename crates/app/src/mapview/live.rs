@@ -386,16 +386,20 @@ pub struct InputReport {
 
 /// The line effects of one drawn frame (#93): the beams, bolts and beam
 /// flashes, in drawing order, of shown tick `tick` at detail `detail`, and
-/// the strike lines' end markers and lines (#448).
+/// the strike lines' end markers and lines (#448), `None` while no frame of
+/// the tick was drawn outside route mode (#481).
 struct DrawnLines {
     tick: i32,
     detail: u8,
     spots: [Vec<glasnost_render::spots::Spot>; 3],
-    strikes: Vec<(
-        Vec<glasnost_render::spots::Spot>,
-        Vec<glasnost_render::spots::Spot>,
-    )>,
+    strikes: Option<StrikeSpots>,
 }
+
+/// The strike lines' end markers and lines of a drawn frame.
+type StrikeSpots = Vec<(
+    Vec<glasnost_render::spots::Spot>,
+    Vec<glasnost_render::spots::Spot>,
+)>;
 
 /// One changed overlay cell's drawings, kept with the cell they were drawn
 /// from (design: render (#147)).
@@ -4524,7 +4528,7 @@ impl Live {
             return;
         }
         // spec: S-0519 claim 27 (strike lines after all the effects of S-0102 claim 2; each end marker before its line)
-        for (marker, line) in drawn.strikes.iter().cloned() {
+        for (marker, line) in drawn.strikes.iter().flatten().cloned() {
             for spots in [marker, line] {
                 if !spots.is_empty() {
                     scene.spots.push(SpotGroup {
@@ -4550,13 +4554,13 @@ impl Live {
             DetailLevel::High => 2,
         };
         let now = self.shown_tick();
+        let quirk = self.rules.quirks.ranged_draw_half_span;
         // spec: S-0316 claims 5 and 9, S-0201 claim 6 (one drawn frame per tick: the spread, bolt and activity draws are taken once per drawn frame; our client has no freeze path, so a redraw with no tick between is the same frame shown again)
         let cached = self
             .drawn_lines
             .as_ref()
             .is_some_and(|d| d.tick == now && d.detail == detail);
         if !cached {
-            let quirk = self.rules.quirks.ranged_draw_half_span;
             let cosmetic = &mut self.cosmetic;
             // spec: S-0518 claim 21 (spread draws from the unsynchronised stream: our cosmetic stream)
             let mut draw = |a: i32, b: i32| cosmetic.ranged(a, b, quirk);
@@ -4569,27 +4573,36 @@ impl Live {
                 self.rules.mode,
                 &mut draw,
             );
-            // spec: S-0519 claim 27 (not drawn while the local player is in route mode; design: render (#448): no colour draw then either, as no line is drawn)
-            let strikes = if self.route_mode {
-                Vec::new()
-            } else {
-                let over = self.rules.quirks.airstrike_line_marker_over_shroud;
-                super::strike_line::lines(&self.world, now)
-                    .into_iter()
-                    .map(|(from, to)| {
-                        // spec: S-0519 claim 27 and F8 (one inclusive ranged draw on the unsynchronised stream per line in each drawn frame, wherever the line lies)
-                        let r = draw(super::strike_line::DRAW.0, super::strike_line::DRAW.1);
-                        super::strike_line::spots(from, to, super::strike_line::colour(r), over)
-                    })
-                    .collect()
-            };
             self.drawn_lines = Some(DrawnLines {
                 tick: now,
                 detail,
                 spots: [beams, bolts, flashes],
-                strikes,
+                strikes: None,
             });
         }
+        // spec: S-0519 claim 27 (not drawn while the local player is in route mode; design: render (#448): no colour draw then either, as no line is drawn)
+        if self.route_mode {
+            return;
+        }
+        // spec: S-0519 claim 27 (a strike line in every drawn frame except in route mode): the tick's lines are taken in its first frame drawn outside route mode, also one drawn after route mode ended with no tick between (#481); the beams, bolts and flashes taken already stay as they are
+        let Some(drawn) = self.drawn_lines.as_mut().filter(|d| d.strikes.is_none()) else {
+            return;
+        };
+        let cosmetic = &mut self.cosmetic;
+        let over = self.rules.quirks.airstrike_line_marker_over_shroud;
+        let strikes = super::strike_line::lines(&self.world, now)
+            .into_iter()
+            .map(|(from, to)| {
+                // spec: S-0519 claim 27 and F8 (one inclusive ranged draw on the unsynchronised stream per line in each drawn frame, wherever the line lies)
+                let r = cosmetic.ranged(
+                    super::strike_line::DRAW.0,
+                    super::strike_line::DRAW.1,
+                    quirk,
+                );
+                super::strike_line::spots(from, to, super::strike_line::colour(r), over)
+            })
+            .collect();
+        drawn.strikes = Some(strikes);
     }
 
     /// The radiation fields' light sources (S-0525 claim 13: each field is
