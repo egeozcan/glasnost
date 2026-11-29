@@ -75,6 +75,22 @@ fn run(case: Case, frames: usize) -> Vec<Drawn> {
 
 /// [`run`] with `prep` called on the live state before each tick.
 fn run_with(case: Case, frames: usize, mut prep: impl FnMut(&mut Live)) -> Vec<Drawn> {
+    run_frames(case, frames, |live, inputs, scene, snap| {
+        prep(live);
+        live.step();
+        live.redraw(inputs, scene);
+        vec![snap(live, scene)]
+    })
+}
+
+/// Plays `case` for `ticks` turns of `turn`, which moves the live state on
+/// and redraws it as it likes, taking the drawn frames it wants with
+/// `snap`.
+fn run_frames(
+    case: Case,
+    ticks: usize,
+    mut turn: impl FnMut(&mut Live, &Inputs, &mut Scene, &dyn Fn(&Live, &Scene) -> Drawn) -> Vec<Drawn>,
+) -> Vec<Drawn> {
     let (import, catalogue, assets) = context_full(RULES, ART);
     let map = testkit::empty_map(SIZE);
     let mut r = testkit::combat_ruleset();
@@ -149,11 +165,9 @@ fn run_with(case: Case, frames: usize, mut prep: impl FnMut(&mut Live)) -> Vec<D
     );
     let mut scene = built.scene;
     let mut out = Vec::new();
-    for _ in 0..frames {
-        prep(&mut live);
-        live.step();
-        live.redraw(&inputs, &mut scene);
-        out.push(drawn(&live, &scene, d, b));
+    let snap = |live: &Live, scene: &Scene| drawn(live, scene, d, b);
+    for _ in 0..ticks {
+        out.extend(turn(&mut live, &inputs, &mut scene, &snap));
     }
     out
 }
@@ -442,5 +456,88 @@ fn no_strike_line_in_route_mode() {
                 f.tick
             );
         }
+    }
+}
+
+/// #481: route mode ended between two ticks. A frame drawn in route mode has no strike line; the
+/// next frame drawn outside it, at the same tick, has the line of F8 with its colour draw, as a
+/// frame drawn outside route mode from the start would.
+/// spec: S-0519 claim 27 (a strike line in every drawn frame except in route mode, S-0213 claim 16)
+#[test]
+fn the_strike_line_shows_once_route_mode_ends_before_the_next_tick() {
+    let case = Case {
+        laser: false,
+        designator: (3, 3),
+        building: (-4, -4),
+        over_shroud: true,
+    };
+    let frames = run_frames(case, 4, |live, inputs, scene, snap| {
+        live.route_mode = true;
+        live.step();
+        live.redraw(inputs, scene);
+        let held = snap(live, scene);
+        live.route_mode = false;
+        live.redraw(inputs, scene);
+        vec![held, snap(live, scene)]
+    });
+    for [held, released] in frames.as_chunks::<2>().0 {
+        assert_eq!(held.tick, released.tick, "one tick, two drawn frames");
+        assert_eq!(
+            held.plain.0.color, held.plain.1.color,
+            "tick {}: no line in route mode",
+            held.tick
+        );
+        assert!(
+            shown_draw(released).is_some(),
+            "tick {}: the frame drawn after route mode ends shows F8's line",
+            released.tick
+        );
+    }
+}
+
+/// #481: route mode entered and left again between two ticks, from a frame that shows the line:
+/// the frame in route mode hides it, and the frame after shows the same frame's line again (the
+/// tick's line draws are taken once, S-0316 claims 5 and 9), with every other effect as it was.
+/// spec: S-0519 claim 27 (no strike line in route mode; one colour draw per line in each drawn
+/// frame)
+#[test]
+fn the_strike_line_hides_in_route_mode_entered_between_ticks() {
+    let case = Case {
+        laser: true,
+        designator: (-4, -4),
+        building: (3, 3),
+        over_shroud: true,
+    };
+    let frames = run_frames(case, 4, |live, inputs, scene, snap| {
+        live.route_mode = false;
+        live.step();
+        live.redraw(inputs, scene);
+        let shown = snap(live, scene);
+        live.route_mode = true;
+        live.redraw(inputs, scene);
+        let held = snap(live, scene);
+        live.route_mode = false;
+        live.redraw(inputs, scene);
+        vec![shown, held, snap(live, scene)]
+    });
+    for [shown, held, again] in frames.as_chunks::<3>().0 {
+        let r = shown_draw(shown);
+        assert!(r.is_some(), "tick {}: the line", shown.tick);
+        assert_eq!(
+            held.plain.0.color, held.plain.1.color,
+            "tick {}: hidden",
+            held.tick
+        );
+        assert_eq!(
+            shown_draw(again),
+            r,
+            "tick {}: the same line again",
+            again.tick
+        );
+        assert!(
+            again.plain.1.color == shown.plain.1.color && again.dark.1.color == shown.dark.1.color,
+            "tick {}: the effects as they were",
+            again.tick
+        );
     }
 }

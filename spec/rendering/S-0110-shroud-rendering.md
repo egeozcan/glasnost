@@ -2,13 +2,13 @@
 id: S-0110
 title: Shroud and fog rendering
 topic: rendering
-revision: 12
+revision: 21
 sources-class: [decomp]
 status: approved
 approved-by: Claude (delegated by project lead)
-approved-on: 2026-10-17
+approved-on: 2026-11-29
 measurements: []
-requests: [Q-0480]
+requests: [Q-0480, Q-3445]
 supersedes: []
 ---
 
@@ -144,8 +144,8 @@ S-0111 (claim 19).
    a pixel whose shroud value is 0: that pixel stays black under a lamp. A non-zero covered value
    can be brightened, including one produced by fog.
    - Backing: `measurable` for the formula, image rectangle and action over shroud (SH4),
-     `unmeasured` for action over fog, since fog on is unreachable in skirmish. The order among
-     several glows is not fixed here (Open questions).
+     `unmeasured` for action over fog, since fog on is unreachable in skirmish. Placement, frame,
+     lifetime and the order among several glows are claim 11's.
    - Confidence: high
 
 7. **Pieces lie on the height-0 grid.** The piece of cell (*x*, *y*) is placed as if the cell were
@@ -233,6 +233,56 @@ S-0111 (claim 19).
     - Backing: `measurable` for canvas geometry and shroud replacement/transparent preservation
       (SH7); `unmeasured` for interleaved fog composition, since fog on is unreachable in skirmish
     - Confidence: high
+
+11. **Where and when a light-glow image acts.** A light-glow image belongs to one object whose
+    type names it, and is placed once, when the object enters play: a building on the tick it is
+    placed (tick *T* of S-0108 claim 5), before its build-up run starts, so that every drawn
+    frame showing the state at the end of *T* or later (S-0201 claim 6) has it; an animation or
+    projectile when it is created.
+    - *Place.* Take the object's position at that moment: for a building the centre of its whole
+      foundation at the building's height, for other kinds their own position. Its world pixel
+      (*p<sub>x</sub>*, *p<sub>y</sub>*) is S-0101 F1's, with the same height lift with which the
+      object itself is drawn (S-0101 claims 3 and 4), so the glow rises with its object on raised
+      ground. That lift is S-0101's departure from the original, not a claim of this spec about
+      the original's lift. With *W* × *H*
+      the glow image's canvas size (the size shared by all its image frames), the rectangle's
+      top-left world pixel is (*p<sub>x</sub>* − ⌊*W*/2⌋, *p<sub>y</sub>* − ⌊*H*/2⌋): each half
+      size is rounded down before it is subtracted.
+    - *Fixed on the map.* The rectangle never moves afterwards, even if the object moves, and it
+      keeps its world pixels when the view scrolls. Its part inside the battlefield view acts,
+      also when the object itself lies outside the view.
+    - *Image frame.* It always uses image frame 0 of the glow image, placed in the canvas as any
+      sprite frame is. The object's body frame plays no part, so a glow image with fewer frames
+      than the body still acts with frame 0.
+    - *States.* From placement to removal, while its object stays in play, it acts in every
+      drawn frame: during build-up, while being sold, unpowered, damaged, and over unexplored
+      ground (where claim 6 keeps a value of 0 black). It acts in the same way while the object
+      is cloaked, disguised or not drawn.
+    - *Removal.* Once its object has been removed from the game, the glow acts in no drawn frame
+      after the next logic step ends.
+    - *Order.* Several glows over one pixel act in the order their objects entered play, earliest
+      first.
+    - Backing: `measurable` (SH11) for place at height 0, the outside-the-view case, frame, the
+      build-up, sale, unpowered and damaged states, removal and order (SH4 for unexplored
+      ground). `unmeasured` for:
+      - the start on the placement tick rather than at the start of the build-up run, because
+        no capture here ties drawn frames to ticks.
+      - place above height 0, because the original's object lift differs from S-0101's and no
+        capture here separates the two.
+      - the cloaked, disguised and not-drawn states, and every claim part as it applies to
+        animations and projectiles, moving or not, because no scenario here arranges a
+        glow-casting object in those states or a glow-casting animation or projectile.
+    - Confidence: high for every `measurable` part, which covers buildings only. Medium for the
+      rest:
+      - the start, because the glow is placed as its building enters play, which S-0108 claim 5
+        puts on the placement tick.
+      - place above height 0, because the glow takes the point at which its object is drawn,
+        and the flat run ties that point to the formula.
+      - the cloaked, disguised and not-drawn states, because they change neither the object's
+        type nor its position at entry into play, from which alone the claim derives the glow,
+        and no capture covers them.
+      - animations and projectiles, including their order among other glows, because they
+        enter play by the same rule as buildings but no capture covers them.
 
 ## Formulas
 
@@ -335,7 +385,7 @@ pixel that reads light-alpha values (claim 5) is shaded with the light-alpha val
 where *a*<sub>0</sub> = 127 is the pixel's initial light-alpha value in that drawn frame, *S*<sub>*i*</sub> and
 *F*<sub>*i*</sub> are the shroud and fog rules of F1 for the pixel of *C*<sub>*i*</sub>'s shroud and
 fog piece there, and *G*<sub>1</sub> … *G*<sub>*k*</sub> the glow rule of F1 for each light-glow
-image over the pixel (their order is an open question). A rule for a nonexistent cell, or whose
+image over the pixel, in claim 11's order. A rule for a nonexistent cell, or whose
 piece does not reach the pixel or is not drawn, leaves the value unchanged. Consequences: a fog piece darkens on top of the shroud
 piece of the same cell; a lower cell's shroud piece can replace an upper cell's fog darkening
 (claim 10); and a light glow scales the result of all covers.
@@ -742,12 +792,52 @@ appears several times; that is harmless, since each check below is made within o
     expected ordinary terrain colour. Friendly-gap darkening is a separate S-0410 claim 6
     test and is not inferred from this no-field run.
 
+- **SH11 (claim 11).** Fog off. Test building: a stock glow-casting building whose named test
+  art files give its building art a foundation 2 cells wide and 3 cells deep (S-0108), so that its
+  foundation centre lies
+  neither at a cell centre nor at a foundation corner. Named test files replace its light-glow
+  image by SH4's banded rectangle with a single image frame (the body has more) and a canvas of
+  odd width and odd height. Shroud pieces use SH3's diamond image, with index 200 in the
+  fully covered piece (piece 15) and 254 throughout every other piece.
+  - Part a, place. The whole map explored. A read-only recorder records the building's
+    foundation cells and height; void a run where either is not recorded.
+    - One run on flat ground, at height 0. Observable: the top-left screen pixel where the bands
+      act, converted to world pixels. Expected: exactly the claim's formula. Falsified if it differs
+      by any pixel; the alternative of rounding the whole difference down lies one pixel up and
+      left.
+  - Part b, states. The whole map explored. Named test rules mark the test building as needing
+    power with a negative power field (needs and draws power, S-0108 Terms), large enough that
+    the house has low power with no power plant. The building enters play by a place order.
+    Captures during build-up, while it is unpowered, at low health, during the sale, and with
+    the view scrolled so that the building lies just outside it while part of the rectangle is
+    inside. Expected: the bands act at the same world pixels in every capture. Falsified if any
+    capture lacks them or shows them moved.
+    - The capture without power is taken after the build-up has ended and outside any sale,
+      with no power plant of its house in play. A read-only recorder shows, at the capture's
+      tick, that the building fails S-0405 claim 8's powered row (its house has low power and
+      its charger count *n*<sub>c</sub> is below 2) and passes the not-building-or-selling row.
+      A capture that does not meet these is void and is taken again, not counted.
+  - Part c, frame. Repeat part a's flat run with a glow image of 8 frames, each with its own
+    bands. Capture every drawn frame through the build-up, while the building is idle for 200
+    logic steps, and after damage has brought it to its damaged stage. Expected: frame 0's bands
+    only. Falsified if another frame's bands show in any capture.
+  - Part d, removal. The recorder records the logic step in which the sold building is removed,
+    and every drawn frame is captured from that step to three steps later. Expected: no
+    capture drawn after the end of the following step shows the bands. Falsified if one does.
+  - Part e, order. Two test buildings, A then B, entered play in that order, with uniform glow
+    images of value 254 (A) and 64 (B) whose rectangles overlap over an unexplored cell. Under
+    claim 6 the overlap gets 128 when A acts first and 200 when B acts first. Repeat with B
+    placed first. Observable: the shade row at overlap pixels that lie well inside the
+    unexplored cell's diamond, at least 3 pixels from its edges, where SH11's shroud pieces
+    give the value 200; matched against S-0104 claim 15.
+    Expected: the value of the earlier building's glow acting first in both runs. Falsified if
+    a run shows the other value.
+
 ## Open questions
 
-- Multiple-glow order is not specified. Creation order is a low-confidence hypothesis,
-  `unmeasured` here: SH4 uses a single glow, and no discriminating multi-glow capture is arranged.
-  Per-image truncation and saturation can make the order visible, so commutativity must not be
-  assumed. S-0104 and this spec need a common ordering rule after a distinguishing measurement.
+- Whether a light-glow image survives its object leaving play without being removed, and comes
+  back on re-entry, is not specified. Which kinds besides buildings, animations and projectiles
+  show a glow image is S-0007 claim 23's open point.
 - Which cells stop being seen with fog on belongs to S-0409's deferred fog rule (claim 19).
   The conditional rendering rules follow seen states whatever they are, but no current scenario
   observes them in skirmish.
@@ -774,6 +864,13 @@ appears several times; that is harmless, since each check below is made within o
   friendly-gap test, including the odd-negative pair and its switch, and includes a
   negative-height radar scenario. Q-0480 questions 1 to 3 are therefore reflected in the
   reviewed S-0110 and S-0410 texts; no further S-0410 companion edit is identified here.
+- Claim 11 owns where, with which image frame and when a light-glow image acts, for the
+  kinds it names. It agrees with S-0007 claim 23 (buildings and animations from their creation) and
+  answers S-0306 claim 33's open point at claim 11's medium confidence: a projectile's glow stays
+  where the projectile entered play and acts in no drawn frame after the logic step that follows
+  the projectile's removal.
+  S-0306 claim 33 and its Open
+  questions entry need a companion edit that cites claim 11 instead of leaving the point open.
 - Claims 5 and 6 here own battlefield cover and glow updates; S-0104's Terms and claim 15
   agree and own the shade-row formula, including its final cap. This is not an additional
   lighting channel or a departure from the original. Claim 6 supplies the battlefield glow

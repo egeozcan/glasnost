@@ -696,3 +696,126 @@ gain is the combined score up at least 0.02, or 12 more victories, with no pair 
 | soldiers while a new refinery waits, while the army is weak | a watch of dev-0's early loss on map 0 (seed 7, country 0, against `siege:normal`): 11 soldiers worth 2 800 from tick 4 125; the infantry line held for a refinery by a new field (528 credits, 1 741 owed) from 5 250 to 6 750; normal strikes at 7 125 with tanks; base gone at 9 964 with 2 800 credits | `Tuning::soldiers_while_paying`: while a refinery by a new field is the only reason the brain pays for its economy first and the house's army is worth less than `Tuning::floor`, the brain's holds of infantry army items are dropped and held ones resumed; the vehicle line stays held. Dev-3, stopped after two pairs: `default:hard` 0.896, `siege:normal` 0.740 (map 0 8 to 12 losses); no clear gain, reverted | `hard_trains_soldiers_while_a_new_refinery_waits` (reverted) |
 
 Three rounds in a row with no clear gain: AS9 stopped with no code kept, and cert-0 (1914.9) stands.
+
+## Batch 13
+
+The lead's review of ce9ef6d, the AI game wrapper (`crates/deterministic/ai/src/game.rs`): #462 to
+#465. Base ce9ef6d (save 228, AI game 209, wire 13). No format moves: AI game stays 209 and no
+golden moves (a faithful replay records exactly the ticks it ran and no order after its end, so
+every existing replay plays as before; the effects and the diagnostics are neither saved nor
+hashed). The failing tests went in first (7756981), one commit for all four issues since they share
+the fixture game.
+
+**Lanes**, base then after: the AI quick lane (seeds 7 to 14, maps 0, 2 and 8, sides 0,2 and 1,2,
+48 games, with `GLASNOST_AI_HASH=1000`) matches game for game: the same winner and end tick, the
+same world hash at every thousandth tick, and the same report apart from timings.
+`glasnost-sim-gate` with its ignored tests passes 17 of 17 on both.
+
+| issue | confirmed | change | test |
+|---|---|---|---|
+| #462 a finished game takes an order | yes: the issue's case (seed 5, both seats siege at hard, house 1 surrenders at tick 500) is over at 528 ticks run, and `Game::issue` then took a surrender for house 0 | `Game::issue` returns false once the game is over (S-0414 claim 8: no tick runs after the final one), so the pending orders, the replay and the hash stay as they were; orders in the end delay are still taken (31489b2) | `a_finished_game_refuses_input` |
+| #463 a replay runs past the end | yes: with a recorded length past the end, `Game::run_replay` never returned (a step after the end does nothing, #51); the test stops it at the recorded length | the loop also stops once the game is over, as `Replay::run_on`; the callback is called once per tick run, and the caller tells a shorter rerun by the returned game's replay ticks or hash. Signature unchanged (0db1474) | `a_replay_stops_at_the_final_tick` |
+| #464 a replay keeps old effects | yes: the callbacks' effect lists grew over the replay instead of matching the live game's per-tick lists | the effects are cleared after each callback, as `Replay::run_on` (#398); signature unchanged (1fab8b3) | `a_replay_hands_each_ticks_effects_once` |
+| #465 the diagnostics skip siege seats | yes: with a siege seat, `diagnose` and the other per-house diagnostics had no row for it | new `Game::base_brains`, one brain per seat in house order (the default's brain, or the siege's base brain through the new read-only `Siege::base`); `diagnose`, `special_uses`, `antiair_probes`, `expansion_probes`, `economy_probes` and `broke_probes` use it. `Game::brains` is unchanged (the all-default AI hash uses it). The lane's field-spell observer in `crates/tools` still reads `Game::brains` (batch 16's file) (365544a) | `every_seat_has_its_diagnostic_rows` (siege and default either way round, and all siege), `a_siege_seats_rows_come_from_its_base_brain` (de39e18) |
+
+## Batch 14
+
+Two siege faults from the review of `siege.rs` on ce9ef6d (#468, #469). This is our own design, and
+it plays fair (#449). Base ce9ef6d (save 228, AI game 209, wire 13). AI game format 211 is in its
+own commit (98a24ce). The siege's state drops its second script, and its replays play differently.
+Save 228 and wire 13 are unchanged. Each failing test went in before its fix: 5b9b94b before
+b9c87a2, and 991562c before e762ee3.
+
+**Goldens.** None moved.
+
+**Lanes**, base then after:
+- **Quick lane** (default script; seeds 7 to 14, maps 0, 2 and 8, sides 0,2 and 1,2, 48 games):
+  every file is byte-equal apart from timing lines, with the same winners and ticks.
+- **Cert round** (maps 0, 2 and 8, seeds 15 to 18, cap 27 000, 720 games, the six entrants):
+  - `siege:hard` 1914.9 to 1926.1 (211-21-8 to 213-19-8; 149 end / 62 worth to 147 / 66).
+  - Order-free 1894.8 to 1903.2.
+  - Head-to-head, won-lost-drawn, base to after: `default:easy` 47-0-1 to 48-0-0, `default:normal`
+    44-0-4 to 42-0-6, `default:hard` 39-1-8 to 41-1-6, `siege:easy` 45-1-2 to 46-1-1,
+    `siege:normal` 36-6-6 to 36-6-6.
+  - Default-against-default games keep their hashes.
+
+| item | confirmed | change | test |
+|---|---|---|---|
+| #468 siege strikes bypass the base's reservations | Yes, on the synthetic M7b skirmish. Beta plays siege at normal, and a disc hits its tank near home. The base sends the tank away. Once it stands at its goal with the disc still overhead, the next strike attack-moves it, at tick 158, within the base's hold. The base's filters (#434, #445) see only the orders of its own think. The siege's `busy` set holds only the orders left, and `free` asks neither watch. | `air_attack::Watch::holds`, `bomber::Watch::reserves`, and `Brain::reserved` and `Brain::keeps_order` are read-only. The siege leaves a reserved unit out of its army: it is not counted, not sent, and not kept in `Army::out`. Every siege order then passes the two filters at the end of its think. | `tests/siege_air.rs`: `a_unit_kept_back_from_the_air_does_not_go_on_the_strike` (failed on the base code first). `bomber.rs`: `a_job_reserves_its_unit_while_the_filter_keeps_it_from_attacks` |
+| #469 siege reads state from a script that never thinks | Yes. (1) Hard with a barracks, refinery and factory and no harvester sells out. With the latch set and the proceeds in hand, the soldiers beside the harvesters still order a soldier. (2) Once the yard and every building are lost, the siege's home moves to a far surviving unit, (17, 51), not the yard's cell, (17, 39). | The siege asks the base brain's script (`Brain::script`, read-only) and drops its second one. So it sees the sell-out latch, the remembered home and the spent field. | `siege.rs`: `hard_spends_no_sale_proceeds_beside_the_harvesters` and `a_lost_yard_keeps_the_siege_home` (both failed on the base code first) |
+
+## Batch 15
+
+Issue #467 (a disguising spy keeps retrying a failed infiltration), from the lead's review of
+ce9ef6d; own design on top of #454 (batch 10), S-0510 and S-0516. Base ce9ef6d (save 228, AI game
+209, wire 13). The failing test went in first (fe4e85a), then the fix (992bf2c). AI game format 212 on the branch, 210 on main,
+in its own commit (99e1688): a saved game in which a disguiser's entry failed replays differently.
+Save and wire unchanged; no state added.
+
+**Goldens.** None moved and none was regenerated: the sim gate passes 17 of 17 with its ignored
+tests, as on the base.
+
+**Lanes**, base then after: the quick lane (seeds 7 to 14, maps 0, 2 and 8, sides 0,2 and 1,2, 48
+games) matches line for line apart from the timing lines, so no winner changed and there was nothing
+to trace. Disguising spies act in 9 of the 48 games (all with sides 0,2), but none reaches a failed
+entry. The M6c, M7a and M7b sweeps (seeds 1 to 16) match apart from the build lines (smallest
+minima 0, 1 and drain 3 on both). The AI suite with its ignored tests passes 422 on the base and
+424 after (the two new tests).
+
+| issue | confirmed | change | test |
+|---|---|---|---|
+| #467 a disguising spy keeps retrying a failed infiltration | yes: two seen enemy buildings, the first entry order not given to the world so the spy stands idle on its cell without firing; at the next think a plain spy goes for the other building (the memory's blocked pair), the disguiser clicked Capture on the failed building again, since the kept-job path of `Special::spies` skipped `Memory::ok` and `disguise_step` kept the job also with no legal click | `Special::disguise_step` returns whether the spy keeps its building: at the Enter step a spy not on its way in whose entry the memory refuses from its cell, or that no legal Capture click gives, drops its job; `Special::spies` then frees the building (unless another disguiser holds it) and the ordinary ranking chooses another. Copy and detour jobs are kept as before | `tests/spy_disguise.rs`: `a_disguiser_whose_entry_failed_goes_for_another_building` (failed on the base code first), `a_plain_spy_whose_entry_failed_goes_for_another_building`; the nine #454 tests stay green |
+
+## Batch 16
+
+The lead's review of ce9ef6d: the AI tournament's replays (#466, #470). Tooling only
+(`crates/tools`), notes in [ai-scripts.md](../dev/ai-scripts.md) (*The tournament*). No game,
+AI or save change: save 228, AI game 209 and wire 13 unchanged, no golden moves. Base ce9ef6d.
+Each failing test went in before its fix: 6819db2 before 1cef2b5, 75d2e74 before 9687911.
+
+**Lanes**, base then after: a fixture tournament (three default entrants, both fixture grounds,
+seed 1, 24 games) and a small install one (easy against hard, map 0, seed 7, cap 9 000, 4 games).
+Each report is byte-equal apart from the new line naming the replay command. `ai-replay` of
+fixture game 13 and install game 2 ends on the report's hash. Sim gate 17 of 17 with ignored tests.
+
+| issue | confirmed | change | test |
+|---|---|---|---|
+| #466 the tournament's replays cannot be played by the command it names | yes: on the base, `glasnost-headless replay` of a fixture tournament's `game-000.replay` stops with "saved under rules synthetic-skirmish, but the rules given are synthetic" (the testkit's sim-only replay); and the replay holds the AI seats, not orders | fixed (1cef2b5): `glasnost-headless ai-replay FILE` (`ai_tournament::replay`) takes the ground from the replay's map name (a fixture ground's name, or `install map N`: listing index N of `GLASNOST_GAME_DIR`'s install under the shell's `GLASNOST_PLAY_FIXES`; the rules hash is checked) and reruns the saved seats through `Game::run_replay`, printing the report's line form ending on the hash. The report and the module doc name it; the plain `replay` refuses a replay with AI houses and names it | `tests/ai_tournament.rs`: `the_named_replay_command_plays_a_tournament_replay_to_the_reported_hash` (through the binary, both fixture grounds, 8 games; failed on the base) |
+| #470 a reused output folder keeps old or failed games' replays | yes: on the base, 8 games then 4 into one folder leave `game-004` to `game-007.replay` | fixed (9687911): `run_on` removes the old report, then each managed replay (`game-` plus three or more digits plus `.replay`) that is not a successful game of this run, then writes the replays and the report; other files stay | `a_reused_output_folder_keeps_only_this_runs_replays` (8 then 4 games, with three user files kept), `a_failed_game_leaves_no_replay_at_an_earlier_successful_number` (the second ground's 4 games fail on a rerun); both failed on the base |
+
+## Batch 17
+
+The lead's review of batches 13 to 16: #471 to #474 and the B13 seam in the skirmish lane. Base
+165bc32 (save 228, AI game 210, wire 13). Each failing test went in before its fix. **Formats:** AI
+game 212 on main (213 on the branch, in its own commit 223f5d1; B14 took 211 first): Easy seats now step aside under a slow bomber, so an AI replay
+of such a game resolves differently, and the air step keeps one more field. Save and wire are
+unchanged. **Goldens:** the six AI duel goldens move from tick 1, because they hash the AI's state
+with the world and that state gained a field. Each keeps its length, and the skirmish golden does
+not move. Regenerated in their own commit (65964a7).
+
+**Lanes**, base then after:
+
+- The quick lane (seeds 7 to 14, maps 0, 2 and 8, sides 0,2 and 1,2, 48 games) matches line for
+  line apart from the timing lines.
+- In the Easy lane (both seats `default:easy`; seeds 7 and 8, the same maps and sides, 12 games),
+  4 games move and no winner changes. Each first differs at an air step's Move order (#472), traced
+  with `GLASNOST_AI_HASH=1` and `GLASNOST_AI_OBJS`:
+  - seed 7, sides 1,2, map 0: tick 28088, house 1's vehicle 12168;
+  - map 2: tick 20078, vehicle 4341;
+  - map 8: tick 24758, vehicle 6589;
+  - seed 8, sides 1,2, map 2: tick 13411, house 0's infantry 4433.
+- The M6c, M7a and M7b sweeps (seeds 1 to 16) match.
+- In the fixture tournament (24 games), Elo moves from hard 1611.9, normal 1522.1 and easy 1366.0
+  to 1604.9, 1531.3 and 1363.8. Order-free Elo moves from 1582.5, 1540.4 and 1377.0 to 1592.8,
+  1529.6 and 1377.6. This comes from the new house order (#474). `ai-replay` of games 0, 9 and 22
+  ends on the report's hash.
+- The AI suite with its ignored tests passes 429 on the base and 433 after. The sim gate passes 17
+  of 17 on both, the after run with the regenerated goldens.
+
+| issue | confirmed | change | test |
+|---|---|---|---|
+| #471 the disguise copy source is not checked as the house sees it, nor for a legal click | yes: with a pawn nearer the spy shown disguised as one of the spy's own house's kind, and a plain one farther, the spy went for the building (Capture) instead of copying the farther pawn | fixed (32ddc00): `disguise::source` takes the eligible units in view within reach, nearest first, judged by what the house is shown (`shown_as_disguise`: a unit shown disguised counts by its disguise), and returns the first that the memory allows and that a legal Attack click gives | `tests/spy_disguise.rs`: `a_spy_copies_the_nearest_clickable_infantry_as_the_house_sees_it` (failed on the base, aacb93b); the #454 and #467 tests stay green |
+| #472 the air step's "consecutive" ignores the seat's cadence | yes: an Easy seat's unit under a slow bomber never stepped aside (13 acting thinks, no step) | fixed (0bc6c30): `Watch` keeps the tick of the module's last think; an overhead observation counts as consecutive only if it was made at that think and within one Easy period, so an Easy seat's next acting think counts and an interrupted encounter starts again | `tests/air_step.rs`: `an_easy_seats_unit_under_a_slow_bomber_steps_aside`, `an_interrupted_encounter_is_not_consecutive_at_easy` (both failed on the base, e359e68) |
+| #473 the shroud gate compares too little | yes: a test-only script acting on a hidden observation it kept from an earlier think passed the old gate | fixed (880842b): the gate keeps the paired seats across ticks and runs until each level has planned at least twice, comparing across a later active think; the real scripts pass at every difficulty | `tests/scripts.rs`: `the_shroud_gate_catches_a_script_acting_on_a_kept_hidden_observation` (`should_panic`; did not panic on the base, 4bf1436) |
+| #474 the tournament's house order follows the entrant order | yes: the earlier-listed entrant was always house 0 | fixed (978e83b): a pair's first entrant sits in house (start XOR country), so each entrant has each house, start and country twice and any two of the three in all four combinations once; house order is aliased with the start-by-country interaction | `tests/ai_tournament.rs`: `each_pair_plays_both_house_orders_independently_of_start_and_country` (failed on the base, 5e6ade2), `a_game_is_credited_to_the_entrant_in_each_house` (passes on the base too) |
+| B13 seam: the lane's field spells skip siege seats | yes: with a default and a siege seat, the field-spell observer saw house 0 only | fixed (95b4a85): the observer reads `Game::base_brains` through `field_spell_brains` | `skirmish_lane.rs`: `tests::the_field_spells_sample_a_siege_house` (failed on the base, 9a95711) |

@@ -492,7 +492,9 @@ impl Scene {
 
     /// Every item (index into [`Scene::items`], draw order) whose image has a
     /// non-transparent pixel at world pixel `(x, y)`, shadows included: the
-    /// debug trace of what covers a screen point.
+    /// debug trace of what covers a screen point. Transparency is the
+    /// compositor's (#479): index 0 is transparent except inside a tile
+    /// diamond's shape.
     pub fn items_at(&self, x: i32, y: i32, top: i32) -> Vec<usize> {
         let covers = |item: &Item| {
             item.copies(top).any(|c| {
@@ -500,9 +502,13 @@ impl Scene {
                 if x < l || y < t || x >= r || y >= b {
                     return false;
                 }
+                let (ix, iy) = (x - l, y - t);
+                // spec: S-0104 claim 6 (entry 0 is transparent in every row); S-0010 claim 22 (a
+                // diamond has no transparent index), as `Frame::draw` paints them
+                let diamond = matches!(c.paint, Paint::Diamond(_) | Paint::LitDiamond(_));
                 self.images[c.image as usize]
-                    .get((x - l) as u32, (y - t) as u32)
-                    .is_some_and(|v| v != 0)
+                    .get(ix as u32, iy as u32)
+                    .is_some_and(|v| v != 0 || (diamond && compose::in_diamond(ix, iy)))
             })
         };
         (0..self.items.len())
@@ -657,6 +663,74 @@ mod tests {
         assert_eq!(pick(&s, 1, 0, 0), Some(1));
         // Outside every image: nothing.
         assert!(s.items_at(5, 0, 0).is_empty());
+    }
+
+    /// #479: the debug pixel trace follows the compositor's transparency rule. A tile diamond
+    /// paints palette index 0 inside its diamond shape, so the trace lists it there; outside the
+    /// shape (a corner of the 60 × 29 box) index 0 stays transparent, and an ordinary sprite's
+    /// index 0 is transparent everywhere.
+    /// spec: S-0010 claim 22 (a diamond's 900 pixels have no transparent index), S-0104 claim 6
+    /// (entry 0 is transparent in every row)
+    #[test]
+    fn items_at_lists_a_diamond_where_index_zero_is_painted() {
+        use compose::{DIAMOND_ROWS, DIAMOND_WIDTH, Shade};
+        let view = View {
+            origin: (0, 0),
+            size: (DIAMOND_WIDTH as u32, DIAMOND_ROWS as u32),
+            reference: compose::DEPTH_REFERENCE,
+        };
+        let pixel = |f: &Frame, x: i32, y: i32| f.color[(y * DIAMOND_WIDTH + x) as usize];
+        let empty = Scene::default().compose(&view, &Filter::default(), &ComposeQuirks::default());
+        for (paint, diamond) in [
+            (Paint::Diamond(0), true),
+            (Paint::LitDiamond(Shade::new(0, 1, 1000)), true),
+            (Paint::Row(0), false),
+        ] {
+            let mut s = Scene::default();
+            let zeros = s.add_image(
+                IndexedImage::new(
+                    DIAMOND_WIDTH as u32,
+                    DIAMOND_ROWS as u32,
+                    vec![0; (DIAMOND_WIDTH * DIAMOND_ROWS) as usize],
+                )
+                .unwrap(),
+            );
+            s.add_row([0xF800; 256]);
+            s.items.push(Item {
+                image: zeros,
+                x: 0,
+                y: 0,
+                test: DepthTest::Ignore,
+                depth: ItemDepth::Profile {
+                    profile: Profile::Flat,
+                    bias: 0,
+                    companion: None,
+                },
+                paint,
+                group: Group::Tiles,
+                provisional: false,
+                object: None,
+                stack: None,
+            });
+            let f = s.compose(&view, &Filter::default(), &ComposeQuirks::default());
+            // (30, 0) is inside row 0 of the diamond (columns 28 to 31); (0, 0) is outside it.
+            assert_eq!(
+                pixel(&f, 30, 0) != pixel(&empty, 30, 0),
+                diamond,
+                "{paint:?}: the compositor paints index 0 inside the diamond only for a diamond"
+            );
+            assert_eq!(
+                pixel(&f, 0, 0),
+                pixel(&empty, 0, 0),
+                "{paint:?}: the corner"
+            );
+            assert_eq!(
+                s.items_at(30, 0, 0),
+                if diamond { vec![0] } else { vec![] },
+                "{paint:?}: the trace inside the diamond"
+            );
+            assert!(s.items_at(0, 0, 0).is_empty(), "{paint:?}: the corner");
+        }
     }
 
     /// A one-pixel item at world pixel (0, 0) with depth bias `bias` (smaller is nearer).

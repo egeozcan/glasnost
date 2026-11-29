@@ -2,9 +2,11 @@
 //! placeholder sidebar): the point grid, the radar image and the terrain
 //! picture are worked out once per game, the arrivals are observed after
 //! every tick, and the pixels are composed for the controlled house when the
-//! sidebar draws. The point colours come from the cells' tile radar colours
-//! only (claim 9's tile case); terrain objects, bridges and overlays do not
-//! colour their points yet.
+//! sidebar draws. The point colours follow claim 9's precedence table for
+//! the game's first picture: terrain objects, resources and other overlays
+//! without a sprite, list position 239 and the tile colour. A bridge cell and
+//! an overlay with a sprite keep the tile colour until the frame radar
+//! colour's storage is specified (Q-3442).
 //!
 //! The cell each pixel shows (F3) is pure in the grid, the image and
 //! `quirks.radar_pixel_cell_shift`, so it is worked out once per game too:
@@ -23,12 +25,13 @@ use std::sync::Arc;
 
 use glasnost_map::{CellXY, Footprint, Theater};
 use glasnost_rules::sim_econ::EconFields;
+use glasnost_sim::combat::effects::Effect;
 use glasnost_sim::econ::minimap::{
     self, Arrivals, Bits, Grid, Image, PointSource, RadarColour, Rgb, View,
 };
 use glasnost_sim::econ::{radar, shroud, victory};
 use glasnost_sim::rules::{Kind, SimRules};
-use glasnost_sim::world::{HouseId, Object, ObjectId, Pos, World};
+use glasnost_sim::world::{HouseId, Layer, Object, ObjectId, Pos, World};
 
 /// The radar map's size in pixels (S-0410 Constants).
 pub const SIZE: (i32, i32) = (140, 108); // spec: S-0410 Constants (radar map 140 × 108 pixels)
@@ -40,12 +43,49 @@ pub(crate) const DISPLAY_BITS: Bits = Bits([5, 6, 5]); // spec: S-0410 Terms (5 
 /// The colour of a house index the colour list lacks (our placeholder).
 const NO_HOUSE_COLOUR: Rgb = [160, 160, 160]; // nocite: placeholder colour of our viewer
 
+/// The two game-wide flash rules values of S-0410 claim 10, in ticks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FlashTimes {
+    /// The flash frame time *F*.
+    pub frame: i32,
+    /// The combat flash time a hurt object's countdown is set to.
+    pub combat: i32,
+}
+
+impl Default for FlashTimes {
+    /// The values of rules without either entry.
+    fn default() -> Self {
+        Self {
+            frame: 7,   // spec: S-0410 Import mapping (FlashFrameTime absent: 7)
+            combat: 21, // spec: S-0410 Import mapping (RadarCombatFlashTime absent: 21)
+        }
+    }
+}
+
+impl FlashTimes {
+    /// The flash times of a ruleset's game-wide values (S-0410 Import
+    /// mapping: `[General] FlashFrameTime` and `RadarCombatFlashTime`, each
+    /// at its absent value when the rules lack it).
+    pub fn of(general: &glasnost_rules::sim_econ::EconGeneral) -> Self {
+        let absent = Self::default();
+        Self {
+            frame: general.flash_frame_time.unwrap_or(absent.frame),
+            combat: general.radar_combat_flash_time.unwrap_or(absent.combat),
+        }
+    }
+}
+
 /// The radar state of one game.
 pub struct Radar {
     grid: Grid,
     img: Image,
     terrain: Vec<Rgb>,
     arrivals: Arrivals,
+    /// The flash rules values (S-0410 claim 10).
+    flash_times: FlashTimes,
+    /// Each flashing object's remaining countdown, at least 1 (S-0410
+    /// claim 10; when it starts and how it counts: Q-3441).
+    flashes: BTreeMap<ObjectId, i32>,
     /// Each house's colour, by house index (S-0410 claim 8).
     colours: Vec<Rgb>,
     /// The neutral fallback colour (S-0410 claim 8, S-0516 claim 38).
@@ -65,10 +105,27 @@ impl Radar {
     /// has no usable cell. `neutral` is the fixed neutral fallback colour
     /// of an ownerless radar object and of a disguise without a disguise
     /// house ([`super::load::Loaded::neutral_radar_colour`]).
+    ///
+    /// No overlay type has a loaded sprite here; [`Radar::new_with`] takes
+    /// the list positions of those that have one.
     pub fn new(
         w: &World,
         theater: Theater,
         tile_colours: &BTreeMap<CellXY, Rgb>,
+        colours: Vec<Rgb>,
+        neutral: Rgb,
+    ) -> Option<Self> {
+        Self::new_with(w, theater, tile_colours, &BTreeSet::new(), colours, neutral)
+    }
+
+    /// [`Radar::new`] where the overlay types at the list positions in
+    /// `overlay_sprites` have a loaded sprite
+    /// ([`super::load::Loaded::overlay_sprites`]).
+    pub fn new_with(
+        w: &World,
+        theater: Theater,
+        tile_colours: &BTreeMap<CellXY, Rgb>,
+        overlay_sprites: &BTreeSet<u8>,
         colours: Vec<Rgb>,
         neutral: Rgb,
     ) -> Option<Self> {
@@ -81,11 +138,11 @@ impl Radar {
             if !w.cells.usable(c) {
                 continue;
             }
-            // spec: S-0410 claim 9 (the tile case: the first tile radar colour of the tile cell)
-            let colour = minimap::point_colour(PointSource::Tile {
+            let tile = PointSource::Tile {
                 colour: tile_colours.get(&c).copied(),
                 snow,
-            });
+            };
+            let colour = minimap::point_colour(point_source(w, c, tile, overlay_sprites));
             for (u, v) in minimap::cell_points(grid.a, grid.b, grid.lw, c) {
                 if (0..grid.w).contains(&u) && (0..grid.n).contains(&v) {
                     points[(v * grid.w + u) as usize] = colour;
@@ -100,6 +157,8 @@ impl Radar {
             img,
             terrain,
             arrivals: Arrivals::default(),
+            flash_times: FlashTimes::default(),
+            flashes: BTreeMap::new(),
             colours,
             neutral,
             cells,
@@ -115,6 +174,85 @@ impl Radar {
             Some(h) => self.arrivals.observe(w, h, &self.grid, &self.img),
             None => self.arrivals = Arrivals::default(),
         }
+    }
+
+    /// The arrivals observed so far (S-0410 claim 8).
+    pub fn arrivals(&self) -> &Arrivals {
+        &self.arrivals
+    }
+
+    /// Observes into `arrivals`, kept apart from the radar's own, after a
+    /// tick of another copy of the game (design: render (#482): a rejoined
+    /// game's history replayed beside it).
+    pub fn observe_into(&self, arrivals: &mut Arrivals, w: &World, house: HouseId) {
+        arrivals.observe(w, house, &self.grid, &self.img);
+    }
+
+    /// Puts `arrivals` in place of the radar's own (design: render (#482):
+    /// those of a replayed history that met the game).
+    pub fn adopt_arrivals(&mut self, arrivals: Arrivals) {
+        self.arrivals = arrivals;
+    }
+
+    /// Uses the rules' flash times (S-0410 claim 10 and Import mapping);
+    /// a new radar has their absent values.
+    pub fn set_flash_times(&mut self, times: FlashTimes) {
+        self.flash_times = times;
+    }
+
+    /// Counts the flashes on by one tick, the tick whose reported effects
+    /// are `effects` (S-0410 claim 10).
+    ///
+    /// design: render (Q-3441): every countdown first loses one, and one
+    /// that reaches 0 ends; then each reported hit that took health sets
+    /// its object's countdown to the combat flash time, whoever owns the
+    /// object (only the shown house's objects are drawn inverted). The
+    /// countdown the picture after a hit's tick reads is so the combat
+    /// flash time, and the last tick it shows is the one where it is 1.
+    pub fn count_flashes(&mut self, effects: &[Effect]) {
+        self.flashes.retain(|_, t| {
+            *t -= 1;
+            *t >= 1
+        });
+        let combat = self.flash_times.combat;
+        if combat < 1 {
+            // design: render (Q-3441): a combat flash time below 1 starts no flash
+            return;
+        }
+        for e in effects {
+            if let Effect::Hit { id, health, .. } = e
+                && health.1 < health.0
+            {
+                self.flashes.insert(*id, combat);
+            }
+        }
+    }
+
+    /// Puts `colours` in place of the houses' radar colours (tests whose
+    /// synthetic import gives every house one placeholder colour).
+    #[cfg(test)]
+    pub(crate) fn set_house_colours(&mut self, colours: Vec<Rgb>) {
+        self.colours = colours;
+        *self.kept.borrow_mut() = None;
+    }
+
+    /// The terrain picture: each radar image pixel's colour before shroud
+    /// and objects (S-0410 claim 5), row-major.
+    #[cfg(test)]
+    pub(crate) fn terrain_colours(&self) -> &[Rgb] {
+        &self.terrain
+    }
+
+    /// The remaining flash countdown of `id`, 0 when it does not flash.
+    #[cfg(test)]
+    pub(crate) fn flash_of(&self, id: ObjectId) -> i32 {
+        self.flashes.get(&id).copied().unwrap_or(0)
+    }
+
+    /// Ends every flash (a game the radar did not see tick, whose hits it
+    /// does not know).
+    pub fn end_flashes(&mut self) {
+        self.flashes.clear();
     }
 
     /// The radar map of `house` as RGBA pixels of [`SIZE`]: black outside
@@ -189,13 +327,15 @@ impl Radar {
                 .copied()
                 .unwrap_or(NO_HOUSE_COLOUR)
         };
-        let flash = |_| 0;
+        // spec: S-0410 claim 10 (an object's remaining flash countdown; 0 when it does not flash)
+        let flash = |id: ObjectId| self.flashes.get(&id).copied().unwrap_or(0);
         let view = View {
             house,
             house_colour: &colour,
             neutral: self.neutral,
             flash: &flash,
-            flash_frame_time: 1, // nocite: no object flashes in the viewer yet
+            // spec: S-0410 claim 10 and Import mapping (the flash frame time F)
+            flash_frame_time: self.flash_times.frame,
             bits: DISPLAY_BITS,
             // spec: S-0410 claim 6 (the radar shares S-0110's quirks.shroud_on_flat_grid)
             on_flat_grid: glasnost_render::shroud::ShroudQuirks::default().shroud_on_flat_grid,
@@ -398,6 +538,66 @@ impl Readers {
             (Some(&a), Some(&b)) => &self.of[a as usize..b as usize],
             _ => &[],
         }
+    }
+}
+
+/// The source of the point colour of usable cell `c` (S-0410 claim 9): the
+/// first matching row of the claim's precedence table, `tile` (the tile
+/// row) when none matches. `overlay_sprites` holds the list positions of
+/// the overlay types with a loaded sprite.
+fn point_source(
+    w: &World,
+    c: CellXY,
+    tile: PointSource,
+    overlay_sprites: &BTreeSet<u8>,
+) -> PointSource {
+    // spec: S-0410 claim 9 (row 1: a cell that holds a terrain object, the pale yellow)
+    let terrain_object = w
+        .cells
+        .list(c, Layer::Ground)
+        .iter()
+        .any(|&x| w.obj(x).is_some_and(|o| o.kind == Kind::Terrain));
+    if terrain_object {
+        return PointSource::TerrainObject;
+    }
+    if w.cells.is_bridge(c) {
+        // design: render (Q-3442): a high-bridge cell, which counts as a bridge here under either
+        // reading of claim 9's bridge row, needs its sprite's frame radar colour, whose storage is
+        // not specified; it keeps the tile colour until it is
+        return tile;
+    }
+    let Some(cell) = w.cells.cell(c) else {
+        return tile;
+    };
+    if cell.overlay == glasnost_map::NO_OVERLAY {
+        return tile;
+    }
+    let r = w.rules();
+    let resource = r
+        .overlays
+        .get(usize::from(cell.overlay))
+        .is_some_and(|o| o.tiberium);
+    // spec: S-0410 claim 9 and T1 (an overlay at list position 239 counts as absent, under quirks.overlay_list_position_rules)
+    let counts = minimap::overlay_rule(
+        u32::from(cell.overlay),
+        resource,
+        u32::from(cell.overlay_data),
+        r.quirks.overlay_list_position_rules,
+    );
+    if counts.is_none() {
+        return tile;
+    }
+    if overlay_sprites.contains(&cell.overlay) {
+        // design: render (Q-3442): an overlay with a sprite takes its sprite's frame radar colour,
+        // whose storage is not specified; it keeps the tile colour until it is
+        return tile;
+    }
+    if resource {
+        // spec: S-0410 claim 9 (a resource whose type has no sprite: the grey-yellow)
+        PointSource::ResourceWithoutSprite
+    } else {
+        // spec: S-0410 claim 9 (another overlay type without a loaded sprite gives (0, 0, 0))
+        PointSource::Overlay([0, 0, 0])
     }
 }
 

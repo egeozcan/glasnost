@@ -10,10 +10,13 @@
 mod air_common;
 
 use air_common::*;
+use glasnost_ai::scripted::THINK_PERIOD;
+use glasnost_ai::scripts::Seat;
 use glasnost_map::CellXY;
 use glasnost_sim::orders::{self, Order};
 use glasnost_sim::rules::{Behaviour, Kind};
 use glasnost_sim::testkit;
+use glasnost_sim::world::{AiDifficulty, AiSeat};
 use glasnost_sim::world::{ObjectId, Target, World};
 
 /// Where FLAKT stands, from Beta's home: within 30 cells, on the usable
@@ -185,6 +188,90 @@ fn a_unit_under_a_slow_bomber_is_not_ordered_at_every_think() {
     );
     let ordered = log.iter().filter(|(_, o)| !o.is_empty()).count();
     assert!(ordered <= 3, "{ordered} of {} thinks: {log:?}", log.len());
+}
+
+/// Whether Beta's default script at easy plans in tick `t`: one of its
+/// think ticks, and one of every `EASY_EVERY` of them (`brain.rs`, #449).
+fn easy_acts(t: i32) -> bool {
+    glasnost_ai::scripted::thinks_at(BETA, t)
+        && t.div_euclid(THINK_PERIOD)
+            .rem_euclid(glasnost_ai::brain::EASY_EVERY)
+            == 0
+}
+
+/// Runs `ticks` ticks of the scene with Beta playing the default script
+/// at easy, its orders issued; `each` runs before every tick with the
+/// world, the disc and the count of easy's acting thinks so far, this one
+/// included. Returns Beta's orders to FLAKT at each acting think.
+fn easy_run(ticks: i32, mut each: impl FnMut(&mut World, ObjectId, ObjectId, usize)) -> Log {
+    let (mut w, x, d) = scene();
+    let seat = AiSeat {
+        script: AiSeat::DEFAULT_SCRIPT,
+        difficulty: AiDifficulty::Easy,
+    };
+    let mut s = Seat::start(seat, &w, &glasnost_ai::fixture_m7b::map(), BETA);
+    let mut log = Vec::new();
+    let mut acting = 0;
+    for _ in 0..ticks {
+        let acts = easy_acts(w.tick);
+        acting += usize::from(acts);
+        each(&mut w, x, d, acting);
+        let out = s.think(&w, None, &mut ());
+        if acts {
+            log.push((w.tick, orders_to(&out, x)));
+        }
+        for o in out {
+            orders::issue(&mut w, BETA, o);
+        }
+        testkit::run(&mut w, 1);
+    }
+    log
+}
+
+/// The disc's shots of [`brain_run`]: every [`EVERY`] ticks while FLAKT
+/// is in reach, counted from the run's start.
+fn shots_every(w: &mut World, x: ObjectId, d: ObjectId, n: &mut i32) {
+    if *n % EVERY == 0 && in_reach(w, d, x) {
+        shoot(w, d, x);
+    }
+    *n += 1;
+}
+
+// design: own AI (#472, #443, #449): at easy the special part plans on one of every three think ticks; a slow attacker still over the unit at the next acting think is recognized as at normal, so the unit steps aside (consecutive observations are judged on the seat's own cadence).
+#[test]
+fn an_easy_seats_unit_under_a_slow_bomber_steps_aside() {
+    let quiet = moves(&easy_run(600, |_, _, _, _| {}));
+    let mut n = 0;
+    let log = easy_run(600, |w, x, d, _| shots_every(w, x, d, &mut n));
+    assert!(log.len() >= 2, "two acting thinks: {log:?}");
+    let fresh: Vec<CellXY> = moves(&log)
+        .into_iter()
+        .filter(|c| !quiet.contains(c))
+        .collect();
+    assert!(!fresh.is_empty(), "it is sent aside: {log:?}");
+}
+
+// design: own AI (#472, #443): an encounter broken off at an acting think (the disc no longer aims at the unit then) does not count as consecutive: the disc over the unit at the acting thinks before and after the break is not taken for a slow attacker until it is seen over it at two acting thinks in a row.
+#[test]
+fn an_interrupted_encounter_is_not_consecutive_at_easy() {
+    let quiet = moves(&easy_run(600, |_, _, _, _| {}));
+    let mut n = 0;
+    let log = easy_run(600, |w, x, d, acting| {
+        shots_every(w, x, d, &mut n);
+        // At easy's second acting think the disc aims at nothing: no air attack is seen then.
+        if acting == 2 && easy_acts(w.tick) {
+            w.obj_mut(d).unwrap().target = None;
+        }
+    });
+    let fresh = |o: &Vec<Order>| o.iter().filter_map(move_cell).any(|c| !quiet.contains(&c));
+    let first = log.iter().position(|(_, o)| fresh(o));
+    let Some(first) = first else {
+        panic!("it is sent aside later: {log:?}");
+    };
+    assert!(
+        first >= 3,
+        "not before the fourth acting think (index {first}): {log:?}"
+    );
 }
 
 // design: own AI (#443): a unit of another house under a slow air unit of the AI house is never ordered by its brain.

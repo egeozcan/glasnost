@@ -1069,8 +1069,13 @@ impl Special {
                 if let Some(b) = kept
                     && Self::enemy_player(w, house, w.obj(b).and_then(|o| o.owner))
                 {
-                    self.disguise_step(w, house, id, b, out);
-                    continue;
+                    if self.disguise_step(w, house, id, b, out) {
+                        continue;
+                    }
+                    // design: own AI (#467): a released building is free again for the ordinary ranking, unless another disguiser holds it
+                    if !self.spy_jobs.jobs.values().any(|j| j.building == b) {
+                        taken.retain(|&x| x != b);
+                    }
                 }
             }
             let free = if disguiser {
@@ -1103,8 +1108,9 @@ impl Special {
                 continue;
             };
             if disguiser {
-                taken.push(b);
-                self.disguise_step(w, house, id, b, out);
+                if self.disguise_step(w, house, id, b, out) {
+                    taken.push(b);
+                }
                 continue;
             }
             if let Some(orders) = click_if(w, house, id, b, &[Action::Capture]) {
@@ -1126,7 +1132,10 @@ impl Special {
     /// One think of disguiser `id` bound for building `b` (`disguise`,
     /// #454): copy a seen infantry unit of the owner while its disguise does
     /// not fool the owner, else (or with none to copy) go in, round the
-    /// seen detectors once per disguise.
+    /// seen detectors once per disguise. Returns whether the spy keeps
+    /// the building: an entry it is not on its way in for, and that its
+    /// memory refuses from this cell or no legal click gives, releases the
+    /// building (#467), so that [`Special::spies`] ranks the others.
     fn disguise_step(
         &mut self,
         w: &World,
@@ -1134,10 +1143,10 @@ impl Special {
         id: ObjectId,
         b: ObjectId,
         out: &mut Vec<Order>,
-    ) {
+    ) -> bool {
         use crate::disguise::{self, Job, Step};
         let Some(victim) = w.obj(b).and_then(|o| o.owner) else {
-            return;
+            return false;
         };
         let tick = w.tick;
         let mut job = match self.spy_jobs.jobs.remove(&id) {
@@ -1159,7 +1168,7 @@ impl Special {
                     || (age <= disguise::ROUND_TIME && disguise::walking(w, id, c))
                 {
                     self.spy_jobs.jobs.insert(id, job);
-                    return;
+                    return true;
                 }
             } else if !job.rounded
                 && let Some(c) = disguise::round_cell(w, house, id, b, victim)
@@ -1176,7 +1185,7 @@ impl Special {
                 job.at = tick;
                 job.rounded = true;
                 self.spy_jobs.jobs.insert(id, job);
-                return;
+                return true;
             }
         } else {
             job.rounded = false;
@@ -1186,15 +1195,17 @@ impl Special {
                     || (age <= disguise::COPY_TIME && disguise::copying(w, id, src))
                 {
                     self.spy_jobs.jobs.insert(id, job);
-                    return;
+                    return true;
                 }
                 if !job.tried.contains(&src) {
                     job.tried.push(src);
                 }
             }
             let memory = &self.memory;
+            // design: own AI (#471): a candidate whose cursor gives no attack gives way to the next nearest, rather than sending the spy in undisguised
             if let Some(src) = disguise::source(w, house, id, victim, &job.tried, |x| {
                 memory.ok(w, id, Target::Object(x))
+                    && click_if(w, house, id, x, &[Action::Attack]).is_some()
             }) && let Some(orders) = click_if(w, house, id, src, &[Action::Attack])
             {
                 out.extend(orders);
@@ -1202,19 +1213,25 @@ impl Special {
                 job.step = Step::Copy(src);
                 job.at = tick;
                 self.spy_jobs.jobs.insert(id, job);
-                return;
+                return true;
             }
         }
         // design: own AI (#454): fooling the owner, or with nothing to copy, the spy goes in (undisguised as before when nothing is in sight)
         job.step = Step::Enter;
-        if !disguise::entering(w, id, b)
-            && let Some(orders) = click_if(w, house, id, b, &[Action::Capture])
-        {
+        if !disguise::entering(w, id, b) {
+            // design: own AI (#467): an entry the spy did not take from this cell, as a plain spy's is judged (Memory::ok), or one no legal click gives, releases the building
+            if !self.memory.ok(w, id, Target::Object(b)) {
+                return false;
+            }
+            let Some(orders) = click_if(w, house, id, b, &[Action::Capture]) else {
+                return false;
+            };
             out.extend(orders);
             self.offer_use(Use::Spy, out);
             job.at = tick;
         }
         self.spy_jobs.jobs.insert(id, job);
+        true
     }
 
     /// Whether the house sees an enemy building with a worthwhile

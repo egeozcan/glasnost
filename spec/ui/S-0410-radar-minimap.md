@@ -2,13 +2,13 @@
 id: S-0410
 title: Radar and minimap (when radar is available, what the radar map shows and how it is coloured)
 topic: ui
-revision: 20
+revision: 24
 sources-class: [decomp, design]
 status: approved
 approved-by: Claude (delegated by project lead)
-approved-on: 2026-10-15
+approved-on: 2026-11-29
 measurements: []
-requests: [Q-0110, Q-0112, Q-0277, Q-0331, Q-0417, Q-0480]
+requests: [Q-0110, Q-0112, Q-0277, Q-0331, Q-0417, Q-0480, Q-3441, Q-3442]
 supersedes: []
 ---
 
@@ -43,7 +43,8 @@ house as S-0409 defines (Terms); a gap field that is not hostile to *H* is a *fr
 - **Frame radar colour.** The 8-bit triple (channel values 0 to 255) that a sprite stores with each of its
   image frames as that image frame's colour on the radar map. It is stored data, not computed from the
   image frame's picture and not looked up in a palette. An image frame that the sprite does not have, or a type
-  with no loaded sprite, has the frame radar colour (0, 0, 0). No spec of the project owns this stored field yet; it belongs to the sprite file's format.
+  with no loaded sprite, has the frame radar colour (0, 0, 0). Claim 17 says where the sprite file
+  stores it.
 - **Radar building.** A building whose type has the radar flag (Import mapping).
 - **Radar outage.** A per-house countdown in ticks during which the house has no radar.
   S-0513 claim 15 owns which houses receive a weather storm's outage, its duration and the
@@ -100,8 +101,8 @@ house as S-0409 defines (Terms); a gap field that is not hostile to *H* is a *fr
   from the types of the four radar-object kinds.
 - **Radar recheck.** The re-evaluation of a house's radar against claim 1 (claim 2).
 - **Flash frame time, combat flash time.** Two game-wide rules values in ticks (Import mapping).
-- **Radar flash countdown.** A per-object countdown in ticks, set to the combat flash time when the
-  object is hurt (combat specs). Claim 10 says what it changes on the radar map.
+- **Radar flash countdown.** A per-object countdown in ticks. Claim 16 says what starts it and how
+  it runs down, claim 10 what it changes on the radar map.
 
 - **Radar cursor target.** The listed object picked at the pointer's radar pixel, or the cell
   obtained from F3 when no object is listed there (claim 12). This is an input target, not
@@ -400,7 +401,7 @@ The halving belongs to the tile colour only: the other colours are used as given
      fallback cases (the colour cases are not yet confirmed by observation)
 
 10. **Flash under attack.** An object of the house *H* whose radar map is shown, while its radar flash countdown runs
-    (it is set to the combat flash time when the object is hurt, combat specs) is drawn with its
+    (claim 16) is drawn with its
     colour inverted (each channel value *c* of *k* bits replaced by 2^*k* − 1 − *c*, Terms *radar colour*) in every
     drawn frame whose tick has
     trunc((*t* − 1) / *F*) odd, where *t* is the countdown's remaining ticks and *F* the flash
@@ -410,7 +411,8 @@ The halving belongs to the tile colour only: the other colours are used as given
     - Backing: `measurable` (scenario R7; part D for a negative *F*). The original's failure
       at *F* = 0 is `unmeasured`: no scenario deliberately runs the division-by-zero case.
       Our no-inversion alternative and importer warning are design requirements, not oracle claims
-    - Confidence: medium for the inversion and the phase; low for when the countdown is set
+    - Confidence: medium for the inversion and the phase (claim 16 rates what starts the
+      countdown and how it runs down)
 
 11. **Radar events and the view outline.** Radar events (S-0011, claim 32), beacons (markers that
     players place on the map) and the outline that marks the battlefield view's part of the map are
@@ -526,6 +528,90 @@ The halving belongs to the tile colour only: the other colours are used as given
     be reproduced by assigning zero zoom duration or by pausing events whenever radar is off.
     - Backing: `measurable` (scenario R13 C to E)
     - Confidence: high
+
+16. **What starts the radar flash countdown, and how it runs down (Q-3441).** Let *C* be the combat
+    flash time (Import mapping, an integer). Here, as in claims 6 to 10, an object is a radar object
+    (Terms): only those have a countdown that the radar map can show.
+    - *Starts.* The countdown starts on an object in two cases. First, a hit (S-0302 claim 1) starts
+      it when the hit's reported result (S-0302 claim 12) is *unchanged*, *now yellow*, *now red* or
+      *now dead*, except a berserk hit (S-0302 claim 10), which starts nothing whether it reports
+      *unchanged* or, in that claim's excepted cases, *unaffected*. The reported result decides, not
+      the change of health or the delivered amount: a cyborg's crippling hit reports *now red* and
+      starts it (S-0302 claim 15), and so does a healing hit on an undemolishable building, which
+      takes 1 health and so reports a result of claim 12 (S-0302 claim 7). A hit that reports
+      *unaffected* starts nothing: on any object other than an undemolishable building, a hit that
+      the versus value or another rule brings to 0 and a healing hit (even one that raised health)
+      and every hit that S-0302 claim 8 stops. A hit that reports *post-mortem* starts nothing
+      either, so the hit that begins a delayed kill (S-0302 claim 16) leaves the countdown as it
+      was. This is the one known skirmish observable of that result (Changes for other specs).
+      Beyond the result, the source, the warhead and the houses play no part: a hit from the
+      object's own house or an ally, gas, a death weapon's blast, a superweapon's detonation, a
+      train's hit (S-0210 claim 10) and a hit that ignores defences start it by the same rule. A
+      crushed object takes no hit and leaves play at once (S-0210 claim 4), so no countdown of it
+      ever shows. A change of health that is not a hit (repair, self-healing) starts nothing.
+      Second, a *select group* press that is not a repeat (S-0214 claim 33) starts it on every
+      member of the group that the local player's house owns and that is on the map, whether or not
+      the member can be selected. A repeat, *add group*, *make group* and *centre group* start
+      nothing.
+    - *Restart.* A start while the countdown runs sets it to the full time again, as a first start
+      would. Nothing else changes or stops a running countdown.
+    - *Running down.* A countdown started while the tick number (S-0201 claim 1) is *s* has, in a
+      frame drawn while the tick number is *m*, the remaining time *t* = *C* − (*m* − *s*) ticks. It
+      runs while *t* ≥ 1 and has ended once *t* ≤ 0. A hit lands while its tick runs with the tick
+      number *n*, and every frame drawn after it shows the tick number *n* + 1 or later, so the first
+      such frame has *t* = *C* − 1. A *select group* press is handled between ticks, so a frame drawn
+      before the next tick has *t* = *C*. The countdown loses one per tick, not per drawn frame,
+      and stands still while the tick number does (a freeze, claim 10).
+    - *Carry-over.* The countdown belongs to the object and runs down in ticks whatever the object
+      does. It keeps running through a change of owner, while the object is carried or inside a
+      building, and while it is cloaked or disguised. Each drawn frame applies claim 10 to the
+      object's owner at that time: an object hurt while another house owned it flashes for the rest
+      of its countdown once the house *H* whose radar map is shown owns it, and stops flashing when
+      *H* loses it. A disguise changes only the colour that claim 8 gives, and the inversion acts on
+      that colour. While the object is not on the radar map (claim 7), nothing shows, but the ticks
+      still count.
+    - *Combat flash time of 0 or less.* With *C* ≤ 0 no start ever makes the countdown run, so
+      nothing flashes. The other results of the hit are unchanged. This is the original; it needs
+      no departure.
+    - Backing: `measurable` (scenario R15, and R7 part A for a plain hit and the remaining time).
+      `unmeasured`, each with its reason: that no other event starts or stops the countdown (no
+      scenario can try every event of the game); the start by gas, a death weapon's blast, a
+      superweapon's detonation, a train's hit and a hit that ignores defences (each needs its own
+      owning spec's setup, and the rule they follow is the same reported result that R15 tests with
+      force-fire and radiation); a hit from an allied house (R15 has no allied house, and the rule
+      it follows is the one that R15 tests with hits from the object's own house); the *select
+      group* start on a member that another house owns or that cannot be selected (no setup here
+      makes a member change owner or become unselectable while it keeps the group number); the start
+      by a hit reported *now dead* (the object is then dying, and no scenario here keeps a recorder
+      reading of an object through its killing hit); the crushing case (it follows from S-0210 claim
+      4, whose own backing applies)
+    - Confidence: high for a hit reported *unchanged*, *now yellow* or *now red* starting the
+      countdown, with force-fire from the object's own house and radiation as tested sources, for
+      *unaffected* hits of the kinds R15 tests (a versus value of 0 %, healing) not starting it, the
+      restart, the remaining-time formula and *C* ≤ 0. Medium for the other rows of S-0302 claim 8
+      (the same *unaffected* rule, not tested row by row), the start by a hit reported *now dead*
+      (it shows only while the object stays in play), the berserk and *post-mortem* exceptions, the
+      crippling and undemolishable-building cases, the other sources, the *select group* start and
+      who it reaches, the presses that start nothing, the carry-over cases, the crushing case, and
+      that no other event starts or stops it.
+
+17. **Where the sprite file stores the frame radar colour (Q-3442).** A sprite file begins with an
+    8-byte file header and then holds one 24-byte entry per image frame, the entry of image frame
+    *k* (counted from 0) starting at byte 8 + 24*k* of the file. Bytes 12, 13 and 14 of an entry,
+    counted from 0, hold the image frame's frame radar colour (Terms): red, green and blue in that
+    order, each an unsigned 8-bit channel value. Byte 15 is not read for the radar and has no effect
+    on it. The triple is used as stored, 8 bits per channel and with no palette lookup, for every
+    sprite that claim 9 takes a frame radar colour from: an overlay's, a resource's and a bridge's
+    (for a bridge, the image frame and the cells stay as claim 9 gives them). Where claim 9 and
+    table T1 exchange the green and blue channels for an overlay, the exchange acts on this stored
+    triple. The radar reads only the entry, never the image frame's pixel data, so an image frame
+    with no pixel data gives the colour that its entry stores. An image frame that the file does not
+    have gives (0, 0, 0) (Terms), with claim 9's backing for that case.
+    - Backing: `measurable` (scenario R16)
+    - Confidence: high for the bytes, the channel order, the absent palette lookup and the empty
+      image frame, for overlay and resource sprites. Medium for byte 15 having no effect. For a
+      bridge sprite the same layout holds at medium, and which image frame and cells apply keeps
+      claim 9's low confidence
 
 **Table C1. Radar cursor frames** (claims 12 and 13). Ranges are inclusive. The ordinary
 rows apply only to actions admitted by claim 12. Shroud affects the presentation choice,
@@ -831,7 +917,7 @@ any intervening tick during a freeze.
 | Rules, infantry, vehicle, aircraft or building type section, `Invisible` | invisible (claim 7) | boolean | no |
 | Rules, infantry, vehicle, aircraft or building type section, `RadarVisible` | radar-visible (claim 7) | boolean | no |
 | Rules, `[General]`, `FlashFrameTime` | flash frame time *F* (claim 10) | integer, ticks | 7 (engine default) |
-| Rules, `[General]`, `RadarCombatFlashTime` | combat flash time (claim 10) | integer, ticks | 21 (engine default) |
+| Rules, `[General]`, `RadarCombatFlashTime` | combat flash time *C* (claims 10 and 16) | integer, ticks | 21 (engine default) |
 | Rules, `[General]`, `Radar` + `EventSpeed` | zoom contraction speed *S* (F9) | floating number or percent, stored single precision; pixels per drawn frame | 1 pixel per drawn frame |
 | Rules, `[General]`, `Radar` + `EventMinRadius` | minimum zoom radius *M* (F9) | integer, pixels | 5 pixels |
 | Rules, `[General]`, `Radar` + `EventRotationSpeed` | initial angular speed *Ω* (F9) | floating number or percent, stored single precision; radians per drawn frame | 0.10000000149011612 radians per drawn frame |
@@ -1146,7 +1232,7 @@ cannot reach its distinguishing states is recorded as inconclusive, not as confi
   attacked vehicle's radar pixel, remaining flash countdown and tick number in each drawn frame
   (read-only recorder). Expected: while the countdown is positive, exactly F5's odd quotients
   invert each display-precision channel; all other ticks show the normal house colour. The
-  countdown starts at the imported combat flash time when hurt and runs down in ticks.
+  remaining countdown follows claim 16: *C* − 1 in the first frame drawn after the hit.
   A differing channel, phase, countdown start or duration falsifies claim 10; merely alternating
   with the right period but the wrong phase does not pass. Part B: a
   human vehicle attacks an enemy vehicle that the map pre-places within weapon range; Expected:
@@ -1349,7 +1435,80 @@ cannot reach its distinguishing states is recorded as inconclusive, not as confi
   do not infer its colour from the terrain or another object's pixel. S-0103 scenario PN
   independently tests the definition-to-RGB conversion.
 
+- **R15 (claim 16; Q-3441).** Common setup. Named test data: an override section gives the
+  combat flash time a long value (300 ticks, a test value) and defines the test types and
+  weapons below. The test warheads affect allies, so a hit from the subject's own house is not
+  stopped by S-0302 claim 8's ally rule. A read-only recorder logs, in every drawn frame, the
+  tick number, each subject's remaining flash countdown (or that it is not running), its owner,
+  health and reported hit results, and the radar map is captured in every drawn frame. Subjects
+  are human objects in explored open ground. Unless a part says otherwise, hits come from a
+  second human object by scripted force-fire, and a subject has had no hit before the part
+  begins. Parts: (a) one nonlethal hit; (b) a hit by a test warhead whose versus value for the
+  subject's armour is 0 %; (c) a test healing weapon fired at a subject that the map places at
+  half health (map data, so no earlier hit); (d) a second nonlethal hit about 100 ticks after a
+  first, the first taking the subject's health below half its strength but not below the red
+  ratio's share of it, and the second below that share (test damage, with the override section
+  giving the red ratio the test value 0.25); (e) the subject drives into a radiation site that a
+  scripted force-fire of a test radiation weapon left on an empty cell; (f) on a subject whose
+  type is not immune to psionics, a hit by a test berserk warhead from an enemy computer object
+  that the map places on guard, which fires on its own when the subject enters its range; (g)
+  the subject in a control group, then a *select group* press, a second press within 800 ms (a
+  repeat), and about 50 ticks later an *add group*, a *make group* and a *centre group* press,
+  each about 20 ticks apart; in another run the press while a second member is carried in a
+  transport; (h) an enemy vehicle hurt by human fire is taken over by a human mind-control unit
+  50 ticks later; (i) a hurt infantry subject enters a transport 20 ticks after the hit and
+  leaves it 40 ticks later, and in another run enters a garrisonable building and leaves it the
+  same way; (j) part (a) with the combat flash time 0 in one run and −5 in another; (k) a
+  subject whose test type can cloak is hurt, then cloaks, and uncloaks 50 ticks later; (l) in a
+  run with the combat flash time 30 (a test value), the human builds a building of a test type
+  eligible for a delayed kill with a 1-cell foundation (S-0302 scenario D13's test data),
+  force-fire hits bring its health low, and at least 40 ticks after the last of them one hit by
+  a test warhead that causes delayed kills takes its remaining health; (m) a test healing weapon
+  fired at a full-health building whose test type is undemolishable and which the human has
+  built; (n) a lethal hit on a human infantry subject whose test type is a cyborg and that is
+  not prone; (o) a still test vehicle of a disguise-when-still type, set up as in S-0302
+  scenario D23 part (h), takes a hit of 5 health and takes a disguise again once its lockout
+  ends.
+  Expected, with *C* the test value: (a), (d), (e) a countdown with *t* = *C* − (*m* − *n*) in every
+  frame drawn at tick number *m* after a hit in the tick numbered *n*, restarted at the second hit
+  in (d), whose hits report *now yellow* and *now red*, and at each radiation hit in (e) that
+  reports *unchanged* or worse; (b), (c), (f) no countdown, with the hit reported as *unaffected*,
+  *unaffected* and *unchanged*; (l) the countdown of the earlier hits has ended, and the
+  delayed-kill hit, reported as *post-mortem*, starts none in the frames from it until the delayed
+  kill's expiry hit; (g) *t* = *C* − (*m* − *s*) on the member on the map from the press with tick
+  number *s*, not restarted by the repeat or by the *add group*, *make group* or *centre group*
+  press, and none on the carried member; (h) the countdown keeps running through the takeover if the
+  takeover's own hit is recorded as *unaffected*, and restarts at it if that hit is recorded with
+  any result that starts it, and from the first frame after it the vehicle's pixel inverts in
+  exactly the frames that claim 10's phase selects while *t* ≥ 1; (i), (k), (o) the countdown loses
+  one per tick while carried, inside the building, cloaked or disguised, and afterwards shows the
+  remaining *t* that the formula gives; (j) no countdown runs and nothing flashes; (m), (n) a
+  countdown from the hit, which reports *unchanged* in (m) and *now red* in (n). Any other start,
+  remaining time or carry-over falsifies claim 16. A run in which a subject takes an unplanned hit
+  is void and repeated.
+- **R16 (claim 17; Q-3442).** Common setup. Named test art: one test sprite file for a test overlay
+  type (not at a list position of table T1) and one for a test resource type, each with several
+  image frames whose entries store invented, distinct values in bytes 12, 13 and 14 (for example
+  (200, 40, 8), (8, 200, 40), (40, 8, 200)), and one image frame with no pixel data. A test bridge
+  sprite stores a distinct triple in image frame 0 and other triples in its other image frames. Byte
+  15 is 0 in one run and 255 in another. Place each overlay and resource kind in explored cells
+  whose image frames select each test frame, and a high bridge on flat ground, in a theater whose
+  brightness is 1. Observable: the colour of each cell's radar pixels, at display precision, read as
+  in R6: at a scale of 2 or more, at pixels whose footprint lies inside one cell, so that no mean of
+  claim 5 mixes colours. Expected: for the overlay and resource cells, the stored triple read as
+  red, green, blue and converted to display precision (Terms, *radar colour*), the same in both
+  runs, and the stored colour for the image frame with no pixel data. For the bridge cells, image
+  frame 0's triple read the same way (claim 9, low confidence). Falsified by an exchanged or
+  palette-derived channel, a change with byte 15, (0, 0, 0) for the image frame with no pixel data.
+  A bridge cell that shows another of the bridge sprite's triples concerns claim 9's image-frame
+  choice, not the byte layout, and a bridge cell showing a tile colour concerns which cells count as
+  a bridge (R6 part F).
+
 ## Open questions
+
+Q-3441 and Q-3442 are answered by claims 16 and 17. No requested part remains open; scenarios R15
+and R16 are proposed, not run. Claim 17 describes the sprite file's format, so a later formats
+spec for that file may take it over.
 
 Q-0480 is answered jointly: S-0110 claim 8 already owns the shroud candidates for both
 height signs; claim 6 here explicitly applies them to radar shroud and friendly-gap tests,
@@ -1401,6 +1560,16 @@ within skirmish scope.
   was not checked.
 - Whether a terrain object really colours its cell (claim 9) or the test picks something else:
   scenario R6 part B with a lone tree on clear ground decides.
+
+## Changes for other specs
+
+- **S-0302 claim 16.** It says that the *post-mortem* result of a delayed-kill hit has no known
+  observable in a skirmish. Claim 16 here gives that case one, because the building stays in play
+  and on the radar map: the hit starts no radar flash countdown, where a hit reporting *unchanged*
+  or worse would (scenario R15 part l). Proposed wording for that place: "For the hit that begins
+  a delayed kill, its one known skirmish observable is the radar flash countdown, which it does not
+  start (S-0410 claim 16)." Its backing can then cite S-0410 scenario R15 part l. S-0302 claim 12's
+  *post-mortem* case, a target that its own reactions take out of play, is not affected.
 
 ## Questions for the project lead
 

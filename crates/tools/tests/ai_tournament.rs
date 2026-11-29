@@ -59,6 +59,145 @@ fn the_same_options_give_the_same_report() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The per-game hashes of a report, by game number (failed games have
+/// none).
+fn report_hashes(report: &str) -> std::collections::BTreeMap<usize, String> {
+    report
+        .lines()
+        .filter_map(|l| {
+            let (n, rest) = l.trim_start().split_once(' ')?;
+            let n: usize = n.parse().ok()?;
+            let (_, hash) = rest.rsplit_once(", hash ")?;
+            Some((n, hash.trim().to_owned()))
+        })
+        .collect()
+}
+
+/// `glasnost-headless ai-replay FILE`, without a game dir: its exit code
+/// and its standard output.
+fn ai_replay(file: &std::path::Path) -> (Option<i32>, String) {
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_glasnost-headless"))
+        .arg("ai-replay")
+        .arg(file)
+        .env_remove("GLASNOST_GAME_DIR")
+        .output()
+        .expect("glasnost-headless runs");
+    (
+        out.status.code(),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+    )
+}
+
+// design: own AI (#466): the tournament names a command that plays its replays: `glasnost-headless ai-replay FILE` picks the fixture ground from the replay, reruns the saved AI seats and reaches the report's final hash
+#[test]
+fn the_named_replay_command_plays_a_tournament_replay_to_the_reported_hash() {
+    let dir =
+        std::env::temp_dir().join(format!("glasnost-ai-tournament-466-{}", std::process::id()));
+    let mut o = options(2, &dir);
+    // Both fixture grounds, so the command has to pick the right one.
+    o.maps = vec![1, 0];
+    let report = ai_tournament::run(&o, None).expect("runs");
+    assert!(
+        report.contains("glasnost-headless ai-replay"),
+        "the report names the replay command:\n{report}"
+    );
+    let hashes = report_hashes(&report);
+    assert_eq!(hashes.len(), 8, "{report}");
+    for (n, hash) in &hashes {
+        let file = dir.join("replays").join(format!("game-{n:03}.replay"));
+        let (code, out) = ai_replay(&file);
+        assert_eq!(code, Some(0), "game {n}: {out}");
+        assert!(
+            out.contains(&format!("hash {hash}")),
+            "game {n}: the replay ends on the report's hash {hash}:\n{out}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The file names in `dir`, sorted.
+fn names_in(dir: &std::path::Path) -> Vec<String> {
+    let mut v: Vec<String> = std::fs::read_dir(dir)
+        .expect("a folder")
+        .map(|e| {
+            e.expect("an entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    v.sort();
+    v
+}
+
+/// The user's own files in a reused replays folder: none is a managed
+/// `game-NNN.replay`.
+const USER_FILES: [&str; 3] = ["notes.txt", "game-best.replay", "my-game-001.replay"];
+
+/// `game-000.replay` … for these game numbers, then the user's files,
+/// sorted.
+fn expected(games: &[usize]) -> Vec<String> {
+    let mut v: Vec<String> = games
+        .iter()
+        .map(|n| format!("game-{n:03}.replay"))
+        .chain(USER_FILES.iter().map(|s| (*s).to_owned()))
+        .collect();
+    v.sort();
+    v
+}
+
+// design: own AI (#470): a reused output folder holds exactly the replays of the current report's successful games; the user's other files stay
+#[test]
+fn a_reused_output_folder_keeps_only_this_runs_replays() {
+    let dir = std::env::temp_dir().join(format!(
+        "glasnost-ai-tournament-470a-{}",
+        std::process::id()
+    ));
+    let replays = dir.join("replays");
+    std::fs::create_dir_all(&replays).expect("a folder");
+    for f in USER_FILES {
+        std::fs::write(replays.join(f), b"mine").expect("a user file");
+    }
+    let mut o = options(2, &dir);
+    // Two seeds: 8 games.
+    o.seeds = vec![3, 4];
+    let first = ai_tournament::run(&o, None).expect("runs");
+    assert_eq!(report_hashes(&first).len(), 8, "{first}");
+    assert_eq!(names_in(&replays), expected(&[0, 1, 2, 3, 4, 5, 6, 7]));
+    // One seed into the same folder: 4 games.
+    o.seeds = vec![3];
+    let second = ai_tournament::run(&o, None).expect("runs");
+    assert_eq!(report_hashes(&second).len(), 4, "{second}");
+    assert_eq!(names_in(&replays), expected(&[0, 1, 2, 3]));
+    for f in USER_FILES {
+        assert_eq!(std::fs::read(replays.join(f)).expect("kept"), b"mine");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// design: own AI (#470): a game that fails in a rerun leaves no replay at its number, even where an earlier run's game of that number succeeded
+#[test]
+fn a_failed_game_leaves_no_replay_at_an_earlier_successful_number() {
+    let dir = std::env::temp_dir().join(format!(
+        "glasnost-ai-tournament-470b-{}",
+        std::process::id()
+    ));
+    let replays = dir.join("replays");
+    let o = options(2, &dir);
+    let mut grounds = ai_tournament::fixture_grounds();
+    let first = ai_tournament::run_on(&o, &grounds).expect("runs");
+    assert_eq!(report_hashes(&first).len(), 8, "{first}");
+    let all: Vec<String> = (0..8).map(|n| format!("game-{n:03}.replay")).collect();
+    assert_eq!(names_in(&replays), all);
+    // The second ground's games now fail: its countries are unknown.
+    grounds[1].countries = ["Nowhere".into(), "Nowhere".into()];
+    let second = ai_tournament::run_on(&o, &grounds).expect("runs");
+    assert_eq!(second.matches("failed:").count(), 4, "{second}");
+    assert_eq!(report_hashes(&second).len(), 4, "{second}");
+    assert_eq!(names_in(&replays), all[..4]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn the_ratings_follow_the_games_in_order() {
     // Nothing played: everyone at the start.
@@ -71,6 +210,74 @@ fn the_ratings_follow_the_games_in_order() {
     assert_eq!(ai_tournament::by_worth([200, 300]), GameResult::B);
     assert_eq!(ai_tournament::by_worth([0, 0]), GameResult::Draw);
     assert_eq!(ai_tournament::by_worth([1, 0]), GameResult::A);
+}
+
+// design: own AI (#474, #449): the house order (which entrant is house 0, and so on which think phase) is balanced on its own: for every pair, ground and seed, each entrant plays each house, each start and each country in two of the four games, and every two of the three meet in each of their four combinations once
+#[test]
+fn each_pair_plays_both_house_orders_independently_of_start_and_country() {
+    let mut o = options(1, &std::env::temp_dir());
+    o.entrants.push(AiSeat::DEFAULT);
+    o.seeds = vec![1, 2];
+    let jobs = ai_tournament::jobs(&o, 2);
+    assert_eq!(
+        jobs.len(),
+        2 * 2 * 3 * 4,
+        "four games per pair, ground and seed"
+    );
+    for ground in 0..2 {
+        for &seed in &o.seeds {
+            for p in 0..3 {
+                for q in p + 1..3 {
+                    // Entrant p's (house, start, country) in each game of the pair.
+                    let seen: Vec<[u8; 3]> = jobs
+                        .iter()
+                        .filter(|j| j.ground == ground && j.seed == seed)
+                        .filter(|j| (j.a, j.b) == (p, q) || (j.a, j.b) == (q, p))
+                        .map(|j| {
+                            let house0 = j.a == p;
+                            let flip = |x: bool| u8::from(if house0 { x } else { !x });
+                            [u8::from(!house0), flip(j.swap_start), flip(j.swap_side)]
+                        })
+                        .collect();
+                    assert_eq!(seen.len(), 4, "{p} v {q}: {seen:?}");
+                    for (x, y) in [(0, 1), (0, 2), (1, 2)] {
+                        let mut combos: Vec<(u8, u8)> = seen.iter().map(|s| (s[x], s[y])).collect();
+                        combos.sort_unstable();
+                        assert_eq!(
+                            combos,
+                            vec![(0, 0), (0, 1), (1, 0), (1, 1)],
+                            "{p} v {q} on ground {ground} seed {seed}: {seen:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+// design: own AI (#474): a game with the later-listed entrant in house 0 is credited to the entrants as they sat: its win raises that entrant, in the Elo and in the report's table
+#[test]
+fn a_game_is_credited_to_the_entrant_in_each_house() {
+    // Entrant 1 in house 0 beats entrant 0 in house 1.
+    let games = vec![played(1, 0, 1, GameResult::A)];
+    let r = ai_tournament::ratings(2, &games);
+    assert!(r[1] > r[0], "{r:?}");
+    let o = options(1, &std::env::temp_dir());
+    let results: Vec<Result<ai_tournament::Played, String>> = games.into_iter().map(Ok).collect();
+    let report = ai_tournament::report(&o, &ai_tournament::fixture_grounds(), &results);
+    let row = |name: &str| {
+        report
+            .lines()
+            .find(|l| l.starts_with(name))
+            .unwrap_or_else(|| panic!("no row for {name} in\n{report}"))
+            .split_whitespace()
+            .skip(2)
+            .take(4)
+            .collect::<Vec<_>>()
+    };
+    // games, won, drawn, lost
+    assert_eq!(row("default:hard"), vec!["1", "1", "0", "0"], "{report}");
+    assert_eq!(row("default:easy"), vec!["1", "0", "0", "1"], "{report}");
 }
 
 #[test]

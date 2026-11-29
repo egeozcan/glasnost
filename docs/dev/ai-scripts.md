@@ -19,7 +19,11 @@ tuning of our own opponent or tooling (`design: own AI (#449)` or `nocite`).
 A script decides only on what it sees. `tests/scripts.rs`
 (`every_script_decides_only_on_what_it_sees`) checks it for every script and every difficulty:
 two worlds that differ only by an enemy unit on a cell the house has not explored give the same
-orders over a think period, and a think tick falls within it.
+orders tick by tick. Two copies of the starting seat, one for each world, are kept across the
+ticks, so what a copy stores at one think is still in it at the next, and the game runs on until
+two ticks at which the seat really plans have been compared (at easy one think tick in three,
+#473). A test-only script that keeps a hidden observation and acts on it one think later fails
+the gate (`the_shroud_gate_catches_a_script_acting_on_a_kept_hidden_observation`).
 
 ## The registry
 
@@ -266,6 +270,12 @@ its own plan, and keeps the army for itself. Every number is tuning (`design: ow
 - **The hunt (hard).** Once every enemy start has been seen and no enemy building is in sight,
   each unit goes to the nearest seen enemy, else the nearest cell the house does not see, so the
   game ends by victory (S-0414 claim 3) and not at the tournament's cap.
+- **The base's state and reservations** (#468, #469). The siege asks the brain's own script, the
+  one that thinks, for the house's view. So it reads the sell-out latch, the remembered home and
+  the spent field as the base keeps them. A unit the brain reserves is no unit of the army while
+  it is. A reserved unit is one kept back from an air attacker (#434), or a stalled jumpjet sent
+  round or kept home (#445). It is not counted for a strike, not sent, and not kept out. Every
+  siege order passes the brain's two filters for those units.
 
 **Fair play.** It reads the house's view only: its own objects, the enemies it sees
 (`Script::seen_enemies`, the default's shroud filter) and what it remembers of them, the cells it
@@ -841,7 +851,11 @@ left it: no code of AS9's is kept, and cert-0 (1914.9) stands. What the rounds s
 - **Entrants:** `entrants=key:level,…` (default the default script at easy, normal and hard).
 - **Games:** every pair of entrants on every ground (`maps=`: fixture grounds 0 and 1, or the
   install's map indices with `game=install`), seed (`seeds=1-4` or a list), start assignment and
-  side assignment: four games per pair, ground and seed, in that fixed order. On the install the
+  side assignment: four games per pair, ground and seed, in that fixed order. The pair's first
+  entrant sits in house 0 when its start and country are both the first or both the second, and
+  in house 1 otherwise (#474): each entrant plays each house, start and country twice, and any two
+  of the three come in all four combinations once. Four games cannot also separate house order
+  from the start-by-country interaction. On the install the
   two sides are the first open country of each of `sides=a,b` (default the first two sides).
 - **The cap:** `ticks=` (default 27 000). A game the victory rules end (S-0414) is won by its
   winner. At the cap, each house's worth is the cost field (S-0403 claim 2) summed over its live
@@ -861,3 +875,25 @@ left it: no code of AS9's is kept, and cert-0 (1914.9) stands. What the rounds s
   `threads=` is; `tests/ai_tournament.rs` checks it on the fixture) and one replay per game,
   `replays/game-NNN.replay`, to `out=` (default `local-lane/ai-issues/b9/tournament/`).
   The worker threads are in the tool only; each game is its own world.
+- **A reused `out=` folder** (#470): before writing, a run removes the old `report.txt` and every
+  managed replay in `replays/` (a file named `game-` plus three or more digits plus `.replay`)
+  that is not a successful game of this run, then writes this run's replays and report. So the
+  managed replays are exactly the successful games of the current report: none left past a
+  shorter run's last game, and none at the number of a game that failed this time. Any other
+  file in the folder (another name, a folder) is left alone.
+- **Playing a replay again** (#466): `glasnost-headless ai-replay FILE`
+  (`ai_tournament::replay`). A tournament replay holds the setup with each house's AI seat
+  (script and difficulty), not the houses' orders, so the AI plays the game again through
+  `Game::run_replay`. The command prints the game's line in the report's form, ending on the
+  first 16 digits of the state hash (and the full hash on a second line), so it can be checked
+  against `report.txt`; `tests/ai_tournament.rs` does that through the binary on the fixture.
+  The plain `glasnost-headless replay` plays only sim-only replays of the testkit scenario and
+  refuses a replay with AI houses, naming `ai-replay`.
+- **How the replay's ground is chosen:** from the map name the replay records. A fixture
+  ground's name (`synthetic`, `synthetic-diagonal`) picks that fixture ground with the fixture's
+  rules. `install map N` loads the map of listing index N from the install named by
+  `GLASNOST_GAME_DIR` (the same listing `maps=` indexes), with its rules built under the
+  `GLASNOST_PLAY_FIXES` layers of the replaying shell; the replay's rules hash must match, so
+  replay under the same game dir and `GLASNOST_PLAY_FIXES` the tournament ran with, or the
+  command stops on the rules mismatch. The countries come from the saved setup, so `sides=`
+  is not needed. Any other map name is refused.
