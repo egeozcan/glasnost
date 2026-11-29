@@ -549,9 +549,11 @@ fn the_radar_terrain_colours_trees_resources_and_overlays() {
     });
     assert_ne!(want, picture(&tile), "the cases change the picture");
     assert_eq!(radar.terrain_colours(), want.as_slice());
-    // design: render (Q-3442): an overlay with a loaded sprite keeps the tile colour until the
-    // frame radar colour's storage is specified; the tree still takes its own colour
-    let sprites = [ORE, ROCK].into_iter().collect();
+    // spec: S-0410 claim 17 (an image frame the sprite file does not have gives (0, 0, 0)); claim 9 (the tree still takes its own colour; position 239 still counts as absent)
+    let sprites = [ORE, ROCK, AT_239]
+        .into_iter()
+        .map(|p| (p, Vec::new()))
+        .collect();
     let with = Radar::new_with(
         &w,
         Theater::Temperate,
@@ -564,11 +566,129 @@ fn the_radar_terrain_colours_trees_resources_and_overlays() {
     let want = picture(&|c| {
         if c == tree {
             PointSource::TerrainObject
+        } else if c == overlaid[0].0 || c == overlaid[1].0 {
+            PointSource::Overlay([0, 0, 0])
         } else {
             tile(c)
         }
     });
     assert_eq!(with.terrain_colours(), want.as_slice(), "with sprites");
+}
+
+/// The invented frame radar colours of the test sprite's four image
+/// frames; the last has no pixel data.
+const STORED: [Rgb; 4] = [[200, 40, 8], [8, 200, 40], [40, 8, 200], [90, 120, 150]];
+
+/// A sprite file of four image frames, the last with no pixel data, whose
+/// entries store [`STORED`] in bytes 12 to 14 and `byte15` in byte 15
+/// (S-0410 claim 17).
+fn stored_colour_sprite(byte15: u8) -> Vec<u8> {
+    use glasnost_fmt::image::IndexedImage;
+    use glasnost_fmt::shp::{FRAME_HEADER_LEN, HEADER_LEN, ShpWriter, WriteFrame};
+    let frame = |w: u32, h: u32| WriteFrame {
+        x: 0,
+        y: 0,
+        image: IndexedImage::new(w, h, vec![5; (w * h) as usize]).expect("an image"),
+        compression: 1,
+    };
+    let mut bytes = ShpWriter {
+        width: 4,
+        height: 4,
+        frames: vec![frame(4, 4), frame(4, 4), frame(4, 4), frame(0, 0)],
+    }
+    .write();
+    for (k, c) in STORED.iter().enumerate() {
+        let at = HEADER_LEN + FRAME_HEADER_LEN * k + 12;
+        bytes[at..at + 4].copy_from_slice(&[c[0], c[1], c[2], byte15]);
+    }
+    bytes
+}
+
+// spec: S-0410 claim 17 (bytes 12, 13 and 14 of an image frame's 24-byte entry, from byte 8 + 24k, hold its frame radar colour as red, green, blue; byte 15 has no effect; no palette lookup; an image frame with no pixel data gives its entry's colour; an image frame the file does not have gives (0, 0, 0)), claim 9 (a resource at the cell's own image frame as stored; another overlay at T1's image frame and channel order; a high-bridge cell holding its bridge's overlay: image frame 0 of the bridge's sprite), T1 (positions 74 to 99: image frame 1; 127 to 138: green and blue exchanged)
+#[test]
+fn the_radar_terrain_takes_the_stored_frame_radar_colours() {
+    use glasnost_sim::econ::minimap::PointSource;
+    let r = terrain_rules();
+    assert!(r.globals.quirks.overlay_list_position_rules);
+    let mut map = testkit::empty_map(SIZE);
+    let at = |dx: i32, dy: i32| testkit::mid(SIZE, dx, dy);
+    // (cell, list position, the cell's image frame, the point colour)
+    let cases: [(CellXY, u8, u8, Rgb); 7] = [
+        (at(-9, -3), ROCK, 2, STORED[2]),
+        (at(-6, -3), ORE, 1, STORED[1]),
+        (at(-3, -3), 130, 0, [200, 8, 40]),
+        (at(0, -3), 80, 3, STORED[1]),
+        (at(3, -3), ROCK, 3, STORED[3]),
+        (at(6, -3), ROCK, 9, [0, 0, 0]),
+        (at(0, 6), 24, 5, STORED[0]),
+    ];
+    for (c, o, f, _) in cases {
+        let cell = map.cells.get_mut(c).expect("a map cell");
+        cell.overlay = o;
+        cell.overlay_data = f;
+    }
+    let rules = std::sync::Arc::new(glasnost_sim::rules::SimRules::new(&r, "radar-stored"));
+    let w = glasnost_sim::load::new_game(rules, &map, testkit::catalogue(), &testkit::setup(3))
+        .expect("the synthetic game loads");
+    for (c, o, _, _) in cases {
+        assert_eq!(w.cells.cell(c).unwrap().overlay, o, "the overlay at {c:?}");
+        assert!(w.cells.usable(c));
+    }
+    let bridge = at(0, 6);
+    assert!(
+        w.cells.is_bridge(bridge),
+        "the high bridge's own cell is a deck cell"
+    );
+    let tiles = tiles(&w);
+    let g = minimap::grid(&w).expect("usable cells");
+    let img = minimap::image(&g);
+    let want: BTreeMap<CellXY, Rgb> = cases.iter().map(|&(c, _, _, rgb)| (c, rgb)).collect();
+    let picture = {
+        // spec: S-0410 Terms (a point no usable cell covers is (0, 0, 0))
+        let mut points = vec![[0u8; 3]; (g.w * g.n) as usize];
+        for (c, _) in w.cells.grid.iter() {
+            if !w.cells.usable(c) {
+                continue;
+            }
+            let colour = match want.get(&c) {
+                Some(&rgb) => rgb,
+                None => minimap::point_colour(PointSource::Tile {
+                    colour: tiles.get(&c).copied(),
+                    snow: false,
+                }),
+            };
+            for (u, v) in minimap::cell_points(g.a, g.b, g.lw, c) {
+                if (0..g.w).contains(&u) && (0..g.n).contains(&v) {
+                    points[(v * g.w + u) as usize] = colour;
+                }
+            }
+        }
+        minimap::terrain_picture(&g, &img, &points)
+    };
+    for byte15 in [0, 255] {
+        let file = stored_colour_sprite(byte15);
+        let frames = glasnost_fmt::shp::Shp::parse(&file)
+            .expect("the test sprite reads")
+            .frames;
+        let sprites = [ORE, ROCK, 24, 80, 130]
+            .into_iter()
+            .map(|p| (p, frames.clone()))
+            .collect();
+        let radar = Radar::new_with(
+            &w,
+            Theater::Temperate,
+            &tiles,
+            &sprites,
+            vec![[200, 40, 40]],
+            [250, 250, 250],
+        )
+        .expect("usable cells");
+        assert_eq!(
+            radar.terrain_colours(),
+            picture.as_slice(),
+            "byte 15 = {byte15}"
+        );
+    }
 }
 
 // spec: S-0410 Import mapping (FlashFrameTime and RadarCombatFlashTime; absent: 7 and 21)
@@ -610,19 +730,13 @@ fn the_flash_times_come_from_the_rules_or_their_absent_values() {
     );
 }
 
-// spec: S-0410 claim 10, Q-3441 (design: render: a hit that took health sets the countdown to the combat flash time, every later tick takes one off, and a hit without loss starts none)
-#[test]
-fn a_flash_counts_down_from_a_hit_that_took_health() {
-    use super::radar::FlashTimes;
-    use glasnost_sim::combat::damage::HitResult;
-    use glasnost_sim::combat::effects::Effect;
-    let w = testkit::game_with(&rules(false), SIZE, 3);
-    let mut r = radar_of(&w);
-    r.set_flash_times(FlashTimes {
-        frame: 2,
-        combat: 3,
-    });
-    let hit = |id: u32, health: (i32, i32)| Effect::Hit {
+/// A reported hit on object `id` with `result` and the healths `health`.
+fn hit_effect(
+    id: u32,
+    result: glasnost_sim::combat::damage::HitResult,
+    health: (i32, i32),
+) -> glasnost_sim::combat::effects::Effect {
+    glasnost_sim::combat::effects::Effect::Hit {
         id: ObjectId(id),
         of: glasnost_sim::econ::TypeRef {
             kind: Kind::Vehicle,
@@ -630,23 +744,77 @@ fn a_flash_counts_down_from_a_hit_that_took_health() {
         },
         owner: None,
         pos: Default::default(),
-        result: HitResult::Unchanged,
+        result,
         attacker: None,
         warhead: None,
         health,
-    };
-    r.count_flashes(&[hit(1, (100, 90)), hit(2, (100, 100))]);
-    assert_eq!(r.flash_of(ObjectId(1)), 3);
-    assert_eq!(r.flash_of(ObjectId(2)), 0, "a hit that took nothing");
-    r.count_flashes(&[]);
-    assert_eq!(r.flash_of(ObjectId(1)), 2);
-    r.count_flashes(&[hit(1, (90, 80))]);
-    assert_eq!(r.flash_of(ObjectId(1)), 3, "a new hit starts it again");
-    for want in [2, 1, 0, 0] {
-        r.count_flashes(&[]);
-        assert_eq!(r.flash_of(ObjectId(1)), want);
     }
-    r.count_flashes(&[hit(1, (80, 70))]);
+}
+
+// spec: S-0410 claim 16 (hits reported unchanged, now yellow, now red or now dead start the countdown and unaffected or post-mortem ones do not, whatever the change of health; a hit in the tick numbered n gives t = C − (m − n) at tick number m, C − 1 in the first frame after it; a start while it runs restarts it; it has ended at t ≤ 0; a press between ticks gives t = C before the next tick; the countdown stands still while the tick number does), S-0201 claim 1 (the final tick leaves the tick number at itself)
+#[test]
+fn a_flash_runs_down_from_the_tick_it_starts_in() {
+    use super::radar::FlashTimes;
+    use glasnost_sim::combat::damage::HitResult::*;
+    let mut w = testkit::game_with(&rules(false), SIZE, 3);
+    let mut r = radar_of(&w);
+    r.set_flash_times(FlashTimes {
+        frame: 2,
+        combat: 3,
+    });
+    // A tick numbered 10 has run: the frames after it show tick number 11.
+    w.tick = 11;
+    let results = [
+        Unchanged, NowYellow, NowRed, NowDead, Unaffected, PostMortem,
+    ];
+    let effects: Vec<_> = results
+        .iter()
+        .enumerate()
+        .map(|(i, &res)| hit_effect(i as u32 + 1, res, (100, 1)))
+        .chain([hit_effect(7, NowRed, (10, 25))])
+        .collect();
+    r.count_flashes(&effects, &w);
+    for id in [1, 2, 3, 4, 7] {
+        assert_eq!(r.flash_of(ObjectId(id), &w), 2, "object {id}: C − 1");
+    }
+    assert_eq!(r.flash_of(ObjectId(5), &w), 0, "unaffected");
+    assert_eq!(r.flash_of(ObjectId(6), &w), 0, "post-mortem");
+    w.tick = 12;
+    r.count_flashes(&[], &w);
+    assert_eq!(r.flash_of(ObjectId(1), &w), 1);
+    w.tick = 13;
+    r.count_flashes(&[hit_effect(1, Unchanged, (90, 80))], &w);
+    assert_eq!(r.flash_of(ObjectId(1), &w), 2, "a new hit starts it again");
+    assert_eq!(r.flash_of(ObjectId(2), &w), 0, "ended at t = 0");
+    // A press between ticks: t = C until the next tick.
+    r.start_flashes(&[ObjectId(9)], &w);
+    assert_eq!(r.flash_of(ObjectId(9), &w), 3);
+    // The final tick runs but leaves the tick number at itself: its hit
+    // shows t = C in the frames after it.
+    w.econ.end.finished = true;
+    r.count_flashes(&[hit_effect(8, NowYellow, (100, 90))], &w);
+    assert_eq!(r.flash_of(ObjectId(8), &w), 3);
+    w.tick = 14;
+    w.econ.end.finished = false;
+    r.count_flashes(&[], &w);
+    assert_eq!(r.flash_of(ObjectId(1), &w), 1);
     r.end_flashes();
-    assert_eq!(r.flash_of(ObjectId(1)), 0, "ended");
+    assert_eq!(r.flash_of(ObjectId(1), &w), 0, "ended");
+}
+
+// spec: S-0410 claim 16 (with a combat flash time C ≤ 0 no start makes the countdown run, so nothing flashes)
+#[test]
+fn no_flash_runs_with_a_combat_flash_time_of_0_or_less() {
+    use super::radar::FlashTimes;
+    use glasnost_sim::combat::damage::HitResult;
+    let mut w = testkit::game_with(&rules(false), SIZE, 3);
+    w.tick = 5;
+    for combat in [0, -5] {
+        let mut r = radar_of(&w);
+        r.set_flash_times(FlashTimes { frame: 2, combat });
+        r.count_flashes(&[hit_effect(1, HitResult::NowRed, (100, 10))], &w);
+        r.start_flashes(&[ObjectId(2)], &w);
+        assert_eq!(r.flash_of(ObjectId(1), &w), 0, "C = {combat}: a hit");
+        assert_eq!(r.flash_of(ObjectId(2), &w), 0, "C = {combat}: a press");
+    }
 }

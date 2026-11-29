@@ -3,10 +3,11 @@
 //! picture are worked out once per game, the arrivals are observed after
 //! every tick, and the pixels are composed for the controlled house when the
 //! sidebar draws. The point colours follow claim 9's precedence table for
-//! the game's first picture: terrain objects, resources and other overlays
-//! without a sprite, list position 239 and the tile colour. A bridge cell and
-//! an overlay with a sprite keep the tile colour until the frame radar
-//! colour's storage is specified (Q-3442).
+//! the game's first picture: terrain objects, a high bridge's own cell,
+//! resources and other overlays (with the frame radar colour that claim 17
+//! says each image frame entry of the sprite file stores), list position 239
+//! and the tile colour. Which other bridge cells count as a bridge is open
+//! (Q-3457); they proceed to the overlay rows.
 //!
 //! The cell each pixel shows (F3) is pure in the grid, the image and
 //! `quirks.radar_pixel_cell_shift`, so it is worked out once per game too:
@@ -25,6 +26,7 @@ use std::sync::Arc;
 
 use glasnost_map::{CellXY, Footprint, Theater};
 use glasnost_rules::sim_econ::EconFields;
+use glasnost_sim::combat::damage::HitResult;
 use glasnost_sim::combat::effects::Effect;
 use glasnost_sim::econ::minimap::{
     self, Arrivals, Bits, Grid, Image, PointSource, RadarColour, Rgb, View,
@@ -48,7 +50,7 @@ const NO_HOUSE_COLOUR: Rgb = [160, 160, 160]; // nocite: placeholder colour of o
 pub struct FlashTimes {
     /// The flash frame time *F*.
     pub frame: i32,
-    /// The combat flash time a hurt object's countdown is set to.
+    /// The combat flash time *C* a countdown starts at (claim 16).
     pub combat: i32,
 }
 
@@ -75,6 +77,10 @@ impl FlashTimes {
     }
 }
 
+/// The image frame entries of each overlay type's loaded sprite, by the
+/// type's list position ([`super::load::Loaded::overlay_sprites`]).
+pub type OverlaySprites = BTreeMap<u8, Vec<glasnost_fmt::shp::ShpFrame>>;
+
 /// The radar state of one game.
 pub struct Radar {
     grid: Grid,
@@ -83,8 +89,8 @@ pub struct Radar {
     arrivals: Arrivals,
     /// The flash rules values (S-0410 claim 10).
     flash_times: FlashTimes,
-    /// Each flashing object's remaining countdown, at least 1 (S-0410
-    /// claim 10; when it starts and how it counts: Q-3441).
+    /// The tick number each object's radar flash countdown last started
+    /// at (S-0410 claim 16), kept while it runs.
     flashes: BTreeMap<ObjectId, i32>,
     /// Each house's colour, by house index (S-0410 claim 8).
     colours: Vec<Rgb>,
@@ -107,7 +113,7 @@ impl Radar {
     /// house ([`super::load::Loaded::neutral_radar_colour`]).
     ///
     /// No overlay type has a loaded sprite here; [`Radar::new_with`] takes
-    /// the list positions of those that have one.
+    /// the sprites of those that have one.
     pub fn new(
         w: &World,
         theater: Theater,
@@ -115,17 +121,24 @@ impl Radar {
         colours: Vec<Rgb>,
         neutral: Rgb,
     ) -> Option<Self> {
-        Self::new_with(w, theater, tile_colours, &BTreeSet::new(), colours, neutral)
+        Self::new_with(
+            w,
+            theater,
+            tile_colours,
+            &OverlaySprites::new(),
+            colours,
+            neutral,
+        )
     }
 
     /// [`Radar::new`] where the overlay types at the list positions in
-    /// `overlay_sprites` have a loaded sprite
-    /// ([`super::load::Loaded::overlay_sprites`]).
+    /// `overlay_sprites` have a loaded sprite with those image frame
+    /// entries ([`super::load::Loaded::overlay_sprites`]).
     pub fn new_with(
         w: &World,
         theater: Theater,
         tile_colours: &BTreeMap<CellXY, Rgb>,
-        overlay_sprites: &BTreeSet<u8>,
+        overlay_sprites: &OverlaySprites,
         colours: Vec<Rgb>,
         neutral: Rgb,
     ) -> Option<Self> {
@@ -200,32 +213,43 @@ impl Radar {
         self.flash_times = times;
     }
 
-    /// Counts the flashes on by one tick, the tick whose reported effects
-    /// are `effects` (S-0410 claim 10).
+    /// Starts the countdowns of the hits that the tick just run on `w`
+    /// reported in `effects`, and drops the countdowns that have ended
+    /// (S-0410 claim 16).
     ///
-    /// design: render (Q-3441): every countdown first loses one, and one
-    /// that reaches 0 ends; then each reported hit that took health sets
-    /// its object's countdown to the combat flash time, whoever owns the
-    /// object (only the shown house's objects are drawn inverted). The
-    /// countdown the picture after a hit's tick reads is so the combat
-    /// flash time, and the last tick it shows is the one where it is 1.
-    pub fn count_flashes(&mut self, effects: &[Effect]) {
-        self.flashes.retain(|_, t| {
-            *t -= 1;
-            *t >= 1
-        });
-        let combat = self.flash_times.combat;
-        if combat < 1 {
-            // design: render (Q-3441): a combat flash time below 1 starts no flash
-            return;
-        }
+    /// Whoever owns the object, its countdown starts and runs; only the
+    /// shown house's objects are drawn inverted (claim 10).
+    pub fn count_flashes(&mut self, effects: &[Effect], w: &World) {
+        // spec: S-0410 claim 16 (a hit lands while its tick runs with the tick number n), S-0201 claim 1 (the tick number grows by 1 at the end of every tick but the final one, which the ticks run count)
+        let n = glasnost_sim::tick::ticks_run(w) - 1;
         for e in effects {
-            if let Effect::Hit { id, health, .. } = e
-                && health.1 < health.0
+            if let Effect::Hit { id, result, .. } = e
+                && starts_flash(*result)
             {
-                self.flashes.insert(*id, combat);
+                // spec: S-0410 claim 16 (a start while the countdown runs sets it to the full time again)
+                self.flashes.insert(*id, n);
             }
         }
+        self.drop_ended(w);
+    }
+
+    /// Starts the countdown of each object in `ids` in the frames drawn
+    /// now, between ticks (S-0410 claim 16: a *select group* press that
+    /// is not a repeat, for the members of the group the local player owns
+    /// on the map).
+    pub fn start_flashes(&mut self, ids: &[ObjectId], w: &World) {
+        for &id in ids {
+            // spec: S-0410 claim 16 (a press is handled between ticks, so a frame drawn before the next tick has t = C)
+            self.flashes.insert(id, w.tick);
+        }
+        self.drop_ended(w);
+    }
+
+    /// Drops the countdowns that have ended in the frames drawn now.
+    fn drop_ended(&mut self, w: &World) {
+        let combat = self.flash_times.combat;
+        self.flashes
+            .retain(|_, s| flash_left(combat, *s, w.tick) >= 1);
     }
 
     /// Puts `colours` in place of the houses' radar colours (tests whose
@@ -243,14 +267,23 @@ impl Radar {
         &self.terrain
     }
 
-    /// The remaining flash countdown of `id`, 0 when it does not flash.
+    /// The remaining flash countdown of `id` in the frames drawn now on
+    /// `w`, 0 when it does not run.
     #[cfg(test)]
-    pub(crate) fn flash_of(&self, id: ObjectId) -> i32 {
-        self.flashes.get(&id).copied().unwrap_or(0)
+    pub(crate) fn flash_of(&self, id: ObjectId, w: &World) -> i32 {
+        self.remaining(id, w.tick)
     }
 
-    /// Ends every flash (a game the radar did not see tick, whose hits it
-    /// does not know).
+    /// The remaining countdown *t* of `id` in a frame drawn at tick
+    /// number `m`, 0 when it does not run (S-0410 claim 16).
+    fn remaining(&self, id: ObjectId, m: i32) -> i32 {
+        self.flashes
+            .get(&id)
+            .map_or(0, |&s| flash_left(self.flash_times.combat, s, m).max(0))
+    }
+
+    /// Ends every flash (design: render (#475): a game the radar did not
+    /// see tick, whose hits it does not know).
     pub fn end_flashes(&mut self) {
         self.flashes.clear();
     }
@@ -327,8 +360,8 @@ impl Radar {
                 .copied()
                 .unwrap_or(NO_HOUSE_COLOUR)
         };
-        // spec: S-0410 claim 10 (an object's remaining flash countdown; 0 when it does not flash)
-        let flash = |id: ObjectId| self.flashes.get(&id).copied().unwrap_or(0);
+        // spec: S-0410 claims 10 and 16 (an object's remaining flash countdown in the frame drawn at the world's tick number; 0 when it does not run)
+        let flash = |id: ObjectId| self.remaining(id, w.tick);
         let view = View {
             house,
             house_colour: &colour,
@@ -463,6 +496,27 @@ impl Radar {
     }
 }
 
+/// Whether a hit with the reported `result` (S-0302 claim 12) starts its
+/// object's radar flash countdown (S-0410 claim 16). The simulation reports
+/// no hit that S-0302 claim 8 stops before its health stage and no berserk
+/// hit, so those start nothing either.
+fn starts_flash(result: HitResult) -> bool {
+    // spec: S-0410 claim 16 (unchanged, now yellow, now red and now dead start it; unaffected and post-mortem start nothing; the reported result decides, not the change of health)
+    matches!(
+        result,
+        HitResult::Unchanged | HitResult::NowYellow | HitResult::NowRed | HitResult::NowDead
+    )
+}
+
+/// The remaining countdown *t* of a countdown of combat flash time `combat`
+/// started at tick number `s`, in a frame drawn at tick number `m`: it
+/// runs while *t* ≥ 1 (S-0410 claim 16). With `combat` ≤ 0 it never runs.
+fn flash_left(combat: i32, s: i32, m: i32) -> i32 {
+    // spec: S-0410 claim 16 (t = C − (m − s))
+    let t = i64::from(combat) - (i64::from(m) - i64::from(s));
+    t.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
+}
+
 /// Whether a watch game's radar shows an object ([`Radar::watch_pixels`]):
 /// S-0410 claim 7's tests that do not depend on the shown house.
 fn watch_listed(w: &World, o: &Object) -> bool {
@@ -543,13 +597,13 @@ impl Readers {
 
 /// The source of the point colour of usable cell `c` (S-0410 claim 9): the
 /// first matching row of the claim's precedence table, `tile` (the tile
-/// row) when none matches. `overlay_sprites` holds the list positions of
-/// the overlay types with a loaded sprite.
+/// row) when none matches. `overlay_sprites` holds the sprites of the
+/// overlay types with a loaded sprite.
 fn point_source(
     w: &World,
     c: CellXY,
     tile: PointSource,
-    overlay_sprites: &BTreeSet<u8>,
+    overlay_sprites: &OverlaySprites,
 ) -> PointSource {
     // spec: S-0410 claim 9 (row 1: a cell that holds a terrain object, the pale yellow)
     let terrain_object = w
@@ -560,15 +614,16 @@ fn point_source(
     if terrain_object {
         return PointSource::TerrainObject;
     }
-    if w.cells.is_bridge(c) {
-        // design: render (Q-3442): a high-bridge cell, which counts as a bridge here under either
-        // reading of claim 9's bridge row, needs its sprite's frame radar colour, whose storage is
-        // not specified; it keeps the tile colour until it is
-        return tile;
-    }
     let Some(cell) = w.cells.cell(c) else {
         return tile;
     };
+    if w.cells.is_bridge(c) && w.cells.elevation_deck(c) {
+        // spec: S-0410 claim 9 (a cell that counts as a bridge: image frame 0 of the bridge's sprite; the high bridge's own cell counts under either reading), claim 17 (an image frame the sprite does not have, or no loaded sprite: (0, 0, 0))
+        let frames = overlay_sprites.get(&cell.overlay);
+        return PointSource::Bridge(frames.map_or([0, 0, 0], |f| frame_radar_colour(f, 0)));
+    }
+    // design: render (Q-3457): the other cells a high bridge marks, and a low bridge's cells,
+    // proceed to the overlay rows until claim 9 says which cells count as a bridge
     if cell.overlay == glasnost_map::NO_OVERLAY {
         return tile;
     }
@@ -584,13 +639,17 @@ fn point_source(
         u32::from(cell.overlay_data),
         r.quirks.overlay_list_position_rules,
     );
-    if counts.is_none() {
+    let Some((frame, swap)) = counts else {
         return tile;
-    }
-    if overlay_sprites.contains(&cell.overlay) {
-        // design: render (Q-3442): an overlay with a sprite takes its sprite's frame radar colour,
-        // whose storage is not specified; it keeps the tile colour until it is
-        return tile;
+    };
+    if let Some(frames) = overlay_sprites.get(&cell.overlay) {
+        // spec: S-0410 claim 9 and T1 (a resource or another overlay: its sprite's frame radar colour at the image frame and channel order of overlay_rule), claim 17
+        let stored = usize::try_from(frame).map_or([0, 0, 0], |k| frame_radar_colour(frames, k));
+        return PointSource::Overlay(if swap {
+            minimap::swap_green_blue(stored)
+        } else {
+            stored
+        });
     }
     if resource {
         // spec: S-0410 claim 9 (a resource whose type has no sprite: the grey-yellow)
@@ -599,6 +658,18 @@ fn point_source(
         // spec: S-0410 claim 9 (another overlay type without a loaded sprite gives (0, 0, 0))
         PointSource::Overlay([0, 0, 0])
     }
+}
+
+/// The frame radar colour of image frame `k` of a sprite (S-0410 claim 17):
+/// bytes 12, 13 and 14 of its 24-byte entry as red, green and blue, as
+/// stored; byte 15 has no effect. An image frame with no pixel data gives its
+/// entry's colour; one the sprite does not have gives (0, 0, 0).
+fn frame_radar_colour(frames: &[glasnost_fmt::shp::ShpFrame], k: usize) -> Rgb {
+    // spec: S-0410 claim 17 (bytes 12, 13, 14: red, green, blue; byte 15 ignored; an image frame the file does not have: (0, 0, 0))
+    frames.get(k).map_or([0, 0, 0], |f| {
+        let [r, g, b, _] = f.color.to_le_bytes();
+        [r, g, b]
+    })
 }
 
 /// The kept layers of one house's radar picture (render perf batch RP11,

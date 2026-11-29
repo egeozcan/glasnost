@@ -917,7 +917,7 @@ impl Session {
         let house = self.play.local;
         if let Some(r) = self.radar.as_mut() {
             r.observe(&self.play.game.world, house);
-            // design: render (Q-3441): the radar saw none of the ticks that brought the game here, so no flash goes on
+            // design: render (#475): the radar saw none of the ticks that brought the game here, so it knows none of their hits and no flash goes on
             r.end_flashes();
         }
         // design: render (#482): the radar's arrivals miss the ticks the game ran without it
@@ -989,8 +989,8 @@ impl Session {
         let house = self.play.local;
         if let Some(r) = self.radar.as_mut() {
             r.observe(&self.play.game.world, house);
-            // spec: S-0410 claim 10 (a hurt object's countdown), Q-3441 (design: render: which hits start it and how it counts)
-            r.count_flashes(&self.play.effects);
+            // spec: S-0410 claim 16 (the countdowns that the tick's reported hits start)
+            r.count_flashes(&self.play.effects, &self.play.game.world);
         }
         let ticks = glasnost_sim::tick::ticks_run(&self.play.game.world);
         // design: render (#482): the history stays whole when the radar saw this tick and every one before it (a finished game's step runs none)
@@ -2782,6 +2782,10 @@ impl Session {
                     self.play.selection_centre()
                 } else {
                     self.last_group = Some((g, now));
+                    if let Some(r) = self.radar.as_mut() {
+                        // spec: S-0410 claim 16 (a select group press that is not a repeat starts the countdown of every member the local player owns on the map, selectable or not)
+                        r.start_flashes(&members, &self.play.game.world);
+                    }
                     self.play.select_group(g);
                     None
                 }
