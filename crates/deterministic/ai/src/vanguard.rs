@@ -789,7 +789,9 @@ impl Vanguard {
             return;
         }
         let harvesters = eyes.of_role(w, Role::Harvester).len();
-        let has_wf = !eyes.of_role(w, Role::Factory(FactoryKind::Vehicle)).is_empty();
+        let has_wf = !eyes
+            .of_role(w, Role::Factory(FactoryKind::Vehicle))
+            .is_empty();
         let credits = w.houses[usize::from(house.0)].credits;
 
         let want = if self.free_harv_refinery {
@@ -860,9 +862,13 @@ impl Vanguard {
             if n == 0 || n >= MOST_FACTORIES {
                 continue;
             }
-            let Some(fac) = eyes.candidates(w, Role::Factory(k)).into_iter().find(|&ty| {
-                production::price(w, house, ty) <= credits && eyes.place_cell(w, ty).is_some()
-            }) else {
+            let Some(fac) = eyes
+                .candidates(w, Role::Factory(k))
+                .into_iter()
+                .find(|&ty| {
+                    production::price(w, house, ty) <= credits && eyes.place_cell(w, ty).is_some()
+                })
+            else {
                 continue;
             };
             let pick = if crate::power::short_after(w, house, fac) {
@@ -1126,7 +1132,9 @@ impl Vanguard {
             .sum();
         // nocite: design: own AI (Vanguard): need AA when enemy air * 2 exceeds own AA
         let need_aa = enemy_air > 0 && own_aa < enemy_air * 2;
-        let has_wf = !eyes.of_role(w, Role::Factory(FactoryKind::Vehicle)).is_empty();
+        let has_wf = !eyes
+            .of_role(w, Role::Factory(FactoryKind::Vehicle))
+            .is_empty();
 
         // Compare best buildable vehicle score vs best infantry score to decide
         // whether infantry should be throttled when credits are tight.
@@ -1235,7 +1243,8 @@ impl Vanguard {
                 let need_frontline = (own_harvesters >= 2 && (own_vehicles < 4 || wary))
                     || (own_harvesters >= 3 && own_vehicles < 8 && credits < 2000); // nocite: design: own AI (Vanguard)
                 if need_frontline
-                    && let Some(best) = pick_best_army(Kind::Vehicle, production::line_kind(w, what))
+                    && let Some(best) =
+                        pick_best_army(Kind::Vehicle, production::line_kind(w, what))
                 {
                     out[i] = Order::Build { what: best };
                     i += 1;
@@ -1357,10 +1366,7 @@ impl Vanguard {
                 let Some(o) = w.obj(id) else {
                     return (i32::MAX, std::cmp::Reverse(0), id);
                 };
-                let speed = w
-                    .rules()
-                    .unit(o.kind, o.type_index)
-                    .map_or(0, |u| u.speed);
+                let speed = w.rules().unit(o.kind, o.type_index).map_or(0, |u| u.speed);
                 (
                     production::cost_field(w, tech::type_of(o)),
                     std::cmp::Reverse(speed),
@@ -1428,8 +1434,8 @@ impl Vanguard {
                         (_, Some(Role::Harvester)) => 9000,
                         (Kind::Vehicle, Some(Role::Army)) => {
                             let str_hp = damage::strength(w, e).max(1);
-                            let missing_pct =
-                                i64::from(str_hp.saturating_sub(eo.health)) * PCT / i64::from(str_hp);
+                            let missing_pct = i64::from(str_hp.saturating_sub(eo.health)) * PCT
+                                / i64::from(str_hp);
                             // nocite: design: own AI (Vanguard): wounded high-value vehicle bonus
                             4500 + worth(w, e) * 2 + missing_pct * 35
                         }
@@ -1439,15 +1445,12 @@ impl Vanguard {
                         }
                         // nocite: design: own AI (Vanguard): power/other building/infantry priority
                         (Kind::Building, Some(Role::Power)) => 5000, // nocite: design: own AI (Vanguard)
-                        (Kind::Building, _) => 3000,                 // nocite: design: own AI (Vanguard)
-                        _ => 1500 + worth(w, e),                     // nocite: design: own AI (Vanguard)
+                        (Kind::Building, _) => 3000, // nocite: design: own AI (Vanguard)
+                        _ => 1500 + worth(w, e),     // nocite: design: own AI (Vanguard)
                     };
                     // Penalize targets surrounded by seen AA within 8 cells.
                     // nocite: design: own AI (Vanguard): AA avoidance radius 8
-                    let aa_near = aa_cells
-                        .iter()
-                        .filter(|&&ac| dist2(ac, c) <= 64)
-                        .count() as i64;
+                    let aa_near = aa_cells.iter().filter(|&&ac| dist2(ac, c) <= 64).count() as i64;
                     let dist = dist2(c, at).isqrt();
                     // nocite: design: own AI (Vanguard): AA penalty 900, travel distance penalty 40/cell
                     let score = base_pri - aa_near * 900 - dist * 40;
@@ -1578,7 +1581,11 @@ impl Vanguard {
             .collect();
         waiting.sort_unstable();
         let guard = t.guard.min(waiting.len());
-        let goers_worth: i64 = waiting.iter().skip(guard).map(|&(_, id)| worth(w, id)).sum();
+        let goers_worth: i64 = waiting
+            .iter()
+            .skip(guard)
+            .map(|&(_, id)| worth(w, id))
+            .sum();
         let waited = t.patience > 0 && w.tick - self.army.ended >= t.patience;
         // nocite: design: own AI (Vanguard): after patience, edge relaxes to 80%
         let want_edge = if waited { t.edge.min(80) } else { t.edge };
@@ -1846,9 +1853,7 @@ impl Vanguard {
             return;
         }
         for &id in army {
-            if busy.contains(&id)
-                || micro_acted.contains(&id)
-                || self.micro_guard.contains_key(&id)
+            if busy.contains(&id) || micro_acted.contains(&id) || self.micro_guard.contains_key(&id)
             {
                 continue;
             }
@@ -1938,7 +1943,9 @@ impl Vanguard {
                 } else {
                     score
                 };
-                if best.is_none_or(|(bs, bid)| (eff_score, std::cmp::Reverse(e)) > (bs, std::cmp::Reverse(bid))) {
+                if best.is_none_or(|(bs, bid)| {
+                    (eff_score, std::cmp::Reverse(e)) > (bs, std::cmp::Reverse(bid))
+                }) {
                     best = Some((eff_score, e));
                 }
             }
@@ -1949,14 +1956,11 @@ impl Vanguard {
             let chosen = if cur_target == Some(best_e) {
                 best_e
             } else if let Some((cs, cur_is_combat)) = cur_score {
-                let best_is_combat = w
-                    .obj(best_e)
-                    .is_some_and(|eo| focus_target_score(w, eo).1);
+                let best_is_combat = w.obj(best_e).is_some_and(|eo| focus_target_score(w, eo).1);
                 // Switch hysteresis: if already shooting a combat threat,
                 // switch only when best is at least 3/2 better.
                 // nocite: design: own AI (Vanguard): 3/2 switch hysteresis
-                let worth_switch =
-                    (!cur_is_combat && best_is_combat) || best_score * 2 >= cs * 3;
+                let worth_switch = (!cur_is_combat && best_is_combat) || best_score * 2 >= cs * 3;
                 if !worth_switch {
                     cur_target.unwrap_or(best_e)
                 } else {
@@ -2046,9 +2050,9 @@ fn estimate_volley_damage(w: &World, attacker: ObjectId, target: ObjectId) -> i6
             .iter()
             .find(|s| s.type_index == Some(sr.spawned))
     {
-        let v = set
-            .warhead
-            .map_or(F64::from_i64(1, mode), |wh| r.combat.warhead(wh).versus(armour));
+        let v = set.warhead.map_or(F64::from_i64(1, mode), |wh| {
+            r.combat.warhead(wh).versus(armour)
+        });
         let d = F64::from_i64(i64::from(set.damage.max(1)), mode)
             .mul(v, mode)
             .to_i32_common();
@@ -2083,10 +2087,10 @@ fn is_held_resume(w: &World, house: HouseId, t: TypeRef) -> bool {
 fn base_ordered(w: &World, out: &[Order]) -> bool {
     out.iter().any(|o| {
         matches!(o, Order::Build { what } if what.kind == Kind::Building
-            && matches!(
-                scripted::role_of(w, *what),
-                Some(Role::Yard | Role::Power | Role::Refinery | Role::Factory(_))
-            ))
+        && matches!(
+            scripted::role_of(w, *what),
+            Some(Role::Yard | Role::Power | Role::Refinery | Role::Factory(_))
+        ))
     })
 }
 

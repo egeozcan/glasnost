@@ -66,7 +66,14 @@ fn play(w: &mut World, v: &mut Vanguard, level: AiDifficulty, ticks: i32) -> Vec
         }
         let tick = w.tick;
         let view = View::new(w, HouseId(0));
-        let orders = AiScript::think(v, &view, Schedule::of(HouseId(0), tick), level, None, &mut ());
+        let orders = AiScript::think(
+            v,
+            &view,
+            Schedule::of(HouseId(0), tick),
+            level,
+            None,
+            &mut (),
+        );
         for o in orders {
             got.push((tick, o.clone()));
             orders::issue(w, HouseId(0), o);
@@ -136,7 +143,8 @@ fn active_repair_toggles_only_damaged_buildings() {
     // At full health, no Repair order is issued.
     let got = play(&mut w, &mut v, AiDifficulty::Hard, 30);
     assert!(
-        !got.iter().any(|(_, o)| matches!(o, Order::Repair { actor } if *actor == y)),
+        !got.iter()
+            .any(|(_, o)| matches!(o, Order::Repair { actor } if *actor == y)),
         "no repair at full health"
     );
     // Damage the yard: Repair turns on once.
@@ -155,11 +163,37 @@ fn active_repair_toggles_only_damaged_buildings() {
 fn focus_fire_targets_wounded_threat_in_range() {
     let mut w = base_up();
     let y = w.obj(yard(&w, 0).unwrap()).unwrap().pos.cell();
-    let shooter = testkit::spawn(&mut w, Kind::Vehicle, "GUNR", 0, CellXY::new(y.x + 8, y.y), 0);
-    let full = testkit::spawn(&mut w, Kind::Vehicle, "GUNR", 1, CellXY::new(y.x + 11, y.y - 1), 0);
-    let low = testkit::spawn(&mut w, Kind::Vehicle, "GUNR", 1, CellXY::new(y.x + 11, y.y + 1), 0);
+    let shooter = testkit::spawn(
+        &mut w,
+        Kind::Vehicle,
+        "GUNR",
+        0,
+        CellXY::new(y.x + 8, y.y),
+        0,
+    );
+    let full = testkit::spawn(
+        &mut w,
+        Kind::Vehicle,
+        "GUNR",
+        1,
+        CellXY::new(y.x + 11, y.y - 1),
+        0,
+    );
+    let low = testkit::spawn(
+        &mut w,
+        Kind::Vehicle,
+        "GUNR",
+        1,
+        CellXY::new(y.x + 11, y.y + 1),
+        0,
+    );
     w.obj_mut(low).unwrap().health = 60;
-    shroud::area_reveal(&mut w, HouseId(0), Pos::centre(CellXY::new(y.x + 11, y.y), 0), 8);
+    shroud::area_reveal(
+        &mut w,
+        HouseId(0),
+        Pos::centre(CellXY::new(y.x + 11, y.y), 0),
+        8,
+    );
     let mut v = Vanguard::start(&w, &fixture::map(), HouseId(0), AiDifficulty::Hard);
     let got = play(&mut w, &mut v, AiDifficulty::Hard, 30);
     let focused_low = got.iter().any(|(_, o)| {
@@ -173,7 +207,10 @@ fn focus_fire_targets_wounded_threat_in_range() {
             } if *actor == shooter && *t == low
         )
     });
-    assert!(focused_low, "shooter focuses wounded enemy {low:?} over {full:?}: {got:?}");
+    assert!(
+        focused_low,
+        "shooter focuses wounded enemy {low:?} over {full:?}: {got:?}"
+    );
 }
 
 // design: own AI (Vanguard): interleaves combat vehicles after two harvesters stand before queuing a third harvester
@@ -181,11 +218,46 @@ fn focus_fire_targets_wounded_threat_in_range() {
 fn interleaves_combat_vehicles_after_two_harvesters() {
     let mut w = base_up();
     let y = w.obj(yard(&w, 0).unwrap()).unwrap().pos.cell();
-    testkit::spawn(&mut w, Kind::Building, "POWR", 0, CellXY::new(y.x + 3, y.y), 0);
-    testkit::spawn(&mut w, Kind::Building, "PROC", 0, CellXY::new(y.x - 4, y.y), 0);
-    testkit::spawn(&mut w, Kind::Building, "FACT", 0, CellXY::new(y.x, y.y + 4), 0);
-    testkit::spawn(&mut w, Kind::Vehicle, "MINR", 0, CellXY::new(y.x - 2, y.y + 4), 0);
-    testkit::spawn(&mut w, Kind::Vehicle, "MINR", 0, CellXY::new(y.x - 3, y.y + 4), 0);
+    testkit::spawn(
+        &mut w,
+        Kind::Building,
+        "POWR",
+        0,
+        CellXY::new(y.x + 3, y.y),
+        0,
+    );
+    testkit::spawn(
+        &mut w,
+        Kind::Building,
+        "PROC",
+        0,
+        CellXY::new(y.x - 4, y.y),
+        0,
+    );
+    testkit::spawn(
+        &mut w,
+        Kind::Building,
+        "FACT",
+        0,
+        CellXY::new(y.x, y.y + 4),
+        0,
+    );
+    testkit::spawn(
+        &mut w,
+        Kind::Vehicle,
+        "MINR",
+        0,
+        CellXY::new(y.x - 2, y.y + 4),
+        0,
+    );
+    testkit::spawn(
+        &mut w,
+        Kind::Vehicle,
+        "MINR",
+        0,
+        CellXY::new(y.x - 3, y.y + 4),
+        0,
+    );
     w.houses[0].credits = 3000;
     let gunr = w.rules().index_of(Kind::Vehicle, "GUNR").unwrap();
     let minr = w.rules().index_of(Kind::Vehicle, "MINR").unwrap();
@@ -207,16 +279,79 @@ fn interleaves_combat_vehicles_after_two_harvesters() {
 fn drops_unarmed_land_ferry_on_land_map() {
     let mut w = base_up();
     let y = w.obj(yard(&w, 0).unwrap()).unwrap().pos.cell();
-    testkit::spawn(&mut w, Kind::Building, "POWR", 0, CellXY::new(y.x + 3, y.y), 0);
-    testkit::spawn(&mut w, Kind::Building, "POWR", 0, CellXY::new(y.x + 5, y.y), 0);
-    testkit::spawn(&mut w, Kind::Building, "PROC", 0, CellXY::new(y.x - 4, y.y), 0);
-    testkit::spawn(&mut w, Kind::Building, "PILL", 0, CellXY::new(y.x + 3, y.y + 3), 0);
-    testkit::spawn(&mut w, Kind::Building, "FACT", 0, CellXY::new(y.x, y.y + 4), 0);
-    testkit::spawn(&mut w, Kind::Building, "RADR", 0, CellXY::new(y.x - 3, y.y + 4), 0);
+    testkit::spawn(
+        &mut w,
+        Kind::Building,
+        "POWR",
+        0,
+        CellXY::new(y.x + 3, y.y),
+        0,
+    );
+    testkit::spawn(
+        &mut w,
+        Kind::Building,
+        "POWR",
+        0,
+        CellXY::new(y.x + 5, y.y),
+        0,
+    );
+    testkit::spawn(
+        &mut w,
+        Kind::Building,
+        "PROC",
+        0,
+        CellXY::new(y.x - 4, y.y),
+        0,
+    );
+    testkit::spawn(
+        &mut w,
+        Kind::Building,
+        "PILL",
+        0,
+        CellXY::new(y.x + 3, y.y + 3),
+        0,
+    );
+    testkit::spawn(
+        &mut w,
+        Kind::Building,
+        "FACT",
+        0,
+        CellXY::new(y.x, y.y + 4),
+        0,
+    );
+    testkit::spawn(
+        &mut w,
+        Kind::Building,
+        "RADR",
+        0,
+        CellXY::new(y.x - 3, y.y + 4),
+        0,
+    );
     for dx in 0..4 {
-        testkit::spawn(&mut w, Kind::Vehicle, "MINR", 0, CellXY::new(y.x - 2 - dx, y.y + 6), 0);
-        testkit::spawn(&mut w, Kind::Vehicle, "GUNR", 0, CellXY::new(y.x + dx, y.y + 7), 0);
-        testkit::spawn(&mut w, Kind::Infantry, "WALKER", 0, CellXY::new(y.x + dx, y.y + 8), 0);
+        testkit::spawn(
+            &mut w,
+            Kind::Vehicle,
+            "MINR",
+            0,
+            CellXY::new(y.x - 2 - dx, y.y + 6),
+            0,
+        );
+        testkit::spawn(
+            &mut w,
+            Kind::Vehicle,
+            "GUNR",
+            0,
+            CellXY::new(y.x + dx, y.y + 7),
+            0,
+        );
+        testkit::spawn(
+            &mut w,
+            Kind::Infantry,
+            "WALKER",
+            0,
+            CellXY::new(y.x + dx, y.y + 8),
+            0,
+        );
     }
     w.houses[0].credits = 6000;
     let truk = w.rules().index_of(Kind::Vehicle, "TRUK").unwrap();
@@ -236,20 +371,83 @@ fn drops_unarmed_land_ferry_on_land_map() {
 fn caps_landable_aircraft_to_reload_docks() {
     let mut w = base_up();
     let y = w.obj(yard(&w, 0).unwrap()).unwrap().pos.cell();
-    testkit::spawn(&mut w, Kind::Building, "POWR", 0, CellXY::new(y.x + 3, y.y), 0);
-    testkit::spawn(&mut w, Kind::Building, "POWR", 0, CellXY::new(y.x + 5, y.y), 0);
-    testkit::spawn(&mut w, Kind::Building, "PROC", 0, CellXY::new(y.x - 4, y.y), 0);
-    testkit::spawn(&mut w, Kind::Building, "FACT", 0, CellXY::new(y.x, y.y + 4), 0);
-    testkit::spawn(&mut w, Kind::Building, "RADR", 0, CellXY::new(y.x - 3, y.y + 4), 0);
-    testkit::spawn(&mut w, Kind::Building, "HPAD", 0, CellXY::new(y.x + 4, y.y + 4), 0);
+    testkit::spawn(
+        &mut w,
+        Kind::Building,
+        "POWR",
+        0,
+        CellXY::new(y.x + 3, y.y),
+        0,
+    );
+    testkit::spawn(
+        &mut w,
+        Kind::Building,
+        "POWR",
+        0,
+        CellXY::new(y.x + 5, y.y),
+        0,
+    );
+    testkit::spawn(
+        &mut w,
+        Kind::Building,
+        "PROC",
+        0,
+        CellXY::new(y.x - 4, y.y),
+        0,
+    );
+    testkit::spawn(
+        &mut w,
+        Kind::Building,
+        "FACT",
+        0,
+        CellXY::new(y.x, y.y + 4),
+        0,
+    );
+    testkit::spawn(
+        &mut w,
+        Kind::Building,
+        "RADR",
+        0,
+        CellXY::new(y.x - 3, y.y + 4),
+        0,
+    );
+    testkit::spawn(
+        &mut w,
+        Kind::Building,
+        "HPAD",
+        0,
+        CellXY::new(y.x + 4, y.y + 4),
+        0,
+    );
     // One JET already occupies the single HPAD dock, plus 3 MINR and 4 GUNR.
     for dx in 0..3 {
-        testkit::spawn(&mut w, Kind::Vehicle, "MINR", 0, CellXY::new(y.x - 2 - dx, y.y + 6), 0);
+        testkit::spawn(
+            &mut w,
+            Kind::Vehicle,
+            "MINR",
+            0,
+            CellXY::new(y.x - 2 - dx, y.y + 6),
+            0,
+        );
     }
     for dx in 0..4 {
-        testkit::spawn(&mut w, Kind::Vehicle, "GUNR", 0, CellXY::new(y.x + dx, y.y + 7), 0);
+        testkit::spawn(
+            &mut w,
+            Kind::Vehicle,
+            "GUNR",
+            0,
+            CellXY::new(y.x + dx, y.y + 7),
+            0,
+        );
     }
-    testkit::spawn(&mut w, Kind::Aircraft, "JET", 0, CellXY::new(y.x + 4, y.y + 4), 0);
+    testkit::spawn(
+        &mut w,
+        Kind::Aircraft,
+        "JET",
+        0,
+        CellXY::new(y.x + 4, y.y + 4),
+        0,
+    );
     w.houses[0].credits = 1500;
     let jet = w.rules().index_of(Kind::Aircraft, "JET").unwrap();
     let mut v = Vanguard::start(&w, &fixture::map(), HouseId(0), AiDifficulty::Hard);
@@ -283,5 +481,8 @@ fn plays_cleanly_on_strait_map() {
         }
         g.step();
     }
-    assert!(yard(&g.world, 0).is_some(), "vanguard deploys and builds on strait map");
+    assert!(
+        yard(&g.world, 0).is_some(),
+        "vanguard deploys and builds on strait map"
+    );
 }
