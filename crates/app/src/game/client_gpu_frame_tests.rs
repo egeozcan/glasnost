@@ -230,3 +230,77 @@ fn an_unchanged_frame_keeps_the_battlefield_and_a_change_draws_it_anew() {
         last = got;
     }
 }
+
+/// The frame after a change is drawn anew as a fresh drawer draws it, and
+/// the frame after that is kept and shows the same.
+fn drawn_anew_then_kept(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    kept: &mut GpuDraw,
+    c: &mut Client,
+    what: &str,
+) {
+    let (got, stats) = frame(device, queue, kept, c);
+    assert!(
+        stats.map.passes > 0,
+        "{what}: the battlefield is drawn anew"
+    );
+    let want = fresh(device, queue, c);
+    assert_eq!(
+        battlefield(c, &got),
+        battlefield(c, &want),
+        "{what}: as a fresh drawer draws it"
+    );
+    let (again, stats) = frame(device, queue, kept, c);
+    assert_eq!(stats.map.passes, 0, "{what}: the frame after is kept");
+    assert_eq!(again, got, "{what}: and shows the same");
+}
+
+/// design: render (#112, #478): a view without shroud covers (a watch game) keeps an unchanged
+/// battlefield as a view with covers does; a tick draws it anew and the frame after is kept
+/// again. A played view whose covers go away (no light to keep) draws it anew once, then keeps it.
+#[test]
+fn a_view_without_covers_keeps_an_unchanged_battlefield() {
+    let Some((device, queue)) = device() else {
+        return;
+    };
+    let mut c = client((800, 600), 100);
+    super::watch_tests::start_watch(&mut c);
+    assert_eq!(session(&c).play.local, None, "a watch game");
+    assert!(session(&c).shroud_covers().is_empty(), "no covers");
+    let mut kept = GpuDraw::new(&device, OFFSCREEN_FORMAT);
+    for _ in 0..2 {
+        frame(&device, &queue, &mut kept, &mut c);
+    }
+    let (last, stats) = frame(&device, &queue, &mut kept, &mut c);
+    assert_eq!(
+        stats.map.passes, 0,
+        "an unchanged watched frame records no battlefield"
+    );
+    let want = fresh(&device, &queue, &mut c);
+    assert_eq!(
+        battlefield(&c, &last),
+        battlefield(&c, &want),
+        "an unchanged watched frame shows the battlefield drawn last"
+    );
+    session_mut(&mut c).step();
+    drawn_anew_then_kept(&device, &queue, &mut kept, &mut c, "a watched tick");
+
+    // A played view with covers, then without them.
+    let mut c = client((800, 600), 100);
+    start_by_keyboard(&mut c);
+    assert!(
+        !session(&c).shroud_covers().is_empty(),
+        "a played view has covers"
+    );
+    let mut kept = GpuDraw::new(&device, OFFSCREEN_FORMAT);
+    for _ in 0..3 {
+        frame(&device, &queue, &mut kept, &mut c);
+    }
+    session_mut(&mut c).play.local = None;
+    assert!(
+        session(&c).shroud_covers().is_empty(),
+        "the covers went away"
+    );
+    drawn_anew_then_kept(&device, &queue, &mut kept, &mut c, "the covers gone");
+}

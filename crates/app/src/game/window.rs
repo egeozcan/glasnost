@@ -1138,10 +1138,15 @@ impl GpuDraw {
         let lit = lap();
         self.laps.sync = lit - start;
         let covers = s.shroud_covers();
-        let kept = m
-            .light
-            .as_ref()
-            .is_some_and(|l| l.origin == v.origin && l.size == v.size && l.covers == covers);
+        // design: render (#478): a view without covers keeps its light (none) when the last
+        // drawn frame had none too, so an unchanged watched frame keeps its battlefield
+        let kept = if covers.is_empty() {
+            m.light.is_none()
+        } else {
+            m.light
+                .as_ref()
+                .is_some_and(|l| l.origin == v.origin && l.size == v.size && l.covers == covers)
+        };
         if covers.is_empty() {
             // spec: S-0110 claim 5 (the value is 127 before any cover acts: with no covers and no glows, 127 everywhere, which `None` draws)
             // design: render (#118) (no view-sized buffer, compare or upload for a view without covers, as in a watch game)

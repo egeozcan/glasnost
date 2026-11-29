@@ -19,7 +19,7 @@ use glasnost_ui::setup::{SetupHit, SlotKind};
 use super::super::session::GroupCommand;
 
 /// Opens the setup, turns the first row into a computer's and starts.
-fn start_watch(c: &mut Client) {
+pub(super) fn start_watch(c: &mut Client) {
     let r = c.menu_targets.rect_of(&MenuHit::Skirmish).unwrap();
     click(c, r);
     let _ = c.frame();
