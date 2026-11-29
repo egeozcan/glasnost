@@ -1,9 +1,9 @@
 ---
 id: Q-3442
 title: Where a sprite stores each image frame's radar colour, and in which channel order
-status: open
+status: answered
 related: [S-0410]
-answered-by: []
+answered-by: [S-0410]
 ---
 
 ## Need
