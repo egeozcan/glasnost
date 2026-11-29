@@ -635,7 +635,10 @@ fn the_radar_terrain_takes_the_stored_frame_radar_colours() {
         assert!(w.cells.usable(c));
     }
     let bridge = at(0, 6);
-    assert!(w.cells.is_bridge(bridge), "the high bridge's own cell is a deck cell");
+    assert!(
+        w.cells.is_bridge(bridge),
+        "the high bridge's own cell is a deck cell"
+    );
     let tiles = tiles(&w);
     let g = minimap::grid(&w).expect("usable cells");
     let img = minimap::image(&g);

@@ -151,7 +151,10 @@ fn two_own_units(c: &mut Client) -> ([ObjectId; 2], [usize; 2], [[u8; 3]; 2]) {
         0,
     );
     radar_on(s, me);
-    s.radar.as_mut().expect("a radar").set_flash_times(TEST_FLASH);
+    s.radar
+        .as_mut()
+        .expect("a radar")
+        .set_flash_times(TEST_FLASH);
     s.step();
     s.step();
     let ids = [mcv, truck];
@@ -233,7 +236,11 @@ fn a_select_group_press_starts_the_flash_of_its_members() {
     s.group_key(1, GroupCommand::Select);
     assert_eq!(s.play.selection, vec![a], "the group is selected");
     let c4 = TEST_FLASH.combat;
-    assert_eq!(rgb_at(s, at[0]), flash_colour(normal[0], c4), "t = C at once");
+    assert_eq!(
+        rgb_at(s, at[0]),
+        flash_colour(normal[0], c4),
+        "t = C at once"
+    );
     assert_eq!(rgb_at(s, at[1]), normal[1], "not a member");
     s.step();
     assert_eq!(rgb_at(s, at[0]), flash_colour(normal[0], c4 - 1));
@@ -243,10 +250,18 @@ fn a_select_group_press_starts_the_flash_of_its_members() {
     s.group_key(1, GroupCommand::Add);
     s.group_key(1, GroupCommand::Make);
     s.group_key(1, GroupCommand::Centre);
-    assert_eq!(rgb_at(s, at[0]), flash_colour(normal[0], c4 - 1), "not restarted");
+    assert_eq!(
+        rgb_at(s, at[0]),
+        flash_colour(normal[0], c4 - 1),
+        "not restarted"
+    );
     for k in 2..=c4 + 1 {
         s.step();
-        assert_eq!(rgb_at(s, at[0]), flash_colour(normal[0], c4 - k), "frame {k}");
+        assert_eq!(
+            rgb_at(s, at[0]),
+            flash_colour(normal[0], c4 - k),
+            "frame {k}"
+        );
         assert_eq!(rgb_at(s, at[1]), normal[1], "not a member, frame {k}");
     }
 }
