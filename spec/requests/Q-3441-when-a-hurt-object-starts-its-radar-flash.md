@@ -1,9 +1,9 @@
 ---
 id: Q-3441
 title: Which hits start an object's radar flash countdown, and how it counts down
-status: open
+status: answered
 related: [S-0410, S-0302]
-answered-by: []
+answered-by: [S-0410]
 ---
 
 ## Need
