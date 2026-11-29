@@ -1787,6 +1787,12 @@ impl Live {
         self.laps.layers += self.lap_end(&mut lap);
     }
 
+    /// The light-glow images of the building types and the glows of the
+    /// buildings in play (S-0110 claim 11).
+    pub fn light_glows(&self) -> &super::glow::Glows {
+        &self.glows
+    }
+
     /// The glows of the buildings in play that meet `view`, in the order
     /// the buildings entered play (S-0110 claim 11).
     pub fn glows_meeting(&self, view: &glasnost_render::scene::View) -> Vec<super::glow::Placed> {

@@ -165,6 +165,17 @@ impl Glows {
         }
     }
 
+    /// Whether simulation building type `type_index` casts a glow (its
+    /// light-glow image was read).
+    pub fn casts(&self, type_index: u32) -> bool {
+        matches!(self.by_type.get(type_index as usize), Some(Some(_)))
+    }
+
+    /// The glows in play, in the order their buildings entered play.
+    pub fn placed(&self) -> &[Placed] {
+        &self.placed
+    }
+
     /// The glows in play whose rectangle meets `view`, in the order their
     /// buildings entered play.
     pub fn meeting(&self, view: &View) -> Vec<Placed> {
