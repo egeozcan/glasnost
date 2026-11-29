@@ -73,7 +73,7 @@ fn hurt(s: &mut Session, id: ObjectId, amount: i32) {
     assert!(after < before, "the hit took health");
 }
 
-// spec: S-0410 claim 10 and F5 (an own object hurt flashes: inverted in the ticks whose remaining countdown t has trunc((t − 1) / F) odd, with F the flash frame time and the countdown set to the combat flash time; the absent values 7 and 21 of Import mapping); objects of other houses do not flash; Q-3441 (design: render: the countdown starts at a reported hit that took health and loses one in every later tick)
+// spec: S-0410 claim 10 and F5 (an own object hurt flashes: inverted in the ticks whose remaining countdown t has trunc((t − 1) / F) odd, with F the flash frame time; the absent values 7 and 21 of Import mapping); objects of other houses do not flash; claim 16 (a hit reported unchanged or worse starts the countdown, which loses one per tick from C − 1 in the first frame after the hit's tick)
 #[test]
 fn a_hurt_own_unit_flashes_on_the_radar_and_an_enemy_does_not() {
     let mut c = client((800, 600), 100);
@@ -112,7 +112,8 @@ fn a_hurt_own_unit_flashes_on_the_radar_and_an_enemy_does_not() {
     let mut flashed = 0;
     for k in 0..combat + 3 {
         s.step();
-        let t = combat - k;
+        // spec: S-0410 claim 16 (a hit in the tick numbered n: t = C − (m − n) in a frame drawn at tick number m, so C − 1 in the first frame after it)
+        let t = combat - 1 - k;
         let want = if t >= 1 && minimap::flash_inverted(t, f) {
             flashed += 1;
             inverted(own_normal)
@@ -123,6 +124,131 @@ fn a_hurt_own_unit_flashes_on_the_radar_and_an_enemy_does_not() {
         assert_eq!(rgb_at(s, enemy_at), enemy_normal, "enemy, countdown {t}");
     }
     assert!(flashed > 0, "some ticks invert");
+}
+
+/// Short test flash times: the flash frame time 1, so the countdown
+/// inverts at every even remaining time, and the combat flash time 4.
+const TEST_FLASH: crate::mapview::radar::FlashTimes = crate::mapview::radar::FlashTimes {
+    frame: 1,
+    combat: 4,
+};
+
+/// A started client game with the local player's base unit and a second
+/// own vehicle at another radar pixel, the radar on and the short test
+/// flash times; gives the two objects and their pixels' normal colours.
+fn two_own_units(c: &mut Client) -> ([ObjectId; 2], [usize; 2], [[u8; 3]; 2]) {
+    start_by_keyboard(c);
+    let mcv = own(c, Kind::Vehicle)[0];
+    let s = session_mut(c);
+    let me = s.play.me();
+    let at = s.play.world().obj(mcv).unwrap().pos.cell();
+    let truck = glasnost_sim::testkit::spawn(
+        &mut s.play.game.world,
+        Kind::Vehicle,
+        "TRUK",
+        me.0,
+        CellXY::new(at.x + 4, at.y - 4),
+        0,
+    );
+    radar_on(s, me);
+    s.radar.as_mut().expect("a radar").set_flash_times(TEST_FLASH);
+    s.step();
+    s.step();
+    let ids = [mcv, truck];
+    let at = ids.map(|id| pixel_of(s, id));
+    assert_ne!(at[0], at[1], "the two stand at different pixels");
+    let normal = at.map(|p| rgb_at(s, p));
+    assert!(normal.iter().all(|&n| n != [0, 0, 0]), "both show");
+    (ids, at, normal)
+}
+
+/// The colour of a pixel whose object's countdown has `t` left (S-0410
+/// claim 10, with [`TEST_FLASH`]'s flash frame time).
+fn flash_colour(normal: [u8; 3], t: i32) -> [u8; 3] {
+    if t >= 1 && minimap::flash_inverted(t, TEST_FLASH.frame) {
+        inverted(normal)
+    } else {
+        normal
+    }
+}
+
+// spec: S-0410 claim 16 (the hit's reported result decides, not the change of health: a hit reported post-mortem starts nothing, even one that took health, and a cyborg's crippling hit reported now red starts the countdown, even when it leaves more health than before; a hit reported unaffected starts nothing), S-0302 claims 12, 15 and 16
+#[test]
+fn the_reported_result_decides_whether_a_hit_starts_the_flash() {
+    use glasnost_sim::combat::damage::HitResult;
+    use glasnost_sim::combat::effects::Effect;
+    let mut c = client((800, 600), 100);
+    let ([a, b], at, normal) = two_own_units(&mut c);
+    let s = session_mut(&mut c);
+    let me = s.play.me();
+    let hit = |w: &glasnost_sim::world::World, id: ObjectId, result, health| {
+        let o = w.obj(id).expect("the object");
+        Effect::Hit {
+            id,
+            of: glasnost_sim::econ::TypeRef {
+                kind: o.kind,
+                index: o.type_index,
+            },
+            owner: Some(me),
+            pos: o.pos,
+            result,
+            attacker: None,
+            warhead: Some(0),
+            health,
+        }
+    };
+    // The results as the simulation reports them, on synthetic healths.
+    let w = &s.play.game.world;
+    let effects = [
+        hit(w, a, HitResult::PostMortem, (100, 1)),
+        hit(w, a, HitResult::Unaffected, (50, 60)),
+        hit(w, b, HitResult::NowRed, (10, 25)),
+    ];
+    s.play.game.world.effects.extend(effects);
+    // The hits are reported with the next tick, whose tick number they land in.
+    for k in 1..=TEST_FLASH.combat + 1 {
+        s.step();
+        let t = TEST_FLASH.combat - k;
+        assert_eq!(rgb_at(s, at[0]), normal[0], "post-mortem, frame {k}");
+        assert_eq!(
+            rgb_at(s, at[1]),
+            flash_colour(normal[1], t),
+            "now red, countdown {t}"
+        );
+    }
+}
+
+// spec: S-0410 claim 16 (a select group press that is not a repeat starts the countdown of every member the local player owns on the map, with t = C in the frames before the next tick; a repeat, make group, add group and centre group start nothing; a running countdown is not restarted by them), S-0214 claim 33 (the repeat)
+#[test]
+fn a_select_group_press_starts_the_flash_of_its_members() {
+    use crate::game::session::GroupCommand;
+    let mut c = client((800, 600), 100);
+    let ([a, _], at, normal) = two_own_units(&mut c);
+    let s = session_mut(&mut c);
+    s.play.selection = vec![a];
+    s.group_key(1, GroupCommand::Make);
+    s.play.selection.clear();
+    assert_eq!(rgb_at(s, at[0]), normal[0], "make group starts nothing");
+    s.clock_ms += 5000;
+    s.group_key(1, GroupCommand::Select);
+    assert_eq!(s.play.selection, vec![a], "the group is selected");
+    let c4 = TEST_FLASH.combat;
+    assert_eq!(rgb_at(s, at[0]), flash_colour(normal[0], c4), "t = C at once");
+    assert_eq!(rgb_at(s, at[1]), normal[1], "not a member");
+    s.step();
+    assert_eq!(rgb_at(s, at[0]), flash_colour(normal[0], c4 - 1));
+    // A repeat (within 800 ms, the selection the group's), then the other
+    // commands: none starts the countdown again.
+    s.group_key(1, GroupCommand::Select);
+    s.group_key(1, GroupCommand::Add);
+    s.group_key(1, GroupCommand::Make);
+    s.group_key(1, GroupCommand::Centre);
+    assert_eq!(rgb_at(s, at[0]), flash_colour(normal[0], c4 - 1), "not restarted");
+    for k in 2..=c4 + 1 {
+        s.step();
+        assert_eq!(rgb_at(s, at[0]), flash_colour(normal[0], c4 - k), "frame {k}");
+        assert_eq!(rgb_at(s, at[1]), normal[1], "not a member, frame {k}");
+    }
 }
 
 /// A move order of `actor` to `to`, as its owner gives it.
