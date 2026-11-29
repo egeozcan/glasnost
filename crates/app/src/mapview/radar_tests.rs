@@ -571,6 +571,119 @@ fn the_radar_terrain_colours_trees_resources_and_overlays() {
     assert_eq!(with.terrain_colours(), want.as_slice(), "with sprites");
 }
 
+/// The invented frame radar colours of the test sprite's four image
+/// frames; the last has no pixel data.
+const STORED: [Rgb; 4] = [[200, 40, 8], [8, 200, 40], [40, 8, 200], [90, 120, 150]];
+
+/// A sprite file of four image frames, the last with no pixel data, whose
+/// entries store [`STORED`] in bytes 12 to 14 and `byte15` in byte 15
+/// (S-0410 claim 17).
+fn stored_colour_sprite(byte15: u8) -> Vec<u8> {
+    use glasnost_fmt::image::IndexedImage;
+    use glasnost_fmt::shp::{FRAME_HEADER_LEN, HEADER_LEN, ShpWriter, WriteFrame};
+    let frame = |w: u32, h: u32| WriteFrame {
+        x: 0,
+        y: 0,
+        image: IndexedImage::new(w, h, vec![5; (w * h) as usize]).expect("an image"),
+        compression: 1,
+    };
+    let mut bytes = ShpWriter {
+        width: 4,
+        height: 4,
+        frames: vec![frame(4, 4), frame(4, 4), frame(4, 4), frame(0, 0)],
+    }
+    .write();
+    for (k, c) in STORED.iter().enumerate() {
+        let at = HEADER_LEN + FRAME_HEADER_LEN * k + 12;
+        bytes[at..at + 4].copy_from_slice(&[c[0], c[1], c[2], byte15]);
+    }
+    bytes
+}
+
+// spec: S-0410 claim 17 (bytes 12, 13 and 14 of an image frame's 24-byte entry, from byte 8 + 24k, hold its frame radar colour as red, green, blue; byte 15 has no effect; no palette lookup; an image frame with no pixel data gives its entry's colour; an image frame the file does not have gives (0, 0, 0)), claim 9 (a resource at the cell's own image frame as stored; another overlay at T1's image frame and channel order; a high-bridge cell holding its bridge's overlay: image frame 0 of the bridge's sprite), T1 (positions 74 to 99: image frame 1; 127 to 138: green and blue exchanged)
+#[test]
+fn the_radar_terrain_takes_the_stored_frame_radar_colours() {
+    use glasnost_sim::econ::minimap::PointSource;
+    let r = terrain_rules();
+    assert!(r.globals.quirks.overlay_list_position_rules);
+    let mut map = testkit::empty_map(SIZE);
+    let at = |dx: i32, dy: i32| testkit::mid(SIZE, dx, dy);
+    // (cell, list position, the cell's image frame, the point colour)
+    let cases: [(CellXY, u8, u8, Rgb); 7] = [
+        (at(-9, -3), ROCK, 2, STORED[2]),
+        (at(-6, -3), ORE, 1, STORED[1]),
+        (at(-3, -3), 130, 0, [200, 8, 40]),
+        (at(0, -3), 80, 3, STORED[1]),
+        (at(3, -3), ROCK, 3, STORED[3]),
+        (at(6, -3), ROCK, 9, [0, 0, 0]),
+        (at(0, 6), 24, 5, STORED[0]),
+    ];
+    for (c, o, f, _) in cases {
+        let cell = map.cells.get_mut(c).expect("a map cell");
+        cell.overlay = o;
+        cell.overlay_data = f;
+    }
+    let rules = std::sync::Arc::new(glasnost_sim::rules::SimRules::new(&r, "radar-stored"));
+    let w = glasnost_sim::load::new_game(rules, &map, testkit::catalogue(), &testkit::setup(3))
+        .expect("the synthetic game loads");
+    for (c, o, _, _) in cases {
+        assert_eq!(w.cells.cell(c).unwrap().overlay, o, "the overlay at {c:?}");
+        assert!(w.cells.usable(c));
+    }
+    let bridge = at(0, 6);
+    assert!(w.cells.is_bridge(bridge), "the high bridge's own cell is a deck cell");
+    let tiles = tiles(&w);
+    let g = minimap::grid(&w).expect("usable cells");
+    let img = minimap::image(&g);
+    let want: BTreeMap<CellXY, Rgb> = cases.iter().map(|&(c, _, _, rgb)| (c, rgb)).collect();
+    let picture = {
+        // spec: S-0410 Terms (a point no usable cell covers is (0, 0, 0))
+        let mut points = vec![[0u8; 3]; (g.w * g.n) as usize];
+        for (c, _) in w.cells.grid.iter() {
+            if !w.cells.usable(c) {
+                continue;
+            }
+            let colour = match want.get(&c) {
+                Some(&rgb) => rgb,
+                None => minimap::point_colour(PointSource::Tile {
+                    colour: tiles.get(&c).copied(),
+                    snow: false,
+                }),
+            };
+            for (u, v) in minimap::cell_points(g.a, g.b, g.lw, c) {
+                if (0..g.w).contains(&u) && (0..g.n).contains(&v) {
+                    points[(v * g.w + u) as usize] = colour;
+                }
+            }
+        }
+        minimap::terrain_picture(&g, &img, &points)
+    };
+    for byte15 in [0, 255] {
+        let file = stored_colour_sprite(byte15);
+        let frames = glasnost_fmt::shp::Shp::parse(&file)
+            .expect("the test sprite reads")
+            .frames;
+        let sprites = [ORE, ROCK, 24, 80, 130]
+            .into_iter()
+            .map(|p| (p, frames.clone()))
+            .collect();
+        let radar = Radar::new_with(
+            &w,
+            Theater::Temperate,
+            &tiles,
+            &sprites,
+            vec![[200, 40, 40]],
+            [250, 250, 250],
+        )
+        .expect("usable cells");
+        assert_eq!(
+            radar.terrain_colours(),
+            picture.as_slice(),
+            "byte 15 = {byte15}"
+        );
+    }
+}
+
 // spec: S-0410 Import mapping (FlashFrameTime and RadarCombatFlashTime; absent: 7 and 21)
 #[test]
 fn the_flash_times_come_from_the_rules_or_their_absent_values() {
