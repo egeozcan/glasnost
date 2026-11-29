@@ -610,19 +610,13 @@ fn the_flash_times_come_from_the_rules_or_their_absent_values() {
     );
 }
 
-// spec: S-0410 claim 10, Q-3441 (design: render: a hit that took health sets the countdown to the combat flash time, every later tick takes one off, and a hit without loss starts none)
-#[test]
-fn a_flash_counts_down_from_a_hit_that_took_health() {
-    use super::radar::FlashTimes;
-    use glasnost_sim::combat::damage::HitResult;
-    use glasnost_sim::combat::effects::Effect;
-    let w = testkit::game_with(&rules(false), SIZE, 3);
-    let mut r = radar_of(&w);
-    r.set_flash_times(FlashTimes {
-        frame: 2,
-        combat: 3,
-    });
-    let hit = |id: u32, health: (i32, i32)| Effect::Hit {
+/// A reported hit on object `id` with `result` and the healths `health`.
+fn hit_effect(
+    id: u32,
+    result: glasnost_sim::combat::damage::HitResult,
+    health: (i32, i32),
+) -> glasnost_sim::combat::effects::Effect {
+    glasnost_sim::combat::effects::Effect::Hit {
         id: ObjectId(id),
         of: glasnost_sim::econ::TypeRef {
             kind: Kind::Vehicle,
@@ -630,23 +624,77 @@ fn a_flash_counts_down_from_a_hit_that_took_health() {
         },
         owner: None,
         pos: Default::default(),
-        result: HitResult::Unchanged,
+        result,
         attacker: None,
         warhead: None,
         health,
-    };
-    r.count_flashes(&[hit(1, (100, 90)), hit(2, (100, 100))]);
-    assert_eq!(r.flash_of(ObjectId(1)), 3);
-    assert_eq!(r.flash_of(ObjectId(2)), 0, "a hit that took nothing");
-    r.count_flashes(&[]);
-    assert_eq!(r.flash_of(ObjectId(1)), 2);
-    r.count_flashes(&[hit(1, (90, 80))]);
-    assert_eq!(r.flash_of(ObjectId(1)), 3, "a new hit starts it again");
-    for want in [2, 1, 0, 0] {
-        r.count_flashes(&[]);
-        assert_eq!(r.flash_of(ObjectId(1)), want);
     }
-    r.count_flashes(&[hit(1, (80, 70))]);
+}
+
+// spec: S-0410 claim 16 (hits reported unchanged, now yellow, now red or now dead start the countdown and unaffected or post-mortem ones do not, whatever the change of health; a hit in the tick numbered n gives t = C − (m − n) at tick number m, C − 1 in the first frame after it; a start while it runs restarts it; it has ended at t ≤ 0; a press between ticks gives t = C before the next tick; the countdown stands still while the tick number does), S-0201 claim 1 (the final tick leaves the tick number at itself)
+#[test]
+fn a_flash_runs_down_from_the_tick_it_starts_in() {
+    use super::radar::FlashTimes;
+    use glasnost_sim::combat::damage::HitResult::*;
+    let mut w = testkit::game_with(&rules(false), SIZE, 3);
+    let mut r = radar_of(&w);
+    r.set_flash_times(FlashTimes {
+        frame: 2,
+        combat: 3,
+    });
+    // A tick numbered 10 has run: the frames after it show tick number 11.
+    w.tick = 11;
+    let results = [
+        Unchanged, NowYellow, NowRed, NowDead, Unaffected, PostMortem,
+    ];
+    let effects: Vec<_> = results
+        .iter()
+        .enumerate()
+        .map(|(i, &res)| hit_effect(i as u32 + 1, res, (100, 1)))
+        .chain([hit_effect(7, NowRed, (10, 25))])
+        .collect();
+    r.count_flashes(&effects, &w);
+    for id in [1, 2, 3, 4, 7] {
+        assert_eq!(r.flash_of(ObjectId(id), &w), 2, "object {id}: C − 1");
+    }
+    assert_eq!(r.flash_of(ObjectId(5), &w), 0, "unaffected");
+    assert_eq!(r.flash_of(ObjectId(6), &w), 0, "post-mortem");
+    w.tick = 12;
+    r.count_flashes(&[], &w);
+    assert_eq!(r.flash_of(ObjectId(1), &w), 1);
+    w.tick = 13;
+    r.count_flashes(&[hit_effect(1, Unchanged, (90, 80))], &w);
+    assert_eq!(r.flash_of(ObjectId(1), &w), 2, "a new hit starts it again");
+    assert_eq!(r.flash_of(ObjectId(2), &w), 0, "ended at t = 0");
+    // A press between ticks: t = C until the next tick.
+    r.start_flashes(&[ObjectId(9)], &w);
+    assert_eq!(r.flash_of(ObjectId(9), &w), 3);
+    // The final tick runs but leaves the tick number at itself: its hit
+    // shows t = C in the frames after it.
+    w.econ.end.finished = true;
+    r.count_flashes(&[hit_effect(8, NowYellow, (100, 90))], &w);
+    assert_eq!(r.flash_of(ObjectId(8), &w), 3);
+    w.tick = 14;
+    w.econ.end.finished = false;
+    r.count_flashes(&[], &w);
+    assert_eq!(r.flash_of(ObjectId(1), &w), 1);
     r.end_flashes();
-    assert_eq!(r.flash_of(ObjectId(1)), 0, "ended");
+    assert_eq!(r.flash_of(ObjectId(1), &w), 0, "ended");
+}
+
+// spec: S-0410 claim 16 (with a combat flash time C ≤ 0 no start makes the countdown run, so nothing flashes)
+#[test]
+fn no_flash_runs_with_a_combat_flash_time_of_0_or_less() {
+    use super::radar::FlashTimes;
+    use glasnost_sim::combat::damage::HitResult;
+    let mut w = testkit::game_with(&rules(false), SIZE, 3);
+    w.tick = 5;
+    for combat in [0, -5] {
+        let mut r = radar_of(&w);
+        r.set_flash_times(FlashTimes { frame: 2, combat });
+        r.count_flashes(&[hit_effect(1, HitResult::NowRed, (100, 10))], &w);
+        r.start_flashes(&[ObjectId(2)], &w);
+        assert_eq!(r.flash_of(ObjectId(1), &w), 0, "C = {combat}: a hit");
+        assert_eq!(r.flash_of(ObjectId(2), &w), 0, "C = {combat}: a press");
+    }
 }

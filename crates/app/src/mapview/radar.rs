@@ -25,6 +25,7 @@ use std::sync::Arc;
 
 use glasnost_map::{CellXY, Footprint, Theater};
 use glasnost_rules::sim_econ::EconFields;
+use glasnost_sim::combat::damage::HitResult;
 use glasnost_sim::combat::effects::Effect;
 use glasnost_sim::econ::minimap::{
     self, Arrivals, Bits, Grid, Image, PointSource, RadarColour, Rgb, View,
@@ -48,7 +49,7 @@ const NO_HOUSE_COLOUR: Rgb = [160, 160, 160]; // nocite: placeholder colour of o
 pub struct FlashTimes {
     /// The flash frame time *F*.
     pub frame: i32,
-    /// The combat flash time a hurt object's countdown is set to.
+    /// The combat flash time *C* a countdown starts at (claim 16).
     pub combat: i32,
 }
 
@@ -83,8 +84,8 @@ pub struct Radar {
     arrivals: Arrivals,
     /// The flash rules values (S-0410 claim 10).
     flash_times: FlashTimes,
-    /// Each flashing object's remaining countdown, at least 1 (S-0410
-    /// claim 10; when it starts and how it counts: Q-3441).
+    /// The tick number each object's radar flash countdown last started
+    /// at (S-0410 claim 16), kept while it runs.
     flashes: BTreeMap<ObjectId, i32>,
     /// Each house's colour, by house index (S-0410 claim 8).
     colours: Vec<Rgb>,
@@ -200,32 +201,43 @@ impl Radar {
         self.flash_times = times;
     }
 
-    /// Counts the flashes on by one tick, the tick whose reported effects
-    /// are `effects` (S-0410 claim 10).
+    /// Starts the countdowns of the hits that the tick just run on `w`
+    /// reported in `effects`, and drops the countdowns that have ended
+    /// (S-0410 claim 16).
     ///
-    /// design: render (Q-3441): every countdown first loses one, and one
-    /// that reaches 0 ends; then each reported hit that took health sets
-    /// its object's countdown to the combat flash time, whoever owns the
-    /// object (only the shown house's objects are drawn inverted). The
-    /// countdown the picture after a hit's tick reads is so the combat
-    /// flash time, and the last tick it shows is the one where it is 1.
-    pub fn count_flashes(&mut self, effects: &[Effect]) {
-        self.flashes.retain(|_, t| {
-            *t -= 1;
-            *t >= 1
-        });
-        let combat = self.flash_times.combat;
-        if combat < 1 {
-            // design: render (Q-3441): a combat flash time below 1 starts no flash
-            return;
-        }
+    /// Whoever owns the object, its countdown starts and runs; only the
+    /// shown house's objects are drawn inverted (claim 10).
+    pub fn count_flashes(&mut self, effects: &[Effect], w: &World) {
+        // spec: S-0410 claim 16 (a hit lands while its tick runs with the tick number n), S-0201 claim 1 (the tick number grows by 1 at the end of every tick but the final one, which the ticks run count)
+        let n = glasnost_sim::tick::ticks_run(w) - 1;
         for e in effects {
-            if let Effect::Hit { id, health, .. } = e
-                && health.1 < health.0
+            if let Effect::Hit { id, result, .. } = e
+                && starts_flash(*result)
             {
-                self.flashes.insert(*id, combat);
+                // spec: S-0410 claim 16 (a start while the countdown runs sets it to the full time again)
+                self.flashes.insert(*id, n);
             }
         }
+        self.drop_ended(w);
+    }
+
+    /// Starts the countdown of each object in `ids` in the frames drawn
+    /// now, between ticks (S-0410 claim 16: a *select group* press that
+    /// is not a repeat, for the members of the group the local player owns
+    /// on the map).
+    pub fn start_flashes(&mut self, ids: &[ObjectId], w: &World) {
+        for &id in ids {
+            // spec: S-0410 claim 16 (a press is handled between ticks, so a frame drawn before the next tick has t = C)
+            self.flashes.insert(id, w.tick);
+        }
+        self.drop_ended(w);
+    }
+
+    /// Drops the countdowns that have ended in the frames drawn now.
+    fn drop_ended(&mut self, w: &World) {
+        let combat = self.flash_times.combat;
+        self.flashes
+            .retain(|_, s| flash_left(combat, *s, w.tick) >= 1);
     }
 
     /// Puts `colours` in place of the houses' radar colours (tests whose
@@ -243,14 +255,23 @@ impl Radar {
         &self.terrain
     }
 
-    /// The remaining flash countdown of `id`, 0 when it does not flash.
+    /// The remaining flash countdown of `id` in the frames drawn now on
+    /// `w`, 0 when it does not run.
     #[cfg(test)]
-    pub(crate) fn flash_of(&self, id: ObjectId) -> i32 {
-        self.flashes.get(&id).copied().unwrap_or(0)
+    pub(crate) fn flash_of(&self, id: ObjectId, w: &World) -> i32 {
+        self.remaining(id, w.tick)
     }
 
-    /// Ends every flash (a game the radar did not see tick, whose hits it
-    /// does not know).
+    /// The remaining countdown *t* of `id` in a frame drawn at tick
+    /// number `m`, 0 when it does not run (S-0410 claim 16).
+    fn remaining(&self, id: ObjectId, m: i32) -> i32 {
+        self.flashes
+            .get(&id)
+            .map_or(0, |&s| flash_left(self.flash_times.combat, s, m).max(0))
+    }
+
+    /// Ends every flash (design: render (#475): a game the radar did not
+    /// see tick, whose hits it does not know).
     pub fn end_flashes(&mut self) {
         self.flashes.clear();
     }
@@ -327,8 +348,8 @@ impl Radar {
                 .copied()
                 .unwrap_or(NO_HOUSE_COLOUR)
         };
-        // spec: S-0410 claim 10 (an object's remaining flash countdown; 0 when it does not flash)
-        let flash = |id: ObjectId| self.flashes.get(&id).copied().unwrap_or(0);
+        // spec: S-0410 claims 10 and 16 (an object's remaining flash countdown in the frame drawn at the world's tick number; 0 when it does not run)
+        let flash = |id: ObjectId| self.remaining(id, w.tick);
         let view = View {
             house,
             house_colour: &colour,
@@ -461,6 +482,27 @@ impl Radar {
         let shift = w.rules().quirks.radar_pixel_cell_shift;
         Some(minimap::cell_at_pixel(&self.grid, &self.img, p, q, shift))
     }
+}
+
+/// Whether a hit with the reported `result` (S-0302 claim 12) starts its
+/// object's radar flash countdown (S-0410 claim 16). The simulation reports
+/// no hit that S-0302 claim 8 stops before its health stage and no berserk
+/// hit, so those start nothing either.
+fn starts_flash(result: HitResult) -> bool {
+    // spec: S-0410 claim 16 (unchanged, now yellow, now red and now dead start it; unaffected and post-mortem start nothing; the reported result decides, not the change of health)
+    matches!(
+        result,
+        HitResult::Unchanged | HitResult::NowYellow | HitResult::NowRed | HitResult::NowDead
+    )
+}
+
+/// The remaining countdown *t* of a countdown of combat flash time `combat`
+/// started at tick number `s`, in a frame drawn at tick number `m`: it
+/// runs while *t* ≥ 1 (S-0410 claim 16). With `combat` ≤ 0 it never runs.
+fn flash_left(combat: i32, s: i32, m: i32) -> i32 {
+    // spec: S-0410 claim 16 (t = C − (m − s))
+    let t = i64::from(combat) - (i64::from(m) - i64::from(s));
+    t.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
 }
 
 /// Whether a watch game's radar shows an object ([`Radar::watch_pixels`]):
