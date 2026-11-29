@@ -2,13 +2,13 @@
 id: S-0110
 title: Shroud and fog rendering
 topic: rendering
-revision: 21
-sources-class: [decomp]
+revision: 24
+sources-class: [decomp, design]
 status: approved
 approved-by: Claude (delegated by project lead)
 approved-on: 2026-11-29
 measurements: []
-requests: [Q-0480, Q-3445]
+requests: [Q-0480, Q-3445, Q-3453]
 supersedes: []
 ---
 
@@ -261,7 +261,7 @@ S-0111 (claim 19).
     - *Removal.* Once its object has been removed from the game, the glow acts in no drawn frame
       after the next logic step ends.
     - *Order.* Several glows over one pixel act in the order their objects entered play, earliest
-      first.
+      first. Claim 12 gives that order.
     - Backing: `measurable` (SH11) for place at height 0, the outside-the-view case, frame, the
       build-up, sale, unpowered and damaged states, removal and order (SH4 for unexplored
       ground). `unmeasured` for:
@@ -283,6 +283,57 @@ S-0111 (claim 19).
         and no capture covers them.
       - animations and projectiles, including their order among other glows, because they
         enter play by the same rule as buildings but no capture covers them.
+
+12. **The order of several glows (Q-3453).** The glows form one order. A glow is put at the end of
+    it when it is placed (claim 11), and taken out when it is removed, while the others keep their
+    order. Nothing else sorts it: not position, kind, owner or depth. Because every glow is placed
+    as its object enters play, the glows of objects that take turns (S-0203 claim 2) are in the
+    order in which S-0203 claim 3 puts those objects into the update order. A glow-casting object
+    that takes no turns takes its place in the same way, at the moment it enters play.
+    - *Same logic step.* Glow-casting objects that enter play in one logic step act in the order in
+      which that step puts them into play, which for objects that take turns is also their order in
+      the update order after it (S-0203 claims 3 and 4). For example, two place orders for finished
+      buildings applied at one tick boundary enter play in the order of S-0213 claims 1, 3 and 14.
+    - *Game start.* Buildings placed by the map enter play in the order of the map's building
+      entries, after every map-placed terrain object, vehicle, aircraft and infantry unit (S-0203
+      claim 3). No house receives a building among its starting units: its base unit is a vehicle
+      (S-0009, Terms), and the building it deploys into enters play when the deploy is carried out.
+      Map-placed buildings that stay in play after S-0009 claim 27 keep their places in the order.
+    - *Saved games.* A saved game keeps the order. After a load, the glows act in the order they had
+      when the game was saved.
+    - *Changes while in play.* A building that changes owner, for example by capture (S-0509), stays
+      in play, so its glow keeps its place. So does a building restored to health by repair or
+      healing, or by an engineer (S-0509), since it too stays in play. A building rebuilt after its
+      destruction is a new object entering play, and its glow goes to the end. An object that enters
+      play again places a new glow, at the end of the order (claim 11 places one at each entry into
+      play). That place holds whatever becomes of its old glow, which is the first point of the Open
+      questions.
+    - *Our engine (design).* The order is part of the game state. A saved game and the state a
+      client receives when it joins a game already running carry it, so no client rebuilds it from
+      anything else. The original's network games are outside this spec (S-0201 claim 13), so this
+      part is a design rule of our engine, with no quirk switch.
+    - Backing: `measurable` (SH11 part e) for the order of two buildings placed at different ticks,
+      (part f) for map-placed buildings, (part g) for a saved and loaded game, (part h) for a
+      capture and a restoration to health by repair not moving the glow to the end, and (part i) for
+      the order kept after a removal. A building rebuilt after its destruction enters play as any
+      newly placed building does, so part e backs its place at the end. `unmeasured` for two
+      glow-casting objects entering play in one logic step during play, because no setup can fix
+      such a step: the human's input makes at most one input event per cycle (S-0213 claim 1), and a
+      computer house's placement tick cannot be planned. `unmeasured` for animations and
+      projectiles, for the reason claim 11 gives, and for a restoration by healing or by an
+      engineer, which no scenario here arranges. `unmeasured` for leaving play and entering it
+      again, because no skirmish scenario here returns a glow-casting building to play. The design
+      part is `measurable` in our engine (part g, run on our engine) for the saved game, and
+      `unmeasured` for a client joining a running game, which no scenario here covers.
+    - Confidence: for buildings, high for the appending, the order kept after a removal, the saved
+      game, the rebuilt building, the order of map-placed buildings among themselves, and a capture
+      or a repair not moving the glow to the end. High for the design part. Medium for animations
+      and projectiles, as claim 11 rates them, for a restoration by healing or by an engineer, which
+      follows from the same rule with no run of its own, and for a capture or a repair keeping the
+      glow's exact place rather than any other rebuilt order, which part h's map-placed buildings
+      cannot tell apart. Medium for the same logic step, which follows from the entry order of
+      S-0203 claims 3 and 4 (themselves high and medium) with no run of its own, for the map's order
+      of kinds, as S-0203 claim 3 rates it, and for re-entry.
 
 ## Formulas
 
@@ -832,6 +883,32 @@ appears several times; that is harmless, since each check below is made within o
     give the value 200; matched against S-0104 claim 15.
     Expected: the value of the earlier building's glow acting first in both runs. Falsified if
     a run shows the other value.
+  - Part f, map-placed buildings (claim 12). The map pre-places A and B for the neutral house, A's
+    entry before B's, with part e's glow images and overlap. A second map lists B's entry first.
+    Observable and falsification as in part e, captured after game start. Expected: the value of the
+    glow whose entry comes first acting first.
+  - Part g, saved game (claim 12). As part e's first run, with B of a type from the defences list
+    and A of a type from the other buildings list. B's production is started and finished first and
+    B is held ready to place, then A's production is started and finished. A is placed, then B. So
+    the order in which production started, B then A, differs from the order of entry, A then B. A
+    second run mirrors the positions, so that B lies on the other side of A. Save the game, load it,
+    and capture the overlap again. Expected: the same value as before the save. Falsified if the
+    value changes. The same run on our engine tests the design part.
+  - Part h, capture (claim 12). The whole map explored. The map pre-places, for the neutral house,
+    three test buildings C, A and B, with entries in that order and glow rectangles that overlap at
+    a common area. C's uniform glow image has the value 200, A's and B's are part e's. Under claim 6
+    the common area gets 128 in the order C, A, B, and 200 if A has moved to the end. Named test
+    rules make A capturable, and A is of a type that cannot be garrisoned (S-0509, Terms). A human
+    engineer placed by the map captures it. Then a human unit damages A by force-fire, and the human
+    repairs it to full health with the repair order (S-0408 claim 13). Observable: the shade row in
+    the common area before the capture, after it and after the repair, matched against S-0104 claim
+    15. Expected: 128 in all three. Falsified if a later value is 200.
+  - Part i, kept order after a removal (claim 12). As part g's two runs, with A and B made and
+    placed as there, but before A's and B's production starts a third test building D of the human
+    is placed, with a glow away from the overlap. After A and B are placed, D is sold. So the order
+    of entry, A then B, again differs from the order in which production started. Observable: the
+    shade row at the overlap after D's removal, as in part e. Expected: 128, the value with A acting
+    before B. Falsified if it is 200.
 
 ## Open questions
 
