@@ -171,21 +171,14 @@ pub fn light_alpha(
 /// What acts on the light-alpha values of a drawn frame (S-0110 claims 5
 /// and 6): the shroud covers of the view (the [`covers`] of it) and the
 /// light-glow images placed in world pixels, which act after every cover
-/// in the order given (the order among several glows is open, S-0110 Open
-/// questions; Q-3445).
+/// in the order given (S-0110 claim 11: the order their objects entered
+/// play, [`super::glow`]).
 #[derive(Clone, Copy, Debug)]
 pub struct Light<'a> {
     /// The covers, ordered as [`covers`] gives them.
     pub covers: &'a [Cover],
     /// The glows.
     pub glows: &'a [Glow<'a>],
-}
-
-impl<'a> Light<'a> {
-    /// `covers` with no glow.
-    pub fn covers_only(covers: &'a [Cover]) -> Self {
-        Self { covers, glows: &[] }
-    }
 }
 
 /// The light-alpha values of `view` (row by row) after `light`'s covers

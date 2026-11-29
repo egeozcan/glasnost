@@ -881,6 +881,8 @@ fn lost_under_us(reason: wgpu::DeviceLostReason) -> bool {
 /// Light-alpha values kept between frames, with what they came from.
 struct LightKept {
     covers: Vec<glasnost_render::shroud::Cover>,
+    /// The light-glow images that met the view (S-0110 claim 11).
+    glows: Vec<crate::mapview::glow::Placed>,
     origin: (i32, i32),
     size: (u32, u32),
     alpha: Vec<u8>,
@@ -1138,30 +1140,33 @@ impl GpuDraw {
         let lit = lap();
         self.laps.sync = lit - start;
         let covers = s.shroud_covers();
-        // design: render (#478): a view without covers keeps its light (none) when the last
-        // drawn frame had none too, so an unchanged watched frame keeps its battlefield
-        let kept = if covers.is_empty() {
+        let glows = s.light_glows();
+        let unlit = covers.is_empty() && glows.is_empty();
+        // design: render (#478): a view without covers or glows keeps its light (none) when the
+        // last drawn frame had none too, so an unchanged watched frame keeps its battlefield
+        let kept = if unlit {
             m.light.is_none()
         } else {
-            m.light
-                .as_ref()
-                .is_some_and(|l| l.origin == v.origin && l.size == v.size && l.covers == covers)
+            m.light.as_ref().is_some_and(|l| {
+                l.origin == v.origin && l.size == v.size && l.covers == covers && l.glows == glows
+            })
         };
-        if covers.is_empty() {
-            // spec: S-0110 claim 5 (the value is 127 before any cover acts: with no covers and no glows, 127 everywhere, which `None` draws)
-            // design: render (#118) (no view-sized buffer, compare or upload for a view without covers, as in a watch game)
+        if unlit {
+            // spec: S-0110 claim 5 (the value is 127 before any cover or glow acts: with neither, 127 everywhere, which `None` draws)
+            // design: render (#118) (no view-sized buffer, compare or upload for a view without covers or glows, as in a watch game)
             m.light = None;
         } else if !kept {
             // design: render (#118) (a view of the kept size moved: the kept values move with it and only the strips it uncovers are made)
             let alpha = match m.light.take() {
                 Some(l) if l.size == v.size && l.origin != v.origin => {
-                    s.light_alpha_moved(l.alpha, l.origin, &l.covers, &covers)
+                    s.light_alpha_moved(l.alpha, l.origin, (&l.covers, &l.glows), (&covers, &glows))
                 }
-                _ => s.light_alpha_of(&covers),
+                _ => s.light_alpha_of(&covers, &glows),
             };
             m.light_tags += 1;
             m.light = Some(LightKept {
                 covers,
+                glows,
                 origin: v.origin,
                 size: v.size,
                 alpha,

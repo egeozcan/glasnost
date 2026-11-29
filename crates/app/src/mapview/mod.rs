@@ -15,6 +15,7 @@ pub mod combat;
 pub mod cover;
 pub mod credits;
 pub mod find;
+pub mod glow;
 #[cfg(test)]
 mod ground_order_tests;
 pub mod harvesting;
