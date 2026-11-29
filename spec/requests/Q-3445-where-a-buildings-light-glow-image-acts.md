@@ -1,9 +1,9 @@
 ---
 id: Q-3445
 title: Where, with which image frame and when a building's light-glow image acts on the battlefield
-status: open
+status: answered
 related: [S-0110, S-0104, S-0007, S-0108]
-answered-by: []
+answered-by: [S-0110]
 ---
 
 ## Need
