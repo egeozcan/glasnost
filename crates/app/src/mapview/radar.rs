@@ -76,6 +76,10 @@ impl FlashTimes {
     }
 }
 
+/// The image frame entries of each overlay type's loaded sprite, by the
+/// type's list position ([`super::load::Loaded::overlay_sprites`]).
+pub type OverlaySprites = BTreeMap<u8, Vec<glasnost_fmt::shp::ShpFrame>>;
+
 /// The radar state of one game.
 pub struct Radar {
     grid: Grid,
@@ -108,7 +112,7 @@ impl Radar {
     /// house ([`super::load::Loaded::neutral_radar_colour`]).
     ///
     /// No overlay type has a loaded sprite here; [`Radar::new_with`] takes
-    /// the list positions of those that have one.
+    /// the sprites of those that have one.
     pub fn new(
         w: &World,
         theater: Theater,
@@ -116,17 +120,24 @@ impl Radar {
         colours: Vec<Rgb>,
         neutral: Rgb,
     ) -> Option<Self> {
-        Self::new_with(w, theater, tile_colours, &BTreeSet::new(), colours, neutral)
+        Self::new_with(
+            w,
+            theater,
+            tile_colours,
+            &OverlaySprites::new(),
+            colours,
+            neutral,
+        )
     }
 
     /// [`Radar::new`] where the overlay types at the list positions in
-    /// `overlay_sprites` have a loaded sprite
-    /// ([`super::load::Loaded::overlay_sprites`]).
+    /// `overlay_sprites` have a loaded sprite with those image frame
+    /// entries ([`super::load::Loaded::overlay_sprites`]).
     pub fn new_with(
         w: &World,
         theater: Theater,
         tile_colours: &BTreeMap<CellXY, Rgb>,
-        overlay_sprites: &BTreeSet<u8>,
+        overlay_sprites: &OverlaySprites,
         colours: Vec<Rgb>,
         neutral: Rgb,
     ) -> Option<Self> {
@@ -585,13 +596,13 @@ impl Readers {
 
 /// The source of the point colour of usable cell `c` (S-0410 claim 9): the
 /// first matching row of the claim's precedence table, `tile` (the tile
-/// row) when none matches. `overlay_sprites` holds the list positions of
-/// the overlay types with a loaded sprite.
+/// row) when none matches. `overlay_sprites` holds the sprites of the
+/// overlay types with a loaded sprite.
 fn point_source(
     w: &World,
     c: CellXY,
     tile: PointSource,
-    overlay_sprites: &BTreeSet<u8>,
+    overlay_sprites: &OverlaySprites,
 ) -> PointSource {
     // spec: S-0410 claim 9 (row 1: a cell that holds a terrain object, the pale yellow)
     let terrain_object = w
@@ -629,7 +640,7 @@ fn point_source(
     if counts.is_none() {
         return tile;
     }
-    if overlay_sprites.contains(&cell.overlay) {
+    if overlay_sprites.contains_key(&cell.overlay) {
         // design: render (Q-3442): an overlay with a sprite takes its sprite's frame radar colour,
         // whose storage is not specified; it keeps the tile colour until it is
         return tile;

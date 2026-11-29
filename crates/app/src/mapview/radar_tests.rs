@@ -551,7 +551,7 @@ fn the_radar_terrain_colours_trees_resources_and_overlays() {
     assert_eq!(radar.terrain_colours(), want.as_slice());
     // design: render (Q-3442): an overlay with a loaded sprite keeps the tile colour until the
     // frame radar colour's storage is specified; the tree still takes its own colour
-    let sprites = [ORE, ROCK].into_iter().collect();
+    let sprites = [ORE, ROCK].into_iter().map(|p| (p, Vec::new())).collect();
     let with = Radar::new_with(
         &w,
         Theater::Temperate,
