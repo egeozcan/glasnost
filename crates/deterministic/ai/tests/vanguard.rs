@@ -486,3 +486,13 @@ fn plays_cleanly_on_strait_map() {
         "vanguard deploys and builds on strait map"
     );
 }
+
+// design: own AI (#465): a vanguard seat answers base_brains with its own row
+#[test]
+fn base_brains_has_a_row_for_the_vanguard_seat() {
+    let g = game(vanguard_at(AiDifficulty::Normal));
+    let rows = g.base_brains();
+    // nocite: test data of our own
+    assert_eq!(rows.len(), 2, "one row per seat");
+    assert_eq!(rows[0].house(), HouseId(0), "the vanguard seat's brain");
+}

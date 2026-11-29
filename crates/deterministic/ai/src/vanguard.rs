@@ -587,6 +587,12 @@ impl Vanguard {
         }
     }
 
+    /// The brain that runs the base (read only: the game's per-house
+    /// diagnostics, #465).
+    pub fn base(&self) -> &Brain {
+        &self.brain
+    }
+
     /// Strikes launched so far.
     pub fn strikes(&self) -> u32 {
         self.army.strikes
