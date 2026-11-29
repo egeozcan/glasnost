@@ -900,3 +900,159 @@ fn r27_glow_casting_buildings() {
         assert!(shown > 0, "the placed building's glow meets the view");
     }
 }
+
+/// Every file under `dir`, at any depth, as (path from `dir`, full path).
+fn walk(dir: &std::path::Path, from: &str, out: &mut Vec<(String, std::path::PathBuf)>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for e in entries.flatten() {
+        let Ok(meta) = e.metadata() else { continue };
+        let name = e.file_name().to_string_lossy().into_owned();
+        let rel = if from.is_empty() {
+            name
+        } else {
+            format!("{from}/{name}")
+        };
+        if meta.is_dir() {
+            walk(&e.path(), &rel, out);
+        } else if meta.is_file() {
+            out.push((rel, e.path()));
+        }
+    }
+}
+
+/// R29 (#476 follow-up): where the light-glow files of the building types
+/// are, if anywhere on the install. For each translucent-sprite name a
+/// building type sets (S-0007 claim 23: name ‖ .shp, the name cut to 24
+/// bytes), it counts: whether the game's search order resolves it (S-0005
+/// claims 1 to 16) while playing; how many archives the install holds it
+/// in, top-level or nested, mounted in the search order or not (S-0005
+/// claim 6: by member id); loose copies in the game directory, and files
+/// of that name or archives in the install's subdirectories, which no
+/// claim of S-0005 mounts (claim 4). Counts and yes/no only.
+#[test]
+#[ignore = "needs GLASNOST_GAME_DIR"]
+fn r29_where_the_glow_files_are() {
+    let Some(dir) = std::env::var_os("GLASNOST_GAME_DIR") else {
+        eprintln!("GLASNOST_GAME_DIR not set: skipped");
+        return;
+    };
+    let dir = std::path::PathBuf::from(dir);
+    let Some((c, _shots)) = start((1280, 800)) else {
+        return;
+    };
+    let s = c.session.as_ref().unwrap();
+    let values: Vec<Vec<u8>> = s
+        .loaded
+        .import
+        .outcome
+        .registries
+        .get(&glasnost_convert::kinds::Kind::Buildings)
+        .map_or_else(Vec::new, |r| {
+            r.iter()
+                .filter_map(|t| {
+                    t.keys
+                        .get(&b"AlphaImage"[..])
+                        .and_then(|k| k.value.clone())
+                        .filter(|v| !v.is_empty())
+                })
+                .collect()
+        });
+    let long = values.iter().filter(|v| v.len() > 24).count();
+    let names: Vec<Vec<u8>> = values
+        .iter()
+        .map(|v| {
+            // spec: S-0007 claim 23 (the name cut to its first 24 bytes, then .shp)
+            let mut f = v[..v.len().min(24)].to_vec();
+            f.extend_from_slice(b".shp");
+            f
+        })
+        .collect();
+    let vfs = c.vfs.as_ref().unwrap();
+    let resolves = names
+        .iter()
+        .filter(|n| vfs.resolve_bytes(n).is_some())
+        .count();
+    let ranked: Vec<_> = vfs.search_order().iter().map(|r| r.archive).collect();
+    let (mut anywhere, mut in_ranked, mut only_unranked) = (0, 0, 0);
+    for n in &names {
+        let all = vfs.find_all(glasnost_fmt::mix::id_hash_bytes(n));
+        let r = all.iter().filter(|f| ranked.contains(&f.archive)).count();
+        if !all.is_empty() {
+            anywhere += 1;
+        }
+        if r > 0 {
+            in_ranked += 1;
+        } else if !all.is_empty() {
+            only_unranked += 1;
+            for f in &all {
+                let a = vfs.archive(f.archive).unwrap();
+                println!("  held only outside the search order, in: {}", a.path);
+            }
+        }
+    }
+    println!(
+        "translucent-sprite names: {}, longer than 24 bytes: {long}; resolved by the search order in play: {resolves}",
+        names.len()
+    );
+    println!(
+        "names held by any archive the install holds (top-level or nested, {} archives scanned, {} in the search order): {anywhere}; in an archive of the search order: {in_ranked}; only in archives outside it: {only_unranked}",
+        vfs.archives().len(),
+        ranked.len()
+    );
+    let deepest = vfs.archives().iter().map(|a| a.depth).max().unwrap_or(0);
+    println!(
+        "deepest nesting scanned: {deepest} (scan limit {})",
+        MountOptions::default().max_depth
+    );
+    let loose = names
+        .iter()
+        .filter(|n| {
+            vfs.loose_files()
+                .iter()
+                .any(|f| f.name.as_bytes().eq_ignore_ascii_case(n))
+        })
+        .count();
+    let mut all_files = Vec::new();
+    walk(&dir, "", &mut all_files);
+    let below: Vec<&(String, std::path::PathBuf)> =
+        all_files.iter().filter(|(r, _)| r.contains('/')).collect();
+    let named_below = names
+        .iter()
+        .filter(|n| {
+            below.iter().any(|(r, _)| {
+                r.rsplit('/')
+                    .next()
+                    .is_some_and(|b| b.as_bytes().eq_ignore_ascii_case(n))
+            })
+        })
+        .count();
+    let ext = MountOptions::default().archive_extensions;
+    let archives_below: Vec<&&(String, std::path::PathBuf)> = below
+        .iter()
+        .filter(|(r, _)| {
+            r.rsplit_once('.')
+                .is_some_and(|(_, x)| ext.contains(&x.to_ascii_lowercase()))
+        })
+        .collect();
+    let (mut held_below, mut mounted_below) = (0, 0);
+    let mut sub = glasnost_vfs::Vfs::default();
+    for (r, p) in &archives_below {
+        let Ok(f) = FileSource::open(p) else { continue };
+        if pollster::block_on(sub.mount_top(r, Rc::new(f))).is_ok() {
+            mounted_below += 1;
+        }
+    }
+    for n in &names {
+        if !sub.find_all(glasnost_fmt::mix::id_hash_bytes(n)).is_empty() {
+            held_below += 1;
+        }
+    }
+    println!(
+        "loose in the game directory: {loose}; files in subdirectories: {}, of these named as a glow file: {named_below}; archives in subdirectories: {}, read as archives: {mounted_below} ({} with their nested ones), holding a glow file: {held_below}",
+        below.len(),
+        archives_below.len(),
+        sub.archives().len()
+    );
+}
