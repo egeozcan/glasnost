@@ -1,9 +1,9 @@
 ---
 id: Q-3453
 title: Entry order of glow-casting buildings that enter play together or before a load
-status: open
+status: answered
 related: [S-0110]
-answered-by: []
+answered-by: [S-0110]
 ---
 
 ## Need
