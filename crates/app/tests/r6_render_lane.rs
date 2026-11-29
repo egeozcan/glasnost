@@ -763,3 +763,140 @@ fn note_39_walking_vehicles() {
         );
     }
 }
+
+/// Render batch R27 (#476, S-0110 claim 11): the building types whose
+/// light-glow image the install holds, and the glow each glow-casting
+/// building in play places. Up to three such types are placed near the
+/// base; every glow-casting building on the map then has one glow, and a
+/// view on one of them is lit by it. Prints counts and booleans only.
+#[test]
+#[ignore = "local lane: needs GLASNOST_GAME_DIR"]
+fn r27_glow_casting_buildings() {
+    let Some((mut c, _shots)) = start((1280, 800)) else {
+        eprintln!("GLASNOST_GAME_DIR not set: skipped");
+        return;
+    };
+    let mut clock = 0;
+    let home = deploy(&mut c, &mut clock);
+    let local = c.session.as_ref().unwrap().play.me();
+    let casting: Vec<u32> = {
+        let s = c.session.as_ref().unwrap();
+        let glows = s.loaded.live.as_ref().unwrap().light_glows();
+        (0..s.play.world().rules().buildings.len() as u32)
+            .filter(|&i| glows.casts(i))
+            .collect()
+    };
+    println!("building types casting a glow: {}", casting.len());
+    {
+        // Where a type's light-glow image can be lost: the import names
+        // none, the file is not read, or it does not decode.
+        let s = c.session.as_ref().unwrap();
+        let named: Vec<&Vec<u8>> = s
+            .loaded
+            .import
+            .arts
+            .iter()
+            .filter(|((k, _), _)| *k == glasnost_convert::kinds::Kind::Buildings)
+            .filter_map(|(_, a)| a.translucent.as_ref())
+            .collect();
+        let read: Vec<&[u8]> = named
+            .iter()
+            .filter_map(|n| s.loaded.assets.get(n))
+            .collect();
+        let decoded = read
+            .iter()
+            .filter(|b| glasnost_fmt::shp::Shp::parse(b).is_ok())
+            .count();
+        // S-0007 Import mapping (AlphaImage, the type's rules section)
+        let values: Vec<Vec<u8>> = s
+            .loaded
+            .import
+            .outcome
+            .registries
+            .get(&glasnost_convert::kinds::Kind::Buildings)
+            .map_or_else(Vec::new, |r| {
+                r.iter()
+                    .filter_map(|t| {
+                        t.keys
+                            .get(&b"AlphaImage"[..])
+                            .and_then(|k| k.value.clone())
+                            .filter(|v| !v.is_empty())
+                    })
+                    .collect()
+            });
+        let keyed = values.len();
+        let plain = values
+            .iter()
+            .filter(|v| v.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'_'))
+            .count();
+        let vfs = c.vfs.as_ref().unwrap();
+        let resolves = values
+            .iter()
+            .filter(|v| {
+                let mut f = v.to_vec();
+                f.extend_from_slice(b".shp");
+                vfs.resolve_bytes(&f).is_some()
+                    || vfs.resolve_bytes(&f.to_ascii_uppercase()).is_some()
+            })
+            .count();
+        println!(
+            "translucent-sprite names: {keyed}, plain letters and digits only: {plain}, whose .shp the client's file system resolves: {resolves}"
+        );
+        println!(
+            "building types setting a translucent-sprite name: {keyed}; arts holding one whose file exists: {}, read: {}, decoded: {decoded}",
+            named.len(),
+            read.len()
+        );
+    }
+    let mut placed = Vec::new();
+    for (k, &ti) in casting.iter().enumerate().take(3) {
+        let at = CellXY::new(home.x + 6 + 5 * k as i32, home.y + 6);
+        let w = &mut c.session.as_mut().unwrap().play.game.world;
+        let name = w.rules().buildings[ti as usize].name.clone();
+        placed.push(glasnost_sim::testkit::spawn(
+            w,
+            Kind::Building,
+            &name,
+            local.0,
+            at,
+            0,
+        ));
+    }
+    ticks(&mut c, &mut clock, 2);
+    let s = c.session.as_mut().unwrap();
+    let glows = s.loaded.live.as_ref().unwrap().light_glows();
+    let w = s.play.world();
+    let on_map = w
+        .objects
+        .values()
+        .filter(|o| o.on_map && o.kind == Kind::Building && glows.casts(o.type_index))
+        .count();
+    println!(
+        "glow-casting buildings on the map: {on_map}, glows placed: {}",
+        glows.placed().len()
+    );
+    assert_eq!(
+        glows.placed().len(),
+        on_map,
+        "one glow per glow-casting building"
+    );
+    if let Some(&id) = placed.first() {
+        let p = w.obj(id).unwrap().pos;
+        let at = glasnost_render::projection::project_lifted(p.x, p.y, 0);
+        s.set_centre(at);
+        let shown = s.light_glows().len();
+        let lit = s.light_alpha();
+        let bare = glasnost_app::mapview::cover::alpha_of(
+            glasnost_app::mapview::cover::Light {
+                covers: &s.shroud_covers(),
+                glows: &[],
+            },
+            &s.view(),
+            &s.loaded.covers,
+            &Default::default(),
+        );
+        let changed = lit.iter().zip(&bare).filter(|(a, b)| a != b).count();
+        println!("glows meeting the view: {shown}, pixels the glows change: {changed}");
+        assert!(shown > 0, "the placed building's glow meets the view");
+    }
+}

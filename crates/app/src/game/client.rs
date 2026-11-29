@@ -1844,6 +1844,10 @@ mod render_perf_tests;
 #[path = "client_gpu_frame_tests.rs"]
 mod gpu_frame_tests;
 
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "client_glow_tests.rs"]
+mod glow_tests;
+
 #[cfg(test)]
 #[path = "client_radar_tests.rs"]
 mod radar_tests;

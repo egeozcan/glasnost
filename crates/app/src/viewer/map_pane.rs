@@ -89,6 +89,8 @@ pub struct MapKey {
 struct PaneLight {
     generation: u64,
     covers: Vec<glasnost_render::shroud::Cover>,
+    /// The light-glow images that met the view (S-0110 claim 11).
+    glows: Vec<crate::mapview::glow::Placed>,
     origin: (i32, i32),
     size: (u32, u32),
     alpha: Rc<Vec<u8>>,
@@ -385,23 +387,30 @@ impl MapPane {
     }
 
     /// The light-alpha values of the view after the controlled house's
-    /// shroud covers (S-0110 claims 1 to 10) with their tag, or `None`
-    /// when no cover is drawn: no live game, the sandbox (every owner's
-    /// objects, no single player), or the covers turned off.
+    /// shroud covers (S-0110 claims 1 to 10) and then the light-glow images
+    /// of the buildings in play (claims 6 and 11), with their tag, or
+    /// `None` when no cover is drawn: no live game, the sandbox (every
+    /// owner's objects, no single player), or the covers turned off.
     ///
     /// design: render (#129): the last frame's values are kept while the
-    /// load, the covers and the view's origin and size are unchanged, with
-    /// their tag; a view of the same size moved elsewhere moves the kept
-    /// values ([`cover::alpha_moved`]). Values made again take a new tag.
+    /// load, the covers, the glows and the view's origin and size are
+    /// unchanged, with their tag; a view of the same size moved elsewhere
+    /// moves the kept values ([`cover::alpha_moved`]). Values made again
+    /// take a new tag.
     fn light_alpha(&mut self) -> Light {
         let view = self.view();
         let q = ShroudQuirks::default();
         let lit = self.shown.as_ref().and_then(|s| {
             let live = s.loaded.live.as_ref()?;
-            (s.shroud && !live.setup.sandbox)
-                .then(|| (s.generation, cover::covers(&live.world, s.house, &view, &q)))
+            (s.shroud && !live.setup.sandbox).then(|| {
+                (
+                    s.generation,
+                    cover::covers(&live.world, s.house, &view, &q),
+                    live.glows_meeting(&view),
+                )
+            })
         });
-        let Some((generation, covers)) = lit else {
+        let Some((generation, covers, glows)) = lit else {
             self.light = None;
             return None;
         };
@@ -410,28 +419,49 @@ impl MapPane {
             && l.origin == view.origin
             && l.size == view.size
             && l.covers == covers
+            && l.glows == glows
         {
             return Some((l.alpha.clone(), l.tag));
         }
-        let sprites = &self.shown.as_ref()?.loaded.covers;
-        // design: render (#476, Q-3445): no light-glow image is placed yet (S-0110 claim 6; no approved claim gives a building glow's place, image frame or time)
-        let lit = cover::Light::covers_only;
+        let shown = self.shown.as_ref()?;
+        let sprites = &shown.loaded.covers;
+        let live = shown.loaded.live.as_ref()?;
+        let (kept_glows, now_glows);
         let alpha = match self.light.take() {
-            Some(l) if l.generation == generation && l.size == view.size => cover::alpha_moved(
-                Rc::unwrap_or_clone(l.alpha),
-                l.origin,
-                lit(&l.covers),
-                lit(&covers),
+            Some(l) if l.generation == generation && l.size == view.size => {
+                kept_glows = live.glows(&l.glows);
+                now_glows = live.glows(&glows);
+                cover::alpha_moved(
+                    Rc::unwrap_or_clone(l.alpha),
+                    l.origin,
+                    cover::Light {
+                        covers: &l.covers,
+                        glows: &kept_glows,
+                    },
+                    cover::Light {
+                        covers: &covers,
+                        glows: &now_glows,
+                    },
+                    &view,
+                    sprites,
+                    &q,
+                )
+            }
+            _ => cover::alpha_of(
+                cover::Light {
+                    covers: &covers,
+                    glows: &live.glows(&glows),
+                },
                 &view,
                 sprites,
                 &q,
             ),
-            _ => cover::alpha_of(lit(&covers), &view, sprites, &q),
         };
         self.light_tags += 1;
         let l = self.light.insert(PaneLight {
             generation,
             covers,
+            glows,
             origin: view.origin,
             size: view.size,
             alpha: Rc::new(alpha),

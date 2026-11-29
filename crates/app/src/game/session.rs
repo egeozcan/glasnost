@@ -51,6 +51,7 @@ use super::strings;
 use crate::mapview::build::{self, GameMode, Inputs, LocalChoice, Options};
 use crate::mapview::combat::CURSOR_PALETTE;
 use crate::mapview::cover;
+use crate::mapview::glow::Placed;
 use crate::mapview::live::{self, Live};
 use crate::mapview::load::{self, Loaded};
 use crate::mapview::radar::Radar;
@@ -1396,17 +1397,30 @@ impl Session {
         &self.filter
     }
 
-    /// The light-glow images of the live battlefield (S-0110 claim 6):
-    /// none yet. design: render (#476, Q-3445): no approved claim gives the
-    /// place, the image frame or the time of a building's light-glow image
-    /// (S-0007 claim 23 leaves them to S-0104 and S-0110), so none is placed;
-    /// the light-alpha pass takes them once they are given.
-    const LIGHT_GLOWS: &'static [glasnost_render::shroud::Glow<'static>] = &[];
+    /// The light-glow images of the glow-casting buildings in play whose
+    /// rectangle meets the view, in the order their buildings entered play
+    /// (S-0110 claims 6 and 11); in a watch game too.
+    pub fn light_glows(&self) -> Vec<Placed> {
+        self.loaded
+            .live
+            .as_ref()
+            .map_or_else(Vec::new, |l| l.glows_meeting(&self.view()))
+    }
+
+    /// `placed` (some of [`Session::light_glows`]) as the light-alpha pass
+    /// takes them.
+    fn glows_of(&self, placed: &[Placed]) -> Vec<glasnost_render::shroud::Glow<'_>> {
+        self.loaded
+            .live
+            .as_ref()
+            .map_or_else(Vec::new, |l| l.glows(placed))
+    }
 
     /// The light-alpha values of the view after the local player's shroud
-    /// covers (S-0110); in a watch game after none.
+    /// covers (S-0110; in a watch game after none) and then the light-glow
+    /// images.
     pub fn light_alpha(&self) -> Vec<u8> {
-        self.light_alpha_of(&self.shroud_covers())
+        self.light_alpha_of(&self.shroud_covers(), &self.light_glows())
     }
 
     /// The local player's shroud covers of the view (S-0110), from which
@@ -1425,14 +1439,18 @@ impl Session {
     }
 
     /// The light-alpha values of the view after `covers` (the
-    /// [`Session::shroud_covers`] of this frame): [`Session::light_alpha`]
-    /// in two parts, so that a caller can keep the values while the covers
-    /// stay the same.
-    pub fn light_alpha_of(&self, covers: &[glasnost_render::shroud::Cover]) -> Vec<u8> {
+    /// [`Session::shroud_covers`] of this frame) and then `glows` (its
+    /// [`Session::light_glows`]): [`Session::light_alpha`] in parts, so
+    /// that a caller can keep the values while both stay the same.
+    pub fn light_alpha_of(
+        &self,
+        covers: &[glasnost_render::shroud::Cover],
+        glows: &[Placed],
+    ) -> Vec<u8> {
         cover::alpha_of(
             cover::Light {
                 covers,
-                glows: Self::LIGHT_GLOWS,
+                glows: &self.glows_of(glows),
             },
             &self.view(),
             &self.loaded.covers,
@@ -1442,24 +1460,24 @@ impl Session {
 
     /// [`Session::light_alpha_of`], given `kept`, the values of a view of
     /// this view's size at world pixel `kept_origin` after `kept_covers`
-    /// (design: render (#118), [`cover::alpha_moved`]).
+    /// and `kept_glows` (design: render (#118), [`cover::alpha_moved`]).
     pub fn light_alpha_moved(
         &self,
         kept: Vec<u8>,
         kept_origin: (i32, i32),
-        kept_covers: &[glasnost_render::shroud::Cover],
-        covers: &[glasnost_render::shroud::Cover],
+        kept_light: (&[glasnost_render::shroud::Cover], &[Placed]),
+        light: (&[glasnost_render::shroud::Cover], &[Placed]),
     ) -> Vec<u8> {
         cover::alpha_moved(
             kept,
             kept_origin,
             cover::Light {
-                covers: kept_covers,
-                glows: Self::LIGHT_GLOWS,
+                covers: kept_light.0,
+                glows: &self.glows_of(kept_light.1),
             },
             cover::Light {
-                covers,
-                glows: Self::LIGHT_GLOWS,
+                covers: light.0,
+                glows: &self.glows_of(light.1),
             },
             &self.view(),
             &self.loaded.covers,
@@ -1470,9 +1488,11 @@ impl Session {
     /// The battlefield composed on the CPU, RGBA.
     pub fn map_rgba(&self) -> Vec<u8> {
         let covers = self.shroud_covers();
-        // spec: S-0110 claim 5 (127 before any cover acts: with no covers, 127 everywhere, which `None` composes)
-        // design: render (#118) (no view-sized buffer for a view without covers)
-        let alpha = (!covers.is_empty()).then(|| self.light_alpha_of(&covers));
+        let glows = self.light_glows();
+        // spec: S-0110 claim 5 (127 before any cover or glow acts: with neither, 127 everywhere, which `None` composes)
+        // design: render (#118) (no view-sized buffer for a view without covers or glows)
+        let alpha =
+            (!covers.is_empty() || !glows.is_empty()).then(|| self.light_alpha_of(&covers, &glows));
         self.scene
             .compose_lit(&self.view(), &self.filter, &ComposeQuirks::default(), alpha)
             .to_rgba()

@@ -106,7 +106,7 @@ fn shroud_sprite() -> crate::mapview::cover::CoverSprites {
 }
 
 /// A frame of `c` drawn through `draw` offscreen, RGBA.
-fn gpu_frame(
+pub(super) fn gpu_frame(
     device: &glasnost_render::wgpu::Device,
     queue: &glasnost_render::wgpu::Queue,
     draw: &mut crate::game::GpuDraw,
@@ -124,7 +124,7 @@ fn gpu_frame(
 /// A lit item (S-0110 claims 5 and 6: its row follows the light alpha)
 /// over twice the view around it, of three rows of plain colours, so that
 /// every light-alpha change shows on the battlefield.
-fn draw_lit_ground(s: &mut Session) {
+pub(super) fn draw_lit_ground(s: &mut Session) {
     use glasnost_render::compose::{DepthTest, Paint, Profile, Shade};
     use glasnost_render::scene::{Group, Item, ItemDepth};
     let v = s.view();

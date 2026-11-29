@@ -447,6 +447,9 @@ pub struct Live {
     /// The light source of a building type (import index) at a top-left
     /// foundation cell, read once (S-0104 claim 12).
     building_light_of: BTreeMap<(usize, (i32, i32)), Option<glasnost_render::light::LightSource>>,
+    /// The light-glow images of the building types and the glows of the
+    /// buildings in play (S-0110 claim 11).
+    glows: super::glow::Glows,
     /// Static objects ([`Built::objects`] indices) left out of the cell
     /// pass, as last drawn: buildings whose simulation object is gone, the
     /// map's gates (drawn live) and the overlays of cells that changed.
@@ -1496,6 +1499,9 @@ impl Live {
                     .unwrap_or(false)
             })
             .collect();
+        // spec: S-0110 claim 11 (the buildings in play at the start place their glows)
+        let mut glows = super::glow::Glows::load(&rules, inputs.import, inputs.assets);
+        glows.update(&world);
         let mut live = Self {
             world,
             rules,
@@ -1517,6 +1523,7 @@ impl Live {
             house_tint: None,
             building_lights: super::building_lights::Tracker::default(),
             building_light_of: BTreeMap::new(),
+            glows,
             gone: BTreeSet::new(),
             live_gates,
             map_start,
@@ -1775,7 +1782,27 @@ impl Live {
         self.sync_layers(true);
         self.sync_ground();
         self.synced = Some(self.world.tick);
+        // spec: S-0110 claim 11 (a building's glow from the tick it is placed; none after the step that follows its removal)
+        self.glows.update(&self.world);
         self.laps.layers += self.lap_end(&mut lap);
+    }
+
+    /// The light-glow images of the building types and the glows of the
+    /// buildings in play (S-0110 claim 11).
+    pub fn light_glows(&self) -> &super::glow::Glows {
+        &self.glows
+    }
+
+    /// The glows of the buildings in play that meet `view`, in the order
+    /// the buildings entered play (S-0110 claim 11).
+    pub fn glows_meeting(&self, view: &glasnost_render::scene::View) -> Vec<super::glow::Placed> {
+        self.glows.meeting(view)
+    }
+
+    /// `placed` (some of [`Live::placed_glows`]) as the light-alpha pass
+    /// takes them.
+    pub fn glows(&self, placed: &[super::glow::Placed]) -> Vec<glasnost_render::shroud::Glow<'_>> {
+        self.glows.glows(placed)
     }
 
     /// The host clock now, when the benchmark set one (our own tooling,
@@ -1854,6 +1881,8 @@ impl Live {
         self.sync_layers(true);
         self.sync_ground();
         self.synced = Some(self.world.tick);
+        // spec: S-0110 claim 11 (the glows of the buildings in play in the game put in place)
+        self.glows.update(&self.world);
     }
 
     /// Whether the viewer sees playing animation `a`: every animation but a

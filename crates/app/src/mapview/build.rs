@@ -1058,6 +1058,10 @@ fn art_files(import: &Import, kind: Kind, idx: usize, out: &mut BTreeSet<Vec<u8>
             out.insert(upper(&hva_name(v)));
         }
         out.extend(a.building_sprites.values().map(|s| upper(s)));
+        // spec: S-0007 claim 23, S-0110 claim 11 (a building type's translucent sprite is its light-glow image)
+        if kind == Kind::Buildings {
+            out.extend(a.translucent.iter().map(|s| upper(s)));
+        }
     }
 }
 
