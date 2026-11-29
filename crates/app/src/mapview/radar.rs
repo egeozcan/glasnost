@@ -3,10 +3,11 @@
 //! picture are worked out once per game, the arrivals are observed after
 //! every tick, and the pixels are composed for the controlled house when the
 //! sidebar draws. The point colours follow claim 9's precedence table for
-//! the game's first picture: terrain objects, resources and other overlays
-//! without a sprite, list position 239 and the tile colour. A bridge cell and
-//! an overlay with a sprite keep the tile colour until the frame radar
-//! colour's storage is specified (Q-3442).
+//! the game's first picture: terrain objects, a high bridge's own cell,
+//! resources and other overlays (with the frame radar colour that claim 17
+//! says each image frame entry of the sprite file stores), list position 239
+//! and the tile colour. Which other bridge cells count as a bridge is open
+//! (Q-3457); they proceed to the overlay rows.
 //!
 //! The cell each pixel shows (F3) is pure in the grid, the image and
 //! `quirks.radar_pixel_cell_shift`, so it is worked out once per game too:
@@ -613,15 +614,16 @@ fn point_source(
     if terrain_object {
         return PointSource::TerrainObject;
     }
-    if w.cells.is_bridge(c) {
-        // design: render (Q-3442): a high-bridge cell, which counts as a bridge here under either
-        // reading of claim 9's bridge row, needs its sprite's frame radar colour, whose storage is
-        // not specified; it keeps the tile colour until it is
-        return tile;
-    }
     let Some(cell) = w.cells.cell(c) else {
         return tile;
     };
+    if w.cells.is_bridge(c) && w.cells.elevation_deck(c) {
+        // spec: S-0410 claim 9 (a cell that counts as a bridge: image frame 0 of the bridge's sprite; the high bridge's own cell counts under either reading), claim 17 (an image frame the sprite does not have, or no loaded sprite: (0, 0, 0))
+        let frames = overlay_sprites.get(&cell.overlay);
+        return PointSource::Bridge(frames.map_or([0, 0, 0], |f| frame_radar_colour(f, 0)));
+    }
+    // design: render (Q-3457): the other cells a high bridge marks, and a low bridge's cells,
+    // proceed to the overlay rows until claim 9 says which cells count as a bridge
     if cell.overlay == glasnost_map::NO_OVERLAY {
         return tile;
     }
@@ -637,13 +639,17 @@ fn point_source(
         u32::from(cell.overlay_data),
         r.quirks.overlay_list_position_rules,
     );
-    if counts.is_none() {
+    let Some((frame, swap)) = counts else {
         return tile;
-    }
-    if overlay_sprites.contains_key(&cell.overlay) {
-        // design: render (Q-3442): an overlay with a sprite takes its sprite's frame radar colour,
-        // whose storage is not specified; it keeps the tile colour until it is
-        return tile;
+    };
+    if let Some(frames) = overlay_sprites.get(&cell.overlay) {
+        // spec: S-0410 claim 9 and T1 (a resource or another overlay: its sprite's frame radar colour at the image frame and channel order of overlay_rule), claim 17
+        let stored = usize::try_from(frame).map_or([0, 0, 0], |k| frame_radar_colour(frames, k));
+        return PointSource::Overlay(if swap {
+            minimap::swap_green_blue(stored)
+        } else {
+            stored
+        });
     }
     if resource {
         // spec: S-0410 claim 9 (a resource whose type has no sprite: the grey-yellow)
@@ -652,6 +658,18 @@ fn point_source(
         // spec: S-0410 claim 9 (another overlay type without a loaded sprite gives (0, 0, 0))
         PointSource::Overlay([0, 0, 0])
     }
+}
+
+/// The frame radar colour of image frame `k` of a sprite (S-0410 claim 17):
+/// bytes 12, 13 and 14 of its 24-byte entry as red, green and blue, as
+/// stored; byte 15 has no effect. An image frame with no pixel data gives its
+/// entry's colour; one the sprite does not have gives (0, 0, 0).
+fn frame_radar_colour(frames: &[glasnost_fmt::shp::ShpFrame], k: usize) -> Rgb {
+    // spec: S-0410 claim 17 (bytes 12, 13, 14: red, green, blue; byte 15 ignored; an image frame the file does not have: (0, 0, 0))
+    frames.get(k).map_or([0, 0, 0], |f| {
+        let [r, g, b, _] = f.color.to_le_bytes();
+        [r, g, b]
+    })
 }
 
 /// The kept layers of one house's radar picture (render perf batch RP11,

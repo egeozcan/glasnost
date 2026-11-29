@@ -549,9 +549,11 @@ fn the_radar_terrain_colours_trees_resources_and_overlays() {
     });
     assert_ne!(want, picture(&tile), "the cases change the picture");
     assert_eq!(radar.terrain_colours(), want.as_slice());
-    // design: render (Q-3442): an overlay with a loaded sprite keeps the tile colour until the
-    // frame radar colour's storage is specified; the tree still takes its own colour
-    let sprites = [ORE, ROCK].into_iter().map(|p| (p, Vec::new())).collect();
+    // spec: S-0410 claim 17 (an image frame the sprite file does not have gives (0, 0, 0)); claim 9 (the tree still takes its own colour; position 239 still counts as absent)
+    let sprites = [ORE, ROCK, AT_239]
+        .into_iter()
+        .map(|p| (p, Vec::new()))
+        .collect();
     let with = Radar::new_with(
         &w,
         Theater::Temperate,
@@ -564,6 +566,8 @@ fn the_radar_terrain_colours_trees_resources_and_overlays() {
     let want = picture(&|c| {
         if c == tree {
             PointSource::TerrainObject
+        } else if c == overlaid[0].0 || c == overlaid[1].0 {
+            PointSource::Overlay([0, 0, 0])
         } else {
             tile(c)
         }
