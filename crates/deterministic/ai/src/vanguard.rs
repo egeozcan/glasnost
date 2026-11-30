@@ -328,7 +328,7 @@ pub fn tuning(level: AiDifficulty) -> Tuning {
 
 /// Detects directly from `w.rules()` whether house `house`'s country has a
 /// buildable non-slave refinery that grants a free harvester (S-0404 claim 2).
-/// Safe to call at tick 0 before the MCV deploys.
+/// Safe to call at tick 0 before the base unit deploys.
 pub fn refinery_brings_harvester(w: &World, house: HouseId) -> bool {
     let r = w.rules();
     let Some(country) = w.houses.get(usize::from(house.0)).map(|h| h.country) else {

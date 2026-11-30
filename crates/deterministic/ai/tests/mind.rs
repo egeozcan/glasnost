@@ -65,19 +65,19 @@ fn rules() -> Arc<SimRules> {
     reg(&mut r, "infantry", "CLONE");
     r.sim.infantry.insert("SOLO".into(), one);
     reg(&mut r, "infantry", "SOLO");
-    let mut m = r.sim.vehicles["GUNR"].clone();
+    let mut m = r.sim.vehicles["GUNNER"].clone();
     m.primary = Some("RAYU".into());
     m.secondary = None;
     m.tech_level = Some(99);
     r.sim.vehicles.insert("MASTER".into(), m);
     reg(&mut r, "vehicles", "MASTER");
-    let mut s = r.sim.vehicles["GUNR"].clone();
+    let mut s = r.sim.vehicles["GUNNER"].clone();
     s.combat.immune_to_psionics = Some(true);
     s.cost = Some(9000);
     s.tech_level = Some(99);
     r.sim.vehicles.insert("STOIC".into(), s);
     reg(&mut r, "vehicles", "STOIC");
-    let mut rich = r.sim.vehicles["GUNR"].clone();
+    let mut rich = r.sim.vehicles["GUNNER"].clone();
     rich.cost = Some(5000);
     rich.tech_level = Some(99);
     r.sim.vehicles.insert("RICH".into(), rich);
@@ -163,7 +163,7 @@ fn sends_a_controller_at_the_costliest_enemy_it_may_take() {
     let (w, u, ids) = scene(
         &g,
         &[(Kind::Infantry, "CLONE")],
-        &[("GUNR", 2, 0), ("RICH", 4, 0), ("STOIC", 3, 0)],
+        &[("GUNNER", 2, 0), ("RICH", 4, 0), ("STOIC", 3, 0)],
     );
     let mut b = brain(&w);
     let orders = b.think(&w);
@@ -178,7 +178,7 @@ fn no_order_to_a_controller_at_capacity() {
     let (mut w, u, ids) = scene(
         &g,
         &[(Kind::Infantry, "CLONE")],
-        &[("GUNR", 2, 0), ("GUNR", 2, 2), ("RICH", 4, 0)],
+        &[("GUNNER", 2, 0), ("GUNNER", 2, 2), ("RICH", 4, 0)],
     );
     assert!(mind::take(&mut w, u[0], ids[0]));
     assert!(mind::take(&mut w, u[0], ids[1]));
@@ -196,7 +196,7 @@ fn no_part_of_the_brain_swaps_a_capacity_one_controllers_victim() {
     let (mut w, u, ids) = scene(
         &g,
         &[(Kind::Infantry, "SOLO")],
-        &[("GUNR", 6, 0), ("RICH", 2, 0)],
+        &[("GUNNER", 6, 0), ("RICH", 2, 0)],
     );
     assert_eq!(
         mind::controlled_by(&w, ids[1]),
@@ -223,7 +223,7 @@ fn unlimited_controller_stops_before_overload() {
     let (w, u, ids) = scene(
         &g,
         &[(Kind::Vehicle, "MASTER")],
-        &[("RICH", 3, 0), ("GUNR", 4, 2)],
+        &[("RICH", 3, 0), ("GUNNER", 4, 2)],
     );
     assert!(
         glasnost_ai::mind::safe_more(&w, u[0]),
@@ -249,7 +249,7 @@ fn two_controllers_pick_two_enemies() {
     let (w, u, ids) = scene(
         &g,
         &[(Kind::Infantry, "CLONE"), (Kind::Infantry, "CLONE")],
-        &[("RICH", 3, 0), ("GUNR", 3, 2)],
+        &[("RICH", 3, 0), ("GUNNER", 3, 2)],
     );
     let mut b = brain(&w);
     let orders = b.think(&w);
@@ -267,7 +267,7 @@ fn a_controller_on_its_way_holds_its_enemy_across_thinks() {
     let (mut w, u, ids) = scene(
         &g,
         &[(Kind::Infantry, "CLONE"), (Kind::Infantry, "CLONE")],
-        &[("RICH", 8, 0), ("GUNR", 7, 2)],
+        &[("RICH", 8, 0), ("GUNNER", 7, 2)],
     );
     // An earlier think's order, as a person gave it: the first controller
     // walks toward the costly vehicle.

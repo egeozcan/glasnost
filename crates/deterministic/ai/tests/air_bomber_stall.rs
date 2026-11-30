@@ -4,7 +4,7 @@
 //! whose only weapon BOMBW drops the vertical projectile BOMBP (S-0307
 //! claim 18), in variants of the mobile-fire flag (S-0310 claim 7) and of
 //! the weapon's fire-while-moving flag (test data of our own). Beta's
-//! power plant POWR stands a few cells from the bomber, shown to Alpha;
+//! power plant POWERPLANT stands a few cells from the bomber, shown to Alpha;
 //! Alpha's brain alone plays.
 
 mod air_common;
@@ -88,7 +88,7 @@ fn scene(mobile: bool, fwm: Option<bool>, from: (i32, i32)) -> (World, ObjectId,
     for d in discs {
         glasnost_sim::objects::remove(&mut w, d);
     }
-    let p = spawn(&mut w, "POWR", Kind::Building, 1, PLANT.0, PLANT.1);
+    let p = spawn(&mut w, "POWERPLANT", Kind::Building, 1, PLANT.0, PLANT.1);
     let b = spawn(
         &mut w,
         "BOMB",

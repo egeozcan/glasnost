@@ -8,35 +8,35 @@
 //! this file only supplies the types and the places.
 //!
 //! - Infantry (each house starts with them on the map, in rows south of its
-//!   start; the barracks builds the armed ones too): GARRI (occupier), ENGI
-//!   (engineer), SPYU (spy), JETI and JET2 (armed jumpjet units, built
-//!   only), DEPI (deploys to fire), RADI (the same, immune to radiation,
-//!   with a radiation weapon in its second slot), ERAS (a temporal beam),
-//!   ZAPR (an electric charger), PLNT (plants bombs), DISA (disarms them),
-//!   KAMI (a suicide weapon), SABO (explosive charges); DECOY, an unarmed
+//!   start; the barracks builds the armed ones too): GARRISON (occupier), ENGINEER
+//!   (engineer), SPY (spy), JUMPJET and HOPPER (armed jumpjet units, built
+//!   only), DIGGER (deploys to fire), RADTROOPER (the same, immune to radiation,
+//!   with a radiation weapon in its second slot), ERASER (a temporal beam),
+//!   ZAPPER (an electric charger), PLANTER (plants bombs), DISARMER (disarms them),
+//!   KAMIKAZE (a suicide weapon), SABOTEUR (explosive charges); DECOY, an unarmed
 //!   unit of the *other* house on an islet, of an armour class that only
-//!   the jumpjets' own warhead (JETW, on their weapon JetRifle) affects
+//!   the jumpjets' own warhead (JUMPSHOT, on their weapon JetRifle) affects
 //!   (M8 step B4: before, the strike aircraft killed it early, or a
 //!   radiation deployer deployed among its own army for it and irradiated
 //!   that army; seed 5 of 1 to 32 then built no jumpjet).
-//! - Vehicles: DEPT (deploys in place), FIRE (deploys to fire), DESIG (an
-//!   air-strike designator), DISV (a disarmer that deploys into a
-//!   building); STRK, the strike aircraft; HULK, an unarmed, sturdy, costly
+//! - Vehicles: DEPLOYER (deploys in place), FIRE (deploys to fire), DESIGNATOR (an
+//!   air-strike designator), DISPOSER (a disarmer that deploys into a
+//!   building); STRIKER, the strike aircraft; HULK, an unarmed, sturdy, costly
 //!   vehicle of the *other* house near each start whose armour only the
 //!   temporal, bomb and disarm warheads touch, so that the erasers and bomb
 //!   planters have a target from the start, the house that owns it a bomb
 //!   to disarm, and the armies leave it alone.
-//! - Buildings: PRSM (the prism type, also overpowerable, built by the AI),
-//!   HUT (a civilian garrison building), DERR (a tech building that pays,
-//!   held by the neutral house), SPYB (a spyable neutral power building);
-//!   the fixture's POWR, PILL, FACT and PROC are spyable. A spy enters only
-//!   an enemy player's building (#39), so SPYU wears the HULK's armour
+//! - Buildings: REFRACTOR (the prism type, also overpowerable, built by the AI),
+//!   HUT (a civilian garrison building), CASHWELL (a tech building that pays,
+//!   held by the neutral house), SUBSTATION (a spyable neutral power building);
+//!   the fixture's POWERPLANT, PARADEGROUND, FOUNDRY and REFINERY are spyable. A spy enters only
+//!   an enemy player's building (#39), so SPY wears the HULK's armour
 //!   class: the armies cannot shoot it on its way to the enemy base.
 //! - Map: [`fixture::map`]'s flat ground with the starts at ±[`START_DX`], an
 //!   islet of three by three land cells ringed by water two cells wide
 //!   north of each start (a walking unit cannot reach it), holding the other
 //!   house's DECOY, the other house's two HULKs toward the middle, and the
-//!   neutral house's two HUTs, two DERRs and two SPYBs near each start.
+//!   neutral house's two HUTs, two CASHWELLs and two SUBSTATIONs near each start.
 //!
 //! The counts of each start unit and the HULKs were chosen (M7a step 2b)
 //! so that every counter of the gate's M6c duel has a margin over a seed
@@ -150,7 +150,7 @@ pub fn ruleset() -> Ruleset {
 
     // Spyable buildings of the houses: the power plant, the barracks and
     // the war factory have an infiltration effect each.
-    for n in ["POWR", "PILL", "FACT", "PROC"] {
+    for n in ["POWERPLANT", "PARADEGROUND", "FOUNDRY", "REFINERY"] {
         if let Some(b) = r.sim.buildings.get_mut(n) {
             b.spyable = Some(true);
         }
@@ -158,12 +158,12 @@ pub fn ruleset() -> Ruleset {
     // The barracks has a door kind, as every real one has: only such a
     // building gives a released jumpjet unit its ascent report (S-0417
     // claim 15).
-    if let Some(b) = r.sim.buildings.get_mut("PILL") {
+    if let Some(b) = r.sim.buildings.get_mut("PARADEGROUND") {
         b.econ.door_first = Some(true);
     }
     // The refinery stores money, so a spy can steal it (the first base
     // building an army sees).
-    if let Some(b) = r.sim.buildings.get_mut("PROC") {
+    if let Some(b) = r.sim.buildings.get_mut("REFINERY") {
         b.storage = Some(1000);
     }
 
@@ -189,12 +189,12 @@ pub fn ruleset() -> Ruleset {
         ..Default::default()
     };
     spyb.econ.power = Some(100);
-    register(&mut r, "buildings", "SPYB");
-    r.sim.buildings.insert("SPYB".into(), spyb);
+    register(&mut r, "buildings", "SUBSTATION");
+    r.sim.buildings.insert("SUBSTATION".into(), spyb);
     // Tech building that pays (acquisition bonus and income).
-    register(&mut r, "buildings", "DERR");
+    register(&mut r, "buildings", "CASHWELL");
     r.sim.buildings.insert(
-        "DERR".into(),
+        "CASHWELL".into(),
         BuildingType {
             strength: Some(400),
             foundation: Some([1, 1]),
@@ -209,12 +209,12 @@ pub fn ruleset() -> Ruleset {
     );
 
     // Infantry.
-    infantry(&mut r, "GARRI", |t| t.occupier = Some(true));
-    infantry(&mut r, "ENGI", |t| {
+    infantry(&mut r, "GARRISON", |t| t.occupier = Some(true));
+    infantry(&mut r, "ENGINEER", |t| {
         t.engineer = Some(true);
         t.primary = None;
     });
-    infantry(&mut r, "SPYU", |t| {
+    infantry(&mut r, "SPY", |t| {
         // Slower than the rest, so that the crates (sent to the fastest
         // idle unit) leave it where it is.
         t.speed = Some(6);
@@ -226,7 +226,7 @@ pub fn ruleset() -> Ruleset {
         // player's base (its only targets since batch 5, #39) alive.
         t.combat.armor = Some(glasnost_rules::sim::ArmourClass::Special2);
     });
-    infantry(&mut r, "JETI", |t| {
+    infantry(&mut r, "JUMPJET", |t| {
         t.locomotion_class = Some(glasnost_rules::sim::LocomotionClass::Foot);
         t.movement_zone = Some(glasnost_rules::sim::MovementZone::Fly);
         t.locomotor = Some(glasnost_rules::sim::Locomotor::Jumpjet);
@@ -235,10 +235,10 @@ pub fn ruleset() -> Ruleset {
     });
     // A second jumpjet type, so that the army builder (fewest on the map
     // first) builds another one while the first still flies.
-    let jet2 = r.sim.infantry["JETI"].clone();
-    register(&mut r, "infantry", "JET2");
-    r.sim.infantry.insert("JET2".into(), jet2);
-    infantry(&mut r, "DEPI", |t| {
+    let jet2 = r.sim.infantry["JUMPJET"].clone();
+    register(&mut r, "infantry", "HOPPER");
+    r.sim.infantry.insert("HOPPER".into(), jet2);
+    infantry(&mut r, "DIGGER", |t| {
         t.deployer = Some(true);
         t.deploy_fire = Some(true);
         t.undeploy_delay = Some(-1);
@@ -256,26 +256,26 @@ pub fn ruleset() -> Ruleset {
     g.rad_light_factor = Some(d("0.5"));
     g.rad_tint_factor = Some(d("1.0"));
     g.rad_color = Some([0, 255, 0]);
-    g.rad_site_warhead = Some("RADSITE".into());
-    r.sim.warheads.insert("RADSITE".into(), warhead(|_| {}));
+    g.rad_site_warhead = Some("RADFIELD".into());
+    r.sim.warheads.insert("RADFIELD".into(), warhead(|_| {}));
     r.sim.warheads.insert(
-        "RADW".into(),
+        "RADIATION".into(),
         warhead(|h| {
             h.cell_spread = Some(d("2"));
             h.verses = Some(vec![d("0"); 11]);
         }),
     );
-    let mut radg = weapon(0, "5", "RADW");
+    let mut radg = weapon(0, "5", "RADIATION");
     radg.rof = Some(30);
     radg.rad_level = Some(900);
     radg.omni_fire = Some(true);
-    r.sim.weapons.insert("RADG".into(), radg);
-    infantry(&mut r, "RADI", |t| {
+    r.sim.weapons.insert("RADBEAM".into(), radg);
+    infantry(&mut r, "RADTROOPER", |t| {
         t.deployer = Some(true);
         t.deploy_fire = Some(true);
         t.undeploy_delay = Some(-1);
         t.immune_to_radiation = Some(true);
-        t.secondary = Some("RADG".into());
+        t.secondary = Some("RADBEAM".into());
         sequences(t);
     });
 
@@ -284,7 +284,7 @@ pub fn ruleset() -> Ruleset {
         .warheads
         .insert("TICK".into(), warhead(|h| h.temporal = Some(true)));
     r.sim.weapons.insert("TIME".into(), weapon(30, "2", "TICK"));
-    infantry(&mut r, "ERAS", |t| t.primary = Some("TIME".into()));
+    infantry(&mut r, "ERASER", |t| t.primary = Some("TIME".into()));
 
     // Linked weapons: the prism type (also overpowerable, so that the
     // chargers have a building of the house to charge) and the charger.
@@ -308,19 +308,22 @@ pub fn ruleset() -> Ruleset {
     g.prism_support_max = Some(3);
     g.prism_support_delay = Some(100);
     g.prism_support_duration = Some(15);
-    register(&mut r, "buildings", "PRSM");
-    r.sim.buildings.insert("PRSM".into(), prsm);
-    r.sim.general.prism_type = Some("PRSM".into());
+    register(&mut r, "buildings", "REFRACTOR");
+    r.sim.buildings.insert("REFRACTOR".into(), prsm);
+    r.sim.general.prism_type = Some("REFRACTOR".into());
+    r.sim.warheads.insert(
+        "ELECTRIC".into(),
+        warhead(|h| h.electric_assault = Some(true)),
+    );
     r.sim
-        .warheads
-        .insert("ELEC".into(), warhead(|h| h.electric_assault = Some(true)));
-    r.sim.weapons.insert("Zap".into(), weapon(0, "2", "ELEC"));
-    infantry(&mut r, "ZAPR", |t| t.secondary = Some("Zap".into()));
+        .weapons
+        .insert("Zap".into(), weapon(0, "2", "ELECTRIC"));
+    infantry(&mut r, "ZAPPER", |t| t.secondary = Some("Zap".into()));
 
     // Terror: bombs, disarming, suicide, charges, air strikes.
     r.sim
         .warheads
-        .insert("IVAN".into(), warhead(|h| h.ivan_bomb = Some(true)));
+        .insert("IMPLANT".into(), warhead(|h| h.ivan_bomb = Some(true)));
     r.sim
         .warheads
         .insert("DISARM".into(), warhead(|h| h.bomb_disarm = Some(true)));
@@ -333,7 +336,7 @@ pub fn ruleset() -> Ruleset {
         .insert("STRIKE".into(), warhead(|h| h.airstrike = Some(true)));
     r.sim
         .weapons
-        .insert("PlantW".into(), weapon(0, "2", "IVAN"));
+        .insert("PlantW".into(), weapon(0, "2", "IMPLANT"));
     r.sim
         .weapons
         .insert("DisarmW".into(), weapon(0, "2", "DISARM"));
@@ -347,26 +350,26 @@ pub fn ruleset() -> Ruleset {
     r.sim
         .weapons
         .insert("Marker".into(), weapon(10, "12", "STRIKE"));
-    infantry(&mut r, "PLNT", |t| {
+    infantry(&mut r, "PLANTER", |t| {
         t.primary = Some("PlantW".into());
         t.ivan = Some(true);
     });
     // The disarmer is built by the barracks, so that some stand at home
     // (waiting for a wave) when a bomb is planted on an object of the house.
-    infantry(&mut r, "DISA", |t| {
+    infantry(&mut r, "DISARMER", |t| {
         t.primary = Some("DisarmW".into());
         // It sees the bombs planted within 30 cells of it.
         t.combat.bomb_sight = Some(30);
         t.tech_level = Some(1);
         t.owner = Some(vec!["Alphaland".into(), "Betaland".into()]);
     });
-    infantry(&mut r, "KAMI", |t| {
+    infantry(&mut r, "KAMIKAZE", |t| {
         t.strength = Some(50);
         t.primary = Some("KamiW".into());
         t.combat.explodes = Some(true);
         t.combat.death_weapon = Some("Boom".into());
     });
-    infantry(&mut r, "SABO", |t| {
+    infantry(&mut r, "SABOTEUR", |t| {
         t.c4 = Some(true);
         t.secondary = Some("SaboGun".into());
     });
@@ -388,11 +391,11 @@ pub fn ruleset() -> Ruleset {
         ..Default::default()
     };
     strk.combat.ammo = Some(2);
-    register(&mut r, "aircraft", "STRK");
-    r.sim.aircraft.insert("STRK".into(), strk);
+    register(&mut r, "aircraft", "STRIKER");
+    r.sim.aircraft.insert("STRIKER".into(), strk);
 
     // Vehicles.
-    let gun = r.sim.vehicles["GUNR"].clone();
+    let gun = r.sim.vehicles["GUNNER"].clone();
     let veh = |r: &mut Ruleset, n: &str, t: UnitType| {
         register(r, "vehicles", n);
         r.sim.vehicles.insert(n.into(), t);
@@ -401,7 +404,7 @@ pub fn ruleset() -> Ruleset {
     dept.is_simple_deployer = Some(true);
     dept.tech_level = Some(99);
     dept.owner = None;
-    veh(&mut r, "DEPT", dept);
+    veh(&mut r, "DEPLOYER", dept);
     let mut fire = gun.clone();
     fire.deploy_fire = Some(true);
     fire.tech_level = Some(99);
@@ -411,27 +414,27 @@ pub fn ruleset() -> Ruleset {
     desig.primary = Some("Marker".into());
     desig.combat.airstrike_team = Some(2);
     desig.combat.elite_airstrike_team = Some(3);
-    desig.combat.airstrike_team_type = Some("STRK".into());
-    desig.combat.elite_airstrike_team_type = Some("STRK".into());
+    desig.combat.airstrike_team_type = Some("STRIKER".into());
+    desig.combat.elite_airstrike_team_type = Some("STRIKER".into());
     desig.combat.airstrike_recharge_time = Some(300);
     desig.combat.elite_airstrike_recharge_time = Some(150);
     desig.tech_level = Some(99);
     desig.owner = None;
-    veh(&mut r, "DESIG", desig);
+    veh(&mut r, "DESIGNATOR", desig);
     // A disarming vehicle that deploys into a building: the army builder
     // leaves such a type out of its waves (it deploys into a yard or
     // another building), so it stays home to disarm the bombs planted on
     // the house's objects.
-    let mut disv = r.sim.vehicles["GUNR"].clone();
+    let mut disv = r.sim.vehicles["GUNNER"].clone();
     disv.primary = Some("DisarmW".into());
     disv.combat.bomb_sight = Some(30);
-    disv.deploys_into = Some("DISB".into());
+    disv.deploys_into = Some("DISARMPOST".into());
     disv.tech_level = Some(99);
     disv.owner = None;
-    veh(&mut r, "DISV", disv);
-    register(&mut r, "buildings", "DISB");
+    veh(&mut r, "DISPOSER", disv);
+    register(&mut r, "buildings", "DISARMPOST");
     r.sim.buildings.insert(
-        "DISB".into(),
+        "DISARMPOST".into(),
         BuildingType {
             strength: Some(400),
             foundation: Some([1, 1]),
@@ -445,7 +448,7 @@ pub fn ruleset() -> Ruleset {
     // house are dropped in a skirmish, S-0009 claim 27, units are kept).
     // Its own house has no use for it (unarmed, it is no army unit); the
     // other house sees it from the start.
-    let mut hulk = r.sim.vehicles["GUNR"].clone();
+    let mut hulk = r.sim.vehicles["GUNNER"].clone();
     hulk.primary = None;
     hulk.secondary = None;
     hulk.strength = Some(2000);
@@ -460,7 +463,7 @@ pub fn ruleset() -> Ruleset {
     hulk.combat.armor = Some(glasnost_rules::sim::ArmourClass::Special2);
     veh(&mut r, "HULK", hulk);
     for (n, h) in r.sim.warheads.iter_mut() {
-        if ["TICK", "IVAN", "DISARM"].contains(&n.as_str()) {
+        if ["TICK", "IMPLANT", "DISARM"].contains(&n.as_str()) {
             continue;
         }
         let v = h.verses.get_or_insert_with(|| vec![d("1"); 11]);
@@ -483,17 +486,17 @@ pub fn ruleset() -> Ruleset {
     if let Some(v) = jetw.verses.as_mut().and_then(|v| v.get_mut(9)) {
         *v = d("1");
     }
-    r.sim.warheads.insert("JETW".into(), jetw);
+    r.sim.warheads.insert("JUMPSHOT".into(), jetw);
     let mut jet_rifle = r.sim.weapons["Rifle"].clone();
-    jet_rifle.warhead = Some("JETW".into());
+    jet_rifle.warhead = Some("JUMPSHOT".into());
     r.sim.weapons.insert("JetRifle".into(), jet_rifle);
-    for n in ["JETI", "JET2"] {
+    for n in ["JUMPJET", "HOPPER"] {
         if let Some(t) = r.sim.infantry.get_mut(n) {
             t.primary = Some("JetRifle".into());
         }
     }
     for (n, h) in r.sim.warheads.iter_mut() {
-        if n == "JETW" {
+        if n == "JUMPSHOT" {
             continue;
         }
         let v = h.verses.get_or_insert_with(|| vec![d("1"); 11]);
@@ -509,7 +512,17 @@ pub fn ruleset() -> Ruleset {
     // order them. The jumpjet unit is built and leaves its barracks by its
     // ascent (S-0417 claim 15, which answers Q-1070).
     for n in [
-        "GARRI", "JETI", "JET2", "DEPI", "RADI", "ERAS", "ZAPR", "PLNT", "DISA", "KAMI", "SABO",
+        "GARRISON",
+        "JUMPJET",
+        "HOPPER",
+        "DIGGER",
+        "RADTROOPER",
+        "ERASER",
+        "ZAPPER",
+        "PLANTER",
+        "DISARMER",
+        "KAMIKAZE",
+        "SABOTEUR",
     ] {
         if let Some(t) = r.sim.infantry.get_mut(n) {
             t.tech_level = Some(1);
@@ -518,9 +531,9 @@ pub fn ruleset() -> Ruleset {
     }
 
     // Crates: the overlay, the power-up table (money only), the timing.
-    register(&mut r, "overlays", "WCRATE");
-    register(&mut r, "overlays", "SCRATE");
-    for n in ["WCRATE", "SCRATE"] {
+    register(&mut r, "overlays", "WOODCRATE");
+    register(&mut r, "overlays", "SEACRATE");
+    for n in ["WOODCRATE", "SEACRATE"] {
         r.sim.overlays.insert(
             n.into(),
             OverlayType {
@@ -531,8 +544,8 @@ pub fn ruleset() -> Ruleset {
         );
     }
     let e = &mut r.sim.general.economy;
-    e.wood_crate_img = Some("WCRATE".into());
-    e.water_crate_img = Some("SCRATE".into());
+    e.wood_crate_img = Some("WOODCRATE".into());
+    e.water_crate_img = Some("SEACRATE".into());
     e.crate_regen = Some(d("1"));
     e.crate_radius = Some(d("2.5"));
     let mut table: Vec<Powerup> = (0..19)
@@ -576,11 +589,35 @@ fn placed(owner: &str, ty: &str, c: CellXY, key: usize) -> Placed {
 /// The infantry each house starts with, in placement order, then the
 /// vehicles.
 const INFANTRY: [&str; 27] = [
-    "GARRI", "GARRI", "GARRI", "GARRI", "ENGI", "ENGI", "ENGI", "SPYU", "SPYU", "SPYU", "DEPI",
-    "RADI", "RADI", "ERAS", "ERAS", "ERAS", "ZAPR", "ZAPR", "PLNT", "PLNT", "PLNT", "PLNT", "DISA",
-    "DISA", "KAMI", "KAMI", "SABO",
+    "GARRISON",
+    "GARRISON",
+    "GARRISON",
+    "GARRISON",
+    "ENGINEER",
+    "ENGINEER",
+    "ENGINEER",
+    "SPY",
+    "SPY",
+    "SPY",
+    "DIGGER",
+    "RADTROOPER",
+    "RADTROOPER",
+    "ERASER",
+    "ERASER",
+    "ERASER",
+    "ZAPPER",
+    "ZAPPER",
+    "PLANTER",
+    "PLANTER",
+    "PLANTER",
+    "PLANTER",
+    "DISARMER",
+    "DISARMER",
+    "KAMIKAZE",
+    "KAMIKAZE",
+    "SABOTEUR",
 ];
-const VEHICLES: [&str; 5] = ["DEPT", "FIRE", "DESIG", "DESIG", "DISV"];
+const VEHICLES: [&str; 5] = ["DEPLOYER", "FIRE", "DESIGNATOR", "DESIGNATOR", "DISPOSER"];
 
 /// The scenario's map.
 pub fn map() -> Map {
@@ -651,10 +688,10 @@ pub fn map() -> Map {
         for (ty, (ox, oy)) in [
             ("HUT", (side * 5, -2)),
             ("HUT", (side * 5, 1)),
-            ("DERR", (side * 7, 4)),
-            ("DERR", (side * 9, 1)),
-            ("SPYB", (side * 8, -2)),
-            ("SPYB", (side * 8, 7)),
+            ("CASHWELL", (side * 7, 4)),
+            ("CASHWELL", (side * 9, 1)),
+            ("SUBSTATION", (side * 8, -2)),
+            ("SUBSTATION", (side * 8, 7)),
         ] {
             m.objects.structures.push(Structure {
                 placed: placed("Neutral", ty, at(dx + ox, oy), key),

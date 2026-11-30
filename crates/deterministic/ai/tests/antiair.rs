@@ -63,7 +63,7 @@ fn flak_ruleset() -> glasnost_rules::schema::Ruleset {
             ..gun
         },
     );
-    let mut flak = r.sim.vehicles["GUNR"].clone();
+    let mut flak = r.sim.vehicles["GUNNER"].clone();
     flak.primary = Some("FLAKW".into());
     r.registries
         .entry("vehicles".into())
@@ -108,7 +108,7 @@ fn spawn(w: &mut World, name: &str, kind: Kind, house: u8, dx: i32, dy: i32) -> 
 fn drained(rules: Arc<SimRules>) -> (World, ObjectId) {
     let g = game(rules);
     let mut w = g.world.clone();
-    spawn(&mut w, "FACT", Kind::Building, 1, -6, 6);
+    spawn(&mut w, "FOUNDRY", Kind::Building, 1, -6, 6);
     let disc = spawn(&mut w, "DISC", Kind::Vehicle, 0, 3, -3);
     let mut n = 0;
     while !weapon::airborne_by_height(&w, disc) && n < 600 {
@@ -178,14 +178,14 @@ fn only_the_anti_air_type_hits_the_disc() {
         index: w.rules().index_of(Kind::Vehicle, n).unwrap(),
     };
     assert!(glasnost_ai::antiair::hits_air(&w, t("FLAKT"), armour));
-    assert!(!glasnost_ai::antiair::hits_air(&w, t("GUNR"), armour));
+    assert!(!glasnost_ai::antiair::hits_air(&w, t("GUNNER"), armour));
 }
 
 /// [`flak_rules`] plus ELITT, a vehicle cheaper than FLAKT whose anti-air
 /// gun is its elite primary only (test data of our own).
 fn elite_rules() -> Arc<SimRules> {
     let mut r = flak_ruleset();
-    let mut v = r.sim.vehicles["GUNR"].clone();
+    let mut v = r.sim.vehicles["GUNNER"].clone();
     v.elite_primary = Some("FLAKW".into());
     v.cost = r.sim.vehicles["FLAKT"].cost.map(|c| c / 2);
     r.registries
@@ -253,7 +253,7 @@ fn no_anti_air_non_fighter_is_picked_while_saving_for_a_superweapon() {
     assert_eq!(n, 1);
 }
 
-/// [`flak_rules`] plus NEVRT, a vehicle cheaper than FLAKT with GUNR's
+/// [`flak_rules`] plus NEVRT, a vehicle cheaper than FLAKT with GUNNER's
 /// gun and FLAKT's anti-air gun as a never-use secondary (test data of
 /// our own: the never-use copy NEVRW).
 fn never_rules() -> Arc<SimRules> {
@@ -263,7 +263,7 @@ fn never_rules() -> Arc<SimRules> {
         ..r.sim.weapons["FLAKW"].clone()
     };
     r.sim.weapons.insert("NEVRW".into(), never);
-    let mut v = r.sim.vehicles["GUNR"].clone();
+    let mut v = r.sim.vehicles["GUNNER"].clone();
     v.secondary = Some("NEVRW".into());
     v.cost = r.sim.vehicles["FLAKT"].cost.map(|c| c / 2);
     r.registries
@@ -335,7 +335,7 @@ fn a_deploy_fire_infantry_type_does_not_hit_the_air_with_its_secondary() {
 fn bench(rules: Arc<SimRules>) -> World {
     let g = game(rules);
     let mut w = g.world.clone();
-    let mcv = w.rules().index_of(Kind::Vehicle, "MCV").unwrap();
+    let mcv = w.rules().index_of(Kind::Vehicle, "MASON").unwrap();
     let (yv, at) = w
         .objects
         .values()
@@ -354,8 +354,8 @@ fn bench(rules: Arc<SimRules>) -> World {
     for d in discs {
         objects::remove(&mut w, d);
     }
-    spawn(&mut w, "FACT", Kind::Building, 1, -6, 6);
-    spawn(&mut w, "POWR", Kind::Building, 1, 5, -5);
+    spawn(&mut w, "FOUNDRY", Kind::Building, 1, -6, 6);
+    spawn(&mut w, "POWERPLANT", Kind::Building, 1, 5, -5);
     w
 }
 
@@ -428,7 +428,7 @@ fn of_type(w: &World, t: TypeRef) -> Vec<ObjectId> {
 #[test]
 fn a_dark_defence_does_not_answer_and_no_dark_defence_is_chosen() {
     let mut w = bench(defence_rules());
-    let powr = spawn(&mut w, "POWR", Kind::Building, 1, -12, -6);
+    let powr = spawn(&mut w, "POWERPLANT", Kind::Building, 1, -12, -6);
     spawn(&mut w, "FLAKD", Kind::Building, 1, -9, -6);
     let d = spawn(&mut w, "DISC", Kind::Vehicle, 0, -16, -6);
     let mut br = Brain::new(&w, &kit::map(), BETA);
@@ -456,7 +456,7 @@ fn a_dark_defence_does_not_answer_and_no_dark_defence_is_chosen() {
 #[test]
 fn a_lit_defence_in_reach_answers_and_nothing_more_is_built() {
     let mut w = bench(defence_rules());
-    let proc_ = spawn(&mut w, "PROC", Kind::Building, 1, -14, -4);
+    let proc_ = spawn(&mut w, "REFINERY", Kind::Building, 1, -14, -4);
     spawn(&mut w, "FLAKD", Kind::Building, 1, -10, -4);
     let d = spawn(&mut w, "DISC", Kind::Vehicle, 0, -18, -4);
     let mut br = Brain::new(&w, &kit::map(), BETA);
@@ -471,7 +471,7 @@ fn a_lit_defence_in_reach_answers_and_nothing_more_is_built() {
 fn a_defence_out_of_reach_does_not_answer_and_the_new_one_goes_beside_the_drainer() {
     let mut w = bench(defence_rules());
     let flakd = type_ref(&w, Kind::Building, "FLAKD");
-    let proc_ = spawn(&mut w, "PROC", Kind::Building, 1, -14, -4);
+    let proc_ = spawn(&mut w, "REFINERY", Kind::Building, 1, -14, -4);
     let far = spawn(&mut w, "FLAKD", Kind::Building, 1, 3, 3);
     let d = spawn(&mut w, "DISC", Kind::Vehicle, 0, -18, -4);
     let mut br = Brain::new(&w, &kit::map(), BETA);
@@ -513,7 +513,7 @@ fn a_defence_out_of_reach_does_not_answer_and_the_new_one_goes_beside_the_draine
 #[test]
 fn an_anti_air_unit_near_home_answers() {
     let mut w = bench(defence_rules());
-    let proc_ = spawn(&mut w, "PROC", Kind::Building, 1, -14, -4);
+    let proc_ = spawn(&mut w, "REFINERY", Kind::Building, 1, -14, -4);
     spawn(&mut w, "FLAKT", Kind::Vehicle, 1, -3, 3);
     let d = spawn(&mut w, "DISC", Kind::Vehicle, 0, -18, -4);
     let mut br = Brain::new(&w, &kit::map(), BETA);
@@ -526,8 +526,8 @@ fn an_anti_air_unit_near_home_answers() {
 #[test]
 fn an_anti_air_unit_standing_off_the_drainer_does_not_answer() {
     let mut w = bench(defence_rules());
-    let proc_ = spawn(&mut w, "PROC", Kind::Building, 1, -14, -4);
-    // spec: S-0502 claim 16 (r34): the disc drains from over PROC's reference point, 128 × (W − 1, H − 1) leptons from the old hover point at its top-left cell, and holds its fire until it hovers there; the unit, which drives at the drainer meanwhile, starts further off (from (3, 3) on it stands out of reach when the link forms; one cell more as a margin)
+    let proc_ = spawn(&mut w, "REFINERY", Kind::Building, 1, -14, -4);
+    // spec: S-0502 claim 16 (r34): the disc drains from over REFINERY's reference point, 128 × (W − 1, H − 1) leptons from the old hover point at its top-left cell, and holds its fire until it hovers there; the unit, which drives at the drainer meanwhile, starts further off (from (3, 3) on it stands out of reach when the link forms; one cell more as a margin)
     let flak = spawn(&mut w, "FLAKT", Kind::Vehicle, 1, 4, 3);
     let d = spawn(&mut w, "DISC", Kind::Vehicle, 0, -18, -4);
     let mut br = Brain::new(&w, &kit::map(), BETA);

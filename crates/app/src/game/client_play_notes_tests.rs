@@ -76,29 +76,29 @@ fn granted_countdowns_show_on_the_battlefield() {
     let s = session_mut(&mut c);
     // The type has a label and no string table is read, so its name stands
     // in for the display name (S-0004 claim 17, as the name tip has it).
-    s.loaded.import = superweapon_import("[NUKE]\nUIName=Name:Strike\n");
+    s.loaded.import = superweapon_import("[MEGATON]\nUIName=Name:Strike\n");
     assert!(s.countdown_rows().is_empty(), "nothing granted yet");
     let local = s.play.me();
     glasnost_sim::superweapons::charge::permanent_grant(&mut s.play.game.world, local, 0);
     let rows = s.countdown_rows();
     // spec: S-0512 claim 18 (each granted record with the countdown flag has a row, the name in its house's colour)
     assert_eq!(rows.len(), 1, "{rows:?}");
-    assert_eq!(rows[0].name, "NUKE");
+    assert_eq!(rows[0].name, "MEGATON");
     assert_eq!(rows[0].colour, s.house_colours[usize::from(local.0)]);
     let time = hud::countdown_time(rows[0].seconds);
     let (list, _) = c.frame();
-    assert!(list.texts().contains(&"NUKE "), "{:?}", list.texts());
+    assert!(list.texts().contains(&"MEGATON "), "{:?}", list.texts());
     assert!(rows[0].seconds > 0, "{rows:?}");
     assert!(list.texts().contains(&time.as_str()));
 }
 
-/// An import of an invented rules text: the fixture's superweapon `NUKE`
+/// An import of an invented rules text: the fixture's superweapon `MEGATON`
 /// registered, with the sections `sections`.
 fn superweapon_import(sections: &str) -> glasnost_convert::Import {
     let base = glasnost_convert::inputs::InputFile {
         name: "rules.ini".into(),
         origin: "test".into(),
-        bytes: format!("[SuperWeaponTypes]\n0=NUKE\n{sections}").into_bytes(),
+        bytes: format!("[SuperWeaponTypes]\n0=MEGATON\n{sections}").into_bytes(),
     };
     glasnost_convert::convert(
         &glasnost_convert::inputs::Inputs {
@@ -120,7 +120,7 @@ fn countdown_rows_show_the_display_name() {
     start_by_keyboard_with(&mut c, countdown_rules());
     let text = "Sonnenstrahl \u{e4}\u{f6} \u{2622}";
     let s = session_mut(&mut c);
-    s.loaded.import = superweapon_import("[NUKE]\nUIName=Name:Strike\n");
+    s.loaded.import = superweapon_import("[MEGATON]\nUIName=Name:Strike\n");
     s.strings = Some(crate::game::strings::StringTable::new(vec![(
         b"Name:Strike".to_vec(),
         text.encode_utf16().collect(),
@@ -135,7 +135,7 @@ fn countdown_rows_show_the_display_name() {
     assert!(list.texts().contains(&shown.as_str()), "{:?}", list.texts());
     // A type with no label: an empty name, the table read or not.
     let s = session_mut(&mut c);
-    s.loaded.import = superweapon_import("[NUKE]\n");
+    s.loaded.import = superweapon_import("[MEGATON]\n");
     assert_eq!(s.countdown_rows()[0].name, "");
     s.strings = None;
     assert_eq!(s.countdown_rows()[0].name, "");
@@ -267,7 +267,7 @@ fn a_radar_drag_with_an_aimed_superweapon_fires_once_at_the_release() {
 /// The fixture's rules with its superweapon's kind and aim action word.
 fn aim_rules(kind: &str, action: &str) -> Arc<SimRules> {
     let mut r = fixture::ruleset();
-    let t = r.sim.superweapons.get_mut("NUKE").unwrap();
+    let t = r.sim.superweapons.get_mut("MEGATON").unwrap();
     t.kind = Some(kind.into());
     t.action = Some(action.into());
     Arc::new(SimRules::new(&r, "synthetic-skirmish"))
@@ -327,7 +327,7 @@ fn an_armed_superweapon_offers_its_aim_image() {
     assert_eq!(s.offer(p).map(|o| o.0), Some(Offer::Aim(want)));
 }
 
-/// Two GUNR of the local house beside its base unit and one far off the
+/// Two GUNNER of the local house beside its base unit and one far off the
 /// screen, then a tick and a frame.
 fn three_gunrs(c: &mut Client) -> [ObjectId; 3] {
     let base = *own(c, Kind::Vehicle).first().expect("a base unit");
@@ -338,7 +338,7 @@ fn three_gunrs(c: &mut Client) -> [ObjectId; 3] {
     let far = if at.x < fixture::SIZE { 30 } else { -30 };
     let t = w
         .rules()
-        .index_of(Kind::Vehicle, "GUNR")
+        .index_of(Kind::Vehicle, "GUNNER")
         .expect("fixture type");
     let ids = [(2, 3), (3, 3), (far, 0)].map(|(dx, dy)| {
         let id = glasnost_sim::objects::create(w, Kind::Vehicle, t, Some(local));
@@ -392,7 +392,7 @@ fn the_type_select_key_taps_on_a_release_within_500_ms() {
         session(&c).type_select_reach(),
         crate::game::play::Reach::Map
     );
-    // Every own GUNR, the fixture's own ones too, and nothing else.
+    // Every own GUNNER, the fixture's own ones too, and nothing else.
     let w = session(&c).play.world();
     let ty = w.obj(a).unwrap().type_index;
     let gunrs: Vec<ObjectId> = own(&c, Kind::Vehicle)
@@ -612,7 +612,7 @@ fn the_route_key_hides_and_shows_the_strike_line_at_once() {
     let w = &mut s.play.game.world;
     let t = w
         .rules()
-        .index_of(Kind::Building, "POWR")
+        .index_of(Kind::Building, "POWERPLANT")
         .expect("fixture type");
     let hut = glasnost_sim::objects::create(w, Kind::Building, t, Some(local));
     let at = w.obj(a).unwrap().pos.cell();
@@ -757,7 +757,7 @@ fn route_rules(delete_selects: bool) -> Arc<SimRules> {
     Arc::new(SimRules::new(&r, "synthetic-skirmish"))
 }
 
-/// A started client past the opening order block with two GUNR, the first
+/// A started client past the opening order block with two GUNNER, the first
 /// routed through three cells beside it (point adds applied in one tick).
 pub(super) fn routed(c: &mut Client) -> ([ObjectId; 3], [u32; 3]) {
     use glasnost_sim::orders::Order;
@@ -925,7 +925,7 @@ fn route_mode_tests_kind_at_the_press() {
     let w = &mut s.play.game.world;
     let t = w
         .rules()
-        .index_of(Kind::Building, "POWR")
+        .index_of(Kind::Building, "POWERPLANT")
         .expect("fixture type");
     let hut = glasnost_sim::objects::create(w, Kind::Building, t, Some(local));
     let cell = CellXY::new(4, 4);
@@ -1074,7 +1074,7 @@ fn a_selected_factory_shows_its_rally_point() {
     let local = s.play.me();
     let at = s.under(s.map_rect().centre()).0;
     let w = &mut s.play.game.world;
-    let f = glasnost_sim::testkit::spawn(w, Kind::Building, "FACT", local.0, at, 0);
+    let f = glasnost_sim::testkit::spawn(w, Kind::Building, "FOUNDRY", local.0, at, 0);
     let spot = CellXY::new(at.x - 3, at.y + 3);
     w.obj_mut(f).unwrap().guard_spot = Some(glasnost_sim::world::Target::Cell(spot));
     let (list, _) = c.frame();
@@ -1154,7 +1154,7 @@ fn a_unit_made_in_play_gets_one_selection_mark() {
     let made = glasnost_sim::testkit::spawn(
         &mut s.play.game.world,
         Kind::Vehicle,
-        "GUNR",
+        "GUNNER",
         me.0,
         CellXY::new(at.x + 2, at.y + 2),
         0,
@@ -1190,7 +1190,7 @@ fn a_joined_games_vehicle_turns_from_its_placement() {
     let made = glasnost_sim::testkit::spawn(
         &mut s.play.game.world,
         Kind::Vehicle,
-        "GUNR",
+        "GUNNER",
         me.0,
         CellXY::new(at.x + 2, at.y + 2),
         0,

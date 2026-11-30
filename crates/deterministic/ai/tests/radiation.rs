@@ -21,7 +21,7 @@ fn d(s: &str) -> Decimal {
 }
 
 /// The fixture's rules with the radiation settings, the radiation weapon
-/// RADG and the immune rifleman IMMUNE.
+/// RADBEAM and the immune rifleman IMMUNE.
 fn rules() -> Arc<SimRules> {
     let mut r = fixture::ruleset();
     r.registries
@@ -43,16 +43,16 @@ fn rules() -> Arc<SimRules> {
     g.rad_light_factor = Some(d("0.5"));
     g.rad_tint_factor = Some(d("1.0"));
     g.rad_color = Some([0, 255, 0]);
-    g.rad_site_warhead = Some("RADSITE".into());
+    g.rad_site_warhead = Some("RADFIELD".into());
     r.sim.warheads.insert(
-        "RADSITE".into(),
+        "RADFIELD".into(),
         WarheadType {
             verses: Some(vec![d("1"); 11]),
             ..Default::default()
         },
     );
     r.sim.warheads.insert(
-        "RADW".into(),
+        "RADIATION".into(),
         WarheadType {
             cell_spread: Some(d("2")),
             verses: Some(vec![d("0"); 11]),
@@ -60,14 +60,14 @@ fn rules() -> Arc<SimRules> {
         },
     );
     r.sim.weapons.insert(
-        "RADG".into(),
+        "RADBEAM".into(),
         WeaponType {
             damage: Some(0),
             rof: Some(10),
             range: Some(d("6")),
             speed: Some(100),
             projectile: Some("Bullet".into()),
-            warhead: Some("RADW".into()),
+            warhead: Some("RADIATION".into()),
             rad_level: Some(1000),
             ..Default::default()
         },
@@ -112,7 +112,7 @@ fn scene(g: &Game, name: &str, field: bool) -> (World, ObjectId, CellXY) {
         testkit::run(&mut w, 1);
     }
     if field {
-        let rg = w.rules().combat.weapon_index["RADG"];
+        let rg = w.rules().combat.weapon_index["RADBEAM"];
         radiation::detonation(&mut w, rg, at);
     }
     (w, unit, at)
@@ -186,7 +186,7 @@ fn reads_only_explored_cells() {
     let far = CellXY::new(at.x + 30, at.y);
     if !glasnost_sim::econ::shroud::explored(&w, HouseId(0), far) {
         w.obj_mut(unit).unwrap().pos = glasnost_sim::world::Pos::centre(far, 0);
-        let rg = w.rules().combat.weapon_index["RADG"];
+        let rg = w.rules().combat.weapon_index["RADBEAM"];
         radiation::detonation(&mut w, rg, far);
         let mut brain = Brain::new(&w, &fixture::map(), HouseId(0));
         assert_eq!(moves(&brain.think(&w), unit), None);

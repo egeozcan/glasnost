@@ -23,10 +23,10 @@ fn d(s: &str) -> Decimal {
 }
 
 /// The fixture's rules with the berserk-causing warhead MAD, the weapon
-/// MADRAY, the rifleman MADMAN that carries it (beyond the sidebar's tech
+/// MADNESSRAY, the rifleman MADMAN that carries it (beyond the sidebar's tech
 /// level), the psionics-immune vehicle STOIC, the sensor building EYE
 /// (radius 6, buildable when `sensor`), and the psychic reveal REVEAL with
-/// its giving building MINDB (not buildable).
+/// its giving building MINDTOWER (not buildable).
 fn rules(sensor: bool) -> Arc<SimRules> {
     let mut r = fixture::ruleset();
     let reg = |r: &mut glasnost_rules::schema::Ruleset, k: &str, n: &str| {
@@ -41,7 +41,7 @@ fn rules(sensor: bool) -> Arc<SimRules> {
         },
     );
     r.sim.weapons.insert(
-        "MADRAY".into(),
+        "MADNESSRAY".into(),
         WeaponType {
             damage: Some(200),
             rof: Some(40),
@@ -53,12 +53,12 @@ fn rules(sensor: bool) -> Arc<SimRules> {
         },
     );
     let mut m = r.sim.infantry["WALKER"].clone();
-    m.primary = Some("MADRAY".into());
+    m.primary = Some("MADNESSRAY".into());
     m.secondary = None;
     m.tech_level = Some(99);
     r.sim.infantry.insert("MADMAN".into(), m);
     reg(&mut r, "infantry", "MADMAN");
-    let mut s = r.sim.vehicles["GUNR"].clone();
+    let mut s = r.sim.vehicles["GUNNER"].clone();
     s.combat.immune_to_psionics = Some(true);
     s.tech_level = Some(99);
     r.sim.vehicles.insert("STOIC".into(), s);
@@ -84,8 +84,8 @@ fn rules(sensor: bool) -> Arc<SimRules> {
     let mut mind = fixture::building(1, 1, 500, 0);
     mind.tech_level = Some(99);
     mind.econ.super_weapon = Some("REVEAL".into());
-    r.sim.buildings.insert("MINDB".into(), mind);
-    reg(&mut r, "buildings", "MINDB");
+    r.sim.buildings.insert("MINDTOWER".into(), mind);
+    reg(&mut r, "buildings", "MINDTOWER");
     Arc::new(SimRules::new(&r, "synthetic-psychic"))
 }
 
@@ -156,10 +156,10 @@ fn sends_a_berserk_weapon_at_an_enemy_group() {
     let (w, unit, ids) = scene(
         &g,
         &[
-            ("GUNR", 3, 0),
-            ("GUNR", 7, 0),
-            ("GUNR", 8, 0),
-            ("GUNR", 7, 1),
+            ("GUNNER", 3, 0),
+            ("GUNNER", 7, 0),
+            ("GUNNER", 8, 0),
+            ("GUNNER", 7, 1),
         ],
     );
     let mut b = brain(&w);
@@ -177,7 +177,7 @@ fn passes_over_immune_and_berserk_enemies() {
     let mut b = brain(&w);
     assert_eq!(attack_of(&b.think(&w), unit), None);
     assert_eq!(b.special_uses().berserks, 0);
-    let (mut w, unit, ids) = scene(&g, &[("GUNR", 3, 0)]);
+    let (mut w, unit, ids) = scene(&g, &[("GUNNER", 3, 0)]);
     psychic::enter(&mut w, ids[0], 10_000);
     let mut b = brain(&w);
     assert_eq!(attack_of(&b.think(&w), unit), None);
@@ -187,7 +187,7 @@ fn passes_over_immune_and_berserk_enemies() {
 #[test]
 fn no_orders_to_a_berserk_unit() {
     let g = game(rules(false));
-    let (mut w, unit, _) = scene(&g, &[("GUNR", 3, 0)]);
+    let (mut w, unit, _) = scene(&g, &[("GUNNER", 3, 0)]);
     psychic::enter(&mut w, unit, 10_000);
     let mut b = brain(&w);
     let orders = b.think(&w);
@@ -231,7 +231,7 @@ fn fires_the_psychic_reveal_at_an_unseen_enemy_start() {
         .map(|k| CellXY::new(h.x - k, h.y))
         .find(|&c| w.cells.usable(c) && w.objects.values().all(|o| o.pos.cell() != c))
         .unwrap();
-    testkit::spawn(&mut w, Kind::Building, "MINDB", 0, at, 0);
+    testkit::spawn(&mut w, Kind::Building, "MINDTOWER", 0, at, 0);
     let i = w
         .rules()
         .superweapons

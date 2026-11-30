@@ -114,11 +114,20 @@ fn an_intruder_out_of_reach_is_not_attacked_every_tick() {
     let map = lake_map();
     let mut w = yard_up(&map);
     let l = lake_centre();
-    let enemy = testkit::spawn(&mut w, Kind::Vehicle, "GUNR", 1, l, 0);
+    let enemy = testkit::spawn(&mut w, Kind::Vehicle, "GUNNER", 1, l, 0);
     let x = -fixture::START_DX;
     let own: Vec<ObjectId> = [3, 5]
         .iter()
-        .map(|&dx| testkit::spawn(&mut w, Kind::Vehicle, "GUNR", 0, fixture::at(x + dx, 5), 0))
+        .map(|&dx| {
+            testkit::spawn(
+                &mut w,
+                Kind::Vehicle,
+                "GUNNER",
+                0,
+                fixture::at(x + dx, 5),
+                0,
+            )
+        })
         .collect();
     testkit::run(&mut w, 1);
     let mut brain = Brain::with_plan(&w, &map, HouseId(0), fixture::plan());
@@ -159,9 +168,9 @@ fn an_idle_unit_is_not_sent_at_an_enemy_it_cannot_reach() {
     let map = lake_map();
     let mut w = yard_up(&map);
     let l = lake_centre();
-    let enemy = testkit::spawn(&mut w, Kind::Vehicle, "GUNR", 1, l, 0);
+    let enemy = testkit::spawn(&mut w, Kind::Vehicle, "GUNNER", 1, l, 0);
     let shore = CellXY::new(l.x, l.y + 10);
-    let tank = testkit::spawn(&mut w, Kind::Vehicle, "GUNR", 0, shore, 0);
+    let tank = testkit::spawn(&mut w, Kind::Vehicle, "GUNNER", 0, shore, 0);
     testkit::run(&mut w, 1);
     let mut brain = Brain::with_plan(&w, &map, HouseId(0), fixture::plan());
     to_think(&mut w, &brain);
@@ -248,7 +257,7 @@ fn a_yard_vehicle_is_not_sent_across_water_to_deploy() {
     for id in yards {
         glasnost_sim::objects::remove(&mut w, id);
     }
-    let mcv = testkit::spawn(&mut w, Kind::Vehicle, "MCV", 0, islet(), 0);
+    let mcv = testkit::spawn(&mut w, Kind::Vehicle, "MASON", 0, islet(), 0);
     testkit::run(&mut w, 1);
     let zone = w
         .rules()

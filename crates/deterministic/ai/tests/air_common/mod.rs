@@ -1,6 +1,6 @@
 //! Scenes for the own AI under air attack (#434, #443): the synthetic M7b
 //! skirmish, where Alpha's DISC is a balloon-hover jumpjet vehicle with a
-//! gun, and Beta (the AI house under test) has GUNR, a vehicle whose gun
+//! gun, and Beta (the AI house under test) has GUNNER, a vehicle whose gun
 //! cannot fire at the air, and FLAKT, the same vehicle with an anti-air
 //! gun (test data of our own, as in `tests/antiair.rs`). The disc is put in
 //! *sleep* and hovers where it is put, so it fires only the shots a test
@@ -51,7 +51,7 @@ pub fn ruleset() -> glasnost_rules::schema::Ruleset {
             ..gun
         },
     );
-    let mut flak = r.sim.vehicles["GUNR"].clone();
+    let mut flak = r.sim.vehicles["GUNNER"].clone();
     flak.primary = Some("FLAKW".into());
     r.registries
         .entry("vehicles".into())

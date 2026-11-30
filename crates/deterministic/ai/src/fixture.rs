@@ -3,32 +3,32 @@
 //! gate and the tests. Every number here is test data of our own, not game
 //! behaviour.
 //!
-//! - Buildings: YARD (construction yard, 3 × 3, builds buildings), POWR
-//!   (power plant, 2 × 2), PROC (dock-unload refinery, 3 × 3), PILL (barracks, 2 × 2),
-//!   FACT (war factory, 3 × 3), and a tech chain: RADR (2 × 2, needs
-//!   FACT), LAB (2 × 2, needs RADR; a name that is not a generic group word).
-//! - Vehicles: MCV (deploys into YARD, the base unit), MINR (harvester,
-//!   docks at PROC), GUNR (a gun vehicle), LNCH (a V3-like launcher with
-//!   one rocket slot of the set-A type RKT, needs LAB); the testkit's
+//! - Buildings: YARD (construction yard, 3 × 3, builds buildings), POWERPLANT
+//!   (power plant, 2 × 2), REFINERY (dock-unload refinery, 3 × 3), PARADEGROUND (barracks, 2 × 2),
+//!   FOUNDRY (war factory, 3 × 3), and a tech chain: SCANNER (2 × 2, needs
+//!   FOUNDRY), LAB (2 × 2, needs SCANNER; a name that is not a generic group word).
+//! - Vehicles: MASON (deploys into YARD, the base unit), MINER (harvester,
+//!   docks at REFINERY), GUNNER (a gun vehicle), LOBBER (a V3-like launcher with
+//!   one rocket slot of the set-A type ROCKET, needs LAB); the testkit's
 //!   CART, CRUSHER and BUGGY stay registered.
-//! - Aircraft: RKT (the set-A rocket type, S-0506), JET (an armed plane,
-//!   two rounds, docks at HPAD); HPAD is a 2 × 2 aircraft factory, helipad
-//!   and reload pad with one docking place, needing RADR.
+//! - Aircraft: ROCKET (the set-A rocket type, S-0506), JET (an armed plane,
+//!   two rounds, docks at HELIPAD); HELIPAD is a 2 × 2 aircraft factory, helipad
+//!   and reload pad with one docking place, needing SCANNER.
 //! - Infantry: WALKER (the testkit's rifleman).
 //! - Resource: ORE (overlays 0 … 11, stages 0 … 11).
-//! - Naval: NAVY (naval yard, 3 × 3, needs FACT) and BOAT (a gunboat with
+//! - Naval: NAVY (naval yard, 3 × 3, needs FOUNDRY) and BOAT (a gunboat with
 //!   the ship locomotor, float class and water zone); water is open only
 //!   to the float, hover and amphibious classes, ground closed to float.
-//! - Superweapon (S-0512, S-0513): NUKE (the missile kind, charge 1
+//! - Superweapon (S-0512, S-0513): MEGATON (the missile kind, charge 1
 //!   minute = 900 ticks), granted by SILO (a 2 × 2 missile silo, needs
 //!   LAB); the upward weapon LIFT (warhead MAKER with the missile-maker
 //!   flag, projectile UPSHOT) and the falling NukePayload (projectile
-//!   FALL, warhead RKTW).
-//! - Hover: HOVR (a gun hovercraft with the hovering locomotor and class
-//!   and the amphibious zone, built at FACT once NAVY and LAB stand; S-0503).
-//! - Transports (S-0507): TRUK (an unarmed wheeled transport for four,
+//!   FALL, warhead ROCKETBLAST).
+//! - Hover: HOVERCRAFT (a gun hovercraft with the hovering locomotor and class
+//!   and the amphibious zone, built at FOUNDRY once NAVY and LAB stand; S-0503).
+//! - Transports (S-0507): TRUCK (an unarmed wheeled transport for four,
 //!   size limit 2) and LIFT (the same, amphibious and hovering), both
-//!   built at FACT.
+//!   built at FOUNDRY.
 //! - Map: a flat clear square of side [`SIZE`] (cell coordinates 0 … 2·SIZE
 //!   on both axes), start waypoints 0 and 1 on opposite sides of the
 //!   middle, and an ore field beside each; [`map_diagonal`] puts the starts
@@ -140,7 +140,7 @@ pub fn ruleset() -> Ruleset {
         },
     );
     s.general.wake = Some("Ripple".into());
-    s.general.base_unit = Some(vec!["MCV".into()]);
+    s.general.base_unit = Some(vec!["MASON".into()]);
 
     let mut yard = building(3, 3, 3000, 0);
     yard.factory = Some("building".into());
@@ -156,33 +156,33 @@ pub fn ruleset() -> Ruleset {
     let mut fact = building(3, 3, 1500, -30);
     fact.factory = Some("vehicle".into());
     let mut radr = building(2, 2, 1000, -40);
-    radr.econ.prerequisite = Some(vec!["FACT".into()]);
+    radr.econ.prerequisite = Some(vec!["FOUNDRY".into()]);
     let mut lab = building(2, 2, 1500, -60);
-    lab.econ.prerequisite = Some(vec!["RADR".into()]);
+    lab.econ.prerequisite = Some(vec!["SCANNER".into()]);
     let mut hpad = building(2, 2, 800, -20);
     hpad.factory = Some("aircraft".into());
     hpad.helipad = Some(true);
     hpad.econ.unit_reload = Some(true);
     hpad.econ.number_of_docks = Some(1);
-    hpad.econ.prerequisite = Some(vec!["RADR".into()]);
+    hpad.econ.prerequisite = Some(vec!["SCANNER".into()]);
     let mut navy = building(3, 3, 1000, -20);
     navy.factory = Some("vehicle".into());
     navy.naval = Some(true);
-    navy.econ.prerequisite = Some(vec!["FACT".into()]);
+    navy.econ.prerequisite = Some(vec!["FOUNDRY".into()]);
     let mut silo = building(2, 2, 1500, -50);
     silo.econ.prerequisite = Some(vec!["LAB".into()]);
-    silo.econ.super_weapon = Some("NUKE".into());
+    silo.econ.super_weapon = Some("MEGATON".into());
     silo.econ.nuke_silo = Some(true);
     for (n, b) in [
         ("YARD", yard),
-        ("POWR", powr),
-        ("PROC", proc_),
-        ("PILL", pill),
-        ("FACT", fact),
-        ("RADR", radr),
+        ("POWERPLANT", powr),
+        ("REFINERY", proc_),
+        ("PARADEGROUND", pill),
+        ("FOUNDRY", fact),
+        ("SCANNER", radr),
         ("LAB", lab),
         ("NAVY", navy),
-        ("HPAD", hpad),
+        ("HELIPAD", hpad),
         ("SILO", silo),
     ] {
         r.sim.buildings.insert(n.into(), b);
@@ -194,7 +194,7 @@ pub fn ruleset() -> Ruleset {
     let mut minr = vehicle(800, 5, 1000);
     minr.harvester = Some(true);
     minr.storage = Some(20);
-    minr.econ.dock = Some(vec!["PROC".into()]);
+    minr.econ.dock = Some(vec!["REFINERY".into()]);
     let mut gunr = vehicle(400, 7, 700);
     gunr.primary = Some("Gun".into());
     gunr.turret = Some(true);
@@ -203,7 +203,7 @@ pub fn ruleset() -> Ruleset {
     lnch.primary = Some("Launch".into());
     lnch.missile_spawn = Some(true);
     lnch.econ.prerequisite = Some(vec!["LAB".into()]);
-    lnch.combat.spawns = Some("RKT".into());
+    lnch.combat.spawns = Some("ROCKET".into());
     lnch.combat.spawns_number = Some(1);
     lnch.combat.spawn_regen_rate = Some(200);
     lnch.combat.spawn_reload_rate = Some(0);
@@ -236,29 +236,29 @@ pub fn ruleset() -> Ruleset {
     let mut truk = vehicle(500, 7, 600);
     truk.passengers = Some(4);
     truk.size_limit = dec("2");
-    truk.econ.prerequisite = Some(vec!["RADR".into()]);
+    truk.econ.prerequisite = Some(vec!["SCANNER".into()]);
     let mut lift = vehicle(500, 7, 900);
-    lift.econ.prerequisite = Some(vec!["RADR".into()]);
+    lift.econ.prerequisite = Some(vec!["SCANNER".into()]);
     lift.locomotion_class = Some(LocomotionClass::Hover);
     lift.locomotor = Some(Locomotor::Hover);
     lift.movement_zone = Some(MovementZone::Amphibious);
     lift.passengers = Some(4);
     lift.size_limit = dec("2");
     for (n, u) in [
-        ("MCV", mcv),
-        ("MINR", minr),
-        ("GUNR", gunr),
-        ("LNCH", lnch),
+        ("MASON", mcv),
+        ("MINER", minr),
+        ("GUNNER", gunr),
+        ("LOBBER", lnch),
         ("BOAT", boat),
-        ("HOVR", hovr),
-        ("TRUK", truk),
+        ("HOVERCRAFT", hovr),
+        ("TRUCK", truk),
         ("LIFT", lift),
     ] {
         r.sim.vehicles.insert(n.into(), u);
         push(&mut r, "vehicles", n);
     }
     r.sim.aircraft.insert(
-        "RKT".into(),
+        "ROCKET".into(),
         UnitType {
             strength: Some(40),
             speed: Some(50),
@@ -275,7 +275,7 @@ pub fn ruleset() -> Ruleset {
             ..Default::default()
         },
     );
-    push(&mut r, "aircraft", "RKT");
+    push(&mut r, "aircraft", "ROCKET");
     let mut jet = UnitType {
         strength: Some(200),
         speed: Some(30),
@@ -290,7 +290,7 @@ pub fn ruleset() -> Ruleset {
     };
     jet.combat.ammo = Some(2);
     jet.econ.landable = Some(true);
-    jet.econ.dock = Some(vec!["HPAD".into()]);
+    jet.econ.dock = Some(vec!["HELIPAD".into()]);
     r.sim.aircraft.insert("JET".into(), jet);
     // The re-approach flag (S-0501 claim 14): an ordinary attacker ends each
     // run, spends its round and so flies back to rearm.
@@ -321,7 +321,7 @@ pub fn ruleset() -> Ruleset {
         },
     );
     r.sim.warheads.insert(
-        "RKTW".into(),
+        "ROCKETBLAST".into(),
         WarheadType {
             cell_spread: Some(Decimal("2".into())),
             percent_at_max: Some(Decimal("0.5".into())),
@@ -330,7 +330,7 @@ pub fn ruleset() -> Ruleset {
         },
     );
     let g = &mut r.sim.general;
-    g.v3_rocket_type = Some("RKT".into());
+    g.v3_rocket_type = Some("ROCKET".into());
     g.v3_rocket_pause_frames = Some(6);
     g.v3_rocket_tilt_frames = Some(12);
     g.v3_rocket_altitude = Some(700);
@@ -338,8 +338,8 @@ pub fn ruleset() -> Ruleset {
     g.v3_rocket_acceleration = Some(Decimal("3".into()));
     g.v3_rocket_damage = Some(250);
     g.v3_rocket_elite_damage = Some(350);
-    g.v3_warhead = Some("RKTW".into());
-    g.v3_elite_warhead = Some("RKTW".into());
+    g.v3_warhead = Some("ROCKETBLAST".into());
+    g.v3_elite_warhead = Some("ROCKETBLAST".into());
     if let Some(i) = r.sim.infantry.get_mut("WALKER") {
         i.tech_level = Some(1);
         i.owner = owners();
@@ -375,11 +375,11 @@ pub fn ruleset() -> Ruleset {
     r
 }
 
-/// The superweapon of the skirmish: NUKE, its weapons, warhead and
+/// The superweapon of the skirmish: MEGATON, its weapons, warhead and
 /// projectiles (test data of our own).
 fn superweapon(r: &mut Ruleset) {
     r.sim.superweapons.insert(
-        "NUKE".into(),
+        "MEGATON".into(),
         SuperweaponType {
             kind: Some("MultiMissile".into()),
             action: Some("Nuke".into()),
@@ -388,7 +388,7 @@ fn superweapon(r: &mut Ruleset) {
             ..Default::default()
         },
     );
-    push(r, "superweapons", "NUKE");
+    push(r, "superweapons", "MEGATON");
     r.sim.warheads.insert(
         "MAKER".into(),
         WarheadType {
@@ -409,7 +409,7 @@ fn superweapon(r: &mut Ruleset) {
     }
     for (n, damage, speed, projectile, warhead) in [
         ("LIFT", 100, 255, "UPSHOT", "MAKER"),
-        ("NukePayload", 300, 40, "FALL", "RKTW"),
+        ("NukePayload", 300, 40, "FALL", "ROCKETBLAST"),
     ] {
         r.sim.weapons.insert(
             n.into(),

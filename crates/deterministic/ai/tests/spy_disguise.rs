@@ -1,8 +1,8 @@
 //! #454: an AI house's spy disguises before it infiltrates. The synthetic
 //! skirmish with invented types (test data of our own): SPYD, a spy whose
 //! weapon DISGW has the disguise-flag warhead DISGH (S-0516 claim 31);
-//! SPYU, a spy with no weapon; SPYP, a spy that disguises permanently
-//! (S-0516 claim 32); PAWN, unarmed infantry; SPYB, a building a spy
+//! SPY, a spy with no weapon; SPYP, a spy that disguises permanently
+//! (S-0516 claim 32); PAWN, unarmed infantry; SUBSTATION, a building a spy
 //! enters for its power (S-0510); DETB, a building that detects disguises
 //! within three cells (S-0516 claim 40).
 
@@ -83,8 +83,8 @@ fn rules() -> Arc<SimRules> {
     reg(&mut r, "infantry", "SPYD");
     let mut plain = spy(None);
     plain.combat.can_disguise = None;
-    r.sim.infantry.insert("SPYU".into(), plain);
-    reg(&mut r, "infantry", "SPYU");
+    r.sim.infantry.insert("SPY".into(), plain);
+    reg(&mut r, "infantry", "SPY");
     let mut perma = spy(None);
     perma.perma_disguise = Some(true);
     r.sim.infantry.insert("SPYP".into(), perma);
@@ -110,8 +110,8 @@ fn rules() -> Arc<SimRules> {
         ..Default::default()
     };
     spyb.econ.power = Some(100);
-    r.sim.buildings.insert("SPYB".into(), spyb);
-    reg(&mut r, "buildings", "SPYB");
+    r.sim.buildings.insert("SUBSTATION".into(), spyb);
+    reg(&mut r, "buildings", "SUBSTATION");
     let mut det = BuildingType {
         strength: Some(400),
         foundation: Some([1, 1]),
@@ -175,11 +175,11 @@ fn reveal(w: &mut World, c: CellXY) {
 }
 
 /// The scene: house 0's spy of type `spy` at (2, −8) from home, house 1's
-/// SPYB at (12, −8), both shown to house 0; nothing between them shown.
+/// SUBSTATION at (12, −8), both shown to house 0; nothing between them shown.
 fn scene(g: &Game, spy: &str) -> (World, ObjectId, ObjectId) {
     let mut w = g.world.clone();
     let home = home_of(&w);
-    let b = testkit::spawn(&mut w, Kind::Building, "SPYB", 1, at(home, 12, -8), 0);
+    let b = testkit::spawn(&mut w, Kind::Building, "SUBSTATION", 1, at(home, 12, -8), 0);
     let s = testkit::spawn(&mut w, Kind::Infantry, spy, 0, at(home, 2, -8), 0);
     reveal(&mut w, at(home, 13, -8));
     (w, s, b)
@@ -310,7 +310,7 @@ fn a_spy_with_no_infantry_to_copy_goes_in_undisguised() {
 #[test]
 fn a_spy_without_a_disguise_weapon_goes_in_as_before() {
     let g = ready();
-    let (mut w, s, b) = scene(&g, "SPYU");
+    let (mut w, s, b) = scene(&g, "SPY");
     let _p = pawn(&mut w, 4, -10);
     run_to_think(&mut w, 2);
     let out = Brain::new(&w, &fixture::map(), ALPHA).think(&w);
@@ -379,7 +379,7 @@ fn a_disguised_spy_goes_round_a_seen_detector() {
     assert!(!covered(det, goal), "{goal:?}");
 }
 
-/// #467's scene: the spy of type `spy` sees two of house 1's SPYB, the
+/// #467's scene: the spy of type `spy` sees two of house 1's SUBSTATION, the
 /// nearer one first. The brain's first entry order is not given to the
 /// world, so the spy stays idle on its cell without firing or moving, as
 /// an entry it did not take leaves it. Returns the spy's orders over the
@@ -388,7 +388,14 @@ fn after_a_failed_entry(spy: &str) -> (Vec<Order>, ObjectId, ObjectId, ObjectId)
     let g = ready();
     let (mut w, s, b) = scene(&g, spy);
     let home = home_of(&w);
-    let far = testkit::spawn(&mut w, Kind::Building, "SPYB", 1, at(home, 12, -14), 0);
+    let far = testkit::spawn(
+        &mut w,
+        Kind::Building,
+        "SUBSTATION",
+        1,
+        at(home, 12, -14),
+        0,
+    );
     reveal(&mut w, at(home, 13, -14));
     run_to_think(&mut w, 2);
     let mut br = Brain::new(&w, &fixture::map(), ALPHA);
@@ -418,7 +425,7 @@ fn a_disguiser_whose_entry_failed_goes_for_another_building() {
 // design: own AI (#467): a plain spy in the same scene already goes for the other building (the blocked-pair check of the memory); the disguiser above now does the same.
 #[test]
 fn a_plain_spy_whose_entry_failed_goes_for_another_building() {
-    let (mine, s, b, far) = after_a_failed_entry("SPYU");
+    let (mine, s, b, far) = after_a_failed_entry("SPY");
     assert!(!mine.iter().any(|o| enters(o, s, b)), "{mine:?}");
     assert!(mine.iter().any(|o| enters(o, s, far)), "{mine:?}");
 }

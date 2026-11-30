@@ -17,21 +17,21 @@ use glasnost_sim::rules::{Behaviour, Kind, SimRules};
 use glasnost_sim::testkit;
 use glasnost_sim::world::{HouseId, ObjectId, Pos, Target, World};
 
-/// The fixture's rules with DEPT (a gun vehicle that deploys in place), FIRE
-/// (a deploy-fire vehicle), DEPI (a rifleman that deploys to fire, with
-/// its rifle) and DEPR (DEPI immune to radiation, which deployed fires at
+/// The fixture's rules with DEPLOYER (a gun vehicle that deploys in place), FIRE
+/// (a deploy-fire vehicle), DIGGER (a rifleman that deploys to fire, with
+/// its rifle) and DEPR (DIGGER immune to radiation, which deployed fires at
 /// its own cell).
 fn rules() -> Arc<SimRules> {
     let mut r = fixture::ruleset();
     r.registries
         .entry("vehicles".into())
         .or_default()
-        .extend(["DEPT".to_string(), "FIRE".to_string()]);
+        .extend(["DEPLOYER".to_string(), "FIRE".to_string()]);
     r.registries
         .entry("infantry".into())
         .or_default()
-        .extend(["DEPI".to_string(), "DEPR".to_string()]);
-    let gun = r.sim.vehicles["GUNR"].clone();
+        .extend(["DIGGER".to_string(), "DEPR".to_string()]);
+    let gun = r.sim.vehicles["GUNNER"].clone();
     let mut dept = gun.clone();
     dept.is_simple_deployer = Some(true);
     dept.econ.prerequisite = None;
@@ -39,7 +39,7 @@ fn rules() -> Arc<SimRules> {
     let mut fire = gun;
     fire.deploy_fire = Some(true);
     fire.tech_level = Some(99);
-    r.sim.vehicles.insert("DEPT".into(), dept);
+    r.sim.vehicles.insert("DEPLOYER".into(), dept);
     r.sim.vehicles.insert("FIRE".into(), fire);
     let mut inf = r.sim.infantry["WALKER"].clone();
     inf.deployer = Some(true);
@@ -66,7 +66,7 @@ fn rules() -> Arc<SimRules> {
     }
     let mut depr = inf.clone();
     depr.immune_to_radiation = Some(true);
-    r.sim.infantry.insert("DEPI".into(), inf);
+    r.sim.infantry.insert("DIGGER".into(), inf);
     r.sim.infantry.insert("DEPR".into(), depr);
     Arc::new(SimRules::new(&r, "synthetic-skirmish"))
 }
@@ -106,7 +106,7 @@ fn scene(g: &Game, kind: Kind, name: &str, enemy: Option<i32>) -> (World, Object
     let unit = testkit::spawn(&mut w, kind, name, 0, at, 0);
     if let Some(d) = enemy {
         let e = CellXY::new(at.x + d, at.y);
-        testkit::spawn(&mut w, Kind::Vehicle, "GUNR", 1, e, 0);
+        testkit::spawn(&mut w, Kind::Vehicle, "GUNNER", 1, e, 0);
         glasnost_sim::econ::shroud::area_reveal(&mut w, HouseId(0), Pos::centre(e, 0), 3);
     }
     testkit::run(&mut w, 2);
@@ -127,7 +127,7 @@ fn deploys(orders: &[Order], who: ObjectId) -> bool {
 fn deploys_an_in_place_vehicle_near_an_enemy() {
     let mut g = game(5);
     ready(&mut g);
-    let (mut w, unit) = scene(&g, Kind::Vehicle, "DEPT", Some(5));
+    let (mut w, unit) = scene(&g, Kind::Vehicle, "DEPLOYER", Some(5));
     let mut brain = Brain::new(&w, &fixture::map(), HouseId(0));
     let orders = brain.think(&w);
     assert!(deploys(&orders, unit), "{orders:?}");
@@ -146,18 +146,18 @@ fn deploys_an_in_place_vehicle_near_an_enemy() {
 fn does_not_deploy_without_a_seen_enemy() {
     let mut g = game(5);
     ready(&mut g);
-    let (w, unit) = scene(&g, Kind::Vehicle, "DEPT", None);
+    let (w, unit) = scene(&g, Kind::Vehicle, "DEPLOYER", None);
     let mut brain = Brain::new(&w, &fixture::map(), HouseId(0));
     assert!(!deploys(&brain.think(&w), unit));
     // An enemy on a cell the house has not explored is not seen.
     let mut w2 = g.world.clone();
     let home = first_cell(&w2, 0);
     let at = CellXY::new(home.x, home.y + 6);
-    let unit = testkit::spawn(&mut w2, Kind::Vehicle, "DEPT", 0, at, 0);
+    let unit = testkit::spawn(&mut w2, Kind::Vehicle, "DEPLOYER", 0, at, 0);
     testkit::spawn(
         &mut w2,
         Kind::Vehicle,
-        "GUNR",
+        "GUNNER",
         1,
         CellXY::new(at.x + 5, at.y),
         0,
@@ -173,7 +173,7 @@ fn does_not_deploy_without_a_seen_enemy() {
 fn packs_up_when_the_enemy_is_gone() {
     let mut g = game(5);
     ready(&mut g);
-    let (mut w, unit) = scene(&g, Kind::Vehicle, "DEPT", None);
+    let (mut w, unit) = scene(&g, Kind::Vehicle, "DEPLOYER", None);
     glasnost_sim::orders::issue(&mut w, HouseId(0), Order::Deploy { actor: unit });
     for _ in 0..30 {
         testkit::run(&mut w, 1);
@@ -208,7 +208,7 @@ fn packs_up_when_the_enemy_is_gone() {
 fn deploys_deploy_fire_vehicles_and_firing_infantry() {
     let mut g = game(5);
     ready(&mut g);
-    for (kind, name, d) in [(Kind::Vehicle, "FIRE", 5), (Kind::Infantry, "DEPI", 3)] {
+    for (kind, name, d) in [(Kind::Vehicle, "FIRE", 5), (Kind::Infantry, "DIGGER", 3)] {
         let (mut w, unit) = scene(&g, kind, name, Some(d));
         let mut brain = Brain::new(&w, &fixture::map(), HouseId(0));
         let orders = brain.think(&w);
@@ -282,7 +282,7 @@ fn ordered(orders: &[Order], who: ObjectId) -> bool {
 fn does_not_deploy_a_rifleman_out_of_range() {
     let mut g = game(5);
     ready(&mut g);
-    let (w, unit) = scene(&g, Kind::Infantry, "DEPI", Some(6));
+    let (w, unit) = scene(&g, Kind::Infantry, "DIGGER", Some(6));
     let mut brain = Brain::new(&w, &fixture::map(), HouseId(0));
     assert!(!deploys(&brain.think(&w), unit));
 }
@@ -295,7 +295,7 @@ fn packs_up_a_deployed_rifleman_with_no_enemy_in_range() {
     let mut plan = default_plan();
     plan.wave = 1;
     for (d, packs) in [(3, false), (7, true)] {
-        let (mut w, unit) = scene(&g, Kind::Infantry, "DEPI", Some(d));
+        let (mut w, unit) = scene(&g, Kind::Infantry, "DIGGER", Some(d));
         glasnost_sim::orders::issue(&mut w, HouseId(0), Order::Deploy { actor: unit });
         for _ in 0..30 {
             testkit::run(&mut w, 1);
@@ -336,10 +336,10 @@ fn attacks(orders: &[Order], who: ObjectId, at: ObjectId) -> bool {
 fn clicks_a_deployed_rifleman_on_a_harmless_building_in_range() {
     let mut g = game(5);
     ready(&mut g);
-    let (mut w, unit) = scene(&g, Kind::Infantry, "DEPI", None);
+    let (mut w, unit) = scene(&g, Kind::Infantry, "DIGGER", None);
     let at = w.obj(unit).expect("the rifleman").pos.cell();
     let plant_cell = CellXY::new(at.x + 2, at.y);
-    let plant = testkit::spawn(&mut w, Kind::Building, "POWR", 1, plant_cell, 0);
+    let plant = testkit::spawn(&mut w, Kind::Building, "POWERPLANT", 1, plant_cell, 0);
     glasnost_sim::econ::shroud::area_reveal(&mut w, HouseId(0), Pos::centre(plant_cell, 0), 3);
     glasnost_sim::orders::issue(&mut w, HouseId(0), Order::Deploy { actor: unit });
     for _ in 0..150 {
@@ -408,7 +408,7 @@ fn deploys_a_radiation_immune_unit_near_an_enemy_and_packs_it_up_without_one() {
 fn a_deployed_vehicle_gets_no_second_order() {
     let mut g = game(5);
     ready(&mut g);
-    let (w, unit) = scene(&g, Kind::Vehicle, "DEPT", Some(5));
+    let (w, unit) = scene(&g, Kind::Vehicle, "DEPLOYER", Some(5));
     let orders = Brain::new(&w, &fixture::map(), HouseId(0)).think(&w);
     assert!(deploys(&orders, unit), "{orders:?}");
     let mine: Vec<&Order> = orders.iter().filter(|o| o.actor() == Some(unit)).collect();

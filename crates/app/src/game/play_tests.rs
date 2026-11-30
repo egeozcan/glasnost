@@ -389,15 +389,18 @@ fn claim_19_force_select_adds() {
     assert_eq!(p.selection, units);
 }
 
-/// Two GUNR (armed) and two MINR (unarmed) of the local house beside its
-/// base unit, in creation order GUNR, MINR, GUNR, MINR, then the base unit
+/// Two GUNNER (armed) and two MINER (unarmed) of the local house beside its
+/// base unit, in creation order GUNNER, MINER, GUNNER, MINER, then the base unit
 /// and these as the own mobiles.
 fn mixed_mobiles(p: &mut Play) -> Vec<ObjectId> {
     let mut mobiles = own(p, Kind::Vehicle);
     let local = p.me();
     let w = &mut p.game.world;
     let base = w.obj(mobiles[0]).unwrap().pos.cell();
-    for (i, n) in ["GUNR", "MINR", "GUNR", "MINR"].into_iter().enumerate() {
+    for (i, n) in ["GUNNER", "MINER", "GUNNER", "MINER"]
+        .into_iter()
+        .enumerate()
+    {
         let t = w.rules().index_of(Kind::Vehicle, n).expect("fixture type");
         let id = glasnost_sim::objects::create(w, Kind::Vehicle, t, Some(local));
         let c = CellXY::new(base.x + 2 + i as i32, base.y + 3);
@@ -788,7 +791,7 @@ fn s0411_claim_17_production_adds_no_status_line() {
 fn a_left_click_sets_a_rally_point_that_new_vehicles_drive_to() {
     let mut r = fixture::ruleset();
     // spec: S-0417 Import mapping (`WeaponsFactory`: the vehicle factory kind)
-    r.sim.buildings.get_mut("FACT").unwrap().weapons_factory = Some(true);
+    r.sim.buildings.get_mut("FOUNDRY").unwrap().weapons_factory = Some(true);
     let mut p = start_with(std::sync::Arc::new(glasnost_sim::rules::SimRules::new(
         &r, "x",
     )));
@@ -799,7 +802,7 @@ fn a_left_click_sets_a_rally_point_that_new_vehicles_drive_to() {
     let fact = testkit::spawn(
         &mut p.game.world,
         Kind::Building,
-        "FACT",
+        "FOUNDRY",
         p.local.unwrap().0,
         at,
         0,
@@ -816,7 +819,7 @@ fn a_left_click_sets_a_rally_point_that_new_vehicles_drive_to() {
         p.world().obj(fact).unwrap().guard_spot,
         Some(Target::Cell(to))
     );
-    let gi = p.world().rules().index_of(Kind::Vehicle, "GUNR").unwrap();
+    let gi = p.world().rules().index_of(Kind::Vehicle, "GUNNER").unwrap();
     p.game.world.houses[usize::from(p.local.unwrap().0)].credits = 100_000;
     let what = glasnost_sim::econ::TypeRef {
         kind: Kind::Vehicle,
@@ -831,12 +834,12 @@ fn a_left_click_sets_a_rally_point_that_new_vehicles_drive_to() {
     });
 }
 
-/// The synthetic skirmish with the NUKE type's kind word set to `kind`,
+/// The synthetic skirmish with the MEGATON type's kind word set to `kind`,
 /// the types `extra` (name, kind word) added after it, and
 /// `quirks.superweapon_kind_as_list_position` set to `list_position`.
 fn sw_start(kind: &str, extra: &[(&str, &str)], list_position: bool) -> Play {
     let mut r = fixture::ruleset();
-    r.sim.superweapons.get_mut("NUKE").unwrap().kind = Some(kind.into());
+    r.sim.superweapons.get_mut("MEGATON").unwrap().kind = Some(kind.into());
     for (name, k) in extra {
         r.sim.superweapons.insert(
             (*name).into(),
@@ -876,7 +879,7 @@ fn granted_silo(p: &mut Play) -> ObjectId {
     testkit::spawn(
         &mut p.game.world,
         Kind::Building,
-        "POWR",
+        "POWERPLANT",
         local,
         CellXY::new(c.x + 4, c.y - 6),
         0,
@@ -935,7 +938,7 @@ fn s0512_claim_16_icon_arms_and_a_click_fires() {
 #[test]
 fn a_superweapon_icon_without_an_aim_action_fires_at_cell_zero() {
     let mut r = fixture::ruleset();
-    r.sim.superweapons.get_mut("NUKE").unwrap().action = None;
+    r.sim.superweapons.get_mut("MEGATON").unwrap().action = None;
     let mut p = start_with(std::sync::Arc::new(glasnost_sim::rules::SimRules::new(
         &r,
         "synthetic-skirmish",
@@ -1104,7 +1107,7 @@ fn arming_from_the_icon_clears_the_selection_and_the_next_click_fires() {
 #[test]
 fn placing_an_armed_building_offers_its_weapon_range() {
     let mut r = fixture::ruleset();
-    r.sim.buildings.get_mut("PILL").unwrap().primary = Some("Gun".into());
+    r.sim.buildings.get_mut("PARADEGROUND").unwrap().primary = Some("Gun".into());
     let mut p = start_with(std::sync::Arc::new(glasnost_sim::rules::SimRules::new(
         &r,
         "synthetic-skirmish",
@@ -1119,9 +1122,9 @@ fn placing_an_armed_building_offers_its_weapon_range() {
     let gun = rules.combat.weapon_index["Gun"];
     let want = rules.combat.weapon(gun).range;
     assert!(want > 0);
-    p.tool = place("PILL");
+    p.tool = place("PARADEGROUND");
     assert_eq!(p.placement_range(), Some(want));
-    p.tool = place("POWR");
+    p.tool = place("POWERPLANT");
     assert_eq!(p.placement_range(), None);
     p.tool = Tool::Select;
     assert_eq!(p.placement_range(), None);
@@ -1207,7 +1210,7 @@ fn a_gained_construction_yard_cancels_the_placement_in_progress() {
     p.effects = vec![captured(&p, "YARD", 1 - p.me().0)];
     p.captured_yard_cancels_placement();
     assert_eq!(p.tool, Tool::Place(t));
-    p.effects = vec![captured(&p, "POWR", p.me().0)];
+    p.effects = vec![captured(&p, "POWERPLANT", p.me().0)];
     p.captured_yard_cancels_placement();
     assert_eq!(p.tool, Tool::Place(t));
     // A construction yard gained by the local house cancels it.
@@ -1248,7 +1251,7 @@ fn a_click_finds_an_enemy_disguised_as_scenery_but_not_a_cloaked_one() {
     assert_eq!(p.target(Some(e), cell), ClickOn::Cell(cell), "cloaked");
 }
 
-/// A GUNR of the other player's house beside the local base unit.
+/// A GUNNER of the other player's house beside the local base unit.
 fn their_gunr(p: &mut Play) -> ObjectId {
     let other = others(p)
         .into_iter()
@@ -1259,7 +1262,7 @@ fn their_gunr(p: &mut Play) -> ObjectId {
     let at = w.obj(base).unwrap().pos.cell();
     let t = w
         .rules()
-        .index_of(Kind::Vehicle, "GUNR")
+        .index_of(Kind::Vehicle, "GUNNER")
         .expect("fixture type");
     let id = glasnost_sim::objects::create(w, Kind::Vehicle, t, Some(other));
     let c = CellXY::new(at.x + 2, at.y + 5);
@@ -1286,7 +1289,7 @@ fn type_expansion_takes_the_seed_types_from_the_pool() {
     p.selection = vec![n2];
     p.expand_types(&[n2, g2], &[n2, n1, g2, g1], false);
     assert_eq!(p.selection, claim_12_order(&p, &[n2, n1, g2, g1]));
-    // A pool without the other GUNR leaves it out (the screen's pool).
+    // A pool without the other GUNNER leaves it out (the screen's pool).
     p.selection = vec![g1];
     p.expand_types(&[g1], &[g1, n1], false);
     assert_eq!(p.selection, vec![g1]);
@@ -1462,14 +1465,14 @@ fn said(p: &Play) -> String {
         .collect()
 }
 
-/// An own GUNR placed `dx` cells east of the base unit's row of
+/// An own GUNNER placed `dx` cells east of the base unit's row of
 /// [`mixed_mobiles`].
 fn own_gunr(p: &mut Play, dx: i32) -> ObjectId {
     let base = own(p, Kind::Vehicle)[0];
     let local = p.me();
     let w = &mut p.game.world;
     let at = w.obj(base).unwrap().pos.cell();
-    let t = w.rules().index_of(Kind::Vehicle, "GUNR").unwrap();
+    let t = w.rules().index_of(Kind::Vehicle, "GUNNER").unwrap();
     let id = glasnost_sim::objects::create(w, Kind::Vehicle, t, Some(local));
     let c = CellXY::new(at.x + dx, at.y + 6);
     let z = w.surface_at(256 * c.x + 128, 256 * c.y + 128);
@@ -1578,7 +1581,7 @@ fn claim_32_a_held_drag_seeds_every_candidate_in_the_box() {
     let pw1 = testkit::spawn(
         w,
         Kind::Building,
-        "POWR",
+        "POWERPLANT",
         local,
         CellXY::new(at.x + 4, at.y - 6),
         0,
@@ -1586,7 +1589,7 @@ fn claim_32_a_held_drag_seeds_every_candidate_in_the_box() {
     let pw2 = testkit::spawn(
         w,
         Kind::Building,
-        "POWR",
+        "POWERPLANT",
         local,
         CellXY::new(at.x - 6, at.y - 6),
         0,
@@ -1600,7 +1603,7 @@ fn claim_32_a_held_drag_seeds_every_candidate_in_the_box() {
         0,
     );
     let map: Vec<ObjectId> = p.world().objects.keys().copied().collect();
-    // An enemy GUNR alone in the box: the player's own GUNRs across the
+    // An enemy GUNNER alone in the box: the player's own GUNNERs across the
     // reach, none of theirs; the old selection is cleared.
     p.selection = vec![n1];
     p.selected.clear();
@@ -1608,11 +1611,11 @@ fn claim_32_a_held_drag_seeds_every_candidate_in_the_box() {
     assert_eq!(p.selection, added_in_order(&p, &[], &[g1, g2, far]));
     assert!(p.selected.is_empty(), "the drag is silent");
     assert!(p.sel_reset);
-    // The screen reach: GUNRs outside the box but on the screen join, the
+    // The screen reach: GUNNERs outside the box but on the screen join, the
     // one off the screen does not.
     p.type_drag(&[theirs], &[g1, theirs, g2], false);
     assert_eq!(p.selection, added_in_order(&p, &[], &[g1, g2]));
-    // A deactivated own GUNR in the box joins with the others of its type.
+    // A deactivated own GUNNER in the box joins with the others of its type.
     p.game
         .world
         .obj_mut(g2)
@@ -1698,7 +1701,7 @@ fn a_pack_up_hands_the_control_group_and_the_selection_to_the_vehicle() {
         let w = &mut p.game.world;
         let t = w
             .rules()
-            .index_of(Kind::Vehicle, "GUNR")
+            .index_of(Kind::Vehicle, "GUNNER")
             .expect("fixture type");
         let id = glasnost_sim::objects::create(w, Kind::Vehicle, t, Some(local));
         glasnost_sim::objects::remove(w, yard);

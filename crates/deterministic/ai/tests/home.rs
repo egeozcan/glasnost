@@ -42,11 +42,14 @@ fn base_up() -> World {
     while g.world.tick < 4000
         && (named(&g.world, 0, "YARD").is_empty()
             || named(&g.world, 1, "YARD").is_empty()
-            || named(&g.world, 0, "POWR").is_empty())
+            || named(&g.world, 0, "POWERPLANT").is_empty())
     {
         g.step();
     }
-    assert!(!named(&g.world, 0, "POWR").is_empty(), "the base stands");
+    assert!(
+        !named(&g.world, 0, "POWERPLANT").is_empty(),
+        "the base stands"
+    );
     g.world.clone()
 }
 
@@ -93,7 +96,10 @@ fn a_captured_yard_does_not_move_home() {
     }
     let powr = TypeRef {
         kind: Kind::Building,
-        index: w.rules().index_of(Kind::Building, "POWR").expect("POWR"),
+        index: w
+            .rules()
+            .index_of(Kind::Building, "POWERPLANT")
+            .expect("POWERPLANT"),
     };
     orders::issue(&mut w, HouseId(0), Order::Build { what: powr });
     let end = w.tick + 3000;
@@ -133,7 +139,7 @@ fn a_lost_yard_does_not_move_home_to_a_far_unit() {
     let far = testkit::spawn(
         &mut w,
         Kind::Vehicle,
-        "GUNR",
+        "GUNNER",
         0,
         fixture::at(fixture::START_DX - 8, 6),
         0,
@@ -148,17 +154,17 @@ fn a_lost_yard_does_not_move_home_to_a_far_unit() {
         glasnost_sim::objects::remove(&mut w, id);
     }
     let plant = CellXY::new(at.x + 2, at.y);
-    testkit::spawn(&mut w, Kind::Building, "POWR", 0, plant, 0);
+    testkit::spawn(&mut w, Kind::Building, "POWERPLANT", 0, plant, 0);
     let defender = testkit::spawn(
         &mut w,
         Kind::Vehicle,
-        "GUNR",
+        "GUNNER",
         0,
         CellXY::new(plant.x - 2, plant.y),
         0,
     );
     let raid = CellXY::new(plant.x + 11, plant.y);
-    let intruder = testkit::spawn(&mut w, Kind::Vehicle, "GUNR", 1, raid, 0);
+    let intruder = testkit::spawn(&mut w, Kind::Vehicle, "GUNNER", 1, raid, 0);
     shroud::area_reveal(&mut w, HouseId(0), Pos::centre(raid, 0), 3);
     assert!(d2(at, w.obj(far).unwrap().pos.cell()) > 30 * 30);
     to_think(&mut w, &brain);

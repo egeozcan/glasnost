@@ -20,8 +20,8 @@ use glasnost_sim::world::ObjectId;
 /// An import that names the fixture's vehicle types, so that the view finds
 /// an import type for a vehicle met after the start.
 fn import() -> glasnost_convert::Import {
-    let text = "[VehicleTypes]\n0=MCV\n1=MINR\n2=GUNR\n3=LNCH\n4=TRUK\n\
-        [BuildingTypes]\n0=POWR\n[MCV]\n[MINR]\n[GUNR]\n[LNCH]\n[TRUK]\n[POWR]\n";
+    let text = "[VehicleTypes]\n0=MASON\n1=MINER\n2=GUNNER\n3=LOBBER\n4=TRUCK\n\
+        [BuildingTypes]\n0=POWERPLANT\n[MASON]\n[MINER]\n[GUNNER]\n[LOBBER]\n[TRUCK]\n[POWERPLANT]\n";
     convert(
         &Inputs {
             base: Some(InputFile {
@@ -92,7 +92,7 @@ fn pixel(s: &Session, id: ObjectId, d: (i32, i32)) -> Point {
 fn claim_35_a_flying_unit_is_found_at_its_point_whatever_its_frame() {
     let (mut c, mcv) = game();
     let s = session_mut(&mut c);
-    let unit = place(s, mcv, Kind::Vehicle, "GUNR", (2, 0));
+    let unit = place(s, mcv, Kind::Vehicle, "GUNNER", (2, 0));
     // The view meets the vehicle in a tick (its layer and import type).
     s.step();
     for z in [1000, 1040, 960, 1000] {
@@ -115,7 +115,7 @@ fn claim_35_a_flying_unit_is_found_at_its_point_whatever_its_frame() {
 fn claim_35_a_building_is_found_at_its_lifted_point() {
     let (mut c, mcv) = game();
     let s = session_mut(&mut c);
-    let powr = place(s, mcv, Kind::Building, "POWR", (3, -3));
+    let powr = place(s, mcv, Kind::Building, "POWERPLANT", (3, -3));
     for d in [(0, 0), (14, 0), (-14, 0), (0, 19), (0, -19)] {
         let p = pixel(s, powr, d);
         assert_eq!(s.under(p).1, Some(powr), "{d:?} from its point");
@@ -157,7 +157,7 @@ fn claim_35_a_shrouded_cell_finds_nothing() {
     let id = testkit::spawn(
         &mut s.play.game.world,
         Kind::Building,
-        "POWR",
+        "POWERPLANT",
         other.0,
         CellXY::new(b.x + d.0, b.y + d.1),
         0,
@@ -178,9 +178,9 @@ fn claim_35_a_shrouded_cell_finds_nothing() {
 fn claim_35_a_tie_keeps_the_first_candidate() {
     let (mut c, mcv) = game();
     let s = session_mut(&mut c);
-    let first = place(s, mcv, Kind::Building, "POWR", (3, -3));
-    let second = place(s, mcv, Kind::Building, "POWR", (-3, 3));
-    let unit = place(s, mcv, Kind::Vehicle, "GUNR", (2, 0));
+    let first = place(s, mcv, Kind::Building, "POWERPLANT", (3, -3));
+    let second = place(s, mcv, Kind::Building, "POWERPLANT", (-3, 3));
+    let unit = place(s, mcv, Kind::Vehicle, "GUNNER", (2, 0));
     s.step();
     // The later building one row above the first: at its own point d is 0
     // for both, ⌊1/2⌋ = 0 for the first.
@@ -267,7 +267,7 @@ fn hovering() -> (Client, ObjectId, Point) {
         w.tick > w.orders_blocked_through
     });
     let s = session_mut(&mut c);
-    let unit = place(s, mcv, Kind::Vehicle, "GUNR", (2, 0));
+    let unit = place(s, mcv, Kind::Vehicle, "GUNNER", (2, 0));
     s.step();
     s.play.game.world.obj_mut(unit).unwrap().pos.z = 1000;
     let p = pixel(s, unit, (0, 0));
@@ -712,7 +712,7 @@ enum TakenOrRefused {
     /// A building selected, a press outside every click area: refused for
     /// kind at the press (run k2).
     KindRefused,
-    /// A GUNR with no route selected, a press on the holder's first point:
+    /// A GUNNER with no route selected, a press on the holder's first point:
     /// it takes the point for a join (run k3).
     Join,
     /// The route holder selected, a press on its last point: refused by
@@ -736,7 +736,7 @@ fn claim_35_e_a_press_the_route_mode_takes_or_refuses_does_not_hold_the_hover() 
         let s = session_mut(&mut c);
         s.set_test_cursor(504, (8, 8));
         // V, at least 3 cells from every route point and from the presses.
-        let v = place(s, mcv, Kind::Vehicle, "GUNR", (-3, -1));
+        let v = place(s, mcv, Kind::Vehicle, "GUNNER", (-3, -1));
         s.step();
         let at_v = pixel(s, v, (0, 0));
         let empty = empty_at(&mut c, at_v, (0, -45));
@@ -744,7 +744,7 @@ fn claim_35_e_a_press_the_route_mode_takes_or_refuses_does_not_hold_the_hover() 
             LoopClose => (vec![ids[0]], point_screen(&mut c, pts[0])),
             KindRefused => {
                 let s = session_mut(&mut c);
-                let hut = place(s, mcv, Kind::Building, "POWR", (6, 6));
+                let hut = place(s, mcv, Kind::Building, "POWERPLANT", (6, 6));
                 (vec![hut], empty_at(&mut c, at_v, (0, 45)))
             }
             Join => (vec![ids[1]], point_screen(&mut c, pts[0])),
@@ -791,7 +791,7 @@ fn claim_35_e_one_object_has_the_mark_until_the_tick() {
         .into_iter()
         .find(|&v| v != unit)
         .expect("the base unit");
-    let other = place(session_mut(&mut c), mcv, Kind::Vehicle, "GUNR", (-2, 0));
+    let other = place(session_mut(&mut c), mcv, Kind::Vehicle, "GUNNER", (-2, 0));
     tick_in_place(&mut c, unit, p);
     let _ = c.frame();
     assert_eq!(hovered(&mut c), Some(unit), "set-up: the vehicle's mark");
@@ -1080,7 +1080,7 @@ fn claim_26_the_owner_hovers_and_targets_its_own_building_at_fade_15() {
     });
     let s = session_mut(&mut c);
     let me = s.play.me();
-    let own_b = place(s, mcv, Kind::Building, "POWR", (3, -3));
+    let own_b = place(s, mcv, Kind::Building, "POWERPLANT", (3, -3));
     let other = s
         .play
         .world()
@@ -1092,7 +1092,7 @@ fn claim_26_the_owner_hovers_and_targets_its_own_building_at_fade_15() {
     let theirs = testkit::spawn(
         &mut s.play.game.world,
         Kind::Building,
-        "POWR",
+        "POWERPLANT",
         other.0,
         CellXY::new(b.x - 3, b.y + 3),
         0,

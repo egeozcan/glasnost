@@ -24,7 +24,7 @@ fn d(s: &str) -> Decimal {
 
 /// The fixture's rules with BIOR (a 2 × 2 infantry absorber for `cap`,
 /// size limit 1, power 50, extra power 20), BIOD (BIOR with a drain of
-/// 500), the engineer ENGI, and the controller CLONE (weapon RAY with the
+/// 500), the engineer ENGINEER, and the controller CLONE (weapon RAY with the
 /// takeover warhead MIND), all beyond the sidebar's tech level.
 fn rules(cap: i32) -> Arc<SimRules> {
     let mut r = fixture::ruleset();
@@ -44,8 +44,8 @@ fn rules(cap: i32) -> Arc<SimRules> {
     let mut e = r.sim.infantry["WALKER"].clone();
     e.engineer = Some(true);
     e.tech_level = Some(99);
-    r.sim.infantry.insert("ENGI".into(), e);
-    reg(&mut r, "infantry", "ENGI");
+    r.sim.infantry.insert("ENGINEER".into(), e);
+    reg(&mut r, "infantry", "ENGINEER");
     r.sim.warheads.insert(
         "MIND".into(),
         WarheadType {
@@ -215,7 +215,7 @@ fn a_blackout_does_not_send_the_kept_infantry_in() {
 #[test]
 fn engineers_are_kept() {
     let g = game(10);
-    let (w, b, u) = scene(&g, "BIOD", "ENGI", 3);
+    let (w, b, u) = scene(&g, "BIOD", "ENGINEER", 3);
     let mut br = brain(&w);
     let orders = br.think(&w);
     assert!(

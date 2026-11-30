@@ -466,7 +466,7 @@ mod filter_tests {
             .map(|o| o.pos.cell())
             .expect("house 0 on the map");
         let at = |dx: i32, dy: i32| glasnost_map::CellXY::new(home.x + dx, home.y + dy);
-        let p = glasnost_sim::testkit::spawn(w, Kind::Building, "PROC", third.0, at(6, 6), 0);
+        let p = glasnost_sim::testkit::spawn(w, Kind::Building, "REFINERY", third.0, at(6, 6), 0);
         // House 0's drainer on its way to the refinery (the lower id), then
         // house 1's (a higher id), then a second one of house 0.
         let ours = glasnost_sim::testkit::spawn(w, Kind::Vehicle, "DISC", 0, at(0, 4), 0);

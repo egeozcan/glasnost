@@ -61,7 +61,7 @@ fn claim_18_no_stand_in_marker_is_drawn_for_a_ring() {
     let units: Vec<ObjectId> = (1..=2)
         .map(|dx| {
             let cell = CellXY::new(base.x + dx, base.y + 1);
-            testkit::spawn(w, Kind::Vehicle, "MINR", me.0, cell, 0)
+            testkit::spawn(w, Kind::Vehicle, "MINER", me.0, cell, 0)
         })
         .collect();
     w.mind.victims.insert(

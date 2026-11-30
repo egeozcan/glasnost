@@ -391,8 +391,8 @@ mod tests {
         )
         .expect("the synthetic skirmish loads");
         // nocite: test data of our own (free cells by house 0's start)
-        let a = testkit::spawn(&mut w, Kind::Vehicle, "GUNR", 0, fixture::at(0, 6), 0);
-        let t = testkit::spawn(&mut w, Kind::Vehicle, "GUNR", 1, fixture::at(0, 9), 0);
+        let a = testkit::spawn(&mut w, Kind::Vehicle, "GUNNER", 0, fixture::at(0, 6), 0);
+        let t = testkit::spawn(&mut w, Kind::Vehicle, "GUNNER", 1, fixture::at(0, 9), 0);
         (w, a, t)
     }
 

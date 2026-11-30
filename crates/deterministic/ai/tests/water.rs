@@ -58,7 +58,7 @@ fn power_orders(rows: i32) -> usize {
     let (w, map) = walk_ready(rows);
     let mut brain = Brain::with_plan(&w, &map, HouseId(0), fixture::plan());
     let orders = brain.think(&w);
-    let powr = w.rules().index_of(Kind::Building, "POWR");
+    let powr = w.rules().index_of(Kind::Building, "POWERPLANT");
     let plants = orders
         .iter()
         .filter(|o| matches!(o, Order::Build { what } if what.kind == Kind::Building && Some(what.index) == powr))
@@ -72,7 +72,10 @@ fn power_orders(rows: i32) -> usize {
 #[test]
 fn a_walk_plant_done_between_thinks_lands_toward_the_water() {
     let (mut w, map) = walk_ready(6);
-    let powr = w.rules().index_of(Kind::Building, "POWR").expect("POWR");
+    let powr = w
+        .rules()
+        .index_of(Kind::Building, "POWERPLANT")
+        .expect("POWERPLANT");
     let mut brain = Brain::with_plan(&w, &map, HouseId(0), fixture::plan());
     let north = |w: &World| {
         w.objects
@@ -142,7 +145,7 @@ fn walk_ready(rows: i32) -> (World, Map) {
         .expect("NAVY");
     while g.world.tick < 8000
         && !(tech::buildable(&g.world, HouseId(0), navy)
-            && ["POWR", "PROC", "PILL", "FACT"]
+            && ["POWERPLANT", "REFINERY", "PARADEGROUND", "FOUNDRY"]
                 .iter()
                 .all(|n| named(&g.world, 0, n) > 0)
             && harvesters(&g.world) >= 2)

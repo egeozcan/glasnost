@@ -17,25 +17,25 @@
 //!   a cell short of the foundation; not firing while moving keeps the
 //!   shot for the hover over that point, a corner of the foundation's
 //!   cells. Alpha starts with [`DISCS`] of them, north of its start.
-//! - **Beta**'s power plant POWR, refinery PROC and construction yard
-//!   YARD are drainable; PROC is a resource destination, so a link to it
-//!   takes credits, and one to POWR blacks out Beta's power.
+//! - **Beta**'s power plant POWERPLANT, refinery REFINERY and construction yard
+//!   YARD are drainable; REFINERY is a resource destination, so a link to it
+//!   takes credits, and one to POWERPLANT blacks out Beta's power.
 //! - The game-wide drain settings: a payout every [`PERIOD`] ticks of
-//!   [`AMOUNT`] credits, and the drain animation SUCKANIM.
-//! - **Alpha** only (S-0611, M7b step 3.4): GENEB, a building that gives
+//!   [`AMOUNT`] credits, and the drain animation SUCTION.
+//! - **Alpha** only (S-0611, M7b step 3.4): GENELAB, a building that gives
 //!   the genetic mutator GENE (charge [`GENE_CHARGE`] minutes, an invented
 //!   short time so that the AI fires it several times in the run; cell
 //!   mode), cheap and with no prerequisite, built by the AI's superweapon
 //!   step once its base allows. The cell warhead MUTATE has the mutating
-//!   death kind; the conversion animation MUTANIM makes a MADMAN (the
+//!   death kind; the conversion animation MUTATION makes a MADMAN (the
 //!   animation-to-infantry list's only entry); the launch animation
-//!   IONANIM.
-//! - **Alpha** only (S-0612, M7b step 3.5): DOMB, a building that gives
-//!   the psychic dominator DOM (charge [`DOM_CHARGE`] minutes, an invented
+//!   IONFLASH.
+//! - **Alpha** only (S-0612, M7b step 3.5): DOMINATORHUB, a building that gives
+//!   the psychic dominator DOMINION (charge [`DOM_CHARGE`] minutes, an invented
 //!   short time so that the AI fires it several times in the run), cheap
-//!   (cheaper than GENEB, so built first) and with no prerequisite, built
-//!   by the AI's superweapon step. The lead-in DOMLEAD (8 frames) and the sweep DOMSWEEP (12
-//!   frames), the area damage warhead PSIWH with an invented amount
+//!   (cheaper than GENELAB, so built first) and with no prerequisite, built
+//!   by the AI's superweapon step. The lead-in DOMINIONLEAD (8 frames) and the sweep DOMINIONSWEEP (12
+//!   frames), the area damage warhead PSIONIC with an invented amount
 //!   [`DOM_DAMAGE`]; the capture range and the fire-at percentage are the
 //!   absent-key defaults.
 //! - **Beta** starts with crowds of CROWD, an unarmed walker nobody can
@@ -177,10 +177,10 @@ pub fn ruleset() -> Ruleset {
     };
     register(&mut r, "vehicles", "DISC");
     r.sim.vehicles.insert("DISC".into(), disc);
-    if let Some(b) = r.sim.buildings.get_mut("POWR") {
+    if let Some(b) = r.sim.buildings.get_mut("POWERPLANT") {
         b.combat.drainable = Some(true);
     }
-    if let Some(b) = r.sim.buildings.get_mut("PROC") {
+    if let Some(b) = r.sim.buildings.get_mut("REFINERY") {
         b.combat.drainable = Some(true);
         b.econ.resource_destination = Some(true);
     }
@@ -190,9 +190,9 @@ pub fn ruleset() -> Ruleset {
     if let Some(b) = r.sim.buildings.get_mut("YARD") {
         b.combat.drainable = Some(true);
     }
-    register(&mut r, "animations", "SUCKANIM");
+    register(&mut r, "animations", "SUCTION");
     r.sim.animations.insert(
-        "SUCKANIM".into(),
+        "SUCTION".into(),
         AnimationType {
             frame_count: Some(8),
             random_rate: Some([300, 150]),
@@ -222,8 +222,8 @@ pub fn ruleset() -> Ruleset {
     let mut gene = fixture::building(2, 2, 300, 0);
     gene.econ.super_weapon = Some("GENE".into());
     gene.econ.required_houses = Some(vec!["Alphaland".into()]);
-    register(&mut r, "buildings", "GENEB");
-    r.sim.buildings.insert("GENEB".into(), gene);
+    register(&mut r, "buildings", "GENELAB");
+    r.sim.buildings.insert("GENELAB".into(), gene);
     r.sim.warheads.insert(
         "MUTATE".into(),
         WarheadType {
@@ -232,7 +232,7 @@ pub fn ruleset() -> Ruleset {
             ..Default::default()
         },
     );
-    for (name, frames, make) in [("MUTANIM", 8, Some(0)), ("IONANIM", 6, None)] {
+    for (name, frames, make) in [("MUTATION", 8, Some(0)), ("IONFLASH", 6, None)] {
         register(&mut r, "animations", name);
         r.sim.animations.insert(
             name.into(),
@@ -245,7 +245,7 @@ pub fn ruleset() -> Ruleset {
     }
     // The psychic dominator (S-0612), Alpha's only.
     r.sim.superweapons.insert(
-        "DOM".into(),
+        "DOMINION".into(),
         SuperweaponType {
             kind: Some("PsychicDominator".into()),
             action: Some("PsychicDominator".into()),
@@ -254,21 +254,21 @@ pub fn ruleset() -> Ruleset {
             ..Default::default()
         },
     );
-    register(&mut r, "superweapons", "DOM");
+    register(&mut r, "superweapons", "DOMINION");
     let mut dom = fixture::building(2, 2, 100, 0);
-    dom.econ.super_weapon = Some("DOM".into());
+    dom.econ.super_weapon = Some("DOMINION".into());
     dom.econ.required_houses = Some(vec!["Alphaland".into()]);
-    register(&mut r, "buildings", "DOMB");
-    r.sim.buildings.insert("DOMB".into(), dom);
+    register(&mut r, "buildings", "DOMINATORHUB");
+    r.sim.buildings.insert("DOMINATORHUB".into(), dom);
     r.sim.warheads.insert(
-        "PSIWH".into(),
+        "PSIONIC".into(),
         WarheadType {
             cell_spread: Some(d("2")),
             verses: Some(vec![d("1"); 11]),
             ..Default::default()
         },
     );
-    for (name, frames) in [("DOMLEAD", 8), ("DOMSWEEP", 12)] {
+    for (name, frames) in [("DOMINIONLEAD", 8), ("DOMINIONSWEEP", 12)] {
         register(&mut r, "animations", name);
         r.sim.animations.insert(
             name.into(),
@@ -279,19 +279,19 @@ pub fn ruleset() -> Ruleset {
         );
     }
     let s = &mut r.sim.general.superweapons;
-    s.dominator_first_anim = Some("DOMLEAD".into());
-    s.dominator_second_anim = Some("DOMSWEEP".into());
-    s.dominator_warhead = Some("PSIWH".into());
+    s.dominator_first_anim = Some("DOMINIONLEAD".into());
+    s.dominator_second_anim = Some("DOMINIONSWEEP".into());
+    s.dominator_warhead = Some("PSIONIC".into());
     s.dominator_damage = Some(DOM_DAMAGE);
     s.mutate_explosion = Some(false);
     s.mutate_warhead = Some("MUTATE".into());
-    s.infantry_mutate = Some("MUTANIM".into());
+    s.infantry_mutate = Some("MUTATION".into());
     s.anim_to_infantry = Some(vec!["MADMAN".into()]);
-    s.ion_blast = Some("IONANIM".into());
+    s.ion_blast = Some("IONFLASH".into());
     let g = &mut r.sim.general;
     g.drain_money_frame_delay = Some(PERIOD);
     g.drain_money_amount = Some(AMOUNT);
-    g.drain_animation_type = Some("SUCKANIM".into());
+    g.drain_animation_type = Some("SUCTION".into());
     r
 }
 

@@ -257,7 +257,7 @@ mod tests {
         run(&mut w, 200);
         let m = model(&w, h);
         assert!(m.credits > 0);
-        let powr = named(&m, Tab::Buildings, "POWR");
+        let powr = named(&m, Tab::Buildings, "POWERPLANT");
         assert!(!powr.darkened);
         assert_eq!(powr.stage, None);
         let Action::Order(o) = click(&w, h, powr.t, Click::Left, false) else {
@@ -266,23 +266,23 @@ mod tests {
         assert!(orders::issue(&mut w, h, o));
         run(&mut w, 30);
         let m = model(&w, h);
-        let powr = named(&m, Tab::Buildings, "POWR");
+        let powr = named(&m, Tab::Buildings, "POWERPLANT");
         let (stage, last) = powr.progress().expect("in progress");
         assert!((1..=last).contains(&stage));
         // Another building of the line is darkened while it has an item.
-        assert!(named(&m, Tab::Buildings, "PROC").darkened);
+        assert!(named(&m, Tab::Buildings, "REFINERY").darkened);
         assert_eq!(
             click(
                 &w,
                 h,
-                named(&m, Tab::Buildings, "PROC").t,
+                named(&m, Tab::Buildings, "REFINERY").t,
                 Click::Left,
                 false
             ),
             Action::Refused
         );
         let mut ticks = 0;
-        while !named(&model(&w, h), Tab::Buildings, "POWR").ready {
+        while !named(&model(&w, h), Tab::Buildings, "POWERPLANT").ready {
             run(&mut w, 1);
             ticks += 1;
             assert!(ticks < 5000, "the item finishes");
@@ -336,7 +336,7 @@ mod tests {
             .expect("the base unit");
         assert!(orders::issue(&mut w, h, Order::Deploy { actor: mcv }));
         run(&mut w, 200);
-        let t = named(&model(&w, h), Tab::Buildings, "POWR").t;
+        let t = named(&model(&w, h), Tab::Buildings, "POWERPLANT").t;
         let Action::Order(o) = click(&w, h, t, Click::Left, false) else {
             panic!("a build order");
         };
@@ -348,6 +348,6 @@ mod tests {
         assert!(matches!(o, Order::Hold { .. }));
         assert!(orders::issue(&mut w, h, o));
         run(&mut w, 2);
-        assert!(named(&model(&w, h), Tab::Buildings, "POWR").on_hold);
+        assert!(named(&model(&w, h), Tab::Buildings, "POWERPLANT").on_hold);
     }
 }

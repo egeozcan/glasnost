@@ -27,7 +27,7 @@ fn rules() -> Arc<SimRules> {
 fn rules_with(coil_offered: bool) -> Arc<SimRules> {
     let mut r = fixture::ruleset();
     for (reg, n) in [
-        ("buildings", "PRSM"),
+        ("buildings", "REFRACTOR"),
         ("buildings", "COIL"),
         ("infantry", "ZAPPER"),
     ] {
@@ -36,7 +36,7 @@ fn rules_with(coil_offered: bool) -> Arc<SimRules> {
     let mut prism = fixture::building(2, 2, 500, -20);
     prism.primary = Some("Gun".into());
     prism.secondary = Some("Gun".into());
-    r.sim.buildings.insert("PRSM".into(), prism);
+    r.sim.buildings.insert("REFRACTOR".into(), prism);
     let mut coil = fixture::building(2, 2, 500, -20);
     if !coil_offered {
         coil.tech_level = Some(99);
@@ -44,7 +44,7 @@ fn rules_with(coil_offered: bool) -> Arc<SimRules> {
     coil.overpowerable = Some(true);
     r.sim.buildings.insert("COIL".into(), coil);
     r.sim.warheads.insert(
-        "ELEC".into(),
+        "ELECTRIC".into(),
         WarheadType {
             verses: Some(vec![d("1"); 11]),
             electric_assault: Some(true),
@@ -59,7 +59,7 @@ fn rules_with(coil_offered: bool) -> Arc<SimRules> {
             range: Some(d("2")),
             speed: Some(100),
             projectile: Some("Bullet".into()),
-            warhead: Some("ELEC".into()),
+            warhead: Some("ELECTRIC".into()),
             ..Default::default()
         },
     );
@@ -69,7 +69,7 @@ fn rules_with(coil_offered: bool) -> Arc<SimRules> {
     r.sim.infantry.insert("ZAPPER".into(), z);
     // A vehicle with the charge weapon (#14): its charge shots register
     // nothing (S-0518 claim 11).
-    let mut car = r.sim.vehicles["GUNR"].clone();
+    let mut car = r.sim.vehicles["GUNNER"].clone();
     car.secondary = Some("Zap".into());
     car.tech_level = Some(99);
     r.sim.vehicles.insert("ZAPCAR".into(), car);
@@ -78,7 +78,7 @@ fn rules_with(coil_offered: bool) -> Arc<SimRules> {
         .or_default()
         .push("ZAPCAR".into());
     if !coil_offered {
-        r.sim.general.prism_type = Some("PRSM".into());
+        r.sim.general.prism_type = Some("REFRACTOR".into());
     }
     Arc::new(SimRules::new(&r, "synthetic-skirmish"))
 }
@@ -146,13 +146,13 @@ fn orders_a_prism_building() {
     }
     let mut brain = Brain::new(&w, &fixture::map(), HouseId(0));
     let orders = brain.think(&w);
-    let n = builds(&orders, "PRSM", &w);
+    let n = builds(&orders, "REFRACTOR", &w);
     assert_eq!(n, 1, "{orders:?}");
     assert_eq!(brain.special_uses().prisms as usize, n);
     // With nothing to pay with it orders none.
     w.houses[0].credits = 0;
     let mut brain = Brain::new(&w, &fixture::map(), HouseId(0));
-    assert_eq!(builds(&brain.think(&w), "PRSM", &w), 0);
+    assert_eq!(builds(&brain.think(&w), "REFRACTOR", &w), 0);
 }
 
 // design: own AI (#19): a build order the full pending list drops (S-0213 claim 2, quirks.pending_order_limit) is not counted: the prism counter counts the prism buildings the brain gives.
@@ -176,7 +176,7 @@ fn a_prism_order_dropped_by_the_pending_limit_is_not_counted() {
     }
     let mut brain = Brain::new(&w, &fixture::map(), HouseId(0));
     let orders = brain.think(&w);
-    assert_eq!(builds(&orders, "PRSM", &w), 1, "{orders:?}");
+    assert_eq!(builds(&orders, "REFRACTOR", &w), 1, "{orders:?}");
     assert_eq!(brain.special_uses().prisms, 0, "the full list drops it");
 }
 
@@ -254,7 +254,10 @@ fn no_prism_order_while_the_building_line_is_busy() {
     w.houses[0].credits = 100_000;
     let power = glasnost_sim::econ::TypeRef {
         kind: Kind::Building,
-        index: w.rules().index_of(Kind::Building, "POWR").expect("POWR"),
+        index: w
+            .rules()
+            .index_of(Kind::Building, "POWERPLANT")
+            .expect("POWERPLANT"),
     };
     glasnost_sim::orders::issue(&mut w, HouseId(0), Order::Build { what: power });
     testkit::run(&mut w, 1);
@@ -267,7 +270,7 @@ fn no_prism_order_while_the_building_line_is_busy() {
         "the line is busy"
     );
     let mut brain = Brain::new(&w, &fixture::map(), HouseId(0));
-    assert_eq!(builds(&brain.think(&w), "PRSM", &w), 0);
+    assert_eq!(builds(&brain.think(&w), "REFRACTOR", &w), 0);
     assert_eq!(brain.special_uses().prisms, 0);
 }
 

@@ -1040,8 +1040,8 @@ mod tests {
         // nocite: test data of our own (two cells by the enemy start, unexplored)
         let (a, b) = (fixture::at(20, 6), fixture::at(20, -6));
         assert!(!shroud::seen(&w, house, a) && !shroud::seen(&w, house, b));
-        let ea = testkit::spawn(&mut w, Kind::Vehicle, "GUNR", 1, a, 0);
-        let eb = testkit::spawn(&mut w, Kind::Vehicle, "GUNR", 1, b, 0);
+        let ea = testkit::spawn(&mut w, Kind::Vehicle, "GUNNER", 1, a, 0);
+        let eb = testkit::spawn(&mut w, Kind::Vehicle, "GUNNER", 1, b, 0);
         let one = worth(&w, ea);
         assert!(one > 0);
         let mut army = Army::default();
@@ -1069,17 +1069,17 @@ mod tests {
             kind: Kind::Vehicle,
             index: w.rules().index_of(Kind::Vehicle, name).expect(name),
         };
-        let (boat, gunr) = (vehicle(&w, "BOAT"), vehicle(&w, "GUNR"));
+        let (boat, gunr) = (vehicle(&w, "BOAT"), vehicle(&w, "GUNNER"));
         // spec: S-0406 claim 3 d (a naval building); S-0212 claim 4 (a ship's zone is water)
         assert!(naval(&w, navy) && naval(&w, boat));
-        assert!(!naval(&w, gunr) && !naval(&w, building(&w, "POWR")));
+        assert!(!naval(&w, gunr) && !naval(&w, building(&w, "POWERPLANT")));
         // A tank of house 0 by its start: the skirmish's enemy start is reached by land.
         // nocite: test data of our own (a usable free cell a few cells from the start)
         let c = (2..8)
             .flat_map(|d| [fixture::at(d, 3), fixture::at(-d, 3), fixture::at(d, -3)])
             .find(|&c| w.cells.usable(c) && w.objects.values().all(|o| o.pos.cell() != c))
             .expect("a free cell by the start");
-        testkit::spawn(&mut w, Kind::Vehicle, "GUNR", 0, c, 0);
+        testkit::spawn(&mut w, Kind::Vehicle, "GUNNER", 0, c, 0);
         let s = Siege::start(&w, &fixture::map(), HouseId(0), AiDifficulty::Hard);
         s.eyes().begin_think();
         assert!(s.by_land(&w));
@@ -1106,7 +1106,7 @@ mod tests {
     #[test]
     fn a_level_without_superweapons_orders_no_superweapon_building() {
         let w = world();
-        let (silo, powr) = (building(&w, "SILO"), building(&w, "POWR"));
+        let (silo, powr) = (building(&w, "SILO"), building(&w, "POWERPLANT"));
         // spec: S-0512 Terms (a building's superweapon fields)
         assert!(gives_superweapon(&w, silo) && !gives_superweapon(&w, powr));
         let s = Siege::start(&w, &fixture::map(), HouseId(0), AiDifficulty::Hard);
@@ -1190,7 +1190,11 @@ mod tests {
         // A barracks, a refinery and a war factory, no harvester: the plan's
         // harvesters do not stand, so hard's soldiers beside them are asked.
         // nocite: test data of our own (free cells around the yard)
-        for (name, dx, dy) in [("PILL", -6, -6), ("PROC", 4, -7), ("FACT", -7, 4)] {
+        for (name, dx, dy) in [
+            ("PARADEGROUND", -6, -6),
+            ("REFINERY", 4, -7),
+            ("FOUNDRY", -7, 4),
+        ] {
             testkit::spawn(
                 &mut w,
                 Kind::Building,
@@ -1256,7 +1260,7 @@ mod tests {
         for id in testkit::house_objects(&w, 0) {
             glasnost_sim::objects::remove(&mut w, id);
         }
-        let unit = testkit::spawn(&mut w, Kind::Vehicle, "GUNR", 0, far, 0);
+        let unit = testkit::spawn(&mut w, Kind::Vehicle, "GUNNER", 0, far, 0);
         // nocite: test data of our own (two think periods)
         for _ in 0..2 * scripted::THINK_PERIOD {
             step(&mut w, &mut s, level);

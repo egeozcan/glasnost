@@ -25,11 +25,11 @@ fn u(s: &str) -> Vec<u16> {
     s.encode_utf16().collect()
 }
 
-/// The fixture's rules with TRUK a multi-turret gunner type of four
+/// The fixture's rules with TRUCK a multi-turret gunner type of four
 /// turrets (S-0105 claim 43), so that its index follows its weapon number.
 fn rules() -> Arc<SimRules> {
     let mut r = fixture::ruleset();
-    let t = r.sim.vehicles.get_mut("TRUK").expect("fixture type");
+    let t = r.sim.vehicles.get_mut("TRUCK").expect("fixture type");
     t.turret = Some(true);
     t.turret_count = Some(4);
     t.weapon_count = Some(4);
@@ -41,13 +41,13 @@ fn rules() -> Arc<SimRules> {
 /// type's section has the lines `extra` gives it and, unless `extra` gives
 /// it `-`, the label `N:<name>`.
 fn import(extra: &[(&str, &str)]) -> glasnost_convert::Import {
-    let vehicles = ["MCV", "MINR", "GUNR", "LNCH", "TRUK"];
+    let vehicles = ["MASON", "MINER", "GUNNER", "LOBBER", "TRUCK"];
     let mut text = String::from("[VehicleTypes]\n");
     for (i, n) in vehicles.iter().enumerate() {
         text += &format!("{i}={n}\n");
     }
-    text += "[InfantryTypes]\n0=WALKER\n[BuildingTypes]\n0=POWR\n";
-    for n in vehicles.iter().chain(&["WALKER", "POWR"]) {
+    text += "[InfantryTypes]\n0=WALKER\n[BuildingTypes]\n0=POWERPLANT\n";
+    for n in vehicles.iter().chain(&["WALKER", "POWERPLANT"]) {
         text += &format!("[{n}]\n");
         let lines: Vec<&str> = extra
             .iter()
@@ -78,16 +78,23 @@ fn import(extra: &[(&str, &str)]) -> glasnost_convert::Import {
 /// A string table with a text for each type label, the shroud label and
 /// the three turret-tip labels.
 fn table() -> StringTable {
-    let mut entries: Vec<(Vec<u8>, Vec<u16>)> =
-        ["MCV", "MINR", "GUNR", "LNCH", "TRUK", "WALKER", "POWR"]
-            .iter()
-            .map(|n| {
-                (
-                    format!("N:{n}").into_bytes(),
-                    u(&format!("the {}", n.to_lowercase())),
-                )
-            })
-            .collect();
+    let mut entries: Vec<(Vec<u8>, Vec<u16>)> = [
+        "MASON",
+        "MINER",
+        "GUNNER",
+        "LOBBER",
+        "TRUCK",
+        "WALKER",
+        "POWERPLANT",
+    ]
+    .iter()
+    .map(|n| {
+        (
+            format!("N:{n}").into_bytes(),
+            u(&format!("the {}", n.to_lowercase())),
+        )
+    })
+    .collect();
     for (l, t) in [
         ("TXT_SHADOW", "unknown ground"),
         ("Tip:Rocket", "label-a"),
@@ -157,9 +164,9 @@ fn cell_of(s: &Session, id: ObjectId) -> CellXY {
 #[test]
 fn claim_21_which_objects_get_a_tip() {
     let mut c = game(&[
-        ("GUNR", "Invisible=yes"),
-        ("POWR", "InvisibleInGame=yes"),
-        ("LNCH", "-"),
+        ("GUNNER", "Invisible=yes"),
+        ("POWERPLANT", "InvisibleInGame=yes"),
+        ("LOBBER", "-"),
     ]);
     let mcv = own(&c, Kind::Vehicle)[0];
     let s = session_mut(&mut c);
@@ -182,17 +189,17 @@ fn claim_21_which_objects_get_a_tip() {
     // An explored cell without an object: nothing.
     assert!(s.name_tip_text(at, None).is_empty());
     // Another house's vehicle, and the invisible flag.
-    let (minr, cm) = spawn(s, mcv, Kind::Vehicle, "MINR", them, 1);
+    let (minr, cm) = spawn(s, mcv, Kind::Vehicle, "MINER", them, 1);
     assert_eq!(s.name_tip_text(cm, Some(minr)), u("the minr"));
-    let (gunr, cg) = spawn(s, mcv, Kind::Vehicle, "GUNR", them, 2);
+    let (gunr, cg) = spawn(s, mcv, Kind::Vehicle, "GUNNER", them, 2);
     assert!(s.name_tip_text(cg, Some(gunr)).is_empty(), "invisible");
-    let (my_gunr, cmg) = spawn(s, mcv, Kind::Vehicle, "GUNR", me, 3);
+    let (my_gunr, cmg) = spawn(s, mcv, Kind::Vehicle, "GUNNER", me, 3);
     assert_eq!(
         s.name_tip_text(cmg, Some(my_gunr)),
         u("the gunr"),
         "own: the flag does not apply"
     );
-    let (powr, cp) = spawn(s, mcv, Kind::Building, "POWR", them, -4);
+    let (powr, cp) = spawn(s, mcv, Kind::Building, "POWERPLANT", them, -4);
     assert!(
         s.name_tip_text(cp, Some(powr)).is_empty(),
         "invisible in game"
@@ -205,14 +212,14 @@ fn claim_21_which_objects_get_a_tip() {
     s.play.game.world.obj_mut(mcv).unwrap().cloak.state = CloakState::Cloaked;
     assert_eq!(s.name_tip_text(at, Some(mcv)), u("the mcv"), "own cloaked");
     // A type with no label: empty text, so no tip.
-    let (lnch, cl) = spawn(s, mcv, Kind::Vehicle, "LNCH", me, 5);
+    let (lnch, cl) = spawn(s, mcv, Kind::Vehicle, "LOBBER", me, 5);
     assert!(s.name_tip_text(cl, Some(lnch)).is_empty(), "no label");
     // A missing entry: the placeholder (S-0015 claim 8). No table read: our stand-ins.
     s.strings = Some(StringTable::new(Vec::new()));
-    assert_eq!(s.name_tip_text(cm, Some(minr)), u("MISSING:'N:MINR'"));
+    assert_eq!(s.name_tip_text(cm, Some(minr)), u("MISSING:'N:MINER'"));
     assert_eq!(s.name_tip_text(dark, None), u("MISSING:'TXT_SHADOW'"));
     s.strings = None;
-    assert_eq!(s.name_tip_text(cm, Some(minr)), u("MINR"));
+    assert_eq!(s.name_tip_text(cm, Some(minr)), u("MINER"));
 }
 
 /// spec: S-0111 claim 22 (an infantry unit shows its disguise's name when disguised and its owner
@@ -230,7 +237,7 @@ fn claim_22_the_name_by_kind_and_disguise() {
         .play
         .world()
         .rules()
-        .index_of(Kind::Vehicle, "GUNR")
+        .index_of(Kind::Vehicle, "GUNNER")
         .unwrap();
     let walker = s
         .play
@@ -257,7 +264,7 @@ fn claim_22_the_name_by_kind_and_disguise() {
     );
     assert_eq!(s.name_tip_text(cm, Some(mine)), u("the walker"), "own");
     // A disguised enemy vehicle.
-    let (car, cc) = spawn(s, mcv, Kind::Vehicle, "MINR", them, 3);
+    let (car, cc) = spawn(s, mcv, Kind::Vehicle, "MINER", them, 3);
     s.play.game.world.obj_mut(car).unwrap().cloak.disguise =
         Some(disguise(DisguiseAs::Infantry(walker), None));
     assert!(glasnost_sim::cloak::appears_disguised(
@@ -273,7 +280,7 @@ fn claim_22_the_name_by_kind_and_disguise() {
         Some(disguise(DisguiseAs::Infantry(walker), Some(me)));
     assert_eq!(s.name_tip_text(cc, Some(car)), u("the walker"));
     // A building's disguise does not change its name.
-    let (powr, cp) = spawn(s, mcv, Kind::Building, "POWR", them, -4);
+    let (powr, cp) = spawn(s, mcv, Kind::Building, "POWERPLANT", them, -4);
     s.play.game.world.obj_mut(powr).unwrap().cloak.disguise =
         Some(disguise(DisguiseAs::Vehicle(gunr), Some(me)));
     assert_eq!(s.name_tip_text(cp, Some(powr)), u("the powr"));
@@ -290,7 +297,7 @@ fn claim_23_the_turret_tip_modifier() {
         } else {
             ("WALKER", "Cost=1")
         };
-        let mut c = game(&[("TRUK", "HasTurretTooltips=yes"), walker]);
+        let mut c = game(&[("TRUCK", "HasTurretTooltips=yes"), walker]);
         let mcv = own(&c, Kind::Vehicle)[0];
         let s = session_mut(&mut c);
         let me = s.play.me();
@@ -301,11 +308,11 @@ fn claim_23_the_turret_tip_modifier() {
         }
         let truk_idx = 4;
         s.loaded.import.turret_tables.insert(truk_idx, t);
-        let (truk, ct) = spawn(s, mcv, Kind::Vehicle, "TRUK", me, 1);
+        let (truk, ct) = spawn(s, mcv, Kind::Vehicle, "TRUCK", me, 1);
         let text = |s: &Session| String::from_utf16(&s.name_tip_text(ct, Some(truk))).unwrap();
         assert_eq!(text(s), "label-a the truk", "no passenger");
         let (p, _) = spawn(s, mcv, Kind::Infantry, "WALKER", me, 2);
-        let (q, _) = spawn(s, mcv, Kind::Vehicle, "MINR", me, 3);
+        let (q, _) = spawn(s, mcv, Kind::Vehicle, "MINER", me, 3);
         // A P that is not infantry: label A.
         s.play
             .game
@@ -341,7 +348,7 @@ fn claim_23_the_turret_tip_modifier() {
         }
         // An empty own name still leaves the space.
         s.strings = Some(StringTable::new(vec![
-            (b"N:TRUK".to_vec(), Vec::new()),
+            (b"N:TRUCK".to_vec(), Vec::new()),
             (b"Tip:Repair".to_vec(), u("label-c")),
         ]));
         glasnost_sim::combat::weapon::set_weapon_number(&mut s.play.game.world, truk, 2);
@@ -510,10 +517,10 @@ fn claim_20_a_held_button_blocks() {
 /// the selection and the press place.
 #[derive(Clone, Copy, Debug)]
 enum RoutePress {
-    /// An ordinary left click outside every point's click area, a GUNR
+    /// An ordinary left click outside every point's click area, a GUNNER
     /// with no route selected (runs 1 and 3).
     OrdinaryLeft,
-    /// The right button, the same GUNR selected (run 2).
+    /// The right button, the same GUNNER selected (run 2).
     Right,
     /// A building selected, a left press outside every click area: refused
     /// for kind at the press (run 4).
@@ -521,7 +528,7 @@ enum RoutePress {
     /// The route holder selected, a left press on its last point: refused
     /// by the point-click test (run 5).
     PointRefused,
-    /// The GUNR with no route selected, a left press on the holder's first
+    /// The GUNNER with no route selected, a left press on the holder's first
     /// point: it takes the point, a join (run 6).
     TakesPoint,
     /// Nothing selected, a left press on the holder's second point: it
@@ -530,17 +537,17 @@ enum RoutePress {
     /// The route holder selected, a left press on its own first point: it
     /// takes the point, a loop close.
     LoopClose,
-    /// The holder and a GUNR with no route selected, a left press outside
+    /// The holder and a GUNNER with no route selected, a left press outside
     /// every click area: an ordinary click, refused only at its release by
     /// the same-route-state test (S-0213 claim 16d).
     MixedAtRelease,
-    /// A GUNR with no route selected and the house at the holder limit, a
+    /// A GUNNER with no route selected and the house at the holder limit, a
     /// left press outside every click area: an ordinary click, refused
     /// only at its release by the holder limit (S-0213 claim 16).
     LimitAtRelease,
 }
 
-/// One run: a tip game with `routed`'s three GUNR (the first holding three
+/// One run: a tip game with `routed`'s three GUNNER (the first holding three
 /// points) and the route-mode key held; the press of `how`, a movement
 /// with the button held onto a place with a tip text (`p`, outside every
 /// click area; one pixel from the press for a press there), a rest of
@@ -573,7 +580,7 @@ fn route_mode_run(how: RoutePress) -> [bool; 3] {
             let w = &mut s.play.game.world;
             let t = w
                 .rules()
-                .index_of(Kind::Building, "POWR")
+                .index_of(Kind::Building, "POWERPLANT")
                 .expect("fixture type");
             let hut = glasnost_sim::objects::create(w, Kind::Building, t, Some(local));
             let cell = CellXY::new(4, 4);

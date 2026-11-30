@@ -1,5 +1,5 @@
 //! The scripted skirmish on the synthetic fixture (M5a): each house deploys
-//! its MCV, builds power, a refinery and factories by orders, harvests and
+//! its MASON, builds power, a refinery and factories by orders, harvests and
 //! produces units, and the game is played to the last side (S-0414). The
 //! replay of the recorded orders reproduces the game, also across a save
 //! and load.
@@ -99,15 +99,22 @@ fn plays_to_the_last_side() {
         )
         .expect("the replay runs");
     for h in 0..2 {
-        for name in ["YARD", "POWR", "PROC", "PILL", "FACT", "MINR"] {
+        for name in [
+            "YARD",
+            "POWERPLANT",
+            "REFINERY",
+            "PARADEGROUND",
+            "FOUNDRY",
+            "MINER",
+        ] {
             assert!(
                 most[h].get(name).copied().unwrap_or(0) >= 1,
                 "house {h} had a {name}: {:?}",
                 most[h]
             );
         }
-        let army =
-            most[h].get("GUNR").copied().unwrap_or(0) + most[h].get("WALKER").copied().unwrap_or(0);
+        let army = most[h].get("GUNNER").copied().unwrap_or(0)
+            + most[h].get("WALKER").copied().unwrap_or(0);
         assert!(army >= 3, "house {h} produced an army: {:?}", most[h]);
         assert!(credit_rises[h] > 0, "house {h} was paid for ore");
     }
@@ -137,14 +144,14 @@ fn save_and_load_mid_game() {
     assert_eq!(save::state_hash(&loaded), save::state_hash(&run.world));
 }
 
-// The opening: both MCVs deploy by order and a build order follows.
+// The opening: both MASONs deploy by order and a build order follows.
 #[test]
 fn opening_by_orders() {
     let run = run_for(300);
     for h in 0..2u8 {
         let c = counts(&run.world, h);
         assert_eq!(c.get("YARD"), Some(&1), "house {h}: {c:?}");
-        assert_eq!(c.get("MCV"), None, "house {h}: {c:?}");
+        assert_eq!(c.get("MASON"), None, "house {h}: {c:?}");
     }
     assert!(
         run.replay
@@ -156,7 +163,7 @@ fn opening_by_orders() {
 }
 
 // The tech climb: with the base standing, each house builds the chain
-// RADR then LAB that unlocks the V3-like launcher LNCH, builds launchers
+// SCANNER then LAB that unlocks the V3-like launcher LOBBER, builds launchers
 // and fires their rockets (S-0506) in play. It is played on the island map
 // (`fixture::map_islands`, as the naval game since M8 step B9) at the
 // plain seed, so that no land war ends the game before the climb: since
@@ -217,13 +224,13 @@ fn climbs_to_the_launcher_and_fires() {
     let mut launchers = 0;
     for h in 0..2 {
         let f = &first[h];
-        if let (Some(r), Some(t)) = (f.get("RADR"), f.get("LAB")) {
-            assert!(r < t, "house {h}: RADR before LAB: {f:?}");
+        if let (Some(r), Some(t)) = (f.get("SCANNER"), f.get("LAB")) {
+            assert!(r < t, "house {h}: SCANNER before LAB: {f:?}");
         }
-        if let (Some(t), Some(l)) = (f.get("LAB"), f.get("LNCH")) {
-            assert!(t < l, "house {h}: LAB before LNCH: {f:?}");
+        if let (Some(t), Some(l)) = (f.get("LAB"), f.get("LOBBER")) {
+            assert!(t < l, "house {h}: LAB before LOBBER: {f:?}");
         }
-        launchers += most[h].get("LNCH").copied().unwrap_or(0);
+        launchers += most[h].get("LOBBER").copied().unwrap_or(0);
     }
     assert!(launchers > 0, "a house built a launcher: {most:?}");
     assert!(rockets > 0, "a rocket flew");
@@ -255,7 +262,7 @@ fn climb_rules() -> std::sync::Arc<glasnost_sim::rules::SimRules> {
         .required_houses = nobody();
     let only_alpha = || Some(vec!["Alphaland".to_string()]);
     // spec: S-0407 claim 5 (b) (a required list refuses a type unless the house's country is in it)
-    for n in ["HPAD", "SILO"] {
+    for n in ["HELIPAD", "SILO"] {
         r.sim
             .buildings
             .get_mut(n)
@@ -263,7 +270,7 @@ fn climb_rules() -> std::sync::Arc<glasnost_sim::rules::SimRules> {
             .econ
             .required_houses = only_alpha();
     }
-    for n in ["HOVR", "LIFT", "LNCH"] {
+    for n in ["HOVERCRAFT", "LIFT", "LOBBER"] {
         r.sim
             .vehicles
             .get_mut(n)
@@ -469,7 +476,7 @@ fn flies_aircraft_from_pads() {
         .expect("the replay runs");
     let pads: usize = most
         .iter()
-        .map(|m| m.get("HPAD").copied().unwrap_or(0))
+        .map(|m| m.get("HELIPAD").copied().unwrap_or(0))
         .sum();
     assert!(pads > 0, "a house built a pad: {most:?}");
     assert!(!planes.is_empty(), "a house built planes: {most:?}");

@@ -184,7 +184,7 @@ fn counts_takeovers_and_controllers() {
             ..Default::default()
         },
     );
-    let mut c = r.sim.vehicles["GUNR"].clone();
+    let mut c = r.sim.vehicles["GUNNER"].clone();
     c.primary = Some("RAY".into());
     c.secondary = None;
     c.tech_level = Some(99);
@@ -230,7 +230,7 @@ fn counts_takeovers_and_controllers() {
 #[test]
 fn counts_gattling_types_and_top_stage_ticks() {
     let mut r = fixture::ruleset();
-    let mut c = r.sim.vehicles["GUNR"].clone();
+    let mut c = r.sim.vehicles["GUNNER"].clone();
     c.primary = None;
     c.tech_level = Some(99);
     c.turret_count = Some(1);
@@ -410,11 +410,11 @@ fn counts_recycling_buildings() {
     let mut b = fixture::building(2, 2, 400, 0);
     b.grinding = Some(true);
     b.tech_level = Some(99);
-    r.sim.buildings.insert("GRND".into(), b);
+    r.sim.buildings.insert("GRINDER".into(), b);
     r.registries
         .entry("buildings".into())
         .or_default()
-        .push("GRND".into());
+        .push("GRINDER".into());
     let rules = std::sync::Arc::new(glasnost_sim::rules::SimRules::new(&r, "synthetic-tally"));
     let mut g = Game::new(
         rules,
@@ -431,7 +431,7 @@ fn counts_recycling_buildings() {
     testkit::spawn(
         &mut g.world,
         Kind::Building,
-        "GRND",
+        "GRINDER",
         0,
         fixture::at(0, 6),
         0,
@@ -452,11 +452,11 @@ fn counts_bunkered_vehicles_and_releases() {
     b.bunker = Some(true);
     b.number_impassable_rows = Some(0);
     b.tech_level = Some(99);
-    r.sim.buildings.insert("BUNK".into(), b);
+    r.sim.buildings.insert("BUNKER".into(), b);
     r.registries
         .entry("buildings".into())
         .or_default()
-        .push("BUNK".into());
+        .push("BUNKER".into());
     let rules = std::sync::Arc::new(glasnost_sim::rules::SimRules::new(&r, "synthetic-tally"));
     let mut g = Game::new(
         rules,
@@ -471,12 +471,19 @@ fn counts_bunkered_vehicles_and_releases() {
     let bunk = testkit::spawn(
         &mut g.world,
         Kind::Building,
-        "BUNK",
+        "BUNKER",
         0,
         fixture::at(0, 6),
         0,
     );
-    let v = testkit::spawn(&mut g.world, Kind::Vehicle, "GUNR", 0, fixture::at(5, 7), 0);
+    let v = testkit::spawn(
+        &mut g.world,
+        Kind::Vehicle,
+        "GUNNER",
+        0,
+        fixture::at(5, 7),
+        0,
+    );
     for _ in 0..3 {
         g.step();
     }
@@ -529,8 +536,22 @@ fn counts_seized_and_dropped_units() {
     .expect("the M7a skirmish loads");
     g.step();
     let mut tally = Tally::default();
-    let l = testkit::spawn(&mut g.world, Kind::Vehicle, "MAGN", 0, fixture::at(0, 6), 0);
-    let v = testkit::spawn(&mut g.world, Kind::Vehicle, "GUNR", 1, fixture::at(5, 6), 0);
+    let l = testkit::spawn(
+        &mut g.world,
+        Kind::Vehicle,
+        "MAGNET",
+        0,
+        fixture::at(0, 6),
+        0,
+    );
+    let v = testkit::spawn(
+        &mut g.world,
+        Kind::Vehicle,
+        "GUNNER",
+        1,
+        fixture::at(5, 6),
+        0,
+    );
     g.world.houses[0].pending.clear();
     glasnost_sim::orders::issue(
         &mut g.world,
@@ -768,7 +789,7 @@ fn counts_mutator_launches_and_infantry_mutated() {
     let mut tally = Tally::default();
     let maker = |event| Effect::Maker {
         id: ObjectId(7),
-        name: "MUTANIM".into(),
+        name: "MUTATION".into(),
         pos: Pos::default(),
         owner: Some(HouseId(0)),
         frame: 0,

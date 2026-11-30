@@ -72,7 +72,7 @@ fn start_with(units: bool) -> Play {
         for dy in [-2, 2] {
             if units && (dx % 2 == 0 || dy < 0) {
                 let cell = glasnost_map::CellXY::new(pocket.x + dx, pocket.y + dy);
-                testkit::spawn(&mut game.world, Kind::Vehicle, "GUNR", local.0, cell, 0);
+                testkit::spawn(&mut game.world, Kind::Vehicle, "GUNNER", local.0, cell, 0);
             }
         }
     }

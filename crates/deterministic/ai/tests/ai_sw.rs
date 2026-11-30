@@ -19,7 +19,7 @@ use glasnost_sim::world::{HouseId, World};
 /// The skirmish ruleset with one superweapon type per kind word and the
 /// building that gives it (test data of our own): STRM, IRON, SHLD, SPYW,
 /// CHRN (first stage, linked) and CHWP (second stage), the giving buildings
-/// STRMB, IRONB, SHLDB, SPYB and CHRNB (both teleport stages), none of which a
+/// STRMB, IRONB, SHLDB, SUBSTATION and CHRNB (both teleport stages), none of which a
 /// house can build. Every charge time is 0.1 minutes and none depends on
 /// power.
 fn rules() -> std::sync::Arc<glasnost_sim::rules::SimRules> {
@@ -64,7 +64,7 @@ fn rules() -> std::sync::Arc<glasnost_sim::rules::SimRules> {
         ("STRMB", giver("STRM", None)),
         ("IRONB", giver("IRON", None)),
         ("SHLDB", giver("SHLD", None)),
-        ("SPYB", giver("SPYW", None)),
+        ("SUBSTATION", giver("SPYW", None)),
         ("CHRNB", giver("CHRN", Some("CHWP"))),
     ] {
         r.sim.buildings.insert(n.into(), b);
@@ -166,7 +166,7 @@ fn group(w: &mut World, c: CellXY) {
         testkit::spawn(
             w,
             Kind::Vehicle,
-            "GUNR",
+            "GUNNER",
             0,
             CellXY::new(c.x + dx, c.y + dy),
             0,
@@ -258,7 +258,7 @@ fn curtains_a_fighting_group_of_vehicles() {
     testkit::spawn(
         &mut with_enemy_vehicle,
         Kind::Vehicle,
-        "GUNR",
+        "GUNNER",
         1,
         spot(c, 1, 1),
         0,
@@ -278,7 +278,7 @@ fn curtains_a_fighting_pair_of_vehicles() {
     let c = spot(yard, 10, 8);
     let mut w = g.world.clone();
     for at in [c, spot(c, 1, 0)] {
-        testkit::spawn(&mut w, Kind::Vehicle, "GUNR", 0, at, 0);
+        testkit::spawn(&mut w, Kind::Vehicle, "GUNNER", 0, at, 0);
     }
     testkit::spawn(&mut w, Kind::Infantry, "WALKER", 1, spot(c, 6, 0), 0);
     glasnost_sim::tick::step(&mut w);
@@ -289,7 +289,7 @@ fn curtains_a_fighting_pair_of_vehicles() {
     );
 
     let mut one = g.world.clone();
-    testkit::spawn(&mut one, Kind::Vehicle, "GUNR", 0, c, 0);
+    testkit::spawn(&mut one, Kind::Vehicle, "GUNNER", 0, c, 0);
     testkit::spawn(&mut one, Kind::Infantry, "WALKER", 1, spot(c, 6, 0), 0);
     glasnost_sim::tick::step(&mut one);
     assert!(
@@ -306,7 +306,7 @@ fn curtains_a_building_under_attack() {
     let (g, yard) = ready("IRONB");
     let b = spot(yard, 12, 12);
     let mut w = g.world.clone();
-    let plant = testkit::spawn(&mut w, Kind::Building, "POWR", 0, b, 0);
+    let plant = testkit::spawn(&mut w, Kind::Building, "POWERPLANT", 0, b, 0);
     let e = testkit::spawn(&mut w, Kind::Infantry, "WALKER", 1, spot(b, 6, 0), 0);
     glasnost_sim::tick::step(&mut w);
     let mut quiet = w.clone();
@@ -339,8 +339,8 @@ fn shields_buildings_with_an_enemy_at_them() {
         "no enemy, no shield"
     );
     let b = spot(yard, 12, 12);
-    testkit::spawn(&mut w, Kind::Building, "POWR", 0, b, 0);
-    testkit::spawn(&mut w, Kind::Building, "PILL", 0, spot(b, 1, 1), 0);
+    testkit::spawn(&mut w, Kind::Building, "POWERPLANT", 0, b, 0);
+    testkit::spawn(&mut w, Kind::Building, "PARADEGROUND", 0, spot(b, 1, 1), 0);
     testkit::spawn(&mut w, Kind::Infantry, "WALKER", 1, spot(b, 6, 0), 0);
     glasnost_sim::tick::step(&mut w);
     let cells = fires(&think(&w), "SHLD", &w);
@@ -358,8 +358,8 @@ fn shields_buildings_with_a_gap_between_them() {
     let (g, yard) = ready("SHLDB");
     let mut w = g.world.clone();
     let b = spot(yard, 12, 12);
-    testkit::spawn(&mut w, Kind::Building, "POWR", 0, b, 0);
-    testkit::spawn(&mut w, Kind::Building, "PILL", 0, spot(b, 5, 0), 0);
+    testkit::spawn(&mut w, Kind::Building, "POWERPLANT", 0, b, 0);
+    testkit::spawn(&mut w, Kind::Building, "PARADEGROUND", 0, spot(b, 5, 0), 0);
     testkit::spawn(&mut w, Kind::Infantry, "WALKER", 1, spot(b, 8, 0), 0);
     glasnost_sim::tick::step(&mut w);
     let cells = fires(&think(&w), "SHLD", &w);
@@ -369,7 +369,7 @@ fn shields_buildings_with_a_gap_between_them() {
 // A ready spy plane goes at the enemy base.
 #[test]
 fn sends_the_spy_plane_at_the_enemy() {
-    let (g, _) = ready_until("SPYB", Some("SPYW"));
+    let (g, _) = ready_until("SUBSTATION", Some("SPYW"));
     let mut w = g.world.clone();
     glasnost_sim::tick::step(&mut w);
     let cells = fires(&think(&w), "SPYW", &w);
@@ -394,7 +394,7 @@ fn teleports_a_pair_of_vehicles() {
         testkit::spawn(
             &mut w,
             Kind::Vehicle,
-            "GUNR",
+            "GUNNER",
             0,
             CellXY::new(c.x + dx, c.y + dy),
             0,
@@ -575,11 +575,11 @@ fn a_hidden_tank_or_a_building_beside_a_group_does_not_stop_the_teleport() {
         let beside = CellXY::new(c.x - 1, c.y - 1);
         assert!(free(&w, beside), "{what}: a free cell beside the group");
         if what == "tank" {
-            let tank = testkit::spawn(&mut w, Kind::Vehicle, "GUNR", 1, beside, 0);
+            let tank = testkit::spawn(&mut w, Kind::Vehicle, "GUNNER", 1, beside, 0);
             glasnost_sim::tick::step(&mut w);
             cloak(&mut w, tank);
         } else {
-            testkit::spawn(&mut w, Kind::Building, "PILL", 1, beside, 0);
+            testkit::spawn(&mut w, Kind::Building, "PARADEGROUND", 1, beside, 0);
             glasnost_sim::tick::step(&mut w);
         }
         assert_eq!(
@@ -597,7 +597,7 @@ fn a_hidden_tank_does_not_move_the_landing() {
     let dest = fires(&think(&w), "CHWP", &w);
     assert_eq!(dest.len(), 1, "the second stage: {dest:?}");
     let mut w2 = w.clone();
-    let tank = testkit::spawn(&mut w2, Kind::Vehicle, "GUNR", 1, dest[0], 0);
+    let tank = testkit::spawn(&mut w2, Kind::Vehicle, "GUNNER", 1, dest[0], 0);
     cloak(&mut w2, tank);
     assert_eq!(
         fires(&think(&w2), "CHWP", &w2),
@@ -641,7 +641,7 @@ fn a_scout_at_home_does_not_pull_the_landing() {
 // design: own AI (#31): the spy plane goes at a cell the house does not see, as the psychic reveal does: an enemy scout seen by the house's base does not draw it.
 #[test]
 fn a_scout_at_home_does_not_draw_the_spy_plane() {
-    let (g, yard) = ready_until("SPYB", Some("SPYW"));
+    let (g, yard) = ready_until("SUBSTATION", Some("SPYW"));
     let mut w = g.world.clone();
     scout_near(&mut w, yard);
     let cells = fires(&think(&w), "SPYW", &w);
@@ -669,7 +669,7 @@ fn a_building_reaching_into_the_landing_moves_it() {
     let plant = testkit::spawn(
         &mut w2,
         Kind::Building,
-        "POWR",
+        "POWERPLANT",
         0,
         CellXY::new(c.x - 2, c.y - 2),
         0,
@@ -714,7 +714,7 @@ fn no_storm_beside_any_cell_of_an_own_building() {
         "the storm on the enemy"
     );
     let mut w = g.world.clone();
-    let plant = testkit::spawn(&mut w, Kind::Building, "POWR", 0, b, 0);
+    let plant = testkit::spawn(&mut w, Kind::Building, "POWERPLANT", 0, b, 0);
     testkit::spawn(&mut w, Kind::Infantry, "WALKER", 1, e, 0);
     glasnost_sim::tick::step(&mut w);
     let cells = foundation(&w, plant);
@@ -782,7 +782,7 @@ fn no_storm_beside_an_allys_unit() {
     let mut w = g.world.clone();
     testkit::spawn(&mut w, Kind::Infantry, "WALKER", 1, e, 0);
     let a = spot(e, 1, 1);
-    let ally = testkit::spawn(&mut w, Kind::Vehicle, "GUNR", 2, a, 0);
+    let ally = testkit::spawn(&mut w, Kind::Vehicle, "GUNNER", 2, a, 0);
     glasnost_sim::tick::step(&mut w);
     let at = w.obj(ally).unwrap().pos.cell();
     let shots = fires(&think(&w), "STRM", &w);

@@ -68,14 +68,14 @@ fn step_until(g: &mut Game, limit: i32, mut done: impl FnMut(&World) -> bool) ->
     done(&g.world)
 }
 
-// The build-up: each AI house deploys its MCV and builds power, a refinery
+// The build-up: each AI house deploys its MASON and builds power, a refinery
 // and a barracks by orders.
 #[test]
 fn deploys_and_builds_up() {
     let mut g = start(5);
     let built = step_until(&mut g, 3000, |w| {
         (0..2).all(|h| {
-            ["YARD", "POWR", "PROC", "PILL"]
+            ["YARD", "POWERPLANT", "REFINERY", "PARADEGROUND"]
                 .iter()
                 .all(|n| !of(w, h, n).is_empty())
         })
@@ -83,8 +83,8 @@ fn deploys_and_builds_up() {
     assert!(built, "both houses built up by tick {}", g.world.tick);
     for h in 0..2 {
         assert!(
-            of(&g.world, h, "MCV").is_empty(),
-            "house {h} deployed its MCV"
+            of(&g.world, h, "MASON").is_empty(),
+            "house {h} deployed its MASON"
         );
     }
 }
@@ -93,13 +93,13 @@ fn deploys_and_builds_up() {
 #[test]
 fn rebuilds_a_lost_power_plant() {
     let mut g = start(5);
-    assert!(step_until(&mut g, 1500, |w| !of(w, 0, "POWR").is_empty()));
-    for id in of(&g.world, 0, "POWR") {
+    assert!(step_until(&mut g, 1500, |w| !of(w, 0, "POWERPLANT").is_empty()));
+    for id in of(&g.world, 0, "POWERPLANT") {
         objects::remove(&mut g.world, id);
     }
     let lost = g.world.tick;
     assert!(
-        step_until(&mut g, lost + 1500, |w| !of(w, 0, "POWR").is_empty()),
+        step_until(&mut g, lost + 1500, |w| !of(w, 0, "POWERPLANT").is_empty()),
         "the power plant lost at tick {lost} was rebuilt"
     );
 }
@@ -108,7 +108,7 @@ fn rebuilds_a_lost_power_plant() {
 fn armed() -> Game {
     let mut g = start(5);
     assert!(step_until(&mut g, 9000, |w| (0..2)
-        .all(|h| !of(w, h, "GUNR").is_empty())));
+        .all(|h| !of(w, h, "GUNNER").is_empty())));
     g
 }
 
@@ -120,12 +120,17 @@ fn defends_the_base() {
     let yard = of(&g.world, 0, "YARD")[0];
     let at = g.world.obj(yard).unwrap().pos.cell();
     // On the far side of the yard from the army, out of its reach.
-    let gun = g.world.obj(of(&g.world, 0, "GUNR")[0]).unwrap().pos.cell();
+    let gun = g
+        .world
+        .obj(of(&g.world, 0, "GUNNER")[0])
+        .unwrap()
+        .pos
+        .cell();
     let far = glasnost_map::CellXY::new(
         at.x + 1 + 5 * (at.x - gun.x).signum(),
         at.y + 1 + 5 * (at.y - gun.y).signum(),
     );
-    let intruder = testkit::spawn(&mut g.world, Kind::Vehicle, "GUNR", 1, far, 0);
+    let intruder = testkit::spawn(&mut g.world, Kind::Vehicle, "GUNNER", 1, far, 0);
     // The intruder is seen once the next tick's sight update ran.
     g.step();
     assert!(shroud::seen(
@@ -135,7 +140,7 @@ fn defends_the_base() {
     ));
     // The house's own reactions aside, the brain sends its army: with
     // every army unit's own target dropped, it orders them at the intruder.
-    let army = of(&g.world, 0, "GUNR");
+    let army = of(&g.world, 0, "GUNNER");
     let mut w = g.world.clone();
     for &id in &army {
         w.obj_mut(id).unwrap().target = None;
@@ -182,7 +187,7 @@ fn a_guard_holding_an_out_of_range_target_is_sent() {
     while g.world.tick % 15 != 0 || g.world.tick < 30 {
         g.step();
     }
-    let yard = of(&g.world, 0, "MCV")
+    let yard = of(&g.world, 0, "MASON")
         .first()
         .copied()
         .or_else(|| of(&g.world, 0, "YARD").first().copied())
@@ -196,8 +201,8 @@ fn a_guard_holding_an_out_of_range_target_is_sent() {
         .find(|&c| free(&g.world, c) && free(&g.world, glasnost_map::CellXY::new(c.x + 6, c.y)))
         .expect("two free cells six apart");
     let theirs_at = glasnost_map::CellXY::new(mine_at.x + 6, mine_at.y);
-    let mine = testkit::spawn(&mut g.world, Kind::Vehicle, "GUNR", 0, mine_at, 0);
-    let theirs = testkit::spawn(&mut g.world, Kind::Vehicle, "GUNR", 1, theirs_at, 0);
+    let mine = testkit::spawn(&mut g.world, Kind::Vehicle, "GUNNER", 0, mine_at, 0);
+    let theirs = testkit::spawn(&mut g.world, Kind::Vehicle, "GUNNER", 1, theirs_at, 0);
     // The enemy is seen once the sight update of a tick ran; start over on
     // the next think tick.
     for _ in 0..15 {
@@ -240,7 +245,7 @@ fn builds_every_building_in_a_cramped_base() {
     )
     .expect("the cramped skirmish loads");
     assert!(step_until(&mut g, 6000, |w| (0..2).all(|h| {
-        ["YARD", "POWR", "PROC", "PILL", "FACT"]
+        ["YARD", "POWERPLANT", "REFINERY", "PARADEGROUND", "FOUNDRY"]
             .iter()
             .all(|n| !of(w, h, n).is_empty())
     })));
@@ -263,10 +268,10 @@ fn builds_a_hovercraft_once_a_naval_yard_and_a_lab_stand() {
     )
     .expect("the naval skirmish loads");
     assert!(step_until(&mut g, 4000, |w| !of(w, 0, "YARD").is_empty()
-        && !of(w, 0, "FACT").is_empty()));
+        && !of(w, 0, "FOUNDRY").is_empty()));
     let yard = g.world.obj(of(&g.world, 0, "YARD")[0]).unwrap().pos.cell();
     let at = |dx: i32, dy: i32| glasnost_map::CellXY::new(yard.x + dx, yard.y + dy);
-    testkit::spawn(&mut g.world, Kind::Building, "RADR", 0, at(0, 6), 0);
+    testkit::spawn(&mut g.world, Kind::Building, "SCANNER", 0, at(0, 6), 0);
     testkit::spawn(&mut g.world, Kind::Building, "LAB", 0, at(3, 6), 0);
     let sea = glasnost_map::CellXY::new(yard.x, fixture::at(0, fixture::SEA_DY - 4).y);
     testkit::spawn(&mut g.world, Kind::Building, "NAVY", 0, sea, 0);
@@ -286,7 +291,10 @@ fn builds_a_hovercraft_once_a_naval_yard_and_a_lab_stand() {
             .filter(|o| o.on_map && o.kind != Kind::Building && o.owner.is_some())
             .filter(|o| {
                 let n = name(&g.world, o.id);
-                !matches!(n.as_deref(), Some("HOVR" | "MINR" | "HARV" | "MCV"))
+                !matches!(
+                    n.as_deref(),
+                    Some("HOVERCRAFT" | "MINER" | "HARV" | "MASON")
+                )
             })
             .map(|o| o.id)
             .collect();
@@ -294,7 +302,7 @@ fn builds_a_hovercraft_once_a_naval_yard_and_a_lab_stand() {
             objects::remove(&mut g.world, id);
         }
         g.step();
-        ok = !of(&g.world, 0, "HOVR").is_empty();
+        ok = !of(&g.world, 0, "HOVERCRAFT").is_empty();
     }
     assert!(ok, "a hovercraft was built by tick {}", g.world.tick);
 }
@@ -324,11 +332,11 @@ fn a_hover_crosses_the_sea_to_a_land_goal() {
     };
     let start = glasnost_map::CellXY::new(yard.x, sea);
     assert!(water(start));
-    let hover = testkit::spawn(&mut g.world, Kind::Vehicle, "HOVR", 0, start, 32768);
+    let hover = testkit::spawn(&mut g.world, Kind::Vehicle, "HOVERCRAFT", 0, start, 32768);
     // An unarmed enemy on land beside the yard, on the side away from the sea.
     let goal = glasnost_map::CellXY::new(yard.x + 1, yard.y + 5);
     assert!(!water(goal));
-    let intruder = testkit::spawn(&mut g.world, Kind::Vehicle, "MINR", 1, goal, 0);
+    let intruder = testkit::spawn(&mut g.world, Kind::Vehicle, "MINER", 1, goal, 0);
     // The amphibious zone's reach region spans the sea and the land, so
     // `Script::reachable` keeps the goal as ordered.
     let zone = glasnost_rules::sim::MovementZone::Amphibious;
@@ -380,7 +388,7 @@ fn decides_only_on_what_it_sees() {
         .expect("a cell house 0 has not explored");
     let base = Brain::new(&g.world, &map, HouseId(0));
     let mut other = g.world.clone();
-    testkit::spawn(&mut other, Kind::Vehicle, "GUNR", 1, hidden, 0);
+    testkit::spawn(&mut other, Kind::Vehicle, "GUNNER", 1, hidden, 0);
     assert!(!shroud::explored(&other, HouseId(0), hidden));
     // Over a whole think period, from the same brain state.
     for _ in 0..glasnost_ai::scripted::THINK_PERIOD {
@@ -394,7 +402,7 @@ fn decides_only_on_what_it_sees() {
         g.step();
         other = {
             let mut o = g.world.clone();
-            testkit::spawn(&mut o, Kind::Vehicle, "GUNR", 1, hidden, 0);
+            testkit::spawn(&mut o, Kind::Vehicle, "GUNNER", 1, hidden, 0);
             o
         };
     }
@@ -422,7 +430,7 @@ fn launches(w: &World) -> Vec<(Option<HouseId>, Option<u32>)> {
 #[test]
 fn fires_a_ready_superweapon_at_seen_enemies() {
     let mut g = start(5);
-    assert!(step_until(&mut g, 3000, |w| !of(w, 0, "POWR").is_empty()));
+    assert!(step_until(&mut g, 3000, |w| !of(w, 0, "POWERPLANT").is_empty()));
     let yard = g.world.obj(of(&g.world, 0, "YARD")[0]).unwrap().pos.cell();
     let free = |w: &World, c: glasnost_map::CellXY| {
         w.cells.usable(c) && w.objects.values().all(|o| o.pos.cell() != c)
@@ -460,7 +468,7 @@ fn fires_a_ready_superweapon_at_seen_enemies() {
     assert!(shroud::explored(&g.world, HouseId(0), spot));
     for i in 0..3 {
         let at = glasnost_map::CellXY::new(spot.x + 2 * i, spot.y);
-        testkit::spawn(&mut g.world, Kind::Building, "POWR", 1, at, 0);
+        testkit::spawn(&mut g.world, Kind::Building, "POWERPLANT", 1, at, 0);
     }
     g.world.effects.clear();
     let limit = g.world.tick + 2000;
@@ -545,13 +553,13 @@ fn superweapon_game(seed: u32) -> Result<(), Vec<String>> {
 #[ignore = "long in debug builds; run in release (`cargo test --release -p glasnost-ai -- --include-ignored`)"]
 fn rebuilds_lost_harvesters() {
     let mut g = start(5);
-    assert!(step_until(&mut g, 9000, |w| !of(w, 0, "MINR").is_empty()));
-    for id in of(&g.world, 0, "MINR") {
+    assert!(step_until(&mut g, 9000, |w| !of(w, 0, "MINER").is_empty()));
+    for id in of(&g.world, 0, "MINER") {
         objects::remove(&mut g.world, id);
     }
     let lost = g.world.tick;
     assert!(
-        step_until(&mut g, lost + 4000, |w| !of(w, 0, "MINR").is_empty()),
+        step_until(&mut g, lost + 4000, |w| !of(w, 0, "MINER").is_empty()),
         "the harvesters lost at tick {lost} were rebuilt"
     );
 }
@@ -562,7 +570,7 @@ fn rebuilds_lost_harvesters() {
 #[ignore = "long in debug builds; run in release (`cargo test --release -p glasnost-ai -- --include-ignored`)"]
 fn rebuilds_a_lost_yard() {
     let mut g = start(5);
-    assert!(step_until(&mut g, 9000, |w| !of(w, 0, "FACT").is_empty()));
+    assert!(step_until(&mut g, 9000, |w| !of(w, 0, "FOUNDRY").is_empty()));
     for id in of(&g.world, 0, "YARD") {
         objects::remove(&mut g.world, id);
     }
@@ -570,7 +578,7 @@ fn rebuilds_a_lost_yard() {
     let mut built = false;
     assert!(
         step_until(&mut g, lost + 6000, |w| {
-            built |= !of(w, 0, "MCV").is_empty();
+            built |= !of(w, 0, "MASON").is_empty();
             !of(w, 0, "YARD").is_empty()
         }),
         "the yard lost at tick {lost} was rebuilt (a deploying unit built: {built})"
@@ -622,14 +630,21 @@ fn plays_to_a_winner() {
             .collect();
         assert_eq!(winners.len(), 1, "seed {seed}: one winner: {out:?}");
         for h in 0..2 {
-            for n in ["YARD", "POWR", "PROC", "PILL", "FACT", "MINR"] {
+            for n in [
+                "YARD",
+                "POWERPLANT",
+                "REFINERY",
+                "PARADEGROUND",
+                "FOUNDRY",
+                "MINER",
+            ] {
                 assert!(
                     most[h].get(n).copied().unwrap_or(0) >= 1,
                     "seed {seed} house {h} had a {n}: {:?}",
                     most[h]
                 );
             }
-            let army = most[h].get("GUNR").copied().unwrap_or(0)
+            let army = most[h].get("GUNNER").copied().unwrap_or(0)
                 + most[h].get("WALKER").copied().unwrap_or(0);
             assert!(
                 army >= 3,
@@ -664,7 +679,7 @@ fn a_broke_house_sells_a_building() {
     let p = r
         .sim
         .buildings
-        .get_mut("POWR")
+        .get_mut("POWERPLANT")
         .expect("fixture power plant");
     p.econ.buildup = Some(true);
     p.econ.buildup_frames = Some(8);
@@ -680,17 +695,21 @@ fn a_broke_house_sells_a_building() {
         .expect("the synthetic skirmish loads")
     };
     let mut g = new();
-    assert!(step_until(&mut g, 3000, |w| ["YARD", "POWR", "PROC"]
-        .iter()
-        .all(|n| !of(w, 0, n).is_empty())));
+    assert!(step_until(&mut g, 3000, |w| [
+        "YARD",
+        "POWERPLANT",
+        "REFINERY"
+    ]
+    .iter()
+    .all(|n| !of(w, 0, n).is_empty())));
     // No income from now on: the harvesters go, and the credits too.
-    for id in of(&g.world, 0, "MINR") {
+    for id in of(&g.world, 0, "MINER") {
         objects::remove(&mut g.world, id);
     }
     g.world.houses[0].credits = 0;
     let from = g.world.tick;
-    let powr = of(&g.world, 0, "POWR").len();
-    let sold = step_until(&mut g, from + 4000, |w| of(w, 0, "POWR").len() < powr);
+    let powr = of(&g.world, 0, "POWERPLANT").len();
+    let sold = step_until(&mut g, from + 4000, |w| of(w, 0, "POWERPLANT").len() < powr);
     assert!(
         sold,
         "house 0 sold its power plant by tick {}",
@@ -708,7 +727,7 @@ fn a_broke_house_sells_a_building() {
 #[test]
 fn a_broke_house_with_no_army_keeps_its_factory() {
     let mut r = fixture::ruleset();
-    for n in ["POWR", "FACT"] {
+    for n in ["POWERPLANT", "FOUNDRY"] {
         let b = r.sim.buildings.get_mut(n).expect("fixture building");
         b.econ.buildup = Some(true);
         b.econ.buildup_frames = Some(8);
@@ -722,15 +741,19 @@ fn a_broke_house_with_no_army_keeps_its_factory() {
         fixture::setup(5),
     )
     .expect("the synthetic skirmish loads");
-    assert!(step_until(&mut g, 3000, |w| ["YARD", "POWR", "PROC"]
-        .iter()
-        .all(|n| !of(w, 0, n).is_empty())));
+    assert!(step_until(&mut g, 3000, |w| [
+        "YARD",
+        "POWERPLANT",
+        "REFINERY"
+    ]
+    .iter()
+    .all(|n| !of(w, 0, n).is_empty())));
     let yard = g.world.obj(of(&g.world, 0, "YARD")[0]).unwrap().pos.cell();
     // A war factory, costlier than the power plant, and no army, harvesters or credits.
     let fact = testkit::spawn(
         &mut g.world,
         Kind::Building,
-        "FACT",
+        "FOUNDRY",
         0,
         glasnost_map::CellXY::new(yard.x + 8, yard.y + 8),
         0,
@@ -759,7 +782,7 @@ fn a_broke_house_with_no_army_keeps_its_factory() {
     );
     let sold = selling(&g.world).unwrap();
     assert_ne!(sold, fact, "the war factory is kept");
-    assert_eq!(name(&g.world, sold).as_deref(), Some("POWR"));
+    assert_eq!(name(&g.world, sold).as_deref(), Some("POWERPLANT"));
 }
 
 // A unit type refused for a reason other than a missing building (here
@@ -771,7 +794,7 @@ fn a_refused_unit_builds_no_extra_factory() {
     // spec: S-0407 F2 (a build limit of 0 refuses the type whatever has been built)
     r.sim
         .vehicles
-        .get_mut("GUNR")
+        .get_mut("GUNNER")
         .expect("fixture gun")
         .econ
         .build_limit = Some(0);
@@ -786,7 +809,7 @@ fn a_refused_unit_builds_no_extra_factory() {
     .expect("the synthetic skirmish loads");
     let mut most = 0;
     step_until(&mut g, 15_000, |w| {
-        most = most.max(of(w, 0, "FACT").len());
+        most = most.max(of(w, 0, "FOUNDRY").len());
         false
     });
     assert_eq!(most, 1, "house 0 kept one vehicle factory");
@@ -796,7 +819,7 @@ fn a_refused_unit_builds_no_extra_factory() {
 #[test]
 fn a_type_at_its_build_limit_is_not_ordered() {
     let mut r = fixture::ruleset();
-    let mut gun2 = r.sim.vehicles["GUNR"].clone();
+    let mut gun2 = r.sim.vehicles["GUNNER"].clone();
     // spec: S-0407 F2 (a positive build limit: at limit once that many are owned)
     gun2.econ.build_limit = Some(1);
     r.sim.vehicles.insert("GUN2".into(), gun2);
@@ -819,7 +842,7 @@ fn a_type_at_its_build_limit_is_not_ordered() {
         .map(|h| Brain::with_plan(&w, &map, HouseId(h), fixture::plan()))
         .collect();
     let gun2 = w.rules().index_of(Kind::Vehicle, "GUN2").expect("GUN2");
-    let gunr = w.rules().index_of(Kind::Vehicle, "GUNR").expect("GUNR");
+    let gunr = w.rules().index_of(Kind::Vehicle, "GUNNER").expect("GUNNER");
     let (mut refused, mut gun2_taken, mut gunr_taken) = (0, 0, 0);
     while w.tick < 20_000 {
         for b in &mut brains {
@@ -843,7 +866,7 @@ fn a_type_at_its_build_limit_is_not_ordered() {
         glasnost_sim::tick::step(&mut w);
     }
     assert!(gun2_taken >= 1, "GUN2 is built");
-    assert!(gunr_taken >= 2, "GUNR goes on being built: {gunr_taken}");
+    assert!(gunr_taken >= 2, "GUNNER goes on being built: {gunr_taken}");
     assert_eq!(refused, 0, "no refused GUN2 build order");
 }
 
@@ -897,7 +920,7 @@ fn no_build_order_is_refused_at_issue() {
         [(r, 0), (-r, 0), (0, r), (0, -r)]
             .map(|(dx, dy)| glasnost_map::CellXY::new(home.x + dx, home.y + dy))
     });
-    for name in ["RADR", "HPAD"] {
+    for name in ["SCANNER", "HELIPAD"] {
         let c = spots
             .by_ref()
             .find(|&c| free(&w, c, 3))
@@ -961,7 +984,7 @@ fn no_build_order_is_refused_at_issue() {
 #[test]
 fn sends_damaged_vehicles_to_a_depot() {
     let mut r = fixture::ruleset();
-    let mut depot = r.sim.buildings["FACT"].clone();
+    let mut depot = r.sim.buildings["FOUNDRY"].clone();
     depot.factory = None;
     depot.unit_repair = Some(true);
     r.sim.buildings.insert("DEPO".into(), depot);
@@ -975,8 +998,8 @@ fn sends_damaged_vehicles_to_a_depot() {
         .expect("loads");
     let at = |dx: i32, dy: i32| fixture::at(dx, dy);
     let d = testkit::spawn(&mut w, Kind::Building, "DEPO", 0, at(-10, 4), 0);
-    let hurt = testkit::spawn(&mut w, Kind::Vehicle, "GUNR", 0, at(-12, 0), 0);
-    let fine = testkit::spawn(&mut w, Kind::Vehicle, "GUNR", 0, at(-12, 2), 0);
+    let hurt = testkit::spawn(&mut w, Kind::Vehicle, "GUNNER", 0, at(-12, 0), 0);
+    let fine = testkit::spawn(&mut w, Kind::Vehicle, "GUNNER", 0, at(-12, 2), 0);
     w.obj_mut(hurt).unwrap().health = 100;
     assert_eq!(w.tick % glasnost_ai::scripted::THINK_PERIOD, 0);
     let orders = Brain::new(&w, &map, HouseId(0)).think(&w);
@@ -991,9 +1014,9 @@ fn sends_damaged_vehicles_to_a_depot() {
 }
 
 /// The skirmish ruleset with slave miners for harvesters: SLAVE (a walker
-/// with a rifle, storage 2, harvest rate 3), SMV (a slave-miner vehicle
-/// with three slaves, built at the war factory, deploying into SMB) and SMB
-/// (its 3 × 3 deployed form, not on the sidebar); MINR is no longer offered.
+/// with a rifle, storage 2, harvest rate 3), SLAVEMINER (a slave-miner vehicle
+/// with three slaves, built at the war factory, deploying into SLAVEYARD) and SLAVEYARD
+/// (its 3 × 3 deployed form, not on the sidebar); MINER is no longer offered.
 /// Invented values.
 fn slave_rules() -> std::sync::Arc<glasnost_sim::rules::SimRules> {
     std::sync::Arc::new(glasnost_sim::rules::SimRules::new(
@@ -1014,7 +1037,7 @@ fn slave_ruleset() -> glasnost_rules::schema::Ruleset {
     };
     r.sim
         .vehicles
-        .get_mut("MINR")
+        .get_mut("MINER")
         .expect("fixture harvester")
         .owner = Some(vec!["Nowhere".into()]);
     let mut slave = UnitType {
@@ -1043,32 +1066,32 @@ fn slave_ruleset() -> glasnost_rules::schema::Ruleset {
         owner: Some(vec!["Alphaland".into(), "Betaland".into()]),
         cost: Some(1500),
         sight: Some(6),
-        deploys_into: Some("SMB".into()),
+        deploys_into: Some("SLAVEYARD".into()),
         ..Default::default()
     };
     smv.econ.resource_gatherer = Some(true);
     smv.econ.resource_destination = Some(true);
     group(&mut smv.econ);
-    r.sim.vehicles.insert("SMV".into(), smv);
+    r.sim.vehicles.insert("SLAVEMINER".into(), smv);
     r.registries
         .entry("vehicles".into())
         .or_default()
-        .push("SMV".into());
+        .push("SLAVEMINER".into());
     let mut smb = BuildingType {
         strength: Some(1000),
         foundation: Some([3, 3]),
-        undeploys_into: Some("SMV".into()),
+        undeploys_into: Some("SLAVEMINER".into()),
         ..Default::default()
     };
     smb.econ.sight = Some(6);
     smb.econ.buildup = Some(true);
     smb.econ.buildup_frames = Some(10);
     group(&mut smb.econ);
-    r.sim.buildings.insert("SMB".into(), smb);
+    r.sim.buildings.insert("SLAVEYARD".into(), smb);
     r.registries
         .entry("buildings".into())
         .or_default()
-        .push("SMB".into());
+        .push("SLAVEYARD".into());
     r
 }
 
@@ -1087,7 +1110,7 @@ fn a_slave_miner_side_earns_income() {
     )
     .expect("the synthetic skirmish loads");
     let deployed = step_until(&mut g, 12_000, |w| {
-        (0..2).all(|h| !of(w, h, "SMB").is_empty())
+        (0..2).all(|h| !of(w, h, "SLAVEYARD").is_empty())
     });
     assert!(
         deployed,
@@ -1123,7 +1146,7 @@ fn a_slave_miner_side_earns_income() {
             g.world.tick
         );
         assert!(
-            of(&g.world, h as u8, "MINR").is_empty(),
+            of(&g.world, h as u8, "MINER").is_empty(),
             "house {h} has no harvester"
         );
     }
@@ -1132,12 +1155,12 @@ fn a_slave_miner_side_earns_income() {
         "no sale while the slaves deliver"
     );
     // A lost slave miner is rebuilt and deployed again.
-    for id in of(&g.world, 0, "SMB") {
+    for id in of(&g.world, 0, "SLAVEYARD") {
         objects::remove(&mut g.world, id);
     }
     let lost = g.world.tick;
     assert!(
-        step_until(&mut g, lost + 6000, |w| !of(w, 0, "SMB").is_empty()),
+        step_until(&mut g, lost + 6000, |w| !of(w, 0, "SLAVEYARD").is_empty()),
         "the slave miner lost at tick {lost} was rebuilt and deployed"
     );
     // Through the waves that follow, no slave with a master goes with the
@@ -1167,14 +1190,14 @@ fn a_moving_slave_miner_stands_for_the_refinery() {
     // the fixture refinery is another side's.
     r.sim
         .buildings
-        .get_mut("PROC")
+        .get_mut("REFINERY")
         .expect("fixture refinery")
         .owner = Some(vec!["Nowhere".into()]);
     let fixture_yard = r.sim.buildings["YARD"].owner.clone();
     let smb = r
         .sim
         .buildings
-        .get_mut("SMB")
+        .get_mut("SLAVEYARD")
         .expect("slave miner building");
     smb.owner = fixture_yard;
     smb.tech_level = Some(1);
@@ -1184,7 +1207,10 @@ fn a_moving_slave_miner_stands_for_the_refinery() {
     let map = fixture::map();
     let smb_t = |w: &World| glasnost_sim::econ::TypeRef {
         kind: Kind::Building,
-        index: w.rules().index_of(Kind::Building, "SMB").expect("SMB"),
+        index: w
+            .rules()
+            .index_of(Kind::Building, "SLAVEYARD")
+            .expect("SLAVEYARD"),
     };
     let wants_refinery = |with_miner: bool| {
         let mut w = glasnost_sim::load::new_game(
@@ -1194,14 +1220,14 @@ fn a_moving_slave_miner_stands_for_the_refinery() {
             &fixture::setup(5),
         )
         .expect("loads");
-        for id in of(&w, 0, "MCV") {
+        for id in of(&w, 0, "MASON") {
             objects::remove(&mut w, id);
         }
         let at = |dx: i32, dy: i32| fixture::at(dx, dy);
         testkit::spawn(&mut w, Kind::Building, "YARD", 0, at(-12, 0), 0);
-        testkit::spawn(&mut w, Kind::Building, "POWR", 0, at(-12, 5), 0);
+        testkit::spawn(&mut w, Kind::Building, "POWERPLANT", 0, at(-12, 5), 0);
         if with_miner {
-            testkit::spawn(&mut w, Kind::Vehicle, "SMV", 0, at(-8, 8), 0);
+            testkit::spawn(&mut w, Kind::Vehicle, "SLAVEMINER", 0, at(-8, 8), 0);
         }
         // One think period, so that the power totals count the new plant.
         testkit::run(&mut w, glasnost_ai::scripted::THINK_PERIOD);
@@ -1232,12 +1258,12 @@ fn a_resting_slave_miner_far_from_a_field_is_sent_to_harvest() {
     let map = fixture::map();
     let mut w = glasnost_sim::load::new_game(rules, &map, fixture::catalogue(), &fixture::setup(5))
         .expect("loads");
-    for id in of(&w, 0, "MCV") {
+    for id in of(&w, 0, "MASON") {
         objects::remove(&mut w, id);
     }
     let at = |dx: i32, dy: i32| fixture::at(dx, dy);
     testkit::spawn(&mut w, Kind::Building, "YARD", 0, at(-23, 3), 0);
-    let m = testkit::spawn(&mut w, Kind::Vehicle, "SMV", 0, at(-8, -10), 0);
+    let m = testkit::spawn(&mut w, Kind::Vehicle, "SLAVEMINER", 0, at(-8, -10), 0);
     testkit::run(&mut w, glasnost_ai::scripted::THINK_PERIOD);
     assert!(slaves::at_rest(&w, m), "the miner rests where it stands");
     let field =
@@ -1275,12 +1301,12 @@ fn a_resting_slave_miner_far_from_a_field_is_sent_to_harvest() {
         }
     ));
     for _ in 0..3000 {
-        if !of(&w, 0, "SMB").is_empty() {
+        if !of(&w, 0, "SLAVEYARD").is_empty() {
             break;
         }
         testkit::run(&mut w, 1);
     }
-    let smb = of(&w, 0, "SMB");
+    let smb = of(&w, 0, "SLAVEYARD");
     assert_eq!(smb.len(), 1, "deployed by tick {}", w.tick);
     let c = w.obj(smb[0]).unwrap().pos.cell();
     assert!(
@@ -1383,19 +1409,19 @@ fn a_ferry_is_queued_behind_a_busy_vehicle_line() {
         &fixture::setup(5),
     )
     .expect("loads");
-    for id in of(&w, 0, "MCV") {
+    for id in of(&w, 0, "MASON") {
         objects::remove(&mut w, id);
     }
     let at = |dx: i32, dy: i32| fixture::at(dx, dy);
     testkit::spawn(&mut w, Kind::Building, "YARD", 0, at(-12, 0), 0);
-    testkit::spawn(&mut w, Kind::Building, "POWR", 0, at(-12, 5), 0);
-    testkit::spawn(&mut w, Kind::Building, "POWR", 0, at(-15, 5), 0);
-    testkit::spawn(&mut w, Kind::Building, "PROC", 0, at(-16, -5), 0);
-    testkit::spawn(&mut w, Kind::Building, "FACT", 0, at(-8, -5), 0);
+    testkit::spawn(&mut w, Kind::Building, "POWERPLANT", 0, at(-12, 5), 0);
+    testkit::spawn(&mut w, Kind::Building, "POWERPLANT", 0, at(-15, 5), 0);
+    testkit::spawn(&mut w, Kind::Building, "REFINERY", 0, at(-16, -5), 0);
+    testkit::spawn(&mut w, Kind::Building, "FOUNDRY", 0, at(-8, -5), 0);
     // The transports' prerequisite.
-    testkit::spawn(&mut w, Kind::Building, "RADR", 0, at(-18, 0), 0);
+    testkit::spawn(&mut w, Kind::Building, "SCANNER", 0, at(-18, 0), 0);
     for dy in [8, 10] {
-        testkit::spawn(&mut w, Kind::Vehicle, "MINR", 0, at(-16, dy), 0);
+        testkit::spawn(&mut w, Kind::Vehicle, "MINER", 0, at(-16, dy), 0);
     }
     for dx in [-10, -9, -8] {
         testkit::spawn(&mut w, Kind::Infantry, "WALKER", 0, at(dx, 4), 0);
@@ -1405,7 +1431,7 @@ fn a_ferry_is_queued_behind_a_busy_vehicle_line() {
         kind: Kind::Vehicle,
         index: w.rules().index_of(Kind::Vehicle, n).expect(n),
     };
-    let (gunr, truk) = (vehicle(&w, "GUNR"), vehicle(&w, "TRUK"));
+    let (gunr, truk) = (vehicle(&w, "GUNNER"), vehicle(&w, "TRUCK"));
     production::build(&mut w, HouseId(0), gunr);
     testkit::run(&mut w, glasnost_ai::scripted::THINK_PERIOD);
     let line = |w: &World| production::line_of(w, HouseId(0), truk).cloned();
@@ -1888,7 +1914,7 @@ fn fires_a_paradrop_whose_troops_join_the_army() {
         (at.x - yard.x).abs() <= 12 && (at.y - yard.y).abs() <= 12,
         "near home: {at:?}, yard {yard:?}"
     );
-    // An enemy within reach, then a brain whose plan's army names only GUNR.
+    // An enemy within reach, then a brain whose plan's army names only GUNNER.
     let mut w = g.world.clone();
     let near = (2..6)
         .map(|d| glasnost_map::CellXY::new(at.x + d, at.y))
@@ -1897,7 +1923,7 @@ fn fires_a_paradrop_whose_troops_join_the_army() {
     let enemy = testkit::spawn(&mut w, Kind::Infantry, "WALKER", 1, near, 0);
     glasnost_sim::tick::step(&mut w);
     let mut plan = glasnost_ai::brain::default_plan();
-    plan.names.army = vec!["GUNR".into()];
+    plan.names.army = vec!["GUNNER".into()];
     let mut brain = Brain::with_plan(&w, &fixture::map(), HouseId(0), plan);
     let orders = brain.think(&w);
     assert!(
@@ -1966,10 +1992,10 @@ fn easy_fires_no_superweapon() {
 /// House 0's first barracks once it stands, after `limit` ticks at most.
 fn barracks(g: &mut Game, limit: i32) -> ObjectId {
     assert!(
-        step_until(g, limit, |w| !of(w, 0, "PILL").is_empty()),
+        step_until(g, limit, |w| !of(w, 0, "PARADEGROUND").is_empty()),
         "a barracks stands"
     );
-    of(&g.world, 0, "PILL")[0]
+    of(&g.world, 0, "PARADEGROUND")[0]
 }
 
 // spec: S-0213 claim 20 (a), PLAN §4.7: the house sets a rally point on its barracks with the click a person makes on a cell, outside the building.
@@ -2060,7 +2086,7 @@ fn a_wave_goes_for_an_enemy_it_can_reach() {
     let sea = glasnost_map::CellXY::new(yard.x, fixture::at(0, fixture::SEA_DY).y - 3);
     let boat = testkit::spawn(&mut w, Kind::Vehicle, "BOAT", 1, sea, 0);
     let tank_at = free_cells(&w, glasnost_map::CellXY::new(yard.x, yard.y + 8), 1)[0];
-    let tank = testkit::spawn(&mut w, Kind::Vehicle, "GUNR", 0, tank_at, 0);
+    let tank = testkit::spawn(&mut w, Kind::Vehicle, "GUNNER", 0, tank_at, 0);
     for c in [sea, base] {
         shroud::area_reveal(
             &mut w,
@@ -2135,7 +2161,7 @@ fn parked_ships_do_not_make_up_a_wave() {
     let foe_at = free_cells(&w, fixture::at(fixture::START_DX - 6, 10), 3);
     let foe = foe_at
         .iter()
-        .map(|&c| testkit::spawn(&mut w, Kind::Vehicle, "GUNR", 1, c, 0))
+        .map(|&c| testkit::spawn(&mut w, Kind::Vehicle, "GUNNER", 1, c, 0))
         .collect::<Vec<_>>()[0];
     shroud::area_reveal(
         &mut w,
@@ -2188,7 +2214,7 @@ fn parked_ships_do_not_make_up_a_wave() {
         .map(|c| testkit::spawn(&mut w, Kind::Vehicle, "BOAT", 0, c, 0))
         .collect();
     let tank_at = free_cells(&w, glasnost_map::CellXY::new(yard.x, yard.y + 9), 1)[0];
-    let tank = testkit::spawn(&mut w, Kind::Vehicle, "GUNR", 0, tank_at, 0);
+    let tank = testkit::spawn(&mut w, Kind::Vehicle, "GUNNER", 0, tank_at, 0);
     plan.wave = 3;
     let mut brain = Brain::with_plan(&w, &map, HouseId(0), plan);
     let orders = brain.think(&w);
@@ -2216,9 +2242,9 @@ fn parked_ships_do_not_make_up_a_wave() {
 // A wave sends a ground unit whose weapon reaches across the water to the
 // shore facing a seen enemy it cannot drive to (PLAN §4.7, S-0212 claim 4,
 // S-0307 claim 13; M8 AI seams): on the island map an enemy tank stands on
-// the far shore of the strait. The launcher LNCH (range 18) goes to the cell
+// the far shore of the strait. The launcher LOBBER (range 18) goes to the cell
 // of its own island nearest the tank, from where the tank is in its range;
-// the tank GUNR (range 5.5) does not, and goes toward the enemy start.
+// the tank GUNNER (range 5.5) does not, and goes toward the enemy start.
 #[test]
 fn a_wave_sends_a_long_range_unit_to_the_shore_facing_the_enemy() {
     let map = fixture::map_islands();
@@ -2245,10 +2271,10 @@ fn a_wave_sends_a_long_range_unit_to_the_shore_facing_the_enemy() {
         fixture::at(0, 24).y,
     );
     let enemy_at = free_cells(&w, shore, 1)[0];
-    let enemy = testkit::spawn(&mut w, Kind::Vehicle, "GUNR", 1, enemy_at, 0);
+    let enemy = testkit::spawn(&mut w, Kind::Vehicle, "GUNNER", 1, enemy_at, 0);
     let free = free_cells(&w, glasnost_map::CellXY::new(yard.x, yard.y + 8), 2);
-    let launcher = testkit::spawn(&mut w, Kind::Vehicle, "LNCH", 0, free[0], 0);
-    let tank = testkit::spawn(&mut w, Kind::Vehicle, "GUNR", 0, free[1], 0);
+    let launcher = testkit::spawn(&mut w, Kind::Vehicle, "LOBBER", 0, free[0], 0);
+    let tank = testkit::spawn(&mut w, Kind::Vehicle, "GUNNER", 0, free[1], 0);
     shroud::area_reveal(
         &mut w,
         HouseId(0),
@@ -2306,7 +2332,7 @@ fn past_the_opening(w: &mut World, h: u8) -> Vec<ObjectId> {
     let yard = w.obj(of(w, h, "YARD")[0]).unwrap().pos.cell();
     let guards: Vec<ObjectId> = free_cells(w, yard, glasnost_ai::scripted::GUARD_MIN)
         .into_iter()
-        .map(|c| testkit::spawn(w, Kind::Vehicle, "GUNR", h, c, 0))
+        .map(|c| testkit::spawn(w, Kind::Vehicle, "GUNNER", h, c, 0))
         .collect();
     let period = glasnost_ai::scripted::THINK_PERIOD;
     let opening = glasnost_ai::scripted::OPENING;
@@ -2328,13 +2354,13 @@ fn waves_wait_for_the_opening_and_leave_a_guard() {
     let yard = w.obj(of(&w, 0, "YARD")[0]).unwrap().pos.cell();
     let near: Vec<ObjectId> = free_cells(&w, yard, 3)
         .into_iter()
-        .map(|c| testkit::spawn(&mut w, Kind::Vehicle, "GUNR", 0, c, 0))
+        .map(|c| testkit::spawn(&mut w, Kind::Vehicle, "GUNNER", 0, c, 0))
         .collect();
     let far: Vec<ObjectId> = free_cells(&w, glasnost_map::CellXY::new(yard.x, yard.y + 10), 6)
         .into_iter()
-        .map(|c| testkit::spawn(&mut w, Kind::Vehicle, "GUNR", 0, c, 0))
+        .map(|c| testkit::spawn(&mut w, Kind::Vehicle, "GUNNER", 0, c, 0))
         .collect();
-    let army = of(&w, 0, "GUNR").len();
+    let army = of(&w, 0, "GUNNER").len();
     assert_eq!(army, 9, "no other tank yet");
     let sent = |orders: &[Order], id: ObjectId| {
         orders.iter().any(|o| {
@@ -2419,9 +2445,9 @@ fn end_game_in(
     }
     let tanks: Vec<ObjectId> = free_cells(&w, yard, n)
         .into_iter()
-        .map(|c| testkit::spawn(&mut w, Kind::Vehicle, "GUNR", 0, c, 0))
+        .map(|c| testkit::spawn(&mut w, Kind::Vehicle, "GUNNER", 0, c, 0))
         .collect();
-    assert_eq!(of(&w, 0, "GUNR").len(), n, "no other tank");
+    assert_eq!(of(&w, 0, "GUNNER").len(), n, "no other tank");
     let opening = glasnost_ai::scripted::OPENING;
     w.tick = (opening + period - 1) / period * period;
     (w, tanks)
@@ -2445,7 +2471,7 @@ fn sent_off(w: &World, tanks: &[ObjectId]) -> Vec<ObjectId> {
 // design (M8 step A4 round 9b): a house that sees an enemy building and nothing of the enemy that builds or hits back (here a power plant alone) sends what it has, its guard too, with one enemy house left (S-0414 claim 5: a defeat is announced).
 #[test]
 fn an_enemy_with_nothing_to_hit_back_with_gets_the_whole_army() {
-    let (w, tanks) = end_game(&[(Kind::Building, "POWR", 0)]);
+    let (w, tanks) = end_game(&[(Kind::Building, "POWERPLANT", 0)]);
     let sent = sent_off(&w, &tanks);
     assert_eq!(sent, tanks, "every tank goes, the guard too");
 }
@@ -2454,21 +2480,24 @@ fn an_enemy_with_nothing_to_hit_back_with_gets_the_whole_army() {
 #[test]
 fn an_enemy_with_an_army_left_keeps_the_guard_home() {
     let (w, tanks) = end_game(&[
-        (Kind::Building, "POWR", 0),
-        (Kind::Vehicle, "GUNR", 4),
-        (Kind::Vehicle, "GUNR", 5),
+        (Kind::Building, "POWERPLANT", 0),
+        (Kind::Vehicle, "GUNNER", 4),
+        (Kind::Vehicle, "GUNNER", 5),
     ]);
     assert!(sent_off(&w, &tanks).is_empty(), "no wave of three");
-    let (w, tanks) = end_game(&[(Kind::Building, "POWR", 0), (Kind::Vehicle, "GUNR", 4)]);
+    let (w, tanks) = end_game(&[
+        (Kind::Building, "POWERPLANT", 0),
+        (Kind::Vehicle, "GUNNER", 4),
+    ]);
     assert_eq!(sent_off(&w, &tanks), tanks, "three tanks against one");
 }
 
 // design (M8 step A4 round 9b): an enemy building that builds (a factory: it may yet raise a raid) keeps the guard home and the wave waiting for a wave's size; with nine tanks, a wave of the plan's six goes and the guard of three stays.
 #[test]
 fn an_enemy_with_a_factory_left_keeps_the_guard_home() {
-    let (w, tanks) = end_game(&[(Kind::Building, "FACT", 0)]);
+    let (w, tanks) = end_game(&[(Kind::Building, "FOUNDRY", 0)]);
     assert!(sent_off(&w, &tanks).is_empty(), "no wave of three");
-    let (w, tanks) = end_game_in(start(5), &[(Kind::Building, "FACT", 0)], true, 9);
+    let (w, tanks) = end_game_in(start(5), &[(Kind::Building, "FOUNDRY", 0)], true, 9);
     assert_eq!(
         sent_off(&w, &tanks).len(),
         6,
@@ -2508,9 +2537,9 @@ fn no_wave_goes_to_a_start_seen_empty() {
 // design (M8 step A4 round 9b): a building a scout came by, away from an enemy base the house has not looked at, finishes nothing (no rush at the start of the game).
 #[test]
 fn an_enemy_building_away_from_an_unseen_base_finishes_nothing() {
-    let (w, tanks) = end_game_in(start(5), &[(Kind::Building, "POWR", 10)], false, 3);
+    let (w, tanks) = end_game_in(start(5), &[(Kind::Building, "POWERPLANT", 10)], false, 3);
     assert!(sent_off(&w, &tanks).is_empty(), "no wave of three");
-    let (w, tanks) = end_game_in(start(5), &[(Kind::Building, "POWR", 10)], true, 3);
+    let (w, tanks) = end_game_in(start(5), &[(Kind::Building, "POWERPLANT", 10)], true, 3);
     assert_eq!(
         sent_off(&w, &tanks),
         tanks,
@@ -2529,7 +2558,7 @@ fn a_cleared_enemy_base_sends_the_army_to_search() {
             .map(|(c, _)| c)
             .find(|&c| w.cells.usable(c) && !glasnost_sim::econ::shroud::explored(w, HouseId(0), c))
             .expect("an unexplored cell");
-        testkit::spawn(w, Kind::Vehicle, "MINR", 1, c, 0);
+        testkit::spawn(w, Kind::Vehicle, "MINER", 1, c, 0);
     };
     let (mut w, tanks) = end_game(&[]);
     hide(&mut w);
@@ -2545,7 +2574,7 @@ fn an_enemy_defence_counts_as_its_army() {
     let mut r = fixture::ruleset();
     r.sim
         .buildings
-        .get_mut("RADR")
+        .get_mut("SCANNER")
         .expect("fixture building")
         .primary = Some("Gun".into());
     let rules = std::sync::Arc::new(glasnost_sim::rules::SimRules::new(&r, "synthetic-skirmish"));
@@ -2557,16 +2586,16 @@ fn an_enemy_defence_counts_as_its_army() {
         fixture::setup(5),
     )
     .expect("the synthetic skirmish loads");
-    let (w, tanks) = end_game_in(g, &[(Kind::Building, "RADR", 0)], true, 3);
+    let (w, tanks) = end_game_in(g, &[(Kind::Building, "SCANNER", 0)], true, 3);
     assert!(
-        glasnost_sim::combat::weapon::armed(&w, of(&w, 1, "RADR")[0]),
+        glasnost_sim::combat::weapon::armed(&w, of(&w, 1, "SCANNER")[0]),
         "the defence is armed"
     );
     assert!(
         sent_off(&w, &tanks).is_empty(),
         "no wave of three against it"
     );
-    let (w, tanks) = end_game(&[(Kind::Building, "RADR", 0)]);
+    let (w, tanks) = end_game(&[(Kind::Building, "SCANNER", 0)]);
     assert_eq!(sent_off(&w, &tanks), tanks, "an unarmed one: all go");
 }
 
@@ -2587,7 +2616,7 @@ fn a_scout_explores_the_houses_own_side() {
     w.tick = g.world.tick;
     let far: Vec<ObjectId> = free_cells(&w, glasnost_map::CellXY::new(yard.x, yard.y + 10), 2)
         .into_iter()
-        .map(|c| testkit::spawn(&mut w, Kind::Vehicle, "GUNR", 0, c, 0))
+        .map(|c| testkit::spawn(&mut w, Kind::Vehicle, "GUNNER", 0, c, 0))
         .collect();
     let d2 = |a: glasnost_map::CellXY, b: glasnost_map::CellXY| {
         i64::from(a.x - b.x).pow(2) + i64::from(a.y - b.y).pow(2)
@@ -2650,14 +2679,14 @@ fn no_attack_order_to_an_aircraft_with_no_ammunition() {
             &fixture::setup(5),
         )
         .expect("loads");
-        let pad = testkit::spawn(&mut w, Kind::Building, "HPAD", 0, fixture::at(-16, 4), 0);
+        let pad = testkit::spawn(&mut w, Kind::Building, "HELIPAD", 0, fixture::at(-16, 4), 0);
         testkit::run(&mut w, 2);
         let t = w.rules().index_of(Kind::Aircraft, "JET").unwrap();
         let jet = objects::create(&mut w, Kind::Aircraft, t, Some(HouseId(0)));
         glasnost_sim::econ::release::release(&mut w, pad, jet);
         assert!(w.obj(jet).is_some_and(|o| o.on_map), "made at its pad");
         w.obj_mut(jet).unwrap().combat.ammo = ammo;
-        let foe = testkit::spawn(&mut w, Kind::Vehicle, "GUNR", 1, fixture::at(-12, 4), 0);
+        let foe = testkit::spawn(&mut w, Kind::Vehicle, "GUNNER", 1, fixture::at(-12, 4), 0);
         shroud::area_reveal(
             &mut w,
             HouseId(0),
@@ -2691,12 +2720,12 @@ fn a_spent_aircraft_on_its_way_back_is_not_sent_again() {
         &fixture::setup(5),
     )
     .expect("loads");
-    let pad = testkit::spawn(&mut w, Kind::Building, "HPAD", 0, fixture::at(-16, 4), 0);
+    let pad = testkit::spawn(&mut w, Kind::Building, "HELIPAD", 0, fixture::at(-16, 4), 0);
     testkit::run(&mut w, 2);
     let t = w.rules().index_of(Kind::Aircraft, "JET").unwrap();
     let jet = objects::create(&mut w, Kind::Aircraft, t, Some(HouseId(0)));
     glasnost_sim::econ::release::release(&mut w, pad, jet);
-    let foe = testkit::spawn(&mut w, Kind::Vehicle, "GUNR", 1, fixture::at(-9, 4), 0);
+    let foe = testkit::spawn(&mut w, Kind::Vehicle, "GUNNER", 1, fixture::at(-9, 4), 0);
     w.obj_mut(foe).unwrap().health = 10_000;
     shroud::area_reveal(
         &mut w,
@@ -2762,8 +2791,8 @@ fn a_move_toward_a_removed_object_leaves_the_unit_idle() {
     let mut w = g.world.clone();
     let yard = w.obj(of(&w, 0, "YARD")[0]).unwrap().pos.cell();
     let cells = free_cells(&w, glasnost_map::CellXY::new(yard.x, yard.y + 8), 2);
-    let tank = testkit::spawn(&mut w, Kind::Vehicle, "GUNR", 0, cells[0], 0);
-    let goal = testkit::spawn(&mut w, Kind::Vehicle, "GUNR", 0, cells[1], 0);
+    let tank = testkit::spawn(&mut w, Kind::Vehicle, "GUNNER", 0, cells[0], 0);
+    let goal = testkit::spawn(&mut w, Kind::Vehicle, "GUNNER", 0, cells[1], 0);
     let o = w.obj_mut(tank).unwrap();
     o.beh.current = Some(glasnost_sim::rules::Behaviour::Move);
     o.dest = Some(Target::Object(goal));
@@ -2802,12 +2831,12 @@ fn a_disguised_enemy_is_not_attacked() {
     let gunr = g
         .world
         .rules()
-        .index_of(Kind::Vehicle, "GUNR")
-        .expect("GUNR");
+        .index_of(Kind::Vehicle, "GUNNER")
+        .expect("GUNNER");
     let attacked = |disguised: bool, blink: bool| {
         let mut w = g.world.clone();
-        testkit::spawn(&mut w, Kind::Vehicle, "GUNR", 0, mine, 0);
-        let enemy = testkit::spawn(&mut w, Kind::Vehicle, "GUNR", 1, theirs, 0);
+        testkit::spawn(&mut w, Kind::Vehicle, "GUNNER", 0, mine, 0);
+        let enemy = testkit::spawn(&mut w, Kind::Vehicle, "GUNNER", 1, theirs, 0);
         testkit::run(&mut w, 1);
         while w.tick % 15 != 0 {
             testkit::run(&mut w, 1);
