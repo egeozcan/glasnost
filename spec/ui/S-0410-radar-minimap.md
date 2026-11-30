@@ -2,13 +2,13 @@
 id: S-0410
 title: Radar and minimap (when radar is available, what the radar map shows and how it is coloured)
 topic: ui
-revision: 24
+revision: 30
 sources-class: [decomp, design]
 status: approved
 approved-by: Claude (delegated by project lead)
-approved-on: 2026-11-29
+approved-on: 2026-11-30
 measurements: []
-requests: [Q-0110, Q-0112, Q-0277, Q-0331, Q-0417, Q-0480, Q-3441, Q-3442]
+requests: [Q-0110, Q-0112, Q-0277, Q-0331, Q-0417, Q-0480, Q-3441, Q-3442, Q-3457]
 supersedes: []
 ---
 
@@ -385,20 +385,25 @@ house as S-0409 defines (Terms); a gap field that is not hostile to *H* is a *fr
 | Cell condition, in precedence order | Point colour |
 |---|---|
 | The cell holds a terrain object (such as a tree). | The fixed pale yellow of the Constants. |
-| The cell has a bridge that counts as a bridge here. | The frame radar colour (Terms) of the bridge's sprite, image frame 0 (low confidence). Which cells count as having a bridge here is not established: either every cell with a bridge-part overlay, or only a cell that carries a high bridge deck (Open questions, scenario R6 part F). A bridge-part overlay in a cell that does not count proceeds to the overlay test below. |
+| The cell is a high-bridge cell (S-0211, claim 15). | The frame radar colour (Terms) of image frame 0 of the sprite of the overlay type at list position 24 (counted from 0), with the colour as stored (no channel exchange). This holds for each of the four cells that a high bridge marks, whichever high-bridge overlay marked the cell, whatever overlay the cell itself holds, and for a cell that several high bridges mark. If that overlay type has no loaded sprite, or its sprite has no image frame 0, the colour is (0, 0, 0); our engine gives the same when the overlay type list has fewer than 25 types (design). A cell that no intact high bridge marks proceeds to the rows below like any other cell: a low-bridge cell that no high bridge marks, for example, or a cell of a destroyed high bridge that no other intact high bridge marks (S-0211, claim 15 (d)). |
 | The cell has an overlay at list position 239. | The overlay counts as absent, whatever its type (a resource included); proceed to the tile-colour row. |
 | The cell has a resource overlay at any other list position. | The resource's sprite radar colour at the cell's own image frame, with the colour as stored; if the resource type has no sprite, the fixed grey-yellow of the Constants. |
 | The cell has any other overlay. | The overlay's own sprite colour, using the image frame and channel order that table T1 of Edge cases gives for its list position (low confidence, Open questions, `quirks.overlay_list_position_rules`). An overlay type without a loaded sprite gives (0, 0, 0). |
 | None of the conditions above applies. | The first tile radar colour of the tile cell that the cell shows (S-0010, claim 20; the second tile radar colour has no effect on the radar), taken from the image variant the cell shows. For each channel *c*, the value is ⌊trunc(min(*c* · *f*, 255)) / 2⌋ (Formulas F7; *f* is the theater brightness of the Constants). When the tile image has no tile radar colour for the cell's sub-tile, the point colour is the fixed dark grey of the Constants, not scaled and not halved. |
 
 The halving belongs to the tile colour only: the other colours are used as given. The point colours are then scaled into the terrain picture (claim 5).
-   - Backing: `measurable` (scenario R6, parts A to G). Missing overlay sprites and unavailable
-     sprite image frames giving black are `unmeasured`: R6 B removes a resource sprite and
-     tests its different fallback, but no part removes a non-resource sprite or selects an
-     unavailable image frame
-   - Confidence: medium for the tile colour, its brightness and halving, and for the order of the
-     cases; low for the bridge and overlay cases, the image-frame rule, the channel exchange and the
-     fallback cases (the colour cases are not yet confirmed by observation)
+   - Backing: `measurable` (scenario R6, parts A to G; the bridge row in part F). Missing overlay
+     sprites and unavailable sprite image frames giving black are `unmeasured`: R6 B removes a
+     resource sprite and tests its different fallback, but no part removes a non-resource sprite or
+     selects an unavailable image frame. The fewer-than-25-types case is a design choice
+   - Confidence: high for the bridge row on the cells that intact high bridges mark at map load:
+     that every such cell takes it, the sprite at list position 24, image frame 0 and the stored
+     channel order. Medium for the cells after a high bridge is destroyed or rebuilt, which S-0211
+     claim 15 (d) rates medium. The (0, 0, 0) fallbacks of the bridge row are outside the high item
+     and rated low with the other fallback cases. Medium for the tile colour, its brightness and
+     halving, and for the order of the cases. Low for the overlay cases, the image-frame rule, the
+     channel exchange and the fallback cases (these overlay and fallback colours are not yet
+     confirmed by observation)
 
 10. **Flash under attack.** An object of the house *H* whose radar map is shown, while its radar flash countdown runs
     (claim 16) is drawn with its
@@ -601,17 +606,18 @@ The halving belongs to the tile colour only: the other colours are used as given
     counted from 0, hold the image frame's frame radar colour (Terms): red, green and blue in that
     order, each an unsigned 8-bit channel value. Byte 15 is not read for the radar and has no effect
     on it. The triple is used as stored, 8 bits per channel and with no palette lookup, for every
-    sprite that claim 9 takes a frame radar colour from: an overlay's, a resource's and a bridge's
-    (for a bridge, the image frame and the cells stay as claim 9 gives them). Where claim 9 and
+    sprite that claim 9 takes a frame radar colour from: an overlay's, a resource's and the bridge
+    row's (for which claim 9 gives the sprite, the image frame and the cells). Where claim 9 and
     table T1 exchange the green and blue channels for an overlay, the exchange acts on this stored
     triple. The radar reads only the entry, never the image frame's pixel data, so an image frame
     with no pixel data gives the colour that its entry stores. An image frame that the file does not
     have gives (0, 0, 0) (Terms), with claim 9's backing for that case.
     - Backing: `measurable` (scenario R16)
     - Confidence: high for the bytes, the channel order, the absent palette lookup and the empty
-      image frame, for overlay and resource sprites. Medium for byte 15 having no effect. For a
-      bridge sprite the same layout holds at medium, and which image frame and cells apply keeps
-      claim 9's low confidence
+      image frame, for overlay and resource sprites. Medium for byte 15 having no effect. High also
+      for the bytes, the channel order and the absent palette lookup of the sprite of claim 9's
+      bridge row (R16's bridge cells); which sprite, image frame and cells apply is claim 9's, at
+      its confidence
 
 **Table C1. Radar cursor frames** (claims 12 and 13). Ranges are inclusive. The ordinary
 rows apply only to actions admitted by claim 12. Shroud affects the presentation choice,
@@ -1193,14 +1199,15 @@ cannot reach its distinguishing states is recorded as inconclusive, not as confi
   *radar colour*; so with the same tile colours, the snow theater is never lighter than the others
   in any channel. Falsified if the colours differ by one or more steps from this,
   if the second tile radar colour is the one shown, or if the factor differs per theater from the
-  Constants. Part B (other cases, one cell each, in a theater whose brightness is 1): ore and
-  gems, a bridge, a wall, a lone tree, a resource whose type has no sprite (override section), and
-  a tile cell whose sub-tile has no tile radar colour (a test tile with a missing cell). Expected: each
-  shows the case of claim 9: the tree the pale yellow, the imageless resource the grey-yellow, the
-  colourless tile cell the dark grey, none of them halved; the others as the overlay or bridge
-  sprite gives. Falsified if one differs, or if a halved value shows for a non-tile case. Part C
-  (order of cases): a tree standing on a resource cell, and a tree on a bridge. Expected: the pale
-  yellow in both. Falsified if the resource or bridge colour shows. Part D (variant): named test
+  Constants. Part B (other cases, one cell each, in a theater whose brightness is 1): ore and gems,
+  a high-bridge cell, a low-bridge cell, a wall, a lone tree, a resource whose type has no sprite
+  (override section), and a tile cell whose sub-tile has no tile radar colour (a test tile with a
+  missing cell). Expected: each shows the case of claim 9: the tree the pale yellow, the imageless
+  resource the grey-yellow, the colourless tile cell the dark grey, none of them halved; the others
+  as the overlay rows or the bridge row give. Falsified if one differs, or if a halved value shows
+  for a non-tile case. Part C (order of cases): a tree standing on a resource cell, and a tree on a
+  high-bridge cell. Expected: the pale yellow in both. Falsified if the resource or bridge colour
+  shows. Part D (variant): named test
   files for a tile whose plain image and variant “a” have different first tile radar colours and
   whose plain-image tile-cell flag has the alternate-image mark clear. Place the tile on cells
   whose coordinates make the ordinary variant pattern of S-0010 claim 13 select both image 0
@@ -1214,12 +1221,36 @@ cannot reach its distinguishing states is recorded as inconclusive, not as confi
   overlay type placed at a position of the first three ranges of T1 takes the cell's own image
   frame, its colour as stored, and an overlay at position 239 (a resource overlay included) shows
   the tile colour; falsified if not. The averaging is measured in R3 part D.
-  Part F (the bridge case, claim 9; low confidence): one cell of a low bridge and one cell of a
-  high bridge (S-0104), each on flat ground, in a theater whose brightness is 1. Observable: the
-  pixel colour of each cell. Expected: the frame radar colour of the bridge's sprite, image frame
-  0, for both; falsified if one shows another colour. A differing result may concern bridge
-  membership, image-frame choice or channel order: record all competing colours and do not
-  infer that membership alone is wrong.
+  Part F (the bridge case, claim 9): named test art gives the overlay types at list positions 24,
+  25, 237 and 238, every overlay type that the low bridge's cells hold (its piece types, S-0202
+  formula *Bridge piece type*, and its end types) and a test overlay type (at a position outside
+  table T1) each a sprite whose image frames store triples (claim 17). Every channel value of these
+  triples is a multiple of 8, and every two triples of these sprites differ in at least one channel
+  value, so that they also differ at display precision (Terms, *radar colour*). The position-24
+  sprite's image frame 0 has green and blue values that differ, and its triple with green and blue
+  exchanged matches no other triple. Every cell of this part other than a high-bridge overlay's own
+  cell has an overlay data value (glossary) of 2 or more that is an image frame of each of these
+  sprites, so that its own image frame differs from image frames 0 and 1; a high-bridge overlay's
+  own cell has the data value of an intact section state for its type (S-0511, Terms, *section
+  state*), as the map's data stream gives it (S-0009 claim 13); where that value is 0, only the
+  other marked cells separate image frame 0 from the cell's own image frame. In a theater whose
+  brightness is 1, on flat ground, map-placed: one high bridge of each of the four types (the types
+  at 25 and 238 mark west-running cells, S-0211 claim 15); a cell that a bridge of the position-237
+  type and a bridge of the position-238 type both mark, in one map with the 237 overlay first in the
+  map's overlay order and in a second map with the 238 overlay first; a marked cell that is not a
+  bridge overlay's own cell and holds the test overlay; and a low bridge with all its cells, none
+  marked by a high bridge. Observable: the radar pixel colour of each of these cells, read as in
+  R16. Expected: every marked cell of all four bridges, the doubly marked cell in both maps and the
+  marked cell with the test overlay show image frame 0 of the position-24 sprite, channels as
+  stored. Each low-bridge cell shows the colour that the overlay rows give for its own overlay
+  (table T1), never the position-24 colour. Then destroy the position-24 bridge by human force-fire:
+  each of its formerly marked cells that no other intact high bridge marks shows the colour that the
+  rows below the bridge row give for what the cell then holds (the tile colour when it holds no
+  overlay); medium confidence, S-0211 claim 15 (d). Falsified if a marked cell shows its own
+  overlay's colour, the colour of the sprite of the bridge that marked it (positions 25, 237 or
+  238), the position-24 sprite's colour at the cell's own image frame or at another image frame,
+  exchanged green and blue, if the doubly marked cell differs between the two maps, if a low-bridge
+  cell shows the position-24 colour, or if a destroyed bridge's unmarked cell keeps it.
   Part G (terrain changes): in separate fully explored cells, destroy a lone tree by human
   force-fire, harvest a resource cell until its overlay disappears, and destroy a bridge by
   human force-fire. Capture every drawn frame and record the cell's current terrain and overlay
@@ -1489,26 +1520,33 @@ cannot reach its distinguishing states is recorded as inconclusive, not as confi
 - **R16 (claim 17; Q-3442).** Common setup. Named test art: one test sprite file for a test overlay
   type (not at a list position of table T1) and one for a test resource type, each with several
   image frames whose entries store invented, distinct values in bytes 12, 13 and 14 (for example
-  (200, 40, 8), (8, 200, 40), (40, 8, 200)), and one image frame with no pixel data. A test bridge
-  sprite stores a distinct triple in image frame 0 and other triples in its other image frames. Byte
-  15 is 0 in one run and 255 in another. Place each overlay and resource kind in explored cells
-  whose image frames select each test frame, and a high bridge on flat ground, in a theater whose
+  (200, 40, 8), (8, 200, 40), (40, 8, 200)), and one image frame with no pixel data. The sprite of
+  the overlay type at list position 24 (named test art) stores a distinct triple in image frame 0
+  and other triples in its other image frames. This position-24 sprite (the bridge sprite) stores
+  its triples in bytes 12, 13 and 14 of its entries like the other test sprites. Each of its triples
+  has three distinct channel values, each a multiple of 8, and no triple of it equals another of its
+  triples, nor another of its triples with green and blue exchanged, so that an exchanged channel
+  cannot read as another image frame. Byte 15 is 0 in one run and 255 in another, in every test
+  sprite of this scenario, the bridge sprite included. Place each overlay and resource kind in
+  explored cells whose image frames select each test frame, and a high bridge of that type on flat
+  ground whose marked cells other than its own cell have an overlay data value (glossary) of 2 or
+  more, as in R6 part F, that names another of its image frames, the bridge sprite's channel values
+  being multiples of 8 and its triples differing in at least one channel value, in a theater whose
   brightness is 1. Observable: the colour of each cell's radar pixels, at display precision, read as
   in R6: at a scale of 2 or more, at pixels whose footprint lies inside one cell, so that no mean of
   claim 5 mixes colours. Expected: for the overlay and resource cells, the stored triple read as
   red, green, blue and converted to display precision (Terms, *radar colour*), the same in both
   runs, and the stored colour for the image frame with no pixel data. For the bridge cells, image
-  frame 0's triple read the same way (claim 9, low confidence). Falsified by an exchanged or
-  palette-derived channel, a change with byte 15, (0, 0, 0) for the image frame with no pixel data.
-  A bridge cell that shows another of the bridge sprite's triples concerns claim 9's image-frame
-  choice, not the byte layout, and a bridge cell showing a tile colour concerns which cells count as
-  a bridge (R6 part F).
+  frame 0's triple read the same way (claim 9). Falsified by an exchanged or palette-derived
+  channel, a change with byte 15, (0, 0, 0) for the image frame with no pixel data. A bridge cell
+  that shows another of the bridge sprite's triples concerns claim 9's image-frame choice, not the
+  byte layout, and a bridge cell showing a tile colour concerns claim 9's bridge row (R6 part F).
 
 ## Open questions
 
-Q-3441 and Q-3442 are answered by claims 16 and 17. No requested part remains open; scenarios R15
-and R16 are proposed, not run. Claim 17 describes the sprite file's format, so a later formats
-spec for that file may take it over.
+Q-3441 and Q-3442 are answered by claims 16 and 17, and Q-3457 by claim 9's bridge row. No requested
+part remains open; scenarios R15, R16 and R6 part F are proposed, not run. Claim 17 describes the
+sprite file's format, so a later formats spec for that file may take it over.
 
 Q-0480 is answered jointly: S-0110 claim 8 already owns the shroud candidates for both
 height signs; claim 6 here explicitly applies them to radar shroud and friendly-gap tests,
@@ -1533,17 +1571,12 @@ within skirmish scope.
 - Claim 9, overlay positions (low confidence, scenario R6 part E): table T1 of Edge cases gives the
   original's position rules as the evidence shows them: they cover overlay types that are not
   resources (a resource overlay always uses the cell's own image frame and its colour as stored),
-  and the exclusion of position 239 covers every overlay type. They are fixed positions in the
-  list order, so which stock types they are is the importer's concern. Whether the bridge case
-  also exchanges the green and blue channels is not established. Whether the bridge case of
-  claim 9 covers the cells of a low bridge as well as those of a high one is not established either
-  (scenario R6 part F).
+  and the exclusion of position 239 covers every overlay type. They are fixed positions in the list
+  order, so which stock types they are is the importer's concern.
 - Claim 7's remaining underground and radar-invisible veterancy-ability exceptions under
   sensor coverage are not fully specified here. Scenario R9 part C records them. The necessary
   own-sensor condition for another house's fully cloaked object is resolved by S-0516 claim 27
   and R9 part D, not an alliance bypass.
-- Whether a bridge cell's colour (claim 9) is taken from image frame 0 of the bridge's sprite, as
-  the evidence so far suggests, or from the cell's own image frame (scenario R6 part F).
 - Whether the terrain picture follows changes from tree destruction, resource harvesting and
   bridge destruction without a stale drawn frame: R6 part G tests claim 5's current-state
   assumption. The extent of internal redrawing is not specified; only the resulting pixels matter.
