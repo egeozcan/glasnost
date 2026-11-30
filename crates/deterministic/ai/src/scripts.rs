@@ -185,7 +185,7 @@ pub const REGISTRY: &[Entry] = &[
         id: vanguard::ID,
         key: "vanguard",
         name: "Vanguard",
-        about: "glasnost_ai::vanguard: rules-adaptive economy and vehicle scoring, active scouting, smart air sniping, forward staging, and sim-safe focus-fire, pullback and standoff micro",
+        about: "glasnost_ai::vanguard: rules-adaptive economy and vehicle scoring, smart air sniping, and sim-safe focus-fire, pullback and standoff micro",
     },
 ];
 

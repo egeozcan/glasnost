@@ -19,25 +19,21 @@
 //!   `Hold::Player` resumes) from `SimRules` (handling standard, gattling and
 //!   spawner/rocket weapons, warhead versus tables, splash, range, speed, and
 //!   anti-air needs), switching from credit efficiency to build-time throughput
-//!   when rich; throttles infantry factory spend once a vehicle factory stands so infantry
-//!   never starve tank production.
-//! - **Active scouting & smart aircraft targeting:** sends one fast/cheap unit
-//!   to explore the nearest unexplored enemy start for live vision (fog of war
-//!   is off in skirmish), and aims idle rearmed aircraft at high-ROI targets
-//!   (harvesters, damaged high-value vehicles, key base buildings).
-//! - **Tactical army controller & sim-safe micro:** rallies non-guard units at
-//!   a forward staging cell, launches decisive strikes based on ground-only
-//!   force ratios with local-threat recall, applies in-range-only focus fire
-//!   with overkill splitting and switch hysteresis, pulls back actively
-//!   targeted wounded high-value vehicles behind healthy allies or to repair
-//!   depots, kites reloading standoff artillery, guards active micro units from
-//!   `Brain::defend` on every tick, and spreads units across unseen grid cells
-//!   in the endgame.
+//!   when rich; throttles infantry factory spend once a vehicle factory
+//!   stands so infantry never starve tank production.
+//! - **Smart aircraft targeting:** aims idle rearmed aircraft at high-ROI
+//!   targets (harvesters, damaged high-value vehicles, key base buildings).
+//! - **Tactical army controller & sim-safe micro:** launches decisive strikes
+//!   based on ground-only force ratios with local-threat recall, applies
+//!   in-range-only focus fire with overkill splitting and switch hysteresis,
+//!   pulls back actively targeted wounded high-value vehicles behind healthy
+//!   allies or to repair depots, kites reloading standoff artillery, guards
+//!   active micro units from `Brain::defend` on every tick, and spreads units
+//!   across unseen grid cells in the endgame.
 //!
 //! **Fair play & determinism.** Reads only `Script::seen_enemies` (shroud,
-//! cloak, disguise and alliance filtered), `in_view`-filtered occupancy,
-//! explored resource cells, map start waypoints, and the house's own state and
-//! rules. Pure integer and `F64` arithmetic; zero floats; deterministic
+//! cloak, disguise and alliance filtered), explored resource cells, map start
+//! waypoints, and the house's own state and rules. Pure integer and `F64` arithmetic; zero floats; deterministic
 //! `BTreeMap`/`BTreeSet` containers; passes `Brain::filter_orders` and respects
 //! `PENDING_LIMIT`.
 
@@ -128,12 +124,6 @@ const GLASS_CANNON_HP: i32 = 350; // nocite: design: own AI (Vanguard)
 /// long-range artillery.
 const GLASS_CANNON_DEN: usize = 4; // nocite: design: own AI (Vanguard)
 
-/// Forward staging distance from home toward the enemy start, in cells.
-const STAGE_DIST: i32 = 8; // nocite: design: own AI (Vanguard)
-
-/// Deadband radius around the staging point so rallied units do not oscillate.
-const STAGE_DEADBAND: i64 = 3; // nocite: design: own AI (Vanguard)
-
 /// Local radius (cells) around strike units used for local-threat recall.
 const LOCAL_THREAT_RADIUS: i64 = 18; // nocite: design: own AI (Vanguard)
 
@@ -172,9 +162,6 @@ const KITE_STEP: i32 = 5; // nocite: design: own AI (Vanguard)
 
 /// Ticks a kiting artillery unit is protected from `Brain::defend`.
 const KITE_GUARD_TICKS: i32 = 30; // nocite: design: own AI (Vanguard)
-
-/// Ticks a scout order is protected from `Brain::defend`.
-const SCOUT_GUARD_TICKS: i32 = 120; // nocite: design: own AI (Vanguard)
 
 /// Scale factor for fixed-point integer ratios (1000 = 1.0).
 const SCALE: i128 = 1000; // nocite: design: own AI (Vanguard)
@@ -235,12 +222,8 @@ pub struct Tuning {
     pub beside: bool,
     /// Whether active building repair is enabled.
     pub repair: bool,
-    /// Whether an early scout explores enemy starts.
-    pub scout: bool,
     /// Whether smart aircraft targeting is enabled.
     pub air_snipe: bool,
-    /// Whether forward staging is enabled.
-    pub staging: bool,
     /// Whether in-range focus fire is enabled.
     pub focus_fire: bool,
     /// Whether targeted wounded pullback and reload-window artillery kiting run.
@@ -277,9 +260,7 @@ pub fn tuning(level: AiDifficulty) -> Tuning {
             infantry_throttle: false,
             beside: false,
             repair: false,
-            scout: false,
             air_snipe: false,
-            staging: false,
             focus_fire: false,
             advanced_micro: false,
             hunts: false,
@@ -307,9 +288,7 @@ pub fn tuning(level: AiDifficulty) -> Tuning {
             infantry_throttle: true,
             beside: false,
             repair: true,
-            scout: false,
             air_snipe: true,
-            staging: false,
             focus_fire: true,
             advanced_micro: false,
             hunts: true,
@@ -337,9 +316,7 @@ pub fn tuning(level: AiDifficulty) -> Tuning {
             infantry_throttle: true,
             beside: true,
             repair: true,
-            scout: false,
             air_snipe: true,
-            staging: false,
             focus_fire: true,
             advanced_micro: true,
             hunts: true,
@@ -468,8 +445,6 @@ pub struct Vanguard {
     /// Actors under active Vanguard micro protection (`actor -> expire_tick`)
     /// so `Brain::defend` cannot clobber them on non-think ticks.
     micro_guard: BTreeMap<ObjectId, i32>,
-    /// Active early scout exploring enemy start positions.
-    scout: Option<ObjectId>,
     /// Cached ruleset fact: whether this house's refinery grants a free harvester.
     free_harv_refinery: bool,
 }
@@ -582,7 +557,6 @@ impl Vanguard {
             eyes,
             army: Army::default(),
             micro_guard: BTreeMap::new(),
-            scout: None,
             free_harv_refinery,
         }
     }
@@ -1309,92 +1283,7 @@ impl Vanguard {
         }
     }
 
-    /// Pillar 3.1: Early active scout to uncover unexplored enemy start
-    /// waypoints (and thus gain permanent live vision since fog of war is off).
-    fn manage_scout(
-        &mut self,
-        w: &World,
-        home: CellXY,
-        army: &[ObjectId],
-        busy: &BTreeSet<ObjectId>,
-        out: &mut Vec<Order>,
-    ) {
-        let house = self.eyes.house;
-        // Validate existing scout.
-        self.scout = self
-            .scout
-            .filter(|&id| w.obj(id).is_some_and(|o| o.on_map && o.health > 0));
-        let unexplored_start = self
-            .eyes
-            .enemy_starts(w)
-            .into_iter()
-            .filter(|&s| !shroud::explored(w, house, s))
-            .min_by_key(|&s| (dist2(s, home), s.y, s.x));
-        let Some(target_start) = unexplored_start else {
-            self.scout = None;
-            return;
-        };
-        if let Some(s) = self.scout {
-            if !self.army.out.contains(&s) && !busy.contains(&s) {
-                self.micro_guard
-                    .insert(s, w.tick.saturating_add(SCOUT_GUARD_TICKS));
-                if idle(w, s) {
-                    out.push(Order::Behaviour {
-                        actor: s,
-                        behaviour: Behaviour::Move,
-                        attack_move: false,
-                        target: None,
-                        dest: Some(Target::Cell(target_start)),
-                    });
-                }
-            }
-            return;
-        }
-        // Designate one cheap/fast idle unit once we have at least 2 army units.
-        // nocite: design: own AI (Vanguard): wait for at least 2 units before scouting
-        if army.len() < 2 {
-            return;
-        }
-        let pick = army
-            .iter()
-            .copied()
-            .filter(|&id| !self.army.out.contains(&id) && !busy.contains(&id) && idle(w, id))
-            .filter(|&id| {
-                let Some(o) = w.obj(id) else { return false };
-                let Some(u) = w.rules().unit(o.kind, o.type_index) else {
-                    return false;
-                };
-                match self.eyes.reach_region(w, id) {
-                    Some(r) => regions::reach_in(w, target_start, u.zone) == Reach::Region(r),
-                    None => true,
-                }
-            })
-            .min_by_key(|&id| {
-                let Some(o) = w.obj(id) else {
-                    return (i32::MAX, std::cmp::Reverse(0), id);
-                };
-                let speed = w.rules().unit(o.kind, o.type_index).map_or(0, |u| u.speed);
-                (
-                    production::cost_field(w, tech::type_of(o)),
-                    std::cmp::Reverse(speed),
-                    id,
-                )
-            });
-        if let Some(s) = pick {
-            self.scout = Some(s);
-            self.micro_guard
-                .insert(s, w.tick.saturating_add(SCOUT_GUARD_TICKS));
-            out.push(Order::Behaviour {
-                actor: s,
-                behaviour: Behaviour::Move,
-                attack_move: false,
-                target: None,
-                dest: Some(Target::Cell(target_start)),
-            });
-        }
-    }
-
-    /// Pillar 3.2: Smart aircraft targeting — replaces idle rearmed aircraft
+    /// Pillar 3: Smart aircraft targeting — replaces idle rearmed aircraft
     /// attack orders in-place to prioritize harvesters, wounded high-cost
     /// vehicles/artillery, and key production/economy buildings.
     fn smart_aircraft(&self, w: &World, enemies: &[(ObjectId, CellXY)], out: &mut Vec<Order>) {
@@ -1482,9 +1371,9 @@ impl Vanguard {
         }
     }
 
-    /// Pillar 4: Forward staging, strike launch/reinforcement, local-threat
-    /// recall, sim-safe focus fire, targeted wounded pullback, reload-window
-    /// artillery kiting, and spread endgame cleanup.
+    /// Pillar 4: Strike launch/reinforcement, local-threat recall, sim-safe
+    /// focus fire, targeted wounded pullback, reload-window artillery kiting,
+    /// and spread endgame cleanup.
     fn command(
         &mut self,
         w: &World,
@@ -1507,10 +1396,6 @@ impl Vanguard {
         if self.army.striking && self.army.out.is_empty() {
             self.army.striking = false;
             self.army.ended = w.tick;
-        }
-
-        if t.scout {
-            self.manage_scout(w, home, &army, busy, out);
         }
 
         let enemy_ground_worth = self.army.ground_worth();
@@ -1573,13 +1458,12 @@ impl Vanguard {
             }
         }
 
-        // Gather idle home units (excluding scout and busy).
+        // Gather idle home units (excluding busy ones).
         let mut waiting: Vec<(i64, ObjectId)> = army
             .iter()
             .copied()
             .filter(|&id| {
                 !self.army.out.contains(&id)
-                    && Some(id) != self.scout
                     && !self.micro_guard.contains_key(&id)
                     && idle(w, id)
                     && !busy.contains(&id)
@@ -1610,29 +1494,6 @@ impl Vanguard {
         } else {
             enough_force && free_n > guard && edge_ok && floor_ok
         };
-
-        // Forward staging for idle non-guard home units when not launching.
-        if t.staging
-            && !goes
-            && waiting.len() > guard
-            && let Some(stage_cell) = self.staging_cell(w, home)
-        {
-            for &(_, id) in waiting.iter().skip(guard) {
-                let Some(o) = w.obj(id) else { continue };
-                let at = o.pos.cell();
-                if dist2(at, stage_cell) > STAGE_DEADBAND * STAGE_DEADBAND
-                    && same_region(w, id, stage_cell)
-                {
-                    out.push(Order::Behaviour {
-                        actor: id,
-                        behaviour: Behaviour::Move,
-                        attack_move: true,
-                        target: None,
-                        dest: Some(Target::Cell(stage_cell)),
-                    });
-                }
-            }
-        }
 
         // Launch strike or reinforce existing strike.
         let mut goals = Goals::new(&self.eyes, w, home, enemies, t.hunts);
@@ -1696,38 +1557,6 @@ impl Vanguard {
         }
     }
 
-    /// Computes a passable forward staging cell [`STAGE_DIST`] cells from
-    /// `home` toward the nearest enemy start (using only own shroud/in_view).
-    fn staging_cell(&self, w: &World, home: CellXY) -> Option<CellXY> {
-        let enemy_start = self
-            .eyes
-            .enemy_starts(w)
-            .into_iter()
-            .min_by_key(|&s| (dist2(s, home), s.y, s.x))?;
-        let dx = i64::from(enemy_start.x - home.x);
-        let dy = i64::from(enemy_start.y - home.y);
-        let len = (dx * dx + dy * dy).isqrt().max(1);
-        let target = CellXY::new(
-            home.x + (dx * i64::from(STAGE_DIST) / len) as i32,
-            home.y + (dy * i64::from(STAGE_DIST) / len) as i32,
-        );
-        let house = self.eyes.house;
-        let taken: BTreeSet<CellXY> = w
-            .objects
-            .values()
-            .filter(|o| o.on_map && o.kind == Kind::Building && crate::in_view(w, house, o.id))
-            .flat_map(|o| crate::cells_of(w, o))
-            .collect();
-        // nocite: design: own AI (Vanguard): spiral search up to 4 rings for clear staging cell
-        (0_i32..=4).find_map(|r| {
-            (-r..=r)
-                .flat_map(|oy| (-r..=r).map(move |ox| (ox, oy)))
-                .filter(|&(ox, oy)| ox.abs().max(oy.abs()) == r)
-                .map(|(ox, oy)| CellXY::new(target.x + ox, target.y + oy))
-                .find(|&c| w.cells.usable(c) && !taken.contains(&c))
-        })
-    }
-
     /// Targeted wounded pullback: pulls back high-value fast vehicles (<35% HP)
     /// ONLY when actively targeted by a seen enemy AND either a friendly repair
     /// depot exists or >= 2 healthy nearby allies can take aggro.
@@ -1773,7 +1602,6 @@ impl Vanguard {
             if !targeted.contains(&id)
                 || busy.contains(&id)
                 || self.micro_guard.contains_key(&id)
-                || Some(id) == self.scout
             {
                 continue;
             }
@@ -1917,7 +1745,6 @@ impl Vanguard {
             if busy.contains(&id)
                 || micro_acted.contains(&id)
                 || self.micro_guard.contains_key(&id)
-                || Some(id) == self.scout
             {
                 continue;
             }
@@ -2599,7 +2426,7 @@ impl AiScript for Vanguard {
         let w = view.world();
         let house = self.house();
         let mut out = AiScript::think(&mut self.brain, view, schedule, level, own.clone(), p);
-        // On EVERY tick (think and non-think), protect active micro/scout units
+        // On EVERY tick (think and non-think), protect active micro units
         // from being hijacked by Brain::defend.
         self.protect_micro_units(w, &mut out);
         if !schedule.thinks {
@@ -2654,12 +2481,12 @@ impl AiScript for Vanguard {
         // Pillar 2: Rules-driven vehicle/aircraft scoring & infantry throttling.
         self.optimize_production(w, t, by_land, wary, &mut out);
 
-        // Pillar 3.2: Smart aircraft sniping.
+        // Pillar 3: Smart aircraft sniping.
         if t.air_snipe {
             self.smart_aircraft(w, &enemies, &mut out);
         }
 
-        // Pillar 3.1 & Pillar 4: Scouting, staging, strike, focus fire & micro.
+        // Pillar 4: Strike, focus fire & micro.
         if acts {
             self.command(w, t, &enemies, &busy, &mut out);
         }
