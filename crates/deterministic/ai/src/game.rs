@@ -279,6 +279,7 @@ impl Game {
             .map(|s| match s.script() {
                 ScriptState::Default(b) => b,
                 ScriptState::Siege(s) => s.base(),
+                ScriptState::Vanguard(v) => v.base(),
             })
             .collect()
     }

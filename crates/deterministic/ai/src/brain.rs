@@ -323,6 +323,101 @@ impl Brain {
         self.think_from(w, p, None, thinks, AiDifficulty::Normal)
     }
 
+    /// Applies the brain's unit-safety filters to `out` (design: own AI,
+    /// #449): berserk units, aircraft out of ammunition, engaged gattling
+    /// spin, same-tick deploys, lifters, drainers, air-attack escapes,
+    /// bomber rounds, and mind-controller overload/swap guards. The brain's
+    /// own think runs it last, and pluggable scripts that append or modify
+    /// unit orders after [`AiScript::think`] call it so they keep every
+    /// engine invariant of the brain. Changes no internal counter; returns
+    /// how many attack orders the gattling guard removed, for the caller
+    /// to count.
+    pub(crate) fn filter_orders(&self, w: &World, out: &mut Vec<Order>) -> usize {
+        // spec: S-0214 claim 15 and S-0610 claim 6 (a berserk unit takes no orders: a person cannot give it one, so neither does the brain)
+        out.retain(|o| {
+            o.actor()
+                .is_none_or(|a| !glasnost_sim::psychic::berserk(w, a))
+        });
+        // design: no attack order and no attack move (from any part of the brain) to an aircraft with no ammunition left (S-0501 T1). The order is offered (S-0214 claim 6 (e)), and the aircraft takes off for it (S-0501 claim 8), ends its run without a shot (T1) and flies back to its pad, losing the service time; a person waits for it to rearm (M8 step A4 round 8, the lead's note 50: `defend` sent spent aircraft from their pads at intruders)
+        out.retain(|o| match o {
+            Order::Behaviour {
+                actor,
+                behaviour,
+                attack_move,
+                ..
+            } if *behaviour == Behaviour::Attack || *attack_move => {
+                w.obj(*actor).is_none_or(|x| x.kind != Kind::Aircraft)
+                    || glasnost_sim::air::ammo_left(w, *actor)
+            }
+            _ => true,
+        });
+        // S-0609 claims 5 and 11: no attack order at another object (from any part of the brain) to a gattling unit firing at its target, so it keeps its spin
+        let before = out.len();
+        out.retain(|o| match o {
+            Order::Behaviour {
+                actor,
+                behaviour: Behaviour::Attack,
+                target,
+                ..
+            } => {
+                !crate::gattling::engaged(w, *actor)
+                    || w.obj(*actor).is_some_and(|x| x.target == *target)
+            }
+            _ => true,
+        });
+        let kept = before - out.len();
+        // S-0213 claims 3 and 10: the deploy order queues unload, and a
+        // behaviour order of the same tick for the same actor determines
+        // that state whatever the issue order; a unit given the deploy order
+        // (`deployers`) takes no behaviour order in the same think, as a
+        // person who packs a unit up does not click it elsewhere in the same
+        // moment (M8 step B7).
+        let deploying: std::collections::BTreeSet<ObjectId> = out
+            .iter()
+            .filter_map(|o| match o {
+                Order::Deploy { actor } => Some(*actor),
+                _ => None,
+            })
+            .collect();
+        if !deploying.is_empty() {
+            out.retain(
+                |o| !matches!(o, Order::Behaviour { actor, .. } if deploying.contains(actor)),
+            );
+        }
+        // S-0607 claims 9 and 12: a lifter takes only the lifter part's orders, and a holding lifter only its drop (`lifter`)
+        out.retain(|o| crate::lifter::keeps_order(w, o));
+        // S-0608 claims 3 b and 12: a draining drainer takes no order (a move off the foundation ends the link), one on its way to drain only drain orders, and no second drainer goes for a building (`drain`)
+        crate::drain::filter_orders(w, out);
+        // design: own AI (#434): a unit on its way away from an air attacker takes only that move (`air_attack`)
+        out.retain(|o| self.special.air.keeps_order(w, o));
+        // design: own AI (#445): a jumpjet on its way round takes only that move, one sent home no attack and no attack-move, and one with a job no repeat of an order (`bomber`)
+        self.special.bomber.filter_orders(w, out);
+        // S-0601 claim 16: no attack order (from any part of the brain) to an unlimited controller one more victim would overload harmfully
+        out.retain(|o| match o {
+            Order::Behaviour {
+                actor,
+                behaviour: Behaviour::Attack,
+                target: Some(Target::Object(_)),
+                ..
+            } => {
+                glasnost_sim::mind::controller(w, *actor).is_none()
+                    || crate::mind::safe_more(w, *actor)
+            }
+            _ => true,
+        });
+        // S-0601 claims 2, 7 and 9: a capacity-1 controller that holds a victim may still fire its takeover weapon at a new target, and that takeover releases the victim back to its owner; no part of the brain sends one at capacity at another object with that weapon, as a person keeps the victim rather than swapping (our own design, PLAN §4.7; M8 seam trace 4: a controller swapped a plant and a tank back and forth while the army's attack on a near enemy sent it at whichever was the enemy's)
+        out.retain(|o| match o {
+            Order::Behaviour {
+                actor,
+                behaviour: Behaviour::Attack,
+                target: Some(t @ Target::Object(_)),
+                ..
+            } => !crate::mind::swaps_victim(w, *actor, *t),
+            _ => true,
+        });
+        kept
+    }
+
     /// The think as the default script of the registry
     /// ([`crate::scripts`]): on the given schedule (`thinks`: one of the
     /// house's think ticks) and at difficulty `level`, from the house's own
@@ -473,91 +568,10 @@ impl Brain {
             self.defend(w, &mut out);
         }
         mark(p, "ai:filters");
-        // spec: S-0214 claim 15 and S-0610 claim 6 (a berserk unit takes no orders: a person cannot give it one, so neither does the brain)
-        out.retain(|o| {
-            o.actor()
-                .is_none_or(|a| !glasnost_sim::psychic::berserk(w, a))
-        });
-        // design: no attack order and no attack move (from any part of the brain) to an aircraft with no ammunition left (S-0501 T1). The order is offered (S-0214 claim 6 (e)), and the aircraft takes off for it (S-0501 claim 8), ends its run without a shot (T1) and flies back to its pad, losing the service time; a person waits for it to rearm (M8 step A4 round 8, the lead's note 50: `defend` sent spent aircraft from their pads at intruders)
-        out.retain(|o| match o {
-            Order::Behaviour {
-                actor,
-                behaviour,
-                attack_move,
-                ..
-            } if *behaviour == Behaviour::Attack || *attack_move => {
-                w.obj(*actor).is_none_or(|x| x.kind != Kind::Aircraft)
-                    || glasnost_sim::air::ammo_left(w, *actor)
-            }
-            _ => true,
-        });
-        // S-0609 claims 5 and 11: no attack order at another object (from any part of the brain) to a gattling unit firing at its target, so it keeps its spin
-        let before = out.len();
-        out.retain(|o| match o {
-            Order::Behaviour {
-                actor,
-                behaviour: Behaviour::Attack,
-                target,
-                ..
-            } => {
-                !crate::gattling::engaged(w, *actor)
-                    || w.obj(*actor).is_some_and(|x| x.target == *target)
-            }
-            _ => true,
-        });
-        let kept = before - out.len();
+        let kept = self.filter_orders(w, &mut out);
         if kept > 0 {
             self.special.count_spins_kept(kept);
         }
-        // S-0213 claims 3 and 10: the deploy order queues unload, and a
-        // behaviour order of the same tick for the same actor determines
-        // that state whatever the issue order; a unit given the deploy order
-        // (`deployers`) takes no behaviour order in the same think, as a
-        // person who packs a unit up does not click it elsewhere in the same
-        // moment (M8 step B7).
-        let deploying: std::collections::BTreeSet<ObjectId> = out
-            .iter()
-            .filter_map(|o| match o {
-                Order::Deploy { actor } => Some(*actor),
-                _ => None,
-            })
-            .collect();
-        if !deploying.is_empty() {
-            out.retain(
-                |o| !matches!(o, Order::Behaviour { actor, .. } if deploying.contains(actor)),
-            );
-        }
-        // S-0607 claims 9 and 12: a lifter takes only the lifter part's orders, and a holding lifter only its drop (`lifter`)
-        out.retain(|o| crate::lifter::keeps_order(w, o));
-        // S-0608 claims 3 b and 12: a draining drainer takes no order (a move off the foundation ends the link), one on its way to drain only drain orders, and no second drainer goes for a building (`drain`)
-        crate::drain::filter_orders(w, &mut out);
-        // design: own AI (#434): a unit on its way away from an air attacker takes only that move (`air_attack`)
-        out.retain(|o| self.special.air.keeps_order(w, o));
-        // design: own AI (#445): a jumpjet on its way round takes only that move, one sent home no attack and no attack-move, and one with a job no repeat of an order (`bomber`)
-        self.special.bomber.filter_orders(w, &mut out);
-        // S-0601 claim 16: no attack order (from any part of the brain) to an unlimited controller one more victim would overload harmfully
-        out.retain(|o| match o {
-            Order::Behaviour {
-                actor,
-                behaviour: Behaviour::Attack,
-                target: Some(Target::Object(_)),
-                ..
-            } => {
-                glasnost_sim::mind::controller(w, *actor).is_none()
-                    || crate::mind::safe_more(w, *actor)
-            }
-            _ => true,
-        });
-        // S-0601 claims 2, 7 and 9: a capacity-1 controller that holds a victim may still fire its takeover weapon at a new target, and that takeover releases the victim back to its owner; no part of the brain sends one at capacity at another object with that weapon, as a person keeps the victim rather than swapping (our own design, PLAN §4.7; M8 seam trace 4: a controller swapped a plant and a tank back and forth while the army's attack on a near enemy sent it at whichever was the enemy's)
-        out.retain(|o| match o {
-            Order::Behaviour {
-                actor,
-                behaviour: Behaviour::Attack,
-                target: Some(t @ Target::Object(_)),
-                ..
-            } => !crate::mind::swaps_victim(w, *actor, *t),
-            _ => true,
-        });
         // design: own AI (#19): the memory notes, and the use counters count, only the orders given: those left after the filters, within the room the house's pending list has left (S-0213 claim 2: an order issued while the list is full is dropped; quirks.pending_order_limit)
         let room = if w.rules().quirks.pending_order_limit {
             let pending = w
