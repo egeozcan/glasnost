@@ -1499,7 +1499,7 @@ impl Live {
                     .unwrap_or(false)
             })
             .collect();
-        // spec: S-0110 claim 11 (the buildings in play at the start place their glows)
+        // spec: S-0110 claims 11 and 12 (the buildings in play at the start, or in a loaded game, place their glows in the game's order)
         let mut glows = super::glow::Glows::load(&rules, inputs.import, inputs.assets);
         glows.update(&world);
         let mut live = Self {
@@ -1881,8 +1881,8 @@ impl Live {
         self.sync_layers(true);
         self.sync_ground();
         self.synced = Some(self.world.tick);
-        // spec: S-0110 claim 11 (the glows of the buildings in play in the game put in place)
-        self.glows.update(&self.world);
+        // spec: S-0110 claims 11 and 12 (the glows of the buildings in play in the game put in place, in the order that game carries)
+        self.glows.rebuild(&self.world);
     }
 
     /// Whether the viewer sees playing animation `a`: every animation but a

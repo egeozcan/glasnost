@@ -112,10 +112,10 @@ impl Glows {
         }
     }
 
-    /// Brings the glows up to `world` after a logic step (or at the start,
-    /// a load or a rejoin): a glow stays while its building is on the map;
-    /// the glow of a glow-casting building new on the map is placed after
-    /// those already in play.
+    /// Brings the glows up to `world` after a logic step (or at the start):
+    /// a glow stays while its building is on the map; the glow of a
+    /// glow-casting building new in play is placed after those already in
+    /// play, in the game's update order.
     pub fn update(&mut self, world: &World) {
         let is_building = |id: &ObjectId| {
             world
@@ -129,9 +129,11 @@ impl Glows {
             return;
         }
         let rules = world.rules();
-        // spec: S-0110 claim 11 (order: several glows act in the order their objects entered play, earliest first)
-        // design: render (Q-3453): buildings new in the same step, at the start or after a load or rejoin, in object identifier order
-        for (id, o) in &world.objects {
+        // spec: S-0110 claim 12 (one order: a glow goes to the end when its object enters play; buildings take turns, so their glows are in their update order, S-0203 claim 3; same logic step: the order that step puts them into play; game start: the map's order of S-0203 claim 3)
+        for id in &world.update.order {
+            let Some(o) = world.objects.get(id) else {
+                continue;
+            };
             if !o.on_map || o.kind != SimKind::Building {
                 continue;
             }
@@ -163,6 +165,14 @@ impl Glows {
                 sprite,
             });
         }
+    }
+
+    /// Places the glows afresh from `world`, a game put in place (a load or
+    /// a rejoin): the order of the glows kept so far is dropped.
+    pub fn rebuild(&mut self, world: &World) {
+        // spec: S-0110 claim 12 (*Saved games*, *Our engine (design)*: the order is game state that a saved game and a joining client's state carry, so no client rebuilds it from anything else)
+        self.placed.clear();
+        self.update(world);
     }
 
     /// Whether simulation building type `type_index` casts a glow (its

@@ -327,6 +327,89 @@ fn glow_casting_buildings_light_the_battlefield_by_claim_11() {
     );
 }
 
+/// Puts created building `id` on the map at `cell` on its ground, complete
+/// (as `glasnost_sim::testkit::spawn` does for a new one), without a tick.
+fn put(w: &mut World, id: ObjectId, cell: CellXY) {
+    let p = Pos::centre(cell, 0);
+    let z = w.surface_at(p.x, p.y);
+    glasnost_sim::objects::place(w, id, Pos::new(p.x, p.y, z), 0);
+    glasnost_sim::econ::body::enter_idle(w, id, true);
+}
+
+/// Q-3453: two glow-casting buildings that enter play in one logic step
+/// act in the order that step puts them into play, which is their order in
+/// the game's update order, not their object numbers' order; and a game put
+/// in place (a rejoin or a load) shows the order that game carries, not the
+/// one the drawing kept.
+/// spec: S-0110 claim 12 (one order, appended at placement; *Same logic step*: the order in which
+/// that step puts them into play, their update order after it, S-0203 claims 3 and 4; *Saved
+/// games* and *Our engine (design)*: the order is game state that a saved game and a joining
+/// client's state carry, so no client rebuilds it from anything else); claim 6 (the glows act in
+/// order after every cover)
+#[test]
+fn glows_act_in_the_order_the_game_gives_by_claim_12() {
+    let mut g = glow_client();
+    let image = |rect: (u16, u16, u32, u32), v: u8| {
+        IndexedImage::new(rect.2, rect.3, vec![v; (rect.2 * rect.3) as usize]).unwrap()
+    };
+    let (ia, ib) = (image(RECT_A, 254), image(RECT_B, 64));
+    // A leaves play; its cell takes C, a second building of A's type.
+    let s = session_mut(&mut g.c);
+    let w = &mut s.play.game.world;
+    let a_cell = w.obj(g.a).expect("A").pos.cell();
+    glasnost_sim::objects::remove(w, g.a);
+    s.step();
+    let _ = g.c.frame();
+    // In one step: C (created after B, so its number is the higher) is
+    // placed first, then B.
+    let s = session_mut(&mut g.c);
+    let w = &mut s.play.game.world;
+    let powr = w.rules().index_of(Kind::Building, "POWR").unwrap();
+    let c = glasnost_sim::objects::create(w, Kind::Building, powr, Some(HouseId(1)));
+    assert!(g.b < c, "B's object number is the lower");
+    put(w, c, a_cell);
+    let p = Pos::centre(g.b_cell, 0);
+    glasnost_sim::objects::place(w, g.b, Pos::new(p.x, p.y, 104), 0);
+    glasnost_sim::econ::body::enter_idle(w, g.b, true);
+    s.step();
+    let _ = g.c.frame();
+    let s = session(&g.c);
+    let w = s.play.world();
+    let at = |id: ObjectId| w.update.order.iter().position(|o| *o == id);
+    assert!(at(c) < at(g.b), "the step put C into play before B");
+    let gc = expected_glow(w, c, 0, RECT_A, &ia);
+    let gb = expected_glow(w, g.b, 1, RECT_B, &ib);
+    let (c_first, b_first) = (alpha_with(s, &[gc, gb]), alpha_with(s, &[gb, gc]));
+    assert!(
+        c_first.contains(&128) && b_first.contains(&200) && c_first != b_first,
+        "the order shows where the glows overlap over unexplored ground"
+    );
+    assert!(
+        c_first == s.light_alpha(),
+        "same step: C acts first, then B"
+    );
+    // A game put in place whose update order holds B before C (as after C
+    // left play and entered it again): the drawing shows that order.
+    let s = session_mut(&mut g.c);
+    let bytes = s.play.game.save();
+    let w = &s.play.game.world;
+    let catalogue = w.catalogue.clone().expect("a catalogue");
+    let mut game =
+        glasnost_ai::game::Game::load(&bytes, w.rules_arc(), catalogue).expect("the game loads");
+    game.world.update.order.retain(|o| *o != c);
+    game.world.update.order.push(c);
+    s.replace_game(game);
+    let _ = g.c.frame();
+    let s = session(&g.c);
+    let w = s.play.world();
+    let gc = expected_glow(w, c, 0, RECT_A, &ia);
+    let gb = expected_glow(w, g.b, 1, RECT_B, &ib);
+    assert!(
+        alpha_with(s, &[gb, gc]) == s.light_alpha(),
+        "a game put in place: B acts first, then C, as that game's order gives"
+    );
+}
+
 /// #476 with design: render (#118, #112): a window draw that keeps its
 /// light alpha shows what a new draw shows with glows too: after a scroll
 /// across the glow, after a glow enters play and after one is removed (no
