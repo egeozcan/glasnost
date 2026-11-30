@@ -611,7 +611,7 @@ fn sprite_storing(colours: &[Rgb; 4], byte15: u8) -> Vec<u8> {
     bytes
 }
 
-// spec: S-0410 claim 17 (bytes 12, 13 and 14 of an image frame's 24-byte entry, from byte 8 + 24k, hold its frame radar colour as red, green, blue; byte 15 has no effect; no palette lookup; an image frame with no pixel data gives its entry's colour; an image frame the file does not have gives (0, 0, 0)), claim 9 (a resource at the cell's own image frame as stored; another overlay at T1's image frame and channel order; a high-bridge cell holding its bridge's overlay: image frame 0 of the bridge's sprite), T1 (positions 74 to 99: image frame 1; 127 to 138: green and blue exchanged)
+// spec: S-0410 claim 17 (bytes 12, 13 and 14 of an image frame's 24-byte entry, from byte 8 + 24k, hold its frame radar colour as red, green, blue; byte 15 has no effect; no palette lookup; an image frame with no pixel data gives its entry's colour; an image frame the file does not have gives (0, 0, 0)), claim 9 (a resource at the cell's own image frame as stored; another overlay at T1's image frame and channel order; each of a high bridge's four marked cells: image frame 0 of the sprite at list position 24, r30), T1 (positions 74 to 99: image frame 1; 127 to 138: green and blue exchanged)
 #[test]
 fn the_radar_terrain_takes_the_stored_frame_radar_colours() {
     use glasnost_sim::econ::minimap::PointSource;
@@ -649,7 +649,9 @@ fn the_radar_terrain_takes_the_stored_frame_radar_colours() {
     let tiles = tiles(&w);
     let g = minimap::grid(&w).expect("usable cells");
     let img = minimap::image(&g);
-    let want: BTreeMap<CellXY, Rgb> = cases.iter().map(|&(c, _, _, rgb)| (c, rgb)).collect();
+    let mut want: BTreeMap<CellXY, Rgb> = cases.iter().map(|&(c, _, _, rgb)| (c, rgb)).collect();
+    // spec: S-0410 claim 9 r30 (the bridge's three other marked cells, S-0211 claim 15, take the bridge colour too)
+    want.extend([at(0, 7), at(0, 5), at(0, 4)].map(|c| (c, STORED[0])));
     let picture = {
         // spec: S-0410 Terms (a point no usable cell covers is (0, 0, 0))
         let mut points = vec![[0u8; 3]; (g.w * g.n) as usize];
