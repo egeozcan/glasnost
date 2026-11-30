@@ -583,6 +583,13 @@ const STORED: [Rgb; 4] = [[200, 40, 8], [8, 200, 40], [40, 8, 200], [90, 120, 15
 /// entries store [`STORED`] in bytes 12 to 14 and `byte15` in byte 15
 /// (S-0410 claim 17).
 fn stored_colour_sprite(byte15: u8) -> Vec<u8> {
+    sprite_storing(&STORED, byte15)
+}
+
+/// A sprite file of four image frames, the last with no pixel data, whose
+/// entries store `colours` in bytes 12 to 14 and `byte15` in byte 15
+/// (S-0410 claim 17).
+fn sprite_storing(colours: &[Rgb; 4], byte15: u8) -> Vec<u8> {
     use glasnost_fmt::image::IndexedImage;
     use glasnost_fmt::shp::{FRAME_HEADER_LEN, HEADER_LEN, ShpWriter, WriteFrame};
     let frame = |w: u32, h: u32| WriteFrame {
@@ -597,7 +604,7 @@ fn stored_colour_sprite(byte15: u8) -> Vec<u8> {
         frames: vec![frame(4, 4), frame(4, 4), frame(4, 4), frame(0, 0)],
     }
     .write();
-    for (k, c) in STORED.iter().enumerate() {
+    for (k, c) in colours.iter().enumerate() {
         let at = HEADER_LEN + FRAME_HEADER_LEN * k + 12;
         bytes[at..at + 4].copy_from_slice(&[c[0], c[1], c[2], byte15]);
     }
@@ -689,6 +696,166 @@ fn the_radar_terrain_takes_the_stored_frame_radar_colours() {
             "byte 15 = {byte15}"
         );
     }
+}
+
+/// The invented frame radar colours of a second test sprite, for the overlay
+/// types whose own sprite the bridge row must not read.
+const OTHER: [Rgb; 4] = [[11, 22, 33], [44, 55, 66], [77, 88, 99], [1, 2, 3]];
+
+// spec: S-0410 claim 9 r30 (the bridge row: every cell an intact high bridge marks takes image frame 0 of the sprite of the overlay type at list position 24, as stored with no channel exchange, whichever high-bridge overlay marked it, whatever overlay it holds, and when several mark it; without that sprite (0, 0, 0); a cell no intact high bridge marks, a low-bridge cell or a cell of a destroyed high bridge, proceeds to the rows below), S-0211 claim 15 (an overlay at 24 or 237 marks (x, y + 1) to (x, y − 2), one at 25 or 238 (x + 1, y) to (x − 2, y); part d: a destroyed high bridge's cells stop being high-bridge cells), claim 17 and T1 (the overlay rows), S-0511 Import mapping and S-0202 Formulas (low-bridge pieces from bases 74 and 205)
+#[test]
+fn every_cell_a_high_bridge_marks_takes_the_bridge_colour() {
+    let r = terrain_rules();
+    assert!(r.globals.quirks.overlay_list_position_rules);
+    let mut map = testkit::empty_map(SIZE);
+    let at = |dx: i32, dy: i32| testkit::mid(SIZE, dx, dy);
+    // (cell, list position, the cell's image frame)
+    let placed: [(CellXY, u8, u8); 12] = [
+        // A high bridge at 24 with a rock and a green-blue-exchange overlay in two of its marked cells.
+        (at(0, 0), 24, 5),
+        (at(0, 1), ROCK, 2),
+        (at(0, -1), 130, 1),
+        // A high bridge at 25 with a resource in a marked cell.
+        (at(-8, 6), 25, 0),
+        (at(-9, 6), ORE, 1),
+        // High bridges at 238 and 237 that both mark (7, 6).
+        (at(8, 6), 238, 3),
+        (at(7, 8), 237, 2),
+        // A high bridge at 24 that is destroyed before the radar is made, a rock in a marked cell.
+        (at(-8, -8), 24, 2),
+        (at(-8, -7), ROCK, 1),
+        // Low-bridge pieces, which no high bridge marks.
+        (at(10, -6), 74, 0),
+        (at(11, -6), 205, 0),
+        // A rock beside the first bridge, unmarked.
+        (at(1, 0), ROCK, 2),
+    ];
+    for (c, o, f) in placed {
+        let cell = map.cells.get_mut(c).expect("a map cell");
+        cell.overlay = o;
+        cell.overlay_data = f;
+    }
+    let rules = std::sync::Arc::new(glasnost_sim::rules::SimRules::new(&r, "radar-bridges"));
+    let mut w = glasnost_sim::load::new_game(rules, &map, testkit::catalogue(), &testkit::setup(3))
+        .expect("the synthetic game loads");
+    for (c, o, _) in placed {
+        assert_eq!(w.cells.cell(c).unwrap().overlay, o, "the overlay at {c:?}");
+    }
+    let marked: Vec<CellXY> = [
+        (0, 1),
+        (0, 0),
+        (0, -1),
+        (0, -2),
+        (-7, 6),
+        (-8, 6),
+        (-9, 6),
+        (-10, 6),
+        (9, 6),
+        (8, 6),
+        (7, 6),
+        (6, 6),
+        (7, 9),
+        (7, 8),
+        (7, 7),
+    ]
+    .into_iter()
+    .map(|(dx, dy)| at(dx, dy))
+    .collect();
+    let destroyed: Vec<CellXY> = [(-8, -7), (-8, -8), (-8, -9), (-8, -10)]
+        .into_iter()
+        .map(|(dx, dy)| at(dx, dy))
+        .collect();
+    // spec: S-0211 claim 15 (d) (a destroyed high bridge's cells stop being high-bridge cells)
+    w.cells.unmark_high_bridge(&destroyed);
+    for &c in &marked {
+        assert!(w.cells.is_bridge(c), "{c:?} is a high-bridge cell");
+        assert!(w.cells.usable(c));
+    }
+    for c in destroyed.iter().copied().chain([at(10, -6), at(11, -6), at(1, 0)]) {
+        assert!(!w.cells.is_bridge(c), "{c:?} is no high-bridge cell");
+        assert!(w.cells.usable(c));
+    }
+    let tiles = tiles(&w);
+    let g = minimap::grid(&w).expect("usable cells");
+    let img = minimap::image(&g);
+    let picture = |want: &BTreeMap<CellXY, Rgb>| {
+        use glasnost_sim::econ::minimap::PointSource;
+        // spec: S-0410 Terms (a point no usable cell covers is (0, 0, 0))
+        let mut points = vec![[0u8; 3]; (g.w * g.n) as usize];
+        for (c, _) in w.cells.grid.iter() {
+            if !w.cells.usable(c) {
+                continue;
+            }
+            let colour = match want.get(&c) {
+                Some(&rgb) => rgb,
+                None => minimap::point_colour(PointSource::Tile {
+                    colour: tiles.get(&c).copied(),
+                    snow: false,
+                }),
+            };
+            for (u, v) in minimap::cell_points(g.a, g.b, g.lw, c) {
+                if (0..g.w).contains(&u) && (0..g.n).contains(&v) {
+                    points[(v * g.w + u) as usize] = colour;
+                }
+            }
+        }
+        minimap::terrain_picture(&g, &img, &points)
+    };
+    // The rows below the bridge row: the destroyed bridge's own cell takes
+    // its overlay's sprite at its own image frame, the rocks theirs, the
+    // low-bridge pieces T1's image frame 1.
+    let below = [
+        (at(-8, -8), STORED[2]),
+        (at(-8, -7), STORED[1]),
+        (at(10, -6), OTHER[1]),
+        (at(11, -6), OTHER[1]),
+        (at(1, 0), STORED[2]),
+    ];
+    let file = |colours: &[Rgb; 4]| {
+        glasnost_fmt::shp::Shp::parse(&sprite_storing(colours, 0))
+            .expect("the test sprite reads")
+            .frames
+    };
+    let (stored, other) = (file(&STORED), file(&OTHER));
+    let mut sprites: super::radar::OverlaySprites = [ORE, ROCK, 24]
+        .into_iter()
+        .map(|p| (p, stored.clone()))
+        .chain([25, 130, 237, 238, 74, 205].map(|p| (p, other.clone())))
+        .collect();
+    let radar = |sprites: &super::radar::OverlaySprites| {
+        Radar::new_with(
+            &w,
+            Theater::Temperate,
+            &tiles,
+            sprites,
+            vec![[200, 40, 40]],
+            [250, 250, 250],
+        )
+        .expect("usable cells")
+    };
+    let mut want: BTreeMap<CellXY, Rgb> = below.into_iter().collect();
+    want.extend(marked.iter().map(|&c| (c, STORED[0])));
+    assert_eq!(
+        radar(&sprites).terrain_colours(),
+        picture(&want).as_slice(),
+        "with the sprite at list position 24"
+    );
+    // spec: S-0410 claim 9 (the overlay type at list position 24 without a loaded sprite: (0, 0, 0) on every marked cell)
+    sprites.remove(&24);
+    let below = [
+        (at(-8, -8), [0, 0, 0]),
+        (at(-8, -7), STORED[1]),
+        (at(10, -6), OTHER[1]),
+        (at(11, -6), OTHER[1]),
+        (at(1, 0), STORED[2]),
+    ];
+    let mut want: BTreeMap<CellXY, Rgb> = below.into_iter().collect();
+    want.extend(marked.iter().map(|&c| (c, [0, 0, 0])));
+    assert_eq!(
+        radar(&sprites).terrain_colours(),
+        picture(&want).as_slice(),
+        "without the sprite at list position 24"
+    );
 }
 
 // spec: S-0410 Import mapping (FlashFrameTime and RadarCombatFlashTime; absent: 7 and 21)
