@@ -183,7 +183,7 @@ const SCALE: i128 = 1000; // nocite: design: own AI (Vanguard)
 const LEPTONS_PER_CELL: i32 = 256; // spec: S-0204 claim 2 (a cell is 256 leptons across)
 
 /// Number of armour classes in `WarheadRules::versus`.
-const ARMOUR_CLASSES: usize = 11; // nocite: design: own AI (Vanguard): S-0305 eleven armour classes
+const ARMOUR_CLASSES: usize = 11; // spec: S-0305 claim 1 (exactly eleven armour classes, indices 0 to 10)
 
 /// Maximum parallel anti-rush defensive buildings built early.
 const MAX_DEFENCES: usize = 2; // nocite: design: own AI (Vanguard)
@@ -425,7 +425,7 @@ pub fn plan_for(w: &World, house: HouseId, level: AiDifficulty) -> Plan {
 struct Sighting {
     /// Object cost worth.
     worth: i64,
-    /// Armour class index (0..10).
+    /// Armour class index, 0 to 10 (S-0305 claim 1).
     armour: u8,
     /// Whether this is a ground combat army unit (excludes buildings & aircraft).
     ground_army: bool,
@@ -2102,9 +2102,10 @@ fn base_ordered(w: &World, out: &[Order]) -> bool {
 }
 
 /// Whether type `t` has an ordinary weapon that can hit airborne targets
-/// (checked against common aircraft armour classes).
+/// (checked against the armour classes *none* to *medium*).
 fn can_hit_any_air(w: &World, t: TypeRef) -> bool {
-    // nocite: design: own AI (Vanguard): check standard light/none/medium armour classes 0..=4
+    // design: own AI (Vanguard): an aircraft's armour is taken to be one of the classes none, flak, plate, light or medium
+    // spec: S-0305 claim 1 (those are the class indices 0 to 4)
     (0..=4).any(|a| crate::antiair::hits_air(w, t, a))
 }
 
@@ -2157,16 +2158,17 @@ fn score_unit_type(
     let cost = i128::from(production::price(w, house, t).max(1));
     let hp = i128::from(u.strength.max(1));
 
-    // Build effective armor target weights: observed enemy mix or balanced
-    // default across None(0), Flak(1), Plate(2), Light(3), Medium(4), Heavy(5).
+    // Build effective armor target weights: observed enemy mix or a balanced
+    // default across the classes none, light, medium and heavy.
     let mut weights = *armour_weights;
     let sum_w: i64 = weights.iter().sum();
     if sum_w == 0 {
-        // nocite: design: own AI (Vanguard): balanced default armor mix before contact
+        // design: own AI (Vanguard): balanced default armor mix before contact (the weights 30, 25, 25 and 20)
+        // spec: S-0305 claim 1 (class indices: none 0, light 3, medium 4, heavy 5)
         weights[0] = 30;
-        weights[3] = 25; // nocite: design: own AI (Vanguard)
-        weights[4] = 25; // nocite: design: own AI (Vanguard)
-        weights[5] = 20; // nocite: design: own AI (Vanguard)
+        weights[3] = 25; // spec: S-0305 claim 1 (light is index 3)
+        weights[4] = 25; // spec: S-0305 claim 1 (medium is index 4)
+        weights[5] = 20; // spec: S-0305 claim 1 (heavy is index 5)
     }
     let total_w = i128::from(weights.iter().sum::<i64>().max(1));
 
