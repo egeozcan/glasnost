@@ -2226,20 +2226,47 @@ fn step_toward(w: &World, id: ObjectId, at: CellXY, goal: CellXY, steps: i32) ->
     })
 }
 
-/// Deduplicates per-actor `Order::Behaviour` and per-building `Order::Repair`,
-/// orders macro orders before micro orders, and enforces `PENDING_LIMIT`.
-fn finalize_orders(w: &World, house: HouseId, out: &mut Vec<Order>) {
-    // Keep only the LAST Behaviour order per actor, and at most ONE Repair per actor.
+/// Tidies the orders Vanguard added to the base brain's think and enforces
+/// `PENDING_LIMIT`. `base` is the brain's output as Vanguard received it;
+/// the orders of `out` that came from it (matched in order, as Vanguard
+/// keeps their order when it drops some) pass through untouched and in
+/// place. Of Vanguard's own orders, only the last `Order::Behaviour` per
+/// actor and the first `Order::Repair` per building are kept, and its
+/// behaviour orders go after every other order, so its macro orders come
+/// before its micro orders (design: own AI (Vanguard)). The room left on
+/// the house's pending list then cuts the list from the end, so Vanguard's
+/// orders are the first to go.
+fn finalize_orders(w: &World, house: HouseId, base: &[Order], out: &mut Vec<Order>) {
+    // Which orders of `out` are the brain's.
+    let mut next = 0;
+    let from_base: Vec<bool> = out
+        .iter()
+        .map(|o| match base[next..].iter().position(|b| b == o) {
+            Some(k) => {
+                next += k + 1;
+                true
+            }
+            None => false,
+        })
+        .collect();
+    // Keep only the LAST of Vanguard's Behaviour orders per actor, and at
+    // most ONE of its Repair orders per building.
     let mut last_beh: BTreeMap<ObjectId, usize> = BTreeMap::new();
     for (idx, o) in out.iter().enumerate() {
-        if let Order::Behaviour { actor, .. } = o {
+        if let Order::Behaviour { actor, .. } = o
+            && !from_base[idx]
+        {
             last_beh.insert(*actor, idx);
         }
     }
     let mut seen_repair: BTreeSet<ObjectId> = BTreeSet::new();
-    let mut macro_orders = Vec::new();
+    let mut kept = Vec::with_capacity(out.len());
     let mut micro_orders = Vec::new();
     for (idx, o) in out.drain(..).enumerate() {
+        if from_base[idx] {
+            kept.push(o);
+            continue;
+        }
         match o {
             Order::Behaviour { actor, .. } => {
                 if last_beh.get(&actor) == Some(&idx) {
@@ -2248,22 +2275,23 @@ fn finalize_orders(w: &World, house: HouseId, out: &mut Vec<Order>) {
             }
             Order::Repair { actor } => {
                 if seen_repair.insert(actor) {
-                    macro_orders.push(o);
+                    kept.push(o);
                 }
             }
-            _ => macro_orders.push(o),
+            _ => kept.push(o),
         }
     }
-    macro_orders.extend(micro_orders);
+    kept.extend(micro_orders);
+    // spec: S-0213 claim 2 (an order issued while the pending list is full is dropped; quirks.pending_order_limit)
     if w.rules().quirks.pending_order_limit {
         let pending = w
             .houses
             .get(usize::from(house.0))
             .map_or(0, |h| h.pending.len());
         let room = orders::PENDING_LIMIT.saturating_sub(pending);
-        macro_orders.truncate(room);
+        kept.truncate(room);
     }
-    *out = macro_orders;
+    *out = kept;
 }
 
 /// Strike & spread-hunt goal resolver for one think.
@@ -2427,6 +2455,8 @@ impl AiScript for Vanguard {
         if !schedule.thinks {
             return out;
         }
+        // The brain's orders, which pass through `finalize_orders` untouched.
+        let base = out.clone();
 
         let t = tuning(level);
         let acts = w
@@ -2488,10 +2518,95 @@ impl AiScript for Vanguard {
 
         self.eyes.end_think();
 
-        // Enforce all 10 Brain unit-safety filters, macro-first priority, dedup
-        // and PENDING_LIMIT.
+        // Enforce all 10 Brain unit-safety filters, then dedup and order
+        // Vanguard's own orders and enforce PENDING_LIMIT.
         self.brain.filter_orders(w, &mut out);
-        finalize_orders(w, house, &mut out);
+        finalize_orders(w, house, &base, &mut out);
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fixture;
+    use glasnost_sim::load::new_game;
+
+    fn world() -> World {
+        new_game(
+            fixture::rules(),
+            &fixture::map(),
+            fixture::catalogue(),
+            &fixture::setup(5),
+        )
+        .expect("the synthetic skirmish loads")
+    }
+
+    fn go(actor: u32, x: i32) -> Order {
+        Order::Behaviour {
+            actor: ObjectId(actor),
+            behaviour: Behaviour::Move,
+            attack_move: false,
+            target: None,
+            dest: Some(Target::Cell(CellXY::new(x, 0))),
+        }
+    }
+
+    // design: own AI (Vanguard): the base brain's orders pass Vanguard's finalize untouched and in place; only Vanguard's own orders are deduplicated and its behaviour orders put last
+    #[test]
+    fn brain_orders_survive_vanguard_orders_for_other_actors() {
+        let w = world();
+        let what = TypeRef {
+            kind: Kind::Building,
+            index: 0,
+        };
+        // nocite: test data of our own (actor ids and cells)
+        let base = vec![go(7, 3), go(7, 4), Order::Repair { actor: ObjectId(9) }];
+        let mut out = base.clone();
+        // Vanguard's own: two moves for actor 8, a build, one repair twice.
+        // nocite: test data of our own (actor ids and cells)
+        out.extend([
+            go(8, 5),
+            Order::Build { what },
+            go(8, 6),
+            Order::Repair {
+                actor: ObjectId(10),
+            },
+            Order::Repair {
+                actor: ObjectId(10),
+            },
+        ]);
+        finalize_orders(&w, HouseId(0), &base, &mut out);
+        // nocite: test data of our own (actor ids and cells)
+        let want = vec![
+            go(7, 3),
+            go(7, 4),
+            Order::Repair { actor: ObjectId(9) },
+            Order::Build { what },
+            Order::Repair {
+                actor: ObjectId(10),
+            },
+            go(8, 6),
+        ];
+        assert_eq!(out, want);
+    }
+
+    // spec: S-0213 claim 2 (an order issued while the pending list is full is dropped): the room left cuts Vanguard's own orders before the brain's
+    #[test]
+    fn the_pending_room_cuts_vanguard_orders_first() {
+        let mut w = world();
+        assert!(w.rules().quirks.pending_order_limit);
+        // nocite: test data of our own (room for two more orders)
+        let fill = orders::PENDING_LIMIT - 2;
+        // nocite: test data of our own (actor ids and cells)
+        w.houses[0].pending = vec![go(1, 1); fill];
+        // nocite: test data of our own (actor ids and cells)
+        let base = vec![go(7, 3)];
+        let mut out = base.clone();
+        // nocite: test data of our own (actor ids and cells)
+        out.extend([go(8, 5), go(9, 6)]);
+        finalize_orders(&w, HouseId(0), &base, &mut out);
+        // nocite: test data of our own (actor ids and cells)
+        assert_eq!(out, vec![go(7, 3), go(8, 5)]);
     }
 }
