@@ -773,7 +773,11 @@ fn every_cell_a_high_bridge_marks_takes_the_bridge_colour() {
         assert!(w.cells.is_bridge(c), "{c:?} is a high-bridge cell");
         assert!(w.cells.usable(c));
     }
-    for c in destroyed.iter().copied().chain([at(10, -6), at(11, -6), at(1, 0)]) {
+    for c in destroyed
+        .iter()
+        .copied()
+        .chain([at(10, -6), at(11, -6), at(1, 0)])
+    {
         assert!(!w.cells.is_bridge(c), "{c:?} is no high-bridge cell");
         assert!(w.cells.usable(c));
     }
