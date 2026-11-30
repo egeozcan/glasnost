@@ -1599,10 +1599,7 @@ impl Vanguard {
             .collect();
 
         for &id in army {
-            if !targeted.contains(&id)
-                || busy.contains(&id)
-                || self.micro_guard.contains_key(&id)
-            {
+            if !targeted.contains(&id) || busy.contains(&id) || self.micro_guard.contains_key(&id) {
                 continue;
             }
             let Some(o) = w.obj(id) else { continue };
@@ -1742,9 +1739,7 @@ impl Vanguard {
     ) {
         let mut assigned_dmg: BTreeMap<ObjectId, i64> = BTreeMap::new();
         for &id in army {
-            if busy.contains(&id)
-                || micro_acted.contains(&id)
-                || self.micro_guard.contains_key(&id)
+            if busy.contains(&id) || micro_acted.contains(&id) || self.micro_guard.contains_key(&id)
             {
                 continue;
             }
