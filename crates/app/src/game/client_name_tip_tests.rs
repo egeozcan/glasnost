@@ -173,7 +173,7 @@ fn claim_21_which_objects_get_a_tip() {
     let me = s.play.me();
     let them = other(s);
     let at = cell_of(s, mcv);
-    assert_eq!(s.name_tip_text(at, Some(mcv)), u("the mcv"), "own");
+    assert_eq!(s.name_tip_text(at, Some(mcv)), u("the mason"), "own");
     // An unexplored cell gives the shroud label, whatever it holds.
     let w = s.play.world();
     let dark = s
@@ -190,13 +190,13 @@ fn claim_21_which_objects_get_a_tip() {
     assert!(s.name_tip_text(at, None).is_empty());
     // Another house's vehicle, and the invisible flag.
     let (minr, cm) = spawn(s, mcv, Kind::Vehicle, "MINER", them, 1);
-    assert_eq!(s.name_tip_text(cm, Some(minr)), u("the minr"));
+    assert_eq!(s.name_tip_text(cm, Some(minr)), u("the miner"));
     let (gunr, cg) = spawn(s, mcv, Kind::Vehicle, "GUNNER", them, 2);
     assert!(s.name_tip_text(cg, Some(gunr)).is_empty(), "invisible");
     let (my_gunr, cmg) = spawn(s, mcv, Kind::Vehicle, "GUNNER", me, 3);
     assert_eq!(
         s.name_tip_text(cmg, Some(my_gunr)),
-        u("the gunr"),
+        u("the gunner"),
         "own: the flag does not apply"
     );
     let (powr, cp) = spawn(s, mcv, Kind::Building, "POWERPLANT", them, -4);
@@ -208,9 +208,13 @@ fn claim_21_which_objects_get_a_tip() {
     s.play.game.world.obj_mut(minr).unwrap().cloak.state = CloakState::Cloaked;
     assert!(s.name_tip_text(cm, Some(minr)).is_empty(), "cloaked");
     s.play.game.world.obj_mut(minr).unwrap().cloak.state = CloakState::Cloaking;
-    assert_eq!(s.name_tip_text(cm, Some(minr)), u("the minr"), "cloaking");
+    assert_eq!(s.name_tip_text(cm, Some(minr)), u("the miner"), "cloaking");
     s.play.game.world.obj_mut(mcv).unwrap().cloak.state = CloakState::Cloaked;
-    assert_eq!(s.name_tip_text(at, Some(mcv)), u("the mcv"), "own cloaked");
+    assert_eq!(
+        s.name_tip_text(at, Some(mcv)),
+        u("the mason"),
+        "own cloaked"
+    );
     // A type with no label: empty text, so no tip.
     let (lnch, cl) = spawn(s, mcv, Kind::Vehicle, "LOBBER", me, 5);
     assert!(s.name_tip_text(cl, Some(lnch)).is_empty(), "no label");
@@ -259,7 +263,7 @@ fn claim_22_the_name_by_kind_and_disguise() {
     }
     assert_eq!(
         s.name_tip_text(ct, Some(theirs)),
-        u("the gunr"),
+        u("the gunner"),
         "disguised enemy"
     );
     assert_eq!(s.name_tip_text(cm, Some(mine)), u("the walker"), "own");
@@ -283,7 +287,7 @@ fn claim_22_the_name_by_kind_and_disguise() {
     let (powr, cp) = spawn(s, mcv, Kind::Building, "POWERPLANT", them, -4);
     s.play.game.world.obj_mut(powr).unwrap().cloak.disguise =
         Some(disguise(DisguiseAs::Vehicle(gunr), Some(me)));
-    assert_eq!(s.name_tip_text(cp, Some(powr)), u("the powr"));
+    assert_eq!(s.name_tip_text(cp, Some(powr)), u("the powerplant"));
 }
 
 /// spec: S-0111 claim 23 (a turret-tip vehicle: the modifier, a space and its own type's name;
@@ -310,7 +314,7 @@ fn claim_23_the_turret_tip_modifier() {
         s.loaded.import.turret_tables.insert(truk_idx, t);
         let (truk, ct) = spawn(s, mcv, Kind::Vehicle, "TRUCK", me, 1);
         let text = |s: &Session| String::from_utf16(&s.name_tip_text(ct, Some(truk))).unwrap();
-        assert_eq!(text(s), "label-a the truk", "no passenger");
+        assert_eq!(text(s), "label-a the truck", "no passenger");
         let (p, _) = spawn(s, mcv, Kind::Infantry, "WALKER", me, 2);
         let (q, _) = spawn(s, mcv, Kind::Vehicle, "MINER", me, 3);
         // A P that is not infantry: label A.
@@ -321,7 +325,7 @@ fn claim_23_the_turret_tip_modifier() {
             .unwrap()
             .transport
             .passengers = vec![q, p];
-        assert_eq!(text(s), "label-a the truk", "P not infantry");
+        assert_eq!(text(s), "label-a the truck", "P not infantry");
         s.play
             .game
             .world
@@ -342,7 +346,7 @@ fn claim_23_the_turret_tip_modifier() {
             glasnost_sim::combat::weapon::set_weapon_number(&mut s.play.game.world, truk, w);
             assert_eq!(
                 text(s),
-                format!("{want} the truk"),
+                format!("{want} the truck"),
                 "weapon {w}, u {own_name}"
             );
         }
@@ -913,7 +917,7 @@ fn render_perf_120_a_pick_lives_only_within_its_frame() {
     assert_eq!(base_unit_point(&mut c), p);
     let _ = c.frame();
     let first = shown(&mut c).expect("the base unit's tip shows");
-    assert_eq!(first.text, u("the mcv"));
+    assert_eq!(first.text, u("the mason"));
     // The game changes under the resting pointer without a tick: its cell
     // no longer lists the unit.
     let s = session_mut(&mut c);
