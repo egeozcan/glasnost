@@ -6,7 +6,7 @@
 //! - **Rules-adaptive economy:** detects at game start whether refineries bring
 //!   a free harvester (`production::free_unit`) and whether extra factories
 //!   accelerate production (`0 < multiple_factory < 1`). On free-harvester
-//!   rulesets it builds refineries on the yard early so the war factory trains
+//!   rulesets it builds refineries on the yard early so the vehicle factory trains
 //!   tanks sooner; on paid-harvester rulesets it skips redundant refineries and
 //!   redundant factories when `multiple_factory` gives no speedup. Drops
 //!   superweapon buildings (normal/hard), drops navy and unarmed land ferries
@@ -19,7 +19,7 @@
 //!   `Hold::Player` resumes) from `SimRules` (handling standard, gattling and
 //!   spawner/rocket weapons, warhead versus tables, splash, range, speed, and
 //!   anti-air needs), switching from credit efficiency to build-time throughput
-//!   when rich; throttles barracks spend once a war factory stands so infantry
+//!   when rich; throttles infantry factory spend once a vehicle factory stands so infantry
 //!   never starve tank production.
 //! - **Active scouting & smart aircraft targeting:** sends one fast/cheap unit
 //!   to explore the nearest unexplored enemy start for live vision (fog of war
@@ -229,7 +229,7 @@ pub struct Tuning {
     pub tech_gate: i64,
     /// Whether rules-driven vehicle/aircraft scoring runs on free lines.
     pub unit_scoring: bool,
-    /// Whether infantry production throttles to avoid starving the war factory.
+    /// Whether infantry production throttles to avoid starving the vehicle factory.
     pub infantry_throttle: bool,
     /// Whether early infantry train beside harvesters.
     pub beside: bool,
@@ -747,7 +747,8 @@ impl Vanguard {
         });
     }
 
-    /// Gates non-essential tech-climb buildings (`RADR`, `LAB`, `HPAD`, etc.)
+    /// Gates non-essential tech-climb buildings (anything outside the core
+    /// base roles and defences)
     /// behind frontline army readiness or surplus credits, and pauses extra
     /// refineries while wary, only on free lines and never touching core base
     /// roles or defences.
@@ -780,7 +781,7 @@ impl Vanguard {
 
     /// Rules-adaptive extra refineries:
     /// - Free-harvester rulesets: build up to `t.free_refineries` on the yard
-    ///   once a war factory (or harvesters) stands and we are not `wary`.
+    ///   once a vehicle factory (or harvesters) stands and we are not `wary`.
     /// - Paid-harvester rulesets (`fixture`): only build an extra refinery when
     ///   docks are congested (`harvesters >= refineries * 3`) with spare cash,
     ///   leaving `Script::field_refinery` to expand when home ore runs low.
@@ -841,7 +842,7 @@ impl Vanguard {
 
     /// Adds extra factories ONLY when `0 < multiple_factory < 1`, economy
     /// stands, not `wary`, and credits >= `t.rich`. Prioritizes vehicle
-    /// factories up to [`MOST_FACTORIES`] first before adding barracks.
+    /// factories up to [`MOST_FACTORIES`] first before adding infantry factories.
     fn manage_factories(&self, w: &World, t: Tuning, wary: bool, out: &mut Vec<Order>) {
         if t.rich <= 0 || wary || !multiple_factory_helps(w) || base_ordered(w, out) {
             return;
@@ -1079,7 +1080,7 @@ impl Vanguard {
     /// free lines (`line.item.is_none()`) with the highest combat-value unit,
     /// interleaves frontline combat vehicles after the first two harvesters,
     /// caps landable aircraft to owned reload docks, and throttles Infantry on
-    /// free lines when a War Factory is active and credits are tight.
+    /// free lines when a vehicle factory is active and credits are tight.
     fn optimize_production(
         &self,
         w: &World,
@@ -2134,8 +2135,8 @@ fn is_glass_artillery(w: &World, t: TypeRef) -> bool {
 }
 
 /// Computes combat value score for unit type `t` in pure `i128` arithmetic
-/// (zero floats). Covers standard weapons, gattling slots, and spawner/rocket
-/// units (`LNCH`/V3/Dreadnought/Carrier).
+/// (zero floats). Covers standard weapons, gattling slots, and spawner and
+/// rocket units.
 fn score_unit_type(
     w: &World,
     house: HouseId,
@@ -2181,7 +2182,7 @@ fn score_unit_type(
         if wr.spawner
             && let Some(sr) = r.missiles.spawners.get(&(t.kind, t.index))
         {
-            // Spawner vehicle (e.g. V3 / LNCH / Dreadnought / Carrier).
+            // A unit that fires spawned missiles or launches spawned aircraft.
             let (dmg, wh_opt, period) = if let Some(set) = r
                 .missiles
                 .sets

@@ -419,7 +419,7 @@ fn caps_landable_aircraft_to_reload_docks() {
         CellXY::new(y.x + 4, y.y + 4),
         0,
     );
-    // One JET already occupies the single HPAD dock, plus 3 MINR and 4 GUNR.
+    // One aircraft already occupies the single landing dock, plus 3 harvesters and 4 combat vehicles.
     for dx in 0..3 {
         testkit::spawn(
             &mut w,
@@ -457,7 +457,7 @@ fn caps_landable_aircraft_to_reload_docks() {
             o,
             Order::Build { what } if what.kind == Kind::Aircraft && what.index == jet
         )),
-        "vanguard should not overbuild JETs beyond single HPAD dock at 1500 credits"
+        "vanguard should not build aircraft beyond the single landing dock at 1500 credits"
     );
 }
 
