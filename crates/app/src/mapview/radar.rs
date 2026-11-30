@@ -3,11 +3,10 @@
 //! picture are worked out once per game, the arrivals are observed after
 //! every tick, and the pixels are composed for the controlled house when the
 //! sidebar draws. The point colours follow claim 9's precedence table for
-//! the game's first picture: terrain objects, a high bridge's own cell,
-//! resources and other overlays (with the frame radar colour that claim 17
-//! says each image frame entry of the sprite file stores), list position 239
-//! and the tile colour. Which other bridge cells count as a bridge is open
-//! (Q-3457); they proceed to the overlay rows.
+//! the game's first picture: terrain objects, every cell an intact high
+//! bridge marks (S-0211 claim 15), resources and other overlays (with the
+//! frame radar colour that claim 17 says each image frame entry of the
+//! sprite file stores), list position 239 and the tile colour.
 //!
 //! The cell each pixel shows (F3) is pure in the grid, the image and
 //! `quirks.radar_pixel_cell_shift`, so it is worked out once per game too:
@@ -595,6 +594,10 @@ impl Readers {
     }
 }
 
+/// The overlay list position whose sprite colours every high-bridge cell
+/// (S-0410 claim 9's bridge row).
+const BRIDGE_SPRITE_POSITION: u8 = 24; // spec: S-0410 claim 9 r30 (the overlay type at list position 24, counted from 0)
+
 /// The source of the point colour of usable cell `c` (S-0410 claim 9): the
 /// first matching row of the claim's precedence table, `tile` (the tile
 /// row) when none matches. `overlay_sprites` holds the sprites of the
@@ -617,17 +620,22 @@ fn point_source(
     let Some(cell) = w.cells.cell(c) else {
         return tile;
     };
-    if w.cells.is_bridge(c) && w.cells.elevation_deck(c) {
-        // spec: S-0410 claim 9 (a cell that counts as a bridge: image frame 0 of the bridge's sprite; the high bridge's own cell counts under either reading), claim 17 (an image frame the sprite does not have, or no loaded sprite: (0, 0, 0))
-        let frames = overlay_sprites.get(&cell.overlay);
-        return PointSource::Bridge(frames.map_or([0, 0, 0], |f| frame_radar_colour(f, 0)));
+    let r = w.rules();
+    // spec: S-0410 claim 9 r30 (row 2: a cell an intact high bridge marks, S-0211 claim 15, whichever high-bridge overlay marked it, whatever overlay it holds, however many mark it); S-0211 claim 15 (d) (a destroyed high bridge's cells are no longer marked)
+    if w.cells.is_bridge(c) {
+        // spec: S-0410 claim 9 r30 (image frame 0 of the sprite of the overlay type at list position 24, as stored with no channel exchange; no loaded sprite or no image frame 0: (0, 0, 0)), claim 17
+        let frames = overlay_sprites.get(&BRIDGE_SPRITE_POSITION);
+        // design: render (S-0410 claim 9: an overlay type list of fewer than 25 types gives (0, 0, 0))
+        let listed = r.overlays.len() > usize::from(BRIDGE_SPRITE_POSITION);
+        return PointSource::Bridge(match frames {
+            Some(f) if listed => frame_radar_colour(f, 0),
+            _ => [0, 0, 0],
+        });
     }
-    // design: render (Q-3457): the other cells a high bridge marks, and a low bridge's cells,
-    // proceed to the overlay rows until claim 9 says which cells count as a bridge
+    // spec: S-0410 claim 9 r30 (a cell no intact high bridge marks, a low-bridge cell among them, proceeds to the rows below)
     if cell.overlay == glasnost_map::NO_OVERLAY {
         return tile;
     }
-    let r = w.rules();
     let resource = r
         .overlays
         .get(usize::from(cell.overlay))
