@@ -1,9 +1,9 @@
 ---
 id: Q-3457
 title: Which bridge cells take the bridge's frame radar colour on the radar, and from which sprite
-status: open
+status: answered
 related: [S-0410, S-0211, S-0307]
-answered-by: []
+answered-by: [S-0410]
 ---
 
 ## Need
