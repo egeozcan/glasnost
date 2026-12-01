@@ -6,7 +6,7 @@
 //! leaves such a unit standing (S-0215 claims 18 and 19 with S-0306 claim
 //! 23: its gun cannot fire at the air, so it does not retaliate, and an AI
 //! house is human-controlled in our engine, so it scatters only with the
-//! player-scatter setting). Beta's GUNR is hit by Alpha's hovering DISC;
+//! player-scatter setting). Beta's GUNNER is hit by Alpha's hovering DISC;
 //! FLAKT has an anti-air gun. Each test compares the run in which the disc
 //! shoots with the same run without the shot, so that only the orders the
 //! shot brings count (the base gives idle units moves of its own).
@@ -49,20 +49,20 @@ struct Scene {
     flak: Option<ObjectId>,
 }
 
-/// The field scene: Beta's GUNR out in the field under the disc, and with
+/// The field scene: Beta's GUNNER out in the field under the disc, and with
 /// `flak` Beta's FLAKT near by.
 fn field(flak: bool) -> Scene {
     let mut w = world();
-    let x = spawn(&mut w, "GUNR", Kind::Vehicle, 1, FIELD.0, FIELD.1);
+    let x = spawn(&mut w, "GUNNER", Kind::Vehicle, 1, FIELD.0, FIELD.1);
     let flak = flak.then(|| spawn(&mut w, "FLAKT", Kind::Vehicle, 1, FLAK.0, FLAK.1));
     let d = disc(&mut w, FIELD.0 + OVER, FIELD.1);
     Scene { w, x, d, flak }
 }
 
-/// The home scene: Beta's GUNR near home under the disc.
+/// The home scene: Beta's GUNNER near home under the disc.
 fn near_home() -> Scene {
     let mut w = world();
-    let x = spawn(&mut w, "GUNR", Kind::Vehicle, 1, NEAR_HOME.0, NEAR_HOME.1);
+    let x = spawn(&mut w, "GUNNER", Kind::Vehicle, 1, NEAR_HOME.0, NEAR_HOME.1);
     let d = disc(&mut w, NEAR_HOME.0 + OVER, NEAR_HOME.1);
     Scene {
         w,
@@ -196,7 +196,7 @@ fn a_unit_getting_away_is_not_ordered_at_every_think() {
 /// [`NEAR_HOME`], away from the disc.
 const BUNKER: (i32, i32) = (-4, -16); // nocite: a synthetic scene
 
-/// [`ruleset`] with BUNK, a 2 × 2 tank bunker (S-0606) nobody can build
+/// [`ruleset`] with BUNKER, a 2 × 2 tank bunker (S-0606) nobody can build
 /// (tech level -1), as in `tests/bunker.rs`.
 fn bunker_rules() -> std::sync::Arc<glasnost_sim::rules::SimRules> {
     let mut r = ruleset();
@@ -204,24 +204,24 @@ fn bunker_rules() -> std::sync::Arc<glasnost_sim::rules::SimRules> {
     b.bunker = Some(true);
     b.number_impassable_rows = Some(0);
     b.tech_level = Some(-1);
-    r.sim.buildings.insert("BUNK".into(), b);
+    r.sim.buildings.insert("BUNKER".into(), b);
     r.registries
         .entry("buildings".into())
         .or_default()
-        .push("BUNK".into());
+        .push("BUNKER".into());
     std::sync::Arc::new(glasnost_sim::rules::SimRules::new(
         &r,
         glasnost_ai::fixture_m7b::MAP_NAME,
     ))
 }
 
-/// The job scene: Beta's GUNR near home under the disc, on its way into
+/// The job scene: Beta's GUNNER near home under the disc, on its way into
 /// Beta's bunker by the enter click (S-0606 claims 1 and 2), the job
 /// another part of the brain gives it.
 fn on_job() -> Scene {
     let mut w = world_with(bunker_rules());
-    let x = spawn(&mut w, "GUNR", Kind::Vehicle, 1, NEAR_HOME.0, NEAR_HOME.1);
-    let b = spawn(&mut w, "BUNK", Kind::Building, 1, BUNKER.0, BUNKER.1);
+    let x = spawn(&mut w, "GUNNER", Kind::Vehicle, 1, NEAR_HOME.0, NEAR_HOME.1);
+    let b = spawn(&mut w, "BUNKER", Kind::Building, 1, BUNKER.0, BUNKER.1);
     let d = disc(&mut w, NEAR_HOME.0 + OVER, NEAR_HOME.1);
     glasnost_sim::orders::issue(
         &mut w,
@@ -259,7 +259,7 @@ fn a_unit_on_its_way_into_a_bunker_is_not_ordered_away() {
 #[test]
 fn a_unit_of_another_house_is_never_ordered() {
     let mut w = world();
-    let x = spawn(&mut w, "GUNR", Kind::Vehicle, 0, NEAR_HOME.0, NEAR_HOME.1);
+    let x = spawn(&mut w, "GUNNER", Kind::Vehicle, 0, NEAR_HOME.0, NEAR_HOME.1);
     let d = spawn(
         &mut w,
         "DISC",

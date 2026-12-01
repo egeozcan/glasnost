@@ -17,7 +17,7 @@ use glasnost_sim::structures::bunker as sim_bunker;
 use glasnost_sim::world::{HouseId, ObjectId, Target, World};
 use glasnost_sim::{testkit, tick};
 
-/// The fixture's rules with BUNK (a 2 × 2 tank bunker, cost 500, tech level
+/// The fixture's rules with BUNKER (a 2 × 2 tank bunker, cost 500, tech level
 /// `tech`, no impassable rows).
 fn rules(tech: i32) -> Arc<SimRules> {
     let mut r = fixture::ruleset();
@@ -25,13 +25,13 @@ fn rules(tech: i32) -> Arc<SimRules> {
     b.bunker = Some(true);
     b.number_impassable_rows = Some(0);
     b.tech_level = Some(tech);
-    r.sim.buildings.insert("BUNK".into(), b);
+    r.sim.buildings.insert("BUNKER".into(), b);
     r.registries
         .entry("buildings".into())
         .or_default()
-        .push("BUNK".into());
-    // FIRE: a deploy-fire gun vehicle (S-0517 claim 2), bunker-eligible as GUNR is.
-    let mut fire = r.sim.vehicles["GUNR"].clone();
+        .push("BUNKER".into());
+    // FIRE: a deploy-fire gun vehicle (S-0517 claim 2), bunker-eligible as GUNNER is.
+    let mut fire = r.sim.vehicles["GUNNER"].clone();
     fire.deploy_fire = Some(true);
     fire.tech_level = Some(99);
     r.sim.vehicles.insert("FIRE".into(), fire);
@@ -73,7 +73,7 @@ fn spawn(w: &mut World, kind: Kind, name: &str, house: u8, dx: i32, dy: i32) -> 
 /// A world with house 0's bunker six cells south of its base.
 fn scene(g: &Game) -> (World, ObjectId) {
     let mut w = g.world.clone();
-    let b = spawn(&mut w, Kind::Building, "BUNK", 0, 0, 6);
+    let b = spawn(&mut w, Kind::Building, "BUNKER", 0, 0, 6);
     testkit::run(&mut w, 3);
     (w, b)
 }
@@ -135,9 +135,9 @@ fn bunker_in(w: &mut World, v: ObjectId, b: ObjectId) {
 fn an_idle_vehicle_is_sent_in_never_a_harvester() {
     let g = game(99);
     let (mut w, b) = scene(&g);
-    let minr = spawn(&mut w, Kind::Vehicle, "MINR", 0, 3, 8);
-    let gun = spawn(&mut w, Kind::Vehicle, "GUNR", 0, 5, 9);
-    let far = spawn(&mut w, Kind::Vehicle, "GUNR", 0, 7, 11);
+    let minr = spawn(&mut w, Kind::Vehicle, "MINER", 0, 3, 8);
+    let gun = spawn(&mut w, Kind::Vehicle, "GUNNER", 0, 5, 9);
+    let far = spawn(&mut w, Kind::Vehicle, "GUNNER", 0, 7, 11);
     settle(&mut w);
     let mut br = brain(&w);
     let orders = br.think(&w);
@@ -152,7 +152,7 @@ fn an_idle_vehicle_is_sent_in_never_a_harvester() {
 fn an_ineligible_vehicle_is_not_sent() {
     let g = game(99);
     let (mut w, b) = scene(&g);
-    let truck = spawn(&mut w, Kind::Vehicle, "TRUK", 0, 4, 9);
+    let truck = spawn(&mut w, Kind::Vehicle, "TRUCK", 0, 4, 9);
     settle(&mut w);
     let mut br = brain(&w);
     let orders = br.think(&w);
@@ -166,9 +166,9 @@ fn an_ineligible_vehicle_is_not_sent() {
 fn a_taken_bunker_gets_no_second_vehicle() {
     let g = game(99);
     let (mut w, b) = scene(&g);
-    let a = spawn(&mut w, Kind::Vehicle, "GUNR", 0, 4, 9);
+    let a = spawn(&mut w, Kind::Vehicle, "GUNNER", 0, 4, 9);
     bunker_in(&mut w, a, b);
-    let c = spawn(&mut w, Kind::Vehicle, "GUNR", 0, 5, 11);
+    let c = spawn(&mut w, Kind::Vehicle, "GUNNER", 0, 5, 11);
     settle(&mut w);
     assert!(bunker::taken(&w, b));
     let mut br = brain(&w);
@@ -186,7 +186,7 @@ fn let_out_to_repair_or_retreat() {
     let g = game(99);
     for (hurt_vehicle, why) in [(true, "repair"), (false, "retreat")] {
         let (mut w, b) = scene(&g);
-        let a = spawn(&mut w, Kind::Vehicle, "GUNR", 0, 4, 9);
+        let a = spawn(&mut w, Kind::Vehicle, "GUNNER", 0, 4, 9);
         bunker_in(&mut w, a, b);
         let (who, pct) = if hurt_vehicle {
             (a, REPAIR_PERCENT)
@@ -214,11 +214,11 @@ fn let_out_to_repair_or_retreat() {
 fn let_out_to_attack() {
     let g = game(99);
     let (mut w, b) = scene(&g);
-    let a = spawn(&mut w, Kind::Vehicle, "GUNR", 0, 4, 9);
+    let a = spawn(&mut w, Kind::Vehicle, "GUNNER", 0, 4, 9);
     bunker_in(&mut w, a, b);
     // An enemy in sight and within reach of the bunker; the vehicle holds
     // no target on it (as when it is out of the weapon's range).
-    let foe = spawn(&mut w, Kind::Vehicle, "GUNR", 1, 3, 6 + 4);
+    let foe = spawn(&mut w, Kind::Vehicle, "GUNNER", 1, 3, 6 + 4);
     settle(&mut w);
     w.obj_mut(a).unwrap().target = None;
     let mut br = brain(&w);
@@ -234,7 +234,7 @@ fn a_bunkered_deploy_fire_vehicle_is_not_deployed_out() {
     let (mut w, b) = scene(&g);
     let a = spawn(&mut w, Kind::Vehicle, "FIRE", 0, 4, 9);
     bunker_in(&mut w, a, b);
-    let foe = spawn(&mut w, Kind::Vehicle, "GUNR", 1, 3, 6 + 4);
+    let foe = spawn(&mut w, Kind::Vehicle, "GUNNER", 1, 3, 6 + 4);
     settle(&mut w);
     assert!(glasnost_ai::deployers::deploy_fire_vehicle(&w, a));
     assert!(sim_bunker::bunkered(&w, a));
@@ -259,7 +259,7 @@ fn no_vehicle_is_sent_in_to_be_let_out_again() {
     let g = game(99);
     // A badly damaged bunker.
     let (mut w, b) = scene(&g);
-    let gun = spawn(&mut w, Kind::Vehicle, "GUNR", 0, 5, 9);
+    let gun = spawn(&mut w, Kind::Vehicle, "GUNNER", 0, 5, 9);
     let s = glasnost_sim::combat::damage::strength(&w, b);
     w.obj_mut(b).unwrap().health = s * RETREAT_PERCENT / 100;
     settle(&mut w);
@@ -269,10 +269,10 @@ fn no_vehicle_is_sent_in_to_be_let_out_again() {
     assert_eq!(br.special_uses().bunker_entries, 0, "retreat");
     // A seen enemy building near the base.
     let (mut w, b) = scene(&g);
-    let gun = spawn(&mut w, Kind::Vehicle, "GUNR", 0, 5, 9);
+    let gun = spawn(&mut w, Kind::Vehicle, "GUNNER", 0, 5, 9);
     let h = home(&w);
     let c = CellXY::new(h.x - 4, h.y + 12);
-    testkit::spawn(&mut w, Kind::Building, "POWR", 1, c, 0);
+    testkit::spawn(&mut w, Kind::Building, "POWERPLANT", 1, c, 0);
     glasnost_sim::econ::shroud::area_reveal(
         &mut w,
         HouseId(0),
@@ -290,7 +290,7 @@ fn no_vehicle_is_sent_in_to_be_let_out_again() {
 #[test]
 fn the_house_builds_bunkers() {
     let mut g = game(1);
-    let bunk = g.world.rules().index_of(Kind::Building, "BUNK").unwrap();
+    let bunk = g.world.rules().index_of(Kind::Building, "BUNKER").unwrap();
     let count = |w: &World| {
         w.objects
             .values()
@@ -317,7 +317,7 @@ fn the_house_builds_bunkers() {
 fn a_bunkered_vehicle_is_not_idle() {
     let g = game(99);
     let (mut w, b) = scene(&g);
-    let a = spawn(&mut w, Kind::Vehicle, "GUNR", 0, 4, 9);
+    let a = spawn(&mut w, Kind::Vehicle, "GUNNER", 0, 4, 9);
     assert!(glasnost_ai::scripted::idle(&w, a));
     bunker_in(&mut w, a, b);
     assert!(!glasnost_ai::scripted::idle(&w, a));
@@ -328,7 +328,7 @@ fn a_bunkered_vehicle_is_not_idle() {
 fn let_out_to_join_after_a_long_sit() {
     let g = game(99);
     let (mut w, b) = scene(&g);
-    let a = spawn(&mut w, Kind::Vehicle, "GUNR", 0, 4, 9);
+    let a = spawn(&mut w, Kind::Vehicle, "GUNNER", 0, 4, 9);
     bunker_in(&mut w, a, b);
     settle(&mut w);
     let mut br = brain(&w);
@@ -368,7 +368,7 @@ fn a_switched_off_yard_makes_nothing_startable() {
     let mut g = game(1);
     let bunk = glasnost_sim::econ::TypeRef {
         kind: Kind::Building,
-        index: g.world.rules().index_of(Kind::Building, "BUNK").unwrap(),
+        index: g.world.rules().index_of(Kind::Building, "BUNKER").unwrap(),
     };
     for _ in 0..8000 {
         if glasnost_sim::econ::tech::buildable(&g.world, HouseId(0), bunk) {
@@ -431,10 +431,10 @@ fn an_enemy_far_from_the_bunker_neither_lets_out_nor_holds_back() {
     let g = game(99);
     // Exit.
     let (mut w, b) = scene(&g);
-    let a = spawn(&mut w, Kind::Vehicle, "GUNR", 0, 4, 9);
+    let a = spawn(&mut w, Kind::Vehicle, "GUNNER", 0, 4, 9);
     bunker_in(&mut w, a, b);
-    spawn(&mut w, Kind::Building, "POWR", 0, 12, -6);
-    let foe = spawn(&mut w, Kind::Vehicle, "GUNR", 1, 18, -6);
+    spawn(&mut w, Kind::Building, "POWERPLANT", 0, 12, -6);
+    let foe = spawn(&mut w, Kind::Vehicle, "GUNNER", 1, 18, -6);
     settle(&mut w);
     show(&mut w, foe);
     assert!(far_from(&w, foe, b));
@@ -444,9 +444,9 @@ fn an_enemy_far_from_the_bunker_neither_lets_out_nor_holds_back() {
     assert!(!deployed(&orders, a), "let out: {orders:?}");
     // Entry.
     let (mut w, b) = scene(&g);
-    let gun = spawn(&mut w, Kind::Vehicle, "GUNR", 0, 5, 9);
-    spawn(&mut w, Kind::Building, "POWR", 0, 12, -6);
-    let foe = spawn(&mut w, Kind::Vehicle, "GUNR", 1, 18, -6);
+    let gun = spawn(&mut w, Kind::Vehicle, "GUNNER", 0, 5, 9);
+    spawn(&mut w, Kind::Building, "POWERPLANT", 0, 12, -6);
+    let foe = spawn(&mut w, Kind::Vehicle, "GUNNER", 1, 18, -6);
     settle(&mut w);
     show(&mut w, foe);
     assert!(far_from(&w, foe, b));
@@ -463,9 +463,9 @@ fn an_enemy_far_from_the_bunker_neither_lets_out_nor_holds_back() {
 fn an_enemy_aiming_at_the_bunker_lets_the_vehicle_out() {
     let g = game(99);
     let (mut w, b) = scene(&g);
-    let a = spawn(&mut w, Kind::Vehicle, "GUNR", 0, 4, 9);
+    let a = spawn(&mut w, Kind::Vehicle, "GUNNER", 0, 4, 9);
     bunker_in(&mut w, a, b);
-    let foe = spawn(&mut w, Kind::Vehicle, "GUNR", 1, 14, 6);
+    let foe = spawn(&mut w, Kind::Vehicle, "GUNNER", 1, 14, 6);
     settle(&mut w);
     show(&mut w, foe);
     assert!(far_from(&w, foe, b));

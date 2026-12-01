@@ -14,7 +14,7 @@ use glasnost_sim::structures::garrison;
 use glasnost_sim::testkit;
 use glasnost_sim::world::{HouseId, ObjectId, Target, World};
 
-/// The fixture's rules with GARRI (an occupier rifleman), ENGI (an
+/// The fixture's rules with GARRISON (an occupier rifleman), ENGINEER (an
 /// engineer the barracks builds), HUT (a 2 × 2 garrisonable building, tech
 /// level 99 so it is never built), CAPT (a 2 × 2 capturable building) and
 /// PLAIN (a 1 × 1 building that is not garrisonable).
@@ -23,21 +23,21 @@ fn rules() -> Arc<SimRules> {
     r.registries
         .entry("infantry".into())
         .or_default()
-        .push("GARRI".into());
+        .push("GARRISON".into());
     r.registries
         .entry("infantry".into())
         .or_default()
-        .push("ENGI".into());
+        .push("ENGINEER".into());
     r.registries
         .entry("infantry".into())
         .or_default()
-        .push("SPYU".into());
+        .push("SPY".into());
     r.registries.entry("buildings".into()).or_default().extend([
         "HUT".to_string(),
         "PLAIN".to_string(),
         "CAPT".to_string(),
-        "SPYB".to_string(),
-        "DERR".to_string(),
+        "SUBSTATION".to_string(),
+        "CASHWELL".to_string(),
         "LAB".to_string(),
         "BANK".to_string(),
     ]);
@@ -65,8 +65,8 @@ fn rules() -> Arc<SimRules> {
             ..Default::default()
         },
     );
-    // S-0515: a tech building that pays (DERR) and one that only serves (LAB).
-    for (n, cash) in [("DERR", true), ("LAB", false)] {
+    // S-0515: a tech building that pays (CASHWELL) and one that only serves (LAB).
+    for (n, cash) in [("CASHWELL", true), ("LAB", false)] {
         r.sim.buildings.insert(
             n.into(),
             BuildingType {
@@ -83,7 +83,7 @@ fn rules() -> Arc<SimRules> {
         );
     }
     r.sim.infantry.insert(
-        "GARRI".into(),
+        "GARRISON".into(),
         UnitType {
             strength: Some(100),
             speed: Some(6),
@@ -97,7 +97,7 @@ fn rules() -> Arc<SimRules> {
         },
     );
     r.sim.infantry.insert(
-        "ENGI".into(),
+        "ENGINEER".into(),
         UnitType {
             strength: Some(100),
             speed: Some(6),
@@ -112,7 +112,7 @@ fn rules() -> Arc<SimRules> {
         },
     );
     r.sim.infantry.insert(
-        "SPYU".into(),
+        "SPY".into(),
         UnitType {
             strength: Some(100),
             speed: Some(6),
@@ -135,7 +135,7 @@ fn rules() -> Arc<SimRules> {
         ..Default::default()
     };
     spyb.econ.power = Some(100);
-    r.sim.buildings.insert("SPYB".into(), spyb);
+    r.sim.buildings.insert("SUBSTATION".into(), spyb);
     // spec: S-0510 claim 3 (E5: a building with storage above 0 gives the cash row)
     r.sim.buildings.insert(
         "BANK".into(),
@@ -226,7 +226,7 @@ fn scene(g: &Game, hut_owner: u8) -> (World, ObjectId, ObjectId) {
     let unit = testkit::spawn(
         &mut w,
         Kind::Infantry,
-        "GARRI",
+        "GARRISON",
         0,
         glasnost_map::CellXY::new(home.x + 3, home.y + 3),
         0,
@@ -280,7 +280,7 @@ fn fills_the_places_and_no_more() {
             testkit::spawn(
                 &mut w,
                 Kind::Infantry,
-                "GARRI",
+                "GARRISON",
                 0,
                 glasnost_map::CellXY::new(home.x - 3, home.y - 3 + i),
                 0,
@@ -359,7 +359,7 @@ fn engineer_scene(g: &Game) -> (World, ObjectId, ObjectId) {
     let unit = testkit::spawn(
         &mut w,
         Kind::Infantry,
-        "ENGI",
+        "ENGINEER",
         0,
         glasnost_map::CellXY::new(home.x + 3, home.y + 3),
         0,
@@ -410,7 +410,7 @@ fn one_engineer_per_building_and_only_what_it_has_explored() {
     let second = testkit::spawn(
         &mut w,
         Kind::Infantry,
-        "ENGI",
+        "ENGINEER",
         0,
         glasnost_map::CellXY::new(home.x, home.y + 1),
         0,
@@ -447,7 +447,7 @@ fn orders_an_engineer_when_it_has_none() {
     testkit::spawn(
         &mut w,
         Kind::Building,
-        "PILL",
+        "PARADEGROUND",
         0,
         glasnost_map::CellXY::new(home.x + 5, home.y),
         0,
@@ -466,7 +466,7 @@ fn orders_an_engineer_when_it_has_none() {
     while w.tick % 15 != 0 {
         testkit::run(&mut w, 1);
     }
-    let engi = w.rules().index_of(Kind::Infantry, "ENGI").unwrap();
+    let engi = w.rules().index_of(Kind::Infantry, "ENGINEER").unwrap();
     let want = |o: &Order| matches!(o, Order::Build { what } if what.kind == Kind::Infantry && what.index == engi);
     let mut brain = Brain::new(&w, &fixture::map(), HouseId(0));
     let orders = brain.think(&w);
@@ -500,7 +500,7 @@ fn sends_an_idle_spy_into_a_seen_enemy_building() {
     let target = testkit::spawn(
         &mut w,
         Kind::Building,
-        "SPYB",
+        "SUBSTATION",
         1,
         glasnost_map::CellXY::new(home.x + 7, home.y + 7),
         0,
@@ -508,7 +508,7 @@ fn sends_an_idle_spy_into_a_seen_enemy_building() {
     let unit = testkit::spawn(
         &mut w,
         Kind::Infantry,
-        "SPYU",
+        "SPY",
         0,
         glasnost_map::CellXY::new(home.x + 5, home.y + 5),
         0,
@@ -554,7 +554,7 @@ fn orders_a_spy_when_it_has_none() {
     testkit::spawn(
         &mut w,
         Kind::Building,
-        "PILL",
+        "PARADEGROUND",
         0,
         glasnost_map::CellXY::new(home.x + 5, home.y),
         0,
@@ -562,13 +562,13 @@ fn orders_a_spy_when_it_has_none() {
     testkit::spawn(
         &mut w,
         Kind::Building,
-        "SPYB",
+        "SUBSTATION",
         1,
         glasnost_map::CellXY::new(home.x + 8, home.y + 8),
         0,
     );
     w.houses[0].credits = 5000;
-    let spy = w.rules().index_of(Kind::Infantry, "SPYU").unwrap();
+    let spy = w.rules().index_of(Kind::Infantry, "SPY").unwrap();
     let want = |o: &Order| matches!(o, Order::Build { what } if what.kind == Kind::Infantry && what.index == spy);
     testkit::run(&mut w, 20);
     while w.tick % 15 != 0 {
@@ -609,7 +609,7 @@ fn game_with_neutral(seed: u32) -> Game {
 }
 
 /// A world where house 0 has an idle engineer and a service-only tech
-/// building (LAB, nearer) and a paying one (DERR, farther) of the Neutral
+/// building (LAB, nearer) and a paying one (CASHWELL, farther) of the Neutral
 /// house in sight.
 fn tech_scene(g: &Game) -> (World, ObjectId, ObjectId, ObjectId) {
     let mut w = g.world.clone();
@@ -635,7 +635,7 @@ fn tech_scene(g: &Game) -> (World, ObjectId, ObjectId, ObjectId) {
     let derr = testkit::spawn(
         &mut w,
         Kind::Building,
-        "DERR",
+        "CASHWELL",
         neutral,
         glasnost_map::CellXY::new(home.x + 8, home.y + 8),
         0,
@@ -643,7 +643,7 @@ fn tech_scene(g: &Game) -> (World, ObjectId, ObjectId, ObjectId) {
     let unit = testkit::spawn(
         &mut w,
         Kind::Infantry,
-        "ENGI",
+        "ENGINEER",
         0,
         glasnost_map::CellXY::new(home.x + 3, home.y + 3),
         0,
@@ -702,7 +702,7 @@ fn takes_a_serving_tech_building_and_only_an_explored_one() {
     let far = glasnost_map::CellXY::new(2, 2);
     assert!(!glasnost_sim::econ::shroud::explored(&w, HouseId(0), far));
     glasnost_sim::objects::remove(&mut w, lab);
-    let far_derr = testkit::spawn(&mut w, Kind::Building, "DERR", 2, far, 0);
+    let far_derr = testkit::spawn(&mut w, Kind::Building, "CASHWELL", 2, far, 0);
     let orders = Brain::new(&w, &fixture::map(), HouseId(0)).think(&w);
     assert!(!garrison_orders(&orders, unit, far_derr), "{orders:?}");
 }
@@ -722,7 +722,7 @@ fn orders_an_engineer_for_a_tech_building() {
     testkit::spawn(
         &mut w,
         Kind::Building,
-        "PILL",
+        "PARADEGROUND",
         0,
         glasnost_map::CellXY::new(home.x + 5, home.y),
         0,
@@ -730,7 +730,7 @@ fn orders_an_engineer_for_a_tech_building() {
     testkit::spawn(
         &mut w,
         Kind::Building,
-        "DERR",
+        "CASHWELL",
         2,
         glasnost_map::CellXY::new(home.x + 8, home.y + 8),
         0,
@@ -741,7 +741,7 @@ fn orders_an_engineer_for_a_tech_building() {
     while w.tick % 15 != 0 {
         testkit::run(&mut w, 1);
     }
-    let engi = w.rules().index_of(Kind::Infantry, "ENGI").unwrap();
+    let engi = w.rules().index_of(Kind::Infantry, "ENGINEER").unwrap();
     let want = |o: &Order| matches!(o, Order::Build { what } if what.kind == Kind::Infantry && what.index == engi);
     let orders = Brain::new(&w, &fixture::map(), HouseId(0)).think(&w);
     assert!(orders.iter().any(want), "{orders:?}");
@@ -852,7 +852,7 @@ fn an_order_a_later_part_replaces_is_not_counted() {
     let enemy = testkit::spawn(
         &mut w,
         Kind::Infantry,
-        "GARRI",
+        "GARRISON",
         1,
         glasnost_map::CellXY::new(at.x + 1, at.y - 2),
         0,
@@ -947,7 +947,7 @@ fn an_engineer_repairs_only_an_important_badly_damaged_building() {
     let pill = testkit::spawn(
         &mut w,
         Kind::Building,
-        "PILL",
+        "PARADEGROUND",
         0,
         glasnost_map::CellXY::new(home.x + 6, home.y),
         0,
@@ -955,7 +955,7 @@ fn an_engineer_repairs_only_an_important_badly_damaged_building() {
     let powr = testkit::spawn(
         &mut w,
         Kind::Building,
-        "POWR",
+        "POWERPLANT",
         0,
         glasnost_map::CellXY::new(home.x + 6, home.y + 4),
         0,
@@ -963,7 +963,7 @@ fn an_engineer_repairs_only_an_important_badly_damaged_building() {
     let unit = testkit::spawn(
         &mut w,
         Kind::Infantry,
-        "ENGI",
+        "ENGINEER",
         0,
         glasnost_map::CellXY::new(home.x + 3, home.y + 3),
         0,
@@ -997,7 +997,7 @@ fn an_engineer_does_not_repair_an_allys_building() {
     let pill = testkit::spawn(
         &mut w,
         Kind::Building,
-        "PILL",
+        "PARADEGROUND",
         1,
         glasnost_map::CellXY::new(home.x + 6, home.y),
         0,
@@ -1005,7 +1005,7 @@ fn an_engineer_does_not_repair_an_allys_building() {
     let unit = testkit::spawn(
         &mut w,
         Kind::Infantry,
-        "ENGI",
+        "ENGINEER",
         0,
         glasnost_map::CellXY::new(home.x + 3, home.y + 3),
         0,
@@ -1035,14 +1035,14 @@ fn an_engineer_does_not_repair_an_allys_building() {
 }
 
 /// A world copy where house 0 has a barracks, no engineer and no credits,
-/// and sees `derricks` tech buildings that pay (DERR of the Neutral house).
+/// and sees `derricks` tech buildings that pay (CASHWELL of the Neutral house).
 fn derrick_scene(g: &Game, derricks: i32) -> (World, Vec<ObjectId>) {
     let mut w = g.world.clone();
     let home = home_of(&w);
     testkit::spawn(
         &mut w,
         Kind::Building,
-        "PILL",
+        "PARADEGROUND",
         0,
         glasnost_map::CellXY::new(home.x + 5, home.y),
         0,
@@ -1050,7 +1050,7 @@ fn derrick_scene(g: &Game, derricks: i32) -> (World, Vec<ObjectId>) {
     let mut all = Vec::new();
     for i in 0..derricks {
         let c = glasnost_map::CellXY::new(home.x + 8 + 3 * i, home.y + 8);
-        all.push(testkit::spawn(&mut w, Kind::Building, "DERR", 2, c, 0));
+        all.push(testkit::spawn(&mut w, Kind::Building, "CASHWELL", 2, c, 0));
         reveal(&mut w, 0, c);
     }
     run_to_think(&mut w, 20);
@@ -1059,7 +1059,7 @@ fn derrick_scene(g: &Game, derricks: i32) -> (World, Vec<ObjectId>) {
 }
 
 fn orders_engineer(w: &World, orders: &[Order]) -> bool {
-    let engi = w.rules().index_of(Kind::Infantry, "ENGI").unwrap();
+    let engi = w.rules().index_of(Kind::Infantry, "ENGINEER").unwrap();
     orders.iter().any(
         |o| matches!(o, Order::Build { what } if what.kind == Kind::Infantry && what.index == engi),
     )
@@ -1088,7 +1088,7 @@ fn keeps_up_to_two_engineers_for_paying_tech_buildings() {
             testkit::spawn(
                 &mut w,
                 Kind::Infantry,
-                "ENGI",
+                "ENGINEER",
                 0,
                 glasnost_map::CellXY::new(home.x + 2, home.y + 2 + i),
                 0,
@@ -1113,7 +1113,7 @@ fn an_engineer_for_a_tech_building_takes_an_escort() {
         let tank = testkit::spawn(
             &mut w,
             Kind::Vehicle,
-            "GUNR",
+            "GUNNER",
             0,
             glasnost_map::CellXY::new(at.x + dx, at.y),
             0,
@@ -1156,7 +1156,7 @@ fn an_engineer_does_not_go_for_a_cloaked_building() {
     testkit::spawn(
         &mut w,
         Kind::Building,
-        "PILL",
+        "PARADEGROUND",
         0,
         glasnost_map::CellXY::new(home.x + 5, home.y),
         0,
@@ -1199,7 +1199,7 @@ fn spy_scene_of(g: &Game, name: &str, owner: u8) -> (World, ObjectId, ObjectId) 
     let unit = testkit::spawn(
         &mut w,
         Kind::Infantry,
-        "SPYU",
+        "SPY",
         0,
         glasnost_map::CellXY::new(home.x + 5, home.y + 5),
         0,
@@ -1214,7 +1214,7 @@ fn spy_scene_of(g: &Game, name: &str, owner: u8) -> (World, ObjectId, ObjectId) 
 fn a_spy_does_not_go_for_a_cloaked_building() {
     let mut g = game(5);
     ready(&mut g);
-    let (mut w, target, unit) = spy_scene(&g, "SPYB");
+    let (mut w, target, unit) = spy_scene(&g, "SUBSTATION");
     cloak(&mut w, target);
     let orders = Brain::new(&w, &fixture::map(), HouseId(0)).think(&w);
     assert!(!garrison_orders(&orders, unit, target), "{orders:?}");
@@ -1241,7 +1241,7 @@ fn a_building_is_seen_by_any_of_its_cells() {
     let unit = testkit::spawn(
         &mut w,
         Kind::Infantry,
-        "ENGI",
+        "ENGINEER",
         0,
         glasnost_map::CellXY::new(home.x + 3, home.y + 3),
         0,
@@ -1288,7 +1288,7 @@ fn a_spy_does_not_go_into_a_passive_houses_building() {
         .iter()
         .position(|h| h.role == glasnost_sim::world::HouseRole::Neutral)
         .expect("a neutral house") as u8;
-    let (w, target, unit) = spy_scene_of(&g, "SPYB", neutral);
+    let (w, target, unit) = spy_scene_of(&g, "SUBSTATION", neutral);
     let orders = Brain::new(&w, &fixture::map(), HouseId(0)).think(&w);
     assert!(!garrison_orders(&orders, unit, target), "{orders:?}");
 }
@@ -1298,7 +1298,7 @@ fn a_spy_does_not_go_into_a_passive_houses_building() {
 fn a_spy_sent_into_a_building_is_not_sent_to_a_crate() {
     let mut g = game(5);
     ready(&mut g);
-    let (mut w, target, unit) = spy_scene(&g, "SPYB");
+    let (mut w, target, unit) = spy_scene(&g, "SUBSTATION");
     let at = w.obj(unit).unwrap().pos.cell();
     let c = (1..6)
         .flat_map(|d| [(d, 0), (0, d), (-d, 0), (0, -d)])

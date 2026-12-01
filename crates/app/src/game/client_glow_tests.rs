@@ -98,10 +98,10 @@ struct GlowGame {
 }
 
 /// A skirmish started from the menu with the keyboard, whose import names
-/// the fixture's `POWR` with the glow sprite `GLOWA.SHP` and its `PILL`
-/// with `GLOWB.SHP` (S-0007 claim 23). Building A (a `POWR` of house 1)
+/// the fixture's `POWERPLANT` with the glow sprite `GLOWA.SHP` and its `PARADEGROUND`
+/// with `GLOWB.SHP` (S-0007 claim 23). Building A (a `POWERPLANT` of house 1)
 /// enters play in the first tick near the middle of the map, on flat
-/// ground; building B (a `PILL` of house 1) is created before it, so its
+/// ground; building B (a `PARADEGROUND` of house 1) is created before it, so its
 /// object number is lower, and is left off the map, for [`place_b`]: one
 /// cell down and right of A, on a cell at height level 1.
 fn glow_client() -> GlowGame {
@@ -143,13 +143,18 @@ fn glow_client() -> GlowGame {
             base: Some(glasnost_convert::inputs::InputFile {
                 name: "rules.ini".into(),
                 origin: "test".into(),
-                bytes: b"[BuildingTypes]\n0=POWR\n1=PILL\n[POWR]\n[PILL]\n".to_vec(),
+                bytes:
+                    b"[BuildingTypes]\n0=POWERPLANT\n1=PARADEGROUND\n[POWERPLANT]\n[PARADEGROUND]\n"
+                        .to_vec(),
             }),
             ..Default::default()
         },
         &glasnost_convert::ImportOptions::default(),
     );
-    for (name, file) in [(&b"POWR"[..], &b"GLOWA.SHP"[..]), (b"PILL", b"GLOWB.SHP")] {
+    for (name, file) in [
+        (&b"POWERPLANT"[..], &b"GLOWA.SHP"[..]),
+        (b"PARADEGROUND", b"GLOWB.SHP"),
+    ] {
         let idx = find_type(&import, ImportKind::Buildings, name).expect("the type is imported");
         import.arts.insert(
             (ImportKind::Buildings, idx),
@@ -199,9 +204,9 @@ fn glow_client() -> GlowGame {
     let a_cell = fixture::at(0, -4);
     let b_cell = CellXY::new(a_cell.x + 1, a_cell.y + 1);
     w.cells.grid.get_mut(b_cell).expect("a cell").level = 1;
-    let pill = w.rules().index_of(Kind::Building, "PILL").unwrap();
+    let pill = w.rules().index_of(Kind::Building, "PARADEGROUND").unwrap();
     let b = glasnost_sim::objects::create(w, Kind::Building, pill, Some(HouseId(1)));
-    let a = glasnost_sim::testkit::spawn(w, Kind::Building, "POWR", 1, a_cell, 0);
+    let a = glasnost_sim::testkit::spawn(w, Kind::Building, "POWERPLANT", 1, a_cell, 0);
     assert!(b < a, "B's object number is the lower");
     s.step();
     let _ = c.frame();
@@ -364,7 +369,7 @@ fn glows_act_in_the_order_the_game_gives_by_claim_12() {
     // placed first, then B.
     let s = session_mut(&mut g.c);
     let w = &mut s.play.game.world;
-    let powr = w.rules().index_of(Kind::Building, "POWR").unwrap();
+    let powr = w.rules().index_of(Kind::Building, "POWERPLANT").unwrap();
     let c = glasnost_sim::objects::create(w, Kind::Building, powr, Some(HouseId(1)));
     assert!(g.b < c, "B's object number is the lower");
     put(w, c, a_cell);

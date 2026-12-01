@@ -59,7 +59,7 @@ fn armed(seat: AiSeat) -> Game {
                     .vehicles
                     .get(o.type_index as usize)
                     .map(|t| t.name.as_str())
-                    == Some("GUNR")
+                    == Some("GUNNER")
         })
     };
     let soldiers = |w: &World| {
@@ -181,7 +181,7 @@ fn plans(level: AiDifficulty, t: i32) -> bool {
 const PLANNED: usize = 2; // nocite: test data of our own (#473)
 
 /// The shroud gate (#449, #473): two copies of `base`, one shown the
-/// game's world and one that world with an enemy GUNR on the unexplored
+/// game's world and one that world with an enemy GUNNER on the unexplored
 /// cell `hidden`, each kept across the ticks (so what a copy stores at one
 /// think is still in it at the next), give the same orders tick by tick
 /// while the game runs on, until [`PLANNED`] ticks at which the seat
@@ -199,7 +199,7 @@ fn same_orders<P: Player>(
     let limit = (PLANNED as i32 + 1) * glasnost_ai::brain::EASY_EVERY * THINK_PERIOD;
     for _ in 0..limit {
         let mut other = g.world.clone();
-        testkit::spawn(&mut other, Kind::Vehicle, "GUNR", 1, hidden, 0);
+        testkit::spawn(&mut other, Kind::Vehicle, "GUNNER", 1, hidden, 0);
         assert!(!shroud::explored(&other, HouseId(0), hidden));
         assert_eq!(
             format!("{:?}", a.orders(&g.world)),

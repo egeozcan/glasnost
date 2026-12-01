@@ -338,7 +338,7 @@ fn a_yard_vehicle_is_not_sent_at_a_crate() {
     let mcv = testkit::spawn(
         &mut w,
         Kind::Vehicle,
-        "MCV",
+        "MASON",
         0,
         CellXY::new(c.x - 2, c.y),
         0,

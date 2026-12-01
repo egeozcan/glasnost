@@ -166,7 +166,7 @@ fn focus_fire_targets_wounded_threat_in_range() {
     let shooter = testkit::spawn(
         &mut w,
         Kind::Vehicle,
-        "GUNR",
+        "GUNNER",
         0,
         CellXY::new(y.x + 8, y.y),
         0,
@@ -174,7 +174,7 @@ fn focus_fire_targets_wounded_threat_in_range() {
     let full = testkit::spawn(
         &mut w,
         Kind::Vehicle,
-        "GUNR",
+        "GUNNER",
         1,
         CellXY::new(y.x + 11, y.y - 1),
         0,
@@ -182,7 +182,7 @@ fn focus_fire_targets_wounded_threat_in_range() {
     let low = testkit::spawn(
         &mut w,
         Kind::Vehicle,
-        "GUNR",
+        "GUNNER",
         1,
         CellXY::new(y.x + 11, y.y + 1),
         0,
@@ -221,7 +221,7 @@ fn interleaves_combat_vehicles_after_two_harvesters() {
     testkit::spawn(
         &mut w,
         Kind::Building,
-        "POWR",
+        "POWERPLANT",
         0,
         CellXY::new(y.x + 3, y.y),
         0,
@@ -229,7 +229,7 @@ fn interleaves_combat_vehicles_after_two_harvesters() {
     testkit::spawn(
         &mut w,
         Kind::Building,
-        "PROC",
+        "REFINERY",
         0,
         CellXY::new(y.x - 4, y.y),
         0,
@@ -237,7 +237,7 @@ fn interleaves_combat_vehicles_after_two_harvesters() {
     testkit::spawn(
         &mut w,
         Kind::Building,
-        "FACT",
+        "FOUNDRY",
         0,
         CellXY::new(y.x, y.y + 4),
         0,
@@ -245,7 +245,7 @@ fn interleaves_combat_vehicles_after_two_harvesters() {
     testkit::spawn(
         &mut w,
         Kind::Vehicle,
-        "MINR",
+        "MINER",
         0,
         CellXY::new(y.x - 2, y.y + 4),
         0,
@@ -253,14 +253,14 @@ fn interleaves_combat_vehicles_after_two_harvesters() {
     testkit::spawn(
         &mut w,
         Kind::Vehicle,
-        "MINR",
+        "MINER",
         0,
         CellXY::new(y.x - 3, y.y + 4),
         0,
     );
     w.houses[0].credits = 3000;
-    let gunr = w.rules().index_of(Kind::Vehicle, "GUNR").unwrap();
-    let minr = w.rules().index_of(Kind::Vehicle, "MINR").unwrap();
+    let gunr = w.rules().index_of(Kind::Vehicle, "GUNNER").unwrap();
+    let minr = w.rules().index_of(Kind::Vehicle, "MINER").unwrap();
     let mut v = Vanguard::start(&w, &fixture::map(), HouseId(0), AiDifficulty::Hard);
     let got = play(&mut w, &mut v, AiDifficulty::Hard, 60);
     let first_veh = got.iter().find_map(|(_, o)| match o {
@@ -270,7 +270,7 @@ fn interleaves_combat_vehicles_after_two_harvesters() {
     assert_eq!(
         first_veh,
         Some(gunr),
-        "expected combat vehicle GUNR ({gunr}) before 3rd MINR ({minr}): {got:?}"
+        "expected combat vehicle GUNNER ({gunr}) before 3rd MINER ({minr}): {got:?}"
     );
 }
 
@@ -282,7 +282,7 @@ fn drops_unarmed_land_ferry_on_land_map() {
     testkit::spawn(
         &mut w,
         Kind::Building,
-        "POWR",
+        "POWERPLANT",
         0,
         CellXY::new(y.x + 3, y.y),
         0,
@@ -290,7 +290,7 @@ fn drops_unarmed_land_ferry_on_land_map() {
     testkit::spawn(
         &mut w,
         Kind::Building,
-        "POWR",
+        "POWERPLANT",
         0,
         CellXY::new(y.x + 5, y.y),
         0,
@@ -298,7 +298,7 @@ fn drops_unarmed_land_ferry_on_land_map() {
     testkit::spawn(
         &mut w,
         Kind::Building,
-        "PROC",
+        "REFINERY",
         0,
         CellXY::new(y.x - 4, y.y),
         0,
@@ -306,7 +306,7 @@ fn drops_unarmed_land_ferry_on_land_map() {
     testkit::spawn(
         &mut w,
         Kind::Building,
-        "PILL",
+        "PARADEGROUND",
         0,
         CellXY::new(y.x + 3, y.y + 3),
         0,
@@ -314,7 +314,7 @@ fn drops_unarmed_land_ferry_on_land_map() {
     testkit::spawn(
         &mut w,
         Kind::Building,
-        "FACT",
+        "FOUNDRY",
         0,
         CellXY::new(y.x, y.y + 4),
         0,
@@ -322,7 +322,7 @@ fn drops_unarmed_land_ferry_on_land_map() {
     testkit::spawn(
         &mut w,
         Kind::Building,
-        "RADR",
+        "SCANNER",
         0,
         CellXY::new(y.x - 3, y.y + 4),
         0,
@@ -331,7 +331,7 @@ fn drops_unarmed_land_ferry_on_land_map() {
         testkit::spawn(
             &mut w,
             Kind::Vehicle,
-            "MINR",
+            "MINER",
             0,
             CellXY::new(y.x - 2 - dx, y.y + 6),
             0,
@@ -339,7 +339,7 @@ fn drops_unarmed_land_ferry_on_land_map() {
         testkit::spawn(
             &mut w,
             Kind::Vehicle,
-            "GUNR",
+            "GUNNER",
             0,
             CellXY::new(y.x + dx, y.y + 7),
             0,
@@ -354,7 +354,7 @@ fn drops_unarmed_land_ferry_on_land_map() {
         );
     }
     w.houses[0].credits = 6000;
-    let truk = w.rules().index_of(Kind::Vehicle, "TRUK").unwrap();
+    let truk = w.rules().index_of(Kind::Vehicle, "TRUCK").unwrap();
     let mut v = Vanguard::start(&w, &fixture::map(), HouseId(0), AiDifficulty::Hard);
     let got = play(&mut w, &mut v, AiDifficulty::Hard, 120);
     assert!(
@@ -362,7 +362,7 @@ fn drops_unarmed_land_ferry_on_land_map() {
             o,
             Order::Build { what } if what.kind == Kind::Vehicle && what.index == truk
         )),
-        "vanguard should never build unarmed land ferry TRUK on a land map"
+        "vanguard should never build unarmed land ferry TRUCK on a land map"
     );
 }
 
@@ -374,7 +374,7 @@ fn caps_landable_aircraft_to_reload_docks() {
     testkit::spawn(
         &mut w,
         Kind::Building,
-        "POWR",
+        "POWERPLANT",
         0,
         CellXY::new(y.x + 3, y.y),
         0,
@@ -382,7 +382,7 @@ fn caps_landable_aircraft_to_reload_docks() {
     testkit::spawn(
         &mut w,
         Kind::Building,
-        "POWR",
+        "POWERPLANT",
         0,
         CellXY::new(y.x + 5, y.y),
         0,
@@ -390,7 +390,7 @@ fn caps_landable_aircraft_to_reload_docks() {
     testkit::spawn(
         &mut w,
         Kind::Building,
-        "PROC",
+        "REFINERY",
         0,
         CellXY::new(y.x - 4, y.y),
         0,
@@ -398,7 +398,7 @@ fn caps_landable_aircraft_to_reload_docks() {
     testkit::spawn(
         &mut w,
         Kind::Building,
-        "FACT",
+        "FOUNDRY",
         0,
         CellXY::new(y.x, y.y + 4),
         0,
@@ -406,7 +406,7 @@ fn caps_landable_aircraft_to_reload_docks() {
     testkit::spawn(
         &mut w,
         Kind::Building,
-        "RADR",
+        "SCANNER",
         0,
         CellXY::new(y.x - 3, y.y + 4),
         0,
@@ -414,7 +414,7 @@ fn caps_landable_aircraft_to_reload_docks() {
     testkit::spawn(
         &mut w,
         Kind::Building,
-        "HPAD",
+        "HELIPAD",
         0,
         CellXY::new(y.x + 4, y.y + 4),
         0,
@@ -424,7 +424,7 @@ fn caps_landable_aircraft_to_reload_docks() {
         testkit::spawn(
             &mut w,
             Kind::Vehicle,
-            "MINR",
+            "MINER",
             0,
             CellXY::new(y.x - 2 - dx, y.y + 6),
             0,
@@ -434,7 +434,7 @@ fn caps_landable_aircraft_to_reload_docks() {
         testkit::spawn(
             &mut w,
             Kind::Vehicle,
-            "GUNR",
+            "GUNNER",
             0,
             CellXY::new(y.x + dx, y.y + 7),
             0,

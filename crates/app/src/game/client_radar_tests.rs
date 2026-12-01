@@ -90,7 +90,7 @@ fn a_hurt_own_unit_flashes_on_the_radar_and_an_enemy_does_not() {
         &mut s.play.game.world,
         Kind::Vehicle,
         // Unarmed, so no shot of its own hurts the unit again.
-        "TRUK",
+        "TRUCK",
         enemy_house.0,
         CellXY::new(at.x + 4, at.y - 4),
         0,
@@ -145,7 +145,7 @@ fn two_own_units(c: &mut Client) -> ([ObjectId; 2], [usize; 2], [[u8; 3]; 2]) {
     let truck = glasnost_sim::testkit::spawn(
         &mut s.play.game.world,
         Kind::Vehicle,
-        "TRUK",
+        "TRUCK",
         me.0,
         CellXY::new(at.x + 4, at.y - 4),
         0,
@@ -406,7 +406,7 @@ fn continuous_and_rejoined(first_leaves: bool, after: i32) -> (Vec<u8>, Vec<u8>,
         let w = &mut s.play.game.world;
         let ids: Vec<ObjectId> = [(order[0], p), (order[1], q)]
             .into_iter()
-            .map(|(h, c)| glasnost_sim::testkit::spawn(w, Kind::Vehicle, "TRUK", h, c, 0))
+            .map(|(h, c)| glasnost_sim::testkit::spawn(w, Kind::Vehicle, "TRUCK", h, c, 0))
             .collect();
         placed.push((ids, p, CellXY::new(at.x - 6, at.y + 6)));
     }

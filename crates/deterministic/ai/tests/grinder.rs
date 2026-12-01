@@ -23,9 +23,9 @@ fn d(s: &str) -> Decimal {
     Decimal(s.into())
 }
 
-/// The fixture's rules with GRND (a 2 × 2 recycling building, cost 400,
+/// The fixture's rules with GRINDER (a 2 × 2 recycling building, cost 400,
 /// tech level `grnd_tech`), BIOR (a 2 × 2 infantry absorber for two), the
-/// engineer ENGI and the controllers CLONE (infantry) and TANKC (a vehicle)
+/// engineer ENGINEER and the controllers CLONE (infantry) and TANKC (a vehicle)
 /// with the takeover weapon RAY.
 fn rules(grnd_tech: i32) -> Arc<SimRules> {
     let mut r = fixture::ruleset();
@@ -35,8 +35,8 @@ fn rules(grnd_tech: i32) -> Arc<SimRules> {
     let mut g = fixture::building(2, 2, 400, 0);
     g.grinding = Some(true);
     g.tech_level = Some(grnd_tech);
-    r.sim.buildings.insert("GRND".into(), g);
-    reg(&mut r, "buildings", "GRND");
+    r.sim.buildings.insert("GRINDER".into(), g);
+    reg(&mut r, "buildings", "GRINDER");
     let mut b = fixture::building(2, 2, 600, 50);
     b.infantry_absorb = Some(true);
     b.passengers = Some(2);
@@ -47,8 +47,8 @@ fn rules(grnd_tech: i32) -> Arc<SimRules> {
     let mut e = r.sim.infantry["WALKER"].clone();
     e.engineer = Some(true);
     e.tech_level = Some(99);
-    r.sim.infantry.insert("ENGI".into(), e);
-    reg(&mut r, "infantry", "ENGI");
+    r.sim.infantry.insert("ENGINEER".into(), e);
+    reg(&mut r, "infantry", "ENGINEER");
     r.sim.warheads.insert(
         "MIND".into(),
         WarheadType {
@@ -108,7 +108,7 @@ fn spawn(w: &mut World, kind: Kind, name: &str, house: u8, dx: i32, dy: i32) -> 
 /// A world with house 0's grinder six cells south of its base.
 fn scene(g: &Game) -> (World, ObjectId) {
     let mut w = g.world.clone();
-    let b = spawn(&mut w, Kind::Building, "GRND", 0, 0, 6);
+    let b = spawn(&mut w, Kind::Building, "GRINDER", 0, 0, 6);
     // The whole map explored, so no waiting unit is sent to scout (M8 step
     // A4 round 8) and the surplus is what the scene places.
     let spots: Vec<CellXY> = w
@@ -164,7 +164,7 @@ fn a_controlled_enemy_vehicle_is_recycled() {
     let g = game(99);
     let (mut w, b) = scene(&g);
     let clone = spawn(&mut w, Kind::Infantry, "CLONE", 0, 3, 9);
-    let foe = spawn(&mut w, Kind::Vehicle, "GUNR", 1, 4, 9);
+    let foe = spawn(&mut w, Kind::Vehicle, "GUNNER", 1, 4, 9);
     assert!(mind::take(&mut w, clone, foe));
     settle(&mut w);
     let mut br = brain(&w);
@@ -183,7 +183,7 @@ fn a_controlled_enemy_vehicle_is_recycled() {
 fn a_dominated_vehicle_is_not_recycled() {
     let g = game(99);
     let (mut w, b) = scene(&g);
-    let taken = spawn(&mut w, Kind::Vehicle, "GUNR", 1, 4, 9);
+    let taken = spawn(&mut w, Kind::Vehicle, "GUNNER", 1, 4, 9);
     assert!(mind::dominate(&mut w, taken, HouseId(0)));
     assert!(mind::permanent(&w, taken) && mind::controlled_by(&w, taken).is_none());
     settle(&mut w);
@@ -226,10 +226,10 @@ fn controlled_infantry_go_to_an_absorber_first() {
 fn badly_damaged_units_are_recycled() {
     let g = game(99);
     let (mut w, b) = scene(&g);
-    let hurt = spawn(&mut w, Kind::Vehicle, "GUNR", 0, 2, 10);
-    let fine = spawn(&mut w, Kind::Vehicle, "GUNR", 0, 4, 10);
-    let harv = spawn(&mut w, Kind::Vehicle, "MINR", 0, 6, 10);
-    let eng = spawn(&mut w, Kind::Infantry, "ENGI", 0, 4, 12);
+    let hurt = spawn(&mut w, Kind::Vehicle, "GUNNER", 0, 2, 10);
+    let fine = spawn(&mut w, Kind::Vehicle, "GUNNER", 0, 4, 10);
+    let harv = spawn(&mut w, Kind::Vehicle, "MINER", 0, 6, 10);
+    let eng = spawn(&mut w, Kind::Infantry, "ENGINEER", 0, 4, 12);
     for x in [hurt, harv, eng] {
         let o = w.obj_mut(x).unwrap();
         o.health /= 5;
@@ -272,7 +272,7 @@ fn a_switched_off_grinder_gets_no_vehicle() {
     let g = game(99);
     let (mut w, b) = scene(&g);
     let clone = spawn(&mut w, Kind::Infantry, "CLONE", 0, 3, 9);
-    let foe = spawn(&mut w, Kind::Vehicle, "GUNR", 1, 4, 9);
+    let foe = spawn(&mut w, Kind::Vehicle, "GUNNER", 1, 4, 9);
     assert!(mind::take(&mut w, clone, foe));
     w.obj_mut(b).unwrap().econ.building.switched_off = true;
     settle(&mut w);
@@ -284,7 +284,7 @@ fn a_switched_off_grinder_gets_no_vehicle() {
 #[test]
 fn the_house_builds_one_grinder_when_it_has_a_use() {
     let mut g = game(1);
-    let grnd = g.world.rules().index_of(Kind::Building, "GRND").unwrap();
+    let grnd = g.world.rules().index_of(Kind::Building, "GRINDER").unwrap();
     let count = |w: &World| {
         w.objects
             .values()
@@ -297,7 +297,7 @@ fn the_house_builds_one_grinder_when_it_has_a_use() {
         g.step();
     }
     assert_eq!(count(&g.world), 0, "no use, no grinder");
-    let hurt = spawn(&mut g.world, Kind::Vehicle, "GUNR", 0, 2, 10);
+    let hurt = spawn(&mut g.world, Kind::Vehicle, "GUNNER", 0, 2, 10);
     g.world.obj_mut(hurt).unwrap().health /= 5;
     for _ in 0..6000 {
         g.step();
@@ -318,7 +318,7 @@ fn a_controlled_enemy_harvester_is_recycled() {
     let g = game(99);
     let (mut w, b) = scene(&g);
     let clone = spawn(&mut w, Kind::Infantry, "CLONE", 0, 3, 9);
-    let foe = spawn(&mut w, Kind::Vehicle, "MINR", 1, 4, 9);
+    let foe = spawn(&mut w, Kind::Vehicle, "MINER", 1, 4, 9);
     assert!(mind::take(&mut w, clone, foe));
     settle(&mut w);
     let mut br = brain(&w);
@@ -332,8 +332,8 @@ fn a_controlled_enemy_harvester_is_recycled() {
 fn the_defence_leaves_a_unit_on_its_way_in() {
     let g = game(99);
     let (mut w, b) = scene(&g);
-    let hurt = spawn(&mut w, Kind::Vehicle, "GUNR", 0, 2, 10);
-    let fine = spawn(&mut w, Kind::Vehicle, "GUNR", 0, 4, 10);
+    let hurt = spawn(&mut w, Kind::Vehicle, "GUNNER", 0, 2, 10);
+    let fine = spawn(&mut w, Kind::Vehicle, "GUNNER", 0, 4, 10);
     w.obj_mut(hurt).unwrap().health /= 5;
     settle(&mut w);
     let mut br = brain(&w);
@@ -343,7 +343,7 @@ fn the_defence_leaves_a_unit_on_its_way_in() {
         glasnost_sim::orders::issue(&mut w, HouseId(0), o);
     }
     testkit::run(&mut w, 1);
-    spawn(&mut w, Kind::Vehicle, "GUNR", 1, 3, 2);
+    spawn(&mut w, Kind::Vehicle, "GUNNER", 1, 3, 2);
     testkit::run(&mut w, 1);
     let orders = br.think(&w);
     let attacked = |who: ObjectId| {
@@ -547,12 +547,12 @@ fn no_grinder_order_while_the_building_line_is_busy() {
     let mut w = g.world.clone();
     let map = fixture::map();
     let mut br = Brain::with_plan(&w, &map, HouseId(0), fixture::plan());
-    let grnd = w.rules().index_of(Kind::Building, "GRND").unwrap();
+    let grnd = w.rules().index_of(Kind::Building, "GRINDER").unwrap();
     let (mut refused, mut taken) = (0, 0);
     for step in 0..9000 {
         // The base up, a badly damaged vehicle gives the house a use for a grinder.
         if step == 3000 {
-            let hurt = spawn(&mut w, Kind::Vehicle, "GUNR", 0, 2, 10);
+            let hurt = spawn(&mut w, Kind::Vehicle, "GUNNER", 0, 2, 10);
             w.obj_mut(hurt).unwrap().health /= 5;
         }
         for o in br.think(&w) {

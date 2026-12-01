@@ -116,7 +116,7 @@ fn attack_of(orders: &[Order], who: ObjectId) -> Option<ObjectId> {
 #[test]
 fn sends_an_eraser_against_the_costliest_enemy() {
     let g = game(rules(None));
-    let (w, unit, ids) = scene(&g, &["GUNR", "MINR"], 2);
+    let (w, unit, ids) = scene(&g, &["GUNNER", "MINER"], 2);
     let mut brain = Brain::new(&w, &fixture::map(), HouseId(0));
     let orders = brain.think(&w);
     let best = *ids.iter().max_by_key(|&&i| actual_cost(&w, i)).unwrap();
@@ -133,14 +133,14 @@ fn sends_an_eraser_against_the_costliest_enemy() {
 #[test]
 fn passes_over_unseen_and_unerasable_enemies() {
     let g = game(rules(None));
-    let (w, unit, ids) = scene(&g, &["GUNR", "MINR"], 1);
+    let (w, unit, ids) = scene(&g, &["GUNNER", "MINER"], 1);
     let mut brain = Brain::new(&w, &fixture::map(), HouseId(0));
     let a = attack_of(&brain.think(&w), unit);
     let seen_second =
         glasnost_sim::econ::shroud::explored(&w, HouseId(0), w.obj(ids[1]).unwrap().pos.cell());
     assert!(a == Some(ids[0]) || (seen_second && a == Some(ids[1])));
-    let g2 = game(rules(Some("MINR")));
-    let (w2, unit2, ids2) = scene(&g2, &["GUNR", "MINR"], 2);
+    let g2 = game(rules(Some("MINER")));
+    let (w2, unit2, ids2) = scene(&g2, &["GUNNER", "MINER"], 2);
     let mut brain2 = Brain::new(&w2, &fixture::map(), HouseId(0));
     assert_eq!(attack_of(&brain2.think(&w2), unit2), Some(ids2[0]));
 }
@@ -149,7 +149,7 @@ fn passes_over_unseen_and_unerasable_enemies() {
 #[test]
 fn leaves_a_busy_eraser_and_an_empty_field() {
     let g = game(rules(None));
-    let (mut w, unit, ids) = scene(&g, &["GUNR"], 1);
+    let (mut w, unit, ids) = scene(&g, &["GUNNER"], 1);
     let mut brain = Brain::new(&w, &fixture::map(), HouseId(0));
     let tick = w.tick;
     let o = w.obj_mut(unit).unwrap();

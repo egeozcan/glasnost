@@ -106,12 +106,13 @@ fn built_up_with(map: &Map, rules: Arc<SimRules>) -> Game {
         fixture::setup(5),
     )
     .expect("the skirmish loads");
-    while g.world.tick < 9000 && (of(&g.world, "FACT").is_empty() || of(&g.world, "MINR").len() < 2)
+    while g.world.tick < 9000
+        && (of(&g.world, "FOUNDRY").is_empty() || of(&g.world, "MINER").len() < 2)
     {
         g.step();
     }
     assert!(
-        !of(&g.world, "FACT").is_empty() && of(&g.world, "MINR").len() >= 2,
+        !of(&g.world, "FOUNDRY").is_empty() && of(&g.world, "MINER").len() >= 2,
         "a weapons factory and two harvesters by tick 9000"
     );
     g
@@ -136,7 +137,7 @@ fn think(w: &mut World, map: &Map) -> (Vec<Order>, u32, u32) {
 }
 
 fn builds_mcv(w: &World, orders: &[Order]) -> bool {
-    let mcv = w.rules().index_of(Kind::Vehicle, "MCV").unwrap();
+    let mcv = w.rules().index_of(Kind::Vehicle, "MASON").unwrap();
     orders.iter().any(
         |o| matches!(o, Order::Build { what } if what.kind == Kind::Vehicle && what.index == mcv),
     )
@@ -176,7 +177,7 @@ fn builds_a_refinery_by_the_far_field_once_the_home_field_runs_dry() {
     // The reach the house counts harvesters in (14 cells).
     let r = 14;
     let by_far = |w: &World| {
-        of(w, "PROC")
+        of(w, "REFINERY")
             .into_iter()
             .filter_map(|id| w.obj(id))
             .any(|o| dist2(o.pos.cell(), far()) <= r * r)
@@ -247,7 +248,7 @@ fn wants_no_far_field_refinery_it_could_not_order() {
     // and a soldier on every free cell of the spiral, none beyond it.
     let home = w.obj(of(w, "YARD")[0]).expect("the yard").pos.cell();
     let plant = CellXY::new(home.x + 9, home.y - 14);
-    testkit::spawn(w, Kind::Building, "POWR", 0, plant, 0);
+    testkit::spawn(w, Kind::Building, "POWERPLANT", 0, plant, 0);
     for dy in -12..=12 {
         for dx in -12..=12 {
             let c = CellXY::new(home.x + dx, home.y + dy);
@@ -287,7 +288,11 @@ fn easy_builds_no_refinery_by_a_new_field() {
     }
     let proc_ = glasnost_sim::econ::TypeRef {
         kind: Kind::Building,
-        index: g.world.rules().index_of(Kind::Building, "PROC").unwrap(),
+        index: g
+            .world
+            .rules()
+            .index_of(Kind::Building, "REFINERY")
+            .unwrap(),
     };
     let mut ordered = Vec::new();
     for level in AiDifficulty::ALL {
@@ -325,7 +330,7 @@ fn easy_builds_no_refinery_by_a_new_field() {
 fn mcv(w: &World) -> glasnost_sim::econ::TypeRef {
     glasnost_sim::econ::TypeRef {
         kind: Kind::Vehicle,
-        index: w.rules().index_of(Kind::Vehicle, "MCV").unwrap(),
+        index: w.rules().index_of(Kind::Vehicle, "MASON").unwrap(),
     }
 }
 
@@ -472,7 +477,7 @@ fn depot_rules() -> Arc<SimRules> {
         .entry("buildings".into())
         .or_default()
         .push("DEPOT".into());
-    r.sim.vehicles.get_mut("MCV").unwrap().econ.prerequisite = Some(vec!["DEPOT".into()]);
+    r.sim.vehicles.get_mut("MASON").unwrap().econ.prerequisite = Some(vec!["DEPOT".into()]);
     Arc::new(SimRules::new(&r, "synthetic-expansion-depot"))
 }
 
@@ -512,7 +517,7 @@ fn drives_a_yard_vehicle_to_the_far_field_and_deploys_it() {
         .map(|d| CellXY::new(yard.x + d, yard.y - 4))
         .find(|&c| g.world.cells.usable(c) && free(&g.world, c))
         .expect("a free cell by the yard");
-    let mcv = testkit::spawn(&mut g.world, Kind::Vehicle, "MCV", 0, spare, 0);
+    let mcv = testkit::spawn(&mut g.world, Kind::Vehicle, "MASON", 0, spare, 0);
     let mut w = g.world.clone();
     let (orders, builds, moves) = think(&mut w, &map);
     assert_eq!(builds, 0, "the spare counts toward the second yard");
@@ -555,7 +560,7 @@ fn drives_a_yard_vehicle_to_the_far_field_and_deploys_it() {
         yards.iter().any(|&y| dist2(y, far()) <= r * r),
         "a yard by the far field: {yards:?}"
     );
-    assert!(of(&g.world, "MCV").is_empty());
+    assert!(of(&g.world, "MASON").is_empty());
 }
 
 /// [`fixture::map`] with one ore cell at [`far`] in a lake of water out
@@ -597,7 +602,7 @@ fn the_cell_by_the_far_field_is_within_its_reach() {
         .map(|d| CellXY::new(yard.x + d, yard.y - 4))
         .find(|&c| g.world.cells.usable(c) && free(&g.world, c))
         .expect("a free cell by the yard");
-    let mcv = testkit::spawn(&mut g.world, Kind::Vehicle, "MCV", 0, spare, 0);
+    let mcv = testkit::spawn(&mut g.world, Kind::Vehicle, "MASON", 0, spare, 0);
     let mut w = g.world.clone();
     let (orders, _, _) = think(&mut w, &map);
     let dest = orders.iter().find_map(|o| match o {
@@ -652,8 +657,8 @@ fn a_broke_house_orders_the_far_field_refinery_before_power() {
         glasnost_sim::crush::remove_overlay(w, c);
     }
     w.econ.lines.lines.retain(|l| l.house != H);
-    let proc_ = building(w, "PROC");
-    let powr = building(w, "POWR");
+    let proc_ = building(w, "REFINERY");
+    let powr = building(w, "POWERPLANT");
     let drain = glasnost_ai::power::type_drain(w, proc_);
     // Power to spare, but less than the refinery drains: barracks (each
     // drains) bring the margin down, a plant brings it up.
@@ -661,9 +666,9 @@ fn a_broke_house_orders_the_far_field_refinery_before_power() {
         let margin =
             glasnost_ai::power::plant_output(w, H) - glasnost_ai::power::coming_drain(w, H);
         if margin <= 0 {
-            stand(w, "POWR");
+            stand(w, "POWERPLANT");
         } else if margin > drain {
-            stand(w, "PILL");
+            stand(w, "PARADEGROUND");
         } else {
             break;
         }

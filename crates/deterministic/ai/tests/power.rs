@@ -3,8 +3,8 @@
 //! sets to 0 (S-0405 claims 5 and 6), builds a power plant before a
 //! building whose drain its plants cannot carry, and sends its army at a
 //! drainer on one of its power plants. The tests use the invented types of
-//! the synthetic skirmishes (fixture: POWR gives 100, LAB drains 60, PILL
-//! 20, FACT 30, RADR 40; fixture_m7b: Alpha's drainer DISC).
+//! the synthetic skirmishes (fixture: POWERPLANT gives 100, LAB drains 60, PARADEGROUND
+//! 20, FOUNDRY 30, SCANNER 40; fixture_m7b: Alpha's drainer DISC).
 
 use glasnost_ai::brain::Brain;
 use glasnost_ai::fixture;
@@ -61,9 +61,9 @@ fn settle(w: &mut World) {
 fn builds_a_power_plant_before_a_building_it_cannot_carry() {
     let mut w = fixture_game().world;
     for (name, at) in [
-        ("POWR", spot(-6, -12)),
-        ("FACT", spot(-2, -12)),
-        ("RADR", spot(3, -12)),
+        ("POWERPLANT", spot(-6, -12)),
+        ("FOUNDRY", spot(-2, -12)),
+        ("SCANNER", spot(3, -12)),
     ] {
         testkit::spawn(&mut w, Kind::Building, name, 0, at, 0);
     }
@@ -73,13 +73,13 @@ fn builds_a_power_plant_before_a_building_it_cannot_carry() {
     assert_eq!(power::coming_drain(&w, h), 70);
     assert!(!power::short(&w, h));
     let (powr, lab, pill) = (
-        building(&w, "POWR"),
+        building(&w, "POWERPLANT"),
         building(&w, "LAB"),
-        building(&w, "PILL"),
+        building(&w, "PARADEGROUND"),
     );
     let gunr = TypeRef {
         kind: Kind::Vehicle,
-        index: w.rules().index_of(Kind::Vehicle, "GUNR").unwrap(),
+        index: w.rules().index_of(Kind::Vehicle, "GUNNER").unwrap(),
     };
     let mut out = vec![
         Order::Build { what: lab },
@@ -106,7 +106,7 @@ fn builds_a_power_plant_before_a_building_it_cannot_carry() {
 #[test]
 fn a_blackout_is_not_short_power() {
     let mut w = fixture_game().world;
-    for (name, at) in [("POWR", spot(-6, -12)), ("FACT", spot(-2, -12))] {
+    for (name, at) in [("POWERPLANT", spot(-6, -12)), ("FOUNDRY", spot(-2, -12))] {
         testkit::spawn(&mut w, Kind::Building, name, 0, at, 0);
     }
     settle(&mut w);
@@ -202,9 +202,9 @@ fn a_drained_plant_is_known_with_its_drainer() {
     let mut w = g.world.clone();
     let b = home(&w, 1);
     let at = |dx: i32, dy: i32| CellXY::new(b.x + dx, b.y + dy);
-    let plant = testkit::spawn(&mut w, Kind::Building, "POWR", 1, at(4, -8), 0);
+    let plant = testkit::spawn(&mut w, Kind::Building, "POWERPLANT", 1, at(4, -8), 0);
     let disc = testkit::spawn(&mut w, Kind::Vehicle, "DISC", 0, at(4, -12), 0);
-    let gun = testkit::spawn(&mut w, Kind::Vehicle, "GUNR", 1, at(8, -14), 0);
+    let gun = testkit::spawn(&mut w, Kind::Vehicle, "GUNNER", 1, at(8, -14), 0);
     // Alpha's brain sends the disc; play until the link forms.
     let mut alpha = Brain::new(&w, &kit::map(), HouseId(0));
     let mut linked = false;
@@ -256,8 +256,8 @@ fn defends_a_harvester_under_fire() {
     let mut w = fixture_game().world;
     // Between the starts, away from house 0's start.
     let at = |dx: i32, dy: i32| fixture::at(dx - 8, dy + 10);
-    let minr = testkit::spawn(&mut w, Kind::Vehicle, "MINR", 0, at(0, 0), 0);
-    let gun = testkit::spawn(&mut w, Kind::Vehicle, "GUNR", 0, at(4, 2), 0);
+    let minr = testkit::spawn(&mut w, Kind::Vehicle, "MINER", 0, at(0, 0), 0);
+    let gun = testkit::spawn(&mut w, Kind::Vehicle, "GUNNER", 0, at(4, 2), 0);
     let raider = testkit::spawn(&mut w, Kind::Infantry, "WALKER", 1, at(2, 4), 0);
     // The house sees the scene (its units' sight, without waiting for their turns).
     shroud::area_reveal(&mut w, HouseId(0), Pos::centre(at(2, 2), 0), 8);

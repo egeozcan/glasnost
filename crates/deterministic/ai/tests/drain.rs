@@ -4,7 +4,7 @@
 //! never two at one building; a draining drainer takes no order; the house
 //! builds drainers once it has a war factory. The tests use the invented
 //! types of the synthetic M7b skirmish (DISC, Alpha's drainer; Beta's
-//! drainable POWR and PROC). Alpha's start discs are taken off the map
+//! drainable POWERPLANT and REFINERY). Alpha's start discs are taken off the map
 //! first, so that only the discs a test places count.
 
 use glasnost_ai::brain::Brain;
@@ -100,8 +100,8 @@ fn a_drainer_goes_for_a_paying_building_first() {
     let d = spawn(&mut w, Kind::Vehicle, "DISC", 0, 0, 4);
     // A power plant nearer than the refinery: the refinery pays, so it
     // comes first.
-    let _powr = spawn(&mut w, Kind::Building, "POWR", 1, 3, 4);
-    let proc_ = spawn(&mut w, Kind::Building, "PROC", 1, 6, 6);
+    let _powr = spawn(&mut w, Kind::Building, "POWERPLANT", 1, 3, 4);
+    let proc_ = spawn(&mut w, Kind::Building, "REFINERY", 1, 6, 6);
     settle(&mut w);
     let mut br = brain(&w);
     let out = br.think(&w);
@@ -115,8 +115,8 @@ fn a_drainer_takes_a_power_plant_and_never_an_undrainable_building() {
     let mut w = g.world.clone();
     let d = spawn(&mut w, Kind::Vehicle, "DISC", 0, 0, 4);
     // A nearer enemy war factory, not of a drainable type (S-0608 claim 3 c).
-    let _fact = spawn(&mut w, Kind::Building, "FACT", 1, 3, 3);
-    let powr = spawn(&mut w, Kind::Building, "POWR", 1, 7, 4);
+    let _fact = spawn(&mut w, Kind::Building, "FOUNDRY", 1, 3, 3);
+    let powr = spawn(&mut w, Kind::Building, "POWERPLANT", 1, 7, 4);
     settle(&mut w);
     let mut br = brain(&w);
     let out = br.think(&w);
@@ -129,7 +129,7 @@ fn two_drainers_do_not_go_for_one_building() {
     let mut w = g.world.clone();
     let a = spawn(&mut w, Kind::Vehicle, "DISC", 0, 0, 4);
     let b = spawn(&mut w, Kind::Vehicle, "DISC", 0, 1, 4);
-    let proc_ = spawn(&mut w, Kind::Building, "PROC", 1, 6, 6);
+    let proc_ = spawn(&mut w, Kind::Building, "REFINERY", 1, 6, 6);
     settle(&mut w);
     let mut br = brain(&w);
     let out = br.think(&w);
@@ -146,7 +146,7 @@ fn a_drainer_drains_and_then_takes_no_order() {
     let g = game();
     let mut w = g.world.clone();
     let d = spawn(&mut w, Kind::Vehicle, "DISC", 0, 0, 4);
-    let proc_ = spawn(&mut w, Kind::Building, "PROC", 1, 6, 6);
+    let proc_ = spawn(&mut w, Kind::Building, "REFINERY", 1, 6, 6);
     settle(&mut w);
     let mut br = brain(&w);
     let mut linked = false;
@@ -174,10 +174,10 @@ fn a_drainer_drains_and_then_takes_no_order() {
 fn builds_a_drainer_with_a_war_factory() {
     let g = game();
     let mut w = g.world.clone();
-    spawn(&mut w, Kind::Building, "FACT", 0, 6, -6);
+    spawn(&mut w, Kind::Building, "FOUNDRY", 0, 6, -6);
     // The plan's harvesting: Alpha's slave miners.
-    spawn(&mut w, Kind::Vehicle, "SMV", 0, -3, -4);
-    spawn(&mut w, Kind::Vehicle, "SMV", 0, -3, -6);
+    spawn(&mut w, Kind::Vehicle, "SLAVEMINER", 0, -3, -4);
+    spawn(&mut w, Kind::Vehicle, "SLAVEMINER", 0, -3, -6);
     settle(&mut w);
     let mut br = brain(&w);
     let disc = w.rules().index_of(Kind::Vehicle, "DISC").unwrap();
@@ -226,7 +226,7 @@ fn a_drainer_that_only_keeps_its_target_is_sent_again() {
     let g = game();
     let mut w = g.world.clone();
     let d = spawn(&mut w, Kind::Vehicle, "DISC", 0, 0, 4);
-    let proc_ = spawn(&mut w, Kind::Building, "PROC", 1, 6, 6);
+    let proc_ = spawn(&mut w, Kind::Building, "REFINERY", 1, 6, 6);
     settle(&mut w);
     w.obj_mut(d).unwrap().target = Some(Target::Object(proc_));
     assert_ne!(w.obj(d).unwrap().beh.current, Some(Behaviour::Attack));

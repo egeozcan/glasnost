@@ -6,7 +6,7 @@
 //! (every explored cell: fog of war is off in a skirmish, S-0409 claim 19),
 //! and returns orders:
 //!
-//! 1. deploy the MCV (any vehicle that deploys into a building) while the
+//! 1. deploy the base unit (any vehicle that deploys into a building) while the
 //!    house has no construction yard;
 //! 2. build a power plant, a refinery, then a factory of infantry and one of
 //!    vehicles (skipping, for now, a role the house cannot build a type for
@@ -2370,7 +2370,7 @@ impl Script {
         let selling = self.watch.selling;
 
         mark("ai:script:deploy");
-        // 1. Deploy the MCV.
+        // 1. Deploy the base unit.
         let has_yard = own
             .iter()
             .any(|&id| w.obj(id).is_some_and(|o| is_yard(w, o)));
@@ -4500,7 +4500,7 @@ mod unseen_cell_tests {
         .expect("the lake skirmish loads");
         let mut w = g.world.clone();
         let at = fixture::at(-fixture::START_DX + 4, 4);
-        let tank = testkit::spawn(&mut w, Kind::Vehicle, "GUNR", 0, at, 0);
+        let tank = testkit::spawn(&mut w, Kind::Vehicle, "GUNNER", 0, at, 0);
         let zone = w
             .rules()
             .unit(Kind::Vehicle, w.obj(tank).unwrap().type_index)
@@ -4601,7 +4601,7 @@ mod start_tests {
         testkit::spawn(
             &mut w,
             Kind::Vehicle,
-            "MCV",
+            "MASON",
             0,
             CellXY::new(mine.x + 8, mine.y),
             0,
@@ -4652,7 +4652,7 @@ mod income_tests {
         assert_eq!(s.watch.earned, 0);
         // Before the next think: a load pays 300 and a tank is bought and
         // made for 700, never seen on its line.
-        let tank = testkit::spawn(&mut w, Kind::Vehicle, "GUNR", 0, at, 0);
+        let tank = testkit::spawn(&mut w, Kind::Vehicle, "GUNNER", 0, at, 0);
         w.obj_mut(tank).unwrap().econ.start_price = Some(700);
         w.houses[0].credits = c0 + 300 - 700;
         w.tick += THINK_PERIOD;
@@ -4665,7 +4665,7 @@ mod income_tests {
     fn a_sale_refund_is_no_income() {
         let (mut w, at) = world();
         let house = HouseId(0);
-        let b = testkit::spawn(&mut w, Kind::Building, "PROC", 0, at, 0);
+        let b = testkit::spawn(&mut w, Kind::Building, "REFINERY", 0, at, 0);
         w.obj_mut(b).unwrap().econ.sale = Some(sell::Sale::default());
         let mut s = Script::new(house, Plan::default());
         let c0 = w.houses[0].credits;

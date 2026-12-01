@@ -11,7 +11,7 @@ use glasnost_sim::orders::{self, Order};
 use glasnost_sim::tick;
 use glasnost_sim::world::{GameSetup, HouseId, Target, World};
 
-/// The fixture's setup with house 0 played by a person (its MCV stays
+/// The fixture's setup with house 0 played by a person (its MASON stays
 /// where it starts: the person gives no orders) and house 1 the AI's.
 fn setup(seed: u32, dummy: bool) -> GameSetup {
     let mut s = fixture::setup(seed);

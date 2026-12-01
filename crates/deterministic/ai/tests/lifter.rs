@@ -3,7 +3,7 @@
 //! (never at infantry); a holding lifter is let go over an enemy building,
 //! which kills the held one, and takes no other order meanwhile; the house
 //! builds lifters once it has a war factory. The tests use the
-//! invented types of the synthetic M7a skirmish (MAGN, the lifter both
+//! invented types of the synthetic M7a skirmish (MAGNET, the lifter both
 //! sides may build).
 
 use glasnost_ai::brain::Brain;
@@ -72,10 +72,10 @@ fn attacked(orders: &[Order], who: ObjectId) -> Option<ObjectId> {
 fn a_lifter_goes_for_the_dearest_enemy_vehicle_never_infantry() {
     let g = game();
     let mut w = g.world.clone();
-    let l = spawn(&mut w, Kind::Vehicle, "MAGN", 0, 0, 4);
+    let l = spawn(&mut w, Kind::Vehicle, "MAGNET", 0, 0, 4);
     spawn(&mut w, Kind::Infantry, "MADMAN", 1, 2, 4);
-    let cheap = spawn(&mut w, Kind::Vehicle, "TRUK", 1, 4, 4);
-    let dear = spawn(&mut w, Kind::Vehicle, "GUNR", 1, 5, 6);
+    let cheap = spawn(&mut w, Kind::Vehicle, "TRUCK", 1, 4, 4);
+    let dear = spawn(&mut w, Kind::Vehicle, "GUNNER", 1, 5, 6);
     settle(&mut w);
     let mut br = brain(&w);
     let out = br.think(&w);
@@ -108,10 +108,10 @@ fn play(w: &mut World, br: &mut Brain, ticks: i32) {
 fn a_holding_lifter_lets_go_over_an_enemy_building() {
     let g = game();
     let mut w = g.world.clone();
-    let l = spawn(&mut w, Kind::Vehicle, "MAGN", 0, 0, 4);
-    let v = spawn(&mut w, Kind::Vehicle, "GUNR", 1, 7, 4);
+    let l = spawn(&mut w, Kind::Vehicle, "MAGNET", 0, 0, 4);
+    let v = spawn(&mut w, Kind::Vehicle, "GUNNER", 1, 7, 4);
     // An enemy building under the pull's path, three cells from the lifter.
-    let under = spawn(&mut w, Kind::Building, "POWR", 1, 3, 3);
+    let under = spawn(&mut w, Kind::Building, "POWERPLANT", 1, 3, 3);
     settle(&mut w);
     let mut br = brain(&w);
     let mut held = false;
@@ -137,8 +137,8 @@ fn a_holding_lifter_lets_go_over_an_enemy_building() {
 fn a_held_vehicle_is_not_let_go_over_own_infantry() {
     let g = game();
     let mut w = g.world.clone();
-    let l = spawn(&mut w, Kind::Vehicle, "MAGN", 0, 0, 4);
-    let v = spawn(&mut w, Kind::Vehicle, "GUNR", 1, 7, 4);
+    let l = spawn(&mut w, Kind::Vehicle, "MAGNET", 0, 0, 4);
+    let v = spawn(&mut w, Kind::Vehicle, "GUNNER", 1, 7, 4);
     settle(&mut w);
     let mut br = brain(&w);
     for o in br.think(&w) {
@@ -207,10 +207,10 @@ fn a_lifter_does_not_go_with_a_wave() {
     }
     let guards: Vec<ObjectId> = [(1, 1), (2, 1)]
         .into_iter()
-        .map(|(dx, dy)| spawn(&mut w, Kind::Vehicle, "GUNR", 0, dx, dy))
+        .map(|(dx, dy)| spawn(&mut w, Kind::Vehicle, "GUNNER", 0, dx, dy))
         .collect();
-    let l = spawn(&mut w, Kind::Vehicle, "MAGN", 0, 0, 6);
-    let tank = spawn(&mut w, Kind::Vehicle, "GUNR", 0, 0, 8);
+    let l = spawn(&mut w, Kind::Vehicle, "MAGNET", 0, 0, 6);
+    let tank = spawn(&mut w, Kind::Vehicle, "GUNNER", 0, 0, 8);
     settle(&mut w);
     let period = glasnost_ai::scripted::THINK_PERIOD;
     let opening = glasnost_ai::scripted::OPENING;
@@ -237,13 +237,13 @@ fn a_lifter_does_not_go_with_a_wave() {
 fn builds_a_lifter_with_a_war_factory() {
     let g = game();
     let mut w = g.world.clone();
-    spawn(&mut w, Kind::Building, "FACT", 0, 6, -6);
+    spawn(&mut w, Kind::Building, "FOUNDRY", 0, 6, -6);
     // The plan's two harvesters, kept before any lifter is ordered.
-    spawn(&mut w, Kind::Vehicle, "MINR", 0, -3, -4);
-    spawn(&mut w, Kind::Vehicle, "MINR", 0, -3, -6);
+    spawn(&mut w, Kind::Vehicle, "MINER", 0, -3, -4);
+    spawn(&mut w, Kind::Vehicle, "MINER", 0, -3, -6);
     settle(&mut w);
     let mut br = brain(&w);
-    let magn = w.rules().index_of(Kind::Vehicle, "MAGN").unwrap();
+    let magn = w.rules().index_of(Kind::Vehicle, "MAGNET").unwrap();
     let mut built = false;
     for _ in 0..20 {
         let out = br.think(&w);
@@ -264,13 +264,13 @@ fn builds_a_lifter_with_a_war_factory() {
 fn two_lifters_do_not_go_for_one_vehicle() {
     let g = game();
     let mut w = g.world.clone();
-    let first = spawn(&mut w, Kind::Vehicle, "MAGN", 0, 0, 4);
-    let second = spawn(&mut w, Kind::Vehicle, "MAGN", 0, 1, 5);
+    let first = spawn(&mut w, Kind::Vehicle, "MAGNET", 0, 0, 4);
+    let second = spawn(&mut w, Kind::Vehicle, "MAGNET", 0, 1, 5);
     settle(&mut w);
     // The enemies come after the settling ticks, so that neither lifter has
     // seized one of them on its own.
-    let a = spawn(&mut w, Kind::Vehicle, "GUNR", 1, 5, 6);
-    let b = spawn(&mut w, Kind::Vehicle, "GUNR", 1, 4, 4);
+    let a = spawn(&mut w, Kind::Vehicle, "GUNNER", 1, 5, 6);
+    let b = spawn(&mut w, Kind::Vehicle, "GUNNER", 1, 4, 4);
     assert!(lift::gripped_unit(&w, first).is_none() && lift::gripped_unit(&w, second).is_none());
     // The first lifter's own pick, alone.
     let alone = attacked(&brain(&w).think(&w), first).expect("the first lifter's pick");

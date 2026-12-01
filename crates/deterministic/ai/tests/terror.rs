@@ -35,13 +35,13 @@ fn weapon(warhead: &str, suicide: bool) -> WeaponType {
 }
 
 /// The fixture's rules with the planter PLANTER, the disarmer DISARMER and
-/// the suicide infantry KAMI (tech level beyond the sidebar's reach).
+/// the suicide infantry KAMIKAZE (tech level beyond the sidebar's reach).
 fn rules() -> Arc<SimRules> {
     let mut r = fixture::ruleset();
     for (n, wp) in [
         ("PLANTER", "PlantW"),
         ("DISARMER", "DisarmW"),
-        ("KAMI", "KamiW"),
+        ("KAMIKAZE", "KamiW"),
     ] {
         r.registries
             .entry("infantry".into())
@@ -52,7 +52,7 @@ fn rules() -> Arc<SimRules> {
         u.tech_level = Some(99);
         r.sim.infantry.insert(n.into(), u);
     }
-    for (n, f) in [("IVAN", true), ("DISARM", false), ("DEMO", false)] {
+    for (n, f) in [("IMPLANT", true), ("DISARM", false), ("DEMO", false)] {
         r.sim.warheads.insert(
             n.into(),
             WarheadType {
@@ -63,7 +63,9 @@ fn rules() -> Arc<SimRules> {
             },
         );
     }
-    r.sim.weapons.insert("PlantW".into(), weapon("IVAN", false));
+    r.sim
+        .weapons
+        .insert("PlantW".into(), weapon("IMPLANT", false));
     r.sim
         .weapons
         .insert("DisarmW".into(), weapon("DISARM", false));
@@ -136,7 +138,7 @@ fn bomb(w: &mut World, on: ObjectId) {
 #[test]
 fn sends_a_planter_at_the_costliest_enemy() {
     let g = game();
-    let (w, unit, ids) = scene(&g, "PLANTER", &["GUNR", "MINR"]);
+    let (w, unit, ids) = scene(&g, "PLANTER", &["GUNNER", "MINER"]);
     let mut brain = Brain::new(&w, &fixture::map(), HouseId(0));
     let orders = brain.think(&w);
     let best = *ids.iter().max_by_key(|&&i| actual_cost(&w, i)).unwrap();
@@ -153,7 +155,7 @@ fn sends_a_planter_at_the_costliest_enemy() {
 #[test]
 fn passes_over_a_bombed_enemy() {
     let g = game();
-    let (mut w, unit, ids) = scene(&g, "PLANTER", &["GUNR", "MINR"]);
+    let (mut w, unit, ids) = scene(&g, "PLANTER", &["GUNNER", "MINER"]);
     let best = *ids.iter().max_by_key(|&&i| actual_cost(&w, i)).unwrap();
     let other = *ids.iter().find(|&&i| i != best).unwrap();
     bomb(&mut w, best);
@@ -165,7 +167,7 @@ fn passes_over_a_bombed_enemy() {
 #[test]
 fn throws_a_suicide_unit_at_the_nearest_enemy() {
     let g = game();
-    let (w, unit, ids) = scene(&g, "KAMI", &["GUNR", "MINR"]);
+    let (w, unit, ids) = scene(&g, "KAMIKAZE", &["GUNNER", "MINER"]);
     let mut brain = Brain::new(&w, &fixture::map(), HouseId(0));
     assert_eq!(attack_of(&brain.think(&w), unit), Some(ids[0]));
     assert_eq!(brain.special_uses().suicides, 1);
@@ -195,7 +197,7 @@ fn sends_a_disarmer_at_an_own_bombed_object() {
 #[test]
 fn leaves_a_busy_planter_and_an_empty_field() {
     let g = game();
-    let (mut w, unit, ids) = scene(&g, "PLANTER", &["GUNR"]);
+    let (mut w, unit, ids) = scene(&g, "PLANTER", &["GUNNER"]);
     let mut brain = Brain::new(&w, &fixture::map(), HouseId(0));
     let tick = w.tick;
     let o = w.obj_mut(unit).unwrap();
@@ -212,7 +214,7 @@ fn leaves_a_busy_planter_and_an_empty_field() {
 #[test]
 fn two_planters_take_two_targets() {
     let g = game();
-    let (mut w, unit, ids) = scene(&g, "PLANTER", &["GUNR", "MINR"]);
+    let (mut w, unit, ids) = scene(&g, "PLANTER", &["GUNNER", "MINER"]);
     let at = w.obj(unit).unwrap().pos.cell();
     // Placed at the think's tick: the first planter stays idle.
     let second = testkit::spawn(
@@ -236,7 +238,7 @@ fn two_planters_take_two_targets() {
 #[test]
 fn a_planter_leaves_a_claimed_enemy_to_its_planter() {
     let g = game();
-    let (mut w, unit, ids) = scene(&g, "PLANTER", &["GUNR", "MINR"]);
+    let (mut w, unit, ids) = scene(&g, "PLANTER", &["GUNNER", "MINER"]);
     let best = *ids.iter().max_by_key(|&&i| actual_cost(&w, i)).unwrap();
     let other = *ids.iter().find(|&&i| i != best).unwrap();
     let at = w.obj(unit).unwrap().pos.cell();
@@ -276,7 +278,7 @@ fn two_disarmers_take_two_bombs() {
             testkit::spawn(
                 &mut w,
                 Kind::Vehicle,
-                "GUNR",
+                "GUNNER",
                 0,
                 CellXY::new(at.x + dx, at.y),
                 0,

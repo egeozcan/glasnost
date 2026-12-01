@@ -1,9 +1,9 @@
 //! #449 (B12): the army's round of types keeps the units it sends alone and
 //! loses on use to a share of what it spends on the army. The synthetic
 //! skirmish with invented types (test data of our own), all built at the
-//! barracks: PLANTER (a bomb-planting warhead, S-0519 claim 2), KAMI (a
+//! barracks: PLANTER (a bomb-planting warhead, S-0519 claim 2), KAMIKAZE (a
 //! suicide weapon, S-0519 claim 11), CHARGE (explosive charges, S-0519
-//! claim 12), DESIG (an air-strike designator, S-0519 Terms) and ENGR (an
+//! claim 12), DESIGNATOR (an air-strike designator, S-0519 Terms) and ENGR (an
 //! armed engineer, S-0509), beside the fixture's rifleman WALKER.
 
 use std::sync::Arc;
@@ -21,7 +21,7 @@ use glasnost_sim::testkit;
 use glasnost_sim::world::{HouseId, ObjectId, World};
 
 /// The types the house sends alone and loses on use.
-const SPENT: [&str; 5] = ["PLANTER", "KAMI", "CHARGE", "DESIG", "ENGR"];
+const SPENT: [&str; 5] = ["PLANTER", "KAMIKAZE", "CHARGE", "DESIGNATOR", "ENGR"];
 
 fn d(s: &str) -> Decimal {
     Decimal(s.into())
@@ -62,9 +62,9 @@ fn rules() -> Arc<SimRules> {
         let mut u = r.sim.infantry["WALKER"].clone();
         match n {
             "PLANTER" => u.primary = Some("PlantW".into()),
-            "KAMI" => u.primary = Some("KamiW".into()),
+            "KAMIKAZE" => u.primary = Some("KamiW".into()),
             "CHARGE" => u.c4 = Some(true),
-            "DESIG" => {
+            "DESIGNATOR" => {
                 u.combat.airstrike_team = Some(1);
                 u.combat.airstrike_team_type = Some("JET".into());
             }
@@ -133,13 +133,15 @@ fn scene(spent: i32, walkers: i32) -> World {
     .expect("the synthetic skirmish loads");
     while g.world.tick < 9000
         && g.outcome().is_none()
-        && (of(&g.world, "PILL").is_empty() || of(&g.world, "GUNR").is_empty())
+        && (of(&g.world, "PARADEGROUND").is_empty() || of(&g.world, "GUNNER").is_empty())
     {
         g.step();
     }
     let mut w = g.world.clone();
-    let pill = *of(&w, "PILL").first().expect("house 0 has a barracks");
-    assert!(!of(&w, "GUNR").is_empty(), "house 0 has a gun vehicle");
+    let pill = *of(&w, "PARADEGROUND")
+        .first()
+        .expect("house 0 has a barracks");
+    assert!(!of(&w, "GUNNER").is_empty(), "house 0 has a gun vehicle");
     // The infantry line free: what it was building is taken off it.
     for l in w.econ.lines.lines.iter_mut() {
         if l.house == HouseId(0) && l.item.as_ref().is_some_and(|i| i.t.kind == Kind::Infantry) {

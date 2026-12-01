@@ -14,7 +14,7 @@ use glasnost_sim::testkit;
 use glasnost_sim::world::{HouseId, ObjectId, Target, World};
 use glasnost_sim::{combat::weapon, transport};
 
-/// The fixture's rules with GUNR a switching gunner transport (slot 0 its
+/// The fixture's rules with GUNNER a switching gunner transport (slot 0 its
 /// gun, slot 1 a healing weapon) and MEDI an unarmed infantry type of mode
 /// `mode`.
 fn ruleset(mode: i32) -> Ruleset {
@@ -22,7 +22,7 @@ fn ruleset(mode: i32) -> Ruleset {
     let mut heal = r.sim.weapons["Gun"].clone();
     heal.damage = Some(-50);
     r.sim.weapons.insert("Heal".into(), heal);
-    let g = r.sim.vehicles.get_mut("GUNR").expect("GUNR");
+    let g = r.sim.vehicles.get_mut("GUNNER").expect("GUNNER");
     g.passengers = Some(1);
     g.size_limit = Some(glasnost_rules::sim::Decimal("2".into()));
     g.turret_count = Some(2);
@@ -42,7 +42,7 @@ fn ruleset(mode: i32) -> Ruleset {
 }
 
 /// House 0 of a skirmish under `rules` once its construction yard stands,
-/// with `guns` GUNR and one MEDI spawned at home.
+/// with `guns` GUNNER and one MEDI spawned at home.
 fn scene(rules: &Ruleset, guns: usize) -> (World, ObjectId, Vec<ObjectId>) {
     let map = fixture::map();
     let mut g = Game::new(
@@ -71,7 +71,7 @@ fn scene(rules: &Ruleset, guns: usize) -> (World, ObjectId, Vec<ObjectId>) {
             testkit::spawn(
                 &mut w,
                 Kind::Vehicle,
-                "GUNR",
+                "GUNNER",
                 0,
                 fixture::at(x - 4 + 2 * k as i32, -5),
                 0,
@@ -192,10 +192,24 @@ fn keeps_an_engineer_healer_from_capturing() {
 fn queues_a_healer_without_credits_to_spare() {
     let (mut w, medi, _) = scene(&ruleset(1), PER_HEALER);
     glasnost_sim::objects::remove(&mut w, medi);
-    // PILL is the fixture's infantry factory; POWR keeps it powered.
+    // PARADEGROUND is the fixture's infantry factory; POWERPLANT keeps it powered.
     let x = -fixture::START_DX;
-    testkit::spawn(&mut w, Kind::Building, "POWR", 0, fixture::at(x + 6, -6), 0);
-    testkit::spawn(&mut w, Kind::Building, "PILL", 0, fixture::at(x + 6, 6), 0);
+    testkit::spawn(
+        &mut w,
+        Kind::Building,
+        "POWERPLANT",
+        0,
+        fixture::at(x + 6, -6),
+        0,
+    );
+    testkit::spawn(
+        &mut w,
+        Kind::Building,
+        "PARADEGROUND",
+        0,
+        fixture::at(x + 6, 6),
+        0,
+    );
     testkit::run(&mut w, 1);
     while w.tick % 15 != 0 {
         testkit::run(&mut w, 1);

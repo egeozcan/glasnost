@@ -6,7 +6,7 @@
 //! `mutator::MIN_GROUP` is fired at too (M7b AI round 3); a launch turns the
 //! group into the house's infantry; the house builds the giving building once its tech tree
 //! allows. The tests use the invented types of the synthetic M7b skirmish
-//! (GENEB giving GENE, Alpha only; MADMAN, the made type, as the target
+//! (GENELAB giving GENE, Alpha only; MADMAN, the made type, as the target
 //! infantry). Alpha's start discs are taken off the map first.
 
 use glasnost_ai::brain::Brain;
@@ -75,7 +75,7 @@ fn ready(w: &World) -> bool {
     glasnost_sim::superweapons::charge::get(w, HouseId(0), gene(w)).is_some_and(|r| r.ready)
 }
 
-/// The skirmish with GENEB standing for Alpha and the mutator ready, at a
+/// The skirmish with GENELAB standing for Alpha and the mutator ready, at a
 /// thinking tick, before Alpha's own brain has thought again.
 fn armed() -> World {
     let g = game();
@@ -85,7 +85,7 @@ fn armed() -> World {
         .flat_map(|d| [CellXY::new(h.x - d, h.y), CellXY::new(h.x, h.y - d)])
         .find(|&c| free(&w, c) && free(&w, CellXY::new(c.x + 1, c.y + 1)))
         .expect("room for the giving building");
-    testkit::spawn(&mut w, Kind::Building, "GENEB", 0, at, 0);
+    testkit::spawn(&mut w, Kind::Building, "GENELAB", 0, at, 0);
     for _ in 0..3000 {
         if ready(&w) {
             break;
@@ -224,11 +224,11 @@ fn the_blast_estimate_on_a_bridge_deck_counts_the_deck_only() {
         };
         let gain: i64 = foes.iter().map(|&f| cost(&w, f)).sum();
         // Enough own vehicles that losing them all outweighs the gain.
-        let first = spawn(&mut w, Kind::Vehicle, "GUNR", 0, -6, 6);
+        let first = spawn(&mut w, Kind::Vehicle, "GUNNER", 0, -6, 6);
         let n = gain / (glasnost_ai::mutator::OUTWEIGH * cost(&w, first)) + 1;
         let mut own = vec![first];
         for k in 1..n {
-            own.push(spawn(&mut w, Kind::Vehicle, "GUNR", 0, -6, 6 + k as i32));
+            own.push(spawn(&mut w, Kind::Vehicle, "GUNNER", 0, -6, 6 + k as i32));
         }
         for &v in &own {
             put(&mut w, v, d, own_on_deck);
@@ -324,7 +324,7 @@ fn a_launch_turns_the_group_into_the_house_infantry() {
 }
 
 // A person climbs the tech tree to the superweapon: in an ordinary game
-// Alpha's brain builds GENEB (the brain's superweapon step finds it through
+// Alpha's brain builds GENELAB (the brain's superweapon step finds it through
 // the type it names, S-0512 Terms), and Beta, outside its required houses,
 // never does.
 #[test]
@@ -337,7 +337,7 @@ fn builds_the_mutator_building() {
         kit::setup(5),
     )
     .expect("the M7b skirmish loads");
-    let geneb = g.world.rules().index_of(Kind::Building, "GENEB").unwrap();
+    let geneb = g.world.rules().index_of(Kind::Building, "GENELAB").unwrap();
     let count = |w: &World, h: u8| {
         w.objects
             .values()
@@ -350,7 +350,7 @@ fn builds_the_mutator_building() {
     }
     assert!(
         count(&g.world, 0) > 0,
-        "GENEB stands by tick {}",
+        "GENELAB stands by tick {}",
         g.world.tick
     );
     assert_eq!(count(&g.world, 1), 0);
@@ -358,7 +358,7 @@ fn builds_the_mutator_building() {
 
 #[test]
 fn a_beta_brain_never_builds_or_fires_it() {
-    // GENEB is Alpha's only (its required houses): Beta's brain counts no
+    // GENELAB is Alpha's only (its required houses): Beta's brain counts no
     // mutator launch over a stretch of play.
     let mut g = game();
     for _ in 0..900 {

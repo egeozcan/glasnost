@@ -439,9 +439,9 @@ mod drop_tests {
         let land = CellXY::new(at.x, at.y);
         let hover = CellXY::new(at.x + 2, at.y);
         let deck = CellXY::new(at.x + 4, at.y);
-        let gunr = hanging(&mut w, "GUNR", land);
-        let hovr = hanging(&mut w, "HOVR", hover);
-        let over_deck = hanging(&mut w, "GUNR", deck);
+        let gunr = hanging(&mut w, "GUNNER", land);
+        let hovr = hanging(&mut w, "HOVERCRAFT", hover);
+        let over_deck = hanging(&mut w, "GUNNER", deck);
         for c in [land, hover, deck] {
             water(&mut w, c);
         }
@@ -456,8 +456,8 @@ mod drop_tests {
     #[test]
     fn a_hidden_enemy_does_not_make_a_killing_cell() {
         let (mut w, at) = world();
-        let held = hanging(&mut w, "GUNR", at);
-        let below = glasnost_sim::testkit::spawn(&mut w, Kind::Vehicle, "GUNR", 1, at, 0);
+        let held = hanging(&mut w, "GUNNER", at);
+        let below = glasnost_sim::testkit::spawn(&mut w, Kind::Vehicle, "GUNNER", 1, at, 0);
         assert_eq!(w.obj(below).map(|o| o.pos.cell()), Some(at));
         assert!(drop_here(&w, H, held), "a seen enemy vehicle below");
         w.obj_mut(below).expect("the vehicle below").cloak.state =

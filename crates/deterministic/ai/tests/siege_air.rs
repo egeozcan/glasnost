@@ -2,7 +2,7 @@
 //! reservations. A unit the base keeps back from an air attacker (#434) is
 //! not sent out on a strike while it is kept back, and does not join the
 //! strike's units. Beta (the AI house under test) plays the siege on the
-//! synthetic M7b skirmish of `air_common`: its GUNR near home is hit by
+//! synthetic M7b skirmish of `air_common`: its GUNNER near home is hit by
 //! Alpha's hovering DISC, gets away, and stands at its goal while the disc
 //! hangs about; then enough tanks for a strike stand idle at home.
 //! Synthetic data only.
@@ -72,7 +72,7 @@ fn tanks(w: &mut World, n: usize) -> Vec<ObjectId> {
         for dx in -6..=6 {
             let c = CellXY::new(h.x + dx, h.y + dy);
             if out.len() < n && w.cells.usable(c) && w.objects.values().all(|o| o.pos.cell() != c) {
-                out.push(testkit::spawn(w, Kind::Vehicle, "GUNR", 1, c, 0));
+                out.push(testkit::spawn(w, Kind::Vehicle, "GUNNER", 1, c, 0));
             }
         }
     }
@@ -85,7 +85,7 @@ fn tanks(w: &mut World, n: usize) -> Vec<ObjectId> {
 fn a_unit_kept_back_from_the_air_does_not_go_on_the_strike() {
     let level = AiDifficulty::Normal;
     let mut w = world();
-    let x = spawn(&mut w, "GUNR", Kind::Vehicle, 1, NEAR_HOME.0, NEAR_HOME.1);
+    let x = spawn(&mut w, "GUNNER", Kind::Vehicle, 1, NEAR_HOME.0, NEAR_HOME.1);
     let d = disc(&mut w, NEAR_HOME.0 + OVER, NEAR_HOME.1);
     let mut s = Siege::start(&w, &kit::map(), BETA, level);
     shoot(&mut w, d, x);

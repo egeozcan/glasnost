@@ -3,7 +3,7 @@
 //! jumpjet vehicle whose only weapon BOMBW drops the vertical projectile
 //! BOMBP (S-0307 claim 18, S-0306 claim 11), in variants of its reach, of
 //! the mobile-fire flag (S-0310 claim 7) and of the side it comes from
-//! (test data of our own). Beta's power plant POWR (two cells by two)
+//! (test data of our own). Beta's power plant POWERPLANT (two cells by two)
 //! stands a few cells from the bomber, shown to Alpha. Each run keeps a
 //! trace of the bomber's behaviour, target, destination, flight state, last
 //! shot, the weapon it would use, the firing check's answers and its aim
@@ -94,7 +94,7 @@ fn rules(v: Variant) -> Arc<SimRules> {
 /// shown to Alpha (a reveal, as a map trigger gives).
 fn scene(v: Variant) -> (World, ObjectId, ObjectId) {
     let mut w = world_with(rules(v));
-    let p = spawn(&mut w, "POWR", Kind::Building, 1, PLANT.0, PLANT.1);
+    let p = spawn(&mut w, "POWERPLANT", Kind::Building, 1, PLANT.0, PLANT.1);
     let (_, dx, dy) = v.side;
     let b = spawn(&mut w, "BOMB", Kind::Vehicle, 0, PLANT.0 + dx, PLANT.1 + dy);
     jump::start_in_flight(&mut w, b, Phase::Hovering, HOVER);

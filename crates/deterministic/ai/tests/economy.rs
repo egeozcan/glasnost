@@ -312,9 +312,9 @@ fn slave_miner_house(credits: i32) -> World {
     let mut w = g.world.clone();
     let home = fixture::at(-glasnost_ai::fixture_m7a::START_DX, 0);
     let near = |dx: i32, dy: i32| glasnost_map::CellXY::new(home.x + dx, home.y + dy);
-    testkit::spawn(&mut w, Kind::Building, "FACT", 0, near(6, -6), 0);
+    testkit::spawn(&mut w, Kind::Building, "FOUNDRY", 0, near(6, -6), 0);
     for dy in [-3, -5, -7, -9] {
-        testkit::spawn(&mut w, Kind::Vehicle, "SMV", 0, near(-4, dy), 0);
+        testkit::spawn(&mut w, Kind::Vehicle, "SLAVEMINER", 0, near(-4, dy), 0);
     }
     for ox in 0..11 {
         for oy in 0..11 {
@@ -548,7 +548,7 @@ fn holds_the_army_only_while_the_balance_is_not_in_hand() {
 fn mcv(w: &World) -> TypeRef {
     TypeRef {
         kind: Kind::Vehicle,
-        index: w.rules().index_of(Kind::Vehicle, "MCV").unwrap(),
+        index: w.rules().index_of(Kind::Vehicle, "MASON").unwrap(),
     }
 }
 
@@ -956,7 +956,7 @@ fn cancels_a_held_item_to_pay_for_a_lost_refinery() {
 #[test]
 fn keeps_the_yard_while_selling_for_a_lost_refinery() {
     let mut r = fixture::ruleset();
-    for n in ["YARD", "POWR"] {
+    for n in ["YARD", "POWERPLANT"] {
         let b = r.sim.buildings.get_mut(n).expect("fixture building");
         b.econ.buildup = Some(true);
         b.econ.buildup_frames = Some(8);
@@ -1289,8 +1289,12 @@ fn pays_first_for_a_refinery_by_a_new_field() {
 #[test]
 fn a_house_with_no_harvester_rebuilds_the_refinery_that_brings_one() {
     let mut r = fixture::ruleset();
-    let proc_ = r.sim.buildings.get_mut("PROC").expect("the refinery type");
-    proc_.econ.free_unit = Some("MINR".into());
+    let proc_ = r
+        .sim
+        .buildings
+        .get_mut("REFINERY")
+        .expect("the refinery type");
+    proc_.econ.free_unit = Some("MINER".into());
     // Less than the refunds of the house's other buildings come to.
     proc_.cost = Some(1200);
     // Sellable buildings (S-0408 claim 3).
@@ -1390,7 +1394,7 @@ fn sends_a_harvester_stalled_in_unload_to_harvest() {
     );
     // A second refinery, so that the house still owns one when the first
     // is destroyed (the plan's harvester rule needs a refinery).
-    testkit::spawn(&mut w, Kind::Building, "PROC", 0, fixture::at(0, 8), 0);
+    testkit::spawn(&mut w, Kind::Building, "REFINERY", 0, fixture::at(0, 8), 0);
     let brain = Brain::with_plan(&w, &map, H, plan(2));
     let (h, r) = unloading_at_a_think(&mut w, &brain);
 

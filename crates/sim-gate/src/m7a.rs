@@ -65,16 +65,16 @@ pub struct Exercise {
     /// Hits that gas clouds dealt (S-0613 claim 13).
     pub gas_hits: u32,
     /// Infantry that went into an absorbing building (S-0605 claims 1
-    /// and 7; Alpha's power plant BIOP is one).
+    /// and 7; Alpha's power plant ABSORBER is one).
     pub absorbed: u32,
     /// Units a recycling building consumed (S-0603 claims 5 and 8; only
-    /// Alpha builds one, GRND).
+    /// Alpha builds one, GRINDER).
     pub ground: u32,
     /// Vehicles that became bunkered (S-0606 claim 7; both sides build the
-    /// bunker BUNK).
+    /// bunker BUNKER).
     pub bunkered: u32,
     /// Vehicles that became seized (S-0607 claim 5; both sides build the
-    /// lifter MAGN).
+    /// lifter MAGNET).
     pub seized: u32,
     /// Seized units that became dropped: their grip ended in the air
     /// (S-0607 claims 8, 12 and 13).
@@ -206,7 +206,7 @@ impl Exercise {
         self.intent_ticks += u32::from(sensing);
         first |= watch.first(sensing, "intent");
         // Slave miners: their buildings and their slaves at work.
-        let smb = w.rules().index_of(Kind::Building, "SMB");
+        let smb = w.rules().index_of(Kind::Building, "SLAVEYARD");
         let bases: BTreeSet<ObjectId> = w
             .objects
             .values()

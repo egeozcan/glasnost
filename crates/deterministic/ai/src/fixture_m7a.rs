@@ -7,39 +7,39 @@
 //! file only supplies the types and the places.
 //!
 //! - **Alpha** plays a Yuri-style side: no refinery and no harvester of the
-//!   fixture, but SMV (a slave-miner vehicle with three SLAVE walkers,
-//!   built at the war factory) and SMB (its deployed form, which is also
+//!   fixture, but SLAVEMINER (a slave-miner vehicle with three SLAVE walkers,
+//!   built at the war factory) and SLAVEYARD (its deployed form, which is also
 //!   the side's refinery on the sidebar). **Beta** keeps the fixture's
 //!   refinery and harvester.
-//! - Both sides: MADMAN (a rifleman whose weapon MADRAY has the
+//! - Both sides: MADMAN (a rifleman whose weapon MADNESSRAY has the
 //!   berserk-causing warhead MAD; each house starts with a row of them and
 //!   the barracks builds more), EYE (a psychic sensor building, built by
-//!   the AI) and MINDB (a building that gives the psychic
+//!   the AI) and MINDTOWER (a building that gives the psychic
 //!   reveal REVEAL, buildable once a war factory stands).
-//! - Alpha only (S-0609, S-0601): GATV (a gattling vehicle whose six
+//! - Alpha only (S-0609, S-0601): GATLING (a gattling vehicle whose six
 //!   stage slots hold the weapons SPIN0 … SPIN2, built at the war
-//!   factory), GATB (a gattling defence building) and TAKER (a rifleman
+//!   factory), GATLINGTOWER (a gattling defence building) and TAKER (a rifleman
 //!   whose weapon THRALL has the takeover warhead MIND, capacity 4,
 //!   range 2). Its victims are Beta's units, none psionics-immune.
-//! - Alpha only (S-0613): GATV's and GATB's top-stage weapon SPIN2 fires
+//! - Alpha only (S-0613): GATLING's and GATLINGTOWER's top-stage weapon SPIN2 fires
 //!   VENOM, the gun's warhead with the virus death for the infantry it
 //!   kills and a gas cloud system VAPOUR at each hit. The virus death's
 //!   animation PLAGUE and the shared system GasCloudSys hold the gas
 //!   particle FOG. No new buildable type: one would take a share of the
 //!   barracks from the other abilities' units.
-//! - Alpha only (S-0605): BIOP, an infantry absorber, is Alpha's power
-//!   plant in place of the fixture's POWR (which only Beta builds); the AI
+//! - Alpha only (S-0605): ABSORBER, an infantry absorber, is Alpha's power
+//!   plant in place of the fixture's POWERPLANT (which only Beta builds); the AI
 //!   sends spare and controlled infantry in.
-//! - Alpha only (S-0603): GRND, a recycling building, built by the AI,
+//! - Alpha only (S-0603): GRINDER, a recycling building, built by the AI,
 //!   and HULK, an unarmed vehicle nobody can build: Alpha starts with
 //!   [`HULKS`] of them, badly damaged, which a person would recycle.
 //!   A skirmish drops
 //!   the structures a map gives a player's house (S-0009 claim 27), so the
 //!   houses start with units only.
-//! - Both sides (S-0606): BUNK, a tank bunker built by the AI, which
-//!   sends GUNR and GATV in and lets them out again.
-//! - Both sides (S-0607): MAGN, a magnetic lifter built at the war
-//!   factory, whose beam MAGRAY seizes the enemy's vehicles; the general
+//! - Both sides (S-0606): BUNKER, a tank bunker built by the AI, which
+//!   sends GUNNER and GATLING in and lets them out again.
+//! - Both sides (S-0607): MAGNET, a magnetic lifter built at the war
+//!   factory, whose beam MAGNETRAY seizes the enemy's vehicles; the general
 //!   crushing and demolition warheads SQUASH and BLAST for the falls.
 //!   Both sides have it because an Alpha-only lifter tipped the duel:
 //!   Alpha won the gate seed before its last tick.
@@ -50,7 +50,7 @@
 //!   two harvesters; PREY, an unarmed sturdy vehicle that only the
 //!   lifter's and the controller's warheads affect, five of each house
 //!   near the other's start, each worth 1 credit; start vehicles
-//!   ([`START_VEHICLES`]): GATV and MAGN for Alpha, a second MINR for
+//!   ([`START_VEHICLES`]): GATLING and MAGNET for Alpha, a second MINER for
 //!   Beta; a start TAKER for Alpha ([`START_INFANTRY`]); Alpha's HULKs
 //!   behind its start, of PREY's armour class, so that only the lifters
 //!   and the controllers touch them before the grinder stands; a frail
@@ -149,7 +149,7 @@ fn margins(r: &mut Ruleset) {
     // of zero there, so no other weapon may fire at it (S-0304 claim 1)
     // and the armies leave it to the lifters and the controllers. No
     // other type of the scenario has that class.
-    let mut prey = r.sim.vehicles["GUNR"].clone();
+    let mut prey = r.sim.vehicles["GUNNER"].clone();
     prey.primary = None;
     prey.secondary = None;
     prey.strength = Some(2000);
@@ -180,12 +180,12 @@ fn margins(r: &mut Ruleset) {
     // of its own house, or the enemy's, killed it before the bunkers stood,
     // or a controller took it, in the seeds of 1 to 32 that bunkered no
     // vehicle with a quirk switch flipped).
-    let mut ward = r.sim.vehicles["GUNR"].clone();
+    let mut ward = r.sim.vehicles["GUNNER"].clone();
     ward.primary = None;
     ward.secondary = None;
     ward.turret_count = Some(1);
     ward.weapon_count = Some(1);
-    // spec: S-0313 claim 1b (a turret count above 0 reads the numbered muzzle fields only: the copy's one numbered weapon fires from GUNR's own primary muzzle position, as it did before revision 42)
+    // spec: S-0313 claim 1b (a turret count above 0 reads the numbered muzzle fields only: the copy's one numbered weapon fires from GUNNER's own primary muzzle position, as it did before revision 42)
     ward.combat.weapon_flh = ward.combat.primary_fire_flh.map(|f| vec![f]);
     ward.combat.weapon_slots = Some(vec!["Gun".into()]);
     ward.strength = Some(2000);
@@ -198,7 +198,7 @@ fn margins(r: &mut Ruleset) {
         if let Some(special1) = v.get_mut(9) {
             *special1 = d("0");
         }
-        if n == "MAGWH" || n == "MIND" {
+        if n == "MAGNETPULL" || n == "MIND" {
             continue;
         }
         if let Some(last) = v.get_mut(10) {
@@ -213,10 +213,10 @@ pub fn base_ruleset() -> Ruleset {
     let mut r = fixture::ruleset();
 
     // Beta's economy: the fixture's refinery and harvester.
-    if let Some(b) = r.sim.buildings.get_mut("PROC") {
+    if let Some(b) = r.sim.buildings.get_mut("REFINERY") {
         b.econ.required_houses = only("Betaland");
     }
-    if let Some(v) = r.sim.vehicles.get_mut("MINR") {
+    if let Some(v) = r.sim.vehicles.get_mut("MINER") {
         v.econ.required_houses = only("Betaland");
     }
 
@@ -249,24 +249,24 @@ pub fn base_ruleset() -> Ruleset {
         owner: Some(vec!["Alphaland".into(), "Betaland".into()]),
         cost: Some(1500),
         sight: Some(6),
-        deploys_into: Some("SMB".into()),
+        deploys_into: Some("SLAVEYARD".into()),
         ..Default::default()
     };
     smv.econ.resource_gatherer = Some(true);
     smv.econ.resource_destination = Some(true);
     smv.econ.required_houses = only("Alphaland");
     group(&mut smv.econ);
-    register(&mut r, "vehicles", "SMV");
-    r.sim.vehicles.insert("SMV".into(), smv);
+    register(&mut r, "vehicles", "SLAVEMINER");
+    r.sim.vehicles.insert("SLAVEMINER".into(), smv);
     let mut smb = fixture::building(3, 3, 1500, -40);
     smb.econ.required_houses = only("Alphaland");
-    smb.undeploys_into = Some("SMV".into());
+    smb.undeploys_into = Some("SLAVEMINER".into());
     smb.econ.refinery = Some(true);
     smb.econ.buildup = Some(true);
     smb.econ.buildup_frames = Some(10);
     group(&mut smb.econ);
-    register(&mut r, "buildings", "SMB");
-    r.sim.buildings.insert("SMB".into(), smb);
+    register(&mut r, "buildings", "SLAVEYARD");
+    r.sim.buildings.insert("SLAVEYARD".into(), smb);
 
     // The berserk weapon and its carrier.
     r.sim.warheads.insert(
@@ -278,7 +278,7 @@ pub fn base_ruleset() -> Ruleset {
         },
     );
     r.sim.weapons.insert(
-        "MADRAY".into(),
+        "MADNESSRAY".into(),
         WeaponType {
             damage: Some(200),
             rof: Some(60),
@@ -290,7 +290,7 @@ pub fn base_ruleset() -> Ruleset {
         },
     );
     let mut madman = r.sim.infantry["WALKER"].clone();
-    madman.primary = Some("MADRAY".into());
+    madman.primary = Some("MADNESSRAY".into());
     madman.secondary = None;
     madman.cost = Some(300);
     register(&mut r, "infantry", "MADMAN");
@@ -315,10 +315,10 @@ pub fn base_ruleset() -> Ruleset {
     );
     register(&mut r, "superweapons", "REVEAL");
     let mut mind = fixture::building(2, 2, 600, 0);
-    mind.econ.prerequisite = Some(vec!["FACT".into()]);
+    mind.econ.prerequisite = Some(vec!["FOUNDRY".into()]);
     mind.econ.super_weapon = Some("REVEAL".into());
-    register(&mut r, "buildings", "MINDB");
-    r.sim.buildings.insert("MINDB".into(), mind);
+    register(&mut r, "buildings", "MINDTOWER");
+    r.sim.buildings.insert("MINDTOWER".into(), mind);
 
     // Alpha's gattling vehicle and defence: three weapons of growing
     // damage, one per stage (slots 0 and 1, 2 and 3, 4 and 5 alike).
@@ -345,25 +345,25 @@ pub fn base_ruleset() -> Ruleset {
         c.rate_down = Some(2);
         c.stage_thresholds = Some(vec![20, 60, 120]);
     };
-    let mut gatv = r.sim.vehicles["GUNR"].clone();
+    let mut gatv = r.sim.vehicles["GUNNER"].clone();
     gatv.primary = None;
     gatv.secondary = None;
     gatv.turret_count = Some(1);
     gatv.weapon_count = Some(6);
-    // spec: S-0313 claim 1b (a turret count above 0 reads the numbered muzzle fields only: each of the six numbered weapons fires from GUNR's own primary muzzle position, as before revision 42)
+    // spec: S-0313 claim 1b (a turret count above 0 reads the numbered muzzle fields only: each of the six numbered weapons fires from GUNNER's own primary muzzle position, as before revision 42)
     gatv.combat.weapon_flh = gatv.combat.primary_fire_flh.map(|f| vec![f; 6]);
     gatv.cost = Some(900);
     gatv.econ.required_houses = only("Alphaland");
     spin(&mut gatv.combat);
-    register(&mut r, "vehicles", "GATV");
-    r.sim.vehicles.insert("GATV".into(), gatv);
+    register(&mut r, "vehicles", "GATLING");
+    r.sim.vehicles.insert("GATLING".into(), gatv);
     let mut gatb = fixture::building(1, 1, 500, 0);
     gatb.strength = Some(1200);
     gatb.turret_count = Some(1);
     gatb.econ.required_houses = only("Alphaland");
     spin(&mut gatb.combat);
-    register(&mut r, "buildings", "GATB");
-    r.sim.buildings.insert("GATB".into(), gatb);
+    register(&mut r, "buildings", "GATLINGTOWER");
+    r.sim.buildings.insert("GATLINGTOWER".into(), gatb);
 
     // Alpha's mind controller.
     r.sim.warheads.insert(
@@ -447,12 +447,12 @@ pub fn base_ruleset() -> Ruleset {
         top.warhead = Some("VENOM".into());
     }
 
-    // Alpha's power plant (S-0605): BIOP takes the fixture's POWR's place
-    // on Alpha's sidebar (POWR is Beta's only), with the same foundation
+    // Alpha's power plant (S-0605): ABSORBER takes the fixture's POWERPLANT's place
+    // on Alpha's sidebar (POWERPLANT is Beta's only), with the same foundation
     // and cost but half the power (50), and absorbs up to five infantry of
     // size 1 or less, each adding 40 power, so that a short house sends
     // its infantry in.
-    if let Some(b) = r.sim.buildings.get_mut("POWR") {
+    if let Some(b) = r.sim.buildings.get_mut("POWERPLANT") {
         b.econ.required_houses = only("Betaland");
     }
     let mut biop = fixture::building(2, 2, 600, 50);
@@ -461,34 +461,34 @@ pub fn base_ruleset() -> Ruleset {
     biop.size_limit = Some(d("1"));
     biop.econ.extra_power = Some(40);
     biop.econ.required_houses = only("Alphaland");
-    register(&mut r, "buildings", "BIOP");
-    r.sim.buildings.insert("BIOP".into(), biop);
+    register(&mut r, "buildings", "ABSORBER");
+    r.sim.buildings.insert("ABSORBER".into(), biop);
 
-    // Alpha's grinder (S-0603): GRND, a 2 × 2 recycling building with no
+    // Alpha's grinder (S-0603): GRINDER, a 2 × 2 recycling building with no
     // power of its own; the AI builds one and recycles controlled enemy
     // units, badly damaged units and surplus infantry in it.
     let mut grnd = fixture::building(2, 2, 400, 0);
     grnd.grinding = Some(true);
     grnd.econ.required_houses = only("Alphaland");
-    register(&mut r, "buildings", "GRND");
-    r.sim.buildings.insert("GRND".into(), grnd);
-    // Both sides' tank bunker (S-0606): BUNK, a 2 × 2 bunker with no
-    // impassable rows, built by the AI near its base; GUNR and Alpha's
-    // gattling GATV are turreted and armed, so they may go in.
+    register(&mut r, "buildings", "GRINDER");
+    r.sim.buildings.insert("GRINDER".into(), grnd);
+    // Both sides' tank bunker (S-0606): BUNKER, a 2 × 2 bunker with no
+    // impassable rows, built by the AI near its base; GUNNER and Alpha's
+    // gattling GATLING are turreted and armed, so they may go in.
     let mut bunk = fixture::building(2, 2, 600, 0);
     bunk.strength = Some(1500);
     bunk.bunker = Some(true);
     bunk.number_impassable_rows = Some(0);
-    register(&mut r, "buildings", "BUNK");
-    r.sim.buildings.insert("BUNK".into(), bunk);
-    // The magnetic lifter of both sides (S-0607): MAGN, a vehicle built at the war
-    // factory whose beam MAGRAY (damage 10, so every fixture vehicle of
-    // size 1 can be seized) has the seizing warhead MAGWH with the jumpjet
+    register(&mut r, "buildings", "BUNKER");
+    r.sim.buildings.insert("BUNKER".into(), bunk);
+    // The magnetic lifter of both sides (S-0607): MAGNET, a vehicle built at the war
+    // factory whose beam MAGNETRAY (damage 10, so every fixture vehicle of
+    // size 1 can be seized) has the seizing warhead MAGNETPULL with the jumpjet
     // locomotor. The falls of S-0607 claim 18 detonate SQUASH (crushing)
     // and BLAST (demolition); the fixture has no game-wide death weapon, so
     // they are plain area detonations (S-0607 claim 18, the design rule).
     r.sim.warheads.insert(
-        "MAGWH".into(),
+        "MAGNETPULL".into(),
         WarheadType {
             is_locomotor: Some(true),
             locomotor: Some("jumpjet".into()),
@@ -497,14 +497,14 @@ pub fn base_ruleset() -> Ruleset {
         },
     );
     r.sim.weapons.insert(
-        "MAGRAY".into(),
+        "MAGNETRAY".into(),
         WeaponType {
             damage: Some(10),
             rof: Some(40),
             range: Some(d("7")),
             speed: Some(100),
             projectile: Some("Bullet".into()),
-            warhead: Some("MAGWH".into()),
+            warhead: Some("MAGNETPULL".into()),
             is_mag_beam: Some(true),
             ..Default::default()
         },
@@ -522,16 +522,16 @@ pub fn base_ruleset() -> Ruleset {
     let g = &mut r.sim.general;
     g.crush_warhead.get_or_insert_with(|| "SQUASH".into());
     g.c4_warhead.get_or_insert_with(|| "BLAST".into());
-    let mut magn = r.sim.vehicles["GUNR"].clone();
-    magn.primary = Some("MAGRAY".into());
+    let mut magn = r.sim.vehicles["GUNNER"].clone();
+    magn.primary = Some("MAGNETRAY".into());
     magn.secondary = None;
     magn.strength = Some(400);
     magn.cost = Some(400);
-    register(&mut r, "vehicles", "MAGN");
-    r.sim.vehicles.insert("MAGN".into(), magn);
+    register(&mut r, "vehicles", "MAGNET");
+    r.sim.vehicles.insert("MAGNET".into(), magn);
     // HULK: an unarmed vehicle no house can build (tech level -1); Alpha
     // starts with a few of them, badly damaged ([`HULKS`]).
-    let mut hulk = r.sim.vehicles["TRUK"].clone();
+    let mut hulk = r.sim.vehicles["TRUCK"].clone();
     hulk.passengers = None;
     hulk.size_limit = None;
     hulk.econ.prerequisite = None;
@@ -653,8 +653,8 @@ const PREY_AT: [(i32, i32); 5] = [(6, -3), (6, 0), (10, -6), (14, -3), (14, 2)];
 /// The extra vehicles each house starts with in the gate's scenario (by
 /// house name and start offset).
 pub const START_VEHICLES: [(&str, i32, &[&str]); 2] = [
-    ("Alpha", -START_DX, &["GATV", "MAGN"]),
-    ("Beta", START_DX, &["MINR"]),
+    ("Alpha", -START_DX, &["GATLING", "MAGNET"]),
+    ("Beta", START_DX, &["MINER"]),
 ];
 /// The row (dy from the middle) of the extra start vehicles.
 const START_VEHICLE_ROW: i32 = -3;

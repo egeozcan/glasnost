@@ -17,7 +17,7 @@ use glasnost_sim::world::{HouseId, World};
 const TOO_TALL: [i32; 2] = [2, fixture::SIZE * 2 + 1];
 
 /// The skirmish rules with a building `TALL` no cell takes and a 1 × 1
-/// defence `DEFX`; with `pill_too_tall` the infantry factory PILL takes no
+/// defence `DEFX`; with `pill_too_tall` the infantry factory PARADEGROUND takes no
 /// cell either.
 fn rules(pill_too_tall: bool) -> Arc<SimRules> {
     let mut r = fixture::ruleset();
@@ -34,7 +34,11 @@ fn rules(pill_too_tall: bool) -> Arc<SimRules> {
             .push(n.into());
     }
     if pill_too_tall {
-        r.sim.buildings.get_mut("PILL").expect("PILL").foundation = Some(TOO_TALL);
+        r.sim
+            .buildings
+            .get_mut("PARADEGROUND")
+            .expect("PARADEGROUND")
+            .foundation = Some(TOO_TALL);
     }
     Arc::new(SimRules::new(&r, "synthetic-skirmish"))
 }
@@ -101,10 +105,10 @@ fn lined(w: &World, t: TypeRef) -> bool {
 /// on the sidebar).
 fn tall_done() -> Game {
     let mut g = game(false);
-    while g.world.tick < 3000 && standing(&g.world, "POWR") == 0 {
+    while g.world.tick < 3000 && standing(&g.world, "POWERPLANT") == 0 {
         g.step();
     }
-    assert!(standing(&g.world, "POWR") > 0, "the base stands");
+    assert!(standing(&g.world, "POWERPLANT") > 0, "the base stands");
     g.world.houses[0].credits = 100_000;
     // spec: S-0404 claim 6 (the cancel-all order empties the line of the type)
     let lined: Vec<TypeRef> = g
@@ -165,12 +169,16 @@ fn a_done_defence_is_placed_beside_a_stuck_building() {
 #[test]
 fn an_infantry_factory_with_no_cell_does_not_hold_up_the_war_factory() {
     let mut g = game(true);
-    while g.world.tick < 9000 && standing(&g.world, "FACT") == 0 {
+    while g.world.tick < 9000 && standing(&g.world, "FOUNDRY") == 0 {
         g.step();
     }
-    assert_eq!(standing(&g.world, "PILL"), 0, "PILL took a cell");
+    assert_eq!(
+        standing(&g.world, "PARADEGROUND"),
+        0,
+        "PARADEGROUND took a cell"
+    );
     assert!(
-        standing(&g.world, "FACT") > 0,
+        standing(&g.world, "FOUNDRY") > 0,
         "no war factory by tick 9000"
     );
 }

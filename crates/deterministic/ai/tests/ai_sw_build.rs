@@ -18,7 +18,7 @@ const KINDS: [(&str, &str, &str); 8] = [
     ("STM", "STMB", "LightningStorm"),
     ("IRON", "IRNB", "IronCurtain"),
     ("SHLD", "SHDB", "ForceShield"),
-    ("SPYW", "SPYB", "SpyPlane"),
+    ("SPYW", "SUBSTATION", "SpyPlane"),
     ("CHRN", "CHRB", "ChronoSphere"),
     ("DROP", "DRPB", "ParaDrop"),
     ("AMER", "AMDB", "AmerParaDrop"),

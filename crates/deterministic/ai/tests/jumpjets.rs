@@ -17,14 +17,14 @@ use glasnost_sim::rules::{Behaviour, Kind, SimRules};
 use glasnost_sim::testkit;
 use glasnost_sim::world::{HouseId, ObjectId, Target, World};
 
-/// The fixture's rules with JETI, an armed jumpjet rifleman the barracks
+/// The fixture's rules with JUMPJET, an armed jumpjet rifleman the barracks
 /// builds, and JETX, the same type nobody can build.
 fn rules() -> Arc<SimRules> {
     let mut r = fixture::ruleset();
     r.registries
         .entry("infantry".into())
         .or_default()
-        .extend(["JETI".to_string(), "JETX".to_string()]);
+        .extend(["JUMPJET".to_string(), "JETX".to_string()]);
     let jumper = |buildable: bool| UnitType {
         strength: Some(100),
         speed: Some(6),
@@ -41,8 +41,13 @@ fn rules() -> Arc<SimRules> {
         ..Default::default()
     };
     // The barracks has a door kind, as every real one has: only such a building qualifies for S-0417 claim 15's ascent report.
-    r.sim.buildings.get_mut("PILL").unwrap().econ.door_first = Some(true);
-    r.sim.infantry.insert("JETI".into(), jumper(true));
+    r.sim
+        .buildings
+        .get_mut("PARADEGROUND")
+        .unwrap()
+        .econ
+        .door_first = Some(true);
+    r.sim.infantry.insert("JUMPJET".into(), jumper(true));
     r.sim.infantry.insert("JETX".into(), jumper(false));
     Arc::new(SimRules::new(&r, "synthetic-skirmish"))
 }
@@ -193,7 +198,7 @@ fn a_wave_sends_its_jumpjets_across() {
         testkit::spawn(
             &mut w,
             Kind::Vehicle,
-            "GUNR",
+            "GUNNER",
             0,
             CellXY::new(home.x + dx, home.y),
             0,
@@ -241,7 +246,7 @@ fn builds_a_jumpjet_unit_and_its_factory_stays_free() {
     testkit::spawn(
         &mut w,
         Kind::Building,
-        "PILL",
+        "PARADEGROUND",
         0,
         CellXY::new(home.x + 5, home.y),
         0,
@@ -251,7 +256,7 @@ fn builds_a_jumpjet_unit_and_its_factory_stays_free() {
     while w.tick % 15 != 0 {
         testkit::run(&mut w, 1);
     }
-    let idx = w.rules().index_of(Kind::Infantry, "JETI").unwrap();
+    let idx = w.rules().index_of(Kind::Infantry, "JUMPJET").unwrap();
     let t = glasnost_sim::econ::TypeRef {
         kind: Kind::Infantry,
         index: idx,

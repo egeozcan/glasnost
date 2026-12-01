@@ -53,7 +53,7 @@ fn rules(buildable: bool) -> Arc<SimRules> {
             ..Default::default()
         },
     );
-    let mut g = r.sim.vehicles["GUNR"].clone();
+    let mut g = r.sim.vehicles["GUNNER"].clone();
     g.primary = None;
     g.tech_level = Some(99);
     g.turret_count = Some(1);
@@ -64,7 +64,7 @@ fn rules(buildable: bool) -> Arc<SimRules> {
         g.tech_level = Some(1);
     }
     plain.primary = Some("SPIN".into());
-    let mut dummy = r.sim.vehicles["GUNR"].clone();
+    let mut dummy = r.sim.vehicles["GUNNER"].clone();
     dummy.primary = None;
     dummy.strength = Some(30000);
     dummy.tech_level = Some(99);

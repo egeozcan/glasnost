@@ -13,7 +13,7 @@
 //! Never while a domination is in force; a launch takes the group over for
 //! the house; the house builds the giving building once its tech tree
 //! allows. The tests use the
-//! invented types of the synthetic M7b skirmish (DOMB giving DOM, Alpha
+//! invented types of the synthetic M7b skirmish (DOMINATORHUB giving DOMINION, Alpha
 //! only; CROWD, an unarmed walker, as the target units). Alpha's start
 //! discs are taken off the map first.
 
@@ -83,7 +83,7 @@ fn dom(w: &World) -> u32 {
         .superweapons
         .types
         .iter()
-        .position(|t| t.name == "DOM")
+        .position(|t| t.name == "DOMINION")
         .expect("the fixture has the dominator") as u32
 }
 
@@ -91,7 +91,7 @@ fn ready(w: &World) -> bool {
     glasnost_sim::superweapons::charge::get(w, HouseId(0), dom(w)).is_some_and(|r| r.ready)
 }
 
-/// The skirmish with DOMB standing for Alpha and the dominator ready, at a
+/// The skirmish with DOMINATORHUB standing for Alpha and the dominator ready, at a
 /// thinking tick, before Alpha's own brain has thought again.
 fn armed() -> World {
     armed_on(game())
@@ -105,7 +105,7 @@ fn armed_on(g: Game) -> World {
         .flat_map(|d| [CellXY::new(h.x - d, h.y), CellXY::new(h.x, h.y - d)])
         .find(|&c| free(&w, c) && free(&w, CellXY::new(c.x + 1, c.y + 1)))
         .expect("room for the giving building");
-    testkit::spawn(&mut w, Kind::Building, "DOMB", 0, at, 0);
+    testkit::spawn(&mut w, Kind::Building, "DOMINATORHUB", 0, at, 0);
     for _ in 0..3000 {
         if ready(&w) {
             break;
@@ -245,7 +245,7 @@ fn fires_at_a_small_group() {
 #[test]
 fn fires_at_a_seen_enemy_building_with_no_unit_in_sight() {
     let mut w = armed();
-    let b = spawn(&mut w, Kind::Building, "POWR", 1, 12, 12);
+    let b = spawn(&mut w, Kind::Building, "POWERPLANT", 1, 12, 12);
     let at = w.obj(b).unwrap().pos.cell();
     // Alpha has scouted it.
     glasnost_sim::econ::shroud::area_reveal(
@@ -307,7 +307,7 @@ fn scouted(w: &mut World, kind: Kind, name: &str, dx: i32, dy: i32) -> ObjectId 
 #[test]
 fn a_takeable_unit_beats_a_richer_damage_cell() {
     let mut w = armed();
-    let b = scouted(&mut w, Kind::Building, "FACT", -12, 10);
+    let b = scouted(&mut w, Kind::Building, "FOUNDRY", -12, 10);
     w.objects.get_mut(&b).unwrap().health = 1;
     group(&mut w, 1, &[(6, 6)]);
     let mut br = brain(&w);
@@ -480,7 +480,7 @@ fn a_launch_takes_the_group_over() {
 }
 
 // A person climbs the tech tree to the superweapon: in an ordinary game
-// Alpha's brain builds DOMB (the brain's superweapon step finds it through
+// Alpha's brain builds DOMINATORHUB (the brain's superweapon step finds it through
 // the type it names, S-0512 Terms), and Beta, outside its required houses,
 // never does.
 #[test]
@@ -493,7 +493,11 @@ fn builds_the_dominator_building() {
         kit::setup(5),
     )
     .expect("the M7b skirmish loads");
-    let domb = g.world.rules().index_of(Kind::Building, "DOMB").unwrap();
+    let domb = g
+        .world
+        .rules()
+        .index_of(Kind::Building, "DOMINATORHUB")
+        .unwrap();
     let count = |w: &World, h: u8| {
         w.objects
             .values()
@@ -506,7 +510,7 @@ fn builds_the_dominator_building() {
     }
     assert!(
         count(&g.world, 0) > 0,
-        "DOMB stands by tick {}",
+        "DOMINATORHUB stands by tick {}",
         g.world.tick
     );
     assert_eq!(count(&g.world, 1), 0);

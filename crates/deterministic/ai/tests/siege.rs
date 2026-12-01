@@ -74,7 +74,7 @@ fn tanks(w: &mut World, n: usize) -> Vec<ObjectId> {
         }
         let c = CellXY::new(at.x + dx, at.y + 5 + (i as i32 % 2));
         if w.cells.usable(c) && w.objects.values().all(|o| o.pos.cell() != c) {
-            out.push(testkit::spawn(w, Kind::Vehicle, "GUNR", 0, c, 0));
+            out.push(testkit::spawn(w, Kind::Vehicle, "GUNNER", 0, c, 0));
         }
     }
     assert_eq!(out.len(), n, "room for the tanks");
@@ -331,7 +331,7 @@ fn an_outmatched_strike_is_called_home() {
                 && w.cells.usable(c)
                 && w.objects.values().all(|o| o.pos.cell() != c)
             {
-                testkit::spawn(&mut w, Kind::Vehicle, "GUNR", 1, c, 0);
+                testkit::spawn(&mut w, Kind::Vehicle, "GUNNER", 1, c, 0);
                 n += 1;
             }
         }
@@ -443,7 +443,7 @@ fn guarded(mut w: World) -> World {
         testkit::spawn(
             &mut w,
             Kind::Vehicle,
-            "GUNR",
+            "GUNNER",
             1,
             CellXY::new(at.x - 4, at.y + dy),
             0,
@@ -460,7 +460,11 @@ fn soldiers_while_short(level: AiDifficulty, credits: i32) -> Vec<u32> {
     let mut w = base_up();
     let at = w.obj(yard(&w, 0).unwrap()).unwrap().pos.cell();
     // nocite: test data of our own (free cells around the yard)
-    for (name, dx, dy) in [("PILL", -6, -6), ("PROC", 4, -7), ("FACT", -7, 4)] {
+    for (name, dx, dy) in [
+        ("PARADEGROUND", -6, -6),
+        ("REFINERY", 4, -7),
+        ("FOUNDRY", -7, 4),
+    ] {
         testkit::spawn(
             &mut w,
             Kind::Building,
@@ -470,7 +474,7 @@ fn soldiers_while_short(level: AiDifficulty, credits: i32) -> Vec<u32> {
             0,
         );
     }
-    let minr = w.rules().index_of(Kind::Vehicle, "MINR").unwrap();
+    let minr = w.rules().index_of(Kind::Vehicle, "MINER").unwrap();
     assert!(
         !w.objects.values().any(|o| o.owner == Some(HouseId(0))
             && o.kind == Kind::Vehicle
@@ -521,10 +525,10 @@ fn economy_base(credits: i32, harvesters: usize) -> World {
     let at = w.obj(yard(&w, 0).unwrap()).unwrap().pos.cell();
     // nocite: test data of our own (free cells around the yard)
     for (name, dx, dy) in [
-        ("POWR", -6, 4),
-        ("PILL", -6, -6),
-        ("PROC", 4, -7),
-        ("FACT", -7, 4),
+        ("POWERPLANT", -6, 4),
+        ("PARADEGROUND", -6, -6),
+        ("REFINERY", 4, -7),
+        ("FOUNDRY", -7, 4),
     ] {
         testkit::spawn(
             &mut w,
@@ -540,7 +544,7 @@ fn economy_base(credits: i32, harvesters: usize) -> World {
         testkit::spawn(
             &mut w,
             Kind::Vehicle,
-            "MINR",
+            "MINER",
             0,
             CellXY::new(at.x + dx, at.y + 6),
             0,
@@ -555,7 +559,7 @@ fn economy_base(credits: i32, harvesters: usize) -> World {
 fn refineries_standing(level: AiDifficulty, credits: i32, ticks: i32) -> usize {
     // nocite: test data of our own (the plan's three harvesters standing)
     let mut w = economy_base(credits, 3);
-    let proc = w.rules().index_of(Kind::Building, "PROC").unwrap();
+    let proc = w.rules().index_of(Kind::Building, "REFINERY").unwrap();
     let mut s = Siege::start(&w, &fixture::map(), HouseId(0), level);
     play(&mut w, &mut s, level, ticks);
     w.objects
@@ -585,7 +589,7 @@ fn hard_builds_refineries_before_factories() {
     // nocite: test data of our own (money enough for the base, the army and more factories; a few minutes of play)
     let (credits, ticks) = (40_000, 6000);
     let mut w = rich_world(credits);
-    let proc = w.rules().index_of(Kind::Building, "PROC").unwrap();
+    let proc = w.rules().index_of(Kind::Building, "REFINERY").unwrap();
     let kind = |w: &World, i: u32| {
         w.rules()
             .buildings
