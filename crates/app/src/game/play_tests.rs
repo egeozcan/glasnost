@@ -1283,7 +1283,7 @@ fn type_expansion_takes_the_seed_types_from_the_pool() {
     p.selection = vec![g1];
     p.expand_types(&[g1], &pool, false);
     assert_eq!(p.selection, claim_12_order(&p, &[g1, g2]));
-    // design: the same type of another house is not taken (Q-1987)
+    // spec: S-0214 claim 32 (the same type of another house is not taken)
     assert!(!p.selection.contains(&theirs));
     // Two types come in seed order; the pool decides the order within one.
     p.selection = vec![n2];
