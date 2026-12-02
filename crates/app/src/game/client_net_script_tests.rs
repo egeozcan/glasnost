@@ -683,3 +683,79 @@ fn a_host_without_the_room_s_map_cannot_start_it() {
         "no start is asked for: {sent:?}"
     );
 }
+
+/// Ann and Bob play on the scripted relay, every message passed on at
+/// once, for `ms` of the clock from `t`.
+fn play_on(a: &mut Client, wa: &Shared, b: &mut Client, wb: &Shared, t: &mut i64, ms: i64) {
+    let until = *t + ms;
+    while *t < until {
+        *t += 4;
+        a.update(*t);
+        b.update(*t);
+        let (_, from_a) = take_sent(wa);
+        let (_, from_b) = take_sent(wb);
+        wb.borrow_mut().inbox.extend(from_a);
+        wa.borrow_mut().inbox.extend(from_b);
+    }
+}
+
+/// #513: in a network game the ticks go on behind the open options menu,
+/// but the battlefield does not scroll behind it: the arrows the menu takes
+/// move nothing else.
+#[test]
+fn the_battlefield_does_not_scroll_behind_the_network_options_menu() {
+    let persons = ["Ann", "Bob"];
+    let (mut a, wa) = begun(&persons, 0);
+    let (mut b, wb) = begun(&persons, 1);
+    let mut t = 0;
+    play_on(&mut a, &wa, &mut b, &wb, &mut t, 500);
+    assert!(world_tick(&a) > 0, "the game runs");
+    // Held arrows scroll the battlefield while the menu is closed.
+    let centre = |c: &Client| c.session.as_ref().unwrap().centre();
+    let before = centre(&a);
+    a.held = [false, true, false, true];
+    play_on(&mut a, &wa, &mut b, &wb, &mut t, 300);
+    assert_ne!(centre(&a), before, "the arrows scroll");
+    a.held = [true, false, true, false];
+    play_on(&mut a, &wa, &mut b, &wb, &mut t, 100);
+    // The menu opens; the ticks go on, the view stays.
+    assert!(a.session.as_mut().unwrap().open_options());
+    let ticks = world_tick(&a);
+    let before = centre(&a);
+    play_on(&mut a, &wa, &mut b, &wb, &mut t, 300);
+    assert!(world_tick(&a) > ticks, "the ticks go on");
+    assert_eq!(centre(&a), before, "the view stays behind the menu");
+}
+
+/// #513: Ann's options menu, left open while Bob changes the speed and
+/// closed with its speed control untouched, sends no speed change: Bob's
+/// change holds.
+#[test]
+fn an_untouched_speed_control_does_not_undo_another_player_s_change() {
+    let persons = ["Ann", "Bob"];
+    let (mut a, wa) = begun(&persons, 0);
+    let (mut b, wb) = begun(&persons, 1);
+    let mut t = 0;
+    play_on(&mut a, &wa, &mut b, &wb, &mut t, 300);
+    let speed = a.session.as_ref().unwrap().play.game.world.game_speed;
+    let other = if speed == 3 { 4 } else { 3 };
+    assert!(a.session.as_mut().unwrap().open_options());
+    b.session.as_mut().unwrap().play.change_speed(other);
+    play_on(&mut a, &wa, &mut b, &wb, &mut t, 1_000);
+    let s = a.session.as_mut().unwrap();
+    assert_eq!(s.play.game.world.game_speed, other, "Bob's change ran");
+    s.close_options();
+    let sent = s.play.outbox.clone().unwrap_or_default();
+    assert!(
+        !sent
+            .iter()
+            .any(|o| matches!(o, glasnost_sim::orders::Order::GameSpeed { .. })),
+        "Ann sends no speed change: {sent:?}"
+    );
+    play_on(&mut a, &wa, &mut b, &wb, &mut t, 1_000);
+    assert_eq!(
+        b.session.as_ref().unwrap().play.game.world.game_speed,
+        other,
+        "Bob's change holds"
+    );
+}
