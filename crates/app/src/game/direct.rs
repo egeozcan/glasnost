@@ -210,7 +210,7 @@ pub fn platform_direct() -> Option<OpenPair> {
     }
 }
 
-/// The native direct link: `glasnost-rtc`'s matchbox socket.
+/// The native direct link: `glasnost-rtc`'s webrtc-rs connection.
 #[cfg(not(target_arch = "wasm32"))]
 pub mod native {
     use glasnost_net::lobby::Signal;

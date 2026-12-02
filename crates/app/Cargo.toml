@@ -42,7 +42,7 @@ pollster = "0.4"
 tungstenite = { version = "0.30", default-features = false, features = ["handshake", "rustls-tls-native-roots"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 # The native client's direct links to the other peers (M9 N7): WebRTC data
-# channels through matchbox and webrtc-rs. The browser uses its own
+# channels through webrtc-rs. The browser uses its own
 # RTCPeerConnection (glasnost-platform-web).
 glasnost-rtc.workspace = true
 

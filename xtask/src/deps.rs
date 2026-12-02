@@ -19,8 +19,8 @@
 //! async WebSocket or an HTTP stack.
 //!
 //! The native client's direct links (`glasnost-rtc`, M9 N7) are WebRTC
-//! through matchbox and webrtc-rs, which bring a tokio runtime, UDP sockets
-//! and, unused, matchbox's own async WebSocket. The client crates reach
+//! through webrtc-rs, which brings a tokio runtime and UDP sockets (#498:
+//! matchbox, and its unused async WebSocket, went). The client crates reach
 //! those only through `glasnost-rtc`: the client rule does not look past
 //! it, and `glasnost-rtc` has its own list, [`RTC_ALLOWED`]; never an HTTP
 //! stack, the relay's WebSocket server or the relay. Neither the
@@ -322,8 +322,7 @@ pub const CLIENT_ALLOWED: &[&str] = &[
 /// The external crates of [`FORBIDDEN_EXTERNAL`] the direct links' crate
 /// ([`RTC_CRATE`]) may reach besides [`CLIENT_ALLOWED`] (M9 N7).
 pub const RTC_ALLOWED: &[&str] = &[
-    // WebRTC: matchbox over webrtc-rs.
-    "matchbox_socket",
+    // WebRTC: webrtc-rs.
     "webrtc",
     // webrtc-rs's ICE: its STUN and TURN client (M9 N8c named them).
     "turn",
@@ -332,13 +331,10 @@ pub const RTC_ALLOWED: &[&str] = &[
     "tokio",
     "mio",
     "socket2",
-    // matchbox's message loop, run on the link's own thread.
+    // The futures helpers of an attempt's task (`catch_unwind`) and of
+    // webrtc-rs.
     "futures",
     "futures-executor",
-    // matchbox's own WebSocket signaller: compiled, never used (the relay
-    // carries the signals).
-    "async-tungstenite",
-    "async-std",
     // The certificate of the DTLS handshake (its validity dates).
     "time",
 ];
@@ -526,7 +522,7 @@ mod tests {
         let md = workspace::metadata().expect("cargo metadata");
         let graph = Graph::from_metadata(&md).expect("a graph");
         let rtc = graph.paths_from(RTC_CRATE);
-        for dep in ["matchbox_socket", "webrtc", "tokio", NET_CRATE] {
+        for dep in ["webrtc", "tokio", NET_CRATE] {
             assert!(rtc.contains_key(dep), "glasnost-rtc reaches {dep}");
         }
         let forbidden = rtc_forbidden();
