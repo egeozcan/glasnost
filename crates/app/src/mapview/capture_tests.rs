@@ -646,6 +646,152 @@ fn a_map_building_that_turns_spins_or_unloads_is_drawn_live() {
     }
 }
 
+/// A neutral HUTX placed by the map (a tech building, so that it holds
+/// still in the cell pass; with `occupiable`, of a type that can be
+/// occupied), drawn after four ticks: `f` is given the live game, its
+/// scene, the inputs, the building and its code in the cell pass.
+fn with_map_building(
+    occupiable: bool,
+    f: impl FnOnce(&mut Live, &mut Scene, &Inputs, ObjectId, u32),
+) {
+    let extra = if occupiable {
+        "[HUTX]\nCanBeOccupied=yes\n"
+    } else {
+        ""
+    };
+    let rules_text = format!("{RULES}[Animations]\n0=SLOTL\n{extra}");
+    let (import, catalogue, assets) = context_full(&rules_text, ART);
+    let mut map = testkit::empty_map(SIZE);
+    let at = testkit::mid(SIZE, 2, 0);
+    map.objects.structures.push(Structure {
+        placed: Placed {
+            key: b"0".to_vec(),
+            owner: b"Neutral".to_vec(),
+            type_name: b"HUTX".to_vec(),
+            health: 256,
+            cell: at,
+            facing: 0,
+            raw: Vec::new(),
+        },
+    });
+    let rules = rules(true);
+    let setup = setup();
+    let world = glasnost_sim::load::new_game(rules.clone(), &map, testkit::catalogue(), &setup)
+        .expect("the synthetic game loads");
+    let b = world
+        .objects
+        .values()
+        .find(|o| o.kind == SimKind::Building && o.pos.cell() == at)
+        .map(|o| o.id)
+        .expect("the map's building");
+    let palettes = PaletteState::at_program_start(None, None, PaletteQuirks::default());
+    let options = Options::default();
+    let cells = world.cells.grid.clone();
+    let inputs = Inputs {
+        map: &map,
+        import: &import,
+        catalogue: &catalogue,
+        palettes: &palettes,
+        assets: &assets,
+        options: &options,
+        rules: Some(&rules),
+        cells: Some(&cells),
+    };
+    let (mut built, painter) = build_parts(&inputs, true);
+    let mut live = Live::new(
+        &inputs,
+        &mut built,
+        painter,
+        (world, rules.clone(), setup, Vec::new()),
+    );
+    let mut scene = built.scene;
+    let code = *live
+        .building_ids
+        .iter()
+        .find(|(_, id)| **id == b)
+        .expect("the building is the map's")
+        .0;
+    for _ in 0..4 {
+        live.step();
+    }
+    live.redraw(&inputs, &mut scene);
+    assert!(
+        !items_of(&scene, code).is_empty() && items_of(&scene, sim_code(b)).is_empty(),
+        "held in the cell pass"
+    );
+    f(&mut live, &mut scene, &inputs, b, code);
+}
+
+/// spec: S-0516 claim 28 (a building at fade levels 11 to 15: half see-through for its owner, not
+/// drawn for a viewer that neither owns nor senses it nor is a mutual ally) and claim 29 (no shadow
+/// while the cloak state is anything but uncloaked): a map building held in the cell pass that
+/// cloaks is drawn by its cloak (#527)
+#[test]
+fn a_cloaked_map_building_is_drawn_by_its_cloak() {
+    use glasnost_sim::cloak::CloakState;
+    with_map_building(false, |live, scene, inputs, b, code| {
+        {
+            let o = live.world.obj_mut(b).unwrap();
+            o.cloak.state = CloakState::Cloaked;
+            // spec: S-0516 claim 28 (levels 11 to 15: the fully cloaked rule)
+            o.cloak.stage = 15;
+        }
+        live.set_viewer(Some(NEUTRAL));
+        live.redraw(inputs, scene);
+        assert!(items_of(scene, code).is_empty(), "out of the cell pass");
+        let own = items_of(scene, sim_code(b));
+        assert!(
+            own.iter().any(|i| matches!(i.paint, Paint::Translucent(..))),
+            "half see-through for its owner: {own:?}"
+        );
+        assert!(
+            !own.iter().any(|i| i.paint == Paint::Shadow),
+            "no shadow"
+        );
+        assert!(
+            !own.iter().any(|i| matches!(i.paint, Paint::Lit(_))),
+            "nothing drawn solid"
+        );
+        live.set_viewer(Some(ALPHA));
+        live.redraw(inputs, scene);
+        assert!(items_of(scene, code).is_empty());
+        assert!(
+            items_of(scene, sim_code(b)).is_empty(),
+            "not drawn for another house"
+        );
+    });
+}
+
+/// spec: S-0108 claim 2 (an occupiable type's body frame is 2·[occupied] + [hurt]) and claim 3
+/// (the drawn frame is at most the last body frame): a map building held in the cell pass that its
+/// own house garrisons, so that neither its owner nor its health changes, shows its occupied frame
+/// (#527)
+#[test]
+fn a_map_building_garrisoned_by_its_owner_shows_its_occupied_frame() {
+    with_map_building(true, |live, scene, inputs, b, code| {
+        // HUTX's 4 image frames hold 2 body frames: empty 0, occupied min(2, 1) = 1.
+        let frames = |v: Vec<u8>| v.into_iter().collect::<BTreeSet<u8>>();
+        assert_eq!(frames(pixels(scene, code, BODY_FRAME)), [1].into(), "empty");
+        let man = testkit::spawn(
+            &mut live.world,
+            SimKind::Infantry,
+            "MANX",
+            NEUTRAL.0,
+            testkit::mid(SIZE, -4, 0),
+            0,
+        );
+        live.world.obj_mut(man).unwrap().on_map = false;
+        live.world.obj_mut(b).unwrap().structure.occupants.push(man);
+        live.redraw(inputs, scene);
+        assert!(items_of(scene, code).is_empty(), "out of the cell pass");
+        assert_eq!(
+            frames(pixels(scene, sim_code(b), BODY_FRAME)),
+            [2].into(),
+            "the occupied frame"
+        );
+    });
+}
+
 /// The paint of a drawing as it shows: its kind and the palette rows it
 /// takes, by their contents.
 fn paint_shown(scene: &Scene, paint: &Paint) -> String {
