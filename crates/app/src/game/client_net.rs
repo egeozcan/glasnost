@@ -266,15 +266,20 @@ impl Net {
     /// lockstep's go to the session (or are kept until it exists).
     fn receive(&mut self, now: u64) -> Vec<FromRelay> {
         let mut out = Vec::new();
+        // design: net (#507): the lockstep's messages behind the game's start in the same batch are kept too, though the start is taken only after the batch
+        let mut began = self.begin.is_some();
         while let Some(bytes) = self.link.recv() {
             if lobby_wire::is_lobby(&bytes) {
                 match lobby_wire::decode::<FromRelay>(&bytes) {
-                    Ok(m) => out.push(m),
+                    Ok(m) => {
+                        began |= matches!(m, FromRelay::Begin(_) | FromRelay::Rejoined(_));
+                        out.push(m);
+                    }
                     Err(e) => log::warn!("a lobby message the client cannot read: {e:?}"),
                 }
             } else if let Some(ls) = self.lockstep.as_mut() {
                 ls.receive(now, &bytes);
-            } else if self.begin.is_some() {
+            } else if began {
                 if self.early_bytes + bytes.len() <= EARLY_BYTES {
                     self.early_bytes += bytes.len();
                     self.early.push(bytes);
