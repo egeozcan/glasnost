@@ -393,6 +393,43 @@ fn long_answers_come_in_parts() {
     assert_eq!(held_parts(RELAY, 3, 7, vec![]).len(), 1, "an empty answer");
 }
 
+/// Frames full of long orders go in parts within the relay's 64 KiB
+/// message limit, each with at least one frame, together all of them in
+/// order (#492: 32 such frames went in one part of some 220 KiB, which a
+/// native client drops before the drop that counts them). Our own netcode
+/// (#492).
+#[test]
+fn parts_of_long_frames_stay_within_the_relay_limit() {
+    use glasnost_map::CellXY;
+    use glasnost_sim::world::Target;
+    let far = |x: i32| Some(Target::Cell(CellXY { x, y: x }));
+    let heavy = |a: u32| Order::Behaviour {
+        actor: ObjectId(u32::MAX - a),
+        behaviour: glasnost_sim::rules::Behaviour::Move,
+        attack_move: true,
+        target: far(i32::MIN),
+        dest: far(i32::MAX),
+    };
+    let frames: Vec<Frame> = (0..HELD_PART as u32)
+        .map(|i| Frame {
+            delay: 3,
+            orders: (0..wire::MAX_FRAME_ORDERS as u32)
+                .map(|a| heavy(i * 1000 + a))
+                .collect(),
+            resume: None,
+        })
+        .collect();
+    let parts = held_parts(RELAY, 3, 40, frames.clone());
+    for b in &parts {
+        assert!(b.len() <= 64 * 1024, "a part of {} bytes", b.len());
+        match wire::decode(b).expect("held").body {
+            Body::Held { frames, .. } => assert!(!frames.is_empty()),
+            _ => unreachable!(),
+        }
+    }
+    assert_eq!(held_in(&parts, RELAY, 3), Some((40, frames, true)));
+}
+
 #[test]
 fn only_a_peers_own_frames_messages_go_on_a_link() {
     let info = start(2, 2);
