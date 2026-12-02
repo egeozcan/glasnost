@@ -152,6 +152,9 @@ pub(super) enum Intent {
 /// A connection to a relay and what came of it.
 pub(super) struct Net {
     link: Box<dyn Link>,
+    /// The relay address the link went to (design: net (#516): the game
+    /// kept for a rejoin names it, whatever the relay field says later).
+    relay: String,
     pub(super) intent: Intent,
     /// The room, once in one.
     pub(super) room: Option<RoomView>,
@@ -222,9 +225,10 @@ pub(super) struct Net {
 }
 
 impl Net {
-    fn new(link: Box<dyn Link>, intent: Intent) -> Self {
+    fn new(link: Box<dyn Link>, relay: String, intent: Intent) -> Self {
         Self {
             link,
+            relay,
             intent,
             room: None,
             chat: Vec::new(),
@@ -270,15 +274,20 @@ impl Net {
     /// lockstep's go to the session (or are kept until it exists).
     fn receive(&mut self, now: u64) -> Vec<FromRelay> {
         let mut out = Vec::new();
+        // design: net (#507): the lockstep's messages behind the game's start in the same batch are kept too, though the start is taken only after the batch
+        let mut began = self.begin.is_some();
         while let Some(bytes) = self.link.recv() {
             if lobby_wire::is_lobby(&bytes) {
                 match lobby_wire::decode::<FromRelay>(&bytes) {
-                    Ok(m) => out.push(m),
+                    Ok(m) => {
+                        began |= matches!(m, FromRelay::Begin(_) | FromRelay::Rejoined(_));
+                        out.push(m);
+                    }
                     Err(e) => log::warn!("a lobby message the client cannot read: {e:?}"),
                 }
             } else if let Some(ls) = self.lockstep.as_mut() {
                 ls.receive(now, &bytes);
-            } else if self.begin.is_some() {
+            } else if began {
                 if self.early_bytes + bytes.len() <= EARLY_BYTES {
                     self.early_bytes += bytes.len();
                     self.early.push(bytes);
@@ -521,12 +530,9 @@ impl Client {
         let (Some(b), Some(code)) = (n.begin.as_ref(), n.code()) else {
             return;
         };
-        let relay = match &n.intent {
-            Intent::Rejoin(r) => r.relay.clone(),
-            _ => self.netform.relay.trim().to_owned(),
-        };
         let r = Rejoin {
-            relay,
+            // design: net (#516): the relay connected to, not the field's text now
+            relay: n.relay.clone(),
             code,
             slot: b.you,
             ticket: b.ticket,
@@ -585,7 +591,7 @@ impl Client {
             }
         };
         let link = connect(&relay);
-        let mut net = Net::new(link, intent);
+        let mut net = Net::new(link, relay, intent);
         net.direct = Some(self.direct_setup());
         net.send(&first);
         self.net = Some(net);
@@ -1209,7 +1215,6 @@ impl Client {
             b.params,
         );
         let me = b.you;
-        let cfg = Config::new(net_period_ms(s.speed) as u32);
         let loaded = Transfer::from_bytes(&bytes).and_then(|t| {
             let g = t.load(&s.play.game)?;
             Ok((t, g))
@@ -1218,6 +1223,8 @@ impl Client {
             Ok(x) => x,
             Err(e) => return self.net_lost(&format!("The game sent for the rejoin: {e}")),
         };
+        // spec: S-0201 claim 17, Our engine (the lockstep goes by the period of the speed in force, which is the game sent's, not the room's the fresh game still has)
+        let cfg = Config::new(net_period_ms(game.world.game_speed) as u32);
         let mut ls = match Lockstep::rejoin(cfg, info.clone(), me, &t.catchup, now) {
             Ok(ls) => ls,
             Err(f) => {
@@ -1290,6 +1297,15 @@ impl Client {
                     blocked = true;
                     break;
                 }
+                // design: net (#511): the tick that readmits this peer ends its catch-up; the ticks after it are live, paced and heard
+                if !ls.catching_up() {
+                    break;
+                }
+            }
+            // spec: S-0201 claim 17, Our engine (the lockstep goes by the period of the speed in force, which a speed order among the ticks caught up may have changed)
+            let tick_ms = net_period_ms(s.speed).max(1) as u32;
+            if ls.tick_ms() != tick_ms {
+                ls.set_tick_ms(tick_ms);
             }
             s.put_off_frames = put_off;
             s.play.cues.clear();
@@ -1387,6 +1403,19 @@ impl Client {
         ran
     }
 
+    /// Whether the person's orders reach the game now (design: net
+    /// (#509)): outside a network game always; in one only while its
+    /// lockstep session runs and this peer is not catching up after a
+    /// rejoin.
+    pub(super) fn net_orders_live(&self) -> bool {
+        let Some(net) = self.net.as_ref().filter(|n| n.begin.is_some()) else {
+            return true;
+        };
+        net.lockstep
+            .as_ref()
+            .is_some_and(|ls| ls.phase() == Phase::Running && !ls.catching_up())
+    }
+
     /// Whether the person types into a chat or a field now (key bindings
     /// then do not act).
     pub(super) fn typing(&self) -> bool {
@@ -1445,6 +1474,8 @@ impl Client {
             }
             (Screen::Room | Screen::Game, _) => {
                 let in_game = self.shell.screen == Screen::Game;
+                // design: net (#515): the game's chat line opens only over a game there to draw it; while the map loads nothing would show what is typed
+                let can_chat = in_game && self.session.is_some();
                 let Some(n) = self.net.as_mut() else {
                     return false;
                 };
@@ -1463,7 +1494,7 @@ impl Client {
                         n.typing = !in_game;
                         true
                     }
-                    Key::Enter if in_game => {
+                    Key::Enter if can_chat => {
                         n.typing = true;
                         true
                     }
@@ -1471,6 +1502,10 @@ impl Client {
                         n.typing = false;
                         n.input.clear();
                         true
+                    }
+                    // design: net (#515): the game's open chat line takes every key but the arrows, which scroll on; none acts as a command meanwhile
+                    _ if n.typing && in_game => {
+                        !matches!(k, Key::Left | Key::Right | Key::Up | Key::Down)
                     }
                     _ => n.typing && matches!(k, Key::Char(_)),
                 }
@@ -1528,6 +1563,8 @@ impl Client {
         setup.map = 0;
         let maps = room_maps(v, local.is_some());
         Some(match hit {
+            // design: net (#514): no start from a host without the room's map
+            SetupHit::Start_ if host && local.is_none() => return None,
             SetupHit::Start_ if host => ToRelay::Start,
             SetupHit::Start_ => ToRelay::Ready {
                 ready: !net.me().is_some_and(|m| m.ready),
@@ -1560,7 +1597,8 @@ impl Client {
             | SetupHit::Start(i, _)
             | SetupHit::Script(i, _)
             | SetupHit::Difficulty(i, _) => {
-                setup.apply(&hit, &install.setup, &maps);
+                // design: net (#508): the colour and start the other rows hold, which the relay refuses, are stepped over
+                setup.apply_free(&hit, &install.setup, &maps);
                 let s = setup.slots[i];
                 ToRelay::Edit(Edit::Choices {
                     row: i as u8,
@@ -1636,7 +1674,8 @@ impl Client {
         let others_ready = v.members.iter().all(|m| m.id == v.host || m.ready);
         let me_ready = net.me().is_some_and(|m| m.ready);
         (frame.go, frame.go_enabled) = if host {
-            ("Start game".into(), others_ready)
+            // design: net (#514): a host whose install lacks the room's map (made host when the one before left) cannot start a game it could not load, as a guest cannot say it is ready
+            ("Start game".into(), others_ready && local.is_some())
         } else if me_ready {
             ("Not ready".into(), true)
         } else {

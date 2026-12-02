@@ -566,12 +566,16 @@ impl Client {
                         self.apply_settings();
                         self.net_started();
                         self.start_audio(voices);
-                        self.shell.screen = Screen::Game;
+                        // design: net (#506): a rejoin whose game sent fails once the map has loaded (`net_resume`) has gone back to the multiplayer screen with the reason; the game screen is for a game that is there
+                        if self.session.is_some() {
+                            self.shell.screen = Screen::Game;
+                        }
                     }
                     Err(e) => {
                         self.status = e.clone();
                         log::warn!("the game did not start: {e}");
-                        if self.net.is_some() {
+                        // design: net (#512): a network game's load stays on the multiplayer screen also when its link went while the map loaded; the setup screen may have no skirmish to show
+                        if net_start || self.net.is_some() {
                             self.net_leave();
                             self.net_status = (format!("The game did not start: {e}"), true);
                             self.shell.screen = Screen::Multiplayer;
@@ -1000,7 +1004,13 @@ impl Client {
                     return;
                 };
                 let e = s.pointer_up(b, p, mods);
+                let menu = s.paused;
                 self.session_event(e);
+                // design: net (#515): the options menu opened by a click closes the game's chat line, so that the menu's keys reach the menu
+                if menu && let Some(n) = self.net.as_mut() {
+                    n.typing = false;
+                    n.input.clear();
+                }
             }
             _ if b != Button::Left || pressed.is_none() || self.busy => {}
             Screen::Menu => {
@@ -1408,9 +1418,11 @@ impl Client {
         // A network game ticks only as its lockstep session says, also before
         // the session exists (a rejoin waiting for the game sent, M9 N5).
         let networked = self.net.as_ref().is_some_and(|n| n.begin.is_some());
+        let orders_live = self.net_orders_live();
         let Some(s) = self.session.as_mut() else {
             return;
         };
+        s.orders_live = orders_live;
         s.clock_ms = now_ms;
         s.focused = self.focused;
         s.put_off_frames = self.unseen;
@@ -1441,14 +1453,17 @@ impl Client {
         let Some(s) = self.session.as_mut() else {
             return;
         };
-        if ticked {
+        if ticked && s.paused {
+            // design: net (#513): a network game's ticks go on behind the options menu, but the battlefield does not scroll behind it (the menu takes the arrows), as in a skirmish's stand-still
+            s.view_still();
+        } else if ticked {
             // spec: S-0101 claims 13 to 15 (scrolling is requested once per unfrozen cycle, not per drawn frame; none while the game stands still)
             s.scroll_cycle(now_ms.max(0) as u64, self.held, self.focused);
-            if let Some(a) = self.audio.as_mut() {
-                a.tick(&s.play.game.world, &s.play.effects, &mut self.unsync);
-                // spec: S-0410 claim 15, S-0201 claim 6 (radar-event zoom advances once per drawn frame, one per cycle, frozen or not, with or without radar; none in a stand-still)
-                a.radar_frame(&s.play.game.world, s.radar_origin());
-            }
+        }
+        if ticked && let Some(a) = self.audio.as_mut() {
+            a.tick(&s.play.game.world, &s.play.effects, &mut self.unsync);
+            // spec: S-0410 claim 15, S-0201 claim 6 (radar-event zoom advances once per drawn frame, one per cycle, frozen or not, with or without radar; none in a stand-still)
+            a.radar_frame(&s.play.game.world, s.radar_origin());
         }
         let cues = std::mem::take(&mut s.play.cues);
         let acks = std::mem::take(&mut s.play.acks);
@@ -1557,6 +1572,10 @@ impl Client {
             Screen::Multiplayer => {
                 let mut d = self.net_menu_frame(hover);
                 self.net_focus.mark(&mut d, &self.net_targets);
+                // design: net (#512): a network game's map still loading after its link went keeps the client at work; the screen says so, as the room's does, rather than ignore every press unseen
+                if self.busy {
+                    busy_veil(&mut d, size, &self.status);
+                }
                 d
             }
             Screen::Settings => self.settings_frame(hover),

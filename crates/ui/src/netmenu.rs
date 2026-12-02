@@ -166,7 +166,8 @@ impl NetForm {
         if let Some(code) = &self.rejoin {
             y += 30;
             let r = Rect::new(x0, y, 290, 22);
-            let can = !busy && !self.relay.trim().is_empty();
+            // design: net (#516): Reconnect goes to the relay kept with the game, not the field's
+            let can = !busy;
             widget::button(&mut d, r, &format!("Reconnect to game {code}"), hot(r), can);
             if can {
                 t.push(r, NetHit::Reconnect);
@@ -246,5 +247,15 @@ mod tests {
         );
         let (_, t) = f.view((800, 600), "", false, true, None);
         assert!(t.rect_of(&NetHit::Reconnect).is_none(), "not while busy");
+    }
+
+    /// #516: Reconnect goes to the relay the game was played on, kept with
+    /// the game, so an empty relay field does not take the button away.
+    #[test]
+    fn reconnect_needs_no_relay_in_the_field() {
+        let mut f = NetForm::new("");
+        f.rejoin = Some("ABCD2345".into());
+        let (_, t) = f.view((800, 600), "", false, false, None);
+        assert!(t.rect_of(&NetHit::Reconnect).is_some());
     }
 }

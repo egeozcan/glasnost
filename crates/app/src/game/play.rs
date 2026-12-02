@@ -535,6 +535,12 @@ impl Play {
             .retain(|&id| targeting::selectable_by(w, id, eye_of(w, local, id)));
         // spec: S-0214 claim 33 (an object leaves its group when it is destroyed and removed from play)
         self.groups.retain(|&id, _| w.obj(id).is_some());
+        self.follow_outcome();
+    }
+
+    /// Takes the game's outcome, and once it is over fixes the displayed
+    /// scores (a no-op when they are fixed already).
+    pub fn follow_outcome(&mut self) {
         self.outcome = self.game.outcome();
         if let Some(o) = &self.outcome {
             let listed: Vec<HouseId> = o.results.iter().map(|r| r.0).collect();

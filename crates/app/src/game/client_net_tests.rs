@@ -1317,3 +1317,8 @@ fn loses_its_game_unpumped(clock: &Clock) {
 /// Direct links (M9 N7), with this file's helpers.
 #[path = "client_direct_tests.rs"]
 mod direct;
+
+/// The network screens against a scripted relay (batch N2), with this
+/// file's helpers.
+#[path = "client_net_script_tests.rs"]
+mod script;

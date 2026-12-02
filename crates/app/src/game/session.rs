@@ -200,9 +200,10 @@ pub struct Session {
     /// the game's after every tick (a speed order carried out).
     pub speed: u8,
     /// The options menu's speed control while the menu is open (S-0201
-    /// claims 8 and 17): it starts at the index in force and is sent as a
-    /// speed order when the menu closes, if it differs.
-    menu_speed: u8,
+    /// claims 8 and 17), once the person has set it (until then it shows
+    /// the index in force); it is sent as a speed order when the menu
+    /// closes, if it differs.
+    menu_speed: Option<u8>,
     /// The person resigned through the options menu: in a network game
     /// the menu then stays refused until the local house is defeated
     /// (S-0201 claim 15); in a skirmish it no longer offers the surrender.
@@ -228,6 +229,11 @@ pub struct Session {
     /// person's orders, a speed change among them, go through it
     /// (`Play::outbox`; S-0201 claims 15 to 17).
     pub network: bool,
+    /// A network game's lockstep carries the person's orders now: it runs,
+    /// and this peer is not catching up after a rejoin (design: net
+    /// (#509)). The client sets it every update; true outside a network
+    /// game.
+    pub orders_live: bool,
     /// The scroll-speed index of the person's settings (S-0101: 0 fastest to 6 slowest).
     pub scroll_index: i32,
     /// The window size.
@@ -685,7 +691,7 @@ impl Session {
             shadow: None,
             map_id,
             speed,
-            menu_speed: speed,
+            menu_speed: None,
             resigned: false,
             leave_after_surrender: false,
             paused: false,
@@ -693,6 +699,7 @@ impl Session {
             put_off_frames: false,
             frame_owed: false,
             network: false,
+            orders_live: true,
             scroll_index: scroll::DEFAULT_SCROLL_INDEX,
             screen: (1024, 768),
             sized: false,
@@ -872,6 +879,15 @@ impl Session {
         // The radar saw every tick of the game replaced.
         let whole = self.radar_seen == Some(glasnost_sim::tick::ticks_run(&old.world));
         let arrivals = self.radar.as_ref().map(|r| r.arrivals().clone());
+        // design: net (#509): an order given to the game replaced never reaches the lockstep, so no surrender of it is pending
+        self.resigned = false;
+        self.leave_after_surrender = false;
+        // design: net (#510): a game put in place that has ended is over here too, its end screen and its fixed scores with it; no peer, its game over, sends another tick to bring them
+        self.play.follow_outcome();
+        if self.network {
+            // spec: S-0201 claim 17, Our engine (a network game is paced at the index in force in the game)
+            self.speed = self.play.game.world.game_speed;
+        }
         self.catch_up();
         // design: render (#482): when the game put in place carries on the history of the one it replaces (a rejoin into a fresh game of the same setup), that history is replayed beside it, so that the radar's arrivals become the ones a peer that saw every tick keeps
         self.shadow = match (arrivals, self.play.local) {
@@ -2398,7 +2414,7 @@ impl Session {
             PauseHit::Speed(_) if !self.speed_offered() => SessionEvent::None,
             PauseHit::Speed(d) => {
                 // spec: S-0201 claims 8 and 17 (the options menu's speed control; the change is sent when the menu closes)
-                self.menu_speed = hud::step_speed(self.menu_speed, d);
+                self.menu_speed = Some(hud::step_speed(self.menu_speed(), d));
                 SessionEvent::None
             }
             hit @ (PauseHit::Surrender | PauseHit::SurrenderLeave)
@@ -3023,14 +3039,15 @@ impl Session {
         self.radar_drag = false;
         // spec: S-0111 claim 20 (Options menu: opening it hides a tip that shows and stops the wait)
         self.name_tip.off();
-        self.menu_speed = self.speed_in_force();
+        self.menu_speed = None;
         true
     }
 
     /// The index the open options menu's speed control shows (S-0201
-    /// claims 8 and 17).
+    /// claims 8 and 17): the index in force until the person sets it.
     pub fn menu_speed(&self) -> u8 {
-        self.menu_speed
+        // design: net (#513): a control the person has not touched follows the index in force, which another player's change may move while the menu is open
+        self.menu_speed.unwrap_or_else(|| self.speed_in_force())
     }
 
     /// Closes the options menu; a speed control set to an index other than
@@ -3043,7 +3060,10 @@ impl Session {
             // spec: S-0201 claim 15 (closing the menu brings back drawing: the battlefield as the ticks left it, nothing to catch up)
             self.with_live(|live, inputs, scene| live.redraw(inputs, scene));
         }
-        let want = self.menu_speed;
+        // design: net (#513): S-0201 claim 17 sends a change made by setting the control; a control the person never set sends nothing, so it cannot undo another player's change carried out while the menu was open
+        let Some(want) = self.menu_speed.take() else {
+            return;
+        };
         // spec: S-0201 claim 17 (setting the index already in force sends nothing; no control once the house is defeated)
         if !self.speed_offered() || want == self.speed_in_force() {
             return;
@@ -3090,6 +3110,10 @@ impl Session {
             return vec![PauseHit::Leave];
         };
         let undefeated = !victory::defeated(w, local);
+        if self.network && !self.orders_live {
+            // design: net (#509): the lockstep carries no order now (its handshake, a refused start, a rejoin waiting for the game or catching up), so a surrender order would wait for a tick that may never come; the menu offers the leave that sends no order, as S-0201 claim 15's menu does when it offers no surrender, and the house that leaves surrenders by our drop rule (docs/m9-plan.md)
+            return vec![PauseHit::Leave];
+        }
         if self.network {
             // spec: S-0201 claim 15 (while at least two houses of human participants are undefeated, the player's own among them, and the player is not an observer: two choices that send the surrender order, one then leaving the game, one keeping the player watching; otherwise a leave only, sending no surrender order; our engine has no observers, S-0009 claim 28)
             let person = |h: usize| {
@@ -4137,7 +4161,7 @@ impl Session {
         ui.extend(hud_list);
         self.targets = targets;
         if self.paused {
-            let speed = self.speed_offered().then_some(self.menu_speed);
+            let speed = self.speed_offered().then(|| self.menu_speed());
             let leaves = self.leave_choices();
             let (p, t) = hud::pause_view(self.ui.ui, speed, self.network, &leaves, hover);
             ui.extend(p);
