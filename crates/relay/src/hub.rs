@@ -381,6 +381,9 @@ struct Rejoin {
     /// house's surrender, a marker it was asked for can no longer come
     /// (its session lets the readmission go when it surrenders the house).
     donor_ran: u32,
+    /// The number of the ask to serve: only parts that carry it are
+    /// passed on (#490).
+    serve: u32,
     /// Bytes of game passed on.
     sent: usize,
     /// When an unfinished rejoin is cancelled so it cannot starve other
@@ -477,6 +480,8 @@ pub struct Hub {
     conns: BTreeMap<ConnId, Conn>,
     rooms: BTreeMap<String, Entry>,
     next: ConnId,
+    /// The number of the latest ask to serve a rejoin (#490).
+    serves: u32,
     stats: Stats,
     out: Vec<Out>,
 }
@@ -547,6 +552,7 @@ impl Hub {
             conns: BTreeMap::new(),
             rooms: BTreeMap::new(),
             next: 1,
+            serves: 0,
             stats: Stats::default(),
             out: Vec::new(),
         }
@@ -1381,6 +1387,9 @@ impl Hub {
         begin.ticket = g.tickets[s];
         let row = begin.rows.get(s).copied().unwrap_or(0);
         let name = begin.names.get(s).cloned().unwrap_or_default();
+        // design: net (#490)
+        self.serves = self.serves.wrapping_add(1);
+        let serve = self.serves;
         g.rejoin = Some(Rejoin {
             slot,
             conn: Some(conn),
@@ -1389,6 +1398,7 @@ impl Hub {
             asked: false,
             marker: None,
             donor_ran: 0,
+            serve,
             sent: 0,
             deadline: now_ms.saturating_add(self.limits.rejoin_ms),
         });
@@ -1396,6 +1406,8 @@ impl Hub {
         self.stats.rejoins += 1;
         self.enter(conn, code);
         self.send_lobby(now_ms, conn, &FromRelay::Rejoined(begin));
+        // The ask's number goes just before the ask, on the same queue.
+        self.send_lobby(now_ms, donor_conn, &FromRelay::Serving { slot, serve });
         self.send(
             now_ms,
             donor_conn,
@@ -1424,6 +1436,11 @@ impl Hub {
         else {
             return;
         };
+        // A part of an earlier ask, still on the way when that rejoin ended
+        // (#490). design: net (#490)
+        if part.serve != r.serve {
+            return;
+        }
         let Some(to) = r.conn else {
             return;
         };
