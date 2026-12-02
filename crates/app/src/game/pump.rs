@@ -48,9 +48,15 @@ impl Pump {
     }
 
     /// The window updated the client for a frame at host time `now_ms`
-    /// and the surface answered `drawn`.
-    pub(crate) fn frame(&mut self, now_ms: i64, _drawn: Drawn) {
-        self.drew(now_ms);
+    /// and the surface answered `drawn`. A hidden window's frame drew
+    /// nothing: it only looks whether the window can draw again, more often
+    /// than [`STALE_MS`], so it must not hold the pump off and leave the
+    /// game to those probes' pace.
+    pub(crate) fn frame(&mut self, now_ms: i64, drawn: Drawn) {
+        // design: net (#499): only a frame that is not hidden counts as drawn
+        if drawn != Drawn::Hidden {
+            self.drew(now_ms);
+        }
     }
 
     /// Whether the window has drawn no frame for [`STALE_MS`] at `now_ms`.
