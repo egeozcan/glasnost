@@ -662,6 +662,15 @@ impl Hub {
         }
     }
 
+    /// `conn` sent a text message. Ours are binary, whatever the bytes
+    /// would read as: it is closed (#497). design: net (#497)
+    pub fn text(&mut self, now_ms: u64, conn: ConnId) {
+        if self.conns.contains_key(&conn) {
+            self.stats.closed_unreadable += 1;
+            self.close(now_ms, conn, "not a Glasnost message");
+        }
+    }
+
     fn send(&mut self, now_ms: u64, to: ConnId, bytes: Vec<u8>) {
         if let Some(c) = self.conns.get_mut(&to) {
             c.last_sent = now_ms;

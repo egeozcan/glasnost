@@ -75,6 +75,7 @@ enum Event {
     },
     Message(ConnId, Vec<u8>),
     Heard(ConnId),
+    Text(ConnId),
     TooLarge(ConnId),
     Closed(ConnId),
 }
@@ -229,8 +230,9 @@ async fn connection(stream: TcpStream, config: WebSocketConfig, events: mpsc::Se
         while let Some(msg) = source.next().await {
             let event = match msg {
                 Ok(Message::Binary(b)) => Event::Message(id, b.to_vec()),
-                // Not ours: the hub closes the connection with the reason.
-                Ok(Message::Text(t)) => Event::Message(id, t.as_bytes().to_vec()),
+                // Not ours, whatever its bytes: the hub closes the
+                // connection with the reason (#497).
+                Ok(Message::Text(_)) => Event::Text(id),
                 Ok(Message::Ping(_) | Message::Pong(_)) => Event::Heard(id),
                 Ok(Message::Frame(_)) => continue,
                 Ok(Message::Close(_)) => return,
@@ -304,6 +306,7 @@ async fn run_hub(mut hub: Hub, mut events: mpsc::Receiver<Event>, report: Option
                     }
                     Event::Message(id, bytes) => hub.receive(t, id, &bytes),
                     Event::Heard(id) => hub.heard(t, id),
+                    Event::Text(id) => hub.text(t, id),
                     Event::TooLarge(id) => hub.too_large(t, id),
                     Event::Closed(id) => {
                         conns.remove(&id);
