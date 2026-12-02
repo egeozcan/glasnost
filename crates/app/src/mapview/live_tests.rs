@@ -1370,6 +1370,92 @@ fn kept_overlays_follow_the_options_when_drawn_again() {
     assert_eq!(overlay_picture(&scene), overlay_picture(&scene_once));
 }
 
+/// design: render (#147, #529) (the kept drawings hold only while the view's options stay as they
+/// were drawn with): a changed wall takes the local player's new colours at the first redraw after
+/// they change, with no other change to draw it again; spec: S-0112 claim 1 row 4 (walls: the
+/// local player's house colour)
+#[test]
+fn changed_overlays_follow_the_options_at_once() {
+    let rules = RULES.replace(
+        "[FENCEX]\nDrawFlat=no\n",
+        "[FENCEX]\nWall=yes\nDrawFlat=no\n",
+    );
+    let (import, catalogue, assets) = context_with(&rules);
+    let synthetic_live = || synthetic_live_on(&import, &catalogue, &assets);
+    let map = testkit::map();
+    let palettes = PaletteState::at_program_start(None, None, PaletteQuirks::default());
+    let options = Options::default();
+    let recoloured = Options {
+        colour_blind: true,
+        human_slot: 3,
+        ..Options::default()
+    };
+    let with = |options| Inputs {
+        map: &map,
+        import: &import,
+        catalogue: &catalogue,
+        palettes: &palettes,
+        assets: &assets,
+        options,
+        rules: None,
+        cells: None,
+    };
+    let [a, _, _] = wall_cells();
+    let (mut live, mut scene) = synthetic_live();
+    live.redraw(&with(&options), &mut scene);
+    put_wall(&mut live, a, 1);
+    live.redraw(&with(&options), &mut scene);
+    let first = overlay_picture(&scene);
+    live.redraw(&with(&recoloured), &mut scene);
+    // The wall drawn with the new colours throughout.
+    let (mut once, mut scene_once) = synthetic_live();
+    once.redraw(&with(&recoloured), &mut scene_once);
+    put_wall(&mut once, a, 1);
+    once.redraw(&with(&recoloured), &mut scene_once);
+    let picture = overlay_picture(&scene_once);
+    assert_ne!(picture, first, "the new colours draw the wall otherwise");
+    assert_eq!(overlay_picture(&scene), picture);
+}
+
+/// design: render (#147, #529) (a changed cell's drawing is kept only while its whole cell stays as
+/// it was drawn from): a changed wall whose cell's level alone changes is drawn at its new level
+/// at the next redraw; spec: S-0102 claims 13 and 24 (the level lifts the overlay and its depth)
+#[test]
+fn a_changed_overlay_follows_its_cells_level_at_once() {
+    let (import, catalogue, assets) = context();
+    let map = testkit::map();
+    let palettes = PaletteState::at_program_start(None, None, PaletteQuirks::default());
+    let options = Options::default();
+    let inputs = Inputs {
+        map: &map,
+        import: &import,
+        catalogue: &catalogue,
+        palettes: &palettes,
+        assets: &assets,
+        options: &options,
+        rules: None,
+        cells: None,
+    };
+    let [a, _, _] = wall_cells();
+    let raise = |live: &mut Live| live.world.cells.grid.get_mut(a).unwrap().level = 2;
+    let (mut live, mut scene) = synthetic_live();
+    live.redraw(&inputs, &mut scene);
+    put_wall(&mut live, a, 1);
+    live.redraw(&inputs, &mut scene);
+    let low = overlay_picture(&scene);
+    raise(&mut live);
+    live.redraw(&inputs, &mut scene);
+    // The wall drawn with its cell raised throughout.
+    let (mut once, mut scene_once) = synthetic_live();
+    once.redraw(&inputs, &mut scene_once);
+    raise(&mut once);
+    put_wall(&mut once, a, 1);
+    once.redraw(&inputs, &mut scene_once);
+    let picture = overlay_picture(&scene_once);
+    assert!(!picture.is_empty() && picture != low, "raised, drawn otherwise");
+    assert_eq!(overlay_picture(&scene), picture);
+}
+
 /// spec: S-0104 claims 4, 5 and 9 (the game's lighting changed: the cells are
 /// lit again; objects take their cell's light when drawn): the mobiles
 /// drawn on the tick of a relight take the new light, as they do on the
@@ -7138,6 +7224,54 @@ fn protection_translucent_slot_animation_interim() {
     );
 }
 
+/// spec: S-0109 claim 21 (while its building is being erased a slot animation takes code 2, or 3,
+/// combined with the code of claim 20), Terms (codes 1 and 2 combine to 3), claim 20 (a
+/// translucency-field slot animation takes its field's code; the rows, the building's cloak among
+/// them, do not combine with each other): a slot animation drawn at code 1 by its own art keeps it
+/// under a cloak and combines it with the erasure's (#528)
+#[test]
+fn an_erased_buildings_translucent_slot_animation_combines_its_code() {
+    use super::live::cloak_items;
+    use glasnost_render::compose::Translucency;
+    use glasnost_sim::cloak::view::Look;
+    let mut b = hut(None, None);
+    b.slots = vec![slot_a(0)];
+    let items = protected_hut_items("", &[], "Translucency=25\n", b, hut_cells(None));
+    // The slot animation: the one drawing its art draws translucent.
+    let slot: Vec<usize> = items
+        .iter()
+        .enumerate()
+        .filter(|(_, i)| matches!(i.paint, Paint::Translucent(..)))
+        .map(|(n, _)| n)
+        .collect();
+    assert_eq!(slot.len(), 1);
+    let code = |look, erased| {
+        let mut drawn = items.clone();
+        cloak_items(look, true, erased, &mut drawn);
+        match drawn[slot[0]].paint {
+            Paint::Translucent(_, t) => Some(t),
+            _ => None,
+        }
+    };
+    assert_eq!(code(Look::Normal, None), Some(Translucency::Quarter));
+    // spec: S-0109 claim 20 (the field's row alone: the cloak's look does not combine with it)
+    assert_eq!(code(Look::Translucent25, None), Some(Translucency::Quarter));
+    assert_eq!(code(Look::Translucent50, None), Some(Translucency::Quarter));
+    // spec: S-0109 claim 21 and Terms (1 with the erasure's 2: 3; with its 3: 3)
+    assert_eq!(
+        code(Look::Normal, Some(Translucency::Half)),
+        Some(Translucency::ThreeQuarter)
+    );
+    assert_eq!(
+        code(Look::Translucent50, Some(Translucency::Half)),
+        Some(Translucency::ThreeQuarter)
+    );
+    assert_eq!(
+        code(Look::Normal, Some(Translucency::ThreeQuarter)),
+        Some(Translucency::ThreeQuarter)
+    );
+}
+
 /// spec: S-0607 claim 26 (a wave is drawn after the air layer's animations made before it, even when a particle precedes such an animation in the list)
 #[test]
 fn magnetic_wave_follows_the_older_animations_of_the_air_list() {
@@ -10963,4 +11097,111 @@ fn claim_12_a_surviving_hit_leaves_the_building_light() {
         assert_eq!(live.cell_light(at), lit, "at health {health} of {full}");
         assert_eq!(live.relights(), relights, "no relight at health {health}");
     }
+}
+
+/// spec: S-0104 claim 10 (a change of the detail level fully recomputes every cell's lighting),
+/// claim 11 (a light counts only when the detail level is at least its required level) and
+/// Constants (a building light requires detail 2): the cells follow the player's detail level at
+/// the first redraw after it changes (#530)
+#[test]
+fn the_cells_follow_the_detail_level_at_once() {
+    use glasnost_render::light::DetailLevel;
+    use glasnost_sim::rules::Kind as SimKind;
+    let assets = overlay_assets();
+    // Invented light values for the test's tower.
+    let rules = format!(
+        "{}[TOWER]\nLightIntensity=0.5\nLightVisibility=2048\n",
+        RULES.replace(
+            "[BuildingTypes]\n1=HUTX\n",
+            "[BuildingTypes]\n1=HUTX\n2=TOWER\n"
+        )
+    );
+    let (import, catalogue, _) = context_with(&rules);
+    let map = testkit::empty_map(24);
+    let palettes = PaletteState::at_program_start(None, None, PaletteQuirks::default());
+    let high = Options {
+        detail: DetailLevel::High,
+        ..Options::default()
+    };
+    let low = Options {
+        detail: DetailLevel::Low,
+        ..Options::default()
+    };
+    let with = |options| Inputs {
+        map: &map,
+        import: &import,
+        catalogue: &catalogue,
+        palettes: &palettes,
+        assets: &assets,
+        options,
+        rules: None,
+        cells: None,
+    };
+    let (mut built, painter) = build_parts(&with(&high), true);
+    let ruleset = testkit::combat_ruleset();
+    let mut world = testkit::game_with(&ruleset, 24, 3);
+    let at = testkit::mid(24, 0, 0);
+    testkit::spawn(&mut world, SimKind::Building, "TOWER", 0, at, 0);
+    let rules = world.rules_arc();
+    let mut live = Live::new(
+        &with(&high),
+        &mut built,
+        painter,
+        (world, rules, testkit::setup(3), Vec::new()),
+    );
+    let mut scene = built.scene;
+    live.redraw(&with(&high), &mut scene);
+    let lit = live.cell_light(at);
+    assert!(
+        lit.is_some_and(|l| l.source_sum > 0),
+        "the tower lights its cell at detail 2: {lit:?}"
+    );
+    live.redraw(&with(&low), &mut scene);
+    let dark = live.cell_light(at);
+    assert!(
+        dark.is_some_and(|l| l.source_sum == 0),
+        "not at detail 0: {dark:?}"
+    );
+    live.redraw(&with(&high), &mut scene);
+    assert_eq!(live.cell_light(at), lit, "and again at detail 2");
+}
+
+/// spec: S-0104 claim 9 (the ground level holds the level factor × the cell's height level; an
+/// incremental update evaluates the height term again) and S-0511 claim 6 (a collapse lowers the
+/// pier's cells by 4 levels in play): a relight lights a cell whose level changed in play by the
+/// level it has now (#530)
+#[test]
+fn a_relight_lights_a_cell_by_its_level_in_play() {
+    let (import, catalogue, assets) = context();
+    let map = testkit::map();
+    let palettes = PaletteState::at_program_start(None, None, PaletteQuirks::default());
+    let options = Options::default();
+    let inputs = Inputs {
+        map: &map,
+        import: &import,
+        catalogue: &catalogue,
+        palettes: &palettes,
+        assets: &assets,
+        options: &options,
+        rules: None,
+        cells: None,
+    };
+    // A clear level-0 cell of the synthetic map.
+    let c = testkit::cell(0, 6);
+    let relit = |raise: bool| {
+        let (mut live, mut scene) = synthetic_live();
+        live.redraw(&inputs, &mut scene);
+        if raise {
+            let cell = live.world.cells.grid.get_mut(c).unwrap();
+            assert_eq!(cell.level, 0);
+            cell.level = 4;
+        }
+        // An invented change of the current ambient, hundredths.
+        live.world.lighting.current += 37;
+        live.redraw(&inputs, &mut scene);
+        live.cell_light(c).expect("the cell is lit")
+    };
+    let (flat, raised) = (relit(false), relit(true));
+    // spec: S-0104 Constants (the normal set's absent-key level factor, 8 ‰ per height level)
+    assert_eq!(raised.unscaled_ground, flat.unscaled_ground + 4 * 8);
 }
