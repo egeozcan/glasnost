@@ -1,0 +1,3 @@
+# Network audit issues: ledger
+
+The lead's audit of the network code (`crates/net`, `crates/relay`, `crates/rtc`, `crates/netlab`, the client's network side in `crates/app/src/game`, `crates/platform-web`, `crates/headless-web` and the soak tools in `crates/tools`), filed as GitHub issues #484 to #520 on 2026-12-02. Each batch has its own section, with one row per issue: fixed (with its tests), partly done, not reproduced or won't fix. Network rules here are our own netcode (M9 plan, *Decisions*); no row changes what the simulation computes, and no sim or AI golden moves. A batch that changes the wire format says so and bumps the wire version.
