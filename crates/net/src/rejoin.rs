@@ -29,8 +29,10 @@ use crate::wire::Hash;
 pub const TRANSFER_MAGIC: [u8; 4] = *b"GRJN";
 
 /// The transfer format's version. Bump it whenever its layout changes.
+/// Version 2 (#488): a slot's life queues every drop reported after a
+/// readmission not yet run, not just one.
 // nocite: our own netcode
-pub const TRANSFER_VERSION: u8 = 1;
+pub const TRANSFER_VERSION: u8 = 2;
 
 /// The largest part, in bytes: a part's lobby message stays under the
 /// relay's message limit (64 KiB) with room for its header.

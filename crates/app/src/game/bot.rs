@@ -1320,9 +1320,9 @@ mod tests {
         };
         let surrendered = Life {
             surrendered: true,
-            ..dropped
+            ..dropped.clone()
         };
-        assert!(playing(Phase::Running, Some(live)));
+        assert!(playing(Phase::Running, Some(live.clone())));
         assert!(!playing(Phase::Running, Some(dropped)));
         assert!(!playing(Phase::Running, Some(surrendered)));
         assert!(!playing(Phase::Handshake, Some(live)));

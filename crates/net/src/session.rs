@@ -277,7 +277,7 @@ pub struct Tick {
 
 /// Which frames of a person's slot count (N5): the same on every peer,
 /// tick for tick.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Life {
     /// Its frames count from this number on: 0, or the first after a
     /// rejoin.
@@ -285,9 +285,11 @@ pub struct Life {
     /// It dropped: its frames from this number on are empty and not
     /// awaited.
     pub until: Option<u32>,
-    /// A drop the relay reported after a rejoin this peer has not run to
-    /// yet: it takes effect with the rejoin.
-    pub next_until: Option<u32>,
+    /// Drops the relay reported after readmissions this peer has not run
+    /// to yet, in order: each takes effect with the next readmission. A
+    /// queue, since the slot can be readmitted and drop again more than
+    /// once before this peer runs the first marker (#488).
+    pub next_until: Vec<u32>,
     /// Its house surrendered when the grace period ran out.
     pub surrendered: bool,
 }
@@ -445,31 +447,61 @@ pub fn lead(params: &Params) -> u32 {
 // nocite: our own netcode
 pub const HELD_PART: usize = 32;
 
+/// The most bytes of frames in one message (#492): with the rest of a
+/// frames message ([`MESSAGE_HASHES`] hashes, and acknowledgements and
+/// echoes for each slot) it stays under the relay's message limit
+/// (64 KiB). A frame holds at most [`wire::MAX_FRAME_ORDERS`] orders of a
+/// bounded size, far below this, so every frame fits in a message.
+// design: net (#492)
+pub const FRAME_BYTES: usize = 48 * 1024;
+
+/// The most checkpoint hashes in one frames message (#492); a peer short
+/// of more gets the rest in the next ones, as it acknowledges these.
+// design: net (#492)
+pub const MESSAGE_HASHES: usize = 256;
+
+/// `frames` in consecutive parts of at most `most` frames and
+/// [`FRAME_BYTES`] encoded bytes, a frame larger than that alone; one empty
+/// part when there are none (#492).
+fn frame_parts(frames: Vec<Frame>, most: usize) -> Vec<Vec<Frame>> {
+    let mut out = vec![Vec::new()];
+    let mut bytes = 0;
+    for fr in frames {
+        let n = postcard::to_allocvec(&fr).map_or(0, |b| b.len());
+        let part = out.last_mut().expect("at least one part");
+        if !part.is_empty() && (part.len() >= most || bytes + n > FRAME_BYTES) {
+            out.push(Vec::new());
+            bytes = 0;
+        }
+        bytes += n;
+        out.last_mut().expect("at least one part").push(fr);
+    }
+    out
+}
+
 /// The [`Body::Held`] messages from `from` (a slot, or [`wire::RELAY`]) of
 /// `slot`'s frames from `first` on, in parts of at most [`HELD_PART`]
-/// frames; one empty part when there are none.
+/// frames and [`FRAME_BYTES`] bytes of them (#492); one empty part when
+/// there are none.
 pub fn held_parts(from: u8, slot: u8, first: u32, frames: Vec<Frame>) -> Vec<Vec<u8>> {
-    let mut out = Vec::new();
+    let parts = frame_parts(frames, HELD_PART);
+    let count = parts.len();
     let mut at = first;
-    let mut rest = frames.into_iter().peekable();
-    loop {
-        let part: Vec<Frame> = rest.by_ref().take(HELD_PART).collect();
+    let mut out = Vec::with_capacity(count);
+    for (i, part) in parts.into_iter().enumerate() {
         let n = part.len() as u32;
-        let last = rest.peek().is_none();
         out.push(wire::encode(&Envelope {
             from,
             body: Body::Held {
                 slot,
                 first: at,
                 frames: part,
-                last,
+                last: i + 1 == count,
             },
         }));
         at = at.saturating_add(n);
-        if last {
-            return out;
-        }
     }
+    out
 }
 
 /// Whether stamp `a` is later than stamp `b` (stamps are milliseconds that
@@ -517,6 +549,11 @@ pub struct Session {
     my_hashes: BTreeMap<u32, Hash>,
     /// How many checkpoint hashes we have taken.
     hashes_made: u32,
+    /// A relayed frames message may start its hashes past checkpoints we
+    /// lack up to this one: those its sender let go while it did not count
+    /// us live, the checkpoints of the frame window when we were last
+    /// readmitted (#494).
+    skip_hashes: u32,
     /// Our desync report, once written (N4).
     report: Option<Report>,
     ctrl: Control,
@@ -577,6 +614,7 @@ impl Session {
             queued: Vec::new(),
             my_hashes: BTreeMap::new(),
             hashes_made: 0,
+            skip_hashes: 0,
             report: None,
             ctrl: Control::default(),
             events: VecDeque::new(),
@@ -637,13 +675,13 @@ impl Session {
                 let Some(until) = sc.life.until.filter(|_| !sc.life.surrendered) else {
                     return Err(Field::Slot);
                 };
-                s.my_life = sc.life;
+                s.my_life = sc.life.clone();
                 s.mine = held.collect();
                 s.next_frame = until;
             } else {
                 let r = s.remotes.get_mut(&sc.slot).ok_or(Field::Slots)?;
                 r.frames = held.collect();
-                r.life = sc.life;
+                r.life = sc.life.clone();
                 r.have = sc.have.max(ran);
                 while r.frames.contains_key(&r.have) {
                     r.have += 1;
@@ -685,12 +723,17 @@ impl Session {
                 continue;
             }
             let (life, have, frames, relayed) = if s == self.me {
-                (self.my_life, self.next_frame, &self.mine, self.sent_top)
+                (
+                    self.my_life.clone(),
+                    self.next_frame,
+                    &self.mine,
+                    self.sent_top,
+                )
             } else {
                 let Some(r) = self.remotes.get(&s) else {
                     continue;
                 };
-                (r.life, r.have, &r.frames, r.relay_top)
+                (r.life.clone(), r.have, &r.frames, r.relay_top)
             };
             slots.push(SlotCatchup {
                 slot: s,
@@ -715,9 +758,9 @@ impl Session {
     /// Which frames of person's slot `slot` count (ours too).
     pub fn life(&self, slot: u8) -> Option<Life> {
         if slot == self.me {
-            return Some(self.my_life);
+            return Some(self.my_life.clone());
         }
-        self.remotes.get(&slot).map(|r| r.life)
+        self.remotes.get(&slot).map(|r| r.life.clone())
     }
 
     /// The tick `slot`'s house surrenders on, while it is dropped and has
@@ -1118,7 +1161,7 @@ impl Session {
     /// The relay asks us to send the game to `slot`'s rejoining peer, or no
     /// longer.
     fn serve(&mut self, slot: u8, on: bool) {
-        let next = self.next_frame;
+        let sent_top = self.sent_top;
         let running = self.phase == Phase::Running;
         let Some(r) = self.remotes.get_mut(&slot) else {
             return self.bad(format!(
@@ -1133,9 +1176,13 @@ impl Session {
             return;
         }
         r.served = true;
-        // Its snapshot holds our frames made so far; the later ones are kept
-        // until it acknowledges them.
-        r.acked = next;
+        // Its snapshot holds our frames made so far, but it counts as
+        // relayed only those we sent: the rest it gets from the relay with
+        // our next frames message, which must therefore start at them, or
+        // its relay frontier never passes them and our retained frames
+        // are never let go (#493). The later ones are kept until it
+        // acknowledges them. nocite: our own netcode (#493)
+        r.acked = sent_top;
         if running {
             self.events.push_back(Event::Serve { slot });
         } else {
@@ -1238,9 +1285,20 @@ impl Session {
         let limit = self.frame_limit();
         let lead = self.lead();
         let direct = via != Via::Relay;
-        let hash_limit = self
-            .hashes_made
-            .saturating_add(limit / self.params.hash_every + 1); // nocite: our own netcode (checkpoints within the frame window)
+        // `limit` is a tick number, so this counts every checkpoint up to
+        // the frame window's end (#494).
+        let hash_limit = limit / self.params.hash_every + 1; // nocite: our own netcode (checkpoints within the frame window)
+        // A jump past checkpoints we lack is taken only from the relay
+        // (direct copies come in any order), and only past checkpoints a
+        // sender let go while we were away: any while we still are, else
+        // those up to our readmission's window. A live peer cannot skip a
+        // comparison, nor have one counted agreed (#494).
+        // nocite: our own netcode (#494)
+        let skip_to = if self.my_life.live() {
+            self.skip_hashes
+        } else {
+            hash_limit
+        };
         let me = usize::from(self.me);
         let next_frame = self.next_frame;
         let hashes_made = self.hashes_made;
@@ -1304,7 +1362,11 @@ impl Session {
         // A sender keeps its hashes only for the peers it counts live: one
         // that did not count us (we were away, N5) starts past checkpoints
         // we lack, and those are never compared.
-        if f.first_hash > r.hash_have && f.first_hash < hash_limit {
+        if !direct
+            && f.first_hash > r.hash_have
+            && f.first_hash <= skip_to
+            && f.first_hash < hash_limit
+        {
             r.hash_have = f.first_hash;
         }
         for (i, h) in f.hashes.into_iter().enumerate() {
@@ -1366,15 +1428,36 @@ impl Session {
         }
     }
 
+    /// How many frames this peer holds and has not run that carry a
+    /// readmission marker of `slot` (ours, other peers' and those that came
+    /// while their sender was away here), each a readmission still to run
+    /// (#488).
+    fn markers_ahead(&self, slot: u8) -> usize {
+        let ran = self.ran;
+        let marks = |m: &BTreeMap<u32, Frame>| {
+            m.range(ran..)
+                .filter(|(_, f)| f.resume == Some(slot))
+                .count()
+        };
+        marks(&self.mine)
+            + self
+                .remotes
+                .values()
+                .map(|r| marks(&r.frames) + marks(&r.early))
+                .sum::<usize>()
+    }
+
     /// Marks `slot` as gone: its frames from number `kept` on are empty and
     /// not awaited (the relay's report, N2; a test's), and its house
     /// surrenders on tick `kept + grace_ticks` unless it rejoins (N5).
     /// `kept` must be the same on every peer: the number of that slot's
     /// frames the relay forwarded to everyone. A drop of a slot already away
-    /// is the drop of a rejoin this peer has not run to yet, if it ends
-    /// later; else a repeat.
+    /// is the drop after a readmission this peer has not run to yet, while
+    /// it holds more readmission markers of the slot than drops queued for
+    /// them; else a repeat.
     pub fn drop_slot(&mut self, slot: u8, kept: u32) {
         let ran = self.ran;
+        let markers = self.markers_ahead(slot);
         let Some(r) = self.remotes.get_mut(&slot) else {
             return;
         };
@@ -1382,8 +1465,15 @@ impl Session {
             return;
         }
         if let Some(until) = r.life.until {
-            if kept > until {
-                r.life.next_until = Some(kept);
+            // The relay reports one drop after each readmission, after the
+            // marker's frame, so a drop is new while a marker this peer
+            // holds and has not run lacks one. Its `kept` may equal the
+            // slot's present end: a readmission from the old `kept` with no
+            // frame since (#488). A drop of a rejoin's transfer that this
+            // peer also hears from the relay is a repeat. design: net (#488)
+            let last = r.life.next_until.last().copied().unwrap_or(until);
+            if kept >= last && r.life.next_until.len() < markers {
+                r.life.next_until.push(kept);
             }
             return;
         }
@@ -1427,9 +1517,17 @@ impl Session {
         };
         let from = tick.saturating_add(gap).max(until);
         life.from = from;
-        life.until = life.next_until.take().map(|u| u.max(from));
+        // The first queued drop belongs to this readmission (#488).
+        // design: net (#488)
+        life.until = (!life.next_until.is_empty())
+            .then(|| life.next_until.remove(0))
+            .map(|u| u.max(from));
         let again = life.until;
         if slot == self.me {
+            // Peers let go of checkpoints while we were away, up to what the
+            // others compared, which is within this window (#494).
+            // nocite: our own netcode (#494)
+            self.skip_hashes = self.frame_limit() / self.params.hash_every + 1;
             self.next_frame = self.next_frame.max(from);
             for r in self.remotes.values_mut() {
                 r.acked = r.acked.max(from);
@@ -1719,7 +1817,11 @@ impl Session {
         })
     }
 
-    fn frames_message(&self, now_ms: u64) -> Vec<u8> {
+    /// Our frames message, split into consecutive messages within the
+    /// relay's limit when our window is long (#492): each carries the same
+    /// acknowledgements and the next frames; only the first carries hashes,
+    /// at most [`MESSAGE_HASHES`] of them. The wire format is unchanged.
+    fn frames_messages(&self, now_ms: u64) -> Vec<Vec<u8>> {
         // From the first frame some recipient lacks, but never from before
         // the oldest we hold: a peer back from a rejoin lacks frames we no
         // longer keep, and needs none of them (N5).
@@ -1771,21 +1873,29 @@ impl Session {
         let frames = (first..self.next_frame)
             .map_while(|t| self.mine.get(&t).cloned())
             .collect();
-        let hashes = (first_hash..self.hashes_made)
+        let mut hashes: Vec<Hash> = (first_hash..self.hashes_made)
             .map_while(|c| self.my_hashes.get(&c).copied())
+            .take(MESSAGE_HASHES)
             .collect();
-        self.envelope(Body::Frames(Frames {
-            stamp: now_ms as u32,
-            ran: self.ran,
-            echoes,
-            acks,
-            hash_acks,
-            first,
-            frames,
-            first_hash,
-            hashes,
-            report: self.report,
-        }))
+        let mut at = first;
+        let mut out = Vec::new();
+        for part in frame_parts(frames, usize::MAX) {
+            let n = part.len() as u32;
+            out.push(self.envelope(Body::Frames(Frames {
+                stamp: now_ms as u32,
+                ran: self.ran,
+                echoes: echoes.clone(),
+                acks: acks.clone(),
+                hash_acks: hash_acks.clone(),
+                first: at,
+                frames: part,
+                first_hash,
+                hashes: std::mem::take(&mut hashes),
+                report: self.report,
+            })));
+            at = at.saturating_add(n);
+        }
+        out
     }
 
     /// The answer to a drop round of `slot` (N7): its frames this peer
@@ -1853,7 +1963,7 @@ impl Session {
             let due = (self.dirty && recipients)
                 || self.last_frames_sent.is_none_or(|t| now_ms >= t + resend);
             if due {
-                out.push(self.frames_message(now_ms));
+                out.extend(self.frames_messages(now_ms));
                 self.sent_top = self.next_frame;
                 self.dirty = false;
                 self.last_frames_sent = Some(now_ms);

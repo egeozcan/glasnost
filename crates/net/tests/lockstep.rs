@@ -9,13 +9,15 @@ mod common;
 use std::collections::BTreeMap;
 
 use common::{Harness, Toy, bad_link, human_slots, random_orders};
+use glasnost_map::CellXY;
 use glasnost_net::simnet::{Link, SplitMix};
-use glasnost_net::wire::{self, Body, Envelope, Frame, Frames};
+use glasnost_net::wire::{self, Body, Envelope, Frame, Frames, Hash};
 use glasnost_net::{
-    Config, Event, Field, Params, Phase, Session, Simulation, Slot, SlotKind, StartInfo,
+    Config, Event, Field, Params, Phase, Session, Simulation, Slot, SlotKind, StartInfo, Via,
 };
 use glasnost_sim::orders::Order;
-use glasnost_sim::world::{HouseId, ObjectId};
+use glasnost_sim::rules::Behaviour;
+use glasnost_sim::world::{HouseId, ObjectId, Target};
 
 const TICK_MS: u32 = 33;
 
@@ -983,4 +985,287 @@ fn a_peer_readmitted_by_another_does_not_send_our_frames_back() {
         now += 40;
     }
     assert!(last > 12, "slot 0 held our frames past the readmission");
+}
+
+/// A relay message as the relay sends it.
+fn relay_msg(body: Body) -> Vec<u8> {
+    wire::encode(&Envelope {
+        from: wire::RELAY,
+        body,
+    })
+}
+
+/// Slot 0's frames 0 to 59 with readmission markers of slot 2 in the
+/// frames `markers`, for the drop tests (#488).
+fn marked(d: u8, markers: &[u32]) -> Vec<Frame> {
+    (0..60)
+        .map(|t| Frame {
+            delay: d,
+            orders: vec![],
+            resume: markers.contains(&t).then_some(2),
+        })
+        .collect()
+}
+
+/// Runs slot 1's session `s` to tick `to`, slot 0 sending `zero` every
+/// tick; panics when a tick waits.
+fn run_to(s: &mut Session, rec: &mut Recorder, zero: &[Frame], to: u32, now: &mut u64) {
+    while s.ran() < to {
+        s.receive(*now, &frames_msg(0, 0, zero.to_vec()));
+        assert!(
+            s.step(*now, rec).is_some(),
+            "tick {} waits for {:?}",
+            s.ran(),
+            s.waiting_for()
+        );
+        s.poll(*now);
+        *now += 40;
+    }
+}
+
+/// Slot 2 drops, is readmitted twice by slot 0's markers and drops again
+/// after each, all before this peer runs the first marker: each drop takes
+/// effect with its own readmission, and slot 2 is not awaited after the
+/// second (#488: one pending drop was kept, so the second overwrote the
+/// first and the slot came back live after the second marker). Our own
+/// netcode (#488).
+#[test]
+fn drops_queued_behind_two_readmissions_each_take_effect() {
+    let d = 3;
+    let info = start(&[SlotKind::Human; 3], fixed(d));
+    let mut s = started(&info, 1);
+    let mut rec = Recorder::default();
+    let mut now = 2;
+    // Slot 2 drops after frame 6 (the last a peer takes before its first
+    // tick). Markers at frames 8 and 13: readmitted from max(8 + 4, 7) = 12
+    // and from max(13 + 4, 12) = 17.
+    let zero = marked(d, &[8, 13]);
+    s.receive(now, &frames_msg(2, 0, vec![Frame::default(); 7]));
+    s.receive(now, &relay_msg(Body::Dropped { slot: 2, kept: 7 }));
+    run_to(&mut s, &mut rec, &zero, 7, &mut now);
+    // Both markers are in; the relay reports both drops after them.
+    s.receive(now, &frames_msg(0, 0, zero.clone()));
+    s.receive(now, &relay_msg(Body::Dropped { slot: 2, kept: 12 }));
+    s.receive(now, &relay_msg(Body::Dropped { slot: 2, kept: 17 }));
+    run_to(&mut s, &mut rec, &zero, 40, &mut now);
+    let events = s.take_events();
+    let drops: Vec<(u8, u32)> = events
+        .iter()
+        .filter_map(|e| match e {
+            Event::Dropped { slot, kept } => Some((*slot, *kept)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(drops, [(2, 7), (2, 12), (2, 17)]);
+    assert_eq!(s.life(2).and_then(|l| l.until), Some(17));
+}
+
+/// A drop reported after a readmission whose first counted frame is the
+/// slot's old `kept` (the marker's tick plus a largest delay is below it)
+/// has `kept` equal to the slot's present end: it is a new drop, not a
+/// repeat, and takes effect with the readmission (#488). A repeat of a drop
+/// with no readmission between is still ignored. Our own netcode (#488).
+#[test]
+fn a_drop_after_a_readmission_at_the_old_kept_takes_effect() {
+    let d = 3;
+    let info = start(&[SlotKind::Human; 3], fixed(d));
+    // Slot 2 drops after frame 6. Marker at frame 2: readmitted from
+    // max(2 + 4, 7) = 7, and dropped again at 7 with no new frame.
+    let zero = marked(d, &[2]);
+    let mut s = started(&info, 1);
+    let mut rec = Recorder::default();
+    let mut now = 2;
+    s.receive(now, &frames_msg(2, 0, vec![Frame::default(); 7]));
+    s.receive(now, &relay_msg(Body::Dropped { slot: 2, kept: 7 }));
+    s.receive(now, &frames_msg(0, 0, zero.clone()));
+    s.receive(now, &relay_msg(Body::Dropped { slot: 2, kept: 7 }));
+    // The same report again changes nothing.
+    s.receive(now, &relay_msg(Body::Dropped { slot: 2, kept: 7 }));
+    run_to(&mut s, &mut rec, &zero, 30, &mut now);
+    assert_eq!(s.life(2).and_then(|l| l.until), Some(7));
+
+    // A repeat with no marker between: the readmission makes slot 2 live,
+    // and its frames are awaited from 7 on.
+    let mut s = started(&info, 1);
+    let mut rec = Recorder::default();
+    let mut now = 2;
+    s.receive(now, &frames_msg(2, 0, vec![Frame::default(); 7]));
+    s.receive(now, &relay_msg(Body::Dropped { slot: 2, kept: 7 }));
+    s.receive(now, &relay_msg(Body::Dropped { slot: 2, kept: 7 }));
+    run_to(&mut s, &mut rec, &zero, 7, &mut now);
+    assert_eq!(s.life(2).and_then(|l| l.until), None);
+    s.receive(now, &frames_msg(0, 0, zero.clone()));
+    assert!(s.step(now, &mut rec).is_none());
+    assert_eq!(s.waiting_for(), vec![2]);
+}
+
+/// A peer alone in the game made a frame it has not sent yet when the relay
+/// asks it to serve a rejoin. The rejoined peer's relay frontier for it
+/// starts at the frames it sent ([`glasnost_net::SlotCatchup::relayed`]),
+/// and its next frames message starts there too, so the frontier moves on
+/// (#493: the message started at the frames it had made, past the
+/// frontier, which then never moved again). Our own netcode (#493).
+#[test]
+fn a_rejoined_peer_s_relay_frontier_follows_its_serving_peer() {
+    let d = 3;
+    let info = start(&[SlotKind::Human; 2], fixed(d));
+    let mut s = started(&info, 0);
+    let mut rec = Recorder::default();
+    s.receive(1, &relay_msg(Body::Dropped { slot: 1, kept: 0 }));
+    let mut now = 2;
+    for _ in 0..10 {
+        assert!(s.step(now, &mut rec).is_some());
+        s.poll(now);
+        now += 40;
+    }
+    // A tick between two sends: its frame has not gone out yet.
+    assert!(s.step(now, &mut rec).is_some());
+    s.receive(now, &relay_msg(Body::Serve { slot: 1, on: true }));
+    let catch = s.catch_up().expect("running");
+    let mut r =
+        Session::rejoin(Config::new(TICK_MS), info.clone(), 1, &catch, now).expect("a rejoin");
+    for b in s.poll(now) {
+        r.receive(now, &b);
+    }
+    assert_eq!(r.paths(0).map(|p| p.relay_top), Some(s.frames_made()));
+}
+
+/// A frames message from `from` with checkpoint hashes from `first_hash`
+/// and frames from `first`.
+fn hashes_msg(from: u8, first: u32, frames: u32, first_hash: u32, hashes: Vec<Hash>) -> Vec<u8> {
+    wire::encode(&Envelope {
+        from,
+        body: Body::Frames(Frames {
+            first,
+            frames: vec![Frame::default(); frames as usize],
+            first_hash,
+            hashes,
+            ..Frames::default()
+        }),
+    })
+}
+
+/// A live peer that never missed a checkpoint cannot jump its first hash
+/// past one, through the relay or on a direct link: the checkpoint is still
+/// compared when its hash comes, and the agreed count does not pass it
+/// (#494). Our own netcode (#494).
+#[test]
+fn a_live_peer_cannot_skip_a_checkpoint_comparison() {
+    let info = start(&[SlotKind::Human; 2], fixed(2));
+    for via in [Via::Relay, Via::Direct(1)] {
+        let mut s = started(&info, 0);
+        let mut rec = Recorder::default();
+        let mut now = 2;
+        while s.ran() < 5 {
+            s.receive(now, &frames_msg(1, 0, vec![Frame::default(); 10]));
+            assert!(s.step(now, &mut rec).is_some());
+            s.poll(now);
+            now += 40;
+        }
+        // Checkpoint 0 (tick 4) is ours; slot 1 claims its hashes start at 2,
+        // then sends a checkpoint 0 that differs.
+        s.receive_via(now, &hashes_msg(1, 0, 0, 2, vec![]), via);
+        s.receive(now, &hashes_msg(1, 0, 0, 0, vec![[9; 32]]));
+        let events = s.take_events();
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, Event::Desync { tick: 4, .. })),
+            "{via:?}: {events:?}"
+        );
+        assert_eq!(s.agreed(), 0, "{via:?}");
+    }
+}
+
+/// Runs `s` (slot 0) to tick `to`, slot 1 sending frames from our tick on
+/// and every checkpoint hash a peer at our tick has (the toy hash is
+/// zero).
+fn honest_to(s: &mut Session, rec: &mut Recorder, to: u32, now: &mut u64) {
+    while s.ran() < to {
+        let ran = s.ran();
+        let hashes = vec![[0; 32]; (ran / 5) as usize];
+        s.receive(*now, &hashes_msg(1, ran, 5, 0, hashes));
+        assert!(s.step(*now, rec).is_some(), "tick {ran}");
+        s.poll(*now);
+        *now += 40;
+    }
+}
+
+/// Checkpoint hashes are kept only within the frame window (two largest
+/// delays past our tick): one sent far ahead is dropped, and the honest
+/// one that comes at its time is compared (#494: the bound counted our
+/// checkpoints twice, so a hash some 40 checkpoints ahead was kept and won
+/// over the honest one). Our own netcode (#494).
+#[test]
+fn checkpoints_beyond_the_frame_window_are_not_kept() {
+    let info = start(&[SlotKind::Human; 2], fixed(2));
+    let mut s = started(&info, 0);
+    let mut rec = Recorder::default();
+    let mut now = 2;
+    honest_to(&mut s, &mut rec, 200, &mut now);
+    // 40 checkpoints in; hashes for 45 to 69 sent far ahead, and wrong.
+    let ahead: Vec<Hash> = (0..70)
+        .map(|c| if c < 45 { [0; 32] } else { [9; 32] })
+        .collect();
+    s.receive(now, &hashes_msg(1, s.ran(), 0, 0, ahead));
+    honest_to(&mut s, &mut rec, 360, &mut now);
+    let desyncs: Vec<Event> = s
+        .take_events()
+        .into_iter()
+        .filter(|e| matches!(e, Event::Desync { .. }))
+        .collect();
+    assert!(
+        desyncs.is_empty(),
+        "{} desyncs, the first {:?}",
+        desyncs.len(),
+        desyncs.first()
+    );
+    // Slot 1's last message held checkpoints 0 to 70.
+    assert_eq!(s.agreed(), 71);
+}
+
+/// An order whose encoding is about as long as an order's can be.
+fn heavy(a: u32) -> Order {
+    let far = |x: i32| Some(Target::Cell(CellXY { x, y: x }));
+    Order::Behaviour {
+        actor: ObjectId(u32::MAX - a),
+        behaviour: Behaviour::Move,
+        attack_move: true,
+        target: far(i32::MIN),
+        dest: far(i32::MAX),
+    }
+}
+
+/// A peer whose frames nobody acknowledges, each frame full of long
+/// orders, sends its window in frames messages within the relay's 64 KiB
+/// limit, together covering every frame without a gap (#492: one message
+/// of some 300 KiB, which the relay closes the sender for). Our own
+/// netcode (#492).
+#[test]
+fn a_long_window_goes_in_messages_within_the_relay_limit() {
+    let d = 2;
+    let info = start(&[SlotKind::Human; 2], fixed(d));
+    let mut s = started(&info, 0);
+    let mut rec = Recorder::default();
+    for a in 0..(wire::MAX_FRAME_ORDERS * 50) as u32 {
+        s.submit(heavy(a));
+    }
+    let mut now = 2;
+    while s.ran() < 40 {
+        let ran = s.ran();
+        // Slot 1 holds none of our frames.
+        s.receive(now, &frames_msg(1, ran, vec![Frame::default(); 5]));
+        assert!(s.step(now, &mut rec).is_some());
+        now += 40;
+    }
+    let out = s.poll(now);
+    let mut next = 0;
+    for b in &out {
+        assert!(b.len() <= 64 * 1024, "a message of {} bytes", b.len());
+        if let Ok(Body::Frames(f)) = wire::decode(b).map(|e| e.body) {
+            assert!(f.first <= next, "a gap before frame {}", f.first);
+            next = next.max(f.first + f.frames.len() as u32);
+        }
+    }
+    assert_eq!(next, s.frames_made(), "{} messages", out.len());
 }
