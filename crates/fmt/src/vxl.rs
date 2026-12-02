@@ -156,8 +156,7 @@ impl Vxl {
             let max = [t.f32_bits()?, t.f32_bits()?, t.f32_bits()?];
             let size: [u8; 3] = t.array()?;
             let normals_mode = t.u8()?;
-            let voxels = decode_columns(body, start_ofs, end_ofs, data_ofs, size)?;
-            let columns = raw_columns(body, start_ofs, end_ofs, data_ofs, size)?;
+            let (voxels, columns) = decode_columns(body, start_ofs, end_ofs, data_ofs, size)?;
             limbs.push(Limb {
                 name: name_raw[..name_len].to_vec(),
                 number,
@@ -179,42 +178,6 @@ impl Vxl {
             limbs,
         })
     }
-}
-
-/// Each column's stored data (`None`: marked empty), in column order.
-fn raw_columns(
-    body: &[u8],
-    start_ofs: usize,
-    end_ofs: usize,
-    data_ofs: usize,
-    size: [u8; 3],
-) -> Result<Vec<Option<Vec<u8>>>> {
-    let [sx, sy, _] = size.map(usize::from);
-    let columns = sx * sy;
-    let starts = slice(body, start_ofs, columns * 4)?;
-    let ends = slice(body, end_ofs, columns * 4)?;
-    let span_data = body.get(data_ofs..).ok_or(Error::Truncated {
-        needed: data_ofs as u64,
-    })?;
-    let i32_at = |t: &[u8], i: usize| {
-        let b = &t[i * 4..i * 4 + 4];
-        i32::from_le_bytes([b[0], b[1], b[2], b[3]])
-    };
-    let mut out = Vec::with_capacity(columns);
-    for col in 0..columns {
-        let (start, end) = (i32_at(starts, col), i32_at(ends, col));
-        if start == -1 {
-            out.push(None);
-            continue;
-        }
-        let start = usize::try_from(start).map_err(|_| Error::Invalid("VXL column offset"))?;
-        let end = usize::try_from(end).map_err(|_| Error::Invalid("VXL column end"))?;
-        if end < start {
-            return Err(Error::Invalid("VXL column ends before it starts"));
-        }
-        out.push(Some(slice(span_data, start, end - start + 1)?.to_vec()));
-    }
-    Ok(out)
 }
 
 /// The column data [`VxlWriter`] stores for `voxels` in a grid of `size`
@@ -246,13 +209,15 @@ pub fn column_bytes(voxels: &[Voxel], size: [u8; 3]) -> Vec<Option<Vec<u8>>> {
         .collect()
 }
 
+/// A limb's voxels, and each column's stored data (`None`: marked empty)
+/// in column order, from one walk over its column tables (#577).
 fn decode_columns(
     body: &[u8],
     start_ofs: usize,
     end_ofs: usize,
     data_ofs: usize,
     size: [u8; 3],
-) -> Result<Vec<Voxel>> {
+) -> Result<(Vec<Voxel>, Vec<Option<Vec<u8>>>)> {
     let [sx, sy, sz] = size.map(usize::from);
     let columns = sx * sy;
     if columns * sz > MAX_VOXEL_CELLS {
@@ -268,9 +233,11 @@ fn decode_columns(
         i32::from_le_bytes([b[0], b[1], b[2], b[3]])
     };
     let mut voxels = Vec::new();
+    let mut stored = Vec::with_capacity(columns);
     for col in 0..columns {
         let (start, end) = (i32_at(starts, col), i32_at(ends, col));
         if start == -1 {
+            stored.push(None);
             continue;
         }
         let start = usize::try_from(start).map_err(|_| Error::Invalid("VXL column offset"))?;
@@ -279,6 +246,7 @@ fn decode_columns(
             return Err(Error::Invalid("VXL column ends before it starts"));
         }
         let column = slice(span_data, start, end - start + 1)?;
+        stored.push(Some(column.to_vec()));
         let (x, y) = ((col % sx) as u8, (col / sx) as u8);
         let mut r = Reader::new(column);
         let mut z = 0usize;
@@ -305,7 +273,7 @@ fn decode_columns(
             }
         }
     }
-    Ok(voxels)
+    Ok((voxels, stored))
 }
 
 /// Writes synthetic VXL files.
@@ -498,7 +466,8 @@ mod tests {
         body.extend_from_slice(&0i32.to_le_bytes()); // start
         body.extend_from_slice(&9i32.to_le_bytes()); // inclusive end
         body.extend_from_slice(&[1, 2, 9, 3, 8, 2, 2, 2, 0, 0]);
-        let v = decode_columns(&body, 0, 4, 8, [1, 1, 5]).unwrap();
+        let (v, stored) = decode_columns(&body, 0, 4, 8, [1, 1, 5]).unwrap();
+        assert_eq!(stored, [Some(body[8..].to_vec())]);
         assert_eq!(
             v.iter().map(|v| (v.z, v.color)).collect::<Vec<_>>(),
             [(1, 9), (2, 8)]
