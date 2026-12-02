@@ -277,7 +277,7 @@ pub struct Tick {
 
 /// Which frames of a person's slot count (N5): the same on every peer,
 /// tick for tick.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Life {
     /// Its frames count from this number on: 0, or the first after a
     /// rejoin.
@@ -285,9 +285,11 @@ pub struct Life {
     /// It dropped: its frames from this number on are empty and not
     /// awaited.
     pub until: Option<u32>,
-    /// A drop the relay reported after a rejoin this peer has not run to
-    /// yet: it takes effect with the rejoin.
-    pub next_until: Option<u32>,
+    /// Drops the relay reported after readmissions this peer has not run
+    /// to yet, in order: each takes effect with the next readmission. A
+    /// queue, since the slot can be readmitted and drop again more than
+    /// once before this peer runs the first marker (#488).
+    pub next_until: Vec<u32>,
     /// Its house surrendered when the grace period ran out.
     pub surrendered: bool,
 }
@@ -637,13 +639,13 @@ impl Session {
                 let Some(until) = sc.life.until.filter(|_| !sc.life.surrendered) else {
                     return Err(Field::Slot);
                 };
-                s.my_life = sc.life;
+                s.my_life = sc.life.clone();
                 s.mine = held.collect();
                 s.next_frame = until;
             } else {
                 let r = s.remotes.get_mut(&sc.slot).ok_or(Field::Slots)?;
                 r.frames = held.collect();
-                r.life = sc.life;
+                r.life = sc.life.clone();
                 r.have = sc.have.max(ran);
                 while r.frames.contains_key(&r.have) {
                     r.have += 1;
@@ -685,12 +687,12 @@ impl Session {
                 continue;
             }
             let (life, have, frames, relayed) = if s == self.me {
-                (self.my_life, self.next_frame, &self.mine, self.sent_top)
+                (self.my_life.clone(), self.next_frame, &self.mine, self.sent_top)
             } else {
                 let Some(r) = self.remotes.get(&s) else {
                     continue;
                 };
-                (r.life, r.have, &r.frames, r.relay_top)
+                (r.life.clone(), r.have, &r.frames, r.relay_top)
             };
             slots.push(SlotCatchup {
                 slot: s,
@@ -715,9 +717,9 @@ impl Session {
     /// Which frames of person's slot `slot` count (ours too).
     pub fn life(&self, slot: u8) -> Option<Life> {
         if slot == self.me {
-            return Some(self.my_life);
+            return Some(self.my_life.clone());
         }
-        self.remotes.get(&slot).map(|r| r.life)
+        self.remotes.get(&slot).map(|r| r.life.clone())
     }
 
     /// The tick `slot`'s house surrenders on, while it is dropped and has
@@ -1366,15 +1368,36 @@ impl Session {
         }
     }
 
+    /// How many frames this peer holds and has not run that carry a
+    /// readmission marker of `slot` (ours, other peers' and those that came
+    /// while their sender was away here), each a readmission still to run
+    /// (#488).
+    fn markers_ahead(&self, slot: u8) -> usize {
+        let ran = self.ran;
+        let marks = |m: &BTreeMap<u32, Frame>| {
+            m.range(ran..)
+                .filter(|(_, f)| f.resume == Some(slot))
+                .count()
+        };
+        marks(&self.mine)
+            + self
+                .remotes
+                .values()
+                .map(|r| marks(&r.frames) + marks(&r.early))
+                .sum::<usize>()
+    }
+
     /// Marks `slot` as gone: its frames from number `kept` on are empty and
     /// not awaited (the relay's report, N2; a test's), and its house
     /// surrenders on tick `kept + grace_ticks` unless it rejoins (N5).
     /// `kept` must be the same on every peer: the number of that slot's
     /// frames the relay forwarded to everyone. A drop of a slot already away
-    /// is the drop of a rejoin this peer has not run to yet, if it ends
-    /// later; else a repeat.
+    /// is the drop after a readmission this peer has not run to yet, while
+    /// it holds more readmission markers of the slot than drops queued for
+    /// them; else a repeat.
     pub fn drop_slot(&mut self, slot: u8, kept: u32) {
         let ran = self.ran;
+        let markers = self.markers_ahead(slot);
         let Some(r) = self.remotes.get_mut(&slot) else {
             return;
         };
@@ -1382,8 +1405,15 @@ impl Session {
             return;
         }
         if let Some(until) = r.life.until {
-            if kept > until {
-                r.life.next_until = Some(kept);
+            // The relay reports one drop after each readmission, after the
+            // marker's frame, so a drop is new while a marker this peer
+            // holds and has not run lacks one. Its `kept` may equal the
+            // slot's present end: a readmission from the old `kept` with no
+            // frame since (#488). A drop of a rejoin's transfer that this
+            // peer also hears from the relay is a repeat. design: net (#488)
+            let last = r.life.next_until.last().copied().unwrap_or(until);
+            if kept >= last && r.life.next_until.len() < markers {
+                r.life.next_until.push(kept);
             }
             return;
         }
@@ -1427,7 +1457,11 @@ impl Session {
         };
         let from = tick.saturating_add(gap).max(until);
         life.from = from;
-        life.until = life.next_until.take().map(|u| u.max(from));
+        // The first queued drop belongs to this readmission (#488).
+        // design: net (#488)
+        life.until = (!life.next_until.is_empty())
+            .then(|| life.next_until.remove(0))
+            .map(|u| u.max(from));
         let again = life.until;
         if slot == self.me {
             self.next_frame = self.next_frame.max(from);
