@@ -658,6 +658,31 @@ fn the_limits_on_size_rate_rooms_and_connections_hold() {
     assert_eq!((s.closed_size, s.closed_rate), (1, 1));
 }
 
+/// Keepalive frames (a WebSocket ping or pong) spend from the same bucket
+/// as messages: a flood of them closes the connection (#495). Our own
+/// netcode.
+#[test]
+fn keepalive_frames_spend_from_the_rate_bucket() {
+    let mut h = hub_with(Limits {
+        rate: 10,
+        burst: 5,
+        ..Limits::default()
+    });
+    let a = h.connect(0).unwrap();
+    for _ in 0..5 {
+        h.heard(1000, a);
+    }
+    assert!(closes(&h.take_out()).is_empty(), "a burst of 5 is allowed");
+    h.heard(1100, a);
+    assert!(
+        closes(&h.take_out()).is_empty(),
+        "a tenth of a second earns one"
+    );
+    h.heard(1100, a);
+    assert_eq!(closes(&h.take_out()), [(a, "too many messages".to_owned())]);
+    assert_eq!(h.stats().closed_rate, 1);
+}
+
 #[test]
 fn players_per_room_are_the_rows_of_the_setup() {
     let mut h = hub();
