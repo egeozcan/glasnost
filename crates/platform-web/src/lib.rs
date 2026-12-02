@@ -31,9 +31,13 @@ pub mod rtc;
 pub mod socket;
 
 /// The game's way to open direct links, given whether this browser has
-/// WebRTC: the page passes `rtc::available()` and `rtc::open`.
-pub fn direct_links<T>(_available: bool, open: T) -> Option<T> {
-    Some(open)
+/// WebRTC: the page passes `rtc::available()` and `rtc::open`. Without
+/// WebRTC there are none, so the game declines its peers' offers (as
+/// `glasnost-headless-web` does under node) instead of opening attempts
+/// that close at once and retry all game.
+// design: net (#503)
+pub fn direct_links<T>(available: bool, open: T) -> Option<T> {
+    available.then_some(open)
 }
 
 #[cfg(test)]
