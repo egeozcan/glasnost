@@ -1240,6 +1240,125 @@ fn a_rejoin_that_replaces_a_live_slot_waits_for_its_drop_round() {
     assert_eq!(h.rejoining(&code), Some(1));
 }
 
+fn frames_ran(from: u8, first: u32, n: usize, ran: u32) -> Vec<u8> {
+    wire::encode(&Envelope {
+        from,
+        body: Body::Frames(Frames {
+            first,
+            frames: vec![Frame::default(); n],
+            ran,
+            ..Frames::default()
+        }),
+    })
+}
+
+fn marker(from: u8, first: u32, slot: u8) -> Vec<u8> {
+    wire::encode(&Envelope {
+        from,
+        body: Body::Frames(Frames {
+            first,
+            frames: vec![Frame {
+                resume: Some(slot),
+                ..Frame::default()
+            }],
+            ..Frames::default()
+        }),
+    })
+}
+
+/// A game of three persons with a 100-tick grace period; slot 1 dropped
+/// after 10 frames, rejoined on a new connection, caught up, and slot 0
+/// was asked to readmit it.
+fn asked_rejoin(limits: Limits) -> (Hub, String, Vec<ConnId>, ConnId) {
+    let mut h = hub_with(Limits {
+        grace_ms: 6_600,
+        ..limits
+    });
+    let (code, c, tickets) = game_tickets(&mut h, 3);
+    for (s, &conn) in c.iter().enumerate() {
+        h.receive(1, conn, &frames(s as u8, 0, 10));
+    }
+    h.closed(2, c[1]);
+    let r = h.connect(3).unwrap();
+    h.receive(3, r, &rejoin(&code, 1, tickets[1]));
+    assert_eq!(h.rejoining(&code), Some(1));
+    h.receive(4, r, &msg(&ToRelay::CaughtUp));
+    let asked = game_out(&h.take_out());
+    assert!(
+        asked.contains(&(
+            c[0],
+            Envelope {
+                from: RELAY,
+                body: Body::Resume { slot: 1 }
+            }
+        )),
+        "{asked:?}"
+    );
+    (h, code, c, r)
+}
+
+/// Once the serving peer was asked to readmit, its marker may be on the
+/// way: another peer running past the surrender's tick first does not end
+/// the rejoin, and the marker that comes is taken, not punished (#487).
+/// Our own netcode.
+#[test]
+fn an_asked_marker_is_taken_after_another_peer_ran_past_the_surrender() {
+    let (mut h, code, c, r) = asked_rejoin(Limits::default());
+    // Slot 1 surrenders on tick 110. Slot 0 made frames to 115; slot 2
+    // runs to 115 before slot 0's marker comes.
+    h.receive(5, c[0], &frames_ran(0, 10, 105, 20));
+    h.receive(6, c[2], &frames_ran(2, 10, 110, 115));
+    let outs = h.take_out();
+    assert!(closes(&outs).is_empty(), "{:?}", closes(&outs));
+    // The marker, in slot 0's frame 115: past the surrender, so the house
+    // surrenders, but slot 0 did as asked.
+    h.receive(7, c[0], &marker(0, 115, 1));
+    let outs = h.take_out();
+    assert!(
+        closes(&outs).iter().all(|(to, _)| *to != c[0]),
+        "the serving peer is not closed: {:?}",
+        closes(&outs)
+    );
+    assert_eq!(
+        closes(&outs),
+        [(
+            r,
+            "too late: the grace period ran out and your house surrendered".to_owned()
+        )]
+    );
+    assert_eq!(h.rejoining(&code), None);
+    assert_eq!(h.stats().readmitted, 0);
+}
+
+/// A part of the game after the rejoining peer said it caught up is not
+/// passed on: it cannot end an asked rejoin, whose marker is then taken
+/// (#487). Our own netcode.
+#[test]
+fn parts_after_the_catch_up_cannot_end_an_asked_rejoin() {
+    let (mut h, code, c, r) = asked_rejoin(Limits {
+        max_snapshot: 100,
+        ..Limits::default()
+    });
+    h.receive(
+        5,
+        c[0],
+        &msg(&ToRelay::Snapshot(glasnost_net::lobby::Part {
+            part: 0,
+            parts: 1,
+            bytes: vec![0; 200],
+        })),
+    );
+    let outs = h.take_out();
+    assert!(closes(&outs).is_empty(), "{:?}", closes(&outs));
+    assert!(lobby_out(&outs).is_empty(), "not passed on");
+    h.receive(6, c[0], &marker(0, 10, 1));
+    let outs = h.take_out();
+    assert!(closes(&outs).is_empty(), "{:?}", closes(&outs));
+    assert_eq!(h.rejoining(&code), None);
+    assert_eq!(h.stats().readmitted, 1);
+    assert!(game_out(&outs).iter().any(|(to, _)| *to == r));
+}
+
 /// A rejoining connection the hub closes because its serving peer left
 /// leaves the room too: the slot's next rejoin takes its seat, and chats
 /// under its row and name both ways (#486). Our own netcode.
