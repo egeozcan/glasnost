@@ -526,7 +526,7 @@ wasm-bindgen --target web --out-dir target/headless-web-page \
 **The lab's servers.** `glasnost-turn` (crate `glasnost-netlab`, test only) is a STUN and TURN server built on webrtc-rs's `turn` crate, and a NAT probe:
 
 - `glasnost-turn serve --listen IP:PORT [--listen IP:PORT] --relay-ip IP --ports LO-HI --user NAME=PASS [--stats S]` answers STUN binding requests and TURN allocations. It relays from the port range on the relay IP and prints a counts line every S seconds: requests by kind, the allocations alive, and the packets and bytes it relayed. Those counts show whether a pair went through TURN.
-- `glasnost-turn probe --server IP:PORT --server IP:PORT` asks two server addresses for its outside address from one socket. It prints `mapping endpoint-independent` when the NAT mapped both to one address and port, and `mapping dependent` (a symmetric NAT) otherwise.
+- `glasnost-turn probe --server IP:PORT --server IP:PORT` asks two server addresses for its outside address from one socket. It prints `mapping endpoint-independent` when the NAT mapped both to one address and port, and `mapping dependent` (a symmetric NAT) otherwise. It refuses fewer than two `--server` and a `--timeout` of 0, and skips datagrams that are not the asked server's answer while it waits, rather than spending a resend on each (#505). `glasnost-turn serve` stops on Ctrl-C, and on SIGTERM where there is one (Unix).
 
 `cargo xtask deps` keeps it out of the game: no client crate, the lockstep crate, the direct links' crate or the relay may depend on it (`the_lab_server_stays_out_of_the_game`). It is not a server to deploy. For a real game, use one you run (for example coturn) or trust (`docs/multiplayer.md`, section 3).
 

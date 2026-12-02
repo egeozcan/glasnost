@@ -23,7 +23,7 @@ use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use stun::agent::TransactionId;
@@ -377,13 +377,20 @@ pub fn serve(o: &Options) -> Result<(), String> {
             o.ports.1,
             o.users.len()
         );
+        // SIGTERM is Unix only; elsewhere Ctrl-C alone stops it (#505).
+        #[cfg(unix)]
         let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
             .map_err(|e| e.to_string())?;
+        #[cfg(unix)]
+        let terminated = term.recv();
+        #[cfg(not(unix))]
+        let terminated = std::future::pending::<Option<()>>();
+        tokio::pin!(terminated);
         let every = Duration::from_secs(o.stats_s.max(1));
         loop {
             tokio::select! {
                 _ = tokio::signal::ctrl_c() => break,
-                _ = term.recv() => break,
+                _ = &mut terminated => break,
                 _ = tokio::time::sleep(every) => {
                     if o.stats_s > 0 {
                         println!("{}", r.counts.line(r.allocations().await));
@@ -430,11 +437,11 @@ impl Probe {
 
 /// Asks each server in `servers`, from one socket bound to `bind`, for
 /// this socket's outside address (a STUN binding request, resent up to
-/// three times).
+/// three times, each waited on for `timeout`). Datagrams that are not the
+/// server's answer (another sender, another transaction, not STUN) are
+/// skipped while it waits (#505).
 pub fn probe(bind: SocketAddr, servers: &[SocketAddr], timeout: Duration) -> Result<Probe, String> {
     let sock = UdpSocket::bind(bind).map_err(|e| format!("cannot bind {bind}: {e}"))?;
-    sock.set_read_timeout(Some(timeout))
-        .map_err(|e| e.to_string())?;
     let local = sock.local_addr().map_err(|e| e.to_string())?;
     let mut mapped = Vec::new();
     for s in servers {
@@ -446,27 +453,49 @@ pub fn probe(bind: SocketAddr, servers: &[SocketAddr], timeout: Duration) -> Res
         for _ in 0..3 {
             sock.send_to(&req.raw, s)
                 .map_err(|e| format!("cannot send to {s}: {e}"))?;
-            let mut buf = [0u8; 1500];
-            let Ok((n, from)) = sock.recv_from(&mut buf) else {
-                continue;
-            };
-            if from != *s {
-                continue;
-            }
-            let mut m = Message::new();
-            m.raw = buf[..n].to_vec();
-            if m.decode().is_err() || m.transaction_id != req.transaction_id {
-                continue;
-            }
-            let mut x = XorMappedAddress::default();
-            if x.get_from(&m).is_ok() {
-                got = Some(SocketAddr::new(x.ip, x.port));
+            got = answer(&sock, *s, &req, Instant::now() + timeout)?;
+            if got.is_some() {
                 break;
             }
         }
         mapped.push(got.ok_or_else(|| format!("no answer from {s}"))?);
     }
     Ok(Probe { local, mapped })
+}
+
+/// Waits until `deadline` for `server`'s answer to `req`, skipping
+/// anything else that comes; `None` when the time runs out first.
+fn answer(
+    sock: &UdpSocket,
+    server: SocketAddr,
+    req: &Message,
+    deadline: Instant,
+) -> Result<Option<SocketAddr>, String> {
+    let mut buf = [0u8; 1500];
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Ok(None);
+        }
+        sock.set_read_timeout(Some(left))
+            .map_err(|e| e.to_string())?;
+        let Ok((n, from)) = sock.recv_from(&mut buf) else {
+            // A timeout, or an error such as a port unreachable: wait on.
+            continue;
+        };
+        if from != server {
+            continue;
+        }
+        let mut m = Message::new();
+        m.raw = buf[..n].to_vec();
+        if m.decode().is_err() || m.transaction_id != req.transaction_id {
+            continue;
+        }
+        let mut x = XorMappedAddress::default();
+        if x.get_from(&m).is_ok() {
+            return Ok(Some(SocketAddr::new(x.ip, x.port)));
+        }
+    }
 }
 
 /// Reads the options after `probe`.
@@ -486,8 +515,13 @@ pub fn parse_probe(args: &[String]) -> Result<(SocketAddr, Vec<SocketAddr>, Dura
             other => return Err(format!("unknown option {other}")),
         }
     }
-    if servers.is_empty() {
-        return Err("--server is needed".into());
+    // design: net (#505): one server cannot tell a mapping's kind, and a
+    // zero read timeout is an error.
+    if servers.len() < 2 {
+        return Err("--server is needed twice (two STUN addresses)".into());
+    }
+    if timeout.is_zero() {
+        return Err("--timeout must be at least 1 ms".into());
     }
     Ok((bind, servers, timeout))
 }
