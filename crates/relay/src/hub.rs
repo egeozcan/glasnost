@@ -765,6 +765,11 @@ impl Hub {
                         )
                     }));
                 }
+            } else {
+                // A connection whose rejoin already ended (its serving peer
+                // left, its game was too large, its house surrendered): it
+                // gives back its seat (#486). design: net (#486)
+                e.room.leave(conn);
             }
             let empty = g.live().next().is_none();
             if empty {
