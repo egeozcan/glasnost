@@ -422,7 +422,7 @@ A network game's peers also send each other their frames on direct WebRTC data c
 | An open link is pinged every | 0.5 s | `PING_MS` |
 | After a failed or dead attempt, the offering end waits | 15 s, doubling with each failure in a row | `RETRY_MS` |
 | The longest wait between attempts | 120 s | `RETRY_MAX_MS` |
-| The most signals one attempt sends; more ends it | 40 | `MAX_SIGNALS` |
+| The most signals one attempt sends; more are dropped, the attempt goes on (#500) | 40 | `MAX_SIGNALS` |
 | The relay's signal budget per person | 1 per 50 ms, burst 64 | `Limits::signal_every_ms`, `signal_burst` |
 | The relay waits for the drop round's answers | 10 s | `Limits::answer_ms` |
 

@@ -61,8 +61,9 @@ pub const RETRY_MS: u64 = 15_000;
 // nocite: our own netcode (two minutes: a pair that never connects costs a signal burst that often)
 pub const RETRY_MAX_MS: u64 = 120_000;
 
-/// The most signals one attempt sends; a stack that wants more gives the
-/// attempt up (the relay's signal budget is for all of a peer's pairs).
+/// The most signals one attempt sends; any more are dropped, and the
+/// attempt goes on with what was sent (the relay's signal budget is for
+/// all of a peer's pairs; #500).
 // nocite: our own netcode (an offer and a few dozen candidates)
 pub const MAX_SIGNALS: u32 = 40;
 
@@ -694,20 +695,19 @@ impl Mesh {
                 continue;
             };
             link.poll(now);
+            // Past the cap, signals are dropped, never the attempt: a host
+            // with many interfaces gathers more candidates than the cap,
+            // and the first ones may already have linked (#500).
             while let Some(signal) = link.take_signal() {
-                p.signals += 1;
-                if p.signals > MAX_SIGNALS {
-                    break;
+                if p.signals >= MAX_SIGNALS {
+                    continue;
                 }
+                p.signals += 1;
                 self.signals.push(ToRelay::Signal {
                     to: slot,
                     attempt: p.attempt,
                     signal,
                 });
-            }
-            if p.signals > MAX_SIGNALS {
-                p.end(now, "too many signals", slot, &t);
-                continue;
             }
             match link.state() {
                 PairState::Connecting => {
