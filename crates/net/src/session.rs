@@ -693,7 +693,12 @@ impl Session {
                 continue;
             }
             let (life, have, frames, relayed) = if s == self.me {
-                (self.my_life.clone(), self.next_frame, &self.mine, self.sent_top)
+                (
+                    self.my_life.clone(),
+                    self.next_frame,
+                    &self.mine,
+                    self.sent_top,
+                )
             } else {
                 let Some(r) = self.remotes.get(&s) else {
                     continue;
