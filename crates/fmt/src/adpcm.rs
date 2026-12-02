@@ -185,6 +185,32 @@ fn read_block_header(r: &mut Reader<'_>) -> Result<ImaState> {
 ///
 /// Returns interleaved samples.
 pub fn ima_block_decode(data: &[u8], channels: u16, block_len: usize) -> Result<Vec<i16>> {
+    let max_samples = ima_block_check(data, channels, block_len)?;
+    let mut out = Vec::with_capacity(max_samples);
+    ima_blocks(data, channels, block_len, &mut out)?;
+    Ok(out)
+}
+
+/// Like [`ima_block_decode`], but appends the samples to `out` instead of
+/// returning a new buffer (#580). On an error `out` is left as it was.
+pub fn ima_block_decode_into(
+    data: &[u8],
+    channels: u16,
+    block_len: usize,
+    out: &mut Vec<i16>,
+) -> Result<()> {
+    ima_block_check(data, channels, block_len)?;
+    let before = out.len();
+    let done = ima_blocks(data, channels, block_len, out);
+    if done.is_err() {
+        out.truncate(before);
+    }
+    done
+}
+
+/// [`ima_block_decode`]'s checks on the layout and size; returns the most
+/// samples `data` can give.
+fn ima_block_check(data: &[u8], channels: u16, block_len: usize) -> Result<usize> {
     if !(1..=2).contains(&channels) {
         return Err(Error::Unsupported(
             "IMA ADPCM channel count other than 1 or 2",
@@ -205,7 +231,14 @@ pub fn ima_block_decode(data: &[u8], channels: u16, block_len: usize) -> Result<
     if max_samples.saturating_mul(2) > MAX_DECOMPRESSED {
         return Err(Error::TooLarge("IMA ADPCM sample"));
     }
-    let mut out = Vec::with_capacity(max_samples);
+    Ok(max_samples)
+}
+
+/// Appends the samples of `data`'s blocks to `out`; the layout has passed
+/// [`ima_block_check`].
+fn ima_blocks(data: &[u8], channels: u16, block_len: usize, out: &mut Vec<i16>) -> Result<()> {
+    let ch = usize::from(channels);
+    let header_len = IMA_BLOCK_HEADER_LEN * ch;
     for block in data.chunks(block_len) {
         if block.len() < header_len {
             return Err(Error::Invalid("IMA ADPCM block shorter than its headers"));
@@ -215,7 +248,7 @@ pub fn ima_block_decode(data: &[u8], channels: u16, block_len: usize) -> Result<
             let mut st = read_block_header(&mut r)?;
             out.push(st.sample);
             let rest = r.bytes(r.remaining())?;
-            ima_decode(rest, rest.len() * 2, &mut st, &mut out)?;
+            ima_decode(rest, rest.len() * 2, &mut st, out)?;
         } else {
             let mut left = read_block_header(&mut r)?;
             let mut right = read_block_header(&mut r)?;
@@ -233,7 +266,7 @@ pub fn ima_block_decode(data: &[u8], channels: u16, block_len: usize) -> Result<
             }
         }
     }
-    Ok(out)
+    Ok(())
 }
 
 /// Encodes interleaved `samples` in the block layout read by
@@ -674,6 +707,32 @@ mod tests {
         let data = [0u8, 0, 0, 0, 0x11, 0, 0];
         assert!(ima_block_decode(&data, 1, 5).is_err());
         assert_eq!(ima_block_decode(&[], 2, 16), Ok(Vec::new()));
+    }
+
+    #[test]
+    fn block_decode_into_appends_or_leaves_out_alone() {
+        let mut data = Vec::new();
+        data.extend(header(100, 0));
+        data.extend([0x10, 0x00]);
+        data.extend(header(-7, 2));
+        data.push(0x04);
+        let mut out = vec![5, 6];
+        ima_block_decode_into(&data, 1, 6, &mut out).unwrap();
+        assert_eq!(out, [5, 6, 100, 100, 101, 101, 101, -7, 3, 4]);
+        // The first block decodes, the second's step index is bad: the
+        // error leaves `out` as it was.
+        data[8] = 89;
+        let mut out = vec![5, 6];
+        assert_eq!(
+            ima_block_decode_into(&data, 1, 6, &mut out),
+            Err(Error::Invalid("IMA ADPCM step index above 88"))
+        );
+        assert_eq!(out, [5, 6]);
+        assert_eq!(
+            ima_block_decode_into(&data, 3, 6, &mut out),
+            ima_block_decode(&data, 3, 6).map(|_| ())
+        );
+        assert_eq!(out, [5, 6]);
     }
 
     #[test]
