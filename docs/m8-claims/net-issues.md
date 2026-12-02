@@ -1,3 +1,12 @@
 # Network audit issues: ledger
 
 The lead's audit of the network code (`crates/net`, `crates/relay`, `crates/rtc`, `crates/netlab`, the client's network side in `crates/app/src/game`, `crates/platform-web`, `crates/headless-web` and the soak tools in `crates/tools`), filed as GitHub issues #484 to #520 on 2026-12-02. Each batch has its own section, with one row per issue: fixed (with its tests), partly done, not reproduced or won't fix. Network rules here are our own netcode (M9 plan, *Decisions*); no row changes what the simulation computes, and no sim or AI golden moves. A batch that changes the wire format says so and bumps the wire version.
+
+## Batch N4: the soak harness, the bot's rejoin, desync compare and netem (#517 to #520)
+
+| Issue | Area | Status | What changed | Tests |
+|---|---|---|---|---|
+| #520 | `crates/tools/src/netem.rs` | Fixed (d1608e2) | The writer's wait moved into `wait_for_input`; once the reader is gone it sleeps until the first held chunk is due instead of calling `recv_timeout`, which returned at once every turn. | `a_writer_without_its_reader_waits_for_a_held_chunk` (loop turns over a fake clock; 1000 turns before, at most 3 after) |
+| #517 | `crates/tools/src/soak.rs` | Fixed (599342f) | `default_trouble` spaces the troubles at least 2 s apart, and 30 s apart for a soak with no limit. A 3-minute soak keeps its schedule. | `the_default_trouble_is_spread_over_a_short_or_open_soak` (also `parse` with neither `--minutes` nor `--ticks`, and with `--ticks 300`) |
+| #519 | `crates/tools/src/desync.rs`, `client_net.rs` | Fixed (708e048, 2e39658) | `compare` counts an unreproduced hash as a difference and takes the field-diff branch only for snapshots with `ran > 0`. `net_report` names the report by `net.code()`, which knows the rejoined game's code (one line in `client_net.rs`, with its `let` moved above the lockstep borrow). | `an_unreproduced_hash_is_a_difference`, `after_snapshots_of_no_ticks_do_not_underflow`; the file name has no unit test (a rejoin report needs N2's client test rig) |
+| #518 | `crates/app/src/game/bot.rs` | Fixed (ebd725e) | `--resume` clears `last_press` so Reconnect is pressed at once; a rejoin stays in `Lost` until readmitted, so a failed attempt is one loss; readmission needs a live life (`playing`), and a house surrendered while rejoining ends the bot with a reason. | `a_resumed_client_reconnects_at_once`, `a_failed_rejoin_is_not_a_second_loss`, `a_surrendered_person_is_not_playing` |
