@@ -340,6 +340,12 @@ pub struct Bot {
     seen_transfer: (u64, Option<usize>),
 }
 
+/// Whether the bot's person is in the running game: not dropped, and not
+/// catching up after a rejoin.
+fn playing(phase: Phase, life: Option<glasnost_net::Life>) -> bool {
+    phase == Phase::Running && life.is_none_or(|l| l.live() || l.surrendered)
+}
+
 fn click(c: &mut Client, r: Rect) {
     let p = Point::new(r.x + r.w / 2, r.y + r.h / 2);
     c.pointer_moved(p);
@@ -614,7 +620,7 @@ impl Bot {
             ls.me(),
             ls.delay(),
             ls.ran(),
-            ls.phase() == Phase::Running && !ls.catching_up(),
+            playing(ls.phase(), ls.life(ls.me())),
         );
         self.stats.slot = Some(me);
         if !running {
@@ -1237,6 +1243,76 @@ mod tests {
         assert!(o.bot.resume && !o.bot.dedupe);
         assert_eq!(o.game_dir, None);
         assert_eq!(o.hash_log.as_deref(), Some("h.txt"));
+    }
+
+    fn rejoin() -> crate::settings::Rejoin {
+        crate::settings::Rejoin {
+            relay: "ws://127.0.0.1:1/".into(),
+            code: "ABCDEFGH".into(),
+            slot: 1,
+            ticket: [3; 16],
+        }
+    }
+
+    /// #518: a restarted client (`--resume`) presses **Reconnect** as soon
+    /// as it is on the multiplayer screen, not a reconnect wait after the
+    /// press that took it there.
+    #[test]
+    fn a_resumed_client_reconnects_at_once() {
+        let mut cfg = BotConfig::new("Bea", "ws://127.0.0.1:1/", Role::Join { code: "X".into() });
+        cfg.resume = true;
+        let mut bot = Bot::new(cfg);
+        let mut c = Client::new();
+        c.settings.rejoin = Some(rejoin());
+        // The menu step pressed Multiplayer a moment ago.
+        bot.last_press = Some(1_000);
+        c.shell.screen = Screen::Multiplayer;
+        bot.step(&mut c, 1_000);
+        assert_eq!(bot.stats.reconnects, 1);
+    }
+
+    /// #518: a rejoin that fails while the game loads leaves the bot lost
+    /// once: the loss is counted once and its time stays the first loss's.
+    #[test]
+    fn a_failed_rejoin_is_not_a_second_loss() {
+        let mut bot = Bot::new(BotConfig::new(
+            "Bea",
+            "ws://127.0.0.1:1/",
+            Role::Join { code: "X".into() },
+        ));
+        let mut c = Client::new();
+        c.settings.rejoin = Some(rejoin());
+        bot.phase = BotPhase::Lost;
+        bot.stats.lost = 1;
+        bot.lost_at = Some(5_000);
+        bot.rejoining = true;
+        c.shell.screen = Screen::Game;
+        bot.step(&mut c, 8_000);
+        c.shell.screen = Screen::Multiplayer;
+        bot.step(&mut c, 9_000);
+        assert_eq!(bot.stats.lost, 1);
+        assert_eq!(bot.lost_at, Some(5_000));
+        assert_eq!(bot.phase, BotPhase::Lost);
+    }
+
+    /// #518: a person whose house surrendered while it caught up is not
+    /// readmitted.
+    #[test]
+    fn a_surrendered_person_is_not_playing() {
+        use glasnost_net::Life;
+        let live = Life::default();
+        let dropped = Life {
+            until: Some(40),
+            ..Life::default()
+        };
+        let surrendered = Life {
+            surrendered: true,
+            ..dropped
+        };
+        assert!(playing(Phase::Running, Some(live)));
+        assert!(!playing(Phase::Running, Some(dropped)));
+        assert!(!playing(Phase::Running, Some(surrendered)));
+        assert!(!playing(Phase::Handshake, Some(live)));
     }
 
     /// A missing role, both roles, a missing relay or a bad number are
