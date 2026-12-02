@@ -47,16 +47,16 @@ fn switch_on(w: &mut World, id: ObjectId) {
     w.obj_mut(id).unwrap().econ.building.switched_off = false;
 }
 
-/// The rules with GENNY0, a generator of type radius 0.
+/// The rules with GENERATRIX0, a generator of type radius 0.
 fn rules_with_zero() -> glasnost_rules::schema::Ruleset {
     let mut r = ruleset();
-    let mut zero = r.sim.buildings["GENNY"].clone();
+    let mut zero = r.sim.buildings["GENERATRIX"].clone();
     zero.cloak_radius_in_cells = Some(0);
-    r.sim.buildings.insert("GENNY0".into(), zero);
+    r.sim.buildings.insert("GENERATRIX0".into(), zero);
     r.registries
         .get_mut("buildings")
         .unwrap()
-        .push("GENNY0".into());
+        .push("GENERATRIX0".into());
     r
 }
 
@@ -65,7 +65,7 @@ fn rules_with_zero() -> glasnost_rules::schema::Ruleset {
 fn claim_20_new_generator_is_idle_at_radius_zero() {
     let r = ruleset();
     let mut w = game(&r);
-    let g = place_off(&mut w, "GENNY", ALPHA, 0, 0);
+    let g = place_off(&mut w, "GENERATRIX", ALPHA, 0, 0);
     assert_eq!((radius(&w, g), phase(&w, g)), (0, FieldPhase::Idle));
     run(&mut w, 6);
     assert_eq!((radius(&w, g), phase(&w, g)), (0, FieldPhase::Idle));
@@ -82,7 +82,7 @@ fn claim_20_new_generator_is_idle_at_radius_zero() {
     assert_eq!(radius(&w, g), GEN_RADIUS);
     // A powered placement.
     let mut w = game(&r);
-    let g = spawn(&mut w, "GENNY", ALPHA, 0, 0);
+    let g = spawn(&mut w, "GENERATRIX", ALPHA, 0, 0);
     run(&mut w, 1);
     assert_eq!(radius(&w, g), 1);
 }
@@ -92,7 +92,7 @@ fn claim_20_new_generator_is_idle_at_radius_zero() {
 fn claim_20_partial_shrink_reverses_on_restored_operation() {
     let r = ruleset();
     let mut w = game(&r);
-    let g = spawn(&mut w, "GENNY", ALPHA, 0, 0);
+    let g = spawn(&mut w, "GENERATRIX", ALPHA, 0, 0);
     run(&mut w, 6);
     assert_eq!(
         (radius(&w, g), phase(&w, g)),
@@ -106,7 +106,7 @@ fn claim_20_partial_shrink_reverses_on_restored_operation() {
     assert_eq!(phase(&w, g), FieldPhase::Growing, "growing from radius 1");
     assert_eq!(radius(&w, g), 2, "no collapse to 0 first");
     // Another source sold during the pending growth does not restart it.
-    let n = spawn(&mut w, "GENNY", ALPHA, 0, 3);
+    let n = spawn(&mut w, "GENERATRIX", ALPHA, 0, 3);
     objects::remove(&mut w, n);
     assert_eq!(radius(&w, g), 2, "growing is not idle");
     run(&mut w, 2);
@@ -119,7 +119,7 @@ fn claim_20_rows_without_a_phase_change() {
     let r = ruleset();
     // Shrinking at the type radius, a change to being in operation.
     let mut w = game(&r);
-    let g = spawn(&mut w, "GENNY", ALPHA, 0, 0);
+    let g = spawn(&mut w, "GENERATRIX", ALPHA, 0, 0);
     run(&mut w, 6);
     {
         let f = w.obj_mut(g).unwrap().cloak.field.as_mut().unwrap();
@@ -131,7 +131,7 @@ fn claim_20_rows_without_a_phase_change() {
     assert_eq!(radius(&w, g), GEN_RADIUS - 1, "the shrink goes on");
     // An idle field below its full radius, operation unchanged: no growth.
     let mut w = game(&r);
-    let g = spawn(&mut w, "GENNY", ALPHA, 0, 0);
+    let g = spawn(&mut w, "GENERATRIX", ALPHA, 0, 0);
     run(&mut w, 6);
     w.obj_mut(g).unwrap().cloak.field.as_mut().unwrap().radius = 1;
     run(&mut w, 5);
@@ -148,7 +148,7 @@ fn claim_20_radius_zero_loss_of_operation_changes_no_phase() {
         (FieldPhase::Shrinking, (0, FieldPhase::Idle)),
     ] {
         let mut w = game(&r);
-        let g = spawn(&mut w, "GENNY", ALPHA, 0, 0);
+        let g = spawn(&mut w, "GENERATRIX", ALPHA, 0, 0);
         run(&mut w, 6);
         {
             // Radius 0 with the given phase, last seen in operation.
@@ -168,7 +168,7 @@ fn claim_20_radius_zero_loss_of_operation_changes_no_phase() {
 fn claim_20_no_automatic_recovery() {
     let r = ruleset();
     let mut w = game(&r);
-    let g = spawn(&mut w, "GENNY", ALPHA, 0, 0);
+    let g = spawn(&mut w, "GENERATRIX", ALPHA, 0, 0);
     run(&mut w, 6);
     cloak::field::switched_off(&mut w, g);
     assert_eq!(phase(&w, g), FieldPhase::Shrinking);
@@ -194,7 +194,7 @@ fn claim_20_manual_power_off_at_radius_zero() {
         let mut r = rules_with_zero();
         r.globals.quirks.cloak_generator_zero_radius_shutdown = on;
         let mut w = game(&r);
-        let g = place_off(&mut w, "GENNY", ALPHA, 0, 0);
+        let g = place_off(&mut w, "GENERATRIX", ALPHA, 0, 0);
         run(&mut w, 2);
         assert_eq!((radius(&w, g), phase(&w, g)), (0, FieldPhase::Idle));
         cloak::field::switched_off(&mut w, g);
@@ -210,7 +210,7 @@ fn claim_20_manual_power_off_at_radius_zero() {
             assert_eq!((radius(&w, g), phase(&w, g)), (0, FieldPhase::Idle));
         }
         // A zero type radius is never invented a positive radius.
-        let z = place_off(&mut w, "GENNY0", ALPHA, 6, 0);
+        let z = place_off(&mut w, "GENERATRIX0", ALPHA, 6, 0);
         cloak::field::switched_off(&mut w, z);
         assert_eq!(radius(&w, z), 0);
     }
@@ -222,9 +222,9 @@ fn claim_20_immediate_collapse_at_type_radius_zero() {
     let r = rules_with_zero();
     for capture in [false, true] {
         let mut w = game(&r);
-        let z = spawn(&mut w, "GENNY0", ALPHA, 0, 0);
-        let near = spawn(&mut w, "GENNY", BETA, 3, 0);
-        let edge = spawn(&mut w, "GENNY", BETA, 0, 4);
+        let z = spawn(&mut w, "GENERATRIX0", ALPHA, 0, 0);
+        let near = spawn(&mut w, "GENERATRIX", BETA, 3, 0);
+        let edge = spawn(&mut w, "GENERATRIX", BETA, 0, 4);
         run(&mut w, 6);
         assert_eq!(radius(&w, near), GEN_RADIUS);
         if capture {
@@ -241,8 +241,8 @@ fn claim_20_immediate_collapse_at_type_radius_zero() {
     }
     // Ordinary shrinking at radius 0: no test.
     let mut w = game(&r);
-    let z = spawn(&mut w, "GENNY0", ALPHA, 0, 0);
-    let near = spawn(&mut w, "GENNY", BETA, 3, 0);
+    let z = spawn(&mut w, "GENERATRIX0", ALPHA, 0, 0);
+    let near = spawn(&mut w, "GENERATRIX", BETA, 3, 0);
     run(&mut w, 6);
     switch_off(&mut w, z);
     run(&mut w, 4);
@@ -254,7 +254,7 @@ fn claim_20_immediate_collapse_at_type_radius_zero() {
 fn claim_20_capture_of_an_unpowered_generator() {
     let r = ruleset();
     let mut w = game(&r);
-    let g = spawn(&mut w, "GENNY", ALPHA, 0, 0);
+    let g = spawn(&mut w, "GENERATRIX", ALPHA, 0, 0);
     run(&mut w, 6);
     switch_off(&mut w, g);
     run(&mut w, 1);
@@ -267,7 +267,7 @@ fn claim_20_capture_of_an_unpowered_generator() {
     assert_eq!(radius(&w, g), GEN_RADIUS);
     // Powered: grows again for the new owner.
     let mut w = game(&r);
-    let g = spawn(&mut w, "GENNY", ALPHA, 0, 0);
+    let g = spawn(&mut w, "GENERATRIX", ALPHA, 0, 0);
     run(&mut w, 6);
     change_owner(&mut w, g, BETA);
     assert_eq!(phase(&w, g), FieldPhase::Growing);

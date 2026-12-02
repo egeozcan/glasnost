@@ -16,9 +16,9 @@ use glasnost_sim::targeting::{self, KeyCommand};
 use glasnost_sim::testkit;
 use glasnost_sim::world::{ObjectId, World};
 
-/// The deploy fixtures plus HUT (garrisonable, capacity 3), GARRI (an
-/// occupier), DELAYINF (DEPINF with an undeploy delay of 10) and ZEROINF
-/// (DEPINF with an undeploy delay of 0).
+/// The deploy fixtures plus HUT (garrisonable, capacity 3), GARRISONER (an
+/// occupier), DELAYTROOPER (DEPLOYTROOPER with an undeploy delay of 10) and ZEROTROOPER
+/// (DEPLOYTROOPER with an undeploy delay of 0).
 fn world() -> World {
     world_with(|_| {})
 }
@@ -33,7 +33,7 @@ fn world_with(f: impl FnOnce(&mut glasnost_rules::schema::Ruleset)) -> World {
     r.registries
         .get_mut("infantry")
         .unwrap()
-        .extend(["GARRI", "DELAYINF", "ZEROINF"].map(String::from));
+        .extend(["GARRISONER", "DELAYTROOPER", "ZEROTROOPER"].map(String::from));
     let s = &mut r.sim;
     s.buildings.insert(
         "HUT".into(),
@@ -46,7 +46,7 @@ fn world_with(f: impl FnOnce(&mut glasnost_rules::schema::Ruleset)) -> World {
         },
     );
     s.infantry.insert(
-        "GARRI".into(),
+        "GARRISONER".into(),
         UnitType {
             strength: Some(100),
             speed: Some(4),
@@ -56,11 +56,11 @@ fn world_with(f: impl FnOnce(&mut glasnost_rules::schema::Ruleset)) -> World {
             ..Default::default()
         },
     );
-    let mut delayed = s.infantry["DEPINF"].clone();
+    let mut delayed = s.infantry["DEPLOYTROOPER"].clone();
     delayed.undeploy_delay = Some(10);
-    s.infantry.insert("DELAYINF".into(), delayed.clone());
+    s.infantry.insert("DELAYTROOPER".into(), delayed.clone());
     delayed.undeploy_delay = Some(0);
-    s.infantry.insert("ZEROINF".into(), delayed);
+    s.infantry.insert("ZEROTROOPER".into(), delayed);
     let mut w = testkit::game_with(&r, SIZE, 7);
     testkit::run(&mut w, 4);
     w
@@ -101,7 +101,7 @@ fn deployed_tank(w: &mut World, dx: i32, dy: i32) -> ObjectId {
 fn garrisoned_building_first_gets_the_only_order() {
     let mut w = world();
     let hut = put(&mut w, "HUT", Kind::Building, 0, 0, 0);
-    let g = put(&mut w, "GARRI", Kind::Infantry, 0, 1, 0);
+    let g = put(&mut w, "GARRISONER", Kind::Infantry, 0, 1, 0);
     assert!(garrison::attempt(&mut w, g, hut));
     assert!(garrison::count(&w, hut) > 0);
     let t = put(&mut w, "TANK", Kind::Vehicle, 0, 4, 0);
@@ -134,9 +134,9 @@ fn mixed_vehicles_deployed_ones_skipped() {
 #[test]
 fn mixed_infantry_deployed_ones_skipped() {
     let mut w = world();
-    let d = put(&mut w, "DEPINF", Kind::Infantry, 0, 0, 0);
-    let f = put(&mut w, "DEPINF", Kind::Infantry, 0, 2, 0);
-    let u = put(&mut w, "DEPINF", Kind::Infantry, 0, 4, 0);
+    let d = put(&mut w, "DEPLOYTROOPER", Kind::Infantry, 0, 0, 0);
+    let f = put(&mut w, "DEPLOYTROOPER", Kind::Infantry, 0, 2, 0);
+    let u = put(&mut w, "DEPLOYTROOPER", Kind::Infantry, 0, 4, 0);
     set_seq(&mut w, d, Seq::Deployed);
     set_seq(&mut w, f, Seq::DeployedFire);
     assert_eq!(key(&w, &[d, f, u]), orders_for(&[u]));
@@ -165,20 +165,20 @@ fn members_in_transition_count_by_the_side_they_head_to() {
     assert_eq!(key(&w, &[c, u]), orders_for(&[u]));
     // An undeploying infantry unit beside a deployed one: mixed, only the
     // undeploying one (not deployed) gets the order.
-    let i = put(&mut w, "DEPINF", Kind::Infantry, 0, 0, 6);
-    let j = put(&mut w, "DEPINF", Kind::Infantry, 0, 2, 6);
+    let i = put(&mut w, "DEPLOYTROOPER", Kind::Infantry, 0, 0, 6);
+    let j = put(&mut w, "DEPLOYTROOPER", Kind::Infantry, 0, 2, 6);
     set_seq(&mut w, i, Seq::Deployed);
     set_seq(&mut w, j, Seq::Undeploy);
     assert_eq!(key(&w, &[i, j]), orders_for(&[j]));
     // A deploying infantry unit counts as deployed: beside an undeployed one
     // it is skipped.
-    let k = put(&mut w, "DEPINF", Kind::Infantry, 0, 4, 6);
+    let k = put(&mut w, "DEPLOYTROOPER", Kind::Infantry, 0, 4, 6);
     set_seq(&mut w, j, Seq::Deploy);
     assert_eq!(key(&w, &[j, k]), orders_for(&[k]));
     // A member that fails another condition is still sorted: a deployed
-    // DELAYINF (no readiness) makes the selection mixed, so the deployed
-    // DEPINF beside the undeployed one gets no order either.
-    let q = put(&mut w, "DELAYINF", Kind::Infantry, 0, 6, 6);
+    // DELAYTROOPER (no readiness) makes the selection mixed, so the deployed
+    // DEPLOYTROOPER beside the undeployed one gets no order either.
+    let q = put(&mut w, "DELAYTROOPER", Kind::Infantry, 0, 6, 6);
     set_seq(&mut w, q, Seq::Deployed);
     set_seq(&mut w, i, Seq::Deployed);
     assert!(!targeting::deploy_readiness(&w, q));
@@ -210,7 +210,7 @@ fn deploy_check_and_readiness() {
     assert!(targeting::deploy_check(&w, ok));
     assert_eq!(key(&w, &[ok, off]), orders_for(&[ok]));
     // A plain vehicle with no way to deploy has no deploy readiness.
-    let plain = put(&mut w, "IMGT", Kind::Vehicle, 0, 0, 4);
+    let plain = put(&mut w, "STANDINTANK", Kind::Vehicle, 0, 0, 4);
     assert!(!targeting::deploy_readiness(&w, plain));
     assert_eq!(key(&w, &[plain]), Vec::new());
     // A deploy-fire vehicle has it (S-0214 Terms: a deploy weapon).
@@ -218,7 +218,7 @@ fn deploy_check_and_readiness() {
     assert!(targeting::deploy_readiness(&w, gas));
     // Infantry with an undeploy delay: ready while undeployed, not while
     // deployed or undeploying.
-    let i = put(&mut w, "DELAYINF", Kind::Infantry, 0, 2, 2);
+    let i = put(&mut w, "DELAYTROOPER", Kind::Infantry, 0, 2, 2);
     assert!(targeting::deploy_readiness(&w, i));
     set_seq(&mut w, i, Seq::Deployed);
     assert!(!targeting::deploy_readiness(&w, i));
@@ -227,8 +227,8 @@ fn deploy_check_and_readiness() {
     // spec: S-0214 Terms (Q-1754: deploy itself is a deploy kind, so a unit still deploying lacks it)
     set_seq(&mut w, i, Seq::Deploy);
     assert!(!targeting::deploy_readiness(&w, i));
-    // Without an undeploy delay (DEPINF's is -1): ready when deployed.
-    let n = put(&mut w, "DEPINF", Kind::Infantry, 0, -2, 2);
+    // Without an undeploy delay (DEPLOYTROOPER's is -1): ready when deployed.
+    let n = put(&mut w, "DEPLOYTROOPER", Kind::Infantry, 0, -2, 2);
     set_seq(&mut w, n, Seq::Deployed);
     assert!(targeting::deploy_readiness(&w, n));
     // An infantry type that does not deploy has none.
@@ -429,8 +429,8 @@ fn o6b_infantry_negative_delay_rows() {
     // (a) one deployed, one deploying: both get the order; the deployed one
     // undeploys; the other finishes deploying, then undeploys.
     let mut w = world();
-    let a = put(&mut w, "DEPINF", Kind::Infantry, 0, 0, 0);
-    let b = put(&mut w, "DEPINF", Kind::Infantry, 0, 2, 0);
+    let a = put(&mut w, "DEPLOYTROOPER", Kind::Infantry, 0, 0, 0);
+    let b = put(&mut w, "DEPLOYTROOPER", Kind::Infantry, 0, 2, 0);
     deployed_member(&mut w, a);
     press_alone_until(&mut w, b, Dg);
     assert_eq!(press(&mut w, &[a, b]), orders_for(&[a, b]));
@@ -440,8 +440,8 @@ fn o6b_infantry_negative_delay_rows() {
     // (b) one undeploying, one undeployed: both get the order; the
     // undeployed one deploys; the other finishes undeploying, then deploys.
     let mut w = world();
-    let a = put(&mut w, "DEPINF", Kind::Infantry, 0, 0, 0);
-    let b = put(&mut w, "DEPINF", Kind::Infantry, 0, 2, 0);
+    let a = put(&mut w, "DEPLOYTROOPER", Kind::Infantry, 0, 0, 0);
+    let b = put(&mut w, "DEPLOYTROOPER", Kind::Infantry, 0, 2, 0);
     deployed_member(&mut w, a);
     press_alone_until(&mut w, a, Ug);
     assert_eq!(press(&mut w, &[a, b]), orders_for(&[a, b]));
@@ -451,8 +451,8 @@ fn o6b_infantry_negative_delay_rows() {
     // (c) one deploying, one undeploying: mixed; the deploying one gets no
     // order and stays deployed; the other finishes undeploying, then deploys.
     let mut w = world();
-    let a = put(&mut w, "DEPINF", Kind::Infantry, 0, 0, 0);
-    let b = put(&mut w, "DEPINF", Kind::Infantry, 0, 2, 0);
+    let a = put(&mut w, "DEPLOYTROOPER", Kind::Infantry, 0, 0, 0);
+    let b = put(&mut w, "DEPLOYTROOPER", Kind::Infantry, 0, 2, 0);
     deployed_member(&mut w, a);
     press_alone_until(&mut w, a, Ug);
     press_alone_until(&mut w, b, Dg);
@@ -463,8 +463,8 @@ fn o6b_infantry_negative_delay_rows() {
     assert_eq!(c[1], vec![Dg, Dd], "{c:?}");
     // (d) both deploying: each finishes deploying, then undeploys.
     let mut w = world();
-    let a = put(&mut w, "DEPINF", Kind::Infantry, 0, 0, 0);
-    let b = put(&mut w, "DEPINF", Kind::Infantry, 0, 2, 0);
+    let a = put(&mut w, "DEPLOYTROOPER", Kind::Infantry, 0, 0, 0);
+    let b = put(&mut w, "DEPLOYTROOPER", Kind::Infantry, 0, 2, 0);
     press(&mut w, &[a, b]);
     assert!(until(&mut w, 200, |w| phase_of(w, a) == Dg
         && phase_of(w, b) == Dg));
@@ -475,8 +475,8 @@ fn o6b_infantry_negative_delay_rows() {
     }
     // (e) both undeploying: each finishes undeploying, then deploys.
     let mut w = world();
-    let a = put(&mut w, "DEPINF", Kind::Infantry, 0, 0, 0);
-    let b = put(&mut w, "DEPINF", Kind::Infantry, 0, 2, 0);
+    let a = put(&mut w, "DEPLOYTROOPER", Kind::Infantry, 0, 0, 0);
+    let b = put(&mut w, "DEPLOYTROOPER", Kind::Infantry, 0, 2, 0);
     press(&mut w, &[a, b]);
     assert!(until(&mut w, 200, |w| phase_of(w, a) == Dd
         && phase_of(w, b) == Dd));
@@ -494,9 +494,9 @@ fn o6b_infantry_negative_delay_rows() {
 #[test]
 fn o6b_infantry_delay_rows() {
     let mut w = world();
-    let a = put(&mut w, "DELAYINF", Kind::Infantry, 0, 0, 0);
-    let b = put(&mut w, "DELAYINF", Kind::Infantry, 0, 2, 0);
-    let c = put(&mut w, "DELAYINF", Kind::Infantry, 0, 4, 0);
+    let a = put(&mut w, "DELAYTROOPER", Kind::Infantry, 0, 0, 0);
+    let b = put(&mut w, "DELAYTROOPER", Kind::Infantry, 0, 2, 0);
+    let c = put(&mut w, "DELAYTROOPER", Kind::Infantry, 0, 4, 0);
     press(&mut w, &[a]);
     assert!(until(&mut w, 200, |w| phase_of(w, a) == Dg));
     // Deploying: no readiness, no order, alone or with a deployed or
@@ -516,7 +516,7 @@ fn o6b_infantry_delay_rows() {
     assert!(!targeting::deploy_readiness(&w, a));
     assert_eq!(key(&w, &[a, c]), orders_for(&[c]));
     // (c) one deploying, one undeploying: neither.
-    let d = put(&mut w, "DELAYINF", Kind::Infantry, 0, 6, 0);
+    let d = put(&mut w, "DELAYTROOPER", Kind::Infantry, 0, 6, 0);
     press(&mut w, &[d]);
     assert!(until(&mut w, 200, |w| phase_of(w, d) == Dg));
     if phase_of(&w, a) == Ug {
@@ -529,7 +529,7 @@ fn o6b_infantry_delay_rows() {
 #[test]
 fn t24_rearm_countdown_refuses_until_it_ends() {
     let mut w = world();
-    let a = put(&mut w, "DELAYINF", Kind::Infantry, 0, 0, 0);
+    let a = put(&mut w, "DELAYTROOPER", Kind::Infantry, 0, 0, 0);
     assert!(targeting::deploy_readiness(&w, a));
     // A shot sets the countdown (S-0301 claim 1): here set directly to end
     // 50 ticks from now.
@@ -573,7 +573,7 @@ fn t24_rearm_countdown_refuses_until_it_ends() {
 #[test]
 fn t24_negative_delay_ignores_sequence_and_countdown() {
     let mut w = world();
-    let a = put(&mut w, "DEPINF", Kind::Infantry, 0, 0, 0);
+    let a = put(&mut w, "DEPLOYTROOPER", Kind::Infantry, 0, 0, 0);
     let end = w.tick + 500;
     w.obj_mut(a).unwrap().combat.rearm_until = end;
     for s in [
@@ -589,7 +589,7 @@ fn t24_negative_delay_ignores_sequence_and_countdown() {
     }
     // With an undeploy delay of 0 the same sequences refuse (the delay is
     // "0 or more").
-    let z = put(&mut w, "ZEROINF", Kind::Infantry, 0, 2, 0);
+    let z = put(&mut w, "ZEROTROOPER", Kind::Infantry, 0, 2, 0);
     for s in [
         Seq::Deploy,
         Seq::Deployed,

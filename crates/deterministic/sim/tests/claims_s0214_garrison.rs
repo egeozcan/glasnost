@@ -26,15 +26,15 @@ fn hut(capacity: Option<i32>, occupiable: bool) -> BuildingType {
     }
 }
 
-/// HUT (garrisonable, capacity 3, strength 400), HUT0 (capacity 0), HUTNEG
-/// (capacity −1), PLAIN (not garrisonable); infantry GARRI (occupier) and
+/// HUT (garrisonable, capacity 3, strength 400), HUT0 (capacity 0), HUTNEGATIVE
+/// (capacity −1), PLAIN (not garrisonable); infantry GARRISONER (occupier) and
 /// the testkit's WALKER (not an occupier); red ratio 0.5. The country
 /// Gammaland is passive.
 fn rules() -> Ruleset {
     let mut r = testkit::ruleset();
     r.registries.insert(
         "buildings".into(),
-        ["HUT", "HUT0", "HUTNEG", "PLAIN"]
+        ["HUT", "HUT0", "HUTNEGATIVE", "PLAIN"]
             .iter()
             .map(|s| s.to_string())
             .collect(),
@@ -42,7 +42,7 @@ fn rules() -> Ruleset {
     r.registries
         .get_mut("infantry")
         .unwrap()
-        .push("GARRI".to_string());
+        .push("GARRISONER".to_string());
     r.registries
         .get_mut("countries")
         .unwrap()
@@ -50,10 +50,11 @@ fn rules() -> Ruleset {
     let s = &mut r.sim;
     s.buildings.insert("HUT".into(), hut(Some(3), true));
     s.buildings.insert("HUT0".into(), hut(Some(0), true));
-    s.buildings.insert("HUTNEG".into(), hut(Some(-1), true));
+    s.buildings
+        .insert("HUTNEGATIVE".into(), hut(Some(-1), true));
     s.buildings.insert("PLAIN".into(), hut(Some(3), false));
     s.infantry.insert(
-        "GARRI".into(),
+        "GARRISONER".into(),
         UnitType {
             strength: Some(100),
             speed: Some(4),
@@ -128,7 +129,7 @@ fn i8_own_and_passive_buildings() {
     let mut w = game();
     assert!(glasnost_sim::econ::setup::passive(&w, HouseId(2)));
     assert!(!glasnost_sim::econ::setup::passive(&w, A));
-    let g = put(&mut w, Kind::Infantry, "GARRI", 0, 0, 0);
+    let g = put(&mut w, Kind::Infantry, "GARRISONER", 0, 0, 0);
     let own = put(&mut w, Kind::Building, "HUT", 0, 3, 0);
     let pas = put(&mut w, Kind::Building, "HUT", 2, -3, 0);
     assert!(garrisons(&w, g, own));
@@ -142,7 +143,7 @@ fn i8_own_and_passive_buildings() {
 #[test]
 fn i8_enemy_and_allied_buildings_refused() {
     let mut w = game();
-    let g = put(&mut w, Kind::Infantry, "GARRI", 0, 0, 0);
+    let g = put(&mut w, Kind::Infantry, "GARRISONER", 0, 0, 0);
     let other = put(&mut w, Kind::Building, "HUT", 1, 3, 0);
     assert!(!garrisons(&w, g, other), "enemy");
     w.houses[0].allies = vec![A, B];
@@ -154,7 +155,7 @@ fn i8_enemy_and_allied_buildings_refused() {
 #[test]
 fn i8_type_flags() {
     let mut w = game();
-    let g = put(&mut w, Kind::Infantry, "GARRI", 0, 0, 0);
+    let g = put(&mut w, Kind::Infantry, "GARRISONER", 0, 0, 0);
     let walker = put(&mut w, Kind::Infantry, "WALKER", 0, 0, 2);
     let plain = put(&mut w, Kind::Building, "PLAIN", 0, 3, 0);
     let h = put(&mut w, Kind::Building, "HUT", 0, -3, 0);
@@ -166,7 +167,7 @@ fn i8_type_flags() {
 #[test]
 fn i8_construction_and_selling_refused() {
     let mut w = game();
-    let g = put(&mut w, Kind::Infantry, "GARRI", 0, 0, 0);
+    let g = put(&mut w, Kind::Infantry, "GARRISONER", 0, 0, 0);
     let h = put(&mut w, Kind::Building, "HUT", 0, 3, 0);
     assert!(garrisons(&w, g, h));
     let t = w.tick;
@@ -185,9 +186,9 @@ fn i8_construction_and_selling_refused() {
 #[test]
 fn i8_capacity_equality() {
     let mut w = game();
-    let g = put(&mut w, Kind::Infantry, "GARRI", 0, 0, 0);
+    let g = put(&mut w, Kind::Infantry, "GARRISONER", 0, 0, 0);
     let zero = put(&mut w, Kind::Building, "HUT0", 0, 3, 0);
-    let neg = put(&mut w, Kind::Building, "HUTNEG", 0, -3, 0);
+    let neg = put(&mut w, Kind::Building, "HUTNEGATIVE", 0, -3, 0);
     // The occupant count is 0 (no occupation exists yet, `power::occupants`).
     assert!(!garrisons(&w, g, zero));
     assert!(garrisons(&w, g, neg));
@@ -197,7 +198,7 @@ fn i8_capacity_equality() {
 #[test]
 fn i8_badly_damaged_refused() {
     let mut w = game();
-    let g = put(&mut w, Kind::Infantry, "GARRI", 0, 0, 0);
+    let g = put(&mut w, Kind::Infantry, "GARRISONER", 0, 0, 0);
     let h = put(&mut w, Kind::Building, "HUT", 0, 3, 0);
     w.obj_mut(h).unwrap().health = 201;
     assert!(garrisons(&w, g, h), "above the red ratio");
@@ -221,7 +222,7 @@ fn outside_cell(w: &World) -> Option<glasnost_map::CellXY> {
 #[test]
 fn i8_centre_outside_usable_area_refused() {
     let mut w = game();
-    let g = put(&mut w, Kind::Infantry, "GARRI", 0, 0, 0);
+    let g = put(&mut w, Kind::Infantry, "GARRISONER", 0, 0, 0);
     let c = outside_cell(&w).expect("the test map has legal cells outside the usable area");
     let h = testkit::spawn(&mut w, Kind::Building, "HUT", 0, c, 0);
     assert!(!w.cells.usable(w.reference_point(h).cell()));
@@ -232,7 +233,7 @@ fn i8_centre_outside_usable_area_refused() {
 #[test]
 fn i8_refusal_falls_through() {
     let mut w = game();
-    let g = put(&mut w, Kind::Infantry, "GARRI", 0, 0, 0);
+    let g = put(&mut w, Kind::Infantry, "GARRISONER", 0, 0, 0);
     let enemy_hut = put(&mut w, Kind::Building, "HUT", 1, 3, 0);
     let enemy_plain = put(&mut w, Kind::Building, "PLAIN", 1, -3, 0);
     assert_eq!(act(&w, g, enemy_hut, false), act(&w, g, enemy_plain, false));

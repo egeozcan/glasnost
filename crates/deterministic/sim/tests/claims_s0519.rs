@@ -20,8 +20,8 @@ fn planted() -> (
     i32,
 ) {
     let mut w = world(|_| {});
-    let v = quiet(&mut w, Kind::Vehicle, "VICT", 1, at(0, 0));
-    let near = quiet(&mut w, Kind::Vehicle, "VICT", 1, at(1, 0));
+    let v = quiet(&mut w, Kind::Vehicle, "QUARRY", 1, at(0, 0));
+    let near = quiet(&mut w, Kind::Vehicle, "QUARRY", 1, at(1, 0));
     let p = quiet(&mut w, Kind::Infantry, "BOMBER", 0, at(-5, 0));
     assert!(shoot(&mut w, p, v));
     let t = w.obj(v).unwrap().combat.bomb.expect("planted").planted;
@@ -70,7 +70,7 @@ fn only_an_infantry_planter_plants() {
     let mut w = world(|r| {
         vehicle(r, "TANKP", |t| t.primary = Some("PlantW".into()));
     });
-    let v = quiet(&mut w, Kind::Vehicle, "VICT", 1, at(0, 0));
+    let v = quiet(&mut w, Kind::Vehicle, "QUARRY", 1, at(0, 0));
     let p = quiet(&mut w, Kind::Vehicle, "TANKP", 0, at(-5, 0));
     shoot(&mut w, p, v);
     assert!(w.obj(v).unwrap().combat.bomb.is_none());
@@ -80,7 +80,7 @@ fn only_an_infantry_planter_plants() {
 #[test]
 fn a_dead_planter_plants_nothing() {
     let mut w = world(|_| {});
-    let v = quiet(&mut w, Kind::Vehicle, "VICT", 1, at(0, 0));
+    let v = quiet(&mut w, Kind::Vehicle, "QUARRY", 1, at(0, 0));
     let p = quiet(&mut w, Kind::Infantry, "BOMBER", 0, at(-5, 0));
     glasnost_sim::combat::fire::shot(&mut w, p, 0, glasnost_sim::world::Target::Object(v));
     w.obj_mut(p).unwrap().health = 0;
@@ -97,8 +97,8 @@ fn bomb_weapons_are_illegal_against_the_wrong_targets() {
     let (mut w, _, v, _, _) = planted();
     let bp = quiet(&mut w, Kind::Infantry, "BOMBER", 0, at(-6, 0));
     let w_plant = glasnost_sim::combat::weapon::slot_weapon(&w, bp, 0).unwrap();
-    let clean = quiet(&mut w, Kind::Vehicle, "VICT", 1, at(3, 3));
-    let en = quiet(&mut w, Kind::Infantry, "ENG", 0, at(-6, 1));
+    let clean = quiet(&mut w, Kind::Vehicle, "QUARRY", 1, at(3, 3));
+    let en = quiet(&mut w, Kind::Infantry, "ENGINEER", 0, at(-6, 1));
     let w_dis = glasnost_sim::combat::weapon::slot_weapon(&w, en, 0).unwrap();
     use glasnost_sim::world::Target::Object;
     assert!(bomb::illegal_target(&w, w_plant, Object(v)));
@@ -111,7 +111,7 @@ fn bomb_weapons_are_illegal_against_the_wrong_targets() {
 #[test]
 fn a_disarm_removes_the_bomb_without_damage() {
     let (mut w, _, v, _, t) = planted();
-    let e = quiet(&mut w, Kind::Infantry, "ENG", 0, at(-12, 0));
+    let e = quiet(&mut w, Kind::Infantry, "ENGINEER", 0, at(-12, 0));
     assert!(shoot(&mut w, e, v));
     assert!(w.obj(v).unwrap().combat.bomb.is_none());
     run_to(&mut w, t + 60);
@@ -199,7 +199,7 @@ fn the_permission_flag_gates_the_order() {
     let (w, _, v, _, _) = planted();
     assert!(bomb::detonable(&w, v));
     let mut w2 = world(|r| r.sim.general.can_detonate_time_bomb = Some(false));
-    let v2 = quiet(&mut w2, Kind::Vehicle, "VICT", 1, at(0, 0));
+    let v2 = quiet(&mut w2, Kind::Vehicle, "QUARRY", 1, at(0, 0));
     let p = quiet(&mut w2, Kind::Infantry, "BOMBER", 0, at(-5, 0));
     shoot(&mut w2, p, v2);
     assert!(!bomb::detonable(&w2, v2));
@@ -208,13 +208,13 @@ fn the_permission_flag_gates_the_order() {
 // spec: S-0519 claim 10 and F2 (T11: the planter's house sees the bomb; other houses only with a detector of theirs closer than its bomb-sight range, strictly: exactly 3 cells is not inside range 3)
 #[test]
 fn visibility_follows_the_planter_and_detectors() {
-    let mut w = world(|r| vehicle(r, "DET", |t| t.combat.bomb_sight = Some(3)));
-    let v = quiet(&mut w, Kind::Vehicle, "VICT", 1, at(0, 0));
+    let mut w = world(|r| vehicle(r, "DETONATOR", |t| t.combat.bomb_sight = Some(3)));
+    let v = quiet(&mut w, Kind::Vehicle, "QUARRY", 1, at(0, 0));
     let p = quiet(&mut w, Kind::Infantry, "BOMBER", 0, at(-5, 0));
     shoot(&mut w, p, v);
     assert!(bomb::visible(&w, HouseId(0), v));
     assert!(!bomb::visible(&w, HouseId(1), v));
-    let det = quiet(&mut w, Kind::Vehicle, "DET", 1, at(0, 3));
+    let det = quiet(&mut w, Kind::Vehicle, "DETONATOR", 1, at(0, 3));
     assert!(
         !bomb::visible(&w, HouseId(1), v),
         "exactly 3 cells: not inside"
@@ -232,8 +232,8 @@ fn visibility_follows_the_planter_and_detectors() {
 #[test]
 fn a_suicide_shot_kills_its_firer() {
     let mut w = world(|_| {});
-    let k = quiet(&mut w, Kind::Infantry, "KAMI", 0, at(0, 0));
-    let near = quiet(&mut w, Kind::Vehicle, "VICT", 1, at(1, 0));
+    let k = quiet(&mut w, Kind::Infantry, "KAMIKAZEMAN", 0, at(0, 0));
+    let near = quiet(&mut w, Kind::Vehicle, "QUARRY", 1, at(1, 0));
     assert!(glasnost_sim::combat::fire::shot(
         &mut w,
         k,

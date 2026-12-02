@@ -311,7 +311,7 @@ fn on_building(r: &Ruleset, name: &str, open_gate: bool) -> Vec<(i32, bool, Opti
 /// The production ruleset with 1 × 1 buildings for claim 17's exemptions.
 fn exempt_ruleset() -> Ruleset {
     let mut r = ruleset();
-    for (n, f) in [("GHOST", 0), ("FENCE", 1), ("FWALL", 2), ("GATE", 3)] {
+    for (n, f) in [("GHOST", 0), ("FENCE", 1), ("FIREWALLED", 2), ("GATE", 3)] {
         let mut b = plain(100);
         match f {
             0 => b.invisible_in_game = Some(true),
@@ -340,7 +340,7 @@ fn claim_17_buildings_that_count() {
         1,
         "a closed gate counts"
     );
-    for name in ["GHOST", "FENCE", "FWALL"] {
+    for name in ["GHOST", "FENCE", "FIREWALLED"] {
         assert_eq!(n(&on_building(&r, name, false)), 0, "{name} does not count");
     }
     assert_eq!(

@@ -48,7 +48,7 @@ fn register(r: &mut Ruleset, reg: &str, name: &str) {
 ///   particle system;
 /// - Pulse, an area-fire, omni-fire weapon (damage 100, range 5, warhead
 ///   CHAOS) with testkit's invisible straight projectile Bullet;
-/// - MADBOT, a deploy-fire vehicle with Pulse in slot 0, psionics
+/// - MADROBOT, a deploy-fire vehicle with Pulse in slot 0, psionics
 ///   immunity and the berserk-friendly flag (S-0610 claim 8);
 /// - MAN, an infantry type without a weapon and with speed 0, so that a
 ///   berserk one stays in its cell.
@@ -148,8 +148,8 @@ pub fn rules() -> Ruleset {
     bot.primary = Some("Pulse".into());
     bot.combat.immune_to_psionics = Some(true);
     bot.combat.berserk_friendly = Some(true);
-    register(&mut r, "vehicles", "MADBOT");
-    r.sim.vehicles.insert("MADBOT".into(), bot);
+    register(&mut r, "vehicles", "MADROBOT");
+    r.sim.vehicles.insert("MADROBOT".into(), bot);
     let mut man: UnitType = r.sim.infantry["WALKER"].clone();
     man.strength = Some(1000);
     man.speed = Some(0);

@@ -63,7 +63,7 @@ fn claim_1_step_period() {
 #[test]
 fn claim_1_done_tick() {
     let mut w = game(&ruleset());
-    building(&mut w, "WARFACT", 0, 0, 0);
+    building(&mut w, "WARWORKS", 0, 0, 0);
     ready(&mut w);
     set_credits(&mut w, 0, 100_000);
     let tank = t(&w, Kind::Vehicle, "TANK");
@@ -114,7 +114,7 @@ fn claim_2_base_time() {
 fn claim_2_price_independent() {
     let mut r0 = ruleset();
     let mut w = game(&r0);
-    building(&mut w, "WARFACT", 0, 0, 0);
+    building(&mut w, "WARWORKS", 0, 0, 0);
     let tank = t(&w, Kind::Vehicle, "TANK");
     let plain = production::build_time(&w, HouseId(0), tank);
     r0.sim
@@ -124,7 +124,7 @@ fn claim_2_price_independent() {
         .econ
         .cost_units_mult = dec("0.5");
     let mut w2 = game(&r0);
-    building(&mut w2, "WARFACT", 0, 0, 0);
+    building(&mut w2, "WARWORKS", 0, 0, 0);
     assert_eq!(production::price(&w2, HouseId(0), tank), 500);
     assert_eq!(production::build_time(&w2, HouseId(0), tank), plain);
 }
@@ -212,16 +212,16 @@ fn claim_5_low_power() {
 #[test]
 fn claim_5_game_power() {
     let mut r = ruleset();
-    for (n, power) in [("DRAIN", -40), ("GEN", 20), ("GEN2", 20)] {
+    for (n, power) in [("DRAIN", -40), ("GENERATOR", 20), ("GENERATOR2", 20)] {
         r.registries.get_mut("buildings").unwrap().push(n.into());
         let mut b = plain(100);
         b.econ.power = Some(power);
         r.sim.buildings.insert(n.into(), b);
     }
     let mut w = game(&r);
-    building(&mut w, "WARFACT", 0, 0, 0);
+    building(&mut w, "WARWORKS", 0, 0, 0);
     building(&mut w, "DRAIN", 0, 6, 6);
-    building(&mut w, "GEN", 0, -6, 6);
+    building(&mut w, "GENERATOR", 0, -6, 6);
     ready(&mut w);
     set_credits(&mut w, 0, 100_000);
     assert!(glasnost_sim::econ::power::low_power(&w, HouseId(0)));
@@ -231,7 +231,7 @@ fn claim_5_game_power() {
     // p = 20 / 40 = 0.5: f = 0.5, T = 1800, R = 33 (S-0403 Formulas example).
     assert_eq!(item(&w, 0, tank).unwrap().period, 33);
     // A second generator: full power at the next working-out, R = 16.
-    building(&mut w, "GEN2", 0, -6, -6);
+    building(&mut w, "GENERATOR2", 0, -6, -6);
     step(&mut w);
     assert!(!glasnost_sim::econ::power::low_power(&w, HouseId(0)));
     assert_eq!(item(&w, 0, tank).unwrap().period, 16);
@@ -329,10 +329,10 @@ fn claim_6_counting() {
     let h = HouseId(0);
     let tank = t(&w, Kind::Vehicle, "TANK");
     let boat = t(&w, Kind::Vehicle, "BOAT");
-    building(&mut w, "WARFACT", 0, -6, 0);
+    building(&mut w, "WARWORKS", 0, -6, 0);
     assert_eq!(production::factory_count(&w, h, tank), 1);
-    let second = building(&mut w, "WARFACT", 0, -3, 0);
-    building(&mut w, "NAVYARD", 0, 3, 0);
+    let second = building(&mut w, "WARWORKS", 0, -3, 0);
+    building(&mut w, "NAVALDOCK", 0, 3, 0);
     assert_eq!(production::factory_count(&w, h, tank), 2);
     assert_eq!(production::factory_count(&w, h, boat), 1);
     switch(&mut w, second, false);
@@ -360,7 +360,7 @@ fn claim_6_quirk_off() {
     r.sim.vehicles.insert("TANK".into(), tank);
     let mut w = game(&r);
     let tank = t(&w, Kind::Vehicle, "TANK");
-    building(&mut w, "WARFACT", 0, -6, 0);
+    building(&mut w, "WARWORKS", 0, -6, 0);
     building(&mut w, "FOREIGN", 0, 0, 4);
     assert_eq!(production::factory_count(&w, HouseId(0), tank), 1);
 }
@@ -373,12 +373,12 @@ fn claim_6_quirk_off_limit_not_tech_tree() {
         r.globals.quirks.multiple_factory_counts_all = false;
         let tank = r.sim.vehicles.get_mut("TANK").unwrap();
         if prereq {
-            tank.econ.prerequisite = Some(vec!["NAVYARD".into()]);
+            tank.econ.prerequisite = Some(vec!["NAVALDOCK".into()]);
         }
         tank.econ.build_limit = limit;
         let mut w = game(&r);
         let tank = t(&w, Kind::Vehicle, "TANK");
-        building(&mut w, "WARFACT", 0, -6, 0);
+        building(&mut w, "WARWORKS", 0, -6, 0);
         assert_eq!(
             production::factory_count(&w, HouseId(0), tank),
             count,
@@ -421,7 +421,7 @@ fn claim_7_walls() {
 #[test]
 fn claim_8_resume() {
     let mut w = game(&ruleset());
-    building(&mut w, "WARFACT", 0, 0, 0);
+    building(&mut w, "WARWORKS", 0, 0, 0);
     ready(&mut w);
     set_credits(&mut w, 0, 100_000);
     let tank = t(&w, Kind::Vehicle, "TANK");
@@ -451,7 +451,7 @@ fn claim_8_resume_quirk_off() {
     let mut r = ruleset();
     r.globals.quirks.resume_restarts_step = false;
     let mut w = game(&r);
-    building(&mut w, "WARFACT", 0, 0, 0);
+    building(&mut w, "WARWORKS", 0, 0, 0);
     ready(&mut w);
     set_credits(&mut w, 0, 100_000);
     let tank = t(&w, Kind::Vehicle, "TANK");
@@ -480,7 +480,7 @@ fn claim_8_refresh() {
     let mut r = ruleset();
     r.sim.general.economy.multiple_factory = dec("0.5");
     let mut w = game(&r);
-    building(&mut w, "WARFACT", 0, -4, 0);
+    building(&mut w, "WARWORKS", 0, -4, 0);
     ready(&mut w);
     set_credits(&mut w, 0, 100_000);
     let tank = t(&w, Kind::Vehicle, "TANK");
@@ -491,7 +491,7 @@ fn claim_8_refresh() {
     // A second factory, counted from now on, but R is not worked out until
     // the power re-evaluation: a direct call to the counting gives 8 while
     // the line still holds 16.
-    building(&mut w, "WARFACT", 0, 2, 0);
+    building(&mut w, "WARWORKS", 0, 2, 0);
     assert_eq!(production::period(&w, HouseId(0), tank), 8);
     assert_eq!(item(&w, 0, tank).unwrap().period, 16);
     let due = item(&w, 0, tank).unwrap().due;
@@ -521,8 +521,8 @@ fn claim_9_no_other_factors() {
 #[test]
 fn claim_10_every_house() {
     let mut w = game(&ruleset());
-    building(&mut w, "WARFACT", 0, -4, 0);
-    building(&mut w, "WARFACT", 1, 4, 0);
+    building(&mut w, "WARWORKS", 0, -4, 0);
+    building(&mut w, "WARWORKS", 1, 4, 0);
     w.houses[1].human = false;
     let tank = t(&w, Kind::Vehicle, "TANK");
     assert_eq!(

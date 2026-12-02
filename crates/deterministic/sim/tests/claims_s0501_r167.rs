@@ -34,26 +34,26 @@ const OFF_PAD: [i32; 3] = [640, 128, 0];
 /// cell, at height 0, so that no landing can start outside that cell.
 const CELL_PAD: [i32; 3] = [128, 128, 0];
 
-/// The ruleset: the pad APAD (an aircraft factory, helipad and reload pad
+/// The ruleset: the pad AIRSTRIP (an aircraft factory, helipad and reload pad
 /// with one docking place at the foundation centre); KITE (unarmed,
 /// landable, not pad-bound); JET (armed, landable, 2 rounds, docking at
-/// APAD); BOUND (JET, pad-bound); NOLAND (unarmed, not landable, fly-by, so
+/// AIRSTRIP); BOUND (JET, pad-bound); NOLAND (unarmed, not landable, fly-by, so
 /// claim 5 holds it at full speed); DRIFT (NOLAND without fly-by); FLAG
 /// (JET with 3 rounds and the missile-spawn flag, not a rocket type); the
-/// target vehicle TGT (strength 10, one shot of Agm).
+/// target vehicle TARGETED (strength 10, one shot of Agm).
 fn rules() -> Ruleset {
     let mut r = econ_common::ruleset();
     let c = testkit::combat_ruleset();
     r.sim.weapons.extend(c.sim.weapons.clone());
     r.sim.projectiles.extend(c.sim.projectiles.clone());
     r.sim.warheads.extend(c.sim.warheads.clone());
-    push(&mut r, "buildings", "APAD");
+    push(&mut r, "buildings", "AIRSTRIP");
     let mut pad = factory("aircraft");
     pad.helipad = Some(true);
     pad.econ.unit_reload = Some(true);
     pad.econ.number_of_docks = Some(1);
     pad.econ.docking_offsets = Some(vec![[0, 0, 0]]);
-    r.sim.buildings.insert("APAD".into(), pad);
+    r.sim.buildings.insert("AIRSTRIP".into(), pad);
     r.sim.weapons.insert(
         "Agm".into(),
         WeaponType {
@@ -80,7 +80,7 @@ fn rules() -> Ruleset {
         if armed {
             u.primary = Some("Agm".into());
             u.combat.ammo = Some(2);
-            u.econ.dock = Some(vec!["APAD".into()]);
+            u.econ.dock = Some(vec!["AIRSTRIP".into()]);
         }
         u.econ.landable = Some(true);
         u
@@ -110,8 +110,8 @@ fn rules() -> Ruleset {
     }
     let mut tgt = wheel(500);
     tgt.strength = Some(10);
-    push(&mut r, "vehicles", "TGT");
-    r.sim.vehicles.insert("TGT".into(), tgt);
+    push(&mut r, "vehicles", "TARGETED");
+    r.sim.vehicles.insert("TARGETED".into(), tgt);
     r
 }
 
@@ -156,7 +156,7 @@ fn cruise(w: &World, a: ObjectId) -> i32 {
 /// AC33's set-up, as `claims_s0501_r150`'s: a `name` aircraft of house 0 on
 /// the ground at the west of the map with `beh` current, then given a move
 /// order to *C*, eleven cells east of the middle, applied by the end of the
-/// returned world's tick. With `pad`, an APAD of house 0 far north of the
+/// returned world's tick. With `pad`, an AIRSTRIP of house 0 far north of the
 /// line. Returns (world, aircraft, C, pad).
 fn ordered(
     r: &Ruleset,
@@ -165,7 +165,7 @@ fn ordered(
     pad: bool,
 ) -> (World, ObjectId, CellXY, Option<ObjectId>) {
     let mut w = game(r);
-    let k = pad.then(|| building(&mut w, "APAD", 0, 0, -12));
+    let k = pad.then(|| building(&mut w, "AIRSTRIP", 0, 0, -12));
     ready(&mut w);
     let a = testkit::spawn(
         &mut w,
@@ -230,7 +230,7 @@ fn ac33_c_it_lands_at_the_pad_and_rests_in_sticky_with_enter_queued() {
         r.globals.quirks.aircraft_descent_touchdown_untested = untested;
         r.sim
             .buildings
-            .get_mut("APAD")
+            .get_mut("AIRSTRIP")
             .unwrap()
             .econ
             .docking_offsets = Some(vec![CELL_PAD]);
@@ -422,7 +422,7 @@ fn ac33_f_over_a_docking_position_outside_the_foundation_it_never_touches_down()
     let mut r = with(rules(), "BOUND", |u| u.slowdown_distance = Some(1000));
     r.sim
         .buildings
-        .get_mut("APAD")
+        .get_mut("AIRSTRIP")
         .unwrap()
         .econ
         .docking_offsets = Some(vec![OFF_PAD]);
@@ -467,7 +467,7 @@ fn ac33_f_over_a_docking_position_outside_the_foundation_it_never_touches_down()
 fn claim_29_a_landed_aircraft_that_finds_a_pad_starts_enter_at_once() {
     for beh in [Behaviour::Sticky, Behaviour::Guard] {
         let mut w = game(&rules());
-        let k = building(&mut w, "APAD", 0, 0, -8);
+        let k = building(&mut w, "AIRSTRIP", 0, 0, -8);
         ready(&mut w);
         let a = testkit::spawn(
             &mut w,
@@ -599,12 +599,12 @@ fn claim_29_a_full_speed_type_that_is_not_landable_keeps_cruise_height() {
 // ---------------------------------------------------------------------------
 // AC35: a flagged aircraft type that is not a rocket type (r172)
 
-/// AC35's set-up: the pad APAD of house 0, `name` of house 0 standing
-/// landed 20 cells from it, and TGT of house 1 in *guard* 15 cells from
-/// both; an attack order on TGT. Returns (world, aircraft, pad, target).
+/// AC35's set-up: the pad AIRSTRIP of house 0, `name` of house 0 standing
+/// landed 20 cells from it, and TARGETED of house 1 in *guard* 15 cells from
+/// both; an attack order on TARGETED. Returns (world, aircraft, pad, target).
 fn ac35(r: &Ruleset, name: &str) -> (World, ObjectId, ObjectId, ObjectId) {
     let mut w = game(r);
-    let k = building(&mut w, "APAD", 0, 0, -14);
+    let k = building(&mut w, "AIRSTRIP", 0, 0, -14);
     ready(&mut w);
     let a = testkit::spawn(
         &mut w,
@@ -617,7 +617,7 @@ fn ac35(r: &Ruleset, name: &str) -> (World, ObjectId, ObjectId, ObjectId) {
     let v = testkit::spawn(
         &mut w,
         Kind::Vehicle,
-        "TGT",
+        "TARGETED",
         1,
         testkit::mid(SIZE, 12, 6),
         0,
@@ -638,7 +638,7 @@ fn ac35(r: &Ruleset, name: &str) -> (World, ObjectId, ObjectId, ObjectId) {
     (w, a, k, v)
 }
 
-/// Steps until TGT is gone and the aircraft's run has ended (*attack* no
+/// Steps until TARGETED is gone and the aircraft's run has ended (*attack* no
 /// longer current); returns whether that came.
 fn to_run_end(w: &mut World, a: ObjectId, v: ObjectId) -> bool {
     for _ in 0..3000 {
@@ -704,14 +704,14 @@ fn ac35_a_flagged_type_that_is_not_a_rocket_type_takes_the_ground_rows_in_flight
 }
 
 /// A `name` aircraft of house 0 in flight at cruise height on its way to
-/// AC33's *C*, marked visiting, with TGT of house 1 as its target and its
+/// AC33's *C*, marked visiting, with TARGETED of house 1 as its target and its
 /// ammunition full. Returns (world, aircraft, target).
 fn visiting_in_flight(r: &Ruleset, name: &str) -> (World, ObjectId, ObjectId) {
     let (mut w, a, _, _) = ordered(r, name, Behaviour::Guard, false);
     let v = testkit::spawn(
         &mut w,
         Kind::Vehicle,
-        "TGT",
+        "TARGETED",
         1,
         testkit::mid(SIZE, 12, -10),
         0,

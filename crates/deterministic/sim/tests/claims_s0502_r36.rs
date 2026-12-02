@@ -5,7 +5,7 @@
 //! whose nearby-cell search finds no cell keeps its flight state, movement
 //! point and commitment under both settings of
 //! `quirks.jumpjet_no_cell_self_destruct`. Synthetic rules (`jump_common`,
-//! plus BALCRASH, the balloon-hover vehicle with the crash flag); every name
+//! plus BALLOONCRASH, the balloon-hover vehicle with the crash flag); every name
 //! and number is invented.
 
 mod jump_common;
@@ -52,26 +52,26 @@ fn block_every_cell(w: &mut World) {
     }
 }
 
-/// A game with BALCRASH: BALLOON (balloon-hover, mobile fire, speed field
+/// A game with BALLOONCRASH: BALLOON (balloon-hover, mobile fire, speed field
 /// 14, jumpjet turn rate 4, height 500) with the crash flag.
 fn balloon_game() -> World {
     let mut r = ruleset();
     let mut t = r.sim.vehicles["BALLOON"].clone();
     t.crashable = Some(true);
-    r.sim.vehicles.insert("BALCRASH".into(), t);
+    r.sim.vehicles.insert("BALLOONCRASH".into(), t);
     r.registries
         .get_mut("vehicles")
         .unwrap()
-        .push("BALCRASH".into());
+        .push("BALLOONCRASH".into());
     let mut w = testkit::game_with(&r, SIZE, 7);
     testkit::run(&mut w, 4);
     w
 }
 
-/// A BALCRASH at (0, −4) ordered to (20, −4) and run until it cruises at
+/// A BALLOONCRASH at (0, −4) ordered to (20, −4) and run until it cruises at
 /// its full speed 14, 400 leptons or more above the ground.
 fn cruising(w: &mut World) -> ObjectId {
-    let u = put(w, "BALCRASH", Kind::Vehicle, 0, 0, -4);
+    let u = put(w, "BALLOONCRASH", Kind::Vehicle, 0, 0, -4);
     let t = w.tick;
     w.obj_mut(u).unwrap().beh.force(Behaviour::Move, t, true);
     glasnost_sim::econ::assign_destination(w, u, Some(Target::Cell(at(20, -4))));
@@ -216,7 +216,7 @@ fn j12_a_r36_killed_in_a_speed_band() {
 #[test]
 fn j12_e_r36_killed_ascending_before_its_maximum_speed() {
     let mut w = balloon_game();
-    let u = put(&mut w, "BALCRASH", Kind::Vehicle, 0, 0, -4);
+    let u = put(&mut w, "BALLOONCRASH", Kind::Vehicle, 0, 0, -4);
     let t = w.tick;
     w.obj_mut(u).unwrap().beh.force(Behaviour::Move, t, true);
     glasnost_sim::econ::assign_destination(&mut w, u, Some(Target::Cell(at(20, -4))));

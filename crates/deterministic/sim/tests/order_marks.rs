@@ -165,11 +165,11 @@ fn charger_given(
         assert!(n < 400, "the unit never started charging");
     }
     assert_eq!(w.obj(u).unwrap().target, Some(Target::Object(coil)));
-    let far = spawn(&mut w, Kind::Vehicle, "VICT", 1, lat(0, 15));
+    let far = spawn(&mut w, Kind::Vehicle, "QUARRY", 1, lat(0, 15));
     assert!(orders::issue(&mut w, HouseId(0), order(u, far)));
     testkit::run(&mut w, 1);
     let mark = w.obj(u).unwrap().combat.charging;
-    let near = spawn(&mut w, Kind::Vehicle, "VICT", 1, lat(-3, 0));
+    let near = spawn(&mut w, Kind::Vehicle, "QUARRY", 1, lat(-3, 0));
     testkit::run(&mut w, 60);
     (mark, w.obj(u).unwrap().target, far, near)
 }

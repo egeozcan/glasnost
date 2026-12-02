@@ -247,7 +247,7 @@ fn a_jumpjet_crash_ends_it() {
     add_anim(&mut r, "STAY", stay());
     let mut w = testkit::game_with(&r, jump_common::SIZE, 7);
     testkit::run(&mut w, 4);
-    let jv = jump_common::put(&mut w, "JV", Kind::Vehicle, 0, 0, 0);
+    let jv = jump_common::put(&mut w, "SKYCAR", Kind::Vehicle, 0, 0, 0);
     jump_common::go(&mut w, jv, jump_common::at(6, 0));
     assert!(jump_common::until(&mut w, 200, |w| {
         jump_common::height(w, jv) > 0

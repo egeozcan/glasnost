@@ -43,9 +43,9 @@ fn group_fields(e: &mut glasnost_rules::sim_econ::EconFields) {
 }
 
 /// The harvest ruleset plus SLAVE (infantry, storage 2, harvest rate 3),
-/// SMV (a slave-miner vehicle with three slaves, deploying into SMB), SMV2
-/// (the same, deploying into SMB2), SMB (3 × 3, the deployed form, packing
-/// up into SMV), SMB2 (2 × 2, packing up into SMV2), SMH (a 2 × 2 building
+/// SLAVEVAN (a slave-miner vehicle with three slaves, deploying into SLAVEBASE), SLAVEVAN2
+/// (the same, deploying into SLAVEBASE2), SLAVEBASE (3 × 3, the deployed form, packing
+/// up into SLAVEVAN), SLAVEBASE2 (2 × 2, packing up into SLAVEVAN2), SLAVEHOUSE (a 2 × 2 building
 /// with three slaves that does not pack up) and the country Civland of the
 /// civilian side.
 fn rules() -> Ruleset {
@@ -74,7 +74,7 @@ fn rules() -> Ruleset {
         },
     );
     r.sim.infantry.insert("SLAVE".into(), slave);
-    for (n, into) in [("SMV", "SMB"), ("SMV2", "SMB2")] {
+    for (n, into) in [("SLAVEVAN", "SLAVEBASE"), ("SLAVEVAN2", "SLAVEBASE2")] {
         let mut v = wheel();
         v.econ.resource_gatherer = Some(true);
         v.econ.resource_destination = Some(true);
@@ -84,9 +84,9 @@ fn rules() -> Ruleset {
         r.sim.vehicles.insert(n.into(), v);
     }
     for (n, size, into) in [
-        ("SMB", 3, Some("SMV")),
-        ("SMB2", 2, Some("SMV2")),
-        ("SMH", 2, None),
+        ("SLAVEBASE", 3, Some("SLAVEVAN")),
+        ("SLAVEBASE2", 2, Some("SLAVEVAN2")),
+        ("SLAVEHOUSE", 2, None),
     ] {
         let mut b = building(size, size);
         group_fields(&mut b.econ);
@@ -189,10 +189,10 @@ fn on_map(w: &World, m: ObjectId) -> Vec<ObjectId> {
         .collect()
 }
 
-/// A deployed master SMB at top-left (0, −1) next to a field at (5, −1),
+/// A deployed master SLAVEBASE at top-left (0, −1) next to a field at (5, −1),
 /// run until its slaves have emerged.
 fn working_building(w: &mut World) -> ObjectId {
-    let b = place_building(w, "SMB", 0, at(0, -1));
+    let b = place_building(w, "SLAVEBASE", 0, at(0, -1));
     until(w, 40, |w| on_map(w, b).len() == SLAVES as usize).expect("emerged");
     b
 }
@@ -208,10 +208,10 @@ fn claims_19_to_21_initial_group() {
     let credits = w.houses[0].credits;
     let built = stats::built_total(&w, HouseId(0));
     let a = w.rng.taken();
-    place_vehicle(&mut w, "HARV", 0, at(-8, 5), 0);
+    place_vehicle(&mut w, "HARVESTER", 0, at(-8, 5), 0);
     let plain = w.rng.taken() - a;
     let b = w.rng.taken();
-    let m = place_vehicle(&mut w, "SMV", 0, at(-8, -5), 0);
+    let m = place_vehicle(&mut w, "SLAVEVAN", 0, at(-8, -5), 0);
     assert_eq!(w.rng.taken() - b, plain + SLAVES as u64);
     let g = group(&w, m);
     assert_eq!(g.members.len(), SLAVES as usize);
@@ -238,7 +238,7 @@ fn claims_19_to_21_initial_group() {
 fn claim_20_slave_kill_and_loss() {
     let r = rules();
     let mut w = game_on(&r, &field(5, -1, 5), false);
-    let attacker = place_vehicle(&mut w, "HARV", 1, at(-8, -8), 0);
+    let attacker = place_vehicle(&mut w, "HARVESTER", 1, at(-8, -8), 0);
     let b = working_building(&mut w);
     let s = on_map(&w, b)[0];
     let (lost, kills) = (
@@ -274,7 +274,7 @@ fn claim_21_building_emergence() {
     let r = rules();
     let mut w = game_on(&r, &field(5, -1, 5), false);
     testkit::run(&mut w, 3);
-    let b = place_building(&mut w, "SMB", 0, at(1, -1));
+    let b = place_building(&mut w, "SLAVEBASE", 0, at(1, -1));
     let ids = slaves::slaves_of(&w, b);
     let created = w.tick;
     while group(&w, b).state == GroupState::AtRest {
@@ -319,7 +319,7 @@ fn claim_21_building_emergence() {
 #[test]
 fn claim_21_same_update_reload_and_replacement() {
     let mut r = rules();
-    for b in ["SMB", "SMB2", "SMH"] {
+    for b in ["SLAVEBASE", "SLAVEBASE2", "SLAVEHOUSE"] {
         r.sim.buildings.get_mut(b).unwrap().econ.slave_reload_rate = Some(0);
     }
     let mut w = game_on(&r, &field(5, -1, 5), false);
@@ -345,7 +345,7 @@ fn claim_21_same_update_reload_and_replacement() {
 fn claim_21_vehicle_master_blocks_emergence() {
     let r = rules();
     let mut w = game_on(&r, &[], false);
-    let m = place_vehicle(&mut w, "SMV", 0, at(0, 0), 0);
+    let m = place_vehicle(&mut w, "SLAVEVAN", 0, at(0, 0), 0);
     w.obj_mut(m).unwrap().econ.group.as_mut().unwrap().state = GroupState::Working;
     w.obj_mut(m).unwrap().econ.deploy.turning = true;
     let twin = {
@@ -409,7 +409,7 @@ fn claim_14_slave_cycle_income() {
 fn claims_14_23_regeneration_and_capture() {
     let r = rules();
     let mut w = game_on(&r, &field(5, -1, 5), false);
-    let b = place_building(&mut w, "SMB", 0, at(0, -1));
+    let b = place_building(&mut w, "SLAVEBASE", 0, at(0, -1));
     let ids = slaves::slaves_of(&w, b);
     glasnost_sim::objects::remove(&mut w, ids[1]);
     let lost_at = w.tick;
@@ -437,7 +437,7 @@ fn claims_14_23_regeneration_and_capture() {
 fn claim_22_directed_harvest_deploys() {
     let r = rules();
     let mut w = game_on(&r, &field(5, -1, 5), false);
-    let m = place_vehicle(&mut w, "SMV", 0, at(-8, 6), 0);
+    let m = place_vehicle(&mut w, "SLAVEVAN", 0, at(-8, 6), 0);
     unblock(&mut w);
     let credits = w.houses[0].credits;
     assert!(orders::issue(
@@ -477,7 +477,7 @@ fn claim_22_directed_harvest_deploys() {
 fn claim_22_harvest_processing() {
     let r = rules();
     let mut w = game_on(&r, &field(5, -1, 5), false);
-    let m = place_vehicle(&mut w, "SMV", 0, at(-8, 6), 0);
+    let m = place_vehicle(&mut w, "SLAVEVAN", 0, at(-8, 6), 0);
     testkit::run(&mut w, 3);
     w.obj_mut(m).unwrap().beh.queued = None;
     w.obj_mut(m).unwrap().beh.current = Some(Behaviour::Harvest);
@@ -506,8 +506,8 @@ fn claim_22_harvest_processing() {
 fn claim_24_site_search() {
     let r = rules();
     let mut w = game_on(&r, &field(5, -1, 5), false);
-    let m3 = place_vehicle(&mut w, "SMV", 0, at(-8, 6), 0);
-    let m2 = place_vehicle(&mut w, "SMV2", 0, at(-8, 8), 0);
+    let m3 = place_vehicle(&mut w, "SLAVEVAN", 0, at(-8, 6), 0);
+    let m2 = place_vehicle(&mut w, "SLAVEVAN2", 0, at(-8, 8), 0);
     let c = at(-2, -6);
     assert_eq!(
         slaves::site_search(&mut w, m3, c),
@@ -549,8 +549,8 @@ fn f7_relocation_comparison() {
 fn claim_30_destroyed_masters() {
     let r = rules();
     let mut w = game_on(&r, &field(5, -1, 5), false);
-    let attacker = place_vehicle(&mut w, "HARV", 1, at(-8, -8), 0);
-    let v = place_vehicle(&mut w, "SMV", 0, at(-8, 8), 0);
+    let attacker = place_vehicle(&mut w, "HARVESTER", 1, at(-8, -8), 0);
+    let v = place_vehicle(&mut w, "SLAVEVAN", 0, at(-8, 8), 0);
     let hidden = slaves::slaves_of(&w, v);
     let b = working_building(&mut w);
     let out = on_map(&w, b);
@@ -583,7 +583,7 @@ fn claim_30_destroyed_masters() {
     }
 }
 
-/// A working SMH with its slaves out, and the slaves.
+/// A working SLAVEHOUSE with its slaves out, and the slaves.
 fn sold(civilian: bool) -> (World, Vec<ObjectId>) {
     sold_on(&rules(), civilian)
 }
@@ -591,7 +591,7 @@ fn sold(civilian: bool) -> (World, Vec<ObjectId>) {
 /// As [`sold`], on the ruleset `r`.
 fn sold_on(r: &Ruleset, civilian: bool) -> (World, Vec<ObjectId>) {
     let mut w = game_on(r, &field(5, -1, 5), civilian);
-    let b = place_building(&mut w, "SMH", 0, at(0, -1));
+    let b = place_building(&mut w, "SLAVEHOUSE", 0, at(0, -1));
     until(&mut w, 40, |w| on_map(w, b).len() == SLAVES as usize).expect("emerged");
     let out = on_map(&w, b);
     unblock(&mut w);
@@ -650,7 +650,7 @@ fn claim_10a_sold_master_cheer_and_no_recipient() {
     // The no-recipient path at the master's sale itself: the slave's
     // destination stays and no guard is queued.
     let mut w = game_on(&r, &field(5, -1, 5), false);
-    let b = place_building(&mut w, "SMH", 0, at(0, -1));
+    let b = place_building(&mut w, "SLAVEHOUSE", 0, at(0, -1));
     until(&mut w, 40, |w| !on_map(w, b).is_empty()).expect("emerged");
     let s = on_map(&w, b)[0];
     let spot = Some(Target::Cell(at(-3, -3)));
@@ -691,7 +691,7 @@ fn destroyed_tag() -> Triggers {
     }
 }
 
-/// An SMH placed with its slaves still inside, one of them carrying the
+/// An SLAVEHOUSE placed with its slaves still inside, one of them carrying the
 /// tag of [`destroyed_tag`]; then `end` ends the master. Returns the world,
 /// the hidden slaves, the owner's added losses and the tag's added firings.
 fn hidden_group_ends(
@@ -700,7 +700,7 @@ fn hidden_group_ends(
 ) -> (World, Vec<ObjectId>, i32, u64) {
     let mut w = game_with_triggers(r, &field(5, -1, 5), true, destroyed_tag());
     unblock(&mut w);
-    let b = place_building(&mut w, "SMH", 0, at(0, -1));
+    let b = place_building(&mut w, "SLAVEHOUSE", 0, at(0, -1));
     let hidden = slaves::slaves_of(&w, b);
     assert_eq!(hidden.len(), SLAVES as usize);
     assert!(on_map(&w, b).is_empty());
@@ -739,7 +739,7 @@ fn s0312_claim_30_tagged_hidden_slave_raises() {
     let r = rules();
     for with_attacker in [true, false] {
         let (w, hidden, losses, fired) = hidden_group_ends(&r, |w, b| {
-            let attacker = with_attacker.then(|| place_vehicle(w, "HARV", 1, at(-8, -8), 0));
+            let attacker = with_attacker.then(|| place_vehicle(w, "HARVESTER", 1, at(-8, -8), 0));
             damage::apply(
                 w,
                 b,
@@ -770,7 +770,7 @@ fn s0312_claim_30_delayed_death_master() {
     let mut r = rules();
     r.sim
         .buildings
-        .get_mut("SMH")
+        .get_mut("SLAVEHOUSE")
         .unwrap()
         .eligible_for_delay_kill = Some(true);
     r.sim.warheads.insert(
@@ -786,7 +786,7 @@ fn s0312_claim_30_delayed_death_master() {
     );
     let dk = r.sim.warheads.keys().position(|k| k == "DK").unwrap() as u32;
     let mut w = game_on(&r, &field(5, -1, 5), true);
-    let b = place_building(&mut w, "SMH", 0, at(0, -1));
+    let b = place_building(&mut w, "SLAVEHOUSE", 0, at(0, -1));
     until(&mut w, 40, |w| on_map(w, b).len() == SLAVES as usize).expect("emerged");
     let ids = slaves::slaves_of(&w, b);
     let out = on_map(&w, b);
@@ -846,7 +846,12 @@ fn build_down_span(w: &mut World, b: ObjectId) -> i32 {
 #[test]
 fn s0408_claim_17_automatic_guard_spot_suppresses_early_report() {
     let mut r = rules();
-    r.sim.buildings.get_mut("SMB").unwrap().econ.buildup_frames = Some(60);
+    r.sim
+        .buildings
+        .get_mut("SLAVEBASE")
+        .unwrap()
+        .econ
+        .buildup_frames = Some(60);
     // Control: a manual sale without a guard spot reports at stage 23.
     let mut w = game_on(&r, &field(5, -1, 5), false);
     let b = working_building(&mut w);
@@ -919,11 +924,11 @@ fn claim_28_manual_pack_up_rests_without_recall() {
     }
 }
 
-/// A deployed SMB at top-left `at(0, −1)` with no resource anywhere, run
+/// A deployed SLAVEBASE at top-left `at(0, −1)` with no resource anywhere, run
 /// until its group's second update; and its top-left cell A.
 fn no_field_building(r: &Ruleset) -> (World, ObjectId, CellXY) {
     let mut w = game_on(r, &[], false);
-    let b = place_building(&mut w, "SMB", 0, at(0, -1));
+    let b = place_building(&mut w, "SLAVEBASE", 0, at(0, -1));
     let a = w.obj(b).unwrap().pos.cell();
     until(&mut w, 30, |w| {
         w.obj(b).is_none() || group(w, b).state == GroupState::CheckingField
@@ -976,7 +981,7 @@ fn claim_26_deployed_scan_centre() {
     r.sim.general.economy.slave_miner_short_scan = dec("3");
     r.sim.general.economy.slave_miner_long_scan = dec("0");
     let mut w = game_on(&r, &[(at(-1, 2), ORE, 5)], false);
-    let b = place_building(&mut w, "SMB", 0, at(0, -1));
+    let b = place_building(&mut w, "SLAVEBASE", 0, at(0, -1));
     until(&mut w, 30, |w| !on_map(w, b).is_empty()).expect("emerged");
     assert_eq!(group(&w, b).state, GroupState::CheckingField);
 }
@@ -987,7 +992,7 @@ fn claim_27_at_rest_while_selling() {
     let r = rules();
     let mut w = game_on(&r, &field(5, -1, 5), false);
     unblock(&mut w);
-    let b = place_building(&mut w, "SMH", 0, at(0, -1));
+    let b = place_building(&mut w, "SLAVEHOUSE", 0, at(0, -1));
     let due = group(&w, b).next_update;
     assert!(orders::issue(&mut w, HouseId(0), Order::Sell { actor: b }));
     while w.tick <= due {
@@ -1097,7 +1102,7 @@ fn claim_26_slave_processing_capacity() {
 fn s0312_claim_31_removed_master() {
     let r = rules();
     let mut w = game_on(&r, &field(5, -1, 5), true);
-    let v = place_vehicle(&mut w, "SMV", 0, at(-8, 8), 0);
+    let v = place_vehicle(&mut w, "SLAVEVAN", 0, at(-8, 8), 0);
     let hidden = slaves::slaves_of(&w, v);
     let b = working_building(&mut w);
     let out = on_map(&w, b);
@@ -1232,7 +1237,7 @@ fn s0508_removed_civilian_house_is_not_the_civilian_house() {
     }
 }
 
-/// A working SMB whose return cell holds another house's vehicle, sold:
+/// A working SLAVEBASE whose return cell holds another house's vehicle, sold:
 /// the pack-up fails (S-0415 claims 11 and 12). The old slaves on the map
 /// and the world.
 fn failed_pack_up(r: &Ruleset) -> (World, Vec<ObjectId>, Vec<ObjectId>) {
@@ -1241,7 +1246,7 @@ fn failed_pack_up(r: &Ruleset) -> (World, Vec<ObjectId>, Vec<ObjectId>) {
     let ids = slaves::slaves_of(&w, b);
     let out = on_map(&w, b);
     unblock(&mut w);
-    place_vehicle(&mut w, "HARV", 1, at(1, 0), 0);
+    place_vehicle(&mut w, "HARVESTER", 1, at(1, 0), 0);
     assert!(orders::issue(&mut w, HouseId(0), Order::Sell { actor: b }));
     until(&mut w, 200, |w| w.obj(b).is_none()).expect("removed");
     (w, ids, out)
@@ -1256,7 +1261,7 @@ fn s0415_claim_11_failed_pack_up_ends_old_group() {
         assert_eq!(w.obj(s).unwrap().owner, Some(HouseId(2)));
         assert!(!slaves::is_slave(&w, s));
     }
-    let smv = w.rules().index_of(Kind::Vehicle, "SMV").unwrap();
+    let smv = w.rules().index_of(Kind::Vehicle, "SLAVEVAN").unwrap();
     let kept: Vec<_> = w
         .objects
         .values()
@@ -1278,7 +1283,7 @@ fn s0415_claim_11_failed_pack_up_quirk_off() {
     for &s in &out {
         assert_eq!(w.obj(s).unwrap().owner, Some(HouseId(2)));
     }
-    let smv = w.rules().index_of(Kind::Vehicle, "SMV").unwrap();
+    let smv = w.rules().index_of(Kind::Vehicle, "SLAVEVAN").unwrap();
     assert!(
         w.objects
             .values()
@@ -1287,7 +1292,7 @@ fn s0415_claim_11_failed_pack_up_quirk_off() {
     assert!(w.objects.values().all(|o| o.econ.group.is_none()));
 }
 
-/// What one direct pack-up of a working SMB did: the building's old
+/// What one direct pack-up of a working SLAVEBASE did: the building's old
 /// slaves, the first object id the pack-up allocated (the vehicle), the
 /// random draws it took and the owner's losses it added.
 struct PackUp {
@@ -1297,14 +1302,14 @@ struct PackUp {
     losses: i32,
 }
 
-/// Packs up a working SMB at once (S-0415 claims 10 to 12), its return
+/// Packs up a working SLAVEBASE at once (S-0415 claims 10 to 12), its return
 /// cell blocked by another house's vehicle when `blocked`.
 fn pack_up_now(r: &Ruleset, blocked: bool) -> (World, PackUp) {
     let mut w = game_on(r, &field(5, -1, 5), true);
     let b = working_building(&mut w);
     unblock(&mut w);
     if blocked {
-        place_vehicle(&mut w, "HARV", 1, at(1, 0), 0);
+        place_vehicle(&mut w, "HARVESTER", 1, at(1, 0), 0);
     }
     let old = slaves::slaves_of(&w, b);
     let first = w.next_id;
@@ -1373,12 +1378,12 @@ fn claim_19a_refused_pack_up_quirk_off_draws_still_taken() {
     assert!(w.objects.values().all(|o| o.econ.group.is_none()));
 }
 
-/// A placed SMB whose group is put into `state` (test set-up only: a
+/// A placed SLAVEBASE whose group is put into `state` (test set-up only: a
 /// building reaches these states when its vehicle deployed another way),
 /// run through its next group update. Returns the building and the tick of
 /// that update.
 fn building_in_state(w: &mut World, state: GroupState) -> (ObjectId, i32) {
-    let b = place_building(w, "SMB", 0, at(0, -1));
+    let b = place_building(w, "SLAVEBASE", 0, at(0, -1));
     w.obj_mut(b).unwrap().econ.group.as_mut().unwrap().state = state;
     let due = group(w, b).next_update;
     while w.tick <= due {
@@ -1439,21 +1444,23 @@ fn claim_27_travelling_or_retrying_building_rests() {
     }
 }
 
-/// The site-offer variants of S-0402 claim 27a: SMB (3 × 3, packing up
-/// into SMV) qualified through exactly one property at a time, and an
+/// The site-offer variants of S-0402 claim 27a: SLAVEBASE (3 × 3, packing up
+/// into SLAVEVAN) qualified through exactly one property at a time, and an
 /// aircraft-factory-only control. Returns the ruleset and the qualifying
 /// type names.
 fn offer_rules() -> (Ruleset, Vec<&'static str>) {
     type Qualify = fn(&mut glasnost_rules::sim::BuildingType);
     let mut r = rules();
-    let base = r.sim.buildings["SMB"].clone();
+    let base = r.sim.buildings["SLAVEBASE"].clone();
     let variants: [(&str, Qualify); 6] = [
-        ("SMQINF", |b| b.factory = Some("infantry".into())),
-        ("SMQVEH", |b| b.factory = Some("vehicle".into())),
-        ("SMQCLO", |b| b.cloning = Some(true)),
-        ("SMQREP", |b| b.unit_repair = Some(true)),
-        ("SMQYARD", |b| b.construction_yard = Some(true)),
-        ("SMQAIR", |b| b.factory = Some("aircraft".into())),
+        ("SLAVEQUEUEINFANTRY", |b| {
+            b.factory = Some("infantry".into())
+        }),
+        ("SLAVEQUEUEVEHICLE", |b| b.factory = Some("vehicle".into())),
+        ("SLAVEQUEUECLONE", |b| b.cloning = Some(true)),
+        ("SLAVEQUEUEREPAIR", |b| b.unit_repair = Some(true)),
+        ("SLAVEQUEUEYARD", |b| b.construction_yard = Some(true)),
+        ("SLAVEQUEUEAIR", |b| b.factory = Some("aircraft".into())),
     ];
     for (n, f) in variants {
         let mut b = base.clone();
@@ -1461,7 +1468,16 @@ fn offer_rules() -> (Ruleset, Vec<&'static str>) {
         r.registries.get_mut("buildings").unwrap().push(n.into());
         r.sim.buildings.insert(n.into(), b);
     }
-    (r, vec!["SMQINF", "SMQVEH", "SMQCLO", "SMQREP", "SMQYARD"])
+    (
+        r,
+        vec![
+            "SLAVEQUEUEINFANTRY",
+            "SLAVEQUEUEVEHICLE",
+            "SLAVEQUEUECLONE",
+            "SLAVEQUEUEREPAIR",
+            "SLAVEQUEUEYARD",
+        ],
+    )
 }
 
 /// One ORE cell east of the master placed by [`offer_at`], within its
@@ -1525,7 +1541,7 @@ fn claim_27a_qualifying_building_takes_the_site_as_guard_spot() {
 #[test]
 fn claim_27a_other_building_keeps_its_guard_spot() {
     let (r, _) = offer_rules();
-    for name in ["SMB", "SMQAIR"] {
+    for name in ["SLAVEBASE", "SLAVEQUEUEAIR"] {
         for prior in [Some(Target::Cell(at(-6, -6))), None] {
             let (w, b, _) = offer_at(&r, name, prior, false);
             let o = w.obj(b).unwrap();
@@ -1559,7 +1575,7 @@ fn claim_27a_selling_building_refuses_the_offer() {
 fn claim_27a_construction_does_not_exclude() {
     let (r, _) = offer_rules();
     let mut w = game_on(&r, &[(offer_field(), ORE, 5)], false);
-    let b = place_building(&mut w, "SMQYARD", 0, at(0, -1));
+    let b = place_building(&mut w, "SLAVEQUEUEYARD", 0, at(0, -1));
     let t = w.tick;
     let o = w.obj_mut(b).unwrap();
     o.beh.force(Behaviour::Construction, t, true);
@@ -1581,7 +1597,7 @@ fn claim_27a_building_move_does_nothing() {
     let (mut r, _) = offer_rules();
     // Once the single ore cell is exhausted, the group stays deployed instead of packing up (S-0402 claim 25).
     r.globals.quirks.slave_relocation_failed_search_origin = false;
-    let (mut w, b, s) = offer_at(&r, "SMQREP", None, false);
+    let (mut w, b, s) = offer_at(&r, "SLAVEQUEUEREPAIR", None, false);
     let cell = w.obj(b).unwrap().pos.cell();
     until(&mut w, 100, |w| {
         w.obj(b).unwrap().beh.current == Some(Behaviour::Move)
@@ -1609,7 +1625,7 @@ fn claim_27a_building_move_does_nothing() {
 #[test]
 fn claim_27a_pack_up_heads_to_the_offered_site() {
     let (r, _) = offer_rules();
-    let (mut w, b, s) = offer_at(&r, "SMQCLO", Some(Target::Cell(at(-6, -6))), false);
+    let (mut w, b, s) = offer_at(&r, "SLAVEQUEUECLONE", Some(Target::Cell(at(-6, -6))), false);
     unblock(&mut w);
     assert!(orders::issue(&mut w, HouseId(0), Order::Sell { actor: b }));
     until(&mut w, 300, |w| w.obj(b).is_none()).expect("packed up");
@@ -1621,7 +1637,7 @@ fn claim_27a_pack_up_heads_to_the_offered_site() {
 /// (S-0408 claims 7 to 9; survivors are C = 0 without sides).
 const RELEASE_NOTE: &str = "S-0408 claims 7 to 9";
 
-/// SMQYARD given a guard spot by a field-seeking site offer (S-0402 claim
+/// SLAVEQUEUEYARD given a guard spot by a field-seeking site offer (S-0402 claim
 /// 27a), then sold, with the redeploy setting `redeploy` and
 /// `quirks.packup_release_by_guard_spot` set to `quirk`. Returns the
 /// world, the credits gained, whether the sale's releases ran, and the
@@ -1631,8 +1647,8 @@ fn offered_yard_sold(redeploy: bool, quirk: bool) -> (World, i64, bool, usize) {
     r.sim.general.economy.mcv_redeploys = Some(redeploy);
     r.globals.quirks.packup_release_by_guard_spot = quirk;
     // A cost, so that the sale refund (S-0408 claim 1) is seen.
-    r.sim.buildings.get_mut("SMQYARD").unwrap().cost = Some(1000);
-    let (mut w, b, s) = offer_at(&r, "SMQYARD", None, false);
+    r.sim.buildings.get_mut("SLAVEQUEUEYARD").unwrap().cost = Some(1000);
+    let (mut w, b, s) = offer_at(&r, "SLAVEQUEUEYARD", None, false);
     assert_eq!(glasnost_sim::econ::deploy::redeploys(&w), redeploy);
     // spec: S-0402 claim 27a (the successful offer establishes the guard spot)
     assert_eq!(w.obj(b).unwrap().guard_spot, Some(Target::Cell(s)));
@@ -1655,7 +1671,7 @@ fn offered_yard_sold(redeploy: bool, quirk: bool) -> (World, i64, bool, usize) {
     until(&mut w, 300, |w| w.obj(b).is_none()).expect("removed");
     let gained = i64::from(w.houses[0].credits) - credits;
     let released = w.notes.iter().any(|n| n.starts_with(RELEASE_NOTE));
-    let smv = w.rules().index_of(Kind::Vehicle, "SMV").unwrap();
+    let smv = w.rules().index_of(Kind::Vehicle, "SLAVEVAN").unwrap();
     let vehicles = w
         .objects
         .values()
@@ -1837,7 +1853,7 @@ fn claim_14_wake_starts_field_seeking() {
     r.sim.general.economy.slave_miner_kick_frame_delay = Some(5);
     let mut w = game_on(&r, &field(5, -1, 5), false);
     testkit::run(&mut w, 2);
-    let m = place_vehicle(&mut w, "SMV", 0, at(6, 0), 0);
+    let m = place_vehicle(&mut w, "SLAVEVAN", 0, at(6, 0), 0);
     assert!(at_rest(&w, m));
     until(&mut w, 100, |w| !slaves::at_rest(w, m)).expect("woken");
     until(&mut w, 100, |w| group(w, m).state == GroupState::Travelling).expect("travelling");
@@ -1944,7 +1960,7 @@ fn s0203_claim_12_delivery_before_repair() {
 fn s0203_claim_12_vehicle_arrival_deploys_at_next_update() {
     let r = rules();
     let mut w = game_on(&r, &[], false);
-    let m = place_vehicle(&mut w, "SMV", 0, at(-2, 0), 0);
+    let m = place_vehicle(&mut w, "SLAVEVAN", 0, at(-2, 0), 0);
     unblock(&mut w);
     assert!(orders::issue(
         &mut w,
@@ -2005,7 +2021,7 @@ fn s0203_claim_12_vehicle_arrival_deploys_at_next_update() {
 fn s0203_claim_12_vehicle_moves_in_assignment_tick() {
     let r = rules();
     let mut w = game_on(&r, &field(5, -1, 5), false);
-    let m = place_vehicle(&mut w, "SMV", 0, at(-8, 0), 0);
+    let m = place_vehicle(&mut w, "SLAVEVAN", 0, at(-8, 0), 0);
     testkit::run(&mut w, 1);
     {
         let t = w.tick;
@@ -2030,7 +2046,7 @@ fn s0203_claim_12_received_slave_reloads_later() {
     let mut r = rules();
     r.sim
         .buildings
-        .get_mut("SMB")
+        .get_mut("SLAVEBASE")
         .unwrap()
         .econ
         .slave_reload_rate = Some(0);
@@ -2064,7 +2080,7 @@ fn s0203_claim_12_delivery_removal_counts_before_master() {
     // Slaves earlier than the master: a vehicle created after them takes the group.
     let mut w = game_on(&r, &field(5, -1, 5), false);
     let b = working_building(&mut w);
-    let v = place_vehicle(&mut w, "SMV", 0, at(-6, 6), 0);
+    let v = place_vehicle(&mut w, "SLAVEVAN", 0, at(-6, 6), 0);
     let obs = place_vehicle(&mut w, "CART", 0, at(-6, 9), 0);
     slaves::transfer(&mut w, b, v);
     {
@@ -2107,7 +2123,7 @@ fn s0203_claim_12_delivery_removal_counts_before_master() {
 
     // Control: slaves that emerged after their master cost nobody a turn.
     let mut w = game_on(&r, &field(5, -1, 5), false);
-    let b = place_building(&mut w, "SMB", 0, at(0, -1));
+    let b = place_building(&mut w, "SLAVEBASE", 0, at(0, -1));
     let obs = place_vehicle(&mut w, "CART", 0, at(-6, 9), 0);
     assert_eq!(pos(&w, obs), pos(&w, b).map(|p| p + 1));
     let mut delivered = 0;
@@ -2128,7 +2144,7 @@ fn s0203_claim_12_delivery_removal_counts_before_master() {
 fn s0208_claim_4_emergence_faces_north() {
     let r = rules();
     let mut w = game_on(&r, &field(5, -1, 5), false);
-    let b = testkit::spawn(&mut w, Kind::Building, "SMB", 0, at(0, -1), 16384);
+    let b = testkit::spawn(&mut w, Kind::Building, "SLAVEBASE", 0, at(0, -1), 16384);
     assert_ne!(w.obj(b).unwrap().body.value(w.tick), 0);
     let mut seen = 0;
     for _ in 0..40 {
@@ -2151,7 +2167,7 @@ fn s0209_claim_4_partly_occupied_field_cell_qualifies() {
     let ore = at(4, 0);
     let mut w = game_on(&r, &[(ore, ORE, 5)], false);
     let other = testkit::spawn(&mut w, Kind::Infantry, "WALKER", 0, ore, 0);
-    let b = place_building(&mut w, "SMH", 0, at(0, -1));
+    let b = place_building(&mut w, "SLAVEHOUSE", 0, at(0, -1));
     let t = until(&mut w, 400, |w| {
         on_map(w, b).into_iter().any(|s| {
             w.obj(s).unwrap().pos.cell() == ore
@@ -2170,9 +2186,9 @@ fn s0209_claim_4_partly_occupied_field_cell_qualifies() {
 #[test]
 fn claim_5a_slave_miner_has_no_harvesting_display() {
     let mut r = rules();
-    r.sim.vehicles.get_mut("SMV").unwrap().harvester = Some(true);
+    r.sim.vehicles.get_mut("SLAVEVAN").unwrap().harvester = Some(true);
     let mut w = game_on(&r, &field(5, -1, 5), false);
-    let m = place_vehicle(&mut w, "SMV", 0, at(-8, 6), 0);
+    let m = place_vehicle(&mut w, "SLAVEVAN", 0, at(-8, 6), 0);
     unblock(&mut w);
     let credits = w.houses[0].credits;
     assert!(orders::issue(
@@ -2199,7 +2215,7 @@ fn claim_5a_slave_miner_has_no_harvesting_display() {
 }
 
 /// [`rules`] with the smoke system PLUME (smoke kind, PUFF, a long
-/// emission interval) named as the refinery smoke of SMB, at one set
+/// emission interval) named as the refinery smoke of SLAVEBASE, at one set
 /// smoke point.
 fn smoky() -> Ruleset {
     use glasnost_rules::sim::{ParticleSystemType, ParticleType};
@@ -2230,7 +2246,7 @@ fn smoky() -> Ruleset {
             ..Default::default()
         },
     );
-    let b = r.sim.buildings.get_mut("SMB").unwrap();
+    let b = r.sim.buildings.get_mut("SLAVEBASE").unwrap();
     b.refinery_smoke_particle_system = Some("PLUME".into());
     b.refinery_smoke_offsets = Some(vec![[40, 0, 0]]);
     r.sim.general.refinery_smoke_frames = Some(5000);
@@ -2279,7 +2295,7 @@ fn claim_14_refinery_smoke_per_delivery() {
     );
     // A vehicle master: a smoke event makes nothing.
     let mut w = game_on(&r, &[], false);
-    let v = place_vehicle(&mut w, "SMV", 0, at(0, 0), 0);
+    let v = place_vehicle(&mut w, "SLAVEVAN", 0, at(0, 0), 0);
     let n = w.gas.systems.len();
     glasnost_sim::emitters::refinery_smoke(&mut w, v);
     assert_eq!(w.gas.systems.len(), n);
@@ -2292,16 +2308,16 @@ fn claim_14_refinery_smoke_per_delivery() {
 const FAR_KICK: i32 = 300;
 
 /// [`rules`] with the kick delay `k` and two more slave-miner vehicles:
-/// SMVD (SMV with the dock type REFN, still without the harvester flag)
-/// and SMVH (SMVD with the harvester flag).
+/// SLAVEVAND (SLAVEVAN with the dock type REFINERY, still without the harvester flag)
+/// and SLAVEVANH (SLAVEVAND with the harvester flag).
 fn far_rules(k: i32) -> Ruleset {
     let mut r = rules();
     r.sim.general.economy.slave_miner_kick_frame_delay = Some(k);
-    let mut d = r.sim.vehicles["SMV"].clone();
-    d.econ.dock = Some(vec!["REFN".into()]);
+    let mut d = r.sim.vehicles["SLAVEVAN"].clone();
+    d.econ.dock = Some(vec!["REFINERY".into()]);
     let mut h = d.clone();
     h.harvester = Some(true);
-    for (n, u) in [("SMVD", d), ("SMVH", h)] {
+    for (n, u) in [("SLAVEVAND", d), ("SLAVEVANH", h)] {
         r.registries.get_mut("vehicles").unwrap().push(n.into());
         r.sim.vehicles.insert(n.into(), u);
     }
@@ -2427,13 +2443,13 @@ fn far_run(w: &mut World, miners: &[(ObjectId, i32)], n: i32) -> Vec<FarLog> {
 }
 
 /// Places `name` for each house 0 to 3 at its [`FAR`] cell; with
-/// `refinery`, each house also owns a REFN away from the miners and the
+/// `refinery`, each house also owns a REFINERY away from the miners and the
 /// field. Returns the miners and their guard start ticks.
 fn far_miners(w: &mut World, name: &str, refinery: bool) -> Vec<(ObjectId, i32)> {
     unblock(w);
     if refinery {
         for h in 0..4u8 {
-            place_building(w, "REFN", h, at(-16 + 5 * i32::from(h), 14));
+            place_building(w, "REFINERY", h, at(-16 + 5 * i32::from(h), 14));
         }
     }
     FAR.iter()
@@ -2447,13 +2463,13 @@ fn far_miners(w: &mut World, name: &str, refinery: bool) -> Vec<(ObjectId, i32)>
 
 // spec: S-0402 claim 14 (Q-1990: the owner alternative is a computer-controlled owner's, in our engine the neutral and special houses and a test-only computer-controlled player house; a person's house and an AI house take the human-controlled alternatives, glossary *AI house*, so such a miner far from a field never wakes and does not move without an order)
 // spec: S-0402 claim 14 (a computer-controlled owner needs only the kick test on s_m and a group at rest: it wakes at the first processing of guard with t > k + s_m, still in the guard that started at s_m) and claim 22 (waking starts field seeking with the long scan, then travelling to a site and deploying)
-// spec: S-0402 claim 14 (claim 13's guard rows apply only to a type with the harvester or the weeder flag: SMVD has neither, so even with a dock-type refinery and no no-field record nothing queues harvest before the wake) and Import mapping (Harvester, a field separate from the enslaves field)
+// spec: S-0402 claim 14 (claim 13's guard rows apply only to a type with the harvester or the weeder flag: SLAVEVAND has neither, so even with a dock-type refinery and no no-field record nothing queues harvest before the wake) and Import mapping (Harvester, a field separate from the enslaves field)
 #[test]
 fn claim_14_far_from_a_field_wakes_only_for_a_computer_controlled_owner() {
-    for name in ["SMV", "SMVD"] {
+    for name in ["SLAVEVAN", "SLAVEVAND"] {
         let r = far_rules(FAR_KICK);
         let mut w = owners_game(&r, &field(10, 0, 5));
-        let miners = far_miners(&mut w, name, name == "SMVD");
+        let miners = far_miners(&mut w, name, name == "SLAVEVAND");
         assert!(
             w.houses[0].human && w.houses[1].human,
             "a person and an AI house"
@@ -2520,7 +2536,7 @@ fn claim_14_far_from_a_field_wakes_only_for_a_computer_controlled_owner() {
 fn claim_14_computer_controlled_owner_wakes_again_in_the_same_guard() {
     let r = far_rules(FAR_KICK);
     let mut w = owners_game(&r, &[]);
-    let miners = far_miners(&mut w, "SMV", false);
+    let miners = far_miners(&mut w, "SLAVEVAN", false);
     let (m, s_m) = miners[3];
     let mut wakes = Vec::new();
     let mut was = true;
@@ -2553,7 +2569,7 @@ fn claim_14_harvester_flagged_slave_miner_takes_claim_13_rows_after_no_wake() {
     // owners, never for the person's house or the AI house.
     let r = far_rules(FAR_KICK);
     let mut w = owners_game(&r, &field(10, 0, 5));
-    let miners = far_miners(&mut w, "SMVH", true);
+    let miners = far_miners(&mut w, "SLAVEVANH", true);
     let logs = far_run(&mut w, &miners, 120);
     for (h, l) in logs.iter().enumerate() {
         if h < 2 {
@@ -2576,7 +2592,7 @@ fn claim_14_harvester_flagged_slave_miner_takes_claim_13_rows_after_no_wake() {
     // nothing is queued by it.
     let r = far_rules(0);
     let mut w = owners_game(&r, &field(10, 0, 5));
-    let miners = far_miners(&mut w, "SMVH", true);
+    let miners = far_miners(&mut w, "SLAVEVANH", true);
     let logs = far_run(&mut w, &miners, 120);
     for l in &logs[2..] {
         let woke = l.woke.expect("woken");
@@ -2824,7 +2840,7 @@ fn claim_25_issue_451_automatic_pack_up_redeploys_one_cell_on() {
     let mut ore = field(near.0, near.1, 0);
     ore.extend(field(far.0, far.1, 5));
     let mut w = game_on(&r, &ore, false);
-    let m = place_vehicle(&mut w, "SMV", 0, at(-8, 6), 0);
+    let m = place_vehicle(&mut w, "SLAVEVAN", 0, at(-8, 6), 0);
     unblock(&mut w);
     assert!(orders::issue(
         &mut w,
@@ -2885,15 +2901,15 @@ fn claim_25_issue_451_automatic_pack_up_redeploys_one_cell_on() {
 
 /// The scene of #451 (S-0402 H30 part b1's layout on a synthetic map): a
 /// near field of 1 bale a cell used up, a far field of stage 5 beyond the
-/// short scan and within the long scan towards +x and +y, and the miner SMV
-/// (deploying into the 3 × 3 SMB) ordered to harvest next to the near
+/// short scan and within the long scan towards +x and +y, and the miner SLAVEVAN
+/// (deploying into the 3 × 3 SLAVEBASE) ordered to harvest next to the near
 /// field. Returns the world, the first building and its top-left cell.
 fn issue_451_scene(r: &Ruleset) -> (World, ObjectId, CellXY) {
-    issue_451_scene_with(r, "SMV")
+    issue_451_scene_with(r, "SLAVEVAN")
 }
 
-/// As [`issue_451_scene`], with the miner `miner` (SMV2 deploys into the
-/// 2 × 2 SMB2).
+/// As [`issue_451_scene`], with the miner `miner` (SLAVEVAN2 deploys into the
+/// 2 × 2 SLAVEBASE2).
 fn issue_451_scene_with(r: &Ruleset, miner: &str) -> (World, ObjectId, CellXY) {
     let mut ore = field(5, -1, 0);
     ore.extend(field(10, 8, 5));
@@ -2961,7 +2977,7 @@ fn claim_25_h30_a_two_by_two_reaches_the_far_field_either_way() {
     for quirk in [true, false] {
         let mut r = rules();
         r.globals.quirks.slave_auto_pack_old_top_left = quirk;
-        let (mut w, b, a) = issue_451_scene_with(&r, "SMV2");
+        let (mut w, b, a) = issue_451_scene_with(&r, "SLAVEVAN2");
         until(&mut w, 3000, |w| group(w, b).state == GroupState::Packing).expect("packing");
         assert_eq!(left_in(&w, 10, 8), 9, "the far field is untouched");
         assert_eq!(
@@ -2987,7 +3003,7 @@ fn claim_25_h30_a_two_by_two_reaches_the_far_field_either_way() {
 fn claim_25_h30_b2_quick_drive_reaches_the_far_field() {
     let mut r = rules();
     assert!(r.globals.quirks.slave_auto_pack_old_top_left);
-    let smv = r.sim.vehicles.get_mut("SMV").unwrap();
+    let smv = r.sim.vehicles.get_mut("SLAVEVAN").unwrap();
     // Invented: fast enough for the diagonal cell and the turn to end within a few ticks.
     smv.speed = Some(60);
     smv.rot = Some(60);
@@ -3037,7 +3053,7 @@ fn deployments(w: &mut World, ticks: i32) -> Vec<CellXY> {
 // spec: S-0402 r90 claim 25 case (c) and H30 part c1 (no field left, a larger foundation, the comparison with (0, 0) requesting packing: case (b)'s cycle runs on, each redeployment one cell along −x and −y)
 #[test]
 fn claim_25_h30_c1_no_field_cycle_runs_on() {
-    let (mut w, _, a) = no_field_pack_up("SMB", true);
+    let (mut w, _, a) = no_field_pack_up("SLAVEBASE", true);
     let cells = deployments(&mut w, 1500);
     assert!(cells.len() >= 3, "{cells:?}");
     let mut last = a;
@@ -3054,7 +3070,11 @@ fn claim_25_h30_c1_no_field_cycle_runs_on() {
 // spec: S-0402 r90 claim 25 case (c) and H30 parts c2 and c1 (a foundation of at most 2 × 2 with no field left packs up once, then seeks without a field and rests, with no further deployment; on our engine with quirks.slave_auto_pack_old_top_left off, a larger foundation does the same)
 #[test]
 fn claim_25_h30_c2_no_field_packs_up_once() {
-    for (building, quirk) in [("SMB2", true), ("SMB2", false), ("SMB", false)] {
+    for (building, quirk) in [
+        ("SLAVEBASE2", true),
+        ("SLAVEBASE2", false),
+        ("SLAVEBASE", false),
+    ] {
         let (mut w, v, _) = no_field_pack_up(building, quirk);
         let cells = deployments(&mut w, 1500);
         assert!(cells.is_empty(), "{building} {quirk}: {cells:?}");
@@ -3068,7 +3088,7 @@ fn claim_25_h30_c2_no_field_packs_up_once() {
 fn claim_21_issue_450_an_emerged_slave_has_no_target() {
     let r = rules();
     let mut w = game_on(&r, &field(5, -1, 5), false);
-    let m = place_vehicle(&mut w, "SMV", 0, at(-8, 6), 0);
+    let m = place_vehicle(&mut w, "SLAVEVAN", 0, at(-8, 6), 0);
     unblock(&mut w);
     assert!(orders::issue(
         &mut w,
@@ -3106,7 +3126,7 @@ fn claim_21_issue_450_an_emerged_slave_has_no_target() {
 fn claim_21_emergence_sends_a_scatter_request() {
     let r = rules();
     let mut w = game_on(&r, &field(5, -1, 5), false);
-    let b = place_building(&mut w, "SMB", 0, at(1, -1));
+    let b = place_building(&mut w, "SLAVEBASE", 0, at(1, -1));
     glasnost_sim::trace::switch_on(&mut w);
     until(&mut w, 40, |w| !on_map(w, b).is_empty()).expect("emerged");
     let events = glasnost_sim::trace::take(&w);
@@ -3176,8 +3196,8 @@ fn armed_rules() -> Ruleset {
 fn s0301_issue_450_an_armed_slave_never_shoots_its_master() {
     let r = armed_rules();
     let mut w = game_on(&r, &field(5, -1, 5), false);
-    // SMH does not pack up when the field is used up.
-    let b = place_building(&mut w, "SMH", 0, at(0, -1));
+    // SLAVEHOUSE does not pack up when the field is used up.
+    let b = place_building(&mut w, "SLAVEHOUSE", 0, at(0, -1));
     until(&mut w, 40, |w| on_map(w, b).len() == SLAVES as usize).expect("emerged");
     let strength = w.obj(b).unwrap().health;
     testkit::run(&mut w, 1500);
@@ -3196,8 +3216,8 @@ fn s0301_bound_firer_is_illegal_for_every_target_and_slot() {
     let r = armed_rules();
     let mut w = game_on(&r, &field(5, -1, 5), false);
     let b = working_building(&mut w);
-    let own = place_vehicle(&mut w, "HARV", 0, at(4, 2), 0);
-    let enemy = place_vehicle(&mut w, "HARV", 1, at(5, 3), 0);
+    let own = place_vehicle(&mut w, "HARVESTER", 0, at(4, 2), 0);
+    let enemy = place_vehicle(&mut w, "HARVESTER", 1, at(5, 3), 0);
     let free = testkit::spawn(&mut w, Kind::Infantry, "SLAVE", 0, at(4, 3), 0);
     let targets = [
         Target::Object(b),
@@ -3248,7 +3268,7 @@ fn s0301_bound_firer_is_illegal_for_every_target_and_slot() {
 #[test]
 fn s0301_freed_slave_is_not_bound() {
     let (mut w, out) = sold_on(&armed_rules(), true);
-    let enemy = place_vehicle(&mut w, "HARV", 0, at(3, 3), 0);
+    let enemy = place_vehicle(&mut w, "HARVESTER", 0, at(3, 3), 0);
     for &s in &out {
         assert!(!slaves::is_slave(&w, s));
         assert_ne!(

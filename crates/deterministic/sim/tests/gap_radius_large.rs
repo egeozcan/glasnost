@@ -2,7 +2,7 @@
 //! exact (S-0409 claim 21; #338), and a large radius with
 //! `quirks.gap_radius_wrap` off neither overflows nor runs without end.
 //! Synthetic data only: buildings TOWER (sight 2), GAP (gap generator of
-//! the radius given) and SAT (spy satellite), 1 × 1, on a flat map of 40.
+//! the radius given) and SATELLITE (spy satellite), 1 × 1, on a flat map of 40.
 
 use glasnost_map::CellXY;
 use glasnost_rules::schema::Ruleset;
@@ -19,7 +19,7 @@ fn rules(radius: i32) -> Ruleset {
     let mut r = testkit::ruleset();
     r.registries.insert(
         "buildings".into(),
-        ["TOWER", "GAP", "SAT"]
+        ["TOWER", "GAP", "SATELLITE"]
             .iter()
             .map(|s| s.to_string())
             .collect(),
@@ -40,7 +40,7 @@ fn rules(radius: i32) -> Ruleset {
     r.sim.buildings.insert("GAP".into(), gap);
     let mut sat = b(0);
     sat.econ.spy_sat = Some(true);
-    r.sim.buildings.insert("SAT".into(), sat);
+    r.sim.buildings.insert("SATELLITE".into(), sat);
     r
 }
 
@@ -66,7 +66,7 @@ fn run(r: Ruleset) -> (usize, (i64, i64), bool, bool) {
     testkit::spawn(
         &mut w,
         Kind::Building,
-        "SAT",
+        "SATELLITE",
         0,
         testkit::mid(SIZE, -10, -10),
         0,

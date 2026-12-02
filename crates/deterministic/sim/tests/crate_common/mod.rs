@@ -72,7 +72,7 @@ pub fn table(weights: &[(usize, i32)]) -> Vec<Powerup> {
     t
 }
 
-/// The ruleset. Crate overlays WCRATE (wooden), SCRATE (water), TCRATE
+/// The ruleset. Crate overlays WOODCRATE (wooden), SEACRATE (water), TESTCRATE
 /// (crate trigger), a plain overlay, the ORE run; crate regeneration 1 minute
 /// (lifetime 450 … 1800 ticks), radius 2.5 cells; vehicles GOODIE (crate
 /// goodie, base unit), NOGOODIE, ARMED (weapon), UNARMED and a trainable
@@ -100,10 +100,10 @@ pub fn ruleset() -> Ruleset {
         .land_types
         .insert(LandType::Tiberium, LandRow::default());
     for (n, crate_, trig, tib) in [
-        ("WCRATE", true, false, false),
-        ("SCRATE", true, false, false),
-        ("TCRATE", true, true, false),
-        ("PLAINOV", false, false, false),
+        ("WOODCRATE", true, false, false),
+        ("SEACRATE", true, false, false),
+        ("TESTCRATE", true, true, false),
+        ("PLAINOVERLAY", false, false, false),
     ] {
         push(&mut r, "overlays", n);
         r.sim.overlays.insert(
@@ -199,8 +199,8 @@ pub fn ruleset() -> Ruleset {
     let g = &mut r.sim.general;
     g.c4_warhead = Some("DEMO".into());
     let e = &mut g.economy;
-    e.wood_crate_img = Some("WCRATE".into());
-    e.water_crate_img = Some("SCRATE".into());
+    e.wood_crate_img = Some("WOODCRATE".into());
+    e.water_crate_img = Some("SEACRATE".into());
     e.crate_regen = Some(d("1"));
     e.crate_radius = Some(d("2.5"));
     e.flame_damage = Some("FLAME".into());

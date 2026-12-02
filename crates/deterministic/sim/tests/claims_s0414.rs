@@ -30,12 +30,12 @@ fn building(f: [i32; 2]) -> BuildingType {
 
 /// A skirmish of Alpha, Beta and Gamma (person houses, AI for Beta and
 /// Gamma when `ai`), with the types:
-/// - vehicles TANK, HARV (resource gatherer), DS (not scored), INS
-///   (insignificant), MCV1 … MCV4 (base-unit list positions 1 … 4);
-/// - infantry MAN, NOM (nominal), DSMAN (not scored); aircraft JET;
-/// - buildings HUT, REF (third of the refinery list), VB1 (1 × 1, packs up
-///   into TANK), VB2 (2 × 2, packs up into HARV), VB3 (2 × 2, packs up into
-///   TANK: a counted building), INSB (insignificant).
+/// - vehicles TANK, HARVESTER (resource gatherer), DS (not scored), INSIDER
+///   (insignificant), MCV1 … MASON4 (base-unit list positions 1 … 4);
+/// - infantry MAN, NOMINAL (nominal), DISMOUNTMAN (not scored); aircraft JET;
+/// - buildings HUT, REFINER (third of the refinery list), VB1 (1 × 1, packs up
+///   into TANK), VB2 (2 × 2, packs up into HARVESTER), VB3 (2 × 2, packs up into
+///   TANK: a counted building), INSIDERBASE (insignificant).
 fn scene(ai: bool) -> Scene {
     let mut s = Scene::new();
     for n in ["Alphaland", "Betaland"] {
@@ -70,37 +70,37 @@ fn scene(ai: bool) -> Scene {
         t
     };
     s.vehicle("TANK", v(&|_| {}));
-    s.vehicle("HARV", v(&|t| t.econ.resource_gatherer = Some(true)));
+    s.vehicle("HARVESTER", v(&|t| t.econ.resource_gatherer = Some(true)));
     s.vehicle("DS", v(&|t| t.combat.dont_score = Some(true)));
-    s.vehicle("INS", v(&|t| t.combat.insignificant = Some(true)));
+    s.vehicle("INSIDER", v(&|t| t.combat.insignificant = Some(true)));
     for i in 1..=4 {
-        s.vehicle(&format!("MCV{i}"), v(&|_| {}));
+        s.vehicle(&format!("MASON{i}"), v(&|_| {}));
     }
-    s.ruleset.sim.general.base_unit = Some((1..=4).map(|i| format!("MCV{i}")).collect());
+    s.ruleset.sim.general.base_unit = Some((1..=4).map(|i| format!("MASON{i}")).collect());
     s.infantry("MAN", unit_type(FOOT, 4, 5));
     let mut nom = unit_type(FOOT, 4, 5);
     nom.econ.nominal = Some(true);
-    s.infantry("NOM", nom);
+    s.infantry("NOMINAL", nom);
     let mut dsman = unit_type(FOOT, 4, 5);
     dsman.combat.dont_score = Some(true);
-    s.infantry("DSMAN", dsman);
+    s.infantry("DISMOUNTMAN", dsman);
     s.aircraft("JET", unit_type(TRACK, 4, 5));
     s.building("HUT", building([1, 1]));
-    s.building("REF", building([2, 2]));
+    s.building("REFINER", building([2, 2]));
     let mut vb1 = building([1, 1]);
     vb1.undeploys_into = Some("TANK".into());
     s.building("VB1", vb1);
     let mut vb2 = building([2, 2]);
-    vb2.undeploys_into = Some("HARV".into());
+    vb2.undeploys_into = Some("HARVESTER".into());
     s.building("VB2", vb2);
     let mut vb3 = building([2, 2]);
     vb3.undeploys_into = Some("TANK".into());
     s.building("VB3", vb3);
     let mut insb = building([1, 1]);
     insb.combat.insignificant = Some(true);
-    s.building("INSB", insb);
+    s.building("INSIDERBASE", insb);
     s.ruleset.sim.general.economy.build_refinery =
-        Some(vec!["HUT".into(), "HUT".into(), "REF".into()]);
+        Some(vec!["HUT".into(), "HUT".into(), "REFINER".into()]);
     s
 }
 
@@ -167,8 +167,8 @@ fn claim_2_short_game_test() {
     s.setup.skirmish.short_game = Some(true);
     s.setup.bases = true;
     let mut w = s.build();
-    spawn(&mut w, Kind::Vehicle, "MCV3", 0, -10, 0);
-    spawn(&mut w, Kind::Vehicle, "MCV4", 1, 0, 0);
+    spawn(&mut w, Kind::Vehicle, "MASON3", 0, -10, 0);
+    spawn(&mut w, Kind::Vehicle, "MASON4", 1, 0, 0);
     spawn(&mut w, Kind::Vehicle, "TANK", 1, 2, 0);
     spawn(&mut w, Kind::Building, "VB1", 1, 4, 4);
     spawn(&mut w, Kind::Building, "HUT", 2, 10, 0);
@@ -190,7 +190,7 @@ fn claim_2_every_position() {
     s.ruleset.globals.quirks.short_game_first_three_base_units = false;
     let mut w = s.build();
     armed(&mut w);
-    spawn(&mut w, Kind::Vehicle, "MCV4", 1, 0, 0);
+    spawn(&mut w, Kind::Vehicle, "MASON4", 1, 0, 0);
     common::run(&mut w, 2);
     assert!(defeated(&w, A));
     assert!(!defeated(&w, B));
@@ -202,7 +202,7 @@ fn claim_3_normal_test() {
     let mut s = scene(false);
     let mut w = s.build();
     spawn(&mut w, Kind::Building, "VB1", 0, -10, 0);
-    spawn(&mut w, Kind::Building, "REF", 1, 0, 0);
+    spawn(&mut w, Kind::Building, "REFINER", 1, 0, 0);
     spawn(&mut w, Kind::Building, "VB3", 2, 10, 0);
     common::run(&mut w, 2);
     assert!(defeated(&w, A), "a building that counts as a vehicle");
@@ -230,10 +230,10 @@ fn claim_3_normal_test() {
 fn claim_4_counts() {
     let mut w = scene(false).build();
     let t = spawn(&mut w, Kind::Vehicle, "TANK", 0, 0, 0);
-    let i = spawn(&mut w, Kind::Vehicle, "INS", 0, 2, 0);
+    let i = spawn(&mut w, Kind::Vehicle, "INSIDER", 0, 2, 0);
     let d = spawn(&mut w, Kind::Vehicle, "DS", 0, 4, 0);
     let m = spawn(&mut w, Kind::Infantry, "MAN", 0, 6, 0);
-    spawn(&mut w, Kind::Infantry, "DSMAN", 0, 8, 0);
+    spawn(&mut w, Kind::Infantry, "DISMOUNTMAN", 0, 8, 0);
     let j = spawn(&mut w, Kind::Aircraft, "JET", 0, 10, 0);
     assert_eq!(on_map(&w, A), [3, 1, 1, 0]);
     for id in [t, i, d, m, j] {
@@ -265,7 +265,7 @@ fn claim_4_nominal_survivor() {
         s.ruleset.globals.quirks.nominal_survivor_count = on;
         let mut w = s.build();
         let r = w.rules_arc();
-        let ti = r.index_of(Kind::Infantry, "NOM").unwrap();
+        let ti = r.index_of(Kind::Infantry, "NOMINAL").unwrap();
         let id = glasnost_sim::objects::create(&mut w, Kind::Infantry, ti, Some(A));
         victory::mark_nominal_survivor(&mut w, id);
         let p = glasnost_sim::world::Pos::centre(cell(0, 0), 0);
@@ -365,8 +365,8 @@ fn claim_4_pre_placed_vehicle() {
 fn claim_5_defeat() {
     let mut w = scene(false).build();
     armed(&mut w);
-    let man = spawn(&mut w, Kind::Infantry, "DSMAN", 1, 6, 6);
-    let hut = spawn(&mut w, Kind::Building, "INSB", 1, 8, 8);
+    let man = spawn(&mut w, Kind::Infantry, "DISMOUNTMAN", 1, 6, 6);
+    let hut = spawn(&mut w, Kind::Building, "INSIDERBASE", 1, 8, 8);
     let id = w
         .objects
         .values()
@@ -391,7 +391,7 @@ fn claim_5_permanent_control_follows_the_current_owner() {
     // The former owner (Beta) is defeated: the building Alpha holds survives.
     let mut w = scene(false).build();
     let [_, b, _] = armed(&mut w);
-    let hut = spawn(&mut w, Kind::Building, "INSB", 1, 8, 8);
+    let hut = spawn(&mut w, Kind::Building, "INSIDERBASE", 1, 8, 8);
     ownership::change(&mut w, hut, Some(A), Cause::Capture);
     kill(&mut w, b);
     common::run(&mut w, 2);
@@ -400,7 +400,7 @@ fn claim_5_permanent_control_follows_the_current_owner() {
     // The current owner (Alpha) is defeated: the building is hit.
     let mut w = scene(false).build();
     let [a, _, _] = armed(&mut w);
-    let hut = spawn(&mut w, Kind::Building, "INSB", 1, 8, 8);
+    let hut = spawn(&mut w, Kind::Building, "INSIDERBASE", 1, 8, 8);
     ownership::change(&mut w, hut, Some(A), Cause::Capture);
     kill(&mut w, a);
     common::run(&mut w, 2);
@@ -728,9 +728,9 @@ fn s0309_claim_16_anger_on_alliance_changes() {
     assert_eq!(w.houses[0].combat.enemy, Some(B));
 }
 
-/// The scene with production: BARR (infantry factory), YARD (factory of
+/// The scene with production: DRILLHALL (infantry factory), YARD (factory of
 /// buildings), PLANT (power output 50), SHED (a plain building), TOWER (a
-/// defence) and GI (infantry), all buildable by every country at tech level
+/// defence) and RIFLEMAN (infantry), all buildable by every country at tech level
 /// 1, with slow invented costs. Alpha is rich.
 fn production_scene() -> Scene {
     let mut s = scene(false);
@@ -747,7 +747,7 @@ fn production_scene() -> Scene {
         f(&mut b);
         b
     };
-    s.building("BARR", make(&|b| b.factory = Some("infantry".into())));
+    s.building("DRILLHALL", make(&|b| b.factory = Some("infantry".into())));
     s.building("YARD", make(&|b| b.factory = Some("building".into())));
     s.building("PLANT", make(&|b| b.econ.power = Some(50)));
     s.building("SHED", make(&|_| {}));
@@ -756,7 +756,7 @@ fn production_scene() -> Scene {
     gi.tech_level = Some(1);
     gi.owner = owners.clone();
     gi.cost = Some(2000);
-    s.infantry("GI", gi);
+    s.infantry("RIFLEMAN", gi);
     s
 }
 
@@ -824,12 +824,12 @@ fn claim_15_creation_order() {
 fn claim_15_production_item_hit() {
     let s = production_scene();
     let mut w = production_world(&s);
-    let f1 = spawn(&mut w, Kind::Building, "BARR", 0, 4, 4);
-    let gi = type_ref(&w, Kind::Infantry, "GI");
+    let f1 = spawn(&mut w, Kind::Building, "DRILLHALL", 0, 4, 4);
+    let gi = type_ref(&w, Kind::Infantry, "RIFLEMAN");
     glasnost_sim::econ::production::build(&mut w, A, gi);
     let p = item_of(&w, gi).expect("item started");
     glasnost_sim::econ::production::hold(&mut w, A, gi);
-    let f2 = spawn(&mut w, Kind::Building, "BARR", 0, 8, 8);
+    let f2 = spawn(&mut w, Kind::Building, "DRILLHALL", 0, 8, 8);
     kill(&mut w, f1);
     assert_eq!(item_of(&w, gi), Some(p), "the later factory keeps the item");
     victory::surrender(&mut w, A);
@@ -847,13 +847,13 @@ fn claim_17_killed_item_counts() {
     let s = production_scene();
     let mut w = production_world(&s);
     spawn(&mut w, Kind::Building, "YARD", 0, 4, 4);
-    spawn(&mut w, Kind::Building, "BARR", 0, 8, 8);
+    spawn(&mut w, Kind::Building, "DRILLHALL", 0, 8, 8);
     let base = victory::normal_sum(&w, A);
     let shed = type_ref(&w, Kind::Building, "SHED");
     glasnost_sim::econ::production::build(&mut w, A, shed);
     let p = item_of(&w, shed).expect("item started");
     glasnost_sim::econ::production::hold(&mut w, A, shed);
-    let gi = type_ref(&w, Kind::Infantry, "GI");
+    let gi = type_ref(&w, Kind::Infantry, "RIFLEMAN");
     glasnost_sim::econ::production::build(&mut w, A, gi);
     let q = item_of(&w, gi).expect("item started");
     glasnost_sim::econ::production::hold(&mut w, A, gi);
@@ -930,9 +930,9 @@ fn cancellation_with_leftover(sweep_on: bool, leftover: bool) -> (World, ObjectI
     }
     spawn(&mut w, Kind::Building, "YARD", 0, 8, 8);
     kill(&mut w, y1);
-    let x = leftover.then(|| spawn(&mut w, Kind::Infantry, "GI", 0, 12, 0));
-    let i1 = spawn(&mut w, Kind::Infantry, "GI", 0, 12, 4);
-    let i2 = spawn(&mut w, Kind::Infantry, "GI", 0, 12, 8);
+    let x = leftover.then(|| spawn(&mut w, Kind::Infantry, "RIFLEMAN", 0, 12, 0));
+    let i1 = spawn(&mut w, Kind::Infantry, "RIFLEMAN", 0, 12, 4);
+    let i2 = spawn(&mut w, Kind::Infantry, "RIFLEMAN", 0, 12, 8);
     if let Some(x) = x {
         kill(&mut w, x);
         assert!(
@@ -970,9 +970,9 @@ fn claim_16_house_update_consequences() {
     let s = production_scene();
     let mut w = production_world(&s);
     spawn(&mut w, Kind::Building, "PLANT", 0, 4, 4);
-    spawn(&mut w, Kind::Building, "BARR", 0, 8, 8);
+    spawn(&mut w, Kind::Building, "DRILLHALL", 0, 8, 8);
     common::run(&mut w, 2);
-    let gi = type_ref(&w, Kind::Infantry, "GI");
+    let gi = type_ref(&w, Kind::Infantry, "RIFLEMAN");
     assert_eq!(w.houses[0].econ.power.output, 50);
     assert!(glasnost_sim::econ::tech::offered(&w, A, gi));
     victory::surrender(&mut w, A);
@@ -1023,16 +1023,16 @@ use glasnost_num::F64;
 use glasnost_sim::combat::damage::{self, Hit};
 use glasnost_sim::econ::stats;
 
-/// The statistics scene: TANK, INS and DS cost 100, INSB 50 (S-0404 claim
+/// The statistics scene: TANK, INSIDER and DS cost 100, INSIDERBASE 50 (S-0404 claim
 /// 2's price with no country factors).
 fn stats_scene() -> Scene {
     let mut s = scene(false);
-    for n in ["TANK", "INS", "DS"] {
+    for n in ["TANK", "INSIDER", "DS"] {
         if let Some(t) = s.ruleset.sim.vehicles.get_mut(n) {
             t.cost = Some(100);
         }
     }
-    if let Some(b) = s.ruleset.sim.buildings.get_mut("INSB") {
+    if let Some(b) = s.ruleset.sim.buildings.get_mut("INSIDERBASE") {
         b.cost = Some(50);
     }
     s
@@ -1099,14 +1099,14 @@ fn claim_21_kills_and_losses() {
         (st(&w, A).kills, st(&w, A).score, st(&w, B).losses),
         (1, 100, 1)
     );
-    let i = spawn(&mut w, Kind::Vehicle, "INS", 1, 4, 4);
+    let i = spawn(&mut w, Kind::Vehicle, "INSIDER", 1, 4, 4);
     lethal(&mut w, i, Some(a), None);
     assert_eq!(
         (st(&w, A).kills, st(&w, B).losses),
         (2, 2),
         "an insignificant unit still counts"
     );
-    let ib = spawn(&mut w, Kind::Building, "INSB", 1, 6, 6);
+    let ib = spawn(&mut w, Kind::Building, "INSIDERBASE", 1, 6, 6);
     lethal(&mut w, ib, Some(a), None);
     assert_eq!(
         (st(&w, A).kills, st(&w, B).losses),
@@ -1134,7 +1134,7 @@ fn claims_21_and_22_a_kill_credited_to_the_attacking_house() {
     both.combat.insignificant = Some(true);
     both.combat.dont_score = Some(true);
     both.cost = Some(70);
-    s.building("INSDS", both);
+    s.building("INSIDERDISMOUNT", both);
     let mut w = s.build();
     let [a, _, _] = armed(&mut w);
     let t = spawn(&mut w, Kind::Vehicle, "TANK", 1, 0, 4);
@@ -1151,14 +1151,14 @@ fn claims_21_and_22_a_kill_credited_to_the_attacking_house() {
         (1, 200, 2),
         "a not-scored victim: no kill, but its price and its house's loss"
     );
-    let ib = spawn(&mut w, Kind::Building, "INSB", 1, 6, 6);
+    let ib = spawn(&mut w, Kind::Building, "INSIDERBASE", 1, 6, 6);
     lethal(&mut w, ib, None, Some(A));
     assert_eq!(
         (st(&w, A).kills, st(&w, A).score, st(&w, B).losses),
         (1, 250, 2),
         "an insignificant building: its price, no kill and no loss"
     );
-    let both = spawn(&mut w, Kind::Building, "INSDS", 1, 9, 6);
+    let both = spawn(&mut w, Kind::Building, "INSIDERDISMOUNT", 1, 9, 6);
     lethal(&mut w, both, None, Some(A));
     assert_eq!(
         (st(&w, A).kills, st(&w, A).score, st(&w, B).losses),

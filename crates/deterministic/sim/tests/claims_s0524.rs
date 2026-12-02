@@ -1548,7 +1548,7 @@ fn s0513_claim22_waypoint_curtain_action() {
     let surface = w.surface_at(at(0, 0).x * 256 + 128, at(0, 0).y * 256 + 128);
     assert!(w.effects.iter().any(|e| matches!(
         e,
-        Effect::Anim { name, pos, .. } if name == "CURTA" && pos.z == surface + 5
+        Effect::Anim { name, pos, .. } if name == "CURTAINA" && pos.z == surface + 5
     )));
     // The number slot changes nothing.
     let (w2, cart2, _, _) = run_with(77);

@@ -117,7 +117,7 @@ fn claim_11_firing_refusals() {
         .force(Behaviour::Unload, tick, true);
     assert!(inplace::beam_refused(&w, v));
     // Another type of vehicle is never refused by the second rule.
-    let o = put(&mut w, "IMGT", Kind::Vehicle, 0, -3, 0);
+    let o = put(&mut w, "STANDINTANK", Kind::Vehicle, 0, -3, 0);
     w.obj_mut(o)
         .unwrap()
         .beh
@@ -146,7 +146,7 @@ fn claim_12_drawing() {
     assert!(inplace::body_hidden(&w, v));
     assert!(until(&mut w, 40, |w| form(w, v) == Form::Deployed));
     assert!(!inplace::body_hidden(&w, v));
-    let img = w.rules().index_of(Kind::Vehicle, "IMGT");
+    let img = w.rules().index_of(Kind::Vehicle, "STANDINTANK");
     assert_eq!(inplace::deployed_image(&w, v), img);
     let own = w.obj(v).unwrap().type_index;
     assert_eq!(
@@ -191,7 +191,7 @@ fn claim_13_deploy_to_fire_queues_unload() {
     for repacks in [true, false] {
         let mut w = game();
         quirk(&mut w, |q| q.deploy_to_fire_repacks = repacks);
-        let v = put(&mut w, "D2FIP", Kind::Vehicle, 0, 0, 0);
+        let v = put(&mut w, "DEPLOYFLIP", Kind::Vehicle, 0, 0, 0);
         assert!(inplace::queues_unload(&w, v), "mobile: always");
         deploy(&mut w, v);
         assert!(until(&mut w, 60, |w| form(w, v) == Form::Deployed));
@@ -294,7 +294,7 @@ fn claim_15_no_vehicle_cycle() {
 #[test]
 fn claim_16_deployed_firing_rule() {
     let mut w = game();
-    let i = put(&mut w, "DEPINF", Kind::Infantry, 0, 0, 0);
+    let i = put(&mut w, "DEPLOYTROOPER", Kind::Infantry, 0, 0, 0);
     deploy(&mut w, i);
     let seq_deployed = |w: &World| {
         w.obj(i)
@@ -326,7 +326,7 @@ fn claim_16_deployed_firing_rule() {
 // spec: S-0517 claim 16 (a unit left targetless falls back to rest unless its current behaviour is guard or its type is a jumpjet type)
 #[test]
 fn claim_16_fall_back_exceptions() {
-    for (name, rests) in [("DEPINF", true), ("DEPJET", false)] {
+    for (name, rests) in [("DEPLOYTROOPER", true), ("DEPLOYJET", false)] {
         let mut w = game();
         let i = put(&mut w, name, Kind::Infantry, 0, 0, 0);
         deploy(&mut w, i);
@@ -368,7 +368,7 @@ fn claim_6_undeploy_removes_a_disguise() {
     deploy(&mut w, v);
     assert!(until(&mut w, 60, |w| form(w, v) == Form::Deployed));
     let t = w.tick;
-    let img = w.rules().index_of(Kind::Vehicle, "IMGT").unwrap();
+    let img = w.rules().index_of(Kind::Vehicle, "STANDINTANK").unwrap();
     w.obj_mut(v).unwrap().cloak.disguise = Some(Disguise {
         what: Some(DisguiseAs::Vehicle(img)),
         house: None,

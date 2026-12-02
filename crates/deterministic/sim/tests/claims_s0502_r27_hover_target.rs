@@ -16,21 +16,21 @@ use glasnost_sim::world::{ObjectId, Target, World};
 use jump_common::*;
 
 /// The fixtures plus three jumpjet vehicles with a target to shoot:
-/// HVGUN (no turret, a weapon that is not omni-fire), HVOMNI (no turret,
-/// an omni-fire weapon) and HVTUR (a turret, the weapon that is not
+/// HOVERGUN (no turret, a weapon that is not omni-fire), HOVEROMNI (no turret,
+/// an omni-fire weapon) and HOVERTURRET (a turret, the weapon that is not
 /// omni-fire). Each has the body turn-rate field 4.
 fn game_with_hoverers(on: bool) -> World {
     let mut r = ruleset();
     r.registries
         .get_mut("vehicles")
         .unwrap()
-        .extend(["HVGUN", "HVOMNI", "HVTUR"].map(String::from));
+        .extend(["HOVERGUN", "HOVEROMNI", "HOVERTURRET"].map(String::from));
     let s = &mut r.sim;
-    let base = s.vehicles["JV"].clone();
+    let base = s.vehicles["SKYCAR"].clone();
     for (name, weapon, turret) in [
-        ("HVGUN", "Gun", false),
-        ("HVOMNI", "OmniGun", false),
-        ("HVTUR", "Gun", true),
+        ("HOVERGUN", "Gun", false),
+        ("HOVEROMNI", "OmniGun", false),
+        ("HOVERTURRET", "Gun", true),
     ] {
         let mut v = base.clone();
         v.primary = Some(weapon.into());
@@ -136,7 +136,7 @@ fn shots(w: &mut World, u: ObjectId, n: i32) -> Vec<i32> {
 #[test]
 fn a_committed_hovering_vehicle_keeps_its_body_on_the_heading_and_holds_its_fire() {
     let mut w = game_with_hoverers(true);
-    let (u, e) = hoverer(&mut w, "HVGUN", true);
+    let (u, e) = hoverer(&mut w, "HOVERGUN", true);
     step(&mut w);
     let h = heading(&w, u);
     // spec: S-0310 claim 2 (τ = 2048 for a projectile that does not home)
@@ -177,7 +177,7 @@ fn a_committed_hovering_vehicle_keeps_its_body_on_the_heading_and_holds_its_fire
 #[test]
 fn switch_off_a_hovering_vehicle_turns_its_body_and_fires_within_the_tolerance() {
     let mut w = game_with_hoverers(false);
-    let (u, e) = hoverer(&mut w, "HVGUN", true);
+    let (u, e) = hoverer(&mut w, "HOVERGUN", true);
     let h = heading(&w, u);
     let start = body(&w, u);
     let d = to_target(&w, u, e);
@@ -220,7 +220,7 @@ fn switch_off_a_hovering_vehicle_turns_its_body_and_fires_within_the_tolerance()
 #[test]
 fn switch_off_the_body_returns_to_the_heading_at_the_first_step_outside_hovering() {
     let mut w = game_with_hoverers(false);
-    let (u, e) = hoverer(&mut w, "HVGUN", true);
+    let (u, e) = hoverer(&mut w, "HOVERGUN", true);
     let d = to_target(&w, u, e);
     assert!(
         testkit_until_body(&mut w, u, d, 60),
@@ -258,7 +258,7 @@ fn testkit_until_body(w: &mut World, u: ObjectId, d: Facing, max: i32) -> bool {
 fn without_a_commitment_the_body_turns_to_the_target_under_either_setting() {
     for on in [true, false] {
         let mut w = game_with_hoverers(on);
-        let (u, e) = hoverer(&mut w, "HVGUN", false);
+        let (u, e) = hoverer(&mut w, "HOVERGUN", false);
         assert!(!jump::moving(&w, u), "set-up: no movement commitment");
         let h = heading(&w, u);
         let d = to_target(&w, u, e);
@@ -291,7 +291,7 @@ fn without_a_commitment_the_body_turns_to_the_target_under_either_setting() {
 #[test]
 fn a_turreted_hovering_vehicle_aims_its_turret_with_the_body_on_the_heading() {
     let mut w = game_with_hoverers(true);
-    let (u, e) = hoverer(&mut w, "HVTUR", true);
+    let (u, e) = hoverer(&mut w, "HOVERTURRET", true);
     step(&mut w);
     let h = heading(&w, u);
     let d = to_target(&w, u, e);
@@ -324,7 +324,7 @@ fn a_turreted_hovering_vehicle_aims_its_turret_with_the_body_on_the_heading() {
 fn an_omni_fire_hovering_vehicle_fires_with_its_body_where_the_setting_puts_it() {
     for on in [true, false] {
         let mut w = game_with_hoverers(on);
-        let (u, e) = hoverer(&mut w, "HVOMNI", true);
+        let (u, e) = hoverer(&mut w, "HOVEROMNI", true);
         // The body away from both the heading and the target.
         let h = heading(&w, u);
         let away = h.wrapping_add(8192);
@@ -355,7 +355,7 @@ fn the_switch_leaves_a_jumpjet_turn_infantry_unit_alone() {
     let run = |on: bool| {
         let mut w = game_with_hoverers(on);
         let e = put(&mut w, "CART", Kind::Vehicle, 1, 0, 4);
-        let u = put(&mut w, "JJTURN", Kind::Infantry, 0, 0, 0);
+        let u = put(&mut w, "ROCKETEERTURN", Kind::Infantry, 0, 0, 0);
         jump::start_in_flight(&mut w, u, Phase::Hovering, 300);
         commit_here(&mut w, u);
         let o = w.obj_mut(u).unwrap();

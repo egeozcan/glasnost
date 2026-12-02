@@ -30,7 +30,7 @@ fn scene(
 ) -> (World, ObjectId, ObjectId, Vec<ObjectId>) {
     let mut w = world(tweak);
     let m = quiet(&mut w, "PRISM", 0, 0, 0);
-    let v = spawn(&mut w, Kind::Vehicle, "VICT", 1, at(4, 0));
+    let v = spawn(&mut w, Kind::Vehicle, "QUARRY", 1, at(4, 0));
     let sup: Vec<ObjectId> = (0..k)
         .map(|i| quiet(&mut w, "PRISM", 0, -1 - i, 0))
         .collect();
@@ -82,7 +82,7 @@ fn recruitment_scales_the_masters_shot() {
 fn another_type_fires_ordinarily() {
     let mut w = world(|_| {});
     let m = quiet(&mut w, "TOWER2", 0, 0, 0);
-    let v = spawn(&mut w, Kind::Vehicle, "VICT", 1, at(4, 0));
+    let v = spawn(&mut w, Kind::Vehicle, "QUARRY", 1, at(4, 0));
     quiet(&mut w, "PRISM", 0, -1, 0);
     run_to(&mut w, 5);
     let (lost, counts) = fire(&mut w, m, v);
@@ -189,7 +189,7 @@ fn an_unpowered_supporter_supports_unless_the_quirk_is_off() {
 fn the_nearest_supporter_is_chosen() {
     let mut w = world(|r| r.sim.general.prism_support_max = Some(1));
     let m = quiet(&mut w, "PRISM", 0, 0, 0);
-    let v = spawn(&mut w, Kind::Vehicle, "VICT", 1, at(4, 0));
+    let v = spawn(&mut w, Kind::Vehicle, "QUARRY", 1, at(4, 0));
     let far = quiet(&mut w, "PRISM", 0, -4, 0);
     let near = quiet(&mut w, "PRISM", 0, -2, 0);
     run_to(&mut w, 5);
@@ -206,7 +206,7 @@ fn the_nearest_supporter_is_chosen() {
     // Equal distance: the earlier created.
     let mut w = world(|r| r.sim.general.prism_support_max = Some(1));
     let m = quiet(&mut w, "PRISM", 0, 0, 0);
-    let v = spawn(&mut w, Kind::Vehicle, "VICT", 1, at(4, 0));
+    let v = spawn(&mut w, Kind::Vehicle, "QUARRY", 1, at(4, 0));
     let first = quiet(&mut w, "PRISM", 0, -3, 0);
     let second = quiet(&mut w, "PRISM", 0, 3, 3);
     let _ = second;
@@ -334,7 +334,7 @@ fn a_zero_delay_supporter_can_be_counted_twice() {
         });
         let m1 = quiet(&mut w, "PRISM", 0, 0, 0);
         let m2 = quiet(&mut w, "PRISM", 0, 0, 2);
-        let v = spawn(&mut w, Kind::Vehicle, "VICT", 1, at(4, 1));
+        let v = spawn(&mut w, Kind::Vehicle, "QUARRY", 1, at(4, 1));
         let s = quiet(&mut w, "PRISM", 0, -1, 1);
         // The supporter is created last, so its turn comes after both masters.
         run_to(&mut w, 5);

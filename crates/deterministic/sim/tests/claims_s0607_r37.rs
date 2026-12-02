@@ -29,9 +29,9 @@ const HUMAN: HouseId = HouseId(0);
 /// - the lifter's beam gets a minimum range of 3 cells;
 /// - a slow beam weapon SlowBeam (a straight, visible projectile of speed
 ///   8) on a second lifter type SLOWLIFT;
-/// - rocket type RKT (set A, the missile-spawn flag) with long pause and
+/// - rocket type ROCKET (set A, the missile-spawn flag) with long pause and
 ///   tilt durations (rail time 60 ticks);
-/// - launcher LN1 (one RKT slot) and LN2 (two RKT slots), vehicles of the
+/// - launcher LN1 (one ROCKET slot) and LN2 (two ROCKET slots), vehicles of the
 ///   seizable fixture size with the spawner weapon Launch (30 cells);
 /// - the tower of the combat ruleset, unarmed, of strength 50000 and with a
 ///   short build-up sprite, so that it can be sold.
@@ -47,7 +47,7 @@ fn rules(tweak: impl FnOnce(&mut Ruleset)) -> Ruleset {
             minimum_range: Some(d("3")),
             speed: Some(8),
             projectile: Some("Rocket".into()),
-            warhead: Some("MAG".into()),
+            warhead: Some("MAGNETISM".into()),
             is_mag_beam: Some(true),
             ..Default::default()
         },
@@ -59,9 +59,9 @@ fn rules(tweak: impl FnOnce(&mut Ruleset)) -> Ruleset {
     r.registries
         .entry("aircraft".into())
         .or_default()
-        .push("RKT".into());
+        .push("ROCKET".into());
     r.sim.aircraft.insert(
-        "RKT".into(),
+        "ROCKET".into(),
         UnitType {
             strength: Some(40),
             speed: Some(50),
@@ -77,7 +77,7 @@ fn rules(tweak: impl FnOnce(&mut Ruleset)) -> Ruleset {
             t.strength = Some(2000);
             t.primary = Some("Launch".into());
             t.missile_spawn = Some(true);
-            t.combat.spawns = Some("RKT".into());
+            t.combat.spawns = Some("ROCKET".into());
             t.combat.spawns_number = Some(n);
             t.combat.spawn_regen_rate = Some(50);
             t.combat.spawn_reload_rate = Some(0);
@@ -102,7 +102,7 @@ fn rules(tweak: impl FnOnce(&mut Ruleset)) -> Ruleset {
     tower.econ.buildup = Some(true);
     tower.econ.buildup_frames = Some(10);
     let g = &mut r.sim.general;
-    g.v3_rocket_type = Some("RKT".into());
+    g.v3_rocket_type = Some("ROCKET".into());
     g.v3_rocket_pause_frames = Some(30);
     g.v3_rocket_tilt_frames = Some(30);
     g.v3_rocket_altitude = Some(400);
@@ -639,10 +639,10 @@ fn l19d_pending_target_cleared_with_the_quirk_off() {
 fn out_of_range_at_the_pass(delay: i32) -> Option<Scene> {
     let mut s = scene("LN1", |r| {
         r.sim.weapons.get_mut("Launch").unwrap().range = Some(d("8"));
-        r.sim.vehicles.get_mut("VICT").unwrap().speed = Some(40);
+        r.sim.vehicles.get_mut("QUARRY").unwrap().speed = Some(40);
     });
     let ln = s.ln;
-    let v = spawn(&mut s.w, Kind::Vehicle, "VICT", 0, at(0, 6));
+    let v = spawn(&mut s.w, Kind::Vehicle, "QUARRY", 0, at(0, 6));
     let tv = Target::Object(v);
     open(&mut s.w);
     assert!(order_move(&mut s.w, v, at(0, 18)));

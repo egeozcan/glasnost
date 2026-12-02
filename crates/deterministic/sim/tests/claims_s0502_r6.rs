@@ -37,7 +37,7 @@ fn at_height(w: &mut World, name: &str, kind: Kind, dx: i32, dy: i32, r: i32) ->
 // spec: S-0502 claim 4 (revision 6, answers Q-1010): on flat land a new listing qualifies exactly when r < 208 leptons; 1, 50 and 100 qualify, 208 and 250 do not, whatever the type's cruise height
 #[test]
 fn claim_4_flat_land_predicate() {
-    for name in ["JJ", "JJTALL"] {
+    for name in ["ROCKETEER", "ROCKETEERTALL"] {
         for (r, want) in [
             (1, true),
             (50, true),
@@ -59,7 +59,7 @@ fn claim_4_bridge_predicate_uses_two_heights() {
     for (r, want) in [(100, true), (416, true), (417, false), (516, false)] {
         let mut w = game();
         deck_cell(&mut w, at(0, 0));
-        let u = at_height(&mut w, "JJ", Kind::Infantry, 0, 0, r);
+        let u = at_height(&mut w, "ROCKETEER", Kind::Infantry, 0, 0, r);
         assert!(!j(&w, u).on_deck);
         assert_eq!(jump::placement_qualifies(&w, u), want, "r = {r}");
     }
@@ -70,7 +70,7 @@ fn claim_4_bridge_predicate_uses_two_heights() {
 fn claim_4_crashing_is_not_falling() {
     let mut w = game();
     deck_cell(&mut w, at(0, 0));
-    let u = at_height(&mut w, "JJ", Kind::Infantry, 0, 0, 416);
+    let u = at_height(&mut w, "ROCKETEER", Kind::Infantry, 0, 0, 416);
     js(&mut w, u).phase = Phase::Crashing;
     assert!(jump::placement_qualifies(&w, u), "crashing alone");
     w.obj_mut(u).unwrap().fall.falling = true;
@@ -79,7 +79,7 @@ fn claim_4_crashing_is_not_falling() {
         "independently falling at 416"
     );
     // Falling at a low clearance still qualifies by r < 208.
-    let low = at_height(&mut w, "JJ", Kind::Infantry, 0, 0, 100);
+    let low = at_height(&mut w, "ROCKETEER", Kind::Infantry, 0, 0, 100);
     w.obj_mut(low).unwrap().fall.falling = true;
     assert!(jump::placement_qualifies(&w, low));
 }
@@ -88,7 +88,7 @@ fn claim_4_crashing_is_not_falling() {
 #[test]
 fn claim_23_infantry_own_cell_order_is_ignored() {
     let mut w = game();
-    let u = put(&mut w, "JJ", Kind::Infantry, 0, 0, 0);
+    let u = put(&mut w, "ROCKETEER", Kind::Infantry, 0, 0, 0);
     let before = j(&w, u).clone();
     let taken = w.rng.taken();
     go(&mut w, u, at(0, 0));
@@ -111,7 +111,7 @@ fn claim_23_infantry_own_cell_order_is_ignored() {
 #[test]
 fn claim_23_the_filter_reads_the_type_flag() {
     let mut w = game();
-    let u = put(&mut w, "JJLOCO", Kind::Infantry, 0, 0, 0);
+    let u = put(&mut w, "ROCKETEERLOCOMOTOR", Kind::Infantry, 0, 0, 0);
     go(&mut w, u, at(0, 0));
     assert!(j(&w, u).moving, "accepted");
     let d = j(&w, u).dest.expect("a movement point");
@@ -122,7 +122,7 @@ fn claim_23_the_filter_reads_the_type_flag() {
 #[test]
 fn claim_23_vehicle_own_mark_excludes_its_own_cell() {
     let mut w = game();
-    let u = put(&mut w, "JV", Kind::Vehicle, 0, 0, 0);
+    let u = put(&mut w, "SKYCAR", Kind::Vehicle, 0, 0, 0);
     go(&mut w, u, at(0, 0));
     assert!(j(&w, u).moving);
     let d = j(&w, u).dest.expect("a movement point");
@@ -134,7 +134,7 @@ fn claim_23_vehicle_own_mark_excludes_its_own_cell() {
 #[test]
 fn claim_7_entering_vehicle_keeps_an_own_cell_point() {
     let mut w = game();
-    let u = put(&mut w, "JV", Kind::Vehicle, 0, 0, 0);
+    let u = put(&mut w, "SKYCAR", Kind::Vehicle, 0, 0, 0);
     go_here_entering(&mut w, u);
     assert_eq!(j(&w, u).dest.map(|d| d.cell()), Some(at(0, 0)));
     assert!(until(&mut w, 200, |w| phase(w, u) == Phase::Cruising));
@@ -144,7 +144,7 @@ fn claim_7_entering_vehicle_keeps_an_own_cell_point() {
 #[test]
 fn claim_24_effective_clear_then_suppressed_assignment() {
     let mut w = game();
-    let u = put(&mut w, "JV", Kind::Vehicle, 0, -4, 0);
+    let u = put(&mut w, "SKYCAR", Kind::Vehicle, 0, -4, 0);
     go(&mut w, u, at(8, 0));
     jump::start_in_flight(&mut w, u, Phase::Cruising, 500);
     assign_destination(&mut w, u, None);
@@ -170,7 +170,7 @@ fn claim_24_effective_clear_then_suppressed_assignment() {
 #[test]
 fn claim_24_clear_without_a_commitment_does_nothing() {
     let mut w = game();
-    let u = put(&mut w, "JV", Kind::Vehicle, 0, 0, 0);
+    let u = put(&mut w, "SKYCAR", Kind::Vehicle, 0, 0, 0);
     jump::start_in_flight(&mut w, u, Phase::Hovering, 500);
     w.obj_mut(u).unwrap().dest = Some(Target::Cell(at(3, 0)));
     js(&mut w, u).order = Some(Target::Cell(at(3, 0)));

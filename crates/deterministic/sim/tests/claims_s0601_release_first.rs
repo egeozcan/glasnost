@@ -2,7 +2,7 @@
 //! off (#292): a controller that changes owner releases all its victims
 //! first, as claim 10 does, so each release's fate decision (claim 8) reads
 //! the house the controller had while it held them. Synthetic rules on the
-//! test kit: the warhead MIND, the weapon Ray3, the vehicles CTRL3 (a
+//! test kit: the warhead MIND, the weapon Ray3, the vehicles CONTROLLER3 (a
 //! controller) and BOX; every name and number is made up.
 
 use glasnost_map::CellXY;
@@ -40,7 +40,7 @@ fn rules() -> Ruleset {
             ..Default::default()
         },
     );
-    for (name, primary) in [("CTRL3", Some("Ray3")), ("BOX", None)] {
+    for (name, primary) in [("CONTROLLER3", Some("Ray3")), ("BOX", None)] {
         let mut t = r.sim.vehicles["BUGGY"].clone();
         t.strength = Some(1000);
         t.primary = primary.map(Into::into);
@@ -73,7 +73,7 @@ fn held() -> (World, ObjectId, ObjectId) {
     let mut w = testkit::game_with_non_players(&rules(), SIZE, 1);
     w.houses[usize::from(BETA)].credits = 0;
     w.houses[usize::from(ALPHA)].credits = 5000;
-    let c = veh(&mut w, "CTRL3", BETA, 0, 0);
+    let c = veh(&mut w, "CONTROLLER3", BETA, 0, 0);
     let n = veh(&mut w, "BOX", NEUTRAL, 3, 0);
     assert!(mind::take(&mut w, c, n));
     w.obj_mut(n).unwrap().beh.queued = None;
@@ -113,7 +113,7 @@ fn switch_on_keeps_the_victims() {
     let mut r = rules();
     r.globals.quirks.mind_control_owner_change_keeps_victims = true;
     let mut w = testkit::game_with_non_players(&r, SIZE, 1);
-    let c = veh(&mut w, "CTRL3", BETA, 0, 0);
+    let c = veh(&mut w, "CONTROLLER3", BETA, 0, 0);
     let n = veh(&mut w, "BOX", NEUTRAL, 3, 0);
     assert!(mind::take(&mut w, c, n));
     mind::set_owner(&mut w, c, Some(HouseId(ALPHA)));

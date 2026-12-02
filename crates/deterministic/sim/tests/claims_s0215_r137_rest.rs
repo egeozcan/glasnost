@@ -22,8 +22,8 @@ fn register(r: &mut Ruleset, reg: &str, name: &str) {
         .push(name.into());
 }
 
-/// HUT (a building), DEPV (an unarmed vehicle that deploys into HUT) and
-/// INPL (an unarmed vehicle that deploys in place), from the unarmed BUGGY.
+/// HUT (a building), DEPLOYVAN (an unarmed vehicle that deploys into HUT) and
+/// INPLACE (an unarmed vehicle that deploys in place), from the unarmed BUGGY.
 fn rules() -> Ruleset {
     let mut r = testkit::combat_ruleset();
     register(&mut r, "buildings", "HUT");
@@ -37,12 +37,12 @@ fn rules() -> Ruleset {
     );
     let mut depv = r.sim.vehicles["BUGGY"].clone();
     depv.deploys_into = Some("HUT".into());
-    register(&mut r, "vehicles", "DEPV");
-    r.sim.vehicles.insert("DEPV".into(), depv);
+    register(&mut r, "vehicles", "DEPLOYVAN");
+    r.sim.vehicles.insert("DEPLOYVAN".into(), depv);
     let mut inpl = r.sim.vehicles["BUGGY"].clone();
     inpl.is_simple_deployer = Some(true);
-    register(&mut r, "vehicles", "INPL");
-    r.sim.vehicles.insert("INPL".into(), inpl);
+    register(&mut r, "vehicles", "INPLACE");
+    r.sim.vehicles.insert("INPLACE".into(), inpl);
     r
 }
 
@@ -72,7 +72,7 @@ fn fall_back(w: &mut World, v: ObjectId, b: Behaviour, t: ObjectId) {
 fn issue_236_row_6_unload_current_and_a_deploys_into_type_changes_nothing() {
     let mut w = game();
     let enemy = put(&mut w, "BUGGY", 1, 6, 0);
-    let v = put(&mut w, "DEPV", 0, -4, 0);
+    let v = put(&mut w, "DEPLOYVAN", 0, -4, 0);
     fall_back(&mut w, v, Behaviour::Unload, enemy);
     let o = w.obj(v).unwrap();
     assert_eq!(o.target, Some(Target::Object(enemy)), "the target is kept");
@@ -91,7 +91,7 @@ fn issue_236_row_6_unload_current_and_a_deploys_into_type_changes_nothing() {
 fn issue_236_row_6_unarmed_and_deploying_changes_nothing() {
     let mut w = game();
     let enemy = put(&mut w, "BUGGY", 1, 6, 0);
-    let v = put(&mut w, "INPL", 0, -4, 0);
+    let v = put(&mut w, "INPLACE", 0, -4, 0);
     let since = w.tick;
     w.obj_mut(v).unwrap().econ.deploy.form = Form::Deploying { since };
     fall_back(&mut w, v, Behaviour::Move, enemy);

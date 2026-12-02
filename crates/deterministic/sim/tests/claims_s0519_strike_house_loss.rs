@@ -15,8 +15,8 @@ use terror_common::*;
 #[test]
 fn a_target_lost_in_the_house_update_cancels_in_that_tick() {
     let mut w = world(|_| {});
-    let d = quiet(&mut w, Kind::Vehicle, "DESIG", 0, at(0, 0));
-    let v = quiet(&mut w, Kind::Vehicle, "VICT", 1, at(6, 0));
+    let d = quiet(&mut w, Kind::Vehicle, "MARKER", 0, at(0, 0));
+    let v = quiet(&mut w, Kind::Vehicle, "QUARRY", 1, at(6, 0));
     run_to(&mut w, 100);
     designate(&mut w, d, v);
     let jets = linked(&w, d);

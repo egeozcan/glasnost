@@ -503,7 +503,7 @@ mod garrisoned {
     use super::*;
     use glasnost_sim::structures::garrison;
 
-    /// A hut of Alpha garrisoned by one GARRI whose occupy weapon has the
+    /// A hut of Alpha garrisoned by one GARRISONER whose occupy weapon has the
     /// list T0 … T7 and, when `occupant`, the occupant animation T9 (WG,
     /// WG0 of F19 part e).
     fn garrisoned(occupant: bool) -> (World, ObjectId, ObjectId) {
@@ -515,7 +515,7 @@ mod garrisoned {
         g.projectile = Some("Bullet".into());
         let mut w = game_on(&r, Default::default());
         let hut = put(&mut w, Kind::Building, "HUT", 0, 0, 0);
-        let u = put(&mut w, Kind::Infantry, "GARRI", 0, -6, -6);
+        let u = put(&mut w, Kind::Infantry, "GARRISONER", 0, -6, -6);
         assert!(garrison::attempt(&mut w, u, hut));
         let e = put(&mut w, Kind::Vehicle, "BUGGY", 1, 3, 0);
         (w, hut, e)

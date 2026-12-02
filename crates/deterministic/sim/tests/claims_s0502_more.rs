@@ -25,7 +25,7 @@ fn claim_7_bridge_early_cruise_height() {
         let mut w = game();
         quirk(&mut w, |q| q.jumpjet_bridge_early_cruise_height = on);
         let c = at(0, 0);
-        let u = put(&mut w, "JVTALL", Kind::Vehicle, 0, 0, 0);
+        let u = put(&mut w, "SKYCARTALL", Kind::Vehicle, 0, 0, 0);
         let i = w.cells.idx(c).unwrap();
         w.cells.deck[i] = true;
         go_here_entering(&mut w, u);
@@ -47,7 +47,7 @@ fn claim_7_bridge_early_cruise_height() {
 #[test]
 fn claim_15_touchdown_refreshes_sight() {
     let mut w = game();
-    let u = put(&mut w, "JJ", Kind::Infantry, 0, -8, 0);
+    let u = put(&mut w, "ROCKETEER", Kind::Infantry, 0, -8, 0);
     testkit::run(&mut w, 3);
     let start = w.obj(u).unwrap().econ.sight.cell;
     assert!(start.is_some(), "it has sight on the ground");

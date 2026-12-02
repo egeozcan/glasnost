@@ -69,7 +69,7 @@ fn rules(player_scatter: bool) -> Ruleset {
             ..Default::default()
         },
     );
-    r.sim.infantry.get_mut("JJ").unwrap().primary = Some("Pack".into());
+    r.sim.infantry.get_mut("ROCKETEER").unwrap().primary = Some("Pack".into());
     let mut g = r.sim.vehicles.get("CART").unwrap().clone();
     g.strength = Some(2000);
     g.sight = Some(SIGHT);
@@ -104,7 +104,7 @@ fn scene(tank: &str, dx: i32, player_scatter: bool) -> (World, ObjectId, ObjectI
     testkit::run(&mut w, 4);
     let v = spawn(&mut w, Kind::Vehicle, tank, 0, mid(SIZE, 0, 0), 0);
     testkit::run(&mut w, 4);
-    let j = spawn(&mut w, Kind::Infantry, "JJ", 1, mid(SIZE, -dx, 0), 0);
+    let j = spawn(&mut w, Kind::Infantry, "ROCKETEER", 1, mid(SIZE, -dx, 0), 0);
     let (t, stale) = (w.tick, w.rules().quirks.stale_suspended_revert);
     w.obj_mut(j).unwrap().beh.force(Behaviour::Sleep, t, stale);
     jump::start_in_flight(&mut w, j, Phase::Hovering, HOVER);

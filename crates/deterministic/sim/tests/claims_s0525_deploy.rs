@@ -16,18 +16,21 @@ fn dec(s: &str) -> glasnost_rules::sim::Decimal {
     glasnost_rules::sim::Decimal(s.into())
 }
 
-/// The deploy ruleset plus IMM, a deployed infantry type that fires and is
+/// The deploy ruleset plus IMMUNEMAN, a deployed infantry type that fires and is
 /// immune to radiation, with the radiation weapon RadRifle (level 900,
 /// spread 0) in its second slot: R = trunc(900 / 3) = 300.
 fn world() -> World {
     let mut r = ruleset();
-    let mut imm = r.sim.infantry["DEPINF"].clone();
+    let mut imm = r.sim.infantry["DEPLOYTROOPER"].clone();
     imm.immune_to_radiation = Some(true);
     imm.secondary = Some("RadRifle".into());
-    r.sim.infantry.insert("IMM".into(), imm);
-    r.registries.get_mut("infantry").unwrap().push("IMM".into());
+    r.sim.infantry.insert("IMMUNEMAN".into(), imm);
+    r.registries
+        .get_mut("infantry")
+        .unwrap()
+        .push("IMMUNEMAN".into());
     r.sim.warheads.insert(
-        "RADW".into(),
+        "RADIANTGUN".into(),
         WarheadType {
             cell_spread: Some(dec("0")),
             verses: Some(vec![dec("0"); 11]),
@@ -42,7 +45,7 @@ fn world() -> World {
             range: Some(dec("4")),
             speed: Some(100),
             projectile: Some("Bullet".into()),
-            warhead: Some("RADW".into()),
+            warhead: Some("RADIANTGUN".into()),
             rad_level: Some(900),
             omni_fire: Some(true),
             ..Default::default()
@@ -73,7 +76,7 @@ fn deployed(w: &World, i: glasnost_sim::world::ObjectId) -> bool {
 }
 
 fn ready_unit(w: &mut World) -> glasnost_sim::world::ObjectId {
-    let i = put(w, "IMM", Kind::Infantry, 0, 0, 0);
+    let i = put(w, "IMMUNEMAN", Kind::Infantry, 0, 0, 0);
     deploy(w, i);
     for _ in 0..200 {
         if deployed(w, i) {

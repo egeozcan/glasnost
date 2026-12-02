@@ -1,9 +1,9 @@
 //! S-0414 claims 5, 15 and 21 and S-0605 claim 15 (#383): a passenger that
 //! its own house's defeat hits inside a transport or an absorbing building
 //! leaves its carrier at once and dies once. Synthetic rules: the test kit's
-//! combat ruleset plus BIO (an infantry absorber), NH (WALKER marked not
+//! combat ruleset plus BIOREACTOR (an infantry absorber), NH (WALKER marked not
 //! human, so its death asks for a die sequence), VAN (an unarmed two-seat
-//! BUGGY) and CTRL (a BUGGY with a takeover weapon). Every name and number
+//! BUGGY) and CONTROLLER (a BUGGY with a takeover weapon). Every name and number
 //! is invented.
 
 use glasnost_map::CellXY;
@@ -42,8 +42,8 @@ fn rules() -> Ruleset {
     };
     bio.econ.power = Some(10);
     bio.econ.extra_power = Some(25);
-    register(&mut r, "buildings", "BIO");
-    r.sim.buildings.insert("BIO".into(), bio);
+    register(&mut r, "buildings", "BIOREACTOR");
+    r.sim.buildings.insert("BIOREACTOR".into(), bio);
     let mut nh = r.sim.infantry["WALKER"].clone();
     nh.not_human = Some(true);
     register(&mut r, "infantry", "NH");
@@ -76,8 +76,8 @@ fn rules() -> Ruleset {
     );
     let mut ctrl = r.sim.vehicles["BUGGY"].clone();
     ctrl.primary = Some("Ray".into());
-    register(&mut r, "vehicles", "CTRL");
-    r.sim.vehicles.insert("CTRL".into(), ctrl);
+    register(&mut r, "vehicles", "CONTROLLER");
+    r.sim.vehicles.insert("CONTROLLER".into(), ctrl);
     r
 }
 
@@ -95,9 +95,9 @@ fn put(w: &mut World, kind: Kind, name: &str, house: u8, dx: i32, dy: i32) -> Ob
 fn absorbed_then_defeated(name: &str) -> (World, ObjectId, ObjectId) {
     let mut w = testkit::game_with(&rules(), SIZE, 7);
     testkit::run(&mut w, 2);
-    let b = put(&mut w, Kind::Building, "BIO", 0, 0, 0);
+    let b = put(&mut w, Kind::Building, "BIOREACTOR", 0, 0, 0);
     testkit::run(&mut w, 3);
-    let ctrl = put(&mut w, Kind::Vehicle, "CTRL", 0, -5, 0);
+    let ctrl = put(&mut w, Kind::Vehicle, "CONTROLLER", 0, -5, 0);
     let foe = put(&mut w, Kind::Infantry, name, 1, 4, 0);
     assert!(mind::take(&mut w, ctrl, foe));
     orders::issue(

@@ -559,12 +559,12 @@ fn claim_16b_a_deploy_click_is_refused() {
     r.registries
         .get_mut("vehicles")
         .unwrap()
-        .push("DEPCAR".into());
+        .push("DEPLOYCAR".into());
     let mut car = r.sim.vehicles["BUGGY"].clone();
     car.is_simple_deployer = Some(true);
-    r.sim.vehicles.insert("DEPCAR".into(), car);
+    r.sim.vehicles.insert("DEPLOYCAR".into(), car);
     let mut w = game_from(&r);
-    let m = testkit::spawn(&mut w, Kind::Vehicle, "DEPCAR", 0, at(0, 0), 0);
+    let m = testkit::spawn(&mut w, Kind::Vehicle, "DEPLOYCAR", 0, at(0, 0), 0);
     // Outside route mode, the click on itself deploys (S-0214 table VD row VD3).
     let on = ClickOn::Object(m);
     let plain = targeting::click(&w, A, &[m], on, Modifiers::default());

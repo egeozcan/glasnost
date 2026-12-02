@@ -13,7 +13,7 @@ use glasnost_sim::rules::Kind;
 fn issue_312_two_building_orders_in_one_tick() {
     for same in [false, true] {
         let mut w = game(&ruleset());
-        building(&mut w, "CONYARD", 0, 0, 0);
+        building(&mut w, "CONSTRUCTIONYARD", 0, 0, 0);
         ready(&mut w);
         set_credits(&mut w, 0, 1_000_000);
         let hut = t(&w, Kind::Building, "HUT");

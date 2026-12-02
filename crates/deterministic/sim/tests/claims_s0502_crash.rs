@@ -39,7 +39,7 @@ fn kill(w: &mut World, id: ObjectId) {
 
 /// A crashable vehicle cruising at 500 above flat ground.
 fn flier(w: &mut World) -> ObjectId {
-    let u = put(w, "JV", Kind::Vehicle, 0, -4, 0);
+    let u = put(w, "SKYCAR", Kind::Vehicle, 0, -4, 0);
     go(w, u, at(10, 0));
     let t = w.tick;
     w.obj_mut(u).unwrap().beh.force(Behaviour::Move, t, true);
@@ -69,7 +69,7 @@ fn claim_18_crash_start() {
     assert_eq!(w.rng.taken(), r.taken(), "the three tumbling draws");
     // Infantry with the crash flag: no tumbling draws.
     let mut w = game();
-    let i = put(&mut w, "JJCRASH", Kind::Infantry, 0, -4, 0);
+    let i = put(&mut w, "ROCKETEERCRASH", Kind::Infantry, 0, -4, 0);
     go(&mut w, i, at(10, 0));
     jump::start_in_flight(&mut w, i, Phase::Cruising, 500);
     let before = w.rng.taken();
@@ -83,10 +83,10 @@ fn claim_18_crash_start() {
     );
     // On the ground, or without the crash flag, it leaves play at once.
     let mut w = game();
-    let g = put(&mut w, "JV", Kind::Vehicle, 0, 0, 0);
+    let g = put(&mut w, "SKYCAR", Kind::Vehicle, 0, 0, 0);
     kill(&mut w, g);
     assert!(w.obj(g).is_none());
-    let plain = put(&mut w, "JJ", Kind::Infantry, 0, 2, 0);
+    let plain = put(&mut w, "ROCKETEER", Kind::Infantry, 0, 2, 0);
     go(&mut w, plain, at(10, 0));
     jump::start_in_flight(&mut w, plain, Phase::Cruising, 500);
     kill(&mut w, plain);
@@ -101,7 +101,7 @@ fn claim_18_crash_start() {
 fn s0312_claim_15_d11_h_no_crash_from_a_deck() {
     for deck in [true, false] {
         let mut w = game();
-        let g = put(&mut w, "JV", Kind::Vehicle, 0, 0, 0);
+        let g = put(&mut w, "SKYCAR", Kind::Vehicle, 0, 0, 0);
         let c = pos(&w, g).cell();
         if deck {
             let i = w.cells.idx(c).unwrap();
@@ -191,7 +191,7 @@ struct Fall {
     body: u16,
 }
 
-/// A crashable balloon-hover jumpjet vehicle BALCRASH (BALLOON with the
+/// A crashable balloon-hover jumpjet vehicle BALLOONCRASH (BALLOON with the
 /// crash flag), either ordered to a cell 18 cells east and cruising there
 /// at its full speed 14 at 400 or more (`moving`), or hovering at 500 with
 /// no order; killed, then traced from the kill to its impact.
@@ -199,14 +199,14 @@ fn balloon_fall(moving: bool) -> Vec<Fall> {
     let mut r = ruleset();
     let mut t = r.sim.vehicles["BALLOON"].clone();
     t.crashable = Some(true);
-    r.sim.vehicles.insert("BALCRASH".into(), t);
+    r.sim.vehicles.insert("BALLOONCRASH".into(), t);
     r.registries
         .get_mut("vehicles")
         .unwrap()
-        .push("BALCRASH".into());
+        .push("BALLOONCRASH".into());
     let mut w = testkit::game_with(&r, SIZE, 7);
     testkit::run(&mut w, 4);
-    let u = put(&mut w, "BALCRASH", Kind::Vehicle, 0, -4, 0);
+    let u = put(&mut w, "BALLOONCRASH", Kind::Vehicle, 0, -4, 0);
     if moving {
         let t = w.tick;
         w.obj_mut(u).unwrap().beh.force(Behaviour::Move, t, true);
@@ -294,7 +294,7 @@ fn claim_18_crash_crossing_a_deck() {
     let c = at(2, 0);
     let i = w.cells.idx(c).unwrap();
     w.cells.deck[i] = true;
-    let u = put(&mut w, "JV", Kind::Vehicle, 0, 2, 2);
+    let u = put(&mut w, "SKYCAR", Kind::Vehicle, 0, 2, 2);
     let t = w.tick;
     w.obj_mut(u).unwrap().beh.force(Behaviour::Move, t, true);
     go(&mut w, u, at(2, 2));
@@ -374,7 +374,7 @@ fn claim_18_living_crash_credits_nobody() {
 #[test]
 fn claim_3_crash_start_wakes_an_idle_hover() {
     let mut w = game();
-    let u = put(&mut w, "JV", Kind::Vehicle, 0, 0, 0);
+    let u = put(&mut w, "SKYCAR", Kind::Vehicle, 0, 0, 0);
     jump::start_in_flight(&mut w, u, Phase::Hovering, 500);
     assert!(!jump::moving(&w, u));
     kill(&mut w, u);
@@ -438,8 +438,8 @@ fn claim_20_balloon_hover_firing_states() {
 fn claim_20_infantry_firing_states() {
     let mut w = game();
     let t = put(&mut w, "CART", Kind::Vehicle, 1, 2, 0);
-    let a = put(&mut w, "JJTURN", Kind::Infantry, 0, 0, 0);
-    let b = put(&mut w, "JJ", Kind::Infantry, 0, 0, 2);
+    let a = put(&mut w, "ROCKETEERTURN", Kind::Infantry, 0, 0, 0);
+    let b = put(&mut w, "ROCKETEER", Kind::Infantry, 0, 0, 2);
     for u in [a, b] {
         go(&mut w, u, at(6, 0));
         jump::start_in_flight(&mut w, u, Phase::Ascending, 100);
@@ -459,11 +459,11 @@ fn claim_20_infantry_firing_states() {
 #[test]
 fn state_is_saved_and_hashed() {
     let mut w = game();
-    let a = put(&mut w, "JJ", Kind::Infantry, 0, -8, 0);
+    let a = put(&mut w, "ROCKETEER", Kind::Infantry, 0, -8, 0);
     go(&mut w, a, at(8, 0));
-    let b = put(&mut w, "JV", Kind::Vehicle, 0, -8, 4);
+    let b = put(&mut w, "SKYCAR", Kind::Vehicle, 0, -8, 4);
     jump::start_in_flight(&mut w, b, Phase::Hovering, 500);
-    let c = put(&mut w, "JJ", Kind::Infantry, 0, 8, 4);
+    let c = put(&mut w, "ROCKETEER", Kind::Infantry, 0, 8, 4);
     go(&mut w, c, at(8, 4));
     jump::start_in_flight(&mut w, c, Phase::Descending, 50);
     testkit::run(&mut w, 30);

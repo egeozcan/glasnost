@@ -29,7 +29,7 @@ fn dec(s: &str) -> Option<Decimal> {
     Some(Decimal(s.into()))
 }
 
-/// The rocket type RKB (set B) and the launcher LNC (four RKB slots, so
+/// The rocket type ROCKETB (set B) and the launcher LAUNCHERC (four ROCKETB slots, so
 /// the 9-tick launch spacing keeps one launch a pass); the aircraft HAWK
 /// (no missile-spawn flag) and HAWKF (the flag, not a rocket type); the
 /// carriers CAR1 (one HAWK slot), CAR2 (two HAWK slots) and CARF (two
@@ -42,10 +42,10 @@ fn rules() -> Ruleset {
     let push = |r: &mut Ruleset, reg: &str, n: &str| {
         r.registries.entry(reg.into()).or_default().push(n.into());
     };
-    for n in ["RKA", "RKB", "HAWK", "HAWKF"] {
+    for n in ["ROCKETA", "ROCKETB", "HAWK", "HAWKF"] {
         push(&mut r, "aircraft", n);
     }
-    for n in ["LNC", "CAR1", "CAR2", "CARF", "VICTIM"] {
+    for n in ["LAUNCHERC", "CAR1", "CAR2", "CARF", "VICTIM"] {
         push(&mut r, "vehicles", n);
     }
     let rocket = |speed| UnitType {
@@ -83,11 +83,12 @@ fn rules() -> Ruleset {
         t
     };
     let s = &mut r.sim;
-    s.aircraft.insert("RKA".into(), rocket(50));
-    s.aircraft.insert("RKB".into(), rocket(40));
+    s.aircraft.insert("ROCKETA".into(), rocket(50));
+    s.aircraft.insert("ROCKETB".into(), rocket(40));
     s.aircraft.insert("HAWK".into(), hawk(false));
     s.aircraft.insert("HAWKF".into(), hawk(true));
-    s.vehicles.insert("LNC".into(), launcher("RKB", 4, true));
+    s.vehicles
+        .insert("LAUNCHERC".into(), launcher("ROCKETB", 4, true));
     s.vehicles.insert("CAR1".into(), launcher("HAWK", 1, false));
     s.vehicles.insert("CAR2".into(), launcher("HAWK", 2, false));
     s.vehicles
@@ -116,8 +117,8 @@ fn rules() -> Ruleset {
         },
     );
     let g = &mut s.general;
-    g.v3_rocket_type = Some("RKA".into());
-    g.d_misl_type = Some("RKB".into());
+    g.v3_rocket_type = Some("ROCKETA".into());
+    g.d_misl_type = Some("ROCKETB".into());
     g.v3_rocket_pause_frames = Some(4);
     g.v3_rocket_tilt_frames = Some(10);
     g.v3_rocket_altitude = Some(600);
@@ -231,13 +232,13 @@ fn lose(w: &mut World, r: &Ruleset, id: ObjectId, how: Loss) {
     }
 }
 
-/// LNC with its first missile preparing at a WALKER (`first`), and a
+/// LAUNCHERC with its first missile preparing at a WALKER (`first`), and a
 /// second shot at a VICTIM (`second`) waiting as the pending target:
-/// scenario R7 part f's set-up. Returns the world, LNC, the preparing
+/// scenario R7 part f's set-up. Returns the world, LAUNCHERC, the preparing
 /// missile, `first` and `second`.
 fn lnc_with_pending(r: &Ruleset) -> (World, ObjectId, ObjectId, ObjectId, ObjectId) {
     let mut w = testkit::game_with(r, SIZE, 7);
-    let lnc = put(&mut w, Kind::Vehicle, "LNC", 0, 0, 0);
+    let lnc = put(&mut w, Kind::Vehicle, "LAUNCHERC", 0, 0, 0);
     let first = put(&mut w, Kind::Infantry, "WALKER", 1, 8, 0);
     let second = put(&mut w, Kind::Vehicle, "VICTIM", 1, 8, 4);
     let x = controller(&w, lnc).slots[0].object.unwrap();

@@ -94,7 +94,7 @@ fn weapon(r: &mut Ruleset, name: &str, warhead_name: &str, damage: i32, projecti
 
 /// The rules of this file:
 /// - warhead `H` (0 against *light*, S-0304 V1's test warhead) with weapon
-///   `W`, vehicle `DEF` (primary `W`) and vehicle `TARGET` (class *light*,
+///   `W`, vehicle `GUARDIAN` (primary `W`) and vehicle `TARGET` (class *light*,
 ///   unarmed);
 /// - warhead `PLAIN` (1 everywhere) with weapon `Plain` (the testkit's
 ///   invisible `Bullet`, which is not anti-air); weapon `AirOnly` (an
@@ -103,14 +103,14 @@ fn weapon(r: &mut Ruleset, name: &str, warhead_name: &str, damage: i32, projecti
 ///   parasite warhead) with weapon `Latch`;
 /// - vehicles `GUN` (primary `Plain`), `SKY` (primary `AirOnly`), `BARE`
 ///   (no weapon), `LEECH` (primary `Latch`), `PLAINV` (class *heavy*,
-///   unarmed), `TELE` (the teleporting locomotor, primary `AirOnly`);
+///   unarmed), `TELEPORTER` (the teleporting locomotor, primary `AirOnly`);
 /// - infantry `MEDIC` (primary `Mend0`), `HURT` (class *light*), `GRUNT`
 ///   (unarmed, class *heavy*).
 fn rules() -> Ruleset {
     let mut r = testkit::combat_ruleset();
     warhead(&mut r, "H", |h| h.verses = only(LIGHT, "0"));
     weapon(&mut r, "W", "H", 20, "Bullet");
-    vehicle(&mut r, "DEF", |t| t.primary = Some("W".into()));
+    vehicle(&mut r, "GUARDIAN", |t| t.primary = Some("W".into()));
     vehicle(&mut r, "TARGET", |t| {
         t.combat.armor = Some(ArmourClass::Light)
     });
@@ -137,7 +137,7 @@ fn rules() -> Ruleset {
     vehicle(&mut r, "PLAINV", |t| {
         t.combat.armor = Some(ArmourClass::Heavy)
     });
-    vehicle(&mut r, "TELE", |t| {
+    vehicle(&mut r, "TELEPORTER", |t| {
         t.primary = Some("AirOnly".into());
         t.locomotor = Some(Locomotor::Teleport);
         t.harvester = Some(false);
@@ -402,7 +402,7 @@ fn an_infantry_healer_lifter_drops_its_gripped_vehicle_and_keeps_the_grip() {
 fn p10a_a_materialising_holder_keeps_its_refused_target_until_the_phase_in_ends() {
     for phasing in [false, true] {
         let mut w = game();
-        let tele = put(&mut w, Kind::Vehicle, "TELE", ALPHA, -1, 0);
+        let tele = put(&mut w, Kind::Vehicle, "TELEPORTER", ALPHA, -1, 0);
         while w.tick.rem_euclid(PERIOD) != 6 {
             step(&mut w);
         }
@@ -446,7 +446,7 @@ fn p10a_a_materialising_holder_keeps_its_refused_target_until_the_phase_in_ends(
 fn v1_4b_a_countdown_that_runs_out_in_a_check_tick_drops_in_that_tick() {
     for late in [0, 1] {
         let mut w = game();
-        let d = put(&mut w, Kind::Vehicle, "DEF", ALPHA, -1, 0);
+        let d = put(&mut w, Kind::Vehicle, "GUARDIAN", ALPHA, -1, 0);
         let x = put(&mut w, Kind::Vehicle, "TARGET", BETA, 2, 0);
         while w.tick.rem_euclid(PERIOD) != 2 {
             step(&mut w);

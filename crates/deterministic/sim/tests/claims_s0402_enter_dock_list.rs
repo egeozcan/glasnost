@@ -28,14 +28,14 @@ fn enter(w: &mut World, h: ObjectId, b: ObjectId) {
     ));
 }
 
-// spec: S-0402 Terms (a refinery is any building of a dock type of the harvester in question) and claim 2 (an enter order on a refinery starts docking directly): HARV's dock list is REFN only; HUT is a plain building
+// spec: S-0402 Terms (a refinery is any building of a dock type of the harvester in question) and claim 2 (an enter order on a refinery starts docking directly): HARVESTER's dock list is REFINERY only; HUT is a plain building
 #[test]
 fn issue_267_enter_order_on_a_plain_building_takes_no_refinery_contact() {
     let mut r = ruleset();
-    r.sim.vehicles.get_mut("HARV").unwrap().econ.dock = Some(vec!["REFN".into()]);
+    r.sim.vehicles.get_mut("HARVESTER").unwrap().econ.dock = Some(vec!["REFINERY".into()]);
     let mut w = game(&r);
     let hut = place_building(&mut w, "HUT", 0, at(-6, -1));
-    let h = place_vehicle(&mut w, "HARV", 0, at(0, 2), 0);
+    let h = place_vehicle(&mut w, "HARVESTER", 0, at(0, 2), 0);
     enter(&mut w, h, hut);
     testkit::run(&mut w, 100);
     let holders = harvest::docked(&w, hut);
@@ -48,14 +48,14 @@ fn issue_267_enter_order_on_a_plain_building_takes_no_refinery_contact() {
     );
 }
 
-// spec: S-0402 Terms (a refinery is any building of a dock type of the harvester; only a dock-unload refinery directs a harvester to its docking cell) and claim 2: REF2 has the dock-unload flag but is not in HARV's dock list
+// spec: S-0402 Terms (a refinery is any building of a dock type of the harvester; only a dock-unload refinery directs a harvester to its docking cell) and claim 2: REFINER2 has the dock-unload flag but is not in HARVESTER's dock list
 #[test]
 fn issue_267_enter_order_on_a_dock_unload_building_outside_the_dock_list_does_not_unload() {
     let mut r = ruleset();
-    r.sim.vehicles.get_mut("HARV").unwrap().econ.dock = Some(vec!["REFN".into()]);
+    r.sim.vehicles.get_mut("HARVESTER").unwrap().econ.dock = Some(vec!["REFINERY".into()]);
     let mut w = game(&r);
-    let ref2 = place_building(&mut w, "REF2", 0, at(-6, -1));
-    let h = place_vehicle(&mut w, "HARV", 0, at(0, 2), 0);
+    let ref2 = place_building(&mut w, "REFINER2", 0, at(-6, -1));
+    let h = place_vehicle(&mut w, "HARVESTER", 0, at(0, 2), 0);
     w.obj_mut(h).unwrap().econ.harvest = Some(HarvestState {
         load: vec![5, 0],
         ..Default::default()
@@ -77,8 +77,8 @@ fn issue_267_enter_order_on_a_dock_unload_building_outside_the_dock_list_does_no
 fn issue_267_control_enter_order_on_a_dock_type_takes_contact() {
     let r = ruleset();
     let mut w = game(&r);
-    let refn = place_building(&mut w, "REFN", 0, at(-6, -1));
-    let h = place_vehicle(&mut w, "HARV", 0, at(0, 2), 0);
+    let refn = place_building(&mut w, "REFINERY", 0, at(-6, -1));
+    let h = place_vehicle(&mut w, "HARVESTER", 0, at(0, 2), 0);
     enter(&mut w, h, refn);
     testkit::run(&mut w, 30);
     assert_eq!(w.obj(h).unwrap().contact, Some(refn));

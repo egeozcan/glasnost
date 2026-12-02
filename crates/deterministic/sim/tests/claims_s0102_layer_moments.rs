@@ -34,8 +34,8 @@ fn tick(w: &mut World) {
 #[test]
 fn claim_4_jumpjet_steps_are_checks() {
     let mut w = game();
-    let u = put(&mut w, "JJ", Kind::Infantry, 0, 0, 0);
-    let idle = put(&mut w, "JJ", Kind::Infantry, 0, 0, 4);
+    let u = put(&mut w, "ROCKETEER", Kind::Infantry, 0, 0, 0);
+    let idle = put(&mut w, "ROCKETEER", Kind::Infantry, 0, 0, 4);
     go(&mut w, u, at(12, 0));
     let mut climbing = 0;
     for _ in 0..120 {
@@ -59,7 +59,7 @@ fn claim_4_jumpjet_steps_are_checks() {
 #[test]
 fn claim_4_jumpjet_crash_ticks_are_refiles() {
     let mut w = game();
-    let u = put(&mut w, "JV", Kind::Vehicle, 0, -4, 0);
+    let u = put(&mut w, "SKYCAR", Kind::Vehicle, 0, -4, 0);
     go(&mut w, u, at(10, 0));
     let t = w.tick;
     w.obj_mut(u).unwrap().beh.force(Behaviour::Move, t, true);
@@ -84,7 +84,7 @@ fn claim_4_jumpjet_crash_ticks_are_refiles() {
 #[test]
 fn claim_4_fall_start_and_fall_checks() {
     let mut w = game();
-    let u = put(&mut w, "JJ", Kind::Infantry, 0, 0, 0);
+    let u = put(&mut w, "ROCKETEER", Kind::Infantry, 0, 0, 0);
     w.obj_mut(u).unwrap().pos.z += 900;
     w.effects.clear();
     fall::start(&mut w, u, true);

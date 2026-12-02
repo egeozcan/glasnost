@@ -11,7 +11,7 @@ use glasnost_sim::testkit;
 use glasnost_sim::world::{ObjectId, Target, World};
 use harvest_common::*;
 
-/// REFN's docking cell when its top-left cell is (−6, −1): (3, 1) from it
+/// REFINERY's docking cell when its top-left cell is (−6, −1): (3, 1) from it
 /// (S-0402 claim 10).
 fn dock_cell() -> CellXY {
     at(-3, 0)
@@ -23,15 +23,15 @@ fn unblock(w: &mut World) {
     }
 }
 
-/// A human-owned harvester on REFN's docking cell, without contact, with
+/// A human-owned harvester on REFINERY's docking cell, without contact, with
 /// *harvest* current, nothing queued and a processing timer that has not
 /// expired, heading for `goal`.
 fn harvesting(goal: CellXY) -> (World, ObjectId) {
     let r = ruleset();
     let mut w = game(&r);
     unblock(&mut w);
-    place_building(&mut w, "REFN", 0, at(-6, -1));
-    let h = place_vehicle(&mut w, "HARV", 0, dock_cell(), 0);
+    place_building(&mut w, "REFINERY", 0, at(-6, -1));
+    let h = place_vehicle(&mut w, "HARVESTER", 0, dock_cell(), 0);
     let t = w.tick;
     let o = w.obj_mut(h).unwrap();
     o.beh.current = Some(Behaviour::Harvest);

@@ -38,10 +38,10 @@ fn pad_type(docks: i32, offsets: Option<Vec<[i32; 3]>>) -> glasnost_rules::sim::
     pad
 }
 
-/// The ruleset: the pad APAD (an aircraft factory, helipad and reload pad
+/// The ruleset: the pad AIRSTRIP (an aircraft factory, helipad and reload pad
 /// with `docks` docking places and the displacements `offsets`, a 2 × 2
 /// foundation); JET (armed, landable, not pad-bound, 2 rounds of the weapon
-/// Agm, docking at APAD); BOUND (as JET, pad-bound); TANK (a ground vehicle
+/// Agm, docking at AIRSTRIP); BOUND (as JET, pad-bound); TANK (a ground vehicle
 /// of the test house, for an occupant F7 refuses).
 fn rules_with(docks: i32, offsets: Option<Vec<[i32; 3]>>) -> Ruleset {
     let mut r = econ_common::ruleset();
@@ -49,10 +49,10 @@ fn rules_with(docks: i32, offsets: Option<Vec<[i32; 3]>>) -> Ruleset {
     r.sim.weapons.extend(c.sim.weapons.clone());
     r.sim.projectiles.extend(c.sim.projectiles.clone());
     r.sim.warheads.extend(c.sim.warheads.clone());
-    push(&mut r, "buildings", "APAD");
+    push(&mut r, "buildings", "AIRSTRIP");
     r.sim
         .buildings
-        .insert("APAD".into(), pad_type(docks, offsets));
+        .insert("AIRSTRIP".into(), pad_type(docks, offsets));
     r.sim.weapons.insert(
         "Agm".into(),
         WeaponType {
@@ -79,7 +79,7 @@ fn rules_with(docks: i32, offsets: Option<Vec<[i32; 3]>>) -> Ruleset {
         };
         u.combat.ammo = Some(2);
         u.econ.landable = Some(true);
-        u.econ.dock = Some(vec!["APAD".into()]);
+        u.econ.dock = Some(vec!["AIRSTRIP".into()]);
         u
     };
     push(&mut r, "aircraft", "JET");
@@ -162,7 +162,7 @@ fn service(w: &World, k: ObjectId) -> Option<i32> {
 /// with no contact. Returns (world, P, A).
 fn without_contact(r: &Ruleset, name: &str) -> (World, ObjectId, ObjectId) {
     let mut w = game(r);
-    let k = building(&mut w, "APAD", 0, 0, 0);
+    let k = building(&mut w, "AIRSTRIP", 0, 0, 0);
     ready(&mut w);
     let a = put(&mut w, name, 8, 0);
     step(&mut w);
@@ -257,7 +257,7 @@ fn sell_order(w: &mut World, k: ObjectId) -> i32 {
 /// (world, P, A).
 fn grounded_in_contact(r: &Ruleset, name: &str) -> (World, ObjectId, ObjectId) {
     let mut w = game(r);
-    let k = building(&mut w, "APAD", 0, 0, 0);
+    let k = building(&mut w, "AIRSTRIP", 0, 0, 0);
     ready(&mut w);
     let a = put(&mut w, name, 8, 0);
     step(&mut w);

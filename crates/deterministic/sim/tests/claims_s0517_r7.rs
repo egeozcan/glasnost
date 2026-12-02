@@ -33,7 +33,7 @@ fn until(w: &mut World, max: i32, f: impl Fn(&World) -> bool) -> bool {
 /// A landing-first vehicle hovering over its cell `(dx, dy)` with a movement
 /// commitment and the point of a completed flight.
 fn hovering_committed(w: &mut World, dx: i32, dy: i32) -> ObjectId {
-    let v = put(w, "DLAND0", Kind::Vehicle, 0, dx, dy);
+    let v = put(w, "DROPLANDER0", Kind::Vehicle, 0, dx, dy);
     jump::start_in_flight(w, v, Phase::Hovering, 300);
     commit_here(w, v);
     v
@@ -109,7 +109,7 @@ fn claim_5_a_suppressed_assignment_keeps_the_preceding_point() {
 #[test]
 fn claim_5_no_commitment_the_request_does_not_wake_an_idle_hover() {
     let mut w = game();
-    let v = put(&mut w, "DLAND0", Kind::Vehicle, 0, 0, 0);
+    let v = put(&mut w, "DROPLANDER0", Kind::Vehicle, 0, 0, 0);
     jump::start_in_flight(&mut w, v, Phase::Hovering, 300);
     assert!(!j(&w, v).moving);
     let h = height(&w, v);

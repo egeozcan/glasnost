@@ -126,7 +126,7 @@ fn a_lift_fall_crushes_silently_but_its_impact_makes_a_burning_walker() {
     // Part 1: the fall ends on an infantry unit, which is crushed silently.
     let mut w = world(tweak);
     let l = spawn(&mut w, Kind::Vehicle, "LIFTER", 0, at(0, 0));
-    let v = spawn(&mut w, Kind::Vehicle, "VICT", 1, at(6, 0));
+    let v = spawn(&mut w, Kind::Vehicle, "QUARRY", 1, at(6, 0));
     let under = spawn(&mut w, Kind::Infantry, "FRAIL", 0, at(3, 0));
     beam(&mut w, l, v);
     assert!(lift::seized(&w, v));
@@ -155,8 +155,8 @@ fn a_lift_fall_crushes_silently_but_its_impact_makes_a_burning_walker() {
     // in the next cell, which burns.
     let mut w = world(tweak);
     let l = spawn(&mut w, Kind::Vehicle, "LIFTER", 0, at(0, 0));
-    let v = spawn(&mut w, Kind::Vehicle, "VICT", 1, at(6, 0));
-    spawn(&mut w, Kind::Vehicle, "VICT", 0, at(3, 0));
+    let v = spawn(&mut w, Kind::Vehicle, "QUARRY", 1, at(6, 0));
+    spawn(&mut w, Kind::Vehicle, "QUARRY", 0, at(3, 0));
     let near = spawn(&mut w, Kind::Infantry, "FRAIL", 0, at(3, 1));
     beam(&mut w, l, v);
     assert!(run_until(&mut w, 400, |w| w
@@ -548,10 +548,10 @@ mod drain_pairs {
     /// The combat ruleset with:
     /// - DISC, a balloon-hovering jumpjet whose secondary SUCKER is a
     ///   draining weapon (vertical projectile DROP);
-    /// - PLANT (output 100, drainable); DEF (drain 20, needs power);
+    /// - PLANT (output 100, drainable); GUARDIAN (drain 20, needs power);
     /// - ABS, an infantry absorber with no base output and an extra output
     ///   of 40 per passenger, drainable;
-    /// - GRND, a recycling building of a resource-destination type with a
+    /// - GROUNDER, a recycling building of a resource-destination type with a
     ///   drain of 10, drainable;
     /// - BUNK, a tank bunker with no impassable rows, drainable;
     /// - payouts every 10 ticks of 25 credits.
@@ -601,7 +601,7 @@ mod drain_pairs {
             t.econ.power = Some(100);
             t.combat.drainable = Some(true);
         });
-        building(&mut r, "DEF", |t| {
+        building(&mut r, "GUARDIAN", |t| {
             t.econ.power = Some(-20);
             t.powered = Some(true);
         });
@@ -613,7 +613,7 @@ mod drain_pairs {
             t.econ.extra_power = Some(40);
             t.combat.drainable = Some(true);
         });
-        building(&mut r, "GRND", |t| {
+        building(&mut r, "GROUNDER", |t| {
             t.grinding = Some(true);
             t.econ.power = Some(-10);
             t.econ.resource_destination = Some(true);
@@ -737,7 +737,7 @@ mod drain_pairs {
     fn a_drained_plant_stops_the_defences_until_the_disc_dies() {
         let mut w = game();
         let plant = put(&mut w, Kind::Building, "PLANT", BETA, 0, 0);
-        let def = put(&mut w, Kind::Building, "DEF", BETA, 6, 0);
+        let def = put(&mut w, Kind::Building, "GUARDIAN", BETA, 6, 0);
         testkit::run(&mut w, 2);
         assert_eq!(output(&w, BETA), 100);
         assert!(econ::power::in_operation(&w, def));
@@ -761,7 +761,7 @@ mod drain_pairs {
     fn a_drained_absorber_blacks_out_only_with_passengers() {
         let mut w = game();
         let plant = put(&mut w, Kind::Building, "PLANT", BETA, 6, 0);
-        let def = put(&mut w, Kind::Building, "DEF", BETA, 6, 4);
+        let def = put(&mut w, Kind::Building, "GUARDIAN", BETA, 6, 4);
         let abs = put(&mut w, Kind::Building, "ABS", BETA, 0, 0);
         testkit::run(&mut w, 2);
         let d = drain_with_disc(&mut w, abs);
@@ -821,8 +821,8 @@ mod drain_pairs {
     #[test]
     fn a_drained_grinder_pays_and_cannot_be_sold() {
         let mut w = game();
-        let own = put(&mut w, Kind::Building, "GRND", ALPHA, -8, 0);
-        let g = put(&mut w, Kind::Building, "GRND", BETA, 0, 0);
+        let own = put(&mut w, Kind::Building, "GROUNDER", ALPHA, -8, 0);
+        let g = put(&mut w, Kind::Building, "GROUNDER", BETA, 0, 0);
         let d = drain_with_disc(&mut w, g);
         assert_eq!(
             grinder::answer(&w, own, d),
@@ -898,7 +898,7 @@ mod drain_pairs {
     #[test]
     fn a_drained_grinder_still_recycles_for_its_owner() {
         let mut w = game();
-        let g = put(&mut w, Kind::Building, "GRND", BETA, 0, 0);
+        let g = put(&mut w, Kind::Building, "GROUNDER", BETA, 0, 0);
         let u = put(&mut w, Kind::Infantry, "MEAT", BETA, 5, 0);
         testkit::run(&mut w, 2);
         let d = drain_with_disc(&mut w, g);
@@ -994,12 +994,12 @@ mod mutator_pairs {
 
     /// The combat ruleset with: the takeover warhead MIND and its weapon
     /// Ray3 (room for three victims) on infantry CLONE; GRUNT (unarmed
-    /// infantry, also the made type); TGT (an unarmed vehicle of strength
-    /// 30 000) and GATT (a turreted armed vehicle, bunker-eligible); BIO (an
-    /// infantry absorber for three) and BUNK (a tank bunker); MAGL (a
+    /// infantry, also the made type); TARGETED (an unarmed vehicle of strength
+    /// 30 000) and GATLINGTANK (a turreted armed vehicle, bunker-eligible); BIOREACTOR (an
+    /// infantry absorber for three) and BUNK (a tank bunker); MAGNETLIFTER (a
     /// lifter whose beam MagRay seizes vehicles); and the mutation values:
-    /// cell mode, the cell warhead MUT (infantry-death kind 9), the
-    /// conversion animation MUTA (index 0, four frames) making GRUNT.
+    /// cell mode, the cell warhead MUTANT (infantry-death kind 9), the
+    /// conversion animation MUTAGEN (index 0, four frames) making GRUNT.
     pub(super) fn rules() -> Ruleset {
         let mut r = testkit::combat_ruleset();
         let ones = || Some(vec![dec("1"); 11]);
@@ -1013,7 +1013,7 @@ mod mutator_pairs {
                 },
             ),
             (
-                "MUT",
+                "MUTANT",
                 WarheadType {
                     verses: ones(),
                     inf_death: Some(9),
@@ -1021,7 +1021,7 @@ mod mutator_pairs {
                 },
             ),
             (
-                "LIFTWH",
+                "LIFTHEAD",
                 WarheadType {
                     verses: ones(),
                     is_locomotor: Some(true),
@@ -1032,7 +1032,7 @@ mod mutator_pairs {
         ] {
             r.sim.warheads.insert(n.into(), wh);
         }
-        for (n, wh, dmg, mag) in [("Ray3", "MIND", 3, false), ("MagRay", "LIFTWH", 50, true)] {
+        for (n, wh, dmg, mag) in [("Ray3", "MIND", 3, false), ("MagRay", "LIFTHEAD", 50, true)] {
             r.sim.weapons.insert(
                 n.into(),
                 WeaponType {
@@ -1063,7 +1063,11 @@ mod mutator_pairs {
         let mut magl: UnitType = r.sim.vehicles["BUGGY"].clone();
         magl.strength = Some(1000);
         magl.primary = Some("MagRay".into());
-        for (n, t) in [("TGT", tgt), ("GATT", gatt), ("MAGL", magl)] {
+        for (n, t) in [
+            ("TARGETED", tgt),
+            ("GATLINGTANK", gatt),
+            ("MAGNETLIFTER", magl),
+        ] {
             register(&mut r, "vehicles", n);
             r.sim.vehicles.insert(n.into(), t);
         }
@@ -1082,13 +1086,13 @@ mod mutator_pairs {
             number_impassable_rows: Some(0),
             ..Default::default()
         };
-        for (n, b) in [("BIO", bio), ("BUNK", bunk)] {
+        for (n, b) in [("BIOREACTOR", bio), ("BUNK", bunk)] {
             register(&mut r, "buildings", n);
             r.sim.buildings.insert(n.into(), b);
         }
-        register(&mut r, "animations", "MUTA");
+        register(&mut r, "animations", "MUTAGEN");
         r.sim.animations.insert(
-            "MUTA".into(),
+            "MUTAGEN".into(),
             AnimationType {
                 make_infantry: Some(0),
                 frame_count: Some(4),
@@ -1097,8 +1101,8 @@ mod mutator_pairs {
         );
         let g = &mut r.sim.general.superweapons;
         g.mutate_explosion = Some(false);
-        g.mutate_warhead = Some("MUT".into());
-        g.infantry_mutate = Some("MUTA".into());
+        g.mutate_warhead = Some("MUTANT".into());
+        g.infantry_mutate = Some("MUTAGEN".into());
         g.anim_to_infantry = Some(vec!["GRUNT".into()]);
         r
     }
@@ -1188,7 +1192,7 @@ mod mutator_pairs {
         let mut w = testkit::game_with(&rules(), SIZE, 1);
         let clone = put(&mut w, Kind::Infantry, "CLONE", ALPHA, -6, 0);
         let grunt = put(&mut w, Kind::Infantry, "GRUNT", BETA, 0, 0);
-        let tgt = put(&mut w, Kind::Vehicle, "TGT", BETA, -6, 4);
+        let tgt = put(&mut w, Kind::Vehicle, "TARGETED", BETA, -6, 4);
         // Both are taken at once, before the controller's own fire can.
         assert!(mind::take(&mut w, clone, grunt));
         assert!(mind::take(&mut w, clone, tgt));
@@ -1230,7 +1234,7 @@ mod mutator_pairs {
     fn a_launch_on_a_tank_bunker_leaves_it_and_its_vehicle() {
         let mut w = testkit::game_with(&rules(), SIZE, 1);
         let b = put(&mut w, Kind::Building, "BUNK", ALPHA, 0, 0);
-        let g = put(&mut w, Kind::Vehicle, "GATT", ALPHA, 6, 1);
+        let g = put(&mut w, Kind::Vehicle, "GATLINGTANK", ALPHA, 6, 1);
         testkit::run(&mut w, 5);
         click(&mut w, ALPHA, &[g], b);
         assert!(
@@ -1255,7 +1259,7 @@ mod mutator_pairs {
     #[test]
     fn a_launch_on_an_absorber_spares_its_passenger_and_takes_an_entrant() {
         let mut w = testkit::game_with(&rules(), SIZE, 1);
-        let bio = put(&mut w, Kind::Building, "BIO", ALPHA, 0, 0);
+        let bio = put(&mut w, Kind::Building, "BIOREACTOR", ALPHA, 0, 0);
         let inside = put(&mut w, Kind::Infantry, "GRUNT", ALPHA, 4, 0);
         testkit::run(&mut w, 5);
         click(&mut w, ALPHA, &[inside], bio);
@@ -1285,8 +1289,8 @@ mod mutator_pairs {
     #[test]
     fn a_launch_under_a_seized_vehicle_takes_only_the_infantry() {
         let mut w = testkit::game_with(&rules(), SIZE, 1);
-        let v = put(&mut w, Kind::Vehicle, "TGT", ALPHA, 6, 0);
-        let l = put(&mut w, Kind::Vehicle, "MAGL", BETA, -2, 0);
+        let v = put(&mut w, Kind::Vehicle, "TARGETED", ALPHA, 6, 0);
+        let l = put(&mut w, Kind::Vehicle, "MAGNETLIFTER", BETA, -2, 0);
         testkit::run(&mut w, 5);
         orders::issue(
             &mut w,
@@ -1331,8 +1335,8 @@ mod dominator_pairs {
     const ALPHA: u8 = 0;
     const BETA: u8 = 1;
 
-    /// The mutator pairs' ruleset (the controller CLONE, GRUNT, TGT,
-    /// GATT, the absorber BIO and the bunker BUNK) with the domination
+    /// The mutator pairs' ruleset (the controller CLONE, GRUNT, TARGETED,
+    /// GATLINGTANK, the absorber BIOREACTOR and the bunker BUNK) with the domination
     /// values: lead-in LEAD (four frames) swept at stage 0, sweep SWEEP
     /// (four frames), capture range 1, no warhead (no damage).
     pub(super) fn rules() -> Ruleset {
@@ -1436,9 +1440,9 @@ mod dominator_pairs {
         // outside it; Alpha's controller far outside holds Beta's unit
         // inside it.
         let c_in = put(&mut w, Kind::Infantry, "CLONE", BETA, 0, 0);
-        let v_out = put(&mut w, Kind::Vehicle, "TGT", ALPHA, 10, 8);
+        let v_out = put(&mut w, Kind::Vehicle, "TARGETED", ALPHA, 10, 8);
         let c_out = put(&mut w, Kind::Infantry, "CLONE", ALPHA, -10, -8);
-        let v_in = put(&mut w, Kind::Vehicle, "TGT", BETA, 1, 0);
+        let v_in = put(&mut w, Kind::Vehicle, "TARGETED", BETA, 1, 0);
         assert!(mind::take(&mut w, c_in, v_out));
         assert!(mind::take(&mut w, c_out, v_in));
         let taken = dominate(&mut w, ALPHA, at(0, 0));
@@ -1469,7 +1473,7 @@ mod dominator_pairs {
     fn a_domination_takes_a_bunkered_vehicle_and_leaves_the_link() {
         let mut w = testkit::game_with(&rules(), SIZE, 1);
         let b = put(&mut w, Kind::Building, "BUNK", BETA, 0, 0);
-        let g = put(&mut w, Kind::Vehicle, "GATT", BETA, 6, 1);
+        let g = put(&mut w, Kind::Vehicle, "GATLINGTANK", BETA, 6, 1);
         testkit::run(&mut w, 5);
         click(&mut w, BETA, &[g], b);
         assert!(
@@ -1494,7 +1498,7 @@ mod dominator_pairs {
     #[test]
     fn a_domination_spares_an_absorbed_passenger() {
         let mut w = testkit::game_with(&rules(), SIZE, 1);
-        let bio = put(&mut w, Kind::Building, "BIO", BETA, 0, 0);
+        let bio = put(&mut w, Kind::Building, "BIOREACTOR", BETA, 0, 0);
         let inside = put(&mut w, Kind::Infantry, "GRUNT", BETA, 4, 0);
         testkit::run(&mut w, 5);
         click(&mut w, BETA, &[inside], bio);
@@ -1541,20 +1545,20 @@ mod shield_pairs {
     }
 
     /// The dominator pairs' rules (the controller CLONE with Ray3, GRUNT,
-    /// TGT, the lifter MAGL, the absorber BIO, the mutation and domination
-    /// values) with the force shield of `add_shield`, and: GATL (a vehicle
+    /// TARGETED, the lifter MAGNETLIFTER, the absorber BIOREACTOR, the mutation and domination
+    /// values) with the force shield of `add_shield`, and: GATLINGCAR (a vehicle
     /// gattling with six slots G0 to G5, each of damage 5, rate 1, range 10
-    /// and warhead GWH of versus 1 for every armour; three stages, spin-up 7, spin-down 1, thresholds 10,
+    /// and warhead GATLINGHEAD of versus 1 for every armour; three stages, spin-up 7, spin-down 1, thresholds 10,
     /// 30 and 60); TOWER (an unarmed 1 × 1 building of strength 1000); VAT
-    /// (a 2 × 2 cloning building, not immune to psionics); BARR (a 2 × 2 infantry factory); and the
-    /// domination's area damage 20 with the warhead DOMWH (spread 4 cells,
+    /// (a 2 × 2 cloning building, not immune to psionics); DRILLHALL (a 2 × 2 infantry factory); and the
+    /// domination's area damage 20 with the warhead DOMINATEHEAD (spread 4 cells,
     /// full damage at the edge).
     pub(super) fn rules() -> Ruleset {
         let mut r = super::dominator_pairs::rules();
         add_shield(&mut r);
-        register(&mut r, "warheads", "GWH");
+        register(&mut r, "warheads", "GATLINGHEAD");
         r.sim.warheads.insert(
-            "GWH".into(),
+            "GATLINGHEAD".into(),
             WarheadType {
                 verses: Some(vec![dec("1"); 11]),
                 ..Default::default()
@@ -1570,12 +1574,12 @@ mod shield_pairs {
                     range: Some(dec("10")),
                     speed: Some(100),
                     projectile: Some("Bullet".into()),
-                    warhead: Some("GWH".into()),
+                    warhead: Some("GATLINGHEAD".into()),
                     ..Default::default()
                 },
             );
         }
-        let mut gat: UnitType = r.sim.vehicles["TGT"].clone();
+        let mut gat: UnitType = r.sim.vehicles["TARGETED"].clone();
         gat.turret_count = Some(1);
         gat.weapon_count = Some(6);
         gat.combat.weapon_slots = Some(slots);
@@ -1584,8 +1588,8 @@ mod shield_pairs {
         gat.combat.rate_up = Some(7);
         gat.combat.rate_down = Some(1);
         gat.combat.stage_thresholds = Some(vec![10, 30, 60]);
-        register(&mut r, "vehicles", "GATL");
-        r.sim.vehicles.insert("GATL".into(), gat);
+        register(&mut r, "vehicles", "GATLINGCAR");
+        r.sim.vehicles.insert("GATLINGCAR".into(), gat);
         let tower = BuildingType {
             strength: Some(1000),
             foundation: Some([1, 1]),
@@ -1605,13 +1609,13 @@ mod shield_pairs {
             factory: Some("infantry".into()),
             ..Default::default()
         };
-        for (n, b) in [("TOWER", tower), ("VAT", vat), ("BARR", barr)] {
+        for (n, b) in [("TOWER", tower), ("VAT", vat), ("DRILLHALL", barr)] {
             register(&mut r, "buildings", n);
             r.sim.buildings.insert(n.into(), b);
         }
-        register(&mut r, "warheads", "DOMWH");
+        register(&mut r, "warheads", "DOMINATEHEAD");
         r.sim.warheads.insert(
-            "DOMWH".into(),
+            "DOMINATEHEAD".into(),
             WarheadType {
                 verses: Some(vec![dec("1"); 11]),
                 cell_spread: Some(dec("4")),
@@ -1621,7 +1625,7 @@ mod shield_pairs {
         );
         let g = &mut r.sim.general.superweapons;
         g.dominator_damage = Some(20);
-        g.dominator_warhead = Some("DOMWH".into());
+        g.dominator_warhead = Some("DOMINATEHEAD".into());
         r
     }
 
@@ -1728,7 +1732,7 @@ mod shield_pairs {
         let mut w = testkit::game_with(&rules(), SIZE, 1);
         let vat = put(&mut w, Kind::Building, "VAT", ALPHA, 0, 0);
         let open = put(&mut w, Kind::Building, "VAT", ALPHA, -8, -8);
-        let barr = put(&mut w, Kind::Building, "BARR", ALPHA, 7, -8);
+        let barr = put(&mut w, Kind::Building, "DRILLHALL", ALPHA, 7, -8);
         let clone = put(&mut w, Kind::Infantry, "CLONE", BETA, 4, 4);
         testkit::run(&mut w, 5);
         shield(&mut w, ALPHA, at(0, 0));
@@ -1768,8 +1772,8 @@ mod shield_pairs {
         let mut w = testkit::game_with(&rules(), SIZE, 1);
         let shielded = put(&mut w, Kind::Building, "TOWER", ALPHA, 0, 0);
         let open = put(&mut w, Kind::Building, "TOWER", ALPHA, 0, 9);
-        let g1 = put(&mut w, Kind::Vehicle, "GATL", BETA, 5, 0);
-        let g2 = put(&mut w, Kind::Vehicle, "GATL", BETA, 5, 9);
+        let g1 = put(&mut w, Kind::Vehicle, "GATLINGCAR", BETA, 5, 0);
+        let g2 = put(&mut w, Kind::Vehicle, "GATLINGCAR", BETA, 5, 9);
         testkit::run(&mut w, 5);
         shield(&mut w, ALPHA, at(0, 0));
         assert!(protected(&w, shielded) && !protected(&w, open));
@@ -1856,8 +1860,8 @@ mod shield_pairs {
     fn a_lift_seizes_a_vehicle_inside_a_shield() {
         let mut w = testkit::game_with(&rules(), SIZE, 1);
         let shielded = put(&mut w, Kind::Building, "TOWER", ALPHA, 0, 0);
-        let v = put(&mut w, Kind::Vehicle, "TGT", ALPHA, 1, 1);
-        let l = put(&mut w, Kind::Vehicle, "MAGL", BETA, -6, 1);
+        let v = put(&mut w, Kind::Vehicle, "TARGETED", ALPHA, 1, 1);
+        let l = put(&mut w, Kind::Vehicle, "MAGNETLIFTER", BETA, -6, 1);
         testkit::run(&mut w, 5);
         shield(&mut w, ALPHA, at(0, 0));
         assert!(protected(&w, shielded) && !protected(&w, v));
@@ -1895,8 +1899,8 @@ mod cloning_pairs {
         let mut w = testkit::game_with(&rules(), SIZE, 1);
         let v1 = put(&mut w, Kind::Building, "VAT", ALPHA, -7, 4);
         let v2 = put(&mut w, Kind::Building, "VAT", ALPHA, 6, 4);
-        let ka = put(&mut w, Kind::Building, "BARR", ALPHA, -7, -7);
-        let kb = put(&mut w, Kind::Building, "BARR", BETA, 6, -7);
+        let ka = put(&mut w, Kind::Building, "DRILLHALL", ALPHA, -7, -7);
+        let kb = put(&mut w, Kind::Building, "DRILLHALL", BETA, 6, -7);
         let clone = put(&mut w, Kind::Infantry, "CLONE", BETA, -4, 0);
         testkit::run(&mut w, 5);
         let contacts = |w: &World, c: &[_]| -> Vec<_> {
@@ -1938,7 +1942,7 @@ mod cloning_pairs {
     fn a_mutation_made_unit_is_not_cloned() {
         let mut w = testkit::game_with(&rules(), SIZE, 1);
         let vat = put(&mut w, Kind::Building, "VAT", ALPHA, -7, 4);
-        let k = put(&mut w, Kind::Building, "BARR", ALPHA, -7, -7);
+        let k = put(&mut w, Kind::Building, "DRILLHALL", ALPHA, -7, -7);
         put(&mut w, Kind::Infantry, "GRUNT", BETA, 6, 6);
         testkit::run(&mut w, 5);
         mutation::launch(&mut w, HouseId(ALPHA), 0, at(6, 6));
@@ -1961,7 +1965,7 @@ mod cloning_pairs {
     fn a_passenger_let_out_of_an_absorber_is_not_cloned() {
         let mut w = testkit::game_with(&rules(), SIZE, 1);
         put(&mut w, Kind::Building, "VAT", ALPHA, -7, 4);
-        let bio = put(&mut w, Kind::Building, "BIO", ALPHA, 0, 0);
+        let bio = put(&mut w, Kind::Building, "BIOREACTOR", ALPHA, 0, 0);
         let g = put(&mut w, Kind::Infantry, "GRUNT", ALPHA, 4, 0);
         testkit::run(&mut w, 5);
         let r = targeting::click(
@@ -1998,7 +2002,7 @@ mod cloning_pairs {
     fn a_domination_leaves_a_vat_with_its_owner() {
         let mut w = testkit::game_with(&rules(), SIZE, 1);
         let vat = put(&mut w, Kind::Building, "VAT", ALPHA, 0, 0);
-        let k = put(&mut w, Kind::Building, "BARR", ALPHA, -7, -7);
+        let k = put(&mut w, Kind::Building, "DRILLHALL", ALPHA, -7, -7);
         testkit::run(&mut w, 5);
         super::dominator_pairs::dominate(&mut w, BETA, at(0, 0));
         assert_eq!(owner(&w, vat), Some(ALPHA));

@@ -16,7 +16,7 @@ const A: HouseId = HouseId(0);
 
 /// An Alpha vehicle that carries a bomb Alpha's planter set on it.
 fn carrier(w: &mut World) -> ObjectId {
-    let v = quiet(w, Kind::Vehicle, "VICT", 1, at(0, 0));
+    let v = quiet(w, Kind::Vehicle, "QUARRY", 1, at(0, 0));
     let p = quiet(w, Kind::Infantry, "BOMBER", 0, at(-8, -8));
     assert!(shoot(w, p, v));
     w.obj_mut(v).unwrap().owner = Some(A);

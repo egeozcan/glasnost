@@ -15,7 +15,7 @@ use glasnost_sim::world::{ObjectId, Target, World};
 
 const SIZE: i32 = 20;
 
-/// HOVA: the armed CRUSHER with the hover-attack flag.
+/// HOVERA: the armed CRUSHER with the hover-attack flag.
 fn rules() -> Ruleset {
     let mut r = testkit::combat_ruleset();
     let mut t = r.sim.vehicles["CRUSHER"].clone();
@@ -23,8 +23,8 @@ fn rules() -> Ruleset {
     r.registries
         .entry("vehicles".into())
         .or_default()
-        .push("HOVA".into());
-    r.sim.vehicles.insert("HOVA".into(), t);
+        .push("HOVERA".into());
+    r.sim.vehicles.insert("HOVERA".into(), t);
     r
 }
 
@@ -82,7 +82,7 @@ fn nearby_dest(w: &World, v: ObjectId) -> Option<CellXY> {
 fn issue_234_attack_with_a_target_takes_a_nearby_cell() {
     let mut w = game();
     let enemy = put(&mut w, "BUGGY", 1, 3, 0);
-    let v = put(&mut w, "HOVA", 0, 0, 0);
+    let v = put(&mut w, "HOVERA", 0, 0, 0);
     assert_eq!(w.height_above_surface(v), 0, "set-up: on the ground");
     process(&mut w, v, Behaviour::Attack, Some(enemy), None);
     assert!(
@@ -105,7 +105,7 @@ fn issue_234_attack_with_a_target_takes_a_nearby_cell() {
 #[test]
 fn issue_234_attack_without_a_target_takes_a_nearby_cell() {
     let mut w = game();
-    let v = put(&mut w, "HOVA", 0, 0, 0);
+    let v = put(&mut w, "HOVERA", 0, 0, 0);
     process(&mut w, v, Behaviour::Attack, None, None);
     assert!(
         nearby_dest(&w, v).is_some(),
@@ -119,7 +119,7 @@ fn issue_234_attack_without_a_target_takes_a_nearby_cell() {
 fn issue_234_the_cell_replaces_a_held_destination() {
     let mut w = game();
     let enemy = put(&mut w, "BUGGY", 1, 3, 0);
-    let v = put(&mut w, "HOVA", 0, 0, 0);
+    let v = put(&mut w, "HOVERA", 0, 0, 0);
     let far = Target::Cell(testkit::mid(SIZE, -6, -6));
     process(&mut w, v, Behaviour::Attack, Some(enemy), Some(far));
     assert!(
@@ -134,7 +134,7 @@ fn issue_234_the_cell_replaces_a_held_destination() {
 fn issue_234_no_cell_above_the_surface() {
     let mut w = game();
     let enemy = put(&mut w, "BUGGY", 1, 3, 0);
-    let v = put(&mut w, "HOVA", 0, 0, 0);
+    let v = put(&mut w, "HOVERA", 0, 0, 0);
     w.obj_mut(v).unwrap().pos.z += 40;
     assert_eq!(w.height_above_surface(v), 40, "set-up: above the surface");
     process(&mut w, v, Behaviour::Attack, Some(enemy), None);
@@ -146,7 +146,7 @@ fn issue_234_no_cell_above_the_surface() {
 fn issue_234_guard_with_a_target_takes_a_nearby_cell() {
     let mut w = game();
     let enemy = put(&mut w, "BUGGY", 1, 3, 0);
-    let v = put(&mut w, "HOVA", 0, 0, 0);
+    let v = put(&mut w, "HOVERA", 0, 0, 0);
     process(&mut w, v, Behaviour::Guard, Some(enemy), None);
     assert!(
         nearby_dest(&w, v).is_some(),
@@ -159,7 +159,7 @@ fn issue_234_guard_with_a_target_takes_a_nearby_cell() {
 #[test]
 fn issue_234_guard_without_a_target_takes_no_cell() {
     let mut w = game();
-    let v = put(&mut w, "HOVA", 0, 0, 0);
+    let v = put(&mut w, "HOVERA", 0, 0, 0);
     process(&mut w, v, Behaviour::Guard, None, None);
     assert_eq!(w.obj(v).unwrap().dest, None, "no hover-attack cell");
 }
@@ -169,7 +169,7 @@ fn issue_234_guard_without_a_target_takes_no_cell() {
 fn issue_234_an_unchanged_cell_keeps_the_route() {
     let mut w = game();
     let enemy = put(&mut w, "BUGGY", 1, 3, 0);
-    let v = put(&mut w, "HOVA", 0, 0, 0);
+    let v = put(&mut w, "HOVERA", 0, 0, 0);
     process(&mut w, v, Behaviour::Attack, Some(enemy), None);
     let first = nearby_dest(&w, v).expect("a nearby cell");
     w.obj_mut(v).unwrap().path.steps = vec![2, 2];

@@ -77,7 +77,7 @@ fn member(r: &Ruleset) -> (World, ObjectId) {
     let m = spawn(&mut w, "CART", ALPHA, 0, 0);
     w.obj_mut(m).unwrap().sw.held_delay = DELAY;
     // The chrono building, charged: the tests set their states after this wait and launch at once.
-    spawn(&mut w, "CHRONOB", ALPHA, -9, -9);
+    spawn(&mut w, "CHRONOBEACON", ALPHA, -9, -9);
     ready_tick(&mut w, ALPHA, SOURCE, 300);
     (w, m)
 }
@@ -442,7 +442,7 @@ const R: i32 = 15;
 fn s0614_claim_18_an_attached_parasite_makes_no_ordinary_step_before_the_hold() {
     // spec: S-0614 claim 18 (for a vehicle under a superweapon warp, the ordinary attached-parasite step is suppressed from the first pending update through arrival effects, so no delivery or grappling advancement; during the arrival hold ordinary eligibility returns after the hold-end test, with no catch-up burst; a non-naval drone's release at departure is unresolved, so the attachment survives here) and S-0513 claim 51
     let mut w = game(&drone_rules());
-    spawn(&mut w, "CHRONOB", ALPHA, -9, -9);
+    spawn(&mut w, "CHRONOBEACON", ALPHA, -9, -9);
     ready_tick(&mut w, ALPHA, SOURCE, 300);
     let host = spawn(&mut w, "CART", ALPHA, 0, 0);
     let p = spawn(&mut w, "DRONE", BETA, -2, 0);

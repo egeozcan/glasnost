@@ -623,7 +623,7 @@ fn claim_11_resource_heal_ability_heals_nothing() {
 
 // ================================================================ S-0107 claim 16
 
-/// Infantry types for the fear table: FRAID (fraidycat), BRAVE
+/// Infantry types for the fear table: AFRAID (fraidycat), BRAVE
 /// (fearless), FB (both), VB (fearless only through its veteran list).
 fn fear_rules() -> Ruleset {
     let mut r = rules();
@@ -633,7 +633,7 @@ fn fear_rules() -> Ruleset {
         r.registries.get_mut("infantry").unwrap().push(n.into());
         r.sim.infantry.insert(n.into(), t);
     };
-    add("FRAID", &|t| t.fraidycat = Some(true));
+    add("AFRAID", &|t| t.fraidycat = Some(true));
     add("BRAVE", &|t| t.fearless = Some(true));
     add("FB", &|t| {
         t.fraidycat = Some(true);
@@ -667,7 +667,7 @@ fn s0107_claim_16_table() {
     let mut w = game(&r);
     let mut f = |ty: &str, before: i32, known: bool| fear_after(&mut w, ty, 90, before, known);
     // Row 1, both fearless settings of a fraidycat.
-    assert_eq!(f("FRAID", 40, true), 300);
+    assert_eq!(f("AFRAID", 40, true), 300);
     assert_eq!(f("FB", 40, true), 300);
     // Row 2.
     assert_eq!(f("GRUNT", 40, true), 100);
@@ -676,14 +676,14 @@ fn s0107_claim_16_table() {
     assert_eq!(f("VB", 40, true), 40);
     // Row 4 (health 90 of 100 lies above both default ratios: i = 12).
     assert_eq!(f("GRUNT", 150, true), 162);
-    assert_eq!(f("FRAID", 150, true), 162);
+    assert_eq!(f("AFRAID", 150, true), 162);
     assert_eq!(f("GRUNT", 295, true), 300);
     // Row 5.
     assert_eq!(f("BRAVE", 150, true), 150);
     assert_eq!(f("FB", 150, true), 150);
     // Row 6.
     assert_eq!(f("GRUNT", 0, false), 12);
-    assert_eq!(f("FRAID", 40, false), 52);
+    assert_eq!(f("AFRAID", 40, false), 52);
     // Row 7.
     assert_eq!(f("BRAVE", 40, false), 40);
     assert_eq!(f("VB", 40, false), 40);
@@ -696,7 +696,7 @@ fn quirk_fraidycat_fear_ignores_fearless_off() {
     r.globals.quirks.fraidycat_fear_ignores_fearless = false;
     let mut w = game(&r);
     assert_eq!(fear_after(&mut w, "FB", 90, 40, true), 40);
-    assert_eq!(fear_after(&mut w, "FRAID", 90, 40, true), 300);
+    assert_eq!(fear_after(&mut w, "AFRAID", 90, 40, true), 300);
 }
 
 // spec: S-0107 F5 (i₀ = 50 at or below red, 25 above; halved above yellow: with red 0.25 and yellow 0.5, i is 12 above both, 25 between them and 50 at or below both; with the ratios swapped, 25 between them too; the health ratio is taken after the damage)
@@ -821,7 +821,7 @@ fn last_round(r: &Ruleset, ty: &str, b: Behaviour, veteran: bool) -> (i32, Optio
 
 fn armed_fear_rules() -> Ruleset {
     let mut r = fear_rules();
-    for n in ["FRAID", "FB", "VB", "GRUNT"] {
+    for n in ["AFRAID", "FB", "VB", "GRUNT"] {
         let t = r.sim.infantry.get_mut(n).unwrap();
         t.primary = Some("Rifle".into());
         t.combat.ammo = Some(2);
@@ -836,18 +836,21 @@ fn armed_fear_rules() -> Ruleset {
 fn s0315_claim_2_panic_and_queue() {
     let r = armed_fear_rules();
     assert_eq!(
-        last_round(&r, "FRAID", Behaviour::Attack, false),
+        last_round(&r, "AFRAID", Behaviour::Attack, false),
         (300, Some(Behaviour::Guard))
     );
     assert_eq!(
-        last_round(&r, "FRAID", Behaviour::Hunt, false),
+        last_round(&r, "AFRAID", Behaviour::Hunt, false),
         (300, Some(Behaviour::Guard))
     );
     assert_eq!(
-        last_round(&r, "FRAID", Behaviour::Guard, false),
+        last_round(&r, "AFRAID", Behaviour::Guard, false),
         (300, None)
     );
-    assert_eq!(last_round(&r, "FRAID", Behaviour::Move, false), (300, None));
+    assert_eq!(
+        last_round(&r, "AFRAID", Behaviour::Move, false),
+        (300, None)
+    );
     assert_eq!(
         last_round(&r, "GRUNT", Behaviour::Attack, false),
         (40, None)
@@ -876,7 +879,7 @@ fn quirk_fraidycat_ammo_panic_ignores_fearless_off() {
     assert_eq!(last_round(&r, "FB", Behaviour::Attack, false), (40, None));
     assert_eq!(last_round(&r, "VB", Behaviour::Attack, true), (40, None));
     assert_eq!(
-        last_round(&r, "FRAID", Behaviour::Attack, false),
+        last_round(&r, "AFRAID", Behaviour::Attack, false),
         (300, Some(Behaviour::Guard))
     );
 }
@@ -884,7 +887,7 @@ fn quirk_fraidycat_ammo_panic_ignores_fearless_off() {
 // spec: S-0315 claim 2 (with real shots: the shot that empties the ammunition sets fear 300 at once; earlier shots do not; a fearless fraidycat then keeps 300 since its fear never decays)
 #[test]
 fn s0315_claim_2_with_real_shots() {
-    for ty in ["FRAID", "FB"] {
+    for ty in ["AFRAID", "FB"] {
         let mut r = armed_fear_rules();
         r.sim.vehicles.get_mut("TRUCK").unwrap().strength = Some(5000);
         let mut w = game(&r);
@@ -915,8 +918,8 @@ fn s0315_claim_2_with_real_shots() {
 fn s0315_claim_2_unlimited_ammunition() {
     let r = fear_rules();
     let mut w = game(&r);
-    // FRAID without the ammunition fields: no limit (S-0301, ammunition −1).
-    let id = spawn(&mut w, Kind::Infantry, "FRAID", 0, 0, 0);
+    // AFRAID without the ammunition fields: no limit (S-0301, ammunition −1).
+    let id = spawn(&mut w, Kind::Infantry, "AFRAID", 0, 0, 0);
     assert_eq!(w.obj(id).unwrap().combat.ammo, -1);
     let t = w.tick;
     w.obj_mut(id).unwrap().beh.force(Behaviour::Attack, t, true);

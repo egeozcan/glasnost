@@ -704,7 +704,7 @@ mod r11 {
             let mut s = scene();
             s.ruleset.globals.quirks.disarm_bomb_needs_weapon = quirk;
             s.infantry(
-                "TESTENGI",
+                "TESTENGINEER",
                 UnitType {
                     engineer: Some(true),
                     ..unit_type(FOOT, 20, 0)
@@ -718,7 +718,7 @@ mod r11 {
                     ..unit_type(FOOT, 20, 0)
                 },
             );
-            s.place_infantry(0, "TESTENGI", cell(0, 0), 2)
+            s.place_infantry(0, "TESTENGINEER", cell(0, 0), 2)
                 .place_infantry(0, "TESTARMED", cell(0, 2), 2)
                 .place_unit(0, CAR, cell(3, 0), 64);
             let w = built(&s);
@@ -940,9 +940,9 @@ mod r14 {
     #[test]
     fn factory_marked_deploy_and_primary() {
         let (mut w, ids) = buildings(&[
-            ("TESTFACT", Some("vehicle"), false),
-            ("TESTTERR", Some("terrain"), false),
-            ("TESTTERR2", Some("terrain"), false),
+            ("TESTFOUNDRY", Some("vehicle"), false),
+            ("TESTTERRAIN", Some("terrain"), false),
+            ("TESTTERRAIN2", Some("terrain"), false),
             ("TESTPLAIN", None, false),
         ]);
         let (fact, terr, terr2, plain) = (ids[0], ids[1], ids[2], ids[3]);
@@ -981,8 +981,8 @@ mod r14 {
     #[test]
     fn rally_capable_by_category() {
         let (w, ids) = buildings(&[
-            ("TESTBARR", Some("infantry"), false),
-            ("TESTTERR", Some("terrain"), false),
+            ("TESTDRILLHALL", Some("infantry"), false),
+            ("TESTTERRAIN", Some("terrain"), false),
             ("TESTCLONE", Some("infantry_object"), true),
             ("TESTAIR", Some("aircraft"), false),
         ]);
@@ -1021,7 +1021,7 @@ mod r14 {
     // spec: S-0212 claim 25, table T5 (rally point: foot class, zone normal, the building's reach region, no height condition, no reference cell)
     #[test]
     fn rally_on_open_ground_is_the_clicked_cell() {
-        let (w, ids) = buildings(&[("TESTBARR", Some("infantry"), false)]);
+        let (w, ids) = buildings(&[("TESTDRILLHALL", Some("infantry"), false)]);
         let on = ClickOn::Cell(cell(4, 5));
         assert_eq!(
             rally_spot(&w, ids[0], on, Modifiers::default()),
@@ -1034,8 +1034,8 @@ mod r14 {
     #[test]
     fn rally_on_a_building_cell_is_moved_beside_it() {
         let (w, ids) = buildings(&[
-            ("TESTBARR", Some("infantry"), false),
-            ("TESTTERR", Some("terrain"), false),
+            ("TESTDRILLHALL", Some("infantry"), false),
+            ("TESTTERRAIN", Some("terrain"), false),
         ]);
         let blocked = cell(2, 0);
         let spot = rally_spot(&w, ids[0], ClickOn::Cell(blocked), Modifiers::default());
@@ -1051,8 +1051,8 @@ mod r14 {
     #[test]
     fn rally_on_an_object_is_a_cell_near_it() {
         let (w, ids) = buildings(&[
-            ("TESTBARR", Some("infantry"), false),
-            ("TESTTERR", Some("terrain"), false),
+            ("TESTDRILLHALL", Some("infantry"), false),
+            ("TESTTERRAIN", Some("terrain"), false),
         ]);
         let fm = Modifiers {
             force_move: true,

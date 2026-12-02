@@ -44,15 +44,15 @@ struct DroneRun {
     c_at_end: Option<(glasnost_map::CellXY, Layer)>,
 }
 
-/// The drone setup of M-0026 on the synthetic bridge: MADBOT stands in the
+/// The drone setup of M-0026 on the synthetic bridge: MADROBOT stands in the
 /// test cell (on the deck when `on_deck`, else on the ground under it),
 /// infantry B stands on the deck in the east cell and infantry C on the
-/// ground under it; MADBOT is ordered to deploy and the game runs `ticks`
+/// ground under it; MADROBOT is ordered to deploy and the game runs `ticks`
 /// ticks.
 fn drone_run(on_deck: bool, ticks: i32) -> DroneRun {
     let mut w = game();
     bridge(&mut w);
-    let drone = testkit::spawn(&mut w, Kind::Vehicle, "MADBOT", OURS, test_cell(), 0);
+    let drone = testkit::spawn(&mut w, Kind::Vehicle, "MADROBOT", OURS, test_cell(), 0);
     if on_deck {
         onto_deck(&mut w, drone);
     }

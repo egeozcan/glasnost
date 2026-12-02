@@ -73,7 +73,7 @@ fn vehicle(strength: i32, armour: ArmourClass) -> UnitType {
 ///   warhead), `L7` (locomotor warhead), `D13` (draining), `F13`
 ///   (area-fire), and `C3`, `E11` for the multi-weapon types,
 /// - vehicle `FIRER` (primary A7, secondary B13), light vehicle targets
-///   `TGT` and `DRAIN` (drainable), building `HUT` (accepts charges) and
+///   `TARGETED` and `DRAIN` (drainable), building `HUT` (accepts charges) and
 ///   `HUT2` (does not), infantry `GRUNT` (A7 / B13).
 fn rules() -> Ruleset {
     let mut r = testkit::combat_ruleset();
@@ -146,7 +146,7 @@ fn rules() -> Ruleset {
     firer.secondary = Some("B13".into());
     s.vehicles.insert("FIRER".into(), firer);
     s.vehicles
-        .insert("TGT".into(), vehicle(100, ArmourClass::Light));
+        .insert("TARGETED".into(), vehicle(100, ArmourClass::Light));
     let mut drain = vehicle(100, ArmourClass::Light);
     drain.combat.drainable = Some(true);
     s.vehicles.insert("DRAIN".into(), drain);
@@ -179,7 +179,7 @@ fn rules() -> Ruleset {
     };
     grunt.combat.armor = Some(ArmourClass::Light);
     s.infantry.insert("GRUNT".into(), grunt);
-    for name in ["FIRER", "TGT", "DRAIN", "HOVER"] {
+    for name in ["FIRER", "TARGETED", "DRAIN", "HOVER"] {
         r.registries
             .get_mut("vehicles")
             .expect("vehicles registry")
@@ -300,7 +300,7 @@ fn elite_replacement_is_per_slot() {
 fn the_choice_draws_nothing_and_repeats() {
     let mut r = rules();
     firer_mut(&mut r).primary = Some("Z7".into());
-    let (w, f, t) = duel(&r, Kind::Vehicle, "TGT", 1);
+    let (w, f, t) = duel(&r, Kind::Vehicle, "TARGETED", 1);
     let rng = w.rng.clone();
     let first = slot(&w, f, t);
     assert_eq!(first, 1);
@@ -315,7 +315,7 @@ fn single_weapon_firer_uses_slot_zero() {
     // A primary with a zero versus value against the target: row 16 would give 1.
     firer_mut(&mut r).primary = Some("Z7".into());
     firer_mut(&mut r).secondary = None;
-    let (w, f, t) = duel(&r, Kind::Vehicle, "TGT", 1);
+    let (w, f, t) = duel(&r, Kind::Vehicle, "TARGETED", 1);
     assert_eq!(slot(&w, f, t), 0);
 }
 
@@ -325,7 +325,7 @@ fn never_use_secondary_gives_slot_zero() {
     let mut r = rules();
     firer_mut(&mut r).primary = Some("Z7".into());
     firer_mut(&mut r).secondary = Some("N13".into());
-    let (w, f, t) = duel(&r, Kind::Vehicle, "TGT", 1);
+    let (w, f, t) = duel(&r, Kind::Vehicle, "TARGETED", 1);
     assert_eq!(slot(&w, f, t), 0);
 }
 
@@ -334,11 +334,11 @@ fn never_use_secondary_gives_slot_zero() {
 fn row_three_empty_primary_or_no_target() {
     let mut r = rules();
     firer_mut(&mut r).primary = Some("Z7".into());
-    let (w, f, _) = duel(&r, Kind::Vehicle, "TGT", 1);
+    let (w, f, _) = duel(&r, Kind::Vehicle, "TARGETED", 1);
     assert_eq!(weapon::choose_slot(&w, f, None), 0, "no target");
     let mut r = rules();
     firer_mut(&mut r).primary = None;
-    let (w, f, t) = duel(&r, Kind::Vehicle, "TGT", 1);
+    let (w, f, t) = duel(&r, Kind::Vehicle, "TARGETED", 1);
     assert_eq!(slot(&w, f, t), 0, "slot 0 empty");
 }
 
@@ -368,7 +368,7 @@ fn switching_type_uses_its_weapon_number() {
     let r = multi_rules(false, false, &["A7", "", "Z13", "E11"]);
     let mut w = game(&r);
     let m = put(&mut w, Kind::Vehicle, "MULTI", 0, 0, 0);
-    let t = put(&mut w, Kind::Vehicle, "TGT", 1, 2, 0);
+    let t = put(&mut w, Kind::Vehicle, "TARGETED", 1, 2, 0);
     assert_eq!(slot(&w, m, t), 0, "weapon number starts at 0");
     weapon::set_weapon_number(&mut w, m, 2);
     // Slot 2's warhead has a zero versus value against the light target: no versus row applies.
@@ -400,7 +400,7 @@ fn charge_turret_keeps_weapon_number_zero() {
     let r = multi_rules(false, true, &["A7", "B13", "E11"]);
     let mut w = game(&r);
     let m = put(&mut w, Kind::Vehicle, "MULTI", 0, 0, 0);
-    let t = put(&mut w, Kind::Vehicle, "TGT", 1, 2, 0);
+    let t = put(&mut w, Kind::Vehicle, "TARGETED", 1, 2, 0);
     weapon::set_weapon_number(&mut w, m, 2);
     assert_eq!(weapon::weapon_number(&w, m), 0);
     assert_eq!(slot(&w, m, t), 0);
@@ -412,7 +412,7 @@ fn gattling_type_uses_slot_two_s() {
     let r = multi_rules(true, false, &["C3", "B13", "A7", "E11", "A7", "E11"]);
     let mut w = game(&r);
     let g = put(&mut w, Kind::Vehicle, "MULTI", 0, 0, 0);
-    let t = put(&mut w, Kind::Vehicle, "TGT", 1, 2, 0);
+    let t = put(&mut w, Kind::Vehicle, "TARGETED", 1, 2, 0);
     assert_eq!(slot(&w, g, t), 0);
     w.obj_mut(g).unwrap().combat.gattling_stage = 1;
     assert_eq!(slot(&w, g, t), 2);
@@ -432,7 +432,7 @@ fn gattling_flag_without_multi_weapon_reads_no_stage() {
         m.secondary = Some("B13".into());
         let mut w = game(&r);
         let g = put(&mut w, Kind::Vehicle, "MULTI", 0, 0, 0);
-        let t = put(&mut w, Kind::Vehicle, "TGT", 1, 2, 0);
+        let t = put(&mut w, Kind::Vehicle, "TARGETED", 1, 2, 0);
         w.obj_mut(g).unwrap().combat.gattling_stage = 1;
         picks.push(slot(&w, g, t));
     }
@@ -446,7 +446,7 @@ fn gattling_type_with_empty_slot_one_uses_slot_zero() {
     let r = multi_rules(true, false, &["C3", "", "A7", "E11"]);
     let mut w = game(&r);
     let g = put(&mut w, Kind::Vehicle, "MULTI", 0, 0, 0);
-    let t = put(&mut w, Kind::Vehicle, "TGT", 1, 2, 0);
+    let t = put(&mut w, Kind::Vehicle, "TARGETED", 1, 2, 0);
     w.obj_mut(g).unwrap().combat.gattling_stage = 1;
     assert_eq!(slot(&w, g, t), 0);
 }
@@ -474,7 +474,7 @@ fn deploy_fire_infantry_undeployed_uses_slot_zero() {
     let r = deploy_rules(None);
     let mut w = game(&r);
     let g = put(&mut w, Kind::Infantry, "GRUNT", 0, 0, 0);
-    let t = put(&mut w, Kind::Vehicle, "TGT", 1, 2, 0);
+    let t = put(&mut w, Kind::Vehicle, "TARGETED", 1, 2, 0);
     set_seq(&mut w, g, Seq::Stand);
     assert_eq!(slot(&w, g, t), 0);
 }
@@ -485,7 +485,7 @@ fn deploy_fire_infantry_deployed_uses_deploy_index() {
     let r = deploy_rules(None);
     let mut w = game(&r);
     let g = put(&mut w, Kind::Infantry, "GRUNT", 0, 0, 0);
-    let t = put(&mut w, Kind::Vehicle, "TGT", 1, 2, 0);
+    let t = put(&mut w, Kind::Vehicle, "TARGETED", 1, 2, 0);
     for seq in [
         Seq::Deploy,
         Seq::Deployed,
@@ -498,7 +498,7 @@ fn deploy_fire_infantry_deployed_uses_deploy_index() {
     let r = deploy_rules(Some(0));
     let mut w = game(&r);
     let g = put(&mut w, Kind::Infantry, "GRUNT", 0, 0, 0);
-    let t = put(&mut w, Kind::Vehicle, "TGT", 1, 2, 0);
+    let t = put(&mut w, Kind::Vehicle, "TARGETED", 1, 2, 0);
     set_seq(&mut w, g, Seq::Deployed);
     assert_eq!(slot(&w, g, t), 0, "deploy weapon index 0");
 }
@@ -509,7 +509,7 @@ fn deploy_index_outside_the_slots_is_zero() {
     let r = deploy_rules(Some(30));
     let mut w = game(&r);
     let g = put(&mut w, Kind::Infantry, "GRUNT", 0, 0, 0);
-    let t = put(&mut w, Kind::Vehicle, "TGT", 1, 2, 0);
+    let t = put(&mut w, Kind::Vehicle, "TARGETED", 1, 2, 0);
     set_seq(&mut w, g, Seq::Deployed);
     assert_eq!(slot(&w, g, t), 0);
 }
@@ -548,7 +548,7 @@ fn row_six_airstrike_row_is_final() {
     let mut r = rules();
     firer_mut(&mut r).primary = Some("Z7".into());
     firer_mut(&mut r).secondary = Some("S13".into());
-    let (w, f, t) = duel(&r, Kind::Vehicle, "TGT", 1);
+    let (w, f, t) = duel(&r, Kind::Vehicle, "TARGETED", 1);
     assert_eq!(slot(&w, f, t), 0);
 }
 
@@ -559,7 +559,7 @@ fn row_seven_locomotor_primary_against_building() {
     firer_mut(&mut r).primary = Some("L7".into());
     let (w, f, t) = duel(&r, Kind::Building, "HUT2", 1);
     assert_eq!(slot(&w, f, t), 1);
-    let (w, f, t) = duel(&r, Kind::Vehicle, "TGT", 1);
+    let (w, f, t) = duel(&r, Kind::Vehicle, "TARGETED", 1);
     assert_eq!(slot(&w, f, t), 0, "not a building: row 20");
 }
 
@@ -572,7 +572,7 @@ fn row_eight_draining_secondary() {
     assert_eq!(slot(&w, f, t), 1);
     let (w, f, t) = duel(&r, Kind::Vehicle, "DRAIN", 0);
     assert_eq!(slot(&w, f, t), 0, "allied: row 20");
-    let (w, f, t) = duel(&r, Kind::Vehicle, "TGT", 1);
+    let (w, f, t) = duel(&r, Kind::Vehicle, "TARGETED", 1);
     assert_eq!(slot(&w, f, t), 0, "not drainable: row 20");
 }
 
@@ -581,7 +581,7 @@ fn row_eight_draining_secondary() {
 fn row_nine_area_fire_secondary_in_unload() {
     let mut r = rules();
     firer_mut(&mut r).secondary = Some("F13".into());
-    let (mut w, f, t) = duel(&r, Kind::Vehicle, "TGT", 1);
+    let (mut w, f, t) = duel(&r, Kind::Vehicle, "TARGETED", 1);
     assert_eq!(slot(&w, f, t), 0, "in guard");
     let tick = w.tick;
     w.obj_mut(f)
@@ -600,7 +600,7 @@ fn land_mode(r: &mut Ruleset, mode: i32) {
 fn row_thirteen_land_cell_with_land_mode_two() {
     let mut r = rules();
     land_mode(&mut r, 2);
-    let (w, f, _) = duel(&r, Kind::Vehicle, "TGT", 1);
+    let (w, f, _) = duel(&r, Kind::Vehicle, "TARGETED", 1);
     assert_eq!(weapon::choose_slot(&w, f, Some(Target::Cell(at(3, 3)))), 1);
 }
 
@@ -609,7 +609,7 @@ fn row_thirteen_land_cell_with_land_mode_two() {
 fn row_thirteen_water_cells_fall_through_to_row_fourteen() {
     let mut r = rules();
     land_mode(&mut r, 2);
-    let (mut w, f, _) = duel(&r, Kind::Vehicle, "TGT", 1);
+    let (mut w, f, _) = duel(&r, Kind::Vehicle, "TARGETED", 1);
     let c = at(3, 3);
     set_land(&mut w, c, land::WATER);
     assert_eq!(weapon::choose_slot(&w, f, Some(Target::Cell(c))), 0);
@@ -634,7 +634,7 @@ fn row_thirteen_water_cells_fall_through_to_row_fourteen() {
 fn row_fourteen_cell_target() {
     let mut r = rules();
     firer_mut(&mut r).primary = Some("Z7".into());
-    let (w, f, _) = duel(&r, Kind::Vehicle, "TGT", 1);
+    let (w, f, _) = duel(&r, Kind::Vehicle, "TARGETED", 1);
     assert_eq!(weapon::choose_slot(&w, f, Some(Target::Cell(at(3, 3)))), 0);
 }
 
@@ -643,16 +643,16 @@ fn row_fourteen_cell_target() {
 fn rows_fifteen_and_sixteen_zero_versus_values() {
     let mut r = rules();
     firer_mut(&mut r).secondary = Some("Z13".into());
-    let (w, f, t) = duel(&r, Kind::Vehicle, "TGT", 1);
+    let (w, f, t) = duel(&r, Kind::Vehicle, "TARGETED", 1);
     assert_eq!(slot(&w, f, t), 0, "row 15");
     let mut r = rules();
     firer_mut(&mut r).primary = Some("Z7".into());
-    let (w, f, t) = duel(&r, Kind::Vehicle, "TGT", 1);
+    let (w, f, t) = duel(&r, Kind::Vehicle, "TARGETED", 1);
     assert_eq!(slot(&w, f, t), 1, "row 16");
     let mut r = rules();
     firer_mut(&mut r).primary = Some("Z7".into());
     firer_mut(&mut r).secondary = Some("Z13".into());
-    let (w, f, t) = duel(&r, Kind::Vehicle, "TGT", 1);
+    let (w, f, t) = duel(&r, Kind::Vehicle, "TARGETED", 1);
     assert_eq!(slot(&w, f, t), 0, "both zero: row 15 before row 16");
 }
 
@@ -660,11 +660,11 @@ fn rows_fifteen_and_sixteen_zero_versus_values() {
 #[test]
 fn rows_eighteen_and_twenty() {
     let r = rules();
-    let (w, f, t) = duel(&r, Kind::Vehicle, "TGT", 1);
+    let (w, f, t) = duel(&r, Kind::Vehicle, "TARGETED", 1);
     assert_eq!(slot(&w, f, t), 0, "row 20");
     let mut r = rules();
     land_mode(&mut r, 2);
-    let (w, f, t) = duel(&r, Kind::Vehicle, "TGT", 1);
+    let (w, f, t) = duel(&r, Kind::Vehicle, "TARGETED", 1);
     assert_eq!(slot(&w, f, t), 1, "row 18");
 }
 
@@ -674,7 +674,7 @@ fn zero_versus_rows_before_land_row() {
     let mut r = rules();
     land_mode(&mut r, 2);
     firer_mut(&mut r).secondary = Some("Z13".into());
-    let (w, f, t) = duel(&r, Kind::Vehicle, "TGT", 1);
+    let (w, f, t) = duel(&r, Kind::Vehicle, "TARGETED", 1);
     assert_eq!(slot(&w, f, t), 0);
 }
 
@@ -811,7 +811,7 @@ fn searches_test_the_chosen_weapon() {
     let mut r = rules();
     firer_mut(&mut r).primary = Some("Z7".into());
     firer_mut(&mut r).guard_range = Some(d("4"));
-    let (mut w, f, t) = duel(&r, Kind::Vehicle, "TGT", 1);
+    let (mut w, f, t) = duel(&r, Kind::Vehicle, "TARGETED", 1);
     assert_eq!(
         acquire::search(&mut w, f, SearchKind::Range, SearchContext::PerTick),
         Some(t)
@@ -821,7 +821,7 @@ fn searches_test_the_chosen_weapon() {
     firer_mut(&mut r).primary = Some("Z7".into());
     firer_mut(&mut r).secondary = Some("Z13".into());
     firer_mut(&mut r).guard_range = Some(d("4"));
-    let (mut w, f, _) = duel(&r, Kind::Vehicle, "TGT", 1);
+    let (mut w, f, _) = duel(&r, Kind::Vehicle, "TARGETED", 1);
     assert_eq!(
         acquire::search(&mut w, f, SearchKind::Range, SearchContext::PerTick),
         None
@@ -849,7 +849,7 @@ fn mean(p: Option<i32>, s: Option<i32>, amb: i32) -> i32 {
     }
     firer_mut(&mut r).primary = p.map(|_| "MP".into());
     firer_mut(&mut r).secondary = s.map(|_| "MS".into());
-    let (w, f, _) = duel(&r, Kind::Vehicle, "TGT", 1);
+    let (w, f, _) = duel(&r, Kind::Vehicle, "TARGETED", 1);
     weapon::mean_damage(&w, f)
 }
 
@@ -875,7 +875,7 @@ fn healer_for_acquisition_is_negative_mean() {
     r.sim.weapons.insert("POS".into(), weapon_type(3, "Full"));
     firer_mut(&mut r).primary = Some("NEG".into());
     firer_mut(&mut r).secondary = Some("POS".into());
-    let (w, f, t) = duel(&r, Kind::Vehicle, "TGT", 1);
+    let (w, f, t) = duel(&r, Kind::Vehicle, "TARGETED", 1);
     assert!(weapon::healer_for_acquisition(&w, f));
     assert!(!weapon::healer_for_acquisition(&w, t), "unarmed: M = 0");
 }

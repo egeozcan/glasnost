@@ -1,6 +1,6 @@
 //! Claim tests for S-0214 claim 32's type-select tap candidates and F9's
 //! group centre point, on synthetic data: the testkit's sandbox game with
-//! invented types MCV (deploys into the building YARD), DRONE and CTRL (a
+//! invented types MASON (deploys into the building YARD), DRONE and CONTROLLER (a
 //! building that powers DRONE). No stock values.
 
 use glasnost_rules::schema::Ruleset;
@@ -17,12 +17,15 @@ fn ruleset() -> Ruleset {
     let mut r = testkit::ruleset();
     r.registries.insert(
         "buildings".into(),
-        ["YARD", "CTRL"].iter().map(|s| s.to_string()).collect(),
+        ["YARD", "CONTROLLER"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect(),
     );
     r.registries
         .get_mut("vehicles")
         .unwrap()
-        .extend(["MCV".to_string(), "DRONE".to_string()]);
+        .extend(["MASON".to_string(), "DRONE".to_string()]);
     let s = &mut r.sim;
     let building = || BuildingType {
         strength: Some(500),
@@ -32,7 +35,7 @@ fn ruleset() -> Ruleset {
     s.buildings.insert("YARD".into(), building());
     let mut ctrl = building();
     ctrl.econ.powers_unit = Some("DRONE".into());
-    s.buildings.insert("CTRL".into(), ctrl);
+    s.buildings.insert("CONTROLLER".into(), ctrl);
     let vehicle = |into: Option<&str>| UnitType {
         strength: Some(100),
         speed: Some(6),
@@ -42,7 +45,7 @@ fn ruleset() -> Ruleset {
         deploys_into: into.map(Into::into),
         ..Default::default()
     };
-    s.vehicles.insert("MCV".into(), vehicle(Some("YARD")));
+    s.vehicles.insert("MASON".into(), vehicle(Some("YARD")));
     s.vehicles.insert("DRONE".into(), vehicle(None));
     r
 }
@@ -65,12 +68,12 @@ fn ty(w: &World, kind: Kind, name: &str) -> (Kind, u32) {
 #[test]
 fn claim_32_the_tap_types_take_deploys_into() {
     let mut w = game();
-    let mcv = spawn(&mut w, Kind::Vehicle, "MCV", 0, 0);
+    let mcv = spawn(&mut w, Kind::Vehicle, "MASON", 0, 0);
     let drone = spawn(&mut w, Kind::Vehicle, "DRONE", 0, 1);
     assert_eq!(
         tap_types(&w, &[mcv, drone]),
         vec![
-            ty(&w, Kind::Vehicle, "MCV"),
+            ty(&w, Kind::Vehicle, "MASON"),
             ty(&w, Kind::Building, "YARD"),
             ty(&w, Kind::Vehicle, "DRONE"),
         ]
@@ -85,15 +88,15 @@ fn claim_32_the_tap_types_take_deploys_into() {
 #[test]
 fn claim_32_candidates() {
     let mut w = game();
-    let mcv = spawn(&mut w, Kind::Vehicle, "MCV", 0, 0);
-    let other_mcv = spawn(&mut w, Kind::Vehicle, "MCV", 0, 2);
-    let their_mcv = spawn(&mut w, Kind::Vehicle, "MCV", 1, 4);
+    let mcv = spawn(&mut w, Kind::Vehicle, "MASON", 0, 0);
+    let other_mcv = spawn(&mut w, Kind::Vehicle, "MASON", 0, 2);
+    let their_mcv = spawn(&mut w, Kind::Vehicle, "MASON", 1, 4);
     let yard = spawn(&mut w, Kind::Building, "YARD", 0, -3);
-    let ctrl = spawn(&mut w, Kind::Building, "CTRL", 0, -5);
-    let their_ctrl = spawn(&mut w, Kind::Building, "CTRL", 1, -7);
+    let ctrl = spawn(&mut w, Kind::Building, "CONTROLLER", 0, -5);
+    let their_ctrl = spawn(&mut w, Kind::Building, "CONTROLLER", 1, -7);
     let sel = [mcv];
     let mut types = tap_types(&w, &sel);
-    types.push(ty(&w, Kind::Building, "CTRL"));
+    types.push(ty(&w, Kind::Building, "CONTROLLER"));
     let cand = |id| tap_candidate(&w, A, &sel, &types, id);
     assert!(cand(other_mcv), "own, of the type");
     assert!(!cand(mcv), "selected already");

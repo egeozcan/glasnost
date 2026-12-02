@@ -24,7 +24,7 @@ const ALPHA: HouseId = HouseId(0);
 
 /// The pads: (name, docking displacement).
 const PADS: [(&str, [i32; 3]); 9] = [
-    ("HIPAD", [0, 0, 100]),
+    ("HIGHPAD", [0, 0, 100]),
     ("LOWPAD", [0, 0, 15]),
     ("TENPAD", [0, 0, 10]),
     ("MIDPAD", [128, 128, 10]),
@@ -351,7 +351,7 @@ fn assert_resting(w: &World, k: ObjectId, a: ObjectId, h: i32) {
 #[test]
 fn claim_48_release_rests_above_its_pad() {
     let r = rules();
-    let (mut w, k, a) = built_at(&r, "HIPAD", "JET");
+    let (mut w, k, a) = built_at(&r, "HIGHPAD", "JET");
     let (p, _) = glasnost_sim::econ::release::pad_position(&w, k, a);
     assert_eq!(pos(&w, a), p, "at the docking position, height included");
     assert_resting(&w, k, a, 100);
@@ -386,7 +386,7 @@ fn claim_48_release_rests_above_its_pad() {
 #[test]
 fn claim_48_an_unarmed_release_rests_too() {
     let r = rules();
-    let (mut w, k, a) = built_at(&r, "HIPAD", "SCOUT");
+    let (mut w, k, a) = built_at(&r, "HIGHPAD", "SCOUT");
     let p = pos(&w, a);
     for _ in 0..200 {
         step(&mut w);
@@ -400,7 +400,7 @@ fn claim_48_an_unarmed_release_rests_too() {
 fn claim_48_quirk_off_settles_at_the_landing_height() {
     let mut r = rules();
     r.globals.quirks.aircraft_released_above_pad = false;
-    let (mut w, k, a) = built_at(&r, "HIPAD", "JET");
+    let (mut w, k, a) = built_at(&r, "HIGHPAD", "JET");
     let (p, _) = glasnost_sim::econ::release::pad_position(&w, k, a);
     let q = pos(&w, a);
     assert_eq!((q.x, q.y), (p.x, p.y));
@@ -515,7 +515,7 @@ fn leave(w: &mut World, a: ObjectId, dest: glasnost_map::CellXY) -> (Sample, Sam
 #[test]
 fn claim_48_leaving_far() {
     let r = rules();
-    let (mut w, k, a) = built_at(&r, "HIPAD", "JET");
+    let (mut w, k, a) = built_at(&r, "HIGHPAD", "JET");
     testkit::run(&mut w, 10);
     let dest = testkit::mid(SIZE, 10, 0);
     let (rest, first, second) = leave(&mut w, a, dest);
@@ -564,7 +564,7 @@ fn claim_48_leaving_far() {
 #[test]
 fn claim_48_leaving_near() {
     let r = rules();
-    let (mut w, _k, a) = built_at(&r, "HIPAD", "NEAR");
+    let (mut w, _k, a) = built_at(&r, "HIGHPAD", "NEAR");
     testkit::run(&mut w, 10);
     let p = pos(&w, a);
     let dest = (1..4)
@@ -617,7 +617,7 @@ fn claim_48_low_release() {
 fn claim_48_rally_point_at_the_release() {
     let r = rules();
     let dest = testkit::mid(SIZE, 10, 0);
-    let (mut w, k, a) = built_rally(&r, "HIPAD", "SCOUT", Some(dest));
+    let (mut w, k, a) = built_rally(&r, "HIGHPAD", "SCOUT", Some(dest));
     let o = w.obj(a).unwrap();
     assert_eq!(o.dest, Some(Target::Cell(dest)), "{}", describe(&w, a));
     assert_ne!(o.contact, Some(k), "the contact ended at the release");
@@ -645,7 +645,7 @@ fn claim_48_rally_point_at_the_release() {
 #[test]
 fn claim_24_docking_at_a_raised_pad_rests_at_the_landing_height() {
     let r = rules();
-    let (mut w, k, a) = built_at(&r, "HIPAD", "JET");
+    let (mut w, k, a) = built_at(&r, "HIGHPAD", "JET");
     testkit::run(&mut w, 10);
     move_to(&mut w, a, testkit::mid(SIZE, 8, 0));
     let away = run_until(&mut w, 400, |w| {
@@ -755,7 +755,7 @@ fn claim_48_map_wide_ground_pass_takes_the_released_aircraft() {
     use glasnost_sim::combat::acquire::{SearchContext, SearchKind, search};
     let mut r = rules();
     r.sim.vehicles.get_mut("CRUSHER").unwrap().primary = Some("Gun".into());
-    let (mut w, k, a) = built_at(&r, "HIPAD", "JET");
+    let (mut w, k, a) = built_at(&r, "HIGHPAD", "JET");
     glasnost_sim::objects::remove(&mut w, k);
     let hunter = testkit::spawn(
         &mut w,
@@ -824,7 +824,7 @@ fn claim_48_e_no_flag_from_the_release_on() {
     let r = rules();
     let (mut w, k, a) = built_watch(
         &r,
-        "HIPAD",
+        "HIGHPAD",
         "JET",
         None,
         |_, _| {},
@@ -881,7 +881,7 @@ fn claim_48_e_release_clears_the_docking_cells_ground_flag() {
     let dock = std::cell::Cell::new(None);
     let (w, k, a) = built_watch(
         &r,
-        "HIPAD",
+        "HIGHPAD",
         "JET",
         None,
         |w, k| {
@@ -1445,8 +1445,8 @@ fn claim_48_quirk_off_takes_off_toward_a_right_angle_destination() {
 // airborne scan against a released aircraft (claim 48 (a), AC30 part k (5)).
 
 /// [`rules`] plus the anti-air-only weapon `Sam` (range 8 cells, the
-/// anti-air projectile `Flak`), the defence `SAMS` (1 × 1, primary `Sam`)
-/// and the vehicle `SAMV` (primary `Sam`), as in `claims_s0309_airborne`.
+/// anti-air projectile `Flak`), the defence `MISSILESITE` (1 × 1, primary `Sam`)
+/// and the vehicle `MISSILEVAN` (primary `Sam`), as in `claims_s0309_airborne`.
 fn rules_scan() -> Ruleset {
     use glasnost_rules::sim::{ArmourClass, BuildingType, ProjectileType};
     let mut r = rules();
@@ -1478,12 +1478,12 @@ fn rules_scan() -> Ruleset {
         ..Default::default()
     };
     sams.combat.armor = Some(ArmourClass::Concrete);
-    push(&mut r, "buildings", "SAMS");
-    r.sim.buildings.insert("SAMS".into(), sams);
+    push(&mut r, "buildings", "MISSILESITE");
+    r.sim.buildings.insert("MISSILESITE".into(), sams);
     let mut samv = econ_common::wheel(500);
     samv.primary = Some("Sam".into());
-    push(&mut r, "vehicles", "SAMV");
-    r.sim.vehicles.insert("SAMV".into(), samv);
+    push(&mut r, "vehicles", "MISSILEVAN");
+    r.sim.vehicles.insert("MISSILEVAN".into(), samv);
     r
 }
 
@@ -1491,12 +1491,12 @@ fn rules_scan() -> Ruleset {
 #[test]
 fn claim_48_a_a_range_search_passes_over_the_resting_release() {
     let r = rules_scan();
-    let (mut w, k, a) = built_at(&r, "HIPAD", "SCOUT");
+    let (mut w, k, a) = built_at(&r, "HIGHPAD", "SCOUT");
     // An enemy anti-air unit 3 cells away, well inside its 8-cell range.
     let v = testkit::spawn(
         &mut w,
         Kind::Vehicle,
-        "SAMV",
+        "MISSILEVAN",
         1,
         testkit::mid(SIZE, 0, 3),
         0,
@@ -1532,8 +1532,8 @@ fn claim_48_a_a_range_search_passes_over_the_resting_release() {
 #[test]
 fn ac30_k5_the_airborne_scan_acquires_the_leaving_release() {
     let r = rules_scan();
-    let (mut w, _, a) = built_at(&r, "HIPAD", "JET");
-    let d = building(&mut w, "SAMS", 1, 11, 2);
+    let (mut w, _, a) = built_at(&r, "HIGHPAD", "JET");
+    let d = building(&mut w, "MISSILESITE", 1, 11, 2);
     testkit::run(&mut w, 10);
     assert_eq!(
         w.obj(d).unwrap().target,

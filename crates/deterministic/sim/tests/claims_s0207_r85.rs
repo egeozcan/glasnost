@@ -17,12 +17,12 @@ use glasnost_sim::scatter::{self, ScatterRequest};
 use glasnost_sim::world::{ObjectId, Pos, World};
 use lift_common::*;
 
-/// LIFTER (house 0) at (0, 0) and a victim VICT (house 1) at (6, 0),
+/// LIFTER (house 0) at (0, 0) and a victim QUARRY (house 1) at (6, 0),
 /// seized and gripped with the jumpjet lift.
 fn gripped() -> (World, ObjectId, ObjectId) {
     let mut w = world(|_| {});
     let l = spawn(&mut w, Kind::Vehicle, "LIFTER", 0, at(0, 0));
-    let v = spawn(&mut w, Kind::Vehicle, "VICT", 1, at(6, 0));
+    let v = spawn(&mut w, Kind::Vehicle, "QUARRY", 1, at(6, 0));
     beam(&mut w, l, v);
     assert!(lift::seized(&w, v));
     assert!(lift::grips(&w, l, v));
@@ -115,8 +115,8 @@ fn claim_16_a_gripped_unit_without_a_destination_ignores_a_plain_request() {
 // spec: S-0207 claim 16 (r85, Q-2781: case b reads the locomotor the seized vehicle has at that moment: a teleporting type seized with the jumpjet lift has the jumpjet locomotor, so case b does not refuse it; its own teleporting locomotor refuses it once it is no longer seized)
 #[test]
 fn claim_16_case_b_reads_the_current_locomotor_of_a_seized_teleporter() {
-    let mut w = world(|r| vehicle(r, "TELE", |t| t.locomotor = Some(Locomotor::Teleport)));
-    let v = spawn(&mut w, Kind::Vehicle, "TELE", 1, at(6, 0));
+    let mut w = world(|r| vehicle(r, "TELEPORTER", |t| t.locomotor = Some(Locomotor::Teleport)));
+    let v = spawn(&mut w, Kind::Vehicle, "TELEPORTER", 1, at(6, 0));
     w.obj_mut(v).unwrap().dest = None;
     let req = threat_at(&w, v);
     assert!(
@@ -143,8 +143,8 @@ fn claim_16_case_b_reads_the_current_locomotor_of_a_seized_teleporter() {
 // spec: S-0207 claim 16 (r85, Q-2781: case g reads the locomotor the seized vehicle has at that moment: a hovering type seized with the jumpjet lift is judged by the jumpjet's switch, not by the hover's power, S-0503 Terms)
 #[test]
 fn claim_16_case_g_reads_the_current_locomotor_of_a_seized_hover() {
-    let mut w = world(|r| vehicle(r, "HOVR", |t| t.locomotor = Some(Locomotor::Hover)));
-    let v = spawn(&mut w, Kind::Vehicle, "HOVR", 1, at(6, 0));
+    let mut w = world(|r| vehicle(r, "HOVERRIG", |t| t.locomotor = Some(Locomotor::Hover)));
+    let v = spawn(&mut w, Kind::Vehicle, "HOVERRIG", 1, at(6, 0));
     w.obj_mut(v).unwrap().dest = None;
     // Set-up: switched off and down at a hover height of 0, so not powered.
     let hh = glasnost_sim::hover::hover_height(&w, v);

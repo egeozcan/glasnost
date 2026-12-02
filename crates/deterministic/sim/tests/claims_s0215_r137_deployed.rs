@@ -69,7 +69,7 @@ fn next_processing(w: &mut World, i: ObjectId, from: i32) -> i32 {
 #[test]
 fn issue_230_targetless_deployed_jumpjet_keeps_attack() {
     let mut w = game();
-    let i = put(&mut w, "DEPJET", Kind::Infantry, 0, 0, 0);
+    let i = put(&mut w, "DEPLOYJET", Kind::Infantry, 0, 0, 0);
     deploy_and_wait(&mut w, i);
     let tick = w.tick;
     let o = w.obj_mut(i).unwrap();
@@ -90,7 +90,7 @@ fn issue_230_targetless_deployed_jumpjet_keeps_attack() {
 #[test]
 fn issue_230_targetless_deployed_unit_in_attack_searches() {
     let mut w = game();
-    let i = put(&mut w, "DEPINF", Kind::Infantry, 0, 0, 0);
+    let i = put(&mut w, "DEPLOYTROOPER", Kind::Infantry, 0, 0, 0);
     deploy_and_wait(&mut w, i);
     let near = put(&mut w, "TANK", Kind::Vehicle, 1, 3, 0);
     let tick = w.tick;
@@ -118,7 +118,7 @@ fn issue_230_targetless_deployed_unit_in_attack_searches() {
 #[test]
 fn issue_230_deployed_row_is_not_for_a_computer_controlled_owner() {
     let mut w = game();
-    let i = put(&mut w, "DEPINF", Kind::Infantry, 0, 0, 0);
+    let i = put(&mut w, "DEPLOYTROOPER", Kind::Infantry, 0, 0, 0);
     deploy_and_wait(&mut w, i);
     let far = put(&mut w, "TANK", Kind::Vehicle, 1, 14, 0);
     computer(&mut w, 0, false);
@@ -148,7 +148,7 @@ fn area_rules(spray: bool, named: bool) -> Ruleset {
     let mut area = r.sim.weapons["Rifle"].clone();
     area.area_fire = Some(true);
     r.sim.weapons.insert("AreaRifle".into(), area);
-    let mut t = r.sim.infantry["DEPINF"].clone();
+    let mut t = r.sim.infantry["DEPLOYTROOPER"].clone();
     t.deploy_fire = None;
     if spray {
         t.primary = Some("AreaRifle".into());
@@ -225,17 +225,20 @@ fn dec(s: &str) -> Decimal {
     Decimal(s.into())
 }
 
-/// IMM: a radiation-immune deploy-fire infantry type whose secondary
+/// IMMUNEMAN: a radiation-immune deploy-fire infantry type whose secondary
 /// weapon has a radiation level, an arcing visible projectile, and a fire
 /// point 150 leptons above the unit.
 fn immune_world() -> World {
     let mut r = ruleset();
-    let mut imm = r.sim.infantry["DEPINF"].clone();
+    let mut imm = r.sim.infantry["DEPLOYTROOPER"].clone();
     imm.immune_to_radiation = Some(true);
     imm.secondary = Some("RadRifle".into());
     imm.combat.secondary_fire_flh = Some([0, 0, 150]);
-    r.sim.infantry.insert("IMM".into(), imm);
-    r.registries.get_mut("infantry").unwrap().push("IMM".into());
+    r.sim.infantry.insert("IMMUNEMAN".into(), imm);
+    r.registries
+        .get_mut("infantry")
+        .unwrap()
+        .push("IMMUNEMAN".into());
     r.sim.projectiles.insert(
         "Arc".into(),
         ProjectileType {
@@ -244,7 +247,7 @@ fn immune_world() -> World {
         },
     );
     r.sim.warheads.insert(
-        "RADW".into(),
+        "RADIANTGUN".into(),
         WarheadType {
             cell_spread: Some(dec("0")),
             verses: Some(vec![dec("0"); 11]),
@@ -259,7 +262,7 @@ fn immune_world() -> World {
             range: Some(dec("4")),
             speed: Some(100),
             projectile: Some("Arc".into()),
-            warhead: Some("RADW".into()),
+            warhead: Some("RADIANTGUN".into()),
             rad_level: Some(900),
             omni_fire: Some(true),
             ..Default::default()
@@ -284,7 +287,7 @@ fn immune_world() -> World {
 #[test]
 fn issue_233_the_own_cell_shot_is_launched_towards_the_own_cell() {
     let mut w = immune_world();
-    let i = put(&mut w, "IMM", Kind::Infantry, 0, 0, 0);
+    let i = put(&mut w, "IMMUNEMAN", Kind::Infantry, 0, 0, 0);
     deploy_and_wait(&mut w, i);
     assert!(w.obj(i).unwrap().target.is_none(), "it holds no target");
     let cell = w.obj(i).unwrap().pos.cell();
@@ -320,17 +323,21 @@ fn issue_233_the_own_cell_shot_is_launched_towards_the_own_cell() {
 // ---------------------------------------------------------------------------
 // #235: claim 22's deployed infantry in move
 
-/// DEPINF of house 0, deployed, in *move* with a destination three cells
+/// DEPLOYTROOPER of house 0, deployed, in *move* with a destination three cells
 /// east; house 0 is made computer-controlled (`computer`, neutral when
 /// `neutral`) and the type's undeploy delay set to `delay`. Returns (its
 /// sequence, whether it has a destination, the delay chosen) after its
 /// first *move* processing.
 fn deployed_move(owner: Option<bool>, delay: i32) -> (Option<Seq>, bool, i32) {
     let mut r = ruleset();
-    r.sim.infantry.get_mut("DEPINF").unwrap().undeploy_delay = Some(delay);
+    r.sim
+        .infantry
+        .get_mut("DEPLOYTROOPER")
+        .unwrap()
+        .undeploy_delay = Some(delay);
     let mut w = testkit::game_with(&r, SIZE, 7);
     testkit::run(&mut w, 4);
-    let i = put(&mut w, "DEPINF", Kind::Infantry, 0, 0, 0);
+    let i = put(&mut w, "DEPLOYTROOPER", Kind::Infantry, 0, 0, 0);
     if let Some(s) = w.obj_mut(i).unwrap().infantry.as_mut() {
         s.seq = Some(Seq::Deployed);
     }
@@ -355,7 +362,7 @@ fn issue_235_deployed_infantry_of_a_computer_owner_in_move_undeploys() {
     assert_eq!(d, 1, "player house: 1 tick");
     for neutral in [true, false] {
         let (s, _, d) = deployed_move(Some(neutral), -1);
-        // The undeploy sequence of DEPINF has 6 frames (deploy_common).
+        // The undeploy sequence of DEPLOYTROOPER has 6 frames (deploy_common).
         assert_eq!((s, d), (Some(Seq::Undeploy), 6), "neutral={neutral}");
     }
 }

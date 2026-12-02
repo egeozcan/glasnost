@@ -27,8 +27,8 @@ fn spawn(w: &mut World, kind: Kind, name: &str, c: CellXY) -> ObjectId {
 /// contact with a dock-unload refinery, and a free cell to offer.
 fn dock_scene() -> (World, ObjectId, CellXY) {
     let mut w = game();
-    let refinery = spawn(&mut w, Kind::Building, "REFN", at(-6, 0));
-    let u = spawn(&mut w, Kind::Vehicle, "TELEDRIVE", at(0, 0));
+    let refinery = spawn(&mut w, Kind::Building, "REFINERY", at(-6, 0));
+    let u = spawn(&mut w, Kind::Vehicle, "TELEPORTDRIVE", at(0, 0));
     w.obj_mut(u).unwrap().contact = Some(refinery);
     let offer = at(3, 0);
     (w, u, offer)
@@ -47,7 +47,7 @@ fn offer(w: &mut World, u: ObjectId, c: CellXY) {
 #[test]
 fn placement_leaves_no_pending_state() {
     let mut w = game();
-    for name in ["TELEDRIVE", "JV", "TELE"] {
+    for name in ["TELEPORTDRIVE", "SKYCAR", "TELEPORTER"] {
         let u = spawn(&mut w, Kind::Vehicle, name, at(0, 0));
         assert_eq!(flags(&w, u), (false, false), "{name}");
         assert!(w.obj(u).unwrap().dest.is_none(), "{name}");
@@ -114,8 +114,8 @@ fn a_repeated_offer_reaches_the_test_again_through_refresh() {
 #[test]
 fn contact_alone_does_not_trigger_the_test() {
     let mut w = game();
-    let refinery = spawn(&mut w, Kind::Building, "REFN", at(-6, 0));
-    let u = spawn(&mut w, Kind::Vehicle, "TELEDRIVE", at(0, 0));
+    let refinery = spawn(&mut w, Kind::Building, "REFINERY", at(-6, 0));
+    let u = spawn(&mut w, Kind::Vehicle, "TELEPORTDRIVE", at(0, 0));
     let c = at(3, 0);
     offer(&mut w, u, c);
     assert_eq!(flags(&w, u), (false, false));
@@ -134,8 +134,8 @@ fn contact_alone_does_not_trigger_the_test() {
 fn every_predicate_is_needed() {
     // No type flag.
     let mut w = game();
-    let refinery = spawn(&mut w, Kind::Building, "REFN", at(-6, 0));
-    let u = spawn(&mut w, Kind::Vehicle, "JV", at(0, 0));
+    let refinery = spawn(&mut w, Kind::Building, "REFINERY", at(-6, 0));
+    let u = spawn(&mut w, Kind::Vehicle, "SKYCAR", at(0, 0));
     w.obj_mut(u).unwrap().contact = Some(refinery);
     w.obj_mut(u).unwrap().beh.current = Some(Behaviour::Guard);
     offer(&mut w, u, at(3, 0));
@@ -159,7 +159,7 @@ fn every_predicate_is_needed() {
     assert_eq!(flags(&w, u), (false, false));
     // A ground-layer vehicle in the offered cell, of any house.
     let (mut w, u, c) = dock_scene();
-    testkit::spawn(&mut w, Kind::Vehicle, "JV", 1, c, 0);
+    testkit::spawn(&mut w, Kind::Vehicle, "SKYCAR", 1, c, 0);
     offer(&mut w, u, c);
     assert_eq!(flags(&w, u), (false, false));
     // The vehicle itself already standing there.
@@ -168,8 +168,8 @@ fn every_predicate_is_needed() {
     assert_eq!(flags(&w, u), (false, false));
     // A teleporting current locomotor.
     let mut w = game();
-    let refinery = spawn(&mut w, Kind::Building, "REFN", at(-6, 0));
-    let u = spawn(&mut w, Kind::Vehicle, "TELE", at(0, 0));
+    let refinery = spawn(&mut w, Kind::Building, "REFINERY", at(-6, 0));
+    let u = spawn(&mut w, Kind::Vehicle, "TELEPORTER", at(0, 0));
     w.obj_mut(u).unwrap().contact = Some(refinery);
     offer(&mut w, u, at(3, 0));
     assert_eq!(flags(&w, u), (false, false));
@@ -178,7 +178,7 @@ fn every_predicate_is_needed() {
 // spec: S-0207 claim 27 (suppression skips the next nonempty point, equally for driving and for a jumpjet movement point; an empty clear stops locomotion but does not consume it)
 #[test]
 fn an_empty_clear_does_not_consume_the_suppression() {
-    for name in ["TELEDRIVE", "JV"] {
+    for name in ["TELEPORTDRIVE", "SKYCAR"] {
         let mut w = game();
         let u = spawn(&mut w, Kind::Vehicle, name, at(0, 0));
         w.obj_mut(u).unwrap().econ.point_suppression = true;
@@ -188,7 +188,7 @@ fn an_empty_clear_does_not_consume_the_suppression() {
         let o = w.obj(u).unwrap();
         assert_eq!(o.dest, Some(Target::Cell(at(4, 0))), "{name}");
         match name {
-            "JV" => {
+            "SKYCAR" => {
                 let j = o.jump.as_ref().unwrap();
                 assert_eq!(j.dest, None, "{name}: no movement point");
                 assert!(!j.moving, "{name}");
@@ -199,7 +199,7 @@ fn an_empty_clear_does_not_consume_the_suppression() {
         offer(&mut w, u, at(5, 0));
         let o = w.obj(u).unwrap();
         match name {
-            "JV" => assert!(o.jump.as_ref().unwrap().dest.is_some(), "{name}"),
+            "SKYCAR" => assert!(o.jump.as_ref().unwrap().dest.is_some(), "{name}"),
             _ => assert!(o.drive.as_ref().unwrap().goal.is_some(), "{name}"),
         }
         // An empty clear does not consume a pending suppression.
@@ -213,7 +213,7 @@ fn an_empty_clear_does_not_consume_the_suppression() {
 #[test]
 fn refresh_makes_an_unchanged_jumpjet_assignment_effective() {
     let mut w = game();
-    let u = spawn(&mut w, Kind::Vehicle, "JV", at(0, 0));
+    let u = spawn(&mut w, Kind::Vehicle, "SKYCAR", at(0, 0));
     offer(&mut w, u, at(6, 0));
     let t0 = w.rng.taken();
     offer(&mut w, u, at(6, 0));
@@ -239,8 +239,8 @@ fn refresh_makes_an_unchanged_jumpjet_assignment_effective() {
 fn temporary_driving_restores_or_falls_back() {
     for report in [false, true] {
         let mut w = game();
-        let refinery = spawn(&mut w, Kind::Building, "REFN", at(-6, 0));
-        let u = spawn(&mut w, Kind::Vehicle, "TELE", at(0, 0));
+        let refinery = spawn(&mut w, Kind::Building, "REFINERY", at(-6, 0));
+        let u = spawn(&mut w, Kind::Vehicle, "TELEPORTER", at(0, 0));
         glasnost_sim::econ::release::install_temporary_drive(&mut w, u);
         w.obj_mut(u).unwrap().contact = Some(refinery);
         if report {

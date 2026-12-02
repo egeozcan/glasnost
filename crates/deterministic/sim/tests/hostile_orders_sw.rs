@@ -64,7 +64,7 @@ fn every_kind_fires_at_the_window_corners_without_a_panic() {
         ("SILO", &[STRIKE][..]),
         ("IRONB", &[CURTAIN][..]),
         ("WEATHERB", &[STORM][..]),
-        ("CHRONOB", &[SOURCE, WARP][..]),
+        ("CHRONOBEACON", &[SOURCE, WARP][..]),
         ("AIRB", &[DROP, SPY][..]),
         ("SHIELDB", &[SHIELD][..]),
     ] {

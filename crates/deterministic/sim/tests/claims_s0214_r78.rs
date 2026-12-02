@@ -85,12 +85,12 @@ fn weapon(r: &mut Ruleset, name: &str, warhead_name: &str, f: impl FnOnce(&mut W
 /// - warhead `H` (0 against *light*, S-0304 claim 1's zero-versus test)
 ///   with weapon `W`, and with weapon `WC`, which needs the firer
 ///   uncloaked; warhead `PLAIN` (1 everywhere) with weapon `Plain`;
-/// - vehicles `DEF` (primary `W`), `CDEF` (primary `WC`), `GUN` (primary
+/// - vehicles `GUARDIAN` (primary `W`), `CARDEFENDER` (primary `WC`), `GUN` (primary
 ///   `Plain`), `TARGET` (class *light*, unarmed: *Z* of T4 part F),
 ///   `PLAINV` (class *heavy*, unarmed: *A*), `JUMPER` (the teleporting
 ///   locomotor without the harvester flag, primary `Plain`) and `LANDER`
 ///   (as `JUMPER`, with land-targeting mode 1, S-0306 claim 23's land row);
-/// - building `LTOWER`: the testkit's turreted `TOWER` with land-targeting
+/// - building `LASERTOWER`: the testkit's turreted `TOWER` with land-targeting
 ///   mode 1.
 fn rules() -> Ruleset {
     let mut r = testkit::combat_ruleset();
@@ -99,8 +99,8 @@ fn rules() -> Ruleset {
     weapon(&mut r, "W", "H", |_| {});
     weapon(&mut r, "WC", "H", |x| x.decloak_to_fire = Some(true));
     weapon(&mut r, "Plain", "PLAIN", |_| {});
-    vehicle(&mut r, "DEF", |t| t.primary = Some("W".into()));
-    vehicle(&mut r, "CDEF", |t| t.primary = Some("WC".into()));
+    vehicle(&mut r, "GUARDIAN", |t| t.primary = Some("W".into()));
+    vehicle(&mut r, "CARDEFENDER", |t| t.primary = Some("WC".into()));
     vehicle(&mut r, "GUN", |t| t.primary = Some("Plain".into()));
     vehicle(&mut r, "TARGET", |t| {
         t.combat.armor = Some(ArmourClass::Light)
@@ -127,8 +127,8 @@ fn rules() -> Ruleset {
     });
     let mut b = r.sim.buildings["TOWER"].clone();
     b.combat.land_targeting = Some(1);
-    register(&mut r, "buildings", "LTOWER");
-    r.sim.buildings.insert("LTOWER".into(), b);
+    register(&mut r, "buildings", "LASERTOWER");
+    r.sim.buildings.insert("LASERTOWER".into(), b);
     r
 }
 
@@ -245,7 +245,7 @@ fn shots_by(w: &World, id: ObjectId) -> usize {
 fn t4f_the_countdown_offers_the_attack_over_a_target_its_warhead_cannot_affect() {
     for on in [true, false] {
         let mut w = game(on);
-        let d = put(&mut w, Kind::Vehicle, "DEF", ALPHA, -1, 0);
+        let d = put(&mut w, Kind::Vehicle, "GUARDIAN", ALPHA, -1, 0);
         let z = put(&mut w, Kind::Vehicle, "TARGET", BETA, 2, 0);
         let a = put(&mut w, Kind::Vehicle, "PLAINV", BETA, 2, 2);
         // Control: no countdown runs.
@@ -275,7 +275,7 @@ fn t4f_the_countdown_offers_the_attack_over_a_target_its_warhead_cannot_affect()
 #[test]
 fn t4f_the_target_ordered_in_the_countdown_is_kept_to_its_end_and_dropped_unfired() {
     let mut w = game(true);
-    let d = put(&mut w, Kind::Vehicle, "DEF", ALPHA, -1, 0);
+    let d = put(&mut w, Kind::Vehicle, "GUARDIAN", ALPHA, -1, 0);
     let z = put(&mut w, Kind::Vehicle, "TARGET", BETA, 2, 0);
     step_to(&mut w, 2);
     let n = w.tick;
@@ -294,8 +294,8 @@ fn t4f_the_target_ordered_in_the_countdown_is_kept_to_its_end_and_dropped_unfire
 fn out_of_ammunition_and_cloaked_hide_the_zero_versus_test() {
     for on in [true, false] {
         let mut w = game(on);
-        let d = put(&mut w, Kind::Vehicle, "DEF", ALPHA, -1, 0);
-        let c = put(&mut w, Kind::Vehicle, "CDEF", ALPHA, -1, 2);
+        let d = put(&mut w, Kind::Vehicle, "GUARDIAN", ALPHA, -1, 0);
+        let c = put(&mut w, Kind::Vehicle, "CARDEFENDER", ALPHA, -1, 2);
         let z = put(&mut w, Kind::Vehicle, "TARGET", BETA, 2, 0);
         let a = put(&mut w, Kind::Vehicle, "PLAINV", BETA, 2, 2);
         assert_ne!(act(&w, c, z), Action::Attack, "control, on {on}");
@@ -413,7 +413,7 @@ fn a_falling_vehicle_that_is_phasing_in_holds_part_e() {
 fn the_land_row_outranks_the_countdown_but_not_the_early_rearming_answers() {
     for on in [true, false] {
         let mut w = game(on);
-        let tower = put(&mut w, Kind::Building, "LTOWER", ALPHA, -2, 0);
+        let tower = put(&mut w, Kind::Building, "LASERTOWER", ALPHA, -2, 0);
         let lander = put(&mut w, Kind::Vehicle, "LANDER", ALPHA, -2, 4);
         let near = put(&mut w, Kind::Vehicle, "PLAINV", BETA, 0, 0);
         let close = put(&mut w, Kind::Vehicle, "PLAINV", BETA, 0, 4);

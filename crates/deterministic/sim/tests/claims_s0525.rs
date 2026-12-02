@@ -124,7 +124,7 @@ fn height_differences_count_in_the_distance() {
 fn the_spread_is_truncated_to_whole_cells() {
     for (spread, want) in [("2.9", vec![62, 37, 12, 0]), ("0", vec![62, 0, 0, 0])] {
         let (mut w, s) =
-            base(|r| r.sim.warheads.get_mut("RADW").unwrap().cell_spread = Some(d(spread)));
+            base(|r| r.sim.warheads.get_mut("RADIANTGUN").unwrap().cell_spread = Some(d(spread)));
         let ids: Vec<ObjectId> = [(0, 0), (1, 0), (2, 0), (3, 0)]
             .iter()
             .map(|&(x, y)| probe(&mut w, "PROBE", at(x, y)))

@@ -21,7 +21,7 @@ use glasnost_sim::{objects, testkit, tick};
 const A: HouseId = HouseId(0);
 const B: HouseId = HouseId(1);
 
-/// The production ruleset with VF, a ground vehicle factory (vehicle
+/// The production ruleset with VEHICLEWORKS, a ground vehicle factory (vehicle
 /// factory flag, 3 × 2 foundation, an invented door time), one docking
 /// place (the imported count absent).
 fn vf_rules() -> Ruleset {
@@ -30,8 +30,11 @@ fn vf_rules() -> Ruleset {
     b.foundation = Some([3, 2]);
     b.weapons_factory = Some(true);
     b.deploy_time = econ_common::dec("0.01");
-    r.registries.get_mut("buildings").unwrap().push("VF".into());
-    r.sim.buildings.insert("VF".into(), b);
+    r.registries
+        .get_mut("buildings")
+        .unwrap()
+        .push("VEHICLEWORKS".into());
+    r.sim.buildings.insert("VEHICLEWORKS".into(), b);
     r
 }
 
@@ -75,7 +78,7 @@ fn a_later_release_takes_the_stranded_units_contact() {
     let r = vf_rules();
     let mut w = econ_common::game(&r);
     econ_common::ready(&mut w);
-    let k = econ_common::building(&mut w, "VF", 0, 0, 0);
+    let k = econ_common::building(&mut w, "VEHICLEWORKS", 0, 0, 0);
     let ti = w.rules().index_of(Kind::Vehicle, "TANK").unwrap();
     let v1 = objects::create(&mut w, Kind::Vehicle, ti, Some(A));
     assert_eq!(release::release(&mut w, k, v1), Outcome::Released);

@@ -482,7 +482,7 @@ fn claim_16_and_s0607_claim_9_a_gripped_unit_falls_back_and_queues_move() {
         );
     });
     let l = spawn(&mut w, Kind::Vehicle, "LIFTER", 0, at(0, 0));
-    let v = spawn(&mut w, Kind::Vehicle, "VICT", 1, at(6, 0));
+    let v = spawn(&mut w, Kind::Vehicle, "QUARRY", 1, at(6, 0));
     beam(&mut w, l, v);
     assert!(
         glasnost_sim::lift::grips(&w, l, v),

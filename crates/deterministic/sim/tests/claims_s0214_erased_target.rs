@@ -73,7 +73,7 @@ fn issue_358_a_depot_being_erased_is_no_accepting_allied_building() {
 fn issue_358_a_passive_neutral_building_being_erased_is_not_engineer_friendly() {
     let mut w = game();
     let hut = put(&mut w, Kind::Building, "HUT", 2, 0, 0);
-    let e = put(&mut w, Kind::Infantry, "ENGI", 0, 6, 6);
+    let e = put(&mut w, Kind::Infantry, "ENGINEER", 0, 6, 6);
     let full = w.obj(hut).unwrap().health;
     w.obj_mut(hut).unwrap().health = full / 2;
     until(&mut w, 10, |w| w.tick >= 4);

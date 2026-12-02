@@ -37,7 +37,7 @@ fn issue_415_a_deactivated_armed_vehicle_keeps_its_rank() {
 #[test]
 fn issue_415_a_deactivated_vehicle_that_deploys_into_a_building_shows_deploy() {
     let mut w = game();
-    let mcv = put(&mut w, Kind::Vehicle, "MCV", ALPHA, 0, 0);
+    let mcv = put(&mut w, Kind::Vehicle, "MASON", ALPHA, 0, 0);
     assert_eq!(on_itself(&w, mcv), Action::Deploy, "control");
     deactivate(&mut w, mcv);
     assert!(targeting::deploy_readiness(&w, mcv));

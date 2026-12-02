@@ -75,12 +75,12 @@ impl Part {
     /// The firer type and its weapon.
     fn firer(self) -> (&'static str, &'static str) {
         match self {
-            Part::Take => ("CTRL", "TakeRay"),
+            Part::Take => ("CONTROLLER", "TakeRay"),
             Part::Plant => ("BOMBER", "PlantRay"),
             Part::Zap => ("ZAPPER", "ZapRay"),
             Part::Erase => ("TIMER", "EraseRay"),
-            Part::Call => ("DESIG", "CallRay"),
-            Part::Defuse => ("ENG", "DefuseRay"),
+            Part::Call => ("MARKER", "CallRay"),
+            Part::Defuse => ("ENGINEER", "DefuseRay"),
             Part::Copy => ("MIRAGE", "CopyRay"),
             Part::Grab => ("GRABBER", "GrabRay"),
         }
@@ -210,16 +210,16 @@ fn rules() -> Ruleset {
         register(r, "infantry", nm);
         r.sim.infantry.insert(nm.into(), t);
     };
-    vehicle(&mut r, "CTRL", "TakeRay");
+    vehicle(&mut r, "CONTROLLER", "TakeRay");
     infantry(&mut r, "BOMBER", "PlantRay");
     infantry(&mut r, "ZAPPER", "ZapRay");
     vehicle(&mut r, "TIMER", "EraseRay");
-    vehicle(&mut r, "DESIG", "CallRay");
-    infantry(&mut r, "ENG", "DefuseRay");
+    vehicle(&mut r, "MARKER", "CallRay");
+    infantry(&mut r, "ENGINEER", "DefuseRay");
     vehicle(&mut r, "MIRAGE", "CopyRay");
     vehicle(&mut r, "GRABBER", "GrabRay");
     {
-        let t = r.sim.vehicles.get_mut("DESIG").unwrap();
+        let t = r.sim.vehicles.get_mut("MARKER").unwrap();
         t.combat.airstrike_team = Some(2);
         t.combat.airstrike_team_type = Some("JET".into());
         t.combat.airstrike_recharge_time = Some(100);
@@ -271,7 +271,7 @@ fn d3(a: Pos, b: Pos) -> i64 {
 /// A game under `r` with ALPHA's teleport source ready.
 fn ready(r: &Ruleset) -> World {
     let mut w = game(r);
-    spawn(&mut w, "CHRONOB", ALPHA, -9, -9);
+    spawn(&mut w, "CHRONOBEACON", ALPHA, -9, -9);
     ready_tick(&mut w, ALPHA, SOURCE, 300);
     w
 }
@@ -822,7 +822,7 @@ fn claim17_p11_run_i_parts_a_b_a_failed_check_and_its_redirect_count_by_height()
     remove(&mut w, b);
     // Force the failure: a building now stands on the deck of the landing
     // cell (S-0513 claim 37: an unprotected building blocks the landing).
-    let k = spawn(&mut w, "AUXB", BETA, 5, 5);
+    let k = spawn(&mut w, "AUXILIARY", BETA, 5, 5);
     w.cells.leave_both(at(5, 5), k);
     w.cells.enter(at(5, 5), Layer::Deck, k, true);
     assert!(warp::turn(&mut w, v));

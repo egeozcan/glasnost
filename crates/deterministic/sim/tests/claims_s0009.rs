@@ -235,7 +235,7 @@ fn claim_40_building_initial_state_and_upgrades() {
 #[test]
 fn claim_38_building_foundation_cells() {
     let mut s = scene();
-    for (name, size, refinery) in [("REFY", [3, 3], true), ("NIL", [0, 0], false)] {
+    for (name, size, refinery) in [("SMELTER", [3, 3], true), ("NIL", [0, 0], false)] {
         s.register("buildings", name);
         s.ruleset.sim.buildings.insert(
             name.into(),
@@ -247,7 +247,7 @@ fn claim_38_building_foundation_cells() {
             },
         );
     }
-    for (ty, c) in [("REFY", cell(2, 2)), ("NIL", cell(8, 8))] {
+    for (ty, c) in [("SMELTER", cell(2, 2)), ("NIL", cell(8, 8))] {
         s.map.objects.structures.push(Structure {
             placed: placed("Alpha", ty, c, 256, 0),
         });
@@ -497,11 +497,11 @@ fn claim_18_no_start_cell_refused() {
     assert_eq!(starts, [Some(0), Some(1)]);
 }
 
-/// The starting-unit rules of claims 45 and 46: base unit MCV, TANK (cost
+/// The starting-unit rules of claims 45 and 46: base unit MASON, TANK (cost
 /// 100) and MAN (cost 50), every type owned by both countries.
 fn starting_scene() -> Scene {
     let mut s = skirmish();
-    for (name, cost) in [("MCV", 500), ("TANK", 100)] {
+    for (name, cost) in [("MASON", 500), ("TANK", 100)] {
         let mut t = unit_type(TRACK, 4, 5);
         t.cost = Some(cost);
         t.tech_level = Some(1);
@@ -513,7 +513,7 @@ fn starting_scene() -> Scene {
     man.tech_level = Some(1);
     man.owner = Some(vec!["Alphaland".into(), "Betaland".into()]);
     s.infantry("MAN", man);
-    s.ruleset.sim.general.base_unit = Some(vec!["MCV".into()]);
+    s.ruleset.sim.general.base_unit = Some(vec!["MASON".into()]);
     s.map.waypoints.insert(0, (40, 40));
     s.map.waypoints.insert(1, (52, 40));
     s.setup.unit_count = 2;
@@ -529,7 +529,7 @@ fn claims_45_46_starting_units() {
     let s = starting_scene();
     let w = load(&s).expect("loads");
     let r = w.rules_arc();
-    // n = 2 (TANK, MAN; MCV is a base unit), C = 150: B = trunc(151 / 2) × 2 = 150.
+    // n = 2 (TANK, MAN; MASON is a base unit), C = 150: B = trunc(151 / 2) × 2 = 150.
     for h in 0..2u8 {
         let mut names: Vec<String> = w
             .objects
@@ -538,13 +538,13 @@ fn claims_45_46_starting_units() {
             .map(|o| r.unit(o.kind, o.type_index).unwrap().name.clone())
             .collect();
         names.sort();
-        assert_eq!(names, ["MAN", "MCV", "TANK"], "house {h}");
+        assert_eq!(names, ["MAN", "MASON", "TANK"], "house {h}");
         assert_eq!(w.houses[usize::from(h)].credits, 0);
     }
     let base_cells: Vec<_> = w
         .objects
         .values()
-        .filter(|o| r.unit(o.kind, o.type_index).unwrap().name == "MCV")
+        .filter(|o| r.unit(o.kind, o.type_index).unwrap().name == "MASON")
         .map(|o| o.pos.cell())
         .collect();
     assert!(base_cells.contains(&glasnost_map::CellXY::new(40, 40)));
@@ -559,7 +559,7 @@ fn claims_45_46_starting_units() {
 #[test]
 fn claim_45_early_stop() {
     let mut s = starting_scene();
-    s.ruleset.sim.vehicles.get_mut("MCV").unwrap().owner = Some(vec!["Betaland".into()]);
+    s.ruleset.sim.vehicles.get_mut("MASON").unwrap().owner = Some(vec!["Betaland".into()]);
     let stopped = load(&s).expect("loads");
     assert!(stopped.objects.is_empty());
     // Without bases the step runs to the end, with the final draw.
@@ -568,13 +568,13 @@ fn claim_45_early_stop() {
     assert!(!full.objects.is_empty());
 }
 
-/// The world of [`starting_scene`] with MCV and TANK each creating two
+/// The world of [`starting_scene`] with MASON and TANK each creating two
 /// JET slot objects and three MAN slaves, and the starting units of
 /// `setup` given again on a cell grid without one legal cell, so that
 /// every placement fails; the real grid is put back after.
 fn failed_starts(bases: bool) -> (World, u32) {
     let mut s = starting_scene();
-    for name in ["MCV", "TANK"] {
+    for name in ["MASON", "TANK"] {
         let t = s.ruleset.sim.vehicles.get_mut(name).unwrap();
         t.combat.spawns = Some("JET".into());
         t.combat.spawns_number = Some(2);
@@ -738,7 +738,7 @@ fn claim_45_neutral_house_area_guard() {
         .sim
         .countries
         .insert("Neutral".into(), Default::default());
-    for t in ["MCV", "TANK"] {
+    for t in ["MASON", "TANK"] {
         let v = s.ruleset.sim.vehicles.get_mut(t).unwrap();
         v.owner.as_mut().unwrap().push("Neutral".into());
     }

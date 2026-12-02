@@ -23,8 +23,8 @@ const SIZE: i32 = 30;
 const CAP: i32 = 3;
 
 /// The testkit's combat ruleset with HUT (garrisonable, capacity
-/// [`CAP`]), PLAIN (not garrisonable), the armed infantry types GARRI (an
-/// occupier), ASLT (an assaulter that is not an occupier) and SPYI (an
+/// [`CAP`]), PLAIN (not garrisonable), the armed infantry types GARRISONER (an
+/// occupier), ASSAULTER (an assaulter that is not an occupier) and SPYI (an
 /// infiltrator with neither mark), each with a guard range of 6 cells, and
 /// the country Gammaland (passive).
 fn rules() -> Ruleset {
@@ -34,8 +34,8 @@ fn rules() -> Ruleset {
         .unwrap()
         .extend(["HUT".to_string(), "PLAIN".to_string()]);
     r.registries.get_mut("infantry").unwrap().extend([
-        "GARRI".to_string(),
-        "ASLT".to_string(),
+        "GARRISONER".to_string(),
+        "ASSAULTER".to_string(),
         "SPYI".to_string(),
     ]);
     r.registries
@@ -65,14 +65,14 @@ fn rules() -> Ruleset {
         ..Default::default()
     };
     s.infantry.insert(
-        "GARRI".into(),
+        "GARRISONER".into(),
         UnitType {
             occupier: Some(true),
             ..base.clone()
         },
     );
     s.infantry.insert(
-        "ASLT".into(),
+        "ASSAULTER".into(),
         UnitType {
             assaulter: Some(true),
             ..base.clone()
@@ -159,7 +159,7 @@ fn units_on_their_way_hold_no_place() {
     let hut = put(&mut w, Kind::Building, "HUT", 2, 5, 0);
     let n = CAP + 2;
     let units: Vec<ObjectId> = (0..n)
-        .map(|i| put(&mut w, Kind::Infantry, "GARRI", 0, -3, i - 2))
+        .map(|i| put(&mut w, Kind::Infantry, "GARRISONER", 0, -3, i - 2))
         .collect();
     for &u in &units {
         order(&mut w, u, Behaviour::Hunt, hut);
@@ -172,7 +172,7 @@ fn units_on_their_way_hold_no_place() {
     }
     // spec: S-0508 claim 1 (r19: no place is held for the units bound for it, which here outnumber its free places) and S-0309 claim 25 part e (a further computer occupier still finds it)
     assert_eq!(garrison::count(&w, hut), 0);
-    let late = put(&mut w, Kind::Infantry, "GARRI", 0, 1, 0);
+    let late = put(&mut w, Kind::Infantry, "GARRISONER", 0, 1, 0);
     assert!(garrison::may_enter(&w, late, hut));
     assert_eq!(
         acquire::search(&mut w, late, SearchKind::Range, SearchContext::PerTick),
@@ -200,9 +200,9 @@ fn units_on_their_way_hold_no_place() {
 fn hunt_computer_assaulter_goes_for_an_eligible_building() {
     let mut w = game(false);
     let hut = put(&mut w, Kind::Building, "HUT", 1, 5, 0);
-    let held = put(&mut w, Kind::Infantry, "GARRI", 1, 5, 1);
+    let held = put(&mut w, Kind::Infantry, "GARRISONER", 1, 5, 1);
     go_inside(&mut w, held, hut);
-    let a = put(&mut w, Kind::Infantry, "ASLT", 0, -3, 0);
+    let a = put(&mut w, Kind::Infantry, "ASSAULTER", 0, -3, 0);
     assert!(!garrison::may_enter(&w, a, hut), "not an occupier");
     assert!(garrison::assault_eligible(&w, a, hut));
     assert!(garrison::may_occupy(&w, a, hut));
@@ -218,7 +218,7 @@ fn hunt_computer_assaulter_goes_for_an_eligible_building() {
 fn attack_computer_assaulter_keeps_attacking_an_empty_building() {
     let mut w = game(false);
     let hut = put(&mut w, Kind::Building, "HUT", 2, 4, 0);
-    let a = put(&mut w, Kind::Infantry, "ASLT", 0, 0, 0);
+    let a = put(&mut w, Kind::Infantry, "ASSAULTER", 0, 0, 0);
     assert!(!garrison::may_occupy(&w, a, hut));
     order(&mut w, a, Behaviour::Attack, hut);
     glasnost_sim::tick::step(&mut w);
@@ -231,7 +231,7 @@ fn attack_computer_assaulter_keeps_attacking_an_empty_building() {
 #[test]
 fn computer_assaulter_never_finds_a_passive_building() {
     let mut w = game(false);
-    let a = put(&mut w, Kind::Infantry, "ASLT", 0, 0, 0);
+    let a = put(&mut w, Kind::Infantry, "ASSAULTER", 0, 0, 0);
     put(&mut w, Kind::Building, "HUT", 2, 3, 0);
     assert_eq!(
         acquire::search(&mut w, a, SearchKind::Range, SearchContext::PerTick),
@@ -258,7 +258,7 @@ fn attack_computer_infiltrator_goes_whatever_the_test() {
 fn area_guard_search_picks_the_passive_building() {
     let mut w = game(false);
     let hut = put(&mut w, Kind::Building, "HUT", 2, 3, 0);
-    let a = put(&mut w, Kind::Infantry, "GARRI", 0, 0, 0);
+    let a = put(&mut w, Kind::Infantry, "GARRISONER", 0, 0, 0);
     testkit::run(&mut w, 4);
     let tick = w.tick;
     w.obj_mut(a)
@@ -284,11 +284,11 @@ fn refusal_keeps_the_target() {
     let mut w = game(false);
     let hut = put(&mut w, Kind::Building, "HUT", 2, 5, 0);
     for i in 0..CAP {
-        let u = put(&mut w, Kind::Infantry, "GARRI", 2, 5, 1 + i);
+        let u = put(&mut w, Kind::Infantry, "GARRISONER", 2, 5, 1 + i);
         go_inside(&mut w, u, hut);
     }
     assert_eq!(garrison::count(&w, hut), CAP);
-    let u = put(&mut w, Kind::Infantry, "GARRI", 0, 4, 0);
+    let u = put(&mut w, Kind::Infantry, "GARRISONER", 0, 4, 0);
     let tick = w.tick;
     let o = w.obj_mut(u).unwrap();
     o.beh.force(Behaviour::Capture, tick, true);
@@ -307,7 +307,7 @@ fn refusal_keeps_the_target() {
 fn forced_capture_removes_a_queued_hunt() {
     let mut w = game(false);
     let hut = put(&mut w, Kind::Building, "HUT", 2, 4, 0);
-    let a = put(&mut w, Kind::Infantry, "GARRI", 0, 0, 0);
+    let a = put(&mut w, Kind::Infantry, "GARRISONER", 0, 0, 0);
     order(&mut w, a, Behaviour::Attack, hut);
     w.obj_mut(a).unwrap().beh.queued = Some(Behaviour::Hunt);
     glasnost_sim::tick::step(&mut w);
@@ -321,7 +321,7 @@ fn forced_capture_removes_a_queued_hunt() {
 fn forced_capture_keeps_a_suspended_hunt() {
     let mut w = game(false);
     let hut = put(&mut w, Kind::Building, "HUT", 2, 4, 0);
-    let a = put(&mut w, Kind::Infantry, "GARRI", 0, 0, 0);
+    let a = put(&mut w, Kind::Infantry, "GARRISONER", 0, 0, 0);
     testkit::run(&mut w, 4);
     let tick = w.tick;
     w.obj_mut(a).unwrap().beh.force(Behaviour::Hunt, tick, true);
@@ -349,7 +349,7 @@ fn forced_capture_keeps_a_suspended_hunt() {
 // spec: S-0508 claim 4 (r19, Q-2926: capture's hunt rule, S-0215 claim 28, leaves out every unit of an occupier type by its type alone; an assaulter type that is not an occupier type is not left out) and S-0215 claim 28 row 4 (a destination and no target), for a test-only computer-controlled player house
 #[test]
 fn capture_hunt_rule_leaves_out_occupiers_only() {
-    for (name, hunts) in [("GARRI", false), ("ASLT", true)] {
+    for (name, hunts) in [("GARRISONER", false), ("ASSAULTER", true)] {
         let mut w = game(false);
         let hut = put(&mut w, Kind::Building, "HUT", 2, 6, 0);
         let u = put(&mut w, Kind::Infantry, name, 0, 0, 0);
@@ -381,7 +381,7 @@ fn capture_hunt_rule_leaves_out_occupiers_only() {
 fn capture_hunt_rule_not_for_a_human_owner() {
     let mut w = game(true);
     let hut = put(&mut w, Kind::Building, "HUT", 2, 6, 0);
-    let u = put(&mut w, Kind::Infantry, "ASLT", 0, 0, 0);
+    let u = put(&mut w, Kind::Infantry, "ASSAULTER", 0, 0, 0);
     testkit::run(&mut w, 4);
     let tick = w.tick;
     let o = w.obj_mut(u).unwrap();

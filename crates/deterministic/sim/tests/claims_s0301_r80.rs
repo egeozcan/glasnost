@@ -26,7 +26,7 @@ const CHECK: i32 = 16;
 /// aircraft landed on flat ground and a building.
 const TARGETS: [(Kind, &str); 4] = [
     (Kind::Infantry, "BYSTANDER"),
-    (Kind::Vehicle, "VICT"),
+    (Kind::Vehicle, "QUARRY"),
     (Kind::Aircraft, "PLANE"),
     (Kind::Building, "TOWER"),
 ];
@@ -51,7 +51,7 @@ fn rules() -> Ruleset {
         .entry("aircraft".into())
         .or_default()
         .push("PLANE".into());
-    r.sim.vehicles.get_mut("VICT").unwrap().strength = Some(100_000);
+    r.sim.vehicles.get_mut("QUARRY").unwrap().strength = Some(100_000);
     r.sim.buildings.get_mut("TOWER").unwrap().strength = Some(100_000);
     vehicle(&mut r, "SHOOTER", |t| t.primary = Some("Gun".into()));
     infantry(&mut r, "GUNMAN", |t| t.primary = Some("Rifle".into()));
@@ -164,7 +164,7 @@ fn claim_9_every_kind_of_target_being_erased_is_illegal_for_a_weapon_that_is_not
 #[test]
 fn claim_9_a_cell_target_gets_no_such_answer() {
     let mut w = new_game();
-    let x = spawn(&mut w, Kind::Vehicle, "VICT", 1, at(0, 0));
+    let x = spawn(&mut w, Kind::Vehicle, "QUARRY", 1, at(0, 0));
     let s = attacker(&mut w, "GUNMAN", 0, at(-2, 0));
     let e = attacker(&mut w, "ERASER", 0, at(-6, -6));
     let cell = Target::Cell(w.obj(x).unwrap().pos.cell());
@@ -184,7 +184,7 @@ fn claim_9_a_cell_target_gets_no_such_answer() {
 #[test]
 fn claim_9_temporal_firers_are_not_refused_and_f24_e() {
     let mut w = new_game();
-    let v = spawn(&mut w, Kind::Vehicle, "VICT", 1, at(0, 0));
+    let v = spawn(&mut w, Kind::Vehicle, "QUARRY", 1, at(0, 0));
     let e = attacker(&mut w, "ERASER", 0, at(-6, -6));
     let e2 = attacker(&mut w, "ERASER", 0, at(-6, 6));
     let l = lock(&mut w, e, v);
@@ -218,7 +218,7 @@ fn claim_9_temporal_firers_are_not_refused_and_f24_e() {
 #[test]
 fn claim_9_it_outranks_the_rearm_countdown_and_ammunition() {
     let mut w = new_game();
-    let v = spawn(&mut w, Kind::Vehicle, "VICT", 1, at(0, 0));
+    let v = spawn(&mut w, Kind::Vehicle, "QUARRY", 1, at(0, 0));
     let s = spawn(&mut w, Kind::Vehicle, "SHOOTER", 0, at(-3, 0));
     sleep(&mut w, s);
     let e = attacker(&mut w, "ERASER", 0, at(-6, -6));
@@ -244,7 +244,7 @@ fn claim_9_it_outranks_the_rearm_countdown_and_ammunition() {
 #[test]
 fn claim_9_a_buildings_pending_delayed_shot_comes_first() {
     let mut w = new_game();
-    let v = spawn(&mut w, Kind::Vehicle, "VICT", 1, at(0, 0));
+    let v = spawn(&mut w, Kind::Vehicle, "QUARRY", 1, at(0, 0));
     let b = spawn(&mut w, Kind::Building, "TOWER", 0, at(4, 0));
     sleep(&mut w, b);
     let e = attacker(&mut w, "ERASER", 0, at(-6, -6));
@@ -275,7 +275,7 @@ struct F24 {
 fn f24(wait: i32) -> F24 {
     let mut w = new_game();
     glasnost_sim::testkit::run(&mut w, wait);
-    let v = spawn(&mut w, Kind::Vehicle, "VICT", 1, at(0, 0));
+    let v = spawn(&mut w, Kind::Vehicle, "QUARRY", 1, at(0, 0));
     let e = attacker(&mut w, "ERASER", 0, at(-6, -6));
     let a1 = spawn(&mut w, Kind::Vehicle, "SHOOTER", 0, at(-3, 0));
     let a2 = spawn(&mut w, Kind::Infantry, "GUNMAN", 0, at(0, -3));
@@ -360,7 +360,7 @@ fn f24_a_b_c_f_no_shot_and_the_drops() {
 #[test]
 fn f24_d_a_searcher_skips_it_until_the_beam_lets_go() {
     let mut w = new_game();
-    let v = spawn(&mut w, Kind::Vehicle, "VICT", 1, at(0, 0));
+    let v = spawn(&mut w, Kind::Vehicle, "QUARRY", 1, at(0, 0));
     let e = attacker(&mut w, "ERASER", 0, at(-6, -6));
     let l = lock(&mut w, e, v);
     run_to(&mut w, l + 2);

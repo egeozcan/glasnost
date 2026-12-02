@@ -327,7 +327,7 @@ fn row_i16_charge_ability_by_rank() {
 // able to fire, that is a disabled one; nothing is disabled in our engine
 // yet, so the row is wired but not observable.
 
-/// The combat ruleset with AATOWER (TOWER with the weapon Flak, whose
+/// The combat ruleset with FLAKTOWER (TOWER with the weapon Flak, whose
 /// projectile is anti-air and not anti-ground), PULSE (TOWER as a pulse
 /// cannon) and the flying aircraft BIRD.
 fn b7_rules() -> Ruleset {
@@ -336,7 +336,7 @@ fn b7_rules() -> Ruleset {
     r.registries
         .get_mut("buildings")
         .unwrap()
-        .extend(["AATOWER", "PULSE"].map(String::from));
+        .extend(["FLAKTOWER", "PULSE"].map(String::from));
     r.registries
         .entry("aircraft".into())
         .or_default()
@@ -355,7 +355,7 @@ fn b7_rules() -> Ruleset {
     s.weapons.insert("FlakGun".into(), flak);
     let mut aa = s.buildings["TOWER"].clone();
     aa.primary = Some("FlakGun".into());
-    s.buildings.insert("AATOWER".into(), aa);
+    s.buildings.insert("FLAKTOWER".into(), aa);
     let mut pulse = s.buildings["TOWER"].clone();
     pulse.emp_cannon = Some(true);
     s.buildings.insert("PULSE".into(), pulse);
@@ -378,7 +378,7 @@ fn row_b7_anti_air_only_building_does_nothing() {
     let r = b7_rules();
     let mut w = game(&r);
     let tower = spawn(&mut w, Kind::Building, "TOWER", 0, mid(SIZE, 0, 0), 0);
-    let aa = spawn(&mut w, Kind::Building, "AATOWER", 0, mid(SIZE, 0, 4), 0);
+    let aa = spawn(&mut w, Kind::Building, "FLAKTOWER", 0, mid(SIZE, 0, 4), 0);
     let cart = spawn(&mut w, Kind::Vehicle, "CART", 1, mid(SIZE, 3, 2), 0);
     assert_eq!(act(&w, tower, ClickOn::Object(cart)), Action::Attack);
     assert_eq!(act(&w, aa, ClickOn::Object(cart)), Action::Nothing);

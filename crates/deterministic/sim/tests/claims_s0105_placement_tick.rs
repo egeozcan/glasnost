@@ -28,7 +28,7 @@ fn issue_81_a_placement_records_its_tick() {
     run(&mut w, 9);
     let t = w.tick;
     assert!(t > 0, "set-up: a tick after the first");
-    let v = spawn(&mut w, Kind::Vehicle, "VICT", 0, at(0, 0));
+    let v = spawn(&mut w, Kind::Vehicle, "QUARRY", 0, at(0, 0));
     let i = spawn(&mut w, Kind::Infantry, "WALKER", 0, at(3, 0));
     assert_eq!(placed(&w, v), t, "the vehicle");
     assert_eq!(placed(&w, i), t, "the infantry unit");
@@ -40,7 +40,7 @@ fn issue_81_a_placement_records_its_tick() {
 #[test]
 fn issue_81_a_placement_again_records_the_new_tick() {
     let mut w = world(|_| {});
-    let v = spawn(&mut w, Kind::Vehicle, "VICT", 0, at(0, 0));
+    let v = spawn(&mut w, Kind::Vehicle, "QUARRY", 0, at(0, 0));
     let first = placed(&w, v);
     objects::take_inside(&mut w, v);
     assert!(!w.obj(v).unwrap().on_map, "set-up: off the map");
@@ -57,7 +57,7 @@ fn issue_81_a_placement_again_records_the_new_tick() {
 fn issue_81_the_jumpjet_lift_keeps_it() {
     let mut w = world(|_| {});
     let l = spawn(&mut w, Kind::Vehicle, "LIFTER", 0, at(0, 0));
-    let v = spawn(&mut w, Kind::Vehicle, "VICT", 1, at(6, 0));
+    let v = spawn(&mut w, Kind::Vehicle, "QUARRY", 1, at(6, 0));
     let t = placed(&w, v);
     run(&mut w, 3);
     beam(&mut w, l, v);
@@ -70,10 +70,10 @@ fn issue_81_the_jumpjet_lift_keeps_it() {
 #[test]
 fn issue_81_the_end_of_a_drop_pod_stand_in_records_its_tick() {
     let mut w = world(|r| {
-        r.sim.warheads.get_mut("MAG").unwrap().locomotor = Some("drop_pod".into());
+        r.sim.warheads.get_mut("MAGNETISM").unwrap().locomotor = Some("drop_pod".into());
     });
     let l = spawn(&mut w, Kind::Vehicle, "LIFTER", 0, at(0, 0));
-    let v = spawn(&mut w, Kind::Vehicle, "VICT", 1, at(6, 0));
+    let v = spawn(&mut w, Kind::Vehicle, "QUARRY", 1, at(6, 0));
     let t = placed(&w, v);
     run(&mut w, 3);
     beam(&mut w, l, v);
@@ -88,7 +88,7 @@ fn issue_81_the_end_of_a_drop_pod_stand_in_records_its_tick() {
 fn issue_81_a_saved_game_keeps_it() {
     let mut w = world(|_| {});
     run(&mut w, 11);
-    let v = spawn(&mut w, Kind::Vehicle, "VICT", 0, at(0, 0));
+    let v = spawn(&mut w, Kind::Vehicle, "QUARRY", 0, at(0, 0));
     let t = placed(&w, v);
     let h = save::state_hash(&w);
     let l = save::load(&save::save(&w), w.rules_arc(), testkit::catalogue()).unwrap();

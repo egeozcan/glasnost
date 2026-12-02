@@ -58,14 +58,14 @@ fn enter(w: &mut World, h: ObjectId, b: ObjectId) {
     ));
 }
 
-/// Docks HARV at REFN through an enter order, then orders it to DEPOT
+/// Docks HARVESTER at REFINERY through an enter order, then orders it to DEPOT
 /// while it is tethered.
 fn ordered_to_depot() -> (World, ObjectId, ObjectId) {
     let r = rules();
     let mut w = game(&r);
-    let refn = place_building(&mut w, "REFN", 0, at(-6, -1));
+    let refn = place_building(&mut w, "REFINERY", 0, at(-6, -1));
     let dep = place_building(&mut w, "DEPOT", 0, at(4, 5));
-    let h = place_vehicle(&mut w, "HARV", 0, at(0, 2), 0);
+    let h = place_vehicle(&mut w, "HARVESTER", 0, at(0, 2), 0);
     while w.tick <= w.orders_blocked_through {
         testkit::run(&mut w, 1);
     }

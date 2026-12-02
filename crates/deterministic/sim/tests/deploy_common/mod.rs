@@ -46,28 +46,39 @@ fn anim(rate: i32, end: i32) -> AnimationType {
 }
 
 /// The ruleset: TANK (in place, no presentation), ATANK (in place,
-/// presentation DEPA with d = 2 and E = 5, deployed image IMGT), ZTANK
-/// (presentation DEPZ: rate 0, E = 5), ETANK (presentation DEP1: E = 1),
+/// presentation DEPLOYANIM with d = 2 and E = 5, deployed image STANDINTANK), ZEROTANK
+/// (presentation DEPLOYZERO: rate 0, E = 5), ESCORTTANK (presentation DEPLOYS1: E = 1),
 /// GAS (deploy-fire without the in-place flag, weapon Gas in slot 0 and Gun
-/// in slot 1), D2F (deploy-to-fire only), D2FIP (deploy-to-fire and in
-/// place, presentation DEPA), DLANDA (a landing-first jumpjet, presentation
-/// DEPA), DLAND0 (a landing-first jumpjet, no presentation), IMGT (a plain
-/// vehicle that is only an image), DEPINF (deployed infantry that fires).
+/// in slot 1), D2F (deploy-to-fire only), DEPLOYFLIP (deploy-to-fire and in
+/// place, presentation DEPLOYANIM), DROPLANDERA (a landing-first jumpjet, presentation
+/// DEPLOYANIM), DROPLANDER0 (a landing-first jumpjet, no presentation), STANDINTANK (a plain
+/// vehicle that is only an image), DEPLOYTROOPER (deployed infantry that fires).
 pub fn ruleset() -> Ruleset {
     let mut r = jump_common::ruleset();
     r.registries.get_mut("vehicles").unwrap().extend(
         [
-            "TANK", "ATANK", "ZTANK", "ETANK", "GAS", "D2F", "D2FIP", "DLANDA", "DLAND0", "IMGT",
+            "TANK",
+            "ATANK",
+            "ZEROTANK",
+            "ESCORTTANK",
+            "GAS",
+            "D2F",
+            "DEPLOYFLIP",
+            "DROPLANDERA",
+            "DROPLANDER0",
+            "STANDINTANK",
         ]
         .map(String::from),
     );
     r.registries
         .get_mut("infantry")
         .unwrap()
-        .extend(["DEPINF", "DEPJET"].map(String::from));
+        .extend(["DEPLOYTROOPER", "DEPLOYJET"].map(String::from));
     r.registries.insert(
         "animations".into(),
-        ["DEPA", "DEPZ", "DEP1"].map(String::from).to_vec(),
+        ["DEPLOYANIM", "DEPLOYZERO", "DEPLOYS1"]
+            .map(String::from)
+            .to_vec(),
     );
     let s = &mut r.sim;
     s.land_types.insert(
@@ -77,20 +88,20 @@ pub fn ruleset() -> Ruleset {
             ..Default::default()
         },
     );
-    s.animations.insert("DEPA".into(), anim(450, 5));
-    s.animations.insert("DEPZ".into(), anim(0, 5));
-    s.animations.insert("DEP1".into(), anim(450, 1));
+    s.animations.insert("DEPLOYANIM".into(), anim(450, 5));
+    s.animations.insert("DEPLOYZERO".into(), anim(0, 5));
+    s.animations.insert("DEPLOYS1".into(), anim(450, 1));
     s.vehicles.insert("TANK".into(), tank());
     let mut a = tank();
-    a.deploying_anim = Some("DEPA".into());
-    a.unloading_class = Some("IMGT".into());
+    a.deploying_anim = Some("DEPLOYANIM".into());
+    a.unloading_class = Some("STANDINTANK".into());
     s.vehicles.insert("ATANK".into(), a);
     let mut z = tank();
-    z.deploying_anim = Some("DEPZ".into());
-    s.vehicles.insert("ZTANK".into(), z);
+    z.deploying_anim = Some("DEPLOYZERO".into());
+    s.vehicles.insert("ZEROTANK".into(), z);
     let mut e = tank();
-    e.deploying_anim = Some("DEP1".into());
-    s.vehicles.insert("ETANK".into(), e);
+    e.deploying_anim = Some("DEPLOYS1".into());
+    s.vehicles.insert("ESCORTTANK".into(), e);
     let mut g = tank();
     g.is_simple_deployer = None;
     g.deploy_fire = Some(true);
@@ -104,17 +115,17 @@ pub fn ruleset() -> Ruleset {
     s.vehicles.insert("D2F".into(), f);
     let mut fi = tank();
     fi.deploy_to_fire = Some(true);
-    fi.deploying_anim = Some("DEPA".into());
-    s.vehicles.insert("D2FIP".into(), fi);
-    let mut dl = s.vehicles["DEPL"].clone();
-    dl.deploying_anim = Some("DEPA".into());
-    s.vehicles.insert("DLANDA".into(), dl.clone());
+    fi.deploying_anim = Some("DEPLOYANIM".into());
+    s.vehicles.insert("DEPLOYFLIP".into(), fi);
+    let mut dl = s.vehicles["DEPLOYLOADER"].clone();
+    dl.deploying_anim = Some("DEPLOYANIM".into());
+    s.vehicles.insert("DROPLANDERA".into(), dl.clone());
     dl.deploying_anim = None;
-    s.vehicles.insert("DLAND0".into(), dl);
+    s.vehicles.insert("DROPLANDER0".into(), dl);
     let mut img = tank();
     img.is_simple_deployer = None;
     img.primary = None;
-    s.vehicles.insert("IMGT".into(), img);
+    s.vehicles.insert("STANDINTANK".into(), img);
     s.weapons.insert(
         "Gas".into(),
         glasnost_rules::sim::WeaponType {
@@ -153,13 +164,13 @@ pub fn ruleset() -> Ruleset {
             },
         );
     }
-    s.infantry.insert("DEPINF".into(), inf.clone());
-    let mut jet = s.infantry["JJ"].clone();
+    s.infantry.insert("DEPLOYTROOPER".into(), inf.clone());
+    let mut jet = s.infantry["ROCKETEER"].clone();
     jet.deployer = Some(true);
     jet.deploy_fire = Some(true);
     jet.undeploy_delay = Some(-1);
     jet.sequences = inf.sequences.clone();
-    s.infantry.insert("DEPJET".into(), jet);
+    s.infantry.insert("DEPLOYJET".into(), jet);
     r
 }
 

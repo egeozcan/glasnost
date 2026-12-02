@@ -30,8 +30,8 @@ fn cheap(r: &mut Ruleset) {
 
 fn base(r: &Ruleset) -> (World, ObjectId, ObjectId) {
     let mut w = game(r);
-    let f = building(&mut w, "WARFACT", 0, 0, 0);
-    let c = building(&mut w, "CONYARD", 0, -6, 0);
+    let f = building(&mut w, "WARWORKS", 0, 0, 0);
+    let c = building(&mut w, "CONSTRUCTIONYARD", 0, -6, 0);
     ready(&mut w);
     set_credits(&mut w, 0, 1_000_000);
     (w, f, c)
@@ -41,7 +41,7 @@ fn base(r: &Ruleset) -> (World, ObjectId, ObjectId) {
 #[test]
 fn claim_1_tabs_and_lines() {
     let (mut w, _, _) = base(&ruleset());
-    building(&mut w, "NAVYARD", 0, 6, 0);
+    building(&mut w, "NAVALDOCK", 0, 6, 0);
     step(&mut w);
     let tank = t(&w, Kind::Vehicle, "TANK");
     let boat = t(&w, Kind::Vehicle, "BOAT");
@@ -56,9 +56,9 @@ fn preq_rules() -> Ruleset {
     r.registries
         .get_mut("buildings")
         .unwrap()
-        .push("PREQ".into());
-    r.sim.buildings.insert("PREQ".into(), plain(100));
-    r.sim.vehicles.get_mut("TANK").unwrap().econ.prerequisite = Some(vec!["PREQ".into()]);
+        .push("REQUIRED".into());
+    r.sim.buildings.insert("REQUIRED".into(), plain(100));
+    r.sim.vehicles.get_mut("TANK").unwrap().econ.prerequisite = Some(vec!["REQUIRED".into()]);
     r
 }
 
@@ -67,8 +67,8 @@ fn preq_rules() -> Ruleset {
 #[test]
 fn claim_2_removal_orders() {
     let mut w = game(&preq_rules());
-    building(&mut w, "WARFACT", 0, 0, 0);
-    let p = building(&mut w, "PREQ", 0, 6, 6);
+    building(&mut w, "WARWORKS", 0, 0, 0);
+    let p = building(&mut w, "REQUIRED", 0, 6, 6);
     ready(&mut w);
     set_credits(&mut w, 0, 1_000_000);
     let tank = t(&w, Kind::Vehicle, "TANK");
@@ -97,8 +97,8 @@ fn claim_2_removal_orders() {
 #[test]
 fn claim_2_same_tick() {
     let mut w = game(&preq_rules());
-    building(&mut w, "WARFACT", 0, 0, 0);
-    let p = building(&mut w, "PREQ", 0, 6, 6);
+    building(&mut w, "WARWORKS", 0, 0, 0);
+    let p = building(&mut w, "REQUIRED", 0, 6, 6);
     ready(&mut w);
     set_credits(&mut w, 0, 1_000_000);
     let tank = t(&w, Kind::Vehicle, "TANK");
@@ -189,8 +189,8 @@ fn claim_14_production_during_a_sale() {
 #[test]
 fn claim_2_stale_until_recheck() {
     let mut w = game(&preq_rules());
-    building(&mut w, "WARFACT", 0, 0, 0);
-    let p = building(&mut w, "PREQ", 0, 6, 6);
+    building(&mut w, "WARWORKS", 0, 0, 0);
+    let p = building(&mut w, "REQUIRED", 0, 6, 6);
     ready(&mut w);
     set_credits(&mut w, 0, 1_000_000);
     let tank = t(&w, Kind::Vehicle, "TANK");
@@ -631,8 +631,8 @@ fn claim_13_icon_order() {
         let copy = r.sim.vehicles["TANK"].clone();
         r.sim.vehicles.insert("TANK2".into(), copy);
         let mut w = game(&r);
-        building(&mut w, "WARFACT", 0, 0, 0);
-        building(&mut w, "NAVYARD", 0, 6, 0);
+        building(&mut w, "WARWORKS", 0, 0, 0);
+        building(&mut w, "NAVALDOCK", 0, 6, 0);
         building(&mut w, "BARRACKS", 0, -6, 6);
         ready(&mut w);
         let v = |n| t(&w, Kind::Vehicle, n);
@@ -668,8 +668,8 @@ fn claim_13_icon_order_counts_as_aircraft() {
         .econ
         .considered_aircraft = Some(true);
     let mut w = game(&r);
-    building(&mut w, "WARFACT", 0, 0, 0);
-    building(&mut w, "NAVYARD", 0, 6, 0);
+    building(&mut w, "WARWORKS", 0, 0, 0);
+    building(&mut w, "NAVALDOCK", 0, 6, 0);
     ready(&mut w);
     let v = |n| t(&w, Kind::Vehicle, n);
     let (jeep, tank, boat) = (v("JEEP"), v("TANK"), v("BOAT"));
@@ -688,10 +688,10 @@ fn s0407_claim_17_kinds_by_factory_acquisition() {
         r.registries
             .get_mut("vehicles")
             .unwrap()
-            .push("VAIR".into());
+            .push("VANAIR".into());
         let mut vair = r.sim.vehicles["TANK"].clone();
         vair.econ.considered_aircraft = Some(true);
-        r.sim.vehicles.insert("VAIR".into(), vair);
+        r.sim.vehicles.insert("VANAIR".into(), vair);
         r.sim
             .aircraft
             .get_mut("PLANE")
@@ -700,14 +700,14 @@ fn s0407_claim_17_kinds_by_factory_acquisition() {
             .considered_aircraft = Some(true);
         let mut w = game(&r);
         let order = if vehicles_first {
-            ["WARFACT", "AIRPAD"]
+            ["WARWORKS", "AIRPAD"]
         } else {
-            ["AIRPAD", "WARFACT"]
+            ["AIRPAD", "WARWORKS"]
         };
         building(&mut w, order[0], 0, 0, 0);
         building(&mut w, order[1], 0, 6, 0);
         ready(&mut w);
-        let vair = t(&w, Kind::Vehicle, "VAIR");
+        let vair = t(&w, Kind::Vehicle, "VANAIR");
         let plane = t(&w, Kind::Aircraft, "PLANE");
         let tied: Vec<TypeRef> = sidebar::icons(&w, H)
             .into_iter()
@@ -729,9 +729,9 @@ fn absent_counts_as_aircraft_ranks_an_aircraft_as_air() {
         r.registries
             .get_mut("vehicles")
             .unwrap()
-            .push("VGND".into());
+            .push("VANGROUND".into());
         let vgnd = r.sim.vehicles["TANK"].clone();
-        r.sim.vehicles.insert("VGND".into(), vgnd);
+        r.sim.vehicles.insert("VANGROUND".into(), vgnd);
         r.sim
             .aircraft
             .get_mut("PLANE")
@@ -739,10 +739,10 @@ fn absent_counts_as_aircraft_ranks_an_aircraft_as_air() {
             .econ
             .considered_aircraft = flag;
         let mut w = game(&r);
-        building(&mut w, "WARFACT", 0, 0, 0);
+        building(&mut w, "WARWORKS", 0, 0, 0);
         building(&mut w, "AIRPAD", 0, 6, 0);
         ready(&mut w);
-        let vgnd = t(&w, Kind::Vehicle, "VGND");
+        let vgnd = t(&w, Kind::Vehicle, "VANGROUND");
         let plane = t(&w, Kind::Aircraft, "PLANE");
         let pair: Vec<TypeRef> = sidebar::icons(&w, H)
             .into_iter()
@@ -758,8 +758,8 @@ fn absent_counts_as_aircraft_ranks_an_aircraft_as_air() {
 
 fn two_tab_rules() -> Ruleset {
     let mut r = preq_rules();
-    r.sim.infantry.get_mut("GRUNT").unwrap().econ.prerequisite = Some(vec!["PREQ".into()]);
-    r.sim.buildings.get_mut("HUT").unwrap().econ.prerequisite = Some(vec!["PREQ".into()]);
+    r.sim.infantry.get_mut("GRUNT").unwrap().econ.prerequisite = Some(vec!["REQUIRED".into()]);
+    r.sim.buildings.get_mut("HUT").unwrap().econ.prerequisite = Some(vec!["REQUIRED".into()]);
     r
 }
 
@@ -768,8 +768,8 @@ fn two_tab_rules() -> Ruleset {
 fn claim_13_tab_order() {
     let mut w = game(&two_tab_rules());
     building(&mut w, "BARRACKS", 0, 0, 0);
-    building(&mut w, "CONYARD", 0, -6, 0);
-    let p = building(&mut w, "PREQ", 0, 6, 6);
+    building(&mut w, "CONSTRUCTIONYARD", 0, -6, 0);
+    let p = building(&mut w, "REQUIRED", 0, 6, 6);
     ready(&mut w);
     set_credits(&mut w, 0, 1_000_000);
     let grunt = t(&w, Kind::Infantry, "GRUNT");
@@ -800,14 +800,14 @@ fn claim_13_intermediate_start() {
     for a_first in [true, false] {
         let mut r = preq_rules();
         let jeep = r.sim.vehicles.get_mut("JEEP").unwrap();
-        jeep.econ.prerequisite = Some(vec!["PREQ".into()]);
+        jeep.econ.prerequisite = Some(vec!["REQUIRED".into()]);
         // Tech level orders the two icons (S-0004 claim 11 rule 4).
         jeep.tech_level = Some(if a_first { 2 } else { 1 });
         r.sim.vehicles.get_mut("TANK").unwrap().tech_level = Some(if a_first { 1 } else { 2 });
         let setup = |r: &Ruleset| {
             let mut w = game(r);
-            building(&mut w, "WARFACT", 0, 0, 0);
-            let p = building(&mut w, "PREQ", 0, 6, 6);
+            building(&mut w, "WARWORKS", 0, 0, 0);
+            let p = building(&mut w, "REQUIRED", 0, 6, 6);
             ready(&mut w);
             set_credits(&mut w, 0, 1_000_000);
             (w, p)
@@ -856,14 +856,14 @@ fn claim_13_intermediate_start() {
 }
 
 /// The production ruleset with `n` more infantry types, copies of GRUNT
-/// named F0, F1, …, registered after it; F0 needs PREQ.
+/// named F0, F1, …, registered after it; F0 needs REQUIRED.
 fn full_tab_rules(n: usize) -> Ruleset {
     let mut r = preq_rules();
     for i in 0..n {
         let name = format!("F{i}");
         let mut u = r.sim.infantry["GRUNT"].clone();
         if i == 0 {
-            u.econ.prerequisite = Some(vec!["PREQ".into()]);
+            u.econ.prerequisite = Some(vec!["REQUIRED".into()]);
         }
         r.registries.get_mut("infantry").unwrap().push(name.clone());
         r.sim.infantry.insert(name, u);
@@ -888,7 +888,7 @@ fn infantry_tab(w: &World) -> Vec<TypeRef> {
 #[test]
 fn claim_15_full_tab() {
     let mut w = game(&full_tab_rules(80));
-    let preq = building(&mut w, "PREQ", 0, 6, 0);
+    let preq = building(&mut w, "REQUIRED", 0, 6, 0);
     building(&mut w, "BARRACKS", 0, 0, 0);
     ready(&mut w);
     set_credits(&mut w, 0, 1_000_000);
@@ -911,7 +911,7 @@ fn claim_15_full_tab() {
     assert!(!issue(&mut w, 0, Order::Build { what: first_out }));
     let f1 = f(&w, 1);
     assert!(issue(&mut w, 0, Order::Build { what: f1 }));
-    // PREQ leaves: F0's icon goes, and the vacancy stays empty at that recheck.
+    // REQUIRED leaves: F0's icon goes, and the vacancy stays empty at that recheck.
     objects::remove(&mut w, preq);
     step(&mut w);
     let tab = infantry_tab(&w);
@@ -935,7 +935,7 @@ fn claim_15_full_tab() {
 // spec: S-0411 claim 15 (capacity is judged before the removals of that recheck: an icon the same recheck removes still occupies a place for admission)
 #[test]
 fn claim_15_capacity_before_removals() {
-    // A full tab: GRUNT, MEDIC and F0 to F73. PREQ's loss and the arrival of
+    // A full tab: GRUNT, MEDIC and F0 to F73. REQUIRED's loss and the arrival of
     // H0 and H1 (both needing HUT) come in one recheck.
     let mut r = full_tab_rules(74);
     for name in ["H0", "H1"] {
@@ -945,7 +945,7 @@ fn claim_15_capacity_before_removals() {
         r.sim.infantry.insert(name.into(), u);
     }
     let mut w = game(&r);
-    let preq = building(&mut w, "PREQ", 0, 6, 0);
+    let preq = building(&mut w, "REQUIRED", 0, 6, 0);
     building(&mut w, "BARRACKS", 0, 0, 0);
     ready(&mut w);
     let before = infantry_tab(&w);
@@ -953,7 +953,7 @@ fn claim_15_capacity_before_removals() {
     let f0 = t(&w, Kind::Infantry, "F0");
     let h0 = t(&w, Kind::Infantry, "H0");
     assert!(before.contains(&f0) && !before.contains(&h0));
-    // In one tick: PREQ leaves (F0 out) and a HUT comes (H0 and H1 eligible).
+    // In one tick: REQUIRED leaves (F0 out) and a HUT comes (H0 and H1 eligible).
     objects::remove(&mut w, preq);
     building(&mut w, "HUT", 0, -6, 0);
     step(&mut w);

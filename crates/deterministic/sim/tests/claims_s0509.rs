@@ -63,7 +63,7 @@ fn claim_1_when_a_building_entry_happens() {
         let mut w = counted();
         let b = put(&mut w, Kind::Building, "TARGET", 1, 0, 0);
         tag(&mut w, b, "ENT");
-        let u = at_building(&mut w, "ENGI", 0, b, beh, dest);
+        let u = at_building(&mut w, "ENGINEER", 0, b, beh, dest);
         let f = w.triggers.fired;
         let gone = entry::arrival(&mut w, u);
         assert_eq!(gone, entered, "{beh:?}");
@@ -76,12 +76,12 @@ fn claim_1_when_a_building_entry_happens() {
 fn claim_1_the_garrison_route_comes_first() {
     let mut w = counted();
     let enemy = put(&mut w, Kind::Building, "TARGET", 1, 0, 0);
-    let (u, gone) = capture_at(&mut w, "ENGOCC", 0, enemy);
+    let (u, gone) = capture_at(&mut w, "ENGINEEROCCUPANT", 0, enemy);
     assert!(!gone, "an occupier engineer is refused, not consumed");
     assert!(on_map(&w, u));
     assert_eq!(owner(&w, enemy), Some(B), "no capture");
-    let vl = put(&mut w, Kind::Building, "VLIKE", 1, 6, 0);
-    let (u, gone) = capture_at(&mut w, "ENGOCC", 0, vl);
+    let vl = put(&mut w, Kind::Building, "VEHICLELIKE", 1, 6, 0);
+    let (u, gone) = capture_at(&mut w, "ENGINEEROCCUPANT", 0, vl);
     assert!(!gone && on_map(&w, u));
     assert_eq!(owner(&w, vl), Some(B), "no takeover after the refusal");
 }
@@ -90,10 +90,10 @@ fn claim_1_the_garrison_route_comes_first() {
 #[test]
 fn claim_2_one_general_raise_for_every_outcome() {
     for (name, target, house, raises) in [
-        ("ENGI", "TARGET", 0u8, 2), // capture: the general raise and the capture raise
-        ("ENGI", "NOCAP", 1, 1),    // an own building at full health: refused
-        ("SPYX", "TARGET", 1, 1),   // a spy of another type: S-0510 (placeholder: refused)
-        ("WALKER", "TARGET", 1, 1), // any other unit: refused
+        ("ENGINEER", "TARGET", 0u8, 2), // capture: the general raise and the capture raise
+        ("ENGINEER", "NOCAP", 1, 1),    // an own building at full health: refused
+        ("SPYX", "TARGET", 1, 1),       // a spy of another type: S-0510 (placeholder: refused)
+        ("WALKER", "TARGET", 1, 1),     // any other unit: refused
     ] {
         let mut w = counted();
         let owner_house = if target == "NOCAP" { 0 } else { 1 };
@@ -111,7 +111,7 @@ fn claim_2_one_general_raise_for_every_outcome() {
 fn claim_3_row_2_and_claim_4_full_health_refusal() {
     let mut w = game();
     let b = put(&mut w, Kind::Building, "TARGET", 0, 0, 0);
-    let (u, gone) = capture_at(&mut w, "ENGI", 0, b);
+    let (u, gone) = capture_at(&mut w, "ENGINEER", 0, b);
     assert!(!gone && on_map(&w, u));
     let o = w.obj(u).unwrap();
     assert_ne!(o.dest, Some(Target::Object(b)), "destination cleared");
@@ -121,12 +121,12 @@ fn claim_3_row_2_and_claim_4_full_health_refusal() {
     let mut w = game();
     w.houses[0].allies = vec![A, B];
     let ally = put(&mut w, Kind::Building, "TARGET", 1, 0, 0);
-    let e = put(&mut w, Kind::Infantry, "ENGI", 0, 6, 6);
+    let e = put(&mut w, Kind::Infantry, "ENGINEER", 0, 6, 6);
     assert!(engineer::arrival_friendly(&w, e, ally));
     let mut w = game();
     let hut = put(&mut w, Kind::Building, "HUT", 2, 0, 0);
     let target = put(&mut w, Kind::Building, "TARGET", 2, 6, 0);
-    let e = put(&mut w, Kind::Infantry, "ENGI", 0, 6, 6);
+    let e = put(&mut w, Kind::Infantry, "ENGINEER", 0, 6, 6);
     assert!(
         engineer::arrival_friendly(&w, e, hut),
         "garrisonable, passive owner"
@@ -146,7 +146,7 @@ fn claim_5_repair() {
     w.obj_mut(b).unwrap().econ.building.repairing = true;
     let before = w.houses[0].combat.losses;
     w.effects.clear();
-    let eng = at_building(&mut w, "ENGI", 0, b, Behaviour::Capture, true);
+    let eng = at_building(&mut w, "ENGINEER", 0, b, Behaviour::Capture, true);
     tag(&mut w, eng, "DIE");
     assert!(entry::arrival(&mut w, eng));
     assert_eq!(health(&w, b), 400);
@@ -174,7 +174,7 @@ fn claim_7_capture_at_any_health() {
         let mut w = game();
         let b = put(&mut w, Kind::Building, "TARGET", 1, 0, 0);
         w.obj_mut(b).unwrap().health = h;
-        let (u, gone) = capture_at(&mut w, "ENGI", 0, b);
+        let (u, gone) = capture_at(&mut w, "ENGINEER", 0, b);
         assert!(gone && w.obj(u).is_none(), "health {h}");
         assert_eq!(owner(&w, b), Some(A), "health {h}");
         assert_eq!(health(&w, b), h, "health is kept");
@@ -190,7 +190,7 @@ fn claim_3_row_5_and_its_quirk() {
         rules.quirks.engineer_lost_on_uncapturable = on;
         w.rules = Some(std::sync::Arc::new(rules));
         let b = put(&mut w, Kind::Building, "NOCAP", 1, 0, 0);
-        let (u, gone) = capture_at(&mut w, "ENGI", 0, b);
+        let (u, gone) = capture_at(&mut w, "ENGINEER", 0, b);
         assert_eq!(gone, on, "quirk {on}");
         assert_eq!(w.obj(u).is_none(), on);
         assert_eq!(owner(&w, b), Some(B));
@@ -205,7 +205,7 @@ fn claim_3_row_6_a_building_being_sold() {
     let b = put(&mut w, Kind::Building, "TARGET", 1, 0, 0);
     let t = w.tick;
     w.obj_mut(b).unwrap().beh.force(Behaviour::Selling, t, true);
-    let (u, gone) = capture_at(&mut w, "ENGI", 0, b);
+    let (u, gone) = capture_at(&mut w, "ENGINEER", 0, b);
     assert!(!gone && on_map(&w, u));
     assert_eq!(owner(&w, b), Some(B));
 }
@@ -222,7 +222,7 @@ fn edge_repair_during_a_sale() {
         w.obj_mut(b).unwrap().health = 100;
         let t = w.tick;
         w.obj_mut(b).unwrap().beh.force(Behaviour::Selling, t, true);
-        let (u, gone) = capture_at(&mut w, "ENGI", 0, b);
+        let (u, gone) = capture_at(&mut w, "ENGINEER", 0, b);
         assert_eq!(gone, on, "quirk {on}");
         assert_eq!(health(&w, b) == 400, on);
         assert_eq!(w.obj(u).is_none(), on);
@@ -238,7 +238,7 @@ fn claim_6_the_damaging_hit_and_the_rule_being_off() {
     for (h, a) in [(400, 150), (200, 100)] {
         let b = put(&mut w, Kind::Building, "TARGET", 1, 0, 0);
         w.obj_mut(b).unwrap().health = h;
-        let u = put(&mut w, Kind::Infantry, "ENGI", 0, 6, 6);
+        let u = put(&mut w, Kind::Infantry, "ENGINEER", 0, 6, 6);
         engineer::damaging_hit(&mut w, u, b);
         assert_eq!(health(&w, b), h - a, "H {h}");
         assert_eq!(owner(&w, b), Some(B), "not captured");
@@ -254,7 +254,7 @@ fn claim_8_capture_ordering() {
     let b = put(&mut w, Kind::Building, "TARGET", 1, 0, 0);
     tag(&mut w, b, "ENT");
     let f = w.triggers.fired;
-    let eng = at_building(&mut w, "ENGI", 0, b, Behaviour::Capture, true);
+    let eng = at_building(&mut w, "ENGINEER", 0, b, Behaviour::Capture, true);
     tag(&mut w, eng, "DIE_CARRY");
     assert!(entry::arrival(&mut w, eng));
     // Two entry raises on the old tag, then the engineer's destroyed raise: three firings.
@@ -283,7 +283,7 @@ fn claim_8_without_carry_over_the_old_tag_remains() {
     let b = put(&mut w, Kind::Building, "TARGET", 1, 0, 0);
     tag(&mut w, b, "ENT");
     let old = w.triggers.objects.get(&b).copied();
-    let eng = at_building(&mut w, "ENGI", 0, b, Behaviour::Capture, true);
+    let eng = at_building(&mut w, "ENGINEER", 0, b, Behaviour::Capture, true);
     tag(&mut w, eng, "DIE");
     assert!(entry::arrival(&mut w, eng));
     assert_eq!(w.triggers.objects.get(&b).copied(), old);
@@ -313,7 +313,7 @@ fn claim_9_infantry_standing_on_a_captured_building_scatter() {
     );
     w.obj_mut(busy).unwrap().dest = Some(Target::Cell(glasnost_map::CellXY::new(c.x + 9, c.y + 9)));
     let busy_dest = w.obj(busy).unwrap().dest;
-    let (_, gone) = capture_at(&mut w, "ENGI", 0, b);
+    let (_, gone) = capture_at(&mut w, "ENGINEER", 0, b);
     assert!(gone);
     assert!(
         matches!(w.obj(idle).unwrap().dest, Some(Target::Cell(_))),
@@ -336,7 +336,7 @@ fn claim_10_the_used_up_engineer_is_not_killed() {
         .iter()
         .map(|h| (h.combat.kills, h.combat.losses, h.combat.score))
         .collect();
-    let (u, gone) = capture_at(&mut w, "ENGI", 0, b);
+    let (u, gone) = capture_at(&mut w, "ENGINEER", 0, b);
     assert!(gone && w.obj(u).is_none());
     let after: Vec<_> = w
         .houses
@@ -352,7 +352,7 @@ fn claim_11_the_lost_to_capture_mark() {
     let mut w = game();
     assert!(!engineer::lost_to_capture(&w, B));
     let b = put(&mut w, Kind::Building, "TARGET", 1, 0, 0);
-    capture_at(&mut w, "ENGI", 0, b);
+    capture_at(&mut w, "ENGINEER", 0, b);
     assert!(engineer::lost_to_capture(&w, B));
     assert!(!engineer::lost_to_capture(&w, A));
     // Taking it back by a trigger transfer marks nobody; the mark persists.
@@ -363,7 +363,7 @@ fn claim_11_the_lost_to_capture_mark() {
     assert!(engineer::lost_to_capture(&w, B));
     // A vehicle-like takeover does not set it.
     let mut w = game();
-    let v = put(&mut w, Kind::Building, "VLIKE", 1, 0, 0);
+    let v = put(&mut w, Kind::Building, "VEHICLELIKE", 1, 0, 0);
     let u = at_building(&mut w, "WALKER", 0, v, Behaviour::Capture, true);
     assert!(entry::arrival(&mut w, u));
     assert!(!engineer::lost_to_capture(&w, B));
@@ -376,7 +376,7 @@ fn claim_12_effects_and_announcement_eligibility() {
     let b = put(&mut w, Kind::Building, "TARGET", 1, 0, 0);
     assert!(w.houses[1].econ.acquired.contains(&b));
     w.effects.clear();
-    capture_at(&mut w, "ENGI", 0, b);
+    capture_at(&mut w, "ENGINEER", 0, b);
     assert!(w.houses[0].econ.acquired.contains(&b));
     assert!(!w.houses[1].econ.acquired.contains(&b));
     assert!(
@@ -412,7 +412,7 @@ fn claim_12_primary_mark_cleared() {
     let mut w = game();
     let b = put(&mut w, Kind::Building, "TARGET", 1, 0, 0);
     w.obj_mut(b).unwrap().econ.building.primary = true;
-    capture_at(&mut w, "ENGI", 0, b);
+    capture_at(&mut w, "ENGINEER", 0, b);
     assert_eq!(owner(&w, b), Some(A), "captured");
     assert!(
         !w.obj(b).unwrap().econ.building.primary,
@@ -471,7 +471,7 @@ fn claim_14_contacts_follow_or_leave() {
 #[test]
 fn claim_17_takeover_of_a_vehicle_like_building() {
     let mut w = counted();
-    let v = put(&mut w, Kind::Building, "VLIKE", 1, 0, 0);
+    let v = put(&mut w, Kind::Building, "VEHICLELIKE", 1, 0, 0);
     tag(&mut w, v, "ENT");
     let f = w.triggers.fired;
     let spy = at_building(&mut w, "SPYX", 0, v, Behaviour::Capture, true);
@@ -487,7 +487,7 @@ fn claim_17_takeover_of_a_vehicle_like_building() {
     // Alliance and ownership are not tested: an own-house building is taken over by its own unit too (no change).
     let mut w = game();
     w.houses[0].allies = vec![A, B];
-    let v = put(&mut w, Kind::Building, "VLIKE", 1, 0, 0);
+    let v = put(&mut w, Kind::Building, "VEHICLELIKE", 1, 0, 0);
     let u = at_building(&mut w, "WALKER", 0, v, Behaviour::AreaGuard, true);
     assert!(entry::arrival(&mut w, u));
     assert_eq!(owner(&w, v), Some(A), "even an allied building");
@@ -500,7 +500,7 @@ fn claim_3_row_1_the_hut_gets_one_raise() {
     let hut = put(&mut w, Kind::Building, "HUTB", 1, 0, 0);
     tag(&mut w, hut, "ENT");
     let f = w.triggers.fired;
-    let (_, gone) = capture_at(&mut w, "ENGI", 0, hut);
+    let (_, gone) = capture_at(&mut w, "ENGINEER", 0, hut);
     assert!(gone, "the engineer is consumed by its entry");
     assert_eq!(
         w.triggers.fired - f,
@@ -559,7 +559,7 @@ fn claim_1_a_walking_engineer_captures() {
     let mut w = counted();
     let b = put(&mut w, Kind::Building, "TARGET", 1, 0, 0);
     tag(&mut w, b, "ENT");
-    let e = put(&mut w, Kind::Infantry, "ENGI", 0, -8, 0);
+    let e = put(&mut w, Kind::Infantry, "ENGINEER", 0, -8, 0);
     send(&mut w, e, b);
     let t = until(&mut w, 800, |w| w.obj(e).is_none()).expect("arrives and is used up");
     assert!(t > 10);
@@ -582,10 +582,10 @@ fn s0108_claim_26_the_change_says_whether_it_follows_the_slots() {
     };
     // An engineer that entered play before the building (a map's engineer).
     let mut w = game();
-    let early = put(&mut w, Kind::Infantry, "ENGI", 0, 5, 5);
+    let early = put(&mut w, Kind::Infantry, "ENGINEER", 0, 5, 5);
     let b = put(&mut w, Kind::Building, "TARGET", 1, 0, 0);
     // One that entered after it (a trained or a starting engineer).
-    let late = put(&mut w, Kind::Infantry, "ENGI", 0, 6, 6);
+    let late = put(&mut w, Kind::Infantry, "ENGINEER", 0, 6, 6);
     w.effects.clear();
     ownership::change_by(&mut w, b, Some(A), Cause::Capture, Some(early));
     assert_eq!(after_slots(&w), [false], "an engineer before the building");

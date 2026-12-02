@@ -66,27 +66,27 @@ fn vehicle(r: &mut Ruleset, name: &str, f: impl FnOnce(&mut UnitType)) {
 }
 
 /// The combat ruleset with:
-/// - BIO: a 2 × 2 infantry absorber, capacity 3, size limit 1, power 10,
+/// - BIOREACTOR: a 2 × 2 infantry absorber, capacity 3, size limit 1, power 10,
 ///   extra power 25, one link place;
-/// - BIO2: BIO with two docks (two link places);
-/// - BIO0: BIO with no extra power; BIOS: BIO with a drain of 10 (it can
+/// - BIO2: BIOREACTOR with two docks (two link places);
+/// - BIOREACTOR0: BIOREACTOR with no extra power; BIOREACTORS: BIOREACTOR with a drain of 10 (it can
 ///   be switched off, S-0405 claim 10);
-/// - BIOZ: BIO with capacity 0; BIOM: BIO with capacity -1;
+/// - BIOREACTORZ: BIOREACTOR with capacity 0; BIOREACTORM: BIOREACTOR with capacity -1;
 /// - HEALER: infantry with the negative-damage weapon Fix;
-/// - VBIO: a 2 × 2 vehicle absorber, capacity 2, size limit 3; VBIO1D:
-///   VBIO with capacity 1 and two docks;
+/// - VANBIOREACTOR: a 2 × 2 vehicle absorber, capacity 2, size limit 3; VANBIOREACTOR1D:
+///   VANBIOREACTOR with capacity 1 and two docks;
 /// - infantry HEAVY (size 2), HALF (size 1.5); vehicle CAR (unarmed);
-/// - BIO11: a 1 × 1 BIO; BIO1D: BIO with capacity 1 and two docks;
+/// - BIOREACTOR11: a 1 × 1 BIOREACTOR; BIOREACTOR1D: BIOREACTOR with capacity 1 and two docks;
 /// - WALL: a plain 1 × 1 building;
 /// - warheads MIND (takeover) and BOOM (plain, versus 1) and weapon Ray (MIND, capacity 3); vehicle
-///   CTRL (Ray) and infantry PSY (Ray);
+///   CONTROLLER (Ray) and infantry PSYCHO (Ray);
 /// - BALLOON: a balloon-hovering walker;
 /// - the rules-wide entry and exit sounds In and Out.
 fn rules() -> Ruleset {
     let mut r = testkit::combat_ruleset();
-    absorber(&mut r, "BIO", |_| {});
-    absorber(&mut r, "BIO11", |t| t.foundation = Some([1, 1]));
-    absorber(&mut r, "BIO1D", |t| {
+    absorber(&mut r, "BIOREACTOR", |_| {});
+    absorber(&mut r, "BIOREACTOR11", |t| t.foundation = Some([1, 1]));
+    absorber(&mut r, "BIOREACTOR1D", |t| {
         t.passengers = Some(1);
         t.econ.number_of_docks = Some(2);
     });
@@ -126,16 +126,18 @@ fn rules() -> Ruleset {
             ..Default::default()
         },
     );
-    vehicle(&mut r, "CTRL", |t| t.primary = Some("Ray".into()));
-    infantry(&mut r, "PSY", |t| t.primary = Some("Ray".into()));
+    vehicle(&mut r, "CONTROLLER", |t| t.primary = Some("Ray".into()));
+    infantry(&mut r, "PSYCHO", |t| t.primary = Some("Ray".into()));
     infantry(&mut r, "BALLOON", |t| t.balloon_hover = Some(true));
     // A factory-marked absorber: a factory category that makes nothing.
-    absorber(&mut r, "BIOF", |t| t.factory = Some("terrain".into()));
+    absorber(&mut r, "BIOREACTORF", |t| {
+        t.factory = Some("terrain".into())
+    });
     absorber(&mut r, "BIO2", |t| t.econ.number_of_docks = Some(2));
-    absorber(&mut r, "BIO0", |t| t.econ.extra_power = None);
-    absorber(&mut r, "BIOS", |t| t.econ.power = Some(-10));
-    absorber(&mut r, "BIOZ", |t| t.passengers = Some(0));
-    absorber(&mut r, "BIOM", |t| t.passengers = Some(-1));
+    absorber(&mut r, "BIOREACTOR0", |t| t.econ.extra_power = None);
+    absorber(&mut r, "BIOREACTORS", |t| t.econ.power = Some(-10));
+    absorber(&mut r, "BIOREACTORZ", |t| t.passengers = Some(0));
+    absorber(&mut r, "BIOREACTORM", |t| t.passengers = Some(-1));
     for (n, count) in [("SHEDZ", 0), ("SHEDM", -1), ("SHEDP", 2)] {
         absorber(&mut r, n, |t| {
             t.infantry_absorb = None;
@@ -155,13 +157,13 @@ fn rules() -> Ruleset {
         },
     );
     infantry(&mut r, "HEALER", |t| t.primary = Some("Fix".into()));
-    absorber(&mut r, "VBIO", |t| {
+    absorber(&mut r, "VANBIOREACTOR", |t| {
         t.infantry_absorb = None;
         t.unit_absorb = Some(true);
         t.passengers = Some(2);
         t.size_limit = Some(dec("3"));
     });
-    absorber(&mut r, "VBIO1D", |t| {
+    absorber(&mut r, "VANBIOREACTOR1D", |t| {
         t.infantry_absorb = None;
         t.unit_absorb = Some(true);
         t.passengers = Some(1);
@@ -276,7 +278,7 @@ fn round_trip(w: &World) {
 #[test]
 fn click_walk_in_end_to_end() {
     let mut w = game();
-    let b = bio(&mut w, "BIO");
+    let b = bio(&mut w, "BIOREACTOR");
     let u = walker(&mut w, 5, 0);
     testkit::run(&mut w, 3);
     assert_eq!(cursor(&w, &[u], b), Action::Enter);
@@ -324,8 +326,8 @@ fn queued(w: &World, u: ObjectId) -> Option<Behaviour> {
 #[test]
 fn claim_1_acceptance_rows() {
     let mut w = game();
-    let b = bio(&mut w, "BIO");
-    let v = put(&mut w, Kind::Building, "VBIO", 0, 6, 6);
+    let b = bio(&mut w, "BIOREACTOR");
+    let v = put(&mut w, Kind::Building, "VANBIOREACTOR", 0, 6, 6);
     let u = walker(&mut w, 4, 0);
     let foe = put(&mut w, Kind::Infantry, "WALKER", 1, 4, 3);
     let car = put(&mut w, Kind::Vehicle, "CAR", 0, -4, 0);
@@ -345,7 +347,7 @@ fn claim_1_acceptance_rows() {
     );
     assert_eq!(absorb::answer(&w, b, bal), Answer::Refuses, "balloon hover");
     // A controller holding a victim is refused; its victim is not.
-    let psy = put(&mut w, Kind::Infantry, "PSY", 0, -3, 3);
+    let psy = put(&mut w, Kind::Infantry, "PSYCHO", 0, -3, 3);
     let held = put(&mut w, Kind::Infantry, "WALKER", 1, -3, 5);
     assert_eq!(absorb::answer(&w, b, psy), Answer::Accepts);
     assert!(mind::take(&mut w, psy, held));
@@ -360,7 +362,7 @@ fn claim_1_acceptance_rows() {
         "a controlled unit"
     );
     // Switched off refuses.
-    let s = put(&mut w, Kind::Building, "BIOS", 0, -6, 4);
+    let s = put(&mut w, Kind::Building, "BIOREACTORS", 0, -6, 4);
     testkit::run(&mut w, 3);
     assert_eq!(absorb::answer(&w, s, u), Answer::Accepts);
     power_off(&mut w, s);
@@ -376,8 +378,8 @@ fn claim_1_acceptance_rows() {
 #[test]
 fn claim_2_counts_passengers_not_sizes() {
     let mut w = game();
-    let b = bio(&mut w, "BIO");
-    let z = put(&mut w, Kind::Building, "BIOZ", 0, -6, -6);
+    let b = bio(&mut w, "BIOREACTOR");
+    let z = put(&mut w, Kind::Building, "BIOREACTORZ", 0, -6, -6);
     let half = put(&mut w, Kind::Infantry, "HALF", 0, 5, 5);
     let u = walker(&mut w, 5, 3);
     assert_eq!(absorb::answer(&w, b, half), Answer::Refuses, "1.5 above 1");
@@ -396,7 +398,7 @@ fn claim_2_counts_passengers_not_sizes() {
 #[test]
 fn claim_3_4_waiting_in_line() {
     let mut w = game();
-    let b = bio(&mut w, "BIO");
+    let b = bio(&mut w, "BIOREACTOR");
     let a = walker(&mut w, 4, 0);
     let c = walker(&mut w, 4, 2);
     send(&mut w, a, b);
@@ -431,7 +433,7 @@ fn play_fixes_layer_lets_the_waiting_entrant_in() {
             }
         });
         let mut w = game_on(&r);
-        let b = bio(&mut w, "BIO");
+        let b = bio(&mut w, "BIOREACTOR");
         let a = walker(&mut w, 8, 0);
         let c = walker(&mut w, 4, 2);
         send(&mut w, a, b);
@@ -458,7 +460,7 @@ fn claim_17_stale_contact_both_positions() {
     for kept in [true, false] {
         let r = quirked(|q| q.absorber_stale_contact_kept = kept);
         let mut w = game_on(&r);
-        let b = bio(&mut w, "BIO");
+        let b = bio(&mut w, "BIOREACTOR");
         let a = walker(&mut w, 8, 0);
         let c = walker(&mut w, 4, 2);
         send(&mut w, a, b);
@@ -504,7 +506,7 @@ fn claim_3_5_6_not_granted() {
     let mut w = testkit::game_with_triggers(&rules(), SIZE, 7, testkit::entry_triggers());
     testkit::run(&mut w, 2);
     one_way_alliance(&mut w);
-    let b = bio(&mut w, "BIO");
+    let b = bio(&mut w, "BIOREACTOR");
     glasnost_sim::triggers::object_tag(&mut w, b, Some(b"ENT"));
     let u = put(&mut w, Kind::Infantry, "WALKER", 1, 4, 0);
     send(&mut w, u, b);
@@ -523,7 +525,7 @@ fn claim_3_5_6_not_granted() {
 #[test]
 fn claim_4_approach_and_retry() {
     let mut w = game();
-    let b = bio(&mut w, "BIO");
+    let b = bio(&mut w, "BIOREACTOR");
     let a = walker(&mut w, 4, 0);
     let c = walker(&mut w, 8, 6);
     send(&mut w, a, b);
@@ -568,12 +570,12 @@ fn ring_one(w: &World, b: ObjectId) -> Vec<CellXY> {
 }
 
 /// A waiting walker's destination after its first enter processing, with
-/// WALLs on every free ring-one cell of BIO except `keep` (indices into
+/// WALLs on every free ring-one cell of BIOREACTOR except `keep` (indices into
 /// [`ring_one`]); the waiting walker starts at (dx, dy) after `delay`
 /// extra ticks. The first walker takes the link place from (-5, -5).
 fn approach_cell(keep: &[usize], dx: i32, dy: i32, delay: i32) -> (CellXY, Vec<CellXY>) {
     let mut w = game();
-    let b = bio(&mut w, "BIO");
+    let b = bio(&mut w, "BIOREACTOR");
     let ring = ring_one(&w, b);
     for (i, &c) in ring.iter().enumerate() {
         if !keep.contains(&i) {
@@ -636,7 +638,7 @@ fn claim_4_approach_no_cell() {
     let b = testkit::spawn(
         &mut w,
         Kind::Building,
-        "BIO",
+        "BIOREACTOR",
         0,
         testkit::mid(SMALL, 0, 0),
         0,
@@ -696,7 +698,7 @@ fn claim_4_approach_no_cell() {
 #[test]
 fn claim_3_switched_off_refuses_loading() {
     let mut w = game();
-    let b = bio(&mut w, "BIOS");
+    let b = bio(&mut w, "BIOREACTORS");
     let u = walker(&mut w, 4, 0);
     power_off(&mut w, b);
     send(&mut w, u, b);
@@ -715,7 +717,7 @@ fn claim_3_switched_off_refuses_loading() {
 #[test]
 fn claim_4_refused_after_waiting() {
     let mut w = game();
-    let b = bio(&mut w, "BIO");
+    let b = bio(&mut w, "BIOREACTOR");
     fill_one(&mut w, b);
     fill_one(&mut w, b);
     let a = walker(&mut w, 4, 0);
@@ -739,7 +741,7 @@ fn claim_4_refused_after_waiting() {
 #[test]
 fn claim_4_wait_ends() {
     let mut w = game();
-    let b = bio(&mut w, "BIO");
+    let b = bio(&mut w, "BIOREACTOR");
     let a = walker(&mut w, 4, 0);
     let c = walker(&mut w, 4, 2);
     let d = walker(&mut w, 4, -2);
@@ -769,7 +771,7 @@ fn claim_4_wait_ends() {
 #[test]
 fn claim_5_switched_off_while_approaching() {
     let mut w = game();
-    let b = bio(&mut w, "BIOS");
+    let b = bio(&mut w, "BIOREACTORS");
     let u = walker(&mut w, 8, 0);
     send(&mut w, u, b);
     assert_eq!(w.obj(u).unwrap().contact, Some(b));
@@ -789,10 +791,10 @@ fn claim_5_switched_off_while_approaching() {
 // ---------------------------------------------------------------------------
 // Claims 6 to 8: going inside.
 
-/// Two walkers sent at once to BIO1D (capacity 1, two link places).
+/// Two walkers sent at once to BIOREACTOR1D (capacity 1, two link places).
 fn two_at_once(r: &Ruleset) -> (World, ObjectId, ObjectId, ObjectId) {
     let mut w = game_on(r);
-    let b = bio(&mut w, "BIO1D");
+    let b = bio(&mut w, "BIOREACTOR1D");
     let a = walker(&mut w, 4, 0);
     let c = walker(&mut w, 4, 1);
     issue_enter(&mut w, a, b);
@@ -833,7 +835,7 @@ fn claim_6_recheck_off_turns_away() {
 fn claim_6_entry_raise() {
     let mut w = testkit::game_with_triggers(&rules(), SIZE, 7, testkit::entry_triggers());
     testkit::run(&mut w, 2);
-    let b = bio(&mut w, "BIO");
+    let b = bio(&mut w, "BIOREACTOR");
     glasnost_sim::triggers::object_tag(&mut w, b, Some(b"ENT"));
     let u = walker(&mut w, 4, 0);
     send(&mut w, u, b);
@@ -848,8 +850,8 @@ fn claim_6_entry_raise() {
 #[test]
 fn claim_7_controlled_entrant_released_first() {
     let mut w = game();
-    let b = bio(&mut w, "BIO");
-    let ctrl = put(&mut w, Kind::Vehicle, "CTRL", 0, -5, 0);
+    let b = bio(&mut w, "BIOREACTOR");
+    let ctrl = put(&mut w, Kind::Vehicle, "CONTROLLER", 0, -5, 0);
     let foe = put(&mut w, Kind::Infantry, "WALKER", 1, 4, 0);
     assert!(mind::take(&mut w, ctrl, foe));
     assert_eq!(w.obj(foe).unwrap().owner, Some(ALPHA));
@@ -901,7 +903,7 @@ fn claim_7_controlled_entrant_released_first() {
 #[test]
 fn claim_7_power_crate_count_and_spin() {
     let mut w = game();
-    let b = bio(&mut w, "BIO");
+    let b = bio(&mut w, "BIOREACTOR");
     testkit::run(&mut w, 2);
     let (out0, _) = glasnost_sim::econ::power::totals(&w, ALPHA);
     let n0 = glasnost_sim::crates::infantry_count(&w, ALPHA);
@@ -930,7 +932,7 @@ fn claim_7_power_crate_count_and_spin() {
 #[test]
 fn claim_8_vehicle_absorber() {
     let mut w = game();
-    let v = put(&mut w, Kind::Building, "VBIO", 0, 0, 0);
+    let v = put(&mut w, Kind::Building, "VANBIOREACTOR", 0, 0, 0);
     testkit::run(&mut w, 3);
     let cars: Vec<ObjectId> = (0..3)
         .map(|i| put(&mut w, Kind::Vehicle, "CAR", 0, 5, -3 + 3 * i))
@@ -973,11 +975,11 @@ fn claim_8_vehicle_absorber() {
 #[test]
 fn claim_3_vehicle_always_waits_in_line() {
     let mut w = game();
-    let v = put(&mut w, Kind::Building, "VBIO", 0, 0, 0);
+    let v = put(&mut w, Kind::Building, "VANBIOREACTOR", 0, 0, 0);
     testkit::run(&mut w, 3);
     let car = put(&mut w, Kind::Vehicle, "CAR", 0, 5, 0);
     let walker_id = walker(&mut w, -5, -6);
-    let inf = put(&mut w, Kind::Building, "BIO", 0, -8, -8);
+    let inf = put(&mut w, Kind::Building, "BIOREACTOR", 0, -8, -8);
     testkit::run(&mut w, 3);
     assert!(absorb::contacts(&w, v).is_empty(), "an empty building");
     issue_enter(&mut w, car, v);
@@ -1005,7 +1007,7 @@ fn claim_3_vehicle_always_waits_in_line() {
 #[test]
 fn claim_10_owner_change_keeps_passengers() {
     let mut w = game();
-    let b = bio(&mut w, "BIO");
+    let b = bio(&mut w, "BIOREACTOR");
     let u = fill_one(&mut w, b);
     assert!(!w.obj(u).unwrap().on_map);
     glasnost_sim::structures::ownership::change(
@@ -1029,7 +1031,7 @@ fn claim_10_owner_change_keeps_passengers() {
 #[test]
 fn claim_11_13_release_by_deploy() {
     let mut w = game();
-    let b = bio(&mut w, "BIO");
+    let b = bio(&mut w, "BIOREACTOR");
     assert_ne!(cursor(&w, &[b], b), Action::Deploy, "empty");
     let first = fill_one(&mut w, b);
     let second = fill_one(&mut w, b);
@@ -1054,7 +1056,7 @@ fn claim_11_13_release_by_deploy() {
 #[test]
 fn a_factory_marked_absorber_gets_both_deploy_orders() {
     let mut w = game();
-    let b = bio(&mut w, "BIOF");
+    let b = bio(&mut w, "BIOREACTORF");
     w.obj_mut(b).unwrap().econ.building.primary = false;
     let u = fill_one(&mut w, b);
     assert_eq!(cursor(&w, &[b], b), Action::Deploy);
@@ -1070,7 +1072,7 @@ fn a_factory_marked_absorber_gets_both_deploy_orders() {
 #[test]
 fn f3_exit_facing() {
     let mut w = game();
-    let b = bio(&mut w, "BIO");
+    let b = bio(&mut w, "BIOREACTOR");
     let u = fill_one(&mut w, b);
     orders::issue(&mut w, ALPHA, Order::Deploy { actor: b });
     let mut facing = None;
@@ -1088,18 +1090,18 @@ fn f3_exit_facing() {
 #[test]
 fn claim_11_empty_processing() {
     let mut w = game();
-    let b = bio(&mut w, "BIO");
+    let b = bio(&mut w, "BIOREACTOR");
     let rng = w.rng.clone();
     assert_eq!(absorb::process_unload(&mut w, b), 1);
     assert_eq!(w.rng, rng, "no draw");
     assert!(cur(&w, b) == Some(Behaviour::Guard) || queued(&w, b) == Some(Behaviour::Guard));
 }
 
-/// A 1 × 1 absorber BIO11 at the middle cell holding one walker, with WALL
+/// A 1 × 1 absorber BIOREACTOR11 at the middle cell holding one walker, with WALL
 /// blockers in `blocked` (offsets from its cell), facing `facing`.
 fn boxed(r: &Ruleset, facing: u16, blocked: &[(i32, i32)]) -> (World, ObjectId, ObjectId) {
     let mut w = game_on(r);
-    let b = testkit::spawn(&mut w, Kind::Building, "BIO11", 0, at(0, 0), facing);
+    let b = testkit::spawn(&mut w, Kind::Building, "BIOREACTOR11", 0, at(0, 0), facing);
     testkit::run(&mut w, 3);
     let u = fill_one(&mut w, b);
     for &(dx, dy) in blocked {
@@ -1181,7 +1183,7 @@ fn claim_13_no_exit_blocks() {
     let mut ring: Vec<(i32, i32)> = glasnost_sim::regions::STEPS.to_vec();
     ring.extend(far_ring());
     let mut w = game();
-    let b = testkit::spawn(&mut w, Kind::Building, "BIO11", 0, at(0, 0), 0);
+    let b = testkit::spawn(&mut w, Kind::Building, "BIOREACTOR11", 0, at(0, 0), 0);
     testkit::run(&mut w, 3);
     let a = fill_one(&mut w, b);
     let c = fill_one(&mut w, b);
@@ -1219,7 +1221,7 @@ fn lethal(w: &World, id: ObjectId, ignore_defences: bool) -> Hit {
 #[test]
 fn claim_14_destruction_releases_front_first() {
     let mut w = game();
-    let b = bio(&mut w, "BIO");
+    let b = bio(&mut w, "BIOREACTOR");
     let a = fill_one(&mut w, b);
     let c = fill_one(&mut w, b);
     let n = glasnost_sim::crates::infantry_count(&w, ALPHA);
@@ -1246,7 +1248,7 @@ fn claim_14_destruction_releases_front_first() {
 #[test]
 fn claim_14_destruction_without_crew_kills() {
     let mut w = game();
-    let b = bio(&mut w, "BIO");
+    let b = bio(&mut w, "BIOREACTOR");
     let a = fill_one(&mut w, b);
     let h = lethal(&w, b, true);
     damage::apply(&mut w, b, h);
@@ -1258,7 +1260,7 @@ fn claim_14_destruction_without_crew_kills() {
 #[test]
 fn claim_14_sale_releases() {
     let mut w = game();
-    let b = bio(&mut w, "BIO");
+    let b = bio(&mut w, "BIOREACTOR");
     let a = fill_one(&mut w, b);
     let c = fill_one(&mut w, b);
     glasnost_sim::econ::sell::sell(&mut w, ALPHA, b);
@@ -1274,7 +1276,7 @@ fn a_sale_of_an_uncrewed_type_releases_its_passengers_and_no_survivors() {
     use glasnost_sim::combat::survivors;
     for crewed in [false, true] {
         let mut r = rules();
-        let t = r.sim.buildings.get_mut("BIO").unwrap();
+        let t = r.sim.buildings.get_mut("BIOREACTOR").unwrap();
         t.crewed = Some(crewed);
         // The refund override (K = 250) and side divisors of 100: a crewed
         // type's C is positive (S-0312 F5).
@@ -1290,7 +1292,7 @@ fn a_sale_of_an_uncrewed_type_releases_its_passengers_and_no_survivors() {
         }];
         r.sim.countries.get_mut("Alphaland").unwrap().econ.side = Some("First".into());
         let mut w = game_on(&r);
-        let b = bio(&mut w, "BIO");
+        let b = bio(&mut w, "BIOREACTOR");
         let a = fill_one(&mut w, b);
         let c = fill_one(&mut w, b);
         let src = survivors::source(&w, b).unwrap();
@@ -1316,7 +1318,7 @@ fn a_sale_of_an_uncrewed_type_releases_its_passengers_and_no_survivors() {
 #[test]
 fn claim_14_erasure_deletes() {
     let mut w = game();
-    let b = bio(&mut w, "BIO");
+    let b = bio(&mut w, "BIOREACTOR");
     let a = fill_one(&mut w, b);
     absorb::erased(&mut w, b);
     assert!(w.obj(a).is_none());
@@ -1327,7 +1329,7 @@ fn claim_14_erasure_deletes() {
 #[test]
 fn claim_14_destruction_draws_as_the_sale() {
     let mut w = game();
-    let b = bio(&mut w, "BIO");
+    let b = bio(&mut w, "BIOREACTOR");
     let a = fill_one(&mut w, b);
     let c = fill_one(&mut w, b);
     let h = lethal(&w, b, false);
@@ -1350,7 +1352,7 @@ fn claim_15_removal_inside_both_positions() {
     for stale in [true, false] {
         let r = quirked(|q| q.absorber_removal_keeps_stale_power = stale);
         let mut w = game_on(&r);
-        let b = bio(&mut w, "BIO");
+        let b = bio(&mut w, "BIOREACTOR");
         let a = fill_one(&mut w, b);
         let c = fill_one(&mut w, b);
         testkit::run(&mut w, 3);
@@ -1394,10 +1396,10 @@ fn neutral_game(r: &Ruleset) -> World {
 #[test]
 fn bio_reactor_fate_sends_the_released_unit_in() {
     let mut w = neutral_game(&fate_rules(|_| {}));
-    let near = put(&mut w, Kind::Building, "BIO", 2, 6, 0);
-    let _far = put(&mut w, Kind::Building, "BIO", 2, -9, -9);
+    let near = put(&mut w, Kind::Building, "BIOREACTOR", 2, 6, 0);
+    let _far = put(&mut w, Kind::Building, "BIOREACTOR", 2, -9, -9);
     // Far beyond its weapon's range, so that it does not take the walker again.
-    let ctrl = put(&mut w, Kind::Vehicle, "CTRL", 1, -12, -12);
+    let ctrl = put(&mut w, Kind::Vehicle, "CONTROLLER", 1, -12, -12);
     let n = put(&mut w, Kind::Infantry, "WALKER", 2, 3, 0);
     testkit::run(&mut w, 3);
     assert!(mind::take(&mut w, ctrl, n));
@@ -1412,7 +1414,7 @@ fn bio_reactor_fate_sends_the_released_unit_in() {
 #[test]
 fn claim_3_vehicle_fate_waits_in_line() {
     let mut w = neutral_game(&fate_rules(|_| {}));
-    let v = put(&mut w, Kind::Building, "VBIO", 2, 6, 0);
+    let v = put(&mut w, Kind::Building, "VANBIOREACTOR", 2, 6, 0);
     let car = put(&mut w, Kind::Vehicle, "CAR", 2, 0, 0);
     testkit::run(&mut w, 3);
     assert!(absorb::contacts(&w, v).is_empty(), "an empty building");
@@ -1457,11 +1459,11 @@ fn claim_16_tie_goes_to_the_later_building() {
         let mut w = neutral_game(&fate_rules(|_| {}));
         let n = put(&mut w, Kind::Infantry, "WALKER", 2, 0, 0);
         let (l, r) = if left_first {
-            let l = put(&mut w, Kind::Building, "BIO", 2, -5, 0);
-            (l, put(&mut w, Kind::Building, "BIO", 2, 4, 0))
+            let l = put(&mut w, Kind::Building, "BIOREACTOR", 2, -5, 0);
+            (l, put(&mut w, Kind::Building, "BIOREACTOR", 2, 4, 0))
         } else {
-            let r = put(&mut w, Kind::Building, "BIO", 2, 4, 0);
-            (put(&mut w, Kind::Building, "BIO", 2, -5, 0), r)
+            let r = put(&mut w, Kind::Building, "BIOREACTOR", 2, 4, 0);
+            (put(&mut w, Kind::Building, "BIOREACTOR", 2, -5, 0), r)
         };
         testkit::run(&mut w, 3);
         let (p, pl, pr) = (
@@ -1486,7 +1488,7 @@ fn claim_16_none_found_and_held_contact() {
     testkit::run(&mut w, 3);
     assert!(!absorb::bio_reactor_fate(&mut w, n));
     assert!(!absorb::holds_instruction(&w, n));
-    let b = put(&mut w, Kind::Building, "BIO", 2, 6, 0);
+    let b = put(&mut w, Kind::Building, "BIOREACTOR", 2, 6, 0);
     let m = put(&mut w, Kind::Infantry, "WALKER", 2, 3, 3);
     testkit::run(&mut w, 3);
     assert!(absorb::bio_reactor_fate(&mut w, m));
@@ -1506,7 +1508,7 @@ fn claim_16_none_found_and_held_contact() {
 #[test]
 fn claim_16_waiting_in_line_is_already_bound() {
     let mut w = neutral_game(&fate_rules(|_| {}));
-    let b = put(&mut w, Kind::Building, "BIO", 2, 6, 0);
+    let b = put(&mut w, Kind::Building, "BIOREACTOR", 2, 6, 0);
     let m = put(&mut w, Kind::Infantry, "WALKER", 2, 3, 3);
     let n = put(&mut w, Kind::Infantry, "WALKER", 2, 0, 0);
     testkit::run(&mut w, 3);
@@ -1542,7 +1544,7 @@ fn claim_16_back_in_after_release_both_positions() {
     }
 }
 
-/// S-0605 claim 16's scene: a neutral WALKER sent into a BIO by the fate,
+/// S-0605 claim 16's scene: a neutral WALKER sent into a BIOREACTOR by the fate,
 /// let out, then run 800 ticks. `threshold` is the area-guard threshold
 /// that decides its rest (S-0215 claim 14 rows 7 and 9). Returns whether it
 /// went back in.
@@ -1563,7 +1565,7 @@ fn released_scene(
     });
     r.sim.general.iq_guard_area = Some(threshold);
     let mut w = neutral_game(&r);
-    let b = put(&mut w, Kind::Building, "BIO", 2, 0, 0);
+    let b = put(&mut w, Kind::Building, "BIOREACTOR", 2, 0, 0);
     let n = put(&mut w, Kind::Infantry, "WALKER", 2, 4, 0);
     testkit::run(&mut w, 3);
     assert!(absorb::bio_reactor_fate(&mut w, n));
@@ -1609,7 +1611,7 @@ fn claim_16_switch_on_no_back_in_from_area_guard() {
 #[test]
 fn claim_8_vehicle_refused_on_arrival() {
     let mut w = game();
-    let v = put(&mut w, Kind::Building, "VBIO1D", 0, 0, 0);
+    let v = put(&mut w, Kind::Building, "VANBIOREACTOR1D", 0, 0, 0);
     testkit::run(&mut w, 3);
     let a = put(&mut w, Kind::Vehicle, "CAR", 0, 5, 0);
     let c = put(&mut w, Kind::Vehicle, "CAR", 0, 0, 5);
@@ -1632,7 +1634,7 @@ fn claim_8_vehicle_refused_on_arrival() {
 #[test]
 fn table_i_x_rows_cursor() {
     let mut w = game();
-    let b = bio(&mut w, "BIO");
+    let b = bio(&mut w, "BIOREACTOR");
     let u = walker(&mut w, 5, 5);
     assert_eq!(cursor(&w, &[u], b), Action::Enter);
     for _ in 0..3 {
@@ -1661,8 +1663,8 @@ fn s0214_i13_any_building_count() {
 #[test]
 fn claim_1_i13_capacity_zero_and_negative() {
     let mut w = game();
-    let z = put(&mut w, Kind::Building, "BIOZ", 0, -6, -6);
-    let m = put(&mut w, Kind::Building, "BIOM", 0, 6, 6);
+    let z = put(&mut w, Kind::Building, "BIOREACTORZ", 0, -6, -6);
+    let m = put(&mut w, Kind::Building, "BIOREACTORM", 0, 6, 6);
     let u = walker(&mut w, 0, 4);
     let h = put(&mut w, Kind::Infantry, "HEALER", 0, 4, 0);
     testkit::run(&mut w, 3);

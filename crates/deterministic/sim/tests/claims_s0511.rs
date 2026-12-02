@@ -167,8 +167,8 @@ fn ruleset() -> Ruleset {
     let mut eng = r.sim.infantry["WALKER"].clone();
     eng.engineer = Some(true);
     eng.primary = None;
-    r.sim.infantry.insert("ENGI".into(), eng);
-    reg(&mut r, "infantry", "ENGI");
+    r.sim.infantry.insert("ENGINEER".into(), eng);
+    reg(&mut r, "infantry", "ENGINEER");
     let jet = UnitType {
         strength: Some(100),
         speed: Some(5),
@@ -1488,7 +1488,7 @@ fn claim_16_family_by_block() {
 }
 
 fn engineer(w: &mut World, c: CellXY) -> ObjectId {
-    spawn(w, Kind::Infantry, "ENGI", c)
+    spawn(w, Kind::Infantry, "ENGINEER", c)
 }
 
 // spec: S-0511 claim 17 (the engineer's entry: the hut's entered-by raise, the bridge-repaired announcement and the repair sound, the repair, and the engineer leaves play; quirks.repair_consumes_engineer_always)

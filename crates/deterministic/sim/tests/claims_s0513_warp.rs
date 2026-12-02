@@ -44,9 +44,9 @@ fn dead(w: &World, id: ObjectId) -> bool {
     w.obj(id).is_none_or(|o| o.health <= 0)
 }
 
-/// Makes ALPHA's teleport source ready (a CHRONOB far away).
+/// Makes ALPHA's teleport source ready (a CHRONOBEACON far away).
 fn chrono(w: &mut World) {
-    spawn(w, "CHRONOB", ALPHA, -9, -9);
+    spawn(w, "CHRONOBEACON", ALPHA, -9, -9);
     ready_tick(w, ALPHA, SOURCE, 300);
 }
 
@@ -112,7 +112,7 @@ fn claim33_the_marker_takes_its_creation_draws_whichever_house_picks() {
     r.sim.animations.get_mut("MARK").unwrap().random_rate = Some([450, 225]);
     for house in [ALPHA, BETA] {
         let mut w = game(&r);
-        spawn(&mut w, "CHRONOB", house, -9, -9);
+        spawn(&mut w, "CHRONOBEACON", house, -9, -9);
         ready_tick(&mut w, house, SOURCE, 300);
         let before = w.rng.clone();
         w.effects.clear();
@@ -627,26 +627,26 @@ fn claim48_a_member_still_leaving_takes_no_other_part_of_its_turn() {
 
 // --- Jumpjet members (M8 step A3 intake 84, intake 83's seams) -----------------------
 
-/// The rules with JJ, a vehicle type with jumpjet movement (otherwise a
+/// The rules with ROCKETEER, a vehicle type with jumpjet movement (otherwise a
 /// CART).
 fn rules_jj() -> Ruleset {
     let mut r = rules();
     let mut t = r.sim.vehicles["CART"].clone();
     t.locomotor = Some(glasnost_rules::sim::Locomotor::Jumpjet);
-    r.sim.vehicles.insert("JJ".into(), t);
+    r.sim.vehicles.insert("ROCKETEER".into(), t);
     r.registries
         .entry("vehicles".into())
         .or_default()
-        .push("JJ".into());
+        .push("ROCKETEER".into());
     r
 }
 
-/// A JJ of BETA at (0, 0), placed (grounded, listed in the ground layer).
+/// A ROCKETEER of BETA at (0, 0), placed (grounded, listed in the ground layer).
 fn jumpjet_at(h: i32) -> (World, ObjectId) {
     assert_eq!(h, 0, "raise it with `warp_raised`");
     let mut w = game(&rules_jj());
     chrono(&mut w);
-    let j = spawn(&mut w, "JJ", BETA, 0, 0);
+    let j = spawn(&mut w, "ROCKETEER", BETA, 0, 0);
     let c = w.obj(j).unwrap().pos.cell();
     assert!(
         w.cells
@@ -807,10 +807,10 @@ fn r108_claim34_sw12_b8_an_ordered_jumpjet_ascending_at_the_launch_joins_and_lan
     // spec: S-0102 r42 claim 3 (Backing: a listed unit with jumpjet movement ascending below the airborne height being examined, S-0513 scenario SW12 part b8)
     let mut r = rules_jj();
     // spec: S-0513 SW12 (b8) (its cruise height set by the test data well above the airborne height)
-    r.sim.vehicles.get_mut("JJ").unwrap().jumpjet_height = Some(1000);
+    r.sim.vehicles.get_mut("ROCKETEER").unwrap().jumpjet_height = Some(1000);
     let mut w = game(&r);
     chrono(&mut w);
-    let j = spawn(&mut w, "JJ", BETA, 0, 0);
+    let j = spawn(&mut w, "ROCKETEER", BETA, 0, 0);
     let ok = glasnost_sim::orders::issue(
         &mut w,
         BETA,

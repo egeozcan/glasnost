@@ -1,7 +1,7 @@
 //! A jumpjet that joins a warp with a movement commitment loses it at the
 //! launch, as the other locomotors' driving steps end, and stays where it
 //! landed (#362; S-0513 claim 51, SW12 part b8; S-0502 claim 17). On the
-//! synthetic superweapon rules of `sw_common` (JJ a CART with jumpjet
+//! synthetic superweapon rules of `sw_common` (ROCKETEER a CART with jumpjet
 //! movement), no game data.
 
 mod sw_common;
@@ -34,11 +34,11 @@ fn rules_jj() -> Ruleset {
     let mut t = r.sim.vehicles["CART"].clone();
     t.locomotor = Some(glasnost_rules::sim::Locomotor::Jumpjet);
     t.jumpjet_height = Some(1000);
-    r.sim.vehicles.insert("JJ".into(), t);
+    r.sim.vehicles.insert("ROCKETEER".into(), t);
     r.registries
         .entry("vehicles".into())
         .or_default()
-        .push("JJ".into());
+        .push("ROCKETEER".into());
     r
 }
 
@@ -62,9 +62,9 @@ fn warp_with(w: &mut World, src: CellXY, dst: CellXY, prep: impl FnOnce(&mut Wor
 #[test]
 fn issue_362_a_jumpjet_ascending_at_the_launch_stays_where_it_landed() {
     let mut w = game(&rules_jj());
-    spawn(&mut w, "CHRONOB", ALPHA, -9, -9);
+    spawn(&mut w, "CHRONOBEACON", ALPHA, -9, -9);
     ready_tick(&mut w, ALPHA, SOURCE, 300);
-    let j = spawn(&mut w, "JJ", BETA, 0, 0);
+    let j = spawn(&mut w, "ROCKETEER", BETA, 0, 0);
     let ok = glasnost_sim::orders::issue(
         &mut w,
         BETA,

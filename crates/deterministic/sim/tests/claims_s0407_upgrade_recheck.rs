@@ -15,8 +15,8 @@ use glasnost_sim::world::{HouseId, Pos};
 
 const H: HouseId = HouseId(0);
 
-/// The economy ruleset with HUT taking one upgrade, an upgrade type UPG
-/// for it, and an infantry type UPX whose prerequisite is UPG.
+/// The economy ruleset with HUT taking one upgrade, an upgrade type UPGRADE
+/// for it, and an infantry type UPGRADEX whose prerequisite is UPGRADE.
 fn rules() -> Ruleset {
     let mut r = e::ruleset();
     r.sim.land_types.insert(
@@ -37,12 +37,15 @@ fn rules() -> Ruleset {
     r.registries
         .get_mut("buildings")
         .unwrap()
-        .push("UPG".into());
-    r.sim.buildings.insert("UPG".into(), up);
+        .push("UPGRADE".into());
+    r.sim.buildings.insert("UPGRADE".into(), up);
     let mut x = e::foot(100);
-    x.econ.prerequisite = Some(vec!["UPG".into()]);
-    r.registries.get_mut("infantry").unwrap().push("UPX".into());
-    r.sim.infantry.insert("UPX".into(), x);
+    x.econ.prerequisite = Some(vec!["UPGRADE".into()]);
+    r.registries
+        .get_mut("infantry")
+        .unwrap()
+        .push("UPGRADEX".into());
+    r.sim.infantry.insert("UPGRADEX".into(), x);
     r
 }
 
@@ -51,7 +54,7 @@ fn rules() -> Ruleset {
 fn claim_12_upgrade_placed_and_sold_recheck_the_offer() {
     let r = rules();
     let mut w = e::game(&r);
-    e::building(&mut w, "CONYARD", 0, -8, 0);
+    e::building(&mut w, "CONSTRUCTIONYARD", 0, -8, 0);
     e::building(&mut w, "BARRACKS", 0, -8, 6);
     // The HUT is the most recently acquired building (claim 8 (c)).
     let hut = e::building(&mut w, "HUT", 0, 0, 0);
@@ -62,8 +65,8 @@ fn claim_12_upgrade_placed_and_sold_recheck_the_offer() {
     for _ in 0..3 {
         e::step(&mut w);
     }
-    let upg = e::t(&w, Kind::Building, "UPG");
-    let upx = e::t(&w, Kind::Infantry, "UPX");
+    let upg = e::t(&w, Kind::Building, "UPGRADE");
+    let upx = e::t(&w, Kind::Infantry, "UPGRADEX");
     assert!(tech::offered(&w, H, upg), "the upgrade is offered");
     assert!(!tech::offered(&w, H, upx));
     assert_eq!(tech::answer(&w, H, upx), Answer::Refused);
@@ -115,7 +118,7 @@ fn due_after_sale_start(no_recheck: bool) -> bool {
     let mut r = rules();
     r.globals.quirks.sale_start_no_recheck = no_recheck;
     let mut w = e::game(&r);
-    e::building(&mut w, "CONYARD", 0, -8, 0);
+    e::building(&mut w, "CONSTRUCTIONYARD", 0, -8, 0);
     let hut = e::building(&mut w, "HUT", 0, 0, 0);
     e::ready(&mut w);
     for _ in 0..3 {

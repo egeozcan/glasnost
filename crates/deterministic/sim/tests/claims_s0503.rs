@@ -57,7 +57,7 @@ fn hover_type() -> UnitType {
 /// The ruleset: the testkit's combat ruleset plus water rows, the wake
 /// animation, the hover fields of [General] (invented values), and
 /// - HOVER: the hovering locomotor and class, amphibious zone;
-/// - AMPHI: the amphibious class with the hovering locomotor;
+/// - AMPHIBIOUS: the amphibious class with the hovering locomotor;
 /// - DRIVER: the amphibious class with the driving locomotor.
 fn rules() -> Ruleset {
     let mut r = testkit::combat_ruleset();
@@ -82,7 +82,7 @@ fn rules() -> Ruleset {
     };
     for (n, u) in [
         ("HOVER", hover_type()),
-        ("AMPHI", amphi),
+        ("AMPHIBIOUS", amphi),
         ("DRIVER", driver),
     ] {
         r.sim.vehicles.insert(n.into(), u);
@@ -259,7 +259,7 @@ fn claim_13_between_steps_and_flags() {
 fn claim_1_locomotor_chooses_the_model() {
     let mut w = world();
     let h = at(&mut w, "HOVER", 0, 0, 0, 0);
-    let a = at(&mut w, "AMPHI", 0, 1, 0, 0);
+    let a = at(&mut w, "AMPHIBIOUS", 0, 1, 0, 0);
     let d = at(&mut w, "DRIVER", 0, 2, 0, 0);
     for id in [h, a] {
         let o = w.obj(id).unwrap();

@@ -58,7 +58,7 @@ fn claim_15_infantry_ends_contact_in_the_quarter_window() {
     let mut w = game();
     let k = building(&mut w, "BAR");
     let r = rally(&mut w, k);
-    let u = unit(&mut w, Kind::Infantry, "JJ");
+    let u = unit(&mut w, Kind::Infantry, "ROCKETEER");
     assert_eq!(release::release(&mut w, k, u), Outcome::Released);
     assert!(release::tethered(&w, u));
     assert_eq!(w.obj(u).unwrap().dest, Some(r));
@@ -97,9 +97,9 @@ fn claim_15_infantry_place_is_free_after_the_report() {
     let mut w = game();
     let k = building(&mut w, "BAR");
     rally(&mut w, k);
-    let a = unit(&mut w, Kind::Infantry, "JJ");
+    let a = unit(&mut w, Kind::Infantry, "ROCKETEER");
     assert_eq!(release::release(&mut w, k, a), Outcome::Released);
-    let b = unit(&mut w, Kind::Infantry, "JJ");
+    let b = unit(&mut w, Kind::Infantry, "ROCKETEER");
     assert_eq!(
         release::release(&mut w, k, b),
         Outcome::Busy,
@@ -112,9 +112,9 @@ fn claim_15_infantry_place_is_free_after_the_report() {
 // spec: S-0417 claim 15 and S-0502 claim 7: a balloon-hover vehicle uses a half, a non-balloon jumpjet vehicle a quarter; the vehicle factory leaves its unloading stage after the report and does not wait for the journey
 #[test]
 fn claim_15_vehicles_half_and_quarter() {
-    for (name, q) in [("BALLOON", 2), ("JV", 4)] {
+    for (name, q) in [("BALLOON", 2), ("SKYCAR", 4)] {
         let mut w = game();
-        let k = building(&mut w, "VF");
+        let k = building(&mut w, "VEHICLEWORKS");
         let spot = rally(&mut w, k);
         let u = unit(&mut w, Kind::Vehicle, name);
         assert_eq!(release::release(&mut w, k, u), Outcome::Released, "{name}");
@@ -156,8 +156,8 @@ fn claim_15_vehicles_half_and_quarter() {
 #[test]
 fn claim_15_no_rally_discards_the_destination() {
     let mut w = game();
-    let k = building(&mut w, "VF");
-    let u = unit(&mut w, Kind::Vehicle, "JV");
+    let k = building(&mut w, "VEHICLEWORKS");
+    let u = unit(&mut w, Kind::Vehicle, "SKYCAR");
     assert_eq!(release::release(&mut w, k, u), Outcome::Released);
     // The exit instruction comes with the factory's unloading stages.
     assert!(until(&mut w, 200, |w| w.obj(u).unwrap().dest.is_some()));
@@ -187,8 +187,8 @@ fn claim_15_no_rally_discards_the_destination() {
 #[test]
 fn claim_15_skipped_window_reports_in_the_reaching_update() {
     let mut w = game();
-    let k = building(&mut w, "VF");
-    let u = unit(&mut w, Kind::Vehicle, "JVQUICK");
+    let k = building(&mut w, "VEHICLEWORKS");
+    let u = unit(&mut w, Kind::Vehicle, "SKYCARQUICK");
     assert_eq!(release::release(&mut w, k, u), Outcome::Released);
     let mut reported = None;
     for _ in 0..60 {
@@ -211,7 +211,7 @@ fn claim_15_type_flags_gate_the_report() {
     let mut w = game();
     let k = building(&mut w, "BAR");
     rally(&mut w, k);
-    let u = unit(&mut w, Kind::Infantry, "JJLOCO");
+    let u = unit(&mut w, Kind::Infantry, "ROCKETEERLOCOMOTOR");
     assert_eq!(release::release(&mut w, k, u), Outcome::Released);
     for _ in 0..100 {
         step(&mut w);
@@ -228,7 +228,7 @@ fn claim_15_balloon_hover_infantry_uses_a_quarter() {
     let mut w = game();
     let k = building(&mut w, "BAR");
     rally(&mut w, k);
-    let u = unit(&mut w, Kind::Infantry, "JJBAL");
+    let u = unit(&mut w, Kind::Infantry, "ROCKETEERBALLOON");
     assert_eq!(release::release(&mut w, k, u), Outcome::Released);
     let (before, at_report) = run_to_report(&mut w, u, 200).expect("the contact ended");
     let ht = w.obj(u).unwrap().jump.as_ref().unwrap().ht;
@@ -242,7 +242,7 @@ fn claim_15_other_buildings_give_no_report() {
     let mut w = game();
     let k = building(&mut w, "PLAIN");
     rally(&mut w, k);
-    let u = unit(&mut w, Kind::Infantry, "JJ");
+    let u = unit(&mut w, Kind::Infantry, "ROCKETEER");
     assert_eq!(release::release(&mut w, k, u), Outcome::Released);
     for _ in 0..100 {
         step(&mut w);
@@ -255,8 +255,8 @@ fn claim_15_other_buildings_give_no_report() {
 #[test]
 fn claim_5_restoration_needs_no_movement_report() {
     let mut w = game();
-    let k = building(&mut w, "VF");
-    let u = unit(&mut w, Kind::Vehicle, "TELEQ");
+    let k = building(&mut w, "VEHICLEWORKS");
+    let u = unit(&mut w, Kind::Vehicle, "TELEPORTQUEUE");
     assert_eq!(release::release(&mut w, k, u), Outcome::Released);
     // The exit track runs to the apron and the vehicle leaves the factory's contact.
     assert!(until(&mut w, 400, |w| {
@@ -284,8 +284,8 @@ fn claim_5_restoration_needs_no_movement_report() {
 #[test]
 fn claim_5_a_different_heading_point_is_a_report() {
     let mut w = game();
-    let k = building(&mut w, "VF");
-    let u = unit(&mut w, Kind::Vehicle, "TELE");
+    let k = building(&mut w, "VEHICLEWORKS");
+    let u = unit(&mut w, Kind::Vehicle, "TELEPORTER");
     assert_eq!(release::release(&mut w, k, u), Outcome::Released);
     assert!(until(&mut w, 400, |w| w
         .obj(u)
@@ -305,7 +305,7 @@ fn claim_15_report_survives_a_save() {
     let mut w = game();
     let k = building(&mut w, "BAR");
     rally(&mut w, k);
-    let u = unit(&mut w, Kind::Infantry, "JJ");
+    let u = unit(&mut w, Kind::Infantry, "ROCKETEER");
     assert_eq!(release::release(&mut w, k, u), Outcome::Released);
     assert!(run_to_report(&mut w, u, 200).is_some());
     let bytes = glasnost_sim::save::save(&w);

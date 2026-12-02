@@ -41,12 +41,12 @@ fn land_row(ground: &str, float: &str) -> LandRow {
 }
 
 /// The combat ruleset with water rows and hover fields, and
-/// - SLOWHOV: a slow amphibious hovering transport for four;
+/// - SLOWHOVER: a slow amphibious hovering transport for four;
 /// - HAULER: a wheeled transport for four;
 /// - HUT1: a 1 × 1 garrisonable building of the civilian tech level;
 /// - the testkit's WALKER, made an occupier;
 /// - PLANE: a flying aircraft;
-/// - BIO: a 2 × 2 infantry absorber for three;
+/// - BIOREACTOR: a 2 × 2 infantry absorber for three;
 /// - PIT: a 2 × 2 tank bunker, and TANK: a turreted vehicle with a weapon
 ///   (the combat ruleset's CRUSHER, not a crusher), bunker-eligible.
 fn rules() -> Ruleset {
@@ -83,7 +83,7 @@ fn rules() -> Ruleset {
         size_limit: dec("2"),
         ..Default::default()
     };
-    for (n, u) in [("SLOWHOV", slow), ("HAULER", hauler)] {
+    for (n, u) in [("SLOWHOVER", slow), ("HAULER", hauler)] {
         r.sim.vehicles.insert(n.into(), u);
         r.registries
             .entry("vehicles".into())
@@ -143,11 +143,11 @@ fn rules() -> Ruleset {
         ..Default::default()
     };
     bio.econ.power = Some(10);
-    r.sim.buildings.insert("BIO".into(), bio);
+    r.sim.buildings.insert("BIOREACTOR".into(), bio);
     r.registries
         .entry("buildings".into())
         .or_default()
-        .push("BIO".into());
+        .push("BIOREACTOR".into());
     let mut tank = r.sim.vehicles["CRUSHER"].clone();
     tank.crusher = None;
     r.sim.vehicles.insert("TANK".into(), tank);
@@ -233,7 +233,7 @@ fn dist(a: Pos, b: Pos) -> i64 {
 /// rest. Returns (A, I, C, B) and A's locomotor point *D* then.
 fn t16_start() -> (World, ObjectId, ObjectId, ObjectId, ObjectId, Pos) {
     let mut w = world();
-    let a = at(&mut w, Kind::Vehicle, "SLOWHOV", 0, -3, 0);
+    let a = at(&mut w, Kind::Vehicle, "SLOWHOVER", 0, -3, 0);
     let i = at(&mut w, Kind::Infantry, "WALKER", 0, -7, 0);
     let c = at(&mut w, Kind::Vehicle, "HAULER", 0, -8, 0);
     let b = at(&mut w, Kind::Building, "HUT1", CIV, -7, -1);
@@ -330,7 +330,7 @@ fn t16b_the_unit_goes_into_a_building() {
 #[test]
 fn the_transport_it_boards_loses_it() {
     let mut w = world();
-    let a = at(&mut w, Kind::Vehicle, "SLOWHOV", 0, -3, 0);
+    let a = at(&mut w, Kind::Vehicle, "SLOWHOVER", 0, -3, 0);
     let i = at(&mut w, Kind::Infantry, "WALKER", 0, -6, 0);
     testkit::run(&mut w, 5);
     // spec: S-0507 claim 5 (a transport on water with no destination takes the requester as its destination)
@@ -467,7 +467,7 @@ fn an_aircraft_holder_follows_s0501_claim_53() {
 #[test]
 fn going_into_an_absorber_is_going_inside() {
     let mut w = world();
-    let b = at(&mut w, Kind::Building, "BIO", 0, 5, 3);
+    let b = at(&mut w, Kind::Building, "BIOREACTOR", 0, 5, 3);
     let i = at(&mut w, Kind::Infantry, "WALKER", 0, 6, 7);
     let v = at(&mut w, Kind::Vehicle, "HAULER", 0, -8, 6);
     testkit::run(&mut w, 5);

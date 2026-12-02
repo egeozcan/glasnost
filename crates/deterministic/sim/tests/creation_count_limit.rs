@@ -1,10 +1,10 @@
 //! A spawn count or slave count from the rules is bounded by our engine
 //! (#344): one rules key cannot size an allocation and a creation loop
 //! without bound. Invented types on the testkit's combat ruleset: aircraft
-//! DRN (plain), NDRN (spawns 100 DRN) and SDRN (enslaves 100 SLV), infantry
-//! SLV (plain), vehicles BIGS (spawns DRN with a huge count), BIGV
-//! (enslaves SLV with a huge count), NEST (spawns 100 NDRN) and NESTV
-//! (spawns 100 SDRN). No game data.
+//! DRONEPLANE (plain), NESTDRONE (spawns 100 DRONEPLANE) and SLAVEDRONE (enslaves 100 SLAVEMAN), infantry
+//! SLAVEMAN (plain), vehicles BIGS (spawns DRONEPLANE with a huge count), BIGV
+//! (enslaves SLAVEMAN with a huge count), NEST (spawns 100 NESTDRONE) and NESTV
+//! (spawns 100 SLAVEDRONE). No game data.
 
 use glasnost_rules::schema::Ruleset;
 use glasnost_rules::sim::UnitType;
@@ -25,14 +25,14 @@ fn rules() -> Ruleset {
     let push = |r: &mut Ruleset, reg: &str, n: &str| {
         r.registries.entry(reg.into()).or_default().push(n.into());
     };
-    push(&mut r, "aircraft", "DRN");
-    push(&mut r, "infantry", "SLV");
+    push(&mut r, "aircraft", "DRONEPLANE");
+    push(&mut r, "infantry", "SLAVEMAN");
     push(&mut r, "vehicles", "BIGS");
     push(&mut r, "vehicles", "BIGV");
     let walker = r.sim.infantry["WALKER"].clone();
     let cart = r.sim.vehicles["CART"].clone();
-    push(&mut r, "aircraft", "NDRN");
-    push(&mut r, "aircraft", "SDRN");
+    push(&mut r, "aircraft", "NESTDRONE");
+    push(&mut r, "aircraft", "SLAVEDRONE");
     push(&mut r, "vehicles", "NEST");
     push(&mut r, "vehicles", "NESTV");
     let s = &mut r.sim;
@@ -41,32 +41,32 @@ fn rules() -> Ruleset {
         speed: Some(10),
         ..Default::default()
     };
-    s.aircraft.insert("DRN".into(), drone.clone());
+    s.aircraft.insert("DRONEPLANE".into(), drone.clone());
     // A slot type that is itself a spawner of LIMIT drones.
     let mut ndrn = drone.clone();
-    ndrn.combat.spawns = Some("DRN".into());
+    ndrn.combat.spawns = Some("DRONEPLANE".into());
     ndrn.combat.spawns_number = Some(LIMIT as i32);
-    s.aircraft.insert("NDRN".into(), ndrn);
+    s.aircraft.insert("NESTDRONE".into(), ndrn);
     // A slot type that is a slave master of LIMIT slaves.
     let mut sdrn = drone;
-    sdrn.econ.enslaves = Some("SLV".into());
+    sdrn.econ.enslaves = Some("SLAVEMAN".into());
     sdrn.econ.slaves_number = Some(LIMIT as i32);
-    s.aircraft.insert("SDRN".into(), sdrn);
-    s.infantry.insert("SLV".into(), walker);
+    s.aircraft.insert("SLAVEDRONE".into(), sdrn);
+    s.infantry.insert("SLAVEMAN".into(), walker);
     let mut bigs = cart.clone();
-    bigs.combat.spawns = Some("DRN".into());
+    bigs.combat.spawns = Some("DRONEPLANE".into());
     bigs.combat.spawns_number = Some(HUGE);
     s.vehicles.insert("BIGS".into(), bigs);
     let mut bigv = cart.clone();
-    bigv.econ.enslaves = Some("SLV".into());
+    bigv.econ.enslaves = Some("SLAVEMAN".into());
     bigv.econ.slaves_number = Some(HUGE);
     s.vehicles.insert("BIGV".into(), bigv);
     let mut nest = cart.clone();
-    nest.combat.spawns = Some("NDRN".into());
+    nest.combat.spawns = Some("NESTDRONE".into());
     nest.combat.spawns_number = Some(LIMIT as i32);
     s.vehicles.insert("NEST".into(), nest);
     let mut nestv = cart;
-    nestv.combat.spawns = Some("SDRN".into());
+    nestv.combat.spawns = Some("SLAVEDRONE".into());
     nestv.combat.spawns_number = Some(LIMIT as i32);
     s.vehicles.insert("NESTV".into(), nestv);
     r

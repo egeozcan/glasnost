@@ -203,7 +203,7 @@ fn an_occupied_civilian_building_drops_its_target_at_the_change() {
     for k in 0..3 {
         own.push(put(&mut w, Kind::Infantry, "WALKER", 0, 3 + k, 3));
     }
-    let u = put(&mut w, Kind::Infantry, "GARRI", 0, -6, -6);
+    let u = put(&mut w, Kind::Infantry, "GARRISONER", 0, -6, -6);
     assert!(garrison::attempt(&mut w, u, b));
     let health: Vec<i32> = own.iter().map(|&x| w.obj(x).unwrap().health).collect();
     testkit::run(&mut w, 1);
@@ -347,14 +347,14 @@ fn a_trigger_owner_change_of_a_simple_deployer_in_unload_keeps_unload() {
     let mut r = ruleset();
     let mut dep = r.sim.vehicles["CRUSHER"].clone();
     dep.is_simple_deployer = Some(true);
-    r.sim.vehicles.insert("DEPL".into(), dep);
+    r.sim.vehicles.insert("DEPLOYLOADER".into(), dep);
     r.registries
         .entry("vehicles".into())
         .or_default()
-        .push("DEPL".into());
+        .push("DEPLOYLOADER".into());
     for unload in [true, false] {
         let mut w = game_on(&r, change_owner_triggers());
-        let holder = put(&mut w, Kind::Vehicle, "DEPL", 0, 0, 0);
+        let holder = put(&mut w, Kind::Vehicle, "DEPLOYLOADER", 0, 0, 0);
         let foe = put(&mut w, Kind::Infantry, "WALKER", 1, 3, 0);
         tag(&mut w, holder, "TAG");
         arm(&mut w, holder, foe);

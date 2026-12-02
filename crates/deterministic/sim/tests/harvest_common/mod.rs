@@ -29,7 +29,7 @@ pub const GEM: u8 = 20;
 pub const ORE_VALUE: i32 = 25;
 /// Value per bale of GEM (invented).
 pub const GEM_VALUE: i32 = 50;
-/// Capacity of HARV (invented).
+/// Capacity of HARVESTER (invented).
 pub const CAPACITY: i32 = 5;
 
 /// Decimal text.
@@ -53,12 +53,12 @@ pub fn wheel() -> UnitType {
     }
 }
 
-/// A harvester type of capacity `c` docking at REFN and REF2.
+/// A harvester type of capacity `c` docking at REFINERY and REFINER2.
 pub fn harvester(c: i32) -> UnitType {
     let mut u = wheel();
     u.harvester = Some(true);
     u.storage = Some(c);
-    u.econ.dock = Some(vec!["REFN".into(), "REF2".into()]);
+    u.econ.dock = Some(vec!["REFINERY".into(), "REFINER2".into()]);
     u
 }
 
@@ -77,10 +77,10 @@ pub fn building(w: i32, h: i32) -> BuildingType {
 ///   with the tiberium flag;
 /// - tiberiums ORE (value 25) and GEM (value 50), growth and spread
 ///   fractions 0 (no growth or spread unless a test sets them);
-/// - buildings REFN (dock-unload refinery, 3 × 3, one dock slot), REF2 (the same,
-///   3 × 3, queueing shift (−2, 1)), PURI (ore purifier, 1 × 1), HUT
+/// - buildings REFINERY (dock-unload refinery, 3 × 3, one dock slot), REFINER2 (the same,
+///   3 × 3, queueing shift (−2, 1)), PURIFIER (ore purifier, 1 × 1), HUT
 ///   (1 × 1), MINE terrain object handled by the tests that need one;
-/// - vehicles HARV (harvester, capacity 5), CHRONO (a chrono miner),
+/// - vehicles HARVESTER (harvester, capacity 5), CHRONO (a chrono miner),
 ///   EMPTYH (a harvester of capacity 0), SLAVEM (a slave miner).
 pub fn ruleset() -> Ruleset {
     let mut r = testkit::ruleset();
@@ -130,9 +130,9 @@ pub fn ruleset() -> Ruleset {
     let mut puri = building(1, 1);
     puri.econ.ore_purifier = Some(true);
     for (n, b) in [
-        ("REFN", refn),
-        ("REF2", ref2),
-        ("PURI", puri),
+        ("REFINERY", refn),
+        ("REFINER2", ref2),
+        ("PURIFIER", puri),
         ("HUT", building(1, 1)),
     ] {
         push(&mut r, "buildings", n);
@@ -145,7 +145,7 @@ pub fn ruleset() -> Ruleset {
     slave.econ.resource_destination = Some(true);
     slave.econ.enslaves = Some("WALKER".into());
     for (n, u) in [
-        ("HARV", harvester(CAPACITY)),
+        ("HARVESTER", harvester(CAPACITY)),
         ("CHRONO", chrono),
         ("EMPTYH", harvester(0)),
         ("SLAVEM", slave),

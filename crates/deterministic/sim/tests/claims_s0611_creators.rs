@@ -3,7 +3,7 @@
 //! reverse request. The rules apply to every infantry-making animation,
 //! whoever created it (claim 9; S-0109 claim 16). Synthetic rules only, on
 //! the `sw_common` superweapon ruleset: infantry GROWN (the made type),
-//! animation MUTA (make-infantry index 0, 4 image frames), the
+//! animation MUTAGEN (make-infantry index 0, 4 image frames), the
 //! animation-to-infantry list `[GROWN]` and a neutral civilian-side house
 //! Civ (house 2). Every name and number is made up.
 
@@ -37,14 +37,14 @@ fn rules() -> Ruleset {
     r.sim.infantry.insert("GROWN".into(), grown);
     reg(&mut r, "infantry", "GROWN");
     r.sim.animations.insert(
-        "MUTA".into(),
+        "MUTAGEN".into(),
         AnimationType {
             make_infantry: Some(0),
             frame_count: Some(4),
             ..Default::default()
         },
     );
-    reg(&mut r, "animations", "MUTA");
+    reg(&mut r, "animations", "MUTAGEN");
     r.sim.general.superweapons.anim_to_infantry = Some(vec!["GROWN".into()]);
     r.sim.countries.insert(
         "Civland".into(),
@@ -130,7 +130,7 @@ fn run_out(w: &mut World, a: ObjectId, n: i32) -> (Vec<ObjectId>, bool) {
 fn claim_9_control_effects_anim_makes_its_unit() {
     let mut w = game();
     let p = side(&w, at(0, 0));
-    effects::anim(&mut w, "MUTA", p);
+    effects::anim(&mut w, "MUTAGEN", p);
     testkit::run(&mut w, 40);
     let made = grown(&w);
     assert_eq!(made.len(), 1);
@@ -143,7 +143,7 @@ fn claim_9_a_trailer_makes_its_unit() {
     let mut w = game();
     let c = at(0, 0);
     let p = side(&w, c);
-    effects::trailer(&mut w, "MUTA", p);
+    effects::trailer(&mut w, "MUTAGEN", p);
     let a = only_anim(&w);
     let (made, playing) = run_out(&mut w, a, 40);
     assert_eq!(
@@ -162,7 +162,7 @@ fn claim_9_a_trailer_makes_its_unit() {
 fn claim_9_a_plain_ordinary_animation_makes_its_unit() {
     let mut w = game();
     let p = side(&w, at(0, 0));
-    anims::spawn(&mut w, "MUTA", Some(p), Spawn::default());
+    anims::spawn(&mut w, "MUTAGEN", Some(p), Spawn::default());
     let a = only_anim(&w);
     let (made, playing) = run_out(&mut w, a, 40);
     assert_eq!(made.len(), 1);
@@ -174,7 +174,7 @@ fn claim_9_a_plain_ordinary_animation_makes_its_unit() {
 fn claim_9_a_reverse_request_makes_its_unit() {
     let mut w = game();
     let p = side(&w, at(0, 0));
-    effects::anim_reversible(&mut w, "MUTA", p, true);
+    effects::anim_reversible(&mut w, "MUTAGEN", p, true);
     testkit::run(&mut w, 40);
     assert_eq!(grown(&w).len(), 1);
 }
@@ -185,7 +185,7 @@ fn claim_8_a_trailer_marks_its_standing_position() {
     let mut w = game();
     let c = at(0, 0);
     let p = side(&w, c);
-    effects::trailer(&mut w, "MUTA", p);
+    effects::trailer(&mut w, "MUTAGEN", p);
     let a = only_anim(&w);
     let mut marked = false;
     for _ in 0..40 {
@@ -212,7 +212,7 @@ fn claim_11_a_refused_trailer_stays_and_retries() {
     let mut w = game();
     let c = at(0, 0);
     let p = side(&w, c);
-    effects::trailer(&mut w, "MUTA", p);
+    effects::trailer(&mut w, "MUTAGEN", p);
     let a = only_anim(&w);
     let car = sw_common::spawn(&mut w, "CART", BETA, 0, 0);
     let (made, playing) = run_out(&mut w, a, 30);
@@ -232,7 +232,7 @@ fn claim_11_a_refused_trailer_stays_and_retries() {
 fn save_load_mid_trailer() {
     let mut w = game();
     let p = side(&w, at(0, 0));
-    effects::trailer(&mut w, "MUTA", p);
+    effects::trailer(&mut w, "MUTAGEN", p);
     sw_common::step(&mut w);
     sw_common::step(&mut w);
     let bytes = save::save(&w);

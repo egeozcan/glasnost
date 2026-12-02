@@ -154,7 +154,7 @@ fn a_top_up_keeps_the_spread_of_the_field() {
     let (mut w, s) = base(|r| {
         r.sim.general.rad_level_delay = Some(1500);
         r.sim.warheads.insert(
-            "RADW0".into(),
+            "RADIANTGUN0".into(),
             glasnost_rules::sim::WarheadType {
                 cell_spread: Some(d("0")),
                 verses: every("0"),
@@ -162,7 +162,7 @@ fn a_top_up_keeps_the_spread_of_the_field() {
             },
         );
         let mut g = r.sim.weapons["RadGun"].clone();
-        g.warhead = Some("RADW0".into());
+        g.warhead = Some("RADIANTGUN0".into());
         r.sim.weapons.insert("RadGun0".into(), g);
     });
     let v = probe(&mut w, "PROBE", at(2, 0));

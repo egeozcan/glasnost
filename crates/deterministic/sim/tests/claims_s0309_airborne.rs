@@ -28,9 +28,9 @@ fn push(r: &mut Ruleset, reg: &str, n: &str) {
 ///   and anti-ground),
 /// - weapon `Sam` (range 8 cells, `Flak`) and `Duo` (range 8 cells,
 ///   `Both`),
-/// - building `SAMS` (1 × 1, primary `Sam`): an anti-air-only defence,
+/// - building `MISSILESITE` (1 × 1, primary `Sam`): an anti-air-only defence,
 /// - vehicle `FLAKV` (primary `Duo`): an anti-air and anti-ground unit,
-/// - vehicle `SAMV` (primary `Sam`): an anti-air-only unit,
+/// - vehicle `MISSILEVAN` (primary `Sam`): an anti-air-only unit,
 /// - aircraft `KITE`: an unarmed landable aircraft.
 fn rules() -> Ruleset {
     let mut r = econ_common::ruleset();
@@ -77,16 +77,16 @@ fn rules() -> Ruleset {
         ..Default::default()
     };
     sams.combat.armor = Some(glasnost_rules::sim::ArmourClass::Concrete);
-    push(&mut r, "buildings", "SAMS");
-    r.sim.buildings.insert("SAMS".into(), sams);
+    push(&mut r, "buildings", "MISSILESITE");
+    r.sim.buildings.insert("MISSILESITE".into(), sams);
     let mut flakv = wheel(500);
     flakv.primary = Some("Duo".into());
     push(&mut r, "vehicles", "FLAKV");
     r.sim.vehicles.insert("FLAKV".into(), flakv);
     let mut samv = wheel(500);
     samv.primary = Some("Sam".into());
-    push(&mut r, "vehicles", "SAMV");
-    r.sim.vehicles.insert("SAMV".into(), samv);
+    push(&mut r, "vehicles", "MISSILEVAN");
+    r.sim.vehicles.insert("MISSILEVAN".into(), samv);
     let mut kite = UnitType {
         strength: Some(5000),
         speed: Some(20),
@@ -188,7 +188,7 @@ fn pass(kind: Kind, name: &str, computer: bool, n: usize) -> Pass {
 #[test]
 fn anti_air_building_engages_an_aircraft_flying_past() {
     for computer in [false, true] {
-        let p = pass(Kind::Building, "SAMS", computer, 400);
+        let p = pass(Kind::Building, "MISSILESITE", computer, 400);
         assert!(p.in_flight > 0, "the aircraft flies: {p:?}");
         assert_eq!(
             p.tracked_in_flight, p.in_flight,
@@ -220,7 +220,7 @@ fn anti_air_unit_engages_an_aircraft_flying_past() {
 #[test]
 fn anti_air_only_unit_engages_an_aircraft_flying_past() {
     for computer in [false, true] {
-        let p = pass(Kind::Vehicle, "SAMV", computer, 400);
+        let p = pass(Kind::Vehicle, "MISSILEVAN", computer, 400);
         assert!(
             p.first_target.is_some() && p.target_in_flight,
             "the unit acquires the aircraft in flight (computer {computer}): {p:?}"
@@ -270,7 +270,7 @@ fn aircraft_is_tracked_from_take_off_to_touchdown() {
 #[test]
 fn anti_air_building_ignores_a_landed_aircraft_until_it_leaves_the_ground() {
     let mut w = game(&rules());
-    let s = put(&mut w, Kind::Building, "SAMS", 0, 0, 0);
+    let s = put(&mut w, Kind::Building, "MISSILESITE", 0, 0, 0);
     let k = put(&mut w, Kind::Aircraft, "KITE", 1, -4, 0);
     for _ in 0..200 {
         glasnost_sim::tick::step(&mut w);

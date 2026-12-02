@@ -32,14 +32,16 @@ fn rules() -> Ruleset {
     let mut r = testkit::ruleset();
     r.registries.insert(
         "buildings".into(),
-        ["PLANT", "DISH", "CONS", "UPDISH"]
+        ["PLANT", "DISH", "CONSTRUCTOR", "UPDISH"]
             .iter()
             .map(|s| s.to_string())
             .collect(),
     );
     r.sim.buildings.insert("PLANT".into(), bt(100, false));
     r.sim.buildings.insert("DISH".into(), bt(-20, true));
-    r.sim.buildings.insert("CONS".into(), bt(-200, false));
+    r.sim
+        .buildings
+        .insert("CONSTRUCTOR".into(), bt(-200, false));
     let mut up = bt(0, true);
     up.econ.powers_up_building = Some("PLANT".into());
     r.sim.buildings.insert("UPDISH".into(), up);
@@ -79,7 +81,7 @@ fn claim_1_availability() {
     step(&mut w);
     assert!(radar::available(&w, A));
     // Low power: no radar.
-    put(&mut w, "CONS", 4);
+    put(&mut w, "CONSTRUCTOR", 4);
     step(&mut w);
     assert!(power::low_power(&w, A));
     assert!(!radar::available(&w, A));
@@ -126,7 +128,7 @@ fn claim_1_defeat() {
     radar::on_defeat(&mut w, A);
     assert!(radar::available(&w, A));
     assert!(shroud::whole_map_revealed(&w, A));
-    put(&mut w, "CONS", 0);
+    put(&mut w, "CONSTRUCTOR", 0);
     step(&mut w);
     assert!(radar::available(&w, A));
 }

@@ -84,7 +84,7 @@ fn stage(w: &World, id: ObjectId) -> Option<Stage> {
 /// A game with ALPHA's teleport source ready.
 fn ready(r: &Ruleset) -> World {
     let mut w = game(r);
-    spawn(&mut w, "CHRONOB", ALPHA, -9, -9);
+    spawn(&mut w, "CHRONOBEACON", ALPHA, -9, -9);
     ready_tick(&mut w, ALPHA, SOURCE, 300);
     w
 }
@@ -934,17 +934,17 @@ fn claim39a_a_deactivated_vehicle_firer_drops_a_member_that_waits_to_land_at_the
 
 // --- Revision 91: a building firer and a firer beyond range (Q-2376) ---------------------
 
-/// The ruleset with SAMT, a twin of the TOWER with the SAM flag, and STILL,
+/// The ruleset with MISSILETOWER, a twin of the TOWER with the SAM flag, and STILL,
 /// a twin of the CART whose type speed is 0.
 fn rules_r91() -> Ruleset {
     let mut r = rules();
     let mut sam = r.sim.buildings["TOWER"].clone();
     sam.sam = Some(true);
-    r.sim.buildings.insert("SAMT".into(), sam);
+    r.sim.buildings.insert("MISSILETOWER".into(), sam);
     r.registries
         .entry("buildings".into())
         .or_default()
-        .push("SAMT".into());
+        .push("MISSILETOWER".into());
     let mut still = r.sim.vehicles["CART"].clone();
     still.speed = Some(0);
     r.sim.vehicles.insert("STILL".into(), still);
@@ -1056,19 +1056,19 @@ fn sam_drop_tick(s: &mut Waiting) -> Option<i32> {
 #[test]
 fn r91_claim39a_a_sam_building_firer_drops_a_ground_member_and_starts_guard() {
     // spec: S-0513 r91 claim 39a (The firer, Q-2376: a building whose type has the SAM flag takes S-0215 claim 32's SAM rows, as for a target on the map at the member's old position, at the world height it had there; for a member at world height 0 those rows drop the member and then start guard) and S-0215 claim 32 (SAM aiming stage: a target that is not a suitable aircraft is dropped and guard starts)
-    let mut s = given_at_departure(&rules_r91(), "SAMT", -3, -3, |_, _| {});
+    let mut s = given_at_departure(&rules_r91(), "MISSILETOWER", -3, -3, |_, _| {});
     let dropped = sam_drop_tick(&mut s);
     assert!(dropped.is_some(), "dropped while the member waits to land");
     let o = s.w.obj(s.f).unwrap();
     assert_eq!(o.beh.current, Some(Behaviour::Guard), "guard starts");
 }
 
-/// The ruleset of revision 91 with SAMT a type that needs and drains power
+/// The ruleset of revision 91 with MISSILETOWER a type that needs and drains power
 /// (S-0405 Terms), so that its owner, with no power plant, is short of
 /// power from the start.
 fn rules_sam_drain() -> Ruleset {
     let mut r = rules_r91();
-    let t = r.sim.buildings.get_mut("SAMT").unwrap();
+    let t = r.sim.buildings.get_mut("MISSILETOWER").unwrap();
     t.econ.power = Some(-10);
     t.powered = Some(true);
     r
@@ -1080,7 +1080,7 @@ fn r108_claim39a_a_sam_building_firer_short_of_power_and_not_charged_drops_the_m
     // spec: S-0513 r108 claim 39a (The firer, Q-2418: while S-0215 claim 32's power row applies, the aiming stage's rows keep any member; a building that is not charged, S-0405 claim 8, is then not in operation, so its check answers S-0405 table T1's impossible, and it drops the member, as a target on the map, at the first of an attack processing in the aimed stage and its checking turn in the first check tick of S-0309 claim 29 in that state) and S-0309 r113 claim 27 (the same for a SAM-flag building)
     // The launch leaves 1 so that the first check tick falls while the
     // member is off the map, after a processing in the aimed stage.
-    let mut s = given_at_departure_rem(&rules_sam_drain(), "SAMT", -3, -3, 1, |_, _| {});
+    let mut s = given_at_departure_rem(&rules_sam_drain(), "MISSILETOWER", -3, -3, 1, |_, _| {});
     assert!(
         glasnost_sim::seams::sam_held_by_low_power(&s.w, s.f),
         "set-up: the power row applies"
@@ -1123,7 +1123,7 @@ fn r108_claim39a_a_sam_building_firer_short_of_power_and_not_charged_drops_the_m
 #[test]
 fn r108_claim39a_a_charged_sam_building_firer_short_of_power_keeps_the_member() {
     // spec: S-0513 r108 claim 39a (The firer, Q-2418: a charged building's check answers rearming, for which the aimed row for any other answer does nothing, so it keeps the member) and S-0405 claim 8 and Constants (2 chargers keep a building in operation)
-    let mut s = given_at_departure_rem(&rules_sam_drain(), "SAMT", -3, -3, 1, |w, f| {
+    let mut s = given_at_departure_rem(&rules_sam_drain(), "MISSILETOWER", -3, -3, 1, |w, f| {
         let a = spawn(w, "CART", ALPHA, -7, 7);
         let b = spawn(w, "CART", ALPHA, -7, 8);
         w.obj_mut(f).unwrap().combat.chargers = vec![a, b];
@@ -1156,18 +1156,18 @@ fn r108_claim39a_a_charged_sam_building_firer_short_of_power_keeps_the_member() 
 }
 
 /// The ruleset of revision 91 with the TOWER a type that needs and drains
-/// power (S-0405 Terms) and GEN, a weaponless twin, a plant whose output
+/// power (S-0405 Terms) and GENERATOR, a weaponless twin, a plant whose output
 /// covers that drain.
 fn rules_tower_drain() -> Ruleset {
     let mut r = rules_r91();
     let mut plant = r.sim.buildings["TOWER"].clone();
     plant.primary = None;
     plant.econ.power = Some(100);
-    r.sim.buildings.insert("GEN".into(), plant);
+    r.sim.buildings.insert("GENERATOR".into(), plant);
     r.registries
         .entry("buildings".into())
         .or_default()
-        .push("GEN".into());
+        .push("GENERATOR".into());
     let t = r.sim.buildings.get_mut("TOWER").unwrap();
     t.econ.power = Some(-10);
     t.powered = Some(true);
@@ -1178,7 +1178,7 @@ fn rules_tower_drain() -> Ruleset {
 fn r73_claim9_a_switched_off_building_firer_drops_a_departed_member_and_starts_guard() {
     // spec: S-0301 r73 claim 9 (A building's own answers above a held temporal target, Q-2567: every answer of S-0405 table T1 ranks above the held-temporal-target rearming; while a row of T1 holds, here switched off and not charged, S-0405 claims 8 and 10, the building drops the target its beam holds at the first of its next attack processing, where S-0215 claim 32's row drops it and starts guard, and its checking turn in a check tick of S-0309 claim 29, and the beam stays attached; the same for a superweapon warp member that has departed) and S-0513 claim 39a (The firer: a building firer without the SAM flag keeps a departed member by the rearming row only while no T1 answer outranks it; seam sweep 5b's row of intake 84)
     let mut s = given_at_departure(&rules_tower_drain(), "TOWER", -3, -3, |w, _| {
-        spawn(w, "GEN", ALPHA, -8, 8);
+        spawn(w, "GENERATOR", ALPHA, -8, 8);
     });
     assert!(
         glasnost_sim::econ::power::in_operation(&s.w, s.f),
@@ -2201,22 +2201,22 @@ fn r108_claim39a_a_member_a_revert_gives_back_off_the_map_is_dropped_whatever_th
 
 // --- Revision 108: a SAM building short of power on the map (SW12 part l10) --------------
 
-/// Part l10's set-up, after S-0215 scenario B16 part (j): SAMT of ALPHA, a
+/// Part l10's set-up, after S-0215 scenario B16 part (j): MISSILETOWER of ALPHA, a
 /// type with the SAM flag that needs and drains power, with no charger, and
-/// GEN, a test power plant whose output covers the drain, so that ALPHA has
-/// full power; a JET of BETA in flight within SAMT's range, which SAMT
-/// attacks. Gives the world, SAMT, GEN and the JET.
+/// GENERATOR, a test power plant whose output covers the drain, so that ALPHA has
+/// full power; a JET of BETA in flight within MISSILETOWER's range, which MISSILETOWER
+/// attacks. Gives the world, MISSILETOWER, GENERATOR and the JET.
 fn l10() -> (World, ObjectId, ObjectId, ObjectId) {
     let mut r = rules_sam_drain();
     let mut plant = r.sim.buildings["TOWER"].clone();
     plant.primary = None;
     // spec: S-0513 SW12 (l10) and S-0215 B16 (j) (the test power-plant type's output covers the whole drain)
     plant.econ.power = Some(100);
-    r.sim.buildings.insert("GEN".into(), plant);
+    r.sim.buildings.insert("GENERATOR".into(), plant);
     r.registries
         .entry("buildings".into())
         .or_default()
-        .push("GEN".into());
+        .push("GENERATOR".into());
     // The SAM's weapon can fire at aircraft in flight.
     r.sim.projectiles.get_mut("Rocket").unwrap().aa = Some(true);
     // An unarmed test aircraft type that can land (B16 part (j)), strong
@@ -2237,8 +2237,8 @@ fn l10() -> (World, ObjectId, ObjectId, ObjectId) {
         .or_default()
         .push("JET".into());
     let mut w = game(&r);
-    let g = spawn(&mut w, "GEN", ALPHA, -8, 8);
-    let f = spawn(&mut w, "SAMT", ALPHA, 0, 0);
+    let g = spawn(&mut w, "GENERATOR", ALPHA, -8, 8);
+    let f = spawn(&mut w, "MISSILETOWER", ALPHA, 0, 0);
     let a = glasnost_sim::testkit::spawn(
         &mut w,
         glasnost_sim::rules::Kind::Aircraft,

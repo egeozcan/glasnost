@@ -28,7 +28,7 @@ fn push(r: &mut Ruleset, reg: &str, n: &str) {
 }
 
 /// A flying aircraft type with weapon `weapon`, `ammo` rounds, docking at
-/// APAD.
+/// AIRSTRIP.
 fn flyer(weapon: Option<&str>, ammo: i32) -> UnitType {
     let mut u = UnitType {
         strength: Some(200),
@@ -43,12 +43,12 @@ fn flyer(weapon: Option<&str>, ammo: i32) -> UnitType {
     };
     u.combat.ammo = Some(ammo);
     u.econ.landable = Some(true);
-    u.econ.dock = Some(vec!["APAD".into(), "PADB".into()]);
+    u.econ.dock = Some(vec!["AIRSTRIP".into(), "PADB".into()]);
     u
 }
 
 /// The aircraft ruleset: the combat ruleset with
-/// - the pad APAD (an aircraft factory, helipad and reload pad, one
+/// - the pad AIRSTRIP (an aircraft factory, helipad and reload pad, one
 ///   docking place) and the plain pad PADB (helipad, reload pad, no
 ///   factory);
 /// - JET (a non-strafing attacker, weapon Agm, 2 rounds), JET2 (the same
@@ -68,8 +68,8 @@ fn rules() -> Ruleset {
     pad.helipad = Some(true);
     pad.econ.unit_reload = Some(true);
     pad.econ.number_of_docks = Some(1);
-    push(&mut r, "buildings", "APAD");
-    r.sim.buildings.insert("APAD".into(), pad);
+    push(&mut r, "buildings", "AIRSTRIP");
+    r.sim.buildings.insert("AIRSTRIP".into(), pad);
     let mut padb = econ_common::plain(500);
     padb.foundation = Some([2, 2]);
     padb.helipad = Some(true);
@@ -225,7 +225,7 @@ fn describe(w: &World, id: ObjectId) -> String {
     )
 }
 
-/// Builds `name` at a fresh APAD of house 0; returns (world, pad, aircraft).
+/// Builds `name` at a fresh AIRSTRIP of house 0; returns (world, pad, aircraft).
 fn built(name: &str) -> (World, ObjectId, ObjectId) {
     built_with(&rules(), name)
 }
@@ -236,7 +236,7 @@ fn built_with(r: &Ruleset, name: &str) -> (World, ObjectId, ObjectId) {
 
 /// [`built_with`] in a given game.
 fn built_in(mut w: World, name: &str) -> (World, ObjectId, ObjectId) {
-    let k = building(&mut w, "APAD", 0, 0, 0);
+    let k = building(&mut w, "AIRSTRIP", 0, 0, 0);
     ready(&mut w);
     set_credits(&mut w, 0, 100_000);
     let what = t(&w, Kind::Aircraft, name);
@@ -1020,7 +1020,7 @@ fn claims_21_to_23_pad_choice() {
     assert!(air::accepts(&w, near, b), "its own place is free for it");
 }
 
-/// A JET docked on its new APAD with `ammo` rounds, in sleep, with the
+/// A JET docked on its new AIRSTRIP with `ammo` rounds, in sleep, with the
 /// pad servicing.
 fn serviced(r: &Ruleset, ammo: i32) -> (World, ObjectId, ObjectId) {
     let (mut w, k, a) = built_with(r, "JET");
@@ -1307,7 +1307,7 @@ fn pad_without_docking_places_has_one_place() {
         let mut r = rules();
         r.sim
             .buildings
-            .get_mut("APAD")
+            .get_mut("AIRSTRIP")
             .unwrap()
             .econ
             .number_of_docks = docks;
@@ -2447,14 +2447,16 @@ fn claim_34_edge_cells_and_the_west_start_row() {
 #[test]
 fn claim_34_primary_building_factory_sets_the_edge() {
     let mut r = rules();
-    push(&mut r, "buildings", "BFAC");
-    r.sim.buildings.insert("BFAC".into(), factory("building"));
+    push(&mut r, "buildings", "BUILDERYARD");
+    r.sim
+        .buildings
+        .insert("BUILDERYARD".into(), factory("building"));
     let mut w = game(&r);
     ready(&mut w);
     assert_eq!(w.houses[0].computed_edge, 0);
     // Centre cells (44, 16) beside the east midpoint (45, 15) and (15, 44) beside the west midpoint (15, 45).
-    let east = building(&mut w, "BFAC", 0, 13, -15);
-    let west = building(&mut w, "BFAC", 0, -16, 13);
+    let east = building(&mut w, "BUILDERYARD", 0, 13, -15);
+    let west = building(&mut w, "BUILDERYARD", 0, -16, 13);
     for (b, edge) in [(east, 1), (west, 3)] {
         open(&mut w);
         assert!(orders::issue(&mut w, ALPHA, Order::Primary { actor: b }));
@@ -2508,7 +2510,7 @@ fn claim_41_fallback_anchor_preference() {
 #[test]
 fn claim_41_building_search_footprint() {
     let mut w = game(&rules());
-    let k = building(&mut w, "APAD", 0, 10, 0);
+    let k = building(&mut w, "AIRSTRIP", 0, 10, 0);
     ready(&mut w);
     let a = put(&mut w, Kind::Aircraft, "SCOUT", 0, -6, 0);
     let s = air::landing_spot(&mut w, a).unwrap();
@@ -2531,7 +2533,7 @@ const WATER_CODE: u8 = 9;
 
 /// AC25's patch: SCOUT on a one-cell island of clear ground ringed by
 /// water (no foot passage), the island cell also held by an enemy VICTIM,
-/// and an APAD (SCOUT's first dock type) of its house two cells away, so
+/// and an AIRSTRIP (SCOUT's first dock type) of its house two cells away, so
 /// the weighted building distance is below 256 leptons. With `ring` off
 /// the island is ordinary open ground.
 fn no_own_cell(quirk: bool, ring: bool) -> (World, ObjectId, ObjectId) {
@@ -2560,7 +2562,7 @@ fn no_own_cell(quirk: bool, ring: bool) -> (World, ObjectId, ObjectId) {
         }
     }
     let mut w = s.build();
-    let pad = testkit::spawn(&mut w, Kind::Building, "APAD", 0, common::cell(2, 0), 0);
+    let pad = testkit::spawn(&mut w, Kind::Building, "AIRSTRIP", 0, common::cell(2, 0), 0);
     let a = testkit::spawn(&mut w, Kind::Aircraft, "SCOUT", 0, common::cell(0, 0), 0);
     testkit::spawn(&mut w, Kind::Vehicle, "VICTIM", 1, common::cell(0, 0), 0);
     (w, a, pad)
@@ -2995,8 +2997,8 @@ fn ac27_a_resting_deck_aircraft_refuses_only_the_deck_vehicle_through_its_listin
 
 /// [`rules`] with the draining weapons Suck (burst 2, the Rocket
 /// projectile) and SuckS (burst 2, the strafing projectile Straight), the
-/// aircraft DJET, DSTRAFE and DFIGHT (a fighter) with 3 rounds each, and the
-/// drainable 2 × 2 building DRB.
+/// aircraft DIVEJET, DIVESTRAFER and DIVEFIGHTER (a fighter) with 3 rounds each, and the
+/// drainable 2 × 2 building DRONEBAY.
 fn drain_rules() -> Ruleset {
     let mut r = rules();
     r.sim.general.economy.curley_shuffle = Some(true);
@@ -3017,9 +3019,9 @@ fn drain_rules() -> Ruleset {
         );
     }
     for (n, u) in [
-        ("DJET", flyer(Some("Suck"), 3)),
-        ("DSTRAFE", flyer(Some("SuckS"), 3)),
-        ("DFIGHT", {
+        ("DIVEJET", flyer(Some("Suck"), 3)),
+        ("DIVESTRAFER", flyer(Some("SuckS"), 3)),
+        ("DIVEFIGHTER", {
             let mut u = flyer(Some("Suck"), 3);
             u.econ.fighter = Some(true);
             u
@@ -3031,8 +3033,8 @@ fn drain_rules() -> Ruleset {
     let mut b = econ_common::plain(500);
     b.foundation = Some([2, 2]);
     b.combat.drainable = Some(true);
-    push(&mut r, "buildings", "DRB");
-    r.sim.buildings.insert("DRB".into(), b);
+    push(&mut r, "buildings", "DRONEBAY");
+    r.sim.buildings.insert("DRONEBAY".into(), b);
     r
 }
 
@@ -3040,12 +3042,12 @@ fn drain_rules() -> Ruleset {
 #[test]
 fn claim_12_drain_departure() {
     let r = drain_rules();
-    for name in ["DJET", "DSTRAFE", "DFIGHT"] {
+    for name in ["DIVEJET", "DIVESTRAFER", "DIVEFIGHTER"] {
         let mut w = game(&r);
         ready(&mut w);
-        let b = building(&mut w, "DRB", 1, 8, 0);
+        let b = building(&mut w, "DRONEBAY", 1, 8, 0);
         let a = put(&mut w, Kind::Aircraft, name, 0, -4, 0);
-        assert_eq!(air::strafer(&w, a), name == "DSTRAFE");
+        assert_eq!(air::strafer(&w, a), name == "DIVESTRAFER");
         click(&mut w, a, ClickOn::Object(b));
         assert!(
             run_until(&mut w, 200, |w| w.obj(a).unwrap().target.is_some()),
@@ -3088,12 +3090,12 @@ fn claim_12_drain_departure() {
 // An attacker that loses its target during the approach (the lead's play
 // note 5 of M8 step A4)
 
-/// The aircraft ruleset with JET1, JET with the one dock type APAD, and
+/// The aircraft ruleset with JET1, JET with the one dock type AIRSTRIP, and
 /// `edit` applied to it.
 fn one_dock(edit: impl FnOnce(&mut UnitType)) -> Ruleset {
     let mut r = rules();
     let mut u = flyer(Some("Agm"), 2);
-    u.econ.dock = Some(vec!["APAD".into()]);
+    u.econ.dock = Some(vec!["AIRSTRIP".into()]);
     edit(&mut u);
     push(&mut r, "aircraft", "JET1");
     r.sim.aircraft.insert("JET1".into(), u);
@@ -3571,14 +3573,14 @@ fn ac29a_run_end_takes_the_edge_draws_then_the_pad() {
 }
 
 /// JET1 made pad-bound by the test rules, with `docks` as its dock types;
-/// APAD has a build-up sprite of 10 frames, so that it can be sold and its
+/// AIRSTRIP has a build-up sprite of 10 frames, so that it can be sold and its
 /// build-down completes (S-0408 claims 4 and 17, S-0108 claim 5).
 fn pad_bound(docks: Option<Vec<String>>) -> Ruleset {
     let mut r = one_dock(|u| {
         u.econ.dock = docks;
         u.econ.airport_bound = Some(true);
     });
-    let pad = r.sim.buildings.get_mut("APAD").unwrap();
+    let pad = r.sim.buildings.get_mut("AIRSTRIP").unwrap();
     pad.econ.buildup = Some(true);
     pad.econ.buildup_frames = Some(10);
     r
@@ -3671,7 +3673,7 @@ fn pad_bound_no_dock_types_with_ammunition_holds_over_the_edge_cell() {
 #[test]
 fn pad_bound_without_a_pad_crashes_at_the_run_end_both_ways() {
     for spent in [true, false] {
-        let mut r = pad_bound(Some(vec!["APAD".into()]));
+        let mut r = pad_bound(Some(vec!["AIRSTRIP".into()]));
         r.sim.general.economy.curley_shuffle = Some(true);
         let mut w = game(&r);
         ready(&mut w);
@@ -3694,7 +3696,7 @@ fn pad_bound_without_a_pad_crashes_at_the_run_end_both_ways() {
 // spec: S-0501 claim 46 (r110: the pad it flies to is sold during its approach: the sale reaches the aircraft in contact through the run-away notice, claim 24, which replaces the pad as destination with a landing spot and gives guard, so the fall-back that decides comes outside enter; no other pad grants contact, and a pad-bound aircraft in flight crashes then)
 #[test]
 fn pad_bound_pad_sold_during_the_approach_crashes() {
-    let mut r = pad_bound(Some(vec!["APAD".into()]));
+    let mut r = pad_bound(Some(vec!["AIRSTRIP".into()]));
     r.sim.general.economy.curley_shuffle = Some(true);
     let (mut w, k, a) = built_with(&r, "JET1");
     let v = put(&mut w, Kind::Vehicle, "VICTIM", 1, 12, 0);
@@ -3721,7 +3723,7 @@ fn pad_bound_pad_sold_during_the_approach_crashes() {
 // spec: S-0501 claim 46 (r110: an aircraft standing on its pad when the pad is sold still holds its contact, so the run-away notice reaches it, claim 24: it holds no contact and has a cell as destination, not the pad, at the end of the sale's first tick; in guard the move the notice queues stays queued, not guard; the landing spot makes it take off, claim 8, and the fall-back that decides comes in flight, at cruise height or over that cell, where a pad-bound aircraft does not land, so with no other pad it crashes in flight with its ammunition full) and claim 26 (guard current once released); AC29 part f (4)
 #[test]
 fn ac29f4_pad_bound_standing_on_its_pad_when_sold_takes_off_and_crashes() {
-    let mut r = pad_bound(Some(vec!["APAD".into()]));
+    let mut r = pad_bound(Some(vec!["AIRSTRIP".into()]));
     r.sim.general.economy.curley_shuffle = Some(true);
     let (mut w, k, a) = built_with(&r, "JET1");
     assert!(air::on_ground(&w, a), "standing on its pad");
@@ -3772,7 +3774,7 @@ fn pad_removed_then_falls(w: &mut World, k: ObjectId, a: ObjectId, losses: i32) 
 // spec: S-0501 claim 46 (r110: an aircraft standing on its pad after its run with no ammunition, in sleep when the pad is sold, takes the notice there: guard queued with an immediate start, so guard is queued or current; no contact, a cell as destination; it takes off and crashes in flight) and claim 24; AC29 part f (6)
 #[test]
 fn ac29f6_pad_bound_asleep_on_its_pad_with_no_ammunition_when_sold_crashes() {
-    let mut r = pad_bound(Some(vec!["APAD".into()]));
+    let mut r = pad_bound(Some(vec!["AIRSTRIP".into()]));
     r.sim.general.economy.curley_shuffle = Some(true);
     let (mut w, k, a) = built_with(&r, "JET1");
     let v = put(&mut w, Kind::Vehicle, "VICTIM", 1, 12, 0);
@@ -3811,7 +3813,7 @@ fn ac29f6_pad_bound_asleep_on_its_pad_with_no_ammunition_when_sold_crashes() {
 // spec: S-0501 claim 46 (r110: an aircraft standing on its pad after its run, its ammunition being restored, when the pad is sold takes the notice there: guard queued with an immediate start, so guard is queued or current; no contact, a cell as destination; its height rises, claim 8, and with no other pad it crashes in flight at a later fall-back without a landing) and claim 24; AC29 part f (5)
 #[test]
 fn ac29f5_pad_bound_on_its_pad_with_ammunition_rising_when_sold_crashes() {
-    let mut r = pad_bound(Some(vec!["APAD".into()]));
+    let mut r = pad_bound(Some(vec!["AIRSTRIP".into()]));
     r.sim.general.economy.curley_shuffle = Some(true);
     assert_eq!(
         r.sim.aircraft.get("JET1").and_then(|u| u.combat.ammo),
@@ -3872,7 +3874,7 @@ fn ac29f5_pad_bound_on_its_pad_with_ammunition_rising_when_sold_crashes() {
 /// spread reaches every object near the crash, a delay longer than the
 /// record, `quirk` for `quirks.crash_drops_planted_bomb`.
 fn bomb_rules(quirk: bool) -> Ruleset {
-    let mut r = pad_bound(Some(vec!["APAD".into()]));
+    let mut r = pad_bound(Some(vec!["AIRSTRIP".into()]));
     r.sim.general.economy.curley_shuffle = Some(true);
     r.sim.warheads.insert(
         "BigBoom".into(),
@@ -4217,7 +4219,7 @@ fn placed_jet1(w: &mut World) -> (ObjectId, u64) {
 }
 
 /// JET1: armed and not landable, so visiting by the type test; with the
-/// one dock type APAD when `dock`, else with no dock types.
+/// one dock type AIRSTRIP when `dock`, else with no dock types.
 fn not_landable(dock: bool) -> Ruleset {
     one_dock(|u| {
         u.econ.landable = Some(false);
@@ -4555,7 +4557,7 @@ fn claim_53_ac37_c_the_point_is_the_heading_point_at_the_hand_over() {
     flies_on_to(&mut w, a, Target::Object(v), p);
 }
 
-/// AC37 part b's setting: BSCOUT `a` (SCOUT made pad-bound by the test
+/// AC37 part b's setting: BOMBSCOUT `a` (SCOUT made pad-bound by the test
 /// rules; its house has no pad) on the ground at (−4, 6) is given a *move*
 /// onto SCOUT `v`, lifted at (8, −6) and flying on toward (−4, −18); returns
 /// (world, a, v) once claim 40's selection has kept `v` as its destination
@@ -4565,12 +4567,12 @@ fn moving_onto_an_aircraft() -> (World, ObjectId, ObjectId) {
     let mut r = rules();
     let mut b = flyer(None, 0);
     b.econ.airport_bound = Some(true);
-    push(&mut r, "aircraft", "BSCOUT");
-    r.sim.aircraft.insert("BSCOUT".into(), b);
+    push(&mut r, "aircraft", "BOMBSCOUT");
+    r.sim.aircraft.insert("BOMBSCOUT".into(), b);
     let mut w = game(&r);
     ready(&mut w);
     let v = lifted(&mut w, "SCOUT", 8, -6);
-    let a = put(&mut w, Kind::Aircraft, "BSCOUT", 0, -4, 6);
+    let a = put(&mut w, Kind::Aircraft, "BOMBSCOUT", 0, -4, 6);
     assert!(orders::issue(
         &mut w,
         ALPHA,
@@ -4653,7 +4655,7 @@ fn claim_53_a_move_that_loses_its_destination_before_the_second_processing_falls
 #[test]
 fn claim_24_the_report_after_a_touchdown_at_rest_changes_no_facing() {
     let mut w = game(&rules());
-    let k = building(&mut w, "APAD", 0, 0, 0);
+    let k = building(&mut w, "AIRSTRIP", 0, 0, 0);
     ready(&mut w);
     let a = put(&mut w, Kind::Aircraft, "JET", 0, 10, 0);
     step(&mut w);

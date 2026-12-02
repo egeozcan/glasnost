@@ -18,11 +18,11 @@ use glasnost_sim::rules::{Behaviour, Kind};
 use glasnost_sim::world::{ObjectId, Pos, Target, World};
 use lift_common::*;
 
-/// LIFTER (house 0) at (0, 0) and a victim VICT (house 1) at (6, 0), seized.
+/// LIFTER (house 0) at (0, 0) and a victim QUARRY (house 1) at (6, 0), seized.
 fn seized(tweak: impl FnOnce(&mut Ruleset)) -> (World, ObjectId, ObjectId) {
     let mut w = world(tweak);
     let l = spawn(&mut w, Kind::Vehicle, "LIFTER", 0, at(0, 0));
-    let v = spawn(&mut w, Kind::Vehicle, "VICT", 1, at(6, 0));
+    let v = spawn(&mut w, Kind::Vehicle, "QUARRY", 1, at(6, 0));
     beam(&mut w, l, v);
     assert!(lift::seized(&w, v));
     (w, l, v)
@@ -92,7 +92,7 @@ fn claim_13_kept_point_elsewhere_holds_the_fall_at_the_clearance() {
     let (mut w, l, v) = seized(|_| {});
     let c = fixed_cell(&w, v);
     // Parked after the seize's point search, before the arrival.
-    spawn(&mut w, Kind::Vehicle, "VICT", 0, c);
+    spawn(&mut w, Kind::Vehicle, "QUARRY", 0, c);
     assert!(run_until(&mut w, 400, |w| !lift::grips(w, l, v)));
     assert!(lift::dropped(&w, v));
     let own = w.obj(v).unwrap().pos.cell();
@@ -110,7 +110,7 @@ fn claim_13_kept_point_elsewhere_holds_the_fall_at_the_clearance() {
 #[test]
 fn claim_13_point_in_own_cell_falls_by_the_direct_reference() {
     let (mut w, l, v) = seized(|_| {});
-    spawn(&mut w, Kind::Vehicle, "VICT", 0, at(3, 0));
+    spawn(&mut w, Kind::Vehicle, "QUARRY", 0, at(3, 0));
     assert!(run_until(&mut w, 400, |w| w
         .obj(v)
         .is_some_and(|o| o.pos.cell() == at(3, 0))
@@ -501,7 +501,7 @@ fn claim_13_no_cell_drop_over_the_centre_falls_by_the_direct_reference() {
     }
     water(&mut w, &cells);
     // Parked after the seize's point search, before the arrival.
-    spawn(&mut w, Kind::Vehicle, "VICT", 0, c);
+    spawn(&mut w, Kind::Vehicle, "QUARRY", 0, c);
     assert!(run_until(&mut w, 400, |w| !lift::grips(w, l, v)));
     assert!(lift::dropped(&w, v), "an arrival drop");
     let p = w.obj(v).unwrap().pos;
@@ -586,9 +586,9 @@ fn building(r: &mut Ruleset, name: &str, f: impl FnOnce(&mut BuildingType)) {
 
 fn docking_rules(r: &mut Ruleset) {
     building(r, "PLAIN", |_| {});
-    building(r, "REF", |b| b.econ.refinery = Some(true));
+    building(r, "REFINER", |b| b.econ.refinery = Some(true));
     building(r, "WEEDONLY", |b| b.econ.weeder = Some(true));
-    building(r, "FACT", |b| b.factory = Some("vehicle".into()));
+    building(r, "FOUNDRY", |b| b.factory = Some("vehicle".into()));
     building(r, "DEPOT1", |b| {
         b.unit_repair = Some(true);
         b.econ.docking_offsets = Some(vec![[0, 512, 0]]);
@@ -614,7 +614,7 @@ fn docking_rules(r: &mut Ruleset) {
         b.econ.weeder = Some(true);
         b.econ.refinery = Some(true);
     });
-    building(r, "REFBUNK", |b| {
+    building(r, "REFINERYBUNKER", |b| {
         b.unit_repair = Some(true);
         b.bunker = Some(true);
         b.econ.refinery = Some(true);
@@ -634,8 +634,8 @@ fn plus(p: Pos, dx: i32, dy: i32) -> Pos {
 #[test]
 fn claim_7_which_buildings_give_a_docking_point() {
     let mut w = world(docking_rules);
-    let v = spawn(&mut w, Kind::Vehicle, "VICT", 1, at(-8, 0));
-    for name in ["PLAIN", "REF", "WEEDONLY", "FACT"] {
+    let v = spawn(&mut w, Kind::Vehicle, "QUARRY", 1, at(-8, 0));
+    for name in ["PLAIN", "REFINER", "WEEDONLY", "FOUNDRY"] {
         let b = spawn(&mut w, Kind::Building, name, 0, at(0, 0));
         assert_eq!(
             lift::lifter_point(&w, b, v),
@@ -659,7 +659,7 @@ fn claim_7_which_buildings_give_a_docking_point() {
 #[test]
 fn claim_7_docking_place_rule() {
     let mut w = world(docking_rules);
-    let v = spawn(&mut w, Kind::Vehicle, "VICT", 1, at(-8, 0));
+    let v = spawn(&mut w, Kind::Vehicle, "QUARRY", 1, at(-8, 0));
     let b = spawn(&mut w, Kind::Building, "DEPOT0", 0, at(0, 0));
     assert_eq!(
         lift::lifter_point(&w, b, v),
@@ -690,8 +690,8 @@ fn claim_7_docking_place_rule() {
 #[test]
 fn claim_7_docking_point_precedence() {
     let mut w = world(docking_rules);
-    let v = spawn(&mut w, Kind::Vehicle, "VICT", 1, at(-8, 0));
-    let u = spawn(&mut w, Kind::Vehicle, "VICT", 1, at(10, 1));
+    let v = spawn(&mut w, Kind::Vehicle, "QUARRY", 1, at(-8, 0));
+    let u = spawn(&mut w, Kind::Vehicle, "QUARRY", 1, at(10, 1));
     let b = spawn(&mut w, Kind::Building, "ALL", 0, at(0, 0));
     let top = w.obj(b).unwrap().pos;
     let tl = top.cell();
@@ -701,7 +701,7 @@ fn claim_7_docking_point_precedence() {
         "the obsolete-unloading point first"
     );
     glasnost_sim::objects::remove(&mut w, b);
-    let b = spawn(&mut w, Kind::Building, "REFBUNK", 0, at(0, 0));
+    let b = spawn(&mut w, Kind::Building, "REFINERYBUNKER", 0, at(0, 0));
     assert_eq!(
         lift::lifter_point(&w, b, v),
         plus(w.reference_point(b), 128, 0),
@@ -733,11 +733,11 @@ fn claim_7_docking_point_precedence() {
 fn claim_4_comes_first_whatever_the_warhead_names() {
     for loco in ["hover", "drive", "unknown"] {
         let mut w = world(|r| {
-            r.sim.warheads.get_mut("MAG").unwrap().locomotor = Some(loco.into());
-            vehicle(r, "HARV", |t| t.econ.resource_gatherer = Some(true));
+            r.sim.warheads.get_mut("MAGNETISM").unwrap().locomotor = Some(loco.into());
+            vehicle(r, "HARVESTER", |t| t.econ.resource_gatherer = Some(true));
         });
         let l = spawn(&mut w, Kind::Vehicle, "LIFTER", 0, at(0, 0));
-        let h = spawn(&mut w, Kind::Vehicle, "HARV", 1, at(6, 0));
+        let h = spawn(&mut w, Kind::Vehicle, "HARVESTER", 1, at(6, 0));
         w.obj_mut(h).unwrap().drive = None;
         glasnost_sim::econ::release::install_temporary_drive(&mut w, h);
         let goal = w.obj(h).unwrap().pos;
@@ -783,7 +783,7 @@ fn a_seized_unit_is_tracked_and_in_the_air_by_height() {
 fn a_seized_unit_with_no_cell_stays_grounded_and_untracked() {
     let mut w = world(|_| {});
     let l = spawn(&mut w, Kind::Vehicle, "LIFTER", 0, at(0, 0));
-    let v = spawn(&mut w, Kind::Vehicle, "VICT", 1, at(2, 0));
+    let v = spawn(&mut w, Kind::Vehicle, "QUARRY", 1, at(2, 0));
     // Rock everywhere but the lifter's cell: the jumpjet search finds no cell.
     for dx in -45..45 {
         for dy in -45..45 {

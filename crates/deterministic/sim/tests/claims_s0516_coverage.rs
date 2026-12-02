@@ -62,7 +62,7 @@ fn claim_19_field_shape() {
     // A grown generator covers exactly the circle of its radius.
     let r = ruleset();
     let mut w = game(&r);
-    spawn(&mut w, "GENNY", ALPHA, 0, 0);
+    spawn(&mut w, "GENERATRIX", ALPHA, 0, 0);
     run(&mut w, 10);
     assert_eq!(field_offsets(&w, ALPHA), cloak::field_circle(GEN_RADIUS));
 }
@@ -72,7 +72,7 @@ fn claim_19_field_shape() {
 fn claim_20_growth_shrink_ownership() {
     let r = ruleset();
     let mut w = game(&r);
-    let g = spawn(&mut w, "GENNY", ALPHA, 0, 0);
+    let g = spawn(&mut w, "GENERATRIX", ALPHA, 0, 0);
     let mut radii = Vec::new();
     for _ in 0..5 {
         run(&mut w, 1);
@@ -100,13 +100,13 @@ fn claim_20_growth_shrink_ownership() {
     assert_eq!(field_offsets(&w, ALPHA), rest);
     // Removal.
     let mut w = game(&r);
-    let g = spawn(&mut w, "GENNY", ALPHA, 0, 0);
+    let g = spawn(&mut w, "GENERATRIX", ALPHA, 0, 0);
     run(&mut w, 5);
     objects::remove(&mut w, g);
     assert!(field_offsets(&w, ALPHA).is_empty());
     // Capture.
     let mut w = game(&r);
-    let g = spawn(&mut w, "GENNY", ALPHA, 0, 0);
+    let g = spawn(&mut w, "GENERATRIX", ALPHA, 0, 0);
     run(&mut w, 5);
     change_owner(&mut w, g, BETA);
     assert!(field_offsets(&w, ALPHA).is_empty());
@@ -117,7 +117,7 @@ fn claim_20_growth_shrink_ownership() {
     let mut w = game(&r);
     ally(&mut w, ALPHA, BETA);
     ally(&mut w, BETA, ALPHA);
-    spawn(&mut w, "GENNY", ALPHA, 0, 0);
+    spawn(&mut w, "GENERATRIX", ALPHA, 0, 0);
     let friend = spawn(&mut w, "PLAIN", BETA, 1, 0);
     let own = spawn(&mut w, "PLAIN", ALPHA, -1, 0);
     run(&mut w, 30);
@@ -133,9 +133,9 @@ fn claim_20_overlap_and_restart() {
     // uninterrupted.
     r.globals.quirks.cloak_field_building_interrupt = false;
     let mut w = game(&r);
-    let a = spawn(&mut w, "GENNY", ALPHA, 0, 0);
-    let b = spawn(&mut w, "GENNY", ALPHA, 2, 0);
-    let far = spawn(&mut w, "GENNY", ALPHA, -10, 0);
+    let a = spawn(&mut w, "GENERATRIX", ALPHA, 0, 0);
+    let b = spawn(&mut w, "GENERATRIX", ALPHA, 2, 0);
+    let far = spawn(&mut w, "GENERATRIX", ALPHA, -10, 0);
     run(&mut w, 5);
     assert!(field_at(&w, ALPHA, 1, 0));
     switch_off(&mut w, a);
@@ -313,8 +313,8 @@ fn claim_20_building_interrupts_growth() {
     let ring2 = first_of_ring(2);
     let mut r = ruleset();
     let mut w = game(&r);
-    let g = spawn(&mut w, "GENNY", ALPHA, 0, 0);
-    place_off(&mut w, "GENNY", ALPHA, ring2.0, ring2.1);
+    let g = spawn(&mut w, "GENERATRIX", ALPHA, 0, 0);
+    place_off(&mut w, "GENERATRIX", ALPHA, ring2.0, ring2.1);
     run(&mut w, 1);
     assert_eq!(radius(&w, g), 1);
     // spec: S-0516 claim 20 (the own centre interrupts the first radius-1 update: only (0, −1), (−1, 0) and (0, 0))
@@ -335,8 +335,8 @@ fn claim_20_building_interrupts_growth() {
     // An own centre in the final circle: its omissions stay.
     let ring3 = first_of_ring(3);
     let mut w = game(&r);
-    let g = spawn(&mut w, "GENNY", ALPHA, 0, 0);
-    place_off(&mut w, "GENNY", ALPHA, ring3.0, ring3.1);
+    let g = spawn(&mut w, "GENERATRIX", ALPHA, 0, 0);
+    place_off(&mut w, "GENERATRIX", ALPHA, ring3.0, ring3.1);
     run(&mut w, 10);
     assert_eq!(radius(&w, g), GEN_RADIUS);
     let mut want = cloak::field_circle(2);
@@ -346,8 +346,8 @@ fn claim_20_building_interrupts_growth() {
     // Off: whole circles.
     r.globals.quirks.cloak_field_building_interrupt = false;
     let mut w = game(&r);
-    spawn(&mut w, "GENNY", ALPHA, 0, 0);
-    place_off(&mut w, "GENNY", ALPHA, ring3.0, ring3.1);
+    spawn(&mut w, "GENERATRIX", ALPHA, 0, 0);
+    place_off(&mut w, "GENERATRIX", ALPHA, ring3.0, ring3.1);
     run(&mut w, 2);
     assert_eq!(field_offsets(&w, ALPHA), cloak::field_circle(2));
     run(&mut w, 10);
@@ -361,8 +361,8 @@ fn claim_20_building_interrupts_shrink() {
         let mut r = ruleset();
         r.globals.quirks.cloak_field_building_interrupt = on;
         let mut w = game(&r);
-        let a = spawn(&mut w, "GENNY", ALPHA, 0, 0);
-        let b = spawn(&mut w, "GENNY", BETA, 4, 0);
+        let a = spawn(&mut w, "GENERATRIX", ALPHA, 0, 0);
+        let b = spawn(&mut w, "GENERATRIX", BETA, 4, 0);
         run(&mut w, 5);
         switch_off(&mut w, a);
         run(&mut w, GEN_RADIUS);
@@ -383,9 +383,9 @@ fn claim_20_immediate_collapse_restarts() {
     let r = ruleset();
     // 4(r + 2)² = 100 for r = 3: (6, 8) is on the boundary, (6, 7) inside.
     let mut w = game(&r);
-    let a = spawn(&mut w, "GENNY", ALPHA, 0, 0);
-    let inside = spawn(&mut w, "GENNY", BETA, 6, 7);
-    let on_edge = spawn(&mut w, "GENNY", BETA, 6, 8);
+    let a = spawn(&mut w, "GENERATRIX", ALPHA, 0, 0);
+    let inside = spawn(&mut w, "GENERATRIX", BETA, 6, 7);
+    let on_edge = spawn(&mut w, "GENERATRIX", BETA, 6, 8);
     run(&mut w, 5);
     objects::remove(&mut w, a);
     assert!(field_offsets(&w, ALPHA).is_empty());
@@ -393,10 +393,10 @@ fn claim_20_immediate_collapse_restarts() {
     assert_eq!(radius(&w, on_edge), GEN_RADIUS, "on the boundary");
     // spec: S-0516 claim 20 (a growing neighbour is not idle and does not restart; capture restarts an idle one)
     let mut w = game(&r);
-    let a = spawn(&mut w, "GENNY", ALPHA, 0, 0);
-    let idle = spawn(&mut w, "GENNY", BETA, 0, 4);
+    let a = spawn(&mut w, "GENERATRIX", ALPHA, 0, 0);
+    let idle = spawn(&mut w, "GENERATRIX", BETA, 0, 4);
     run(&mut w, 5);
-    let n = spawn(&mut w, "GENNY", ALPHA, 2, 0);
+    let n = spawn(&mut w, "GENERATRIX", ALPHA, 2, 0);
     run(&mut w, 2);
     assert_eq!(radius(&w, n), 2);
     assert_eq!(phase(&w, idle), FieldPhase::Idle);
@@ -416,11 +416,11 @@ fn claim_20_restart_eligibility_by_state() {
     let r = ruleset();
     // Growing at full radius: reached on the third update, idle on the fourth.
     let mut w = game(&r);
-    let n = spawn(&mut w, "GENNY", BETA, 2, 0);
+    let n = spawn(&mut w, "GENERATRIX", BETA, 2, 0);
     run(&mut w, GEN_RADIUS);
     assert_eq!(radius(&w, n), GEN_RADIUS);
     assert_eq!(phase(&w, n), FieldPhase::Growing);
-    let a = place_off(&mut w, "GENNY", ALPHA, 0, 0);
+    let a = place_off(&mut w, "GENERATRIX", ALPHA, 0, 0);
     w.obj_mut(a).unwrap().econ.building.switched_off = false;
     objects::remove(&mut w, a);
     assert_eq!(
@@ -431,8 +431,8 @@ fn claim_20_restart_eligibility_by_state() {
     run(&mut w, 1);
     assert_eq!(phase(&w, n), FieldPhase::Idle);
     // Two collapses: the first restarts, the second finds it growing.
-    let a = spawn(&mut w, "GENNY", ALPHA, 0, 0);
-    let b = spawn(&mut w, "GENNY", ALPHA, 0, 2);
+    let a = spawn(&mut w, "GENERATRIX", ALPHA, 0, 0);
+    let b = spawn(&mut w, "GENERATRIX", ALPHA, 0, 2);
     objects::remove(&mut w, a);
     assert_eq!((radius(&w, n), phase(&w, n)), (0, FieldPhase::Growing));
     run(&mut w, 1);
@@ -440,15 +440,15 @@ fn claim_20_restart_eligibility_by_state() {
     assert_eq!(radius(&w, n), 1, "growing: the second collapse leaves it");
     // Shrinking, even back in operation, and not in operation: no restart.
     let mut w = game(&r);
-    let s = spawn(&mut w, "GENNY", BETA, 2, 0);
-    let off = spawn(&mut w, "GENNY", BETA, 0, 2);
+    let s = spawn(&mut w, "GENERATRIX", BETA, 2, 0);
+    let off = spawn(&mut w, "GENERATRIX", BETA, 0, 2);
     run(&mut w, 5);
     switch_off(&mut w, s);
     switch_off(&mut w, off);
     run(&mut w, 1);
     assert_eq!(phase(&w, s), FieldPhase::Shrinking);
     w.obj_mut(s).unwrap().econ.building.switched_off = false;
-    let a = spawn(&mut w, "GENNY", ALPHA, 0, 0);
+    let a = spawn(&mut w, "GENERATRIX", ALPHA, 0, 0);
     let rs = radius(&w, s);
     let ro = radius(&w, off);
     objects::remove(&mut w, a);
@@ -460,16 +460,16 @@ fn claim_20_restart_eligibility_by_state() {
 #[test]
 fn claim_20_zero_radius_generator() {
     let mut r = ruleset();
-    let mut zero = r.sim.buildings["GENNY"].clone();
+    let mut zero = r.sim.buildings["GENERATRIX"].clone();
     zero.cloak_radius_in_cells = Some(0);
-    r.sim.buildings.insert("GENNY0".into(), zero);
+    r.sim.buildings.insert("GENERATRIX0".into(), zero);
     r.registries
         .get_mut("buildings")
         .unwrap()
-        .push("GENNY0".into());
+        .push("GENERATRIX0".into());
     let mut w = game(&r);
-    let z = spawn(&mut w, "GENNY0", BETA, 2, 0);
-    let n = spawn(&mut w, "GENNY", ALPHA, 0, 2);
+    let z = spawn(&mut w, "GENERATRIX0", BETA, 2, 0);
+    let n = spawn(&mut w, "GENERATRIX", ALPHA, 0, 2);
     run(&mut w, 5);
     assert_eq!((radius(&w, z), phase(&w, z)), (0, FieldPhase::Idle));
     assert!(field_offsets(&w, BETA).is_empty());
@@ -480,7 +480,7 @@ fn claim_20_zero_radius_generator() {
     // Idle in operation, it receives a restart.
     w.obj_mut(z).unwrap().econ.building.switched_off = false;
     run(&mut w, 1);
-    let a = spawn(&mut w, "GENNY", ALPHA, 0, 0);
+    let a = spawn(&mut w, "GENERATRIX", ALPHA, 0, 0);
     objects::remove(&mut w, a);
     assert_eq!((radius(&w, z), phase(&w, z)), (0, FieldPhase::Growing));
     run(&mut w, 1);

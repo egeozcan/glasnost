@@ -62,8 +62,8 @@ fn moving(w: &World, h: ObjectId) -> bool {
 fn claim_5a_eligible_from_loading_start_until_the_failing_step() {
     let r = ruleset();
     let mut w = game_with_ore(&r, &field(ORE, 0, 0, 11), 7);
-    place_building(&mut w, "REFN", 0, refinery_cell());
-    let h = place_vehicle(&mut w, "HARV", 0, at(1, 1), 0);
+    place_building(&mut w, "REFINERY", 0, refinery_cell());
+    let h = place_vehicle(&mut w, "HARVESTER", 0, at(1, 1), 0);
     assert!(!harvest::display_eligible(&w, h));
     harvest_now(&mut w, h);
     // Seeking does not show it.
@@ -114,8 +114,8 @@ fn claim_5a_eligible_from_loading_start_until_the_failing_step() {
 fn claim_5a_not_while_returning_docking_or_unloading() {
     let r = ruleset();
     let mut w = game_with_ore(&r, &field(ORE, 0, 0, 11), 7);
-    place_building(&mut w, "REFN", 0, refinery_cell());
-    let h = place_vehicle(&mut w, "HARV", 0, at(1, 1), 0);
+    place_building(&mut w, "REFINERY", 0, refinery_cell());
+    let h = place_vehicle(&mut w, "HARVESTER", 0, at(1, 1), 0);
     harvest_now(&mut w, h);
     until(&mut w, 300, |w| harvest::phase(w, h) == Phase::Returning).expect("returning");
     let mut saw_unload = false;
@@ -139,8 +139,8 @@ fn claim_5a_drive_on_after_an_exhausted_cell() {
     let r = ruleset();
     // A lone cell of stage 1 (one bale delivered), and a neighbour two cells on.
     let mut w = game_with_ore(&r, &[(at(0, 0), ORE, 1), (at(2, 0), ORE, 5)], 7);
-    place_building(&mut w, "REFN", 0, refinery_cell());
-    let h = place_vehicle(&mut w, "HARV", 0, at(0, 0), 0);
+    place_building(&mut w, "REFINERY", 0, refinery_cell());
+    let h = place_vehicle(&mut w, "HARVESTER", 0, at(0, 0), 0);
     harvest_now(&mut w, h);
     until(&mut w, 100, |w| total(w, h) == 1).expect("first bale");
     let mut suppressed = 0;
@@ -164,8 +164,8 @@ fn claim_5a_drive_on_after_an_exhausted_cell() {
 fn claim_5a_partial_return_ends_it() {
     let r = ruleset();
     let mut w = game_with_ore(&r, &[(at(0, 0), ORE, 1)], 7);
-    place_building(&mut w, "REFN", 0, refinery_cell());
-    let h = place_vehicle(&mut w, "HARV", 0, at(0, 0), 0);
+    place_building(&mut w, "REFINERY", 0, refinery_cell());
+    let h = place_vehicle(&mut w, "HARVESTER", 0, at(0, 0), 0);
     harvest_now(&mut w, h);
     until(&mut w, 100, |w| harvest::display_eligible(w, h)).expect("loading");
     until(&mut w, 300, |w| harvest::phase(w, h) == Phase::Returning).expect("returning");
@@ -179,8 +179,8 @@ fn claim_5a_partial_return_ends_it() {
 fn claim_5a_leaving_harvest_ends_it() {
     let r = ruleset();
     let mut w = game_with_ore(&r, &field(ORE, 0, 0, 11), 7);
-    place_building(&mut w, "REFN", 0, refinery_cell());
-    let h = place_vehicle(&mut w, "HARV", 0, at(1, 1), 0);
+    place_building(&mut w, "REFINERY", 0, refinery_cell());
+    let h = place_vehicle(&mut w, "HARVESTER", 0, at(1, 1), 0);
     harvest_now(&mut w, h);
     until(&mut w, 40, |w| harvest::phase(w, h) == Phase::Loading).expect("loading");
     // A queued replacement alone does not end it.
@@ -208,8 +208,8 @@ fn claim_5a_leaving_harvest_ends_it() {
 fn claim_5a_turning_suppresses_and_a_destination_alone_does_not() {
     let r = ruleset();
     let mut w = game_with_ore(&r, &field(ORE, 0, 0, 11), 7);
-    place_building(&mut w, "REFN", 0, refinery_cell());
-    let h = place_vehicle(&mut w, "HARV", 0, at(1, 1), 0);
+    place_building(&mut w, "REFINERY", 0, refinery_cell());
+    let h = place_vehicle(&mut w, "HARVESTER", 0, at(1, 1), 0);
     harvest_now(&mut w, h);
     until(&mut w, 40, |w| harvest::phase(w, h) == Phase::Loading).expect("loading");
     assert!(harvest::display_shown(&w, h));
@@ -235,8 +235,8 @@ fn claim_5a_turning_suppresses_and_a_destination_alone_does_not() {
 fn claim_5a_track_suppresses_only_with_a_positive_integer_step() {
     let r = ruleset();
     let mut w = game_with_ore(&r, &field(ORE, 0, 0, 11), 7);
-    place_building(&mut w, "REFN", 0, refinery_cell());
-    let h = place_vehicle(&mut w, "HARV", 0, at(1, 1), 0);
+    place_building(&mut w, "REFINERY", 0, refinery_cell());
+    let h = place_vehicle(&mut w, "HARVESTER", 0, at(1, 1), 0);
     harvest_now(&mut w, h);
     until(&mut w, 40, |w| harvest::phase(w, h) == Phase::Loading).expect("loading");
     assert!(harvest::display_shown(&w, h));
@@ -271,10 +271,10 @@ fn claim_5a_track_suppresses_only_with_a_positive_integer_step() {
 // gems included)
 #[test]
 fn claim_5a_every_harvester_and_resource_kind() {
-    for (name, o) in [("HARV", GEM), ("CHRONO", ORE), ("CHRONO", GEM)] {
+    for (name, o) in [("HARVESTER", GEM), ("CHRONO", ORE), ("CHRONO", GEM)] {
         let r = ruleset();
         let mut w = game_with_ore(&r, &field(o, 0, 0, 11), 7);
-        place_building(&mut w, "REFN", 0, refinery_cell());
+        place_building(&mut w, "REFINERY", 0, refinery_cell());
         let h = place_vehicle(&mut w, name, 0, at(1, 1), 0);
         harvest_now(&mut w, h);
         until(&mut w, 40, |w| harvest::phase(w, h) == Phase::Loading).expect("loading");
@@ -295,7 +295,7 @@ fn claim_5a_teleport_journey_and_phasing_in_suppress_it() {
     c.locomotor = Some(glasnost_rules::sim::Locomotor::Teleport);
     c.teleporter = None;
     let mut w = game_with_ore(&r, &field(ORE, 0, 0, 11), 7);
-    place_building(&mut w, "REFN", 0, refinery_cell());
+    place_building(&mut w, "REFINERY", 0, refinery_cell());
     let h = place_vehicle(&mut w, "CHRONO", 0, at(1, 1), 0);
     assert!(teleport::is_teleporter(&w, h));
     harvest_now(&mut w, h);

@@ -29,7 +29,7 @@ fn fixed_cell(
 fn claim_5_the_seize() {
     let mut w = world(|_| {});
     let l = spawn(&mut w, Kind::Vehicle, "LIFTER", 0, at(0, 0));
-    let v = spawn(&mut w, Kind::Vehicle, "VICT", 1, at(6, 0));
+    let v = spawn(&mut w, Kind::Vehicle, "QUARRY", 1, at(6, 0));
     beam(&mut w, l, v);
     assert_eq!(health(&w, v), 100, "no damage");
     assert!(lift::seized(&w, v));
@@ -55,7 +55,7 @@ fn claim_5_the_seize() {
 // spec: S-0607 claim 7: the movement point is not refreshed while the grip lasts: when the lifter moves, the gripped unit keeps flying to the point fixed at the seize
 #[test]
 fn claim_7_point_fixed_at_the_seize() {
-    let (mut w, l, v) = seized_world(|_| {}, "VICT");
+    let (mut w, l, v) = seized_world(|_| {}, "QUARRY");
     let c = fixed_cell(&w, v);
     let p = w.obj(v).unwrap().jump.as_ref().unwrap().dest;
     // The lifter is moved away without an order (an order would end the grip, claim 12).
@@ -115,7 +115,7 @@ fn order_lifter(w: &mut glasnost_sim::world::World, l: glasnost_sim::world::Obje
 fn claim_5_deselection_effect() {
     let mut w = world(|_| {});
     let l = spawn(&mut w, Kind::Vehicle, "LIFTER", 0, at(0, 0));
-    let v = spawn(&mut w, Kind::Vehicle, "VICT", 1, at(6, 0));
+    let v = spawn(&mut w, Kind::Vehicle, "QUARRY", 1, at(6, 0));
     assert!(glasnost_sim::combat::fire::shot(
         &mut w,
         l,
@@ -146,7 +146,7 @@ fn claim_3_immune_targets() {
     run(&mut w, 25);
     beam(&mut w, l, h);
     assert!(!lift::seized(&w, h), "F1: size 10 is not below damage 10");
-    let v = spawn(&mut w, Kind::Vehicle, "VICT", 1, at(5, -3));
+    let v = spawn(&mut w, Kind::Vehicle, "QUARRY", 1, at(5, -3));
     run(&mut w, 25);
     beam(&mut w, l, v);
     assert!(lift::seized(&w, v));
@@ -165,9 +165,9 @@ fn claim_3_immune_targets() {
 fn f1_size_below_damage_seizes() {
     let (w, _, v) = seized_world(
         |r| {
-            r.sim.vehicles.get_mut("VICT").unwrap().size = Some(d("9.99"));
+            r.sim.vehicles.get_mut("QUARRY").unwrap().size = Some(d("9.99"));
         },
-        "VICT",
+        "QUARRY",
     );
     assert!(lift::seized(&w, v));
 }
@@ -175,7 +175,7 @@ fn f1_size_below_damage_seizes() {
 // spec: S-0607 claims 7, 8, 15 and 17: the pull keeps the body facing; arrival drops the unit over its movement point, a free cell beside its lifter, which claim 17 finds clear: the unit descends, is set down unhurt and gets its own locomotor back
 #[test]
 fn claim_8_arrival_drops_beside_the_lifter() {
-    let (mut w, l, v) = seized_world(|_| {}, "VICT");
+    let (mut w, l, v) = seized_world(|_| {}, "QUARRY");
     let c = fixed_cell(&w, v);
     let facing = w.obj(v).unwrap().body.value(w.tick);
     let mut max_h = 0;
@@ -212,9 +212,9 @@ fn claim_8_arrival_drops_beside_the_lifter() {
 fn claim_10_no_firing() {
     let (w, l, v) = seized_world(
         |r| {
-            r.sim.vehicles.get_mut("VICT").unwrap().primary = Some("Gun".into());
+            r.sim.vehicles.get_mut("QUARRY").unwrap().primary = Some("Gun".into());
         },
-        "VICT",
+        "QUARRY",
     );
     assert_eq!(
         check::check(&w, v, Some(Target::Object(l)), 0, false),
@@ -230,8 +230,8 @@ fn claim_10_no_firing() {
 #[test]
 fn claim_10_gripped_seized_unit_deploys() {
     let (mut w, _, v) = seized_world(
-        |r| vehicle(r, "DEPV", |t| t.is_simple_deployer = Some(true)),
-        "DEPV",
+        |r| vehicle(r, "DEPLOYVAN", |t| t.is_simple_deployer = Some(true)),
+        "DEPLOYVAN",
     );
     assert_eq!(height(&w, v), 0, "gripped at height 0");
     glasnost_sim::econ::inplace::process(&mut w, v);
@@ -246,7 +246,7 @@ fn claim_10_gripped_seized_unit_deploys() {
 // spec: S-0607 claims 12, 13, 15, 17 and 20 (revision 14; scenario L3 run a): a lifter's accepted order drops the unit mid-pull; it flies to its cell centre, falls with a growing rate, finds the cell clear, descends and touches down unhurt, set down; the end of its touchdown turn restores its own locomotor
 #[test]
 fn claim_17_release_over_clear_land() {
-    let (mut w, l, v) = seized_world(|_| {}, "VICT");
+    let (mut w, l, v) = seized_world(|_| {}, "QUARRY");
     pull_over(&mut w, v, 3);
     order_lifter(&mut w, l);
     assert!(
@@ -288,7 +288,7 @@ fn claim_17_release_over_clear_land() {
 // spec: S-0607 claim 13: a grip that ends at height 0 sets the unit down with no fall; claim 20 restores it
 #[test]
 fn claim_13_set_down_at_height_zero() {
-    let (mut w, l, v) = seized_world(|_| {}, "VICT");
+    let (mut w, l, v) = seized_world(|_| {}, "QUARRY");
     assert_eq!(height(&w, v), 0);
     order_lifter(&mut w, l);
     assert!(!lift::dropped(&w, v), "not dropped");
@@ -299,7 +299,7 @@ fn claim_13_set_down_at_height_zero() {
 // spec: S-0607 claim 5 and S-0215 claim 11 (revision 67) and S-0607 claim 20 (readiness while seized is the jumpjet's moving now): a seized vehicle's movement is its jumpjet locomotor, so a set-down seized vehicle standing still in move is ready while its body turns
 #[test]
 fn claim_5_seized_turning_vehicle_is_ready() {
-    let (mut w, l, v) = seized_world(|_| {}, "VICT");
+    let (mut w, l, v) = seized_world(|_| {}, "QUARRY");
     order_lifter(&mut w, l);
     assert!(run_until(&mut w, 400, |w| {
         w.height_above_surface(v) == 0 && !glasnost_sim::occupancy::in_progress(w, v)
@@ -327,7 +327,7 @@ fn claim_5_seized_turning_vehicle_is_ready() {
 // spec: S-0607 claim 9: a seized unit ignores a new destination
 #[test]
 fn claim_9_destinations_ignored() {
-    let (mut w, l, v) = seized_world(|_| {}, "VICT");
+    let (mut w, l, v) = seized_world(|_| {}, "QUARRY");
     let c = fixed_cell(&w, v);
     glasnost_sim::econ::assign_destination(&mut w, v, Some(Target::Cell(at(10, 10))));
     run(&mut w, 1);
@@ -338,7 +338,7 @@ fn claim_9_destinations_ignored() {
 // spec: S-0607 claim 9: no destination ends the grip without a drop: the unit is set down where it is, then descends and lands unhurt
 #[test]
 fn claim_9_no_destination_sets_down() {
-    let (mut w, l, v) = seized_world(|_| {}, "VICT");
+    let (mut w, l, v) = seized_world(|_| {}, "QUARRY");
     pull_over(&mut w, v, 4);
     glasnost_sim::econ::assign_destination(&mut w, v, None);
     run(&mut w, 1);
@@ -355,7 +355,7 @@ fn claim_9_no_destination_sets_down() {
 // spec: S-0607 claim 17 and S-0504 claims 4 and 5: a drop onto blocked water sets the unit sinking; its death is credited to the dropper
 #[test]
 fn claim_17_blocked_water_sinks() {
-    let (mut w, l, v) = seized_world(|_| {}, "VICT");
+    let (mut w, l, v) = seized_world(|_| {}, "QUARRY");
     let cells: Vec<_> = (1..=5)
         .flat_map(|x| (-1..=1).map(move |y| at(x, y)))
         .collect();
@@ -377,7 +377,7 @@ fn claim_17_blocked_water_sinks() {
 // spec: S-0607 claim 16: infantry underneath are removed without death effects, credited to the dropper; claim 17 then finds the cell clear
 #[test]
 fn claim_16_infantry_underneath_are_erased() {
-    let (mut w, l, v) = seized_world(|_| {}, "VICT");
+    let (mut w, l, v) = seized_world(|_| {}, "QUARRY");
     let i = spawn(&mut w, Kind::Infantry, "TROOPER", 1, at(3, 0));
     pull_over(&mut w, v, 3);
     order_lifter(&mut w, l);
@@ -412,7 +412,7 @@ fn drop_on_blocker(
     l: glasnost_sim::world::ObjectId,
     v: glasnost_sim::world::ObjectId,
 ) {
-    spawn(w, Kind::Vehicle, "VICT", 0, at(3, 0));
+    spawn(w, Kind::Vehicle, "QUARRY", 0, at(3, 0));
     pull_over(w, v, 3);
     order_lifter(w, l);
     assert!(run_until(w, 400, |w| !lift::dropped(w, v)));
@@ -421,10 +421,10 @@ fn drop_on_blocker(
 // spec: S-0607 claim 18 and quirks.lift_impact_removes_survivor: a unit that survives both detonations is removed with the switch on; with it off it stays in play, set down, and claim 20 restores it
 #[test]
 fn quirk_lift_impact_removes_survivor_both_positions() {
-    let (mut w, l, v) = seized_world(armoured(true), "VICT");
+    let (mut w, l, v) = seized_world(armoured(true), "QUARRY");
     drop_on_blocker(&mut w, l, v);
     assert!(w.obj(v).is_none(), "on: removed");
-    let (mut w, l, v) = seized_world(armoured(false), "VICT");
+    let (mut w, l, v) = seized_world(armoured(false), "QUARRY");
     drop_on_blocker(&mut w, l, v);
     assert!(w.obj(v).is_some(), "off: stays in play");
     assert_eq!(health(&w, v), 100);
@@ -434,7 +434,7 @@ fn quirk_lift_impact_removes_survivor_both_positions() {
 // spec: S-0607 claim 20 (revision 14, the first order after touchdown; scenario L11 parts a and c): a set-down unit in guard is restored at the end of its landing turn with no order, and one move order given after touchdown moves it with its own locomotor
 #[test]
 fn claim_20_restored_at_landing_first_order_moves() {
-    let (mut w, l, v) = seized_world(|_| {}, "VICT");
+    let (mut w, l, v) = seized_world(|_| {}, "QUARRY");
     pull_over(&mut w, v, 4);
     glasnost_sim::econ::assign_destination(&mut w, v, None);
     assert!(
@@ -457,8 +457,8 @@ fn claim_20_restored_at_landing_first_order_moves() {
 // spec: S-0607 claim 13: the stop on dropping clears the dropped unit's destination, route and target, breaks off its contact and deselects it
 #[test]
 fn claim_13_stop_on_dropping() {
-    let (mut w, l, v) = seized_world(|_| {}, "VICT");
-    let other = spawn(&mut w, Kind::Vehicle, "VICT", 0, at(0, 6));
+    let (mut w, l, v) = seized_world(|_| {}, "QUARRY");
+    let other = spawn(&mut w, Kind::Vehicle, "QUARRY", 0, at(0, 6));
     pull_over(&mut w, v, 3);
     if let Some(o) = w.obj_mut(v) {
         o.target = Some(Target::Object(other));
@@ -484,7 +484,7 @@ fn claim_13_stop_on_dropping() {
 // spec: S-0607 claim 15: while seized and crashing the target height is 0 in every update (not the ordinary crash's -5), and the rate starts afresh at every seize
 #[test]
 fn claim_15_crash_target_height_zero() {
-    let (mut w, l, v) = seized_world(|_| {}, "VICT");
+    let (mut w, l, v) = seized_world(|_| {}, "QUARRY");
     pull_over(&mut w, v, 3);
     order_lifter(&mut w, l);
     assert!(run_until(&mut w, 40, |w| lift::dropped(w, v)));
@@ -512,7 +512,7 @@ fn claim_18_removed_survivor_credited_once() {
                 armoured(true)(r);
                 r.globals.quirks.lift_impact_double_credit = double;
             },
-            "VICT",
+            "QUARRY",
         );
         drop_on_blocker(&mut w, l, v);
         assert!(w.obj(v).is_none(), "removed");
@@ -521,7 +521,7 @@ fn claim_18_removed_survivor_credited_once() {
     }
 }
 
-/// A world whose falling damage kills VICT outright (F2 with the type's
+/// A world whose falling damage kills QUARRY outright (F2 with the type's
 /// strength and a multiplier of 1), with the switch `double` for
 /// quirks.lift_impact_double_credit.
 fn deadly(double: bool) -> impl FnOnce(&mut glasnost_rules::schema::Ruleset) {
@@ -529,7 +529,7 @@ fn deadly(double: bool) -> impl FnOnce(&mut glasnost_rules::schema::Ruleset) {
         r.sim.general.falling_damage_multiplier = Some(d("1.0"));
         r.sim.general.current_strength_damage = Some(false);
         r.globals.quirks.lift_impact_double_credit = double;
-        r.sim.vehicles.get_mut("VICT").unwrap().cost = Some(500);
+        r.sim.vehicles.get_mut("QUARRY").unwrap().cost = Some(500);
     }
 }
 
@@ -538,7 +538,7 @@ fn deadly(double: bool) -> impl FnOnce(&mut glasnost_rules::schema::Ruleset) {
 fn quirk_lift_impact_double_credit_both_positions() {
     let mut tallies = Vec::new();
     for double in [true, false] {
-        let (mut w, l, v) = seized_world(deadly(double), "VICT");
+        let (mut w, l, v) = seized_world(deadly(double), "QUARRY");
         drop_on_blocker(&mut w, l, v);
         assert!(w.obj(v).is_none_or(|o| o.health <= 0), "killed");
         run(&mut w, 5);
@@ -556,7 +556,7 @@ fn quirk_lift_impact_double_credit_both_positions() {
     assert_eq!(on.2, 2 * off.2, "on: the score is doubled");
 }
 
-/// VICT with room for passengers and one TROOPER of house 1 aboard.
+/// QUARRY with room for passengers and one TROOPER of house 1 aboard.
 fn loaded(
     w: &mut glasnost_sim::world::World,
     v: glasnost_sim::world::ObjectId,
@@ -575,14 +575,14 @@ fn claim_18_passengers_of_a_dropped_transport() {
     let play = |kill: bool, aboard: bool| {
         let (mut w, l, v) = seized_world(
             |r| {
-                r.sim.vehicles.get_mut("VICT").unwrap().passengers = Some(3);
+                r.sim.vehicles.get_mut("QUARRY").unwrap().passengers = Some(3);
                 if kill {
                     deadly(false)(r);
                 } else {
                     armoured(true)(r);
                 }
             },
-            "VICT",
+            "QUARRY",
         );
         let p = aboard.then(|| loaded(&mut w, v));
         drop_on_blocker(&mut w, l, v);
@@ -624,12 +624,12 @@ fn f2_falling_damage() {
             r.sim.general.current_strength_damage = Some(current);
         }
     };
-    let (mut w, l, v) = seized_world(quarter(true), "VICT");
+    let (mut w, l, v) = seized_world(quarter(true), "QUARRY");
     w.obj_mut(v).unwrap().health = 80;
     drop_on_blocker(&mut w, l, v);
     // Two detonations of trunc(80 × 0.25) = 20 at the unit's own point.
     assert_eq!(health(&w, v), 40);
-    let (mut w, l, v) = seized_world(quarter(false), "VICT");
+    let (mut w, l, v) = seized_world(quarter(false), "QUARRY");
     w.obj_mut(v).unwrap().health = 80;
     drop_on_blocker(&mut w, l, v);
     // The type's strength 100: two of 25.
@@ -639,7 +639,7 @@ fn f2_falling_damage() {
 // spec: S-0607 claim 2: a new hit by a firer that already grips this very target does nothing
 #[test]
 fn claim_2_hit_on_the_gripped_target_does_nothing() {
-    let (mut w, l, v) = seized_world(|_| {}, "VICT");
+    let (mut w, l, v) = seized_world(|_| {}, "QUARRY");
     pull_over(&mut w, v, 4);
     run(&mut w, 25);
     beam(&mut w, l, v);
@@ -650,7 +650,7 @@ fn claim_2_hit_on_the_gripped_target_does_nothing() {
 // spec: S-0607 claims 2 and 12: a new seizing hit ends the current grip before the target is tested, even when the target is immune; the dropped unit falls; the firer keeps its target
 #[test]
 fn claim_2_new_hit_at_an_immune_target_drops() {
-    let (mut w, l, v) = seized_world(|_| {}, "VICT");
+    let (mut w, l, v) = seized_world(|_| {}, "QUARRY");
     let i = spawn(&mut w, Kind::Infantry, "TROOPER", 1, at(0, 4));
     pull_over(&mut w, v, 3);
     assert!(glasnost_sim::combat::fire::shot(
@@ -673,8 +673,8 @@ fn claim_2_new_hit_at_an_immune_target_drops() {
 // spec: S-0607 claim 5 and State and ordering: the firer's old gripped unit is released, and starts its fall, in the same tick in which the new unit is seized
 #[test]
 fn claim_5_second_seize_drops_the_first() {
-    let (mut w, l, v) = seized_world(|_| {}, "VICT");
-    let v2 = spawn(&mut w, Kind::Vehicle, "VICT", 1, at(0, 6));
+    let (mut w, l, v) = seized_world(|_| {}, "QUARRY");
+    let v2 = spawn(&mut w, Kind::Vehicle, "QUARRY", 1, at(0, 6));
     pull_over(&mut w, v, 3);
     run(&mut w, 25);
     assert!(glasnost_sim::combat::fire::shot(
@@ -691,7 +691,7 @@ fn claim_5_second_seize_drops_the_first() {
 // spec: S-0607 claim 12: the gripped unit leaving play ends the grip and clears the lifter's target
 #[test]
 fn claim_12_gripped_unit_leaves_play() {
-    let (mut w, l, v) = seized_world(|_| {}, "VICT");
+    let (mut w, l, v) = seized_world(|_| {}, "QUARRY");
     run(&mut w, 10);
     glasnost_sim::objects::remove(&mut w, v);
     assert!(lift::gripped_unit(&w, l).is_none());
@@ -701,8 +701,8 @@ fn claim_12_gripped_unit_leaves_play() {
 // spec: S-0607 claims 12 and 14: a mobile lifter that leaves play drops its unit just before; the unit keeps the dropper house, which takes the credit
 #[test]
 fn claim_14_lifter_leaves_play() {
-    let (mut w, l, v) = seized_world(|_| {}, "VICT");
-    spawn(&mut w, Kind::Vehicle, "VICT", 0, at(3, 0));
+    let (mut w, l, v) = seized_world(|_| {}, "QUARRY");
+    spawn(&mut w, Kind::Vehicle, "QUARRY", 0, at(3, 0));
     pull_over(&mut w, v, 3);
     glasnost_sim::objects::remove(&mut w, l);
     assert!(lift::dropped(&w, v));
@@ -724,7 +724,7 @@ fn claim_6_non_human_houses_queue_hunt() {
     ] {
         let mut w = testkit::game_with_non_players(&ruleset(), SIZE, 1);
         let l = spawn(&mut w, Kind::Vehicle, "LIFTER", 0, at(0, 0));
-        let v = spawn(&mut w, Kind::Vehicle, "VICT", house, at(6, 0));
+        let v = spawn(&mut w, Kind::Vehicle, "QUARRY", house, at(6, 0));
         assert!(glasnost_sim::combat::fire::shot(
             &mut w,
             l,
@@ -743,8 +743,8 @@ fn claim_6_non_human_houses_queue_hunt() {
 // spec: S-0607 claim 11: a gripping lifter with a live wave gets rearming against a non-building target other than its gripped unit
 #[test]
 fn claim_11_rearming_while_gripping() {
-    let (mut w, l, v) = seized_world(|_| {}, "VICT");
-    let other = spawn(&mut w, Kind::Vehicle, "VICT", 1, at(0, 5));
+    let (mut w, l, v) = seized_world(|_| {}, "QUARRY");
+    let other = spawn(&mut w, Kind::Vehicle, "QUARRY", 1, at(0, 5));
     assert!(lift::wave_alive(&w, l), "the shot made a wave");
     run(&mut w, 25);
     assert_eq!(
@@ -765,7 +765,7 @@ fn claim_11_gripped_unit_rearming_with_any_weapon() {
         |r| {
             r.sim.vehicles.get_mut("LIFTER").unwrap().secondary = Some("Doom".into());
         },
-        "VICT",
+        "QUARRY",
     );
     pull_over(&mut w, v, 3);
     assert!(height(&w, v) > 300, "the gripped unit is airborne");
@@ -781,15 +781,15 @@ fn claim_11_gripped_unit_rearming_with_any_weapon() {
 // spec: S-0607 claim 11 and S-0301 claim 9 (grip refusals within rank 4, r23): the magnetic beam's rearming answer against a target other than the gripped unit comes after the target's layer and projectile tests, so against an airborne target the beam cannot hit, that refusal wins
 #[test]
 fn claim_11_beam_answer_after_the_layer_tests() {
-    let (mut w, l, _v) = seized_world(|_| {}, "VICT");
+    let (mut w, l, _v) = seized_world(|_| {}, "QUARRY");
     assert!(lift::wave_alive(&w, l), "the shot made a wave");
     // A second lifter lifts another vehicle into the air.
     let l2 = spawn(&mut w, Kind::Vehicle, "LIFTER", 0, at(0, 6));
-    let v2 = spawn(&mut w, Kind::Vehicle, "VICT", 1, at(6, 6));
+    let v2 = spawn(&mut w, Kind::Vehicle, "QUARRY", 1, at(6, 6));
     beam(&mut w, l2, v2);
     assert!(lift::grips(&w, l2, v2));
     assert!(run_until(&mut w, 200, |w| height(w, v2) > 300), "airborne");
-    let ground = spawn(&mut w, Kind::Vehicle, "VICT", 1, at(0, 4));
+    let ground = spawn(&mut w, Kind::Vehicle, "QUARRY", 1, at(0, 4));
     assert_eq!(
         check::check(&w, l, Some(Target::Object(ground)), 0, false),
         Answer::Rearming,
@@ -807,7 +807,7 @@ fn claim_11_beam_answer_after_the_layer_tests() {
 fn claim_21_f3_only_at_creation() {
     let mut w = world(|_| {});
     let l = spawn(&mut w, Kind::Vehicle, "LIFTER", 0, at(0, 0));
-    let v = spawn(&mut w, Kind::Vehicle, "VICT", 1, at(1, 0));
+    let v = spawn(&mut w, Kind::Vehicle, "QUARRY", 1, at(1, 0));
     let c = at(0, 0);
     w.obj_mut(l).unwrap().target = Some(Target::Object(v));
     lift::shot(&mut w, l, Target::Object(v), pos_at(c, 0), pos_at(c, 300));
@@ -828,7 +828,7 @@ fn pos_at(c: glasnost_map::CellXY, dx: i32) -> Pos {
 fn f3_wave_distance_threshold() {
     let mut w = world(|_| {});
     let l = spawn(&mut w, Kind::Vehicle, "LIFTER", 0, at(0, 0));
-    let v = spawn(&mut w, Kind::Vehicle, "VICT", 1, at(1, 0));
+    let v = spawn(&mut w, Kind::Vehicle, "QUARRY", 1, at(1, 0));
     let c = at(0, 0);
     w.obj_mut(l).unwrap().target = Some(Target::Object(v));
     lift::shot(&mut w, l, Target::Object(v), pos_at(c, 0), pos_at(c, 239));
@@ -842,7 +842,7 @@ fn f3_wave_distance_threshold() {
 fn f3_wrapped_negative_sum() {
     let mut w = world(|_| {});
     let l = spawn(&mut w, Kind::Vehicle, "LIFTER", 0, at(0, 0));
-    let v = spawn(&mut w, Kind::Vehicle, "VICT", 1, at(1, 0));
+    let v = spawn(&mut w, Kind::Vehicle, "QUARRY", 1, at(1, 0));
     let c = at(0, 0);
     w.obj_mut(l).unwrap().target = Some(Target::Object(v));
     // 46341 squared is above the largest signed 32-bit value and wraps negative.
@@ -861,7 +861,7 @@ fn f3_wrapped_negative_sum() {
 fn f4_wave_fade() {
     let mut w = world(|_| {});
     let l = spawn(&mut w, Kind::Vehicle, "LIFTER", 0, at(0, 0));
-    let v = spawn(&mut w, Kind::Vehicle, "VICT", 1, at(1, 0));
+    let v = spawn(&mut w, Kind::Vehicle, "QUARRY", 1, at(1, 0));
     let c = at(0, 0);
     w.obj_mut(l).unwrap().target = Some(Target::Object(v));
     lift::shot(&mut w, l, Target::Object(v), pos_at(c, 0), pos_at(c, 300));
@@ -901,7 +901,7 @@ fn f4_wave_fade() {
 fn claim_21_wave_in_the_update_order() {
     let mut w = world(|_| {});
     let l = spawn(&mut w, Kind::Vehicle, "LIFTER", 0, at(0, 0));
-    let v = spawn(&mut w, Kind::Vehicle, "VICT", 1, at(1, 0));
+    let v = spawn(&mut w, Kind::Vehicle, "QUARRY", 1, at(1, 0));
     let c = at(0, 0);
     w.obj_mut(l).unwrap().target = Some(Target::Object(v));
     lift::shot(&mut w, l, Target::Object(v), pos_at(c, 0), pos_at(c, 300));
@@ -934,7 +934,7 @@ fn claim_21_wave_in_the_update_order() {
 fn claim_21_firer_off_the_map_ends_the_wave() {
     let mut w = world(|_| {});
     let l = spawn(&mut w, Kind::Vehicle, "LIFTER", 0, at(0, 0));
-    let v = spawn(&mut w, Kind::Vehicle, "VICT", 1, at(1, 0));
+    let v = spawn(&mut w, Kind::Vehicle, "QUARRY", 1, at(1, 0));
     let c = at(0, 0);
     w.obj_mut(l).unwrap().target = Some(Target::Object(v));
     lift::shot(&mut w, l, Target::Object(v), pos_at(c, 0), pos_at(c, 300));
@@ -950,7 +950,7 @@ fn claim_21_firer_off_the_map_ends_the_wave() {
 /// A ruleset tweak: the seizing warhead names `loco` (None: no key).
 fn mag_locomotor(loco: Option<&'static str>) -> impl FnOnce(&mut glasnost_rules::schema::Ruleset) {
     move |r| {
-        r.sim.warheads.get_mut("MAG").unwrap().locomotor = loco.map(str::to_owned);
+        r.sim.warheads.get_mut("MAGNETISM").unwrap().locomotor = loco.map(str::to_owned);
     }
 }
 
@@ -960,7 +960,7 @@ fn claim_22_cannot_stand_in_does_not_seize() {
     for loco in ["hover", "mech", "fly", "rocket", "tunnel", "unknown"] {
         let mut w = world(mag_locomotor(Some(loco)));
         let l = spawn(&mut w, Kind::Vehicle, "LIFTER", 0, at(0, 0));
-        let v = spawn(&mut w, Kind::Vehicle, "VICT", 1, at(6, 0));
+        let v = spawn(&mut w, Kind::Vehicle, "QUARRY", 1, at(6, 0));
         order_move(&mut w, v, at(6, 6));
         run(&mut w, 3);
         beam(&mut w, l, v);
@@ -981,18 +981,18 @@ fn claim_22_cannot_stand_in_does_not_seize() {
 fn claim_22_cannot_stand_in_releases_the_previous_victim() {
     let (mut w, l, v) = seized_world(
         |r| {
-            let mut h = r.sim.warheads["MAG"].clone();
+            let mut h = r.sim.warheads["MAGNETISM"].clone();
             h.locomotor = Some("hover".into());
-            r.sim.warheads.insert("MAGH".into(), h);
+            r.sim.warheads.insert("MAGNETHEAD".into(), h);
             let mut wp = r.sim.weapons["MagBeam"].clone();
-            wp.warhead = Some("MAGH".into());
+            wp.warhead = Some("MAGNETHEAD".into());
             r.sim.weapons.insert("MagHover".into(), wp);
             r.sim.vehicles.get_mut("LIFTER").unwrap().secondary = Some("MagHover".into());
         },
-        "VICT",
+        "QUARRY",
     );
     pull_over(&mut w, v, 3);
-    let other = spawn(&mut w, Kind::Vehicle, "VICT", 1, at(0, 4));
+    let other = spawn(&mut w, Kind::Vehicle, "QUARRY", 1, at(0, 4));
     attack(&mut w, l, other);
     assert!(glasnost_sim::combat::fire::shot(
         &mut w,
@@ -1006,7 +1006,7 @@ fn claim_22_cannot_stand_in_releases_the_previous_victim() {
     assert!(!lift::seized(&w, other));
 }
 
-/// Drops the victim over a cell holding a TROOPER first and a VICT after
+/// Drops the victim over a cell holding a TROOPER first and a QUARRY after
 /// it in the ground list; the impact warheads do no damage.
 fn tail_scene(
     erase_tail: bool,
@@ -1021,9 +1021,9 @@ fn tail_scene(
             armoured(true)(r);
             r.globals.quirks.lift_drop_erases_cell_tail = erase_tail;
         },
-        "VICT",
+        "QUARRY",
     );
-    let t = spawn(&mut w, Kind::Vehicle, "VICT", 1, at(3, 0));
+    let t = spawn(&mut w, Kind::Vehicle, "QUARRY", 1, at(3, 0));
     let i = spawn(&mut w, Kind::Infantry, "TROOPER", 1, at(3, 0));
     let list = w
         .cells
@@ -1064,7 +1064,7 @@ fn quirk_lift_deck_impact_reads_ground_both_positions() {
     for on in [true, false] {
         let (mut w, l, v) = seized_world(
             move |r| r.globals.quirks.lift_deck_impact_reads_ground = on,
-            "VICT",
+            "QUARRY",
         );
         let i = spawn(&mut w, Kind::Infantry, "TROOPER", 1, at(3, 0));
         let k = w.cells.idx(at(3, 0)).unwrap();
@@ -1084,7 +1084,7 @@ fn plane_rules(r: &mut glasnost_rules::schema::Ruleset) {
     r.globals.quirks.lift_impact_removes_survivor = false;
     r.sim.general.falling_damage_multiplier = Some(d("0.25"));
     r.sim.general.current_strength_damage = Some(false);
-    let mut t = r.sim.vehicles["VICT"].clone();
+    let mut t = r.sim.vehicles["QUARRY"].clone();
     t.crashable = Some(true);
     r.registries
         .entry("aircraft".into())
@@ -1098,7 +1098,7 @@ fn plane_rules(r: &mut glasnost_rules::schema::Ruleset) {
 fn claim_19_dropped_aircraft() {
     let mut w = world(plane_rules);
     let l = spawn(&mut w, Kind::Vehicle, "LIFTER", 0, at(0, 0));
-    let v = spawn(&mut w, Kind::Vehicle, "VICT", 1, at(6, 0));
+    let v = spawn(&mut w, Kind::Vehicle, "QUARRY", 1, at(6, 0));
     beam(&mut w, l, v);
     drop_on_blocker(&mut w, l, v);
     // The crushing detonation does nothing: one demolition hit of 25.
@@ -1113,7 +1113,7 @@ fn claim_19_dropped_aircraft() {
     assert_eq!(health(&w, p), 50, "aircraft");
 }
 
-/// A resource-gathering vehicle type HARV that drives temporarily
+/// A resource-gathering vehicle type HARVESTER that drives temporarily
 /// (S-0417 claim 5): `moving` keeps a locomotor destination point.
 fn temporary_harvester(
     moving: bool,
@@ -1123,10 +1123,10 @@ fn temporary_harvester(
     glasnost_sim::world::ObjectId,
 ) {
     let mut w = world(|r| {
-        vehicle(r, "HARV", |t| t.econ.resource_gatherer = Some(true));
+        vehicle(r, "HARVESTER", |t| t.econ.resource_gatherer = Some(true));
     });
     let l = spawn(&mut w, Kind::Vehicle, "LIFTER", 0, at(0, 0));
-    let h = spawn(&mut w, Kind::Vehicle, "HARV", 1, at(6, 0));
+    let h = spawn(&mut w, Kind::Vehicle, "HARVESTER", 1, at(6, 0));
     // A harvester whose own locomotor is not driving: the temporary
     // driving locomotor replaces it, as on a factory exit.
     w.obj_mut(h).unwrap().drive = None;

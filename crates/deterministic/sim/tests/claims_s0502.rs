@@ -49,7 +49,7 @@ fn cruiser(w: &mut World, name: &str, kind: Kind) -> ObjectId {
 fn claim_1_fields_and_defaults() {
     let w = game();
     let mut c = w.clone();
-    let u = put(&mut c, "JJ", Kind::Infantry, 0, 0, 0);
+    let u = put(&mut c, "ROCKETEER", Kind::Infantry, 0, 0, 0);
     let f = jump::fields(&c, u).unwrap();
     assert_eq!(
         (f.speed, f.height, f.deviation, f.turn_field),
@@ -58,17 +58,17 @@ fn claim_1_fields_and_defaults() {
     assert!(f.accel.eq_num(fl(&w, 2)) && f.climb.eq_num(fl(&w, 5)) && f.crash.eq_num(fl(&w, 6)));
     // A type that sets no field has the defaults; a small height is raised to 208.
     let mut r = ruleset();
-    r.sim.vehicles.get_mut("JV").unwrap().jumpjet_height = Some(100);
-    let bare = r.sim.vehicles.get_mut("DEPN").unwrap();
+    r.sim.vehicles.get_mut("SKYCAR").unwrap().jumpjet_height = Some(100);
+    let bare = r.sim.vehicles.get_mut("DEPLOYNORMAL").unwrap();
     *bare = glasnost_rules::sim::UnitType {
         locomotor: Some(glasnost_rules::sim::Locomotor::Jumpjet),
         ..Default::default()
     };
     let mut w = testkit::game_with(&r, SIZE, 7);
     testkit::run(&mut w, 4);
-    let low = put(&mut w, "JV", Kind::Vehicle, 0, 0, 0);
+    let low = put(&mut w, "SKYCAR", Kind::Vehicle, 0, 0, 0);
     assert_eq!(jump::fields(&w, low).unwrap().height, 208);
-    let d = put(&mut w, "DEPN", Kind::Vehicle, 0, 2, 0);
+    let d = put(&mut w, "DEPLOYNORMAL", Kind::Vehicle, 0, 2, 0);
     let f = jump::fields(&w, d).unwrap();
     assert_eq!(
         (f.speed, f.height, f.deviation, f.turn_field),
@@ -87,8 +87,8 @@ fn claim_1_fields_and_defaults() {
 #[test]
 fn claim_3_idle_jumpjets_take_no_update() {
     let mut w = game();
-    let g = put(&mut w, "JJ", Kind::Infantry, 0, -4, 0);
-    let h = put(&mut w, "JJ", Kind::Infantry, 0, 4, 0);
+    let g = put(&mut w, "ROCKETEER", Kind::Infantry, 0, -4, 0);
+    let h = put(&mut w, "ROCKETEER", Kind::Infantry, 0, 4, 0);
     jump::start_in_flight(&mut w, h, Phase::Hovering, 500);
     let before = (j(&w, g).clone(), j(&w, h).clone(), pos(&w, h));
     testkit::run(&mut w, 30);
@@ -106,7 +106,7 @@ fn claim_3_idle_jumpjets_take_no_update() {
 #[test]
 fn claim_5_take_off() {
     let mut w = game();
-    let u = put(&mut w, "JJ", Kind::Infantry, 0, -8, 0);
+    let u = put(&mut w, "ROCKETEER", Kind::Infantry, 0, -8, 0);
     let t0 = w.tick;
     go(&mut w, u, at(2, 0));
     assert!(jump::moving(&w, u) && phase(&w, u) == Phase::Grounded);
@@ -131,7 +131,7 @@ fn claim_5_take_off() {
 #[test]
 fn claim_6_f1_speed() {
     let mut w = game();
-    let u = cruiser(&mut w, "JJ", Kind::Infantry);
+    let u = cruiser(&mut w, "ROCKETEER", Kind::Infantry);
     set_speeds(&mut w, u, (0, 1), (14, 1));
     let mut seen = Vec::new();
     for _ in 0..9 {
@@ -171,9 +171,9 @@ fn claim_6_f1_speed() {
 #[test]
 fn claim_7_ascending_thresholds() {
     for (name, kind, quarter) in [
-        ("JJ", Kind::Infantry, 125),
+        ("ROCKETEER", Kind::Infantry, 125),
         ("BALLOON", Kind::Vehicle, 250),
-        ("JV", Kind::Vehicle, 125),
+        ("SKYCAR", Kind::Vehicle, 125),
     ] {
         let mut w = game();
         let u = put(&mut w, name, kind, 0, -8, 0);
@@ -196,7 +196,7 @@ fn claim_7_ascending_thresholds() {
 fn claim_7_own_cell_early_cruise() {
     let mut w = game();
     // An entering vehicle keeps the exact ordered point (claim 16), so its accepted point is in its own cell.
-    let u = put(&mut w, "JV", Kind::Vehicle, 0, 0, 0);
+    let u = put(&mut w, "SKYCAR", Kind::Vehicle, 0, 0, 0);
     let b = put(&mut w, "BALLOON", Kind::Vehicle, 0, 4, 0);
     go_here_entering(&mut w, u);
     go(&mut w, b, at(4, 0));
@@ -234,7 +234,7 @@ fn claim_7_own_cell_early_cruise() {
 #[test]
 fn claim_8_ground_hold() {
     let mut w = game();
-    let u = put(&mut w, "JJ", Kind::Infantry, 0, -8, 0);
+    let u = put(&mut w, "ROCKETEER", Kind::Infantry, 0, -8, 0);
     go(&mut w, u, at(8, 0));
     let start = pos(&w, u);
     let mut first_sideways = None;

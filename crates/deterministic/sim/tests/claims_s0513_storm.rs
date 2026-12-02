@@ -292,7 +292,7 @@ fn claim18_debris_follows_the_top_corner_witness_not_the_centre_nearest_unit() {
 }
 
 /// Whether a strike at the cell offset `strike` makes storm debris when an
-/// `AUXB` building of foundation `found` (top-left cell (0, 0), one hit from
+/// `AUXILIARY` building of foundation `found` (top-left cell (0, 0), one hit from
 /// death) and a sturdy infantry unit at in-cell offset `walker_at` of the
 /// cell offset `walker_cell` share the struck cell. Debris follows only a
 /// pre-damage witness that is not infantry, so no debris means the infantry
@@ -305,7 +305,7 @@ fn building_strike_debris(
 ) -> bool {
     let mut r = ruleset();
     {
-        let b = r.sim.buildings.get_mut("AUXB").unwrap();
+        let b = r.sim.buildings.get_mut("AUXILIARY").unwrap();
         b.strength = Some(40);
         b.foundation = Some(found);
     }
@@ -330,7 +330,7 @@ fn building_strike_debris(
         .unwrap()
         .beh
         .force(glasnost_sim::rules::Behaviour::Sleep, t, stale);
-    let bld = spawn(&mut w, "AUXB", BETA, 0, 0);
+    let bld = spawn(&mut w, "AUXILIARY", BETA, 0, 0);
     let base = at(walker_cell.0, walker_cell.1);
     let o = w.obj_mut(walker).unwrap();
     o.pos.x = base.x * 256 + walker_at.0;
@@ -389,12 +389,12 @@ fn claim18_a_building_is_listed_in_every_actual_foundation_cell() {
     // spec: S-0209 claim 13 and S-0513 claim 18 (an on-map ground-layer building is listed in every actual foundation cell of S-0406 claim 2, not only its anchor; a missing cell of an irregular foundation does not list it)
     let mut r = ruleset();
     {
-        let b = r.sim.buildings.get_mut("AUXB").unwrap();
+        let b = r.sim.buildings.get_mut("AUXILIARY").unwrap();
         b.foundation = Some([3, 3]);
         b.foundation_refinery = Some(true);
     }
     let mut w = game(&r);
-    let bld = spawn(&mut w, "AUXB", BETA, 0, 0);
+    let bld = spawn(&mut w, "AUXILIARY", BETA, 0, 0);
     for dx in 0..3 {
         for dy in 0..3 {
             let listed = w.cells.list(at(dx, dy), glasnost_sim::world::Layer::Ground);

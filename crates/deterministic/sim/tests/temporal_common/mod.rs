@@ -56,19 +56,19 @@ fn chrono(damage: i32) -> WeaponType {
         range: Some(d("40")),
         speed: Some(100),
         projectile: Some("Bullet".into()),
-        warhead: Some("TEMP".into()),
+        warhead: Some("TEMPORAL".into()),
         ..Default::default()
     }
 }
 
 /// The ruleset: ERASER (raw damage 30, trainable, cost 1000), ERASER2 (20),
-/// VICT (a vehicle of strength 100, cost 500), the transports GUNNER (a
+/// QUARRY (a vehicle of strength 100, cost 500), the transports GUNNER (a
 /// gunner transport for 2) and OPEN (open-topped, for 2), the animations
 /// WARP (the warp-away) and SPARK (the sparkle) and the warp distance 3.
 pub fn ruleset() -> Ruleset {
     let mut r = testkit::combat_ruleset();
     r.sim.warheads.insert(
-        "TEMP".into(),
+        "TEMPORAL".into(),
         WarheadType {
             temporal: Some(true),
             verses: Some(vec![d("0.1"); 11]),
@@ -84,7 +84,7 @@ pub fn ruleset() -> Ruleset {
     });
     infantry(&mut r, "ERASER2", |t| t.primary = Some("Chrono2".into()));
     infantry(&mut r, "BYSTANDER", |_| {});
-    vehicle(&mut r, "VICT", |t| t.cost = Some(500));
+    vehicle(&mut r, "QUARRY", |t| t.cost = Some(500));
     vehicle(&mut r, "GUNNER", |t| {
         t.passengers = Some(2);
         t.size_limit = Some(d("2"));

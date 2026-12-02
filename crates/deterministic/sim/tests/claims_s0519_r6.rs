@@ -17,7 +17,7 @@ use terror_common::*;
 
 fn sabotage(w: &mut World, target: ObjectId) -> ObjectId {
     let cell = w.obj(target).unwrap().pos.cell();
-    let s = quiet(w, Kind::Infantry, "SABO", 0, cell);
+    let s = quiet(w, Kind::Infantry, "SABOTEUR", 0, cell);
     let (tick, stale) = (w.tick, w.rules().quirks.stale_suspended_revert);
     let o = w.obj_mut(s).unwrap();
     o.beh.force(Behaviour::Sabotage, tick, stale);
@@ -28,7 +28,7 @@ fn sabotage(w: &mut World, target: ObjectId) -> ObjectId {
 /// A quiet world with one enemy building, the charge delay absent (*L* = 13).
 fn charged() -> (World, ObjectId) {
     let mut w = world(|r| r.sim.general.c4_delay = None);
-    let b = quiet(&mut w, Kind::Building, "BLDG", 1, at(0, 0));
+    let b = quiet(&mut w, Kind::Building, "EDIFICE", 1, at(0, 0));
     let s = sabotage(&mut w, b);
     assert!(bomb::charge_arrival(&mut w, s));
     (w, b)
@@ -85,8 +85,8 @@ fn f6_the_flash_step() {
 /// only draw.
 fn marked() -> (World, ObjectId, ObjectId) {
     let mut w = world(|_| {});
-    let b = quiet(&mut w, Kind::Building, "BLDG", 1, at(0, 0));
-    let d = quiet(&mut w, Kind::Vehicle, "DESIG", 0, at(-6, 0));
+    let b = quiet(&mut w, Kind::Building, "EDIFICE", 1, at(0, 0));
+    let d = quiet(&mut w, Kind::Vehicle, "MARKER", 0, at(-6, 0));
     w.strike.strikes.insert(
         d,
         Strike {
@@ -234,10 +234,10 @@ fn claim_26_the_factors() {
 #[test]
 fn claim_26_restart_by_start_and_redirect_not_by_a_shared_mark() {
     let mut w = world(|_| {});
-    let a = quiet(&mut w, Kind::Building, "BLDG", 1, at(0, 0));
-    let b = quiet(&mut w, Kind::Building, "BLDG", 1, at(4, 4));
-    let d = quiet(&mut w, Kind::Vehicle, "DESIG", 0, at(-6, 0));
-    let d2 = quiet(&mut w, Kind::Vehicle, "DESIG", 0, at(-6, 2));
+    let a = quiet(&mut w, Kind::Building, "EDIFICE", 1, at(0, 0));
+    let b = quiet(&mut w, Kind::Building, "EDIFICE", 1, at(4, 4));
+    let d = quiet(&mut w, Kind::Vehicle, "MARKER", 0, at(-6, 0));
+    let d2 = quiet(&mut w, Kind::Vehicle, "MARKER", 0, at(-6, 2));
     testkit::run(&mut w, 2);
     let t = w.tick;
     designate(&mut w, d, a);

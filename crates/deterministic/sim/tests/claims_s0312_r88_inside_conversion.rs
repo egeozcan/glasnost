@@ -2,10 +2,10 @@
 //! claims 6 to 8 (S24's seam of #383): an infantry passenger killed inside
 //! its transport by a hit of the mutating death kind. Synthetic rules: the
 //! test kit's combat rules plus
-//! - warhead MUT (infantry-death kind 9, versus 1);
-//! - animation MUTA (make-infantry index 0, 4 frames), named by the general
+//! - warhead MUTANT (infantry-death kind 9, versus 1);
+//! - animation MUTAGEN (make-infantry index 0, 4 frames), named by the general
 //!   conversion key, with the made-type list GROWN (a WALKER);
-//! - JJC (a WALKER with jumpjet movement and the crash flag);
+//! - ROCKETEERC (a WALKER with jumpjet movement and the crash flag);
 //! - VAN (an unarmed BUGGY with 2 seats) and OPEN (VAN, open-topped).
 //!
 //! Every name and number is invented; no game data.
@@ -35,18 +35,18 @@ fn register(r: &mut Ruleset, reg: &str, name: &str) {
 
 fn rules() -> Ruleset {
     let mut r = testkit::combat_ruleset();
-    register(&mut r, "warheads", "MUT");
+    register(&mut r, "warheads", "MUTANT");
     r.sim.warheads.insert(
-        "MUT".into(),
+        "MUTANT".into(),
         WarheadType {
             verses: Some(vec![d("1"); 11]),
             inf_death: Some(9),
             ..Default::default()
         },
     );
-    register(&mut r, "animations", "MUTA");
+    register(&mut r, "animations", "MUTAGEN");
     r.sim.animations.insert(
-        "MUTA".into(),
+        "MUTAGEN".into(),
         AnimationType {
             make_infantry: Some(0),
             frame_count: Some(4),
@@ -65,10 +65,10 @@ fn rules() -> Ruleset {
     jjc.jumpjet_height = Some(500);
     jjc.jumpjet_accel = Some(d("2.0"));
     jjc.crashable = Some(true);
-    register(&mut r, "infantry", "JJC");
-    r.sim.infantry.insert("JJC".into(), jjc);
+    register(&mut r, "infantry", "ROCKETEERC");
+    r.sim.infantry.insert("ROCKETEERC".into(), jjc);
     let g = &mut r.sim.general.superweapons;
-    g.infantry_mutate = Some("MUTA".into());
+    g.infantry_mutate = Some("MUTAGEN".into());
     g.anim_to_infantry = Some(vec!["GROWN".into()]);
     let mut van = r.sim.vehicles["BUGGY"].clone();
     van.primary = None;
@@ -133,7 +133,7 @@ fn mutate(w: &mut World, id: ObjectId) {
         .combat
         .warheads
         .iter()
-        .position(|h| h.name == "MUT")
+        .position(|h| h.name == "MUTANT")
         .unwrap() as u32;
     damage::apply(
         w,
@@ -190,7 +190,7 @@ fn open_topped_transport_the_conversion_animation_comes_at_the_transport() {
 // spec: S-0312 claim 34 (d) (inside a closed transport a crash start of S-0107 claim 17's choice gives way: removed at once at the end of its death effects) with S-0611 claim 7 (the crash exception changes only the victim's removal: the conversion animation still starts)
 #[test]
 fn closed_transport_a_crashable_converted_passenger_starts_no_crash() {
-    let (mut w, p, _, went_in) = inside(&rules(), "JJC", "VAN", 300);
+    let (mut w, p, _, went_in) = inside(&rules(), "ROCKETEERC", "VAN", 300);
     assert!(glasnost_sim::jump::is_jumpjet(&w, p), "set-up: jumpjet");
     mutate(&mut w, p);
     assert!(w.obj(p).is_none(), "removed at once, no crash");

@@ -61,7 +61,7 @@ pub fn building_type(r: &mut Ruleset, name: &str, f: impl FnOnce(&mut BuildingTy
 }
 
 /// The ruleset. General: prism type PRISM, modifier 50 %, cap 3, rearm 100,
-/// duration 15. Target VICT has strength 100000 and is hit for the weapon's
+/// duration 15. Target QUARRY has strength 100000 and is hit for the weapon's
 /// damage at versus 1.
 pub fn ruleset() -> Ruleset {
     let mut r = testkit::combat_ruleset();
@@ -73,7 +73,7 @@ pub fn ruleset() -> Ruleset {
         },
     );
     r.sim.warheads.insert(
-        "ELEC".into(),
+        "SHOCK".into(),
         WarheadType {
             verses: Some(vec![d("1"); 11]),
             electric_assault: Some(true),
@@ -92,7 +92,7 @@ pub fn ruleset() -> Ruleset {
     r.sim
         .weapons
         .insert("CoilHigh".into(), weapon(13, "20", "PW"));
-    r.sim.weapons.insert("Zap".into(), weapon(0, "6", "ELEC"));
+    r.sim.weapons.insert("Zap".into(), weapon(0, "6", "SHOCK"));
     building_type(&mut r, "PRISM", |_| {});
     building_type(&mut r, "TOWER2", |_| {});
     building_type(&mut r, "COIL", |b| {
@@ -104,8 +104,8 @@ pub fn ruleset() -> Ruleset {
     v.strength = Some(100_000);
     v.primary = None;
     v.combat.armor = None;
-    register(&mut r, "vehicles", "VICT");
-    r.sim.vehicles.insert("VICT".into(), v);
+    register(&mut r, "vehicles", "QUARRY");
+    r.sim.vehicles.insert("QUARRY".into(), v);
     let mut zapper = r.sim.vehicles["BUGGY"].clone();
     zapper.strength = Some(100_000);
     zapper.primary = Some("CoilLow".into());
@@ -186,7 +186,7 @@ pub fn beams(
 }
 
 pub fn unit_type(r: &mut Ruleset, name: &str, f: impl FnOnce(&mut UnitType)) {
-    let mut v = r.sim.vehicles["VICT"].clone();
+    let mut v = r.sim.vehicles["QUARRY"].clone();
     f(&mut v);
     register(r, "vehicles", name);
     r.sim.vehicles.insert(name.into(), v);

@@ -1,6 +1,6 @@
 //! The guard key gives *area guard* to a vehicle that controls slave
 //! units, armed or not, also without the harvester flag (#356; S-0213 table
-//! T2). On the synthetic rules of `harvest_common` (`HARV` a harvester with
+//! T2). On the synthetic rules of `harvest_common` (`HARVESTER` a harvester with
 //! no weapon, `SLAVEM` a slave miner with no harvester flag and no weapon),
 //! no game data.
 
@@ -27,7 +27,7 @@ fn area_guard(id: ObjectId, cell: glasnost_map::CellXY) -> Order {
 fn issue_356_guard_key_gives_area_guard_to_an_unarmed_slave_master_vehicle() {
     let r = ruleset();
     let mut w = game(&r);
-    let harv = place_vehicle(&mut w, "HARV", 0, at(-3, 0), 0);
+    let harv = place_vehicle(&mut w, "HARVESTER", 0, at(-3, 0), 0);
     let miner = place_vehicle(&mut w, "SLAVEM", 0, at(3, 0), 0);
     let house = HouseId(0);
     assert!(glasnost_sim::seams::is_slave_master(&w, miner), "set-up");

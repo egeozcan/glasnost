@@ -43,8 +43,8 @@ fn plant_on(w: &mut World, x: ObjectId) {
 // spec: S-0519 claim 2 (revision 4, scenario T24 a): takeover suppresses planting even when no takeover can happen, and the shot does no ordinary damage either
 #[test]
 fn takeover_suppresses_planting() {
-    let mut w = world(with("IVAN", |h| h.mind_control = Some(true)));
-    let v = quiet(&mut w, Kind::Vehicle, "VICT", 1, at(0, 0));
+    let mut w = world(with("BOMBMAN", |h| h.mind_control = Some(true)));
+    let v = quiet(&mut w, Kind::Vehicle, "QUARRY", 1, at(0, 0));
     let p = quiet(&mut w, Kind::Infantry, "BOMBER", 0, at(-5, 0));
     assert!(shoot(&mut w, p, v));
     assert!(!bomb::carries(&w, v), "no bomb");
@@ -63,8 +63,8 @@ fn planting_outranks_charging_and_the_lower_rows() {
         ("nuke-making", |h| h.nuke_maker = Some(true)),
     ];
     for (name, set) in rows {
-        let mut w = world(with("IVAN", set));
-        let b = quiet(&mut w, Kind::Building, "BLDG", 1, at(0, 0));
+        let mut w = world(with("BOMBMAN", set));
+        let b = quiet(&mut w, Kind::Building, "EDIFICE", 1, at(0, 0));
         let p = quiet(&mut w, Kind::Infantry, "BOMBER", 0, at(-5, 0));
         assert!(shoot(&mut w, p, b));
         assert!(bomb::carries(&w, b), "{name}: the bomb attaches");
@@ -77,8 +77,8 @@ fn planting_outranks_charging_and_the_lower_rows() {
 #[test]
 fn a_vehicle_designator_with_planting_does_neither() {
     let mut w = world(with("STRIKE", |h| h.ivan_bomb = Some(true)));
-    let a = quiet(&mut w, Kind::Building, "BLDG", 1, at(0, 0));
-    let d = quiet(&mut w, Kind::Vehicle, "DESIG", 0, at(-6, 0));
+    let a = quiet(&mut w, Kind::Building, "EDIFICE", 1, at(0, 0));
+    let d = quiet(&mut w, Kind::Vehicle, "MARKER", 0, at(-6, 0));
     designate(&mut w, d, a);
     assert!(!bomb::carries(&w, a), "no bomb");
     assert!(w.strike.strikes.is_empty(), "no strike");
@@ -90,16 +90,16 @@ fn a_vehicle_designator_with_planting_does_neither() {
 fn higher_rows_suppress_designation() {
     for (name, set) in ABOVE_DESIGNATION {
         let mut w = world(with("STRIKE", set));
-        let a = quiet(&mut w, Kind::Building, "BLDG", 1, at(0, 0));
-        let d = quiet(&mut w, Kind::Vehicle, "DESIG", 0, at(-6, 0));
+        let a = quiet(&mut w, Kind::Building, "EDIFICE", 1, at(0, 0));
+        let d = quiet(&mut w, Kind::Vehicle, "MARKER", 0, at(-6, 0));
         designate(&mut w, d, a);
         assert!(w.strike.strikes.is_empty(), "{name}: no strike");
         assert_eq!(health(&w, a), 800, "{name}: no ordinary damage");
     }
     // The control: designation alone calls the strike.
     let mut w = world(|_| {});
-    let a = quiet(&mut w, Kind::Building, "BLDG", 1, at(0, 0));
-    let d = quiet(&mut w, Kind::Vehicle, "DESIG", 0, at(-6, 0));
+    let a = quiet(&mut w, Kind::Building, "EDIFICE", 1, at(0, 0));
+    let d = quiet(&mut w, Kind::Vehicle, "MARKER", 0, at(-6, 0));
     designate(&mut w, d, a);
     assert_eq!(linked(&w, d).len(), 2, "the control calls its strike");
 }
@@ -113,9 +113,9 @@ fn designation_suppresses_the_lower_rows() {
         h.makes_disguise = Some(true);
         h.nuke_maker = Some(true);
     }));
-    let v = quiet(&mut w, Kind::Vehicle, "VICT", 1, at(0, 0));
+    let v = quiet(&mut w, Kind::Vehicle, "QUARRY", 1, at(0, 0));
     plant_on(&mut w, v);
-    let d = quiet(&mut w, Kind::Vehicle, "DESIG", 0, at(-6, 0));
+    let d = quiet(&mut w, Kind::Vehicle, "MARKER", 0, at(-6, 0));
     designate(&mut w, d, v);
     assert_eq!(linked(&w, d).len(), 2, "the strike is called");
     assert!(bomb::carries(&w, v), "the bomb is not disarmed");
@@ -129,9 +129,9 @@ fn earlier_rows_suppress_disarming() {
         .chain([("designation", (|h| h.airstrike = Some(true)) as Setter)])
     {
         let mut w = world(with("DISARM", set));
-        let v = quiet(&mut w, Kind::Vehicle, "VICT", 1, at(0, 0));
+        let v = quiet(&mut w, Kind::Vehicle, "QUARRY", 1, at(0, 0));
         plant_on(&mut w, v);
-        let e = quiet(&mut w, Kind::Infantry, "ENG", 0, at(-5, 0));
+        let e = quiet(&mut w, Kind::Infantry, "ENGINEER", 0, at(-5, 0));
         assert!(shoot(&mut w, e, v));
         assert!(bomb::carries(&w, v), "{name}: the bomb stays");
         assert!(w.strike.strikes.is_empty(), "{name}: no strike");
@@ -142,11 +142,11 @@ fn earlier_rows_suppress_disarming() {
 #[test]
 fn direct_rocking_suppresses_disarming_only_against_a_vehicle() {
     let mut w = world(with("DISARM", |h| h.direct_rocker = Some(true)));
-    let v = quiet(&mut w, Kind::Vehicle, "VICT", 1, at(0, 0));
-    let b = quiet(&mut w, Kind::Building, "BLDG", 1, at(4, 4));
+    let v = quiet(&mut w, Kind::Vehicle, "QUARRY", 1, at(0, 0));
+    let b = quiet(&mut w, Kind::Building, "EDIFICE", 1, at(4, 4));
     plant_on(&mut w, v);
     plant_on(&mut w, b);
-    let e = quiet(&mut w, Kind::Infantry, "ENG", 0, at(-5, 0));
+    let e = quiet(&mut w, Kind::Infantry, "ENGINEER", 0, at(-5, 0));
     assert!(shoot(&mut w, e, v));
     assert!(bomb::carries(&w, v), "the vehicle keeps its bomb");
     assert!(shoot(&mut w, e, b));
@@ -160,9 +160,9 @@ fn disarming_outranks_disguise_and_nuke_making() {
         h.makes_disguise = Some(true);
         h.nuke_maker = Some(true);
     }));
-    let v = quiet(&mut w, Kind::Vehicle, "VICT", 1, at(0, 0));
+    let v = quiet(&mut w, Kind::Vehicle, "QUARRY", 1, at(0, 0));
     plant_on(&mut w, v);
-    let e = quiet(&mut w, Kind::Infantry, "ENG", 0, at(-5, 0));
+    let e = quiet(&mut w, Kind::Infantry, "ENGINEER", 0, at(-5, 0));
     assert!(shoot(&mut w, e, v));
     assert!(!bomb::carries(&w, v), "the bomb is disarmed");
     assert_eq!(health(&w, v), 100_000, "no ordinary damage");

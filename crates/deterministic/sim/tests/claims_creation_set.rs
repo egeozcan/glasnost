@@ -3,11 +3,11 @@
 //! every name and number here is made up; no game data.
 //!
 //! Added types:
-//! - aircraft DRN (plain), DRS (names slave type SLV, count 1), LOOP
+//! - aircraft DRONEPLANE (plain), DRONESWARM (names slave type SLAVEMAN, count 1), LOOP
 //!   (spawns LOOP, count 2: a cycle);
-//! - infantry SLV (plain), SELF (names slave type SELF, count 2: a cycle);
-//! - vehicles SPW (spawns DRN ×2, slaves SLV ×3), NST (spawns DRS ×2,
-//!   slaves SLV ×1).
+//! - infantry SLAVEMAN (plain), SELF (names slave type SELF, count 2: a cycle);
+//! - vehicles SPAWNER (spawns DRONEPLANE ×2, slaves SLAVEMAN ×3), NESTER (spawns DRONESWARM ×2,
+//!   slaves SLAVEMAN ×1).
 
 use glasnost_rules::schema::Ruleset;
 use glasnost_rules::sim::UnitType;
@@ -31,44 +31,44 @@ fn rules() -> Ruleset {
     let push = |r: &mut Ruleset, reg: &str, n: &str| {
         r.registries.entry(reg.into()).or_default().push(n.into());
     };
-    for n in ["DRN", "DRS", "LOOP"] {
+    for n in ["DRONEPLANE", "DRONESWARM", "LOOP"] {
         push(&mut r, "aircraft", n);
     }
-    for n in ["SLV", "SELF"] {
+    for n in ["SLAVEMAN", "SELF"] {
         push(&mut r, "infantry", n);
     }
-    for n in ["SPW", "NST"] {
+    for n in ["SPAWNER", "NESTER"] {
         push(&mut r, "vehicles", n);
     }
     let walker = r.sim.infantry["WALKER"].clone();
     let cart = r.sim.vehicles["CART"].clone();
     let s = &mut r.sim;
-    s.aircraft.insert("DRN".into(), aircraft());
+    s.aircraft.insert("DRONEPLANE".into(), aircraft());
     let mut drs = aircraft();
-    drs.econ.enslaves = Some("SLV".into());
+    drs.econ.enslaves = Some("SLAVEMAN".into());
     drs.econ.slaves_number = Some(1);
-    s.aircraft.insert("DRS".into(), drs);
+    s.aircraft.insert("DRONESWARM".into(), drs);
     let mut lp = aircraft();
     lp.combat.spawns = Some("LOOP".into());
     lp.combat.spawns_number = Some(2);
     s.aircraft.insert("LOOP".into(), lp);
-    s.infantry.insert("SLV".into(), walker.clone());
+    s.infantry.insert("SLAVEMAN".into(), walker.clone());
     let mut slf = walker;
     slf.econ.enslaves = Some("SELF".into());
     slf.econ.slaves_number = Some(2);
     s.infantry.insert("SELF".into(), slf);
     let mut spw = cart.clone();
-    spw.combat.spawns = Some("DRN".into());
+    spw.combat.spawns = Some("DRONEPLANE".into());
     spw.combat.spawns_number = Some(2);
-    spw.econ.enslaves = Some("SLV".into());
+    spw.econ.enslaves = Some("SLAVEMAN".into());
     spw.econ.slaves_number = Some(3);
-    s.vehicles.insert("SPW".into(), spw);
+    s.vehicles.insert("SPAWNER".into(), spw);
     let mut nst = cart;
-    nst.combat.spawns = Some("DRS".into());
+    nst.combat.spawns = Some("DRONESWARM".into());
     nst.combat.spawns_number = Some(2);
-    nst.econ.enslaves = Some("SLV".into());
+    nst.econ.enslaves = Some("SLAVEMAN".into());
     nst.econ.slaves_number = Some(1);
-    s.vehicles.insert("NST".into(), nst);
+    s.vehicles.insert("NESTER".into(), nst);
     r
 }
 
@@ -124,7 +124,7 @@ fn create_set(w: &mut World, kind: Kind, name: &str) -> Vec<ObjectId> {
 fn s0506_claim_1_slot_objects_before_slaves() {
     let r = rules();
     let mut w = game(&r);
-    let made = create_set(&mut w, Kind::Vehicle, "SPW");
+    let made = create_set(&mut w, Kind::Vehicle, "SPAWNER");
     assert_eq!(made.len(), 1 + 2 + 3);
     let c = w.obj(made[0]).unwrap().spawn.clone().unwrap();
     let slots: Vec<ObjectId> = c.slots.iter().map(|s| s.object.unwrap()).collect();
@@ -147,9 +147,9 @@ fn s0506_claim_1_slot_objects_before_slaves() {
 fn s0402_claim_19_slaves_after_nested_slot_sets() {
     let r = rules();
     let mut w = game(&r);
-    let made = create_set(&mut w, Kind::Vehicle, "NST");
-    let drs = ty(&w, Kind::Aircraft, "DRS");
-    let slv = ty(&w, Kind::Infantry, "SLV");
+    let made = create_set(&mut w, Kind::Vehicle, "NESTER");
+    let drs = ty(&w, Kind::Aircraft, "DRONESWARM");
+    let slv = ty(&w, Kind::Infantry, "SLAVEMAN");
     let kinds: Vec<(Kind, u32)> = made.iter().map(|&id| type_name(&w, id)).collect();
     assert_eq!(
         kinds[1..],
@@ -172,7 +172,7 @@ fn s0402_claim_19_slaves_after_nested_slot_sets() {
 #[test]
 fn s0402_claim_19_infantry_master_gets_its_group() {
     let mut r = rules();
-    r.sim.infantry.get_mut("SELF").unwrap().econ.enslaves = Some("SLV".into());
+    r.sim.infantry.get_mut("SELF").unwrap().econ.enslaves = Some("SLAVEMAN".into());
     let mut w = game(&r);
     let made = create_set(&mut w, Kind::Infantry, "SELF");
     assert_eq!(made.len(), 3);
@@ -203,34 +203,34 @@ fn s0611_f5_cycles_end() {
     }
     // A type outside any cycle draws no warning.
     let mut r = rules();
-    r.sim.aircraft.get_mut("LOOP").unwrap().combat.spawns = Some("DRN".into());
-    r.sim.infantry.get_mut("SELF").unwrap().econ.enslaves = Some("SLV".into());
+    r.sim.aircraft.get_mut("LOOP").unwrap().combat.spawns = Some("DRONEPLANE".into());
+    r.sim.infantry.get_mut("SELF").unwrap().econ.enslaves = Some("SLAVEMAN".into());
     let w = game(&r);
     assert!(w.rules().missiles.warnings.is_empty());
 }
 
-/// [`rules`] plus a mixed cycle (S-0611 scenario MU14): infantry MXI spawns
-/// aircraft MXA ×1 and enslaves SLV ×1; MXA enslaves MXI ×1. All invented.
+/// [`rules`] plus a mixed cycle (S-0611 scenario MU14): infantry MIXINFANTRY spawns
+/// aircraft MIXAIR ×1 and enslaves SLAVEMAN ×1; MIXAIR enslaves MIXINFANTRY ×1. All invented.
 fn mixed_rules() -> Ruleset {
     let mut r = rules();
     r.registries
         .entry("aircraft".into())
         .or_default()
-        .push("MXA".into());
+        .push("MIXAIR".into());
     r.registries
         .entry("infantry".into())
         .or_default()
-        .push("MXI".into());
+        .push("MIXINFANTRY".into());
     let mut mxa = aircraft();
-    mxa.econ.enslaves = Some("MXI".into());
+    mxa.econ.enslaves = Some("MIXINFANTRY".into());
     mxa.econ.slaves_number = Some(1);
-    r.sim.aircraft.insert("MXA".into(), mxa);
-    let mut mxi = r.sim.infantry["SLV"].clone();
-    mxi.combat.spawns = Some("MXA".into());
+    r.sim.aircraft.insert("MIXAIR".into(), mxa);
+    let mut mxi = r.sim.infantry["SLAVEMAN"].clone();
+    mxi.combat.spawns = Some("MIXAIR".into());
     mxi.combat.spawns_number = Some(1);
-    mxi.econ.enslaves = Some("SLV".into());
+    mxi.econ.enslaves = Some("SLAVEMAN".into());
     mxi.econ.slaves_number = Some(1);
-    r.sim.infantry.insert("MXI".into(), mxi);
+    r.sim.infantry.insert("MIXINFANTRY".into(), mxi);
     r
 }
 
@@ -248,10 +248,10 @@ fn s0611_f5_mixed_cycle_closer_keeps_no_controller_or_group() {
             .any(|m| m.contains("closes a cycle")),
         "the importer warns"
     );
-    let made = create_set(&mut w, Kind::Infantry, "MXI");
-    let mxi = ty(&w, Kind::Infantry, "MXI");
-    let mxa = ty(&w, Kind::Aircraft, "MXA");
-    let slv = ty(&w, Kind::Infantry, "SLV");
+    let made = create_set(&mut w, Kind::Infantry, "MIXINFANTRY");
+    let mxi = ty(&w, Kind::Infantry, "MIXINFANTRY");
+    let mxa = ty(&w, Kind::Aircraft, "MIXAIR");
+    let slv = ty(&w, Kind::Infantry, "SLAVEMAN");
     let kinds: Vec<(Kind, u32)> = made.iter().map(|&id| type_name(&w, id)).collect();
     assert_eq!(
         kinds,
@@ -284,7 +284,7 @@ fn s0611_f5_mixed_cycle_closer_keeps_no_controller_or_group() {
     assert_eq!(w.objects.len(), count, "no later fill");
     // From the same seed: the same numbers and draws.
     let mut replay = game(&r);
-    assert_eq!(create_set(&mut replay, Kind::Infantry, "MXI"), made);
+    assert_eq!(create_set(&mut replay, Kind::Infantry, "MIXINFANTRY"), made);
 }
 
 // spec: S-0611 F5 (revision 4, scenario MU14's acyclic control: a type repeated outside its own ancestry is not a cycle; sibling slot objects of one type each keep their own slave group and children)
@@ -292,7 +292,7 @@ fn s0611_f5_mixed_cycle_closer_keeps_no_controller_or_group() {
 fn s0611_f5_shared_descendant_is_not_a_cycle() {
     let r = rules();
     let mut w = game(&r);
-    let made = create_set(&mut w, Kind::Vehicle, "NST");
+    let made = create_set(&mut w, Kind::Vehicle, "NESTER");
     let slaves = glasnost_sim::econ::slaves::slaves_of;
     for (slot, slave) in [(made[1], made[2]), (made[3], made[4])] {
         assert!(glasnost_sim::econ::slaves::group_of(&w, slot).is_some());

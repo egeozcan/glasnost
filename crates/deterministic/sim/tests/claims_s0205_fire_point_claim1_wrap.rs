@@ -157,8 +157,8 @@ fn a_garrison_muzzle_shift_past_the_range_wraps() {
         r.sim.buildings.get_mut("HUT3").unwrap().garrison_muzzles = Some(vec![[0, q]]);
         let mut w = game_on(&r, Triggers::default());
         let b = put(&mut w, Kind::Building, "HUT3", 0, 0, 0);
-        let u = put(&mut w, Kind::Infantry, "GARRI", 0, -8, -8);
-        assert!(garrison::attempt(&mut w, u, b), "GARRI went inside");
+        let u = put(&mut w, Kind::Infantry, "GARRISONER", 0, -8, -8);
+        assert!(garrison::attempt(&mut w, u, b), "GARRISONER went inside");
         (w, b)
     };
     let (w, b) = fixture(0);

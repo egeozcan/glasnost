@@ -33,15 +33,15 @@ fn register(r: &mut Ruleset, reg: &str, name: &str) {
 /// The combat ruleset with the takeover warhead MIND, the weapon Ray3
 /// (MIND, damage 3: room for three victims), infantry CLONE (Ray3) and
 /// GRUNT (plain), vehicle CART (an open-topped transport for three), and
-/// for the gattling pair GAT (a turreted gattling vehicle: six slots W0 …
+/// for the gattling pair GATLING (a turreted gattling vehicle: six slots W0 …
 /// W5 of damage 1 and rate 1, stage count 3, spin-up 7, spin-down 1,
-/// thresholds 10, 30 and 60) and TGT (an unarmed vehicle of strength
-/// 30000), and for the absorber pairs BIO (a 2 × 2 infantry absorber for
+/// thresholds 10, 30 and 60) and TARGETED (an unarmed vehicle of strength
+/// 30000), and for the absorber pairs BIOREACTOR (a 2 × 2 infantry absorber for
 /// three, size limit 1, power 10, extra power 25), and for the grinder pairs
-/// GRND (a 2 × 2 recycling building), GRUNT's cost 400, a refund percentage
+/// GROUNDER (a 2 × 2 recycling building), GRUNT's cost 400, a refund percentage
 /// of 0.5 and Betaland's infantry cost factor 0.5, and for the bunker pairs
-/// BUNK (a 2 × 2 tank bunker) and GATT (GAT with the turret flag set,
-/// which bunker eligibility reads), and for the magnetic-lift pairs MAGL
+/// BUNK (a 2 × 2 tank bunker) and GATLINGTANK (GATLING with the turret flag set,
+/// which bunker eligibility reads), and for the magnetic-lift pairs MAGNETLIFTER
 /// (a lifter vehicle) and DRONE (a parasite drone).
 fn rules() -> Ruleset {
     let mut r = testkit::combat_ruleset();
@@ -107,7 +107,7 @@ fn rules() -> Ruleset {
     gat.combat.rate_up = Some(7);
     gat.combat.rate_down = Some(1);
     gat.combat.stage_thresholds = Some(vec![10, 30, 60]);
-    for (n, t) in [("GAT", gat), ("TGT", tgt)] {
+    for (n, t) in [("GATLING", gat), ("TARGETED", tgt)] {
         register(&mut r, "vehicles", n);
         r.sim.vehicles.insert(n.into(), t);
     }
@@ -121,18 +121,18 @@ fn rules() -> Ruleset {
     };
     bio.econ.power = Some(10);
     bio.econ.extra_power = Some(25);
-    register(&mut r, "buildings", "BIO");
-    r.sim.buildings.insert("BIO".into(), bio);
+    register(&mut r, "buildings", "BIOREACTOR");
+    r.sim.buildings.insert("BIOREACTOR".into(), bio);
     let grnd = BuildingType {
         strength: Some(1000),
         foundation: Some([2, 2]),
         grinding: Some(true),
         ..Default::default()
     };
-    register(&mut r, "buildings", "GRND");
-    r.sim.buildings.insert("GRND".into(), grnd);
+    register(&mut r, "buildings", "GROUNDER");
+    r.sim.buildings.insert("GROUNDER".into(), grnd);
     // The bunker pairs (S-0606): BUNK, a 2 × 2 tank bunker with no
-    // impassable rows, and GATT, GAT with the turret flag (claim 1).
+    // impassable rows, and GATLINGTANK, GATLING with the turret flag (claim 1).
     let bunk = BuildingType {
         strength: Some(1000),
         foundation: Some([2, 2]),
@@ -142,16 +142,16 @@ fn rules() -> Ruleset {
     };
     register(&mut r, "buildings", "BUNK");
     r.sim.buildings.insert("BUNK".into(), bunk);
-    let mut gatt = r.sim.vehicles["GAT"].clone();
+    let mut gatt = r.sim.vehicles["GATLING"].clone();
     gatt.turret = Some(true);
-    register(&mut r, "vehicles", "GATT");
-    r.sim.vehicles.insert("GATT".into(), gatt);
-    // The magnetic-lift pairs (S-0607): MAGL, a vehicle whose weapon MagRay
-    // (damage 50, a magnetic beam) has the seizing warhead LIFTWH (the
+    register(&mut r, "vehicles", "GATLINGTANK");
+    r.sim.vehicles.insert("GATLINGTANK".into(), gatt);
+    // The magnetic-lift pairs (S-0607): MAGNETLIFTER, a vehicle whose weapon MagRay
+    // (damage 50, a magnetic beam) has the seizing warhead LIFTHEAD (the
     // jumpjet locomotor), and the drone DRONE whose weapon Latch has the
     // parasite warhead Grip (S-0614).
     r.sim.warheads.insert(
-        "LIFTWH".into(),
+        "LIFTHEAD".into(),
         WarheadType {
             verses: Some(vec![dec("1"); 11]),
             is_locomotor: Some(true),
@@ -167,7 +167,7 @@ fn rules() -> Ruleset {
             range: Some(dec("10")),
             speed: Some(100),
             projectile: Some("Bullet".into()),
-            warhead: Some("LIFTWH".into()),
+            warhead: Some("LIFTHEAD".into()),
             is_mag_beam: Some(true),
             ..Default::default()
         },
@@ -175,8 +175,8 @@ fn rules() -> Ruleset {
     let mut magl: UnitType = r.sim.vehicles["BUGGY"].clone();
     magl.strength = Some(1000);
     magl.primary = Some("MagRay".into());
-    register(&mut r, "vehicles", "MAGL");
-    r.sim.vehicles.insert("MAGL".into(), magl);
+    register(&mut r, "vehicles", "MAGNETLIFTER");
+    r.sim.vehicles.insert("MAGNETLIFTER".into(), magl);
     r.sim
         .projectiles
         .insert("Hop".into(), glasnost_rules::sim::ProjectileType::default());
@@ -363,9 +363,9 @@ fn attack(w: &mut World, house: u8, actor: ObjectId, target: ObjectId) -> bool {
 #[test]
 fn a_gattling_taken_over_while_firing_keeps_its_stage() {
     let mut w = testkit::game_with(&rules(), SIZE, 1);
-    let gat = put(&mut w, Kind::Vehicle, "GAT", ALPHA, 0, 0);
-    let tgt = put(&mut w, Kind::Vehicle, "TGT", BETA, 6, 0);
-    let home = put(&mut w, Kind::Vehicle, "TGT", ALPHA, -6, 0);
+    let gat = put(&mut w, Kind::Vehicle, "GATLING", ALPHA, 0, 0);
+    let tgt = put(&mut w, Kind::Vehicle, "TARGETED", BETA, 6, 0);
+    let home = put(&mut w, Kind::Vehicle, "TARGETED", ALPHA, -6, 0);
     attack(&mut w, ALPHA, gat, tgt);
     assert!(
         run_until(&mut w, 600, |w| gattling::spin(w, gat).stage >= 1),
@@ -412,8 +412,8 @@ fn a_gattling_taken_over_while_firing_keeps_its_stage() {
 #[test]
 fn an_order_of_the_former_owner_still_applies_in_the_takeover_tick() {
     let mut w = testkit::game_with(&rules(), SIZE, 1);
-    let gat = put(&mut w, Kind::Vehicle, "GAT", ALPHA, 0, 0);
-    let tgt = put(&mut w, Kind::Vehicle, "TGT", BETA, 6, 0);
+    let gat = put(&mut w, Kind::Vehicle, "GATLING", ALPHA, 0, 0);
+    let tgt = put(&mut w, Kind::Vehicle, "TARGETED", BETA, 6, 0);
     testkit::run(&mut w, 5);
     // spec: S-0213 claim 15 (a house's orders act only on its own objects: Alpha orders the gattling while it is Alpha's)
     assert!(
@@ -442,7 +442,7 @@ fn a_controlled_enemy_goes_into_an_absorber_and_comes_out_an_enemy() {
     use glasnost_sim::structures::absorb;
     let mut w = testkit::game_with(&rules(), SIZE, 1);
     let clone = put(&mut w, Kind::Infantry, "CLONE", BETA, 0, 0);
-    let bio = put(&mut w, Kind::Building, "BIO", BETA, -4, -4);
+    let bio = put(&mut w, Kind::Building, "BIOREACTOR", BETA, -4, -4);
     let grunt = put(&mut w, Kind::Infantry, "GRUNT", ALPHA, 6, 0);
     testkit::run(&mut w, 5);
     attack(&mut w, BETA, clone, grunt);
@@ -514,7 +514,7 @@ fn a_released_neutral_unit_takes_the_bio_reactor_fate() {
     // House 2 is the neutral house of `game_with_non_players`.
     let mut w = testkit::game_with_non_players(&r, SIZE, 1);
     let clone = put(&mut w, Kind::Infantry, "CLONE", BETA, -6, 0);
-    let bio = put(&mut w, Kind::Building, "BIO", 2, 6, -4);
+    let bio = put(&mut w, Kind::Building, "BIOREACTOR", 2, 6, -4);
     let civ = put(&mut w, Kind::Infantry, "GRUNT", 2, 1, 0);
     testkit::run(&mut w, 5);
     attack(&mut w, BETA, clone, civ);
@@ -568,7 +568,7 @@ fn a_controlled_enemy_is_ground_for_its_controllers_house() {
     use glasnost_sim::mind::MindSound;
     let mut w = testkit::game_with(&rules(), SIZE, 1);
     let clone = put(&mut w, Kind::Infantry, "CLONE", BETA, 0, 0);
-    let grnd = put(&mut w, Kind::Building, "GRND", BETA, -5, -5);
+    let grnd = put(&mut w, Kind::Building, "GROUNDER", BETA, -5, -5);
     let grunt = put(&mut w, Kind::Infantry, "GRUNT", ALPHA, 6, 0);
     testkit::run(&mut w, 5);
     attack(&mut w, BETA, clone, grunt);
@@ -662,7 +662,7 @@ fn a_released_neutral_unit_takes_the_grinder_fate() {
     g.ai_capture_low_money = Some(vec![0, 0, 0, 0]);
     let mut w = testkit::game_with_non_players(&r, SIZE, 1);
     let clone = put(&mut w, Kind::Infantry, "CLONE", BETA, -6, 0);
-    let grnd = put(&mut w, Kind::Building, "GRND", 2, 6, -4);
+    let grnd = put(&mut w, Kind::Building, "GROUNDER", 2, 6, -4);
     let civ = put(&mut w, Kind::Infantry, "GRUNT", 2, 1, 0);
     testkit::run(&mut w, 5);
     attack(&mut w, BETA, clone, civ);
@@ -746,9 +746,9 @@ fn climb(w: &mut World, g: ObjectId) -> Vec<i32> {
 fn a_gattling_in_a_bunker_spins_up_as_in_the_open() {
     let mut w = testkit::game_with(&rules(), SIZE, 1);
     let b = put(&mut w, Kind::Building, "BUNK", ALPHA, 0, 0);
-    let g = put(&mut w, Kind::Vehicle, "GATT", ALPHA, 6, 1);
+    let g = put(&mut w, Kind::Vehicle, "GATLINGTANK", ALPHA, 6, 1);
     bunker_in(&mut w, g, b);
-    let tgt = put(&mut w, Kind::Vehicle, "TGT", BETA, -4, 1);
+    let tgt = put(&mut w, Kind::Vehicle, "TARGETED", BETA, -4, 1);
     attack(&mut w, ALPHA, g, tgt);
     let inside = climb(&mut w, g);
     assert_eq!(bunker::bunkered_in(&w, g), Some(b), "still bunkered");
@@ -757,8 +757,8 @@ fn a_gattling_in_a_bunker_spins_up_as_in_the_open() {
 
     // The open-ground control: the same type and distance, no bunker.
     let mut w = testkit::game_with(&rules(), SIZE, 1);
-    let g = put(&mut w, Kind::Vehicle, "GATT", ALPHA, 1, 1);
-    let tgt = put(&mut w, Kind::Vehicle, "TGT", BETA, -4, 1);
+    let g = put(&mut w, Kind::Vehicle, "GATLINGTANK", ALPHA, 1, 1);
+    let tgt = put(&mut w, Kind::Vehicle, "TARGETED", BETA, -4, 1);
     testkit::run(&mut w, 5);
     attack(&mut w, ALPHA, g, tgt);
     let open = climb(&mut w, g);
@@ -780,7 +780,7 @@ fn a_gattling_in_a_bunker_spins_up_as_in_the_open() {
 fn a_controlled_vehicle_goes_into_its_controllers_bunker() {
     let mut w = testkit::game_with(&rules(), SIZE, 1);
     let b = put(&mut w, Kind::Building, "BUNK", ALPHA, 0, 0);
-    let g = put(&mut w, Kind::Vehicle, "GATT", BETA, 6, 1);
+    let g = put(&mut w, Kind::Vehicle, "GATLINGTANK", BETA, 6, 1);
     let clone = put(&mut w, Kind::Infantry, "CLONE", ALPHA, 6, 4);
     testkit::run(&mut w, 5);
     assert!(mind::take(&mut w, clone, g));
@@ -794,7 +794,7 @@ fn a_controlled_vehicle_goes_into_its_controllers_bunker() {
     // The bunker row of S-0601 claim 3 on an uncontrolled vehicle: Beta's
     // controller may take Alpha's vehicle outside, not once it is bunkered.
     let b2 = put(&mut w, Kind::Building, "BUNK", ALPHA, -6, -6);
-    let plain = put(&mut w, Kind::Vehicle, "GATT", ALPHA, -6, -2);
+    let plain = put(&mut w, Kind::Vehicle, "GATLINGTANK", ALPHA, -6, -2);
     let other = put(&mut w, Kind::Infantry, "CLONE", BETA, -8, 10);
     assert!(mind::can_take(&w, other, plain), "outside: legal");
     bunker_in(&mut w, plain, b2);
@@ -809,7 +809,7 @@ fn a_controlled_vehicle_goes_into_its_controllers_bunker() {
 fn a_warp_takes_a_bunkered_vehicle_out_of_its_bunker() {
     let mut w = testkit::game_with(&rules(), SIZE, 1);
     let b = put(&mut w, Kind::Building, "BUNK", ALPHA, 0, 0);
-    let g = put(&mut w, Kind::Vehicle, "GATT", ALPHA, 6, 1);
+    let g = put(&mut w, Kind::Vehicle, "GATLINGTANK", ALPHA, 6, 1);
     bunker_in(&mut w, g, b);
     let from = w.obj(g).unwrap().pos.cell();
     w.effects.clear();
@@ -855,7 +855,7 @@ fn a_berserk_weapon_is_refused_at_a_bunkered_vehicle_and_its_bunker() {
         .immune_to_psionics = Some(false);
     let mut w = testkit::game_with(&r, SIZE, 1);
     let b = put(&mut w, Kind::Building, "BUNK", ALPHA, 0, 0);
-    let g = put(&mut w, Kind::Vehicle, "GATT", ALPHA, 6, 1);
+    let g = put(&mut w, Kind::Vehicle, "GATLINGTANK", ALPHA, 6, 1);
     let firer = put(&mut w, Kind::Infantry, "GRUNT", BETA, -6, 6);
     testkit::run(&mut w, 5);
     let refused = |w: &World, x: ObjectId| {
@@ -886,9 +886,9 @@ fn lift_up(w: &mut World, l: ObjectId, v: ObjectId) {
 #[test]
 fn a_lifted_controlled_vehicle_dies_and_frees_its_controllers_slot() {
     let mut w = testkit::game_with(&rules(), SIZE, 1);
-    let v = put(&mut w, Kind::Vehicle, "TGT", BETA, 6, 0);
+    let v = put(&mut w, Kind::Vehicle, "TARGETED", BETA, 6, 0);
     let clone = put(&mut w, Kind::Infantry, "CLONE", ALPHA, 6, 4);
-    let l = put(&mut w, Kind::Vehicle, "MAGL", BETA, -2, 0);
+    let l = put(&mut w, Kind::Vehicle, "MAGNETLIFTER", BETA, -2, 0);
     testkit::run(&mut w, 5);
     assert!(mind::take(&mut w, clone, v));
     tick::step(&mut w);
@@ -900,7 +900,7 @@ fn a_lifted_controlled_vehicle_dies_and_frees_its_controllers_slot() {
     );
     round_trip(&w);
     // The clone's own house: a blocker it will not take over.
-    let blocker = put(&mut w, Kind::Vehicle, "TGT", ALPHA, 2, 0);
+    let blocker = put(&mut w, Kind::Vehicle, "TARGETED", ALPHA, 2, 0);
     let under = w.obj(blocker).unwrap().pos.cell();
     assert!(
         run_until(&mut w, 600, |w| w
@@ -937,9 +937,9 @@ fn a_lifted_controlled_vehicle_dies_and_frees_its_controllers_slot() {
 fn a_lift_attack_on_a_bunkered_vehicle_goes_to_its_bunker() {
     let mut w = testkit::game_with(&rules(), SIZE, 1);
     let b = put(&mut w, Kind::Building, "BUNK", ALPHA, 0, 0);
-    let g = put(&mut w, Kind::Vehicle, "GATT", ALPHA, 6, 1);
+    let g = put(&mut w, Kind::Vehicle, "GATLINGTANK", ALPHA, 6, 1);
     bunker_in(&mut w, g, b);
-    let l = put(&mut w, Kind::Vehicle, "MAGL", BETA, -6, 6);
+    let l = put(&mut w, Kind::Vehicle, "MAGNETLIFTER", BETA, -6, 6);
     testkit::run(&mut w, 2);
     let (hb, hg) = (w.obj(b).unwrap().health, w.obj(g).unwrap().health);
     attack(&mut w, BETA, l, g);
@@ -967,12 +967,12 @@ fn a_lift_attack_on_a_bunkered_vehicle_goes_to_its_bunker() {
 #[test]
 fn a_seized_gattling_spins_down() {
     let mut w = testkit::game_with(&rules(), SIZE, 1);
-    let gat = put(&mut w, Kind::Vehicle, "GAT", ALPHA, 0, 0);
-    let tgt = put(&mut w, Kind::Vehicle, "TGT", BETA, 6, 0);
+    let gat = put(&mut w, Kind::Vehicle, "GATLING", ALPHA, 0, 0);
+    let tgt = put(&mut w, Kind::Vehicle, "TARGETED", BETA, 6, 0);
     testkit::run(&mut w, 5);
     attack(&mut w, ALPHA, gat, tgt);
     climb(&mut w, gat);
-    let l = put(&mut w, Kind::Vehicle, "MAGL", BETA, 0, 6);
+    let l = put(&mut w, Kind::Vehicle, "MAGNETLIFTER", BETA, 0, 6);
     lift_up(&mut w, l, gat);
     round_trip(&w);
     let mut last = gattling::spin(&w, gat).value;
@@ -998,9 +998,9 @@ fn a_seized_gattling_spins_down() {
 #[test]
 fn a_seized_vehicle_ignores_its_owners_recycle_click() {
     let mut w = testkit::game_with(&rules(), SIZE, 1);
-    let grnd = put(&mut w, Kind::Building, "GRND", ALPHA, -5, -5);
-    let v = put(&mut w, Kind::Vehicle, "TGT", ALPHA, 6, 0);
-    let l = put(&mut w, Kind::Vehicle, "MAGL", BETA, 6, 8);
+    let grnd = put(&mut w, Kind::Building, "GROUNDER", ALPHA, -5, -5);
+    let v = put(&mut w, Kind::Vehicle, "TARGETED", ALPHA, 6, 0);
+    let l = put(&mut w, Kind::Vehicle, "MAGNETLIFTER", BETA, 6, 8);
     testkit::run(&mut w, 5);
     lift_up(&mut w, l, v);
     let bound = w.obj(v).unwrap().dest;
@@ -1029,9 +1029,9 @@ fn a_seized_vehicle_ignores_its_owners_recycle_click() {
 #[test]
 fn a_drone_stays_on_a_seized_host() {
     let mut w = testkit::game_with(&rules(), SIZE, 1);
-    let host = put(&mut w, Kind::Vehicle, "TGT", BETA, 2, 0);
+    let host = put(&mut w, Kind::Vehicle, "TARGETED", BETA, 2, 0);
     let drone = put(&mut w, Kind::Vehicle, "DRONE", ALPHA, 0, 0);
-    let l = put(&mut w, Kind::Vehicle, "MAGL", ALPHA, 2, 7);
+    let l = put(&mut w, Kind::Vehicle, "MAGNETLIFTER", ALPHA, 2, 7);
     testkit::run(&mut w, 2);
     attack(&mut w, ALPHA, drone, host);
     assert!(

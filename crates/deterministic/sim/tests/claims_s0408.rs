@@ -33,13 +33,14 @@ fn building(cost: i32) -> BuildingType {
 /// HUT (cost 1000, upgrade count 2), FREE (cost 1000, free unit CART of
 /// cost 600), CHEAP (cost 300, free unit CART), PAD (the pad aircraft's
 /// first dock, cost 500), OVER (refund override 77), FLAT (no build-up),
-/// FIRE (firestorm wall, no build-up), LOCK (unsellable), UPG (upgrade of
+/// FIRE (firestorm wall, no build-up), LOCK (unsellable), UPGRADE (upgrade of
 /// HUT, cost 200), WALLA (wall type of overlay O0); aircraft JET (cost 400,
 /// docks at PAD) and JET2 (cost 301).
 fn rules() -> Ruleset {
     let mut r = testkit::ruleset();
     let names = [
-        "WALLA", "HUT", "FREE", "CHEAP", "PAD", "OVER", "FLAT", "FIRE", "LOCK", "UPG", "UPT", "UL3",
+        "WALLA", "HUT", "FREE", "CHEAP", "PAD", "OVER", "FLAT", "FIRE", "LOCK", "UPGRADE",
+        "UPGRADED", "UL3",
     ];
     r.registries.insert(
         "buildings".into(),
@@ -84,10 +85,10 @@ fn rules() -> Ruleset {
     s.buildings.insert("LOCK".into(), lock);
     let mut upg = building(200);
     upg.econ.powers_up_building = Some("HUT".into());
-    s.buildings.insert("UPG".into(), upg.clone());
+    s.buildings.insert("UPGRADE".into(), upg.clone());
     let mut upt = upg.clone();
     upt.turret = Some(true);
-    s.buildings.insert("UPT".into(), upt);
+    s.buildings.insert("UPGRADED".into(), upt);
     let mut ul3 = upg;
     ul3.econ.powers_up_to_level = Some(3);
     s.buildings.insert("UL3".into(), ul3);
@@ -356,7 +357,7 @@ fn sell_once(w: &mut World, b: ObjectId) {
 fn claim_5_upgrade_sale() {
     let mut w = game(&rules());
     let hut = put(&mut w, "HUT", 0, c(0, 0));
-    let upg = ty(&w, "UPG");
+    let upg = ty(&w, "UPGRADE");
     glasnost_sim::econ::placement::add_upgrade(&mut w, hut, upg);
     glasnost_sim::econ::placement::add_upgrade(&mut w, hut, upg);
     assert_eq!(
@@ -381,7 +382,7 @@ fn claim_5_upgrade_sale() {
 fn claim_5_turret_upgrade_resets_the_count() {
     let mut w = game(&rules());
     let hut = put(&mut w, "HUT", 0, c(0, 0));
-    let (upg, upt) = (ty(&w, "UPG"), ty(&w, "UPT"));
+    let (upg, upt) = (ty(&w, "UPGRADE"), ty(&w, "UPGRADED"));
     glasnost_sim::econ::placement::add_upgrade(&mut w, hut, upg);
     glasnost_sim::econ::placement::add_upgrade(&mut w, hut, upt);
     sell_once(&mut w, hut);

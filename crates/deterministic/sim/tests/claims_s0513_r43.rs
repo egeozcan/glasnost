@@ -50,7 +50,7 @@ fn stage(w: &World, id: ObjectId) -> Option<Stage> {
 /// A game with ALPHA's teleport source ready.
 fn ready(r: &Ruleset) -> World {
     let mut w = game(r);
-    spawn(&mut w, "CHRONOB", ALPHA, -9, -9);
+    spawn(&mut w, "CHRONOBEACON", ALPHA, -9, -9);
     ready_tick(&mut w, ALPHA, SOURCE, 300);
     w
 }
@@ -510,14 +510,14 @@ fn claim39_the_own_jump_drops_with_no_timer_draw() {
     let mut tele = r.sim.vehicles["CART"].clone();
     tele.locomotor = Some(glasnost_rules::sim::Locomotor::Teleport);
     tele.harvester = Some(false);
-    r.sim.vehicles.insert("TELE".into(), tele);
+    r.sim.vehicles.insert("TELEPORTER".into(), tele);
     r.registries
         .entry("vehicles".into())
         .or_default()
-        .push("TELE".into());
+        .push("TELEPORTER".into());
     let mut w = game(&r);
     let h = spawn(&mut w, "CART", BETA, 0, 9);
-    let j = spawn(&mut w, "TELE", ALPHA, 0, 0);
+    let j = spawn(&mut w, "TELEPORTER", ALPHA, 0, 0);
     let order = glasnost_sim::orders::Order::Behaviour {
         actor: j,
         behaviour: Behaviour::Move,

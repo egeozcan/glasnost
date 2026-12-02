@@ -4,8 +4,8 @@
 //! clearing of the old mark before the entry test and part e's later
 //! fall-back; claim 16 b read on the current locomotor; with S-0402
 //! revision 76's chrono-miner rules (claims 10, 10a and 17). The fixture is
-//! the harvest ruleset with CHRONOT (a harvester with the teleporting
-//! locomotor and the teleport-capable flag) and TELEQ (the same without the
+//! the harvest ruleset with CHRONOTANK (a harvester with the teleporting
+//! locomotor and the teleport-capable flag) and TELEPORTQUEUE (the same without the
 //! flag, S-0402 H8's type Q and D22's type T). Every name and number is
 //! invented; no game data.
 
@@ -32,14 +32,14 @@ fn ruleset() -> Ruleset {
     chrono.locomotor = Some(Locomotor::Teleport);
     let mut q = chrono.clone();
     q.teleporter = None;
-    for (n, u) in [("CHRONOT", chrono), ("TELEQ", q)] {
+    for (n, u) in [("CHRONOTANK", chrono), ("TELEPORTQUEUE", q)] {
         r.registries.get_mut("vehicles").unwrap().push(n.into());
         r.sim.vehicles.insert(n.into(), u);
     }
     r
 }
 
-/// REFN covers (−6 … −4, −1 … 1) from the middle; its docking cell is
+/// REFINERY covers (−6 … −4, −1 … 1) from the middle; its docking cell is
 /// (−3, 0).
 fn refinery_cell() -> CellXY {
     at(-6, -1)
@@ -52,7 +52,7 @@ fn dock_cell() -> CellXY {
 fn game(ore: &[(CellXY, u8, u8)]) -> (World, ObjectId) {
     let mut w = game_with_ore(&ruleset(), ore, 7);
     testkit::run(&mut w, 4);
-    let refn = place_building(&mut w, "REFN", 0, refinery_cell());
+    let refn = place_building(&mut w, "REFINERY", 0, refinery_cell());
     (w, refn)
 }
 
@@ -108,8 +108,8 @@ fn in_enter(w: &mut World, h: ObjectId, refn: ObjectId) {
 fn claim_28_any_other_assignment_installs_driving() {
     let (mut w, _) = game(&[]);
     let x = at(12, 6);
-    let h = teleporting(&mut w, "CHRONOT", at(2, 6));
-    let q = teleporting(&mut w, "TELEQ", at(2, 8));
+    let h = teleporting(&mut w, "CHRONOTANK", at(2, 6));
+    let q = teleporting(&mut w, "TELEPORTQUEUE", at(2, 8));
     let qx = at(12, 8);
     assign_destination(&mut w, h, Some(Target::Cell(x)));
     assign_destination(&mut w, q, Some(Target::Cell(qx)));
@@ -125,7 +125,7 @@ fn claim_28_any_other_assignment_installs_driving() {
         assert!(!jumped(a, cell(&w, h)), "the flagged miner never jumps");
         q_jumped |= jumped(qa, cell(&w, q));
     }
-    assert!(q_jumped, "TELEQ jumps (D34 part d)");
+    assert!(q_jumped, "TELEPORTQUEUE jumps (D34 part d)");
     assert_eq!(cell(&w, h), x, "it drove to the ordered cell");
 }
 
@@ -133,7 +133,7 @@ fn claim_28_any_other_assignment_installs_driving() {
 #[test]
 fn claim_28_an_empty_assignment_installs_driving() {
     let (mut w, _) = game(&[]);
-    let h = teleporting(&mut w, "CHRONOT", at(2, 6));
+    let h = teleporting(&mut w, "CHRONOTANK", at(2, 6));
     assign_destination(&mut w, h, None);
     assert!(!driving(&w, h), "unchanged: rejected");
     // A destination held (set here without an assignment), then removed.
@@ -146,7 +146,7 @@ fn claim_28_an_empty_assignment_installs_driving() {
 #[test]
 fn claim_28_a_seized_vehicle_has_nothing_installed() {
     let (mut w, _) = game(&[]);
-    let h = teleporting(&mut w, "CHRONOT", at(2, 6));
+    let h = teleporting(&mut w, "CHRONOTANK", at(2, 6));
     w.obj_mut(h).unwrap().lift.seized = true;
     assign_destination(&mut w, h, None);
     assert!(!driving(&w, h));
@@ -156,9 +156,9 @@ fn claim_28_a_seized_vehicle_has_nothing_installed() {
 #[test]
 fn claim_28_placement_installs_driving() {
     let (mut w, _) = game(&[]);
-    let h = place_vehicle(&mut w, "CHRONOT", 0, at(2, 6), 0);
+    let h = place_vehicle(&mut w, "CHRONOTANK", 0, at(2, 6), 0);
     assert!(driving(&w, h));
-    let q = place_vehicle(&mut w, "TELEQ", 0, at(2, 8), 0);
+    let q = place_vehicle(&mut w, "TELEPORTQUEUE", 0, at(2, 8), 0);
     assert!(!driving(&w, q), "the rule does not cover the flag-off type");
 }
 
@@ -166,7 +166,7 @@ fn claim_28_placement_installs_driving() {
 #[test]
 fn claim_28_a_docking_assignment_jumps_and_the_jump_installs_driving() {
     let (mut w, refn) = game(&[]);
-    let h = teleporting(&mut w, "CHRONOT", at(6, 0));
+    let h = teleporting(&mut w, "CHRONOTANK", at(6, 0));
     w.obj_mut(h).unwrap().contact = Some(refn);
     assign_destination(&mut w, h, Some(Target::Cell(dock_cell())));
     assert!(!driving(&w, h));
@@ -183,7 +183,7 @@ fn claim_28_a_docking_assignment_jumps_and_the_jump_installs_driving() {
 fn claim_21_installing_driving_cancels_a_pending_jump() {
     let (mut w, refn) = game(&[]);
     let here = at(6, 0);
-    let h = teleporting(&mut w, "CHRONOT", here);
+    let h = teleporting(&mut w, "CHRONOTANK", here);
     w.obj_mut(h).unwrap().contact = Some(refn);
     assign_destination(&mut w, h, Some(Target::Cell(dock_cell())));
     assert!(landing(&w, h).is_some());
@@ -200,8 +200,8 @@ fn claim_21_installing_driving_cancels_a_pending_jump() {
 #[test]
 fn claim_28_an_occupied_docking_cell_then_the_repeated_dock_test() {
     let (mut w, refn) = game(&[]);
-    let occupant = place_vehicle(&mut w, "HARV", 0, dock_cell(), 0);
-    let h = place_vehicle(&mut w, "CHRONOT", 0, at(6, 0), 0);
+    let occupant = place_vehicle(&mut w, "HARVESTER", 0, dock_cell(), 0);
+    let h = place_vehicle(&mut w, "CHRONOTANK", 0, at(6, 0), 0);
     in_enter(&mut w, h, refn);
     harvest::process_enter(&mut w, h);
     let o = w.obj(h).unwrap();
@@ -229,7 +229,7 @@ fn claim_28_an_occupied_docking_cell_then_the_repeated_dock_test() {
 #[test]
 fn claim_28_one_jump_when_the_offer_and_the_test_both_act() {
     let (mut w, refn) = game(&[]);
-    let h = place_vehicle(&mut w, "CHRONOT", 0, at(6, 0), 0);
+    let h = place_vehicle(&mut w, "CHRONOTANK", 0, at(6, 0), 0);
     assert!(driving(&w, h));
     in_enter(&mut w, h, refn);
     harvest::process_enter(&mut w, h);
@@ -251,7 +251,7 @@ fn claim_28_one_jump_when_the_offer_and_the_test_both_act() {
 fn claim_27_the_fallback_stops_a_moving_miner() {
     let (mut w, refn) = game(&[]);
     let start = at(10, 6);
-    let h = place_vehicle(&mut w, "CHRONOT", 0, start, 0);
+    let h = place_vehicle(&mut w, "CHRONOTANK", 0, start, 0);
     assign_destination(&mut w, h, Some(Target::Cell(at(10, -8))));
     testkit::run(&mut w, 6);
     assert!(w.obj(h).unwrap().drive.as_ref().unwrap().track.is_some());
@@ -285,10 +285,10 @@ fn claim_16_b_reads_the_current_locomotor() {
         forced: true,
         anywhere: false,
     };
-    let d = place_vehicle(&mut w, "CHRONOT", 0, at(2, 6), 0);
+    let d = place_vehicle(&mut w, "CHRONOTANK", 0, at(2, 6), 0);
     assert!(driving(&w, d));
     assert!(scatter::request(&mut w, d, req));
-    let t = teleporting(&mut w, "CHRONOT", at(2, 9));
+    let t = teleporting(&mut w, "CHRONOTANK", at(2, 9));
     assert!(!scatter::request(&mut w, t, req));
     assert_eq!(w.obj(t).unwrap().dest, None);
 }
@@ -299,7 +299,7 @@ fn claim_17_case_c_the_remembered_cell_is_driven_to() {
     let here = at(0, 4);
     let far = at(10, 4);
     let (mut w, _) = game(&[(here, ORE, 5), (far, ORE, 5)]);
-    let h = teleporting(&mut w, "CHRONOT", here);
+    let h = teleporting(&mut w, "CHRONOTANK", here);
     let t = w.tick;
     let o = w.obj_mut(h).unwrap();
     o.beh.force(Behaviour::Harvest, t, true);
@@ -320,7 +320,7 @@ fn claim_17_case_c_the_remembered_cell_is_driven_to() {
 #[test]
 fn claim_28_a_queued_destination_is_driven() {
     let (mut w, _) = game(&[]);
-    let h = teleporting(&mut w, "CHRONOT", at(2, 6));
+    let h = teleporting(&mut w, "CHRONOTANK", at(2, 6));
     let first = at(12, 6);
     w.obj_mut(h).unwrap().queued_dests = vec![Target::Cell(first)];
     glasnost_sim::process::fall_back(&mut w, h, false);
@@ -339,7 +339,7 @@ fn claim_28_a_queued_destination_is_driven() {
 #[test]
 fn claim_20_e_the_fall_back_comes_after_the_jump_tick() {
     let (mut w, _) = game(&[]);
-    let q = teleporting(&mut w, "TELEQ", at(2, 6));
+    let q = teleporting(&mut w, "TELEPORTQUEUE", at(2, 6));
     let t = w.tick;
     w.obj_mut(q).unwrap().beh.force(Behaviour::Move, t, true);
     assign_destination(&mut w, q, Some(Target::Cell(at(12, 6))));
@@ -367,7 +367,7 @@ fn claim_28_d34_c_the_cycle_jumps_only_to_the_docking_cell() {
         }
     }
     let (mut w, _) = game(&ore);
-    let h = place_vehicle(&mut w, "CHRONOT", 0, at(8, 6), 0);
+    let h = place_vehicle(&mut w, "CHRONOTANK", 0, at(8, 6), 0);
     let t = w.tick;
     w.obj_mut(h).unwrap().beh.force(Behaviour::Harvest, t, true);
     let mut jumps = 0;
@@ -419,13 +419,13 @@ fn claim_28_d34_c_the_cycle_jumps_only_to_the_docking_cell() {
 #[test]
 fn claim_28_a_sale_jumps_to_the_scatter_cell() {
     let mut r = ruleset();
-    r.sim.buildings.get_mut("REFN").unwrap().econ.buildup = Some(true);
+    r.sim.buildings.get_mut("REFINERY").unwrap().econ.buildup = Some(true);
     let mut w = game_with_ore(&r, &[], 7);
     while w.tick <= w.orders_blocked_through {
         testkit::run(&mut w, 1);
     }
-    let refn = place_building(&mut w, "REFN", 0, refinery_cell());
-    let h = place_vehicle(&mut w, "CHRONOT", 0, at(6, 0), 0);
+    let refn = place_building(&mut w, "REFINERY", 0, refinery_cell());
+    let h = place_vehicle(&mut w, "CHRONOTANK", 0, at(6, 0), 0);
     w.obj_mut(h).unwrap().econ.harvest = Some(HarvestState {
         load: vec![CAPACITY, 0],
         phase: Phase::Returning,
@@ -511,13 +511,13 @@ fn sold_while_unloading(
     remembered: Option<CellXY>,
 ) -> (World, ObjectId, ObjectId) {
     let mut r = ruleset();
-    r.sim.buildings.get_mut("REFN").unwrap().econ.buildup = Some(true);
+    r.sim.buildings.get_mut("REFINERY").unwrap().econ.buildup = Some(true);
     let mut w = game_with_ore(&r, ore, 7);
     while w.tick <= w.orders_blocked_through {
         testkit::run(&mut w, 1);
     }
-    let refn = place_building(&mut w, "REFN", 0, refinery_cell());
-    let h = place_vehicle(&mut w, "CHRONOT", 0, at(6, 0), 0);
+    let refn = place_building(&mut w, "REFINERY", 0, refinery_cell());
+    let h = place_vehicle(&mut w, "CHRONOTANK", 0, at(6, 0), 0);
     w.obj_mut(h).unwrap().econ.harvest = Some(HarvestState {
         load,
         phase: Phase::Returning,
@@ -621,7 +621,7 @@ fn claim_28_a_sale_with_nothing_found_stays_on_the_docking_cell() {
 fn claim_28_a_sale_with_the_remembered_cell_taken_drives_there() {
     let ore_cell = at(4, 3);
     let (mut w, h, _) = sold_while_unloading(&[(ore_cell, ORE, 5)], vec![2, 0], Some(ore_cell));
-    let blocker = place_vehicle(&mut w, "HARV", 1, ore_cell, 0);
+    let blocker = place_vehicle(&mut w, "HARVESTER", 1, ore_cell, 0);
     assert!(marked(&w, ore_cell));
     let (t, c, jump) = first_move(&mut w, h);
     assert!(!jump, "a driven step at tick {t}, to {c:?}");
@@ -634,11 +634,11 @@ fn claim_28_a_sale_with_the_remembered_cell_taken_drives_there() {
 
 // ---- Seams sweep 3 (docs/m8-claims/seams-3.md): the exclusions of claim 28 on a real destination.
 
-/// A teleporting CHRONOT holding a destination, then given another one
+/// A teleporting CHRONOTANK holding a destination, then given another one
 /// that is no docking assignment; the state is changed by `exclude`.
 fn exclusion_case(exclude: impl Fn(&mut World, ObjectId)) -> (World, ObjectId) {
     let (mut w, _) = game(&[]);
-    let h = teleporting(&mut w, "CHRONOT", at(2, 6));
+    let h = teleporting(&mut w, "CHRONOTANK", at(2, 6));
     exclude(&mut w, h);
     w.obj_mut(h).unwrap().dest = Some(Target::Cell(at(12, 6)));
     assign_destination(&mut w, h, Some(Target::Cell(at(12, 8))));
@@ -671,7 +671,7 @@ fn claim_28_a_warp_pending_vehicle_has_nothing_installed() {
 #[test]
 fn claim_28_a_gripped_vehicle_has_nothing_installed() {
     let (w, h) = exclusion_case(|w, h| {
-        let lifter = place_vehicle(w, "TELEQ", 0, at(6, 6), 0);
+        let lifter = place_vehicle(w, "TELEPORTQUEUE", 0, at(6, 6), 0);
         w.obj_mut(h).unwrap().lift.lifter = Some(lifter);
     });
     assert!(!driving(&w, h));

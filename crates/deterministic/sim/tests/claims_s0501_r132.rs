@@ -37,10 +37,10 @@ fn pad_type(docks: i32, offsets: Option<Vec<[i32; 3]>>) -> glasnost_rules::sim::
     pad
 }
 
-/// The ruleset: the pad APAD (an aircraft factory, helipad and reload pad
+/// The ruleset: the pad AIRSTRIP (an aircraft factory, helipad and reload pad
 /// with `docks` docking places and the displacements `offsets`, a 2 × 2
 /// foundation); JET (armed, landable, not pad-bound, 2 rounds of the weapon
-/// Agm, docking at APAD); BOUND (as JET, pad-bound). TANK, a ground vehicle
+/// Agm, docking at AIRSTRIP); BOUND (as JET, pad-bound). TANK, a ground vehicle
 /// of the test house, is an occupant F7 refuses.
 fn rules_with(docks: i32, offsets: Option<Vec<[i32; 3]>>) -> Ruleset {
     let mut r = econ_common::ruleset();
@@ -48,10 +48,10 @@ fn rules_with(docks: i32, offsets: Option<Vec<[i32; 3]>>) -> Ruleset {
     r.sim.weapons.extend(c.sim.weapons.clone());
     r.sim.projectiles.extend(c.sim.projectiles.clone());
     r.sim.warheads.extend(c.sim.warheads.clone());
-    push(&mut r, "buildings", "APAD");
+    push(&mut r, "buildings", "AIRSTRIP");
     r.sim
         .buildings
-        .insert("APAD".into(), pad_type(docks, offsets));
+        .insert("AIRSTRIP".into(), pad_type(docks, offsets));
     r.sim.weapons.insert(
         "Agm".into(),
         WeaponType {
@@ -78,7 +78,7 @@ fn rules_with(docks: i32, offsets: Option<Vec<[i32; 3]>>) -> Ruleset {
         };
         u.combat.ammo = Some(2);
         u.econ.landable = Some(true);
-        u.econ.dock = Some(vec!["APAD".into()]);
+        u.econ.dock = Some(vec!["AIRSTRIP".into()]);
         u
     };
     push(&mut r, "aircraft", "JET");
@@ -187,12 +187,12 @@ fn next_processing(w: &mut World, a: ObjectId) -> (i32, i32) {
 }
 
 /// A JET of house 0 flying east at full speed in flight over open ground,
-/// toward a cell 12 cells east of where it started; `pad`: a pad APAD of
+/// toward a cell 12 cells east of where it started; `pad`: a pad AIRSTRIP of
 /// house 0 two cells west and eight south of the middle. Returns (world,
 /// JET, the pad).
 fn cruising(r: &Ruleset, pad: bool) -> (World, ObjectId, Option<ObjectId>) {
     let mut w = game(r);
-    let k = pad.then(|| building(&mut w, "APAD", 0, -2, 8));
+    let k = pad.then(|| building(&mut w, "AIRSTRIP", 0, -2, 8));
     ready(&mut w);
     let a = put(&mut w, "JET", -8, 0);
     step(&mut w);
@@ -558,7 +558,7 @@ fn claim_7_a_refusal_that_kept_the_destination_drops_back_to_the_ground() {
 fn landing_over_the_foundation(name: &str) -> (World, ObjectId, ObjectId) {
     let r = rules_with(1, Some(vec![OFF_PAD]));
     let mut w = game(&r);
-    let k = building(&mut w, "APAD", 0, 0, 0);
+    let k = building(&mut w, "AIRSTRIP", 0, 0, 0);
     ready(&mut w);
     let a = put(&mut w, name, 8, 0);
     step(&mut w);
@@ -940,7 +940,7 @@ fn claim_6_given_no_destination_outside_the_usable_area_starts_from_the_local_ed
 /// (world, pad, JET).
 fn approaching(r: &Ruleset) -> (World, ObjectId, ObjectId) {
     let mut w = game(r);
-    let k = building(&mut w, "APAD", 0, 0, 0);
+    let k = building(&mut w, "AIRSTRIP", 0, 0, 0);
     ready(&mut w);
     let a = put(&mut w, "JET", 8, 0);
     step(&mut w);

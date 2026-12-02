@@ -6,15 +6,15 @@
 //!
 //! Added on top of `sw_common`:
 //! - superweapon GENE (the genetic-conversion kind word), its building
-//!   GENEB;
+//!   GENEBANK;
 //! - warheads Mutate (infantry-death kind 9, the cell warhead), MutateX
 //!   (kind 9, cell spread 1, the explosion warhead), Plain (kind 0);
 //! - infantry GROWN (strength 300, the made type), BIG (strength 30 000),
-//!   HUSK (not human), JJC (crashable, jumpjet movement without the
+//!   HUSK (not human), ROCKETEERC (crashable, jumpjet movement without the
 //!   jumpjet type flag);
-//! - animations MUTA (make-infantry index 0, 4 image frames, no rate field:
-//!   one update per frame), MUTB (index 1, out of the one-entry list),
-//!   IONB (the launch animation), PRE (makes nothing, follow-up MUTA);
+//! - animations MUTAGEN (make-infantry index 0, 4 image frames, no rate field:
+//!   one update per frame), MUTANTB (index 1, out of the one-entry list),
+//!   IONB (the launch animation), BEFORE (makes nothing, follow-up MUTAGEN);
 //! - the general keys naming them, and the activation sound `Gene`.
 
 mod sw_common;
@@ -80,8 +80,8 @@ fn rules(explosion: bool) -> Ruleset {
         ..Default::default()
     };
     b.econ.super_weapon = Some("GENE".into());
-    r.sim.buildings.insert("GENEB".into(), b);
-    reg(&mut r, "buildings", "GENEB");
+    r.sim.buildings.insert("GENEBANK".into(), b);
+    reg(&mut r, "buildings", "GENEBANK");
     let verses = || Some(vec![d("1"); 11]);
     for (n, kind, spread) in [
         ("Mutate", 9, None),
@@ -98,7 +98,7 @@ fn rules(explosion: bool) -> Ruleset {
             },
         );
     }
-    // JJC: a crashable human type with jumpjet movement and no jumpjet type flag (S-0611 claim 7, MU13's fixture).
+    // ROCKETEERC: a crashable human type with jumpjet movement and no jumpjet type flag (S-0611 claim 7, MU13's fixture).
     let mut jjc = walker_like(&r, 100);
     jjc.locomotor = Some(Locomotor::Jumpjet);
     jjc.jumpjet = Some(false);
@@ -108,8 +108,8 @@ fn rules(explosion: bool) -> Ruleset {
     jjc.jumpjet_height = Some(500);
     jjc.jumpjet_accel = Some(d("2.0"));
     jjc.crashable = Some(true);
-    r.sim.infantry.insert("JJC".into(), jjc);
-    reg(&mut r, "infantry", "JJC");
+    r.sim.infantry.insert("ROCKETEERC".into(), jjc);
+    reg(&mut r, "infantry", "ROCKETEERC");
     for (n, hp) in [("GROWN", GROWN_HP), ("BIG", 30_000), ("HUSK", 100)] {
         let mut t = walker_like(&r, hp);
         if n == "HUSK" {
@@ -123,27 +123,27 @@ fn rules(explosion: bool) -> Ruleset {
         frame_count: Some(4),
         ..Default::default()
     };
-    r.sim.animations.insert("MUTA".into(), maker(0));
-    r.sim.animations.insert("MUTB".into(), maker(1));
+    r.sim.animations.insert("MUTAGEN".into(), maker(0));
+    r.sim.animations.insert("MUTANTB".into(), maker(1));
     r.sim.animations.insert(
-        "PRE".into(),
+        "BEFORE".into(),
         AnimationType {
             frame_count: Some(2),
-            next: Some("MUTA".into()),
+            next: Some("MUTAGEN".into()),
             ..Default::default()
         },
     );
     r.sim
         .animations
         .insert("IONB".into(), AnimationType::default());
-    for n in ["MUTA", "MUTB", "PRE", "IONB"] {
+    for n in ["MUTAGEN", "MUTANTB", "BEFORE", "IONB"] {
         reg(&mut r, "animations", n);
     }
     let g = &mut r.sim.general.superweapons;
     g.mutate_explosion = Some(explosion);
     g.mutate_explosion_warhead = Some("MutateX".into());
     g.mutate_warhead = Some("Mutate".into());
-    g.infantry_mutate = Some("MUTA".into());
+    g.infantry_mutate = Some("MUTAGEN".into());
     g.anim_to_infantry = Some(vec!["GROWN".into()]);
     g.ion_blast = Some("IONB".into());
     g.genetic_mutator_activate_sound = Some("Gene".into());
@@ -256,7 +256,7 @@ fn mark(w: &World, c: CellXY, l: Layer, p: u8) -> Option<Mark> {
 /// A ready GENE for Alpha (its building at (−6, −6)).
 fn armed(r: &Ruleset) -> World {
     let mut w = game(r);
-    sw_common::spawn(&mut w, "GENEB", ALPHA, -6, -6);
+    sw_common::spawn(&mut w, "GENEBANK", ALPHA, -6, -6);
     ready_tick(&mut w, ALPHA, GENE, 400);
     w
 }
@@ -506,7 +506,7 @@ fn claim_6_building_refuses() {
     let r = rules(false);
     let mut w = game(&r);
     let v = put(&mut w, "WALKER", BETA, at(0, 0), position::RIGHT);
-    let b = sw_common::spawn(&mut w, "AUXB", BETA, 3, 3);
+    let b = sw_common::spawn(&mut w, "AUXILIARY", BETA, 3, 3);
     // List the building in the victim's cell as an open gate would.
     w.cells.enter(at(0, 0), Layer::Ground, b, true);
     mutate(&mut w, v, None, Some(ALPHA));
@@ -574,14 +574,14 @@ fn claim_7_crash_victim_still_converts() {
     let c = at(0, 0);
     // On the ground: removed at once.
     let mut w = game(&r);
-    let v = put(&mut w, "JJC", BETA, c, position::RIGHT);
+    let v = put(&mut w, "ROCKETEERC", BETA, c, position::RIGHT);
     assert!(glasnost_sim::jump::is_jumpjet(&w, v));
     mutate(&mut w, v, None, Some(ALPHA));
     assert!(w.obj(v).is_none(), "the flag alone does not keep it");
     assert_eq!(makers(&w).len(), 1);
     // Above the surface: a crash, and the conversion anyway.
     let mut w = game(&r);
-    let v = put(&mut w, "JJC", BETA, c, position::RIGHT);
+    let v = put(&mut w, "ROCKETEERC", BETA, c, position::RIGHT);
     // MU13: 1 remaining health, so that the airborne mutating hit's raised damage of 1 kills (S-0302 claims 5 and 17).
     w.obj_mut(v).unwrap().pos.z += 300;
     w.obj_mut(v).unwrap().health = 1;
@@ -642,7 +642,7 @@ fn s0107_claim_17_row_7_crash_changes_only_the_removal() {
     // On the ground: the victim is removed; the animation's span from the
     // death tick to its end.
     let mut w = game(&r);
-    let v = put(&mut w, "JJC", BETA, c, position::RIGHT);
+    let v = put(&mut w, "ROCKETEERC", BETA, c, position::RIGHT);
     w.obj_mut(v).unwrap().health = 1;
     let t0 = w.tick;
     kill(&mut w, v);
@@ -653,7 +653,7 @@ fn s0107_claim_17_row_7_crash_changes_only_the_removal() {
     // Above the surface: a crash, the mark taken at crash entry, and the
     // animation ends after the same span while the victim still crashes.
     let mut w = game(&r);
-    let v = put(&mut w, "JJC", BETA, c, position::RIGHT);
+    let v = put(&mut w, "ROCKETEERC", BETA, c, position::RIGHT);
     w.obj_mut(v).unwrap().pos.z += 2000;
     w.obj_mut(v).unwrap().health = 1;
     let t0 = w.tick;
@@ -841,23 +841,23 @@ fn claim_10_new_unit() {
 #[test]
 fn claim_9_index_and_followup() {
     let mut r = rules(false);
-    r.sim.general.superweapons.infantry_mutate = Some("MUTB".into());
+    r.sim.general.superweapons.infantry_mutate = Some("MUTANTB".into());
     let mut w = game(&r);
     assert!(
         w.rules()
             .superweapons
             .warnings
             .iter()
-            .any(|x| x.contains("MUTB"))
+            .any(|x| x.contains("MUTANTB"))
     );
     let v = put(&mut w, "WALKER", BETA, at(0, 0), position::RIGHT);
     mutate(&mut w, v, None, Some(ALPHA));
     let m = makers(&w)[0];
     assert_eq!(finish(&mut w, m).0, None);
     assert!(infantry_of(&w, "GROWN").is_empty());
-    // PRE makes nothing itself, its follow-up MUTA makes the unit.
+    // BEFORE makes nothing itself, its follow-up MUTAGEN makes the unit.
     let mut r = rules(false);
-    r.sim.general.superweapons.infantry_mutate = Some("PRE".into());
+    r.sim.general.superweapons.infantry_mutate = Some("BEFORE".into());
     let mut w = game(&r);
     let v = put(&mut w, "WALKER", BETA, at(0, 0), position::RIGHT);
     mutate(&mut w, v, None, Some(ALPHA));
@@ -1147,7 +1147,7 @@ fn claim_14_parasite_and_designator_take_nothing() {
     for variant in ["parasite", "designator"] {
         let mut r = rules(false);
         r.sim.warheads.insert(
-            "CTRL".into(),
+            "CONTROLLER".into(),
             WarheadType {
                 verses: Some(vec![d("1"); 11]),
                 parasite: Some(variant == "parasite"),
@@ -1156,7 +1156,7 @@ fn claim_14_parasite_and_designator_take_nothing() {
             },
         );
         let mut ray = r.sim.weapons["Rifle"].clone();
-        ray.warhead = Some("CTRL".into());
+        ray.warhead = Some("CONTROLLER".into());
         r.sim.weapons.insert("Ray".into(), ray);
         let brute = r.sim.infantry.get_mut("GROWN").unwrap();
         brute.primary = Some("Ray".into());

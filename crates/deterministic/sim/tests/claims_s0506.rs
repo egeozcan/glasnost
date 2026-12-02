@@ -52,35 +52,35 @@ fn launcher(spawns: &str, n: i32, weapon: &str) -> UnitType {
 }
 
 /// The combat ruleset with these tests' types:
-/// - rocket types RKA (set A), RKB (set B), RKC (set C), all with the
+/// - rocket types ROCKETA (set A), ROCKETB (set B), ROCKETC (set C), all with the
 ///   missile-spawn flag;
-/// - launchers LNA (one RKA slot), LNB (two RKB slots), LNC (one RKC
+/// - launchers LAUNCHERA (one ROCKETA slot), LAUNCHERB (two ROCKETB slots), LAUNCHERC (one ROCKETC
 ///   slot), driving vehicles with the spawner weapon Launch (range 30 cells);
 /// - a target vehicle VICTIM of strength 5000.
 ///
-/// Warhead RKW (spread 2 cells, versus 1 everywhere). Set parameters are invented: short pauses and tilts, a fast
+/// Warhead ROCKETHEAD (spread 2 cells, versus 1 everywhere). Set parameters are invented: short pauses and tilts, a fast
 /// acceleration and a low cruise altitude, so that flights stay short.
 fn rules() -> Ruleset {
     let mut r = testkit::combat_ruleset();
     let push = |r: &mut Ruleset, reg: &str, n: &str| {
         r.registries.entry(reg.into()).or_default().push(n.into());
     };
-    for n in ["RKA", "RKB", "RKC"] {
+    for n in ["ROCKETA", "ROCKETB", "ROCKETC"] {
         push(&mut r, "aircraft", n);
     }
-    for n in ["LNA", "LNB", "LNC", "VICTIM"] {
+    for n in ["LAUNCHERA", "LAUNCHERB", "LAUNCHERC", "VICTIM"] {
         push(&mut r, "vehicles", n);
     }
     let s = &mut r.sim;
-    s.aircraft.insert("RKA".into(), rocket(50));
-    s.aircraft.insert("RKB".into(), rocket(40));
-    s.aircraft.insert("RKC".into(), rocket(40));
+    s.aircraft.insert("ROCKETA".into(), rocket(50));
+    s.aircraft.insert("ROCKETB".into(), rocket(40));
+    s.aircraft.insert("ROCKETC".into(), rocket(40));
     s.vehicles
-        .insert("LNA".into(), launcher("RKA", 1, "Launch"));
+        .insert("LAUNCHERA".into(), launcher("ROCKETA", 1, "Launch"));
     s.vehicles
-        .insert("LNB".into(), launcher("RKB", 2, "Launch"));
+        .insert("LAUNCHERB".into(), launcher("ROCKETB", 2, "Launch"));
     s.vehicles
-        .insert("LNC".into(), launcher("RKC", 1, "Launch"));
+        .insert("LAUNCHERC".into(), launcher("ROCKETC", 1, "Launch"));
     s.vehicles.insert(
         "VICTIM".into(),
         UnitType {
@@ -105,7 +105,7 @@ fn rules() -> Ruleset {
         },
     );
     s.warheads.insert(
-        "RKW".into(),
+        "ROCKETHEAD".into(),
         glasnost_rules::sim::WarheadType {
             cell_spread: dec("2"),
             percent_at_max: dec("0.5"),
@@ -114,9 +114,9 @@ fn rules() -> Ruleset {
         },
     );
     let g = &mut s.general;
-    g.v3_rocket_type = Some("RKA".into());
-    g.d_misl_type = Some("RKB".into());
-    g.c_misl_type = Some("RKC".into());
+    g.v3_rocket_type = Some("ROCKETA".into());
+    g.d_misl_type = Some("ROCKETB".into());
+    g.c_misl_type = Some("ROCKETC".into());
     g.v3_rocket_pause_frames = Some(4);
     g.v3_rocket_tilt_frames = Some(10);
     g.v3_rocket_altitude = Some(600);
@@ -138,10 +138,10 @@ fn rules() -> Ruleset {
     g.c_misl_altitude = Some(500);
     g.c_misl_acceleration = dec("3");
     g.c_misl_damage = Some(150);
-    g.v3_warhead = Some("RKW".into());
+    g.v3_warhead = Some("ROCKETHEAD".into());
     g.v3_elite_warhead = Some("SA".into());
-    g.d_misl_warhead = Some("RKW".into());
-    g.c_misl_warhead = Some("RKW".into());
+    g.d_misl_warhead = Some("ROCKETHEAD".into());
+    g.c_misl_warhead = Some("ROCKETHEAD".into());
     r
 }
 
@@ -198,7 +198,7 @@ fn rockets(w: &World) -> Vec<ObjectId> {
 fn set_a_launcher_attacks_in_play() {
     let r = rules();
     let mut w = game(&r);
-    let lna = spawn_at(&mut w, "LNA", 0, 0, 0, 0);
+    let lna = spawn_at(&mut w, "LAUNCHERA", 0, 0, 0, 0);
     let victim = spawn_at(&mut w, "VICTIM", 1, 8, 0, 0);
     let aim = w.obj(victim).unwrap().pos;
     let h0 = w.obj(victim).unwrap().health;
@@ -269,7 +269,7 @@ fn claim_2_pass_timing() {
     let r = rules();
     let mut w = game(&r);
     let created = w.tick;
-    let lna = spawn_at(&mut w, "LNA", 0, 0, 0, 0);
+    let lna = spawn_at(&mut w, "LAUNCHERA", 0, 0, 0, 0);
     // A friendly target, so that the launcher acquires nothing by itself.
     let victim = spawn_at(&mut w, "VICTIM", 0, 8, 0, 0);
     // spec: S-0506 claim 2 (the first pass 20 ticks after creation)
@@ -299,7 +299,7 @@ fn claim_2_pass_timing() {
 fn claim_3_pending_target() {
     let r = rules();
     let mut w = game(&r);
-    let lna = spawn_at(&mut w, "LNA", 0, 0, 0, 0);
+    let lna = spawn_at(&mut w, "LAUNCHERA", 0, 0, 0, 0);
     let a = spawn_at(&mut w, "VICTIM", 1, 8, 0, 0);
     let b = spawn_at(&mut w, "VICTIM", 1, 8, 3, 0);
     w.obj_mut(lna).unwrap().spawn.as_mut().unwrap().target = Some(Target::Object(a));
@@ -320,9 +320,9 @@ fn claim_3_pending_target() {
 fn claim_6_spacing() {
     for (flag, gap) in [(true, 10), (false, 20)] {
         let mut r = rules();
-        r.sim.vehicles.get_mut("LNB").unwrap().missile_spawn = Some(flag);
+        r.sim.vehicles.get_mut("LAUNCHERB").unwrap().missile_spawn = Some(flag);
         let mut w = game(&r);
-        let lnb = spawn_at(&mut w, "LNB", 0, 0, 0, 0);
+        let lnb = spawn_at(&mut w, "LAUNCHERB", 0, 0, 0, 0);
         let victim = spawn_at(&mut w, "VICTIM", 1, 8, 0, 0);
         let objs: Vec<ObjectId> = controller(&w, lnb)
             .slots
@@ -350,9 +350,9 @@ fn claim_6_spacing() {
 fn claim_6_spacing_quirk_off() {
     let mut r = rules();
     r.globals.quirks.launch_spacing_from_spawner_type = false;
-    r.sim.vehicles.get_mut("LNB").unwrap().missile_spawn = Some(false);
+    r.sim.vehicles.get_mut("LAUNCHERB").unwrap().missile_spawn = Some(false);
     let mut w = game(&r);
-    let lnb = spawn_at(&mut w, "LNB", 0, 0, 0, 0);
+    let lnb = spawn_at(&mut w, "LAUNCHERB", 0, 0, 0, 0);
     let victim = spawn_at(&mut w, "VICTIM", 1, 8, 0, 0);
     let objs: Vec<ObjectId> = controller(&w, lnb)
         .slots
@@ -378,7 +378,7 @@ fn claim_6_spacing_quirk_off() {
 fn claim_8_release_and_rail() {
     let r = rules();
     let mut w = game(&r);
-    let lnb = spawn_at(&mut w, "LNB", 0, 0, 0, 0);
+    let lnb = spawn_at(&mut w, "LAUNCHERB", 0, 0, 0, 0);
     let victim = spawn_at(&mut w, "VICTIM", 1, 8, 0, 0);
     spawn::shot(&mut w, lnb, Target::Object(victim));
     let done = testkit_run_until(&mut w, 120, |w| {
@@ -412,7 +412,7 @@ fn claim_8_release_and_rail() {
 fn claim_9_regeneration() {
     let r = rules();
     let mut w = game(&r);
-    let lna = spawn_at(&mut w, "LNA", 0, 0, 0, 0);
+    let lna = spawn_at(&mut w, "LAUNCHERA", 0, 0, 0, 0);
     let victim = spawn_at(&mut w, "VICTIM", 1, 8, 0, 0);
     let first = controller(&w, lna).slots[0].object.unwrap();
     spawn::shot(&mut w, lna, Target::Object(victim));
@@ -437,7 +437,7 @@ fn claim_10_lockouts() {
     use glasnost_sim::combat::check::{Answer, check};
     let r = rules();
     let mut w = game(&r);
-    let lnb = spawn_at(&mut w, "LNB", 0, 0, 0, 0);
+    let lnb = spawn_at(&mut w, "LAUNCHERB", 0, 0, 0, 0);
     let victim = spawn_at(&mut w, "VICTIM", 1, 8, 0, 0);
     spawn::shot(&mut w, lnb, Target::Object(victim));
     assert!(testkit_run_until(&mut w, 120, |w| spawn::launching_count(
@@ -480,7 +480,7 @@ fn claim_10_lockouts() {
 fn claim_10_track_hold() {
     let r = rules();
     let mut w = game(&r);
-    let lna = spawn_at(&mut w, "LNA", 0, 0, 0, 0);
+    let lna = spawn_at(&mut w, "LAUNCHERA", 0, 0, 0, 0);
     let victim = spawn_at(&mut w, "VICTIM", 1, 8, 0, 0);
     spawn::shot(&mut w, lna, Target::Object(victim));
     assert!(testkit_run_until(&mut w, 120, |w| spawn::launching_count(
@@ -510,7 +510,7 @@ fn claim_10_track_hold() {
 fn claim_11_reset() {
     let r = rules();
     let mut w = game(&r);
-    let lnb = spawn_at(&mut w, "LNB", 0, 0, 0, 0);
+    let lnb = spawn_at(&mut w, "LAUNCHERB", 0, 0, 0, 0);
     let victim = spawn_at(&mut w, "VICTIM", 1, 8, 0, 0);
     spawn::shot(&mut w, lnb, Target::Object(victim));
     assert!(testkit_run_until(&mut w, 120, |w| controller(w, lnb).slots
@@ -535,7 +535,7 @@ fn claim_11_reset() {
 fn claim_11_target_leaves_play() {
     let r = rules();
     let mut w = game(&r);
-    let lnb = spawn_at(&mut w, "LNB", 0, 0, 0, 0);
+    let lnb = spawn_at(&mut w, "LAUNCHERB", 0, 0, 0, 0);
     let victim = spawn_at(&mut w, "VICTIM", 1, 8, 0, 0);
     spawn::shot(&mut w, lnb, Target::Object(victim));
     assert!(testkit_run_until(&mut w, 120, |w| controller(w, lnb).slots
@@ -567,7 +567,7 @@ fn claim_13_rail_missile_vanishes() {
         let mut r = rules();
         r.globals.quirks.rail_missile_vanishes_with_spawner = vanish;
         let mut w = game(&r);
-        let lna = spawn_at(&mut w, "LNA", 0, 0, 0, 0);
+        let lna = spawn_at(&mut w, "LAUNCHERA", 0, 0, 0, 0);
         let victim = spawn_at(&mut w, "VICTIM", 1, 8, 0, 0);
         spawn::shot(&mut w, lna, Target::Object(victim));
         assert!(testkit_run_until(&mut w, 120, |w| controller(w, lna).slots
@@ -585,7 +585,7 @@ fn claim_13_rail_missile_vanishes() {
 fn claim_13_docked_removed() {
     let r = rules();
     let mut w = game(&r);
-    let lnb = spawn_at(&mut w, "LNB", 0, 0, 0, 0);
+    let lnb = spawn_at(&mut w, "LAUNCHERB", 0, 0, 0, 0);
     let objs: Vec<ObjectId> = controller(&w, lnb)
         .slots
         .iter()
@@ -602,7 +602,7 @@ fn claim_13_docked_removed() {
 fn claim_13_owner_change() {
     let r = rules();
     let mut w = game(&r);
-    let lna = spawn_at(&mut w, "LNA", 0, 0, 0, 0);
+    let lna = spawn_at(&mut w, "LAUNCHERA", 0, 0, 0, 0);
     let old = controller(&w, lna).slots[0].object.unwrap();
     testkit::run(&mut w, 25);
     w.obj_mut(lna).unwrap().owner = Some(HouseId(1));
@@ -632,7 +632,7 @@ fn f2_placement_facing() {
 fn claim_7_launch_point() {
     let r = rules();
     let mut w = game(&r);
-    let lna = spawn_at(&mut w, "LNA", 0, 0, 0, 300);
+    let lna = spawn_at(&mut w, "LAUNCHERA", 0, 0, 0, 300);
     let victim = spawn_at(&mut w, "VICTIM", 1, 8, 0, 0);
     let x = controller(&w, lna).slots[0].object.unwrap();
     spawn::shot(&mut w, lna, Target::Object(victim));
@@ -659,7 +659,7 @@ fn claim_7_launch_point() {
 fn claim_7_set_c_shift() {
     let r = rules();
     let mut w = game(&r);
-    let lnc = spawn_at(&mut w, "LNC", 0, 0, 0, 0);
+    let lnc = spawn_at(&mut w, "LAUNCHERC", 0, 0, 0, 0);
     let victim = spawn_at(&mut w, "VICTIM", 1, 8, 0, 0);
     let x = controller(&w, lnc).slots[0].object.unwrap();
     spawn::shot(&mut w, lnc, Target::Object(victim));
@@ -682,7 +682,7 @@ fn claim_7_set_c_shift() {
 fn claim_15_set_c_raise() {
     let r = rules();
     let mut w = game(&r);
-    let lnc = spawn_at(&mut w, "LNC", 0, 0, 0, 0);
+    let lnc = spawn_at(&mut w, "LAUNCHERC", 0, 0, 0, 0);
     let victim = spawn_at(&mut w, "VICTIM", 1, 8, 0, 0);
     let x = controller(&w, lnc).slots[0].object.unwrap();
     spawn::shot(&mut w, lnc, Target::Object(victim));
@@ -717,7 +717,7 @@ fn claim_15_set_c_raise() {
 fn claim_17_set_b_descent() {
     let r = rules();
     let mut w = game(&r);
-    let lnb = spawn_at(&mut w, "LNB", 0, 0, 0, 0);
+    let lnb = spawn_at(&mut w, "LAUNCHERB", 0, 0, 0, 0);
     let victim = spawn_at(&mut w, "VICTIM", 1, 10, 0, 0);
     let h0 = w.obj(victim).unwrap().health;
     let x = controller(&w, lnb).slots[0].object.unwrap();
@@ -755,7 +755,7 @@ fn claim_17_set_b_descent() {
 fn claim_19_elite_launch() {
     let r = rules();
     let mut w = game(&r);
-    let lna = spawn_at(&mut w, "LNA", 0, 0, 0, 0);
+    let lna = spawn_at(&mut w, "LAUNCHERA", 0, 0, 0, 0);
     let victim = spawn_at(&mut w, "VICTIM", 1, 8, 0, 0);
     w.obj_mut(lna).unwrap().combat.experience = glasnost_num::F32(0x4040_0000); // nocite: 3.0 as a single, an elite experience (S-0311 claim 1)
     let x = controller(&w, lna).slots[0].object.unwrap();
@@ -781,7 +781,7 @@ fn claim_20_interception() {
         let mut r = rules();
         r.globals.quirks.destroyed_rocket_still_detonates = keep;
         let mut w = game(&r);
-        let lna = spawn_at(&mut w, "LNA", 0, 0, 0, 0);
+        let lna = spawn_at(&mut w, "LAUNCHERA", 0, 0, 0, 0);
         let victim = spawn_at(&mut w, "VICTIM", 1, 8, 0, 0);
         let x = controller(&w, lna).slots[0].object.unwrap();
         spawn::shot(&mut w, lna, Target::Object(victim));
@@ -821,7 +821,7 @@ fn claim_20_interception() {
 fn claim_18_map_edge() {
     let r = rules();
     let mut w = game(&r);
-    let lna = spawn_at(&mut w, "LNA", 0, 0, 0, 0);
+    let lna = spawn_at(&mut w, "LAUNCHERA", 0, 0, 0, 0);
     let x = controller(&w, lna).slots[0].object.unwrap();
     // Put the missile in ascent at the north corner of the map, facing out.
     glasnost_sim::rocket::place(&mut w, x, Pos::new(10, 10, 300), 0, lna);
@@ -855,9 +855,9 @@ fn claim_18_map_edge() {
 #[test]
 fn claim_21_trailer() {
     let mut r = rules();
-    r.sim.aircraft.get_mut("RKA").unwrap().trailer = Some("TRL".into());
+    r.sim.aircraft.get_mut("ROCKETA").unwrap().trailer = Some("TRAILER".into());
     let mut w = game(&r);
-    let lna = spawn_at(&mut w, "LNA", 0, 0, 0, 0);
+    let lna = spawn_at(&mut w, "LAUNCHERA", 0, 0, 0, 0);
     let victim = spawn_at(&mut w, "VICTIM", 1, 12, 0, 0);
     let x = controller(&w, lna).slots[0].object.unwrap();
     spawn::shot(&mut w, lna, Target::Object(victim));
@@ -873,7 +873,7 @@ fn claim_21_trailer() {
         testkit::run(&mut w, 1);
         if w.effects
             .iter()
-            .any(|e| matches!(e, Effect::Anim { name, .. } if name == "TRL"))
+            .any(|e| matches!(e, Effect::Anim { name, .. } if name == "TRAILER"))
         {
             ticks.push(t);
         }
@@ -888,13 +888,18 @@ fn claim_21_trailer() {
 #[test]
 fn kill_experience_to_launcher() {
     let mut r = rules();
-    r.sim.vehicles.get_mut("LNA").unwrap().combat.trainable = Some(true);
-    r.sim.aircraft.get_mut("RKA").unwrap().combat.trainable = Some(false);
+    r.sim
+        .vehicles
+        .get_mut("LAUNCHERA")
+        .unwrap()
+        .combat
+        .trainable = Some(true);
+    r.sim.aircraft.get_mut("ROCKETA").unwrap().combat.trainable = Some(false);
     r.sim.vehicles.get_mut("VICTIM").unwrap().strength = Some(100);
     r.sim.vehicles.get_mut("VICTIM").unwrap().cost = Some(900);
-    r.sim.vehicles.get_mut("LNA").unwrap().cost = Some(300);
+    r.sim.vehicles.get_mut("LAUNCHERA").unwrap().cost = Some(300);
     let mut w = game(&r);
-    let lna = spawn_at(&mut w, "LNA", 0, 0, 0, 0);
+    let lna = spawn_at(&mut w, "LAUNCHERA", 0, 0, 0, 0);
     let victim = spawn_at(&mut w, "VICTIM", 1, 8, 0, 0);
     let x = controller(&w, lna).slots[0].object.unwrap();
     spawn::shot(&mut w, lna, Target::Object(victim));
@@ -909,7 +914,7 @@ fn kill_experience_to_launcher() {
 fn save_load_mid_flight() {
     let r = rules();
     let mut w = game(&r);
-    let lnb = spawn_at(&mut w, "LNB", 0, 0, 0, 0);
+    let lnb = spawn_at(&mut w, "LAUNCHERB", 0, 0, 0, 0);
     let victim = spawn_at(&mut w, "VICTIM", 1, 8, 0, 0);
     spawn::shot(&mut w, lnb, Target::Object(victim));
     assert!(testkit_run_until(&mut w, 300, |w| rockets(w).iter().any(
@@ -937,7 +942,7 @@ fn save_load_mid_flight() {
 fn set_b_launcher_attacks_in_play() {
     let r = rules();
     let mut w = game(&r);
-    let lnb = spawn_at(&mut w, "LNB", 0, 0, 0, 0);
+    let lnb = spawn_at(&mut w, "LAUNCHERB", 0, 0, 0, 0);
     let victim = spawn_at(&mut w, "VICTIM", 1, 9, 2, 0);
     let h0 = w.obj(victim).unwrap().health;
     let objs: Vec<ObjectId> = controller(&w, lnb)
@@ -980,12 +985,12 @@ fn phase_of(w: &World, x: ObjectId) -> Option<Phase> {
         .and_then(|r| r.phase)
 }
 
-/// Shoots LNA at a hostile VICTIM 8 cells east and runs until its missile
+/// Shoots LAUNCHERA at a hostile VICTIM 8 cells east and runs until its missile
 /// reaches `phase`; returns the world, the launcher, the victim and the
 /// missile.
 fn fly_until(r: &Ruleset, phase: Phase) -> (World, ObjectId, ObjectId, ObjectId) {
     let mut w = game(r);
-    let lna = spawn_at(&mut w, "LNA", 0, 0, 0, 0);
+    let lna = spawn_at(&mut w, "LAUNCHERA", 0, 0, 0, 0);
     let victim = spawn_at(&mut w, "VICTIM", 1, 8, 0, 0);
     let x = controller(&w, lna).slots[0].object.unwrap();
     spawn::shot(&mut w, lna, Target::Object(victim));
@@ -1003,7 +1008,7 @@ fn warhead(w: &World, name: &str) -> u32 {
 }
 
 fn blast(w: &mut World, at: Pos) {
-    let wh = warhead(w, "RKW");
+    let wh = warhead(w, "ROCKETHEAD");
     glasnost_sim::combat::area::detonate(
         w,
         glasnost_sim::combat::area::Detonation {
@@ -1107,7 +1112,7 @@ fn claim_20_destroyed_in_pause() {
 fn claim_13_killed_spawner_releases_preparing() {
     let r = rules();
     let mut w = game(&r);
-    let lnb = spawn_at(&mut w, "LNB", 0, 0, 0, 0);
+    let lnb = spawn_at(&mut w, "LAUNCHERB", 0, 0, 0, 0);
     let victim = spawn_at(&mut w, "VICTIM", 1, 8, 0, 0);
     spawn::shot(&mut w, lnb, Target::Object(victim));
     assert!(testkit_run_until(&mut w, 120, |w| controller(w, lnb).slots
@@ -1135,7 +1140,7 @@ fn claim_8_set_c_rail_time() {
         // Set C's own pause + tilt (5 + 9) differs from set B's (3 + 8).
         r.sim.general.c_misl_tilt_frames = Some(9);
         let mut w = game(&r);
-        let lnc = spawn_at(&mut w, "LNC", 0, 0, 0, 0);
+        let lnc = spawn_at(&mut w, "LAUNCHERC", 0, 0, 0, 0);
         let victim = spawn_at(&mut w, "VICTIM", 1, 8, 0, 0);
         spawn::shot(&mut w, lnc, Target::Object(victim));
         assert!(testkit_run_until(&mut w, 120, |w| controller(w, lnc).slots
@@ -1367,7 +1372,7 @@ fn claim_18_map_edge_quirk_off() {
     let mut r = rules();
     r.globals.quirks.rocket_stalls_at_map_edge = false;
     let mut w = game(&r);
-    let lna = spawn_at(&mut w, "LNA", 0, 0, 0, 0);
+    let lna = spawn_at(&mut w, "LAUNCHERA", 0, 0, 0, 0);
     let x = controller(&w, lna).slots[0].object.unwrap();
     glasnost_sim::rocket::place(&mut w, x, Pos::new(10, 10, 300), 0, lna);
     {
@@ -1418,7 +1423,7 @@ fn a_rocket_in_ascent_below_208_is_not_measured_on_the_ground() {
     );
 }
 
-/// Fires LNA (or LNC with `set_c`) with pause `p` and tilt `t` and returns
+/// Fires LAUNCHERA (or LAUNCHERC with `set_c`) with pause `p` and tilt `t` and returns
 /// the aim-fixing tick, the tick ascent starts and the tick of the first
 /// positive-speed movement attempt, plus the raise height gained (set C).
 fn boundaries(p: i32, t: i32, set_c: bool) -> (i32, i32, i32, i32) {
@@ -1432,7 +1437,14 @@ fn boundaries(p: i32, t: i32, set_c: bool) -> (i32, i32, i32, i32) {
         g.v3_rocket_tilt_frames = Some(t);
     }
     let mut w = game(&r);
-    let ln = spawn_at(&mut w, if set_c { "LNC" } else { "LNA" }, 0, 0, 0, 0);
+    let ln = spawn_at(
+        &mut w,
+        if set_c { "LAUNCHERC" } else { "LAUNCHERA" },
+        0,
+        0,
+        0,
+        0,
+    );
     let victim = spawn_at(&mut w, "VICTIM", 1, 8, 0, 0);
     let x = controller(&w, ln).slots[0].object.unwrap();
     spawn::shot(&mut w, ln, Target::Object(victim));
@@ -1499,7 +1511,7 @@ fn claim_25_idle_clear() {
         let mut r = rules();
         r.globals.quirks.spawner_pending_target_survives_idle_clear = on;
         let mut w = game(&r);
-        let lna = spawn_at(&mut w, "LNA", 0, 0, 0, 0);
+        let lna = spawn_at(&mut w, "LAUNCHERA", 0, 0, 0, 0);
         let a = spawn_at(&mut w, "VICTIM", 1, 8, 0, 0);
         w.obj_mut(lna).unwrap().target = Some(Target::Object(a));
         spawn::shot(&mut w, lna, Target::Object(a));
@@ -1517,7 +1529,7 @@ fn claim_25_explicit_clear_of_empty_target() {
         let mut r = rules();
         r.globals.quirks.spawner_pending_target_survives_idle_clear = on;
         let mut w = game(&r);
-        let lna = spawn_at(&mut w, "LNA", 0, 0, 0, 0);
+        let lna = spawn_at(&mut w, "LAUNCHERA", 0, 0, 0, 0);
         let a = spawn_at(&mut w, "VICTIM", 1, 8, 0, 0);
         let b = spawn_at(&mut w, "VICTIM", 1, 8, 3, 0);
         w.obj_mut(lna).unwrap().spawn.as_mut().unwrap().target = Some(Target::Object(a));
@@ -1535,7 +1547,7 @@ fn claim_25_explicit_clear_of_empty_target() {
 fn claim_25_clear_and_loss() {
     let r = rules();
     let mut w = game(&r);
-    let lna = spawn_at(&mut w, "LNA", 0, 0, 0, 0);
+    let lna = spawn_at(&mut w, "LAUNCHERA", 0, 0, 0, 0);
     let a = spawn_at(&mut w, "VICTIM", 1, 8, 0, 0);
     let b = spawn_at(&mut w, "VICTIM", 1, 8, 3, 0);
     let c = spawn_at(&mut w, "VICTIM", 1, 8, 6, 0);
@@ -1767,7 +1779,7 @@ fn reset_when_out_of_range_at_adoption() {
     let mut r = rules();
     r.sim.weapons.get_mut("Launch").unwrap().range = dec("3");
     let mut w = game(&r);
-    let lna = spawn_at(&mut w, "LNA", 0, 0, 0, 0);
+    let lna = spawn_at(&mut w, "LAUNCHERA", 0, 0, 0, 0);
     let victim = spawn_at(&mut w, "VICTIM", 1, 8, 0, 0);
     w.obj_mut(lna).unwrap().target = Some(Target::Object(victim));
     spawn::shot(&mut w, lna, Target::Object(victim));
@@ -1802,7 +1814,7 @@ fn f6_lazy_pitch() {
 fn claim_4_lowest_index_first() {
     let r = rules();
     let mut w = game(&r);
-    let lnb = spawn_at(&mut w, "LNB", 0, 0, 0, 0);
+    let lnb = spawn_at(&mut w, "LAUNCHERB", 0, 0, 0, 0);
     let victim = spawn_at(&mut w, "VICTIM", 1, 8, 0, 0);
     let first = controller(&w, lnb).slots[0].object.unwrap();
     let second = controller(&w, lnb).slots[1].object.unwrap();
@@ -1900,9 +1912,9 @@ fn claim_26_release_deadline_and_order() {
     // An armed rocket, as scenario R21 arms its flagged ordinary-flight aircraft: a weaponless
     // one answers *impossible* at its release cell (S-0301 claim 9) and drops it at a check tick
     // (S-0309 claim 29 r94, which covers the missile behaviour)
-    r.sim.aircraft.get_mut("RKA").unwrap().primary = Some("Gun".into());
+    r.sim.aircraft.get_mut("ROCKETA").unwrap().primary = Some("Gun".into());
     let mut w = game(&r);
-    let lna = spawn_at(&mut w, "LNA", 0, 0, 0, 0);
+    let lna = spawn_at(&mut w, "LAUNCHERA", 0, 0, 0, 0);
     let victim = spawn_at(&mut w, "VICTIM", 1, 8, 0, 0);
     let x = controller(&w, lna).slots[0].object.unwrap();
     let rt = run_to_release(&mut w, lna, victim);
@@ -1922,7 +1934,7 @@ fn claim_26_release_deadline_and_order() {
 fn claim_26_release_on_a_due_tick() {
     let r = rules();
     let setup = |w: &mut World| {
-        let lna = spawn_at(w, "LNA", 0, 0, 0, 0);
+        let lna = spawn_at(w, "LAUNCHERA", 0, 0, 0, 0);
         let victim = spawn_at(w, "VICTIM", 1, 8, 0, 0);
         let old = spawn_at(w, "VICTIM", 0, -4, 4, 0);
         (lna, victim, old)
@@ -1953,7 +1965,7 @@ fn claim_26_release_on_a_due_tick() {
 fn claim_26_reset_deadline() {
     let r = rules();
     let mut w = game(&r);
-    let lnb = spawn_at(&mut w, "LNB", 0, 0, 0, 0);
+    let lnb = spawn_at(&mut w, "LAUNCHERB", 0, 0, 0, 0);
     let victim = spawn_at(&mut w, "VICTIM", 1, 8, 0, 0);
     // No preparing object: no change.
     let d0 = w.spawned.next_reorder;
@@ -1974,7 +1986,7 @@ fn claim_26_slot_clearing_enrollment() {
     let mut r = rules();
     r.globals.quirks.rail_missile_vanishes_with_spawner = true;
     let mut w = game(&r);
-    let lnb = spawn_at(&mut w, "LNB", 0, 0, 0, 0);
+    let lnb = spawn_at(&mut w, "LAUNCHERB", 0, 0, 0, 0);
     let c = controller(&w, lnb);
     let (x0, x1) = (c.slots[0].object.unwrap(), c.slots[1].object.unwrap());
     for s in &mut w.obj_mut(lnb).unwrap().spawn.as_mut().unwrap().slots {
@@ -1993,9 +2005,9 @@ fn claim_26_enrollment_order() {
     let r = rules();
     let mut w = game(&r);
     // Created in the order a, b, c; released in the order c, a, b.
-    let a = spawn_at(&mut w, "LNA", 0, 0, -6, 0);
-    let b = spawn_at(&mut w, "LNA", 0, 0, 0, 0);
-    let c = spawn_at(&mut w, "LNA", 0, 0, 6, 0);
+    let a = spawn_at(&mut w, "LAUNCHERA", 0, 0, -6, 0);
+    let b = spawn_at(&mut w, "LAUNCHERA", 0, 0, 0, 0);
+    let c = spawn_at(&mut w, "LAUNCHERA", 0, 0, 6, 0);
     // Far targets of their own house (no automatic acquisition), so that every missile is still in flight at the last release.
     let va = spawn_at(&mut w, "VICTIM", 0, 18, -6, 0);
     let vb = spawn_at(&mut w, "VICTIM", 0, 18, 0, 0);
@@ -2017,7 +2029,7 @@ fn claim_26_enrollment_order() {
 fn claim_26_save_load_pending_deadline() {
     let r = rules();
     let mut w = game(&r);
-    let lna = spawn_at(&mut w, "LNA", 0, 0, 0, 0);
+    let lna = spawn_at(&mut w, "LAUNCHERA", 0, 0, 0, 0);
     let victim = spawn_at(&mut w, "VICTIM", 1, 8, 0, 0);
     let rt = run_to_release(&mut w, lna, victim);
     assert_eq!(w.spawned.next_reorder, rt + 2);
@@ -2073,7 +2085,7 @@ fn s0312_claim_16_interception_keeps_timer_and_position() {
 fn claim_24_vehicle_shot_waits_for_next_pass() {
     let r = rules();
     let mut w = game(&r);
-    let lna = spawn_at(&mut w, "LNA", 0, 0, 0, 0);
+    let lna = spawn_at(&mut w, "LAUNCHERA", 0, 0, 0, 0);
     let victim = spawn_at(&mut w, "VICTIM", 1, 8, 0, 0);
     click_attack(&mut w, lna, victim);
     // Run until the firing step makes its first spawner shot (pending set).
@@ -2090,7 +2102,7 @@ fn claim_24_vehicle_shot_waits_for_next_pass() {
     let (t, _) = shot_tick.expect("a spawner shot");
     // Force the same situation with a pass due on the shot's tick: replay to t and make the pass due then.
     let mut w2 = game(&r);
-    let lna2 = spawn_at(&mut w2, "LNA", 0, 0, 0, 0);
+    let lna2 = spawn_at(&mut w2, "LAUNCHERA", 0, 0, 0, 0);
     let victim2 = spawn_at(&mut w2, "VICTIM", 1, 8, 0, 0);
     click_attack(&mut w2, lna2, victim2);
     while w2.tick < t {
@@ -2112,14 +2124,14 @@ fn claim_24_vehicle_shot_waits_for_next_pass() {
 // S-0309 claims 4, 23 and 24: spawner pending-target clears
 // ---------------------------------------------------------------------
 
-/// LNA with a nonempty controller target and a pending target.
+/// LAUNCHERA with a nonempty controller target and a pending target.
 /// The spawner weapon's range is cut to 5 cells, so that the two far
 /// targets are out of range.
 fn pending_setup(r: &Ruleset) -> (World, ObjectId, ObjectId, ObjectId) {
     let mut r = r.clone();
     r.sim.weapons.get_mut("Launch").unwrap().range = dec("5");
     let mut w = game(&r);
-    let lna = spawn_at(&mut w, "LNA", 0, 0, 0, 0);
+    let lna = spawn_at(&mut w, "LAUNCHERA", 0, 0, 0, 0);
     let a = spawn_at(&mut w, "VICTIM", 1, -19, -19, 0);
     let b = spawn_at(&mut w, "VICTIM", 1, -19, 19, 0);
     w.obj_mut(lna).unwrap().spawn.as_mut().unwrap().target = Some(Target::Object(a));
@@ -2223,9 +2235,14 @@ fn s0516_claim_22_rocket_flight_moves_no_sensor_disc() {
     for stationary in [true, false] {
         let mut r = rules();
         r.globals.quirks.flying_sensor_disc_stationary = stationary;
-        r.sim.aircraft.get_mut("RKA").unwrap().combat.sensors_sight = Some(2);
+        r.sim
+            .aircraft
+            .get_mut("ROCKETA")
+            .unwrap()
+            .combat
+            .sensors_sight = Some(2);
         let mut w = game(&r);
-        let lna = spawn_at(&mut w, "LNA", 0, 0, 0, 0);
+        let lna = spawn_at(&mut w, "LAUNCHERA", 0, 0, 0, 0);
         let victim = spawn_at(&mut w, "VICTIM", 1, 12, 0, 0);
         let x = controller(&w, lna).slots[0].object.unwrap();
         let mut launch = None;
@@ -2283,7 +2300,7 @@ fn s0309_claim_24_redirect_to_none_requests_clear() {
 fn any_docked_follows_the_slots() {
     let r = rules();
     let mut w = game(&r);
-    let lna = spawn_at(&mut w, "LNA", 0, 0, 0, 0);
+    let lna = spawn_at(&mut w, "LAUNCHERA", 0, 0, 0, 0);
     let victim = spawn_at(&mut w, "VICTIM", 1, 8, 0, 0);
     assert_eq!(spawn::any_docked(&w, lna), Some(true));
     assert_eq!(spawn::any_docked(&w, victim), None);
@@ -2301,7 +2318,7 @@ fn any_docked_follows_the_slots() {
 fn drawing_reads_the_current_pitch() {
     let r = rules();
     let mut w = game(&r);
-    let lna = spawn_at(&mut w, "LNA", 0, 0, 0, 0);
+    let lna = spawn_at(&mut w, "LAUNCHERA", 0, 0, 0, 0);
     let victim = spawn_at(&mut w, "VICTIM", 1, 8, 0, 0);
     assert_eq!(glasnost_sim::rocket::drawing(&w, victim), None);
     let missile = controller(&w, lna).slots[0].object.unwrap();
@@ -2331,14 +2348,14 @@ fn drawing_reads_the_current_pitch() {
     assert!(seen.len() > 3, "the pitch changes through the flight");
 }
 
-/// The rules with RKW given an explosion list (RKBOOM) and the
-/// conventional flag, and a splash list (RKSPLASH).
+/// The rules with ROCKETHEAD given an explosion list (ROCKETBOOM) and the
+/// conventional flag, and a splash list (ROCKETSPLASH).
 fn detonation_rules() -> Ruleset {
     let mut r = rules();
-    let h = r.sim.warheads.get_mut("RKW").unwrap();
-    h.anim_list = Some(vec!["RKBOOM".into()]);
+    let h = r.sim.warheads.get_mut("ROCKETHEAD").unwrap();
+    h.anim_list = Some(vec!["ROCKETBOOM".into()]);
     h.conventional = Some(true);
-    r.sim.general.splash_list = Some(vec!["RKSPLASH".into()]);
+    r.sim.general.splash_list = Some(vec!["ROCKETSPLASH".into()]);
     r
 }
 
@@ -2383,11 +2400,11 @@ fn claim_19_detonation_at_the_nose_point_with_depth_adjustment() {
     // A dry cell next to the water one; a nose point below the surface.
     let dry = glasnost_map::CellXY::new(c.x + 1, c.y);
     let at = Pos::new(dry.x * 256 + 100, dry.y * 256 + 40, -30);
-    let wh = warhead(&w, "RKW");
+    let wh = warhead(&w, "ROCKETHEAD");
     glasnost_sim::combat::projectile::detonate_rocket(&mut w, wh, 30, at, None);
     assert_eq!(
         explosion_anims(&w),
-        vec![("RKBOOM".to_string(), at, Some(-15))]
+        vec![("ROCKETBOOM".to_string(), at, Some(-15))]
     );
     assert_eq!(
         detonation_point(&w),
@@ -2402,17 +2419,17 @@ fn claim_19_land_type_from_the_nose_cell() {
     let detonate = |dx: i32, dy: i32, z: i32| {
         let (mut w, c) = detonation_world();
         let at = Pos::new(c.x * 256 + dx, c.y * 256 + dy, z);
-        let wh = warhead(&w, "RKW");
+        let wh = warhead(&w, "ROCKETHEAD");
         glasnost_sim::combat::projectile::detonate_rocket(&mut w, wh, 30, at, None);
         explosion_anims(&w)[0].0.clone()
     };
     // Low over the water cell, at its last lepton: the splash.
-    assert_eq!(detonate(255, 255, 100), "RKSPLASH");
+    assert_eq!(detonate(255, 255, 100), "ROCKETSPLASH");
     // One lepton further east or south: the dry neighbour.
-    assert_eq!(detonate(256, 255, 100), "RKBOOM");
-    assert_eq!(detonate(255, 256, 100), "RKBOOM");
+    assert_eq!(detonate(256, 255, 100), "ROCKETBOOM");
+    assert_eq!(detonate(255, 256, 100), "ROCKETBOOM");
     // High over the water cell: water, but above F5's splash height.
-    assert_eq!(detonate(128, 128, 600), "RKBOOM");
+    assert_eq!(detonate(128, 128, 600), "ROCKETBOOM");
 }
 
 // spec: S-0506 claim 19 (a missile in flight detonates through the same rule: its explosion animation at the detonation point, with the depth adjustment -15)
@@ -2431,7 +2448,7 @@ fn claim_19_flight_detonation_carries_the_depth_adjustment() {
     }
     let (at, anims) = seen.expect("the missile detonates");
     assert!(
-        anims.contains(&("RKBOOM".to_string(), at, Some(-15))),
+        anims.contains(&("ROCKETBOOM".to_string(), at, Some(-15))),
         "{anims:?} at {at:?}"
     );
 }
@@ -2482,7 +2499,7 @@ fn claim_19_lazy_flight_ends_when_the_nose_reaches_the_aim_height() {
 
 /// The rules with a ground anti-air vehicle FLAK: a driving vehicle whose
 /// weapon Flak (range 12 cells, damage 1) fires a projectile that can hit
-/// flying objects. RKA is made too strong for that weapon to destroy.
+/// flying objects. ROCKETA is made too strong for that weapon to destroy.
 fn flak_rules() -> Ruleset {
     let mut r = rules();
     r.registries
@@ -2490,7 +2507,7 @@ fn flak_rules() -> Ruleset {
         .unwrap()
         .push("FLAK".into());
     let s = &mut r.sim;
-    s.aircraft.get_mut("RKA").unwrap().strength = Some(100_000);
+    s.aircraft.get_mut("ROCKETA").unwrap().strength = Some(100_000);
     s.projectiles.insert(
         "FlakShell".into(),
         glasnost_rules::sim::ProjectileType {
@@ -2530,7 +2547,7 @@ fn flak_rules() -> Ruleset {
 fn a_detonated_missile_is_dropped_by_a_ground_anti_air_holder() {
     let r = flak_rules();
     let mut w = game(&r);
-    let lna = spawn_at(&mut w, "LNA", 0, 0, 0, 0);
+    let lna = spawn_at(&mut w, "LAUNCHERA", 0, 0, 0, 0);
     let victim = spawn_at(&mut w, "VICTIM", 1, 8, 0, 0);
     let flak = spawn_at(&mut w, "FLAK", 1, 8, 4, 0);
     let x = controller(&w, lna).slots[0].object.unwrap();

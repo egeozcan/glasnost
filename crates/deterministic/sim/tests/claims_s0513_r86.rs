@@ -72,7 +72,7 @@ fn amount(w: &World, id: ObjectId) -> Option<i32> {
 /// A game with ALPHA's teleport source ready.
 fn ready(r: &Ruleset) -> World {
     let mut w = game(r);
-    spawn(&mut w, "CHRONOB", ALPHA, -9, -9);
+    spawn(&mut w, "CHRONOBEACON", ALPHA, -9, -9);
     ready_tick(&mut w, ALPHA, SOURCE, 300);
     w
 }

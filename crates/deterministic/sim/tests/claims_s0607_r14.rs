@@ -65,7 +65,7 @@ fn touchdown(seen: &[Seen]) -> usize {
         .expect("no touchdown")
 }
 
-/// A lifter of house 0 seizes VICT of house 1 (`computer`: a computer-
+/// A lifter of house 0 seizes QUARRY of house 1 (`computer`: a computer-
 /// controlled house), pulls it over cell (3, 0) and is ordered on, which
 /// drops it there over clear land (claims 12 and 13); the lifter then
 /// leaves play, so that it cannot seize the unit again (L11 part e keeps
@@ -74,7 +74,7 @@ fn dropped_over_land(computer: bool, tweak: impl FnOnce(&mut Ruleset)) -> (World
     let mut w = world(tweak);
     w.houses[1].human = !computer;
     let l = spawn(&mut w, Kind::Vehicle, "LIFTER", 0, at(0, 0));
-    let v = spawn(&mut w, Kind::Vehicle, "VICT", 1, at(6, 0));
+    let v = spawn(&mut w, Kind::Vehicle, "QUARRY", 1, at(6, 0));
     beam(&mut w, l, v);
     assert!(lift::seized(&w, v));
     assert!(
@@ -91,7 +91,7 @@ fn dropped_over_land(computer: bool, tweak: impl FnOnce(&mut Ruleset)) -> (World
 }
 
 fn armed_victim(r: &mut Ruleset) {
-    r.sim.vehicles.get_mut("VICT").unwrap().primary = Some("Gun".into());
+    r.sim.vehicles.get_mut("QUARRY").unwrap().primary = Some("Gun".into());
 }
 
 // spec: S-0607 claim 20 (revision 14, when restoration is tested: at the end of each of the unit's turns, after its movement; at touchdown on a clear cell, claim 17's not-blocked row, the unit is restored at the end of that same turn; scenario L11 parts a and c) and claim 9 (revision 14, the first order after touchdown): a human-owned unit in guard, dropped over clear land, is seized through its fall and restored in its touchdown tick with no order; one move order in the next tick moves it with its own locomotor
@@ -214,9 +214,9 @@ fn flood(w: &mut World) {
 fn claim_20_not_restored_while_being_erased() {
     let mut w = world(|_| {});
     let l = spawn(&mut w, Kind::Vehicle, "LIFTER", 0, at(0, 0));
-    let v = spawn(&mut w, Kind::Vehicle, "VICT", 1, at(6, 0));
+    let v = spawn(&mut w, Kind::Vehicle, "QUARRY", 1, at(6, 0));
     // An unarmed eraser stand-in far away: its lock makes no progress (S-0514 claim 7, D = 0).
-    let eraser = spawn(&mut w, Kind::Vehicle, "VICT", 0, at(-15, -15));
+    let eraser = spawn(&mut w, Kind::Vehicle, "QUARRY", 0, at(-15, -15));
     beam(&mut w, l, v);
     flood(&mut w);
     glasnost_sim::econ::assign_destination(&mut w, l, Some(Target::Cell(at(0, 1))));
@@ -266,7 +266,7 @@ fn dry(w: &mut World, c: CellXY, tile: i32) {
 fn claim_20_hovering_set_down_retries_at_the_end_of_each_turn() {
     let mut w = world(quirk_off);
     let l = spawn(&mut w, Kind::Vehicle, "LIFTER", 0, at(0, 0));
-    let v = spawn(&mut w, Kind::Vehicle, "VICT", 1, at(6, 0));
+    let v = spawn(&mut w, Kind::Vehicle, "QUARRY", 1, at(6, 0));
     let tile = land_tile(&w);
     beam(&mut w, l, v);
     flood(&mut w);

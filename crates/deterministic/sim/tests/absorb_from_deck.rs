@@ -95,9 +95,9 @@ fn issue_346_vehicle_absorbed_from_a_deck_releases_its_claim() {
         ..Default::default()
     };
     b.econ.power = Some(10);
-    s.building("VBIO", b);
+    s.building("VANBIOREACTOR", b);
     // The absorber stands on the river bed under the deck cell (3, 0).
-    s.place_structure(0, "VBIO", cell(3, 0));
+    s.place_structure(0, "VANBIOREACTOR", cell(3, 0));
     s.place_unit(0, "CAR", cell(-2, 0), 64);
     let mut w = s.build();
     let car = objects_of(&w, Kind::Vehicle)[0];
@@ -197,8 +197,8 @@ fn issue_346_a_vehicle_entering_from_the_deck_sets_no_ground_flag() {
         ..Default::default()
     };
     b.econ.power = Some(10);
-    s.building("VBIO", b);
-    s.place_structure(0, "VBIO", cell(3, 0));
+    s.building("VANBIOREACTOR", b);
+    s.place_structure(0, "VANBIOREACTOR", cell(3, 0));
     s.place_unit(0, "CAR", cell(-2, 0), 64);
     s.place_unit(0, "CAR", cell(-3, 3), 64);
     let mut w = s.build();

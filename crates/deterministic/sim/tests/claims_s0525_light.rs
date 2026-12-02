@@ -92,7 +92,7 @@ fn a_top_up_resets_the_light() {
 #[test]
 fn a_negative_spread_reaches_nothing() {
     let (mut w, s) =
-        base(|r| r.sim.warheads.get_mut("RADW").unwrap().cell_spread = Some(d("-1.5")));
+        base(|r| r.sim.warheads.get_mut("RADIANTGUN").unwrap().cell_spread = Some(d("-1.5")));
     let v = probe(&mut w, "PROBE", at(0, 0));
     detonate(&mut w, s, X);
     assert_eq!(w.radiation.fields.len(), 1);

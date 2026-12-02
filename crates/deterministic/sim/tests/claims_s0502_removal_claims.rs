@@ -1,7 +1,7 @@
 //! Claim test for S-0502 claim 4 and S-0209 claim 1 (#188): removing a
 //! jumpjet vehicle that is hovering high releases no vehicle-present claim,
 //! so a vehicle standing in the cell under it keeps its own. Synthetic rules
-//! (`jump_common`: DEPN is a jumpjet vehicle without the crash flag, CART a
+//! (`jump_common`: DEPLOYNORMAL is a jumpjet vehicle without the crash flag, CART a
 //! driving vehicle).
 
 mod jump_common;
@@ -38,7 +38,7 @@ fn vehicles(w: &World, dx: i32, dy: i32) -> u8 {
 fn removing_a_hovering_jumpjet_vehicle_keeps_the_flag_of_the_vehicle_below() {
     let mut w = game();
     // A jumpjet vehicle without the crash flag, hovering 500 leptons up: its mark is lifted.
-    let u = put(&mut w, "DEPN", Kind::Vehicle, 0, 0, 0);
+    let u = put(&mut w, "DEPLOYNORMAL", Kind::Vehicle, 0, 0, 0);
     jump::start_in_flight(&mut w, u, Phase::Hovering, 500);
     assert_eq!(vehicles(&w, 0, 0), 0, "the hovering jumpjet holds no claim");
     assert!(w.obj(u).unwrap().jump.as_ref().unwrap().mark.is_none());

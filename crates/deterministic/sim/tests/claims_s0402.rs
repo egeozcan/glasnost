@@ -14,7 +14,7 @@ use glasnost_sim::testkit;
 use glasnost_sim::world::{HouseId, ObjectId, Target, World};
 use harvest_common::*;
 
-/// The refinery's top-left cell: REFN covers (−6 … −4, −1 … 1) from the
+/// The refinery's top-left cell: REFINERY covers (−6 … −4, −1 … 1) from the
 /// middle; its docking cell, (3, 1) from the top-left cell (S-0402 claim
 /// 10), is (−3, 0).
 fn refinery_cell() -> CellXY {
@@ -70,8 +70,8 @@ fn claim_1_15_load_per_tiberium() {
     let r = ruleset();
     let (g, o) = (at(0, 0), at(1, 0));
     let mut w = game_with_ore(&r, &[(g, GEM, 2), (o, ORE, 5)], 7);
-    place_building(&mut w, "REFN", 0, refinery_cell());
-    let h = place_vehicle(&mut w, "HARV", 0, g, 0);
+    place_building(&mut w, "REFINERY", 0, refinery_cell());
+    let h = place_vehicle(&mut w, "HARVESTER", 0, g, 0);
     harvest_now(&mut w, h);
     until(&mut w, 400, |w| harvest::state_of(w, h).total() == CAPACITY).expect("full");
     // GEM stage 2: three bales, the last lost (S-0401 claim 3), so 2 GEM; then ORE.
@@ -83,7 +83,7 @@ fn claim_1_15_load_per_tiberium() {
 fn claim_1_16_capacity_zero() {
     let r = ruleset();
     let mut w = game_with_ore(&r, &field(0, 0, 5), 7);
-    place_building(&mut w, "REFN", 0, refinery_cell());
+    place_building(&mut w, "REFINERY", 0, refinery_cell());
     let h = place_vehicle(&mut w, "EMPTYH", 0, at(1, 1), 0);
     assert!(!harvest::full(&w, h));
     harvest_now(&mut w, h);
@@ -99,7 +99,7 @@ fn claim_1_quirk_zero_capacity_off_counts_one_bale() {
     let mut r = ruleset();
     r.globals.quirks.zero_capacity_harvester_cycles = false;
     let mut w = game_with_ore(&r, &field(0, 0, 5), 7);
-    place_building(&mut w, "REFN", 0, refinery_cell());
+    place_building(&mut w, "REFINERY", 0, refinery_cell());
     let h = place_vehicle(&mut w, "EMPTYH", 0, at(1, 1), 0);
     assert_eq!(harvest::capacity(&w, h), 1);
     assert!(!harvest::full(&w, h));
@@ -114,8 +114,8 @@ fn claim_1_quirk_zero_capacity_off_counts_one_bale() {
 fn claim_2_harvest_order() {
     let r = ruleset();
     let mut w = game_with_ore(&r, &field(4, -1, 5), 7);
-    place_building(&mut w, "REFN", 0, refinery_cell());
-    let h = place_vehicle(&mut w, "HARV", 0, at(0, 0), 0);
+    place_building(&mut w, "REFINERY", 0, refinery_cell());
+    let h = place_vehicle(&mut w, "HARVESTER", 0, at(0, 0), 0);
     let c = at(5, 0);
     unblock(&mut w);
     assert!(orders::issue(
@@ -139,8 +139,8 @@ fn claim_2_harvest_order() {
 fn claim_2_stop_order() {
     let r = ruleset();
     let mut w = game_with_ore(&r, &field(4, -1, 5), 7);
-    place_building(&mut w, "REFN", 0, refinery_cell());
-    let h = place_vehicle(&mut w, "HARV", 0, at(0, 0), 0);
+    place_building(&mut w, "REFINERY", 0, refinery_cell());
+    let h = place_vehicle(&mut w, "HARVESTER", 0, at(0, 0), 0);
     harvest_now(&mut w, h);
     testkit::run(&mut w, 3);
     unblock(&mut w);
@@ -153,8 +153,8 @@ fn claim_2_stop_order() {
 fn claim_2_10_enter_order() {
     let r = ruleset();
     let mut w = game(&r);
-    let refn = place_building(&mut w, "REFN", 0, refinery_cell());
-    let h = place_vehicle(&mut w, "HARV", 0, at(0, 2), 0);
+    let refn = place_building(&mut w, "REFINERY", 0, refinery_cell());
+    let h = place_vehicle(&mut w, "HARVESTER", 0, at(0, 2), 0);
     unblock(&mut w);
     assert!(orders::issue(
         &mut w,
@@ -181,8 +181,8 @@ fn claim_2_10_enter_order() {
 fn claim_10_refinery_docking_raises_no_tag() {
     let r = ruleset();
     let mut w = game_with_map(&r, &[], 7, |m| m.triggers = testkit::entry_triggers());
-    let refn = place_building(&mut w, "REFN", 0, refinery_cell());
-    let h = place_vehicle(&mut w, "HARV", 0, at(0, 2), 0);
+    let refn = place_building(&mut w, "REFINERY", 0, refinery_cell());
+    let h = place_vehicle(&mut w, "HARVESTER", 0, at(0, 2), 0);
     glasnost_sim::triggers::object_tag(&mut w, refn, Some(b"ENT"));
     glasnost_sim::triggers::object_tag(&mut w, h, Some(b"DIE"));
     unblock(&mut w);
@@ -213,7 +213,7 @@ fn claim_10_refinery_docking_raises_no_tag() {
 fn claim_3_13_no_dock_building_gives_guard() {
     let r = ruleset();
     let mut w = game_with_ore(&r, &field(0, 0, 5), 7);
-    let h = place_vehicle(&mut w, "HARV", 0, at(1, 1), 0);
+    let h = place_vehicle(&mut w, "HARVESTER", 0, at(1, 1), 0);
     harvest_now(&mut w, h);
     until(&mut w, 30, |w| current(w, h) == Some(Behaviour::Guard)).expect("guard");
     assert_eq!(harvest::state_of(&w, h).total(), 0);
@@ -225,8 +225,8 @@ fn claim_13_dock_test_does_not_depend_on_the_acquired_list() {
     let r = ruleset();
     // A dock building missing from the acquired list still counts.
     let mut w = game_with_ore(&r, &field(0, 0, 5), 7);
-    let refn = place_building(&mut w, "REFN", 0, refinery_cell());
-    let h = place_vehicle(&mut w, "HARV", 0, at(1, 1), 0);
+    let refn = place_building(&mut w, "REFINERY", 0, refinery_cell());
+    let h = place_vehicle(&mut w, "HARVESTER", 0, at(1, 1), 0);
     assert!(w.houses[0].econ.acquired.contains(&refn));
     w.houses[0].econ.acquired.retain(|&b| b != refn);
     harvest_now(&mut w, h);
@@ -235,8 +235,8 @@ fn claim_13_dock_test_does_not_depend_on_the_acquired_list() {
     assert_ne!(w.obj(h).unwrap().beh.queued, Some(Behaviour::Guard));
     // A listed building that fails the test does not count: no health left.
     let mut w = game_with_ore(&r, &field(0, 0, 5), 7);
-    let refn = place_building(&mut w, "REFN", 0, refinery_cell());
-    let h = place_vehicle(&mut w, "HARV", 0, at(1, 1), 0);
+    let refn = place_building(&mut w, "REFINERY", 0, refinery_cell());
+    let h = place_vehicle(&mut w, "HARVESTER", 0, at(1, 1), 0);
     assert!(w.houses[0].econ.acquired.contains(&refn));
     w.obj_mut(refn).unwrap().health = 0;
     harvest_now(&mut w, h);
@@ -249,8 +249,8 @@ fn claim_13_dock_test_does_not_depend_on_the_acquired_list() {
 fn claim_3_13_idle_and_the_no_field_record() {
     let r = ruleset();
     let mut w = game(&r);
-    place_building(&mut w, "REFN", 0, refinery_cell());
-    let h = place_vehicle(&mut w, "HARV", 0, at(4, 4), 0);
+    place_building(&mut w, "REFINERY", 0, refinery_cell());
+    let h = place_vehicle(&mut w, "HARVESTER", 0, at(4, 4), 0);
     assert!(!w.houses[0].econ.harvest.no_field);
     harvest_now(&mut w, h);
     let idle = until(&mut w, 60, |w| harvest::phase(w, h) == Phase::Idle).expect("idle");
@@ -268,8 +268,8 @@ fn claim_3_13_idle_and_the_no_field_record() {
 fn claim_3_remembered_cell() {
     let r = ruleset();
     let mut w = game_with_ore(&r, &field(4, -1, 5), 7);
-    place_building(&mut w, "REFN", 0, refinery_cell());
-    let h = place_vehicle(&mut w, "HARV", 0, at(0, 0), 0);
+    place_building(&mut w, "REFINERY", 0, refinery_cell());
+    let h = place_vehicle(&mut w, "HARVESTER", 0, at(0, 0), 0);
     let c = at(6, 1);
     w.obj_mut(h).unwrap().econ.harvest = Some(HarvestState {
         load: vec![0, 0],
@@ -291,7 +291,7 @@ fn claim_4_ring_search_rings_and_worth() {
         &[(at(1, 0), ORE, 0), (at(-1, 1), ORE, 2), (at(2, 2), GEM, 11)],
         7,
     );
-    let h = place_vehicle(&mut w, "HARV", 0, at(0, 0), 0);
+    let h = place_vehicle(&mut w, "HARVESTER", 0, at(0, 0), 0);
     // Ring 1 wins over the richer ring-2 cell; in ring 1 the greater worth.
     assert_eq!(
         harvest::ring_search(&mut w, h, at(0, 0), 32),
@@ -314,14 +314,14 @@ fn claim_4_ring_search_tie_key() {
     let r = ruleset();
     // (−2, −2): top (−2, 0) and left (−2, 2) → (−2, 0); (2, −2): top (2, 0), right (−2, 3) → (−2, 3).
     let mut w = game_with_ore(&r, &[(at(-2, -2), ORE, 3), (at(2, -2), ORE, 3)], 7);
-    let h = place_vehicle(&mut w, "HARV", 0, at(0, 0), 0);
+    let h = place_vehicle(&mut w, "HARVESTER", 0, at(0, 0), 0);
     assert_eq!(
         harvest::ring_search(&mut w, h, at(0, 0), 32),
         Some(at(-2, -2))
     );
     // (0, 2): bottom (0, 1); (−2, 0): left (0, 2) → the bottom cell wins.
     let mut w = game_with_ore(&r, &[(at(0, 2), ORE, 3), (at(-2, 0), ORE, 3)], 7);
-    let h = place_vehicle(&mut w, "HARV", 0, at(0, 0), 0);
+    let h = place_vehicle(&mut w, "HARVESTER", 0, at(0, 0), 0);
     assert_eq!(
         harvest::ring_search(&mut w, h, at(0, 0), 32),
         Some(at(0, 2))
@@ -333,7 +333,7 @@ fn claim_4_ring_search_tie_key() {
 fn claim_4_ring_search_entry_test() {
     let r = ruleset();
     let mut w = game_with_ore(&r, &[(at(1, 0), ORE, 9), (at(0, 2), ORE, 1)], 7);
-    let h = place_vehicle(&mut w, "HARV", 0, at(0, 0), 0);
+    let h = place_vehicle(&mut w, "HARVESTER", 0, at(0, 0), 0);
     place_vehicle(&mut w, "BUGGY", 1, at(1, 0), 0);
     assert_eq!(
         harvest::ring_search(&mut w, h, at(0, 0), 32),
@@ -346,8 +346,8 @@ fn claim_4_ring_search_entry_test() {
 fn claim_5_f1_load_timing() {
     let r = ruleset();
     let mut w = game_with_ore(&r, &field(0, 0, 11), 7);
-    place_building(&mut w, "REFN", 0, refinery_cell());
-    let h = place_vehicle(&mut w, "HARV", 0, at(1, 1), 0);
+    place_building(&mut w, "REFINERY", 0, refinery_cell());
+    let h = place_vehicle(&mut w, "HARVESTER", 0, at(1, 1), 0);
     harvest_now(&mut w, h);
     let t0 = until(&mut w, 40, |w| harvest::phase(w, h) == Phase::Loading).expect("loading");
     let l = 2; // spec: S-0402 Import mapping (HarvesterLoadRate absent: 2)
@@ -399,8 +399,8 @@ fn claim_5_quirk_zero_load_period_stalls() {
         r.globals.quirks.zero_load_period_stalls = on;
         r.sim.general.economy.harvester_load_rate = Some(0);
         let mut w = game_with_ore(&r, &field(0, 0, 11), 7);
-        place_building(&mut w, "REFN", 0, refinery_cell());
-        let h = place_vehicle(&mut w, "HARV", 0, at(1, 1), 0);
+        place_building(&mut w, "REFINERY", 0, refinery_cell());
+        let h = place_vehicle(&mut w, "HARVESTER", 0, at(1, 1), 0);
         harvest_now(&mut w, h);
         let first = until(&mut w, 100, |w| harvest::state_of(w, h).total() == 1).expect("bale");
         let second = until(&mut w, 200, |w| harvest::state_of(w, h).total() == 2);
@@ -417,8 +417,8 @@ fn claim_5_quirk_zero_load_period_stalls() {
 fn claim_6_full_remembers_a_cell() {
     let r = ruleset();
     let mut w = game_with_ore(&r, &field(0, 0, 11), 7);
-    place_building(&mut w, "REFN", 0, refinery_cell());
-    let h = place_vehicle(&mut w, "HARV", 0, at(1, 1), 0);
+    place_building(&mut w, "REFINERY", 0, refinery_cell());
+    let h = place_vehicle(&mut w, "HARVESTER", 0, at(1, 1), 0);
     harvest_now(&mut w, h);
     until(&mut w, 300, |w| harvest::phase(w, h) == Phase::Returning).expect("returning");
     // The own cell is still tiberium land: the search gives it.
@@ -431,16 +431,16 @@ fn claim_7_exhausted_cell() {
     let r = ruleset();
     // A lone cell of stage 1: two bales, the last lost, so one is delivered.
     let mut w = game_with_ore(&r, &[(at(0, 0), ORE, 1)], 7);
-    place_building(&mut w, "REFN", 0, refinery_cell());
-    let h = place_vehicle(&mut w, "HARV", 0, at(0, 0), 0);
+    place_building(&mut w, "REFINERY", 0, refinery_cell());
+    let h = place_vehicle(&mut w, "HARVESTER", 0, at(0, 0), 0);
     harvest_now(&mut w, h);
     until(&mut w, 300, |w| harvest::phase(w, h) == Phase::Returning).expect("returning");
     assert_eq!(harvest::load(&w, h), vec![1, 0]);
     assert_eq!(harvest::state_of(&w, h).remembered, None);
     // With a neighbour cell it drives on and keeps loading.
     let mut w = game_with_ore(&r, &[(at(0, 0), ORE, 1), (at(2, 0), ORE, 5)], 7);
-    place_building(&mut w, "REFN", 0, refinery_cell());
-    let h = place_vehicle(&mut w, "HARV", 0, at(0, 0), 0);
+    place_building(&mut w, "REFINERY", 0, refinery_cell());
+    let h = place_vehicle(&mut w, "HARVESTER", 0, at(0, 0), 0);
     harvest_now(&mut w, h);
     until(&mut w, 300, |w| w.obj(h).unwrap().pos.cell() == at(2, 0)).expect("drives on");
     assert_eq!(harvest::phase(&w, h), Phase::Loading);
@@ -451,16 +451,16 @@ fn claim_7_exhausted_cell() {
 fn claim_8_refinery_choice() {
     let r = ruleset();
     let mut w = game(&r);
-    let near = place_building(&mut w, "REFN", 0, at(-6, -1));
-    let far = place_building(&mut w, "REFN", 0, at(5, -1));
-    let h = place_vehicle(&mut w, "HARV", 0, at(-1, 0), 0);
+    let near = place_building(&mut w, "REFINERY", 0, at(-6, -1));
+    let far = place_building(&mut w, "REFINERY", 0, at(5, -1));
+    let h = place_vehicle(&mut w, "HARVESTER", 0, at(-1, 0), 0);
     assert_eq!(harvest::choose_refinery(&mut w, h, false), Some(near));
     w.obj_mut(far).unwrap().econ.building.primary = true;
     assert_eq!(harvest::choose_refinery(&mut w, h, false), Some(far));
     // A primary building earlier in holding order than a nearer one: the nearer one wins.
     w.obj_mut(far).unwrap().econ.building.primary = false;
     w.obj_mut(near).unwrap().econ.building.primary = true;
-    let h2 = place_vehicle(&mut w, "HARV", 0, at(3, 0), 0);
+    let h2 = place_vehicle(&mut w, "HARVESTER", 0, at(3, 0), 0);
     assert_eq!(harvest::choose_refinery(&mut w, h2, false), Some(far));
 }
 
@@ -469,14 +469,14 @@ fn claim_8_refinery_choice() {
 fn claim_8_two_levels() {
     let r = ruleset();
     let mut w = game(&r);
-    // REFN (first dock type): a primary far one, then a near one (its best is the near one, not primary).
-    let p = place_building(&mut w, "REFN", 0, at(8, -1));
-    let near = place_building(&mut w, "REFN", 0, at(-6, -1));
-    // REF2 (second dock type): one not primary, between the two.
-    let mid = place_building(&mut w, "REF2", 0, at(4, 3));
+    // REFINERY (first dock type): a primary far one, then a near one (its best is the near one, not primary).
+    let p = place_building(&mut w, "REFINERY", 0, at(8, -1));
+    let near = place_building(&mut w, "REFINERY", 0, at(-6, -1));
+    // REFINER2 (second dock type): one not primary, between the two.
+    let mid = place_building(&mut w, "REFINER2", 0, at(4, 3));
     w.obj_mut(p).unwrap().econ.building.primary = true;
-    let h = place_vehicle(&mut w, "HARV", 0, at(-1, 0), 0);
-    // Type REFN: P = p, nearest among p and after it is `near`; across types: no primary best, nearest wins.
+    let h = place_vehicle(&mut w, "HARVESTER", 0, at(-1, 0), 0);
+    // Type REFINERY: P = p, nearest among p and after it is `near`; across types: no primary best, nearest wins.
     assert_eq!(harvest::choose_refinery(&mut w, h, false), Some(near));
     let _ = mid;
 }
@@ -500,9 +500,9 @@ fn claim_8_quirk_off_keeps_primary_and_levels() {
     let mut r = ruleset();
     r.globals.quirks.refinery_distance_wraps = false;
     let mut w = game(&r);
-    let near = place_building(&mut w, "REFN", 0, at(-6, -1));
-    let far = place_building(&mut w, "REFN", 0, at(5, -1));
-    let h = place_vehicle(&mut w, "HARV", 0, at(-1, 0), 0);
+    let near = place_building(&mut w, "REFINERY", 0, at(-6, -1));
+    let far = place_building(&mut w, "REFINERY", 0, at(5, -1));
+    let h = place_vehicle(&mut w, "HARVESTER", 0, at(-1, 0), 0);
     assert_eq!(harvest::choose_refinery(&mut w, h, false), Some(near));
     // A primary building still defeats a nearer one.
     w.obj_mut(far).unwrap().econ.building.primary = true;
@@ -510,15 +510,15 @@ fn claim_8_quirk_off_keeps_primary_and_levels() {
     // A primary building earlier in holding order than a nearer one: the nearer one wins.
     w.obj_mut(far).unwrap().econ.building.primary = false;
     w.obj_mut(near).unwrap().econ.building.primary = true;
-    let h2 = place_vehicle(&mut w, "HARV", 0, at(3, 0), 0);
+    let h2 = place_vehicle(&mut w, "HARVESTER", 0, at(3, 0), 0);
     assert_eq!(harvest::choose_refinery(&mut w, h2, false), Some(far));
     // Two levels: the type's best is not primary, so across types the nearest wins.
     let mut w = game(&r);
-    let p = place_building(&mut w, "REFN", 0, at(8, -1));
-    let near = place_building(&mut w, "REFN", 0, at(-6, -1));
-    place_building(&mut w, "REF2", 0, at(4, 3));
+    let p = place_building(&mut w, "REFINERY", 0, at(8, -1));
+    let near = place_building(&mut w, "REFINERY", 0, at(-6, -1));
+    place_building(&mut w, "REFINER2", 0, at(4, 3));
     w.obj_mut(p).unwrap().econ.building.primary = true;
-    let h = place_vehicle(&mut w, "HARV", 0, at(-1, 0), 0);
+    let h = place_vehicle(&mut w, "HARVESTER", 0, at(-1, 0), 0);
     assert_eq!(harvest::choose_refinery(&mut w, h, false), Some(near));
 }
 
@@ -527,9 +527,9 @@ fn claim_8_quirk_off_keeps_primary_and_levels() {
 fn claim_9_reserve_or_queue() {
     let r = ruleset();
     let mut w = game(&r);
-    let refn = place_building(&mut w, "REF2", 0, refinery_cell());
+    let refn = place_building(&mut w, "REFINER2", 0, refinery_cell());
     // Within 5 cells of the reference point.
-    let h = place_vehicle(&mut w, "HARV", 0, at(-2, 2), 0);
+    let h = place_vehicle(&mut w, "HARVESTER", 0, at(-2, 2), 0);
     w.obj_mut(h).unwrap().econ.harvest = Some(HarvestState {
         load: vec![5, 0],
         phase: Phase::Returning,
@@ -539,7 +539,7 @@ fn claim_9_reserve_or_queue() {
     until(&mut w, 30, |w| harvest::phase(w, h) == Phase::Requesting).expect("requesting");
     assert_eq!(w.obj(h).unwrap().contact, Some(refn));
     // Far away, the slot held: it drives to the queueing cell (top-left + (−2, 1)).
-    let h2 = place_vehicle(&mut w, "HARV", 0, at(8, 0), 0);
+    let h2 = place_vehicle(&mut w, "HARVESTER", 0, at(8, 0), 0);
     w.obj_mut(h2).unwrap().econ.harvest = Some(HarvestState {
         load: vec![5, 0],
         phase: Phase::Returning,
@@ -557,14 +557,14 @@ fn claim_9_reserve_or_queue() {
 fn claim_9_wait_near_a_busy_refinery() {
     let r = ruleset();
     let mut w = game(&r);
-    let refn = place_building(&mut w, "REFN", 0, refinery_cell());
-    let holder = place_vehicle(&mut w, "HARV", 0, dock_cell(), 16384);
+    let refn = place_building(&mut w, "REFINERY", 0, refinery_cell());
+    let holder = place_vehicle(&mut w, "HARVESTER", 0, dock_cell(), 16384);
     w.obj_mut(holder).unwrap().contact = Some(refn);
     w.obj_mut(refn).unwrap().econ.dock = Some(DockState {
         holders: vec![holder],
     });
     // Two cells south of the reference point (the foundation's middle): 512 leptons.
-    let h = place_vehicle(&mut w, "HARV", 0, at(-5, 2), 0);
+    let h = place_vehicle(&mut w, "HARVESTER", 0, at(-5, 2), 0);
     w.obj_mut(h).unwrap().econ.harvest = Some(HarvestState {
         load: vec![5, 0],
         phase: Phase::Returning,
@@ -582,9 +582,9 @@ fn claim_9_wait_near_a_busy_refinery() {
 fn claim_10_acceptance() {
     let r = ruleset();
     let mut w = game(&r);
-    let refn = place_building(&mut w, "REFN", 0, refinery_cell());
-    let a = place_vehicle(&mut w, "HARV", 0, dock_cell(), 16384);
-    let b = place_vehicle(&mut w, "HARV", 0, at(0, 3), 0);
+    let refn = place_building(&mut w, "REFINERY", 0, refinery_cell());
+    let a = place_vehicle(&mut w, "HARVESTER", 0, dock_cell(), 16384);
+    let b = place_vehicle(&mut w, "HARVESTER", 0, at(0, 3), 0);
     assert_eq!(harvest::choose_refinery(&mut w, b, false), Some(refn));
     w.obj_mut(a).unwrap().contact = Some(refn);
     w.obj_mut(refn).unwrap().econ.dock = Some(DockState { holders: vec![a] });
@@ -605,17 +605,17 @@ fn claim_10_acceptance() {
     assert_eq!(harvest::choose_refinery(&mut w, b, true), None);
 }
 
-/// A REFN put on the map at `refinery_cell()` as a place order puts the
+/// A REFINERY put on the map at `refinery_cell()` as a place order puts the
 /// building it names, before the turn pass of its first turn *E*, and run
 /// through *E*: its factory break-off window has begun (S-0406 claim 17).
-/// `buildup`: REFN with a build-up sprite of 10 image frames (n = 5, a
+/// `buildup`: REFINERY with a build-up sprite of 10 image frames (n = 5, a
 /// positive delay, S-0108 claim 5), whose construction range does not set
 /// the mark on *E*, so *construction* is still queued; without one its
 /// zero-delay range sets the mark on *E* and *construction* is current.
 fn refinery_in_its_window(buildup: bool) -> (World, ObjectId) {
     let mut r = ruleset();
     if buildup {
-        let b = r.sim.buildings.get_mut("REFN").unwrap();
+        let b = r.sim.buildings.get_mut("REFINERY").unwrap();
         b.econ.buildup = Some(true);
         b.econ.buildup_frames = Some(10);
     }
@@ -623,7 +623,7 @@ fn refinery_in_its_window(buildup: bool) -> (World, ObjectId) {
     testkit::run(&mut w, 4);
     let t = w
         .rules()
-        .index_of(glasnost_sim::rules::Kind::Building, "REFN")
+        .index_of(glasnost_sim::rules::Kind::Building, "REFINERY")
         .unwrap();
     let id = glasnost_sim::objects::create(
         &mut w,
@@ -648,22 +648,22 @@ fn refinery_in_its_window(buildup: bool) -> (World, ObjectId) {
 fn claim_10_acceptance_in_the_factory_break_off_window() {
     let (mut w, refn) = refinery_in_its_window(true);
     assert_eq!(w.obj(refn).unwrap().beh.current, None);
-    let b = place_vehicle(&mut w, "HARV", 0, at(0, 3), 0);
+    let b = place_vehicle(&mut w, "HARVESTER", 0, at(0, 3), 0);
     assert_eq!(harvest::choose_refinery(&mut w, b, false), Some(refn));
     let (mut w, refn) = refinery_in_its_window(false);
     assert_eq!(
         w.obj(refn).unwrap().beh.current,
         Some(Behaviour::Construction)
     );
-    let b = place_vehicle(&mut w, "HARV", 0, at(0, 3), 0);
+    let b = place_vehicle(&mut w, "HARVESTER", 0, at(0, 3), 0);
     assert_eq!(harvest::choose_refinery(&mut w, b, false), None);
 }
 
-/// A harvester docked at REFN (contact, slot held) with `load`, facing
+/// A harvester docked at REFINERY (contact, slot held) with `load`, facing
 /// `facing`, in unload.
 fn docked(w: &mut World, load: Vec<i32>, facing: u16) -> (ObjectId, ObjectId) {
-    let refn = place_building(w, "REFN", 0, refinery_cell());
-    let h = place_vehicle(w, "HARV", 0, dock_cell(), facing);
+    let refn = place_building(w, "REFINERY", 0, refinery_cell());
+    let h = place_vehicle(w, "HARVESTER", 0, dock_cell(), facing);
     let o = w.obj_mut(h).unwrap();
     o.contact = Some(refn);
     o.econ.harvest = Some(HarvestState {
@@ -798,7 +798,7 @@ fn claim_11_order_while_unloading() {
     unblock(&mut w);
     let (refn, h) = docked(&mut w, vec![4, 3], 16384);
     until(&mut w, 100, |w| harvest::load(w, h) == vec![0, 3]).expect("first payment");
-    let other = place_vehicle(&mut w, "HARV", 0, at(0, 4), 0);
+    let other = place_vehicle(&mut w, "HARVESTER", 0, at(0, 4), 0);
     assert_eq!(harvest::choose_refinery(&mut w, other, false), None);
     assert!(orders::issue(
         &mut w,
@@ -821,10 +821,10 @@ fn claim_11_order_while_unloading() {
     assert_eq!(harvest::load(&w, h), vec![0, 3]);
 }
 
-/// The ruleset with REFN given a build-up, so that it can be sold.
+/// The ruleset with REFINERY given a build-up, so that it can be sold.
 fn sellable_ruleset() -> glasnost_rules::schema::Ruleset {
     let mut r = ruleset();
-    r.sim.buildings.get_mut("REFN").unwrap().econ.buildup = Some(true);
+    r.sim.buildings.get_mut("REFINERY").unwrap().econ.buildup = Some(true);
     r
 }
 
@@ -853,8 +853,8 @@ fn claim_11_refinery_sold_while_entering() {
     let r = sellable_ruleset();
     let mut w = game(&r);
     unblock(&mut w);
-    let refn = place_building(&mut w, "REFN", 0, refinery_cell());
-    let h = place_vehicle(&mut w, "HARV", 0, at(0, 4), 0);
+    let refn = place_building(&mut w, "REFINERY", 0, refinery_cell());
+    let h = place_vehicle(&mut w, "HARVESTER", 0, at(0, 4), 0);
     w.obj_mut(h).unwrap().econ.harvest = Some(HarvestState {
         load: vec![5, 0],
         ..Default::default()
@@ -987,8 +987,8 @@ fn claim_11_sale_while_entering_on_the_docking_cell_still_turning() {
     let r = sellable_ruleset();
     let mut w = game(&r);
     unblock(&mut w);
-    let refn = place_building(&mut w, "REFN", 0, refinery_cell());
-    let h = place_vehicle(&mut w, "HARV", 0, dock_cell(), 0);
+    let refn = place_building(&mut w, "REFINERY", 0, refinery_cell());
+    let h = place_vehicle(&mut w, "HARVESTER", 0, dock_cell(), 0);
     // In enter on the docking cell, tethered, its body turning towards the
     // dock facing (claim 10 row 3), with a destination naming the refinery.
     let t = w.tick;
@@ -1026,8 +1026,8 @@ fn claim_11_sale_while_driving_to_the_docking_cell_keeps_it() {
     let r = sellable_ruleset();
     let mut w = game(&r);
     unblock(&mut w);
-    let refn = place_building(&mut w, "REFN", 0, refinery_cell());
-    let h = place_vehicle(&mut w, "HARV", 0, at(4, 4), 0);
+    let refn = place_building(&mut w, "REFINERY", 0, refinery_cell());
+    let h = place_vehicle(&mut w, "HARVESTER", 0, at(4, 4), 0);
     w.obj_mut(h).unwrap().econ.harvest = Some(HarvestState {
         load: vec![5, 0],
         ..Default::default()
@@ -1065,9 +1065,9 @@ fn claim_11_sale_while_driving_to_the_docking_cell_keeps_it() {
 /// at `from`, loaded and ordered to enter the refinery (S-0402 claim 10a).
 fn occupied_dock(w: &mut World, from: CellXY) -> (ObjectId, ObjectId, ObjectId) {
     unblock(w);
-    let refn = place_building(w, "REFN", 0, refinery_cell());
-    let a = place_vehicle(w, "HARV", 0, dock_cell(), 0);
-    let b = place_vehicle(w, "HARV", 0, from, 0);
+    let refn = place_building(w, "REFINERY", 0, refinery_cell());
+    let a = place_vehicle(w, "HARVESTER", 0, dock_cell(), 0);
+    let b = place_vehicle(w, "HARVESTER", 0, from, 0);
     w.obj_mut(b).unwrap().econ.harvest = Some(HarvestState {
         load: vec![5, 0],
         ..Default::default()
@@ -1166,11 +1166,11 @@ fn claim_11_finishing_with_destination() {
 #[test]
 fn claim_10_docking_cell_of_another_foundation() {
     let mut r = ruleset();
-    r.sim.buildings.get_mut("REFN").unwrap().foundation = Some([2, 2]);
+    r.sim.buildings.get_mut("REFINERY").unwrap().foundation = Some([2, 2]);
     let mut w = game(&r);
     let tl = refinery_cell();
-    let refn = place_building(&mut w, "REFN", 0, tl);
-    let h = place_vehicle(&mut w, "HARV", 0, at(0, 4), 0);
+    let refn = place_building(&mut w, "REFINERY", 0, tl);
+    let h = place_vehicle(&mut w, "HARVESTER", 0, at(0, 4), 0);
     unblock(&mut w);
     assert!(orders::issue(
         &mut w,
@@ -1194,10 +1194,15 @@ fn claim_10_docking_cell_of_another_foundation() {
 #[test]
 fn claim_10_not_a_dock_unload_refinery() {
     let mut r = ruleset();
-    r.sim.buildings.get_mut("REFN").unwrap().econ.dock_unload = None;
+    r.sim
+        .buildings
+        .get_mut("REFINERY")
+        .unwrap()
+        .econ
+        .dock_unload = None;
     let mut w = game(&r);
-    let refn = place_building(&mut w, "REFN", 0, refinery_cell());
-    let h = place_vehicle(&mut w, "HARV", 0, at(-2, 2), 0);
+    let refn = place_building(&mut w, "REFINERY", 0, refinery_cell());
+    let h = place_vehicle(&mut w, "HARVESTER", 0, at(-2, 2), 0);
     w.obj_mut(h).unwrap().econ.harvest = Some(HarvestState {
         load: vec![5, 0],
         phase: Phase::Returning,
@@ -1219,13 +1224,13 @@ fn claim_10_not_a_dock_unload_refinery() {
 fn claims_8_10_quirk_non_unloading_refinery_off() {
     let mut r = ruleset();
     r.globals.quirks.non_unloading_refinery_accepts = false;
-    let mut plain = r.sim.buildings.get("REFN").unwrap().clone();
+    let mut plain = r.sim.buildings.get("REFINERY").unwrap().clone();
     plain.econ.dock_unload = None;
-    r.sim.buildings.insert("REFN".into(), plain);
+    r.sim.buildings.insert("REFINERY".into(), plain);
     // Without any dock-unload refinery: no contact through the choice.
     let mut w = game(&r);
-    let refn = place_building(&mut w, "REFN", 0, refinery_cell());
-    let h = place_vehicle(&mut w, "HARV", 0, at(-2, 2), 0);
+    let refn = place_building(&mut w, "REFINERY", 0, refinery_cell());
+    let h = place_vehicle(&mut w, "HARVESTER", 0, at(-2, 2), 0);
     w.obj_mut(h).unwrap().econ.harvest = Some(HarvestState {
         load: vec![5, 0],
         phase: Phase::Returning,
@@ -1250,7 +1255,7 @@ fn claims_8_10_quirk_non_unloading_refinery_off() {
 fn claim_10_row_2_offers_reach_the_dock_test() {
     let mut r = ruleset();
     // CHRONO here drives (its type has the teleport-capable flag, its own locomotor is driving: no suspended predecessor).
-    r.sim.vehicles.get_mut("CHRONO").unwrap().econ.dock = Some(vec!["REFN".into()]);
+    r.sim.vehicles.get_mut("CHRONO").unwrap().econ.dock = Some(vec!["REFINERY".into()]);
     let returning = |w: &mut World, u: ObjectId| {
         w.obj_mut(u).unwrap().econ.harvest = Some(HarvestState {
             load: vec![5, 0],
@@ -1260,7 +1265,7 @@ fn claim_10_row_2_offers_reach_the_dock_test() {
         harvest_now(w, u);
     };
     let mut w = game(&r);
-    let refn = place_building(&mut w, "REFN", 0, refinery_cell());
+    let refn = place_building(&mut w, "REFINERY", 0, refinery_cell());
     let h = place_vehicle(&mut w, "CHRONO", 0, at(-2, 5), 0);
     returning(&mut w, h);
     until(&mut w, 300, |w| {
@@ -1283,8 +1288,8 @@ fn claim_10_row_2_offers_reach_the_dock_test() {
     }
     // The ordinary harvester docks.
     let mut w = game(&r);
-    place_building(&mut w, "REFN", 0, refinery_cell());
-    let ordinary = place_vehicle(&mut w, "HARV", 0, at(2, 5), 0);
+    place_building(&mut w, "REFINERY", 0, refinery_cell());
+    let ordinary = place_vehicle(&mut w, "HARVESTER", 0, at(2, 5), 0);
     returning(&mut w, ordinary);
     until(&mut w, 800, |w| {
         current(w, ordinary) == Some(Behaviour::Unload)
@@ -1299,9 +1304,9 @@ fn claim_10_row_1_refusal() {
     for tethered in [false, true] {
         let r = ruleset();
         let mut w = game(&r);
-        let refn = place_building(&mut w, "REFN", 0, refinery_cell());
+        let refn = place_building(&mut w, "REFINERY", 0, refinery_cell());
         let cell = if tethered { dock_cell() } else { at(0, 4) };
-        let h = place_vehicle(&mut w, "HARV", 0, cell, 0);
+        let h = place_vehicle(&mut w, "HARVESTER", 0, cell, 0);
         w.obj_mut(h).unwrap().contact = Some(refn);
         w.obj_mut(h).unwrap().econ.harvest = Some(HarvestState {
             load: vec![5, 0],
@@ -1341,12 +1346,12 @@ fn claim_8_connectivity() {
             }
         }
     });
-    let near = place_building(&mut w, "REFN", 0, refinery_cell());
-    let far = place_building(&mut w, "REFN", 0, at(8, -1));
-    let h = place_vehicle(&mut w, "HARV", 0, at(0, 0), 0);
+    let near = place_building(&mut w, "REFINERY", 0, refinery_cell());
+    let far = place_building(&mut w, "REFINERY", 0, at(8, -1));
+    let h = place_vehicle(&mut w, "HARVESTER", 0, at(0, 0), 0);
     assert_eq!(harvest::choose_refinery(&mut w, h, false), Some(far));
     // One on the plateau is chosen.
-    let up = place_vehicle(&mut w, "HARV", 0, at(-8, 3), 0);
+    let up = place_vehicle(&mut w, "HARVESTER", 0, at(-8, 3), 0);
     assert_eq!(harvest::choose_refinery(&mut w, up, false), Some(near));
 }
 
@@ -1355,13 +1360,13 @@ fn claim_8_connectivity() {
 fn claim_9_queueing_search_default_shift() {
     let r = ruleset();
     let mut w = game(&r);
-    let refn = place_building(&mut w, "REFN", 0, refinery_cell());
-    let holder = place_vehicle(&mut w, "HARV", 0, dock_cell(), 16384);
+    let refn = place_building(&mut w, "REFINERY", 0, refinery_cell());
+    let holder = place_vehicle(&mut w, "HARVESTER", 0, dock_cell(), 16384);
     w.obj_mut(holder).unwrap().contact = Some(refn);
     w.obj_mut(refn).unwrap().econ.dock = Some(DockState {
         holders: vec![holder],
     });
-    let h = place_vehicle(&mut w, "HARV", 0, at(8, 0), 0);
+    let h = place_vehicle(&mut w, "HARVESTER", 0, at(8, 0), 0);
     w.obj_mut(h).unwrap().econ.harvest = Some(HarvestState {
         load: vec![5, 0],
         phase: Phase::Returning,
@@ -1381,10 +1386,10 @@ fn claim_9_queueing_search_default_shift() {
 fn claim_13_idle_step_off() {
     let r = ruleset();
     let mut w = game(&r);
-    let refn = place_building(&mut w, "REFN", 0, refinery_cell());
+    let refn = place_building(&mut w, "REFINERY", 0, refinery_cell());
     // A harvester standing on the refinery's own cell (as one left there would).
     let on = CellXY::new(refinery_cell().x + 1, refinery_cell().y + 1);
-    let h = place_vehicle(&mut w, "HARV", 0, on, 0);
+    let h = place_vehicle(&mut w, "HARVESTER", 0, on, 0);
     let _ = refn;
     harvest_now(&mut w, h);
     let start = w.obj(h).unwrap().beh.start_tick;
@@ -1418,18 +1423,18 @@ fn claim_12_virtual_purifiers() {
     assert_eq!(harvest::purifier_count(&w, HouseId(2)), 0);
 }
 
-/// The ruleset with FACT (2 × 2, cost 1000, free unit HARV of cost 400).
+/// The ruleset with FOUNDRY (2 × 2, cost 1000, free unit HARVESTER of cost 400).
 fn free_unit_ruleset() -> glasnost_rules::schema::Ruleset {
     let mut r = ruleset();
-    r.sim.vehicles.get_mut("HARV").unwrap().cost = Some(400);
+    r.sim.vehicles.get_mut("HARVESTER").unwrap().cost = Some(400);
     let mut b = building(2, 2);
     b.cost = Some(1000);
-    b.econ.free_unit = Some("HARV".into());
+    b.econ.free_unit = Some("HARVESTER".into());
     r.registries
         .entry("buildings".into())
         .or_default()
-        .push("FACT".into());
-    r.sim.buildings.insert("FACT".into(), b);
+        .push("FOUNDRY".into());
+    r.sim.buildings.insert("FOUNDRY".into(), b);
     r
 }
 
@@ -1446,7 +1451,7 @@ fn vehicles(w: &World) -> Vec<ObjectId> {
 fn claim_18_free_unit_at_the_grand_opening() {
     let r = free_unit_ruleset();
     let mut w = game(&r);
-    let f = place_building(&mut w, "FACT", 0, at(0, 0));
+    let f = place_building(&mut w, "FOUNDRY", 0, at(0, 0));
     testkit::run(&mut w, 5);
     assert!(vehicles(&w).is_empty(), "pre-placed: none");
     let t = w.tick;
@@ -1463,7 +1468,7 @@ fn claim_18_free_unit_at_the_grand_opening() {
 fn claim_18_free_unit_places() {
     let r = free_unit_ruleset();
     let mut w = game(&r);
-    let f = place_building(&mut w, "FACT", 0, at(0, 0));
+    let f = place_building(&mut w, "FOUNDRY", 0, at(0, 0));
     let rc = w.reference_point(f).cell();
     let (dx, dy) = glasnost_sim::regions::STEPS[4];
     let first = CellXY::new(rc.x + dx, rc.y + dy);
@@ -1476,7 +1481,7 @@ fn claim_18_free_unit_places() {
     assert_eq!(w.obj(v[0]).unwrap().owner, Some(HouseId(0)));
     // The first place blocked: a searched place.
     let mut w = game(&r);
-    let f = place_building(&mut w, "FACT", 0, at(0, 0));
+    let f = place_building(&mut w, "FOUNDRY", 0, at(0, 0));
     place_building(&mut w, "HUT", 1, first);
     harvest::grand_opening(&mut w, f);
     let v = vehicles(&w);
@@ -1493,7 +1498,7 @@ fn claim_18_free_unit_places() {
         }
     }
     let mut w = game_with_ore(&r, &ore, 7);
-    let f = place_building(&mut w, "FACT", 0, at(0, 0));
+    let f = place_building(&mut w, "FOUNDRY", 0, at(0, 0));
     place_building(&mut w, "HUT", 1, first);
     harvest::grand_opening(&mut w, f);
     let v = vehicles(&w);
@@ -1512,7 +1517,7 @@ fn claim_18_free_unit_refund() {
     let f = testkit::spawn(
         &mut w,
         glasnost_sim::rules::Kind::Building,
-        "FACT",
+        "FOUNDRY",
         0,
         testkit::mid(6, 0, 0),
         0,
@@ -1548,7 +1553,7 @@ fn claim_18_free_unit_start_price() {
         (2, Some(600), 1),
     ] {
         let mut w = testkit::game_with_non_players(&r, SIZE, 7);
-        let f = place_building(&mut w, "FACT", owner, at(0, 0));
+        let f = place_building(&mut w, "FOUNDRY", owner, at(0, 0));
         w.obj_mut(f).unwrap().econ.start_price = price;
         harvest::grand_opening(&mut w, f);
         assert_eq!(vehicles(&w).len(), expect, "{owner} {price:?}");
@@ -1560,12 +1565,12 @@ fn claim_18_free_unit_start_price() {
 fn claim_12_f3_payment() {
     let r = ruleset();
     let mut w = game(&r);
-    let refn = place_building(&mut w, "REFN", 0, refinery_cell());
+    let refn = place_building(&mut w, "REFINERY", 0, refinery_cell());
     w.houses[0].credits = 0;
     harvest::pay(&mut w, refn, 0, 10);
     assert_eq!(w.houses[0].credits, 10 * ORE_VALUE);
     // One purifier, b absent (the single nearest 0.25): x = 2.5, bonus trunc(25 × 2.5) = 62.
-    place_building(&mut w, "PURI", 0, at(5, 5));
+    place_building(&mut w, "PURIFIER", 0, at(5, 5));
     assert_eq!(harvest::purifier_count(&w, HouseId(0)), 1);
     w.houses[0].credits = 0;
     harvest::pay(&mut w, refn, 0, 10);
@@ -1587,7 +1592,7 @@ fn claim_12_income_factor() {
         .econ
         .income_mult = dec("1.5");
     let mut w = game(&r);
-    let refn = place_building(&mut w, "REFN", 0, refinery_cell());
+    let refn = place_building(&mut w, "REFINERY", 0, refinery_cell());
     w.houses[0].credits = 0;
     harvest::pay(&mut w, refn, 0, 10);
     assert_eq!(w.houses[0].credits, 375);
@@ -1598,18 +1603,18 @@ fn claim_12_income_factor() {
 fn claim_13_guard_rule() {
     let r = ruleset();
     let mut w = testkit::game_with_non_players(&r, SIZE, 7);
-    let h = place_vehicle(&mut w, "HARV", 2, at(0, 0), 0);
+    let h = place_vehicle(&mut w, "HARVESTER", 2, at(0, 0), 0);
     // No refinery of its dock types: no rule.
     assert!(!harvest::guard_rule(&mut w, h));
-    place_building(&mut w, "REFN", 2, refinery_cell());
+    place_building(&mut w, "REFINERY", 2, refinery_cell());
     assert!(harvest::guard_rule(&mut w, h));
     assert_eq!(w.obj(h).unwrap().beh.queued, Some(Behaviour::Harvest));
     w.houses[2].econ.harvest.no_field = true;
     w.obj_mut(h).unwrap().beh.queue(None);
     assert!(!harvest::guard_rule(&mut w, h));
     // A human player's harvester: no rule.
-    place_building(&mut w, "REFN", 0, at(5, 5));
-    let p = place_vehicle(&mut w, "HARV", 0, at(0, 4), 0);
+    place_building(&mut w, "REFINERY", 0, at(5, 5));
+    let p = place_vehicle(&mut w, "HARVESTER", 0, at(0, 4), 0);
     assert!(!harvest::guard_rule(&mut w, p));
 }
 
@@ -1672,7 +1677,7 @@ fn claim_14_slave_miner() {
     let r = ruleset();
     let mut w = game(&r);
     let m = place_vehicle(&mut w, "SLAVEM", 0, at(0, 0), 0);
-    let h = place_vehicle(&mut w, "HARV", 0, at(3, 0), 0);
+    let h = place_vehicle(&mut w, "HARVESTER", 0, at(3, 0), 0);
     assert!(harvest::is_slave_miner(&w, m));
     assert!(!harvest::is_slave_miner(&w, h));
     assert!(glasnost_sim::seams::is_slave_master(&w, m));
@@ -1684,7 +1689,7 @@ fn claim_14_slave_miner() {
 fn claim_16_f4_fullness() {
     let r = ruleset();
     let mut w = game(&r);
-    let h = place_vehicle(&mut w, "HARV", 0, at(0, 0), 0);
+    let h = place_vehicle(&mut w, "HARVESTER", 0, at(0, 0), 0);
     for (load, full) in [(vec![4, 0], false), (vec![2, 3], true), (vec![0, 5], true)] {
         w.obj_mut(h).unwrap().econ.harvest = Some(HarvestState {
             load,
@@ -1699,7 +1704,7 @@ fn claim_16_f4_fullness() {
 fn claim_17_chrono_guard_rule() {
     let r = ruleset();
     let mut w = game(&r);
-    place_building(&mut w, "REFN", 0, refinery_cell());
+    place_building(&mut w, "REFINERY", 0, refinery_cell());
     let c = place_vehicle(&mut w, "CHRONO", 0, dock_cell(), 0);
     let far = place_vehicle(&mut w, "CHRONO", 0, at(5, 5), 0);
     assert!(harvest::guard_rule(&mut w, c));
@@ -1711,8 +1716,8 @@ fn claim_17_chrono_guard_rule() {
 fn claim_17_chrono_too_far() {
     let r = ruleset();
     let mut w = game(&r);
-    let refn = place_building(&mut w, "REFN", 0, refinery_cell());
-    for (name, reserves) in [("CHRONO", true), ("HARV", false)] {
+    let refn = place_building(&mut w, "REFINERY", 0, refinery_cell());
+    for (name, reserves) in [("CHRONO", true), ("HARVESTER", false)] {
         let h = place_vehicle(&mut w, name, 0, at(8, 4), 0);
         w.obj_mut(h).unwrap().econ.harvest = Some(HarvestState {
             load: vec![5, 0],
@@ -1734,8 +1739,8 @@ fn claim_17_chrono_too_far() {
 fn cycle_end_to_end() {
     let r = ruleset();
     let mut w = game_with_ore(&r, &field(4, -1, 5), 7);
-    place_building(&mut w, "REFN", 0, refinery_cell());
-    let h = place_vehicle(&mut w, "HARV", 0, at(0, 0), 0);
+    place_building(&mut w, "REFINERY", 0, refinery_cell());
+    let h = place_vehicle(&mut w, "HARVESTER", 0, at(0, 0), 0);
     w.obj_mut(h).unwrap().beh.queue(None);
     w.obj_mut(h).unwrap().beh.current = None;
     // spec: S-0215 claim 15 row 4 (the placement fall-back of a harvester queues harvest)
@@ -1754,8 +1759,8 @@ fn cycle_end_to_end() {
 fn harvest_state_round_trip() {
     let r = ruleset();
     let mut w = game_with_ore(&r, &field(4, -1, 5), 7);
-    place_building(&mut w, "REFN", 0, refinery_cell());
-    let h = place_vehicle(&mut w, "HARV", 0, at(0, 0), 0);
+    place_building(&mut w, "REFINERY", 0, refinery_cell());
+    let h = place_vehicle(&mut w, "HARVESTER", 0, at(0, 0), 0);
     harvest_now(&mut w, h);
     testkit::run(&mut w, 300);
     let bytes = glasnost_sim::save::save(&w);
@@ -1773,11 +1778,11 @@ fn harvest_state_round_trip() {
     );
 }
 
-/// An idle harvester standing on REFN's cell (S-0402 claim 13), of type
+/// An idle harvester standing on REFINERY's cell (S-0402 claim 13), of type
 /// `name`, after one idle processing; returns the world and the harvester.
 fn idle_on_refinery(r: &glasnost_rules::schema::Ruleset, name: &str) -> (World, ObjectId) {
     let mut w = game(r);
-    place_building(&mut w, "REFN", 0, refinery_cell());
+    place_building(&mut w, "REFINERY", 0, refinery_cell());
     let on = CellXY::new(refinery_cell().x + 1, refinery_cell().y + 1);
     let h = place_vehicle(&mut w, name, 0, on, 0);
     harvest_now(&mut w, h);
@@ -1808,7 +1813,7 @@ fn claim_13_failed_step_off() {
     for row in r.sim.land_types.values_mut() {
         row.float = dec("0");
     }
-    let (ok, hk) = idle_on_refinery(&r, "HARV");
+    let (ok, hk) = idle_on_refinery(&r, "HARVESTER");
     let Some(Target::Cell(d)) = ok.obj(hk).unwrap().dest else {
         panic!("an ordinary step-off destination");
     };
@@ -1833,10 +1838,10 @@ fn claim_13_failed_step_off() {
     }
 }
 
-/// A tethered harvester in *enter* holding contact with REFN, its next
+/// A tethered harvester in *enter* holding contact with REFINERY, its next
 /// processing far off; returns it.
 fn tethered_enter(w: &mut World, refn: ObjectId, c: CellXY, facing: u16) -> ObjectId {
-    let h = place_vehicle(w, "HARV", 0, c, facing);
+    let h = place_vehicle(w, "HARVESTER", 0, c, facing);
     w.obj_mut(h).unwrap().contact = Some(refn);
     w.obj_mut(h).unwrap().econ.harvest = Some(HarvestState {
         load: vec![5, 0],
@@ -1856,12 +1861,12 @@ fn tethered_enter(w: &mut World, refn: ObjectId, c: CellXY, facing: u16) -> Obje
 #[test]
 fn claim_10_second_route() {
     let tl = refinery_cell();
-    // South of the foundation's middle column: its map-north neighbour is a REFN cell.
+    // South of the foundation's middle column: its map-north neighbour is a REFINERY cell.
     let arrive = CellXY::new(tl.x + 1, tl.y + 3);
     for off in [false, true] {
         let r = ruleset();
         let mut w = game(&r);
-        let refn = place_building(&mut w, "REFN", 0, tl);
+        let refn = place_building(&mut w, "REFINERY", 0, tl);
         w.obj_mut(refn).unwrap().econ.building.switched_off = off;
         let h = tethered_enter(&mut w, refn, CellXY::new(tl.x + 1, tl.y + 6), 0);
         w.obj_mut(h).unwrap().dest = Some(Target::Cell(arrive));
@@ -1886,7 +1891,7 @@ fn claim_10_second_route() {
     // Not in contact with the building to the north: no report.
     let r = ruleset();
     let mut w = game(&r);
-    let refn = place_building(&mut w, "REFN", 0, tl);
+    let refn = place_building(&mut w, "REFINERY", 0, tl);
     let h = tethered_enter(&mut w, refn, arrive, 0);
     w.obj_mut(h).unwrap().contact = None;
     harvest::track_arrival(&mut w, h);
@@ -1901,7 +1906,7 @@ fn claim_10_second_route_refused() {
     for with_dest in [false, true] {
         let r = ruleset();
         let mut w = game(&r);
-        let refn = place_building(&mut w, "REFN", 0, tl);
+        let refn = place_building(&mut w, "REFINERY", 0, tl);
         let t = w.tick;
         let b = w.obj_mut(refn).unwrap();
         b.beh.current = Some(Behaviour::Selling);
@@ -1938,8 +1943,8 @@ fn claim_3b_loading_starts_after_the_destination_is_removed() {
     let mut seen = 0;
     for (k, x) in [-1, 0, 1, 2, 3, 5, 6, 8].into_iter().enumerate() {
         let mut w = game_with_ore(&r, &field(4, -1, 5), 7 + k as u32);
-        place_building(&mut w, "REFN", 0, refinery_cell());
-        let h = place_vehicle(&mut w, "HARV", 0, at(x, 6 + k as i32 % 3), 0);
+        place_building(&mut w, "REFINERY", 0, refinery_cell());
+        let h = place_vehicle(&mut w, "HARVESTER", 0, at(x, 6 + k as i32 % 3), 0);
         harvest_now(&mut w, h);
         let mut removed = None; // T + 1: the tick whose locomotion update removed the destination
         let mut with_dest = false;
@@ -1972,7 +1977,7 @@ fn claim_3b_loading_starts_after_the_destination_is_removed() {
     assert!(seen >= 4, "the arrivals with a removal observed: {seen}");
 }
 
-/// The harvest ruleset with a refinery smoke type on REFN: the smoke
+/// The harvest ruleset with a refinery smoke type on REFINERY: the smoke
 /// system PLUME (smoke kind, PUFF, a long emission interval) at one set
 /// smoke point, with a long refinery-smoke time.
 fn smoky() -> glasnost_rules::schema::Ruleset {
@@ -2004,14 +2009,14 @@ fn smoky() -> glasnost_rules::schema::Ruleset {
             ..Default::default()
         },
     );
-    let refn = r.sim.buildings.get_mut("REFN").unwrap();
+    let refn = r.sim.buildings.get_mut("REFINERY").unwrap();
     refn.refinery_smoke_particle_system = Some("PLUME".into());
     refn.refinery_smoke_offsets = Some(vec![[0, 0, 0], [40, 0, 0]]);
     r.sim.general.refinery_smoke_frames = Some(5000);
     r
 }
 
-/// The ticks of the smoke events of one unloading of `load` at REFN, each
+/// The ticks of the smoke events of one unloading of `load` at REFINERY, each
 /// with whether credits changed and whether finishing began in that tick.
 fn smoke_events(load: Vec<i32>) -> Vec<(i32, bool, bool)> {
     let r = smoky();

@@ -34,25 +34,25 @@ fn pad_type(docks: i32, offsets: Option<Vec<[i32; 3]>>) -> glasnost_rules::sim::
     pad
 }
 
-/// The ruleset: the pad APAD (an aircraft factory, helipad and reload pad
-/// with `docks` docking places and the displacements `offsets`); QPAD (the
+/// The ruleset: the pad AIRSTRIP (an aircraft factory, helipad and reload pad
+/// with `docks` docking places and the displacements `offsets`); QUEUEPAD (the
 /// same with one docking place and a zero displacement, a dock type of no
 /// aircraft here); JET (armed, landable, not pad-bound, 2 rounds of the
-/// weapon Agm, docking at APAD); BOUND (as JET, pad-bound).
+/// weapon Agm, docking at AIRSTRIP); BOUND (as JET, pad-bound).
 fn rules_with(docks: i32, offsets: Option<Vec<[i32; 3]>>) -> Ruleset {
     let mut r = econ_common::ruleset();
     let c = testkit::combat_ruleset();
     r.sim.weapons.extend(c.sim.weapons.clone());
     r.sim.projectiles.extend(c.sim.projectiles.clone());
     r.sim.warheads.extend(c.sim.warheads.clone());
-    push(&mut r, "buildings", "APAD");
+    push(&mut r, "buildings", "AIRSTRIP");
     r.sim
         .buildings
-        .insert("APAD".into(), pad_type(docks, offsets));
-    push(&mut r, "buildings", "QPAD");
+        .insert("AIRSTRIP".into(), pad_type(docks, offsets));
+    push(&mut r, "buildings", "QUEUEPAD");
     r.sim
         .buildings
-        .insert("QPAD".into(), pad_type(1, Some(vec![[0, 0, 0]])));
+        .insert("QUEUEPAD".into(), pad_type(1, Some(vec![[0, 0, 0]])));
     r.sim.weapons.insert(
         "Agm".into(),
         WeaponType {
@@ -79,7 +79,7 @@ fn rules_with(docks: i32, offsets: Option<Vec<[i32; 3]>>) -> Ruleset {
         };
         u.combat.ammo = Some(2);
         u.econ.landable = Some(true);
-        u.econ.dock = Some(vec!["APAD".into()]);
+        u.econ.dock = Some(vec!["AIRSTRIP".into()]);
         u
     };
     push(&mut r, "aircraft", "JET");
@@ -149,7 +149,7 @@ fn holders(w: &World, k: ObjectId) -> Vec<ObjectId> {
 /// with no contact. Returns (world, P, A).
 fn without_contact(r: &Ruleset) -> (World, ObjectId, ObjectId) {
     let mut w = game(r);
-    let k = building(&mut w, "APAD", 0, 0, 0);
+    let k = building(&mut w, "AIRSTRIP", 0, 0, 0);
     ready(&mut w);
     let a = put(&mut w, "JET", 8, 0);
     // A tick after the placement fall-back.
@@ -310,7 +310,7 @@ fn ac31g2_a_move_onto_a_pads_cell_is_replaced_and_the_control_keeps_its_cell() {
     for control in [false, true] {
         let r = rules();
         let mut w = game(&r);
-        let q = building(&mut w, "QPAD", 0, -3, 0);
+        let q = building(&mut w, "QUEUEPAD", 0, -3, 0);
         ready(&mut w);
         let a = put(&mut w, "JET", 3, 0);
         // A rests in guard after its placement (claim 1).
@@ -670,7 +670,7 @@ fn claim_31_a_docking_stage_processing_leaves_the_aircraft_ready() {
 /// destination already given to its flight. Returns (world, P, A).
 fn bound_away(r: &Ruleset) -> (World, ObjectId, ObjectId) {
     let mut w = game(r);
-    let k = building(&mut w, "APAD", 0, 0, 0);
+    let k = building(&mut w, "AIRSTRIP", 0, 0, 0);
     ready(&mut w);
     let a = put(&mut w, "BOUND", 8, 0);
     step(&mut w);
@@ -865,7 +865,7 @@ fn claim_24_the_heading_point_of_a_pad_without_a_contact() {
     for docks in [1, 2] {
         let r = rules_with(docks, offsets.clone());
         let mut w = game(&r);
-        let k = building(&mut w, "APAD", 0, 0, 0);
+        let k = building(&mut w, "AIRSTRIP", 0, 0, 0);
         ready(&mut w);
         let a = put(&mut w, "JET", 8, 0);
         step(&mut w);

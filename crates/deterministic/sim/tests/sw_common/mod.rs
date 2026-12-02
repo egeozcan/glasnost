@@ -12,14 +12,14 @@
 //!   8 DRAINER (drain mode, no kind), 9 MANUAL (manual charge, no kind),
 //!   10 SHARED (no kind, action `Nuke` like STRIKE), 11 TIMED (no kind,
 //!   not power-dependent, countdown flag, flash window 30, disableable,
-//!   auxiliary building AUXB);
+//!   auxiliary building AUXILIARY);
 //!   every charge time is 0.1 minutes: 0.1 read in single precision is
 //!   just above 0.1, so × 900 truncates to 90 ticks;
 //! - buildings, one per superweapon: SILO (STRIKE, missile silo), IRONB,
-//!   WEATHERB, CHRONOB (SOURCE and WARP), AIRB (DROP and SPY), SHIELDB,
-//!   DRAINB, MANB, SHAREB, TIMEB; the auxiliary AUXB; PLANT (output 100);
-//!   HOG (drain 500); BASE (one upgrade slot) and its upgrade UPG, whose
-//!   first superweapon field names CURTAIN; UPG2, whose second field names
+//!   WEATHERB, CHRONOBEACON (SOURCE and WARP), AIRB (DROP and SPY), SHIELDB,
+//!   DRAINB, MANB, SHAREDBASE, TIMEB; the auxiliary AUXILIARY; PLANT (output 100);
+//!   HOG (drain 500); BASE (one upgrade slot) and its upgrade UPGRADE, whose
+//!   first superweapon field names CURTAIN; UPGRADE2, whose second field names
 //!   CURTAIN;
 //! - weapons Lift (upward, warhead Maker with the missile-maker flag,
 //!   projectile UpShot with detonation altitude 900), NukePayload (falling,
@@ -34,7 +34,7 @@
 //!   period 5, spread 6, separation 2, damage 50, warhead Bolt, clouds
 //!   CLOUD1 and CLOUD2 (7 image frames, no rate field so a stage delay of 1), bolt BOLT (canvas height 0), sounds Zap1 and Zap2;
 //! - curtain duration 100; shield radius 3, duration 80, blackout 120,
-//!   fade lead 20; siren `Siren`; invoke animations CURTA (curtain) and
+//!   fade lead 20; siren `Siren`; invoke animations CURTAINA (curtain) and
 //!   SHIELDA (force shield).
 
 #![allow(dead_code)]
@@ -170,7 +170,7 @@ pub fn ruleset() -> Ruleset {
             t.show_timer = Some(true);
             t.flash_sidebar_tab_frames = Some(30);
             t.disableable_from_shell = Some(true);
-            t.aux_building = Some("AUXB".into());
+            t.aux_building = Some("AUXILIARY".into());
             t
         }),
     ];
@@ -197,7 +197,7 @@ pub fn ruleset() -> Ruleset {
         g.force_shield_blackout_duration = Some(BLACKOUT);
         g.force_shield_play_fade_sound_time = Some(FADE);
         g.dig_sound = Some("Siren".into());
-        g.iron_curtain_invoke_anim = Some("CURTA".into());
+        g.iron_curtain_invoke_anim = Some("CURTAINA".into());
         g.force_shield_invoke_anim = Some("SHIELDA".into());
         g.ally_para_drop_inf = Some(vec!["WALKER".into(), "WALKER".into()]);
         g.ally_para_drop_num = Some(vec![1, 1]);
@@ -224,19 +224,19 @@ pub fn ruleset() -> Ruleset {
         ("SILO", silo),
         ("IRONB", building(Some("CURTAIN"), None)),
         ("WEATHERB", building(Some("STORM"), None)),
-        ("CHRONOB", building(Some("SOURCE"), Some("WARP"))),
+        ("CHRONOBEACON", building(Some("SOURCE"), Some("WARP"))),
         ("AIRB", building(Some("DROP"), Some("SPY"))),
         ("SHIELDB", building(Some("SHIELD"), None)),
         ("DRAINB", building(Some("DRAINER"), None)),
         ("MANB", building(Some("MANUAL"), None)),
-        ("SHAREB", building(Some("SHARED"), None)),
+        ("SHAREDBASE", building(Some("SHARED"), None)),
         ("TIMEB", building(Some("TIMED"), None)),
-        ("AUXB", building(None, None)),
+        ("AUXILIARY", building(None, None)),
         ("PLANT", plant),
         ("HOG", hog),
         ("BASE", base),
-        ("UPG", upg),
-        ("UPG2", upg2),
+        ("UPGRADE", upg),
+        ("UPGRADE2", upg2),
     ] {
         r.sim.buildings.insert(n.into(), b);
         reg(&mut r, "buildings", n);
@@ -354,7 +354,7 @@ pub fn ruleset() -> Ruleset {
     jumper.combat.organic = Some(true);
     r.sim.infantry.insert("JUMPER".into(), jumper);
     reg(&mut r, "infantry", "JUMPER");
-    for n in ["CURTA", "SHIELDA"] {
+    for n in ["CURTAINA", "SHIELDA"] {
         r.sim.animations.insert(n.into(), AnimationType::default());
         reg(&mut r, "animations", n);
     }

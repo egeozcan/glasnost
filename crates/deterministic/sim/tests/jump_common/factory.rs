@@ -1,10 +1,10 @@
 //! The factory additions of the jumpjet fixture (S-0417 claim 15, S-0207
-//! claim 27): buildings VF (a vehicle factory), BAR (a barracks with the
-//! first door kind), PLAIN (an infantry factory with neither), REFN (a
-//! dock-unload refinery) and vehicles JVQUICK (a jumpjet whose climb passes
-//! its cruise height in one step), TELE (a teleporting vehicle with the
+//! claim 27): buildings VEHICLEWORKS (a vehicle factory), BAR (a barracks with the
+//! first door kind), PLAIN (an infantry factory with neither), REFINERY (a
+//! dock-unload refinery) and vehicles SKYCARQUICK (a jumpjet whose climb passes
+//! its cruise height in one step), TELEPORTER (a teleporting vehicle with the
 //! teleport-capable flag, so it drives from placement, S-0207 claim 28),
-//! TELEQ (the same without the flag: it teleports) and TELEDRIVE (a driving
+//! TELEPORTQUEUE (the same without the flag: it teleports) and TELEPORTDRIVE (a driving
 //! vehicle with the teleport-capable flag). Every name and number is
 //! invented.
 #![allow(dead_code)]
@@ -52,33 +52,38 @@ pub fn ruleset() -> Ruleset {
     refn.econ.dock_unload = Some(true);
     refn.combat.armor = None;
     let b = r.registries.get_mut("buildings").unwrap();
-    b.extend(["VF", "BAR", "PLAIN", "REFN"].map(String::from));
-    r.sim.buildings.insert("VF".into(), vf);
+    b.extend(["VEHICLEWORKS", "BAR", "PLAIN", "REFINERY"].map(String::from));
+    r.sim.buildings.insert("VEHICLEWORKS".into(), vf);
     r.sim.buildings.insert("BAR".into(), bar);
     r.sim.buildings.insert("PLAIN".into(), plain);
-    r.sim.buildings.insert("REFN".into(), refn);
+    r.sim.buildings.insert("REFINERY".into(), refn);
     // A jumpjet vehicle whose cruise height is tiny and whose climb passes it in one step (the skipped window).
-    let mut quick_v = r.sim.vehicles.get("JV").unwrap().clone();
+    let mut quick_v = r.sim.vehicles.get("SKYCAR").unwrap().clone();
     quick_v.jumpjet_height = Some(4);
     quick_v.jumpjet_climb = Some(d("60.0"));
-    r.sim.vehicles.insert("JVQUICK".into(), quick_v);
+    r.sim.vehicles.insert("SKYCARQUICK".into(), quick_v);
     // A teleporting vehicle and a driving vehicle that carries the teleport-capable flag.
-    let mut tele = r.sim.vehicles.get("JV").unwrap().clone();
+    let mut tele = r.sim.vehicles.get("SKYCAR").unwrap().clone();
     tele.jumpjet = None;
     tele.locomotor = Some(Locomotor::Teleport);
     tele.locomotion_class = Some(LocomotionClass::Wheel);
     tele.movement_zone = Some(MovementZone::Normal);
     tele.teleporter = Some(true);
     tele.rot = Some(5);
-    r.sim.vehicles.insert("TELE".into(), tele.clone());
+    r.sim.vehicles.insert("TELEPORTER".into(), tele.clone());
     let mut plain = tele.clone();
     plain.teleporter = None;
-    r.sim.vehicles.insert("TELEQ".into(), plain);
+    r.sim.vehicles.insert("TELEPORTQUEUE".into(), plain);
     tele.locomotor = Some(Locomotor::Drive);
-    r.sim.vehicles.insert("TELEDRIVE".into(), tele);
-    r.registries
-        .get_mut("vehicles")
-        .unwrap()
-        .extend(["JVQUICK", "TELE", "TELEQ", "TELEDRIVE"].map(String::from));
+    r.sim.vehicles.insert("TELEPORTDRIVE".into(), tele);
+    r.registries.get_mut("vehicles").unwrap().extend(
+        [
+            "SKYCARQUICK",
+            "TELEPORTER",
+            "TELEPORTQUEUE",
+            "TELEPORTDRIVE",
+        ]
+        .map(String::from),
+    );
     r
 }

@@ -22,7 +22,7 @@ use glasnost_sim::world::{HouseId, ObjectId, World};
 use structures_common::*;
 
 /// The garrison fixtures' ruleset with YARD (a building factory: its
-/// factory kind makes buildings, with a build-up sprite), MCV (a vehicle
+/// factory kind makes buildings, with a build-up sprite), MASON (a vehicle
 /// that deploys into YARD, a construction vehicle) and SELF (a building
 /// whose type damages itself).
 fn rules() -> Ruleset {
@@ -34,7 +34,7 @@ fn rules() -> Ruleset {
     r.registries
         .get_mut("vehicles")
         .unwrap()
-        .push("MCV".to_string());
+        .push("MASON".to_string());
     let mut yard = BuildingType {
         strength: Some(400),
         foundation: Some([2, 2]),
@@ -55,7 +55,7 @@ fn rules() -> Ruleset {
         deploys_into: Some("YARD".into()),
         ..r.sim.vehicles.get("CART").unwrap().clone()
     };
-    r.sim.vehicles.insert("MCV".into(), mcv);
+    r.sim.vehicles.insert("MASON".into(), mcv);
     r
 }
 
@@ -90,14 +90,14 @@ fn hit(amount: i32, attacker: Option<ObjectId>) -> Hit {
     }
 }
 
-/// A HUT (civilian garrison building) at `(dx, dy)` with `n` GARRI of
+/// A HUT (civilian garrison building) at `(dx, dy)` with `n` GARRISONER of
 /// house `h` inside, owned by `h` after the building's turn (S-0508 claim
 /// 7).
 fn occupied_hut(w: &mut World, h: u8, n: usize, dx: i32, dy: i32) -> (ObjectId, Vec<ObjectId>) {
     let b = put(w, Kind::Building, "HUT", 2, dx, dy);
     let us: Vec<ObjectId> = (0..n)
         .map(|i| {
-            let u = put(w, Kind::Infantry, "GARRI", h, dx - 3, dy + i as i32);
+            let u = put(w, Kind::Infantry, "GARRISONER", h, dx - 3, dy + i as i32);
             assert!(garrison::attempt(w, u, b), "went inside");
             u
         })
@@ -114,9 +114,9 @@ fn occupied_hut(w: &mut World, h: u8, n: usize, dx: i32, dy: i32) -> (ObjectId, 
 #[test]
 fn claim_1_mobile_actors_have_hunt_queued_without_a_start() {
     let mut w = world();
-    let inf = put(&mut w, Kind::Infantry, "GARRI", 0, -4, 0);
+    let inf = put(&mut w, Kind::Infantry, "GARRISONER", 0, -4, 0);
     let cart = put(&mut w, Kind::Vehicle, "CART", 0, -4, 3);
-    let other = put(&mut w, Kind::Infantry, "GARRI", 1, 4, 0);
+    let other = put(&mut w, Kind::Infantry, "GARRISONER", 1, 4, 0);
     computer::hunt_order(&mut w, A);
     assert_eq!(
         beh(&w, inf),
@@ -136,7 +136,7 @@ fn claim_1_occupants_come_out_hunting_only_from_an_owned_building() {
     let (b, us) = occupied_hut(&mut w, 0, 2, 0, 0);
     // A second hut whose occupant's house does not own it yet: its turn has not come.
     let c = put(&mut w, Kind::Building, "HUT", 2, 6, 6);
-    let late = put(&mut w, Kind::Infantry, "GARRI", 0, 3, 6);
+    let late = put(&mut w, Kind::Infantry, "GARRISONER", 0, 3, 6);
     assert!(garrison::attempt(&mut w, late, c));
     assert_eq!(owner(&w, c), Some(CIV));
     computer::hunt_order(&mut w, A);
@@ -193,12 +193,12 @@ fn claim_1_map_action_6_reaches_units_outside_garrisons() {
         ..Default::default()
     };
     let mut w = game_on(&rules(), tr);
-    let out = put(&mut w, Kind::Infantry, "GARRI", 0, -6, 6);
-    let enemy = put(&mut w, Kind::Infantry, "GARRI", 1, 6, 6);
+    let out = put(&mut w, Kind::Infantry, "GARRISONER", 0, -6, 6);
+    let enemy = put(&mut w, Kind::Infantry, "GARRISONER", 1, 6, 6);
     let b = put(&mut w, Kind::Building, "HUT", 2, 0, 0);
     tag(&mut w, b, "HUNT");
     // An entry raises the tag.
-    let u = put(&mut w, Kind::Infantry, "GARRI", 0, -3, 0);
+    let u = put(&mut w, Kind::Infantry, "GARRISONER", 0, -3, 0);
     garrison::attempt(&mut w, u, b);
     assert_eq!(
         beh(&w, out),
@@ -214,7 +214,7 @@ fn claim_1_map_action_6_reaches_units_outside_garrisons() {
 #[test]
 fn claim_2_one_draw_sets_the_next_check() {
     let mut w = world();
-    let u = put(&mut w, Kind::Infantry, "GARRI", 0, -4, 0);
+    let u = put(&mut w, Kind::Infantry, "GARRISONER", 0, -4, 0);
     computer_at(&mut w, 300);
     let mut replay: Rng = w.rng.clone();
     let half = w.rules().quirks.ranged_draw_half_span;
@@ -277,7 +277,7 @@ fn claim_2_no_check_for_other_houses() {
     assert!(!computer::makes_checks(&w, A));
     assert!(!computer::makes_checks(&w, B));
     assert!(!computer::makes_checks(&w, CIV));
-    let u = put(&mut w, Kind::Infantry, "GARRI", 2, 4, 4);
+    let u = put(&mut w, Kind::Infantry, "GARRISONER", 2, 4, 4);
     let before = w.rng.clone();
     computer::house_update(&mut w, A);
     computer::house_update(&mut w, B);
@@ -296,8 +296,8 @@ fn claim_2_no_check_for_other_houses() {
 fn claim_3_a_hit_with_an_attacker_sets_the_last_base_hit_tick() {
     let mut w = world();
     let b = put(&mut w, Kind::Building, "TARGET", 0, 0, 0);
-    let enemy = put(&mut w, Kind::Infantry, "GARRI", 1, 5, 5);
-    let own = put(&mut w, Kind::Infantry, "GARRI", 0, -5, 5);
+    let enemy = put(&mut w, Kind::Infantry, "GARRISONER", 1, 5, 5);
+    let own = put(&mut w, Kind::Infantry, "GARRISONER", 0, -5, 5);
     w.tick = 50;
     damage::apply(&mut w, b, hit(10, None));
     assert_eq!(w.houses[0].checks.last_base_hit, 0, "no attacker");
@@ -317,7 +317,7 @@ fn claim_3_a_hit_with_an_attacker_sets_the_last_base_hit_tick() {
 fn claim_3_hits_that_change_no_health_set_l() {
     let mut w = world();
     let b = put(&mut w, Kind::Building, "TARGET", 0, 0, 0);
-    let enemy = put(&mut w, Kind::Infantry, "GARRI", 1, 5, 5);
+    let enemy = put(&mut w, Kind::Infantry, "GARRISONER", 1, 5, 5);
     let full = w.obj(b).unwrap().health;
     w.tick = 30;
     damage::apply(&mut w, b, hit(-10, Some(enemy)));
@@ -341,7 +341,7 @@ fn claim_3_hits_that_change_no_health_set_l() {
         "stage 1's no-health building row, a hit delivered to it"
     );
     w.obj_mut(b).unwrap().health = full;
-    let gone = put(&mut w, Kind::Infantry, "GARRI", 1, 6, -5);
+    let gone = put(&mut w, Kind::Infantry, "GARRISONER", 1, 6, -5);
     glasnost_sim::objects::remove(&mut w, gone);
     w.tick = 60;
     damage::apply(&mut w, b, hit(10, Some(gone)));
@@ -355,10 +355,10 @@ fn claim_3_hits_that_change_no_health_set_l() {
 #[test]
 fn claim_3_vehicle_like_and_self_damage() {
     let mut w = world();
-    let v = put(&mut w, Kind::Building, "VLIKE", 0, 0, 0);
+    let v = put(&mut w, Kind::Building, "VEHICLELIKE", 0, 0, 0);
     let plain = put(&mut w, Kind::Building, "TARGET", 0, 4, 4);
     let selfb = put(&mut w, Kind::Building, "SELF", 0, -4, -4);
-    let enemy = put(&mut w, Kind::Infantry, "GARRI", 1, 6, 0);
+    let enemy = put(&mut w, Kind::Infantry, "GARRISONER", 1, 6, 0);
     w.tick = 40;
     damage::apply(&mut w, v, hit(10, Some(enemy)));
     assert_eq!(w.houses[0].checks.last_base_hit, 0, "vehicle-like");
@@ -376,8 +376,8 @@ fn claim_3_vehicle_like_and_self_damage() {
 fn claim_3_sale_then_order_when_not_held() {
     let mut w = world();
     let b = put(&mut w, Kind::Building, "TARGET", 0, 0, 0);
-    let mcv = put(&mut w, Kind::Vehicle, "MCV", 0, -6, 0);
-    let u = put(&mut w, Kind::Infantry, "GARRI", 0, -6, 4);
+    let mcv = put(&mut w, Kind::Vehicle, "MASON", 0, -6, 0);
+    let u = put(&mut w, Kind::Infantry, "GARRISONER", 0, -6, 4);
     computer_at(&mut w, 901);
     computer::house_update(&mut w, A);
     assert_eq!(w.obj(b).unwrap().beh.current, Some(Behaviour::Selling));
@@ -390,7 +390,7 @@ fn claim_3_sale_then_order_when_not_held() {
 fn claim_3_held_until_l_plus_900() {
     let mut w = world();
     let b = put(&mut w, Kind::Building, "TARGET", 0, 0, 0);
-    let u = put(&mut w, Kind::Infantry, "GARRI", 0, -6, 4);
+    let u = put(&mut w, Kind::Infantry, "GARRISONER", 0, -6, 4);
     w.houses[0].checks.last_base_hit = 400;
     computer_at(&mut w, 1300);
     computer::house_update(&mut w, A);
@@ -417,8 +417,8 @@ fn claim_3_held_up_to_tick_900() {
 fn claim_3_a_factory_building_stops_both() {
     let mut w = world();
     let b = put(&mut w, Kind::Building, "TARGET", 0, 0, 0);
-    let f = put(&mut w, Kind::Building, "WARF", 0, 5, -5);
-    let u = put(&mut w, Kind::Infantry, "GARRI", 0, -6, 4);
+    let f = put(&mut w, Kind::Building, "WARSHOP", 0, 5, -5);
+    let u = put(&mut w, Kind::Infantry, "GARRISONER", 0, -6, 4);
     computer_at(&mut w, 2000);
     computer::house_update(&mut w, A);
     assert_ne!(w.obj(b).unwrap().beh.current, Some(Behaviour::Selling));
@@ -433,7 +433,7 @@ fn claim_3_a_factory_building_stops_both() {
 #[test]
 fn claim_4_no_building_gives_the_order_while_held() {
     let mut w = world();
-    let u = put(&mut w, Kind::Infantry, "GARRI", 0, -6, 4);
+    let u = put(&mut w, Kind::Infantry, "GARRISONER", 0, -6, 4);
     computer_at(&mut w, 120);
     computer::house_update(&mut w, A);
     assert_eq!(w.obj(u).unwrap().beh.queued, Some(Behaviour::Hunt));
@@ -443,8 +443,8 @@ fn claim_4_no_building_gives_the_order_while_held() {
 #[test]
 fn claim_4_a_construction_vehicle_stops_the_order_while_held() {
     let mut w = world();
-    let u = put(&mut w, Kind::Infantry, "GARRI", 0, -6, 4);
-    put(&mut w, Kind::Vehicle, "MCV", 0, -6, 0);
+    let u = put(&mut w, Kind::Infantry, "GARRISONER", 0, -6, 4);
+    put(&mut w, Kind::Vehicle, "MASON", 0, -6, 0);
     computer_at(&mut w, 120);
     computer::house_update(&mut w, A);
     assert_eq!(w.obj(u).unwrap().beh.queued, None);
@@ -483,7 +483,7 @@ fn claim_4_occupied_civilian_building_sold_when_not_held() {
 fn claim_4_a_refused_unit_has_hunt_queued_at_the_next_check() {
     let mut w = world();
     let (b, _) = occupied_hut(&mut w, 0, 3, 0, 0);
-    let refused = put(&mut w, Kind::Infantry, "GARRI", 0, -3, 4);
+    let refused = put(&mut w, Kind::Infantry, "GARRISONER", 0, -3, 4);
     assert!(!garrison::attempt(&mut w, refused, b), "full");
     assert!(on_map(&w, refused));
     w.obj_mut(refused).unwrap().beh.queued = None;

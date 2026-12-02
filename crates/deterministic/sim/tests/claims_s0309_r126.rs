@@ -408,7 +408,7 @@ fn the_grand_opening_acts_once_and_whatever_the_switch() {
 // ---------------------------------------------------------------------------
 // A vehicle factory.
 
-/// The production ruleset with VF, a ground vehicle factory (vehicle
+/// The production ruleset with VEHICLEWORKS, a ground vehicle factory (vehicle
 /// factory flag, 3 × 2 foundation, an invented door time).
 fn vf_rules() -> Ruleset {
     let mut r = econ_common::ruleset();
@@ -416,8 +416,11 @@ fn vf_rules() -> Ruleset {
     b.foundation = Some([3, 2]);
     b.weapons_factory = Some(true);
     b.deploy_time = econ_common::dec("0.01");
-    r.registries.get_mut("buildings").unwrap().push("VF".into());
-    r.sim.buildings.insert("VF".into(), b);
+    r.registries
+        .get_mut("buildings")
+        .unwrap()
+        .push("VEHICLEWORKS".into());
+    r.sim.buildings.insert("VEHICLEWORKS".into(), b);
     r
 }
 
@@ -426,12 +429,12 @@ fn new_unit(w: &mut World, name: &str, h: HouseId) -> ObjectId {
     objects::create(w, Kind::Vehicle, ti, Some(h))
 }
 
-/// A world with Alpha's VF, past the order block, that has released a
+/// A world with Alpha's VEHICLEWORKS, past the order block, that has released a
 /// TANK (its unloading queued).
 fn factory_released(r: &Ruleset) -> (World, ObjectId, ObjectId) {
     let mut w = econ_common::game(r);
     econ_common::ready(&mut w);
-    let k = econ_common::building(&mut w, "VF", 0, 0, 0);
+    let k = econ_common::building(&mut w, "VEHICLEWORKS", 0, 0, 0);
     let tank = new_unit(&mut w, "TANK", A);
     assert_eq!(release::release(&mut w, k, tank), Outcome::Released);
     assert_eq!(beh(&w, k).1, Some(Behaviour::Unload));
@@ -535,7 +538,12 @@ fn an_ended_unloading_leaves_the_door_open() {
 fn seams7a_a_factory_still_in_unload_gets_no_fall_back() {
     let run = |ready: bool| {
         let mut r = vf_rules();
-        r.sim.buildings.get_mut("VF").unwrap().econ.anim_idle = Some([0, 3, 4]);
+        r.sim
+            .buildings
+            .get_mut("VEHICLEWORKS")
+            .unwrap()
+            .econ
+            .anim_idle = Some([0, 3, 4]);
         let (mut w, k, _) = factory_released(&r);
         for _ in 0..100 {
             if beh(&w, k).0 == Some(Behaviour::Unload) {

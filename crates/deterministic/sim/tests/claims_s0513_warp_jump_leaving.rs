@@ -2,7 +2,7 @@
 //! off the map does: no tracked flying object, no landing reservation and
 //! no hover slot left behind (#360; S-0502 claims 4, 15 and 29, S-0513
 //! claims 34 and 39). On the synthetic superweapon rules of `sw_common`
-//! (JJ a CART with jumpjet movement), no game data.
+//! (ROCKETEER a CART with jumpjet movement), no game data.
 
 mod sw_common;
 
@@ -14,7 +14,7 @@ use glasnost_sim::superweapons::warp::Stage;
 use glasnost_sim::world::{Layer, ObjectId, Target, World};
 use sw_common::*;
 
-/// The synthetic rules with JJ, a CART with jumpjet movement and the given
+/// The synthetic rules with ROCKETEER, a CART with jumpjet movement and the given
 /// cruise height.
 fn rules_jj(height: i32) -> Ruleset {
     let mut r = ruleset();
@@ -22,11 +22,11 @@ fn rules_jj(height: i32) -> Ruleset {
     let mut t = r.sim.vehicles["CART"].clone();
     t.locomotor = Some(glasnost_rules::sim::Locomotor::Jumpjet);
     t.jumpjet_height = Some(height);
-    r.sim.vehicles.insert("JJ".into(), t);
+    r.sim.vehicles.insert("ROCKETEER".into(), t);
     r.registries
         .entry("vehicles".into())
         .or_default()
-        .push("JJ".into());
+        .push("ROCKETEER".into());
     r
 }
 
@@ -76,9 +76,9 @@ fn vehicles(w: &World, c: CellXY) -> u8 {
 #[test]
 fn issue_360_a_departed_jumpjet_member_is_no_tracked_flying_object() {
     let mut w = game(&rules_jj(1000));
-    spawn(&mut w, "CHRONOB", ALPHA, -9, -9);
+    spawn(&mut w, "CHRONOBEACON", ALPHA, -9, -9);
     ready_tick(&mut w, ALPHA, SOURCE, 300);
-    let j = spawn(&mut w, "JJ", BETA, 0, 0);
+    let j = spawn(&mut w, "ROCKETEER", BETA, 0, 0);
     move_order(&mut w, j, at(-4, 0));
     let tl = warp_when(&mut w, at(0, 0), at(5, 5), |p| {
         let h = p.height_above_surface(j);
@@ -114,9 +114,9 @@ fn issue_360_a_departed_jumpjet_member_is_no_tracked_flying_object() {
 #[test]
 fn issue_360_a_departed_descending_jumpjet_member_keeps_no_landing_reservation() {
     let mut w = game(&rules_jj(300));
-    spawn(&mut w, "CHRONOB", ALPHA, -9, -9);
+    spawn(&mut w, "CHRONOBEACON", ALPHA, -9, -9);
     ready_tick(&mut w, ALPHA, SOURCE, 300);
-    let j = spawn(&mut w, "JJ", BETA, -3, 0);
+    let j = spawn(&mut w, "ROCKETEER", BETA, -3, 0);
     move_order(&mut w, j, at(0, 0));
     let tl = warp_when(&mut w, at(0, 0), at(5, 5), |p| {
         let o = p.obj(j).unwrap();

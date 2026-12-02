@@ -56,7 +56,7 @@ fn cruising(w: &mut World, name: &str, kind: Kind, dx: i32) -> ObjectId {
 #[test]
 fn claim_24_infantry_repeats_a_nonempty_assignment() {
     let mut w = game();
-    let u = put(&mut w, "JJ", Kind::Infantry, 0, 0, 0);
+    let u = put(&mut w, "ROCKETEER", Kind::Infantry, 0, 0, 0);
     let t0 = w.rng.taken();
     go(&mut w, u, at(6, 0));
     let first = w.rng.taken() - t0;
@@ -65,13 +65,13 @@ fn claim_24_infantry_repeats_a_nonempty_assignment() {
     go(&mut w, u, at(6, 0));
     assert_eq!(w.rng.taken() - t1, first, "the repeat draws again");
     // The same object as destination repeats as well.
-    let target = put(&mut w, "JV", Kind::Vehicle, 1, 7, 0);
+    let target = put(&mut w, "SKYCAR", Kind::Vehicle, 1, 7, 0);
     assign_destination(&mut w, u, Some(Target::Object(target)));
     let t2 = w.rng.taken();
     assign_destination(&mut w, u, Some(Target::Object(target)));
     assert!(w.rng.taken() > t2, "the same object repeats too");
     // Control: a vehicle ignores the unchanged destination.
-    let v = put(&mut w, "JV", Kind::Vehicle, 0, 0, 3);
+    let v = put(&mut w, "SKYCAR", Kind::Vehicle, 0, 0, 3);
     go(&mut w, v, at(6, 3));
     let kept = j(&w, v).dest;
     let t3 = w.rng.taken();
@@ -84,7 +84,7 @@ fn claim_24_infantry_repeats_a_nonempty_assignment() {
 #[test]
 fn claim_24_infantry_empty_to_empty_reroutes_every_time() {
     let mut w = game();
-    let u = cruising(&mut w, "JJ", Kind::Infantry, -4);
+    let u = cruising(&mut w, "ROCKETEER", Kind::Infantry, -4);
     let t0 = w.rng.taken();
     assign_destination(&mut w, u, None);
     let one = w.rng.taken() - t0;
@@ -98,7 +98,7 @@ fn claim_24_infantry_empty_to_empty_reroutes_every_time() {
         one,
         "the second empty assignment reroutes too"
     );
-    let v = cruising(&mut w, "JV", Kind::Vehicle, -4);
+    let v = cruising(&mut w, "SKYCAR", Kind::Vehicle, -4);
     assign_destination(&mut w, v, None);
     let t2 = w.rng.taken();
     assign_destination(&mut w, v, None);
@@ -115,9 +115,9 @@ fn claim_24_stop_of_balloon_hover_infantry_reroutes_twice() {
             (w, u)
         }
     };
-    let one = extra_draws(make("JJ"), |actor| Order::Stop { actor });
+    let one = extra_draws(make("ROCKETEER"), |actor| Order::Stop { actor });
     assert!(one > 0, "one reroute with its draw");
-    let two = extra_draws(make("JJBAL"), |actor| Order::Stop { actor });
+    let two = extra_draws(make("ROCKETEERBALLOON"), |actor| Order::Stop { actor });
     assert_eq!(two, 2 * one, "two effective clears");
 }
 
@@ -126,7 +126,7 @@ fn claim_24_stop_of_balloon_hover_infantry_reroutes_twice() {
 /// direction of the target.
 fn balloon_with_target(w: &mut World, turret_offset: i32) -> (ObjectId, ObjectId) {
     let u = cruising(w, "BALLOON", Kind::Vehicle, -4);
-    let enemy = put(w, "JV", Kind::Vehicle, 1, 0, 6);
+    let enemy = put(w, "SKYCAR", Kind::Vehicle, 1, 0, 6);
     w.obj_mut(enemy).unwrap().health = 1000;
     let up = pos(w, u);
     let ep = pos(w, enemy);
@@ -242,7 +242,7 @@ fn claim_28_identity_rows_and_the_controls() {
     assert!(!jump::clear_rejected(&mut w, u));
     // An ordinary jumpjet vehicle never rejects.
     let mut w = game();
-    let jv = cruising(&mut w, "JV", Kind::Vehicle, -4);
+    let jv = cruising(&mut w, "SKYCAR", Kind::Vehicle, -4);
     w.obj_mut(jv).unwrap().target = Some(Target::Object(jv));
     assert!(!jump::clear_rejected(&mut w, jv));
 }
@@ -329,8 +329,8 @@ fn claim_28_stop_without_a_rejection_reroutes_once() {
 #[test]
 fn claim_28_deploy_keeps_the_destination_without_a_retry() {
     let mut w = game();
-    let u = cruising(&mut w, "BDEPN", Kind::Vehicle, -4);
-    let enemy = put(&mut w, "JV", Kind::Vehicle, 1, 0, 6);
+    let u = cruising(&mut w, "BOATDEPLOYER", Kind::Vehicle, -4);
+    let enemy = put(&mut w, "SKYCAR", Kind::Vehicle, 1, 0, 6);
     let up = pos(&w, u);
     let ep = pos(&w, enemy);
     let dir = glasnost_num::geom::direction(
@@ -377,7 +377,7 @@ fn claim_28_deploy_keeps_the_destination_without_a_retry() {
 #[test]
 fn claim_28_deploy_without_a_qualifying_row_clears() {
     let mut w = game();
-    let u = cruising(&mut w, "BDEPN", Kind::Vehicle, -4);
+    let u = cruising(&mut w, "BOATDEPLOYER", Kind::Vehicle, -4);
     order(&mut w, Order::Deploy { actor: u });
     assert!(w.obj(u).unwrap().dest.is_none());
 }

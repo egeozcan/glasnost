@@ -19,12 +19,12 @@ fn a_deployed_simple_deployer_turret_keeps_its_facing() {
     r.registries
         .get_mut("vehicles")
         .unwrap()
-        .push("TTANK".into());
-    r.sim.vehicles.insert("TTANK".into(), t);
+        .push("TURRETTANK".into());
+    r.sim.vehicles.insert("TURRETTANK".into(), t);
     let mut w = testkit::game_with(&r, SIZE, 7);
     testkit::run(&mut w, 4);
-    let dep = put(&mut w, "TTANK", Kind::Vehicle, 0, -8, 0);
-    let ctl = put(&mut w, "TTANK", Kind::Vehicle, 0, -4, 0);
+    let dep = put(&mut w, "TURRETTANK", Kind::Vehicle, 0, -8, 0);
+    let ctl = put(&mut w, "TURRETTANK", Kind::Vehicle, 0, -4, 0);
     deploy(&mut w, dep);
     for _ in 0..200 {
         if inplace::form(&w, dep) == Form::Deployed {

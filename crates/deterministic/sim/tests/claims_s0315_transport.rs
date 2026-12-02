@@ -19,7 +19,7 @@ fn ruleset() -> Ruleset {
     r.registries
         .get_mut("infantry")
         .unwrap()
-        .push("FRAID".into());
+        .push("AFRAID".into());
     r.sim.vehicles.insert(
         "OPEN".into(),
         UnitType {
@@ -45,7 +45,7 @@ fn ruleset() -> Ruleset {
     };
     fraid.combat.ammo = Some(2);
     fraid.combat.initial_ammo = Some(2);
-    r.sim.infantry.insert("FRAID".into(), fraid);
+    r.sim.infantry.insert("AFRAID".into(), fraid);
     r.sim.vehicles.get_mut("BUGGY").unwrap().strength = Some(5000);
     r
 }
@@ -60,7 +60,7 @@ fn issue_277_fraidycat_last_round_from_inside_an_open_topped_transport() {
     let r = ruleset();
     let mut w = testkit::game_with(&r, SIZE, 7);
     let t = at(&mut w, Kind::Vehicle, "OPEN", 0, 0, 0);
-    let p = at(&mut w, Kind::Infantry, "FRAID", 0, 0, 3);
+    let p = at(&mut w, Kind::Infantry, "AFRAID", 0, 0, 3);
     at(&mut w, Kind::Vehicle, "BUGGY", 1, 3, 0);
     transport::board(&mut w, p, t);
     assert_eq!(transport::riding(&w, p), Some(t));

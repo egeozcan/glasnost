@@ -27,10 +27,10 @@ fn push(r: &mut Ruleset, reg: &str, n: &str) {
     r.registries.entry(reg.into()).or_default().push(n.into());
 }
 
-/// The ruleset: the pad APAD (an aircraft factory, helipad and reload pad
+/// The ruleset: the pad AIRSTRIP (an aircraft factory, helipad and reload pad
 /// with one docking place at the foundation centre); JET (armed, landable,
-/// not pad-bound, 2 rounds, docking at APAD); BOUND (JET, pad-bound); LIFT
-/// (unarmed, landable, pad-bound, docking at APAD). econ_common's HUT is a
+/// not pad-bound, 2 rounds, docking at AIRSTRIP); BOUND (JET, pad-bound); LIFT
+/// (unarmed, landable, pad-bound, docking at AIRSTRIP). econ_common's HUT is a
 /// building of no dock type.
 fn rules() -> Ruleset {
     let mut r = econ_common::ruleset();
@@ -38,13 +38,13 @@ fn rules() -> Ruleset {
     r.sim.weapons.extend(c.sim.weapons.clone());
     r.sim.projectiles.extend(c.sim.projectiles.clone());
     r.sim.warheads.extend(c.sim.warheads.clone());
-    push(&mut r, "buildings", "APAD");
+    push(&mut r, "buildings", "AIRSTRIP");
     let mut pad = factory("aircraft");
     pad.helipad = Some(true);
     pad.econ.unit_reload = Some(true);
     pad.econ.number_of_docks = Some(1);
     pad.econ.docking_offsets = Some(vec![[0, 0, 0]]);
-    r.sim.buildings.insert("APAD".into(), pad);
+    r.sim.buildings.insert("AIRSTRIP".into(), pad);
     r.sim.weapons.insert(
         "Agm".into(),
         WeaponType {
@@ -72,7 +72,7 @@ fn rules() -> Ruleset {
             u.primary = Some("Agm".into());
             u.combat.ammo = Some(2);
         }
-        u.econ.dock = Some(vec!["APAD".into()]);
+        u.econ.dock = Some(vec!["AIRSTRIP".into()]);
         u.econ.landable = Some(true);
         u.econ.airport_bound = Some(bound);
         u
@@ -130,11 +130,11 @@ fn describe(w: &World, id: ObjectId) -> String {
 
 /// A `name` aircraft of house 0 flying east at full speed in flight over
 /// open ground, toward a cell 12 cells east of where it started; with
-/// `pad`, an APAD of house 0 far north of its line. Returns (world,
+/// `pad`, an AIRSTRIP of house 0 far north of its line. Returns (world,
 /// aircraft, pad).
 fn cruising(r: &Ruleset, name: &str, pad: bool) -> (World, ObjectId, Option<ObjectId>) {
     let mut w = game(r);
-    let k = pad.then(|| building(&mut w, "APAD", 0, 0, -14));
+    let k = pad.then(|| building(&mut w, "AIRSTRIP", 0, 0, -14));
     ready(&mut w);
     let a = put(&mut w, name, -8, 4);
     step(&mut w);
@@ -189,7 +189,7 @@ fn reserve_own_cell(w: &mut World, a: ObjectId) {
 fn claim_21_every_search_records_its_result() {
     for name in ["JET", "BOUND"] {
         let mut w = game(&rules());
-        let k = building(&mut w, "APAD", 0, 0, -10);
+        let k = building(&mut w, "AIRSTRIP", 0, 0, -10);
         // A building of the other house: it does not accept the aircraft
         // (claim 22).
         let hut = building(&mut w, "HUT", 1, 8, 8);
@@ -219,8 +219,8 @@ fn claim_21_every_search_records_its_result() {
 fn claim_21_a_pad_bound_aircraft_keeps_its_recorded_pad() {
     for (name, keeps) in [("BOUND", true), ("JET", false)] {
         let mut w = game(&rules());
-        let far = building(&mut w, "APAD", 0, 0, -12);
-        let near = building(&mut w, "APAD", 0, 0, 10);
+        let far = building(&mut w, "AIRSTRIP", 0, 0, -12);
+        let near = building(&mut w, "AIRSTRIP", 0, 0, 10);
         ready(&mut w);
         let a = put(&mut w, name, 4, -12);
         step(&mut w);
@@ -239,7 +239,7 @@ fn claim_21_a_pad_bound_aircraft_keeps_its_recorded_pad() {
 fn claim_21_a_contact_records_nothing() {
     for name in ["JET", "BOUND"] {
         let mut w = game(&rules());
-        let k = building(&mut w, "APAD", 0, 0, -10);
+        let k = building(&mut w, "AIRSTRIP", 0, 0, -10);
         ready(&mut w);
         let a = put(&mut w, name, 4, 6);
         step(&mut w);
@@ -255,7 +255,7 @@ fn claim_21_a_contact_records_nothing() {
 fn claim_21_a_destroyed_or_removed_pad_leaves_no_record() {
     for destroy in [false, true] {
         let mut w = game(&rules());
-        let k = building(&mut w, "APAD", 0, 0, -10);
+        let k = building(&mut w, "AIRSTRIP", 0, 0, -10);
         ready(&mut w);
         let a = put(&mut w, "BOUND", 4, 6);
         step(&mut w);
@@ -290,7 +290,7 @@ fn claim_21_a_destroyed_or_removed_pad_leaves_no_record() {
 fn claim_21_a_factory_release_at_a_pad_records_the_pad() {
     for name in ["JET", "BOUND"] {
         let mut w = game(&rules());
-        let k = building(&mut w, "APAD", 0, 0, -10);
+        let k = building(&mut w, "AIRSTRIP", 0, 0, -10);
         ready(&mut w);
         let ti = w.rules().index_of(Kind::Aircraft, name).unwrap();
         let a = objects::create(&mut w, Kind::Aircraft, ti, Some(HouseId(0)));

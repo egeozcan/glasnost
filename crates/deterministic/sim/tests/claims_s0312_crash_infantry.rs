@@ -4,9 +4,9 @@
 //! 21), and leaves play with no corpse when that sequence completes (S-0107
 //! State and ordering). It sets off no death weapon at its crash end.
 //! Synthetic types on the jumpjet fixtures of `tests/jump_common`:
-//! - JJEND, the fixtures' crashable JJCRASH with an *air-death-end* entry
+//! - ROCKETEEREND, the fixtures' crashable ROCKETEERCRASH with an *air-death-end* entry
 //!   of 4 frames, exploding, with the fixtures' `Rifle` as its death weapon;
-//! - JJNOEND, the same without an *air-death-end* entry (C = 0), so its
+//! - ROCKETEERNOEND, the same without an *air-death-end* entry (C = 0), so its
 //!   request is turned down (Q-3239);
 //! - the animation BODYA, the general corpse list.
 //!
@@ -25,7 +25,7 @@ use glasnost_sim::testkit;
 use glasnost_sim::world::{ObjectId, World};
 use jump_common::*;
 
-/// The number of frames of JJEND's *air-death-end* entry.
+/// The number of frames of ROCKETEEREND's *air-death-end* entry.
 const END_FRAMES: i32 = 4;
 
 fn register(r: &mut Ruleset, reg: &str, name: &str) {
@@ -48,7 +48,7 @@ fn game(twice: bool, keeps: bool) -> World {
         },
     );
     r.sim.general.dead_bodies = Some(vec!["BODYA".into()]);
-    let mut base = r.sim.infantry["JJCRASH"].clone();
+    let mut base = r.sim.infantry["ROCKETEERCRASH"].clone();
     base.combat.explodes = Some(true);
     base.combat.death_weapon = Some("Rifle".into());
     let none = base.clone();
@@ -62,10 +62,10 @@ fn game(twice: bool, keeps: bool) -> World {
             direction: None,
         },
     );
-    register(&mut r, "infantry", "JJEND");
-    r.sim.infantry.insert("JJEND".into(), end);
-    register(&mut r, "infantry", "JJNOEND");
-    r.sim.infantry.insert("JJNOEND".into(), none);
+    register(&mut r, "infantry", "ROCKETEEREND");
+    r.sim.infantry.insert("ROCKETEEREND".into(), end);
+    register(&mut r, "infantry", "ROCKETEERNOEND");
+    r.sim.infantry.insert("ROCKETEERNOEND".into(), none);
     let mut w = testkit::game_with(&r, SIZE, 7);
     testkit::run(&mut w, 4);
     w
@@ -163,7 +163,7 @@ fn kill(w: &mut World, id: ObjectId) {
 // spec: S-0312 claim 16 (Infantry crash end: put at ground height, the forced request for air-death-end, S-0107 claims 6 and 21; when that sequence starts, its completion removes the unit with no corpse) and S-0107 State and ordering (air-death-end complete: unit removed, no corpse)
 #[test]
 fn issue_252_a_crashed_infantry_unit_plays_air_death_end_and_leaves_with_no_corpse() {
-    let c = shot_down(true, true, "JJEND");
+    let c = shot_down(true, true, "ROCKETEEREND");
     let (h, seq, t) = c.crashed.expect("in play in the crashed state");
     assert_eq!(h, 0, "at ground height: {c:?}");
     assert_eq!(seq, Some(Seq::AirDeathEnd), "{c:?}");
@@ -179,7 +179,7 @@ fn issue_252_a_crashed_infantry_unit_plays_air_death_end_and_leaves_with_no_corp
 #[test]
 fn issue_252_an_exploding_crashed_infantry_unit_fires_only_at_death() {
     for twice in [true, false] {
-        let c = shot_down(twice, true, "JJEND");
+        let c = shot_down(twice, true, "ROCKETEEREND");
         assert_eq!((c.at_death, c.total), (1, 1), "{twice}: {c:?}");
     }
 }
@@ -188,7 +188,7 @@ fn issue_252_an_exploding_crashed_infantry_unit_fires_only_at_death() {
 #[test]
 fn issue_252_a_turned_down_air_death_end_leaves_play_at_the_crash_end_with_the_switch_off() {
     for twice in [true, false] {
-        let c = shot_down(twice, false, "JJNOEND");
+        let c = shot_down(twice, false, "ROCKETEERNOEND");
         assert!(c.crashed.is_none(), "{twice}: {c:?}");
         assert!(c.left_while_crashing, "{twice}: {c:?}");
         assert_eq!(c.corpses, 0, "{twice}: {c:?}");

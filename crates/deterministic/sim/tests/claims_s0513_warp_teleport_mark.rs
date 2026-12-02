@@ -75,7 +75,7 @@ fn move_order(w: &mut World, id: ObjectId, c: CellXY) {
 #[test]
 fn issue_363_a_join_after_a_fixed_landing_point_leaves_no_mark_there() {
     let mut w = game(&rules());
-    spawn(&mut w, "CHRONOB", BETA, -9, -9);
+    spawn(&mut w, "CHRONOBEACON", BETA, -9, -9);
     ready_tick(&mut w, BETA, SOURCE, 300);
     let b = spawn(&mut w, "BLINK", ALPHA, 0, 0);
     let l = at(0, -6);
@@ -107,7 +107,7 @@ fn issue_363_a_join_after_a_fixed_landing_point_leaves_no_mark_there() {
 #[test]
 fn issue_363_a_move_order_to_a_pending_member_leaves_no_mark_there() {
     let mut w = game(&rules());
-    spawn(&mut w, "CHRONOB", ALPHA, -9, -9);
+    spawn(&mut w, "CHRONOBEACON", ALPHA, -9, -9);
     ready_tick(&mut w, ALPHA, SOURCE, 300);
     let b = spawn(&mut w, "BLINK", ALPHA, 0, 0);
     let l = at(0, -6);

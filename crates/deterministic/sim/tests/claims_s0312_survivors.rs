@@ -63,17 +63,17 @@ fn building(k: i32) -> BuildingType {
 /// The infantry types and their strengths.
 const INFANTRY: [(&str, i32); 6] = [
     ("TECH", 60),
-    ("ACREW", 80),
+    ("AIRCREW", 80),
     ("SCREW", 90),
-    ("TCREW", 70),
-    ("ENGI", 75),
+    ("THIRDCREW", 70),
+    ("ENGINEER", 75),
     ("SOLDIER", 100),
 ];
 
-/// The ruleset of these tests: crew types TECH (technician), ACREW, SCREW,
-/// TCREW (the crews of sides 0, 1 and 2) and ENGI (engineer, with the
+/// The ruleset of these tests: crew types TECH (technician), AIRCREW, SCREW,
+/// THIRDCREW (the crews of sides 0, 1 and 2) and ENGINEER (engineer, with the
 /// engineer flag); SOLDIER; crewed 3 × 3 buildings BOX, YARD (produces
-/// buildings), GUNBOX (primary weapon Gun), GAR (occupiable, its occupants
+/// buildings), GUNBOX (primary weapon Gun), GARAGE (occupiable, its occupants
 /// may fire), all of refund 250, and PLAIN (no crewed flag); crewed
 /// vehicles VAN (unarmed) and GUNVAN (Gun). Sides First, Second, Third and
 /// Fourth: Alphaland is of First, Betaland of Second. Divisors 100.
@@ -85,7 +85,7 @@ fn rules() -> Ruleset {
     for (n, _) in INFANTRY {
         push(&mut r, "infantry", n);
     }
-    for n in ["BOX", "YARD", "GUNBOX", "GAR", "PLAIN"] {
+    for n in ["BOX", "YARD", "GUNBOX", "GARAGE", "PLAIN"] {
         push(&mut r, "buildings", n);
     }
     for n in ["VAN", "GUNVAN"] {
@@ -104,7 +104,7 @@ fn rules() -> Ruleset {
     for (n, st) in INFANTRY {
         s.infantry.insert(n.into(), soldier(st));
     }
-    s.infantry.get_mut("ENGI").unwrap().engineer = Some(true);
+    s.infantry.get_mut("ENGINEER").unwrap().engineer = Some(true);
     s.buildings.insert("BOX".into(), building(250));
     s.buildings.insert(
         "YARD".into(),
@@ -121,7 +121,7 @@ fn rules() -> Ruleset {
         },
     );
     s.buildings.insert(
-        "GAR".into(),
+        "GARAGE".into(),
         BuildingType {
             can_be_occupied: Some(true),
             can_occupy_fire: Some(true),
@@ -156,10 +156,10 @@ fn rules() -> Ruleset {
     s.vehicles.insert("VAN".into(), van);
     let g = &mut s.general;
     g.technician = Some("TECH".into());
-    g.allied_crew = Some("ACREW".into());
+    g.allied_crew = Some("AIRCREW".into());
     g.soviet_crew = Some("SCREW".into());
-    g.third_crew = Some("TCREW".into());
-    g.engineer = Some("ENGI".into());
+    g.third_crew = Some("THIRDCREW".into());
+    g.engineer = Some("ENGINEER".into());
     g.allied_survivor_divisor = Some(100);
     g.soviet_survivor_divisor = Some(100);
     g.third_survivor_divisor = Some(100);
@@ -483,7 +483,7 @@ fn claim_18_round_draws_and_cell_order() {
             let id = spawn(&mut w, Kind::Building, "BOX", 0, 0, 0);
             let mut ty = |rr: &mut Rng| {
                 rr.percent();
-                Some("ACREW")
+                Some("AIRCREW")
             };
             let got = kill_and_check(&mut w, id, &mut no_skip, 0, c, 2, &mut ty, &[], &[]);
             assert!(got.len() as i32 <= c);
@@ -516,7 +516,7 @@ fn claim_18_chance_bound() {
                 if !captured {
                     rr.percent();
                 }
-                Some("ACREW")
+                Some("AIRCREW")
             };
             kill_and_check(&mut w, id, &mut no_skip, 0, c, g, &mut ty, &[], &[]);
         }
@@ -526,7 +526,7 @@ fn claim_18_chance_bound() {
 /// F4 for side 0 and an armed object: a percent draw, below 15 the
 /// technician, otherwise the side crew.
 fn f4_armed_side0(rr: &mut Rng) -> &'static str {
-    if rr.percent() < 15 { "TECH" } else { "ACREW" }
+    if rr.percent() < 15 { "TECH" } else { "AIRCREW" }
 }
 
 // spec: S-0312 claim 18 (a building that produces buildings and has never changed owner: one percent draw p, an engineer when p < 25, otherwise F4's type with F4's own draw when it takes one) and F4 (armed: the primary weapon of claim 6's second choice)
@@ -542,14 +542,14 @@ fn claim_18_engineer_row() {
         let id = spawn(&mut w, Kind::Building, "YARD", 0, 0, 0);
         let mut ty = |rr: &mut Rng| {
             if rr.percent() < 25 {
-                Some("ENGI")
+                Some("ENGINEER")
             } else {
                 Some(f4_armed_side0(rr))
             }
         };
         for s in kill_and_check(&mut w, id, &mut no_skip, 0, 5, 2, &mut ty, &[], &[]) {
             match name_of(&w, s).as_str() {
-                "ENGI" => seen.0 += 1,
+                "ENGINEER" => seen.0 += 1,
                 "TECH" => seen.1 += 1,
                 _ => seen.2 += 1,
             }
@@ -563,10 +563,10 @@ fn claim_18_engineer_row() {
 fn claim_18_changed_owner_and_garrison_armed() {
     for seed in 1..=8 {
         let mut r = rules();
-        r.sim.buildings.get_mut("GAR").unwrap().econ.soylent = Some(900);
-        r.sim.buildings.get_mut("GAR").unwrap().factory = Some("building".into());
+        r.sim.buildings.get_mut("GARAGE").unwrap().econ.soylent = Some(900);
+        r.sim.buildings.get_mut("GARAGE").unwrap().factory = Some("building".into());
         let mut w = game(&r, seed);
-        let id = spawn(&mut w, Kind::Building, "GAR", 0, 0, 0);
+        let id = spawn(&mut w, Kind::Building, "GARAGE", 0, 0, 0);
         w.obj_mut(id).unwrap().combat.captured = true;
         assert!(survivors::armed(&w, id));
         // q doubled: 900 / 200 = 4.
@@ -586,7 +586,7 @@ fn claim_18_owner_defeated() {
     let after = w.objects.keys().copied().max().unwrap();
     let mut rr = w.rng.clone();
     smudge_a(&w, &mut rr);
-    let mut ty = |_: &mut Rng| Some("ACREW");
+    let mut ty = |_: &mut Rng| Some("AIRCREW");
     let none = &mut std::iter::empty();
     let want = replay_round(&w, &mut rr, tl, 0, 2, 2, true, &mut ty, none, &[], &[]);
     assert!(want.is_empty());
@@ -621,7 +621,7 @@ fn claim_18_full_cell_and_unclear_cell() {
         w.cells.grid.get_mut(wet).unwrap().land = land::WATER;
         let mut ty = |rr: &mut Rng| {
             rr.percent();
-            Some("ACREW")
+            Some("AIRCREW")
         };
         let got = kill_and_check(&mut w, id, &mut no_skip, 0, 2, 2, &mut ty, &full, &[wet]);
         assert!(
@@ -665,7 +665,7 @@ fn claim_18_no_entry_test_against_another_houses_infantry() {
         glasnost_sim::objects::remove(&mut w, probe);
         let mut ty = |rr: &mut Rng| {
             rr.percent();
-            Some("ACREW")
+            Some("AIRCREW")
         };
         let got = kill_and_check(&mut w, id, &mut no_skip, 0, 2, 2, &mut ty, &[], &[]);
         for &s in &got {
@@ -718,7 +718,7 @@ fn claim_18_attack_order_against_the_planter() {
             assert_eq!(w.allied(Some(HouseId(0)), Some(HouseId(1))), allied);
             let mut ty = |rr: &mut Rng| {
                 rr.percent();
-                Some("ACREW")
+                Some("AIRCREW")
             };
             for s in kill_and_check(&mut w, id, &mut no_skip, 0, 2, 1, &mut ty, &[], &[]) {
                 found = true;
@@ -756,7 +756,7 @@ fn claim_25_survivor_orders_by_owner() {
             }
             let id = spawn(&mut w, Kind::Building, "BOX", house, 0, 0);
             // The special house's country is of side 1, the others of side 0.
-            let crew = if house == 3 { "SCREW" } else { "ACREW" };
+            let crew = if house == 3 { "SCREW" } else { "AIRCREW" };
             let mut ty = |rr: &mut Rng| {
                 rr.percent();
                 Some(crew)
@@ -801,7 +801,7 @@ fn claim_24_survivors_start_after_absorbed_passengers() {
         };
         let mut ty = |rr: &mut Rng| {
             rr.percent();
-            Some("ACREW")
+            Some("AIRCREW")
         };
         kill_and_check(&mut w, id, &mut passengers, 2, 2, 2, &mut ty, &[], &[]);
         assert!(w.obj(list[0]).is_none_or(|o| o.health <= 0 || !o.on_map));
@@ -836,7 +836,7 @@ fn claim_21_second_round() {
             let mut rr = pre.rng.clone();
             let mut ty = |rr: &mut Rng| {
                 rr.percent();
-                Some("ACREW")
+                Some("AIRCREW")
             };
             let c = if ignore { 0 } else { 2 };
             let want = if c == 0 {
@@ -903,12 +903,16 @@ fn crew_of(name: &str, side: Option<&str>, ty: &mut dyn FnMut(&mut Rng) -> &'sta
 fn claim_13_f4_crew_types() {
     crew_of("VAN", None, &mut |_| "TECH");
     crew_of("GUNVAN", None, &mut |_| "TECH");
-    crew_of("VAN", Some("First"), &mut |_| "ACREW");
+    crew_of("VAN", Some("First"), &mut |_| "AIRCREW");
     crew_of("VAN", Some("Second"), &mut |_| "SCREW");
-    crew_of("VAN", Some("Third"), &mut |_| "TCREW");
+    crew_of("VAN", Some("Third"), &mut |_| "THIRDCREW");
     crew_of("GUNVAN", Some("First"), &mut f4_armed_side0);
     crew_of("GUNVAN", Some("Third"), &mut |rr| {
-        if rr.percent() < 15 { "TECH" } else { "TCREW" }
+        if rr.percent() < 15 {
+            "TECH"
+        } else {
+            "THIRDCREW"
+        }
     });
     crew_of("VAN", Some("Fourth"), &mut |_| "TECH");
     crew_of("GUNVAN", Some("Fourth"), &mut |rr| {
@@ -938,10 +942,10 @@ fn replay_sale(
         let mut t = None;
         for _ in 0..100 {
             let x = ty(rr);
-            if x == Some("ENGI") && engineer {
+            if x == Some("ENGINEER") && engineer {
                 continue;
             }
-            engineer |= x == Some("ENGI");
+            engineer |= x == Some("ENGINEER");
             t = Some(x);
             break;
         }
@@ -985,7 +989,7 @@ fn s0408_claim_7_sale_survivors() {
                 let mut rr = pre.rng.clone();
                 let mut ty = |rr: &mut Rng| {
                     rr.percent();
-                    Some("ACREW")
+                    Some("AIRCREW")
                 };
                 let want = replay_sale(&pre, &mut rr, c, &mut ty, &mut extra);
                 assert_eq!(w.rng, rr);
@@ -993,7 +997,7 @@ fn s0408_claim_7_sale_survivors() {
                 assert_eq!(got.len(), want.len());
                 for s in got {
                     let o = w.obj(s).unwrap();
-                    assert_eq!(o.health, strength("ACREW"));
+                    assert_eq!(o.health, strength("AIRCREW"));
                     assert_eq!(o.body.value(w.tick), 0);
                     assert_eq!(o.beh.current, Some(Behaviour::Move));
                     let f = damage::foundation_order(w.obj(id).unwrap().pos.cell(), (3, 3));
@@ -1021,9 +1025,9 @@ fn s0408_claim_7_one_engineer() {
         let mut rr = pre.rng.clone();
         let mut ty = |rr: &mut Rng| {
             if rr.percent() < 25 {
-                Some("ENGI")
+                Some("ENGINEER")
             } else {
-                Some("ACREW")
+                Some("AIRCREW")
             }
         };
         let want = replay_sale(&pre, &mut rr, 5, &mut ty, &mut extra);
@@ -1033,7 +1037,7 @@ fn s0408_claim_7_one_engineer() {
             .map(|&s| name_of(&w, s))
             .collect();
         assert_eq!(names, want);
-        let e = names.iter().filter(|n| *n == "ENGI").count();
+        let e = names.iter().filter(|n| *n == "ENGINEER").count();
         assert!(e <= 1);
         engineers += e;
     }
@@ -1045,7 +1049,7 @@ fn s0408_claim_7_one_engineer() {
 fn s0408_engineer_choice_limit() {
     let mut r = rules();
     r.sim.buildings.get_mut("BOX").unwrap().econ.soylent = Some(200);
-    r.sim.general.allied_crew = Some("ENGI".into());
+    r.sim.general.allied_crew = Some("ENGINEER".into());
     let mut w = game(&r, 3);
     let id = spawn(&mut w, Kind::Building, "BOX", 0, 0, 0);
     let after = w.objects.keys().copied().max().unwrap();
@@ -1056,10 +1060,10 @@ fn s0408_engineer_choice_limit() {
     let mut rr = pre.rng.clone();
     let mut ty = |rr: &mut Rng| {
         rr.percent();
-        Some("ENGI")
+        Some("ENGINEER")
     };
     let want = replay_sale(&pre, &mut rr, 2, &mut ty, &mut extra);
-    assert_eq!(want, vec!["ENGI"]);
+    assert_eq!(want, vec!["ENGINEER"]);
     assert_eq!(w.rng, rr);
     assert_eq!(new_infantry(&w, after).len(), 1);
 }
@@ -1085,7 +1089,7 @@ fn s0408_claim_7_through_the_sale_order() {
         .iter()
         .map(|&s| name_of(&w, s))
         .collect();
-    assert_eq!(names, vec!["ACREW"; 3]);
+    assert_eq!(names, vec!["AIRCREW"; 3]);
 }
 
 // spec: S-0312 claim 18 and S-0408 claim 7 (a destroyed and a sold building of the same type, owner and refund take the same C; the sale makes exactly C attempts, the destruction releases at most C)
@@ -1101,7 +1105,7 @@ fn sale_and_destruction_share_the_count() {
             let id = spawn(&mut w, Kind::Building, "BOX", 0, 0, 0);
             let mut ty = |rr: &mut Rng| {
                 rr.percent();
-                Some("ACREW")
+                Some("AIRCREW")
             };
             let got = kill_and_check(&mut w, id, &mut no_skip, 0, c, 2, &mut ty, &[], &[]);
             most = most.max(got.len() as i32);
@@ -1205,7 +1209,7 @@ fn claim_19g_clear_for_movement() {
         let after = w.objects.keys().copied().max().unwrap();
         let mut rr = w.rng.clone();
         smudge_a(&w, &mut rr);
-        let mut ty = |_: &mut Rng| Some("ACREW");
+        let mut ty = |_: &mut Rng| Some("AIRCREW");
         let unclear = [cells[1], cells[2], cells[3]];
         let none = &mut std::iter::empty();
         let want = replay_round(&w, &mut rr, tl, 0, 2, 2, true, &mut ty, none, &[], &unclear);
@@ -1254,7 +1258,7 @@ fn claim_19g_a_high_bridge_cell_reads_the_deck_record() {
         w.cells.occ_mut(cells[5], ground).unwrap().others = 1;
         let mut rr = w.rng.clone();
         smudge_a(&w, &mut rr);
-        let mut ty = |_: &mut Rng| Some("ACREW");
+        let mut ty = |_: &mut Rng| Some("AIRCREW");
         let unclear = [cells[1], cells[5]];
         let none = &mut std::iter::empty();
         let want = replay_round(&w, &mut rr, tl, 0, 2, 2, true, &mut ty, none, &[], &unclear);

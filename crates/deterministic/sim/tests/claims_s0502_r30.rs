@@ -3,7 +3,7 @@
 //! dropping: two empty destination assignments with a direct stop between
 //! them, the target cleared and contact broken off) and the path of the
 //! fall (scenario J12's balloon-hover subcases, J31 part (a)), with S-0312
-//! r93 claim 16. Synthetic rules (`jump_common`, plus BALCRASH, the
+//! r93 claim 16. Synthetic rules (`jump_common`, plus BALLOONCRASH, the
 //! balloon-hover vehicle with the crash flag); every name and number is
 //! invented.
 
@@ -37,26 +37,26 @@ fn kill(w: &mut World, id: ObjectId) {
     );
 }
 
-/// A game with BALCRASH: BALLOON (balloon-hover, mobile fire) with the
+/// A game with BALLOONCRASH: BALLOON (balloon-hover, mobile fire) with the
 /// crash flag.
 fn balloon_game() -> World {
     let mut r = ruleset();
     let mut t = r.sim.vehicles["BALLOON"].clone();
     t.crashable = Some(true);
-    r.sim.vehicles.insert("BALCRASH".into(), t);
+    r.sim.vehicles.insert("BALLOONCRASH".into(), t);
     r.registries
         .get_mut("vehicles")
         .unwrap()
-        .push("BALCRASH".into());
+        .push("BALLOONCRASH".into());
     let mut w = testkit::game_with(&r, SIZE, 7);
     testkit::run(&mut w, 4);
     w
 }
 
-/// A BALCRASH at (0, −4) given `dest` and run until it cruises at its full
+/// A BALLOONCRASH at (0, −4) given `dest` and run until it cruises at its full
 /// speed 14, 400 leptons or more above the ground.
 fn cruising(w: &mut World, dest: Target) -> ObjectId {
-    let u = put(w, "BALCRASH", Kind::Vehicle, 0, 0, -4);
+    let u = put(w, "BALLOONCRASH", Kind::Vehicle, 0, 0, -4);
     let t = w.tick;
     w.obj_mut(u).unwrap().beh.force(Behaviour::Move, t, true);
     glasnost_sim::econ::assign_destination(w, u, Some(dest));
@@ -106,13 +106,13 @@ fn j12_c_a_retained_destination_ends_empty_and_the_point_is_rerouted() {
     );
 }
 
-/// A JJCRASH (a crashable jumpjet infantry type) at (0, −4) cruising at
+/// A ROCKETEERCRASH (a crashable jumpjet infantry type) at (0, −4) cruising at
 /// 500 towards (10, 0); `shared`: another infantry unit with no order
 /// stands in its cell. Returns the unit.
 fn infantry_cruising(w: &mut World, shared: bool) -> ObjectId {
-    let i = put(w, "JJCRASH", Kind::Infantry, 0, 0, -4);
+    let i = put(w, "ROCKETEERCRASH", Kind::Infantry, 0, 0, -4);
     if shared {
-        put(w, "JJ", Kind::Infantry, 0, 0, -4);
+        put(w, "ROCKETEER", Kind::Infantry, 0, 0, -4);
     }
     go(w, i, at(10, 0));
     jump::start_in_flight(w, i, Phase::Cruising, 500);
@@ -150,7 +150,7 @@ fn j31_a_infantry_takes_three_reroute_draws_at_the_crash_start() {
 fn claim18_r30_the_crash_start_breaks_off_contact() {
     let mut w = game();
     let i = infantry_cruising(&mut w, false);
-    let other = put(&mut w, "JJ", Kind::Infantry, 0, 3, -4);
+    let other = put(&mut w, "ROCKETEER", Kind::Infantry, 0, 3, -4);
     w.obj_mut(i).unwrap().contact = Some(other);
     w.obj_mut(other).unwrap().contact = Some(i);
     kill(&mut w, i);
@@ -218,7 +218,7 @@ fn j12_r30_the_path_of_the_fall_as_built() {
     );
     // (b): hovering with no order.
     let mut w = balloon_game();
-    let u = put(&mut w, "BALCRASH", Kind::Vehicle, 0, 0, -4);
+    let u = put(&mut w, "BALLOONCRASH", Kind::Vehicle, 0, 0, -4);
     jump::start_in_flight(&mut w, u, Phase::Hovering, 500);
     let log = fall(&mut w, u);
     assert!(log.iter().all(|t| t.order.is_none()), "(b) no destination");
@@ -242,7 +242,7 @@ fn j12_r30_the_path_of_the_fall_as_built() {
 #[test]
 fn claim18_r30_without_a_commitment_the_stop_changes_no_point() {
     let mut w = balloon_game();
-    let u = put(&mut w, "BALCRASH", Kind::Vehicle, 0, 0, -4);
+    let u = put(&mut w, "BALLOONCRASH", Kind::Vehicle, 0, 0, -4);
     jump::start_in_flight(&mut w, u, Phase::Hovering, 500);
     assert!(!jump::moving(&w, u), "no commitment");
     let point = j(&w, u).dest;

@@ -77,17 +77,17 @@ fn vehicle(r: &mut Ruleset, name: &str, f: impl FnOnce(&mut UnitType)) {
 }
 
 /// The combat ruleset with:
-/// - GRND: a 2 × 2 recycling building with a drain of 10 and a build-up
-///   (switchable and sellable); GRNDS: GRND with a long build-up (a slow
-///   sale); GRND2: GRND with two docks; GABS: GRND
+/// - GROUNDER: a 2 × 2 recycling building with a drain of 10 and a build-up
+///   (switchable and sellable); GROUNDERS: GROUNDER with a long build-up (a slow
+///   sale); GROUNDER2: GROUNDER with two docks; GABS: GROUNDER
 ///   that also absorbs infantry (capacity 1, size limit 1); WALL: a plain
 ///   1 × 1 building;
 /// - costs: WALKER 300, BUGGY 700, CART 900; infantry SOY with a refund
-///   override of 77; ENG an engineer (cost 500);
+///   override of 77; ENGINEER an engineer (cost 500);
 /// - CART carries two (size limit 1), BIGT (cost 1100) carries one vehicle;
 /// - FLY: a vehicle in the fly zone; BALLOON: a balloon-hovering vehicle;
-///   BOAT: a naval vehicle; AMPH: a naval amphibious vehicle;
-/// - CTRL: a controller vehicle (Ray, warhead MIND, cost 1000); PSY an
+///   BOAT: a naval vehicle; AMPHIBIAN: a naval amphibious vehicle;
+/// - CONTROLLER: a controller vehicle (Ray, warhead MIND, cost 1000); PSYCHO an
 ///   infantry controller;
 /// - DRONE: a drone parasite (Latch, Hop, Grip; cost 200);
 /// - refund percentage 0.5; Betaland's unit and infantry cost factors 0.6
@@ -95,9 +95,9 @@ fn vehicle(r: &mut Ruleset, name: &str, f: impl FnOnce(&mut UnitType)) {
 /// - the rules-wide enter-grinder sound Grind.
 fn rules() -> Ruleset {
     let mut r = testkit::combat_ruleset();
-    building(&mut r, "GRND", |_| {});
-    building(&mut r, "GRNDS", |t| t.econ.buildup_frames = Some(60));
-    building(&mut r, "GRND2", |t| t.econ.number_of_docks = Some(2));
+    building(&mut r, "GROUNDER", |_| {});
+    building(&mut r, "GROUNDERS", |t| t.econ.buildup_frames = Some(60));
+    building(&mut r, "GROUNDER2", |t| t.econ.number_of_docks = Some(2));
     building(&mut r, "GABS", |t| {
         t.infantry_absorb = Some(true);
         t.passengers = Some(1);
@@ -111,7 +111,7 @@ fn rules() -> Ruleset {
     r.sim.infantry.get_mut("WALKER").unwrap().cost = Some(300);
     r.sim.vehicles.get_mut("BUGGY").unwrap().cost = Some(700);
     infantry(&mut r, "SOY", |t| t.econ.soylent = Some(77));
-    infantry(&mut r, "ENG", |t| {
+    infantry(&mut r, "ENGINEER", |t| {
         t.engineer = Some(true);
         t.cost = Some(500);
     });
@@ -128,7 +128,7 @@ fn rules() -> Ruleset {
     vehicle(&mut r, "FLY", |t| t.movement_zone = Some(MovementZone::Fly));
     vehicle(&mut r, "BALLOON", |t| t.balloon_hover = Some(true));
     vehicle(&mut r, "BOAT", |t| t.combat.naval = Some(true));
-    vehicle(&mut r, "AMPH", |t| {
+    vehicle(&mut r, "AMPHIBIAN", |t| {
         t.combat.naval = Some(true);
         t.movement_zone = Some(MovementZone::Amphibious);
     });
@@ -152,11 +152,11 @@ fn rules() -> Ruleset {
             ..Default::default()
         },
     );
-    vehicle(&mut r, "CTRL", |t| {
+    vehicle(&mut r, "CONTROLLER", |t| {
         t.primary = Some("Ray".into());
         t.cost = Some(1000);
     });
-    infantry(&mut r, "PSY", |t| t.primary = Some("Ray".into()));
+    infantry(&mut r, "PSYCHO", |t| t.primary = Some("Ray".into()));
     r.sim
         .projectiles
         .insert("Hop".into(), ProjectileType::default());
@@ -329,10 +329,10 @@ fn claim_1_who_may_be_sent_in() {
     let mut w = game();
     ally(&mut w, ALPHA, BETA);
     ally(&mut w, BETA, ALPHA);
-    let own = grnd(&mut w, "GRND", 0, 0, 0);
-    let theirs = grnd(&mut w, "GRND", 1, 6, 0);
+    let own = grnd(&mut w, "GROUNDER", 0, 0, 0);
+    let theirs = grnd(&mut w, "GROUNDER", 1, 6, 0);
     let walker = put(&mut w, Kind::Infantry, "WALKER", 0, 3, 4);
-    let eng = put(&mut w, Kind::Infantry, "ENG", 0, 4, 4);
+    let eng = put(&mut w, Kind::Infantry, "ENGINEER", 0, 4, 4);
     let car = put(&mut w, Kind::Vehicle, "BUGGY", 0, -4, 4);
     let fly = put(&mut w, Kind::Vehicle, "FLY", 0, -5, 4);
     testkit::run(&mut w, 2);
@@ -359,7 +359,7 @@ fn claim_1_who_may_be_sent_in() {
     );
     assert_eq!(cursor_as(&w, ALPHA, &[fly], own), Action::NoEnter, "n1 fly");
     // An enemy's building offers no recycling.
-    let foe = grnd(&mut w, "GRND", 1, -8, -8);
+    let foe = grnd(&mut w, "GROUNDER", 1, -8, -8);
     w.houses[0].allies.retain(|&h| h != BETA);
     w.houses[1].allies.retain(|&h| h != ALPHA);
     assert_ne!(cursor_as(&w, ALPHA, &[car], foe), Action::Recycle);
@@ -385,16 +385,16 @@ fn claim_1_who_may_be_sent_in() {
 #[test]
 fn claim_2_docking_answer_rows() {
     let mut w = game();
-    let b = grnd(&mut w, "GRND", 0, 0, 0);
+    let b = grnd(&mut w, "GROUNDER", 0, 0, 0);
     let car = put(&mut w, Kind::Vehicle, "BUGGY", 0, 5, 0);
     let foe = put(&mut w, Kind::Vehicle, "BUGGY", 1, 5, 3);
     let bal = put(&mut w, Kind::Vehicle, "BALLOON", 0, -5, 0);
     let boat = put(&mut w, Kind::Vehicle, "BOAT", 0, -5, 3);
-    let amph = put(&mut w, Kind::Vehicle, "AMPH", 0, -5, 6);
+    let amph = put(&mut w, Kind::Vehicle, "AMPHIBIAN", 0, -5, 6);
     let cart = put(&mut w, Kind::Vehicle, "CART", 0, 5, 6);
     let p = put(&mut w, Kind::Infantry, "WALKER", 0, 6, 6);
     transport::board(&mut w, p, cart);
-    let ctrl = put(&mut w, Kind::Vehicle, "CTRL", 0, -3, -5);
+    let ctrl = put(&mut w, Kind::Vehicle, "CONTROLLER", 0, -3, -5);
     let held = put(&mut w, Kind::Infantry, "WALKER", 1, -3, -4);
     assert!(mind::take(&mut w, ctrl, held));
     assert!(
@@ -459,7 +459,7 @@ fn claim_2_docking_answer_rows() {
         "its own place is free"
     );
     w.obj_mut(foe).unwrap().contact = None;
-    let b2 = grnd(&mut w, "GRND2", 0, 8, -8);
+    let b2 = grnd(&mut w, "GROUNDER2", 0, 8, -8);
     w.obj_mut(foe).unwrap().contact = Some(b2);
     assert_eq!(
         grinder::answer(&w, b2, car),
@@ -471,7 +471,7 @@ fn claim_2_docking_answer_rows() {
     power_off(&mut w, ALPHA, b);
     assert_eq!(grinder::answer(&w, b, car), Answer::Refuses, "switched off");
     // Being sold refuses.
-    let s = grnd(&mut w, "GRND", 0, -8, 8);
+    let s = grnd(&mut w, "GROUNDER", 0, -8, 8);
     assert_eq!(grinder::answer(&w, s, car), Answer::Accepts);
     sell::sell(&mut w, ALPHA, s);
     tick::step(&mut w);
@@ -515,7 +515,7 @@ fn claim_2_both_features() {
         "capacity full, recycling applies"
     );
     // An infantry controller holding a victim is refused (S-0605 claim 1).
-    let psy = put(&mut w, Kind::Infantry, "PSY", 0, -4, 3);
+    let psy = put(&mut w, Kind::Infantry, "PSYCHO", 0, -4, 3);
     let held = put(&mut w, Kind::Infantry, "WALKER", 1, -4, 4);
     assert!(mind::take(&mut w, psy, held));
     assert_eq!(
@@ -533,7 +533,7 @@ fn claim_2_both_features() {
 #[test]
 fn click_walk_in_end_to_end() {
     let mut w = game();
-    let b = grnd(&mut w, "GRND", 0, 0, 0);
+    let b = grnd(&mut w, "GROUNDER", 0, 0, 0);
     let u = put(&mut w, Kind::Infantry, "WALKER", 0, 6, 1);
     testkit::run(&mut w, 2);
     click_as(&mut w, ALPHA, &[u], b);
@@ -561,7 +561,7 @@ fn click_walk_in_end_to_end() {
 #[test]
 fn claim_4_5_vehicle_consumed_on_the_foundation() {
     let mut w = game();
-    let b = grnd(&mut w, "GRND", 0, 0, 0);
+    let b = grnd(&mut w, "GROUNDER", 0, 0, 0);
     let car = put(&mut w, Kind::Vehicle, "BUGGY", 0, 7, 1);
     let c0 = credits(&w, ALPHA);
     send(&mut w, car, b);
@@ -589,7 +589,7 @@ fn claim_4_5_vehicle_consumed_on_the_foundation() {
 #[test]
 fn claim_3_no_contact() {
     let mut w = game();
-    let b = grnd(&mut w, "GRND", 0, 0, 0);
+    let b = grnd(&mut w, "GROUNDER", 0, 0, 0);
     let a = put(&mut w, Kind::Vehicle, "BUGGY", 0, 6, 0);
     let c = put(&mut w, Kind::Vehicle, "BUGGY", 0, -6, 0);
     let house = ALPHA;
@@ -656,7 +656,7 @@ fn claim_3_fall_back_without_destination() {
 #[test]
 fn claim_8_payment_ignores_health_and_uses_the_override() {
     let mut w = game();
-    let b = grnd(&mut w, "GRND", 0, 0, 0);
+    let b = grnd(&mut w, "GROUNDER", 0, 0, 0);
     let hurt = put(&mut w, Kind::Infantry, "WALKER", 0, 5, 0);
     w.obj_mut(hurt).unwrap().health = 7;
     let c0 = credits(&w, ALPHA);
@@ -689,7 +689,7 @@ fn claim_6_8_10_11_allys_loaded_vehicle() {
     let mut w = tagged();
     ally(&mut w, ALPHA, BETA);
     ally(&mut w, BETA, ALPHA);
-    let b = grnd(&mut w, "GRND", 0, 0, 0);
+    let b = grnd(&mut w, "GROUNDER", 0, 0, 0);
     glasnost_sim::triggers::object_tag(&mut w, b, Some(b"ENT"));
     let cart = put(&mut w, Kind::Vehicle, "CART", 1, 7, 0);
     glasnost_sim::triggers::object_tag(&mut w, cart, Some(b"DIE"));
@@ -764,7 +764,7 @@ fn claim_6_8_10_11_allys_loaded_vehicle() {
 #[test]
 fn claim_10_passengers_of_passengers() {
     let mut w = game();
-    let b = grnd(&mut w, "GRND", 0, 0, 0);
+    let b = grnd(&mut w, "GROUNDER", 0, 0, 0);
     let big = put(&mut w, Kind::Vehicle, "BIGT", 0, 7, 0);
     let cart = put(&mut w, Kind::Vehicle, "CART", 0, 7, 4);
     let p = put(&mut w, Kind::Infantry, "WALKER", 1, 8, 4);
@@ -789,7 +789,7 @@ fn claim_10_passengers_of_passengers() {
 #[test]
 fn claim_8_10_parasite() {
     let mut w = game();
-    let b = grnd(&mut w, "GRND", 0, 0, 0);
+    let b = grnd(&mut w, "GROUNDER", 0, 0, 0);
     let host = put(&mut w, Kind::Vehicle, "BUGGY", 0, 6, 0);
     let drone = put(&mut w, Kind::Vehicle, "DRONE", 1, 9, 0);
     assert!(fire::shot(&mut w, drone, 0, Target::Object(host)));
@@ -831,8 +831,8 @@ fn claim_8_10_parasite() {
 #[test]
 fn claim_9_controlled_entrant() {
     let mut w = game();
-    let b = grnd(&mut w, "GRND", 1, 0, 0);
-    let ctrl = put(&mut w, Kind::Vehicle, "CTRL", 1, -8, 0);
+    let b = grnd(&mut w, "GROUNDER", 1, 0, 0);
+    let ctrl = put(&mut w, Kind::Vehicle, "CONTROLLER", 1, -8, 0);
     let v = put(&mut w, Kind::Vehicle, "BUGGY", 0, -7, 0);
     assert!(mind::take(&mut w, ctrl, v));
     assert_eq!(w.obj(v).unwrap().owner, Some(BETA));
@@ -865,8 +865,8 @@ fn claim_9_controlled_entrant() {
 #[test]
 fn claim_9_controller_entrant_releases() {
     let mut w = game();
-    let b = grnd(&mut w, "GRND", 0, 0, 0);
-    let ctrl = put(&mut w, Kind::Vehicle, "CTRL", 0, 6, 0);
+    let b = grnd(&mut w, "GROUNDER", 0, 0, 0);
+    let ctrl = put(&mut w, Kind::Vehicle, "CONTROLLER", 0, 6, 0);
     let v = put(&mut w, Kind::Infantry, "WALKER", 1, 7, 1);
     assert!(mind::take(&mut w, ctrl, v));
     assert_eq!(w.obj(v).unwrap().owner, Some(ALPHA));
@@ -875,7 +875,7 @@ fn claim_9_controller_entrant_releases() {
     until_gone(&mut w, ctrl, 600);
     assert_eq!(
         credits(&w, ALPHA) - c0,
-        refund(&w, ALPHA, Kind::Vehicle, "CTRL")
+        refund(&w, ALPHA, Kind::Vehicle, "CONTROLLER")
     );
     assert_eq!(credits(&w, ALPHA) - c0, 500);
     assert_eq!(
@@ -889,7 +889,7 @@ fn claim_9_controller_entrant_releases() {
 #[test]
 fn claim_7_consumption_effect() {
     let mut w = game();
-    let b = grnd(&mut w, "GRND", 0, 0, 0);
+    let b = grnd(&mut w, "GROUNDER", 0, 0, 0);
     let u = put(&mut w, Kind::Infantry, "WALKER", 0, 5, 0);
     send(&mut w, u, b);
     let (fx, _) = until_gone(&mut w, u, 600);
@@ -905,18 +905,18 @@ fn claim_7_consumption_effect() {
 
 /// [`rules`] plus LEGION: a self-teleporting infantry type (S-0214 Terms)
 /// with the teleporting locomotor (S-0208 claim 19), armed with an invented
-/// temporal weapon Warp (warhead TEMPW), and its controls WARPER (LEGION
-/// unarmed) and TEMPI (an armed walker: LEGION without the teleporter flag
-/// and locomotor); TELV, a BUGGY whose own locomotor is the teleporting one
+/// temporal weapon Warp (warhead TEMPORALHEAD), and its controls WARPER (LEGION
+/// unarmed) and TEMPORALMAN (an armed walker: LEGION without the teleporter flag
+/// and locomotor); TELEPORTVAN, a BUGGY whose own locomotor is the teleporting one
 /// (S-0207 claim 20); and the warp animation WARPX (S-0207 claim 20 e).
 fn legion_rules() -> Ruleset {
     let mut r = rules();
     r.sim.general.warp_out = Some("WARPX".into());
-    vehicle(&mut r, "TELV", |t| {
+    vehicle(&mut r, "TELEPORTVAN", |t| {
         t.locomotor = Some(glasnost_rules::sim::Locomotor::Teleport);
     });
     r.sim.warheads.insert(
-        "TEMPW".into(),
+        "TEMPORALHEAD".into(),
         WarheadType {
             verses: ones(),
             temporal: Some(true),
@@ -931,7 +931,7 @@ fn legion_rules() -> Ruleset {
             range: Some(dec("5")),
             speed: Some(100),
             projectile: Some("Bullet".into()),
-            warhead: Some("TEMPW".into()),
+            warhead: Some("TEMPORALHEAD".into()),
             ..Default::default()
         },
     );
@@ -944,7 +944,7 @@ fn legion_rules() -> Ruleset {
         t.teleporter = Some(true);
         t.locomotor = Some(glasnost_rules::sim::Locomotor::Teleport);
     });
-    infantry(&mut r, "TEMPI", |t| t.primary = Some("Warp".into()));
+    infantry(&mut r, "TEMPORALMAN", |t| t.primary = Some("Warp".into()));
     r
 }
 
@@ -952,15 +952,19 @@ fn legion_rules() -> Ruleset {
 #[test]
 fn claim_1_issue_455_a_self_teleporting_infantry_gets_recycle() {
     let mut w = game_on(&legion_rules());
-    let own = grnd(&mut w, "GRND", 0, 0, 0);
+    let own = grnd(&mut w, "GROUNDER", 0, 0, 0);
     let legion = put(&mut w, Kind::Infantry, "LEGION", 0, 3, 4);
     let warper = put(&mut w, Kind::Infantry, "WARPER", 0, 4, 4);
-    let tempi = put(&mut w, Kind::Infantry, "TEMPI", 0, 2, 4);
+    let tempi = put(&mut w, Kind::Infantry, "TEMPORALMAN", 0, 2, 4);
     testkit::run(&mut w, 2);
-    let got: Vec<(&str, Action)> = [("LEGION", legion), ("WARPER", warper), ("TEMPI", tempi)]
-        .into_iter()
-        .map(|(n, u)| (n, cursor_as(&w, ALPHA, &[u], own)))
-        .collect();
+    let got: Vec<(&str, Action)> = [
+        ("LEGION", legion),
+        ("WARPER", warper),
+        ("TEMPORALMAN", tempi),
+    ]
+    .into_iter()
+    .map(|(n, u)| (n, cursor_as(&w, ALPHA, &[u], own)))
+    .collect();
     for (n, a) in &got {
         assert_eq!(*a, Action::Recycle, "{n} at rest: {got:?}");
     }
@@ -1083,14 +1087,14 @@ fn landed_beside(w: &World, u: ObjectId, cells: &[CellXY], what: &str) {
     assert_eq!(o.dest, None, "{what}: the jump removes the destination");
 }
 
-// spec: S-0603 r15 claim 16 (b) and (c) (Q-3297 answered, #455): fixing the landing point is a start (Changes for S-0215 claim 12), so a ready self-teleporting infantry unit given the recycle order at rest makes eaten current before the point is chosen; S-0208 claim 19 then ignores occupants and S-0209 claim 4 row WP3 gives clear for the building that is its mission target, so it lands on the foundation, whichever side it starts from; landing is an arrival of its own kind whose effects include claim 5's consumption test while it still holds its destination (Changes for S-0207 claim 20 e), so it is consumed in the jump tick (it never ends a tick on the foundation), paid (claims 6 to 8) with the consumption effect (claim 7), and the second warp animation plays at the landing point although it has left the game. The landing cell is the cell of the building's centre, the foundation cell with both coordinates the larger (S-0208 r82 claim 27, Q-3317). The walking control TEMPI is consumed by walking in (claims 4 and 5)
+// spec: S-0603 r15 claim 16 (b) and (c) (Q-3297 answered, #455): fixing the landing point is a start (Changes for S-0215 claim 12), so a ready self-teleporting infantry unit given the recycle order at rest makes eaten current before the point is chosen; S-0208 claim 19 then ignores occupants and S-0209 claim 4 row WP3 gives clear for the building that is its mission target, so it lands on the foundation, whichever side it starts from; landing is an arrival of its own kind whose effects include claim 5's consumption test while it still holds its destination (Changes for S-0207 claim 20 e), so it is consumed in the jump tick (it never ends a tick on the foundation), paid (claims 6 to 8) with the consumption effect (claim 7), and the second warp animation plays at the landing point although it has left the game. The landing cell is the cell of the building's centre, the foundation cell with both coordinates the larger (S-0208 r82 claim 27, Q-3317). The walking control TEMPORALMAN is consumed by walking in (claims 4 and 5)
 #[test]
 fn claim_16_b_c_issue_455_a_self_teleporting_infantry_lands_on_the_foundation_and_is_consumed() {
     for (dx, dy) in [(3, 4), (-3, -2)] {
-        for name in ["TEMPI", "WARPER", "LEGION"] {
+        for name in ["TEMPORALMAN", "WARPER", "LEGION"] {
             let what = format!("{name} from ({dx}, {dy})");
             let mut w = game_on(&legion_rules());
-            let own = grnd(&mut w, "GRND", 0, 0, 0);
+            let own = grnd(&mut w, "GROUNDER", 0, 0, 0);
             let u = put(&mut w, Kind::Infantry, name, 0, dx, dy);
             testkit::run(&mut w, 2);
             let c0 = credits(&w, ALPHA);
@@ -1109,7 +1113,7 @@ fn claim_16_b_c_issue_455_a_self_teleporting_infantry_lands_on_the_foundation_an
                     if of.kind == Kind::Infantry && of.index == index),
                 "{what}"
             );
-            if name == "TEMPI" {
+            if name == "TEMPORALMAN" {
                 continue;
             }
             assert_eq!(
@@ -1135,7 +1139,7 @@ fn claim_16_b_c_issue_455_a_self_teleporting_infantry_lands_on_the_foundation_an
 fn claim_16_b_d_an_invulnerable_building_lands_the_unit_beside() {
     for name in ["WARPER", "LEGION"] {
         let mut w = game_on(&legion_rules());
-        let own = grnd(&mut w, "GRND", 0, 0, 0);
+        let own = grnd(&mut w, "GROUNDER", 0, 0, 0);
         let u = put(&mut w, Kind::Infantry, name, 0, 3, 4);
         testkit::run(&mut w, 2);
         glasnost_sim::superweapons::protect::start(
@@ -1164,7 +1168,7 @@ fn claim_16_f_the_fate_route_lands_a_self_teleporting_unit_beside() {
     for name in ["WALKER", "WARPER"] {
         let mut w = testkit::game_with_non_players(&legion_rules(), SIZE, 3);
         testkit::run(&mut w, 2);
-        grnd(&mut w, "GRND", 2, 0, 0);
+        grnd(&mut w, "GROUNDER", 2, 0, 0);
         let u = put(&mut w, Kind::Infantry, name, 2, 3, 4);
         testkit::run(&mut w, 2);
         let c0 = credits(&w, HouseId(2));
@@ -1203,8 +1207,8 @@ fn claim_16_f_the_fate_route_lands_a_self_teleporting_unit_beside() {
 fn claim_16_e_a_teleporting_vehicle_needs_a_second_order() {
     let mut w = game_on(&legion_rules());
     assert!(w.rules().quirks.teleport_vehicle_recycle_lands_beside);
-    let own = grnd(&mut w, "GRND", 0, 0, 0);
-    let v = put(&mut w, Kind::Vehicle, "TELV", 0, 3, 4);
+    let own = grnd(&mut w, "GROUNDER", 0, 0, 0);
+    let v = put(&mut w, Kind::Vehicle, "TELEPORTVAN", 0, 3, 4);
     testkit::run(&mut w, 2);
     let c0 = credits(&w, ALPHA);
     let (fx, cells) = recycle_run(&mut w, v, own, 40);
@@ -1228,7 +1232,7 @@ fn claim_16_e_a_teleporting_vehicle_needs_a_second_order() {
     assert!(warp_cells(&fx).last().is_some_and(|&c| on_foundation(c)));
     assert_eq!(
         credits(&w, ALPHA) - c0,
-        refund(&w, ALPHA, Kind::Vehicle, "TELV"),
+        refund(&w, ALPHA, Kind::Vehicle, "TELEPORTVAN"),
         "the drive-in payment"
     );
 }
@@ -1239,8 +1243,8 @@ fn claim_16_e_quirk_off_the_first_order_consumes() {
     let mut r = legion_rules();
     r.globals.quirks.teleport_vehicle_recycle_lands_beside = false;
     let mut w = game_on(&r);
-    let own = grnd(&mut w, "GRND", 0, 0, 0);
-    let v = put(&mut w, Kind::Vehicle, "TELV", 0, 3, 4);
+    let own = grnd(&mut w, "GROUNDER", 0, 0, 0);
+    let v = put(&mut w, Kind::Vehicle, "TELEPORTVAN", 0, 3, 4);
     testkit::run(&mut w, 2);
     let c0 = credits(&w, ALPHA);
     let (fx, cells) = recycle_run(&mut w, v, own, 40);
@@ -1249,10 +1253,10 @@ fn claim_16_e_quirk_off_the_first_order_consumes() {
     assert_eq!(consumed(&fx).len(), 1);
     assert_eq!(
         credits(&w, ALPHA) - c0,
-        refund(&w, ALPHA, Kind::Vehicle, "TELV")
+        refund(&w, ALPHA, Kind::Vehicle, "TELEPORTVAN")
     );
     // Control: a move order is unchanged.
-    let v = put(&mut w, Kind::Vehicle, "TELV", 0, 3, 4);
+    let v = put(&mut w, Kind::Vehicle, "TELEPORTVAN", 0, 3, 4);
     testkit::run(&mut w, 2);
     orders::issue(
         &mut w,
@@ -1312,7 +1316,7 @@ fn quirk_no_arrival_recheck_both_positions() {
     for on in [true, false] {
         // Switched off while a vehicle is bound.
         let mut w = game_on(&quirked(on));
-        let b = grnd(&mut w, "GRND", 0, 0, 0);
+        let b = grnd(&mut w, "GROUNDER", 0, 0, 0);
         let car = put(&mut w, Kind::Vehicle, "BUGGY", 0, 7, 0);
         send(&mut w, car, b);
         power_off(&mut w, ALPHA, b);
@@ -1335,7 +1339,7 @@ fn quirk_no_arrival_recheck_both_positions() {
 
         // Changed owner while an infantry unit is bound: the new owner is paid.
         let mut w = game_on(&quirked(on));
-        let b = grnd(&mut w, "GRND", 0, 0, 0);
+        let b = grnd(&mut w, "GROUNDER", 0, 0, 0);
         let u = put(&mut w, Kind::Infantry, "WALKER", 0, 6, 0);
         send(&mut w, u, b);
         ownership::change(&mut w, b, Some(BETA), Cause::Trigger);
@@ -1367,7 +1371,7 @@ fn quirk_no_arrival_recheck_both_positions() {
 #[test]
 fn claim_15_sale_while_bound() {
     let mut w = game();
-    let b = grnd(&mut w, "GRNDS", 0, 0, 0);
+    let b = grnd(&mut w, "GROUNDERS", 0, 0, 0);
     // One straight step west into the cell of the building's centre, the cell its search looks for (S-0208 claim 27).
     let u = put(&mut w, Kind::Infantry, "WALKER", 0, 2, 1);
     send(&mut w, u, b);
@@ -1402,7 +1406,7 @@ fn kill(w: &mut World, b: ObjectId) {
 #[test]
 fn claim_15_destroyed_building() {
     let mut w = game();
-    let b = grnd(&mut w, "GRND", 0, 0, 0);
+    let b = grnd(&mut w, "GROUNDER", 0, 0, 0);
     let u = put(&mut w, Kind::Infantry, "WALKER", 0, 9, 0);
     let car = put(&mut w, Kind::Vehicle, "BUGGY", 0, -9, 0);
     send(&mut w, u, b);
@@ -1433,7 +1437,7 @@ fn claim_15_destroyed_building() {
 #[test]
 fn claim_15_new_order() {
     let mut w = game();
-    let b = grnd(&mut w, "GRND", 0, 0, 0);
+    let b = grnd(&mut w, "GROUNDER", 0, 0, 0);
     let car = put(&mut w, Kind::Vehicle, "BUGGY", 0, 7, 0);
     send(&mut w, car, b);
     orders::issue(
@@ -1461,11 +1465,11 @@ fn claim_14_search() {
     let mut w = testkit::game_with_non_players(&rules(), SIZE, 3);
     testkit::run(&mut w, 2);
     let n = put(&mut w, Kind::Infantry, "WALKER", 2, 0, 0);
-    let east = grnd(&mut w, "GRND", 2, 6, 0);
-    let west = grnd(&mut w, "GRND", 2, -6, 0);
-    let near = grnd(&mut w, "GRND", 2, 0, 4);
+    let east = grnd(&mut w, "GROUNDER", 2, 6, 0);
+    let west = grnd(&mut w, "GROUNDER", 2, -6, 0);
+    let near = grnd(&mut w, "GROUNDER", 2, 0, 4);
     power_off(&mut w, HouseId(2), near);
-    let _theirs = grnd(&mut w, "GRND", 1, 0, -3);
+    let _theirs = grnd(&mut w, "GROUNDER", 1, 0, -3);
     assert!(grinder::grinder_fate(&mut w, n));
     let o = w.obj(n).unwrap();
     assert_eq!(
@@ -1493,7 +1497,7 @@ fn claim_14_search() {
     // No recycling building of its own: the assignment fails.
     let mut w = testkit::game_with_non_players(&rules(), SIZE, 3);
     let n = put(&mut w, Kind::Infantry, "WALKER", 2, 0, 0);
-    grnd(&mut w, "GRND", 1, 4, 0);
+    grnd(&mut w, "GROUNDER", 1, 4, 0);
     assert!(!grinder::grinder_fate(&mut w, n));
 }
 
@@ -1508,8 +1512,8 @@ fn grinder_fate_end_to_end() {
     g.ai_capture_low_money = Some(vec![0, 0, 0, 0]);
     let mut w = testkit::game_with_non_players(&r, SIZE, 1);
     testkit::run(&mut w, 2);
-    let near = grnd(&mut w, "GRND", 2, 6, 0);
-    let ctrl = put(&mut w, Kind::Vehicle, "CTRL", 1, -12, -12);
+    let near = grnd(&mut w, "GROUNDER", 2, 6, 0);
+    let ctrl = put(&mut w, Kind::Vehicle, "CONTROLLER", 1, -12, -12);
     let n = put(&mut w, Kind::Infantry, "WALKER", 2, 3, 0);
     testkit::run(&mut w, 3);
     assert!(mind::take(&mut w, ctrl, n));
@@ -1575,7 +1579,7 @@ fn past(walls: &[(i32, i32)], grinder: bool, infantry: bool, no_fallback: bool) 
     r.globals.quirks.corridor_retry_no_fallback = no_fallback;
     let mut w = testkit::game_with(&r, BIG, 7);
     testkit::run(&mut w, 2);
-    let b = testkit::spawn(&mut w, Kind::Building, "GRND", 0, at(0, 0), 0);
+    let b = testkit::spawn(&mut w, Kind::Building, "GROUNDER", 0, at(0, 0), 0);
     for &(x, y) in walls {
         testkit::spawn(&mut w, Kind::Building, "WALL", 0, at(x, y), 0);
     }

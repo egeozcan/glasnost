@@ -14,7 +14,7 @@ use glasnost_sim::world::{ObjectId, Target, World};
 const SIZE: i32 = 40;
 
 /// The combat ruleset with `Flak` (the `Rifle` with an anti-air-only,
-/// invisible projectile), CART firing `Rifle` then `Flak`, and GATT: a
+/// invisible projectile), CART firing `Rifle` then `Flak`, and GATLINGTANK: a
 /// gattling CART with the slots Rifle, Flak, Rifle, Flak.
 fn rules() -> Ruleset {
     let mut r = testkit::combat_ruleset();
@@ -47,8 +47,8 @@ fn rules() -> Ruleset {
     r.registries
         .get_mut("vehicles")
         .unwrap()
-        .push("GATT".into());
-    r.sim.vehicles.insert("GATT".into(), g);
+        .push("GATLINGTANK".into());
+    r.sim.vehicles.insert("GATLINGTANK".into(), g);
     r
 }
 
@@ -95,7 +95,7 @@ fn a_falling_infantry_unit_low_down_gets_the_primary() {
 // spec: S-0308 claim 7 (a gattling type at stage s uses slot 2s + 1 against an object in the air when the anti-air test passes) and Terms (Airborne)
 #[test]
 fn a_gattling_type_uses_slot_two_s_plus_one_against_a_falling_unit() {
-    let (mut w, g, t) = falling_walker("GATT", 300);
+    let (mut w, g, t) = falling_walker("GATLINGTANK", 300);
     w.obj_mut(g).unwrap().combat.gattling_stage = 1;
     assert_eq!(weapon::choose_slot(&w, g, Some(Target::Object(t))), 3);
 }

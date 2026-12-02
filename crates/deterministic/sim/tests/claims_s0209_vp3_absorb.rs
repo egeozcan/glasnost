@@ -33,8 +33,8 @@ fn rules() -> Ruleset {
         ..Default::default()
     };
     t.econ.power = Some(10);
-    register(&mut r, "buildings", "VBIO0");
-    r.sim.buildings.insert("VBIO0".into(), t);
+    register(&mut r, "buildings", "VANBIOREACTOR0");
+    r.sim.buildings.insert("VANBIOREACTOR0".into(), t);
     let mut car = r.sim.vehicles["BUGGY"].clone();
     car.primary = None;
     register(&mut r, "vehicles", "CAR");
@@ -58,7 +58,7 @@ fn issue_322_vp3_before_vp5_for_a_vehicle_in_contact_with_its_absorber() {
     // An idle allied vehicle on the cell that becomes foundation cell (1, 0),
     // placed before the building.
     let idle = testkit::spawn(&mut w, Kind::Vehicle, "CAR", 0, at(1, 0), 0);
-    let b = testkit::spawn(&mut w, Kind::Building, "VBIO0", 0, at(0, 0), 0);
+    let b = testkit::spawn(&mut w, Kind::Building, "VANBIOREACTOR0", 0, at(0, 0), 0);
     testkit::run(&mut w, 3);
     let f = at(1, 0);
     assert_eq!(w.obj(idle).unwrap().pos.cell(), f);

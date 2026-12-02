@@ -48,7 +48,7 @@ fn deploy_in_place(w: &mut World, v: ObjectId) {
 fn claim_9_a_deployed_deploy_fire_vehicle_uses_its_deploy_weapon_index() {
     let mut w = game_with_both(Some(1), None);
     let v = put(&mut w, "BOTH", Kind::Vehicle, 0, 0, 0);
-    let e = put(&mut w, "IMGT", Kind::Vehicle, 1, 3, 0);
+    let e = put(&mut w, "STANDINTANK", Kind::Vehicle, 1, 3, 0);
     let t = Some(Target::Object(e));
     assert_eq!(weapon::choose_slot(&w, v, t), 0, "mobile: table P");
     deploy_in_place(&mut w, v);
@@ -69,7 +69,7 @@ fn claim_9_a_deployed_deploy_fire_vehicle_uses_its_deploy_weapon_index() {
 fn claim_9_deploy_weapon_index_0_beats_table_p() {
     let mut w = game_with_both(Some(0), Some(2));
     let v = put(&mut w, "BOTH", Kind::Vehicle, 0, 0, 0);
-    let e = put(&mut w, "IMGT", Kind::Vehicle, 1, 3, 0);
+    let e = put(&mut w, "STANDINTANK", Kind::Vehicle, 1, 3, 0);
     let t = Some(Target::Object(e));
     assert_eq!(weapon::choose_slot(&w, v, t), 1, "mobile: table P row 18");
     deploy_in_place(&mut w, v);
@@ -85,7 +85,7 @@ fn claim_9_deploy_weapon_index_0_beats_table_p() {
 fn claim_9_an_index_outside_the_slots_is_0() {
     let mut w = game_with_both(Some(18), Some(2));
     let v = put(&mut w, "BOTH", Kind::Vehicle, 0, 0, 0);
-    let e = put(&mut w, "IMGT", Kind::Vehicle, 1, 3, 0);
+    let e = put(&mut w, "STANDINTANK", Kind::Vehicle, 1, 3, 0);
     let t = Some(Target::Object(e));
     deploy_in_place(&mut w, v);
     assert_eq!(weapon::choose_slot(&w, v, t), 0);

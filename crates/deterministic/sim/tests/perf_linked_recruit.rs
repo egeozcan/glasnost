@@ -4,7 +4,7 @@
 //! a recruitment, those two scans alone, and a whole tick, with `n` filler
 //! vehicles ahead of both prism buildings in the update order (the scans'
 //! worst case). Synthetic data: the `linked_common` fixture (prism type
-//! PRISM, target type VICT). Timings only; it checks no behaviour.
+//! PRISM, target type QUARRY). Timings only; it checks no behaviour.
 //!
 //! `cargo test --release -p glasnost-sim --test perf_linked_recruit -- --ignored --nocapture`
 
@@ -58,7 +58,7 @@ fn issue_339_recruit_cost() {
         for dy in -30..=30 {
             for dx in -30..=30 {
                 if k < n && (!(-3..=3).contains(&dx) || !(-3..=3).contains(&dy)) {
-                    spawn(&mut w, Kind::Vehicle, "VICT", 1, at(dx, dy));
+                    spawn(&mut w, Kind::Vehicle, "QUARRY", 1, at(dx, dy));
                     k += 1;
                 }
             }

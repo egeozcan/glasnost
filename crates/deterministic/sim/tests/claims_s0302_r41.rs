@@ -119,14 +119,14 @@ fn seams6_a_berserk_hit_keeps_the_disguise() {
     let mut r = rules();
     let mut disg = r.sim.infantry["WALKER"].clone();
     disg.combat.can_disguise = Some(true);
-    r.sim.infantry.insert("DISG".into(), disg);
+    r.sim.infantry.insert("DISGUISER".into(), disg);
     r.registries
         .get_mut("infantry")
         .unwrap()
-        .push("DISG".into());
+        .push("DISGUISER".into());
     for berserk in [true, false] {
         let mut w = testkit::game_with(&r, SIZE, 3);
-        let s = spawn(&mut w, Kind::Infantry, "DISG", 1, mid(SIZE, 0, 0), 0);
+        let s = spawn(&mut w, Kind::Infantry, "DISGUISER", 1, mid(SIZE, 0, 0), 0);
         let a = spawn(&mut w, Kind::Vehicle, "CART", 0, mid(SIZE, -3, 0), 64);
         let walker = w.rules().index_of(Kind::Infantry, "WALKER").unwrap();
         let t = w.tick;

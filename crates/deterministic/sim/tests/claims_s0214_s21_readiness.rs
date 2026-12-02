@@ -16,7 +16,7 @@ use s21_targeting_common::*;
 fn issue_416_an_in_place_deployer_without_deploy_readiness_shows_no_deploy() {
     let mut w = game();
     w.houses[usize::from(ALPHA)].human = true;
-    let car = put(&mut w, Kind::Vehicle, "DEPCAR", ALPHA, 0, 0);
+    let car = put(&mut w, Kind::Vehicle, "DEPLOYCAR", ALPHA, 0, 0);
     assert!(targeting::deploy_readiness(&w, car), "control");
     assert_eq!(on_itself(&w, car), Action::Deploy, "control");
     let c = w.obj(car).unwrap().pos.cell();
@@ -29,7 +29,7 @@ fn issue_416_an_in_place_deployer_without_deploy_readiness_shows_no_deploy() {
 #[test]
 fn issue_416_a_deactivated_in_place_deployer_keeps_deploy() {
     let mut w = game();
-    let car = put(&mut w, Kind::Vehicle, "DEPCAR", ALPHA, 0, 0);
+    let car = put(&mut w, Kind::Vehicle, "DEPLOYCAR", ALPHA, 0, 0);
     deactivate(&mut w, car);
     assert!(targeting::deploy_readiness(&w, car));
     assert_eq!(on_itself(&w, car), Action::Deploy);

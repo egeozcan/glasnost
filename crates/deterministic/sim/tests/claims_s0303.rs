@@ -625,13 +625,13 @@ fn delayed_kill_credited_once_for_the_detonation() {
 fn the_source_object_is_left_out() {
     let mut r = testkit::combat_ruleset();
     vehicle(&mut r, "BOX", |_| {});
-    vehicle(&mut r, "MASO", |t| t.combat.damage_self = Some(true));
+    vehicle(&mut r, "MASONRY", |t| t.combat.damage_self = Some(true));
     warhead(&mut r, "PLAIN", |_| {});
     warhead(&mut r, "CRUSH", |_| {});
     r.sim.general.crush_warhead = Some("CRUSH".into());
     let mut w = testkit::game_with(&r, SIZE, 1);
     let bx = put(&mut w, Kind::Vehicle, "BOX", BETA, 0, 0);
-    let maso = put(&mut w, Kind::Vehicle, "MASO", BETA, 4, 0);
+    let maso = put(&mut w, Kind::Vehicle, "MASONRY", BETA, 4, 0);
     let plain = wh(&w, "PLAIN");
     let res = boom!(w, centre(0, 0), 100, Some(plain), Some(bx), None);
     assert_eq!(res, DetonationResult::Missed);

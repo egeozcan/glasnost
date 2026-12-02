@@ -46,7 +46,7 @@ fn issue_81_a_warp_appearance_keeps_the_placement_tick() {
     }
     let m = spawn(&mut w, "CART", ALPHA, 0, 0);
     let t = w.obj(m).unwrap().placed_tick;
-    spawn(&mut w, "CHRONOB", ALPHA, -9, -9);
+    spawn(&mut w, "CHRONOBEACON", ALPHA, -9, -9);
     ready_tick(&mut w, ALPHA, SOURCE, 300);
     fire_now(&mut w, ALPHA, SOURCE, at(0, 0));
     fire(&mut w, ALPHA, WARP, at(5, 5));

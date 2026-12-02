@@ -128,7 +128,7 @@ fn every_cause_and_the_takeover_request_guard() {
 #[test]
 fn a_captured_factory_forgets_its_rally_point() {
     let mut w = game();
-    let k = put(&mut w, Kind::Building, "WARF", 0, 0, 0);
+    let k = put(&mut w, Kind::Building, "WARSHOP", 0, 0, 0);
     w.obj_mut(k).unwrap().guard_spot = Some(Target::Cell(at(6, 6)));
     ownership::change(&mut w, k, Some(B), Cause::Capture);
     assert_eq!(w.obj(k).unwrap().guard_spot, None);
@@ -401,9 +401,9 @@ fn quirk_owner_change_keeps_override_off_no_revert_for_an_aircraft() {
 #[test]
 fn a_contact_that_follows_the_building_is_reset() {
     let mut r = ruleset();
-    r.sim.buildings.get_mut("WARF").unwrap().weapons_factory = Some(true);
+    r.sim.buildings.get_mut("WARSHOP").unwrap().weapons_factory = Some(true);
     let mut w = game_on(&r, Default::default());
-    let k = put(&mut w, Kind::Building, "WARF", 0, 0, 0);
+    let k = put(&mut w, Kind::Building, "WARSHOP", 0, 0, 0);
     let v = put(&mut w, Kind::Vehicle, "CRUSHER", 0, 4, 0);
     {
         let o = w.obj_mut(v).unwrap();

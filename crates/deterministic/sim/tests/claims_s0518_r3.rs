@@ -25,7 +25,7 @@ fn quiet(w: &mut World, name: &str, house: u8, dx: i32, dy: i32) -> ObjectId {
 /// A master at the origin and a victim to fire at; the supporter that has
 /// a pending beam once the master has recruited one.
 fn recruited(w: &mut World, m: ObjectId, cands: &[ObjectId]) -> Option<ObjectId> {
-    let v = spawn(w, Kind::Vehicle, "VICT", 1, at(4, 0));
+    let v = spawn(w, Kind::Vehicle, "QUARRY", 1, at(4, 0));
     run_to(w, w.tick + 2);
     attack(w, m, v);
     for _ in 0..20 {
@@ -136,7 +136,7 @@ fn the_break_off_search_takes_no_draw_and_keeps_the_target_when_empty() {
     assert_eq!(o.target, Some(Target::Object(coil)));
     assert!(o.combat.charging);
     // An enemy in range: it becomes the target, the mark clears, and still no draw.
-    let enemy = spawn(&mut w, Kind::Vehicle, "VICT", 1, at(4, 0));
+    let enemy = spawn(&mut w, Kind::Vehicle, "QUARRY", 1, at(4, 0));
     let before = w.rng.clone();
     linked::break_off(&mut w, u);
     assert!(w.rng == before, "no draw for the result either");
@@ -156,7 +156,7 @@ fn the_break_off_ignores_passive_acquisition_and_the_opportunity_gate() {
     spawn(&mut w, Kind::Building, "COIL", 0, at(1, 0));
     let u = spawn(&mut w, Kind::Infantry, "CHARGER", 0, at(0, 0));
     assert!(linked::start_charging(&mut w, u));
-    let enemy = spawn(&mut w, Kind::Vehicle, "VICT", 1, at(4, 0));
+    let enemy = spawn(&mut w, Kind::Vehicle, "QUARRY", 1, at(4, 0));
     linked::break_off(&mut w, u);
     let o = w.obj(u).unwrap();
     assert_eq!(o.target, Some(Target::Object(enemy)));
@@ -178,7 +178,7 @@ fn the_no_auto_fire_restriction_still_limits_the_break_off() {
     let coil = spawn(&mut w, Kind::Building, "COIL", 0, at(1, 0));
     let u = spawn(&mut w, Kind::Infantry, "CHARGER", 0, at(0, 0));
     assert!(linked::start_charging(&mut w, u));
-    spawn(&mut w, Kind::Vehicle, "VICT", 1, at(4, 0));
+    spawn(&mut w, Kind::Vehicle, "QUARRY", 1, at(4, 0));
     linked::break_off(&mut w, u);
     let o = w.obj(u).unwrap();
     assert_eq!(o.target, Some(Target::Object(coil)));
@@ -192,7 +192,7 @@ fn a_result_equal_to_the_held_building_clears_the_mark() {
     let u = spawn(&mut w, Kind::Infantry, "CHARGER", 0, at(0, 0));
     // The held object is made the sole eligible result of the search (the
     // identity rule does not depend on the held object being a building).
-    let held = spawn(&mut w, Kind::Vehicle, "VICT", 1, at(4, 0));
+    let held = spawn(&mut w, Kind::Vehicle, "QUARRY", 1, at(4, 0));
     {
         let o = w.obj_mut(u).unwrap();
         o.target = Some(Target::Object(held));
@@ -202,7 +202,7 @@ fn a_result_equal_to_the_held_building_clears_the_mark() {
     let o = w.obj(u).unwrap();
     assert_eq!(o.target, Some(Target::Object(held)), "the same object");
     assert!(!o.combat.charging, "the mark clears");
-    let later = spawn(&mut w, Kind::Vehicle, "VICT", 1, at(3, 0));
+    let later = spawn(&mut w, Kind::Vehicle, "QUARRY", 1, at(3, 0));
     linked::break_off(&mut w, u);
     let o = w.obj(u).unwrap();
     assert_ne!(

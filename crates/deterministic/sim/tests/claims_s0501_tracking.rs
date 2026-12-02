@@ -27,7 +27,7 @@ fn push(r: &mut Ruleset, reg: &str, n: &str) {
     r.registries.entry(reg.into()).or_default().push(n.into());
 }
 
-/// An unarmed flying type docking at APAD, cruise height 500 (the
+/// An unarmed flying type docking at AIRSTRIP, cruise height 500 (the
 /// game-wide default of the synthetic rules).
 fn flyer() -> UnitType {
     let mut u = UnitType {
@@ -41,12 +41,12 @@ fn flyer() -> UnitType {
         ..Default::default()
     };
     u.econ.landable = Some(true);
-    u.econ.dock = Some(vec!["APAD".into()]);
+    u.econ.dock = Some(vec!["AIRSTRIP".into()]);
     u
 }
 
 /// The rules: the economy ruleset with
-/// - the pad APAD (an aircraft factory and helipad, one docking place);
+/// - the pad AIRSTRIP (an aircraft factory and helipad, one docking place);
 /// - SCOUT (unarmed, landable, the counts-as-aircraft key left out);
 /// - HOVER (as SCOUT, not landable: it hovers at its destination);
 /// - FLAGOFF (as SCOUT with the counts-as-aircraft flag set to no);
@@ -56,8 +56,8 @@ fn rules() -> Ruleset {
     let mut pad = factory("aircraft");
     pad.helipad = Some(true);
     pad.econ.number_of_docks = Some(1);
-    push(&mut r, "buildings", "APAD");
-    r.sim.buildings.insert("APAD".into(), pad);
+    push(&mut r, "buildings", "AIRSTRIP");
+    r.sim.buildings.insert("AIRSTRIP".into(), pad);
     for (n, u) in [
         ("SCOUT", flyer()),
         ("HOVER", {
@@ -161,10 +161,10 @@ fn run_until(w: &mut World, max: i32, mut done: impl FnMut(&World) -> bool) -> b
     done(w)
 }
 
-/// Builds a SCOUT at a fresh APAD of house 0; returns (world, pad, aircraft).
+/// Builds a SCOUT at a fresh AIRSTRIP of house 0; returns (world, pad, aircraft).
 fn built() -> (World, ObjectId, ObjectId) {
     let mut w = game(&rules());
-    let k = building(&mut w, "APAD", 0, 0, 0);
+    let k = building(&mut w, "AIRSTRIP", 0, 0, 0);
     ready(&mut w);
     set_credits(&mut w, 0, 100_000);
     let what = t(&w, Kind::Aircraft, "SCOUT");

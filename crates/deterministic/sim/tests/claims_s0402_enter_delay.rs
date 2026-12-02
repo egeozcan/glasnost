@@ -28,8 +28,8 @@ fn issue_268_enter_without_a_refinery_takes_the_standard_delay() {
     // Control: row 1 (in contact, the refinery switched off, not tethered).
     let r = ruleset();
     let mut w = game(&r);
-    let refn = place_building(&mut w, "REFN", 0, refinery_cell());
-    let h = place_vehicle(&mut w, "HARV", 0, at(0, 4), 0);
+    let refn = place_building(&mut w, "REFINERY", 0, refinery_cell());
+    let h = place_vehicle(&mut w, "HARVESTER", 0, at(0, 4), 0);
     w.obj_mut(h).unwrap().contact = Some(refn);
     w.obj_mut(refn).unwrap().econ.dock = Some(DockState { holders: vec![h] });
     w.obj_mut(refn).unwrap().econ.building.switched_off = true;
@@ -40,11 +40,11 @@ fn issue_268_enter_without_a_refinery_takes_the_standard_delay() {
 
     // Case A: no contact, destination a refinery whose only slot another harvester holds.
     let mut w = game(&r);
-    let refn = place_building(&mut w, "REFN", 0, refinery_cell());
-    let a = place_vehicle(&mut w, "HARV", 0, at(-3, 0), 16384);
+    let refn = place_building(&mut w, "REFINERY", 0, refinery_cell());
+    let a = place_vehicle(&mut w, "HARVESTER", 0, at(-3, 0), 16384);
     w.obj_mut(a).unwrap().contact = Some(refn);
     w.obj_mut(refn).unwrap().econ.dock = Some(DockState { holders: vec![a] });
-    let b = place_vehicle(&mut w, "HARV", 0, at(0, 4), 0);
+    let b = place_vehicle(&mut w, "HARVESTER", 0, at(0, 4), 0);
     w.obj_mut(b).unwrap().dest = Some(Target::Object(refn));
     enter_now(&mut w, b);
     let rng = w.rng.clone();
@@ -53,8 +53,8 @@ fn issue_268_enter_without_a_refinery_takes_the_standard_delay() {
 
     // Case B: no contact and a cell destination.
     let mut w = game(&r);
-    place_building(&mut w, "REFN", 0, refinery_cell());
-    let b = place_vehicle(&mut w, "HARV", 0, at(0, 4), 0);
+    place_building(&mut w, "REFINERY", 0, refinery_cell());
+    let b = place_vehicle(&mut w, "HARVESTER", 0, at(0, 4), 0);
     w.obj_mut(b).unwrap().dest = Some(Target::Cell(at(-3, 0)));
     enter_now(&mut w, b);
     let rng = w.rng.clone();

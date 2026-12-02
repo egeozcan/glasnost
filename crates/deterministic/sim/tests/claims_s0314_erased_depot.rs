@@ -17,7 +17,7 @@ const SIZE: i32 = 30;
 const ALPHA: HouseId = HouseId(0);
 
 /// The combat ruleset plus TRUCK (an unarmed wheeled vehicle), DEPOT (a
-/// 3 × 3 repair depot), a temporal warhead TEMP, weapon Chrono and ERASER,
+/// 3 × 3 repair depot), a temporal warhead TEMPORAL, weapon Chrono and ERASER,
 /// an infantry type that fires it.
 fn rules() -> Ruleset {
     let mut r = testkit::combat_ruleset();
@@ -54,7 +54,7 @@ fn rules() -> Ruleset {
     s.general.repair_step = Some(10);
     s.general.repair_percent = Some(Decimal("25%".into()));
     s.warheads.insert(
-        "TEMP".into(),
+        "TEMPORAL".into(),
         WarheadType {
             temporal: Some(true),
             verses: Some(vec![Decimal("0.1".into()); 11]),
@@ -69,7 +69,7 @@ fn rules() -> Ruleset {
             range: Some(Decimal("40".into())),
             speed: Some(100),
             projectile: Some("Bullet".into()),
-            warhead: Some("TEMP".into()),
+            warhead: Some("TEMPORAL".into()),
             ..Default::default()
         },
     );

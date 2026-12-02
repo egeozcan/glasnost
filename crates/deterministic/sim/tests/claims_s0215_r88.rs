@@ -25,17 +25,21 @@ use glasnost_sim::rules::{Behaviour, Kind};
 use glasnost_sim::world::{ObjectId, Target, World};
 use lift_common::*;
 
-/// A lifter of house 0 at (0, 0) grips VICT of house 1 at (6, 0), whose
+/// A lifter of house 0 at (0, 0) grips QUARRY of house 1 at (6, 0), whose
 /// type cannot approach its target (S-0215 claim 37 (d)'s *may approach*
 /// false) and whose owner is human-controlled or not as `human` says; the
 /// victim then hunts with its lifter as its target.
 fn hunting_its_lifter(human: bool) -> (World, ObjectId, ObjectId) {
     let mut w = world(|r| {
-        r.sim.vehicles.get_mut("VICT").unwrap().can_approach_target = Some(false);
+        r.sim
+            .vehicles
+            .get_mut("QUARRY")
+            .unwrap()
+            .can_approach_target = Some(false);
     });
     w.houses[1].human = human;
     let l = spawn(&mut w, Kind::Vehicle, "LIFTER", 0, at(0, 0));
-    let v = spawn(&mut w, Kind::Vehicle, "VICT", 1, at(6, 0));
+    let v = spawn(&mut w, Kind::Vehicle, "QUARRY", 1, at(6, 0));
     beam(&mut w, l, v);
     assert!(lift::grips(&w, l, v), "the lifter grips the victim");
     let t = w.tick;

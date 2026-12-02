@@ -23,13 +23,13 @@ fn rules() -> Ruleset {
     let push = |r: &mut Ruleset, reg: &str, n: &str| {
         r.registries.entry(reg.into()).or_default().push(n.into());
     };
-    push(&mut r, "aircraft", "RKA");
-    for n in ["LNA", "VICTIM", "SAMV"] {
+    push(&mut r, "aircraft", "ROCKETA");
+    for n in ["LAUNCHERA", "VICTIM", "MISSILEVAN"] {
         push(&mut r, "vehicles", n);
     }
     let s = &mut r.sim;
     s.aircraft.insert(
-        "RKA".into(),
+        "ROCKETA".into(),
         UnitType {
             strength: Some(400),
             speed: Some(30),
@@ -50,12 +50,12 @@ fn rules() -> Ruleset {
         missile_spawn: Some(true),
         ..Default::default()
     };
-    lna.combat.spawns = Some("RKA".into());
+    lna.combat.spawns = Some("ROCKETA".into());
     lna.combat.spawns_number = Some(1);
     lna.combat.spawn_regen_rate = Some(50);
     lna.combat.spawn_reload_rate = Some(0);
     lna.combat.primary_fire_flh = Some([60, 0, 80]);
-    s.vehicles.insert("LNA".into(), lna);
+    s.vehicles.insert("LAUNCHERA".into(), lna);
     let wheel = |strength: i32| UnitType {
         strength: Some(strength),
         speed: Some(4),
@@ -67,7 +67,7 @@ fn rules() -> Ruleset {
     s.vehicles.insert("VICTIM".into(), wheel(5000));
     let mut samv = wheel(500);
     samv.primary = Some("Sam".into());
-    s.vehicles.insert("SAMV".into(), samv);
+    s.vehicles.insert("MISSILEVAN".into(), samv);
     s.projectiles.insert(
         "Flak".into(),
         ProjectileType {
@@ -102,7 +102,7 @@ fn rules() -> Ruleset {
         },
     );
     let g = &mut s.general;
-    g.v3_rocket_type = Some("RKA".into());
+    g.v3_rocket_type = Some("ROCKETA".into());
     g.v3_rocket_pause_frames = Some(4);
     g.v3_rocket_tilt_frames = Some(10);
     g.v3_rocket_altitude = Some(600);
@@ -124,9 +124,9 @@ fn put(w: &mut World, name: &str, house: u8, dx: i32, dy: i32) -> ObjectId {
 fn claim_27_a_removed_missile_is_dropped_by_its_anti_air_holder() {
     let r = rules();
     let mut w = testkit::game_with(&r, SIZE, 7);
-    let lna = put(&mut w, "LNA", 1, -8, 0);
+    let lna = put(&mut w, "LAUNCHERA", 1, -8, 0);
     let victim = put(&mut w, "VICTIM", 0, 8, 0);
-    let samv = put(&mut w, "SAMV", 0, 8, 3);
+    let samv = put(&mut w, "MISSILEVAN", 0, 8, 3);
     let rocket = w.obj(lna).unwrap().spawn.clone().unwrap().slots[0]
         .object
         .unwrap();

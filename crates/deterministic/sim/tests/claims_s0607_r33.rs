@@ -23,11 +23,11 @@ use glasnost_sim::targeting;
 use glasnost_sim::world::{AttackMoveMemory, HouseId, ObjectId, Pos, Target, World};
 use lift_common::*;
 
-/// LIFTER (house 0) at (0, 0) and a victim VICT (house 1) at (6, 0), seized.
+/// LIFTER (house 0) at (0, 0) and a victim QUARRY (house 1) at (6, 0), seized.
 fn seized(tweak: impl FnOnce(&mut Ruleset)) -> (World, ObjectId, ObjectId) {
     let mut w = world(tweak);
     let l = spawn(&mut w, Kind::Vehicle, "LIFTER", 0, at(0, 0));
-    let v = spawn(&mut w, Kind::Vehicle, "VICT", 1, at(6, 0));
+    let v = spawn(&mut w, Kind::Vehicle, "QUARRY", 1, at(6, 0));
     beam(&mut w, l, v);
     assert!(lift::seized(&w, v));
     assert!(lift::grips(&w, l, v));
@@ -42,7 +42,11 @@ fn seized(tweak: impl FnOnce(&mut Ruleset)) -> (World, ObjectId, ObjectId) {
 /// `claims_s0215_r88.rs`).
 fn hunting_its_lifter(tweak: impl FnOnce(&mut Ruleset)) -> (World, ObjectId, ObjectId) {
     let (mut w, l, v) = seized(|r| {
-        r.sim.vehicles.get_mut("VICT").unwrap().can_approach_target = Some(false);
+        r.sim
+            .vehicles
+            .get_mut("QUARRY")
+            .unwrap()
+            .can_approach_target = Some(false);
         tweak(r);
     });
     w.houses[1].human = false;
@@ -83,7 +87,7 @@ fn selectable_by_owner(w: &World, v: ObjectId) -> bool {
 }
 
 fn balloon(r: &mut Ruleset) {
-    r.sim.vehicles.get_mut("VICT").unwrap().balloon_hover = Some(true);
+    r.sim.vehicles.get_mut("QUARRY").unwrap().balloon_hover = Some(true);
 }
 
 /// Gives the victim, hunting, a target that is the first ground-layer
@@ -93,7 +97,7 @@ fn row_2_target(w: &mut World, v: ObjectId) -> ObjectId {
     let Some(Target::Cell(c)) = w.obj(v).unwrap().dest else {
         panic!("the grip's destination is a cell");
     };
-    let x = spawn(w, Kind::Vehicle, "VICT", 0, c);
+    let x = spawn(w, Kind::Vehicle, "QUARRY", 0, c);
     assert_eq!(
         w.cells.list(c, glasnost_sim::world::Layer::Ground).first(),
         Some(&x)
@@ -141,7 +145,7 @@ fn claim_5_a_seized_unit_cannot_be_selected_until_restored() {
 #[test]
 fn claim_5_a_unit_seized_with_a_stand_in_is_never_selectable_again() {
     let mut w = world(|r| {
-        r.sim.warheads.get_mut("MAG").unwrap().locomotor = Some("drive".into());
+        r.sim.warheads.get_mut("MAGNETISM").unwrap().locomotor = Some("drive".into());
         vehicle(r, "CHRONO", |t| {
             t.locomotor = Some(glasnost_rules::sim::Locomotor::Teleport)
         });
@@ -343,7 +347,7 @@ fn claim_9_a_balloon_hover_grip_rejects_no_destination() {
 fn claims_9_and_20_the_seize_and_restoration_keep_the_attack_move_memory() {
     let mut w = world(|_| {});
     let l = spawn(&mut w, Kind::Vehicle, "LIFTER", 0, at(0, 0));
-    let v = spawn(&mut w, Kind::Vehicle, "VICT", 1, at(6, 0));
+    let v = spawn(&mut w, Kind::Vehicle, "QUARRY", 1, at(6, 0));
     let memory = AttackMoveMemory::Target(Target::Cell(at(30, 30)));
     w.obj_mut(v).unwrap().attack_move = Some(memory);
     beam(&mut w, l, v);

@@ -17,10 +17,10 @@ use lift_common::*;
 #[test]
 fn a_seized_vehicle_without_destination_rests_on_its_body() {
     let mut w = world(|r| {
-        r.sim.vehicles.get_mut("VICT").unwrap().turret = Some(true);
+        r.sim.vehicles.get_mut("QUARRY").unwrap().turret = Some(true);
     });
     let l = spawn(&mut w, Kind::Vehicle, "LIFTER", 0, at(0, 0));
-    let v = spawn(&mut w, Kind::Vehicle, "VICT", 1, at(6, 0));
+    let v = spawn(&mut w, Kind::Vehicle, "QUARRY", 1, at(6, 0));
     beam(&mut w, l, v);
     assert!(lift::seized(&w, v));
     assert!(

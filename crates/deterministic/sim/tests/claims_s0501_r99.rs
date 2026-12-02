@@ -22,10 +22,10 @@ fn push(r: &mut Ruleset, reg: &str, n: &str) {
     r.registries.entry(reg.into()).or_default().push(n.into());
 }
 
-/// The ruleset: the pad APAD (an aircraft factory, helipad and reload pad
+/// The ruleset: the pad AIRSTRIP (an aircraft factory, helipad and reload pad
 /// with `docks` docking places and the displacements `offsets`); JET
 /// (armed, landable, not pad-bound, 2 rounds of the weapon Agm, docking at
-/// APAD).
+/// AIRSTRIP).
 fn rules_with(docks: i32, offsets: Option<Vec<[i32; 3]>>) -> Ruleset {
     let mut r = econ_common::ruleset();
     let c = testkit::combat_ruleset();
@@ -40,8 +40,8 @@ fn rules_with(docks: i32, offsets: Option<Vec<[i32; 3]>>) -> Ruleset {
     pad.econ.unit_reload = Some(true);
     pad.econ.number_of_docks = Some(docks);
     pad.econ.docking_offsets = offsets;
-    push(&mut r, "buildings", "APAD");
-    r.sim.buildings.insert("APAD".into(), pad);
+    push(&mut r, "buildings", "AIRSTRIP");
+    r.sim.buildings.insert("AIRSTRIP".into(), pad);
     r.sim.weapons.insert(
         "Agm".into(),
         WeaponType {
@@ -67,7 +67,7 @@ fn rules_with(docks: i32, offsets: Option<Vec<[i32; 3]>>) -> Ruleset {
     };
     u.combat.ammo = Some(2);
     u.econ.landable = Some(true);
-    u.econ.dock = Some(vec!["APAD".into()]);
+    u.econ.dock = Some(vec!["AIRSTRIP".into()]);
     push(&mut r, "aircraft", "JET");
     r.sim.aircraft.insert("JET".into(), u);
     r
@@ -116,7 +116,7 @@ fn has(w: &World, id: ObjectId, b: Behaviour) -> bool {
 /// with no contact. Returns (world, P, A).
 fn without_contact(r: &Ruleset) -> (World, ObjectId, ObjectId) {
     let mut w = game(r);
-    let k = building(&mut w, "APAD", 0, 0, 0);
+    let k = building(&mut w, "AIRSTRIP", 0, 0, 0);
     ready(&mut w);
     let a = put(&mut w, 8, 0);
     // A tick after the placement fall-back.
@@ -395,7 +395,7 @@ fn claim_24_a_sale_during_the_approach_sends_the_run_away_notice() {
 fn s0404_claim_15_the_release_place_is_the_place_a_new_contact_takes() {
     let r = rules_with(3, Some(vec![[10, 0, 0], [20, 0, 0], [30, 0, 0]]));
     let mut w = game(&r);
-    let k = building(&mut w, "APAD", 0, 0, 0);
+    let k = building(&mut w, "AIRSTRIP", 0, 0, 0);
     ready(&mut w);
     let a = put(&mut w, 8, 0);
     let b = put(&mut w, -8, 0);

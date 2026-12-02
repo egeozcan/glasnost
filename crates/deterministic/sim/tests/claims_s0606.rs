@@ -1341,7 +1341,7 @@ fn claim_12_bunkered_deploy_fire_is_skipped() {
 }
 
 /// The ruleset with simple-deployer copies of TANK: SIMPLE, SIMPLEP (with
-/// passenger capacity) and SIMPLEA (with the deploying presentation DEPB).
+/// passenger capacity) and SIMPLEA (with the deploying presentation DEPLOYBACK).
 fn simple_rules() -> Ruleset {
     let mut r = rules();
     vehicle(&mut r, "SIMPLE", |t| t.is_simple_deployer = Some(true));
@@ -1351,14 +1351,14 @@ fn simple_rules() -> Ruleset {
     });
     vehicle(&mut r, "SIMPLEA", |t| {
         t.is_simple_deployer = Some(true);
-        t.deploying_anim = Some("DEPB".into());
+        t.deploying_anim = Some("DEPLOYBACK".into());
     });
     r.registries
         .entry("animations".into())
         .or_default()
-        .push("DEPB".into());
+        .push("DEPLOYBACK".into());
     r.sim.animations.insert(
-        "DEPB".into(),
+        "DEPLOYBACK".into(),
         AnimationType {
             rate: Some(450),
             end: Some(5),
@@ -1417,9 +1417,9 @@ fn claim_12_released_simple_deployer_with_presentation() {
 #[test]
 fn s0302_d34_e_a_hit_without_a_warhead_on_an_occupied_bunker() {
     let mut r = rules();
-    building(&mut r, "HPIT", |t| t.can_c4 = Some(false));
+    building(&mut r, "HELIPIT", |t| t.can_c4 = Some(false));
     let mut w = game_on(&r);
-    let b = pit(&mut w, "HPIT");
+    let b = pit(&mut w, "HELIPIT");
     let u = fill(&mut w, b, -6, 0);
     assert!(inside(&w, u, b));
     let bare = Hit {

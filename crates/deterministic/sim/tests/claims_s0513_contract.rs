@@ -42,7 +42,7 @@ fn stage(w: &World, id: ObjectId) -> Option<Stage> {
 }
 
 fn chrono(w: &mut World) {
-    spawn(w, "CHRONOB", ALPHA, -9, -9);
+    spawn(w, "CHRONOBEACON", ALPHA, -9, -9);
     ready_tick(w, ALPHA, SOURCE, 300);
 }
 

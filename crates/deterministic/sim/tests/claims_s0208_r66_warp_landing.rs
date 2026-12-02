@@ -89,8 +89,8 @@ fn move_order(w: &mut World, id: ObjectId, c: CellXY) {
 /// `at(0, 0)` for ALPHA.
 fn scene(r: &Ruleset) -> (World, ObjectId) {
     let mut w = game(r);
-    spawn(&mut w, "CHRONOB", ALPHA, -9, -9);
-    spawn(&mut w, "CHRONOB", BETA, -9, 9);
+    spawn(&mut w, "CHRONOBEACON", ALPHA, -9, -9);
+    spawn(&mut w, "CHRONOBEACON", BETA, -9, 9);
     ready_tick(&mut w, ALPHA, SOURCE, 300);
     ready_tick(&mut w, BETA, SOURCE, 300);
     let b = spawn(&mut w, "BLINK", ALPHA, 0, 0);

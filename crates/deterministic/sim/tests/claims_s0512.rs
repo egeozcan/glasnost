@@ -138,7 +138,7 @@ fn claim3_grant_takes_no_draw_and_no_announcement() {
     let mut a = game(&r);
     let mut b = game(&r);
     spawn(&mut a, "IRONB", ALPHA, 0, 0);
-    spawn(&mut b, "AUXB", ALPHA, 0, 0);
+    spawn(&mut b, "AUXILIARY", ALPHA, 0, 0);
     for _ in 0..5 {
         step(&mut a);
         step(&mut b);
@@ -155,11 +155,11 @@ fn claim3_disableable_type_not_granted_with_setting_off() {
     let mut w = game(&r);
     w.econ.settings.superweapons = Some(false);
     spawn(&mut w, "TIMEB", ALPHA, 0, 0);
-    spawn(&mut w, "AUXB", ALPHA, 2, 0);
+    spawn(&mut w, "AUXILIARY", ALPHA, 2, 0);
     run(&mut w, 5);
     assert!(!rec(&w, ALPHA, TIMED).granted);
     w.econ.settings.superweapons = Some(true);
-    spawn(&mut w, "AUXB", ALPHA, 4, 0);
+    spawn(&mut w, "AUXILIARY", ALPHA, 4, 0);
     run(&mut w, 3);
     assert!(rec(&w, ALPHA, TIMED).granted);
 }
@@ -172,7 +172,7 @@ fn claim3_auxiliary_building_required_for_own_fields() {
     spawn(&mut w, "TIMEB", ALPHA, 0, 0);
     run(&mut w, 5);
     assert!(!rec(&w, ALPHA, TIMED).granted);
-    spawn(&mut w, "AUXB", ALPHA, 2, 0);
+    spawn(&mut w, "AUXILIARY", ALPHA, 2, 0);
     run(&mut w, 3);
     assert!(rec(&w, ALPHA, TIMED).granted);
 }
@@ -187,7 +187,7 @@ fn claim4_grant_under_low_power_starts_suspended_even_if_not_power_dependent() {
     spawn(&mut w, "HOG", ALPHA, -4, 0);
     run(&mut w, 3);
     spawn(&mut w, "TIMEB", ALPHA, 0, 0);
-    spawn(&mut w, "AUXB", ALPHA, 2, 0);
+    spawn(&mut w, "AUXILIARY", ALPHA, 2, 0);
     grant_tick(&mut w, ALPHA, TIMED);
     let x = rec(&w, ALPHA, TIMED);
     assert!(x.suspended && !x.running);
@@ -208,7 +208,7 @@ fn claim4_quirk_off_not_power_dependent_type_charges() {
     spawn(&mut w, "HOG", ALPHA, -4, 0);
     run(&mut w, 3);
     spawn(&mut w, "TIMEB", ALPHA, 0, 0);
-    spawn(&mut w, "AUXB", ALPHA, 2, 0);
+    spawn(&mut w, "AUXILIARY", ALPHA, 2, 0);
     grant_tick(&mut w, ALPHA, TIMED);
     let x = rec(&w, ALPHA, TIMED);
     assert!(!x.suspended && x.running);
@@ -281,7 +281,7 @@ fn claim2c_upgrade_gained_grants_at_once() {
     run(&mut w, 3);
     let upg = w
         .rules()
-        .index_of(glasnost_sim::rules::Kind::Building, "UPG")
+        .index_of(glasnost_sim::rules::Kind::Building, "UPGRADE")
         .unwrap();
     glasnost_sim::econ::placement::add_upgrade(&mut w, base, upg);
     assert!(
@@ -333,7 +333,7 @@ fn claim2d_upgrade_second_field_removal_waits() {
         run(&mut w, 3);
         let upg2 = w
             .rules()
-            .index_of(glasnost_sim::rules::Kind::Building, "UPG2")
+            .index_of(glasnost_sim::rules::Kind::Building, "UPGRADE2")
             .unwrap();
         glasnost_sim::econ::placement::add_upgrade(&mut w, base, upg2);
         assert!(rec(&w, ALPHA, CURTAIN).granted);
@@ -404,12 +404,12 @@ fn claim8_missile_without_launcher() {
         // A non-silo giving building, so no building can launch.
         r.sim
             .buildings
-            .get_mut("SHAREB")
+            .get_mut("SHAREDBASE")
             .unwrap()
             .econ
             .super_weapon2 = Some("STRIKE".into());
         let mut w = game(&r);
-        spawn(&mut w, "SHAREB", ALPHA, 0, 0);
+        spawn(&mut w, "SHAREDBASE", ALPHA, 0, 0);
         ready_tick(&mut w, ALPHA, STRIKE, 200);
         fire_now(&mut w, ALPHA, STRIKE, at(5, 5));
         assert_eq!(rec(&w, ALPHA, STRIKE).ready, !quirk, "quirk {quirk}");
@@ -466,7 +466,7 @@ fn claim10_source_pick_keeps_charge_and_is_silent() {
     // spec: S-0512 claim 10 (a source pick does not consume the charge; ready again at the next house update; our engine repeats no announcement)
     let r = ruleset();
     let mut w = game(&r);
-    spawn(&mut w, "CHRONOB", ALPHA, 0, 0);
+    spawn(&mut w, "CHRONOBEACON", ALPHA, 0, 0);
     ready_tick(&mut w, ALPHA, SOURCE, 200);
     let ready = rec(&w, ALPHA, SOURCE).ready_tick;
     fire(&mut w, ALPHA, SOURCE, at(3, 3));
@@ -487,7 +487,7 @@ fn claim10_second_stage_restarts_first_stage() {
     // spec: S-0512 claim 10 (the second stage uses the last source and restarts the first stage at T; the second-stage record is untouched)
     let r = ruleset();
     let mut w = game(&r);
-    spawn(&mut w, "CHRONOB", ALPHA, 0, 0);
+    spawn(&mut w, "CHRONOBEACON", ALPHA, 0, 0);
     ready_tick(&mut w, ALPHA, SOURCE, 200);
     fire_now(&mut w, ALPHA, SOURCE, at(3, 3));
     let warp_before = rec(&w, ALPHA, WARP);
@@ -517,7 +517,7 @@ fn claim10_second_stage_before_any_pick_warps_from_cell_zero_and_restarts_the_fi
     for ready in [true, false] {
         let r = ruleset();
         let mut w = game(&r);
-        spawn(&mut w, "CHRONOB", ALPHA, 0, 0);
+        spawn(&mut w, "CHRONOBEACON", ALPHA, 0, 0);
         if ready {
             ready_tick(&mut w, ALPHA, SOURCE, 200);
         } else {
@@ -546,7 +546,7 @@ fn claim10_second_stage_before_any_pick_is_refused_with_the_quirk_off() {
     let mut r = ruleset();
     r.globals.quirks.second_stage_order_unchecked = false;
     let mut w = game(&r);
-    spawn(&mut w, "CHRONOB", ALPHA, 0, 0);
+    spawn(&mut w, "CHRONOBEACON", ALPHA, 0, 0);
     ready_tick(&mut w, ALPHA, SOURCE, 200);
     let before = rec(&w, ALPHA, SOURCE);
     fire(&mut w, ALPHA, WARP, at(-3, -3));
@@ -563,7 +563,7 @@ fn claim10_second_stage_unchecked_quirk() {
         let mut r = ruleset();
         r.globals.quirks.second_stage_order_unchecked = quirk;
         let mut w = game(&r);
-        spawn(&mut w, "CHRONOB", ALPHA, 0, 0);
+        spawn(&mut w, "CHRONOBEACON", ALPHA, 0, 0);
         ready_tick(&mut w, ALPHA, SOURCE, 200);
         fire_now(&mut w, ALPHA, SOURCE, at(3, 3));
         fire_now(&mut w, ALPHA, WARP, at(-3, -3));
@@ -583,7 +583,7 @@ fn claim10_suspended_first_stage_restart_runs_through_suspension() {
         let mut r = ruleset();
         r.globals.quirks.superweapon_restart_ignores_suspension = quirk;
         let mut w = game(&r);
-        let b = spawn(&mut w, "CHRONOB", ALPHA, 0, 0);
+        let b = spawn(&mut w, "CHRONOBEACON", ALPHA, 0, 0);
         ready_tick(&mut w, ALPHA, SOURCE, 200);
         fire_now(&mut w, ALPHA, SOURCE, at(3, 3));
         switch(&mut w, b, false);
@@ -854,7 +854,7 @@ fn claim17_flash_window() {
     let mut w = game(&r);
     spawn(&mut w, "IRONB", ALPHA, 0, 0);
     spawn(&mut w, "TIMEB", ALPHA, 2, 0);
-    spawn(&mut w, "AUXB", ALPHA, 4, 0);
+    spawn(&mut w, "AUXILIARY", ALPHA, 4, 0);
     ready_tick(&mut w, ALPHA, TIMED, 200);
     let rt = rec(&w, ALPHA, TIMED).ready_tick;
     assert!(charge::flashing(&w, ALPHA, TIMED));
@@ -875,10 +875,10 @@ fn claim18_countdown_rows_in_grant_order() {
     // spec: S-0512 claim 18 and F6 (rows for types with the countdown flag, in grant order; s = ⌊remaining / 15⌋)
     let r = ruleset();
     let mut w = game(&r);
-    spawn(&mut w, "AUXB", BETA, -6, -6);
+    spawn(&mut w, "AUXILIARY", BETA, -6, -6);
     spawn(&mut w, "TIMEB", BETA, -4, -4);
     run(&mut w, 3);
-    spawn(&mut w, "AUXB", ALPHA, 6, 6);
+    spawn(&mut w, "AUXILIARY", ALPHA, 6, 6);
     spawn(&mut w, "TIMEB", ALPHA, 4, 4);
     spawn(&mut w, "IRONB", ALPHA, 2, 2);
     run(&mut w, 3);
@@ -1012,7 +1012,7 @@ fn claim23_actions_import_and_shared_action_fires_first_type() {
         r.globals.quirks.superweapon_order_first_type_of_action = quirk;
         r.sim.superweapons.get_mut("STRIKE").unwrap().action = Some("NUKE".into());
         let mut w = game(&r);
-        spawn(&mut w, "SHAREB", ALPHA, 0, 0);
+        spawn(&mut w, "SHAREDBASE", ALPHA, 0, 0);
         ready_tick(&mut w, ALPHA, SHARED, 200);
         fire_now(&mut w, ALPHA, SHARED, at(3, 3));
         // With the quirk the order acts on STRIKE (not granted): refused,

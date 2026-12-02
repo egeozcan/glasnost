@@ -59,7 +59,7 @@ fn weapon(projectile: &str) -> WeaponType {
 /// - weapons `ShotA` (projectile `SlowA`) and `ShotB` (projectile `SlowB`),
 ///   of equal range,
 /// - the vehicle `BOAT` (unarmed, durable),
-/// - the building `DLY` (animation-delayed, delay field `delay`, primary
+/// - the building `DELAYED` (animation-delayed, delay field `delay`, primary
 ///   `ShotA`, secondary `ShotB`, land mode `lm`, naval mode `nm`).
 fn rules(delay: i32, lm: i32, nm: i32) -> Ruleset {
     let mut r = testkit::combat_ruleset();
@@ -116,11 +116,11 @@ fn rules(delay: i32, lm: i32, nm: i32) -> Ruleset {
     dly.combat.land_targeting = Some(lm);
     dly.combat.naval_targeting = Some(nm);
     dly.econ.sight = Some(9);
-    s.buildings.insert("DLY".into(), dly);
+    s.buildings.insert("DELAYED".into(), dly);
     r.registries
         .get_mut("buildings")
         .expect("buildings registry")
-        .push("DLY".into());
+        .push("DELAYED".into());
     r
 }
 
@@ -147,12 +147,12 @@ fn shots_of(w: &World, b: ObjectId) -> Vec<(u32, Option<Target>)> {
         .collect()
 }
 
-/// A world of `r` with the building `DLY` of house 0 at the centre and an
+/// A world of `r` with the building `DELAYED` of house 0 at the centre and an
 /// enemy `BOAT` of house 1 three cells east, on a cell of land type `l`.
 /// A few ticks run first, so that orders are taken (S-0213 claim 1).
 fn fixture(r: &Ruleset, l: u8) -> (World, ObjectId, ObjectId) {
     let mut w = testkit::game_with(r, SIZE, 13);
-    let b = testkit::spawn(&mut w, Kind::Building, "DLY", 0, at(0, 0), 0);
+    let b = testkit::spawn(&mut w, Kind::Building, "DELAYED", 0, at(0, 0), 0);
     let x = testkit::spawn(&mut w, Kind::Vehicle, "BOAT", 1, at(3, 0), 0);
     set_land(&mut w, at(3, 0), l);
     testkit::run(&mut w, 6);
@@ -373,7 +373,7 @@ fn f21_f_a_new_target_during_the_delay_starts_no_new_delay() {
 /// due tick.
 fn pending(r: &Ruleset, l: u8) -> (World, ObjectId, ObjectId, i32) {
     let mut w = testkit::game_with(r, SIZE, 13);
-    let b = testkit::spawn(&mut w, Kind::Building, "DLY", 0, at(0, 0), 0);
+    let b = testkit::spawn(&mut w, Kind::Building, "DELAYED", 0, at(0, 0), 0);
     let x = testkit::spawn(&mut w, Kind::Vehicle, "BOAT", 1, at(3, 0), 0);
     set_land(&mut w, at(3, 0), l);
     w.obj_mut(b).unwrap().target = Some(Target::Object(x));
@@ -451,7 +451,7 @@ fn claim_9_pending_shot_comes_ahead_of_the_rows_and_later_ranks() {
     assert_eq!(ask(&w, b, 0, true), Answer::OutOfRange, "not pending");
     // The absent-weapon impossible: a type with no secondary, asked for slot 1.
     let mut r = rules(DELAY, 0, 0);
-    r.sim.buildings.get_mut("DLY").unwrap().secondary = None;
+    r.sim.buildings.get_mut("DELAYED").unwrap().secondary = None;
     let (mut w, b, _, _) = pending(&r, land::CLEAR);
     assert_eq!(ask(&w, b, 1, true), Answer::Rearming, "absent weapon");
     w.obj_mut(b).unwrap().combat.delayed_shot = None;
@@ -492,7 +492,7 @@ fn relocate(w: &mut World, x: ObjectId, c: CellXY) {
 fn pending_shot_keeps_a_target_driven_out_of_range() {
     let mut r = rules(DELAY, 0, 0);
     // Sight beyond the range, so that the target stays seen.
-    r.sim.buildings.get_mut("DLY").unwrap().econ.sight = Some(14);
+    r.sim.buildings.get_mut("DELAYED").unwrap().econ.sight = Some(14);
     let (mut w, b, x) = fixture(&r, land::CLEAR);
     order_attack(&mut w, b, x);
     let due = until_pending(&mut w, b);

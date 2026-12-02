@@ -218,8 +218,8 @@ fn base_unit_scene() -> Scene {
     t.cost = Some(500);
     t.tech_level = Some(1);
     t.owner = Some(vec!["Alphaland".into(), "Betaland".into()]);
-    s.vehicle("MCV", t);
-    s.ruleset.sim.general.base_unit = Some(vec!["MCV".into()]);
+    s.vehicle("MASON", t);
+    s.ruleset.sim.general.base_unit = Some(vec!["MASON".into()]);
     s.setup.bases = true;
     s
 }

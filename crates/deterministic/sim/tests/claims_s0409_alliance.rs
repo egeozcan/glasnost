@@ -1,7 +1,7 @@
 //! Alliance changes and the shroud (S-0409 Edge cases, *Ally reveal and
 //! alliance changes*, scenario V15; #336, #337). Synthetic data only:
 //! vehicle EYE1 (sight 1), buildings TOWER (sight 4), GAP (gap generator,
-//! radius 3) and SAT (spy satellite), all 1 × 1, on a flat map of 40.
+//! radius 3) and SATELLITE (spy satellite), all 1 × 1, on a flat map of 40.
 
 use glasnost_map::CellXY;
 use glasnost_rules::schema::Ruleset;
@@ -37,7 +37,7 @@ fn rules() -> Ruleset {
     );
     r.registries.insert(
         "buildings".into(),
-        ["TOWER", "GAP", "SAT"]
+        ["TOWER", "GAP", "SATELLITE"]
             .iter()
             .map(|s| s.to_string())
             .collect(),
@@ -58,7 +58,7 @@ fn rules() -> Ruleset {
     r.sim.buildings.insert("GAP".into(), gap);
     let mut sat = b(0);
     sat.econ.spy_sat = Some(true);
-    r.sim.buildings.insert("SAT".into(), sat);
+    r.sim.buildings.insert("SATELLITE".into(), sat);
     // spec: S-0414 claim 14 (both alliance-order flags on); ally reveal stays on (absent: yes, S-0409 Import mapping)
     r.sim.general.economy.allies_allowed = Some(true);
     r.sim.general.economy.ally_change_allowed = Some(true);
@@ -185,7 +185,7 @@ fn issue_337_satellite_owner_count_is_not_changed_by_an_unrelated_alliance_order
     spawn(&mut w, Kind::Building, "GAP", 1, 8, 8);
     step(&mut w);
     step(&mut w);
-    spawn(&mut w, Kind::Building, "SAT", 0, -10, -10);
+    spawn(&mut w, Kind::Building, "SATELLITE", 0, -10, -10);
     step(&mut w);
     step(&mut w);
     assert!(shroud::spy_satellite_active(&w, H));

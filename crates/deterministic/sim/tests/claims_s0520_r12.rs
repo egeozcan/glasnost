@@ -93,7 +93,7 @@ fn issue_284_the_campaign_crate_overlay_is_a_named_crate_overlay() {
     for (named, want) in [(true, glasnost_map::NO_OVERLAY), (false, TRIGGER)] {
         let mut w = world_with(true, |r| {
             if named {
-                r.sim.general.economy.crate_img = Some("TCRATE".into());
+                r.sim.general.economy.crate_img = Some("TESTCRATE".into());
             }
         });
         let c = at(2, 2);

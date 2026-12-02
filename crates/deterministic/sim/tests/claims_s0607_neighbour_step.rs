@@ -15,11 +15,11 @@ use glasnost_sim::rules::Kind;
 use glasnost_sim::world::{ObjectId, Target, World};
 use lift_common::*;
 
-/// LIFTER at (0, 0), a victim VICT at (8, 0), seized, and a jumpjet vehicle
-/// HOV hovering over `hover_at`, holding that cell's hover slot.
+/// LIFTER at (0, 0), a victim QUARRY at (8, 0), seized, and a jumpjet vehicle
+/// HOVERING hovering over `hover_at`, holding that cell's hover slot.
 fn scene(hover_at: CellXY) -> (World, ObjectId, ObjectId) {
     let mut w = world(|r| {
-        vehicle(r, "HOV", |t| {
+        vehicle(r, "HOVERING", |t| {
             t.locomotion_class = Some(LocomotionClass::Hover);
             t.movement_zone = Some(MovementZone::Fly);
             t.locomotor = Some(Locomotor::Jumpjet);
@@ -32,8 +32,8 @@ fn scene(hover_at: CellXY) -> (World, ObjectId, ObjectId) {
         });
     });
     let l = spawn(&mut w, Kind::Vehicle, "LIFTER", 0, at(0, 0));
-    let v = spawn(&mut w, Kind::Vehicle, "VICT", 1, at(8, 0));
-    let h = spawn(&mut w, Kind::Vehicle, "HOV", 0, hover_at);
+    let v = spawn(&mut w, Kind::Vehicle, "QUARRY", 1, at(8, 0));
+    let h = spawn(&mut w, Kind::Vehicle, "HOVERING", 0, hover_at);
     jump::start_in_flight(&mut w, h, Phase::Hovering, 500);
     assert_eq!(w.jump_slots.get(&hover_at), Some(&h));
     beam(&mut w, l, v);

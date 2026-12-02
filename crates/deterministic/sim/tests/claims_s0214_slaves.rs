@@ -1,7 +1,7 @@
 //! S-0214 Terms, *movable*, and claim 19 (#209): a slave unit and an object
 //! being erased are not movable, and an ordinary band box does not take a
 //! slave. Synthetic data: an invented slave infantry type SLAVE and a 3 × 3
-//! slave-master building SMB on the helpers of `tests/harvest_common`.
+//! slave-master building SLAVEBASE on the helpers of `tests/harvest_common`.
 
 mod harvest_common;
 
@@ -43,8 +43,8 @@ fn rules() -> Ruleset {
     r.registries
         .get_mut("buildings")
         .unwrap()
-        .push("SMB".into());
-    r.sim.buildings.insert("SMB".into(), b);
+        .push("SLAVEBASE".into());
+    r.sim.buildings.insert("SLAVEBASE".into(), b);
     r
 }
 
@@ -66,7 +66,7 @@ fn working_slave() -> (World, ObjectId) {
         }
     }
     let mut w = game_with_ore(&r, &ore, 7);
-    let b = place_building(&mut w, "SMB", 0, at(0, -1));
+    let b = place_building(&mut w, "SLAVEBASE", 0, at(0, -1));
     for _ in 0..40 {
         testkit::run(&mut w, 1);
         if on_map(&w, b).len() == SLAVES as usize {

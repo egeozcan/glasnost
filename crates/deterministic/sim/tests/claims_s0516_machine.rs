@@ -90,7 +90,7 @@ fn claim_2_where_the_ability_comes_from() {
     // (c) the owner's cloak field.
     let mut w = game(&r);
     let plain = spawn(&mut w, "PLAIN", ALPHA, 1, 0);
-    spawn(&mut w, "GENNY", ALPHA, 0, 0);
+    spawn(&mut w, "GENERATRIX", ALPHA, 0, 0);
     run(&mut w, 30);
     assert_eq!(state(&w, plain), CloakState::Cloaked);
 }
@@ -185,7 +185,7 @@ fn claim_5_starting_by_itself() {
     let r = ruleset();
     // (b) contact with a war factory.
     let mut w = game(&r);
-    let warf = spawn(&mut w, "WARF", ALPHA, 1, 0);
+    let warf = spawn(&mut w, "WARSHOP", ALPHA, 1, 0);
     let id = spawn(&mut w, "SHADE", ALPHA, 0, 0);
     for _ in 0..20 {
         w.obj_mut(id).unwrap().contact = Some(warf);
@@ -216,7 +216,7 @@ fn claim_5_starting_by_itself() {
 fn claim_6_cloaking_inside_own_field() {
     let r = ruleset();
     let mut w = game(&r);
-    let genny = spawn(&mut w, "GENNY", ALPHA, 0, 0);
+    let genny = spawn(&mut w, "GENERATRIX", ALPHA, 0, 0);
     let p = spawn(&mut w, "PLAIN", ALPHA, 2, 0);
     let foe = spawn(&mut w, "PLAIN", BETA, 0, 2);
     set_health(&mut w, p, 1);
@@ -328,7 +328,7 @@ fn claim_8_abort_at_low_health() {
 fn claim_9_what_keeps_it_cloaked() {
     let r = ruleset();
     let mut w = game(&r);
-    let genny = spawn(&mut w, "GENNY", ALPHA, 0, 0);
+    let genny = spawn(&mut w, "GENERATRIX", ALPHA, 0, 0);
     let p = spawn(&mut w, "PLAIN", ALPHA, 2, 0);
     let s = spawn(&mut w, "SHADE", ALPHA, -8, 0);
     run(&mut w, 30);
@@ -352,7 +352,7 @@ fn claim_9_what_keeps_it_cloaked() {
 fn claim_10_no_recloak_while_uncloaking() {
     let r = ruleset();
     let mut w = game(&r);
-    spawn(&mut w, "GENNY", ALPHA, 0, 0);
+    spawn(&mut w, "GENERATRIX", ALPHA, 0, 0);
     let p = spawn(&mut w, "PLAIN", ALPHA, 1, 0);
     run(&mut w, 30);
     assert_eq!(state(&w, p), CloakState::Cloaked);

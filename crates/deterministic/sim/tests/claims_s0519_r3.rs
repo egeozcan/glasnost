@@ -24,7 +24,7 @@ fn sabotage(w: &mut World, name: &str, house: u8, target: ObjectId) -> ObjectId 
 }
 
 fn target_building(w: &mut World) -> ObjectId {
-    quiet(w, Kind::Building, "BLDG", 1, at(0, 0))
+    quiet(w, Kind::Building, "EDIFICE", 1, at(0, 0))
 }
 
 // spec: S-0519 claim 13 (revision 3): arrival is not a shot; a fresh walker with the counter 0 and a positive second-weapon burst count (even 1) takes one inclusive ranged draw from 3 through 5, and the counter is neither advanced nor wrapped
@@ -37,7 +37,7 @@ fn a_fresh_walker_takes_the_short_arrival_delay() {
             // The running-countdown row refuses the plant: every row rearms alike.
             w.obj_mut(b).unwrap().combat.delay_kill_until = Some(w.tick + 100);
         }
-        let s = sabotage(&mut w, "SABO", 0, b);
+        let s = sabotage(&mut w, "SABOTEUR", 0, b);
         let mut r = w.rng.clone();
         let want = r.ranged(3, 5, w.rules().quirks.ranged_draw_half_span);
         assert_eq!(w.obj(s).unwrap().combat.burst, 0);
@@ -55,7 +55,7 @@ fn a_fresh_walker_takes_the_short_arrival_delay() {
 fn a_spent_burst_takes_the_full_arrival_delay_without_berserk_halving() {
     let mut w = world(|_| {});
     let b = target_building(&mut w);
-    let s = sabotage(&mut w, "SABO", 0, b);
+    let s = sabotage(&mut w, "SABOTEUR", 0, b);
     {
         let o = w.obj_mut(s).unwrap();
         o.combat.burst = 1; // fired its primary before the sabotage: k is not below the burst count of 1
@@ -107,7 +107,7 @@ fn a_sonic_second_weapon_keeps_its_bare_rate() {
 fn arrival_replaces_a_running_countdown() {
     let mut w = world(|_| {});
     let b = target_building(&mut w);
-    let s = sabotage(&mut w, "SABO", 0, b);
+    let s = sabotage(&mut w, "SABOTEUR", 0, b);
     let tick = w.tick;
     {
         let o = w.obj_mut(s).unwrap();
@@ -126,9 +126,9 @@ fn arrival_replaces_a_running_countdown() {
 
 fn strike_setup() -> (World, ObjectId, ObjectId, ObjectId) {
     let mut w = world(|_| {});
-    let d = quiet(&mut w, Kind::Vehicle, "DESIG", 0, at(0, 0));
-    let a = quiet(&mut w, Kind::Building, "BLDG", 1, at(6, 0));
-    let b = quiet(&mut w, Kind::Building, "BLDG", 1, at(8, 0));
+    let d = quiet(&mut w, Kind::Vehicle, "MARKER", 0, at(0, 0));
+    let a = quiet(&mut w, Kind::Building, "EDIFICE", 1, at(6, 0));
+    let b = quiet(&mut w, Kind::Building, "EDIFICE", 1, at(8, 0));
     run_to(&mut w, 100);
     designate(&mut w, d, a);
     assert!(!linked(&w, d).is_empty());
@@ -194,10 +194,10 @@ fn the_same_target_does_not_cancel() {
 #[test]
 fn the_sweep_finds_a_change_behind_unchanged_designators() {
     let mut w = world(|_| {});
-    let d1 = quiet(&mut w, Kind::Vehicle, "DESIG", 0, at(0, 0));
-    let d2 = quiet(&mut w, Kind::Vehicle, "DESIG", 0, at(0, 2));
-    let a = quiet(&mut w, Kind::Building, "BLDG", 1, at(6, 0));
-    let b = quiet(&mut w, Kind::Building, "BLDG", 1, at(8, 0));
+    let d1 = quiet(&mut w, Kind::Vehicle, "MARKER", 0, at(0, 0));
+    let d2 = quiet(&mut w, Kind::Vehicle, "MARKER", 0, at(0, 2));
+    let a = quiet(&mut w, Kind::Building, "EDIFICE", 1, at(6, 0));
+    let b = quiet(&mut w, Kind::Building, "EDIFICE", 1, at(8, 0));
     run_to(&mut w, 100);
     designate(&mut w, d1, a);
     designate(&mut w, d2, a);
@@ -222,8 +222,8 @@ fn the_sweep_finds_a_change_behind_unchanged_designators() {
 #[test]
 fn a_bomb_with_no_warhead_ends_without_a_blast() {
     let mut w = world(|r| r.sim.general.ivan_warhead = None);
-    let v = quiet(&mut w, Kind::Vehicle, "VICT", 1, at(0, 0));
-    let near = quiet(&mut w, Kind::Vehicle, "VICT", 1, at(1, 0));
+    let v = quiet(&mut w, Kind::Vehicle, "QUARRY", 1, at(0, 0));
+    let near = quiet(&mut w, Kind::Vehicle, "QUARRY", 1, at(1, 0));
     let p = quiet(&mut w, Kind::Infantry, "BOMBER", 0, at(-8, -8));
     assert!(shoot(&mut w, p, v));
     let t = w.obj(v).unwrap().combat.bomb.expect("planted").planted;
@@ -240,8 +240,8 @@ fn a_bomb_with_no_warhead_ends_without_a_blast() {
 #[test]
 fn a_suicide_without_a_demolition_warhead_still_dies_and_its_death_weapon_fires() {
     let mut w = world(|r| r.sim.general.c4_warhead = None);
-    let k = quiet(&mut w, Kind::Infantry, "KAMI", 0, at(0, 0));
-    let near = quiet(&mut w, Kind::Vehicle, "VICT", 1, at(1, 0));
+    let k = quiet(&mut w, Kind::Infantry, "KAMIKAZEMAN", 0, at(0, 0));
+    let near = quiet(&mut w, Kind::Vehicle, "QUARRY", 1, at(1, 0));
     assert!(glasnost_sim::combat::fire::shot(
         &mut w,
         k,
