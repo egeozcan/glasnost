@@ -64,6 +64,7 @@ pub mod native {
     use std::time::Duration;
 
     use tungstenite::client::IntoClientRequest;
+    use tungstenite::handshake::client::Request;
     use tungstenite::protocol::CloseFrame;
     use tungstenite::protocol::frame::coding::CloseCode;
     use tungstenite::stream::MaybeTlsStream;
@@ -175,19 +176,14 @@ pub mod native {
                 }
                 Ok(Message::Close(frame)) => {
                     let _ = socket.flush();
-                    return frame.map_or_else(
-                        || "the relay closed the connection".to_owned(),
-                        |f| f.reason.to_string(),
-                    );
+                    return close_reason(frame);
                 }
                 // Pings are answered by tungstenite on the next flush; text
                 // and oversized messages are not ours.
                 Ok(_) => {
                     let _ = socket.flush();
                 }
-                Err(Error::Io(e))
-                    if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) =>
-                {
+                Err(Error::Io(e)) if retryable(e.kind()) => {
                     if let Err(e) = socket.flush() {
                         return ended(&e);
                     }
@@ -206,6 +202,21 @@ pub mod native {
             return tungstenite::connect(url).map(|(s, _)| s);
         };
         let request = url.into_client_request()?;
+        let (host, port) = host_port(&request)?;
+        let stream = TcpStream::connect((host.as_str(), port)).map_err(Error::Io)?;
+        let _ = stream.set_nodelay(true);
+        tungstenite::client_tls_with_config(request, stream, None, Some(Connector::Rustls(config)))
+            .map(|(s, _)| s)
+            .map_err(|e| match e {
+                tungstenite::HandshakeError::Failure(e) => e,
+                tungstenite::HandshakeError::Interrupted(_) => {
+                    Error::Io(ErrorKind::Interrupted.into())
+                }
+            })
+    }
+
+    /// The host and port a request connects to.
+    pub(super) fn host_port(request: &Request) -> Result<(String, u16), Error> {
         let host = request
             .uri()
             .host()
@@ -220,16 +231,21 @@ pub mod native {
                 } else {
                     80
                 });
-        let stream = TcpStream::connect((host, port)).map_err(Error::Io)?;
-        let _ = stream.set_nodelay(true);
-        tungstenite::client_tls_with_config(request, stream, None, Some(Connector::Rustls(config)))
-            .map(|(s, _)| s)
-            .map_err(|e| match e {
-                tungstenite::HandshakeError::Failure(e) => e,
-                tungstenite::HandshakeError::Interrupted(_) => {
-                    Error::Io(ErrorKind::Interrupted.into())
-                }
-            })
+        Ok((host.to_owned(), port))
+    }
+
+    /// An I/O error the socket thread waits out and tries again: the poll
+    /// timeout.
+    pub(super) fn retryable(kind: ErrorKind) -> bool {
+        matches!(kind, ErrorKind::WouldBlock | ErrorKind::TimedOut)
+    }
+
+    /// Why the relay closed the link, from its close frame.
+    pub(super) fn close_reason(frame: Option<CloseFrame>) -> String {
+        frame.map_or_else(
+            || "the relay closed the connection".to_owned(),
+            |f| f.reason.to_string(),
+        )
     }
 
     fn ended(e: &Error) -> String {
@@ -247,8 +263,7 @@ pub mod native {
         // Let the close frame leave and the relay's answer come, briefly.
         for _ in 0..50 {
             match socket.read() {
-                Err(Error::Io(e))
-                    if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
+                Err(Error::Io(e)) if retryable(e.kind()) => {}
                 Err(_) => break,
                 Ok(_) => {}
             }
