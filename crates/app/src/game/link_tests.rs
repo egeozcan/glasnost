@@ -97,6 +97,113 @@ fn a_wss_link_to_a_server_it_trusts_carries_messages_both_ways() {
     server.join().expect("the server ends");
 }
 
+/// #501: a signal that interrupts a read (EINTR) is waited out like the
+/// poll timeout, never the end of the link.
+#[test]
+fn an_interrupted_read_is_tried_again() {
+    use std::io::ErrorKind;
+    assert!(native::retryable(ErrorKind::WouldBlock));
+    assert!(native::retryable(ErrorKind::TimedOut));
+    assert!(native::retryable(ErrorKind::Interrupted));
+    assert!(!native::retryable(ErrorKind::ConnectionReset));
+}
+
+/// #501: an IPv6 literal connects without its brackets.
+#[test]
+fn an_ipv6_relay_address_loses_its_brackets() {
+    use tungstenite::client::IntoClientRequest;
+    let at = |url: &str| native::host_port(&url.into_client_request().expect("a request"));
+    assert_eq!(at("wss://[::1]:8787/").ok(), Some(("::1".to_owned(), 8787)));
+    assert_eq!(at("ws://[::1]/").ok(), Some(("::1".to_owned(), 80)));
+    assert_eq!(
+        at("wss://relay.example/").ok(),
+        Some(("relay.example".to_owned(), 443))
+    );
+}
+
+/// #501: a close frame with no reason still says why.
+#[test]
+fn a_close_with_no_reason_says_the_relay_closed() {
+    use tungstenite::protocol::CloseFrame;
+    use tungstenite::protocol::frame::coding::CloseCode;
+    let empty = Some(CloseFrame {
+        code: CloseCode::Normal,
+        reason: "".into(),
+    });
+    assert_eq!(
+        native::close_reason(empty),
+        "the relay closed the connection"
+    );
+    assert_eq!(
+        native::close_reason(None),
+        "the relay closed the connection"
+    );
+    let full = Some(CloseFrame {
+        code: CloseCode::Normal,
+        reason: "full".into(),
+    });
+    assert_eq!(native::close_reason(full), "full");
+}
+
+/// #501: a relay that takes the connection and never answers the
+/// handshake cannot hold the link: closing it ends it.
+#[test]
+fn closing_a_link_whose_handshake_stalls_ends_it() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("a free port");
+    let port = listener.local_addr().expect("an address").port();
+    let (accepted, took) = std::sync::mpsc::channel();
+    let (done, finish) = std::sync::mpsc::channel::<()>();
+    let server = std::thread::spawn(move || {
+        // Takes the connection, says nothing until the test ends.
+        let held = listener.accept().expect("a client");
+        let _ = accepted.send(());
+        let _ = finish.recv();
+        drop(held);
+    });
+    let mut link = native::connect(&format!("ws://127.0.0.1:{port}/"));
+    took.recv_timeout(Duration::from_secs(10))
+        .expect("the link connects");
+    assert_eq!(link.state(), LinkState::Connecting);
+    link.close();
+    let end = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < end && link.state() == LinkState::Connecting {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let state = link.state();
+    let _ = done.send(());
+    server.join().expect("the server ends");
+    assert!(
+        matches!(state, LinkState::Closed(_)),
+        "still {state:?} after the close"
+    );
+}
+
+/// #501: a relay that never answers the handshake is given up when the
+/// time to open runs out, without a close.
+#[test]
+fn a_handshake_that_never_comes_runs_out_of_time() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("a free port");
+    let port = listener.local_addr().expect("an address").port();
+    let (done, finish) = std::sync::mpsc::channel::<()>();
+    let server = std::thread::spawn(move || {
+        let held = listener.accept().expect("a client");
+        let _ = finish.recv();
+        drop(held);
+    });
+    let mut link = native::connect_within(
+        &format!("ws://127.0.0.1:{port}/"),
+        None,
+        Duration::from_millis(200),
+    );
+    let got = wait_for(&mut link);
+    let _ = done.send(());
+    server.join().expect("the server ends");
+    match got {
+        Err(LinkState::Closed(why)) => assert!(why.contains("in time"), "{why}"),
+        other => panic!("expected the time to run out, got {other:?}"),
+    }
+}
+
 #[test]
 fn a_wss_link_refuses_a_certificate_the_system_does_not_trust() {
     let (port, server) = echo_server();

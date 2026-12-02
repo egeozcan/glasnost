@@ -18,15 +18,40 @@
 //! soak's wasm client, `glasnost-headless-web`, M9 N6) the crate is only its
 //! WebSocket link and its report download.
 //!
-//! On native targets this crate is empty so that the whole workspace builds
-//! and tests with plain `cargo`.
+//! On native targets this crate is only its browser-free bookkeeping
+//! ([`described`]), so that the whole workspace builds and tests with plain
+//! `cargo`.
 
+pub mod described;
 #[cfg(target_arch = "wasm32")]
 pub mod download;
 #[cfg(target_arch = "wasm32")]
 pub mod rtc;
 #[cfg(target_arch = "wasm32")]
 pub mod socket;
+
+/// The game's way to open direct links, given whether this browser has
+/// WebRTC: the page passes `rtc::available()` and `rtc::open`. Without
+/// WebRTC there are none, so the game declines its peers' offers (as
+/// `glasnost-headless-web` does under node) instead of opening attempts
+/// that close at once and retry all game.
+// design: net (#503)
+pub fn direct_links<T>(available: bool, open: T) -> Option<T> {
+    available.then_some(open)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// #503: a browser without WebRTC makes no direct links at all, so the
+    /// game declines the peers' offers instead of failing every attempt.
+    #[test]
+    fn a_browser_without_webrtc_makes_no_direct_links() {
+        assert_eq!(direct_links(true, 7), Some(7));
+        assert_eq!(direct_links(false, 7), None);
+    }
+}
 
 #[cfg(all(target_arch = "wasm32", feature = "start"))]
 mod web {
@@ -79,7 +104,10 @@ mod web {
                 exit_after_frames: None,
                 relay: Some(param("relay")).filter(|r| !r.is_empty()),
                 connect: Some(crate::socket::connect),
-                direct: Some(crate::rtc::open),
+                direct: crate::direct_links::<glasnost_app::game::direct::OpenPairFn>(
+                    crate::rtc::available(),
+                    crate::rtc::open,
+                ),
                 relay_only: param("direct") == "off",
                 ice: Some(param("ice")).filter(|i| !i.trim().is_empty()),
                 report: Some(crate::download::save),

@@ -1,13 +1,12 @@
 //! The native client's direct link to one other peer (M9 N7): a WebRTC
-//! data channel through `matchbox_socket` and webrtc-rs, signalled through
-//! the relay's WebSocket.
+//! data channel through webrtc-rs, signalled through the relay's
+//! WebSocket.
 //!
 //! One [`Pair`] is one attempt at a link between two peers of a game. The
 //! client (`glasnost-app`, `game::direct`) carries its offer, answer and ICE
 //! candidates ([`Signal`]) through the relay as lobby messages and moves
 //! packets; this crate never opens a connection to a signalling server of
-//! its own: matchbox's signaller is replaced by two in-process queues, so
-//! its WebSocket client is compiled but never used.
+//! its own.
 //!
 //! The channel is unordered and unreliable (negotiated id 0, no
 //! retransmits): a lost packet is not sent again, because every frame
@@ -15,33 +14,41 @@
 //! (`glasnost_net::session`, N7).
 //!
 //! ICE: only the servers of [`Ice`], none by default (host candidates: a
-//! link forms on a LAN or loopback, or not at all). matchbox's own default
-//! (two public STUN servers) is never used, so nothing here contacts a
-//! server the person did not name. webrtc-rs answers multicast DNS queries
-//! for `.local` candidates on the local network only.
+//! link forms on a LAN or loopback, or not at all), so nothing here
+//! contacts a server the person did not name. webrtc-rs answers multicast
+//! DNS queries for `.local` candidates on the local network only.
+//! Candidates are the JSON of an `RTCIceCandidateInit`, as browsers give
+//! them. Our candidates wait until the peer's description is set here, and
+//! the peer's wait until it is set too.
 //!
-//! Each attempt runs matchbox's message loop on its own thread under
-//! `catch_unwind`: a peer's hostile SDP that makes the loop panic ends that
-//! attempt only. The webrtc-rs side runs on the tokio runtime that
-//! matchbox's `async-compat` starts once per process. Our own netcode; no
-//! spec applies.
+//! Each attempt is one task on a small tokio runtime the crate starts once
+//! per process, under `catch_unwind`: a peer's hostile SDP that makes
+//! webrtc-rs panic ends that attempt only. However the attempt ends, by
+//! [`Pair::close`], by dropping the pair, by an error or by a panic, the
+//! task closes its `RTCPeerConnection`, which closes the attempt's UDP
+//! sockets and stops its ICE and DTLS tasks (#498: dropping the
+//! connection alone left them running). Our own netcode; no spec applies.
 
 #![cfg(not(target_arch = "wasm32"))]
 
 use std::collections::VecDeque;
-use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::{Arc, Mutex};
+use std::panic::AssertUnwindSafe;
+use std::sync::{Arc, Mutex, OnceLock};
 
-use futures::StreamExt;
-use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
-use futures::channel::oneshot;
-use futures::future::{Either, select};
+use bytes::Bytes;
+use futures::FutureExt;
 use glasnost_net::lobby::Signal;
-use matchbox_socket::async_trait::async_trait;
-use matchbox_socket::{
-    ChannelConfig, PeerEvent, PeerId, PeerRequest, PeerSignal, PeerState, RtcIceServerConfig,
-    SignalingError, Signaller, SignallerBuilder, WebRtcSocket,
-};
+use tokio::runtime::Runtime;
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use webrtc::api::APIBuilder;
+use webrtc::data_channel::RTCDataChannel;
+use webrtc::data_channel::data_channel_init::RTCDataChannelInit;
+use webrtc::ice_transport::ice_candidate::RTCIceCandidateInit;
+use webrtc::ice_transport::ice_server::RTCIceServer;
+use webrtc::peer_connection::RTCPeerConnection;
+use webrtc::peer_connection::configuration::RTCConfiguration;
+use webrtc::peer_connection::peer_connection_state::RTCPeerConnectionState;
+use webrtc::peer_connection::sdp::session_description::RTCSessionDescription;
 
 /// The largest packet a link sends or takes: a lockstep frames message is
 /// far smaller; anything larger is dropped.
@@ -53,6 +60,16 @@ pub const MAX_PACKET: usize = 16 * 1024;
 /// (matching the browser link's cap).
 // nocite: our own netcode
 pub const MAX_INBOX: usize = 1024;
+
+/// The peer's candidates that may wait for its description; any more are
+/// dropped (the client passes at most 40 signals an attempt anyway).
+// design: net (#498)
+const MAX_EARLY: usize = 64;
+
+/// The runtime's worker threads: the links of one game are a few data
+/// channels at a few dozen packets a second.
+// design: net (#498)
+const WORKERS: usize = 2;
 
 /// The ICE servers of a link: STUN or TURN URLs (`stun:host:port`,
 /// `turn:host:port`), with the TURN server's user and password. None by
@@ -78,66 +95,65 @@ pub enum State {
     Closed(String),
 }
 
-/// This end's id in matchbox's terms; the ids never leave the process.
-const ME: u128 = 1; // nocite: our own netcode (any two distinct ids)
-/// The other end's id.
-const PEER: u128 = 2; // nocite: our own netcode
-
-/// The signaller matchbox's message loop talks to: what the peer sent
-/// (through the relay) comes in, what is for the peer goes out.
-struct Queues {
-    from_peer: UnboundedReceiver<PeerEvent>,
-    to_peer: UnboundedSender<PeerRequest>,
+/// What the pair asks of its task.
+enum Cmd {
+    Signal(Signal),
+    Send(Vec<u8>),
 }
 
-#[async_trait]
-impl Signaller for Queues {
-    async fn send(&mut self, request: PeerRequest) -> Result<(), SignalingError> {
-        // A request after the pair is gone has nobody to go to.
-        let _ = self.to_peer.unbounded_send(request);
-        Ok(())
-    }
-
-    async fn next_message(&mut self) -> Result<PeerEvent, SignalingError> {
-        self.from_peer
-            .next()
-            .await
-            .ok_or(SignalingError::StreamExhausted)
-    }
+/// What the task and webrtc-rs's callbacks leave for the pair.
+#[derive(Default)]
+struct Shared {
+    /// Signals for the peer, oldest first.
+    out: VecDeque<Signal>,
+    /// Our candidates, until the peer's description is set.
+    held: Vec<Signal>,
+    /// The peer's description is set: our candidates go out at once.
+    sending: bool,
+    /// The data channel opened.
+    open: bool,
+    /// Packets that arrived.
+    inbox: VecDeque<Vec<u8>>,
+    /// Why the attempt ended, once it has.
+    ended: Option<String>,
 }
 
-/// Hands matchbox the one signaller of an attempt.
-struct Once(Mutex<Option<Queues>>);
-
-impl std::fmt::Debug for Once {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("Once")
-    }
-}
-
-#[async_trait]
-impl SignallerBuilder for Once {
-    async fn new_signaller(
-        &self,
-        _attempts: Option<u16>,
-        _url: String,
-    ) -> Result<Box<dyn Signaller>, SignalingError> {
-        let q = self.0.lock().ok().and_then(|mut g| g.take());
-        match q {
-            Some(q) => Ok(Box::new(q)),
-            None => Err(SignalingError::StreamExhausted),
+impl Shared {
+    fn end(&mut self, why: String) {
+        if self.ended.is_none() {
+            self.ended = Some(why);
         }
     }
 }
 
+fn lock(s: &Mutex<Shared>) -> std::sync::MutexGuard<'_, Shared> {
+    // A panic while the lock was held leaves plain queues behind: still
+    // usable.
+    s.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// The runtime every attempt of the process runs on, started at the first
+/// attempt.
+fn runtime() -> Result<&'static Runtime, String> {
+    static RT: OnceLock<Result<Runtime, String>> = OnceLock::new();
+    RT.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(WORKERS)
+            .thread_name("glasnost-rtc")
+            .enable_all()
+            .build()
+            .map_err(|e| e.to_string())
+    })
+    .as_ref()
+    .map_err(Clone::clone)
+}
+
 /// One attempt at a direct link to one peer.
 pub struct Pair {
-    socket: Option<WebRtcSocket>,
-    to_loop: UnboundedSender<PeerEvent>,
-    from_loop: UnboundedReceiver<PeerRequest>,
-    stop: Option<oneshot::Sender<()>>,
-    /// Why the message loop ended, once it has.
-    ended: Arc<Mutex<Option<String>>>,
+    /// The task's queue; dropping it ends the task, which closes the
+    /// connection.
+    to_task: Option<UnboundedSender<Cmd>>,
+    shared: Arc<Mutex<Shared>>,
     state: State,
     inbox: VecDeque<Vec<u8>>,
 }
@@ -146,54 +162,23 @@ impl Pair {
     /// Starts an attempt: the offering end (the lower slot) makes the offer
     /// at once, the other waits for it.
     pub fn open(ice: &Ice, offerer: bool) -> Self {
-        let (to_loop, from_peer) = unbounded();
-        let (to_peer, from_loop) = unbounded();
-        let me = PeerId(uuid::Uuid::from_u128(ME));
-        let _ = to_loop.unbounded_send(PeerEvent::IdAssigned(me));
-        if offerer {
-            let _ = to_loop.unbounded_send(PeerEvent::NewPeer(peer()));
-        }
-        let queues = Queues { from_peer, to_peer };
-        let (socket, run) = WebRtcSocket::builder("glasnost:")
-            .signaller_builder(Arc::new(Once(Mutex::new(Some(queues)))))
-            .ice_server(RtcIceServerConfig {
-                urls: ice.urls.clone(),
-                username: ice.username.clone(),
-                credential: ice.credential.clone(),
-            })
-            .reconnect_attempts(None)
-            .signaling_keep_alive_interval(None)
-            .add_channel(ChannelConfig::unreliable())
-            .build();
-        let ended = Arc::new(Mutex::new(None));
-        let (stop, stopped) = oneshot::channel::<()>();
-        let shared = Arc::clone(&ended);
-        let spawned = std::thread::Builder::new()
-            .name("glasnost-rtc".into())
-            .spawn(move || {
-                let r = catch_unwind(AssertUnwindSafe(move || {
-                    futures::executor::block_on(select(run, stopped))
-                }));
-                let why = match r {
-                    Ok(Either::Left((Ok(()), _))) => "the link's loop ended".to_owned(),
-                    Ok(Either::Left((Err(e), _))) => format!("the link failed: {e}"),
-                    Ok(Either::Right(_)) => "closed".to_owned(),
-                    Err(_) => "the link's loop failed on what the peer sent".to_owned(),
-                };
-                if let Ok(mut g) = shared.lock() {
-                    *g = Some(why);
-                }
-            });
-        let state = match spawned {
-            Ok(_) => State::Connecting,
-            Err(e) => State::Closed(format!("no thread for the link: {e}")),
+        let shared = Arc::new(Mutex::new(Shared::default()));
+        let (to_task, from_pair) = unbounded_channel();
+        let state = match runtime() {
+            Ok(rt) => {
+                rt.spawn(attempt(
+                    ice.clone(),
+                    offerer,
+                    from_pair,
+                    Arc::clone(&shared),
+                ));
+                State::Connecting
+            }
+            Err(e) => State::Closed(format!("no runtime for the link: {e}")),
         };
         Self {
-            socket: Some(socket),
-            to_loop,
-            from_loop,
-            stop: Some(stop),
-            ended,
+            to_task: Some(to_task),
+            shared,
             state,
             inbox: VecDeque::new(),
         }
@@ -201,66 +186,40 @@ impl Pair {
 
     /// Takes a signal the peer sent through the relay.
     pub fn signal(&mut self, s: Signal) {
-        let data = match s {
-            Signal::Offer(sdp) => PeerSignal::Offer(sdp),
-            Signal::Answer(sdp) => PeerSignal::Answer(sdp),
-            Signal::Candidate(c) => PeerSignal::IceCandidate(c),
-            // The pair takes a decline itself (app::game::direct); a link
-            // never sees one.
-            Signal::Decline => return,
-        };
-        let _ = self.to_loop.unbounded_send(PeerEvent::Signal {
-            sender: peer(),
-            data,
-        });
+        // The pair takes a decline itself (app::game::direct); a link
+        // never sees one.
+        if matches!(s, Signal::Decline) {
+            return;
+        }
+        if let Some(t) = &self.to_task {
+            let _ = t.send(Cmd::Signal(s));
+        }
     }
 
     /// The next signal for the peer, to send through the relay.
     pub fn take_signal(&mut self) -> Option<Signal> {
-        while let Ok(r) = self.from_loop.try_recv() {
-            if let PeerRequest::Signal { data, .. } = r {
-                return Some(match data {
-                    PeerSignal::Offer(sdp) => Signal::Offer(sdp),
-                    PeerSignal::Answer(sdp) => Signal::Answer(sdp),
-                    PeerSignal::IceCandidate(c) => Signal::Candidate(c),
-                });
-            }
-        }
-        None
+        lock(&self.shared).out.pop_front()
     }
 
-    /// Looks at the loop and the channel: the state changes, and what
+    /// Looks at the task and the channel: the state changes, and what
     /// arrived is kept for [`Pair::recv`].
     pub fn poll(&mut self) {
         if matches!(self.state, State::Closed(_)) {
             return;
         }
-        let ended = self.ended.lock().ok().and_then(|g| g.clone());
-        if let Some(why) = ended {
-            return self.end(why);
-        }
-        let Some(socket) = self.socket.as_mut() else {
-            return self.end("closed".into());
+        let ended = {
+            let mut s = lock(&self.shared);
+            while let Some(p) = s.inbox.pop_front() {
+                if self.inbox.len() < MAX_INBOX {
+                    self.inbox.push_back(p);
+                }
+            }
+            if s.open && self.state == State::Connecting {
+                self.state = State::Open;
+            }
+            s.ended.clone()
         };
-        match socket.try_update_peers() {
-            Ok(changes) => {
-                for (_, s) in changes {
-                    self.state = match s {
-                        PeerState::Connected => State::Open,
-                        PeerState::Disconnected => State::Closed("the peer's link closed".into()),
-                    };
-                }
-            }
-            Err(_) => return self.end("the link's loop ended".into()),
-        }
-        if let Ok(ch) = socket.get_channel_mut(0) {
-            for (_, p) in ch.receive() {
-                if p.len() <= MAX_PACKET && self.inbox.len() < MAX_INBOX {
-                    self.inbox.push_back(p.into_vec());
-                }
-            }
-        }
-        if let State::Closed(why) = self.state.clone() {
+        if let Some(why) = ended {
             self.end(why);
         }
     }
@@ -275,10 +234,12 @@ impl Pair {
         if self.state != State::Open || bytes.len() > MAX_PACKET {
             return;
         }
-        if let Some(ch) = self.socket.as_mut().and_then(|s| s.get_channel_mut(0).ok())
-            && ch.try_send(bytes.into_boxed_slice(), peer()).is_err()
-        {
-            self.end("the link's loop ended".into());
+        let sent = self
+            .to_task
+            .as_ref()
+            .is_some_and(|t| t.send(Cmd::Send(bytes)).is_ok());
+        if !sent {
+            self.end("the link's task ended".into());
         }
     }
 
@@ -287,17 +248,14 @@ impl Pair {
         self.inbox.pop_front()
     }
 
-    /// Ends the attempt: the loop stops and the connection goes.
+    /// Ends the attempt: the task closes the connection and its sockets.
     pub fn close(&mut self) {
         self.end("closed".into());
     }
 
     fn end(&mut self, why: String) {
-        if let Some(stop) = self.stop.take() {
-            let _ = stop.send(());
-        }
-        self.to_loop.close_channel();
-        self.socket = None;
+        // The task sees its queue close, closes the connection and ends.
+        self.to_task = None;
         if !matches!(self.state, State::Closed(_)) {
             self.state = State::Closed(why);
         }
@@ -310,6 +268,182 @@ impl Drop for Pair {
     }
 }
 
-fn peer() -> PeerId {
-    PeerId(uuid::Uuid::from_u128(PEER))
+/// One attempt's task: builds the connection, runs the handshake and the
+/// channel until the pair goes, then always closes the connection.
+async fn attempt(
+    ice: Ice,
+    offerer: bool,
+    mut from_pair: UnboundedReceiver<Cmd>,
+    shared: Arc<Mutex<Shared>>,
+) {
+    let mut pc: Option<Arc<RTCPeerConnection>> = None;
+    let run = AssertUnwindSafe(drive(&ice, offerer, &mut from_pair, &shared, &mut pc))
+        .catch_unwind()
+        .await;
+    let why = match run {
+        Ok(Ok(())) => "closed".to_owned(),
+        Ok(Err(e)) => format!("the link failed: {e}"),
+        Err(_) => "the link failed on what the peer sent".to_owned(),
+    };
+    lock(&shared).end(why);
+    if let Some(pc) = pc {
+        // Closing may itself meet the state a panic left; the attempt is
+        // over either way.
+        let _ = AssertUnwindSafe(pc.close()).catch_unwind().await;
+    }
+}
+
+/// The connection's settings: our ICE servers only.
+fn configuration(ice: &Ice) -> RTCConfiguration {
+    let ice_servers = if ice.urls.is_empty() {
+        Vec::new()
+    } else {
+        vec![RTCIceServer {
+            urls: ice.urls.clone(),
+            username: ice.username.clone().unwrap_or_default(),
+            credential: ice.credential.clone().unwrap_or_default(),
+        }]
+    };
+    RTCConfiguration {
+        ice_servers,
+        ..Default::default()
+    }
+}
+
+async fn drive(
+    ice: &Ice,
+    offerer: bool,
+    from_pair: &mut UnboundedReceiver<Cmd>,
+    shared: &Arc<Mutex<Shared>>,
+    slot: &mut Option<Arc<RTCPeerConnection>>,
+) -> Result<(), webrtc::Error> {
+    let api = APIBuilder::new().build();
+    let pc = Arc::new(api.new_peer_connection(configuration(ice)).await?);
+    *slot = Some(Arc::clone(&pc));
+    let s = Arc::clone(shared);
+    pc.on_ice_candidate(Box::new(move |c| {
+        if let Some(json) = c
+            .and_then(|c| c.to_json().ok())
+            .and_then(|c| serde_json::to_string(&c).ok())
+        {
+            let mut s = lock(&s);
+            if s.sending {
+                s.out.push_back(Signal::Candidate(json));
+            } else {
+                s.held.push(Signal::Candidate(json));
+            }
+        }
+        Box::pin(async {})
+    }));
+    let s = Arc::clone(shared);
+    pc.on_peer_connection_state_change(Box::new(move |st| {
+        if st == RTCPeerConnectionState::Failed {
+            lock(&s).end("the connection failed".into());
+        }
+        Box::pin(async {})
+    }));
+    let dc = channel(&pc, shared).await?;
+    if offerer {
+        let offer = pc.create_offer(None).await?;
+        let sdp = offer.sdp.clone();
+        pc.set_local_description(offer).await?;
+        lock(shared).out.push_back(Signal::Offer(sdp));
+    }
+    let mut described = false;
+    let mut early: Vec<RTCIceCandidateInit> = Vec::new();
+    while let Some(cmd) = from_pair.recv().await {
+        match cmd {
+            Cmd::Send(b) => {
+                // An unreliable channel: a packet it cannot take is lost.
+                let _ = dc.send(&Bytes::from(b)).await;
+            }
+            Cmd::Signal(Signal::Offer(sdp)) if !offerer && !described => {
+                pc.set_remote_description(RTCSessionDescription::offer(sdp)?)
+                    .await?;
+                let answer = pc.create_answer(None).await?;
+                // The answer goes before any of our candidates.
+                lock(shared)
+                    .out
+                    .push_back(Signal::Answer(answer.sdp.clone()));
+                pc.set_local_description(answer).await?;
+                described = true;
+                described_now(&pc, shared, &mut early).await;
+            }
+            Cmd::Signal(Signal::Answer(sdp)) if offerer && !described => {
+                pc.set_remote_description(RTCSessionDescription::answer(sdp)?)
+                    .await?;
+                described = true;
+                described_now(&pc, shared, &mut early).await;
+            }
+            Cmd::Signal(Signal::Candidate(json)) => {
+                // A candidate that does not parse, or that ICE refuses, is
+                // skipped: others may still link.
+                if let Ok(c) = serde_json::from_str::<RTCIceCandidateInit>(&json) {
+                    if described {
+                        let _ = pc.add_ice_candidate(c).await;
+                    } else if early.len() < MAX_EARLY {
+                        early.push(c);
+                    }
+                }
+            }
+            // A second offer or answer, one for the other side, or a
+            // decline: nothing to do.
+            Cmd::Signal(_) => {}
+        }
+    }
+    Ok(())
+}
+
+/// The peer's description is set: our held candidates go out, and the
+/// peer's early ones go in.
+async fn described_now(
+    pc: &RTCPeerConnection,
+    shared: &Mutex<Shared>,
+    early: &mut Vec<RTCIceCandidateInit>,
+) {
+    {
+        let mut s = lock(shared);
+        s.sending = true;
+        let held = std::mem::take(&mut s.held);
+        s.out.extend(held);
+    }
+    for c in early.drain(..) {
+        let _ = pc.add_ice_candidate(c).await;
+    }
+}
+
+/// The negotiated data channel, id 0, unordered with no retransmits (the
+/// browser link's settings).
+async fn channel(
+    pc: &RTCPeerConnection,
+    shared: &Arc<Mutex<Shared>>,
+) -> Result<Arc<RTCDataChannel>, webrtc::Error> {
+    let init = RTCDataChannelInit {
+        ordered: Some(false),
+        max_retransmits: Some(0),
+        negotiated: Some(0),
+        ..Default::default()
+    };
+    let dc = pc.create_data_channel("glasnost", Some(init)).await?;
+    let s = Arc::clone(shared);
+    dc.on_open(Box::new(move || {
+        lock(&s).open = true;
+        Box::pin(async {})
+    }));
+    let s = Arc::clone(shared);
+    dc.on_close(Box::new(move || {
+        lock(&s).end("the peer's link closed".into());
+        Box::pin(async {})
+    }));
+    let s = Arc::clone(shared);
+    dc.on_message(Box::new(move |m| {
+        if m.data.len() <= MAX_PACKET {
+            let mut s = lock(&s);
+            if s.inbox.len() < MAX_INBOX {
+                s.inbox.push_back(m.data.to_vec());
+            }
+        }
+        Box::pin(async {})
+    }));
+    Ok(dc)
 }

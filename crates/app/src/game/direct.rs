@@ -61,8 +61,9 @@ pub const RETRY_MS: u64 = 15_000;
 // nocite: our own netcode (two minutes: a pair that never connects costs a signal burst that often)
 pub const RETRY_MAX_MS: u64 = 120_000;
 
-/// The most signals one attempt sends; a stack that wants more gives the
-/// attempt up (the relay's signal budget is for all of a peer's pairs).
+/// The most signals one attempt sends; any more are dropped, and the
+/// attempt goes on with what was sent (the relay's signal budget is for
+/// all of a peer's pairs; #500).
 // nocite: our own netcode (an offer and a few dozen candidates)
 pub const MAX_SIGNALS: u32 = 40;
 
@@ -210,7 +211,7 @@ pub fn platform_direct() -> Option<OpenPair> {
     }
 }
 
-/// The native direct link: `glasnost-rtc`'s matchbox socket.
+/// The native direct link: `glasnost-rtc`'s webrtc-rs connection.
 #[cfg(not(target_arch = "wasm32"))]
 pub mod native {
     use glasnost_net::lobby::Signal;
@@ -313,7 +314,7 @@ struct Peer {
     /// Signals that came while the slot was not playing here (yet): a
     /// rejoined peer may be readmitted on its side a moment before this
     /// one's; they are taken once it plays, if not older than a connect
-    /// timeout. At most [`MAX_SIGNALS`].
+    /// timeout. At most [`MAX_SIGNALS`], from the newest offer on (#504).
     early: VecDeque<(u64, u32, Signal)>,
     stats: PairStats,
 }
@@ -641,10 +642,17 @@ impl Mesh {
             return;
         };
         if !ls.direct_ok(from) {
-            if p.early.len() >= MAX_SIGNALS as usize {
-                p.early.pop_front();
+            // An offer starts the queue afresh: what came before it is of
+            // an attempt it replaces, maybe of a process that is gone and
+            // numbered the same (a rejoined peer counts from 1 again). A
+            // full queue takes no more, so an offer is never pushed out
+            // by its own candidates (#504).
+            if matches!(s, Signal::Offer(_)) {
+                p.early.clear();
             }
-            p.early.push_back((now, attempt, s));
+            if p.early.len() < MAX_SIGNALS as usize {
+                p.early.push_back((now, attempt, s));
+            }
             return;
         }
         p.signal_in(now, &open, &self.direct, me, from, attempt, s);
@@ -694,20 +702,19 @@ impl Mesh {
                 continue;
             };
             link.poll(now);
+            // Past the cap, signals are dropped, never the attempt: a host
+            // with many interfaces gathers more candidates than the cap,
+            // and the first ones may already have linked (#500).
             while let Some(signal) = link.take_signal() {
-                p.signals += 1;
-                if p.signals > MAX_SIGNALS {
-                    break;
+                if p.signals >= MAX_SIGNALS {
+                    continue;
                 }
+                p.signals += 1;
                 self.signals.push(ToRelay::Signal {
                     to: slot,
                     attempt: p.attempt,
                     signal,
                 });
-            }
-            if p.signals > MAX_SIGNALS {
-                p.end(now, "too many signals", slot, &t);
-                continue;
             }
             match link.state() {
                 PairState::Connecting => {
@@ -1037,7 +1044,9 @@ pub mod fake {
             let mut s = self.net.0.borrow_mut();
             let me = self.id;
             match sig {
-                Signal::Offer(text) if !s.ends[me].offerer => {
+                // A second offer to an answered end is ignored, as real
+                // stacks do.
+                Signal::Offer(text) if !s.ends[me].offerer && s.ends[me].peer.is_none() => {
                     let Some(other) = text
                         .split_whitespace()
                         .last()
@@ -1076,7 +1085,178 @@ pub mod fake {
 
 #[cfg(test)]
 mod tests {
+    use glasnost_net::wire::{Body, Envelope};
+    use glasnost_net::{Config, Params, Phase, Slot, SlotKind, StartInfo};
+
     use super::*;
+
+    /// A two-person game, started on `me`'s side: both slots play.
+    // nocite: our own netcode (a test game)
+    fn running(me: u8) -> Session {
+        let info = StartInfo {
+            build: "test-build".into(),
+            rules_hash: "rules".into(),
+            map_hash: "map-0".into(),
+            setup_hash: "setup".into(),
+            seed: 7,
+            slots: (0..2)
+                .map(|i| Slot {
+                    house: i,
+                    kind: SlotKind::Human,
+                })
+                .collect(),
+            params: Params::default().sane(),
+        };
+        let mut s = Session::new(Config::new(33), info.clone(), me, 0).expect("slot");
+        let other = 1 - me;
+        let start = wire::encode(&Envelope {
+            from: other,
+            body: Body::Start(info),
+        });
+        s.receive(0, &start);
+        assert_eq!(s.phase(), Phase::Running);
+        s.take_events();
+        s
+    }
+
+    /// A link that is open at once and whose ICE keeps gathering: it has
+    /// `left` more candidates to send.
+    struct Gathering {
+        left: u32,
+    }
+
+    impl PairLink for Gathering {
+        fn poll(&mut self, _now_ms: u64) {}
+        fn state(&self) -> PairState {
+            PairState::Open
+        }
+        fn send(&mut self, _bytes: Vec<u8>) {}
+        fn recv(&mut self) -> Option<Vec<u8>> {
+            None
+        }
+        fn signal(&mut self, _s: Signal) {}
+        fn take_signal(&mut self) -> Option<Signal> {
+            self.left = self.left.checked_sub(1)?;
+            Some(Signal::Candidate(format!("{{\"n\":{}}}", self.left)))
+        }
+        fn close(&mut self) {}
+    }
+
+    /// #500: candidates past [`MAX_SIGNALS`] (a host with many interfaces)
+    /// are not passed on, and they never end the attempt: an open link
+    /// stays open.
+    #[test]
+    fn more_signals_than_the_cap_never_end_an_open_link() {
+        let ls = running(0);
+        let open: OpenPair = Rc::new(|_: &PairInfo| {
+            Box::new(Gathering {
+                left: MAX_SIGNALS + 10,
+            }) as Box<dyn PairLink>
+        });
+        let direct = Direct {
+            open: Some(open),
+            ..Direct::off()
+        };
+        let mut mesh = Mesh::new(0, &[0, 1], direct);
+        for now in [0, 10, 20] {
+            mesh.update(now, &ls);
+        }
+        let sent = mesh.take_signals();
+        assert_eq!(sent.len(), MAX_SIGNALS as usize, "the cap holds");
+        let stats = mesh.stats(20);
+        assert_eq!(stats.len(), 1);
+        let (slot, open, s) = &stats[0];
+        assert_eq!(*slot, 1);
+        assert!(open, "the link is still open: {s:?}");
+        assert_eq!((s.attempts, s.opened, s.failed, s.fallbacks), (1, 1, 0, 0));
+    }
+
+    /// The two-person game of [`running`] before it started on `me`'s
+    /// side: no other slot plays here yet.
+    fn waiting(me: u8) -> Session {
+        let info = StartInfo {
+            build: "test-build".into(),
+            rules_hash: "rules".into(),
+            map_hash: "map-0".into(),
+            setup_hash: "setup".into(),
+            seed: 7,
+            slots: (0..2)
+                .map(|i| Slot {
+                    house: i,
+                    kind: SlotKind::Human,
+                })
+                .collect(),
+            params: Params::default().sane(),
+        };
+        let s = Session::new(Config::new(33), info, me, 0).expect("slot"); // nocite: our own netcode (a test game)
+        assert_ne!(s.phase(), Phase::Running);
+        s
+    }
+
+    /// The signals an offering end of slot 0 to slot 1 sends first, from
+    /// a fresh process (attempt 1).
+    fn offerer_end(net: &fake::FakeNet) -> (Box<dyn PairLink>, Vec<Signal>) {
+        let mut end = (net.opener())(&PairInfo {
+            me: 0,
+            peer: 1,
+            offerer: true,
+            attempt: 1,
+            ice: Ice::default(),
+        });
+        let mut sent = Vec::new();
+        while let Some(s) = end.take_signal() {
+            sent.push(s);
+        }
+        (end, sent)
+    }
+
+    /// The answering end (slot 1) after the early signals, once slot 0
+    /// plays on its side: whether its link to slot 0 is open.
+    fn answered(net: &fake::FakeNet, early: Vec<Signal>) -> (bool, PairStats) {
+        let direct = Direct {
+            open: Some(net.opener()),
+            ..Direct::off()
+        };
+        let mut mesh = Mesh::new(1, &[0, 1], direct);
+        let idle = waiting(1);
+        for s in early {
+            mesh.signal_in(100, &idle, 0, 1, s);
+        }
+        let ls = running(1);
+        for now in [200, 300] {
+            mesh.update(now, &ls);
+        }
+        let (_, open, s) = mesh.stats(300).remove(0);
+        (open, s)
+    }
+
+    /// #504: a slot 0 that rejoined (a new process, attempt 1 again)
+    /// offered while slot 1 was not yet playing it, behind an offer of its
+    /// dead process with the same number: the newest offer wins.
+    #[test]
+    fn a_rejoined_offerers_early_offer_beats_its_dead_process() {
+        let net = fake::FakeNet::new(0);
+        let (mut dead, mut early) = offerer_end(&net);
+        dead.close();
+        let (_live, new) = offerer_end(&net);
+        early.extend(new);
+        let (open, s) = answered(&net, early);
+        assert!(open, "linked to the live process: {s:?}");
+        assert_eq!((s.attempts, s.opened, s.failed), (1, 1, 0));
+    }
+
+    /// #504: more early candidates than [`MAX_SIGNALS`] never push the
+    /// offer they belong to out.
+    #[test]
+    fn early_candidates_past_the_cap_never_push_their_offer_out() {
+        let net = fake::FakeNet::new(0);
+        let (_end, mut early) = offerer_end(&net);
+        for n in 0..MAX_SIGNALS + 5 {
+            early.push(Signal::Candidate(format!("{{\"n\":{n}}}")));
+        }
+        let (open, s) = answered(&net, early);
+        assert!(open, "the offer was kept: {s:?}");
+    }
 
     #[test]
     fn ice_servers_read_from_a_line_of_words() {

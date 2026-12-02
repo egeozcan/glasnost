@@ -27,6 +27,8 @@ use std::rc::Rc;
 use glasnost_app::game::direct::{PairInfo, PairLink, PairState};
 use glasnost_net::lobby::Signal;
 use wasm_bindgen::JsCast;
+
+use crate::described::Described;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::{JsFuture, spawn_local};
 use web_sys::{
@@ -55,9 +57,9 @@ struct Shared {
     inbox: VecDeque<Vec<u8>>,
     /// Signals for the peer.
     out: VecDeque<Signal>,
-    /// Whether the remote description is set (the peer's candidates may
+    /// The peer's description: taken, and set (the peer's candidates may
     /// be added).
-    remote: bool,
+    remote: Described,
     /// Whether this end's candidates may go: after the offer was answered,
     /// or after this end's answer.
     sending: bool,
@@ -124,7 +126,7 @@ pub fn open(info: &PairInfo) -> Box<dyn PairLink> {
         state: PairState::Connecting,
         inbox: VecDeque::new(),
         out: VecDeque::new(),
-        remote: false,
+        remote: Described::default(),
         sending: false,
         early: Vec::new(),
         local: Vec::new(),
@@ -272,7 +274,7 @@ fn run(
 fn remote_set(pc: &RtcPeerConnection, s: &Rc<RefCell<Shared>>) {
     let early = {
         let mut s = s.borrow_mut();
-        s.remote = true;
+        s.remote.set();
         std::mem::take(&mut s.early)
     };
     for c in early {
@@ -336,7 +338,7 @@ impl PairLink for WebPair {
         match sig {
             Signal::Offer(sdp) => {
                 // Only the answering end takes an offer, and only one.
-                if self.offerer || self.shared.borrow().remote {
+                if self.offerer || !self.shared.borrow_mut().remote.take() {
                     return;
                 }
                 let s = Rc::clone(&self.shared);
@@ -359,7 +361,7 @@ impl PairLink for WebPair {
                 });
             }
             Signal::Answer(sdp) => {
-                if !self.offerer || self.shared.borrow().remote {
+                if !self.offerer || !self.shared.borrow_mut().remote.take() {
                     return;
                 }
                 let s = Rc::clone(&self.shared);
@@ -374,7 +376,7 @@ impl PairLink for WebPair {
             }
             Signal::Candidate(json) => {
                 let mut s = self.shared.borrow_mut();
-                if s.remote {
+                if s.remote.is_set() {
                     drop(s);
                     add_candidate(&pc, &json);
                 } else if s.early.len() < MAX_INBOX {
