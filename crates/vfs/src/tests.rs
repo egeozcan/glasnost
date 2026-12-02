@@ -429,11 +429,22 @@ fn many_small_with_nested() -> Vec<u8> {
     mix(WriteLayout::Plain, &files)
 }
 
+/// One mounted archive: path, parent, depth, location and index.
+type Found = (String, Option<(ArchiveId, u32)>, u32, Location, MixIndex);
+
 /// What a mount found, comparable across sources.
-fn found(vfs: &Vfs) -> Vec<(String, Option<(ArchiveId, u32)>, u32, Location, MixIndex)> {
+fn found(vfs: &Vfs) -> Vec<Found> {
     vfs.archives()
         .iter()
-        .map(|a| (a.path.clone(), a.parent, a.depth, a.location, a.index.clone()))
+        .map(|a| {
+            (
+                a.path.clone(),
+                a.parent,
+                a.depth,
+                a.location,
+                a.index.clone(),
+            )
+        })
         .collect()
 }
 
