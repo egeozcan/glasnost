@@ -4217,7 +4217,11 @@ impl Live {
         // first image frame. That includes a building that needs an
         // engineer and is not manned: its *freeze-unpowered* slots are held
         // at the image frame they were created with (S-0108 claim 26) by
-        // the slot player, and its other slots play. One whose turret
+        // the slot player, and its other slots play. So is one that is not
+        // uncloaked, so that it is drawn by its cloak look (S-0516 claims 28
+        // and 29), and one with an occupant, so that it shows its occupied
+        // frame (S-0108 claim 2) even when its own house garrisons it (#527).
+        // One whose turret
         // facing (S-0105 claim 16) or animation-frame counter (S-0609 claim
         // 14) left its start value, or that unloads (S-0108 claims 22 and
         // 23), is drawn live from then on (#97).
@@ -4230,6 +4234,10 @@ impl Live {
                     o.on_map
                         && (self.map_start.get(code) != Some(&(o.owner, o.health))
                             || self.map_posed.contains(code)
+                            // spec: S-0516 claims 28 and 29 (a cloak state other than uncloaked: drawn by its look, and no shadow); design: render (#527)
+                            || o.cloak.state != glasnost_sim::cloak::CloakState::Uncloaked
+                            // spec: S-0108 Terms and claim 2 (occupied: at least one occupant; the occupiable frame); design: render (#527)
+                            || !o.structure.occupants.is_empty()
                             || self
                                 .slot_anims
                                 .get(id)
