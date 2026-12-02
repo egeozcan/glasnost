@@ -12,11 +12,13 @@ use std::rc::Rc;
 
 use super::*;
 use crate::game::link::{Link, LinkState};
+use crate::mapview::live::net_period_ms;
 use crate::settings::Rejoin;
 use glasnost_net::lobby::wire as lobby_wire;
 use glasnost_net::lobby::{
     Begin, Edit, FromRelay, MapChoice, MemberId, Offered, Part, Room, ToRelay,
 };
+use glasnost_net::wire::{self as game_wire, Body, Envelope, RELAY};
 use glasnost_ui::netmenu::NetHit;
 use glasnost_ui::setup::Setup;
 
@@ -310,4 +312,209 @@ fn a_rejoin_whose_game_sent_does_not_load_goes_back_to_the_multiplayer_screen() 
     c.update(10);
     c.net_menu(NetHit::Back);
     assert_eq!(c.shell.screen, Screen::Menu);
+}
+
+/// Hands the client a lockstep message of the relay's own.
+fn tell_lockstep(w: &Shared, body: Body) {
+    let bytes = game_wire::encode(&Envelope { from: RELAY, body });
+    w.borrow_mut().inbox.push_back(bytes);
+}
+
+/// How many of their sender's frames, from frame 0, the lockstep messages
+/// `msgs` carry at most.
+fn frames_in(msgs: &[Vec<u8>]) -> u32 {
+    msgs.iter()
+        .filter_map(|b| game_wire::decode(b).ok())
+        .filter_map(|e| match e.body {
+            Body::Frames(f) => Some(f.first + f.frames.len() as u32),
+            _ => None,
+        })
+        .max()
+        .unwrap_or(0)
+}
+
+/// The number of the frame in `msgs` that readmits `slot`, if one does.
+fn resume_frame(msgs: &[Vec<u8>], slot: u8) -> Option<u32> {
+    msgs.iter()
+        .filter_map(|b| game_wire::decode(b).ok())
+        .find_map(|e| match e.body {
+            Body::Frames(f) => f
+                .frames
+                .iter()
+                .position(|fr| fr.resume == Some(slot))
+                .map(|i| f.first + i as u32),
+            _ => None,
+        })
+}
+
+/// The client's slot in its game.
+fn slot_of(c: &Client) -> u8 {
+    c.net
+        .as_ref()
+        .and_then(|n| n.begin.as_ref())
+        .map(|b| b.you)
+        .expect("a game began")
+}
+
+/// The tick the client's game is at (0 without a game).
+fn world_tick(c: &Client) -> i32 {
+    c.session.as_ref().map_or(0, |s| s.play.game.world.tick)
+}
+
+/// The client's lockstep session.
+fn lockstep_of(c: &Client) -> Option<&glasnost_net::Session> {
+    c.net.as_ref().and_then(|n| n.lockstep.as_ref())
+}
+
+/// Ann and Bob play to tick `to` on the scripted relay, every message
+/// passed on at once; Ann sets the game speed to `speed` on the way (the
+/// order carried out on both machines). Bob's link then goes, and the
+/// relay tells Ann which of his frames count. Ann, her link, Bob's slot
+/// and the clock.
+fn played_until_bob_drops(to: i32, speed: u8) -> (Client, Shared, u8, i64) {
+    let persons = ["Ann", "Bob"];
+    let (mut a, wa) = begun(&persons, 0);
+    let (mut b, wb) = begun(&persons, 1);
+    let bob = slot_of(&b);
+    let mut kept = 0;
+    let mut asked = false;
+    let mut t = 0;
+    loop {
+        t += 4;
+        a.update(t);
+        b.update(t);
+        let (_, from_a) = take_sent(&wa);
+        let (_, from_b) = take_sent(&wb);
+        kept = kept.max(frames_in(&from_b));
+        wb.borrow_mut().inbox.extend(from_a);
+        wa.borrow_mut().inbox.extend(from_b);
+        if !asked && world_tick(&a) >= 20 {
+            a.session.as_mut().unwrap().play.change_speed(speed);
+            asked = true;
+        }
+        let at = |c: &Client| {
+            world_tick(c) >= to
+                && c.session
+                    .as_ref()
+                    .is_some_and(|s| s.play.game.world.game_speed == speed)
+        };
+        if at(&a) && at(&b) {
+            break;
+        }
+        assert!(t < 120_000, "the game runs to tick {to}");
+    }
+    tell_lockstep(&wa, Body::Dropped { slot: bob, kept });
+    (a, wa, bob, t)
+}
+
+/// Bob reconnects on a new client: the relay answers with the game's start
+/// and asks Ann to send him the game.
+fn bob_reconnects(wa: &Shared, bob: u8) -> (Client, Shared) {
+    let mut b = scripted_client("Bob");
+    b.settings.rejoin = Some(rejoin_entry(bob));
+    b.shell.screen = Screen::Multiplayer;
+    b.net_menu(NetHit::Reconnect);
+    let wb = last_wire();
+    let (asked, _) = take_sent(&wb);
+    assert!(matches!(asked.as_slice(), [ToRelay::Rejoin { .. }]));
+    let begin = begins(&["Ann", "Bob"], 5).remove(1);
+    tell(&wb, &FromRelay::Rejoined(begin));
+    tell_lockstep(
+        wa,
+        Body::Serve {
+            slot: bob,
+            on: true,
+        },
+    );
+    (b, wb)
+}
+
+/// One round of the scripted relay during Bob's rejoin: Ann's parts of the
+/// game go to Bob, Ann's lockstep messages to Bob (or to `held`, while it
+/// is given), Bob's to Ann; Bob's word that he caught up has the relay ask
+/// Ann to readmit him. Returns Ann's lockstep messages of the round.
+fn rejoin_round(
+    wa: &Shared,
+    wb: &Shared,
+    bob: u8,
+    held: Option<&mut Vec<Vec<u8>>>,
+) -> Vec<Vec<u8>> {
+    let (lobby_a, game_a) = take_sent(wa);
+    for m in lobby_a {
+        if let ToRelay::Snapshot(p) = m {
+            tell(wb, &FromRelay::Snapshot(p));
+        }
+    }
+    match held {
+        Some(h) => h.extend(game_a.iter().cloned()),
+        None => wb.borrow_mut().inbox.extend(game_a.iter().cloned()),
+    }
+    let (lobby_b, game_b) = take_sent(wb);
+    for m in lobby_b {
+        if m == ToRelay::CaughtUp {
+            tell_lockstep(wa, Body::Resume { slot: bob });
+        }
+    }
+    wa.borrow_mut().inbox.extend(game_b);
+    game_a
+}
+
+/// #510: a rejoining peer's lockstep session starts at the period of the
+/// game speed in force in the game sent (here changed during play), not at
+/// the room's, which the fresh game it loaded first still has.
+#[test]
+fn a_rejoin_paces_its_lockstep_at_the_speed_of_the_game_sent() {
+    let (mut a, wa, bob, mut t) = played_until_bob_drops(60, 3);
+    let (mut b, wb) = bob_reconnects(&wa, bob);
+    while lockstep_of(&b).is_none() {
+        t += 4;
+        a.update(t);
+        b.update(t);
+        run_start(&mut b);
+        rejoin_round(&wa, &wb, bob, None);
+        assert!(t < 240_000, "the game sent comes");
+    }
+    let s = b.session.as_ref().unwrap();
+    let speed = s.play.game.world.game_speed;
+    assert_eq!(speed, 3, "the game sent has the speed set in play");
+    assert_eq!(s.speed, speed);
+    let ls = lockstep_of(&b).unwrap();
+    assert_eq!(ls.tick_ms(), net_period_ms(speed) as u32);
+}
+
+/// #510: a game put in place that has already ended is over for the client
+/// too: the end screen's outcome and its fixed scores come with it, rather
+/// than waiting for a tick that no peer, its game over, will send.
+#[test]
+fn a_game_put_in_place_that_has_ended_is_over() {
+    let (mut a, _wa) = begun(&["Ann"], 0);
+    let mut t = 0;
+    let mut asked = false;
+    while a.session.as_ref().unwrap().play.end().is_none() {
+        t += 4;
+        a.update(t);
+        if !asked && world_tick(&a) >= 5 {
+            a.session.as_mut().unwrap().play.surrender();
+            asked = true;
+        }
+        assert!(
+            t < 600_000,
+            "Ann's surrender ends the game (tick {}, {:?})",
+            world_tick(&a),
+            lockstep_of(&a).map(|l| l.phase())
+        );
+    }
+    let ended = copy_of(&a.session.as_ref().unwrap().play.game);
+    let (mut c, _wc) = begun(&["Ann"], 0);
+    let s = c.session.as_mut().unwrap();
+    assert!(s.play.end().is_none());
+    s.replace_game(ended);
+    assert!(s.play.end().is_some(), "the game put in place is over");
+    let sent = &a.session.as_ref().unwrap().play.game;
+    s.speed = if sent.world.game_speed == 6 { 5 } else { 6 };
+    s.replace_game(copy_of(sent));
+    assert_eq!(
+        s.speed, s.play.game.world.game_speed,
+        "the paced speed is the game's"
+    );
 }
