@@ -495,6 +495,7 @@ pub fn parse_probe(args: &[String]) -> Result<(SocketAddr, Vec<SocketAddr>, Dura
 #[cfg(test)]
 mod tests {
     use super::*;
+    use stun::message::BINDING_SUCCESS;
 
     fn args(s: &str) -> Vec<String> {
         s.split_whitespace().map(str::to_string).collect()
@@ -520,6 +521,75 @@ mod tests {
         ] {
             assert!(parse(&args(bad)).is_err(), "{bad}");
         }
+    }
+
+    /// #505: a probe asks for a binding at least twice, and with a
+    /// timeout of at least a millisecond (a zero read timeout is an error).
+    #[test]
+    fn a_probe_needs_two_servers_and_a_timeout() {
+        assert!(parse_probe(&args("--server 127.0.0.1:1 --server 127.0.0.1:2")).is_ok());
+        for bad in [
+            "--server 127.0.0.1:1",
+            "--server 127.0.0.1:1 --server 127.0.0.1:2 --timeout 0",
+        ] {
+            assert!(parse_probe(&args(bad)).is_err(), "{bad}");
+        }
+    }
+
+    /// A STUN server on loopback that answers only the first request it
+    /// takes, after `junk` datagrams that are not its answer: garbage, a
+    /// reply of another transaction, and a reply from another socket.
+    fn noisy_server(junk: usize) -> SocketAddr {
+        let sock = UdpSocket::bind("127.0.0.1:0").expect("binds");
+        let other = UdpSocket::bind("127.0.0.1:0").expect("binds");
+        let addr = sock.local_addr().expect("an address");
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 1500];
+            let (n, from) = sock.recv_from(&mut buf).expect("a request");
+            let mut req = Message::new();
+            req.raw = buf[..n].to_vec();
+            req.decode().expect("a STUN request");
+            let answer = |id: TransactionId| {
+                let mut m = Message::new();
+                m.build(&[
+                    Box::new(id),
+                    Box::new(BINDING_SUCCESS),
+                    Box::new(XorMappedAddress {
+                        ip: from.ip(),
+                        port: from.port(),
+                    }),
+                ])
+                .expect("builds");
+                m.raw
+            };
+            for i in 0..junk {
+                let _ = match i % 3 {
+                    0 => sock.send_to(b"not stun", from),
+                    1 => sock.send_to(&answer(TransactionId::new()), from),
+                    _ => other.send_to(&answer(req.transaction_id), from),
+                };
+            }
+            let _ = sock.send_to(&answer(req.transaction_id), from);
+            // Later requests (the probe's resends) get no answer.
+            let _ = sock.set_read_timeout(Some(Duration::from_secs(2)));
+            while sock.recv_from(&mut buf).is_ok() {}
+        });
+        addr
+    }
+
+    /// #505: datagrams that are not the server's answer are skipped while
+    /// the probe waits, rather than each costing one of its resends.
+    #[test]
+    fn a_probe_waits_out_stray_packets() {
+        let servers = [noisy_server(6), noisy_server(0)];
+        let p = probe(
+            "127.0.0.1:0".parse().expect("an address"),
+            &servers,
+            Duration::from_millis(1_000),
+        )
+        .expect("both answer");
+        assert_eq!(p.mapped, vec![p.local, p.local]);
+        assert!(p.independent());
     }
 
     #[test]
