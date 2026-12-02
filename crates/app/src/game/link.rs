@@ -58,11 +58,12 @@ pub fn platform_connect() -> Option<Connect> {
 #[cfg(not(target_arch = "wasm32"))]
 pub mod native {
     use std::io::ErrorKind;
-    use std::net::TcpStream;
+    use std::net::{TcpStream, ToSocketAddrs};
     use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
     use std::sync::{Arc, Mutex};
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
+    use tungstenite::HandshakeError;
     use tungstenite::client::IntoClientRequest;
     use tungstenite::handshake::client::Request;
     use tungstenite::protocol::CloseFrame;
@@ -80,6 +81,19 @@ pub mod native {
     /// The largest message the client accepts (the relay's own limit).
     // nocite: our own netcode (the relay's 64 KiB limit)
     const MAX_MESSAGE: usize = 64 * 1024;
+
+    /// How long opening may take: the TCP connection, TLS and the
+    /// WebSocket handshake (#501; a relay that drops the connection or
+    /// stalls mid-handshake no longer holds the link).
+    // design: net (#501) (the direct links' own connect timeout)
+    const OPEN_TIMEOUT: Duration = Duration::from_secs(10);
+
+    /// How long one write may block before the link is given up: a relay
+    /// that stops reading no longer holds the socket thread (#501).
+    // design: net (#501)
+    const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+
+    type Socket = WebSocket<MaybeTlsStream<TcpStream>>;
 
     enum Command {
         Send(Vec<u8>),
@@ -103,6 +117,16 @@ pub mod native {
     /// [`connect`] with a TLS configuration of its own, for `wss://` to a
     /// relay the system does not trust (tests).
     pub fn connect_with(url: &str, tls: Option<Arc<rustls::ClientConfig>>) -> Box<dyn Link> {
+        connect_within(url, tls, OPEN_TIMEOUT)
+    }
+
+    /// [`connect_with`] that gives up opening after `limit` (tests take a
+    /// short one).
+    pub(super) fn connect_within(
+        url: &str,
+        tls: Option<Arc<rustls::ClientConfig>>,
+        limit: Duration,
+    ) -> Box<dyn Link> {
         let (to, commands) = mpsc::channel();
         let (deliver, from) = mpsc::channel();
         let state = Arc::new(Mutex::new(LinkState::Connecting));
@@ -111,7 +135,7 @@ pub mod native {
         let spawned = std::thread::Builder::new()
             .name("glasnost-link".into())
             .spawn(move || {
-                let end = run(&url, tls, &commands, &deliver, &shared);
+                let end = run(&url, tls, limit, &commands, &deliver, &shared);
                 set(&shared, LinkState::Closed(end));
             });
         if let Err(e) = spawned {
@@ -134,32 +158,44 @@ pub mod native {
     fn run(
         url: &str,
         tls: Option<Arc<rustls::ClientConfig>>,
+        limit: Duration,
         commands: &Receiver<Command>,
         deliver: &Sender<Vec<u8>>,
         state: &Mutex<LinkState>,
     ) -> String {
-        let mut socket = match open(url, tls) {
-            Ok(s) => s,
+        let mut queued = Vec::new();
+        let mut socket = match open(url, tls, limit, commands, &mut queued) {
+            Ok(Some(s)) => s,
+            Ok(None) => return "closed".into(),
             Err(e) => return format!("cannot reach the relay at {url}: {e}"),
         };
-        // The poll timeout goes on the TCP socket under the TLS, too.
+        // Blocking again, with the poll timeout on reads and a limit on
+        // writes; on the TCP socket under the TLS, too.
         let tcp = match socket.get_mut() {
             MaybeTlsStream::Plain(s) => Some(s),
             MaybeTlsStream::Rustls(s) => Some(&mut s.sock),
             _ => None,
         };
         if let Some(s) = tcp
-            && let Err(e) = TcpStream::set_read_timeout(s, Some(POLL))
+            && let Err(e) = s
+                .set_nonblocking(false)
+                .and_then(|()| s.set_read_timeout(Some(POLL)))
+                .and_then(|()| s.set_write_timeout(Some(WRITE_TIMEOUT)))
         {
             return format!("the socket refused a timeout: {e}");
         }
         set(state, LinkState::Open);
+        for bytes in queued {
+            if let Err(why) = send(&mut socket, bytes) {
+                return why;
+            }
+        }
         loop {
             loop {
                 match commands.try_recv() {
                     Ok(Command::Send(bytes)) => {
-                        if let Err(e) = socket.send(Message::Binary(bytes.into())) {
-                            return ended(&e);
+                        if let Err(why) = send(&mut socket, bytes) {
+                            return why;
                         }
                     }
                     Ok(Command::Close) | Err(TryRecvError::Disconnected) => {
@@ -183,36 +219,106 @@ pub mod native {
                 Ok(_) => {
                     let _ = socket.flush();
                 }
-                Err(Error::Io(e)) if retryable(e.kind()) => {
-                    if let Err(e) = socket.flush() {
-                        return ended(&e);
-                    }
-                }
+                Err(Error::Io(e)) if retryable(e.kind()) => match socket.flush() {
+                    Ok(()) => {}
+                    Err(Error::Io(e)) if e.kind() == ErrorKind::Interrupted => {}
+                    Err(e) => return ended(&e),
+                },
                 Err(e) => return ended(&e),
             }
         }
     }
 
-    /// Connects and does the WebSocket handshake (over TLS for `wss://`).
+    /// Sends one message. A signal that interrupts the write leaves the
+    /// message queued in tungstenite for the next flush; a write that
+    /// blocks past [`WRITE_TIMEOUT`] ends the link.
+    fn send(socket: &mut Socket, bytes: Vec<u8>) -> Result<(), String> {
+        match socket.send(Message::Binary(bytes.into())) {
+            Ok(()) => Ok(()),
+            Err(Error::Io(e)) if e.kind() == ErrorKind::Interrupted => Ok(()),
+            Err(e) => Err(ended(&e)),
+        }
+    }
+
+    /// What the client asked while the link opens: messages are kept for
+    /// when it is open; whether it asked to close (or went).
+    fn closing(commands: &Receiver<Command>, queued: &mut Vec<Vec<u8>>) -> bool {
+        loop {
+            match commands.try_recv() {
+                Ok(Command::Send(bytes)) => queued.push(bytes),
+                Ok(Command::Close) | Err(TryRecvError::Disconnected) => return true,
+                Err(TryRecvError::Empty) => return false,
+            }
+        }
+    }
+
+    fn too_late(what: &str) -> Error {
+        Error::Io(std::io::Error::new(
+            ErrorKind::TimedOut,
+            format!("the relay did not {what} in time"),
+        ))
+    }
+
+    /// Connects and does the WebSocket handshake (over TLS for `wss://`),
+    /// within `limit` (#501): the TCP connection has what is left of it,
+    /// and the handshake runs without blocking, looking at the client's
+    /// commands every [`POLL`], so a close ends it at once. `None`: the
+    /// client closed the link first. (The host name's lookup blocks, with
+    /// the system's own timeout.)
     fn open(
         url: &str,
         tls: Option<Arc<rustls::ClientConfig>>,
-    ) -> Result<WebSocket<MaybeTlsStream<TcpStream>>, Error> {
-        let Some(config) = tls else {
-            return tungstenite::connect(url).map(|(s, _)| s);
-        };
+        limit: Duration,
+        commands: &Receiver<Command>,
+        queued: &mut Vec<Vec<u8>>,
+    ) -> Result<Option<Socket>, Error> {
+        let deadline = Instant::now() + limit;
         let request = url.into_client_request()?;
         let (host, port) = host_port(&request)?;
-        let stream = TcpStream::connect((host.as_str(), port)).map_err(Error::Io)?;
-        let _ = stream.set_nodelay(true);
-        tungstenite::client_tls_with_config(request, stream, None, Some(Connector::Rustls(config)))
-            .map(|(s, _)| s)
-            .map_err(|e| match e {
-                tungstenite::HandshakeError::Failure(e) => e,
-                tungstenite::HandshakeError::Interrupted(_) => {
-                    Error::Io(ErrorKind::Interrupted.into())
+        let addrs = (host.as_str(), port).to_socket_addrs().map_err(Error::Io)?;
+        let mut stream = None;
+        let mut failed = None;
+        for addr in addrs {
+            if closing(commands, queued) {
+                return Ok(None);
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            match TcpStream::connect_timeout(&addr, left) {
+                Ok(s) => {
+                    stream = Some(s);
+                    break;
                 }
-            })
+                Err(e) => failed = Some(e),
+            }
+        }
+        let stream = match (stream, failed) {
+            (Some(s), _) => s,
+            (None, Some(e)) => return Err(Error::Io(e)),
+            (None, None) => return Err(too_late("take the connection")),
+        };
+        let _ = stream.set_nodelay(true);
+        stream.set_nonblocking(true).map_err(Error::Io)?;
+        let mut shake =
+            tungstenite::client_tls_with_config(request, stream, None, tls.map(Connector::Rustls));
+        loop {
+            match shake {
+                Ok((socket, _)) => return Ok(Some(socket)),
+                Err(HandshakeError::Failure(e)) => return Err(e),
+                Err(HandshakeError::Interrupted(mid)) => {
+                    if closing(commands, queued) {
+                        return Ok(None);
+                    }
+                    if Instant::now() >= deadline {
+                        return Err(too_late("answer the handshake"));
+                    }
+                    std::thread::sleep(POLL);
+                    shake = mid.handshake();
+                }
+            }
+        }
     }
 
     /// The host and port a request connects to.
@@ -231,21 +337,31 @@ pub mod native {
                 } else {
                     80
                 });
+        // An IPv6 literal comes in brackets ("[::1]"), which name no host.
+        let host = host
+            .strip_prefix('[')
+            .and_then(|h| h.strip_suffix(']'))
+            .unwrap_or(host);
         Ok((host.to_owned(), port))
     }
 
     /// An I/O error the socket thread waits out and tries again: the poll
-    /// timeout.
+    /// timeout, and a signal that interrupted the read (EINTR: a read
+    /// timeout on the socket keeps the system from restarting it; #501).
     pub(super) fn retryable(kind: ErrorKind) -> bool {
-        matches!(kind, ErrorKind::WouldBlock | ErrorKind::TimedOut)
+        matches!(
+            kind,
+            ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
+        )
     }
 
-    /// Why the relay closed the link, from its close frame.
+    /// Why the relay closed the link, from its close frame; an empty
+    /// reason says no more than no frame (#501).
     pub(super) fn close_reason(frame: Option<CloseFrame>) -> String {
-        frame.map_or_else(
-            || "the relay closed the connection".to_owned(),
-            |f| f.reason.to_string(),
-        )
+        match frame {
+            Some(f) if !f.reason.is_empty() => f.reason.to_string(),
+            _ => "the relay closed the connection".to_owned(),
+        }
     }
 
     fn ended(e: &Error) -> String {
@@ -255,7 +371,7 @@ pub mod native {
         }
     }
 
-    fn close(socket: &mut WebSocket<MaybeTlsStream<TcpStream>>) -> String {
+    fn close(socket: &mut Socket) -> String {
         let _ = socket.close(Some(CloseFrame {
             code: CloseCode::Normal,
             reason: "left".into(),

@@ -178,6 +178,32 @@ fn closing_a_link_whose_handshake_stalls_ends_it() {
     );
 }
 
+/// #501: a relay that never answers the handshake is given up when the
+/// time to open runs out, without a close.
+#[test]
+fn a_handshake_that_never_comes_runs_out_of_time() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("a free port");
+    let port = listener.local_addr().expect("an address").port();
+    let (done, finish) = std::sync::mpsc::channel::<()>();
+    let server = std::thread::spawn(move || {
+        let held = listener.accept().expect("a client");
+        let _ = finish.recv();
+        drop(held);
+    });
+    let mut link = native::connect_within(
+        &format!("ws://127.0.0.1:{port}/"),
+        None,
+        Duration::from_millis(200),
+    );
+    let got = wait_for(&mut link);
+    let _ = done.send(());
+    server.join().expect("the server ends");
+    match got {
+        Err(LinkState::Closed(why)) => assert!(why.contains("in time"), "{why}"),
+        other => panic!("expected the time to run out, got {other:?}"),
+    }
+}
+
 #[test]
 fn a_wss_link_refuses_a_certificate_the_system_does_not_trust() {
     let (port, server) = echo_server();

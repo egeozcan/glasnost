@@ -118,7 +118,7 @@ In a network game the options menu and lost focus never stop the ticks (S-0201 c
 
 **Transports.** A `Link` (`game::link`) is a message pipe to the relay, with `send`, `recv`, `state` (connecting, open, or closed with a reason) and `close`. `GameOptions.connect` chooses which kind.
 
-- Native: one thread per link with a blocking tungstenite socket. It uses a 2 ms read timeout, so it answers the relay's pings and sends queued messages promptly, and takes messages of at most 64 KiB.
+- Native: one thread per link with a blocking tungstenite socket. It uses a 2 ms read timeout, so it answers the relay's pings and sends queued messages promptly, and takes messages of at most 64 KiB. Since #501: opening (TCP, TLS, WebSocket handshake) has 10 s in all, and the handshake runs non-blocking, so a close ends it at once; a write blocked for 10 s ends the link; a read or write interrupted by a signal (EINTR) is tried again; an IPv6 literal (`ws://[::1]:8787/`) connects without its brackets; a close frame with an empty reason reads "the relay closed the connection". The host name's lookup still blocks with the system's own timeout.
 - Web (`crates/platform-web/src/socket.rs`): a `web-sys` WebSocket with array-buffer messages, whose callbacks only queue. Messages sent while it connects wait for it.
 
 The client reads its link once per update, on every screen. It sorts lobby messages (`GL`) from lockstep messages (`GN`, `lobby_wire::is_lobby`). Lockstep messages that arrive after `Begin` but before the game has loaded are kept for the session (at most 4096).
