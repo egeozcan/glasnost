@@ -741,13 +741,11 @@ fn a_cloaked_map_building_is_drawn_by_its_cloak() {
         assert!(items_of(scene, code).is_empty(), "out of the cell pass");
         let own = items_of(scene, sim_code(b));
         assert!(
-            own.iter().any(|i| matches!(i.paint, Paint::Translucent(..))),
+            own.iter()
+                .any(|i| matches!(i.paint, Paint::Translucent(..))),
             "half see-through for its owner: {own:?}"
         );
-        assert!(
-            !own.iter().any(|i| i.paint == Paint::Shadow),
-            "no shadow"
-        );
+        assert!(!own.iter().any(|i| i.paint == Paint::Shadow), "no shadow");
         assert!(
             !own.iter().any(|i| matches!(i.paint, Paint::Lit(_))),
             "nothing drawn solid"

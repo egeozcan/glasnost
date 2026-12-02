@@ -1452,7 +1452,10 @@ fn a_changed_overlay_follows_its_cells_level_at_once() {
     put_wall(&mut once, a, 1);
     once.redraw(&inputs, &mut scene_once);
     let picture = overlay_picture(&scene_once);
-    assert!(!picture.is_empty() && picture != low, "raised, drawn otherwise");
+    assert!(
+        !picture.is_empty() && picture != low,
+        "raised, drawn otherwise"
+    );
     assert_eq!(overlay_picture(&scene), picture);
 }
 
@@ -3446,8 +3449,8 @@ fn undrawn_ticks(live: &mut Live, n: usize) {
 /// through a catch-up (#525)
 #[test]
 fn a_drain_animation_from_its_event_is_the_games_in_the_ground_layer() {
-    use glasnost_sim::combat::effects::Effect;
     use super::slots::Layer;
+    use glasnost_sim::combat::effects::Effect;
     with_drain_link(|live, scene, inputs, drainer| {
         let id = spawn_drain_anim(live, drainer);
         let partner = live.world.drain.partner[&drainer];
