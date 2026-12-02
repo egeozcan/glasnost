@@ -1240,6 +1240,53 @@ fn a_rejoin_that_replaces_a_live_slot_waits_for_its_drop_round() {
     assert_eq!(h.rejoining(&code), Some(1));
 }
 
+/// A rejoining connection the hub closes because its serving peer left
+/// leaves the room too: the slot's next rejoin takes its seat, and chats
+/// under its row and name both ways (#486). Our own netcode.
+#[test]
+fn a_rejoin_after_the_serving_peer_left_has_its_seat_and_chat() {
+    let mut h = hub();
+    let (code, c, tickets) = game_tickets(&mut h, 3);
+    h.closed(1, c[2]);
+    let r1 = h.connect(2).unwrap();
+    h.receive(2, r1, &rejoin(&code, 2, tickets[2]));
+    assert_eq!(h.rejoining(&code), Some(2));
+    h.take_out();
+    // Slot 0, which served it, goes: the rejoin cannot finish.
+    h.closed(3, c[0]);
+    let outs = h.take_out();
+    assert!(
+        closes(&outs).iter().any(|(to, _)| *to == r1),
+        "{:?}",
+        closes(&outs)
+    );
+    assert_eq!(h.rejoining(&code), None);
+    let r2 = h.connect(4).unwrap();
+    h.receive(4, r2, &rejoin(&code, 2, tickets[2]));
+    assert_eq!(h.rejoining(&code), Some(2));
+    h.take_out();
+    h.receive(5, r2, &chat("back soon"));
+    let got = chats(&h.take_out());
+    let to_1: Vec<&ChatLine> = got
+        .iter()
+        .filter(|(to, _)| *to == c[1])
+        .map(|(_, l)| l)
+        .collect();
+    let [line] = &to_1[..] else {
+        panic!("{got:?}");
+    };
+    assert_eq!(
+        (line.from, line.row, line.name.as_str(), line.text.as_str()),
+        (r2, 2, "P2", "back soon")
+    );
+    h.receive(6, c[1], &chat("welcome"));
+    let got = chats(&h.take_out());
+    assert!(
+        got.iter().any(|(to, l)| *to == r2 && l.text == "welcome"),
+        "{got:?}"
+    );
+}
+
 /// While a slot's drop round runs, its `kept` is not yet known: peers on
 /// a direct link may have run far past what the hub forwarded. A rejoin
 /// then waits for the round instead of being refused as surrendered,
