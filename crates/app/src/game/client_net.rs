@@ -1198,7 +1198,6 @@ impl Client {
             b.params,
         );
         let me = b.you;
-        let cfg = Config::new(net_period_ms(s.speed) as u32);
         let loaded = Transfer::from_bytes(&bytes).and_then(|t| {
             let g = t.load(&s.play.game)?;
             Ok((t, g))
@@ -1207,6 +1206,8 @@ impl Client {
             Ok(x) => x,
             Err(e) => return self.net_lost(&format!("The game sent for the rejoin: {e}")),
         };
+        // spec: S-0201 claim 17, Our engine (the lockstep goes by the period of the speed in force, which is the game sent's, not the room's the fresh game still has)
+        let cfg = Config::new(net_period_ms(game.world.game_speed) as u32);
         let mut ls = match Lockstep::rejoin(cfg, info.clone(), me, &t.catchup, now) {
             Ok(ls) => ls,
             Err(f) => {

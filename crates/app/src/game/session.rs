@@ -881,6 +881,12 @@ impl Session {
         // design: net (#509): an order given to the game replaced never reaches the lockstep, so no surrender of it is pending
         self.resigned = false;
         self.leave_after_surrender = false;
+        // design: net (#510): a game put in place that has ended is over here too, its end screen and its fixed scores with it; no peer, its game over, sends another tick to bring them
+        self.play.follow_outcome();
+        if self.network {
+            // spec: S-0201 claim 17, Our engine (a network game is paced at the index in force in the game)
+            self.speed = self.play.game.world.game_speed;
+        }
         self.catch_up();
         // design: render (#482): when the game put in place carries on the history of the one it replaces (a rejoin into a fresh game of the same setup), that history is replayed beside it, so that the radar's arrivals become the ones a peer that saw every tick keeps
         self.shadow = match (arrivals, self.play.local) {
