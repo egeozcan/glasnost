@@ -314,7 +314,7 @@ struct Peer {
     /// Signals that came while the slot was not playing here (yet): a
     /// rejoined peer may be readmitted on its side a moment before this
     /// one's; they are taken once it plays, if not older than a connect
-    /// timeout. At most [`MAX_SIGNALS`].
+    /// timeout. At most [`MAX_SIGNALS`], from the newest offer on (#504).
     early: VecDeque<(u64, u32, Signal)>,
     stats: PairStats,
 }
@@ -642,10 +642,17 @@ impl Mesh {
             return;
         };
         if !ls.direct_ok(from) {
-            if p.early.len() >= MAX_SIGNALS as usize {
-                p.early.pop_front();
+            // An offer starts the queue afresh: what came before it is of
+            // an attempt it replaces, maybe of a process that is gone and
+            // numbered the same (a rejoined peer counts from 1 again). A
+            // full queue takes no more, so an offer is never pushed out
+            // by its own candidates (#504).
+            if matches!(s, Signal::Offer(_)) {
+                p.early.clear();
             }
-            p.early.push_back((now, attempt, s));
+            if p.early.len() < MAX_SIGNALS as usize {
+                p.early.push_back((now, attempt, s));
+            }
             return;
         }
         p.signal_in(now, &open, &self.direct, me, from, attempt, s);
