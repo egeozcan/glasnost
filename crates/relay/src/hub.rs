@@ -1342,7 +1342,10 @@ impl Hub {
         let Some(g) = e.game.as_mut() else {
             return self.refuse(now_ms, conn, Refusal::NoGame);
         };
-        if g.rejoin.is_some() {
+        // Closing a live slot's connection just now may have started its
+        // drop round (N7): the rejoin waits for it, as above (#484).
+        // design: net (#484)
+        if g.rejoin.is_some() || g.rounds.iter().any(|r| r.slot == slot) {
             return self.send_lobby(now_ms, conn, &FromRelay::Refused(Refusal::Rejoining));
         }
         let Some((donor, donor_conn)) = g.live().next() else {
