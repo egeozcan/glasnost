@@ -1159,6 +1159,82 @@ fn a_drop_of_a_slot_with_direct_links_waits_for_its_peers_frames() {
     );
 }
 
+fn rejoin(code: &str, slot: u8, ticket: [u8; 16]) -> Vec<u8> {
+    msg(&ToRelay::Rejoin {
+        code: code.into(),
+        slot,
+        ticket,
+        build: "build-1".into(),
+        rules_hash: "rules-1".into(),
+    })
+}
+
+/// Whether `outs` asks anyone to serve a rejoin.
+fn serves(outs: &[Out]) -> bool {
+    game_out(outs)
+        .iter()
+        .any(|(_, e)| matches!(e.body, Body::Serve { on: true, .. }))
+}
+
+/// A ticket for a slot still live replaces its connection; when that slot
+/// signalled, the replacement starts a drop round, and the rejoin waits
+/// for it as any other rejoin does (#484). Our own netcode.
+#[test]
+fn a_rejoin_that_replaces_a_live_slot_waits_for_its_drop_round() {
+    let mut h = hub();
+    let (code, c, tickets) = game_tickets(&mut h, 2);
+    h.receive(1, c[1], &signal(0, offer()));
+    h.receive(2, c[1], &frames(1, 0, 5));
+    h.take_out();
+    let r = h.connect(3).unwrap();
+    h.receive(3, r, &rejoin(&code, 1, tickets[1]));
+    let outs = h.take_out();
+    assert_eq!(
+        closes(&outs),
+        [(c[1], "replaced by a rejoin of the same slot".to_owned())]
+    );
+    assert!(
+        game_out(&outs).contains(&(
+            c[0],
+            Envelope {
+                from: RELAY,
+                body: Body::Closing {
+                    slot: 1,
+                    forwarded: 5
+                },
+            }
+        )),
+        "{:?}",
+        game_out(&outs)
+    );
+    assert_eq!(
+        lobby_out(&outs),
+        [(r, FromRelay::Refused(Refusal::Rejoining))],
+        "the rejoin waits for the round"
+    );
+    assert!(!serves(&outs), "nobody is asked to serve yet");
+    assert_eq!(h.rejoining(&code), None);
+    // The round ends; the slot is away and its ticket now opens it.
+    h.receive(4, c[0], &held(0, 1, 5, 2, true));
+    let out = game_out(&h.take_out());
+    assert!(
+        out.iter()
+            .any(|(_, e)| e.body == Body::Dropped { slot: 1, kept: 7 }),
+        "{out:?}"
+    );
+    h.receive(5, r, &rejoin(&code, 1, tickets[1]));
+    let outs = h.take_out();
+    assert!(
+        lobby_out(&outs)
+            .iter()
+            .any(|(to, m)| *to == r && matches!(m, FromRelay::Rejoined(_))),
+        "{:?}",
+        lobby_out(&outs)
+    );
+    assert!(serves(&outs));
+    assert_eq!(h.rejoining(&code), Some(1));
+}
+
 #[test]
 fn answers_out_of_turn_are_refused_and_a_silent_peer_is_closed() {
     let limits = Limits::default();
