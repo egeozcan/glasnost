@@ -4284,7 +4284,13 @@ impl Live {
             self.kept_overlays.clear();
             self.kept_options = Some(inputs.options.clone());
         }
-        if changed != self.changed_overlays || relit {
+        // design: render (#529): a kept drawing that no longer holds (its options changed, or its
+        // cell did, its level among them, with the same overlay) draws the changed overlays again
+        let stale = changed.keys().any(|c| {
+            grid.get(*c)
+                .is_some_and(|cell| self.kept_overlays.get(c).is_none_or(|k| k.cell != *cell))
+        });
+        if changed != self.changed_overlays || relit || stale {
             // design: render (#147): only the changed cells whose whole cell differs from the one
             // their kept drawings were drawn from, or that have none, are drawn again
             let grid = &self.world.cells.grid;
