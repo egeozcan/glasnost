@@ -1280,6 +1280,15 @@ impl Client {
                     blocked = true;
                     break;
                 }
+                // design: net (#511): the tick that readmits this peer ends its catch-up; the ticks after it are live, paced and heard
+                if !ls.catching_up() {
+                    break;
+                }
+            }
+            // spec: S-0201 claim 17, Our engine (the lockstep goes by the period of the speed in force, which a speed order among the ticks caught up may have changed)
+            let tick_ms = net_period_ms(s.speed).max(1) as u32;
+            if ls.tick_ms() != tick_ms {
+                ls.set_tick_ms(tick_ms);
             }
             s.put_off_frames = put_off;
             s.play.cues.clear();
