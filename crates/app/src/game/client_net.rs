@@ -882,6 +882,8 @@ impl Client {
         let (Some(net), Some(s)) = (self.net.as_mut(), self.session.as_ref()) else {
             return;
         };
+        // The rejoined game's code too (#519).
+        let code = net.code().unwrap_or_else(|| "game".into());
         let (Some(ls), Some(ev)) = (net.lockstep.as_mut(), net.evidence.as_mut()) else {
             return;
         };
@@ -892,7 +894,6 @@ impl Client {
         let bytes = b.to_bytes();
         let digest = Bundle::digest(&bytes);
         let hex = glasnost_net::sim::hex(&digest);
-        let code = net.room.as_ref().map_or("game", |v| v.code.as_str());
         let name = b.file_name(&format!("desync-{code}-"));
         let text = match save.map(|f| f(&name, &bytes)) {
             Some(Ok(place)) => {
