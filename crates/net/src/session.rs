@@ -447,31 +447,61 @@ pub fn lead(params: &Params) -> u32 {
 // nocite: our own netcode
 pub const HELD_PART: usize = 32;
 
+/// The most bytes of frames in one message (#492): with the rest of a
+/// frames message ([`MESSAGE_HASHES`] hashes, and acknowledgements and
+/// echoes for each slot) it stays under the relay's message limit
+/// (64 KiB). A frame holds at most [`wire::MAX_FRAME_ORDERS`] orders of a
+/// bounded size, far below this, so every frame fits in a message.
+// design: net (#492)
+pub const FRAME_BYTES: usize = 48 * 1024;
+
+/// The most checkpoint hashes in one frames message (#492); a peer short
+/// of more gets the rest in the next ones, as it acknowledges these.
+// design: net (#492)
+pub const MESSAGE_HASHES: usize = 256;
+
+/// `frames` in consecutive parts of at most `most` frames and
+/// [`FRAME_BYTES`] encoded bytes, a frame larger than that alone; one empty
+/// part when there are none (#492).
+fn frame_parts(frames: Vec<Frame>, most: usize) -> Vec<Vec<Frame>> {
+    let mut out = vec![Vec::new()];
+    let mut bytes = 0;
+    for fr in frames {
+        let n = postcard::to_allocvec(&fr).map_or(0, |b| b.len());
+        let part = out.last_mut().expect("at least one part");
+        if !part.is_empty() && (part.len() >= most || bytes + n > FRAME_BYTES) {
+            out.push(Vec::new());
+            bytes = 0;
+        }
+        bytes += n;
+        out.last_mut().expect("at least one part").push(fr);
+    }
+    out
+}
+
 /// The [`Body::Held`] messages from `from` (a slot, or [`wire::RELAY`]) of
 /// `slot`'s frames from `first` on, in parts of at most [`HELD_PART`]
-/// frames; one empty part when there are none.
+/// frames and [`FRAME_BYTES`] bytes of them (#492); one empty part when
+/// there are none.
 pub fn held_parts(from: u8, slot: u8, first: u32, frames: Vec<Frame>) -> Vec<Vec<u8>> {
-    let mut out = Vec::new();
+    let parts = frame_parts(frames, HELD_PART);
+    let count = parts.len();
     let mut at = first;
-    let mut rest = frames.into_iter().peekable();
-    loop {
-        let part: Vec<Frame> = rest.by_ref().take(HELD_PART).collect();
+    let mut out = Vec::with_capacity(count);
+    for (i, part) in parts.into_iter().enumerate() {
         let n = part.len() as u32;
-        let last = rest.peek().is_none();
         out.push(wire::encode(&Envelope {
             from,
             body: Body::Held {
                 slot,
                 first: at,
                 frames: part,
-                last,
+                last: i + 1 == count,
             },
         }));
         at = at.saturating_add(n);
-        if last {
-            return out;
-        }
     }
+    out
 }
 
 /// Whether stamp `a` is later than stamp `b` (stamps are milliseconds that
@@ -1787,7 +1817,11 @@ impl Session {
         })
     }
 
-    fn frames_message(&self, now_ms: u64) -> Vec<u8> {
+    /// Our frames message, split into consecutive messages within the
+    /// relay's limit when our window is long (#492): each carries the same
+    /// acknowledgements and the next frames; only the first carries hashes,
+    /// at most [`MESSAGE_HASHES`] of them. The wire format is unchanged.
+    fn frames_messages(&self, now_ms: u64) -> Vec<Vec<u8>> {
         // From the first frame some recipient lacks, but never from before
         // the oldest we hold: a peer back from a rejoin lacks frames we no
         // longer keep, and needs none of them (N5).
@@ -1839,21 +1873,29 @@ impl Session {
         let frames = (first..self.next_frame)
             .map_while(|t| self.mine.get(&t).cloned())
             .collect();
-        let hashes = (first_hash..self.hashes_made)
+        let mut hashes: Vec<Hash> = (first_hash..self.hashes_made)
             .map_while(|c| self.my_hashes.get(&c).copied())
+            .take(MESSAGE_HASHES)
             .collect();
-        self.envelope(Body::Frames(Frames {
-            stamp: now_ms as u32,
-            ran: self.ran,
-            echoes,
-            acks,
-            hash_acks,
-            first,
-            frames,
-            first_hash,
-            hashes,
-            report: self.report,
-        }))
+        let mut at = first;
+        let mut out = Vec::new();
+        for part in frame_parts(frames, usize::MAX) {
+            let n = part.len() as u32;
+            out.push(self.envelope(Body::Frames(Frames {
+                stamp: now_ms as u32,
+                ran: self.ran,
+                echoes: echoes.clone(),
+                acks: acks.clone(),
+                hash_acks: hash_acks.clone(),
+                first: at,
+                frames: part,
+                first_hash,
+                hashes: std::mem::take(&mut hashes),
+                report: self.report,
+            })));
+            at = at.saturating_add(n);
+        }
+        out
     }
 
     /// The answer to a drop round of `slot` (N7): its frames this peer
@@ -1921,7 +1963,7 @@ impl Session {
             let due = (self.dirty && recipients)
                 || self.last_frames_sent.is_none_or(|t| now_ms >= t + resend);
             if due {
-                out.push(self.frames_message(now_ms));
+                out.extend(self.frames_messages(now_ms));
                 self.sent_top = self.next_frame;
                 self.dirty = false;
                 self.last_frames_sent = Some(now_ms);
