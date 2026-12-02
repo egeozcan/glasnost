@@ -18,11 +18,11 @@ use super::tests::{ART, RULES, context_full};
 
 const SIZE: i32 = 24;
 
-/// The simulation's rules: the synthetic combat ruleset with JJA and JJB,
+/// The simulation's rules: the synthetic combat ruleset with ROCKETEERA and ROCKETEERB,
 /// two vehicle types of the jumpjet locomotor.
 fn rules() -> Arc<SimRules> {
     let mut r = testkit::combat_ruleset();
-    for name in ["JJA", "JJB"] {
+    for name in ["ROCKETEERA", "ROCKETEERB"] {
         r.registries.get_mut("vehicles").unwrap().push(name.into());
         r.sim.vehicles.insert(
             name.into(),
@@ -40,14 +40,14 @@ fn rules() -> Arc<SimRules> {
 }
 
 /// Each type's drawn attitude after a push of `damage` from 200 leptons
-/// behind it, a tick on: (JJA, which the rules text gives the tilt-crash
-/// flag, and JJB, which it does not).
+/// behind it, a tick on: (ROCKETEERA, which the rules text gives the tilt-crash
+/// flag, and ROCKETEERB, which it does not).
 fn attitudes(damage: i32) -> (Attitude, Attitude) {
     let text = RULES.replacen(
         "[VehicleTypes]\n1=CARX\n",
-        "[VehicleTypes]\n1=CARX\n2=JJA\n3=JJB\n",
+        "[VehicleTypes]\n1=CARX\n2=ROCKETEERA\n3=ROCKETEERB\n",
         1,
-    ) + "[JJA]\nTiltCrashJumpjet=yes\n[JJB]\n";
+    ) + "[ROCKETEERA]\nTiltCrashJumpjet=yes\n[ROCKETEERB]\n";
     let (import, catalogue, assets) = context_full(&text, ART);
     let rules = rules();
     let setup = testkit::setup(7);
@@ -61,7 +61,7 @@ fn attitudes(damage: i32) -> (Attitude, Attitude) {
     let a = testkit::spawn(
         &mut world,
         SimKind::Vehicle,
-        "JJA",
+        "ROCKETEERA",
         0,
         testkit::mid(SIZE, -3, 0),
         0,
@@ -69,7 +69,7 @@ fn attitudes(damage: i32) -> (Attitude, Attitude) {
     let b = testkit::spawn(
         &mut world,
         SimKind::Vehicle,
-        "JJB",
+        "ROCKETEERB",
         0,
         testkit::mid(SIZE, 3, 0),
         0,

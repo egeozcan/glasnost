@@ -215,7 +215,7 @@ mod tests {
         }
     }
 
-    /// A game with one loading vehicle harvester (type HARVX, invented)
+    /// A game with one loading vehicle harvester (type HARVESTERX, invented)
     /// facing `facing`, its harvest state set directly.
     fn loading_harvester(facing: u16) -> (World, ObjectId) {
         use glasnost_sim::econ::harvest::{HarvestState, Phase};
@@ -225,16 +225,16 @@ mod tests {
         r.registries
             .get_mut("vehicles")
             .unwrap()
-            .push("HARVX".into());
+            .push("HARVESTERX".into());
         let mut u = r.sim.vehicles["CART"].clone();
         u.primary = None;
         u.harvester = Some(true);
-        r.sim.vehicles.insert("HARVX".into(), u);
+        r.sim.vehicles.insert("HARVESTERX".into(), u);
         let mut w = testkit::game_with(&r, 20, 1);
         let id = testkit::spawn(
             &mut w,
             Kind::Vehicle,
-            "HARVX",
+            "HARVESTERX",
             0,
             testkit::mid(20, 0, 0),
             facing,

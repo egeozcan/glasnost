@@ -1818,7 +1818,7 @@ type PayRow = (i32, bool, bool, Vec<(String, i32)>, Vec<(usize, i32)>);
 /// every tick from the payment on while the simulation plays it, and
 /// nothing on the refinery before. Invented types: HUTX as a
 /// refinery-flag dock-unload building whose art names only PAYX in its
-/// payment slot, HARVX a harvester of one bale of ORE.
+/// payment slot, HARVESTERX a harvester of one bale of ORE.
 #[test]
 fn a_refinery_draws_its_payment_animation_from_the_payment_on() {
     use glasnost_rules::sim::AnimationType;
@@ -1872,7 +1872,7 @@ fn a_refinery_draws_its_payment_animation_from_the_payment_on() {
     r.registries
         .entry("vehicles".into())
         .or_default()
-        .push("HARVX".into());
+        .push("HARVESTERX".into());
     let mut harv = UnitType {
         strength: Some(400),
         speed: Some(7),
@@ -1884,7 +1884,7 @@ fn a_refinery_draws_its_payment_animation_from_the_payment_on() {
         ..Default::default()
     };
     harv.econ.dock = Some(vec!["HUTX".into()]);
-    r.sim.vehicles.insert("HARVX".into(), harv);
+    r.sim.vehicles.insert("HARVESTERX".into(), harv);
     let rules = Arc::new(SimRules::new(&r, "synthetic-test"));
     let map = testkit::empty_map(SIZE);
     let setup = setup();
@@ -1919,7 +1919,7 @@ fn a_refinery_draws_its_payment_animation_from_the_payment_on() {
     let h = testkit::spawn(
         &mut live.world,
         SimKind::Vehicle,
-        "HARVX",
+        "HARVESTERX",
         0,
         testkit::mid(SIZE, 0, -1),
         16384,
@@ -2003,7 +2003,7 @@ fn a_refinery_draws_its_payment_animation_from_the_payment_on() {
     );
 }
 
-/// The superweapon slots of a HUTX that has the superweapon CURTX
+/// The superweapon slots of a HUTX that has the superweapon CURTAINX
 /// (recharge 0.1 minutes, 90 ticks, S-0512): its art starts SLOTL in
 /// *super-1* and in *super-3*; with `reads` the switch
 /// `quirks.ungranted_super_reads_clock` on; with `map_placed` the map places
@@ -2032,7 +2032,7 @@ fn super_slots_at_opening(reads: bool, map_placed: bool) -> (Vec<String>, bool, 
     }
     let mut r = ruleset(false);
     r.sim.superweapons.insert(
-        "CURTX".into(),
+        "CURTAINX".into(),
         SuperweaponType {
             kind: Some("IronCurtain".into()),
             action: Some("IronCurtain".into()),
@@ -2043,8 +2043,8 @@ fn super_slots_at_opening(reads: bool, map_placed: bool) -> (Vec<String>, bool, 
     r.registries
         .entry("superweapons".into())
         .or_default()
-        .push("CURTX".into());
-    r.sim.buildings.get_mut("HUTX").unwrap().econ.super_weapon = Some("CURTX".into());
+        .push("CURTAINX".into());
+    r.sim.buildings.get_mut("HUTX").unwrap().econ.super_weapon = Some("CURTAINX".into());
     r.globals.quirks.ungranted_super_reads_clock = reads;
     let rules = Arc::new(SimRules::new(&r, "synthetic-test"));
     let setup = setup();
