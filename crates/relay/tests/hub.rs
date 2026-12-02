@@ -1240,6 +1240,68 @@ fn a_rejoin_that_replaces_a_live_slot_waits_for_its_drop_round() {
     assert_eq!(h.rejoining(&code), Some(1));
 }
 
+/// While a slot's drop round runs, its `kept` is not yet known: peers on
+/// a direct link may have run far past what the hub forwarded. A rejoin
+/// then waits for the round instead of being refused as surrendered,
+/// which would make the client forget its ticket (#491). Our own netcode.
+#[test]
+fn a_rejoin_during_a_drop_round_waits_instead_of_being_refused_as_surrendered() {
+    let mut h = hub_with(Limits {
+        // 100 ticks at the room's speed (66 ms a tick), shorter than a lead.
+        grace_ms: 6_600,
+        ..Limits::default()
+    });
+    let lead = glasnost_net::session::lead(&Limits::default().params);
+    assert!(lead > 100 + 10, "the grace period is shorter than a lead");
+    let (code, c, tickets) = game_tickets(&mut h, 2);
+    h.receive(1, c[1], &signal(0, offer()));
+    h.receive(2, c[1], &frames(1, 0, 10));
+    // Slot 0 heard slot 1 on their direct link and ran tick 199.
+    h.receive(
+        3,
+        c[0],
+        &wire::encode(&Envelope {
+            from: 0,
+            body: Body::Frames(Frames {
+                first: 0,
+                frames: vec![Frame::default(); 210],
+                ran: 200,
+                ..Frames::default()
+            }),
+        }),
+    );
+    h.take_out();
+    h.closed(4, c[1]);
+    let out = game_out(&h.take_out());
+    assert!(
+        out.iter()
+            .any(|(_, e)| matches!(e.body, Body::Closing { slot: 1, .. })),
+        "a round: {out:?}"
+    );
+    let r = h.connect(5).unwrap();
+    h.receive(5, r, &rejoin(&code, 1, tickets[1]));
+    assert_eq!(
+        lobby_out(&h.take_out()),
+        [(r, FromRelay::Refused(Refusal::Rejoining))],
+        "not surrendered while the round runs"
+    );
+    // Slot 0 held slot 1's frames 10 to 199: the house surrenders on tick
+    // 300, and the rejoin goes ahead.
+    h.receive(6, c[0], &held(0, 1, 10, 190, true));
+    assert_eq!(h.kept(&code, 1), Some(200));
+    h.take_out();
+    h.receive(7, r, &rejoin(&code, 1, tickets[1]));
+    let outs = h.take_out();
+    assert!(
+        lobby_out(&outs)
+            .iter()
+            .any(|(to, m)| *to == r && matches!(m, FromRelay::Rejoined(_))),
+        "{:?}",
+        lobby_out(&outs)
+    );
+    assert_eq!(h.rejoining(&code), Some(1));
+}
+
 #[test]
 fn answers_out_of_turn_are_refused_and_a_silent_peer_is_closed() {
     let limits = Limits::default();
