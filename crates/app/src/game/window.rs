@@ -616,6 +616,7 @@ impl ApplicationHandler<GameEvent> for GameApp {
                 }
             }
             WindowEvent::RedrawRequested => {
+                let mut updated = None;
                 let timing = match self.bench.as_mut() {
                     Some(b) if !b.finished() => {
                         b.before_frame(&mut self.client);
@@ -625,7 +626,7 @@ impl ApplicationHandler<GameEvent> for GameApp {
                     None => {
                         let now = now_ms();
                         self.client.update(now);
-                        self.pump.drew(now);
+                        updated = Some(now);
                         None
                     }
                 };
@@ -656,6 +657,9 @@ impl ApplicationHandler<GameEvent> for GameApp {
                         return;
                     }
                 };
+                if let Some(now) = updated {
+                    self.pump.frame(now, drawn);
+                }
                 if drawn == Drawn::Yes {
                     self.recovery.presented();
                 }
