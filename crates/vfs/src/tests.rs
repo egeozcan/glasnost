@@ -46,6 +46,33 @@ impl ByteSource for Counting {
     }
 }
 
+/// Counts reads, and refuses every read longer than a probe except those
+/// of exactly `allowed` bytes (the first header read of an archive), so
+/// shared probe reads fail and the scan must fall back to single probes.
+struct ProbeReads {
+    inner: MemSource,
+    reads: Cell<u64>,
+    refused: Cell<u64>,
+    allowed: Option<usize>,
+}
+
+impl ByteSource for ProbeReads {
+    fn len(&self) -> u64 {
+        self.inner.len()
+    }
+    fn read_at(&self, offset: u64, len: usize) -> ReadFuture<'_> {
+        self.reads.set(self.reads.get() + 1);
+        if let Some(allowed) = self.allowed
+            && len > PROBE_LEN as usize
+            && len != allowed
+        {
+            self.refused.set(self.refused.get() + 1);
+            return Box::pin(std::future::ready(Err(io::Error::other("refused"))));
+        }
+        self.inner.read_at(offset, len)
+    }
+}
+
 fn picked(path: &str, bytes: Vec<u8>) -> PickedFile {
     PickedFile {
         path: path.into(),
@@ -381,6 +408,76 @@ fn mounting_reads_only_headers() {
         "read {}",
         source.bytes_read.get()
     );
+}
+
+/// An archive of many small files (some empty) with three nested archives
+/// of each layout among them, every nested one longer than the first
+/// header read so it is read with exactly that many bytes.
+fn many_small_with_nested() -> Vec<u8> {
+    let mut files: Vec<(String, Vec<u8>)> = (0..300)
+        .map(|i| (format!("small{i}.dat"), vec![i as u8; (i * 7) % 200]))
+        .collect();
+    let filler = ("filler.dat", vec![3u8; 5000]);
+    for (k, layout) in [WriteLayout::Plain, WriteLayout::Classic, encrypted()]
+        .into_iter()
+        .enumerate()
+    {
+        let nested = mix(layout, &[filler.clone(), ("leaf.dat", vec![k as u8; 9])]);
+        files.insert(60 + 100 * k, (format!("nested{k}.mix"), nested));
+    }
+    let files: Vec<(&str, Vec<u8>)> = files.iter().map(|(n, d)| (n.as_str(), d.clone())).collect();
+    mix(WriteLayout::Plain, &files)
+}
+
+/// What a mount found, comparable across sources.
+fn found(vfs: &Vfs) -> Vec<(String, Option<(ArchiveId, u32)>, u32, Location, MixIndex)> {
+    vfs.archives()
+        .iter()
+        .map(|a| (a.path.clone(), a.parent, a.depth, a.location, a.index.clone()))
+        .collect()
+}
+
+/// #567: the nested scan reads neighbouring probes together, finds the
+/// same archives as single probes do, and falls back to single probes
+/// when a shared read fails.
+#[test]
+fn nested_scan_shares_probe_reads() {
+    let bytes = many_small_with_nested();
+    let mount = |allowed| {
+        let source = Rc::new(ProbeReads {
+            inner: MemSource(bytes.clone()),
+            reads: Cell::new(0),
+            refused: Cell::new(0),
+            allowed,
+        });
+        let mut vfs = Vfs::new(synthetic_keys(), MountOptions::default());
+        let (_, nested) = pollster::block_on(vfs.mount_top("top.mix", source.clone())).unwrap();
+        assert_eq!(nested.rejected, 0);
+        (found(&vfs), source.reads.get(), source.refused.get())
+    };
+    let (shared, reads, refused) = mount(None);
+    assert_eq!(refused, 0);
+    let mut paths: Vec<String> = shared.iter().map(|a| a.0.clone()).collect();
+    paths.sort();
+    let id = |n: &str| format!("top.mix/{:08X}", id_hash(n));
+    let mut want = vec![
+        "top.mix".to_owned(),
+        id("nested0.mix"),
+        id("nested1.mix"),
+        id("nested2.mix"),
+    ];
+    want.sort();
+    assert_eq!(paths, want);
+    // One header read, a few shared probe reads and one header read per
+    // nested archive (each of whose two entries is probed too), against
+    // 303 probes read one by one.
+    assert!(reads < 20, "{reads} reads");
+
+    // Every shared read refused: the same archives, from single probes.
+    let (alone, reads_alone, refused) = mount(Some(4096));
+    assert!(refused > 0);
+    assert!(reads_alone > 303, "{reads_alone} reads");
+    assert_eq!(alone, shared);
 }
 
 #[test]
