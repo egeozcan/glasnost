@@ -35,7 +35,7 @@ and the ruleset schema) no longer says "Not consulted yet".
 **Tests.** `crates/deterministic/sim/tests/claims_s0314_naval_hover.rs`, new. It uses a synthetic
 lake and these synthetic types:
 - SKIMMER: a hover of the plain amphibious zone, with the powered-unit flag;
-- NAVYARD: a 2 × 2 naval vehicle factory with the repair flag, standing on the water, its docking
+- NAVALDOCK: a 2 × 2 naval vehicle factory with the repair flag, standing on the water, its docking
   cell (2, 1) a water cell;
 - PLANT and CENTRE: the power plant and SKIMMER's control centre.
 
@@ -59,7 +59,7 @@ change is byte-identical.
 | Claim or item | Status | Notes |
 |---|---|---|
 | Overview, the switch named | followed | — |
-| Claim 21, *Over water, at a naval yard*, the default loss (unchanged since r73) | tested (new) | `claim_21_docked_hover_lost_at_a_naval_yard_by_default`, end to end. A person's click docks SKIMMER at NAVYARD on water and it is repaired. Then come a disabling, an enabling (it rises) and a disabling above the water (S-0405 claim 20, by the control centre). That last disabling takes the two draws and starts a spin, and the spin's end gives the bomb mark. SKIMMER falls and is lost, and the yard holds no contact. This closes intake 6's "not tested at a naval yard". |
+| Claim 21, *Over water, at a naval yard*, the default loss (unchanged since r73) | tested (new) | `claim_21_docked_hover_lost_at_a_naval_yard_by_default`, end to end. A person's click docks SKIMMER at NAVALDOCK on water and it is repaired. Then come a disabling, an enabling (it rises) and a disabling above the water (S-0405 claim 20, by the control centre). That last disabling takes the two draws and starts a spin, and the spin's end gives the bomb mark. SKIMMER falls and is lost, and the yard holds no contact. This closes intake 6's "not tested at a naval yard". |
 | Claim 21, a building leaves its cells' land type unchanged | tested | `docked` asserts that SKIMMER at the yard's docking cell stands on a water cell. |
 | Claim 21, with the switch off: no water test while in contact or settled | built, tested (new) | `sink_test`. `quirk_docked_hover_water_loss_off_spares_the_docked_hover` uses the same scene as the default test. The same draws are taken. At the spin's end the vehicle is in contact or settled, it gets no bomb mark and does not fall, it rests on the water and stays in contact with the yard, it survives after the enabling, and its state survives a save and load. |
 | Claim 21, off, contact alone (Terms: contact can exist before the building is reached) | tested (new) | `quirk_off_contact_without_settled_is_spared` (both positions): contact by `depot::request`, not settled, a spin ending 50 leptons above the open water. |

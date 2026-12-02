@@ -91,7 +91,7 @@ intake also builds the chrono parts of S-0402 r76 that intake 36 left waiting.
 | S-0402 r76 Terms, 5a, 9, 10, 10a (chrono), 17 (a) to (f), 18 (chrono), H8 | tested in part | `claim_17_case_c_the_remembered_cell_is_driven_to`; the cycle and occupied-cell tests above; the rest by construction. |
 | S-0402 case (e): a warp-pending miner's ring search | open | The spec leaves it open. |
 
-Tests whose expectations moved with claim 28 (each now uses a flag-off teleporting type `TELEQ`
+Tests whose expectations moved with claim 28 (each now uses a flag-off teleporting type `TELEPORTQUEUE`
 where the test is about teleporting, not claim 28): `claims_s0207_r34.rs`, `claims_s0207_r36.rs`,
 `claims_s0402_r28.rs`, `claims_s0417_r19.rs`, `claims_s0417_r20.rs`. `claims_s0402.rs`
 `claim_10_row_2_offers_reach_the_dock_test`: the flagged driving type now stays at the fallback
