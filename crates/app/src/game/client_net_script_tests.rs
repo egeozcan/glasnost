@@ -759,3 +759,57 @@ fn an_untouched_speed_control_does_not_undo_another_player_s_change() {
         "Bob's change holds"
     );
 }
+
+/// #515: while the game's chat line is open it takes every key but the
+/// arrows (which scroll on); Delete is no route command then.
+#[test]
+fn the_game_s_chat_line_takes_the_keys_but_the_arrows() {
+    let (mut c, _w) = begun(&["Ann", "Bob"], 0);
+    c.key(Key::Enter, true);
+    c.key(Key::Enter, false);
+    assert!(c.typing(), "Enter opens the chat line");
+    for k in [Key::Delete, Key::Tab, Key::PageUp] {
+        assert!(c.net_key(k), "the chat line takes {k:?}");
+    }
+    assert!(!c.net_key(Key::Left), "an arrow scrolls on");
+    assert!(c.typing());
+}
+
+/// #515: the sidebar's options control, clicked while the chat line is
+/// open, closes the line: the menu's keys are the menu's.
+#[test]
+fn the_options_menu_opened_by_click_closes_the_chat_line() {
+    let (mut c, _w) = begun(&["Ann", "Bob"], 0);
+    c.key(Key::Enter, true);
+    c.key(Key::Enter, false);
+    assert!(c.typing());
+    let _ = c.frame();
+    let r = c
+        .session
+        .as_ref()
+        .unwrap()
+        .hud_targets()
+        .rect_of(&glasnost_ui::hud::HudHit::Options)
+        .expect("the options control");
+    click(&mut c, r);
+    assert!(c.session.as_ref().unwrap().paused, "the menu is open");
+    assert!(!c.typing(), "the chat line closed");
+}
+
+/// #515: Enter while the network game's map loads opens no chat line: none
+/// is drawn, so what is typed would go nowhere to be seen.
+#[test]
+fn enter_while_the_map_loads_opens_no_chat_line() {
+    let mut c = scripted_client("Ann");
+    c.shell.screen = Screen::Multiplayer;
+    c.net_menu(NetHit::Host);
+    let w = last_wire();
+    let begin = begins(&["Ann", "Bob"], 5).remove(0);
+    tell(&w, &FromRelay::Begin(begin));
+    c.update(0);
+    assert_eq!(c.shell.screen, Screen::Game);
+    assert!(c.session.is_none(), "the map loads");
+    c.key(Key::Enter, true);
+    c.key(Key::Enter, false);
+    assert!(!c.typing(), "no chat line while the map loads");
+}
