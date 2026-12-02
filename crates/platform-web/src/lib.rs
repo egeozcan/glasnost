@@ -21,6 +21,7 @@
 //! On native targets this crate is empty so that the whole workspace builds
 //! and tests with plain `cargo`.
 
+pub mod described;
 #[cfg(target_arch = "wasm32")]
 pub mod download;
 #[cfg(target_arch = "wasm32")]
