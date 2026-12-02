@@ -331,6 +331,49 @@ async fn a_silent_connection_is_closed_and_its_slot_dropped() {
     r.stop();
 }
 
+/// A connection closed as too slow is cut at once: what was queued for it
+/// is not sent on, however fast it reads afterwards (#496). Our own
+/// netcode.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_connection_closed_as_too_slow_is_cut_without_its_queue() {
+    // Messages of some 250 KB, so the sockets' buffers hold few of them
+    // and the relay's queue (256) fills.
+    const N: usize = 83_000;
+    let r = relay(Limits {
+        max_message: 512 * 1024,
+        rate: 100_000,
+        burst: 100_000,
+        silent_ms: 60_000,
+        keepalive_ms: 60_000,
+        ..Limits::default()
+    })
+    .await;
+    let mut c = game(r.addr, 2).await;
+    c[1].pause();
+    for i in 0..400u32 {
+        c[0].send(frames(0, i * N as u32, N));
+    }
+    loop {
+        if let Body::Dropped { slot: 1, .. } = next_game(&mut c[0]).await.body {
+            break;
+        }
+    }
+    c[1].resume();
+    let mut after = 0;
+    loop {
+        match c[1].next().await {
+            Incoming::Game(_) => after += 1,
+            Incoming::Lobby(_) => {}
+            Incoming::Closed(_) => break,
+        }
+    }
+    assert!(
+        after < 256,
+        "{after} messages reached the connection after it was closed as too slow"
+    );
+    r.stop();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_client_that_never_reads_is_closed_as_silent() {
     let r = relay(Limits {
