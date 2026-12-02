@@ -7,13 +7,18 @@
 /// The peer's description at one end of an attempt.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Described {
+    /// One was taken: its promise may still be pending (#502).
+    taken: bool,
     set: bool,
 }
 
 impl Described {
-    /// The peer's offer or answer came: whether to set it.
+    /// The peer's offer or answer came: whether to set it. Only the first
+    /// is, and it counts as taken at once, before its promise resolves, so
+    /// a duplicate that comes meanwhile is refused instead of failing in
+    /// the browser and ending the attempt (#502).
     pub fn take(&mut self) -> bool {
-        !self.set
+        !std::mem::replace(&mut self.taken, true)
     }
 
     /// The description is set: the peer's candidates may go in.

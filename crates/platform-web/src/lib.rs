@@ -18,8 +18,9 @@
 //! soak's wasm client, `glasnost-headless-web`, M9 N6) the crate is only its
 //! WebSocket link and its report download.
 //!
-//! On native targets this crate is empty so that the whole workspace builds
-//! and tests with plain `cargo`.
+//! On native targets this crate is only its browser-free bookkeeping
+//! ([`described`]), so that the whole workspace builds and tests with plain
+//! `cargo`.
 
 pub mod described;
 #[cfg(target_arch = "wasm32")]
