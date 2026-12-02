@@ -277,12 +277,20 @@ fn wait_for_input(
     held: &mut VecDeque<(Instant, Vec<u8>)>,
     open: &mut bool,
     now: Instant,
-    _sleep: &mut impl FnMut(Duration),
+    sleep: &mut impl FnMut(Duration),
 ) {
     let timeout = held
         .front()
         .map(|(at, _)| at.saturating_duration_since(now))
         .unwrap_or(Duration::from_millis(50));
+    if !*open {
+        // The reader is gone: `recv_timeout` would return at once, every
+        // turn, until the chunk is due. // design: net (#520)
+        if timeout > Duration::ZERO {
+            sleep(timeout);
+        }
+        return;
+    }
     match rx.recv_timeout(timeout) {
         Ok(m) => held.push_back(m),
         Err(mpsc::RecvTimeoutError::Timeout) => {}
