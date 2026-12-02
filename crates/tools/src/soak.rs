@@ -992,13 +992,29 @@ pub const USAGE: &str = "soak --headless BIN [--out DIR] [--minutes M | --ticks 
 [--no-trouble | --trouble S:ROW:cut|kill,...] [--game-dir DIR | --synthetic]\n\
   soak compare [--minutes M | --ticks N] DIR DIR ...";
 
+/// The gap of the default trouble of a soak played to a winner, in seconds
+/// (design: net (#517)).
+const OPEN_GAP_S: u64 = 30;
+
+/// The least gap of the default trouble, in seconds (design: net (#517)).
+const MIN_GAP_S: u64 = 2;
+
 /// The default trouble of a soak of about `secs` wall seconds: a link cut
 /// at a sixth of the way for row 1, at two sixths for row 3, row 2's
 /// process killed and started again at half way, and the host's link cut at
 /// four sixths. Each comes long after the last was over (a rejoin takes
 /// seconds), and well inside the grace period.
+///
+/// A soak with no limit (`secs` 0: play to a winner) gets a gap of
+/// [`OPEN_GAP_S`]; a short one keeps the troubles at least [`MIN_GAP_S`]
+/// apart, so that they are never all due at second 0 (#517).
 pub fn default_trouble(secs: u64) -> Vec<(u64, usize, Trouble)> {
-    let s = secs / 6; // nocite: our own harness
+    // design: net (#517); nocite: our own harness
+    let s = if secs == 0 {
+        OPEN_GAP_S
+    } else {
+        (secs / 6).max(MIN_GAP_S)
+    };
     vec![
         (s, 1, Trouble::Cut),
         (2 * s, 3, Trouble::Cut),
@@ -1283,6 +1299,29 @@ mod tests {
 
     fn args(s: &str) -> Vec<String> {
         s.split_whitespace().map(str::to_string).collect()
+    }
+
+    /// #517: the default trouble is spread over the run, never all at
+    /// second 0, however short or open-ended the soak.
+    #[test]
+    fn the_default_trouble_is_spread_over_a_short_or_open_soak() {
+        // The long soak keeps its schedule: a sixth apart.
+        let t = default_trouble(180);
+        assert_eq!(t.iter().map(|x| x.0).collect::<Vec<_>>(), [30, 60, 90, 120]);
+        // Open-ended (play to a winner) and short ones (`--ticks 300`).
+        for secs in [0, 4, 5, 11] {
+            let t = default_trouble(secs);
+            assert_eq!(t.len(), 4);
+            assert!(t[0].0 > 0, "secs {secs}: {t:?}");
+            for w in t.windows(2) {
+                assert!(w[1].0 >= w[0].0 + 2, "secs {secs}: {t:?}");
+            }
+        }
+        // With neither --minutes nor --ticks, through `parse`.
+        let s = parse(&args("--headless bin --synthetic")).expect("parses");
+        assert!(s.trouble.iter().all(|x| x.0 > 0), "{:?}", s.trouble);
+        let s = parse(&args("--headless bin --synthetic --ticks 300")).expect("parses");
+        assert!(s.trouble.iter().all(|x| x.0 > 0), "{:?}", s.trouble);
     }
 
     #[test]

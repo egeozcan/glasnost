@@ -621,7 +621,8 @@ pub fn compare(a: &Bundle, b: &Bundle, inputs: &Inputs) -> Result<Report, String
         write_diff(&mut out, &r.diff, &slot_of_house);
     } else if r.first_tick.is_some() {
         match (&a.after, &b.after) {
-            (Some(sa), Some(sb)) if sa.ran == sb.ran => {
+            // A snapshot of no ticks has no tick before it (#519).
+            (Some(sa), Some(sb)) if sa.ran == sb.ran && sa.ran > 0 => {
                 let (xa, xb) = (load(sa, inputs, 'A')?, load(sb, inputs, 'B')?);
                 let t = sa.ran - 1;
                 let _ = writeln!(
@@ -640,7 +641,10 @@ pub fn compare(a: &Bundle, b: &Bundle, inputs: &Inputs) -> Result<Report, String
             }
         }
     }
-    r.differs = r.first_tick.is_some() || r.replay_tick.is_some() || r.orders_tick.is_some();
+    r.differs = r.first_tick.is_some()
+        || r.replay_tick.is_some()
+        || r.orders_tick.is_some()
+        || r.unreproduced.iter().any(Option::is_some);
     if !r.differs {
         let _ = writeln!(out, "No difference.");
     }
