@@ -377,6 +377,13 @@ struct Rejoin {
     asked: bool,
     /// The frame of the serving peer that carries the marker.
     marker: Option<u32>,
+    /// The ticks the serving peer says it ran: once that is past the
+    /// house's surrender, a marker it was asked for can no longer come
+    /// (its session lets the readmission go when it surrenders the house).
+    donor_ran: u32,
+    /// The number of the ask to serve: only parts that carry it are
+    /// passed on (#490).
+    serve: u32,
     /// Bytes of game passed on.
     sent: usize,
     /// When an unfinished rejoin is cancelled so it cannot starve other
@@ -430,10 +437,15 @@ impl Game {
     }
 
     /// Whether a dropped slot's house has surrendered, as far as the hub
-    /// can tell: some live person has run the surrender's tick.
+    /// can tell: some live person has run the surrender's tick. While the
+    /// slot's drop round runs its `kept`, and so that tick, is not known
+    /// yet (#491).
     fn surrendered(&self, slot: u8) -> bool {
+        // design: net (#491)
         self.surrendered[usize::from(slot)]
-            || (self.conns[usize::from(slot)].is_none() && self.max_ran > self.surrender_at(slot))
+            || (self.conns[usize::from(slot)].is_none()
+                && !self.rounds.iter().any(|r| r.slot == slot)
+                && self.max_ran > self.surrender_at(slot))
     }
 
     /// The rejoining connection, while there is one.
@@ -468,6 +480,8 @@ pub struct Hub {
     conns: BTreeMap<ConnId, Conn>,
     rooms: BTreeMap<String, Entry>,
     next: ConnId,
+    /// The number of the latest ask to serve a rejoin (#490).
+    serves: u32,
     stats: Stats,
     out: Vec<Out>,
 }
@@ -538,6 +552,7 @@ impl Hub {
             conns: BTreeMap::new(),
             rooms: BTreeMap::new(),
             next: 1,
+            serves: 0,
             stats: Stats::default(),
             out: Vec::new(),
         }
@@ -619,8 +634,20 @@ impl Hub {
     }
 
     /// Something came from `conn` that is not a message (a keepalive's
-    /// answer).
+    /// answer, or a ping of its own). It costs what a message costs, so
+    /// a flood of them is closed like one (#495). design: net (#495)
     pub fn heard(&mut self, now_ms: u64, conn: ConnId) {
+        if !self.conns.contains_key(&conn) {
+            return;
+        }
+        self.mark_heard(now_ms, conn);
+        if !self.spend(now_ms, conn) {
+            self.stats.closed_rate += 1;
+            self.close(now_ms, conn, "too many messages");
+        }
+    }
+
+    fn mark_heard(&mut self, now_ms: u64, conn: ConnId) {
         if let Some(c) = self.conns.get_mut(&conn) {
             c.last_heard = c.last_heard.max(now_ms);
         }
@@ -644,6 +671,15 @@ impl Hub {
         if self.conns.contains_key(&conn) {
             self.stats.closed_size += 1;
             self.close(now_ms, conn, "message too large");
+        }
+    }
+
+    /// `conn` sent a text message. Ours are binary, whatever the bytes
+    /// would read as: it is closed (#497). design: net (#497)
+    pub fn text(&mut self, now_ms: u64, conn: ConnId) {
+        if self.conns.contains_key(&conn) {
+            self.stats.closed_unreadable += 1;
+            self.close(now_ms, conn, "not a Glasnost message");
         }
     }
 
@@ -760,6 +796,11 @@ impl Hub {
                         )
                     }));
                 }
+            } else {
+                // A connection whose rejoin already ended (its serving peer
+                // left, its game was too large, its house surrendered): it
+                // gives back its seat (#486). design: net (#486)
+                e.room.leave(conn);
             }
             let empty = g.live().next().is_none();
             if empty {
@@ -887,7 +928,7 @@ impl Hub {
         }
         self.stats.messages_in += 1;
         self.stats.bytes_in += bytes.len() as u64;
-        self.heard(now_ms, conn);
+        self.mark_heard(now_ms, conn);
         if !self.spend(now_ms, conn) {
             self.stats.closed_rate += 1;
             self.close(now_ms, conn, "too many messages");
@@ -949,7 +990,10 @@ impl Hub {
                 self.stats.forged_senders += 1;
                 return;
             }
-            if !matches!(env.body, Body::Frames(_)) {
+            // Frames from it would be kept by the serving peer for after the
+            // readmission, unseen by every other peer (#485): only its
+            // acknowledgements go. design: net (#485)
+            if !matches!(&env.body, Body::Frames(f) if f.frames.is_empty()) {
                 self.stats.forged_rejoins += 1;
                 return;
             }
@@ -1063,6 +1107,10 @@ impl Hub {
                     .map(|(s, _)| game.kept[usize::from(s)].saturating_add(slack))
                     .fold(game.kept[usize::from(slot)], u32::min);
                 game.max_ran = game.max_ran.max(f.ran.min(ran_cap));
+                // design: net (#487)
+                if let Some(r) = game.rejoin.as_mut().filter(|r| r.donor == slot) {
+                    r.donor_ran = r.donor_ran.max(f.ran);
+                }
             }
             Body::Start(_) => {}
         }
@@ -1125,7 +1173,12 @@ impl Hub {
                     }
                 }
             }
-        } else if g.surrendered(r.slot) {
+        } else if g.surrendered(r.slot)
+            // An asked serving peer's marker may be on the way: it decides,
+            // unless that peer ran past the surrender without making it
+            // (#487). design: net (#487)
+            && (!r.asked || r.donor_ran > g.surrender_at(r.slot))
+        {
             g.rejoin = None;
             g.surrendered[s] = true;
             sends.push((
@@ -1315,12 +1368,13 @@ impl Hub {
         if rules_hash != g.started.begin.rules_hash {
             return self.refuse(now_ms, conn, Refusal::Mismatch(Field::RulesHash));
         }
+        if g.rounds.iter().any(|r| r.slot == slot) {
+            // Its drop is still being put together (N7), and with it the
+            // tick its house surrenders on (#491).
+            return self.send_lobby(now_ms, conn, &FromRelay::Refused(Refusal::Rejoining));
+        }
         if g.surrendered(slot) {
             return self.refuse(now_ms, conn, Refusal::Surrendered);
-        }
-        if g.rounds.iter().any(|r| r.slot == slot) {
-            // Its drop is still being put together (N7).
-            return self.send_lobby(now_ms, conn, &FromRelay::Refused(Refusal::Rejoining));
         }
         let mut replaced = Vec::new();
         match &g.rejoin {
@@ -1342,7 +1396,10 @@ impl Hub {
         let Some(g) = e.game.as_mut() else {
             return self.refuse(now_ms, conn, Refusal::NoGame);
         };
-        if g.rejoin.is_some() {
+        // Closing a live slot's connection just now may have started its
+        // drop round (N7): the rejoin waits for it, as above (#484).
+        // design: net (#484)
+        if g.rejoin.is_some() || g.rounds.iter().any(|r| r.slot == slot) {
             return self.send_lobby(now_ms, conn, &FromRelay::Refused(Refusal::Rejoining));
         }
         let Some((donor, donor_conn)) = g.live().next() else {
@@ -1354,6 +1411,9 @@ impl Hub {
         begin.ticket = g.tickets[s];
         let row = begin.rows.get(s).copied().unwrap_or(0);
         let name = begin.names.get(s).cloned().unwrap_or_default();
+        // design: net (#490)
+        self.serves = self.serves.wrapping_add(1);
+        let serve = self.serves;
         g.rejoin = Some(Rejoin {
             slot,
             conn: Some(conn),
@@ -1361,6 +1421,8 @@ impl Hub {
             donor_conn,
             asked: false,
             marker: None,
+            donor_ran: 0,
+            serve,
             sent: 0,
             deadline: now_ms.saturating_add(self.limits.rejoin_ms),
         });
@@ -1368,6 +1430,8 @@ impl Hub {
         self.stats.rejoins += 1;
         self.enter(conn, code);
         self.send_lobby(now_ms, conn, &FromRelay::Rejoined(begin));
+        // The ask's number goes just before the ask, on the same queue.
+        self.send_lobby(now_ms, donor_conn, &FromRelay::Serving { slot, serve });
         self.send(
             now_ms,
             donor_conn,
@@ -1386,9 +1450,21 @@ impl Hub {
         else {
             return;
         };
-        let Some(r) = g.rejoin.as_mut().filter(|r| r.donor_conn == conn) else {
+        // Once the rejoining peer said it caught up it needs no more of the
+        // game, and a part cannot end the rejoin while the readmission's
+        // marker may be on the way (#487). design: net (#487)
+        let Some(r) = g
+            .rejoin
+            .as_mut()
+            .filter(|r| r.donor_conn == conn && !r.asked)
+        else {
             return;
         };
+        // A part of an earlier ask, still on the way when that rejoin ended
+        // (#490). design: net (#490)
+        if part.serve != r.serve {
+            return;
+        }
         let Some(to) = r.conn else {
             return;
         };

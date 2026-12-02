@@ -658,6 +658,31 @@ fn the_limits_on_size_rate_rooms_and_connections_hold() {
     assert_eq!((s.closed_size, s.closed_rate), (1, 1));
 }
 
+/// Keepalive frames (a WebSocket ping or pong) spend from the same bucket
+/// as messages: a flood of them closes the connection (#495). Our own
+/// netcode.
+#[test]
+fn keepalive_frames_spend_from_the_rate_bucket() {
+    let mut h = hub_with(Limits {
+        rate: 10,
+        burst: 5,
+        ..Limits::default()
+    });
+    let a = h.connect(0).unwrap();
+    for _ in 0..5 {
+        h.heard(1000, a);
+    }
+    assert!(closes(&h.take_out()).is_empty(), "a burst of 5 is allowed");
+    h.heard(1100, a);
+    assert!(
+        closes(&h.take_out()).is_empty(),
+        "a tenth of a second earns one"
+    );
+    h.heard(1100, a);
+    assert_eq!(closes(&h.take_out()), [(a, "too many messages".to_owned())]);
+    assert_eq!(h.stats().closed_rate, 1);
+}
+
 #[test]
 fn players_per_room_are_the_rows_of_the_setup() {
     let mut h = hub();
@@ -1157,6 +1182,406 @@ fn a_drop_of_a_slot_with_direct_links_waits_for_its_peers_frames() {
         (s.rounds, s.held_parts, s.held_refused, s.drops),
         (1, 3, 0, 1)
     );
+}
+
+fn rejoin(code: &str, slot: u8, ticket: [u8; 16]) -> Vec<u8> {
+    msg(&ToRelay::Rejoin {
+        code: code.into(),
+        slot,
+        ticket,
+        build: "build-1".into(),
+        rules_hash: "rules-1".into(),
+    })
+}
+
+/// Whether `outs` asks anyone to serve a rejoin.
+fn serves(outs: &[Out]) -> bool {
+    game_out(outs)
+        .iter()
+        .any(|(_, e)| matches!(e.body, Body::Serve { on: true, .. }))
+}
+
+/// A ticket for a slot still live replaces its connection; when that slot
+/// signalled, the replacement starts a drop round, and the rejoin waits
+/// for it as any other rejoin does (#484). Our own netcode.
+#[test]
+fn a_rejoin_that_replaces_a_live_slot_waits_for_its_drop_round() {
+    let mut h = hub();
+    let (code, c, tickets) = game_tickets(&mut h, 2);
+    h.receive(1, c[1], &signal(0, offer()));
+    h.receive(2, c[1], &frames(1, 0, 5));
+    h.take_out();
+    let r = h.connect(3).unwrap();
+    h.receive(3, r, &rejoin(&code, 1, tickets[1]));
+    let outs = h.take_out();
+    assert_eq!(
+        closes(&outs),
+        [(c[1], "replaced by a rejoin of the same slot".to_owned())]
+    );
+    assert!(
+        game_out(&outs).contains(&(
+            c[0],
+            Envelope {
+                from: RELAY,
+                body: Body::Closing {
+                    slot: 1,
+                    forwarded: 5
+                },
+            }
+        )),
+        "{:?}",
+        game_out(&outs)
+    );
+    let to_r: Vec<FromRelay> = lobby_out(&outs)
+        .into_iter()
+        .filter(|(to, _)| *to == r)
+        .map(|(_, m)| m)
+        .collect();
+    assert_eq!(
+        to_r,
+        [FromRelay::Refused(Refusal::Rejoining)],
+        "the rejoin waits for the round"
+    );
+    assert!(!serves(&outs), "nobody is asked to serve yet");
+    assert_eq!(h.rejoining(&code), None);
+    // The round ends; the slot is away and its ticket now opens it.
+    h.receive(4, c[0], &held(0, 1, 5, 2, true));
+    let out = game_out(&h.take_out());
+    assert!(
+        out.iter()
+            .any(|(_, e)| e.body == Body::Dropped { slot: 1, kept: 7 }),
+        "{out:?}"
+    );
+    h.receive(5, r, &rejoin(&code, 1, tickets[1]));
+    let outs = h.take_out();
+    assert!(
+        lobby_out(&outs)
+            .iter()
+            .any(|(to, m)| *to == r && matches!(m, FromRelay::Rejoined(_))),
+        "{:?}",
+        lobby_out(&outs)
+    );
+    assert!(serves(&outs));
+    assert_eq!(h.rejoining(&code), Some(1));
+}
+
+fn frames_ran(from: u8, first: u32, n: usize, ran: u32) -> Vec<u8> {
+    wire::encode(&Envelope {
+        from,
+        body: Body::Frames(Frames {
+            first,
+            frames: vec![Frame::default(); n],
+            ran,
+            ..Frames::default()
+        }),
+    })
+}
+
+fn marker(from: u8, first: u32, slot: u8) -> Vec<u8> {
+    wire::encode(&Envelope {
+        from,
+        body: Body::Frames(Frames {
+            first,
+            frames: vec![Frame {
+                resume: Some(slot),
+                ..Frame::default()
+            }],
+            ..Frames::default()
+        }),
+    })
+}
+
+/// A game of three persons with a 100-tick grace period; slot 1 dropped
+/// after 10 frames, rejoined on a new connection, caught up, and slot 0
+/// was asked to readmit it.
+fn asked_rejoin(limits: Limits) -> (Hub, String, Vec<ConnId>, ConnId) {
+    let mut h = hub_with(Limits {
+        grace_ms: 6_600,
+        ..limits
+    });
+    let (code, c, tickets) = game_tickets(&mut h, 3);
+    for (s, &conn) in c.iter().enumerate() {
+        h.receive(1, conn, &frames(s as u8, 0, 10));
+    }
+    h.closed(2, c[1]);
+    let r = h.connect(3).unwrap();
+    h.receive(3, r, &rejoin(&code, 1, tickets[1]));
+    assert_eq!(h.rejoining(&code), Some(1));
+    h.receive(4, r, &msg(&ToRelay::CaughtUp));
+    let asked = game_out(&h.take_out());
+    assert!(
+        asked.contains(&(
+            c[0],
+            Envelope {
+                from: RELAY,
+                body: Body::Resume { slot: 1 }
+            }
+        )),
+        "{asked:?}"
+    );
+    (h, code, c, r)
+}
+
+/// Once the serving peer was asked to readmit, its marker may be on the
+/// way: another peer running past the surrender's tick first does not end
+/// the rejoin, and the marker that comes is taken, not punished (#487).
+/// Our own netcode.
+#[test]
+fn an_asked_marker_is_taken_after_another_peer_ran_past_the_surrender() {
+    let (mut h, code, c, r) = asked_rejoin(Limits::default());
+    // Slot 1 surrenders on tick 110. Slot 0 made frames to 115; slot 2
+    // runs to 115 before slot 0's marker comes.
+    h.receive(5, c[0], &frames_ran(0, 10, 105, 20));
+    h.receive(6, c[2], &frames_ran(2, 10, 110, 115));
+    let outs = h.take_out();
+    assert!(closes(&outs).is_empty(), "{:?}", closes(&outs));
+    // The marker, in slot 0's frame 115: past the surrender, so the house
+    // surrenders, but slot 0 did as asked.
+    h.receive(7, c[0], &marker(0, 115, 1));
+    let outs = h.take_out();
+    assert!(
+        closes(&outs).iter().all(|(to, _)| *to != c[0]),
+        "the serving peer is not closed: {:?}",
+        closes(&outs)
+    );
+    assert_eq!(
+        closes(&outs),
+        [(
+            r,
+            "too late: the grace period ran out and your house surrendered".to_owned()
+        )]
+    );
+    assert_eq!(h.rejoining(&code), None);
+    assert_eq!(h.stats().readmitted, 0);
+}
+
+/// A part of the game after the rejoining peer said it caught up is not
+/// passed on: it cannot end an asked rejoin, whose marker is then taken
+/// (#487). Our own netcode.
+#[test]
+fn parts_after_the_catch_up_cannot_end_an_asked_rejoin() {
+    let (mut h, code, c, r) = asked_rejoin(Limits {
+        max_snapshot: 100,
+        ..Limits::default()
+    });
+    h.receive(
+        5,
+        c[0],
+        &msg(&ToRelay::Snapshot(glasnost_net::lobby::Part {
+            serve: 0,
+            part: 0,
+            parts: 1,
+            bytes: vec![0; 200],
+        })),
+    );
+    let outs = h.take_out();
+    assert!(closes(&outs).is_empty(), "{:?}", closes(&outs));
+    assert!(lobby_out(&outs).is_empty(), "not passed on");
+    h.receive(6, c[0], &marker(0, 10, 1));
+    let outs = h.take_out();
+    assert!(closes(&outs).is_empty(), "{:?}", closes(&outs));
+    assert_eq!(h.rejoining(&code), None);
+    assert_eq!(h.stats().readmitted, 1);
+    assert!(game_out(&outs).iter().any(|(to, _)| *to == r));
+}
+
+fn part(serve: u32, part: u32, parts: u32) -> Vec<u8> {
+    msg(&ToRelay::Snapshot(glasnost_net::lobby::Part {
+        serve,
+        part,
+        parts,
+        bytes: vec![part as u8; 8],
+    }))
+}
+
+/// The number of the ask to serve that `to` was sent, if any.
+fn serving(outs: &[Out], to: ConnId) -> Option<u32> {
+    lobby_out(outs).into_iter().find_map(|(t, m)| match m {
+        FromRelay::Serving { serve, .. } if t == to => Some(serve),
+        _ => None,
+    })
+}
+
+/// The snapshot parts `to` was sent: (part, parts).
+fn parts_to(outs: &[Out], to: ConnId) -> Vec<(u32, u32)> {
+    lobby_out(outs)
+        .into_iter()
+        .filter_map(|(t, m)| match m {
+            FromRelay::Snapshot(p) if t == to => Some((p.part, p.parts)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Each ask to serve a rejoin is numbered, and only the parts of the
+/// latest ask reach the rejoining connection: parts still on the way from
+/// a rejoin that ended go no further (#490). Our own netcode.
+#[test]
+fn parts_of_an_earlier_ask_never_reach_a_later_rejoin() {
+    let mut h = hub();
+    let (code, c, tickets) = game_tickets(&mut h, 3);
+    h.closed(1, c[2]);
+    h.take_out();
+    let r1 = h.connect(2).unwrap();
+    h.receive(2, r1, &rejoin(&code, 2, tickets[2]));
+    let outs = h.take_out();
+    assert!(serves(&outs));
+    let first = serving(&outs, c[0]).expect("the ask's number, to the serving peer");
+    h.receive(3, c[0], &part(first, 0, 10));
+    assert_eq!(parts_to(&h.take_out(), r1), [(0, 10)]);
+    // The rejoining connection goes; the slot's next rejoin is served by
+    // slot 0 again, while parts of the first transfer are on the way.
+    h.closed(4, r1);
+    h.take_out();
+    let r2 = h.connect(5).unwrap();
+    h.receive(5, r2, &rejoin(&code, 2, tickets[2]));
+    let outs = h.take_out();
+    assert!(serves(&outs));
+    let second = serving(&outs, c[0]).expect("the second ask's number");
+    assert_ne!(first, second);
+    h.receive(6, c[0], &part(first, 1, 10));
+    h.receive(6, c[0], &part(first, 2, 10));
+    assert!(
+        parts_to(&h.take_out(), r2).is_empty(),
+        "the first ask's parts go no further"
+    );
+    h.receive(7, c[0], &part(second, 0, 3));
+    h.receive(7, c[0], &part(second, 1, 3));
+    assert_eq!(parts_to(&h.take_out(), r2), [(0, 3), (1, 3)]);
+}
+
+/// A rejoining peer makes no frame before it is readmitted: frames from it
+/// are not passed on to the peer serving it, whose session would keep them
+/// for after the readmission; its acknowledgements still are (#485). Our
+/// own netcode.
+#[test]
+fn a_rejoining_peer_s_frames_never_reach_the_serving_peer() {
+    let mut h = hub();
+    let (code, c, tickets) = game_tickets(&mut h, 3);
+    h.closed(1, c[2]);
+    let r = h.connect(2).unwrap();
+    h.receive(2, r, &rejoin(&code, 2, tickets[2]));
+    assert_eq!(h.rejoining(&code), Some(2));
+    h.take_out();
+    let s0 = h.stats();
+    h.receive(3, r, &frames(2, 20, 3));
+    h.receive(3, r, &marker(2, 23, 1));
+    assert!(game_out(&h.take_out()).is_empty(), "not passed on");
+    assert_eq!(h.stats().forged_rejoins, s0.forged_rejoins + 2);
+    // An acknowledgement alone goes to the serving peer.
+    h.receive(4, r, &frames(2, 0, 0));
+    let out = game_out(&h.take_out());
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].0, c[0]);
+}
+
+/// A rejoining connection the hub closes because its serving peer left
+/// leaves the room too: the slot's next rejoin takes its seat, and chats
+/// under its row and name both ways (#486). Our own netcode.
+#[test]
+fn a_rejoin_after_the_serving_peer_left_has_its_seat_and_chat() {
+    let mut h = hub();
+    let (code, c, tickets) = game_tickets(&mut h, 3);
+    h.closed(1, c[2]);
+    let r1 = h.connect(2).unwrap();
+    h.receive(2, r1, &rejoin(&code, 2, tickets[2]));
+    assert_eq!(h.rejoining(&code), Some(2));
+    h.take_out();
+    // Slot 0, which served it, goes: the rejoin cannot finish.
+    h.closed(3, c[0]);
+    let outs = h.take_out();
+    assert!(
+        closes(&outs).iter().any(|(to, _)| *to == r1),
+        "{:?}",
+        closes(&outs)
+    );
+    assert_eq!(h.rejoining(&code), None);
+    let r2 = h.connect(4).unwrap();
+    h.receive(4, r2, &rejoin(&code, 2, tickets[2]));
+    assert_eq!(h.rejoining(&code), Some(2));
+    h.take_out();
+    h.receive(5, r2, &chat("back soon"));
+    let got = chats(&h.take_out());
+    let to_1: Vec<&ChatLine> = got
+        .iter()
+        .filter(|(to, _)| *to == c[1])
+        .map(|(_, l)| l)
+        .collect();
+    let [line] = &to_1[..] else {
+        panic!("{got:?}");
+    };
+    assert_eq!(
+        (line.from, line.row, line.name.as_str(), line.text.as_str()),
+        (r2, 2, "P2", "back soon")
+    );
+    h.receive(6, c[1], &chat("welcome"));
+    let got = chats(&h.take_out());
+    assert!(
+        got.iter().any(|(to, l)| *to == r2 && l.text == "welcome"),
+        "{got:?}"
+    );
+}
+
+/// While a slot's drop round runs, its `kept` is not yet known: peers on
+/// a direct link may have run far past what the hub forwarded. A rejoin
+/// then waits for the round instead of being refused as surrendered,
+/// which would make the client forget its ticket (#491). Our own netcode.
+#[test]
+fn a_rejoin_during_a_drop_round_waits_instead_of_being_refused_as_surrendered() {
+    let mut h = hub_with(Limits {
+        // 100 ticks at the room's speed (66 ms a tick), shorter than a lead.
+        grace_ms: 6_600,
+        ..Limits::default()
+    });
+    let lead = glasnost_net::session::lead(&Limits::default().params);
+    assert!(lead > 100 + 10, "the grace period is shorter than a lead");
+    let (code, c, tickets) = game_tickets(&mut h, 2);
+    h.receive(1, c[1], &signal(0, offer()));
+    h.receive(2, c[1], &frames(1, 0, 10));
+    // Slot 0 heard slot 1 on their direct link and ran tick 199.
+    h.receive(
+        3,
+        c[0],
+        &wire::encode(&Envelope {
+            from: 0,
+            body: Body::Frames(Frames {
+                first: 0,
+                frames: vec![Frame::default(); 210],
+                ran: 200,
+                ..Frames::default()
+            }),
+        }),
+    );
+    h.take_out();
+    h.closed(4, c[1]);
+    let out = game_out(&h.take_out());
+    assert!(
+        out.iter()
+            .any(|(_, e)| matches!(e.body, Body::Closing { slot: 1, .. })),
+        "a round: {out:?}"
+    );
+    let r = h.connect(5).unwrap();
+    h.receive(5, r, &rejoin(&code, 1, tickets[1]));
+    assert_eq!(
+        lobby_out(&h.take_out()),
+        [(r, FromRelay::Refused(Refusal::Rejoining))],
+        "not surrendered while the round runs"
+    );
+    // Slot 0 held slot 1's frames 10 to 199: the house surrenders on tick
+    // 300, and the rejoin goes ahead.
+    h.receive(6, c[0], &held(0, 1, 10, 190, true));
+    assert_eq!(h.kept(&code, 1), Some(200));
+    h.take_out();
+    h.receive(7, r, &rejoin(&code, 1, tickets[1]));
+    let outs = h.take_out();
+    assert!(
+        lobby_out(&outs)
+            .iter()
+            .any(|(to, m)| *to == r && matches!(m, FromRelay::Rejoined(_))),
+        "{:?}",
+        lobby_out(&outs)
+    );
+    assert_eq!(h.rejoining(&code), Some(1));
 }
 
 #[test]

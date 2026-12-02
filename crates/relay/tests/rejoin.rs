@@ -203,6 +203,8 @@ struct Peer {
     /// Its process's clock at the virtual time 0 (a rejoining peer's starts
     /// at 0 when it is made).
     clock0: i64,
+    /// The number of the hub's latest ask to serve each slot (#490).
+    serve_ids: BTreeMap<u8, u32>,
 }
 
 impl Peer {
@@ -250,6 +252,7 @@ impl Peer {
             lag: 0,
             outq: VecDeque::new(),
             clock0,
+            serve_ids: BTreeMap::new(),
         }
     }
 
@@ -298,6 +301,9 @@ impl Peer {
                     None => self.early.push(b),
                 },
                 Incoming::Lobby(FromRelay::Snapshot(part)) => self.take_part(&part, t),
+                Incoming::Lobby(FromRelay::Serving { slot, serve }) => {
+                    self.serve_ids.insert(slot, serve);
+                }
                 Incoming::Lobby(m) => self.lobby.push(m),
                 Incoming::Closed(r) => {
                     self.closed = r;
@@ -384,16 +390,18 @@ impl Peer {
             net.send(conn, &m);
         }
         for e in s.take_events() {
-            if let Event::Serve { .. } = e {
+            if let Event::Serve { slot } = e {
                 let bytes = Transfer::of(s, &self.game)
                     .expect("a running session")
                     .to_bytes();
                 self.served.push(bytes.len());
                 let ps = rejoin::parts(&bytes);
                 let n = ps.len() as u32;
+                let serve = self.serve_ids.get(&slot).copied().unwrap_or(0);
                 for (i, b) in ps.into_iter().enumerate() {
                     self.parts
                         .push_back(lobby::wire::encode(&ToRelay::Snapshot(Part {
+                            serve,
                             part: i as u32,
                             parts: n,
                             bytes: b,

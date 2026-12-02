@@ -78,9 +78,9 @@ impl Client {
         });
         let reader = tokio::spawn(async move {
             loop {
-                if stop.load(Ordering::SeqCst) {
-                    // Reads nothing more, so answers no keepalive.
-                    std::future::pending::<()>().await;
+                while stop.load(Ordering::SeqCst) {
+                    // Reads nothing while paused, so answers no keepalive.
+                    tokio::time::sleep(Duration::from_millis(10)).await;
                 }
                 let Some(m) = source.next().await else { break };
                 let item = match m {
@@ -173,6 +173,11 @@ impl Client {
     /// keeps its socket open but answers no keepalive.
     pub fn pause(&self) {
         self.paused.store(true, Ordering::SeqCst);
+    }
+
+    /// Reads again after [`Client::pause`].
+    pub fn resume(&self) {
+        self.paused.store(false, Ordering::SeqCst);
     }
 
     /// Cuts the connection at once, as a crashed client would.

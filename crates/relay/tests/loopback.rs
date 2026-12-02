@@ -254,6 +254,23 @@ async fn hostile_bytes_close_the_connection_with_a_reason_and_the_relay_goes_on(
     r.stop();
 }
 
+/// Our messages are binary: a text message is closed as not ours, even
+/// when its bytes would read as a lobby message (#497). Our own netcode.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lobby_message_sent_as_text_is_not_taken() {
+    let r = relay(Limits::default()).await;
+    let bytes = glasnost_net::lobby::wire::encode(&ToRelay::Ping { stamp: 77 });
+    let text = String::from_utf8(bytes).expect("these bytes are text");
+    let mut a = Client::connect(r.addr).await;
+    a.text(&text);
+    match a.next().await {
+        Incoming::Closed(why) => assert_eq!(why.as_deref(), Some("not a Glasnost message")),
+        Incoming::Lobby(FromRelay::Closing(why)) => assert_eq!(why, "not a Glasnost message"),
+        other => panic!("answered: {other:?}"),
+    }
+    r.stop();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rate_rooms_and_connections_are_limited() {
     let r = relay(Limits {
@@ -310,6 +327,49 @@ async fn a_silent_connection_is_closed_and_its_slot_dropped() {
             body: Body::Dropped { slot: 0, kept: 0 },
         },
         "slot 0 never sent a frame"
+    );
+    r.stop();
+}
+
+/// A connection closed as too slow is cut at once: what was queued for it
+/// is not sent on, however fast it reads afterwards (#496). Our own
+/// netcode.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_connection_closed_as_too_slow_is_cut_without_its_queue() {
+    // Messages of some 250 KB, so the sockets' buffers hold few of them
+    // and the relay's queue (256) fills.
+    const N: usize = 83_000;
+    let r = relay(Limits {
+        max_message: 512 * 1024,
+        rate: 100_000,
+        burst: 100_000,
+        silent_ms: 60_000,
+        keepalive_ms: 60_000,
+        ..Limits::default()
+    })
+    .await;
+    let mut c = game(r.addr, 2).await;
+    c[1].pause();
+    for i in 0..400u32 {
+        c[0].send(frames(0, i * N as u32, N));
+    }
+    loop {
+        if let Body::Dropped { slot: 1, .. } = next_game(&mut c[0]).await.body {
+            break;
+        }
+    }
+    c[1].resume();
+    let mut after = 0;
+    loop {
+        match c[1].next().await {
+            Incoming::Game(_) => after += 1,
+            Incoming::Lobby(_) => {}
+            Incoming::Closed(_) => break,
+        }
+    }
+    assert!(
+        after < 256,
+        "{after} messages reached the connection after it was closed as too slow"
     );
     r.stop();
 }
