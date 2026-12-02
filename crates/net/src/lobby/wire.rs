@@ -185,7 +185,8 @@ pub enum ToRelay {
         rules_hash: String,
     },
     /// One part of the game for a rejoining peer, from the peer the relay
-    /// asked ([`crate::wire::Body::Serve`]); parts go in order, from 0.
+    /// asked ([`crate::wire::Body::Serve`]); parts go in order, from 0,
+    /// each with the number of the ask ([`FromRelay::Serving`]).
     Snapshot(Part),
     /// The rejoining peer has run every tick it has the frames for: it
     /// may be readmitted.
@@ -272,6 +273,11 @@ pub type Ticket = [u8; 16];
 /// One part of a rejoining peer's game ([`crate::rejoin`]).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Part {
+    /// The number of the relay's ask to serve that this part answers
+    /// ([`FromRelay::Serving`]): the relay passes on only the parts of its
+    /// latest ask, so parts still on the way from an earlier one go no
+    /// further (#490). The rejoining peer need not read it.
+    pub serve: u32,
     /// Its number, from 0.
     pub part: u32,
     /// How many parts there are.
@@ -559,6 +565,15 @@ pub enum FromRelay {
     Pong {
         /// The stamp the client sent.
         stamp: u32,
+    },
+    /// The number of the relay's ask to serve the rejoin of `slot`, sent
+    /// just before that ask ([`crate::wire::Body::Serve`]): the peer puts
+    /// it in every [`Part`] it sends for that ask (#490).
+    Serving {
+        /// The rejoining slot.
+        slot: u8,
+        /// The ask's number.
+        serve: u32,
     },
 }
 

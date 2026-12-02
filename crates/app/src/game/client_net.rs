@@ -28,7 +28,7 @@
 //! it can and is readmitted. A peer the relay asks sends the game in
 //! parts, one every 25 ms, while it plays on.
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use glasnost_net::desync::{Bundle, Evidence, Perturb};
 use glasnost_net::lobby::wire::{self as lobby_wire};
@@ -191,6 +191,9 @@ pub(super) struct Net {
     last_part: Option<u64>,
     /// The rejoining peers' slots whose game is still to be made.
     to_serve: BTreeSet<u8>,
+    /// The number of the relay's latest ask to serve each slot, put in
+    /// every part sent for it (#490).
+    serve_ids: BTreeMap<u8, u32>,
     /// Bytes of game this peer sent rejoining peers, and the bytes of the
     /// game it was sent (counts for the local lane).
     sent_bytes: u64,
@@ -241,6 +244,7 @@ impl Net {
             serving: VecDeque::new(),
             last_part: None,
             to_serve: BTreeSet::new(),
+            serve_ids: BTreeMap::new(),
             sent_bytes: 0,
             received_bytes: None,
             stalled_since: None,
@@ -694,8 +698,10 @@ impl Client {
         net.sent_bytes += bytes.len() as u64;
         let ps = rejoin::parts(&bytes);
         let n = ps.len() as u32;
+        let serve = net.serve_ids.get(&slot).copied().unwrap_or(0);
         for (i, b) in ps.into_iter().enumerate() {
             let m = ToRelay::Snapshot(Part {
+                serve,
                 part: i as u32,
                 parts: n,
                 bytes: b,
@@ -1034,6 +1040,10 @@ impl Client {
                 }
             }
             FromRelay::Pong { stamp } => net.pong(now_ms.max(0) as u64, stamp),
+            // The ask that follows it is answered with this number (#490).
+            FromRelay::Serving { slot, serve } => {
+                net.serve_ids.insert(slot, serve);
+            }
         }
     }
 

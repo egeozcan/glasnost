@@ -1343,6 +1343,7 @@ fn parts_after_the_catch_up_cannot_end_an_asked_rejoin() {
         5,
         c[0],
         &msg(&ToRelay::Snapshot(glasnost_net::lobby::Part {
+            serve: 0,
             part: 0,
             parts: 1,
             bytes: vec![0; 200],
