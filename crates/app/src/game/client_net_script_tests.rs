@@ -624,3 +624,30 @@ fn a_rejoin_s_catch_up_stops_at_the_tick_that_readmits_it() {
         "the catch-up ends with the readmitting tick"
     );
 }
+
+/// #507: a lockstep message that comes in the same batch as the game's
+/// start, behind it, counts: here the relay's word that Bob dropped before
+/// his game began, without which Ann waits for him for ever.
+#[test]
+fn a_lockstep_message_behind_the_start_in_one_batch_counts() {
+    let persons = ["Ann", "Bob"];
+    let mut a = scripted_client("Ann");
+    a.shell.screen = Screen::Multiplayer;
+    a.net_menu(NetHit::Host);
+    let w = last_wire();
+    let _ = take_sent(&w);
+    let begin = begins(&persons, 5).remove(0);
+    let bob = 1 - begin.you;
+    tell(&w, &FromRelay::Begin(begin));
+    tell_lockstep(&w, Body::Dropped { slot: bob, kept: 0 });
+    a.update(0);
+    run_start(&mut a);
+    let mut t = 0;
+    while t < 2_000 {
+        t += 4;
+        a.update(t);
+    }
+    let ls = lockstep_of(&a).expect("Ann's lockstep");
+    assert_eq!(ls.phase(), Phase::Running, "Ann does not wait for Bob");
+    assert!(world_tick(&a) > 0, "Ann's game runs");
+}
