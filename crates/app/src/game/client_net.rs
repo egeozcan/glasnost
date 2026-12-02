@@ -152,6 +152,9 @@ pub(super) enum Intent {
 /// A connection to a relay and what came of it.
 pub(super) struct Net {
     link: Box<dyn Link>,
+    /// The relay address the link went to (design: net (#516): the game
+    /// kept for a rejoin names it, whatever the relay field says later).
+    relay: String,
     pub(super) intent: Intent,
     /// The room, once in one.
     pub(super) room: Option<RoomView>,
@@ -219,9 +222,10 @@ pub(super) struct Net {
 }
 
 impl Net {
-    fn new(link: Box<dyn Link>, intent: Intent) -> Self {
+    fn new(link: Box<dyn Link>, relay: String, intent: Intent) -> Self {
         Self {
             link,
+            relay,
             intent,
             room: None,
             chat: Vec::new(),
@@ -522,12 +526,9 @@ impl Client {
         let (Some(b), Some(code)) = (n.begin.as_ref(), n.code()) else {
             return;
         };
-        let relay = match &n.intent {
-            Intent::Rejoin(r) => r.relay.clone(),
-            _ => self.netform.relay.trim().to_owned(),
-        };
         let r = Rejoin {
-            relay,
+            // design: net (#516): the relay connected to, not the field's text now
+            relay: n.relay.clone(),
             code,
             slot: b.you,
             ticket: b.ticket,
@@ -586,7 +587,7 @@ impl Client {
             }
         };
         let link = connect(&relay);
-        let mut net = Net::new(link, intent);
+        let mut net = Net::new(link, relay, intent);
         net.direct = Some(self.direct_setup());
         net.send(&first);
         self.net = Some(net);

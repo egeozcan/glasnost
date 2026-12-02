@@ -166,7 +166,8 @@ impl NetForm {
         if let Some(code) = &self.rejoin {
             y += 30;
             let r = Rect::new(x0, y, 290, 22);
-            let can = !busy && !self.relay.trim().is_empty();
+            // design: net (#516): Reconnect goes to the relay kept with the game, not the field's
+            let can = !busy;
             widget::button(&mut d, r, &format!("Reconnect to game {code}"), hot(r), can);
             if can {
                 t.push(r, NetHit::Reconnect);
