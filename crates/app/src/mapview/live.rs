@@ -5975,6 +5975,18 @@ pub(super) fn cloak_items(
         items.retain(|i| i.paint != Paint::Shadow);
     }
     // spec: S-0514 claim 27 (an erased or phasing body's code combines with the cloak's, S-0109 Terms)
+    // spec: S-0109 claim 21 (a slot animation drawn translucent by its own type's row of claim 20
+    // combines that code with the erasure's, Terms), claim 20 (the rows do not combine: the cloak's
+    // look leaves it its own code); design: render (#528)
+    if erased.is_some() {
+        for i in items.iter_mut() {
+            if let Paint::Translucent(s, own) = i.paint
+                && let Some(t) = combine_codes(Some(own), erased)
+            {
+                i.paint = Paint::Translucent(s, t);
+            }
+        }
+    }
     let blend = combine_codes(blend, erased);
     if let Some(t) = blend {
         for i in items.iter_mut() {
