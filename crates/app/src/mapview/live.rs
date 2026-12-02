@@ -1852,6 +1852,11 @@ impl Live {
         self.lines.beams.clear();
         self.lines.flashes.clear();
         self.lines.bolts.clear();
+        // design: render (#98, #524) the magnetic waves drawn before leave unless the game still has them
+        // (S-0607 claim 25: drawn until removed); a wave carries its picture's ends only in the event that
+        // made it, so one the drawing never saw is not drawn
+        let waves = &self.world.waves;
+        self.lines.waves.retain(|id, _| waves.contains_key(id));
         // design: render (#98) the drawing's own animations end; those that show the game's are kept and follow it
         // design: render (R19) a control ring shows the game's control records (S-0601 claim 18), so it is kept and follows them too
         self.anims.retain(|a| {
