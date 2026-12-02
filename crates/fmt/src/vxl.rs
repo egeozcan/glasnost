@@ -209,15 +209,19 @@ pub fn column_bytes(voxels: &[Voxel], size: [u8; 3]) -> Vec<Option<Vec<u8>>> {
         .collect()
 }
 
-/// A limb's voxels, and each column's stored data (`None`: marked empty)
-/// in column order, from one walk over its column tables (#577).
+/// Each column's stored data in column order (`None`: marked empty), as
+/// [`Limb::columns`] keeps it.
+type StoredColumns = Vec<Option<Vec<u8>>>;
+
+/// A limb's voxels, and each column's stored data, from one walk over its
+/// column tables (#577).
 fn decode_columns(
     body: &[u8],
     start_ofs: usize,
     end_ofs: usize,
     data_ofs: usize,
     size: [u8; 3],
-) -> Result<(Vec<Voxel>, Vec<Option<Vec<u8>>>)> {
+) -> Result<(Vec<Voxel>, StoredColumns)> {
     let [sx, sy, sz] = size.map(usize::from);
     let columns = sx * sy;
     if columns * sz > MAX_VOXEL_CELLS {
