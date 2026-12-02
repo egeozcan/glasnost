@@ -813,3 +813,21 @@ fn enter_while_the_map_loads_opens_no_chat_line() {
     c.key(Key::Enter, false);
     assert!(!c.typing(), "no chat line while the map loads");
 }
+
+/// #516: the game kept for a rejoin names the relay the client connected
+/// to, not what the relay field says when the game begins (edited while
+/// the client connected).
+#[test]
+fn the_game_kept_for_a_rejoin_names_the_relay_connected_to() {
+    let mut c = scripted_client("Ann");
+    c.shell.screen = Screen::Multiplayer;
+    c.net_menu(NetHit::Host);
+    let w = last_wire();
+    assert_eq!(w.borrow().url, SCRIPTED);
+    c.netform.relay = "ws://elsewhere.invalid/".into();
+    tell(&w, &FromRelay::Room(room_view(&["Ann"], 0)));
+    tell(&w, &FromRelay::Begin(begins(&["Ann"], 0).remove(0)));
+    c.update(0);
+    let kept = c.settings.rejoin.clone().expect("the game is kept");
+    assert_eq!(kept.relay, SCRIPTED);
+}
