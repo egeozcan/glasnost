@@ -5032,6 +5032,75 @@ fn magnetic_wave_is_drawn_in_the_air_layer_until_removed() {
     assert!(scene.spots.is_empty());
 }
 
+/// design: render (#98, #524) (a resume ends the drawing's own presentation of the ticks it did
+/// not see, the magnetic waves among the beams, flashes and bolts): a wave the game removed while
+/// the drawing was away is not drawn on the resumed frame; spec: S-0607 claim 25 (drawn until
+/// removed, then it vanishes at once)
+#[test]
+fn a_resume_drops_the_waves_drawn_before_it() {
+    use glasnost_render::spots::SpotKind;
+    use glasnost_sim::combat::effects::Effect;
+    use glasnost_sim::world::Pos;
+    let (mut live, mut scene, map, import, catalogue, assets) = client_live();
+    let palettes = PaletteState::at_program_start(None, None, PaletteQuirks::default());
+    let options = Options::default();
+    let inputs = Inputs {
+        map: &map,
+        import: &import,
+        catalogue: &catalogue,
+        palettes: &palettes,
+        assets: &assets,
+        options: &options,
+        rules: None,
+        cells: None,
+    };
+    live.step();
+    let firer = *live.world.objects.keys().next().expect("an object");
+    let id = ObjectId(1 << 20);
+    live.world.waves.insert(
+        id,
+        glasnost_sim::lift::Wave {
+            firer,
+            target: Target::Cell(glasnost_map::CellXY::new(5, 5)),
+            a: glasnost_num::soft::F64::ZERO,
+            b: glasnost_num::soft::F64::ZERO,
+            ended: true,
+        },
+    );
+    live.world.effects.push(Effect::Wave {
+        id,
+        from: Pos {
+            x: 4 * 256,
+            y: 4 * 256,
+            z: 0,
+        },
+        to: Pos {
+            x: 7 * 256,
+            y: 4 * 256,
+            z: 0,
+        },
+    });
+    live.after_tick();
+    live.redraw(&inputs, &mut scene);
+    let waves = |scene: &Scene| {
+        scene
+            .spots
+            .iter()
+            .filter(|g| {
+                g.spots
+                    .iter()
+                    .any(|s| matches!(s.kind, SpotKind::Wave { .. }))
+            })
+            .count()
+    };
+    assert_eq!(waves(&scene), 1, "the wave is drawn");
+    // The game moves on without the drawing, and the wave ends there.
+    live.world.waves.remove(&id);
+    live.resume();
+    live.redraw(&inputs, &mut scene);
+    assert_eq!(waves(&scene), 0, "no wave on the resumed frame");
+}
+
 /// spec: S-0316 claims 5 and 9 (a bolt's shape is drawn with new draws in every drawn frame and
 /// only then; a stand-still makes no drawn frame) and S-0201 claim 6 (one drawn frame per tick): a
 /// redraw without a tick, such as a click's marker while paused, shows the same shape (#93)
