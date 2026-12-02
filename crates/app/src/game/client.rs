@@ -1447,9 +1447,14 @@ impl Client {
         let Some(s) = self.session.as_mut() else {
             return;
         };
-        if ticked {
+        if ticked && s.paused {
+            // design: net (#513): a network game's ticks go on behind the options menu, but the battlefield does not scroll behind it (the menu takes the arrows), as in a skirmish's stand-still
+            s.view_still();
+        } else if ticked {
             // spec: S-0101 claims 13 to 15 (scrolling is requested once per unfrozen cycle, not per drawn frame; none while the game stands still)
             s.scroll_cycle(now_ms.max(0) as u64, self.held, self.focused);
+        }
+        if ticked {
             if let Some(a) = self.audio.as_mut() {
                 a.tick(&s.play.game.world, &s.play.effects, &mut self.unsync);
                 // spec: S-0410 claim 15, S-0201 claim 6 (radar-event zoom advances once per drawn frame, one per cycle, frozen or not, with or without radar; none in a stand-still)

@@ -200,9 +200,10 @@ pub struct Session {
     /// the game's after every tick (a speed order carried out).
     pub speed: u8,
     /// The options menu's speed control while the menu is open (S-0201
-    /// claims 8 and 17): it starts at the index in force and is sent as a
-    /// speed order when the menu closes, if it differs.
-    menu_speed: u8,
+    /// claims 8 and 17), once the person has set it (until then it shows
+    /// the index in force); it is sent as a speed order when the menu
+    /// closes, if it differs.
+    menu_speed: Option<u8>,
     /// The person resigned through the options menu: in a network game
     /// the menu then stays refused until the local house is defeated
     /// (S-0201 claim 15); in a skirmish it no longer offers the surrender.
@@ -690,7 +691,7 @@ impl Session {
             shadow: None,
             map_id,
             speed,
-            menu_speed: speed,
+            menu_speed: None,
             resigned: false,
             leave_after_surrender: false,
             paused: false,
@@ -2413,7 +2414,7 @@ impl Session {
             PauseHit::Speed(_) if !self.speed_offered() => SessionEvent::None,
             PauseHit::Speed(d) => {
                 // spec: S-0201 claims 8 and 17 (the options menu's speed control; the change is sent when the menu closes)
-                self.menu_speed = hud::step_speed(self.menu_speed, d);
+                self.menu_speed = Some(hud::step_speed(self.menu_speed(), d));
                 SessionEvent::None
             }
             hit @ (PauseHit::Surrender | PauseHit::SurrenderLeave)
@@ -3038,14 +3039,15 @@ impl Session {
         self.radar_drag = false;
         // spec: S-0111 claim 20 (Options menu: opening it hides a tip that shows and stops the wait)
         self.name_tip.off();
-        self.menu_speed = self.speed_in_force();
+        self.menu_speed = None;
         true
     }
 
     /// The index the open options menu's speed control shows (S-0201
-    /// claims 8 and 17).
+    /// claims 8 and 17): the index in force until the person sets it.
     pub fn menu_speed(&self) -> u8 {
-        self.menu_speed
+        // design: net (#513): a control the person has not touched follows the index in force, which another player's change may move while the menu is open
+        self.menu_speed.unwrap_or_else(|| self.speed_in_force())
     }
 
     /// Closes the options menu; a speed control set to an index other than
@@ -3058,7 +3060,10 @@ impl Session {
             // spec: S-0201 claim 15 (closing the menu brings back drawing: the battlefield as the ticks left it, nothing to catch up)
             self.with_live(|live, inputs, scene| live.redraw(inputs, scene));
         }
-        let want = self.menu_speed;
+        // design: net (#513): S-0201 claim 17 sends a change made by setting the control; a control the person never set sends nothing, so it cannot undo another player's change carried out while the menu was open
+        let Some(want) = self.menu_speed.take() else {
+            return;
+        };
         // spec: S-0201 claim 17 (setting the index already in force sends nothing; no control once the house is defeated)
         if !self.speed_offered() || want == self.speed_in_force() {
             return;
@@ -4156,7 +4161,7 @@ impl Session {
         ui.extend(hud_list);
         self.targets = targets;
         if self.paused {
-            let speed = self.speed_offered().then_some(self.menu_speed);
+            let speed = self.speed_offered().then(|| self.menu_speed());
             let leaves = self.leave_choices();
             let (p, t) = hud::pause_view(self.ui.ui, speed, self.network, &leaves, hover);
             ui.extend(p);
