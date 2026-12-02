@@ -1989,8 +1989,10 @@ impl Live {
                     self.create_anim(&name, pos, now, None, false);
                     if let Some(a) = anim_mut(&mut self.anims, serial) {
                         a.drainer = Some(d);
+                        // spec: S-0109 claim 22 and S-0102 claim 3 (attached to the drainer: in the ground layer)
+                        a.layer = super::slots::Layer::Ground;
                     }
-                    continue;
+                    // design: render (#525) it is the game's animation (set below), so that it shows the game's stage and a catch-up keeps it
                 }
                 Role::Ordinary | Role::Grab { .. } => {
                     if matches!(s.role, Role::Ordinary)
@@ -3406,8 +3408,21 @@ impl Live {
                 let serial = self.anim_serial;
                 let pos = o.pos;
                 self.create_anim(&name_bytes(name), pos, now, *delay, false);
+                // design: render (#525) the game's drain animation of this drainer, the newest of its links (the event names none)
+                let sim = self
+                    .world
+                    .anims
+                    .anims
+                    .iter()
+                    .filter(|(_, s)| s.role == glasnost_sim::anims::Role::Drain(*drainer))
+                    .map(|(&id, _)| id)
+                    .next_back();
                 if let Some(a) = anim_mut(&mut self.anims, serial) {
                     a.drainer = Some(*drainer);
+                    // spec: S-0109 claim 22 and S-0102 claim 3 (attached to the drainer: in the ground layer)
+                    a.layer = super::slots::Layer::Ground;
+                    // spec: S-0109 claims 28 and 29 (the stage shown is the game's)
+                    a.sim = sim;
                 }
             }
         }
