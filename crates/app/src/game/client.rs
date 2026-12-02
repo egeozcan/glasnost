@@ -1004,7 +1004,13 @@ impl Client {
                     return;
                 };
                 let e = s.pointer_up(b, p, mods);
+                let menu = s.paused;
                 self.session_event(e);
+                // design: net (#515): the options menu opened by a click closes the game's chat line, so that the menu's keys reach the menu
+                if menu && let Some(n) = self.net.as_mut() {
+                    n.typing = false;
+                    n.input.clear();
+                }
             }
             _ if b != Button::Left || pressed.is_none() || self.busy => {}
             Screen::Menu => {

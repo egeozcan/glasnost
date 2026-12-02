@@ -1462,6 +1462,8 @@ impl Client {
             }
             (Screen::Room | Screen::Game, _) => {
                 let in_game = self.shell.screen == Screen::Game;
+                // design: net (#515): the game's chat line opens only over a game there to draw it; while the map loads nothing would show what is typed
+                let can_chat = in_game && self.session.is_some();
                 let Some(n) = self.net.as_mut() else {
                     return false;
                 };
@@ -1480,7 +1482,7 @@ impl Client {
                         n.typing = !in_game;
                         true
                     }
-                    Key::Enter if in_game => {
+                    Key::Enter if can_chat => {
                         n.typing = true;
                         true
                     }
@@ -1488,6 +1490,10 @@ impl Client {
                         n.typing = false;
                         n.input.clear();
                         true
+                    }
+                    // design: net (#515): the game's open chat line takes every key but the arrows, which scroll on; none acts as a command meanwhile
+                    _ if n.typing && in_game => {
+                        !matches!(k, Key::Left | Key::Right | Key::Up | Key::Down)
                     }
                     _ => n.typing && matches!(k, Key::Char(_)),
                 }
