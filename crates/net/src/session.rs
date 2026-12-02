@@ -1413,6 +1413,7 @@ impl Session {
     fn readmit(&mut self, slot: u8, tick: u32, now_ms: u64) {
         let gap = u32::from(self.params.max_delay) + 1; // nocite: our own netcode (one largest delay past the marker's tick)
         let made = self.hashes_made;
+        let sent_top = self.sent_top;
         let life = if slot == self.me {
             &mut self.my_life
         } else {
@@ -1450,6 +1451,13 @@ impl Session {
                 r.relay_top += 1;
             }
             r.retained = r.retained.split_off(&r.relay_top);
+            // It holds every frame we sent: the ones before its rejoin in
+            // the game it was sent, the later ones from the relay, which
+            // passes it all we send while it rejoins. Its acknowledgement
+            // from before it dropped would take our frames messages back
+            // to frames the others hold, and to a marker the relay no
+            // longer expects (#489). nocite: our own netcode (#489)
+            r.acked = r.acked.max(sent_top);
             r.closing = false;
             r.hashes.clear();
             r.hash_have = r.hash_have.max(made);
