@@ -895,3 +895,92 @@ fn forged_ran_does_not_poison_ahead() {
     let ahead = s.ahead(30);
     assert!(ahead.abs() <= 100, "forged ran poisoned ahead() to {ahead}");
 }
+
+/// The `first` of each frames message in `out`.
+fn firsts(out: &[Vec<u8>]) -> Vec<u32> {
+    out.iter()
+        .filter_map(|b| match wire::decode(b).map(|e| e.body) {
+            Ok(Body::Frames(f)) => Some(f.first),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A peer readmitted by another peer's marker (N5) was sent, through the
+/// relay, every frames message we sent while it rejoined: its old
+/// acknowledgement no longer counts, and our frames messages do not go
+/// back to frames everyone else already holds (a resent marker there
+/// would be refused by the relay, #489). Our own netcode.
+#[test]
+fn a_peer_readmitted_by_another_does_not_send_our_frames_back() {
+    let d = 3;
+    let info = start(&[SlotKind::Human; 3], fixed(d));
+    let mut s = started(&info, 1);
+    let mut rec = Recorder::default();
+    let frame = |resume| Frame {
+        delay: d,
+        orders: vec![],
+        resume,
+    };
+    let msg = |from: u8, first: u32, frames: Vec<Frame>, ack: u32| {
+        let mut acks = vec![0; 3];
+        acks[1] = ack;
+        wire::encode(&Envelope {
+            from,
+            body: Body::Frames(Frames {
+                first,
+                frames,
+                acks,
+                ..Frames::default()
+            }),
+        })
+    };
+    // Slot 0 serves slot 2's rejoin; its frame 12 readmits slot 2. Its
+    // frames are sent again each tick: a peer takes frames only a few
+    // ticks ahead of its own.
+    let mut zero: Vec<Frame> = vec![frame(None); 20];
+    zero[12] = frame(Some(2));
+    let mut now = 2;
+    for _ in 0..5 {
+        // Slot 2 holds our frames 0 and 1, then drops after its frame 9.
+        s.receive(now, &msg(2, 0, vec![frame(None); 10], 2));
+        s.receive(now, &msg(0, 0, zero.clone(), 0));
+        assert!(s.step(now, &mut rec).is_some(), "tick {}", s.ran());
+        s.poll(now);
+        now += 40;
+    }
+    s.receive(now, &msg(2, 0, vec![frame(None); 10], 2));
+    s.receive(
+        now,
+        &wire::encode(&Envelope {
+            from: wire::RELAY,
+            body: Body::Dropped { slot: 2, kept: 10 },
+        }),
+    );
+    let mut last = 0;
+    while s.ran() < 13 {
+        // Slot 0 holds every frame we made.
+        let made = s.frames_made();
+        s.receive(now, &msg(0, 0, zero.clone(), made));
+        assert!(s.step(now, &mut rec).is_some(), "tick {}", s.ran());
+        let out = s.poll(now);
+        let f = firsts(&out);
+        if s.ran() <= 12 {
+            last = f.last().copied().unwrap_or(last);
+        } else {
+            assert!(
+                s.take_events()
+                    .iter()
+                    .any(|e| matches!(e, Event::Resumed { slot: 2, .. })),
+                "slot 2 readmitted on tick 12"
+            );
+            assert!(!f.is_empty(), "a frames message after the readmission");
+            assert!(
+                f.iter().all(|&first| first >= last),
+                "frames from {f:?} after frames from {last}"
+            );
+        }
+        now += 40;
+    }
+    assert!(last > 12, "slot 0 held our frames past the readmission");
+}
