@@ -519,6 +519,11 @@ pub struct Session {
     my_hashes: BTreeMap<u32, Hash>,
     /// How many checkpoint hashes we have taken.
     hashes_made: u32,
+    /// A relayed frames message may start its hashes past checkpoints we
+    /// lack up to this one: those its sender let go while it did not count
+    /// us live, the checkpoints of the frame window when we were last
+    /// readmitted (#494).
+    skip_hashes: u32,
     /// Our desync report, once written (N4).
     report: Option<Report>,
     ctrl: Control,
@@ -579,6 +584,7 @@ impl Session {
             queued: Vec::new(),
             my_hashes: BTreeMap::new(),
             hashes_made: 0,
+            skip_hashes: 0,
             report: None,
             ctrl: Control::default(),
             events: VecDeque::new(),
@@ -1244,9 +1250,20 @@ impl Session {
         let limit = self.frame_limit();
         let lead = self.lead();
         let direct = via != Via::Relay;
-        let hash_limit = self
-            .hashes_made
-            .saturating_add(limit / self.params.hash_every + 1); // nocite: our own netcode (checkpoints within the frame window)
+        // `limit` is a tick number, so this counts every checkpoint up to
+        // the frame window's end (#494).
+        let hash_limit = limit / self.params.hash_every + 1; // nocite: our own netcode (checkpoints within the frame window)
+        // A jump past checkpoints we lack is taken only from the relay
+        // (direct copies come in any order), and only past checkpoints a
+        // sender let go while we were away: any while we still are, else
+        // those up to our readmission's window. A live peer cannot skip a
+        // comparison, nor have one counted agreed (#494).
+        // nocite: our own netcode (#494)
+        let skip_to = if self.my_life.live() {
+            self.skip_hashes
+        } else {
+            hash_limit
+        };
         let me = usize::from(self.me);
         let next_frame = self.next_frame;
         let hashes_made = self.hashes_made;
@@ -1310,7 +1327,11 @@ impl Session {
         // A sender keeps its hashes only for the peers it counts live: one
         // that did not count us (we were away, N5) starts past checkpoints
         // we lack, and those are never compared.
-        if f.first_hash > r.hash_have && f.first_hash < hash_limit {
+        if !direct
+            && f.first_hash > r.hash_have
+            && f.first_hash <= skip_to
+            && f.first_hash < hash_limit
+        {
             r.hash_have = f.first_hash;
         }
         for (i, h) in f.hashes.into_iter().enumerate() {
@@ -1468,6 +1489,10 @@ impl Session {
             .map(|u| u.max(from));
         let again = life.until;
         if slot == self.me {
+            // Peers let go of checkpoints while we were away, up to what the
+            // others compared, which is within this window (#494).
+            // nocite: our own netcode (#494)
+            self.skip_hashes = self.frame_limit() / self.params.hash_every + 1;
             self.next_frame = self.next_frame.max(from);
             for r in self.remotes.values_mut() {
                 r.acked = r.acked.max(from);
