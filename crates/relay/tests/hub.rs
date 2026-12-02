@@ -1425,6 +1425,31 @@ fn parts_of_an_earlier_ask_never_reach_a_later_rejoin() {
     assert_eq!(parts_to(&h.take_out(), r2), [(0, 3), (1, 3)]);
 }
 
+/// A rejoining peer makes no frame before it is readmitted: frames from it
+/// are not passed on to the peer serving it, whose session would keep them
+/// for after the readmission; its acknowledgements still are (#485). Our
+/// own netcode.
+#[test]
+fn a_rejoining_peer_s_frames_never_reach_the_serving_peer() {
+    let mut h = hub();
+    let (code, c, tickets) = game_tickets(&mut h, 3);
+    h.closed(1, c[2]);
+    let r = h.connect(2).unwrap();
+    h.receive(2, r, &rejoin(&code, 2, tickets[2]));
+    assert_eq!(h.rejoining(&code), Some(2));
+    h.take_out();
+    let s0 = h.stats();
+    h.receive(3, r, &frames(2, 20, 3));
+    h.receive(3, r, &marker(2, 23, 1));
+    assert!(game_out(&h.take_out()).is_empty(), "not passed on");
+    assert_eq!(h.stats().forged_rejoins, s0.forged_rejoins + 2);
+    // An acknowledgement alone goes to the serving peer.
+    h.receive(4, r, &frames(2, 0, 0));
+    let out = game_out(&h.take_out());
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].0, c[0]);
+}
+
 /// A rejoining connection the hub closes because its serving peer left
 /// leaves the room too: the slot's next rejoin takes its seat, and chats
 /// under its row and name both ways (#486). Our own netcode.
