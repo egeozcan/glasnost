@@ -831,3 +831,63 @@ fn the_game_kept_for_a_rejoin_names_the_relay_connected_to() {
     let kept = c.settings.rejoin.clone().expect("the game is kept");
     assert_eq!(kept.relay, SCRIPTED);
 }
+
+/// The colour and the start Ann's click on `hit` asks the relay for, in a
+/// room whose rows 1 and 2 hold `others` (colour, start) and whose row 0
+/// (Ann's) holds `mine`.
+fn asked_for(
+    mine: (Option<u8>, Option<u32>),
+    others: [(Option<u8>, Option<u32>); 2],
+    hit: SetupHit,
+) -> (Option<u8>, Option<u32>) {
+    let mut a = scripted_client("Ann");
+    a.shell.screen = Screen::Multiplayer;
+    a.net_menu(NetHit::Host);
+    let w = last_wire();
+    let mut v = room_view(&["Ann", "Bob"], 0);
+    for (row, (colour, start)) in [(0, mine), (1, others[0]), (2, others[1])] {
+        v.setup.slots[row].colour = colour;
+        v.setup.slots[row].start = start;
+    }
+    tell(&w, &FromRelay::Room(v));
+    a.update(0);
+    let _ = take_sent(&w);
+    press_room(&mut a, hit);
+    let (sent, _) = take_sent(&w);
+    match sent.as_slice() {
+        [ToRelay::Edit(Edit::Choices { colour, start, .. })] => (*colour, *start),
+        _ => panic!("one choice asked for: {sent:?}"),
+    }
+}
+
+/// #508: the room's colour and start selectors step over the values the
+/// other occupied rows hold, which the relay would refuse, so that every
+/// free value and Random can be reached.
+#[test]
+fn the_room_s_colour_and_start_step_over_the_values_taken() {
+    let others = [(Some(0), Some(0)), (Some(7), Some(7))];
+    let from_random = (None, None);
+    assert_eq!(
+        asked_for(from_random, others, SetupHit::Colour(0, 1)).0,
+        Some(1)
+    );
+    assert_eq!(
+        asked_for(from_random, others, SetupHit::Colour(0, -1)).0,
+        Some(6)
+    );
+    assert_eq!(
+        asked_for(from_random, others, SetupHit::Start(0, 1)).1,
+        Some(1)
+    );
+    assert_eq!(
+        asked_for(from_random, others, SetupHit::Start(0, -1)).1,
+        Some(6)
+    );
+    // Hemmed in on both sides: the next free value either way.
+    let others = [(Some(1), Some(1)), (Some(3), Some(3))];
+    let mine = (Some(2), Some(2));
+    assert_eq!(asked_for(mine, others, SetupHit::Colour(0, 1)).0, Some(4));
+    assert_eq!(asked_for(mine, others, SetupHit::Colour(0, -1)).0, Some(0));
+    assert_eq!(asked_for(mine, others, SetupHit::Start(0, 1)).1, Some(4));
+    assert_eq!(asked_for(mine, others, SetupHit::Start(0, -1)).1, Some(0));
+}
