@@ -41,7 +41,7 @@ fn add_vehicle(r: &mut Ruleset, n: &str, u: UnitType) {
 ///   destroys a test vehicle next to it), debris, an explosion and a
 ///   destruction animation;
 /// - BOAT, part h's vessel: BOOMER on the ship locomotor, naval, heavier
-///   than the sinking weight; CBOAT, the same of a type that can crash;
+///   than the sinking weight; CRASHBOAT, the same of a type that can crash;
 /// - CRASHER, part i's type: BOOMER of a type that can crash;
 /// - TUMBLER: UNARMED of a type that can crash;
 /// - CARRIER: an exploding transport for two.
@@ -86,7 +86,7 @@ fn rules(on: bool) -> Ruleset {
     boom.combat.min_debris = Some(1);
     boom.combat.max_debris = Some(3);
     boom.combat.debris_anims = Some(vec!["DEBRIS".into()]);
-    boom.combat.explosion = Some(vec!["EXPLO".into()]);
+    boom.combat.explosion = Some(vec!["EXPLOSION".into()]);
     boom.combat.destroy_anim = Some(vec!["WRECK".into()]);
     let mut boat = boom.clone();
     boat.locomotion_class = Some(LocomotionClass::Float);
@@ -107,7 +107,7 @@ fn rules(on: bool) -> Ruleset {
     for (n, u) in [
         ("BOOMER", boom),
         ("BOAT", boat),
-        ("CBOAT", cboat),
+        ("CRASHBOAT", cboat),
         ("CRASHER", crasher),
         ("TUMBLER", tumbler),
         ("CARRIER", carrier),
@@ -117,7 +117,7 @@ fn rules(on: bool) -> Ruleset {
     r.sim.general.ship_sinking_weight = Some(d("3"));
     // The game-wide wake animation and splash list of S-0312 claim 11.
     r.sim.general.wake = Some("RIPPLE".into());
-    r.sim.general.splash_list = Some(vec!["SPLA".into(), "SPLB".into()]);
+    r.sim.general.splash_list = Some(vec!["SPLASHALPHA".into(), "SPLASHBETA".into()]);
     r
 }
 
@@ -360,7 +360,7 @@ fn o18_h_a_vessel_whose_descent_ends() {
     assert_eq!(detonations(&w), 1, "the death weapon once more");
     assert!(anims(&w, "DEBRIS") >= 1, "the debris once more");
     assert_eq!(
-        anims(&w, "EXPLO") + anims(&w, "WRECK"),
+        anims(&w, "EXPLOSION") + anims(&w, "WRECK"),
         0,
         "claim 10's branch"
     );
@@ -391,7 +391,7 @@ fn o18_h_a_vessel_whose_descent_ends() {
 #[test]
 fn o18_h_a_crashable_vessel_ends_with_its_tick() {
     let mut w = world(true);
-    let ship = sunk(&mut w, "CBOAT", false);
+    let ship = sunk(&mut w, "CRASHBOAT", false);
     assert!(
         w.obj(ship).is_none(),
         "removed at the end of its death effects"
@@ -400,7 +400,7 @@ fn o18_h_a_crashable_vessel_ends_with_its_tick() {
     w.effects.clear();
     victory::defeat(&mut w, B);
     assert_eq!(leftover_hits(&w, ship), vec![(c4(&w), (1, 1))]);
-    assert_eq!(anims(&w, "EXPLO") + anims(&w, "WRECK"), 0);
+    assert_eq!(anims(&w, "EXPLOSION") + anims(&w, "WRECK"), 0);
     glasnost_sim::tick::step(&mut w);
     assert!(leftover::object(&w, ship).is_none(), "ends with its tick");
 }
@@ -421,15 +421,15 @@ fn a_bomb_marked_leftover_low_over_water_repeats_the_wake_and_splash() {
         victory::defeat(&mut w, B);
         assert_eq!(leftover_hits(&w, id), vec![(c4(&w), (0, 0))], "{marked}");
         if marked {
-            assert_eq!((anims(&w, "RIPPLE"), anims(&w, "SPLB")), (1, 1));
-            assert_eq!(anims(&w, "SPLA"), 0, "the last entry only");
-            let ordinary = anims(&w, "DEBRIS") + anims(&w, "EXPLO") + anims(&w, "WRECK");
+            assert_eq!((anims(&w, "RIPPLE"), anims(&w, "SPLASHBETA")), (1, 1));
+            assert_eq!(anims(&w, "SPLASHALPHA"), 0, "the last entry only");
+            let ordinary = anims(&w, "DEBRIS") + anims(&w, "EXPLOSION") + anims(&w, "WRECK");
             assert_eq!(ordinary, 0);
             assert_eq!(detonations(&w), 0, "no death weapon");
         } else {
-            assert_eq!(anims(&w, "RIPPLE") + anims(&w, "SPLB"), 0);
+            assert_eq!(anims(&w, "RIPPLE") + anims(&w, "SPLASHBETA"), 0);
             assert!(anims(&w, "DEBRIS") >= 1);
-            assert_eq!((anims(&w, "EXPLO"), anims(&w, "WRECK")), (1, 1));
+            assert_eq!((anims(&w, "EXPLOSION"), anims(&w, "WRECK")), (1, 1));
             assert_eq!(detonations(&w), 1);
         }
     }
@@ -447,7 +447,7 @@ fn o18_i_a_vehicle_whose_crash_ended() {
     victory::defeat(&mut w, B);
     assert_eq!(leftover_hits(&w, j), vec![(c4(&w), (0, 0))]);
     assert_eq!(detonations(&w), 1);
-    assert_eq!((anims(&w, "EXPLO"), anims(&w, "WRECK")), (1, 1));
+    assert_eq!((anims(&w, "EXPLOSION"), anims(&w, "WRECK")), (1, 1));
     glasnost_sim::tick::step(&mut w);
     assert!(leftover::object(&w, j).is_none());
 }

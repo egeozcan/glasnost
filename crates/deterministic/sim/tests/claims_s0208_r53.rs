@@ -19,13 +19,13 @@ use glasnost_sim::rules::{Behaviour, Kind};
 use glasnost_sim::tick;
 use glasnost_sim::world::{HouseId, ObjectId, Pos, Target, World};
 
-/// The garrisoning soldier type GARRI (speed field 4), the garrisonable
+/// The garrisoning soldier type GARRISONER (speed field 4), the garrisonable
 /// building HUT (one cell, three occupants) and the wheeled transport VAN.
 fn scene(keep: bool) -> Scene {
     let mut s = Scene::new();
     let mut man = unit_type(FOOT, 4, 0);
     man.occupier = Some(true);
-    s.infantry("GARRI", man);
+    s.infantry("GARRISONER", man);
     s.building(
         "HUT",
         BuildingType {
@@ -47,7 +47,7 @@ fn scene(keep: bool) -> Scene {
 /// `hut`, orders open.
 fn with_hut(keep: bool, hut: CellXY) -> (World, ObjectId, ObjectId) {
     let mut s = scene(keep);
-    s.place_infantry(0, "GARRI", cell(0, 0), 0);
+    s.place_infantry(0, "GARRISONER", cell(0, 0), 0);
     s.place_structure(0, "HUT", hut);
     let mut w = s.build();
     open_orders(&mut w);
@@ -191,7 +191,7 @@ fn w17_k_a_move_order_to_a_walker_under_capture_drops_its_path() {
 #[test]
 fn w17_j_control_an_enter_order_on_the_same_layout_keeps_the_path() {
     let mut s = scene(true);
-    s.place_infantry(0, "GARRI", cell(0, 0), 0);
+    s.place_infantry(0, "GARRISONER", cell(0, 0), 0);
     s.place_unit(0, "VAN", cell(-2, 0), 0);
     let mut w = s.build();
     open_orders(&mut w);

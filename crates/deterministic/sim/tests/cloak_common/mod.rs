@@ -18,9 +18,9 @@
 //! - SPY: an infantry type that disguises permanently;
 //! - COPIER: an infantry type armed with the Mimic, whose warhead has the
 //!   disguise flag;
-//! - buildings GENNY (cloak generator, radius 3), ARRAY (sensor array,
+//! - buildings GENERATRIX (cloak generator, radius 3), ARRAY (sensor array,
 //!   sensors-sight 4), DETECTOR (disguise detection, range 3), VEIL (a
-//!   building with the cloak flag), WARF (a war factory);
+//!   building with the cloak flag), WARSHOP (a war factory);
 //! - WRAITH: a landable aircraft with the cloak flag, speed 2;
 //! - terrain-object types SHRUB and BUSH.
 
@@ -193,7 +193,7 @@ pub fn ruleset() -> Ruleset {
     let mut veil = building([2, 2]);
     veil.combat.cloakable = Some(true);
     for (n, b) in [
-        ("GENNY", genny),
+        ("GENERATRIX", genny),
         ("ARRAY", array),
         ("DETECTOR", detector),
         ("VEIL", veil),
@@ -203,8 +203,8 @@ pub fn ruleset() -> Ruleset {
     }
     let mut warf = building([1, 1]);
     warf.weapons_factory = Some(true);
-    r.sim.buildings.insert("WARF".into(), warf);
-    reg(&mut r, "buildings", "WARF");
+    r.sim.buildings.insert("WARSHOP".into(), warf);
+    reg(&mut r, "buildings", "WARSHOP");
     let mut wraith = UnitType {
         strength: Some(200),
         speed: Some(30),

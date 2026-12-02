@@ -19,9 +19,9 @@ use terror_common::*;
 #[test]
 fn a_shot_down_strike_aircraft_is_unlinked_at_its_killing_hit() {
     let mut w = world(|_| {});
-    let a = quiet(&mut w, Kind::Building, "BLDG", 1, at(0, 0));
-    let b = quiet(&mut w, Kind::Building, "BLDG", 1, at(4, 4));
-    let d = quiet(&mut w, Kind::Vehicle, "DESIG", 0, at(-6, 0));
+    let a = quiet(&mut w, Kind::Building, "EDIFICE", 1, at(0, 0));
+    let b = quiet(&mut w, Kind::Building, "EDIFICE", 1, at(4, 4));
+    let d = quiet(&mut w, Kind::Vehicle, "MARKER", 0, at(-6, 0));
     designate(&mut w, d, a);
     let jets = linked(&w, d);
     assert_eq!(jets.len(), 2);

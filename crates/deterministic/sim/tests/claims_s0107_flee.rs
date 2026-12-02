@@ -17,8 +17,8 @@ fn frightened(human: bool, fear: i32) -> (World, ObjectId) {
     let mut s = Scene::new();
     let mut t = unit_type(FOOT, 4, 5);
     t.fraidycat = Some(true);
-    s.infantry("FRAID", t);
-    s.place_infantry(0, "FRAID", cell(10, 10), 0);
+    s.infantry("AFRAID", t);
+    s.place_infantry(0, "AFRAID", cell(10, 10), 0);
     s.setup.houses[0].human = human;
     let mut w = s.build();
     let id = objects_of(&w, Kind::Infantry)[0];

@@ -60,8 +60,8 @@ fn plain() -> UnitType {
 /// the sinking weight 3, the infantry RIDER, and the vehicles
 /// - PLAIN ([`plain`]);
 /// - BOOMER, PLAIN exploding with the death weapon Boom;
-/// - FERRY, PLAIN carrying two passengers; CFERRY, FERRY of a type that can
-///   crash; BFERRY, FERRY exploding with the death weapon Boom;
+/// - FERRY, PLAIN carrying two passengers; CRASHFERRY, FERRY of a type that can
+///   crash; BOOMFERRY, FERRY exploding with the death weapon Boom;
 /// - SKIFF, PLAIN on the ship locomotor, naval and heavier than the sinking
 ///   weight;
 ///
@@ -94,8 +94,8 @@ fn rules() -> Ruleset {
         ("PLAIN", plain()),
         ("BOOMER", boomer),
         ("FERRY", ferry),
-        ("CFERRY", cferry),
-        ("BFERRY", bferry),
+        ("CRASHFERRY", cferry),
+        ("BOOMFERRY", bferry),
         ("SKIFF", skiff),
     ] {
         push(&mut r, "vehicles", n);
@@ -452,7 +452,7 @@ fn claim_11_skips_the_death_weapon_and_keeps_the_attached_bomb() {
 #[test]
 fn claim_11_passengers_die_when_it_cannot_crash() {
     let r = rules();
-    for name in ["FERRY", "BFERRY"] {
+    for name in ["FERRY", "BOOMFERRY"] {
         let mut w = game(&r);
         let t = put(&mut w, name, 0, 0, true);
         let riders = board(&mut w, t);
@@ -474,7 +474,7 @@ fn claim_11_passengers_die_when_it_cannot_crash() {
 fn claim_11_a_crashable_type_keeps_its_passengers_inside() {
     let r = rules();
     let mut w = game(&r);
-    let t = put(&mut w, "CFERRY", 0, 5, true);
+    let t = put(&mut w, "CRASHFERRY", 0, 5, true);
     let pos = w.obj(t).unwrap().pos;
     let riders = board(&mut w, t);
     kill(&mut w, t);

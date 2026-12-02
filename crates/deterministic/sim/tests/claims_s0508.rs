@@ -40,7 +40,7 @@ fn sounds(w: &World, which: Sound) -> Vec<(Option<glasnost_sim::world::HouseId>,
 fn claim_1_and_2_an_ordered_occupier_goes_inside() {
     let mut w = game();
     let b = civ_hut(&mut w, "HUT", 0, 0);
-    let u = put(&mut w, Kind::Infantry, "GARRI", 0, -6, 0);
+    let u = put(&mut w, Kind::Infantry, "GARRISONER", 0, -6, 0);
     send(&mut w, u, b);
     let t = until(&mut w, 600, |w| !on_map(w, u)).expect("arrives");
     assert!(t > 4);
@@ -61,8 +61,8 @@ fn claim_1_enemy_and_allied_buildings_refuse_the_arrival() {
             w.houses[0].allies = vec![A, B];
             w.houses[1].allies = vec![A, B];
         }
-        let b = put(&mut w, Kind::Building, "MIL", 1, 0, 0);
-        let u = put(&mut w, Kind::Infantry, "GARRI", 0, -6, 0);
+        let b = put(&mut w, Kind::Building, "MILITIA", 1, 0, 0);
+        let u = put(&mut w, Kind::Infantry, "GARRISONER", 0, -6, 0);
         send(&mut w, u, b);
         until(&mut w, 600, |w| {
             w.obj(u).unwrap().dest.is_none() && w.tick > 20
@@ -80,7 +80,7 @@ fn claim_1_type_flags() {
     let h = civ_hut(&mut w, "HUT", 0, 0);
     let plain = civ_hut(&mut w, "PLAIN", 4, 0);
     let walker = put(&mut w, Kind::Infantry, "WALKER", 0, -6, 0);
-    let g = put(&mut w, Kind::Infantry, "GARRI", 0, -6, 3);
+    let g = put(&mut w, Kind::Infantry, "GARRISONER", 0, -6, 3);
     assert!(!garrison::may_enter(&w, walker, h));
     assert!(!garrison::may_enter(&w, g, plain));
     assert!(garrison::may_enter(&w, g, h));
@@ -100,12 +100,12 @@ fn claim_1_capacity_equality_and_its_quirk() {
         w.rules = Some(std::sync::Arc::new(rules));
         let zero = civ_hut(&mut w, "ZERO", 0, 0);
         let neg = civ_hut(&mut w, "NEG", 4, 0);
-        let g = put(&mut w, Kind::Infantry, "GARRI", 0, -6, 0);
+        let g = put(&mut w, Kind::Infantry, "GARRISONER", 0, -6, 0);
         assert!(!garrison::may_enter(&w, g, zero), "capacity 0 admits none");
         assert_eq!(garrison::may_enter(&w, g, neg), quirk, "quirk {quirk}");
         if quirk {
             for _ in 0..3 {
-                enter(&mut w, neg, "GARRI", 0);
+                enter(&mut w, neg, "GARRISONER", 0);
             }
             assert_eq!(garrison::count(&w, neg), 3, "above 1: not stopped");
         }
@@ -118,9 +118,9 @@ fn claim_1_full_building_refuses() {
     let mut w = game();
     let b = civ_hut(&mut w, "HUT", 0, 0);
     for _ in 0..3 {
-        enter(&mut w, b, "GARRI", 0);
+        enter(&mut w, b, "GARRISONER", 0);
     }
-    let late = put(&mut w, Kind::Infantry, "GARRI", 0, -6, 0);
+    let late = put(&mut w, Kind::Infantry, "GARRISONER", 0, -6, 0);
     assert!(!garrison::may_enter(&w, late, b));
     assert!(!garrison::attempt(&mut w, late, b));
     assert!(on_map(&w, late));
@@ -132,7 +132,7 @@ fn claim_1_full_building_refuses() {
 fn claim_1_damage_and_sale_gates() {
     let mut w = game();
     let b = civ_hut(&mut w, "HUT", 0, 0);
-    let g = put(&mut w, Kind::Infantry, "GARRI", 0, -6, 0);
+    let g = put(&mut w, Kind::Infantry, "GARRISONER", 0, -6, 0);
     assert!(garrison::may_enter(&w, g, b));
     w.obj_mut(b).unwrap().health = 200; // exactly the red ratio of 0.5
     assert!(!garrison::may_enter(&w, g, b), "at the red ratio");
@@ -149,7 +149,7 @@ fn claim_2_other_behaviours_do_not_enter() {
     for beh in [Behaviour::AreaGuard, Behaviour::Patrol] {
         let mut w = game();
         let b = civ_hut(&mut w, "HUT", 0, 0);
-        let u = put(&mut w, Kind::Infantry, "GARRI", 0, -6, 0);
+        let u = put(&mut w, Kind::Infantry, "GARRISONER", 0, -6, 0);
         let t = w.tick;
         {
             let o = w.obj_mut(u).unwrap();
@@ -176,7 +176,7 @@ fn claim_3_one_entry_raise_on_success_none_on_refusal() {
     let b = civ_hut(&mut w, "HUT", 0, 0);
     tag(&mut w, b, "ENT");
     let before = w.triggers.fired;
-    let g = put(&mut w, Kind::Infantry, "GARRI", 0, -6, 0);
+    let g = put(&mut w, Kind::Infantry, "GARRISONER", 0, -6, 0);
     assert!(garrison::attempt(&mut w, g, b));
     assert_eq!(w.triggers.fired - before, 1, "one raise");
     assert!(w.triggers.variables[0], "the tag's action ran");
@@ -184,7 +184,7 @@ fn claim_3_one_entry_raise_on_success_none_on_refusal() {
     let enemy = put(&mut w, Kind::Building, "HUT", 1, 6, 0);
     tag(&mut w, enemy, "ENT");
     let f = w.triggers.fired;
-    let g2 = put(&mut w, Kind::Infantry, "GARRI", 0, -6, 2);
+    let g2 = put(&mut w, Kind::Infantry, "GARRISONER", 0, -6, 2);
     assert!(!garrison::attempt(&mut w, g2, enemy));
     assert_eq!(w.triggers.fired, f);
 }
@@ -194,7 +194,7 @@ fn claim_3_one_entry_raise_on_success_none_on_refusal() {
 fn claim_4_refusal_clears_the_destination_and_scatters() {
     let mut w = game();
     let b = put(&mut w, Kind::Building, "HUT", 1, 0, 0);
-    let g = put(&mut w, Kind::Infantry, "GARRI", 0, 0, 2);
+    let g = put(&mut w, Kind::Infantry, "GARRISONER", 0, 0, 2);
     let t = w.tick;
     {
         let o = w.obj_mut(g).unwrap();
@@ -216,11 +216,11 @@ fn claim_4_refusal_clears_the_destination_and_scatters() {
 fn claim_5_going_inside() {
     let mut w = game();
     let b = civ_hut(&mut w, "HUT", 0, 0);
-    let first = put(&mut w, Kind::Infantry, "GARRI", 0, -6, 0);
+    let first = put(&mut w, Kind::Infantry, "GARRISONER", 0, -6, 0);
     w.obj_mut(first).unwrap().health = 77;
     w.obj_mut(first).unwrap().combat.expected_health = 77;
     assert!(garrison::attempt(&mut w, first, b));
-    let second = put(&mut w, Kind::Infantry, "GARRI", 1, -6, 2);
+    let second = put(&mut w, Kind::Infantry, "GARRISONER", 1, -6, 2);
     assert!(garrison::attempt(&mut w, second, b) || !garrison::may_enter(&w, second, b));
     let o = w.obj(first).unwrap();
     assert!(!o.on_map);
@@ -237,10 +237,10 @@ fn claim_6_announcement_on_the_first_entry_only() {
     let mut w = game();
     let b = civ_hut(&mut w, "HUT", 0, 0);
     w.effects.clear();
-    enter(&mut w, b, "GARRI", 0);
+    enter(&mut w, b, "GARRISONER", 0);
     assert_eq!(sounds(&w, Sound::Garrisoned), vec![(Some(A), true)]);
     w.effects.clear();
-    enter(&mut w, b, "GARRI", 0);
+    enter(&mut w, b, "GARRISONER", 0);
     assert!(sounds(&w, Sound::Garrisoned).is_empty());
 }
 
@@ -249,9 +249,9 @@ fn claim_6_announcement_on_the_first_entry_only() {
 fn claim_7_owner_follows_the_first_occupant_at_the_building_turn() {
     let mut w = game();
     let civ = civ_hut(&mut w, "HUT", 0, 0);
-    let mil = civ_hut(&mut w, "MIL", 6, 0);
-    enter(&mut w, civ, "GARRI", 0);
-    enter(&mut w, mil, "GARRI", 0);
+    let mil = civ_hut(&mut w, "MILITIA", 6, 0);
+    enter(&mut w, civ, "GARRISONER", 0);
+    enter(&mut w, mil, "GARRISONER", 0);
     assert_eq!(owner(&w, civ), Some(CIV));
     testkit::run(&mut w, 1);
     assert_eq!(owner(&w, civ), Some(A));
@@ -259,8 +259,8 @@ fn claim_7_owner_follows_the_first_occupant_at_the_building_turn() {
     // A mixed garrison: the first occupant's house owns it, the other's occupants stay.
     let mut w = game();
     let b = civ_hut(&mut w, "HUT", 0, 0);
-    let a1 = enter(&mut w, b, "GARRI", 0);
-    let b1 = enter(&mut w, b, "GARRI", 1);
+    let a1 = enter(&mut w, b, "GARRISONER", 0);
+    let b1 = enter(&mut w, b, "GARRISONER", 1);
     testkit::run(&mut w, 2);
     assert_eq!(owner(&w, b), Some(A));
     assert_eq!(occ(&w, b), vec![a1, b1]);
@@ -276,7 +276,7 @@ fn claim_7_owner_follows_the_first_occupant_at_the_building_turn() {
 fn claim_8_abandoned_buildings_return() {
     let mut w = game();
     let b = civ_hut(&mut w, "HUT", 0, 0);
-    let mil = civ_hut(&mut w, "MIL", 6, 0);
+    let mil = civ_hut(&mut w, "MILITIA", 6, 0);
     for x in [b, mil] {
         let old = owner(&w, x);
         w.obj_mut(x).unwrap().owner = Some(A);
@@ -311,7 +311,7 @@ fn claim_24_no_civilian_house_leaves_the_owner() {
 fn claim_24_forced_evacuation_still_applies_without_a_civilian_house() {
     let mut w = testkit::game_with(&ruleset(), SIZE, 7);
     let b = testkit::spawn(&mut w, Kind::Building, "HUT", 0, at(0, 0), 0);
-    let u = put(&mut w, Kind::Infantry, "GARRI", 0, -6, -6);
+    let u = put(&mut w, Kind::Infantry, "GARRISONER", 0, -6, -6);
     assert!(garrison::attempt(&mut w, u, b));
     assert!(!on_map(&w, u));
     w.obj_mut(b).unwrap().health = 150;
@@ -328,9 +328,9 @@ fn claim_24_forced_evacuation_still_applies_without_a_civilian_house() {
 fn claim_9_forced_evacuation() {
     let mut w = game();
     let civ = civ_hut(&mut w, "HUT", 0, 0);
-    let mil = civ_hut(&mut w, "MIL", 8, 0);
-    let c1 = enter(&mut w, civ, "GARRI", 0);
-    let m1 = enter(&mut w, mil, "GARRI", 0);
+    let mil = civ_hut(&mut w, "MILITIA", 8, 0);
+    let c1 = enter(&mut w, civ, "GARRISONER", 0);
+    let m1 = enter(&mut w, mil, "GARRISONER", 0);
     testkit::run(&mut w, 2);
     assert_eq!(owner(&w, civ), Some(A));
     w.obj_mut(civ).unwrap().health = 150;
@@ -356,7 +356,7 @@ fn claim_9_forced_evacuation() {
 fn garrisoned(n: usize) -> (World, ObjectId, Vec<ObjectId>) {
     let mut w = game();
     let b = civ_hut(&mut w, "HUT", 0, 0);
-    let us: Vec<ObjectId> = (0..n).map(|_| enter(&mut w, b, "GARRI", 0)).collect();
+    let us: Vec<ObjectId> = (0..n).map(|_| enter(&mut w, b, "GARRISONER", 0)).collect();
     testkit::run(&mut w, 2);
     (w, b, us)
 }
@@ -429,7 +429,7 @@ fn claim_10_the_corner_is_skipped_or_last() {
 fn garrisoned_at(dx: i32, dy: i32) -> (World, ObjectId, ObjectId) {
     let mut w = game();
     let b = civ_hut(&mut w, "HUT", dx, dy);
-    let u = put(&mut w, Kind::Infantry, "GARRI", 0, dx - 6, dy - 6);
+    let u = put(&mut w, Kind::Infantry, "GARRISONER", 0, dx - 6, dy - 6);
     assert!(garrison::attempt(&mut w, u, b));
     (w, b, u)
 }
@@ -637,8 +637,8 @@ fn claim_14_assault() {
     let t = triggers();
     let mut w = game_on(&ruleset(), t);
     let b = civ_hut(&mut w, "HUT", 0, 0);
-    let o1 = enter(&mut w, b, "GARRI", 1);
-    let o2 = enter(&mut w, b, "GARRI", 1);
+    let o1 = enter(&mut w, b, "GARRISONER", 1);
+    let o2 = enter(&mut w, b, "GARRISONER", 1);
     testkit::run(&mut w, 2);
     assert_eq!(owner(&w, b), Some(B));
     tag(&mut w, b, "ENT");
@@ -667,7 +667,7 @@ fn claim_14_eligibility() {
     let b = civ_hut(&mut w, "HUT", 0, 0);
     let a = put(&mut w, Kind::Infantry, "ASSAULT", 0, -6, 0);
     assert!(!garrison::assault_eligible(&w, a, b), "empty");
-    enter(&mut w, b, "GARRI", 1);
+    enter(&mut w, b, "GARRISONER", 1);
     assert!(garrison::assault_eligible(&w, a, b));
     w.obj_mut(b).unwrap().owner = Some(B);
     assert!(garrison::assault_eligible(&w, a, b), "a hostile owner");
@@ -703,8 +703,8 @@ fn claim_14_reversed_kill_credit() {
         rules.quirks.assaulter_reversed_kill_credit = reversed;
         w.rules = Some(std::sync::Arc::new(rules));
         let b = civ_hut(&mut w, "HUT", 0, 0);
-        enter(&mut w, b, "GARRI", 1);
-        enter(&mut w, b, "GARRI", 1);
+        enter(&mut w, b, "GARRISONER", 1);
+        enter(&mut w, b, "GARRISONER", 1);
         testkit::run(&mut w, 2);
         let a = put(&mut w, Kind::Infantry, "ASSAULT", 0, -6, 0);
         let (la, lb) = (w.houses[0].combat.losses, w.houses[1].combat.losses);
@@ -737,11 +737,11 @@ fn assault_animations(
     let mut r = ruleset();
     r.sim.buildings.get_mut("HUT").unwrap().garrison_muzzles = Some(points);
     r.sim.buildings.get_mut("HUT").unwrap().max_number_occupants = Some(21);
-    r.sim.weapons.get_mut("Rifle").unwrap().occupant_anim = Some("OCCA".into());
+    r.sim.weapons.get_mut("Rifle").unwrap().occupant_anim = Some("OCCUPYANIM".into());
     let mut w = game_on(&r, Default::default());
     let b = civ_hut(&mut w, "HUT", 0, 0);
     for _ in 0..n {
-        enter(&mut w, b, "GARRI", 1);
+        enter(&mut w, b, "GARRISONER", 1);
     }
     testkit::run(&mut w, 2);
     w.obj_mut(b).unwrap().structure.index = index;
@@ -752,7 +752,7 @@ fn assault_animations(
         .effects
         .iter()
         .filter_map(|e| match e {
-            Effect::Anim { name, pos, .. } if name == "OCCA" => Some((pos.x, pos.y)),
+            Effect::Anim { name, pos, .. } if name == "OCCUPYANIM" => Some((pos.x, pos.y)),
             _ => None,
         })
         .collect();
@@ -913,7 +913,7 @@ fn claim_17_ownership_change_keeps_the_occupants() {
 fn claim_18_index_reset_and_additional_entry() {
     let (mut w, b, us) = garrisoned(2);
     w.obj_mut(b).unwrap().structure.index = 1;
-    let third = enter(&mut w, b, "GARRI", 0);
+    let third = enter(&mut w, b, "GARRISONER", 0);
     assert_eq!(
         w.obj(b).unwrap().structure.index,
         1,
@@ -986,7 +986,7 @@ fn claim_23_a_death_inside_removes_the_place_and_keeps_the_index_in_range() {
     assert_eq!(w.obj(b).unwrap().structure.index, 1, "kept below the count");
     assert_eq!(garrison::current_occupant(&w, b), Some(us[2]));
     // The count after removal is the count of claim 1: a place is free again.
-    let late = put(&mut w, Kind::Infantry, "GARRI", 0, -6, -4);
+    let late = put(&mut w, Kind::Infantry, "GARRISONER", 0, -6, -4);
     assert!(garrison::may_enter(&w, late, b));
     // The eviction places only U and W, in reverse order.
     assert!(garrison::evict(&mut w, b, Evict::PLAIN));

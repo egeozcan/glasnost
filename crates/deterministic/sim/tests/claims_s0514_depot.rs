@@ -39,8 +39,8 @@ fn a_vehicle_on_a_repair_depot_is_locked() {
         h.credits = 10_000;
     }
     let depot = spawn(&mut w, Kind::Building, "DEPOT", 1, at(0, 0));
-    let v = spawn(&mut w, Kind::Vehicle, "VICT", 1, at(6, 1));
-    let other = spawn(&mut w, Kind::Vehicle, "VICT", 1, at(10, 10));
+    let v = spawn(&mut w, Kind::Vehicle, "QUARRY", 1, at(6, 1));
+    let other = spawn(&mut w, Kind::Vehicle, "QUARRY", 1, at(10, 10));
     w.obj_mut(v).unwrap().health = 40;
     while w.tick < 4 {
         tick::step(&mut w);

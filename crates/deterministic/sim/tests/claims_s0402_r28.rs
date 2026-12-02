@@ -1,7 +1,7 @@
 //! Claim tests of S-0402 revision 28 (answers Q-1130 question 3 with
 //! S-0207 revision 36): the seeking drop of a chrono miner with active
 //! teleporting locomotion (claim 17 and the claim 3 table rows). The
-//! fixture is the harvest ruleset with CHRONOT, a harvester whose own
+//! fixture is the harvest ruleset with CHRONOTANK, a harvester whose own
 //! locomotor teleports and whose type lacks the teleport-capable flag (with
 //! the flag it would drive from placement, S-0207 claim 28). Every name and
 //! number is invented; no game data.
@@ -24,15 +24,15 @@ fn ruleset() -> Ruleset {
     r.registries
         .get_mut("vehicles")
         .unwrap()
-        .push("CHRONOT".into());
-    r.sim.vehicles.insert("CHRONOT".into(), chrono);
+        .push("CHRONOTANK".into());
+    r.sim.vehicles.insert("CHRONOTANK".into(), chrono);
     r
 }
 
 fn game(ore: &[(CellXY, u8, u8)]) -> World {
     let mut w = game_with_ore(&ruleset(), ore, 7);
     testkit::run(&mut w, 4);
-    place_building(&mut w, "REFN", 0, at(-9, -9));
+    place_building(&mut w, "REFINERY", 0, at(-9, -9));
     w
 }
 
@@ -80,7 +80,7 @@ fn claim_17_the_remembered_cell_is_dropped() {
     let here = at(0, 0);
     let far = at(10, 0);
     let mut w = game(&[(here, ORE, 5), (far, ORE, 5)]);
-    let h = seeker(&mut w, "CHRONOT", here, Some(far));
+    let h = seeker(&mut w, "CHRONOTANK", here, Some(far));
     let d = harvest::process_harvest(&mut w, h);
     let o = w.obj(h).unwrap();
     assert_eq!(o.dest, None, "the adopted cell is dropped");
@@ -108,7 +108,7 @@ fn claim_17_a_present_destination_is_dropped() {
     let near = at(2, 0);
     let ordered = at(10, 4);
     let mut w = game(&[(near, ORE, 5), (ordered, ORE, 5)]);
-    let h = seeker(&mut w, "CHRONOT", here, None);
+    let h = seeker(&mut w, "CHRONOTANK", here, None);
     glasnost_sim::econ::assign_destination(&mut w, h, Some(Target::Cell(ordered)));
     assert_eq!(landing(&w, h), Some(ordered));
     harvest::process_harvest(&mut w, h);
@@ -133,7 +133,7 @@ fn claim_17_a_present_destination_is_dropped() {
 fn claim_17_a_blocked_jump_is_dropped_at_the_next_processing() {
     let here = at(0, 0);
     let mut w = game(&[(at(2, 0), ORE, 5), (at(0, 2), ORE, 5)]);
-    let h = seeker(&mut w, "CHRONOT", here, None);
+    let h = seeker(&mut w, "CHRONOTANK", here, None);
     harvest::process_harvest(&mut w, h);
     let first = match w.obj(h).unwrap().dest {
         Some(Target::Cell(c)) => c,
@@ -173,7 +173,7 @@ fn claim_17_suppression_fixes_no_point_for_the_adopted_cell() {
     let here = at(0, 0);
     let far = at(10, 0);
     let mut w = game(&[(here, ORE, 5), (far, ORE, 5)]);
-    let h = seeker(&mut w, "CHRONOT", here, Some(far));
+    let h = seeker(&mut w, "CHRONOTANK", here, Some(far));
     w.obj_mut(h).unwrap().econ.point_suppression = true;
     harvest::process_harvest(&mut w, h);
     let o = w.obj(h).unwrap();
@@ -203,7 +203,7 @@ fn claim_17_full_is_not_dropped() {
     let here = at(0, 0);
     let ordered = at(10, 4);
     let mut w = game(&[(ordered, ORE, 5)]);
-    let h = seeker(&mut w, "CHRONOT", here, None);
+    let h = seeker(&mut w, "CHRONOTANK", here, None);
     w.obj_mut(h).unwrap().econ.harvest.as_mut().unwrap().load = vec![CAPACITY, 0];
     glasnost_sim::econ::assign_destination(&mut w, h, Some(Target::Cell(ordered)));
     harvest::process_harvest(&mut w, h);

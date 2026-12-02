@@ -205,7 +205,7 @@ fn claim_16a_occupants_set_a_buildings_amount() {
     let b = block_of(at(0, 0));
     assert_eq!(window(&w, A, b), pattern(HUT3_THREAT));
     for n in 1..=3 {
-        let u = put(&mut w, Kind::Infantry, "GARRI", 0, -6, -6);
+        let u = put(&mut w, Kind::Infantry, "GARRISONER", 0, -6, -6);
         assert!(garrison::attempt(&mut w, u, hut));
         assert_eq!(garrison::count(&w, hut), n);
         // Beta records both the civilian house's and Alpha's objects.

@@ -107,7 +107,7 @@ fn rules() -> Ruleset {
     );
     add(
         &mut r,
-        "METSMOKE",
+        "METEORSMOKE",
         VoxelAnimationType {
             is_meteor: Some(true),
             min_z_vel: dec("-10"),
@@ -911,7 +911,7 @@ fn claim_13_14_system_and_sound() {
     glasnost_sim::particles::smoke_turn(&mut w, sid);
     assert_eq!(w.gas.systems[&sid].pos, piece(&w, id).pos);
     // A meteor piece: the displacement is the whole flight back to the creation point.
-    let id = make(&mut w, "METSMOKE", at);
+    let id = make(&mut w, "METEORSMOKE", at);
     let start = piece(&w, id).pos;
     let sys = w
         .gas

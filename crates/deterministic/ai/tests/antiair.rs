@@ -181,7 +181,7 @@ fn only_the_anti_air_type_hits_the_disc() {
     assert!(!glasnost_ai::antiair::hits_air(&w, t("GUNNER"), armour));
 }
 
-/// [`flak_rules`] plus ELITT, a vehicle cheaper than FLAKT whose anti-air
+/// [`flak_rules`] plus ELITETANK, a vehicle cheaper than FLAKT whose anti-air
 /// gun is its elite primary only (test data of our own).
 fn elite_rules() -> Arc<SimRules> {
     let mut r = flak_ruleset();
@@ -191,8 +191,8 @@ fn elite_rules() -> Arc<SimRules> {
     r.registries
         .entry("vehicles".into())
         .or_default()
-        .push("ELITT".into());
-    r.sim.vehicles.insert("ELITT".into(), v);
+        .push("ELITETANK".into());
+    r.sim.vehicles.insert("ELITETANK".into(), v);
     Arc::new(SimRules::new(&r, kit::MAP_NAME))
 }
 
@@ -205,16 +205,16 @@ fn a_type_that_hits_the_air_only_when_elite_is_not_built() {
         .armour;
     let elite = TypeRef {
         kind: Kind::Vehicle,
-        index: w.rules().index_of(Kind::Vehicle, "ELITT").unwrap(),
+        index: w.rules().index_of(Kind::Vehicle, "ELITETANK").unwrap(),
     };
     assert!(!glasnost_ai::antiair::hits_air(&w, elite, armour));
     let (out, n) = think(&w);
-    assert!(!builds(&w, &out, "ELITT"), "{out:?}");
+    assert!(!builds(&w, &out, "ELITETANK"), "{out:?}");
     assert!(builds(&w, &out, "FLAKT"), "{out:?}");
     assert_eq!(n, 1);
 }
 
-/// [`flak_rules`] plus ENGRT, FLAKT at half its cost with the engineer
+/// [`flak_rules`] plus ENGINEERTANK, FLAKT at half its cost with the engineer
 /// flag (test data of our own): an armed anti-air type the brain counts as
 /// a non-fighter.
 fn engineer_rules() -> Arc<SimRules> {
@@ -225,8 +225,8 @@ fn engineer_rules() -> Arc<SimRules> {
     r.registries
         .entry("vehicles".into())
         .or_default()
-        .push("ENGRT".into());
-    r.sim.vehicles.insert("ENGRT".into(), v);
+        .push("ENGINEERTANK".into());
+    r.sim.vehicles.insert("ENGINEERTANK".into(), v);
     Arc::new(SimRules::new(&r, kit::MAP_NAME))
 }
 
@@ -248,29 +248,29 @@ fn no_anti_air_non_fighter_is_picked_while_saving_for_a_superweapon() {
         "SILO waits on Beta's line for money"
     );
     let (out, n) = think(&w);
-    assert!(!builds(&w, &out, "ENGRT"), "{out:?}");
+    assert!(!builds(&w, &out, "ENGINEERTANK"), "{out:?}");
     assert!(builds(&w, &out, "FLAKT"), "{out:?}");
     assert_eq!(n, 1);
 }
 
-/// [`flak_rules`] plus NEVRT, a vehicle cheaper than FLAKT with GUNNER's
+/// [`flak_rules`] plus NEVERTANK, a vehicle cheaper than FLAKT with GUNNER's
 /// gun and FLAKT's anti-air gun as a never-use secondary (test data of
-/// our own: the never-use copy NEVRW).
+/// our own: the never-use copy NEVERGUN).
 fn never_rules() -> Arc<SimRules> {
     let mut r = flak_ruleset();
     let never = WeaponType {
         never_use: Some(true),
         ..r.sim.weapons["FLAKW"].clone()
     };
-    r.sim.weapons.insert("NEVRW".into(), never);
+    r.sim.weapons.insert("NEVERGUN".into(), never);
     let mut v = r.sim.vehicles["GUNNER"].clone();
-    v.secondary = Some("NEVRW".into());
+    v.secondary = Some("NEVERGUN".into());
     v.cost = r.sim.vehicles["FLAKT"].cost.map(|c| c / 2);
     r.registries
         .entry("vehicles".into())
         .or_default()
-        .push("NEVRT".into());
-    r.sim.vehicles.insert("NEVRT".into(), v);
+        .push("NEVERTANK".into());
+    r.sim.vehicles.insert("NEVERTANK".into(), v);
     Arc::new(SimRules::new(&r, kit::MAP_NAME))
 }
 
@@ -283,21 +283,21 @@ fn a_never_use_anti_air_secondary_is_not_built() {
         .armour;
     let never = TypeRef {
         kind: Kind::Vehicle,
-        index: w.rules().index_of(Kind::Vehicle, "NEVRT").unwrap(),
+        index: w.rules().index_of(Kind::Vehicle, "NEVERTANK").unwrap(),
     };
     assert!(!glasnost_ai::antiair::hits_air(&w, never, armour));
     let (out, n) = think(&w);
-    assert!(!builds(&w, &out, "NEVRT"), "{out:?}");
+    assert!(!builds(&w, &out, "NEVERTANK"), "{out:?}");
     assert!(builds(&w, &out, "FLAKT"), "{out:?}");
     assert_eq!(n, 1);
 }
 
 /// [`flak_rules`] plus two infantry types with WALKER's weapon as primary
-/// and FLAKT's anti-air gun as secondary: SECIT plain, DEPIT with the
+/// and FLAKT's anti-air gun as secondary: SECONDGUN plain, DEPLOYGUN with the
 /// deploy-fire flag (test data of our own).
 fn deploy_rules() -> Arc<SimRules> {
     let mut r = flak_ruleset();
-    for (name, deploy) in [("SECIT", false), ("DEPIT", true)] {
+    for (name, deploy) in [("SECONDGUN", false), ("DEPLOYGUN", true)] {
         let mut i = r.sim.infantry["WALKER"].clone();
         i.secondary = Some("FLAKW".into());
         i.deploy_fire = Some(deploy);
@@ -321,8 +321,8 @@ fn a_deploy_fire_infantry_type_does_not_hit_the_air_with_its_secondary() {
         kind: Kind::Infantry,
         index: w.rules().index_of(Kind::Infantry, n).unwrap(),
     };
-    assert!(glasnost_ai::antiair::hits_air(&w, t("SECIT"), armour));
-    assert!(!glasnost_ai::antiair::hits_air(&w, t("DEPIT"), armour));
+    assert!(glasnost_ai::antiair::hits_air(&w, t("SECONDGUN"), armour));
+    assert!(!glasnost_ai::antiair::hits_air(&w, t("DEPLOYGUN"), armour));
 }
 
 // M8 step B6: what answers a drainer. Beta's brain plays alone on the

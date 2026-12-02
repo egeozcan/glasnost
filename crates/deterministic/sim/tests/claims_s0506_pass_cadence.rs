@@ -1,7 +1,7 @@
 //! The launch pass cadence after a stretch in which the spawner makes no
 //! pass (#343; S-0506 claim 2, *Passes and the spawner's turns*, Q-3134).
-//! On synthetic data: an invented launcher LNA with one slot of an
-//! invented rocket type RKA, a building SILO with the same slot, and the
+//! On synthetic data: an invented launcher LAUNCHERA with one slot of an
+//! invented rocket type ROCKETA, a building SILO with the same slot, and the
 //! testkit's combat ruleset; no game data.
 
 use glasnost_rules::schema::Ruleset;
@@ -19,18 +19,18 @@ fn rules() -> Ruleset {
     r.registries
         .entry("aircraft".into())
         .or_default()
-        .push("RKA".into());
+        .push("ROCKETA".into());
     r.registries
         .entry("vehicles".into())
         .or_default()
-        .push("LNA".into());
+        .push("LAUNCHERA".into());
     r.registries
         .entry("buildings".into())
         .or_default()
         .push("SILO".into());
     let s = &mut r.sim;
     s.aircraft.insert(
-        "RKA".into(),
+        "ROCKETA".into(),
         UnitType {
             strength: Some(40),
             speed: Some(50),
@@ -51,18 +51,18 @@ fn rules() -> Ruleset {
         missile_spawn: Some(true),
         ..Default::default()
     };
-    lna.combat.spawns = Some("RKA".into());
+    lna.combat.spawns = Some("ROCKETA".into());
     lna.combat.spawns_number = Some(1);
     lna.combat.spawn_regen_rate = Some(50);
     lna.combat.spawn_reload_rate = Some(0);
-    s.vehicles.insert("LNA".into(), lna);
+    s.vehicles.insert("LAUNCHERA".into(), lna);
     let mut silo = BuildingType {
         strength: Some(1000),
         foundation: Some([1, 1]),
         primary: Some("Launch".into()),
         ..Default::default()
     };
-    silo.combat.spawns = Some("RKA".into());
+    silo.combat.spawns = Some("ROCKETA".into());
     silo.combat.spawns_number = Some(1);
     silo.combat.spawn_regen_rate = Some(50);
     silo.combat.spawn_reload_rate = Some(0);
@@ -90,7 +90,7 @@ fn next_pass(w: &World, id: ObjectId) -> i32 {
 /// 11), and placed `late` ticks later; returns it and its creation tick.
 fn placed_after(w: &mut World, late: i32) -> (ObjectId, i32) {
     let created = w.tick;
-    let ti = w.rules().index_of(Kind::Vehicle, "LNA").unwrap();
+    let ti = w.rules().index_of(Kind::Vehicle, "LAUNCHERA").unwrap();
     let id = glasnost_sim::objects::create(w, Kind::Vehicle, ti, Some(HouseId(0)));
     assert_eq!(next_pass(w, id), created + 20, "set-up: the first pass");
     testkit::run(w, late);

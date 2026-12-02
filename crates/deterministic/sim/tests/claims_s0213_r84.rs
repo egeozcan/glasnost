@@ -21,14 +21,14 @@ const A: HouseId = HouseId(0);
 
 /// The testkit's combat ruleset (armed CART, unarmed BUGGY, the armed
 /// building TOWER) with
-/// - SAMS: TOWER with the SAM flag;
+/// - MISSILESITE: TOWER with the SAM flag;
 /// - POST: TOWER without the turret flag, so that its idle body range sets
 ///   its ready mark (S-0215 claim 11) under a behaviour it does not process;
-/// - FAC: a 2 × 2 vehicle factory;
+/// - WORKSHOP: a 2 × 2 vehicle factory;
 /// - DEPOT: a 3 × 3 repair building whose cells let vehicles through;
 /// - TRUCK: an unarmed wheeled vehicle;
-/// - HELI: an unarmed flying aircraft with no dock that may land anywhere;
-/// - BIO: a 2 × 2 infantry absorber for three;
+/// - HELICOPTER: an unarmed flying aircraft with no dock that may land anywhere;
+/// - BIOREACTOR: a 2 × 2 infantry absorber for three;
 /// - the engine's default area-guard threshold, so that armed objects rest
 ///   in guard (S-0215 claim 15).
 fn ruleset() -> Ruleset {
@@ -37,22 +37,22 @@ fn ruleset() -> Ruleset {
     let mut push = |reg: &str, n: &str| {
         r.registries.entry(reg.into()).or_default().push(n.into());
     };
-    push("buildings", "SAMS");
+    push("buildings", "MISSILESITE");
     push("buildings", "POST");
-    push("buildings", "FAC");
+    push("buildings", "WORKSHOP");
     push("buildings", "DEPOT");
     push("vehicles", "TRUCK");
-    push("aircraft", "HELI");
-    push("buildings", "BIO");
+    push("aircraft", "HELICOPTER");
+    push("buildings", "BIOREACTOR");
     let s = &mut r.sim;
     let mut sam = s.buildings["TOWER"].clone();
     sam.sam = Some(true);
-    s.buildings.insert("SAMS".into(), sam);
+    s.buildings.insert("MISSILESITE".into(), sam);
     let mut post = s.buildings["TOWER"].clone();
     post.turret = None;
     s.buildings.insert("POST".into(), post);
     s.buildings.insert(
-        "FAC".into(),
+        "WORKSHOP".into(),
         BuildingType {
             strength: Some(500),
             foundation: Some([2, 2]),
@@ -71,7 +71,7 @@ fn ruleset() -> Ruleset {
         },
     );
     s.buildings.insert(
-        "BIO".into(),
+        "BIOREACTOR".into(),
         BuildingType {
             strength: Some(800),
             foundation: Some([2, 2]),
@@ -100,7 +100,7 @@ fn ruleset() -> Ruleset {
         ..Default::default()
     };
     heli.econ.landable = Some(true);
-    s.aircraft.insert("HELI".into(), heli);
+    s.aircraft.insert("HELICOPTER".into(), heli);
     r
 }
 
@@ -311,7 +311,7 @@ fn claim_16b_the_orders_place() {
 #[test]
 fn claim_16b_an_order_with_no_place_adds_nothing() {
     let mut w = game();
-    let heli = put(&mut w, Kind::Aircraft, "HELI", 0, 0, 0);
+    let heli = put(&mut w, Kind::Aircraft, "HELICOPTER", 0, 0, 0);
     testkit::run(&mut w, 2);
     let before = current(&w, heli);
     give(
@@ -564,7 +564,7 @@ fn claim_16b_a_join_copies_a_loop_that_ends_early() {
 fn claim_16d_an_aircraft_issues_its_next_point_at_a_flights_end() {
     let mut w = game();
     let v = put(&mut w, Kind::Vehicle, "BUGGY", 0, 0, 2);
-    let heli = put(&mut w, Kind::Aircraft, "HELI", 0, 0, 0);
+    let heli = put(&mut w, Kind::Aircraft, "HELICOPTER", 0, 0, 0);
     testkit::run(&mut w, 5);
     assert!(air::on_ground(&w, heli));
     let (p1, p2) = (at(10, 0), at(10, 14));
@@ -597,7 +597,7 @@ fn claim_16d_an_aircraft_issues_its_next_point_at_a_flights_end() {
 fn claim_16d_an_aircraft_issues_no_point_at_a_fall_back() {
     let mut w = game();
     let v = put(&mut w, Kind::Vehicle, "BUGGY", 0, 0, 2);
-    let heli = put(&mut w, Kind::Aircraft, "HELI", 0, 0, 0);
+    let heli = put(&mut w, Kind::Aircraft, "HELICOPTER", 0, 0, 0);
     testkit::run(&mut w, 5);
     let ps = route(&mut w, v, &[at(10, 0), at(10, 14)]);
     give_join(&mut w, heli, ps[0]);
@@ -710,7 +710,7 @@ fn claim_16d_a_building_issues_its_next_point_when_its_target_is_gone() {
 #[test]
 fn claim_16d_a_sam_building_issues_no_later_point() {
     let mut w = game();
-    let b = put(&mut w, Kind::Building, "SAMS", 0, 0, 0);
+    let b = put(&mut w, Kind::Building, "MISSILESITE", 0, 0, 0);
     let e = put(&mut w, Kind::Vehicle, "BUGGY", 1, 14, 0);
     testkit::run(&mut w, 30);
     let p2 = at(-12, -12);
@@ -756,7 +756,7 @@ fn claim_16b_a_buildings_attack_click_adds_a_point() {
 #[test]
 fn claim_16d_a_building_and_an_aircraft_count_against_the_holder_limit() {
     use glasnost_sim::routes::HOLDER_LIMIT;
-    for (kind, name) in [(Kind::Building, "TOWER"), (Kind::Aircraft, "HELI")] {
+    for (kind, name) in [(Kind::Building, "TOWER"), (Kind::Aircraft, "HELICOPTER")] {
         let mut w = game();
         let b = put(&mut w, kind, name, 0, 0, 0);
         let e = put(&mut w, Kind::Vehicle, "BUGGY", 1, 5, 0);
@@ -801,7 +801,7 @@ fn claim_16d_a_building_and_an_aircraft_count_against_the_holder_limit() {
 #[test]
 fn claim_16b_a_rally_point_click_is_sent_directly() {
     let mut w = game();
-    let f = put(&mut w, Kind::Building, "FAC", 0, 0, 0);
+    let f = put(&mut w, Kind::Building, "WORKSHOP", 0, 0, 0);
     testkit::run(&mut w, 2);
     let c = at(6, 6);
     let got = routes::click(&w, A, &[f], ClickOn::Cell(c), Modifiers::default());
@@ -829,8 +829,8 @@ fn claim_16b_a_rally_point_click_is_sent_directly() {
 #[test]
 fn claim_16b_a_buildings_move_on_an_object_and_primary_are_sent_directly() {
     let mut w = game();
-    let f1 = put(&mut w, Kind::Building, "FAC", 0, 0, 0);
-    let f2 = put(&mut w, Kind::Building, "FAC", 0, 6, 0);
+    let f1 = put(&mut w, Kind::Building, "WORKSHOP", 0, 0, 0);
+    let f2 = put(&mut w, Kind::Building, "WORKSHOP", 0, 6, 0);
     let v = put(&mut w, Kind::Vehicle, "TRUCK", 0, 0, 8);
     testkit::run(&mut w, 2);
     // A move on an own object (force-move): the guard spot, a cell around the object's cell.
@@ -884,7 +884,7 @@ fn claim_16b_a_buildings_move_on_an_object_and_primary_are_sent_directly() {
 #[test]
 fn claim_16b_a_buildings_unload_is_a_point_at_its_own_place() {
     let mut w = game();
-    let bio = put(&mut w, Kind::Building, "BIO", 0, 0, 0);
+    let bio = put(&mut w, Kind::Building, "BIOREACTOR", 0, 0, 0);
     let u = put(&mut w, Kind::Infantry, "WALKER", 0, 4, 0);
     testkit::run(&mut w, 2);
     // The ordinary click that sends the walker in.
@@ -925,7 +925,7 @@ fn claim_16d_a_hidden_points_click_area_and_the_kind_test_both_ways() {
         let mut r = ruleset();
         r.globals.quirks.hidden_point_refuses_click = hidden;
         let mut w = game_from(&r);
-        let f = put(&mut w, Kind::Building, "FAC", 0, 0, 0);
+        let f = put(&mut w, Kind::Building, "WORKSHOP", 0, 0, 0);
         let enemy = put(&mut w, Kind::Vehicle, "BUGGY", 1, 0, 8);
         assert!(orders::issue(&mut w, HouseId(1), add(enemy, at(8, 8))));
         testkit::run(&mut w, 1);

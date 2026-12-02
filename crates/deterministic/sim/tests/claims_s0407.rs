@@ -54,7 +54,7 @@ fn claim_1_offer_after_placement() {
 #[test]
 fn claim_1_naval_kind() {
     let mut w = game(&ruleset());
-    building(&mut w, "WARFACT", 0, 0, 0);
+    building(&mut w, "WARWORKS", 0, 0, 0);
     step(&mut w);
     assert!(offered(&w, t(&w, Kind::Vehicle, "TANK")));
     assert!(!offered(&w, t(&w, Kind::Vehicle, "BOAT")));
@@ -156,17 +156,17 @@ fn claim_1_recheck_answers_match_the_answer() {
     let mut lab = plain(100);
     lab.econ.secret_lab = Some(true);
     add_building(&mut r, "LAB", lab);
-    add_infantry(&mut r, "PRE", |u| {
+    add_infantry(&mut r, "BEFORE", |u| {
         u.econ.prerequisite = Some(vec!["HUT2".into()]);
     });
     add_infantry(&mut r, "LIFT", |u| {
         u.tech_level = Some(-1);
         u.econ.prerequisite_override = Some(vec!["KEY".into()]);
     });
-    add_infantry(&mut r, "SEC", |u| u.tech_level = Some(-1));
+    add_infantry(&mut r, "SECOND", |u| u.tech_level = Some(-1));
     let mut w = game(&r);
     building(&mut w, "BARRACKS", 0, 0, 0);
-    let names = ["PRE", "LIFT", "SEC"];
+    let names = ["BEFORE", "LIFT", "SECOND"];
     let check = |w: &mut World, want: [bool; 3]| {
         tech::recheck(w, H);
         for (n, want) in names.into_iter().zip(want) {
@@ -180,7 +180,7 @@ fn claim_1_recheck_answers_match_the_answer() {
     building(&mut w, "HUT2", 1, 6, 0);
     building(&mut w, "KEY", 1, 6, 4);
     let other_lab = building(&mut w, "LAB", 1, 6, 8);
-    let sec = t(&w, Kind::Infantry, "SEC");
+    let sec = t(&w, Kind::Infantry, "SECOND");
     w.obj_mut(other_lab).unwrap().econ.secret = Some(sec);
     check(&mut w, [false; 3]);
     // The house's own buildings off the map are not present.
@@ -207,19 +207,19 @@ fn claim_1_recheck_answers_match_the_answer() {
 fn claim_5_tech_level() {
     let mut r = ruleset();
     for (n, lvl) in [
-        ("L_NEG", Some(-1)),
-        ("L_AT", Some(10)),
-        ("L_ABOVE", Some(11)),
-        ("L_NONE", None),
+        ("LEVEL_NEGATIVE", Some(-1)),
+        ("LEVEL_AT", Some(10)),
+        ("LEVEL_ABOVE", Some(11)),
+        ("LEVEL_NONE", None),
     ] {
         add_infantry(&mut r, n, |u| u.tech_level = lvl);
     }
     let w = game(&r);
     let a = |n| tech::answer(&w, H, t(&w, Kind::Infantry, n));
-    assert_eq!(a("L_NEG"), Answer::Refused);
-    assert_eq!(a("L_AT"), Answer::Allowed);
-    assert_eq!(a("L_ABOVE"), Answer::Refused);
-    assert_eq!(a("L_NONE"), Answer::Refused);
+    assert_eq!(a("LEVEL_NEGATIVE"), Answer::Refused);
+    assert_eq!(a("LEVEL_AT"), Answer::Allowed);
+    assert_eq!(a("LEVEL_ABOVE"), Answer::Refused);
+    assert_eq!(a("LEVEL_NONE"), Answer::Refused);
 }
 
 // spec: S-0407 claim 5 (b) and (c) (T5: required and forbidden lists, unknown names, empty lists)
@@ -227,32 +227,32 @@ fn claim_5_tech_level() {
 fn claim_5_country_lists() {
     let mut r = ruleset();
     let s = |v: &[&str]| Some(v.iter().map(|x| x.to_string()).collect::<Vec<_>>());
-    add_infantry(&mut r, "REQ_OWN", |u| {
+    add_infantry(&mut r, "NEEDS_OWN", |u| {
         u.econ.required_houses = s(&["Alphaland"])
     });
-    add_infantry(&mut r, "REQ_OTHER", |u| {
+    add_infantry(&mut r, "NEEDS_OTHER", |u| {
         u.econ.required_houses = s(&["Betaland"])
     });
-    add_infantry(&mut r, "REQ_UNKNOWN", |u| {
+    add_infantry(&mut r, "NEEDS_UNKNOWN", |u| {
         u.econ.required_houses = s(&["Nowhere"])
     });
-    add_infantry(&mut r, "FORB_OWN", |u| {
+    add_infantry(&mut r, "BANNED_OWN", |u| {
         u.econ.forbidden_houses = s(&["Alphaland"])
     });
-    add_infantry(&mut r, "FORB_UNKNOWN", |u| {
+    add_infantry(&mut r, "BANNED_UNKNOWN", |u| {
         u.econ.forbidden_houses = s(&["Nowhere"])
     });
-    add_infantry(&mut r, "REQ_EMPTY", |u| u.econ.required_houses = s(&[]));
-    add_infantry(&mut r, "FORB_EMPTY", |u| u.econ.forbidden_houses = s(&[]));
+    add_infantry(&mut r, "NEEDS_EMPTY", |u| u.econ.required_houses = s(&[]));
+    add_infantry(&mut r, "BANNED_EMPTY", |u| u.econ.forbidden_houses = s(&[]));
     let w = game(&r);
     let a = |n| tech::answer(&w, H, t(&w, Kind::Infantry, n)) == Answer::Allowed;
-    assert!(a("REQ_OWN"));
-    assert!(!a("REQ_OTHER"));
-    assert!(!a("REQ_UNKNOWN"));
-    assert!(!a("FORB_OWN"));
-    assert!(a("FORB_UNKNOWN"));
-    assert!(a("REQ_EMPTY"));
-    assert!(a("FORB_EMPTY"));
+    assert!(a("NEEDS_OWN"));
+    assert!(!a("NEEDS_OTHER"));
+    assert!(!a("NEEDS_UNKNOWN"));
+    assert!(!a("BANNED_OWN"));
+    assert!(a("BANNED_UNKNOWN"));
+    assert!(a("NEEDS_EMPTY"));
+    assert!(a("BANNED_EMPTY"));
 }
 
 // spec: S-0407 F1 and quirks.country_index_wraps (T5 run 2: indices equal modulo 32)
@@ -345,12 +345,12 @@ fn claim_6_stolen_tech() {
 #[test]
 fn claim_8_prerequisites() {
     let mut r = ruleset();
-    add_building(&mut r, "GEN", plain(100));
+    add_building(&mut r, "GENERATOR", plain(100));
     add_building(&mut r, "NAMED", plain(100));
     let mut ds = plain(100);
     ds.combat.dont_score = Some(true);
     add_building(&mut r, "GHOST", ds);
-    r.sim.general.economy.prerequisite_power = Some(vec!["GEN".into()]);
+    r.sim.general.economy.prerequisite_power = Some(vec!["GENERATOR".into()]);
     add_infantry(&mut r, "NEEDS", |u| {
         u.econ.prerequisite = Some(vec!["power".into(), "NAMED".into()])
     });
@@ -364,7 +364,7 @@ fn claim_8_prerequisites() {
     let a = |w: &World, n| tech::answer(w, H, t(w, Kind::Infantry, n)) == Answer::Allowed;
     assert!(!a(&w, "NEEDS"));
     assert!(a(&w, "DROPPED"));
-    building(&mut w, "GEN", 0, 0, 0);
+    building(&mut w, "GENERATOR", 0, 0, 0);
     assert!(!a(&w, "NEEDS"));
     let named = building(&mut w, "NAMED", 0, 4, 4);
     assert!(a(&w, "NEEDS"));
@@ -448,16 +448,16 @@ fn claim_8_upgrade() {
         r.globals.quirks.upgrade_prerequisite_last_building = last;
         let mut up = plain(100);
         up.econ.powers_up_building = Some("HUT".into());
-        add_building(&mut r, "UPG", up);
-        add_infantry(&mut r, "UPX", |u| {
-            u.econ.prerequisite = Some(vec!["UPG".into()])
+        add_building(&mut r, "UPGRADE", up);
+        add_infantry(&mut r, "UPGRADEX", |u| {
+            u.econ.prerequisite = Some(vec!["UPGRADE".into()])
         });
         let mut w = game(&r);
-        let upg = t(&w, Kind::Building, "UPG").index;
+        let upg = t(&w, Kind::Building, "UPGRADE").index;
         let e1 = building(&mut w, "HUT", 0, 0, 0);
         building(&mut w, "HUT", 0, 4, 4);
         w.obj_mut(e1).unwrap().econ.building.upgrades[0] = Some(upg);
-        let a = tech::answer(&w, H, t(&w, Kind::Infantry, "UPX"));
+        let a = tech::answer(&w, H, t(&w, Kind::Infantry, "UPGRADEX"));
         assert_eq!(a == Answer::Allowed, !last);
     }
 }
@@ -472,12 +472,12 @@ fn claim_9_build_limit() {
     r.registries
         .get_mut("vehicles")
         .unwrap()
-        .push("MINV".into());
+        .push("MINEVAN".into());
     let mut minv = wheel(100);
     minv.econ.build_limit = Some(i32::MIN);
-    r.sim.vehicles.insert("MINV".into(), minv);
+    r.sim.vehicles.insert("MINEVAN".into(), minv);
     let mut w = game(&r);
-    building(&mut w, "WARFACT", 0, 0, 0);
+    building(&mut w, "WARWORKS", 0, 0, 0);
     building(&mut w, "BARRACKS", 0, -6, 0);
     ready(&mut w);
     set_credits(&mut w, 0, 100_000);
@@ -488,7 +488,7 @@ fn claim_9_build_limit() {
         Answer::Refused
     );
     assert_eq!(
-        tech::answer(&w, H, t(&w, Kind::Vehicle, "MINV")),
+        tech::answer(&w, H, t(&w, Kind::Vehicle, "MINEVAN")),
         Answer::Refused
     );
     assert!(issue(&mut w, 0, Order::Build { what: tank }));
@@ -545,7 +545,7 @@ fn claim_10_ever_built() {
     r.sim.vehicles.get_mut("JEEP").unwrap().econ.build_limit = Some(-1);
     r.sim.vehicles.get_mut("JEEP").unwrap().cost = Some(50);
     let mut w = game(&r);
-    building(&mut w, "WARFACT", 0, 0, 0);
+    building(&mut w, "WARWORKS", 0, 0, 0);
     ready(&mut w);
     set_credits(&mut w, 0, 100_000);
     let jeep = t(&w, Kind::Vehicle, "JEEP");
@@ -569,16 +569,16 @@ fn claim_11_15_captured_factory() {
     let mut r = ruleset();
     let mut bb = factory("infantry");
     bb.owner = Some(vec!["Betaland".into()]);
-    add_building(&mut r, "BARR_B", bb);
+    add_building(&mut r, "DRILLHALL_B", bb);
     add_infantry(&mut r, "GRUNTB", |u| {
         u.owner = Some(vec!["Betaland".into()])
     });
     let mut ba = factory("infantry");
     ba.owner = Some(vec!["Alphaland".into()]);
-    add_building(&mut r, "BARR_A", ba);
+    add_building(&mut r, "DRILLHALL_A", ba);
     let mut w = game(&r);
-    building(&mut w, "BARR_A", 0, -6, 0);
-    let b = building(&mut w, "BARR_B", 1, 4, 4);
+    building(&mut w, "DRILLHALL_A", 0, -6, 0);
+    let b = building(&mut w, "DRILLHALL_B", 1, 4, 4);
     step(&mut w);
     let gb = t(&w, Kind::Infantry, "GRUNTB");
     assert!(!offered(&w, gb));
@@ -627,7 +627,7 @@ fn claim_12_release_event() {
     });
     let mut w = game(&r);
     building(&mut w, "BARRACKS", 0, -6, 0);
-    building(&mut w, "WARFACT", 0, 2, 0);
+    building(&mut w, "WARWORKS", 0, 2, 0);
     ready(&mut w);
     set_credits(&mut w, 0, 100_000);
     let jeep = t(&w, Kind::Vehicle, "JEEP");
@@ -656,7 +656,7 @@ fn claim_13_orders_follow_offer() {
         r.sim.vehicles.get_mut("TANK").unwrap().econ.build_limit = Some(1);
         let mut w = game(&r);
         building(&mut w, "BARRACKS", 0, -6, 0);
-        building(&mut w, "WARFACT", 0, 2, 0);
+        building(&mut w, "WARWORKS", 0, 2, 0);
         let v = vehicle(&mut w, "JEEP", 0, 6, 6);
         vehicle(&mut w, "TANK", 0, 8, 6);
         ready(&mut w);
@@ -758,7 +758,7 @@ fn claim_16_queue_limit() {
         let mut r = ruleset();
         r.sim.vehicles.get_mut("TANK").unwrap().econ.build_limit = Some(limit);
         let mut w = game(&r);
-        building(&mut w, "WARFACT", 0, 0, 0);
+        building(&mut w, "WARWORKS", 0, 0, 0);
         ready(&mut w);
         set_credits(&mut w, 0, 100_000);
         let tank = t(&w, Kind::Vehicle, "TANK");

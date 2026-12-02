@@ -4,7 +4,7 @@
 //! - animations ROW0, BODYA and BOOM (10 frames, no creation draws), the
 //!   general corpse list BODYA;
 //! - warheads DK0 and DK1 (infantry-death kinds 0 and 1, versus 1);
-//! - DYER (WALKER with a die-1 sequence of 2 frames), ANIMED (WALKER with its
+//! - DYER (WALKER with a die-1 sequence of 2 frames), ANIMATED (WALKER with its
 //!   own death animation list ROW0);
 //! - VAN (an unarmed BUGGY with 2 seats), OPEN (VAN, open-topped) and TANKY
 //!   (CART with the explosion list BOOM).
@@ -69,8 +69,8 @@ fn rules() -> Ruleset {
     r.sim.infantry.insert("DYER".into(), dyer);
     let mut animed = r.sim.infantry["WALKER"].clone();
     animed.death_anims = Some(vec!["ROW0".into()]);
-    register(&mut r, "infantry", "ANIMED");
-    r.sim.infantry.insert("ANIMED".into(), animed);
+    register(&mut r, "infantry", "ANIMATED");
+    r.sim.infantry.insert("ANIMATED".into(), animed);
     let mut van = r.sim.vehicles["BUGGY"].clone();
     van.primary = None;
     van.passengers = Some(2);
@@ -164,7 +164,7 @@ fn killed_effects(w: &World, id: ObjectId) -> usize {
 // spec: S-0312 claim 34 (b) (inside a transport that is not open-topped, the death effects come at the position the passenger had when it went inside: such a transport does not move its passengers with itself) and (d) (the animations of S-0107 claim 17's rows that show no sequence still appear; removed at once at the end of its death effects)
 #[test]
 fn closed_transport_the_death_animation_comes_where_the_passenger_went_in() {
-    let (mut w, p, t, went_in) = inside(&rules(), Kind::Infantry, "ANIMED", "VAN");
+    let (mut w, p, t, went_in) = inside(&rules(), Kind::Infantry, "ANIMATED", "VAN");
     kill(&mut w, p, "DK1");
     assert_eq!(anims(&w), [("ROW0".to_string(), went_in)]);
     assert!(w.obj(p).is_none(), "removed at once");
@@ -174,7 +174,7 @@ fn closed_transport_the_death_animation_comes_where_the_passenger_went_in() {
 // spec: S-0312 claim 34 (b) (inside an open-topped transport, the death effects come at the transport's own position at the hit, S-0507 claim 15)
 #[test]
 fn open_topped_transport_the_death_animation_comes_at_the_transport() {
-    let (mut w, p, t, _) = inside(&rules(), Kind::Infantry, "ANIMED", "OPEN");
+    let (mut w, p, t, _) = inside(&rules(), Kind::Infantry, "ANIMATED", "OPEN");
     let here = w.obj(t).unwrap().pos;
     kill(&mut w, p, "DK1");
     assert_eq!(anims(&w), [("ROW0".to_string(), here)]);
@@ -190,14 +190,14 @@ fn open_topped_transport_the_death_animation_comes_at_the_transport() {
 fn the_switch_off_closed_transport_passengers_show_nothing() {
     let mut r = rules();
     r.globals.quirks.closed_passenger_death_effects = false;
-    let (mut w, p, t, _) = inside(&r, Kind::Infantry, "ANIMED", "VAN");
+    let (mut w, p, t, _) = inside(&r, Kind::Infantry, "ANIMATED", "VAN");
     let before = w.rng.clone();
     kill(&mut w, p, "DK1");
     assert!(anims(&w).is_empty(), "no death effects");
     assert_eq!(w.rng, before, "no draws");
     assert!(w.obj(p).is_none());
     assert_eq!(transport::count(&w, t), 0);
-    let (mut w, p, t, _) = inside(&r, Kind::Infantry, "ANIMED", "OPEN");
+    let (mut w, p, t, _) = inside(&r, Kind::Infantry, "ANIMATED", "OPEN");
     let here = w.obj(t).unwrap().pos;
     kill(&mut w, p, "DK1");
     assert_eq!(

@@ -51,7 +51,7 @@ fn owners() -> Option<Vec<String>> {
 /// [General] (invented values, no bob, so that heights are steady), and
 /// - SKIMMER: a hovering vehicle of the plain amphibious zone (S-0504
 ///   claim 7: it may dock at a naval yard), with the powered-unit flag;
-/// - NAVYARD: a 2 × 2 naval vehicle factory with the repair flag, its sole
+/// - NAVALDOCK: a 2 × 2 naval vehicle factory with the repair flag, its sole
 ///   docking displacement to the centre of the cell (2, 1) from its
 ///   top-left;
 /// - PLANT (power output) and CENTRE (the control centre for SKIMMER);
@@ -111,7 +111,7 @@ fn rules(loss: bool) -> Ruleset {
     let mut centre = small(-10);
     centre.powered = Some(true);
     centre.econ.powers_unit = Some("SKIMMER".into());
-    r.sim.buildings.insert("NAVYARD".into(), yard);
+    r.sim.buildings.insert("NAVALDOCK".into(), yard);
     r.sim.buildings.insert("PLANT".into(), small(120));
     r.sim.buildings.insert("CENTRE".into(), centre);
     // BUNKER: a 1 × 1 tank bunker (S-0606), for S-0314 Terms' tank-bunker end.
@@ -123,7 +123,7 @@ fn rules(loss: bool) -> Ruleset {
         ..Default::default()
     };
     r.sim.buildings.insert("BUNKER".into(), bunker);
-    for n in ["NAVYARD", "PLANT", "CENTRE", "BUNKER"] {
+    for n in ["NAVALDOCK", "PLANT", "CENTRE", "BUNKER"] {
         push(&mut r, "buildings", n);
     }
     r
@@ -203,7 +203,7 @@ fn power_order(w: &mut World, k: ObjectId, on: bool) {
 /// until the yard repairs it (S-0314 claims 6, 16 and 17).
 fn docked(loss: bool) -> (World, ObjectId, ObjectId, ObjectId) {
     let (mut w, k) = world(loss);
-    let yard = at(&mut w, "NAVYARD", -2, -2);
+    let yard = at(&mut w, "NAVALDOCK", -2, -2);
     let v = at(&mut w, "SKIMMER", -8, 3);
     w.obj_mut(v).unwrap().health = 200;
     common::open_orders(&mut w);
@@ -376,7 +376,7 @@ fn quirk_off_settled_away_without_contact_is_tested() {
 fn quirk_off_contact_without_settled_is_spared() {
     for loss in [true, false] {
         let (mut w, _, v) = on_the_lake(loss);
-        let yard = at(&mut w, "NAVYARD", -6, -6);
+        let yard = at(&mut w, "NAVALDOCK", -6, -6);
         assert!(depot::request(&mut w, v, yard, false), "contact taken");
         assert!(!depot::settled(&w, v));
         spin_low(&mut w, v, |_, _| {});
@@ -504,7 +504,7 @@ fn disabling_in_a_yard_cell_without_contact_is_settled_at_a_depot() {
     for loss in [true, false] {
         let (mut w, k, v) = on_the_lake(loss);
         // The yard's top-left cell is the vehicle's cell.
-        let _yard = at(&mut w, "NAVYARD", 4, 4);
+        let _yard = at(&mut w, "NAVALDOCK", 4, 4);
         assert!(depot::link(&w, v).is_none());
         power_order(&mut w, k, false);
         assert!(run_until(&mut w, 30, |w| power::unit_disabled(w, v)));
@@ -519,7 +519,7 @@ fn disabling_in_a_yard_cell_without_contact_is_settled_at_a_depot() {
 fn disabling_in_contact_away_from_the_yard_is_settled_at_a_depot() {
     for loss in [true, false] {
         let (mut w, k, v) = on_the_lake(loss);
-        let yard = at(&mut w, "NAVYARD", -6, -6);
+        let yard = at(&mut w, "NAVALDOCK", -6, -6);
         assert!(depot::request(&mut w, v, yard, false), "contact taken");
         power_order(&mut w, k, false);
         assert!(run_until(&mut w, 30, |w| power::unit_disabled(w, v)));
@@ -557,7 +557,7 @@ fn settled_away_then_in_a_yard_cell_is_still_tested() {
     );
     assert!(!depot::settled_at_depot(&w, v));
     // The yard comes to stand in the vehicle's cell while the spin runs.
-    let _yard = at(&mut w, "NAVYARD", 4, 4);
+    let _yard = at(&mut w, "NAVALDOCK", 4, 4);
     tick::step(&mut w);
     assert!(
         depot::settled(&w, v) && !depot::settled_at_depot(&w, v),

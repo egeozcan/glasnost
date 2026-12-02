@@ -1,7 +1,7 @@
 //! Shared fixtures of the magnetic-lift claim tests (S-0607): a synthetic
 //! ruleset with a magnetic lifter vehicle (LIFTER, a magnetic-beam weapon
 //! whose warhead seizes with the jumpjet locomotor), victim vehicles of
-//! strength 100 (VICT, HEAVY of size 10, CRASHER that can crash), a game-wide
+//! strength 100 (QUARRY, HEAVY of size 10, CRASHER that can crash), a game-wide
 //! death weapon and crushing and demolition warheads. Every name and number
 //! is invented; no game data.
 #![allow(dead_code)]
@@ -61,7 +61,7 @@ fn warhead(r: &mut Ruleset, name: &str, f: impl FnOnce(&mut WarheadType)) {
 /// The ruleset described in the module documentation.
 pub fn ruleset() -> Ruleset {
     let mut r = testkit::combat_ruleset();
-    warhead(&mut r, "MAG", |h| {
+    warhead(&mut r, "MAGNETISM", |h| {
         h.is_locomotor = Some(true);
         h.locomotor = Some("jumpjet".into());
     });
@@ -76,7 +76,7 @@ pub fn ruleset() -> Ruleset {
             range: Some(d("12")),
             speed: Some(100),
             projectile: Some("Bullet".into()),
-            warhead: Some("MAG".into()),
+            warhead: Some("MAGNETISM".into()),
             is_mag_beam: Some(true),
             ..Default::default()
         },
@@ -97,7 +97,7 @@ pub fn ruleset() -> Ruleset {
         t.strength = Some(1000);
         t.primary = Some("MagBeam".into());
     });
-    vehicle(&mut r, "VICT", |_| {});
+    vehicle(&mut r, "QUARRY", |_| {});
     vehicle(&mut r, "HEAVY", |t| t.size = Some(d("10")));
     vehicle(&mut r, "CRASHER", |t| t.crashable = Some(true));
     infantry(&mut r, "TROOPER", |_| {});

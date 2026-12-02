@@ -2,8 +2,8 @@
 //! the lifetime of a teleporting vehicle's temporary driving after a
 //! factory exit, with S-0207 revision 34 claim 25 (*Factory-exit lifetime*)
 //! and S-0402 revision 27 claim 17 (*Temporary driving after production*).
-//! The fixture is the harvest ruleset with a vehicle factory VF and a chrono
-//! miner CHRONOT whose own locomotor teleports. Every name and number is
+//! The fixture is the harvest ruleset with a vehicle factory VEHICLEWORKS and a chrono
+//! miner CHRONOTANK whose own locomotor teleports. Every name and number is
 //! invented; no game data.
 
 mod harvest_common;
@@ -31,17 +31,20 @@ fn ruleset() -> Ruleset {
     };
     vf.deploy_time = dec("0.01");
     vf.combat.armor = None;
-    r.registries.get_mut("buildings").unwrap().push("VF".into());
-    r.sim.buildings.insert("VF".into(), vf);
+    r.registries
+        .get_mut("buildings")
+        .unwrap()
+        .push("VEHICLEWORKS".into());
+    r.sim.buildings.insert("VEHICLEWORKS".into(), vf);
     let mut chrono = harvester(CAPACITY);
     chrono.teleporter = Some(true);
     chrono.locomotor = Some(Locomotor::Teleport);
-    chrono.econ.dock = Some(vec!["REFN".into()]);
+    chrono.econ.dock = Some(vec!["REFINERY".into()]);
     r.registries
         .get_mut("vehicles")
         .unwrap()
-        .push("CHRONOT".into());
-    r.sim.vehicles.insert("CHRONOT".into(), chrono);
+        .push("CHRONOTANK".into());
+    r.sim.vehicles.insert("CHRONOTANK".into(), chrono);
     r
 }
 
@@ -65,14 +68,14 @@ fn field(x: i32, y: i32) -> Vec<(CellXY, u8, u8)> {
 fn game(ore: &[(CellXY, u8, u8)]) -> (World, ObjectId) {
     let mut w = game_with_ore(&ruleset(), ore, 7);
     testkit::run(&mut w, 4);
-    let k = place_building(&mut w, "VF", 0, factory_cell());
-    place_building(&mut w, "REFN", 0, at(-9, -9));
+    let k = place_building(&mut w, "VEHICLEWORKS", 0, factory_cell());
+    place_building(&mut w, "REFINERY", 0, at(-9, -9));
     (w, k)
 }
 
 /// Releases a chrono miner from the factory; runs until its clear report.
 fn released(w: &mut World, k: ObjectId) -> ObjectId {
-    let ti = w.rules().index_of(Kind::Vehicle, "CHRONOT").unwrap();
+    let ti = w.rules().index_of(Kind::Vehicle, "CHRONOTANK").unwrap();
     let u = objects::create(w, Kind::Vehicle, ti, Some(HouseId(0)));
     assert_eq!(release::release(w, k, u), Outcome::Released);
     let mut drove = false;

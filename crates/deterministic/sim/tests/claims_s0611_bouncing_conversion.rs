@@ -3,12 +3,12 @@
 //! animation, the conversion animation included, and a bouncing one's point
 //! is its position in play (claim 15). Synthetic rules on the superweapon
 //! ruleset of `sw_common`, with houses Alpha (0) and Beta (1):
-//! - infantry GROWN (the made type) and JJC (crashable, jumpjet movement
+//! - infantry GROWN (the made type) and ROCKETEERC (crashable, jumpjet movement
 //!   without the jumpjet type flag, as `claims_s0611`'s);
 //! - the warhead Mutate (infantry-death kind 9);
-//! - the conversion animation types MUTF (bouncer flag, a thousand frames
+//! - the conversion animation types MUTANTF (bouncer flag, a thousand frames
 //!   at one update a frame, make-infantry index 0: it lands long before its
-//!   last pass ends) and MUTH (bouncer flag, four frames: its last pass ends
+//!   last pass ends) and MUTANTH (bouncer flag, four frames: its last pass ends
 //!   in flight).
 //!
 //! Every name and number is made up.
@@ -25,7 +25,7 @@ use glasnost_sim::world::{Layer, ObjectId, Pos, World};
 use glasnost_sim::{jump, objects};
 use sw_common::{ALPHA, BETA, at};
 
-/// MUTF's frame count: far more updates than its flight lasts.
+/// MUTANTF's frame count: far more updates than its flight lasts.
 const LONG: i32 = 1000;
 
 fn d(s: &str) -> Decimal {
@@ -65,8 +65,8 @@ fn rules(conversion: &str) -> Ruleset {
     jjc.jumpjet_height = Some(500);
     jjc.jumpjet_accel = Some(d("2.0"));
     jjc.crashable = Some(true);
-    r.sim.infantry.insert("JJC".into(), jjc);
-    reg(&mut r, "infantry", "JJC");
+    r.sim.infantry.insert("ROCKETEERC".into(), jjc);
+    reg(&mut r, "infantry", "ROCKETEERC");
     let bouncing = |n: i32| AnimationType {
         make_infantry: Some(0),
         frame_count: Some(n),
@@ -74,7 +74,7 @@ fn rules(conversion: &str) -> Ruleset {
         bouncer: Some(true),
         ..Default::default()
     };
-    for (n, frames) in [("MUTF", LONG), ("MUTH", 4)] {
+    for (n, frames) in [("MUTANTF", LONG), ("MUTANTH", 4)] {
         r.sim.animations.insert(n.into(), bouncing(frames));
         reg(&mut r, "animations", n);
     }
@@ -154,11 +154,11 @@ fn marked_by(w: &World, c: CellXY, p: u8, a: ObjectId) -> bool {
 // spec: S-0611 claim 8 (a conversion animation at the victim's position, owned by the attacking house when there is no attacker object), claim 9 (claims 9 to 11 apply to every infantry-making animation, the conversion animation included) and claim 15 (a bouncing animation's point is its position in play; Landing: it leaves play in its landing turn, tries no creation and makes no infantry) (#291)
 #[test]
 fn issue_291_a_bouncing_conversion_animation_flies_and_a_landing_makes_none() {
-    let mut w = sw_common::game(&rules("MUTF"));
+    let mut w = sw_common::game(&rules("MUTANTF"));
     let v = put(&mut w, "WALKER", at(0, 0), 0);
     mutate(&mut w, v, 100_000, true);
     assert!(w.obj(v).is_none(), "the converted victim leaves play");
-    let made = making(&w, "MUTF");
+    let made = making(&w, "MUTANTF");
     assert_eq!(made.len(), 1, "one conversion animation, an ordinary one");
     let a = made[0];
     let anim = &w.anims.anims[&a];
@@ -186,14 +186,14 @@ fn issue_291_a_bouncing_conversion_animation_flies_and_a_landing_makes_none() {
 // spec: S-0611 claim 7 (Q-1461: a victim that starts a crash keeps the conversion animation), claim 8 (it marks its standing position immediately at conversion; a victim retained by a crash does not clear it in the death tick) and claim 15 (a last pass that ends in flight: the end attempt at its point after that update's motion step; the unit is made by claims 9 and 10 for claim 8's owner) (#291)
 #[test]
 fn issue_291_a_crashed_victims_bouncing_conversion_animation_marks_at_once_and_makes_its_unit() {
-    let mut w = sw_common::game(&rules("MUTH"));
+    let mut w = sw_common::game(&rules("MUTANTH"));
     let c = at(0, 0);
-    let v = put(&mut w, "JJC", c, 2000);
+    let v = put(&mut w, "ROCKETEERC", c, 2000);
     // claims_s0611's MU13 fixture: 1 health left, so that the airborne mutating hit kills.
     w.obj_mut(v).unwrap().health = 1;
     mutate(&mut w, v, 100, false);
     assert!(jump::crashing(&w, v), "it crashes");
-    let made = making(&w, "MUTH");
+    let made = making(&w, "MUTANTH");
     assert_eq!(made.len(), 1, "one conversion animation, an ordinary one");
     let a = made[0];
     assert!(w.anims.anims[&a].flight.is_some(), "it flies");

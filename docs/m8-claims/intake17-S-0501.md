@@ -67,7 +67,7 @@ the top layer. It now files such an aircraft in the ground layer (below).
 
 **Tests.**
 - `crates/deterministic/sim/tests/claims_s0501_released.rs`, new, with synthetic pads:
-  - HIPAD: displacement 0, 0, 100;
+  - HIGHPAD: displacement 0, 0, 100;
   - LOWPAD: 0, 0, 15;
   - OFFPAD: 64, 64, 0;
   - FLATPAD.

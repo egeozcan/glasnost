@@ -48,9 +48,9 @@ fn building(w: i32, h: i32, into: Option<&str>) -> BuildingType {
     b
 }
 
-/// MCV → YARD (3 × 3 construction yard, undeploys into MCV); KIT → SHOP
-/// (2 × 2, undeploys into KIT); TRUCK (passengers) and HARV (harvester)
-/// deploying into SHOP; PICK (resource gatherer) → SHOP; TWR → TOWER (the
+/// MASON → YARD (3 × 3 construction yard, undeploys into MASON); KIT → SHOP
+/// (2 × 2, undeploys into KIT); TRUCK (passengers) and HARVESTER (harvester)
+/// deploying into SHOP; PICK (resource gatherer) → SHOP; TOWERCAR → TOWER (the
 /// wall tower); overlay O0 a wall built by WALLA.
 fn rules() -> Ruleset {
     let mut r = testkit::ruleset();
@@ -62,7 +62,7 @@ fn rules() -> Ruleset {
             .collect(),
     );
     r.registries.get_mut("vehicles").unwrap().extend(
-        ["MCV", "KIT", "TRUCK", "HARV", "PICK", "TWR"]
+        ["MASON", "KIT", "TRUCK", "HARVESTER", "PICK", "TOWERCAR"]
             .iter()
             .map(|s| s.to_string()),
     );
@@ -87,25 +87,25 @@ fn rules() -> Ruleset {
     wall.econ.wall = Some(true);
     wall.econ.to_overlay = Some("O0".into());
     s.buildings.insert("WALLA".into(), wall);
-    let mut yard = building(3, 3, Some("MCV"));
+    let mut yard = building(3, 3, Some("MASON"));
     yard.construction_yard = Some(true);
     yard.factory = Some("building".into());
     s.buildings.insert("YARD".into(), yard);
     s.buildings
         .insert("SHOP".into(), building(2, 2, Some("KIT")));
     s.buildings.insert("TOWER".into(), building(1, 1, None));
-    s.vehicles.insert("MCV".into(), vehicle("YARD"));
+    s.vehicles.insert("MASON".into(), vehicle("YARD"));
     s.vehicles.insert("KIT".into(), vehicle("SHOP"));
     let mut truck = vehicle("SHOP");
     truck.passengers = Some(3);
     s.vehicles.insert("TRUCK".into(), truck);
     let mut harv = vehicle("SHOP");
     harv.harvester = Some(true);
-    s.vehicles.insert("HARV".into(), harv);
+    s.vehicles.insert("HARVESTER".into(), harv);
     let mut pick = vehicle("SHOP");
     pick.econ.resource_gatherer = Some(true);
     s.vehicles.insert("PICK".into(), pick);
-    s.vehicles.insert("TWR".into(), vehicle("TOWER"));
+    s.vehicles.insert("TOWERCAR".into(), vehicle("TOWER"));
     s.general.wall_tower = Some("TOWER".into());
     r
 }
@@ -182,7 +182,7 @@ fn f3_anchor_and_return_cell() {
 #[test]
 fn claim_6_completion() {
     let mut w = game(&rules());
-    let v = spawn_v(&mut w, "MCV", c(0, 0), facing_d());
+    let v = spawn_v(&mut w, "MASON", c(0, 0), facing_d());
     w.obj_mut(v).unwrap().health = 50;
     w.obj_mut(v).unwrap().combat.experience = glasnost_num::soft::F32(0x3f80_0000);
     order(&mut w, Order::Deploy { actor: v });
@@ -260,7 +260,7 @@ fn thief_rules() -> Ruleset {
 #[test]
 fn claim_6_retarget_hands_over_without_a_drop_and_the_thief_exception() {
     let mut w = game(&thief_rules());
-    let v = spawn_v(&mut w, "MCV", c(0, 0), facing_d());
+    let v = spawn_v(&mut w, "MASON", c(0, 0), facing_d());
     let enemy = testkit::spawn(&mut w, Kind::Vehicle, "CART", 1, c(6, 6), 0);
     let thief = testkit::spawn(&mut w, Kind::Infantry, "THIEF", 1, c(-6, 6), 0);
     order(&mut w, Order::Deploy { actor: v });
@@ -294,7 +294,7 @@ fn claim_13_pack_up_drops_then_hands_the_holder_to_the_vehicle() {
     let enemy = testkit::spawn(&mut w, Kind::Vehicle, "CART", 1, c(-6, 6), 0);
     order(&mut w, Order::Sell { actor: y });
     hold_until_gone(&mut w, &[enemy], y, 80);
-    let mcv = w.rules().index_of(Kind::Vehicle, "MCV").unwrap();
+    let mcv = w.rules().index_of(Kind::Vehicle, "MASON").unwrap();
     let v = w
         .objects
         .values()
@@ -328,7 +328,7 @@ fn claim_11_refused_pack_up_drops_the_holder() {
 fn claim_1_ranks() {
     let mut w = game(&rules());
     let t = spawn_v(&mut w, "TRUCK", c(0, 0), facing_d());
-    let h = spawn_v(&mut w, "HARV", c(6, 0), facing_d());
+    let h = spawn_v(&mut w, "HARVESTER", c(6, 0), facing_d());
     order(&mut w, Order::Deploy { actor: t });
     order(&mut w, Order::Deploy { actor: h });
     for _ in 0..20 {
@@ -424,8 +424,8 @@ fn claim_3_walls() {
         w.cells.wall_owner[i] = owner;
     }
     // Vehicles cannot stand on a wall; they are put there for the test.
-    let a = spawn_v(&mut w, "TWR", own, facing_d());
-    let b = spawn_v(&mut w, "TWR", free, facing_d());
+    let a = spawn_v(&mut w, "TOWERCAR", own, facing_d());
+    let b = spawn_v(&mut w, "TOWERCAR", free, facing_d());
     order(&mut w, Order::Deploy { actor: a });
     order(&mut w, Order::Deploy { actor: b });
     w.effects.clear();
@@ -444,9 +444,9 @@ fn claim_3_walls() {
     assert_eq!(w.obj(b).unwrap().beh.current, Some(Behaviour::Guard));
 }
 
-/// Deploys an MCV at the middle and runs past the construction.
+/// Deploys an MASON at the middle and runs past the construction.
 fn deployed_yard(w: &mut World) -> ObjectId {
-    let v = spawn_v(w, "MCV", c(0, 0), facing_d());
+    let v = spawn_v(w, "MASON", c(0, 0), facing_d());
     order(w, Order::Deploy { actor: v });
     until(w, 30, |w| w.obj(v).is_none()).expect("deployed");
     let y = buildings(w)[0];
@@ -522,7 +522,7 @@ fn claim_11_failed_pack_up() {
     order(&mut w, Order::Sell { actor: y });
     until(&mut w, 60, |w| w.obj(y).is_none()).expect("removed");
     assert_eq!(w.houses[0].credits, credits + 500);
-    let mcv = w.rules().index_of(Kind::Vehicle, "MCV").unwrap();
+    let mcv = w.rules().index_of(Kind::Vehicle, "MASON").unwrap();
     let kept: Vec<_> = w
         .objects
         .values()
@@ -552,7 +552,7 @@ fn claim_12_own_infantry_refuses() {
     testkit::spawn(&mut w, Kind::Infantry, "WALKER", 0, c(0, 0), 0);
     until(&mut w, 60, |w| w.obj(y).is_none()).expect("removed");
     assert_eq!(w.houses[0].credits, credits + 500);
-    let mcv = w.rules().index_of(Kind::Vehicle, "MCV").unwrap();
+    let mcv = w.rules().index_of(Kind::Vehicle, "MASON").unwrap();
     assert!(
         w.objects
             .values()
@@ -580,7 +580,7 @@ fn claim_11_quirk_off() {
     testkit::spawn(&mut w, Kind::Vehicle, "CART", 1, c(0, 0), 0);
     order(&mut w, Order::Sell { actor: y });
     until(&mut w, 60, |w| w.obj(y).is_none()).expect("removed");
-    let mcv = w.rules().index_of(Kind::Vehicle, "MCV").unwrap();
+    let mcv = w.rules().index_of(Kind::Vehicle, "MASON").unwrap();
     assert!(
         w.objects
             .values()
@@ -595,19 +595,19 @@ fn claim_10_teleporter_mark_moves_at_once() {
     r.registries
         .get_mut("buildings")
         .unwrap()
-        .push("TSHOP".into());
+        .push("TOOLSHOP".into());
     r.registries
         .get_mut("vehicles")
         .unwrap()
-        .push("TKIT".into());
+        .push("TOOLKIT".into());
     r.sim
         .buildings
-        .insert("TSHOP".into(), building(2, 2, Some("TKIT")));
-    let mut tkit = vehicle("TSHOP");
+        .insert("TOOLSHOP".into(), building(2, 2, Some("TOOLKIT")));
+    let mut tkit = vehicle("TOOLSHOP");
     tkit.locomotor = Some(Locomotor::Teleport);
-    r.sim.vehicles.insert("TKIT".into(), tkit);
+    r.sim.vehicles.insert("TOOLKIT".into(), tkit);
     let mut w = game(&r);
-    let y = testkit::spawn(&mut w, Kind::Building, "TSHOP", 0, c(0, 0), 0);
+    let y = testkit::spawn(&mut w, Kind::Building, "TOOLSHOP", 0, c(0, 0), 0);
     let spot = Target::Cell(c(6, 6));
     order(&mut w, Order::GuardSpot { actor: y, spot });
     step(&mut w);
@@ -882,7 +882,7 @@ fn conversions(w: &World) -> Vec<(ObjectId, ObjectId)> {
 #[test]
 fn claim_6_deploy_reports_the_hand_over() {
     let mut w = game(&rules());
-    let v = spawn_v(&mut w, "MCV", c(0, 0), facing_d());
+    let v = spawn_v(&mut w, "MASON", c(0, 0), facing_d());
     order(&mut w, Order::Deploy { actor: v });
     w.effects.clear();
     until(&mut w, 30, |w| w.obj(v).is_none()).expect("deployed");

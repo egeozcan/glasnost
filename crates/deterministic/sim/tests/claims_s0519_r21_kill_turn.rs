@@ -27,18 +27,18 @@ use glasnost_sim::rules::{Behaviour, Kind};
 use glasnost_sim::testkit;
 use glasnost_sim::world::{ObjectId, Target, World};
 
-/// The bomb: warhead KILLWH (every armour at 100 %), damage 1000, timed
+/// The bomb: warhead KILLHEAD (every armour at 100 %), damage 1000, timed
 /// delay 50.
 fn bomb_rules(r: &mut Ruleset) {
     r.sim.warheads.insert(
-        "KILLWH".into(),
+        "KILLHEAD".into(),
         WarheadType {
             verses: Some(vec![Decimal("1".into()); 11]),
             ..Default::default()
         },
     );
     let g = &mut r.sim.general;
-    g.ivan_warhead = Some("KILLWH".into());
+    g.ivan_warhead = Some("KILLHEAD".into());
     g.ivan_damage = Some(1000);
     g.ivan_timed_delay = Some(50);
 }
@@ -228,10 +228,10 @@ fn jump_world() -> World {
     w
 }
 
-/// JV (a crashable jumpjet vehicle) in the air at 500 leptons in `phase`;
+/// SKYCAR (a crashable jumpjet vehicle) in the air at 500 leptons in `phase`;
 /// cruising toward a cell 10 east when `moving`.
 fn jumper(w: &mut World, phase: Phase, moving: bool) -> ObjectId {
-    let u = jump_common::put(w, "JV", Kind::Vehicle, 0, -4, 0);
+    let u = jump_common::put(w, "SKYCAR", Kind::Vehicle, 0, -4, 0);
     if moving {
         jump_common::go(w, u, jump_common::at(10, 0));
         let t = w.tick;

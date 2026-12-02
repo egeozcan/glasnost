@@ -20,7 +20,7 @@ fn load(s: &Scene) -> World {
 
 /// One human player (Alpha) and a neutral house whose country is not
 /// passive, so the cleanup removes it. TANK (100) and MAN (50) belong to
-/// Alpha's country; NTANK (1000) belongs to `ntank_owner` only.
+/// Alpha's country; NOTANK (1000) belongs to `ntank_owner` only.
 fn scene(ntank_owner: Option<&str>) -> Scene {
     let mut s = Scene::new();
     s.setup.sandbox = false;
@@ -47,7 +47,7 @@ fn scene(ntank_owner: Option<&str>) -> Scene {
         ntank.cost = Some(1000);
         ntank.tech_level = Some(1);
         ntank.owner = Some(vec![owner.into()]);
-        s.vehicle("NTANK", ntank);
+        s.vehicle("NOTANK", ntank);
     }
     s.map.waypoints.insert(0, (40, 40));
     s.map.waypoints.insert(1, (52, 40));
@@ -76,14 +76,14 @@ fn alpha_units(w: &World) -> usize {
 // spec: S-0009 claim 45 (the pool: types of the country of at least one house that is not passive; a house the cleanup of claim 28 removed is no longer in the game)
 #[test]
 fn claim_45_removed_house_country_stays_out_of_the_budget_pool() {
-    // Control: no NTANK. Pool = TANK, MAN: n = 2, C = 150, B = trunc(151 / 2) = 75: one TANK.
+    // Control: no NOTANK. Pool = TANK, MAN: n = 2, C = 150, B = trunc(151 / 2) = 75: one TANK.
     let control = load(&scene(None));
     assert!(
         control.houses[1].removed,
         "the cleanup removed the neutral house"
     );
     assert_eq!(alpha_units(&control), 1, "control");
-    // NTANK owned only by the removed house's country.
+    // NOTANK owned only by the removed house's country.
     let w = load(&scene(Some("Neutral")));
     assert!(w.houses[1].removed, "the cleanup removed the neutral house");
     assert_eq!(

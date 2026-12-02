@@ -30,7 +30,7 @@ fn rules(road_quirk: bool, unset_range: bool) -> Ruleset {
     }
     // An overlay that gives its cell the road land type while the cell keeps its tile (S-0211 claim 5, row 1).
     r.sim.overlays.insert(
-        "ROADOV".into(),
+        "ROADOVERLAY".into(),
         OverlayType {
             land: Some(LandType::Road),
             no_use_tile_land_type: Some(true),
@@ -39,8 +39,8 @@ fn rules(road_quirk: bool, unset_range: bool) -> Ruleset {
         },
     );
     let l = r.registries.entry("overlays".into()).or_default();
-    if !l.iter().any(|n| n == "ROADOV") {
-        l.push("ROADOV".into());
+    if !l.iter().any(|n| n == "ROADOVERLAY") {
+        l.push("ROADOVERLAY".into());
     }
     r.globals.quirks.warp_naval_road_cell = road_quirk;
     r.globals.quirks.unset_role_range = unset_range;
@@ -51,7 +51,7 @@ fn rules(road_quirk: bool, unset_range: bool) -> Ruleset {
 fn road_overlay(r: &Ruleset) -> u8 {
     let i = r.registries["overlays"]
         .iter()
-        .position(|n| n == "ROADOV")
+        .position(|n| n == "ROADOVERLAY")
         .unwrap();
     u8::try_from(i).unwrap()
 }
@@ -92,7 +92,7 @@ fn road_on(w: &mut World, c: CellXY, tile: i32, overlay: u8) {
 /// Warps BOAT of BETA from the centre to `at(5, 5)` and runs through its
 /// arrival effects; the boat and ALPHA's kills before the warp.
 fn warp_boat(w: &mut World) -> (ObjectId, i32) {
-    spawn(w, "CHRONOB", ALPHA, -9, -9);
+    spawn(w, "CHRONOBEACON", ALPHA, -9, -9);
     ready_tick(w, ALPHA, SOURCE, 300);
     let b = spawn(w, "BOAT", BETA, 0, 0);
     let kills = w.houses[0].combat.kills;

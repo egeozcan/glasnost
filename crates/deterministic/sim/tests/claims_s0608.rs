@@ -89,14 +89,14 @@ fn hover_disc() -> UnitType {
 /// The combat ruleset with:
 /// - the vertical projectile DROP and the draining weapon SUCKER (range
 ///   1.5, fires in any direction);
-/// - DISC: a ground vehicle, primary Gun, secondary SUCKER; HDISC: the
+/// - DISC: a ground vehicle, primary Gun, secondary SUCKER; HOVERDISC: the
 ///   balloon-hovering jumpjet of the same weapons; LEECH: an infantry unit
-///   whose primary is SUCKER; DCART: a drainable vehicle;
+///   whose primary is SUCKER; DOCKCART: a drainable vehicle;
 /// - buildings (2 × 2 unless said, build-up sprite): PLANT (output 100,
-///   drainable), REF (3 × 2, resource destination, drainable), BOTH
+///   drainable), REFINER (3 × 2, resource destination, drainable), BOTH
 ///   (output 50, resource destination, drainable), SHACK (resource
-///   destination, not drainable), PSI (a controller of capacity 3,
-///   drainable), CASHREF (resource destination, drainable, a periodic
+///   destination, not drainable), PSYCHIC (a controller of capacity 3,
+///   drainable), CASHREFINERY (resource destination, drainable, a periodic
 ///   income of 100 every 10 ticks), and the testkit's TOWER made drainable;
 /// - SPAWNY and BOOMER: DISCs whose secondary is SUCKER made a spawner
 ///   weapon (SUCKSPAWN) or a suicide weapon (SUCKBOOM); VAN: a transport
@@ -152,9 +152,9 @@ fn rules() -> Ruleset {
         t.primary = Some("Gun".into());
         t.secondary = Some("SUCKER".into());
     });
-    register(&mut r, "vehicles", "HDISC");
-    r.sim.vehicles.insert("HDISC".into(), hover_disc());
-    vehicle(&mut r, "DCART", |t| {
+    register(&mut r, "vehicles", "HOVERDISC");
+    r.sim.vehicles.insert("HOVERDISC".into(), hover_disc());
+    vehicle(&mut r, "DOCKCART", |t| {
         t.primary = None;
         t.combat.drainable = Some(true);
     });
@@ -167,7 +167,7 @@ fn rules() -> Ruleset {
         t.econ.power = Some(100);
         t.combat.drainable = Some(true);
     });
-    building(&mut r, "REF", |t| {
+    building(&mut r, "REFINER", |t| {
         t.foundation = Some([3, 2]);
         t.econ.resource_destination = Some(true);
         t.combat.drainable = Some(true);
@@ -180,7 +180,7 @@ fn rules() -> Ruleset {
     building(&mut r, "SHACK", |t| {
         t.econ.resource_destination = Some(true);
     });
-    building(&mut r, "PSI", |t| {
+    building(&mut r, "PSYCHIC", |t| {
         t.primary = Some("Ray3".into());
         t.combat.immune_to_psionics = Some(false);
         t.combat.drainable = Some(true);
@@ -218,7 +218,7 @@ fn rules() -> Ruleset {
         t.size_limit = Some(dec("2"));
     });
     // Claim 15: a drained resource destination with a periodic income of 100.
-    building(&mut r, "CASHREF", |t| {
+    building(&mut r, "CASHREFINERY", |t| {
         t.econ.resource_destination = Some(true);
         t.combat.drainable = Some(true);
         t.produce_cash_amount = Some(100);
@@ -428,11 +428,11 @@ fn claim_1_cells_and_undrainable_objects_keep_the_target() {
 // spec: S-0608 claim 2 (a link forms only if the cell containing the drainer's position, height aside, is any cell of the target building's foundation; from a neighbouring cell the target is lost without a link; a drainable mobile object never gets a link)
 #[test]
 fn claim_2_only_over_the_foundation() {
-    // REF is 3 × 2: every one of its six cells will do.
+    // REFINER is 3 × 2: every one of its six cells will do.
     for dx in 0..3 {
         for dy in 0..2 {
             let mut w = game();
-            let b = put(&mut w, Kind::Building, "REF", BETA, 0, 0);
+            let b = put(&mut w, Kind::Building, "REFINER", BETA, 0, 0);
             let d = put(&mut w, Kind::Vehicle, "DISC", ALPHA, 9, 9);
             shift(&mut w, d, at(dx, dy), 600);
             attempt(&mut w, d, b);
@@ -441,7 +441,7 @@ fn claim_2_only_over_the_foundation() {
     }
     for (dx, dy) in [(3, 0), (0, 2), (-1, 0), (0, -1)] {
         let mut w = game();
-        let b = put(&mut w, Kind::Building, "REF", BETA, 0, 0);
+        let b = put(&mut w, Kind::Building, "REFINER", BETA, 0, 0);
         let d = put(&mut w, Kind::Vehicle, "DISC", ALPHA, dx, dy);
         attempt(&mut w, d, b);
         assert!(!drain::being_drained(&w, b), "cell ({dx}, {dy})");
@@ -449,7 +449,7 @@ fn claim_2_only_over_the_foundation() {
     }
     // A drainable vehicle in the drainer's own cell: the check allows it, no link.
     let mut w = game();
-    let v = put(&mut w, Kind::Vehicle, "DCART", BETA, 0, 0);
+    let v = put(&mut w, Kind::Vehicle, "DOCKCART", BETA, 0, 0);
     let d = put(&mut w, Kind::Vehicle, "DISC", ALPHA, 0, 0);
     assert_ne!(check::check(&w, d, obj(v), 1, false), Answer::Illegal);
     attempt(&mut w, d, v);
@@ -507,7 +507,7 @@ fn quirk_relink_strands_previous_both_positions() {
     for strands in [true, false] {
         let mut r = rules();
         r.globals.quirks.drain_relink_strands_previous = strands;
-        let (mut w, d, first) = linked_in(game_of(&r), "REF");
+        let (mut w, d, first) = linked_in(game_of(&r), "REFINER");
         let second = put(&mut w, Kind::Building, "PLANT", BETA, 6, 0);
         shift(&mut w, d, at(6, 0), 0);
         // The weapon choice never picks it for a draining firer; the attempt is made directly (data that picks it, S-0308 row 16).
@@ -543,7 +543,7 @@ fn issue_342_relink_keeps_one_drain_animation_both_positions() {
     for strands in [true, false] {
         let mut r = rules();
         r.globals.quirks.drain_relink_strands_previous = strands;
-        let (mut w, d, first) = linked_in(game_of(&r), "REF");
+        let (mut w, d, first) = linked_in(game_of(&r), "REFINER");
         let role = glasnost_sim::anims::Role::Drain(d);
         assert_eq!(
             glasnost_sim::anims::with_role(&w, role).len(),
@@ -585,7 +585,7 @@ fn issue_342_relink_keeps_one_drain_animation_both_positions() {
 #[test]
 fn claim_5_when_the_link_forms() {
     let mut w = game();
-    let psi = put(&mut w, Kind::Building, "PSI", BETA, 0, 0);
+    let psi = put(&mut w, Kind::Building, "PSYCHIC", BETA, 0, 0);
     let victim = put(&mut w, Kind::Vehicle, "BOX", ALPHA, 6, 6);
     assert!(mind::take(&mut w, psi, victim));
     let d = put(&mut w, Kind::Vehicle, "DISC", ALPHA, 3, 0);
@@ -637,7 +637,7 @@ fn claim_6_a_hover_disc_drains_end_to_end() {
         sucker.fire_while_moving = Some(!links);
         let mut w = game_of(&r);
         let b = put(&mut w, Kind::Building, "PLANT", BETA, 0, 0);
-        let d = put(&mut w, Kind::Vehicle, "HDISC", ALPHA, -6, 0);
+        let d = put(&mut w, Kind::Vehicle, "HOVERDISC", ALPHA, -6, 0);
         testkit::run(&mut w, 2);
         assert_eq!(w.houses[usize::from(BETA)].econ.power.output, 100);
         attack(&mut w, d, b);
@@ -710,7 +710,7 @@ fn payouts(w: &mut World, n: i32) -> Vec<(i32, i32, HouseId, HouseId)> {
 // spec: S-0608 claim 7 (a drained resource-destination building pays t = min(A, C) from its house to the drainer's in its own turn of every tick that is a multiple of |P|; a type without the flag pays nothing even when drainable; power and payouts are independent)
 #[test]
 fn claim_7_who_pays_when_how_much() {
-    let (mut w, _, _) = linked("REF");
+    let (mut w, _, _) = linked("REFINER");
     set_credits(&mut w, BETA, 1000);
     set_credits(&mut w, ALPHA, 0);
     let p = payouts(&mut w, 3 * P);
@@ -742,7 +742,7 @@ fn claim_8_cadence_follows_the_clock() {
     for offset in 0..P {
         let mut w = game();
         testkit::run(&mut w, offset + 1);
-        let (mut w, _, _) = linked_in(w, "REF");
+        let (mut w, _, _) = linked_in(w, "REFINER");
         set_credits(&mut w, BETA, 1000);
         let formed = w.tick;
         let p = payouts(&mut w, P + 1);
@@ -755,7 +755,7 @@ fn claim_8_cadence_follows_the_clock() {
 // spec: S-0608 claim 9 and F2 (available credits below A and above 0: the payout takes all of them; 0: it moves nothing and the link continues; none is refused, postponed or made up)
 #[test]
 fn claim_9_insufficient_funds() {
-    let (mut w, d, b) = linked("REF");
+    let (mut w, d, b) = linked("REFINER");
     set_credits(&mut w, BETA, 7);
     let p = payouts(&mut w, P);
     assert_eq!(p.iter().map(|x| x.1).collect::<Vec<_>>(), vec![7]);
@@ -772,7 +772,7 @@ fn claim_9_insufficient_funds() {
 // spec: S-0608 claim 10 (a drained building being erased makes no payout and keeps its link; being switched off and damage do not stop payouts)
 #[test]
 fn claim_10_erasure_skips_the_payout() {
-    let (mut w, d, b) = linked("REF");
+    let (mut w, d, b) = linked("REFINER");
     let pay_tick = (w.tick / P + 1) * P;
     while w.tick < pay_tick {
         tick::step(&mut w);
@@ -809,7 +809,7 @@ fn claim_10_erasure_skips_the_payout() {
 #[test]
 fn claim_11_alliance_ends_the_link() {
     // One way, the drainer's house allying the building's: the link stays.
-    let (mut w, d, b) = linked("REF");
+    let (mut w, d, b) = linked("REFINER");
     w.houses[usize::from(ALPHA)].allies.push(HouseId(BETA));
     w.houses[usize::from(ALPHA)].allies.sort();
     testkit::run(&mut w, 3);
@@ -822,12 +822,12 @@ fn claim_11_alliance_ends_the_link() {
     assert!(!drain::draining(&w, d));
     assert!(events(&w).contains(&DrainEvent::Ended));
     // Captured by the drainer's own house.
-    let (mut w, d, b) = linked("REF");
+    let (mut w, d, b) = linked("REFINER");
     w.obj_mut(b).unwrap().owner = Some(HouseId(ALPHA));
     tick::step(&mut w);
     assert!(!drain::draining(&w, d), "the same house");
     // An owner change to a house that allies neither: the link stays, and the new house pays.
-    let (mut w, d, b) = linked_in(testkit::game_with_non_players(&rules(), SIZE, 7), "REF");
+    let (mut w, d, b) = linked_in(testkit::game_with_non_players(&rules(), SIZE, 7), "REFINER");
     let third = HouseId(2);
     w.obj_mut(b).unwrap().owner = Some(third);
     set_credits(&mut w, 2, 1000);
@@ -839,7 +839,7 @@ fn claim_11_alliance_ends_the_link() {
 // spec: S-0608 claim 12 and F3 (a vehicle drainer checks in its turn of every tick with n mod 16 = 2: off the building the link ends there, not before; moving within the foundation keeps it; the payouts and blackout go on meanwhile)
 #[test]
 fn claim_12_position_check() {
-    let (mut w, d, b) = linked("REF");
+    let (mut w, d, b) = linked("REFINER");
     // Within the foundation: kept through several checks.
     shift(&mut w, d, at(2, 1), 0);
     testkit::run(&mut w, 40);
@@ -860,7 +860,7 @@ fn claim_12_position_check() {
     assert_eq!(t.rem_euclid(drain::CHECK_PERIOD), drain::CHECK_PHASE);
     assert_eq!((drain::CHECK_PERIOD, drain::CHECK_PHASE), (16, 2));
     // Over another building: the building that covers the cell is not the one it drains.
-    let (mut w, d, _) = linked("REF");
+    let (mut w, d, _) = linked("REFINER");
     put(&mut w, Kind::Building, "PLANT", BETA, 8, 0);
     shift(&mut w, d, at(8, 0), 0);
     testkit::run(&mut w, 17);
@@ -894,18 +894,18 @@ fn quirk_position_check_vehicles_only_both_positions() {
 // spec: S-0608 claim 13 (a killing hit on either party ends the link at once, before the death effects; removal in any other way ends it too)
 #[test]
 fn claim_13_destruction_and_removal() {
-    let (mut w, d, b) = linked("REF");
+    let (mut w, d, b) = linked("REFINER");
     let h = lethal(&w, d);
     damage::apply(&mut w, d, h);
     assert!(!drain::being_drained(&w, b), "the drainer's killing hit");
-    let (mut w, d, b) = linked("REF");
+    let (mut w, d, b) = linked("REFINER");
     let h = lethal(&w, b);
     damage::apply(&mut w, b, h);
     assert!(!drain::draining(&w, d), "the building's killing hit");
-    let (mut w, d, b) = linked("REF");
+    let (mut w, d, b) = linked("REFINER");
     objects::remove(&mut w, b);
     assert!(!drain::draining(&w, d), "the building removed");
-    let (mut w, d, b) = linked("REF");
+    let (mut w, d, b) = linked("REFINER");
     objects::remove(&mut w, d);
     assert!(!drain::being_drained(&w, b), "the drainer removed");
     assert!(w.drain.links.is_empty() && w.drain.partner.is_empty());
@@ -915,7 +915,7 @@ fn claim_13_destruction_and_removal() {
 #[test]
 fn claim_13_the_stranded_first_link() {
     let stranded = || {
-        let (mut w, d, first) = linked("REF");
+        let (mut w, d, first) = linked("REFINER");
         let second = put(&mut w, Kind::Building, "PLANT", BETA, 6, 0);
         shift(&mut w, d, at(6, 0), 0);
         attempt(&mut w, d, second);
@@ -1021,13 +1021,13 @@ fn f2_payout_amount_and_negative_data() {
     // In play: A < 0, the drained house gains and the drainer's house loses, below 0 too.
     let mut r = rules();
     r.sim.general.drain_money_amount = Some(-A);
-    let (mut w, _, _) = linked_in(game_of(&r), "REF");
+    let (mut w, _, _) = linked_in(game_of(&r), "REFINER");
     set_credits(&mut w, BETA, 100);
     set_credits(&mut w, ALPHA, 0);
     payouts(&mut w, P);
     assert_eq!((credits(&w, BETA), credits(&w, ALPHA)), (100 + A, -A));
     // Wrapping at the limits.
-    let (mut w, _, b) = linked("REF");
+    let (mut w, _, b) = linked("REFINER");
     let pay_tick = (w.tick / P + 1) * P;
     while w.tick < pay_tick {
         tick::step(&mut w);
@@ -1043,7 +1043,7 @@ fn f2_payout_amount_and_negative_data() {
 fn a_negative_period_pays_as_its_absolute_value() {
     let mut r = rules();
     r.sim.general.drain_money_frame_delay = Some(-P);
-    let (mut w, _, _) = linked_in(game_of(&r), "REF");
+    let (mut w, _, _) = linked_in(game_of(&r), "REFINER");
     set_credits(&mut w, BETA, 1000);
     let p = payouts(&mut w, 3 * P);
     assert_eq!(p.len(), 3);
@@ -1094,7 +1094,7 @@ fn attempts_at_a_cell_repeat() {
 // spec: S-0608 State and ordering (the link state is saved and hashed: a round trip keeps it, the stranded first link included)
 #[test]
 fn save_round_trip_keeps_links() {
-    let (mut w, _, _) = linked("REF");
+    let (mut w, _, _) = linked("REFINER");
     testkit::run(&mut w, 5);
     round_trip(&w);
     let h = save::state_hash(&w);
@@ -1176,7 +1176,7 @@ fn claim_15_an_erased_drainer() {
     };
     // The alliance test: skipped while erased, run otherwise.
     for erased in [true, false] {
-        let (mut w, d, b) = linked("REF");
+        let (mut w, d, b) = linked("REFINER");
         let leader = put(&mut w, Kind::Vehicle, "BOX", BETA, 8, 8);
         while w.tick.rem_euclid(drain::CHECK_PERIOD) == drain::CHECK_PHASE {
             tick::step(&mut w);
@@ -1195,7 +1195,7 @@ fn claim_15_an_erased_drainer() {
         );
     }
     // The position check: run though erased.
-    let (mut w, d, _) = linked("REF");
+    let (mut w, d, _) = linked("REFINER");
     let leader = put(&mut w, Kind::Vehicle, "BOX", BETA, 8, 8);
     shift(&mut w, d, at(6, 6), 0);
     while w.tick.rem_euclid(drain::CHECK_PERIOD) != drain::CHECK_PHASE {
@@ -1209,7 +1209,7 @@ fn claim_15_an_erased_drainer() {
 // spec: S-0608 claim 15 (Q-1440: a building's payout follows its due periodic income in the same turn, so income of that turn can be taken by it) and S-0515 claim 5
 #[test]
 fn claim_15_the_payout_takes_same_turn_income() {
-    let (mut w, _, b) = linked("CASHREF");
+    let (mut w, _, b) = linked("CASHREFINERY");
     let pay = (w.tick / P + 2) * P;
     // The income cycle due in the payout tick (S-0515 F1).
     let short = i32::from(w.rules().quirks.cash_cycle_one_short);
@@ -1247,7 +1247,7 @@ fn claim_15_power_sees_the_position_check() {
 fn claim_16_no_shot_record_reveal_or_uncloak() {
     for over in [true, false] {
         let mut w = game();
-        let b = put(&mut w, Kind::Building, "REF", BETA, 0, 0);
+        let b = put(&mut w, Kind::Building, "REFINER", BETA, 0, 0);
         let d = put(&mut w, Kind::Vehicle, "DISC", ALPHA, 0, 0);
         if !over {
             shift(&mut w, d, at(-2, 0), 0);
@@ -1272,7 +1272,7 @@ fn claim_16_no_shot_record_reveal_or_uncloak() {
 #[test]
 fn claim_16_suicide_replaces_the_attempt() {
     let mut w = game();
-    let b = put(&mut w, Kind::Building, "REF", BETA, 0, 0);
+    let b = put(&mut w, Kind::Building, "REFINER", BETA, 0, 0);
     let d = put(&mut w, Kind::Vehicle, "BOOMER", ALPHA, 0, 0);
     attempt(&mut w, d, b);
     assert!(!drain::being_drained(&w, b));
@@ -1389,7 +1389,7 @@ fn claim_19_protection_starting_and_ending_changes_nothing() {
     use glasnost_sim::superweapons::ProtectKind;
     for kind in [ProtectKind::Curtain, ProtectKind::ForceShield] {
         for on_drainer in [false, true] {
-            let (mut w, d, b) = linked("REF");
+            let (mut w, d, b) = linked("REFINER");
             set_credits(&mut w, BETA, 1000);
             set_credits(&mut w, ALPHA, 0);
             protect_for(&mut w, if on_drainer { d } else { b }, kind, 3 * P);
@@ -1422,10 +1422,10 @@ fn claim_19_non_player_houses_and_parasite_drainers_are_refused() {
     r.sim.warheads.insert("SAP".into(), sap);
     let mut sucker = r.sim.weapons["SUCKER"].clone();
     sucker.warhead = Some("SAP".into());
-    r.sim.weapons.insert("SUCKPAR".into(), sucker);
-    vehicle(&mut r, "PDISC", |t| {
+    r.sim.weapons.insert("SUCKPARASITE".into(), sucker);
+    vehicle(&mut r, "PARASITEDISC", |t| {
         t.primary = Some("Gun".into());
-        t.secondary = Some("SUCKPAR".into());
+        t.secondary = Some("SUCKPARASITE".into());
     });
     let mut w = testkit::game_with_non_players(&r, SIZE, 7);
     while orders::blocked(&w) {
@@ -1435,7 +1435,7 @@ fn claim_19_non_player_houses_and_parasite_drainers_are_refused() {
     let mine = put(&mut w, Kind::Vehicle, "DISC", ALPHA, 0, 0);
     // House 2 is the neutral house (testkit::game_with_non_players).
     let neutral = put(&mut w, Kind::Vehicle, "DISC", 2, 0, 0);
-    let parasite = put(&mut w, Kind::Vehicle, "PDISC", ALPHA, 0, 0);
+    let parasite = put(&mut w, Kind::Vehicle, "PARASITEDISC", ALPHA, 0, 0);
     assert_ne!(
         check::check(&w, neutral, obj(b), 1, false),
         Answer::Illegal,
@@ -1482,7 +1482,7 @@ fn the_drain_animation_leaves_play_in_its_own_detonation() {
                 ..Default::default()
             },
         );
-        let (mut w, d, b) = linked_in(game_of(&r), "REF");
+        let (mut w, d, b) = linked_in(game_of(&r), "REFINER");
         let ids = glasnost_sim::anims::with_role(&w, glasnost_sim::anims::Role::Drain(d));
         assert_eq!(ids.len(), 1, "the drain animation");
         let id = ids[0];

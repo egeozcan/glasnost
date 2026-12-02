@@ -41,7 +41,7 @@ The switch was already on main (ad4ef5d). It is now consulted, and its doc comme
   76, AI game format 37.
 
 **Tests.** `crates/deterministic/sim/tests/claims_s0501_tracking.rs`, new, with synthetic types
-APAD (an aircraft factory and pad), SCOUT (landable), HOVER (not landable), FLAGOFF (the flag
+AIRSTRIP (an aircraft factory and pad), SCOUT (landable), HOVER (not landable), FLAGOFF (the flag
 set to no) and LOW (a cruise height below 208 leptons). In `claims_s0501.rs`,
 `claim_47_tracked_from_the_pad_to_the_pad` and
 `claim_47_a_launched_slot_aircraft_is_tracked_from_its_take_off` are new. In `claims_s0309_airborne.rs`,

@@ -42,7 +42,7 @@ fn claim_11_late_start_falls_back_to_rest() {
 #[test]
 fn claim_11_no_late_fall_back_for_a_vehicle() {
     let mut w = game(&ruleset());
-    let v = emptied(&mut w, Kind::Vehicle, "VICT");
+    let v = emptied(&mut w, Kind::Vehicle, "QUARRY");
     process::late_start(&mut w, v);
     let o = w.obj(v).unwrap();
     assert_eq!((o.beh.current, o.beh.queued), (None, None));

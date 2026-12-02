@@ -89,7 +89,7 @@ fn weapon(r: &mut Ruleset, name: &str, wh: &str, damage: i32) {
 ///   against every object), `H` (primary `Full`), `C` (`W` with explosive
 ///   charges), `Z` (primary `Blank`: a primary weapon but not armed) and
 ///   `S` (only a secondary `Full`: armed with no primary weapon);
-/// - buildings `B` (concrete, unarmed), `G` (a gate), `NOC` (`B` that does
+/// - buildings `B` (concrete, unarmed), `G` (a gate), `NOCHARGE` (`B` that does
 ///   not accept charges) and `GHOST` (`B` invisible in play); the vehicle
 ///   `BUGGY` of the testkit is unarmed.
 fn ruleset(quirk: bool) -> Ruleset {
@@ -131,7 +131,7 @@ fn ruleset(quirk: bool) -> Ruleset {
         concrete(b);
         b.gate = Some(true);
     });
-    building(&mut r, "NOC", |b| {
+    building(&mut r, "NOCHARGE", |b| {
         concrete(b);
         b.can_c4 = Some(false);
     });
@@ -710,7 +710,7 @@ fn claim_23_a_charges_walker_in_attack_on_a_building_queues_sabotage() {
 // spec: S-0215 claim 23 (the first infantry row needs explosive charges and a building that accepts charges and is not invisible; otherwise the general rules apply)
 #[test]
 fn claim_23_the_charges_row_needs_charges_and_a_building_that_accepts_them() {
-    for (walker, ty) in [("W", "B"), ("C", "NOC"), ("C", "GHOST")] {
+    for (walker, ty) in [("W", "B"), ("C", "NOCHARGE"), ("C", "GHOST")] {
         let mut w = game(true, &CLOSED);
         let id = put(&mut w, Kind::Infantry, walker, ALPHA, at(-4, 0));
         let b = put(&mut w, Kind::Building, ty, BETA, at(-4, 2));

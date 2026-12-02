@@ -85,8 +85,8 @@ pub fn wheel(cost: i32) -> UnitType {
 }
 
 /// The production ruleset: the testkit's, plus
-/// - factories BARRACKS (infantry), WARFACT (vehicles), NAVYARD (naval
-///   vehicles), AIRPAD (aircraft), CONYARD (buildings);
+/// - factories BARRACKS (infantry), WARWORKS (vehicles), NAVALDOCK (naval
+///   vehicles), AIRPAD (aircraft), CONSTRUCTIONYARD (buildings);
 /// - infantry GRUNT (cost 1000), MEDIC (cost 1000);
 /// - vehicles TANK (cost 1000), JEEP (cost 500), BOAT (naval, cost 1000);
 /// - aircraft PLANE (cost 1000);
@@ -96,14 +96,14 @@ pub fn ruleset() -> Ruleset {
     let mut r = testkit::ruleset();
     for (n, b) in [
         ("BARRACKS", factory("infantry")),
-        ("WARFACT", factory("vehicle")),
-        ("NAVYARD", {
+        ("WARWORKS", factory("vehicle")),
+        ("NAVALDOCK", {
             let mut b = factory("vehicle");
             b.naval = Some(true);
             b
         }),
         ("AIRPAD", factory("aircraft")),
-        ("CONYARD", factory("building")),
+        ("CONSTRUCTIONYARD", factory("building")),
         ("HUT", plain(1000)),
         ("TOWER", {
             let mut b = plain(1000);

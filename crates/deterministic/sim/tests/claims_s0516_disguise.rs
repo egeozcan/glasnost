@@ -121,11 +121,11 @@ fn claim_32_permanent_disguise() {
     let mut pv = r.sim.vehicles.get("PLAIN").unwrap().clone();
     pv.combat.can_disguise = Some(true);
     pv.perma_disguise = Some(true);
-    r.sim.vehicles.insert("PERMAV".into(), pv);
+    r.sim.vehicles.insert("PERMANENTVAN".into(), pv);
     r.registries
         .get_mut("vehicles")
         .unwrap()
-        .push("PERMAV".into());
+        .push("PERMANENTVAN".into());
     let mut w = game(&r);
     let a = spawn(&mut w, "SPY", ALPHA, 0, 0);
     let b = spawn(&mut w, "SPY", BETA, 4, 0);
@@ -152,7 +152,7 @@ fn claim_32_permanent_disguise() {
         (da.what, da.house),
         (Some(DisguiseAs::Infantry(walker)), Some(ALPHA))
     );
-    let v = spawn(&mut w, "PERMAV", ALPHA, -4, 0);
+    let v = spawn(&mut w, "PERMANENTVAN", ALPHA, -4, 0);
     assert!(disguise_of(&w, v).is_some());
     disguise::clear(&mut w, v);
     assert_eq!(disguise_of(&w, v), None);
@@ -272,11 +272,11 @@ fn claim_34_a_permanent_disguise_survives_a_hit() {
     let mut pv = r.sim.vehicles.get("PLAIN").unwrap().clone();
     pv.combat.can_disguise = Some(true);
     pv.perma_disguise = Some(true);
-    r.sim.vehicles.insert("PERMAV".into(), pv);
+    r.sim.vehicles.insert("PERMANENTVAN".into(), pv);
     r.registries
         .get_mut("vehicles")
         .unwrap()
-        .push("PERMAV".into());
+        .push("PERMANENTVAN".into());
     let mut w = game(&r);
     let walker = idx(&w, Kind::Infantry, "WALKER");
     let shade = idx(&w, Kind::Infantry, "SHADE");
@@ -286,7 +286,7 @@ fn claim_34_a_permanent_disguise_survives_a_hit() {
     // Permanent infantry holding its side default.
     let default = spawn(&mut w, "SPY", ALPHA, 4, 0);
     // A permanent vehicle holding its disguise.
-    let v = spawn(&mut w, "PERMAV", ALPHA, -4, 0);
+    let v = spawn(&mut w, "PERMANENTVAN", ALPHA, -4, 0);
     run(&mut w, 1);
     for id in [copied, default, v] {
         let before = disguise_of(&w, id);

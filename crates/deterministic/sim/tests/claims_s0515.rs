@@ -33,11 +33,11 @@ const TYPES: [(&str, i32, i32, i32, bool); 14] = [
     ("D1", 0, 7, 1, true),
     ("D0", 0, 7, 0, true),
     ("DM3", 0, 7, -3, true),
-    ("PLC", 0, 10, 51, false),
-    ("NEGB", -100, 100, 51, true),
-    ("NEGA", 0, -5, 51, true),
+    ("PLACER", 0, 10, 51, false),
+    ("NEGATIVEB", -100, 100, 51, true),
+    ("NEGATIVEA", 0, -5, 51, true),
     ("ZEROA", -100, 0, 51, true),
-    ("MINA", 0, i32::MIN, 51, true),
+    ("MINEA", 0, i32::MIN, 51, true),
     ("BIGA", 0, i32::MAX, 51, true),
     ("BIGB", i32::MAX, 0, 0, true),
 ];
@@ -75,15 +75,18 @@ fn rules_set() -> Ruleset {
             ..Default::default()
         };
         if n == "AIRP" {
-            x.econ.super_weapon = Some("CURT".into());
+            x.econ.super_weapon = Some("CURTAIN".into());
         }
         if n == "SLAB" {
             x.econ.secret_lab = Some(true);
         }
         r.sim.buildings.insert(n.into(), x);
     }
-    r.sim.general.economy.secret_infantry =
-        Some(vec!["WALKER".into(), "GARRI".into(), "ENGI".into()]);
+    r.sim.general.economy.secret_infantry = Some(vec![
+        "WALKER".into(),
+        "GARRISONER".into(),
+        "ENGINEER".into(),
+    ]);
     r
 }
 
@@ -228,7 +231,7 @@ fn claim_5_delay_boundaries() {
 fn claim_4_placement_restarts_the_countdown() {
     let mut w = world();
     let p = w.tick;
-    derrick(&mut w, "PLC", 0, 0);
+    derrick(&mut w, "PLACER", 0, 0);
     let v = payments(&mut w, A, 200);
     assert_eq!(ticks(&v), vec![p + 50, p + 100, p + 150]);
     assert!(v.iter().all(|x| x.1 == 10));
@@ -238,7 +241,7 @@ fn claim_4_placement_restarts_the_countdown() {
 #[test]
 fn claim_4_only_the_first_placement_restarts() {
     let mut w = world();
-    let b = derrick(&mut w, "PLC", 0, 0);
+    let b = derrick(&mut w, "PLACER", 0, 0);
     let first = w.obj(b).unwrap().econ.building.income_restart;
     assert_eq!(first, Some(w.tick));
     testkit::run(&mut w, 3);
@@ -254,7 +257,7 @@ fn claim_4_only_the_first_placement_restarts() {
 #[test]
 fn claim_5_missed_payments_are_not_made_up() {
     let mut w = world();
-    let b = derrick(&mut w, "PLC", 0, 0);
+    let b = derrick(&mut w, "PLACER", 0, 0);
     let p = w.tick;
     // Switched off from p + 60 to p + 110: the cycles at p + 100 is missed.
     testkit::run(&mut w, 60);
@@ -372,7 +375,7 @@ fn claim_3_when_the_bonus_is_paid() {
 fn claim_3_an_engineer_capture_pays_the_bonus() {
     let mut w = world();
     let b = derrick(&mut w, "D51", 2, 0);
-    let e = put(&mut w, Kind::Infantry, "ENGI", 0, 6, 6);
+    let e = put(&mut w, Kind::Infantry, "ENGINEER", 0, 6, 6);
     send(&mut w, e, b);
     let t = until(&mut w, 800, |w| w.obj(e).is_none()).expect("captured");
     assert!(t > 0);
@@ -417,7 +420,7 @@ fn claim_3_the_change_owner_action_pays_the_bonus() {
 fn f3_bonus_signs_and_wrapping() {
     let mut w = world();
     w.houses[0].credits = 50;
-    let b = derrick(&mut w, "NEGB", 2, 0);
+    let b = derrick(&mut w, "NEGATIVEB", 2, 0);
     change(&mut w, b, A);
     assert_eq!(credits(&w, A), -50, "no floor");
     let mut w = world();
@@ -433,14 +436,14 @@ fn f2_payment_forms() {
     // (a) -50 + 100.
     let mut w = world();
     w.houses[0].credits = 50;
-    let b = derrick(&mut w, "NEGB", 2, 0);
+    let b = derrick(&mut w, "NEGATIVEB", 2, 0);
     change(&mut w, b, A);
     let _ = payments(&mut w, A, 51);
     assert_eq!(credits(&w, A), 50, "-50 + 100 at the first cycle");
     // (b) a = -5 with a balance of 3.
     let mut w = world();
     w.houses[0].credits = 3;
-    let b = derrick(&mut w, "NEGA", 2, 0);
+    let b = derrick(&mut w, "NEGATIVEA", 2, 0);
     change(&mut w, b, A);
     let _ = payments(&mut w, A, 51);
     assert_eq!(credits(&w, A), 0);
@@ -461,7 +464,7 @@ fn f2_payment_forms() {
     assert_eq!(credits(&w, A), 10i32.wrapping_add(i32::MAX));
     // (e) the smallest integer: Y' = wrap(0 - wrap(-MIN)) = MIN.
     let mut w = world();
-    let b = derrick(&mut w, "MINA", 2, 0);
+    let b = derrick(&mut w, "MINEA", 2, 0);
     change(&mut w, b, A);
     let _ = payments(&mut w, A, 51);
     assert_eq!(credits(&w, A), i32::MIN);

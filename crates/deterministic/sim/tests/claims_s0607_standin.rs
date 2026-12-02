@@ -24,8 +24,8 @@ fn rules(
     stays: bool,
 ) -> impl FnOnce(&mut glasnost_rules::schema::Ruleset) {
     move |r| {
-        r.sim.warheads.get_mut("MAG").unwrap().locomotor = loco.map(str::to_owned);
-        r.sim.vehicles.get_mut("VICT").unwrap().primary = Some("Gun".into());
+        r.sim.warheads.get_mut("MAGNETISM").unwrap().locomotor = loco.map(str::to_owned);
+        r.sim.vehicles.get_mut("QUARRY").unwrap().primary = Some("Gun".into());
         vehicle(r, "CHRONO", |t| t.locomotor = Some(RawLocomotor::Teleport));
         r.globals.quirks.lift_standin_stays_seized = stays;
     }
@@ -99,7 +99,7 @@ fn claim_22_stand_in_seizes() {
         (Some("teleport"), StandIn::Teleport),
         (None, StandIn::Teleport),
     ] {
-        let (w, l, v) = scene(loco, true, "VICT");
+        let (w, l, v) = scene(loco, true, "QUARRY");
         assert!(lift::seized(&w, v), "{loco:?}: seized");
         assert_eq!(lift::stand_in(&w, v), Some(k), "{loco:?}");
         assert!(lift::grips(&w, l, v), "{loco:?}: gripped");
@@ -119,7 +119,7 @@ fn claim_22_stand_in_seizes() {
 // spec: S-0607 claim 22 (revision 4: mechanical walking cannot stand in temporarily): the target stops and is put in guard but is not seized
 #[test]
 fn claim_22_mechanical_walking_cannot_stand_in() {
-    let (w, l, v) = scene(Some("mech"), true, "VICT");
+    let (w, l, v) = scene(Some("mech"), true, "QUARRY");
     assert!(!lift::seized(&w, v));
     assert!(!lift::grips(&w, l, v));
     assert_eq!(w.obj(v).unwrap().dest, None, "it stops");
@@ -158,7 +158,7 @@ fn claim_23_drive_stand_in_drives_to_the_lifter() {
 // spec: S-0607 claim 23: with the teleporting stand-in the unit jumps (S-0207 claim 20) to a landing point found from the cell of the lifter's point, here a drive type, and is never lifted
 #[test]
 fn claim_23_teleport_stand_in_jumps_to_the_lifter() {
-    let (mut w, l, v) = scene(Some("teleport"), true, "VICT");
+    let (mut w, l, v) = scene(Some("teleport"), true, "QUARRY");
     assert_eq!(lift::current_locomotor(&w, v), Some(Locomotor::Teleport));
     assert!(
         run_until(&mut w, 10, |w| cells_apart(w, l, v) <= 1),
@@ -175,7 +175,7 @@ fn claim_23_teleport_stand_in_jumps_to_the_lifter() {
 // spec: S-0607 claim 23 (walking, design): our engine keeps the unit where it is; it neither moves nor turns while seized, and the grip lasts
 #[test]
 fn claim_23_walk_stand_in_stays() {
-    let (mut w, l, v) = scene(Some("walk"), true, "VICT");
+    let (mut w, l, v) = scene(Some("walk"), true, "QUARRY");
     let p = w.obj(v).unwrap().pos;
     let f = w.obj(v).unwrap().body.value(w.tick);
     run(&mut w, 60);
@@ -189,7 +189,7 @@ fn claim_23_walk_stand_in_stays() {
 fn claim_23_drop_pod_ends_at_once() {
     let mut w = world(rules(Some("drop_pod"), true));
     let l = spawn(&mut w, Kind::Vehicle, "LIFTER", 0, at(0, 0));
-    let v = spawn(&mut w, Kind::Vehicle, "VICT", 1, at(6, 0));
+    let v = spawn(&mut w, Kind::Vehicle, "QUARRY", 1, at(6, 0));
     let marks = vehicle_marks(&w);
     let p = w.obj(v).unwrap().pos;
     beam(&mut w, l, v);
@@ -210,7 +210,7 @@ fn claim_23_drop_pod_ends_at_once() {
 // spec: S-0607 claim 23 (claims 9 and 10 apply unchanged): a gripped stand-in unit ignores new destinations and cannot fire
 #[test]
 fn claim_23_claims_9_and_10_apply() {
-    let (mut w, l, v) = scene(Some("walk"), true, "VICT");
+    let (mut w, l, v) = scene(Some("walk"), true, "QUARRY");
     order_move(&mut w, v, at(6, 6));
     run(&mut w, 5);
     assert_eq!(w.obj(v).unwrap().dest, Some(Target::Object(l)));
@@ -223,7 +223,7 @@ fn claim_23_claims_9_and_10_apply() {
 // spec: S-0607 claims 12 and 23: a gripped stand-in unit given no destination by any rule: the grip ends at once, the unit is set down and the lifter's target is not cleared
 #[test]
 fn claim_23_no_destination_ends_the_grip() {
-    let (mut w, l, v) = scene(Some("walk"), true, "VICT");
+    let (mut w, l, v) = scene(Some("walk"), true, "QUARRY");
     glasnost_sim::econ::assign_destination(&mut w, v, None);
     assert!(!lift::grips(&w, l, v), "at once");
     assert!(lift::seized(&w, v));
@@ -233,7 +233,7 @@ fn claim_23_no_destination_ends_the_grip() {
 
 /// The seized scene with its grip ended by the lifter's order.
 fn let_go_scene(loco: &'static str, stays: bool) -> (World, ObjectId, ObjectId) {
-    let (mut w, l, v) = scene(Some(loco), stays, "VICT");
+    let (mut w, l, v) = scene(Some(loco), stays, "QUARRY");
     run(&mut w, 30);
     let_go(&mut w, l);
     assert!(!lift::grips(&w, l, v), "{loco}: the grip ends");
@@ -266,7 +266,7 @@ fn quirk_lift_standin_stays_seized_on() {
 // spec: S-0607 claim 24 and quirks.lift_standin_stays_seized (on): with the drop-pod stand-in the unit has its own locomotor back but stays seized: orders are ignored indefinitely
 #[test]
 fn quirk_lift_standin_stays_seized_on_drop_pod() {
-    let (mut w, _, v) = scene(Some("drop_pod"), true, "VICT");
+    let (mut w, _, v) = scene(Some("drop_pod"), true, "QUARRY");
     assert!(!ever_restored(&mut w, v, 200));
     assert_eq!(
         check::check(&w, v, Some(Target::Cell(at(3, 3))), 0, false),
@@ -300,7 +300,7 @@ fn quirk_lift_standin_stays_seized_off() {
             "{loco}: it moves again"
         );
     }
-    let (mut w, l, v) = scene(Some("drop_pod"), false, "VICT");
+    let (mut w, l, v) = scene(Some("drop_pod"), false, "QUARRY");
     glasnost_sim::objects::remove(&mut w, l);
     assert!(ever_restored(&mut w, v, 200), "drop_pod: restored");
 }
@@ -312,7 +312,7 @@ fn claim_23_stand_in_marks_are_released() {
         let mut w = world(rules(Some(loco), true));
         let l = spawn(&mut w, Kind::Vehicle, "LIFTER", 0, at(0, 0));
         let base = vehicle_marks(&w);
-        let v = spawn(&mut w, Kind::Vehicle, "VICT", 1, at(6, 0));
+        let v = spawn(&mut w, Kind::Vehicle, "QUARRY", 1, at(6, 0));
         assert_eq!(vehicle_marks(&w), base + 1);
         let c = w.obj(v).unwrap().pos.cell();
         beam(&mut w, l, v);
@@ -340,7 +340,7 @@ fn claim_23_stand_in_marks_are_released() {
 // spec: S-0607 claim 23 (revision 7, occupancy): a unit that never moves under its stand-in stands with no vehicle-present mark, but it stays listed in its cell and the listed occupants decide first: while it has the lifter as its destination an allied vehicle meets moving blocker (S-0209 claim 5 row VP22), so the missing mark does not let it in
 #[test]
 fn claim_23_unmoved_stand_in_holds_no_mark() {
-    let (mut w, l, v) = scene(Some("walk"), true, "VICT");
+    let (mut w, l, v) = scene(Some("walk"), true, "QUARRY");
     run(&mut w, 5);
     assert!(lift::grips(&w, l, v));
     let c = w.obj(v).unwrap().pos.cell();
@@ -349,7 +349,7 @@ fn claim_23_unmoved_stand_in_holds_no_mark() {
         0,
         "no vehicle-present mark"
     );
-    let other = spawn(&mut w, Kind::Vehicle, "VICT", 1, at(6, 2));
+    let other = spawn(&mut w, Kind::Vehicle, "QUARRY", 1, at(6, 2));
     let reference = glasnost_sim::occupancy::reference_level(&w, other);
     assert_eq!(
         glasnost_sim::occupancy::vehicle_outcome(&w, other, c, reference),
@@ -361,11 +361,11 @@ fn claim_23_unmoved_stand_in_holds_no_mark() {
 // spec: S-0215 claim 11 (revision 68): readiness asks the vehicle's current locomotor; while a temporary replacement is installed its report applies: the jumpjet while seized with it, the stand-in otherwise, the own locomotor once a drop-pod stand-in has ended
 #[test]
 fn s0215_claim_11_current_locomotor() {
-    let (w, _, v) = scene(Some("jumpjet"), true, "VICT");
+    let (w, _, v) = scene(Some("jumpjet"), true, "QUARRY");
     assert_eq!(lift::current_locomotor(&w, v), Some(Locomotor::Jump));
-    let (w, _, v) = scene(Some("ship"), true, "VICT");
+    let (w, _, v) = scene(Some("ship"), true, "QUARRY");
     assert_eq!(lift::current_locomotor(&w, v), Some(Locomotor::Ship));
-    let (w, _, v) = scene(Some("teleport"), true, "VICT");
+    let (w, _, v) = scene(Some("teleport"), true, "QUARRY");
     assert_eq!(lift::current_locomotor(&w, v), Some(Locomotor::Teleport));
     let (w, _, v) = scene(Some("drop_pod"), true, "CHRONO");
     assert_eq!(lift::current_locomotor(&w, v), Some(Locomotor::Teleport));

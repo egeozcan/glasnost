@@ -1,7 +1,7 @@
 //! Claim tests for S-0502 r24 (Q-3042, #189): the empty destination
 //! assignment at a jumpjet's crash start, F4's ground hold for a negative
 //! desired height, and the held-up crash with `quirks.jumpjet_crash_lookahead`
-//! (scenario J31). Synthetic rules (`jump_common` plus JJDEF, a crashable
+//! (scenario J31). Synthetic rules (`jump_common` plus ROCKETEERDEFAULT, a crashable
 //! jumpjet infantry type whose climb and crash rates are equal); every name
 //! and number is invented.
 
@@ -22,7 +22,7 @@ fn j(w: &World, id: ObjectId) -> &JumpState {
 /// Whether the unit has reached its crash end: no longer crashing, or
 /// crashed and left in play.
 fn crash_ended(w: &World, id: ObjectId) -> bool {
-    // spec: S-0312 claim 16 (r91, Q-3239: JJDEF's air-death-end entry has no image frames, so its forced request is turned down at the crash end and, with quirks.refused_air_death_end_keeps_unit on, the unit stays in play in crashed)
+    // spec: S-0312 claim 16 (r91, Q-3239: ROCKETEERDEFAULT's air-death-end entry has no image frames, so its forced request is turned down at the crash end and, with quirks.refused_air_death_end_keeps_unit on, the unit stays in play in crashed)
     !jump::crashing(w, id) || phase(w, id) == Phase::Crashed
 }
 
@@ -43,34 +43,34 @@ fn kill(w: &mut World, id: ObjectId) {
     );
 }
 
-/// The jumpjet fixture plus JJDEF: a crashable infantry jumpjet with equal
+/// The jumpjet fixture plus ROCKETEERDEFAULT: a crashable infantry jumpjet with equal
 /// climb and crash rates (c = k = 5) and target height `ht`; `lookahead`
 /// sets `quirks.jumpjet_crash_lookahead`.
 fn game_def(ht: i32, lookahead: bool) -> World {
     let mut r = ruleset();
-    let mut def = r.sim.infantry.get("JJCRASH").unwrap().clone();
+    let mut def = r.sim.infantry.get("ROCKETEERCRASH").unwrap().clone();
     def.jumpjet_climb = Some(d("5.0"));
     def.jumpjet_crash = Some(d("5.0"));
     def.jumpjet_height = Some(ht);
     def.jumpjet_no_wobbles = Some(true);
-    r.sim.infantry.insert("JJDEF".into(), def);
+    r.sim.infantry.insert("ROCKETEERDEFAULT".into(), def);
     r.registries
         .get_mut("infantry")
         .unwrap()
-        .push("JJDEF".into());
+        .push("ROCKETEERDEFAULT".into());
     r.globals.quirks.jumpjet_crash_lookahead = lookahead;
     let mut w = testkit::game_with(&r, SIZE, 7);
     testkit::run(&mut w, 4);
     w
 }
 
-/// A JJDEF at (0, 0), with (when `shared`) a second infantry unit with no
+/// A ROCKETEERDEFAULT at (0, 0), with (when `shared`) a second infantry unit with no
 /// order standing in the same cell, ordered to (10, 0) and run during its
 /// ascent until at height `kill_at` or more. Returns the unit and the other
 /// unit.
 fn shot_down(w: &mut World, shared: bool, kill_at: i32) -> (ObjectId, Option<ObjectId>) {
-    let u = put(w, "JJDEF", Kind::Infantry, 0, 0, 0);
-    let other = shared.then(|| put(w, "JJ", Kind::Infantry, 0, 0, 0));
+    let u = put(w, "ROCKETEERDEFAULT", Kind::Infantry, 0, 0, 0);
+    let other = shared.then(|| put(w, "ROCKETEER", Kind::Infantry, 0, 0, 0));
     go(w, u, at(10, 0));
     assert!(until(w, 60, |w| height(w, u) >= kill_at));
     assert_eq!(phase(w, u), Phase::Ascending);
@@ -147,8 +147,8 @@ fn j31_c_alone_in_its_cell_the_crash_ends() {
 #[test]
 fn j31_e_with_its_maximum_speed_set_the_neighbour_counts() {
     let mut w = game_def(160, true);
-    let u = put(&mut w, "JJDEF", Kind::Infantry, 0, 0, 0);
-    let _other = put(&mut w, "JJ", Kind::Infantry, 0, 0, 0);
+    let u = put(&mut w, "ROCKETEERDEFAULT", Kind::Infantry, 0, 0, 0);
+    let _other = put(&mut w, "ROCKETEER", Kind::Infantry, 0, 0, 0);
     go(&mut w, u, at(10, 0));
     assert!(until(&mut w, 60, |w| j(w, u).vm.gt(F64::ZERO)));
     let start = pos(&w, u).cell();

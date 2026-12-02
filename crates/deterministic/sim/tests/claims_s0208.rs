@@ -563,7 +563,7 @@ fn scatter_scene(player_scatter: bool) -> Scene {
             },
         );
     }
-    s.infantry("TESTDEP", dep);
+    s.infantry("TESTDEPLOYER", dep);
     let props = BehaviourProps {
         scatter: Some(true),
         ..Default::default()
@@ -689,7 +689,7 @@ fn scatter_first_case_sequence() {
 #[test]
 fn scatter_second_case_deploying() {
     let mut s = scatter_scene(true);
-    place(&mut s, "TESTDEP", cell(0, 0), 2);
+    place(&mut s, "TESTDEPLOYER", cell(0, 0), 2);
     // Deployed is interruptible, so only the second case can refuse.
     let (ok, _, _) = send(&s, FORCED, |w, id| set_seq(w, id, Seq::Deployed));
     assert!(!ok);
@@ -708,7 +708,7 @@ fn scatter_second_case_deploying() {
 #[test]
 fn scatter_undeploy_table() {
     let mut s = scatter_scene(true);
-    place(&mut s, "TESTDEP", cell(0, 0), 2);
+    place(&mut s, "TESTDEPLOYER", cell(0, 0), 2);
     // Deploy is not interruptible: the non-forced undeploy request is turned
     // down, the unit keeps playing deploy and the first case refuses.
     let mut w = s.build();
@@ -773,7 +773,7 @@ fn scatter_computer_controlled_owner() {
     // Second case: a deployed unit of a computer-controlled owner accepts a
     // forced request that is not move-anywhere.
     let mut s = scatter_scene(true);
-    place(&mut s, "TESTDEP", cell(0, 0), 2);
+    place(&mut s, "TESTDEPLOYER", cell(0, 0), 2);
     let (ok, draws, _) = send(&s, FORCED, |w, id| {
         computer(w, id);
         set_seq(w, id, Seq::Deployed);

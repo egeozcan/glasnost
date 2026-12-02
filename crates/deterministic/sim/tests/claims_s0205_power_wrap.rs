@@ -25,7 +25,7 @@ fn building(power: i32, cost: i32) -> BuildingType {
     b
 }
 
-/// GEN (output 2147483647) with its upgrade UPGEN (output 5); SINK
+/// GENERATOR (output 2147483647) with its upgrade UPGENERATOR (output 5); SINK
 /// (drain 2147483647) with its upgrade UPSINK (drain 5); FREE (cost
 /// −2000000000, free unit CART of cost 2000000000).
 fn rules(one_short: bool) -> Ruleset {
@@ -33,16 +33,17 @@ fn rules(one_short: bool) -> Ruleset {
     r.globals.quirks.blackout_one_short = one_short;
     r.registries.insert(
         "buildings".into(),
-        ["GEN", "UPGEN", "SINK", "UPSINK", "FREE"]
+        ["GENERATOR", "UPGENERATOR", "SINK", "UPSINK", "FREE"]
             .iter()
             .map(|s| s.to_string())
             .collect(),
     );
     let s = &mut r.sim;
-    s.buildings.insert("GEN".into(), building(i32::MAX, 100));
+    s.buildings
+        .insert("GENERATOR".into(), building(i32::MAX, 100));
     let mut up = building(5, 100);
-    up.econ.powers_up_building = Some("GEN".into());
-    s.buildings.insert("UPGEN".into(), up);
+    up.econ.powers_up_building = Some("GENERATOR".into());
+    s.buildings.insert("UPGENERATOR".into(), up);
     s.buildings.insert("SINK".into(), building(-i32::MAX, 100));
     let mut up = building(-5, 100);
     up.econ.powers_up_building = Some("SINK".into());
@@ -100,7 +101,7 @@ fn the_blackout_end_wraps_with_the_switch_off() {
 #[test]
 fn a_building_output_sum_wraps() {
     let mut w = world(true);
-    let id = upgraded(&mut w, "GEN", "UPGEN");
+    let id = upgraded(&mut w, "GENERATOR", "UPGENERATOR");
     assert_eq!(power::building_output(&w, id), i32::MAX.wrapping_add(5));
 }
 
@@ -119,7 +120,7 @@ fn the_house_output_sum_wraps() {
     let a = testkit::spawn(
         &mut w,
         Kind::Building,
-        "GEN",
+        "GENERATOR",
         0,
         testkit::mid(SIZE, 0, 0),
         0,
@@ -127,7 +128,7 @@ fn the_house_output_sum_wraps() {
     let b = testkit::spawn(
         &mut w,
         Kind::Building,
-        "GEN",
+        "GENERATOR",
         0,
         testkit::mid(SIZE, 3, 0),
         0,

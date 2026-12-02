@@ -23,7 +23,7 @@ fn rules_with(f: impl FnOnce(&mut Ruleset)) -> Ruleset {
         .get_mut("infantry")
         .unwrap()
         .push("BEAMER".into());
-    let mut beamer = r.sim.infantry.get("GARRI").unwrap().clone();
+    let mut beamer = r.sim.infantry.get("GARRISONER").unwrap().clone();
     beamer.occupy_weapon = Some("Beam".into());
     r.sim.infantry.insert("BEAMER".into(), beamer);
     r.sim.buildings.get_mut("HUT3").unwrap().garrison_muzzles =
@@ -88,7 +88,7 @@ fn weapon_named(w: &World, n: &str) -> glasnost_sim::combat::data::WeaponId {
 #[test]
 fn s0308_claim_13_the_weapon_of_the_current_occupant() {
     let r = rules_with(|_| {});
-    let (mut w, b, us, _) = fixture(&r, &["GARRI", "BARE", "ELITE"], 2);
+    let (mut w, b, us, _) = fixture(&r, &["GARRISONER", "BARE", "ELITE"], 2);
     let occ = weapon_named(&w, "OccGun");
     let elite = weapon_named(&w, "EliteOccGun");
     let rifle = weapon_named(&w, "Rifle");
@@ -131,7 +131,7 @@ fn s0308_claim_13_the_weapon_of_the_current_occupant() {
 #[test]
 fn s0309_claim_2_a_garrisoned_building_searches() {
     let r = rules_with(|_| {});
-    let (mut w, b, _, cart) = fixture(&r, &["GARRI"], 2);
+    let (mut w, b, _, cart) = fixture(&r, &["GARRISONER"], 2);
     assert!(glasnost_sim::combat::acquire::may_search_passively(&w, b));
     let full = w.obj(b).unwrap().health;
     let mut picked = None;
@@ -157,7 +157,7 @@ fn s0309_claim_2_a_garrisoned_building_searches() {
 #[test]
 fn s0308_table_p_row_2() {
     let r = rules_with(|_| {});
-    let (w, b, _, cart) = fixture(&r, &["GARRI"], 2);
+    let (w, b, _, cart) = fixture(&r, &["GARRISONER"], 2);
     assert_eq!(weapon::choose_slot(&w, b, Some(Target::Object(cart))), 0);
     assert!(
         weapon::armed(&w, b),
@@ -169,7 +169,7 @@ fn s0308_table_p_row_2() {
 #[test]
 fn s0313_claim_6_the_index_cycles_and_the_disc_laser_stays() {
     let r = rules_with(|_| {});
-    let (mut w, b, _us, cart) = fixture(&r, &["GARRI", "ELITE", "BEAMER"], 2);
+    let (mut w, b, _us, cart) = fixture(&r, &["GARRISONER", "ELITE", "BEAMER"], 2);
     let beam = weapon_named(&w, "Beam");
     let occ = weapon_named(&w, "OccGun");
     let mut seen = Vec::new();
@@ -196,7 +196,7 @@ fn s0313_claim_6_the_index_cycles_and_the_disc_laser_stays() {
 #[test]
 fn s0313_claim_6_the_muzzle_point_follows_the_index() {
     let r = rules_with(|_| {});
-    let (mut w, b, _, cart) = fixture(&r, &["GARRI", "GARRI", "GARRI"], 2);
+    let (mut w, b, _, cart) = fixture(&r, &["GARRISONER", "GARRISONER", "GARRISONER"], 2);
     let base = w.obj(b).unwrap().pos;
     let c = base.cell();
     let mut from = Vec::new();
@@ -228,7 +228,7 @@ fn s0301_claim_7_the_delay_quotient() {
         (3, "2", 1, 2),
     ] {
         let r = rules_with(|r| r.sim.general.occupy_rof_multiplier = Some(d(m)));
-        let names = vec!["GARRI"; n];
+        let names = vec!["GARRISONER"; n];
         let (mut w, b, _, cart) = fixture(&r, &names, 2);
         glasnost_sim::combat::fire::shot(&mut w, b, 0, Target::Object(cart));
         let delay = w.obj(b).unwrap().combat.rearm_delay;
@@ -236,7 +236,7 @@ fn s0301_claim_7_the_delay_quotient() {
     }
     // m = 0 does not divide.
     let r = rules_with(|r| r.sim.general.occupy_rof_multiplier = Some(d("0")));
-    let (mut w, b, _, cart) = fixture(&r, &["GARRI"], 2);
+    let (mut w, b, _, cart) = fixture(&r, &["GARRISONER"], 2);
     glasnost_sim::combat::fire::shot(&mut w, b, 0, Target::Object(cart));
     assert!((10..=12).contains(&w.obj(b).unwrap().combat.rearm_delay));
 }
@@ -245,7 +245,7 @@ fn s0301_claim_7_the_delay_quotient() {
 #[test]
 fn s0302_claim_2_the_garrison_damage_multiplier() {
     let r = rules_with(|r| r.sim.general.occupy_damage_multiplier = Some(d("1.5")));
-    let (mut w, b, _, _) = fixture(&r, &["GARRI"], 2);
+    let (mut w, b, _, _) = fixture(&r, &["GARRISONER"], 2);
     let occ = weapon_named(&w, "OccGun");
     assert_eq!(damage::shot_damage(&w, b, occ), 30);
     garrison::evict(&mut w, b, Evict::PLAIN);
@@ -260,7 +260,7 @@ fn s0302_claim_2_the_garrison_damage_multiplier() {
 #[test]
 fn s0307_claim_4_the_garrison_range() {
     let r = rules_with(|r| r.sim.general.occupy_weapon_range = Some(5));
-    let (mut w, b, _, _) = fixture(&r, &["GARRI"], 2);
+    let (mut w, b, _, _) = fixture(&r, &["GARRISONER"], 2);
     let occ = weapon_named(&w, "OccGun");
     // Range (1 + 5) cells from the measured point; the weapon's own is 3.
     let near = put(&mut w, Kind::Vehicle, "CART", 1, 5, 0);
@@ -290,7 +290,7 @@ fn s0307_claim_4_the_garrison_range() {
 #[test]
 fn s0311_claim_8_experience_goes_to_the_selected_occupant() {
     let r = rules_with(|_| {});
-    let (mut w, b, us, cart) = fixture(&r, &["GARRI", "GARRI", "GARRI"], 2);
+    let (mut w, b, us, cart) = fixture(&r, &["GARRISONER", "GARRISONER", "GARRISONER"], 2);
     w.obj_mut(b).unwrap().structure.index = 1;
     veterancy::destruction_credited(&mut w, cart, Some(b), Some(A));
     let gained = |w: &World, u: ObjectId| {
@@ -305,7 +305,7 @@ fn s0311_claim_8_experience_goes_to_the_selected_occupant() {
     assert!(gained(&w, us[1]), "the occupant whose turn it is");
     assert!(!gained(&w, us[2]));
     // The switch off: the shooter, the occupant before it.
-    let (mut w, b, us, cart) = fixture(&r, &["GARRI", "GARRI", "GARRI"], 2);
+    let (mut w, b, us, cart) = fixture(&r, &["GARRISONER", "GARRISONER", "GARRISONER"], 2);
     let mut rules = (*w.rules_arc()).clone();
     rules.quirks.occupant_experience_next_in_turn = false;
     w.rules = Some(std::sync::Arc::new(rules));
@@ -319,7 +319,7 @@ fn s0311_claim_8_experience_goes_to_the_selected_occupant() {
 #[test]
 fn s0215_claim_32_an_occupied_building_attacks() {
     let r = rules_with(|_| {});
-    let (mut w, b, _, cart) = fixture(&r, &["GARRI"], 2);
+    let (mut w, b, _, cart) = fixture(&r, &["GARRISONER"], 2);
     let t = w.tick;
     w.obj_mut(b).unwrap().target = Some(Target::Object(cart));
     testkit::run(&mut w, 3);
@@ -337,7 +337,7 @@ fn s0215_claim_32_an_occupied_building_attacks() {
 #[test]
 fn s0405_t1_occupants_make_the_building_fire() {
     let r = rules_with(|_| {});
-    let (mut w, b, _, cart) = fixture(&r, &["GARRI"], 2);
+    let (mut w, b, _, cart) = fixture(&r, &["GARRISONER"], 2);
     let ans = |w: &World| glasnost_sim::econ::power::firing_answer(w, b);
     assert_eq!(ans(&w), None);
     garrison::evict(&mut w, b, Evict::PLAIN);
@@ -372,16 +372,16 @@ fn claim_13_trigger_eviction_action() {
     let other = put(&mut w, Kind::Building, "HUT", 2, 8, 0);
     let us: Vec<ObjectId> = (0..2)
         .map(|_| {
-            let u = put(&mut w, Kind::Infantry, "GARRI", 0, -8, -8);
+            let u = put(&mut w, Kind::Infantry, "GARRISONER", 0, -8, -8);
             garrison::attempt(&mut w, u, b);
             u
         })
         .collect();
-    let o = put(&mut w, Kind::Infantry, "GARRI", 0, -8, -8);
+    let o = put(&mut w, Kind::Infantry, "GARRISONER", 0, -8, -8);
     garrison::attempt(&mut w, o, other);
     tag(&mut w, b, "EVICT");
     // An entry raises the tag.
-    let late = put(&mut w, Kind::Infantry, "GARRI", 0, -8, -9);
+    let late = put(&mut w, Kind::Infantry, "GARRISONER", 0, -8, -9);
     garrison::attempt(&mut w, late, b);
     assert!(us.iter().all(|&u| on_map(&w, u)), "evicted by the action");
     assert!(
@@ -423,13 +423,13 @@ fn claim_13_house_wide_hunt_action() {
     let b = put(&mut w, Kind::Building, "HUT", 0, 0, 0);
     let us: Vec<ObjectId> = (0..2)
         .map(|_| {
-            let u = put(&mut w, Kind::Infantry, "GARRI", 0, -8, -8);
+            let u = put(&mut w, Kind::Infantry, "GARRISONER", 0, -8, -8);
             garrison::attempt(&mut w, u, b);
             u
         })
         .collect();
     tag(&mut w, b, "HUNT");
-    let late = put(&mut w, Kind::Infantry, "GARRI", 0, -8, -9);
+    let late = put(&mut w, Kind::Infantry, "GARRISONER", 0, -8, -9);
     let before = w.obj(late).unwrap().beh.queued;
     garrison::attempt(&mut w, late, b);
     let _ = before;
@@ -460,7 +460,7 @@ fn kill_inside(w: &mut World, id: ObjectId) {
 #[test]
 fn claim_23_death_inside_the_firing_choices() {
     let r = rules_with(|_| {});
-    let (mut w, b, us, cart) = fixture(&r, &["GARRI", "BEAMER", "GARRI"], 2);
+    let (mut w, b, us, cart) = fixture(&r, &["GARRISONER", "BEAMER", "GARRISONER"], 2);
     w.obj_mut(b).unwrap().structure.index = 1;
     kill_inside(&mut w, us[1]);
     assert_eq!(garrison::occupants(&w, b), vec![us[0], us[2]]);
@@ -491,7 +491,7 @@ fn claim_23_death_inside_the_firing_choices() {
 #[test]
 fn claim_23_experience_follows_the_repaired_index() {
     let r = rules_with(|_| {});
-    let (mut w, b, us, cart) = fixture(&r, &["GARRI", "GARRI", "GARRI"], 2);
+    let (mut w, b, us, cart) = fixture(&r, &["GARRISONER", "GARRISONER", "GARRISONER"], 2);
     w.obj_mut(b).unwrap().structure.index = 1;
     kill_inside(&mut w, us[1]);
     let gained = |w: &World, u: ObjectId| {
@@ -517,7 +517,7 @@ fn claim_23_experience_follows_the_repaired_index() {
 fn claim_23_the_delay_uses_the_count_after_removal() {
     // Multiplier 1, rate 10: three occupants give 3 to 4, two give 5 to 6, one gives 10 to 12.
     let r = rules_with(|r| r.sim.general.occupy_rof_multiplier = Some(d("1")));
-    let (mut w, b, us, cart) = fixture(&r, &["GARRI", "GARRI", "GARRI"], 2);
+    let (mut w, b, us, cart) = fixture(&r, &["GARRISONER", "GARRISONER", "GARRISONER"], 2);
     kill_inside(&mut w, us[1]);
     glasnost_sim::combat::fire::shot(&mut w, b, 0, Target::Object(cart));
     let delay = w.obj(b).unwrap().combat.rearm_delay;

@@ -35,10 +35,10 @@ fn claim_1_six_lines() {
     let mut w = game(&ruleset());
     for (n, dx) in [
         ("BARRACKS", -9),
-        ("WARFACT", -6),
-        ("NAVYARD", -3),
+        ("WARWORKS", -6),
+        ("NAVALDOCK", -3),
         ("AIRPAD", 0),
-        ("CONYARD", 3),
+        ("CONSTRUCTIONYARD", 3),
     ] {
         building(&mut w, n, 0, dx, 0);
     }
@@ -83,7 +83,7 @@ fn claim_1_update_order() {
     for first_vehicle in [false, true] {
         let mut w = game(&ruleset());
         building(&mut w, "BARRACKS", 0, -4, 0);
-        building(&mut w, "WARFACT", 0, 2, 0);
+        building(&mut w, "WARWORKS", 0, 2, 0);
         ready(&mut w);
         let grunt = t(&w, Kind::Infantry, "GRUNT");
         let tank = t(&w, Kind::Vehicle, "TANK");
@@ -117,7 +117,7 @@ fn claim_1_update_order() {
 fn claim_1_recreated_line() {
     let mut w = game(&ruleset());
     building(&mut w, "BARRACKS", 0, -4, 0);
-    building(&mut w, "WARFACT", 0, 2, 0);
+    building(&mut w, "WARWORKS", 0, 2, 0);
     ready(&mut w);
     rich(&mut w);
     let grunt = t(&w, Kind::Infantry, "GRUNT");
@@ -138,10 +138,10 @@ fn claim_1_recreated_line() {
 #[test]
 fn claim_2_bonus_rounding() {
     let mut r = ruleset();
-    add_building(&mut r, "FPLANT", bonus_plant("0.8"));
+    add_building(&mut r, "FIRSTPLANT", bonus_plant("0.8"));
     let mut w = game(&r);
-    building(&mut w, "FPLANT", 0, 0, 0);
-    building(&mut w, "FPLANT", 0, 2, 0);
+    building(&mut w, "FIRSTPLANT", 0, 0, 0);
+    building(&mut w, "FIRSTPLANT", 0, 2, 0);
     let jeep = t(&w, Kind::Vehicle, "JEEP");
     assert_eq!(production::price(&w, HouseId(0), jeep), 319);
     // The other house owns no bonus building.
@@ -152,7 +152,7 @@ fn claim_2_bonus_rounding() {
 #[test]
 fn claim_2_factors() {
     let mut r = ruleset();
-    add_building(&mut r, "FPLANT", bonus_plant("0.9"));
+    add_building(&mut r, "FIRSTPLANT", bonus_plant("0.9"));
     r.sim.vehicles.get_mut("TANK").unwrap().cost = Some(1001);
     r.sim
         .countries
@@ -161,8 +161,8 @@ fn claim_2_factors() {
         .econ
         .cost_units_mult = dec("0.8");
     let mut w = game(&r);
-    building(&mut w, "FPLANT", 0, 0, 0);
-    building(&mut w, "FPLANT", 0, 2, 0);
+    building(&mut w, "FIRSTPLANT", 0, 0, 0);
+    building(&mut w, "FIRSTPLANT", 0, 2, 0);
     assert_eq!(
         production::price(&w, HouseId(0), t(&w, Kind::Vehicle, "TANK")),
         648
@@ -240,7 +240,7 @@ fn claim_2_free_unit() {
 #[test]
 fn claim_3_start_and_queue() {
     let mut w = game(&ruleset());
-    building(&mut w, "WARFACT", 0, 0, 0);
+    building(&mut w, "WARWORKS", 0, 0, 0);
     ready(&mut w);
     set_credits(&mut w, 0, 0);
     let tank = t(&w, Kind::Vehicle, "TANK");
@@ -266,7 +266,7 @@ fn claim_3_build_limit() {
     let mut r = ruleset();
     r.sim.vehicles.get_mut("TANK").unwrap().econ.build_limit = Some(1);
     let mut w = game(&r);
-    building(&mut w, "WARFACT", 0, 0, 0);
+    building(&mut w, "WARWORKS", 0, 0, 0);
     ready(&mut w);
     rich(&mut w);
     let tank = t(&w, Kind::Vehicle, "TANK");
@@ -283,7 +283,7 @@ fn claim_3_queue_limit_zero() {
     let mut r = ruleset();
     r.sim.general.economy.maximum_queued_objects = Some(0);
     let mut w = game(&r);
-    building(&mut w, "WARFACT", 0, 0, 0);
+    building(&mut w, "WARWORKS", 0, 0, 0);
     ready(&mut w);
     rich(&mut w);
     let tank = t(&w, Kind::Vehicle, "TANK");
@@ -315,7 +315,7 @@ fn claim_3_refusal_cue_at_application() {
             r.sim.general.economy.maximum_queued_objects = Some(0);
         }
         let mut w = game(&r);
-        building(&mut w, "WARFACT", 0, 0, 0);
+        building(&mut w, "WARWORKS", 0, 0, 0);
         ready(&mut w);
         rich(&mut w);
         let tank = t(&w, Kind::Vehicle, "TANK");
@@ -344,7 +344,7 @@ fn claim_3_factory_conditions() {
     let mut r = ruleset();
     let mut barr = factory("infantry");
     barr.owner = Some(vec!["Alphaland".into()]);
-    add_building(&mut r, "BARR_A", barr);
+    add_building(&mut r, "DRILLHALL_A", barr);
     let mut grunt_b = foot(100);
     grunt_b.owner = Some(vec!["Betaland".into()]);
     r.registries
@@ -354,9 +354,9 @@ fn claim_3_factory_conditions() {
     r.sim.infantry.insert("GRUNTB".into(), grunt_b);
     let mut w = game(&r);
     let b = building(&mut w, "BARRACKS", 0, -6, 0);
-    building(&mut w, "BARR_A", 1, -6, 6);
-    building(&mut w, "WARFACT", 0, 0, 0);
-    building(&mut w, "NAVYARD", 1, 6, 0);
+    building(&mut w, "DRILLHALL_A", 1, -6, 6);
+    building(&mut w, "WARWORKS", 0, 0, 0);
+    building(&mut w, "NAVALDOCK", 1, 6, 0);
     ready(&mut w);
     rich(&mut w);
     set_credits(&mut w, 1, 100_000);
@@ -381,7 +381,7 @@ fn claim_3_done_and_held() {
     let mut r = ruleset();
     r.sim.vehicles.get_mut("TANK").unwrap().cost = Some(50);
     let mut w = game(&r);
-    let f = building(&mut w, "WARFACT", 0, 0, 0);
+    let f = building(&mut w, "WARWORKS", 0, 0, 0);
     ready(&mut w);
     rich(&mut w);
     let tank = t(&w, Kind::Vehicle, "TANK");
@@ -432,7 +432,7 @@ fn claim_4_payments() {
 #[test]
 fn claim_4_waiting_for_money() {
     let mut w = game(&ruleset());
-    building(&mut w, "WARFACT", 0, 0, 0);
+    building(&mut w, "WARWORKS", 0, 0, 0);
     ready(&mut w);
     set_credits(&mut w, 0, 100);
     let tank = t(&w, Kind::Vehicle, "TANK");
@@ -466,7 +466,7 @@ fn claim_4_cheap_and_exact() {
     let mut r = ruleset();
     r.sim.vehicles.get_mut("JEEP").unwrap().cost = Some(10);
     let mut w = game(&r);
-    building(&mut w, "WARFACT", 0, 0, 0);
+    building(&mut w, "WARWORKS", 0, 0, 0);
     ready(&mut w);
     set_credits(&mut w, 0, 0);
     let jeep = t(&w, Kind::Vehicle, "JEEP");
@@ -478,7 +478,7 @@ fn claim_4_cheap_and_exact() {
     assert!(item(&w, 0, jeep).unwrap().waiting);
     // Exactly P.
     let mut w = game(&ruleset());
-    building(&mut w, "WARFACT", 0, 0, 0);
+    building(&mut w, "WARWORKS", 0, 0, 0);
     ready(&mut w);
     set_credits(&mut w, 0, 1000);
     let tank = t(&w, Kind::Vehicle, "TANK");
@@ -492,7 +492,7 @@ fn claim_4_cheap_and_exact() {
 #[test]
 fn claim_5_hold() {
     let mut w = game(&ruleset());
-    building(&mut w, "WARFACT", 0, 0, 0);
+    building(&mut w, "WARWORKS", 0, 0, 0);
     ready(&mut w);
     rich(&mut w);
     let tank = t(&w, Kind::Vehicle, "TANK");
@@ -516,7 +516,7 @@ fn claim_5_hold() {
 #[test]
 fn claim_5_hold_in_step_tick() {
     let mut w = game(&ruleset());
-    building(&mut w, "WARFACT", 0, 0, 0);
+    building(&mut w, "WARWORKS", 0, 0, 0);
     ready(&mut w);
     rich(&mut w);
     let tank = t(&w, Kind::Vehicle, "TANK");
@@ -534,7 +534,7 @@ fn claim_5_hold_in_step_tick() {
 
 fn started(r: &Ruleset) -> (glasnost_sim::world::World, TypeRef) {
     let mut w = game(r);
-    building(&mut w, "WARFACT", 0, 0, 0);
+    building(&mut w, "WARWORKS", 0, 0, 0);
     ready(&mut w);
     rich(&mut w);
     let tank = t(&w, Kind::Vehicle, "TANK");
@@ -599,10 +599,10 @@ fn claim_6_current_price() {
     for quirk in [true, false] {
         let mut r = ruleset();
         r.globals.quirks.refund_at_current_price = quirk;
-        add_building(&mut r, "FPLANT", bonus_plant("0.8"));
+        add_building(&mut r, "FIRSTPLANT", bonus_plant("0.8"));
         let mut w = game(&r);
-        building(&mut w, "WARFACT", 0, 0, 0);
-        let plant = building(&mut w, "FPLANT", 0, 5, 5);
+        building(&mut w, "WARWORKS", 0, 0, 0);
+        let plant = building(&mut w, "FIRSTPLANT", 0, 5, 5);
         ready(&mut w);
         rich(&mut w);
         let tank = t(&w, Kind::Vehicle, "TANK");
@@ -629,7 +629,7 @@ fn claim_6_current_price() {
 #[test]
 fn claim_6_negative_refund() {
     let mut r = ruleset();
-    add_building(&mut r, "FPLANT", bonus_plant("0.5"));
+    add_building(&mut r, "FIRSTPLANT", bonus_plant("0.5"));
     r.sim.infantry.get_mut("GRUNT").unwrap().cost = Some(10);
     // A slow item whose early steps pay 0 (T = 900, R = 16).
     r.sim
@@ -639,7 +639,7 @@ fn claim_6_negative_refund() {
         .econ
         .build_time_multiplier = dec("100");
     let mut w = game(&r);
-    building(&mut w, "WARFACT", 0, 0, 0);
+    building(&mut w, "WARWORKS", 0, 0, 0);
     building(&mut w, "BARRACKS", 0, -6, 0);
     ready(&mut w);
     set_credits(&mut w, 0, 473);
@@ -649,7 +649,7 @@ fn claim_6_negative_refund() {
     assert!(issue(&mut w, 0, Order::Build { what: grunt }));
     step(&mut w);
     run_progress(&mut w, tank, 20);
-    building(&mut w, "FPLANT", 0, 5, 5);
+    building(&mut w, "FIRSTPLANT", 0, 5, 5);
     let owed = item(&w, 0, tank).unwrap().owed;
     let c0 = credits(&w, 0);
     assert!(issue(&mut w, 0, Order::Cancel { what: tank }));
@@ -703,8 +703,8 @@ fn issue_311_step_payment_wraps_at_the_range_ends() {
 #[test]
 fn claim_7_releasing_building() {
     let mut w = game(&ruleset());
-    let a = building(&mut w, "WARFACT", 0, -6, 0);
-    let b = building(&mut w, "WARFACT", 0, 4, 0);
+    let a = building(&mut w, "WARWORKS", 0, -6, 0);
+    let b = building(&mut w, "WARWORKS", 0, 4, 0);
     let tank = t(&w, Kind::Vehicle, "TANK");
     assert_eq!(
         production::releasing_building(&w, HouseId(0), tank),
@@ -728,7 +728,7 @@ fn claim_7_release_and_next() {
     let mut r = ruleset();
     r.sim.vehicles.get_mut("JEEP").unwrap().cost = Some(50);
     let mut w = game(&r);
-    building(&mut w, "WARFACT", 0, 0, 0);
+    building(&mut w, "WARWORKS", 0, 0, 0);
     ready(&mut w);
     rich(&mut w);
     let jeep = t(&w, Kind::Vehicle, "JEEP");
@@ -753,7 +753,7 @@ fn claim_7_no_release() {
     let mut r = ruleset();
     r.sim.vehicles.get_mut("JEEP").unwrap().cost = Some(50);
     let mut w = game(&r);
-    let f = building(&mut w, "WARFACT", 0, 0, 0);
+    let f = building(&mut w, "WARWORKS", 0, 0, 0);
     ready(&mut w);
     rich(&mut w);
     let jeep = t(&w, Kind::Vehicle, "JEEP");
@@ -776,7 +776,7 @@ fn claim_7_building_waits() {
     let mut r = ruleset();
     r.sim.buildings.get_mut("HUT").unwrap().cost = Some(50);
     let mut w = game(&r);
-    building(&mut w, "CONYARD", 0, 0, 0);
+    building(&mut w, "CONSTRUCTIONYARD", 0, 0, 0);
     ready(&mut w);
     rich(&mut w);
     let hut = t(&w, Kind::Building, "HUT");
@@ -871,11 +871,11 @@ fn claim_8_queue_rule() {
     let mut r = ruleset();
     let mut ba = factory("infantry");
     ba.owner = Some(vec!["Alphaland".into()]);
-    add_building(&mut r, "BARR_A", ba);
+    add_building(&mut r, "DRILLHALL_A", ba);
     r.sim.infantry.get_mut("MEDIC").unwrap().owner = Some(vec!["Betaland".into()]);
     let mut w = game(&r);
     let b = building(&mut w, "BARRACKS", 0, 0, 0);
-    building(&mut w, "BARR_A", 0, 6, 6);
+    building(&mut w, "DRILLHALL_A", 0, 6, 6);
     ready(&mut w);
     rich(&mut w);
     let grunt = t(&w, Kind::Infantry, "GRUNT");
@@ -899,7 +899,7 @@ fn building_lines(
     TypeRef,
 ) {
     let mut w = game(r);
-    let c = building(&mut w, "CONYARD", 0, 0, 0);
+    let c = building(&mut w, "CONSTRUCTIONYARD", 0, 0, 0);
     ready(&mut w);
     rich(&mut w);
     let hut = t(&w, Kind::Building, "HUT");
@@ -969,11 +969,11 @@ fn claim_8_factory_being_sold() {
 #[test]
 fn claim_9_unbuildable() {
     let mut r = ruleset();
-    add_building(&mut r, "PREQ", plain(100));
-    r.sim.infantry.get_mut("GRUNT").unwrap().econ.prerequisite = Some(vec!["PREQ".into()]);
+    add_building(&mut r, "REQUIRED", plain(100));
+    r.sim.infantry.get_mut("GRUNT").unwrap().econ.prerequisite = Some(vec!["REQUIRED".into()]);
     let mut w = game(&r);
     building(&mut w, "BARRACKS", 0, 0, 0);
-    let p = building(&mut w, "PREQ", 0, 6, 6);
+    let p = building(&mut w, "REQUIRED", 0, 6, 6);
     ready(&mut w);
     rich(&mut w);
     let grunt = t(&w, Kind::Infantry, "GRUNT");
@@ -996,12 +996,12 @@ fn claim_9_switch_off_next_tick() {
     let mut r = ruleset();
     let mut up = plain(100);
     up.econ.powers_up_building = Some("HUT".into());
-    add_building(&mut r, "UPG", up);
-    r.sim.infantry.get_mut("GRUNT").unwrap().econ.prerequisite = Some(vec!["UPG".into()]);
+    add_building(&mut r, "UPGRADE", up);
+    r.sim.infantry.get_mut("GRUNT").unwrap().econ.prerequisite = Some(vec!["UPGRADE".into()]);
     let mut w = game(&r);
     building(&mut w, "BARRACKS", 0, 0, 0);
     let hut = building(&mut w, "HUT", 0, 6, 6);
-    let upg = t(&w, Kind::Building, "UPG").index;
+    let upg = t(&w, Kind::Building, "UPGRADE").index;
     w.obj_mut(hut).unwrap().econ.building.upgrades[0] = Some(upg);
     glasnost_sim::econ::tech::recheck_due(&mut w, HouseId(0));
     ready(&mut w);
@@ -1087,7 +1087,7 @@ fn claim_10_forced_start() {
         let mut r = ruleset();
         r.globals.quirks.forced_start_player_hold = quirk;
         let mut w = game(&r);
-        let f = building(&mut w, "WARFACT", 0, 0, 0);
+        let f = building(&mut w, "WARWORKS", 0, 0, 0);
         ready(&mut w);
         rich(&mut w);
         let tank = t(&w, Kind::Vehicle, "TANK");
@@ -1116,7 +1116,7 @@ fn claim_10_dropped_head() {
         r.registries.get_mut("vehicles").unwrap().push("VAN".into());
         r.sim.vehicles.insert("VAN".into(), wheel(300));
         let mut w = game(&r);
-        building(&mut w, "WARFACT", 0, 0, 0);
+        building(&mut w, "WARWORKS", 0, 0, 0);
         ready(&mut w);
         rich(&mut w);
         let tank = t(&w, Kind::Vehicle, "TANK");
@@ -1152,11 +1152,11 @@ fn claim_10_dropped_head() {
 #[test]
 fn claim_10_stale_prerequisite_starts() {
     let mut r = ruleset();
-    add_building(&mut r, "PREQ", plain(100));
-    r.sim.vehicles.get_mut("JEEP").unwrap().econ.prerequisite = Some(vec!["PREQ".into()]);
+    add_building(&mut r, "REQUIRED", plain(100));
+    r.sim.vehicles.get_mut("JEEP").unwrap().econ.prerequisite = Some(vec!["REQUIRED".into()]);
     let mut w = game(&r);
-    let f = building(&mut w, "WARFACT", 0, 0, 0);
-    let p = building(&mut w, "PREQ", 0, 6, 6);
+    let f = building(&mut w, "WARWORKS", 0, 0, 0);
+    let p = building(&mut w, "REQUIRED", 0, 6, 6);
     ready(&mut w);
     rich(&mut w);
     let tank = t(&w, Kind::Vehicle, "TANK");
@@ -1183,7 +1183,7 @@ fn claim_11_draws() {
     // A control game without orders, run in step: the draws of the lines are the difference.
     let mk = || {
         let mut w = game(&r);
-        building(&mut w, "WARFACT", 0, 0, 0);
+        building(&mut w, "WARWORKS", 0, 0, 0);
         ready(&mut w);
         set_credits(&mut w, 0, 1_000_000);
         w
@@ -1249,7 +1249,7 @@ fn s0213_claim_3_cross_house_start_draws() {
 fn claim_11_creation_draws_in_application_order() {
     for grunt_first in [true, false] {
         let mut w = game(&ruleset());
-        building(&mut w, "WARFACT", 0, 0, 0);
+        building(&mut w, "WARWORKS", 0, 0, 0);
         building(&mut w, "BARRACKS", 0, 0, 6);
         ready(&mut w);
         set_credits(&mut w, 0, 1_000_000);
@@ -1322,9 +1322,9 @@ fn facing_to(from: Pos, to: Pos) -> u16 {
 #[test]
 fn claim_13_ground_exit_point() {
     let mut r = ruleset();
-    r.sim.buildings.get_mut("WARFACT").unwrap().econ.exit_coord = Some([100, 60, 0]);
+    r.sim.buildings.get_mut("WARWORKS").unwrap().econ.exit_coord = Some([100, 60, 0]);
     let mut w = game(&r);
-    let k = building(&mut w, "WARFACT", 0, 0, 0);
+    let k = building(&mut w, "WARWORKS", 0, 0, 0);
     let tank = new_unit(&mut w, Kind::Vehicle, "TANK");
     assert_eq!(release::release(&mut w, k, tank), Outcome::Released);
     let tl = Pos::centre(top_left(&w, k), 0);
@@ -1337,7 +1337,7 @@ fn claim_13_ground_exit_point() {
     step(&mut w);
     assert_eq!(w.obj(k).unwrap().beh.current, Some(Behaviour::Unload));
     let mut w = game(&ruleset());
-    let k = building(&mut w, "WARFACT", 0, 0, 0);
+    let k = building(&mut w, "WARWORKS", 0, 0, 0);
     let tank = new_unit(&mut w, Kind::Vehicle, "TANK");
     assert_eq!(release::release(&mut w, k, tank), Outcome::Released);
     let c = w.reference_point(k);
@@ -1349,10 +1349,10 @@ fn claim_13_ground_exit_point() {
 #[test]
 fn claim_13_ground_busy_and_hand_off() {
     let mut r = ruleset();
-    add_building(&mut r, "WARFACT2", factory("vehicle"));
+    add_building(&mut r, "WARWORKS2", factory("vehicle"));
     let mut w = game(&r);
-    let k = building(&mut w, "WARFACT", 0, 0, 0);
-    let other = building(&mut w, "WARFACT2", 0, 6, 0);
+    let k = building(&mut w, "WARWORKS", 0, 0, 0);
+    let other = building(&mut w, "WARWORKS2", 0, 6, 0);
     let first = new_unit(&mut w, Kind::Vehicle, "TANK");
     assert_eq!(release::release(&mut w, k, first), Outcome::Released);
     unloading_now(&mut w, k);
@@ -1360,7 +1360,7 @@ fn claim_13_ground_busy_and_hand_off() {
     assert_eq!(release::release(&mut w, k, second), Outcome::Busy);
     assert!(!w.obj(second).unwrap().on_map);
     assert_eq!(w.obj(other).unwrap().beh.current, Some(Behaviour::Guard));
-    let twin = building(&mut w, "WARFACT", 0, -6, 0);
+    let twin = building(&mut w, "WARWORKS", 0, -6, 0);
     switch(&mut w, twin, false);
     assert_eq!(release::release(&mut w, k, second), Outcome::Released);
     assert_eq!(w.obj(second).unwrap().pos, w.reference_point(twin));
@@ -1382,7 +1382,7 @@ fn claim_7_busy_release_cancels() {
     let mut r = ruleset();
     r.sim.vehicles.get_mut("JEEP").unwrap().cost = Some(50);
     let mut w = game(&r);
-    let k = building(&mut w, "WARFACT", 0, 0, 0);
+    let k = building(&mut w, "WARWORKS", 0, 0, 0);
     ready(&mut w);
     rich(&mut w);
     let jeep = t(&w, Kind::Vehicle, "JEEP");
@@ -1413,7 +1413,7 @@ fn claim_7_busy_release_cancels() {
 fn claim_13_naval_exit() {
     let run = |block: bool| {
         let mut w = game(&ruleset());
-        let k = building(&mut w, "NAVYARD", 0, 0, 0);
+        let k = building(&mut w, "NAVALDOCK", 0, 0, 0);
         let tl = top_left(&w, k);
         let rally = Target::Cell(CellXY::new(tl.x + 10, tl.y + 1));
         w.obj_mut(k).unwrap().guard_spot = Some(rally);
@@ -1806,7 +1806,7 @@ fn claim_13_way_out() {
     assert_eq!(o.dest, Some(rally));
     // A ground factory's unloading ends once its vehicle is out.
     let mut w = game(&ruleset());
-    let k = building(&mut w, "WARFACT", 0, 0, 0);
+    let k = building(&mut w, "WARWORKS", 0, 0, 0);
     let tank = new_unit(&mut w, Kind::Vehicle, "TANK");
     assert_eq!(release::release(&mut w, k, tank), Outcome::Released);
     step(&mut w);
@@ -1846,7 +1846,7 @@ fn claim_6_cancelled_spawner_takes_its_slots() {
     tank.combat.spawns = Some("SLOT".into());
     tank.combat.spawns_number = Some(2);
     let mut w = game(&r);
-    building(&mut w, "WARFACT", 0, 0, 0);
+    building(&mut w, "WARWORKS", 0, 0, 0);
     ready(&mut w);
     rich(&mut w);
     let tank = t(&w, Kind::Vehicle, "TANK");
@@ -1874,8 +1874,8 @@ fn claim_7_acquisition_order_of_the_releasing_building() {
     };
     let rel = |w: &glasnost_sim::world::World| production::releasing_building(w, HouseId(0), tank);
     // A is created before B; B is acquired first (placed for house 0), A is captured later: A releases.
-    let a = building(&mut w, "WARFACT", 1, -6, 0);
-    let b = building(&mut w, "WARFACT", 0, 4, 0);
+    let a = building(&mut w, "WARWORKS", 1, -6, 0);
+    let b = building(&mut w, "WARWORKS", 0, 4, 0);
     assert_eq!(rel(&w), Some(b));
     cap(&mut w, a, 0);
     assert_eq!(rel(&w), Some(a), "the captured building ranks last");

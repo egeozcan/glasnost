@@ -407,11 +407,14 @@ mod tests {
     const SIZE: i32 = 20;
 
     /// The test ruleset: the synthetic one plus aircraft JET (flying
-    /// movement) and infantry JJ (jumpjet movement, cruise height 500).
+    /// movement) and infantry ROCKETEER (jumpjet movement, cruise height 500).
     fn world() -> World {
         let mut r = testkit::ruleset();
         r.registries.insert("aircraft".into(), vec!["JET".into()]);
-        r.registries.get_mut("infantry").unwrap().push("JJ".into());
+        r.registries
+            .get_mut("infantry")
+            .unwrap()
+            .push("ROCKETEER".into());
         r.sim.aircraft.insert(
             "JET".into(),
             UnitType {
@@ -423,7 +426,7 @@ mod tests {
             },
         );
         r.sim.infantry.insert(
-            "JJ".into(),
+            "ROCKETEER".into(),
             UnitType {
                 strength: Some(100),
                 speed: Some(4),
@@ -486,7 +489,7 @@ mod tests {
     #[test]
     fn claim3_jumpjet_two_heights() {
         let mut w = world();
-        let jj = spawn(&mut w, Kind::Infantry, "JJ", 0);
+        let jj = spawn(&mut w, Kind::Infantry, "ROCKETEER", 0);
         for (z, want) in [
             (0, Layer::Ground),
             (100, Layer::Ground),
@@ -507,7 +510,7 @@ mod tests {
     #[test]
     fn claim3_jumpjet_bridge_rule() {
         let mut w = world();
-        let jj = spawn(&mut w, Kind::Infantry, "JJ", 0);
+        let jj = spawn(&mut w, Kind::Infantry, "ROCKETEER", 0);
         let cell = w.obj(jj).unwrap().pos.cell();
         let i = w.cells.idx(cell).unwrap();
         w.cells.deck[i] = true;
@@ -621,8 +624,8 @@ mod tests {
     #[test]
     fn claim4_jumpjet_check_compares_before_and_after() {
         let mut w = world();
-        let jj = spawn(&mut w, Kind::Infantry, "JJ", 0);
-        let other = spawn(&mut w, Kind::Infantry, "JJ", 2);
+        let jj = spawn(&mut w, Kind::Infantry, "ROCKETEER", 0);
+        let other = spawn(&mut w, Kind::Infantry, "ROCKETEER", 2);
         let mut l = Layers::default();
         l.evaluate_mobiles(&w, false, true, &[]);
         assert_eq!(l.of(jj), Some(Layer::Ground));
@@ -662,7 +665,7 @@ mod tests {
     #[test]
     fn claim4_fall_check() {
         let mut w = world();
-        let jj = spawn(&mut w, Kind::Infantry, "JJ", 0);
+        let jj = spawn(&mut w, Kind::Infantry, "ROCKETEER", 0);
         lift(&mut w, jj, 600);
         let mut l = Layers::default();
         l.evaluate_mobiles(&w, false, true, &[]);
@@ -683,7 +686,7 @@ mod tests {
     #[test]
     fn claim4_switch_off_sweeps_every_tick() {
         let mut w = world();
-        let jj = spawn(&mut w, Kind::Infantry, "JJ", 0);
+        let jj = spawn(&mut w, Kind::Infantry, "ROCKETEER", 0);
         let jet = spawn(&mut w, Kind::Aircraft, "JET", 2);
         let mut l = Layers::default();
         l.evaluate_mobiles(&w, false, false, &[]);
@@ -758,7 +761,7 @@ mod tests {
     fn claim3_a_warp_member_is_in_the_ground_layer_whatever_its_height() {
         use glasnost_sim::superweapons::warp::Stage;
         let mut w = world();
-        let jj = spawn(&mut w, Kind::Infantry, "JJ", 0);
+        let jj = spawn(&mut w, Kind::Infantry, "ROCKETEER", 0);
         let jet = spawn(&mut w, Kind::Aircraft, "JET", 2);
         let cart = spawn(&mut w, Kind::Vehicle, "CART", 4);
         lift(&mut w, jj, 600);
@@ -804,7 +807,7 @@ mod tests {
         use glasnost_sim::superweapons::warp::Stage;
         for events_only in [true, false] {
             let mut w = world();
-            let jj = spawn(&mut w, Kind::Infantry, "JJ", 0);
+            let jj = spawn(&mut w, Kind::Infantry, "ROCKETEER", 0);
             let mut l = Layers::default();
             l.evaluate_mobiles(&w, false, events_only, &[]);
             assert_eq!(l.of(jj), Some(Layer::Ground));
@@ -912,7 +915,7 @@ mod tests {
         use glasnost_sim::superweapons::warp::Stage;
         for events_only in [true, false] {
             let mut w = world();
-            let jj = spawn(&mut w, Kind::Infantry, "JJ", 0);
+            let jj = spawn(&mut w, Kind::Infantry, "ROCKETEER", 0);
             lift(&mut w, jj, 600);
             let mut l = Layers::default();
             l.evaluate_mobiles(&w, false, events_only, &[]);

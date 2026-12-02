@@ -48,7 +48,7 @@ fn launcher(weapon: &str) -> UnitType {
         can_approach_target: Some(true),
         ..Default::default()
     };
-    t.combat.spawns = Some("RKA".into());
+    t.combat.spawns = Some("ROCKETA".into());
     t.combat.spawns_number = Some(1);
     t.combat.spawn_regen_rate = Some(50);
     t.combat.spawn_reload_rate = Some(0);
@@ -57,31 +57,39 @@ fn launcher(weapon: &str) -> UnitType {
 }
 
 /// The combat ruleset with R23's test values:
-/// - RKA, the set-A rocket type (missile-spawn flag);
-/// - LNM: a driving launcher of one RKA slot whose spawner weapon LaunchM
+/// - ROCKETA, the set-A rocket type (missile-spawn flag);
+/// - LAUNCHERM: a driving launcher of one ROCKETA slot whose spawner weapon LaunchM
 ///   has range 12 cells and minimum range 4 cells, with the can-approach
-///   property and no deploy-to-fire setting; LNMC: LNM made crushable;
-///   LNN: a crushable launcher whose spawner weapon LaunchN has no minimum
+///   property and no deploy-to-fire setting; LAUNCHERMC: LAUNCHERM made crushable;
+///   LAUNCHERN: a crushable launcher whose spawner weapon LaunchN has no minimum
 ///   range;
-/// - GUNM: LNM's twin with an ordinary weapon GunM of the same range and
+/// - GUNMOUNT: LAUNCHERM's twin with an ordinary weapon GunM of the same range and
 ///   minimum range (no spawned type);
 /// - VICTIM (strength 5000), RUNNER (fast, strength 5000), MASH (an unarmed
 ///   crusher) and the crushable infantry GRUNT;
-/// - STRUCT, a high-health 1 × 1 building;
-/// - the rocket warhead RKW, whose reach (12 cells) covers the spawner and
+/// - STRUCTURE, a high-health 1 × 1 building;
+/// - the rocket warhead ROCKETHEAD, whose reach (12 cells) covers the spawner and
 ///   its neighbours from every detonation point in range, with full damage
 ///   at every distance; `allies` sets its affects-allies field.
 fn rules_with(allies: Option<bool>) -> Ruleset {
     let mut r = testkit::combat_ruleset();
-    register(&mut r, "aircraft", "RKA");
-    for n in ["LNM", "LNMC", "LNN", "GUNM", "VICTIM", "RUNNER", "MASH"] {
+    register(&mut r, "aircraft", "ROCKETA");
+    for n in [
+        "LAUNCHERM",
+        "LAUNCHERMC",
+        "LAUNCHERN",
+        "GUNMOUNT",
+        "VICTIM",
+        "RUNNER",
+        "MASH",
+    ] {
         register(&mut r, "vehicles", n);
     }
     register(&mut r, "infantry", "GRUNT");
-    register(&mut r, "buildings", "STRUCT");
+    register(&mut r, "buildings", "STRUCTURE");
     let s = &mut r.sim;
     s.aircraft.insert(
-        "RKA".into(),
+        "ROCKETA".into(),
         UnitType {
             strength: Some(40),
             speed: Some(50),
@@ -92,18 +100,18 @@ fn rules_with(allies: Option<bool>) -> Ruleset {
             ..Default::default()
         },
     );
-    s.vehicles.insert("LNM".into(), launcher("LaunchM"));
+    s.vehicles.insert("LAUNCHERM".into(), launcher("LaunchM"));
     let mut lnmc = launcher("LaunchM");
     lnmc.crushable = Some(true);
-    s.vehicles.insert("LNMC".into(), lnmc);
+    s.vehicles.insert("LAUNCHERMC".into(), lnmc);
     let mut lnn = launcher("LaunchN");
     lnn.crushable = Some(true);
-    s.vehicles.insert("LNN".into(), lnn);
+    s.vehicles.insert("LAUNCHERN".into(), lnn);
     let mut gunm = launcher("GunM");
     gunm.missile_spawn = None;
     gunm.combat.spawns = None;
     gunm.combat.spawns_number = None;
-    s.vehicles.insert("GUNM".into(), gunm);
+    s.vehicles.insert("GUNMOUNT".into(), gunm);
     let plain = |speed: i32| UnitType {
         strength: Some(5000),
         speed: Some(speed),
@@ -124,7 +132,7 @@ fn rules_with(allies: Option<bool>) -> Ruleset {
     grunt.primary = None;
     s.infantry.insert("GRUNT".into(), grunt);
     s.buildings.insert(
-        "STRUCT".into(),
+        "STRUCTURE".into(),
         BuildingType {
             strength: Some(100_000),
             foundation: Some([1, 1]),
@@ -157,7 +165,7 @@ fn rules_with(allies: Option<bool>) -> Ruleset {
         },
     );
     s.warheads.insert(
-        "RKW".into(),
+        "ROCKETHEAD".into(),
         WarheadType {
             cell_spread: dec("12"),
             percent_at_max: dec("1"),
@@ -167,7 +175,7 @@ fn rules_with(allies: Option<bool>) -> Ruleset {
         },
     );
     let g = &mut s.general;
-    g.v3_rocket_type = Some("RKA".into());
+    g.v3_rocket_type = Some("ROCKETA".into());
     g.v3_rocket_pause_frames = Some(4);
     g.v3_rocket_tilt_frames = Some(10);
     g.v3_rocket_altitude = Some(600);
@@ -175,8 +183,8 @@ fn rules_with(allies: Option<bool>) -> Ruleset {
     g.v3_rocket_acceleration = dec("3");
     g.v3_rocket_damage = Some(100);
     g.v3_rocket_elite_damage = Some(100);
-    g.v3_warhead = Some("RKW".into());
-    g.v3_elite_warhead = Some("RKW".into());
+    g.v3_warhead = Some("ROCKETHEAD".into());
+    g.v3_elite_warhead = Some("ROCKETHEAD".into());
     r
 }
 
@@ -280,7 +288,7 @@ fn part_a(ty: &str, berserk: bool) -> (World, ObjectId, ObjectId) {
     let r = rules();
     let mut w = game(&r);
     let a = put(&mut w, Kind::Vehicle, ty, 0, 0, 0);
-    let s = put(&mut w, Kind::Building, "STRUCT", 0, 2, 0);
+    let s = put(&mut w, Kind::Building, "STRUCTURE", 0, 2, 0);
     assert!(!in_range(&w, a, s), "inside the minimum range");
     if berserk {
         // spec: S-0610 claim 4 (the berserk state: hunt queued)
@@ -298,7 +306,7 @@ fn part_a(ty: &str, berserk: bool) -> (World, ObjectId, ObjectId) {
 // spec: S-0506 claim 27 (no shot inside the minimum range: the firing check's range test includes the spawner weapon's minimum range, S-0307 claim 9) and scenario R23 part a
 #[test]
 fn claim_27_the_firing_check_refuses_inside_the_minimum_range() {
-    let (mut w, a, s) = part_a("LNM", false);
+    let (mut w, a, s) = part_a("LAUNCHERM", false);
     w.obj_mut(a).unwrap().target = Some(Target::Object(s));
     // spec: S-0307 claim 9 (minimum range: out of range)
     assert_eq!(
@@ -309,8 +317,8 @@ fn claim_27_the_firing_check_refuses_inside_the_minimum_range() {
     let mut r = rules();
     r.sim.weapons.get_mut("LaunchM").unwrap().range = dec("-2");
     let mut w = game(&r);
-    let a = put(&mut w, Kind::Vehicle, "LNM", 0, 0, 0);
-    let s = put(&mut w, Kind::Building, "STRUCT", 0, 2, 0);
+    let a = put(&mut w, Kind::Vehicle, "LAUNCHERM", 0, 0, 0);
+    let s = put(&mut w, Kind::Building, "STRUCTURE", 0, 2, 0);
     assert!(in_range(&w, a, s), "unlimited range: in range");
 }
 
@@ -319,8 +327,8 @@ fn claim_27_the_firing_check_refuses_inside_the_minimum_range() {
 /// with an ordinary weapon of the same ranges does; every shot comes in
 /// range.
 fn close_target_run(berserk: bool) {
-    let (mut w, a, s) = part_a("LNM", berserk);
-    let (mut tw, ta, ts) = part_a("GUNM", berserk);
+    let (mut w, a, s) = part_a("LAUNCHERM", berserk);
+    let (mut tw, ta, ts) = part_a("GUNMOUNT", berserk);
     let rec = record(&mut w, a, s, 400);
     let twin = record(&mut tw, ta, ts, 400);
     // spec: S-0506 claim 27 (no fire event and no launch while the distance is below the minimum range)
@@ -369,7 +377,7 @@ fn r23_b_reset_at_adoption_inside_the_minimum_range() {
     for (dx, inside) in [(2, true), (6, false)] {
         let r = rules();
         let mut w = game(&r);
-        let a = put(&mut w, Kind::Vehicle, "LNM", 0, 0, 0);
+        let a = put(&mut w, Kind::Vehicle, "LAUNCHERM", 0, 0, 0);
         let v = put(&mut w, Kind::Vehicle, "VICTIM", 0, dx, 0);
         assert_eq!(in_range(&w, a, v), !inside);
         let missile = missile_of(&w, a);
@@ -402,7 +410,7 @@ fn r23_d_a_target_that_comes_close_after_adoption_is_launched_at() {
     for lead in 0..6 {
         let r = rules();
         let mut w = game(&r);
-        let a = put(&mut w, Kind::Vehicle, "LNM", 0, 0, 0);
+        let a = put(&mut w, Kind::Vehicle, "LAUNCHERM", 0, 0, 0);
         // Just outside the minimum range (4 cells between the centres).
         let v = put(&mut w, Kind::Vehicle, "RUNNER", 0, 4, 0);
         assert!(in_range(&w, a, v));
@@ -474,9 +482,9 @@ fn r23_d_a_target_that_comes_close_after_adoption_is_launched_at() {
 fn own_blast(allies: bool) -> (i32, i32, i32, Vec<Option<ObjectId>>, ObjectId) {
     let r = rules_with(Some(allies));
     let mut w = game(&r);
-    let a = put(&mut w, Kind::Vehicle, "LNM", 0, 0, 0);
+    let a = put(&mut w, Kind::Vehicle, "LAUNCHERM", 0, 0, 0);
     let mate = put(&mut w, Kind::Vehicle, "VICTIM", 0, 0, 1);
-    let t = put(&mut w, Kind::Building, "STRUCT", 1, 6, 0);
+    let t = put(&mut w, Kind::Building, "STRUCTURE", 1, 6, 0);
     assert!(in_range(&w, a, t));
     let missile = missile_of(&w, a);
     let hp = |w: &World, id: ObjectId| w.obj(id).map_or(0, |o| o.health);
@@ -533,7 +541,7 @@ fn r23_e_the_launchers_own_blast_with_both_allies_settings() {
 // spec: S-0210 claims 2 and 3 (crushable, not allied; every crushable object of the cell layer less than 128 leptons from the crusher)
 #[test]
 fn r23_f_g_a_berserk_object_is_crushed_as_its_twin() {
-    for (kind, ty) in [(Kind::Infantry, "GRUNT"), (Kind::Vehicle, "LNMC")] {
+    for (kind, ty) in [(Kind::Infantry, "GRUNT"), (Kind::Vehicle, "LAUNCHERMC")] {
         for berserk in [false, true] {
             let r = rules();
             let mut w = game(&r);
@@ -561,7 +569,7 @@ fn r23_g_the_crushing_approach_names_the_berserk_spawner_not_its_cell() {
         // A test-only computer-controlled player house keeps the original's attack-target variant (S-0210 claim 11).
         w.houses[0].human = false;
         let m = put(&mut w, Kind::Vehicle, "MASH", 0, 0, 0);
-        let x = put(&mut w, Kind::Vehicle, "LNMC", 1, 1, 0);
+        let x = put(&mut w, Kind::Vehicle, "LAUNCHERMC", 1, 1, 0);
         if berserk {
             assert!(psychic::enter(&mut w, x, 10_000));
         }
@@ -583,7 +591,7 @@ fn r23_g_the_crushing_approach_names_the_berserk_spawner_not_its_cell() {
 fn r23_h_the_crush_response_never_names_the_spawner() {
     let r = rules_with(Some(false));
     let mut w = game(&r);
-    let a = put(&mut w, Kind::Vehicle, "LNN", 0, 0, 0);
+    let a = put(&mut w, Kind::Vehicle, "LAUNCHERN", 0, 0, 0);
     // The crusher's house is computer-controlled (a test-only player house), which S-0210 claim 11's table allows the response.
     w.houses[1].human = false;
     w.houses[1].skill = i32::MAX;

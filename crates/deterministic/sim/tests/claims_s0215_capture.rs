@@ -30,16 +30,16 @@ fn infantry(r: &mut Ruleset, name: &str, f: impl FnOnce(&mut UnitType)) {
     r.sim.infantry.insert(name.into(), t);
 }
 
-/// The combat ruleset with ENG (engineer), BOOM (explosive charges), OCC
-/// (occupier), ASL (assaulter), SPYI (infiltrator), the plain building HUT,
+/// The combat ruleset with ENGINEER (engineer), BOOM (explosive charges), OCCUPANT
+/// (occupier), STORMER (assaulter), SPYI (infiltrator), the plain building HUT,
 /// the unarmed landable flyer FLYER, and invented rates for *capture*
 /// (0.05 game minutes) and *sabotage* (0.1), so that their D_r differ.
 fn rules() -> Ruleset {
     let mut r = testkit::combat_ruleset();
-    infantry(&mut r, "ENG", |t| t.engineer = Some(true));
+    infantry(&mut r, "ENGINEER", |t| t.engineer = Some(true));
     infantry(&mut r, "BOOM", |t| t.c4 = Some(true));
-    infantry(&mut r, "OCC", |t| t.occupier = Some(true));
-    infantry(&mut r, "ASL", |t| t.assaulter = Some(true));
+    infantry(&mut r, "OCCUPANT", |t| t.occupier = Some(true));
+    infantry(&mut r, "STORMER", |t| t.assaulter = Some(true));
     infantry(&mut r, "SPYI", |t| t.infiltrate = Some(true));
     register(&mut r, "buildings", "HUT");
     r.sim.buildings.insert(
@@ -122,7 +122,7 @@ fn d_r(w: &World, b: Behaviour) -> i32 {
 // spec: S-0215 claim 28 row 1 (no destination; the target a building and the actor a building taker: the target becomes its destination) and the building-taker list (charges, engineer, occupier, assaulter, infiltrator)
 #[test]
 fn claim_28_row_1_a_building_taker_takes_its_target_building_as_destination() {
-    for name in ["ENG", "BOOM", "OCC", "ASL", "SPYI"] {
+    for name in ["ENGINEER", "BOOM", "OCCUPANT", "STORMER", "SPYI"] {
         let mut w = game();
         let hut = put(&mut w, Kind::Building, "HUT", 1, 6, 0);
         let u = put(&mut w, Kind::Infantry, name, 0, -4, 0);
@@ -289,8 +289,8 @@ fn claim_28_scatter_off_a_building_vehicle_takes_no_draw() {
 fn claim_28_rows_3_and_4_a_destination_changes_nothing_for_a_player_house() {
     let mut w = game();
     let hut = put(&mut w, Kind::Building, "HUT", 1, 6, 0);
-    let row3 = put(&mut w, Kind::Infantry, "ENG", 0, -4, -2);
-    let row4 = put(&mut w, Kind::Infantry, "ENG", 0, -4, 2);
+    let row3 = put(&mut w, Kind::Infantry, "ENGINEER", 0, -4, -2);
+    let row4 = put(&mut w, Kind::Infantry, "ENGINEER", 0, -4, 2);
     let tv = put(&mut w, Kind::Vehicle, "BUGGY", 0, -4, 5);
     let h = Some(Target::Object(hut));
     set(&mut w, row3, Behaviour::Capture, h, h);
@@ -313,10 +313,10 @@ fn claim_28_rows_3_and_4_a_destination_changes_nothing_for_a_player_house() {
 fn claim_28_row_4_the_hunt_rule_for_the_neutral_house() {
     let mut w = game();
     let hut = put(&mut w, Kind::Building, "HUT", 1, 6, 0);
-    let row3 = put(&mut w, Kind::Infantry, "ENG", 2, -4, -2);
-    let row4 = put(&mut w, Kind::Infantry, "ENG", 2, -4, 2);
+    let row3 = put(&mut w, Kind::Infantry, "ENGINEER", 2, -4, -2);
+    let row4 = put(&mut w, Kind::Infantry, "ENGINEER", 2, -4, 2);
     let tv = put(&mut w, Kind::Vehicle, "BUGGY", 2, -4, 5);
-    let occ = put(&mut w, Kind::Infantry, "OCC", 2, -4, 8);
+    let occ = put(&mut w, Kind::Infantry, "OCCUPANT", 2, -4, 8);
     let h = Some(Target::Object(hut));
     set(&mut w, row3, Behaviour::Capture, h, h);
     set(&mut w, row4, Behaviour::Capture, None, h);
@@ -346,7 +346,7 @@ fn claim_28_row_4_the_hunt_rule_for_the_neutral_house() {
 #[test]
 fn claim_28_a_computer_engineer_without_a_target_hunts() {
     let mut w = game();
-    let u = put(&mut w, Kind::Infantry, "ENG", 2, 0, 0);
+    let u = put(&mut w, Kind::Infantry, "ENGINEER", 2, 0, 0);
     set(&mut w, u, Behaviour::Capture, None, None);
     processed(&mut w, u);
     // spec: S-0215 claim 11 (a ready actor's queued behaviour may start late in the same tick)
@@ -393,7 +393,7 @@ fn claim_5_sabotage_is_processed_as_capture_with_its_own_rate() {
 fn claim_28_the_delay_is_always_the_standard_delay() {
     let mut w = game();
     let hut = put(&mut w, Kind::Building, "HUT", 1, 6, 0);
-    let u = put(&mut w, Kind::Infantry, "ENG", 0, -6, 0);
+    let u = put(&mut w, Kind::Infantry, "ENGINEER", 0, -6, 0);
     let dr = d_r(&w, Behaviour::Capture);
     let mut seen = std::collections::BTreeSet::new();
     for i in 0..30 {
@@ -414,10 +414,10 @@ fn claim_28_the_delay_is_always_the_standard_delay() {
 #[test]
 fn claim_28_eaten_counts_fewer_building_takers() {
     for (name, taker) in [
-        ("OCC", false),
-        ("ASL", false),
+        ("OCCUPANT", false),
+        ("STORMER", false),
         ("SPYI", false),
-        ("ENG", true),
+        ("ENGINEER", true),
         ("BOOM", true),
     ] {
         let mut w = game();

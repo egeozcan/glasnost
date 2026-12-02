@@ -2,7 +2,7 @@
 //! leaves every charger list at once (#340). Synthetic data: the
 //! `linked_common` fixture (TOWER2 a building of a type that is not
 //! overpowerable, CHARGER an infantry unit with an electric-charge
-//! secondary, VICT a vehicle that is not open-topped).
+//! secondary, QUARRY a vehicle that is not open-topped).
 
 #[path = "linked_common/mod.rs"]
 mod linked_common;
@@ -54,7 +54,7 @@ fn charged() -> (World, ObjectId, Vec<ObjectId>) {
 #[test]
 fn issue_340_a_charger_that_boards_a_closed_transport_leaves_the_list() {
     let (mut w, b, us) = charged();
-    let car = sleeper(&mut w, Kind::Vehicle, "VICT", 0, 6, 6);
+    let car = sleeper(&mut w, Kind::Vehicle, "QUARRY", 0, 6, 6);
     assert!(!glasnost_sim::transport::open_topped(&w, car));
     for &u in &us {
         glasnost_sim::transport::board(&mut w, u, car);

@@ -136,7 +136,7 @@ fn claim_16_heal_follows_the_pulse() {
 fn about_to_fire() -> (World, ObjectId, ObjectId) {
     let mut w = game(&rules());
     let m = master(&mut w, 0);
-    let b = spawn(&mut w, Kind::Vehicle, "VICT", ALPHA, at(3, 0));
+    let b = spawn(&mut w, Kind::Vehicle, "QUARRY", ALPHA, at(3, 0));
     let tick = w.tick;
     let stale = w.rules().quirks.stale_suspended_revert;
     {

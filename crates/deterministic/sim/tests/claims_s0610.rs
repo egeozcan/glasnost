@@ -70,14 +70,14 @@ fn building(r: &mut Ruleset, name: &str, f: impl FnOnce(&mut BuildingType)) {
 }
 
 /// The combat ruleset with:
-/// - warheads MAD (berserk-causing, versus 0.5), PSI (psychic damage,
+/// - warheads MAD (berserk-causing, versus 0.5), PSYCHIC (psychic damage,
 ///   versus 1, spread 2 cells), WIDE (berserk-causing, versus 0.5, spread
 ///   3 cells);
-/// - single-target weapons MadRay (MAD) and PsiRay (PSI), damage 100,
+/// - single-target weapons MadRay (MAD) and PsiRay (PSYCHIC), damage 100,
 ///   range 10;
 /// - vehicles BOX (plain), STOIC (psionics-immune), DRONE (psionics-immune,
-///   berserk-friendly), PAL (berserk-friendly only), RAYCAR (MadRay),
-///   PSICAR (PsiRay), TANK (Gun);
+///   berserk-friendly), PALADIN (berserk-friendly only), RAYCAR (MadRay),
+///   PSYCHICCAR (PsiRay), TANK (Gun);
 /// - infantry GRUNT (plain), CALM (psychic-weapon-immune);
 /// - buildings HUT (both immunities omitted), HUTON (both explicitly on),
 ///   HUTOFF (both explicitly off).
@@ -92,7 +92,7 @@ fn rules() -> Ruleset {
         },
     );
     r.sim.warheads.insert(
-        "PSI".into(),
+        "PSYCHIC".into(),
         WarheadType {
             verses: every("1"),
             psychic_damage: Some(true),
@@ -111,7 +111,7 @@ fn rules() -> Ruleset {
             ..Default::default()
         },
     );
-    for (name, wh) in [("MadRay", "MAD"), ("PsiRay", "PSI")] {
+    for (name, wh) in [("MadRay", "MAD"), ("PsiRay", "PSYCHIC")] {
         r.sim.weapons.insert(
             name.into(),
             WeaponType {
@@ -133,9 +133,11 @@ fn rules() -> Ruleset {
         t.combat.immune_to_psionics = Some(true);
         t.combat.berserk_friendly = Some(true);
     });
-    vehicle(&mut r, "PAL", |t| t.combat.berserk_friendly = Some(true));
+    vehicle(&mut r, "PALADIN", |t| {
+        t.combat.berserk_friendly = Some(true)
+    });
     vehicle(&mut r, "RAYCAR", |t| t.primary = Some("MadRay".into()));
-    vehicle(&mut r, "PSICAR", |t| t.primary = Some("PsiRay".into()));
+    vehicle(&mut r, "PSYCHICCAR", |t| t.primary = Some("PsiRay".into()));
     vehicle(&mut r, "TANK", |t| t.primary = Some("Gun".into()));
     infantry(&mut r, "GRUNT", |_| {});
     infantry(&mut r, "CALM", |t| {
@@ -221,7 +223,7 @@ fn claim_1_defaults_by_kind() {
 #[test]
 fn claim_1_psychic_damage_weapon_fires_at_immune_buildings() {
     let mut w = testkit::game_with(&rules(), SIZE, 1);
-    let car = put(&mut w, Kind::Vehicle, "PSICAR", ALPHA, -2, 0);
+    let car = put(&mut w, Kind::Vehicle, "PSYCHICCAR", ALPHA, -2, 0);
     for (name, hurt) in [("HUT", false), ("HUTON", false), ("HUTOFF", true)] {
         let hut = put(&mut w, Kind::Building, name, BETA, 2, 3);
         assert_ne!(
@@ -231,7 +233,7 @@ fn claim_1_psychic_damage_weapon_fires_at_immune_buildings() {
         );
         let h = Hit {
             amount: 100,
-            warhead: Some(wh(&w, "PSI")),
+            warhead: Some(wh(&w, "PSYCHIC")),
             distance: 0,
             attacker: Some(car),
             house: Some(HouseId(ALPHA)),
@@ -261,7 +263,7 @@ fn claim_2_pulse_reaches_everyone_and_immunity_ignores_it() {
         .map(|&i| health(&w, i))
         .collect();
     let point = Pos::centre(at(0, 0), 0);
-    let psi = wh(&w, "PSI");
+    let psi = wh(&w, "PSYCHIC");
     area::detonate(
         &mut w,
         Detonation {
@@ -449,7 +451,7 @@ fn zero_duration_off_does_not_reset_a_berserk_unit() {
 fn claim_6_berserk_friendly_refusal() {
     let mut w = testkit::game_with(&rules(), SIZE, 1);
     let tank = put(&mut w, Kind::Vehicle, "TANK", ALPHA, -2, 0);
-    let pal = put(&mut w, Kind::Vehicle, "PAL", BETA, 2, 0);
+    let pal = put(&mut w, Kind::Vehicle, "PALADIN", BETA, 2, 0);
     assert_ne!(aim(&mut w, tank, Target::Object(pal)), Answer::Illegal);
     psychic::enter(&mut w, tank, 1000);
     assert_eq!(aim(&mut w, tank, Target::Object(pal)), Answer::Illegal);

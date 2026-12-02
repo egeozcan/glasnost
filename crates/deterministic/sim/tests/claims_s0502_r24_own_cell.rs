@@ -3,7 +3,7 @@
 //! effect at all. Its order-level destination keeps its preceding value,
 //! empty or not, its movement point, commitment and flight state are
 //! unchanged, it takes no draw and requests no get-up, while the order's
-//! other effects stand (scenario J32). Synthetic rules (`jump_common`: JJ is
+//! other effects stand (scenario J32). Synthetic rules (`jump_common`: ROCKETEER is
 //! a jumpjet infantry type); every name and number is invented.
 
 mod jump_common;
@@ -38,10 +38,10 @@ fn order(w: &mut World, id: ObjectId, b: Behaviour, c: glasnost_map::CellXY) {
     step(w);
 }
 
-/// A JJ ordered to a far cell, cruising two cells or more from the start.
+/// A ROCKETEER ordered to a far cell, cruising two cells or more from the start.
 fn cruising() -> (World, ObjectId, glasnost_map::CellXY) {
     let mut w = game();
-    let u = put(&mut w, "JJ", Kind::Infantry, 0, 0, 0);
+    let u = put(&mut w, "ROCKETEER", Kind::Infantry, 0, 0, 0);
     let far = at(8, 0);
     go(&mut w, u, far);
     assert!(until(&mut w, 400, |w| {
@@ -99,10 +99,10 @@ fn j32_b_an_own_cell_area_guard_order_sets_only_the_guard_spot() {
     assert_eq!(o.jump.as_ref().unwrap().dest, point, "the point stays");
 }
 
-/// A prone, crawling JJ of the human house 0, grounded with no destination.
+/// A prone, crawling ROCKETEER of the human house 0, grounded with no destination.
 fn prone_jumper() -> (World, ObjectId) {
     let mut r = ruleset();
-    let jj = r.sim.infantry.get_mut("JJ").unwrap();
+    let jj = r.sim.infantry.get_mut("ROCKETEER").unwrap();
     jj.crawls = Some(true);
     jj.fraidycat = Some(false);
     jj.cyborg = Some(false);
@@ -120,7 +120,7 @@ fn prone_jumper() -> (World, ObjectId) {
     }
     let mut w = testkit::game_with(&r, SIZE, 7);
     testkit::run(&mut w, 4);
-    let u = put(&mut w, "JJ", Kind::Infantry, 0, 0, 0);
+    let u = put(&mut w, "ROCKETEER", Kind::Infantry, 0, 0, 0);
     w.obj_mut(u).unwrap().infantry.as_mut().unwrap().prone = true;
     w.obj_mut(u).unwrap().infantry.as_mut().unwrap().seq = Some(Seq::Prone);
     assert!(w.houses[0].human);

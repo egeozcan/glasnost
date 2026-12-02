@@ -23,7 +23,7 @@ fn min_range(r: &mut Ruleset) {
     b.minimum_range = Some(d("3"));
 }
 
-/// A lifter of house 0 (computer-controlled) at (0, 0) seizes VICT of house
+/// A lifter of house 0 (computer-controlled) at (0, 0) seizes QUARRY of house
 /// 1 at (6, 0), then has `b` current with the victim as its target.
 fn gripping(b: Behaviour, tweak: impl FnOnce(&mut Ruleset)) -> (World, ObjectId, ObjectId) {
     let mut w = world(|r| {
@@ -33,7 +33,7 @@ fn gripping(b: Behaviour, tweak: impl FnOnce(&mut Ruleset)) -> (World, ObjectId,
     w.houses[0].human = false;
     w.houses[1].human = false;
     let l = spawn(&mut w, Kind::Vehicle, "LIFTER", 0, at(0, 0));
-    let v = spawn(&mut w, Kind::Vehicle, "VICT", 1, at(6, 0));
+    let v = spawn(&mut w, Kind::Vehicle, "QUARRY", 1, at(6, 0));
     beam(&mut w, l, v);
     assert!(lift::grips(&w, l, v), "the lifter grips the victim");
     let t = w.tick;
@@ -171,7 +171,7 @@ fn ended_by_part_h(w: &mut World, l: ObjectId, v: ObjectId) -> (i32, bool) {
 #[test]
 fn claim_11_part_h_crushing_approach_ends_the_grip() {
     let crushable = |r: &mut Ruleset| {
-        r.sim.vehicles.get_mut("VICT").unwrap().crushable = Some(true);
+        r.sim.vehicles.get_mut("QUARRY").unwrap().crushable = Some(true);
         // Synthetic: 4 cells, less than the 6 cells the victim starts at.
         r.sim.general.crush_range = Some(d("4"));
     };
@@ -180,7 +180,7 @@ fn claim_11_part_h_crushing_approach_ends_the_grip() {
     assert!(dropped, "claim 13: dropped in the air at tick {t}");
     let (mut w, l, v) = gripping(Behaviour::Hunt, |r| {
         crushable(r);
-        r.sim.vehicles.get_mut("VICT").unwrap().crushable = Some(false);
+        r.sim.vehicles.get_mut("QUARRY").unwrap().crushable = Some(false);
     });
     let h = watch_hold(&mut w, l, v, 600);
     assert_eq!(h.dest, None, "control: no part h approach");

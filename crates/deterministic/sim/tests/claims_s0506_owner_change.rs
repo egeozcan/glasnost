@@ -3,7 +3,7 @@
 //! spawner a new owner besides mind control: a contact that follows a
 //! captured building (S-0509 claim 14) and trigger action 14 (S-0309 claim
 //! 30). Built on the synthetic rules of `structures_common` with an invented
-//! launcher LNA and rocket RKA: invented types and numbers, no game data.
+//! launcher LAUNCHERA and rocket ROCKETA: invented types and numbers, no game data.
 
 mod structures_common;
 
@@ -16,20 +16,20 @@ use glasnost_sim::testkit;
 use glasnost_sim::world::{ObjectId, World};
 use structures_common::*;
 
-/// [`ruleset`] with a rocket RKA and a driving launcher LNA with one RKA
+/// [`ruleset`] with a rocket ROCKETA and a driving launcher LAUNCHERA with one ROCKETA
 /// slot and the spawner weapon Launch.
 fn rules() -> Ruleset {
     let mut r = ruleset();
     r.registries
         .entry("aircraft".into())
         .or_default()
-        .push("RKA".into());
+        .push("ROCKETA".into());
     r.registries
         .entry("vehicles".into())
         .or_default()
-        .push("LNA".into());
+        .push("LAUNCHERA".into());
     r.sim.aircraft.insert(
-        "RKA".into(),
+        "ROCKETA".into(),
         UnitType {
             strength: Some(40),
             speed: Some(50),
@@ -50,11 +50,11 @@ fn rules() -> Ruleset {
         missile_spawn: Some(true),
         ..Default::default()
     };
-    t.combat.spawns = Some("RKA".into());
+    t.combat.spawns = Some("ROCKETA".into());
     t.combat.spawns_number = Some(1);
     t.combat.spawn_regen_rate = Some(50);
     t.combat.spawn_reload_rate = Some(0);
-    r.sim.vehicles.insert("LNA".into(), t);
+    r.sim.vehicles.insert("LAUNCHERA".into(), t);
     r.sim.weapons.insert(
         "Launch".into(),
         WeaponType {
@@ -83,7 +83,7 @@ fn a_spawner_that_follows_a_captured_building_clears_its_slots() {
     let mut w = game_on(&rules(), triggers());
     let b = put(&mut w, Kind::Building, "TARGET", 1, 0, 0);
     let rp = w.reference_point(b);
-    let lna = testkit::spawn(&mut w, Kind::Vehicle, "LNA", 1, at(0, 0), 0);
+    let lna = testkit::spawn(&mut w, Kind::Vehicle, "LAUNCHERA", 1, at(0, 0), 0);
     w.obj_mut(lna).unwrap().pos = rp;
     w.obj_mut(lna).unwrap().contact = Some(b);
     let old = docked(&w, lna);
@@ -131,7 +131,7 @@ fn change_owner_triggers() -> Triggers {
 #[test]
 fn trigger_change_owner_clears_a_mobile_spawners_slots() {
     let mut w = game_on(&rules(), change_owner_triggers());
-    let lna = put(&mut w, Kind::Vehicle, "LNA", 0, 0, 0);
+    let lna = put(&mut w, Kind::Vehicle, "LAUNCHERA", 0, 0, 0);
     tag(&mut w, lna, "TAG");
     let old = docked(&w, lna);
     assert_eq!(owner(&w, old), Some(A));

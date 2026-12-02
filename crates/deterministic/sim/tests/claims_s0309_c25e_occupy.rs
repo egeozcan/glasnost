@@ -20,7 +20,7 @@ use glasnost_sim::world::{HouseId, HouseRole, HouseSetup, ObjectId, Target, Worl
 const SIZE: i32 = 30;
 
 /// The testkit's combat ruleset with HUT (garrisonable, capacity 3),
-/// PLAIN (not garrisonable), infantry GARRI (an armed occupier with a
+/// PLAIN (not garrisonable), infantry GARRISONER (an armed occupier with a
 /// guard range of 6 cells) and the country Gammaland (passive).
 fn rules() -> Ruleset {
     let mut r = testkit::combat_ruleset();
@@ -31,7 +31,7 @@ fn rules() -> Ruleset {
     r.registries
         .get_mut("infantry")
         .unwrap()
-        .push("GARRI".to_string());
+        .push("GARRISONER".to_string());
     r.registries
         .get_mut("countries")
         .unwrap()
@@ -50,7 +50,7 @@ fn rules() -> Ruleset {
         );
     }
     s.infantry.insert(
-        "GARRI".into(),
+        "GARRISONER".into(),
         UnitType {
             strength: Some(100),
             speed: Some(4),
@@ -123,7 +123,7 @@ fn order(w: &mut World, a: ObjectId, b: Behaviour, t: ObjectId) {
 #[test]
 fn computer_occupier_finds_a_passive_garrisonable_building() {
     let mut w = game(false);
-    let a = put(&mut w, Kind::Infantry, "GARRI", 0, 0, 0);
+    let a = put(&mut w, Kind::Infantry, "GARRISONER", 0, 0, 0);
     let hut = put(&mut w, Kind::Building, "HUT", 2, 3, 0);
     assert!(garrison::may_enter(&w, a, hut));
     assert_eq!(range_search(&mut w, a), Some(hut));
@@ -133,7 +133,7 @@ fn computer_occupier_finds_a_passive_garrisonable_building() {
 #[test]
 fn human_occupier_does_not_find_a_passive_building() {
     let mut w = game(true);
-    let a = put(&mut w, Kind::Infantry, "GARRI", 0, 0, 0);
+    let a = put(&mut w, Kind::Infantry, "GARRISONER", 0, 0, 0);
     let hut = put(&mut w, Kind::Building, "HUT", 2, 3, 0);
     assert!(garrison::may_enter(&w, a, hut));
     assert_eq!(range_search(&mut w, a), None);
@@ -143,7 +143,7 @@ fn human_occupier_does_not_find_a_passive_building() {
 #[test]
 fn computer_searcher_rejected_without_occupation() {
     let mut w = game(false);
-    let a = put(&mut w, Kind::Infantry, "GARRI", 0, 0, 0);
+    let a = put(&mut w, Kind::Infantry, "GARRISONER", 0, 0, 0);
     put(&mut w, Kind::Building, "PLAIN", 2, 3, 0);
     assert_eq!(range_search(&mut w, a), None, "not garrisonable");
     // WALKER has no guard range: its search reaches as far as its weapon
@@ -162,7 +162,7 @@ fn computer_searcher_rejected_without_occupation() {
 #[test]
 fn hunt_computer_occupier_goes_for_the_building() {
     let mut w = game(false);
-    let a = put(&mut w, Kind::Infantry, "GARRI", 0, 0, 0);
+    let a = put(&mut w, Kind::Infantry, "GARRISONER", 0, 0, 0);
     let hut = put(&mut w, Kind::Building, "HUT", 2, 4, 0);
     order(&mut w, a, Behaviour::Hunt, hut);
     let timer = w.obj(a).unwrap().targeting_timer;
@@ -183,7 +183,7 @@ fn hunt_computer_occupier_goes_for_the_building() {
 #[test]
 fn hunt_human_occupier_keeps_hunting() {
     let mut w = game(true);
-    let a = put(&mut w, Kind::Infantry, "GARRI", 0, 0, 0);
+    let a = put(&mut w, Kind::Infantry, "GARRISONER", 0, 0, 0);
     let hut = put(&mut w, Kind::Building, "HUT", 2, 4, 0);
     order(&mut w, a, Behaviour::Hunt, hut);
     glasnost_sim::tick::step(&mut w);
@@ -199,7 +199,7 @@ fn hunt_computer_rule_needs_an_occupation() {
     let walker = put(&mut w, Kind::Infantry, "WALKER", 0, 0, 0);
     let hut = put(&mut w, Kind::Building, "HUT", 2, 4, 0);
     order(&mut w, walker, Behaviour::Hunt, hut);
-    let g = put(&mut w, Kind::Infantry, "GARRI", 0, 0, 3);
+    let g = put(&mut w, Kind::Infantry, "GARRISONER", 0, 0, 3);
     let plain = put(&mut w, Kind::Building, "PLAIN", 2, 4, 3);
     order(&mut w, g, Behaviour::Hunt, plain);
     glasnost_sim::tick::step(&mut w);
@@ -215,7 +215,7 @@ fn hunt_computer_rule_needs_an_occupation() {
 #[test]
 fn attack_computer_occupier_goes_for_the_building() {
     let mut w = game(false);
-    let a = put(&mut w, Kind::Infantry, "GARRI", 0, 0, 0);
+    let a = put(&mut w, Kind::Infantry, "GARRISONER", 0, 0, 0);
     let hut = put(&mut w, Kind::Building, "HUT", 2, 4, 0);
     order(&mut w, a, Behaviour::Attack, hut);
     let t = w.tick;
@@ -230,7 +230,7 @@ fn attack_computer_occupier_goes_for_the_building() {
 #[test]
 fn attack_human_occupier_attacks() {
     let mut w = game(true);
-    let a = put(&mut w, Kind::Infantry, "GARRI", 0, 0, 0);
+    let a = put(&mut w, Kind::Infantry, "GARRISONER", 0, 0, 0);
     let hut = put(&mut w, Kind::Building, "HUT", 2, 4, 0);
     order(&mut w, a, Behaviour::Attack, hut);
     glasnost_sim::tick::step(&mut w);

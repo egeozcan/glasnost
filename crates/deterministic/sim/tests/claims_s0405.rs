@@ -24,17 +24,33 @@ fn building(strength: i32, power: i32) -> BuildingType {
     b
 }
 
-/// PLANT (output 120, strength 500), CONS (drain 40), DEF (needs power,
+/// PLANT (output 120, strength 500), CONSTRUCTOR (drain 40), GUARDIAN (needs power,
 /// drain 10), NODRAIN (needs power, no drain), SPECIAL (special-power flag),
-/// ENG (needs-engineer flag: works only when manned), ABS (absorbing, extra output 30), XTRA (output
+/// ENGINEER (needs-engineer flag: works only when manned), ABS (absorbing, extra output 30), EXTRA (output
 /// 100, extra output 30), UPx upgrades, CENTRE (control centre for DRONE),
-/// GAPPER (super-gap radius, extra drain 20), GAPGEN (gap generator, radius 3,
+/// GAPPER (super-gap radius, extra drain 20), GAPMAKER (gap generator, radius 3,
 /// drain 10); vehicle DRONE (powered unit).
 fn rules() -> Ruleset {
     let mut r = testkit::ruleset();
     let names = [
-        "PLANT", "CONS", "DEF", "NODRAIN", "SPECIAL", "ENG", "ABS", "XTRA", "UP10", "UP20", "UPD5",
-        "UPT20", "CENTRE", "CENTRE2", "GAPPER", "SMALL", "WALLY", "GAPGEN",
+        "PLANT",
+        "CONSTRUCTOR",
+        "GUARDIAN",
+        "NODRAIN",
+        "SPECIAL",
+        "ENGINEER",
+        "ABS",
+        "EXTRA",
+        "UP10",
+        "UP20",
+        "UPD5",
+        "UPGRADED20",
+        "CENTRE",
+        "CENTRE2",
+        "GAPPER",
+        "SMALL",
+        "WALLY",
+        "GAPMAKER",
     ];
     r.registries.insert(
         "buildings".into(),
@@ -47,10 +63,10 @@ fn rules() -> Ruleset {
     let s = &mut r.sim;
     s.buildings.insert("PLANT".into(), building(500, 120));
     s.buildings.insert("SMALL".into(), building(500, 30));
-    s.buildings.insert("CONS".into(), building(500, -40));
+    s.buildings.insert("CONSTRUCTOR".into(), building(500, -40));
     let mut def = building(500, -10);
     def.powered = Some(true);
-    s.buildings.insert("DEF".into(), def);
+    s.buildings.insert("GUARDIAN".into(), def);
     let mut nd = building(500, 0);
     nd.powered = Some(true);
     s.buildings.insert("NODRAIN".into(), nd);
@@ -59,14 +75,14 @@ fn rules() -> Ruleset {
     s.buildings.insert("SPECIAL".into(), sp);
     let mut eng = building(500, 0);
     eng.needs_engineer = Some(true);
-    s.buildings.insert("ENG".into(), eng);
+    s.buildings.insert("ENGINEER".into(), eng);
     let mut abs = building(500, 0);
     abs.infantry_absorb = Some(true);
     abs.econ.extra_power = Some(30);
     s.buildings.insert("ABS".into(), abs);
     let mut x = building(500, 100);
     x.econ.extra_power = Some(30);
-    s.buildings.insert("XTRA".into(), x);
+    s.buildings.insert("EXTRA".into(), x);
     for (n, p) in [("UP10", 10), ("UP20", 20), ("UPD5", -5)] {
         let mut u = building(100, p);
         u.econ.powers_up_building = Some("PLANT".into());
@@ -75,7 +91,7 @@ fn rules() -> Ruleset {
     let mut upt = building(100, 20);
     upt.econ.powers_up_building = Some("PLANT".into());
     upt.turret = Some(true);
-    s.buildings.insert("UPT20".into(), upt);
+    s.buildings.insert("UPGRADED20".into(), upt);
     let mut c = building(500, -10);
     c.powered = Some(true);
     c.econ.powers_unit = Some("DRONE".into());
@@ -91,7 +107,7 @@ fn rules() -> Ruleset {
     let mut gg = building(500, -10);
     gg.gap_generator = Some(true);
     gg.econ.gap_radius_in_cells = Some(3);
-    s.buildings.insert("GAPGEN".into(), gg);
+    s.buildings.insert("GAPMAKER".into(), gg);
     let mut wall = building(500, 0);
     wall.firestorm_wall = Some(true);
     wall.econ.power = Some(-5);
@@ -158,7 +174,7 @@ fn claim_1_damaged_plant_output() {
 #[test]
 fn claim_1_extra_output_only_for_absorbing() {
     let mut w = game(&rules());
-    let x = put(&mut w, "XTRA", 0, 0, 0);
+    let x = put(&mut w, "EXTRA", 0, 0, 0);
     assert_eq!(power::building_output(&w, x), 100);
     let a = put(&mut w, "ABS", 0, 2, 0);
     assert_eq!(power::building_output(&w, a), 0);
@@ -196,7 +212,7 @@ fn claims_1_2_upgrades() {
 #[test]
 fn claim_2_drain() {
     let mut w = game(&rules());
-    let c = put(&mut w, "CONS", 0, 0, 0);
+    let c = put(&mut w, "CONSTRUCTOR", 0, 0, 0);
     w.obj_mut(c).unwrap().health = 100;
     assert_eq!(power::building_drain(&w, c), 40);
     let g = put(&mut w, "GAPPER", 0, 2, 0);
@@ -235,7 +251,7 @@ fn claim_4_low_power_and_fraction() {
     step(&mut w);
     assert!(!power::low_power(&w, A));
     assert!(power::fraction(&w, A).eq_num(one));
-    let _c = put(&mut w, "CONS", 0, 0, 0);
+    let _c = put(&mut w, "CONSTRUCTOR", 0, 0, 0);
     step(&mut w);
     assert_eq!(power::totals(&w, A), (0, 40));
     assert!(power::low_power(&w, A));
@@ -270,7 +286,7 @@ fn zero_ticks(w: &mut World, n: i32) -> Vec<i32> {
 fn claims_5_6_timed_blackout() {
     let mut w = game(&rules());
     put(&mut w, "PLANT", 0, 0, 0);
-    put(&mut w, "CONS", 0, 2, 0);
+    put(&mut w, "CONSTRUCTOR", 0, 2, 0);
     step(&mut w);
     let t0 = w.tick;
     // Started before the house's update of t₀ (between ticks counts as before).
@@ -286,7 +302,7 @@ fn claims_5_6_timed_blackout() {
 fn claim_6_short_and_replaced_blackouts() {
     let mut w = game(&rules());
     put(&mut w, "PLANT", 0, 0, 0);
-    put(&mut w, "CONS", 0, 2, 0);
+    put(&mut w, "CONSTRUCTOR", 0, 2, 0);
     step(&mut w);
     power::start_blackout(&mut w, A, 1);
     assert!(zero_ticks(&mut w, 5).is_empty());
@@ -319,7 +335,7 @@ fn claim_6_blackout_one_short_off() {
     r.globals.quirks.blackout_one_short = false;
     let mut w = game(&r);
     put(&mut w, "PLANT", 0, 0, 0);
-    put(&mut w, "CONS", 0, 2, 0);
+    put(&mut w, "CONSTRUCTOR", 0, 2, 0);
     step(&mut w);
     let t0 = w.tick;
     power::start_blackout(&mut w, A, 30);
@@ -333,7 +349,7 @@ fn claim_6_blackout_one_short_off() {
 fn claim_7_power_order_lag() {
     let mut w = game(&rules());
     put(&mut w, "PLANT", 0, 0, 0);
-    let c = put(&mut w, "CONS", 0, 2, 0);
+    let c = put(&mut w, "CONSTRUCTOR", 0, 2, 0);
     for _ in 0..5 {
         step(&mut w);
     }
@@ -352,7 +368,7 @@ fn claim_7_power_order_lag() {
 fn claim_7_health_change_noticed() {
     let mut w = game(&rules());
     let p = put(&mut w, "PLANT", 0, 0, 0);
-    put(&mut w, "CONS", 0, 2, 0);
+    put(&mut w, "CONSTRUCTOR", 0, 2, 0);
     for _ in 0..3 {
         step(&mut w);
     }
@@ -368,10 +384,10 @@ fn claim_7_health_change_noticed() {
 #[test]
 fn claim_8_in_operation_rows() {
     let mut w = game(&rules());
-    let def = put(&mut w, "DEF", 0, 0, 0);
+    let def = put(&mut w, "GUARDIAN", 0, 0, 0);
     let nd = put(&mut w, "NODRAIN", 0, 2, 0);
     let sp = put(&mut w, "SPECIAL", 0, 4, 0);
-    let eng = put(&mut w, "ENG", 0, 6, 0);
+    let eng = put(&mut w, "ENGINEER", 0, 6, 0);
     step(&mut w);
     // Low power (drain 10, output 0): the drain-needing defence stops, the no-drain one does not.
     assert!(power::low_power(&w, A));
@@ -431,12 +447,12 @@ fn claim_9_firing_answers() {
     r.registries
         .get_mut("buildings")
         .unwrap()
-        .push("OCC".into());
-    r.sim.buildings.insert("OCC".into(), occ);
+        .push("OCCUPANT".into());
+    r.sim.buildings.insert("OCCUPANT".into(), occ);
     let mut w = game(&r);
-    let def = put(&mut w, "DEF", 0, 0, 0);
+    let def = put(&mut w, "GUARDIAN", 0, 0, 0);
     let pc = put(&mut w, "PULSE", 0, 2, 0);
-    let oc = put(&mut w, "OCC", 0, 4, 0);
+    let oc = put(&mut w, "OCCUPANT", 0, 4, 0);
     step(&mut w);
     assert_eq!(power::firing_answer(&w, def), Some(Answer::Impossible));
     assert_eq!(power::firing_answer(&w, pc), Some(Answer::Impossible));
@@ -487,7 +503,7 @@ fn claim_9_one_off_effects_in_own_turn() {
 fn claim_10_power_switch() {
     let mut w = game(&rules());
     let p = put(&mut w, "PLANT", 0, 0, 0);
-    let c = put(&mut w, "CONS", 0, 2, 0);
+    let c = put(&mut w, "CONSTRUCTOR", 0, 2, 0);
     let nd = put(&mut w, "NODRAIN", 0, 4, 0);
     let fw = put(&mut w, "WALLY", 0, 6, 0);
     power::switch(&mut w, p, false);
@@ -507,17 +523,17 @@ fn claim_10_power_switch() {
 fn claim_10_repeat_dead_and_off_map() {
     let mut w = game(&rules());
     put(&mut w, "PLANT", 0, 0, 0);
-    let c = put(&mut w, "CONS", 0, 2, 0);
+    let c = put(&mut w, "CONSTRUCTOR", 0, 2, 0);
     power::switch(&mut w, c, true);
     assert!(!w.obj(c).unwrap().econ.building.switched_off);
     power::switch(&mut w, c, false);
     power::switch(&mut w, c, false);
     assert!(w.obj(c).unwrap().econ.building.switched_off);
-    let d = put(&mut w, "CONS", 0, 4, 0);
+    let d = put(&mut w, "CONSTRUCTOR", 0, 4, 0);
     w.obj_mut(d).unwrap().health = 0;
     power::switch(&mut w, d, false);
     assert!(!w.obj(d).unwrap().econ.building.switched_off, "dead");
-    let e = put(&mut w, "CONS", 0, 6, 0);
+    let e = put(&mut w, "CONSTRUCTOR", 0, 6, 0);
     w.obj_mut(e).unwrap().on_map = false;
     power::switch(&mut w, e, false);
     assert!(!w.obj(e).unwrap().econ.building.switched_off, "off the map");
@@ -528,7 +544,7 @@ fn claim_10_repeat_dead_and_off_map() {
 fn claim_10_switch_ends_gap_at_once() {
     let mut w = game(&rules());
     put(&mut w, "PLANT", 0, 0, 0);
-    let g = put(&mut w, "GAPGEN", 0, 2, 0);
+    let g = put(&mut w, "GAPMAKER", 0, 2, 0);
     for _ in 0..3 {
         step(&mut w);
     }
@@ -737,8 +753,8 @@ fn claim_16_super_gap_ends_with_operation() {
 fn claim_17_all_houses_alike() {
     let mut w = game(&rules());
     w.houses[1].human = false;
-    put(&mut w, "CONS", 1, 0, 0);
-    let d = put(&mut w, "DEF", 1, 2, 0);
+    put(&mut w, "CONSTRUCTOR", 1, 0, 0);
+    let d = put(&mut w, "GUARDIAN", 1, 2, 0);
     step(&mut w);
     assert!(power::low_power(&w, HouseId(1)));
     assert!(!power::in_operation(&w, d));
@@ -759,7 +775,7 @@ fn switched_off_building_makes_nothing() {
 #[test]
 fn sam_power_row_reads_low_power() {
     let mut w = game(&rules());
-    let d = put(&mut w, "DEF", 0, 0, 0);
+    let d = put(&mut w, "GUARDIAN", 0, 0, 0);
     let nd = put(&mut w, "NODRAIN", 0, 2, 0);
     step(&mut w);
     assert!(glasnost_sim::seams::short_of_power(&w, A));
@@ -780,7 +796,7 @@ fn w12_f_turret_upgrade_sale() {
         let mut w = game(&r);
         let p = put(&mut w, "PLANT", 0, 0, 0);
         let lo = w.rules().index_of(Kind::Building, lower).unwrap();
-        let upt = w.rules().index_of(Kind::Building, "UPT20").unwrap();
+        let upt = w.rules().index_of(Kind::Building, "UPGRADED20").unwrap();
         {
             let b = &mut w.obj_mut(p).unwrap().econ.building;
             b.upgrades = [Some(lo), Some(upt), None];
@@ -822,11 +838,11 @@ fn w12_g_positions_above_the_count_contribute() {
         r.registries
             .get_mut("buildings")
             .unwrap()
-            .extend(["UPT0".to_string(), "UP30".to_string()]);
+            .extend(["UPGRADED0".to_string(), "UP30".to_string()]);
         let mut upt0 = building(100, 0);
         upt0.econ.powers_up_building = Some("PLANT".into());
         upt0.turret = Some(true);
-        r.sim.buildings.insert("UPT0".into(), upt0);
+        r.sim.buildings.insert("UPGRADED0".into(), upt0);
         let mut up30 = building(100, 30);
         up30.econ.powers_up_building = Some("PLANT".into());
         r.sim.buildings.insert("UP30".into(), up30);
@@ -836,7 +852,7 @@ fn w12_g_positions_above_the_count_contribute() {
         let (lo, mid, top, rep) = (
             ix(&w, "UP10"),
             ix(&w, middle),
-            ix(&w, "UPT0"),
+            ix(&w, "UPGRADED0"),
             ix(&w, "UP30"),
         );
         {
@@ -872,7 +888,7 @@ fn claim_19_meter_base() {
     let mut w = game(&rules());
     let base = power::meter_base(&w, A);
     let p = put(&mut w, "PLANT", 0, 0, 0);
-    let c = put(&mut w, "CONS", 0, 2, 0);
+    let c = put(&mut w, "CONSTRUCTOR", 0, 2, 0);
     w.obj_mut(p).unwrap().health = 100;
     w.obj_mut(c).unwrap().econ.building.switched_off = true;
     assert_eq!(power::meter_base(&w, A), base + 160);
@@ -923,7 +939,7 @@ fn change_owner(w: &mut World, id: ObjectId, to: HouseId) {
 #[test]
 fn claim_8_placed_building_not_manned() {
     let mut w = game(&rules());
-    let eng = put(&mut w, "ENG", 0, 0, 0);
+    let eng = put(&mut w, "ENGINEER", 0, 0, 0);
     let plain = put(&mut w, "NODRAIN", 0, 2, 0);
     step(&mut w);
     assert!(!power::manned(&w, eng));
@@ -944,7 +960,7 @@ fn claim_8_placed_building_not_manned() {
 #[test]
 fn claim_8_manned_by_ownership_change_for_good() {
     let mut w = game(&rules());
-    let eng = put(&mut w, "ENG", 0, 0, 0);
+    let eng = put(&mut w, "ENGINEER", 0, 0, 0);
     step(&mut w);
     assert!(!power::in_operation(&w, eng));
     // A call that leaves the owner unchanged is no ownership change (glossary).
@@ -970,7 +986,7 @@ fn claim_8_manned_by_ownership_change_for_good() {
 #[test]
 fn claim_8_manned_state_saved_and_hashed() {
     let mut w = game(&rules());
-    let eng = put(&mut w, "ENG", 0, 0, 0);
+    let eng = put(&mut w, "ENGINEER", 0, 0, 0);
     step(&mut w);
     let unmanned_hash = glasnost_sim::save::state_hash(&w);
     let mut m = w.clone();
@@ -1219,7 +1235,7 @@ fn claim_13_tethered_vehicle_is_passed_over() {
     let mut w = game(&rules());
     put(&mut w, "PLANT", 0, 0, 0);
     let k = put(&mut w, "CENTRE", 0, 2, 0);
-    let f = put(&mut w, "CONS", 0, -4, 4);
+    let f = put(&mut w, "CONSTRUCTOR", 0, -4, 4);
     let d = drone(&mut w, 0, -4, 4);
     for _ in 0..3 {
         step(&mut w);
@@ -1251,8 +1267,8 @@ fn claim_10_ownership_change_keeps_the_switch() {
     let b = HouseId(1);
     put(&mut w, "PLANT", 0, 0, 0);
     put(&mut w, "PLANT", 1, 0, 6);
-    let off = put(&mut w, "CONS", 0, 2, 0);
-    let on = put(&mut w, "CONS", 0, 4, 0);
+    let off = put(&mut w, "CONSTRUCTOR", 0, 2, 0);
+    let on = put(&mut w, "CONSTRUCTOR", 0, 4, 0);
     power::switch(&mut w, off, false);
     for _ in 0..3 {
         step(&mut w);

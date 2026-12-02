@@ -23,9 +23,9 @@ fn push(r: &mut Ruleset, reg: &str, n: &str) {
     r.registries.entry(reg.into()).or_default().push(n.into());
 }
 
-/// The ruleset: the pad APAD (an aircraft factory, helipad and reload pad
+/// The ruleset: the pad AIRSTRIP (an aircraft factory, helipad and reload pad
 /// with one docking place); KITE (unarmed, landable, not pad-bound); BOUND
-/// (armed, landable, pad-bound, 2 rounds, docking at APAD); JET (as BOUND,
+/// (armed, landable, pad-bound, 2 rounds, docking at AIRSTRIP); JET (as BOUND,
 /// not pad-bound).
 fn rules() -> Ruleset {
     let mut r = econ_common::ruleset();
@@ -33,13 +33,13 @@ fn rules() -> Ruleset {
     r.sim.weapons.extend(c.sim.weapons.clone());
     r.sim.projectiles.extend(c.sim.projectiles.clone());
     r.sim.warheads.extend(c.sim.warheads.clone());
-    push(&mut r, "buildings", "APAD");
+    push(&mut r, "buildings", "AIRSTRIP");
     let mut pad = factory("aircraft");
     pad.helipad = Some(true);
     pad.econ.unit_reload = Some(true);
     pad.econ.number_of_docks = Some(1);
     pad.econ.docking_offsets = Some(vec![[0, 0, 0]]);
-    r.sim.buildings.insert("APAD".into(), pad);
+    r.sim.buildings.insert("AIRSTRIP".into(), pad);
     r.sim.weapons.insert(
         "Agm".into(),
         WeaponType {
@@ -66,7 +66,7 @@ fn rules() -> Ruleset {
         if armed {
             u.primary = Some("Agm".into());
             u.combat.ammo = Some(2);
-            u.econ.dock = Some(vec!["APAD".into()]);
+            u.econ.dock = Some(vec!["AIRSTRIP".into()]);
         }
         u.econ.landable = Some(true);
         u
@@ -116,11 +116,11 @@ fn alive(w: &World, a: ObjectId) -> bool {
 /// AC33's set-up: a `name` aircraft of house 0 on the ground at the west
 /// of the map with `beh` current, then given a move order to *C*, eleven
 /// cells east of the middle, applied by the end of the returned world's
-/// tick. With `pad`, an APAD of house 0 far north of the line. Returns
+/// tick. With `pad`, an AIRSTRIP of house 0 far north of the line. Returns
 /// (world, aircraft, C, pad).
 fn ordered(name: &str, beh: Behaviour, pad: bool) -> (World, ObjectId, CellXY, Option<ObjectId>) {
     let mut w = game(&rules());
-    let k = pad.then(|| building(&mut w, "APAD", 0, 0, -12));
+    let k = pad.then(|| building(&mut w, "AIRSTRIP", 0, 0, -12));
     ready(&mut w);
     let a = testkit::spawn(
         &mut w,
@@ -336,7 +336,7 @@ fn ac33_c_with_a_pad_it_gets_the_pad_and_its_contact() {
 #[test]
 fn claim_29_the_pad_search_is_made_on_the_ground_too() {
     let mut w = game(&rules());
-    let k = building(&mut w, "APAD", 0, 0, -8);
+    let k = building(&mut w, "AIRSTRIP", 0, 0, -8);
     ready(&mut w);
     let a = testkit::spawn(
         &mut w,

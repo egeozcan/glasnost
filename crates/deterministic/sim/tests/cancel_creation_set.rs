@@ -77,7 +77,7 @@ fn controller_rules() -> Ruleset {
 
 fn factory_game(r: &Ruleset) -> World {
     let mut w = game(r);
-    building(&mut w, "WARFACT", 0, 0, 0);
+    building(&mut w, "WARWORKS", 0, 0, 0);
     ready(&mut w);
     set_credits(&mut w, 0, 100_000);
     w
@@ -201,7 +201,7 @@ fn a_cancelled_masters_slaves_add_no_effect() {
 #[test]
 fn a_master_cancelled_by_its_factorys_removal_loses_its_slaves() {
     let (before, after, _, left) = build_then(&slave_rules(), "TANK", |w, _| {
-        let warfact = t(w, Kind::Building, "WARFACT").index;
+        let warfact = t(w, Kind::Building, "WARWORKS").index;
         let factory = w
             .objects
             .iter()

@@ -109,7 +109,7 @@ fn claim_1_exclusions() {
     let mut w = counted();
     let b = put(&mut w, Kind::Building, "BANK", 1, 0, 0);
     w.houses[1].credits = 1000;
-    let e = at_building(&mut w, "ENGSPY", 0, b, Behaviour::Capture, true);
+    let e = at_building(&mut w, "ENGINEERSPY", 0, b, Behaviour::Capture, true);
     assert!(glasnost_sim::structures::entry::arrival(&mut w, e));
     assert_eq!(w.houses[1].credits, 1000, "an engineer: no theft");
     assert_eq!(
@@ -126,7 +126,7 @@ fn claim_1_exclusions() {
         !glasnost_sim::structures::entry::arrival(&mut w, s),
         "refused by S-0508, not infiltrating"
     );
-    let v = put(&mut w, Kind::Building, "VLIKE", 1, 4, 0);
+    let v = put(&mut w, Kind::Building, "VEHICLELIKE", 1, 4, 0);
     let s = at_building(&mut w, "SPYX", 0, v, Behaviour::AreaGuard, true);
     assert!(glasnost_sim::structures::entry::arrival(&mut w, s));
     assert_eq!(
@@ -184,11 +184,11 @@ fn claim_3_each_row() {
         ("RADARB", Some(InfiltrationRow::Radar)),
         ("POWERB", Some(InfiltrationRow::Power)),
         ("LABB", Some(InfiltrationRow::Tech)),
-        ("SWB", Some(InfiltrationRow::Superweapon)),
+        ("SUPERWEAPONBASE", Some(InfiltrationRow::Superweapon)),
         ("BANK", Some(InfiltrationRow::Cash)),
-        ("WARF", Some(InfiltrationRow::VehicleFactory)),
+        ("WARSHOP", Some(InfiltrationRow::VehicleFactory)),
         ("NAVYB", Some(InfiltrationRow::VehicleFactory)),
-        ("BARR", Some(InfiltrationRow::InfantryFactory)),
+        ("DRILLHALL", Some(InfiltrationRow::InfantryFactory)),
         ("AIRF", None),
         ("PLAIN", None),
     ] {
@@ -206,8 +206,8 @@ fn claim_3_each_row() {
 #[test]
 fn claim_3_precedence_and_the_single_effect_switch() {
     let mut w = counted();
-    let rlab = put(&mut w, Kind::Building, "RLAB", 1, 0, 0);
-    let plab = put(&mut w, Kind::Building, "PLAB", 1, 4, 0);
+    let rlab = put(&mut w, Kind::Building, "RAYLAB", 1, 0, 0);
+    let plab = put(&mut w, Kind::Building, "PLAINLAB", 1, 4, 0);
     let bankf = put(&mut w, Kind::Building, "BANKF", 1, 8, 0);
     assert_eq!(spy::rows(&w, rlab), vec![InfiltrationRow::Radar]);
     assert_eq!(spy::rows(&w, plab), vec![InfiltrationRow::Power]);
@@ -303,9 +303,9 @@ fn claim_3_row_e4_superweapon_reset() {
         .superweapons
         .types
         .iter()
-        .position(|t| t.name == "CURT")
+        .position(|t| t.name == "CURTAIN")
         .unwrap() as u32;
-    let giver = put(&mut w, Kind::Building, "SWB", 1, 8, 0);
+    let giver = put(&mut w, Kind::Building, "SUPERWEAPONBASE", 1, 8, 0);
     let _ = giver;
     testkit::run(&mut w, 200);
     assert!(
@@ -318,7 +318,7 @@ fn claim_3_row_e4_superweapon_reset() {
         "charged and ready after 200 ticks of a 90-tick recharge"
     );
     let t = w.tick;
-    infiltrate(&mut w, "SWB", 1);
+    infiltrate(&mut w, "SUPERWEAPONBASE", 1);
     let after = charge::get(&w, B, sw).unwrap();
     let full = w.rules().superweapons.types[sw as usize].charge;
     assert!(!after.ready, "no longer ready");
@@ -334,16 +334,16 @@ fn claim_3_row_e4_superweapon_reset() {
 fn claim_5_factory_flags() {
     let mut w = counted();
     assert!(!w.houses[0].infiltrated_vehicle_factory && !w.houses[0].infiltrated_infantry_factory);
-    let (b, _) = infiltrate(&mut w, "WARF", 1);
+    let (b, _) = infiltrate(&mut w, "WARSHOP", 1);
     assert!(w.houses[0].infiltrated_vehicle_factory);
     assert!(!w.houses[0].infiltrated_infantry_factory);
     assert!(!w.houses[1].infiltrated_vehicle_factory, "not the victim's");
     glasnost_sim::objects::remove(&mut w, b);
     testkit::run(&mut w, 5);
     assert!(w.houses[0].infiltrated_vehicle_factory, "stays set");
-    infiltrate(&mut w, "BARR", 1);
+    infiltrate(&mut w, "DRILLHALL", 1);
     assert!(w.houses[0].infiltrated_infantry_factory);
-    infiltrate(&mut w, "BARR", 1);
+    infiltrate(&mut w, "DRILLHALL", 1);
     assert!(w.houses[0].infiltrated_infantry_factory);
 }
 
@@ -353,7 +353,12 @@ fn claim_5_veterans_from_infiltrated_factories() {
     let mut r = ruleset();
     r.sim.infantry.get_mut("WALKER").unwrap().combat.trainable = Some(true);
     r.sim.vehicles.get_mut("CART").unwrap().combat.trainable = Some(true);
-    r.sim.buildings.get_mut("VLIKE").unwrap().combat.trainable = Some(true);
+    r.sim
+        .buildings
+        .get_mut("VEHICLELIKE")
+        .unwrap()
+        .combat
+        .trainable = Some(true);
     r.sim.vehicles.get_mut("CRUSHER").unwrap().combat.trainable = Some(false);
     r.sim.buildings.get_mut("HUT").unwrap().combat.trainable = Some(false);
     let mut w = game_on(&r, triggers());
@@ -366,14 +371,14 @@ fn claim_5_veterans_from_infiltrated_factories() {
     };
     let before = make(&mut w, Kind::Infantry, "WALKER");
     assert!(!rank1(&w, before));
-    infiltrate(&mut w, "BARR", 1);
+    infiltrate(&mut w, "DRILLHALL", 1);
     let inf = make(&mut w, Kind::Infantry, "WALKER");
     let veh = make(&mut w, Kind::Vehicle, "CART");
     assert!(rank1(&w, inf), "infantry after a barracks");
     assert!(!rank1(&w, veh), "a vehicle needs the war factory");
-    infiltrate(&mut w, "WARF", 1);
+    infiltrate(&mut w, "WARSHOP", 1);
     let veh = make(&mut w, Kind::Vehicle, "CART");
-    let building = make(&mut w, Kind::Building, "VLIKE");
+    let building = make(&mut w, Kind::Building, "VEHICLELIKE");
     let other = make(&mut w, Kind::Building, "HUT");
     assert!(rank1(&w, veh), "a trainable vehicle after a war factory");
     assert!(
@@ -480,7 +485,7 @@ fn claim_7_same_tick_thefts_are_serial() {
 #[test]
 fn claim_8_nothing_is_revealed() {
     let mut w = counted();
-    let b = put(&mut w, Kind::Building, "WARF", 1, 0, 0);
+    let b = put(&mut w, Kind::Building, "WARSHOP", 1, 0, 0);
     let discovered = shroud::discovered(&w, A, b);
     let before = w.obj(b).unwrap().clone();
     let s = at_building(&mut w, "SPYX", 0, b, Behaviour::Capture, true);
@@ -556,7 +561,12 @@ fn s0007_claim_25_alternate_icon_choice() {
     let mut r = ruleset();
     r.sim.infantry.get_mut("WALKER").unwrap().combat.trainable = Some(true);
     r.sim.vehicles.get_mut("CART").unwrap().combat.trainable = Some(true);
-    r.sim.buildings.get_mut("VLIKE").unwrap().combat.trainable = Some(true);
+    r.sim
+        .buildings
+        .get_mut("VEHICLELIKE")
+        .unwrap()
+        .combat
+        .trainable = Some(true);
     r.sim.buildings.get_mut("HUT").unwrap().combat.trainable = Some(true);
     r.sim.vehicles.get_mut("CRUSHER").unwrap().combat.trainable = Some(false);
     r.sim.buildings.get_mut("HUT").unwrap().combat.trainable = Some(false);
@@ -568,15 +578,15 @@ fn s0007_claim_25_alternate_icon_choice() {
     let (inf, veh, vl, hut, crusher) = (
         t(&w, Kind::Infantry, "WALKER"),
         t(&w, Kind::Vehicle, "CART"),
-        t(&w, Kind::Building, "VLIKE"),
+        t(&w, Kind::Building, "VEHICLELIKE"),
         t(&w, Kind::Building, "HUT"),
         t(&w, Kind::Vehicle, "CRUSHER"),
     );
     let all = |w: &World| [inf, veh, vl, hut, crusher].map(|t| spy::alternate_icon(w, A, t));
     assert_eq!(all(&w), [false; 5]);
-    infiltrate(&mut w, "BARR", 1);
+    infiltrate(&mut w, "DRILLHALL", 1);
     assert_eq!(all(&w), [true, false, false, false, false]);
-    infiltrate(&mut w, "WARF", 1);
+    infiltrate(&mut w, "WARSHOP", 1);
     assert_eq!(
         all(&w),
         [true, true, true, false, false],

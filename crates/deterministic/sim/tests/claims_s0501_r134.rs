@@ -34,9 +34,9 @@ fn push(r: &mut Ruleset, reg: &str, n: &str) {
 /// its south row, at height 0.
 const OFF_PAD: [i32; 3] = [640, 128, 0];
 
-/// The ruleset: the pad APAD (an aircraft factory, helipad and reload pad,
+/// The ruleset: the pad AIRSTRIP (an aircraft factory, helipad and reload pad,
 /// one docking place at `off`, a 2 × 2 foundation); JET (armed, landable,
-/// not pad-bound, 2 rounds, docking at APAD); BOUND (as JET, pad-bound);
+/// not pad-bound, 2 rounds, docking at AIRSTRIP); BOUND (as JET, pad-bound);
 /// TANK, a ground vehicle; DEMO, the demolition warhead, whose verses are
 /// all `verses`. `untested` and `drop` set claim 7's switches.
 fn rules(untested: bool, drop: bool, verses: &str, off: [i32; 3]) -> Ruleset {
@@ -54,13 +54,13 @@ fn rules(untested: bool, drop: bool, verses: &str, off: [i32; 3]) -> Ruleset {
         },
     );
     r.sim.general.c4_warhead = Some("DEMO".into());
-    push(&mut r, "buildings", "APAD");
+    push(&mut r, "buildings", "AIRSTRIP");
     let mut pad = factory("aircraft");
     pad.helipad = Some(true);
     pad.econ.unit_reload = Some(true);
     pad.econ.number_of_docks = Some(1);
     pad.econ.docking_offsets = Some(vec![off]);
-    r.sim.buildings.insert("APAD".into(), pad);
+    r.sim.buildings.insert("AIRSTRIP".into(), pad);
     r.sim.weapons.insert(
         "Agm".into(),
         WeaponType {
@@ -87,7 +87,7 @@ fn rules(untested: bool, drop: bool, verses: &str, off: [i32; 3]) -> Ruleset {
         };
         u.combat.ammo = Some(2);
         u.econ.landable = Some(true);
-        u.econ.dock = Some(vec!["APAD".into()]);
+        u.econ.dock = Some(vec!["AIRSTRIP".into()]);
         u
     };
     push(&mut r, "aircraft", "JET");
@@ -177,7 +177,7 @@ fn landing_by_hand(
     tank: bool,
 ) -> (World, ObjectId, ObjectId, CellXY) {
     let mut w = game(r);
-    let k = building(&mut w, "APAD", 0, 0, 0);
+    let k = building(&mut w, "AIRSTRIP", 0, 0, 0);
     ready(&mut w);
     let a = testkit::spawn(&mut w, Kind::Aircraft, name, 0, testkit::mid(SIZE, 8, 0), 0);
     step(&mut w);
@@ -347,7 +347,7 @@ fn claim_7_with_no_free_cell_it_takes_the_demolition_hit() {
 // The untested touchdown that kept its flight point (Q-2647, Q-2648)
 
 /// A JET of house 0 flying east at full speed in flight toward a cell 12
-/// cells east, a pad APAD of house 0 two cells west and eight south of the
+/// cells east, a pad AIRSTRIP of house 0 two cells west and eight south of the
 /// middle. A stop order, then, at the landing's start, the pad given by
 /// hand as destination and flight point, in *sleep*, with no contact: the
 /// pad's cell holds a building that is not its contact, so the touchdown
@@ -356,7 +356,7 @@ fn claim_7_with_no_free_cell_it_takes_the_demolition_hit() {
 /// in).
 fn kept_touchdown(r: &Ruleset) -> (World, ObjectId, ObjectId, CellXY) {
     let mut w = game(r);
-    let k = building(&mut w, "APAD", 0, -2, 8);
+    let k = building(&mut w, "AIRSTRIP", 0, -2, 8);
     ready(&mut w);
     let a = testkit::spawn(
         &mut w,
@@ -591,7 +591,7 @@ fn claim_6_a_sliding_aircraft_given_no_destination_takes_off() {
 fn claim_24_an_entry_restarted_in_the_approaching_stage_makes_its_beginning_at_once() {
     let r = rules(true, true, "1", OFF_PAD);
     let mut w = game(&r);
-    let k = building(&mut w, "APAD", 0, 0, 0);
+    let k = building(&mut w, "AIRSTRIP", 0, 0, 0);
     ready(&mut w);
     let a = testkit::spawn(
         &mut w,

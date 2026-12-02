@@ -89,9 +89,9 @@ fn weapon(r: &mut Ruleset, name: &str, warhead_name: &str, f: impl FnOnce(&mut W
 /// - warhead `H` (0 against *light*, S-0304 claim 1's zero-versus test)
 ///   with weapon `W`; warhead `PLAIN` (1 everywhere) with weapon `Plain`
 ///   and with the healing weapon `Heal` (damage below 0, S-0310 claim 11);
-/// - vehicles `DEF` (primary `W`), `GUN` (primary `Plain`), `TARGET`
+/// - vehicles `GUARDIAN` (primary `W`), `GUN` (primary `Plain`), `TARGET`
 ///   (class *light*, unarmed), `PLAINV` (class *heavy*, unarmed) and
-///   `MEDV` (the deploy-to-fire and attack-friendlies flags, primary
+///   `MEDICVAN` (the deploy-to-fire and attack-friendlies flags, primary
 ///   `Heal`);
 /// - clear land with the buildable flag.
 fn rules(on: bool) -> Ruleset {
@@ -101,7 +101,7 @@ fn rules(on: bool) -> Ruleset {
     weapon(&mut r, "W", "H", |_| {});
     weapon(&mut r, "Plain", "PLAIN", |_| {});
     weapon(&mut r, "Heal", "PLAIN", |x| x.damage = Some(-20));
-    vehicle(&mut r, "DEF", |t| t.primary = Some("W".into()));
+    vehicle(&mut r, "GUARDIAN", |t| t.primary = Some("W".into()));
     vehicle(&mut r, "GUN", |t| t.primary = Some("Plain".into()));
     vehicle(&mut r, "TARGET", |t| {
         t.combat.armor = Some(ArmourClass::Light)
@@ -109,7 +109,7 @@ fn rules(on: bool) -> Ruleset {
     vehicle(&mut r, "PLAINV", |t| {
         t.combat.armor = Some(ArmourClass::Heavy)
     });
-    vehicle(&mut r, "MEDV", |t| {
+    vehicle(&mut r, "MEDICVAN", |t| {
         t.primary = Some("Heal".into());
         t.deploy_to_fire = Some(true);
         t.attack_friendlies = Some(true);
@@ -212,7 +212,7 @@ fn off_a_lifter_over_its_gripped_unit_in_the_air_fails_part_e() {
 fn off_a_hidden_target_that_a_later_test_rules_illegal_fails_part_e() {
     for on in [true, false] {
         let mut w = game(on);
-        let d = put(&mut w, Kind::Vehicle, "DEF", ALPHA, -1, 0);
+        let d = put(&mut w, Kind::Vehicle, "GUARDIAN", ALPHA, -1, 0);
         let z = put(&mut w, Kind::Vehicle, "TARGET", BETA, 2, 0);
         // Control: seen, the zero-versus test answers illegal.
         assert_eq!(ask(&w, d, obj(z)), Answer::Illegal, "control");
@@ -249,7 +249,7 @@ fn off_a_switched_off_defence_over_an_illegal_target_fails_part_e() {
 fn off_a_launching_vehicle_over_an_illegal_target_fails_part_e() {
     for on in [true, false] {
         let mut w = game(on);
-        let d = put(&mut w, Kind::Vehicle, "DEF", ALPHA, -1, 0);
+        let d = put(&mut w, Kind::Vehicle, "GUARDIAN", ALPHA, -1, 0);
         let z = put(&mut w, Kind::Vehicle, "TARGET", BETA, 2, 0);
         let a = put(&mut w, Kind::Vehicle, "PLAINV", BETA, 2, 2);
         assert_eq!(ask(&w, d, obj(z)), Answer::Illegal, "control");
@@ -277,9 +277,9 @@ fn off_a_launching_vehicle_over_an_illegal_target_fails_part_e() {
 fn off_a_deploy_to_fire_healer_on_a_failing_cell_fails_part_e() {
     for on in [true, false] {
         let mut w = game(on);
-        let m = put(&mut w, Kind::Vehicle, "MEDV", ALPHA, -1, 0);
+        let m = put(&mut w, Kind::Vehicle, "MEDICVAN", ALPHA, -1, 0);
         // An own vehicle at full health: the healer's illegal of rank 12.
-        // MEDV may attack as a friend, so the click reaches the attack rule
+        // MEDICVAN may attack as a friend, so the click reaches the attack rule
         // (claim 6 (a)); over an enemy a healing vehicle gets nothing from
         // table V row b1 whatever part (e) gives.
         let v = put(&mut w, Kind::Vehicle, "PLAINV", ALPHA, 2, 0);

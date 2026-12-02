@@ -35,12 +35,12 @@ const ENTRY: Modifiers = Modifiers {
 /// The testkit's combat ruleset (armed CART, unarmed BUGGY, the armed
 /// turreted building TOWER) with
 /// - POST: TOWER without the turret flag;
-/// - ENG: an unarmed engineer (the testkit's WALKER with the engineer flag);
-/// - SAB: a charge planter (the testkit's armed WALKER with the
+/// - ENGINEER: an unarmed engineer (the testkit's WALKER with the engineer flag);
+/// - SABOTEUR: a charge planter (the testkit's armed WALKER with the
 ///   explosive-charges flag);
 /// - LAB: a durable 2 × 2 building that engineers can capture and that
 ///   accepts charges;
-/// - HELI: an unarmed flying aircraft with no dock that may land anywhere;
+/// - HELICOPTER: an unarmed flying aircraft with no dock that may land anywhere;
 /// - the engine's default area-guard threshold, so that armed objects rest
 ///   in guard (S-0215 claim 15).
 fn ruleset() -> Ruleset {
@@ -51,9 +51,9 @@ fn ruleset() -> Ruleset {
     };
     push("buildings", "POST");
     push("buildings", "LAB");
-    push("infantry", "ENG");
-    push("infantry", "SAB");
-    push("aircraft", "HELI");
+    push("infantry", "ENGINEER");
+    push("infantry", "SABOTEUR");
+    push("aircraft", "HELICOPTER");
     let s = &mut r.sim;
     let mut post = s.buildings["TOWER"].clone();
     post.turret = None;
@@ -70,11 +70,11 @@ fn ruleset() -> Ruleset {
     );
     let mut sab = s.infantry["WALKER"].clone();
     sab.c4 = Some(true);
-    s.infantry.insert("SAB".into(), sab);
+    s.infantry.insert("SABOTEUR".into(), sab);
     let mut eng = s.infantry["WALKER"].clone();
     eng.engineer = Some(true);
     eng.primary = None;
-    s.infantry.insert("ENG".into(), eng);
+    s.infantry.insert("ENGINEER".into(), eng);
     let mut heli = UnitType {
         strength: Some(200),
         speed: Some(30),
@@ -83,7 +83,7 @@ fn ruleset() -> Ruleset {
         ..Default::default()
     };
     heli.econ.landable = Some(true);
-    s.aircraft.insert("HELI".into(), heli);
+    s.aircraft.insert("HELICOPTER".into(), heli);
     r
 }
 
@@ -444,8 +444,8 @@ fn copied_entry(
     Option<HouseId>,
 ) {
     let (who, action) = match run {
-        Behaviour::Capture => ("ENG", Action::Capture),
-        Behaviour::Sabotage => ("SAB", Action::Sabotage),
+        Behaviour::Capture => ("ENGINEER", Action::Capture),
+        Behaviour::Sabotage => ("SABOTEUR", Action::Sabotage),
         _ => unreachable!("part ac has two runs"),
     };
     // T: a drive vehicle with a primary weapon, of a type that is neither a
@@ -716,7 +716,7 @@ fn claim_16d_a_turreted_building_under_move_never_starts_a_later_attack() {
 fn claim_16d_an_aircraft_flies_on_at_a_flights_end_tick_by_tick() {
     let mut w = game();
     let v = put(&mut w, Kind::Vehicle, "BUGGY", 0, 0, 2);
-    let heli = put(&mut w, Kind::Aircraft, "HELI", 0, 0, 0);
+    let heli = put(&mut w, Kind::Aircraft, "HELICOPTER", 0, 0, 0);
     testkit::run(&mut w, 5);
     let (p1, p2) = (at(14, 0), at(14, 16));
     let ps = route(&mut w, v, &[p1, p2]);

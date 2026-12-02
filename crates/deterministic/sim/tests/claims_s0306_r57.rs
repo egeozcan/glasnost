@@ -127,7 +127,7 @@ fn d3(a: Pos, b: Pos) -> i64 {
 /// well outside the warp block.
 fn ready(r: &Ruleset) -> (World, ObjectId) {
     let mut w = game(r);
-    spawn(&mut w, "CHRONOB", ALPHA, -9, -9);
+    spawn(&mut w, "CHRONOBEACON", ALPHA, -9, -9);
     ready_tick(&mut w, ALPHA, SOURCE, 300);
     let f = spawn(&mut w, "BUGGY", ALPHA, -7, 2);
     (w, f)

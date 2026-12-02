@@ -43,7 +43,7 @@ fn member(w: &World, u: ObjectId, stage: Stage) -> Member {
 fn a_vehicle_in_the_leaving_stage_drops_an_offered_destination() {
     for stage in [Stage::Leaving(2), Stage::Expired] {
         let mut w = game();
-        let u = testkit::spawn(&mut w, Kind::Vehicle, "TELEQ", 0, at(0, 0), 0);
+        let u = testkit::spawn(&mut w, Kind::Vehicle, "TELEPORTQUEUE", 0, at(0, 0), 0);
         // An L fixed before the warp.
         offer(&mut w, u, at(3, 0));
         let before = w.obj(u).unwrap().teleport.as_ref().and_then(|t| t.landing);

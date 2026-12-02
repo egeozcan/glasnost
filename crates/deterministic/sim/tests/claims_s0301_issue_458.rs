@@ -24,7 +24,7 @@ fn issue_458_another_firer_drops_an_erased_target_at_the_first_check_tick() {
     while orders::blocked(&w) {
         glasnost_sim::tick::step(&mut w);
     }
-    let v = spawn(&mut w, Kind::Vehicle, "VICT", 1, at(0, 0));
+    let v = spawn(&mut w, Kind::Vehicle, "QUARRY", 1, at(0, 0));
     let a = attacker(&mut w, "ERASER", 0, at(-6, -6));
     let s = spawn(&mut w, Kind::Vehicle, "SHOOTER", 0, at(-3, 0));
     assert!(orders::issue(

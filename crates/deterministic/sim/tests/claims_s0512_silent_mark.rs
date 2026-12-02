@@ -31,7 +31,7 @@ fn recharge(w: &mut World) -> (bool, i32) {
 fn picked() -> World {
     let r = ruleset();
     let mut w = game(&r);
-    spawn(&mut w, "CHRONOB", ALPHA, 0, 0);
+    spawn(&mut w, "CHRONOBEACON", ALPHA, 0, 0);
     ready_tick(&mut w, ALPHA, SOURCE, 200);
     // The pick is applied in this tick's order step, after the houses.
     fire_now(&mut w, ALPHA, SOURCE, at(3, 3));
@@ -44,7 +44,7 @@ fn picked() -> World {
 fn issue_353_control_reset_without_a_pick_announces_and_sets_the_ready_tick() {
     let r = ruleset();
     let mut w = game(&r);
-    spawn(&mut w, "CHRONOB", ALPHA, 0, 0);
+    spawn(&mut w, "CHRONOBEACON", ALPHA, 0, 0);
     ready_tick(&mut w, ALPHA, SOURCE, 200);
     let l = w.tick;
     charge::reset(&mut w, ALPHA, SOURCE);

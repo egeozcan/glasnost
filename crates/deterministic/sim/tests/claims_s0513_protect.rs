@@ -66,7 +66,7 @@ fn claim22_23_25_curtain_kills_infantry_and_protects_the_rest() {
     // spec: S-0513 claim 4 (objects outside the nine cells are not reached)
     assert!(!superweapons::protected(&w, outside));
     // spec: S-0513 claim 22 (the curtain invoke animation)
-    assert_eq!(anims(&w).iter().filter(|a| *a == "CURTA").count(), 1);
+    assert_eq!(anims(&w).iter().filter(|a| *a == "CURTAINA").count(), 1);
 }
 
 #[test]

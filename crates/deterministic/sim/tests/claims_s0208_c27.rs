@@ -44,14 +44,14 @@ fn plain_name(w: i32, h: i32) -> String {
 /// The combat ruleset with:
 /// - P11, P22, P32, P33, P44, P53: buildings of those foundations with none
 ///   of the helipad, unit-repair, unit-reload and vehicle-bunker flags;
-/// - RLD: a 3 × 3 building with the unit-reload flag alone and one docking
+/// - RELOADER: a 3 × 3 building with the unit-reload flag alone and one docking
 ///   place 256 leptons east of the centre;
-/// - REP: a 3 × 3 building with the unit-repair flag and one docking place
+/// - REPAIRBAY: a 3 × 3 building with the unit-repair flag and one docking place
 ///   at (+512, −256) from the centre;
-/// - HPAD: a 2 × 2 building with the helipad flag and two docking places;
+/// - HELIPAD: a 2 × 2 building with the helipad flag and two docking places;
 /// - PIT: a 2 × 2 vehicle bunker;
 /// - CAPB: a capturable 3 × 2 building with no flags;
-/// - ENGW: a walking engineer made from WALKER.
+/// - ENGINEERW: a walking engineer made from WALKER.
 fn rules() -> Ruleset {
     let mut r = testkit::combat_ruleset();
     for (fw, fh) in FOUNDATIONS {
@@ -59,19 +59,19 @@ fn rules() -> Ruleset {
             t.foundation = Some([fw, fh]);
         });
     }
-    building(&mut r, "RLD", |t| {
+    building(&mut r, "RELOADER", |t| {
         t.foundation = Some([3, 3]);
         t.econ.unit_reload = Some(true);
         t.econ.number_of_docks = Some(1);
         t.econ.docking_offsets = Some(vec![[256, 0, 0]]);
     });
-    building(&mut r, "REP", |t| {
+    building(&mut r, "REPAIRBAY", |t| {
         t.foundation = Some([3, 3]);
         t.unit_repair = Some(true);
         t.econ.number_of_docks = Some(1);
         t.econ.docking_offsets = Some(vec![[512, -256, 0]]);
     });
-    building(&mut r, "HPAD", |t| {
+    building(&mut r, "HELIPAD", |t| {
         t.helipad = Some(true);
         t.econ.number_of_docks = Some(2);
         t.econ.docking_offsets = Some(vec![[-256, 0, 0], [256, 0, 0]]);
@@ -86,8 +86,8 @@ fn rules() -> Ruleset {
     let mut eng = r.sim.infantry["WALKER"].clone();
     eng.primary = None;
     eng.engineer = Some(true);
-    register(&mut r, "infantry", "ENGW");
-    r.sim.infantry.insert("ENGW".into(), eng);
+    register(&mut r, "infantry", "ENGINEERW");
+    r.sim.infantry.insert("ENGINEERW".into(), eng);
     r
 }
 
@@ -213,7 +213,7 @@ fn claim_27_a_driver_is_given_the_centre() {
 #[test]
 fn claim_27_the_unit_reload_flag_alone_gives_the_centre() {
     for (kind, name) in [(Kind::Infantry, "WALKER"), (Kind::Vehicle, "BUGGY")] {
-        let (mut w, b, u) = scene("RLD", kind, name, -8, 1);
+        let (mut w, b, u) = scene("RELOADER", kind, name, -8, 1);
         assign(&mut w, u, b);
         let c = centre(&w, b, 3, 3);
         let got = if kind == Kind::Infantry {
@@ -229,7 +229,7 @@ fn claim_27_the_unit_reload_flag_alone_gives_the_centre() {
 #[test]
 fn claim_27_a_unit_repair_type_gives_its_docking_place() {
     for (kind, name) in [(Kind::Infantry, "WALKER"), (Kind::Vehicle, "BUGGY")] {
-        let (mut w, b, u) = scene("REP", kind, name, -8, 1);
+        let (mut w, b, u) = scene("REPAIRBAY", kind, name, -8, 1);
         assign(&mut w, u, b);
         let (cx, cy) = centre(&w, b, 3, 3);
         let d = (cx + 512, cy - 256);
@@ -246,7 +246,7 @@ fn claim_27_a_unit_repair_type_gives_its_docking_place() {
 #[test]
 fn claim_27_a_helipad_with_two_places_and_no_contact_gives_the_centre() {
     for (kind, name) in [(Kind::Infantry, "WALKER"), (Kind::Vehicle, "BUGGY")] {
-        let (mut w, b, u) = scene("HPAD", kind, name, -8, 1);
+        let (mut w, b, u) = scene("HELIPAD", kind, name, -8, 1);
         assign(&mut w, u, b);
         let c = centre(&w, b, 2, 2);
         let got = if kind == Kind::Infantry {
@@ -295,7 +295,7 @@ fn claim_27_a_capturing_walker_is_given_the_centre_and_keeps_it() {
     let mut w = game();
     let b = testkit::spawn(&mut w, Kind::Building, "CAPB", 1, at(0, 0), 0);
     testkit::run(&mut w, 3);
-    let u = put(&mut w, Kind::Infantry, "ENGW", -8, 1);
+    let u = put(&mut w, Kind::Infantry, "ENGINEERW", -8, 1);
     testkit::run(&mut w, 2);
     let house = w.obj(u).unwrap().owner.unwrap();
     assert!(orders::issue(

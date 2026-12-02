@@ -16,25 +16,25 @@ fn rules() -> Ruleset {
     let push = |r: &mut Ruleset, reg: &str, n: &str| {
         r.registries.entry(reg.into()).or_default().push(n.into());
     };
-    push(&mut r, "infantry", "SLV");
-    push(&mut r, "infantry", "CREWM");
+    push(&mut r, "infantry", "SLAVEMAN");
+    push(&mut r, "infantry", "CREWMAN");
     push(&mut r, "vehicles", "VICTIM");
     let walker = r.sim.infantry["WALKER"].clone();
     let cart = r.sim.vehicles["CART"].clone();
     let s = &mut r.sim;
-    s.infantry.insert("SLV".into(), walker.clone());
+    s.infantry.insert("SLAVEMAN".into(), walker.clone());
     // The crew type names a slave type: its creation set is itself and two slaves.
     let mut crew = walker;
-    crew.econ.enslaves = Some("SLV".into());
+    crew.econ.enslaves = Some("SLAVEMAN".into());
     crew.econ.slaves_number = Some(2);
-    s.infantry.insert("CREWM".into(), crew);
+    s.infantry.insert("CREWMAN".into(), crew);
     let mut victim = cart;
     victim.crewed = Some(true);
     victim.passengers = None;
     s.vehicles.insert("VICTIM".into(), victim);
     // Synthetic: a certain crew escape.
     s.general.crew_escape = Some(Decimal("1".into()));
-    s.general.technician = Some("CREWM".into());
+    s.general.technician = Some("CREWMAN".into());
     r
 }
 
@@ -82,6 +82,6 @@ fn a_refused_crew_takes_its_creation_set_with_it() {
         3,
         "crew and two slaves were created"
     );
-    assert_eq!(of_type(&w, "CREWM"), 0, "the refused crew is gone");
-    assert_eq!(of_type(&w, "SLV"), 0, "and so are its slaves");
+    assert_eq!(of_type(&w, "CREWMAN"), 0, "the refused crew is gone");
+    assert_eq!(of_type(&w, "SLAVEMAN"), 0, "and so are its slaves");
 }

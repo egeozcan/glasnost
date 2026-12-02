@@ -210,7 +210,7 @@ fn every_rarer_back_reference_is_dropped_after_a_removal_without_them() {
 fn a_drop_made_inside_the_removal_is_still_undone() {
     let mut w = lift_common::world(|_| {});
     let l = lift_common::spawn(&mut w, Kind::Vehicle, "LIFTER", 0, lift_common::at(0, 0));
-    let v = lift_common::spawn(&mut w, Kind::Vehicle, "VICT", 1, lift_common::at(6, 0));
+    let v = lift_common::spawn(&mut w, Kind::Vehicle, "QUARRY", 1, lift_common::at(6, 0));
     lift_common::beam(&mut w, l, v);
     assert!(lift::seized(&w, v), "void: not seized");
     let c = lift_common::at(3, 0);

@@ -293,7 +293,7 @@ fn builds_a_hovercraft_once_a_naval_yard_and_a_lab_stand() {
                 let n = name(&g.world, o.id);
                 !matches!(
                     n.as_deref(),
-                    Some("HOVERCRAFT" | "MINER" | "HARV" | "MASON")
+                    Some("HOVERCRAFT" | "MINER" | "HARVESTER" | "MASON")
                 )
             })
             .map(|o| o.id)
@@ -987,17 +987,17 @@ fn sends_damaged_vehicles_to_a_depot() {
     let mut depot = r.sim.buildings["FOUNDRY"].clone();
     depot.factory = None;
     depot.unit_repair = Some(true);
-    r.sim.buildings.insert("DEPO".into(), depot);
+    r.sim.buildings.insert("STOREHOUSE".into(), depot);
     r.registries
         .get_mut("buildings")
         .unwrap()
-        .push("DEPO".into());
+        .push("STOREHOUSE".into());
     let rules = std::sync::Arc::new(glasnost_sim::rules::SimRules::new(&r, "depot"));
     let map = fixture::map();
     let mut w = glasnost_sim::load::new_game(rules, &map, fixture::catalogue(), &fixture::setup(5))
         .expect("loads");
     let at = |dx: i32, dy: i32| fixture::at(dx, dy);
-    let d = testkit::spawn(&mut w, Kind::Building, "DEPO", 0, at(-10, 4), 0);
+    let d = testkit::spawn(&mut w, Kind::Building, "STOREHOUSE", 0, at(-10, 4), 0);
     let hurt = testkit::spawn(&mut w, Kind::Vehicle, "GUNNER", 0, at(-12, 0), 0);
     let fine = testkit::spawn(&mut w, Kind::Vehicle, "GUNNER", 0, at(-12, 2), 0);
     w.obj_mut(hurt).unwrap().health = 100;
@@ -1797,7 +1797,7 @@ fn infantry_that_cannot_walk_to_the_goal_waits_at_home() {
 /// The skirmish rules with a paradrop (test data of our own): the
 /// superweapon DROP (paradrop kind, not power-dependent) given by the
 /// building AIRB, which no house can build, the plane PDPLANE and the
-/// paratrooper PARA (an armed rifleman no house can build), two per plane
+/// paratrooper PARATROOPER (an armed rifleman no house can build), two per plane
 /// for every side group.
 fn paradrop_rules() -> std::sync::Arc<glasnost_sim::rules::SimRules> {
     use glasnost_rules::sim::{BuildingType, Decimal, Locomotor, UnitType};
@@ -1844,8 +1844,8 @@ fn paradrop_rules() -> std::sync::Arc<glasnost_sim::rules::SimRules> {
     let mut para = r.sim.infantry["WALKER"].clone();
     para.owner = None;
     para.tech_level = None;
-    r.sim.infantry.insert("PARA".into(), para);
-    reg(&mut r, "infantry", "PARA");
+    r.sim.infantry.insert("PARATROOPER".into(), para);
+    reg(&mut r, "infantry", "PARATROOPER");
     let g = &mut r.sim.general.superweapons;
     for (inf, num) in [
         (&mut g.ally_para_drop_inf, &mut g.ally_para_drop_num),
@@ -1853,7 +1853,7 @@ fn paradrop_rules() -> std::sync::Arc<glasnost_sim::rules::SimRules> {
         (&mut g.yuri_para_drop_inf, &mut g.yuri_para_drop_num),
         (&mut g.amer_para_drop_inf, &mut g.amer_para_drop_num),
     ] {
-        *inf = Some(vec!["PARA".into()]);
+        *inf = Some(vec!["PARATROOPER".into()]);
         *num = Some(vec![2]);
     }
     std::sync::Arc::new(glasnost_sim::rules::SimRules::new(&r, "synthetic-paradrop"))
@@ -1898,7 +1898,7 @@ fn fires_a_paradrop_whose_troops_join_the_army() {
         "the brain fired its paradrop"
     );
     let landed = |w: &World| {
-        of(w, 0, "PARA")
+        of(w, 0, "PARATROOPER")
             .into_iter()
             .filter(|&id| !w.obj(id).unwrap().fall.falling)
             .collect::<Vec<_>>()

@@ -60,13 +60,13 @@ pub fn vehicle(r: &mut Ruleset, name: &str, f: impl FnOnce(&mut UnitType)) {
 }
 
 /// The ruleset: PROBE (infantry), IMMUNE (infantry immune to radiation),
-/// VPROBE (a vehicle), the weapon RadGun (level 1000, damage 0, spread 2.0)
+/// VANPROBE (a vehicle), the weapon RadGun (level 1000, damage 0, spread 2.0)
 /// and the radiation-site warhead SITE (versus 100 % against everything).
 pub fn ruleset() -> Ruleset {
     let mut r = testkit::combat_ruleset();
     infantry(&mut r, "PROBE", |_| {});
     infantry(&mut r, "IMMUNE", |t| t.immune_to_radiation = Some(true));
-    vehicle(&mut r, "VPROBE", |_| {});
+    vehicle(&mut r, "VANPROBE", |_| {});
     let g = &mut r.sim.general;
     g.rad_duration_multiple = Some(2);
     g.rad_application_delay = Some(15);
@@ -87,7 +87,7 @@ pub fn ruleset() -> Ruleset {
         },
     );
     r.sim.warheads.insert(
-        "RADW".into(),
+        "RADIANTGUN".into(),
         WarheadType {
             cell_spread: Some(d("2.0")),
             verses: every("0"),
@@ -102,7 +102,7 @@ pub fn ruleset() -> Ruleset {
             range: Some(d("12")),
             speed: Some(100),
             projectile: Some("Bullet".into()),
-            warhead: Some("RADW".into()),
+            warhead: Some("RADIANTGUN".into()),
             rad_level: Some(1000),
             ..Default::default()
         },

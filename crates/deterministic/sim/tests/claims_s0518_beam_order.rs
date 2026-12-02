@@ -1,6 +1,6 @@
 //! S-0518 claim 6: the support beam's tick depends on where the supporter
 //! stands in the update order (#339). Synthetic data: the `linked_common`
-//! fixture (prism type PRISM, support rearm 100, a target vehicle VICT).
+//! fixture (prism type PRISM, support rearm 100, a target vehicle QUARRY).
 
 #[path = "linked_common/mod.rs"]
 mod linked_common;
@@ -35,7 +35,7 @@ fn gap(supporter_first: bool, d: i32) -> (i32, i32) {
         m = quiet(&mut w, 0, 0);
         s = quiet(&mut w, -1, 0);
     }
-    let v = spawn(&mut w, Kind::Vehicle, "VICT", 1, at(4, 0));
+    let v = spawn(&mut w, Kind::Vehicle, "QUARRY", 1, at(4, 0));
     let pm = w.update.order.iter().position(|&x| x == m).unwrap();
     let ps = w.update.order.iter().position(|&x| x == s).unwrap();
     assert_eq!(ps < pm, supporter_first, "the update order of the scene");

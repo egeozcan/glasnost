@@ -54,8 +54,8 @@ fn claim_1_the_in_place_cycle_is_the_last_rule() {
     both.deploy_fire = Some(true);
     for (n, u) in [
         ("CARGO", cargo),
-        ("HARV", harv),
-        ("DEPB", dep),
+        ("HARVESTER", harv),
+        ("DEPLOYBACK", dep),
         ("BOTH", both),
     ] {
         r.registries.get_mut("vehicles").unwrap().push(n.into());
@@ -79,11 +79,11 @@ fn claim_1_the_in_place_cycle_is_the_last_rule() {
         "passengers first (S-0507)"
     );
     assert_eq!(
-        rule(&mut w, "HARV", -4).1,
+        rule(&mut w, "HARVESTER", -4).1,
         None,
         "harvesting first (S-0402)"
     );
-    let (v, r) = rule(&mut w, "DEPB", -2);
+    let (v, r) = rule(&mut w, "DEPLOYBACK", -2);
     assert_eq!(
         r,
         Some(UnloadRule::Deploy),
@@ -139,7 +139,11 @@ fn claim_4_deploying_presentation_and_f1() {
     let Form::Deploying { since } = form(&w, v) else {
         unreachable!()
     };
-    assert_eq!(anims(&w), vec![("DEPA".to_string(), false)], "forward");
+    assert_eq!(
+        anims(&w),
+        vec![("DEPLOYANIM".to_string(), false)],
+        "forward"
+    );
     let o = w.obj(v).unwrap();
     assert_eq!(o.beh.last.map(|l| l.1), Some(1), "delay 1 in transition");
     // d = 2 and E = 5: the vehicle is deployed at since + 9, not before.
@@ -178,7 +182,11 @@ fn claim_6_undeploy_presentation_and_f2() {
     let Form::Undeploying { since } = form(&w, v) else {
         unreachable!()
     };
-    assert_eq!(anims(&w), vec![("DEPA".to_string(), true)], "in reverse");
+    assert_eq!(
+        anims(&w),
+        vec![("DEPLOYANIM".to_string(), true)],
+        "in reverse"
+    );
     assert!(inplace::body_hidden(&w, v));
     let mut done = None;
     for _ in 0..30 {
@@ -200,7 +208,7 @@ fn claim_6_undeploy_presentation_and_f2() {
 #[test]
 fn claim_7_durations_and_the_zero_delay_quirk() {
     let mut w = game();
-    let e = tank(&mut w, "ETANK", -4, 0);
+    let e = tank(&mut w, "ESCORTTANK", -4, 0);
     deploy(&mut w, e);
     assert!(until(&mut w, 40, |w| matches!(
         form(w, e),
@@ -216,7 +224,7 @@ fn claim_7_durations_and_the_zero_delay_quirk() {
         "E ≤ 1: t₀ + 1 (started at {since})"
     );
     // The zero-delay presentation: stalled with the switch on.
-    let z = tank(&mut w, "ZTANK", 4, 0);
+    let z = tank(&mut w, "ZEROTANK", 4, 0);
     deploy(&mut w, z);
     for _ in 0..200 {
         step(&mut w);
@@ -226,7 +234,7 @@ fn claim_7_durations_and_the_zero_delay_quirk() {
     // The switch off: completes at the next processing.
     let mut w2 = game();
     quirk(&mut w2, |q| q.deploy_stall_zero_delay = false);
-    let z2 = tank(&mut w2, "ZTANK", 4, 0);
+    let z2 = tank(&mut w2, "ZEROTANK", 4, 0);
     deploy(&mut w2, z2);
     assert!(until(&mut w2, 40, |w| matches!(
         form(w, z2),
@@ -329,7 +337,7 @@ fn claim_5_airborne_without_landing() {
     for dropped in [true, false] {
         let mut w = game();
         quirk(&mut w, |q| q.airborne_deploy_order_dropped = dropped);
-        let v = tank(&mut w, "DEPN", 0, 0);
+        let v = tank(&mut w, "DEPLOYNORMAL", 0, 0);
         jump::start_in_flight(&mut w, v, Phase::Hovering, 500);
         deploy(&mut w, v);
         step(&mut w);
@@ -347,7 +355,7 @@ fn claim_5_airborne_without_landing() {
 #[test]
 fn claim_5_landing_for_deploy() {
     let mut w = game();
-    let v = tank(&mut w, "DLAND0", 0, 0);
+    let v = tank(&mut w, "DROPLANDER0", 0, 0);
     // It hovers with an order of its own (it is moving) and no landing request.
     go(&mut w, v, at(0, 0));
     jump::start_in_flight(&mut w, v, Phase::Hovering, 300);
@@ -378,7 +386,7 @@ fn claim_5_landing_for_deploy() {
 #[test]
 fn claim_6_landing_first_take_off_destination() {
     let mut w = game();
-    let v = tank(&mut w, "DLANDA", 0, 0);
+    let v = tank(&mut w, "DROPLANDERA", 0, 0);
     deploy(&mut w, v);
     assert!(until(&mut w, 80, |w| form(w, v) == Form::Deployed
         || jump::landing_requested(w, v)));
@@ -394,7 +402,7 @@ fn claim_6_landing_first_take_off_destination() {
         w.obj(v).unwrap().dest.is_some(),
         "a nearby destination: it may take off again"
     );
-    let n = tank(&mut w, "DLAND0", 6, 0);
+    let n = tank(&mut w, "DROPLANDER0", 6, 0);
     deploy(&mut w, n);
     assert!(until(&mut w, 40, |w| form(w, n) == Form::Deployed));
     deploy(&mut w, n);
@@ -433,7 +441,7 @@ fn claim_12_sound_requests() {
 // spec: S-0517 claim 12, Edge cases and P1 (S) (switch off: the deploy sound is requested once, at the first deploy step that starts landing; landing-first deployment makes no second request at touchdown)
 #[test]
 fn issue_309_landing_first_deploy_requests_the_sound_once_with_the_switch_off() {
-    for name in ["DLANDA", "DLAND0"] {
+    for name in ["DROPLANDERA", "DROPLANDER0"] {
         let mut w = game();
         quirk(&mut w, |q| q.deploy_sound_repeats = false);
         let v = tank(&mut w, name, 0, 0);
@@ -474,7 +482,7 @@ fn claim_7_exact_completion_and_the_base_delay() {
     ] {
         for extra in [0, 1] {
             let mut r = ruleset();
-            let a = r.sim.animations.get_mut("DEPA").unwrap();
+            let a = r.sim.animations.get_mut("DEPLOYANIM").unwrap();
             a.rate = Some(rate);
             a.normalized = Some(normalized);
             let mut w = testkit::game_with(&r, SIZE, 7);

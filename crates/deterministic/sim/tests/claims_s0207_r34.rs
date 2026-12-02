@@ -29,7 +29,7 @@ fn spawn(w: &mut World, kind: Kind, name: &str, c: CellXY) -> ObjectId {
 /// A vehicle of type `name` in contact with a dock-unload refinery.
 fn docked(name: &str) -> (World, ObjectId) {
     let mut w = game();
-    let refinery = spawn(&mut w, Kind::Building, "REFN", at(-6, 0));
+    let refinery = spawn(&mut w, Kind::Building, "REFINERY", at(-6, 0));
     let u = spawn(&mut w, Kind::Vehicle, name, at(0, 0));
     w.obj_mut(u).unwrap().contact = Some(refinery);
     (w, u)
@@ -61,7 +61,7 @@ fn member(w: &World, u: ObjectId, stage: Stage) -> Member {
 #[test]
 fn warp_pending_immobilization_fails_the_dock_test() {
     for stage in [Stage::Pending, Stage::Leaving(3), Stage::Expired] {
-        let (mut w, u) = docked("TELEDRIVE");
+        let (mut w, u) = docked("TELEPORTDRIVE");
         let m = member(&w, u, stage);
         let o = w.obj_mut(u).unwrap();
         o.sw.warp = Some(m);
@@ -88,7 +88,7 @@ fn phasing_in_is_not_the_immobilization() {
         ("own jump", None, true),
     ];
     for (label, stage, own) in cases {
-        let (mut w, u) = docked("TELEDRIVE");
+        let (mut w, u) = docked("TELEPORTDRIVE");
         let m = stage.map(|s| member(&w, u, s));
         let t = w.tick;
         let o = w.obj_mut(u).unwrap();
@@ -112,7 +112,7 @@ fn phasing_in_is_not_the_immobilization() {
 /// A teleporting vehicle temporarily driving with no movement report, in
 /// contact with a dock-unload refinery.
 fn restorable() -> (World, ObjectId) {
-    let (mut w, u) = docked("TELE");
+    let (mut w, u) = docked("TELEPORTER");
     release::install_temporary_drive(&mut w, u);
     assert!(release::restorable(&w, u, true));
     (w, u)
@@ -165,7 +165,7 @@ fn eligibility_reads_the_stored_driving_points() {
 // spec: S-0207 claim 27 (a pending earlier teleport can be replaced by the offered destination of the restoring assignment)
 #[test]
 fn a_pending_earlier_teleport_is_replaced() {
-    let (mut w, u) = docked("TELE");
+    let (mut w, u) = docked("TELEPORTER");
     // An earlier teleport is fixed and not yet jumped to, then the vehicle drives temporarily.
     offer(&mut w, u, at(-2, 4));
     let earlier = w.obj(u).unwrap().teleport.as_ref().unwrap().landing;
@@ -204,7 +204,7 @@ fn pending_suppression_still_skips_the_restored_point() {
 // spec: S-0207 claim 21 (installing temporary driving cancels the pending jump: the suspended state keeps no point for the cell)
 #[test]
 fn the_restored_predecessor_takes_an_offer_equal_to_its_suspended_one() {
-    let (mut w, u) = docked("TELE");
+    let (mut w, u) = docked("TELEPORTER");
     let c = at(3, 0);
     offer(&mut w, u, c);
     release::install_temporary_drive(&mut w, u);
@@ -226,7 +226,7 @@ fn the_restored_predecessor_takes_an_offer_equal_to_its_suspended_one() {
 #[test]
 fn claim_20_b_warp_pending_immobilization_keeps_the_landing_point() {
     let mut w = game();
-    let u = spawn(&mut w, Kind::Vehicle, "TELEQ", at(0, 0));
+    let u = spawn(&mut w, Kind::Vehicle, "TELEPORTQUEUE", at(0, 0));
     let m = member(&w, u, Stage::Pending);
     w.obj_mut(u).unwrap().sw.warp = Some(m);
     offer(&mut w, u, at(4, 0));
@@ -238,7 +238,7 @@ fn claim_20_b_warp_pending_immobilization_keeps_the_landing_point() {
     // drop comes first (S-0207 r85, glossary leaving stage;
     // claims_s0207_r85_leaving_stage).
     let mut w = game();
-    let u = spawn(&mut w, Kind::Vehicle, "TELEQ", at(0, 0));
+    let u = spawn(&mut w, Kind::Vehicle, "TELEPORTQUEUE", at(0, 0));
     offer(&mut w, u, at(3, 0));
     w.obj_mut(u).unwrap().sw.warp = Some(member(&w, u, Stage::Pending));
     offer(&mut w, u, at(5, 0));

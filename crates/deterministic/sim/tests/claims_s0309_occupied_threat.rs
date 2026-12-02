@@ -14,13 +14,13 @@ use glasnost_sim::rules::Kind;
 use glasnost_sim::structures::garrison;
 use structures_common::*;
 
-/// Beta garrisons a HUT1 with one GARRI; Alpha's armed CART stands three
+/// Beta garrisons a HUT1 with one GARRISONER; Alpha's armed CART stands three
 /// cells away and runs the per-tick range search. Returns whether the
 /// search picked the building.
 fn picks_the_garrisoned_hut(r: &Ruleset) -> bool {
     let mut w = game_on(r, Triggers::default());
     let hut = put(&mut w, Kind::Building, "HUT1", 2, 3, 0);
-    let u = put(&mut w, Kind::Infantry, "GARRI", 1, -6, -6);
+    let u = put(&mut w, Kind::Infantry, "GARRISONER", 1, -6, -6);
     assert!(garrison::attempt(&mut w, u, hut));
     glasnost_sim::tick::step(&mut w);
     assert_eq!(garrison::count(&w, hut), 1);

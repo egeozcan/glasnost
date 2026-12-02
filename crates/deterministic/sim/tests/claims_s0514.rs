@@ -16,7 +16,7 @@ fn two() -> (
     glasnost_sim::world::ObjectId,
 ) {
     let mut w = world(|_| {});
-    let victim = spawn(&mut w, Kind::Vehicle, "VICT", 1, at(0, 0));
+    let victim = spawn(&mut w, Kind::Vehicle, "QUARRY", 1, at(0, 0));
     let a = attacker(&mut w, "ERASER", 0, at(-12, -12));
     (w, a, victim)
 }
@@ -40,7 +40,7 @@ fn an_erasing_lock_removes_the_target_after_the_stated_updates() {
 #[test]
 fn erasure_does_not_damage_the_target() {
     let (mut w, a, v) = two();
-    let b = spawn(&mut w, Kind::Vehicle, "VICT", 1, at(1, 0));
+    let b = spawn(&mut w, Kind::Vehicle, "QUARRY", 1, at(1, 0));
     erase(&mut w, a, v);
     run_to(&mut w, 20);
     assert_eq!(health(&w, v), 100);
@@ -110,8 +110,8 @@ fn the_last_release_forgets_the_progress() {
 // spec: S-0514 claim 7 (the contributors are the leader and the 51 most recent joiners: E12, the oldest joiner of 53 attackers does not contribute)
 #[test]
 fn only_the_leader_and_the_newest_51_joiners_contribute() {
-    let mut w = world(|r| r.sim.vehicles.get_mut("VICT").unwrap().strength = Some(1_000_000));
-    let v = spawn(&mut w, Kind::Vehicle, "VICT", 1, at(0, 0));
+    let mut w = world(|r| r.sim.vehicles.get_mut("QUARRY").unwrap().strength = Some(1_000_000));
+    let v = spawn(&mut w, Kind::Vehicle, "QUARRY", 1, at(0, 0));
     // 53 attackers: the leader and 52 joiners; joiner 1 is the oldest and is left out.
     let ids: Vec<_> = (0..53)
         .map(|i| attacker(&mut w, "ERASER", 0, at(-15 + i % 10, -15 + i / 10)))
@@ -180,8 +180,8 @@ fn a_target_in_the_air_is_not_locked() {
 // spec: S-0514 claim 3 (E4: a target type that is not erasable is not locked)
 #[test]
 fn a_type_that_is_not_warpable_is_refused() {
-    let mut w = world(|r| r.sim.vehicles.get_mut("VICT").unwrap().warpable = Some(false));
-    let v = spawn(&mut w, Kind::Vehicle, "VICT", 1, at(0, 0));
+    let mut w = world(|r| r.sim.vehicles.get_mut("QUARRY").unwrap().warpable = Some(false));
+    let v = spawn(&mut w, Kind::Vehicle, "QUARRY", 1, at(0, 0));
     let a = attacker(&mut w, "ERASER", 0, at(-12, -12));
     erase(&mut w, a, v);
     assert!(!erased(&w, v));
@@ -213,12 +213,12 @@ fn a_vehicle_in_its_factory_is_refused() {
         r.registries
             .entry("buildings".into())
             .or_default()
-            .push("WFAC".into());
-        r.sim.buildings.insert("WFAC".into(), f);
+            .push("WAGONWORKS".into());
+        r.sim.buildings.insert("WAGONWORKS".into(), f);
     });
-    let factory = spawn(&mut w, Kind::Building, "WFAC", 1, at(0, 0));
+    let factory = spawn(&mut w, Kind::Building, "WAGONWORKS", 1, at(0, 0));
     assert!(glasnost_sim::econ::release::vehicle_factory(&w, factory));
-    let v = spawn(&mut w, Kind::Vehicle, "VICT", 1, at(0, 0));
+    let v = spawn(&mut w, Kind::Vehicle, "QUARRY", 1, at(0, 0));
     w.obj_mut(v).unwrap().contact = Some(factory);
     let a = attacker(&mut w, "ERASER", 0, at(-12, -12));
     erase(&mut w, a, v);
@@ -234,7 +234,7 @@ fn a_vehicle_in_contact_with_a_building_that_is_no_factory_is_locked() {
     let mut w = world(|_| {});
     let tower = spawn(&mut w, Kind::Building, "TOWER", 1, at(0, 0));
     assert!(!glasnost_sim::econ::release::vehicle_factory(&w, tower));
-    let v = spawn(&mut w, Kind::Vehicle, "VICT", 1, at(0, 0));
+    let v = spawn(&mut w, Kind::Vehicle, "QUARRY", 1, at(0, 0));
     w.obj_mut(v).unwrap().contact = Some(tower);
     let a = attacker(&mut w, "ERASER", 0, at(-12, -12));
     erase(&mut w, a, v);
@@ -250,7 +250,7 @@ fn a_locked_firer_cannot_lock_and_loses_its_beam() {
     let mut w = world(|_| {});
     let a = attacker(&mut w, "ERASER", 0, at(-12, -12));
     let b = attacker(&mut w, "ERASER2", 1, at(12, 12));
-    let v = spawn(&mut w, Kind::Vehicle, "VICT", 1, at(0, 0));
+    let v = spawn(&mut w, Kind::Vehicle, "QUARRY", 1, at(0, 0));
     erase(&mut w, a, v);
     assert!(temporal::holds(&w, a, v));
     // b locks a: a's own beam lets go.
@@ -293,8 +293,8 @@ fn an_erased_vehicle_stops() {
 #[test]
 fn the_firing_check_answers_rearming_while_holding() {
     use glasnost_sim::combat::check::{Answer, check};
-    let mut w = world(|r| r.sim.vehicles.get_mut("VICT").unwrap().strength = Some(100_000));
-    let v = spawn(&mut w, Kind::Vehicle, "VICT", 1, at(0, 0));
+    let mut w = world(|r| r.sim.vehicles.get_mut("QUARRY").unwrap().strength = Some(100_000));
+    let v = spawn(&mut w, Kind::Vehicle, "QUARRY", 1, at(0, 0));
     let a = attacker(&mut w, "ERASER", 0, at(-12, -12));
     testkit::run(&mut w, 60);
     let t = glasnost_sim::world::Target::Object(v);
@@ -307,8 +307,8 @@ fn the_firing_check_answers_rearming_while_holding() {
 // spec: S-0514 claim 14 (E10 part a: an attached attacker lets go on arriving in a new cell)
 #[test]
 fn a_new_cell_lets_the_beam_go() {
-    let mut w = world(|r| r.sim.vehicles.get_mut("VICT").unwrap().strength = Some(100_000));
-    let v = spawn(&mut w, Kind::Vehicle, "VICT", 1, at(0, 0));
+    let mut w = world(|r| r.sim.vehicles.get_mut("QUARRY").unwrap().strength = Some(100_000));
+    let v = spawn(&mut w, Kind::Vehicle, "QUARRY", 1, at(0, 0));
     let a = attacker(&mut w, "ERASER", 0, at(-12, -12));
     erase(&mut w, a, v);
     run_to(&mut w, 10);
@@ -361,7 +361,7 @@ fn removal_detaches_beams() {
     glasnost_sim::objects::remove(&mut w, v);
     assert!(w.temporal.beams.is_empty() && w.temporal.locks.is_empty());
     // An attacker removed from play lets its beam go.
-    let v2 = spawn(&mut w, Kind::Vehicle, "VICT", 1, at(0, 0));
+    let v2 = spawn(&mut w, Kind::Vehicle, "QUARRY", 1, at(0, 0));
     erase(&mut w, a, v2);
     glasnost_sim::objects::remove(&mut w, a);
     assert!(!erased(&w, v2));

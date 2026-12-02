@@ -4,7 +4,7 @@
 //! house, can be garrisoned and is not being erased. The repairable and
 //! not-vehicle-like tests apply in both cases. On the synthetic rules of
 //! `structures_common` plus NOFIX (HUT whose type is not repairable) and
-//! VHUT (HUT1 that undeploys into a vehicle, so vehicle-like); no game data.
+//! VANHUT (HUT1 that undeploys into a vehicle, so vehicle-like); no game data.
 
 mod structures_common;
 
@@ -18,10 +18,10 @@ fn rules() -> glasnost_rules::schema::Ruleset {
     let mut r = ruleset();
     let mut nofix = r.sim.buildings["HUT"].clone();
     nofix.repairable = Some(false);
-    // A vehicle-like building is 1 × 1 (S-0214 Terms), so VHUT starts from HUT1.
+    // A vehicle-like building is 1 × 1 (S-0214 Terms), so VANHUT starts from HUT1.
     let mut vhut = r.sim.buildings["HUT1"].clone();
     vhut.undeploys_into = Some("CART".into());
-    for (n, b) in [("NOFIX", nofix), ("VHUT", vhut)] {
+    for (n, b) in [("NOFIX", nofix), ("VANHUT", vhut)] {
         r.registries.get_mut("buildings").unwrap().push(n.into());
         r.sim.buildings.insert(n.into(), b);
     }
@@ -62,7 +62,7 @@ fn engineer_over_in(name: &str, owner: u8, erased: bool, ally_civ: bool) -> Acti
         w.houses[0].allies = vec![A, glasnost_sim::world::HouseId(2)];
     }
     let b = put(&mut w, Kind::Building, name, owner, 0, 0);
-    let e = put(&mut w, Kind::Infantry, "ENGI", 0, 6, 6);
+    let e = put(&mut w, Kind::Infantry, "ENGINEER", 0, 6, 6);
     let full = w.obj(b).unwrap().health;
     w.obj_mut(b).unwrap().health = full / 2;
     until(&mut w, 10, |w| w.tick >= 4);
@@ -96,7 +96,7 @@ fn a_passive_neutral_building_that_is_vehicle_like_is_not_engineer_friendly() {
         "control: row I6"
     );
     assert_ne!(
-        engineer_over("VHUT", 2, false),
+        engineer_over("VANHUT", 2, false),
         Action::RepairBuilding,
         "a vehicle-like building is not engineer-friendly"
     );

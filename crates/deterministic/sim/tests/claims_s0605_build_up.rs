@@ -35,12 +35,12 @@ fn add(r: &mut Ruleset, name: &str, f: impl FnOnce(&mut BuildingType)) {
     r.sim.buildings.insert(name.into(), t);
 }
 
-/// The combat ruleset with BIO (an infantry absorber), GRIND (a
+/// The combat ruleset with BIOREACTOR (an infantry absorber), GRIND (a
 /// recycler), DEPOT (a repair depot), PAD (a reload pad with one docking
 /// place) and FLYER (an aircraft that docks at PAD).
 fn rules() -> Ruleset {
     let mut r = testkit::combat_ruleset();
-    add(&mut r, "BIO", |t| {
+    add(&mut r, "BIOREACTOR", |t| {
         t.infantry_absorb = Some(true);
         t.passengers = Some(3);
         t.size_limit = Some(Decimal("1".into()));
@@ -105,7 +105,7 @@ struct Scene {
 fn handed_over_at(in_window: bool) -> Scene {
     let mut w = testkit::game_with(&rules(), SIZE, 7);
     testkit::run(&mut w, 2);
-    let bio = placed(&mut w, "BIO", -8, -6);
+    let bio = placed(&mut w, "BIOREACTOR", -8, -6);
     let grind = placed(&mut w, "GRIND", 6, -6);
     let depot = placed(&mut w, "DEPOT", -8, 4);
     let pad = placed(&mut w, "PAD", 6, 4);

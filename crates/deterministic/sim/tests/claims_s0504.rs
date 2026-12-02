@@ -82,8 +82,8 @@ fn ship() -> UnitType {
 /// - ships SKIFF (surface), LIGHT (weight below the sinking weight),
 ///   DIVER (underwater, cloakable), DEEP (underwater, not cloakable),
 ///   SCOW (no weight);
-/// - HOVER (the hovering locomotor), AMPHI (amphibious zone);
-/// - buildings NAVYARD (naval vehicle factory with the repair flag, its
+/// - HOVER (the hovering locomotor), AMPHIBIOUS (amphibious zone);
+/// - buildings NAVALDOCK (naval vehicle factory with the repair flag, its
 ///   sole docking displacement to the cell (2, 1) from its top-left) and
 ///   DEPOT (land, repair flag);
 /// - the game-wide wake animation `Ripple`.
@@ -126,7 +126,7 @@ fn rules() -> Ruleset {
         ("DEEP", deep),
         ("SCOW", scow),
         ("HOVER", hover),
-        ("AMPHI", amphi),
+        ("AMPHIBIOUS", amphi),
     ] {
         r.sim.vehicles.insert(n.into(), u);
         push(&mut r, "vehicles", n);
@@ -159,9 +159,9 @@ fn rules() -> Ruleset {
         ..yard.clone()
     };
     depot.econ.docking_offsets = None;
-    r.sim.buildings.insert("NAVYARD".into(), yard);
+    r.sim.buildings.insert("NAVALDOCK".into(), yard);
     r.sim.buildings.insert("DEPOT".into(), depot);
-    push(&mut r, "buildings", "NAVYARD");
+    push(&mut r, "buildings", "NAVALDOCK");
     push(&mut r, "buildings", "DEPOT");
     r
 }
@@ -786,11 +786,11 @@ fn claim_6_underwater_vessel() {
 #[test]
 fn claim_7_naval_match() {
     let mut w = world(rules());
-    let yard = at(&mut w, "NAVYARD", 0, -8, -6);
+    let yard = at(&mut w, "NAVALDOCK", 0, -8, -6);
     let depot = at(&mut w, "DEPOT", 0, 13, 0);
     let skiff = at(&mut w, "SKIFF", 0, 0, 0);
     let cart = at(&mut w, "CART", 0, 13, 4);
-    let amphi = at(&mut w, "AMPHI", 0, 0, 2);
+    let amphi = at(&mut w, "AMPHIBIOUS", 0, 0, 2);
     assert!(!naval::naval_match_refuses(&w, yard, skiff));
     assert!(
         naval::naval_match_refuses(&w, yard, cart),
@@ -813,11 +813,11 @@ fn claim_7_other_amphibious_zones_match_the_flag() {
         MovementZone::AmphibiousDestroyer,
     ] {
         let mut r = rules();
-        r.sim.vehicles.get_mut("AMPHI").unwrap().movement_zone = Some(z);
+        r.sim.vehicles.get_mut("AMPHIBIOUS").unwrap().movement_zone = Some(z);
         let mut w = world(r);
-        let yard = at(&mut w, "NAVYARD", 0, -8, -6);
+        let yard = at(&mut w, "NAVALDOCK", 0, -8, -6);
         let depot = at(&mut w, "DEPOT", 0, 13, 0);
-        let amphi = at(&mut w, "AMPHI", 0, 0, 2);
+        let amphi = at(&mut w, "AMPHIBIOUS", 0, 0, 2);
         assert!(
             naval::naval_match_refuses(&w, yard, amphi),
             "{z:?} at a naval yard"
@@ -886,7 +886,7 @@ fn claim_8_waiting_gate() {
 fn produce_ship() -> (World, ObjectId, ObjectId) {
     let mut w = world(rules());
     // The yard on the lake's west water, its rally point in open water.
-    let yard = at(&mut w, "NAVYARD", 0, -8, -6);
+    let yard = at(&mut w, "NAVALDOCK", 0, -8, -6);
     w.obj_mut(yard).unwrap().guard_spot = Some(Target::Cell(cell(-2, -4)));
     open(&mut w);
     w.houses[0].credits = 10_000;
@@ -1004,7 +1004,7 @@ fn rocket(speed: i32) -> UnitType {
 
 /// The naval ruleset with a ship-borne spawner VESSEL: `spawns` slots of
 /// `n`, the spawner weapon Launch (range 30 cells); `missile` adds the set-B
-/// rocket type RKB and its game-wide settings.
+/// rocket type ROCKETB and its game-wide settings.
 fn spawner_rules(spawns: &str, n: i32, missile: bool) -> Ruleset {
     let mut r = rules();
     let mut v = ship();
@@ -1034,13 +1034,13 @@ fn spawner_rules(spawns: &str, n: i32, missile: bool) -> Ruleset {
         },
     );
     if missile {
-        r.sim.aircraft.insert("RKB".into(), rocket(40));
+        r.sim.aircraft.insert("ROCKETB".into(), rocket(40));
         r.registries
             .entry("aircraft".into())
             .or_default()
-            .push("RKB".into());
+            .push("ROCKETB".into());
         let g = &mut r.sim.general;
-        g.d_misl_type = Some("RKB".into());
+        g.d_misl_type = Some("ROCKETB".into());
         g.d_misl_pitch_final = dec("0.5");
         g.d_misl_turn_rate = dec("0.2");
         g.d_misl_pause_frames = Some(3);
@@ -1049,9 +1049,9 @@ fn spawner_rules(spawns: &str, n: i32, missile: bool) -> Ruleset {
         g.d_misl_acceleration = dec("2.5");
         g.d_misl_damage = Some(200);
         g.d_misl_elite_damage = Some(250);
-        g.d_misl_warhead = Some("RKW".into());
+        g.d_misl_warhead = Some("ROCKETHEAD".into());
         r.sim.warheads.insert(
-            "RKW".into(),
+            "ROCKETHEAD".into(),
             glasnost_rules::sim::WarheadType {
                 cell_spread: dec("2"),
                 percent_at_max: dec("0.5"),
@@ -1083,7 +1083,7 @@ fn spawner_rules(spawns: &str, n: i32, missile: bool) -> Ruleset {
 // spec: S-0504 claims 1 and 3, S-0506 claims 1 to 9 and 15 to 19 (end to end, set B on the ship locomotor: a ship-borne launcher ordered by a click launches its two missiles, which fly onto and damage the target; the ship stays on water)
 #[test]
 fn ship_borne_set_b_launcher_attacks() {
-    let mut w = world(spawner_rules("RKB", 2, true));
+    let mut w = world(spawner_rules("ROCKETB", 2, true));
     let vessel = at(&mut w, "VESSEL", 0, 0, 0);
     let cart = at(&mut w, "CART", 1, 12, 2);
     open(&mut w);
@@ -1208,7 +1208,7 @@ fn click_attack_as(w: &mut World, house: HouseId, actor: ObjectId, target: Objec
 // spec: S-0504 claims 1 and 3, S-0506 claims 1 to 9 and 15 to 19, S-0501 claims 35 and 36 (end to end: a missile ship and a carrier ship of two houses fight across the lake; the missiles damage the carrier, the carrier's aircraft fly out and damage the missile ship, and both ships stay on water)
 #[test]
 fn carrier_and_missile_ship_fight() {
-    let mut r = spawner_rules("RKB", 2, true);
+    let mut r = spawner_rules("ROCKETB", 2, true);
     let wasp = UnitType {
         strength: Some(60),
         speed: Some(12),
@@ -1276,7 +1276,7 @@ fn claim_12_yard_docking_point() {
     let mut r = rules();
     r.sim.buildings.get_mut("DEPOT").unwrap().econ.weeder = Some(true);
     let mut w = world(r);
-    let yard = at(&mut w, "NAVYARD", 0, -4, -4);
+    let yard = at(&mut w, "NAVALDOCK", 0, -4, -4);
     let depot = at(&mut w, "DEPOT", 0, 5, 7);
     let skiff = at(&mut w, "SKIFF", 0, -8, 0);
     assert_eq!(naval::yard_docking_point(&w, yard), None);
@@ -1290,14 +1290,14 @@ fn claim_12_yard_docking_point() {
     assert_eq!(glasnost_sim::depot::docking_point(&w, depot, skiff), want);
 }
 
-/// A damaged SKIFF clicked onto a repairing NAVYARD on the lake, run until
+/// A damaged SKIFF clicked onto a repairing NAVALDOCK on the lake, run until
 /// it is docked asleep at the yard's docking point.
 fn ship_docked_at_yard() -> (World, ObjectId, ObjectId) {
     let mut w = world(rules());
     for h in &mut w.houses {
         h.credits = 10_000;
     }
-    let yard = at(&mut w, "NAVYARD", 0, 5, 3);
+    let yard = at(&mut w, "NAVALDOCK", 0, 5, 3);
     let skiff = at(&mut w, "SKIFF", 0, -4, 0);
     w.obj_mut(skiff).unwrap().health = 200;
     open(&mut w);

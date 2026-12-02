@@ -27,7 +27,7 @@ fn veh(sight: i32) -> UnitType {
 }
 
 /// Vehicles EYE1 … EYE12 (sight fields 1 … 12); buildings TOWER (sight 4),
-/// BIGTOWER (3 × 3, sight 2), GAP (gap generator, radius 3), SAT (spy
+/// BIGTOWER (3 × 3, sight 2), GAP (gap generator, radius 3), SATELLITE (spy
 /// satellite).
 fn rules() -> Ruleset {
     let mut r = testkit::ruleset();
@@ -41,7 +41,7 @@ fn rules() -> Ruleset {
     vs_extra(&mut r);
     r.registries.insert(
         "buildings".into(),
-        ["TOWER", "BIGTOWER", "GAP", "SAT", "BEACON"]
+        ["TOWER", "BIGTOWER", "GAP", "SATELLITE", "BEACON"]
             .iter()
             .map(|s| s.to_string())
             .collect(),
@@ -63,20 +63,20 @@ fn rules() -> Ruleset {
     r.sim.buildings.insert("GAP".into(), gap);
     let mut sat = b([1, 1], 0);
     sat.econ.spy_sat = Some(true);
-    r.sim.buildings.insert("SAT".into(), sat);
+    r.sim.buildings.insert("SATELLITE".into(), sat);
     let mut beacon = b([1, 1], 3);
     beacon.econ.reveal_to_all = Some(true);
     r.sim.buildings.insert("BEACON".into(), beacon);
     r
 }
 
-/// EYE0 (sight 0) and EYENEG (sight -1).
+/// EYE0 (sight 0) and EYENEGATIVE (sight -1).
 fn vs_extra(r: &mut Ruleset) {
     let vs = r.registries.get_mut("vehicles").unwrap();
     vs.push("EYE0".into());
-    vs.push("EYENEG".into());
+    vs.push("EYENEGATIVE".into());
     r.sim.vehicles.insert("EYE0".into(), veh(0));
-    r.sim.vehicles.insert("EYENEG".into(), veh(-1));
+    r.sim.vehicles.insert("EYENEGATIVE".into(), veh(-1));
 }
 
 fn game(r: &Ruleset) -> World {
@@ -454,7 +454,7 @@ fn claim_11_gap_radius_wrap() {
 #[test]
 fn claim_15_spy_satellite_reveal_and_recover() {
     let mut w = game(&rules());
-    let sat = spawn(&mut w, Kind::Building, "SAT", 0, -10, -10);
+    let sat = spawn(&mut w, Kind::Building, "SATELLITE", 0, -10, -10);
     step(&mut w);
     step(&mut w);
     assert!(shroud::spy_satellite_active(&w, A));
@@ -478,7 +478,7 @@ fn claim_15_satellite_and_gap() {
     spawn(&mut w, Kind::Building, "GAP", 1, 8, 8);
     step(&mut w);
     step(&mut w);
-    spawn(&mut w, Kind::Building, "SAT", 0, -10, -10);
+    spawn(&mut w, Kind::Building, "SATELLITE", 0, -10, -10);
     step(&mut w);
     step(&mut w);
     assert!(shroud::explored(&w, A, c(-5, 5)));
@@ -845,7 +845,7 @@ fn shroud_state_round_trips() {
 // spec: S-0409 claim 6 (a radius of 0 reveals nothing; our engine also reveals nothing for a negative radius)
 #[test]
 fn claim_6_zero_and_negative_radius() {
-    for name in ["EYE0", "EYENEG"] {
+    for name in ["EYE0", "EYENEGATIVE"] {
         let mut w = game(&rules());
         spawn(&mut w, Kind::Vehicle, name, 0, 0, 0);
         step(&mut w);
@@ -918,7 +918,7 @@ fn claim_14_shared_state_waits_for_last_field() {
     );
     step(&mut w);
     step(&mut w);
-    spawn(&mut w, Kind::Building, "SAT", 0, 0, 0);
+    spawn(&mut w, Kind::Building, "SATELLITE", 0, 0, 0);
     step(&mut w);
     step(&mut w);
     assert!(shroud::spy_satellite_active(&w, A));
@@ -944,7 +944,7 @@ fn claim_21_shared_state_in_whole_map_operations() {
     step(&mut w);
     step(&mut w);
     assert!(!shroud::explored(&w, A, off));
-    let sat = spawn(&mut w, Kind::Building, "SAT", 0, 0, 0);
+    let sat = spawn(&mut w, Kind::Building, "SATELLITE", 0, 0, 0);
     step(&mut w);
     step(&mut w);
     assert!(shroud::spy_satellite_active(&w, A));
@@ -953,7 +953,7 @@ fn claim_21_shared_state_in_whole_map_operations() {
     step(&mut w);
     assert!(!shroud::spy_satellite_active(&w, A));
     assert!(!shroud::explored(&w, A, off), "loss");
-    let sat = spawn(&mut w, Kind::Building, "SAT", 0, 0, 0);
+    let sat = spawn(&mut w, Kind::Building, "SATELLITE", 0, 0, 0);
     step(&mut w);
     step(&mut w);
     glasnost_sim::objects::remove(&mut w, gap);
@@ -975,7 +975,7 @@ fn claim_21_shared_state_in_whole_map_operations() {
 #[test]
 fn claim_15_satellite_after_defeat() {
     let mut w = game(&rules());
-    let sat = spawn(&mut w, Kind::Building, "SAT", 0, -10, -10);
+    let sat = spawn(&mut w, Kind::Building, "SATELLITE", 0, -10, -10);
     step(&mut w);
     step(&mut w);
     assert!(shroud::spy_satellite_active(&w, A));
@@ -991,8 +991,8 @@ fn claim_15_satellite_after_defeat() {
 #[test]
 fn claim_15_satellite_lost_by_the_defeat_itself() {
     let mut w = game(&rules());
-    // SAT has no power value: its loss changes neither power total.
-    let sat = spawn(&mut w, Kind::Building, "SAT", 0, -10, -10);
+    // SATELLITE has no power value: its loss changes neither power total.
+    let sat = spawn(&mut w, Kind::Building, "SATELLITE", 0, -10, -10);
     spawn(&mut w, Kind::Vehicle, "EYE1", 1, 8, 0);
     step(&mut w);
     step(&mut w);

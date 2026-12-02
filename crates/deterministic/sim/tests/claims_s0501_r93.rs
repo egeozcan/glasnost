@@ -27,7 +27,7 @@ fn push(r: &mut Ruleset, reg: &str, n: &str) {
 }
 
 /// A flying, landable aircraft type with weapon `weapon` and `ammo`
-/// rounds, docking at APAD, of raw speed `speed`.
+/// rounds, docking at AIRSTRIP, of raw speed `speed`.
 fn flyer(weapon: Option<&str>, ammo: i32, speed: i32) -> UnitType {
     let mut u = UnitType {
         strength: Some(200),
@@ -42,11 +42,11 @@ fn flyer(weapon: Option<&str>, ammo: i32, speed: i32) -> UnitType {
     };
     u.combat.ammo = Some(ammo);
     u.econ.landable = Some(true);
-    u.econ.dock = Some(vec!["APAD".into()]);
+    u.econ.dock = Some(vec!["AIRSTRIP".into()]);
     u
 }
 
-/// The ruleset: the pad APAD (an aircraft factory, helipad and reload pad
+/// The ruleset: the pad AIRSTRIP (an aircraft factory, helipad and reload pad
 /// with one docking place); JET (armed, weapon Agm, 2 rounds, not
 /// pad-bound); SCOUT (unarmed, not pad-bound); BOUND (unarmed, pad-bound,
 /// raw speed 30, so a converted speed of 76 and no stall); SLOW (as BOUND
@@ -64,8 +64,8 @@ fn rules() -> Ruleset {
     pad.helipad = Some(true);
     pad.econ.unit_reload = Some(true);
     pad.econ.number_of_docks = Some(1);
-    push(&mut r, "buildings", "APAD");
-    r.sim.buildings.insert("APAD".into(), pad);
+    push(&mut r, "buildings", "AIRSTRIP");
+    r.sim.buildings.insert("AIRSTRIP".into(), pad);
     r.sim.weapons.insert(
         "Agm".into(),
         WeaponType {
@@ -171,10 +171,10 @@ fn move_to(w: &mut World, a: ObjectId, c: CellXY) {
     ));
 }
 
-/// Builds `name` at a fresh APAD of house 0; returns (world, pad, aircraft).
+/// Builds `name` at a fresh AIRSTRIP of house 0; returns (world, pad, aircraft).
 fn built(r: &Ruleset, name: &str) -> (World, ObjectId, ObjectId) {
     let mut w = game(r);
-    let k = building(&mut w, "APAD", 0, 0, 0);
+    let k = building(&mut w, "AIRSTRIP", 0, 0, 0);
     ready(&mut w);
     set_credits(&mut w, 0, 100_000);
     let a = build_one(&mut w, name);
@@ -223,7 +223,7 @@ fn spent_jet(w: &mut World, dx: i32, dy: i32) -> ObjectId {
 #[test]
 fn claim_24_an_ordered_enter_makes_the_contact_at_the_acceptance() {
     let mut w = game(&rules());
-    let k = building(&mut w, "APAD", 0, 0, 0);
+    let k = building(&mut w, "AIRSTRIP", 0, 0, 0);
     ready(&mut w);
     let a = put(&mut w, "SCOUT", 8, 0);
     w.tick = w.tick.max(w.orders_blocked_through + 1);
@@ -252,7 +252,7 @@ fn claim_24_an_ordered_enter_makes_the_contact_at_the_acceptance() {
 #[test]
 fn claim_24_a_move_onto_the_pad_makes_no_contact() {
     let mut w = game(&rules());
-    let k = building(&mut w, "APAD", 0, 0, 0);
+    let k = building(&mut w, "AIRSTRIP", 0, 0, 0);
     ready(&mut w);
     let a = put(&mut w, "SCOUT", 8, 0);
     let c = w.obj(k).unwrap().pos.cell();
@@ -267,7 +267,7 @@ fn claim_24_a_move_onto_the_pad_makes_no_contact() {
 #[test]
 fn claims_18_and_24_the_second_fall_back_makes_the_contact() {
     let mut w = game(&rules());
-    let k = building(&mut w, "APAD", 0, 0, 0);
+    let k = building(&mut w, "AIRSTRIP", 0, 0, 0);
     ready(&mut w);
     let a = spent_jet(&mut w, 8, 0);
     process::fall_back(&mut w, a, false);
@@ -434,7 +434,7 @@ fn claim_49_the_request_on_a_building_makes_the_contact_only_through_the_scatter
         let mut r = rules();
         scatter_prop(&mut r, &GATED, set);
         let mut w = game(&r);
-        let k = building(&mut w, "APAD", 0, -8, 0);
+        let k = building(&mut w, "AIRSTRIP", 0, -8, 0);
         let hut = building(&mut w, "HUT", 1, 6, 6);
         ready(&mut w);
         let hc = w.obj(hut).unwrap().pos.cell();
@@ -558,7 +558,7 @@ fn quirk_unarmed_pad_bound_hover_changes_nothing_for_a_type_that_is_not_landable
         let mut r = rules();
         r.globals.quirks.unarmed_pad_bound_hover = hover;
         let mut w = game(&r);
-        building(&mut w, "APAD", 0, 0, 0);
+        building(&mut w, "AIRSTRIP", 0, 0, 0);
         ready(&mut w);
         let a = put(&mut w, "NOLAND", 10, 0);
         move_to(&mut w, a, testkit::mid(SIZE, -10, 0));
@@ -582,7 +582,7 @@ fn quirk_unarmed_pad_bound_hover_changes_nothing_for_a_type_that_is_not_landable
 #[test]
 fn claim_6_a_stall_in_the_flight_points_cell_starts_no_landing() {
     let mut w = game(&rules());
-    building(&mut w, "APAD", 0, 8, 8);
+    building(&mut w, "AIRSTRIP", 0, 8, 8);
     ready(&mut w);
     let a = put(&mut w, "SLOW", 4, 0);
     let p = testkit::mid(SIZE, -4, 0);
@@ -614,7 +614,7 @@ fn claim_6_a_stall_in_the_flight_points_cell_starts_no_landing() {
 #[test]
 fn claim_50_a_type_that_is_not_landable_stops_short_at_height_0() {
     let mut w = game(&rules());
-    building(&mut w, "APAD", 0, 8, 8);
+    building(&mut w, "AIRSTRIP", 0, 8, 8);
     ready(&mut w);
     // spec: S-0204 claim 8 (map east: facing 16384)
     let a = testkit::spawn(

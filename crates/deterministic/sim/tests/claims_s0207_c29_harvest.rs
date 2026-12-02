@@ -30,9 +30,9 @@ fn claim_29_the_connection_test_reads_the_track_target_not_the_destination() {
             }
         }
     });
-    let near = place_building(&mut w, "REFN", 0, at(-6, -1));
-    let far = place_building(&mut w, "REFN", 0, at(8, -1));
-    let h = place_vehicle(&mut w, "HARV", 0, at(0, 0), 0);
+    let near = place_building(&mut w, "REFINERY", 0, at(-6, -1));
+    let far = place_building(&mut w, "REFINERY", 0, at(8, -1));
+    let h = place_vehicle(&mut w, "HARVESTER", 0, at(0, 0), 0);
     while orders::blocked(&w) {
         glasnost_sim::tick::step(&mut w);
     }

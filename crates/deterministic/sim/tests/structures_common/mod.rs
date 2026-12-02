@@ -68,9 +68,9 @@ fn walker(strength: i32) -> UnitType {
 /// The ruleset of the garrison tests.
 ///
 /// Buildings: HUT (2 × 2, civilian tech level −1, capacity 3), HUT1 (1 × 1,
-/// −1, capacity 3), HUT3 (3 × 2, −1, capacity 3), MIL (2 × 2, tech level 5,
+/// −1, capacity 3), HUT3 (3 × 2, −1, capacity 3), MILITIA (2 × 2, tech level 5,
 /// capacity 3), NEG (1 × 1, −1, capacity −1), ZERO (1 × 1, −1, capacity 0),
-/// PLAIN (not garrisonable). Infantry: GARRI (occupier, occupying weapon
+/// PLAIN (not garrisonable). Infantry: GARRISONER (occupier, occupying weapon
 /// OccGun), ELITE (occupier with an elite occupying weapon), BARE (occupier
 /// without an occupying weapon, primary Rifle), ASSAULT (assaulter), BOTH
 /// (both marks) and the testkit's WALKER. Country Civland is of the
@@ -80,16 +80,45 @@ pub fn ruleset() -> Ruleset {
     r.registries.insert(
         "buildings".into(),
         [
-            "HUT", "HUT1", "HUT3", "MIL", "NEG", "ZERO", "PLAIN", "TOWER", "TARGET", "NOCAP",
-            "VLIKE", "HUTB", "RADARB", "POWERB", "LABB", "SWB", "BANK", "WARF", "BARR", "NAVYB",
-            "AIRF", "RLAB", "PLAB", "BANKF",
+            "HUT",
+            "HUT1",
+            "HUT3",
+            "MILITIA",
+            "NEG",
+            "ZERO",
+            "PLAIN",
+            "TOWER",
+            "TARGET",
+            "NOCAP",
+            "VEHICLELIKE",
+            "HUTB",
+            "RADARB",
+            "POWERB",
+            "LABB",
+            "SUPERWEAPONBASE",
+            "BANK",
+            "WARSHOP",
+            "DRILLHALL",
+            "NAVYB",
+            "AIRF",
+            "RAYLAB",
+            "PLAINLAB",
+            "BANKF",
         ]
         .iter()
         .map(|s| s.to_string())
         .collect(),
     );
     for n in [
-        "GARRI", "ELITE", "BARE", "ASSAULT", "BOTH", "ENGI", "SPYX", "ENGSPY", "ENGOCC",
+        "GARRISONER",
+        "ELITE",
+        "BARE",
+        "ASSAULT",
+        "BOTH",
+        "ENGINEER",
+        "SPYX",
+        "ENGINEERSPY",
+        "ENGINEEROCCUPANT",
     ] {
         r.registries
             .get_mut("infantry")
@@ -141,7 +170,7 @@ pub fn ruleset() -> Ruleset {
     s.buildings.insert("HUT".into(), hut(2, 2, 3, Some(-1)));
     s.buildings.insert("HUT1".into(), hut(1, 1, 3, Some(-1)));
     s.buildings.insert("HUT3".into(), hut(3, 2, 3, Some(-1)));
-    s.buildings.insert("MIL".into(), hut(2, 2, 3, Some(5)));
+    s.buildings.insert("MILITIA".into(), hut(2, 2, 3, Some(5)));
     s.buildings.insert("NEG".into(), hut(1, 1, -1, Some(-1)));
     s.buildings.insert("ZERO".into(), hut(1, 1, 0, Some(-1)));
     let mut plain = building(1, 1);
@@ -157,7 +186,7 @@ pub fn ruleset() -> Ruleset {
         u
     };
     s.infantry
-        .insert("GARRI".into(), occupier(Some("OccGun"), None));
+        .insert("GARRISONER".into(), occupier(Some("OccGun"), None));
     s.infantry.insert(
         "ELITE".into(),
         occupier(Some("OccGun"), Some("EliteOccGun")),
@@ -175,7 +204,7 @@ pub fn ruleset() -> Ruleset {
     if let Some(u) = s.infantry.get_mut("WALKER") {
         u.combat.trainable = Some(true);
     }
-    // S-0509: TARGET (2 × 2, capturable), NOCAP (not capturable), VLIKE (a
+    // S-0509: TARGET (2 × 2, capturable), NOCAP (not capturable), VEHICLELIKE (a
     // 1 × 1 building that undeploys into a vehicle, capturable), HUTB (a
     // bridge repair hut).
     let mut target = building(2, 2);
@@ -187,7 +216,7 @@ pub fn ruleset() -> Ruleset {
     let mut vlike = building(1, 1);
     vlike.capturable = Some(true);
     vlike.undeploys_into = Some("CART".into());
-    s.buildings.insert("VLIKE".into(), vlike);
+    s.buildings.insert("VEHICLELIKE".into(), vlike);
     let mut hutb = building(1, 1);
     hutb.bridge_repair_hut = Some(true);
     s.buildings.insert("HUTB".into(), hutb);
@@ -206,15 +235,17 @@ pub fn ruleset() -> Ruleset {
         b(&|x| x.econ.ai_base_planning_side = Some(1)),
     );
     s.buildings.insert(
-        "SWB".into(),
-        b(&|x| x.econ.super_weapon = Some("CURT".into())),
+        "SUPERWEAPONBASE".into(),
+        b(&|x| x.econ.super_weapon = Some("CURTAIN".into())),
     );
     s.buildings
         .insert("BANK".into(), b(&|x| x.storage = Some(100)));
     s.buildings
-        .insert("WARF".into(), b(&|x| x.factory = Some("vehicle".into())));
-    s.buildings
-        .insert("BARR".into(), b(&|x| x.factory = Some("infantry".into())));
+        .insert("WARSHOP".into(), b(&|x| x.factory = Some("vehicle".into())));
+    s.buildings.insert(
+        "DRILLHALL".into(),
+        b(&|x| x.factory = Some("infantry".into())),
+    );
     s.buildings.insert(
         "NAVYB".into(),
         b(&|x| {
@@ -225,14 +256,14 @@ pub fn ruleset() -> Ruleset {
     s.buildings
         .insert("AIRF".into(), b(&|x| x.factory = Some("aircraft".into())));
     s.buildings.insert(
-        "RLAB".into(),
+        "RAYLAB".into(),
         b(&|x| {
             x.econ.radar = Some(true);
             x.econ.power = Some(50);
         }),
     );
     s.buildings
-        .insert("PLAB".into(), b(&|x| x.econ.power = Some(50)));
+        .insert("PLAINLAB".into(), b(&|x| x.econ.power = Some(50)));
     s.buildings.insert(
         "BANKF".into(),
         b(&|x| {
@@ -243,9 +274,9 @@ pub fn ruleset() -> Ruleset {
     r.registries
         .entry("superweapons".into())
         .or_default()
-        .push("CURT".into());
+        .push("CURTAIN".into());
     s.superweapons.insert(
-        "CURT".into(),
+        "CURTAIN".into(),
         glasnost_rules::sim_econ::SuperweaponType {
             kind: Some("IronCurtain".into()),
             action: Some("IronCurtain".into()),
@@ -253,22 +284,22 @@ pub fn ruleset() -> Ruleset {
             ..Default::default()
         },
     );
-    s.general.economy.build_tech = Some(vec!["LABB".into(), "RLAB".into(), "PLAB".into()]);
+    s.general.economy.build_tech = Some(vec!["LABB".into(), "RAYLAB".into(), "PLAINLAB".into()]);
     s.general.economy.spy_power_blackout = Some(100);
     let mut engi = walker(100);
     engi.engineer = Some(true);
-    s.infantry.insert("ENGI".into(), engi);
+    s.infantry.insert("ENGINEER".into(), engi);
     let mut spy = walker(100);
     spy.agent = Some(true);
     s.infantry.insert("SPYX".into(), spy);
     let mut engspy = walker(100);
     engspy.engineer = Some(true);
     engspy.agent = Some(true);
-    s.infantry.insert("ENGSPY".into(), engspy);
+    s.infantry.insert("ENGINEERSPY".into(), engspy);
     let mut engocc = walker(100);
     engocc.engineer = Some(true);
     engocc.occupier = Some(true);
-    s.infantry.insert("ENGOCC".into(), engocc);
+    s.infantry.insert("ENGINEEROCCUPANT".into(), engocc);
     s.countries.insert(
         "Civland".into(),
         Country {

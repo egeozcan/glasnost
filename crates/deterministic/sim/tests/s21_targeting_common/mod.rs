@@ -40,12 +40,12 @@ fn building(r: &mut Ruleset, name: &str, undeploys_into: Option<&str>) {
 /// rules (CRUSHER and CART armed with `Gun`, BUGGY unarmed, WALKER armed
 /// with `Rifle`, the building TOWER):
 /// - buildings `YARD` (1 × 1), `HUT` (1 × 1, undeploys into `NOSUCH`, a
-///   name no vehicle type has) and `PACK` (1 × 1, undeploys into `MCV`);
-/// - vehicles `MCV` (deploys into `YARD`) and `DEPCAR` (deploys in place,
+///   name no vehicle type has) and `PACK` (1 × 1, undeploys into `MASON`);
+/// - vehicles `MASON` (deploys into `YARD`) and `DEPLOYCAR` (deploys in place,
 ///   carries 2 passengers), both copies of BUGGY;
 /// - infantry `AREA` (secondary `Spray`, an area-fire weapon), `SPRAY`
 ///   (the spray-attack flag, primary `Spray`, secondary `Rifle`), `SPRAY2`
-///   (the spray-attack flag, primary `Rifle`, secondary `Spray`) and `DINF`
+///   (the spray-attack flag, primary `Rifle`, secondary `Spray`) and `DOGTROOPER`
 ///   (a `DeploysInto` key naming `YARD`), copies of WALKER;
 /// - clear land with the buildable flag.
 pub fn ruleset() -> Ruleset {
@@ -55,16 +55,16 @@ pub fn ruleset() -> Ruleset {
     r.sim.weapons.insert("Spray".into(), spray);
     building(&mut r, "YARD", None);
     building(&mut r, "HUT", Some("NOSUCH"));
-    building(&mut r, "PACK", Some("MCV"));
+    building(&mut r, "PACK", Some("MASON"));
     let mut mcv = r.sim.vehicles["BUGGY"].clone();
     mcv.deploys_into = Some("YARD".into());
-    register(&mut r, "vehicles", "MCV");
-    r.sim.vehicles.insert("MCV".into(), mcv);
+    register(&mut r, "vehicles", "MASON");
+    r.sim.vehicles.insert("MASON".into(), mcv);
     let mut car = r.sim.vehicles["BUGGY"].clone();
     car.is_simple_deployer = Some(true);
     car.passengers = Some(2);
-    register(&mut r, "vehicles", "DEPCAR");
-    r.sim.vehicles.insert("DEPCAR".into(), car);
+    register(&mut r, "vehicles", "DEPLOYCAR");
+    r.sim.vehicles.insert("DEPLOYCAR".into(), car);
     let walker = r.sim.infantry["WALKER"].clone();
     let mut area = walker.clone();
     area.secondary = Some("Spray".into());
@@ -82,7 +82,7 @@ pub fn ruleset() -> Ruleset {
         ("AREA", area),
         ("SPRAY", spray_a),
         ("SPRAY2", spray_b),
-        ("DINF", dinf),
+        ("DOGTROOPER", dinf),
     ] {
         register(&mut r, "infantry", name);
         r.sim.infantry.insert(name.into(), t);

@@ -31,7 +31,7 @@ fn register(r: &mut Ruleset, reg: &str, name: &str) {
 /// - OPEN: an open-topped vehicle transport with a short-range weapon, so
 ///   that it is bunker-eligible (S-0606 claim 1); BIG: a closed vehicle
 ///   transport that OPEN fits in;
-/// - MAGTROOP: an infantry type with the magnetic beam (a walking lifter);
+/// - MAGNETTROOPER: an infantry type with the magnetic beam (a walking lifter);
 /// - SLOW: a victim whose jumpjet speed is so low that it does not reach its
 ///   lifter while a test runs (claim 8's arrival ends a grip);
 /// - FLOATY: a victim that climbs fast to a great height and flies slowly,
@@ -66,7 +66,7 @@ fn rules_world() -> World {
             t.passengers = Some(4);
             t.size_limit = Some(d("3"));
         });
-        infantry(r, "MAGTROOP", |t| t.primary = Some("MagBeam".into()));
+        infantry(r, "MAGNETTROOPER", |t| t.primary = Some("MagBeam".into()));
         vehicle(r, "SLOW", |t| t.jumpjet_speed = Some(2));
         vehicle(r, "FLOATY", |t| {
             t.jumpjet_speed = Some(2);
@@ -371,7 +371,7 @@ fn an_open_topped_transport_in_a_bunker_keeps_its_riders_targets_grips_and_waves
     let mut w = rules_world();
     let b = pit(&mut w, 0);
     let t = spawn(&mut w, Kind::Vehicle, "OPEN", 0, at(4, 1));
-    let m = spawn(&mut w, Kind::Infantry, "MAGTROOP", 0, at(4, 2));
+    let m = spawn(&mut w, Kind::Infantry, "MAGNETTROOPER", 0, at(4, 2));
     let v = spawn(&mut w, Kind::Vehicle, "SLOW", 1, at(4, 9));
     transport::board(&mut w, m, t);
     beam(&mut w, m, v);
@@ -407,7 +407,7 @@ fn an_open_topped_transport_in_a_bunker_keeps_its_riders_targets_grips_and_waves
 fn riding_grip() -> (World, ObjectId, ObjectId, ObjectId) {
     let mut w = rules_world();
     let t = spawn(&mut w, Kind::Vehicle, "OPEN", 0, at(0, 0));
-    let m = spawn(&mut w, Kind::Infantry, "MAGTROOP", 0, at(0, 1));
+    let m = spawn(&mut w, Kind::Infantry, "MAGNETTROOPER", 0, at(0, 1));
     let v = spawn(&mut w, Kind::Vehicle, "SLOW", 1, at(6, 0));
     transport::board(&mut w, m, t);
     beam(&mut w, m, v);
@@ -500,7 +500,7 @@ fn a_riding_dropper_stays_the_dropper_when_its_transport_goes_inside() {
 fn a_riders_seizing_shot_in_flight_as_its_transport_goes_inside_still_seizes() {
     let mut w = rules_world();
     let t = spawn(&mut w, Kind::Vehicle, "OPEN", 0, at(0, 0));
-    let m = spawn(&mut w, Kind::Infantry, "MAGTROOP", 0, at(0, 1));
+    let m = spawn(&mut w, Kind::Infantry, "MAGNETTROOPER", 0, at(0, 1));
     let v = spawn(&mut w, Kind::Vehicle, "SLOW", 1, at(6, 0));
     let k = big(&mut w);
     transport::board(&mut w, m, t);

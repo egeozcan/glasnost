@@ -105,24 +105,24 @@ fn weapon(r: &mut Ruleset, name: &str, warhead_name: &str) {
 
 /// The rules of this file:
 /// - warhead `H`, 0 against class *light* and 1 elsewhere, with weapon `W`;
-///   warhead `PLAIN`, 1 everywhere, with weapon `Plain`; warhead `ELEC`, 1
+///   warhead `PLAIN`, 1 everywhere, with weapon `Plain`; warhead `SHOCK`, 1
 ///   everywhere and electric-charge, with weapon `Zap`;
-/// - vehicles `DEF` (primary `W`), `TARGET` (class *light*), `PLAINV`
+/// - vehicles `GUARDIAN` (primary `W`), `TARGET` (class *light*), `PLAINV`
 ///   (class *heavy*), `ZAPPER` (primary `Plain`, secondary `Zap`), `OPEN`
 ///   (an open-topped transport of 2 passengers);
-/// - infantry `GI` (primary `Plain`), `ENG` (`GI` of an engineer type),
-///   `OCC` (`GI` of an occupier type);
+/// - infantry `RIFLEMAN` (primary `Plain`), `ENGINEER` (`RIFLEMAN` of an engineer type),
+///   `OCCUPANT` (`RIFLEMAN` of an occupier type);
 /// - buildings `PILL` (garrisonable, 2 occupants), `COILB` (overpowerable)
 ///   and `HUT` (neither), all unarmed.
 fn rules() -> Ruleset {
     let mut r = testkit::combat_ruleset();
     warhead(&mut r, "H", only(LIGHT, "0"), false);
     warhead(&mut r, "PLAIN", only(LIGHT, "1"), false);
-    warhead(&mut r, "ELEC", only(LIGHT, "1"), true);
+    warhead(&mut r, "SHOCK", only(LIGHT, "1"), true);
     weapon(&mut r, "W", "H");
     weapon(&mut r, "Plain", "PLAIN");
-    weapon(&mut r, "Zap", "ELEC");
-    vehicle(&mut r, "DEF", |t| t.primary = Some("W".into()));
+    weapon(&mut r, "Zap", "SHOCK");
+    vehicle(&mut r, "GUARDIAN", |t| t.primary = Some("W".into()));
     vehicle(&mut r, "TARGET", |t| {
         t.combat.armor = Some(ArmourClass::Light)
     });
@@ -137,12 +137,12 @@ fn rules() -> Ruleset {
         t.passengers = Some(2);
         t.open_topped = Some(true);
     });
-    infantry(&mut r, "GI", |t| t.primary = Some("Plain".into()));
-    infantry(&mut r, "ENG", |t| {
+    infantry(&mut r, "RIFLEMAN", |t| t.primary = Some("Plain".into()));
+    infantry(&mut r, "ENGINEER", |t| {
         t.primary = Some("Plain".into());
         t.engineer = Some(true);
     });
-    infantry(&mut r, "OCC", |t| {
+    infantry(&mut r, "OCCUPANT", |t| {
         t.primary = Some("Plain".into());
         t.occupier = Some(true);
     });
@@ -217,7 +217,7 @@ fn kept_off_phase(w: &mut World, id: ObjectId, x: ObjectId, b: Behaviour) -> boo
 fn p9b_a_computer_owned_holder_drops_a_target_of_its_own_house_off_the_check_phase() {
     for house in [NEUTRAL, SPECIAL] {
         let mut w = game();
-        let d = put(&mut w, Kind::Vehicle, "DEF", house, -1, 0);
+        let d = put(&mut w, Kind::Vehicle, "GUARDIAN", house, -1, 0);
         let z = put(&mut w, Kind::Vehicle, "PLAINV", house, 2, 0);
         assert!(
             !kept_off_phase(&mut w, d, z, Behaviour::AreaGuard),
@@ -232,7 +232,7 @@ fn p9b_a_computer_owned_holder_drops_a_target_of_its_own_house_off_the_check_pha
 #[test]
 fn p9b_control_a_player_holder_keeps_a_target_of_its_own_house() {
     let mut w = game();
-    let d = put(&mut w, Kind::Vehicle, "DEF", ALPHA, -1, 0);
+    let d = put(&mut w, Kind::Vehicle, "GUARDIAN", ALPHA, -1, 0);
     let z = put(&mut w, Kind::Vehicle, "PLAINV", ALPHA, 2, 0);
     assert!(kept_off_phase(&mut w, d, z, Behaviour::AreaGuard));
 }
@@ -242,7 +242,7 @@ fn p9b_control_a_player_holder_keeps_a_target_of_its_own_house() {
 fn a_marked_test_house_takes_the_allied_drop() {
     let mut w = game();
     w.houses[usize::from(ALPHA)].human = false;
-    let d = put(&mut w, Kind::Vehicle, "DEF", ALPHA, -1, 0);
+    let d = put(&mut w, Kind::Vehicle, "GUARDIAN", ALPHA, -1, 0);
     let z = put(&mut w, Kind::Vehicle, "PLAINV", ALPHA, 2, 0);
     assert!(!kept_off_phase(&mut w, d, z, Behaviour::Guard));
 }
@@ -251,7 +251,7 @@ fn a_marked_test_house_takes_the_allied_drop() {
 #[test]
 fn a_computer_owned_holder_keeps_an_enemy_target() {
     let mut w = game();
-    let d = put(&mut w, Kind::Vehicle, "DEF", NEUTRAL, -1, 0);
+    let d = put(&mut w, Kind::Vehicle, "GUARDIAN", NEUTRAL, -1, 0);
     let x = put(&mut w, Kind::Vehicle, "PLAINV", BETA, 2, 0);
     assert!(!w.allied(Some(HouseId(NEUTRAL)), Some(HouseId(BETA))));
     assert!(kept_off_phase(&mut w, d, x, Behaviour::Guard));
@@ -269,7 +269,7 @@ fn the_allied_drop_is_made_in_every_behaviour() {
         Behaviour::Sabotage,
     ] {
         let mut w = game();
-        let d = put(&mut w, Kind::Vehicle, "DEF", NEUTRAL, -1, 0);
+        let d = put(&mut w, Kind::Vehicle, "GUARDIAN", NEUTRAL, -1, 0);
         let z = put(&mut w, Kind::Vehicle, "PLAINV", NEUTRAL, 2, 0);
         assert!(!kept_off_phase(&mut w, d, z, b), "{b:?}");
     }
@@ -279,7 +279,7 @@ fn the_allied_drop_is_made_in_every_behaviour() {
 #[test]
 fn the_allied_drop_takes_no_draw() {
     let mut w = game();
-    let d = put(&mut w, Kind::Vehicle, "DEF", NEUTRAL, -1, 0);
+    let d = put(&mut w, Kind::Vehicle, "GUARDIAN", NEUTRAL, -1, 0);
     let z = put(&mut w, Kind::Vehicle, "PLAINV", NEUTRAL, 2, 0);
     run_to(&mut w, 5);
     hold(&mut w, d, z, Behaviour::Guard);
@@ -298,7 +298,7 @@ fn the_allied_drop_takes_no_draw() {
 fn a_berserk_holder_keeps_an_allied_target() {
     for berserk in [true, false] {
         let mut w = game();
-        let d = put(&mut w, Kind::Vehicle, "DEF", NEUTRAL, -1, 0);
+        let d = put(&mut w, Kind::Vehicle, "GUARDIAN", NEUTRAL, -1, 0);
         let z = put(&mut w, Kind::Vehicle, "PLAINV", NEUTRAL, 2, 0);
         if berserk {
             w.obj_mut(d).unwrap().combat.berserk = Some(500);
@@ -314,7 +314,7 @@ fn a_berserk_holder_keeps_an_allied_target() {
 // spec: S-0309 claim 25 part k (kept when the holder is an infantry unit of an engineer type)
 #[test]
 fn an_engineer_keeps_an_allied_target() {
-    for (name, kept) in [("ENG", true), ("GI", false)] {
+    for (name, kept) in [("ENGINEER", true), ("RIFLEMAN", false)] {
         let mut w = game();
         let d = put(&mut w, Kind::Infantry, name, NEUTRAL, -1, 0);
         let z = put(&mut w, Kind::Vehicle, "PLAINV", NEUTRAL, 2, 0);
@@ -330,9 +330,9 @@ fn an_engineer_keeps_an_allied_target() {
 #[test]
 fn an_occupier_keeps_a_building_it_can_occupy() {
     for (unit, b, kept) in [
-        ("OCC", "PILL", true),
-        ("GI", "PILL", false),
-        ("OCC", "HUT", false),
+        ("OCCUPANT", "PILL", true),
+        ("RIFLEMAN", "PILL", false),
+        ("OCCUPANT", "HUT", false),
     ] {
         let mut w = game();
         let d = put(&mut w, Kind::Infantry, unit, NEUTRAL, -1, 0);
@@ -356,7 +356,7 @@ fn an_electric_charger_keeps_an_overpowerable_building() {
     for (unit, b, kept) in [
         ("ZAPPER", "COILB", true),
         ("ZAPPER", "HUT", false),
-        ("DEF", "COILB", false),
+        ("GUARDIAN", "COILB", false),
     ] {
         let mut w = game();
         let d = put(&mut w, Kind::Vehicle, unit, NEUTRAL, -1, 0);
@@ -375,7 +375,7 @@ fn a_passenger_of_a_controlled_open_topped_transport_reads_the_controlling_house
     for controlled in [false, true] {
         let mut w = game();
         let open = put(&mut w, Kind::Vehicle, "OPEN", NEUTRAL, 0, 0);
-        let p = put(&mut w, Kind::Infantry, "GI", NEUTRAL, 0, 1);
+        let p = put(&mut w, Kind::Infantry, "RIFLEMAN", NEUTRAL, 0, 1);
         glasnost_sim::transport::board(&mut w, p, open);
         assert!(glasnost_sim::transport::open_topped_passenger(&w, p));
         let z = put(&mut w, Kind::Vehicle, "PLAINV", ALPHA, 3, 0);
@@ -392,7 +392,7 @@ fn a_passenger_of_a_controlled_open_topped_transport_reads_the_controlling_house
         );
         let mut w = game();
         let open = put(&mut w, Kind::Vehicle, "OPEN", ALPHA, 0, 0);
-        let p = put(&mut w, Kind::Infantry, "GI", ALPHA, 0, 1);
+        let p = put(&mut w, Kind::Infantry, "RIFLEMAN", ALPHA, 0, 1);
         glasnost_sim::transport::board(&mut w, p, open);
         let z = put(&mut w, Kind::Vehicle, "PLAINV", NEUTRAL, 3, 0);
         if controlled {
@@ -419,7 +419,7 @@ fn a_passenger_of_a_controlled_open_topped_transport_reads_the_controlling_house
 fn the_behaviour_made_current_by_the_first_per_tick_start_decides() {
     for queued in [None, Some(Behaviour::Attack)] {
         let mut w = game();
-        let d = put(&mut w, Kind::Vehicle, "DEF", ALPHA, -1, 0);
+        let d = put(&mut w, Kind::Vehicle, "GUARDIAN", ALPHA, -1, 0);
         let x = put(&mut w, Kind::Vehicle, "TARGET", BETA, 2, 0);
         // The tick about to run is a check tick; the attack is queued just before it.
         run_to(&mut w, 0);
@@ -442,7 +442,7 @@ fn the_behaviour_made_current_by_the_first_per_tick_start_decides() {
 #[test]
 fn p9a_a_special_holder_in_area_guard_drops_an_illegal_target_at_the_check_tick() {
     let mut w = game();
-    let d = put(&mut w, Kind::Vehicle, "DEF", SPECIAL, -1, 0);
+    let d = put(&mut w, Kind::Vehicle, "GUARDIAN", SPECIAL, -1, 0);
     let x = put(&mut w, Kind::Vehicle, "TARGET", ALPHA, 2, 0);
     run_to(&mut w, 3);
     hold(&mut w, d, x, Behaviour::AreaGuard);
@@ -473,7 +473,7 @@ fn the_representative_distance_follows_the_table_root_switch() {
         let mut r = rules();
         r.globals.quirks.table_root_distance = table;
         let mut w = testkit::game_with(&r, SIZE, 1);
-        let a = put(&mut w, Kind::Vehicle, "DEF", ALPHA, 0, 0);
+        let a = put(&mut w, Kind::Vehicle, "GUARDIAN", ALPHA, 0, 0);
         let p = w.reference_point(a);
         // Cells far beyond the map, where the table root falls short (S-0204 claim 5: from m = 16393 on).
         for k in (130..400).step_by(7) {

@@ -997,18 +997,18 @@ fn engineer_classes() {
     needle.primary = Some("Needle".into());
     let mut bare = eng.clone();
     bare.primary = None;
-    r.sim.infantry.insert("ENG".into(), eng);
-    r.sim.infantry.insert("ENGN".into(), needle);
-    r.sim.infantry.insert("ENGU".into(), bare);
+    r.sim.infantry.insert("ENGINEER".into(), eng);
+    r.sim.infantry.insert("ENGINEERN".into(), needle);
+    r.sim.infantry.insert("ENGINEERU".into(), bare);
     r.registries.get_mut("infantry").unwrap().extend([
-        "ENG".to_string(),
-        "ENGN".to_string(),
-        "ENGU".to_string(),
+        "ENGINEER".to_string(),
+        "ENGINEERN".to_string(),
+        "ENGINEERU".to_string(),
     ]);
     let mut w = game(&r);
-    let e = put(&mut w, Kind::Infantry, "ENG", 0, 0, 0);
-    let n = put(&mut w, Kind::Infantry, "ENGN", 0, 2, 0);
-    let u = put(&mut w, Kind::Infantry, "ENGU", 0, 4, 0);
+    let e = put(&mut w, Kind::Infantry, "ENGINEER", 0, 0, 0);
+    let n = put(&mut w, Kind::Infantry, "ENGINEERN", 0, 2, 0);
+    let u = put(&mut w, Kind::Infantry, "ENGINEERU", 0, 4, 0);
     assert_eq!(classes(&w, e), (false, false, false, true, false));
     assert_eq!(classes(&w, n), NONE);
     assert_eq!(classes(&w, u), NONE);

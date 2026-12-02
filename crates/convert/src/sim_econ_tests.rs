@@ -470,16 +470,16 @@ fn buildup_and_refinery_foundation_are_converted() {
 // spec: S-0402 Import mapping (building Weeder) and Edge cases (a warning for each building type in a harvester's dock list that lacks DockUnload)
 #[test]
 fn weeder_and_the_dock_unload_warning() {
-    let base = "[BuildingTypes]\n0=BINA\n1=BINB\n[BINA]\nRefinery=yes\nDockUnload=yes\n[BINB]\nWeeder=yes\n\
-[VehicleTypes]\n0=CART\n1=WAGON\n[CART]\nHarvester=yes\nDock=BINA,BINB\n[WAGON]\nDock=BINB\n";
+    let base = "[BuildingTypes]\n0=BINALPHA\n1=BINBETA\n[BINALPHA]\nRefinery=yes\nDockUnload=yes\n[BINBETA]\nWeeder=yes\n\
+[VehicleTypes]\n0=CART\n1=WAGON\n[CART]\nHarvester=yes\nDock=BINALPHA,BINBETA\n[WAGON]\nDock=BINBETA\n";
     let (s, w) = import(base, "");
-    assert_eq!(s.buildings["BINB"].econ.weeder, Some(true));
-    assert_eq!(s.buildings["BINA"].econ.weeder, None);
-    assert_eq!(s.buildings["BINA"].econ.dock_unload, Some(true));
+    assert_eq!(s.buildings["BINBETA"].econ.weeder, Some(true));
+    assert_eq!(s.buildings["BINALPHA"].econ.weeder, None);
+    assert_eq!(s.buildings["BINALPHA"].econ.dock_unload, Some(true));
     let dock: Vec<&String> = w.iter().filter(|m| m.contains("DockUnload")).collect();
     assert_eq!(dock.len(), 1, "{w:?}");
     assert!(
-        dock[0].contains("CART") && dock[0].contains("BINB"),
+        dock[0].contains("CART") && dock[0].contains("BINBETA"),
         "{dock:?}"
     );
 }
@@ -634,12 +634,12 @@ fn cash_keys_of_a_building_type() {
 // spec: S-0502 Import mapping and Key case (revision 17; S-0001 claim 13; scenario J1 c) (the jumpjet fields of a type: JumpjetSpeed, JumpjetClimb, JumpjetCrash, JumpjetHeight, JumpjetAccel, JumpjetWobbles, JumpjetDeviation, JumpjetNoWobbles, JumpjetTurnRate; DeployToLand; a key written with different letter case does not set the field: with no exact key in any layer the absent-key default applies, otherwise the value from an earlier layer remains; a later layer that omits a key keeps the value)
 #[test]
 fn jumpjet_type_keys() {
-    let base = "[InfantryTypes]\n0=JJ\n1=CASE\n[JJ]\nJumpjetSpeed=20\nJumpjetClimb=3.5\nJumpjetCrash=7.25\nJumpjetHeight=600\nJumpjetAccel=1.5\nJumpjetWobbles=0.3\nJumpjetDeviation=25\nJumpjetNoWobbles=yes\nJumpjetTurnRate=9\nDeployToLand=yes\n[CASE]\njumpjetAccel=9.5\njumpjetTurnRate=77\n";
+    let base = "[InfantryTypes]\n0=ROCKETEER\n1=CASE\n[ROCKETEER]\nJumpjetSpeed=20\nJumpjetClimb=3.5\nJumpjetCrash=7.25\nJumpjetHeight=600\nJumpjetAccel=1.5\nJumpjetWobbles=0.3\nJumpjetDeviation=25\nJumpjetNoWobbles=yes\nJumpjetTurnRate=9\nDeployToLand=yes\n[CASE]\njumpjetAccel=9.5\njumpjetTurnRate=77\n";
     let (s, _) = import_with_map(
         base,
-        "[JJ]\nJumpjetSpeed=22\njumpjetAccel=4\njumpjetTurnRate=30\n",
+        "[ROCKETEER]\nJumpjetSpeed=22\njumpjetAccel=4\njumpjetTurnRate=30\n",
     );
-    let t = &s.infantry["JJ"];
+    let t = &s.infantry["ROCKETEER"];
     assert_eq!(t.jumpjet_speed, Some(22));
     let rz = glasnost_num::Rounding::TowardZero;
     let text = |d: &Option<glasnost_rules::sim::Decimal>| {
@@ -664,7 +664,7 @@ fn jumpjet_type_keys() {
     assert_eq!(t.jumpjet_no_wobbles, Some(true));
     assert_eq!(t.jumpjet_turn_rate, Some(9));
     assert_eq!(t.deploy_to_land, Some(true));
-    // JJ above: the later layer's altered-case keys left the earlier layer's 1.5 and 9.
+    // ROCKETEER above: the later layer's altered-case keys left the earlier layer's 1.5 and 9.
     let case = &s.infantry["CASE"];
     assert_eq!(
         (case.jumpjet_accel.clone(), case.jumpjet_turn_rate),
@@ -676,12 +676,12 @@ fn jumpjet_type_keys() {
 // spec: S-0517 Import mapping (DeployingAnim names an animation type, UnloadingClass a vehicle type, DeployTime is read and affects no vehicle; the presentation's Rate, Start, End and Shadow keys)
 #[test]
 fn deployable_unit_keys() {
-    let base = "[VehicleTypes]\n0=MCV\n1=IMG\n[Animations]\n0=PACK\n[MCV]\nDeployingAnim=PACK\nUnloadingClass=IMG\nDeployTime=.02\nDeploysInto=\n[IMG]\n";
+    let base = "[VehicleTypes]\n0=MASON\n1=STANDIN\n[Animations]\n0=PACK\n[MASON]\nDeployingAnim=PACK\nUnloadingClass=STANDIN\nDeployTime=.02\nDeploysInto=\n[STANDIN]\n";
     let art = "[PACK]\nRate=450\nStart=2\nEnd=7\nShadow=yes\n";
     let (s, _) = import(base, art);
-    let v = &s.vehicles["MCV"];
+    let v = &s.vehicles["MASON"];
     assert_eq!(v.deploying_anim.as_deref(), Some("PACK"));
-    assert_eq!(v.unloading_class.as_deref(), Some("IMG"));
+    assert_eq!(v.unloading_class.as_deref(), Some("STANDIN"));
     assert!(v.deploy_time.is_some());
     let a = &s.animations["PACK"];
     assert_eq!(
@@ -689,8 +689,8 @@ fn deployable_unit_keys() {
         (Some(450), Some(2), Some(7), Some(true))
     );
     // Absent keys: none.
-    let (s, _) = import("[VehicleTypes]\n0=MCV\n[MCV]\nStrength=5\n", "");
-    let v = &s.vehicles["MCV"];
+    let (s, _) = import("[VehicleTypes]\n0=MASON\n[MASON]\nStrength=5\n", "");
+    let v = &s.vehicles["MASON"];
     assert_eq!(
         (v.deploying_anim.clone(), v.unloading_class.clone()),
         (None, None)

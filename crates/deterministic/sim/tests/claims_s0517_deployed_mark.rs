@@ -22,7 +22,7 @@ fn until(w: &mut World, max: i32, f: impl Fn(&World) -> bool) -> bool {
 #[test]
 fn claim_16_deployed_firing_search_target_is_not_an_opportunity_target() {
     let mut w = game();
-    let i = put(&mut w, "DEPINF", Kind::Infantry, 0, 0, 0);
+    let i = put(&mut w, "DEPLOYTROOPER", Kind::Infantry, 0, 0, 0);
     deploy(&mut w, i);
     assert!(
         until(&mut w, 120, |w| {

@@ -20,12 +20,12 @@ use temporal_common::*;
 /// erasing attacker.
 fn flagged(erasing: bool, set: impl FnOnce(&mut WarheadType)) -> (World, ObjectId, ObjectId) {
     let mut w = world(|r| {
-        let wh = r.sim.warheads.get_mut("TEMP").unwrap();
+        let wh = r.sim.warheads.get_mut("TEMPORAL").unwrap();
         wh.temporal = Some(erasing);
         wh.verses = Some(vec![d("1.0"); 11]);
         set(wh);
     });
-    let v = spawn(&mut w, Kind::Vehicle, "VICT", 1, at(0, 0));
+    let v = spawn(&mut w, Kind::Vehicle, "QUARRY", 1, at(0, 0));
     let a = attacker(&mut w, "ERASER", 0, at(-12, -12));
     (w, a, v)
 }
@@ -105,7 +105,7 @@ fn a_firer_without_a_beam_makes_no_lock() {
             t.secondary = Some("Chrono".into());
         });
     });
-    let v = spawn(&mut w, Kind::Vehicle, "VICT", 1, at(0, 0));
+    let v = spawn(&mut w, Kind::Vehicle, "QUARRY", 1, at(0, 0));
     let a = attacker(&mut w, "SECONDARY", 0, at(-12, -12));
     assert!(glasnost_sim::combat::fire::shot(
         &mut w,
@@ -129,9 +129,9 @@ fn boarding_a_non_gunner_transport_keeps_the_beam() {
             t.passengers = Some(2);
             t.size_limit = Some(d("2"));
         });
-        r.sim.vehicles.get_mut("VICT").unwrap().strength = Some(100_000);
+        r.sim.vehicles.get_mut("QUARRY").unwrap().strength = Some(100_000);
     });
-    let v = spawn(&mut w, Kind::Vehicle, "VICT", 1, at(0, 0));
+    let v = spawn(&mut w, Kind::Vehicle, "QUARRY", 1, at(0, 0));
     let t = spawn(&mut w, Kind::Vehicle, "CLOSED", 0, at(-2, 0));
     let p = attacker(&mut w, "ERASER", 0, at(-2, 1));
     erase(&mut w, p, v);
@@ -151,7 +151,7 @@ fn boarding_a_non_gunner_transport_keeps_the_beam() {
 fn the_fall_back_release_shares_the_once_per_tick_limit() {
     let (mut w, a, v) = {
         let mut w = world(|_| {});
-        let v = spawn(&mut w, Kind::Vehicle, "VICT", 1, at(0, 0));
+        let v = spawn(&mut w, Kind::Vehicle, "QUARRY", 1, at(0, 0));
         let a = attacker(&mut w, "ERASER", 0, at(-12, -12));
         (w, a, v)
     };

@@ -20,7 +20,7 @@ use lift_common::*;
 
 /// A ruleset tweak: the seizing warhead names `loco`, the victims carry a
 /// gun, CHRONO is a teleporting victim, CRUSHER crushes, SOFT is
-/// crushable, PLANE is a flying aircraft type, JLIFTER seizes with the
+/// crushable, PLANE is a flying aircraft type, JUMPLIFTER seizes with the
 /// jumpjet, and the two stand-in quirks are `stays` and `unmarked`.
 fn rules(
     loco: &'static str,
@@ -28,25 +28,25 @@ fn rules(
     unmarked: bool,
 ) -> impl FnOnce(&mut glasnost_rules::schema::Ruleset) {
     move |r| {
-        r.sim.warheads.get_mut("MAG").unwrap().locomotor = Some(loco.to_owned());
-        r.sim.vehicles.get_mut("VICT").unwrap().primary = Some("Gun".into());
+        r.sim.warheads.get_mut("MAGNETISM").unwrap().locomotor = Some(loco.to_owned());
+        r.sim.vehicles.get_mut("QUARRY").unwrap().primary = Some("Gun".into());
         vehicle(r, "CHRONO", |t| t.locomotor = Some(RawLocomotor::Teleport));
         vehicle(r, "CRUSHER", |t| {
             t.crusher = Some(true);
             t.primary = Some("Gun".into());
         });
         vehicle(r, "SOFT", |t| t.crushable = Some(true));
-        let mut jh = r.sim.warheads["MAG"].clone();
+        let mut jh = r.sim.warheads["MAGNETISM"].clone();
         jh.locomotor = Some("jumpjet".into());
-        r.sim.warheads.insert("MAGJ".into(), jh);
+        r.sim.warheads.insert("MAGNETJUMP".into(), jh);
         let mut jw: WeaponType = r.sim.weapons["MagBeam"].clone();
-        jw.warhead = Some("MAGJ".into());
+        jw.warhead = Some("MAGNETJUMP".into());
         r.sim.weapons.insert("MagBeamJ".into(), jw);
-        vehicle(r, "JLIFTER", |t| {
+        vehicle(r, "JUMPLIFTER", |t| {
             t.strength = Some(1000);
             t.primary = Some("MagBeamJ".into());
         });
-        let mut p = r.sim.vehicles["VICT"].clone();
+        let mut p = r.sim.vehicles["QUARRY"].clone();
         p.locomotor = Some(RawLocomotor::Fly);
         r.registries
             .entry("aircraft".into())
@@ -122,7 +122,7 @@ fn wave_ended(w: &World, firer: ObjectId) -> bool {
 // spec: S-0607 claim 12 (revision 7, the row for a gripped unit's drop-pod stand-in ending: the lifter's target is cleared) and claim 23 (our engine ends the drop-pod stand-in at once with the original's touchdown result: the lifter is no longer gripping, so claim 11's refusals stop at once, and its wave ends at its next update, claim 21)
 #[test]
 fn claim_12_drop_pod_end_clears_the_lifter_target() {
-    let (mut w, l, v) = scene("drop_pod", true, true, Kind::Vehicle, "VICT");
+    let (mut w, l, v) = scene("drop_pod", true, true, Kind::Vehicle, "QUARRY");
     assert_eq!(lift::stand_in(&w, v), Some(StandIn::DropPod));
     assert!(!lift::grips(&w, l, v), "the grip has ended");
     assert_eq!(
@@ -145,8 +145,8 @@ fn claim_12_drop_pod_end_clears_the_lifter_target() {
 fn claim_23_drop_pod_other_attackers_keep_their_target() {
     let mut w = world(rules("drop_pod", true, true));
     let l = spawn(&mut w, Kind::Vehicle, "LIFTER", 0, at(0, 0));
-    let v = spawn(&mut w, Kind::Vehicle, "VICT", 1, at(6, 0));
-    let other = spawn(&mut w, Kind::Vehicle, "VICT", 0, at(6, 4));
+    let v = spawn(&mut w, Kind::Vehicle, "QUARRY", 1, at(6, 0));
+    let other = spawn(&mut w, Kind::Vehicle, "QUARRY", 0, at(6, 4));
     w.obj_mut(other).unwrap().target = Some(Target::Object(v));
     attack(&mut w, l, v);
     assert!(glasnost_sim::combat::fire::shot(
@@ -164,7 +164,7 @@ fn claim_23_drop_pod_other_attackers_keep_their_target() {
 // spec: S-0607 claim 12 (revision 7: a lifter whose grip ended without clearing its target may fire at the same unit again; the unit is still seized, so the hit seizes nothing, claim 3, and does no damage, claim 1)
 #[test]
 fn claim_12_a_second_hit_on_a_seized_unit_seizes_nothing() {
-    let (mut w, l, v) = scene("walk", true, true, Kind::Vehicle, "VICT");
+    let (mut w, l, v) = scene("walk", true, true, Kind::Vehicle, "QUARRY");
     glasnost_sim::econ::assign_destination(&mut w, v, None);
     assert!(!lift::grips(&w, l, v), "the grip ends");
     assert_eq!(w.obj(l).unwrap().target, Some(Target::Object(v)), "kept");
@@ -181,7 +181,7 @@ fn claim_12_a_second_hit_on_a_seized_unit_seizes_nothing() {
 // spec: S-0607 claim 23 (revision 7, the teleporting jump): one jump on the movement update after the seize; the grip ends in the jump tick with the unit set down at its landing point, the jump clears the lifter's target in that tick (S-0207 claim 20 e), its wave begins fading at its next update, and no further jump follows
 #[test]
 fn claim_23_teleport_jump_ends_the_grip_and_clears_the_target() {
-    let (mut w, l, v) = scene("teleport", true, true, Kind::Vehicle, "VICT");
+    let (mut w, l, v) = scene("teleport", true, true, Kind::Vehicle, "QUARRY");
     let start = w.obj(v).unwrap().pos;
     assert!(lift::grips(&w, l, v));
     assert!(
@@ -223,7 +223,7 @@ fn ring(w: &mut World, c: CellXY, free: &[CellXY]) {
 fn claim_23_teleport_without_a_jump_keeps_the_target() {
     let mut w = world(rules("teleport", true, true));
     let l = spawn(&mut w, Kind::Vehicle, "LIFTER", 0, at(0, 0));
-    let v = spawn(&mut w, Kind::Vehicle, "VICT", 1, at(1, 0));
+    let v = spawn(&mut w, Kind::Vehicle, "QUARRY", 1, at(1, 0));
     ring(&mut w, at(0, 0), &[at(1, 0)]);
     beam_once(&mut w, l, v);
     let p = w.obj(v).unwrap().pos;
@@ -254,7 +254,7 @@ fn island_scene() -> (World, ObjectId, ObjectId) {
     }
     glasnost_sim::regions::ensure(&mut w);
     let l = spawn(&mut w, Kind::Vehicle, "LIFTER", 0, at(0, 0));
-    let v = spawn(&mut w, Kind::Vehicle, "VICT", 1, at(3, 0));
+    let v = spawn(&mut w, Kind::Vehicle, "QUARRY", 1, at(3, 0));
     beam_once(&mut w, l, v);
     (w, l, v)
 }
@@ -307,7 +307,7 @@ fn claim_23_no_cell_grip_save_round_trip() {
 fn quirk_lift_standin_unmarked_cell_both_positions() {
     for unmarked in [true, false] {
         for loco in ["drive", "walk", "ship"] {
-            let (w, l, v) = scene(loco, true, unmarked, Kind::Vehicle, "VICT");
+            let (w, l, v) = scene(loco, true, unmarked, Kind::Vehicle, "QUARRY");
             assert!(lift::grips(&w, l, v));
             let c = w.obj(v).unwrap().pos.cell();
             assert_eq!(
@@ -325,7 +325,7 @@ fn claim_23_teleport_marks_the_landing_cell() {
     for unmarked in [true, false] {
         let mut w = world(rules("teleport", true, unmarked));
         let l = spawn(&mut w, Kind::Vehicle, "LIFTER", 0, at(0, 0));
-        let v = spawn(&mut w, Kind::Vehicle, "VICT", 1, at(6, 0));
+        let v = spawn(&mut w, Kind::Vehicle, "QUARRY", 1, at(6, 0));
         let c = w.obj(v).unwrap().pos.cell();
         w.cells.claim_vehicle(c, Layer::Ground, true); // another, foreign mark
         let base = total(&w, vehicles_at);
@@ -365,7 +365,7 @@ fn claim_23_unmoved_stand_in_clears_no_foreign_mark() {
     for loco in ["walk", "drive"] {
         let mut w = world(rules(loco, true, true));
         let l = spawn(&mut w, Kind::Vehicle, "LIFTER", 0, at(0, 0));
-        let v = spawn(&mut w, Kind::Vehicle, "VICT", 1, at(6, 0));
+        let v = spawn(&mut w, Kind::Vehicle, "QUARRY", 1, at(6, 0));
         beam_once(&mut w, l, v);
         let c = w.obj(v).unwrap().pos.cell();
         glasnost_sim::objects::remove(&mut w, l);
@@ -382,7 +382,7 @@ fn claim_23_unmoved_stand_in_clears_no_foreign_mark() {
 // spec: S-0607 claim 23 (revision 7, driving: the unit marks and clears cells from the start of its first step as S-0209 claim 1 says, and a unit that has moved and stops keeps the mark of its last cell, as any vehicle at rest does)
 #[test]
 fn claim_23_driven_stand_in_keeps_its_last_mark() {
-    let (mut w, l, v) = scene("drive", true, true, Kind::Vehicle, "VICT");
+    let (mut w, l, v) = scene("drive", true, true, Kind::Vehicle, "QUARRY");
     let start = w.obj(v).unwrap().pos.cell();
     assert!(run_until(&mut w, 600, |w| !lift::grips(w, l, v)));
     run(&mut w, 30);
@@ -397,9 +397,9 @@ fn claim_23_driven_stand_in_keeps_its_last_mark() {
 fn claim_23_allied_entry_outcomes() {
     for unmarked in [true, false] {
         for loco in ["walk", "drive", "ship"] {
-            let (mut w, l, v) = scene(loco, true, unmarked, Kind::Vehicle, "VICT");
+            let (mut w, l, v) = scene(loco, true, unmarked, Kind::Vehicle, "QUARRY");
             let c = w.obj(v).unwrap().pos.cell();
-            let other = spawn(&mut w, Kind::Vehicle, "VICT", 1, at(6, 3));
+            let other = spawn(&mut w, Kind::Vehicle, "QUARRY", 1, at(6, 3));
             let r = occupancy::reference_level(&w, other);
             assert_eq!(
                 occupancy::vehicle_outcome(&w, other, c, r),
@@ -430,9 +430,9 @@ fn claim_23_enemy_entry_outcomes() {
             Outcome::Clear,
             "unmarked {unmarked}: a crusher may enter"
         );
-        let (mut w, _, v) = scene("walk", true, unmarked, Kind::Vehicle, "VICT");
+        let (mut w, _, v) = scene("walk", true, unmarked, Kind::Vehicle, "QUARRY");
         let c = w.obj(v).unwrap().pos.cell();
-        let enemy = spawn(&mut w, Kind::Vehicle, "VICT", 0, at(6, 3));
+        let enemy = spawn(&mut w, Kind::Vehicle, "QUARRY", 0, at(6, 3));
         let r = occupancy::reference_level(&w, enemy);
         assert_eq!(
             occupancy::vehicle_outcome(&w, enemy, c, r),
@@ -446,12 +446,12 @@ fn claim_23_enemy_entry_outcomes() {
 #[test]
 fn claim_7_search_can_choose_an_unmoved_seized_cell() {
     for unmarked in [true, false] {
-        let (mut w, _, v) = scene("walk", true, unmarked, Kind::Vehicle, "VICT");
+        let (mut w, _, v) = scene("walk", true, unmarked, Kind::Vehicle, "QUARRY");
         let c = w.obj(v).unwrap().pos.cell();
         let l2_cell = CellXY { x: c.x + 1, y: c.y };
-        let l2 = spawn(&mut w, Kind::Vehicle, "JLIFTER", 0, l2_cell);
+        let l2 = spawn(&mut w, Kind::Vehicle, "JUMPLIFTER", 0, l2_cell);
         ring(&mut w, l2_cell, &[c]);
-        let third = spawn(&mut w, Kind::Vehicle, "VICT", 1, at(6, 6));
+        let third = spawn(&mut w, Kind::Vehicle, "QUARRY", 1, at(6, 6));
         beam_once(&mut w, l2, third);
         assert!(lift::grips(&w, l2, third));
         let chosen = match w.obj(third).unwrap().dest {
@@ -550,7 +550,7 @@ fn claim_23_landed_aircraft_drop_pod() {
 // spec: S-0607 claim 23 (revision 7, driving at an exact point: S-0207 claim 26's guard row removes the destination when the unit, at rest in guard, stands exactly on its locomotor destination point in all three coordinates; the grip ends and the lifter keeps its target). The rare layout is made by placing the unit on the point directly.
 #[test]
 fn claim_23_drive_exact_point_ends_the_grip() {
-    let (mut w, l, v) = scene("drive", true, true, Kind::Vehicle, "VICT");
+    let (mut w, l, v) = scene("drive", true, true, Kind::Vehicle, "QUARRY");
     let goal = w.obj(v).unwrap().drive.as_ref().unwrap().goal.unwrap();
     // Move the lifter aside without an order (an order would end the grip,
     // claim 12) and put the unit on its point.

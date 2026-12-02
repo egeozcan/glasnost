@@ -1156,9 +1156,9 @@ fn teleporter_and_gate_times() {
 /// spec: S-0009 Import mapping and claims 33 and 45 (starting-unit fields; the game's tech level and the early phase's passive field from the base rules only); S-0112 Import mapping (gate and tower types); S-0202 Import mapping (IsVeins)
 #[test]
 fn starting_unit_gate_and_vein_fields() {
-    let base = "[Countries]\n0=Alpha\n1=Beta\n[VehicleTypes]\n0=TRUCK\n1=MCV\n[InfantryTypes]\n0=GUY\n\
+    let base = "[Countries]\n0=Alpha\n1=Beta\n[VehicleTypes]\n0=TRUCK\n1=MASON\n[InfantryTypes]\n0=GUY\n\
                 [BuildingTypes]\n0=GATEA\n1=TOWER\n[OverlayTypes]\n0=VEIN\n\
-                [General]\nBaseUnit=mcv,NOPE\nGDIGateOne=gatea\nWallTower=TOWER\n\
+                [General]\nBaseUnit=mason,NOPE\nGDIGateOne=gatea\nWallTower=TOWER\n\
                 [MultiplayerDialogSettings]\nTechLevel=7\n\
                 [Alpha]\nMultiplayPassive=no\n[Beta]\n\
                 [TRUCK]\nCost=600\nTechLevel=3\nOwner=beta,Alpha, Beta,Gamma\nLargeVisceroid=yes\n\
@@ -1169,7 +1169,7 @@ fn starting_unit_gate_and_vein_fields() {
     // spec: S-0004 claim 13 ([General] BaseUnit is a creating list field)
     assert_eq!(
         g.base_unit,
-        Some(vec!["MCV".to_string(), "NOPE".to_string()])
+        Some(vec!["MASON".to_string(), "NOPE".to_string()])
     );
     assert_eq!(
         g.multiplayer_tech_level,

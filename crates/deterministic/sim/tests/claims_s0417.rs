@@ -21,8 +21,11 @@ fn ruleset_with(foundation: [i32; 2]) -> Ruleset {
     b.foundation = Some(foundation);
     b.weapons_factory = Some(true);
     b.deploy_time = dec("0.01");
-    r.registries.get_mut("buildings").unwrap().push("VF".into());
-    r.sim.buildings.insert("VF".into(), b);
+    r.registries
+        .get_mut("buildings")
+        .unwrap()
+        .push("VEHICLEWORKS".into());
+    r.sim.buildings.insert("VEHICLEWORKS".into(), b);
     let mut s = wheel(700);
     s.accelerates = Some(false);
     r.registries
@@ -68,7 +71,7 @@ fn run_recording(w: &mut World, k: ObjectId, ticks: i32) -> Vec<(i32, i32)> {
 #[test]
 fn claim_3_apron() {
     let mut w = game(&ruleset_with([3, 2]));
-    let k = building(&mut w, "VF", 0, 0, 0);
+    let k = building(&mut w, "VEHICLEWORKS", 0, 0, 0);
     let tl = top_left(&w, k);
     assert_eq!(release::apron(&w, k), Some(CellXY::new(tl.x, tl.y - 1)));
 }
@@ -86,7 +89,7 @@ fn edge_short_list_pairs() {
         let mut r = ruleset_with(f);
         r.globals.quirks.factory_apron_short_list = on;
         let mut w = game(&r);
-        let k = building(&mut w, "VF", 0, 0, 0);
+        let k = building(&mut w, "VEHICLEWORKS", 0, 0, 0);
         let tl = top_left(&w, k);
         let e = release::apron(&w, k).unwrap();
         let want = match (f, on) {
@@ -147,7 +150,7 @@ fn t1_exit_track() {
 #[test]
 fn claim_2_stages() {
     let mut w = game(&ruleset_with([3, 2]));
-    let k = building(&mut w, "VF", 0, 0, 0);
+    let k = building(&mut w, "VEHICLEWORKS", 0, 0, 0);
     let tank = new_unit(&mut w, Kind::Vehicle, "TANK");
     assert_eq!(release::release(&mut w, k, tank), Outcome::Released);
     // spec: S-0417 claims 1 and 2 (unload queued at release, current at the next per-tick start that finds the ready mark: the default range's delay 0 sets it every building turn)
@@ -214,9 +217,13 @@ fn claim_2_stages() {
 #[test]
 fn claim_9_naval() {
     let mut r = ruleset();
-    r.sim.buildings.get_mut("NAVYARD").unwrap().weapons_factory = Some(true);
+    r.sim
+        .buildings
+        .get_mut("NAVALDOCK")
+        .unwrap()
+        .weapons_factory = Some(true);
     let mut w = game(&r);
-    let k = building(&mut w, "NAVYARD", 0, 0, 0);
+    let k = building(&mut w, "NAVALDOCK", 0, 0, 0);
     let boat = new_unit(&mut w, Kind::Vehicle, "BOAT");
     if release::release(&mut w, k, boat) != Outcome::Released {
         // No water on the synthetic map: start the unloading by hand.
@@ -240,7 +247,7 @@ fn claim_9_naval() {
 #[test]
 fn claim_4_blocked_apron() {
     let mut w = game(&ruleset_with([3, 2]));
-    let k = building(&mut w, "VF", 0, 0, 0);
+    let k = building(&mut w, "VEHICLEWORKS", 0, 0, 0);
     let e = release::apron(&w, k).unwrap();
     let blocker = spawn_at(&mut w, Kind::Vehicle, "JEEP", e);
     let neighbour = spawn_at(&mut w, Kind::Vehicle, "JEEP", CellXY::new(e.x - 2, e.y));
@@ -265,7 +272,7 @@ fn claim_4_blocked_apron() {
 
     // E free, a vehicle in a neighbour: nothing is sent to it.
     let mut w = game(&ruleset_with([3, 2]));
-    let k = building(&mut w, "VF", 0, 0, 0);
+    let k = building(&mut w, "VEHICLEWORKS", 0, 0, 0);
     let e = release::apron(&w, k).unwrap();
     let side = spawn_at(&mut w, Kind::Vehicle, "JEEP", CellXY::new(e.x - 1, e.y - 1));
     let tank = new_unit(&mut w, Kind::Vehicle, "TANK");
@@ -281,7 +288,7 @@ fn claim_6_speed_fraction() {
     let one = glasnost_num::F64::from_i64(1, glasnost_num::Rounding::default());
     for (name, want) in [("TANK", glasnost_sim::consts::HALF), ("STEADY", one)] {
         let mut w = game(&ruleset_with([3, 2]));
-        let k = building(&mut w, "VF", 0, 0, 0);
+        let k = building(&mut w, "VEHICLEWORKS", 0, 0, 0);
         let v = new_unit(&mut w, Kind::Vehicle, name);
         assert_eq!(release::release(&mut w, k, v), Outcome::Released);
         let mut seen = None;
@@ -301,7 +308,7 @@ fn claim_6_speed_fraction() {
 #[test]
 fn claim_5_exit_points_store_height_zero() {
     let mut w = game(&ruleset_with([3, 2]));
-    let k = building(&mut w, "VF", 0, 0, 0);
+    let k = building(&mut w, "VEHICLEWORKS", 0, 0, 0);
     let v = new_unit(&mut w, Kind::Vehicle, "TANK");
     assert_eq!(release::release(&mut w, k, v), Outcome::Released);
     let e = release::apron(&w, k).expect("an apron");
@@ -347,7 +354,7 @@ fn claim_5_exit_points_store_height_zero() {
 #[test]
 fn claim_8_run_away() {
     let mut w = game(&ruleset_with([3, 2]));
-    let k = building(&mut w, "VF", 0, 0, 0);
+    let k = building(&mut w, "VEHICLEWORKS", 0, 0, 0);
     let tl = top_left(&w, k);
     let a = Target::Cell(CellXY::new(tl.x + 6, tl.y + 6));
     let b = Target::Cell(CellXY::new(tl.x - 6, tl.y + 6));
@@ -369,7 +376,7 @@ fn claim_8_run_away() {
 
     // No rally: the run-away scatter gives a destination.
     let mut w = game(&ruleset_with([3, 2]));
-    let k = building(&mut w, "VF", 0, 0, 0);
+    let k = building(&mut w, "VEHICLEWORKS", 0, 0, 0);
     let tank = new_unit(&mut w, Kind::Vehicle, "TANK");
     assert_eq!(release::release(&mut w, k, tank), Outcome::Released);
     for _ in 0..600 {
@@ -432,7 +439,7 @@ fn s0208_claim_23_report_at_first_arrival() {
 #[test]
 fn s0215_claim_11_vehicle_factory_readiness() {
     let mut w = game(&ruleset_with([3, 2]));
-    let k = building(&mut w, "VF", 0, 0, 0);
+    let k = building(&mut w, "VEHICLEWORKS", 0, 0, 0);
     let tl = top_left(&w, k);
     let v = spawn_at(&mut w, Kind::Vehicle, "JEEP", CellXY::new(tl.x, tl.y + 1));
     assert!(release::holds_back(&w, v));
@@ -456,7 +463,7 @@ fn s0215_claim_11_vehicle_factory_readiness() {
 fn s0213_tethered_orders() {
     let mut w = game(&ruleset_with([3, 2]));
     ready(&mut w);
-    let k = building(&mut w, "VF", 0, 0, 0);
+    let k = building(&mut w, "VEHICLEWORKS", 0, 0, 0);
     let tank = new_unit(&mut w, Kind::Vehicle, "TANK");
     assert_eq!(release::release(&mut w, k, tank), Outcome::Released);
     force(&mut w, 0, Order::Stop { actor: tank });
@@ -469,7 +476,7 @@ fn s0213_tethered_orders() {
 #[test]
 fn save_round_trip_mid_unloading() {
     let mut w = game(&ruleset_with([3, 2]));
-    let k = building(&mut w, "VF", 0, 0, 0);
+    let k = building(&mut w, "VEHICLEWORKS", 0, 0, 0);
     let tank = new_unit(&mut w, Kind::Vehicle, "TANK");
     assert_eq!(release::release(&mut w, k, tank), Outcome::Released);
     for _ in 0..60 {
@@ -645,7 +652,7 @@ fn processings(w: &mut World, k: ObjectId, ticks: i32, mut each: impl FnMut(&Wor
 #[test]
 fn claim_13_idle_apron_clearing() {
     let mut w = game(&ruleset_with([3, 2]));
-    let k = building(&mut w, "VF", 0, 0, 0);
+    let k = building(&mut w, "VEHICLEWORKS", 0, 0, 0);
     let e = release::apron(&w, k).unwrap();
     let t = w.tick;
     w.obj_mut(k).unwrap().beh.force(Behaviour::Guard, t, true);
@@ -667,9 +674,13 @@ fn claim_13_idle_apron_clearing() {
 fn claim_13_no_clearing() {
     for stupid in [false, true] {
         let mut r = ruleset_with([3, 2]);
-        r.sim.buildings.get_mut("VF").unwrap().stupid_guard_mode = Some(stupid);
+        r.sim
+            .buildings
+            .get_mut("VEHICLEWORKS")
+            .unwrap()
+            .stupid_guard_mode = Some(stupid);
         let mut w = game(&r);
-        let k = building(&mut w, "VF", 0, 0, 0);
+        let k = building(&mut w, "VEHICLEWORKS", 0, 0, 0);
         let e = release::apron(&w, k).unwrap();
         let t = w.tick;
         w.obj_mut(k).unwrap().beh.force(Behaviour::Guard, t, true);
@@ -685,7 +696,7 @@ fn claim_13_no_clearing() {
 fn claim_13_refinery_boundary() {
     for vehicle_factory in [false, true] {
         let mut r = ruleset_with([3, 2]);
-        let mut b = r.sim.buildings["VF"].clone();
+        let mut b = r.sim.buildings["VEHICLEWORKS"].clone();
         b.weapons_factory = Some(vehicle_factory);
         b.econ.refinery = Some(true);
         b.econ.dock_unload = Some(true);
@@ -718,10 +729,15 @@ fn testkit_run(w: &mut World, n: i32) {
     }
 }
 
-/// VF with idle body range `idle` (S-0108 Import mapping, `AnimIdle`).
+/// VEHICLEWORKS with idle body range `idle` (S-0108 Import mapping, `AnimIdle`).
 fn with_idle(idle: [i32; 3], waits: bool) -> Ruleset {
     let mut r = ruleset_with([3, 2]);
-    r.sim.buildings.get_mut("VF").unwrap().econ.anim_idle = Some(idle);
+    r.sim
+        .buildings
+        .get_mut("VEHICLEWORKS")
+        .unwrap()
+        .econ
+        .anim_idle = Some(idle);
     r.globals.quirks.factory_unload_waits_ready_mark = waits;
     r
 }
@@ -731,7 +747,7 @@ fn with_idle(idle: [i32; 3], waits: bool) -> Ruleset {
 fn claim_2_unload_waits_ready_mark() {
     for waits in [true, false] {
         let mut w = game(&with_idle([0, 1, 5], waits));
-        let k = building(&mut w, "VF", 0, 0, 0);
+        let k = building(&mut w, "VEHICLEWORKS", 0, 0, 0);
         step(&mut w);
         w.obj_mut(k).unwrap().beh.ready_mark = false;
         let tank = new_unit(&mut w, Kind::Vehicle, "TANK");
@@ -758,7 +774,7 @@ fn claim_2_unload_waits_ready_mark() {
 #[test]
 fn claim_2_guard_starts_at_the_second_start() {
     let mut w = game(&with_idle([0, 1, 0], true));
-    let k = building(&mut w, "VF", 0, 0, 0);
+    let k = building(&mut w, "VEHICLEWORKS", 0, 0, 0);
     let tank = new_unit(&mut w, Kind::Vehicle, "TANK");
     assert_eq!(release::release(&mut w, k, tank), Outcome::Released);
     let mut started = false;
@@ -786,7 +802,7 @@ fn claim_2_guard_starts_at_the_second_start() {
 fn claim_2_guard_waits_ready_mark() {
     for waits in [true, false] {
         let mut w = game(&with_idle([0, 1, 5], waits));
-        let k = building(&mut w, "VF", 0, 0, 0);
+        let k = building(&mut w, "VEHICLEWORKS", 0, 0, 0);
         let tank = new_unit(&mut w, Kind::Vehicle, "TANK");
         assert_eq!(release::release(&mut w, k, tank), Outcome::Released);
         // The mark left by construction starts the unloading.
@@ -818,7 +834,7 @@ fn edge_illegal_apron() {
         let mut r = ruleset_with([2, 1]);
         r.globals.quirks.factory_apron_short_list = short;
         let mut w = game(&r);
-        let k = building(&mut w, "VF", 0, 0, 0);
+        let k = building(&mut w, "VEHICLEWORKS", 0, 0, 0);
         let illegal = !w.cells.footprint().is_legal(release::apron(&w, k).unwrap());
         assert_eq!(
             illegal, short,
@@ -855,7 +871,7 @@ fn issue_308_illegal_apron_gives_the_run_away_reply() {
         let mut r = ruleset_with([2, 1]);
         r.globals.quirks.factory_apron_short_list = true;
         let mut w = game(&r);
-        let k = building(&mut w, "VF", 0, 0, 0);
+        let k = building(&mut w, "VEHICLEWORKS", 0, 0, 0);
         assert!(!w.cells.footprint().is_legal(release::apron(&w, k).unwrap()));
         let tl = w.obj(k).unwrap().pos.cell();
         let spot = Target::Cell(CellXY::new(tl.x + 6, tl.y + 6));
@@ -897,12 +913,12 @@ fn hover_exit_reports_clear_and_factory_closes() {
     r.registries
         .get_mut("vehicles")
         .unwrap()
-        .push("HOVR".into());
-    r.sim.vehicles.insert("HOVR".into(), hover);
+        .push("HOVERRIG".into());
+    r.sim.vehicles.insert("HOVERRIG".into(), hover);
     let mut w = game(&r);
-    let k = building(&mut w, "VF", 0, 0, 0);
+    let k = building(&mut w, "VEHICLEWORKS", 0, 0, 0);
     let c = top_left(&w, k);
-    let h = new_unit(&mut w, Kind::Vehicle, "HOVR");
+    let h = new_unit(&mut w, Kind::Vehicle, "HOVERRIG");
     assert_eq!(release::release(&mut w, k, h), Outcome::Released);
     let half = glasnost_sim::consts::HALF;
     let mut sent = false;
@@ -932,7 +948,7 @@ fn hover_exit_reports_clear_and_factory_closes() {
     assert_eq!(o.beh.gate.door, Door::Closed);
     assert!(!release::tethered(&w, h));
     // A second hover can leave after it.
-    let h2 = new_unit(&mut w, Kind::Vehicle, "HOVR");
+    let h2 = new_unit(&mut w, Kind::Vehicle, "HOVERRIG");
     assert_eq!(release::release(&mut w, k, h2), Outcome::Released);
 }
 
@@ -945,7 +961,7 @@ fn hover_exit_across_own_foundation_reports_clear() {
     let mut r = ruleset_with([5, 3]);
     r.sim
         .buildings
-        .get_mut("VF")
+        .get_mut("VEHICLEWORKS")
         .unwrap()
         .number_impassable_rows = Some(2);
     let hover = glasnost_rules::sim::UnitType {
@@ -956,13 +972,13 @@ fn hover_exit_across_own_foundation_reports_clear() {
     r.registries
         .get_mut("vehicles")
         .unwrap()
-        .push("HOVR".into());
-    r.sim.vehicles.insert("HOVR".into(), hover);
+        .push("HOVERRIG".into());
+    r.sim.vehicles.insert("HOVERRIG".into(), hover);
     let mut w = game(&r);
-    let k = building(&mut w, "VF", 0, 0, 0);
+    let k = building(&mut w, "VEHICLEWORKS", 0, 0, 0);
     let c = top_left(&w, k);
     let dest = CellXY::new(c.x + 4, c.y + 1);
-    let h = new_unit(&mut w, Kind::Vehicle, "HOVR");
+    let h = new_unit(&mut w, Kind::Vehicle, "HOVERRIG");
     assert_eq!(release::release(&mut w, k, h), Outcome::Released);
     // Row VP3: in contact, a non-blocking cell of K gives no blocker; a
     // blocking cell still does.
@@ -1004,7 +1020,7 @@ fn hover_exit_across_own_foundation_reports_clear() {
     assert_eq!(o.beh.gate.door, Door::Closed);
     // The next vehicle is not refused as busy, and it leaves in its turn:
     // the first one does not hold the apron (claim 8's reply moves it on).
-    let h2 = new_unit(&mut w, Kind::Vehicle, "HOVR");
+    let h2 = new_unit(&mut w, Kind::Vehicle, "HOVERRIG");
     assert_eq!(release::release(&mut w, k, h2), Outcome::Released);
     let mut second = false;
     for _ in 0..1500 {
@@ -1069,19 +1085,19 @@ fn hover_exit_cell_with_building_adopts_substitute() {
     r.registries
         .get_mut("vehicles")
         .unwrap()
-        .push("HOVR".into());
-    r.sim.vehicles.insert("HOVR".into(), hover);
+        .push("HOVERRIG".into());
+    r.sim.vehicles.insert("HOVERRIG".into(), hover);
     let mut w = game(&r);
-    let k = building(&mut w, "VF", 0, 0, 0);
+    let k = building(&mut w, "VEHICLEWORKS", 0, 0, 0);
     let c = top_left(&w, k);
     let exit = CellXY::new(c.x + 4, c.y + 1);
-    let other = glasnost_sim::testkit::spawn(&mut w, Kind::Building, "VF", 0, exit, 0);
+    let other = glasnost_sim::testkit::spawn(&mut w, Kind::Building, "VEHICLEWORKS", 0, exit, 0);
     let o0 = top_left(&w, other);
     let foot: Vec<CellXY> = (0..2)
         .flat_map(|dy| (0..3).map(move |dx| CellXY::new(o0.x + dx, o0.y + dy)))
         .collect();
     assert!(foot.contains(&exit));
-    let h = new_unit(&mut w, Kind::Vehicle, "HOVR");
+    let h = new_unit(&mut w, Kind::Vehicle, "HOVERRIG");
     assert_eq!(release::release(&mut w, k, h), Outcome::Released);
     let mut substitute = None;
     let mut reported = false;

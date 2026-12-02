@@ -54,59 +54,73 @@ fn jumper(kind_infantry: bool) -> UnitType {
     }
 }
 
-/// The ruleset: infantry JJ (a jumpjet), JJTURN (with the jumpjet-turn
-/// flag), JJFLAT (no wobble); vehicles JV (a crashable jumpjet), BALLOON
-/// (balloon-hover), DEPL (a simple deployer that deploys to land) and
-/// DEPN (a simple deployer without the landing flag); buildings TALL (art
+/// The ruleset: infantry ROCKETEER (a jumpjet), ROCKETEERTURN (with the jumpjet-turn
+/// flag), ROCKETEERFLAT (no wobble); vehicles SKYCAR (a crashable jumpjet), BALLOON
+/// (balloon-hover), DEPLOYLOADER (a simple deployer that deploys to land) and
+/// DEPLOYNORMAL (a simple deployer without the landing flag); buildings TALL (art
 /// height 3) and LOW (art height 1).
 pub fn ruleset() -> Ruleset {
     let mut r = testkit::combat_ruleset();
     r.registries.get_mut("infantry").unwrap().extend(
         [
-            "JJ", "JJTURN", "JJFLAT", "JJFAST", "JJCRASH", "JJTALL", "JJLOCO", "JJBAL",
+            "ROCKETEER",
+            "ROCKETEERTURN",
+            "ROCKETEERFLAT",
+            "ROCKETEERFAST",
+            "ROCKETEERCRASH",
+            "ROCKETEERTALL",
+            "ROCKETEERLOCOMOTOR",
+            "ROCKETEERBALLOON",
         ]
         .map(String::from),
     );
-    r.registries
-        .get_mut("vehicles")
-        .unwrap()
-        .extend(["JV", "JVTALL", "BALLOON", "DEPL", "DEPN", "BDEPN"].map(String::from));
+    r.registries.get_mut("vehicles").unwrap().extend(
+        [
+            "SKYCAR",
+            "SKYCARTALL",
+            "BALLOON",
+            "DEPLOYLOADER",
+            "DEPLOYNORMAL",
+            "BOATDEPLOYER",
+        ]
+        .map(String::from),
+    );
     r.registries.insert(
         "buildings".into(),
         ["TALL", "LOW"].map(String::from).to_vec(),
     );
     let s = &mut r.sim;
-    s.infantry.insert("JJ".into(), jumper(true));
+    s.infantry.insert("ROCKETEER".into(), jumper(true));
     let mut turn = jumper(true);
     turn.jump_jet_turn = Some(true);
-    s.infantry.insert("JJTURN".into(), turn);
+    s.infantry.insert("ROCKETEERTURN".into(), turn);
     let mut fast = jumper(true);
     fast.jumpjet_speed = Some(40);
-    s.infantry.insert("JJFAST".into(), fast);
+    s.infantry.insert("ROCKETEERFAST".into(), fast);
     let mut crash = jumper(true);
     crash.crashable = Some(true);
-    s.infantry.insert("JJCRASH".into(), crash);
+    s.infantry.insert("ROCKETEERCRASH".into(), crash);
     let mut tall = jumper(true);
     tall.jumpjet_height = Some(2000);
-    s.infantry.insert("JJTALL".into(), tall);
+    s.infantry.insert("ROCKETEERTALL".into(), tall);
     let mut flat = jumper(true);
     flat.jumpjet_no_wobbles = Some(true);
-    s.infantry.insert("JJFLAT".into(), flat);
+    s.infantry.insert("ROCKETEERFLAT".into(), flat);
     // A balloon-hover infantry jumpjet (S-0502 claims 24 and 28: stop makes two empty assignments, with no vehicle equality suppression).
     let mut jjbal = jumper(true);
     jjbal.balloon_hover = Some(true);
-    s.infantry.insert("JJBAL".into(), jjbal);
+    s.infantry.insert("ROCKETEERBALLOON".into(), jjbal);
     let mut jv = jumper(false);
     jv.crashable = Some(true);
-    s.vehicles.insert("JV".into(), jv);
+    s.vehicles.insert("SKYCAR".into(), jv);
     // The jumpjet locomotor without the JumpJet type flag: the own-cell filter of S-0502 claim 23 concerns the flag.
     let mut loco = jumper(true);
     loco.jumpjet = Some(false);
-    s.infantry.insert("JJLOCO".into(), loco);
+    s.infantry.insert("ROCKETEERLOCOMOTOR".into(), loco);
     let mut jvtall = jumper(false);
     jvtall.crashable = Some(true);
     jvtall.jumpjet_height = Some(2000);
-    s.vehicles.insert("JVTALL".into(), jvtall);
+    s.vehicles.insert("SKYCARTALL".into(), jvtall);
     let mut bal = jumper(false);
     bal.balloon_hover = Some(true);
     bal.mobile_fire = Some(true);
@@ -115,14 +129,14 @@ pub fn ruleset() -> Ruleset {
     let mut depl = jumper(false);
     depl.is_simple_deployer = Some(true);
     depl.deploy_to_land = Some(true);
-    s.vehicles.insert("DEPL".into(), depl);
+    s.vehicles.insert("DEPLOYLOADER".into(), depl);
     let mut bdepn = jumper(false);
     bdepn.balloon_hover = Some(true);
     bdepn.is_simple_deployer = Some(true);
-    s.vehicles.insert("BDEPN".into(), bdepn);
+    s.vehicles.insert("BOATDEPLOYER".into(), bdepn);
     let mut depn = jumper(false);
     depn.is_simple_deployer = Some(true);
-    s.vehicles.insert("DEPN".into(), depn);
+    s.vehicles.insert("DEPLOYNORMAL".into(), depn);
     for (n, art) in [("TALL", 3), ("LOW", 1)] {
         let mut b = BuildingType {
             strength: Some(500),

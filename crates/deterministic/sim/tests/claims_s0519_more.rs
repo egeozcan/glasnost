@@ -24,7 +24,7 @@ fn bombed(w: &mut World, kind: Kind, name: &str, c: glasnost_map::CellXY) -> (Ob
 #[test]
 fn a_captured_building_loses_its_bomb() {
     let mut w = world(|_| {});
-    let (b, t) = bombed(&mut w, Kind::Building, "BLDG", at(0, 0));
+    let (b, t) = bombed(&mut w, Kind::Building, "EDIFICE", at(0, 0));
     ownership::change(&mut w, b, Some(HouseId(0)), Cause::Capture);
     assert!(w.obj(b).unwrap().combat.bomb.is_none());
     run_to(&mut w, t + 60);
@@ -46,7 +46,7 @@ fn a_garrisonable_building_keeps_its_bomb() {
 #[test]
 fn a_unit_changing_owner_keeps_its_bomb() {
     let mut w = world(|_| {});
-    let (v, t) = bombed(&mut w, Kind::Vehicle, "VICT", at(0, 0));
+    let (v, t) = bombed(&mut w, Kind::Vehicle, "QUARRY", at(0, 0));
     w.obj_mut(v).unwrap().owner = Some(HouseId(0));
     let b = w.obj(v).unwrap().combat.bomb.unwrap();
     assert_eq!((b.planted, b.house), (t, Some(HouseId(0))));
@@ -58,8 +58,8 @@ fn a_unit_changing_owner_keeps_its_bomb() {
 #[test]
 fn a_killed_carrier_sets_its_bomb_off_once() {
     let mut w = world(|_| {});
-    let (v, _) = bombed(&mut w, Kind::Vehicle, "VICT", at(0, 0));
-    let near = quiet(&mut w, Kind::Vehicle, "VICT", 1, at(1, 0));
+    let (v, _) = bombed(&mut w, Kind::Vehicle, "QUARRY", at(0, 0));
+    let near = quiet(&mut w, Kind::Vehicle, "QUARRY", 1, at(1, 0));
     w.obj_mut(v).unwrap().health = 50;
     run_to(&mut w, 70);
     assert!(w.obj(v).is_none());
@@ -70,8 +70,8 @@ fn a_killed_carrier_sets_its_bomb_off_once() {
 #[test]
 fn a_carrier_that_dies_off_the_map_is_silent() {
     let mut w = world(|_| {});
-    let (v, _) = bombed(&mut w, Kind::Vehicle, "VICT", at(0, 0));
-    let near = quiet(&mut w, Kind::Vehicle, "VICT", 1, at(1, 0));
+    let (v, _) = bombed(&mut w, Kind::Vehicle, "QUARRY", at(0, 0));
+    let near = quiet(&mut w, Kind::Vehicle, "QUARRY", 1, at(1, 0));
     w.obj_mut(v).unwrap().on_map = false;
     bomb::carrier_killed(&mut w, v);
     assert!(w.obj(v).unwrap().combat.bomb.is_none());
@@ -83,7 +83,7 @@ fn a_carrier_that_dies_off_the_map_is_silent() {
 fn the_detonate_order_names_the_planters_house() {
     for planter_name in [true, false] {
         let mut w = world(|r| r.globals.quirks.detonate_in_planter_name = planter_name);
-        let (v, _) = bombed(&mut w, Kind::Vehicle, "VICT", at(0, 0));
+        let (v, _) = bombed(&mut w, Kind::Vehicle, "QUARRY", at(0, 0));
         run_to(&mut w, 6);
         assert!(orders::issue(
             &mut w,
@@ -104,7 +104,7 @@ fn the_detonate_order_names_the_planters_house() {
 #[test]
 fn a_hurt_suicide_firer_still_dies() {
     let mut w = world(|_| {});
-    let k = quiet(&mut w, Kind::Infantry, "KAMI", 0, at(0, 0));
+    let k = quiet(&mut w, Kind::Infantry, "KAMIKAZEMAN", 0, at(0, 0));
     w.obj_mut(k).unwrap().health = 1;
     glasnost_sim::combat::fire::shot(&mut w, k, 0, Target::Cell(at(2, 0)));
     assert!(w.obj(k).is_none() || health(&w, k) <= 0);
@@ -123,7 +123,7 @@ fn sabotage(w: &mut World, name: &str, house: u8, target: ObjectId) -> ObjectId 
 }
 
 fn target_building(w: &mut World) -> ObjectId {
-    quiet(w, Kind::Building, "BLDG", 1, at(0, 0))
+    quiet(w, Kind::Building, "EDIFICE", 1, at(0, 0))
 }
 
 // spec: S-0519 claim 13, 14 and F4 (T13 a: an arrival plants a charge: a countdown of K = trunc(0.0111 x 900) = 9 ticks starts in the arrival tick and the walker is recorded as the planter)
@@ -131,7 +131,7 @@ fn target_building(w: &mut World) -> ObjectId {
 fn an_arrival_plants_a_charge() {
     let mut w = world(|_| {});
     let b = target_building(&mut w);
-    let s = sabotage(&mut w, "SABO", 0, b);
+    let s = sabotage(&mut w, "SABOTEUR", 0, b);
     assert_eq!(bomb::charge_countdown(&w), 9);
     assert_eq!(bomb::charge_flash(&w), 4);
     let now = w.tick;
@@ -151,7 +151,7 @@ fn an_arrival_plants_a_charge() {
 fn the_charge_kills_and_credits_the_planter() {
     let mut w = world(|_| {});
     let b = target_building(&mut w);
-    let s = sabotage(&mut w, "SABO", 0, b);
+    let s = sabotage(&mut w, "SABOTEUR", 0, b);
     bomb::charge_arrival(&mut w, s);
     run_to(&mut w, 40);
     assert!(w.obj(b).is_none(), "destroyed");
@@ -163,10 +163,10 @@ fn the_charge_kills_and_credits_the_planter() {
 fn a_second_charge_is_refused() {
     let mut w = world(|_| {});
     let b = target_building(&mut w);
-    let first = sabotage(&mut w, "SABO", 0, b);
+    let first = sabotage(&mut w, "SABOTEUR", 0, b);
     bomb::charge_arrival(&mut w, first);
     let until = w.obj(b).unwrap().combat.delay_kill_until;
-    let second = sabotage(&mut w, "SABO", 0, b);
+    let second = sabotage(&mut w, "SABOTEUR", 0, b);
     assert!(bomb::charge_arrival(&mut w, second));
     let o = w.obj(b).unwrap();
     assert_eq!(
@@ -186,7 +186,7 @@ fn a_building_being_sold_refuses_the_charge() {
         .unwrap()
         .beh
         .force(Behaviour::Selling, tick, stale);
-    let s = sabotage(&mut w, "SABO", 0, b);
+    let s = sabotage(&mut w, "SABOTEUR", 0, b);
     assert!(bomb::charge_arrival(&mut w, s));
     assert!(w.obj(b).unwrap().combat.delay_kill_until.is_none());
 }
@@ -196,7 +196,7 @@ fn a_building_being_sold_refuses_the_charge() {
 fn the_planter_rearms_with_the_second_weapon_delay() {
     let mut w = world(|_| {});
     let b = target_building(&mut w);
-    let s = sabotage(&mut w, "SABO", 0, b);
+    let s = sabotage(&mut w, "SABOTEUR", 0, b);
     bomb::charge_arrival(&mut w, s);
     let d = w.obj(s).unwrap().combat.rearm_delay;
     assert!((3..=5).contains(&d), "the short arrival delay R(3, 5): {d}");
@@ -229,7 +229,7 @@ fn the_veterancy_ability_plants_only_with_the_quirk_off() {
 fn an_owner_change_keeps_the_countdown() {
     let mut w = world(|_| {});
     let b = target_building(&mut w);
-    let s = sabotage(&mut w, "SABO", 0, b);
+    let s = sabotage(&mut w, "SABOTEUR", 0, b);
     bomb::charge_arrival(&mut w, s);
     ownership::change(&mut w, b, Some(HouseId(0)), Cause::Capture);
     run_to(&mut w, 40);

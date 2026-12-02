@@ -216,7 +216,7 @@ fn claim_8_spread_list_offers() {
     let (c, n, m) = (at(0, 0), at(1, 0), at(-1, 0));
     let mut w = game_with_ore(&r, &[(c, ORE, 1), (n, ORE, 6), (m, ORE, 6)], 7);
     w.econ.resources.tiberiums[0].spread = Default::default();
-    place_vehicle(&mut w, "HARV", 0, m, 0);
+    place_vehicle(&mut w, "HARVESTER", 0, m, 0);
     resource::take_bales(&mut w, c, 9);
     // m holds a vehicle: not added; n added and marked.
     assert_eq!(spread_cells(&w, 0), vec![n]);
@@ -314,7 +314,7 @@ fn claim_9_quirk_spread_attempts_count_failures() {
             let mut w = game_with_ore(&r, &[(a, ORE, 6), (b, ORE, 6)], seed);
             assert_eq!(spread_cells(&w, 0), vec![a, b]);
             // A vehicle on a: a fails claim 8's conditions when it is taken.
-            place_vehicle(&mut w, "HARV", 0, a, 0);
+            place_vehicle(&mut w, "HARVESTER", 0, a, 0);
             testkit::run(&mut w, 1);
             grown.push(
                 neighbours(b)

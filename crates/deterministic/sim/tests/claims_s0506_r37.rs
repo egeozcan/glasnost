@@ -38,8 +38,8 @@ fn dec(s: &str) -> Option<Decimal> {
     Some(Decimal(s.into()))
 }
 
-/// Rocket types RKA (set A) and RKB (set B); launchers LNA (one RKA slot)
-/// and LNC (four RKB slots, so that the 9-tick launch spacing keeps the
+/// Rocket types ROCKETA (set A) and ROCKETB (set B); launchers LAUNCHERA (one ROCKETA slot)
+/// and LAUNCHERC (four ROCKETB slots, so that the 9-tick launch spacing keeps the
 /// first missile preparing for 27 ticks) with the spawner weapon Launch;
 /// the target vehicle VICTIM, the aircraft FLYER, the unarmed vehicles
 /// PLAIN (no cloak flag of its own) and SEEKER (sensors, sight 3); the
@@ -50,10 +50,10 @@ fn rules() -> Ruleset {
     let push = |r: &mut Ruleset, reg: &str, n: &str| {
         r.registries.entry(reg.into()).or_default().push(n.into());
     };
-    for n in ["RKA", "RKB", "FLYER"] {
+    for n in ["ROCKETA", "ROCKETB", "FLYER"] {
         push(&mut r, "aircraft", n);
     }
-    for n in ["LNA", "LNC", "VICTIM", "PLAIN", "SEEKER"] {
+    for n in ["LAUNCHERA", "LAUNCHERC", "VICTIM", "PLAIN", "SEEKER"] {
         push(&mut r, "vehicles", n);
     }
     let rocket = |speed| UnitType {
@@ -92,8 +92,8 @@ fn rules() -> Ruleset {
         ..Default::default()
     };
     let s = &mut r.sim;
-    s.aircraft.insert("RKA".into(), rocket(50));
-    s.aircraft.insert("RKB".into(), rocket(40));
+    s.aircraft.insert("ROCKETA".into(), rocket(50));
+    s.aircraft.insert("ROCKETB".into(), rocket(40));
     s.aircraft.insert(
         "FLYER".into(),
         UnitType {
@@ -104,8 +104,10 @@ fn rules() -> Ruleset {
             ..Default::default()
         },
     );
-    s.vehicles.insert("LNA".into(), launcher("RKA", 1));
-    s.vehicles.insert("LNC".into(), launcher("RKB", 4));
+    s.vehicles
+        .insert("LAUNCHERA".into(), launcher("ROCKETA", 1));
+    s.vehicles
+        .insert("LAUNCHERC".into(), launcher("ROCKETB", 4));
     s.vehicles.insert("VICTIM".into(), vehicle());
     let mut plain = vehicle();
     plain.combat.cloaking_speed = Some(2);
@@ -127,8 +129,8 @@ fn rules() -> Ruleset {
         },
     );
     let g = &mut s.general;
-    g.v3_rocket_type = Some("RKA".into());
-    g.d_misl_type = Some("RKB".into());
+    g.v3_rocket_type = Some("ROCKETA".into());
+    g.d_misl_type = Some("ROCKETB".into());
     g.v3_rocket_pause_frames = Some(4);
     g.v3_rocket_tilt_frames = Some(10);
     g.v3_rocket_altitude = Some(600);
@@ -229,12 +231,12 @@ fn release_cell(w: &World, x: ObjectId) -> Option<glasnost_map::CellXY> {
     w.spawned.kamikaze.iter().find(|e| e.0 == x).map(|e| e.1)
 }
 
-/// LNA at FLYER, held in the air at the launch: the world at the end of
+/// LAUNCHERA at FLYER, held in the air at the launch: the world at the end of
 /// the launch tick, the missile and the launch tick.
 fn at_a_flyer() -> (World, ObjectId, ObjectId, i32) {
     let r = rules();
     let mut w = testkit::game_with(&r, SIZE, 7);
-    let lna = put(&mut w, Kind::Vehicle, "LNA", 0, 0, 0);
+    let lna = put(&mut w, Kind::Vehicle, "LAUNCHERA", 0, 0, 0);
     let flyer = put(&mut w, Kind::Aircraft, "FLYER", 1, 8, 0);
     hold_up(&mut w, Some(flyer));
     assert!(in_air(&w, flyer), "set-up: the target is in the air");
@@ -310,7 +312,7 @@ fn r26_b_the_target_landing_gives_the_missile_nothing() {
 fn r26_d_a_landed_aircraft_target_fixes_the_aim_at_the_launch() {
     let r = rules();
     let mut w = testkit::game_with(&r, SIZE, 7);
-    let lna = put(&mut w, Kind::Vehicle, "LNA", 0, 0, 0);
+    let lna = put(&mut w, Kind::Vehicle, "LAUNCHERA", 0, 0, 0);
     let flyer = put(&mut w, Kind::Aircraft, "FLYER", 1, 8, 0);
     assert!(!in_air(&w, flyer), "set-up: standing landed");
     let aim = w.obj(flyer).unwrap().pos;
@@ -363,7 +365,7 @@ fn q2748_interim_the_release_cell_given_at_the_re_order_fixes_the_flight() {
     assert!(near(at.expect("it detonates"), aim));
 }
 
-/// LNC shot at `target`, the first missile preparing.
+/// LAUNCHERC shot at `target`, the first missile preparing.
 fn preparing(w: &mut World, lnc: ObjectId, target: ObjectId) -> ObjectId {
     let (x, _) = launch(w, lnc, target, None);
     let c = controller(w, lnc);
@@ -391,7 +393,7 @@ fn assert_reset(w: &World, lnc: ObjectId, x: ObjectId, what: &str) {
 fn r7_c_the_reset_comes_at_the_destroying_hit_of_an_infantry_target() {
     let r = rules();
     let mut w = testkit::game_with(&r, SIZE, 7);
-    let lnc = put(&mut w, Kind::Vehicle, "LNC", 0, 0, 0);
+    let lnc = put(&mut w, Kind::Vehicle, "LAUNCHERC", 0, 0, 0);
     let man = put(&mut w, Kind::Infantry, "WALKER", 1, 8, 0);
     let x = preparing(&mut w, lnc, man);
     let last = w.obj(man).unwrap().pos.cell();
@@ -420,7 +422,7 @@ fn r21_going_inside_or_removed_the_release_cell_is_f8s() {
     for inside in [true, false] {
         let r = rules();
         let mut w = testkit::game_with(&r, SIZE, 7);
-        let lnc = put(&mut w, Kind::Vehicle, "LNC", 0, 0, 0);
+        let lnc = put(&mut w, Kind::Vehicle, "LAUNCHERC", 0, 0, 0);
         let man = put(&mut w, Kind::Infantry, "WALKER", 1, 8, 0);
         let x = preparing(&mut w, lnc, man);
         if inside {
@@ -432,14 +434,14 @@ fn r21_going_inside_or_removed_the_release_cell_is_f8s() {
     }
 }
 
-/// LNC shot at a PLAIN of `house` that then gets its own cloak flag (a
+/// LAUNCHERC shot at a PLAIN of `house` that then gets its own cloak flag (a
 /// cloaking crate's effect), with a SEEKER of the spawner's house next to
 /// it when `sensor`; runs until it starts to cloak and checks the reset in
 /// that tick.
 fn r7_d(house: u8, sensor: bool) {
     let r = rules();
     let mut w = testkit::game_with(&r, SIZE, 7);
-    let lnc = put(&mut w, Kind::Vehicle, "LNC", 0, 0, 0);
+    let lnc = put(&mut w, Kind::Vehicle, "LAUNCHERC", 0, 0, 0);
     let plain = put(&mut w, Kind::Vehicle, "PLAIN", house, 8, 0);
     if sensor {
         put(&mut w, Kind::Vehicle, "SEEKER", 0, 8, 1);
@@ -492,7 +494,7 @@ fn seams7a_r21_d_the_sale_of_a_building_target_resets_at_its_removal() {
     shed.econ.buildup_frames = Some(10);
     r.sim.buildings.insert("SHED".into(), shed);
     let mut w = testkit::game_with(&r, SIZE, 7);
-    let lnc = put(&mut w, Kind::Vehicle, "LNC", 0, 0, 0);
+    let lnc = put(&mut w, Kind::Vehicle, "LAUNCHERC", 0, 0, 0);
     let b = put(&mut w, Kind::Building, "SHED", 1, 8, 0);
     testkit::run(&mut w, 4);
     let house = w.obj(b).unwrap().owner.unwrap();
@@ -557,7 +559,7 @@ fn seams7a_r7_c_the_reset_comes_at_the_destroying_hit_of_a_sinking_vessel() {
         }
     };
     water(&mut w);
-    let lnc = put(&mut w, Kind::Vehicle, "LNC", 0, 0, 0);
+    let lnc = put(&mut w, Kind::Vehicle, "LAUNCHERC", 0, 0, 0);
     let ship = put(&mut w, Kind::Vehicle, "SKIFF", 1, 8, 0);
     water(&mut w);
     let x = preparing(&mut w, lnc, ship);

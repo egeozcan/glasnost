@@ -21,10 +21,13 @@ fn a_tethered_released_vehicle_gets_impossible_and_does_not_fire() {
     b.foundation = Some([3, 2]);
     b.weapons_factory = Some(true);
     b.deploy_time = dec("0.01");
-    r.registries.get_mut("buildings").unwrap().push("VF".into());
-    r.sim.buildings.insert("VF".into(), b);
+    r.registries
+        .get_mut("buildings")
+        .unwrap()
+        .push("VEHICLEWORKS".into());
+    r.sim.buildings.insert("VEHICLEWORKS".into(), b);
     let mut w = game(&r);
-    let k = building(&mut w, "VF", 0, 0, 0);
+    let k = building(&mut w, "VEHICLEWORKS", 0, 0, 0);
     let foe = testkit::spawn(
         &mut w,
         Kind::Vehicle,
@@ -78,10 +81,13 @@ fn a_tethered_healer_gets_impossible_before_its_illegal() {
     b.foundation = Some([3, 2]);
     b.weapons_factory = Some(true);
     b.deploy_time = dec("0.01");
-    r.registries.get_mut("buildings").unwrap().push("VF".into());
-    r.sim.buildings.insert("VF".into(), b);
+    r.registries
+        .get_mut("buildings")
+        .unwrap()
+        .push("VEHICLEWORKS".into());
+    r.sim.buildings.insert("VEHICLEWORKS".into(), b);
     let mut w = game(&r);
-    let k = building(&mut w, "VF", 0, 0, 0);
+    let k = building(&mut w, "VEHICLEWORKS", 0, 0, 0);
     // A vehicle at full health: the healer's test fails.
     let mate = testkit::spawn(
         &mut w,
@@ -109,10 +115,13 @@ fn the_tether_is_no_illegal_reason() {
     b.foundation = Some([3, 2]);
     b.weapons_factory = Some(true);
     b.deploy_time = dec("0.01");
-    r.registries.get_mut("buildings").unwrap().push("VF".into());
-    r.sim.buildings.insert("VF".into(), b);
+    r.registries
+        .get_mut("buildings")
+        .unwrap()
+        .push("VEHICLEWORKS".into());
+    r.sim.buildings.insert("VEHICLEWORKS".into(), b);
     let mut w = game(&r);
-    let k = building(&mut w, "VF", 0, 0, 0);
+    let k = building(&mut w, "VEHICLEWORKS", 0, 0, 0);
     let foe = testkit::spawn(
         &mut w,
         Kind::Vehicle,

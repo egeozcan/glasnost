@@ -32,14 +32,14 @@ fn pair(n: &str, d: &str) -> [String; 2] {
 }
 
 /// The harvest ruleset plus animation types DOCK, DOCKL (a long docking
-/// animation), PAY, PAYE (endless), UNLD and their damaged forms DOCKD,
-/// PAYD, UNLDD; REFN's art gives docking DOCK/DOCKD, payment PAY/PAYD and
-/// unloading UNLD/UNLDD; DOCKB is REFN without the refinery flag (a
+/// animation), PAY, PAYE (endless), UNLOAD and their damaged forms DOCKD,
+/// PAYD, UNLOADD; REFINERY's art gives docking DOCK/DOCKD, payment PAY/PAYD and
+/// unloading UNLOAD/UNLOADD; DOCKB is REFINERY without the refinery flag (a
 /// dock-unload building that is not a refinery-flag building).
 fn rules() -> Ruleset {
     let mut r = ruleset();
     for n in [
-        "DOCK", "DOCKL", "DOCKD", "PAY", "PAYE", "PAYD", "UNLD", "UNLDD",
+        "DOCK", "DOCKL", "DOCKD", "PAY", "PAYE", "PAYD", "UNLOAD", "UNLOADD",
     ] {
         r.registries
             .entry("animations".into())
@@ -55,17 +55,17 @@ fn rules() -> Ruleset {
         // spec: S-0109 Import mapping (LoopCount −1: endless)
         ("PAYE", 6, Some(-1)),
         ("PAYD", 6, None),
-        ("UNLD", 20, None),
-        ("UNLDD", 20, None),
+        ("UNLOAD", 20, None),
+        ("UNLOADD", 20, None),
     ] {
         s.animations.insert(n.into(), anim(f, l));
     }
     let names = BTreeMap::from([
         ("PreProductionAnim".to_owned(), pair("DOCK", "DOCKD")),
         ("SpecialAnim".to_owned(), pair("PAY", "PAYD")),
-        ("ProductionAnim".to_owned(), pair("UNLD", "UNLDD")),
+        ("ProductionAnim".to_owned(), pair("UNLOAD", "UNLOADD")),
     ]);
-    let refn = s.buildings.get_mut("REFN").unwrap();
+    let refn = s.buildings.get_mut("REFINERY").unwrap();
     refn.econ.slot_names = Some(names);
     let mut dockb = refn.clone();
     dockb.econ.refinery = None;
@@ -89,7 +89,7 @@ fn names(r: &mut Ruleset, building: &str, f: impl FnOnce(&mut BTreeMap<String, [
 /// with the building in its west neighbour cell.
 fn docked(w: &mut World, building: &str, load: Vec<i32>) -> (ObjectId, ObjectId) {
     let refn = place_building(w, building, 0, at(-6, -1));
-    let h = place_vehicle(w, "HARV", 0, at(-3, 0), 16384);
+    let h = place_vehicle(w, "HARVESTER", 0, at(-3, 0), 16384);
     let o = w.obj_mut(h).unwrap();
     o.contact = Some(refn);
     o.econ.harvest = Some(HarvestState {
@@ -141,10 +141,10 @@ fn unload(r: &Ruleset, building: &str, load: Vec<i32>) -> Run {
     let f = until(&mut w, 400, |w| harvest::state_of(w, h).finishing).expect("finishing");
     let mut e = None;
     let mut broken = None;
-    let mut seen = plays(&w, b, "UNLD");
+    let mut seen = plays(&w, b, "UNLOAD");
     for _ in 0..400 {
         testkit::run(&mut w, 1);
-        let now = plays(&w, b, "UNLD");
+        let now = plays(&w, b, "UNLOAD");
         if seen && !now && e.is_none() {
             e = Some(w.tick);
         }
@@ -166,7 +166,7 @@ fn unload(r: &Ruleset, building: &str, load: Vec<i32>) -> Run {
 fn claim_11_docking_payment_and_unloading_animations() {
     let r = rules();
     let mut w = game(&r);
-    let (b, h) = docked(&mut w, "REFN", vec![2, 0]);
+    let (b, h) = docked(&mut w, "REFINERY", vec![2, 0]);
     assert!(playing(&w, b).is_empty(), "nothing plays before unloading");
     until(&mut w, 100, |w| harvest::state_of(w, h).unloading).expect("unloading");
     assert!(
@@ -181,10 +181,10 @@ fn claim_11_docking_payment_and_unloading_animations() {
         "the payment animation: {:?}",
         playing(&w, b)
     );
-    assert!(!plays(&w, b, "UNLD"));
+    assert!(!plays(&w, b, "UNLOAD"));
     until(&mut w, 100, |w| harvest::state_of(w, h).finishing).expect("finishing");
     assert!(
-        plays(&w, b, "UNLD"),
+        plays(&w, b, "UNLOAD"),
         "the unloading animation: {:?}",
         playing(&w, b)
     );
@@ -194,11 +194,11 @@ fn claim_11_docking_payment_and_unloading_animations() {
 #[test]
 fn claim_11_payment_animation_kept_then_stopped() {
     let mut r = rules();
-    names(&mut r, "REFN", |n| {
+    names(&mut r, "REFINERY", |n| {
         n.insert("SpecialAnim".into(), pair("PAYE", "PAYE"));
     });
     let mut w = game(&r);
-    let (b, h) = docked(&mut w, "REFN", vec![2, 3]);
+    let (b, h) = docked(&mut w, "REFINERY", vec![2, 3]);
     let c0 = w.houses[0].credits;
     until(&mut w, 100, |w| w.houses[0].credits != c0).expect("first payment");
     let first = w
@@ -229,7 +229,7 @@ fn claim_11_payment_animation_kept_then_stopped() {
 #[test]
 fn claim_11_harvester_waits_for_the_unloading_animation() {
     let r = rules();
-    let run = unload(&r, "REFN", vec![2, 0]);
+    let run = unload(&r, "REFINERY", vec![2, 0]);
     let e = run.e.expect("the unloading animation ends");
     assert!(e > run.f + 1, "the animation lasts: f {} e {e}", run.f);
     assert!(
@@ -242,12 +242,12 @@ fn claim_11_harvester_waits_for_the_unloading_animation() {
 // spec: S-0402 scenario H1 variant e (ii) (a longer docking animation leaves the break at the same tick relative to f: the docking and payment animations never delay the harvester)
 #[test]
 fn claim_11_docking_animation_does_not_delay() {
-    let short = unload(&rules(), "REFN", vec![2, 0]);
+    let short = unload(&rules(), "REFINERY", vec![2, 0]);
     let mut r = rules();
-    names(&mut r, "REFN", |n| {
+    names(&mut r, "REFINERY", |n| {
         n.insert("PreProductionAnim".into(), pair("DOCKL", "DOCKL"));
     });
-    let long = unload(&r, "REFN", vec![2, 0]);
+    let long = unload(&r, "REFINERY", vec![2, 0]);
     assert_eq!(long.broken - long.f, short.broken - short.f);
 }
 
@@ -255,10 +255,10 @@ fn claim_11_docking_animation_does_not_delay() {
 #[test]
 fn claim_11_no_unloading_animation_no_wait() {
     let mut r = rules();
-    names(&mut r, "REFN", |n| {
+    names(&mut r, "REFINERY", |n| {
         n.remove("ProductionAnim");
     });
-    let run = unload(&r, "REFN", vec![2, 0]);
+    let run = unload(&r, "REFINERY", vec![2, 0]);
     assert_eq!(run.e, None);
     assert_eq!(run.broken, run.f + 1);
 }
@@ -279,7 +279,7 @@ fn claim_11_non_refinery_dock_building_plays_no_unloading_animation() {
     assert_eq!(run.broken, run.f + 1, "no wait");
 }
 
-/// `rules()` with a refinery smoke type on REFN (S-0616 claim 1): the
+/// `rules()` with a refinery smoke type on REFINERY (S-0616 claim 1): the
 /// smoke system PLUME (smoke kind, PUFF, a long emission interval) at one
 /// set smoke point, with a long refinery-smoke time.
 fn smoky_rules() -> Ruleset {
@@ -311,7 +311,7 @@ fn smoky_rules() -> Ruleset {
             ..Default::default()
         },
     );
-    let refn = r.sim.buildings.get_mut("REFN").unwrap();
+    let refn = r.sim.buildings.get_mut("REFINERY").unwrap();
     refn.refinery_smoke_particle_system = Some("PLUME".into());
     refn.refinery_smoke_offsets = Some(vec![[40, 0, 0]]);
     r.sim.general.refinery_smoke_frames = Some(5000);
@@ -328,7 +328,7 @@ fn slot(w: &World, b: ObjectId, s: DepotSlot) -> Option<ObjectId> {
 fn claim_11_r84_smoke_before_payment_animation() {
     let r = smoky_rules();
     let mut w = game(&r);
-    let (b, _h) = docked(&mut w, "REFN", vec![2, 0]);
+    let (b, _h) = docked(&mut w, "REFINERY", vec![2, 0]);
     let c0 = w.houses[0].credits;
     until(&mut w, 100, |w| w.houses[0].credits != c0).expect("the payment");
     let pay = slot(&w, b, DepotSlot::Special1).expect("the payment animation plays");
@@ -347,14 +347,14 @@ fn claim_11_r84_smoke_before_payment_animation() {
     );
 }
 
-/// The scenario-stream values taken from docking at REFN with an empty
+/// The scenario-stream values taken from docking at REFINERY with an empty
 /// load until the tick in which the harvester becomes *finishing*, with
 /// PAY's random rate `rate`, and the world at the end of that tick.
 fn empty_docking(rate: Option<[i32; 2]>) -> (u64, World, ObjectId) {
     let mut r = rules();
     r.sim.animations.get_mut("PAY").unwrap().random_rate = rate;
     let mut w = game(&r);
-    let (b, h) = docked(&mut w, "REFN", vec![0, 0]);
+    let (b, h) = docked(&mut w, "REFINERY", vec![0, 0]);
     let t0 = w.rng.taken();
     until(&mut w, 200, |w| harvest::state_of(w, h).finishing).expect("finishing");
     (w.rng.taken() - t0, w, b)
@@ -374,20 +374,20 @@ fn claim_11_r84_empty_load_row_starts_and_stops_the_payment_animation() {
         None,
         "the payment animation has left play"
     );
-    assert!(plays(&w, b, "UNLD"), "{:?}", playing(&w, b));
+    assert!(plays(&w, b, "UNLOAD"), "{:?}", playing(&w, b));
 }
 
 // spec: S-0402 Terms (r84: the art read fills an empty damaged name with the normal name, S-0108 Import mapping, so a damaged building whose art gives only the normal name plays the normal animation, for each of the three alike) and scenario H28 part d
 #[test]
 fn claim_11_r84_damaged_with_only_normal_names_plays_normal() {
     let mut r = rules();
-    names(&mut r, "REFN", |n| {
+    names(&mut r, "REFINERY", |n| {
         n.insert("PreProductionAnim".into(), pair("DOCK", "DOCK"));
         n.insert("SpecialAnim".into(), pair("PAY", "PAY"));
-        n.insert("ProductionAnim".into(), pair("UNLD", "UNLD"));
+        n.insert("ProductionAnim".into(), pair("UNLOAD", "UNLOAD"));
     });
     let mut w = game(&r);
-    let (b, h) = docked(&mut w, "REFN", vec![2, 0]);
+    let (b, h) = docked(&mut w, "REFINERY", vec![2, 0]);
     // spec: S-0003 claim C9 (the yellow threshold: the testkit's 0.5)
     let full = w.obj(b).unwrap().health;
     w.obj_mut(b).unwrap().health = full / 2;
@@ -397,7 +397,7 @@ fn claim_11_r84_damaged_with_only_normal_names_plays_normal() {
     until(&mut w, 100, |w| w.houses[0].credits != c0).expect("the payment");
     assert!(plays(&w, b, "PAY"), "{:?}", playing(&w, b));
     until(&mut w, 100, |w| harvest::state_of(w, h).finishing).expect("finishing");
-    assert!(plays(&w, b, "UNLD"), "{:?}", playing(&w, b));
+    assert!(plays(&w, b, "UNLOAD"), "{:?}", playing(&w, b));
     let f = w.tick;
     let mut broken = None;
     for _ in 0..200 {
@@ -417,18 +417,18 @@ fn claim_11_r84_damaged_with_only_normal_names_plays_normal() {
 #[test]
 fn claim_11_r84_only_damaged_names_at_full_health_play_nothing() {
     let mut r = rules();
-    names(&mut r, "REFN", |n| {
+    names(&mut r, "REFINERY", |n| {
         n.insert("PreProductionAnim".into(), pair("", "DOCKD"));
         n.insert("SpecialAnim".into(), pair("", "PAYD"));
-        n.insert("ProductionAnim".into(), pair("", "UNLDD"));
+        n.insert("ProductionAnim".into(), pair("", "UNLOADD"));
     });
     let mut w = game(&r);
-    let (b, h) = docked(&mut w, "REFN", vec![2, 0]);
+    let (b, h) = docked(&mut w, "REFINERY", vec![2, 0]);
     until(&mut w, 100, |w| harvest::state_of(w, h).unloading).expect("unloading");
     let c0 = w.houses[0].credits;
     until(&mut w, 100, |w| w.houses[0].credits != c0).expect("the payment");
     assert!(playing(&w, b).is_empty(), "{:?}", playing(&w, b));
-    let run = unload(&r, "REFN", vec![2, 0]);
+    let run = unload(&r, "REFINERY", vec![2, 0]);
     assert_eq!(run.e, None);
     assert_eq!(run.broken, run.f + 1);
 }
@@ -458,8 +458,8 @@ fn claim_11_issue_444_the_slots_of_a_whole_cycle_from_contact() {
         }
     }
     let mut w = game_with_ore(&r, &ore, 7);
-    let b = place_building(&mut w, "REFN", 0, at(-6, -1));
-    let h = place_vehicle(&mut w, "HARV", 0, at(0, 0), 0);
+    let b = place_building(&mut w, "REFINERY", 0, at(-6, -1));
+    let h = place_vehicle(&mut w, "HARVESTER", 0, at(0, 0), 0);
     w.obj_mut(h).unwrap().beh.queue(None);
     w.obj_mut(h).unwrap().beh.current = None;
     // spec: S-0215 claim 15 row 4 (the placement fall-back of a harvester queues harvest)
@@ -524,7 +524,7 @@ fn claim_11_issue_444_the_slots_of_a_whole_cycle_from_contact() {
 fn claim_11_damaged_forms() {
     let r = rules();
     let mut w = game(&r);
-    let (b, h) = docked(&mut w, "REFN", vec![2, 0]);
+    let (b, h) = docked(&mut w, "REFINERY", vec![2, 0]);
     // spec: S-0003 claim C9 (the yellow threshold: the testkit's 0.5)
     let full = w.obj(b).unwrap().health;
     w.obj_mut(b).unwrap().health = full / 2;
@@ -534,15 +534,15 @@ fn claim_11_damaged_forms() {
     until(&mut w, 100, |w| w.houses[0].credits != c0).expect("the payment");
     assert!(plays(&w, b, "PAYD"), "{:?}", playing(&w, b));
     until(&mut w, 100, |w| harvest::state_of(w, h).finishing).expect("finishing");
-    assert!(plays(&w, b, "UNLDD"), "{:?}", playing(&w, b));
+    assert!(plays(&w, b, "UNLOADD"), "{:?}", playing(&w, b));
     assert!(
         !playing(&w, b)
             .iter()
-            .any(|n| n == "DOCK" || n == "PAY" || n == "UNLD")
+            .any(|n| n == "DOCK" || n == "PAY" || n == "UNLOAD")
     );
 }
 
-/// One docking of a load of two tiberiums at REFN whose art names only
+/// One docking of a load of two tiberiums at REFINERY whose art names only
 /// the payment animation `pay`, with an invented dump rate that spaces the
 /// two payments far apart: per tick from the contact, the special-1
 /// slot's object, the other two slots' presence, the credits, the
@@ -550,13 +550,13 @@ fn claim_11_damaged_forms() {
 fn payment_only(pay: &str) -> Vec<(i32, Option<ObjectId>, bool, i32, bool, bool)> {
     let mut r = rules();
     r.sim.general.economy.harvester_dump_rate = dec("0.08");
-    names(&mut r, "REFN", |n| {
+    names(&mut r, "REFINERY", |n| {
         n.remove("PreProductionAnim");
         n.remove("ProductionAnim");
         n.insert("SpecialAnim".into(), pair(pay, pay));
     });
     let mut w = game(&r);
-    let (b, h) = docked(&mut w, "REFN", vec![2, 3]);
+    let (b, h) = docked(&mut w, "REFINERY", vec![2, 3]);
     let mut log = Vec::new();
     for _ in 0..600 {
         let o = w.obj(h).unwrap();

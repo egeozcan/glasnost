@@ -1,4 +1,4 @@
-//! M-0015 (TELE against BFRT, watched per unit; M8 step A3 intake 40):
+//! M-0015 (TELEPORTER against BFRT, watched per unit; M8 step A3 intake 40):
 //! synthetic tests of the magnetic-lift rules the record's facts rest on.
 //! Synthetic data only (the lift fixture of `lift_common`); no stock value.
 
@@ -11,10 +11,10 @@ use glasnost_sim::rules::{Behaviour, Kind};
 use glasnost_sim::world::{ObjectId, Target, World};
 use lift_common::*;
 
-/// The victim type VICT armed with the fixture's gun. The tests make its
+/// The victim type QUARRY armed with the fixture's gun. The tests make its
 /// house 1 computer-controlled, as the arena's test houses are (glossary).
 fn armed_victim(r: &mut glasnost_rules::schema::Ruleset) {
-    r.sim.vehicles.get_mut("VICT").unwrap().primary = Some("Gun".into());
+    r.sim.vehicles.get_mut("QUARRY").unwrap().primary = Some("Gun".into());
 }
 
 /// Steps `n` ticks and returns the shots `firer` made in them.
@@ -36,7 +36,7 @@ fn m0015_a_set_down_computer_unit_in_hunt_is_restored_and_fires() {
     let mut w = world(armed_victim);
     w.houses[1].human = false;
     let l = spawn(&mut w, Kind::Vehicle, "LIFTER", 0, at(0, 0));
-    let v = spawn(&mut w, Kind::Vehicle, "VICT", 1, at(6, 0));
+    let v = spawn(&mut w, Kind::Vehicle, "QUARRY", 1, at(6, 0));
     let enemy = spawn(&mut w, Kind::Vehicle, "HEAVY", 0, at(3, 2));
     beam(&mut w, l, v);
     assert!(lift::seized(&w, v));
@@ -80,7 +80,7 @@ fn m0015_a_set_down_computer_unit_in_hunt_is_restored_and_fires() {
     // Control: the same unit, never seized, hunting from the same cell.
     let mut w = world(armed_victim);
     w.houses[1].human = false;
-    let v = spawn(&mut w, Kind::Vehicle, "VICT", 1, at(3, 0));
+    let v = spawn(&mut w, Kind::Vehicle, "QUARRY", 1, at(3, 0));
     spawn(&mut w, Kind::Vehicle, "HEAVY", 0, at(3, 2));
     let t = w.tick;
     let stale = w.rules().quirks.stale_suspended_revert;
@@ -96,17 +96,17 @@ fn m0015_a_set_down_computer_unit_in_hunt_is_restored_and_fires() {
 fn m0015_landing_on_a_grounded_vehicle_of_its_own_house_kills_both_three_credits() {
     let mut w = world(|r| {
         // F2 with the type's strength and a multiplier of 1: the falling
-        // damage equals VICT's strength.
+        // damage equals QUARRY's strength.
         r.sim.general.falling_damage_multiplier = Some(d("1.0"));
         r.sim.general.current_strength_damage = Some(false);
         r.globals.quirks.lift_impact_double_credit = true;
     });
     let l = spawn(&mut w, Kind::Vehicle, "LIFTER", 0, at(0, 0));
-    let v = spawn(&mut w, Kind::Vehicle, "VICT", 1, at(6, 0));
+    let v = spawn(&mut w, Kind::Vehicle, "QUARRY", 1, at(6, 0));
     beam(&mut w, l, v);
     assert!(lift::seized(&w, v));
     // The grounded vehicle of the falling unit's own house on the cell.
-    let below = spawn(&mut w, Kind::Vehicle, "VICT", 1, at(3, 0));
+    let below = spawn(&mut w, Kind::Vehicle, "QUARRY", 1, at(3, 0));
     assert!(
         run_until(&mut w, 400, |w| w
             .obj(v)

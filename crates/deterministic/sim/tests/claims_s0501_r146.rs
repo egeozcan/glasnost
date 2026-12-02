@@ -33,9 +33,9 @@ fn push(r: &mut Ruleset, reg: &str, n: &str) {
 /// its south row, at height 0.
 const OFF_PAD: [i32; 3] = [640, 128, 0];
 
-/// The ruleset: the pad APAD (an aircraft factory, helipad and reload pad,
+/// The ruleset: the pad AIRSTRIP (an aircraft factory, helipad and reload pad,
 /// one docking place at `off`, a 2 × 2 foundation); JET (armed, landable,
-/// not pad-bound, 2 rounds, docking at APAD); BOUND (as JET, pad-bound);
+/// not pad-bound, 2 rounds, docking at AIRSTRIP); BOUND (as JET, pad-bound);
 /// BACK (as BOUND, with the fly-back flag); TANK, a ground vehicle; DEMO,
 /// the demolition warhead. `immune`: DEMO is a poison warhead and every
 /// aircraft type is immune to poison, so S-0302 claim 8's stage 2 row stops
@@ -56,13 +56,13 @@ fn rules(immune: bool, off: [i32; 3]) -> Ruleset {
         },
     );
     r.sim.general.c4_warhead = Some("DEMO".into());
-    push(&mut r, "buildings", "APAD");
+    push(&mut r, "buildings", "AIRSTRIP");
     let mut pad = factory("aircraft");
     pad.helipad = Some(true);
     pad.econ.unit_reload = Some(true);
     pad.econ.number_of_docks = Some(1);
     pad.econ.docking_offsets = Some(vec![off]);
-    r.sim.buildings.insert("APAD".into(), pad);
+    r.sim.buildings.insert("AIRSTRIP".into(), pad);
     r.sim.weapons.insert(
         "Agm".into(),
         WeaponType {
@@ -90,7 +90,7 @@ fn rules(immune: bool, off: [i32; 3]) -> Ruleset {
         u.combat.ammo = Some(2);
         u.combat.immune_to_poison = Some(immune);
         u.econ.landable = Some(true);
-        u.econ.dock = Some(vec!["APAD".into()]);
+        u.econ.dock = Some(vec!["AIRSTRIP".into()]);
         u
     };
     push(&mut r, "aircraft", "JET");
@@ -188,7 +188,7 @@ fn band(h: i32, c: i32) -> u8 {
 /// aircraft).
 fn refused(r: &Ruleset, name: &str, dz: i32, beh: Behaviour) -> (World, ObjectId, ObjectId) {
     let mut w = game(r);
-    let k = building(&mut w, "APAD", 0, 0, 0);
+    let k = building(&mut w, "AIRSTRIP", 0, 0, 0);
     ready(&mut w);
     let a = testkit::spawn(&mut w, Kind::Aircraft, name, 0, testkit::mid(SIZE, 8, 0), 0);
     step(&mut w);
@@ -673,7 +673,7 @@ fn claim_33_in_flight_and_not_when_crashing() {
 /// middle. Returns (world, pad, JET).
 fn approaching(r: &Ruleset, dx: i32, dy: i32) -> (World, ObjectId, ObjectId) {
     let mut w = game(r);
-    let k = building(&mut w, "APAD", 0, 0, 0);
+    let k = building(&mut w, "AIRSTRIP", 0, 0, 0);
     ready(&mut w);
     let a = testkit::spawn(
         &mut w,
@@ -872,7 +872,7 @@ fn ac31h6_after_a_touchdown_beside_the_docking_position_it_takes_off_and_lands_a
 fn claim_24_a_release_in_the_report_tick_leaves_guard() {
     let r = rules(false, [0, 0, 0]);
     let mut w = game(&r);
-    let k = building(&mut w, "APAD", 0, -2, 8);
+    let k = building(&mut w, "AIRSTRIP", 0, -2, 8);
     ready(&mut w);
     let a = testkit::spawn(
         &mut w,

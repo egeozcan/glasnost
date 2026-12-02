@@ -13,7 +13,7 @@ use glasnost_sim::rules::{Behaviour, Kind};
 use glasnost_sim::world::{HouseId, ObjectId, Pos, Target, World};
 use glasnost_sim::{objects, testkit};
 
-/// The production ruleset with VF, a ground vehicle factory (vehicle
+/// The production ruleset with VEHICLEWORKS, a ground vehicle factory (vehicle
 /// factory flag, 3 × 2 foundation) with `docks` docking places (absent:
 /// the default).
 fn vf_rules(docks: Option<i32>) -> Ruleset {
@@ -22,8 +22,11 @@ fn vf_rules(docks: Option<i32>) -> Ruleset {
     b.foundation = Some([3, 2]);
     b.weapons_factory = Some(true);
     b.econ.number_of_docks = docks;
-    r.registries.get_mut("buildings").unwrap().push("VF".into());
-    r.sim.buildings.insert("VF".into(), b);
+    r.registries
+        .get_mut("buildings")
+        .unwrap()
+        .push("VEHICLEWORKS".into());
+    r.sim.buildings.insert("VEHICLEWORKS".into(), b);
     r
 }
 
@@ -32,12 +35,12 @@ fn new_unit(w: &mut World, name: &str) -> ObjectId {
     objects::create(w, Kind::Vehicle, ti, Some(HouseId(0)))
 }
 
-/// A world with Alpha's VF, past the order block; returns K and its exit
+/// A world with Alpha's VEHICLEWORKS, past the order block; returns K and its exit
 /// point (the foundation centre: no exit displacement).
 fn scene(r: &Ruleset) -> (World, ObjectId, Pos) {
     let mut w = econ_common::game(r);
     econ_common::ready(&mut w);
-    let k = econ_common::building(&mut w, "VF", 0, 0, 0);
+    let k = econ_common::building(&mut w, "VEHICLEWORKS", 0, 0, 0);
     let p = w.reference_point(k);
     (w, k, p)
 }

@@ -26,7 +26,7 @@ fn fielded(tweak: impl FnOnce(&mut glasnost_rules::schema::Ruleset)) -> (World, 
 #[test]
 fn vehicles_are_hit_buildings_and_immune_types_are_not() {
     let (mut w, s) = fielded(|_| {});
-    let car = testkit::spawn(&mut w, Kind::Vehicle, "VPROBE", 1, at(1, 0), 0);
+    let car = testkit::spawn(&mut w, Kind::Vehicle, "VANPROBE", 1, at(1, 0), 0);
     let tower = testkit::spawn(&mut w, Kind::Building, "TOWER", 1, at(0, 1), 0);
     let immune = probe(&mut w, "IMMUNE", at(0, 0));
     let tower_health = health(&w, tower);
@@ -78,7 +78,7 @@ fn an_airborne_unit_is_not_hit() {
 #[test]
 fn a_unit_on_a_deck_reads_the_cell_below() {
     let (mut w, s) = fielded(|_| {});
-    let on_deck = testkit::spawn(&mut w, Kind::Vehicle, "VPROBE", 1, at(0, 0), 0);
+    let on_deck = testkit::spawn(&mut w, Kind::Vehicle, "VANPROBE", 1, at(0, 0), 0);
     {
         let o = w.obj_mut(on_deck).unwrap();
         o.layer = Layer::Deck;
@@ -267,7 +267,7 @@ fn airburst_children_leave_no_radiation() {
                     range: Some(d("6")),
                     speed: Some(77),
                     projectile: Some("Pellet".into()),
-                    warhead: Some("RADW".into()),
+                    warhead: Some("RADIANTGUN".into()),
                     rad_level: Some(1000),
                     ..Default::default()
                 },
@@ -313,7 +313,7 @@ fn a_death_weapon_leaves_radiation() {
 // spec: S-0525 claim 1 (RF9 part d: a parasite warhead leaves radiation too, whatever the warhead does)
 #[test]
 fn a_parasite_warhead_leaves_radiation() {
-    let (mut w, s) = base(|r| r.sim.warheads.get_mut("RADW").unwrap().parasite = Some(true));
+    let (mut w, s) = base(|r| r.sim.warheads.get_mut("RADIANTGUN").unwrap().parasite = Some(true));
     detonate(&mut w, s, X);
     assert_eq!(w.radiation.fields.len(), 1);
 }

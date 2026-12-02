@@ -18,12 +18,18 @@ fn ty(w: &World, kind: Kind, name: &str) -> (Kind, u32) {
 #[test]
 fn issue_418_an_infantry_deploys_into_key_adds_no_building_type() {
     let mut w = game();
-    let mcv = put(&mut w, Kind::Vehicle, "MCV", ALPHA, -2, 0);
-    let dinf = put(&mut w, Kind::Infantry, "DINF", ALPHA, 2, 0);
+    let mcv = put(&mut w, Kind::Vehicle, "MASON", ALPHA, -2, 0);
+    let dinf = put(&mut w, Kind::Infantry, "DOGTROOPER", ALPHA, 2, 0);
     assert_eq!(
         tap_types(&w, &[mcv]),
-        vec![ty(&w, Kind::Vehicle, "MCV"), ty(&w, Kind::Building, "YARD")],
+        vec![
+            ty(&w, Kind::Vehicle, "MASON"),
+            ty(&w, Kind::Building, "YARD")
+        ],
         "control"
     );
-    assert_eq!(tap_types(&w, &[dinf]), vec![ty(&w, Kind::Infantry, "DINF")]);
+    assert_eq!(
+        tap_types(&w, &[dinf]),
+        vec![ty(&w, Kind::Infantry, "DOGTROOPER")]
+    );
 }

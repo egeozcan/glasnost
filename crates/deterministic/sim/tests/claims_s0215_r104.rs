@@ -21,7 +21,7 @@ use glasnost_sim::rules::{Behaviour, Kind};
 use glasnost_sim::world::{Layer, ObjectId, Pos, Target, World};
 use lift_common::*;
 
-/// LIFTER (house 0) at (0, 0) grips VICT (house 1, computer-controlled) at
+/// LIFTER (house 0) at (0, 0) grips QUARRY (house 1, computer-controlled) at
 /// (6, 0), armed with an invented weapon of range 2 cells, and runs until
 /// the victim is in the air (S-0502 claim 30). The victim then hunts with
 /// its lifter as its target: out of range, part d keeps the target (hunt,
@@ -42,11 +42,11 @@ fn in_the_air_hunting_its_lifter() -> (World, ObjectId, ObjectId) {
                 ..Default::default()
             },
         );
-        r.sim.vehicles.get_mut("VICT").unwrap().primary = Some("Short".into());
+        r.sim.vehicles.get_mut("QUARRY").unwrap().primary = Some("Short".into());
     });
     w.houses[1].human = false;
     let l = spawn(&mut w, Kind::Vehicle, "LIFTER", 0, at(0, 0));
-    let v = spawn(&mut w, Kind::Vehicle, "VICT", 1, at(6, 0));
+    let v = spawn(&mut w, Kind::Vehicle, "QUARRY", 1, at(6, 0));
     beam(&mut w, l, v);
     assert!(lift::grips(&w, l, v), "the lifter grips the victim");
     assert!(

@@ -17,9 +17,9 @@ fn scene(
     tweak: impl FnOnce(&mut glasnost_rules::schema::Ruleset),
 ) -> (World, ObjectId, ObjectId, ObjectId) {
     let mut w = world(tweak);
-    let a = quiet(&mut w, Kind::Building, "BLDG", 1, at(0, 0));
-    let b = quiet(&mut w, Kind::Building, "BLDG", 1, at(4, 4));
-    let d = quiet(&mut w, Kind::Vehicle, "DESIG", 0, at(-6, 0));
+    let a = quiet(&mut w, Kind::Building, "EDIFICE", 1, at(0, 0));
+    let b = quiet(&mut w, Kind::Building, "EDIFICE", 1, at(4, 4));
+    let d = quiet(&mut w, Kind::Vehicle, "MARKER", 0, at(-6, 0));
     (w, d, a, b)
 }
 
@@ -95,11 +95,12 @@ fn further_shots_at_the_target_add_nothing() {
 // spec: S-0519 claim 16 (T16 a, f: a firer that is not a designator calls no strike; a shot at a cell calls none)
 #[test]
 fn only_designators_with_object_targets_call_strikes() {
-    let (mut w, _, a, _) = scene(|r| vehicle(r, "NOTD", |t| t.primary = Some("Laser".into())));
-    let n = quiet(&mut w, Kind::Vehicle, "NOTD", 0, at(-6, 1));
+    let (mut w, _, a, _) =
+        scene(|r| vehicle(r, "NOTDETONATOR", |t| t.primary = Some("Laser".into())));
+    let n = quiet(&mut w, Kind::Vehicle, "NOTDETONATOR", 0, at(-6, 1));
     designate(&mut w, n, a);
     assert!(w.strike.strikes.is_empty());
-    let d = quiet(&mut w, Kind::Vehicle, "DESIG", 0, at(-6, -1));
+    let d = quiet(&mut w, Kind::Vehicle, "MARKER", 0, at(-6, -1));
     fire::shot(&mut w, d, 0, Target::Cell(at(0, 0)));
     for _ in 0..20 {
         testkit::run(&mut w, 1);
@@ -291,7 +292,7 @@ fn an_empty_start_sticks_unless_the_quirk_is_off() {
             r.globals.quirks.airstrike_empty_strike_stuck = stuck;
             r.sim
                 .vehicles
-                .get_mut("DESIG")
+                .get_mut("MARKER")
                 .unwrap()
                 .combat
                 .elite_airstrike_team = Some(0);
@@ -323,7 +324,7 @@ fn a_strike_aircraft_is_linked_until_it_leaves() {
 #[test]
 fn two_strikes_share_a_mark() {
     let (mut w, d, a, _) = scene(|_| {});
-    let d2 = quiet(&mut w, Kind::Vehicle, "DESIG", 0, at(-6, 2));
+    let d2 = quiet(&mut w, Kind::Vehicle, "MARKER", 0, at(-6, 2));
     designate(&mut w, d, a);
     designate(&mut w, d2, a);
     w.obj_mut(d).unwrap().target = None;
@@ -369,7 +370,7 @@ fn issue_448_an_ordered_infantry_designation_reports_its_laser_line() {
             t.combat.airstrike_recharge_time = Some(100);
         });
     });
-    let a = quiet(&mut w, Kind::Building, "BLDG", 1, at(0, 0));
+    let a = quiet(&mut w, Kind::Building, "EDIFICE", 1, at(0, 0));
     let d = spawn(&mut w, Kind::Infantry, "BORIS", 0, at(-5, 0));
     let beam = w
         .rules()

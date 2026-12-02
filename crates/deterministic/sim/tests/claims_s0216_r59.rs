@@ -3,8 +3,8 @@
 //! third and fourth runs), on synthetic data with invented type names and
 //! values. M8 step A3 intake 77; the ledger is `docs/m8-claims/intake77.md`.
 //!
-//! Added types: aircraft DRN (plain); infantry SLV (plain) and NEST (names
-//! the spawned type DRN, count 2); vehicle HERD (names the slave type SLV,
+//! Added types: aircraft DRONEPLANE (plain); infantry SLAVEMAN (plain) and NEST (names
+//! the spawned type DRONEPLANE, count 2); vehicle HERD (names the slave type SLAVEMAN,
 //! count 2). The placing step is the testkit's play-time harness
 //! (`testkit::spawn_in_play`), as in `claims_s0216.rs`.
 
@@ -24,28 +24,28 @@ fn rules() -> Ruleset {
     let push = |r: &mut Ruleset, reg: &str, n: &str| {
         r.registries.entry(reg.into()).or_default().push(n.into());
     };
-    push(&mut r, "aircraft", "DRN");
-    push(&mut r, "infantry", "SLV");
+    push(&mut r, "aircraft", "DRONEPLANE");
+    push(&mut r, "infantry", "SLAVEMAN");
     push(&mut r, "infantry", "NEST");
     push(&mut r, "vehicles", "HERD");
     let walker = r.sim.infantry["WALKER"].clone();
     let cart = r.sim.vehicles["CART"].clone();
     let s = &mut r.sim;
     s.aircraft.insert(
-        "DRN".into(),
+        "DRONEPLANE".into(),
         UnitType {
             strength: Some(50),
             speed: Some(10),
             ..Default::default()
         },
     );
-    s.infantry.insert("SLV".into(), walker.clone());
+    s.infantry.insert("SLAVEMAN".into(), walker.clone());
     let mut nest = walker;
-    nest.combat.spawns = Some("DRN".into());
+    nest.combat.spawns = Some("DRONEPLANE".into());
     nest.combat.spawns_number = Some(2);
     s.infantry.insert("NEST".into(), nest);
     let mut herd = cart;
-    herd.econ.enslaves = Some("SLV".into());
+    herd.econ.enslaves = Some("SLAVEMAN".into());
     herd.econ.slaves_number = Some(2);
     s.vehicles.insert("HERD".into(), herd);
     r

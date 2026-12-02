@@ -104,11 +104,11 @@ fn weapon(r: &mut Ruleset, name: &str, warhead_name: &str, damage: i32, projecti
 ///   weapon `Plain`; weapon `AirOnly`, an anti-air projectile that is not
 ///   anti-ground; weapon `Mend`, a healing weapon of warhead `HEAL0`
 ///   (0 against *light*);
-/// - vehicles `DEF` (primary `W`), `TWO` (primary `W`, secondary `Plain`),
+/// - vehicles `GUARDIAN` (primary `W`), `TWO` (primary `W`, secondary `Plain`),
 ///   `SKY` (primary `AirOnly`), `BARE` (no weapon), `TARGET` (class
 ///   *light*, unarmed), `PLAINV` (class *heavy*, unarmed), `MENDER`
 ///   (primary `Mend`);
-/// - infantry `GI` (primary `W`), `MEDIC` (primary `Mend`), `HURT` (class
+/// - infantry `RIFLEMAN` (primary `W`), `MEDIC` (primary `Mend`), `HURT` (class
 ///   *light*);
 /// - building `POST` (the testkit's tower with primary `W`).
 fn rules() -> Ruleset {
@@ -130,7 +130,7 @@ fn rules() -> Ruleset {
         },
     );
     weapon(&mut r, "AirOnly", "PLAIN", 20, "Sky");
-    vehicle(&mut r, "DEF", |t| t.primary = Some("W".into()));
+    vehicle(&mut r, "GUARDIAN", |t| t.primary = Some("W".into()));
     vehicle(&mut r, "TWO", |t| {
         t.primary = Some("W".into());
         t.secondary = Some("Plain".into());
@@ -144,7 +144,7 @@ fn rules() -> Ruleset {
         t.combat.armor = Some(ArmourClass::Heavy)
     });
     vehicle(&mut r, "MENDER", |t| t.primary = Some("Mend0".into()));
-    infantry(&mut r, "GI", |t| t.primary = Some("W".into()));
+    infantry(&mut r, "RIFLEMAN", |t| t.primary = Some("W".into()));
     infantry(&mut r, "MEDIC", |t| t.primary = Some("Mend0".into()));
     infantry(&mut r, "HURT", |t| {
         t.combat.armor = Some(ArmourClass::Light)
@@ -284,18 +284,18 @@ fn run_p1(kind: Kind, name: &str) {
 
 #[test]
 fn p1_an_ordered_illegal_target_is_dropped_at_the_first_check_tick_by_a_vehicle() {
-    run_p1(Kind::Vehicle, "DEF");
+    run_p1(Kind::Vehicle, "GUARDIAN");
 }
 
 #[test]
 fn p1_an_ordered_illegal_target_is_dropped_at_the_first_check_tick_by_infantry() {
-    run_p1(Kind::Infantry, "GI");
+    run_p1(Kind::Infantry, "RIFLEMAN");
 }
 
 // spec: S-0309 claim 29 (The drop changes no behaviour by itself: the behaviour's next processing does what it does with no target, so an object in attack stops attacking at that processing) and A6 part p run p1
 #[test]
 fn p1_the_attack_ends_at_the_processing_after_the_drop() {
-    let (mut w, d, x) = duel(Kind::Vehicle, "DEF");
+    let (mut w, d, x) = duel(Kind::Vehicle, "GUARDIAN");
     let n = order_at(&mut w, 3, &[(d, x)]);
     w.obj_mut(d).unwrap().targeting_timer = n + 200;
     // The order queues attack; it becomes current at the guard's next processing, before the check tick.
@@ -328,7 +328,7 @@ fn p1_the_attack_ends_at_the_processing_after_the_drop() {
 // spec: S-0309 claim 29 (Answers: while the rearm countdown runs, rank 5, a target for which only a rank-9 reason holds, a zero versus value, is kept, and it is dropped at the first check tick after the countdown has run out) and A6 part p run p2
 #[test]
 fn p2_a_running_countdown_keeps_an_illegal_target_to_the_first_check_tick_after_it() {
-    let (mut w, d, x) = duel(Kind::Vehicle, "DEF");
+    let (mut w, d, x) = duel(Kind::Vehicle, "GUARDIAN");
     let n = order_at(&mut w, 1, &[(d, x)]);
     w.obj_mut(d).unwrap().targeting_timer = n + 200;
     // The countdown runs while the tick number is below n + 40: check ticks n + 15 and n + 31 fall in it.
@@ -345,7 +345,7 @@ fn p2_a_running_countdown_keeps_an_illegal_target_to_the_first_check_tick_after_
 // spec: S-0309 claim 29 (Answers: while the holder's rearm countdown runs, rank 5, a target for which only a rank-9 reason holds is kept, and it is dropped at the first check tick after the countdown has run out; the rank-5 keep for an infantry holder, rated low, run p2's holder being a vehicle) (M8 seam sweep 5a)
 #[test]
 fn p2_the_rank_5_keep_for_an_infantry_holder() {
-    let (mut w, d, x) = duel(Kind::Infantry, "GI");
+    let (mut w, d, x) = duel(Kind::Infantry, "RIFLEMAN");
     let n = order_at(&mut w, 1, &[(d, x)]);
     w.obj_mut(d).unwrap().targeting_timer = n + 200;
     // The countdown runs while the tick number is below n + 40: check ticks n + 15 and n + 31 fall in it.
@@ -358,7 +358,7 @@ fn p2_the_rank_5_keep_for_an_infantry_holder() {
     );
     assert_eq!(dropped, Some(n + 47));
     // Control: with no countdown the same holder drops at the first check tick.
-    let (mut c, d2, x2) = duel(Kind::Infantry, "GI");
+    let (mut c, d2, x2) = duel(Kind::Infantry, "RIFLEMAN");
     let n2 = order_at(&mut c, 1, &[(d2, x2)]);
     c.obj_mut(d2).unwrap().targeting_timer = n2 + 200;
     assert_eq!(drop_tick(&mut c, d2, x2, 80), Some(next_check(n2)));
@@ -368,7 +368,7 @@ fn p2_the_rank_5_keep_for_an_infantry_holder() {
 #[test]
 fn a_launching_vehicle_keeps_an_illegal_target_through_check_ticks() {
     use glasnost_sim::spawn::{Slot, SlotState, SpawnController};
-    let (mut w, d, x) = duel(Kind::Vehicle, "DEF");
+    let (mut w, d, x) = duel(Kind::Vehicle, "GUARDIAN");
     let n = order_at(&mut w, 1, &[(d, x)]);
     w.obj_mut(d).unwrap().targeting_timer = n + 200;
     let rail = SpawnController {
@@ -496,14 +496,14 @@ fn run_p6(kind: Kind, name: &str) {
 
 #[test]
 fn p6_holders_made_in_different_ticks_check_in_the_same_ticks() {
-    run_p6(Kind::Vehicle, "DEF");
-    run_p6(Kind::Infantry, "GI");
+    run_p6(Kind::Vehicle, "GUARDIAN");
+    run_p6(Kind::Infantry, "RIFLEMAN");
 }
 
 // spec: S-0309 claim 29 (the check is the same whichever of an order or a search gave the target; a holder in guard makes it) and claim 19 (an opportunity target the firing check answers illegal for is dropped at a check tick if that comes before the next search) and A6 part m (no later than the first check tick after the refusal begins)
 #[test]
 fn m_a_searched_target_in_guard_is_dropped_at_the_check_tick_before_the_next_search() {
-    for kind in [(Kind::Vehicle, "DEF"), (Kind::Infantry, "GI")] {
+    for kind in [(Kind::Vehicle, "GUARDIAN"), (Kind::Infantry, "RIFLEMAN")] {
         let (mut w, d, x) = duel(kind.0, kind.1);
         while w.tick.rem_euclid(PERIOD) != 3 {
             step(&mut w);
@@ -521,7 +521,7 @@ fn m_a_searched_target_in_guard_is_dropped_at_the_check_tick_before_the_next_sea
 /// Whether a holder in behaviour `b` (its processing held back) still holds
 /// an illegal target at the end of a check tick.
 fn kept_in(b: Behaviour) -> bool {
-    let (mut w, d, x) = duel(Kind::Vehicle, "DEF");
+    let (mut w, d, x) = duel(Kind::Vehicle, "GUARDIAN");
     while w.tick.rem_euclid(PERIOD) != PERIOD - 1 {
         step(&mut w);
     }
@@ -611,7 +611,7 @@ fn a_pending_delayed_shot_ending_in_a_check_tick_keeps_the_target() {
 // spec: S-0309 claim 29 (The drop causes no revert, S-0215 claim 10: clearing the target by another rule does not revert)
 #[test]
 fn the_drop_reverts_no_override() {
-    let (mut w, d, x) = duel(Kind::Vehicle, "DEF");
+    let (mut w, d, x) = duel(Kind::Vehicle, "GUARDIAN");
     let y = put(&mut w, Kind::Vehicle, "PLAINV", BETA, 2, 2);
     while w.tick.rem_euclid(PERIOD) != 10 {
         step(&mut w);
@@ -637,7 +637,7 @@ fn the_drop_reverts_no_override() {
 // spec: S-0309 claim 29 (the drop takes no draw: State and ordering, claim 29's periodic check and its drops take no draw)
 #[test]
 fn the_check_and_its_drop_take_no_draw() {
-    let (mut w, d, x) = duel(Kind::Vehicle, "DEF");
+    let (mut w, d, x) = duel(Kind::Vehicle, "GUARDIAN");
     while w.tick.rem_euclid(PERIOD) != PERIOD - 1 {
         step(&mut w);
     }
@@ -658,7 +658,7 @@ fn the_check_and_its_drop_take_no_draw() {
 #[test]
 fn a_neutral_holder_makes_the_check_and_no_processing_drop() {
     let mut w = testkit::game_with_non_players(&rules(), SIZE, 1);
-    let d = put(&mut w, Kind::Vehicle, "DEF", NEUTRAL, -1, 0);
+    let d = put(&mut w, Kind::Vehicle, "GUARDIAN", NEUTRAL, -1, 0);
     let x = put(&mut w, Kind::Vehicle, "TARGET", BETA, 2, 0);
     // In guard, with its processing held back, it drops the target at the check tick.
     while w.tick.rem_euclid(PERIOD) != PERIOD - 1 {
@@ -678,7 +678,7 @@ fn a_neutral_holder_makes_the_check_and_no_processing_drop() {
     w.obj_mut(d).unwrap().beh.expired = true;
     assert_eq!(drop_tick(&mut w, d, x, 40), Some(n + 12));
     // A player holder's alike.
-    let (mut w, p, x) = duel(Kind::Vehicle, "DEF");
+    let (mut w, p, x) = duel(Kind::Vehicle, "GUARDIAN");
     while w.tick.rem_euclid(PERIOD) != 4 {
         step(&mut w);
     }

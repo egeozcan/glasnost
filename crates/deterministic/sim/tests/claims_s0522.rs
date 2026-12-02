@@ -1128,11 +1128,11 @@ fn save_load_mid_descent_round_trips() {
 
 // --- Claim 17 with the deploy key (M8 A4 round 5, note 32) -------------------
 
-/// These rules with the second side group's payload one DROPDEP: WALKER
+/// These rules with the second side group's payload one DROPDEPLOYER: WALKER
 /// made an in-place deployer with no undeploy delay (deploy, deployed and
 /// undeploy sequences of its own).
 fn deployer_rules() -> Ruleset {
-    let mut r = rules_with("DROPDEP", 1);
+    let mut r = rules_with("DROPDEPLOYER", 1);
     let mut inf = r.sim.infantry["WALKER"].clone();
     inf.deployer = Some(true);
     inf.undeploy_delay = Some(-1);
@@ -1147,8 +1147,8 @@ fn deployer_rules() -> Ruleset {
             },
         );
     }
-    r.sim.infantry.insert("DROPDEP".into(), inf);
-    reg(&mut r, "infantry", "DROPDEP");
+    r.sim.infantry.insert("DROPDEPLOYER".into(), inf);
+    reg(&mut r, "infantry", "DROPDEPLOYER");
     r
 }
 
@@ -1260,7 +1260,7 @@ fn claim17_a_mixed_selection_deploys_the_landed_at_once_and_the_falling_after_la
     // spec: S-0522 claim 17 (a falling deployer counts as not deployed for the mixed-selection exception; an ordered landed one deploys at its next start, an ordered falling one after landing); scenario P10 (e)
     let mut w = game(&deployer_rules());
     let first = dropped_deployer(&mut w);
-    let landed = spawn(&mut w, "DROPDEP", ALPHA, -3, -3);
+    let landed = spawn(&mut w, "DROPDEPLOYER", ALPHA, -3, -3);
     run(&mut w, 1);
     assert!(falling(&w, first));
     let orders = glasnost_sim::targeting::key_command(

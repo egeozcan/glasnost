@@ -147,7 +147,7 @@ fn another_type_keeps_stale_chargers_unless_the_quirk_is_off() {
 #[test]
 fn weapon_choice_reads_the_overpowered_state() {
     let (mut w, coil, us) = charged(3, |_| {});
-    let enemy = spawn(&mut w, Kind::Vehicle, "VICT", 1, at(5, 0));
+    let enemy = spawn(&mut w, Kind::Vehicle, "QUARRY", 1, at(5, 0));
     testkit::run(&mut w, 2);
     assert!(w.obj(coil).unwrap().combat.overpowered);
     assert_eq!(
@@ -208,7 +208,7 @@ fn a_charging_infantry_unit_breaks_off_for_an_enemy() {
     let coil = sleeper(&mut w, Kind::Building, "COIL", 0, 1, 0);
     let u = spawn(&mut w, Kind::Infantry, "CHARGER", 0, at(0, 0));
     assert!(linked::start_charging(&mut w, u));
-    let enemy = spawn(&mut w, Kind::Vehicle, "VICT", 1, at(4, 0));
+    let enemy = spawn(&mut w, Kind::Vehicle, "QUARRY", 1, at(4, 0));
     testkit::run(&mut w, 40);
     let o = w.obj(u).unwrap();
     assert_eq!(o.target, Some(Target::Object(enemy)));
@@ -220,7 +220,7 @@ fn a_charging_infantry_unit_breaks_off_for_an_enemy() {
     let car = spawn(&mut w, Kind::Vehicle, "ZAPCAR", 0, at(0, 0));
     assert!(linked::start_charging(&mut w, car));
     let coil = w.obj(car).unwrap().target;
-    spawn(&mut w, Kind::Vehicle, "VICT", 1, at(4, 0));
+    spawn(&mut w, Kind::Vehicle, "QUARRY", 1, at(4, 0));
     testkit::run(&mut w, 40);
     assert_eq!(w.obj(car).unwrap().target, coil, "it keeps charging");
     assert!(w.obj(car).unwrap().combat.charging);
@@ -229,7 +229,7 @@ fn a_charging_infantry_unit_breaks_off_for_an_enemy() {
     sleeper(&mut w, Kind::Building, "COIL", 0, 1, 0);
     let car = spawn(&mut w, Kind::Vehicle, "ZAPCAR", 0, at(0, 0));
     assert!(linked::start_charging(&mut w, car));
-    let enemy = spawn(&mut w, Kind::Vehicle, "VICT", 1, at(4, 0));
+    let enemy = spawn(&mut w, Kind::Vehicle, "QUARRY", 1, at(4, 0));
     testkit::run(&mut w, 40);
     assert_eq!(w.obj(car).unwrap().target, Some(Target::Object(enemy)));
     // An ordinary target change clears the mark.

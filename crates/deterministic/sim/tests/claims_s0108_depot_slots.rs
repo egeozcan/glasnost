@@ -38,8 +38,8 @@ fn anim(frames: i32, loop_count: Option<i32>) -> AnimationType {
 }
 
 /// The combat ruleset plus TRUCK (an unarmed wheeled vehicle of strength
-/// 600), DEPOT (a 3 × 3 repair depot with slot names PROD, SP1, SP2, SP3,
-/// damaged SP2D for special-2) and NDEPOT (the same, naval); repair step
+/// 600), DEPOT (a 3 × 3 repair depot with slot names PRODUCING, SP1, SP2, SP3,
+/// damaged SP2D for special-2) and NAVALDEPOT (the same, naval); repair step
 /// 10 at 25 %.
 fn rules() -> Ruleset {
     let mut r = testkit::combat_ruleset();
@@ -48,8 +48,8 @@ fn rules() -> Ruleset {
     };
     push("vehicles", "TRUCK");
     push("buildings", "DEPOT");
-    push("buildings", "NDEPOT");
-    for n in ["PROD", "SP1", "SP2", "SP2D", "SP3", "RND"] {
+    push("buildings", "NAVALDEPOT");
+    for n in ["PRODUCING", "SP1", "SP2", "SP2D", "SP3", "RND"] {
         push("animations", n);
     }
     let s = &mut r.sim;
@@ -65,7 +65,8 @@ fn rules() -> Ruleset {
             ..Default::default()
         },
     );
-    s.animations.insert("PROD".into(), anim(PROD_FRAMES, None));
+    s.animations
+        .insert("PRODUCING".into(), anim(PROD_FRAMES, None));
     s.animations.insert("SP1".into(), anim(SP1_FRAMES, None));
     // spec: S-0109 Import mapping (LoopCount −1: endless)
     s.animations.insert("SP2".into(), anim(8, Some(-1)));
@@ -84,7 +85,7 @@ fn rules() -> Ruleset {
     };
     let pair = |n: &str, d: &str| [n.to_owned(), d.to_owned()];
     depot.econ.slot_names = Some(BTreeMap::from([
-        ("ProductionAnim".to_owned(), pair("PROD", "PROD")),
+        ("ProductionAnim".to_owned(), pair("PRODUCING", "PRODUCING")),
         ("SpecialAnim".to_owned(), pair("SP1", "SP1")),
         ("SpecialAnimTwo".to_owned(), pair("SP2", "SP2D")),
         ("SpecialAnimThree".to_owned(), pair("SP3", "SP3")),
@@ -92,7 +93,7 @@ fn rules() -> Ruleset {
     let mut naval = depot.clone();
     naval.naval = Some(true);
     s.buildings.insert("DEPOT".into(), depot);
-    s.buildings.insert("NDEPOT".into(), naval);
+    s.buildings.insert("NAVALDEPOT".into(), naval);
     s.general.repair_step = Some(10);
     s.general.repair_percent = Some(glasnost_rules::sim::Decimal("25%".into()));
     r
@@ -304,7 +305,7 @@ fn claim_6_production_hold() {
 // spec: S-0108 claim 20 (a repair depot that is not naval and not in its repair behaviour, with production or special-2 running: special-3 starts, production and special-2 stop, checked every tick; the naval row exception, S-0504 claim 8)
 #[test]
 fn claim_20_every_tick_row_and_the_naval_exception() {
-    for (name, naval) in [("DEPOT", false), ("NDEPOT", true)] {
+    for (name, naval) in [("DEPOT", false), ("NAVALDEPOT", true)] {
         let mut w = game(&rules());
         let k = spawn(&mut w, Kind::Building, name, 0, 0);
         step(&mut w);

@@ -74,9 +74,9 @@ fn rules() -> Ruleset {
         );
     }
     for (shooter, weapon, projectile, wh) in [
-        ("SHOOTF", "FSHOT", "Bullet", "FLAT"),
-        ("SHOOTP", "PSHOT", "Bullet", "PEN"),
-        ("SHOOTR", "RSHOT", "Rocket", "FLAT"),
+        ("SHOOTF", "FLATSHOT", "Bullet", "FLAT"),
+        ("SHOOTP", "PENSHOT", "Bullet", "PEN"),
+        ("SHOOTR", "ROCKETSHOT", "Rocket", "FLAT"),
     ] {
         r.sim.weapons.insert(
             weapon.into(),

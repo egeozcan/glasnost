@@ -15,7 +15,7 @@ use glasnost_sim::{cloak, lift, objects, transport};
 use lift_common::*;
 
 /// The lift ruleset with an open-topped transport (OPEN) and an infantry
-/// type carrying the magnetic-beam weapon (MAGTROOP, the walking lifter).
+/// type carrying the magnetic-beam weapon (MAGNETTROOPER, the walking lifter).
 fn rules_world() -> World {
     world(|r| {
         vehicle(r, "OPEN", |t| {
@@ -24,17 +24,17 @@ fn rules_world() -> World {
             t.size_limit = Some(d("2"));
             t.open_topped = Some(true);
         });
-        infantry(r, "MAGTROOP", |t| t.primary = Some("MagBeam".into()));
+        infantry(r, "MAGNETTROOPER", |t| t.primary = Some("MagBeam".into()));
     })
 }
 
-/// A walking lifter of house 0 aboard OPEN at the centre, and VICT of
+/// A walking lifter of house 0 aboard OPEN at the centre, and QUARRY of
 /// house 1 five cells away.
 fn riding() -> (World, ObjectId, ObjectId, ObjectId) {
     let mut w = rules_world();
     let t = spawn(&mut w, Kind::Vehicle, "OPEN", 0, at(0, 0));
-    let m = spawn(&mut w, Kind::Infantry, "MAGTROOP", 0, at(0, 1));
-    let v = spawn(&mut w, Kind::Vehicle, "VICT", 1, at(5, 0));
+    let m = spawn(&mut w, Kind::Infantry, "MAGNETTROOPER", 0, at(0, 1));
+    let v = spawn(&mut w, Kind::Vehicle, "QUARRY", 1, at(5, 0));
     transport::board(&mut w, m, t);
     assert_eq!(transport::riding(&w, m), Some(t));
     (w, t, m, v)
@@ -57,8 +57,8 @@ fn shot_then(w: &mut World, firer: ObjectId, target: ObjectId, between: impl FnO
 #[test]
 fn an_on_map_walking_lifter_seizes() {
     let mut w = rules_world();
-    let m = spawn(&mut w, Kind::Infantry, "MAGTROOP", 0, at(0, 0));
-    let v = spawn(&mut w, Kind::Vehicle, "VICT", 1, at(5, 0));
+    let m = spawn(&mut w, Kind::Infantry, "MAGNETTROOPER", 0, at(0, 0));
+    let v = spawn(&mut w, Kind::Vehicle, "QUARRY", 1, at(5, 0));
     beam(&mut w, m, v);
     assert!(lift::seized(&w, v));
     assert_eq!(lift::lifter_of(&w, v), Some(m));
@@ -114,8 +114,8 @@ fn the_grip_lasts_while_the_transport_moves() {
 fn a_firer_that_boards_after_the_shot_seizes_nothing() {
     let mut w = rules_world();
     let t = spawn(&mut w, Kind::Vehicle, "OPEN", 0, at(0, 1));
-    let m = spawn(&mut w, Kind::Infantry, "MAGTROOP", 0, at(0, 0));
-    let v = spawn(&mut w, Kind::Vehicle, "VICT", 1, at(5, 0));
+    let m = spawn(&mut w, Kind::Infantry, "MAGNETTROOPER", 0, at(0, 0));
+    let v = spawn(&mut w, Kind::Vehicle, "QUARRY", 1, at(5, 0));
     shot_then(&mut w, m, v, |w| transport::board(w, m, t));
     assert!(!lift::seized(&w, v), "boarded after the shot: no seize");
 }
@@ -124,8 +124,8 @@ fn a_firer_that_boards_after_the_shot_seizes_nothing() {
 #[test]
 fn a_firer_that_went_inside_and_came_out_seizes_nothing() {
     let mut w = rules_world();
-    let m = spawn(&mut w, Kind::Infantry, "MAGTROOP", 0, at(0, 0));
-    let v = spawn(&mut w, Kind::Vehicle, "VICT", 1, at(5, 0));
+    let m = spawn(&mut w, Kind::Infantry, "MAGNETTROOPER", 0, at(0, 0));
+    let v = spawn(&mut w, Kind::Vehicle, "QUARRY", 1, at(5, 0));
     shot_then(&mut w, m, v, |w| {
         let pos = w.obj(m).unwrap().pos;
         objects::take_inside(w, m);
@@ -139,8 +139,8 @@ fn a_firer_that_went_inside_and_came_out_seizes_nothing() {
 #[test]
 fn a_firer_that_started_to_cloak_seizes_nothing() {
     let mut w = rules_world();
-    let m = spawn(&mut w, Kind::Infantry, "MAGTROOP", 0, at(0, 0));
-    let v = spawn(&mut w, Kind::Vehicle, "VICT", 1, at(5, 0));
+    let m = spawn(&mut w, Kind::Infantry, "MAGNETTROOPER", 0, at(0, 0));
+    let v = spawn(&mut w, Kind::Vehicle, "QUARRY", 1, at(5, 0));
     shot_then(&mut w, m, v, |w| {
         cloak::machine::grant_own_flag(w, m);
         let tick = w.tick;
@@ -160,13 +160,13 @@ fn a_firer_that_started_to_cloak_seizes_nothing() {
     assert!(!lift::seized(&w, v), "cloaking since the shot: no seize");
 }
 
-/// LIFTER of house 0 gripping VICT of house 1 high over the ground, with
+/// LIFTER of house 0 gripping QUARRY of house 1 high over the ground, with
 /// OPEN of house 0 beside the lifter.
 fn gripping_high() -> (World, ObjectId, ObjectId, ObjectId) {
     let mut w = rules_world();
     let t = spawn(&mut w, Kind::Vehicle, "OPEN", 0, at(0, 1));
     let l = spawn(&mut w, Kind::Vehicle, "LIFTER", 0, at(0, 0));
-    let v = spawn(&mut w, Kind::Vehicle, "VICT", 1, at(6, 0));
+    let v = spawn(&mut w, Kind::Vehicle, "QUARRY", 1, at(6, 0));
     beam(&mut w, l, v);
     assert!(lift::grips(&w, l, v));
     assert!(

@@ -62,7 +62,7 @@ They are re-armed or re-timed, and no assertion is loosened:
   `a_weaponless_paradrop_plane_drops_its_cell_and_retreats` pins the weaponless outcome: the
   plane drops its cell at the first check tick with every paratrooper on board, then retreats
   (S-0522 claim 6, no target).
-- **`claims_s0506::claim_26_release_deadline_and_order`.** The rocket RKA is armed, as R21 arms
+- **`claims_s0506::claim_26_release_deadline_and_order`.** The rocket ROCKETA is armed, as R21 arms
   its flagged aircraft. Its ammunition of 1 survives its turn in *r* + 2.
 - **`claims_s0513_planes::claim44_no_primary_weapon_gives_no_camera_and_warns`.** The camera frame
   count is 4 and the launch comes just after a check tick, so the warning processing comes

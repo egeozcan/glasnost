@@ -380,7 +380,7 @@ fn claim_1_detonation_keeps_anim_and_debris() {
     g.anim_list = Some(vec!["BOOM0".into(), "BOOM1".into()]);
     g.min_debris = Some(2);
     g.max_debris = Some(3);
-    r.sim.general.metallic_debris = Some(vec!["DEB".into()]);
+    r.sim.general.metallic_debris = Some(vec!["WRECKAGE".into()]);
     for on_host in [true, false] {
         let mut w = game_of(&r);
         let host = spawn(&mut w, Kind::Vehicle, "BUGGY", 1, cell(2, 0), 0);
@@ -401,7 +401,7 @@ fn claim_1_detonation_keeps_anim_and_debris() {
         };
         assert_eq!(count("BOOM"), 1, "explosion animation, on host {on_host}");
         // N = R(2, 3 − 1) = 2 metallic debris pieces.
-        assert_eq!(count("DEB"), 2, "debris, on host {on_host}");
+        assert_eq!(count("WRECKAGE"), 2, "debris, on host {on_host}");
     }
 }
 

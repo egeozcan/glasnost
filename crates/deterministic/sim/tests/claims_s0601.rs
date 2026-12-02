@@ -86,13 +86,13 @@ fn weapon(r: &mut Ruleset, name: &str, warhead: &str, damage: i32, unlimited: bo
 ///   BOOM (the demolition warhead, versus 1);
 /// - weapons Ray1 (MIND, damage 1), Ray3 (MIND, damage 3), RayU (MIND,
 ///   damage 3, unlimited), RayU1 (MIND, damage 1, unlimited), RayZ (MINDZ, damage 3);
-/// - vehicles CTRL1 (Ray1), CTRL3 (Ray3), MASTER (RayU), ZERO (RayZ),
+/// - vehicles CONTROLLER1 (Ray1), CONTROLLER3 (Ray3), MASTER (RayU), ZERO (RayZ),
 ///   SIDE (Gun, secondary Ray3), PROMO (Ray1, elite Ray3), ELITE (Gun,
 ///   elite Ray3), BOX (plain), BOX2 (plain, its own release sound, link
-///   height 33, ring height 44), STOIC (psionics-immune), TANK (Gun), DEP
+///   height 33, ring height 44), STOIC (psionics-immune), TANK (Gun), DEPLOYS
 ///   (a simple deployer), CART (open-topped transport);
 /// - infantry CLONE (Ray3), GRUNT (plain);
-/// - buildings PSI (Ray3, not immune), HUT (immunity omitted), HUTOFF
+/// - buildings PSYCHIC (Ray3, not immune), HUT (immunity omitted), HUTOFF
 ///   (immunity explicitly off);
 /// - the rules-wide release sound, rings, line frames 15 and the overload
 ///   lists count (0, 5), damage (0, 7), frames (0, 3).
@@ -121,8 +121,8 @@ fn rules() -> Ruleset {
     weapon(&mut r, "RayU", "MIND", 3, true);
     weapon(&mut r, "RayU1", "MIND", 1, true);
     weapon(&mut r, "RayZ", "MINDZ", 3, false);
-    vehicle(&mut r, "CTRL1", |t| t.primary = Some("Ray1".into()));
-    vehicle(&mut r, "CTRL3", |t| t.primary = Some("Ray3".into()));
+    vehicle(&mut r, "CONTROLLER1", |t| t.primary = Some("Ray1".into()));
+    vehicle(&mut r, "CONTROLLER3", |t| t.primary = Some("Ray3".into()));
     vehicle(&mut r, "MASTER", |t| t.primary = Some("RayU".into()));
     vehicle(&mut r, "MASTER1", |t| t.primary = Some("RayU1".into()));
     vehicle(&mut r, "ZERO", |t| t.primary = Some("RayZ".into()));
@@ -148,7 +148,7 @@ fn rules() -> Ruleset {
         t.combat.immune_to_psionics = Some(true)
     });
     vehicle(&mut r, "TANK", |t| t.primary = Some("Gun".into()));
-    vehicle(&mut r, "DEP", |t| t.is_simple_deployer = Some(true));
+    vehicle(&mut r, "DEPLOYS", |t| t.is_simple_deployer = Some(true));
     vehicle(&mut r, "CART", |t| {
         t.passengers = Some(3);
         t.size_limit = Some(dec("2"));
@@ -156,7 +156,7 @@ fn rules() -> Ruleset {
     });
     infantry(&mut r, "CLONE", |t| t.primary = Some("Ray3".into()));
     infantry(&mut r, "GRUNT", |_| {});
-    building(&mut r, "PSI", |b| {
+    building(&mut r, "PSYCHIC", |b| {
         b.primary = Some("Ray3".into());
         b.combat.immune_to_psionics = Some(false);
     });
@@ -247,10 +247,10 @@ fn lethal(id: ObjectId, w: &World) -> Hit {
 #[test]
 fn claim_1_records_and_capacity() {
     let mut w = game();
-    let c3 = veh(&mut w, "CTRL3", BETA, 0, 0);
+    let c3 = veh(&mut w, "CONTROLLER3", BETA, 0, 0);
     let m = veh(&mut w, "MASTER", BETA, 1, 0);
     let cl = put(&mut w, Kind::Infantry, "CLONE", BETA, 2, 0);
-    let ps = put(&mut w, Kind::Building, "PSI", BETA, 4, 4);
+    let ps = put(&mut w, Kind::Building, "PSYCHIC", BETA, 4, 4);
     let r = mind::controller(&w, c3).expect("a record");
     assert_eq!(
         (
@@ -292,7 +292,7 @@ fn claim_1_primary_slot_only() {
 #[test]
 fn claim_2_at_capacity() {
     let mut w = game();
-    let c1 = veh(&mut w, "CTRL1", BETA, 0, 0);
+    let c1 = veh(&mut w, "CONTROLLER1", BETA, 0, 0);
     let m = veh(&mut w, "MASTER", BETA, 1, 0);
     let a = veh(&mut w, "BOX", ALPHA, 3, 0);
     let b = veh(&mut w, "BOX", ALPHA, 4, 0);
@@ -314,8 +314,8 @@ fn claim_2_at_capacity() {
 #[test]
 fn claim_3_takeover_test_rows() {
     let mut w = game();
-    let c3 = veh(&mut w, "CTRL3", BETA, 0, 0);
-    let c1 = veh(&mut w, "CTRL1", BETA, 0, 2);
+    let c3 = veh(&mut w, "CONTROLLER3", BETA, 0, 0);
+    let c1 = veh(&mut w, "CONTROLLER1", BETA, 0, 2);
     let box_a = veh(&mut w, "BOX", ALPHA, 3, 0);
     let own = veh(&mut w, "BOX", BETA, 4, 0);
     let stoic = veh(&mut w, "STOIC", ALPHA, 5, 0);
@@ -351,7 +351,7 @@ fn claim_3_takeover_test_rows() {
     let b2 = veh(&mut w, "BOX", ALPHA, 3, 4);
     assert!(mind::dominate(&mut w, b2, HouseId(BETA)));
     // b2 now belongs to Beta and is permanent; Alpha's controller sees it.
-    let ca = veh(&mut w, "CTRL3", ALPHA, -3, 0);
+    let ca = veh(&mut w, "CONTROLLER3", ALPHA, -3, 0);
     assert!(!mind::can_take(&w, ca, b2), "permanently controlled");
     // Capacity: a full capacity-3 controller fails; capacity 1 passes.
     let t: Vec<ObjectId> = (0..3).map(|i| veh(&mut w, "BOX", ALPHA, -2, i)).collect();
@@ -370,7 +370,7 @@ fn claim_3_takeover_test_rows() {
 #[test]
 fn claim_4_firing_check() {
     let mut w = game();
-    let c3 = veh(&mut w, "CTRL3", BETA, 0, 0);
+    let c3 = veh(&mut w, "CONTROLLER3", BETA, 0, 0);
     let zero = veh(&mut w, "ZERO", BETA, 0, 2);
     let side = veh(&mut w, "SIDE", BETA, 0, -2);
     let box_a = veh(&mut w, "BOX", ALPHA, 2, 0);
@@ -405,7 +405,7 @@ fn claim_4_firing_check() {
 #[test]
 fn claim_7_full_controller_cannot_fire() {
     let mut w = game();
-    let c3 = veh(&mut w, "CTRL3", BETA, 0, 0);
+    let c3 = veh(&mut w, "CONTROLLER3", BETA, 0, 0);
     let m = veh(&mut w, "MASTER", BETA, 0, 2);
     for i in 0..3 {
         let x = veh(&mut w, "BOX", ALPHA, -3, i);
@@ -433,7 +433,7 @@ fn claim_7_full_controller_cannot_fire() {
 #[test]
 fn claim_5_shot_takes_without_damage() {
     let mut w = game();
-    let c3 = veh(&mut w, "CTRL3", BETA, 0, 0);
+    let c3 = veh(&mut w, "CONTROLLER3", BETA, 0, 0);
     let t = veh(&mut w, "BOX", ALPHA, 3, 0);
     let health = w.obj(t).unwrap().health;
     testkit::run(&mut w, 4);
@@ -476,8 +476,8 @@ fn claim_5_shot_takes_without_damage() {
 #[test]
 fn claim_5_detonation_guards() {
     let mut w = game();
-    let c3 = veh(&mut w, "CTRL3", BETA, 0, 0);
-    let c1 = veh(&mut w, "CTRL1", BETA, 0, 2);
+    let c3 = veh(&mut w, "CONTROLLER3", BETA, 0, 0);
+    let c1 = veh(&mut w, "CONTROLLER1", BETA, 0, 2);
     let tank = veh(&mut w, "TANK", BETA, 0, -2);
     let t = veh(&mut w, "BOX", ALPHA, 3, 0);
     mind::detonation(&mut w, Some(c3), Some(Target::Cell(at(3, 0))));
@@ -490,7 +490,7 @@ fn claim_5_detonation_guards() {
     assert_eq!(mind::controlled_by(&w, t), Some(c1));
     // A removed firer.
     let u = veh(&mut w, "BOX", ALPHA, 3, 3);
-    let gone = veh(&mut w, "CTRL3", BETA, 1, 3);
+    let gone = veh(&mut w, "CONTROLLER3", BETA, 1, 3);
     glasnost_sim::objects::remove(&mut w, gone);
     mind::detonation(&mut w, Some(gone), Some(Target::Object(u)));
     assert_eq!(owner(&w, u), Some(ALPHA));
@@ -584,7 +584,7 @@ mod tags {
     #[test]
     fn claim_5_attack_events_order_cause_and_judging() {
         let mut w = testkit::game_with_triggers(&rules(), SIZE, 1, attack_events(Vec::new()));
-        let c3 = veh(&mut w, "CTRL3", BETA, 0, 0);
+        let c3 = veh(&mut w, "CONTROLLER3", BETA, 0, 0);
         let tank = veh(&mut w, "TANK", BETA, 0, 2);
         let t = veh(&mut w, "BOX", ALPHA, 3, 0);
         glasnost_sim::triggers::object_tag(&mut w, t, Some(b"TAG"));
@@ -599,7 +599,7 @@ mod tags {
         assert_eq!(owner(&w, t), Some(BETA), "the takeover follows the raises");
         // A refused landing: both events still fire.
         let mut w = testkit::game_with_triggers(&rules(), SIZE, 1, attack_events(Vec::new()));
-        let c3 = veh(&mut w, "CTRL3", BETA, 0, 0);
+        let c3 = veh(&mut w, "CONTROLLER3", BETA, 0, 0);
         let stoic = veh(&mut w, "STOIC", ALPHA, 3, 0);
         glasnost_sim::triggers::object_tag(&mut w, stoic, Some(b"TAG"));
         mind::detonation(&mut w, Some(c3), Some(Target::Object(stoic)));
@@ -613,7 +613,7 @@ mod tags {
         // House value 1: the first house playing country 1 (Beta), S-0011 claim 23.
         let tr = attack_events(vec![change_owner(1)]);
         let mut w = testkit::game_with_triggers(&rules(), SIZE, 1, tr);
-        let c3 = veh(&mut w, "CTRL3", BETA, 0, 0);
+        let c3 = veh(&mut w, "CONTROLLER3", BETA, 0, 0);
         let t = veh(&mut w, "BOX", ALPHA, 3, 0);
         glasnost_sim::triggers::object_tag(&mut w, t, Some(b"TAG"));
         mind::detonation(&mut w, Some(c3), Some(Target::Object(t)));
@@ -672,7 +672,7 @@ mod tags {
                 ],
             );
             let mut w = testkit::game_with_triggers(&rules(), SIZE, 1, tr);
-            let c3 = veh(&mut w, "CTRL3", BETA, 0, 0);
+            let c3 = veh(&mut w, "CONTROLLER3", BETA, 0, 0);
             let t = veh(&mut w, "BOX", ALPHA, 3, 0);
             glasnost_sim::triggers::object_tag(&mut w, t, Some(b"TAG"));
             if carriers == 2 {
@@ -706,7 +706,7 @@ mod tags {
 #[test]
 fn claim_6_takeover_results() {
     let mut w = game();
-    let c3 = veh(&mut w, "CTRL3", BETA, 0, 0);
+    let c3 = veh(&mut w, "CONTROLLER3", BETA, 0, 0);
     let a = veh(&mut w, "BOX", ALPHA, 3, 0);
     let b = veh(&mut w, "BOX", ALPHA, 4, 0);
     let foe = veh(&mut w, "BOX", BETA, 6, 6);
@@ -731,8 +731,8 @@ fn claim_6_takeover_results() {
 #[test]
 fn claim_6_simple_deployer_in_unload_keeps_its_behaviour() {
     let mut w = game();
-    let c3 = veh(&mut w, "CTRL3", BETA, 0, 0);
-    let d = veh(&mut w, "DEP", ALPHA, 3, 0);
+    let c3 = veh(&mut w, "CONTROLLER3", BETA, 0, 0);
+    let d = veh(&mut w, "DEPLOYS", ALPHA, 3, 0);
     w.obj_mut(d).unwrap().beh.current = Some(Behaviour::Unload);
     assert!(mind::take(&mut w, c3, d));
     assert_eq!(w.obj(d).unwrap().beh.current, Some(Behaviour::Unload));
@@ -746,7 +746,7 @@ fn claim_6_simple_deployer_in_unload_keeps_its_behaviour() {
 #[test]
 fn claim_6_building_taken() {
     let mut w = game();
-    let c3 = veh(&mut w, "CTRL3", BETA, 0, 0);
+    let c3 = veh(&mut w, "CONTROLLER3", BETA, 0, 0);
     let hut = put(&mut w, Kind::Building, "HUTOFF", ALPHA, 4, 4);
     w.effects.clear();
     assert!(mind::take(&mut w, c3, hut));
@@ -778,7 +778,7 @@ fn captured(w: &World) -> Vec<(ObjectId, Option<u8>, Option<u8>, bool)> {
 #[test]
 fn claim_9_released_building_announces() {
     let mut w = game();
-    let c3 = veh(&mut w, "CTRL3", BETA, 0, 0);
+    let c3 = veh(&mut w, "CONTROLLER3", BETA, 0, 0);
     let hut = put(&mut w, Kind::Building, "HUTOFF", ALPHA, 4, 4);
     assert!(mind::take(&mut w, c3, hut));
     w.effects.clear();
@@ -786,7 +786,7 @@ fn claim_9_released_building_announces() {
     assert_eq!(owner(&w, hut), Some(ALPHA));
     assert_eq!(captured(&w), vec![(hut, Some(BETA), Some(ALPHA), true)]);
     // A mobile victim's owner change is no building ownership change.
-    let c = veh(&mut w, "CTRL3", BETA, 0, 2);
+    let c = veh(&mut w, "CONTROLLER3", BETA, 0, 2);
     let v = veh(&mut w, "BOX", ALPHA, 3, 2);
     w.effects.clear();
     assert!(mind::take(&mut w, c, v));
@@ -800,7 +800,7 @@ fn claim_9_released_building_announces() {
 #[test]
 fn claim_7_capacity_1_replaces() {
     let mut w = game();
-    let c1 = veh(&mut w, "CTRL1", BETA, 0, 0);
+    let c1 = veh(&mut w, "CONTROLLER1", BETA, 0, 0);
     let a = veh(&mut w, "BOX", ALPHA, 3, 0);
     let b = veh(&mut w, "BOX", ALPHA, 4, 0);
     let stoic = veh(&mut w, "STOIC", ALPHA, 5, 0);
@@ -853,8 +853,8 @@ fn fate_rules(f: impl FnOnce(&mut glasnost_rules::sim::General)) -> Ruleset {
 fn claim_8_neutral_house_draws_player_house_does_not() {
     let r = fate_rules(|_| {});
     let mut w = testkit::game_with_non_players(&r, SIZE, 1);
-    let cb = veh(&mut w, "CTRL3", BETA, 0, 0);
-    let cn = veh(&mut w, "CTRL3", NEUTRAL, 0, 3);
+    let cb = veh(&mut w, "CONTROLLER3", BETA, 0, 0);
+    let cn = veh(&mut w, "CONTROLLER3", NEUTRAL, 0, 3);
     let a = veh(&mut w, "BOX", ALPHA, 3, 0);
     let b = veh(&mut w, "BOX", ALPHA, 3, 3);
     let rng = w.rng.clone();
@@ -875,7 +875,7 @@ fn claim_8_table_precedence() {
     let r = fate_rules(|g| g.ai_capture_low_money_mark = Some(1000));
     let mut w = testkit::game_with_non_players(&r, SIZE, 1);
     w.houses[usize::from(NEUTRAL)].credits = 0;
-    let cn = veh(&mut w, "CTRL3", NEUTRAL, 0, 3);
+    let cn = veh(&mut w, "CONTROLLER3", NEUTRAL, 0, 3);
     let b = veh(&mut w, "BOX", ALPHA, 3, 3);
     w.obj_mut(b).unwrap().beh.queued = None;
     let rng = w.rng.clone();
@@ -889,7 +889,7 @@ fn claim_8_table_precedence() {
     // Wounded: health 499 of 1000 below 0.5.
     let r = fate_rules(|g| g.ai_capture_wounded_mark = Some(dec("0.5")));
     let mut w = testkit::game_with_non_players(&r, SIZE, 1);
-    let cn = veh(&mut w, "CTRL3", NEUTRAL, 0, 3);
+    let cn = veh(&mut w, "CONTROLLER3", NEUTRAL, 0, 3);
     let b = veh(&mut w, "BOX", ALPHA, 3, 3);
     let c = veh(&mut w, "BOX", ALPHA, 4, 3);
     w.obj_mut(b).unwrap().health = 499;
@@ -903,7 +903,7 @@ fn claim_8_table_precedence() {
         Some(Behaviour::Hunt),
         "wounded"
     );
-    let cn2 = veh(&mut w, "CTRL3", NEUTRAL, 0, 5);
+    let cn2 = veh(&mut w, "CONTROLLER3", NEUTRAL, 0, 5);
     assert!(mind::take(&mut w, cn2, c));
     assert_eq!(
         w.obj(c).unwrap().beh.queued,
@@ -919,7 +919,7 @@ fn claim_8_absent_marks_never_select_their_table() {
     let r = fate_rules(|_| {});
     let mut w = testkit::game_with_non_players(&r, SIZE, 1);
     w.houses[usize::from(NEUTRAL)].credits = -500;
-    let cn = veh(&mut w, "CTRL3", NEUTRAL, 0, 3);
+    let cn = veh(&mut w, "CONTROLLER3", NEUTRAL, 0, 3);
     let b = veh(&mut w, "BOX", ALPHA, 3, 3);
     w.obj_mut(b).unwrap().health = 1;
     w.obj_mut(b).unwrap().beh.queued = None;
@@ -929,7 +929,7 @@ fn claim_8_absent_marks_never_select_their_table() {
     let r = fate_rules(|g| g.ai_capture_wounded_mark = Some(dec("0.5")));
     let mut w = testkit::game_with_non_players(&r, SIZE, 1);
     w.houses[usize::from(NEUTRAL)].credits = -500;
-    let cn = veh(&mut w, "CTRL3", NEUTRAL, 0, 3);
+    let cn = veh(&mut w, "CONTROLLER3", NEUTRAL, 0, 3);
     let b = veh(&mut w, "BOX", ALPHA, 3, 3);
     w.obj_mut(b).unwrap().health = 1;
     w.obj_mut(b).unwrap().beh.queued = None;
@@ -946,7 +946,7 @@ fn claim_8_absent_marks_never_select_their_table() {
 fn claim_8_release_to_the_neutral_house_draws() {
     let r = fate_rules(|_| {});
     let mut w = testkit::game_with_non_players(&r, SIZE, 1);
-    let cb = veh(&mut w, "CTRL3", BETA, 0, 0);
+    let cb = veh(&mut w, "CONTROLLER3", BETA, 0, 0);
     let n = veh(&mut w, "BOX", NEUTRAL, 3, 0);
     assert!(mind::take(&mut w, cb, n));
     w.obj_mut(n).unwrap().beh.queued = None;
@@ -964,7 +964,7 @@ fn claim_8_release_to_the_neutral_house_draws() {
 #[test]
 fn claim_9_release() {
     let mut w = game();
-    let c3 = veh(&mut w, "CTRL3", BETA, 0, 0);
+    let c3 = veh(&mut w, "CONTROLLER3", BETA, 0, 0);
     let a = veh(&mut w, "BOX2", ALPHA, 3, 0);
     let foe = veh(&mut w, "BOX", ALPHA, 6, 6);
     assert!(mind::take(&mut w, c3, a));
@@ -1011,7 +1011,7 @@ fn claim_9_release() {
 // ---------------------------------------------------------------------------
 // Claim 9 (r23, Q-2717 answered): the readiness that the release's guard
 // request reads is the victim's after both clears. Scenario MC4 parts (a)
-// and (b) on synthetic data: a Beta CTRL1 holds an Alpha WALKER (the
+// and (b) on synthetic data: a Beta CONTROLLER1 holds an Alpha WALKER (the
 // testkit's armed infantry type), Beta orders it, and the controller then
 // leaves play after every turn of a tick, so the release comes after
 // V's own turn of that tick and the state below is V's at the tick's end.
@@ -1022,7 +1022,7 @@ fn claim_9_release() {
 /// the opening order block is over.
 fn held_walker() -> (World, ObjectId, ObjectId, ObjectId, ObjectId) {
     let mut w = game();
-    let c = veh(&mut w, "CTRL1", BETA, -8, 4);
+    let c = veh(&mut w, "CONTROLLER1", BETA, -8, 4);
     let v = put(&mut w, Kind::Infantry, "WALKER", ALPHA, -6, 0);
     let near = veh(&mut w, "BOX", ALPHA, -4, 0);
     let far = veh(&mut w, "BOX", ALPHA, 8, 0);
@@ -1271,7 +1271,7 @@ fn kind_of(w: &World, v: ObjectId) -> Option<Seq> {
 fn seams6_a_release_asks_for_stand_prone_or_deployed_at_the_clear() {
     for stance in STANCES {
         let mut w = seq_game();
-        let c = veh(&mut w, "CTRL3", BETA, -8, 4);
+        let c = veh(&mut w, "CONTROLLER3", BETA, -8, 4);
         let v = put(&mut w, Kind::Infantry, "WALKER", ALPHA, -6, 0);
         let foe = veh(&mut w, "BOX", ALPHA, -4, 0);
         assert!(mind::take(&mut w, c, v), "set-up: held");
@@ -1298,7 +1298,7 @@ fn seams6_a_release_asks_for_stand_prone_or_deployed_at_the_clear() {
 #[test]
 fn seams6_the_release_request_is_not_forced() {
     let mut w = seq_game();
-    let c = veh(&mut w, "CTRL3", BETA, -8, 4);
+    let c = veh(&mut w, "CONTROLLER3", BETA, -8, 4);
     let v = put(&mut w, Kind::Infantry, "WALKER", ALPHA, -6, 0);
     let foe = veh(&mut w, "BOX", ALPHA, -4, 0);
     assert!(mind::take(&mut w, c, v));
@@ -1323,7 +1323,7 @@ fn seams6_the_release_request_is_not_forced() {
 fn seams6_a_takeover_ends_the_attack_state_and_asks() {
     for stance in STANCES {
         let mut w = seq_game();
-        let c = veh(&mut w, "CTRL3", BETA, -8, 4);
+        let c = veh(&mut w, "CONTROLLER3", BETA, -8, 4);
         let v = put(&mut w, Kind::Infantry, "WALKER", ALPHA, -6, 0);
         let foe = veh(&mut w, "BOX", BETA, -4, 0);
         firing(&mut w, v, foe, stance);
@@ -1420,7 +1420,7 @@ fn all_free(w: &World, a: ObjectId, b: ObjectId) -> bool {
 #[test]
 fn claim_10_killing_hit_most_recent_first() {
     let mut w = game();
-    let (c, a, b) = held(&mut w, "CTRL3", Kind::Vehicle);
+    let (c, a, b) = held(&mut w, "CONTROLLER3", Kind::Vehicle);
     let pa = w.obj(a).unwrap().pos;
     let pb = w.obj(b).unwrap().pos;
     let h = lethal(c, &w);
@@ -1438,23 +1438,23 @@ fn claim_10_killing_hit_most_recent_first() {
 #[test]
 fn claim_10_other_paths() {
     let mut w = game();
-    let (c, a, b) = held(&mut w, "CTRL3", Kind::Vehicle);
+    let (c, a, b) = held(&mut w, "CONTROLLER3", Kind::Vehicle);
     glasnost_sim::objects::remove(&mut w, c);
     assert!(all_free(&w, a, b));
     assert!(mind::controller(&w, c).is_none());
 
     let mut w = game();
-    let (c, a, b) = held(&mut w, "CTRL3", Kind::Vehicle);
+    let (c, a, b) = held(&mut w, "CONTROLLER3", Kind::Vehicle);
     mind::erasing_hit(&mut w, c);
     assert!(all_free(&w, a, b));
 
     let mut w = game();
-    let (c, a, b) = held(&mut w, "CTRL3", Kind::Vehicle);
+    let (c, a, b) = held(&mut w, "CONTROLLER3", Kind::Vehicle);
     mind::trigger_owner_change(&mut w, c);
     assert!(all_free(&w, a, b));
 
     let mut w = game();
-    let (c, a, b) = held(&mut w, "PSI", Kind::Building);
+    let (c, a, b) = held(&mut w, "PSYCHIC", Kind::Building);
     mind::building_turn(&mut w, c, true);
     assert_eq!(victims(&w, c).len(), 2, "in operation: kept");
     mind::building_turn(&mut w, c, false);
@@ -1466,7 +1466,7 @@ fn claim_10_other_paths() {
 #[test]
 fn claim_10_building_not_in_operation_releases_in_its_turn() {
     let mut w = game();
-    let (c, a, b) = held(&mut w, "PSI", Kind::Building);
+    let (c, a, b) = held(&mut w, "PSYCHIC", Kind::Building);
     testkit::run(&mut w, 2);
     assert_eq!(victims(&w, c).len(), 2, "in operation: kept");
     w.obj_mut(c).unwrap().econ.building.switched_off = true;
@@ -1485,7 +1485,7 @@ fn claim_11_owner_change_quirk_both_positions() {
         let mut r = rules();
         r.globals.quirks.mind_control_owner_change_keeps_victims = on;
         let mut w = testkit::game_with(&r, SIZE, 1);
-        let c = veh(&mut w, "CTRL3", BETA, 0, 0);
+        let c = veh(&mut w, "CONTROLLER3", BETA, 0, 0);
         let a = veh(&mut w, "BOX", ALPHA, 3, 0);
         assert!(mind::take(&mut w, c, a));
         let g = veh(&mut w, "BOX", BETA, 5, 5);
@@ -1515,7 +1515,7 @@ fn claim_11_owner_change_quirk_both_positions() {
 #[test]
 fn claim_12_removed_victim_leaves_silently() {
     let mut w = game();
-    let (c, a, b) = held(&mut w, "CTRL3", Kind::Vehicle);
+    let (c, a, b) = held(&mut w, "CONTROLLER3", Kind::Vehicle);
     let rng = w.rng.clone();
     glasnost_sim::objects::remove(&mut w, a);
     assert_eq!(victims(&w, c), vec![b]);
@@ -1530,7 +1530,7 @@ fn claim_12_dying_victim_quirk_both_positions() {
         let mut r = rules();
         r.globals.quirks.dying_victim_holds_slot = on;
         let mut w = testkit::game_with(&r, SIZE, 1);
-        let c = veh(&mut w, "CTRL3", BETA, 0, 0);
+        let c = veh(&mut w, "CONTROLLER3", BETA, 0, 0);
         let a = veh(&mut w, "BOX", ALPHA, 3, 0);
         assert!(mind::take(&mut w, c, a));
         // The killing hit's step for an object that still exists (a
@@ -1549,7 +1549,7 @@ fn claim_12_dying_victim_quirk_both_positions() {
 #[test]
 fn claim_13_domination() {
     let mut w = game();
-    let c = veh(&mut w, "CTRL3", BETA, 0, 0);
+    let c = veh(&mut w, "CONTROLLER3", BETA, 0, 0);
     let a = veh(&mut w, "BOX", ALPHA, 3, 0);
     assert!(mind::take(&mut w, c, a));
     w.effects.clear();
@@ -1570,10 +1570,10 @@ fn claim_13_domination() {
     assert!(mind::permanent(&w, a));
 }
 
-/// BOX of Alpha's taken by Beta's CTRL3, then given an engaged attack-move
+/// BOX of Alpha's taken by Beta's CONTROLLER3, then given an engaged attack-move
 /// memory to a remembered destination.
 fn held_engaged(w: &mut World) -> (ObjectId, ObjectId) {
-    let c = veh(w, "CTRL3", BETA, 0, 0);
+    let c = veh(w, "CONTROLLER3", BETA, 0, 0);
     let a = veh(w, "BOX", ALPHA, 3, 0);
     assert!(mind::take(w, c, a));
     let o = w.obj_mut(a).unwrap();
@@ -1675,7 +1675,7 @@ fn claim_13_domination_conditions() {
 #[test]
 fn claim_14_defeat_by_original_house() {
     let mut w = game();
-    let c = veh(&mut w, "CTRL3", BETA, 0, 0);
+    let c = veh(&mut w, "CONTROLLER3", BETA, 0, 0);
     let a = veh(&mut w, "BOX", ALPHA, 3, 0);
     let b = veh(&mut w, "BOX", ALPHA, 3, 3);
     assert!(mind::take(&mut w, c, a));
@@ -1691,7 +1691,7 @@ fn claim_14_defeat_by_original_house() {
 #[test]
 fn claim_14_holder_defeat_spares_victims() {
     let mut w = game();
-    let c = veh(&mut w, "CTRL3", BETA, 0, 0);
+    let c = veh(&mut w, "CONTROLLER3", BETA, 0, 0);
     let a = veh(&mut w, "BOX", ALPHA, 3, 0);
     assert!(mind::take(&mut w, c, a));
     glasnost_sim::econ::victory::defeat(&mut w, HouseId(BETA));
@@ -1753,7 +1753,7 @@ fn claim_14_defeat_skips_a_removed_civilian_house() {
             cleanup,
             "the cleanup removes Civ"
         );
-        let c = veh(&mut w, "CTRL3", BETA, 0, 0);
+        let c = veh(&mut w, "CONTROLLER3", BETA, 0, 0);
         let a = veh(&mut w, "BOX", ALPHA, 3, 0);
         assert!(mind::take(&mut w, c, a));
         glasnost_sim::econ::victory::defeat(&mut w, HouseId(ALPHA));
@@ -1787,7 +1787,7 @@ fn f2_overload_level() {
 #[test]
 fn claim_16_limited_never_pulses() {
     let mut w = game();
-    let c = veh(&mut w, "CTRL3", BETA, 0, 0);
+    let c = veh(&mut w, "CONTROLLER3", BETA, 0, 0);
     for _ in 0..100 {
         mind::overload_turn(&mut w, c);
     }
@@ -1981,7 +1981,7 @@ fn claim_17_link_lines() {
 #[test]
 fn claim_18_rings() {
     let mut w = game();
-    let c = veh(&mut w, "CTRL3", BETA, 0, 0);
+    let c = veh(&mut w, "CONTROLLER3", BETA, 0, 0);
     let a = veh(&mut w, "BOX", ALPHA, 3, 0);
     let b = veh(&mut w, "BOX2", ALPHA, 3, 3);
     assert!(mind::ring(&w, a).is_none());
@@ -2005,7 +2005,7 @@ fn claim_18_rings() {
 #[test]
 fn s0309_full_controller_does_not_search() {
     let mut w = game();
-    let c1 = veh(&mut w, "CTRL1", BETA, 0, 0);
+    let c1 = veh(&mut w, "CONTROLLER1", BETA, 0, 0);
     let a = veh(&mut w, "BOX", ALPHA, 6, 6);
     let b = veh(&mut w, "BOX", ALPHA, 2, 0);
     assert!(mind::take(&mut w, c1, a));
@@ -2072,13 +2072,13 @@ fn attacking(holder: u8, victim: u8, given: Given) -> (World, ObjectId, ObjectId
     (w, tank, t)
 }
 
-/// A CTRL3 of house `taker` appears and takes the box `t` over at once (so
+/// A CONTROLLER3 of house `taker` appears and takes the box `t` over at once (so
 /// that no search of its own comes first). Checks the change's drop on
 /// `tank`: no target inside the change, *attack* kept to its next
 /// processing and the targeting timer counting on from its value. Returns
 /// the box's health just after the takeover.
 fn taken_and_dropped(w: &mut World, tank: ObjectId, t: ObjectId, taker: u8, case: &str) -> i32 {
-    let c = veh(w, "CTRL3", taker, 0, 4);
+    let c = veh(w, "CONTROLLER3", taker, 0, 4);
     let timer = w.obj(tank).unwrap().targeting_timer;
     assert!(mind::take(w, c, t), "{case}: set-up");
     assert_eq!(owner(w, t), Some(taker), "{case}: set-up: taken");
@@ -2174,7 +2174,7 @@ fn s0309_issue_453_a_computer_owned_holder_drops_it() {
 #[test]
 fn s0309_issue_453_the_controller_drops_its_victim_if_it_holds_it() {
     let mut w = game();
-    let c = veh(&mut w, "CTRL3", BETA, 0, 0);
+    let c = veh(&mut w, "CONTROLLER3", BETA, 0, 0);
     let t = veh(&mut w, "BOX", ALPHA, 3, 0);
     w.obj_mut(c).unwrap().target = Some(Target::Object(t));
     assert!(mind::take(&mut w, c, t));
@@ -2312,7 +2312,7 @@ fn claim_18_a_buildings_ring_rises_by_its_art_height() {
         });
     }
     let mut w = testkit::game_with(&r, SIZE, 1);
-    let c = veh(&mut w, "CTRL3", BETA, 0, 0);
+    let c = veh(&mut w, "CONTROLLER3", BETA, 0, 0);
     for (name, levels, dx) in [("HUTH0", 0, -8), ("HUTH5", 5, 2), ("HUTHX", 2, 6)] {
         let hut = put(&mut w, Kind::Building, name, ALPHA, dx, 4);
         assert!(mind::take(&mut w, c, hut), "{name} taken");

@@ -12,8 +12,8 @@ fn fraidycat(human: bool) -> glasnost_sim::world::World {
     let mut s = Scene::new();
     let mut t = unit_type(common::FOOT, 4, 5);
     t.fraidycat = Some(true);
-    s.infantry("FRAID", t);
-    s.place_infantry(0, "FRAID", cell(0, 0), 0);
+    s.infantry("AFRAID", t);
+    s.place_infantry(0, "AFRAID", cell(0, 0), 0);
     s.setup.houses[0].human = human;
     let mut w = s.build();
     let id = common::objects_of(&w, Kind::Infantry)[0];

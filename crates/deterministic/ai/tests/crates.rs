@@ -21,9 +21,9 @@ fn game_on(map: &glasnost_map::Map) -> Game {
     r.registries
         .entry("overlays".into())
         .or_default()
-        .push("CRT".into());
+        .push("CRATED".into());
     r.sim.overlays.insert(
-        "CRT".into(),
+        "CRATED".into(),
         glasnost_rules::sim::OverlayType {
             has_art: Some(true),
             crate_: Some(true),

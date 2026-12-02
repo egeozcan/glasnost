@@ -82,7 +82,7 @@ fn no_tile_road(w: &mut World, c: CellXY, overlay: u8) {
 /// Warps BOAT of BETA from the centre to `at(5, 5)` and runs through its
 /// arrival effects; the boat and ALPHA's kills before the warp.
 fn warp_boat(w: &mut World) -> (ObjectId, i32) {
-    spawn(w, "CHRONOB", ALPHA, -9, -9);
+    spawn(w, "CHRONOBEACON", ALPHA, -9, -9);
     ready_tick(w, ALPHA, SOURCE, 300);
     let b = spawn(w, "BOAT", BETA, 0, 0);
     let kills = w.houses[0].combat.kills;

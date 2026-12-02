@@ -37,7 +37,7 @@ fn register(r: &mut Ruleset, reg: &str, name: &str) {
 }
 
 /// The combat ruleset with:
-/// - BIOX: a 2 × 2 infantry absorber of cost 500, capacity 3, not eligible
+/// - BIOREACTORX: a 2 × 2 infantry absorber of cost 500, capacity 3, not eligible
 ///   for a delayed kill (the field left absent);
 /// - PASS: an infantry type of cost 500 (the passengers);
 /// - PLANTER: an infantry type of cost 1000 that can plant explosive
@@ -57,8 +57,8 @@ fn rules() -> Ruleset {
         ..Default::default()
     };
     b.econ.power = Some(10);
-    register(&mut r, "buildings", "BIOX");
-    r.sim.buildings.insert("BIOX".into(), b);
+    register(&mut r, "buildings", "BIOREACTORX");
+    r.sim.buildings.insert("BIOREACTORX".into(), b);
     let walker = r.sim.infantry["WALKER"].clone();
     let mut pass = walker.clone();
     pass.cost = Some(500);
@@ -151,7 +151,7 @@ fn exp(w: &World, id: ObjectId) -> F32 {
 fn scene(plant: bool) -> (World, ObjectId, [ObjectId; 2], Option<ObjectId>, ObjectId) {
     let mut w = testkit::game_with(&rules(), SIZE, 7);
     testkit::run(&mut w, 2);
-    let b = put(&mut w, Kind::Building, "BIOX", 1, at(0, 0));
+    let b = put(&mut w, Kind::Building, "BIOREACTORX", 1, at(0, 0));
     testkit::run(&mut w, 3);
     let p1 = absorb_one(&mut w, b, -2);
     let p2 = absorb_one(&mut w, b, 2);

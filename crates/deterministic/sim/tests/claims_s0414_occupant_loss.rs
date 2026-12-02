@@ -16,7 +16,7 @@ use structures_common::*;
 fn defeat_hit_on_an_occupant_inside_counts_one_loss() {
     // Control: the same unit type outside any building.
     let mut w = game();
-    let u = put(&mut w, Kind::Infantry, "GARRI", 0, -6, -6);
+    let u = put(&mut w, Kind::Infantry, "GARRISONER", 0, -6, -6);
     testkit::run(&mut w, 2);
     let before = stats::of(&w, A).losses;
     let combat_before = w.houses[0].combat.losses;
@@ -34,7 +34,7 @@ fn defeat_hit_on_an_occupant_inside_counts_one_loss() {
     // The same unit inside a building that belongs to another house.
     let mut w = game();
     let b = put(&mut w, Kind::Building, "HUT", 2, 0, 0);
-    let u = put(&mut w, Kind::Infantry, "GARRI", 0, -6, -6);
+    let u = put(&mut w, Kind::Infantry, "GARRISONER", 0, -6, -6);
     assert!(garrison::attempt(&mut w, u, b));
     testkit::run(&mut w, 2);
     glasnost_sim::structures::ownership::change(

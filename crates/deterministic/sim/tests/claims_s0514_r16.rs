@@ -27,7 +27,7 @@ const SPARKLE: i32 = 24;
 /// on flat ground and a test building with no damage-fire positions.
 const TARGETS: [(Kind, &str); 4] = [
     (Kind::Infantry, "BYSTANDER"),
-    (Kind::Vehicle, "VICT"),
+    (Kind::Vehicle, "QUARRY"),
     (Kind::Aircraft, "PLANE"),
     (Kind::Building, "TOWER"),
 ];
@@ -52,7 +52,7 @@ fn rules(ranged: bool) -> Ruleset {
         .entry("aircraft".into())
         .or_default()
         .push("PLANE".into());
-    r.sim.vehicles.get_mut("VICT").unwrap().strength = Some(100_000);
+    r.sim.vehicles.get_mut("QUARRY").unwrap().strength = Some(100_000);
     r.sim.buildings.get_mut("TOWER").unwrap().strength = Some(100_000);
     if ranged {
         r.sim.animations.get_mut("SPARK").unwrap().random_rate = Some([450, 225]);
@@ -193,7 +193,7 @@ fn e3_a_release_in_the_update_leaves_no_sparkle_but_at_an_infantry_target() {
 fn a_joiner_taking_over_in_the_update_keeps_the_vehicles_sparkle() {
     // spec: S-0514 r16 claim 18 (the object's state after the update decides for a vehicle: still being erased under a new leader, it sparkles) and claims 9 and 11 (the leader's distance release hands the erasure to the most recent joiner)
     let mut w = game(&rules(false));
-    let x = spawn(&mut w, Kind::Vehicle, "VICT", 1, at(0, 0));
+    let x = spawn(&mut w, Kind::Vehicle, "QUARRY", 1, at(0, 0));
     let t = spawn(&mut w, Kind::Vehicle, "OPEN", 0, at(-2, 0));
     let p = attacker(&mut w, "ERASER", 0, at(-2, 1));
     transport::board(&mut w, p, t);

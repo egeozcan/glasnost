@@ -31,16 +31,16 @@ fn building(w: i32, h: i32) -> BuildingType {
 }
 
 /// YARD (building factory), HUT (1 × 1, upgrade count 1), BIG (2 × 2),
-/// REFY (3 × 3, the 8-cell word), NEAR (adjacency 0), ANY (place-anywhere),
+/// SMELTER (3 × 3, the 8-cell word), NEAR (adjacency 0), ANY (place-anywhere),
 /// TILE (to-tile field), WALLA (wall type of overlay O0, guard range 3
-/// cells), TOWER (the wall tower), GATE1 (first gate pair), UPG (upgrade of
-/// HUT, power 25), LVL2 (upgrade of HUT, level 2), LONE (country Gammaland
+/// cells), TOWER (the wall tower), GATE1 (first gate pair), UPGRADE (upgrade of
+/// HUT, power 25), LEVEL2 (upgrade of HUT, level 2), LONE (country Gammaland
 /// only); overlays O0 … O29 with O0, O2 and O26 walls and O5 ore.
 fn rules() -> Ruleset {
     let mut r = testkit::ruleset();
     let names = [
-        "WALLA", "YARD", "HUT", "BIG", "REFY", "NEAR", "ANY", "TILE", "TOWER", "GATE1", "UPG",
-        "LVL2", "LONE",
+        "WALLA", "YARD", "HUT", "BIG", "SMELTER", "NEAR", "ANY", "TILE", "TOWER", "GATE1",
+        "UPGRADE", "LEVEL2", "LONE",
     ];
     r.registries.insert(
         "buildings".into(),
@@ -76,7 +76,7 @@ fn rules() -> Ruleset {
     s.buildings.insert("BIG".into(), building(2, 2));
     let mut refy = building(3, 3);
     refy.foundation_refinery = Some(true);
-    s.buildings.insert("REFY".into(), refy);
+    s.buildings.insert("SMELTER".into(), refy);
     let mut near = building(1, 1);
     near.econ.adjacent = Some(0);
     s.buildings.insert("NEAR".into(), near);
@@ -98,11 +98,11 @@ fn rules() -> Ruleset {
     let mut upg = building(1, 1);
     upg.econ.powers_up_building = Some("HUT".into());
     upg.econ.power = Some(25);
-    s.buildings.insert("UPG".into(), upg);
+    s.buildings.insert("UPGRADE".into(), upg);
     let mut lvl = building(1, 1);
     lvl.econ.powers_up_building = Some("HUT".into());
     lvl.econ.powers_up_to_level = Some(2);
-    s.buildings.insert("LVL2".into(), lvl);
+    s.buildings.insert("LEVEL2".into(), lvl);
     let mut lone = building(1, 1);
     lone.owner = Some(vec!["Gammaland".into()]);
     s.buildings.insert("LONE".into(), lone);
@@ -496,12 +496,12 @@ fn claim_16_placed_facing() {
 fn claim_2_refinery_foundation() {
     let r = rules();
     let mut w = with_yard(&r);
-    let cells = placement::foundation_cells(&w, ty(&w, "REFY"), c(0, 0));
+    let cells = placement::foundation_cells(&w, ty(&w, "SMELTER"), c(0, 0));
     assert_eq!(cells.len(), 8);
     assert!(!cells.contains(&c(2, 1)));
     // A unit in the missing cell does not refuse the placement.
     testkit::spawn(&mut w, Kind::Vehicle, "CART", 0, c(2, 1), 0);
-    assert!(place(&mut w, "REFY", c(0, 0)));
+    assert!(place(&mut w, "SMELTER", c(0, 0)));
     assert!(buildings_at(&w, c(2, 1)).is_empty());
     assert_eq!(buildings_at(&w, c(1, 1)).len(), 1);
 }
@@ -634,7 +634,7 @@ fn claim_5_explored_ground() {
 fn claim_5_missing_cell_is_shroud_tested() {
     let r = rules();
     let mut w = game(&r);
-    let refy = ty(&w, "REFY");
+    let refy = ty(&w, "SMELTER");
     let at = |dx: i32, dy: i32| c(-9 + dx, 6 + dy);
     let p = glasnost_sim::world::Pos::centre(at(1, 1), 0);
     glasnost_sim::econ::shroud::area_reveal(&mut w, A, p, 4);
@@ -681,12 +681,12 @@ fn claim_7_click_cell() {
     assert_eq!(placement::click_cell(&w, ty(&w, "HUT"), k), k);
     assert_eq!(placement::click_cell(&w, ty(&w, "BIG"), k), k);
     assert_eq!(
-        placement::click_cell(&w, ty(&w, "REFY"), k),
+        placement::click_cell(&w, ty(&w, "SMELTER"), k),
         CellXY::new(9, 9)
     );
     assert_eq!(
-        placement::cursor_shroud_result(&w, A, ty(&w, "REFY"), c(1, 1)),
-        placement::explored(&w, A, ty(&w, "REFY"), c(0, 0))
+        placement::cursor_shroud_result(&w, A, ty(&w, "SMELTER"), c(1, 1)),
+        placement::explored(&w, A, ty(&w, "SMELTER"), c(0, 0))
     );
 }
 
@@ -978,20 +978,23 @@ fn claim_12_upgrade() {
     let mut w = with_yard(&r);
     let hut = put(&mut w, "HUT", 0, c(0, 0));
     w.obj_mut(hut).unwrap().health = 50;
-    assert!(!place(&mut w, "UPG", c(1, 0)), "no building there");
+    assert!(!place(&mut w, "UPGRADE", c(1, 0)), "no building there");
     let before = w.objects.len();
-    assert!(place(&mut w, "UPG", c(0, 0)));
+    assert!(place(&mut w, "UPGRADE", c(0, 0)));
     assert_eq!(w.objects.len(), before, "no building of the upgrade type");
     let o = w.obj(hut).unwrap();
     assert_eq!(o.econ.building.upgrade_count, 1);
     assert_eq!(o.health, 400);
-    assert_eq!(o.econ.building.upgrades, [Some(ty(&w, "UPG")), None, None]);
+    assert_eq!(
+        o.econ.building.upgrades,
+        [Some(ty(&w, "UPGRADE")), None, None]
+    );
     glasnost_sim::tick::step(&mut w);
     assert_eq!(power::totals(&w, A).0, 25);
     // The type's upgrade count is 1: no more room.
-    assert!(!place(&mut w, "UPG", c(0, 0)));
+    assert!(!place(&mut w, "UPGRADE", c(0, 0)));
     // A level field needs a count of 0.
-    assert!(!place(&mut w, "LVL2", c(0, 0)));
+    assert!(!place(&mut w, "LEVEL2", c(0, 0)));
 }
 
 // spec: S-0406 claim 12 and F5 (a level field n: the count raised by n, capped at the type's upgrade count; recorded in position c′)
@@ -1000,10 +1003,13 @@ fn claim_12_level_field() {
     let r = rules();
     let mut w = with_yard(&r);
     let hut = put(&mut w, "HUT", 0, c(0, 0));
-    assert!(place(&mut w, "LVL2", c(0, 0)));
+    assert!(place(&mut w, "LEVEL2", c(0, 0)));
     let o = w.obj(hut).unwrap();
     assert_eq!(o.econ.building.upgrade_count, 1);
-    assert_eq!(o.econ.building.upgrades, [Some(ty(&w, "LVL2")), None, None]);
+    assert_eq!(
+        o.econ.building.upgrades,
+        [Some(ty(&w, "LEVEL2")), None, None]
+    );
 }
 
 // spec: S-0406 claim 12 (an upgrade order that names such a building passes claim 4 whatever its ring holds; claim 5 still asked)
@@ -1012,8 +1018,8 @@ fn claim_12_upgrade_legality() {
     let r = rules();
     let mut w = game(&r);
     put(&mut w, "HUT", 0, c(0, 0));
-    assert!(placement::place_legal(&w, A, tr(&w, "UPG"), c(0, 0)));
-    assert!(!placement::place_legal(&w, B, tr(&w, "UPG"), c(0, 0)));
+    assert!(placement::place_legal(&w, A, tr(&w, "UPGRADE"), c(0, 0)));
+    assert!(!placement::place_legal(&w, B, tr(&w, "UPGRADE"), c(0, 0)));
 }
 
 mod econ_common;
@@ -1033,7 +1039,7 @@ fn claim_1_place_order_through_production() {
     );
     r.sim.buildings.get_mut("PLANT").unwrap().cost = Some(50);
     let mut w = e::game(&r);
-    e::building(&mut w, "CONYARD", 0, -6, 0);
+    e::building(&mut w, "CONSTRUCTIONYARD", 0, -6, 0);
     e::ready(&mut w);
     e::set_credits(&mut w, 0, 1_000_000);
     let p = Pos::centre(testkit::mid(e::SIZE, 0, 0), 0);
@@ -1089,7 +1095,7 @@ fn claim_1_place_order_through_production() {
 }
 
 /// A building of the production ruleset's PLANT type (a build-up sprite of
-/// 10 image frames: n = 5, d_b = 9, S-0108 claim 5) made by CONYARD and
+/// 10 image frames: n = 5, d_b = 9, S-0108 claim 5) made by CONSTRUCTIONYARD and
 /// placed by a place order applied in the orders part of tick *T*; returns
 /// the world after that tick, the building and *T*.
 fn ordered_plant() -> (World, ObjectId, i32) {
@@ -1109,7 +1115,7 @@ fn ordered_plant() -> (World, ObjectId, i32) {
         p.econ.buildup_frames = Some(10);
     }
     let mut w = e::game(&r);
-    e::building(&mut w, "CONYARD", 0, -6, 0);
+    e::building(&mut w, "CONSTRUCTIONYARD", 0, -6, 0);
     e::ready(&mut w);
     e::set_credits(&mut w, 0, 1_000_000);
     let p = Pos::centre(testkit::mid(e::SIZE, 0, 0), 0);

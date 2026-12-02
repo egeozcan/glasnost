@@ -2,8 +2,8 @@
 //! attack-cursor-on-friendlies flag does not count when the warhead of the
 //! weapon the actor would use plants bombs and the target's type can carry
 //! passengers. Synthetic data: the fixture of `tests/terror_common`
-//! (BOMBER plants with `PlantW`, whose warhead IVAN plants bombs; VICT is a
-//! vehicle without passengers) and invented types FBOMB, FTANK and VAN.
+//! (BOMBER plants with `PlantW`, whose warhead BOMBMAN plants bombs; QUARRY is a
+//! vehicle without passengers) and invented types FRIENDBOMBER, FRIENDTANK and VAN.
 
 mod terror_common;
 
@@ -22,12 +22,12 @@ fn world() -> World {
 
 fn world_with(f: impl FnOnce(&mut glasnost_rules::schema::Ruleset)) -> World {
     terror_common::world(|r| {
-        infantry(r, "FBOMB", |t| {
+        infantry(r, "FRIENDBOMBER", |t| {
             t.primary = Some("PlantW".into());
             t.ivan = Some(true);
             t.attack_cursor_on_friendlies = Some(true);
         });
-        vehicle(r, "FTANK", |t| {
+        vehicle(r, "FRIENDTANK", |t| {
             t.primary = Some("PlantW".into());
             t.attack_cursor_on_friendlies = Some(true);
         });
@@ -44,8 +44,8 @@ fn world_with(f: impl FnOnce(&mut glasnost_rules::schema::Ruleset)) -> World {
 fn the_cursor_flag_does_not_count_for_a_bomb_planter_over_a_transport() {
     let mut w = world();
     let van = quiet(&mut w, Kind::Vehicle, "VAN", 0, at(0, 0));
-    let tank = quiet(&mut w, Kind::Vehicle, "VICT", 0, at(0, 3));
-    let flagged = quiet(&mut w, Kind::Infantry, "FBOMB", 0, at(-3, 0));
+    let tank = quiet(&mut w, Kind::Vehicle, "QUARRY", 0, at(0, 3));
+    let flagged = quiet(&mut w, Kind::Infantry, "FRIENDBOMBER", 0, at(-3, 0));
     let plain = quiet(&mut w, Kind::Infantry, "BOMBER", 0, at(-3, 2));
     // Without the flag the own transport is entered.
     assert_eq!(act(&w, plain, van), Action::Enter);
@@ -61,8 +61,8 @@ fn the_cursor_flag_does_not_count_for_a_bomb_planter_over_a_transport() {
 fn the_exception_for_a_vehicle_actor() {
     let mut w = world();
     let van = quiet(&mut w, Kind::Vehicle, "VAN", 0, at(0, 0));
-    let tank = quiet(&mut w, Kind::Vehicle, "VICT", 0, at(0, 3));
-    let flagged = quiet(&mut w, Kind::Vehicle, "FTANK", 0, at(-3, 0));
+    let tank = quiet(&mut w, Kind::Vehicle, "QUARRY", 0, at(0, 3));
+    let flagged = quiet(&mut w, Kind::Vehicle, "FRIENDTANK", 0, at(-3, 0));
     assert_eq!(act(&w, flagged, tank), Action::Attack);
     assert_ne!(act(&w, flagged, van), Action::Attack);
 }
@@ -71,9 +71,9 @@ fn the_exception_for_a_vehicle_actor() {
 #[test]
 fn an_ordinary_weapon_with_the_flag_attacks_a_transport() {
     let mut w = world_with(|r| {
-        r.sim.vehicles.get_mut("FTANK").unwrap().primary = Some("Gun".into());
+        r.sim.vehicles.get_mut("FRIENDTANK").unwrap().primary = Some("Gun".into());
     });
     let van = quiet(&mut w, Kind::Vehicle, "VAN", 0, at(0, 0));
-    let flagged = quiet(&mut w, Kind::Vehicle, "FTANK", 0, at(-3, 0));
+    let flagged = quiet(&mut w, Kind::Vehicle, "FRIENDTANK", 0, at(-3, 0));
     assert_eq!(act(&w, flagged, van), Action::Attack);
 }

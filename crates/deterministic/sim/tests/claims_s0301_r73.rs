@@ -27,8 +27,8 @@ use sw_common::*;
 
 /// F22's rules: every weapon of warhead HE is a temporal weapon (S-0301
 /// Terms), so the TOWER's Cannon is *T*'s one test temporal weapon. The
-/// TOWER needs power and drains 10 (S-0405 Terms); GEN, a weaponless twin,
-/// puts out 100, which covers that with a margin; PLOAD, another weaponless
+/// TOWER needs power and drains 10 (S-0405 Terms); GENERATOR, a weaponless twin,
+/// puts out 100, which covers that with a margin; PAYLOAD, another weaponless
 /// twin, drains 95, so that its drain and the TOWER's together exceed the
 /// output while the TOWER's alone does not. The BUGGY, unarmed, is given
 /// strength 10 000, so the erasure (S-0514 formula F3) lasts far longer
@@ -43,7 +43,7 @@ fn rules() -> Ruleset {
         t.powered = Some(true);
         t.econ.power = Some(-10);
     }
-    for (name, power) in [("GEN", 100), ("PLOAD", -95)] {
+    for (name, power) in [("GENERATOR", 100), ("PAYLOAD", -95)] {
         let mut b = base.clone();
         b.primary = None;
         b.econ.power = Some(power);
@@ -67,14 +67,14 @@ enum Part {
     B,
 }
 
-/// F22's set-up: GEN, *T* (the TOWER) and PLOAD of ALPHA, PLOAD switched
+/// F22's set-up: GENERATOR, *T* (the TOWER) and PAYLOAD of ALPHA, PAYLOAD switched
 /// off, and the unarmed *V* (a BUGGY of BETA) within *T*'s range; *T* is
 /// ordered to attack *V* and runs until its beam is locked on *V*.
-/// Returns the world, *T*, *V*, PLOAD and the lock tick.
+/// Returns the world, *T*, *V*, PAYLOAD and the lock tick.
 fn locked() -> (World, ObjectId, ObjectId, ObjectId, i32) {
     let mut w = game(&rules());
-    spawn(&mut w, "GEN", ALPHA, -8, 8);
-    let p = spawn(&mut w, "PLOAD", ALPHA, 8, -8);
+    spawn(&mut w, "GENERATOR", ALPHA, -8, 8);
+    let p = spawn(&mut w, "PAYLOAD", ALPHA, 8, -8);
     glasnost_sim::econ::power::switch(&mut w, p, false);
     let t = spawn(&mut w, "TOWER", ALPHA, 0, 0);
     let v = spawn(&mut w, "BUGGY", BETA, 3, 3);
@@ -140,7 +140,7 @@ fn check_tick(t: i32) -> bool {
 }
 
 /// One run of part a or b with `k` ticks between the lock and the switch
-/// order (part a) or PLOAD's switch-on order (part b). Asserts F22's
+/// order (part a) or PAYLOAD's switch-on order (part b). Asserts F22's
 /// Expected and returns (*w*, the drop tick, *u*).
 fn run_part(part: Part, k: i32) -> (i32, i32, i32) {
     let (mut w, t, v, p, lock) = locked();
@@ -274,7 +274,7 @@ fn r73_claim9_f22_part_b_a_building_short_of_power_drops_its_beam_held_target_an
 
 #[test]
 fn r73_claim9_f22_part_c_the_control_keeps_the_target_and_the_beam() {
-    // spec: S-0301 F22 part c (no switch order after the lock and PLOAD left switched off: T holds V and stays in attack just after every update from the lock, its attack processings fall every other tick, it makes no second shot, and its beam stays attached) and S-0215 claim 32 (the rearming row: delay 2)
+    // spec: S-0301 F22 part c (no switch order after the lock and PAYLOAD left switched off: T holds V and stays in attack just after every update from the lock, its attack processings fall every other tick, it makes no second shot, and its beam stays attached) and S-0215 claim 32 (the rearming row: delay 2)
     let (mut w, t, v, _, _) = locked();
     // The effects list is never drained here, so it counts every shot.
     let first = shots_by(&w, t);

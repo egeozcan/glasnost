@@ -6,7 +6,7 @@
 //! `docs/m7-claims/S-0612.md`.
 //!
 //! Added on top of `sw_common`:
-//! - superweapon DOM (the psychic-domination kind word), its building DOMB
+//! - superweapon DOMINATE (the psychic-domination kind word), its building DOMEBASE
 //!   (one cell);
 //! - animations LEAD (8 image frames, no rate field: one stage per update)
 //!   and SWEEP (12 image frames), the lead-in and sweep types;
@@ -33,8 +33,8 @@ use glasnost_sim::world::{HouseId, Layer, ObjectId, Pos, World};
 use glasnost_sim::{mind, objects, save, testkit};
 use sw_common::{ALPHA, BETA, at, fire, fire_now, ready_tick, rec};
 
-/// DOM's list position (after `sw_common`'s twelve).
-const DOM: u32 = 12;
+/// DOMINATE's list position (after `sw_common`'s twelve).
+const DOMINATE: u32 = 12;
 /// STORM's list position in `sw_common`.
 const STORM: u32 = sw_common::STORM;
 /// The lead-in and sweep sprites' image-frame counts.
@@ -59,7 +59,7 @@ fn rules() -> Ruleset {
     r.sim.infantry.get_mut("WALKER").unwrap().primary = None;
     r.sim.general.max_damage = Some(1_000_000);
     r.sim.superweapons.insert(
-        "DOM".into(),
+        "DOMINATE".into(),
         SuperweaponType {
             kind: Some("PsychicDominator".into()),
             action: Some("PsychicDominator".into()),
@@ -67,15 +67,15 @@ fn rules() -> Ruleset {
             ..Default::default()
         },
     );
-    reg(&mut r, "superweapons", "DOM");
+    reg(&mut r, "superweapons", "DOMINATE");
     let mut b = BuildingType {
         strength: Some(500),
         foundation: Some([1, 1]),
         ..Default::default()
     };
-    b.econ.super_weapon = Some("DOM".into());
-    r.sim.buildings.insert("DOMB".into(), b);
-    reg(&mut r, "buildings", "DOMB");
+    b.econ.super_weapon = Some("DOMINATE".into());
+    r.sim.buildings.insert("DOMEBASE".into(), b);
+    reg(&mut r, "buildings", "DOMEBASE");
     r.sim.buildings.insert(
         "PAD".into(),
         BuildingType {
@@ -134,11 +134,11 @@ fn step(w: &mut World) {
     sw_common::step(w);
 }
 
-/// A game under `r` with a ready DOM for Alpha (its building at (−6, −6)).
+/// A game under `r` with a ready DOMINATE for Alpha (its building at (−6, −6)).
 fn armed(r: &Ruleset) -> World {
     let mut w = sw_common::game(r);
-    sw_common::spawn(&mut w, "DOMB", ALPHA, -6, -6);
-    ready_tick(&mut w, ALPHA, DOM, 400);
+    sw_common::spawn(&mut w, "DOMEBASE", ALPHA, -6, -6);
+    ready_tick(&mut w, ALPHA, DOMINATE, 400);
     w
 }
 
@@ -166,10 +166,10 @@ fn dom_events(w: &World) -> Vec<DomEvent> {
         .collect()
 }
 
-/// Fires DOM for Alpha at `c` and steps the tick that applies it; returns
+/// Fires DOMINATE for Alpha at `c` and steps the tick that applies it; returns
 /// that tick *L*.
 fn launch(w: &mut World, c: CellXY) -> i32 {
-    fire_now(w, ALPHA, DOM, c);
+    fire_now(w, ALPHA, DOMINATE, c);
     w.tick - 1
 }
 
@@ -219,7 +219,9 @@ fn claim_1_launch() {
         .effects
         .iter()
         .filter_map(|e| match e {
-            Effect::Superweapon { event, pos, sw, .. } if *sw == Some(DOM) => Some((*event, *pos)),
+            Effect::Superweapon { event, pos, sw, .. } if *sw == Some(DOMINATE) => {
+                Some((*event, *pos))
+            }
             _ => None,
         })
         .collect();
@@ -233,7 +235,7 @@ fn claim_1_launch() {
     // S-0104 claim 5: the re-evaluation chose the dominator set.
     assert_eq!(w.lighting.choice, Choice::Dominator);
     assert_eq!(w.lighting.target, w.lighting.map.dominator.ambient);
-    assert!(!rec(&w, ALPHA, DOM).ready, "the charge is spent");
+    assert!(!rec(&w, ALPHA, DOMINATE).ready, "the charge is spent");
 }
 
 // ---------------------------------------------------------------------------
@@ -260,21 +262,24 @@ fn claim_2_missing_type() {
             "{:?}",
             w.rules().superweapons.warnings
         );
-        sw_common::spawn(&mut w, "DOMB", BETA, 6, 6);
-        ready_tick(&mut w, BETA, DOM, 400);
+        sw_common::spawn(&mut w, "DOMEBASE", BETA, 6, 6);
+        ready_tick(&mut w, BETA, DOMINATE, 400);
         w.effects.clear();
         let before = w.lighting.clone();
         launch(&mut w, at(0, 0));
         assert!(!domination::in_force(&w));
-        assert!(!rec(&w, ALPHA, DOM).ready, "the charge is spent");
+        assert!(!rec(&w, ALPHA, DOMINATE).ready, "the charge is spent");
         let ev = sw_common::events(&w);
         for e in [SwEvent::Radar, SwEvent::Launch, SwEvent::DominatorSound] {
-            assert!(ev.contains(&(e, Some(ALPHA), Some(DOM))), "{e:?} {ev:?}");
+            assert!(
+                ev.contains(&(e, Some(ALPHA), Some(DOMINATE))),
+                "{e:?} {ev:?}"
+            );
         }
         assert_eq!(w.lighting.choice, before.choice, "no re-evaluation");
         assert_eq!(w.lighting.target, before.target);
-        fire_now(&mut w, BETA, DOM, at(2, 2));
-        assert!(!rec(&w, BETA, DOM).ready, "Beta's launch is accepted");
+        fire_now(&mut w, BETA, DOMINATE, at(2, 2));
+        assert!(!rec(&w, BETA, DOMINATE).ready, "Beta's launch is accepted");
     }
 }
 
@@ -286,22 +291,22 @@ fn claim_2_missing_type() {
 fn claim_3_refused_while_in_force() {
     let r = rules();
     let mut w = armed(&r);
-    sw_common::spawn(&mut w, "DOMB", BETA, 6, 6);
-    ready_tick(&mut w, BETA, DOM, 400);
+    sw_common::spawn(&mut w, "DOMEBASE", BETA, 6, 6);
+    ready_tick(&mut w, BETA, DOMINATE, 400);
     launch(&mut w, at(0, 0));
     assert!(domination::in_force(&w));
     w.effects.clear();
-    fire_now(&mut w, BETA, DOM, at(3, 3));
-    assert!(rec(&w, BETA, DOM).ready, "Beta keeps its charge");
+    fire_now(&mut w, BETA, DOMINATE, at(3, 3));
+    assert!(rec(&w, BETA, DOMINATE).ready, "Beta keeps its charge");
     assert!(
-        sw_common::events(&w).contains(&(SwEvent::Refused, Some(BETA), Some(DOM))),
+        sw_common::events(&w).contains(&(SwEvent::Refused, Some(BETA), Some(DOMINATE))),
         "{:?}",
         sw_common::events(&w)
     );
     until_event(&mut w, |e| *e == DomEvent::Over, 400);
     assert!(!domination::in_force(&w));
-    fire_now(&mut w, BETA, DOM, at(3, 3));
-    assert!(!rec(&w, BETA, DOM).ready, "accepted once over");
+    fire_now(&mut w, BETA, DOMINATE, at(3, 3));
+    assert!(!rec(&w, BETA, DOMINATE).ready, "accepted once over");
     assert_eq!(w.domination.current.as_ref().map(|d| d.house), Some(BETA));
 }
 
@@ -465,8 +470,8 @@ fn claim_7_zero_rate() {
     r2.sim.general.superweapons.lightning_storm_duration = Some(10_000);
     let mut w = armed(&r2);
     sw_common::spawn(&mut w, "WEATHERB", BETA, 6, 6);
-    sw_common::spawn(&mut w, "DOMB", BETA, 7, 7);
-    ready_tick(&mut w, BETA, DOM, 400);
+    sw_common::spawn(&mut w, "DOMEBASE", BETA, 7, 7);
+    ready_tick(&mut w, BETA, DOMINATE, 400);
     ready_tick(&mut w, BETA, STORM, 400);
     launch(&mut w, at(0, 0));
     fire(&mut w, BETA, STORM, at(4, 4));
@@ -474,8 +479,11 @@ fn claim_7_zero_rate() {
     sw_common::run(&mut w, 100);
     assert!(domination::in_force(&w), "stays in force");
     assert_ne!(w.lighting.target, w.lighting.current);
-    fire_now(&mut w, BETA, DOM, at(3, 3));
-    assert!(rec(&w, BETA, DOM).ready, "no house can launch this kind");
+    fire_now(&mut w, BETA, DOMINATE, at(3, 3));
+    assert!(
+        rec(&w, BETA, DOMINATE).ready,
+        "no house can launch this kind"
+    );
 
     // Switch off: the current ambient jumps straight to each target.
     let mut r3 = r.clone();
@@ -881,7 +889,7 @@ fn claim_16_hunt() {
     for (house, hunt) in [(HouseId(2), true), (HouseId(3), true), (ALPHA, false)] {
         let mut w = testkit::game_with_non_players(&r, sw_common::SIZE, 1);
         let v = spawn(&mut w, "BOX", BETA, 0, 0);
-        domination::launch(&mut w, house, DOM, at(0, 0));
+        domination::launch(&mut w, house, DOMINATE, at(0, 0));
         for _ in 0..20 {
             step(&mut w);
             if owner(&w, v) == Some(house) {

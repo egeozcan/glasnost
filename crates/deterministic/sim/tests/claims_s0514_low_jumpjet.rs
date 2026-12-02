@@ -16,7 +16,7 @@ use temporal_common::*;
 /// (listing predicate, `temporal::ground_layer`, locked after a delivery)
 fn at_height(h: i32) -> (bool, bool, bool) {
     let mut w = world(|r| {
-        infantry(r, "JJT", |t| {
+        infantry(r, "ROCKETEERT", |t| {
             t.locomotor = Some(Locomotor::Jumpjet);
             t.movement_zone = Some(MovementZone::Fly);
             t.jumpjet = Some(true);
@@ -29,7 +29,7 @@ fn at_height(h: i32) -> (bool, bool, bool) {
             t.jumpjet_turn_rate = Some(4);
         })
     });
-    let u = spawn(&mut w, Kind::Infantry, "JJT", 1, at(0, 0));
+    let u = spawn(&mut w, Kind::Infantry, "ROCKETEERT", 1, at(0, 0));
     let a = attacker(&mut w, "ERASER", 0, at(-3, -3));
     assert!(jump::is_jumpjet(&w, u), "a unit with jumpjet movement");
     if h > 0 {

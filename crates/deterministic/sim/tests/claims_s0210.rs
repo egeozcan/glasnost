@@ -53,7 +53,7 @@ fn scene() -> Scene {
     let mut s = Scene::new();
     s.vehicle("MASHER", vehicle(|t| t.crusher = Some(true)));
     s.vehicle(
-        "MASHALL",
+        "MASHERALL",
         vehicle(|t| {
             t.crusher = Some(true);
             t.movement_zone = Some(MovementZone::CrusherAll);
@@ -75,7 +75,7 @@ fn scene() -> Scene {
         }),
     );
     s.vehicle(
-        "LOCO",
+        "LOCOMOTIVE",
         vehicle(|t| {
             t.crusher = Some(true);
             t.is_train = Some(true);
@@ -475,7 +475,7 @@ fn a_thief_not_coming_for_the_crusher_is_crushed() {
 // spec: S-0210 claim 5 (a train is not taken over: the thief is crushed)
 #[test]
 fn a_train_crushes_the_thief() {
-    let (mut w, c, t, g) = thief_world("LOCO", true);
+    let (mut w, c, t, g) = thief_world("LOCOMOTIVE", true);
     crush::at_cell_centre(&mut w, c);
     assert!(w.obj(t).is_none());
     assert!(w.obj(g).is_none());
@@ -657,7 +657,7 @@ fn a_wall_is_crushed_only_by_a_crusher_all_crusher() {
     assert_eq!(overlay_at(&w, cell(0, 0)), FENCE);
     assert!(w.obj(id).unwrap().crush_slowdown, "nothing was crushed");
 
-    let (mut w, id) = overlay_world("MASHALL", FENCE, 0, &[]);
+    let (mut w, id) = overlay_world("MASHERALL", FENCE, 0, &[]);
     w.obj_mut(id).unwrap().crush_slowdown = true;
     crush::at_cell_centre(&mut w, id);
     assert_eq!(overlay_at(&w, cell(0, 0)), NO_OVERLAY);
@@ -669,7 +669,7 @@ fn a_wall_is_crushed_only_by_a_crusher_all_crusher() {
 #[test]
 fn crushing_only_a_wall_keeps_the_crusher_cloaked() {
     use glasnost_sim::cloak::{self, CloakState};
-    let (mut w, id) = overlay_world("MASHALL", FENCE, 0, &[]);
+    let (mut w, id) = overlay_world("MASHERALL", FENCE, 0, &[]);
     {
         let o = w.obj_mut(id).unwrap();
         o.cloak.state = CloakState::Cloaked;
@@ -695,7 +695,7 @@ fn a_wall_at_stage_d_minus_two_hits_its_undamaged_neighbours() {
     // Stage 2 = D − 2 (data 32 … 47). North and east: undamaged FENCE;
     // south: FENCE at stage 1; west: another wall type, undamaged.
     let (mut w, id) = overlay_world(
-        "MASHALL",
+        "MASHERALL",
         FENCE,
         37,
         &[
@@ -725,7 +725,7 @@ fn a_wall_at_stage_d_minus_two_hits_its_undamaged_neighbours() {
 // spec: S-0303 F4 (the successful hit raises the neighbour to stage 1; it stays, as 1 is not L − 1)
 #[test]
 fn a_weak_wall_hit_always_succeeds_without_a_draw() {
-    let (mut w, id) = overlay_world("MASHALL", PALING, 32, &[(0, -1, PALING, 0)]);
+    let (mut w, id) = overlay_world("MASHERALL", PALING, 32, &[(0, -1, PALING, 0)]);
     let rng = w.rng.clone();
     crush::at_cell_centre(&mut w, id);
     assert_eq!(overlay_at(&w, cell(0, 0)), NO_OVERLAY);
@@ -745,7 +745,7 @@ fn other_stages_remove_the_wall_without_hits() {
         (HEDGE, 0),
     ] {
         let (mut w, id) = overlay_world(
-            "MASHALL",
+            "MASHERALL",
             ov,
             data,
             &[(0, -1, ov, 0), (1, 0, ov, 0), (0, 1, ov, 0), (-1, 0, ov, 0)],
@@ -862,7 +862,7 @@ fn other_movement_zones_never_enter_the_slowdown() {
 // spec: S-0210 claim 9 (a crusher ends the state when it crushes the overlay)
 #[test]
 fn a_crusher_ends_the_slowdown_at_the_overlay() {
-    let (w, id, log) = drive_past_brush("MASHALL");
+    let (w, id, log) = drive_past_brush("MASHERALL");
     assert!(log.iter().any(|e| e.0), "the state was entered");
     let last = log.iter().rposition(|e| e.0).unwrap();
     assert!(
@@ -916,9 +916,9 @@ fn wall_defaults_are_one_stage_and_strength_one() {
     assert_eq!(bare.damage_levels, 1);
     assert_eq!(bare.strength, 1);
     // D = 1: only stage 0, so crushing it hits no neighbour and takes no draw.
-    s.place_unit(ALPHA, "MASHALL", cell(0, 0), 64);
+    s.place_unit(ALPHA, "MASHERALL", cell(0, 0), 64);
     let mut w = s.build();
-    let id = one(&w, Kind::Vehicle, "MASHALL");
+    let id = one(&w, Kind::Vehicle, "MASHERALL");
     set_overlay(&mut w, cell(0, 0), 5, 0);
     set_overlay(&mut w, cell(0, -1), 5, 0);
     let rng = w.rng.clone();
@@ -1007,10 +1007,10 @@ fn a_crushed_wall_loses_its_owner() {
     let mut s = scene();
     s.cell_mut(cell(0, 0)).overlay = FENCE;
     s.place_structure(BETA, "HUT", cell(4, 0));
-    s.place_unit(ALPHA, "MASHALL", cell(0, 0), 64);
+    s.place_unit(ALPHA, "MASHERALL", cell(0, 0), 64);
     let mut w = s.build();
     assert_eq!(wall_owner(&w, cell(0, 0)), Some(HouseId(BETA)));
-    let id = one(&w, Kind::Vehicle, "MASHALL");
+    let id = one(&w, Kind::Vehicle, "MASHERALL");
     crush::at_cell_centre(&mut w, id);
     assert_eq!(overlay_at(&w, cell(0, 0)), NO_OVERLAY);
     assert_eq!(wall_owner(&w, cell(0, 0)), None);

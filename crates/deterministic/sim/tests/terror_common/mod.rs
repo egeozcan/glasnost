@@ -70,15 +70,15 @@ pub fn vehicle(r: &mut Ruleset, name: &str, f: impl FnOnce(&mut UnitType)) {
 /// The ruleset. Bomb: damage 100, timed delay 50, warhead BOOM (spread 1.5
 /// cells), both under `[CombatDamage]`; charge delay 0.0111 minutes (K = 9);
 /// the demolition warhead DEMO. Types: BOMBER (plants, IvanBomb weapon),
-/// ENG (disarms), KAMI (suicide weapon, explodes, death weapon Boom), SABO
-/// (explosive charges, second weapon with rate 30), VICT (strength 100000),
-/// WEAK (strength 150), BLDG (a building of strength 800), HUT (a garrison
+/// ENGINEER (disarms), KAMIKAZEMAN (suicide weapon, explodes, death weapon Boom), SABOTEUR
+/// (explosive charges, second weapon with rate 30), QUARRY (strength 100000),
+/// WEAK (strength 150), EDIFICE (a building of strength 800), HUT (a garrison
 /// building).
 pub fn ruleset() -> Ruleset {
     let mut r = testkit::combat_ruleset();
     r.sim
         .warheads
-        .insert("IVAN".into(), warhead(|h| h.ivan_bomb = Some(true)));
+        .insert("BOMBMAN".into(), warhead(|h| h.ivan_bomb = Some(true)));
     r.sim
         .warheads
         .insert("DISARM".into(), warhead(|h| h.bomb_disarm = Some(true)));
@@ -88,7 +88,7 @@ pub fn ruleset() -> Ruleset {
     r.sim.warheads.insert("DEMO".into(), warhead(|_| {}));
     r.sim
         .weapons
-        .insert("PlantW".into(), weapon(0, "20", "IVAN"));
+        .insert("PlantW".into(), weapon(0, "20", "BOMBMAN"));
     r.sim
         .weapons
         .insert("DisarmW".into(), weapon(0, "20", "DISARM"));
@@ -103,24 +103,24 @@ pub fn ruleset() -> Ruleset {
         t.primary = Some("PlantW".into());
         t.ivan = Some(true);
     });
-    infantry(&mut r, "ENG", |t| t.primary = Some("DisarmW".into()));
-    infantry(&mut r, "KAMI", |t| {
+    infantry(&mut r, "ENGINEER", |t| t.primary = Some("DisarmW".into()));
+    infantry(&mut r, "KAMIKAZEMAN", |t| {
         t.strength = Some(50);
         t.primary = Some("SuicideW".into());
         t.combat.explodes = Some(true);
         t.combat.death_weapon = Some("Boom".into());
     });
-    infantry(&mut r, "SABO", |t| {
+    infantry(&mut r, "SABOTEUR", |t| {
         t.c4 = Some(true);
         t.primary = Some("Rifle".into());
         t.secondary = Some("SaboGun".into());
     });
     infantry(&mut r, "PLAIN", |_| {});
-    vehicle(&mut r, "VICT", |_| {});
+    vehicle(&mut r, "QUARRY", |_| {});
     vehicle(&mut r, "WEAK", |t| t.strength = Some(150));
-    register(&mut r, "buildings", "BLDG");
+    register(&mut r, "buildings", "EDIFICE");
     r.sim.buildings.insert(
-        "BLDG".into(),
+        "EDIFICE".into(),
         BuildingType {
             strength: Some(800),
             foundation: Some([1, 1]),
@@ -139,7 +139,7 @@ pub fn ruleset() -> Ruleset {
         },
     );
     // The air-strike part: the designation warhead, the strike aircraft JET
-    // (normal) and JET2 (elite), the designator DESIG (strike of 2 JET,
+    // (normal) and JET2 (elite), the designator MARKER (strike of 2 JET,
     // recharge 100; elite 3 JET2, recharge 50).
     r.sim
         .warheads
@@ -163,7 +163,7 @@ pub fn ruleset() -> Ruleset {
         register(&mut r, "aircraft", n);
         r.sim.aircraft.insert(n.into(), u);
     }
-    vehicle(&mut r, "DESIG", |t| {
+    vehicle(&mut r, "MARKER", |t| {
         t.primary = Some("Laser".into());
         t.combat.airstrike_team = Some(2);
         t.combat.elite_airstrike_team = Some(3);

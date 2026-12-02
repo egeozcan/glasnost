@@ -65,13 +65,13 @@ fn grinder_name(w: i32, h: i32) -> String {
 /// - G11, G22, G32, G33, G44, G53: recycling buildings of those
 ///   foundations, with none of the helipad, unit-repair, unit-reload and
 ///   vehicle-bunker flags (W22 part a);
-/// - RLD: G33 with the unit-reload flag and one docking place 256 leptons
-///   east of the centre; RLDF: the same with the place 1024 east (part f);
+/// - RELOADER: G33 with the unit-reload flag and one docking place 256 leptons
+///   east of the centre; RELOADERF: the same with the place 1024 east (part f);
 /// - PIT: a 2 × 2 vehicle bunker with no impassable rows (part c);
 /// - CAPB: a capturable 3 × 2 building, not recycling (part e);
-/// - WARPER: an unarmed self-teleporting infantry type; ENGT: an engineer
-///   with the teleporting locomotor; TELV: a BUGGY with the teleporting
-///   locomotor; TELT: a turreted, armed CRUSHER (bunker-eligible, S-0606
+/// - WARPER: an unarmed self-teleporting infantry type; ENGINEERT: an engineer
+///   with the teleporting locomotor; TELEPORTVAN: a BUGGY with the teleporting
+///   locomotor; TELEPORTTANK: a turreted, armed CRUSHER (bunker-eligible, S-0606
 ///   claim 1) with the teleporting locomotor;
 /// - the warp animation WARPX (S-0207 claim 20 e).
 fn rules() -> Ruleset {
@@ -82,7 +82,7 @@ fn rules() -> Ruleset {
             t.grinding = Some(true);
         });
     }
-    for (name, dx) in [("RLD", 256), ("RLDF", 1024)] {
+    for (name, dx) in [("RELOADER", 256), ("RELOADERF", 1024)] {
         building(&mut r, name, |t| {
             t.foundation = Some([3, 3]);
             t.grinding = Some(true);
@@ -103,12 +103,16 @@ fn rules() -> Ruleset {
         t.primary = None;
         t.teleporter = Some(true);
     });
-    unit(&mut r, "infantry", "WALKER", "ENGT", |t| {
+    unit(&mut r, "infantry", "WALKER", "ENGINEERT", |t| {
         t.primary = None;
         t.engineer = Some(true);
     });
-    unit(&mut r, "vehicles", "BUGGY", "TELV", |t| t.primary = None);
-    unit(&mut r, "vehicles", "CRUSHER", "TELT", |t| t.crusher = None);
+    unit(&mut r, "vehicles", "BUGGY", "TELEPORTVAN", |t| {
+        t.primary = None
+    });
+    unit(&mut r, "vehicles", "CRUSHER", "TELEPORTTANK", |t| {
+        t.crusher = None
+    });
     r.sim.general.warp_out = Some("WARPX".into());
     r
 }
@@ -260,7 +264,7 @@ fn w22_b_a_vehicle_searches_round_and_lands_in_the_cell_of_the_centre() {
             let what = format!("{fw}x{fh} from ({dx}, {dy})");
             let mut w = game();
             let b = place_b(&mut w, &grinder_name(fw, fh), 0);
-            let v = put(&mut w, Kind::Vehicle, "TELV", 0, dx, dy);
+            let v = put(&mut w, Kind::Vehicle, "TELEPORTVAN", 0, dx, dy);
             testkit::run(&mut w, 2);
             let e = expected(fw, fh);
             let first = jump(&mut w, v, Behaviour::Eaten, b).cell();
@@ -289,7 +293,7 @@ fn w22_c_a_vehicle_bunker_lands_the_vehicle_in_the_quadrant_cell() {
         let what = format!("from ({dx}, {dy})");
         let mut w = game();
         let b = place_b(&mut w, "PIT", 0);
-        let v = put(&mut w, Kind::Vehicle, "TELT", 0, dx, dy);
+        let v = put(&mut w, Kind::Vehicle, "TELEPORTTANK", 0, dx, dy);
         testkit::run(&mut w, 2);
         assert!(bunker::eligible(&w, v), "{what}: bunker-eligible");
         let q = bunker::docking_point(&w, b, v).cell();
@@ -331,7 +335,7 @@ fn w22_e_an_engineer_lands_in_the_cell_of_the_centre() {
         let what = format!("from ({dx}, {dy})");
         let mut w = game();
         let b = place_b(&mut w, "CAPB", 1);
-        let u = put(&mut w, Kind::Infantry, "ENGT", 0, dx, dy);
+        let u = put(&mut w, Kind::Infantry, "ENGINEERT", 0, dx, dy);
         testkit::run(&mut w, 2);
         let l = jump(&mut w, u, Behaviour::Capture, b);
         assert_eq!(l.cell(), expected(3, 2), "{what}: the landing cell");
@@ -424,7 +428,7 @@ fn claim_19_a_saboteur_respects_a_vehicles_cell() {
 // spec: S-0208 r82 claim 19 (Q-3318: patrol is among the occupant-ignoring behaviours, with the same destination test, the building occupying C; an engineer type's patrol has its destination as mission target, S-0208 claim 26, so row WP3 gives clear; claim 4's choice: the centre position, no draw)
 #[test]
 fn claim_19_patrol_ignores_occupants_for_a_building() {
-    let (mut w, u, b) = scene("ENGT", Some("CAPB"));
+    let (mut w, u, b) = scene("ENGINEERT", Some("CAPB"));
     let (l, row) = landing_with(&mut w, u, Behaviour::Patrol, b);
     assert_eq!(l.cell(), expected(3, 2));
     assert_eq!(row, None, "no draw");
@@ -434,7 +438,7 @@ fn claim_19_patrol_ignores_occupants_for_a_building() {
 // spec: S-0208 r82 claim 19 (Q-3318: patrol with a vehicle in C as destination ignores occupants; for an engineer type row WP3 clears the vehicle's cell, and it lands at the centre position there without a draw)
 #[test]
 fn claim_19_patrol_ignores_occupants_for_a_vehicle() {
-    let (mut w, u, v) = scene("ENGT", None);
+    let (mut w, u, v) = scene("ENGINEERT", None);
     let (l, row) = landing_with(&mut w, u, Behaviour::Patrol, v);
     assert_eq!(l.cell(), at(0, 0));
     assert_eq!(row, None, "no draw");
@@ -463,7 +467,7 @@ fn w22_f_the_unit_reload_flag_alone_gives_the_centre() {
     for (dx, dy) in sides(3, 3) {
         let what = format!("from ({dx}, {dy})");
         let mut w = game();
-        let b = place_b(&mut w, "RLD", 0);
+        let b = place_b(&mut w, "RELOADER", 0);
         let u = put(&mut w, Kind::Infantry, "WARPER", 0, dx, dy);
         testkit::run(&mut w, 2);
         let l = jump(&mut w, u, Behaviour::Eaten, b);
@@ -471,8 +475,8 @@ fn w22_f_the_unit_reload_flag_alone_gives_the_centre() {
         assert_ne!(l.cell(), dock);
 
         let mut w = game();
-        let b = place_b(&mut w, "RLD", 0);
-        let v = put(&mut w, Kind::Vehicle, "TELV", 0, dx, dy);
+        let b = place_b(&mut w, "RELOADER", 0);
+        let v = put(&mut w, Kind::Vehicle, "TELEPORTVAN", 0, dx, dy);
         testkit::run(&mut w, 2);
         jump(&mut w, v, Behaviour::Eaten, b);
         until_phased_in(&mut w, v);
@@ -492,7 +496,7 @@ fn w22_f_far_place_the_search_is_centred_on_the_centre() {
     for (dx, dy) in sides(3, 3) {
         let what = format!("from ({dx}, {dy})");
         let mut w = game();
-        let b = place_b(&mut w, "RLDF", 0);
+        let b = place_b(&mut w, "RELOADERF", 0);
         let u = put(&mut w, Kind::Infantry, "WARPER", 0, dx, dy);
         testkit::run(&mut w, 2);
         superweapons::protect::start(&mut w, b, superweapons::ProtectKind::Curtain, 2000);

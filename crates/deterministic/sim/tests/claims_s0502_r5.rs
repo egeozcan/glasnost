@@ -43,7 +43,7 @@ fn stop(w: &mut World, id: ObjectId) {
 #[test]
 fn claim_4_a_listing_survives_into_cruise_and_is_not_transferred() {
     let mut w = game();
-    let u = put(&mut w, "JV", Kind::Vehicle, 0, 0, 0);
+    let u = put(&mut w, "SKYCAR", Kind::Vehicle, 0, 0, 0);
     let cell = pos(&w, u).cell();
     go_here_entering(&mut w, u); // the accepted point stays in the ascent cell (claim 16: an entering vehicle keeps the exact point)
     assert!(until(&mut w, 200, |w| phase(w, u) == Phase::Cruising));
@@ -83,7 +83,7 @@ fn claim_4_a_listing_survives_into_cruise_and_is_not_transferred() {
 #[test]
 fn claim_4_no_listing_high_up() {
     let mut w = game();
-    let u = put(&mut w, "JJ", Kind::Infantry, 0, 0, 0);
+    let u = put(&mut w, "ROCKETEER", Kind::Infantry, 0, 0, 0);
     jump::start_in_flight(&mut w, u, Phase::Hovering, 500);
     go(&mut w, u, at(0, 0));
     for _ in 0..5 {
@@ -101,7 +101,7 @@ fn claim_23_search_settings_and_the_standing_choice() {
     let c = at(6, 6);
     let i = w.cells.idx(c).unwrap();
     w.cells.deck[i] = true;
-    let v = put(&mut w, "JV", Kind::Vehicle, 0, -6, 6);
+    let v = put(&mut w, "SKYCAR", Kind::Vehicle, 0, -6, 6);
     let before = w.rng.taken();
     go(&mut w, v, c);
     assert_eq!(w.rng.taken(), before, "a vehicle takes no draw");
@@ -113,7 +113,7 @@ fn claim_23_search_settings_and_the_standing_choice() {
         let mut w = game();
         let i = w.cells.idx(at(6, 6)).unwrap();
         w.cells.deck[i] = true;
-        let u = put(&mut w, "JJ", Kind::Infantry, 0, -6 + k, 6);
+        let u = put(&mut w, "ROCKETEER", Kind::Infantry, 0, -6 + k, 6);
         let before = w.rng.taken();
         go(&mut w, u, at(6, 6));
         assert_eq!(w.rng.taken(), before + 1, "one ranged draw over 0 to 3");
@@ -133,7 +133,7 @@ fn claim_23_search_settings_and_the_standing_choice() {
 #[test]
 fn claim_16_and_24_failed_adjustment() {
     let mut w = game();
-    let u = put(&mut w, "JV", Kind::Vehicle, 0, 0, 0);
+    let u = put(&mut w, "SKYCAR", Kind::Vehicle, 0, 0, 0);
     go(&mut w, u, at(8, 0));
     step(&mut w);
     assert_eq!(phase(&w, u), Phase::Ascending);
@@ -146,7 +146,7 @@ fn claim_16_and_24_failed_adjustment() {
     assert!(j(&w, u).moving);
     // A descending unit keeps its reservation when the refusal retains the movement.
     let d = {
-        let d = put(&mut w, "JV", Kind::Vehicle, 0, 4, 4);
+        let d = put(&mut w, "SKYCAR", Kind::Vehicle, 0, 4, 4);
         go(&mut w, d, at(4, 4));
         jump::start_in_flight(&mut w, d, Phase::Descending, 40);
         js(&mut w, d).dest = Some(Pos::centre(at(4, 4), 0));
@@ -183,7 +183,7 @@ fn claim_16_and_24_failed_adjustment() {
 fn claim_24_stop_in_each_flight_state() {
     // Ascending.
     let mut w = game();
-    let u = put(&mut w, "JV", Kind::Vehicle, 0, 0, 0);
+    let u = put(&mut w, "SKYCAR", Kind::Vehicle, 0, 0, 0);
     go(&mut w, u, at(10, 0));
     step(&mut w);
     step(&mut w);
@@ -204,7 +204,7 @@ fn claim_24_stop_in_each_flight_state() {
     );
     // Cruising.
     let mut w = game();
-    let u = put(&mut w, "JV", Kind::Vehicle, 0, -4, 0);
+    let u = put(&mut w, "SKYCAR", Kind::Vehicle, 0, -4, 0);
     go(&mut w, u, at(8, 0));
     jump::start_in_flight(&mut w, u, Phase::Cruising, 500);
     stop(&mut w, u);
@@ -217,7 +217,7 @@ fn claim_24_stop_in_each_flight_state() {
     );
     // Hovering with a move order.
     let mut w = game();
-    let u = put(&mut w, "JV", Kind::Vehicle, 0, 0, 0);
+    let u = put(&mut w, "SKYCAR", Kind::Vehicle, 0, 0, 0);
     go(&mut w, u, at(0, 0));
     let e = put(&mut w, "CART", Kind::Vehicle, 1, 18, 18);
     w.obj_mut(u).unwrap().target = Some(Target::Object(e));
@@ -230,7 +230,7 @@ fn claim_24_stop_in_each_flight_state() {
     assert!(w.obj(u).unwrap().dest.is_none());
     // Descending: the reservation goes and it re-ascends.
     let mut w = game();
-    let u = put(&mut w, "JV", Kind::Vehicle, 0, 4, 4);
+    let u = put(&mut w, "SKYCAR", Kind::Vehicle, 0, 4, 4);
     go(&mut w, u, at(4, 4));
     jump::start_in_flight(&mut w, u, Phase::Descending, 60);
     js(&mut w, u).dest = Some(Pos::centre(at(4, 4), 0));
@@ -243,13 +243,13 @@ fn claim_24_stop_in_each_flight_state() {
     assert_eq!(j(&w, u).ht, 500);
     // Grounded and idle: nothing changes.
     let mut w = game();
-    let u = put(&mut w, "JJ", Kind::Infantry, 0, 0, 0);
+    let u = put(&mut w, "ROCKETEER", Kind::Infantry, 0, 0, 0);
     let before = j(&w, u).clone();
     stop(&mut w, u);
     assert_eq!(&before, j(&w, u));
     // Hovering without a move order: nothing changes.
     let mut w = game();
-    let u = put(&mut w, "JJ", Kind::Infantry, 0, 0, 0);
+    let u = put(&mut w, "ROCKETEER", Kind::Infantry, 0, 0, 0);
     jump::start_in_flight(&mut w, u, Phase::Hovering, 500);
     let before = j(&w, u).clone();
     stop(&mut w, u);
@@ -261,10 +261,10 @@ fn claim_24_stop_in_each_flight_state() {
 fn claim_25_zero_speed_and_zero_turn_rate() {
     // S = 0.
     let mut r = ruleset();
-    r.sim.infantry.get_mut("JJ").unwrap().jumpjet_speed = Some(0);
+    r.sim.infantry.get_mut("ROCKETEER").unwrap().jumpjet_speed = Some(0);
     let mut w = testkit::game_with(&r, SIZE, 7);
     testkit::run(&mut w, 4);
-    let u = put(&mut w, "JJ", Kind::Infantry, 0, 0, 0);
+    let u = put(&mut w, "ROCKETEER", Kind::Infantry, 0, 0, 0);
     go(&mut w, u, at(8, 0));
     step(&mut w);
     assert_eq!(phase(&w, u), Phase::Ascending);
@@ -280,13 +280,17 @@ fn claim_25_zero_speed_and_zero_turn_rate() {
     assert_eq!(pos(&w, u).cell(), at(0, 0), "no horizontal travel");
     // T = 0: no middle band. At 100 leptons the default turn rate gives S / 2, zero gives S.
     let mut r = ruleset();
-    r.sim.infantry.get_mut("JJ").unwrap().jumpjet_turn_rate = Some(0);
+    r.sim
+        .infantry
+        .get_mut("ROCKETEER")
+        .unwrap()
+        .jumpjet_turn_rate = Some(0);
     let mut w0 = testkit::game_with(&r, SIZE, 7);
     testkit::run(&mut w0, 4);
     let mut w4 = game();
     let mut vm = Vec::new();
     for w in [&mut w0, &mut w4] {
-        let u = put(w, "JJ", Kind::Infantry, 0, 0, 0);
+        let u = put(w, "ROCKETEER", Kind::Infantry, 0, 0, 0);
         let target = w.obj(u).unwrap().pos;
         let p = Pos::new(target.x + 100, target.y, 0);
         go(w, u, at(0, 0));
@@ -311,7 +315,7 @@ fn claim_26_flight_recomputes() {
     let marker = land::WATER;
     // Cruise crossing: no recompute of the cells passed.
     let mut w = game();
-    let u = put(&mut w, "JJ", Kind::Infantry, 0, -4, 0);
+    let u = put(&mut w, "ROCKETEER", Kind::Infantry, 0, -4, 0);
     go(&mut w, u, at(8, 0));
     jump::start_in_flight(&mut w, u, Phase::Cruising, 500);
     js(&mut w, u).vm = F64::from_i64(14, glasnost_num::Rounding::Nearest);
@@ -332,7 +336,7 @@ fn claim_26_flight_recomputes() {
     }
     // High ascent: the cell left is recomputed at every step, with no horizontal travel.
     let mut w = game();
-    let u = put(&mut w, "JJ", Kind::Infantry, 0, 0, 0);
+    let u = put(&mut w, "ROCKETEER", Kind::Infantry, 0, 0, 0);
     let c = pos(&w, u).cell();
     go(&mut w, u, at(0, 0));
     jump::start_in_flight(&mut w, u, Phase::Ascending, 300);
@@ -346,7 +350,7 @@ fn claim_26_flight_recomputes() {
     );
     // A hovering jumpjet recomputes nothing.
     let mut w = game();
-    let u = put(&mut w, "JJ", Kind::Infantry, 0, 0, 0);
+    let u = put(&mut w, "ROCKETEER", Kind::Infantry, 0, 0, 0);
     let c = pos(&w, u).cell();
     go(&mut w, u, at(0, 0));
     jump::start_in_flight(&mut w, u, Phase::Hovering, 500);
@@ -361,7 +365,7 @@ fn claim_26_flight_recomputes() {
 #[test]
 fn claim_22_a_retained_listing_counts_for_its_owner() {
     let mut w = game();
-    let u = put(&mut w, "JJ", Kind::Infantry, 0, 0, 0);
+    let u = put(&mut w, "ROCKETEER", Kind::Infantry, 0, 0, 0);
     let cell = pos(&w, u).cell();
     // Cruising over its own cell with no listing: the reference is the plain terrain; with a retained listing it is raised.
     go(&mut w, u, at(6, 0));
@@ -369,7 +373,7 @@ fn claim_22_a_retained_listing_counts_for_its_owner() {
     js(&mut w, u).vm = F64::from_i64(1, glasnost_num::Rounding::Nearest);
     let free = {
         let mut w2 = game();
-        let u2 = put(&mut w2, "JJ", Kind::Infantry, 0, 0, 0);
+        let u2 = put(&mut w2, "ROCKETEER", Kind::Infantry, 0, 0, 0);
         go(&mut w2, u2, at(6, 0));
         jump::start_in_flight(&mut w2, u2, Phase::Cruising, 300);
         js(&mut w2, u2).vm = F64::from_i64(1, glasnost_num::Rounding::Nearest);
@@ -398,7 +402,7 @@ fn unused(_: Target) {}
 #[test]
 fn claim_4_a_moved_listing_is_not_left_behind() {
     let mut w = game();
-    let u = put(&mut w, "JJ", Kind::Infantry, 0, 0, 0);
+    let u = put(&mut w, "ROCKETEER", Kind::Infantry, 0, 0, 0);
     let cell = pos(&w, u).cell();
     // The tracked listing is stale: the unit is really in the ground list.
     js(&mut w, u).listed = Some((cell, Layer::Deck));

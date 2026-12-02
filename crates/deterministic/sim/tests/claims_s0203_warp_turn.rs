@@ -59,7 +59,7 @@ fn warp(w: &mut World, src: CellXY, dst: CellXY) {
 /// A game with a CART that will be held for DELAY ticks on arrival.
 fn launched() -> (World, ObjectId) {
     let mut w = game(&rules());
-    spawn(&mut w, "CHRONOB", ALPHA, -9, -9);
+    spawn(&mut w, "CHRONOBEACON", ALPHA, -9, -9);
     ready_tick(&mut w, ALPHA, SOURCE, 300);
     let a = spawn(&mut w, "CART", ALPHA, 0, 0);
     w.obj_mut(a).unwrap().sw.held_delay = DELAY;

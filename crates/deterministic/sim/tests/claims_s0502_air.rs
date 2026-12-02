@@ -82,7 +82,7 @@ fn place_xy(w: &mut World, id: ObjectId, x: i32, y: i32) {
 #[test]
 fn claim_9_f2_wobble() {
     let mut w = game();
-    let u = hoverer(&mut w, "JJ", Kind::Infantry, 0, 0, 500);
+    let u = hoverer(&mut w, "ROCKETEER", Kind::Infantry, 0, 0, 500);
     let m = mode(&w);
     let two_pi = glasnost_num::decimal::nearest_double("6.283185307179586");
     let wob = jump::fields(&w, u).unwrap().wobbles;
@@ -106,7 +106,7 @@ fn claim_9_f2_wobble() {
     }
     assert!(j(&w, u).phi.gt(F64::ZERO));
     // Other states have no wobble phase.
-    let a = put(&mut w, "JJ", Kind::Infantry, 0, 6, 0);
+    let a = put(&mut w, "ROCKETEER", Kind::Infantry, 0, 6, 0);
     go(&mut w, a, at(10, 0));
     for _ in 0..20 {
         step_world(&mut w);
@@ -114,7 +114,7 @@ fn claim_9_f2_wobble() {
     assert_eq!(j(&w, a).phase, Phase::Ascending);
     assert_eq!(j(&w, a).phi, F64::ZERO);
     // The no-wobble flag suppresses the oscillation: the hover stays at 500.
-    let f = hoverer(&mut w, "JJFLAT", Kind::Infantry, -6, 0, 500);
+    let f = hoverer(&mut w, "ROCKETEERFLAT", Kind::Infantry, -6, 0, 500);
     for _ in 0..30 {
         step_world(&mut w);
         assert_eq!(height(&w, f), 500);
@@ -132,7 +132,7 @@ fn claim_9_look_ahead_clearance() {
     // A jumpjet with no wobble cruising east at 500 over flat ground, speed 14, heading east.
     let prep = |ahead: Option<(&str, Kind)>| -> (World, ObjectId) {
         let mut w = game();
-        let u = cruiser(&mut w, "JJFLAT", Kind::Infantry, 12, 500);
+        let u = cruiser(&mut w, "ROCKETEERFLAT", Kind::Infantry, 12, 500);
         js(&mut w, u).vc = fl(&w, 14);
         js(&mut w, u).vm = fl(&w, 14);
         let c = pos(&w, u).cell();
@@ -175,7 +175,7 @@ fn claim_9_look_ahead_clearance() {
 #[test]
 fn claim_9_allowance_exclusions() {
     let mut w = game();
-    let u = cruiser(&mut w, "JJFLAT", Kind::Infantry, 12, 500);
+    let u = cruiser(&mut w, "ROCKETEERFLAT", Kind::Infantry, 12, 500);
     js(&mut w, u).vc = fl(&w, 14);
     js(&mut w, u).vm = fl(&w, 14);
     let c = pos(&w, u).cell();
@@ -201,7 +201,7 @@ fn claim_9_f3_lookahead_bridge_quirk() {
     for (on, want) in [(true, 708), (false, 711)] {
         let mut w = game();
         quirk(&mut w, |q| q.jumpjet_lookahead_bridge = on);
-        let u = cruiser(&mut w, "JJFLAT", Kind::Infantry, 12, 500);
+        let u = cruiser(&mut w, "ROCKETEERFLAT", Kind::Infantry, 12, 500);
         js(&mut w, u).vc = fl(&w, 14);
         js(&mut w, u).vm = fl(&w, 14);
         let c = pos(&w, u).cell();
@@ -218,7 +218,7 @@ fn claim_9_f3_lookahead_bridge_quirk() {
 #[test]
 fn claim_9_direct_reference_over_a_deck() {
     let mut w = game();
-    let u = hoverer(&mut w, "JJFLAT", Kind::Infantry, 0, 0, 500);
+    let u = hoverer(&mut w, "ROCKETEERFLAT", Kind::Infantry, 0, 0, 500);
     deck_cell(&mut w, at(0, 0));
     // From well above, the hover settles on the deck's reference: 416 + 500.
     let p = pos(&w, u);
@@ -278,7 +278,7 @@ fn claim_10_step_truncation_off() {
 #[test]
 fn claim_10_body_facing_follows_the_heading() {
     let mut w = game();
-    let u = cruiser(&mut w, "JJ", Kind::Infantry, 12, 500);
+    let u = cruiser(&mut w, "ROCKETEER", Kind::Infantry, 12, 500);
     js(&mut w, u).heading = Turning::at(40000);
     for _ in 0..6 {
         let heading = j(&w, u).heading.value(w.tick);
@@ -292,8 +292,8 @@ fn claim_10_body_facing_follows_the_heading() {
 fn claim_10_jumpjet_turn_exception() {
     let mut w = game();
     let t = put(&mut w, "CART", Kind::Vehicle, 1, 0, 8); // south of the jumpjets
-    let a = put(&mut w, "JJTURN", Kind::Infantry, 0, 0, 0);
-    let b = put(&mut w, "JJ", Kind::Infantry, 0, 4, 0);
+    let a = put(&mut w, "ROCKETEERTURN", Kind::Infantry, 0, 0, 0);
+    let b = put(&mut w, "ROCKETEER", Kind::Infantry, 0, 4, 0);
     for u in [a, b] {
         let cell = w.obj(u).unwrap().pos.cell();
         go(&mut w, u, cell);
@@ -350,9 +350,9 @@ fn band(w: &mut World, name: &str, kind: Kind, rho: i32, target: bool) -> (F64, 
 fn claim_11_f6_bands() {
     let mut w = game();
     // The first band (ρ < S) is reached only by a type whose speed is above the arrival radius.
-    let (vm, h) = band(&mut w, "JJFAST", Kind::Infantry, 30, false);
+    let (vm, h) = band(&mut w, "ROCKETEERFAST", Kind::Infantry, 30, false);
     assert!(vm.eq_num(fl(&w, 5)) && h == 250, "S / 8 at H / 2");
-    let (vm, h) = band(&mut w, "JJFAST", Kind::Infantry, 30, true);
+    let (vm, h) = band(&mut w, "ROCKETEERFAST", Kind::Infantry, 30, true);
     assert!(
         vm.eq_num(fl(&w, 5)) && h == 500,
         "with a target the height is unchanged"
@@ -364,13 +364,13 @@ fn claim_11_f6_bands() {
         (176, 14, 500),
         (900, 14, 500),
     ] {
-        let (vm, h) = band(&mut w, "JJ", Kind::Infantry, rho, false);
+        let (vm, h) = band(&mut w, "ROCKETEER", Kind::Infantry, rho, false);
         assert!(vm.eq_num(fl(&w, speed)), "rho {rho}");
         assert_eq!(h, ht, "rho {rho}");
     }
     // With a target the nearer bands leave the target height alone; the far band sets H.
     for (rho, speed, ht) in [(25, 3, 500), (100, 7, 500), (900, 14, 500)] {
-        let (vm, h) = band(&mut w, "JJ", Kind::Infantry, rho, true);
+        let (vm, h) = band(&mut w, "ROCKETEER", Kind::Infantry, rho, true);
         assert!(vm.eq_num(fl(&w, speed)), "target, rho {rho}");
         assert_eq!(h, ht);
     }
@@ -381,7 +381,7 @@ fn claim_11_f6_bands() {
 fn claim_11_large_turn_slows() {
     let mut w = game();
     let slow = |w: &mut World, rho: i32| -> F64 {
-        let u = put(w, "JJ", Kind::Infantry, 0, -4, 0);
+        let u = put(w, "ROCKETEER", Kind::Infantry, 0, -4, 0);
         let c = at(2, 0);
         go(w, u, c);
         jump::start_in_flight(w, u, Phase::Cruising, 500);
@@ -403,7 +403,7 @@ fn claim_11_one_sided_turn_slowdown() {
     for (on, want) in [(true, 1), (false, 3)] {
         let mut w = game();
         quirk(&mut w, |q| q.jumpjet_turn_slowdown_one_sided = on);
-        let u = put(&mut w, "JJ", Kind::Infantry, 0, -4, 0);
+        let u = put(&mut w, "ROCKETEER", Kind::Infantry, 0, -4, 0);
         let c = at(2, 0);
         go(&mut w, u, c);
         jump::start_in_flight(&mut w, u, Phase::Cruising, 500);
@@ -421,7 +421,7 @@ fn claim_11_one_sided_turn_slowdown() {
 #[test]
 fn claim_11_full_height_kept() {
     let mut w = game();
-    for (name, kind) in [("BALLOON", Kind::Vehicle), ("DEPL", Kind::Vehicle)] {
+    for (name, kind) in [("BALLOON", Kind::Vehicle), ("DEPLOYLOADER", Kind::Vehicle)] {
         let (_, h) = band(&mut w, name, kind, 25, false);
         assert_eq!(h, 500, "{name}");
     }
@@ -429,7 +429,7 @@ fn claim_11_full_height_kept() {
     // A destination on beach.
     let c = at(2, 0);
     w.cells.grid.get_mut(c).unwrap().land = glasnost_map::terrain::land::BEACH;
-    let (_, h) = band(&mut w, "JJ", Kind::Infantry, 25, false);
+    let (_, h) = band(&mut w, "ROCKETEER", Kind::Infantry, 25, false);
     assert_eq!(h, 500, "beach");
 }
 
@@ -437,11 +437,11 @@ fn claim_11_full_height_kept() {
 #[test]
 fn claim_12_arrival() {
     for (name, kind, target, want) in [
-        ("JJ", Kind::Infantry, false, Phase::Descending),
-        ("JJ", Kind::Infantry, true, Phase::Hovering),
+        ("ROCKETEER", Kind::Infantry, false, Phase::Descending),
+        ("ROCKETEER", Kind::Infantry, true, Phase::Hovering),
         ("BALLOON", Kind::Vehicle, false, Phase::Hovering),
-        ("DEPL", Kind::Vehicle, false, Phase::Hovering),
-        ("DEPN", Kind::Vehicle, false, Phase::Descending),
+        ("DEPLOYLOADER", Kind::Vehicle, false, Phase::Hovering),
+        ("DEPLOYNORMAL", Kind::Vehicle, false, Phase::Descending),
     ] {
         let mut w = game();
         let u = put(&mut w, name, kind, 0, -4, 0);

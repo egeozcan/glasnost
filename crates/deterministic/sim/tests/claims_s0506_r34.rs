@@ -29,8 +29,8 @@ fn dec(s: &str) -> Option<Decimal> {
     Some(Decimal(s.into()))
 }
 
-/// Rocket types RKA (set A) and RKB (set B), launchers LNA (one RKA slot)
-/// and LNB (two RKB slots) with the spawner weapon Launch, the target
+/// Rocket types ROCKETA (set A) and ROCKETB (set B), launchers LAUNCHERA (one ROCKETA slot)
+/// and LAUNCHERB (two ROCKETB slots) with the spawner weapon Launch, the target
 /// vehicle VICTIM; invented set parameters (set A: pause 4, tilt 10; set
 /// B: pause 3, tilt 8).
 fn rules() -> Ruleset {
@@ -38,10 +38,10 @@ fn rules() -> Ruleset {
     let push = |r: &mut Ruleset, reg: &str, n: &str| {
         r.registries.entry(reg.into()).or_default().push(n.into());
     };
-    for n in ["RKA", "RKB"] {
+    for n in ["ROCKETA", "ROCKETB"] {
         push(&mut r, "aircraft", n);
     }
-    for n in ["LNA", "LNB", "VICTIM"] {
+    for n in ["LAUNCHERA", "LAUNCHERB", "VICTIM"] {
         push(&mut r, "vehicles", n);
     }
     let rocket = |speed| UnitType {
@@ -72,10 +72,12 @@ fn rules() -> Ruleset {
         t
     };
     let s = &mut r.sim;
-    s.aircraft.insert("RKA".into(), rocket(50));
-    s.aircraft.insert("RKB".into(), rocket(40));
-    s.vehicles.insert("LNA".into(), launcher("RKA", 1));
-    s.vehicles.insert("LNB".into(), launcher("RKB", 2));
+    s.aircraft.insert("ROCKETA".into(), rocket(50));
+    s.aircraft.insert("ROCKETB".into(), rocket(40));
+    s.vehicles
+        .insert("LAUNCHERA".into(), launcher("ROCKETA", 1));
+    s.vehicles
+        .insert("LAUNCHERB".into(), launcher("ROCKETB", 2));
     s.vehicles.insert(
         "VICTIM".into(),
         UnitType {
@@ -100,8 +102,8 @@ fn rules() -> Ruleset {
         },
     );
     let g = &mut s.general;
-    g.v3_rocket_type = Some("RKA".into());
-    g.d_misl_type = Some("RKB".into());
+    g.v3_rocket_type = Some("ROCKETA".into());
+    g.d_misl_type = Some("ROCKETB".into());
     g.v3_rocket_pause_frames = Some(4);
     g.v3_rocket_tilt_frames = Some(10);
     g.v3_rocket_altitude = Some(600);
@@ -176,7 +178,7 @@ fn near(a: Pos, b: Pos) -> bool {
 fn the_aim_and_the_flight_are_fixed_at_the_launch() {
     let r = rules();
     let mut w = testkit::game_with(&r, SIZE, 7);
-    let lna = put(&mut w, Kind::Vehicle, "LNA", 0, 0, 0);
+    let lna = put(&mut w, Kind::Vehicle, "LAUNCHERA", 0, 0, 0);
     let victim = put(&mut w, Kind::Vehicle, "VICTIM", 1, 8, 0);
     let aim = w.obj(victim).unwrap().pos;
     let (x, t0) = launch(&mut w, lna, victim);
@@ -193,7 +195,7 @@ fn the_aim_and_the_flight_are_fixed_at_the_launch() {
 fn a_destination_removed_in_the_launch_tick_does_not_stop_the_flight() {
     let r = rules();
     let mut w = testkit::game_with(&r, SIZE, 7);
-    let lna = put(&mut w, Kind::Vehicle, "LNA", 0, 0, 0);
+    let lna = put(&mut w, Kind::Vehicle, "LAUNCHERA", 0, 0, 0);
     let victim = put(&mut w, Kind::Vehicle, "VICTIM", 1, 8, 0);
     let aim = w.obj(victim).unwrap().pos;
     // The world at the start of the launch tick: the launch pass alone is
@@ -239,7 +241,7 @@ fn a_destination_removed_in_the_launch_tick_does_not_stop_the_flight() {
 fn a_destination_that_goes_inside_resets_the_controller_and_the_missile_flies_on() {
     let r = rules();
     let mut w = testkit::game_with(&r, SIZE, 7);
-    let lnb = put(&mut w, Kind::Vehicle, "LNB", 0, 0, 0);
+    let lnb = put(&mut w, Kind::Vehicle, "LAUNCHERB", 0, 0, 0);
     let walker = put(&mut w, Kind::Infantry, "WALKER", 1, 8, 0);
     let (x, _) = launch(&mut w, lnb, walker);
     let aim = state(&w, x).aim.expect("fixed at the launch");
@@ -263,7 +265,7 @@ fn a_destination_that_goes_inside_resets_the_controller_and_the_missile_flies_on
 fn no_reset_when_a_pending_target_waits() {
     let r = rules();
     let mut w = testkit::game_with(&r, SIZE, 7);
-    let lnb = put(&mut w, Kind::Vehicle, "LNB", 0, 0, 0);
+    let lnb = put(&mut w, Kind::Vehicle, "LAUNCHERB", 0, 0, 0);
     let walker = put(&mut w, Kind::Infantry, "WALKER", 1, 8, 0);
     let other = put(&mut w, Kind::Vehicle, "VICTIM", 1, 8, 4);
     let (_, _) = launch(&mut w, lnb, walker);
@@ -287,7 +289,7 @@ fn a_pending_target_that_goes_inside_is_cleared_with_no_reset() {
     for inside in [true, false] {
         let r = rules();
         let mut w = testkit::game_with(&r, SIZE, 7);
-        let lnb = put(&mut w, Kind::Vehicle, "LNB", 0, 0, 0);
+        let lnb = put(&mut w, Kind::Vehicle, "LAUNCHERB", 0, 0, 0);
         let victim = put(&mut w, Kind::Vehicle, "VICTIM", 1, 8, 0);
         let walker = put(&mut w, Kind::Infantry, "WALKER", 1, 8, 4);
         let (_, _) = launch(&mut w, lnb, victim);
@@ -322,7 +324,7 @@ fn a_pending_target_that_goes_inside_is_cleared_with_no_reset() {
 fn the_flight_timer_runs_on_the_tick_number() {
     let r = rules();
     let mut w = testkit::game_with(&r, SIZE, 7);
-    let lna = put(&mut w, Kind::Vehicle, "LNA", 0, 0, 0);
+    let lna = put(&mut w, Kind::Vehicle, "LAUNCHERA", 0, 0, 0);
     let victim = put(&mut w, Kind::Vehicle, "VICTIM", 1, 8, 0);
     let (x, t0) = launch(&mut w, lna, victim);
     // As if the missile made no update for 6 ticks: the pause of 4 has run out.
@@ -342,7 +344,7 @@ fn the_flight_timer_runs_on_the_tick_number() {
 fn uninterrupted_boundaries_from_the_launch_tick() {
     let r = rules();
     let mut w = testkit::game_with(&r, SIZE, 7);
-    let lna = put(&mut w, Kind::Vehicle, "LNA", 0, 0, 0);
+    let lna = put(&mut w, Kind::Vehicle, "LAUNCHERA", 0, 0, 0);
     let victim = put(&mut w, Kind::Vehicle, "VICTIM", 1, 8, 0);
     let (x, t0) = launch(&mut w, lna, victim);
     let mut tilt = None;
@@ -407,13 +409,13 @@ struct Flight {
     seen: Vec<Seen>,
 }
 
-/// LNA's missile shot at VICTIM, through the tick pipeline alone. With
+/// LAUNCHERA's missile shot at VICTIM, through the tick pipeline alone. With
 /// `anim`, that animation is made between ticks three ticks before the
 /// launch tick, so it enters play before the missile and stands directly
 /// before it once the launch appends the missile (S-0203 claim 3).
 fn flight_with(r: &Ruleset, anim: Option<&str>) -> Flight {
     let mut w = testkit::game_with(r, SIZE, 7);
-    let lna = put(&mut w, Kind::Vehicle, "LNA", 0, 0, 0);
+    let lna = put(&mut w, Kind::Vehicle, "LAUNCHERA", 0, 0, 0);
     let victim = put(&mut w, Kind::Vehicle, "VICTIM", 1, 8, 0);
     let x = controller(&w, lna).slots[0].object.unwrap();
     spawn::shot(&mut w, lna, Target::Object(victim));

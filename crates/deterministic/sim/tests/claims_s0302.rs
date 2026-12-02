@@ -971,23 +971,23 @@ fn warhead_kind_immunities_stop_every_hit() {
         t.combat.immune_to_psionic_weapons = Some(true)
     });
     vehicle(&mut r, "CLEAN", |t| t.combat.immune_to_poison = Some(true));
-    warhead(&mut r, "RAD", |h| {
+    warhead(&mut r, "RADIANCE", |h| {
         h.verses = every("1");
         h.radiation = Some(true);
     });
-    warhead(&mut r, "PSI", |h| {
+    warhead(&mut r, "PSYCHIC", |h| {
         h.verses = every("1");
         h.psychic_damage = Some(true);
     });
-    warhead(&mut r, "TOX", |h| {
+    warhead(&mut r, "TOXIN", |h| {
         h.verses = every("1");
         h.poison = Some(true);
     });
     let mut w = testkit::game_with(&r, SIZE, 1);
     for (ty, warhead_name, other) in [
-        ("LEAD", "RAD", "PSI"),
-        ("CALM", "PSI", "TOX"),
-        ("CLEAN", "TOX", "RAD"),
+        ("LEAD", "RADIANCE", "PSYCHIC"),
+        ("CALM", "PSYCHIC", "TOXIN"),
+        ("CLEAN", "TOXIN", "RADIANCE"),
     ] {
         let t = put(&mut w, Kind::Vehicle, ty, BETA, 0);
         let h = wh(&w, warhead_name);
@@ -1011,12 +1011,12 @@ fn s0610_claim_1_psychic_immunity_defaults_by_kind() {
     vehicle(&mut r, "CALM", |t| {
         t.combat.immune_to_psionic_weapons = Some(true)
     });
-    warhead(&mut r, "PSI", |h| {
+    warhead(&mut r, "PSYCHIC", |h| {
         h.verses = every("1");
         h.psychic_damage = Some(true);
     });
     let mut w = testkit::game_with(&r, SIZE, 1);
-    let h = wh(&w, "PSI");
+    let h = wh(&w, "PSYCHIC");
     for (kind, ty, x, lost) in [
         (Kind::Building, "SHED", -6, 0),
         (Kind::Building, "OPEN", -3, 100),
@@ -1153,7 +1153,7 @@ fn readiness_world(f: impl FnOnce(&mut Ruleset)) -> (World, ObjectId) {
         t.combat.type_immune = Some(true);
     });
     warhead(&mut r, "LOW", |h| h.verses = every("0.1"));
-    warhead(&mut r, "RAD", |h| {
+    warhead(&mut r, "RADIANCE", |h| {
         h.verses = every("1");
         h.radiation = Some(true);
     });
@@ -1194,7 +1194,7 @@ fn readiness_loss_uses_the_defended_amount() {
 fn readiness_loss_follows_the_stages() {
     let (mut w, t) = readiness_world(|_| {});
     // Stage 2: the radiation immunity stops the hit, the ammunition is lost.
-    apply!(w, t, hit(300, wh(&w, "RAD")));
+    apply!(w, t, hit(300, wh(&w, "RADIANCE")));
     assert_eq!(health(&w, t), 1000);
     assert_eq!(ammo(&w, t), 8);
     // Stage 4: a zero amount (1 at 10 %) still costs ammunition.
@@ -1219,7 +1219,7 @@ fn readiness_from_defended_damage_off() {
     apply!(w, t, hit(300, wh(&w, "LOW")));
     assert_eq!(ammo(&w, t), f6(10, 10, "0.5", 30, 1000));
     w.obj_mut(t).unwrap().combat.ammo = 10;
-    apply!(w, t, hit(300, wh(&w, "RAD")));
+    apply!(w, t, hit(300, wh(&w, "RADIANCE")));
     assert_eq!(ammo(&w, t), 10);
 }
 
@@ -1280,13 +1280,13 @@ fn berserk_world() -> (World, WarheadId, WarheadId) {
         h.verses = every("0.5");
         h.psychedelic = Some(true);
     });
-    warhead(&mut r, "MADRAD", |h| {
+    warhead(&mut r, "MADRADIANT", |h| {
         h.verses = every("0.5");
         h.psychedelic = Some(true);
         h.radiation = Some(true);
     });
     let w = testkit::game_with(&r, SIZE, 1);
-    let (a, b) = (wh(&w, "MAD"), wh(&w, "MADRAD"));
+    let (a, b) = (wh(&w, "MAD"), wh(&w, "MADRADIANT"));
     (w, a, b)
 }
 
@@ -1808,11 +1808,11 @@ fn delay_kill_whole_cell_spread_off() {
 fn airborne_world(quirk: bool) -> (World, ObjectId, WarheadId, WarheadId) {
     let mut r = testkit::combat_ruleset();
     infantry(&mut r, "FLYER", |_| {});
-    warhead(&mut r, "MUTA", |h| {
+    warhead(&mut r, "MUTAGEN", |h| {
         h.verses = every("1");
         h.inf_death = Some(9);
     });
-    warhead(&mut r, "MUTAHALF", |h| {
+    warhead(&mut r, "MUTAGENHALF", |h| {
         h.verses = every("0.5");
         h.inf_death = Some(9);
     });
@@ -1820,7 +1820,7 @@ fn airborne_world(quirk: bool) -> (World, ObjectId, WarheadId, WarheadId) {
     let mut w = testkit::game_with(&r, SIZE, 1);
     let t = put(&mut w, Kind::Infantry, "FLYER", BETA, 0);
     w.obj_mut(t).unwrap().pos.z += 100;
-    let (a, b) = (wh(&w, "MUTA"), wh(&w, "MUTAHALF"));
+    let (a, b) = (wh(&w, "MUTAGEN"), wh(&w, "MUTAGENHALF"));
     (w, t, a, b)
 }
 
@@ -2054,13 +2054,13 @@ fn radiation_immune_building() {
     for (immune, want) in [(Some(true), 0), (None, 100)] {
         let mut r = testkit::combat_ruleset();
         building(&mut r, "BUNK", |b| b.immune_to_radiation = immune);
-        warhead(&mut r, "RAD", |h| {
+        warhead(&mut r, "RADIANCE", |h| {
             h.verses = every("1");
             h.radiation = Some(true);
         });
         let mut w = testkit::game_with(&r, SIZE, 1);
         let t = put(&mut w, Kind::Building, "BUNK", BETA, 0);
-        let h = wh(&w, "RAD");
+        let h = wh(&w, "RADIANCE");
         assert_eq!(loss!(w, t, hit(100, h)).0, want, "{immune:?}");
     }
 }

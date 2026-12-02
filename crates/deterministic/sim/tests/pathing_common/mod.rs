@@ -108,8 +108,8 @@ fn wheel(speed: i32) -> UnitType {
 
 /// The scenario ruleset: the testkit's (WALKER, an infantry type), plus
 /// TANK (a plain unarmed vehicle) and SLOW (a slower one); BLOCK, a plain
-/// 1 × 1 building; VF, a 3 × 2 vehicle factory; REFN, a 3 × 3 dock-unload
-/// refinery; HARV, a harvester of capacity 5 docking at REFN; the overlay
+/// 1 × 1 building; VEHICLEWORKS, a 3 × 2 vehicle factory; REFINERY, a 3 × 3 dock-unload
+/// refinery; HARVESTER, a harvester of capacity 5 docking at REFINERY; the overlay
 /// run and tiberium ORE; land types clear (buildable), road and tiberium.
 /// Rock and water have no land row, so nothing can enter them (S-0211
 /// claim 2).
@@ -150,12 +150,17 @@ pub fn ruleset(rules: Rules) -> Ruleset {
     };
     refn.econ.refinery = Some(true);
     refn.econ.dock_unload = Some(true);
-    // REFQ: REFN with a queueing shift, so its queueing cell lies off the
+    // REFINERYQUEUE: REFINERY with a queueing shift, so its queueing cell lies off the
     // docking cell (C7 part 6). The shift is invented: one cell east of the
     // docking cell's column and two rows below it.
     let mut refq = refn.clone();
     refq.econ.queueing_cell = Some([4, 3]);
-    for (n, b) in [("BLOCK", block), ("VF", vf), ("REFN", refn), ("REFQ", refq)] {
+    for (n, b) in [
+        ("BLOCK", block),
+        ("VEHICLEWORKS", vf),
+        ("REFINERY", refn),
+        ("REFINERYQUEUE", refq),
+    ] {
         push(&mut r, "buildings", n);
         r.sim.buildings.insert(n.into(), b);
     }
@@ -186,9 +191,9 @@ pub fn ruleset(rules: Rules) -> Ruleset {
     let mut harv = wheel(6);
     harv.harvester = Some(true);
     harv.storage = Some(5);
-    harv.econ.dock = Some(vec!["REFN".into(), "REFQ".into()]);
-    push(&mut r, "vehicles", "HARV");
-    r.sim.vehicles.insert("HARV".into(), harv);
+    harv.econ.dock = Some(vec!["REFINERY".into(), "REFINERYQUEUE".into()]);
+    push(&mut r, "vehicles", "HARVESTER");
+    r.sim.vehicles.insert("HARVESTER".into(), harv);
     match rules {
         Rules::Reference => {}
         Rules::Layer => {
@@ -634,13 +639,13 @@ pub fn by_buildings(rules: Rules, n: usize, seed: u32) -> Scene {
 /// `n` harvesters sharing one refinery and a 6 × 6 field 10 cells east of
 /// it, for `bound` ticks.
 pub fn harvesters(rules: Rules, n: usize, seed: u32) -> Scene {
-    harvesters_at(rules, "REFN", n, seed)
+    harvesters_at(rules, "REFINERY", n, seed)
 }
 
-/// [`harvesters`] with REFQ, whose queueing cell lies off the docking cell
+/// [`harvesters`] with REFINERYQUEUE, whose queueing cell lies off the docking cell
 /// (C7 part 6).
 pub fn harvesters_queue(rules: Rules, n: usize, seed: u32) -> Scene {
-    let mut s = harvesters_at(rules, "REFQ", n, seed);
+    let mut s = harvesters_at(rules, "REFINERYQUEUE", n, seed);
     s.name = "harvesters, queueing cell off the dock";
     s
 }
@@ -657,7 +662,7 @@ fn harvesters_at(rules: Rules, refinery: &str, n: usize, seed: u32) -> Scene {
     ready(&mut w);
     testkit::spawn(&mut w, Kind::Building, refinery, 0, at(-3, -1), 0);
     let ids: Vec<ObjectId> = (0..n as i32)
-        .map(|i| testkit::spawn(&mut w, Kind::Vehicle, "HARV", 0, at(3, i * 2 - 4), 0))
+        .map(|i| testkit::spawn(&mut w, Kind::Vehicle, "HARVESTER", 0, at(3, i * 2 - 4), 0))
         .collect();
     testkit::run(&mut w, 1);
     for &h in &ids {
@@ -682,7 +687,7 @@ pub fn factory(rules: Rules, n: usize, parked: usize, seed: u32) -> Scene {
     let r = ruleset(rules);
     let mut w = world(&r, seed, |_, _| Ground::Clear);
     ready(&mut w);
-    let k = testkit::spawn(&mut w, Kind::Building, "VF", 0, at(0, 0), 0);
+    let k = testkit::spawn(&mut w, Kind::Building, "VEHICLEWORKS", 0, at(0, 0), 0);
     let rally = at(10, 12);
     w.obj_mut(k).unwrap().guard_spot = Some(Target::Cell(rally));
     for i in 0..parked as i32 {

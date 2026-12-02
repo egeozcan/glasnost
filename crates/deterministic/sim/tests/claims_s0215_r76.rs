@@ -8,7 +8,7 @@
 //! (`pending_shot_keeps_a_target_driven_out_of_range`).
 //!
 //! Synthetic data: the testkit's combat ruleset with an invented turret-less
-//! building `GRD` (an invisible instant shot, a long rate of fire) and the
+//! building `GUARDPOST` (an invisible instant shot, a long rate of fire) and the
 //! cart made unarmed and durable. The target is moved out of range by hand
 //! on the tick of a shot (B16 e drives it with an order; our test moves it,
 //! so that it leaves range while the countdown runs). Ledger:
@@ -57,11 +57,11 @@ fn ruleset() -> Ruleset {
     grd.combat.armor = Some(ArmourClass::Concrete);
     grd.combat.primary_fire_flh = Some([0, 0, 100]);
     grd.econ.sight = Some(12);
-    s.buildings.insert("GRD".into(), grd);
+    s.buildings.insert("GUARDPOST".into(), grd);
     r.registries
         .get_mut("buildings")
         .expect("buildings registry")
-        .push("GRD".into());
+        .push("GUARDPOST".into());
     let cart = s.vehicles.get_mut("CART").expect("the cart");
     cart.primary = None;
     cart.strength = Some(30000);
@@ -101,13 +101,13 @@ fn state(w: &World, b: ObjectId) -> State {
     }
 }
 
-/// A world with `GRD` of house 0 at the centre attacking the cart of house
+/// A world with `GUARDPOST` of house 0 at the centre attacking the cart of house
 /// 1 three cells east; runs to the tick of its first shot and returns the
 /// world, the building, the cart and the countdown's end.
 fn shot_fired() -> (World, ObjectId, ObjectId, i32) {
     let r = ruleset();
     let mut w = testkit::game_with(&r, SIZE, 7);
-    let b = testkit::spawn(&mut w, Kind::Building, "GRD", 0, at(0, 0), 0);
+    let b = testkit::spawn(&mut w, Kind::Building, "GUARDPOST", 0, at(0, 0), 0);
     let x = testkit::spawn(&mut w, Kind::Vehicle, "CART", 1, at(3, 0), 0);
     testkit::run(&mut w, 6);
     let order = Order::Behaviour {

@@ -28,7 +28,7 @@ fn register(r: &mut Ruleset, reg: &str, name: &str) {
 /// - SOOT, a smoke particle (speed 4.0, slowing 0.5, radius 40, next ASH),
 ///   and ASH, a smoke particle with no next type;
 /// - EMBER, a fire particle (speed 6.0, slowing 1.0, damage 30 every tick,
-///   warhead PSY, a berserk warhead);
+///   warhead PSYCHO, a berserk warhead);
 /// - FLICK, a spark particle (X 5, Y 5, Zm 3, Zr 4);
 /// - BOLT, a railgun particle;
 /// - PLUME (smoke, SOOT, interval 2, slow-down 1.0, cut-off 5.0, radius 10,
@@ -43,7 +43,7 @@ fn register(r: &mut Ruleset, reg: &str, name: &str) {
 ///   VAPOR and VAPORX), MIST (gas, VAPOR; VAPOR's speed field 2.0);
 /// - for the railgun line without a held type or particles (claims 17, 20
 ///   and 31): RAILN (railgun, no held type, 0.015625 per lepton), RAILZ
-///   (railgun, BOLT, 0 per lepton) and RAILNZ (railgun, no held type, 0).
+///   (railgun, BOLT, 0 per lepton) and RAILNOZ (railgun, no held type, 0).
 fn rules() -> Ruleset {
     let mut r = testkit::combat_ruleset();
     let p = |kind: &str| ParticleType {
@@ -72,7 +72,7 @@ fn rules() -> Ruleset {
                 deacc: dec("1.0"),
                 damage: Some(30),
                 max_dc: Some(1),
-                warhead: Some("PSY".into()),
+                warhead: Some("PSYCHO".into()),
                 final_damage_state: Some(50),
                 ..p("fire")
             },
@@ -183,7 +183,7 @@ fn rules() -> Ruleset {
             },
         ),
         (
-            "RAILNZ",
+            "RAILNOZ",
             ParticleSystemType {
                 particles_per_coord: dec("0"),
                 ..s("railgun", None)
@@ -193,9 +193,9 @@ fn rules() -> Ruleset {
         register(&mut r, "particle_systems", n);
         r.sim.particle_systems.insert(n.into(), t);
     }
-    register(&mut r, "warheads", "PSY");
+    register(&mut r, "warheads", "PSYCHO");
     r.sim.warheads.insert(
-        "PSY".into(),
+        "PSYCHO".into(),
         WarheadType {
             verses: Some((0..11).map(|_| Decimal("1".into())).collect()),
             psychedelic: Some(true),
@@ -550,9 +550,9 @@ fn claim_31_railgun_beam_in_every_line_turn() {
     assert_eq!((left, taken), (None, 0));
     assert_eq!(lines, [(system_index("RAILZ"), p, to)]);
     // No held type, n = 0: the same.
-    let (left, taken, lines) = rail_turn("RAILNZ");
+    let (left, taken, lines) = rail_turn("RAILNOZ");
     assert_eq!((left, taken), (None, 0));
-    assert_eq!(lines, [(system_index("RAILNZ"), p, to)]);
+    assert_eq!(lines, [(system_index("RAILNOZ"), p, to)]);
 }
 
 /// spec: S-0616 claim 20 (a railgun system with no held type whose line has n ≥ 1: no particle and no ranged draw at all, none of claim 17's per-particle draws; still marked; our engine makes claim 31's beam, a departure: the original stops) and claim 17 (the held type plays no part in n)

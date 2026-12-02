@@ -106,7 +106,7 @@ fn claim_18_expected_damage_leaves_out_the_bunker_multiplier() {
 fn garrisoned(r: &Ruleset) -> (World, ObjectId, ObjectId) {
     let mut w = game_on(r, Triggers::default());
     let b = put(&mut w, Kind::Building, "HUT3", 0, 0, 0);
-    let u = put(&mut w, Kind::Infantry, "GARRI", 0, -8, -8);
+    let u = put(&mut w, Kind::Infantry, "GARRISONER", 0, -8, -8);
     assert!(garrison::attempt(&mut w, u, b));
     let cart = put(&mut w, Kind::Vehicle, "CART", 1, 3, 0);
     (w, b, cart)

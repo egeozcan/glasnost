@@ -47,14 +47,14 @@ fn building(w: i32, h: i32, into: Option<&str>) -> BuildingType {
     b
 }
 
-/// The combat ruleset with a takeover controller CTRL (Ray3, capacity 3),
-/// KIT deploying into SHOP (2 × 2, not a yard) and MCV deploying into YARD
+/// The combat ruleset with a takeover controller CONTROLLER (Ray3, capacity 3),
+/// KIT deploying into SHOP (2 × 2, not a yard) and MASON deploying into YARD
 /// (a 3 × 3 construction yard).
 fn rules() -> Ruleset {
     let mut r = testkit::combat_ruleset();
     for (reg, names) in [
         ("buildings", vec!["YARD", "SHOP"]),
-        ("vehicles", vec!["MCV", "KIT", "CTRL"]),
+        ("vehicles", vec!["MASON", "KIT", "CONTROLLER"]),
     ] {
         let l = r.registries.entry(reg.into()).or_default();
         l.extend(names.into_iter().map(String::from));
@@ -89,14 +89,14 @@ fn rules() -> Ruleset {
     );
     let mut ctrl = s.vehicles["BUGGY"].clone();
     ctrl.primary = Some("Ray3".into());
-    s.vehicles.insert("CTRL".into(), ctrl);
-    let mut yard = building(3, 3, Some("MCV"));
+    s.vehicles.insert("CONTROLLER".into(), ctrl);
+    let mut yard = building(3, 3, Some("MASON"));
     yard.construction_yard = Some(true);
     yard.factory = Some("building".into());
     s.buildings.insert("YARD".into(), yard);
     s.buildings
         .insert("SHOP".into(), building(2, 2, Some("KIT")));
-    s.vehicles.insert("MCV".into(), deployer("YARD"));
+    s.vehicles.insert("MASON".into(), deployer("YARD"));
     s.vehicles.insert("KIT".into(), deployer("SHOP"));
     r
 }
@@ -109,7 +109,7 @@ fn c(dx: i32, dy: i32) -> CellXY {
 fn setup(r: &Ruleset, name: &str) -> (World, ObjectId, ObjectId) {
     let mut w = testkit::game_with(r, SIZE, 17);
     testkit::run(&mut w, 4);
-    let ctrl = testkit::spawn(&mut w, Kind::Vehicle, "CTRL", BETA, c(-6, -6), 0);
+    let ctrl = testkit::spawn(&mut w, Kind::Vehicle, "CONTROLLER", BETA, c(-6, -6), 0);
     let v = testkit::spawn(
         &mut w,
         Kind::Vehicle,
@@ -187,7 +187,7 @@ fn claim_15_quirk_off_inherits_the_link() {
 #[test]
 fn controlled_mcv_does_not_deploy_into_a_yard() {
     let r = rules();
-    let (mut w, _ctrl, v) = setup(&r, "MCV");
+    let (mut w, _ctrl, v) = setup(&r, "MASON");
     let _ = glasnost_sim::orders::issue(&mut w, HouseId(BETA), Order::Deploy { actor: v });
     testkit::run(&mut w, 60);
     assert!(w.obj(v).is_some());
@@ -199,7 +199,7 @@ fn controlled_mcv_does_not_deploy_into_a_yard() {
 fn deploy_command_skips_a_controlled_mcv() {
     use glasnost_sim::targeting::{KeyCommand, key_command};
     let r = rules();
-    let (w, _ctrl, v) = setup(&r, "MCV");
+    let (w, _ctrl, v) = setup(&r, "MASON");
     assert!(key_command(&w, HouseId(BETA), &[v], KeyCommand::Deploy).is_empty());
     let (w, _ctrl, k) = setup(&r, "KIT");
     assert_eq!(
@@ -212,7 +212,7 @@ fn deploy_command_skips_a_controlled_mcv() {
 #[test]
 fn released_mcv_deploys() {
     let r = rules();
-    let (mut w, ctrl, v) = setup(&r, "MCV");
+    let (mut w, ctrl, v) = setup(&r, "MASON");
     glasnost_sim::objects::remove(&mut w, ctrl);
     assert_eq!(w.obj(v).unwrap().owner, Some(HouseId(ALPHA)));
     assert!(glasnost_sim::orders::issue(
@@ -234,7 +234,7 @@ fn dominated_mcv_deploys_for_the_dominating_house() {
     let v = testkit::spawn(
         &mut w,
         Kind::Vehicle,
-        "MCV",
+        "MASON",
         ALPHA,
         c(0, 0),
         (D * 256) as u16,
@@ -254,7 +254,7 @@ fn queued_deploy_does_not_survive_the_takeover() {
     let r = rules();
     let mut w = testkit::game_with(&r, SIZE, 17);
     testkit::run(&mut w, 4);
-    let ctrl = testkit::spawn(&mut w, Kind::Vehicle, "CTRL", BETA, c(-6, -6), 0);
+    let ctrl = testkit::spawn(&mut w, Kind::Vehicle, "CONTROLLER", BETA, c(-6, -6), 0);
     let k = testkit::spawn(
         &mut w,
         Kind::Vehicle,
@@ -306,7 +306,7 @@ mod vd_click {
     #[test]
     fn a_construction_vehicle_clicked_on_itself_deploys_where_it_fits() {
         let r = rules();
-        for name in ["MCV", "KIT"] {
+        for name in ["MASON", "KIT"] {
             let (mut w, v) = plain(&r, name);
             assert_eq!(shown(&w, ALPHA, v), Action::Deploy, "{name}");
             let res = targeting::click(
@@ -341,7 +341,7 @@ mod vd_click {
     #[test]
     fn no_deploy_where_the_building_does_not_fit() {
         let r = rules();
-        let (mut w, v) = plain(&r, "MCV");
+        let (mut w, v) = plain(&r, "MASON");
         testkit::spawn(&mut w, Kind::Vehicle, "KIT", BETA, c(-1, -1), 0);
         assert_eq!(shown(&w, ALPHA, v), Action::NoDeploy);
         let res = targeting::click(
@@ -361,7 +361,7 @@ mod vd_click {
     #[test]
     fn no_deploy_when_not_deploy_ready() {
         let r = rules();
-        let (w, _ctrl, v) = setup(&r, "MCV");
+        let (w, _ctrl, v) = setup(&r, "MASON");
         assert_eq!(shown(&w, BETA, v), Action::NoDeploy);
         let (w, _ctrl, k) = setup(&r, "KIT");
         assert_eq!(shown(&w, BETA, k), Action::Deploy);

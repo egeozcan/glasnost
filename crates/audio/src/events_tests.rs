@@ -27,7 +27,7 @@ fn view() -> View {
     }
 }
 
-/// The synthetic combat rules with an infantry factory `BARR` and a
+/// The synthetic combat rules with an infantry factory `DRILLHALL` and a
 /// negative-damage weapon on `BUGGY`; `CART` is an unarmed harvester.
 fn ruleset() -> Ruleset {
     use glasnost_rules::sim::{BuildingType, Decimal, WeaponType};
@@ -35,9 +35,9 @@ fn ruleset() -> Ruleset {
     r.registries
         .get_mut("buildings")
         .expect("buildings")
-        .push("BARR".into());
+        .push("DRILLHALL".into());
     r.sim.buildings.insert(
-        "BARR".into(),
+        "DRILLHALL".into(),
         BuildingType {
             strength: Some(500),
             foundation: Some([1, 1]),
@@ -1573,7 +1573,7 @@ fn low_funds() {
     // No factory: nothing.
     a.tick(&w, &[], &mut u);
     assert!(!announced(&mut a, 1000));
-    spawn(&mut w, Kind::Building, "BARR", 0, 0, 0);
+    spawn(&mut w, Kind::Building, "DRILLHALL", 0, 0, 0);
     a.tick(&w, &[], &mut u);
     assert!(announced(&mut a, 2000));
     // spec: S-0701 claim 38 and scenario A5 (no speak delay: initially 2 game minutes, a countdown of N(1800) ticks)
@@ -1620,7 +1620,7 @@ fn low_power_once_per_episode() {
     let mut a = base_audio(&w);
     let mut n = SoundNames::default();
     n.set_announcement(Announcement::LowPower, "Power");
-    n.build_const = vec![index(&w, Kind::Building, "BARR")];
+    n.build_const = vec![index(&w, Kind::Building, "DRILLHALL")];
     a.set_names(n);
     let mut u = Rng::new(1);
     w.houses[0].credits = 10_000;
@@ -1628,7 +1628,7 @@ fn low_power_once_per_episode() {
     w.houses[0].econ.power.output = 10;
     a.tick(&w, &[], &mut u);
     assert!(!announced(&mut a, 1000));
-    spawn(&mut w, Kind::Building, "BARR", 0, 0, 0);
+    spawn(&mut w, Kind::Building, "DRILLHALL", 0, 0, 0);
     w.houses[0].econ.power.drain = 50;
     w.houses[0].econ.power.output = 10;
     a.tick(&w, &[], &mut u);

@@ -13,7 +13,7 @@ use glasnost_sim::testkit;
 use glasnost_sim::world::{HouseId, ObjectId, Target, World};
 use harvest_common::*;
 
-/// REFN covers (−6 … −4, −1 … 1) from the middle; its docking cell, (3, 1)
+/// REFINERY covers (−6 … −4, −1 … 1) from the middle; its docking cell, (3, 1)
 /// from the top-left cell (S-0402 claim 10), is (−3, 0), outside the
 /// foundation.
 fn refinery_cell() -> CellXY {
@@ -30,15 +30,15 @@ fn unblock(w: &mut World) {
     }
 }
 
-/// REFN with harvester B holding its only dock (contact and slot) while
+/// REFINERY with harvester B holding its only dock (contact and slot) while
 /// standing away from the docking cell, and harvester A without contact
 /// at `a`.
 fn scene(w: &mut World, a: CellXY) -> (ObjectId, ObjectId, ObjectId) {
-    let refn = place_building(w, "REFN", 0, refinery_cell());
-    let b = place_vehicle(w, "HARV", 0, at(-5, 4), 0);
+    let refn = place_building(w, "REFINERY", 0, refinery_cell());
+    let b = place_vehicle(w, "HARVESTER", 0, at(-5, 4), 0);
     w.obj_mut(b).unwrap().contact = Some(refn);
     w.obj_mut(refn).unwrap().econ.dock = Some(DockState { holders: vec![b] });
-    let a = place_vehicle(w, "HARV", 0, a, 0);
+    let a = place_vehicle(w, "HARVESTER", 0, a, 0);
     (refn, a, b)
 }
 

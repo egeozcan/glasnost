@@ -4,7 +4,7 @@
 //! the exit track, clears the exit point in the tick the exit track ends,
 //! installs its destination's point at the next update and searches for it
 //! R ticks after the exit ended, then drives on to it. The econ test kit's
-//! WARFACT and TANK; every name and number is made up, no game data.
+//! WARWORKS and TANK; every name and number is made up, no game data.
 
 mod econ_common;
 
@@ -20,7 +20,7 @@ use glasnost_sim::world::{HouseId, Pos, Target};
 fn claim_31_a_vehicle_given_a_destination_before_its_exit_leaves_the_apron() {
     let mut w = game(&ruleset());
     ready(&mut w);
-    let k = building(&mut w, "WARFACT", 0, 0, 0);
+    let k = building(&mut w, "WARWORKS", 0, 0, 0);
     let ti = w.rules().index_of(Kind::Vehicle, "TANK").unwrap();
     let v = objects::create(&mut w, Kind::Vehicle, ti, Some(HouseId(0)));
     assert_eq!(release::release(&mut w, k, v), release::Outcome::Released);

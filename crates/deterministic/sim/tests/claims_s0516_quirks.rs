@@ -176,8 +176,8 @@ fn quirk_cloak_field_overlap_loss() {
         let mut r = ruleset();
         r.globals.quirks.cloak_field_overlap_loss = on;
         let mut w = game(&r);
-        let a = spawn(&mut w, "GENNY", ALPHA, 0, 0);
-        spawn(&mut w, "GENNY", ALPHA, 2, 0);
+        let a = spawn(&mut w, "GENERATRIX", ALPHA, 0, 0);
+        spawn(&mut w, "GENERATRIX", ALPHA, 2, 0);
         run(&mut w, 5);
         switch_off(&mut w, a);
         run(&mut w, 1);
@@ -198,9 +198,9 @@ fn quirk_cloak_field_overlap_loss_collapse() {
         // Every growth update covers its whole circle.
         r.globals.quirks.cloak_field_building_interrupt = false;
         let mut w = game(&r);
-        let a = spawn(&mut w, "GENNY", ALPHA, 0, 0);
-        let b = spawn(&mut w, "GENNY", ALPHA, 3, 0);
-        let c = spawn(&mut w, "GENNY", ALPHA, -2, 3);
+        let a = spawn(&mut w, "GENERATRIX", ALPHA, 0, 0);
+        let b = spawn(&mut w, "GENERATRIX", ALPHA, 3, 0);
+        let c = spawn(&mut w, "GENERATRIX", ALPHA, -2, 3);
         run(&mut w, GEN_RADIUS + 3);
         let circle = |w: &World, id| -> BTreeSet<CellXY> {
             let g = w.obj(id).unwrap().cloak.field.unwrap();
@@ -373,7 +373,7 @@ fn save_round_trip_mid_fade() {
     let s = spawn(&mut w, "SHADE", ALPHA, 0, 0);
     let m = spawn(&mut w, "MIRAGE", ALPHA, -6, 6);
     until(&mut w, 100, |w| w.obj(m).unwrap().cloak.disguise.is_some());
-    let g = spawn(&mut w, "GENNY", ALPHA, 0, 4);
+    let g = spawn(&mut w, "GENERATRIX", ALPHA, 0, 4);
     machine::uncloak(&mut w, s, true);
     run(&mut w, 2);
     assert!(

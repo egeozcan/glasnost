@@ -52,7 +52,7 @@ fn refused(w: &World, id: ObjectId) -> bool {
 /// Launches a warp of the block around (0, 0) to (5, 5) and runs to the update in which the
 /// check of `m`'s landing has passed (stage `Away`); the placement is the next update.
 fn to_away(w: &mut World, m: ObjectId) {
-    spawn(w, "CHRONOB", ALPHA, -9, -9);
+    spawn(w, "CHRONOBEACON", ALPHA, -9, -9);
     ready_tick(w, ALPHA, SOURCE, 300);
     fire_now(w, ALPHA, SOURCE, at(0, 0));
     fire(w, ALPHA, WARP, at(5, 5));
@@ -89,7 +89,7 @@ fn claim50_a_newly_blocking_building_refuses_the_placement_and_the_member_surviv
     let m = spawn(&mut w, "CART", ALPHA, 0, 0);
     to_away(&mut w, m);
     assert_eq!(landing_cell(&w, m), at(5, 5));
-    let b = spawn(&mut w, "AUXB", BETA, 5, 5);
+    let b = spawn(&mut w, "AUXILIARY", BETA, 5, 5);
     step(&mut w);
     assert_eq!(
         stage(&w, m),

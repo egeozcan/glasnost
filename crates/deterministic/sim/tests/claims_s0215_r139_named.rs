@@ -29,7 +29,7 @@ fn rules(area: bool, flag: bool, named: bool, delay: i32) -> Ruleset {
     let mut gun = r.sim.weapons["Rifle"].clone();
     gun.area_fire = Some(area);
     r.sim.weapons.insert("AreaRifle".into(), gun);
-    let mut t = r.sim.infantry["DEPINF"].clone();
+    let mut t = r.sim.infantry["DEPLOYTROOPER"].clone();
     t.deploy_fire = None;
     t.undeploy_delay = Some(delay);
     t.secondary = Some("AreaRifle".into());

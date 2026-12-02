@@ -3,7 +3,7 @@
 //! skirmish with invented types (test data of our own), all built at the
 //! barracks: PLANTER (a bomb-planting warhead, S-0519 claim 2), KAMIKAZE (a
 //! suicide weapon, S-0519 claim 11), CHARGE (explosive charges, S-0519
-//! claim 12), DESIGNATOR (an air-strike designator, S-0519 Terms) and ENGR (an
+//! claim 12), DESIGNATOR (an air-strike designator, S-0519 Terms) and ENGINEER (an
 //! armed engineer, S-0509), beside the fixture's rifleman WALKER.
 
 use std::sync::Arc;
@@ -21,7 +21,7 @@ use glasnost_sim::testkit;
 use glasnost_sim::world::{HouseId, ObjectId, World};
 
 /// The types the house sends alone and loses on use.
-const SPENT: [&str; 5] = ["PLANTER", "KAMIKAZE", "CHARGE", "DESIGNATOR", "ENGR"];
+const SPENT: [&str; 5] = ["PLANTER", "KAMIKAZE", "CHARGE", "DESIGNATOR", "ENGINEER"];
 
 fn d(s: &str) -> Decimal {
     Decimal(s.into())
@@ -44,7 +44,7 @@ fn weapon(warhead: &str, suicide: bool) -> WeaponType {
 /// (buildable at the barracks, cost 200) with its one difference.
 fn rules() -> Arc<SimRules> {
     let mut r = fixture::ruleset();
-    for (n, f) in [("PLANTH", true), ("KAMIH", false)] {
+    for (n, f) in [("PLANTH", true), ("KAMIKAZEHEAD", false)] {
         r.sim.warheads.insert(
             n.into(),
             WarheadType {
@@ -57,7 +57,9 @@ fn rules() -> Arc<SimRules> {
     r.sim
         .weapons
         .insert("PlantW".into(), weapon("PLANTH", false));
-    r.sim.weapons.insert("KamiW".into(), weapon("KAMIH", true));
+    r.sim
+        .weapons
+        .insert("KamiW".into(), weapon("KAMIKAZEHEAD", true));
     for n in SPENT {
         let mut u = r.sim.infantry["WALKER"].clone();
         match n {

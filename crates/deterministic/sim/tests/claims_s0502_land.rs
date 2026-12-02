@@ -82,8 +82,8 @@ fn marked_by(w: &World, c: CellXY, id: ObjectId) -> bool {
 #[test]
 fn claim_4_occupancy_marks() {
     let mut w = game();
-    let u = put(&mut w, "JJ", Kind::Infantry, 0, -4, 0);
-    let v = put(&mut w, "JV", Kind::Vehicle, 0, 4, 0);
+    let u = put(&mut w, "ROCKETEER", Kind::Infantry, 0, -4, 0);
+    let v = put(&mut w, "SKYCAR", Kind::Vehicle, 0, 4, 0);
     let (cu, cv) = (pos(&w, u).cell(), pos(&w, v).cell());
     assert!(marked_by(&w, cu, u), "grounded: its standing position");
     assert_eq!(
@@ -148,7 +148,7 @@ fn claim_4_occupancy_marks() {
         );
     }
     // Descending with a reservation, then touchdown.
-    let d = descender(&mut w, "JJ", Kind::Infantry, 8, 8, 30);
+    let d = descender(&mut w, "ROCKETEER", Kind::Infantry, 8, 8, 30);
     step(&mut w);
     let cd = Pos::centre(at(8, 8), 0).cell();
     assert!(j(&w, d).reservation.is_some());
@@ -169,7 +169,7 @@ fn claim_4_occupancy_marks() {
 }
 
 fn cruiser_over(w: &mut World) -> ObjectId {
-    let c = put(w, "JJ", Kind::Infantry, 0, -2, 6);
+    let c = put(w, "ROCKETEER", Kind::Infantry, 0, -2, 6);
     go(w, c, at(14, 6));
     jump::start_in_flight(w, c, Phase::Cruising, 500);
     c
@@ -180,7 +180,7 @@ fn cruiser_over(w: &mut World) -> ObjectId {
 fn claim_13_hovering_rows() {
     let mut w = game();
     // Row 1: a destination elsewhere.
-    let a = hoverer(&mut w, "JJ", Kind::Infantry, -4, 0);
+    let a = hoverer(&mut w, "ROCKETEER", Kind::Infantry, -4, 0);
     assert!(w.jump_slots.contains_key(&pos(&w, a).cell()));
     go(&mut w, a, at(2, 0));
     step(&mut w);
@@ -190,7 +190,7 @@ fn claim_13_hovering_rows() {
         "the slot is released"
     );
     // Row 2: a target keeps it hovering.
-    let b = hoverer(&mut w, "JJ", Kind::Infantry, -8, 4);
+    let b = hoverer(&mut w, "ROCKETEER", Kind::Infantry, -8, 4);
     for _ in 0..30 {
         step(&mut w);
     }
@@ -209,7 +209,7 @@ fn claim_13_hovering_rows() {
     }
     assert_eq!(phase(&w, c), Phase::Hovering);
     // Precedence: balloon-hover and simple deployer, without the landing flag: the earlier row descends.
-    let d = hoverer(&mut w, "BDEPN", Kind::Vehicle, 8, -4);
+    let d = hoverer(&mut w, "BOATDEPLOYER", Kind::Vehicle, 8, -4);
     w.obj_mut(d).unwrap().target = None;
     step(&mut w);
     assert_eq!(phase(&w, d), Phase::Descending);
@@ -219,7 +219,7 @@ fn claim_13_hovering_rows() {
 #[test]
 fn claim_13_deployer_rows() {
     let mut w = game();
-    let a = hoverer(&mut w, "DEPL", Kind::Vehicle, -4, 0);
+    let a = hoverer(&mut w, "DEPLOYLOADER", Kind::Vehicle, -4, 0);
     w.obj_mut(a).unwrap().target = None;
     js(&mut w, a).ht = 300;
     step(&mut w);
@@ -228,7 +228,7 @@ fn claim_13_deployer_rows() {
     js(&mut w, a).landing_request = true;
     step(&mut w);
     assert_eq!(phase(&w, a), Phase::Descending);
-    let b = hoverer(&mut w, "DEPN", Kind::Vehicle, 4, 0);
+    let b = hoverer(&mut w, "DEPLOYNORMAL", Kind::Vehicle, 4, 0);
     w.obj_mut(b).unwrap().target = None;
     step(&mut w);
     assert_eq!(phase(&w, b), Phase::Descending);
@@ -239,7 +239,7 @@ fn claim_13_deployer_rows() {
 fn claim_14_no_landing_on_water_or_beach() {
     for l in [land::WATER, land::BEACH] {
         let mut w = game();
-        let u = descender(&mut w, "JJ", Kind::Infantry, 4, 0, 300);
+        let u = descender(&mut w, "ROCKETEER", Kind::Infantry, 4, 0, 300);
         w.cells.grid.get_mut(at(4, 0)).unwrap().land = l;
         // The unit is a cell away: a descending jumpjet's physics recomputes the land of the cell under it (claim 26).
         let p = pos(&w, u);
@@ -259,7 +259,7 @@ fn claim_14_no_landing_on_water_or_beach() {
     }
     // Entering: it lands on beach.
     let mut w = game();
-    let u = descender(&mut w, "JJ", Kind::Infantry, 4, 0, 60);
+    let u = descender(&mut w, "ROCKETEER", Kind::Infantry, 4, 0, 60);
     w.cells.grid.get_mut(at(4, 0)).unwrap().land = land::BEACH;
     w.obj_mut(u).unwrap().beh.queue(Some(Behaviour::Enter));
     for _ in 0..30 {
@@ -268,9 +268,9 @@ fn claim_14_no_landing_on_water_or_beach() {
     assert_eq!(phase(&w, u), Phase::Grounded);
     // A held slot: a neighbour step and cruising, one draw.
     let mut w = game();
-    let other = hoverer(&mut w, "JJ", Kind::Infantry, 4, 0);
+    let other = hoverer(&mut w, "ROCKETEER", Kind::Infantry, 4, 0);
     assert!(j(&w, other).slot.is_some());
-    let u = descender(&mut w, "JJ", Kind::Infantry, 4, 0, 60);
+    let u = descender(&mut w, "ROCKETEER", Kind::Infantry, 4, 0, 60);
     w.cells.grid.get_mut(at(4, 0)).unwrap().land = land::WATER;
     // The unit is a cell away: a descending jumpjet's physics recomputes the land of the cell under it (claim 26).
     let p = pos(&w, u);
@@ -300,7 +300,7 @@ fn claim_14_no_landing_on_water_or_beach() {
 #[test]
 fn claim_15_touchdown() {
     let mut w = game();
-    let u = descender(&mut w, "JJ", Kind::Infantry, 4, 0, 23);
+    let u = descender(&mut w, "ROCKETEER", Kind::Infantry, 4, 0, 23);
     let mut hs = Vec::new();
     for _ in 0..8 {
         step(&mut w);
@@ -330,7 +330,7 @@ fn claim_15_touchdown_on_a_deck() {
     let c = at(4, 0);
     let i = w.cells.idx(c).unwrap();
     w.cells.deck[i] = true;
-    let u = put(&mut w, "JJ", Kind::Infantry, 0, 4, 2);
+    let u = put(&mut w, "ROCKETEER", Kind::Infantry, 0, 4, 2);
     // A point on the deck: terrain height 0 plus 416.
     let t = w.tick;
     w.obj_mut(u).unwrap().beh.force(Behaviour::Move, t, true);
@@ -377,7 +377,7 @@ fn claim_15_failed_landing_reroutes() {
     // The blocker may arrive at any of the last descending ticks: the reroute is on that very tick.
     for delay in [0, 1] {
         let mut w = game();
-        let u = descender(&mut w, "JJ", Kind::Infantry, 4, 0, 14);
+        let u = descender(&mut w, "ROCKETEER", Kind::Infantry, 4, 0, 14);
         for _ in 0..=delay {
             step(&mut w);
         }
@@ -412,7 +412,7 @@ fn claim_15_failed_landing_reroutes() {
 #[test]
 fn claim_15_standing_position() {
     let mut w = game();
-    let u = descender(&mut w, "JJ", Kind::Infantry, 4, 0, 30);
+    let u = descender(&mut w, "ROCKETEER", Kind::Infantry, 4, 0, 30);
     let other = put(&mut w, "WALKER", Kind::Infantry, 0, 4, 0);
     assert!(marked_by(&w, at(4, 0), other));
     step(&mut w);
@@ -432,7 +432,7 @@ fn claim_15_deploy_direction() {
         r.sim.general.economy.deploy_dir = Some(b);
         let mut w = testkit::game_with(&r, SIZE, 7);
         testkit::run(&mut w, 4);
-        let u = descender(&mut w, "DEPN", Kind::Vehicle, 4, 0, 400);
+        let u = descender(&mut w, "DEPLOYNORMAL", Kind::Vehicle, 4, 0, 400);
         js(&mut w, u).heading = glasnost_sim::turning::Turning::at(16384);
         step(&mut w);
         assert_eq!(j(&w, u).heading.target, want, "DeployDir {b}");
@@ -444,7 +444,7 @@ fn claim_15_deploy_direction() {
 fn claim_16_orders() {
     let mut w = game();
     // Re-ascent and reservation release.
-    let u = descender(&mut w, "JJ", Kind::Infantry, 4, 0, 200);
+    let u = descender(&mut w, "ROCKETEER", Kind::Infantry, 4, 0, 200);
     step(&mut w);
     assert!(j(&w, u).reservation.is_some());
     go(&mut w, u, at(12, 0));
@@ -461,7 +461,7 @@ fn claim_16_orders() {
     jump::no_point(&mut w, u);
     assert_eq!(&before, j(&w, u), "refused while ascending");
     // To an idle hovering unit it clears the point and the moving flag and changes nothing else.
-    let hv = hoverer(&mut w, "JJ", Kind::Infantry, 6, -6);
+    let hv = hoverer(&mut w, "ROCKETEER", Kind::Infantry, 6, -6);
     assert!(jump::moving(&w, hv));
     let (ph, ht) = (j(&w, hv).phase, j(&w, hv).ht);
     jump::no_point(&mut w, hv);
@@ -470,7 +470,7 @@ fn claim_16_orders() {
     // An order into a building's cell snaps to a nearby cell's centre.
     let b = put(&mut w, "TALL", Kind::Building, 1, -6, 6);
     let _ = b;
-    let v = put(&mut w, "JV", Kind::Vehicle, 0, -10, 6);
+    let v = put(&mut w, "SKYCAR", Kind::Vehicle, 0, -10, 6);
     go(&mut w, v, at(-6, 6));
     let d = j(&w, v).dest.unwrap();
     assert_ne!(d.cell(), at(-6, 6));
@@ -488,7 +488,7 @@ fn claim_16_orders() {
     glasnost_sim::econ::assign_destination(&mut w, k, Some(Target::Object(t)));
     assert_eq!(j(&w, k).dest, Some(exact));
     // An unload in progress is replaced by guard at a cancelled landing (S-0517 claim 8).
-    let e = descender(&mut w, "DEPL", Kind::Vehicle, 8, 8, 100);
+    let e = descender(&mut w, "DEPLOYLOADER", Kind::Vehicle, 8, 8, 100);
     let tick = w.tick;
     w.obj_mut(e)
         .unwrap()
@@ -507,7 +507,7 @@ fn claim_17_no_cell_self_destruct() {
     for on in [true, false] {
         let mut w = game();
         quirk(&mut w, |q| q.jumpjet_no_cell_self_destruct = on);
-        let u = descender(&mut w, "JJ", Kind::Infantry, 4, 0, 30);
+        let u = descender(&mut w, "ROCKETEER", Kind::Infantry, 4, 0, 30);
         step(&mut w);
         // Every cell is occupied: no nearby cell qualifies.
         let cells: Vec<CellXY> = w.cells.grid.iter().map(|(c, _)| c).collect();
@@ -549,7 +549,7 @@ fn claim_17_no_cell_grounded_stays_grounded() {
     for on in [true, false] {
         let mut w = game();
         quirk(&mut w, |q| q.jumpjet_no_cell_self_destruct = on);
-        let u = put(&mut w, "JV", Kind::Vehicle, 0, 4, 0);
+        let u = put(&mut w, "SKYCAR", Kind::Vehicle, 0, 4, 0);
         go(&mut w, u, at(8, 0));
         assert!(jump::moving(&w, u), "committed before its take-off");
         assert_eq!(phase(&w, u), Phase::Grounded);
@@ -595,7 +595,7 @@ fn claim_17_no_cell_switch_off_height_decides() {
     for case in ["ascending 0", "hovering 0", "ascending -1", "ascending 1"] {
         let mut w = game();
         quirk(&mut w, |q| q.jumpjet_no_cell_self_destruct = false);
-        let u = put(&mut w, "JV", Kind::Vehicle, 0, 4, 0);
+        let u = put(&mut w, "SKYCAR", Kind::Vehicle, 0, 4, 0);
         match case {
             "ascending 0" => {
                 go(&mut w, u, at(8, 0));
@@ -646,7 +646,7 @@ fn claim_17_grounded_from_ascending_takes_off_as_a_fresh_unit() {
     let trace = |stopped: bool| {
         let mut w = game();
         quirk(&mut w, |q| q.jumpjet_no_cell_self_destruct = false);
-        let u = put(&mut w, "JV", Kind::Vehicle, 0, 4, 0);
+        let u = put(&mut w, "SKYCAR", Kind::Vehicle, 0, 4, 0);
         if stopped {
             go(&mut w, u, at(8, 0));
             step(&mut w);
@@ -678,7 +678,7 @@ fn claim_17_grounded_from_ascending_takes_off_as_a_fresh_unit() {
 #[test]
 fn claim_17_stopping_an_idle_jumpjet_does_nothing() {
     let mut w = game();
-    let u = put(&mut w, "JJ", Kind::Infantry, 0, 0, 0);
+    let u = put(&mut w, "ROCKETEER", Kind::Infantry, 0, 0, 0);
     let before = j(&w, u).clone();
     jump::stop(&mut w, u);
     assert_eq!(&before, j(&w, u));
@@ -697,8 +697,8 @@ fn direction(a: CellXY, b: CellXY) -> usize {
 #[test]
 fn claim_21_neighbour_step_on_arrival() {
     let mut w = game();
-    let _holder = hoverer(&mut w, "JJ", Kind::Infantry, 4, 0);
-    let u = put(&mut w, "JJ", Kind::Infantry, 0, 0, 0);
+    let _holder = hoverer(&mut w, "ROCKETEER", Kind::Infantry, 4, 0);
+    let u = put(&mut w, "ROCKETEER", Kind::Infantry, 0, 0, 0);
     let t = w.tick;
     w.obj_mut(u).unwrap().beh.force(Behaviour::Move, t, true);
     go(&mut w, u, at(4, 0));
@@ -734,8 +734,8 @@ fn claim_21_neighbour_step_on_arrival() {
 #[test]
 fn claim_21_neighbour_step_at_the_end_of_an_ascent() {
     let mut w = game();
-    let _holder = hoverer(&mut w, "JJ", Kind::Infantry, 0, 0);
-    let u = put(&mut w, "JJ", Kind::Infantry, 0, 2, 0);
+    let _holder = hoverer(&mut w, "ROCKETEER", Kind::Infantry, 0, 0);
+    let u = put(&mut w, "ROCKETEER", Kind::Infantry, 0, 2, 0);
     let e = enemy(&mut w);
     let t = w.tick;
     w.obj_mut(u).unwrap().beh.force(Behaviour::Move, t, true);
@@ -779,7 +779,7 @@ fn claim_32_disc_laser_attacks_do_not_force_a_descent() {
     rifle.laser_outer_spread = Some([10, 10, 10]);
     let mut w = testkit::game_with(&r, SIZE, 7);
     testkit::run(&mut w, 4);
-    let u = hoverer(&mut w, "JJ", Kind::Infantry, 16, 18);
+    let u = hoverer(&mut w, "ROCKETEER", Kind::Infantry, 16, 18);
     let ht = j(&w, u).ht;
     let mut fired = false;
     for _ in 0..120 {

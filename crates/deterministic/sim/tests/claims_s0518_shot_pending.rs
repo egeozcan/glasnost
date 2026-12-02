@@ -1,7 +1,7 @@
 //! S-0518 claim 2: a building whose own delayed shot is pending is not
 //! eligible as a supporter, even once it has left *attack* (#341).
 //! Synthetic data: the `linked_common` fixture (prism type PRISM, weapon
-//! PrismGun, a target vehicle VICT).
+//! PrismGun, a target vehicle QUARRY).
 
 #[path = "linked_common/mod.rs"]
 mod linked_common;
@@ -30,8 +30,8 @@ fn issue_341_a_building_with_its_own_shot_pending_is_not_recruited() {
     });
     let a = quiet(&mut w, "PRISM", 0, 5, 0);
     let b = quiet(&mut w, "PRISM", 0, -2, 0);
-    let v1 = spawn(&mut w, Kind::Vehicle, "VICT", 1, at(9, 0));
-    let v2 = spawn(&mut w, Kind::Vehicle, "VICT", 1, at(-9, 0));
+    let v1 = spawn(&mut w, Kind::Vehicle, "QUARRY", 1, at(9, 0));
+    let v2 = spawn(&mut w, Kind::Vehicle, "QUARRY", 1, at(-9, 0));
     run_to(&mut w, 5);
     // B is rearming while A starts, so A recruits nobody and starts its own delayed shot.
     w.obj_mut(b).unwrap().combat.rearm_until = w.tick + 500;

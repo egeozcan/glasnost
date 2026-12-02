@@ -1,7 +1,7 @@
 //! A teleporting-locomotor unit that is phasing in after a superweapon warp
 //! drops a destination given to it, as after its own jump (#361; S-0207
 //! claim 20 a and claim 27, S-0214 Terms, S-0513 Terms and claim 40). On
-//! the synthetic rules of `jump_common` (`TELEQ` a vehicle with the
+//! the synthetic rules of `jump_common` (`TELEPORTQUEUE` a vehicle with the
 //! teleporting locomotor and no teleport-capable flag), no game data.
 
 mod jump_common;
@@ -22,7 +22,7 @@ fn game() -> World {
 }
 
 fn tele(w: &mut World, c: CellXY) -> ObjectId {
-    testkit::spawn(w, Kind::Vehicle, "TELEQ", 0, c, 0)
+    testkit::spawn(w, Kind::Vehicle, "TELEPORTQUEUE", 0, c, 0)
 }
 
 fn landing(w: &World, u: ObjectId) -> Option<CellXY> {

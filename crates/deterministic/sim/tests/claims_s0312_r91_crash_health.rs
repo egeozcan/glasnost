@@ -7,17 +7,17 @@
 //! `quirks.refused_air_death_end_keeps_unit`.
 //!
 //! Synthetic types on the jumpjet fixtures of `tests/jump_common`:
-//! - JJEND, the fixtures' crashable JJCRASH with an *air-death-end* entry
+//! - ROCKETEEREND, the fixtures' crashable ROCKETEERCRASH with an *air-death-end* entry
 //!   of 4 frames;
-//! - JJNOEND, JJCRASH as it is: no sequence entries, so every request is
+//! - ROCKETEERNOEND, ROCKETEERCRASH as it is: no sequence entries, so every request is
 //!   turned down (S-0107 claim 6, row 1);
-//! - JJBOOM, JJNOEND exploding, with the fixtures' `Rifle` as its death
+//! - ROCKETEERBOOM, ROCKETEERNOEND exploding, with the fixtures' `Rifle` as its death
 //!   weapon;
-//! - JJSEQ, JJCRASH with *air-death-start*, *air-death-fall* and *cheer*
+//! - ROCKETEERSEQUENCE, ROCKETEERCRASH with *air-death-start*, *air-death-fall* and *cheer*
 //!   entries and no *air-death-end* entry;
 //! - GRUNT, a walking infantry type with no sequence entries and a slow
 //!   arcing gun, LOBBER; BOX, a sturdy vehicle to shoot at;
-//! - BALCRASH, a crashable balloon-hover vehicle with `Cannon` as its
+//! - BALLOONCRASH, a crashable balloon-hover vehicle with `Cannon` as its
 //!   death weapon, not exploding;
 //! - the warhead KILL1 (infantry death kind 1) and the animation BODYA, the
 //!   general corpse list.
@@ -67,7 +67,7 @@ fn game(f: impl FnOnce(&mut Ruleset)) -> World {
         },
     );
     r.sim.general.dead_bodies = Some(vec!["BODYA".into()]);
-    let base = r.sim.infantry["JJCRASH"].clone();
+    let base = r.sim.infantry["ROCKETEERCRASH"].clone();
     let mut end = base.clone();
     end.sequences.insert("air_death_end".into(), entry(4));
     let mut boom = base.clone();
@@ -78,10 +78,10 @@ fn game(f: impl FnOnce(&mut Ruleset)) -> World {
     seqs.sequences.insert("air_death_fall".into(), entry(6));
     seqs.sequences.insert("cheer".into(), entry(40));
     for (n, t) in [
-        ("JJEND", end),
-        ("JJNOEND", base),
-        ("JJBOOM", boom),
-        ("JJSEQ", seqs),
+        ("ROCKETEEREND", end),
+        ("ROCKETEERNOEND", base),
+        ("ROCKETEERBOOM", boom),
+        ("ROCKETEERSEQUENCE", seqs),
     ] {
         register(&mut r, "infantry", n);
         r.sim.infantry.insert(n.into(), t);
@@ -105,13 +105,13 @@ fn game(f: impl FnOnce(&mut Ruleset)) -> World {
             rof: Some(30),
             range: Some(d("6")),
             speed: Some(4),
-            projectile: Some("SLOWLOB".into()),
+            projectile: Some("SLOWLOBBER".into()),
             warhead: Some("SA".into()),
             ..Default::default()
         },
     );
     r.sim.projectiles.insert(
-        "SLOWLOB".into(),
+        "SLOWLOBBER".into(),
         ProjectileType {
             arcing: Some(true),
             ..Default::default()
@@ -127,12 +127,12 @@ fn game(f: impl FnOnce(&mut Ruleset)) -> World {
             ..Default::default()
         },
     );
-    let mut bal = r.sim.vehicles["JV"].clone();
+    let mut bal = r.sim.vehicles["SKYCAR"].clone();
     bal.balloon_hover = Some(true);
     bal.combat.explodes = Some(false);
     bal.combat.death_weapon = Some("Cannon".into());
-    register(&mut r, "vehicles", "BALCRASH");
-    r.sim.vehicles.insert("BALCRASH".into(), bal);
+    register(&mut r, "vehicles", "BALLOONCRASH");
+    r.sim.vehicles.insert("BALLOONCRASH".into(), bal);
     let ones = Some((0..11).map(|_| Decimal("1".into())).collect());
     r.sim.warheads.insert(
         "KILL1".into(),
@@ -239,7 +239,7 @@ fn on_deck(w: &World, u: ObjectId) -> bool {
 #[test]
 fn q3239_a_falling_unit_killed_in_another_turn_regains_a_health_of_1() {
     let mut w = game(|_| {});
-    let u = hover(&mut w, "JJNOEND", Kind::Infantry, 500);
+    let u = hover(&mut w, "ROCKETEERNOEND", Kind::Infantry, 500);
     kill(&mut w, u);
     assert!(jump::crashing(&w, u), "it starts to crash");
     assert_eq!(health(&w, u), 0, "the killing hit leaves 0");
@@ -257,7 +257,7 @@ fn q3239_a_falling_unit_killed_in_another_turn_regains_a_health_of_1() {
 #[test]
 fn q3239_falling_infantry_regains_health_off_keeps_0_until_the_crash_end() {
     let mut w = game(|r| r.globals.quirks.falling_infantry_regains_health = false);
-    let u = hover(&mut w, "JJNOEND", Kind::Infantry, 500);
+    let u = hover(&mut w, "ROCKETEERNOEND", Kind::Infantry, 500);
     kill(&mut w, u);
     step(&mut w);
     while phase(&w, u) == Phase::Crashing {
@@ -278,7 +278,7 @@ fn q3239_falling_infantry_regains_health_off_keeps_0_until_the_crash_end() {
 fn q3239_air_death_start_is_not_forced() {
     for busy in [true, false] {
         let mut w = game(|_| {});
-        let u = hover(&mut w, "JJSEQ", Kind::Infantry, 500);
+        let u = hover(&mut w, "ROCKETEERSEQUENCE", Kind::Infantry, 500);
         if busy {
             // Cheer is not interruptible (S-0107 table T1).
             assert!(glasnost_sim::infantry::request(&mut w, u, Seq::Cheer, true));
@@ -299,7 +299,7 @@ fn q3239_air_death_start_is_not_forced() {
 #[test]
 fn q3239_a_faller_without_health_goes_on_to_air_death_fall() {
     let mut w = game(|r| r.globals.quirks.falling_infantry_regains_health = false);
-    let u = hover(&mut w, "JJSEQ", Kind::Infantry, 500);
+    let u = hover(&mut w, "ROCKETEERSEQUENCE", Kind::Infantry, 500);
     kill(&mut w, u);
     step(&mut w);
     assert_eq!(seq(&w, u), Some(Seq::AirDeathStart));
@@ -324,7 +324,7 @@ fn q3239_the_infantry_crash_end_in_a_high_bridge_cell() {
             deck(&mut w);
             let u = hover(
                 &mut w,
-                "JJEND",
+                "ROCKETEEREND",
                 Kind::Infantry,
                 if crossing { 500 } else { 300 },
             );
@@ -360,7 +360,7 @@ fn q3239_the_infantry_crash_end_in_a_high_bridge_cell_lists_it_on_its_layer() {
             deck(&mut w);
             let u = hover(
                 &mut w,
-                "JJNOEND",
+                "ROCKETEERNOEND",
                 Kind::Infantry,
                 if crossing { 500 } else { 300 },
             );
@@ -393,7 +393,7 @@ fn q3239_the_vehicle_crash_end_in_a_high_bridge_cell() {
             deck(&mut w);
             let u = hover(
                 &mut w,
-                "BALCRASH",
+                "BALLOONCRASH",
                 Kind::Vehicle,
                 if crossing { 500 } else { 300 },
             );
@@ -417,11 +417,11 @@ fn q3239_the_vehicle_crash_end_in_a_high_bridge_cell() {
     }
 }
 
-/// A JJNOEND unit shot down over open ground and left in play at its crash
+/// A ROCKETEERNOEND unit shot down over open ground and left in play at its crash
 /// end, after one more update.
 fn left_in_play(f: impl FnOnce(&mut Ruleset)) -> (World, ObjectId) {
     let mut w = game(f);
-    let u = hover(&mut w, "JJNOEND", Kind::Infantry, 500);
+    let u = hover(&mut w, "ROCKETEERNOEND", Kind::Infantry, 500);
     kill(&mut w, u);
     w.effects.clear();
     assert!(to_crash_end(&mut w, u), "in play in crashed");
@@ -489,7 +489,7 @@ fn q3239_a_killing_hit_at_the_decks_height() {
     for bridge_height in [true, false] {
         let mut w = game(|r| r.globals.quirks.crash_end_bridge_height = bridge_height);
         deck(&mut w);
-        let u = hover(&mut w, "JJNOEND", Kind::Infantry, 500);
+        let u = hover(&mut w, "ROCKETEERNOEND", Kind::Infantry, 500);
         kill(&mut w, u);
         assert!(to_crash_end(&mut w, u), "in play in crashed");
         step(&mut w);
@@ -511,7 +511,7 @@ fn q3239_a_killing_hit_at_the_decks_height() {
 #[test]
 fn q3239_a_further_killing_hit_while_it_falls() {
     let mut w = game(|_| {});
-    let u = hover(&mut w, "JJBOOM", Kind::Infantry, 500);
+    let u = hover(&mut w, "ROCKETEERBOOM", Kind::Infantry, 500);
     w.effects.clear();
     kill(&mut w, u);
     assert_eq!(

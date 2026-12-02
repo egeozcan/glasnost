@@ -70,13 +70,13 @@ fn spin_fields(c: &mut glasnost_rules::sim::CombatFields) {
 
 /// The rules:
 /// - weapons W0 … W5 and X0 … X5 (damage 1, rate 1, range 10);
-/// - GAT, a turreted gattling vehicle with turret count 1, six slots and
-///   the spin settings above; GATX, the same with the elite thresholds
-///   5, 15, 30 and elite slots X0 … X5; GATE, GAT with slot 0 empty;
-/// - TGT, a stationary target vehicle of strength 30000;
-/// - GTOWER, an unturreted gattling building with the same slots and
-///   settings; GSAM, the same with the SAM flag; GHUT, the same unarmed;
-/// - GGRUNT, gattling infantry; GPLANE, a gattling aircraft;
+/// - GATLING, a turreted gattling vehicle with turret count 1, six slots and
+///   the spin settings above; GATLINGX, the same with the elite thresholds
+///   5, 15, 30 and elite slots X0 … X5; GATE, GATLING with slot 0 empty;
+/// - TARGETED, a stationary target vehicle of strength 30000;
+/// - GATLINGTOWER, an unturreted gattling building with the same slots and
+///   settings; GATLINGMISSILE, the same with the SAM flag; GATLINGHUT, the same unarmed;
+/// - GATLINGGRUNT, gattling infantry; GATLINGPLANE, a gattling aircraft;
 /// - BUS, a transport for 2.
 fn rules() -> Ruleset {
     let mut r = testkit::combat_ruleset();
@@ -107,10 +107,10 @@ fn rules() -> Ruleset {
     bus.passengers = Some(2);
     bus.size_limit = Some(dec("2"));
     for (n, t) in [
-        ("GAT", gat),
-        ("GATX", gatx),
+        ("GATLING", gat),
+        ("GATLINGX", gatx),
         ("GATE", gate),
-        ("TGT", tgt),
+        ("TARGETED", tgt),
         ("BUS", bus),
     ] {
         register(&mut r, "vehicles", n);
@@ -131,9 +131,9 @@ fn rules() -> Ruleset {
         b
     };
     for (n, t) in [
-        ("GTOWER", tower(false, true)),
-        ("GSAM", tower(true, true)),
-        ("GHUT", tower(false, false)),
+        ("GATLINGTOWER", tower(false, true)),
+        ("GATLINGMISSILE", tower(true, true)),
+        ("GATLINGHUT", tower(false, false)),
     ] {
         register(&mut r, "buildings", n);
         r.sim.buildings.insert(n.into(), t);
@@ -143,8 +143,8 @@ fn rules() -> Ruleset {
     grunt.turret_count = Some(1);
     grunt.weapon_count = Some(6);
     spin_fields(&mut grunt.combat);
-    register(&mut r, "infantry", "GGRUNT");
-    r.sim.infantry.insert("GGRUNT".into(), grunt);
+    register(&mut r, "infantry", "GATLINGGRUNT");
+    r.sim.infantry.insert("GATLINGGRUNT".into(), grunt);
     let mut plane = UnitType {
         strength: Some(30000),
         turret_count: Some(1),
@@ -152,8 +152,8 @@ fn rules() -> Ruleset {
         ..Default::default()
     };
     spin_fields(&mut plane.combat);
-    register(&mut r, "aircraft", "GPLANE");
-    r.sim.aircraft.insert("GPLANE".into(), plane);
+    register(&mut r, "aircraft", "GATLINGPLANE");
+    r.sim.aircraft.insert("GATLINGPLANE".into(), plane);
     r
 }
 
@@ -175,11 +175,11 @@ fn attack(w: &mut World, a: ObjectId, t: ObjectId) {
 }
 
 /// A world with an Alpha `ty` in the middle, facing east, attacking a
-/// Beta TGT three cells east.
+/// Beta TARGETED three cells east.
 fn duel(r: &Ruleset, kind: Kind, ty: &str) -> (World, ObjectId, ObjectId) {
     let mut w = game(r);
     let a = testkit::spawn(&mut w, kind, ty, ALPHA, testkit::mid(SIZE, 0, 0), EAST);
-    let t = put(&mut w, Kind::Vehicle, "TGT", BETA, 3, 0);
+    let t = put(&mut w, Kind::Vehicle, "TARGETED", BETA, 3, 0);
     attack(&mut w, a, t);
     (w, a, t)
 }
@@ -331,10 +331,10 @@ fn quirk_zero_spin_down_empties_both_positions() {
     // Through the world, by the switch in the rules.
     for (on, want) in [(true, (0, 1)), (false, (63, 2))] {
         let mut r = rules();
-        r.sim.vehicles.get_mut("GAT").unwrap().combat.rate_down = Some(0);
+        r.sim.vehicles.get_mut("GATLING").unwrap().combat.rate_down = Some(0);
         r.globals.quirks.gattling_zero_spin_down_empties = on;
         let mut w = game(&r);
-        let a = put(&mut w, Kind::Vehicle, "GAT", ALPHA, 0, 0);
+        let a = put(&mut w, Kind::Vehicle, "GATLING", ALPHA, 0, 0);
         set(&mut w, a, 63, 2);
         gattling::spin_down(&mut w, a, 1, true);
         assert_eq!(vs(&w, a), want, "switch {on}");
@@ -425,7 +425,7 @@ fn saturation_at_the_32_bit_bound() {
     // The elapsed-tick count stays at the bound.
     let r = rules();
     let mut w = game(&r);
-    let a = put(&mut w, Kind::Vehicle, "GAT", ALPHA, 0, 0);
+    let a = put(&mut w, Kind::Vehicle, "GATLING", ALPHA, 0, 0);
     w.obj_mut(a).unwrap().beh.elapsed = i32::MAX - 1;
     gattling::elapse(&mut w, a);
     gattling::elapse(&mut w, a);
@@ -440,7 +440,7 @@ fn saturation_at_the_32_bit_bound() {
 fn claim_1_initial_values_and_persistence() {
     let r = rules();
     let mut w = game(&r);
-    let a = put(&mut w, Kind::Vehicle, "GAT", ALPHA, 0, 0);
+    let a = put(&mut w, Kind::Vehicle, "GATLING", ALPHA, 0, 0);
     assert_eq!(gattling::spin(&w, a), Spin::default());
     assert_eq!(w.obj(a).unwrap().combat.anim_frame, 0);
     set(&mut w, a, 40, 2);
@@ -455,7 +455,7 @@ fn claim_1_initial_values_and_persistence() {
 fn claim_4_g7a_elite_thresholds() {
     let r = rules();
     let mut w = game(&r);
-    let a = put(&mut w, Kind::Vehicle, "GATX", ALPHA, 0, 0);
+    let a = put(&mut w, Kind::Vehicle, "GATLINGX", ALPHA, 0, 0);
     experience(&mut w, a, 2);
     let mut rises = Vec::new();
     for j in 1..=8 {
@@ -475,7 +475,7 @@ fn claim_4_g7a_elite_thresholds() {
 fn claim_4_g7b_elite_without_elite_thresholds() {
     let r = rules();
     let mut w = game(&r);
-    let a = put(&mut w, Kind::Vehicle, "GAT", ALPHA, 0, 0);
+    let a = put(&mut w, Kind::Vehicle, "GATLING", ALPHA, 0, 0);
     experience(&mut w, a, 2);
     gattling::spin_up(&mut w, a, 1);
     assert_eq!(vs(&w, a), (0, 1));
@@ -492,7 +492,7 @@ fn claim_4_g7b_elite_without_elite_thresholds() {
 fn claim_4_g7c_rank_change_part_way() {
     let r = rules();
     let mut w = game(&r);
-    let a = put(&mut w, Kind::Vehicle, "GATX", ALPHA, 0, 0);
+    let a = put(&mut w, Kind::Vehicle, "GATLINGX", ALPHA, 0, 0);
     for _ in 0..3 {
         gattling::spin_up(&mut w, a, 1);
     }
@@ -514,7 +514,7 @@ fn claim_4_g7c_rank_change_part_way() {
 #[test]
 fn claim_5_g1_through_ticks() {
     let r = rules();
-    let (mut w, a, _) = duel(&r, Kind::Vehicle, "GAT");
+    let (mut w, a, _) = duel(&r, Kind::Vehicle, "GATLING");
     let expect = [
         (7, 0),
         (14, 0),
@@ -569,7 +569,7 @@ const ANSWERS: [(Answer, bool); 12] = [
 fn claim_5_answer_table() {
     let r = rules();
     let mut w = game(&r);
-    let a = put(&mut w, Kind::Vehicle, "GAT", ALPHA, 0, 0);
+    let a = put(&mut w, Kind::Vehicle, "GATLING", ALPHA, 0, 0);
     for (answer, up) in ANSWERS {
         set(&mut w, a, 20, 1);
         gattling::vehicle_step(&mut w, a, Some(answer), false);
@@ -591,7 +591,7 @@ fn claim_5_answer_table() {
 fn claim_5_no_target_spins_down_each_tick() {
     let r = rules();
     let mut w = game(&r);
-    let a = put(&mut w, Kind::Vehicle, "GAT", ALPHA, 0, 0);
+    let a = put(&mut w, Kind::Vehicle, "GATLING", ALPHA, 0, 0);
     set(&mut w, a, 20, 1);
     testkit::run(&mut w, 5);
     assert_eq!(vs(&w, a), (15, 1));
@@ -613,7 +613,7 @@ fn claim_5_and_12_no_modifiers() {
     let r = rules();
     let mut seen = Vec::new();
     for case in 0..3 {
-        let (mut w, a, _) = duel(&r, Kind::Vehicle, "GAT");
+        let (mut w, a, _) = duel(&r, Kind::Vehicle, "GATLING");
         match case {
             1 => experience(&mut w, a, 1),
             2 => w.obj_mut(a).unwrap().combat.berserk = Some(1000),
@@ -638,7 +638,7 @@ fn claim_5_and_12_no_modifiers() {
 fn claim_11_boarding_resets_and_passengers_freeze() {
     let r = rules();
     let mut w = game(&r);
-    let a = put(&mut w, Kind::Vehicle, "GAT", ALPHA, 0, 0);
+    let a = put(&mut w, Kind::Vehicle, "GATLING", ALPHA, 0, 0);
     let bus = put(&mut w, Kind::Vehicle, "BUS", ALPHA, 1, 0);
     set(&mut w, a, 63, 2);
     w.obj_mut(a).unwrap().beh.elapsed = 9;
@@ -652,14 +652,14 @@ fn claim_11_boarding_resets_and_passengers_freeze() {
     assert_eq!(vs(&w, a), (30, 1));
 }
 
-/// The temporal fixture with a gattling target vehicle GVICT that attacks
-/// a VICT of its own: stage count 3, u = 7, d = 1, thresholds 100, 200,
+/// The temporal fixture with a gattling target vehicle GATLINGVICTIM that attacks
+/// a QUARRY of its own: stage count 3, u = 7, d = 1, thresholds 100, 200,
 /// 300 (so the value grows by 7 every firing step).
 fn temporal_world() -> (World, ObjectId, ObjectId) {
     use temporal_common as tc;
     let mut r = tc::ruleset();
     r.sim.weapons.insert("W0".into(), gun(1));
-    tc::vehicle(&mut r, "GVICT", |t| {
+    tc::vehicle(&mut r, "GATLINGVICTIM", |t| {
         t.primary = Some("W0".into());
         t.combat.is_gattling = Some(true);
         t.combat.weapon_stages = Some(3);
@@ -668,8 +668,8 @@ fn temporal_world() -> (World, ObjectId, ObjectId) {
         t.combat.stage_thresholds = Some(vec![100, 200, 300]);
     });
     let mut w = tc::game(&r);
-    let g = tc::spawn(&mut w, Kind::Vehicle, "GVICT", 1, tc::at(0, 0));
-    let prey = tc::spawn(&mut w, Kind::Vehicle, "VICT", 0, tc::at(2, 0));
+    let g = tc::spawn(&mut w, Kind::Vehicle, "GATLINGVICTIM", 1, tc::at(0, 0));
+    let prey = tc::spawn(&mut w, Kind::Vehicle, "QUARRY", 0, tc::at(2, 0));
     attack(&mut w, g, prey);
     (w, g, prey)
 }
@@ -734,7 +734,7 @@ fn claim_11_temporal_locks_spin_down_once_each() {
 #[test]
 fn claim_7_building_cadence() {
     let r = rules();
-    let (mut w, b, _) = duel(&r, Kind::Building, "GTOWER");
+    let (mut w, b, _) = duel(&r, Kind::Building, "GATLINGTOWER");
     let mut steps = Vec::new();
     let mut prev = vs(&w, b);
     for n in 1..=40 {
@@ -766,7 +766,7 @@ fn claim_7_building_cadence() {
 fn claim_7_attack_rows() {
     let r = rules();
     let mut w = game(&r);
-    let b = put(&mut w, Kind::Building, "GTOWER", ALPHA, 0, 0);
+    let b = put(&mut w, Kind::Building, "GATLINGTOWER", ALPHA, 0, 0);
     let rows = [
         (Answer::CanFire, AttackRow::Up),
         (Answer::NotFacing, AttackRow::Up),
@@ -800,7 +800,7 @@ fn claim_7_attack_rows() {
 #[test]
 fn claim_7_sam_building_makes_no_update() {
     let r = rules();
-    for (ty, changes) in [("GSAM", false), ("GTOWER", true)] {
+    for (ty, changes) in [("GATLINGMISSILE", false), ("GATLINGTOWER", true)] {
         let (mut w, b, _) = duel(&r, Kind::Building, ty);
         set(&mut w, b, 20, 1);
         w.obj_mut(b).unwrap().beh.elapsed = 2;
@@ -813,7 +813,7 @@ fn claim_7_sam_building_makes_no_update() {
 #[test]
 fn claim_8_guard_spins_down_by_c() {
     let r = rules();
-    for ty in ["GTOWER", "GHUT"] {
+    for ty in ["GATLINGTOWER", "GATLINGHUT"] {
         let mut w = game(&r);
         let b = put(&mut w, Kind::Building, ty, ALPHA, 0, 0);
         set(&mut w, b, 20, 1);
@@ -847,7 +847,7 @@ fn claim_8_guard_spins_down_by_c() {
 fn claim_9_passive_spin_down_boundary() {
     let r = rules();
     let mut w = game(&r);
-    let b = put(&mut w, Kind::Building, "GHUT", ALPHA, 0, 0);
+    let b = put(&mut w, Kind::Building, "GATLINGHUT", ALPHA, 0, 0);
     let g = w.rules().general.guard_area_targeting_delay;
     set(&mut w, b, 20, 1);
     w.obj_mut(b).unwrap().last_fired = w.tick - (g + 5);
@@ -859,7 +859,7 @@ fn claim_9_passive_spin_down_boundary() {
     assert_eq!(vs(&w, b), (19, 1), "G + 6");
     assert!(spin_events(&w, b).is_empty(), "no sound change");
     // Not in attack only.
-    let t = put(&mut w, Kind::Vehicle, "TGT", BETA, 3, 0);
+    let t = put(&mut w, Kind::Vehicle, "TARGETED", BETA, 3, 0);
     attack(&mut w, b, t);
     gattling::building_turn(&mut w, b);
     assert_eq!(vs(&w, b), (19, 1), "in attack");
@@ -870,7 +870,7 @@ fn claim_9_passive_spin_down_boundary() {
 fn claim_9_passive_through_ticks() {
     let r = rules();
     let mut w = game(&r);
-    let b = put(&mut w, Kind::Building, "GHUT", ALPHA, 0, 0);
+    let b = put(&mut w, Kind::Building, "GATLINGHUT", ALPHA, 0, 0);
     let g = w.rules().general.guard_area_targeting_delay;
     set(&mut w, b, 1000, 0);
     let t0 = w.tick;
@@ -887,7 +887,7 @@ fn claim_9_passive_through_ticks() {
 fn claim_9_f5_two_spin_downs_in_one_tick() {
     let r = rules();
     let mut w = game(&r);
-    let b = put(&mut w, Kind::Building, "GHUT", ALPHA, 0, 0);
+    let b = put(&mut w, Kind::Building, "GATLINGHUT", ALPHA, 0, 0);
     set(&mut w, b, 31, 2);
     w.obj_mut(b).unwrap().beh.elapsed = 25;
     w.obj_mut(b).unwrap().last_fired = w.tick - 1000;
@@ -904,7 +904,10 @@ fn claim_9_f5_two_spin_downs_in_one_tick() {
 #[test]
 fn claim_10_infantry_and_aircraft_do_not_spin() {
     let r = rules();
-    for (kind, ty) in [(Kind::Infantry, "GGRUNT"), (Kind::Aircraft, "GPLANE")] {
+    for (kind, ty) in [
+        (Kind::Infantry, "GATLINGGRUNT"),
+        (Kind::Aircraft, "GATLINGPLANE"),
+    ] {
         let (mut w, a, _) = duel(&r, kind, ty);
         testkit::run(&mut w, 30);
         assert_eq!(vs(&w, a), (0, 0), "{ty}");
@@ -922,7 +925,7 @@ fn claim_10_infantry_and_aircraft_do_not_spin() {
 fn claim_13_spin_effects() {
     let r = rules();
     let mut w = game(&r);
-    let a = put(&mut w, Kind::Vehicle, "GATX", ALPHA, 0, 0);
+    let a = put(&mut w, Kind::Vehicle, "GATLINGX", ALPHA, 0, 0);
     set(&mut w, a, 14, 0);
     w.effects.clear();
     gattling::spin_up(&mut w, a, 1);
@@ -979,7 +982,7 @@ fn claim_13_spin_effects() {
 #[test]
 fn claim_13_shots_are_marked() {
     let r = rules();
-    let (mut w, a, _) = duel(&r, Kind::Vehicle, "GAT");
+    let (mut w, a, _) = duel(&r, Kind::Vehicle, "GATLING");
     let mut marked = 0;
     for _ in 0..10 {
         tick(&mut w);
@@ -1005,7 +1008,7 @@ fn claim_13_shots_are_marked() {
 fn claim_14_animation_counter() {
     let r = rules();
     let mut w = game(&r);
-    let a = put(&mut w, Kind::Vehicle, "GAT", ALPHA, 0, 0);
+    let a = put(&mut w, Kind::Vehicle, "GATLING", ALPHA, 0, 0);
     let frame = |w: &World, id| w.obj(id).unwrap().combat.anim_frame;
     gattling::vehicle_step(&mut w, a, Some(Answer::CanFire), false);
     assert_eq!(frame(&w, a), 1);
@@ -1014,7 +1017,7 @@ fn claim_14_animation_counter() {
     set(&mut w, a, 1, 0);
     gattling::vehicle_step(&mut w, a, None, false);
     assert_eq!(frame(&w, a), 1, "value 0 after the update");
-    let b = put(&mut w, Kind::Building, "GHUT", ALPHA, 3, 3);
+    let b = put(&mut w, Kind::Building, "GATLINGHUT", ALPHA, 3, 3);
     set(&mut w, b, 50, 0);
     w.obj_mut(b).unwrap().last_fired = w.tick - 1000;
     gattling::building_turn(&mut w, b);
@@ -1031,8 +1034,8 @@ fn claim_14_animation_counter() {
 #[test]
 fn save_round_trip() {
     let r = rules();
-    let (mut w, a, _) = duel(&r, Kind::Vehicle, "GAT");
-    let b = put(&mut w, Kind::Building, "GHUT", ALPHA, -3, -3);
+    let (mut w, a, _) = duel(&r, Kind::Vehicle, "GATLING");
+    let b = put(&mut w, Kind::Building, "GATLINGHUT", ALPHA, -3, -3);
     let plain = save::state_hash(&w);
     testkit::run(&mut w, 4);
     set(&mut w, b, 9, 0);

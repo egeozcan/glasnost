@@ -104,7 +104,7 @@ fn an_engineer_capture_drops_the_building_for_every_holder() {
         .map(|&h| w.obj(h).unwrap().targeting_timer)
         .collect();
     let c = w.obj(b).unwrap().pos.cell();
-    let e = glasnost_sim::testkit::spawn(&mut w, Kind::Infantry, "ENGI", 0, c, 0);
+    let e = glasnost_sim::testkit::spawn(&mut w, Kind::Infantry, "ENGINEER", 0, c, 0);
     let tick = w.tick;
     let o = w.obj_mut(e).unwrap();
     o.dest = Some(Target::Object(b));

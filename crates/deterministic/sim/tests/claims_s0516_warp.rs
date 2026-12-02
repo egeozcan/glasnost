@@ -45,7 +45,7 @@ fn stage(w: &World, id: ObjectId) -> Option<Stage> {
 #[test]
 fn claim_22_warp_member_disc_transfers_at_the_arrival_effects() {
     let mut w = game(&rules());
-    spawn(&mut w, "CHRONOB", ALPHA, -9, -9);
+    spawn(&mut w, "CHRONOBEACON", ALPHA, -9, -9);
     ready_tick(&mut w, ALPHA, SOURCE, 300);
     let m = spawn(&mut w, "CART", ALPHA, 0, 0);
     // An enemy sensor next to the landing cell (5, 5).

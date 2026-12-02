@@ -2,9 +2,9 @@
 //! a moving hover) and its two switches, on a synthetic flat map with
 //! invented types (every name and number here is made up; no game data).
 //!
-//! The variants follow scenario H16: HOVA deploys into a building (A), HOVB
-//! deploys in place (B), HOVC is HOVB with the landing-first flag (C), HOVD
-//! is HOVA with the balloon-hover field (D), and HOVE is HOVB with the
+//! The variants follow scenario H16: HOVERA deploys into a building (A), HOVERB
+//! deploys in place (B), HOVERC is HOVERB with the landing-first flag (C), HOVERD
+//! is HOVERA with the balloon-hover field (D), and HOVE is HOVERB with the
 //! balloon-hover field (for `quirks.hover_deployed_keeps_moving`, which only
 //! a retained destination tells apart).
 //!
@@ -105,10 +105,10 @@ fn rules() -> Ruleset {
     };
     for (n, u) in [
         ("HOVER", hover_type()),
-        ("HOVA", a),
-        ("HOVB", b),
-        ("HOVC", c),
-        ("HOVD", d),
+        ("HOVERA", a),
+        ("HOVERB", b),
+        ("HOVERC", c),
+        ("HOVERD", d),
         ("HOVE", e),
     ] {
         r.sim.vehicles.insert(n.into(), u);
@@ -386,7 +386,7 @@ fn claim_19_no_heading_point_stops_in_its_cell() {
 #[test]
 fn claim_19_deploy_into_a_building_waits_for_the_stop() {
     let mut w = world();
-    let id = at(&mut w, "HOVA", -8, 0);
+    let id = at(&mut w, "HOVERA", -8, 0);
     settle(&mut w);
     go(&mut w, id, cell(0, 0));
     midway(&mut w, id, cell(-8, 0), 2);
@@ -420,7 +420,7 @@ fn claim_19_deploy_into_a_building_waits_for_the_stop() {
 #[test]
 fn claim_19_targetless_attack_makes_unload_current_while_moving() {
     let mut w = world();
-    let id = at(&mut w, "HOVA", -8, 0);
+    let id = at(&mut w, "HOVERA", -8, 0);
     settle(&mut w);
     go(&mut w, id, cell(0, 0));
     midway(&mut w, id, cell(-8, 0), 2);
@@ -446,7 +446,7 @@ fn claim_19_targetless_attack_makes_unload_current_while_moving() {
 #[test]
 fn claim_19_readiness_asks_moving_now() {
     let mut w = world();
-    let id = at(&mut w, "HOVB", -8, 0);
+    let id = at(&mut w, "HOVERB", -8, 0);
     settle(&mut w);
     go(&mut w, id, cell(0, 0));
     midway(&mut w, id, cell(-8, 0), 2);
@@ -465,7 +465,7 @@ fn claim_19_readiness_asks_moving_now() {
     assert!(glasnost_sim::process::ready(&w, id), "throttle 0: ready");
 }
 
-/// A HOVB-like hover at rest given a deploy order, run tick by tick with its
+/// A HOVERB-like hover at rest given a deploy order, run tick by tick with its
 /// height set to its surface before each tick when `ground`.
 fn in_place(w: &mut World, id: ObjectId, ground: bool, ticks: i32) {
     deploy(w, id);
@@ -490,7 +490,7 @@ fn to_ground(w: &mut World, id: ObjectId) {
 fn claim_19_in_place_by_hover_height() {
     // Above 0: guard replaces the order; no deploy.
     let mut w = world();
-    let id = at(&mut w, "HOVB", 0, 0);
+    let id = at(&mut w, "HOVERB", 0, 0);
     settle(&mut w);
     assert!(
         hover::hover_height(&w, id) > 0,
@@ -507,14 +507,14 @@ fn claim_19_in_place_by_hover_height() {
     assert_eq!(inplace::form(&w, id), Form::Mobile);
     // Height 0 at the first step: it deploys in that step.
     let mut w = world();
-    let id = at(&mut w, "HOVB", 0, 0);
+    let id = at(&mut w, "HOVERB", 0, 0);
     settle(&mut w);
     in_place(&mut w, id, true, 40);
     assert_eq!(inplace::form(&w, id), Form::Deployed);
     // quirks.airborne_deploy_order_dropped off: kept until a step reads 0.
     let mut w = world();
     quirk(&mut w, |q| q.airborne_deploy_order_dropped = false);
-    let id = at(&mut w, "HOVB", 0, 0);
+    let id = at(&mut w, "HOVERB", 0, 0);
     settle(&mut w);
     in_place(&mut w, id, false, 40);
     assert_eq!(inplace::form(&w, id), Form::Mobile);
@@ -530,7 +530,7 @@ fn quirk_hover_landing_request_stands() {
     let run = |stands: bool| {
         let mut w = world();
         quirk(&mut w, |q| q.hover_landing_request_stands = stands);
-        let id = at(&mut w, "HOVC", 0, 0);
+        let id = at(&mut w, "HOVERC", 0, 0);
         settle(&mut w);
         assert!(hover::hover_height(&w, id) > 0);
         deploy(&mut w, id);
@@ -561,7 +561,7 @@ fn quirk_hover_landing_request_stands() {
     // Off: the next step deploys it, whatever its height.
     let mut w = world();
     quirk(&mut w, |q| q.hover_landing_request_stands = false);
-    let id = at(&mut w, "HOVC", 0, 0);
+    let id = at(&mut w, "HOVERC", 0, 0);
     settle(&mut w);
     deploy(&mut w, id);
     common::run_until(&mut w, 40, |w| hover::landing_requested(w, id));
@@ -584,7 +584,7 @@ fn play_fixes_layer_deploys_a_hover_with_a_standing_landing_request() {
                     .unwrap();
             });
         }
-        let id = at(&mut w, "HOVC", 0, 0);
+        let id = at(&mut w, "HOVERC", 0, 0);
         settle(&mut w);
         deploy(&mut w, id);
         common::run_until(&mut w, 40, |w| hover::landing_requested(w, id));
@@ -666,7 +666,7 @@ fn quirk_hover_deployed_keeps_moving() {
 #[test]
 fn claim_19_balloon_hover_retention_into_a_building() {
     let mut w = world();
-    let id = at(&mut w, "HOVD", -8, 0);
+    let id = at(&mut w, "HOVERD", -8, 0);
     let ahead = at(&mut w, "HOVER", 6, 2);
     settle(&mut w);
     let dest = cell(0, 0);
@@ -694,7 +694,7 @@ fn claim_19_balloon_hover_retention_into_a_building() {
     assert_eq!(w.obj(pads[0]).unwrap().pos.cell(), dest);
     // A plain move order with no target: as part a.
     let mut w = world();
-    let id = at(&mut w, "HOVD", -8, 0);
+    let id = at(&mut w, "HOVERD", -8, 0);
     settle(&mut w);
     go(&mut w, id, dest);
     midway(&mut w, id, cell(-8, 0), 2);

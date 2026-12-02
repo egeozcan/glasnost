@@ -15,7 +15,7 @@ use temporal_common::*;
 
 fn two(tweak: impl FnOnce(&mut glasnost_rules::schema::Ruleset)) -> (World, ObjectId, ObjectId) {
     let mut w = world(tweak);
-    let v = spawn(&mut w, Kind::Vehicle, "VICT", 1, at(0, 0));
+    let v = spawn(&mut w, Kind::Vehicle, "QUARRY", 1, at(0, 0));
     let a = attacker(&mut w, "ERASER", 0, at(-12, -12));
     (w, a, v)
 }
@@ -70,7 +70,7 @@ fn the_leader_gains_experience_directly_and_by_credit() {
 #[test]
 fn an_untrainable_leader_gets_no_direct_gain() {
     let mut w = world(|r| r.sim.infantry.get_mut("ERASER").unwrap().combat.trainable = Some(false));
-    let v = spawn(&mut w, Kind::Vehicle, "VICT", 1, at(0, 0));
+    let v = spawn(&mut w, Kind::Vehicle, "QUARRY", 1, at(0, 0));
     let a = attacker(&mut w, "ERASER", 0, at(-12, -12));
     erase(&mut w, a, v);
     finish(&mut w, v);
@@ -155,10 +155,10 @@ fn a_refused_hit_still_clears_the_spawner_slots() {
     ] {
         let mut w = world(|r| {
             r.globals.quirks.erasure_refused_hit_side_effects = on;
-            r.sim.vehicles.get_mut("VICT").unwrap().warpable = Some(!refused);
+            r.sim.vehicles.get_mut("QUARRY").unwrap().warpable = Some(!refused);
         });
-        let carrier = spawn(&mut w, Kind::Vehicle, "VICT", 1, at(0, 0));
-        let slot = spawn(&mut w, Kind::Vehicle, "VICT", 1, at(2, 0));
+        let carrier = spawn(&mut w, Kind::Vehicle, "QUARRY", 1, at(0, 0));
+        let slot = spawn(&mut w, Kind::Vehicle, "QUARRY", 1, at(2, 0));
         w.obj_mut(carrier).unwrap().spawn = Some(SpawnController {
             slots: vec![Slot {
                 state: SlotState::Docked,
@@ -183,8 +183,8 @@ fn board_leader(w: &mut World, name: &str, t: ObjectId, c: (i32, i32)) -> Object
 // spec: S-0514 claim 11 and F4 (E8: warp distance 3 cells = 768 leptons: an open-topped leader lets go at the first update whose distance exceeds it, and that update makes no reduction)
 #[test]
 fn an_open_topped_leader_lets_go_beyond_the_warp_distance() {
-    let mut w = world(|r| r.sim.vehicles.get_mut("VICT").unwrap().strength = Some(100_000));
-    let v = spawn(&mut w, Kind::Vehicle, "VICT", 1, at(0, 0));
+    let mut w = world(|r| r.sim.vehicles.get_mut("QUARRY").unwrap().strength = Some(100_000));
+    let v = spawn(&mut w, Kind::Vehicle, "QUARRY", 1, at(0, 0));
     let t = spawn(&mut w, Kind::Vehicle, "OPEN", 0, at(-2, 0));
     let p = board_leader(&mut w, "ERASER", t, (-2, 1));
     erase(&mut w, p, v);
@@ -209,10 +209,10 @@ fn an_open_topped_leader_lets_go_beyond_the_warp_distance() {
 fn a_distant_open_topped_joiner_is_checked_only_without_the_leader_only_quirk() {
     for (leader_only, kept) in [(true, true), (false, false)] {
         let mut w = world(|r| {
-            r.sim.vehicles.get_mut("VICT").unwrap().strength = Some(100_000);
+            r.sim.vehicles.get_mut("QUARRY").unwrap().strength = Some(100_000);
             r.globals.quirks.erasure_distance_leader_only = leader_only;
         });
-        let v = spawn(&mut w, Kind::Vehicle, "VICT", 1, at(0, 0));
+        let v = spawn(&mut w, Kind::Vehicle, "QUARRY", 1, at(0, 0));
         let t = spawn(&mut w, Kind::Vehicle, "OPEN", 0, at(-2, 0));
         let leader = attacker(&mut w, "ERASER", 0, at(-3, 0));
         let joiner = board_leader(&mut w, "ERASER2", t, (-2, 1));
@@ -233,8 +233,8 @@ fn a_distant_open_topped_joiner_is_checked_only_without_the_leader_only_quirk() 
 // spec: S-0308 claim 6 and S-0514 claim 4 (E: a first passenger with a beam hands it to a gunner vehicle, attached or not, and the vehicle carries on the erasure; the last passenger leaving hands it back and the beam lets go, freeing a sole target)
 #[test]
 fn a_gunner_vehicle_carries_the_first_passengers_beam() {
-    let mut w = world(|r| r.sim.vehicles.get_mut("VICT").unwrap().strength = Some(100_000));
-    let v = spawn(&mut w, Kind::Vehicle, "VICT", 1, at(0, 0));
+    let mut w = world(|r| r.sim.vehicles.get_mut("QUARRY").unwrap().strength = Some(100_000));
+    let v = spawn(&mut w, Kind::Vehicle, "QUARRY", 1, at(0, 0));
     let g = spawn(&mut w, Kind::Vehicle, "GUNNER", 0, at(-12, -12));
     let p = attacker(&mut w, "ERASER", 0, at(-12, -11));
     erase(&mut w, p, v);
@@ -254,7 +254,7 @@ fn a_gunner_vehicle_carries_the_first_passengers_beam() {
 // spec: S-0514 claim 18 (E11 part b: a target being erased sparkles on its turns whose global tick number is divisible by 24, 120 leptons farther along each horizontal axis for a vehicle)
 #[test]
 fn a_sparkle_comes_on_every_24th_tick() {
-    let (mut w, a, v) = two(|r| r.sim.vehicles.get_mut("VICT").unwrap().strength = Some(100_000));
+    let (mut w, a, v) = two(|r| r.sim.vehicles.get_mut("QUARRY").unwrap().strength = Some(100_000));
     erase(&mut w, a, v);
     let vp = w.obj(v).unwrap().pos;
     let mut ticks = Vec::new();
@@ -321,7 +321,7 @@ fn an_erased_target_is_immune_to_ordinary_hits() {
 // spec: S-0514 Determinism: the state hash survives a save and load with an erasure in progress
 #[test]
 fn an_erasure_survives_a_save_and_load() {
-    let (mut w, a, v) = two(|r| r.sim.vehicles.get_mut("VICT").unwrap().strength = Some(100_000));
+    let (mut w, a, v) = two(|r| r.sim.vehicles.get_mut("QUARRY").unwrap().strength = Some(100_000));
     erase(&mut w, a, v);
     testkit::run(&mut w, 10);
     let bytes = glasnost_sim::save::save(&w);
@@ -336,9 +336,9 @@ fn an_erasure_survives_a_save_and_load() {
 #[test]
 fn a_temporal_shot_at_a_bunkered_vehicle_erases_its_bunker() {
     let (mut w, a, v) = two(|r| {
-        // VICT armed, so that it is bunker-eligible (S-0606 claim 1), and
+        // QUARRY armed, so that it is bunker-eligible (S-0606 claim 1), and
         // PIT, a 2 × 2 tank bunker with no impassable rows.
-        r.sim.vehicles.get_mut("VICT").unwrap().primary = Some("Gun".into());
+        r.sim.vehicles.get_mut("QUARRY").unwrap().primary = Some("Gun".into());
         let pit = glasnost_rules::sim::BuildingType {
             strength: Some(100),
             foundation: Some([2, 2]),

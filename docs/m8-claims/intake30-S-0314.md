@@ -47,7 +47,7 @@ This intake takes in one spec revision. It answers Q-1876, which intake 18 filed
 - Save format 80 (was 79) and AI game format 42 (was 41): the saved settled state now has three
   values. `No` and `AtDepot` keep the old bool's bytes.
 
-**Tests.** `claims_s0314_naval_hover.rs` (synthetic lake; types SKIMMER, NAVYARD, PLANT, CENTRE and
+**Tests.** `claims_s0314_naval_hover.rs` (synthetic lake; types SKIMMER, NAVALDOCK, PLANT, CENTRE and
 the new BUNKER, a 1 × 1 tank bunker) and `claims_s0314_depot.rs` (the SKIMMER at a land depot).
 Every test runs on synthetic data.
 

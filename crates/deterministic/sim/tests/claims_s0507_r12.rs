@@ -15,8 +15,8 @@ use jump_common::{game, put, step};
 #[test]
 fn a_jumpjet_holder_keeps_its_point_and_commitment() {
     let mut w = game();
-    let v = put(&mut w, "JV", Kind::Vehicle, 0, 0, 0);
-    let t = put(&mut w, "JV", Kind::Vehicle, 0, 10, 0);
+    let v = put(&mut w, "SKYCAR", Kind::Vehicle, 0, 0, 0);
+    let t = put(&mut w, "SKYCAR", Kind::Vehicle, 0, 10, 0);
     assign_destination(&mut w, v, Some(Target::Object(t)));
     step(&mut w);
     step(&mut w);

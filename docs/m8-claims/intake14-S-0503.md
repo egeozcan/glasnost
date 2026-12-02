@@ -46,7 +46,7 @@ Both switches were already on main (7e83a23): `quirks.hover_landing_request_stan
 - Save format 74 → 75, AI game format 35 → 36 (`HoverState::landing_request`).
 
 **Tests.** `crates/deterministic/sim/tests/claims_s0503_r27.rs`, new. It uses synthetic types:
-HOVER, plus the H16 variants HOVA (A), HOVB (B), HOVC (C) and HOVD (D), and HOVE (B with the
+HOVER, plus the H16 variants HOVERA (A), HOVERB (B), HOVERC (C) and HOVERD (D), and HOVE (B with the
 balloon-hover field).
 - `claim_19_midway_drops_d_and_the_path`
 - `claim_19_arrival_tick_and_the_tick_before`
