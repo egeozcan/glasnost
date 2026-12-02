@@ -338,7 +338,13 @@ fn pipe(mut from: TcpStream, mut to: TcpStream, netem: Netem, seed: u64, up: boo
             let mut open = true;
             while open || !held.is_empty() {
                 // Take what was read (without waiting when something is due).
-                wait_for_input(&rx, &mut held, &mut open, Instant::now(), &mut thread::sleep);
+                wait_for_input(
+                    &rx,
+                    &mut held,
+                    &mut open,
+                    Instant::now(),
+                    &mut thread::sleep,
+                );
                 while let Ok(m) = rx.try_recv() {
                     held.push_back(m);
                 }
