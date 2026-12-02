@@ -269,6 +269,27 @@ fn accept(
     }
 }
 
+/// One wait of a writer: takes what the reader sent, waiting at most until
+/// the first held chunk is due (50 ms when none is held). `sleep` is the
+/// wait once the reader is gone.
+fn wait_for_input(
+    rx: &mpsc::Receiver<(Instant, Vec<u8>)>,
+    held: &mut VecDeque<(Instant, Vec<u8>)>,
+    open: &mut bool,
+    now: Instant,
+    _sleep: &mut impl FnMut(Duration),
+) {
+    let timeout = held
+        .front()
+        .map(|(at, _)| at.saturating_duration_since(now))
+        .unwrap_or(Duration::from_millis(50));
+    match rx.recv_timeout(timeout) {
+        Ok(m) => held.push_back(m),
+        Err(mpsc::RecvTimeoutError::Timeout) => {}
+        Err(mpsc::RecvTimeoutError::Disconnected) => *open = false,
+    }
+}
+
 /// One direction: a reader that stamps every chunk with its delivery time,
 /// and a writer that delivers it then.
 fn pipe(mut from: TcpStream, mut to: TcpStream, netem: Netem, seed: u64, up: bool, c: Arc<Counts>) {
@@ -309,15 +330,7 @@ fn pipe(mut from: TcpStream, mut to: TcpStream, netem: Netem, seed: u64, up: boo
             let mut open = true;
             while open || !held.is_empty() {
                 // Take what was read (without waiting when something is due).
-                let timeout = held
-                    .front()
-                    .map(|(at, _)| at.saturating_duration_since(Instant::now()))
-                    .unwrap_or(Duration::from_millis(50));
-                match rx.recv_timeout(timeout) {
-                    Ok(m) => held.push_back(m),
-                    Err(mpsc::RecvTimeoutError::Timeout) => {}
-                    Err(mpsc::RecvTimeoutError::Disconnected) => open = false,
-                }
+                wait_for_input(&rx, &mut held, &mut open, Instant::now(), &mut thread::sleep);
                 while let Ok(m) = rx.try_recv() {
                     held.push_back(m);
                 }
@@ -366,6 +379,32 @@ fn pipe(mut from: TcpStream, mut to: TcpStream, netem: Netem, seed: u64, up: boo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #520: after the reader is gone, a writer with a chunk still held
+    /// waits for it instead of turning its loop without waiting. Counted
+    /// in loop turns over a fake clock that only `sleep` advances.
+    #[test]
+    fn a_writer_without_its_reader_waits_for_a_held_chunk() {
+        let (tx, rx) = mpsc::channel::<(Instant, Vec<u8>)>();
+        drop(tx);
+        let t0 = Instant::now();
+        let mut fake = Duration::ZERO;
+        let mut held: VecDeque<(Instant, Vec<u8>)> = VecDeque::new();
+        held.push_back((t0 + Duration::from_millis(200), vec![1]));
+        let mut open = true;
+        let mut turns = 0u32;
+        while (open || !held.is_empty()) && turns < 1000 {
+            turns += 1;
+            let mut slept = Duration::ZERO;
+            wait_for_input(&rx, &mut held, &mut open, t0 + fake, &mut |d| slept += d);
+            fake += slept;
+            while held.front().is_some_and(|(at, _)| *at <= t0 + fake) {
+                held.pop_front();
+            }
+        }
+        assert!(held.is_empty(), "the chunk was delivered");
+        assert!(turns <= 3, "the loop turned {turns} times in 200 ms");
+    }
 
     /// Bytes pass through in order, late by at least the latency.
     #[test]
