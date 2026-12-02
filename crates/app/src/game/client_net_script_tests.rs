@@ -445,13 +445,8 @@ fn bob_reconnects(wa: &Shared, bob: u8) -> (Client, Shared) {
 /// One round of the scripted relay during Bob's rejoin: Ann's parts of the
 /// game go to Bob, Ann's lockstep messages to Bob (or to `held`, while it
 /// is given), Bob's to Ann; Bob's word that he caught up has the relay ask
-/// Ann to readmit him. Returns Ann's lockstep messages of the round.
-fn rejoin_round(
-    wa: &Shared,
-    wb: &Shared,
-    bob: u8,
-    held: Option<&mut Vec<Vec<u8>>>,
-) -> Vec<Vec<u8>> {
+/// Ann to readmit him. Returns whether Bob said so in the round.
+fn rejoin_round(wa: &Shared, wb: &Shared, bob: u8, held: Option<&mut Vec<Vec<u8>>>) -> bool {
     let (lobby_a, game_a) = take_sent(wa);
     for m in lobby_a {
         if let ToRelay::Snapshot(p) = m {
@@ -459,17 +454,19 @@ fn rejoin_round(
         }
     }
     match held {
-        Some(h) => h.extend(game_a.iter().cloned()),
-        None => wb.borrow_mut().inbox.extend(game_a.iter().cloned()),
+        Some(h) => h.extend(game_a),
+        None => wb.borrow_mut().inbox.extend(game_a),
     }
     let (lobby_b, game_b) = take_sent(wb);
+    let mut caught_up = false;
     for m in lobby_b {
         if m == ToRelay::CaughtUp {
             tell_lockstep(wa, Body::Resume { slot: bob });
+            caught_up = true;
         }
     }
     wa.borrow_mut().inbox.extend(game_b);
-    game_a
+    caught_up
 }
 
 /// #510: a rejoining peer's lockstep session starts at the period of the
@@ -576,4 +573,54 @@ fn a_link_lost_while_the_map_loads_leaves_a_working_multiplayer_screen() {
     let _ = c.frame();
     c.net_menu(NetHit::Back);
     assert_eq!(c.shell.screen, Screen::Menu);
+}
+
+/// #511: a rejoining peer's unpaced catch-up stops at the tick that
+/// readmits it; the ticks after it are live and paced, not run in the same
+/// update with their sounds and the speed's pacing dropped.
+#[test]
+fn a_rejoin_s_catch_up_stops_at_the_tick_that_readmits_it() {
+    let (mut a, wa, bob, mut t) = played_until_bob_drops(40, 3);
+    let (mut b, wb) = bob_reconnects(&wa, bob);
+    // Up to Bob's word that he caught up, every message passes at once.
+    loop {
+        t += 4;
+        a.update(t);
+        b.update(t);
+        run_start(&mut b);
+        if rejoin_round(&wa, &wb, bob, None) {
+            break;
+        }
+        assert!(t < 240_000, "Bob catches up");
+    }
+    // Ann's messages to Bob are then held a while, readmitting frame and
+    // live frames after it, and come to him in one batch.
+    let mut held = Vec::new();
+    let until = t + 1_000;
+    while t < until {
+        t += 4;
+        a.update(t);
+        rejoin_round(&wa, &wb, bob, Some(&mut held));
+    }
+    let f = resume_frame(&held, bob).expect("Ann's frames readmit Bob");
+    assert!(
+        frames_in(&held) > f + 1,
+        "the batch carries live frames after the readmitting one ({} frames, readmitted at {f})",
+        frames_in(&held)
+    );
+    let ran = lockstep_of(&b).unwrap().ran();
+    assert!(
+        f + 1 - ran < 10, // nocite: our own netcode (the client's catch-up runs at most 10 ticks an update)
+        "the readmitting tick is within one update's catch-up ({ran} run, {f})"
+    );
+    wb.borrow_mut().inbox.extend(held);
+    t += 4;
+    b.update(t);
+    let ls = lockstep_of(&b).unwrap();
+    assert!(!ls.catching_up(), "the batch readmits Bob");
+    assert_eq!(
+        ls.ran(),
+        f + 1,
+        "the catch-up ends with the readmitting tick"
+    );
 }
