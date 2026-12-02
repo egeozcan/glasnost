@@ -1285,6 +1285,29 @@ mod tests {
         s.split_whitespace().map(str::to_string).collect()
     }
 
+    /// #517: the default trouble is spread over the run, never all at
+    /// second 0, however short or open-ended the soak.
+    #[test]
+    fn the_default_trouble_is_spread_over_a_short_or_open_soak() {
+        // The long soak keeps its schedule: a sixth apart.
+        let t = default_trouble(180);
+        assert_eq!(t.iter().map(|x| x.0).collect::<Vec<_>>(), [30, 60, 90, 120]);
+        // Open-ended (play to a winner) and short ones (`--ticks 300`).
+        for secs in [0, 4, 5, 11] {
+            let t = default_trouble(secs);
+            assert_eq!(t.len(), 4);
+            assert!(t[0].0 > 0, "secs {secs}: {t:?}");
+            for w in t.windows(2) {
+                assert!(w[1].0 >= w[0].0 + 2, "secs {secs}: {t:?}");
+            }
+        }
+        // With neither --minutes nor --ticks, through `parse`.
+        let s = parse(&args("--headless bin --synthetic")).expect("parses");
+        assert!(s.trouble.iter().all(|x| x.0 > 0), "{:?}", s.trouble);
+        let s = parse(&args("--headless bin --synthetic --ticks 300")).expect("parses");
+        assert!(s.trouble.iter().all(|x| x.0 > 0), "{:?}", s.trouble);
+    }
+
     #[test]
     fn a_split_half_parses() {
         let s = parse(&args(
