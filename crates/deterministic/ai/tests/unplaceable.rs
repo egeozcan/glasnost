@@ -17,7 +17,7 @@ use glasnost_sim::world::{HouseId, World};
 const TOO_TALL: [i32; 2] = [2, fixture::SIZE * 2 + 1];
 
 /// The skirmish rules with a building `TALL` no cell takes and a 1 × 1
-/// defence `DEFX`; with `pill_too_tall` the infantry factory PARADEGROUND takes no
+/// defence `GUARDIANX`; with `pill_too_tall` the infantry factory PARADEGROUND takes no
 /// cell either.
 fn rules(pill_too_tall: bool) -> Arc<SimRules> {
     let mut r = fixture::ruleset();
@@ -26,8 +26,8 @@ fn rules(pill_too_tall: bool) -> Arc<SimRules> {
     r.sim.buildings.insert("TALL".into(), tall);
     let mut defx = fixture::building(1, 1, 100, 0);
     defx.defense = Some(true);
-    r.sim.buildings.insert("DEFX".into(), defx);
-    for n in ["TALL", "DEFX"] {
+    r.sim.buildings.insert("GUARDIANX".into(), defx);
+    for n in ["TALL", "GUARDIANX"] {
         r.registries
             .entry("buildings".into())
             .or_default()
@@ -156,13 +156,16 @@ fn a_done_building_with_no_cell_gives_way() {
 #[test]
 fn a_done_defence_is_placed_beside_a_stuck_building() {
     let mut g = tall_done();
-    let defx = building(&g.world, "DEFX");
+    let defx = building(&g.world, "GUARDIANX");
     g.issue(HouseId(0), Order::Build { what: defx });
     let end = g.world.tick + 600;
-    while g.world.tick < end && standing(&g.world, "DEFX") == 0 {
+    while g.world.tick < end && standing(&g.world, "GUARDIANX") == 0 {
         g.step();
     }
-    assert!(standing(&g.world, "DEFX") > 0, "the defence is not placed");
+    assert!(
+        standing(&g.world, "GUARDIANX") > 0,
+        "the defence is not placed"
+    );
 }
 
 // design: own AI (#40): an infantry factory no cell takes does not hold up the war factory (the base role whose types have no cell was wanted for ever, and nothing else was built).

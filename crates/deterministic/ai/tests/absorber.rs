@@ -22,8 +22,8 @@ fn d(s: &str) -> Decimal {
     Decimal(s.into())
 }
 
-/// The fixture's rules with BIOR (a 2 × 2 infantry absorber for `cap`,
-/// size limit 1, power 50, extra power 20), BIOD (BIOR with a drain of
+/// The fixture's rules with BIOREACTORR (a 2 × 2 infantry absorber for `cap`,
+/// size limit 1, power 50, extra power 20), BIOREACTORD (BIOREACTORR with a drain of
 /// 500), the engineer ENGINEER, and the controller CLONE (weapon RAY with the
 /// takeover warhead MIND), all beyond the sidebar's tech level.
 fn rules(cap: i32) -> Arc<SimRules> {
@@ -31,7 +31,7 @@ fn rules(cap: i32) -> Arc<SimRules> {
     let reg = |r: &mut glasnost_rules::schema::Ruleset, k: &str, n: &str| {
         r.registries.entry(k.into()).or_default().push(n.into());
     };
-    for (name, power) in [("BIOR", 50), ("BIOD", -500)] {
+    for (name, power) in [("BIOREACTORR", 50), ("BIOREACTORD", -500)] {
         let mut b = fixture::building(2, 2, 600, power);
         b.infantry_absorb = Some(true);
         b.passengers = Some(cap);
@@ -146,7 +146,7 @@ fn brain(w: &World) -> Brain {
 #[test]
 fn sends_spare_infantry_beyond_the_ones_kept() {
     let g = game(10);
-    let (w, b, u) = scene(&g, "BIOR", "WALKER", KEEP + 2);
+    let (w, b, u) = scene(&g, "BIOREACTORR", "WALKER", KEEP + 2);
     let (out, drain) = glasnost_sim::econ::power::totals(&w, HouseId(0));
     assert!(out > drain, "power to spare: {out} {drain}");
     let mut br = brain(&w);
@@ -163,7 +163,7 @@ fn sends_spare_infantry_beyond_the_ones_kept() {
 #[test]
 fn keeps_its_infantry_when_power_is_enough() {
     let g = game(10);
-    let (w, b, u) = scene(&g, "BIOR", "WALKER", KEEP);
+    let (w, b, u) = scene(&g, "BIOREACTORR", "WALKER", KEEP);
     let mut br = brain(&w);
     let orders = br.think(&w);
     assert!(
@@ -177,7 +177,7 @@ fn keeps_its_infantry_when_power_is_enough() {
 #[test]
 fn short_of_power_sends_them_all_the_room_permitting() {
     let g = game(2);
-    let (w, b, u) = scene(&g, "BIOD", "WALKER", 3);
+    let (w, b, u) = scene(&g, "BIOREACTORD", "WALKER", 3);
     let (out, drain) = glasnost_sim::econ::power::totals(&w, HouseId(0));
     assert!(out <= drain, "short of power: {out} {drain}");
     let mut br = brain(&w);
@@ -193,7 +193,7 @@ fn short_of_power_sends_them_all_the_room_permitting() {
 #[test]
 fn a_blackout_does_not_send_the_kept_infantry_in() {
     let g = game(10);
-    let (mut w, b, u) = scene(&g, "BIOR", "WALKER", KEEP + 2);
+    let (mut w, b, u) = scene(&g, "BIOREACTORR", "WALKER", KEEP + 2);
     assert!(!glasnost_ai::power::short(&w, HouseId(0)), "power to spare");
     glasnost_sim::econ::power::start_blackout(&mut w, HouseId(0), 1000);
     testkit::run(&mut w, 1);
@@ -215,7 +215,7 @@ fn a_blackout_does_not_send_the_kept_infantry_in() {
 #[test]
 fn engineers_are_kept() {
     let g = game(10);
-    let (w, b, u) = scene(&g, "BIOD", "ENGINEER", 3);
+    let (w, b, u) = scene(&g, "BIOREACTORD", "ENGINEER", 3);
     let mut br = brain(&w);
     let orders = br.think(&w);
     assert!(
@@ -228,7 +228,7 @@ fn engineers_are_kept() {
 #[test]
 fn slaves_are_kept() {
     let g = game(10);
-    let (mut w, b, u) = scene(&g, "BIOR", "WALKER", KEEP + 2);
+    let (mut w, b, u) = scene(&g, "BIOREACTORR", "WALKER", KEEP + 2);
     let master = u[0];
     for &x in &u[KEEP..] {
         w.obj_mut(x).unwrap().econ.slave = Some(glasnost_sim::econ::slaves::SlaveState {
@@ -251,7 +251,7 @@ fn slaves_are_kept() {
 #[test]
 fn a_controlled_enemy_is_sent_in() {
     let g = game(10);
-    let (mut w, b, u) = scene(&g, "BIOR", "CLONE", 1);
+    let (mut w, b, u) = scene(&g, "BIOREACTORR", "CLONE", 1);
     let h = home(&w);
     let foe = testkit::spawn(
         &mut w,
@@ -279,7 +279,7 @@ fn a_controlled_enemy_is_sent_in() {
 #[test]
 fn a_dominated_infantry_unit_counts_as_own() {
     let g = game(10);
-    let (mut w, b, _) = scene(&g, "BIOR", "WALKER", 0);
+    let (mut w, b, _) = scene(&g, "BIOREACTORR", "WALKER", 0);
     let h = home(&w);
     let taken = testkit::spawn(
         &mut w,
@@ -307,7 +307,7 @@ fn a_dominated_infantry_unit_counts_as_own() {
 #[test]
 fn controllers_are_kept() {
     let g = game(10);
-    let (w, b, u) = scene(&g, "BIOD", "CLONE", 3);
+    let (w, b, u) = scene(&g, "BIOREACTORD", "CLONE", 3);
     let mut br = brain(&w);
     let orders = br.think(&w);
     assert!(
@@ -320,7 +320,7 @@ fn controllers_are_kept() {
 #[test]
 fn a_unit_waiting_in_line_is_not_sent_again() {
     let g = game(10);
-    let (mut w, b, u) = scene(&g, "BIOD", "WALKER", 2);
+    let (mut w, b, u) = scene(&g, "BIOREACTORD", "WALKER", 2);
     let mut br = brain(&w);
     let orders = br.think(&w);
     assert_eq!(
@@ -357,7 +357,7 @@ fn a_unit_waiting_in_line_is_not_sent_again() {
 #[test]
 fn a_stalled_entrant_is_sent_again() {
     let g = game(10);
-    let (mut w, b, u) = scene(&g, "BIOD", "WALKER", 2);
+    let (mut w, b, u) = scene(&g, "BIOREACTORD", "WALKER", 2);
     let orders = brain(&w).think(&w);
     for o in orders {
         glasnost_sim::orders::issue(&mut w, HouseId(0), o);
@@ -387,12 +387,12 @@ fn a_stalled_entrant_is_sent_again() {
 #[test]
 fn a_refusing_nearest_absorber_does_not_block_the_others() {
     let g = game(10);
-    let (mut w, near, u) = scene(&g, "BIOD", "WALKER", 1);
+    let (mut w, near, u) = scene(&g, "BIOREACTORD", "WALKER", 1);
     let h = home(&w);
     let far = testkit::spawn(
         &mut w,
         Kind::Building,
-        "BIOD",
+        "BIOREACTORD",
         0,
         CellXY::new(h.x + 6, h.y + 6),
         0,
@@ -417,7 +417,7 @@ fn a_refusing_nearest_absorber_does_not_block_the_others() {
 #[test]
 fn a_resent_stalled_entrant_takes_its_room() {
     let g = game(2);
-    let (mut w, b, u) = scene(&g, "BIOD", "WALKER", 2);
+    let (mut w, b, u) = scene(&g, "BIOREACTORD", "WALKER", 2);
     let orders = brain(&w).think(&w);
     for o in orders {
         glasnost_sim::orders::issue(&mut w, HouseId(0), o);

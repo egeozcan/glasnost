@@ -14,12 +14,12 @@ use glasnost_sim::world::{HouseId, World};
 /// The kinds under test: the invented type and building names, and the
 /// kind word the type carries (S-0512 claim 24).
 const KINDS: [(&str, &str, &str); 8] = [
-    ("MSL", "MSLB", "MultiMissile"),
-    ("STM", "STMB", "LightningStorm"),
+    ("MISSILEBASE", "MISSILEBASEB", "MultiMissile"),
+    ("STORMBASE", "STORMBASEB", "LightningStorm"),
     ("IRON", "IRNB", "IronCurtain"),
-    ("SHLD", "SHDB", "ForceShield"),
+    ("SHIELDER", "SHIELDBASE", "ForceShield"),
     ("SPYW", "SUBSTATION", "SpyPlane"),
-    ("CHRN", "CHRB", "ChronoSphere"),
+    ("CHRONOGATE", "CHRB", "ChronoSphere"),
     ("DROP", "DRPB", "ParaDrop"),
     ("AMER", "AMDB", "AmerParaDrop"),
 ];
@@ -62,9 +62,9 @@ fn rules(kinds: &[usize], blocked: bool) -> std::sync::Arc<glasnost_sim::rules::
                 ..Default::default()
             };
             warp.pre_click = None;
-            r.sim.superweapons.insert("CHWP".into(), warp);
-            reg(&mut r, "superweapons", "CHWP");
-            second = Some("CHWP");
+            r.sim.superweapons.insert("CHRONOWARP".into(), warp);
+            reg(&mut r, "superweapons", "CHRONOWARP");
+            second = Some("CHRONOWARP");
         }
         r.sim.superweapons.insert(sw.into(), t);
         reg(&mut r, "superweapons", sw);
@@ -72,7 +72,7 @@ fn rules(kinds: &[usize], blocked: bool) -> std::sync::Arc<glasnost_sim::rules::
         b.econ.super_weapon = Some(sw.into());
         b.econ.super_weapon2 = second.map(Into::into);
         if blocked {
-            b.econ.prerequisite = Some(vec!["TCHB".into()]);
+            b.econ.prerequisite = Some(vec!["TECHNOBASE".into()]);
         }
         r.sim.buildings.insert(giver.into(), b);
         reg(&mut r, "buildings", giver);
@@ -82,8 +82,8 @@ fn rules(kinds: &[usize], blocked: bool) -> std::sync::Arc<glasnost_sim::rules::
         // building's prerequisite.
         r.sim
             .buildings
-            .insert("TCHB".into(), fixture::building(2, 2, 300, -10));
-        reg(&mut r, "buildings", "TCHB");
+            .insert("TECHNOBASE".into(), fixture::building(2, 2, 300, -10));
+        reg(&mut r, "buildings", "TECHNOBASE");
     }
     std::sync::Arc::new(glasnost_sim::rules::SimRules::new(&r, "synthetic-sw-build"))
 }
@@ -147,7 +147,7 @@ fn climbs_to_a_blocked_giving_building() {
         && (0..2).all(|h| count(&g.world, h, giver) == 0)
     {
         g.step();
-        if tech_at.is_none() && (0..2).any(|h| count(&g.world, h, "TCHB") > 0) {
+        if tech_at.is_none() && (0..2).any(|h| count(&g.world, h, "TECHNOBASE") > 0) {
             tech_at = Some(g.world.tick);
         }
     }

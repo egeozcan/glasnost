@@ -1,9 +1,9 @@
 //! #454: an AI house's spy disguises before it infiltrates. The synthetic
 //! skirmish with invented types (test data of our own): SPYD, a spy whose
-//! weapon DISGW has the disguise-flag warhead DISGH (S-0516 claim 31);
+//! weapon DISGUISEGUN has the disguise-flag warhead DISGUISEHEAD (S-0516 claim 31);
 //! SPY, a spy with no weapon; SPYP, a spy that disguises permanently
 //! (S-0516 claim 32); PAWN, unarmed infantry; SUBSTATION, a building a spy
-//! enters for its power (S-0510); DETB, a building that detects disguises
+//! enters for its power (S-0510); DETECTORBASE, a building that detects disguises
 //! within three cells (S-0516 claim 40).
 
 use std::sync::Arc;
@@ -28,7 +28,7 @@ use glasnost_sim::world::{AiDifficulty, AiSeat, HouseId, ObjectId, Pos, Target, 
 
 const ALPHA: HouseId = HouseId(0);
 
-/// The detection range of DETB, in cells.
+/// The detection range of DETECTORBASE, in cells.
 const DETECT: i32 = 3; // nocite: test data of our own
 
 fn d(s: &str) -> Decimal {
@@ -60,7 +60,7 @@ fn rules() -> Arc<SimRules> {
         r.registries.entry(k.into()).or_default().push(n.into());
     };
     r.sim.warheads.insert(
-        "DISGH".into(),
+        "DISGUISEHEAD".into(),
         WarheadType {
             makes_disguise: Some(true),
             verses: Some(vec![d("1"); 11]),
@@ -68,18 +68,20 @@ fn rules() -> Arc<SimRules> {
         },
     );
     r.sim.weapons.insert(
-        "DISGW".into(),
+        "DISGUISEGUN".into(),
         WeaponType {
             damage: Some(1),
             rof: Some(30),
             range: Some(d("3")),
             speed: Some(100),
             projectile: Some("Bullet".into()),
-            warhead: Some("DISGH".into()),
+            warhead: Some("DISGUISEHEAD".into()),
             ..Default::default()
         },
     );
-    r.sim.infantry.insert("SPYD".into(), spy(Some("DISGW")));
+    r.sim
+        .infantry
+        .insert("SPYD".into(), spy(Some("DISGUISEGUN")));
     reg(&mut r, "infantry", "SPYD");
     let mut plain = spy(None);
     plain.combat.can_disguise = None;
@@ -120,8 +122,8 @@ fn rules() -> Arc<SimRules> {
         ..Default::default()
     };
     det.combat.detect_disguise = Some(true);
-    r.sim.buildings.insert("DETB".into(), det);
-    reg(&mut r, "buildings", "DETB");
+    r.sim.buildings.insert("DETECTORBASE".into(), det);
+    reg(&mut r, "buildings", "DETECTORBASE");
     r.sim.general.allied_disguise = Some("PAWN".into());
     r.sim.general.soviet_disguise = Some("PAWN".into());
     r.sim.general.third_disguise = Some("PAWN".into());
@@ -235,7 +237,7 @@ fn line(a: CellXY, b: CellXY) -> Vec<CellXY> {
         .collect()
 }
 
-/// Whether DETB at `det` covers cell `c` (S-0516 claim 40 and Terms: the
+/// Whether DETECTORBASE at `det` covers cell `c` (S-0516 claim 40 and Terms: the
 /// sensor disc of its range around its centre cell).
 fn covered(det: CellXY, c: CellXY) -> bool {
     glasnost_sim::cloak::sensor_disc(DETECT)
@@ -248,7 +250,7 @@ fn covered(det: CellXY, c: CellXY) -> bool {
 fn a_spy_disguises_as_the_victims_infantry_first() {
     let g = ready();
     let (mut w, s, b) = scene(&g, "SPYD");
-    // Out of the reach of DISGW, so the spy does not acquire it by itself (S-0309), but shown to house 0.
+    // Out of the reach of DISGUISEGUN, so the spy does not acquire it by itself (S-0309), but shown to house 0.
     let p = pawn(&mut w, 2, -14);
     let shown = at(home_of(&w), 2, -14);
     reveal(&mut w, shown);
@@ -354,7 +356,7 @@ fn a_disguised_spy_goes_round_a_seen_detector() {
     let (mut w, s, b) = scene(&g, "SPYD");
     let home = home_of(&w);
     let det = at(home, 7, -8);
-    testkit::spawn(&mut w, Kind::Building, "DETB", 1, det, 0);
+    testkit::spawn(&mut w, Kind::Building, "DETECTORBASE", 1, det, 0);
     reveal(&mut w, det);
     disguise_as_victim(&mut w, s);
     run_to_think(&mut w, 2);
@@ -521,7 +523,7 @@ fn a_spy_avoids_only_detectors_it_sees() {
         .find(|&c| !shroud::explored(&w, ALPHA, c) && w.cells.usable(c))
         .expect("an unexplored cell on the spy's way");
     let place = |o: &mut World| {
-        testkit::spawn(o, Kind::Building, "DETB", 1, hidden, 0);
+        testkit::spawn(o, Kind::Building, "DETECTORBASE", 1, hidden, 0);
     };
     same_orders(&w, |o: &mut World| {
         place(o);

@@ -32,10 +32,10 @@ fn spin_fields(c: &mut CombatFields) {
 }
 
 /// The fixture's rules with the weapon SPIN (range 8); the gattling
-/// vehicle GATG (slots only, no primary weapon) and its plain twin PLAIN
+/// vehicle GATLINGGUN (slots only, no primary weapon) and its plain twin PLAIN
 /// (SPIN as primary), PLAIN beyond the sidebar's tech level; the unarmed
-/// sturdy vehicle DUMMY; and the gattling defence GDEF (1 × 1). GATG and
-/// GDEF are buildable when `buildable`.
+/// sturdy vehicle DUMMY; and the gattling defence GATLINGDEFENCE (1 × 1). GATLINGGUN and
+/// GATLINGDEFENCE are buildable when `buildable`.
 fn rules(buildable: bool) -> Arc<SimRules> {
     let mut r = fixture::ruleset();
     let reg = |r: &mut glasnost_rules::schema::Ruleset, k: &str, n: &str| {
@@ -68,7 +68,7 @@ fn rules(buildable: bool) -> Arc<SimRules> {
     dummy.primary = None;
     dummy.strength = Some(30000);
     dummy.tech_level = Some(99);
-    for (n, t) in [("GATG", g), ("PLAIN", plain), ("DUMMY", dummy)] {
+    for (n, t) in [("GATLINGGUN", g), ("PLAIN", plain), ("DUMMY", dummy)] {
         r.sim.vehicles.insert(n.into(), t);
         reg(&mut r, "vehicles", n);
     }
@@ -78,8 +78,8 @@ fn rules(buildable: bool) -> Arc<SimRules> {
     if !buildable {
         b.tech_level = Some(99);
     }
-    r.sim.buildings.insert("GDEF".into(), b);
-    reg(&mut r, "buildings", "GDEF");
+    r.sim.buildings.insert("GATLINGDEFENCE".into(), b);
+    reg(&mut r, "buildings", "GATLINGDEFENCE");
     Arc::new(SimRules::new(&r, "synthetic-gattling"))
 }
 
@@ -155,7 +155,7 @@ fn attack_of(orders: &[Order], who: ObjectId) -> Option<ObjectId> {
 #[test]
 fn a_firing_gattling_keeps_its_target() {
     let g = game(rules(false));
-    let (w, u, a, _) = scene(g, "GATG");
+    let (w, u, a, _) = scene(g, "GATLINGGUN");
     assert_eq!(w.obj(u).unwrap().target, Some(Target::Object(a)));
     assert!(
         gattling::spin(&w, u).value > 0,
@@ -206,11 +206,14 @@ fn vehicles(w: &World, h: u8, name: &str) -> usize {
 fn builds_gattling_defences() {
     let mut g = game(rules(true));
     let wanted = glasnost_ai::gattling::DEFENCES_WANTED;
-    while g.world.tick < 20_000 && g.outcome().is_none() && count(&g.world, 0, "GDEF") < wanted {
+    while g.world.tick < 20_000
+        && g.outcome().is_none()
+        && count(&g.world, 0, "GATLINGDEFENCE") < wanted
+    {
         g.step();
     }
     assert_eq!(
-        count(&g.world, 0, "GDEF"),
+        count(&g.world, 0, "GATLINGDEFENCE"),
         wanted,
         "by tick {}",
         g.world.tick
@@ -222,14 +225,14 @@ fn builds_gattling_defences() {
     );
     // The vehicle line builds the harvesters a large field keeps first
     // (M7b AI audit), so the gattling vehicle may come later.
-    let gatg = |w: &World| (0..2).map(|h| vehicles(w, h, "GATG")).sum::<usize>();
+    let gatg = |w: &World| (0..2).map(|h| vehicles(w, h, "GATLINGGUN")).sum::<usize>();
     let until = g.world.tick + 9000;
     while g.world.tick < until && g.outcome().is_none() && gatg(&g.world) == 0 {
         g.step();
-        assert!(count(&g.world, 0, "GDEF") <= wanted);
+        assert!(count(&g.world, 0, "GATLINGDEFENCE") <= wanted);
     }
     let built = gatg(&g.world);
-    assert!(built > 0, "no GATG built by tick {}", g.world.tick);
+    assert!(built > 0, "no GATLINGGUN built by tick {}", g.world.tick);
 }
 
 // PLAN §4.7: no gattling defence when the house cannot build one.
@@ -239,7 +242,7 @@ fn no_defence_when_not_buildable() {
     for _ in 0..6000 {
         g.step();
     }
-    assert_eq!(count(&g.world, 0, "GDEF"), 0);
+    assert_eq!(count(&g.world, 0, "GATLINGDEFENCE"), 0);
     assert!(
         g.special_uses()
             .iter()

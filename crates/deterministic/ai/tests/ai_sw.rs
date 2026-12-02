@@ -17,9 +17,9 @@ use glasnost_sim::testkit;
 use glasnost_sim::world::{HouseId, World};
 
 /// The skirmish ruleset with one superweapon type per kind word and the
-/// building that gives it (test data of our own): STRM, IRON, SHLD, SPYW,
-/// CHRN (first stage, linked) and CHWP (second stage), the giving buildings
-/// STRMB, IRONB, SHLDB, SUBSTATION and CHRNB (both teleport stages), none of which a
+/// building that gives it (test data of our own): STORMER, IRON, SHIELDER, SPYW,
+/// CHRONOGATE (first stage, linked) and CHRONOWARP (second stage), the giving buildings
+/// STORMERB, IRONB, SHIELDERB, SUBSTATION and CHRONOGATEB (both teleport stages), none of which a
 /// house can build. Every charge time is 0.1 minutes and none depends on
 /// power.
 fn rules() -> std::sync::Arc<glasnost_sim::rules::SimRules> {
@@ -40,12 +40,12 @@ fn rules() -> std::sync::Arc<glasnost_sim::rules::SimRules> {
     chwp.post_click = Some(true);
     chwp.pre_dependent = Some("ChronoSphere".into());
     for (n, t) in [
-        ("STRM", sw("LightningStorm", "LightningStorm")),
+        ("STORMER", sw("LightningStorm", "LightningStorm")),
         ("IRON", sw("IronCurtain", "IronCurtain")),
-        ("SHLD", sw("ForceShield", "ForceShield")),
+        ("SHIELDER", sw("ForceShield", "ForceShield")),
         ("SPYW", sw("SpyPlane", "SpyPlane")),
-        ("CHRN", chrn),
-        ("CHWP", chwp),
+        ("CHRONOGATE", chrn),
+        ("CHRONOWARP", chwp),
     ] {
         r.sim.superweapons.insert(n.into(), t);
         reg(&mut r, "superweapons", n);
@@ -61,11 +61,11 @@ fn rules() -> std::sync::Arc<glasnost_sim::rules::SimRules> {
         x
     };
     for (n, b) in [
-        ("STRMB", giver("STRM", None)),
+        ("STORMERB", giver("STORMER", None)),
         ("IRONB", giver("IRON", None)),
-        ("SHLDB", giver("SHLD", None)),
+        ("SHIELDERB", giver("SHIELDER", None)),
         ("SUBSTATION", giver("SPYW", None)),
-        ("CHRNB", giver("CHRN", Some("CHWP"))),
+        ("CHRONOGATEB", giver("CHRONOGATE", Some("CHRONOWARP"))),
     ] {
         r.sim.buildings.insert(n.into(), b);
         reg(&mut r, "buildings", n);
@@ -331,11 +331,11 @@ fn curtains_a_building_under_attack() {
 // A force shield goes on buildings with a seen enemy at them.
 #[test]
 fn shields_buildings_with_an_enemy_at_them() {
-    let (g, yard) = ready("SHLDB");
+    let (g, yard) = ready("SHIELDERB");
     let mut w = g.world.clone();
     glasnost_sim::tick::step(&mut w);
     assert!(
-        fires(&think(&w), "SHLD", &w).is_empty(),
+        fires(&think(&w), "SHIELDER", &w).is_empty(),
         "no enemy, no shield"
     );
     let b = spot(yard, 12, 12);
@@ -343,7 +343,7 @@ fn shields_buildings_with_an_enemy_at_them() {
     testkit::spawn(&mut w, Kind::Building, "PARADEGROUND", 0, spot(b, 1, 1), 0);
     testkit::spawn(&mut w, Kind::Infantry, "WALKER", 1, spot(b, 6, 0), 0);
     glasnost_sim::tick::step(&mut w);
-    let cells = fires(&think(&w), "SHLD", &w);
+    let cells = fires(&think(&w), "SHIELDER", &w);
     assert_eq!(cells.len(), 1, "one shield order: {cells:?}");
     let c = cells[0];
     assert!(
@@ -355,14 +355,14 @@ fn shields_buildings_with_an_enemy_at_them() {
 // S-0513 claim 31 and F3 (M7b AI audit): the shield takes the buildings of the house within its radius of the target cell, so two buildings with a gap between them are shielded together.
 #[test]
 fn shields_buildings_with_a_gap_between_them() {
-    let (g, yard) = ready("SHLDB");
+    let (g, yard) = ready("SHIELDERB");
     let mut w = g.world.clone();
     let b = spot(yard, 12, 12);
     testkit::spawn(&mut w, Kind::Building, "POWERPLANT", 0, b, 0);
     testkit::spawn(&mut w, Kind::Building, "PARADEGROUND", 0, spot(b, 5, 0), 0);
     testkit::spawn(&mut w, Kind::Infantry, "WALKER", 1, spot(b, 8, 0), 0);
     glasnost_sim::tick::step(&mut w);
-    let cells = fires(&think(&w), "SHLD", &w);
+    let cells = fires(&think(&w), "SHIELDER", &w);
     assert_eq!(cells.len(), 1, "one shield order: {cells:?}");
 }
 
@@ -387,7 +387,7 @@ fn sends_the_spy_plane_at_the_enemy() {
 // two tanks too); the iron curtain wants three and a fight.
 #[test]
 fn teleports_a_pair_of_vehicles() {
-    let (g, yard) = ready("CHRNB");
+    let (g, yard) = ready("CHRONOGATEB");
     let c = spot(yard, 10, 8);
     let mut w = g.world.clone();
     for (dx, dy) in [(0, 0), (1, 0)] {
@@ -402,7 +402,7 @@ fn teleports_a_pair_of_vehicles() {
     }
     glasnost_sim::tick::step(&mut w);
     assert_eq!(
-        fires(&think(&w), "CHRN", &w),
+        fires(&think(&w), "CHRONOGATE", &w),
         vec![c],
         "the first stage on the pair"
     );
@@ -412,24 +412,25 @@ fn teleports_a_pair_of_vehicles() {
 // stage (only once a source is held) on a free block next to the enemy base.
 #[test]
 fn teleports_a_group_to_the_enemy_base() {
-    let (g, yard) = ready("CHRNB");
+    let (g, yard) = ready("CHRONOGATEB");
     let c = spot(yard, 10, 8);
     let mut w = g.world.clone();
     glasnost_sim::tick::step(&mut w);
     assert!(
-        fires(&think(&w), "CHRN", &w).is_empty() && fires(&think(&w), "CHWP", &w).is_empty(),
+        fires(&think(&w), "CHRONOGATE", &w).is_empty()
+            && fires(&think(&w), "CHRONOWARP", &w).is_empty(),
         "no group, no teleport"
     );
     group(&mut w, c);
     glasnost_sim::tick::step(&mut w);
     let orders = think(&w);
     assert_eq!(
-        fires(&orders, "CHRN", &w),
+        fires(&orders, "CHRONOGATE", &w),
         vec![c],
         "the first stage on the group"
     );
     assert!(
-        fires(&orders, "CHWP", &w).is_empty(),
+        fires(&orders, "CHRONOWARP", &w).is_empty(),
         "no second stage without a source"
     );
     for o in orders {
@@ -440,10 +441,10 @@ fn teleports_a_group_to_the_enemy_base() {
     }
     let orders = think(&w);
     assert!(
-        fires(&orders, "CHRN", &w).is_empty(),
+        fires(&orders, "CHRONOGATE", &w).is_empty(),
         "the source is held: no new pick"
     );
-    let dest = fires(&orders, "CHWP", &w);
+    let dest = fires(&orders, "CHRONOWARP", &w);
     assert_eq!(dest.len(), 1, "the second stage: {dest:?}");
     let starts = glasnost_ai::skirmish::start_cells(&fixture::map());
     assert!(
@@ -458,13 +459,13 @@ fn teleports_a_group_to_the_enemy_base() {
 /// The teleport ready with a source picked on a group at `c` (the first
 /// stage's order issued and 200 ticks run).
 fn picked(c_at: (i32, i32)) -> (World, CellXY) {
-    let (g, yard) = ready("CHRNB");
+    let (g, yard) = ready("CHRONOGATEB");
     let c = spot(yard, c_at.0, c_at.1);
     let mut w = g.world.clone();
     group(&mut w, c);
     glasnost_sim::tick::step(&mut w);
     let orders = think(&w);
-    assert_eq!(fires(&orders, "CHRN", &w), vec![c], "the first stage");
+    assert_eq!(fires(&orders, "CHRONOGATE", &w), vec![c], "the first stage");
     for o in orders {
         glasnost_sim::orders::issue(&mut w, HouseId(0), o);
     }
@@ -479,7 +480,11 @@ fn picked(c_at: (i32, i32)) -> (World, CellXY) {
 fn fires_the_second_stage_once_per_pick() {
     let (mut w, _) = picked((10, 8));
     let orders = think(&w);
-    assert_eq!(fires(&orders, "CHWP", &w).len(), 1, "the second stage");
+    assert_eq!(
+        fires(&orders, "CHRONOWARP", &w).len(),
+        1,
+        "the second stage"
+    );
     // The second stage consumes the source selection (S-0512 claim 10); the
     // first stage's record keeps the source cell it last picked.
     for i in 0..w.rules().superweapons.types.len() as u32 {
@@ -491,7 +496,7 @@ fn fires_the_second_stage_once_per_pick() {
         glasnost_sim::tick::step(&mut w);
         let again = think(&w);
         assert!(
-            fires(&again, "CHWP", &w).is_empty(),
+            fires(&again, "CHRONOWARP", &w).is_empty(),
             "no second stage without a new pick at tick {}",
             w.tick
         );
@@ -518,10 +523,10 @@ fn picks_again_when_the_group_has_left_the_source() {
     glasnost_sim::tick::step(&mut w);
     let orders = think(&w);
     assert!(
-        fires(&orders, "CHWP", &w).is_empty(),
+        fires(&orders, "CHRONOWARP", &w).is_empty(),
         "no teleport from a source the group has left"
     );
-    assert_eq!(fires(&orders, "CHRN", &w), vec![moved], "a new pick");
+    assert_eq!(fires(&orders, "CHRONOGATE", &w), vec![moved], "a new pick");
 }
 
 /// Cloaks unit `id` fully (S-0516 Terms) and checks house 0 does not
@@ -534,7 +539,7 @@ fn cloak(w: &mut World, id: glasnost_sim::world::ObjectId) {
 // design: own AI (#38) and S-0513 claim 34 (the teleport leaves a protected object in place): a group of the house's vehicles under its iron curtain is not picked as a teleport source.
 #[test]
 fn does_not_teleport_a_curtained_group() {
-    let (g, yard) = ready("CHRNB");
+    let (g, yard) = ready("CHRONOGATEB");
     let c = spot(yard, 10, 8);
     let mut w = g.world.clone();
     group(&mut w, c);
@@ -559,7 +564,7 @@ fn does_not_teleport_a_curtained_group() {
     }
     let orders = think(&w);
     assert!(
-        fires(&orders, "CHRN", &w).is_empty(),
+        fires(&orders, "CHRONOGATE", &w).is_empty(),
         "no first stage on a curtained group: {orders:?}"
     );
 }
@@ -567,7 +572,7 @@ fn does_not_teleport_a_curtained_group() {
 // design: own AI (#38): the teleport's source block is held back only by another house's unit the house sees: a cloaked enemy tank or an enemy building beside the group does not change the pick.
 #[test]
 fn a_hidden_tank_or_a_building_beside_a_group_does_not_stop_the_teleport() {
-    let (g, yard) = ready("CHRNB");
+    let (g, yard) = ready("CHRONOGATEB");
     let c = spot(yard, 10, 8);
     for what in ["tank", "building"] {
         let mut w = g.world.clone();
@@ -583,7 +588,7 @@ fn a_hidden_tank_or_a_building_beside_a_group_does_not_stop_the_teleport() {
             glasnost_sim::tick::step(&mut w);
         }
         assert_eq!(
-            fires(&think(&w), "CHRN", &w),
+            fires(&think(&w), "CHRONOGATE", &w),
             vec![c],
             "{what}: the first stage on the group"
         );
@@ -594,13 +599,13 @@ fn a_hidden_tank_or_a_building_beside_a_group_does_not_stop_the_teleport() {
 #[test]
 fn a_hidden_tank_does_not_move_the_landing() {
     let (w, _) = picked((10, 8));
-    let dest = fires(&think(&w), "CHWP", &w);
+    let dest = fires(&think(&w), "CHRONOWARP", &w);
     assert_eq!(dest.len(), 1, "the second stage: {dest:?}");
     let mut w2 = w.clone();
     let tank = testkit::spawn(&mut w2, Kind::Vehicle, "GUNNER", 1, dest[0], 0);
     cloak(&mut w2, tank);
     assert_eq!(
-        fires(&think(&w2), "CHWP", &w2),
+        fires(&think(&w2), "CHRONOWARP", &w2),
         dest,
         "the landing is where it was"
     );
@@ -629,7 +634,7 @@ fn a_scout_at_home_does_not_pull_the_landing() {
     let (mut w, c) = picked((10, 8));
     let scout = scout_near(&mut w, c);
     let s = w.obj(scout).unwrap().pos.cell();
-    let dest = fires(&think(&w), "CHWP", &w);
+    let dest = fires(&think(&w), "CHRONOWARP", &w);
     assert_eq!(dest.len(), 1, "the second stage: {dest:?}");
     let d = dest[0];
     assert!(
@@ -662,7 +667,7 @@ fn foundation(w: &World, b: glasnost_sim::world::ObjectId) -> Vec<CellXY> {
 #[test]
 fn a_building_reaching_into_the_landing_moves_it() {
     let (w, _) = picked((10, 8));
-    let dest = fires(&think(&w), "CHWP", &w);
+    let dest = fires(&think(&w), "CHRONOWARP", &w);
     assert_eq!(dest.len(), 1, "the second stage: {dest:?}");
     let c = dest[0];
     let mut w2 = w.clone();
@@ -679,7 +684,7 @@ fn a_building_reaching_into_the_landing_moves_it() {
         cells.contains(&CellXY::new(c.x - 1, c.y - 1)),
         "the plant reaches into the block: {cells:?}"
     );
-    let again = fires(&think(&w2), "CHWP", &w2);
+    let again = fires(&think(&w2), "CHRONOWARP", &w2);
     assert_eq!(again.len(), 1, "the second stage: {again:?}");
     let d = again[0];
     assert!(
@@ -693,7 +698,7 @@ fn a_building_reaching_into_the_landing_moves_it() {
 // design: own AI (#30): a storm is not aimed within STRIKE_RADIUS of any cell of the house's own building, its top-left cell or another.
 #[test]
 fn no_storm_beside_any_cell_of_an_own_building() {
-    let (g, yard) = ready_until("STRMB", Some("STRM"));
+    let (g, yard) = ready_until("STORMERB", Some("STORMER"));
     let b = spot(yard, 12, 12);
     // An enemy diagonal to the plant's last cell, beyond the radius (3) of
     // its top-left cell.
@@ -709,7 +714,7 @@ fn no_storm_beside_any_cell_of_an_own_building() {
         "the enemy is seen"
     );
     assert_eq!(
-        fires(&think(&alone), "STRM", &alone),
+        fires(&think(&alone), "STORMER", &alone),
         vec![e],
         "the storm on the enemy"
     );
@@ -723,7 +728,7 @@ fn no_storm_beside_any_cell_of_an_own_building() {
             .iter()
             .any(|f| (f.x - c.x).pow(2) + (f.y - c.y).pow(2) <= 9)
     };
-    let shots = fires(&think(&w), "STRM", &w);
+    let shots = fires(&think(&w), "STORMER", &w);
     assert!(
         shots.iter().all(|&c| !near(c)),
         "a storm beside the plant {cells:?}: {shots:?}"
@@ -766,7 +771,7 @@ fn allied_three() -> (glasnost_map::Map, glasnost_sim::world::GameSetup) {
 #[test]
 fn no_storm_beside_an_allys_unit() {
     let (map, setup) = allied_three();
-    let (mut g, yard) = ready_in("STRMB", Some("STRM"), &map, setup);
+    let (mut g, yard) = ready_in("STORMERB", Some("STORMER"), &map, setup);
     assert!(g.world.allied(Some(HouseId(0)), Some(HouseId(2))), "allied");
     let e = spot(yard, 15, 15);
     let p = glasnost_sim::world::Pos::centre(e, 0);
@@ -775,7 +780,7 @@ fn no_storm_beside_an_allys_unit() {
     testkit::spawn(&mut alone, Kind::Infantry, "WALKER", 1, e, 0);
     glasnost_sim::tick::step(&mut alone);
     assert_eq!(
-        fires(&think(&alone), "STRM", &alone),
+        fires(&think(&alone), "STORMER", &alone),
         vec![e],
         "the storm on the enemy"
     );
@@ -785,7 +790,7 @@ fn no_storm_beside_an_allys_unit() {
     let ally = testkit::spawn(&mut w, Kind::Vehicle, "GUNNER", 2, a, 0);
     glasnost_sim::tick::step(&mut w);
     let at = w.obj(ally).unwrap().pos.cell();
-    let shots = fires(&think(&w), "STRM", &w);
+    let shots = fires(&think(&w), "STORMER", &w);
     assert!(
         shots
             .iter()

@@ -15,7 +15,7 @@ use glasnost_sim::world::{HouseId, ObjectId, Target, World};
 use glasnost_sim::{combat::weapon, transport};
 
 /// The fixture's rules with GUNNER a switching gunner transport (slot 0 its
-/// gun, slot 1 a healing weapon) and MEDI an unarmed infantry type of mode
+/// gun, slot 1 a healing weapon) and MEDKIT an unarmed infantry type of mode
 /// `mode`.
 fn ruleset(mode: i32) -> Ruleset {
     let mut r = fixture::ruleset();
@@ -33,16 +33,16 @@ fn ruleset(mode: i32) -> Ruleset {
     medi.primary = None;
     medi.secondary = None;
     medi.ifv_mode = Some(mode);
-    r.sim.infantry.insert("MEDI".into(), medi);
+    r.sim.infantry.insert("MEDKIT".into(), medi);
     r.registries
         .get_mut("infantry")
         .expect("infantry registry")
-        .push("MEDI".into());
+        .push("MEDKIT".into());
     r
 }
 
 /// House 0 of a skirmish under `rules` once its construction yard stands,
-/// with `guns` GUNNER and one MEDI spawned at home.
+/// with `guns` GUNNER and one MEDKIT spawned at home.
 fn scene(rules: &Ruleset, guns: usize) -> (World, ObjectId, Vec<ObjectId>) {
     let map = fixture::map();
     let mut g = Game::new(
@@ -78,7 +78,14 @@ fn scene(rules: &Ruleset, guns: usize) -> (World, ObjectId, Vec<ObjectId>) {
             )
         })
         .collect();
-    let medi = testkit::spawn(&mut w, Kind::Infantry, "MEDI", 0, fixture::at(x + 4, 4), 0);
+    let medi = testkit::spawn(
+        &mut w,
+        Kind::Infantry,
+        "MEDKIT",
+        0,
+        fixture::at(x + 4, 4),
+        0,
+    );
     while w.tick % 15 != 0 {
         testkit::run(&mut w, 1);
     }
@@ -114,7 +121,7 @@ fn sent_into(orders: &[Order], unit: ObjectId) -> Option<ObjectId> {
 fn loads_a_healer_into_an_empty_gunner_vehicle() {
     let (mut w, medi, guns) = scene(&ruleset(1), PER_HEALER);
     let (orders, loads) = think(&w);
-    let v = sent_into(&orders, medi).expect("MEDI is sent into a gunner vehicle");
+    let v = sent_into(&orders, medi).expect("MEDKIT is sent into a gunner vehicle");
     assert!(guns.contains(&v));
     assert_eq!(loads, 1);
     for o in orders
@@ -129,7 +136,7 @@ fn loads_a_healer_into_an_empty_gunner_vehicle() {
             break;
         }
     }
-    assert_eq!(transport::count(&w, v), 1, "MEDI is aboard");
+    assert_eq!(transport::count(&w, v), 1, "MEDKIT is aboard");
     assert_eq!(weapon::weapon_number(&w, v), 1);
 }
 
@@ -155,13 +162,13 @@ fn no_load_without_a_healing_mode() {
 #[test]
 fn keeps_an_engineer_healer_from_capturing() {
     let mut r = ruleset(1);
-    r.sim.infantry.get_mut("MEDI").expect("MEDI").engineer = Some(true);
+    r.sim.infantry.get_mut("MEDKIT").expect("MEDKIT").engineer = Some(true);
     r.registries
         .get_mut("buildings")
         .expect("buildings registry")
-        .push("CAPT".into());
+        .push("CAPTURER".into());
     r.sim.buildings.insert(
-        "CAPT".into(),
+        "CAPTURER".into(),
         glasnost_rules::sim::BuildingType {
             strength: Some(400),
             foundation: Some([2, 2]),
@@ -172,7 +179,7 @@ fn keeps_an_engineer_healer_from_capturing() {
     );
     let (mut w, medi, guns) = scene(&r, PER_HEALER);
     let at = fixture::at(-fixture::START_DX + 7, 7);
-    testkit::spawn(&mut w, Kind::Building, "CAPT", 1, at, 0);
+    testkit::spawn(&mut w, Kind::Building, "CAPTURER", 1, at, 0);
     let p = glasnost_sim::world::Pos::centre(at, 0);
     glasnost_sim::econ::shroud::area_reveal(&mut w, HouseId(0), p, 4);
     testkit::run(&mut w, 1);
@@ -216,7 +223,10 @@ fn queues_a_healer_without_credits_to_spare() {
     }
     w.houses[0].credits = 0;
     let (orders, _) = think(&w);
-    let medi_t = w.rules().index_of(Kind::Infantry, "MEDI").expect("MEDI");
+    let medi_t = w
+        .rules()
+        .index_of(Kind::Infantry, "MEDKIT")
+        .expect("MEDKIT");
     let builds = orders
         .iter()
         .filter(|o| matches!(o, Order::Build { what } if what.kind == Kind::Infantry && what.index == medi_t))
@@ -228,20 +238,20 @@ fn queues_a_healer_without_credits_to_spare() {
 #[test]
 fn a_healer_the_vehicle_refuses_is_not_picked() {
     let mut r = ruleset(1);
-    let mut big = r.sim.infantry["MEDI"].clone();
+    let mut big = r.sim.infantry["MEDKIT"].clone();
     big.size = Some(glasnost_rules::sim::Decimal("3".into()));
-    r.sim.infantry.insert("BIGMEDI".into(), big);
+    r.sim.infantry.insert("BIGMEDKIT".into(), big);
     r.registries
         .get_mut("infantry")
         .expect("infantry registry")
-        .push("BIGMEDI".into());
+        .push("BIGMEDKIT".into());
     let (mut w, medi, guns) = scene(&r, PER_HEALER);
-    // Nearer to the first gunner vehicle than MEDI.
+    // Nearer to the first gunner vehicle than MEDKIT.
     let x = -fixture::START_DX;
     let big = testkit::spawn(
         &mut w,
         Kind::Infantry,
-        "BIGMEDI",
+        "BIGMEDKIT",
         0,
         fixture::at(x - 4, -3),
         0,
@@ -257,7 +267,7 @@ fn a_healer_the_vehicle_refuses_is_not_picked() {
     );
     let (orders, loads) = think(&w);
     assert_eq!(sent_into(&orders, big), None, "{orders:?}");
-    let v = sent_into(&orders, medi).expect("MEDI is sent into a gunner vehicle");
+    let v = sent_into(&orders, medi).expect("MEDKIT is sent into a gunner vehicle");
     assert!(guns.contains(&v));
     assert_eq!(loads, 1);
 }
@@ -292,12 +302,12 @@ fn a_healer_with_two_earlier_orders_is_loaded() {
     let (w, medi, guns) = scene(&ruleset(1), PER_HEALER);
     let mut s = glasnost_ai::special::Special::default();
     let out = special_think(&mut s, &w, medi, 2);
-    let v = sent_into(&out, medi).expect("MEDI is sent into a gunner vehicle");
+    let v = sent_into(&out, medi).expect("MEDKIT is sent into a gunner vehicle");
     assert!(guns.contains(&v));
     assert_eq!(
         out.iter().filter(|o| o.actor() == Some(medi)).count(),
         1,
-        "only the load is left for MEDI: {out:?}"
+        "only the load is left for MEDKIT: {out:?}"
     );
 }
 

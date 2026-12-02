@@ -16,7 +16,7 @@ use glasnost_sim::world::{HouseId, ObjectId, Target, World};
 
 /// The fixture's rules with GARRISON (an occupier rifleman), ENGINEER (an
 /// engineer the barracks builds), HUT (a 2 × 2 garrisonable building, tech
-/// level 99 so it is never built), CAPT (a 2 × 2 capturable building) and
+/// level 99 so it is never built), CAPTURER (a 2 × 2 capturable building) and
 /// PLAIN (a 1 × 1 building that is not garrisonable).
 fn rules() -> Arc<SimRules> {
     let mut r = fixture::ruleset();
@@ -35,7 +35,7 @@ fn rules() -> Arc<SimRules> {
     r.registries.entry("buildings".into()).or_default().extend([
         "HUT".to_string(),
         "PLAIN".to_string(),
-        "CAPT".to_string(),
+        "CAPTURER".to_string(),
         "SUBSTATION".to_string(),
         "CASHWELL".to_string(),
         "LAB".to_string(),
@@ -49,9 +49,9 @@ fn rules() -> Arc<SimRules> {
     r.registries
         .entry("overlays".into())
         .or_default()
-        .push("CRT".into());
+        .push("CRATED".into());
     r.sim.overlays.insert(
-        "CRT".into(),
+        "CRATED".into(),
         glasnost_rules::sim::OverlayType {
             has_art: Some(true),
             crate_: Some(true),
@@ -149,7 +149,7 @@ fn rules() -> Arc<SimRules> {
         },
     );
     r.sim.buildings.insert(
-        "CAPT".into(),
+        "CAPTURER".into(),
         BuildingType {
             strength: Some(400),
             foundation: Some([2, 2]),
@@ -351,7 +351,7 @@ fn engineer_scene(g: &Game) -> (World, ObjectId, ObjectId) {
     let target = testkit::spawn(
         &mut w,
         Kind::Building,
-        "CAPT",
+        "CAPTURER",
         1,
         glasnost_map::CellXY::new(home.x + 7, home.y + 7),
         0,
@@ -426,7 +426,7 @@ fn one_engineer_per_building_and_only_what_it_has_explored() {
     let far = glasnost_map::CellXY::new(2, 2);
     assert!(!glasnost_sim::econ::shroud::explored(&w, HouseId(0), far));
     glasnost_sim::objects::remove(&mut w, target);
-    let far_target = testkit::spawn(&mut w, Kind::Building, "CAPT", 1, far, 0);
+    let far_target = testkit::spawn(&mut w, Kind::Building, "CAPTURER", 1, far, 0);
     let orders = Brain::new(&w, &fixture::map(), HouseId(0)).think(&w);
     assert!(!garrison_orders(&orders, unit, far_target), "{orders:?}");
     assert!(!garrison_orders(&orders, second, far_target));
@@ -455,7 +455,7 @@ fn orders_an_engineer_when_it_has_none() {
     testkit::spawn(
         &mut w,
         Kind::Building,
-        "CAPT",
+        "CAPTURER",
         1,
         glasnost_map::CellXY::new(home.x + 8, home.y + 8),
         0,
@@ -883,7 +883,7 @@ fn an_engineer_that_gave_up_a_building_goes_for_another() {
     let (mut w, target, unit) = engineer_scene(&g);
     let home = w.obj(unit).unwrap().pos.cell();
     let other_cell = glasnost_map::CellXY::new(home.x + 3, home.y + 9);
-    let other = testkit::spawn(&mut w, Kind::Building, "CAPT", 1, other_cell, 0);
+    let other = testkit::spawn(&mut w, Kind::Building, "CAPTURER", 1, other_cell, 0);
     reveal(&mut w, 0, other_cell);
     run_to_think(&mut w, 1);
     let mut brain = Brain::new(&w, &fixture::map(), HouseId(0));
@@ -1266,7 +1266,7 @@ fn a_building_is_seen_by_any_of_its_cells() {
         })
         .min_by_key(|&c| ((c.x - home.x).pow(2) + (c.y - home.y).pow(2), c.y, c.x))
         .expect("a spot on the edge of the explored area");
-    let target = testkit::spawn(&mut w, Kind::Building, "CAPT", 1, spot, 0);
+    let target = testkit::spawn(&mut w, Kind::Building, "CAPTURER", 1, spot, 0);
     run_to_think(&mut w, 2);
     assert!(!explored(&w, spot), "the top-left cell is shrouded");
     assert!(

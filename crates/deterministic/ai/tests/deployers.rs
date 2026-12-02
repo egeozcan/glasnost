@@ -19,7 +19,7 @@ use glasnost_sim::world::{HouseId, ObjectId, Pos, Target, World};
 
 /// The fixture's rules with DEPLOYER (a gun vehicle that deploys in place), FIRE
 /// (a deploy-fire vehicle), DIGGER (a rifleman that deploys to fire, with
-/// its rifle) and DEPR (DIGGER immune to radiation, which deployed fires at
+/// its rifle) and DEPLOYRIFLE (DIGGER immune to radiation, which deployed fires at
 /// its own cell).
 fn rules() -> Arc<SimRules> {
     let mut r = fixture::ruleset();
@@ -30,7 +30,7 @@ fn rules() -> Arc<SimRules> {
     r.registries
         .entry("infantry".into())
         .or_default()
-        .extend(["DIGGER".to_string(), "DEPR".to_string()]);
+        .extend(["DIGGER".to_string(), "DEPLOYRIFLE".to_string()]);
     let gun = r.sim.vehicles["GUNNER"].clone();
     let mut dept = gun.clone();
     dept.is_simple_deployer = Some(true);
@@ -67,7 +67,7 @@ fn rules() -> Arc<SimRules> {
     let mut depr = inf.clone();
     depr.immune_to_radiation = Some(true);
     r.sim.infantry.insert("DIGGER".into(), inf);
-    r.sim.infantry.insert("DEPR".into(), depr);
+    r.sim.infantry.insert("DEPLOYRIFLE".into(), depr);
     Arc::new(SimRules::new(&r, "synthetic-skirmish"))
 }
 
@@ -385,11 +385,11 @@ fn clicks_a_deployed_rifleman_on_a_harmless_building_in_range() {
 fn deploys_a_radiation_immune_unit_near_an_enemy_and_packs_it_up_without_one() {
     let mut g = game(5);
     ready(&mut g);
-    let (w, unit) = scene(&g, Kind::Infantry, "DEPR", Some(6));
+    let (w, unit) = scene(&g, Kind::Infantry, "DEPLOYRIFLE", Some(6));
     let mut brain = Brain::new(&w, &fixture::map(), HouseId(0));
     assert!(deploys(&brain.think(&w), unit), "deploys near an enemy");
     for (enemy, packs) in [(Some(7), false), (None, true)] {
-        let (mut w, unit) = scene(&g, Kind::Infantry, "DEPR", enemy);
+        let (mut w, unit) = scene(&g, Kind::Infantry, "DEPLOYRIFLE", enemy);
         glasnost_sim::orders::issue(&mut w, HouseId(0), Order::Deploy { actor: unit });
         for _ in 0..30 {
             testkit::run(&mut w, 1);

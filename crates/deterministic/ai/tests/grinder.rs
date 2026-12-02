@@ -24,7 +24,7 @@ fn d(s: &str) -> Decimal {
 }
 
 /// The fixture's rules with GRINDER (a 2 × 2 recycling building, cost 400,
-/// tech level `grnd_tech`), BIOR (a 2 × 2 infantry absorber for two), the
+/// tech level `grnd_tech`), BIOREACTORR (a 2 × 2 infantry absorber for two), the
 /// engineer ENGINEER and the controllers CLONE (infantry) and TANKC (a vehicle)
 /// with the takeover weapon RAY.
 fn rules(grnd_tech: i32) -> Arc<SimRules> {
@@ -42,8 +42,8 @@ fn rules(grnd_tech: i32) -> Arc<SimRules> {
     b.passengers = Some(2);
     b.size_limit = Some(d("1"));
     b.tech_level = Some(99);
-    r.sim.buildings.insert("BIOR".into(), b);
-    reg(&mut r, "buildings", "BIOR");
+    r.sim.buildings.insert("BIOREACTORR".into(), b);
+    reg(&mut r, "buildings", "BIOREACTORR");
     let mut e = r.sim.infantry["WALKER"].clone();
     e.engineer = Some(true);
     e.tech_level = Some(99);
@@ -203,7 +203,7 @@ fn controlled_infantry_go_to_an_absorber_first() {
     let g = game(99);
     for with_absorber in [true, false] {
         let (mut w, b) = scene(&g);
-        let bio = with_absorber.then(|| spawn(&mut w, Kind::Building, "BIOR", 0, -6, 6));
+        let bio = with_absorber.then(|| spawn(&mut w, Kind::Building, "BIOREACTORR", 0, -6, 6));
         let clone = spawn(&mut w, Kind::Infantry, "CLONE", 0, 3, 9);
         let foe = spawn(&mut w, Kind::Infantry, "WALKER", 1, 4, 9);
         assert!(mind::take(&mut w, clone, foe));
@@ -355,12 +355,12 @@ fn the_defence_leaves_a_unit_on_its_way_in() {
     assert!(!attacked(hurt), "{orders:?}");
 }
 
-// PLAN §4.7: with every absorbing building full (two on their way fill BIOR), surplus infantry at home are recycled while money is short.
+// PLAN §4.7: with every absorbing building full (two on their way fill BIOREACTORR), surplus infantry at home are recycled while money is short.
 #[test]
 fn surplus_infantry_when_the_absorber_is_full() {
     let g = game(99);
     let (mut w, b) = scene(&g);
-    let bio = spawn(&mut w, Kind::Building, "BIOR", 0, -6, 6);
+    let bio = spawn(&mut w, Kind::Building, "BIOREACTORR", 0, -6, 6);
     testkit::run(&mut w, 1);
     for i in 0..2 {
         let m = spawn(&mut w, Kind::Infantry, "WALKER", 0, -6 + i, 10);
