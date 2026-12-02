@@ -555,6 +555,61 @@ fn a_perturbed_house_is_named_and_the_others_agree() {
     assert_eq!(same.first_tick, None);
 }
 
+/// Two bundles of one game with no difference, and the index of a tick
+/// both hold a hash for.
+fn agreeing_bundles() -> (Bundle, Bundle, usize) {
+    let played = play(2, 9, None);
+    let a = played.peers[0]
+        .evidence
+        .bundle_now(&played.peers[0].game)
+        .expect("a bundle");
+    let b = played.peers[1]
+        .evidence
+        .bundle_now(&played.peers[1].game)
+        .expect("a bundle");
+    let k = a
+        .ticks
+        .iter()
+        .rposition(|t| t.hash.is_some())
+        .expect("a hashed tick");
+    assert_eq!(a.ticks[k].tick, b.ticks[k].tick);
+    (a, b, k)
+}
+
+/// #519: a hash that this build does not reproduce is a difference, even
+/// when the other bundle holds no hash for that tick.
+#[test]
+fn an_unreproduced_hash_is_a_difference() {
+    let (mut a, mut b, k) = agreeing_bundles();
+    let t = a.ticks[k].tick;
+    a.ticks[k].hash = Some([7u8; 32]);
+    b.ticks[k].hash = None;
+    let r = desync::compare(&a, &b, &inputs()).expect("the bundles compare");
+    assert_eq!(r.first_tick, None);
+    assert_eq!(r.replay_tick, None);
+    assert_eq!(r.unreproduced, [Some(t), None]);
+    assert!(r.differs, "{}", r.text);
+    assert!(!r.text.contains("No difference."), "{}", r.text);
+}
+
+/// #519: after-snapshots taken before the first tick (`ran` 0) have no
+/// tick before them: no field diff, and no underflow.
+#[test]
+fn after_snapshots_of_no_ticks_do_not_underflow() {
+    let (mut a, b, k) = agreeing_bundles();
+    a.ticks[k].hash = Some([7u8; 32]);
+    let mut b = b;
+    for x in [&mut a, &mut b] {
+        x.after = Some(glasnost_net::desync::Snapshot {
+            ran: 0,
+            ..x.base.clone()
+        });
+    }
+    let r = desync::compare(&a, &b, &inputs()).expect("the bundles compare");
+    assert!(r.differs, "{}", r.text);
+    assert_eq!(r.diff_tick, None);
+}
+
 /// No perturbation: no desync, no bundle; two bundles made on demand
 /// compare as the same and the binary exits with 0. The evidence stays
 /// bounded all game long.
