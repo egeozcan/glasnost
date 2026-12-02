@@ -651,3 +651,35 @@ fn a_lockstep_message_behind_the_start_in_one_batch_counts() {
     assert_eq!(ls.phase(), Phase::Running, "Ann does not wait for Bob");
     assert!(world_tick(&a) > 0, "Ann's game runs");
 }
+
+/// #514: a host whose install lacks the room's map (one made host when
+/// the host before left) cannot start the room: the game would begin for
+/// everyone and fail at once for the host.
+#[test]
+fn a_host_without_the_room_s_map_cannot_start_it() {
+    let mut a = scripted_client("Ann");
+    a.shell.screen = Screen::Multiplayer;
+    a.net_menu(NetHit::Host);
+    let w = last_wire();
+    let mut v = room_view(&["Ann"], 0);
+    v.map = MapChoice {
+        hash: "map-not-installed".into(),
+        label: "elsewhere".into(),
+        starts: 8,
+    };
+    assert_eq!(v.you, v.host, "Ann is the host");
+    tell(&w, &FromRelay::Room(v));
+    a.update(0);
+    assert_eq!(a.shell.screen, Screen::Room);
+    let _ = take_sent(&w);
+    let _ = a.frame();
+    if let Some(r) = a.setup_targets.rect_of(&SetupHit::Start_) {
+        click(&mut a, r);
+    }
+    a.update(4);
+    let (sent, _) = take_sent(&w);
+    assert!(
+        !sent.contains(&ToRelay::Start),
+        "no start is asked for: {sent:?}"
+    );
+}
