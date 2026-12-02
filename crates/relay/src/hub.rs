@@ -430,10 +430,15 @@ impl Game {
     }
 
     /// Whether a dropped slot's house has surrendered, as far as the hub
-    /// can tell: some live person has run the surrender's tick.
+    /// can tell: some live person has run the surrender's tick. While the
+    /// slot's drop round runs its `kept`, and so that tick, is not known
+    /// yet (#491).
     fn surrendered(&self, slot: u8) -> bool {
+        // design: net (#491)
         self.surrendered[usize::from(slot)]
-            || (self.conns[usize::from(slot)].is_none() && self.max_ran > self.surrender_at(slot))
+            || (self.conns[usize::from(slot)].is_none()
+                && !self.rounds.iter().any(|r| r.slot == slot)
+                && self.max_ran > self.surrender_at(slot))
     }
 
     /// The rejoining connection, while there is one.
@@ -1315,12 +1320,13 @@ impl Hub {
         if rules_hash != g.started.begin.rules_hash {
             return self.refuse(now_ms, conn, Refusal::Mismatch(Field::RulesHash));
         }
+        if g.rounds.iter().any(|r| r.slot == slot) {
+            // Its drop is still being put together (N7), and with it the
+            // tick its house surrenders on (#491).
+            return self.send_lobby(now_ms, conn, &FromRelay::Refused(Refusal::Rejoining));
+        }
         if g.surrendered(slot) {
             return self.refuse(now_ms, conn, Refusal::Surrendered);
-        }
-        if g.rounds.iter().any(|r| r.slot == slot) {
-            // Its drop is still being put together (N7).
-            return self.send_lobby(now_ms, conn, &FromRelay::Refused(Refusal::Rejoining));
         }
         let mut replaced = Vec::new();
         match &g.rejoin {
