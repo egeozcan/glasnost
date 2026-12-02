@@ -1376,6 +1376,19 @@ impl Client {
         ran
     }
 
+    /// Whether the person's orders reach the game now (design: net
+    /// (#509)): outside a network game always; in one only while its
+    /// lockstep session runs and this peer is not catching up after a
+    /// rejoin.
+    pub(super) fn net_orders_live(&self) -> bool {
+        let Some(net) = self.net.as_ref().filter(|n| n.begin.is_some()) else {
+            return true;
+        };
+        net.lockstep
+            .as_ref()
+            .is_some_and(|ls| ls.phase() == Phase::Running && !ls.catching_up())
+    }
+
     /// Whether the person types into a chat or a field now (key bindings
     /// then do not act).
     pub(super) fn typing(&self) -> bool {

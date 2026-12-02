@@ -1411,9 +1411,11 @@ impl Client {
         // A network game ticks only as its lockstep session says, also before
         // the session exists (a rejoin waiting for the game sent, M9 N5).
         let networked = self.net.as_ref().is_some_and(|n| n.begin.is_some());
+        let orders_live = self.net_orders_live();
         let Some(s) = self.session.as_mut() else {
             return;
         };
+        s.orders_live = orders_live;
         s.clock_ms = now_ms;
         s.focused = self.focused;
         s.put_off_frames = self.unseen;

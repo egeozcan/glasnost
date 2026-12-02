@@ -228,6 +228,11 @@ pub struct Session {
     /// person's orders, a speed change among them, go through it
     /// (`Play::outbox`; S-0201 claims 15 to 17).
     pub network: bool,
+    /// A network game's lockstep carries the person's orders now: it runs,
+    /// and this peer is not catching up after a rejoin (design: net
+    /// (#509)). The client sets it every update; true outside a network
+    /// game.
+    pub orders_live: bool,
     /// The scroll-speed index of the person's settings (S-0101: 0 fastest to 6 slowest).
     pub scroll_index: i32,
     /// The window size.
@@ -693,6 +698,7 @@ impl Session {
             put_off_frames: false,
             frame_owed: false,
             network: false,
+            orders_live: true,
             scroll_index: scroll::DEFAULT_SCROLL_INDEX,
             screen: (1024, 768),
             sized: false,
@@ -872,6 +878,9 @@ impl Session {
         // The radar saw every tick of the game replaced.
         let whole = self.radar_seen == Some(glasnost_sim::tick::ticks_run(&old.world));
         let arrivals = self.radar.as_ref().map(|r| r.arrivals().clone());
+        // design: net (#509): an order given to the game replaced never reaches the lockstep, so no surrender of it is pending
+        self.resigned = false;
+        self.leave_after_surrender = false;
         self.catch_up();
         // design: render (#482): when the game put in place carries on the history of the one it replaces (a rejoin into a fresh game of the same setup), that history is replayed beside it, so that the radar's arrivals become the ones a peer that saw every tick keeps
         self.shadow = match (arrivals, self.play.local) {
@@ -3090,6 +3099,10 @@ impl Session {
             return vec![PauseHit::Leave];
         };
         let undefeated = !victory::defeated(w, local);
+        if self.network && !self.orders_live {
+            // design: net (#509): the lockstep carries no order now (its handshake, a refused start, a rejoin waiting for the game or catching up), so a surrender order would wait for a tick that may never come; the menu offers the leave that sends no order, as S-0201 claim 15's menu does when it offers no surrender, and the house that leaves surrenders by our drop rule (docs/m9-plan.md)
+            return vec![PauseHit::Leave];
+        }
         if self.network {
             // spec: S-0201 claim 15 (while at least two houses of human participants are undefeated, the player's own among them, and the player is not an observer: two choices that send the surrender order, one then leaving the game, one keeping the player watching; otherwise a leave only, sending no surrender order; our engine has no observers, S-0009 claim 28)
             let person = |h: usize| {
