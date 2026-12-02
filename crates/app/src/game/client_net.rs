@@ -1545,6 +1545,8 @@ impl Client {
         setup.map = 0;
         let maps = room_maps(v, local.is_some());
         Some(match hit {
+            // design: net (#514): no start from a host without the room's map
+            SetupHit::Start_ if host && local.is_none() => return None,
             SetupHit::Start_ if host => ToRelay::Start,
             SetupHit::Start_ => ToRelay::Ready {
                 ready: !net.me().is_some_and(|m| m.ready),
@@ -1653,7 +1655,8 @@ impl Client {
         let others_ready = v.members.iter().all(|m| m.id == v.host || m.ready);
         let me_ready = net.me().is_some_and(|m| m.ready);
         (frame.go, frame.go_enabled) = if host {
-            ("Start game".into(), others_ready)
+            // design: net (#514): a host whose install lacks the room's map (made host when the one before left) cannot start a game it could not load, as a guest cannot say it is ready
+            ("Start game".into(), others_ready && local.is_some())
         } else if me_ready {
             ("Not ready".into(), true)
         } else {
