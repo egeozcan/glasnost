@@ -992,13 +992,29 @@ pub const USAGE: &str = "soak --headless BIN [--out DIR] [--minutes M | --ticks 
 [--no-trouble | --trouble S:ROW:cut|kill,...] [--game-dir DIR | --synthetic]\n\
   soak compare [--minutes M | --ticks N] DIR DIR ...";
 
+/// The gap of the default trouble of a soak played to a winner, in seconds
+/// (design: net (#517)).
+const OPEN_GAP_S: u64 = 30;
+
+/// The least gap of the default trouble, in seconds (design: net (#517)).
+const MIN_GAP_S: u64 = 2;
+
 /// The default trouble of a soak of about `secs` wall seconds: a link cut
 /// at a sixth of the way for row 1, at two sixths for row 3, row 2's
 /// process killed and started again at half way, and the host's link cut at
 /// four sixths. Each comes long after the last was over (a rejoin takes
 /// seconds), and well inside the grace period.
+///
+/// A soak with no limit (`secs` 0: play to a winner) gets a gap of
+/// [`OPEN_GAP_S`]; a short one keeps the troubles at least [`MIN_GAP_S`]
+/// apart, so that they are never all due at second 0 (#517).
 pub fn default_trouble(secs: u64) -> Vec<(u64, usize, Trouble)> {
-    let s = secs / 6; // nocite: our own harness
+    // design: net (#517); nocite: our own harness
+    let s = if secs == 0 {
+        OPEN_GAP_S
+    } else {
+        (secs / 6).max(MIN_GAP_S)
+    };
     vec![
         (s, 1, Trouble::Cut),
         (2 * s, 3, Trouble::Cut),
