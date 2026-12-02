@@ -969,7 +969,10 @@ impl Hub {
                 self.stats.forged_senders += 1;
                 return;
             }
-            if !matches!(env.body, Body::Frames(_)) {
+            // Frames from it would be kept by the serving peer for after the
+            // readmission, unseen by every other peer (#485): only its
+            // acknowledgements go. design: net (#485)
+            if !matches!(&env.body, Body::Frames(f) if f.frames.is_empty()) {
                 self.stats.forged_rejoins += 1;
                 return;
             }
