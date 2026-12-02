@@ -634,8 +634,20 @@ impl Hub {
     }
 
     /// Something came from `conn` that is not a message (a keepalive's
-    /// answer).
+    /// answer, or a ping of its own). It costs what a message costs, so
+    /// a flood of them is closed like one (#495). design: net (#495)
     pub fn heard(&mut self, now_ms: u64, conn: ConnId) {
+        if !self.conns.contains_key(&conn) {
+            return;
+        }
+        self.mark_heard(now_ms, conn);
+        if !self.spend(now_ms, conn) {
+            self.stats.closed_rate += 1;
+            self.close(now_ms, conn, "too many messages");
+        }
+    }
+
+    fn mark_heard(&mut self, now_ms: u64, conn: ConnId) {
         if let Some(c) = self.conns.get_mut(&conn) {
             c.last_heard = c.last_heard.max(now_ms);
         }
@@ -916,7 +928,7 @@ impl Hub {
         }
         self.stats.messages_in += 1;
         self.stats.bytes_in += bytes.len() as u64;
-        self.heard(now_ms, conn);
+        self.mark_heard(now_ms, conn);
         if !self.spend(now_ms, conn) {
             self.stats.closed_rate += 1;
             self.close(now_ms, conn, "too many messages");
