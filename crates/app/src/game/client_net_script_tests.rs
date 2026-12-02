@@ -189,6 +189,74 @@ fn begins(persons: &[&str], seed: u32) -> Vec<Begin> {
         .collect()
 }
 
+/// A copy of `g`, by its save.
+fn copy_of(g: &glasnost_ai::game::Game) -> glasnost_ai::game::Game {
+    let catalogue = g.world.catalogue.clone().expect("a tile catalogue");
+    glasnost_ai::game::Game::load(&g.save(), g.world.rules_arc(), catalogue).expect("it loads")
+}
+
+/// A client of a scripted room that has begun: `persons` its people, the
+/// client the person `k`. Its map has loaded and its lockstep session
+/// exists; the client's clock stands at 0.
+fn begun(persons: &[&str], k: usize) -> (Client, Shared) {
+    let mut c = scripted_client(persons[k]);
+    c.shell.screen = Screen::Multiplayer;
+    c.net_menu(NetHit::Host);
+    let w = last_wire();
+    let _ = take_sent(&w);
+    let begin = begins(persons, 5).remove(k);
+    tell(&w, &FromRelay::Begin(begin));
+    c.update(0);
+    run_start(&mut c);
+    assert_eq!(c.shell.screen, Screen::Game);
+    assert!(c.net.as_ref().is_some_and(|n| n.lockstep.is_some()));
+    (c, w)
+}
+
+/// #509: while the lockstep cannot carry an order (here its handshake,
+/// another person's game not yet started), the network options menu
+/// offers the plain leave, which sends no surrender order and leaves at
+/// once; the two surrenders would wait for a tick that may never come, the
+/// menu locked meanwhile.
+#[test]
+fn the_options_menu_offers_the_plain_leave_while_the_lockstep_cannot_carry_orders() {
+    let (mut c, _w) = begun(&["Ann", "Bob"], 0);
+    c.update(16);
+    let phase = c
+        .net
+        .as_ref()
+        .and_then(|n| n.lockstep.as_ref())
+        .map(|ls| ls.phase());
+    assert_eq!(phase, Some(Phase::Handshake), "Bob's game has not started");
+    let s = c.session.as_mut().unwrap();
+    assert!(s.open_options());
+    assert_eq!(s.leave_choices(), vec![PauseHit::Leave]);
+    let _ = c.frame();
+    let r = c
+        .session
+        .as_ref()
+        .unwrap()
+        .pause_targets()
+        .rect_of(&PauseHit::Leave);
+    click(&mut c, r.expect("the plain leave"));
+    assert!(c.session.is_none(), "the client left the game");
+    assert!(c.net.is_none(), "and the room");
+    assert_ne!(c.shell.screen, Screen::Game);
+}
+
+/// #509: a game put in place (a rejoin's) starts with no surrender of the
+/// one it replaced pending: an order given to the replaced game never
+/// reaches the lockstep, so nothing is left to wait for.
+#[test]
+fn a_game_put_in_place_has_no_surrender_pending() {
+    let (mut c, _w) = begun(&["Ann"], 0);
+    let s = c.session.as_mut().unwrap();
+    s.leave_after_surrender = true;
+    let g = copy_of(&s.play.game);
+    s.replace_game(g);
+    assert!(!s.leave_after_surrender);
+}
+
 /// The game a client could rejoin: slot `slot` of the scripted room.
 fn rejoin_entry(slot: u8) -> Rejoin {
     Rejoin {
