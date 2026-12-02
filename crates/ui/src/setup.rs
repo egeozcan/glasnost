@@ -547,6 +547,34 @@ impl Setup {
         }
     }
 
+    /// Applies one step of a control, a row's colour or start passing over
+    /// the values another occupied row holds (the network room's
+    /// selectors, which the relay refuses a taken value: design: net
+    /// (#508)). The step ends on a free value or on random.
+    pub fn apply_free(&mut self, hit: &SetupHit, rules: &SetupRules, maps: &[MapEntry]) {
+        let value: fn(&Slot) -> Option<u32> = match *hit {
+            SetupHit::Colour(..) => |s| s.colour.map(u32::from),
+            SetupHit::Start(..) => |s| s.start,
+            _ => return self.apply(hit, rules, maps),
+        };
+        let (SetupHit::Colour(i, _) | SetupHit::Start(i, _)) = *hit else {
+            return;
+        };
+        let held: Vec<u32> = self
+            .players()
+            .filter(|(j, _)| *j != i)
+            .filter_map(|(_, s)| value(s))
+            .collect();
+        // Each step passes at most one held value, so this many reach a
+        // free one or random.
+        for _ in 0..=held.len() {
+            self.apply(hit, rules, maps);
+            if value(&self.slots[i]).is_none_or(|v| !held.contains(&v)) {
+                return;
+            }
+        }
+    }
+
     /// Applies one step of a control.
     pub fn apply(&mut self, hit: &SetupHit, rules: &SetupRules, maps: &[MapEntry]) {
         let step =

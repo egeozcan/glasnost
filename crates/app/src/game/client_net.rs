@@ -1586,7 +1586,8 @@ impl Client {
             | SetupHit::Start(i, _)
             | SetupHit::Script(i, _)
             | SetupHit::Difficulty(i, _) => {
-                setup.apply(&hit, &install.setup, &maps);
+                // design: net (#508): the colour and start the other rows hold, which the relay refuses, are stepped over
+                setup.apply_free(&hit, &install.setup, &maps);
                 let s = setup.slots[i];
                 ToRelay::Edit(Edit::Choices {
                     row: i as u8,
