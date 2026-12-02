@@ -1120,7 +1120,7 @@ impl Session {
     /// The relay asks us to send the game to `slot`'s rejoining peer, or no
     /// longer.
     fn serve(&mut self, slot: u8, on: bool) {
-        let next = self.next_frame;
+        let sent_top = self.sent_top;
         let running = self.phase == Phase::Running;
         let Some(r) = self.remotes.get_mut(&slot) else {
             return self.bad(format!(
@@ -1135,9 +1135,13 @@ impl Session {
             return;
         }
         r.served = true;
-        // Its snapshot holds our frames made so far; the later ones are kept
-        // until it acknowledges them.
-        r.acked = next;
+        // Its snapshot holds our frames made so far, but it counts as
+        // relayed only those we sent: the rest it gets from the relay with
+        // our next frames message, which must therefore start at them, or
+        // its relay frontier never passes them and our retained frames
+        // are never let go (#493). The later ones are kept until it
+        // acknowledges them. nocite: our own netcode (#493)
+        r.acked = sent_top;
         if running {
             self.events.push_back(Event::Serve { slot });
         } else {
