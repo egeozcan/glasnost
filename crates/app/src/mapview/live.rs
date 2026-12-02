@@ -439,6 +439,9 @@ pub struct Live {
     /// The game's global lighting the cell pass was last lit with: the
     /// current ambient and the chosen set (S-0104 claims 4 and 5).
     lit: (i32, glasnost_sim::lighting::Choice),
+    /// The player's detail level the cells were last lit at (S-0104 claim
+    /// 10: a change of it fully recomputes every cell).
+    lit_detail: glasnost_render::light::DetailLevel,
     /// The effect tint (hundredths) the kept drawings' house-colour tables
     /// were last shaded with, `None` for none (S-0104 claims 3 and 5, #75).
     house_tint: Option<[i32; 3]>,
@@ -1519,6 +1522,8 @@ impl Live {
                 inputs.map.lighting.normal.ambient,
                 glasnost_sim::lighting::Choice::Normal,
             ),
+            // the build lit the cells at the view's detail level
+            lit_detail: inputs.options.detail,
             // spec: S-0104 claim 3 (with no effect the house-colour tables were shaded with white light)
             house_tint: None,
             building_lights: super::building_lights::Tracker::default(),
@@ -4123,16 +4128,26 @@ impl Live {
         let l = &self.world.lighting;
         let key = (l.current, l.choice);
         // design: render (#138) (or a frame put off set new sources)
+        // spec: S-0104 claim 10 (a change of the player's detail level fully recomputes every cell); design: render (#530)
+        let detail_changed = inputs.options.detail != self.lit_detail;
         let relit = key != self.lit
             || fields_changed
             || buildings_changed
+            || detail_changed
             || std::mem::take(&mut self.relight_owed);
         if relit {
             let set =
                 glasnost_sim::lighting::set_of(l, key.1).unwrap_or(inputs.map.lighting.normal);
+            // spec: S-0104 claim 9 (the height term of the cell's height level: the level the game's
+            // cells have now, S-0511 claims 6 and 19); design: render (#530)
+            let lighting = Inputs {
+                cells: Some(&self.world.cells.grid),
+                ..*inputs
+            };
             self.painter
-                .relight(inputs, scene, &mut self.cell_pass, key.0, set);
+                .relight(&lighting, scene, &mut self.cell_pass, key.0, set);
             self.lit = key;
+            self.lit_detail = inputs.options.detail;
         }
         // The effect tint changed: the drawings kept from frame to frame
         // (the cell pass, the static objects' layer entries and the changed
