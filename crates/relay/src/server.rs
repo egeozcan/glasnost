@@ -68,9 +68,25 @@ enum Outgoing {
     Close(String),
 }
 
+/// How the hub ends a connection it no longer serves (#496): what is still
+/// queued for it is never drained message by message.
+enum Cut {
+    /// At once (a client too slow for its queue).
+    Now,
+    /// After its close has had [`SEND`] and [`LINGER`] to go out.
+    Closing,
+}
+
+/// The hub's side of one connection: its queue and its cut.
+struct Conn {
+    tx: mpsc::Sender<Outgoing>,
+    cut: oneshot::Sender<Cut>,
+}
+
 enum Event {
     Open {
         tx: mpsc::Sender<Outgoing>,
+        cut: oneshot::Sender<Cut>,
         reply: oneshot::Sender<Option<ConnId>>,
     },
     Message(ConnId, Vec<u8>),
@@ -197,8 +213,9 @@ async fn connection(stream: TcpStream, config: WebSocketConfig, events: mpsc::Se
     };
     let (mut sink, mut source) = ws.split();
     let (tx, mut rx) = mpsc::channel(QUEUE);
+    let (cut, cut_rx) = oneshot::channel();
     let (reply, id) = oneshot::channel();
-    if events.send(Event::Open { tx, reply }).await.is_err() {
+    if events.send(Event::Open { tx, cut, reply }).await.is_err() {
         return;
     }
     let Ok(Some(id)) = id.await else {
@@ -248,9 +265,20 @@ async fn connection(stream: TcpStream, config: WebSocketConfig, events: mpsc::Se
             }
         }
     };
+    // The writer alone would send everything queued before it saw the end
+    // of its queue, each message with a fresh SEND (#496). design: net (#496)
+    let cut = async {
+        match cut_rx.await {
+            Ok(Cut::Now) => {}
+            Ok(Cut::Closing) => tokio::time::sleep(SEND + LINGER).await,
+            // The hub has stopped: the connection ends as its tasks notice.
+            Err(_) => std::future::pending::<()>().await,
+        }
+    };
     tokio::select! {
         () = writer => {}
         () = reader => {}
+        () = cut => {}
     }
     let _ = events.send(Event::Closed(id)).await;
 }
@@ -265,8 +293,7 @@ fn close_message(reason: String) -> Message {
 async fn run_hub(mut hub: Hub, mut events: mpsc::Receiver<Event>, report: Option<Report>) {
     let start = Instant::now();
     let now = || u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
-    let mut conns: std::collections::BTreeMap<ConnId, mpsc::Sender<Outgoing>> =
-        std::collections::BTreeMap::new();
+    let mut conns: std::collections::BTreeMap<ConnId, Conn> = std::collections::BTreeMap::new();
     let mut tick = tokio::time::interval(TICK);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     // The periodic line: its first one comes after one period.
@@ -297,10 +324,10 @@ async fn run_hub(mut hub: Hub, mut events: mpsc::Receiver<Event>, report: Option
                 let Some(ev) = ev else { return };
                 let t = now();
                 match ev {
-                    Event::Open { tx, reply } => {
+                    Event::Open { tx, cut, reply } => {
                         let id = hub.connect(t);
                         if let Some(id) = id {
-                            conns.insert(id, tx);
+                            conns.insert(id, Conn { tx, cut });
                         }
                         let _ = reply.send(id);
                     }
@@ -321,40 +348,37 @@ async fn run_hub(mut hub: Hub, mut events: mpsc::Receiver<Event>, report: Option
 }
 
 /// Carries out what the hub asked for. A connection whose queue is full is
-/// closed as too slow, which may ask for more.
-fn dispatch(
-    hub: &mut Hub,
-    conns: &mut std::collections::BTreeMap<ConnId, mpsc::Sender<Outgoing>>,
-    now: u64,
-) {
+/// closed as too slow and cut at once, which may ask for more.
+fn dispatch(hub: &mut Hub, conns: &mut std::collections::BTreeMap<ConnId, Conn>, now: u64) {
     loop {
         let outs = hub.take_out();
         if outs.is_empty() {
             return;
         }
         for out in outs {
-            match out {
-                Out::Send { to, bytes } => {
-                    let Some(tx) = conns.get(&to) else { continue };
-                    if tx.try_send(Outgoing::Binary(bytes)).is_err() {
-                        conns.remove(&to);
-                        hub.kick(now, to, "too slow");
-                    }
-                }
-                Out::Keepalive { to } => {
-                    let Some(tx) = conns.get(&to) else { continue };
-                    if tx.try_send(Outgoing::Ping).is_err() {
-                        conns.remove(&to);
-                        hub.kick(now, to, "too slow");
-                    }
-                }
+            let (to, msg) = match out {
+                Out::Send { to, bytes } => (to, Outgoing::Binary(bytes)),
+                Out::Keepalive { to } => (to, Outgoing::Ping),
                 Out::Close { to, reason } => {
-                    // A full queue drops the sender instead: the writer
-                    // then ends and the socket closes without the reason.
-                    if let Some(tx) = conns.remove(&to) {
-                        let _ = tx.try_send(Outgoing::Close(reason));
+                    // A full queue cuts it at once, without the reason;
+                    // otherwise the close goes out after what is queued,
+                    // in a bounded time (#496). design: net (#496)
+                    if let Some(c) = conns.remove(&to) {
+                        let how = match c.tx.try_send(Outgoing::Close(reason)) {
+                            Ok(()) => Cut::Closing,
+                            Err(_) => Cut::Now,
+                        };
+                        let _ = c.cut.send(how);
                     }
+                    continue;
                 }
+            };
+            let Some(c) = conns.get(&to) else { continue };
+            if c.tx.try_send(msg).is_err() {
+                if let Some(c) = conns.remove(&to) {
+                    let _ = c.cut.send(Cut::Now);
+                }
+                hub.kick(now, to, "too slow");
             }
         }
     }
