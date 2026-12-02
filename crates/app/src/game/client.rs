@@ -574,7 +574,8 @@ impl Client {
                     Err(e) => {
                         self.status = e.clone();
                         log::warn!("the game did not start: {e}");
-                        if self.net.is_some() {
+                        // design: net (#512): a network game's load stays on the multiplayer screen also when its link went while the map loaded; the setup screen may have no skirmish to show
+                        if net_start || self.net.is_some() {
                             self.net_leave();
                             self.net_status = (format!("The game did not start: {e}"), true);
                             self.shell.screen = Screen::Multiplayer;
@@ -1562,6 +1563,10 @@ impl Client {
             Screen::Multiplayer => {
                 let mut d = self.net_menu_frame(hover);
                 self.net_focus.mark(&mut d, &self.net_targets);
+                // design: net (#512): a network game's map still loading after its link went keeps the client at work; the screen says so, as the room's does, rather than ignore every press unseen
+                if self.busy {
+                    busy_veil(&mut d, size, &self.status);
+                }
                 d
             }
             Screen::Settings => self.settings_frame(hover),
