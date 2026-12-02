@@ -2758,13 +2758,15 @@ impl Live {
             speed,
             switched: false,
         };
-        let (entry, mut play) = env.lookup(name);
-        if reverse {
-            // spec: S-0517 claim 6 (the deploying presentation of an undeploy plays in reverse, S-0109 claim 8)
-            play.reverse = true;
-        }
+        let (entry, play) = env.lookup(name);
         let aq = AnimQuirks::from(&env.rules.quirks); // spec: S-0109 Edge cases
-        let player = Player::new(name, play, first_update, drawn, &mut env, &aq);
+        // spec: S-0517 claim 6 (the deploying presentation of an undeploy plays in reverse, S-0109 claim 8);
+        // S-0109 Terms and claim 15 (a creator's reverse request, kept for the follow-up types)
+        let creation = glasnost_sim::anim_clock::Creation {
+            reverse,
+            ..Default::default()
+        };
+        let player = Player::create(name, play, first_update, drawn, creation, &mut env, &aq);
         let sprite = entry.as_ref().is_some_and(|e| e.sprite);
         // spec: S-0109 r49 claim 15 (the depth adjustment of the type it is created with, kept through a follow-up switch)
         let created_z = entry.as_ref().map(|e| e.t.z_adjust);
