@@ -566,7 +566,10 @@ impl Client {
                         self.apply_settings();
                         self.net_started();
                         self.start_audio(voices);
-                        self.shell.screen = Screen::Game;
+                        // design: net (#506): a rejoin whose game sent fails once the map has loaded (`net_resume`) has gone back to the multiplayer screen with the reason; the game screen is for a game that is there
+                        if self.session.is_some() {
+                            self.shell.screen = Screen::Game;
+                        }
                     }
                     Err(e) => {
                         self.status = e.clone();
