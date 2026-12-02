@@ -1360,6 +1360,71 @@ fn parts_after_the_catch_up_cannot_end_an_asked_rejoin() {
     assert!(game_out(&outs).iter().any(|(to, _)| *to == r));
 }
 
+fn part(serve: u32, part: u32, parts: u32) -> Vec<u8> {
+    msg(&ToRelay::Snapshot(glasnost_net::lobby::Part {
+        serve,
+        part,
+        parts,
+        bytes: vec![part as u8; 8],
+    }))
+}
+
+/// The number of the ask to serve that `to` was sent, if any.
+fn serving(outs: &[Out], to: ConnId) -> Option<u32> {
+    lobby_out(outs).into_iter().find_map(|(t, m)| match m {
+        FromRelay::Serving { serve, .. } if t == to => Some(serve),
+        _ => None,
+    })
+}
+
+/// The snapshot parts `to` was sent: (part, parts).
+fn parts_to(outs: &[Out], to: ConnId) -> Vec<(u32, u32)> {
+    lobby_out(outs)
+        .into_iter()
+        .filter_map(|(t, m)| match m {
+            FromRelay::Snapshot(p) if t == to => Some((p.part, p.parts)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Each ask to serve a rejoin is numbered, and only the parts of the
+/// latest ask reach the rejoining connection: parts still on the way from
+/// a rejoin that ended go no further (#490). Our own netcode.
+#[test]
+fn parts_of_an_earlier_ask_never_reach_a_later_rejoin() {
+    let mut h = hub();
+    let (code, c, tickets) = game_tickets(&mut h, 3);
+    h.closed(1, c[2]);
+    h.take_out();
+    let r1 = h.connect(2).unwrap();
+    h.receive(2, r1, &rejoin(&code, 2, tickets[2]));
+    let outs = h.take_out();
+    assert!(serves(&outs));
+    let first = serving(&outs, c[0]).expect("the ask's number, to the serving peer");
+    h.receive(3, c[0], &part(first, 0, 10));
+    assert_eq!(parts_to(&h.take_out(), r1), [(0, 10)]);
+    // The rejoining connection goes; the slot's next rejoin is served by
+    // slot 0 again, while parts of the first transfer are on the way.
+    h.closed(4, r1);
+    h.take_out();
+    let r2 = h.connect(5).unwrap();
+    h.receive(5, r2, &rejoin(&code, 2, tickets[2]));
+    let outs = h.take_out();
+    assert!(serves(&outs));
+    let second = serving(&outs, c[0]).expect("the second ask's number");
+    assert_ne!(first, second);
+    h.receive(6, c[0], &part(first, 1, 10));
+    h.receive(6, c[0], &part(first, 2, 10));
+    assert!(
+        parts_to(&h.take_out(), r2).is_empty(),
+        "the first ask's parts go no further"
+    );
+    h.receive(7, c[0], &part(second, 0, 3));
+    h.receive(7, c[0], &part(second, 1, 3));
+    assert_eq!(parts_to(&h.take_out(), r2), [(0, 3), (1, 3)]);
+}
+
 /// A rejoining connection the hub closes because its serving peer left
 /// leaves the room too: the slot's next rejoin takes its seat, and chats
 /// under its row and name both ways (#486). Our own netcode.
