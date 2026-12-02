@@ -254,6 +254,23 @@ async fn hostile_bytes_close_the_connection_with_a_reason_and_the_relay_goes_on(
     r.stop();
 }
 
+/// Our messages are binary: a text message is closed as not ours, even
+/// when its bytes would read as a lobby message (#497). Our own netcode.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lobby_message_sent_as_text_is_not_taken() {
+    let r = relay(Limits::default()).await;
+    let bytes = glasnost_net::lobby::wire::encode(&ToRelay::Ping { stamp: 77 });
+    let text = String::from_utf8(bytes).expect("these bytes are text");
+    let mut a = Client::connect(r.addr).await;
+    a.text(&text);
+    match a.next().await {
+        Incoming::Closed(why) => assert_eq!(why.as_deref(), Some("not a Glasnost message")),
+        Incoming::Lobby(FromRelay::Closing(why)) => assert_eq!(why, "not a Glasnost message"),
+        other => panic!("answered: {other:?}"),
+    }
+    r.stop();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rate_rooms_and_connections_are_limited() {
     let r = relay(Limits {
