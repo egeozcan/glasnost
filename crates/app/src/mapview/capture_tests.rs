@@ -769,7 +769,10 @@ fn a_cloaked_map_building_is_drawn_by_its_cloak() {
 #[test]
 fn a_map_building_garrisoned_by_its_owner_shows_its_occupied_frame() {
     with_map_building(true, |live, scene, inputs, b, code| {
-        // HUTX's 4 image frames hold 2 body frames: empty 0, occupied min(2, 1) = 1.
+        // HUTX's 4 image frames hold 2 body frames: empty 0, occupied min(2, 1) = 1. Its bib
+        // (4 image frames too) takes the same frame f with no clamp: empty 0, occupied 2.
+        // Frame i has pixel value i + 1.
+        // spec: S-0108 claim 7 (bib: same frame f, no clamp)
         let frames = |v: Vec<u8>| v.into_iter().collect::<BTreeSet<u8>>();
         assert_eq!(frames(pixels(scene, code, BODY_FRAME)), [1].into(), "empty");
         let man = testkit::spawn(
@@ -786,8 +789,8 @@ fn a_map_building_garrisoned_by_its_owner_shows_its_occupied_frame() {
         assert!(items_of(scene, code).is_empty(), "out of the cell pass");
         assert_eq!(
             frames(pixels(scene, sim_code(b), BODY_FRAME)),
-            [2].into(),
-            "the occupied frame"
+            [2, 3].into(),
+            "the occupied frame, and the bib's"
         );
     });
 }
