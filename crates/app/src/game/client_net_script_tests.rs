@@ -132,6 +132,24 @@ fn member(k: usize) -> MemberId {
 /// The start of a room of `persons` (the first the host) and one computer
 /// player, on the synthetic map: each person's [`Begin`], in order.
 fn begins(persons: &[&str], seed: u32) -> Vec<Begin> {
+    let (mut room, host) = ready_room(persons);
+    let started = room
+        .start(host, seed, glasnost_net::Params::default())
+        .expect("the room starts");
+    (0..persons.len())
+        .map(|k| started.begin_for(member(k)).expect("a person's start"))
+        .collect()
+}
+
+/// The room of `persons` and one computer player, every person ready, as
+/// person `k` sees it before the start.
+fn room_view(persons: &[&str], k: usize) -> glasnost_net::lobby::RoomView {
+    ready_room(persons).0.view(member(k))
+}
+
+/// A room of `persons` (the first the host) and one computer player on the
+/// synthetic map, every person ready, and its host.
+fn ready_room(persons: &[&str]) -> (Room, MemberId) {
     let rules = install().setup;
     let rules_hash = fixture::rules().hash.clone();
     let create = ToRelay::Create {
@@ -183,12 +201,7 @@ fn begins(persons: &[&str], seed: u32) -> Vec<Begin> {
         room.set_ready(member(k), true, MAP_HASH)
             .expect("the person is ready");
     }
-    let started = room
-        .start(host, seed, glasnost_net::Params::default())
-        .expect("the room starts");
-    (0..n)
-        .map(|k| started.begin_for(member(k)).expect("a person's start"))
-        .collect()
+    (room, host)
 }
 
 /// A copy of `g`, by its save.
@@ -517,4 +530,50 @@ fn a_game_put_in_place_that_has_ended_is_over() {
         s.speed, s.play.game.world.game_speed,
         "the paced speed is the game's"
     );
+}
+
+/// #512: the relay's link goes while the network game's map loads. The
+/// multiplayer screen it goes back to shows that the client is still at
+/// work, and a load that then fails leaves it there, not on an empty setup
+/// screen.
+#[test]
+fn a_link_lost_while_the_map_loads_leaves_a_working_multiplayer_screen() {
+    let mut c = scripted_client("Ann");
+    c.shell.screen = Screen::Multiplayer;
+    c.net_menu(NetHit::Host);
+    let w = last_wire();
+    tell(&w, &FromRelay::Room(room_view(&["Ann"], 0)));
+    let begin = begins(&["Ann"], 0).remove(0);
+    tell(&w, &FromRelay::Begin(begin));
+    c.update(0);
+    assert!(c.busy(), "the map loads");
+    assert!(c.settings.rejoin.is_some(), "the game can be rejoined");
+    assert!(c.shell.setup.is_none(), "no skirmish was set up");
+    w.borrow_mut().closed = Some("the relay went".into());
+    c.update(4);
+    assert_eq!(c.shell.screen, Screen::Multiplayer);
+    assert!(c.busy(), "the map still loads");
+    let (d, _) = c.frame();
+    let loading = c.status.clone();
+    assert!(
+        d.texts().iter().any(|t| t.contains(&loading)),
+        "the screen shows the work going on ({loading:?})"
+    );
+    let Some(Job::Start { vfs, .. }) = c.job.take() else {
+        panic!("the start job");
+    };
+    c.done(Done::Started(
+        vfs,
+        Box::new(Err("the map would not load".into())),
+        SoundBank::new(),
+    ));
+    assert!(!c.busy());
+    assert_eq!(
+        c.shell.screen,
+        Screen::Multiplayer,
+        "the failed load leaves the client on the multiplayer screen"
+    );
+    let _ = c.frame();
+    c.net_menu(NetHit::Back);
+    assert_eq!(c.shell.screen, Screen::Menu);
 }
