@@ -2583,6 +2583,12 @@ impl Live {
         self.anims.iter().map(|a| a.layer).collect()
     }
 
+    /// Every playing animation's player (tests).
+    #[cfg(test)]
+    pub(super) fn anim_players(&self) -> Vec<glasnost_sim::anim_clock::Player> {
+        self.anims.iter().map(|a| a.player.clone()).collect()
+    }
+
     /// Every playing animation's carrier house name and brightness (tests).
     #[cfg(test)]
     pub(super) fn anim_colours(&self) -> Vec<Option<(Vec<u8>, i32)>> {

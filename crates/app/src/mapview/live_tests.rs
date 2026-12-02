@@ -3263,6 +3263,158 @@ fn a_catch_up_draws_the_animations_in_play() {
     assert_eq!(live.counts.anims_drawn, 2);
 }
 
+/// A live game of the synthetic map whose rules hold the animation type
+/// BOOMX, playing for a long time, with a drainer (a walker of house 0 at
+/// cell (5, 5)) linked to a partner (a walker of house 1 at (7, 7)): `f` is given the
+/// live game, its scene, the inputs and the drainer.
+fn with_drain_link(f: impl FnOnce(&mut Live, &mut Scene, &Inputs, ObjectId)) {
+    let (import, catalogue, assets) = anim_context();
+    let map = testkit::map();
+    let palettes = PaletteState::at_program_start(None, None, PaletteQuirks::default());
+    let options = Options::default();
+    let inputs = Inputs {
+        map: &map,
+        import: &import,
+        catalogue: &catalogue,
+        palettes: &palettes,
+        assets: &assets,
+        options: &options,
+        rules: None,
+        cells: None,
+    };
+    let mut r = (*testkit::rules()).clone();
+    r.animations.push(glasnost_sim::rules::AnimRules {
+        name: "BOOMX".into(),
+        frames: Some(3),
+        loop_count: 1000,
+        ..Default::default()
+    });
+    let rules = std::sync::Arc::new(r);
+    let world = glasnost_sim::load::new_game(
+        rules.clone(),
+        &map,
+        testkit::catalogue(),
+        &testkit::setup(5),
+    )
+    .expect("the synthetic game loads");
+    let (mut built, painter) = build_parts(&inputs, true);
+    let mut live = Live::new(
+        &inputs,
+        &mut built,
+        painter,
+        (world, rules, testkit::setup(5), Vec::new()),
+    );
+    let mut scene = built.scene;
+    live.set_debug_markers(false);
+    live.step();
+    let walker = |live: &mut Live, house, x, y| {
+        testkit::spawn(
+            &mut live.world,
+            glasnost_sim::rules::Kind::Infantry,
+            "WALKER",
+            house,
+            glasnost_map::CellXY::new(x, y),
+            0,
+        )
+    };
+    let drainer = walker(&mut live, 0, 5, 5);
+    // Of another house, so that the alliance test (S-0608 claim 11) keeps the link.
+    let partner = walker(&mut live, 1, 7, 7);
+    // The link as the game holds it (S-0608 Terms), put in place directly.
+    live.world.drain.links.insert(partner, drainer);
+    live.world.drain.partner.insert(drainer, partner);
+    f(&mut live, &mut scene, &inputs, drainer);
+}
+
+/// The game's drain animation of `drainer`, attached to it (S-0608 claim
+/// 5 with S-0109 claim 22).
+fn spawn_drain_anim(live: &mut Live, drainer: ObjectId) -> ObjectId {
+    use glasnost_sim::anims::{Role, Spawn, spawn};
+    let at = live.world.obj(drainer).expect("the drainer").pos;
+    spawn(
+        &mut live.world,
+        "BOOMX",
+        Some(at),
+        Spawn {
+            owner: Some((drainer, glasnost_sim::world::Pos::new(0, 0, 0))),
+            role: Role::Drain(drainer),
+            ..Default::default()
+        },
+    )
+    .id
+    .expect("in play")
+}
+
+/// `n` ticks of the game that nothing draws.
+fn undrawn_ticks(live: &mut Live, n: usize) {
+    for _ in 0..n {
+        glasnost_sim::tick::step(&mut live.world);
+        live.world.effects.clear();
+    }
+}
+
+/// spec: S-0608 claim 5 (the drain animation is attached to the drainer and follows it while it
+/// remains alive), S-0109 claim 22 and S-0102 claim 3 (an attached animation is in the ground
+/// layer), S-0109 claims 28 and 29 (the stage shown is the game's): a drain animation the drawing
+/// starts from the link's event is in the ground layer, shows the game's animation and keeps it
+/// through a catch-up (#525)
+#[test]
+fn a_drain_animation_from_its_event_is_the_games_in_the_ground_layer() {
+    use glasnost_sim::combat::effects::Effect;
+    use super::slots::Layer;
+    with_drain_link(|live, scene, inputs, drainer| {
+        let id = spawn_drain_anim(live, drainer);
+        let partner = live.world.drain.partner[&drainer];
+        live.world.effects.push(Effect::Drain {
+            drainer,
+            building: partner,
+            event: glasnost_sim::drain::DrainEvent::Formed {
+                anim: Some("BOOMX".into()),
+                delay: None,
+            },
+        });
+        live.after_tick();
+        live.redraw(inputs, scene);
+        let game = |live: &Live| live.world.anims.anims[&id].player.clone();
+        assert_eq!(live.anim_layers(), vec![Layer::Ground]);
+        assert_eq!(live.anim_players(), vec![game(live)]);
+        for _ in 0..2 {
+            undrawn_ticks(live, 4);
+            assert!(glasnost_sim::drain::draining(&live.world, drainer));
+            live.resume();
+            live.redraw(inputs, scene);
+            assert_eq!(live.anim_layers(), vec![Layer::Ground]);
+            assert_eq!(live.anim_players(), vec![game(live)], "the game's stage");
+        }
+    });
+}
+
+/// spec: S-0608 claim 5, S-0109 claims 22, 28 and 29, S-0102 claim 3: a drain animation the
+/// drawing first meets at a catch-up is drawn in the ground layer at the game's stage, and stays
+/// the game's at the next catch-up (#525)
+#[test]
+fn a_drain_animation_met_at_a_catch_up_is_the_games_in_the_ground_layer() {
+    use super::slots::Layer;
+    with_drain_link(|live, scene, inputs, drainer| {
+        let id = spawn_drain_anim(live, drainer);
+        let game = |live: &Live| live.world.anims.anims[&id].player.clone();
+        for _ in 0..2 {
+            undrawn_ticks(live, 4);
+            assert!(glasnost_sim::drain::draining(&live.world, drainer));
+            live.resume();
+            live.redraw(inputs, scene);
+            assert_eq!(live.anim_layers(), vec![Layer::Ground]);
+            assert_eq!(live.anim_players(), vec![game(live)], "the game's stage");
+        }
+        // Drawn ticks: the drawing follows the game's animation.
+        for _ in 0..3 {
+            live.step();
+            live.redraw(inputs, scene);
+            assert_eq!(live.anim_players(), vec![game(live)]);
+        }
+    });
+}
+
 /// spec: S-0105 Import mapping (`ConsideredAircraft` absent: yes for an aircraft type, no for
 /// every other type) and claim 31 (the half-size shadow of an aircraft-like type): an aircraft
 /// type that leaves the key out draws the shadow it draws with the key on, and a vehicle type
@@ -10451,6 +10603,89 @@ fn a_view_animation_draws_its_follow_up_types_art() {
         seen.extend(widths(&scene));
     }
     assert!(seen.contains(&5), "TAILX's art after the switch: {seen:?}");
+}
+
+/// spec: S-0109 Terms (reversed: the type's reverse flag or the creator's request) and claim 15
+/// (the reversed test is decided afresh at the follow-up switch), claim 8 (a reversed pass ends at
+/// stage 0): a view animation its creator asks to play in reverse plays its follow-up type, which
+/// is not reversed of itself, in reverse too, and ends (#526)
+#[test]
+fn a_reversed_view_animation_plays_its_follow_up_reversed() {
+    use glasnost_sim::combat::effects::Effect;
+    use glasnost_sim::world::Pos;
+    let rules = format!("{RULES}[Animations]\n0=BOOMX\n1=TAILX\n");
+    let art = format!(
+        "{}[BOOMX]\nRate=900\nNext=TAILX\n[TAILX]\nRate=900\n",
+        super::tests::ART
+    );
+    let (mut import, catalogue, mut assets) = super::tests::context_full(&rules, &art);
+    import.arts.insert(
+        (Kind::Animations, 0),
+        super::tests::art_of("BOOMX", "boomx.shp"),
+    );
+    import.arts.insert(
+        (Kind::Animations, 1),
+        super::tests::art_of("TAILX", "tailx.shp"),
+    );
+    assets.insert(b"boomx.shp", shp((10, 10), 3, (2, 2), (4, 4)));
+    assets.insert(b"tailx.shp", shp((10, 10), 3, (5, 5), (2, 2)));
+    let map = testkit::map();
+    let palettes = PaletteState::at_program_start(None, None, PaletteQuirks::default());
+    let options = Options::default();
+    let inputs = Inputs {
+        map: &map,
+        import: &import,
+        catalogue: &catalogue,
+        palettes: &palettes,
+        assets: &assets,
+        options: &options,
+        rules: None,
+        cells: None,
+    };
+    let (mut built, painter) = build_parts(&inputs, true);
+    let world = testkit::new_game(5);
+    let mut live = Live::new(
+        &inputs,
+        &mut built,
+        painter,
+        (world, testkit::rules(), testkit::setup(5), Vec::new()),
+    );
+    let mut scene = built.scene;
+    live.set_debug_markers(false);
+    live.step();
+    live.world.effects.push(Effect::Anim {
+        name: "boomx".into(),
+        pos: Pos {
+            x: 5 * 256 + 128,
+            y: 5 * 256 + 128,
+            z: 0,
+        },
+        delay: None,
+        reverse: true,
+        z_adjust: None,
+        id: None,
+    });
+    live.after_tick();
+    live.redraw(&inputs, &mut scene);
+    let players = live.anim_players();
+    assert_eq!(players.len(), 1);
+    assert!(players[0].play.reverse, "BOOMX in reverse");
+    let mut tails = Vec::new();
+    for _ in 0..40 {
+        live.step();
+        live.redraw(&inputs, &mut scene);
+        tails.extend(
+            live.anim_players()
+                .into_iter()
+                .filter(|p| p.name.eq_ignore_ascii_case(b"TAILX")),
+        );
+    }
+    assert!(!tails.is_empty(), "the follow-up plays");
+    assert!(
+        tails.iter().all(|p| p.play.reverse),
+        "the follow-up in reverse"
+    );
+    assert!(live.anim_players().is_empty(), "and it ends");
 }
 
 /// The depths of a view animation BOOMX (frames 2 × 2, art `boom`) and its
