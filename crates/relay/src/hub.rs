@@ -377,6 +377,10 @@ struct Rejoin {
     asked: bool,
     /// The frame of the serving peer that carries the marker.
     marker: Option<u32>,
+    /// The ticks the serving peer says it ran: once that is past the
+    /// house's surrender, a marker it was asked for can no longer come
+    /// (its session lets the readmission go when it surrenders the house).
+    donor_ran: u32,
     /// Bytes of game passed on.
     sent: usize,
     /// When an unfinished rejoin is cancelled so it cannot starve other
@@ -1073,6 +1077,10 @@ impl Hub {
                     .map(|(s, _)| game.kept[usize::from(s)].saturating_add(slack))
                     .fold(game.kept[usize::from(slot)], u32::min);
                 game.max_ran = game.max_ran.max(f.ran.min(ran_cap));
+                // design: net (#487)
+                if let Some(r) = game.rejoin.as_mut().filter(|r| r.donor == slot) {
+                    r.donor_ran = r.donor_ran.max(f.ran);
+                }
             }
             Body::Start(_) => {}
         }
@@ -1135,7 +1143,12 @@ impl Hub {
                     }
                 }
             }
-        } else if g.surrendered(r.slot) {
+        } else if g.surrendered(r.slot)
+            // An asked serving peer's marker may be on the way: it decides,
+            // unless that peer ran past the surrender without making it
+            // (#487). design: net (#487)
+            && (!r.asked || r.donor_ran > g.surrender_at(r.slot))
+        {
             g.rejoin = None;
             g.surrendered[s] = true;
             sends.push((
@@ -1375,6 +1388,7 @@ impl Hub {
             donor_conn,
             asked: false,
             marker: None,
+            donor_ran: 0,
             sent: 0,
             deadline: now_ms.saturating_add(self.limits.rejoin_ms),
         });
@@ -1400,7 +1414,14 @@ impl Hub {
         else {
             return;
         };
-        let Some(r) = g.rejoin.as_mut().filter(|r| r.donor_conn == conn) else {
+        // Once the rejoining peer said it caught up it needs no more of the
+        // game, and a part cannot end the rejoin while the readmission's
+        // marker may be on the way (#487). design: net (#487)
+        let Some(r) = g
+            .rejoin
+            .as_mut()
+            .filter(|r| r.donor_conn == conn && !r.asked)
+        else {
             return;
         };
         let Some(to) = r.conn else {
