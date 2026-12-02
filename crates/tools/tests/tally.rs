@@ -188,11 +188,11 @@ fn counts_takeovers_and_controllers() {
     c.primary = Some("RAY".into());
     c.secondary = None;
     c.tech_level = Some(99);
-    r.sim.vehicles.insert("CTRL".into(), c);
+    r.sim.vehicles.insert("CONTROLLER".into(), c);
     r.registries
         .entry("vehicles".into())
         .or_default()
-        .push("CTRL".into());
+        .push("CONTROLLER".into());
     let rules = std::sync::Arc::new(glasnost_sim::rules::SimRules::new(&r, "synthetic-tally"));
     let mut g = Game::new(
         rules,
@@ -204,7 +204,14 @@ fn counts_takeovers_and_controllers() {
     .expect("the synthetic skirmish loads");
     let mut tally = Tally::default();
     g.step();
-    let ctrl = testkit::spawn(&mut g.world, Kind::Vehicle, "CTRL", 0, fixture::at(4, 4), 0);
+    let ctrl = testkit::spawn(
+        &mut g.world,
+        Kind::Vehicle,
+        "CONTROLLER",
+        0,
+        fixture::at(4, 4),
+        0,
+    );
     tally.observe(&g.world);
     assert_eq!(tally.taken, 0);
     assert_eq!(tally.controllers[0].len(), 1, "{tally:?}");
@@ -241,11 +248,11 @@ fn counts_gattling_types_and_top_stage_ticks() {
     c.combat.rate_up = Some(5);
     c.combat.rate_down = Some(1);
     c.combat.stage_thresholds = Some(vec![10, 30, 60]);
-    r.sim.vehicles.insert("GATG".into(), c);
+    r.sim.vehicles.insert("GATLINGGUN".into(), c);
     r.registries
         .entry("vehicles".into())
         .or_default()
-        .push("GATG".into());
+        .push("GATLINGGUN".into());
     let rules = std::sync::Arc::new(glasnost_sim::rules::SimRules::new(&r, "synthetic-tally"));
     let mut g = Game::new(
         rules,
@@ -257,8 +264,22 @@ fn counts_gattling_types_and_top_stage_ticks() {
     .expect("the synthetic skirmish loads");
     let mut tally = Tally::default();
     g.step();
-    let a = testkit::spawn(&mut g.world, Kind::Vehicle, "GATG", 0, fixture::at(4, 4), 0);
-    let b = testkit::spawn(&mut g.world, Kind::Vehicle, "GATG", 0, fixture::at(5, 4), 0);
+    let a = testkit::spawn(
+        &mut g.world,
+        Kind::Vehicle,
+        "GATLINGGUN",
+        0,
+        fixture::at(4, 4),
+        0,
+    );
+    let b = testkit::spawn(
+        &mut g.world,
+        Kind::Vehicle,
+        "GATLINGGUN",
+        0,
+        fixture::at(5, 4),
+        0,
+    );
     tally.observe(&g.world);
     assert_eq!(tally.gattling_types[0].len(), 1, "{tally:?}");
     assert_eq!(tally.gattling_types[1].len(), 0, "{tally:?}");
@@ -334,11 +355,11 @@ fn counts_absorber_entries_and_releases() {
     b.size_limit = Some(Decimal("1".into()));
     b.econ.extra_power = Some(20);
     b.tech_level = Some(99);
-    r.sim.buildings.insert("BIOR".into(), b);
+    r.sim.buildings.insert("BIOREACTOR".into(), b);
     r.registries
         .entry("buildings".into())
         .or_default()
-        .push("BIOR".into());
+        .push("BIOREACTOR".into());
     let rules = std::sync::Arc::new(glasnost_sim::rules::SimRules::new(&r, "synthetic-tally"));
     let mut g = Game::new(
         rules,
@@ -353,7 +374,7 @@ fn counts_absorber_entries_and_releases() {
     let bio = testkit::spawn(
         &mut g.world,
         Kind::Building,
-        "BIOR",
+        "BIOREACTOR",
         0,
         fixture::at(0, 6),
         0,

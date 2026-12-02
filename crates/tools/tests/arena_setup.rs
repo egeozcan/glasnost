@@ -284,8 +284,8 @@ fn pt6_a_unit_on_the_p_th_cell_follows_p_refused_tries_and_keeps_no_try() {
     }
 }
 
-/// The combat ruleset with an aircraft type DRN, an infantry type SLV, an
-/// infantry spawner NEST (DRN ×2) and a vehicle slave master HERD (SLV ×2):
+/// The combat ruleset with an aircraft type DRONEPLANE, an infantry type SLAVEMAN, an
+/// infantry spawner NEST (DRONEPLANE ×2) and a vehicle slave master HERD (SLAVEMAN ×2):
 /// invented types whose creation makes other objects (S-0506 claim 1,
 /// S-0402 claim 19).
 fn makers() -> Ruleset {
@@ -293,28 +293,28 @@ fn makers() -> Ruleset {
     let push = |r: &mut Ruleset, reg: &str, n: &str| {
         r.registries.entry(reg.into()).or_default().push(n.into());
     };
-    push(&mut r, "aircraft", "DRN");
-    push(&mut r, "infantry", "SLV");
+    push(&mut r, "aircraft", "DRONEPLANE");
+    push(&mut r, "infantry", "SLAVEMAN");
     push(&mut r, "infantry", "NEST");
     push(&mut r, "vehicles", "HERD");
     let walker = r.sim.infantry["WALKER"].clone();
     let cart = r.sim.vehicles["CART"].clone();
     let s = &mut r.sim;
     s.aircraft.insert(
-        "DRN".into(),
+        "DRONEPLANE".into(),
         UnitType {
             strength: Some(50),
             speed: Some(10),
             ..Default::default()
         },
     );
-    s.infantry.insert("SLV".into(), walker.clone());
+    s.infantry.insert("SLAVEMAN".into(), walker.clone());
     let mut nest = walker;
-    nest.combat.spawns = Some("DRN".into());
+    nest.combat.spawns = Some("DRONEPLANE".into());
     nest.combat.spawns_number = Some(2);
     s.infantry.insert("NEST".into(), nest);
     let mut herd = cart;
-    herd.econ.enslaves = Some("SLV".into());
+    herd.econ.enslaves = Some("SLAVEMAN".into());
     herd.econ.slaves_number = Some(2);
     s.vehicles.insert("HERD".into(), herd);
     r
