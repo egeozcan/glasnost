@@ -62,9 +62,11 @@ pub const MAGIC: [u8; 2] = *b"GN";
 /// route-mode order kinds. Version 11 (M8 A3 intake 56): the point join
 /// names its point by place. Version 12 (M8 A3 intake 63): the point add
 /// carries its order's place. Version 13 (#449): a setup row and the
-/// choices edit carry a computer row's AI script and difficulty.
+/// choices edit carry a computer row's AI script and difficulty. Version
+/// 14 (#490): a snapshot part carries the number of the relay's ask to
+/// serve, which the relay sends in `FromRelay::Serving`.
 // nocite: our own netcode
-pub const WIRE_VERSION: u8 = 13;
+pub const WIRE_VERSION: u8 = 14;
 
 /// The sender byte of the relay's own messages. No slot table has this many
 /// slots (a game has at most eight players), so no peer has this slot.
