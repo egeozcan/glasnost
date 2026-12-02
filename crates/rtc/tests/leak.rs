@@ -1,8 +1,8 @@
 //! A closed attempt gives back its sockets (#498): every attempt's
 //! WebRTC connection gathers UDP sockets for ICE (and multicast DNS), and
 //! ending the attempt, by `Pair::close` or by dropping it, must close them.
-//! Counted in-process from the open socket descriptors (Linux's
-//! `/proc/self/fd`), not from a timing. Real UDP on the machine's
+//! Counted in-process from the open UDP and TCP socket descriptors
+//! (Linux's `/proc/self/fd` and `/proc/self/net`), not from a timing. Real UDP on the machine's
 //! addresses, so opt-in (`--ignored`), and alone in its own test binary so
 //! no other test's sockets are counted. Our own netcode; no spec applies.
 
@@ -17,13 +17,29 @@ use glasnost_rtc::{Ice, Pair, State};
 // nocite: our own test (the client's own connect timeout)
 const WAIT_S: u64 = 10;
 
-/// The open socket descriptors of this process.
+/// The open UDP and TCP sockets of this process: its socket descriptors
+/// whose inode the kernel's UDP and TCP tables list. A runtime's own
+/// process-wide sockets (a unix socket pair for signals, made once) are
+/// not an attempt's.
 fn sockets() -> usize {
+    let mut net = String::new();
+    for t in ["udp", "udp6", "tcp", "tcp6"] {
+        net.push_str(&std::fs::read_to_string(format!("/proc/self/net/{t}")).unwrap_or_default());
+    }
+    let inodes: std::collections::BTreeSet<&str> = net
+        .lines()
+        .filter_map(|l| l.split_whitespace().nth(9))
+        .collect();
     std::fs::read_dir("/proc/self/fd")
         .expect("/proc/self/fd")
         .filter_map(Result::ok)
         .filter_map(|e| std::fs::read_link(e.path()).ok())
-        .filter(|t| t.to_string_lossy().starts_with("socket:"))
+        .filter_map(|t| {
+            let t = t.to_string_lossy().into_owned();
+            let n = t.strip_prefix("socket:[")?.strip_suffix(']')?.to_owned();
+            Some(n)
+        })
+        .filter(|n| inodes.contains(n.as_str()))
         .count()
 }
 
