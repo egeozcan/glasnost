@@ -340,10 +340,10 @@ pub struct Bot {
     seen_transfer: (u64, Option<usize>),
 }
 
-/// Whether the bot's person is in the running game: not dropped, and not
-/// catching up after a rejoin.
+/// Whether the bot's person is in the running game: live, so not dropped,
+/// not catching up after a rejoin and not surrendered meanwhile.
 fn playing(phase: Phase, life: Option<glasnost_net::Life>) -> bool {
-    phase == Phase::Running && life.is_none_or(|l| l.live() || l.surrendered)
+    phase == Phase::Running && life.is_some_and(|l| l.live())
 }
 
 fn click(c: &mut Client, r: Rect) {
@@ -484,6 +484,9 @@ impl Bot {
             // A restarted client: its last game waits for it.
             self.phase = BotPhase::Lost;
             self.lost_at = Some(now - self.cfg.reconnect_after_ms);
+            // The press that brought it here must not delay the reconnect
+            // (#518).
+            self.last_press = None;
             self.rejoining = true;
             log::info!("bot {}: a game to rejoin was saved", self.cfg.name);
         }
@@ -611,11 +614,20 @@ impl Bot {
     }
 
     fn on_game(&mut self, c: &mut Client, now: i64) {
-        self.phase = BotPhase::Game;
+        // A rejoin is in the game once it is readmitted (below); a failed
+        // one is the same loss when it falls back to the multiplayer
+        // screen (#518).
+        if !self.rejoining {
+            self.phase = BotPhase::Game;
+        }
         self.collect(c);
         let Some(ls) = c.lockstep() else {
             return;
         };
+        if self.rejoining && ls.life(ls.me()).is_some_and(|l| l.surrendered) {
+            // design: net (#518)
+            return self.finish(now, Some("its house surrendered while it rejoined".into()));
+        }
         let (me, delay, ran, running) = (
             ls.me(),
             ls.delay(),
@@ -628,6 +640,7 @@ impl Bot {
         }
         if self.rejoining {
             self.rejoining = false;
+            self.phase = BotPhase::Game;
             let took = now - self.lost_at.unwrap_or(now);
             self.stats.rejoined_ms.push(took);
             self.last_tick = None;
