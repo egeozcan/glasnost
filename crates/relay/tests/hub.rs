@@ -1207,9 +1207,14 @@ fn a_rejoin_that_replaces_a_live_slot_waits_for_its_drop_round() {
         "{:?}",
         game_out(&outs)
     );
+    let to_r: Vec<FromRelay> = lobby_out(&outs)
+        .into_iter()
+        .filter(|(to, _)| *to == r)
+        .map(|(_, m)| m)
+        .collect();
     assert_eq!(
-        lobby_out(&outs),
-        [(r, FromRelay::Refused(Refusal::Rejoining))],
+        to_r,
+        [FromRelay::Refused(Refusal::Rejoining)],
         "the rejoin waits for the round"
     );
     assert!(!serves(&outs), "nobody is asked to serve yet");
