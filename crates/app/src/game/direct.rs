@@ -1076,7 +1076,91 @@ pub mod fake {
 
 #[cfg(test)]
 mod tests {
+    use glasnost_net::wire::{Body, Envelope};
+    use glasnost_net::{Config, Params, Phase, Slot, SlotKind, StartInfo};
+
     use super::*;
+
+    /// A two-person game, started on `me`'s side: both slots play.
+    // nocite: our own netcode (a test game)
+    fn running(me: u8) -> Session {
+        let info = StartInfo {
+            build: "test-build".into(),
+            rules_hash: "rules".into(),
+            map_hash: "map-0".into(),
+            setup_hash: "setup".into(),
+            seed: 7,
+            slots: (0..2)
+                .map(|i| Slot {
+                    house: i,
+                    kind: SlotKind::Human,
+                })
+                .collect(),
+            params: Params::default().sane(),
+        };
+        let mut s = Session::new(Config::new(33), info.clone(), me, 0).expect("slot");
+        let other = 1 - me;
+        let start = wire::encode(&Envelope {
+            from: other,
+            body: Body::Start(info),
+        });
+        s.receive(0, &start);
+        assert_eq!(s.phase(), Phase::Running);
+        s.take_events();
+        s
+    }
+
+    /// A link that is open at once and whose ICE keeps gathering: it has
+    /// `left` more candidates to send.
+    struct Gathering {
+        left: u32,
+    }
+
+    impl PairLink for Gathering {
+        fn poll(&mut self, _now_ms: u64) {}
+        fn state(&self) -> PairState {
+            PairState::Open
+        }
+        fn send(&mut self, _bytes: Vec<u8>) {}
+        fn recv(&mut self) -> Option<Vec<u8>> {
+            None
+        }
+        fn signal(&mut self, _s: Signal) {}
+        fn take_signal(&mut self) -> Option<Signal> {
+            self.left = self.left.checked_sub(1)?;
+            Some(Signal::Candidate(format!("{{\"n\":{}}}", self.left)))
+        }
+        fn close(&mut self) {}
+    }
+
+    /// #500: candidates past [`MAX_SIGNALS`] (a host with many interfaces)
+    /// are not passed on, and they never end the attempt: an open link
+    /// stays open.
+    #[test]
+    fn more_signals_than_the_cap_never_end_an_open_link() {
+        let ls = running(0);
+        let open: OpenPair = Rc::new(|_: &PairInfo| {
+            Box::new(Gathering {
+                left: MAX_SIGNALS + 10,
+            }) as Box<dyn PairLink>
+        });
+        let direct = Direct {
+            open: Some(open),
+            ..Direct::off()
+        };
+        let mut mesh = Mesh::new(0, &[0, 1], direct);
+        for now in [0, 10, 20] {
+            mesh.update(now, &ls);
+        }
+        let sent = mesh.take_signals();
+        assert_eq!(sent.len(), MAX_SIGNALS as usize, "the cap holds");
+        let stats = mesh.stats(20);
+        assert_eq!(stats.len(), 1);
+        let (slot, open, s) = &stats[0];
+        assert_eq!(*slot, 1);
+        assert!(open, "the link is still open: {s:?}");
+        assert_eq!((s.attempts, s.opened, s.failed, s.fallbacks), (1, 1, 0, 0));
+    }
 
     #[test]
     fn ice_servers_read_from_a_line_of_words() {
