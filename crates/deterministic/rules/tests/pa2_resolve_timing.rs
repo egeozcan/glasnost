@@ -78,6 +78,8 @@ fn pa2_resolve_time() {
                     (h ^ u64::from(x)).wrapping_mul(0x0100_0000_01b3)
                 });
         }
-        println!("pa2_resolve: {n} objects in a chain: best of 3 = {best} us; digest {digest:016x}");
+        println!(
+            "pa2_resolve: {n} objects in a chain: best of 3 = {best} us; digest {digest:016x}"
+        );
     }
 }

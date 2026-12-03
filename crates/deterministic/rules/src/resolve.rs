@@ -883,12 +883,7 @@ mod tests {
             .collect();
         want.extend(keys("n", 0..20));
         want.extend(keys("m", 0..20));
-        let got: Vec<String> = c
-            .members()
-            .unwrap()
-            .iter()
-            .map(|m| m.key.clone())
-            .collect();
+        let got: Vec<String> = c.members().unwrap().iter().map(|m| m.key.clone()).collect();
         assert_eq!(got, want);
         assert_eq!(render_value(at(c, &["k05"]).unwrap()), "2");
         assert_eq!(render_value(at(c, &["n07"]).unwrap()), "4");

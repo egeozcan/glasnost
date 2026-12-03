@@ -1324,10 +1324,7 @@ impl Vanguard {
             .filter_map(|&(e, c)| {
                 let o = w.obj(e)?;
                 let t = tech::type_of(o);
-                (*aa_types
-                    .entry(t)
-                    .or_insert_with(|| can_hit_any_air(w, t)))
-                .then_some(c)
+                (*aa_types.entry(t).or_insert_with(|| can_hit_any_air(w, t))).then_some(c)
             })
             .collect();
         // design: perf (#545) each enemy's score but the distance term, taken once per call (`None`: no object, scored i64::MIN)
@@ -1338,24 +1335,22 @@ impl Vanguard {
                 let tr = tech::type_of(eo);
                 let role = scripted::role_of(w, tr);
                 let base_pri: i64 = match (eo.kind, role) {
-                        // nocite: design: own AI (Vanguard): aircraft ROI target tiers
-                        (_, Some(Role::Harvester)) => 9000,
-                        (Kind::Vehicle, Some(Role::Army)) => {
-                            let str_hp = damage::strength(w, e).max(1);
-                            let missing_pct = i64::from(str_hp.saturating_sub(eo.health)) * PCT
-                                / i64::from(str_hp);
-                            // nocite: design: own AI (Vanguard): wounded high-value vehicle bonus
-                            4500 + worth(w, e) * 2 + missing_pct * 35
-                        }
-                        // nocite: design: own AI (Vanguard): key production/economy building priority
-                        (Kind::Building, Some(Role::Factory(_) | Role::Yard | Role::Refinery)) => {
-                            6500
-                        }
-                        // nocite: design: own AI (Vanguard): power/other building/infantry priority
-                        (Kind::Building, Some(Role::Power)) => 5000, // nocite: design: own AI (Vanguard)
-                        (Kind::Building, _) => 3000, // nocite: design: own AI (Vanguard)
-                        _ => 1500 + worth(w, e),     // nocite: design: own AI (Vanguard)
-                    };
+                    // nocite: design: own AI (Vanguard): aircraft ROI target tiers
+                    (_, Some(Role::Harvester)) => 9000,
+                    (Kind::Vehicle, Some(Role::Army)) => {
+                        let str_hp = damage::strength(w, e).max(1);
+                        let missing_pct =
+                            i64::from(str_hp.saturating_sub(eo.health)) * PCT / i64::from(str_hp);
+                        // nocite: design: own AI (Vanguard): wounded high-value vehicle bonus
+                        4500 + worth(w, e) * 2 + missing_pct * 35
+                    }
+                    // nocite: design: own AI (Vanguard): key production/economy building priority
+                    (Kind::Building, Some(Role::Factory(_) | Role::Yard | Role::Refinery)) => 6500,
+                    // nocite: design: own AI (Vanguard): power/other building/infantry priority
+                    (Kind::Building, Some(Role::Power)) => 5000, // nocite: design: own AI (Vanguard)
+                    (Kind::Building, _) => 3000, // nocite: design: own AI (Vanguard)
+                    _ => 1500 + worth(w, e),     // nocite: design: own AI (Vanguard)
+                };
                 // Penalize targets surrounded by seen AA within 8 cells.
                 // nocite: design: own AI (Vanguard): AA avoidance radius 8
                 let aa_near = aa_cells.iter().filter(|&&ac| dist2(ac, c) <= 64).count() as i64;
@@ -1382,7 +1377,7 @@ impl Vanguard {
                 })
                 .collect();
             // design: perf (#545) the attack test is asked from the best key down and stops at the first that passes: the same pick as the maximum over those that pass
-            keyed.sort_by(|a, b| b.0.cmp(&a.0));
+            keyed.sort_by_key(|a| std::cmp::Reverse(a.0));
             let best = keyed.iter().find(|&&(_, e)| can_attack(w, id, e));
             let Some(&(_, target)) = best else { continue };
             let order = Order::Behaviour {
@@ -1798,7 +1793,8 @@ impl Vanguard {
                 {
                     continue;
                 }
-                let (score, is_combat) = *scores[i].get_or_insert_with(|| focus_target_score(w, eo));
+                let (score, is_combat) =
+                    *scores[i].get_or_insert_with(|| focus_target_score(w, eo));
                 if cur_target == Some(e) {
                     cur_score = Some((score, is_combat));
                 }

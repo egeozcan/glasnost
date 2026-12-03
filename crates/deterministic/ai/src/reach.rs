@@ -291,11 +291,8 @@ mod tests {
                                     let (x, y) = (p.x + ux * k, p.y + uy * k);
                                     let z = if air { 300 } else { 0 };
                                     w.obj_mut(t).unwrap().pos = Pos::new(x, y, z);
-                                    let full = glasnost_sim::approach::in_range(
-                                        &w,
-                                        a,
-                                        Target::Object(t),
-                                    );
+                                    let full =
+                                        glasnost_sim::approach::in_range(&w, a, Target::Object(t));
                                     let may = sift.may(&w, t);
                                     assert!(
                                         !full || may,
