@@ -1218,9 +1218,33 @@ pub fn search(
     let rules = w.rules_arc();
     let half = rules.quirks.ranged_draw_half_span;
     crate::regions::ensure(w);
-    let ao = w.obj(a).cloned()?;
+    let ao = w.obj(a)?;
+    // The searcher as the search begins, which the search reads.
+    let (a_kind, a_type, a_owner, a_pos, a_target, a_guard_spot) = (
+        ao.kind,
+        ao.type_index,
+        ao.owner,
+        ao.pos,
+        ao.target,
+        ao.guard_spot,
+    );
+    let (opportunity, spawner, limited_scan, seen) = (
+        ao.combat.opportunity,
+        ao.spawn.is_some(),
+        ao.combat.limited_scan,
+        ao.beh.seen(),
+    );
+    let distributed = rules
+        .unit(a_kind, a_type)
+        .is_some_and(|u| u.raw.distributed_fire.unwrap_or(false));
+    // Only a distributed-fire searcher reads its list of those fired at.
+    let fired_at = if distributed {
+        ao.combat.fired_at.clone()
+    } else {
+        Vec::new()
+    };
     // spec: S-0215 claim 33 and S-0309 claim 4 (every search restarts the targeting timer: N + U(0, 2), its first draw)
-    let n = if ao.beh.seen() == Some(Behaviour::AreaGuard) {
+    let n = if seen == Some(Behaviour::AreaGuard) {
         rules.general.guard_area_targeting_delay
     } else {
         rules.general.normal_targeting_delay
@@ -1239,15 +1263,15 @@ pub fn search(
         ctx,
         SearchContext::AttackMoveFresh | SearchContext::BreakOff
     );
-    if let Some(t) = ao.target
+    if let Some(t) = a_target
         && !fresh
     {
-        if !ao.combat.opportunity {
+        if !opportunity {
             return None;
         }
         let (slot, _) = would_use(w, a, Some(t));
         let ans = check(w, a, Some(t), slot, true);
-        if ans == Answer::Impossible && ao.spawn.is_some() {
+        if ans == Answer::Impossible && spawner {
             // spec: S-0309 claim 4 (a spawner that gets impossible keeps the target and resets its spawn controller, S-0506 claim 11)
             crate::spawn::impossible(w, a);
             return None;
@@ -1266,7 +1290,7 @@ pub fn search(
         }
     }
     // spec: S-0309 claim 5 (a building always searches with the range kind); claim 22 (the limited-scan mark turns area and map-wide searches into range searches)
-    let kind = if ao.kind == Kind::Building || ao.combat.limited_scan {
+    let kind = if a_kind == Kind::Building || limited_scan {
         SearchKind::Range
     } else {
         kind
@@ -1296,7 +1320,7 @@ pub fn search(
                 {
                     continue;
                 }
-                let allied = w.allied(ao.owner, o.owner);
+                let allied = w.allied(a_owner, o.owner);
                 let consider = if healer { allied } else { any || !allied };
                 if !consider {
                     continue;
@@ -1312,11 +1336,10 @@ pub fn search(
     } else {
         let (big_r, nrings) = radius(w, a, kind);
         let centre = match kind {
-            SearchKind::Area => ao
-                .guard_spot
+            SearchKind::Area => a_guard_spot
                 .map(|g| crate::combat::range::target_point(w, g).cell())
-                .unwrap_or(ao.pos.cell()),
-            _ => ao.pos.cell(),
+                .unwrap_or(a_pos.cell()),
+            _ => a_pos.cell(),
         };
         // The searcher's facts, the same for every cell and candidate below
         // (the draws of claim 25 (g) change nothing they read).
@@ -1336,7 +1359,7 @@ pub fn search(
                 if x == a || !o.on_map || crate::temporal::ground_layer(w, x) {
                     continue;
                 }
-                if w.allied(ao.owner, o.owner) && !s.any {
+                if w.allied(a_owner, o.owner) && !s.any {
                     continue;
                 }
                 if admit(w, a, x, ca, big_r, kind, false)
@@ -1357,13 +1380,13 @@ pub fn search(
             let last = nrings.min(w.cells.ring_limit(centre).saturating_add(1));
             // spec: S-0309 claim 11 (an area search by a mobile searcher other than an aircraft: its own cell read for its deck when a bridge cell; claim 7's no-link deck case omits the restriction for every visited cell; a range search has none)
             let own_reach =
-                if kind == SearchKind::Area && ao.kind.is_mobile() && ao.kind != Kind::Aircraft {
+                if kind == SearchKind::Area && a_kind.is_mobile() && a_kind != Kind::Aircraft {
                     rules
-                        .unit(ao.kind, ao.type_index)
+                        .unit(a_kind, a_type)
                         .map(|u| {
                             (
                                 u.zone,
-                                crate::regions::reach_read(w, ao.pos.cell(), u.zone, true),
+                                crate::regions::reach_read(w, a_pos.cell(), u.zone, true),
                             )
                         })
                         .filter(|&(_, own)| own != crate::regions::Reach::LoneDeck)
@@ -1394,7 +1417,7 @@ pub fn search(
                             .collect()
                     };
                     for x in cands_here {
-                        let allied = w.allied(ao.owner, w.obj(x).and_then(|o| o.owner));
+                        let allied = w.allied(a_owner, w.obj(x).and_then(|o| o.owner));
                         let tested = !allied || s.healer || s.any;
                         // spec: S-0309 r144 table C row "zone" (no zone row in an area search, whose only reach-region test is claim 11's skip of the visited cell, nor in a range search)
                         if tested
@@ -1412,9 +1435,6 @@ pub fn search(
             }
         }
     }
-    let distributed = rules
-        .unit(ao.kind, ao.type_index)
-        .is_some_and(|u| u.raw.distributed_fire.unwrap_or(false));
     let pick = if distributed {
         if kind == SearchKind::MapWide {
             if let Some(ob) = w.obj_mut(a) {
@@ -1428,7 +1448,7 @@ pub fn search(
                 best_of(cands.iter().copied())
             }
         } else {
-            let list = ao.combat.fired_at.clone();
+            let list = fired_at;
             let not_on: Vec<&(ObjectId, i32)> =
                 cands.iter().filter(|(x, _)| !list.contains(x)).collect();
             // spec: S-0309 claim 20 (the best not on the list, keeping those of L in C; or the best of C and an empty list)
@@ -1455,14 +1475,14 @@ pub fn search(
         best_of(cands.iter().copied())
     };
     if pick.is_none()
-        && ao.combat.limited_scan
+        && limited_scan
         && let Some(ob) = w.obj_mut(a)
     {
         // spec: S-0309 claim 22 (a search that finds nothing clears the limited-scan mark)
         ob.combat.limited_scan = false;
     }
     if let Some(x) = pick {
-        set_target_from_search(w, a, x, ctx, distributed, ao.target);
+        set_target_from_search(w, a, x, ctx, distributed, a_target);
     }
     pick
 }
@@ -1698,16 +1718,18 @@ pub(crate) fn within_reach(w: &World, a: ObjectId, t: Option<Target>) -> bool {
 /// The attack-move searches of S-0309 claim 23 (a).
 fn attack_move_search(w: &mut World, a: ObjectId) {
     let stale = w.rules().quirks.stale_suspended_revert; // spec: S-0215 Edge cases (quirks.stale_suspended_revert)
-    let Some(o) = w.obj(a).cloned() else { return };
+    let Some(o) = w.obj(a) else { return };
     let tick = w.tick;
     let Some(mem) = o.attack_move else { return };
+    // The object as the rule begins, which the rule reads.
+    let (engaged, o_target) = (o.combat.engaged, o.target);
     let within = |w: &World, t: Option<Target>| -> bool { within_reach(w, a, t) };
     match mem {
         AttackMoveMemory::Dest(_) => {
-            if o.combat.engaged && within(w, o.target) {
+            if engaged && within(w, o_target) {
                 return;
             }
-            let ctx = if o.combat.engaged {
+            let ctx = if engaged {
                 SearchContext::AttackMoveFresh
             } else {
                 SearchContext::AttackMoveKeep
@@ -1732,11 +1754,11 @@ fn attack_move_search(w: &mut World, a: ObjectId) {
                 ob.combat.engaged = true;
             } else {
                 // spec: S-0215 r118 claim 11 (the attack-move rule discards a target without the change-of-target ending: where its search finds no other, the attack state lasts to the no-target ending in the firing turn)
-                crate::infantry::watch_carry(w, a, o.target);
+                crate::infantry::watch_carry(w, a, o_target);
             }
         }
         AttackMoveMemory::Target(mem) => {
-            if within(w, Some(mem)) || (o.combat.engaged && within(w, o.target)) {
+            if within(w, Some(mem)) || (engaged && within(w, o_target)) {
                 return;
             }
             if let Some(ob) = w.obj_mut(a) {
@@ -1762,7 +1784,7 @@ fn attack_move_search(w: &mut World, a: ObjectId) {
             }
             if !found {
                 // spec: S-0215 r118 claim 11 (the attack-move rule puts a remembered target back without the change-of-target ending: the state stays as it was)
-                crate::infantry::watch_carry(w, a, o.target);
+                crate::infantry::watch_carry(w, a, o_target);
             }
             // spec: S-0301 claim 5, Moment of a retarget's let-go (revision 67, Q-2246: at the change of the firer's target)
             crate::emitters::retarget_let_go(w, a);

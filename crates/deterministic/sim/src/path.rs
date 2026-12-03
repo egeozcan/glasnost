@@ -3073,19 +3073,23 @@ fn holds(w: &World, id: ObjectId) -> bool {
 /// One path computation of [`compute_untraced`], from `start` else the
 /// unit's cell.
 fn compute_once(w: &mut World, id: ObjectId, mode: Mode, start: Option<CellXY>) -> Search {
-    let Some(o) = w.obj(id).cloned() else {
+    let Some(o) = w.obj(id) else {
         return Search::SearchFailed;
     };
+    // The unit as the computation begins, which the computation reads.
+    let (kind, type_index, pos, layer, owner) = (o.kind, o.type_index, o.pos, o.layer, o.owner);
+    let (has_walk, o_dest, seen) = (o.walk.is_some(), o.dest, o.beh.seen());
+    let was_stalled = stalled(w, o);
     let Some(mut goal) = search_goal(w, id) else {
         return Search::SearchFailed;
     };
     crate::trace::note(w, |p| p.goal = Some(goal));
     let r = w.rules_arc();
-    let Some(u) = r.unit(o.kind, o.type_index).cloned() else {
+    let Some(u) = r.unit(kind, type_index) else {
         return Search::SearchFailed;
     };
     // spec: S-0212 claim 20 (a train's recomputation starts where the step in progress leads)
-    let from = start.unwrap_or_else(|| o.pos.cell());
+    let from = start.unwrap_or_else(|| pos.cell());
     regions::ensure(w);
     let inside = w.cells.usable(from);
     // A unit inside the usable area may not step outside it (S-0211 Terms) and
@@ -3093,11 +3097,11 @@ fn compute_once(w: &mut World, id: ObjectId, mode: Mode, start: Option<CellXY>) 
     // area exactly when it stands inside it (S-0212 claim 14).
     let entered = inside;
     // spec: S-0212 claim 14 (the corridor-disabling state: entered, and a train or in retreat; no unit is a loaner or a team member yet)
-    let disabling = entered && (u.train || o.beh.seen() == Some(Behaviour::Retreat));
+    let disabling = entered && (u.train || seen == Some(Behaviour::Retreat));
     // spec: S-0212 claim 6 (the gate is skipped for a unit outside the usable area, and in the corridor-disabling state for a legal destination outside it)
     let gate_skipped =
         !inside || (disabling && w.cells.cell(goal).is_some() && !w.cells.usable(goal));
-    let on_deck = o.layer == Layer::Deck;
+    let on_deck = layer == Layer::Deck;
     // spec: S-0212 claim 6 (the gate compares the reach regions of the unit's cell, read for its deck when the unit is on a bridge deck, and of the destination, read for its deck when it is a bridge cell, for an aircraft as well)
     let gate = |w: &World, goal: CellXY| regions::compare(w, u.zone, from, on_deck, goal, true);
     if !gate_skipped && !gate(w, goal) {
@@ -3106,7 +3110,7 @@ fn compute_once(w: &mut World, id: ObjectId, mode: Mode, start: Option<CellXY>) 
     // spec: S-0212 claim 24 (destination substitution after the gate, not for trains)
     if !u.train {
         let reference = occupancy::reference_level(w, id);
-        let out = match o.kind {
+        let out = match kind {
             Kind::Infantry => occupancy::infantry_outcome(w, id, goal, reference),
             _ => occupancy::vehicle_outcome(w, id, goal, reference),
         };
@@ -3117,13 +3121,13 @@ fn compute_once(w: &mut World, id: ObjectId, mode: Mode, start: Option<CellXY>) 
             .any(|&b| w.obj(b).is_some_and(|x| x.kind == Kind::Building));
         let du = {
             let c = Pos::centre(goal, 0);
-            let dx = i64::from(o.pos.x - c.x);
-            let dy = i64::from(o.pos.y - c.y);
+            let dx = i64::from(pos.x - c.x);
+            let dy = i64::from(pos.y - c.y);
             // spec: S-0212 F6a (to the destination centre at world height 0, quirks.substitution_distance_flat_destination)
             let dz = if r.quirks.substitution_distance_flat_destination {
-                i64::from(o.pos.z)
+                i64::from(pos.z)
             } else {
-                i64::from(o.pos.z - w.surface_at(c.x, c.y))
+                i64::from(pos.z - w.surface_at(c.x, c.y))
             };
             root_floor(
                 (dx * dx + dy * dy + dz * dz) as u64,
@@ -3142,7 +3146,7 @@ fn compute_once(w: &mut World, id: ObjectId, mode: Mode, start: Option<CellXY>) 
                     r.mode,
                 ) as i64;
                 // spec: S-0212 claim 24 (adopted when nearer than D_u and the coarse estimate E allows it)
-                if d < du && estimate_ok(w, id, &u, c, goal) {
+                if d < du && estimate_ok(w, id, u, c, goal) {
                     goal = c;
                 }
             }
@@ -3152,8 +3156,7 @@ fn compute_once(w: &mut World, id: ObjectId, mode: Mode, start: Option<CellXY>) 
                 goal = c;
             }
         }
-        let walk =
-            o.walk.is_some() && crate::lift::current_locomotor(w, id) == Some(Locomotor::Walk);
+        let walk = has_walk && crate::lift::current_locomotor(w, id) == Some(Locomotor::Walk);
         let searched = search_goal(w, id);
         if walk && searched != Some(goal) {
             // spec: S-0208 claim 26 (r75, Q-3264 and Q-3303: the substitute cell is assigned as the walker's destination, replacing a cell, an object, which it then no longer holds as its destination, or a kept locomotor destination, which the assignment ends; an absorbing building it is to enter included: the contact and a queued or current enter stay) and S-0212 claim 24
@@ -3161,14 +3164,14 @@ fn compute_once(w: &mut World, id: ObjectId, mode: Mode, start: Option<CellXY>) 
         } else if !walk
             // spec: S-0212 claim 24 (only an adopted substitute replaces the destination cell) and S-0207 claim 29 (r92: a driver's searched cell is its installed point's, which can differ from its destination cell, as for the exit point of S-0417 claim 5, without any substitution)
             && searched != Some(goal)
-            && let Some(Target::Cell(d)) = o.dest
+            && let Some(Target::Cell(d)) = o_dest
             && d != goal
             && let Some(ob) = w.obj_mut(id)
         {
             // spec: S-0212 claim 24 and departure D3 (the adopted cell replaces the unit's destination cell, so arrival is judged against it)
             ob.dest = Some(Target::Cell(goal));
             // spec: S-0402 claim 10a (A chrono miner: an adopted substitute is a destination given while the miner holds contact, a qualified docking assignment, S-0207 claims 27 and 28)
-            crate::refresh::adopted(w, id, o.dest);
+            crate::refresh::adopted(w, id, o_dest);
         }
     }
     let marks = match mode {
@@ -3195,7 +3198,7 @@ fn compute_once(w: &mut World, id: ObjectId, mode: Mode, start: Option<CellXY>) 
         avoided: BTreeSet::new(),
     };
     // design: C7-P4 stalled blockers (a stalled unit's computation first looks for a way that keeps off the cells of stalled units in a deadlock, without a corridor, since the corridor reads terrain only; the computation's own searches follow when it finds none)
-    let ring = if !r.quirks.path_through_stalled_blockers && stalled(w, &o) {
+    let ring = if !r.quirks.path_through_stalled_blockers && was_stalled {
         stalled_ring(w, id)
     } else {
         BTreeMap::new()
@@ -3220,7 +3223,7 @@ fn compute_once(w: &mut World, id: ObjectId, mode: Mode, start: Option<CellXY>) 
     if detour.is_none()
         && !ring.is_empty()
         && !r.quirks.deadlock_no_yield
-        && shut_in(w, id, &u, &ring, goal)
+        && shut_in(w, id, u, &ring, goal)
         && give_way(w, id, &ring) == Some(true)
     {
         return compute_once(w, id, Mode::Fresh, start);
@@ -3237,7 +3240,7 @@ fn compute_once(w: &mut World, id: ObjectId, mode: Mode, start: Option<CellXY>) 
         return Search::SearchFailed;
     }
     // spec: S-0212 claim 13 (a jumpjet infantry type uses zone infantry for the coarse search of a path computation)
-    let coarse_zone = if o.kind == Kind::Infantry && u.jumpjet {
+    let coarse_zone = if kind == Kind::Infantry && u.jumpjet {
         MovementZone::Infantry
     } else {
         u.zone
@@ -3263,7 +3266,6 @@ fn compute_once(w: &mut World, id: ObjectId, mode: Mode, start: Option<CellXY>) 
     // The height level of the start pair (S-0212 claim 7).
     let reference = start_pair(w, id, from).1;
     let mode = r.mode;
-    let owner = o.owner;
     // trunc₅₃(t × k) for the threat value t of cell `c` (S-0212 F7): the
     // record of the unit's owner (claim 16a; none without an owner).
     let tk = |c: CellXY| {

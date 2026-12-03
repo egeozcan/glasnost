@@ -5366,11 +5366,11 @@ pub fn end_turn(w: &mut World, id: ObjectId) {
     if !is_aircraft(w, id) {
         return;
     }
-    let Some(o) = w.obj(id).cloned() else { return };
-    let alive = !crate::combat::damage::dead(&o);
+    let Some(o) = w.obj(id) else { return };
+    let alive = !crate::combat::damage::dead(o);
     if alive {
         discard_placeholder(w, id);
-        let Some(o) = w.obj(id).cloned() else { return };
+        let Some(o) = w.obj(id) else { return };
         let cur = o.beh.current;
         // spec: S-0501 claim 31 (the run lock is cleared in every update whose behaviour is none of attack, paradrop overfly, spy-plane approach and overfly)
         if !matches!(
@@ -5436,20 +5436,21 @@ fn smoke(w: &mut World, id: ObjectId) {
     if !rules.quirks.aircraft_smoke_scenario_draw {
         return;
     }
-    let Some(o) = w.obj(id).cloned() else { return };
+    let Some(o) = w.obj(id) else { return };
+    // The aircraft as the draw is judged, which the smoke reads.
+    let (health, pos, dead) = (o.health, o.pos, crate::combat::damage::dead(o));
     if height(w, id) <= 0 {
         return;
     }
     let mode = rules.mode;
     let s = crate::combat::damage::strength(w, id).max(1);
     let ratio =
-        F64::from_i64(i64::from(o.health), mode).div(F64::from_i64(i64::from(s), mode), mode);
+        F64::from_i64(i64::from(health), mode).div(F64::from_i64(i64::from(s), mode), mode);
     // spec: S-0501 claim 37 (a health ratio below the condition-red ratio and a height above 0: one U(0, 99) draw)
     if !ratio.lt(rules.general.condition_red) {
         return;
     }
     let u = w.rng.ranged(0, 99, rules.quirks.ranged_draw_half_span); // spec: S-0501 claim 37 (a U(0, 99) draw)
-    let dead = crate::combat::damage::dead(&o);
     // spec: S-0501 claim 37 (smoke when u < 10 alive, u < 80 dead)
     let shown = if dead { u < 80 } else { u < 10 };
     if !shown {
@@ -5459,7 +5460,7 @@ fn smoke(w: &mut World, id: ObjectId) {
     let made = crate::anims::spawn(
         w,
         DAMAGE_SMOKE,
-        Some(o.pos),
+        Some(pos),
         crate::anims::Spawn {
             creation: crate::anim_clock::Creation {
                 loop_delay: 0,
@@ -5483,7 +5484,7 @@ fn smoke(w: &mut World, id: ObjectId) {
             .map_or_else(|| DAMAGE_SMOKE.to_owned(), |t| t.name.clone());
         w.effects.push(crate::combat::effects::Effect::Anim {
             name,
-            pos: o.pos,
+            pos,
             delay: made.delay,
             reverse: false,
             z_adjust: None,

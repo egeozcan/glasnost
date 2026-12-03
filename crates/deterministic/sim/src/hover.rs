@@ -532,22 +532,22 @@ pub fn set_exit_fraction(w: &mut World, id: ObjectId) {
 /// whether its ground position changed.
 pub fn tick(w: &mut World, id: ObjectId) -> bool {
     let r = w.rules_arc();
-    let Some(o) = w.obj(id).cloned() else {
+    let Some(o) = w.obj(id) else {
         return false;
     };
     if o.hover.is_none() {
         return false;
     }
-    let Some(u) = r.unit(o.kind, o.type_index).cloned() else {
+    let Some(u) = r.unit(o.kind, o.type_index) else {
         return false;
     };
+    let before = (o.pos.x, o.pos.y);
     // A destination set without the assignment hook changed it: effective.
     take(w, id, false, true);
-    let before = (o.pos.x, o.pos.y);
     // spec: S-0503 State and ordering (not moving: no travel; height and spin still update); S-0314 Terms and claim 22 (a settled hovering vehicle that is down on the ground cannot move while it stays settled, `quirks.depot_loss_strands_hover`)
     let stuck = crate::depot::settled(w, id) && hover_height(w, id) <= 0;
     if moving(w, id) && !stuck {
-        travel_turn(w, id, &u);
+        travel_turn(w, id, u);
     }
     if w.obj(id).is_none() {
         return false;
@@ -596,8 +596,11 @@ fn travel_turn(w: &mut World, id: ObjectId, u: &UnitRules) {
     let r = w.rules_arc();
     let mode = r.mode;
     let q = r.quirks;
-    let Some(o) = w.obj(id).cloned() else { return };
+    let Some(o) = w.obj(id) else { return };
     let Some(h) = o.hover.clone() else { return };
+    // The vehicle as the turn begins, which the turn reads.
+    let pos = o.pos;
+    let straight = o.path.steps.len() >= 2 && o.path.steps[0] == o.path.steps[1];
     let one = F64::from_i64(1, mode);
     let choice;
     let mut d;
@@ -605,8 +608,8 @@ fn travel_turn(w: &mut World, id: ObjectId, u: &UnitRules) {
         // spec: S-0503 Terms (η turns towards the heading point at the rate of S-0206 claim 13)
         // spec: S-0204 claim 8 (β, the direction from the vehicle to P)
         let beta = direction(
-            i64::from(p.x - o.pos.x),
-            i64::from(p.y - o.pos.y),
+            i64::from(p.x - pos.x),
+            i64::from(p.y - pos.y),
             q.table_direction,
         );
         let omega = heading_rate(w, u);
@@ -619,7 +622,7 @@ fn travel_turn(w: &mut World, id: ObjectId, u: &UnitRules) {
         let throttle = if !powered(w, id) || dlt.abs() > HEADING_TOLERANCE {
             // spec: S-0503 F1 (T = 0 when not powered or |δ| > 8192)
             F64::ZERO
-        } else if dist(w, o.pos, goal, true) < HALF_THROTTLE_DISTANCE {
+        } else if dist(w, pos, goal, true) < HALF_THROTTLE_DISTANCE {
             // spec: S-0503 F1 (T = ½ when trunc(r(Δx² + Δy² + Δz²)) < 256, measured to D, else to P)
             crate::consts::HALF
         } else {
@@ -627,7 +630,6 @@ fn travel_turn(w: &mut World, id: ObjectId, u: &UnitRules) {
         };
         // spec: S-0503 claim 3 (while T > 0, B = the boost factor when at least two stored steps remain and the first two are equal, else 1; while T = 0, B keeps its value)
         let boost = if throttle.gt(F64::ZERO) {
-            let straight = o.path.steps.len() >= 2 && o.path.steps[0] == o.path.steps[1];
             if straight { r.general.hover.boost } else { one }
         } else {
             h.boost
@@ -649,7 +651,7 @@ fn travel_turn(w: &mut World, id: ObjectId, u: &UnitRules) {
             d = step_length(w, id, u);
         }
         // spec: S-0503 F5 (arrived when trunc(r(Δx² + Δy²)) ≤ d, map plane only)
-        if dist(w, o.pos, p, false) <= d as u64 {
+        if dist(w, pos, p, false) <= d as u64 {
             // spec: S-0503 claim 7 (no snap: it keeps its position and chooses its next heading point); claim 13 (each F5 arrival puts it between steps again); claim 15 (clearing P alone does not clear its reservation)
             with(w, id, |s| {
                 s.point = None;
@@ -672,7 +674,7 @@ fn travel_turn(w: &mut World, id: ObjectId, u: &UnitRules) {
             // spec: S-0503 claims 7 and 15 (the initial path update can finish or fail the move before the choice)
             let old = path_update(w, id, Some(p));
             choice = choose_next(w, id, old);
-            let at = w.obj(id).map_or(o.pos, |x| x.pos);
+            let at = w.obj(id).map_or(pos, |x| x.pos);
             match choice {
                 Choice::NoPoint | Choice::Completed => {
                     // spec: S-0503 claim 15 (a non-refusing choice that leaves no point, a deferred or failed search included: the actual-position flag, then a cell-arrival update there)
@@ -710,7 +712,7 @@ fn travel_turn(w: &mut World, id: ObjectId, u: &UnitRules) {
         let s = state(w, id);
         if s.as_ref().is_some_and(|s| s.between && s.point.is_some()) {
             // spec: S-0503 claim 13 (the positive advance with a heading point ends the between-steps state: the flag at the actual position is cleared before the position moves, even if it stays in that cell)
-            let at = w.obj(id).map_or(o.pos, |x| x.pos);
+            let at = w.obj(id).map_or(pos, |x| x.pos);
             unmark(w, id, at);
             with(w, id, |s| s.between = false);
         }

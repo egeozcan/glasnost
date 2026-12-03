@@ -1303,11 +1303,11 @@ fn fresh_search(w: &mut World, id: ObjectId, u: &UnitRules) -> Search {
 
 /// The look at the first cell of a new path (S-0207 claim 15).
 fn first_cell_look(w: &mut World, id: ObjectId, u: &UnitRules) {
-    let Some(o) = w.obj(id).cloned() else { return };
+    let Some(o) = w.obj(id) else { return };
     let Some(&d) = o.path.steps.first() else {
         return;
     };
-    let here = o.pos.cell();
+    let (here, owner) = (o.pos.cell(), o.owner);
     let cell = neighbour(here, d);
     // spec: S-0207 claim 15 (first cell of a new path: an allied closed gate is told to open)
     if let Some(gate) = process::closed_friendly_gate(w, id, cell) {
@@ -1322,7 +1322,7 @@ fn first_cell_look(w: &mut World, id: ObjectId, u: &UnitRules) {
         return;
     };
     let near_owner = w.obj(near).and_then(|x| x.owner);
-    if !w.allied(o.owner, near_owner) {
+    if !w.allied(owner, near_owner) {
         return;
     }
     // spec: S-0207 claim 15 and F7 (the look's give-up test adds contact with nothing)
@@ -1495,7 +1495,7 @@ pub(crate) fn request_scatter(w: &mut World, id: ObjectId, c: CellXY) {
 /// cell's wall whatever its owner. It attacks by an override (S-0215 claim
 /// 10).
 pub(crate) fn attack_obstacle(w: &mut World, id: ObjectId, c: CellXY) {
-    let Some(o) = w.obj(id).cloned() else { return };
+    let Some(owner) = w.obj(id).map(|o| o.owner) else { return };
     let r = w.rules_arc();
     let reference = occupancy::reference_level(w, id);
     let layer = occupancy::layers_for(w, c, reference).0;
@@ -1503,9 +1503,9 @@ pub(crate) fn attack_obstacle(w: &mut World, id: ObjectId, c: CellXY) {
         // spec: S-0207 table T4 (the first listed object when its house is not allied; a terrain object is never allied)
         Some(f) => {
             let fo = w.obj(f);
-            let allied = fo.is_some_and(|x| x.kind != Kind::Terrain && w.allied(o.owner, x.owner));
+            let allied = fo.is_some_and(|x| x.kind != Kind::Terrain && w.allied(owner, x.owner));
             // design: #439 (dummy mode: another house's vehicle never attacks a dummy-mode house's object in its way)
-            let spared = fo.is_some_and(|x| w.dummy_spares(o.owner, x.owner));
+            let spared = fo.is_some_and(|x| w.dummy_spares(owner, x.owner));
             (!allied && !spared).then_some(Target::Object(f))
         }
         // spec: S-0207 table T4 (no object listed: the cell's wall, whatever its owner)
@@ -1572,8 +1572,8 @@ fn crush_mode(w: &World, id: ObjectId, u: &UnitRules, first: CellXY, second: Cel
 /// blocker (S-0212 claim 22, S-0207 table T4, S-0503 table T1).
 pub(crate) fn blocked_step(w: &mut World, id: ObjectId) {
     let t = w.tick;
-    let Some(o) = w.obj(id).cloned() else { return };
-    let since = o.path.blocked_since.unwrap_or(t);
+    let Some(o) = w.obj(id) else { return };
+    let (since, retry_at) = (o.path.blocked_since.unwrap_or(t), o.path.retry_at);
     if let Some(ob) = w.obj_mut(id) {
         ob.path.blocked_since = Some(since);
         if let Some(dd) = ob.drive.as_mut() {
@@ -1583,7 +1583,7 @@ pub(crate) fn blocked_step(w: &mut World, id: ObjectId) {
     let waiting = path::delay_runs(w, id);
     trace::record(w, id, || trace::What::Blocked {
         since,
-        waiting_until: waiting.then_some(o.path.retry_at),
+        waiting_until: waiting.then_some(retry_at),
     });
     // spec: S-0212 claim 22 (a re-path for a blocked next step waits for the retry delay); claim 21 (a changed destination has ended it)
     if path::waits(w, id) {
