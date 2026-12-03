@@ -1524,6 +1524,65 @@ fn mobiles_drawn_with_a_relight_take_the_new_light() {
     assert_eq!(relit, walker_rows(&scene));
 }
 
+/// design: perf (#548): a relight with the same buildings gone repaints the
+/// cell pass in place: its revision stays (the renderer keeps its cull) and
+/// its drawings read the rows a game lit that way from the start reads.
+#[test]
+fn a_relight_repaints_the_cell_pass_in_place() {
+    let (import, catalogue, assets) = context();
+    let map = testkit::empty_map(24);
+    let palettes = PaletteState::at_program_start(None, None, PaletteQuirks::default());
+    let options = Options::default();
+    let inputs = Inputs {
+        map: &map,
+        import: &import,
+        catalogue: &catalogue,
+        palettes: &palettes,
+        assets: &assets,
+        options: &options,
+        rules: None,
+        cells: None,
+    };
+    let live_of = || {
+        let (mut built, painter) = build_parts(&inputs, true);
+        let world = testkit::game_with(&testkit::combat_ruleset(), 24, 3);
+        let sim_rules = world.rules_arc();
+        let live = Live::new(
+            &inputs,
+            &mut built,
+            painter,
+            (world, sim_rules, testkit::setup(3), Vec::new()),
+        );
+        (live, built.scene)
+    };
+    let cell_pass = |scene: &Scene| {
+        let items = &scene.items[..scene.cell_pass_len];
+        (
+            items
+                .iter()
+                .map(|i| (i.image, i.x, i.y, i.object))
+                .collect::<Vec<_>>(),
+            drawn_rows(scene, items.iter()),
+        )
+    };
+    // An invented change of the current ambient, hundredths.
+    const DIM: i32 = 37;
+    let (mut live, mut scene) = live_of();
+    live.redraw(&inputs, &mut scene);
+    let rev = scene.cell_pass_rev;
+    let lit = cell_pass(&scene);
+    assert!(!lit.1.is_empty(), "the cell pass reads rows");
+    live.world.lighting.current += DIM;
+    live.redraw(&inputs, &mut scene);
+    assert_eq!(scene.cell_pass_rev, rev, "the cell pass keeps its revision");
+    let relit = cell_pass(&scene);
+    assert_ne!(relit.1, lit.1, "the new light shades the cell pass otherwise");
+    let (mut fresh, mut fresh_scene) = live_of();
+    fresh.world.lighting.current += DIM;
+    fresh.redraw(&inputs, &mut fresh_scene);
+    assert_eq!(relit, cell_pass(&fresh_scene), "as a game lit so from the start");
+}
+
 // ---------------------------------------------------------------------------
 // Combat in the live view (synthetic combat ruleset, invented overlay art)
 // ---------------------------------------------------------------------------

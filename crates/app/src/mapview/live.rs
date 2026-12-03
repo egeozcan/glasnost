@@ -4266,27 +4266,34 @@ impl Live {
         // Overlays that changed during play are drawn again from the game's
         // cells (S-0112 claims 1 to 9); their static items leave the cell pass.
         let grid = &self.world.cells.grid;
-        let mut changed = self.changed_overlays.clone();
+        // design: perf (#548): the changed cells are brought up to date in place, noting
+        // whether any value changed or any cell joined, instead of a copy compared whole
+        let mut changed = std::mem::take(&mut self.changed_overlays);
+        let mut differs = false;
         // The cells changed before keep their place with today's values;
         // the others join when they differ from the start.
         for (c, v) in changed.iter_mut() {
             if let Some(cell) = grid.get(*c) {
-                *v = (cell.overlay, cell.overlay_data);
+                let now = (cell.overlay, cell.overlay_data);
+                differs |= *v != now;
+                *v = now;
             }
         }
         for &(c, i) in &self.legal_cells {
             let Some(cell) = grid.get(c) else { continue };
             let now = (cell.overlay, cell.overlay_data);
-            if self.start_overlays.get(i) != Some(&now) {
+            if self.start_overlays.get(i) != Some(&now) && changed.get(&c) != Some(&now) {
                 changed.insert(c, now);
+                differs = true;
             }
         }
         // design: render (#138) (the cells that left their start value in a tick whose frame was put off join with today's values)
         for c in std::mem::take(&mut self.joined_overlays) {
-            if let Some(cell) = grid.get(c) {
-                changed
-                    .entry(c)
-                    .or_insert((cell.overlay, cell.overlay_data));
+            if let Some(cell) = grid.get(c)
+                && !changed.contains_key(&c)
+            {
+                changed.insert(c, (cell.overlay, cell.overlay_data));
+                differs = true;
             }
         }
         // A relight draws the changed overlays again too, so that they take
@@ -4305,7 +4312,7 @@ impl Live {
             grid.get(*c)
                 .is_some_and(|cell| self.kept_overlays.get(c).is_none_or(|k| k.cell != *cell))
         });
-        if changed != self.changed_overlays || relit || stale {
+        if differs || relit || stale {
             // design: render (#147): only the changed cells whose whole cell differs from the one
             // their kept drawings were drawn from, or that have none, are drawn again
             let grid = &self.world.cells.grid;
@@ -4348,14 +4355,42 @@ impl Live {
                 .filter_map(|k| k.body)
                 .chain(kept.iter().filter_map(|k| k.shadow))
                 .collect();
-            self.changed_overlays = changed;
         }
+        self.changed_overlays = changed;
         for c in self.changed_overlays.keys() {
             if let Some(codes) = self.overlay_codes.get(c) {
                 gone.extend(codes.iter().copied());
             }
         }
-        if gone != self.gone || relit || retinted {
+        // design: perf (#548): a relight or a retint with the same buildings gone changes only
+        // the paints of the cell pass's items; they are copied in place, and the cell pass
+        // keeps its revision while every item keeps its place, image and stack
+        let repainted = gone == self.gone
+            && (relit || retinted)
+            && scene.items.len() >= self.cell_pass_len
+            && {
+                let mut now = self
+                    .cell_pass
+                    .iter()
+                    .filter(|i| i.object.is_none_or(|o| !gone.contains(&o)));
+                let mut same = true;
+                for dst in &mut scene.items[..self.cell_pass_len] {
+                    match now.next() {
+                        Some(src)
+                            if (src.image, src.x, src.y, src.stack)
+                                == (dst.image, dst.x, dst.y, dst.stack) =>
+                        {
+                            *dst = *src;
+                        }
+                        _ => {
+                            same = false;
+                            break;
+                        }
+                    }
+                }
+                same && now.next().is_none()
+            };
+        if !repainted && (gone != self.gone || relit || retinted) {
             scene.items.clear();
             scene.items.extend(
                 self.cell_pass
