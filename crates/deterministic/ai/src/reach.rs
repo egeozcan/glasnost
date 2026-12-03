@@ -20,16 +20,16 @@ use glasnost_sim::structures::{bunker, garrison};
 use glasnost_sim::world::{ObjectId, Pos, World};
 
 /// The magnitude past which a range, a bonus or a distance takes no bound.
-// design: perf (#541) a sanity limit: no wrap can happen below it
+// nocite: design: perf (#541) a sanity limit: no wrap can happen below it
 const BIG: i64 = 1 << 24;
 
 /// The magnitude past which a cell count (a foundation side, the occupy or
 /// bunker bonus) takes no bound.
-// design: perf (#541) a sanity limit: no wrap can happen below it
+// nocite: design: perf (#541) a sanity limit: no wrap can happen below it
 const CELLS: i64 = 1 << 12;
 
 /// The largest whole elevation cap a bound is taken for.
-// design: perf (#541) a sanity limit: E₂ stays far below 2³¹
+// nocite: design: perf (#541) a sanity limit: E₂ stays far below 2³¹
 const CAP: i128 = 4096;
 
 /// One unit's bound, or none (every target may be in range).
@@ -58,7 +58,7 @@ fn plain_level(w: &World, c: CellXY) -> i32 {
 /// decreasing in `n`.
 pub(crate) fn root_lower(n: u64) -> i64 {
     let s = isqrt(u128::from(n)) as i64;
-    // design: perf (#541) a margin of √n / 1024 + 4 over the table root's error
+    // nocite: design: perf (#541) a margin of √n / 1024 + 4 over the table root's error
     s - s / 1024 - 4
 }
 
@@ -93,6 +93,7 @@ impl Reach {
                     return true;
                 }
                 // E₁ = ⌊r(σ)⌋ ≤ √σ + 1 ≤ |E₂| + h + 1 (to nearest, n may round up by one part in 2²³).
+                // nocite: design: perf (#541) a margin of 2 over that bound
                 e2 + h + 2
             }
         };

@@ -77,7 +77,7 @@ fn slots(w: &World, t: TypeRef, elite: bool) -> impl Iterator<Item = WeaponId> +
 
 /// The weapons [`air_slots`] answers: at most two named, or every
 /// ordinary slot ([`slots`]).
-// design: perf (#545) no list is made for the one or two weapons of the common rows
+// nocite: design: perf (#545) no list is made for the one or two weapons of the common rows
 enum AirSlots {
     Named([Option<WeaponId>; 2]),
     Every,

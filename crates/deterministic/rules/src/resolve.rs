@@ -582,7 +582,7 @@ struct KeyIndex(Option<BTreeMap<String, usize>>);
 
 impl KeyIndex {
     /// From how many members, on both sides, an index is built.
-    // design: perf (#539) below this a scan is as cheap as building the index
+    // nocite: design: perf (#539) below this a scan is as cheap as building the index
     const FROM: usize = 16;
 
     fn of(members: &[Member], incoming: usize) -> Self {
