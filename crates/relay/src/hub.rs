@@ -90,6 +90,7 @@ use glasnost_net::wire::{
 };
 use glasnost_net::{Field, Params};
 use glasnost_ui::setup::net_period_ms;
+use tokio_tungstenite::tungstenite::Bytes;
 
 /// A connection, by the hub's number (also its member id in a room).
 pub type ConnId = MemberId;
@@ -186,8 +187,9 @@ pub enum Out {
     Send {
         /// The connection.
         to: ConnId,
-        /// One message.
-        bytes: Vec<u8>,
+        /// One message. A forwarded message is shared by every recipient,
+        /// not copied for each (#566).
+        bytes: Bytes,
     },
     /// Send a keepalive (a WebSocket ping) on this connection.
     Keepalive {
@@ -683,8 +685,9 @@ impl Hub {
         }
     }
 
-    fn send(&mut self, now_ms: u64, to: ConnId, bytes: Vec<u8>) {
+    fn send(&mut self, now_ms: u64, to: ConnId, bytes: impl Into<Bytes>) {
         if let Some(c) = self.conns.get_mut(&to) {
+            let bytes = bytes.into();
             c.last_sent = now_ms;
             self.stats.messages_out += 1;
             self.stats.bytes_out += bytes.len() as u64;
@@ -979,7 +982,10 @@ impl Hub {
             }
         };
         let code = self.room_of(conn);
-        let Some(game) = code.and_then(|code| self.rooms.get_mut(&code)?.game.as_mut()) else {
+        let Some(game) = code
+            .as_deref()
+            .and_then(|code| self.rooms.get_mut(code)?.game.as_mut())
+        else {
             self.stats.outside_game += 1;
             return;
         };
@@ -1061,7 +1067,7 @@ impl Hub {
                     Some(true) => self.stats.held_parts += 1,
                     _ => self.stats.held_refused += 1,
                 }
-                if let Some(code) = self.room_of(conn) {
+                if let Some(code) = code {
                     self.finish_rounds(now_ms, &code, false);
                 }
                 return;
@@ -1120,11 +1126,16 @@ impl Hub {
             .map(|(_, c)| c)
             .chain(game.catching())
             .collect();
+        // With no rejoin under way a forward changes nothing after it.
+        // design: perf (#566)
+        let rejoining = game.rejoin.is_some();
         self.stats.forwarded += 1;
+        // One copy, shared by every recipient. design: perf (#566)
+        let shared = Bytes::copy_from_slice(bytes);
         for t in to {
-            self.send(now_ms, t, bytes.to_vec());
+            self.send(now_ms, t, shared.clone());
         }
-        if let Some(code) = self.room_of(conn) {
+        if rejoining && let Some(code) = code {
             self.after_forward(now_ms, &code);
         }
     }
