@@ -216,3 +216,118 @@ fn the_cell_pass_cull_follows_every_change() {
     s.cell_pass_rev += 1;
     check(&s, (100, 60), &all, "a shorter cell pass");
 }
+
+/// design: perf (#548): a cell pass whose items keep their places and
+/// images but take other rows (a relight, a retint) keeps its cull, with no
+/// new revision, and draws as the CPU draws it, the new rows and all.
+#[test]
+fn a_repainted_cell_pass_keeps_its_cull() {
+    let Some((device, queue)) = device() else {
+        return;
+    };
+    let mut s = scene();
+    let mut r = MapRenderer::new(&device, &queue, &s, COLOR_FORMAT).expect("scene uploads");
+    let all = Filter::default();
+    let cell = s.cell_pass_len;
+    let (differing, _) = draw(&device, &queue, &mut r, &s, (0, 0), &all);
+    assert_eq!(differing, 0, "the first frame");
+    let before = s.compose(
+        &View {
+            origin: (0, 0),
+            size: SIZE,
+            reference: DEPTH_REFERENCE,
+        },
+        &all,
+        &ComposeQuirks::default(),
+    );
+    for it in &mut s.items[..cell] {
+        it.paint = match it.paint {
+            Paint::Row(k) => Paint::Row(1 - k),
+            other => other,
+        };
+    }
+    let after = s.compose(
+        &View {
+            origin: (0, 0),
+            size: SIZE,
+            reference: DEPTH_REFERENCE,
+        },
+        &all,
+        &ComposeQuirks::default(),
+    );
+    assert_ne!(before.to_rgba(), after.to_rgba(), "the rows show");
+    let (differing, _) = draw(&device, &queue, &mut r, &s, (0, 0), &all);
+    assert_eq!(differing, 0, "the repainted cell pass");
+    let (differing, _) = draw(&device, &queue, &mut r, &s, (200, 100), &all);
+    assert_eq!(differing, 0, "the repainted cell pass, the view moved");
+}
+
+/// design: perf (#548): a timing probe of a frame of a 200 × 200 cell pass
+/// whose revision is new each frame (the cull filed again) and of one
+/// whose revision stays. Run it in release with `--ignored --nocapture`.
+#[test]
+#[ignore = "a timing probe (#548)"]
+fn probe_cell_pass_revision() {
+    let Some((device, queue)) = device() else {
+        return;
+    };
+    let mut s = Scene::default();
+    s.add_row(std::array::from_fn(|i| (i as u16).wrapping_mul(97)));
+    let piece = s.add_image(image(60, 30, 1));
+    for cy in 0..200 {
+        for cx in 0..200 {
+            s.items.push(item(
+                piece,
+                (cx - cy) * 30,
+                (cx + cy) * 15,
+                DepthTest::Writer,
+                -(cx + cy),
+                Group::Tiles,
+            ));
+        }
+    }
+    s.cell_pass_len = s.items.len();
+    let mut r = MapRenderer::new(&device, &queue, &s, COLOR_FORMAT).expect("scene uploads");
+    let (color, depth) = targets(&device, (1920, 1080), COLOR_FORMAT);
+    let depth = depth.create_view(&Default::default());
+    let view = View {
+        origin: (0, 2000),
+        size: (1920, 1080),
+        reference: DEPTH_REFERENCE,
+    };
+    let q = ComposeQuirks::default();
+    for bump in [true, false] {
+        let mut total = 0.0;
+        for f in 0..105 {
+            if bump {
+                s.cell_pass_rev += 1;
+            }
+            let start = std::time::Instant::now();
+            let mut encoder = device.create_command_encoder(&Default::default());
+            r.render(
+                &device,
+                &queue,
+                &mut encoder,
+                &color,
+                &depth,
+                &s,
+                &view,
+                &Filter::default(),
+                &q,
+            );
+            let took = start.elapsed().as_secs_f64() * 1000.0;
+            queue.submit([encoder.finish()]);
+            device
+                .poll(wgpu::PollType::wait_indefinitely())
+                .expect("the GPU finishes");
+            if f >= 5 {
+                total += took;
+            }
+        }
+        println!(
+            "cell pass of {} items, revision new each frame {bump}: recording {:.3} ms a frame",
+            s.cell_pass_len,
+            total / 100.0
+        );
+    }
+}

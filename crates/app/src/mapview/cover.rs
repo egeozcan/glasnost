@@ -253,15 +253,20 @@ pub fn alpha_moved(
         let (gw, gh) = (g.image.width() as i32, g.image.height() as i32);
         g.x < x1 && g.x + gw > x0 && g.y < y1 && g.y + gh > y0
     };
-    fn placed<'a>(g: &Glow<'a>) -> (i32, i32, &'a glasnost_fmt::image::IndexedImage) {
-        (g.x, g.y, g.image)
-    }
-    let glows_kept = kept_light
-        .glows
-        .iter()
-        .filter(glow_meets)
-        .map(placed)
-        .eq(light.glows.iter().filter(glow_meets).map(placed));
+    // design: perf (#550): the same image frame (the same sprite's) is the same image without
+    // comparing its pixels; others are compared by value as before
+    let same = |a: &Glow<'_>, b: &Glow<'_>| {
+        (a.x, a.y) == (b.x, b.y) && (std::ptr::eq(a.image, b.image) || a.image == b.image)
+    };
+    let mut was = kept_light.glows.iter().filter(glow_meets);
+    let mut now = light.glows.iter().filter(glow_meets);
+    let glows_kept = loop {
+        match (was.next(), now.next()) {
+            (None, None) => break true,
+            (Some(a), Some(b)) if same(a, b) => {}
+            _ => break false,
+        }
+    };
     if !glows_kept
         || !kept_light
             .covers

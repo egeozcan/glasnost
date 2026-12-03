@@ -1,8 +1,9 @@
 //! A timing probe of beam pixels on the GPU map path (design: render
 //! (#117)), our own tooling: thirty thick beams over a 1920 × 1080 view,
 //! most of them beyond it, drawn on frames whose view moves and spots stay
-//! (a pan), frames whose spots change and view stays (a tick), and frames
-//! where neither changes. It prints the mean recording time, the mean time
+//! (a pan), frames whose spots change and view stays (a tick), frames
+//! where neither changes, and frames where one beam's spots change (design:
+//! perf (#552)). It prints the mean recording time, the mean time
 //! with the GPU's work, and the renderer's counts of each kind of frame.
 //! It asserts nothing; ignored, run it with
 //! `cargo test --release -p glasnost-render --test map_gpu_spot_probe -- --ignored --nocapture`.
@@ -130,7 +131,8 @@ fn probe_beam_pixels() {
         "probe: {BEAMS} beams, {spots} spots, view {}x{}",
         SIZE.0, SIZE.1
     );
-    for kind in ["pan", "tick", "still"] {
+    // design: perf (#552): "one", a frame where one beam's spots change
+    for kind in ["pan", "tick", "still", "one"] {
         let mut recording = 0.0;
         let mut total = 0.0;
         let mut sum = MapStats::default();
@@ -141,6 +143,10 @@ fn probe_beam_pixels() {
             };
             if kind == "tick" {
                 beams(&mut s, f as i32 + 1);
+            }
+            if kind == "one" {
+                let b = f as i32 % BEAMS;
+                s.spots[b as usize] = beam(b, f as i32 + 1);
             }
             let view = View {
                 origin,

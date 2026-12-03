@@ -1524,6 +1524,72 @@ fn mobiles_drawn_with_a_relight_take_the_new_light() {
     assert_eq!(relit, walker_rows(&scene));
 }
 
+/// design: perf (#548): a relight with the same buildings gone repaints the
+/// cell pass in place: its revision stays (the renderer keeps its cull) and
+/// its drawings read the rows a game lit that way from the start reads.
+#[test]
+fn a_relight_repaints_the_cell_pass_in_place() {
+    let (import, catalogue, assets) = context();
+    let map = testkit::empty_map(24);
+    let palettes = PaletteState::at_program_start(None, None, PaletteQuirks::default());
+    let options = Options::default();
+    let inputs = Inputs {
+        map: &map,
+        import: &import,
+        catalogue: &catalogue,
+        palettes: &palettes,
+        assets: &assets,
+        options: &options,
+        rules: None,
+        cells: None,
+    };
+    let live_of = || {
+        let (mut built, painter) = build_parts(&inputs, true);
+        let world = testkit::game_with(&testkit::combat_ruleset(), 24, 3);
+        let sim_rules = world.rules_arc();
+        let live = Live::new(
+            &inputs,
+            &mut built,
+            painter,
+            (world, sim_rules, testkit::setup(3), Vec::new()),
+        );
+        (live, built.scene)
+    };
+    let cell_pass = |scene: &Scene| {
+        let items = &scene.items[..scene.cell_pass_len];
+        (
+            items
+                .iter()
+                .map(|i| (i.image, i.x, i.y, i.object))
+                .collect::<Vec<_>>(),
+            drawn_rows(scene, items.iter()),
+        )
+    };
+    // An invented change of the current ambient, hundredths.
+    const DIM: i32 = 37;
+    let (mut live, mut scene) = live_of();
+    live.redraw(&inputs, &mut scene);
+    let rev = scene.cell_pass_rev;
+    let lit = cell_pass(&scene);
+    assert!(!lit.1.is_empty(), "the cell pass reads rows");
+    live.world.lighting.current += DIM;
+    live.redraw(&inputs, &mut scene);
+    assert_eq!(scene.cell_pass_rev, rev, "the cell pass keeps its revision");
+    let relit = cell_pass(&scene);
+    assert_ne!(
+        relit.1, lit.1,
+        "the new light shades the cell pass otherwise"
+    );
+    let (mut fresh, mut fresh_scene) = live_of();
+    fresh.world.lighting.current += DIM;
+    fresh.redraw(&inputs, &mut fresh_scene);
+    assert_eq!(
+        relit,
+        cell_pass(&fresh_scene),
+        "as a game lit so from the start"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Combat in the live view (synthetic combat ruleset, invented overlay art)
 // ---------------------------------------------------------------------------
@@ -8215,6 +8281,72 @@ fn relight_probe() {
     );
 }
 
+/// design: perf (#547): a timing probe of `Painter::free_unused_rows` after
+/// each relight of [`relight_probe`]'s map and lights: ambient steps, and
+/// one light going out and coming on again. Run it in release with
+/// `--ignored --nocapture`; it prints mean milliseconds and the rows held,
+/// so that runs before and after a change can be compared.
+#[test]
+#[ignore = "a timing probe (#547)"]
+fn free_unused_rows_probe() {
+    use glasnost_render::light::{DetailLevel, LightSource};
+    let (import, catalogue, assets) = context_with(RULES);
+    let map = testkit::empty_map(200);
+    let palettes = PaletteState::at_program_start(None, None, PaletteQuirks::default());
+    let options = Options::default();
+    let inputs = Inputs {
+        map: &map,
+        import: &import,
+        catalogue: &catalogue,
+        palettes: &palettes,
+        assets: &assets,
+        options: &options,
+        rules: None,
+        cells: None,
+    };
+    let (built, mut painter) = build_parts(&inputs, true);
+    let mut scene = built.scene;
+    let mut held = scene.items.clone();
+    let normal = map.lighting.normal;
+    // Invented light values, as relight_probe's.
+    let lights: Vec<LightSource> = (0..40)
+        .map(|k| LightSource {
+            x: (k % 8 * 50 + 20) * 256 + 128,
+            y: (k / 8 * 70 + 30) * 256 + 128,
+            radius: 2048,
+            intensity: 500,
+            tint: [100, 60, 20],
+            required_detail: DetailLevel::Low,
+        })
+        .collect();
+    painter.set_building_lights(lights.clone());
+    painter.relight(&inputs, &mut scene, &mut held, normal.ambient, normal);
+    painter.free_unused_rows(held.iter());
+    const N: u32 = 40;
+    let mut freeing = std::time::Duration::ZERO;
+    for k in 0..N as i32 {
+        if k % 4 == 3 {
+            let on = if k % 8 == 3 {
+                &lights[1..]
+            } else {
+                &lights[..]
+            };
+            painter.set_building_lights(on.to_vec());
+        }
+        let step = normal.ambient + k % 3;
+        painter.relight(&inputs, &mut scene, &mut held, step, normal);
+        let t = std::time::Instant::now();
+        painter.free_unused_rows(held.iter());
+        freeing += t.elapsed();
+    }
+    println!(
+        "free_unused_rows probe: {} held items, {} rows; free_unused_rows {:.3} ms a relight",
+        held.len(),
+        scene.rows.len(),
+        freeing.as_secs_f64() * 1000.0 / f64::from(N)
+    );
+}
+
 /// design: render (#107): the house-colour tables of an effect tint gone
 /// give their rows to the next tint's tables; a kept drawing that still
 /// takes an old tint's table keeps it.
@@ -8257,6 +8389,50 @@ fn retinted_house_tables_give_their_rows_back() {
             kept,
             "the kept drawing's table"
         );
+    });
+}
+
+/// design: perf (#547): the marks of the rows kept drawings read keep a
+/// table whichever of its rows is named, by one drawing or by a run of
+/// drawings naming the same rows: an old tint's table read only through its
+/// last row, by drawings repeated, keeps its rows, and one read by none
+/// gives them back.
+#[test]
+fn a_table_read_through_one_row_keeps_its_rows() {
+    // An invented effect tint, hundredths.
+    const TINT: [i32; 3] = [120, 80, 150];
+    with_rules_inputs(false, RULES, |inputs, painter, scene| {
+        let draw = |painter: &mut super::build::Painter, scene: &mut Scene| {
+            let (mut e, _) = painter.mobiles(inputs, scene, &[plain_mobile(Kind::Infantry)]);
+            e.remove(0).items
+        };
+        let held = draw(painter, scene);
+        let slice = held
+            .iter()
+            .find_map(|i| match i.paint {
+                Paint::Lit(s) | Paint::LitDiamond(s) | Paint::Translucent(s, _) => Some(s),
+                _ => None,
+            })
+            .expect("a drawing reads a table");
+        let range = slice.base as usize..slice.base as usize + usize::from(slice.rows);
+        let kept = scene.rows[range.clone()].to_vec();
+        let mut last_row = held[0];
+        last_row.paint = Paint::Row(range.end - 1);
+        let by_row = [last_row; 3];
+        painter.set_effect_tint(Some(TINT));
+        painter.free_unused_rows(by_row.iter());
+        // The next tint's tables take no rows of the table still read.
+        let now = draw(painter, scene);
+        assert_eq!(
+            scene.rows[range.clone()],
+            kept[..],
+            "the table read by a row"
+        );
+        // Read by none now: its rows go to the next tint's tables.
+        painter.set_effect_tint(Some([TINT[0] + 1, TINT[1], TINT[2]]));
+        painter.free_unused_rows(now.iter());
+        let _ = draw(painter, scene);
+        assert_ne!(scene.rows[range], kept[..], "the table gave its rows back");
     });
 }
 
@@ -11207,4 +11383,73 @@ fn a_relight_lights_a_cell_by_its_level_in_play() {
     let (flat, raised) = (relit(false), relit(true));
     // spec: S-0104 Constants (the normal set's absent-key level factor, 8 ‰ per height level)
     assert_eq!(raised.unscaled_ground, flat.unscaled_ground + 4 * 8);
+}
+
+/// spec: S-0104 claim 20 (a cell whose height level changes in play gets an incremental update
+/// on the tick of the change, after its new level is set: the height terms of its new level from
+/// the first frame drawn after it; the source sum, tints and table of its last full recompute
+/// kept; a cell whose tile changes but not its level gets no update) and claim 9 (the incremental
+/// update's height term); S-0511 claims 6 and 19 (a pier's cells change level in play). The
+/// frame drawn after the tick and a frame put off on that tick both show it.
+#[test]
+fn a_height_change_updates_its_cell_on_that_tick() {
+    let (import, catalogue, assets) = context();
+    let map = testkit::map();
+    let palettes = PaletteState::at_program_start(None, None, PaletteQuirks::default());
+    let options = Options::default();
+    let inputs = Inputs {
+        map: &map,
+        import: &import,
+        catalogue: &catalogue,
+        palettes: &palettes,
+        assets: &assets,
+        options: &options,
+        rules: None,
+        cells: None,
+    };
+    // Clear level-0 cells of the synthetic map: one changed, one beside it.
+    let (c, other) = (testkit::cell(0, 6), testkit::cell(1, 6));
+    for put_off in [false, true] {
+        let (mut live, mut scene) = synthetic_live();
+        live.redraw(&inputs, &mut scene);
+        let before = live.cell_light(c).expect("the cell is lit");
+        let beside = live.cell_light(other);
+        let relights = live.relights();
+        // A tile changed with no level change: no update.
+        live.world.cells.grid.get_mut(other).unwrap().tile += 1;
+        live.redraw(&inputs, &mut scene);
+        assert_eq!(live.relights(), relights, "a tile change: no update");
+        // The level raised by 4, nothing else changed.
+        let cell = live.world.cells.grid.get_mut(c).unwrap();
+        assert_eq!(cell.level, 0);
+        cell.level = 4;
+        if put_off {
+            live.put_off_frame(&inputs, &mut scene);
+        } else {
+            live.redraw(&inputs, &mut scene);
+        }
+        let after = live.cell_light(c).expect("the cell is lit");
+        assert_eq!(
+            live.relights(),
+            relights + 1,
+            "put off {put_off}: updated at once"
+        );
+        // spec: S-0104 Constants (the normal set's absent-key level factor, 8 ‰ per height level)
+        assert_eq!(
+            after.unscaled_ground,
+            before.unscaled_ground + 4 * 8,
+            "put off {put_off}: the new level's height term"
+        );
+        assert_eq!(after.source_sum, before.source_sum, "the source sum kept");
+        assert_eq!(after.table, before.table, "the table kept");
+        assert_eq!(live.cell_light(other), beside, "the cell beside unchanged");
+        // Nothing changed since: no further update.
+        live.redraw(&inputs, &mut scene);
+        assert_eq!(
+            live.relights(),
+            relights + 1,
+            "put off {put_off}: no update again"
+        );
+        assert_eq!(live.cell_light(c), Some(after));
+    }
 }
