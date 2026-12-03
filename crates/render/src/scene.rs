@@ -269,6 +269,13 @@ pub struct Scene {
     pub rows_rewritten: std::collections::BTreeMap<u32, u64>,
     /// The number of in-place row rewrites so far.
     pub row_rewrites: u64,
+    /// [`Scene::rewritten`] by revision: each image's last rewrite only, so
+    /// that an uploader reads those since it last looked without walking
+    /// the others (design: perf (#549)).
+    pub(crate) rewrite_order: std::collections::BTreeMap<u64, u32>,
+    /// [`Scene::rows_rewritten`] by revision and row, each row's last
+    /// rewrite only (design: perf (#549)).
+    pub(crate) row_rewrite_order: std::collections::BTreeSet<(u64, u32)>,
 }
 
 impl Scene {
@@ -289,9 +296,18 @@ impl Scene {
             return false;
         }
         *old = image;
-        self.rewrites += 1;
-        self.rewritten.insert(id, self.rewrites);
+        self.note_rewrite(id);
         true
+    }
+
+    /// Records a rewrite of image `id` (design: perf (#549): in both
+    /// orders).
+    fn note_rewrite(&mut self, id: u32) {
+        self.rewrites += 1;
+        if let Some(was) = self.rewritten.insert(id, self.rewrites) {
+            self.rewrite_order.remove(&was);
+        }
+        self.rewrite_order.insert(self.rewrites, id);
     }
 
     /// Replaces image `id` in place with `image` of any size, and records
@@ -303,9 +319,32 @@ impl Scene {
             return false;
         };
         *old = image;
-        self.rewrites += 1;
-        self.rewritten.insert(id, self.rewrites);
+        self.note_rewrite(id);
         true
+    }
+
+    /// The images rewritten since revision `seen`, in index order (design:
+    /// perf (#549)).
+    pub(crate) fn rewritten_since(&self, seen: u64) -> Vec<u32> {
+        let mut ids: Vec<u32> = self
+            .rewrite_order
+            .range(seen.saturating_add(1)..)
+            .map(|(_, &id)| id)
+            .collect();
+        ids.sort_unstable();
+        ids
+    }
+
+    /// The palette rows rewritten since row revision `seen`, in row order
+    /// (design: perf (#549)).
+    pub(crate) fn rows_rewritten_since(&self, seen: u64) -> Vec<u32> {
+        let mut rows: Vec<u32> = self
+            .row_rewrite_order
+            .range((seen.saturating_add(1), 0)..)
+            .map(|&(_, r)| r)
+            .collect();
+        rows.sort_unstable();
+        rows
     }
 
     /// The images the scene holds (those with pixels) and their pixels:
@@ -334,7 +373,11 @@ impl Scene {
         old.copy_from_slice(rows);
         self.row_rewrites += 1;
         for r in base..base + rows.len() {
-            self.rows_rewritten.insert(r as u32, self.row_rewrites);
+            let r = r as u32;
+            if let Some(was) = self.rows_rewritten.insert(r, self.row_rewrites) {
+                self.row_rewrite_order.remove(&(was, r));
+            }
+            self.row_rewrite_order.insert((self.row_rewrites, r));
         }
         true
     }
@@ -578,6 +621,55 @@ pub use compose::Profile as DepthProfile;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// design: perf (#549): the images and rows read by revision are those
+    /// the per-index maps give as rewritten since, in index order, at every
+    /// point of a run of rewrites, repeated ones among them.
+    #[test]
+    fn rewrites_since_agree_with_the_maps() {
+        let mut s = Scene::default();
+        for k in 0..40u16 {
+            s.add_row([k; 256]);
+        }
+        for _ in 0..30 {
+            s.add_image(IndexedImage::new(2, 2, vec![1; 4]).unwrap());
+        }
+        let mut seen = (0, 0);
+        for step in 0..200u32 {
+            let id = step * 7 % 30;
+            if step % 3 == 0 {
+                assert!(s.resize_image(id, IndexedImage::new(1, 3, vec![2; 3]).unwrap()));
+            } else {
+                assert!(s.replace_image(id, IndexedImage::new(2, 2, vec![3; 4]).unwrap()));
+            }
+            let base = (step * 11 % 35) as usize;
+            let rows = s.rows[base..base + 5].to_vec();
+            assert!(s.replace_rows(base, &rows));
+            if step % 9 == 0 {
+                let want: Vec<u32> = s
+                    .rewritten
+                    .iter()
+                    .filter(|&(_, &at)| at > seen.0)
+                    .map(|(&id, _)| id)
+                    .collect();
+                assert_eq!(s.rewritten_since(seen.0), want, "images, step {step}");
+                let want: Vec<u32> = s
+                    .rows_rewritten
+                    .iter()
+                    .filter(|&(_, &at)| at > seen.1)
+                    .map(|(&r, _)| r)
+                    .collect();
+                assert_eq!(s.rows_rewritten_since(seen.1), want, "rows, step {step}");
+                seen = (s.rewrites, s.row_rewrites);
+            }
+        }
+        assert_eq!(s.rewrite_order.len(), s.rewritten.len(), "one entry an image");
+        assert_eq!(
+            s.row_rewrite_order.len(),
+            s.rows_rewritten.len(),
+            "one entry a row"
+        );
+    }
 
     /// spec: S-0102 F1 (depth tied to world rows: scrolling keeps a world row's depth)
     #[test]

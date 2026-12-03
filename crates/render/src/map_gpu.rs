@@ -1057,10 +1057,8 @@ impl MapRenderer {
             return Err(UploadError("the scene lost images".into()));
         }
         if scene.rewrites != self.rewrites_seen {
-            for (&id, &at) in &scene.rewritten {
-                if at <= self.rewrites_seen {
-                    continue;
-                }
+            // design: perf (#549): only those rewritten since, in index order as before
+            for id in scene.rewritten_since(self.rewrites_seen) {
                 let i = id as usize;
                 let (Some(&slot), Some(img)) = (self.slots.get(i), scene.images.get(i)) else {
                     continue;
@@ -1107,9 +1105,10 @@ impl MapRenderer {
             // another) are written again, in runs of neighbouring rows
             let held = self.row_count.min(scene.rows.len());
             let mut run: Option<(usize, usize)> = None;
-            for (&r, &at) in &scene.rows_rewritten {
+            // design: perf (#549): only the rows rewritten since, in row order as before
+            for r in scene.rows_rewritten_since(self.row_rewrites_seen) {
                 let r = r as usize;
-                if at <= self.row_rewrites_seen || r >= held {
+                if r >= held {
                     continue;
                 }
                 run = match run {
