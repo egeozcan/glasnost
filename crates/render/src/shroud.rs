@@ -444,16 +444,15 @@ pub fn light_alpha(
     for g in glows {
         let (gw, gh) = (g.image.width() as i32, g.image.height() as i32);
         let px = g.image.pixels();
-        for gy in 0..gh {
-            let vy = g.y + gy - origin.1;
-            if vy < 0 || vy >= h {
-                continue;
-            }
-            for gx in 0..gw {
-                let vx = g.x + gx - origin.0;
-                if vx < 0 || vx >= w {
-                    continue;
-                }
+        // design: perf (#550): only the glow's rows and columns in the view are walked, in the
+        // same order
+        let (dx, dy) = (g.x - origin.0, g.y - origin.1);
+        let (gx0, gx1) = ((-dx).clamp(0, gw), (w - dx).clamp(0, gw));
+        let (gy0, gy1) = ((-dy).clamp(0, gh), (h - dy).clamp(0, gh));
+        for gy in gy0..gy1 {
+            let vy = gy + dy;
+            for gx in gx0..gx1 {
+                let vx = gx + dx;
                 // spec: S-0110 claim 6 (every pixel of the glow's rectangle in the view takes part;
                 // no index is skipped)
                 let i = (vy * w + vx) as usize;
@@ -755,6 +754,60 @@ mod tests {
         let black = uniform_sprite(0, 60, 30, 0, 0);
         let a = light_alpha((-30, 0), (60, 30), &[cover], sprites(&black), &[glow], &q);
         assert_eq!(a[30], 0);
+    }
+
+    /// design: perf (#550): glows reaching past each edge of the view, or
+    /// wholly outside it, give the values the whole glow walked pixel by
+    /// pixel gives (spec: S-0110 claim 6: every pixel of the glow's
+    /// rectangle in the view takes part, in glow order).
+    #[test]
+    fn glows_past_the_edges_give_the_values_of_every_pixel() {
+        let q = ShroudQuirks::default();
+        let img = IndexedImage::new(
+            17,
+            11,
+            (0..17 * 11).map(|i| (i * 37 % 256) as u8).collect(),
+        )
+        .unwrap();
+        let (origin, size) = ((5, -3), (23u32, 14u32));
+        let (w, h) = (size.0 as i32, size.1 as i32);
+        let places = [
+            (0, 0),
+            (-8, -10),
+            (20, 8),
+            (-20, 2),
+            (5, -3),
+            (40, 40),
+            (-30, -30),
+            (12, -12),
+            (6, 6),
+        ];
+        let glows: Vec<Glow<'_>> = places
+            .iter()
+            .map(|&(x, y)| Glow { image: &img, x, y })
+            .collect();
+        let got = light_alpha(origin, size, &[], sprites_none(), &glows, &q);
+        let mut want = vec![DEFAULT_LIGHT_ALPHA as u8; (w * h) as usize];
+        for g in &glows {
+            for gy in 0..11 {
+                for gx in 0..17 {
+                    let (vx, vy) = (g.x + gx - origin.0, g.y + gy - origin.1);
+                    if (0..w).contains(&vx) && (0..h).contains(&vy) {
+                        let i = (vy * w + vx) as usize;
+                        want[i] = glow_pixel(want[i], img.pixels()[(gy * 17 + gx) as usize]);
+                    }
+                }
+            }
+        }
+        assert_eq!(got, want);
+    }
+
+    fn sprites_none() -> Sprites<'static> {
+        Sprites {
+            shroud: None,
+            fog: None,
+            fog_of_war: false,
+        }
     }
 
     /// spec: S-0110 Import mapping (a missing sprite or frame draws no cover)
