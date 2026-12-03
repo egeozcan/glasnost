@@ -439,6 +439,9 @@ pub struct Live {
     /// The game's global lighting the cell pass was last lit with: the
     /// current ambient and the chosen set (S-0104 claims 4 and 5).
     lit: (i32, glasnost_sim::lighting::Choice),
+    /// The player's detail level the cells were last lit at (S-0104 claim
+    /// 10: a change of it fully recomputes every cell).
+    lit_detail: glasnost_render::light::DetailLevel,
     /// The effect tint (hundredths) the kept drawings' house-colour tables
     /// were last shaded with, `None` for none (S-0104 claims 3 and 5, #75).
     house_tint: Option<[i32; 3]>,
@@ -1519,6 +1522,8 @@ impl Live {
                 inputs.map.lighting.normal.ambient,
                 glasnost_sim::lighting::Choice::Normal,
             ),
+            // the build lit the cells at the view's detail level
+            lit_detail: inputs.options.detail,
             // spec: S-0104 claim 3 (with no effect the house-colour tables were shaded with white light)
             house_tint: None,
             building_lights: super::building_lights::Tracker::default(),
@@ -1852,6 +1857,11 @@ impl Live {
         self.lines.beams.clear();
         self.lines.flashes.clear();
         self.lines.bolts.clear();
+        // design: render (#98, #524) the magnetic waves drawn before leave unless the game still has them
+        // (S-0607 claim 25: drawn until removed); a wave carries its picture's ends only in the event that
+        // made it, so one the drawing never saw is not drawn
+        let waves = &self.world.waves;
+        self.lines.waves.retain(|id, _| waves.contains_key(id));
         // design: render (#98) the drawing's own animations end; those that show the game's are kept and follow it
         // design: render (R19) a control ring shows the game's control records (S-0601 claim 18), so it is kept and follows them too
         self.anims.retain(|a| {
@@ -1984,8 +1994,10 @@ impl Live {
                     self.create_anim(&name, pos, now, None, false);
                     if let Some(a) = anim_mut(&mut self.anims, serial) {
                         a.drainer = Some(d);
+                        // spec: S-0109 claim 22 and S-0102 claim 3 (attached to the drainer: in the ground layer)
+                        a.layer = super::slots::Layer::Ground;
                     }
-                    continue;
+                    // design: render (#525) it is the game's animation (set below), so that it shows the game's stage and a catch-up keeps it
                 }
                 Role::Ordinary | Role::Grab { .. } => {
                     if matches!(s.role, Role::Ordinary)
@@ -2583,6 +2595,12 @@ impl Live {
         self.anims.iter().map(|a| a.layer).collect()
     }
 
+    /// Every playing animation's player (tests).
+    #[cfg(test)]
+    pub(super) fn anim_players(&self) -> Vec<glasnost_sim::anim_clock::Player> {
+        self.anims.iter().map(|a| a.player.clone()).collect()
+    }
+
     /// Every playing animation's carrier house name and brightness (tests).
     #[cfg(test)]
     pub(super) fn anim_colours(&self) -> Vec<Option<(Vec<u8>, i32)>> {
@@ -2745,13 +2763,15 @@ impl Live {
             speed,
             switched: false,
         };
-        let (entry, mut play) = env.lookup(name);
-        if reverse {
-            // spec: S-0517 claim 6 (the deploying presentation of an undeploy plays in reverse, S-0109 claim 8)
-            play.reverse = true;
-        }
+        let (entry, play) = env.lookup(name);
         let aq = AnimQuirks::from(&env.rules.quirks); // spec: S-0109 Edge cases
-        let player = Player::new(name, play, first_update, drawn, &mut env, &aq);
+        // spec: S-0517 claim 6 (the deploying presentation of an undeploy plays in reverse, S-0109 claim 8);
+        // S-0109 Terms and claim 15 (a creator's reverse request, kept for the follow-up types)
+        let creation = glasnost_sim::anim_clock::Creation {
+            reverse,
+            ..Default::default()
+        };
+        let player = Player::create(name, play, first_update, drawn, creation, &mut env, &aq);
         let sprite = entry.as_ref().is_some_and(|e| e.sprite);
         // spec: S-0109 r49 claim 15 (the depth adjustment of the type it is created with, kept through a follow-up switch)
         let created_z = entry.as_ref().map(|e| e.t.z_adjust);
@@ -3395,8 +3415,21 @@ impl Live {
                 let serial = self.anim_serial;
                 let pos = o.pos;
                 self.create_anim(&name_bytes(name), pos, now, *delay, false);
+                // design: render (#525) the game's drain animation of this drainer, the newest of its links (the event names none)
+                let sim = self
+                    .world
+                    .anims
+                    .anims
+                    .iter()
+                    .filter(|(_, s)| s.role == glasnost_sim::anims::Role::Drain(*drainer))
+                    .map(|(&id, _)| id)
+                    .next_back();
                 if let Some(a) = anim_mut(&mut self.anims, serial) {
                     a.drainer = Some(*drainer);
+                    // spec: S-0109 claim 22 and S-0102 claim 3 (attached to the drainer: in the ground layer)
+                    a.layer = super::slots::Layer::Ground;
+                    // spec: S-0109 claims 28 and 29 (the stage shown is the game's)
+                    a.sim = sim;
                 }
             }
         }
@@ -4095,16 +4128,26 @@ impl Live {
         let l = &self.world.lighting;
         let key = (l.current, l.choice);
         // design: render (#138) (or a frame put off set new sources)
+        // spec: S-0104 claim 10 (a change of the player's detail level fully recomputes every cell); design: render (#530)
+        let detail_changed = inputs.options.detail != self.lit_detail;
         let relit = key != self.lit
             || fields_changed
             || buildings_changed
+            || detail_changed
             || std::mem::take(&mut self.relight_owed);
         if relit {
             let set =
                 glasnost_sim::lighting::set_of(l, key.1).unwrap_or(inputs.map.lighting.normal);
+            // spec: S-0104 claim 9 (the height term of the cell's height level: the level the game's
+            // cells have now, S-0511 claims 6 and 19); design: render (#530)
+            let lighting = Inputs {
+                cells: Some(&self.world.cells.grid),
+                ..*inputs
+            };
             self.painter
-                .relight(inputs, scene, &mut self.cell_pass, key.0, set);
+                .relight(&lighting, scene, &mut self.cell_pass, key.0, set);
             self.lit = key;
+            self.lit_detail = inputs.options.detail;
         }
         // The effect tint changed: the drawings kept from frame to frame
         // (the cell pass, the static objects' layer entries and the changed
@@ -4189,7 +4232,11 @@ impl Live {
         // first image frame. That includes a building that needs an
         // engineer and is not manned: its *freeze-unpowered* slots are held
         // at the image frame they were created with (S-0108 claim 26) by
-        // the slot player, and its other slots play. One whose turret
+        // the slot player, and its other slots play. So is one that is not
+        // uncloaked, so that it is drawn by its cloak look (S-0516 claims 28
+        // and 29), and one with an occupant, so that it shows its occupied
+        // frame (S-0108 claim 2) even when its own house garrisons it (#527).
+        // One whose turret
         // facing (S-0105 claim 16) or animation-frame counter (S-0609 claim
         // 14) left its start value, or that unloads (S-0108 claims 22 and
         // 23), is drawn live from then on (#97).
@@ -4202,6 +4249,10 @@ impl Live {
                     o.on_map
                         && (self.map_start.get(code) != Some(&(o.owner, o.health))
                             || self.map_posed.contains(code)
+                            // spec: S-0516 claims 28 and 29 (a cloak state other than uncloaked: drawn by its look, and no shadow); design: render (#527)
+                            || o.cloak.state != glasnost_sim::cloak::CloakState::Uncloaked
+                            // spec: S-0108 Terms and claim 2 (occupied: at least one occupant; the occupiable frame); design: render (#527)
+                            || !o.structure.occupants.is_empty()
                             || self
                                 .slot_anims
                                 .get(id)
@@ -4248,7 +4299,13 @@ impl Live {
             self.kept_overlays.clear();
             self.kept_options = Some(inputs.options.clone());
         }
-        if changed != self.changed_overlays || relit {
+        // design: render (#529): a kept drawing that no longer holds (its options changed, or its
+        // cell did, its level among them, with the same overlay) draws the changed overlays again
+        let stale = changed.keys().any(|c| {
+            grid.get(*c)
+                .is_some_and(|cell| self.kept_overlays.get(c).is_none_or(|k| k.cell != *cell))
+        });
+        if changed != self.changed_overlays || relit || stale {
             // design: render (#147): only the changed cells whose whole cell differs from the one
             // their kept drawings were drawn from, or that have none, are drawn again
             let grid = &self.world.cells.grid;
@@ -5939,6 +5996,18 @@ pub(super) fn cloak_items(
         items.retain(|i| i.paint != Paint::Shadow);
     }
     // spec: S-0514 claim 27 (an erased or phasing body's code combines with the cloak's, S-0109 Terms)
+    // spec: S-0109 claim 21 (a slot animation drawn translucent by its own type's row of claim 20
+    // combines that code with the erasure's, Terms), claim 20 (the rows do not combine: the cloak's
+    // look leaves it its own code); design: render (#528)
+    if erased.is_some() {
+        for i in items.iter_mut() {
+            if let Paint::Translucent(s, own) = i.paint
+                && let Some(t) = combine_codes(Some(own), erased)
+            {
+                i.paint = Paint::Translucent(s, t);
+            }
+        }
+    }
     let blend = combine_codes(blend, erased);
     if let Some(t) = blend {
         for i in items.iter_mut() {

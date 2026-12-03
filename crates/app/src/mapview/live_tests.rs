@@ -1370,6 +1370,95 @@ fn kept_overlays_follow_the_options_when_drawn_again() {
     assert_eq!(overlay_picture(&scene), overlay_picture(&scene_once));
 }
 
+/// design: render (#147, #529) (the kept drawings hold only while the view's options stay as they
+/// were drawn with): a changed wall takes the local player's new colours at the first redraw after
+/// they change, with no other change to draw it again; spec: S-0112 claim 1 row 4 (walls: the
+/// local player's house colour)
+#[test]
+fn changed_overlays_follow_the_options_at_once() {
+    let rules = RULES.replace(
+        "[FENCEX]\nDrawFlat=no\n",
+        "[FENCEX]\nWall=yes\nDrawFlat=no\n",
+    );
+    let (import, catalogue, assets) = context_with(&rules);
+    let synthetic_live = || synthetic_live_on(&import, &catalogue, &assets);
+    let map = testkit::map();
+    let palettes = PaletteState::at_program_start(None, None, PaletteQuirks::default());
+    let options = Options::default();
+    let recoloured = Options {
+        colour_blind: true,
+        human_slot: 3,
+        ..Options::default()
+    };
+    let with = |options| Inputs {
+        map: &map,
+        import: &import,
+        catalogue: &catalogue,
+        palettes: &palettes,
+        assets: &assets,
+        options,
+        rules: None,
+        cells: None,
+    };
+    let [a, _, _] = wall_cells();
+    let (mut live, mut scene) = synthetic_live();
+    live.redraw(&with(&options), &mut scene);
+    put_wall(&mut live, a, 1);
+    live.redraw(&with(&options), &mut scene);
+    let first = overlay_picture(&scene);
+    live.redraw(&with(&recoloured), &mut scene);
+    // The wall drawn with the new colours throughout.
+    let (mut once, mut scene_once) = synthetic_live();
+    once.redraw(&with(&recoloured), &mut scene_once);
+    put_wall(&mut once, a, 1);
+    once.redraw(&with(&recoloured), &mut scene_once);
+    let picture = overlay_picture(&scene_once);
+    assert_ne!(picture, first, "the new colours draw the wall otherwise");
+    assert_eq!(overlay_picture(&scene), picture);
+}
+
+/// design: render (#147, #529) (a changed cell's drawing is kept only while its whole cell stays as
+/// it was drawn from): a changed wall whose cell's level alone changes is drawn at its new level
+/// at the next redraw; spec: S-0102 claims 13 and 24 (the level lifts the overlay and its depth)
+#[test]
+fn a_changed_overlay_follows_its_cells_level_at_once() {
+    let (import, catalogue, assets) = context();
+    let map = testkit::map();
+    let palettes = PaletteState::at_program_start(None, None, PaletteQuirks::default());
+    let options = Options::default();
+    let inputs = Inputs {
+        map: &map,
+        import: &import,
+        catalogue: &catalogue,
+        palettes: &palettes,
+        assets: &assets,
+        options: &options,
+        rules: None,
+        cells: None,
+    };
+    let [a, _, _] = wall_cells();
+    let raise = |live: &mut Live| live.world.cells.grid.get_mut(a).unwrap().level = 2;
+    let (mut live, mut scene) = synthetic_live();
+    live.redraw(&inputs, &mut scene);
+    put_wall(&mut live, a, 1);
+    live.redraw(&inputs, &mut scene);
+    let low = overlay_picture(&scene);
+    raise(&mut live);
+    live.redraw(&inputs, &mut scene);
+    // The wall drawn with its cell raised throughout.
+    let (mut once, mut scene_once) = synthetic_live();
+    once.redraw(&inputs, &mut scene_once);
+    raise(&mut once);
+    put_wall(&mut once, a, 1);
+    once.redraw(&inputs, &mut scene_once);
+    let picture = overlay_picture(&scene_once);
+    assert!(
+        !picture.is_empty() && picture != low,
+        "raised, drawn otherwise"
+    );
+    assert_eq!(overlay_picture(&scene), picture);
+}
+
 /// spec: S-0104 claims 4, 5 and 9 (the game's lighting changed: the cells are
 /// lit again; objects take their cell's light when drawn): the mobiles
 /// drawn on the tick of a relight take the new light, as they do on the
@@ -3263,6 +3352,158 @@ fn a_catch_up_draws_the_animations_in_play() {
     assert_eq!(live.counts.anims_drawn, 2);
 }
 
+/// A live game of the synthetic map whose rules hold the animation type
+/// BOOMX, playing for a long time, with a drainer (a walker of house 0 at
+/// cell (5, 5)) linked to a partner (a walker of house 1 at (7, 7)): `f` is given the
+/// live game, its scene, the inputs and the drainer.
+fn with_drain_link(f: impl FnOnce(&mut Live, &mut Scene, &Inputs, ObjectId)) {
+    let (import, catalogue, assets) = anim_context();
+    let map = testkit::map();
+    let palettes = PaletteState::at_program_start(None, None, PaletteQuirks::default());
+    let options = Options::default();
+    let inputs = Inputs {
+        map: &map,
+        import: &import,
+        catalogue: &catalogue,
+        palettes: &palettes,
+        assets: &assets,
+        options: &options,
+        rules: None,
+        cells: None,
+    };
+    let mut r = (*testkit::rules()).clone();
+    r.animations.push(glasnost_sim::rules::AnimRules {
+        name: "BOOMX".into(),
+        frames: Some(3),
+        loop_count: 1000,
+        ..Default::default()
+    });
+    let rules = std::sync::Arc::new(r);
+    let world = glasnost_sim::load::new_game(
+        rules.clone(),
+        &map,
+        testkit::catalogue(),
+        &testkit::setup(5),
+    )
+    .expect("the synthetic game loads");
+    let (mut built, painter) = build_parts(&inputs, true);
+    let mut live = Live::new(
+        &inputs,
+        &mut built,
+        painter,
+        (world, rules, testkit::setup(5), Vec::new()),
+    );
+    let mut scene = built.scene;
+    live.set_debug_markers(false);
+    live.step();
+    let walker = |live: &mut Live, house, x, y| {
+        testkit::spawn(
+            &mut live.world,
+            glasnost_sim::rules::Kind::Infantry,
+            "WALKER",
+            house,
+            glasnost_map::CellXY::new(x, y),
+            0,
+        )
+    };
+    let drainer = walker(&mut live, 0, 5, 5);
+    // Of another house, so that the alliance test (S-0608 claim 11) keeps the link.
+    let partner = walker(&mut live, 1, 7, 7);
+    // The link as the game holds it (S-0608 Terms), put in place directly.
+    live.world.drain.links.insert(partner, drainer);
+    live.world.drain.partner.insert(drainer, partner);
+    f(&mut live, &mut scene, &inputs, drainer);
+}
+
+/// The game's drain animation of `drainer`, attached to it (S-0608 claim
+/// 5 with S-0109 claim 22).
+fn spawn_drain_anim(live: &mut Live, drainer: ObjectId) -> ObjectId {
+    use glasnost_sim::anims::{Role, Spawn, spawn};
+    let at = live.world.obj(drainer).expect("the drainer").pos;
+    spawn(
+        &mut live.world,
+        "BOOMX",
+        Some(at),
+        Spawn {
+            owner: Some((drainer, glasnost_sim::world::Pos::new(0, 0, 0))),
+            role: Role::Drain(drainer),
+            ..Default::default()
+        },
+    )
+    .id
+    .expect("in play")
+}
+
+/// `n` ticks of the game that nothing draws.
+fn undrawn_ticks(live: &mut Live, n: usize) {
+    for _ in 0..n {
+        glasnost_sim::tick::step(&mut live.world);
+        live.world.effects.clear();
+    }
+}
+
+/// spec: S-0608 claim 5 (the drain animation is attached to the drainer and follows it while it
+/// remains alive), S-0109 claim 22 and S-0102 claim 3 (an attached animation is in the ground
+/// layer), S-0109 claims 28 and 29 (the stage shown is the game's): a drain animation the drawing
+/// starts from the link's event is in the ground layer, shows the game's animation and keeps it
+/// through a catch-up (#525)
+#[test]
+fn a_drain_animation_from_its_event_is_the_games_in_the_ground_layer() {
+    use super::slots::Layer;
+    use glasnost_sim::combat::effects::Effect;
+    with_drain_link(|live, scene, inputs, drainer| {
+        let id = spawn_drain_anim(live, drainer);
+        let partner = live.world.drain.partner[&drainer];
+        live.world.effects.push(Effect::Drain {
+            drainer,
+            building: partner,
+            event: glasnost_sim::drain::DrainEvent::Formed {
+                anim: Some("BOOMX".into()),
+                delay: None,
+            },
+        });
+        live.after_tick();
+        live.redraw(inputs, scene);
+        let game = |live: &Live| live.world.anims.anims[&id].player.clone();
+        assert_eq!(live.anim_layers(), vec![Layer::Ground]);
+        assert_eq!(live.anim_players(), vec![game(live)]);
+        for _ in 0..2 {
+            undrawn_ticks(live, 4);
+            assert!(glasnost_sim::drain::draining(&live.world, drainer));
+            live.resume();
+            live.redraw(inputs, scene);
+            assert_eq!(live.anim_layers(), vec![Layer::Ground]);
+            assert_eq!(live.anim_players(), vec![game(live)], "the game's stage");
+        }
+    });
+}
+
+/// spec: S-0608 claim 5, S-0109 claims 22, 28 and 29, S-0102 claim 3: a drain animation the
+/// drawing first meets at a catch-up is drawn in the ground layer at the game's stage, and stays
+/// the game's at the next catch-up (#525)
+#[test]
+fn a_drain_animation_met_at_a_catch_up_is_the_games_in_the_ground_layer() {
+    use super::slots::Layer;
+    with_drain_link(|live, scene, inputs, drainer| {
+        let id = spawn_drain_anim(live, drainer);
+        let game = |live: &Live| live.world.anims.anims[&id].player.clone();
+        for _ in 0..2 {
+            undrawn_ticks(live, 4);
+            assert!(glasnost_sim::drain::draining(&live.world, drainer));
+            live.resume();
+            live.redraw(inputs, scene);
+            assert_eq!(live.anim_layers(), vec![Layer::Ground]);
+            assert_eq!(live.anim_players(), vec![game(live)], "the game's stage");
+        }
+        // Drawn ticks: the drawing follows the game's animation.
+        for _ in 0..3 {
+            live.step();
+            live.redraw(inputs, scene);
+            assert_eq!(live.anim_players(), vec![game(live)]);
+        }
+    });
+}
+
 /// spec: S-0105 Import mapping (`ConsideredAircraft` absent: yes for an aircraft type, no for
 /// every other type) and claim 31 (the half-size shadow of an aircraft-like type): an aircraft
 /// type that leaves the key out draws the shadow it draws with the key on, and a vehicle type
@@ -5030,6 +5271,75 @@ fn magnetic_wave_is_drawn_in_the_air_layer_until_removed() {
     live.step();
     live.redraw(&inputs, &mut scene);
     assert!(scene.spots.is_empty());
+}
+
+/// design: render (#98, #524) (a resume ends the drawing's own presentation of the ticks it did
+/// not see, the magnetic waves among the beams, flashes and bolts): a wave the game removed while
+/// the drawing was away is not drawn on the resumed frame; spec: S-0607 claim 25 (drawn until
+/// removed, then it vanishes at once)
+#[test]
+fn a_resume_drops_the_waves_drawn_before_it() {
+    use glasnost_render::spots::SpotKind;
+    use glasnost_sim::combat::effects::Effect;
+    use glasnost_sim::world::Pos;
+    let (mut live, mut scene, map, import, catalogue, assets) = client_live();
+    let palettes = PaletteState::at_program_start(None, None, PaletteQuirks::default());
+    let options = Options::default();
+    let inputs = Inputs {
+        map: &map,
+        import: &import,
+        catalogue: &catalogue,
+        palettes: &palettes,
+        assets: &assets,
+        options: &options,
+        rules: None,
+        cells: None,
+    };
+    live.step();
+    let firer = *live.world.objects.keys().next().expect("an object");
+    let id = ObjectId(1 << 20);
+    live.world.waves.insert(
+        id,
+        glasnost_sim::lift::Wave {
+            firer,
+            target: Target::Cell(glasnost_map::CellXY::new(5, 5)),
+            a: glasnost_num::soft::F64::ZERO,
+            b: glasnost_num::soft::F64::ZERO,
+            ended: true,
+        },
+    );
+    live.world.effects.push(Effect::Wave {
+        id,
+        from: Pos {
+            x: 4 * 256,
+            y: 4 * 256,
+            z: 0,
+        },
+        to: Pos {
+            x: 7 * 256,
+            y: 4 * 256,
+            z: 0,
+        },
+    });
+    live.after_tick();
+    live.redraw(&inputs, &mut scene);
+    let waves = |scene: &Scene| {
+        scene
+            .spots
+            .iter()
+            .filter(|g| {
+                g.spots
+                    .iter()
+                    .any(|s| matches!(s.kind, SpotKind::Wave { .. }))
+            })
+            .count()
+    };
+    assert_eq!(waves(&scene), 1, "the wave is drawn");
+    // The game moves on without the drawing, and the wave ends there.
+    live.world.waves.remove(&id);
+    live.resume();
+    live.redraw(&inputs, &mut scene);
+    assert_eq!(waves(&scene), 0, "no wave on the resumed frame");
 }
 
 /// spec: S-0316 claims 5 and 9 (a bolt's shape is drawn with new draws in every drawn frame and
@@ -6914,6 +7224,54 @@ fn protection_translucent_slot_animation_interim() {
     assert_eq!(
         blended[0].0.rho, body.rho,
         "the protected building's brightness"
+    );
+}
+
+/// spec: S-0109 claim 21 (while its building is being erased a slot animation takes code 2, or 3,
+/// combined with the code of claim 20), Terms (codes 1 and 2 combine to 3), claim 20 (a
+/// translucency-field slot animation takes its field's code; the rows, the building's cloak among
+/// them, do not combine with each other): a slot animation drawn at code 1 by its own art keeps it
+/// under a cloak and combines it with the erasure's (#528)
+#[test]
+fn an_erased_buildings_translucent_slot_animation_combines_its_code() {
+    use super::live::cloak_items;
+    use glasnost_render::compose::Translucency;
+    use glasnost_sim::cloak::view::Look;
+    let mut b = hut(None, None);
+    b.slots = vec![slot_a(0)];
+    let items = protected_hut_items("", &[], "Translucency=25\n", b, hut_cells(None));
+    // The slot animation: the one drawing its art draws translucent.
+    let slot: Vec<usize> = items
+        .iter()
+        .enumerate()
+        .filter(|(_, i)| matches!(i.paint, Paint::Translucent(..)))
+        .map(|(n, _)| n)
+        .collect();
+    assert_eq!(slot.len(), 1);
+    let code = |look, erased| {
+        let mut drawn = items.clone();
+        cloak_items(look, true, erased, &mut drawn);
+        match drawn[slot[0]].paint {
+            Paint::Translucent(_, t) => Some(t),
+            _ => None,
+        }
+    };
+    assert_eq!(code(Look::Normal, None), Some(Translucency::Quarter));
+    // spec: S-0109 claim 20 (the field's row alone: the cloak's look does not combine with it)
+    assert_eq!(code(Look::Translucent25, None), Some(Translucency::Quarter));
+    assert_eq!(code(Look::Translucent50, None), Some(Translucency::Quarter));
+    // spec: S-0109 claim 21 and Terms (1 with the erasure's 2: 3; with its 3: 3)
+    assert_eq!(
+        code(Look::Normal, Some(Translucency::Half)),
+        Some(Translucency::ThreeQuarter)
+    );
+    assert_eq!(
+        code(Look::Translucent50, Some(Translucency::Half)),
+        Some(Translucency::ThreeQuarter)
+    );
+    assert_eq!(
+        code(Look::Normal, Some(Translucency::ThreeQuarter)),
+        Some(Translucency::ThreeQuarter)
     );
 }
 
@@ -10384,6 +10742,89 @@ fn a_view_animation_draws_its_follow_up_types_art() {
     assert!(seen.contains(&5), "TAILX's art after the switch: {seen:?}");
 }
 
+/// spec: S-0109 Terms (reversed: the type's reverse flag or the creator's request) and claim 15
+/// (the reversed test is decided afresh at the follow-up switch), claim 8 (a reversed pass ends at
+/// stage 0): a view animation its creator asks to play in reverse plays its follow-up type, which
+/// is not reversed of itself, in reverse too, and ends (#526)
+#[test]
+fn a_reversed_view_animation_plays_its_follow_up_reversed() {
+    use glasnost_sim::combat::effects::Effect;
+    use glasnost_sim::world::Pos;
+    let rules = format!("{RULES}[Animations]\n0=BOOMX\n1=TAILX\n");
+    let art = format!(
+        "{}[BOOMX]\nRate=900\nNext=TAILX\n[TAILX]\nRate=900\n",
+        super::tests::ART
+    );
+    let (mut import, catalogue, mut assets) = super::tests::context_full(&rules, &art);
+    import.arts.insert(
+        (Kind::Animations, 0),
+        super::tests::art_of("BOOMX", "boomx.shp"),
+    );
+    import.arts.insert(
+        (Kind::Animations, 1),
+        super::tests::art_of("TAILX", "tailx.shp"),
+    );
+    assets.insert(b"boomx.shp", shp((10, 10), 3, (2, 2), (4, 4)));
+    assets.insert(b"tailx.shp", shp((10, 10), 3, (5, 5), (2, 2)));
+    let map = testkit::map();
+    let palettes = PaletteState::at_program_start(None, None, PaletteQuirks::default());
+    let options = Options::default();
+    let inputs = Inputs {
+        map: &map,
+        import: &import,
+        catalogue: &catalogue,
+        palettes: &palettes,
+        assets: &assets,
+        options: &options,
+        rules: None,
+        cells: None,
+    };
+    let (mut built, painter) = build_parts(&inputs, true);
+    let world = testkit::new_game(5);
+    let mut live = Live::new(
+        &inputs,
+        &mut built,
+        painter,
+        (world, testkit::rules(), testkit::setup(5), Vec::new()),
+    );
+    let mut scene = built.scene;
+    live.set_debug_markers(false);
+    live.step();
+    live.world.effects.push(Effect::Anim {
+        name: "boomx".into(),
+        pos: Pos {
+            x: 5 * 256 + 128,
+            y: 5 * 256 + 128,
+            z: 0,
+        },
+        delay: None,
+        reverse: true,
+        z_adjust: None,
+        id: None,
+    });
+    live.after_tick();
+    live.redraw(&inputs, &mut scene);
+    let players = live.anim_players();
+    assert_eq!(players.len(), 1);
+    assert!(players[0].play.reverse, "BOOMX in reverse");
+    let mut tails = Vec::new();
+    for _ in 0..40 {
+        live.step();
+        live.redraw(&inputs, &mut scene);
+        tails.extend(
+            live.anim_players()
+                .into_iter()
+                .filter(|p| p.name.eq_ignore_ascii_case(b"TAILX")),
+        );
+    }
+    assert!(!tails.is_empty(), "the follow-up plays");
+    assert!(
+        tails.iter().all(|p| p.play.reverse),
+        "the follow-up in reverse"
+    );
+    assert!(live.anim_players().is_empty(), "and it ends");
+}
+
 /// The depths of a view animation BOOMX (frames 2 × 2, art `boom`) and its
 /// follow-up TAILX (frames 5 × 5, art `tail`) as drawn, created by an
 /// animation event with the creator's depth adjustment `z_adjust`: BOOMX's
@@ -10659,4 +11100,111 @@ fn claim_12_a_surviving_hit_leaves_the_building_light() {
         assert_eq!(live.cell_light(at), lit, "at health {health} of {full}");
         assert_eq!(live.relights(), relights, "no relight at health {health}");
     }
+}
+
+/// spec: S-0104 claim 10 (a change of the detail level fully recomputes every cell's lighting),
+/// claim 11 (a light counts only when the detail level is at least its required level) and
+/// Constants (a building light requires detail 2): the cells follow the player's detail level at
+/// the first redraw after it changes (#530)
+#[test]
+fn the_cells_follow_the_detail_level_at_once() {
+    use glasnost_render::light::DetailLevel;
+    use glasnost_sim::rules::Kind as SimKind;
+    let assets = overlay_assets();
+    // Invented light values for the test's tower.
+    let rules = format!(
+        "{}[TOWER]\nLightIntensity=0.5\nLightVisibility=2048\n",
+        RULES.replace(
+            "[BuildingTypes]\n1=HUTX\n",
+            "[BuildingTypes]\n1=HUTX\n2=TOWER\n"
+        )
+    );
+    let (import, catalogue, _) = context_with(&rules);
+    let map = testkit::empty_map(24);
+    let palettes = PaletteState::at_program_start(None, None, PaletteQuirks::default());
+    let high = Options {
+        detail: DetailLevel::High,
+        ..Options::default()
+    };
+    let low = Options {
+        detail: DetailLevel::Low,
+        ..Options::default()
+    };
+    let with = |options| Inputs {
+        map: &map,
+        import: &import,
+        catalogue: &catalogue,
+        palettes: &palettes,
+        assets: &assets,
+        options,
+        rules: None,
+        cells: None,
+    };
+    let (mut built, painter) = build_parts(&with(&high), true);
+    let ruleset = testkit::combat_ruleset();
+    let mut world = testkit::game_with(&ruleset, 24, 3);
+    let at = testkit::mid(24, 0, 0);
+    testkit::spawn(&mut world, SimKind::Building, "TOWER", 0, at, 0);
+    let rules = world.rules_arc();
+    let mut live = Live::new(
+        &with(&high),
+        &mut built,
+        painter,
+        (world, rules, testkit::setup(3), Vec::new()),
+    );
+    let mut scene = built.scene;
+    live.redraw(&with(&high), &mut scene);
+    let lit = live.cell_light(at);
+    assert!(
+        lit.is_some_and(|l| l.source_sum > 0),
+        "the tower lights its cell at detail 2: {lit:?}"
+    );
+    live.redraw(&with(&low), &mut scene);
+    let dark = live.cell_light(at);
+    assert!(
+        dark.is_some_and(|l| l.source_sum == 0),
+        "not at detail 0: {dark:?}"
+    );
+    live.redraw(&with(&high), &mut scene);
+    assert_eq!(live.cell_light(at), lit, "and again at detail 2");
+}
+
+/// spec: S-0104 claim 9 (the ground level holds the level factor × the cell's height level; an
+/// incremental update evaluates the height term again) and S-0511 claim 6 (a collapse lowers the
+/// pier's cells by 4 levels in play): a relight lights a cell whose level changed in play by the
+/// level it has now (#530)
+#[test]
+fn a_relight_lights_a_cell_by_its_level_in_play() {
+    let (import, catalogue, assets) = context();
+    let map = testkit::map();
+    let palettes = PaletteState::at_program_start(None, None, PaletteQuirks::default());
+    let options = Options::default();
+    let inputs = Inputs {
+        map: &map,
+        import: &import,
+        catalogue: &catalogue,
+        palettes: &palettes,
+        assets: &assets,
+        options: &options,
+        rules: None,
+        cells: None,
+    };
+    // A clear level-0 cell of the synthetic map.
+    let c = testkit::cell(0, 6);
+    let relit = |raise: bool| {
+        let (mut live, mut scene) = synthetic_live();
+        live.redraw(&inputs, &mut scene);
+        if raise {
+            let cell = live.world.cells.grid.get_mut(c).unwrap();
+            assert_eq!(cell.level, 0);
+            cell.level = 4;
+        }
+        // An invented change of the current ambient, hundredths.
+        live.world.lighting.current += 37;
+        live.redraw(&inputs, &mut scene);
+        live.cell_light(c).expect("the cell is lit")
+    };
+    let (flat, raised) = (relit(false), relit(true));
+    // spec: S-0104 Constants (the normal set's absent-key level factor, 8 ‰ per height level)
+    assert_eq!(raised.unscaled_ground, flat.unscaled_ground + 4 * 8);
 }

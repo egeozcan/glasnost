@@ -1208,6 +1208,9 @@ struct LitWith {
     tint: [i32; 3],
     detail: DetailLevel,
     sources: Vec<LightSource>,
+    /// Each cell's height level when it was lit, by place in
+    /// [`Painter::lights`] (design: render (#530)).
+    levels: Vec<i8>,
 }
 
 /// The light sources of `a` and `b` that the other does not hold, each as
@@ -1952,8 +1955,11 @@ impl<'a> Builder<'a> {
         }
         self.p.sources = sources;
         // spec: S-0104 claim 1 (the map's normal set; current, base and target ambient start equal; tint in hundredths)
+        // spec: S-0104 claim 9 (the height term of each cell's height level: the cells after loading,
+        // S-0010 claim 12, as the tiles are drawn from); design: render (#530)
+        let grid = self.cells_loaded.unwrap_or(&self.map.cells);
         self.p
-            .compute_lights(self.map, self.rules, l.ambient, l, self.options.detail);
+            .compute_lights(grid, self.rules, l.ambient, l, self.options.detail);
         // spec: S-0104 claims 2 and 13 (with no effect in force, λ and λ_air are the normal level factor)
         self.p.object_levels = (l.level, l.level);
     }
@@ -6856,14 +6862,15 @@ impl Painter {
     /// claims 5 and 9).
     fn compute_lights(
         &mut self,
-        map: &Map,
+        grid: &CellGrid,
         rules: Option<&SimRules>,
         ambient: i32,
         set: LightingSet,
         detail: DetailLevel,
     ) {
-        let side = i32::from(map.cells.footprint().coordinate_side());
+        let side = i32::from(grid.footprint().coordinate_side());
         let mut cells = vec![None; (side * side) as usize];
+        let mut levels = vec![0; (side * side) as usize];
         let q = light_quirks(rules);
         // spec: S-0525 claim 13 (field lights add up with the other light sources)
         let sources: Vec<LightSource> = self
@@ -6872,7 +6879,8 @@ impl Painter {
             .chain(&self.field_sources)
             .copied()
             .collect();
-        for (c, cell) in map.cells.iter() {
+        for (c, cell) in grid.iter() {
+            levels[(c.y * side + c.x) as usize] = cell.level;
             cells[(c.y * side + c.x) as usize] = Some(light::full_recompute(
                 ambient,
                 set.level,
@@ -6893,6 +6901,7 @@ impl Painter {
             tint: set.tint,
             detail,
             sources,
+            levels,
         });
     }
 
@@ -6907,13 +6916,13 @@ impl Painter {
     /// [`Painter::lights`]), `None` when every cell was recomputed.
     fn update_lights(
         &mut self,
-        map: &Map,
+        grid: &CellGrid,
         rules: Option<&SimRules>,
         ambient: i32,
         set: LightingSet,
         detail: DetailLevel,
     ) -> Option<Vec<bool>> {
-        let side = i32::from(map.cells.footprint().coordinate_side());
+        let side = i32::from(grid.footprint().coordinate_side());
         let sources: Vec<LightSource> = self
             .sources
             .iter()
@@ -6925,7 +6934,7 @@ impl Painter {
             .as_ref()
             .filter(|l| l.tint == set.tint && l.detail == detail && self.lights.side == side)
         else {
-            self.compute_lights(map, rules, ambient, set, detail);
+            self.compute_lights(grid, rules, ambient, set, detail);
             return None;
         };
         let relevel =
@@ -6949,9 +6958,15 @@ impl Painter {
         let q = light_quirks(rules);
         let terms = light::HeightTerms::uniform(set.level, set.ground);
         let mut changed = vec![false; n];
-        for (c, cell) in map.cells.iter() {
+        let mut levels = last.levels.clone();
+        levels.resize(n, 0);
+        for (c, cell) in grid.iter() {
             let i = (c.y * side + c.x) as usize;
             let old = self.lights.cells[i];
+            // design: render (#530): a cell whose height level changed in play since it was lit
+            // takes its height term again (S-0104 claim 9), as a new ambient does
+            let moved = levels[i] != cell.level;
+            levels[i] = cell.level;
             let full = || {
                 light::full_recompute(
                     ambient,
@@ -6966,7 +6981,7 @@ impl Painter {
                 )
             };
             let new = match old {
-                Some(_) if !reached[i] && !relevel => continue,
+                Some(_) if !reached[i] && !relevel && !moved => continue,
                 Some(l) if !reached[i] => {
                     light::full_relevel(&l, ambient, terms, i32::from(cell.level))
                         .unwrap_or_else(full)
@@ -6985,6 +7000,7 @@ impl Painter {
             tint: set.tint,
             detail,
             sources,
+            levels,
         });
         Some(changed)
     }
@@ -7166,8 +7182,10 @@ impl Painter {
         set: LightingSet,
     ) {
         // design: render (#132): only what the change reaches is recomputed, to the same light
+        // spec: S-0104 claim 9 (the height term of each cell's height level: the cells given, the
+        // game's in play); design: render (#530)
         let changed = self.update_lights(
-            inputs.map,
+            inputs.cells.unwrap_or(&inputs.map.cells),
             inputs.rules,
             ambient,
             set,
