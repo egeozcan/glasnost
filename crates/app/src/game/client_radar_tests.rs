@@ -266,6 +266,86 @@ fn a_select_group_press_starts_the_flash_of_its_members() {
     }
 }
 
+/// The radar picture a client frame sends, if it sends one.
+fn sent_radar(c: &mut Client) -> Option<Vec<u8>> {
+    let (_, images) = c.frame();
+    images
+        .changed
+        .into_iter()
+        .find(|(id, ..)| *id == RADAR_IMAGE)
+        .map(|(.., rgba)| rgba)
+}
+
+/// The colour at RGBA index `at` of a radar picture.
+fn rgb_of(px: &[u8], at: usize) -> [u8; 3] {
+    [px[at], px[at + 1], px[at + 2]]
+}
+
+// spec: S-0410 claim 16 (a select group press is handled between ticks, so a frame drawn before the next tick has t = C), claim 10 (each drawn frame shows its countdown's colour); design: render (#523): the client's frame sends the radar picture a press changed without a tick
+#[test]
+fn a_select_group_press_shows_on_the_radar_before_the_next_tick() {
+    use crate::game::session::GroupCommand;
+    let mut c = client((800, 600), 100);
+    let ([a, _], at, normal) = two_own_units(&mut c);
+    let s = session_mut(&mut c);
+    s.play.selection = vec![a];
+    s.group_key(1, GroupCommand::Make);
+    s.play.selection.clear();
+    s.clock_ms += 5000;
+    let first = sent_radar(&mut c).expect("the first frame sends the radar");
+    assert_eq!(rgb_of(&first, at[0]), normal[0], "no flash yet");
+    assert_eq!(sent_radar(&mut c), None, "an unchanged picture is not sent");
+    let tick = session_mut(&mut c).play.game.world.tick;
+    session_mut(&mut c).group_key(1, GroupCommand::Select);
+    assert_eq!(
+        session_mut(&mut c).play.game.world.tick,
+        tick,
+        "no tick ran"
+    );
+    let c4 = TEST_FLASH.combat;
+    let want = flash_colour(normal[0], c4);
+    assert_ne!(want, normal[0], "t = C inverts with the test flash times");
+    let sent = sent_radar(&mut c).expect("the press's frame sends the radar");
+    assert_eq!(
+        rgb_of(&sent, at[0]),
+        want,
+        "t = C in the frame after the press"
+    );
+    assert_eq!(sent_radar(&mut c), None, "and is not sent again");
+}
+
+// design: render (#523): a game put in place at the tick the radar was last sent at (a rejoin, M9 N5) ends the flashes (design: render (#475)), and the client's next frame sends the picture of the game put in place
+#[test]
+fn a_game_put_in_place_at_the_same_tick_shows_on_the_radar() {
+    let mut c = client((800, 600), 100);
+    let ([a, _], at, normal) = two_own_units(&mut c);
+    hurt(session_mut(&mut c), a, 10);
+    // spec: S-0410 claim 16 (C − 1 in the first frame after the hit's tick, C − 2 in the next)
+    let t = (1..TEST_FLASH.combat)
+        .map(|k| {
+            session_mut(&mut c).step();
+            TEST_FLASH.combat - k
+        })
+        .find(|&t| flash_colour(normal[0], t) != normal[0])
+        .expect("a tick that inverts");
+    let shown = sent_radar(&mut c).expect("the frame sends the radar");
+    assert_eq!(rgb_of(&shown, at[0]), inverted(normal[0]), "countdown {t}");
+    let s = session_mut(&mut c);
+    let tick = s.play.game.world.tick;
+    let saved = s.play.game.save();
+    let w = s.play.world();
+    let game = glasnost_ai::game::Game::load(
+        &saved,
+        w.rules_arc(),
+        w.catalogue.clone().expect("a catalogue"),
+    )
+    .expect("the game loads");
+    s.replace_game(game);
+    assert_eq!(s.play.game.world.tick, tick, "the same tick");
+    let sent = sent_radar(&mut c).expect("the frame after sends the radar");
+    assert_eq!(rgb_of(&sent, at[0]), normal[0], "no flash goes on");
+}
+
 /// A move order of `actor` to `to`, as its owner gives it.
 fn move_order(actor: ObjectId, to: CellXY) -> glasnost_sim::orders::Order {
     use glasnost_sim::orders::Order;
