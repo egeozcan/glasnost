@@ -488,9 +488,9 @@ pub fn percent_list_rounded(
                 let i = decimal_integer(item);
                 let (neg, m) = (i < 0, i.unsigned_abs());
                 let i = Binary::round_toward_zero(Format::Double, neg && m != 0, u128::from(m), 0);
+                // design: perf (#576): magnitudes of one format compare by their bits
                 if let Some(d) = full
-                    && d.to_exact_decimal().trim_start_matches('-')
-                        != i.to_exact_decimal().trim_start_matches('-')
+                    && d.abs() != i.abs()
                 {
                     // spec: S-0003 claim 13, Formulas (the integer-prefix warning: d ≠ i, exactly)
                     notes.prefix_differs += usize::from(integer_prefix);
@@ -524,14 +524,12 @@ pub fn percent_list_rounded(
 
 /// Whether a value is greater than 1 in magnitude (infinity included).
 fn above_one(v: &Binary) -> bool {
-    let exact = v.to_exact_decimal();
-    let m = exact.trim_start_matches('-');
-    if m == "inf" {
-        return true;
+    // design: perf (#576): from the value's integer part, not its decimal text
+    match v.integer_part(2) {
+        Some((_, int, frac)) => int >= 2 || (int == 1 && frac),
+        // An infinity, or NaN, which the decimal text also counted.
+        None => true,
     }
-    let (int, frac) = m.split_once('.').unwrap_or((m, ""));
-    let int = int.trim_start_matches('0');
-    !int.is_empty() && (int != "1" || frac.bytes().any(|b| b != b'0'))
 }
 
 /// What [`percent_list`] found worth a warning.
@@ -579,6 +577,77 @@ pub fn named(stored: &[u8], limit: usize, vocabulary: &[&str]) -> Option<usize> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Double bit patterns over zeros, subnormals, every exponent,
+    /// infinities and NaN, both signs.
+    fn double_sweep() -> Vec<Binary> {
+        let mut x: u64 = 0x2545_f491_4f6c_dd1d;
+        let mut out = Vec::new();
+        for exp in 0..2048u64 {
+            for frac in [0u64, 1, 2, (1 << 52) - 1, 1 << 51] {
+                for sign in [0u64, 1 << 63] {
+                    out.push(sign | (exp << 52) | frac);
+                }
+            }
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            out.push((x & (1 << 63)) | (exp << 52) | (x & ((1 << 52) - 1)));
+        }
+        out.into_iter()
+            .map(|bits| Binary {
+                format: Format::Double,
+                bits,
+            })
+            .collect()
+    }
+
+    /// design: perf (#576); spec: S-0003 claim 13 (an item without `%` above 1 in magnitude): the integer-part test gives what the decimal-text test gave, over a sweep of doubles
+    #[test]
+    fn above_one_matches_the_decimal_text() {
+        let by_text = |v: &Binary| {
+            let exact = v.to_exact_decimal();
+            let m = exact.trim_start_matches('-');
+            if m == "inf" {
+                return true;
+            }
+            let (int, frac) = m.split_once('.').unwrap_or((m, ""));
+            let int = int.trim_start_matches('0');
+            !int.is_empty() && (int != "1" || frac.bytes().any(|b| b != b'0'))
+        };
+        for v in double_sweep() {
+            assert_eq!(above_one(&v), by_text(&v), "{:#x}", v.bits);
+        }
+    }
+
+    /// design: perf (#576); spec: S-0003 claim 13, Formulas (the integer-prefix warning: d ≠ i, exactly): two doubles' magnitudes compare by their bits as their decimal texts compare
+    #[test]
+    fn magnitudes_compare_as_their_decimal_texts() {
+        let values = double_sweep();
+        let text = |v: &Binary| v.to_exact_decimal().trim_start_matches('-').to_owned();
+        let texts: Vec<String> = values.iter().map(text).collect();
+        let ints: Vec<Binary> = [0i64, 1, -1, 2, 3, 100, -100, 1 << 52, i64::MAX, i64::MIN]
+            .into_iter()
+            .map(|i| {
+                let (neg, m) = (i < 0, i.unsigned_abs());
+                Binary::round_toward_zero(Format::Double, neg && m != 0, u128::from(m), 0)
+            })
+            .collect();
+        for i in &ints {
+            let ti = text(i);
+            for (d, td) in values.iter().zip(&texts) {
+                assert_eq!(d.abs() != i.abs(), *td != ti, "{:#x} {:#x}", d.bits, i.bits);
+            }
+        }
+        // Equal magnitudes are found too: every value against itself and its negation.
+        for (d, td) in values.iter().zip(&texts) {
+            let neg = Binary {
+                format: d.format,
+                bits: d.bits ^ (1 << 63),
+            };
+            assert_eq!(d.abs() != neg.abs(), *td != text(&neg), "{:#x}", d.bits);
+        }
+    }
 
     /// spec: S-0003 claims 1 and 12 (scenario V1, V7)
     #[test]

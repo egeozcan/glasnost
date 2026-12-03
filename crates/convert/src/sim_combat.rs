@@ -1764,27 +1764,21 @@ struct Exact {
 
 impl Exact {
     fn of(b: &Binary) -> Self {
-        let s = b.to_exact_decimal();
-        let neg = s.starts_with('-');
-        let m = s.trim_start_matches('-');
-        if !m.bytes().next().is_some_and(|c| c.is_ascii_digit()) {
-            // Infinity (no imported value is not a number).
-            return Self {
+        // design: perf (#576): from the value's integer part, not its decimal
+        // text; the integer part saturates at the same bound
+        const CAP: i128 = i128::MAX / 4;
+        match b.integer_part(CAP as u128) {
+            Some((neg, int, frac)) => Self {
                 neg,
-                int: i128::MAX / 4,
+                int: int as i128,
+                frac,
+            },
+            // Infinity (no imported value is not a number; NaN has no sign).
+            None => Self {
+                neg: b.is_negative() && !b.is_nan(),
+                int: CAP,
                 frac: false,
-            };
-        }
-        let (i, f) = m.split_once('.').unwrap_or((m, ""));
-        let int = i.bytes().fold(0i128, |a, d| {
-            a.saturating_mul(10)
-                .saturating_add(i128::from(d - b'0'))
-                .min(i128::MAX / 4)
-        });
-        Self {
-            neg,
-            int,
-            frac: f.bytes().any(|d| d != b'0'),
+            },
         }
     }
 
@@ -2654,12 +2648,21 @@ impl Builder<'_> {
 
     /// A game-wide default coefficient after layer `upto` (S-0309 Import
     /// mapping: engine default 0).
-    fn coefficient_default(&mut self, k: &str, upto: Option<usize>) -> String {
+    fn coefficient_default(&mut self, k: &'static str, upto: Option<usize>) -> String {
+        // design: perf (#576): each default once per layer; a repeat call
+        // would give the same text, and its warnings repeat ones already
+        // given, which `warn` drops
+        if let Some(v) = self.coefficient_defaults.get(&(k, upto)) {
+            return v.clone();
+        }
         let state = self.global(GENERAL, k);
         let what = format!("[General] {k}");
-        self.decimal(state.as_ref(), upto, &what)
+        let v = self
+            .decimal(state.as_ref(), upto, &what)
             // spec: S-0309 Import mapping (the game-wide default coefficients: engine default 0)
-            .unwrap_or_else(|| "0".to_owned())
+            .unwrap_or_else(|| "0".to_owned());
+        self.coefficient_defaults.insert((k, upto), v.clone());
+        v
     }
 
     /// The weapon slots (S-0308 claim 1). At each reading of the type's
@@ -4657,4 +4660,66 @@ fn int_triple(t: &TypeRec, k: &str) -> Option<[i32; 3]> {
         }
     }
     held
+}
+
+#[cfg(test)]
+mod exact_tests {
+    use super::*;
+
+    /// The reading of [`Exact::of`] before #576, from the decimal text.
+    fn by_text(b: &Binary) -> Exact {
+        let s = b.to_exact_decimal();
+        let neg = s.starts_with('-');
+        let m = s.trim_start_matches('-');
+        if !m.bytes().next().is_some_and(|c| c.is_ascii_digit()) {
+            return Exact {
+                neg,
+                int: i128::MAX / 4,
+                frac: false,
+            };
+        }
+        let (i, f) = m.split_once('.').unwrap_or((m, ""));
+        let int = i.bytes().fold(0i128, |a, d| {
+            a.saturating_mul(10)
+                .saturating_add(i128::from(d - b'0'))
+                .min(i128::MAX / 4)
+        });
+        Exact {
+            neg,
+            int,
+            frac: f.bytes().any(|d| d != b'0'),
+        }
+    }
+
+    /// design: perf (#576): the integer-part reading of a double or single is the decimal text's, bit for bit, over zeros, subnormals, every exponent, infinities and NaN
+    #[test]
+    fn exact_of_matches_the_decimal_text() {
+        let mut x: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut patterns = Vec::new();
+        for format in [Format::Double, Format::Single] {
+            let (p, e_bits, total) = match format {
+                Format::Double => (52u32, 11u32, 64u32),
+                Format::Single => (23, 8, 32),
+            };
+            for exp in 0..(1u64 << e_bits) {
+                for frac in [0u64, 1, 2, 3, (1 << p) - 1, 1 << (p - 1), 0x5555 & ((1 << p) - 1)] {
+                    for sign in [0u64, 1] {
+                        patterns.push((format, (sign << (total - 1)) | (exp << p) | frac));
+                    }
+                }
+                // A few pseudo-random fractions per exponent.
+                for _ in 0..3 {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    patterns.push((format, ((x & 1) << (total - 1)) | (exp << p) | (x >> 11 & ((1 << p) - 1))));
+                }
+            }
+        }
+        for (format, bits) in patterns {
+            let b = Binary { format, bits };
+            let (new, old) = (Exact::of(&b), by_text(&b));
+            assert_eq!((new.neg, new.int, new.frac), (old.neg, old.int, old.frac), "{format:?} {bits:#x}");
+        }
+    }
 }

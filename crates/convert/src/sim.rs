@@ -1151,6 +1151,9 @@ struct Builder<'a> {
     /// The warnings in `warnings`, for the once-only check of `warn`.
     // design: perf (#571)
     seen: BTreeSet<Warning>,
+    /// The game-wide default coefficients read so far, by key and layer.
+    // design: perf (#576)
+    coefficient_defaults: BTreeMap<(&'static str, Option<usize>), String>,
     /// Each kind's type keys and name index, built once: the registries do
     /// not change while the builder runs.
     // design: perf (#569)
@@ -3193,6 +3196,7 @@ pub fn build(inputs: SimInputs<'_>) -> (Node, Vec<Warning>) {
         i: inputs,
         warnings: Vec::new(),
         seen: BTreeSet::new(),
+        coefficient_defaults: BTreeMap::new(),
         keys,
     }
     .build()
