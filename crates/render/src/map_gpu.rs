@@ -347,6 +347,11 @@ enum Role {
     Writer,
     Reader,
     Ignore,
+    /// Shadows with a tile's depth test (S-0102 claim 9: drawn where depth
+    /// ≤ stored), blended as a writer's: one that stores its depth where it
+    /// darkens (claim 27) and one that does not (design: render (#531)).
+    TileShadow,
+    TileShadowReader,
     /// Translucent drawings (S-0102 claim 32, F8) with the depth tests of
     /// a tile, a writer, a reader and a drawing that ignores depth: the
     /// shader blends with a copy of the target.
@@ -363,11 +368,13 @@ enum Role {
 }
 
 /// Every role, in pipeline order.
-const ROLES: [Role; 10] = [
+const ROLES: [Role; 12] = [
     Role::Tile,
     Role::Writer,
     Role::Reader,
     Role::Ignore,
+    Role::TileShadow,
+    Role::TileShadowReader,
     Role::BlendTile,
     Role::BlendWriter,
     Role::BlendReader,
@@ -377,6 +384,34 @@ const ROLES: [Role; 10] = [
 ];
 
 impl Role {
+    /// The role of a drawing with `paint` and depth test `test`, as the CPU
+    /// reference draws it (`compose::Frame::draw`) whatever its depth
+    /// source: a tile without depth data (`depth: None`) takes the role of
+    /// a drawing with no depth test (S-0102 claim 9).
+    ///
+    /// design: render (#531): one choice for tile and profile depth alike.
+    fn of(paint: Paint, test: DepthTest, q: &ComposeQuirks) -> Self {
+        match (paint, test) {
+            // spec: S-0102 claim 27 (a cell-pass shadow stores its depth, quirks.cell_pass_shadows_write_depth)
+            (Paint::Shadow, DepthTest::Writer) if q.cell_pass_shadows_write_depth => Role::Writer,
+            (Paint::Shadow, DepthTest::Tile) if q.cell_pass_shadows_write_depth => Role::TileShadow,
+            // spec: S-0102 claim 9 (a tile's test, depth ≤ stored), claim 27 (switch off: the shadow stores no depth)
+            (Paint::Shadow, DepthTest::Tile) => Role::TileShadowReader,
+            // spec: S-0102 claim 25 (no depth test: drawn whatever the stored depth), S-0111 claim 16 (the self-heal marker)
+            (Paint::Shadow, DepthTest::Ignore) => Role::Ignore,
+            // A shadow otherwise reads depth and stores none.
+            (Paint::Shadow, _) => Role::Reader,
+            (Paint::Translucent(..), DepthTest::Reader) => Role::BlendReader,
+            (Paint::Translucent(..), DepthTest::Tile) => Role::BlendTile,
+            (Paint::Translucent(..), DepthTest::Writer) => Role::BlendWriter,
+            (Paint::Translucent(..), DepthTest::Ignore) => Role::BlendIgnore,
+            (_, DepthTest::Reader) => Role::Reader,
+            (_, DepthTest::Tile) => Role::Tile,
+            (_, DepthTest::Writer) => Role::Writer,
+            (_, DepthTest::Ignore) => Role::Ignore,
+        }
+    }
+
     /// The role's pipeline.
     fn index(self) -> usize {
         ROLES.iter().position(|&r| r == self).unwrap_or(0)
@@ -473,7 +508,6 @@ pub struct MapRenderer {
     /// The scene's [`Scene::row_rewrites`] when last uploaded or synced
     /// (design: render (#107)).
     row_rewrites_seen: u64,
-    target_format: wgpu::TextureFormat,
     rows: wgpu::Texture,
     /// The light-alpha texture and its size.
     alpha: (wgpu::Texture, (u32, u32)),
@@ -674,9 +708,13 @@ impl std::error::Error for UploadError {}
 
 impl MapRenderer {
     /// Uploads `scene` for drawing into targets of `target_format`
-    /// ([`COLOR_FORMAT`] or its sRGB form; with an sRGB target the palette
-    /// rows are stored sRGB too, so decode on fetch and encode on store
-    /// cancel out and the bytes stay exact).
+    /// ([`COLOR_FORMAT`] or its sRGB form). The pass always draws in
+    /// [`COLOR_FORMAT`], through a view of that format, so the shader's
+    /// sums (the mask, F9; translucency, F8; the shadow's halving, F7) work
+    /// on the bytes the target stores and an sRGB target holds the bytes a
+    /// [`COLOR_FORMAT`] one does (design: render (#531)). An sRGB target
+    /// therefore lists [`COLOR_FORMAT`] among its view formats, as
+    /// [`targets`] makes it. Another format is refused.
     pub fn new(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
@@ -695,6 +733,12 @@ impl MapRenderer {
         target_format: wgpu::TextureFormat,
         side: u32,
     ) -> Result<Self, UploadError> {
+        // design: render (#531): the pass draws in COLOR_FORMAT, into a target of it or its sRGB form
+        if target_format.remove_srgb_suffix() != COLOR_FORMAT {
+            return Err(UploadError(format!(
+                "a map target of {target_format:?}, not {COLOR_FORMAT:?} or its sRGB form"
+            )));
+        }
         let limits = device.limits();
         let side = limits.max_texture_dimension_2d.min(side).max(1);
         // Indexed images, then the signed companion depth images (their bytes
@@ -746,8 +790,7 @@ impl MapRenderer {
         for ((w, h, pixels), &slot) in images.zip(slots.iter().chain(&signed_slots)) {
             write_image(queue, &atlas_texture, slot, w, h, pixels);
         }
-        let (rows_texture, rows_per_column) =
-            rows_texture(device, queue, scene, row_side(device), target_format)?;
+        let (rows_texture, rows_per_column) = rows_texture(device, queue, scene, row_side(device))?;
         let view_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("map view"),
             size: std::mem::size_of::<ViewUniform>() as u64,
@@ -850,6 +893,9 @@ impl MapRenderer {
                 Role::Reader => (wgpu::CompareFunction::Less, false),
                 // spec: S-0102 claim 25 (a drawing with no depth test neither reads nor writes depth)
                 Role::Ignore => (wgpu::CompareFunction::Always, false),
+                // spec: S-0102 claim 9 (depth ≤ stored), claim 27 (stored with the switch on)
+                Role::TileShadow => (wgpu::CompareFunction::LessEqual, true),
+                Role::TileShadowReader => (wgpu::CompareFunction::LessEqual, false),
                 Role::BlendTile => (wgpu::CompareFunction::LessEqual, true),
                 Role::BlendWriter => (wgpu::CompareFunction::Less, true),
                 Role::BlendReader => (wgpu::CompareFunction::Less, false),
@@ -862,16 +908,22 @@ impl MapRenderer {
             // design: render (#114): source + target × source alpha; `fs_main` gives an opaque
             // drawing alpha 0 (its own colour) and a shadow black with alpha `SHADOW_FACTOR`
             // (the target darkened), so bodies and shadows share a pipeline and a draw
-            let blend = matches!(role, Role::Writer | Role::Reader | Role::Ignore).then_some(
-                wgpu::BlendState {
-                    color: wgpu::BlendComponent {
-                        src_factor: wgpu::BlendFactor::One,
-                        dst_factor: wgpu::BlendFactor::SrcAlpha,
-                        operation: wgpu::BlendOperation::Add,
-                    },
-                    alpha: wgpu::BlendComponent::OVER,
+            let blend = matches!(
+                role,
+                Role::Writer
+                    | Role::Reader
+                    | Role::Ignore
+                    | Role::TileShadow
+                    | Role::TileShadowReader
+            )
+            .then_some(wgpu::BlendState {
+                color: wgpu::BlendComponent {
+                    src_factor: wgpu::BlendFactor::One,
+                    dst_factor: wgpu::BlendFactor::SrcAlpha,
+                    operation: wgpu::BlendOperation::Add,
                 },
-            );
+                alpha: wgpu::BlendComponent::OVER,
+            });
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("map"),
                 layout: Some(&pipeline_layout),
@@ -899,7 +951,8 @@ impl MapRenderer {
                     entry_point: Some(if role.spot() { "fs_spot" } else { "fs_main" }),
                     compilation_options: Default::default(),
                     targets: &[Some(wgpu::ColorTargetState {
-                        format: target_format,
+                        // design: render (#531): COLOR_FORMAT whatever the target's form
+                        format: COLOR_FORMAT,
                         blend,
                         write_mask: wgpu::ColorWrites::COLOR,
                     })],
@@ -938,7 +991,6 @@ impl MapRenderer {
             row_count: scene.rows.len(),
             rewrites_seen: scene.rewrites,
             row_rewrites_seen: scene.row_rewrites,
-            target_format,
             rows: rows_texture,
             alpha: (alpha, (1, 1)),
             alpha_default: true,
@@ -1081,8 +1133,7 @@ impl MapRenderer {
             self.write_row_range(queue, scene, self.row_count, scene.rows.len());
             self.row_count = scene.rows.len();
         } else if scene.rows.len() != self.row_count {
-            let (rows, per_column) =
-                rows_texture(device, queue, scene, row_side(device), self.target_format)?;
+            let (rows, per_column) = rows_texture(device, queue, scene, row_side(device))?;
             self.stats.uploads += 1;
             self.stats.upload_bytes += u64::from(rows.width()) * u64::from(rows.height()) * 4;
             self.bind_group = bind_group(
@@ -1230,8 +1281,9 @@ impl MapRenderer {
     }
 
     /// Records the scene for `view` into `encoder`, rendering into `target`
-    /// (a [`COLOR_FORMAT`] texture of the view's size that can be copied
-    /// from, as [`targets`] makes it) with `depth` (a [`DEPTH_FORMAT`] view
+    /// (a [`COLOR_FORMAT`] texture of the view's size, or one of its sRGB
+    /// form, that can be copied from, as [`targets`] makes it) with `depth`
+    /// (a [`DEPTH_FORMAT`] view
     /// of the same size). Returns the number of items drawn.
     #[allow(clippy::too_many_arguments)]
     pub fn render(
@@ -1258,7 +1310,8 @@ impl MapRenderer {
     /// before it: the pass ends before it, the target's pixels under it
     /// are copied to the backdrop texture, and the pass resumes, so the
     /// shader applies F8 to the packed channels exactly, as the CPU
-    /// reference does. This needs a target of [`COLOR_FORMAT`].
+    /// reference does. The copy takes the stored bytes, of a target of
+    /// [`COLOR_FORMAT`] or its sRGB form alike (design: render (#531)).
     #[allow(clippy::too_many_arguments)]
     pub fn render_lit(
         &mut self,
@@ -1308,7 +1361,11 @@ impl MapRenderer {
         q: &ComposeQuirks,
         alpha: Option<(&[u8], Option<u64>)>,
     ) -> usize {
-        let target_view = target.create_view(&Default::default());
+        // design: render (#531): drawn through a COLOR_FORMAT view, the target's own or its sRGB form's
+        let target_view = target.create_view(&wgpu::TextureViewDescriptor {
+            format: Some(COLOR_FORMAT),
+            ..Default::default()
+        });
         self.render_lit_into(
             device,
             queue,
@@ -1324,8 +1381,9 @@ impl MapRenderer {
     }
 
     /// [`Self::render_lit_tagged`] into `target` through `target.1`, a
-    /// default view of `target.0` that the caller keeps from frame to
-    /// frame (#130).
+    /// [`COLOR_FORMAT`] view of `target.0` (its default view, or for an
+    /// sRGB target a view of its [`COLOR_FORMAT`] form, design: render
+    /// (#531)) that the caller keeps from frame to frame (#130).
     #[allow(clippy::too_many_arguments)]
     pub fn render_lit_into(
         &mut self,
@@ -1452,15 +1510,30 @@ impl MapRenderer {
                     reference_row,
                 } => (
                     // spec: S-0102 claim 9 (a tile without depth data does not touch the buffer: it neither reads nor writes depth)
-                    if depth.is_some() {
-                        Role::Tile
-                    } else {
-                        Role::Ignore
-                    },
+                    // design: render (#531): with depth data, the item's own test and paint choose, as on the CPU
+                    Role::of(
+                        item.paint,
+                        if depth.is_some() {
+                            item.test
+                        } else {
+                            DepthTest::Ignore
+                        },
+                        q,
+                    ),
                     0u32,
                     0,
                     reference_row,
-                    depth.map(|d| self.slots[d as usize]),
+                    // spec: S-0102 F3 (an empty depth image gives e = 0 everywhere, as the CPU reads
+                    // past an image); design: render (#531): it takes no atlas slot and is no reason
+                    // to leave the tile out
+                    depth
+                        .filter(|&d| {
+                            scene
+                                .images
+                                .get(d as usize)
+                                .is_some_and(|i| i.width() > 0 && i.height() > 0)
+                        })
+                        .map(|d| self.slots[d as usize]),
                 ),
                 ItemDepth::Profile {
                     profile,
@@ -1480,25 +1553,13 @@ impl MapRenderer {
                         companion_rect = [cx, cy, img.width as i32, img.height as i32];
                         self.signed_slots[i as usize]
                     });
-                    let role = match (item.paint, item.test) {
-                        // spec: S-0102 claim 27 (a cell-pass shadow stores its depth, quirks.cell_pass_shadows_write_depth)
-                        (Paint::Shadow, DepthTest::Writer) if q.cell_pass_shadows_write_depth => {
-                            Role::Writer
-                        }
-                        // spec: S-0102 claim 25 (no depth test: drawn whatever the stored depth), S-0111 claim 16 (the self-heal marker)
-                        (Paint::Shadow, DepthTest::Ignore) => Role::Ignore,
-                        // A shadow otherwise reads depth and stores none.
-                        (Paint::Shadow, _) => Role::Reader,
-                        (Paint::Translucent(..), DepthTest::Reader) => Role::BlendReader,
-                        (Paint::Translucent(..), DepthTest::Tile) => Role::BlendTile,
-                        (Paint::Translucent(..), DepthTest::Writer) => Role::BlendWriter,
-                        (Paint::Translucent(..), DepthTest::Ignore) => Role::BlendIgnore,
-                        (_, DepthTest::Reader) => Role::Reader,
-                        (_, DepthTest::Tile) => Role::Tile,
-                        (_, DepthTest::Writer) => Role::Writer,
-                        (_, DepthTest::Ignore) => Role::Ignore,
-                    };
-                    (role, kind, bias, 0, companion_slot)
+                    (
+                        Role::of(item.paint, item.test, q),
+                        kind,
+                        bias,
+                        0,
+                        companion_slot,
+                    )
                 }
             };
             // `diamond` holds the diamond flag in bit 0, the translucency
@@ -2589,13 +2650,14 @@ fn row_texels(row: &[u16; 256]) -> impl Iterator<Item = u8> + '_ {
 }
 
 /// The palette-row texture of `scene` and its rows per column, with room
-/// for rows appended later ([`row_layout`]).
+/// for rows appended later ([`row_layout`]). Its texels are the bytes the
+/// target stores (design: render (#531): never decoded from sRGB, since
+/// the pass draws in [`COLOR_FORMAT`] whatever the target's format).
 fn rows_texture(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     scene: &Scene,
     side: u32,
-    target_format: wgpu::TextureFormat,
 ) -> Result<(wgpu::Texture, u32), UploadError> {
     let (rows_per_column, columns) = row_layout(scene.rows.len(), side)
         .ok_or_else(|| UploadError("too many palette rows".into()))?;
@@ -2619,11 +2681,7 @@ fn rows_texture(
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: if target_format.is_srgb() {
-                wgpu::TextureFormat::Rgba8UnormSrgb
-            } else {
-                wgpu::TextureFormat::Rgba8Unorm
-            },
+            format: COLOR_FORMAT,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         },
@@ -2683,13 +2741,22 @@ fn bind_group(
 }
 
 /// Creates a colour target of `format` and a depth buffer for a view of
-/// `size`.
+/// `size`. A target of [`COLOR_FORMAT`]'s sRGB form lists [`COLOR_FORMAT`]
+/// among its view formats, for the pass to draw through (design: render
+/// (#531)).
 pub fn targets(
     device: &wgpu::Device,
     size: (u32, u32),
     format: wgpu::TextureFormat,
 ) -> (wgpu::Texture, wgpu::Texture) {
-    let make = |format, usage, label| {
+    let srgb = [COLOR_FORMAT];
+    let views: &[wgpu::TextureFormat] =
+        if format != COLOR_FORMAT && format.remove_srgb_suffix() == COLOR_FORMAT {
+            &srgb
+        } else {
+            &[]
+        };
+    let make = |format, usage, view_formats, label| {
         device.create_texture(&wgpu::TextureDescriptor {
             label: Some(label),
             size: wgpu::Extent3d {
@@ -2702,7 +2769,7 @@ pub fn targets(
             dimension: wgpu::TextureDimension::D2,
             format,
             usage,
-            view_formats: &[],
+            view_formats,
         })
     };
     (
@@ -2711,11 +2778,13 @@ pub fn targets(
             wgpu::TextureUsages::RENDER_ATTACHMENT
                 | wgpu::TextureUsages::TEXTURE_BINDING
                 | wgpu::TextureUsages::COPY_SRC,
+            views,
             "map colour",
         ),
         make(
             DEPTH_FORMAT,
             wgpu::TextureUsages::RENDER_ATTACHMENT,
+            &[],
             "map depth",
         ),
     )
