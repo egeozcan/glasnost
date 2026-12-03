@@ -1130,6 +1130,54 @@ fn a_rejoined_peer_s_relay_frontier_follows_its_serving_peer() {
     assert_eq!(r.paths(0).map(|p| p.relay_top), Some(s.frames_made()));
 }
 
+/// While a peer serves a rejoin that has not acknowledged anything yet (it
+/// is still loading the game), each of its frames messages carries only the
+/// frames after its previous one: the relay passes every message to the
+/// rejoining peer in order, which so gets every frame, and what is sent
+/// grows with the ticks, not with their square (#564: every message carried
+/// every frame since the serve). Our own netcode (#564).
+#[test]
+fn serving_a_silent_rejoin_sends_each_frame_once() {
+    let d = 3;
+    let ticks = 500;
+    let info = start(&[SlotKind::Human; 2], fixed(d));
+    let mut s = started(&info, 0);
+    let mut rec = Recorder::default();
+    s.receive(1, &relay_msg(Body::Dropped { slot: 1, kept: 0 }));
+    let mut now = 2;
+    for _ in 0..10 {
+        assert!(s.step(now, &mut rec).is_some());
+        s.poll(now);
+        now += 40;
+    }
+    s.receive(now, &relay_msg(Body::Serve { slot: 1, on: true }));
+    let catch = s.catch_up().expect("running");
+    let mut r =
+        Session::rejoin(Config::new(TICK_MS), info.clone(), 1, &catch, now).expect("a rejoin");
+    let (mut bytes, mut largest) = (0usize, 0usize);
+    for t in 0..ticks {
+        s.submit(heavy(t));
+        assert!(s.step(now, &mut rec).is_some());
+        let out = s.poll(now);
+        let tick: usize = out.iter().map(Vec::len).sum();
+        bytes += tick;
+        largest = largest.max(tick);
+        // The relay passes each message on to the rejoining peer.
+        for b in &out {
+            r.receive(now, b);
+        }
+        now += 40;
+    }
+    println!(
+        "serving a silent rejoin: {ticks} ticks, {bytes} bytes sent, the most in a tick {largest}"
+    );
+    assert_eq!(r.paths(0).map(|p| p.relay_top), Some(s.frames_made()));
+    // Within a direct link's packet (rtc::MAX_PACKET, 16 KiB).
+    assert!(largest < 16 * 1024, "{largest} bytes in one tick");
+    // Linear: well under a kilobyte a tick for one order a frame.
+    assert!(bytes < 1024 * ticks as usize, "{bytes} bytes");
+}
+
 /// A frames message from `from` with checkpoint hashes from `first_hash`
 /// and frames from `first`.
 fn hashes_msg(from: u8, first: u32, frames: u32, first_hash: u32, hashes: Vec<Hash>) -> Vec<u8> {
