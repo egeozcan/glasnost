@@ -269,22 +269,22 @@ pub async fn prepare(vfs: &mut Vfs) -> Result<Install, String> {
     let mut maps = Vec::new();
     let mut map_hashes = Vec::new();
     let mut map_info = Vec::new();
-    for l in glasnost_convert::find::find_maps(vfs).await {
+    // design: perf (#568): each map's bytes and document as the search read
+    // and parsed them (the same file, with the same switches), not a second
+    // read and parse
+    glasnost_convert::find::find_maps_with(vfs, |l, bytes, doc| {
         if !l.multiplayer {
-            continue;
+            return;
         }
-        let Ok(bytes) = vfs.read(&l.file).await else {
-            continue;
-        };
-        let doc = Document::parse(&bytes, Default::default(), &mut Vec::new());
-        let starts = start_count_of(&doc);
+        let starts = start_count_of(doc);
         if starts >= 2 {
             let label = l.name.clone();
-            maps.push((l, MapEntry { label, starts }));
-            map_hashes.push(super::session::content_hash(&bytes));
-            map_info.push(map_info_of(&doc));
+            maps.push((l.clone(), MapEntry { label, starts }));
+            map_hashes.push(super::session::content_hash(bytes));
+            map_info.push(map_info_of(doc));
         }
-    }
+    })
+    .await;
     if maps.is_empty() {
         return Err("no multiplayer map with two start positions was found".into());
     }
