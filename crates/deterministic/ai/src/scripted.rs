@@ -636,6 +636,33 @@ pub(crate) fn dist2(a: CellXY, b: CellXY) -> i64 {
     dx * dx + dy * dy
 }
 
+/// The map's cells of a search grid of `step` cells: every cell of the
+/// map (`grid.iter()`) whose x and y are multiples of `step`, in the same
+/// increasing (y, x). Design: perf (#540, #546): the rows and columns of the
+/// grid are stepped through, not every cell of the map filtered; a grid
+/// that does not hold together (`is_consistent`) is filtered as before.
+pub(crate) fn search_grid(w: &World, step: i32) -> Vec<CellXY> {
+    let grid = &w.cells.grid;
+    let on_grid = |c: &CellXY| c.x % step == 0 && c.y % step == 0;
+    let Ok(by) = usize::try_from(step) else {
+        return grid.iter().map(|(c, _)| c).filter(on_grid).collect();
+    };
+    if by == 0 || !grid.is_consistent() {
+        return grid.iter().map(|(c, _)| c).filter(on_grid).collect();
+    }
+    let side = i32::from(grid.footprint().coordinate_side());
+    let mut cells = Vec::new();
+    for y in (0..side).step_by(by) {
+        for x in (0..side).step_by(by) {
+            let c = CellXY::new(x, y);
+            if grid.get(c).is_some() {
+                cells.push(c);
+            }
+        }
+    }
+    cells
+}
+
 /// The cell of house `h`'s first building by object number, else of its
 /// first object: where its start stands at game start (as
 /// [`Script::set_starts`] finds the house's own; #439).
@@ -4488,6 +4515,48 @@ mod place_cell_tests {
         }
         assert!(listed > 0, "{listed} listed");
         assert!(left_out > 0, "{left_out} left out");
+    }
+}
+
+#[cfg(test)]
+mod search_grid_tests {
+    use super::*;
+    use crate::fixture;
+    use glasnost_sim::load::new_game;
+
+    /// #540 and #546: the stepped search grid holds the cells the whole-map
+    /// filter held, in the same order, on maps of several shapes and for
+    /// the steps the scripts use.
+    #[test]
+    fn the_stepped_grid_is_the_filtered_map() {
+        let maps = [
+            fixture::map(),
+            fixture::map_naval(),
+            fixture::map_islands(),
+            fixture::map_strait(),
+            fixture::map_diagonal(),
+        ];
+        for map in maps {
+            let w = new_game(
+                fixture::rules(),
+                &map,
+                fixture::catalogue(),
+                &fixture::setup(5),
+            )
+            .expect("the skirmish loads");
+            // nocite: test data of our own (the scripts' steps and others)
+            for step in [1, 2, 5, 6, 7, 8, 13] {
+                let want: Vec<CellXY> = w
+                    .cells
+                    .grid
+                    .iter()
+                    .map(|(c, _)| c)
+                    .filter(|c| c.x % step == 0 && c.y % step == 0)
+                    .collect();
+                assert!(!want.is_empty());
+                assert_eq!(search_grid(&w, step), want, "step {step}");
+            }
+        }
     }
 }
 

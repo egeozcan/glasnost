@@ -2317,6 +2317,10 @@ struct Goals<'a> {
     kept: BTreeMap<Option<(u8, u32)>, Option<CellXY>>,
     open_starts: Vec<CellXY>,
     claimed_hunt: BTreeSet<CellXY>,
+    /// The search grid's usable cells the house does not see, by reach key,
+    /// found once a think (design: perf (#540): they were found again for
+    /// every hunting unit by a scan of the whole map).
+    unseen: BTreeMap<Option<(u8, u32)>, Vec<CellXY>>,
 }
 
 impl<'a> Goals<'a> {
@@ -2356,6 +2360,7 @@ impl<'a> Goals<'a> {
             kept: BTreeMap::new(),
             open_starts,
             claimed_hunt: BTreeSet::new(),
+            unseen: BTreeMap::new(),
         }
     }
 
@@ -2421,24 +2426,30 @@ impl<'a> Goals<'a> {
         }
         let at = o.pos.cell();
         let house = self.eyes.house;
-        if let Some((_, c)) = enemies
+        // design: perf (#540): the in-region enemies nearest first (each key its own), the attack
+        // test asked of each in turn until one passes: the smallest key that passes, as before
+        let mut near: Vec<(i64, ObjectId, CellXY)> = enemies
             .iter()
-            .copied()
-            .filter(|&(e, c)| in_region(c) && can_attack(w, id, e))
-            .min_by_key(|&(e, c)| (dist2(c, at), e))
-        {
+            .filter(|&&(_, c)| in_region(c))
+            .map(|&(e, c)| (dist2(c, at), e, c))
+            .collect();
+        near.sort_unstable();
+        if let Some(&(_, _, c)) = near.iter().find(|&&(_, e, _)| can_attack(w, id, e)) {
             return Some(c);
         }
         // Spread hunt: pick nearest unclaimed unseen grid cell first, falling
         // back to nearest unseen grid cell if all are claimed.
-        let pick = w
-            .cells
-            .grid
+        let unseen = self.unseen.entry(key).or_insert_with(|| {
+            scripted::search_grid(w, SEARCH_STEP)
+                .into_iter()
+                .filter(|&c| w.cells.usable(c) && !shroud::seen(w, house, c) && in_region(c))
+                .collect()
+        });
+        let claimed = &self.claimed_hunt;
+        let pick = unseen
             .iter()
-            .map(|(c, _)| c)
-            .filter(|c| c.x % SEARCH_STEP == 0 && c.y % SEARCH_STEP == 0)
-            .filter(|&c| w.cells.usable(c) && !shroud::seen(w, house, c) && in_region(c))
-            .min_by_key(|&c| (self.claimed_hunt.contains(&c), dist2(c, at), c.y, c.x));
+            .copied()
+            .min_by_key(|&c| (claimed.contains(&c), dist2(c, at), c.y, c.x));
         if let Some(c) = pick {
             self.claimed_hunt.insert(c);
         }
@@ -2672,6 +2683,165 @@ mod defence_tests {
             kind: Kind::Building,
             index: w.rules().index_of(Kind::Building, name).expect(name),
         }
+    }
+}
+
+#[cfg(test)]
+mod hunt_tests {
+    use super::*;
+    use crate::{fixture, game::Game};
+
+    /// The spread hunt's cell as it was before #540: the whole map
+    /// filtered for every unit.
+    fn hunt_before(
+        w: &World,
+        eyes: &Script,
+        id: ObjectId,
+        claimed: &mut BTreeSet<CellXY>,
+    ) -> Option<CellXY> {
+        let o = w.obj(id)?;
+        let zone = w.rules().unit(o.kind, o.type_index).map(|u| u.zone);
+        let key = match (zone, eyes.reach_region(w, id)) {
+            (Some(z), Some(r)) => Some((z as u8, r)),
+            _ => None,
+        };
+        let in_region = |c: CellXY| match (zone, key) {
+            (Some(z), Some((_, r))) => regions::reach_in(w, c, z) == Reach::Region(r),
+            _ => true,
+        };
+        let at = o.pos.cell();
+        let pick = w
+            .cells
+            .grid
+            .iter()
+            .map(|(c, _)| c)
+            .filter(|c| c.x % SEARCH_STEP == 0 && c.y % SEARCH_STEP == 0)
+            .filter(|&c| w.cells.usable(c) && !shroud::seen(w, eyes.house, c) && in_region(c))
+            .min_by_key(|&c| (claimed.contains(&c), dist2(c, at), c.y, c.x));
+        if let Some(c) = pick {
+            claimed.insert(c);
+        }
+        pick
+    }
+
+    /// #540: the hunt's unseen cells kept by reach key give every unit of
+    /// a think the cell the whole-map scan gave, the claims included, on
+    /// maps with land and water units in several regions.
+    #[test]
+    fn the_kept_unseen_cells_give_the_hunt_the_same_cells() {
+        let maps = [
+            ("synthetic", fixture::map()),
+            ("synthetic-naval", fixture::map_naval()),
+            ("synthetic-islands", fixture::map_islands()),
+        ];
+        let mut compared = 0;
+        let mut keys = BTreeSet::new();
+        for (name, map) in maps {
+            let mut g = Game::new(
+                fixture::rules(),
+                &map,
+                name,
+                fixture::catalogue(),
+                fixture::setup(5),
+            )
+            .expect("the skirmish loads");
+            // nocite: test data of our own
+            for _ in 0..6 {
+                for _ in 0..500 {
+                    g.step();
+                }
+                // Ground and amphibious units of both houses spread over the map.
+                let mut w = g.world.clone();
+                let spots: Vec<CellXY> = scripted::search_grid(&w, 9)
+                    .into_iter()
+                    .filter(|&c| w.cells.usable(c))
+                    .collect();
+                for (i, &c) in spots.iter().enumerate() {
+                    let name = if i % 3 == 0 { "HOVERCRAFT" } else { "GUNNER" };
+                    let h = (i % 2) as u8;
+                    glasnost_sim::testkit::spawn(&mut w, Kind::Vehicle, name, h, c, 0);
+                }
+                let w = &w;
+                for h in 0..2u8 {
+                    let eyes = Script::new(HouseId(h), Plan::default());
+                    let Some(home) = eyes.home(w) else { continue };
+                    let mut goals = Goals::new(&eyes, w, home, &[], true);
+                    goals.open_starts.clear();
+                    let mut claimed = BTreeSet::new();
+                    let units = eyes
+                        .own(w)
+                        .into_iter()
+                        .filter(|&id| w.obj(id).is_some_and(|o| o.kind != Kind::Building));
+                    for id in units {
+                        let want = hunt_before(w, &eyes, id, &mut claimed);
+                        assert_eq!(goals.for_unit(w, id), want, "{name}, house {h}, {id:?}");
+                        compared += usize::from(want.is_some());
+                    }
+                    keys.extend(goals.unseen.keys().copied());
+                }
+            }
+        }
+        assert!(compared > 0 && keys.len() >= 2, "{compared}, {keys:?}");
+    }
+
+    /// #540's cost: one think's hunt for many units, the whole-map scan
+    /// against the kept cells. A release probe, ignored by default; run with
+    /// `cargo test --release -p glasnost-ai --lib hunt_cost -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "a timing probe for #540; run it in release by hand"]
+    // A local timing probe: reads the host clock and prints, outside the simulation.
+    #[allow(
+        clippy::disallowed_types,
+        clippy::disallowed_methods,
+        clippy::disallowed_macros
+    )]
+    fn hunt_cost() {
+        let map = crate::fixture_m7b::map();
+        let g = Game::new(
+            crate::fixture_m7b::rules(),
+            &map,
+            crate::fixture_m7b::MAP_NAME,
+            fixture::catalogue(),
+            crate::fixture_m7b::setup(11),
+        )
+        .expect("the skirmish loads");
+        let mut w = g.world.clone();
+        // nocite: our own probe's numbers (a unit on every third grid cell)
+        let spots: Vec<CellXY> = scripted::search_grid(&w, 3)
+            .into_iter()
+            .filter(|&c| w.cells.usable(c))
+            .collect();
+        let name = "GUNNER";
+        assert!(w.rules().index_of(Kind::Vehicle, name).is_some());
+        for &c in &spots {
+            glasnost_sim::testkit::spawn(&mut w, Kind::Vehicle, name, 0, c, 0);
+        }
+        let w = &w;
+        let eyes = Script::new(HouseId(0), Plan::default());
+        let home = eyes.home(w).expect("a home");
+        let units: Vec<ObjectId> = eyes
+            .own(w)
+            .into_iter()
+            .filter(|&id| w.obj(id).is_some_and(|o| o.kind != Kind::Building))
+            .collect();
+        let t = std::time::Instant::now();
+        let mut claimed = BTreeSet::new();
+        let before: Vec<_> = units
+            .iter()
+            .map(|&id| hunt_before(w, &eyes, id, &mut claimed))
+            .collect();
+        let old = t.elapsed();
+        let t = std::time::Instant::now();
+        let mut goals = Goals::new(&eyes, w, home, &[], true);
+        goals.open_starts.clear();
+        let now: Vec<_> = units.iter().map(|&id| goals.for_unit(w, id)).collect();
+        let new = t.elapsed();
+        assert_eq!(before, now);
+        println!(
+            "hunt_cost: {} units, map cells {}: whole-map scan {old:?}, kept cells {new:?}",
+            units.len(),
+            w.cells.grid.len()
+        );
     }
 }
 
