@@ -157,8 +157,13 @@ fn game(h: &mut Hub, persons: usize) -> (String, Vec<ConnId>) {
     let mut rows = vec![SlotKind::Human; persons];
     rows.push(SlotKind::Ai);
     let host = h.connect(0).unwrap();
+    let before = h.codes();
     h.receive(0, host, &create(&rows));
-    let code = h.codes()[0].clone();
+    let code = h
+        .codes()
+        .into_iter()
+        .find(|c| !before.contains(c))
+        .expect("a new room");
     let mut conns = vec![host];
     for i in 1..persons {
         let c = h.connect(0).unwrap();
@@ -1736,4 +1741,67 @@ fn the_stats_line_counts_since_the_last_line_and_names_nobody() {
     h.closed(2, conns[1]);
     h.take_out();
     assert_eq!(h.stats().since(&mark).drops, 1);
+}
+
+/// Forwarding for eight clients (#566), in two full rooms of four (the
+/// test map's starts): every person sends one frames message a tick, at
+/// 30 ticks a second, and the hub's answers are taken each tick. Prints
+/// the time a forwarded message and a digest of every message out, to
+/// whom and in what order, which must not change with the hub's speed.
+/// Synthetic; run it with `--ignored --nocapture` in release.
+#[test]
+#[ignore = "a bench: run it by hand in release"]
+fn bench_relay_forward() {
+    const ROOMS: usize = 2;
+    const PERSONS: usize = 4;
+    const TICKS: u32 = 60_000;
+    let mut h = hub();
+    let rooms: Vec<Vec<ConnId>> = (0..ROOMS).map(|_| game(&mut h, PERSONS).1).collect();
+    h.take_out();
+    let mut digest: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut mix = |b: u8| {
+        digest ^= u64::from(b);
+        digest = digest.wrapping_mul(0x0000_0100_0000_01b3);
+    };
+    let mut sent = 0u64;
+    let mut out_bytes = 0u64;
+    let mut messages: Vec<Vec<Vec<u8>>> = Vec::new();
+    for from in 0..PERSONS as u8 {
+        let mut by_tick = Vec::new();
+        for t in 0..TICKS {
+            by_tick.push(frames_ran(from, t, 1, t));
+        }
+        messages.push(by_tick);
+    }
+    let start = std::time::Instant::now();
+    for t in 0..TICKS {
+        let now = 1000 + u64::from(t) * 33;
+        for conns in &rooms {
+            for (slot, &c) in conns.iter().enumerate() {
+                h.receive(now, c, &messages[slot][t as usize]);
+                sent += 1;
+            }
+        }
+        for o in h.take_out() {
+            match o {
+                Out::Send { to, bytes } => {
+                    out_bytes += bytes.len() as u64;
+                    for b in to.to_le_bytes() {
+                        mix(b);
+                    }
+                    for &b in bytes.iter() {
+                        mix(b);
+                    }
+                }
+                Out::Close { to, .. } => panic!("closed {to}"),
+                Out::Keepalive { .. } => {}
+            }
+        }
+    }
+    let spent = start.elapsed();
+    println!(
+        "relay forward: {ROOMS} rooms of {PERSONS}, {TICKS} ticks, {sent} messages in, {out_bytes} bytes out, {:.1} ns a message, digest {digest:016x}",
+        spent.as_nanos() as f64 / sent as f64
+    );
+    assert_eq!(h.stats().forwarded, sent);
 }
