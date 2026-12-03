@@ -74,24 +74,59 @@ struct SaveRef<'a> {
 }
 
 /// A postcard output that hashes the bytes as they are written instead of
-/// keeping them (#410).
-struct Hashing(Sha256);
+/// keeping them (#410). Postcard writes most fields a byte at a time, so the
+/// bytes gather in a small buffer and reach the hash in runs (#538): the
+/// same bytes in the same order, so the same digest.
+struct Hashing {
+    hash: Sha256,
+    buf: [u8; HASH_BUFFER],
+    len: usize,
+}
+
+// design: perf (#538) (bytes gathered before each hash update)
+const HASH_BUFFER: usize = 4096;
+
+impl Hashing {
+    fn new() -> Self {
+        Self {
+            hash: Sha256::new(),
+            buf: [0; HASH_BUFFER],
+            len: 0,
+        }
+    }
+
+    fn flush(&mut self) {
+        self.hash.update(&self.buf[..self.len]);
+        self.len = 0;
+    }
+}
 
 impl postcard::ser_flavors::Flavor for Hashing {
     type Output = Sha256;
 
     fn try_push(&mut self, data: u8) -> postcard::Result<()> {
-        self.0.update([data]);
+        if self.len == HASH_BUFFER {
+            self.flush();
+        }
+        self.buf[self.len] = data;
+        self.len += 1;
         Ok(())
     }
 
     fn try_extend(&mut self, data: &[u8]) -> postcard::Result<()> {
-        self.0.update(data);
+        if data.len() <= HASH_BUFFER - self.len {
+            self.buf[self.len..self.len + data.len()].copy_from_slice(data);
+            self.len += data.len();
+        } else {
+            self.flush();
+            self.hash.update(data);
+        }
         Ok(())
     }
 
-    fn finalize(self) -> postcard::Result<Sha256> {
-        Ok(self.0)
+    fn finalize(mut self) -> postcard::Result<Sha256> {
+        self.flush();
+        Ok(self.hash)
     }
 }
 
@@ -100,7 +135,7 @@ impl postcard::ser_flavors::Flavor for Hashing {
 /// of plain data cannot fail; if it ever did, hashing nothing would hide
 /// every difference, so it panics instead.
 pub fn state_hash(w: &World) -> String {
-    let h = postcard::serialize_with_flavor(w, Hashing(Sha256::new()))
+    let h = postcard::serialize_with_flavor(w, Hashing::new())
         .expect("the game state serializes");
     hex(&h.finalize())
 }
@@ -385,6 +420,28 @@ mod tests {
         let l = load(&bytes, testkit::combat_rules(), testkit::catalogue()).unwrap();
         assert_eq!(save(&l), bytes);
         assert_eq!(state_hash(&l), digest(&w));
+    }
+
+    /// The buffered hash (#538) is SHA-256 of the owned bytes whichever way
+    /// they arrive: single bytes, and runs (strings) shorter than, equal to
+    /// and longer than the buffer, crossing its end at every offset tried.
+    #[test]
+    fn buffered_hash_matches_the_owned_bytes_across_the_buffer_end() {
+        for lead in [0usize, 1, 7, HASH_BUFFER - 1, HASH_BUFFER, HASH_BUFFER + 3] {
+            let mut items: Vec<(u8, String)> = vec![(1, String::new()); lead];
+            for (i, n) in [0usize, 1, 5, HASH_BUFFER - 1, HASH_BUFFER, HASH_BUFFER + 1, 9000]
+                .into_iter()
+                .enumerate()
+            {
+                let c = char::from(b'a' + i as u8);
+                items.push((i as u8, std::iter::repeat_n(c, n).collect()));
+            }
+            let owned = Sha256::digest(postcard::to_allocvec(&items).unwrap());
+            let streamed = postcard::serialize_with_flavor(&items, Hashing::new())
+                .unwrap()
+                .finalize();
+            assert_eq!(hex(&streamed), hex(&owned), "lead {lead}");
+        }
     }
 
     #[test]
