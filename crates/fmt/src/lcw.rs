@@ -90,35 +90,58 @@ pub fn decompress_prefix(
     decode(input, positions, max_out, &mut |_| {})
 }
 
+/// Like [`decompress`], but into `out`, which is cleared first and keeps
+/// its allocation, so a caller expanding many streams reuses one buffer
+/// (#580). On an error `out` holds what was expanded before it.
+pub fn decompress_into(input: &[u8], max_out: usize, out: &mut Vec<u8>) -> Result<()> {
+    let used = decode_into(input, Positions::Absolute, max_out, out, &mut |_| {})?;
+    if used != input.len() {
+        return Err(Error::Invalid("LCW: data after the end command"));
+    }
+    Ok(())
+}
+
 fn decode(
     input: &[u8],
     positions: Positions,
     max_out: usize,
     trace: &mut impl FnMut(Op),
 ) -> Result<(Vec<u8>, usize)> {
+    let mut out = Vec::new();
+    let used = decode_into(input, positions, max_out, &mut out, trace)?;
+    Ok((out, used))
+}
+
+fn decode_into(
+    input: &[u8],
+    positions: Positions,
+    max_out: usize,
+    out: &mut Vec<u8>,
+    trace: &mut impl FnMut(Op),
+) -> Result<usize> {
     let cap = max_out.min(MAX_DECOMPRESSED);
     let mut r = Reader::new(input);
-    let mut out = Vec::new();
+    out.clear();
     loop {
         let c = r.u8()?;
         if c & 0x80 == 0 {
             trace(Op::Near);
             let len = usize::from(c >> 4) + 3;
             let dist = usize::from(c & 0x0F) << 8 | usize::from(r.u8()?);
-            copy_back(&mut out, dist, len, cap)?;
+            copy_back(out, dist, len, cap)?;
         } else if c & 0x40 == 0 {
             let n = usize::from(c & 0x3F);
             if n == 0 {
                 trace(Op::End);
-                return Ok((out, r.pos()));
+                return Ok(r.pos());
             }
             trace(Op::Literals);
-            push_literals(&mut out, r.bytes(n)?, cap)?;
+            push_literals(out, r.bytes(n)?, cap)?;
         } else if c == 0xFE {
             trace(Op::Fill);
             let n = usize::from(r.u16()?);
             let v = r.u8()?;
-            push_fill(&mut out, v, n, cap)?;
+            push_fill(out, v, n, cap)?;
         } else {
             let len = if c == 0xFF {
                 trace(Op::LongCopy);
@@ -129,8 +152,8 @@ fn decode(
             };
             let p = usize::from(r.u16()?);
             match positions {
-                Positions::Absolute => copy_from(&mut out, p, len, cap)?,
-                Positions::Relative => copy_back(&mut out, p, len, cap)?,
+                Positions::Absolute => copy_from(out, p, len, cap)?,
+                Positions::Relative => copy_back(out, p, len, cap)?,
             }
         }
     }
@@ -532,6 +555,8 @@ mod tests {
             ),
             (compress(&bands()), Positions::Absolute),
         ];
+        // One buffer reused across every stream, as a map pack does (#580).
+        let mut reused = Vec::new();
         for i in 0..3000 {
             let (s, positions) = &streams[i % streams.len()];
             let mut s = s.clone();
@@ -543,8 +568,13 @@ mod tests {
                 s.truncate((rng.next_u64() % s.len() as u64) as usize);
             }
             let max = 20_000;
-            if let Ok(out) = decompress_with(&s, *positions, max) {
+            let whole = decompress_with(&s, *positions, max);
+            if let Ok(out) = &whole {
                 assert!(out.len() <= max);
+            }
+            if *positions == Positions::Absolute {
+                let into = decompress_into(&s, max, &mut reused);
+                assert_eq!(into.map(|()| reused.clone()), whole);
             }
         }
     }

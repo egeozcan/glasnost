@@ -222,6 +222,17 @@ impl Default for Vfs {
 const FIRST_HEADER_READ: u64 = 4096;
 /// Bytes read from each entry to decide whether it may be an archive.
 const PROBE_LEN: u64 = 16;
+/// Most bytes one read spans when neighbouring probes are read together.
+// design: perf (#567)
+const PROBE_WINDOW: u64 = 64 * 1024;
+/// Largest gap between one probe's end and the next one's start for the
+/// two to share a read: the bytes read but not used stay small next to
+/// the read saved.
+// design: perf (#567)
+const PROBE_GAP: u64 = 16 * 1024;
+
+/// The first bytes of an entry, as the nested scan reads them.
+type Probe = ([u8; PROBE_LEN as usize], usize);
 
 impl Vfs {
     /// An empty file system.
@@ -525,22 +536,29 @@ impl Vfs {
                 archive.location.source,
             );
             let entries = archive.index.entries.clone();
+            let locs: Vec<Option<Location>> = entries
+                .iter()
+                .map(|&entry| {
+                    self.locate(&FileRef {
+                        archive: parent,
+                        entry,
+                    })
+                    .ok()
+                })
+                .collect();
+            let probes = self.read_probes(&locs).await;
             let mut children = Vec::new();
-            for entry in entries {
+            for (i, entry) in entries.into_iter().enumerate() {
                 if self.archives.len() + children.len() >= self.options.max_archives {
                     break;
                 }
-                let file = FileRef {
-                    archive: parent,
-                    entry,
-                };
-                let Ok(loc) = self.locate(&file) else {
+                let Some(loc) = locs[i] else {
                     continue;
                 };
-                let Ok(probe) = self.read_location(loc, loc.len.min(PROBE_LEN)).await else {
+                let Some((probe, n)) = &probes[i] else {
                     continue;
                 };
-                if !may_be_mix(&probe, loc.len) {
+                if !may_be_mix(&probe[..*n], loc.len) {
                     continue;
                 }
                 let Some((_, src)) = self.sources.get(source.0 as usize) else {
@@ -579,6 +597,74 @@ impl Vfs {
             stack.extend(ids);
         }
         report
+    }
+
+    /// The first [`PROBE_LEN`] bytes (fewer for a shorter entry) of each
+    /// located entry of one archive, `None` where the entry has no location
+    /// or its read fails. Entries close together in the archive are read
+    /// with one read of their span (#567): each such read replaced one read
+    /// per entry, a promise each on the web. If a shared read fails, its
+    /// entries are read one by one, as before, so every answer is the one
+    /// a read of that entry alone gives.
+    async fn read_probes(&self, locs: &[Option<Location>]) -> Vec<Option<Probe>> {
+        let mut out: Vec<Option<Probe>> = vec![None; locs.len()];
+        // Entries in archive order (ties in index order); one archive's
+        // entries all lie in its source.
+        let mut order: Vec<(Location, usize)> = locs
+            .iter()
+            .enumerate()
+            .filter_map(|(i, l)| l.map(|l| (l, i)))
+            .collect();
+        order.sort_by_key(|&(l, i)| (l.offset, i));
+        let probe_end = |l: &Location| l.offset + l.len.min(PROBE_LEN);
+        let mut k = 0;
+        while k < order.len() {
+            let (first, _) = order[k];
+            let start = first.offset;
+            let mut end = probe_end(&first);
+            let mut j = k + 1;
+            while let Some((l, _)) = order.get(j) {
+                let e = probe_end(l).max(end);
+                if l.offset > end + PROBE_GAP || e - start > PROBE_WINDOW {
+                    break;
+                }
+                end = e;
+                j += 1;
+            }
+            let shared = if j - k > 1 {
+                let span = Location {
+                    source: first.source,
+                    offset: start,
+                    len: end - start,
+                };
+                self.read_location(span, span.len).await.ok()
+            } else {
+                None
+            };
+            for &(l, i) in &order[k..j] {
+                let n = l.len.min(PROBE_LEN) as usize;
+                let mut probe = [0u8; PROBE_LEN as usize];
+                // A read gives exactly the bytes asked for or fails
+                // (`ByteSource::read_at`).
+                let alone;
+                let bytes = match &shared {
+                    Some(w) => {
+                        let at = (l.offset - start) as usize;
+                        w.get(at..at + n)
+                    }
+                    None => {
+                        alone = self.read_location(l, n as u64).await.ok();
+                        alone.as_deref()
+                    }
+                };
+                if let Some(b) = bytes.filter(|b| b.len() == n) {
+                    probe[..n].copy_from_slice(b);
+                    out[i] = Some((probe, n));
+                }
+            }
+            k = j;
+        }
+        out
     }
 
     fn refresh_paths(&mut self) {

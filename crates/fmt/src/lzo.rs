@@ -102,10 +102,34 @@ fn extension(r: &mut Reader<'_>, base: usize) -> Result<usize> {
     }
 }
 
+/// Like [`decompress`], but into `out`, which is cleared first and keeps
+/// its allocation, so a caller expanding many streams reuses one buffer
+/// (#580). On an error `out` holds what was expanded before it.
+pub fn decompress_into(input: &[u8], max_out: usize, out: &mut Vec<u8>) -> Result<()> {
+    let used = decode_into(input, max_out, out, &mut |_| {})?;
+    if used != input.len() {
+        return Err(Error::Invalid("LZO: data after the end-of-stream marker"));
+    }
+    Ok(())
+}
+
 fn decode(input: &[u8], max_out: usize, trace: &mut impl FnMut(Op)) -> Result<(Vec<u8>, usize)> {
+    let mut out = Vec::new();
+    let used = decode_into(input, max_out, &mut out, trace)?;
+    Ok((out, used))
+}
+
+/// Expands `input` into `out` (cleared first); returns the input bytes
+/// used, end marker included.
+fn decode_into(
+    input: &[u8],
+    max_out: usize,
+    out: &mut Vec<u8>,
+    trace: &mut impl FnMut(Op),
+) -> Result<usize> {
     let cap = max_out.min(MAX_DECOMPRESSED);
     let mut r = Reader::new(input);
-    let mut out = Vec::new();
+    out.clear();
     // Literals copied by the previous instruction: 0, 1..=3, or 4 for "four
     // or more".
     let mut state: u8 = 0;
@@ -115,7 +139,7 @@ fn decode(input: &[u8], max_out: usize, trace: &mut impl FnMut(Op)) -> Result<(V
     {
         r.skip(1)?;
         let n = first - 17;
-        push_literals(&mut out, r.bytes(usize::from(n))?, cap)?;
+        push_literals(out, r.bytes(usize::from(n))?, cap)?;
         // spec: S-0012 claim 4 (even an initial run of one to three literals leaves the post-literal context)
         state = 4;
         trace(Op::FirstLiterals);
@@ -135,7 +159,7 @@ fn decode(input: &[u8], max_out: usize, trace: &mut impl FnMut(Op)) -> Result<(V
                         usize::from(t)
                     };
                     let n = n.checked_add(3).ok_or(Error::TooLarge("LZO literal run"))?;
-                    push_literals(&mut out, r.bytes(n)?, cap)?;
+                    push_literals(out, r.bytes(n)?, cap)?;
                     state = 4;
                     continue;
                 }
@@ -188,16 +212,16 @@ fn decode(input: &[u8], max_out: usize, trace: &mut impl FnMut(Op)) -> Result<(V
             let offset = (usize::from(t & 8) << 11) + usize::from(d >> 2);
             if offset == 0 {
                 trace(Op::End);
-                return Ok((out, r.pos()));
+                return Ok(r.pos());
             }
             trace(if t & 7 == 0 { Op::M4Ext } else { Op::M4 });
             dist = 16384 + offset;
             s = (d & 3) as u8;
         }
-        copy_back(&mut out, dist, len, cap)?;
+        copy_back(out, dist, len, cap)?;
         if s > 0 {
             trace(Op::TrailingLiterals);
-            push_literals(&mut out, r.bytes(usize::from(s))?, cap)?;
+            push_literals(out, r.bytes(usize::from(s))?, cap)?;
         }
         state = s;
     }
@@ -701,6 +725,8 @@ mod tests {
             compress(&ramps()[..3000]),
             far_stream().0,
         ];
+        // One buffer reused across every stream, as a map pack does (#580).
+        let mut reused = Vec::new();
         for i in 0..3000 {
             let mut s = streams[i % streams.len()].clone();
             for _ in 0..1 + rng.next_u64() % 4 {
@@ -711,9 +737,12 @@ mod tests {
                 s.truncate((rng.next_u64() % s.len() as u64) as usize);
             }
             let max = 40_000;
-            if let Ok(out) = decompress(&s, max) {
+            let whole = decompress(&s, max);
+            if let Ok(out) = &whole {
                 assert!(out.len() <= max);
             }
+            let into = decompress_into(&s, max, &mut reused);
+            assert_eq!(into.map(|()| reused.clone()), whole);
         }
     }
 

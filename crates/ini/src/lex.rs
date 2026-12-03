@@ -5,6 +5,8 @@
 //! and a final line with no line feed is ignored in a fresh load. Keys and
 //! values are trimmed with the original's trimming defect.
 
+use std::borrow::Cow;
+
 use crate::{Quirks, Warning, WarningKind};
 
 // spec: S-0001 claim 3 (line length limit)
@@ -160,7 +162,20 @@ pub enum FinalLine {
 }
 
 /// The kept content of one physical line (S-0001 claims 2 to 4).
-fn kept_bytes(segment: &[u8]) -> Vec<u8> {
+///
+/// A line with no CR before its end (or its first NUL) is borrowed rather
+/// than copied (#575); the rest are copied byte by byte.
+fn kept_bytes(segment: &[u8]) -> Cow<'_, [u8]> {
+    // spec: S-0001 claim 4 (a NUL ends the line's content)
+    let content = segment
+        .iter()
+        .position(|&b| b == 0)
+        .map_or(segment, |nul| &segment[..nul]);
+    // spec: S-0001 claims 2 and 3 (CR deleted; CR bytes do not count towards the limit)
+    let content = content.strip_suffix(&[CR]).unwrap_or(content);
+    if !content.contains(&CR) {
+        return Cow::Borrowed(&content[..content.len().min(LINE_LIMIT)]);
+    }
     let mut kept = Vec::with_capacity(segment.len().min(LINE_LIMIT));
     for &b in segment {
         // spec: S-0001 claim 4 (a NUL ends the line's content)
@@ -172,7 +187,7 @@ fn kept_bytes(segment: &[u8]) -> Vec<u8> {
             kept.push(b);
         }
     }
-    kept
+    Cow::Owned(kept)
 }
 
 /// Splits `bytes` into sections (empty ones included), in file order.
@@ -336,12 +351,60 @@ mod tests {
     /// spec: S-0001 claims 2, 3 and 4
     #[test]
     fn kept_line_bytes() {
-        assert_eq!(kept_bytes(b"12\r3"), b"123");
-        assert_eq!(kept_bytes(b"12\x0034"), b"12");
+        assert_eq!(&*kept_bytes(b"12\r3"), b"123");
+        assert_eq!(&*kept_bytes(b"12\x0034"), b"12");
         let long = vec![b'a'; 600];
         assert_eq!(kept_bytes(&long).len(), LINE_LIMIT);
         let mut with_cr = vec![b'\r'; 10];
         with_cr.extend(vec![b'b'; 600]);
         assert_eq!(kept_bytes(&with_cr).len(), LINE_LIMIT);
+    }
+
+    /// spec: S-0001 claims 2, 3 and 4. The borrowed fast path (#575) keeps
+    /// the same bytes as copying the line byte by byte.
+    #[test]
+    fn kept_line_bytes_borrowed_or_copied_agree() {
+        fn copied(segment: &[u8]) -> Vec<u8> {
+            let mut kept = Vec::new();
+            for &b in segment {
+                if b == 0 || kept.len() == LINE_LIMIT {
+                    break;
+                }
+                if b != CR {
+                    kept.push(b);
+                }
+            }
+            kept
+        }
+        let mut cases: Vec<Vec<u8>> = [
+            &b""[..],
+            b"\r",
+            b"\r\r",
+            b"k=v\r",
+            b"k=v\r\r",
+            b"\rk=v",
+            b"k=v\x00\r",
+            b"k=\r\x00v",
+            b"\x00",
+            b"k=v\x00x\ry",
+        ]
+        .iter()
+        .map(|c| c.to_vec())
+        .collect();
+        for n in [LINE_LIMIT - 1, LINE_LIMIT, LINE_LIMIT + 1, 600] {
+            let a = vec![b'a'; n];
+            cases.push(a.clone());
+            cases.push([&a[..], b"\r"].concat());
+            cases.push([&a[..], b"\x00\r"].concat());
+            cases.push([&b"\r"[..], &a[..]].concat());
+            let mut mid = a.clone();
+            mid.insert(n / 2, CR);
+            cases.push(mid);
+        }
+        for c in &cases {
+            assert_eq!(&*kept_bytes(c), &copied(c)[..], "{c:?}");
+        }
+        assert!(matches!(kept_bytes(b"k=v\r"), Cow::Borrowed(_)));
+        assert!(matches!(kept_bytes(b"k\r=v"), Cow::Owned(_)));
     }
 }

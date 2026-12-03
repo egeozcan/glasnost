@@ -90,6 +90,8 @@ pub fn unpack(data: &[u8], codec: PackCodec, max_out: usize) -> Result<Vec<u8>> 
     let cap = max_out.min(MAX_DECOMPRESSED);
     let mut r = Reader::new(data);
     let mut out = Vec::new();
+    // One buffer for every block's expansion (#580).
+    let mut decoded = Vec::new();
     while !r.is_empty() {
         let packed = usize::from(r.u16()?);
         let size = usize::from(r.u16()?);
@@ -100,9 +102,9 @@ pub fn unpack(data: &[u8], codec: PackCodec, max_out: usize) -> Result<Vec<u8>> 
         if packed == 0 && size == 0 {
             continue;
         }
-        let decoded = match codec {
-            PackCodec::Lzo => lzo::decompress(block, size),
-            PackCodec::Lcw => lcw::decompress(block, size),
+        match codec {
+            PackCodec::Lzo => lzo::decompress_into(block, size, &mut decoded),
+            PackCodec::Lcw => lcw::decompress_into(block, size, &mut decoded),
         }
         .map_err(|e| match e {
             Error::Truncated { .. } => Error::Invalid("map pack: block stream cut short"),
@@ -219,6 +221,8 @@ pub const MAX_CHUNK: usize = 8192; // spec: S-0012 claim 10 (supported chunks ha
 /// rejected chunk, keeping the earlier chunks' bytes.
 pub fn unpack_prefix(data: &[u8], codec: PackCodec) -> (Vec<u8>, Option<ChunkProblem>) {
     let mut out = Vec::new();
+    // One buffer for every chunk's expansion (#580).
+    let mut scratch = Vec::new();
     let mut pos = 0usize;
     let mut chunk = 0usize;
     let fail = |chunk, what| Some(ChunkProblem { chunk, what });
@@ -244,13 +248,13 @@ pub fn unpack_prefix(data: &[u8], codec: PackCodec) -> (Vec<u8>, Option<ChunkPro
         }
         // spec: S-0012 claim 3 (each chunk starts with empty copy history)
         let decoded = match codec {
-            PackCodec::Lzo => lzo::decompress(block, size),
-            PackCodec::Lcw => lcw::decompress(block, size),
+            PackCodec::Lzo => lzo::decompress_into(block, size, &mut scratch),
+            PackCodec::Lcw => lcw::decompress_into(block, size, &mut scratch),
         };
         // spec: S-0012 claim 10 (missing or early end marker, unavailable input or copy source,
         // or an expansion length other than U: the chunk is rejected)
-        let decoded = match decoded {
-            Ok(d) if d.len() == size => d,
+        match decoded {
+            Ok(()) if scratch.len() == size => {}
             Ok(_) => return (out, fail(chunk, "expansion shorter than its stated length")),
             Err(Error::Truncated { .. }) => {
                 return (
@@ -266,8 +270,8 @@ pub fn unpack_prefix(data: &[u8], codec: PackCodec) -> (Vec<u8>, Option<ChunkPro
             }
             Err(Error::Invalid(m)) => return (out, fail(chunk, m)),
             Err(_) => return (out, fail(chunk, "invalid compressed content")),
-        };
-        out.extend_from_slice(&decoded);
+        }
+        out.extend_from_slice(&scratch);
         pos += 4 + packed;
         chunk += 1;
     }

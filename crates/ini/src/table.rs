@@ -12,7 +12,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use glasnost_fmt::mix::crc32;
+use glasnost_fmt::mix::crc32_iter;
 
 use crate::Quirks;
 
@@ -31,17 +31,14 @@ const FIRST_NONZERO_FORGETTING_PEAK: usize = 10;
 pub fn name_hash(name: &[u8]) -> i32 {
     let r = name.len() % GROUP;
     // spec: S-0002 Formulas (name hash, padded copy)
-    let crc = if r == 0 {
-        crc32(name)
-    } else {
-        let mut padded = Vec::with_capacity(name.len() + GROUP - r);
-        padded.extend_from_slice(name);
-        // `r` is 1..=3.
-        padded.push(r as u8);
-        let fill = name[name.len() - r];
-        padded.extend(std::iter::repeat_n(fill, GROUP - 1 - r));
-        crc32(&padded)
-    };
+    // The padding is chained after the name rather than copied (#575):
+    // with `r` 1..=3, the byte `r` then copies of the last incomplete
+    // group's first byte, `GROUP - r` bytes in all; none when `r` is 0.
+    let fill = if r == 0 { 0 } else { name[name.len() - r] };
+    let padding = std::iter::once(r as u8)
+        .chain(std::iter::repeat_n(fill, GROUP - 1 - r))
+        .take(if r == 0 { 0 } else { GROUP - r });
+    let crc = crc32_iter(name.iter().copied().chain(padding));
     // spec: S-0002 Formulas (compared as signed two's complement)
     crc as i32
 }
@@ -405,6 +402,7 @@ impl Table {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use glasnost_fmt::mix::crc32;
 
     /// spec: S-0002 Formulas (CRC check value and the stated hashes)
     #[test]
@@ -416,6 +414,11 @@ mod tests {
         assert_eq!(name_hash(b""), 0);
         // "A" is hashed as "A", 1, "A", "A".
         assert_eq!(name_hash(b"A"), crc32(b"A\x01AA") as i32);
+        // Every remainder: the chained padding (#575) hashes the padded copy.
+        assert_eq!(name_hash(b"AB"), crc32(b"AB\x02A") as i32);
+        assert_eq!(name_hash(b"Key"), crc32(b"Key\x03") as i32);
+        assert_eq!(name_hash(b"Key12"), crc32(b"Key12\x0122") as i32);
+        assert_eq!(name_hash(b"Key1234"), crc32(b"Key1234\x03") as i32);
     }
 
     fn table(names: &[&str], q: &Quirks) -> Table {

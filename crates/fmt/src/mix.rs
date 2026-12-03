@@ -50,31 +50,50 @@ pub enum HeaderCipher {
 }
 
 impl HeaderCipher {
-    fn apply(self, key: &[u8; BLOWFISH_KEY_LEN], data: &mut [u8], encrypt: bool) -> Result<()> {
+    /// The cipher for `key`, its key schedule set up once (#579).
+    fn keyed(self, key: &[u8; BLOWFISH_KEY_LEN]) -> Result<KeyedCipher> {
         let bad_key = |_| Error::Invalid("Blowfish key");
-        match self {
+        Ok(match self {
             Self::BigEndianWords => {
-                let c: Blowfish = Blowfish::new_from_slice(key).map_err(bad_key)?;
-                run_blocks(data, |b| {
-                    if encrypt {
-                        c.encrypt_block(b)
-                    } else {
-                        c.decrypt_block(b)
-                    }
-                });
+                KeyedCipher::Big(Blowfish::new_from_slice(key).map_err(bad_key)?)
             }
             Self::LittleEndianWords => {
-                let c = BlowfishLE::new_from_slice(key).map_err(bad_key)?;
-                run_blocks(data, |b| {
-                    if encrypt {
-                        c.encrypt_block(b)
-                    } else {
-                        c.decrypt_block(b)
-                    }
-                });
+                KeyedCipher::Little(BlowfishLE::new_from_slice(key).map_err(bad_key)?)
             }
-        }
+        })
+    }
+
+    fn apply(self, key: &[u8; BLOWFISH_KEY_LEN], data: &mut [u8], encrypt: bool) -> Result<()> {
+        self.keyed(key)?.run(data, encrypt);
         Ok(())
+    }
+}
+
+/// A [`HeaderCipher`] with its key set up.
+enum KeyedCipher {
+    Big(Blowfish),
+    Little(BlowfishLE),
+}
+
+impl KeyedCipher {
+    /// Runs the cipher over the whole blocks of `data`.
+    fn run(&self, data: &mut [u8], encrypt: bool) {
+        match self {
+            Self::Big(c) => run_blocks(data, |b| {
+                if encrypt {
+                    c.encrypt_block(b)
+                } else {
+                    c.decrypt_block(b)
+                }
+            }),
+            Self::Little(c) => run_blocks(data, |b| {
+                if encrypt {
+                    c.encrypt_block(b)
+                } else {
+                    c.decrypt_block(b)
+                }
+            }),
+        }
     }
 }
 
@@ -190,11 +209,17 @@ impl MixIndex {
         let key = keys.rsa.unwrap_key(&source)?;
         let enc_start = r.pos();
         let mut first_block: [u8; BLOCK] = r.array()?;
-        keys.cipher.apply(&key, &mut first_block, false)?;
+        let cipher = keys.cipher.keyed(&key)?;
+        cipher.run(&mut first_block, false);
         let count = usize::from(u16::from_le_bytes([first_block[0], first_block[1]]));
         let enc_len = round_to_block(6 + count * ENTRY_LEN);
-        let mut header = Reader::at(prefix, enc_start).bytes(enc_len)?.to_vec();
-        keys.cipher.apply(&key, &mut header, false)?;
+        let stored = Reader::at(prefix, enc_start).bytes(enc_len)?;
+        // The blocks are independent, so the first one, decrypted above, is
+        // reused and only the rest is decrypted now (#579).
+        let mut header = Vec::with_capacity(enc_len);
+        header.extend_from_slice(&first_block);
+        header.extend_from_slice(&stored[BLOCK..]);
+        cipher.run(&mut header[BLOCK..], false);
         let mut h = Reader::new(&header);
         h.skip(2)?;
         let body_size = h.u32()?;
@@ -370,16 +395,20 @@ pub fn id_hash(name: &str) -> u32 {
 /// [`id_hash`] of a name given as bytes (names in the user's data files
 /// are bytes with no encoding).
 pub fn id_hash_bytes(name: &[u8]) -> u32 {
-    let mut buf: Vec<u8> = name.iter().map(|b| b.to_ascii_uppercase()).collect();
-    let len = buf.len();
-    let rem = len % 4;
-    if rem != 0 {
-        let fill = buf[len - rem];
-        // `rem` is 1..=3.
-        buf.push(rem as u8);
-        buf.extend(std::iter::repeat_n(fill, 3 - rem));
-    }
-    crc32(&buf)
+    let upper = name.iter().map(u8::to_ascii_uppercase);
+    crc32_iter(upper.chain(group_padding(name).map(|b| b.to_ascii_uppercase())))
+}
+
+/// The bytes that pad `data` to a multiple of four (the padding rule of
+/// [`id_hash`]): none when the length is a multiple of four, else the
+/// remainder `len % 4` as a byte, then copies of the first byte of the last
+/// partial group. The padding is computed on the stack (#579).
+pub fn group_padding(data: &[u8]) -> impl Iterator<Item = u8> + use<> {
+    let rem = data.len() % 4;
+    // `rem` is 0..=3; with 0 nothing is taken.
+    let fill = if rem == 0 { 0 } else { data[data.len() - rem] };
+    let pad = [rem as u8, fill, fill];
+    pad.into_iter().take(if rem == 0 { 0 } else { 4 - rem })
 }
 
 /// ID of a file name in classic (earlier) archives: a rotate-and-add over
@@ -395,6 +424,12 @@ pub fn id_hash_classic(name: &str) -> u32 {
 /// Standard CRC-32 (reflected polynomial 0xEDB88320, initial and final
 /// value all ones).
 pub fn crc32(data: &[u8]) -> u32 {
+    crc32_iter(data.iter().copied())
+}
+
+/// [`crc32`] of a byte sequence given as an iterator, so a padded or
+/// case-folded name needs no buffer (#579, #575).
+pub fn crc32_iter(data: impl IntoIterator<Item = u8>) -> u32 {
     const fn table() -> [u32; 256] {
         let mut t = [0u32; 256];
         let mut i = 0;
@@ -415,7 +450,7 @@ pub fn crc32(data: &[u8]) -> u32 {
         t
     }
     const TABLE: [u32; 256] = table();
-    !data.iter().fold(!0u32, |crc, &b| {
+    !data.into_iter().fold(!0u32, |crc, b| {
         TABLE[((crc ^ u32::from(b)) & 0xFF) as usize] ^ (crc >> 8)
     })
 }

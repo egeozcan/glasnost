@@ -11,7 +11,7 @@
 //! [`crate::adpcm::ima_block_decode`]. None of this describes game
 //! behaviour.
 
-use crate::adpcm::{IMA_BLOCK_HEADER_LEN, ima_block_decode, ima_block_encode};
+use crate::adpcm::{IMA_BLOCK_HEADER_LEN, ima_block_decode_into, ima_block_encode};
 use crate::bytes::{PutLe, Reader};
 use crate::error::{Error, Result};
 use crate::fixture::FixtureWriter;
@@ -132,7 +132,7 @@ impl WavInfo {
     }
 
     /// Frames one IMA block of `len` bytes (at least its headers) decodes
-    /// to, as [`ima_block_decode`] reads it.
+    /// to, as [`crate::adpcm::ima_block_decode`] reads it.
     fn ima_block_frames(&self, len: usize) -> usize {
         let data = len - self.header_len();
         if self.channels == 1 {
@@ -221,7 +221,7 @@ impl WavInfo {
                 }
                 let block = &data[start..(start + block_align).min(data.len())];
                 let before = out.len();
-                out.extend(ima_block_decode(block, self.channels, block_align)?);
+                ima_block_decode_into(block, self.channels, block_align, out)?;
                 if let Some(f) = self.fact_frames {
                     let first = k as u64 * self.ima_block_frames(block_align) as u64;
                     let keep = f.saturating_sub(first);
