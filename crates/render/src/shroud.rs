@@ -763,12 +763,8 @@ mod tests {
     #[test]
     fn glows_past_the_edges_give_the_values_of_every_pixel() {
         let q = ShroudQuirks::default();
-        let img = IndexedImage::new(
-            17,
-            11,
-            (0..17 * 11).map(|i| (i * 37 % 256) as u8).collect(),
-        )
-        .unwrap();
+        let img = IndexedImage::new(17, 11, (0..17 * 11).map(|i| (i * 37 % 256) as u8).collect())
+            .unwrap();
         let (origin, size) = ((5, -3), (23u32, 14u32));
         let (w, h) = (size.0 as i32, size.1 as i32);
         let places = [

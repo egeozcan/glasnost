@@ -663,7 +663,11 @@ mod tests {
                 seen = (s.rewrites, s.row_rewrites);
             }
         }
-        assert_eq!(s.rewrite_order.len(), s.rewritten.len(), "one entry an image");
+        assert_eq!(
+            s.rewrite_order.len(),
+            s.rewritten.len(),
+            "one entry an image"
+        );
         assert_eq!(
             s.row_rewrite_order.len(),
             s.rows_rewritten.len(),

@@ -22,7 +22,9 @@ const TABLE: usize = 53;
 const FRAMES: u32 = 200;
 
 fn image(seed: u32) -> IndexedImage {
-    let px = (0..64u32).map(|i| ((i * 7 + seed) % 255 + 1) as u8).collect();
+    let px = (0..64u32)
+        .map(|i| ((i * 7 + seed) % 255 + 1) as u8)
+        .collect();
     IndexedImage::new(8, 8, px).unwrap()
 }
 

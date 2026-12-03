@@ -1576,11 +1576,18 @@ fn a_relight_repaints_the_cell_pass_in_place() {
     live.redraw(&inputs, &mut scene);
     assert_eq!(scene.cell_pass_rev, rev, "the cell pass keeps its revision");
     let relit = cell_pass(&scene);
-    assert_ne!(relit.1, lit.1, "the new light shades the cell pass otherwise");
+    assert_ne!(
+        relit.1, lit.1,
+        "the new light shades the cell pass otherwise"
+    );
     let (mut fresh, mut fresh_scene) = live_of();
     fresh.world.lighting.current += DIM;
     fresh.redraw(&inputs, &mut fresh_scene);
-    assert_eq!(relit, cell_pass(&fresh_scene), "as a game lit so from the start");
+    assert_eq!(
+        relit,
+        cell_pass(&fresh_scene),
+        "as a game lit so from the start"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -8319,7 +8326,11 @@ fn free_unused_rows_probe() {
     let mut freeing = std::time::Duration::ZERO;
     for k in 0..N as i32 {
         if k % 4 == 3 {
-            let on = if k % 8 == 3 { &lights[1..] } else { &lights[..] };
+            let on = if k % 8 == 3 {
+                &lights[1..]
+            } else {
+                &lights[..]
+            };
             painter.set_building_lights(on.to_vec());
         }
         let step = normal.ambient + k % 3;
@@ -8405,14 +8416,18 @@ fn a_table_read_through_one_row_keeps_its_rows() {
             .expect("a drawing reads a table");
         let range = slice.base as usize..slice.base as usize + usize::from(slice.rows);
         let kept = scene.rows[range.clone()].to_vec();
-        let mut last_row = held[0].clone();
+        let mut last_row = held[0];
         last_row.paint = Paint::Row(range.end - 1);
-        let by_row = vec![last_row.clone(), last_row.clone(), last_row];
+        let by_row = [last_row; 3];
         painter.set_effect_tint(Some(TINT));
         painter.free_unused_rows(by_row.iter());
         // The next tint's tables take no rows of the table still read.
         let now = draw(painter, scene);
-        assert_eq!(scene.rows[range.clone()], kept[..], "the table read by a row");
+        assert_eq!(
+            scene.rows[range.clone()],
+            kept[..],
+            "the table read by a row"
+        );
         // Read by none now: its rows go to the next tint's tables.
         painter.set_effect_tint(Some([TINT[0] + 1, TINT[1], TINT[2]]));
         painter.free_unused_rows(now.iter());
@@ -11414,7 +11429,11 @@ fn a_height_change_updates_its_cell_on_that_tick() {
             live.redraw(&inputs, &mut scene);
         }
         let after = live.cell_light(c).expect("the cell is lit");
-        assert_eq!(live.relights(), relights + 1, "put off {put_off}: updated at once");
+        assert_eq!(
+            live.relights(),
+            relights + 1,
+            "put off {put_off}: updated at once"
+        );
         // spec: S-0104 Constants (the normal set's absent-key level factor, 8 ‰ per height level)
         assert_eq!(
             after.unscaled_ground,
@@ -11426,7 +11445,11 @@ fn a_height_change_updates_its_cell_on_that_tick() {
         assert_eq!(live.cell_light(other), beside, "the cell beside unchanged");
         // Nothing changed since: no further update.
         live.redraw(&inputs, &mut scene);
-        assert_eq!(live.relights(), relights + 1, "put off {put_off}: no update again");
+        assert_eq!(
+            live.relights(),
+            relights + 1,
+            "put off {put_off}: no update again"
+        );
         assert_eq!(live.cell_light(c), Some(after));
     }
 }

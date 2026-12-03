@@ -279,8 +279,14 @@ fn one_group_changing_is_laid_out_on_its_own() {
         s.spots[2] = beam(31 + k * 17);
         let (_, differing, stats) = draw(&device, &queue, &mut r, &s, origin, &filter);
         assert_eq!(differing, 0, "frame {k}: as the CPU draws it");
-        assert!(stats.upload_bytes > 0, "frame {k}: the changed group uploaded");
+        assert!(
+            stats.upload_bytes > 0,
+            "frame {k}: the changed group uploaded"
+        );
         smaller += usize::from(stats.upload_bytes < first.upload_bytes);
     }
-    assert!(smaller >= 6, "{smaller} of 12 frames upload the changed group alone");
+    assert!(
+        smaller >= 6,
+        "{smaller} of 12 frames upload the changed group alone"
+    );
 }

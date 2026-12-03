@@ -413,6 +413,10 @@ struct KeptOverlay {
     shadow: Option<Item>,
 }
 
+/// Cells whose overlay left its start value, each with its overlay and data
+/// value now ([`Live::scan_cells`]).
+type OverlayJoins = Vec<(CellXY, (u8, u8))>;
+
 /// A live sandbox game on a loaded map.
 pub struct Live {
     /// The game state.
@@ -4058,7 +4062,8 @@ impl Live {
         }
         self.sort_upper_layers();
         self.note_posed();
-        self.joined_overlays.extend(joins.into_iter().map(|(c, _)| c));
+        self.joined_overlays
+            .extend(joins.into_iter().map(|(c, _)| c));
         self.load_slot_defs(inputs);
         self.take_line_draws(inputs);
     }
@@ -4068,7 +4073,7 @@ impl Live {
     /// cells whose overlay left its start value and are not among the
     /// changed overlays yet, with their values now (one walk for both;
     /// design: perf (#548)).
-    fn scan_cells(&mut self) -> (bool, Vec<(CellXY, (u8, u8))>) {
+    fn scan_cells(&mut self) -> (bool, OverlayJoins) {
         let grid = &self.world.cells.grid;
         let mut moved = false;
         let mut joins = Vec::new();
