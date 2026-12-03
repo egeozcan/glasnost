@@ -2399,7 +2399,11 @@ fn start_clears_per_game_tracking_and_pending_captions() {
 /// death sounds a tick, most of them off the view, and a full pool. Returns
 /// the time spent in `Audio::tick` and the audio pass, and a digest of what
 /// was rendered, the draws taken and the instances alive, tick by tick.
-fn bench_battle(ticks: u32) -> (std::time::Duration, u64, u64, usize, usize) {
+///
+/// `prepare_first` takes the request order before #560. `trouble` makes the
+/// death sounds *shroud* entries and gives one of them a missing sample, so
+/// every refusal a request can meet is met.
+fn bench_battle(ticks: u32, prepare_first: bool, trouble: bool) -> Battle {
     let mut w = world();
     let types = ["CRUSHER", "BUGGY", "CART"];
     let mut units = Vec::new();
@@ -2409,10 +2413,12 @@ fn bench_battle(ticks: u32) -> (std::time::Duration, u64, u64, usize, usize) {
         units.push(spawn(&mut w, Kind::Vehicle, t, (i % 2) as u8, dx, dy));
     }
     let mut a = audio(&w, &[]);
+    a.prepare_first = prepare_first;
     let mut bank = SoundBank::new();
     let mut cat = SoundCatalog::new();
     let mut entry = |name: &str, samples: usize, looped: bool, limit: i32, range: i32| {
         let s: Vec<String> = (0..samples).map(|k| format!("{name}_{k}")).collect();
+        let missing = trouble && name == "Die3";
         for (k, n) in s.iter().enumerate() {
             bank.add_pcm(
                 n,
@@ -2424,11 +2430,15 @@ fn bench_battle(ticks: u32) -> (std::time::Duration, u64, u64, usize, usize) {
                 },
             );
         }
-        let refs: Vec<&str> = s.iter().map(String::as_str).collect();
+        let mut refs: Vec<&str> = s.iter().map(String::as_str).collect();
+        if missing {
+            refs.push("NotInTheBank");
+        }
         let mut e = SoundEntry::new(name, &refs);
         e.control.looped = looped;
         e.limit = limit;
         e.range = range;
+        e.placement.shroud = trouble && name.starts_with("Die");
         cat.insert(e);
     };
     // Damage sounds over most of the field, beyond their limit; death sounds
@@ -2503,6 +2513,7 @@ fn bench_battle(ticks: u32) -> (std::time::Duration, u64, u64, usize, usize) {
     let mut spent = std::time::Duration::ZERO;
     let (mut heard, mut most) = (0, 0);
     let mut buf = vec![0i16; 2 * 268];
+    let mut pcm = Vec::with_capacity(buf.len() * ticks as usize);
     for t in 0..ticks {
         for (i, &id) in units.iter().enumerate() {
             let o = w.obj_mut(id).expect("unit");
@@ -2545,13 +2556,118 @@ fn bench_battle(ticks: u32) -> (std::time::Duration, u64, u64, usize, usize) {
         for s in &buf {
             mix(*s as u16 as u64);
         }
+        pcm.extend_from_slice(&buf);
         mix(u.taken());
         mix(a.mixer().alive() as u64);
         mix(a.mixer().busy_channels() as u64);
         heard = heard.max(a.mixer().busy_channels());
         most = most.max(a.mixer().alive());
     }
-    (spent, digest, u.taken(), heard, most)
+    Battle {
+        spent,
+        digest,
+        taken: u.taken(),
+        heard,
+        most,
+        pcm,
+    }
+}
+
+/// What [`bench_battle`] measured and played.
+struct Battle {
+    spent: std::time::Duration,
+    digest: u64,
+    taken: u64,
+    heard: usize,
+    most: usize,
+    pcm: Vec<i16>,
+}
+
+// spec: S-0701 claims 4 and 6 (a missing sample, a shrouded cell and a level below 0.05 each play nothing and draw nothing, whichever is checked first)
+#[test]
+fn request_checks_in_either_order_play_the_same() {
+    let mut digests = Vec::new();
+    for trouble in [false, true] {
+        let old = bench_battle(150, true, trouble);
+        let new = bench_battle(150, false, trouble);
+        assert!(old.heard > 0, "the battle is heard");
+        assert_eq!(old.pcm, new.pcm, "sample for sample (trouble {trouble})");
+        assert_eq!(old.taken, new.taken, "cosmetic draws (trouble {trouble})");
+        assert_eq!(old.digest, new.digest);
+        assert_eq!((old.heard, old.most), (new.heard, new.most));
+        digests.push(new.digest);
+    }
+    // The shroud and the missing sample silence some sounds.
+    assert_ne!(digests[0], digests[1]);
+}
+
+/// An audio whose one entry, `Far`, has six samples and a range of one cell,
+/// with the view at the map's corner; and a position well off the view.
+fn far_requests(prepare_first: bool, with_samples: bool) -> (World, Audio, EntryId, Pos) {
+    let w = world();
+    let mut a = audio(&w, &[]);
+    a.prepare_first = prepare_first;
+    let names: Vec<String> = (0..6).map(|k| format!("Far_{k}")).collect();
+    let mut bank = SoundBank::new();
+    if with_samples {
+        for n in &names {
+            bank.add_pcm(
+                n,
+                Pcm {
+                    sample_rate: RATE,
+                    channels: 1,
+                    samples: vec![700; 800],
+                },
+            );
+        }
+    }
+    let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+    let mut cat = SoundCatalog::new();
+    let mut e = SoundEntry::new("Far", &refs);
+    e.range = 1;
+    let e = cat.insert(e);
+    a.set_bank(bank);
+    a.set_catalog(cat);
+    a.set_view(View {
+        origin: (0, 0),
+        size: (640, 480),
+        project: linear,
+    });
+    let far = Pos::new(100_000, 100_000, 0);
+    (w, a, e, far)
+}
+
+// spec: S-0701 claim 6 (a sound below 0.05 is not started and takes no draws; whether its samples were looked up is not heard)
+#[test]
+fn off_view_requests_look_up_no_samples() {
+    for prepare_first in [true, false] {
+        let (w, mut a, e, far) = far_requests(prepare_first, false);
+        assert!(a.request(Some(&w), e, Where::Fixed(far), FULL).is_none());
+        // Names the bank does not hold: looked up only in the old order.
+        assert_eq!(a.bank_mut().misses() > 0, prepare_first);
+    }
+}
+
+/// #560's bench: requests off the view, in the order before #560 and after,
+/// alternately; run with `--ignored --nocapture`.
+#[test]
+#[ignore]
+fn bench_audio_off_view() {
+    let n = 200_000u32;
+    for prepare_first in [true, false, true, false] {
+        let (w, mut a, e, far) = far_requests(prepare_first, true);
+        let start = std::time::Instant::now();
+        let mut played = 0;
+        for _ in 0..n {
+            played += usize::from(a.request(Some(&w), e, Where::Fixed(far), FULL).is_some());
+        }
+        let spent = start.elapsed();
+        println!(
+            "bench_audio_off_view: {} order, {n} requests, {:.1} ns a request, played {played}",
+            if prepare_first { "old" } else { "new" },
+            spent.as_secs_f64() * 1e9 / f64::from(n)
+        );
+    }
 }
 
 /// The audio perf bench (#559, #560, #561); run with `--ignored
@@ -2560,7 +2676,14 @@ fn bench_battle(ticks: u32) -> (std::time::Duration, u64, u64, usize, usize) {
 #[ignore]
 fn bench_audio_battle() {
     let ticks = 1000;
-    let (spent, digest, taken, heard, most) = bench_battle(ticks);
+    let Battle {
+        spent,
+        digest,
+        taken,
+        heard,
+        most,
+        ..
+    } = bench_battle(ticks, false, false);
     println!(
         "bench_audio_battle: {ticks} ticks, {:.3} ms a tick, digest {digest:016x}, draws {taken}, most channels {heard}, most instances {most}",
         spent.as_secs_f64() * 1000.0 / f64::from(ticks)

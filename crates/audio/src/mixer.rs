@@ -130,7 +130,8 @@ pub enum Where {
 }
 
 impl Where {
-    fn pos(self) -> Option<Pos> {
+    /// The map position of a positional placement; `None` on screen.
+    pub fn pos(self) -> Option<Pos> {
         match self {
             Where::Screen => None,
             Where::Fixed(p) | Where::Follow(p) | Where::Attached { pos: p, .. } => Some(p),

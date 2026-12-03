@@ -26,8 +26,8 @@ use glasnost_sim::targeting::{ClickResult, KeyCommand};
 use glasnost_sim::world::{HouseId, ObjectId, Pos, World};
 
 use crate::bank::SoundBank;
-use crate::catalog::{EntryId, FULL, SoundCatalog};
-use crate::mixer::{InstanceId, MixQuirks, Mixer, PASS_MS, Prepared, View, Where};
+use crate::catalog::{EntryId, FULL, SoundCatalog, SoundEntry};
+use crate::mixer::{self, InstanceId, MixQuirks, Mixer, PASS_MS, Prepared, View, Where};
 use crate::music::Music;
 use crate::names::{Announcement, SoundNames, TypeSounds};
 use crate::output::{Output, OutputState};
@@ -189,6 +189,10 @@ pub struct Audio {
     // design: perf (#559) shared, so a type's sounds are borrowed, not cloned
     names: Arc<SoundNames>,
     quirks: Quirks,
+    /// Tests only: look up an entry's samples before the shroud and range
+    /// checks, as before #560.
+    #[cfg(test)]
+    prepare_first: bool,
     announcer: Announcer,
     voice: usize,
     local: Option<HouseId>,
@@ -290,6 +294,8 @@ impl Audio {
             speech: SpeechCatalog::default(),
             names: Arc::default(),
             quirks,
+            #[cfg(test)]
+            prepare_first: false,
             announcer: Announcer::default(),
             voice: 0,
             local: None,
@@ -728,26 +734,51 @@ impl Audio {
         at: Where,
         scale: i32,
     ) -> Option<InstanceId> {
-        let prep = self.prepare(id)?;
-        if prep.entry.placement.shroud
-            && let Some(p) = match at {
-                Where::Screen => None,
-                Where::Fixed(p) | Where::Follow(p) | Where::Attached { pos: p, .. } => Some(p),
+        #[cfg(test)]
+        if self.prepare_first {
+            // The order before #560, kept for the test that compares the two.
+            let prep = self.prepare(id)?;
+            if !self.unshrouded(w, &prep.entry, at) {
+                return None;
             }
+            return self.mixer.request(prep, at, scale).ok();
+        }
+        // design: perf (#560) the shroud and range checks need only the
+        // entry, so they run before its samples are looked up; each refusal
+        // plays nothing and draws nothing in either order
+        let entry = self.catalog.entry_arc(id);
+        if !self.unshrouded(w, &entry, at) {
+            return None;
+        }
+        if let Some(p) = at.pos()
+            && mixer::place(&entry, self.mixer.view(), p).is_none()
+        {
+            // spec: S-0701 claim 6 (below 0.05: not started, no draws)
+            return None;
+        }
+        let prep = self.prepare(id)?;
+        self.mixer.request(prep, at, scale).ok()
+    }
+
+    /// Whether a *shroud* entry may be heard at a placement (claim 6);
+    /// every other entry may.
+    fn unshrouded(&self, w: Option<&World>, entry: &SoundEntry, at: Where) -> bool {
+        if entry.placement.shroud
+            && let Some(p) = at.pos()
         {
             let cell = p.cell();
             // spec: S-0701 claim 6 and Edge cases (quirks.shroud_sound_corner_cell: a shroud sound at cell (0, 0) is never heard)
             if self.quirks.shroud_sound_corner_cell && cell.x == 0 && cell.y == 0 {
-                return None;
+                return false;
             }
             // spec: S-0701 claim 6 (shroud: silent when the cell is not explored by the local player)
             if let (Some(w), Some(h)) = (w, self.local)
                 && !glasnost_sim::econ::shroud::explored(w, h, cell)
             {
-                return None;
+                return false;
             }
         }
-        self.mixer.request(prep, at, scale).ok()
+        true
     }
 
     /// Plays a sound by name at a placement (unknown names play nothing,
