@@ -1,8 +1,9 @@
 ---
 id: Q-3489
 title: When a cell whose height level changes in play takes the new height term in its light
-status: open
+status: answered
 related: [S-0104, S-0511, S-0010]
+answered-by: [S-0104]
 ---
 
 ## Need
