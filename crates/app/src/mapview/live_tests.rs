@@ -8215,6 +8215,68 @@ fn relight_probe() {
     );
 }
 
+/// design: perf (#547): a timing probe of `Painter::free_unused_rows` after
+/// each relight of [`relight_probe`]'s map and lights: ambient steps, and
+/// one light going out and coming on again. Run it in release with
+/// `--ignored --nocapture`; it prints mean milliseconds and the rows held,
+/// so that runs before and after a change can be compared.
+#[test]
+#[ignore = "a timing probe (#547)"]
+fn free_unused_rows_probe() {
+    use glasnost_render::light::{DetailLevel, LightSource};
+    let (import, catalogue, assets) = context_with(RULES);
+    let map = testkit::empty_map(200);
+    let palettes = PaletteState::at_program_start(None, None, PaletteQuirks::default());
+    let options = Options::default();
+    let inputs = Inputs {
+        map: &map,
+        import: &import,
+        catalogue: &catalogue,
+        palettes: &palettes,
+        assets: &assets,
+        options: &options,
+        rules: None,
+        cells: None,
+    };
+    let (built, mut painter) = build_parts(&inputs, true);
+    let mut scene = built.scene;
+    let mut held = scene.items.clone();
+    let normal = map.lighting.normal;
+    // Invented light values, as relight_probe's.
+    let lights: Vec<LightSource> = (0..40)
+        .map(|k| LightSource {
+            x: (k % 8 * 50 + 20) * 256 + 128,
+            y: (k / 8 * 70 + 30) * 256 + 128,
+            radius: 2048,
+            intensity: 500,
+            tint: [100, 60, 20],
+            required_detail: DetailLevel::Low,
+        })
+        .collect();
+    painter.set_building_lights(lights.clone());
+    painter.relight(&inputs, &mut scene, &mut held, normal.ambient, normal);
+    painter.free_unused_rows(held.iter());
+    const N: u32 = 40;
+    let mut freeing = std::time::Duration::ZERO;
+    for k in 0..N as i32 {
+        if k % 4 == 3 {
+            let on = if k % 8 == 3 { &lights[1..] } else { &lights[..] };
+            painter.set_building_lights(on.to_vec());
+        }
+        let step = normal.ambient + k % 3;
+        painter.relight(&inputs, &mut scene, &mut held, step, normal);
+        let t = std::time::Instant::now();
+        painter.free_unused_rows(held.iter());
+        freeing += t.elapsed();
+    }
+    println!(
+        "free_unused_rows probe: {} held items, {} rows; free_unused_rows {:.3} ms a relight",
+        held.len(),
+        scene.rows.len(),
+        freeing.as_secs_f64() * 1000.0 / f64::from(N)
+    );
+}
+
 /// design: render (#107): the house-colour tables of an effect tint gone
 /// give their rows to the next tint's tables; a kept drawing that still
 /// takes an old tint's table keeps it.
