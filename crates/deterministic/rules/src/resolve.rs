@@ -465,12 +465,15 @@ fn merge(target: &mut Node, patch: &Node, path: &mut Path, ctx: &mut Ctx) {
         *target = merged;
         return;
     }
-    let (Value::Object(patch_members), Value::Object(_)) = (&patch.value, &target.value) else {
+    let (Value::Object(patch_members), Value::Object(target_members)) =
+        (&patch.value, &target.value)
+    else {
         // Anything but object-into-object replaces.
         *target = patch.clone();
         ctx.record_leaves(patch, path);
         return;
     };
+    let mut at = KeyIndex::of(target_members, patch_members.len());
     for pm in patch_members {
         path.push(pm.key.clone());
         let Value::Object(target_members) = &mut target.value else {
@@ -480,9 +483,11 @@ fn merge(target: &mut Node, patch: &Node, path: &mut Path, ctx: &mut Ctx) {
             let o = ctx.origin(pm.value.span, Event::Removed, "null".into());
             ctx.provenance.record(path.clone(), o);
         }
-        match target_members.iter_mut().find(|m| m.key == pm.key) {
-            Some(tm) if matches!(pm.value.value, Value::Null) => tm.value = pm.value.clone(),
-            Some(tm) => merge(&mut tm.value, &pm.value, path, ctx),
+        match at.find(target_members, &pm.key) {
+            Some(i) if matches!(pm.value.value, Value::Null) => {
+                target_members[i].value = pm.value.clone();
+            }
+            Some(i) => merge(&mut target_members[i].value, &pm.value, path, ctx),
             None => {
                 let mut fresh = Member {
                     key: pm.key.clone(),
@@ -503,6 +508,7 @@ fn merge(target: &mut Node, patch: &Node, path: &mut Path, ctx: &mut Ctx) {
                         ctx.record_leaves(&pm.value, path);
                     }
                 }
+                at.pushed(&pm.key, target_members.len());
                 target_members.push(fresh);
             }
         }
@@ -525,12 +531,19 @@ fn overlay(base: &mut Node, own: &Node, path: &mut Path) {
         *base = own.clone();
         return;
     };
+    let Value::Object(base_members) = &base.value else {
+        return;
+    };
+    let mut at = KeyIndex::of(base_members, own_members.len());
+    // design: perf (#539) a member `null` removes is marked here and all are dropped in one pass at the end, in order, as removing each at once left them
+    let mut gone: Vec<bool> = vec![false; base_members.len()];
     for om in own_members {
         path.push(om.key.clone());
         if let Value::Object(base_members) = &mut base.value {
-            match base_members.iter_mut().position(|m| m.key == om.key) {
+            match at.find_live(base_members, &gone, &om.key) {
                 Some(i) if matches!(om.value.value, Value::Null) => {
-                    base_members.remove(i);
+                    gone[i] = true;
+                    at.removed(base_members, &gone, i);
                 }
                 Some(i) => overlay(&mut base_members[i].value, &om.value, path),
                 None if matches!(om.value.value, Value::Null) => {}
@@ -539,6 +552,8 @@ fn overlay(base: &mut Node, own: &Node, path: &mut Path) {
                     let mut value = empty_object();
                     overlay(&mut value, &om.value, path);
                     value.span = om.value.span;
+                    at.pushed(&om.key, base_members.len());
+                    gone.push(false);
                     base_members.push(Member {
                         key: om.key.clone(),
                         key_span: om.key_span,
@@ -548,6 +563,79 @@ fn overlay(base: &mut Node, own: &Node, path: &mut Path) {
             }
         }
         path.pop();
+    }
+    if gone.contains(&true)
+        && let Value::Object(base_members) = &mut base.value
+    {
+        let mut i = 0;
+        base_members.retain(|_| {
+            i += 1;
+            !gone[i - 1]
+        });
+    }
+}
+
+/// Where each key stands among an object's members, the first of equal
+/// keys, as a scan from the front finds it.
+// design: perf (#539) an index for large merges, where a scan per incoming member was quadratic; small objects are scanned as before
+struct KeyIndex(Option<BTreeMap<String, usize>>);
+
+impl KeyIndex {
+    /// From how many members, on both sides, an index is built.
+    // design: perf (#539) below this a scan is as cheap as building the index
+    const FROM: usize = 16;
+
+    fn of(members: &[Member], incoming: usize) -> Self {
+        if members.len().min(incoming) < Self::FROM {
+            return KeyIndex(None);
+        }
+        let mut ix = BTreeMap::new();
+        for (i, m) in members.iter().enumerate() {
+            ix.entry(m.key.clone()).or_insert(i);
+        }
+        KeyIndex(Some(ix))
+    }
+
+    /// The first member with `key`.
+    fn find(&self, members: &[Member], key: &str) -> Option<usize> {
+        match &self.0 {
+            Some(ix) => ix.get(key).copied(),
+            None => members.iter().position(|m| m.key == key),
+        }
+    }
+
+    /// The first member with `key` not marked `gone`.
+    fn find_live(&self, members: &[Member], gone: &[bool], key: &str) -> Option<usize> {
+        match &self.0 {
+            Some(ix) => ix.get(key).copied(),
+            None => members
+                .iter()
+                .zip(gone)
+                .position(|(m, &g)| !g && m.key == key),
+        }
+    }
+
+    /// A member was appended at `i`.
+    fn pushed(&mut self, key: &str, i: usize) {
+        if let Some(ix) = &mut self.0 {
+            ix.entry(key.to_owned()).or_insert(i);
+        }
+    }
+
+    /// Member `i` was marked gone: its key now names the next live member
+    /// with that key, if any.
+    fn removed(&mut self, members: &[Member], gone: &[bool], i: usize) {
+        if let Some(ix) = &mut self.0 {
+            let key = &members[i].key;
+            match (i + 1..members.len()).find(|&j| !gone[j] && members[j].key == *key) {
+                Some(j) => {
+                    ix.insert(key.clone(), j);
+                }
+                None => {
+                    ix.remove(key);
+                }
+            }
+        }
     }
 }
 
@@ -561,13 +649,18 @@ fn inherit_collection(
         return;
     };
     let ids: Vec<String> = members.iter().map(|m| m.key.clone()).collect();
+    // design: perf (#539) each instance is found by key through an index (the first of equal keys, as `Node::get` finds it), not a scan of the collection
+    let mut by_key: BTreeMap<&str, &Node> = BTreeMap::new();
+    for m in members {
+        by_key.entry(m.key.as_str()).or_insert(&m.value);
+    }
     let mut done: BTreeMap<String, Node> = BTreeMap::new();
     for id in &ids {
         let mut visiting = Vec::new();
         resolve_instance(
             collection,
             id,
-            node,
+            &by_key,
             &mut done,
             &mut visiting,
             provenance,
@@ -575,14 +668,21 @@ fn inherit_collection(
         );
     }
     // Abstract templates exist only to be inherited from.
+    // design: perf (#539) each resolved instance is moved out, not copied, when no id is named twice (else copied, as before)
+    let unique = by_key.len() == ids.len();
     let resolved: Vec<Member> = ids
         .iter()
         .filter(|id| !id.starts_with('^'))
         .filter_map(|id| {
+            let value = if unique {
+                done.remove(id)?
+            } else {
+                done.get(id)?.clone()
+            };
             Some(Member {
                 key: id.clone(),
                 key_span: Span::default(),
-                value: done.get(id)?.clone(),
+                value,
             })
         })
         .collect();
@@ -601,23 +701,26 @@ fn error(message: String) -> ResolveError {
 fn resolve_instance(
     collection: &str,
     id: &str,
-    node: &Node,
+    node: &BTreeMap<&str, &Node>,
     done: &mut BTreeMap<String, Node>,
     visiting: &mut Vec<String>,
     provenance: &mut Provenance,
     errors: &mut Vec<ResolveError>,
-) -> Option<Node> {
-    if let Some(n) = done.get(id) {
-        return Some(n.clone());
+) -> bool {
+    // design: perf (#539) the answer is left in `done` for the caller to read, not copied out
+    if done.contains_key(id) {
+        return true;
     }
     if visiting.iter().any(|v| v == id) {
         errors.push(error(format!(
             "{collection}: inheritance cycle {} -> {id}",
             visiting.join(" -> ")
         )));
-        return None;
+        return false;
     }
-    let own = node.get(id)?.clone();
+    let Some(own) = node.get(id).map(|&n| n.clone()) else {
+        return false;
+    };
     visiting.push(id.to_owned());
     // nocite: our own rules format (PLAN.md 4.6: `null` removes a key; a removed `inherits` names no parents)
     let parents = match own.get("inherits") {
@@ -632,7 +735,7 @@ fn resolve_instance(
     };
     let mut base = empty_object();
     for parent in &parents {
-        match node.get(parent).map(|p| &p.value) {
+        match node.get(parent.as_str()).map(|p| &p.value) {
             None => {
                 errors.push(error(format!(
                     "{collection}.{id}: unknown parent {parent:?}"
@@ -655,11 +758,11 @@ fn resolve_instance(
                 continue;
             }
         }
-        if let Some(p) =
-            resolve_instance(collection, parent, node, done, visiting, provenance, errors)
+        if resolve_instance(collection, parent, node, done, visiting, provenance, errors)
+            && let Some(p) = done.get(parent)
         {
             let mut path = vec![collection.to_owned(), id.to_owned()];
-            overlay(&mut base, &p, &mut path);
+            overlay(&mut base, p, &mut path);
             provenance.copy_below(
                 &[collection.to_owned(), parent.clone()],
                 &[collection.to_owned(), id.to_owned()],
@@ -674,8 +777,8 @@ fn resolve_instance(
     let mut path = vec![collection.to_owned(), id.to_owned()];
     overlay(&mut base, &own, &mut path);
     visiting.pop();
-    done.insert(id.to_owned(), base.clone());
-    Some(base)
+    done.insert(id.to_owned(), base);
+    true
 }
 
 /// Removes `null` tombstones and turns leftover set operations into lists.
@@ -733,6 +836,62 @@ mod tests {
 
     fn at<'a>(n: &'a Node, path: &[&str]) -> Option<&'a Node> {
         path.iter().try_fold(n, |n, k| n.get(k))
+    }
+
+    /// #539: with members enough for the key index on both sides, a patch
+    /// layer and an inheritance with removals and new keys keep the order
+    /// a scan gave: kept members where they stood, new ones appended.
+    // nocite: our own rules format (PLAN.md 4.6: merge, inheritance, `null` removes)
+    #[test]
+    fn large_objects_keep_member_order() {
+        let keys = |p: &str, r: std::ops::Range<usize>| -> Vec<String> {
+            r.map(|i| format!("{p}{i:02}")).collect()
+        };
+        let obj = |members: &[(String, String)]| -> String {
+            let body: Vec<String> = members
+                .iter()
+                .map(|(k, v)| format!("\"{k}\": {v}"))
+                .collect();
+            format!("{{{}}}", body.join(", "))
+        };
+        let parent: Vec<(String, String)> = keys("k", 0..20)
+            .into_iter()
+            .map(|k| (k, "1".into()))
+            .collect();
+        let mut own: Vec<(String, String)> = vec![("inherits".into(), "[\"^p\"]".into())];
+        own.push(("k03".into(), "null".into()));
+        own.push(("k05".into(), "2".into()));
+        own.push(("k17".into(), "null".into()));
+        own.extend(keys("n", 0..20).into_iter().map(|k| (k, "3".into())));
+        // The patch: changes to old keys, then new keys, interleaved.
+        let mut patch: Vec<(String, String)> = Vec::new();
+        for i in 0..20 {
+            patch.push((format!("n{i:02}"), "4".into()));
+            patch.push((format!("m{i:02}"), "5".into()));
+        }
+        let base = format!(
+            "{{\"objects\": {{\"^p\": {}, \"c\": {}}}}}",
+            obj(&parent),
+            obj(&own)
+        );
+        let layer = format!("{{\"objects\": {{\"c\": {}}}}}", obj(&patch));
+        let (t, _) = resolve(&[&base, &layer]);
+        let c = at(&t, &["objects", "c"]).unwrap();
+        let mut want: Vec<String> = keys("k", 0..20)
+            .into_iter()
+            .filter(|k| k != "k03" && k != "k17")
+            .collect();
+        want.extend(keys("n", 0..20));
+        want.extend(keys("m", 0..20));
+        let got: Vec<String> = c
+            .members()
+            .unwrap()
+            .iter()
+            .map(|m| m.key.clone())
+            .collect();
+        assert_eq!(got, want);
+        assert_eq!(render_value(at(c, &["k05"]).unwrap()), "2");
+        assert_eq!(render_value(at(c, &["n07"]).unwrap()), "4");
     }
 
     #[test]
