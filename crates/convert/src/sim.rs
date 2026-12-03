@@ -1270,7 +1270,7 @@ fn int_node(v: i32) -> Node {
     jsonc::integer(i128::from(v))
 }
 
-impl Builder<'_> {
+impl<'a> Builder<'a> {
     fn file(&self, layer: usize) -> String {
         self.i
             .outcome
@@ -2889,8 +2889,9 @@ impl Builder<'_> {
         out
     }
 
-    fn art_section(&self, name: &[u8]) -> Option<Section> {
-        self.i.art.section(name).cloned()
+    fn art_section(&self, name: &[u8]) -> Option<&'a Section> {
+        // design: perf (#574): a borrow of the art database, not a copy
+        self.i.art.section(name)
     }
 
     /// Art fields of an infantry type (S-0107 Import mapping), from its art
