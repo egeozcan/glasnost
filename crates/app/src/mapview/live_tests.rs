@@ -11369,3 +11369,64 @@ fn a_relight_lights_a_cell_by_its_level_in_play() {
     // spec: S-0104 Constants (the normal set's absent-key level factor, 8 ‰ per height level)
     assert_eq!(raised.unscaled_ground, flat.unscaled_ground + 4 * 8);
 }
+
+/// spec: S-0104 claim 20 (a cell whose height level changes in play gets an incremental update
+/// on the tick of the change, after its new level is set: the height terms of its new level from
+/// the first frame drawn after it; the source sum, tints and table of its last full recompute
+/// kept; a cell whose tile changes but not its level gets no update) and claim 9 (the incremental
+/// update's height term); S-0511 claims 6 and 19 (a pier's cells change level in play). The
+/// frame drawn after the tick and a frame put off on that tick both show it.
+#[test]
+fn a_height_change_updates_its_cell_on_that_tick() {
+    let (import, catalogue, assets) = context();
+    let map = testkit::map();
+    let palettes = PaletteState::at_program_start(None, None, PaletteQuirks::default());
+    let options = Options::default();
+    let inputs = Inputs {
+        map: &map,
+        import: &import,
+        catalogue: &catalogue,
+        palettes: &palettes,
+        assets: &assets,
+        options: &options,
+        rules: None,
+        cells: None,
+    };
+    // Clear level-0 cells of the synthetic map: one changed, one beside it.
+    let (c, other) = (testkit::cell(0, 6), testkit::cell(1, 6));
+    for put_off in [false, true] {
+        let (mut live, mut scene) = synthetic_live();
+        live.redraw(&inputs, &mut scene);
+        let before = live.cell_light(c).expect("the cell is lit");
+        let beside = live.cell_light(other);
+        let relights = live.relights();
+        // A tile changed with no level change: no update.
+        live.world.cells.grid.get_mut(other).unwrap().tile += 1;
+        live.redraw(&inputs, &mut scene);
+        assert_eq!(live.relights(), relights, "a tile change: no update");
+        // The level raised by 4, nothing else changed.
+        let cell = live.world.cells.grid.get_mut(c).unwrap();
+        assert_eq!(cell.level, 0);
+        cell.level = 4;
+        if put_off {
+            live.put_off_frame(&inputs, &mut scene);
+        } else {
+            live.redraw(&inputs, &mut scene);
+        }
+        let after = live.cell_light(c).expect("the cell is lit");
+        assert_eq!(live.relights(), relights + 1, "put off {put_off}: updated at once");
+        // spec: S-0104 Constants (the normal set's absent-key level factor, 8 ‰ per height level)
+        assert_eq!(
+            after.unscaled_ground,
+            before.unscaled_ground + 4 * 8,
+            "put off {put_off}: the new level's height term"
+        );
+        assert_eq!(after.source_sum, before.source_sum, "the source sum kept");
+        assert_eq!(after.table, before.table, "the table kept");
+        assert_eq!(live.cell_light(other), beside, "the cell beside unchanged");
+        // Nothing changed since: no further update.
+        live.redraw(&inputs, &mut scene);
+        assert_eq!(live.relights(), relights + 1, "put off {put_off}: no update again");
+        assert_eq!(live.cell_light(c), Some(after));
+    }
+}
