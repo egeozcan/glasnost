@@ -281,6 +281,7 @@ fn shape_iter(r: i32) -> impl Iterator<Item = (i32, i32)> {
 /// The number of displacements of [`shape`].
 fn shape_len(r: i32) -> usize {
     let row = shape_row(r);
+    // spec: S-0409 claim 6 (row dy holds 2·hw + 1 cells; rows −dy and dy share a half width, row 0 is one row)
     row.iter()
         .enumerate()
         .map(|(i, &hw)| (2 * hw as usize + 1) * if i == 0 { 1 } else { 2 })

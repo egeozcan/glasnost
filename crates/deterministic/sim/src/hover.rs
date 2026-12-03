@@ -600,6 +600,7 @@ fn travel_turn(w: &mut World, id: ObjectId, u: &UnitRules) {
     let Some(h) = o.hover.clone() else { return };
     // The vehicle as the turn begins, which the turn reads.
     let pos = o.pos;
+    // spec: S-0503 claim 3 (at least two stored steps remain and the first two are equal)
     let straight = o.path.steps.len() >= 2 && o.path.steps[0] == o.path.steps[1];
     let one = F64::from_i64(1, mode);
     let choice;

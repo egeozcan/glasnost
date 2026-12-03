@@ -83,7 +83,7 @@ struct Hashing {
     len: usize,
 }
 
-// design: perf (#538) (bytes gathered before each hash update)
+// nocite: design: perf (#538) (bytes gathered before each hash update)
 const HASH_BUFFER: usize = 4096;
 
 impl Hashing {

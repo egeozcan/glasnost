@@ -1440,8 +1440,11 @@ pub(crate) fn transposed(m: &[[F32; 3]; 3]) -> [[F32; 3]; 3] {
 
 /// The single-precision 1, −1 and 0 (their IEEE single encodings), which
 /// `nearest_single` gives for "1", "-1" and "0"; a test checks it.
+// spec: S-0613 F3 (the entries 1 of S and Z, the singles nearest the decimals)
 const ONE: F32 = F32(0x3f80_0000);
+// spec: S-0613 F3 (the entry −1 of S and Z, the single nearest the decimal)
 const MINUS_ONE: F32 = F32(0xbf80_0000);
+// spec: S-0613 F3 (the entries 0 of S and Z)
 const ZERO: F32 = F32(0);
 
 // spec: S-0613 F3 (S = diag(1, −1, 1))
