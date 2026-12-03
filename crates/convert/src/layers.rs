@@ -345,7 +345,7 @@ pub struct ColourDef {
 pub type ColourAddEntry = ([u8; 3], Option<(usize, u32)>);
 
 /// An importer warning (glossary, *importer warning*).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Warning {
     /// File (with its archive), as in [`Layer::file`].
     pub file: String,

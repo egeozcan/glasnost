@@ -114,9 +114,9 @@ pub async fn import(vfs: &mut Vfs, options: &ImportOptions) -> Import {
         inputs::read_inputs(vfs, mode_name.as_deref(), options.map.clone(), options.ini).await;
     inputs.mode_name = mode_name;
     inputs.mode_warnings = mode_warnings;
-    let mut import = convert(&inputs, options);
+    let (mut import, art_doc) = convert_with_art(&inputs, options);
     if let Some(theater) = options.theater {
-        look_up_art(vfs, options, theater, &mut import, &inputs).await;
+        look_up_art(vfs, options, theater, &mut import, &inputs, &art_doc).await;
     }
     import
 }
@@ -198,6 +198,7 @@ async fn look_up_art(
     theater: Theater,
     import: &mut Import,
     inputs: &Inputs,
+    art_doc: &Document,
 ) {
     let countries = &import.outcome.registries[&kinds::Kind::Countries];
     let chosen = options.country.as_ref().and_then(|c| {
@@ -218,17 +219,15 @@ async fn look_up_art(
                 .into(),
         );
     }
-    let art_doc = match &inputs.art {
-        Some(f) => Document::parse(&f.bytes, options.ini, &mut Vec::new()),
-        None => Document::empty(options.ini),
-    };
+    // design: perf (#571): the art database as convert parsed it (the same
+    // bytes and switches), not a third parse
     // First pass: which model and motion files are asked for.
     let mut files = VfsFiles {
         vfs,
         valid: Default::default(),
         asked: Default::default(),
     };
-    let _ = art::lookup(&import.outcome, &art_doc, theater, &files, &options.art);
+    let _ = art::lookup(&import.outcome, art_doc, theater, &files, &options.art);
     let asked: Vec<Vec<u8>> = files.asked.borrow().iter().cloned().collect();
     for name in asked {
         let ok = match files.vfs.resolve_bytes(&name) {
@@ -244,7 +243,7 @@ async fn look_up_art(
         files.valid.insert(name, ok);
     }
     // Second pass with the files' validity known.
-    let (mut arts, notes) = art::lookup(&import.outcome, &art_doc, theater, &files, &options.art);
+    let (mut arts, notes) = art::lookup(&import.outcome, art_doc, theater, &files, &options.art);
     // spec: S-0108 claim 5 (the construction range is set when the build-up sprite is loaded: n = ⌊N_b / 2⌋ from its image-frame count)
     for a in arts.values_mut() {
         let Some(f) = a.building_sprites.get("buildup") else {
@@ -321,7 +320,7 @@ async fn look_up_art(
     // The art-dependent simulation fields, now with each type's art (S-0007).
     let (sim_node, sim_warnings) = sim::build(sim::SimInputs {
         outcome: &import.outcome,
-        art: &art_doc,
+        art: art_doc,
         arts: Some(&arts),
         quirks: &options.quirks,
         art_quirks: &options.art,
@@ -329,8 +328,10 @@ async fn look_up_art(
         sim_quirks: &options.sim,
     });
     sim::attach(&mut import.tree, sim_node);
+    // design: perf (#571): a set of the warnings held, not a scan per warning
+    let mut held: std::collections::BTreeSet<Warning> = import.warnings.iter().cloned().collect();
     for w in sim_warnings {
-        if !import.warnings.contains(&w) {
+        if held.insert(w.clone()) {
             import.warnings.push(w);
         }
     }
@@ -365,6 +366,12 @@ fn empty_layer(role: Role, file: &str, quirks: IniQuirks) -> Layer {
 /// The synchronous part of [`import`]: layers, tree and coverage from
 /// files already read.
 pub fn convert(inputs: &Inputs, options: &ImportOptions) -> Import {
+    convert_with_art(inputs, options).0
+}
+
+/// [`convert`], with the art database it parsed, for the art lookup.
+// design: perf (#571)
+fn convert_with_art(inputs: &Inputs, options: &ImportOptions) -> (Import, Document) {
     let q = options.ini;
     let mut ini_warnings = Vec::new();
     let mut errors = Vec::new();
@@ -574,7 +581,7 @@ pub fn convert(inputs: &Inputs, options: &ImportOptions) -> Import {
     let coverage = base_doc
         .map(|b| coverage::rows(b, &art, &outcome))
         .unwrap_or_default();
-    Import {
+    let import = Import {
         outcome,
         tree,
         provenance,
@@ -584,7 +591,8 @@ pub fn convert(inputs: &Inputs, options: &ImportOptions) -> Import {
         arts: Default::default(),
         art_file: inputs.art.clone(),
         turret_tables,
-    }
+    };
+    (import, art)
 }
 
 fn q_named(q: &IniQuirks) -> [(&'static str, bool); 7] {

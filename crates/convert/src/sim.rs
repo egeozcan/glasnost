@@ -12,7 +12,7 @@
 //! `-?digits[.digits][e±digits][%]` that reads as S-0003 reads the stored
 //! text ([`decimal_text`]).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use glasnost_ini::value::{self, Decimal as IniDecimal, DecimalField};
 use glasnost_ini::{Document, Quirks as IniQuirks, Section};
@@ -1148,6 +1148,9 @@ impl SimQuirks {
 struct Builder<'a> {
     i: SimInputs<'a>,
     warnings: Vec<Warning>,
+    /// The warnings in `warnings`, for the once-only check of `warn`.
+    // design: perf (#571)
+    seen: BTreeSet<Warning>,
     /// Each kind's type keys and name index, built once: the registries do
     /// not change while the builder runs.
     // design: perf (#569)
@@ -1287,7 +1290,8 @@ impl<'a> Builder<'a> {
             message,
         };
         // The same art section is read again at each type read: warn once.
-        if !self.warnings.contains(&w) {
+        // design: perf (#571): a set of the warnings given, not a scan
+        if self.seen.insert(w.clone()) {
             self.warnings.push(w);
         }
     }
@@ -3188,6 +3192,7 @@ pub fn build(inputs: SimInputs<'_>) -> (Node, Vec<Warning>) {
     Builder {
         i: inputs,
         warnings: Vec::new(),
+        seen: BTreeSet::new(),
         keys,
     }
     .build()
