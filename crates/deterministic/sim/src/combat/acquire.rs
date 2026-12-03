@@ -1181,16 +1181,17 @@ fn offered(w: &World, a: ObjectId, s: Searcher, c: glasnost_map::CellXY) -> Opti
     } else {
         w.cells.list(c, crate::world::Layer::Ground)
     };
-    let units: Vec<ObjectId> = list
-        .iter()
-        .copied()
-        .filter(|&x| x != a && w.obj(x).is_some_and(|o| o.kind != Kind::Terrain))
-        .collect();
-    // spec: S-0309 claim 10 (the first object the searcher selects)
-    let sel = units.iter().copied().find(|&x| {
-        let Some(o) = w.obj(x) else { return false };
+    // One pass over the cell's objects other than the searcher and terrain:
+    // the first one selected, else the last of them.
+    let mut last = None;
+    for &x in list {
+        let Some(o) = w.obj(x) else { continue };
+        if x == a || o.kind == Kind::Terrain {
+            continue;
+        }
+        // spec: S-0309 claim 10 (the first object the searcher selects)
         let allied = w.allied(ao.owner, o.owner);
-        if s.healer {
+        let selected = if s.healer {
             allied && o.health < crate::combat::damage::strength(w, x)
         } else if let Some(h) = s.carrier
             && !s.attacks
@@ -1201,10 +1202,14 @@ fn offered(w: &World, a: ObjectId, s: Searcher, c: glasnost_map::CellXY) -> Opti
             true
         } else {
             !allied
+        };
+        if selected {
+            return Some(x);
         }
-    });
+        last = Some(x);
+    }
     // spec: S-0309 claim 10 (none selected: the last of them, low confidence)
-    sel.or_else(|| units.last().copied())
+    last
 }
 
 /// Runs an automatic search (S-0309 claims 4 to 17, 20). Returns the pick.
@@ -1404,8 +1409,11 @@ pub fn search(
                     {
                         continue;
                     }
-                    let cands_here: Vec<ObjectId> = if rules.quirks.search_one_object_per_cell {
-                        offered(w, a, s, cell).into_iter().collect()
+                    // The one offered object needs no list.
+                    let one = rules.quirks.search_one_object_per_cell;
+                    let offered_here = if one { offered(w, a, s, cell) } else { None };
+                    let every: Vec<ObjectId> = if one {
+                        Vec::new()
                     } else {
                         // spec: S-0309 Edge cases (search_one_object_per_cell off: every unit and building of the cell)
                         [crate::world::Layer::Ground, crate::world::Layer::Deck]
@@ -1416,7 +1424,7 @@ pub fn search(
                             })
                             .collect()
                     };
-                    for x in cands_here {
+                    for x in offered_here.into_iter().chain(every) {
                         let allied = w.allied(a_owner, w.obj(x).and_then(|o| o.owner));
                         let tested = !allied || s.healer || s.any;
                         // spec: S-0309 r144 table C row "zone" (no zone row in an area search, whose only reach-region test is claim 11's skip of the visited cell, nor in a range search)
@@ -1788,6 +1796,101 @@ fn attack_move_search(w: &mut World, a: ObjectId) {
             }
             // spec: S-0301 claim 5, Moment of a retarget's let-go (revision 67, Q-2246: at the change of the firer's target)
             crate::emitters::retarget_let_go(w, a);
+        }
+    }
+}
+
+#[cfg(test)]
+mod offered_tests {
+    use super::*;
+    use crate::testkit;
+
+    const SIZE: i32 = 30;
+
+    /// The offered object as it was found before the single pass: the
+    /// cell's objects listed, then the first selected, else the last.
+    fn listed(w: &World, a: ObjectId, s: Searcher, c: glasnost_map::CellXY) -> Option<ObjectId> {
+        let ao = w.obj(a)?;
+        let deck = w.cells.list(c, crate::world::Layer::Deck);
+        let list = if !deck.is_empty() {
+            deck
+        } else {
+            w.cells.list(c, crate::world::Layer::Ground)
+        };
+        let units: Vec<ObjectId> = list
+            .iter()
+            .copied()
+            .filter(|&x| x != a && w.obj(x).is_some_and(|o| o.kind != Kind::Terrain))
+            .collect();
+        let sel = units.iter().copied().find(|&x| {
+            let Some(o) = w.obj(x) else { return false };
+            let allied = w.allied(ao.owner, o.owner);
+            if s.healer {
+                allied && o.health < crate::combat::damage::strength(w, x)
+            } else if let Some(h) = s.carrier
+                && !s.attacks
+            {
+                w.allied(h, o.owner)
+            } else if s.any {
+                true
+            } else {
+                !allied
+            }
+        });
+        sel.or_else(|| units.last().copied())
+    }
+
+    // spec: S-0309 claim 10 (the first object the searcher selects, else the last of them)
+    #[test]
+    fn the_single_pass_offers_what_the_list_did() {
+        let mut w = testkit::game_with(&testkit::combat_ruleset(), SIZE, 7);
+        let c = testkit::mid(SIZE, 0, 0);
+        // Infantry of both houses sharing cells, one of them hurt, and a vehicle.
+        let mut ids = Vec::new();
+        for (i, h) in [0u8, 1, 0, 1, 0].into_iter().enumerate() {
+            let cell = testkit::mid(SIZE, (i % 2) as i32, 0);
+            ids.push(testkit::spawn(&mut w, Kind::Infantry, "WALKER", h, cell, 0));
+        }
+        ids.push(testkit::spawn(
+            &mut w,
+            Kind::Vehicle,
+            "CART",
+            1,
+            testkit::mid(SIZE, 2, 0),
+            0,
+        ));
+        if let Some(o) = w.obj_mut(ids[2]) {
+            o.health = 1;
+        }
+        let cells = [
+            c,
+            testkit::mid(SIZE, 1, 0),
+            testkit::mid(SIZE, 2, 0),
+            testkit::mid(SIZE, 3, 0),
+        ];
+        for &a in &ids {
+            for healer in [false, true] {
+                for any in [false, true] {
+                    for carrier in [
+                        None,
+                        Some(None),
+                        Some(Some(HouseId(0))),
+                        Some(Some(HouseId(1))),
+                    ] {
+                        for attacks in [false, true] {
+                            let s = Searcher {
+                                healer,
+                                any,
+                                carrier,
+                                attacks,
+                            };
+                            for &cell in &cells {
+                                assert_eq!(offered(&w, a, s, cell), listed(&w, a, s, cell));
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 }
