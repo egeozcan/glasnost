@@ -1049,3 +1049,25 @@ fn claim_29_unspecified_case_warnings() {
         "every start position"
     ));
 }
+
+/// design: perf (#570); spec: S-0009 Import mapping and Edge cases ([Map] Theater; absent, empty or unknown is temperate): the theater read alone is the theater a full decode gives
+#[test]
+fn the_theater_alone_is_the_decoded_theater() {
+    for map in [
+        "",
+        "[Map]\n",
+        "[Map]\nTheater=\n",
+        "[Map]\nTheater=NOSUCH\n",
+        "[Map]\nTheater=TEMPERATE\n",
+        "[Map]\nTheater=snow\n",
+        "[Map]\nTheater=URBAN\n",
+        "[Map]\nTheater=NEWURBAN\n",
+        "[Map]\nTheater=DESERT\n",
+        "[Map]\nTheater=LUNAR\n",
+        "[Map]\nTheater=Lunar \n",
+    ] {
+        let doc = Document::parse(map.as_bytes(), Quirks::default(), &mut Vec::new());
+        let full = decode(&doc, &DecodeContext::default()).map.theater;
+        assert_eq!(theater_of(&doc), full, "{map:?}");
+    }
+}

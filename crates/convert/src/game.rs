@@ -12,7 +12,7 @@ use glasnost_vfs::Vfs;
 use glasnost_vfs::theater::Theater;
 
 use crate::inputs::InputFile;
-use crate::map::{DecodeContext, Decoded, decode, to_vfs_theater};
+use crate::map::{DecodeContext, Decoded, decode, theater_of, to_vfs_theater};
 use crate::theater::{Catalogue, data_file_names};
 use crate::{Import, ImportOptions};
 
@@ -48,8 +48,9 @@ async fn read_named(vfs: &Vfs, name: &str) -> Option<Vec<u8>> {
 pub async fn load(vfs: &mut Vfs, bytes: Vec<u8>, origin: String, layers: Layers) -> GameInputs {
     let mut problems = Vec::new();
     let doc = Document::parse(&bytes, Default::default(), &mut Vec::new());
-    let first = decode(&doc, &DecodeContext::default());
-    let theater: Theater = to_vfs_theater(first.map.theater);
+    // design: perf (#570): only the theater is read before the import, not
+    // a whole decode; the map bytes move into the import, not a copy
+    let theater: Theater = to_vfs_theater(theater_of(&doc));
     let import = crate::import(
         vfs,
         &ImportOptions {
@@ -57,7 +58,7 @@ pub async fn load(vfs: &mut Vfs, bytes: Vec<u8>, origin: String, layers: Layers)
             map: Some(InputFile {
                 name: "map".into(),
                 origin,
-                bytes: bytes.clone(),
+                bytes,
             }),
             ..Default::default()
         },
