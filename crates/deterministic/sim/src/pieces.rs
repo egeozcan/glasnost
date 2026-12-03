@@ -655,12 +655,11 @@ pub(crate) fn rebound(
     eps: F32,
     mode: Rounding,
 ) -> [F32; 3] {
-    use crate::gas::{diagonal, identity, transform, transposed};
+    use crate::gas::{S_DIAG, Z_DIAG, identity, transform, transposed};
     // spec: S-0317 F8 (M: S-0106 table C4 for the slope shape, rows as C4 lists them; shapes 0 and 17 to 20 give the identity)
     let m = ramps.get(shape).copied().unwrap_or_else(identity);
     // spec: S-0317 F8 (S = diag(1, −1, 1), Z = diag(1, 1, −1))
-    let s = diagonal("1", "-1", "1");
-    let z = diagonal("1", "1", "-1");
+    let (s, z) = (S_DIAG, Z_DIAG);
     // spec: S-0317 F8 (w = Mᵀ · S · v, each completed component stored in single precision, the row sums grouped as S-0613 F3; a change of sign is exact)
     let w = transform(&transposed(&m), transform(&s, v, mode), mode);
     // spec: S-0317 F8 (w′ = Z · (ε w), each product ε wᵢ stored in single precision)
