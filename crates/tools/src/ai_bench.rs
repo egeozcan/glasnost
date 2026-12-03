@@ -34,7 +34,7 @@ use glasnost_sim::probe::{Phase, Probe};
 use glasnost_sim::world::HouseId;
 
 /// The usage line.
-pub const USAGE: &str = "ai-bench [game=fixture|naval|cramped|strait|islands|m6c|m7a|m7b|install] [seed=N] [ticks=12000] [hash=500] [map=9] [players=8] [out=DIR] [label=NAME]";
+pub const USAGE: &str = "ai-bench [game=fixture|naval|cramped|strait|islands|m6c|m7a|m7b|install] [seed=N] [ticks=12000] [hash=500] [map=9] [players=8] [out=DIR] [label=NAME] [seats=key:level,…]";
 
 /// The run's options (`key=value` words).
 #[derive(Clone, Debug)]
@@ -55,6 +55,10 @@ pub struct Options {
     pub out: String,
     /// Output base name (none: the game's name).
     pub label: Option<String>,
+    /// A synthetic game's AI houses' script and difficulty in house order
+    /// (`siege:hard,vanguard:hard`, as `GLASNOST_AI_SEATS`; PA1: the
+    /// Siege and Vanguard scripts' think time); none: the game's own.
+    pub seats: Option<Vec<glasnost_sim::world::AiSeat>>,
 }
 
 impl Default for Options {
@@ -69,6 +73,7 @@ impl Default for Options {
             players: 8,
             out: "local-lane/ai-issues/b2/bench".into(),
             label: None,
+            seats: None,
         }
     }
 }
@@ -91,6 +96,13 @@ impl Options {
                 "players" => o.players = v.parse().map_err(bad)?,
                 "out" => o.out = v.into(),
                 "label" => o.label = Some(v.into()),
+                "seats" => {
+                    o.seats = Some(
+                        v.split(',')
+                            .map(crate::ai_tournament::parse_entrant)
+                            .collect::<Result<_, _>>()?,
+                    )
+                }
                 _ => return Err(format!("unknown option {k}")),
             }
         }
@@ -192,13 +204,19 @@ fn seed_of(o: &Options) -> u32 {
 /// The synthetic game of `o`.
 fn synthetic(o: &Options) -> Result<Game, String> {
     let seed = seed_of(o);
+    let seated = |mut s: glasnost_sim::world::GameSetup| {
+        if let Some(seats) = &o.seats {
+            s.ai = seats.clone();
+        }
+        s
+    };
     let plain = |map: glasnost_map::Map, name: &str| {
         Game::new(
             fixture::rules(),
             &map,
             name,
             fixture::catalogue(),
-            fixture::setup(seed),
+            seated(fixture::setup(seed)),
         )
         .map_err(|e| format!("{e:?}"))
     };
@@ -214,7 +232,7 @@ fn synthetic(o: &Options) -> Result<Game, String> {
             &fixture_m6c::map(),
             fixture_m6c::MAP_NAME,
             fixture::catalogue(),
-            fixture_m6c::setup(seed),
+            seated(fixture_m6c::setup(seed)),
         )
         .map_err(|e| format!("{e:?}")),
         "m7a" => Game::new(
@@ -222,7 +240,7 @@ fn synthetic(o: &Options) -> Result<Game, String> {
             &fixture_m7a::map(),
             fixture_m7a::MAP_NAME,
             fixture::catalogue(),
-            fixture_m7a::setup(seed),
+            seated(fixture_m7a::setup(seed)),
         )
         .map_err(|e| format!("{e:?}")),
         "m7b" => Game::new(
@@ -230,7 +248,7 @@ fn synthetic(o: &Options) -> Result<Game, String> {
             &fixture_m7b::map(),
             fixture_m7b::MAP_NAME,
             fixture::catalogue(),
-            fixture_m7b::setup(seed),
+            seated(fixture_m7b::setup(seed)),
         )
         .map_err(|e| format!("{e:?}")),
         g => Err(format!("unknown game {g}")),
@@ -242,6 +260,9 @@ fn synthetic(o: &Options) -> Result<Game, String> {
 pub fn run(o: &Options, dir: Option<&str>) -> Result<String, String> {
     let seed = seed_of(o);
     if o.game == "install" {
+        if o.seats.is_some() {
+            return Err("seats= is for the synthetic games only".into());
+        }
         let Some(dir) = dir else {
             return Err("game=install needs GLASNOST_GAME_DIR".into());
         };
