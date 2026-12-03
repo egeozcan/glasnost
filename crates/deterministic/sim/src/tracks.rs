@@ -429,16 +429,51 @@ fn apply(p: Point, t: Tf) -> Point {
 /// points and whether it is a two-cell curve. `e = None` (no next step, or
 /// crush mode) gives the straight or diagonal track for `d`.
 pub fn track(d: u8, e: Option<u8>) -> (Vec<Point>, bool) {
+    let (s, two) = shape(d, e);
+    ((0..s.len()).map(|i| s.get(i)).collect(), two)
+}
+
+/// The points of one track of [`track`] without collecting them: its curve
+/// of table T1 and the transforms table T2 gives it, applied to a point
+/// when it is read.
+#[derive(Clone, Copy, Debug)]
+pub struct Shape {
+    pts: &'static [Point],
+    tfs: &'static [Tf],
+}
+
+impl Shape {
+    /// The number of points.
+    pub fn len(&self) -> usize {
+        self.pts.len()
+    }
+
+    /// Whether there are no points.
+    pub fn is_empty(&self) -> bool {
+        self.pts.is_empty()
+    }
+
+    /// Point `i`, as [`track`] lists it.
+    pub fn get(&self, i: usize) -> Point {
+        // spec: S-0207 table T2 (the transforms applied in order)
+        self.tfs.iter().fold(self.pts[i], |acc, &t| apply(acc, t))
+    }
+
+    /// The last point, as [`track`] lists it.
+    pub fn last(&self) -> Option<Point> {
+        self.len().checked_sub(1).map(|i| self.get(i))
+    }
+}
+
+/// The track for current step `d` and next step `e`, as [`track`] gives
+/// it, without collecting its points.
+pub fn shape(d: u8, e: Option<u8>) -> (Shape, bool) {
     let entry = match e {
         Some(e) => t2(d, e).or_else(|| t2(d, d)),
         None => t2(d, d),
     };
     let (c, tfs, two) = entry.unwrap_or((0, &[], false));
-    let pts = curve(c)
-        .iter()
-        .map(|&p| tfs.iter().fold(p, |acc, &t| apply(acc, t)))
-        .collect();
-    (pts, two)
+    (Shape { pts: curve(c), tfs }, two)
 }
 
 /// The chain point index of a two-cell curve (S-0207 table T1), if any.
@@ -476,7 +511,13 @@ pub fn release_point(d: u8, e: u8) -> Option<usize> {
 
 /// The end correction trunc(7 × (1 − m/11)) of S-0207 claim 3 for a track.
 pub fn end_correction(points: &[Point]) -> i32 {
-    let (x, y, _) = points.last().copied().unwrap_or((0, 0, 0));
+    end_correction_from(points.last().copied())
+}
+
+/// [`end_correction`] from the track's last point alone, the only point it
+/// reads.
+pub fn end_correction_from(last: Option<Point>) -> i32 {
+    let (x, y, _) = last.unwrap_or((0, 0, 0));
     let m = x.abs() + y.abs();
     // spec: S-0207 F3 (trunc(7 × (1 − m/11)), exact: 5, −3 or 0 for the end distances of T1)
     7 * (11 - m) / 11
@@ -485,6 +526,24 @@ pub fn end_correction(points: &[Point]) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // spec: S-0207 tables T1 and T2 (a track read point by point gives the listed points)
+    #[test]
+    fn shape_reads_the_points_track_lists() {
+        for d in 0..8u8 {
+            for e in (0..8u8).map(Some).chain([None]) {
+                let (pts, two) = track(d, e);
+                let (s, two_s) = shape(d, e);
+                assert_eq!(two, two_s);
+                assert_eq!(s.len(), pts.len());
+                for (i, &p) in pts.iter().enumerate() {
+                    assert_eq!(s.get(i), p, "track {d} {e:?} point {i}");
+                }
+                assert_eq!(s.last(), pts.last().copied());
+                assert_eq!(end_correction_from(s.last()), end_correction(&pts));
+            }
+        }
+    }
 
     // spec: S-0207 F3 (track costs: A 163, B 227, C 388, D 273, E 437, F 399)
     #[test]
