@@ -2064,8 +2064,9 @@ struct GroupEntry {
 /// (#117)): the instances the spot buffer holds and their runs. A group is
 /// laid out once, when a view first meets it, for every view, and kept
 /// while the groups' spots stay; a frame draws the runs that meet its
-/// view. When a laid-out group's spots change, every group is laid out
-/// anew as views meet it.
+/// view. When a laid-out group's spots change, it is laid out anew after
+/// the others as views meet it, and when the runs given up so hold more
+/// than half the instances, every group is (design: perf (#552)).
 #[derive(Default)]
 struct SpotLayout {
     entries: Vec<GroupEntry>,
@@ -2073,6 +2074,9 @@ struct SpotLayout {
     batches: Vec<SpotBatch>,
     /// How many of `instances` the spot buffer holds.
     uploaded: usize,
+    /// How many of `instances` belong to runs given up (design: perf
+    /// (#552)).
+    dropped: usize,
     marks: PixelMarks,
     /// Each spot's layer in the group being laid out.
     layers: Vec<u32>,
@@ -2086,13 +2090,22 @@ struct SpotLayout {
 
 impl SpotLayout {
     /// Takes in the scene's groups: a group whose spots are not those last
-    /// seen is held anew, not laid out; if it was laid out, every group is
-    /// laid out anew.
+    /// seen is held anew, not laid out.
     fn sync(&mut self, scene: &Scene) {
-        let mut stale = self.entries.len() > scene.spots.len()
-            && self.entries[scene.spots.len()..]
-                .iter()
-                .any(|e| e.laid.is_some());
+        // design: perf (#552): a laid-out group that changed or left gives up its own runs
+        // only; the others keep theirs, and its new runs are laid after them
+        let batches = &self.batches;
+        let instances_of = |laid: &Option<std::ops::Range<usize>>| {
+            laid.as_ref()
+                .and_then(|r| Some((batches.get(r.start)?, batches.get(r.end.checked_sub(1)?)?)))
+                .map_or(0, |(a, b)| (b.range.end - a.range.start) as usize)
+        };
+        let mut dropped: usize = self
+            .entries
+            .iter()
+            .skip(scene.spots.len())
+            .map(|e| instances_of(&e.laid))
+            .sum();
         self.entries.truncate(scene.spots.len());
         self.entries
             .resize_with(scene.spots.len(), GroupEntry::default);
@@ -2100,7 +2113,7 @@ impl SpotLayout {
             if e.held == g.spots {
                 continue;
             }
-            stale |= e.laid.is_some();
+            dropped += instances_of(&e.laid);
             e.held.clone_from(&g.spots);
             e.cover = g.spots.iter().fold(None, |mut r, s| {
                 widen(&mut r, s.x, s.y);
@@ -2108,10 +2121,14 @@ impl SpotLayout {
             });
             e.laid = None;
         }
-        if stale {
+        self.dropped += dropped;
+        // design: perf (#552): once the runs given up hold more than half the instances, every
+        // group is laid out anew as views meet it
+        if self.dropped * 2 > self.instances.len() {
             self.instances.clear();
             self.batches.clear();
             self.uploaded = 0;
+            self.dropped = 0;
             for e in &mut self.entries {
                 e.laid = None;
             }

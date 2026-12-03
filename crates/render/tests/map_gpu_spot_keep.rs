@@ -255,3 +255,32 @@ fn every_change_of_the_spots_draws_anew() {
     assert!(px == last, "the same picture");
     assert_eq!(stats.upload_bytes, 0, "the same groups: nothing uploaded");
 }
+
+/// design: perf (#552): of three groups, one changing frame after frame is
+/// laid out and uploaded again on its own, the others kept; every frame is
+/// the CPU reference's picture, through the frames where the runs given up
+/// make every group be laid out anew.
+#[test]
+fn one_group_changing_is_laid_out_on_its_own() {
+    let Some((device, queue)) = device() else {
+        return;
+    };
+    let mut s = ground();
+    s.spots.push(beam(90));
+    s.spots.push(wave());
+    s.spots.push(beam(30));
+    let mut r = MapRenderer::new(&device, &queue, &s, COLOR_FORMAT).expect("scene uploads");
+    let filter = Filter::default();
+    let origin = (3, 2);
+    let (_, differing, first) = draw(&device, &queue, &mut r, &s, origin, &filter);
+    assert_eq!(differing, 0, "the first frame");
+    let mut smaller = 0;
+    for k in 0..12u8 {
+        s.spots[2] = beam(31 + k * 17);
+        let (_, differing, stats) = draw(&device, &queue, &mut r, &s, origin, &filter);
+        assert_eq!(differing, 0, "frame {k}: as the CPU draws it");
+        assert!(stats.upload_bytes > 0, "frame {k}: the changed group uploaded");
+        smaller += usize::from(stats.upload_bytes < first.upload_bytes);
+    }
+    assert!(smaller >= 6, "{smaller} of 12 frames upload the changed group alone");
+}
