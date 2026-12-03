@@ -775,6 +775,48 @@ fn case_only_keys_warn() {
     assert_eq!(case.len(), 2, "{case:?}");
 }
 
+/// design: perf (#573); spec: S-0001 claim 13 and Edge cases: the grouped lookup warns for the same entries, naming the same known key, as a scan of the known keys
+#[test]
+fn case_warnings_match_a_scan_of_the_known_keys() {
+    let known = crate::coverage::known_keys();
+    let mut text = String::from("[A]\n");
+    for (n, k) in known.iter().enumerate() {
+        let variant = match n % 4 {
+            0 => k.to_ascii_lowercase(),
+            1 => k.to_ascii_uppercase(),
+            2 => (*k).to_owned(),
+            _ => format!("{k}x"),
+        };
+        text.push_str(&format!("{variant}=1\n"));
+        if n % 50 == 0 {
+            text.push_str(&format!("[S{n}]\n"));
+        }
+    }
+    let doc = doc(&text);
+    let scan: Vec<(u32, String)> = doc
+        .sections()
+        .iter()
+        .flat_map(|s| s.entries().iter())
+        .filter_map(|e| {
+            let k = known.iter().find(|k| {
+                k.as_bytes() != e.key.as_slice() && k.as_bytes().eq_ignore_ascii_case(&e.key)
+            })?;
+            Some((e.line, format!("{k:?}")))
+        })
+        .collect();
+    let got = crate::coverage::case_warnings(&doc, "rulesmd.ini");
+    assert!(!scan.is_empty());
+    assert_eq!(got.len(), scan.len());
+    for (w, (line, k)) in got.iter().zip(&scan) {
+        assert_eq!(w.line, *line);
+        assert!(
+            w.message.contains(&format!("differs from {k} only")),
+            "{}",
+            w.message
+        );
+    }
+}
+
 /// spec: S-0006 claim 12 and `quirks.bad_language_rules_skips_mode`
 #[test]
 fn failing_language_rules_skip_the_mode_layer() {

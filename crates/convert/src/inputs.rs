@@ -115,7 +115,18 @@ pub async fn read_inputs(
         inputs.mode = read(vfs, m).await;
     }
     for name in REQUIRED_DATABASES {
-        let ok = match read(vfs, name).await {
+        // design: perf (#571): the art database was read above under the same name; not read again
+        let again = if name == ART {
+            None
+        } else {
+            read(vfs, name).await
+        };
+        let file = if name == ART {
+            inputs.art.as_ref()
+        } else {
+            again.as_ref()
+        };
+        let ok = match file {
             Some(f) => !Document::parse(&f.bytes, quirks, &mut Vec::new()).is_empty(),
             None => false,
         };

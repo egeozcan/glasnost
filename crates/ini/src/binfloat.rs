@@ -373,6 +373,50 @@ impl Binary {
         }
     }
 
+    /// Whether the value is NaN.
+    // design: perf (#576)
+    pub fn is_nan(&self) -> bool {
+        self.decode() == Decoded::NaN
+    }
+
+    /// The value with its sign bit cleared.
+    // design: perf (#576)
+    pub fn abs(&self) -> Self {
+        Self {
+            format: self.format,
+            bits: self.bits & !Self::sign_bit(self.format),
+        }
+    }
+
+    /// What [`Binary::to_exact_decimal`] shows of a finite value, without
+    /// writing it out: whether it carries a `-` sign, its integer part
+    /// (capped at `cap`), and whether a fraction other than zero follows.
+    /// `None` for an infinity or NaN.
+    // design: perf (#576)
+    pub fn integer_part(&self, cap: u128) -> Option<(bool, u128, bool)> {
+        let Decoded::Finite { neg, m, e } = self.decode() else {
+            return None;
+        };
+        if m == 0 {
+            return Some((neg, 0, false));
+        }
+        if e >= 0 {
+            let int = if bitlen(u128::from(m)) + e <= 127 {
+                (u128::from(m) << e).min(cap)
+            } else {
+                cap
+            };
+            return Some((neg, int, false));
+        }
+        let k = -e;
+        if k >= 64 {
+            // m < 2^53 <= 2^k: no integer part.
+            return Some((neg, 0, true));
+        }
+        let int = u128::from(m >> k).min(cap);
+        Some((neg, int, m & ((1u64 << k) - 1) != 0))
+    }
+
     /// The exact value as decimal text: `-` for a negative sign (also of
     /// zero), the integer part, and a fraction without trailing zeros.
     /// Infinities are `inf` and `-inf`; NaN is `nan`.

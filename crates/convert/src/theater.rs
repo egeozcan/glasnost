@@ -250,6 +250,10 @@ pub struct TileImages {
     pub variants: Vec<Vec<u8>>,
 }
 
+/// A plain image's tile facts by file name: `None` when the file cannot be
+/// read, else [`tile_info`] of its bytes.
+type InfoOf<'a> = dyn Fn(&[u8]) -> Option<Result<TileInfo, String>> + 'a;
+
 impl Catalogue {
     /// Reads the catalogue from the theater's data document, with the
     /// original's behaviour.
@@ -575,6 +579,17 @@ impl Catalogue {
         images: &[TileImages],
         read: &dyn Fn(&[u8]) -> Option<Vec<u8>>,
     ) -> (TileCatalogue, Vec<String>) {
+        self.tile_catalogue_of(images, &|n| read(n).map(|b| tile_info(&b)))
+    }
+
+    /// [`Catalogue::tile_catalogue`] from each plain image's tile facts
+    /// ([`InfoOf`]):
+    /// `None` when its file cannot be read, else [`tile_info`] of its bytes.
+    fn tile_catalogue_of(
+        &self,
+        images: &[TileImages],
+        info_of: &InfoOf<'_>,
+    ) -> (TileCatalogue, Vec<String>) {
         let mut warnings = Vec::new();
         let mut tiles = Vec::with_capacity(images.len());
         let mut allow_tiberium = Vec::with_capacity(images.len());
@@ -582,7 +597,7 @@ impl Catalogue {
             let mut info = TileInfo::default();
             if let Some(name) = &img.plain {
                 let show = String::from_utf8_lossy(name).into_owned();
-                match read(name).map(|b| tile_info(&b)) {
+                match info_of(name) {
                     Some(Ok(mut i)) => {
                         // spec: S-0106 Edge cases (a slope code outside 0 … 20: the cell is flat and the importer warns about the tile)
                         let bad: Vec<String> = i
@@ -641,18 +656,21 @@ impl Catalogue {
     /// game's search order (S-0005).
     pub async fn tile_catalogue_from(&self, vfs: &Vfs) -> (TileCatalogue, Vec<String>) {
         let images = self.images(&|n| vfs.resolve_bytes(n).is_some());
-        let mut bytes: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
+        // design: perf (#578): each tile file is parsed as it is read and only
+        // its facts are kept, not every file's bytes until the end (and a
+        // copy of them per tile)
+        let mut infos: BTreeMap<Vec<u8>, Result<TileInfo, String>> = BTreeMap::new();
         for name in images.iter().filter_map(|i| i.plain.as_ref()) {
-            if bytes.contains_key(name) {
+            if infos.contains_key(name) {
                 continue;
             }
             if let Some(r) = vfs.resolve_bytes(name)
                 && let Ok(b) = vfs.read_resolved(&r).await
             {
-                bytes.insert(name.clone(), b);
+                infos.insert(name.clone(), tile_info(&b));
             }
         }
-        self.tile_catalogue(&images, &|n| bytes.get(n).cloned())
+        self.tile_catalogue_of(&images, &|n| infos.get(n).cloned())
     }
 }
 

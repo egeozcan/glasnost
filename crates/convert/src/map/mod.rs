@@ -1574,6 +1574,20 @@ pub fn list_facts(doc: &Document, quirks: MapQuirks) -> ListFacts {
     }
 }
 
+/// The theater of `doc` as [`decode`] gives it (S-0009 Import mapping and
+/// Edge cases: absent or unknown is temperate), without decoding the rest
+/// of the map; the unknown-theater warning is not kept.
+// design: perf (#570)
+pub fn theater_of(doc: &Document) -> Theater {
+    let ctx = DecodeContext::default();
+    Decoder {
+        doc,
+        ctx: &ctx,
+        warnings: Vec::new(),
+    }
+    .theater()
+}
+
 pub mod synth;
 #[cfg(test)]
 mod tests;

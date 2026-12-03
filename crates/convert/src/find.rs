@@ -29,6 +29,17 @@ pub struct Listing {
 /// Every map in `vfs`, in archive and entry order. Nested archives are not
 /// themselves read as maps.
 pub async fn find_maps(vfs: &Vfs) -> Vec<Listing> {
+    find_maps_with(vfs, |_, _, _| {}).await
+}
+
+/// [`find_maps`], handing `visit` each listing with the file's bytes and
+/// its parsed document as they are found, so a caller that needs them does
+/// not read and parse the map again.
+// design: perf (#568)
+pub async fn find_maps_with(
+    vfs: &Vfs,
+    mut visit: impl FnMut(&Listing, &[u8], &Document),
+) -> Vec<Listing> {
     let nested: std::collections::BTreeSet<(ArchiveId, u32)> =
         vfs.archives().iter().filter_map(|a| a.parent).collect();
     let mut out = Vec::new();
@@ -74,13 +85,15 @@ pub async fn find_maps(vfs: &Vfs) -> Vec<Listing> {
                     None => format!("{} #{}", archive.name, out.len()),
                 };
             }
-            out.push(Listing {
+            let listing = Listing {
                 file,
                 archive: archive.name.clone(),
                 name,
                 theater: text(b"Map", b"Theater"),
                 multiplayer: wp(b"0") && wp(b"1"),
-            });
+            };
+            visit(&listing, &bytes, &doc);
+            out.push(listing);
         }
     }
     out

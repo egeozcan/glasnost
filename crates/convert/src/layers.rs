@@ -345,7 +345,7 @@ pub struct ColourDef {
 pub type ColourAddEntry = ([u8; 3], Option<(usize, u32)>);
 
 /// An importer warning (glossary, *importer warning*).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Warning {
     /// File (with its archive), as in [`Layer::file`].
     pub file: String,
@@ -749,6 +749,7 @@ pub fn apply_in(
         rule: layers
             .first()
             .is_none_or(|l| l.doc.quirks().decimal_conversion_rounding),
+        names: BTreeMap::new(),
     };
     for (li, layer) in layers.iter().enumerate() {
         if li == 0 && game == GameKind::Skirmish {
@@ -815,9 +816,15 @@ struct Run<'a> {
     /// layers' ini switches: on, decimal text converts by claim 6's rule;
     /// off, correctly rounded.
     rule: bool,
+    /// Per kind, each ASCII upper-cased stored name and the first type
+    /// that has it: the type a case-folded scan of the registry finds
+    /// first. Only [`Run::create`] adds types, and stored names never
+    /// change.
+    // design: perf (#574)
+    names: BTreeMap<Kind, BTreeMap<Vec<u8>, usize>>,
 }
 
-impl Run<'_> {
+impl<'a> Run<'a> {
     fn warn(&mut self, layer: usize, line: u32, message: String) {
         let file = self
             .out
@@ -849,14 +856,23 @@ impl Run<'_> {
             // spec: S-0004 claim 8 (switch off: names truncated before every comparison)
             &name[..name.len().min(STORED_NAME_MAX)]
         };
-        self.reg(kind)
-            .iter()
-            .position(|t| value::type_name_eq(&t.name, probe))
+        // design: perf (#574): the name index gives the first type a
+        // case-folded scan of the registry finds
+        self.names
+            .get(&kind)?
+            .get(&probe.to_ascii_uppercase())
+            .copied()
     }
 
     fn create(&mut self, kind: Kind, name: &[u8], layer: usize, how: How) -> usize {
         // spec: S-0004 claim 5 (a type stores at most the first 24 bytes of its name)
         let stored = name[..name.len().min(STORED_NAME_MAX)].to_vec();
+        let at = self.reg(kind).len();
+        self.names
+            .entry(kind)
+            .or_default()
+            .entry(stored.to_ascii_uppercase())
+            .or_insert(at);
         let reg = self.reg_mut(kind);
         reg.push(TypeRec {
             name: stored,
@@ -920,16 +936,16 @@ impl Run<'_> {
             let (kind, i) = self.pending[next];
             next += 1;
             let name = self.reg(kind)[i].name.clone();
+            // design: perf (#574): the sections are borrowed, not copied
             if kind == Kind::Animations {
-                if let Some(section) = self.art.section(&name) {
-                    let section = section.clone();
-                    self.read(kind, i, &section, self.art_layer);
+                let art = self.art;
+                if let Some(section) = art.section(&name) {
+                    self.read(kind, i, section, self.art_layer);
                     self.reg_mut(kind)[i].reads.push(li);
                 }
             } else if let Some(si) = doc.section_index(&name) {
                 type_sections.insert(si);
-                let section = doc.sections()[si].clone();
-                self.read(kind, i, &section, li);
+                self.read(kind, i, &doc.sections()[si], li);
             }
         }
         self.pending.clear();
@@ -971,8 +987,7 @@ impl Run<'_> {
                 let name = self.reg(Kind::Warheads)[i].name.clone();
                 if let Some(si) = doc.section_index(&name) {
                     type_sections.insert(si);
-                    let section = doc.sections()[si].clone();
-                    self.read(Kind::Warheads, i, &section, li);
+                    self.read(Kind::Warheads, i, &doc.sections()[si], li);
                 }
             }
             self.drain_pending(li, doc, &mut type_sections);
@@ -1101,16 +1116,16 @@ impl Run<'_> {
             let name = self.reg(kind)[i].name.clone();
             if kind == Kind::Animations {
                 // spec: S-0006 claim 8 (animations read the art database in every layer)
-                if let Some(section) = self.art.section(&name) {
-                    let section = section.clone();
-                    self.read(kind, i, &section, self.art_layer);
+                // design: perf (#574): the sections are borrowed, not copied
+                let art = self.art;
+                if let Some(section) = art.section(&name) {
+                    self.read(kind, i, section, self.art_layer);
                     self.reg_mut(kind)[i].reads.push(li);
                 }
             } else if let Some(si) = doc.section_index(&name) {
                 // spec: S-0004 claim 7 (the section named exactly as the stored name)
                 type_sections.insert(si);
-                let section = doc.sections()[si].clone();
-                self.read(kind, i, &section, li);
+                self.read(kind, i, &doc.sections()[si], li);
             }
             i += 1;
         }
@@ -1204,7 +1219,7 @@ impl Run<'_> {
         let art_section = self.art_reference_section(kind, index, hist);
         for f in refs::type_fields(kind) {
             let (src, src_layer) = if f.art {
-                match &art_section {
+                match art_section {
                     Some(a) => (a, self.art_layer),
                     None => continue,
                 }
@@ -1258,7 +1273,7 @@ impl Run<'_> {
     /// references come from at its type read of layer `li` (S-0004 claim
     /// 14, S-0007 claim 33). `None` for other kinds, and for a projectile
     /// whose section of this layer gives no image or an empty one.
-    fn art_reference_section(&self, kind: Kind, index: usize, li: usize) -> Option<Section> {
+    fn art_reference_section(&self, kind: Kind, index: usize, li: usize) -> Option<&'a Section> {
         let t = &self.reg(kind)[index];
         let image = match kind {
             Kind::Buildings | Kind::Aircraft => {
@@ -1274,7 +1289,8 @@ impl Run<'_> {
             Kind::Projectiles => projectile_trailer_image(t, li)?.to_vec(),
             _ => return None,
         };
-        self.art.section(&image).cloned()
+        // design: perf (#574): a borrow of the art database, not a copy
+        self.art.section(&image)
     }
 
     /// One creating field's value (S-0004 claim 13): cut to the field's
@@ -1513,7 +1529,7 @@ impl Run<'_> {
         let Some(section) = doc.section(g.section.as_bytes()) else {
             return;
         };
-        let section = section.clone();
+        // design: perf (#574): the section is borrowed, not copied
         for f in g.fields {
             let Some(entry) = section.get(f.key.as_bytes()) else {
                 continue;
@@ -1655,8 +1671,7 @@ impl Run<'_> {
             // spec: S-0004 claim 10 (each named tiberium reads its section at once)
             if let Some(si) = doc.section_index(&tname) {
                 type_sections.insert(si);
-                let section = doc.sections()[si].clone();
-                self.read(Kind::Tiberiums, index, &section, li);
+                self.read(Kind::Tiberiums, index, &doc.sections()[si], li);
             }
         }
     }
@@ -2008,4 +2023,97 @@ pub fn tiberium_key(key: &[u8]) -> i32 {
         d = d.wrapping_mul(10).wrapping_add(u32::from(b - b'0'));
     }
     (if neg { d.wrapping_neg() } else { d }) as i32
+}
+
+#[cfg(test)]
+mod find_index_tests {
+    use super::*;
+
+    fn run(art: &Document, long_name_duplicates: bool) -> Run<'_> {
+        let mut out = Outcome::default();
+        for k in Kind::all() {
+            out.registries.insert(k, Vec::new());
+        }
+        Run {
+            out,
+            quirks: LayerQuirks {
+                long_name_duplicates,
+                ..LayerQuirks::default()
+            },
+            art,
+            select: ArtSelect::default(),
+            art_layer: 0,
+            pending: Vec::new(),
+            layer_now: 0,
+            phase: Phase::Early,
+            origin: BTreeMap::new(),
+            map_only_colour_add: false,
+            untrimmed: false,
+            rule: true,
+            names: BTreeMap::new(),
+        }
+    }
+
+    /// design: perf (#574); spec: S-0003 claim 14 (ASCII case folding), S-0004 claims 5 and 8 (stored names cut to 24 bytes; with the switch off a name is cut before every comparison): the name index finds the type a scan of the registry finds first
+    #[test]
+    fn the_name_index_finds_what_a_scan_finds() {
+        let art = Document::parse(b"", glasnost_ini::Quirks::default(), &mut Vec::new());
+        let long = "ABCDEFGHIJKLMNOPQRSTUVWXyz";
+        let names = [
+            "Alpha",
+            "ALPHA",
+            "beta",
+            long,
+            "abcdefghijklmnopqrstuvwx",
+            "Gamma",
+            "alpha",
+            "",
+            "Beta",
+        ];
+        let probes = [
+            "alpha",
+            "Alpha",
+            "BETA",
+            "gamma",
+            "delta",
+            "",
+            long,
+            "abcdefghijklmnopqrstuvwxYZ",
+            "abcdefghijklmnopqrstuvwx",
+            "abcdefghijklmnopqrstuvw",
+        ];
+        for switch in [true, false] {
+            let mut r = run(&art, switch);
+            for (n, name) in names.iter().enumerate() {
+                // Created by name regardless of a match, so duplicates enter the registry.
+                let kind = if n % 2 == 0 {
+                    Kind::Vehicles
+                } else {
+                    Kind::Infantry
+                };
+                r.create(kind, name.as_bytes(), 0, How::List);
+                r.create(Kind::Weapons, name.as_bytes(), 0, How::List);
+                for kind in [
+                    Kind::Vehicles,
+                    Kind::Infantry,
+                    Kind::Weapons,
+                    Kind::Warheads,
+                ] {
+                    for p in probes {
+                        let p = p.as_bytes();
+                        let cut = if switch {
+                            p
+                        } else {
+                            &p[..p.len().min(STORED_NAME_MAX)]
+                        };
+                        let scan = r
+                            .reg(kind)
+                            .iter()
+                            .position(|t| value::type_name_eq(&t.name, cut));
+                        assert_eq!(r.find(kind, p), scan, "{switch} {kind:?} {:?}", show(p));
+                    }
+                }
+            }
+        }
+    }
 }

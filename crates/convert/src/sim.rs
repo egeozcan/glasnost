@@ -12,7 +12,7 @@
 //! `-?digits[.digits][e±digits][%]` that reads as S-0003 reads the stored
 //! text ([`decimal_text`]).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use glasnost_ini::value::{self, Decimal as IniDecimal, DecimalField};
 use glasnost_ini::{Document, Quirks as IniQuirks, Section};
@@ -1148,6 +1148,41 @@ impl SimQuirks {
 struct Builder<'a> {
     i: SimInputs<'a>,
     warnings: Vec<Warning>,
+    /// The warnings in `warnings`, for the once-only check of `warn`.
+    // design: perf (#571)
+    seen: BTreeSet<Warning>,
+    /// The game-wide default coefficients read so far, by key and layer.
+    // design: perf (#576)
+    coefficient_defaults: BTreeMap<(&'static str, Option<usize>), String>,
+    /// Each kind's type keys and name index, built once: the registries do
+    /// not change while the builder runs.
+    // design: perf (#569)
+    keys: BTreeMap<Kind, KindKeys>,
+}
+
+/// A kind's type keys ([`type_keys`]) and, by ASCII upper-cased stored name,
+/// the first type that the name finds (S-0003 claim 14: ASCII case folding).
+struct KindKeys {
+    keys: Vec<String>,
+    first: BTreeMap<Vec<u8>, usize>,
+}
+
+impl KindKeys {
+    fn new(reg: &[TypeRec]) -> Self {
+        let mut first = BTreeMap::new();
+        for (i, t) in reg.iter().enumerate() {
+            first.entry(t.name.to_ascii_uppercase()).or_insert(i);
+        }
+        Self {
+            keys: type_keys(reg),
+            first,
+        }
+    }
+
+    /// The registration index of the first type `name` finds.
+    fn index(&self, name: &[u8]) -> Option<usize> {
+        self.first.get(&name.to_ascii_uppercase()).copied()
+    }
 }
 
 /// One record being built.
@@ -1241,7 +1276,7 @@ fn int_node(v: i32) -> Node {
     jsonc::integer(i128::from(v))
 }
 
-impl Builder<'_> {
+impl<'a> Builder<'a> {
     fn file(&self, layer: usize) -> String {
         self.i
             .outcome
@@ -1258,7 +1293,8 @@ impl Builder<'_> {
             message,
         };
         // The same art section is read again at each type read: warn once.
-        if !self.warnings.contains(&w) {
+        // design: perf (#571): a set of the warnings given, not a scan
+        if self.seen.insert(w.clone()) {
             self.warnings.push(w);
         }
     }
@@ -1907,11 +1943,8 @@ impl Builder<'_> {
     /// The key of the type of `kind` that `name` names (S-0003 claim 14:
     /// ASCII case folding), if any.
     fn type_key(&self, kind: Kind, name: &[u8]) -> Option<String> {
-        let reg = self.i.outcome.registries.get(&kind)?;
-        let i = reg
-            .iter()
-            .position(|t| value::type_name_eq(&t.name, name))?;
-        type_keys(reg).get(i).cloned()
+        let k = self.keys.get(&kind)?;
+        k.keys.get(k.index(name)?).cloned()
     }
 
     /// The locomotor field (S-0207 claim 14): a class identifier of table
@@ -2328,7 +2361,7 @@ impl Builder<'_> {
             // spec: S-0202 Import mapping (NumParticles: an integer count; absent 0)
             rec.put("num_particles", int_node(n));
         }
-        self.bouncing_fields(rec, t, &sec);
+        self.bouncing_fields(rec, t, sec);
     }
 
     /// An animation type's bouncing-animation and trailer keys (S-0319
@@ -2863,8 +2896,9 @@ impl Builder<'_> {
         out
     }
 
-    fn art_section(&self, name: &[u8]) -> Option<Section> {
-        self.i.art.section(name).cloned()
+    fn art_section(&self, name: &[u8]) -> Option<&'a Section> {
+        // design: perf (#574): a borrow of the art database, not a copy
+        self.i.art.section(name)
     }
 
     /// Art fields of an infantry type (S-0107 Import mapping), from its art
@@ -3152,9 +3186,18 @@ pub fn parse_sequence_entry(text: &[u8], case_sensitive: bool) -> (SequenceValue
 /// Builds the `sim` object of the converted tree and the importer warnings
 /// its reading raises.
 pub fn build(inputs: SimInputs<'_>) -> (Node, Vec<Warning>) {
+    let keys = inputs
+        .outcome
+        .registries
+        .iter()
+        .map(|(k, reg)| (*k, KindKeys::new(reg)))
+        .collect();
     Builder {
         i: inputs,
         warnings: Vec::new(),
+        seen: BTreeSet::new(),
+        coefficient_defaults: BTreeMap::new(),
+        keys,
     }
     .build()
 }

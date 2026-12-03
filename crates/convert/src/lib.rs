@@ -39,6 +39,8 @@ mod turrets_tests;
 #[cfg(test)]
 mod refs_tests;
 
+use std::collections::BTreeMap;
+
 use glasnost_ini::{Document, Quirks as IniQuirks};
 use glasnost_rules::jsonc::Node;
 use glasnost_rules::resolve::Provenance;
@@ -114,9 +116,9 @@ pub async fn import(vfs: &mut Vfs, options: &ImportOptions) -> Import {
         inputs::read_inputs(vfs, mode_name.as_deref(), options.map.clone(), options.ini).await;
     inputs.mode_name = mode_name;
     inputs.mode_warnings = mode_warnings;
-    let mut import = convert(&inputs, options);
+    let (mut import, art_doc) = convert_with_art(&inputs, options);
     if let Some(theater) = options.theater {
-        look_up_art(vfs, options, theater, &mut import, &inputs).await;
+        look_up_art(vfs, options, theater, &mut import, &inputs, &art_doc).await;
     }
     import
 }
@@ -198,6 +200,7 @@ async fn look_up_art(
     theater: Theater,
     import: &mut Import,
     inputs: &Inputs,
+    art_doc: &Document,
 ) {
     let countries = &import.outcome.registries[&kinds::Kind::Countries];
     let chosen = options.country.as_ref().and_then(|c| {
@@ -218,23 +221,29 @@ async fn look_up_art(
                 .into(),
         );
     }
-    let art_doc = match &inputs.art {
-        Some(f) => Document::parse(&f.bytes, options.ini, &mut Vec::new()),
-        None => Document::empty(options.ini),
-    };
+    // design: perf (#571): the art database as convert parsed it (the same
+    // bytes and switches), not a third parse
     // First pass: which model and motion files are asked for.
     let mut files = VfsFiles {
         vfs,
         valid: Default::default(),
         asked: Default::default(),
     };
-    let _ = art::lookup(&import.outcome, &art_doc, theater, &files, &options.art);
+    let _ = art::lookup(&import.outcome, art_doc, theater, &files, &options.art);
     let asked: Vec<Vec<u8>> = files.asked.borrow().iter().cloned().collect();
+    // design: perf (#572): each model's section count, by the exact name
+    // it was read under, so the voxel-animation pass below does not read
+    // and parse the same model again (None: unresolved, unread or rejected)
+    let mut models: BTreeMap<Vec<u8>, Option<usize>> = BTreeMap::new();
     for name in asked {
         let ok = match files.vfs.resolve_bytes(&name) {
             Some(r) => match files.vfs.read_resolved(&r).await {
                 Ok(bytes) if name.to_ascii_lowercase().ends_with(b".vxl") => {
-                    glasnost_fmt::vxl::Vxl::parse(&bytes).is_ok()
+                    let limbs = glasnost_fmt::vxl::Vxl::parse(&bytes)
+                        .ok()
+                        .map(|v| v.limbs.len());
+                    models.insert(name.clone(), limbs);
+                    limbs.is_some()
                 }
                 Ok(bytes) => glasnost_fmt::hva::Hva::parse(&bytes).is_ok(),
                 Err(_) => false,
@@ -244,42 +253,37 @@ async fn look_up_art(
         files.valid.insert(name, ok);
     }
     // Second pass with the files' validity known.
-    let (mut arts, notes) = art::lookup(&import.outcome, &art_doc, theater, &files, &options.art);
+    let (mut arts, notes) = art::lookup(&import.outcome, art_doc, theater, &files, &options.art);
+    // design: perf (#572): each sprite's frame count and canvas height, by
+    // file name, read and parsed once for the three passes below (None:
+    // unresolved, unread or rejected by the parse)
+    let mut sprites: BTreeMap<Vec<u8>, Option<(i32, i32)>> = BTreeMap::new();
     // spec: S-0108 claim 5 (the construction range is set when the build-up sprite is loaded: n = ⌊N_b / 2⌋ from its image-frame count)
     for a in arts.values_mut() {
         let Some(f) = a.building_sprites.get("buildup") else {
             continue;
         };
-        let Some(r) = vfs.resolve_bytes(f) else {
-            continue;
-        };
-        if let Ok(bytes) = vfs.read_resolved(&r).await
-            && let Ok(shp) = glasnost_fmt::shp::Shp::parse(&bytes)
-        {
-            a.buildup_frames = Some(i32::try_from(shp.frames.len()).unwrap_or(i32::MAX));
+        if let Some((frames, _)) = sprite_facts(vfs, &mut sprites, f).await {
+            a.buildup_frames = Some(frames);
         }
     }
     // spec: S-0109 claim 25 (μ = ⌊n / 2⌋ from the image-frame count n of the sprite of the last sprite-found moment)
     for a in arts.values_mut() {
-        let Some(r) = a.middle_sprite.as_ref().and_then(|f| vfs.resolve_bytes(f)) else {
+        let Some(f) = a.middle_sprite.as_ref() else {
             continue;
         };
-        if let Ok(bytes) = vfs.read_resolved(&r).await
-            && let Ok(shp) = glasnost_fmt::shp::Shp::parse(&bytes)
-        {
-            a.middle_sprite_frames = Some(i32::try_from(shp.frames.len()).unwrap_or(i32::MAX));
+        if let Some((frames, _)) = sprite_facts(vfs, &mut sprites, f).await {
+            a.middle_sprite_frames = Some(frames);
         }
     }
     // spec: S-0513 claim 46 and F4 (the animation's current image: its frame count F and its header's canvas height H, not a frame's stored rectangle)
     for a in arts.values_mut() {
-        let Some(r) = a.sprite.as_ref().and_then(|f| vfs.resolve_bytes(f)) else {
+        let Some(f) = a.sprite.as_ref() else {
             continue;
         };
-        if let Ok(bytes) = vfs.read_resolved(&r).await
-            && let Ok(shp) = glasnost_fmt::shp::Shp::parse(&bytes)
-        {
-            a.sprite_frames = Some(i32::try_from(shp.frames.len()).unwrap_or(i32::MAX));
-            a.sprite_height = Some(i32::from(shp.height));
+        if let Some((frames, height)) = sprite_facts(vfs, &mut sprites, f).await {
+            a.sprite_frames = Some(frames);
+            a.sprite_height = Some(height);
         }
     }
     // spec: S-0317 claim 23 (a piece draws one section of its own model; the importer warns for an index outside the model's sections)
@@ -287,7 +291,16 @@ async fn look_up_art(
         if *kind != kinds::Kind::VoxelAnimations {
             continue;
         }
-        let Some(r) = a.voxels.get("body").and_then(|f| vfs.resolve_bytes(f)) else {
+        let Some(f) = a.voxels.get("body") else {
+            continue;
+        };
+        if let Some(known) = models.get(f) {
+            if let Some(n) = known {
+                a.voxel_sections = Some(*n);
+            }
+            continue;
+        }
+        let Some(r) = vfs.resolve_bytes(f) else {
             continue;
         };
         if let Ok(bytes) = vfs.read_resolved(&r).await
@@ -321,7 +334,7 @@ async fn look_up_art(
     // The art-dependent simulation fields, now with each type's art (S-0007).
     let (sim_node, sim_warnings) = sim::build(sim::SimInputs {
         outcome: &import.outcome,
-        art: &art_doc,
+        art: art_doc,
         arts: Some(&arts),
         quirks: &options.quirks,
         art_quirks: &options.art,
@@ -329,12 +342,40 @@ async fn look_up_art(
         sim_quirks: &options.sim,
     });
     sim::attach(&mut import.tree, sim_node);
+    // design: perf (#571): a set of the warnings held, not a scan per warning
+    let mut held: std::collections::BTreeSet<Warning> = import.warnings.iter().cloned().collect();
     for w in sim_warnings {
-        if !import.warnings.contains(&w) {
+        if held.insert(w.clone()) {
             import.warnings.push(w);
         }
     }
     import.arts = arts;
+}
+
+/// The frame count and canvas height of the sprite file `name`, once per
+/// name: `None` when it does not resolve, cannot be read or its parse
+/// rejects it.
+// design: perf (#572)
+async fn sprite_facts(
+    vfs: &Vfs,
+    cache: &mut BTreeMap<Vec<u8>, Option<(i32, i32)>>,
+    name: &[u8],
+) -> Option<(i32, i32)> {
+    if let Some(known) = cache.get(name) {
+        return *known;
+    }
+    let mut facts = None;
+    if let Some(r) = vfs.resolve_bytes(name)
+        && let Ok(bytes) = vfs.read_resolved(&r).await
+        && let Ok(shp) = glasnost_fmt::shp::Shp::parse(&bytes)
+    {
+        facts = Some((
+            i32::try_from(shp.frames.len()).unwrap_or(i32::MAX),
+            i32::from(shp.height),
+        ));
+    }
+    cache.insert(name.to_vec(), facts);
+    facts
 }
 
 /// The turret table of every vehicle type that has one with an entry set
@@ -365,6 +406,12 @@ fn empty_layer(role: Role, file: &str, quirks: IniQuirks) -> Layer {
 /// The synchronous part of [`import`]: layers, tree and coverage from
 /// files already read.
 pub fn convert(inputs: &Inputs, options: &ImportOptions) -> Import {
+    convert_with_art(inputs, options).0
+}
+
+/// [`convert`], with the art database it parsed, for the art lookup.
+// design: perf (#571)
+fn convert_with_art(inputs: &Inputs, options: &ImportOptions) -> (Import, Document) {
     let q = options.ini;
     let mut ini_warnings = Vec::new();
     let mut errors = Vec::new();
@@ -574,7 +621,7 @@ pub fn convert(inputs: &Inputs, options: &ImportOptions) -> Import {
     let coverage = base_doc
         .map(|b| coverage::rows(b, &art, &outcome))
         .unwrap_or_default();
-    Import {
+    let import = Import {
         outcome,
         tree,
         provenance,
@@ -584,7 +631,8 @@ pub fn convert(inputs: &Inputs, options: &ImportOptions) -> Import {
         arts: Default::default(),
         art_file: inputs.art.clone(),
         turret_tables,
-    }
+    };
+    (import, art)
 }
 
 fn q_named(q: &IniQuirks) -> [(&'static str, bool); 7] {
