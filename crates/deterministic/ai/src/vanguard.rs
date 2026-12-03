@@ -1317,28 +1317,27 @@ impl Vanguard {
             return;
         }
         // Precompute enemy AA positions from seen_enemies only.
+        // design: perf (#545) the answer is kept per type for the call
+        let mut aa_types: BTreeMap<TypeRef, bool> = BTreeMap::new();
         let aa_cells: Vec<CellXY> = enemies
             .iter()
             .filter_map(|&(e, c)| {
                 let o = w.obj(e)?;
-                can_hit_any_air(w, tech::type_of(o)).then_some(c)
+                let t = tech::type_of(o);
+                (*aa_types
+                    .entry(t)
+                    .or_insert_with(|| can_hit_any_air(w, t)))
+                .then_some(c)
             })
             .collect();
-        for id in air_units {
-            let Some(at) = w.obj(id).map(|o| o.pos.cell()) else {
-                continue;
-            };
-            let best = enemies
-                .iter()
-                .copied()
-                .filter(|&(e, _)| can_attack(w, id, e))
-                .max_by_key(|&(e, c)| {
-                    let Some(eo) = w.obj(e) else {
-                        return (i64::MIN, std::cmp::Reverse(e));
-                    };
-                    let tr = tech::type_of(eo);
-                    let role = scripted::role_of(w, tr);
-                    let base_pri: i64 = match (eo.kind, role) {
+        // design: perf (#545) each enemy's score but the distance term, taken once per call (`None`: no object, scored i64::MIN)
+        let fixed: Vec<Option<i64>> = enemies
+            .iter()
+            .map(|&(e, c)| {
+                let eo = w.obj(e)?;
+                let tr = tech::type_of(eo);
+                let role = scripted::role_of(w, tr);
+                let base_pri: i64 = match (eo.kind, role) {
                         // nocite: design: own AI (Vanguard): aircraft ROI target tiers
                         (_, Some(Role::Harvester)) => 9000,
                         (Kind::Vehicle, Some(Role::Army)) => {
@@ -1357,15 +1356,35 @@ impl Vanguard {
                         (Kind::Building, _) => 3000, // nocite: design: own AI (Vanguard)
                         _ => 1500 + worth(w, e),     // nocite: design: own AI (Vanguard)
                     };
-                    // Penalize targets surrounded by seen AA within 8 cells.
-                    // nocite: design: own AI (Vanguard): AA avoidance radius 8
-                    let aa_near = aa_cells.iter().filter(|&&ac| dist2(ac, c) <= 64).count() as i64;
-                    let dist = dist2(c, at).isqrt();
-                    // nocite: design: own AI (Vanguard): AA penalty 900, travel distance penalty 40/cell
-                    let score = base_pri - aa_near * 900 - dist * 40;
-                    (score, std::cmp::Reverse(e))
-                });
-            let Some((target, _)) = best else { continue };
+                // Penalize targets surrounded by seen AA within 8 cells.
+                // nocite: design: own AI (Vanguard): AA avoidance radius 8
+                let aa_near = aa_cells.iter().filter(|&&ac| dist2(ac, c) <= 64).count() as i64;
+                // nocite: design: own AI (Vanguard): AA penalty 900
+                Some(base_pri - aa_near * 900)
+            })
+            .collect();
+        for id in air_units {
+            let Some(at) = w.obj(id).map(|o| o.pos.cell()) else {
+                continue;
+            };
+            // The keys of max_by_key over the enemies it can attack: the
+            // greatest key wins, and the keys differ (by enemy id).
+            let mut keyed: Vec<((i64, std::cmp::Reverse<ObjectId>), ObjectId)> = enemies
+                .iter()
+                .zip(&fixed)
+                .map(|(&(e, c), f)| {
+                    let score = f.map_or(i64::MIN, |f| {
+                        let dist = dist2(c, at).isqrt();
+                        // nocite: design: own AI (Vanguard): travel distance penalty 40/cell
+                        f - dist * 40
+                    });
+                    ((score, std::cmp::Reverse(e)), e)
+                })
+                .collect();
+            // design: perf (#545) the attack test is asked from the best key down and stops at the first that passes: the same pick as the maximum over those that pass
+            keyed.sort_by(|a, b| b.0.cmp(&a.0));
+            let best = keyed.iter().find(|&&(_, e)| can_attack(w, id, e));
+            let Some(&(_, target)) = best else { continue };
             let order = Order::Behaviour {
                 actor: id,
                 behaviour: Behaviour::Attack,

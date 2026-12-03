@@ -66,19 +66,35 @@ fn combat_of(w: &World, t: TypeRef) -> Option<&glasnost_sim::combat::data::TypeC
 
 /// The weapon slots of type `t`: the ordinary ones, and with `elite` the
 /// elite ones too.
-fn slots(w: &World, t: TypeRef, elite: bool) -> Vec<WeaponId> {
-    combat_of(w, t)
-        .map(|tc| {
-            let none = [None; 0];
-            let elite_slots: &[Option<WeaponId>] = if elite { &tc.elite_slots } else { &none };
-            tc.slots
-                .iter()
-                .chain(elite_slots)
-                .flatten()
-                .copied()
-                .collect()
-        })
-        .unwrap_or_default()
+// design: perf (#545) an iterator over the slots, not a new list on every ask
+fn slots(w: &World, t: TypeRef, elite: bool) -> impl Iterator<Item = WeaponId> + '_ {
+    combat_of(w, t).into_iter().flat_map(move |tc| {
+        let none: &[Option<WeaponId>] = &[];
+        let elite_slots: &[Option<WeaponId>] = if elite { &tc.elite_slots } else { none };
+        tc.slots.iter().chain(elite_slots).flatten().copied()
+    })
+}
+
+/// The weapons [`air_slots`] answers: at most two named, or every
+/// ordinary slot ([`slots`]).
+// design: perf (#545) no list is made for the one or two weapons of the common rows
+enum AirSlots {
+    Named([Option<WeaponId>; 2]),
+    Every,
+}
+
+impl AirSlots {
+    fn one(x: Option<WeaponId>) -> Self {
+        AirSlots::Named([x, None])
+    }
+
+    /// Whether any of the weapons passes `f`, in slot order.
+    fn any(self, w: &World, t: TypeRef, mut f: impl FnMut(WeaponId) -> bool) -> bool {
+        match self {
+            AirSlots::Named(x) => x.into_iter().flatten().any(f),
+            AirSlots::Every => slots(w, t, false).any(&mut f),
+        }
+    }
 }
 
 /// The ordinary weapons a new object of type `t` could fire at an object
@@ -95,53 +111,53 @@ fn slots(w: &World, t: TypeRef, elite: bool) -> Vec<WeaponId> {
 /// overpowered (rows 2, 4 and 10); the target is no building, cell or
 /// water target (rows 7, 11, 13, 14 and 17, S-0308 Terms: a water target
 /// is not in the air).
-fn air_slots(w: &World, t: TypeRef, armour: usize) -> Vec<WeaponId> {
+fn air_slots(w: &World, t: TypeRef, armour: usize) -> AirSlots {
     let r = w.rules();
     let Some(tc) = combat_of(w, t) else {
-        return Vec::new();
+        return AirSlots::one(None);
     };
     let (p, s) = (tc.slots[0], tc.slots[1]);
     // spec: S-0308 claim 8 (a deploy-fire infantry type not deploying and in no open-topped transport: slot 0)
     if t.kind == Kind::Infantry && tc.deploy_fire {
-        return p.into_iter().collect();
+        return AirSlots::one(p);
     }
     // spec: S-0308 table P rows 1 and 5 (a switching or gattling type: its weapon number or stage, the object's own state)
     if tc.multi_weapon {
-        return slots(w, t, false);
+        return AirSlots::Every;
     }
     // spec: S-0308 claim 4 and table P row 3 (slot 0 or 1 empty, or a never-use secondary: 0)
     let (Some(pw), Some(sw)) = (p, s) else {
-        return p.into_iter().collect();
+        return AirSlots::one(p);
     };
     if r.combat.weapon(sw).never_use {
-        return vec![pw];
+        return AirSlots::one(Some(pw));
     }
     let warhead = |x: WeaponId| r.combat.warhead_of(x);
     // spec: S-0308 table P row 6 (an airstrike secondary: 0 against a target that is not a building)
     if warhead(sw).is_some_and(|h| h.airstrike) {
-        return vec![pw];
+        return AirSlots::one(Some(pw));
     }
     // spec: S-0308 table P row 8 (a draining secondary: 1 while the firer drains nothing, the object's own state)
     if r.combat.weapon(sw).drain {
-        return vec![pw, sw];
+        return AirSlots::Named([Some(pw), Some(sw)]);
     }
     let zero =
         |x: WeaponId| warhead(x).is_some_and(|h| h.versus(armour).eq_num(Default::default()));
     // spec: S-0308 table P row 15 (the secondary's versus value is zero: 0)
     if zero(sw) {
-        return vec![pw];
+        return AirSlots::one(Some(pw));
     }
     // spec: S-0308 table P row 16 (the primary's versus value is zero: 1)
     if zero(pw) {
-        return vec![sw];
+        return AirSlots::one(Some(sw));
     }
     let aa = |x: WeaponId| r.combat.projectile_of(x).is_some_and(|p| p.aa);
     // spec: S-0308 table P row 19 (airborne and an anti-air secondary: 1; quirks.secondary_wins_against_air off: only when the primary is not anti-air)
     if aa(sw) && (r.quirks.secondary_wins_against_air || !aa(pw)) {
-        return vec![sw];
+        return AirSlots::one(Some(sw));
     }
     // spec: S-0308 table P row 20 (otherwise 0)
-    vec![pw]
+    AirSlots::one(Some(pw))
 }
 
 /// Whether a new object of type `t` can hit an object of armour class
@@ -156,9 +172,7 @@ fn air_slots(w: &World, t: TypeRef, armour: usize) -> Vec<WeaponId> {
 /// weapon choice never takes against the air (M8 step B6).
 pub fn hits_air(w: &World, t: TypeRef, armour: usize) -> bool {
     // spec: S-0311 claims 6 and 11 and S-0308 claim 2 (a produced object is not elite and uses its ordinary slots), S-0308 claims 4 and 8 and table P (the slot it chooses against the air)
-    air_slots(w, t, armour)
-        .into_iter()
-        .any(|wp| weapon_hits_air(w, wp, armour))
+    air_slots(w, t, armour).any(w, t, |wp| weapon_hits_air(w, wp, armour))
 }
 
 /// Whether weapon `wp` can hit an object of armour class `armour` in the
@@ -180,9 +194,7 @@ pub(crate) fn weapon_hits_air(w: &World, wp: WeaponId, armour: usize) -> bool {
 /// first sift of the objects on the map, which the firing check then asks
 /// with the weapon each would use.
 fn slots_hit_air(w: &World, t: TypeRef, armour: usize, elite: bool) -> bool {
-    slots(w, t, elite)
-        .into_iter()
-        .any(|wp| weapon_hits_air(w, wp, armour))
+    slots(w, t, elite).any(|wp| weapon_hits_air(w, wp, armour))
 }
 
 /// The seen enemy drainers in the air (S-0307 Terms: airborne by height),
