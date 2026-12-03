@@ -1085,13 +1085,20 @@ fn cameo(d: &mut DrawList, r: Rect, c: &CameoView, hot: bool) {
     match c.art {
         Some((id, frame, w, h)) => d.sprite(id, frame, r.x + (r.w - w) / 2, r.y + (r.h - h) / 2, r),
         None => {
-            // Our placeholder: the type's name on a hatched card.
+            // Our placeholder: the type's name on a hatched card, a diagonal
+            // line through every pixel whose x + y from the top left corner
+            // is a multiple of 6.
             for k in (0..r.w + r.h).step_by(6) {
-                d.line(
-                    (r.x + k - r.h + 1, r.bottom() - 1),
-                    (r.x + k, r.y),
-                    colour::PANEL,
-                );
+                // design: render (#522): each line cut to the card, so none
+                // reaches the battlefield or a neighbouring cameo. Pixel i
+                // up the line is (r.x + k − r.h + 1 + i, r.bottom() − 1 − i).
+                let first = (r.h - 1 - k).max(0);
+                let last = (r.h - 1).min(r.w + r.h - 2 - k);
+                if first > last {
+                    continue;
+                }
+                let at = |i: i32| (r.x + k - r.h + 1 + i, r.bottom() - 1 - i);
+                d.line(at(first), at(last), colour::PANEL);
             }
             d.text_centred(Rect::new(r.x, r.y + 4, r.w, 12), &c.name, colour::TEXT);
             if matches!(c.entry, Entry::Type(_)) {
