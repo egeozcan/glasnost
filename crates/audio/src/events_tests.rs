@@ -2393,3 +2393,176 @@ fn start_clears_per_game_tracking_and_pending_captions() {
         "stale captions cleared on new game"
     );
 }
+
+/// A synthetic battle for the audio perf issues (#559, #560, #561): many
+/// moving and turning units with full sound names, a few hundred damage and
+/// death sounds a tick, most of them off the view, and a full pool. Returns
+/// the time spent in `Audio::tick` and the audio pass, and a digest of what
+/// was rendered, the draws taken and the instances alive, tick by tick.
+fn bench_battle(ticks: u32) -> (std::time::Duration, u64, u64, usize, usize) {
+    let mut w = world();
+    let types = ["CRUSHER", "BUGGY", "CART"];
+    let mut units = Vec::new();
+    for i in 0..400i32 {
+        let (dx, dy) = (i % 40 - 20, i / 40 * 4 - 20);
+        let t = types[(i % 3) as usize];
+        units.push(spawn(&mut w, Kind::Vehicle, t, (i % 2) as u8, dx, dy));
+    }
+    let mut a = audio(&w, &[]);
+    let mut bank = SoundBank::new();
+    let mut cat = SoundCatalog::new();
+    let mut entry = |name: &str, samples: usize, looped: bool, limit: i32, range: i32| {
+        let s: Vec<String> = (0..samples).map(|k| format!("{name}_{k}")).collect();
+        for (k, n) in s.iter().enumerate() {
+            bank.add_pcm(
+                n,
+                Pcm {
+                    sample_rate: RATE,
+                    channels: 1,
+                    // Two to three seconds, so one-shots pile up in the pool.
+                    samples: vec![500 + 100 * k as i16; 16_000 + 2_000 * k],
+                },
+            );
+        }
+        let refs: Vec<&str> = s.iter().map(String::as_str).collect();
+        let mut e = SoundEntry::new(name, &refs);
+        e.control.looped = looped;
+        e.limit = limit;
+        e.range = range;
+        cat.insert(e);
+    };
+    // Damage sounds over most of the field, beyond their limit; death sounds
+    // mostly out of range; movement and turret loops filling the pool.
+    entry("Dmg", 4, false, 5, 20);
+    for k in 0..4 {
+        entry(&format!("Die{k}"), 3, false, 0, 4);
+    }
+    entry("Move0", 2, true, 0, 40);
+    entry("Move1", 2, true, 0, 40);
+    entry("Turret", 1, true, 0, 40);
+    a.set_bank(bank);
+    a.set_catalog(cat);
+    let many = |p: &str| (0..6).map(|k| format!("{p}{k}")).collect::<Vec<_>>();
+    let one = |p: &str| Some(format!("{p}One"));
+    let mut n = SoundNames::default();
+    for t in types {
+        n.set_type(
+            Kind::Vehicle,
+            index(&w, Kind::Vehicle, t),
+            TypeSounds {
+                deploy: one("Deploy"),
+                undeploy: one("Undeploy"),
+                deactivate: one("Off"),
+                activate: one("On"),
+                packup: one("Pack"),
+                crush: one("Crush"),
+                enter_water: one("In"),
+                leave_water: one("Out"),
+                voice_comment: many("Comment"),
+                voice_select: many("Select"),
+                voice_select_enslaved: many("Slave"),
+                voice_select_deactivated: many("Dead"),
+                voice_move: many("Go"),
+                voice_attack: many("Attack"),
+                voice_special_attack: many("Special"),
+                voice_secondary_attack: one("Second"),
+                voice_primary_attack: one("First"),
+                voice_primary_elite_attack: one("EliteFirst"),
+                voice_secondary_elite_attack: one("EliteSecond"),
+                voice_undeploy: one("VUndeploy"),
+                voice_die: many("Last"),
+                voice_enter: one("Enter"),
+                voice_capture: one("Capture"),
+                voice_harvest: one("Harvest"),
+                voice_deploy: one("VDeploy"),
+                voice_feedback: many("Help"),
+                die_sound: strings(&["Die0", "Die1", "Die2", "Die3"]),
+                damage_sound: Some("Dmg".into()),
+                move_sound: strings(&["Move0", "Move1"]),
+                turret_rotate: Some("Turret".into()),
+                create: one("Create"),
+                repair_vehicle: false,
+                chrono_in: one("ChronoIn"),
+                chrono_out: one("ChronoOut"),
+                capture_announcement: one("Captured"),
+            },
+        );
+    }
+    a.set_names(n);
+    a.set_view(View {
+        origin: (0, 0),
+        size: (640, 480),
+        project: linear,
+    });
+    let mut u = Rng::new(7);
+    let mut digest: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut mix = |x: u64| {
+        digest ^= x;
+        digest = digest.wrapping_mul(0x0000_0100_0000_01b3);
+    };
+    let mut spent = std::time::Duration::ZERO;
+    let (mut heard, mut most) = (0, 0);
+    let mut buf = vec![0i16; 2 * 268];
+    for t in 0..ticks {
+        for (i, &id) in units.iter().enumerate() {
+            let o = w.obj_mut(id).expect("unit");
+            if i % 3 == (t % 3) as usize {
+                o.pos.x += if (t / 30) % 2 == 0 { 24 } else { -24 };
+            }
+            if i % 4 == 0 && t % 10 == 0 {
+                o.rotation_sample = !o.rotation_sample;
+            }
+        }
+        let mut fx = Vec::new();
+        for k in 0..200usize {
+            let i = (k * 7 + t as usize * 13) % units.len();
+            let id = units[i];
+            let o = w.obj(id).expect("unit");
+            let result = match k % 10 {
+                0 => HitResult::NowDead,
+                1 => HitResult::NowYellow,
+                _ => HitResult::Unchanged,
+            };
+            fx.push(Effect::Hit {
+                id,
+                of: TypeRef {
+                    kind: o.kind,
+                    index: o.type_index,
+                },
+                owner: o.owner,
+                pos: o.pos,
+                result,
+                attacker: None,
+                warhead: None,
+                health: (0, 0),
+            });
+        }
+        let start = std::time::Instant::now();
+        a.tick(&w, &fx, &mut u);
+        a.service(i64::from(t) * 34, &mut u);
+        spent += start.elapsed();
+        a.mixer_mut().render(&mut buf);
+        for s in &buf {
+            mix(*s as u16 as u64);
+        }
+        mix(u.taken());
+        mix(a.mixer().alive() as u64);
+        mix(a.mixer().busy_channels() as u64);
+        heard = heard.max(a.mixer().busy_channels());
+        most = most.max(a.mixer().alive());
+    }
+    (spent, digest, u.taken(), heard, most)
+}
+
+/// The audio perf bench (#559, #560, #561); run with `--ignored
+/// --nocapture`. The digest must be the same before and after a perf change.
+#[test]
+#[ignore]
+fn bench_audio_battle() {
+    let ticks = 1000;
+    let (spent, digest, taken, heard, most) = bench_battle(ticks);
+    println!(
+        "bench_audio_battle: {ticks} ticks, {:.3} ms a tick, digest {digest:016x}, draws {taken}, most channels {heard}, most instances {most}",
+        spent.as_secs_f64() * 1000.0 / f64::from(ticks)
+    );
+}
