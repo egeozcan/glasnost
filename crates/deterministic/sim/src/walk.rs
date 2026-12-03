@@ -893,7 +893,10 @@ fn ask(w: &mut World, id: ObjectId, first: bool) {
     let here = o.pos.cell();
     // The walker as it asks, which the outcomes read.
     let owner = o.owner;
-    let blocked_since = o.path.blocked_since.filter(|_| o.path.blocked_for == o.dest);
+    let blocked_since = o
+        .path
+        .blocked_since
+        .filter(|_| o.path.blocked_for == o.dest);
     let retry_at = o.path.retry_at;
     let (dx, dy) = STEPS[usize::from(d % 8)]; // spec: S-0212 Terms (step directions 0 to 7)
     let next = CellXY::new(here.x + dx, here.y + dy);
@@ -1030,8 +1033,7 @@ fn stationary_friendly(w: &mut World, id: ObjectId, next: CellXY) {
             .cell(o_pos.cell())
             .is_some_and(|c| c.land == land::TUNNEL);
         // spec: S-0209 claim 8 (within the close-enough distance, in contact with nothing, |Δz| < 208, not a tunnel cell)
-        if d < i64::from(r.general.close_enough) && no_contact && dz.abs() < 208 && !tunnel
-        {
+        if d < i64::from(r.general.close_enough) && no_contact && dz.abs() < 208 && !tunnel {
             trace::record(w, id, || trace::What::GaveUp);
             if let Some(ob) = w.obj_mut(id) {
                 ob.dest = None;

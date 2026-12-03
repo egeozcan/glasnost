@@ -128,14 +128,12 @@ fn ps1_roots() {
         println!("{label}: median {:.1} ns a call (check {acc})", median(xs));
     };
     time("root_floor table", &|| {
-        ns.iter().fold(0, |a, &n| {
-            a ^ geom::root_floor(black_box(n), true, rz)
-        })
+        ns.iter()
+            .fold(0, |a, &n| a ^ geom::root_floor(black_box(n), true, rz))
     });
     time("root_floor plain", &|| {
-        ns.iter().fold(0, |a, &n| {
-            a ^ geom::root_floor(black_box(n), false, rz)
-        })
+        ns.iter()
+            .fold(0, |a, &n| a ^ geom::root_floor(black_box(n), false, rz))
     });
     time("table_root", &|| {
         ns.iter().fold(0, |a, &n| {

@@ -135,8 +135,7 @@ impl postcard::ser_flavors::Flavor for Hashing {
 /// of plain data cannot fail; if it ever did, hashing nothing would hide
 /// every difference, so it panics instead.
 pub fn state_hash(w: &World) -> String {
-    let h = postcard::serialize_with_flavor(w, Hashing::new())
-        .expect("the game state serializes");
+    let h = postcard::serialize_with_flavor(w, Hashing::new()).expect("the game state serializes");
     hex(&h.finalize())
 }
 
@@ -429,9 +428,17 @@ mod tests {
     fn buffered_hash_matches_the_owned_bytes_across_the_buffer_end() {
         for lead in [0usize, 1, 7, HASH_BUFFER - 1, HASH_BUFFER, HASH_BUFFER + 3] {
             let mut items: Vec<(u8, String)> = vec![(1, String::new()); lead];
-            for (i, n) in [0usize, 1, 5, HASH_BUFFER - 1, HASH_BUFFER, HASH_BUFFER + 1, 9000]
-                .into_iter()
-                .enumerate()
+            for (i, n) in [
+                0usize,
+                1,
+                5,
+                HASH_BUFFER - 1,
+                HASH_BUFFER,
+                HASH_BUFFER + 1,
+                9000,
+            ]
+            .into_iter()
+            .enumerate()
             {
                 let c = char::from(b'a' + i as u8);
                 items.push((i as u8, std::iter::repeat_n(c, n).collect()));

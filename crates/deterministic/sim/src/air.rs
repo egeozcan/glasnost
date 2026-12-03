@@ -5536,8 +5536,7 @@ fn smoke(w: &mut World, id: ObjectId) {
     }
     let mode = rules.mode;
     let s = crate::combat::damage::strength(w, id).max(1);
-    let ratio =
-        F64::from_i64(i64::from(health), mode).div(F64::from_i64(i64::from(s), mode), mode);
+    let ratio = F64::from_i64(i64::from(health), mode).div(F64::from_i64(i64::from(s), mode), mode);
     // spec: S-0501 claim 37 (a health ratio below the condition-red ratio and a height above 0: one U(0, 99) draw)
     if !ratio.lt(rules.general.condition_red) {
         return;

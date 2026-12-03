@@ -685,7 +685,12 @@ mod tests {
                 check(n);
             }
         }
-        for n in [u128::from(u64::MAX), u128::from(u64::MAX) - 1, 1 << 63, (1 << 64) - 2] {
+        for n in [
+            u128::from(u64::MAX),
+            u128::from(u64::MAX) - 1,
+            1 << 63,
+            (1 << 64) - 2,
+        ] {
             check(n);
         }
         let mut x = 0x9e37_79b9_7f4a_7c15u64;

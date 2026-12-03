@@ -1446,10 +1446,18 @@ const ZERO: F32 = F32(0);
 
 // spec: S-0613 F3 (S = diag(1, −1, 1))
 // nocite: vector and matrix dimensions (three axes)
-pub(crate) const S_DIAG: [[F32; 3]; 3] = [[ONE, ZERO, ZERO], [ZERO, MINUS_ONE, ZERO], [ZERO, ZERO, ONE]];
+pub(crate) const S_DIAG: [[F32; 3]; 3] = [
+    [ONE, ZERO, ZERO],
+    [ZERO, MINUS_ONE, ZERO],
+    [ZERO, ZERO, ONE],
+];
 // spec: S-0613 F3 (Z = diag(1, 1, −1))
 // nocite: vector and matrix dimensions (three axes)
-pub(crate) const Z_DIAG: [[F32; 3]; 3] = [[ONE, ZERO, ZERO], [ZERO, ONE, ZERO], [ZERO, ZERO, MINUS_ONE]];
+pub(crate) const Z_DIAG: [[F32; 3]; 3] = [
+    [ONE, ZERO, ZERO],
+    [ZERO, ONE, ZERO],
+    [ZERO, ZERO, MINUS_ONE],
+];
 
 // nocite: vector and matrix dimensions (three axes)
 #[cfg(test)]

@@ -1534,7 +1534,9 @@ pub(crate) fn request_scatter(w: &mut World, id: ObjectId, c: CellXY) {
 /// cell's wall whatever its owner. It attacks by an override (S-0215 claim
 /// 10).
 pub(crate) fn attack_obstacle(w: &mut World, id: ObjectId, c: CellXY) {
-    let Some(owner) = w.obj(id).map(|o| o.owner) else { return };
+    let Some(owner) = w.obj(id).map(|o| o.owner) else {
+        return;
+    };
     let r = w.rules_arc();
     let reference = occupancy::reference_level(w, id);
     let layer = occupancy::layers_for(w, c, reference).0;
