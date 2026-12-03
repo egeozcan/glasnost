@@ -601,6 +601,19 @@ fn mu7_failed_start_picks_at_the_following_pass() {
     assert_eq!(m.take_log(), [Update::Started(4)]);
 }
 
+// spec: S-0703 claims 7 and 8 (a failed start, and the pick again at each update, for as long as the game runs)
+#[test]
+fn the_log_keeps_the_newest_updates() {
+    // No file is present: every update picks entry 0, whose start fails.
+    let mut m = player(&plain(2), &[], LIST, on());
+    let mut rng = Rng::new(1);
+    let log = run(&mut m, &mut rng, 0, 1000);
+    assert_eq!(log.len(), LOG_KEPT);
+    assert!(log.iter().all(|u| *u == Update::Failed(0)), "{log:?}");
+    // Taking it empties it.
+    assert_eq!(run(&mut m, &mut rng, 40_000, 3).len(), 3);
+}
+
 // spec: S-0703 claims 4 and 8 (MU3 part d's engine analog: a repeat-flagged track whose file went after startup is started again at each update and fails each time; with its file back it plays)
 #[test]
 fn mu3d_failed_repeat_track_retries() {
