@@ -87,7 +87,7 @@ fn tmp_tile() -> Vec<u8> {
         tiles: (0..4)
             .map(|_| {
                 Some(WriteTile {
-                    header: header.clone(),
+                    header,
                     diamond: vec![3; 60 * 30 / 2],
                     depth: Some(vec![1; 60 * 30 / 2]),
                     extra: None,
@@ -172,7 +172,10 @@ fn install(n: usize) -> Install {
             ("INF", "Pip=green\nCrushable=yes\nFraidycat=no\n"),
             ("VEH", "Crusher=yes\nTurret=yes\nLocomotor=NotAClass\n"),
             ("AIR", "Landable=yes\nFlightLevel=500\nDock=BLD0\n"),
-            ("BLD", "Foundation=2x2\nPower=-10\nFactory=UnitType\nSuperWeapon=NOPE\n"),
+            (
+                "BLD",
+                "Foundation=2x2\nPower=-10\nFactory=UnitType\nSuperWeapon=NOPE\n",
+            ),
         ] {
             let _ = writeln!(
                 rules,

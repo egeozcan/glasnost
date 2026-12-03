@@ -840,7 +840,10 @@ pub fn case_warnings(doc: &Document, file: &str) -> Vec<crate::layers::Warning> 
     // of the set finds
     let mut folded: BTreeMap<Vec<u8>, Vec<&'static str>> = BTreeMap::new();
     for k in known_keys() {
-        folded.entry(k.as_bytes().to_ascii_uppercase()).or_default().push(k);
+        folded
+            .entry(k.as_bytes().to_ascii_uppercase())
+            .or_default()
+            .push(k);
     }
     let mut upper = Vec::new();
     let mut out = Vec::new();

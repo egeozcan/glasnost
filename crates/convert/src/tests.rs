@@ -809,7 +809,11 @@ fn case_warnings_match_a_scan_of_the_known_keys() {
     assert_eq!(got.len(), scan.len());
     for (w, (line, k)) in got.iter().zip(&scan) {
         assert_eq!(w.line, *line);
-        assert!(w.message.contains(&format!("differs from {k} only")), "{}", w.message);
+        assert!(
+            w.message.contains(&format!("differs from {k} only")),
+            "{}",
+            w.message
+        );
     }
 }
 

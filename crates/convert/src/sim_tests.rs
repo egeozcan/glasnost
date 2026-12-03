@@ -1898,10 +1898,12 @@ fn the_type_key_index_finds_what_a_scan_finds() {
         keys: BTreeMap::new(),
         side: None,
     };
-    let reg: Vec<TypeRec> = ["Alpha", "ALPHA", "beta", "Gamma", "alpha", "BETA", "Delta~1", "Delta"]
-        .into_iter()
-        .map(rec)
-        .collect();
+    let reg: Vec<TypeRec> = [
+        "Alpha", "ALPHA", "beta", "Gamma", "alpha", "BETA", "Delta~1", "Delta",
+    ]
+    .into_iter()
+    .map(rec)
+    .collect();
     let scan = |name: &[u8]| {
         let i = reg
             .iter()

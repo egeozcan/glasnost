@@ -858,7 +858,10 @@ impl<'a> Run<'a> {
         };
         // design: perf (#574): the name index gives the first type a
         // case-folded scan of the registry finds
-        self.names.get(&kind)?.get(&probe.to_ascii_uppercase()).copied()
+        self.names
+            .get(&kind)?
+            .get(&probe.to_ascii_uppercase())
+            .copied()
     }
 
     fn create(&mut self, kind: Kind, name: &[u8], layer: usize, how: How) -> usize {
@@ -2057,7 +2060,15 @@ mod find_index_tests {
         let art = Document::parse(b"", glasnost_ini::Quirks::default(), &mut Vec::new());
         let long = "ABCDEFGHIJKLMNOPQRSTUVWXyz";
         let names = [
-            "Alpha", "ALPHA", "beta", long, "abcdefghijklmnopqrstuvwx", "Gamma", "alpha", "", "Beta",
+            "Alpha",
+            "ALPHA",
+            "beta",
+            long,
+            "abcdefghijklmnopqrstuvwx",
+            "Gamma",
+            "alpha",
+            "",
+            "Beta",
         ];
         let probes = [
             "alpha",
@@ -2075,14 +2086,30 @@ mod find_index_tests {
             let mut r = run(&art, switch);
             for (n, name) in names.iter().enumerate() {
                 // Created by name regardless of a match, so duplicates enter the registry.
-                let kind = if n % 2 == 0 { Kind::Vehicles } else { Kind::Infantry };
+                let kind = if n % 2 == 0 {
+                    Kind::Vehicles
+                } else {
+                    Kind::Infantry
+                };
                 r.create(kind, name.as_bytes(), 0, How::List);
                 r.create(Kind::Weapons, name.as_bytes(), 0, How::List);
-                for kind in [Kind::Vehicles, Kind::Infantry, Kind::Weapons, Kind::Warheads] {
+                for kind in [
+                    Kind::Vehicles,
+                    Kind::Infantry,
+                    Kind::Weapons,
+                    Kind::Warheads,
+                ] {
                     for p in probes {
                         let p = p.as_bytes();
-                        let cut = if switch { p } else { &p[..p.len().min(STORED_NAME_MAX)] };
-                        let scan = r.reg(kind).iter().position(|t| value::type_name_eq(&t.name, cut));
+                        let cut = if switch {
+                            p
+                        } else {
+                            &p[..p.len().min(STORED_NAME_MAX)]
+                        };
+                        let scan = r
+                            .reg(kind)
+                            .iter()
+                            .position(|t| value::type_name_eq(&t.name, cut));
                         assert_eq!(r.find(kind, p), scan, "{switch} {kind:?} {:?}", show(p));
                     }
                 }

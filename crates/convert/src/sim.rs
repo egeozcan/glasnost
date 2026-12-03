@@ -2361,7 +2361,7 @@ impl<'a> Builder<'a> {
             // spec: S-0202 Import mapping (NumParticles: an integer count; absent 0)
             rec.put("num_particles", int_node(n));
         }
-        self.bouncing_fields(rec, t, &sec);
+        self.bouncing_fields(rec, t, sec);
     }
 
     /// An animation type's bouncing-animation and trailer keys (S-0319

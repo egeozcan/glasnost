@@ -4702,7 +4702,15 @@ mod exact_tests {
                 Format::Single => (23, 8, 32),
             };
             for exp in 0..(1u64 << e_bits) {
-                for frac in [0u64, 1, 2, 3, (1 << p) - 1, 1 << (p - 1), 0x5555 & ((1 << p) - 1)] {
+                for frac in [
+                    0u64,
+                    1,
+                    2,
+                    3,
+                    (1 << p) - 1,
+                    1 << (p - 1),
+                    0x5555 & ((1 << p) - 1),
+                ] {
                     for sign in [0u64, 1] {
                         patterns.push((format, (sign << (total - 1)) | (exp << p) | frac));
                     }
@@ -4712,14 +4720,21 @@ mod exact_tests {
                     x ^= x << 13;
                     x ^= x >> 7;
                     x ^= x << 17;
-                    patterns.push((format, ((x & 1) << (total - 1)) | (exp << p) | (x >> 11 & ((1 << p) - 1))));
+                    patterns.push((
+                        format,
+                        ((x & 1) << (total - 1)) | (exp << p) | (x >> 11 & ((1 << p) - 1)),
+                    ));
                 }
             }
         }
         for (format, bits) in patterns {
             let b = Binary { format, bits };
             let (new, old) = (Exact::of(&b), by_text(&b));
-            assert_eq!((new.neg, new.int, new.frac), (old.neg, old.int, old.frac), "{format:?} {bits:#x}");
+            assert_eq!(
+                (new.neg, new.int, new.frac),
+                (old.neg, old.int, old.frac),
+                "{format:?} {bits:#x}"
+            );
         }
     }
 }

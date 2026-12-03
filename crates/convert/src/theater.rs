@@ -250,6 +250,10 @@ pub struct TileImages {
     pub variants: Vec<Vec<u8>>,
 }
 
+/// A plain image's tile facts by file name: `None` when the file cannot be
+/// read, else [`tile_info`] of its bytes.
+type InfoOf<'a> = dyn Fn(&[u8]) -> Option<Result<TileInfo, String>> + 'a;
+
 impl Catalogue {
     /// Reads the catalogue from the theater's data document, with the
     /// original's behaviour.
@@ -578,12 +582,13 @@ impl Catalogue {
         self.tile_catalogue_of(images, &|n| read(n).map(|b| tile_info(&b)))
     }
 
-    /// [`Catalogue::tile_catalogue`] from each plain image's tile facts:
+    /// [`Catalogue::tile_catalogue`] from each plain image's tile facts
+    /// ([`InfoOf`]):
     /// `None` when its file cannot be read, else [`tile_info`] of its bytes.
     fn tile_catalogue_of(
         &self,
         images: &[TileImages],
-        info_of: &dyn Fn(&[u8]) -> Option<Result<TileInfo, String>>,
+        info_of: &InfoOf<'_>,
     ) -> (TileCatalogue, Vec<String>) {
         let mut warnings = Vec::new();
         let mut tiles = Vec::with_capacity(images.len());
