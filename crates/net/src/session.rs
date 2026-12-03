@@ -1780,6 +1780,30 @@ impl Session {
             .unwrap_or(self.next_frame)
     }
 
+    /// The first of our frames our next frames message carries: the first
+    /// some live peer still lacks, or for a rejoin we serve and that is not
+    /// readmitted yet, the first it lacks after our previous message. The
+    /// relay passes every message on to the rejoining peer in order (N5),
+    /// so it needs each frame sent once; its frames are kept until it
+    /// acknowledges them ([`Self::first_unacked`]), and once it is
+    /// readmitted the frames it still lacks are sent again.
+    /// nocite: our own netcode (#564: every message carried every frame
+    /// since the serve, while the rejoining peer loaded the game)
+    fn window_start(&self) -> u32 {
+        self.remotes
+            .values()
+            .filter(|r| r.recipient())
+            .map(|r| {
+                if r.live() {
+                    r.acked
+                } else {
+                    r.acked.max(self.sent_top)
+                }
+            })
+            .min()
+            .unwrap_or(self.next_frame)
+    }
+
     /// The first of our checkpoints some live peer still lacks or has not
     /// had compared.
     fn first_hash_needed(&self) -> u32 {
@@ -1826,7 +1850,7 @@ impl Session {
         // the oldest we hold: a peer back from a rejoin lacks frames we no
         // longer keep, and needs none of them (N5).
         let first = self
-            .first_unacked()
+            .window_start()
             .max(self.mine.keys().next().copied().unwrap_or(self.next_frame));
         let first_hash = self
             .remotes

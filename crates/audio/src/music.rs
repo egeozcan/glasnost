@@ -45,6 +45,8 @@ pub const LOADING_TRACK: &str = "LOADING"; // spec: S-0703 Import mapping (LOADI
 pub const SCORE_TRACK: &str = "SCORE"; // spec: S-0703 Import mapping (SCORE, the score track)
 /// The menu track's identifier (S-0703 Terms).
 pub const MENU_TRACK: &str = "INTRO"; // spec: S-0703 Import mapping (INTRO, the menu track)
+/// The newest updates and starts the log keeps.
+pub const LOG_KEPT: usize = 256; // design: perf (#563) our own bound (more than any test takes between two reads)
 
 /// One track entry of the music database (S-0703 Terms, Import mapping).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -771,9 +773,20 @@ impl Music {
         }
     }
 
-    /// The updates and starts since the last call, oldest first.
+    /// The updates and starts since the last call, oldest first; only the
+    /// newest [`LOG_KEPT`] when more have been made.
     pub fn take_log(&mut self) -> Vec<Update> {
         std::mem::take(&mut self.log)
+    }
+
+    /// Notes an update or a start in the log.
+    fn note(&mut self, u: Update) {
+        // design: perf (#563) nobody may take the log (a game takes it only
+        // in tests): keep the newest
+        if self.log.len() >= LOG_KEPT {
+            self.log.remove(0);
+        }
+        self.log.push(u);
     }
 
     /// A direct start of entry `k` (claims 11 and 12), not by a pick: it
@@ -798,7 +811,7 @@ impl Music {
         let pending = matches!(load, Load::Pending);
         let voice = self.loaded(load, output_rate);
         if pending || voice.is_some() {
-            self.log.push(Update::Started(k));
+            self.note(Update::Started(k));
         }
         voice
     }
@@ -828,7 +841,7 @@ impl Music {
                 // spec: S-0703 claim 8 and State and ordering (a file that cannot be opened: silence; the next update picks again; the entry stays the ended track)
                 // spec: S-0703 claim 8a (a present file that does not parse as a playable sound: a failed start, with the same result as a missing file)
                 self.state = State::Idle;
-                self.log.push(Update::Failed(entry));
+                self.note(Update::Failed(entry));
                 None
             }
         }
@@ -894,7 +907,7 @@ impl Music {
         let Some(k) = next else {
             // spec: S-0703 claim 7 (switch off, nothing picked: silence; the pick is made again at each update)
             self.state = State::Idle;
-            self.log.push(Update::NoTrack);
+            self.note(Update::NoTrack);
             return Some(None);
         };
         // spec: S-0703 claim 4 (a started entry becomes the ended track whether or not its file opens; music stays started)

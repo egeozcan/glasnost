@@ -9,6 +9,7 @@
 //! caller owns and passes in; the scenario random stream is never touched.
 
 use std::collections::BTreeMap;
+use std::sync::{Arc, LazyLock};
 
 use glasnost_rules::quirks::Quirks;
 use glasnost_sim::combat::damage::HitResult;
@@ -25,13 +26,21 @@ use glasnost_sim::targeting::{ClickResult, KeyCommand};
 use glasnost_sim::world::{HouseId, ObjectId, Pos, World};
 
 use crate::bank::SoundBank;
-use crate::catalog::{EntryId, FULL, SoundCatalog};
-use crate::mixer::{InstanceId, MixQuirks, Mixer, PASS_MS, Prepared, View, Where};
+use crate::catalog::{EntryId, FULL, SoundCatalog, SoundEntry};
+use crate::mixer::{self, InstanceId, MixQuirks, Mixer, PASS_MS, Prepared, View, Where};
 use crate::music::Music;
 use crate::names::{Announcement, SoundNames, TypeSounds};
 use crate::output::{Output, OutputState};
 use crate::speech::{Announcer, Requested, SpeechCatalog, voice_set};
 use crate::stand::{HeldClock, Stand};
+
+/// The sounds of a type the rules name no sounds for.
+static NO_SOUNDS: LazyLock<TypeSounds> = LazyLock::new(TypeSounds::default);
+
+/// A type's sounds, or none (an empty table) when the rules name none.
+fn type_sounds(names: &SoundNames, t: TypeRef) -> &TypeSounds {
+    names.of_type(t.kind, t.index).unwrap_or(&NO_SOUNDS)
+}
 
 /// The feedback chance: a draw below this of R(0, 99) (S-0701 Constants).
 const FEEDBACK_CHANCE: i32 = 30; // spec: S-0701 claim 20 and Constants (30 in 100)
@@ -177,8 +186,13 @@ pub struct Audio {
     voices: SoundBank,
     catalog: SoundCatalog,
     speech: SpeechCatalog,
-    names: SoundNames,
+    // design: perf (#559) shared, so a type's sounds are borrowed, not cloned
+    names: Arc<SoundNames>,
     quirks: Quirks,
+    /// Tests only: look up an entry's samples before the shroud and range
+    /// checks, as before #560.
+    #[cfg(test)]
+    prepare_first: bool,
     announcer: Announcer,
     voice: usize,
     local: Option<HouseId>,
@@ -278,8 +292,10 @@ impl Audio {
             voices: SoundBank::new(),
             catalog: SoundCatalog::new(),
             speech: SpeechCatalog::default(),
-            names: SoundNames::default(),
+            names: Arc::default(),
             quirks,
+            #[cfg(test)]
+            prepare_first: false,
             announcer: Announcer::default(),
             voice: 0,
             local: None,
@@ -352,7 +368,7 @@ impl Audio {
     /// Sets the rules data's sound names (from
     /// [`SoundNames::from_ruleset`]).
     pub fn set_names(&mut self, names: SoundNames) {
-        self.names = names;
+        self.names = Arc::new(names);
     }
 
     /// The sound names.
@@ -718,26 +734,51 @@ impl Audio {
         at: Where,
         scale: i32,
     ) -> Option<InstanceId> {
-        let prep = self.prepare(id)?;
-        if prep.entry.placement.shroud
-            && let Some(p) = match at {
-                Where::Screen => None,
-                Where::Fixed(p) | Where::Follow(p) | Where::Attached { pos: p, .. } => Some(p),
+        #[cfg(test)]
+        if self.prepare_first {
+            // The order before #560, kept for the test that compares the two.
+            let prep = self.prepare(id)?;
+            if !self.unshrouded(w, &prep.entry, at) {
+                return None;
             }
+            return self.mixer.request(prep, at, scale).ok();
+        }
+        // design: perf (#560) the shroud and range checks need only the
+        // entry, so they run before its samples are looked up; each refusal
+        // plays nothing and draws nothing in either order
+        let entry = self.catalog.entry_arc(id);
+        if !self.unshrouded(w, &entry, at) {
+            return None;
+        }
+        if let Some(p) = at.pos()
+            && mixer::place(&entry, self.mixer.view(), p).is_none()
+        {
+            // spec: S-0701 claim 6 (below 0.05: not started, no draws)
+            return None;
+        }
+        let prep = self.prepare(id)?;
+        self.mixer.request(prep, at, scale).ok()
+    }
+
+    /// Whether a *shroud* entry may be heard at a placement (claim 6);
+    /// every other entry may.
+    fn unshrouded(&self, w: Option<&World>, entry: &SoundEntry, at: Where) -> bool {
+        if entry.placement.shroud
+            && let Some(p) = at.pos()
         {
             let cell = p.cell();
             // spec: S-0701 claim 6 and Edge cases (quirks.shroud_sound_corner_cell: a shroud sound at cell (0, 0) is never heard)
             if self.quirks.shroud_sound_corner_cell && cell.x == 0 && cell.y == 0 {
-                return None;
+                return false;
             }
             // spec: S-0701 claim 6 (shroud: silent when the cell is not explored by the local player)
             if let (Some(w), Some(h)) = (w, self.local)
                 && !glasnost_sim::econ::shroud::explored(w, h, cell)
             {
-                return None;
+                return false;
             }
         }
-        self.mixer.request(prep, at, scale).ok()
+        true
     }
 
     /// Plays a sound by name at a placement (unknown names play nothing,
@@ -773,11 +814,10 @@ impl Audio {
         self.catalog.resolve(name?)
     }
 
-    fn sounds(&self, t: TypeRef) -> TypeSounds {
-        self.names
-            .of_type(t.kind, t.index)
-            .cloned()
-            .unwrap_or_default()
+    /// The sound names, shared, for borrowing a type's sounds with
+    /// [`type_sounds`] while `self` is changed.
+    fn shared_names(&self) -> Arc<SoundNames> {
+        Arc::clone(&self.names)
     }
 
     /// Puts a response in an object's slot (claim 16).
@@ -1243,7 +1283,8 @@ impl Audio {
             self.announce(Announcement::BuildingCaptured);
         } else if local == new {
             // spec: S-0701 claim 39 (the imported capture announcement when the new owner is the local player; with none, silent, no fallback to the ordinary entry)
-            let name = self.sounds(of).capture_announcement;
+            let names = self.shared_names();
+            let name = &type_sounds(&names, of).capture_announcement;
             self.announce_entry(name.as_deref());
         } else {
             // spec: S-0701 claim 39 (losing such a building as the local player: the tech-building-lost entry)
@@ -1368,7 +1409,8 @@ impl Audio {
         house: Option<HouseId>,
         pos: Option<Pos>,
     ) {
-        let ts = of.map(|t| self.sounds(t)).unwrap_or_default();
+        let names = self.shared_names();
+        let ts = of.map_or(&*NO_SOUNDS, |t| type_sounds(&names, t));
         let at = pos.map_or(Where::Screen, Where::Fixed);
         // A sound that concerns a house is heard only by that house's player
         // (S-0408 claims 6, 11 and 12; S-0415 claims 4 and 9).
@@ -1527,7 +1569,8 @@ impl Audio {
         grinding: bool,
         unsync: &mut Rng,
     ) {
-        let ts = self.sounds(of);
+        let names = self.shared_names();
+        let ts = type_sounds(&names, of);
         let local = owner.is_some() && owner == self.local;
         // spec: S-0603 claim 7 and S-0701 claim 20 (the local player's entrant first chooses one death response, positional at the entrant, one raw draw for a non-empty list)
         if local && let Some(e) = self.choose(&ts.voice_die, unsync) {
@@ -1556,7 +1599,8 @@ impl Audio {
         attacker: Option<ObjectId>,
         unsync: &mut Rng,
     ) {
-        let ts = self.sounds(of);
+        let names = self.shared_names();
+        let ts = type_sounds(&names, of);
         let local = owner.is_some() && owner == self.local;
         match result {
             // spec: S-0701 claim 20 (unchanged or any result beyond now dead: the damage sound at the object, positional, any owner)
@@ -1598,7 +1642,7 @@ impl Audio {
             HitResult::Unaffected | HitResult::NowRed => {}
         }
         if of.kind == Kind::Building {
-            self.building_fallback(w, id, of, &ts, pos, result);
+            self.building_fallback(w, id, of, ts, pos, result);
         }
         self.attack_announcements(w, of, owner, pos, result, attacker);
     }
@@ -1808,14 +1852,18 @@ impl Audio {
             }
         }
         self.ranks.retain(|id, _| w.obj(*id).is_some());
+        let names = self.shared_names();
         for (&id, o) in &w.objects {
             if !o.kind.is_mobile() && o.kind != Kind::Building {
                 continue;
             }
-            let ts = match self.names.of_type(o.kind, o.type_index) {
-                Some(t) => t.clone(),
-                None => TypeSounds::default(),
-            };
+            let ts = type_sounds(
+                &names,
+                TypeRef {
+                    kind: o.kind,
+                    index: o.type_index,
+                },
+            );
             let anchor = u64::from(id.0);
             if o.kind.is_mobile() && !ts.move_sound.is_empty() {
                 let m = self.motion.entry(id).or_insert(Motion {
@@ -1848,7 +1896,11 @@ impl Audio {
                 }
                 self.motion.insert(id, m);
             }
-            if let Some(turret) = self.single(ts.turret_rotate.as_ref()) {
+            // design: perf (#559) a turret neither turning nor sounding has
+            // nothing to do (the (false, None) arm), so its name is not
+            // resolved
+            let turret_work = o.rotation_sample || self.turrets.contains_key(&id);
+            if turret_work && let Some(turret) = self.single(ts.turret_rotate.as_ref()) {
                 let t_anchor = TURRET_ANCHOR | anchor;
                 // spec: S-0206 claim 17 (the sound update uses the latest rotation sample, not the facing again)
                 let turning = o.rotation_sample;
@@ -1960,10 +2012,14 @@ impl Audio {
     /// player's input, the first object of that input to do so.
     pub fn selected(&mut self, w: &World, id: ObjectId, unsync: &mut Rng) {
         let Some(o) = w.obj(id) else { return };
-        let ts = self.sounds(TypeRef {
-            kind: o.kind,
-            index: o.type_index,
-        });
+        let names = self.shared_names();
+        let ts = type_sounds(
+            &names,
+            TypeRef {
+                kind: o.kind,
+                index: o.type_index,
+            },
+        );
         // Our engine has no enslaved or deactivated objects yet, so the
         // normal list always applies (claim 17).
         let own = o.owner.is_some() && o.owner == self.local;
@@ -2015,10 +2071,14 @@ impl Audio {
             // spec: S-0701 claim 18 (no other object responds instead)
             return;
         };
-        let ts = self.sounds(TypeRef {
-            kind: o.kind,
-            index: o.type_index,
-        });
+        let names = self.shared_names();
+        let ts = type_sounds(
+            &names,
+            TypeRef {
+                kind: o.kind,
+                index: o.type_index,
+            },
+        );
         let e = match order {
             // spec: S-0701 F6 (move, attack move: the move list)
             Order::Behaviour {

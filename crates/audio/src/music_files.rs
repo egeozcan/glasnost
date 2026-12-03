@@ -3,6 +3,7 @@
 //! track entry's file, found once when the install is read and read
 //! through the picked file when a pick starts the track.
 
+use std::collections::BTreeSet;
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
@@ -49,14 +50,18 @@ type Read = Pin<Box<dyn Future<Output = io::Result<Vec<u8>>>>>;
 pub struct VfsTracks {
     files: Rc<[Option<TrackLocation>]>,
     pending: Option<Read>,
+    /// Entries whose file was read at once and does not parse as a playable
+    /// sound, for this player.
+    unplayable: BTreeSet<usize>,
 }
 
 impl Clone for VfsTracks {
-    /// The same files, with no read under way.
+    /// The same files, with no read under way and nothing remembered.
     fn clone(&self) -> Self {
         Self {
             files: self.files.clone(),
             pending: None,
+            unplayable: BTreeSet::new(),
         }
     }
 }
@@ -90,6 +95,7 @@ impl VfsTracks {
         Self {
             files,
             pending: None,
+            unplayable: BTreeSet::new(),
         }
     }
 
@@ -163,8 +169,24 @@ impl TrackSource for VfsTracks {
             self.pending = None;
             return Load::Failed;
         };
+        // design: perf (#563) a file this player read at once and found not
+        // to parse fails again at once, without being read again: the start
+        // fails at the same pass, as claim 8a's failed start, and the picks
+        // and draws are those of a read. A file that could not be read is
+        // read again (claim 8: it may come back). The player of the next
+        // game reads it again.
+        if self.unplayable.contains(&k) {
+            self.pending = None;
+            return Load::Failed;
+        }
         self.pending = Some(Box::pin(async move { f.source.read_at(f.offset, n).await }));
-        self.step()
+        let load = self.step();
+        if let Load::Ready(b) = &load
+            && playable(b, b.len()).is_none()
+        {
+            self.unplayable.insert(k);
+        }
+        load
     }
 
     fn poll(&mut self) -> Load {
@@ -305,6 +327,117 @@ mod tests {
             pollster::block_on(vfs.mount_startup(opts));
             let m = pollster::block_on(InstallMusic::read(&vfs)).expect("database");
             assert_eq!(m.files.present(), [twice], "{name}, twice: {twice}");
+        }
+    }
+
+    /// A source that counts its reads.
+    struct Counted {
+        inner: MemSource,
+        reads: Rc<std::cell::Cell<usize>>,
+    }
+
+    impl ByteSource for Counted {
+        fn len(&self) -> u64 {
+            self.inner.len()
+        }
+
+        fn read_at(&self, offset: u64, len: usize) -> glasnost_vfs::source::ReadFuture<'_> {
+            self.reads.set(self.reads.get() + 1);
+            self.inner.read_at(offset, len)
+        }
+    }
+
+    // spec: S-0703 claims 6, 7 and 8a (a present file that does not parse fails each start, as a missing one; the picks and draws go on as before)
+    #[test]
+    fn an_unplayable_file_is_read_once_a_game() {
+        let db = b"[Themes]\n0=T0\n1=T1\n[T0]\nSound=t0\n[T1]\nSound=t1\n".to_vec();
+        let bad = b"not a sound file, only a few words of text".to_vec();
+        let reads = Rc::new(std::cell::Cell::new(0));
+        let mut vfs = Vfs::new(Default::default(), glasnost_vfs::MountOptions::default());
+        let mut opts = *vfs.game_options();
+        opts.mod_layer = true;
+        pollster::block_on(vfs.mount_install(vec![
+            picked("thememd.ini", db),
+            PickedFile {
+                path: "t0.wav".into(),
+                source: Rc::new(Counted {
+                    inner: MemSource(bad.clone()),
+                    reads: reads.clone(),
+                }),
+            },
+            picked("t1.wav", tone()),
+            picked("ra2md.ini", b"[Audio]\nIsScoreShuffle=yes\n".to_vec()),
+        ]));
+        pollster::block_on(vfs.mount_startup(opts));
+        let install = pollster::block_on(InstallMusic::read(&vfs)).expect("database");
+        // The same files, held in memory and read afresh at every start.
+        let mut memory = crate::music::MemoryTracks::new();
+        memory.insert(0, bad);
+        memory.insert(1, tone());
+        let play = |source: Box<dyn TrackSource>| {
+            let mut m = install.player_with(source);
+            m.start_game(&[], None, None);
+            let mut rng = glasnost_sim::rng::Rng::new(5);
+            let mut log = Vec::new();
+            for p in 0..2000 {
+                m.update(p * 40, &mut rng, true, 8000);
+                log.push(m.take_log());
+            }
+            (log, rng.taken())
+        };
+        reads.set(0);
+        let first = play(Box::new(install.files.clone()));
+        assert_eq!(reads.get(), 1, "read once by this game's player");
+        let second = play(Box::new(install.files.clone()));
+        assert_eq!(reads.get(), 2, "and once by the next game's");
+        let fresh = play(Box::new(memory));
+        assert_eq!(first, fresh, "the same updates and draws");
+        assert_eq!(second, fresh);
+        let failed = |u: &crate::music::Update| *u == crate::music::Update::Failed(0);
+        let fails = fresh.0.iter().flatten().filter(|u| failed(u)).count();
+        assert!(fails > 10, "{fails} failed starts");
+    }
+
+    /// Two 20 MB track files mounted loose: T0 plays, T1 does not parse.
+    fn big_tracks() -> InstallMusic {
+        let db = b"[Themes]\n0=T0\n1=T1\n[T0]\nSound=t0\n[T1]\nSound=t1\n".to_vec();
+        let good = Pcm {
+            sample_rate: 22050,
+            channels: 2,
+            samples: vec![300; 10 << 20],
+        }
+        .to_wav();
+        let bad = vec![b'x'; 20 << 20];
+        let mut vfs = Vfs::new(Default::default(), glasnost_vfs::MountOptions::default());
+        let mut opts = *vfs.game_options();
+        opts.mod_layer = true;
+        pollster::block_on(vfs.mount_install(vec![
+            picked("thememd.ini", db),
+            picked("t0.wav", good),
+            picked("t1.wav", bad),
+        ]));
+        pollster::block_on(vfs.mount_startup(opts));
+        pollster::block_on(InstallMusic::read(&vfs)).expect("database")
+    }
+
+    /// #562 and #563's bench: the time to open a 20 MB track that plays and
+    /// one that does not parse, 30 times each, as one game's player does;
+    /// run with `--ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn bench_music_open() {
+        let m = big_tracks();
+        let mut files = m.files.clone();
+        for (k, what) in [(0, "playable"), (1, "unplayable")] {
+            let start = std::time::Instant::now();
+            let mut ready = 0;
+            for _ in 0..30 {
+                ready += usize::from(matches!(files.open(k), Load::Ready(_)));
+            }
+            println!(
+                "bench_music_open: {what} 20 MB track, {:.3} ms an open, ready {ready} of 30",
+                start.elapsed().as_secs_f64() * 1000.0 / 30.0
+            );
         }
     }
 

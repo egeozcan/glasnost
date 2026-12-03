@@ -128,7 +128,7 @@ impl Net {
                     to,
                     Incoming::Lobby(lobby::wire::decode(&bytes).expect("the hub's lobby message")),
                 ),
-                Out::Send { to, bytes } => (to, Incoming::Game(bytes)),
+                Out::Send { to, bytes } => (to, Incoming::Game(bytes.to_vec())),
                 Out::Keepalive { to } => {
                     self.hub.heard(self.t, to);
                     continue;

@@ -63,7 +63,7 @@ const LINGER: Duration = Duration::from_secs(1);
 const SEND: Duration = Duration::from_secs(5);
 
 enum Outgoing {
-    Binary(Vec<u8>),
+    Binary(Bytes),
     Ping,
     Close(String),
 }
@@ -226,7 +226,7 @@ async fn connection(stream: TcpStream, config: WebSocketConfig, events: mpsc::Se
     let writer = async {
         while let Some(out) = rx.recv().await {
             let msg = match out {
-                Outgoing::Binary(b) => Message::Binary(Bytes::from(b)),
+                Outgoing::Binary(b) => Message::Binary(b),
                 Outgoing::Ping => Message::Ping(Bytes::new()),
                 Outgoing::Close(reason) => {
                     // The client answers the close (the reader then ends)
