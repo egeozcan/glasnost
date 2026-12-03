@@ -2448,7 +2448,10 @@ impl AiScript for Vanguard {
     ) -> Vec<Order> {
         let w = view.world();
         let house = self.house();
-        let mut out = AiScript::think(&mut self.brain, view, schedule, level, own.clone(), p);
+        // design: perf (#543): the brain's think, as `AiScript::think` runs it, handing on the answers it kept
+        let (mut out, handed) =
+            self.brain
+                .think_scheduled_handing(w, p, own.clone(), schedule.thinks, level);
         // On EVERY tick (think and non-think), protect active micro units
         // from being hijacked by Brain::defend.
         self.protect_micro_units(w, &mut out);
@@ -2466,10 +2469,8 @@ impl AiScript for Vanguard {
             == 0;
         let busy: BTreeSet<ObjectId> = out.iter().filter_map(Order::actor).collect();
 
-        match own {
-            Some(own) => self.eyes.begin_think_with_own(own),
-            None => self.eyes.begin_think(),
-        }
+        self.eyes
+            .begin_think_handed(self.brain.script(), handed, own);
 
         // Single exclusive fair-play enemy vision read for this think.
         let enemies = self.eyes.seen_enemies(w);

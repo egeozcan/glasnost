@@ -966,7 +966,10 @@ impl AiScript for Siege {
         p: &mut P,
     ) -> Vec<Order> {
         let w = view.world();
-        let mut out = AiScript::think(&mut self.brain, view, schedule, level, own.clone(), p);
+        // design: perf (#543): the brain's think, as `AiScript::think` runs it, handing on the answers it kept
+        let (mut out, handed) =
+            self.brain
+                .think_scheduled_handing(w, p, own.clone(), schedule.thinks, level);
         if !schedule.thinks {
             return out;
         }
@@ -978,10 +981,8 @@ impl AiScript for Siege {
             .rem_euclid(t.every)
             == 0;
         let busy: BTreeSet<ObjectId> = out.iter().filter_map(Order::actor).collect();
-        match own {
-            Some(own) => self.eyes().begin_think_with_own(own),
-            None => self.eyes().begin_think(),
-        }
+        self.eyes()
+            .begin_think_handed(self.brain.script(), handed, own);
         if !t.superweapons {
             self.no_superweapons(w, &mut out);
         }

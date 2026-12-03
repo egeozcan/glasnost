@@ -805,6 +805,11 @@ pub struct Script {
 #[derive(Clone, Debug, Default)]
 struct PlaceMemo(std::cell::RefCell<Option<Kept>>);
 
+/// The answers a script kept for its think, handed on at its end
+/// ([`Script::end_think_handing`], [`Script::begin_think_handed`]).
+#[derive(Debug, Default)]
+pub(crate) struct Handed(Option<Kept>);
+
 /// The answers [`PlaceMemo`] keeps.
 #[derive(Clone, Debug, Default)]
 struct Kept {
@@ -1060,6 +1065,55 @@ impl Script {
     /// The think is over: the kept answers go.
     pub(crate) fn end_think(&self) {
         *self.placed.0.borrow_mut() = None;
+    }
+
+    /// [`Script::end_think`], handing the kept answers on to another
+    /// script that thinks next on the same world (design: perf (#543): the
+    /// Siege and Vanguard scripts asked their own script again what the
+    /// base's brain had just found).
+    pub(crate) fn end_think_handing(&self) -> Handed {
+        Handed(self.placed.0.borrow_mut().take())
+    }
+
+    /// [`Script::begin_think`] (with the house's own list when given one),
+    /// keeping from `handed`, which `giver` kept on the same world in the
+    /// same tick, the answers that depend only on the world and the house
+    /// (and on the plan's names, when the two plans name the same types).
+    /// The answers that depend on the script's own state (its home, and
+    /// so the cells it places on) and the think's flags start afresh, as
+    /// after [`Script::begin_think`]. Design: perf (#543).
+    pub(crate) fn begin_think_handed(
+        &self,
+        giver: &Script,
+        handed: Handed,
+        own: Option<Arc<[ObjectId]>>,
+    ) {
+        let Some(k) = handed.0.filter(|_| giver.house == self.house) else {
+            match own {
+                Some(own) => self.begin_think_with_own(own),
+                None => self.begin_think(),
+            }
+            return;
+        };
+        let same_names = giver.plan.names == self.plan.names;
+        *self.placed.0.borrow_mut() = Some(Kept {
+            buildable: k.buildable,
+            limited: k.limited,
+            own: own.or(k.own),
+            seen: k.seen,
+            known: k.known,
+            blocked: k.blocked,
+            roles: if same_names { k.roles } else { BTreeMap::new() },
+            candidates: if same_names {
+                k.candidates
+            } else {
+                BTreeMap::new()
+            },
+            ore: k.ore,
+            startable: k.startable,
+            knows_field: k.knows_field,
+            ..Kept::default()
+        });
     }
 
     /// Where the house places its done building of type `t`, on a think
@@ -4434,6 +4488,127 @@ mod place_cell_tests {
         }
         assert!(listed > 0, "{listed} listed");
         assert!(left_out > 0, "{left_out} left out");
+    }
+}
+
+#[cfg(test)]
+mod handed_tests {
+    use super::*;
+    use crate::{fixture, game::Game};
+
+    fn kept<T>(s: &Script, f: impl Fn(&Kept) -> T) -> T {
+        f(s.placed.0.borrow().as_ref().expect("a think runs"))
+    }
+
+    /// A think's answers handed on (#543): those of the world and the house
+    /// are kept, the plan's when the names match, and the script's own
+    /// (its home and placements) and the think's flags start afresh; the
+    /// kept answers are those a script asked afresh gives.
+    #[test]
+    fn a_handed_think_keeps_only_the_world_answers() {
+        let mut g = Game::new(
+            fixture::rules(),
+            &fixture::map(),
+            "synthetic",
+            fixture::catalogue(),
+            fixture::setup(3),
+        )
+        .expect("the skirmish loads");
+        for _ in 0..1200 {
+            g.step();
+        }
+        let w = &g.world;
+        let h = HouseId(0);
+        let types = all_types(w);
+        let giver = Script::new(h, Plan::default());
+        let ask = |s: &Script| {
+            s.own(w);
+            s.seen_enemies(w);
+            s.known_objects(w);
+            s.blocked(w);
+            s.explored_ore(w);
+            s.knows_field(w);
+            s.home(w);
+            s.of_role(w, Role::Army);
+            s.candidates(w, Role::Army);
+            for &t in &types {
+                s.startable(w, t);
+                s.at_limit(w, t);
+                if t.kind == Kind::Building {
+                    s.place_cell(w, t);
+                }
+            }
+            s.unblocker(w, types[0], 0);
+        };
+        giver.begin_think();
+        giver.stay_on_home_field();
+        giver.spend_less_alone();
+        ask(&giver);
+        assert!(kept(&giver, |k| k.home.is_some() && !k.cells.is_empty()));
+
+        // The same names: everything but the script's own answers is kept.
+        let same = Script::new(h, Plan::default());
+        same.begin_think_handed(&giver, giver.end_think_handing(), None);
+        assert!(giver.placed.0.borrow().is_none());
+        assert!(kept(&same, |k| {
+            k.home.is_none()
+                && k.cells.is_empty()
+                && k.unblockers.is_empty()
+                && k.ore_goal.is_none()
+                && k.wanted.is_none()
+                && k.climbed.is_none()
+                && !k.home_field_only
+                && !k.less_alone
+        }));
+        assert!(kept(&same, |k| {
+            k.own.is_some()
+                && k.seen.is_some()
+                && k.known.is_some()
+                && k.blocked.is_some()
+                && k.ore.is_some()
+                && k.knows_field.is_some()
+                && !k.buildable.is_empty()
+                && !k.limited.is_empty()
+                && !k.startable.is_empty()
+                && !k.roles.is_empty()
+                && !k.candidates.is_empty()
+        }));
+        let fresh = Script::new(h, Plan::default());
+        assert_eq!(same.own(w), fresh.own(w));
+        assert_eq!(same.seen_enemies(w), fresh.seen_enemies(w));
+        assert_eq!(same.of_role(w, Role::Army), fresh.of_role(w, Role::Army));
+        assert_eq!(
+            same.candidates(w, Role::Army),
+            fresh.candidates(w, Role::Army)
+        );
+        assert_eq!(same.knows_field(w), fresh.knows_field(w));
+        for &t in &types {
+            assert_eq!(same.startable(w, t), fresh.startable(w, t), "{t:?}");
+            assert_eq!(same.at_limit(w, t), fresh.at_limit(w, t), "{t:?}");
+        }
+        same.end_think();
+
+        // Other names: the plan's answers start afresh too.
+        let giver = Script::new(h, Plan::default());
+        giver.begin_think();
+        ask(&giver);
+        let mut plan = Plan::default();
+        plan.names.army = vec!["other".into()];
+        let other = Script::new(h, plan);
+        other.begin_think_handed(&giver, giver.end_think_handing(), None);
+        assert!(kept(&other, |k| k.roles.is_empty()
+            && k.candidates.is_empty()
+            && k.own.is_some()));
+        other.end_think();
+
+        // Another house: nothing is kept.
+        let giver = Script::new(h, Plan::default());
+        giver.begin_think();
+        ask(&giver);
+        let them = Script::new(HouseId(1), Plan::default());
+        them.begin_think_handed(&giver, giver.end_think_handing(), None);
+        assert!(kept(&them, |k| k.own.is_none() && k.buildable.is_empty()));
+        them.end_think();
     }
 }
 

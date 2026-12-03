@@ -320,7 +320,7 @@ impl Brain {
     /// changes nothing.
     pub fn think_with<P: Probe>(&mut self, w: &World, p: &mut P) -> Vec<Order> {
         let thinks = self.thinks_at(w.tick);
-        self.think_from(w, p, None, thinks, AiDifficulty::Normal)
+        self.think_from(w, p, None, thinks, AiDifficulty::Normal).0
     }
 
     /// Applies the brain's unit-safety filters to `out` (design: own AI,
@@ -430,10 +430,26 @@ impl Brain {
         thinks: bool,
         level: AiDifficulty,
     ) -> Vec<Order> {
+        self.think_from(w, p, own, thinks, level).0
+    }
+
+    /// [`Brain::think_scheduled`], handing on the answers the think kept
+    /// (its own script's, [`crate::scripted::Script::end_think_handing`])
+    /// for a script that thinks next on the same world: the Siege's and
+    /// the Vanguard's (design: perf (#543)).
+    pub(crate) fn think_scheduled_handing<P: Probe>(
+        &mut self,
+        w: &World,
+        p: &mut P,
+        own: Option<Arc<[ObjectId]>>,
+        thinks: bool,
+        level: AiDifficulty,
+    ) -> (Vec<Order>, crate::scripted::Handed) {
         self.think_from(w, p, own, thinks, level)
     }
 
-    /// The think, from the house's own list when given one.
+    /// The think, from the house's own list when given one; with the
+    /// answers its script kept, handed on.
     fn think_from<P: Probe>(
         &mut self,
         w: &World,
@@ -441,7 +457,7 @@ impl Brain {
         own: Option<Arc<[ObjectId]>>,
         thinks: bool,
         level: AiDifficulty,
-    ) -> Vec<Order> {
+    ) -> (Vec<Order>, crate::scripted::Handed) {
         // design: own AI (#449, B10): at easy the house acts on one of every `EASY_EVERY` of its think ticks; on the others it plays as between thinks, so it builds, sends its army and answers a raid on its base later, as a slow player does. Read from the tick alone: no state is added, and normal and hard think as before
         let thinks = thinks
             && (level != AiDifficulty::Easy
@@ -583,8 +599,8 @@ impl Brain {
             usize::MAX
         };
         self.special.note_given(w, &out, room);
-        self.script.end_think();
-        out
+        let handed = self.script.end_think_handing();
+        (out, handed)
     }
 
     /// Economy first on the production lines, as a person who has lost a
