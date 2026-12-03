@@ -1085,13 +1085,20 @@ fn cameo(d: &mut DrawList, r: Rect, c: &CameoView, hot: bool) {
     match c.art {
         Some((id, frame, w, h)) => d.sprite(id, frame, r.x + (r.w - w) / 2, r.y + (r.h - h) / 2, r),
         None => {
-            // Our placeholder: the type's name on a hatched card.
+            // Our placeholder: the type's name on a hatched card, a diagonal
+            // line through every pixel whose x + y from the top left corner
+            // is a multiple of 6.
             for k in (0..r.w + r.h).step_by(6) {
-                d.line(
-                    (r.x + k - r.h + 1, r.bottom() - 1),
-                    (r.x + k, r.y),
-                    colour::PANEL,
-                );
+                // design: render (#522): each line cut to the card, so none
+                // reaches the battlefield or a neighbouring cameo. Pixel i
+                // up the line is (r.x + k − r.h + 1 + i, r.bottom() − 1 − i).
+                let first = (r.h - 1 - k).max(0);
+                let last = (r.h - 1).min(r.w + r.h - 2 - k);
+                if first > last {
+                    continue;
+                }
+                let at = |i: i32| (r.x + k - r.h + 1 + i, r.bottom() - 1 - i);
+                d.line(at(first), at(last), colour::PANEL);
             }
             d.text_centred(Rect::new(r.x, r.y + 4, r.w, 12), &c.name, colour::TEXT);
             if matches!(c.entry, Entry::Type(_)) {
@@ -2019,5 +2026,40 @@ mod tests {
             t.iter().position(|s| *s == "Rain ").unwrap(),
         );
         assert!(a < b);
+    }
+
+    /// design: render (#522): a cameo without art is our hatched card: its diagonal lines, one
+    /// every 6 pixels of x + y from its top left corner, stay inside the cameo, so none reaches the
+    /// battlefield or a neighbouring cameo; every hatched pixel inside it is still drawn.
+    #[test]
+    fn a_placeholder_cameos_hatching_stays_inside_it() {
+        for r in [
+            Rect::new(14, 300, CAMEO.0, CAMEO.1),
+            Rect::new(86, 356, CAMEO.0, CAMEO.1),
+            Rect::new(0, 0, 9, 20),
+            Rect::new(5, 7, 20, 9),
+        ] {
+            let mut d = DrawList::new();
+            cameo(&mut d, r, &cameo_view(1), false);
+            let mut drawn = std::collections::BTreeSet::new();
+            for p in &d.prims {
+                let Prim::Line { from, to, .. } = *p else {
+                    continue;
+                };
+                let n = (to.0 - from.0).abs();
+                assert_eq!(n, (to.1 - from.1).abs(), "a diagonal");
+                let (sx, sy) = ((to.0 - from.0).signum(), (to.1 - from.1).signum());
+                for i in 0..=n {
+                    let (x, y) = (from.0 + sx * i, from.1 + sy * i);
+                    assert!(r.contains(Point::new(x, y)), "{r:?}: ({x}, {y}) outside");
+                    drawn.insert((x, y));
+                }
+            }
+            let want: std::collections::BTreeSet<(i32, i32)> = (r.y..r.bottom())
+                .flat_map(|y| (r.x..r.right()).map(move |x| (x, y)))
+                .filter(|&(x, y)| (x - r.x + y - r.y) % 6 == 0)
+                .collect();
+            assert_eq!(drawn, want, "{r:?}: the hatching inside");
+        }
     }
 }

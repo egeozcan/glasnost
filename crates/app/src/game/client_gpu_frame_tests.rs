@@ -256,6 +256,43 @@ fn drawn_anew_then_kept(
     assert_eq!(again, got, "{what}: and shows the same");
 }
 
+/// One frame prepared and then dropped, as the window's frame is when it
+/// gets no surface texture: its encoder is neither submitted nor its
+/// frame drawn.
+fn dropped(device: &wgpu::Device, queue: &wgpu::Queue, draw: &mut GpuDraw, c: &mut Client) {
+    let size = (c.size.0 as u32, c.size.1 as u32);
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("dropped frame"),
+    });
+    draw.prepare(device, queue, c, size, &mut encoder);
+    drop(encoder);
+}
+
+/// design: render (#521): a frame dropped before it is drawn (no surface texture) leaves the
+/// target without the battlefield it recorded, so the next frame with the same scene, view and
+/// filter draws it again, as a fresh drawer does, and the frame after that is kept: after a
+/// change to the scene, and after a resize, whose new target holds nothing yet.
+#[test]
+fn a_dropped_frame_leaves_the_battlefield_to_the_next() {
+    let Some((device, queue)) = device() else {
+        return;
+    };
+    let mut c = client((800, 600), 100);
+    start_by_keyboard(&mut c);
+    invented_item(session_mut(&mut c), (60, 60), 1);
+    let mut kept = GpuDraw::new(&device, OFFSCREEN_FORMAT);
+    // The first frames settle what a game's start leaves to the first frame.
+    for _ in 0..2 {
+        frame(&device, &queue, &mut kept, &mut c);
+    }
+    invented_item(session_mut(&mut c), (200, 120), 2);
+    dropped(&device, &queue, &mut kept, &mut c);
+    drawn_anew_then_kept(&device, &queue, &mut kept, &mut c, "an item added, dropped");
+    c.resize((720, 560));
+    dropped(&device, &queue, &mut kept, &mut c);
+    drawn_anew_then_kept(&device, &queue, &mut kept, &mut c, "a resize, dropped");
+}
+
 /// design: render (#112, #478): a view without shroud covers (a watch game) keeps an unchanged
 /// battlefield as a view with covers does; a tick draws it anew and the frame after is kept
 /// again. A played view whose covers go away (no light to keep) draws it anew once, then keeps it.
