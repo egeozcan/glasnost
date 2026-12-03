@@ -774,6 +774,11 @@ struct MapGpu {
     /// What the target holds: the battlefield drawn last, from what. None
     /// when the target holds no battlefield drawn by this renderer.
     drawn: Option<MapDrawn>,
+    /// Whether the battlefield last recorded went with a drawn frame
+    /// ([`GpuDraw::draw`]). Until it does, the encoder it was recorded into
+    /// may be dropped unsubmitted (a frame with no surface texture), so the
+    /// target need not hold it (design: render (#521)).
+    shown: std::cell::Cell<bool>,
 }
 
 /// The battlefield's colour target and depth buffer with their views,
@@ -1074,7 +1079,17 @@ impl GpuDraw {
     /// pixel covers a whole square of screen pixels and the batch's texel
     /// reads (`batch2d.wgsl`, pixel centres floored in view pixels) give
     /// the nearest-neighbour enlargement of the 1x picture.
+    ///
+    /// A frame is drawn once the encoder its [`GpuDraw::prepare`] recorded
+    /// into is submitted, or recorded into that encoder to be submitted with
+    /// it: the battlefield it recorded counts as shown from then on, and a
+    /// frame that is not drawn leaves it to be recorded again (design:
+    /// render (#521)).
     pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>) {
+        if let Some(m) = self.map.as_ref() {
+            // design: render (#521)
+            m.shown.set(true);
+        }
         let (f, target) = self.screen;
         if f > 1 {
             // design: readable text and display scale (lead's request 2026-11-10): whole-number factor, nearest neighbour, from the top left corner
@@ -1117,6 +1132,7 @@ impl GpuDraw {
                 light: None,
                 light_tags: 0,
                 drawn: None,
+                shown: std::cell::Cell::new(false),
             });
         }
         let m = self.map.as_mut().ok_or("no map renderer")?;
@@ -1182,7 +1198,9 @@ impl GpuDraw {
         self.laps.light = drawn - lit;
         let stamp = s.scene_stamp();
         // design: render (#112): nothing the drawing reads changed since the target was drawn, so it shows as it is
+        // design: render (#521): once a drawn frame took the encoder it was recorded into
         if kept
+            && m.shown.get()
             && m.drawn
                 .as_ref()
                 .is_some_and(|d| d.stamp == stamp && d.view == v && d.filter == *s.filter())
@@ -1208,6 +1226,8 @@ impl GpuDraw {
             view: v,
             filter: s.filter().clone(),
         });
+        // design: render (#521): recorded, not yet shown: a frame dropped before it is drawn leaves the next frame to record it again
+        m.shown.set(false);
         self.laps.map = lap() - drawn;
         Ok(())
     }
@@ -1427,7 +1447,7 @@ impl Gfx {
             .set_screen(factor, (self.config.width, self.config.height));
         self.draw
             .prepare(&self.device, &self.queue, client, view, &mut encoder);
-        // design: render (#130): the surface texture is taken after the frame's CPU work, just before the final pass, so it is held as briefly as can be. A frame that gets none drops its encoder; its uploads are queued writes and go with the next submission, and the next frame records the battlefield again.
+        // design: render (#130): the surface texture is taken after the frame's CPU work, just before the final pass, so it is held as briefly as can be. A frame that gets none drops its encoder; its uploads are queued writes and go with the next submission, and the next frame records the battlefield again (design: render (#521): a frame not drawn leaves the battlefield it recorded unshown, `GpuDraw::draw`).
         let t0 = now();
         let (frame, state) = match self.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(t) => (Some(t), SurfaceState::Success),
