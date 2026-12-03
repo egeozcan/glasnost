@@ -308,6 +308,49 @@ mod tests {
         }
     }
 
+    /// Two 20 MB track files mounted loose: T0 plays, T1 does not parse.
+    fn big_tracks() -> InstallMusic {
+        let db = b"[Themes]\n0=T0\n1=T1\n[T0]\nSound=t0\n[T1]\nSound=t1\n".to_vec();
+        let good = Pcm {
+            sample_rate: 22050,
+            channels: 2,
+            samples: vec![300; 10 << 20],
+        }
+        .to_wav();
+        let bad = vec![b'x'; 20 << 20];
+        let mut vfs = Vfs::new(Default::default(), glasnost_vfs::MountOptions::default());
+        let mut opts = *vfs.game_options();
+        opts.mod_layer = true;
+        pollster::block_on(vfs.mount_install(vec![
+            picked("thememd.ini", db),
+            picked("t0.wav", good),
+            picked("t1.wav", bad),
+        ]));
+        pollster::block_on(vfs.mount_startup(opts));
+        pollster::block_on(InstallMusic::read(&vfs)).expect("database")
+    }
+
+    /// #562 and #563's bench: the time to open a 20 MB track that plays and
+    /// one that does not parse, 30 times each, as one game's player does;
+    /// run with `--ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn bench_music_open() {
+        let m = big_tracks();
+        let mut files = m.files.clone();
+        for (k, what) in [(0, "playable"), (1, "unplayable")] {
+            let start = std::time::Instant::now();
+            let mut ready = 0;
+            for _ in 0..30 {
+                ready += usize::from(matches!(files.open(k), Load::Ready(_)));
+            }
+            println!(
+                "bench_music_open: {what} 20 MB track, {:.3} ms an open, ready {ready} of 30",
+                start.elapsed().as_secs_f64() * 1000.0 / 30.0
+            );
+        }
+    }
+
     // spec: S-0703 claim 8a and MU10 part a's engine fixture (the importer warning names the entry whose present file does not parse; the file still counts as present)
     #[test]
     fn a_present_file_that_does_not_parse_gives_a_warning() {
