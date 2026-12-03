@@ -436,9 +436,7 @@ pub fn nearest_single(text: &str) -> F32 {
 
 // nocite: vector and matrix dimensions (three axes)
 pub(crate) fn identity() -> [[F32; 3]; 3] {
-    let one = nearest_single("1");
-    let zero = nearest_single("0");
-    [[one, zero, zero], [zero, one, zero], [zero, zero, one]]
+    [[ONE, ZERO, ZERO], [ZERO, ONE, ZERO], [ZERO, ZERO, ONE]]
 }
 
 /// The ramp matrices by shape 0 … 20 (S-0106 table C4).
@@ -1440,7 +1438,32 @@ pub(crate) fn transposed(m: &[[F32; 3]; 3]) -> [[F32; 3]; 3] {
     t
 }
 
+/// The single-precision 1, −1 and 0 (their IEEE single encodings), which
+/// `nearest_single` gives for "1", "-1" and "0"; a test checks it.
+// spec: S-0613 F3 (the entries 1 of S and Z, the singles nearest the decimals)
+const ONE: F32 = F32(0x3f80_0000);
+// spec: S-0613 F3 (the entry −1 of S and Z, the single nearest the decimal)
+const MINUS_ONE: F32 = F32(0xbf80_0000);
+// spec: S-0613 F3 (the entries 0 of S and Z)
+const ZERO: F32 = F32(0);
+
+// spec: S-0613 F3 (S = diag(1, −1, 1))
 // nocite: vector and matrix dimensions (three axes)
+pub(crate) const S_DIAG: [[F32; 3]; 3] = [
+    [ONE, ZERO, ZERO],
+    [ZERO, MINUS_ONE, ZERO],
+    [ZERO, ZERO, ONE],
+];
+// spec: S-0613 F3 (Z = diag(1, 1, −1))
+// nocite: vector and matrix dimensions (three axes)
+pub(crate) const Z_DIAG: [[F32; 3]; 3] = [
+    [ONE, ZERO, ZERO],
+    [ZERO, ONE, ZERO],
+    [ZERO, ZERO, MINUS_ONE],
+];
+
+// nocite: vector and matrix dimensions (three axes)
+#[cfg(test)]
 pub(crate) fn diagonal(a: &str, b: &str, c: &str) -> [[F32; 3]; 3] {
     let z = nearest_single("0");
     [
@@ -1478,8 +1501,7 @@ pub fn deflection(w: &World, p: Pos) -> [F32; 2] {
         F64::from_i64(-i64::from(depth), mode).to_f32(mode),
     ];
     // spec: S-0613 F3 (S = diag(1, −1, 1), Z = diag(1, 1, −1); w = S · M · Z · Mᵀ · S · v⁰, transformed from right to left)
-    let s = diagonal("1", "-1", "1");
-    let z = diagonal("1", "1", "-1");
+    let (s, z) = (S_DIAG, Z_DIAG);
     let v = transform(&s, v0, mode);
     let v = transform(&transposed(&m), v, mode);
     let v = transform(&z, v, mode);
@@ -1623,10 +1645,16 @@ pub(crate) fn move_particle(w: &World, t: &ParticleType, p: &mut Particle) {
 /// leave successors, newest dead first, and are removed.
 fn second_pass(w: &mut World, sys: ObjectId) {
     let rules = w.rules_arc();
-    let Some(s) = w.gas.systems.get(&sys) else {
+    // The list is taken out while its particles move and put back after:
+    // a move reads no system's particles.
+    let Some(mut list) = w
+        .gas
+        .systems
+        .get_mut(&sys)
+        .map(|s| std::mem::take(&mut s.particles))
+    else {
         return;
     };
-    let mut list = s.particles.clone();
     // spec: S-0613 claims 6 and 11 (only particles not marked dead move) and S-0616 claim 3 (the particle's own kind chooses the move: gas F5, smoke claim 7, fire claim 13)
     for p in list.iter_mut().filter(|p| !p.dead) {
         crate::particles::move_one(w, p);
@@ -1675,6 +1703,15 @@ pub fn particles(w: &World) -> impl Iterator<Item = (&Particle, &ParticleSystem)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // spec: S-0613 F3 (S = diag(1, −1, 1), Z = diag(1, 1, −1), the singles nearest the decimals)
+    #[test]
+    fn the_constant_matrices_are_the_parsed_ones() {
+        assert_eq!(S_DIAG, diagonal("1", "-1", "1"));
+        assert_eq!(Z_DIAG, diagonal("1", "1", "-1"));
+        assert_eq!(identity(), diagonal("1", "1", "1"));
+        assert_eq!(ZERO, nearest_single("0"));
+    }
 
     fn fog(max_ec: i32, advance: i8, end_stage: i8, delete_at_limit: bool) -> ParticleType {
         ParticleType {

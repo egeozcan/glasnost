@@ -886,11 +886,18 @@ pub fn cell_destination_height(w: &World, id: ObjectId, c: CellXY) -> i32 {
 /// of the tick.
 fn ask(w: &mut World, id: ObjectId, first: bool) {
     let t = w.tick;
-    let Some(o) = w.obj(id).cloned() else { return };
+    let Some(o) = w.obj(id) else { return };
     let Some(&d) = o.path.steps.first() else {
         return;
     };
     let here = o.pos.cell();
+    // The walker as it asks, which the outcomes read.
+    let owner = o.owner;
+    let blocked_since = o
+        .path
+        .blocked_since
+        .filter(|_| o.path.blocked_for == o.dest);
+    let retry_at = o.path.retry_at;
     let (dx, dy) = STEPS[usize::from(d % 8)]; // spec: S-0212 Terms (step directions 0 to 7)
     let next = CellXY::new(here.x + dx, here.y + dy);
     let reference = occupancy::reference_level(w, id);
@@ -940,7 +947,6 @@ fn ask(w: &mut World, id: ObjectId, first: bool) {
                     // spec: S-0209 claim 9 (the first listed object not allied becomes the target; a wall cell otherwise)
                     let layer = occupancy::layers_for(w, next, reference).0;
                     let first_obj = w.cells.list(next, layer).first().copied();
-                    let owner = o.owner;
                     let tgt = match first_obj {
                         Some(f) => (!w.allied(owner, w.obj(f).and_then(|x| x.owner)))
                             .then_some(Target::Object(f)),
@@ -967,11 +973,7 @@ fn ask(w: &mut World, id: ObjectId, first: bool) {
         }
         Outcome::MovingBlocker => {
             // spec: S-0209 claim 10 (wait; start the blockage delay on the first such tick; r60: a new destination, by an order, a scatter or any other rule, starts it afresh at the first moving-blocker answer after it; r76: so does every assignment of the destination it already has, path::destination_changed)
-            let since = o
-                .path
-                .blocked_since
-                .filter(|_| o.path.blocked_for == o.dest)
-                .unwrap_or(t);
+            let since = blocked_since.unwrap_or(t);
             if let Some(ob) = w.obj_mut(id) {
                 ob.path.blocked_since = Some(since);
                 ob.path.blocked_for = ob.dest;
@@ -979,7 +981,7 @@ fn ask(w: &mut World, id: ObjectId, first: bool) {
             let waiting = path::delay_runs(w, id);
             trace::record(w, id, || trace::What::Blocked {
                 since,
-                waiting_until: waiting.then_some(o.path.retry_at),
+                waiting_until: waiting.then_some(retry_at),
             });
             // spec: S-0212 claim 21 (r97: the re-path waits for a running delay, which a destination changed to a different one or cleared has ended for the walk locomotor)
             if !path::waits(w, id) {
@@ -1007,17 +1009,19 @@ fn ask(w: &mut World, id: ObjectId, first: bool) {
 /// Claim 8 of S-0209: give up within the close-enough distance, or ask the
 /// cell's occupants to make room.
 fn stationary_friendly(w: &mut World, id: ObjectId, next: CellXY) {
-    let Some(o) = w.obj(id).cloned() else { return };
+    let Some(o) = w.obj(id) else { return };
+    // The walker as it asks, which the give-up test reads.
+    let (o_dest, o_pos, no_contact) = (o.dest, o.pos, o.contact.is_none());
     let r = w.rules_arc();
     // spec: S-0209 claim 8 and F1 (the walker's locomotor destination) and S-0208 claim 18 and F9 (a cell destination's height: 414 leptons above the terrain on a high-bridge cell, whatever the walker's layer)
-    let destination = match o.dest {
+    let destination = match o_dest {
         Some(Target::Cell(c)) => Some(Pos::centre(c, cell_destination_height(w, id, c))),
         _ => path::heading_point(w, id),
     };
     if let Some(dest) = destination {
-        let dx = i64::from(dest.x - o.pos.x);
-        let dy = i64::from(dest.y - o.pos.y);
-        let dz = i64::from(dest.z - o.pos.z);
+        let dx = i64::from(dest.x - o_pos.x);
+        let dy = i64::from(dest.y - o_pos.y);
+        let dz = i64::from(dest.z - o_pos.z);
         // spec: S-0209 F1 (D = trunc(√̃(Δx² + Δy² + Δz²)), give up when D < close-enough)
         let d = root_floor(
             (dx * dx + dy * dy + dz * dz) as u64,
@@ -1026,11 +1030,10 @@ fn stationary_friendly(w: &mut World, id: ObjectId, next: CellXY) {
         ) as i64;
         let tunnel = w
             .cells
-            .cell(o.pos.cell())
+            .cell(o_pos.cell())
             .is_some_and(|c| c.land == land::TUNNEL);
         // spec: S-0209 claim 8 (within the close-enough distance, in contact with nothing, |Δz| < 208, not a tunnel cell)
-        if d < i64::from(r.general.close_enough) && o.contact.is_none() && dz.abs() < 208 && !tunnel
-        {
+        if d < i64::from(r.general.close_enough) && no_contact && dz.abs() < 208 && !tunnel {
             trace::record(w, id, || trace::What::GaveUp);
             if let Some(ob) = w.obj_mut(id) {
                 ob.dest = None;
@@ -1106,13 +1109,16 @@ pub(crate) fn mission_target_in(w: &World, id: ObjectId, c: CellXY) -> bool {
 /// Chooses the walking target in the next cell (S-0208 claims 3 and 4).
 /// Returns whether a target was chosen.
 fn choose_target(w: &mut World, id: ObjectId, d: u8, next: CellXY) -> bool {
-    let Some(o) = w.obj(id).cloned() else {
+    let Some(o) = w.obj(id) else {
         return false;
     };
+    // The walker as it chooses, which the choice reads.
+    let (o_pos, owner) = (o.pos, o.owner);
+    let walk_target = o.walk.as_ref().and_then(|s| s.target);
     let q = w.rules().quirks;
     let (dx, dy) = STEPS[usize::from(d % 8)]; // spec: S-0212 Terms (step directions 0 to 7)
     // spec: S-0208 claim 3 (the desired point: the current position moved by one cell step)
-    let desired = (o.pos.x + 256 * dx, o.pos.y + 256 * dy);
+    let desired = (o_pos.x + 256 * dx, o_pos.y + 256 * dy);
     let class = position_class(desired.0.rem_euclid(256), desired.1.rem_euclid(256), true); // spec: S-0204 claim 2 (the position within the cell)
     let mission = mission_target_in(w, id, next);
     // spec: S-0209 Terms (cell layer that counts for a walker's ask: its own height level, plus 4 while on a bridge deck; deck objects past a difference of 1, the deck record at exactly 4 above)
@@ -1125,7 +1131,7 @@ fn choose_target(w: &mut World, id: ObjectId, d: u8, next: CellXY) -> bool {
     });
     // spec: S-0208 claim 3 and S-0209 claim 15 (the selected surface: deck exactly when the asked cell carries a high bridge and z > F + 312, F the terrain surface at the desired point; independent of the entry check's record and the walker's layer)
     let high = w.cells.idx(next).is_some_and(|i| w.cells.deck[i]);
-    let surface = if high && o.pos.z > w.surface_at(desired.0, desired.1) + DECK_CHOICE {
+    let surface = if high && o_pos.z > w.surface_at(desired.0, desired.1) + DECK_CHOICE {
         Layer::Deck
     } else {
         Layer::Ground
@@ -1141,11 +1147,11 @@ fn choose_target(w: &mut World, id: ObjectId, d: u8, next: CellXY) -> bool {
     let target = Pos::new(x, y, z);
     // spec: S-0208 claim 3 and S-0209 claim 15 (the old mark is cleared by the former walking target's position and height, or the walker's actual ones without a target; not by the new surface or layer)
     let oq = crate::objects::occ_quirks(w);
-    let old = o.walk.as_ref().and_then(|s| s.target).unwrap_or(o.pos);
+    let old = walk_target.unwrap_or(o_pos);
     w.cells
         .clear_infantry(old.cell(), reservation_layer(w, old), id, oq);
     let mark = position_class(u, v, q.top_position_counts_as_centre);
-    if let Some(h) = o.owner {
+    if let Some(h) = owner {
         // spec: S-0209 claims 1 and 15 (the reservation and infantry house marked on the selected surface at once)
         w.cells.mark_infantry(next, surface, mark, id, h);
     }
@@ -1162,7 +1168,7 @@ fn choose_target(w: &mut World, id: ObjectId, d: u8, next: CellXY) -> bool {
 /// Arrival on the walking target (S-0208 claim 6).
 fn arrive(w: &mut World, id: ObjectId, target: Pos) {
     let t = w.tick;
-    let Some(o) = w.obj(id).cloned() else { return };
+    let Some(o) = w.obj(id) else { return };
     let old = o.pos.cell();
     let layer = entered_layer(w, o.layer, old, target.cell());
     if let Some(ob) = w.obj_mut(id) {

@@ -254,18 +254,38 @@ const T1: [&[i32]; 10] = [
 
 /// The displacements of the sight shape of radius `r` (claim 6).
 pub fn shape(r: i32) -> Vec<(i32, i32)> {
-    let mut out = Vec::new();
+    shape_iter(r).collect()
+}
+
+/// The half widths of the sight shape of radius `r` by row distance
+/// (claim 6's table T1), empty for a radius of 0 or less.
+fn shape_row(r: i32) -> &'static [i32] {
     if r <= 0 {
-        return out;
+        return &[];
     }
-    let row = T1[(r.min(MAX_RADIUS) - 1) as usize];
-    for dy in -(row.len() as i32 - 1)..=(row.len() as i32 - 1) {
+    T1[(r.min(MAX_RADIUS) - 1) as usize]
+}
+
+/// The displacements of [`shape`], in the same order, without collecting
+/// them.
+fn shape_iter(r: i32) -> impl Iterator<Item = (i32, i32)> {
+    let row = shape_row(r);
+    // An empty row gives n = -1 and so no rows.
+    let n = row.len() as i32 - 1;
+    (-n..=n).flat_map(move |dy| {
         let hw = row[dy.unsigned_abs() as usize];
-        for dx in -hw..=hw {
-            out.push((dx, dy));
-        }
-    }
-    out
+        (-hw..=hw).map(move |dx| (dx, dy))
+    })
+}
+
+/// The number of displacements of [`shape`].
+fn shape_len(r: i32) -> usize {
+    let row = shape_row(r);
+    // spec: S-0409 claim 6 (row dy holds 2·hw + 1 cells; rows −dy and dy share a half width, row 0 is one row)
+    row.iter()
+        .enumerate()
+        .map(|(i, &hw)| (2 * hw as usize + 1) * if i == 0 { 1 } else { 2 })
+        .sum()
 }
 
 /// The step towards the centre of table T2 (claim 7).
@@ -398,7 +418,8 @@ fn sight_cells_with(w: &World, p: Pos, r: i32, height_test: bool) -> Vec<u32> {
     }
     let observer = p.z / LEVEL; // spec: S-0409 Terms (observer level = trunc(Z / 104))
     let block = height_test && w.rules().econ.shroud.reveal_by_height;
-    for (dx, dy) in shape(r.min(MAX_RADIUS)) {
+    out.reserve(shape_len(r.min(MAX_RADIUS)));
+    for (dx, dy) in shape_iter(r.min(MAX_RADIUS)) {
         let t = CellXY::new(c.x + dx, c.y + dy);
         // spec: S-0409 claim 6 (only legal cells are covered; no sight wraps)
         let Some(i) = idx(w, t) else { continue };
@@ -2007,6 +2028,38 @@ mod discover_tests {
             let found = &hs(&b, h).expect("a player house").discovered;
             assert!(!found.is_empty());
             assert_eq!(&hs(&a, h).expect("a player house").discovered, found);
+        }
+    }
+}
+
+#[cfg(test)]
+mod shape_tests {
+    use super::*;
+
+    /// The shape as it was built before it was read without collecting.
+    fn collected(r: i32) -> Vec<(i32, i32)> {
+        let mut out = Vec::new();
+        if r <= 0 {
+            return out;
+        }
+        let row = T1[(r.min(MAX_RADIUS) - 1) as usize];
+        for dy in -(row.len() as i32 - 1)..=(row.len() as i32 - 1) {
+            let hw = row[dy.unsigned_abs() as usize];
+            for dx in -hw..=hw {
+                out.push((dx, dy));
+            }
+        }
+        out
+    }
+
+    // spec: S-0409 claim 6 (the sight shape of each radius, in the same order; table T1)
+    #[test]
+    fn the_shape_read_in_place_is_the_collected_shape() {
+        for r in -2..=MAX_RADIUS + 2 {
+            let want = collected(r);
+            assert_eq!(shape_iter(r).collect::<Vec<_>>(), want, "radius {r}");
+            assert_eq!(shape(r), want, "radius {r}");
+            assert_eq!(shape_len(r), want.len(), "radius {r}");
         }
     }
 }

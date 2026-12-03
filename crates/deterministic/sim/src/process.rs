@@ -220,17 +220,19 @@ pub(crate) fn target_pos(w: &World, t: Target) -> Pos {
 /// placement fall-back.
 pub fn fall_back(w: &mut World, id: ObjectId, placement: bool) {
     let t = w.tick;
-    let Some(o) = w.obj(id).cloned() else { return };
+    let Some(o) = w.obj(id) else { return };
     if !o.kind.is_mobile() {
         return;
     }
+    // The actor as the fall-back begins, which the common effects test and the kind dispatch read.
+    let (kind, last_common_effects) = (o.kind, o.beh.last_common_effects);
     // spec: S-0501 claim 18 and table T2 (the first three rows come before the common effects)
     // spec: S-0514 claim 14 (revision 5: an aircraft early exit skips the common effects and so causes no release)
     if crate::air::fall_back_early(w, id) {
         return;
     }
     // spec: S-0215 claim 13 (the common effects at most once per actor per tick)
-    if o.beh.last_common_effects != Some(t) {
+    if last_common_effects != Some(t) {
         if let Some(ob) = w.obj_mut(id) {
             ob.beh.last_common_effects = Some(t);
         }
@@ -249,17 +251,19 @@ pub fn fall_back(w: &mut World, id: ObjectId, placement: bool) {
         // spec: S-0215 claim 13 (the route row: it follows a route, the approach row does not apply and it is not in a patrol already begun: it issues the action of the next route point as an order, taking effect at the order boundary); our engine has no patrol progress, so no patrol has begun
         crate::routes::fall_back(w, id);
         // spec: S-0215 claim 13 (an infantry unit that is not a harvesting slave, guard spot on another cell, not given its locomotor back: it becomes the destination)
-        let Some(o2) = w.obj(id).cloned() else { return };
-        if o2.kind == Kind::Infantry
+        let Some(o2) = w.obj(id) else { return };
+        // The actor after the common effects, which the guard spot row reads.
+        let (kind2, guard_spot2, cell2, dest2) = (o2.kind, o2.guard_spot, o2.pos.cell(), o2.dest);
+        if kind2 == Kind::Infantry
             && !restored
             && !crate::seams::is_harvesting_slave(w, id)
-            && let Some(gs) = o2.guard_spot
+            && let Some(gs) = guard_spot2
         {
             let gc = match gs {
                 Target::Cell(c) => Some(c),
                 Target::Object(x) => w.obj(x).map(|g| g.pos.cell()),
             };
-            if gc.is_some_and(|c| c != o2.pos.cell())
+            if gc.is_some_and(|c| c != cell2)
                 && let Some(ob) = w.obj_mut(id)
             {
                 // spec: S-0215 claim 13 (Q-0202: the guard spot replaces a resumed attack-move destination)
@@ -274,11 +278,11 @@ pub fn fall_back(w: &mut World, id: ObjectId, placement: bool) {
                     crate::teleport::placement_destination(w, id);
                 }
                 // spec: S-0107 claim 15 (a destination assigned: the destination-driven get-up)
-                crate::infantry::destination_assigned(w, id, o2.dest);
+                crate::infantry::destination_assigned(w, id, dest2);
             }
         }
     }
-    match o.kind {
+    match kind {
         Kind::Infantry => fall_back_infantry(w, id, placement),
         Kind::Vehicle => fall_back_vehicle(w, id, placement),
         // spec: S-0501 claim 18 and table T2 (the aircraft rows)
@@ -326,11 +330,19 @@ fn guard_area_ability(w: &World, id: ObjectId) -> bool {
 /// Claim 14 (infantry).
 fn fall_back_infantry(w: &mut World, id: ObjectId, placement: bool) {
     let r = w.rules_arc();
-    let Some(o) = w.obj(id).cloned() else { return };
+    let Some(o) = w.obj(id) else { return };
     let Some(u) = r.unit(o.kind, o.type_index) else {
         return;
     };
     let cur = o.beh.current;
+    // The unit as the table is judged, which the rows read.
+    let (attack_move, has_target, o_dest, queued, owner) = (
+        o.attack_move.is_some(),
+        o.target.is_some(),
+        o.dest,
+        !o.queued_dests.is_empty(),
+        o.owner,
+    );
     // spec: S-0215 claim 14 (nothing is queued while the current behaviour is patrol or area guard)
     let blocked = matches!(cur, Some(Behaviour::Patrol | Behaviour::AreaGuard));
     let again = matches!(cur, Some(Behaviour::Sabotage | Behaviour::Capture));
@@ -340,11 +352,11 @@ fn fall_back_infantry(w: &mut World, id: ObjectId, placement: bool) {
         }
     };
     // spec: S-0215 claim 14 row 1 (attack-move memory, or wait: nothing changes)
-    if o.attack_move.is_some() || cur == Some(Behaviour::Wait) {
+    if attack_move || cur == Some(Behaviour::Wait) {
         return;
     }
     // spec: S-0215 claim 14 row 2 (a target: attack, or the current sabotage or capture again)
-    if o.target.is_some() {
+    if has_target {
         queue(
             w,
             if again {
@@ -355,8 +367,8 @@ fn fall_back_infantry(w: &mut World, id: ObjectId, placement: bool) {
         );
         return;
     }
-    let mut dest = o.dest;
-    if dest.is_none() && !o.queued_dests.is_empty() {
+    let mut dest = o_dest;
+    if dest.is_none() && queued {
         // spec: S-0215 claim 14 row 3 (the first queued destination becomes the destination)
         if let Some(ob) = w.obj_mut(id) {
             let first = ob.queued_dests.remove(0);
@@ -390,10 +402,10 @@ fn fall_back_infantry(w: &mut World, id: ObjectId, placement: bool) {
     if cur.is_some_and(|b| r.behaviour(b).zombie || r.behaviour(b).paralysed) {
         return;
     }
-    let human = o.owner.is_none_or(|h| w.houses[usize::from(h.0)].human);
+    let human = owner.is_none_or(|h| w.houses[usize::from(h.0)].human);
     if !human {
         // The neutral and special houses keep rows 7 to 10 (S-0215 Terms, houses in our engine); no unit is a team member.
-        let skill = o.owner.map_or(0, |h| w.houses[usize::from(h.0)].skill);
+        let skill = owner.map_or(0, |h| w.houses[usize::from(h.0)].skill);
         let armed = u.primary.is_some();
         let b = if skill < r.general.iq_guard_area {
             // spec: S-0215 claim 14 row 7 (not human-controlled, skill below the area-guard threshold: guard)
@@ -1243,7 +1255,7 @@ fn process_move(w: &mut World, id: ObjectId) -> i32 {
     if let Some(d) = crate::econ::inplace::move_fallback(w, id) {
         return d;
     }
-    let Some(o) = w.obj(id).cloned() else {
+    let Some(o) = w.obj(id) else {
         return NO_RULE_DELAY;
     };
     let deployed = o.kind == Kind::Infantry
@@ -1251,6 +1263,8 @@ fn process_move(w: &mut World, id: ObjectId) -> i32 {
             .as_ref()
             .and_then(|s| s.seq)
             .is_some_and(Seq::is_deploy);
+    // The unit as the processing begins, which the last row reads.
+    let idle = o.dest.is_none() && o.beh.queued.is_none();
     if deployed {
         if crate::combat::acquire::player_owned(w, id) {
             // spec: S-0215 claim 22 (Infantry: a deployed unit of a human-controlled owner clears its destination, 1 tick; in our engine every player house, Terms, houses in our engine)
@@ -1267,7 +1281,7 @@ fn process_move(w: &mut World, id: ObjectId) -> i32 {
         // spec: S-0215 claim 22 (Infantry: one of a computer-controlled owner whose undeploy delay is 0 or more follows the general rule) (#235)
     }
     // spec: S-0215 claim 22 (no destination, not moving, nothing queued: falls back to rest, 1 tick)
-    if o.dest.is_none() && !moving(w, id) && o.beh.queued.is_none() {
+    if idle && !moving(w, id) {
         fall_back(w, id, false);
         return 1;
     }
@@ -1378,15 +1392,24 @@ fn hover_attack_cell(w: &mut World, id: ObjectId) {
 
 /// Attack (S-0215 claim 23).
 fn process_attack(w: &mut World, id: ObjectId) -> i32 {
-    let Some(o) = w.obj(id).cloned() else {
+    let Some(o) = w.obj(id) else {
         return NO_RULE_DELAY;
     };
-    if o.kind == Kind::Infantry {
-        if let Some(tg @ Target::Object(b)) = o.target
+    // The actor as the processing begins, which the infantry rows read.
+    let (kind, target, before, deployed) = (
+        o.kind,
+        o.target,
+        o.dest,
+        o.infantry
+            .as_ref()
+            .and_then(|s| s.seq)
+            .is_some_and(Seq::is_deploy),
+    );
+    if kind == Kind::Infantry {
+        if let Some(tg @ Target::Object(b)) = target
             && charges_building(w, id, b)
         {
             // spec: S-0215 claim 23 (Infantry, first row: explosive charges against a building that accepts charges and is not invisible: the target becomes the destination and sabotage is queued; 1 tick, no draw, none of the general rules)
-            let before = o.dest;
             if let Some(ob) = w.obj_mut(id) {
                 ob.dest = Some(tg);
                 ob.beh.queue(Some(Behaviour::Sabotage));
@@ -1400,11 +1423,6 @@ fn process_attack(w: &mut World, id: ObjectId) -> i32 {
             go_for_building(w, id, tg);
             return 1;
         }
-        let deployed = o
-            .infantry
-            .as_ref()
-            .and_then(|s| s.seq)
-            .is_some_and(Seq::is_deploy);
         if deployed && crate::combat::acquire::player_owned(w, id) {
             // spec: S-0215 claim 23 (third infantry row: a human-controlled owner, deployed, with or without a target, runs its deployed-firing rule, S-0517 claim 16, the standard delay not halved; in our engine every player house, while the neutral, special and test-only computer-controlled player houses keep the original's rule, which has no such row: Terms, houses in our engine) (#230)
             deployed_firing(w, id);
@@ -1431,10 +1449,12 @@ fn process_attack(w: &mut World, id: ObjectId) -> i32 {
 
 /// Guard (S-0215 claim 24).
 fn process_guard(w: &mut World, id: ObjectId) -> i32 {
-    let Some(o) = w.obj(id).cloned() else {
+    let Some(o) = w.obj(id) else {
         return NO_RULE_DELAY;
     };
-    if o.kind == Kind::Vehicle {
+    // The actor as the processing begins, which the rows read.
+    let (kind, had_target) = (o.kind, o.target.is_some());
+    if kind == Kind::Vehicle {
         // spec: S-0215 claim 24 vehicle table row 1 (a slave master for which S-0402's wake-up rule holds: wakes its slaves, the standard delay; excludes the rest)
         if crate::seams::slave_wake_rule_holds(w, id) {
             crate::seams::wake_slaves(w, id);
@@ -1452,19 +1472,19 @@ fn process_guard(w: &mut World, id: ObjectId) -> i32 {
         // spec: S-0215 claim 24 (D_r with no draw, the rate of the behaviour being processed: enter is queued without a start)
         return rate_delay(w, id);
     }
-    if o.target.is_some() {
+    if had_target {
         // spec: S-0215 r139 claim 24 (Other actors, a target when the processing began: a hover-attack type whose height above the surface is 0 takes the hover-attack cell of claim 23, by the same search and assignment; Q-3101) (#234)
         hover_attack_cell(w, id);
     }
     // spec: S-0518 claim 14 (a charger with no target in guard looks at the cells next to it; when it takes a building its idle action does not run, but the delay selection of the table below still does, with the rate of guard; Q-0985 answered by revision 3)
-    let charging = o.target.is_none() && crate::linked::start_charging(w, id);
-    if !charging && o.target.is_none() && o.kind == Kind::Infantry {
+    let charging = !had_target && crate::linked::start_charging(w, id);
+    if !charging && !had_target && kind == Kind::Infantry {
         // spec: S-0215 claim 24 (no target: attempts its idle action, S-0107 claim 14)
         let in_progress = moving(w, id);
         infantry::idle_attempt(w, id, in_progress);
     }
     let t = w.tick;
-    let Some(o) = w.obj(id).cloned() else {
+    let Some(o) = w.obj(id) else {
         return NO_RULE_DELAY;
     };
     // spec: S-0215 claim 24 (the actor's weapon is still rearming: the rearm time remaining, no draw)
@@ -1487,19 +1507,21 @@ fn process_hunt(w: &mut World, id: ObjectId) -> i32 {
     let stale = w.rules().quirks.stale_suspended_revert; // spec: S-0215 Edge cases (quirks.stale_suspended_revert)
     let t = w.tick;
     let r = w.rules_arc();
-    let Some(o) = w.obj(id).cloned() else {
+    let Some(o) = w.obj(id) else {
         return NO_RULE_DELAY;
     };
-    let Some(u) = r.unit(o.kind, o.type_index).cloned() else {
+    let Some(u) = r.unit(o.kind, o.type_index) else {
         return NO_RULE_DELAY;
     };
+    // The actor's kind as the processing begins, which the rows read.
+    let kind = o.kind;
     let stupid = u.raw.stupid_hunt.unwrap_or(false);
     if let Some(tg) = computer_taker_target(w, id) {
         // spec: S-0215 claim 27 (Infantry of a computer-controlled owner, original only, judged on the target held when the processing begins: a building it may take, as claim 23's second row; 1 tick, no draw, no search, no targeting-timer restart, no idle action; S-0215 Terms, Test-only computer-controlled player house)
         go_for_building(w, id, tg);
         return 1;
     }
-    if o.kind == Kind::Vehicle && u.raw.deploys_into.is_some() {
+    if kind == Kind::Vehicle && u.raw.deploys_into.is_some() {
         // spec: S-0215 claim 27 (a deploying vehicle seeks a clear spot to deploy; the deploy specs own it)
         w.note("S-0215 claim 27: a hunting vehicle that deploys does not seek a spot yet (deploy specs)");
         return standard_delay(w, id);
@@ -1524,7 +1546,7 @@ fn process_hunt(w: &mut World, id: ObjectId) -> i32 {
                 || crate::combat::veterancy::has_ability(w, id, crate::combat::data::Ability::C4);
             let building = matches!(tg, Target::Object(x) if w.obj(x).is_some_and(|b| b.kind == Kind::Building));
             let ready_now = ready(w, id);
-            if o.kind == Kind::Infantry && ((u.engineer && !charges) || u.vehicle_thief) {
+            if kind == Kind::Infantry && ((u.engineer && !charges) || u.vehicle_thief) {
                 // spec: S-0215 claim 27 (an engineer or vehicle thief: the target as destination, capture queued with an immediate start if ready)
                 if let Some(ob) = w.obj_mut(id) {
                     let before = ob.dest;
@@ -1534,7 +1556,7 @@ fn process_hunt(w: &mut World, id: ObjectId) -> i32 {
                     // spec: S-0107 claim 15 (a destination assigned: the destination-driven get-up)
                     crate::infantry::destination_assigned(w, id, before);
                 }
-            } else if o.kind == Kind::Infantry && charges && building {
+            } else if kind == Kind::Infantry && charges && building {
                 // spec: S-0215 claim 27 (explosive charges against a building: sabotage)
                 if let Some(ob) = w.obj_mut(id) {
                     let before = ob.dest;
@@ -1545,7 +1567,7 @@ fn process_hunt(w: &mut World, id: ObjectId) -> i32 {
                     crate::infantry::destination_assigned(w, id, before);
                 }
             } else {
-                if o.kind == Kind::Infantry
+                if kind == Kind::Infantry
                     && let Some(ob) = w.obj_mut(id)
                 {
                     // spec: S-0215 claim 27 (any other infantry unit clears its destination)
@@ -1556,7 +1578,7 @@ fn process_hunt(w: &mut World, id: ObjectId) -> i32 {
             }
         }
         None => {
-            if o.kind == Kind::Infantry {
+            if kind == Kind::Infantry {
                 // spec: S-0215 claim 27 (without a target: it attempts its idle action)
                 let ip = moving(w, id);
                 infantry::idle_attempt(w, id, ip);
@@ -1734,15 +1756,24 @@ pub(crate) fn process_area_guard(w: &mut World, id: ObjectId) -> i32 {
     let stale = w.rules().quirks.stale_suspended_revert; // spec: S-0215 Edge cases (quirks.stale_suspended_revert)
     let t = w.tick;
     let r = w.rules_arc();
-    let Some(o) = w.obj(id).cloned() else {
+    let Some(o) = w.obj(id) else {
         return NO_RULE_DELAY;
     };
-    let Some(u) = r.unit(o.kind, o.type_index).cloned() else {
+    let Some(u) = r.unit(o.kind, o.type_index) else {
         return NO_RULE_DELAY;
     };
+    // The actor as the processing begins, which the rows and the table read.
+    let kind = o.kind;
+    let pos = o.pos;
+    let rearm_until = o.combat.rearm_until;
+    let no_dest = o.dest.is_none();
+    let targeting_timer = o.targeting_timer;
+    let no_target = o.target.is_none();
+    let nothing_queued = o.beh.queued.is_none();
+    let mut guard_spot = o.guard_spot;
     let half = r.quirks.ranged_draw_half_span;
     // spec: S-0215 claim 26 row 1 (a slave master for which S-0402's wake-up rule holds: wakes its slaves, the standard delay)
-    if o.kind == Kind::Vehicle && crate::seams::slave_wake_rule_holds(w, id) {
+    if kind == Kind::Vehicle && crate::seams::slave_wake_rule_holds(w, id) {
         crate::seams::wake_slaves(w, id);
         return standard_delay(w, id);
     }
@@ -1760,7 +1791,7 @@ pub(crate) fn process_area_guard(w: &mut World, id: ObjectId) -> i32 {
         // spec: S-0215 claim 26 row 3 (D_r, no draw, with the rate of the behaviour then current: area guard's, enter being queued without a start)
         return rate_delay(w, id);
     }
-    if o.kind == Kind::Vehicle && u.harvester {
+    if kind == Kind::Vehicle && u.harvester {
         // spec: S-0215 claim 26 row 4 (a harvester: harvest at once; 1 + U(1, 10))
         if let Some(ob) = w.obj_mut(id) {
             ob.beh.queue_and_start_at_once(Behaviour::Harvest, t, stale);
@@ -1768,27 +1799,26 @@ pub(crate) fn process_area_guard(w: &mut World, id: ObjectId) -> i32 {
         return 1i32.wrapping_add(w.rng.ranged(1, 10, half)); // spec: S-0215 claim 26 row 4 (1 + U(1, 10))
     }
     // spec: S-0215 claim 26 (no row ended the processing: a slave master wakes its slaves anyway when its slave group is at rest, S-0402 claim 14)
-    if o.kind == Kind::Vehicle && crate::seams::slave_group_at_rest(w, id) {
+    if kind == Kind::Vehicle && crate::seams::slave_group_at_rest(w, id) {
         crate::seams::wake_slaves(w, id);
     }
-    let mut o = o;
-    if o.guard_spot.is_none() && o.beh.queued.is_none() {
+    if guard_spot.is_none() && nothing_queued {
         // spec: S-0215 claim 26 (no guard spot and nothing queued: takes its own cell; a spot so taken already qualifies for the table in this processing, Q-0231)
-        let spot = Target::Cell(o.pos.cell());
-        o.guard_spot = Some(spot);
+        let spot = Target::Cell(pos.cell());
+        guard_spot = Some(spot);
         if let Some(ob) = w.obj_mut(id) {
             ob.guard_spot = Some(spot);
         }
     }
     // spec: S-0215 claim 26 (the leash and search table for an actor with a guard spot)
-    if let Some(gs) = o.guard_spot {
+    if let Some(gs) = guard_spot {
         let gp = match gs {
             Target::Object(x) => w.reference_point(x),
             Target::Cell(_) => target_pos(w, gs),
         };
-        let dx = i64::from(o.pos.x - gp.x);
-        let dy = i64::from(o.pos.y - gp.y);
-        let dz = i64::from(o.pos.z - gp.z);
+        let dx = i64::from(pos.x - gp.x);
+        let dy = i64::from(pos.y - gp.y);
+        let dz = i64::from(pos.z - gp.z);
         // spec: S-0215 F4 (ρ₃ to the guard spot, minus 64 × (W + H) for a building, not below 0)
         let mut dist = root_floor(
             (dx * dx + dy * dy + dz * dz) as u64,
@@ -1817,13 +1847,13 @@ pub(crate) fn process_area_guard(w: &mut World, id: ObjectId) -> i32 {
         } else {
             leash(g)
         };
-        let firing = t < o.combat.rearm_until;
+        let firing = t < rearm_until;
         // spec: S-0215 claim 26 (the leash: not firing, no destination, distance above L)
-        let holds = !firing && o.dest.is_none() && dist > i64::from(leash);
+        let holds = !firing && no_dest && dist > i64::from(leash);
         // spec: S-0215 claim 26 (may search: passive acquisition allowed and the targeting timer run out)
-        let may = crate::combat::acquire::may_search_passively(w, id) && t >= o.targeting_timer;
+        let may = crate::combat::acquire::may_search_passively(w, id) && t >= targeting_timer;
         let idle = |w: &mut World| {
-            if o.kind == Kind::Infantry {
+            if kind == Kind::Infantry {
                 let ip = moving(w, id);
                 infantry::idle_attempt(w, id, ip);
             }
@@ -1838,7 +1868,7 @@ pub(crate) fn process_area_guard(w: &mut World, id: ObjectId) -> i32 {
                 crate::infantry::destination_assigned(w, id, None);
             }
         }
-        if (holds || o.target.is_none()) && may {
+        if (holds || no_target) && may {
             // spec: S-0215 claim 26 (the area search; a search that finds a target ends the processing with 1 tick)
             let found = crate::combat::acquire::search(
                 w,
@@ -1851,7 +1881,7 @@ pub(crate) fn process_area_guard(w: &mut World, id: ObjectId) -> i32 {
             }
             // spec: S-0215 claim 26 (a search that finds nothing is followed by an attempt at the idle action)
             idle(w);
-        } else if holds || o.target.is_none() {
+        } else if holds || no_target {
             // spec: S-0215 claim 26 (may not search: attempts its idle action)
             idle(w);
         } else {
@@ -1868,7 +1898,7 @@ pub(crate) fn process_area_guard(w: &mut World, id: ObjectId) -> i32 {
     }
     let dr = rate_delay(w, id);
     // spec: S-0215 claim 26 and F0 (D = k × D_r + U(1, 5), k = 2 for aircraft and 1 for every other kind)
-    let k = if o.kind == Kind::Aircraft { 2 } else { 1 };
+    let k = if kind == Kind::Aircraft { 2 } else { 1 };
     let d = dr.wrapping_mul(k).wrapping_add(w.rng.ranged(1, 5, half)); // spec: S-0215 F0 (U(1, 5))
     // spec: S-0215 F3 (trunc(D / 6) under the close-range condition)
     if close_range(w, id) { d / 6 } else { d }

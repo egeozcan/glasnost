@@ -10,8 +10,21 @@ use crate::tables::ATAN;
 pub type Facing = u16;
 
 /// Integer square root (floor).
+///
+/// Every root the table roots take fits 64 bits (their radicands stay below
+/// 2^48), so those go to the 64-bit integer root, exact like the Newton
+/// iteration it spares (#532); wider ones keep the 128-bit iteration.
 // nocite: integer square root (Newton iteration), not game behaviour
 pub fn isqrt(n: u128) -> u128 {
+    match u64::try_from(n) {
+        Ok(m) => u128::from(m.isqrt()),
+        Err(_) => isqrt_wide(n),
+    }
+}
+
+/// [`isqrt`] by Newton's iteration in 128 bits.
+// nocite: integer square root (Newton iteration), not game behaviour
+fn isqrt_wide(n: u128) -> u128 {
     if n < 2 {
         return n;
     }
@@ -636,6 +649,61 @@ mod tests {
     use super::*;
 
     const RZ: Rounding = Rounding::TowardZero;
+
+    /// The 128-bit Newton root as it stood before #532, the reference.
+    fn newton(n: u128) -> u128 {
+        if n < 2 {
+            return n;
+        }
+        let mut x = 1u128 << (128 - n.leading_zeros()).div_ceil(2);
+        loop {
+            let y = (x + n / x) / 2;
+            if y >= x {
+                return x;
+            }
+            x = y;
+        }
+    }
+
+    // The fast root equals the Newton root it replaced (#532): every input
+    // below 2^20; every radicand the table roots form (each 14-bit
+    // significand at both parities, and every short argument); perfect
+    // squares and their neighbours across the 64-bit range; the largest
+    // 64-bit inputs; a spread of pseudo-random inputs at every width; and
+    // wide ones, which keep the iteration.
+    #[test]
+    fn isqrt_matches_the_newton_root() {
+        let check = |n: u128| assert_eq!(isqrt(n), newton(n), "{n}");
+        (0..1u128 << 20).for_each(check);
+        for top in 0..1u128 << 14 {
+            for sh in 32..=46 {
+                check(top << sh);
+            }
+        }
+        for k in (0..1u128 << 32).step_by(65_521).chain([(1 << 32) - 1]) {
+            for n in [k * k, (k * k).saturating_sub(1), k * k + 1] {
+                check(n);
+            }
+        }
+        for n in [
+            u128::from(u64::MAX),
+            u128::from(u64::MAX) - 1,
+            1 << 63,
+            (1 << 64) - 2,
+        ] {
+            check(n);
+        }
+        let mut x = 0x9e37_79b9_7f4a_7c15u64;
+        for i in 0..400_000u32 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            check(u128::from(x >> (i % 64)));
+        }
+        for n in [1u128 << 64, (1 << 64) + 1, 1 << 100, u128::MAX] {
+            check(n);
+        }
+    }
 
     // The fast path's table and constant are the nearest Q64 and Q50 values
     // of bigmath's arctan(i/64) and 32768/π (#393).

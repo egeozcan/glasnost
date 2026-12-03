@@ -54,7 +54,7 @@ pub struct Track {
 impl Track {
     /// Whether `next` lies within this track's points.
     pub(crate) fn is_consistent(&self) -> bool {
-        (self.next as usize) <= self.points().len()
+        (self.next as usize) <= self.view().len()
     }
 
     /// The points before the target, in driven order.
@@ -67,6 +67,45 @@ impl Track {
             crate::econ::release::exit_track_points()
         } else {
             tracks::track(self.d, self.e).0
+        }
+    }
+
+    /// The points of [`Track::points`] as a view: an ordinary track's are
+    /// read from its table without collecting them.
+    fn view(&self) -> Points {
+        if self.bunker.is_some() || self.exit {
+            Points::Owned(self.points())
+        } else {
+            Points::Shape(tracks::shape(self.d, self.e).0)
+        }
+    }
+}
+
+/// The points of a track, as [`Track::view`] gives them.
+enum Points {
+    Shape(tracks::Shape),
+    Owned(Vec<Point>),
+}
+
+impl Points {
+    fn len(&self) -> usize {
+        match self {
+            Points::Shape(s) => s.len(),
+            Points::Owned(v) => v.len(),
+        }
+    }
+
+    fn get(&self, i: usize) -> Point {
+        match self {
+            Points::Shape(s) => s.get(i),
+            Points::Owned(v) => v[i],
+        }
+    }
+
+    fn last(&self) -> Option<Point> {
+        match self {
+            Points::Shape(s) => s.last(),
+            Points::Owned(v) => v.last().copied(),
         }
     }
 }
@@ -1303,11 +1342,11 @@ fn fresh_search(w: &mut World, id: ObjectId, u: &UnitRules) -> Search {
 
 /// The look at the first cell of a new path (S-0207 claim 15).
 fn first_cell_look(w: &mut World, id: ObjectId, u: &UnitRules) {
-    let Some(o) = w.obj(id).cloned() else { return };
+    let Some(o) = w.obj(id) else { return };
     let Some(&d) = o.path.steps.first() else {
         return;
     };
-    let here = o.pos.cell();
+    let (here, owner) = (o.pos.cell(), o.owner);
     let cell = neighbour(here, d);
     // spec: S-0207 claim 15 (first cell of a new path: an allied closed gate is told to open)
     if let Some(gate) = process::closed_friendly_gate(w, id, cell) {
@@ -1322,7 +1361,7 @@ fn first_cell_look(w: &mut World, id: ObjectId, u: &UnitRules) {
         return;
     };
     let near_owner = w.obj(near).and_then(|x| x.owner);
-    if !w.allied(o.owner, near_owner) {
+    if !w.allied(owner, near_owner) {
         return;
     }
     // spec: S-0207 claim 15 and F7 (the look's give-up test adds contact with nothing)
@@ -1495,7 +1534,9 @@ pub(crate) fn request_scatter(w: &mut World, id: ObjectId, c: CellXY) {
 /// cell's wall whatever its owner. It attacks by an override (S-0215 claim
 /// 10).
 pub(crate) fn attack_obstacle(w: &mut World, id: ObjectId, c: CellXY) {
-    let Some(o) = w.obj(id).cloned() else { return };
+    let Some(owner) = w.obj(id).map(|o| o.owner) else {
+        return;
+    };
     let r = w.rules_arc();
     let reference = occupancy::reference_level(w, id);
     let layer = occupancy::layers_for(w, c, reference).0;
@@ -1503,9 +1544,9 @@ pub(crate) fn attack_obstacle(w: &mut World, id: ObjectId, c: CellXY) {
         // spec: S-0207 table T4 (the first listed object when its house is not allied; a terrain object is never allied)
         Some(f) => {
             let fo = w.obj(f);
-            let allied = fo.is_some_and(|x| x.kind != Kind::Terrain && w.allied(o.owner, x.owner));
+            let allied = fo.is_some_and(|x| x.kind != Kind::Terrain && w.allied(owner, x.owner));
             // design: #439 (dummy mode: another house's vehicle never attacks a dummy-mode house's object in its way)
-            let spared = fo.is_some_and(|x| w.dummy_spares(o.owner, x.owner));
+            let spared = fo.is_some_and(|x| w.dummy_spares(owner, x.owner));
             (!allied && !spared).then_some(Target::Object(f))
         }
         // spec: S-0207 table T4 (no object listed: the cell's wall, whatever its owner)
@@ -1572,8 +1613,8 @@ fn crush_mode(w: &World, id: ObjectId, u: &UnitRules, first: CellXY, second: Cel
 /// blocker (S-0212 claim 22, S-0207 table T4, S-0503 table T1).
 pub(crate) fn blocked_step(w: &mut World, id: ObjectId) {
     let t = w.tick;
-    let Some(o) = w.obj(id).cloned() else { return };
-    let since = o.path.blocked_since.unwrap_or(t);
+    let Some(o) = w.obj(id) else { return };
+    let (since, retry_at) = (o.path.blocked_since.unwrap_or(t), o.path.retry_at);
     if let Some(ob) = w.obj_mut(id) {
         ob.path.blocked_since = Some(since);
         if let Some(dd) = ob.drive.as_mut() {
@@ -1583,7 +1624,7 @@ pub(crate) fn blocked_step(w: &mut World, id: ObjectId) {
     let waiting = path::delay_runs(w, id);
     trace::record(w, id, || trace::What::Blocked {
         since,
-        waiting_until: waiting.then_some(o.path.retry_at),
+        waiting_until: waiting.then_some(retry_at),
     });
     // spec: S-0212 claim 22 (a re-path for a blocked next step waits for the retry delay); claim 21 (a changed destination has ended it)
     if path::waits(w, id) {
@@ -1765,11 +1806,14 @@ fn spend(w: &mut World, id: ObjectId) -> bool {
     };
     // The vehicle and its track as the spending begins, which it reads.
     let (pos, budget, between_steps) = (o.pos, dd.budget, dd.between_steps);
-    let Some(tr) = dd.track.clone() else {
+    let Some(tr) = dd.track.as_ref() else {
         return false;
     };
-    let pts = tr.points();
+    let pts = tr.view();
     let tr_next = tr.next as usize;
+    let (target, target_cell, crush, last0) = (tr.target, tr.target_cell, tr.crush, tr.last);
+    let release_at = tr.e.and_then(|e| tracks::release_point(tr.d, e));
+    let first_cell = tr.cells.first().copied();
     let remaining = pts.len() - tr_next + 1; // the target included
     let mut a = budget;
     // spec: S-0207 claim 3 (k = 0 when A ≤ 7, else the largest k with A − 7k ≥ 1, at most the points left)
@@ -1780,8 +1824,8 @@ fn spend(w: &mut World, id: ObjectId) -> bool {
     };
     a -= 7 * k as i32; // spec: S-0207 claim 3 (7 of the budget per point)
     let mut next = tr_next + k;
-    let mut last = tr.last;
-    if k > 0 && between_steps && pos.cell() != tr.target_cell {
+    let mut last = last0;
+    if k > 0 && between_steps && pos.cell() != target_cell {
         // spec: S-0209 claim 1 (passing the first point of a track while between steps clears the flag of the cell it is leaving; a bunker track that ends in the cell it starts in leaves none, S-0606 tables T1 and T2)
         release(w, id, pos.cell());
         if let Some(d2) = w.obj_mut(id).and_then(|ob| ob.drive.as_mut()) {
@@ -1789,10 +1833,10 @@ fn spend(w: &mut World, id: ObjectId) -> bool {
             d2.between_steps = false;
         }
     }
-    if let Some(rp) = tr.e.and_then(|e| tracks::release_point(tr.d, e))
+    if let Some(rp) = release_at
         && tr_next <= rp
         && next > rp
-        && let Some(&c) = tr.cells.first()
+        && let Some(c) = first_cell
     {
         // spec: S-0209 claim 1 (reaching a curve's release point clears the flag of the curve's first cell)
         release(w, id, c);
@@ -1800,14 +1844,14 @@ fn spend(w: &mut World, id: ObjectId) -> bool {
     if k > 0 {
         if next > pts.len() {
             // spec: S-0207 claim 3 (the track target reached: A′ = A + trunc(7 × (1 − m/11)))
-            a += tracks::end_correction(&pts);
+            a += tracks::end_correction_from(pts.last());
             if let Some(d2) = w.obj_mut(id).and_then(|ob| ob.drive.as_mut()) {
                 d2.budget = a;
                 d2.track = None;
                 d2.between_steps = true;
             }
-            set_pos(w, id, tr.target.0, tr.target.1, true, tr.crush);
-            if let Some(&(_, _, f)) = pts.last() {
+            set_pos(w, id, target.0, target.1, true, crush);
+            if let Some((_, _, f)) = pts.last() {
                 set_facing(w, id, f);
             }
             // spec: S-0207 claim 25 (a qualifying track completion clears the locomotor destination point before the cell-arrival report)
@@ -1825,10 +1869,10 @@ fn spend(w: &mut World, id: ObjectId) -> bool {
             crate::objects::arrival_raise(w, id);
             return true;
         }
-        let p: Point = pts[next - 1];
-        let (x, y) = (tr.target.0 + p.0, tr.target.1 + p.1);
+        let p: Point = pts.get(next - 1);
+        let (x, y) = (target.0 + p.0, target.1 + p.1);
         // spec: S-0207 claim 5 (at a point: ground position target + displacement, height H, facing 256f)
-        set_pos(w, id, x, y, true, tr.crush);
+        set_pos(w, id, x, y, true, crush);
         set_facing(w, id, p.2);
         last = (x, y);
     }
@@ -1837,8 +1881,8 @@ fn spend(w: &mut World, id: ObjectId) -> bool {
     }
     // spec: S-0207 claim 4 (between points: moved towards P when A ≥ 1 and P is not the end)
     if a >= 1 && next < pts.len() {
-        let p = pts[next];
-        let pp = (tr.target.0 + p.0, tr.target.1 + p.1);
+        let p = pts.get(next);
+        let pp = (target.0 + p.0, target.1 + p.1);
         let cur = w.obj(id).map_or((0, 0), |o| (o.pos.x, o.pos.y));
         let q0 = if r.quirks.drive_subpoint_compounding {
             cur
@@ -1870,7 +1914,7 @@ fn spend(w: &mut World, id: ObjectId) -> bool {
             q0
         };
         if dest != cur {
-            set_pos(w, id, dest.0, dest.1, false, tr.crush);
+            set_pos(w, id, dest.0, dest.1, false, crush);
         }
     }
     if let Some(d2) = w.obj_mut(id).and_then(|o| o.drive.as_mut()) {

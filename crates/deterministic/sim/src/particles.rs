@@ -364,10 +364,16 @@ pub fn smoke_turn(w: &mut World, sys: ObjectId) {
     // spec: S-0616 claim 5 (the removal pass, newest first, before any move: a dead particle splits into successors, claim 8, and is removed) and claim 8 (revision 27: also in a marked system, so the pass never reads the mark)
     removal_pass(w, sys);
     // spec: S-0616 claims 5 and 7 (then each particle without the dead mark moves)
-    let Some(s) = w.gas.systems.get(&sys) else {
+    // The list is taken out while its particles move and put back after:
+    // a move reads no system's particles.
+    let Some(mut list) = w
+        .gas
+        .systems
+        .get_mut(&sys)
+        .map(|s| std::mem::take(&mut s.particles))
+    else {
         return;
     };
-    let mut list = s.particles.clone();
     let mut stopped = Vec::new();
     for (i, p) in list.iter_mut().enumerate() {
         if !p.dead && move_one(w, p) {
@@ -652,10 +658,16 @@ pub fn fire_turn(w: &mut World, sys: ObjectId) {
     for i in (0..n).rev() {
         update_one(w, sys, i);
     }
-    let Some(s) = w.gas.systems.get(&sys) else {
+    // The list is taken out while its particles move and put back after:
+    // a move reads no system's particles.
+    let Some(mut list) = w
+        .gas
+        .systems
+        .get_mut(&sys)
+        .map(|s| std::mem::take(&mut s.particles))
+    else {
         return;
     };
-    let mut list = s.particles.clone();
     for p in list.iter_mut() {
         // spec: S-0616 claim 10 (a particle marked dead in its update still moves in that turn)
         move_one(w, p);

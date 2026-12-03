@@ -1181,16 +1181,17 @@ fn offered(w: &World, a: ObjectId, s: Searcher, c: glasnost_map::CellXY) -> Opti
     } else {
         w.cells.list(c, crate::world::Layer::Ground)
     };
-    let units: Vec<ObjectId> = list
-        .iter()
-        .copied()
-        .filter(|&x| x != a && w.obj(x).is_some_and(|o| o.kind != Kind::Terrain))
-        .collect();
-    // spec: S-0309 claim 10 (the first object the searcher selects)
-    let sel = units.iter().copied().find(|&x| {
-        let Some(o) = w.obj(x) else { return false };
+    // One pass over the cell's objects other than the searcher and terrain:
+    // the first one selected, else the last of them.
+    let mut last = None;
+    for &x in list {
+        let Some(o) = w.obj(x) else { continue };
+        if x == a || o.kind == Kind::Terrain {
+            continue;
+        }
+        // spec: S-0309 claim 10 (the first object the searcher selects)
         let allied = w.allied(ao.owner, o.owner);
-        if s.healer {
+        let selected = if s.healer {
             allied && o.health < crate::combat::damage::strength(w, x)
         } else if let Some(h) = s.carrier
             && !s.attacks
@@ -1201,10 +1202,14 @@ fn offered(w: &World, a: ObjectId, s: Searcher, c: glasnost_map::CellXY) -> Opti
             true
         } else {
             !allied
+        };
+        if selected {
+            return Some(x);
         }
-    });
+        last = Some(x);
+    }
     // spec: S-0309 claim 10 (none selected: the last of them, low confidence)
-    sel.or_else(|| units.last().copied())
+    last
 }
 
 /// Runs an automatic search (S-0309 claims 4 to 17, 20). Returns the pick.
@@ -1218,9 +1223,33 @@ pub fn search(
     let rules = w.rules_arc();
     let half = rules.quirks.ranged_draw_half_span;
     crate::regions::ensure(w);
-    let ao = w.obj(a).cloned()?;
+    let ao = w.obj(a)?;
+    // The searcher as the search begins, which the search reads.
+    let (a_kind, a_type, a_owner, a_pos, a_target, a_guard_spot) = (
+        ao.kind,
+        ao.type_index,
+        ao.owner,
+        ao.pos,
+        ao.target,
+        ao.guard_spot,
+    );
+    let (opportunity, spawner, limited_scan, seen) = (
+        ao.combat.opportunity,
+        ao.spawn.is_some(),
+        ao.combat.limited_scan,
+        ao.beh.seen(),
+    );
+    let distributed = rules
+        .unit(a_kind, a_type)
+        .is_some_and(|u| u.raw.distributed_fire.unwrap_or(false));
+    // Only a distributed-fire searcher reads its list of those fired at.
+    let fired_at = if distributed {
+        ao.combat.fired_at.clone()
+    } else {
+        Vec::new()
+    };
     // spec: S-0215 claim 33 and S-0309 claim 4 (every search restarts the targeting timer: N + U(0, 2), its first draw)
-    let n = if ao.beh.seen() == Some(Behaviour::AreaGuard) {
+    let n = if seen == Some(Behaviour::AreaGuard) {
         rules.general.guard_area_targeting_delay
     } else {
         rules.general.normal_targeting_delay
@@ -1239,15 +1268,15 @@ pub fn search(
         ctx,
         SearchContext::AttackMoveFresh | SearchContext::BreakOff
     );
-    if let Some(t) = ao.target
+    if let Some(t) = a_target
         && !fresh
     {
-        if !ao.combat.opportunity {
+        if !opportunity {
             return None;
         }
         let (slot, _) = would_use(w, a, Some(t));
         let ans = check(w, a, Some(t), slot, true);
-        if ans == Answer::Impossible && ao.spawn.is_some() {
+        if ans == Answer::Impossible && spawner {
             // spec: S-0309 claim 4 (a spawner that gets impossible keeps the target and resets its spawn controller, S-0506 claim 11)
             crate::spawn::impossible(w, a);
             return None;
@@ -1266,7 +1295,7 @@ pub fn search(
         }
     }
     // spec: S-0309 claim 5 (a building always searches with the range kind); claim 22 (the limited-scan mark turns area and map-wide searches into range searches)
-    let kind = if ao.kind == Kind::Building || ao.combat.limited_scan {
+    let kind = if a_kind == Kind::Building || limited_scan {
         SearchKind::Range
     } else {
         kind
@@ -1296,7 +1325,7 @@ pub fn search(
                 {
                     continue;
                 }
-                let allied = w.allied(ao.owner, o.owner);
+                let allied = w.allied(a_owner, o.owner);
                 let consider = if healer { allied } else { any || !allied };
                 if !consider {
                     continue;
@@ -1312,11 +1341,10 @@ pub fn search(
     } else {
         let (big_r, nrings) = radius(w, a, kind);
         let centre = match kind {
-            SearchKind::Area => ao
-                .guard_spot
+            SearchKind::Area => a_guard_spot
                 .map(|g| crate::combat::range::target_point(w, g).cell())
-                .unwrap_or(ao.pos.cell()),
-            _ => ao.pos.cell(),
+                .unwrap_or(a_pos.cell()),
+            _ => a_pos.cell(),
         };
         // The searcher's facts, the same for every cell and candidate below
         // (the draws of claim 25 (g) change nothing they read).
@@ -1336,7 +1364,7 @@ pub fn search(
                 if x == a || !o.on_map || crate::temporal::ground_layer(w, x) {
                     continue;
                 }
-                if w.allied(ao.owner, o.owner) && !s.any {
+                if w.allied(a_owner, o.owner) && !s.any {
                     continue;
                 }
                 if admit(w, a, x, ca, big_r, kind, false)
@@ -1357,13 +1385,13 @@ pub fn search(
             let last = nrings.min(w.cells.ring_limit(centre).saturating_add(1));
             // spec: S-0309 claim 11 (an area search by a mobile searcher other than an aircraft: its own cell read for its deck when a bridge cell; claim 7's no-link deck case omits the restriction for every visited cell; a range search has none)
             let own_reach =
-                if kind == SearchKind::Area && ao.kind.is_mobile() && ao.kind != Kind::Aircraft {
+                if kind == SearchKind::Area && a_kind.is_mobile() && a_kind != Kind::Aircraft {
                     rules
-                        .unit(ao.kind, ao.type_index)
+                        .unit(a_kind, a_type)
                         .map(|u| {
                             (
                                 u.zone,
-                                crate::regions::reach_read(w, ao.pos.cell(), u.zone, true),
+                                crate::regions::reach_read(w, a_pos.cell(), u.zone, true),
                             )
                         })
                         .filter(|&(_, own)| own != crate::regions::Reach::LoneDeck)
@@ -1381,8 +1409,11 @@ pub fn search(
                     {
                         continue;
                     }
-                    let cands_here: Vec<ObjectId> = if rules.quirks.search_one_object_per_cell {
-                        offered(w, a, s, cell).into_iter().collect()
+                    // The one offered object needs no list.
+                    let one = rules.quirks.search_one_object_per_cell;
+                    let offered_here = if one { offered(w, a, s, cell) } else { None };
+                    let every: Vec<ObjectId> = if one {
+                        Vec::new()
                     } else {
                         // spec: S-0309 Edge cases (search_one_object_per_cell off: every unit and building of the cell)
                         [crate::world::Layer::Ground, crate::world::Layer::Deck]
@@ -1393,8 +1424,8 @@ pub fn search(
                             })
                             .collect()
                     };
-                    for x in cands_here {
-                        let allied = w.allied(ao.owner, w.obj(x).and_then(|o| o.owner));
+                    for x in offered_here.into_iter().chain(every) {
+                        let allied = w.allied(a_owner, w.obj(x).and_then(|o| o.owner));
                         let tested = !allied || s.healer || s.any;
                         // spec: S-0309 r144 table C row "zone" (no zone row in an area search, whose only reach-region test is claim 11's skip of the visited cell, nor in a range search)
                         if tested
@@ -1412,9 +1443,6 @@ pub fn search(
             }
         }
     }
-    let distributed = rules
-        .unit(ao.kind, ao.type_index)
-        .is_some_and(|u| u.raw.distributed_fire.unwrap_or(false));
     let pick = if distributed {
         if kind == SearchKind::MapWide {
             if let Some(ob) = w.obj_mut(a) {
@@ -1428,7 +1456,7 @@ pub fn search(
                 best_of(cands.iter().copied())
             }
         } else {
-            let list = ao.combat.fired_at.clone();
+            let list = fired_at;
             let not_on: Vec<&(ObjectId, i32)> =
                 cands.iter().filter(|(x, _)| !list.contains(x)).collect();
             // spec: S-0309 claim 20 (the best not on the list, keeping those of L in C; or the best of C and an empty list)
@@ -1455,14 +1483,14 @@ pub fn search(
         best_of(cands.iter().copied())
     };
     if pick.is_none()
-        && ao.combat.limited_scan
+        && limited_scan
         && let Some(ob) = w.obj_mut(a)
     {
         // spec: S-0309 claim 22 (a search that finds nothing clears the limited-scan mark)
         ob.combat.limited_scan = false;
     }
     if let Some(x) = pick {
-        set_target_from_search(w, a, x, ctx, distributed, ao.target);
+        set_target_from_search(w, a, x, ctx, distributed, a_target);
     }
     pick
 }
@@ -1698,16 +1726,18 @@ pub(crate) fn within_reach(w: &World, a: ObjectId, t: Option<Target>) -> bool {
 /// The attack-move searches of S-0309 claim 23 (a).
 fn attack_move_search(w: &mut World, a: ObjectId) {
     let stale = w.rules().quirks.stale_suspended_revert; // spec: S-0215 Edge cases (quirks.stale_suspended_revert)
-    let Some(o) = w.obj(a).cloned() else { return };
+    let Some(o) = w.obj(a) else { return };
     let tick = w.tick;
     let Some(mem) = o.attack_move else { return };
+    // The object as the rule begins, which the rule reads.
+    let (engaged, o_target) = (o.combat.engaged, o.target);
     let within = |w: &World, t: Option<Target>| -> bool { within_reach(w, a, t) };
     match mem {
         AttackMoveMemory::Dest(_) => {
-            if o.combat.engaged && within(w, o.target) {
+            if engaged && within(w, o_target) {
                 return;
             }
-            let ctx = if o.combat.engaged {
+            let ctx = if engaged {
                 SearchContext::AttackMoveFresh
             } else {
                 SearchContext::AttackMoveKeep
@@ -1732,11 +1762,11 @@ fn attack_move_search(w: &mut World, a: ObjectId) {
                 ob.combat.engaged = true;
             } else {
                 // spec: S-0215 r118 claim 11 (the attack-move rule discards a target without the change-of-target ending: where its search finds no other, the attack state lasts to the no-target ending in the firing turn)
-                crate::infantry::watch_carry(w, a, o.target);
+                crate::infantry::watch_carry(w, a, o_target);
             }
         }
         AttackMoveMemory::Target(mem) => {
-            if within(w, Some(mem)) || (o.combat.engaged && within(w, o.target)) {
+            if within(w, Some(mem)) || (engaged && within(w, o_target)) {
                 return;
             }
             if let Some(ob) = w.obj_mut(a) {
@@ -1762,10 +1792,105 @@ fn attack_move_search(w: &mut World, a: ObjectId) {
             }
             if !found {
                 // spec: S-0215 r118 claim 11 (the attack-move rule puts a remembered target back without the change-of-target ending: the state stays as it was)
-                crate::infantry::watch_carry(w, a, o.target);
+                crate::infantry::watch_carry(w, a, o_target);
             }
             // spec: S-0301 claim 5, Moment of a retarget's let-go (revision 67, Q-2246: at the change of the firer's target)
             crate::emitters::retarget_let_go(w, a);
+        }
+    }
+}
+
+#[cfg(test)]
+mod offered_tests {
+    use super::*;
+    use crate::testkit;
+
+    const SIZE: i32 = 30;
+
+    /// The offered object as it was found before the single pass: the
+    /// cell's objects listed, then the first selected, else the last.
+    fn listed(w: &World, a: ObjectId, s: Searcher, c: glasnost_map::CellXY) -> Option<ObjectId> {
+        let ao = w.obj(a)?;
+        let deck = w.cells.list(c, crate::world::Layer::Deck);
+        let list = if !deck.is_empty() {
+            deck
+        } else {
+            w.cells.list(c, crate::world::Layer::Ground)
+        };
+        let units: Vec<ObjectId> = list
+            .iter()
+            .copied()
+            .filter(|&x| x != a && w.obj(x).is_some_and(|o| o.kind != Kind::Terrain))
+            .collect();
+        let sel = units.iter().copied().find(|&x| {
+            let Some(o) = w.obj(x) else { return false };
+            let allied = w.allied(ao.owner, o.owner);
+            if s.healer {
+                allied && o.health < crate::combat::damage::strength(w, x)
+            } else if let Some(h) = s.carrier
+                && !s.attacks
+            {
+                w.allied(h, o.owner)
+            } else if s.any {
+                true
+            } else {
+                !allied
+            }
+        });
+        sel.or_else(|| units.last().copied())
+    }
+
+    // spec: S-0309 claim 10 (the first object the searcher selects, else the last of them)
+    #[test]
+    fn the_single_pass_offers_what_the_list_did() {
+        let mut w = testkit::game_with(&testkit::combat_ruleset(), SIZE, 7);
+        let c = testkit::mid(SIZE, 0, 0);
+        // Infantry of both houses sharing cells, one of them hurt, and a vehicle.
+        let mut ids = Vec::new();
+        for (i, h) in [0u8, 1, 0, 1, 0].into_iter().enumerate() {
+            let cell = testkit::mid(SIZE, (i % 2) as i32, 0);
+            ids.push(testkit::spawn(&mut w, Kind::Infantry, "WALKER", h, cell, 0));
+        }
+        ids.push(testkit::spawn(
+            &mut w,
+            Kind::Vehicle,
+            "CART",
+            1,
+            testkit::mid(SIZE, 2, 0),
+            0,
+        ));
+        if let Some(o) = w.obj_mut(ids[2]) {
+            o.health = 1;
+        }
+        let cells = [
+            c,
+            testkit::mid(SIZE, 1, 0),
+            testkit::mid(SIZE, 2, 0),
+            testkit::mid(SIZE, 3, 0),
+        ];
+        for &a in &ids {
+            for healer in [false, true] {
+                for any in [false, true] {
+                    for carrier in [
+                        None,
+                        Some(None),
+                        Some(Some(HouseId(0))),
+                        Some(Some(HouseId(1))),
+                    ] {
+                        for attacks in [false, true] {
+                            let s = Searcher {
+                                healer,
+                                any,
+                                carrier,
+                                attacks,
+                            };
+                            for &cell in &cells {
+                                assert_eq!(offered(&w, a, s, cell), listed(&w, a, s, cell));
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 }

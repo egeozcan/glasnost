@@ -17,6 +17,7 @@ use glasnost_rules::sim::{LocomotionClass, MovementZone};
 
 use crate::regions::{Reach, reach_read};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 
 use crate::combat::check::Answer;
 use crate::rules::{Behaviour, Kind};
@@ -1678,6 +1679,25 @@ fn spawn_related(w: &World, x: ObjectId) -> bool {
 /// competing-aircraft test compares against (the cell object itself at
 /// touchdown; claim 40's initial test uses the original destination).
 fn landing_cell_ok(w: &World, id: ObjectId, c: CellXY, wanted: Target) -> bool {
+    landing_cell_ok_with(w, id, c, || competing(w, id, wanted))
+}
+
+/// Whether another aircraft in play has `wanted` as its destination (F7's
+/// competing-aircraft test).
+fn competing(w: &World, id: ObjectId, wanted: Target) -> bool {
+    // spec: S-0501 F7 (no other aircraft in play has this cell object as its destination)
+    w.objects
+        .values()
+        .any(|ob| ob.id != id && ob.kind == Kind::Aircraft && ob.on_map && ob.dest == Some(wanted))
+}
+
+/// [`landing_cell_ok`] with its competing-aircraft test given.
+fn landing_cell_ok_with(
+    w: &World,
+    id: ObjectId,
+    c: CellXY,
+    competing: impl FnOnce() -> bool,
+) -> bool {
     let Some(o) = w.obj(id) else { return false };
     // spec: S-0501 F7 (the touchdown position inside the usable area)
     if !w.cells.usable(c) {
@@ -1718,10 +1738,7 @@ fn landing_cell_ok(w: &World, id: ObjectId, c: CellXY, wanted: Target) -> bool {
             );
             let empty = w.cells.occ(c, Layer::Ground).is_none_or(|rec| rec.empty());
             // spec: S-0501 F7 (no other aircraft in play has this cell object as its destination) and claim 40 (the initial test compares against the original destination object)
-            let competing = w.objects.values().any(|ob| {
-                ob.id != id && ob.kind == Kind::Aircraft && ob.on_map && ob.dest == Some(wanted)
-            });
-            passable && empty && !competing
+            passable && empty && !competing()
         }
     }
 }
@@ -1730,6 +1747,29 @@ fn landing_cell_ok(w: &World, id: ObjectId, c: CellXY, wanted: Target) -> bool {
 /// `with_self`: the searching aircraft itself counts as a reservation
 /// (firing spots).
 fn reservation_ok(w: &World, id: ObjectId, c: CellXY, with_self: bool) -> bool {
+    reservation_ok_with(w, id, c, || {
+        // spec: S-0501 claim 39 (a placed, non-limbo infantry unit, vehicle or aircraft in the cell, or whose destination is that cell object, refuses; in firing-spot selection the searching aircraft counts too)
+        w.objects.values().any(|ob| {
+            (with_self || ob.id != id)
+                && reserves(ob)
+                && (ob.pos.cell() == c || ob.dest == Some(Target::Cell(c)))
+        })
+    })
+}
+
+/// Whether object `ob` can hold a flight reservation (claim 39): placed,
+/// not in limbo, an infantry unit, vehicle or aircraft.
+fn reserves(ob: &crate::world::Object) -> bool {
+    ob.on_map && matches!(ob.kind, Kind::Infantry | Kind::Vehicle | Kind::Aircraft)
+}
+
+/// [`reservation_ok`] with its test for a reserving object given.
+fn reservation_ok_with(
+    w: &World,
+    id: ObjectId,
+    c: CellXY,
+    reserved: impl FnOnce() -> bool,
+) -> bool {
     let Some(t) = ty(w, id) else { return false };
     // spec: S-0501 claim 39 (a pad-bound aircraft passes)
     if t.bound {
@@ -1739,20 +1779,51 @@ fn reservation_ok(w: &World, id: ObjectId, c: CellXY, with_self: bool) -> bool {
     if t.spawned && f7_found(w, id, c).is_some_and(|x| spawn_related(w, x)) {
         return true;
     }
-    // spec: S-0501 claim 39 (a placed, non-limbo infantry unit, vehicle or aircraft in the cell, or whose destination is that cell object, refuses; in firing-spot selection the searching aircraft counts too)
-    !w.objects.values().any(|ob| {
-        (with_self || ob.id != id)
-            && ob.on_map
-            && matches!(ob.kind, Kind::Infantry | Kind::Vehicle | Kind::Aircraft)
-            && (ob.pos.cell() == c || ob.dest == Some(Target::Cell(c)))
-    })
+    !reserved()
+}
+
+/// The cells the objects in play reserve for claim 39 and the cells other
+/// aircraft have as destinations for F7, collected once for a search's
+/// candidates: nothing a search does between its candidates changes them.
+/// `with_self`: the searching aircraft's own reservation counts.
+struct Reserved {
+    /// Cells holding, or the destination of, a reserving object.
+    reserved: BTreeSet<CellXY>,
+    /// Cells another aircraft in play has as its destination.
+    competing: BTreeSet<CellXY>,
+}
+
+impl Reserved {
+    fn collect(w: &World, id: ObjectId, with_self: bool) -> Self {
+        let mut reserved = BTreeSet::new();
+        let mut competing = BTreeSet::new();
+        for ob in w.objects.values() {
+            let dest = match ob.dest {
+                Some(Target::Cell(d)) => Some(d),
+                _ => None,
+            };
+            if (with_self || ob.id != id) && reserves(ob) {
+                reserved.insert(ob.pos.cell());
+                reserved.extend(dest);
+            }
+            if ob.id != id && ob.kind == Kind::Aircraft && ob.on_map {
+                competing.extend(dest);
+            }
+        }
+        Reserved {
+            reserved,
+            competing,
+        }
+    }
 }
 
 /// The firing spot of a non-strafer (claim 39) against target `tg`, with
 /// its selection draw; `None` when no circle has an eligible candidate.
 fn firing_spot(w: &mut World, id: ObjectId, tg: Target) -> Option<CellXY> {
-    let o = w.obj(id)?.clone();
+    let own_pos = w.obj(id)?.pos;
     let mode = w.rules().mode;
+    // The reservations, collected at the first candidate that needs them.
+    let mut held: Option<Reserved> = None;
     // spec: S-0501 claim 39 (T: the target's current position)
     let tp = crate::process::target_pos(w, tg);
     // spec: S-0501 claim 39 (rho: the firer's primary-weapon range of S-0307 claim 13)
@@ -1766,7 +1837,7 @@ fn firing_spot(w: &mut World, id: ObjectId, tg: Target) -> Option<CellXY> {
             .map(|d| crate::process::target_pos(w, d)),
         Target::Cell(_) => None,
     }
-    .unwrap_or(o.pos);
+    .unwrap_or(own_pos);
     // spec: S-0501 claim 39 (radii rho − 256, rho − 512, …, only those strictly above 256; the largest circle with any eligible candidate)
     let mut radius = rho - 256; // spec: S-0501 Constants (firing-spot radius interval 256)
     // spec: S-0501 claim 39 (only radii strictly above 256)
@@ -1782,7 +1853,12 @@ fn firing_spot(w: &mut World, id: ObjectId, tg: Target) -> Option<CellXY> {
             // spec: S-0501 claim 39 (the cell: integer division toward zero by 256)
             let c = CellXY::new(x / 256, y / 256);
             // spec: S-0501 claim 39 (inside the height-aware usable area and passing the reservation test, the aircraft itself counting; no passability or F7 test)
-            if !w.cells.usable(c) || !reservation_ok(w, id, c, true) {
+            let reserved = || {
+                held.get_or_insert_with(|| Reserved::collect(w, id, true))
+                    .reserved
+                    .contains(&c)
+            };
+            if !w.cells.usable(c) || !reservation_ok_with(w, id, c, reserved) {
                 continue;
             }
             // spec: S-0501 claim 39 (the score: the planar distance of the unsnapped candidate to the reference, S-0204 claim 5)
@@ -1826,6 +1902,9 @@ fn move_destination(w: &mut World, id: ObjectId, d: Target) -> Target {
 pub fn replacement_search(w: &mut World, id: ObjectId, centre: CellXY) -> Option<CellXY> {
     let mode = w.rules().mode;
     let half = w.rules().quirks.ranged_draw_half_span;
+    // The reservations and destinations, collected at the first candidate
+    // that needs them.
+    let mut held: Option<Reserved> = None;
     // spec: S-0501 claim 40 (radii 0 … 31 cells in increasing order)
     for r in 0..32 {
         // spec: S-0501 claim 40 (one U(0, 7) draw per radius: the first step direction)
@@ -1845,10 +1924,23 @@ pub fn replacement_search(w: &mut World, id: ObjectId, centre: CellXY) -> Option
             last = (x, y);
             let c = CellXY::new(x, y);
             // spec: S-0501 claim 40 (a height-aware usable cell passing F7 and the reservation test without self; the first accepted)
-            if w.cells.usable(c)
-                && landing_cell_ok(w, id, c, Target::Cell(c))
-                && reservation_ok(w, id, c, false)
-            {
+            if !w.cells.usable(c) {
+                continue;
+            }
+            let competing = || {
+                held.get_or_insert_with(|| Reserved::collect(w, id, false))
+                    .competing
+                    .contains(&c)
+            };
+            if !landing_cell_ok_with(w, id, c, competing) {
+                continue;
+            }
+            let reserved = || {
+                held.get_or_insert_with(|| Reserved::collect(w, id, false))
+                    .reserved
+                    .contains(&c)
+            };
+            if reservation_ok_with(w, id, c, reserved) {
                 return Some(c);
             }
         }
@@ -5366,11 +5458,11 @@ pub fn end_turn(w: &mut World, id: ObjectId) {
     if !is_aircraft(w, id) {
         return;
     }
-    let Some(o) = w.obj(id).cloned() else { return };
-    let alive = !crate::combat::damage::dead(&o);
+    let Some(o) = w.obj(id) else { return };
+    let alive = !crate::combat::damage::dead(o);
     if alive {
         discard_placeholder(w, id);
-        let Some(o) = w.obj(id).cloned() else { return };
+        let Some(o) = w.obj(id) else { return };
         let cur = o.beh.current;
         // spec: S-0501 claim 31 (the run lock is cleared in every update whose behaviour is none of attack, paradrop overfly, spy-plane approach and overfly)
         if !matches!(
@@ -5436,20 +5528,20 @@ fn smoke(w: &mut World, id: ObjectId) {
     if !rules.quirks.aircraft_smoke_scenario_draw {
         return;
     }
-    let Some(o) = w.obj(id).cloned() else { return };
+    let Some(o) = w.obj(id) else { return };
+    // The aircraft as the draw is judged, which the smoke reads.
+    let (health, pos, dead) = (o.health, o.pos, crate::combat::damage::dead(o));
     if height(w, id) <= 0 {
         return;
     }
     let mode = rules.mode;
     let s = crate::combat::damage::strength(w, id).max(1);
-    let ratio =
-        F64::from_i64(i64::from(o.health), mode).div(F64::from_i64(i64::from(s), mode), mode);
+    let ratio = F64::from_i64(i64::from(health), mode).div(F64::from_i64(i64::from(s), mode), mode);
     // spec: S-0501 claim 37 (a health ratio below the condition-red ratio and a height above 0: one U(0, 99) draw)
     if !ratio.lt(rules.general.condition_red) {
         return;
     }
     let u = w.rng.ranged(0, 99, rules.quirks.ranged_draw_half_span); // spec: S-0501 claim 37 (a U(0, 99) draw)
-    let dead = crate::combat::damage::dead(&o);
     // spec: S-0501 claim 37 (smoke when u < 10 alive, u < 80 dead)
     let shown = if dead { u < 80 } else { u < 10 };
     if !shown {
@@ -5459,7 +5551,7 @@ fn smoke(w: &mut World, id: ObjectId) {
     let made = crate::anims::spawn(
         w,
         DAMAGE_SMOKE,
-        Some(o.pos),
+        Some(pos),
         crate::anims::Spawn {
             creation: crate::anim_clock::Creation {
                 loop_delay: 0,
@@ -5483,7 +5575,7 @@ fn smoke(w: &mut World, id: ObjectId) {
             .map_or_else(|| DAMAGE_SMOKE.to_owned(), |t| t.name.clone());
         w.effects.push(crate::combat::effects::Effect::Anim {
             name,
-            pos: o.pos,
+            pos,
             delay: made.delay,
             reverse: false,
             z_adjust: None,
@@ -5530,4 +5622,92 @@ pub fn carrier_return(w: &mut World, x: ObjectId, spawner: ObjectId) {
     set_dest(w, x, Some(Target::Object(spawner)));
     // spec: S-0501 T4 (clear target, spawner as destination, move)
     queue(w, x, Behaviour::Move);
+}
+
+#[cfg(test)]
+mod reserved_tests {
+    use super::*;
+    use crate::testkit;
+    use glasnost_rules::sim::UnitType;
+
+    const SIZE: i32 = 30;
+
+    /// The combat test rules with LIFT, an unarmed landable aircraft
+    /// (invented values).
+    fn rules() -> glasnost_rules::schema::Ruleset {
+        let mut r = testkit::combat_ruleset();
+        let mut u = UnitType {
+            strength: Some(200),
+            speed: Some(30),
+            rot: Some(12),
+            locomotor: Some(glasnost_rules::sim::Locomotor::Fly),
+            ..Default::default()
+        };
+        u.econ.landable = Some(true);
+        r.registries
+            .entry("aircraft".into())
+            .or_default()
+            .push("LIFT".into());
+        r.sim.aircraft.insert("LIFT".into(), u);
+        r
+    }
+
+    // spec: S-0501 claim 39 (the reservation test) and F7 (the competing-aircraft test): the tests read from the collected cells answer as the tests that walk the objects
+    #[test]
+    fn collected_reservations_answer_as_the_object_walk() {
+        let mut w = testkit::game_with(&rules(), SIZE, 5);
+        let mut ids = Vec::new();
+        for (i, (kind, name)) in [
+            (Kind::Aircraft, "LIFT"),
+            (Kind::Aircraft, "LIFT"),
+            (Kind::Aircraft, "LIFT"),
+            (Kind::Vehicle, "CART"),
+            (Kind::Infantry, "WALKER"),
+            (Kind::Vehicle, "CART"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let i = i as i32;
+            let c = testkit::mid(SIZE, i * 2 - 5, i % 3 - 1);
+            ids.push(testkit::spawn(&mut w, kind, name, (i % 2) as u8, c, 0));
+        }
+        // Destinations of every sort: cells, an object, none; one aircraft off the map.
+        let dests = [
+            Some(Target::Cell(testkit::mid(SIZE, 3, 3))),
+            Some(Target::Cell(testkit::mid(SIZE, -2, 4))),
+            Some(Target::Object(ids[3])),
+            Some(Target::Cell(testkit::mid(SIZE, 3, 3))),
+            Some(Target::Cell(testkit::mid(SIZE, 0, -4))),
+            None,
+        ];
+        for (&id, d) in ids.iter().zip(dests) {
+            if let Some(o) = w.obj_mut(id) {
+                o.dest = d;
+            }
+        }
+        if let Some(o) = w.obj_mut(ids[1]) {
+            o.on_map = false;
+        }
+        for &id in &ids[..3] {
+            for with_self in [false, true] {
+                let held = Reserved::collect(&w, id, with_self);
+                for y in -8..=8 {
+                    for x in -10..=10 {
+                        let c = testkit::mid(SIZE, x, y);
+                        assert_eq!(
+                            reservation_ok_with(&w, id, c, || held.reserved.contains(&c)),
+                            reservation_ok(&w, id, c, with_self),
+                            "reservation {id:?} {c:?} {with_self}"
+                        );
+                        assert_eq!(
+                            landing_cell_ok_with(&w, id, c, || held.competing.contains(&c)),
+                            landing_cell_ok(&w, id, c, Target::Cell(c)),
+                            "landing {id:?} {c:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
 }
