@@ -189,6 +189,10 @@ pub struct Session {
     /// `None` once a game moved on without it ([`Session::catch_up`]) and
     /// left arrivals the radar never saw (design: render (#482)).
     radar_seen: Option<i32>,
+    /// The changes to the radar picture made without a tick: a select group
+    /// press's flashes and a game put in place ([`Session::radar_changes`],
+    /// design: render (#523)).
+    radar_changes: u64,
     /// The replay of a rejoined game's history beside it, for the radar's
     /// arrivals (design: render (#482)).
     shadow: Option<Shadow>,
@@ -688,6 +692,7 @@ impl Session {
             play: Play::new(game, local),
             radar,
             radar_seen,
+            radar_changes: 0,
             shadow: None,
             map_id,
             speed,
@@ -939,6 +944,8 @@ impl Session {
         // design: render (#482): the radar's arrivals miss the ticks the game ran without it
         self.radar_seen = None;
         self.shadow = None;
+        // design: render (#523): a game put in place at the tick shown changes the picture without a tick
+        self.radar_changes += 1;
     }
 
     /// Runs one tick and redraws the live objects.
@@ -1512,6 +1519,14 @@ impl Session {
         self.scene
             .compose_lit(&self.view(), &self.filter, &ComposeQuirks::default(), alpha)
             .to_rgba()
+    }
+
+    /// How many times the radar picture changed without a tick: a select
+    /// group press started flashes (S-0410 claim 16) or a game was put in
+    /// place. With the tick number it says when the picture may differ from
+    /// the one last made (design: render (#523)).
+    pub fn radar_changes(&self) -> u64 {
+        self.radar_changes
     }
 
     /// The radar image (S-0410), RGBA of `hud::RADAR`.
@@ -2801,6 +2816,8 @@ impl Session {
                     if let Some(r) = self.radar.as_mut() {
                         // spec: S-0410 claim 16 (a select group press that is not a repeat starts the countdown of every member the local player owns on the map, selectable or not)
                         r.start_flashes(&members, &self.play.game.world);
+                        // spec: S-0410 claim 16 (a frame drawn before the next tick has t = C); design: render (#523): the picture changed without a tick
+                        self.radar_changes += 1;
                     }
                     self.play.select_group(g);
                     None

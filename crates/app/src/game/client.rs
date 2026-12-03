@@ -265,6 +265,10 @@ pub struct Client {
     /// The end screen's targets of the last frame.
     pub end_targets: Targets<()>,
     radar_tick: i32,
+    /// The session's [`Session::radar_changes`] when the radar picture was
+    /// last made: a change without a tick makes it again (design: render
+    /// (#523)).
+    radar_changes: u64,
     /// The radar picture last sent to the device; a tick's picture equal
     /// to it is not sent again, unless `radar_tick` is −1 (a new game or a
     /// new device: the device's copy is not known) (design: render (#137)).
@@ -384,6 +388,7 @@ impl Client {
             setup_targets: Targets::new(),
             end_targets: Targets::new(),
             radar_tick: -1,
+            radar_changes: 0,
             radar_sent: Vec::new(),
             cpu_images: BTreeMap::new(),
             netform: NetForm {
@@ -1607,7 +1612,9 @@ impl Client {
                             changed.push((MAP_IMAGE, v.size.0, v.size.1, s.map_rgba()));
                         }
                         let tick = s.play.game.world.tick;
-                        if tick != self.radar_tick
+                        // design: render (#523): a tick, or a change without one (spec: S-0410 claim 16, a select group press shows t = C before the next tick)
+                        let changes = s.radar_changes();
+                        if (tick != self.radar_tick || changes != self.radar_changes)
                             && let Some(rgba) = s.radar_rgba()
                         {
                             // design: render (#137) (an unchanged picture is not sent again)
@@ -1618,6 +1625,7 @@ impl Client {
                                 changed.push((RADAR_IMAGE, w as u32, h as u32, rgba));
                             }
                             self.radar_tick = tick;
+                            self.radar_changes = changes;
                         }
                         let v = s.view();
                         self.painter
