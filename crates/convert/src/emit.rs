@@ -1,7 +1,7 @@
 //! The converted tree (schema 1 of `glasnost_rules`) and the history of
 //! every value in it.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use glasnost_rules::jsonc::{self, Node};
 use glasnost_rules::resolve::{Event as RulesEvent, Origin, Path, Provenance};
@@ -432,8 +432,15 @@ pub fn attach_art(
     let jsonc::Value::Object(kinds) = &mut types.value.value else {
         return;
     };
+    // design: perf (#569): each kind's type keys and the position of the
+    // first tree entry of each key, built once per kind (the tree's entry
+    // keys do not change here)
+    let mut keys_of: BTreeMap<Kind, Vec<String>> = BTreeMap::new();
+    let mut entry_of: BTreeMap<Kind, BTreeMap<String, usize>> = BTreeMap::new();
     for ((kind, i), a) in arts {
-        let keys = type_keys(&outcome.registries[kind]);
+        let keys = keys_of
+            .entry(*kind)
+            .or_insert_with(|| type_keys(&outcome.registries[kind]));
         let Some(key) = keys.get(*i) else { continue };
         let Some(k) = kinds.iter_mut().find(|m| m.key == kind.key()) else {
             continue;
@@ -441,7 +448,14 @@ pub fn attach_art(
         let jsonc::Value::Object(entries) = &mut k.value.value else {
             continue;
         };
-        let Some(entry) = entries.iter_mut().find(|m| &m.key == key) else {
+        let positions = entry_of.entry(*kind).or_insert_with(|| {
+            let mut p = BTreeMap::new();
+            for (n, m) in entries.iter().enumerate() {
+                p.entry(m.key.clone()).or_insert(n);
+            }
+            p
+        });
+        let Some(entry) = positions.get(key).and_then(|&n| entries.get_mut(n)) else {
             continue;
         };
         let jsonc::Value::Object(members) = &mut entry.value.value else {

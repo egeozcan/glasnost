@@ -1886,3 +1886,37 @@ fn a_scroll_multiplier_outside_f9s_range_warns() {
         assert!(s.general.scroll_multiplier.is_some());
     }
 }
+
+/// design: perf (#569); spec: S-0003 claim 14 (type names compare with ASCII case folding), S-0004 claim 8 (a second type of the same stored name keeps its own key): the builder's name index finds the same type key as a scan of the registry, the first type of a name winning
+#[test]
+fn the_type_key_index_finds_what_a_scan_finds() {
+    let rec = |name: &str| TypeRec {
+        name: name.as_bytes().to_vec(),
+        created_in: 0,
+        how: crate::layers::How::List,
+        reads: Vec::new(),
+        keys: BTreeMap::new(),
+        side: None,
+    };
+    let reg: Vec<TypeRec> = ["Alpha", "ALPHA", "beta", "Gamma", "alpha", "BETA", "Delta~1", "Delta"]
+        .into_iter()
+        .map(rec)
+        .collect();
+    let scan = |name: &[u8]| {
+        let i = reg
+            .iter()
+            .position(|t| value::type_name_eq(&t.name, name))?;
+        type_keys(&reg).get(i).cloned()
+    };
+    let index = KindKeys::new(&reg);
+    for probe in [
+        "alpha", "ALPHA", "Alpha", "aLpHa", "beta", "Beta", "BETA", "gamma", "GAMMA", "delta~1",
+        "DELTA", "Epsilon", "", "alph", "alphaa",
+    ] {
+        let found = index.index(probe.as_bytes()).map(|i| index.keys[i].clone());
+        assert_eq!(found, scan(probe.as_bytes()), "{probe}");
+    }
+    // The first type of a name wins, whatever its case.
+    assert_eq!(index.index(b"ALPHA"), Some(0));
+    assert_eq!(index.index(b"Beta"), Some(2));
+}

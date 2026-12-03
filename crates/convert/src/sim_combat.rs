@@ -2800,15 +2800,18 @@ impl Builder<'_> {
         ) else {
             return;
         };
-        let Some(reg) = self.i.outcome.registries.get(&Kind::ParticleSystems) else {
+        let (Some(reg), Some(index)) = (
+            self.i.outcome.registries.get(&Kind::ParticleSystems),
+            self.keys.get(&Kind::ParticleSystems),
+        ) else {
             combat.put("damage_smoke_systems", jsonc::array(Vec::new()));
             return;
         };
-        let keys = type_keys(reg);
+        let keys = &index.keys;
         let mut out = Vec::new();
         let mut sparks = Vec::new();
         for item in list {
-            let Some(i) = reg.iter().position(|p| value::type_name_eq(&p.name, &item)) else {
+            let Some(i) = index.index(&item) else {
                 continue;
             };
             let kind = text_of(key(&reg[i], "BehavesLike"));
