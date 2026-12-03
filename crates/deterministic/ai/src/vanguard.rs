@@ -935,7 +935,8 @@ impl Vanguard {
                     && !crate::drain::drainer_type(w, ty)
                     && !eyes.busy(w, ty)
                     && line_is_free(w, house, ty)
-                    && crate::startable(w, house, ty)
+                    // design: perf (#542): the think's kept answer, the same as `crate::startable`'s
+                    && eyes.startable(w, ty)
             })
             .min_by_key(|&ty| {
                 (
@@ -986,7 +987,11 @@ impl Vanguard {
         if existing >= MAX_DEFENCES {
             return;
         }
-        let pick = all_types(w)
+        // design: perf (#542): the cheapest (then lowest index) type that passes every test, as the
+        // smallest key among all that pass was: the types in key order (each key is its own, the
+        // index being a building's), the costly tests (the placement search among them) asked of
+        // each in turn until one passes
+        let mut types: Vec<TypeRef> = all_types(w)
             .into_iter()
             .filter(|&ty| {
                 ty.kind == Kind::Building
@@ -996,14 +1001,17 @@ impl Vanguard {
                         .buildings
                         .get(ty.index as usize)
                         .is_some_and(|b| b.combat.slots[0].is_some())
-                    && crate::antiair::lit_when_placed(w, house, ty)
-                    && crate::startable(w, house, ty)
-                    && !eyes.busy(w, ty)
-                    && line_is_free(w, house, ty)
-                    && !crate::power::short_after(w, house, ty)
-                    && eyes.place_cell(w, ty).is_some()
             })
-            .min_by_key(|&ty| (production::cost_field(w, ty), ty.index));
+            .collect();
+        types.sort_by_key(|&ty| (production::cost_field(w, ty), ty.index));
+        let pick = types.into_iter().find(|&ty| {
+            crate::antiair::lit_when_placed(w, house, ty)
+                && eyes.startable(w, ty)
+                && !eyes.busy(w, ty)
+                && line_is_free(w, house, ty)
+                && !crate::power::short_after(w, house, ty)
+                && eyes.place_cell(w, ty).is_some()
+        });
         if let Some(ty) = pick {
             out.push(Order::Build { what: ty });
         }
@@ -1130,7 +1138,8 @@ impl Vanguard {
                         && !crate::lifter::lifter_type(w, ty)
                         && !crate::drain::drainer_type(w, ty)
                         && !eyes.busy(w, ty)
-                        && crate::startable(w, house, ty)
+                        // design: perf (#542): the think's kept answer, the same as `crate::startable`'s
+                        && eyes.startable(w, ty)
                         && !(kind == Kind::Vehicle
                             && is_glass_artillery(w, ty)
                             && own_glass_artillery * GLASS_CANNON_DEN >= own_vehicles.max(1))
@@ -1151,58 +1160,62 @@ impl Vanguard {
                     )
                 })
         };
-        let best_veh_score = eyes
-            .candidates(w, Role::Army)
-            .into_iter()
-            .filter(|&ty| {
-                ty.kind == Kind::Vehicle
-                    && (!by_land || !naval(w, ty))
-                    && !scripted::spent_alone(w, ty)
-                    && !crate::lifter::lifter_type(w, ty)
-                    && !crate::drain::drainer_type(w, ty)
-                    && crate::startable(w, house, ty)
-            })
-            .map(|ty| {
-                score_unit_type(
-                    w,
-                    house,
-                    ty,
-                    credits,
-                    &armour_weights,
-                    need_aa,
-                    enemy_crushable,
-                )
-            })
-            .max()
-            .unwrap_or(0);
-        let best_inf_score = eyes
-            .candidates(w, Role::Army)
-            .into_iter()
-            .filter(|&ty| {
-                ty.kind == Kind::Infantry
-                    && !scripted::spent_alone(w, ty)
-                    && crate::startable(w, house, ty)
-            })
-            .map(|ty| {
-                score_unit_type(
-                    w,
-                    house,
-                    ty,
-                    credits,
-                    &armour_weights,
-                    need_aa,
-                    enemy_crushable,
-                )
-            })
-            .max()
-            .unwrap_or(0);
+        // design: perf (#542): the two best scores are found only when the throttle's other tests
+        // pass (they read the world alone), with the think's kept startable answers
+        let best_veh_score = || {
+            eyes.candidates(w, Role::Army)
+                .into_iter()
+                .filter(|&ty| {
+                    ty.kind == Kind::Vehicle
+                        && (!by_land || !naval(w, ty))
+                        && !scripted::spent_alone(w, ty)
+                        && !crate::lifter::lifter_type(w, ty)
+                        && !crate::drain::drainer_type(w, ty)
+                        && eyes.startable(w, ty)
+                })
+                .map(|ty| {
+                    score_unit_type(
+                        w,
+                        house,
+                        ty,
+                        credits,
+                        &armour_weights,
+                        need_aa,
+                        enemy_crushable,
+                    )
+                })
+                .max()
+                .unwrap_or(0)
+        };
+        let best_inf_score = || {
+            eyes.candidates(w, Role::Army)
+                .into_iter()
+                .filter(|&ty| {
+                    ty.kind == Kind::Infantry
+                        && !scripted::spent_alone(w, ty)
+                        && eyes.startable(w, ty)
+                })
+                .map(|ty| {
+                    score_unit_type(
+                        w,
+                        house,
+                        ty,
+                        credits,
+                        &armour_weights,
+                        need_aa,
+                        enemy_crushable,
+                    )
+                })
+                .max()
+                .unwrap_or(0)
+        };
 
         let throttle_inf = t.infantry_throttle
             && has_wf
             && (eyes.harvesters_kept(w) || own_vehicles >= VEHICLE_THROTTLE_MIN)
             && credits < INFANTRY_THROTTLE_CREDITS
             && (own_infantry >= INFANTRY_THROTTLE_MIN || own_vehicles >= VEHICLE_THROTTLE_MIN)
-            && best_veh_score > best_inf_score;
+            && best_veh_score() > best_inf_score();
 
         let mut i = 0;
         while i < out.len() {
@@ -2304,6 +2317,10 @@ struct Goals<'a> {
     kept: BTreeMap<Option<(u8, u32)>, Option<CellXY>>,
     open_starts: Vec<CellXY>,
     claimed_hunt: BTreeSet<CellXY>,
+    /// The search grid's usable cells the house does not see, by reach key,
+    /// found once a think (design: perf (#540): they were found again for
+    /// every hunting unit by a scan of the whole map).
+    unseen: BTreeMap<Option<(u8, u32)>, Vec<CellXY>>,
 }
 
 impl<'a> Goals<'a> {
@@ -2343,6 +2360,7 @@ impl<'a> Goals<'a> {
             kept: BTreeMap::new(),
             open_starts,
             claimed_hunt: BTreeSet::new(),
+            unseen: BTreeMap::new(),
         }
     }
 
@@ -2408,24 +2426,30 @@ impl<'a> Goals<'a> {
         }
         let at = o.pos.cell();
         let house = self.eyes.house;
-        if let Some((_, c)) = enemies
+        // design: perf (#540): the in-region enemies nearest first (each key its own), the attack
+        // test asked of each in turn until one passes: the smallest key that passes, as before
+        let mut near: Vec<(i64, ObjectId, CellXY)> = enemies
             .iter()
-            .copied()
-            .filter(|&(e, c)| in_region(c) && can_attack(w, id, e))
-            .min_by_key(|&(e, c)| (dist2(c, at), e))
-        {
+            .filter(|&&(_, c)| in_region(c))
+            .map(|&(e, c)| (dist2(c, at), e, c))
+            .collect();
+        near.sort_unstable();
+        if let Some(&(_, _, c)) = near.iter().find(|&&(_, e, _)| can_attack(w, id, e)) {
             return Some(c);
         }
         // Spread hunt: pick nearest unclaimed unseen grid cell first, falling
         // back to nearest unseen grid cell if all are claimed.
-        let pick = w
-            .cells
-            .grid
+        let unseen = self.unseen.entry(key).or_insert_with(|| {
+            scripted::search_grid(w, SEARCH_STEP)
+                .into_iter()
+                .filter(|&c| w.cells.usable(c) && !shroud::seen(w, house, c) && in_region(c))
+                .collect()
+        });
+        let claimed = &self.claimed_hunt;
+        let pick = unseen
             .iter()
-            .map(|(c, _)| c)
-            .filter(|c| c.x % SEARCH_STEP == 0 && c.y % SEARCH_STEP == 0)
-            .filter(|&c| w.cells.usable(c) && !shroud::seen(w, house, c) && in_region(c))
-            .min_by_key(|&c| (self.claimed_hunt.contains(&c), dist2(c, at), c.y, c.x));
+            .copied()
+            .min_by_key(|&c| (claimed.contains(&c), dist2(c, at), c.y, c.x));
         if let Some(c) = pick {
             self.claimed_hunt.insert(c);
         }
@@ -2448,7 +2472,10 @@ impl AiScript for Vanguard {
     ) -> Vec<Order> {
         let w = view.world();
         let house = self.house();
-        let mut out = AiScript::think(&mut self.brain, view, schedule, level, own.clone(), p);
+        // design: perf (#543): the brain's think, as `AiScript::think` runs it, handing on the answers it kept
+        let (mut out, handed) =
+            self.brain
+                .think_scheduled_handing(w, p, own.clone(), schedule.thinks, level);
         // On EVERY tick (think and non-think), protect active micro units
         // from being hijacked by Brain::defend.
         self.protect_micro_units(w, &mut out);
@@ -2466,10 +2493,8 @@ impl AiScript for Vanguard {
             == 0;
         let busy: BTreeSet<ObjectId> = out.iter().filter_map(Order::actor).collect();
 
-        match own {
-            Some(own) => self.eyes.begin_think_with_own(own),
-            None => self.eyes.begin_think(),
-        }
+        self.eyes
+            .begin_think_handed(self.brain.script(), handed, own);
 
         // Single exclusive fair-play enemy vision read for this think.
         let enemies = self.eyes.seen_enemies(w);
@@ -2523,6 +2548,300 @@ impl AiScript for Vanguard {
         self.brain.filter_orders(w, &mut out);
         finalize_orders(w, house, &base, &mut out);
         out
+    }
+}
+
+#[cfg(test)]
+mod defence_tests {
+    use super::*;
+    use crate::{fixture, game::Game};
+    use glasnost_sim::rules::SimRules;
+
+    /// The skirmish rules with armed defences of our own: one cheapest that
+    /// no cell takes, two of one price and a dearer one, listed first (so
+    /// that the order of the list is not the order of price).
+    fn rules() -> Arc<SimRules> {
+        let mut r = fixture::ruleset();
+        // nocite: test data of our own
+        let defences: [(&str, i32, i32); 4] = [
+            ("TOWER", 500, 1),
+            ("TOOTALL", 100, fixture::SIZE * 2 + 1),
+            ("PILLB", 300, 1),
+            ("PILLA", 300, 1),
+        ];
+        for (n, cost, h) in defences {
+            let mut b = fixture::building(1, h, cost, 0);
+            b.defense = Some(true);
+            b.primary = Some("Gun".into());
+            r.sim.buildings.insert(n.into(), b);
+            r.registries
+                .entry("buildings".into())
+                .or_default()
+                .push(n.into());
+        }
+        Arc::new(SimRules::new(&r, "synthetic-skirmish"))
+    }
+
+    /// `manage_defences`'s pick as it was before #542: every type asked
+    /// every test, then the smallest (cost, index).
+    fn pick_before(v: &Vanguard, w: &World) -> Option<TypeRef> {
+        let eyes = &v.eyes;
+        let house = eyes.house;
+        if eyes.selling() || !eyes.has_refinery(w) {
+            return None;
+        }
+        let existing = eyes
+            .own(w)
+            .into_iter()
+            .filter(|&id| {
+                w.obj(id).is_some_and(|o| {
+                    o.kind == Kind::Building
+                        && production::line_kind(w, tech::type_of(o))
+                            == Some(production::LineKind::Defence)
+                        && weapon::armed(w, id)
+                })
+            })
+            .count();
+        if existing >= MAX_DEFENCES {
+            return None;
+        }
+        all_types(w)
+            .into_iter()
+            .filter(|&ty| {
+                ty.kind == Kind::Building
+                    && production::line_kind(w, ty) == Some(production::LineKind::Defence)
+                    && !gives_superweapon(w, ty)
+                    && w.rules()
+                        .buildings
+                        .get(ty.index as usize)
+                        .is_some_and(|b| b.combat.slots[0].is_some())
+                    && crate::antiair::lit_when_placed(w, house, ty)
+                    && crate::startable(w, house, ty)
+                    && !eyes.busy(w, ty)
+                    && line_is_free(w, house, ty)
+                    && !crate::power::short_after(w, house, ty)
+                    && eyes.place_cell(w, ty).is_some()
+            })
+            .min_by_key(|&ty| (production::cost_field(w, ty), ty.index))
+    }
+
+    /// #542: the defence picked in key order, stopping at the first that
+    /// passes, is the one the full pass picked, through a game.
+    #[test]
+    fn the_defence_picked_first_in_key_order_is_the_smallest_that_passes() {
+        let map = fixture::map();
+        let mut g = Game::new(
+            rules(),
+            &map,
+            "synthetic",
+            fixture::catalogue(),
+            fixture::setup(5),
+        )
+        .expect("the skirmish loads");
+        // Of the two at one price, the one of the lower index.
+        let pill = w_type(&g.world, "PILLA").min(w_type(&g.world, "PILLB"));
+        let mut picked = 0;
+        let mut pill_picked = 0;
+        let mut names = BTreeSet::new();
+        // nocite: test data of our own
+        for _ in 0..30 {
+            for _ in 0..200 {
+                g.step();
+            }
+            let w = &g.world;
+            for h in 0..2u8 {
+                let v = Vanguard::start(w, &map, HouseId(h), AiDifficulty::Hard);
+                v.eyes.begin_think();
+                let mut out = Vec::new();
+                v.manage_defences(w, true, &mut out);
+                let now = out.iter().find_map(|o| match o {
+                    Order::Build { what } => Some(*what),
+                    _ => None,
+                });
+                v.eyes.end_think();
+                let before = pick_before(&v, w);
+                assert_eq!(now, before, "tick {}, house {h}", w.tick);
+                picked += usize::from(now.is_some());
+                pill_picked += usize::from(now == Some(pill));
+                if let Some(t) = now {
+                    names.insert(t.index);
+                }
+            }
+        }
+        let ours: Vec<(&str, u32)> = ["TOWER", "TOOTALL", "PILLB", "PILLA"]
+            .into_iter()
+            .map(|n| (n, w_type(&g.world, n).index))
+            .collect();
+        assert!(
+            picked > 0 && pill_picked > 0,
+            "{picked}, {pill_picked}, picked {names:?} of {ours:?}"
+        );
+    }
+
+    fn w_type(w: &World, name: &str) -> TypeRef {
+        TypeRef {
+            kind: Kind::Building,
+            index: w.rules().index_of(Kind::Building, name).expect(name),
+        }
+    }
+}
+
+#[cfg(test)]
+mod hunt_tests {
+    use super::*;
+    use crate::{fixture, game::Game};
+
+    /// The spread hunt's cell as it was before #540: the whole map
+    /// filtered for every unit.
+    fn hunt_before(
+        w: &World,
+        eyes: &Script,
+        id: ObjectId,
+        claimed: &mut BTreeSet<CellXY>,
+    ) -> Option<CellXY> {
+        let o = w.obj(id)?;
+        let zone = w.rules().unit(o.kind, o.type_index).map(|u| u.zone);
+        let key = match (zone, eyes.reach_region(w, id)) {
+            (Some(z), Some(r)) => Some((z as u8, r)),
+            _ => None,
+        };
+        let in_region = |c: CellXY| match (zone, key) {
+            (Some(z), Some((_, r))) => regions::reach_in(w, c, z) == Reach::Region(r),
+            _ => true,
+        };
+        let at = o.pos.cell();
+        let pick = w
+            .cells
+            .grid
+            .iter()
+            .map(|(c, _)| c)
+            .filter(|c| c.x % SEARCH_STEP == 0 && c.y % SEARCH_STEP == 0)
+            .filter(|&c| w.cells.usable(c) && !shroud::seen(w, eyes.house, c) && in_region(c))
+            .min_by_key(|&c| (claimed.contains(&c), dist2(c, at), c.y, c.x));
+        if let Some(c) = pick {
+            claimed.insert(c);
+        }
+        pick
+    }
+
+    /// #540: the hunt's unseen cells kept by reach key give every unit of
+    /// a think the cell the whole-map scan gave, the claims included, on
+    /// maps with land and water units in several regions.
+    #[test]
+    fn the_kept_unseen_cells_give_the_hunt_the_same_cells() {
+        let maps = [
+            ("synthetic", fixture::map()),
+            ("synthetic-naval", fixture::map_naval()),
+            ("synthetic-islands", fixture::map_islands()),
+        ];
+        let mut compared = 0;
+        let mut keys = BTreeSet::new();
+        for (name, map) in maps {
+            let mut g = Game::new(
+                fixture::rules(),
+                &map,
+                name,
+                fixture::catalogue(),
+                fixture::setup(5),
+            )
+            .expect("the skirmish loads");
+            // nocite: test data of our own
+            for _ in 0..6 {
+                for _ in 0..500 {
+                    g.step();
+                }
+                // Ground and amphibious units of both houses spread over the map.
+                let mut w = g.world.clone();
+                let spots: Vec<CellXY> = scripted::search_grid(&w, 9)
+                    .into_iter()
+                    .filter(|&c| w.cells.usable(c))
+                    .collect();
+                for (i, &c) in spots.iter().enumerate() {
+                    let name = if i % 3 == 0 { "HOVERCRAFT" } else { "GUNNER" };
+                    let h = (i % 2) as u8;
+                    glasnost_sim::testkit::spawn(&mut w, Kind::Vehicle, name, h, c, 0);
+                }
+                let w = &w;
+                for h in 0..2u8 {
+                    let eyes = Script::new(HouseId(h), Plan::default());
+                    let Some(home) = eyes.home(w) else { continue };
+                    let mut goals = Goals::new(&eyes, w, home, &[], true);
+                    goals.open_starts.clear();
+                    let mut claimed = BTreeSet::new();
+                    let units = eyes
+                        .own(w)
+                        .into_iter()
+                        .filter(|&id| w.obj(id).is_some_and(|o| o.kind != Kind::Building));
+                    for id in units {
+                        let want = hunt_before(w, &eyes, id, &mut claimed);
+                        assert_eq!(goals.for_unit(w, id), want, "{name}, house {h}, {id:?}");
+                        compared += usize::from(want.is_some());
+                    }
+                    keys.extend(goals.unseen.keys().copied());
+                }
+            }
+        }
+        assert!(compared > 0 && keys.len() >= 2, "{compared}, {keys:?}");
+    }
+
+    /// #540's cost: one think's hunt for many units, the whole-map scan
+    /// against the kept cells. A release probe, ignored by default; run with
+    /// `cargo test --release -p glasnost-ai --lib hunt_cost -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "a timing probe for #540; run it in release by hand"]
+    // A local timing probe: reads the host clock and prints, outside the simulation.
+    #[allow(
+        clippy::disallowed_types,
+        clippy::disallowed_methods,
+        clippy::disallowed_macros
+    )]
+    fn hunt_cost() {
+        let map = crate::fixture_m7b::map();
+        let g = Game::new(
+            crate::fixture_m7b::rules(),
+            &map,
+            crate::fixture_m7b::MAP_NAME,
+            fixture::catalogue(),
+            crate::fixture_m7b::setup(11),
+        )
+        .expect("the skirmish loads");
+        let mut w = g.world.clone();
+        // nocite: our own probe's numbers (a unit on every third grid cell)
+        let spots: Vec<CellXY> = scripted::search_grid(&w, 3)
+            .into_iter()
+            .filter(|&c| w.cells.usable(c))
+            .collect();
+        let name = "GUNNER";
+        assert!(w.rules().index_of(Kind::Vehicle, name).is_some());
+        for &c in &spots {
+            glasnost_sim::testkit::spawn(&mut w, Kind::Vehicle, name, 0, c, 0);
+        }
+        let w = &w;
+        let eyes = Script::new(HouseId(0), Plan::default());
+        let home = eyes.home(w).expect("a home");
+        let units: Vec<ObjectId> = eyes
+            .own(w)
+            .into_iter()
+            .filter(|&id| w.obj(id).is_some_and(|o| o.kind != Kind::Building))
+            .collect();
+        let t = std::time::Instant::now();
+        let mut claimed = BTreeSet::new();
+        let before: Vec<_> = units
+            .iter()
+            .map(|&id| hunt_before(w, &eyes, id, &mut claimed))
+            .collect();
+        let old = t.elapsed();
+        let t = std::time::Instant::now();
+        let mut goals = Goals::new(&eyes, w, home, &[], true);
+        goals.open_starts.clear();
+        let now: Vec<_> = units.iter().map(|&id| goals.for_unit(w, id)).collect();
+        let new = t.elapsed();
+        assert_eq!(before, now);
+        println!(
+            "hunt_cost: {} units, map cells {}: whole-map scan {old:?}, kept cells {new:?}",
+            units.len(),
+            w.cells.grid.len()
+        );
     }
 }
 

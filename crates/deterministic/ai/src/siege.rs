@@ -818,6 +818,10 @@ struct Goals<'a> {
     kept: BTreeMap<Option<(u8, u32)>, Option<CellXY>>,
     /// The start cells that may still hold an enemy base.
     open_starts: Vec<CellXY>,
+    /// The search grid's usable cells the house does not see, by reach key,
+    /// found once a think (design: perf (#540): they were found again for
+    /// every hunting unit by a scan of the whole map).
+    unseen: BTreeMap<Option<(u8, u32)>, Vec<CellXY>>,
 }
 
 impl<'a> Goals<'a> {
@@ -858,6 +862,7 @@ impl<'a> Goals<'a> {
             focus,
             kept: BTreeMap::new(),
             open_starts,
+            unseen: BTreeMap::new(),
         }
     }
 
@@ -926,21 +931,32 @@ impl<'a> Goals<'a> {
         }
         let at = o.pos.cell();
         let house = self.eyes.house;
-        enemies
+        // design: perf (#540): the in-region enemies nearest first (each key its own), the attack
+        // test asked of each in turn until one passes: the smallest key that passes, as before
+        let mut near: Vec<(i64, ObjectId, CellXY)> = enemies
+            .iter()
+            .filter(|&&(_, c)| in_region(c))
+            .map(|&(e, c)| (dist2(c, at), e, c))
+            .collect();
+        near.sort_unstable();
+        if let Some(&(_, _, c)) = near
+            .iter()
+            .find(|&&(_, e, _)| scripted::can_attack(w, id, e))
+        {
+            return Some(c);
+        }
+        // design: perf (#540): the search grid's unseen cells found once a think by reach key
+        self.unseen
+            .entry(key)
+            .or_insert_with(|| {
+                scripted::search_grid(w, SEARCH_STEP)
+                    .into_iter()
+                    .filter(|&c| w.cells.usable(c) && !shroud::seen(w, house, c) && in_region(c))
+                    .collect()
+            })
             .iter()
             .copied()
-            .filter(|&(e, c)| in_region(c) && scripted::can_attack(w, id, e))
-            .min_by_key(|&(e, c)| (dist2(c, at), e))
-            .map(|(_, c)| c)
-            .or_else(|| {
-                w.cells
-                    .grid
-                    .iter()
-                    .map(|(c, _)| c)
-                    .filter(|c| c.x % SEARCH_STEP == 0 && c.y % SEARCH_STEP == 0)
-                    .filter(|&c| w.cells.usable(c) && !shroud::seen(w, house, c) && in_region(c))
-                    .min_by_key(|&c| (dist2(c, at), c.y, c.x))
-            })
+            .min_by_key(|&c| (dist2(c, at), c.y, c.x))
     }
 }
 
@@ -966,7 +982,10 @@ impl AiScript for Siege {
         p: &mut P,
     ) -> Vec<Order> {
         let w = view.world();
-        let mut out = AiScript::think(&mut self.brain, view, schedule, level, own.clone(), p);
+        // design: perf (#543): the brain's think, as `AiScript::think` runs it, handing on the answers it kept
+        let (mut out, handed) =
+            self.brain
+                .think_scheduled_handing(w, p, own.clone(), schedule.thinks, level);
         if !schedule.thinks {
             return out;
         }
@@ -978,10 +997,8 @@ impl AiScript for Siege {
             .rem_euclid(t.every)
             == 0;
         let busy: BTreeSet<ObjectId> = out.iter().filter_map(Order::actor).collect();
-        match own {
-            Some(own) => self.eyes().begin_think_with_own(own),
-            None => self.eyes().begin_think(),
-        }
+        self.eyes()
+            .begin_think_handed(self.brain.script(), handed, own);
         if !t.superweapons {
             self.no_superweapons(w, &mut out);
         }
