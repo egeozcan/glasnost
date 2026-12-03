@@ -397,7 +397,7 @@ fn forwarding_reaches_every_other_person_byte_for_byte_and_in_order() {
         .take_out()
         .into_iter()
         .filter_map(|o| match o {
-            Out::Send { to, bytes } => Some((to, bytes)),
+            Out::Send { to, bytes } => Some((to, bytes.to_vec())),
             _ => None,
         })
         .collect();
@@ -1773,16 +1773,20 @@ fn bench_relay_forward() {
         }
         messages.push(by_tick);
     }
-    let start = std::time::Instant::now();
+    // Only the hub's work is timed, not the digest.
+    let mut spent = std::time::Duration::ZERO;
     for t in 0..TICKS {
         let now = 1000 + u64::from(t) * 33;
+        let start = std::time::Instant::now();
         for conns in &rooms {
             for (slot, &c) in conns.iter().enumerate() {
                 h.receive(now, c, &messages[slot][t as usize]);
                 sent += 1;
             }
         }
-        for o in h.take_out() {
+        let outs = h.take_out();
+        spent += start.elapsed();
+        for o in outs {
             match o {
                 Out::Send { to, bytes } => {
                     out_bytes += bytes.len() as u64;
@@ -1798,7 +1802,6 @@ fn bench_relay_forward() {
             }
         }
     }
-    let spent = start.elapsed();
     println!(
         "relay forward: {ROOMS} rooms of {PERSONS}, {TICKS} ticks, {sent} messages in, {out_bytes} bytes out, {:.1} ns a message, digest {digest:016x}",
         spent.as_nanos() as f64 / sent as f64
