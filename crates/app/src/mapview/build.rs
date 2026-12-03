@@ -1209,7 +1209,8 @@ struct LitWith {
     detail: DetailLevel,
     sources: Vec<LightSource>,
     /// Each cell's height level when it was lit, by place in
-    /// [`Painter::lights`] (design: render (#530)).
+    /// [`Painter::lights`], so that a cell whose level changed is updated
+    /// with its new one (S-0104 claim 20).
     levels: Vec<i8>,
 }
 
@@ -6963,8 +6964,8 @@ impl Painter {
         for (c, cell) in grid.iter() {
             let i = (c.y * side + c.x) as usize;
             let old = self.lights.cells[i];
-            // design: render (#530): a cell whose height level changed in play since it was lit
-            // takes its height term again (S-0104 claim 9), as a new ambient does
+            // spec: S-0104 claim 20 (a cell whose height level changed in play gets an incremental
+            // update, claim 9, with its new level: its source sum, tints and table kept)
             let moved = levels[i] != cell.level;
             levels[i] = cell.level;
             let full = || {

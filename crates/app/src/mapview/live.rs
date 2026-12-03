@@ -483,6 +483,9 @@ pub struct Live {
     /// order: the overlay comparison walks these instead of the whole
     /// coordinate square (M8 step C4 part 4).
     legal_cells: Vec<(CellXY, usize)>,
+    /// Each of [`Live::legal_cells`]' height level when last looked at, so
+    /// that a level changed in play is seen on its tick (S-0104 claim 20).
+    cell_levels: Vec<i8>,
     /// The cells whose overlay changed since the start (S-0112 claim 7,
     /// S-0210 claim 8, S-0406 claim 10, S-0408 claim 12, harvesting), with
     /// their overlay and data value as last drawn.
@@ -1390,10 +1393,12 @@ impl Live {
         let grid = &world.cells.grid;
         let mut start_overlays = vec![(0, 0); grid.len()];
         let mut legal_cells = Vec::new();
+        let mut cell_levels = Vec::new();
         for (c, cell) in grid.iter() {
             if let Some(i) = grid.index(c) {
                 start_overlays[i] = (cell.overlay, cell.overlay_data);
                 legal_cells.push((c, i));
+                cell_levels.push(cell.level);
             }
         }
         let static_ground = std::mem::take(&mut built.ground);
@@ -1537,6 +1542,7 @@ impl Live {
             overlay_codes,
             start_overlays,
             legal_cells,
+            cell_levels,
             changed_overlays: BTreeMap::new(),
             live_overlays: Vec::new(),
             kept_overlays: BTreeMap::new(),
@@ -4025,16 +4031,20 @@ impl Live {
     /// relight is read by the next tick's effects (the ground light).
     pub fn put_off_frame(&mut self, inputs: &Inputs, scene: &mut Scene) {
         self.learn_types(inputs);
+        let (moved, joins) = self.scan_cells();
         let buildings = self.building_light_sources(inputs);
         let buildings_changed = self.painter.set_building_lights(buildings);
         let fields_changed = self.painter.set_field_lights(self.field_light_sources());
         let l = &self.world.lighting;
+        // spec: S-0104 claim 20 (a cell whose height level changed in play is updated on the tick
+        // of the change)
         if buildings_changed
             || fields_changed
+            || moved
             || (l.current, l.choice) != self.lit
             || glasnost_sim::lighting::tint(&self.world) != self.house_tint
         {
-            self.relight_owed |= buildings_changed || fields_changed;
+            self.relight_owed |= buildings_changed || fields_changed || moved;
             self.redraw(inputs, scene);
             return;
         }
@@ -4048,17 +4058,34 @@ impl Live {
         }
         self.sort_upper_layers();
         self.note_posed();
-        let grid = &self.world.cells.grid;
-        for &(c, i) in &self.legal_cells {
-            let Some(cell) = grid.get(c) else { continue };
-            if self.start_overlays.get(i) != Some(&(cell.overlay, cell.overlay_data))
-                && !self.changed_overlays.contains_key(&c)
-            {
-                self.joined_overlays.insert(c);
-            }
-        }
+        self.joined_overlays.extend(joins.into_iter().map(|(c, _)| c));
         self.load_slot_defs(inputs);
         self.take_line_draws(inputs);
+    }
+
+    /// Looks at every legal cell once: whether a height level changed since
+    /// the last look (S-0104 claim 20), noting the new levels, and the
+    /// cells whose overlay left its start value and are not among the
+    /// changed overlays yet, with their values now (one walk for both;
+    /// design: perf (#548)).
+    fn scan_cells(&mut self) -> (bool, Vec<(CellXY, (u8, u8))>) {
+        let grid = &self.world.cells.grid;
+        let mut moved = false;
+        let mut joins = Vec::new();
+        for (k, &(c, i)) in self.legal_cells.iter().enumerate() {
+            let Some(cell) = grid.get(c) else { continue };
+            if let Some(level) = self.cell_levels.get_mut(k)
+                && *level != cell.level
+            {
+                *level = cell.level;
+                moved = true;
+            }
+            let now = (cell.overlay, cell.overlay_data);
+            if self.start_overlays.get(i) != Some(&now) && !self.changed_overlays.contains_key(&c) {
+                joins.push((c, now));
+            }
+        }
+        (moved, joins)
     }
 
     /// Whether a frame put off ([`Live::put_off_frame`]) waits for a
@@ -4125,6 +4152,10 @@ impl Live {
         let buildings = self.building_light_sources(inputs);
         let buildings_changed = self.painter.set_building_lights(buildings);
         let fields_changed = self.painter.set_field_lights(self.field_light_sources());
+        // spec: S-0104 claim 20 (a cell whose height level changed in play gets an incremental
+        // update on the tick of the change, after its new level is set, so the first frame drawn
+        // after it shows its new level's height terms)
+        let (moved, joins) = self.scan_cells();
         let l = &self.world.lighting;
         let key = (l.current, l.choice);
         // design: render (#138) (or a frame put off set new sources)
@@ -4134,6 +4165,7 @@ impl Live {
             || fields_changed
             || buildings_changed
             || detail_changed
+            || moved
             || std::mem::take(&mut self.relight_owed);
         if relit {
             let set =
@@ -4279,13 +4311,10 @@ impl Live {
                 *v = now;
             }
         }
-        for &(c, i) in &self.legal_cells {
-            let Some(cell) = grid.get(c) else { continue };
-            let now = (cell.overlay, cell.overlay_data);
-            if self.start_overlays.get(i) != Some(&now) && changed.get(&c) != Some(&now) {
-                changed.insert(c, now);
-                differs = true;
-            }
+        // (the cells not among them that left their start value, found by the walk above)
+        for (c, now) in joins {
+            changed.insert(c, now);
+            differs = true;
         }
         // design: render (#138) (the cells that left their start value in a tick whose frame was put off join with today's values)
         for c in std::mem::take(&mut self.joined_overlays) {
