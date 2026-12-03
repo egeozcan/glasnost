@@ -365,6 +365,56 @@ fn instance_pool_limits() {
     );
 }
 
+// spec: S-0701 claim 10 (dead instances are cleared before the pools are counted)
+#[test]
+fn dead_instances_free_pool_places() {
+    let mut m = mixer();
+    m.set_view(view((0, 0)));
+    let mut follow = Vec::new();
+    for k in 0..FOLLOW_POOL {
+        follow.push(
+            m.request(
+                prep(k as u32, entry(), 1),
+                Where::Follow(at(400, 300)),
+                FULL,
+            )
+            .unwrap(),
+        );
+    }
+    let mut screen = Vec::new();
+    for k in FOLLOW_POOL..POOL {
+        screen.push(
+            m.request(prep(k as u32, entry(), 1), Where::Screen, FULL)
+                .unwrap(),
+        );
+    }
+    // Both pools are full; a stopped instance of each frees its place.
+    m.stop(follow[7]);
+    assert!(
+        m.request(prep(900, entry(), 1), Where::Follow(at(400, 300)), FULL)
+            .is_ok()
+    );
+    assert_eq!(
+        m.request(prep(901, entry(), 1), Where::Screen, FULL),
+        Err(Refused::PoolFull)
+    );
+    m.stop(screen[3]);
+    m.stop(screen[4]);
+    assert!(
+        m.request(prep(902, entry(), 1), Where::Screen, FULL)
+            .is_ok()
+    );
+    assert_eq!(
+        m.request(prep(903, entry(), 1), Where::Follow(at(400, 300)), FULL),
+        Err(Refused::PoolFull)
+    );
+    assert!(
+        m.request(prep(904, entry(), 1), Where::Screen, FULL)
+            .is_ok()
+    );
+    assert_eq!(m.alive(), POOL);
+}
+
 // spec: S-0701 claim 12 (a pass only when more than 33 ms have elapsed; channel allocation waits for a pass)
 #[test]
 fn passes_on_the_audio_clock() {

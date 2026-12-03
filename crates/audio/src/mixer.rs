@@ -13,7 +13,7 @@
 //! the stream it holds, which [`crate::Audio`] makes the client's
 //! unsynchronised stream (claim 30), never the scenario random stream.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 
 use glasnost_fmt::pcm::Pcm;
@@ -625,11 +625,18 @@ impl Mixer {
             Some(p) => place(&prep.entry, &self.view, p).ok_or(Refused::OutOfRange)?,
         };
         // spec: S-0701 claim 10 (a request when the pool is full, after dead instances are cleared, plays nothing)
-        self.instances.retain(Instance::alive);
+        // design: perf (#561) dead instances are cleared only when the list
+        // is long enough for a pool to be full: below that neither pool can
+        // refuse, counting the dead or not, and a dead instance holds no
+        // channel
+        let follow = matches!(at, Where::Follow(_));
+        if self.instances.len() >= POOL || (follow && self.instances.len() >= FOLLOW_POOL) {
+            self.instances.retain(Instance::alive);
+        }
         if self.instances.len() >= POOL {
             return Err(Refused::PoolFull);
         }
-        if matches!(at, Where::Follow(_))
+        if follow
             && self
                 .instances
                 .iter()
@@ -823,21 +830,18 @@ impl Mixer {
 
     /// The per-entry limit (claim 8).
     fn limit(&mut self) {
-        let mut entries: Vec<EntryId> = self
-            .instances
-            .iter()
-            .filter(|i| i.alive())
-            .map(|i| i.prep.id)
-            .collect();
-        entries.sort();
-        entries.dedup();
-        for e in entries {
-            loop {
-                let of: Vec<usize> = (0..self.instances.len())
-                    .filter(|&i| self.instances[i].alive() && self.instances[i].prep.id == e)
-                    .collect();
-                let Some(&first) = of.first() else { break };
-                let entry = self.instances[first].prep.entry.clone();
+        // design: perf (#561) each entry's live instances are collected once,
+        // in list order, and a cut one is taken out of its list, rather than
+        // the whole list being searched again after every cut
+        let mut entries: BTreeMap<EntryId, Vec<usize>> = BTreeMap::new();
+        for (i, inst) in self.instances.iter().enumerate() {
+            if inst.alive() {
+                entries.entry(inst.prep.id).or_default().push(i);
+            }
+        }
+        for (_, mut of) in entries {
+            while let Some(&first) = of.first() {
+                let entry = &self.instances[first].prep.entry;
                 // spec: S-0701 claim 8 (limit 0: no limit); negative limits are not established (Open questions), and are treated as none
                 if entry.limit <= 0 || of.len() <= entry.limit as usize {
                     break;
@@ -845,14 +849,15 @@ impl Mixer {
                 // spec: S-0701 claim 8 (levels within ⌊e / 10⌋ count as equally loud)
                 let band = entry.level / 10;
                 let interrupt = entry.control.interrupt;
-                let mut low = first;
-                for &c in &of[1..] {
-                    if self.ranks_below(c, low, band, interrupt) {
-                        low = c;
+                let mut low = 0;
+                for k in 1..of.len() {
+                    if self.ranks_below(of[k], of[low], band, interrupt) {
+                        low = k;
                     }
                 }
                 // spec: S-0701 claim 8 (the lowest-ranked is cut, stopped at once if playing)
-                self.kill(low);
+                self.kill(of[low]);
+                of.remove(low);
             }
         }
     }
