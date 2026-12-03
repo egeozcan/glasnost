@@ -2929,3 +2929,136 @@ mod tests {
         assert_eq!(out, vec![go(7, 3), go(8, 5)]);
     }
 }
+
+/// Timing probes for perf batch PA2 (#541, #545): Vanguard's focus fire
+/// and aircraft targeting on a crowded synthetic map. Release probes,
+/// ignored by default; run with
+/// `cargo test --release -p glasnost-ai --lib pa2_cost -- --ignored --nocapture`.
+/// Each prints a digest of the orders made, which must not change.
+#[cfg(test)]
+mod pa2_cost {
+    use super::*;
+    use crate::{fixture, game::Game};
+
+    /// A digest of orders (FNV-1a over their postcard bytes).
+    pub(crate) fn digest(out: &[Order]) -> u64 {
+        let bytes = postcard::to_allocvec(out).expect("orders serialize");
+        // nocite: FNV-1a constants, a probe's digest
+        bytes.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| {
+            (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+        })
+    }
+
+    /// The m7b map with `own` units of `name` for house 0 on the north
+    /// rows and `theirs` gun vehicles for house 1 spread over the rest.
+    fn crowded(name: &str, own: usize, theirs: usize) -> (World, Map) {
+        let map = crate::fixture_m7b::map();
+        let g = Game::new(
+            crate::fixture_m7b::rules(),
+            &map,
+            crate::fixture_m7b::MAP_NAME,
+            fixture::catalogue(),
+            crate::fixture_m7b::setup(11),
+        )
+        .expect("the skirmish loads");
+        let mut w = g.world.clone();
+        // nocite: our own probe's numbers (a unit on every second grid cell)
+        let spots: Vec<CellXY> = scripted::search_grid(&w, 2)
+            .into_iter()
+            .filter(|&c| w.cells.usable(c))
+            .collect();
+        let kind = if name == "JET" {
+            Kind::Aircraft
+        } else {
+            Kind::Vehicle
+        };
+        assert!(w.rules().index_of(kind, name).is_some(), "{name}");
+        for &c in spots.iter().take(own) {
+            glasnost_sim::testkit::spawn(&mut w, kind, name, 0, c, 0);
+        }
+        for &c in spots.iter().rev().step_by(2).take(theirs) {
+            glasnost_sim::testkit::spawn(&mut w, Kind::Vehicle, "GUNNER", 1, c, 0);
+        }
+        (w, map)
+    }
+
+    fn enemies_of(w: &World) -> Vec<(ObjectId, CellXY)> {
+        w.objects
+            .values()
+            .filter(|o| o.owner == Some(HouseId(1)))
+            .map(|o| (o.id, o.pos.cell()))
+            .collect()
+    }
+
+    #[test]
+    #[ignore = "a timing probe for #541; run it in release by hand"]
+    // A local timing probe: reads the host clock and prints, outside the simulation.
+    #[allow(
+        clippy::disallowed_types,
+        clippy::disallowed_methods,
+        clippy::disallowed_macros
+    )]
+    fn pa2_cost_focus_fire() {
+        // nocite: our own probe's numbers
+        let (w, map) = crowded("GUNNER", 120, 400);
+        let w = &w;
+        let v = Vanguard::start(w, &map, HouseId(0), AiDifficulty::Hard);
+        let army: Vec<ObjectId> = w
+            .objects
+            .values()
+            .filter(|o| o.owner == Some(HouseId(0)) && o.kind == Kind::Vehicle)
+            .map(|o| o.id)
+            .collect();
+        let enemies = enemies_of(w);
+        let (busy, acted) = (BTreeSet::new(), BTreeSet::new());
+        let mut best = std::time::Duration::MAX;
+        let mut out = Vec::new();
+        for _ in 0..5 {
+            out.clear();
+            v.eyes.begin_think();
+            let t = std::time::Instant::now();
+            v.focus_fire(w, &army, &enemies, &busy, &acted, &mut out);
+            best = best.min(t.elapsed());
+            v.eyes.end_think();
+        }
+        println!(
+            "pa2_cost focus_fire: army {}, enemies {}: best of 5 {best:?}; orders {} digest {:016x}",
+            army.len(),
+            enemies.len(),
+            out.len(),
+            digest(&out)
+        );
+    }
+
+    #[test]
+    #[ignore = "a timing probe for #545; run it in release by hand"]
+    // A local timing probe: reads the host clock and prints, outside the simulation.
+    #[allow(
+        clippy::disallowed_types,
+        clippy::disallowed_methods,
+        clippy::disallowed_macros
+    )]
+    fn pa2_cost_smart_aircraft() {
+        // nocite: our own probe's numbers
+        let (w, map) = crowded("JET", 24, 400);
+        let w = &w;
+        let v = Vanguard::start(w, &map, HouseId(0), AiDifficulty::Hard);
+        let enemies = enemies_of(w);
+        let mut best = std::time::Duration::MAX;
+        let mut out = Vec::new();
+        for _ in 0..5 {
+            out.clear();
+            v.eyes.begin_think();
+            let t = std::time::Instant::now();
+            v.smart_aircraft(w, &enemies, &mut out);
+            best = best.min(t.elapsed());
+            v.eyes.end_think();
+        }
+        println!(
+            "pa2_cost smart_aircraft: enemies {}: best of 5 {best:?}; orders {} digest {:016x}",
+            enemies.len(),
+            out.len(),
+            digest(&out)
+        );
+    }
+}
