@@ -3099,11 +3099,9 @@ impl Script {
             (Some(r), Some(z)) => regions::reach_in(w, c, z) == Reach::Region(r),
             _ => true,
         };
-        w.cells
-            .grid
-            .iter()
-            .map(|(c, _)| c)
-            .filter(|c| c.x % SEARCH_STEP == 0 && c.y % SEARCH_STEP == 0)
+        // design: perf (#546) the search grid's cells are stepped through (`search_grid`), in the same order
+        search_grid(w, SEARCH_STEP)
+            .into_iter()
             .filter(|&c| w.cells.usable(c) && !shroud::seen(w, self.house, c) && goes(c))
             .min_by_key(|&c| (dist2(c, from), c.y, c.x))
     }
@@ -3120,11 +3118,9 @@ impl Script {
             return None;
         };
         let starts = self.enemy_starts(w);
-        w.cells
-            .grid
-            .iter()
-            .map(|(c, _)| c)
-            .filter(|c| c.x % SEARCH_STEP == 0 && c.y % SEARCH_STEP == 0)
+        // design: perf (#546) the search grid's cells are stepped through (`search_grid`), in the same order
+        search_grid(w, SEARCH_STEP)
+            .into_iter()
             .filter(|&c| {
                 let d = dist2(c, h);
                 w.cells.usable(c)
@@ -3349,10 +3345,15 @@ impl Script {
                     .map(move |dx| CellXY::new(goal.x + dx, goal.y + dy))
             })
         };
+        // design: perf (#546) the gap-free part of the test (`order_fits`) is taken once per cell, not once per gap
+        let cells: Vec<CellXY> = (0..=SPIRAL_RINGS).flat_map(ring).collect();
+        let mut fits: Vec<Option<bool>> = vec![None; cells.len()];
         (0..=GAP).rev().find_map(|gap| {
-            (0..=SPIRAL_RINGS)
-                .flat_map(ring)
-                .find(|&c| self.fits_gap(w, t, c, gap))
+            cells.iter().zip(fits.iter_mut()).find_map(|(&c, f)| {
+                (*f.get_or_insert_with(|| self.order_fits(w, t, c))
+                    && self.free_gap(w, t, c, None, gap))
+                .then_some(c)
+            })
         })
     }
 
@@ -3454,10 +3455,13 @@ impl Script {
             .filter(|o| o.kind == Kind::Building)
             .map(|o| dist2(o.pos.cell(), goal))
             .min()?;
-        self.spiral(w, WIDE_RINGS)
+        // design: perf (#546) the cells are taken nearest first and the first that fits answers: the same cell as the least key over those that fit (the keys differ by cell)
+        let mut near: Vec<CellXY> = self
+            .spiral(w, WIDE_RINGS)
             .filter(|&c| dist2(c, goal) < reach)
-            .filter(|&c| self.fits(w, t, c))
-            .min_by_key(|&c| (dist2(c, goal), c.y, c.x))
+            .collect();
+        near.sort_by_key(|&c| (dist2(c, goal), c.y, c.x));
+        near.into_iter().find(|&c| self.fits(w, t, c))
     }
 
     /// The explored resource cell a refinery goes beside: the one nearest
