@@ -3099,11 +3099,9 @@ impl Script {
             (Some(r), Some(z)) => regions::reach_in(w, c, z) == Reach::Region(r),
             _ => true,
         };
-        w.cells
-            .grid
-            .iter()
-            .map(|(c, _)| c)
-            .filter(|c| c.x % SEARCH_STEP == 0 && c.y % SEARCH_STEP == 0)
+        // design: perf (#546) the search grid's cells are stepped through (`search_grid`), in the same order
+        search_grid(w, SEARCH_STEP)
+            .into_iter()
             .filter(|&c| w.cells.usable(c) && !shroud::seen(w, self.house, c) && goes(c))
             .min_by_key(|&c| (dist2(c, from), c.y, c.x))
     }
@@ -3120,11 +3118,9 @@ impl Script {
             return None;
         };
         let starts = self.enemy_starts(w);
-        w.cells
-            .grid
-            .iter()
-            .map(|(c, _)| c)
-            .filter(|c| c.x % SEARCH_STEP == 0 && c.y % SEARCH_STEP == 0)
+        // design: perf (#546) the search grid's cells are stepped through (`search_grid`), in the same order
+        search_grid(w, SEARCH_STEP)
+            .into_iter()
             .filter(|&c| {
                 let d = dist2(c, h);
                 w.cells.usable(c)
@@ -3349,10 +3345,15 @@ impl Script {
                     .map(move |dx| CellXY::new(goal.x + dx, goal.y + dy))
             })
         };
+        // design: perf (#546) the gap-free part of the test (`order_fits`) is taken once per cell, not once per gap
+        let cells: Vec<CellXY> = (0..=SPIRAL_RINGS).flat_map(ring).collect();
+        let mut fits: Vec<Option<bool>> = vec![None; cells.len()];
         (0..=GAP).rev().find_map(|gap| {
-            (0..=SPIRAL_RINGS)
-                .flat_map(ring)
-                .find(|&c| self.fits_gap(w, t, c, gap))
+            cells.iter().zip(fits.iter_mut()).find_map(|(&c, f)| {
+                (*f.get_or_insert_with(|| self.order_fits(w, t, c))
+                    && self.free_gap(w, t, c, None, gap))
+                .then_some(c)
+            })
         })
     }
 
@@ -3454,10 +3455,13 @@ impl Script {
             .filter(|o| o.kind == Kind::Building)
             .map(|o| dist2(o.pos.cell(), goal))
             .min()?;
-        self.spiral(w, WIDE_RINGS)
+        // design: perf (#546) the cells are taken nearest first and the first that fits answers: the same cell as the least key over those that fit (the keys differ by cell)
+        let mut near: Vec<CellXY> = self
+            .spiral(w, WIDE_RINGS)
             .filter(|&c| dist2(c, goal) < reach)
-            .filter(|&c| self.fits(w, t, c))
-            .min_by_key(|&c| (dist2(c, goal), c.y, c.x))
+            .collect();
+        near.sort_by_key(|&c| (dist2(c, goal), c.y, c.x));
+        near.into_iter().find(|&c| self.fits(w, t, c))
     }
 
     /// The explored resource cell a refinery goes beside: the one nearest
@@ -4987,5 +4991,91 @@ mod unblocker_tests {
         );
         let s = Script::new(house, Plan::default());
         assert_eq!(s.unblocker(&w, infantry, CLIMB_DEPTH), None);
+    }
+}
+
+/// Timing probe for perf batch PA2 (#546): the search-grid scans of the
+/// scout and the wave, and the spirals of `place_near` and `place_toward`,
+/// on the m7b map. A release probe, ignored by default; run with
+/// `cargo test --release -p glasnost-ai --lib pa2_cost -- --ignored --nocapture`.
+/// It prints a digest of the answers, which must not change.
+#[cfg(test)]
+mod pa2_cost {
+    use super::*;
+    use crate::{fixture, game::Game};
+    use glasnost_sim::testkit;
+
+    #[test]
+    #[ignore = "a timing probe for #546; run it in release by hand"]
+    // A local timing probe: reads the host clock and prints, outside the simulation.
+    #[allow(
+        clippy::disallowed_types,
+        clippy::disallowed_methods,
+        clippy::disallowed_macros
+    )]
+    fn pa2_cost_scout_place() {
+        let map = crate::fixture_m7b::map();
+        let g = Game::new(
+            crate::fixture_m7b::rules(),
+            &map,
+            crate::fixture_m7b::MAP_NAME,
+            fixture::catalogue(),
+            crate::fixture_m7b::setup(11),
+        )
+        .expect("the skirmish loads");
+        let mut w = g.world.clone();
+        let mut s = Script::new(HouseId(0), Plan::default());
+        s.set_starts(&w, &crate::skirmish::start_cells(&map));
+        let home = s.home(&w).expect("a home");
+        // nocite: our own probe's numbers (forty tanks by the yard)
+        let spots: Vec<CellXY> = search_grid(&w, 2)
+            .into_iter()
+            .filter(|&c| w.cells.usable(c) && dist2(c, home) < 400)
+            .take(40)
+            .collect();
+        let units: Vec<ObjectId> = spots
+            .iter()
+            .map(|&c| testkit::spawn(&mut w, Kind::Vehicle, "GUNNER", 0, c, 0))
+            .collect();
+        let w = &w;
+        let mut answers: Vec<Option<CellXY>> = Vec::new();
+        s.begin_think();
+        let t = std::time::Instant::now();
+        for &id in &units {
+            answers.push(s.scout_cell(w, id, home));
+            answers.push(s.unseen_cell(w, home, id));
+        }
+        let scans = t.elapsed();
+        let types: Vec<TypeRef> = (0..w.rules().buildings.len() as u32)
+            .map(|index| TypeRef {
+                kind: Kind::Building,
+                index,
+            })
+            .collect();
+        // nocite: our own probe's goals (cells off the yard)
+        let goals = [(12, 0), (0, 12), (-12, 0), (0, -12), (9, 9)]
+            .map(|(dx, dy)| CellXY::new(home.x + dx, home.y + dy));
+        let t = std::time::Instant::now();
+        for &ty in &types {
+            for &goal in &goals {
+                answers.push(s.place_near(w, ty, goal));
+                answers.push(s.place_toward(w, ty, goal));
+            }
+        }
+        let places = t.elapsed();
+        s.end_think();
+        let digest = format!("{answers:?}")
+            .bytes()
+            // nocite: FNV-1a constants, a probe's digest
+            .fold(0xcbf2_9ce4_8422_2325u64, |h, b| {
+                (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+            });
+        println!(
+            "pa2_cost scout_place: {} units, map cells {}: scans {scans:?}; {} types x {} goals: places {places:?}; digest {digest:016x}",
+            units.len(),
+            w.cells.grid.len(),
+            types.len(),
+            goals.len()
+        );
     }
 }

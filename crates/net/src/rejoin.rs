@@ -93,11 +93,13 @@ impl Transfer {
     /// after the same ticks. `None` before the session runs.
     pub fn of(session: &Session, game: &Game) -> Option<Self> {
         let catchup = session.catch_up()?;
-        let hash = hash_from_hex(&game.state_hash())?;
+        // design: perf (#565) the save and the hash from one serialization of the state
+        let (save, hash) = game.save_and_state_hash();
+        let hash = hash_from_hex(&hash)?;
         Some(Self {
             catchup,
             hash,
-            save: game.save(),
+            save,
         })
     }
 

@@ -530,7 +530,16 @@ impl Evidence {
         });
         let ran = t.tick + 1;
         if let Some(h) = t.hash {
-            self.snaps.push_back(snapshot(ran, h, g));
+            // design: perf (#565) the save the session took with the hash, the same bytes as `g.save()` now
+            let snap = match &t.saved {
+                Some(bytes) => Snapshot {
+                    ran,
+                    hash: h,
+                    bytes: bytes.to_vec(),
+                },
+                None => snapshot(ran, h, g),
+            };
+            self.snaps.push_back(snap);
         }
         if self.mismatch.is_none() {
             self.prune(agreed);

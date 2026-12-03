@@ -273,6 +273,11 @@ pub struct Tick {
     pub orders: Vec<Applied>,
     /// The state hash, when this tick ends a checkpoint.
     pub hash: Option<Hash>,
+    /// The saved game the hash was taken from, when this tick ends a
+    /// checkpoint and the simulation keeps one
+    /// ([`crate::Simulation::checkpoint`]): the desync evidence's snapshot,
+    /// so the state is not serialized twice (#565).
+    pub saved: Option<std::sync::Arc<Vec<u8>>>,
 }
 
 /// Which frames of a person's slot count (N5): the same on every peer,
@@ -1704,17 +1709,18 @@ impl Session {
             self.ctrl.changed(tick);
             self.delay = agreed;
         }
-        let hash = if self.ran.is_multiple_of(self.params.hash_every) {
-            let h = sim.state_hash();
+        let (hash, saved) = if self.ran.is_multiple_of(self.params.hash_every) {
+            // design: perf (#565) the hash and the evidence's save from one serialization of the state
+            let (h, saved) = sim.checkpoint();
             self.my_hashes.insert(self.hashes_made, h);
             self.hashes_made += 1;
             let slots: Vec<u8> = self.remotes.keys().copied().collect();
             for s in slots {
                 self.compare(s);
             }
-            Some(h)
+            (Some(h), saved.map(std::sync::Arc::new))
         } else {
-            None
+            (None, None)
         };
         self.extend();
         self.prune();
@@ -1723,6 +1729,7 @@ impl Session {
             delay: self.delay,
             orders: applied,
             hash,
+            saved,
         })
     }
 

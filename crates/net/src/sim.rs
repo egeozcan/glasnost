@@ -24,6 +24,12 @@ pub trait Simulation {
     fn step(&mut self);
     /// The state hash after the last tick run.
     fn state_hash(&self) -> Hash;
+    /// The state hash after the last tick run, with the saved game when
+    /// the simulation makes both from one serialization (#565); `None`
+    /// when it keeps no save.
+    fn checkpoint(&self) -> (Hash, Option<Vec<u8>>) {
+        (self.state_hash(), None)
+    }
 }
 
 impl Simulation for Game {
@@ -37,6 +43,12 @@ impl Simulation for Game {
 
     fn state_hash(&self) -> Hash {
         hash_from_hex(&Game::state_hash(self)).expect("the game's state hash is 64 hex digits")
+    }
+
+    fn checkpoint(&self) -> (Hash, Option<Vec<u8>>) {
+        let (save, hash) = Game::save_and_state_hash(self);
+        let hash = hash_from_hex(&hash).expect("the game's state hash is 64 hex digits");
+        (hash, Some(save))
     }
 }
 

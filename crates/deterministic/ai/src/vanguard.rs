@@ -1317,55 +1317,69 @@ impl Vanguard {
             return;
         }
         // Precompute enemy AA positions from seen_enemies only.
+        // design: perf (#545) the answer is kept per type for the call
+        let mut aa_types: BTreeMap<TypeRef, bool> = BTreeMap::new();
         let aa_cells: Vec<CellXY> = enemies
             .iter()
             .filter_map(|&(e, c)| {
                 let o = w.obj(e)?;
-                can_hit_any_air(w, tech::type_of(o)).then_some(c)
+                let t = tech::type_of(o);
+                (*aa_types.entry(t).or_insert_with(|| can_hit_any_air(w, t))).then_some(c)
+            })
+            .collect();
+        // design: perf (#545) each enemy's score but the distance term, taken once per call (`None`: no object, scored i64::MIN)
+        let fixed: Vec<Option<i64>> = enemies
+            .iter()
+            .map(|&(e, c)| {
+                let eo = w.obj(e)?;
+                let tr = tech::type_of(eo);
+                let role = scripted::role_of(w, tr);
+                let base_pri: i64 = match (eo.kind, role) {
+                    // nocite: design: own AI (Vanguard): aircraft ROI target tiers
+                    (_, Some(Role::Harvester)) => 9000,
+                    (Kind::Vehicle, Some(Role::Army)) => {
+                        let str_hp = damage::strength(w, e).max(1);
+                        let missing_pct =
+                            i64::from(str_hp.saturating_sub(eo.health)) * PCT / i64::from(str_hp);
+                        // nocite: design: own AI (Vanguard): wounded high-value vehicle bonus
+                        4500 + worth(w, e) * 2 + missing_pct * 35
+                    }
+                    // nocite: design: own AI (Vanguard): key production/economy building priority
+                    (Kind::Building, Some(Role::Factory(_) | Role::Yard | Role::Refinery)) => 6500,
+                    // nocite: design: own AI (Vanguard): power/other building/infantry priority
+                    (Kind::Building, Some(Role::Power)) => 5000, // nocite: design: own AI (Vanguard)
+                    (Kind::Building, _) => 3000, // nocite: design: own AI (Vanguard)
+                    _ => 1500 + worth(w, e),     // nocite: design: own AI (Vanguard)
+                };
+                // Penalize targets surrounded by seen AA within 8 cells.
+                // nocite: design: own AI (Vanguard): AA avoidance radius 8
+                let aa_near = aa_cells.iter().filter(|&&ac| dist2(ac, c) <= 64).count() as i64;
+                // nocite: design: own AI (Vanguard): AA penalty 900
+                Some(base_pri - aa_near * 900)
             })
             .collect();
         for id in air_units {
             let Some(at) = w.obj(id).map(|o| o.pos.cell()) else {
                 continue;
             };
-            let best = enemies
+            // The keys of max_by_key over the enemies it can attack: the
+            // greatest key wins, and the keys differ (by enemy id).
+            let mut keyed: Vec<((i64, std::cmp::Reverse<ObjectId>), ObjectId)> = enemies
                 .iter()
-                .copied()
-                .filter(|&(e, _)| can_attack(w, id, e))
-                .max_by_key(|&(e, c)| {
-                    let Some(eo) = w.obj(e) else {
-                        return (i64::MIN, std::cmp::Reverse(e));
-                    };
-                    let tr = tech::type_of(eo);
-                    let role = scripted::role_of(w, tr);
-                    let base_pri: i64 = match (eo.kind, role) {
-                        // nocite: design: own AI (Vanguard): aircraft ROI target tiers
-                        (_, Some(Role::Harvester)) => 9000,
-                        (Kind::Vehicle, Some(Role::Army)) => {
-                            let str_hp = damage::strength(w, e).max(1);
-                            let missing_pct = i64::from(str_hp.saturating_sub(eo.health)) * PCT
-                                / i64::from(str_hp);
-                            // nocite: design: own AI (Vanguard): wounded high-value vehicle bonus
-                            4500 + worth(w, e) * 2 + missing_pct * 35
-                        }
-                        // nocite: design: own AI (Vanguard): key production/economy building priority
-                        (Kind::Building, Some(Role::Factory(_) | Role::Yard | Role::Refinery)) => {
-                            6500
-                        }
-                        // nocite: design: own AI (Vanguard): power/other building/infantry priority
-                        (Kind::Building, Some(Role::Power)) => 5000, // nocite: design: own AI (Vanguard)
-                        (Kind::Building, _) => 3000, // nocite: design: own AI (Vanguard)
-                        _ => 1500 + worth(w, e),     // nocite: design: own AI (Vanguard)
-                    };
-                    // Penalize targets surrounded by seen AA within 8 cells.
-                    // nocite: design: own AI (Vanguard): AA avoidance radius 8
-                    let aa_near = aa_cells.iter().filter(|&&ac| dist2(ac, c) <= 64).count() as i64;
-                    let dist = dist2(c, at).isqrt();
-                    // nocite: design: own AI (Vanguard): AA penalty 900, travel distance penalty 40/cell
-                    let score = base_pri - aa_near * 900 - dist * 40;
-                    (score, std::cmp::Reverse(e))
-                });
-            let Some((target, _)) = best else { continue };
+                .zip(&fixed)
+                .map(|(&(e, c), f)| {
+                    let score = f.map_or(i64::MIN, |f| {
+                        let dist = dist2(c, at).isqrt();
+                        // nocite: design: own AI (Vanguard): travel distance penalty 40/cell
+                        f - dist * 40
+                    });
+                    ((score, std::cmp::Reverse(e)), e)
+                })
+                .collect();
+            // design: perf (#545) the attack test is asked from the best key down and stops at the first that passes: the same pick as the maximum over those that pass
+            keyed.sort_by_key(|a| std::cmp::Reverse(a.0));
+            let best = keyed.iter().find(|&&(_, e)| can_attack(w, id, e));
+            let Some(&(_, target)) = best else { continue };
             let order = Order::Behaviour {
                 actor: id,
                 behaviour: Behaviour::Attack,
@@ -1751,6 +1765,8 @@ impl Vanguard {
         out: &mut Vec<Order>,
     ) {
         let mut assigned_dmg: BTreeMap<ObjectId, i64> = BTreeMap::new();
+        // design: perf (#541) each enemy's score is taken once per call, not once per unit; it reads nothing the loop changes
+        let mut scores: Vec<Option<(i64, bool)>> = vec![None; enemies.len()];
         for &id in army {
             if busy.contains(&id) || micro_acted.contains(&id) || self.micro_guard.contains_key(&id)
             {
@@ -1767,12 +1783,18 @@ impl Vanguard {
                 _ => None,
             };
 
-            for &(e, _) in enemies {
+            // design: perf (#541) a sift that refuses only enemies the range test must refuse
+            let reach = crate::reach::Reach::of(w, id);
+            for (i, &(e, _)) in enemies.iter().enumerate() {
                 let Some(eo) = w.obj(e) else { continue };
-                if !approach::in_range(w, id, Target::Object(e)) || !can_attack(w, id, e) {
+                if !reach.may(w, e)
+                    || !approach::in_range(w, id, Target::Object(e))
+                    || !can_attack(w, id, e)
+                {
                     continue;
                 }
-                let (score, is_combat) = focus_target_score(w, eo);
+                let (score, is_combat) =
+                    *scores[i].get_or_insert_with(|| focus_target_score(w, eo));
                 if cur_target == Some(e) {
                     cur_score = Some((score, is_combat));
                 }
@@ -2927,5 +2949,138 @@ mod tests {
         finalize_orders(&w, HouseId(0), &base, &mut out);
         // nocite: test data of our own (actor ids and cells)
         assert_eq!(out, vec![go(7, 3), go(8, 5)]);
+    }
+}
+
+/// Timing probes for perf batch PA2 (#541, #545): Vanguard's focus fire
+/// and aircraft targeting on a crowded synthetic map. Release probes,
+/// ignored by default; run with
+/// `cargo test --release -p glasnost-ai --lib pa2_cost -- --ignored --nocapture`.
+/// Each prints a digest of the orders made, which must not change.
+#[cfg(test)]
+mod pa2_cost {
+    use super::*;
+    use crate::{fixture, game::Game};
+
+    /// A digest of orders (FNV-1a over their postcard bytes).
+    pub(crate) fn digest(out: &[Order]) -> u64 {
+        let bytes = postcard::to_allocvec(out).expect("orders serialize");
+        // nocite: FNV-1a constants, a probe's digest
+        bytes.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| {
+            (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+        })
+    }
+
+    /// The m7b map with `own` units of `name` for house 0 on the north
+    /// rows and `theirs` gun vehicles for house 1 spread over the rest.
+    fn crowded(name: &str, own: usize, theirs: usize) -> (World, Map) {
+        let map = crate::fixture_m7b::map();
+        let g = Game::new(
+            crate::fixture_m7b::rules(),
+            &map,
+            crate::fixture_m7b::MAP_NAME,
+            fixture::catalogue(),
+            crate::fixture_m7b::setup(11),
+        )
+        .expect("the skirmish loads");
+        let mut w = g.world.clone();
+        // nocite: our own probe's numbers (a unit on every second grid cell)
+        let spots: Vec<CellXY> = scripted::search_grid(&w, 2)
+            .into_iter()
+            .filter(|&c| w.cells.usable(c))
+            .collect();
+        let kind = if name == "JET" {
+            Kind::Aircraft
+        } else {
+            Kind::Vehicle
+        };
+        assert!(w.rules().index_of(kind, name).is_some(), "{name}");
+        for &c in spots.iter().take(own) {
+            glasnost_sim::testkit::spawn(&mut w, kind, name, 0, c, 0);
+        }
+        for &c in spots.iter().rev().step_by(2).take(theirs) {
+            glasnost_sim::testkit::spawn(&mut w, Kind::Vehicle, "GUNNER", 1, c, 0);
+        }
+        (w, map)
+    }
+
+    fn enemies_of(w: &World) -> Vec<(ObjectId, CellXY)> {
+        w.objects
+            .values()
+            .filter(|o| o.owner == Some(HouseId(1)))
+            .map(|o| (o.id, o.pos.cell()))
+            .collect()
+    }
+
+    #[test]
+    #[ignore = "a timing probe for #541; run it in release by hand"]
+    // A local timing probe: reads the host clock and prints, outside the simulation.
+    #[allow(
+        clippy::disallowed_types,
+        clippy::disallowed_methods,
+        clippy::disallowed_macros
+    )]
+    fn pa2_cost_focus_fire() {
+        // nocite: our own probe's numbers
+        let (w, map) = crowded("GUNNER", 120, 400);
+        let w = &w;
+        let v = Vanguard::start(w, &map, HouseId(0), AiDifficulty::Hard);
+        let army: Vec<ObjectId> = w
+            .objects
+            .values()
+            .filter(|o| o.owner == Some(HouseId(0)) && o.kind == Kind::Vehicle)
+            .map(|o| o.id)
+            .collect();
+        let enemies = enemies_of(w);
+        let (busy, acted) = (BTreeSet::new(), BTreeSet::new());
+        let mut best = std::time::Duration::MAX;
+        let mut out = Vec::new();
+        for _ in 0..5 {
+            out.clear();
+            v.eyes.begin_think();
+            let t = std::time::Instant::now();
+            v.focus_fire(w, &army, &enemies, &busy, &acted, &mut out);
+            best = best.min(t.elapsed());
+            v.eyes.end_think();
+        }
+        println!(
+            "pa2_cost focus_fire: army {}, enemies {}: best of 5 {best:?}; orders {} digest {:016x}",
+            army.len(),
+            enemies.len(),
+            out.len(),
+            digest(&out)
+        );
+    }
+
+    #[test]
+    #[ignore = "a timing probe for #545; run it in release by hand"]
+    // A local timing probe: reads the host clock and prints, outside the simulation.
+    #[allow(
+        clippy::disallowed_types,
+        clippy::disallowed_methods,
+        clippy::disallowed_macros
+    )]
+    fn pa2_cost_smart_aircraft() {
+        // nocite: our own probe's numbers
+        let (w, map) = crowded("JET", 24, 400);
+        let w = &w;
+        let v = Vanguard::start(w, &map, HouseId(0), AiDifficulty::Hard);
+        let enemies = enemies_of(w);
+        let mut best = std::time::Duration::MAX;
+        let mut out = Vec::new();
+        for _ in 0..5 {
+            out.clear();
+            v.eyes.begin_think();
+            let t = std::time::Instant::now();
+            v.smart_aircraft(w, &enemies, &mut out);
+            best = best.min(t.elapsed());
+            v.eyes.end_think();
+        }
+        println!(
+            "pa2_cost smart_aircraft: enemies {}: best of 5 {best:?}; orders {} digest {:016x}",
+            enemies.len(),
+            out.len(),
+            digest(&out)
+        );
     }
 }

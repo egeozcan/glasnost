@@ -104,9 +104,13 @@ fn standing(w: &World, id: ObjectId) -> bool {
 /// weapon it would use against it from where it stands (S-0307's range
 /// test, as the approach step asks it, S-0215 claim 37 b).
 fn enemy_in_range(w: &World, id: ObjectId, enemies: &[(ObjectId, CellXY)]) -> bool {
+    // design: perf (#544) a sift that refuses only enemies the range test must refuse
+    let reach = crate::reach::Reach::of(w, id);
     enemies.iter().any(|&(e, _)| {
         // spec: S-0215 claim 37 (b) (the range test of S-0307 with the weapon chosen for the target)
-        glasnost_sim::approach::in_range(w, id, Target::Object(e)) && scripted::can_attack(w, id, e)
+        reach.may(w, e)
+            && glasnost_sim::approach::in_range(w, id, Target::Object(e))
+            && scripted::can_attack(w, id, e)
     })
 }
 
@@ -257,11 +261,14 @@ impl Special {
             return None;
         }
         let at = o.pos.cell();
+        // design: perf (#544) a sift that refuses only enemies the range test must refuse
+        let reach = crate::reach::Reach::of(w, id);
         enemies
             .iter()
             .filter(|&&(e, _)| {
                 // spec: S-0215 claim 37 (b) (the range test of S-0307 with the weapon chosen for the target)
-                glasnost_sim::approach::in_range(w, id, Target::Object(e))
+                reach.may(w, e)
+                    && glasnost_sim::approach::in_range(w, id, Target::Object(e))
                     && scripted::can_attack(w, id, e)
                     && self.memory.ok(w, id, Target::Object(e))
                     && !self.memory.pending(w, id, Target::Object(e))
