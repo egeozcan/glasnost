@@ -835,13 +835,23 @@ pub fn known_keys() -> std::collections::BTreeSet<&'static str> {
 /// reads only in the letter case of A to Z (S-0001 claim 13, Edge cases):
 /// such an entry has no effect.
 pub fn case_warnings(doc: &Document, file: &str) -> Vec<crate::layers::Warning> {
-    let known = known_keys();
+    // design: perf (#573): the known keys grouped by ASCII upper case, each
+    // group in the set's order, so an entry finds the same first key a scan
+    // of the set finds
+    let mut folded: BTreeMap<Vec<u8>, Vec<&'static str>> = BTreeMap::new();
+    for k in known_keys() {
+        folded.entry(k.as_bytes().to_ascii_uppercase()).or_default().push(k);
+    }
+    let mut upper = Vec::new();
     let mut out = Vec::new();
     for section in doc.sections() {
         for e in section.entries() {
-            let Some(k) = known.iter().find(|k| {
-                k.as_bytes() != e.key.as_slice() && k.as_bytes().eq_ignore_ascii_case(&e.key)
-            }) else {
+            upper.clear();
+            upper.extend(e.key.iter().map(u8::to_ascii_uppercase));
+            let Some(k) = folded
+                .get(&upper)
+                .and_then(|g| g.iter().find(|k| k.as_bytes() != e.key.as_slice()))
+            else {
                 continue;
             };
             out.push(crate::layers::Warning {
