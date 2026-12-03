@@ -76,6 +76,15 @@ struct SavedGameRef<'a> {
 /// instead of one call per byte (#131).
 struct Bytes<'a>(&'a [u8]);
 
+/// The hexadecimal text of a digest, lower case.
+fn hex(digest: &[u8]) -> String {
+    digest.iter().fold(String::new(), |mut s, b| {
+        use std::fmt::Write as _;
+        let _ = write!(s, "{b:02x}"); // nocite: hexadecimal text of a digest
+        s
+    })
+}
+
 impl Serialize for Bytes<'_> {
     fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         s.serialize_bytes(self.0)
@@ -303,26 +312,47 @@ impl Game {
 
     /// The state hash of the world and the AI's state together.
     pub fn state_hash(&self) -> String {
+        self.hash_with(&save::state_hash(&self.world))
+    }
+
+    /// The game's state hash from the world's.
+    fn hash_with(&self, world_hash: &str) -> String {
         let mut h = Sha256::new();
-        h.update(save::state_hash(&self.world).as_bytes());
+        h.update(world_hash.as_bytes());
         h.update(self.ai_state_bytes());
-        h.finalize().iter().fold(String::new(), |mut s, b| {
-            use std::fmt::Write as _;
-            let _ = write!(s, "{b:02x}"); // nocite: hexadecimal text of a digest
-            s
-        })
+        hex(&h.finalize())
+    }
+
+    /// [`Game::save`] and [`Game::state_hash`] together, the world
+    /// serialized once for both: the same bytes and the same hash as the
+    /// two calls give (#565). The world's saved bytes are its state bytes
+    /// after a head of the format version and the rules hash; were they
+    /// ever not, the hash is taken apart, as [`Game::state_hash`] takes it.
+    pub fn save_and_state_hash(&self) -> (Vec<u8>, String) {
+        let world = save::save(&self.world);
+        let head = postcard::to_allocvec(&(save::FORMAT_VERSION, self.world.rules().hash.as_str()))
+            .expect("the save head serializes");
+        let world_hash = match world.strip_prefix(head.as_slice()) {
+            Some(state) => hex(&Sha256::digest(state)),
+            None => save::state_hash(&self.world),
+        };
+        (self.save_from(&world), self.hash_with(&world_hash))
     }
 
     /// Saves the game.
     pub fn save(&self) -> Vec<u8> {
-        let world = save::save(&self.world);
+        self.save_from(&save::save(&self.world))
+    }
+
+    /// The saved game around the world's saved bytes.
+    fn save_from(&self, world: &[u8]) -> Vec<u8> {
         // The world's bytes and room for the rest, so the output grows
         // rarely (#131).
         let room = world.len() + SAVE_ROOM;
         postcard::to_extend(
             &SavedGameRef {
                 version: GAME_FORMAT_VERSION,
-                world: Bytes(&world),
+                world: Bytes(world),
                 seats: &self.seats,
                 replay: &self.replay,
             },
@@ -413,6 +443,79 @@ impl Game {
 mod tests {
     use super::*;
     use crate::fixture;
+
+    /// #565's cost: a checkpoint's hash and save as two calls (before) and
+    /// as one (after), on the m7b skirmish after 3000 ticks. A release
+    /// probe, ignored by default; run with
+    /// `cargo test --release -p glasnost-ai --lib pa2_cost_checkpoint -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "a timing probe for #565; run it in release by hand"]
+    // A local timing probe: reads the host clock and prints, outside the simulation.
+    #[allow(
+        clippy::disallowed_types,
+        clippy::disallowed_methods,
+        clippy::disallowed_macros
+    )]
+    fn pa2_cost_checkpoint() {
+        let map = crate::fixture_m7b::map();
+        let mut g = Game::new(
+            crate::fixture_m7b::rules(),
+            &map,
+            crate::fixture_m7b::MAP_NAME,
+            fixture::catalogue(),
+            crate::fixture_m7b::setup(11),
+        )
+        .expect("the skirmish loads");
+        // nocite: our own probe's numbers
+        for _ in 0..3000 {
+            g.step();
+        }
+        let (mut two, mut one) = (std::time::Duration::MAX, std::time::Duration::MAX);
+        for _ in 0..9 {
+            let t = std::time::Instant::now();
+            let a = (g.save(), g.state_hash());
+            two = two.min(t.elapsed());
+            let t = std::time::Instant::now();
+            let b = g.save_and_state_hash();
+            one = one.min(t.elapsed());
+            assert_eq!(a, b);
+        }
+        println!(
+            "pa2_cost checkpoint: save {} bytes: two calls {two:?}, one {one:?} (best of 9)",
+            g.save().len()
+        );
+    }
+
+    /// #565: one serialization gives the bytes and the hash the two calls
+    /// give, through a game, and the world's state bytes are found after
+    /// the save's head (not the fallback).
+    #[test]
+    fn save_and_state_hash_match_the_two_calls() {
+        let map = fixture::map();
+        let mut g = Game::new(
+            fixture::rules(),
+            &map,
+            "synthetic",
+            fixture::catalogue(),
+            fixture::setup(5),
+        )
+        .expect("the skirmish loads");
+        // nocite: test data of our own (checkpoints along a game)
+        for _ in 0..6 {
+            for _ in 0..150 {
+                g.step();
+            }
+            let (bytes, hash) = g.save_and_state_hash();
+            assert_eq!(bytes, g.save(), "tick {}", g.world.tick);
+            assert_eq!(hash, g.state_hash(), "tick {}", g.world.tick);
+            let world = save::save(&g.world);
+            let head =
+                postcard::to_allocvec(&(save::FORMAT_VERSION, g.world.rules().hash.as_str()))
+                    .unwrap();
+            let state = world.strip_prefix(head.as_slice()).expect("the head");
+            assert_eq!(hex(&Sha256::digest(state)), save::state_hash(&g.world));
+        }
+    }
 
     /// The save written before #131: the world's bytes as a `Vec<u8>`.
     #[derive(Serialize)]
