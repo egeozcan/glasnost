@@ -8322,6 +8322,46 @@ fn retinted_house_tables_give_their_rows_back() {
     });
 }
 
+/// design: perf (#547): the marks of the rows kept drawings read keep a
+/// table whichever of its rows is named, by one drawing or by a run of
+/// drawings naming the same rows: an old tint's table read only through its
+/// last row, by drawings repeated, keeps its rows, and one read by none
+/// gives them back.
+#[test]
+fn a_table_read_through_one_row_keeps_its_rows() {
+    // An invented effect tint, hundredths.
+    const TINT: [i32; 3] = [120, 80, 150];
+    with_rules_inputs(false, RULES, |inputs, painter, scene| {
+        let draw = |painter: &mut super::build::Painter, scene: &mut Scene| {
+            let (mut e, _) = painter.mobiles(inputs, scene, &[plain_mobile(Kind::Infantry)]);
+            e.remove(0).items
+        };
+        let held = draw(painter, scene);
+        let slice = held
+            .iter()
+            .find_map(|i| match i.paint {
+                Paint::Lit(s) | Paint::LitDiamond(s) | Paint::Translucent(s, _) => Some(s),
+                _ => None,
+            })
+            .expect("a drawing reads a table");
+        let range = slice.base as usize..slice.base as usize + usize::from(slice.rows);
+        let kept = scene.rows[range.clone()].to_vec();
+        let mut last_row = held[0].clone();
+        last_row.paint = Paint::Row(range.end - 1);
+        let by_row = vec![last_row.clone(), last_row.clone(), last_row];
+        painter.set_effect_tint(Some(TINT));
+        painter.free_unused_rows(by_row.iter());
+        // The next tint's tables take no rows of the table still read.
+        let now = draw(painter, scene);
+        assert_eq!(scene.rows[range.clone()], kept[..], "the table read by a row");
+        // Read by none now: its rows go to the next tint's tables.
+        painter.set_effect_tint(Some([TINT[0] + 1, TINT[1], TINT[2]]));
+        painter.free_unused_rows(now.iter());
+        let _ = draw(painter, scene);
+        assert_ne!(scene.rows[range], kept[..], "the table gave its rows back");
+    });
+}
+
 /// The items `painter` draws for MANX at height 520 with shadow height
 /// `hs`, the generic shadow sprite `file` among the assets.
 fn generic_shadow_items(

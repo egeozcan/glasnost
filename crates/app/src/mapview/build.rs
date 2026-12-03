@@ -7229,29 +7229,42 @@ impl Painter {
     /// each frame are made after this, from today's tables.
     pub fn free_unused_rows<'a>(&mut self, held: impl IntoIterator<Item = &'a Item>) {
         // Every row a kept drawing reads, so that a table is kept whichever
-        // of its rows is named.
-        let mut used = BTreeSet::new();
+        // of its rows is named. design: perf (#547): a mark per row, and a
+        // run of drawings naming the same rows marks them once.
+        let mut used: Vec<bool> = Vec::new();
+        let mut last: Option<(usize, usize)> = None;
         for item in held {
-            match item.paint {
+            let (base, end) = match item.paint {
                 Paint::Lit(s) | Paint::LitDiamond(s) | Paint::Translucent(s, _) => {
                     let base = s.base as usize;
-                    used.extend(base..base + usize::from(s.rows));
+                    (base, base + usize::from(s.rows))
                 }
-                Paint::Row(r) | Paint::Diamond(r) => {
-                    used.insert(r);
-                }
-                Paint::Shadow | Paint::Pixel(_) => {}
+                Paint::Row(r) | Paint::Diamond(r) => (r, r + 1),
+                Paint::Shadow | Paint::Pixel(_) => continue,
+            };
+            if last == Some((base, end)) {
+                continue;
+            }
+            last = Some((base, end));
+            if used.len() < end {
+                used.resize(end, false);
+            }
+            used[base..end].fill(true);
+        }
+        let unused = |&(base, n): &(usize, usize)| {
+            used.get(base..(base + n).min(used.len()))
+                .is_none_or(|marks| !marks.contains(&true))
+        };
+        // design: perf (#547): neighbouring cells mostly choose the same
+        // table; each run of them is looked up once.
+        let mut chosen: BTreeSet<TileTable> = BTreeSet::from([TileTable::Neutral]);
+        let mut last_table = None;
+        for table in self.lights.cells.iter().flatten().map(|l| l.table) {
+            if last_table != Some(table) {
+                chosen.insert(table);
+                last_table = Some(table);
             }
         }
-        let unused = |&(base, n): &(usize, usize)| used.range(base..base + n).next().is_none();
-        let chosen: BTreeSet<TileTable> = self
-            .lights
-            .cells
-            .iter()
-            .flatten()
-            .map(|l| l.table)
-            .chain([TileTable::Neutral])
-            .collect();
         let tint = self.house_tint();
         let tiles: Vec<TileTable> = self
             .rows
