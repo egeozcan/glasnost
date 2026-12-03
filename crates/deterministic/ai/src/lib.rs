@@ -62,6 +62,7 @@ pub mod mutator;
 pub mod power;
 pub mod psychic;
 pub mod radiation;
+pub(crate) mod reach;
 pub mod scripted;
 pub mod scripts;
 pub mod siege;

@@ -1751,6 +1751,8 @@ impl Vanguard {
         out: &mut Vec<Order>,
     ) {
         let mut assigned_dmg: BTreeMap<ObjectId, i64> = BTreeMap::new();
+        // design: perf (#541) each enemy's score is taken once per call, not once per unit; it reads nothing the loop changes
+        let mut scores: Vec<Option<(i64, bool)>> = vec![None; enemies.len()];
         for &id in army {
             if busy.contains(&id) || micro_acted.contains(&id) || self.micro_guard.contains_key(&id)
             {
@@ -1767,12 +1769,17 @@ impl Vanguard {
                 _ => None,
             };
 
-            for &(e, _) in enemies {
+            // design: perf (#541) a sift that refuses only enemies the range test must refuse
+            let reach = crate::reach::Reach::of(w, id);
+            for (i, &(e, _)) in enemies.iter().enumerate() {
                 let Some(eo) = w.obj(e) else { continue };
-                if !approach::in_range(w, id, Target::Object(e)) || !can_attack(w, id, e) {
+                if !reach.may(w, e)
+                    || !approach::in_range(w, id, Target::Object(e))
+                    || !can_attack(w, id, e)
+                {
                     continue;
                 }
-                let (score, is_combat) = focus_target_score(w, eo);
+                let (score, is_combat) = *scores[i].get_or_insert_with(|| focus_target_score(w, eo));
                 if cur_target == Some(e) {
                     cur_score = Some((score, is_combat));
                 }
