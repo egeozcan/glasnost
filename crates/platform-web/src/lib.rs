@@ -19,12 +19,13 @@
 //! WebSocket link and its report download.
 //!
 //! On native targets this crate is only its browser-free bookkeeping
-//! ([`described`]), so that the whole workspace builds and tests with plain
+//! ([`described`], [`queue`]), so that the whole workspace builds and tests with plain
 //! `cargo`.
 
 pub mod described;
 #[cfg(target_arch = "wasm32")]
 pub mod download;
+pub mod queue;
 #[cfg(target_arch = "wasm32")]
 pub mod rtc;
 #[cfg(target_arch = "wasm32")]
