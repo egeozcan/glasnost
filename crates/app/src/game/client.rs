@@ -614,8 +614,9 @@ impl Client {
                         // spec: S-0103 claim 3 (the session's palettes, as this game started them, for its next game)
                         self.palettes = Some(s.loaded.palettes.clone());
                         s.resize(self.size, self.ui_scale());
-                        // spec: S-0214 claim 35 (e). The pointer and held
-                        // modifiers may have changed while the map loaded.
+                        // spec: S-0214 claim 35 (e), S-0111 claim 20.
+                        // Restore the pointer on the current tooltip clock.
+                        s.clock_ms = self.clock;
                         s.mods = self.mods;
                         if let Some(p) = self.pointer {
                             s.pointer_moved(p);
@@ -755,6 +756,11 @@ impl Client {
             _ => {
                 if !matches!(phase, MusicPhase::Menu | MusicPhase::Off) {
                     a.stop_music();
+                    if phase == MusicPhase::Loading {
+                        // A cancelled start can have an unpolled loading
+                        // voice. Drop its receiver and release its worker.
+                        a.set_music(None);
+                    }
                 }
                 a.menu_frame();
             }

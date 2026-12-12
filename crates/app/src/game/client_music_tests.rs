@@ -405,4 +405,5 @@ fn a_failed_start_stops_the_loading_track() {
     c.update(1_000);
     assert_eq!(playing(&c), None);
     assert_eq!(phase(&c), Phase::Off);
+    assert!(c.audio.as_ref().unwrap().music().is_none());
 }

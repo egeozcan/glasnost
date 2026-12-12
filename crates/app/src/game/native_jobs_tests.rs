@@ -169,6 +169,7 @@ fn mount_prepare_and_start_leave_the_client_free_until_delivery() {
             assert!(rx.try_recv().is_err());
         }
         if stage == "start" {
+            c.update(5_000);
             c.pointer_moved(glasnost_ui::geom::Point::new(120, 180));
             c.modifiers(Modifiers {
                 force_move: true,
@@ -194,6 +195,7 @@ fn mount_prepare_and_start_leave_the_client_free_until_delivery() {
                 // spec: S-0214 claim 35 (e), S-0201 claim 14. After the
                 // block ends the stationary pointer needs no new event.
                 let s = c.session.as_mut().unwrap();
+                assert_eq!(s.clock_ms, 5_000);
                 let w = &mut s.play.game.world;
                 w.orders_blocked_through = w.tick - 1;
                 s.set_test_cursor(504, (8, 8));
