@@ -529,7 +529,7 @@ impl Bench {
             return;
         }
         let Some(install) = c.install.as_ref() else {
-            if c.vfs.is_some() {
+            if c.mount_failed || c.vfs.is_some() {
                 let why = format!("the install was not read: {}", c.status);
                 self.fail(why);
             }

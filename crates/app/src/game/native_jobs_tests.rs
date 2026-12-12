@@ -168,6 +168,13 @@ fn mount_prepare_and_start_leave_the_client_free_until_delivery() {
             assert!(c.busy() && c.job.is_none() && c.session.is_none());
             assert!(rx.try_recv().is_err());
         }
+        if stage == "start" {
+            c.pointer_moved(glasnost_ui::geom::Point::new(120, 180));
+            c.modifiers(Modifiers {
+                force_move: true,
+                ..Default::default()
+            });
+        }
         release.send(()).unwrap();
         let event = rx.recv_timeout(WAIT).unwrap();
         assert!(c.busy(), "only the event loop applies the result");
@@ -184,6 +191,15 @@ fn mount_prepare_and_start_leave_the_client_free_until_delivery() {
                 assert!(!c.busy() && c.vfs.is_some());
                 assert!(c.session.is_some(), "{}", c.status);
                 assert_eq!(c.shell.screen, Screen::Game);
+                // spec: S-0214 claim 35 (e), S-0201 claim 14. After the
+                // block ends the stationary pointer needs no new event.
+                let s = c.session.as_mut().unwrap();
+                let w = &mut s.play.game.world;
+                w.orders_blocked_through = w.tick - 1;
+                s.set_test_cursor(504, (8, 8));
+                s.update_cursor(&mut c.painter);
+                assert!(s.cursor_frame().is_some());
+                assert!(s.mods.force_move);
             }
         }
     }
@@ -315,6 +331,22 @@ fn closing_the_window_abandons_a_blocked_read_and_queued_work() {
         rx.recv_timeout(WAIT),
         Err(mpsc::RecvTimeoutError::Disconnected)
     ));
+}
+
+#[test]
+fn a_missing_worker_ends_the_window_benchmark() {
+    let (tx, rx) = mpsc::channel();
+    drop(rx);
+    let mut loader = Loader { tx, active: None };
+    let mut c = Client::new();
+    let mut bench = crate::game::bench::Bench::new(Default::default(), "native-window");
+    bench.before_frame(&mut c);
+    assert!(!bench.finished(), "still waiting for the folder");
+    c.begin_job(Job::Folder("synthetic".into()));
+    loader.dispatch(&mut c);
+    bench.before_frame(&mut c);
+    assert!(bench.finished());
+    assert!(bench.failure().unwrap().contains("could not start"));
 }
 
 #[test]

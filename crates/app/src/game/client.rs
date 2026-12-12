@@ -264,6 +264,8 @@ pub struct Client {
     /// The person asked to pick an install folder.
     pub pick_install: bool,
     busy: bool,
+    /// Distinguish a failed mount without a VFS from awaiting a folder.
+    pub(super) mount_failed: bool,
     pacer: Pacer,
     unsync: Rng,
     pointer: Option<Point>,
@@ -393,6 +395,7 @@ impl Client {
             quit: false,
             pick_install: false,
             busy: false,
+            mount_failed: false,
             pacer: Pacer::default(),
             unsync: Rng::new(1),
             pointer: None,
@@ -537,6 +540,7 @@ impl Client {
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn loader_failed(&mut self) {
         self.busy = false;
+        self.mount_failed = true;
         self.status = "Loading failed. Pick the install again.".into();
         if self.vfs.is_none() {
             self.install = None;
@@ -553,6 +557,7 @@ impl Client {
     /// The result of a job.
     pub fn done(&mut self, d: Done) {
         self.busy = false;
+        self.mount_failed = matches!(d, Done::Mounted(Err(_)));
         match d {
             Done::Mounted(Ok(vfs)) => {
                 self.status = "Reading the rules and maps...".into();
@@ -609,6 +614,12 @@ impl Client {
                         // spec: S-0103 claim 3 (the session's palettes, as this game started them, for its next game)
                         self.palettes = Some(s.loaded.palettes.clone());
                         s.resize(self.size, self.ui_scale());
+                        // spec: S-0214 claim 35 (e). The pointer and held
+                        // modifiers may have changed while the map loaded.
+                        s.mods = self.mods;
+                        if let Some(p) = self.pointer {
+                            s.pointer_moved(p);
+                        }
                         self.captions.clear();
                         // A fresh atlas per game: the icons of the last one go.
                         self.painter = Painter::with_side(self.atlas_side);
