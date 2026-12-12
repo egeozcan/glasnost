@@ -7,10 +7,64 @@ use std::rc::Rc;
 use std::sync::{Arc, Weak, mpsc};
 
 use glasnost_audio::bank::SoundBank;
+use glasnost_audio::music::{Load, Music, TrackSource};
 use glasnost_audio::music_files::{InstallMusic, VfsTracks};
 use glasnost_vfs::PickedFile;
 
 use super::client::{Client, Done, Job, run_job};
+
+/// The loading screen starts its track before the window dispatches the
+/// match job (S-0703 claim 11). Read it independently so neither a slow
+/// track nor a slow map prevents the other from starting. The game gets
+/// its own player, so a late read cannot interrupt in-game music.
+pub(super) fn loading_player(music: &InstallMusic) -> Music {
+    music.player_with(Box::new(LoadingTrack {
+        files: music.files.clone(),
+        pending: None,
+    }))
+}
+
+struct LoadingTrack {
+    files: VfsTracks,
+    pending: Option<mpsc::Receiver<Load>>,
+}
+
+impl TrackSource for LoadingTrack {
+    fn open(&mut self, k: usize) -> Load {
+        self.pending = None;
+        let Some(file) = self.files.location(k) else {
+            return Load::Failed;
+        };
+        let (Some(source), Ok(len)) = (file.source.shared(), usize::try_from(file.len)) else {
+            return Load::Failed;
+        };
+        let (tx, rx) = mpsc::channel();
+        let thread = std::thread::Builder::new()
+            .name("loading-track".into())
+            .spawn(move || {
+                let bytes = pollster::block_on(source.read_at(file.offset, len));
+                let _ = tx.send(bytes.map_or(Load::Failed, |b| Load::Ready(Arc::from(b))));
+            });
+        if thread.is_err() {
+            return Load::Failed;
+        }
+        self.pending = Some(rx);
+        Load::Pending
+    }
+
+    fn poll(&mut self) -> Load {
+        let Some(rx) = &self.pending else {
+            return Load::Pending;
+        };
+        let load = match rx.try_recv() {
+            Ok(load) => load,
+            Err(mpsc::TryRecvError::Empty) => return Load::Pending,
+            Err(mpsc::TryRecvError::Disconnected) => Load::Failed,
+        };
+        self.pending = None;
+        load
+    }
+}
 
 /// Rebuild local handles at the destination, never send an Rc or a future.
 type Work = Box<dyn FnOnce() -> Job + Send>;

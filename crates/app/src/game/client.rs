@@ -691,11 +691,11 @@ impl Client {
     /// A game starts to load (S-0703 claim 11): the music playing in the
     /// menus stops at once and the loading track, if any, starts.
     pub(super) fn loading_music(&mut self) {
-        let player = self
-            .install
-            .as_ref()
-            .and_then(|i| i.music.as_ref())
-            .map(|m| m.player_with(super::music_share::track_source(&m.files)));
+        let music = self.install.as_ref().and_then(|i| i.music.as_ref());
+        #[cfg(not(target_arch = "wasm32"))]
+        let player = music.map(super::native_jobs::loading_player);
+        #[cfg(target_arch = "wasm32")]
+        let player = music.map(|m| m.player_with(super::music_share::track_source(&m.files)));
         let Some(player) = player else {
             if let Some(a) = self.audio.as_mut() {
                 a.stop_music();

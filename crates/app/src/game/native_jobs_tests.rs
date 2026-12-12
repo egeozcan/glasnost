@@ -62,6 +62,10 @@ impl ByteSource for Source {
 /// spec: S-0005, S-0009, S-0015, S-0412, S-0703. Two invented countries,
 /// a map with two starts, a string table and a short synthetic track.
 pub(in crate::game) fn files(gate: &Gate, count: usize) -> Vec<PickedFile> {
+    files_with_theme(gate, count, "Tone")
+}
+
+fn files_with_theme(gate: &Gate, count: usize, theme: &str) -> Vec<PickedFile> {
     let archive = |path: &str, mut files: Vec<(u32, Vec<u8>)>| {
         files.sort_by_key(|e| e.0);
         let bytes = MixWriter {
@@ -99,7 +103,7 @@ pub(in crate::game) fn files(gate: &Gate, count: usize) -> Vec<PickedFile> {
         ),
         (
             id_hash("thememd.ini"),
-            b"[Themes]\n0=Tone\n[Tone]\nSound=tone\n".to_vec(),
+            format!("[Themes]\n0={theme}\n[{theme}]\nSound=tone\n").into_bytes(),
         ),
         (
             id_hash("tone.wav"),
@@ -183,6 +187,54 @@ fn mount_prepare_and_start_leave_the_client_free_until_delivery() {
             }
         }
     }
+}
+
+#[test]
+fn the_loading_player_receives_the_track_on_a_later_frame() {
+    let (mut loader, rx) = loader();
+    let mut c = Client::new();
+    c.mount(files_with_theme(&Gate::default(), 1, "LOADING"));
+    for _ in 0..2 {
+        loader.dispatch(&mut c);
+        loader.finish(&mut c, rx.recv_timeout(WAIT).unwrap());
+    }
+    let mut player = loading_player(c.install.as_ref().unwrap().music.as_ref().unwrap());
+    assert!(player.loading_track(8000).is_none());
+    let deadline = Instant::now() + WAIT;
+    while player.poll(8000).is_none() {
+        assert_eq!(player.playing(), Some(0), "the track failed to open");
+        assert!(Instant::now() < deadline, "the track did not arrive");
+        thread::yield_now();
+    }
+}
+
+#[test]
+fn a_slow_loading_track_does_not_hold_up_the_match_or_the_window() {
+    use glasnost_audio::music::Phase;
+    let gate = Gate::default();
+    let (mut loader, rx) = loader();
+    let mut c = Client::new();
+    c.mount(files_with_theme(&gate, 1, "LOADING"));
+    for _ in 0..2 {
+        loader.dispatch(&mut c);
+        loader.finish(&mut c, rx.recv_timeout(WAIT).unwrap());
+    }
+
+    let (entered, release) = gate.arm();
+    start(&mut c);
+    assert_ne!(entered.recv_timeout(WAIT).unwrap(), thread::current().id());
+    loader.dispatch(&mut c);
+    c.update(1);
+    assert!(!c.frame().0.prims.is_empty());
+    let music = c.audio.as_ref().unwrap().music().unwrap();
+    assert_eq!(music.phase(), Phase::Loading);
+    assert_eq!(music.playing(), Some(0));
+    loader.finish(&mut c, rx.recv_timeout(WAIT).unwrap());
+    assert!(c.session.is_some(), "{}", c.status);
+    release.send(()).unwrap();
+    let music = c.audio.as_ref().unwrap().music().unwrap();
+    assert_eq!(music.phase(), Phase::Armed);
+    assert_eq!(music.playing(), None);
 }
 
 #[test]
