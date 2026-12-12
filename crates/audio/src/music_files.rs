@@ -18,10 +18,13 @@ use glasnost_vfs::source::ByteSource;
 
 use crate::music::{Load, MusicDatabase, MusicSettings, TrackSource, playable};
 
-/// The bytes of a track's file read first to judge whether it plays: enough
-/// for the header of any ordinary sound file (a longer header is read
-/// whole).
-const HEAD_LEN: u64 = 64 * 1024; // nocite: our own read size (any ordinary header fits; a longer one is read whole)
+#[cfg(not(target_arch = "wasm32"))]
+mod stream;
+#[cfg(not(target_arch = "wasm32"))]
+pub use stream::TrackStream;
+
+/// Size of the header probe and the native playback window.
+const HEAD_LEN: u64 = 64 * 1024; // nocite: our own read size (fits any IMA block)
 
 /// The music database's file name.
 pub const MUSIC_DATABASE: &str = "thememd.ini"; // spec: S-0005 Import mapping (thememd.ini, the music database)
@@ -39,6 +42,33 @@ pub struct TrackLocation {
     pub offset: u64,
     /// Length.
     pub len: u64,
+}
+
+impl TrackLocation {
+    /// Probe a long header by range on native files too. Asynchronous
+    /// sources keep the original whole-file fallback for long headers.
+    async fn plays(&self, len: usize) -> bool {
+        let head = self.len.min(HEAD_LEN) as usize;
+        if self
+            .source
+            .read_at(self.offset, head)
+            .await
+            .is_ok_and(|b| playable(&b, len).is_some())
+        {
+            return true;
+        }
+        if head == len {
+            return false;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(file) = self.source.native_file() {
+            return stream::open(file, self.offset, len).is_ok();
+        }
+        self.source
+            .read_at(self.offset, len)
+            .await
+            .is_ok_and(|b| playable(&b, len).is_some())
+    }
 }
 
 type Read = Pin<Box<dyn Future<Output = io::Result<Vec<u8>>>>>;
@@ -121,18 +151,7 @@ impl VfsTracks {
             let Ok(len) = usize::try_from(f.len) else {
                 continue;
             };
-            let head = f.len.min(HEAD_LEN) as usize;
-            let mut ok = match f.source.read_at(f.offset, head).await {
-                Ok(b) => playable(&b, len).is_some(),
-                Err(_) => false,
-            };
-            if !ok && head < len {
-                ok = match f.source.read_at(f.offset, len).await {
-                    Ok(b) => playable(&b, len).is_some(),
-                    Err(_) => false,
-                };
-            }
-            if !ok {
+            if !f.plays(len).await {
                 let id = db.entries.get(k).map_or("?", |t| t.id.as_str());
                 // spec: S-0703 claim 8a (our engine: the importer warning for a found sound file that does not parse, naming the entry; the file still counts as present)
                 out.push(format!(
@@ -153,7 +172,7 @@ impl VfsTracks {
             Poll::Ready(r) => {
                 self.pending = None;
                 // spec: S-0703 claim 8 (a file that can no longer be read: the start fails)
-                r.map_or(Load::Failed, |b| Load::Ready(Arc::from(b)))
+                r.map_or(Load::Failed, |b| Load::Ready(Arc::new(b)))
             }
         }
     }
@@ -161,12 +180,11 @@ impl VfsTracks {
 
 impl TrackSource for VfsTracks {
     fn open(&mut self, k: usize) -> Load {
-        let Some(f) = self.files.get(k).cloned().flatten() else {
-            self.pending = None;
+        self.pending = None;
+        let Some(f) = self.files.get(k).and_then(Option::as_ref) else {
             return Load::Failed;
         };
         let Ok(n) = usize::try_from(f.len) else {
-            self.pending = None;
             return Load::Failed;
         };
         // design: perf (#563) a file this player read at once and found not
@@ -176,10 +194,25 @@ impl TrackSource for VfsTracks {
         // read again (claim 8: it may come back). The player of the next
         // game reads it again.
         if self.unplayable.contains(&k) {
-            self.pending = None;
             return Load::Failed;
         }
-        self.pending = Some(Box::pin(async move { f.source.read_at(f.offset, n).await }));
+        #[cfg(not(target_arch = "wasm32"))]
+        if f.len > HEAD_LEN
+            && let Some(file) = f.source.native_file()
+        {
+            return match stream::open(file, f.offset, n) {
+                Ok(load) => load,
+                // spec: S-0703 claims 8 and 8a (unreadable files may come
+                // back, only a successful read can rule out a format).
+                Err(stream::Failure::Read) => Load::Failed,
+                Err(stream::Failure::Format) => {
+                    self.unplayable.insert(k);
+                    Load::Failed
+                }
+            };
+        }
+        let (source, offset) = (f.source.clone(), f.offset);
+        self.pending = Some(Box::pin(async move { source.read_at(offset, n).await }));
         let load = self.step();
         if let Load::Ready(b) = &load
             && playable(b, b.len()).is_none()
@@ -274,6 +307,54 @@ mod tests {
 
     fn tone() -> Vec<u8> {
         Pcm::synthetic_tone(8000, 1, 400, 40, 8000, 1).to_wav()
+    }
+
+    // spec: S-0703 claims 8, 10 and 11 (a superseded pending read must
+    // never start, including when the replacing file is missing).
+    #[test]
+    fn a_late_read_cannot_replace_the_new_pick() {
+        struct Delayed;
+        impl ByteSource for Delayed {
+            fn len(&self) -> u64 {
+                tone().len() as u64
+            }
+
+            fn read_at(&self, _: u64, _: usize) -> glasnost_vfs::source::ReadFuture<'_> {
+                let mut first = true;
+                Box::pin(std::future::poll_fn(move |cx| {
+                    if std::mem::take(&mut first) {
+                        cx.waker().wake_by_ref();
+                        Poll::Pending
+                    } else {
+                        Poll::Ready(Ok(tone()))
+                    }
+                }))
+            }
+        }
+
+        let mut vfs = Vfs::default();
+        let mut opts = *vfs.game_options();
+        opts.mod_layer = true;
+        let db = b"[Themes]\n0=A\n1=B\n[A]\nSound=a\n[B]\nSound=b\n";
+        pollster::block_on(vfs.mount_install(vec![
+            picked("thememd.ini", db.to_vec()),
+            PickedFile {
+                path: "a.wav".into(),
+                source: Rc::new(Delayed),
+            },
+            picked("b.wav", tone()),
+        ]));
+        pollster::block_on(vfs.mount_startup(opts));
+        let mut files = pollster::block_on(InstallMusic::read(&vfs)).unwrap().files;
+        assert!(matches!(files.open(0), Load::Pending));
+        assert!(matches!(files.open(1), Load::Ready(_)));
+        assert!(matches!(files.poll(), Load::Pending));
+        assert!(matches!(files.open(0), Load::Pending));
+        assert!(matches!(files.open(2), Load::Failed));
+        assert!(matches!(files.poll(), Load::Pending));
+        assert!(matches!(files.open(0), Load::Pending));
+        assert!(matches!(files.poll(), Load::Ready(b) if *b == tone()));
+        assert!(matches!(files.poll(), Load::Pending));
     }
 
     // spec: S-0703 claim 8 and S-0005 claim 5 (presence decided when the install is read; the settings file read as a loose file)
@@ -474,3 +555,7 @@ mod tests {
         assert!(m.warnings[1].contains("T2"), "{:?}", m.warnings);
     }
 }
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "music_files/native_tests.rs"]
+mod native_tests;

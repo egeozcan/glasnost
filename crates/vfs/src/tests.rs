@@ -1,4 +1,4 @@
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 
 use glasnost_fmt::mix::{HeaderCipher, MixWriter, WriteLayout};
 use glasnost_fmt::mix_key::RsaKeyPair;
@@ -33,7 +33,7 @@ fn encrypted() -> WriteLayout {
 /// Counts reads, to check that mounting stays lazy.
 struct Counting {
     inner: MemSource,
-    bytes_read: Cell<u64>,
+    reads: RefCell<Vec<(u64, usize)>>,
 }
 
 impl ByteSource for Counting {
@@ -41,7 +41,7 @@ impl ByteSource for Counting {
         self.inner.len()
     }
     fn read_at(&self, offset: u64, len: usize) -> ReadFuture<'_> {
-        self.bytes_read.set(self.bytes_read.get() + len as u64);
+        self.reads.borrow_mut().push((offset, len));
         self.inner.read_at(offset, len)
     }
 }
@@ -399,15 +399,90 @@ fn mounting_reads_only_headers() {
     let bytes = mix(WriteLayout::Plain, &[("big.dat", big)]);
     let source = Rc::new(Counting {
         inner: MemSource(bytes),
-        bytes_read: Cell::new(0),
+        reads: RefCell::default(),
     });
     let mut vfs = Vfs::new(synthetic_keys(), MountOptions::default());
     pollster::block_on(vfs.mount_top("big.mix", source.clone())).unwrap();
-    assert!(
-        source.bytes_read.get() < 8192,
-        "read {}",
-        source.bytes_read.get()
-    );
+    let bytes_read: usize = source.reads.borrow().iter().map(|&(_, len)| len).sum();
+    assert!(bytes_read < 8192, "read {bytes_read}");
+}
+
+fn encrypted_files(count: u32) -> Vec<u8> {
+    MixWriter {
+        layout: encrypted(),
+        files: (0..count).map(|id| (id, vec![7; 32])).collect(),
+    }
+    .write()
+}
+
+#[test]
+fn encrypted_indexes_read_only_the_probe_and_the_needed_header() {
+    let keys = synthetic_keys();
+    // Both sides of the 4 KiB boundary, plus a short archive and the PF1 case.
+    for count in [1, 333, 334, 3000] {
+        let archive = encrypted_files(count);
+        let len = archive.len() as u64;
+        let expected = MixIndex::parse(&archive, &keys).unwrap();
+        let mut bytes = vec![0; 31];
+        let base = bytes.len() as u64;
+        bytes.extend(archive);
+        let source = Counting {
+            inner: MemSource(bytes),
+            reads: RefCell::default(),
+        };
+        let actual = pollster::block_on(read_index(&source, base, len, &keys)).unwrap();
+        assert_eq!(actual, expected);
+        actual.check_consistent(len).unwrap();
+        let mut reads = vec![(base, len.min(4096) as usize)];
+        if expected.body_offset > 4096 {
+            reads.push((base, expected.body_offset as usize));
+        }
+        assert_eq!(*source.reads.borrow(), reads, "{count} entries");
+    }
+}
+
+#[test]
+fn encrypted_index_errors_preserve_the_archive_bound() {
+    use glasnost_fmt::Error;
+    let keys = synthetic_keys();
+    let bytes = encrypted_files(3000);
+    let needed = MixIndex::parse(&bytes, &keys).unwrap().body_offset;
+    let source = Counting {
+        inner: MemSource(bytes),
+        reads: RefCell::default(),
+    };
+    // Even when the source has more bytes, the archive may end inside the
+    // key source, the first block, or the rest of the encrypted header.
+    for len in [83, 91, 4096, needed - 1] {
+        let err = pollster::block_on(read_index(&source, 0, len, &keys)).unwrap_err();
+        let expected = if len <= 4096 {
+            Error::Invalid("MIX header longer than the archive")
+        } else {
+            Error::Truncated { needed }
+        };
+        assert!(
+            matches!(err, MountError::Format(e) if e == expected),
+            "{err}"
+        );
+        assert_eq!(source.reads.take(), [(0, len.min(4096) as usize)]);
+    }
+
+    // A failed second read is still an I/O error.
+    let short = MemSource(source.inner.0[..4096].to_vec());
+    let err = pollster::block_on(read_index(&short, 0, needed, &keys)).unwrap_err();
+    assert!(matches!(err, MountError::Io(e) if e.kind() == io::ErrorKind::UnexpectedEof));
+
+    // A complete header with a short body still fails the mount check.
+    let mut bytes = source.inner.0;
+    bytes.pop();
+    let mut vfs = Vfs::new(keys, MountOptions::default());
+    let err = pollster::block_on(vfs.mount_top("bad.mix", Rc::new(MemSource(bytes)))).unwrap_err();
+    assert!(matches!(
+        err,
+        MountError::Format(Error::Invalid(
+            "MIX header does not match the archive length"
+        ))
+    ));
 }
 
 /// An archive of many small files (some empty) with three nested archives

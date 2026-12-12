@@ -381,8 +381,11 @@ pub fn next_track(
 
 /// The result of opening a track's file.
 pub enum Load {
-    /// The file's bytes.
-    Ready(Arc<[u8]>),
+    /// Keep the read's allocation, including for the web share.
+    Ready(Arc<Vec<u8>>),
+    /// A native file ready to play from its first window.
+    #[cfg(not(target_arch = "wasm32"))]
+    Stream(WavInfo, crate::music_files::TrackStream),
     /// The read is under way: [`TrackSource::poll`] gives it later.
     Pending,
     /// The file could not be opened or read.
@@ -401,7 +404,7 @@ pub trait TrackSource {
 /// Track files held in memory, by entry (tests, tools).
 #[derive(Clone, Debug, Default)]
 pub struct MemoryTracks {
-    files: std::collections::BTreeMap<usize, Arc<[u8]>>,
+    files: std::collections::BTreeMap<usize, Arc<Vec<u8>>>,
     /// How many opens have been asked for (tests).
     pub opens: usize,
 }
@@ -414,7 +417,7 @@ impl MemoryTracks {
 
     /// Gives entry `k` these file bytes.
     pub fn insert(&mut self, k: usize, bytes: Vec<u8>) {
-        self.files.insert(k, Arc::from(bytes));
+        self.files.insert(k, Arc::new(bytes));
     }
 
     /// Removes entry `k`'s file (a file removed after startup, claim 8).
@@ -453,13 +456,38 @@ pub fn logical_ms(frames: u64, rate: u32) -> i64 {
     i64::try_from(num.div_ceil(den)).unwrap_or(i64::MAX).max(1)
 }
 
+#[derive(Clone, Debug)]
+enum TrackData {
+    Whole(Arc<Vec<u8>>),
+    #[cfg(not(target_arch = "wasm32"))]
+    Stream(crate::music_files::TrackStream),
+}
+
+impl TrackData {
+    fn len(&self) -> usize {
+        match self {
+            Self::Whole(b) => b.len(),
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::Stream(s) => glasnost_fmt::wav::WavSource::file_len(s),
+        }
+    }
+
+    fn decode(&mut self, info: &WavInfo, k: usize, out: &mut Vec<i16>) -> bool {
+        match self {
+            Self::Whole(b) => info.decode_chunk(b, k, out).is_ok(),
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::Stream(s) => info.decode_from(s, k, out).is_ok(),
+        }
+    }
+}
+
 /// A track being streamed to the output: decoded a chunk at a time and
 /// resampled to the output rate by linear interpolation, as the mixer's
 /// other voices are.
 #[derive(Clone, Debug)]
 pub struct MusicVoice {
     info: WavInfo,
-    file: Arc<[u8]>,
+    file: TrackData,
     chunks: usize,
     next_chunk: usize,
     /// Decoded samples from frame `base` on.
@@ -473,7 +501,11 @@ pub struct MusicVoice {
 
 impl MusicVoice {
     /// A voice playing `file` (with its header `info`) at `output_rate`.
-    pub fn new(info: WavInfo, file: Arc<[u8]>, output_rate: u32) -> Self {
+    pub fn new(info: WavInfo, file: Arc<Vec<u8>>, output_rate: u32) -> Self {
+        Self::from_data(info, TrackData::Whole(file), output_rate)
+    }
+
+    fn from_data(info: WavInfo, file: TrackData, output_rate: u32) -> Self {
         let step = ((u64::from(info.sample_rate) << 32) / u64::from(output_rate.max(1))).max(1);
         Self {
             chunks: info.chunks(file.len()),
@@ -507,11 +539,7 @@ impl MusicVoice {
             }
             let k = self.next_chunk;
             self.next_chunk += 1;
-            if self
-                .info
-                .decode_chunk(&self.file, k, &mut self.buf)
-                .is_err()
-            {
+            if !self.file.decode(&self.info, k, &mut self.buf) {
                 // A block that does not decode ends the track's sound.
                 self.chunks = self.next_chunk;
             }
@@ -527,6 +555,12 @@ impl MusicVoice {
     /// Whether the decoded audio has ended.
     pub fn finished(&self) -> bool {
         self.next_chunk >= self.chunks && (self.pos >> 32) >= self.end()
+    }
+
+    /// Once the voice ends, distinguish a failed refill from a complete
+    /// playthrough. The decoded end counts even the frames already drained.
+    pub(crate) fn played_out(&self) -> bool {
+        self.end() == self.info.frames(self.file.len())
     }
 
     /// Mixes the next `acc.len() / 2` stereo frames into `acc` at gain `g`
@@ -824,7 +858,11 @@ impl Music {
         let parsed = match load {
             Load::Pending => return None,
             Load::Failed => None,
-            Load::Ready(bytes) => playable(&bytes, bytes.len()).map(|i| (i, bytes)),
+            Load::Ready(bytes) => {
+                playable(&bytes, bytes.len()).map(|i| (i, TrackData::Whole(bytes)))
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            Load::Stream(info, file) => Some((info, TrackData::Stream(file))),
         };
         match parsed {
             Some((info, bytes)) => {
@@ -835,7 +873,7 @@ impl Music {
                     c0,
                     t: Some(t),
                 };
-                Some(MusicVoice::new(info, bytes, output_rate))
+                Some(MusicVoice::from_data(info, bytes, output_rate))
             }
             None => {
                 // spec: S-0703 claim 8 and State and ordering (a file that cannot be opened: silence; the next update picks again; the entry stays the ended track)
@@ -914,6 +952,13 @@ impl Music {
         self.ended = Some(k);
         // spec: S-0703 claim 10 (the track picked starts in the same pass; its logical duration counts from it)
         Some(self.start(k, c, output_rate))
+    }
+
+    /// A screen voice was lost before it played out. Stay on this screen
+    /// without treating the interruption as a repeat point.
+    pub(crate) fn screen_interrupted(&mut self) {
+        // spec: S-0703 claim 12 (only a complete playthrough repeats)
+        self.state = State::Idle;
     }
 
     /// Off the audio passes (the end screen, the menus, a loading game):

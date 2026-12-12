@@ -36,6 +36,13 @@ pub trait ByteSource {
     /// Reads `len` bytes at `offset`. Fails if the range is not wholly
     /// inside the source.
     fn read_at(&self, offset: u64, len: usize) -> ReadFuture<'_>;
+
+    /// A handle for bounded, synchronous music reads, when file-backed.
+    /// Other sources keep using the asynchronous read path.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn native_file(&self) -> Option<FileSource> {
+        None
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -136,18 +143,39 @@ impl FileSource {
         })
     }
 
-    fn read_sync(&self, offset: u64, len: usize) -> io::Result<Vec<u8>> {
+    fn lock(&self) -> io::Result<std::sync::MutexGuard<'_, std::fs::File>> {
+        self.file
+            .lock()
+            .map_err(|_| io::Error::other("file lock poisoned"))
+    }
+
+    /// Checks that a mounted range still exists before starting a stream.
+    pub fn check_range(&self, offset: u64, len: usize) -> io::Result<()> {
+        if in_range(self.len.min(self.lock()?.metadata()?.len()), offset, len) {
+            Ok(())
+        } else {
+            Err(out_of_range())
+        }
+    }
+
+    /// Reads a range into a reusable buffer, sharing the seek lock with
+    /// ordinary VFS reads and other streams.
+    pub fn read_into(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
         use std::io::{Read, Seek, SeekFrom};
+        if !in_range(self.len, offset, buf.len()) {
+            return Err(out_of_range());
+        }
+        let mut file = self.lock()?;
+        file.seek(SeekFrom::Start(offset))?;
+        file.read_exact(buf)
+    }
+
+    fn read_sync(&self, offset: u64, len: usize) -> io::Result<Vec<u8>> {
         if !in_range(self.len, offset, len) {
             return Err(out_of_range());
         }
-        let mut file = self
-            .file
-            .lock()
-            .map_err(|_| io::Error::other("file lock poisoned"))?;
-        file.seek(SeekFrom::Start(offset))?;
         let mut buf = vec![0u8; len];
-        file.read_exact(&mut buf)?;
+        self.read_into(offset, &mut buf)?;
         Ok(buf)
     }
 }
@@ -164,6 +192,10 @@ impl ByteSource for FileSource {
 
     fn read_at(&self, offset: u64, len: usize) -> ReadFuture<'_> {
         Box::pin(std::future::ready(self.read_sync(offset, len)))
+    }
+
+    fn native_file(&self) -> Option<FileSource> {
+        Some(self.clone())
     }
 }
 
