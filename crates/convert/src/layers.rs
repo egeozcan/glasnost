@@ -569,7 +569,7 @@ fn is_not_given(form: NotGivenForm, stored: &[u8], rule: bool) -> bool {
     match form {
         NotGivenForm::IntegerMinusOne => value::integer(stored) == Some(-1),
         NotGivenForm::DecimalMinusOne => match decimal_value(stored, rule) {
-            Decimal::Value { value, .. } => value.to_exact_decimal() == "-1",
+            Decimal::Value { value, .. } => value == Binary::from_i64(value.format, -1),
             Decimal::NoNumber => false,
         },
         NotGivenForm::DecimalZero => is_zero_with(stored, rule),

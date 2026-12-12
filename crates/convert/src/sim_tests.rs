@@ -102,6 +102,76 @@ fn decimal_text_reproduces_the_stored_value() {
     }
 }
 
+/// spec: S-0003 claims 6, 7 and 18, S-0006 claim 3. Check both numeric
+/// comparisons against the former exact-text tests, including the two
+/// formats that can result from a percentage field.
+#[test]
+fn decimal_sentinels_and_percentage_warnings_match_exact_text() {
+    for rule in [true, false] {
+        let mut options = ImportOptions::default();
+        options.ini.decimal_conversion_rounding = rule;
+        for stored in [
+            "0",
+            "-0",
+            "1",
+            "-1",
+            "-1.0",
+            "0.99999994",
+            "-0.99999994",
+            "-0.9999999701976776123046875",
+            "1.000000059604644775390625",
+            "1.00000012",
+            "-1.00000012",
+            "100%",
+            "-100%",
+            "-100.00001%",
+            "150%",
+            "-1e39",
+            "1e39",
+            "1e-45",
+            "invalid",
+        ] {
+            let exact =
+                match value::decimal_converted(stored.as_bytes(), DecimalField::Double, true, rule)
+                {
+                    IniDecimal::Value { value, .. } => value.to_exact_decimal(),
+                    IniDecimal::NoNumber => String::new(),
+                };
+            assert_eq!(
+                crate::layers::global_value_not_given_with(
+                    b"General",
+                    b"CloseEnough",
+                    stored.as_bytes(),
+                    rule
+                ),
+                exact == "-1",
+                "{stored} rule={rule}"
+            );
+
+            let inputs = Inputs {
+                base: Some(file(
+                    "rules.ini",
+                    &format!("[AudioVisual]\nConditionYellow={stored}\n"),
+                )),
+                ..Inputs::default()
+            };
+            let warnings = convert(&inputs, &options).warnings;
+            let m = exact.trim_start_matches('-');
+            let (int, frac) = m.split_once('.').unwrap_or((m, ""));
+            let int = int.trim_start_matches('0');
+            let above = !int.is_empty() && (int != "1" || frac.bytes().any(|b| b != b'0'));
+            assert_eq!(
+                warned(
+                    &warnings,
+                    &format!("ConditionYellow \"{stored}\" has no `%`")
+                ),
+                !stored.contains('%') && above,
+                "{stored} rule={rule}"
+            );
+        }
+    }
+}
+
 /// spec: S-0209 Import mapping, S-0210 F2, S-0215 Import mapping (−1 keeps the held value); S-0003 claim 18; S-0211 Edge cases
 #[test]
 fn game_wide_fields_and_not_given_values() {
