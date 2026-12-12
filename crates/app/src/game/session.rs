@@ -388,8 +388,9 @@ pub struct Session {
     pub laps: StepLaps,
 }
 
-/// The camera and actual battlefield area, including sidebar scaling.
-type PickView = ((i32, i32), Rect);
+/// Camera, actual battlefield area (including sidebar scaling) and
+/// live body drawing. A session can replace or remove the latter (#555).
+type PickView = ((i32, i32), Rect, Option<u64>);
 
 /// One point in the frame and the view it was picked in (#120).
 type Pick = (Point, PickView);
@@ -1707,7 +1708,11 @@ impl Session {
     pub fn under(&mut self, p: Point) -> (CellXY, Option<ObjectId>) {
         // design: render (#138) (a pick reads the scene a redraw after every tick would have left)
         self.draw_owed_frame();
-        let view = (self.centre, self.map_rect());
+        let view = (
+            self.centre,
+            self.map_rect(),
+            self.loaded.live.as_ref().map(Live::body_stamp),
+        );
         let key = (p, view);
         if let Some(&(_, hit)) = self
             .picks
@@ -1804,7 +1809,7 @@ impl Session {
         );
         let cell = CellXY::new(cell.0, cell.1);
         // spec: S-0214 claim 35 (the clicked object is found among the screen candidates of the frame on screen, each tested at one point; our engine does not use the pixel drawn at the pointer or S-0102's depth rules) and F7 (points relative to the battlefield view's top-left corner)
-        let (_, m) = view;
+        let (_, m, _) = view;
         let pointer = Point::new(p.x - m.x, p.y - m.y);
         // design: perf (#555). Only reuse the geometry. Each frame
         // checks the pointer against current occupancy, shroud and cloak.

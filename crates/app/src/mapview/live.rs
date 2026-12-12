@@ -436,6 +436,8 @@ pub struct Live {
     pub substituted: Vec<String>,
     /// Import registration index of each simulation type (by name).
     types: BTreeMap<(SimKind, u32), Option<usize>>,
+    /// Identity of the current body drawing for picking (#555).
+    body_stamp: u64,
     /// Static object index (buildings of the built scene) → simulation
     /// object.
     pub building_ids: BTreeMap<u32, ObjectId>,
@@ -1527,6 +1529,7 @@ impl Live {
             setup,
             substituted,
             types,
+            body_stamp: 0, // the initial redraw gives it its first stamp
             building_ids,
             painter,
             static_ground,
@@ -3598,6 +3601,7 @@ impl Live {
     /// Brings the ground layer's members and keys up to date with the game
     /// and orders it for the next drawn frame (S-0102 claim 6).
     fn sync_ground(&mut self) {
+        self.renew_body_stamp();
         let mut members: Vec<(Entrant, i64)> = self
             .ground
             .list
@@ -3795,6 +3799,19 @@ impl Live {
         self.drawn_mobile_objects(&self.world)
             .map(|o| o.id)
             .collect()
+    }
+
+    /// A stamp unique across live drawings, including a replacement on
+    /// the same tick. Ground updates and full or deferred redraws can
+    /// change candidate order. Status extras leave it alone (#555).
+    pub(crate) fn body_stamp(&self) -> u64 {
+        self.body_stamp
+    }
+
+    fn renew_body_stamp(&mut self) {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        self.body_stamp = NEXT.fetch_add(1, Ordering::Relaxed);
     }
 
     /// The same bodies from the session's canonical world, without a list
@@ -4784,6 +4801,7 @@ impl Live {
 
     /// Sorts the layers other than ground by the keys of S-0102 claim 5.
     fn sort_upper_layers(&mut self) {
+        self.renew_body_stamp();
         if !self.view_quirks.unsorted_upper_layers {
             // spec: S-0102 Edge cases (quirks.unsorted_upper_layers off: the other layers are sorted like the ground layer, by the keys of claim 5)
             let keys = self.upper_keys();

@@ -1203,6 +1203,26 @@ fn frame_hit(s: &mut Session, p: Point) -> Option<ObjectId> {
     hit
 }
 
+/// spec: S-0214 claims 24 and 35. A live drawing can be removed or
+/// replaced independently of the session's canonical game (#555).
+#[test]
+fn cached_points_follow_the_live_drawing() {
+    let (mut c, unit, p) = hovering();
+    let s = session_mut(&mut c);
+    assert_eq!(frame_hit(s, p), Some(unit));
+    let live = s.loaded.live.take().unwrap();
+    let fresh = s.under(p).1;
+    assert_ne!(fresh, Some(unit));
+    assert_eq!(frame_hit(s, p), fresh);
+    s.loaded.live = Some(live);
+    assert_eq!(frame_hit(s, p), Some(unit));
+    let (mut other, _) = game(); // no elevated unit in its drawing order
+    s.loaded.live = session_mut(&mut other).loaded.live.take();
+    let fresh = s.under(p).1;
+    assert_ne!(fresh, Some(unit));
+    assert_eq!(frame_hit(s, p), fresh, "different live drawing, same game");
+}
+
 /// spec: S-0214 claim 35 (e), S-0111 claim 3. A change to the status
 /// extras changes the scene stamp, but the cursor still uses the marks'
 /// lookup. Another frame gets a fresh hit on the same geometry (#555).
