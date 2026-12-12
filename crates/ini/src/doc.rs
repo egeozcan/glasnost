@@ -117,10 +117,25 @@ pub struct Document {
     quirks: Quirks,
 }
 
+#[cfg(feature = "parse-counts")]
+thread_local! {
+    static PARSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl Document {
+    /// Run a test operation and count fresh parses on this thread during it.
+    #[cfg(feature = "parse-counts")]
+    pub fn count_parses<T>(run: impl FnOnce() -> T) -> (T, usize) {
+        let before = PARSES.get();
+        let result = run();
+        (result, PARSES.get().wrapping_sub(before))
+    }
+
     /// Reads `bytes` by a fresh load (S-0001, S-0002). Warnings are
     /// appended to `warnings`.
     pub fn parse(bytes: &[u8], quirks: Quirks, warnings: &mut Vec<Warning>) -> Self {
+        #[cfg(feature = "parse-counts")]
+        PARSES.set(PARSES.get().wrapping_add(1));
         let raw = lex::lex(bytes, &quirks, FinalLine::PerQuirk, warnings);
         // spec: S-0001 claim 12 (a section with no entries does not exist)
         let sections: Vec<Section> = raw

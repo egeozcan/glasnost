@@ -53,7 +53,8 @@ const BASE: &str = "[BuildingTypes]\n0=Post\n[Post]\nImage=Roof\nAlternateArctic
 const ART: &str = "[Roof]\nFoundation=1x1\nAnimIdle=7\nBuildup=Rise\n\
     [RoofA]\nFoundation=3x3\nAnimIdle=9\nBuildup=Rise\n\
     [Glow]\nIsFlamingGuy=yes\nSpawnsParticle=Mist\nNumParticles=2\nRate=3\nRate=4\n";
-const SNOW: &str = "[TileSet0000]\nFileName=tile\nTilesInSet=2\n";
+const SNOW: &str = "[TileSet0000]\nFileName=tile\nTilesInSet=2\nLastTilesInSet=1\n\
+                    [TileSet0001]\nFileName=stone\nTilesInSet=1\n";
 
 fn install(art: Option<&str>) -> Vfs {
     let model = VxlWriter {
@@ -179,7 +180,8 @@ fn one_build_preserves_both_warning_groups() {
         };
         let mut vfs = install(Some(ART));
         COUNTS.take();
-        let actual = block_on(import(&mut vfs, &options));
+        let (actual, parses) = Document::count_parses(|| block_on(import(&mut vfs, &options)));
+        assert_eq!(parses, 3, "base rules, map and art, once each");
         assert_eq!(
             COUNTS.take(),
             Counts {
@@ -235,7 +237,12 @@ fn required_art_errors_follow_the_parsed_sections() {
         options.ini.ini_final_line_needs_newline = needs_newline;
         let mut vfs = install(text);
         COUNTS.take();
-        let actual = block_on(import(&mut vfs, &options));
+        let (actual, parses) = Document::count_parses(|| block_on(import(&mut vfs, &options)));
+        assert_eq!(
+            parses,
+            1 + usize::from(text.is_some()),
+            "base rules and any art file"
+        );
         assert_eq!(
             COUNTS.take(),
             Counts {
@@ -268,12 +275,15 @@ fn game_load_shares_one_map_parse_and_decodes_once() {
     let file = map_file();
     let mut vfs = install(Some(ART));
     COUNTS.take();
-    let game = block_on(game::load(
-        &mut vfs,
-        file.bytes.clone(),
-        file.origin.clone(),
-        Layers::REFERENCE,
-    ));
+    let (game, parses) = Document::count_parses(|| {
+        block_on(game::load(
+            &mut vfs,
+            file.bytes.clone(),
+            file.origin.clone(),
+            Layers::REFERENCE,
+        ))
+    });
+    assert_eq!(parses, 4, "base rules, map, art and theater, once each");
     assert_eq!(
         COUNTS.take(),
         Counts {
@@ -333,6 +343,14 @@ fn game_load_shares_one_map_parse_and_decodes_once() {
         },
     );
     assert_eq!(game.map, decoded.map);
+    // spec: S-0009 claim 8. The first set grew by one since authoring,
+    // so the second set's first tile moves from index 1 to 2.
+    let cell = game
+        .map
+        .cells
+        .get(glasnost_map::CellXY::new(1, 10))
+        .unwrap();
+    assert_eq!((cell.tile, cell.level, cell.overlay_data), (2, 4, 7));
     let warnings: Vec<_> = decoded
         .warnings
         .iter()
