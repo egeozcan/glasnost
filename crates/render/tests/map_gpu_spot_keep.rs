@@ -225,6 +225,12 @@ fn every_change_of_the_spots_draws_anew() {
     assert_eq!(differing, 0);
     assert_eq!((stats.uploads, stats.upload_bytes), (0, 0));
     assert_eq!(same, last);
+    // design: perf (#552). The scene was the only owner before drawing.
+    // Keeping the old equal buffer would repeat the pixel scan next frame.
+    assert!(
+        std::sync::Arc::strong_count(&s.spots[0].spots) > 1,
+        "the layout adopted the regenerated pixels"
+    );
     let mut step = |s: &Scene, filter: &Filter, what: &str| {
         let (px, differing, _) = draw(&device, &queue, &mut r, s, origin, filter);
         assert_eq!(differing, 0, "{what}: as the CPU draws it");
