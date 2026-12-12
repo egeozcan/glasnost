@@ -819,24 +819,30 @@ fn one_object_per_cell_off() {
 #[test]
 fn acquire_all_objects_keeps_ground_then_deck_order_and_draws() {
     use glasnost_sim::world::Layer;
-    let mut r = detection(&[100, 100, 100]);
-    r.globals.quirks.search_one_object_per_cell = false;
-    let mut w = game_role(&r, HouseRole::Neutral);
-    let a = veh(&mut w, "CART", 1, 0, 0);
-    let deck = veh(&mut w, "T0", 0, 1, 0);
-    w.cells.leave_both(at(1, 0), deck);
-    w.cells.enter(at(1, 0), Layer::Deck, deck, false);
-    w.obj_mut(deck).unwrap().layer = Layer::Deck;
-    w.obj_mut(deck).unwrap().pos.z = w.surface_for(deck);
-    let ground = veh(&mut w, "T0", 0, 1, 0);
-    let later = veh(&mut w, "T0", 0, 2, 0);
-    for t in [deck, ground, later] {
-        disguise(&mut w, t, true);
+    // Both draws pass at 100 (a tie). At 25 only the first passes, so
+    // assigning the draws in the opposite order would pick the deck.
+    for threshold in [100, 25] {
+        let mut r = detection(&[threshold; 3]);
+        r.globals.quirks.search_one_object_per_cell = false;
+        let mut w = game_role(&r, HouseRole::Neutral);
+        let a = veh(&mut w, "CART", 1, 0, 0);
+        let deck = veh(&mut w, "T0", 0, 1, 0);
+        w.cells.leave_both(at(1, 0), deck);
+        w.cells.enter(at(1, 0), Layer::Deck, deck, false);
+        w.obj_mut(deck).unwrap().layer = Layer::Deck;
+        w.obj_mut(deck).unwrap().pos.z = w.surface_for(deck);
+        let ground = veh(&mut w, "T0", 0, 1, 0);
+        let later = veh(&mut w, "T0", 0, 2, 0);
+        for t in [deck, ground, later] {
+            disguise(&mut w, t, true);
+        }
+        let half = w.rules().quirks.ranged_draw_half_span;
+        let mut expected = draws(&w.rng, &w, false);
+        assert!(expected.ranged(0, 99, half) <= threshold);
+        assert_eq!(expected.ranged(0, 99, half) <= threshold, threshold == 100);
+        assert_eq!(range_search(&mut w, a), Some(ground));
+        assert_eq!(w.rng, expected, "both layers, then the ring-1 stop");
     }
-    let mut expected = draws(&w.rng, &w, true);
-    expected.ranged(0, 99, w.rules().quirks.ranged_draw_half_span);
-    assert_eq!(range_search(&mut w, a), Some(ground));
-    assert_eq!(w.rng, expected, "both layers, then the ring-1 stop");
 }
 
 // spec: S-0309 claim 10 (any other searcher selects the first object not allied with it; an allied first object does not hide it)
