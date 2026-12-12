@@ -584,6 +584,10 @@ pub fn update(w: &mut World) {
 /// landed on it (claim 6). Returns whether a ground step is blocked
 /// (claims 7 and 13); a landed object is never moved back.
 pub fn pickup(w: &mut World, collector: ObjectId, cell: CellXY) -> bool {
+    // Includes crates authored directly on a map.
+    if crate::deathmatch::active(w) {
+        return false;
+    }
     if !is_crate(w, cell) {
         // spec: S-0520 claim 7 (the cell's overlay lacks the crate flag: no pickup)
         return false;

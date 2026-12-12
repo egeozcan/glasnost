@@ -106,6 +106,9 @@ pub fn reload_delay(tc: &crate::combat::data::TypeCombat, a: i32) -> i32 {
 /// 18; S-0313 for the fire point; S-0306 for the launch). Returns whether a
 /// shot was made (a void shot is none, claim 15).
 pub fn shot(w: &mut World, firer: ObjectId, slot: usize, target: Target) -> bool {
+    if crate::deathmatch::preparing(w) {
+        return false;
+    }
     let rules = w.rules_arc();
     let mode = rules.mode;
     let q = rules.quirks;

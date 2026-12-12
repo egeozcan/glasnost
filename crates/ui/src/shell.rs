@@ -53,6 +53,8 @@ pub struct Shell {
     /// (`GameSetup::dummy`). The skirmish screen's only, kept out of the
     /// setup that a network room carries, so a room's game never has it.
     pub dummy: bool,
+    /// Our local-only timed Deathmatch, kept out of network room settings.
+    pub deathmatch: bool,
 }
 
 impl Default for Shell {
@@ -70,6 +72,7 @@ impl Shell {
             picker: MapPicker::default(),
             // design: #439 (dummy mode is off unless asked for)
             dummy: false,
+            deathmatch: false,
         }
     }
 
@@ -173,10 +176,15 @@ impl Shell {
             }
             SetupHit::Start_ if shown.is_empty() => return None,
             SetupHit::Start_ => {
-                return match s.lobby(rules, maps) {
+                return match s.effective(self.deathmatch).lobby(rules, maps) {
                     Ok(mut l) => {
                         // design: #439 (the skirmish screen's dummy mode goes with its lobby)
-                        l.dummy = self.dummy;
+                        l.dummy = self.dummy && !self.deathmatch;
+                        if self.deathmatch {
+                            l.settings.mode =
+                                glasnost_sim::deathmatch::Mode::Deathmatch(Vec::new());
+                            l.bases = true;
+                        }
                         p.open = false;
                         p.typing = false;
                         self.screen = Screen::Game;
@@ -207,6 +215,7 @@ impl Shell {
             SetupHit::PickMap(i) => s.choose_map(i, maps),
             // design: #439 (the box turns dummy mode on and off)
             SetupHit::Dummy => self.dummy ^= true,
+            SetupHit::Deathmatch => self.deathmatch ^= true,
             SetupHit::SearchField => p.typing = true,
             SetupHit::ClearSearch => {
                 p.query.search.clear();
@@ -299,6 +308,7 @@ mod tests {
         assert_eq!(s.screen, Screen::Game);
         s.game_over(End {
             ticks: 1,
+            draw: false,
             units: 1,
             rows: Vec::new(),
         });

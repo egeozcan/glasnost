@@ -762,6 +762,22 @@ fn prereq_met(w: &World, house: HouseId, p: Prereq, counts: Option<&Presence>) -
         kind: Kind::Building,
         index,
     };
+    // Deathmatch replaces the harvesting economy with a fixed purse.
+    if crate::deathmatch::active(w)
+        && match p {
+            Prereq::Group(Group::Proc) => true,
+            Prereq::Building(i) => {
+                w.rules().econ.tech.groups[Group::Proc.index()].contains(&i)
+                    || w.rules()
+                        .buildings
+                        .get(i as usize)
+                        .is_some_and(|b| b.raw.econ.refinery == Some(true))
+            }
+            _ => false,
+        }
+    {
+        return true;
+    }
     match p {
         // spec: S-0407 claim 8 (a) (present count above 0)
         Prereq::Building(i) => present_count_in(w, house, b(i), counts) > 0,
@@ -839,6 +855,11 @@ fn answer_in(
     production_exception: bool,
     p: Option<&Presence>,
 ) -> Answer {
+    if crate::deathmatch::active(w)
+        && (!crate::deathmatch::preparing(w) || !crate::deathmatch::in_roster(w, t))
+    {
+        return Answer::Refused;
+    }
     // spec: S-0407 claim 2 (lifted: the build-limit answer; else refused when a condition refuses)
     if lifted_in(w, house, t, p) || !conditions_refuse_in(w, house, t, p) {
         limit_answer(w, house, t, production_exception)

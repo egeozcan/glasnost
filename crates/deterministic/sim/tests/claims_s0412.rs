@@ -480,7 +480,7 @@ fn claim_12_ai_houses() {
 #[test]
 fn claim_13_all_base_units_refused() {
     let mut s = skirmish();
-    s.setup.skirmish.all_base_units = true;
+    s.setup.skirmish.mode = glasnost_sim::deathmatch::Mode::AllBaseUnits;
     assert!(matches!(
         load(&s),
         Err(LoadError::Setup(SetupError::AllBaseUnitsMode))

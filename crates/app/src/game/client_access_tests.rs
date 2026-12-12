@@ -485,6 +485,7 @@ fn keyboard_reaches_every_control_of_the_screens() {
     // The end screen: Enter twice (focus, press) goes to the menu.
     c.shell.game_over(End {
         ticks: 10,
+        draw: false,
         units: 1,
         rows: vec![EndRow {
             name: "Person".into(),
@@ -1164,4 +1165,39 @@ fn a_skirmish_clock_counts_lost_focus_but_not_the_menu() {
     c.update(1_480);
     c.update(1_640);
     assert_eq!(units(&c), before, "the open menu does not count");
+}
+
+#[test]
+fn deathmatch_from_the_setup_to_a_scaled_last_call_button() {
+    use glasnost_sim::deathmatch::{self as dm, Boost};
+    let mut c = client((1280, 960), 200);
+    let r = c.menu_targets.rect_of(&MenuHit::Skirmish).unwrap();
+    click(&mut c, r);
+    let _ = c.frame();
+    let r = c.setup_targets.rect_of(&SetupHit::Deathmatch).unwrap();
+    click(&mut c, r);
+    let _ = c.frame();
+    assert!(c.setup_targets.rect_of(&SetupHit::Dummy).is_none());
+    assert!(c.setup_targets.rect_of(&SetupHit::Units(1)).is_none());
+    let r = c.setup_targets.rect_of(&SetupHit::Start_).unwrap();
+    click(&mut c, r);
+    run_start(&mut c);
+    assert!(dm::preparing(session(&c).play.world()));
+    assert_eq!(own(&c, Kind::Vehicle).len(), 1);
+    deploy_base(&mut c);
+    let h = session(&c).play.me();
+    let choice = HudHit::Overdrive(Boost::Infantry);
+    assert!(session(&c).hud_targets().rect_of(&choice).is_none());
+    session_mut(&mut c).play.game.world.tick = dm::LAST_CALL - 1;
+    session_mut(&mut c).step();
+    let _ = c.frame();
+    let r = session(&c).hud_targets().rect_of(&choice).unwrap();
+    click(&mut c, r);
+    session_mut(&mut c).step();
+    let _ = c.frame();
+    assert_eq!(
+        dm::commander(session(&c).play.world(), h).unwrap().boost,
+        Some(Boost::Infantry)
+    );
+    assert!(session(&c).hud_targets().rect_of(&choice).is_none());
 }

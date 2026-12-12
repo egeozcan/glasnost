@@ -570,6 +570,8 @@ pub enum HudHit {
     Scroll(i32),
     /// A mode button.
     Mode(Mode),
+    /// Lock the final-minute production choice in a Deathmatch.
+    Overdrive(glasnost_sim::deathmatch::Boost),
     /// The options menu (pause).
     Options,
 }

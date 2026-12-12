@@ -31,6 +31,7 @@ pub mod consts;
 pub mod corridor;
 pub mod crates;
 pub mod crush;
+pub mod deathmatch;
 pub mod depot;
 pub mod depot_anim;
 pub mod disc;

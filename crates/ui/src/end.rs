@@ -33,6 +33,8 @@ pub struct EndRow {
 pub struct End {
     /// The tick in which the game is over (S-0414 claims 8 and 9).
     pub ticks: i32,
+    /// A Deathmatch with no surviving player.
+    pub draw: bool,
     /// The result duration's active time in 16-ms clock units, *E* of
     /// S-0414's Formulas.
     pub units: i64,
@@ -66,6 +68,8 @@ impl End {
             .collect();
         Self {
             ticks: outcome.over,
+            draw: glasnost_sim::deathmatch::active(w)
+                && outcome.results.iter().all(|(_, v)| *v == Verdict::Loss),
             units,
             rows,
         }
@@ -81,6 +85,9 @@ impl End {
 
     /// The headline for the local player.
     pub fn headline(&self) -> &'static str {
+        if self.draw {
+            return "DRAW";
+        }
         match self.rows.iter().find(|r| r.local) {
             Some(r) if r.won => "VICTORY",
             Some(_) => "DEFEAT",
@@ -96,7 +103,7 @@ impl End {
     /// named in house order, and a game that ends with no winner (S-0414
     /// claim 6) says so.
     pub fn result_line(&self) -> String {
-        if self.rows.iter().any(|r| r.local) {
+        if self.draw || self.rows.iter().any(|r| r.local) {
             return self.headline().to_string();
         }
         let winners: Vec<&str> = self
@@ -197,6 +204,7 @@ mod tests {
     fn end(local_won: bool) -> End {
         End {
             ticks: 900,
+            draw: false,
             units: 0,
             rows: vec![
                 EndRow {

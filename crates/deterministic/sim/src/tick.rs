@@ -96,6 +96,7 @@ pub fn step_with<P: Probe>(w: &mut World, p: &mut P) {
     // spec: S-0011 claim 11 (a one-time tag that fired is deleted at the end of the tick)
     mark(p, Phase::EndTick);
     crate::triggers::end_tick(w);
+    crate::deathmatch::end_tick(w);
     // spec: S-0513 claim 46 (the next tick's turn pass has not run, #352)
     w.after_turn_pass = false;
     if w.econ.end.over == Some(w.tick) || w.econ.end.finished {

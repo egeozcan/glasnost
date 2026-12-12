@@ -308,6 +308,21 @@ impl Setup {
         }
     }
 
+    /// Keep a player's standard settings intact when switching modes.
+    pub(crate) fn effective(&self, deathmatch: bool) -> Self {
+        let mut s = self.clone();
+        if deathmatch {
+            for slot in &mut s.slots {
+                slot.team = None;
+                slot.ai = AiSeat::DEFAULT;
+            }
+            s.credits = glasnost_sim::deathmatch::BUDGET;
+            s.units = 0;
+            s.flags.fill(false);
+        }
+        s
+    }
+
     /// The game-speed index of the speed control (S-0201 claim 7).
     pub fn game_speed(&self) -> u8 {
         // spec: S-0201 claim 7 (seven positions, slowest to fastest, set indices 6 … 0)
@@ -504,7 +519,7 @@ impl Setup {
                 redeploy: f(Flag::Redeploy),
                 // spec: S-0412 claim 1 (bridge destruction is always on in a skirmish; no lobby control)
                 bridge_destruction: Some(true),
-                all_base_units: false,
+                mode: Default::default(),
                 houses: Vec::new(),
                 // spec: S-0213 claim 15 (Network games: the app's net_begin marks a network game; the lobby's own settings are a skirmish's)
                 network: false,
@@ -715,7 +730,12 @@ impl Setup {
         let (w, h) = size;
         d.fill(Rect::new(0, 0, w, h), colour::BACKDROP);
         let outer = Self::panel_rect(size);
-        let title = room.map_or("SKIRMISH SETUP", |r| r.title.as_str());
+        let dm = list.is_some_and(|l| l.deathmatch);
+        let title = if dm {
+            "DEATHMATCH  /  FREE FOR ALL"
+        } else {
+            room.map_or("SKIRMISH SETUP", |r| r.title.as_str())
+        };
         widget::panel(&mut d, outer, Some(title));
         let hot = |r: Rect| hover.is_some_and(|p| r.contains(p));
         // In a room only the host changes the map and the game-wide values.
@@ -773,6 +793,9 @@ impl Setup {
             (526, 74, "Difficulty"),
         ];
         for (cx, cw, name) in cols {
+            if dm && matches!(name, "Team" | "Difficulty") {
+                continue;
+            }
             d.text_left(Rect::new(x0 + cx, y, cw, 12), name, colour::DIM);
         }
         y += 14;
@@ -843,7 +866,16 @@ impl Setup {
                     (282, 62, team, SetupHit::Team),
                     (348, 80, start, SetupHit::Start),
                 ];
-                if s.kind == SlotKind::Ai {
+                if dm {
+                    cells.retain(|(cx, ..)| *cx != 282);
+                    if s.kind == SlotKind::Ai {
+                        d.text_left(
+                            Rect::new(x0 + 446, y, 150, 16),
+                            "Deathmatch",
+                            colour::ACCENT,
+                        );
+                    }
+                } else if s.kind == SlotKind::Ai {
                     let script = scripts::entry(s.ai.script).map_or("Default", |e| e.name);
                     cells.push((446, 76, script.to_owned(), SetupHit::Script));
                     cells.push((
@@ -869,22 +901,33 @@ impl Setup {
         }
         y += 8;
         let half = 295;
-        choice(
-            &mut d,
-            &mut t,
-            Rect::new(x0, y, half, 16),
-            "Credits",
-            &self.credits.to_string(),
-            &SetupHit::Credits,
-        );
-        choice(
-            &mut d,
-            &mut t,
-            Rect::new(x0 + 305, y, half, 16),
-            "Units",
-            &self.units.to_string(),
-            &SetupHit::Units,
-        );
+        if dm {
+            d.text_left(
+                Rect::new(x0, y, 600, 16),
+                &format!(
+                    "{} credits each    /    Construction vehicle only    /    No income",
+                    glasnost_sim::deathmatch::BUDGET
+                ),
+                colour::TEXT,
+            );
+        } else {
+            choice(
+                &mut d,
+                &mut t,
+                Rect::new(x0, y, half, 16),
+                "Credits",
+                &self.credits.to_string(),
+                &SetupHit::Credits,
+            );
+            choice(
+                &mut d,
+                &mut t,
+                Rect::new(x0 + 305, y, half, 16),
+                "Units",
+                &self.units.to_string(),
+                &SetupHit::Units,
+            );
+        }
         y += 20;
         let speed = format!("{} of 7", self.speed + 1);
         choice(
@@ -895,15 +938,49 @@ impl Setup {
             &speed,
             &SetupHit::Speed,
         );
+        if list.is_some() {
+            let toggle = Rect::new(x0 + 305, y, half, 16);
+            widget::button(
+                &mut d,
+                toggle,
+                if dm {
+                    "Deathmatch  [ON]"
+                } else {
+                    "Deathmatch  [OFF]"
+                },
+                hot(toggle),
+                true,
+            );
+            t.push(toggle, SetupHit::Deathmatch);
+        }
         y += 24;
+        if dm {
+            for (i, text) in [
+                "04:00   Build a base and train a ground army.",
+                "01:00   Scout report. Double one line's speed.",
+                "00:00   All buildings fall. Last army wins.",
+                "Choose connected land starts. No sea crossings.",
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let ink = if i == 3 { colour::ACCENT } else { colour::TEXT };
+                d.text_left(Rect::new(x0, y + i as i32 * 17, 422, 16), text, ink);
+            }
+            y += 72;
+        }
         // The original's yes/no settings, then our own fixes layer in the
         // grid's last place, and on the skirmish screen our own dummy mode
         // (#439) on a row of its own.
         let boxes = FLAGS
             .iter()
+            .filter(|_| !dm)
             .map(|(f, name)| (self.flags[*f as usize], *name, SetupHit::Toggle(*f)))
             .chain([(self.fixes, PLAY_FIXES_NAME, SetupHit::Fixes)])
-            .chain(list.map(|l| (l.dummy, DUMMY_NAME, SetupHit::Dummy)));
+            .chain(
+                list.filter(|_| !dm)
+                    .map(|l| (l.dummy, DUMMY_NAME, SetupHit::Dummy)),
+            );
         for (k, (on, name, hit)) in boxes.enumerate() {
             let r = Rect::new(x0 + (k as i32 % 3) * 200, y + (k as i32 / 3) * 20, 190, 16);
             let box_r = Rect::new(r.x, r.y + 2, 12, 12);
@@ -936,7 +1013,7 @@ impl Setup {
             }
             t.push_hit(thumb, SetupHit::OpenMaps);
         }
-        let problem = self.problem(rules, maps);
+        let problem = self.effective(dm).problem(rules, maps);
         let by = outer.bottom() - 30;
         let note = match (room.and_then(|f| f.note.as_ref()), &problem) {
             (Some((text, bad)), _) => Some((text.clone(), *bad)),
@@ -1006,6 +1083,8 @@ pub struct Listed<'a> {
     /// Whether our own *Dummy mode* (#439) is on: the shell's
     /// ([`crate::shell::Shell::dummy`]), shown in the settings' grid.
     pub dummy: bool,
+    /// Local skirmish rules selected in the shell.
+    pub deathmatch: bool,
 }
 
 /// A column of a player row: offset, width, value and target maker.
@@ -1040,6 +1119,8 @@ pub enum SetupHit {
     Fixes,
     /// Our own *Dummy mode* (#439; skirmish only).
     Dummy,
+    /// Switch between standard and Deathmatch rules.
+    Deathmatch,
     /// The speed control.
     Speed(i32),
     /// Back to the main menu.
@@ -1086,6 +1167,14 @@ pub fn game_setup(
     g.game_speed = lobby.game_speed;
     // spec: S-0412 claims 6 and 7 (random country and colour, from the lobby's own stream)
     setup::resolve_lobby(&mut g, rules, &lobby.choices, offered, lobby_seed)?;
+    if matches!(
+        g.skirmish.mode,
+        glasnost_sim::deathmatch::Mode::Deathmatch(_)
+    ) {
+        glasnost_sim::deathmatch::configure(&mut g);
+        setup::check(&g, rules)?;
+        return Ok(g);
+    }
     setup::check(&g, rules)?;
     // design: #439 (the lobby's dummy mode is the setup's; a network game's lobby never has it)
     g.dummy = lobby.dummy;
@@ -1691,6 +1780,7 @@ mod tests {
             any: true,
             shown: Shown::NONE,
             dummy: on,
+            deathmatch: false,
         };
         let s = shell.setup.clone().unwrap();
         let (d, t) = s.view_listed((800, 600), &r, &m, None, &listed(false));

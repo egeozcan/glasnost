@@ -11,6 +11,9 @@ use crate::world::{HouseId, ObjectId, World};
 /// The type's acquisition bonus *B*, income amount *a* and income delay *D*
 /// (Import mapping; an absent key reads 0).
 fn cash_fields(w: &World, id: ObjectId) -> Option<(i32, i32, i32)> {
+    if crate::deathmatch::active(w) {
+        return None;
+    }
     let o = w.obj(id)?;
     if o.kind != Kind::Building {
         return None;

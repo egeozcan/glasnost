@@ -189,6 +189,8 @@ pub enum Order {
     /// ([`issue_routed`]); [`issue`] refuses it from input. It holds the
     /// behaviour order's fields, not an order, so its bytes cannot nest.
     Routed(RoutedOrder),
+    /// A private Deathmatch last-call commitment.
+    Overdrive(crate::deathmatch::Boost),
 }
 
 /// The behaviour order a route issued for its point (S-0213 claim 16c):
@@ -246,6 +248,7 @@ impl Order {
             | Order::SellWall { .. }
             | Order::Surrender
             | Order::FireSuperweapon { .. }
+            | Order::Overdrive(_)
             | Order::GameSpeed { .. }
             | Order::RouteCommit
             | Order::RouteDelete { .. }
@@ -295,7 +298,7 @@ pub fn issue(w: &mut World, house: HouseId, order: Order) -> bool {
             return false;
         }
     }
-    admit(w, house, order)
+    crate::deathmatch::allows(w, house, &order) && admit(w, house, order)
 }
 
 /// Whether an order is refused by the owner check of a network game
@@ -371,6 +374,7 @@ fn order_cells(o: &Order) -> [Option<CellXY>; 3] {
         | Order::Surrender
         | Order::Alliance { .. }
         | Order::Detonate { .. }
+        | Order::Overdrive(_)
         | Order::GameSpeed { .. }
         | Order::RouteCommit
         | Order::RouteDelete { .. } => [None, None, None],
@@ -747,6 +751,7 @@ fn apply_other(w: &mut World, house: HouseId, o: &Order) {
         Order::FireSuperweapon { sw, cell } => {
             crate::superweapons::launch::fire(w, house, sw, cell)
         }
+        Order::Overdrive(boost) => crate::deathmatch::overdrive(w, house, boost),
         Order::GameSpeed { speed } => {
             // spec: S-0201 claim 8 (the control's seven positions give indices 0 to 6; an index outside that range, which no menu sends, is ignored)
             if speed <= 6 {

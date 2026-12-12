@@ -400,6 +400,9 @@ fn holder(w: &World, b: &StartingBuilding) -> Option<ObjectId> {
 /// Restore starting buildings (code 130, S-0524 claim 9) for the house that
 /// `value` resolves to (S-0011 claim 23).
 pub fn restore_starting_buildings(w: &mut World, value: i32, triggering: Option<HouseId>) {
+    if crate::deathmatch::active(w) && !crate::deathmatch::preparing(w) {
+        return;
+    }
     let Some(h) = resolve_house(w, value, triggering) else {
         // spec: S-0524 claim 9 (an unresolved house gives no effect)
         return;

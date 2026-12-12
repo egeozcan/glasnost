@@ -716,7 +716,7 @@ impl World {
     /// nothing. With dummy mode off it never holds.
     pub fn dummy_spares(&self, actor: Option<HouseId>, target: Option<HouseId>) -> bool {
         // design: #439 (the flag first: no house is marked with dummy mode off)
-        self.dummy_house(target) && !self.dummy_house(actor)
+        crate::deathmatch::preparing(self) || (self.dummy_house(target) && !self.dummy_house(actor))
     }
 
     /// The facing an object's body has now.

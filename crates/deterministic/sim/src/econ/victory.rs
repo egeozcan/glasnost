@@ -517,7 +517,8 @@ pub fn passes(w: &World, h: HouseId) -> bool {
 /// The victory part of a house's update: a pending surrender's
 /// destruction (claim 11), then the defeat test (claim 1).
 pub fn house_update(w: &mut World, h: HouseId) {
-    if !w.econ.end.active {
+    // Deathmatch resolves every house together after orders.
+    if !w.econ.end.active || crate::deathmatch::active(w) {
         return;
     }
     if result(w, h).is_some_and(|r| r.doomed) {
@@ -607,7 +608,7 @@ pub fn no_hostile_pair(w: &World) -> bool {
 
 /// The end of the game (claims 6 to 8): results fixed, the end delay
 /// started.
-fn end(w: &mut World) {
+pub(crate) fn end(w: &mut World) {
     let tick = w.tick;
     let delay = rules(w).delay;
     w.econ.end.ended = Some(tick);
