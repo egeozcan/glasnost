@@ -704,12 +704,12 @@ fn mobiles_are_drawn_layer_by_layer() {
     let a = own_mobile(&live, 0);
     let b = own_mobile(&live, 1);
     assert_eq!(live.layer_of(a), Some(Layer::Ground));
-    let before = live.mobile_order();
+    let before = live.mobile_order().collect::<Vec<_>>();
     // Under the default switch a rocket state appearing is no moment.
     live.world.obj_mut(a).unwrap().rocket = Some(Default::default());
     live.after_tick();
     assert_eq!(live.layer_of(a), Some(Layer::Ground));
-    assert_eq!(live.mobile_order(), before);
+    assert!(live.mobile_order().eq(before.iter().copied()));
     // Evaluated every tick: a goes to the air layer, then b after it.
     live.set_view_quirks(super::quirks::ViewQuirks {
         layer_change_on_events_only: false,
@@ -723,7 +723,7 @@ fn mobiles_are_drawn_layer_by_layer() {
         [Entrant::Object(a), Entrant::Object(b)]
     );
     assert!(live.ground().objects().all(|id| id != a && id != b));
-    let order = live.mobile_order();
+    let order = live.mobile_order().collect::<Vec<_>>();
     assert_eq!(order.len(), before.len());
     assert_eq!(order[order.len() - 2..], [a, b]);
 }

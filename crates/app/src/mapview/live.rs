@@ -3791,33 +3791,41 @@ impl Live {
     /// in their current drawing order (S-0102 claims 4 to 7, S-0214 claims
     /// 24 and 25): the simulation objects of the five layers that are
     /// drawn, layer by layer in drawing order.
-    pub fn drawn_mobiles(&self, inputs: &Inputs) -> Vec<ObjectId> {
-        self.mobile_order()
-            .into_iter()
-            .filter(|&id| self.mobile(inputs, id).is_some())
+    pub fn drawn_mobiles(&self, _inputs: &Inputs) -> Vec<ObjectId> {
+        self.drawn_mobile_objects(&self.world)
+            .map(|o| o.id)
             .collect()
+    }
+
+    /// The same bodies from the session's canonical world, without a list
+    /// allocation or an extra lookup per object. Stop at the admission cap.
+    pub(crate) fn drawn_mobile_objects<'a>(
+        &'a self,
+        world: &'a World,
+    ) -> impl Iterator<Item = &'a Object> {
+        self.mobile_order().filter_map(|id| {
+            let o = world.obj(id)?;
+            self.mobile_type(world, o)?;
+            Some(o)
+        })
     }
 
     /// The mobile objects in drawing order (S-0102 claims 1, 6 and 7):
     /// the underground and surface lists, the ground layer, then the air
     /// and top lists.
-    pub(super) fn mobile_order(&self) -> Vec<ObjectId> {
+    pub(super) fn mobile_order(&self) -> impl Iterator<Item = ObjectId> + '_ {
         use super::slots::Layer;
-        let upper = |which: &dyn Fn(Layer) -> bool| -> Vec<ObjectId> {
+        let upper = |before: bool| {
             self.layers
                 .upper()
-                .filter(|l| which(*l))
-                .flat_map(|l| self.layers.list(l).iter())
+                .filter(move |&l| (l < Layer::Ground) == before)
+                .flat_map(|l| self.layers.list(l))
                 .filter_map(|e| match e {
                     Entrant::Object(id) => Some(*id),
                     _ => None,
                 })
-                .collect()
         };
-        let mut v = upper(&|l| l < Layer::Ground);
-        v.extend(self.ground.objects());
-        v.extend(upper(&|l| l > Layer::Ground));
-        v
+        upper(true).chain(self.ground.objects()).chain(upper(false))
     }
 
     /// The objects whose status extras are drawn, in the object order of
@@ -3910,21 +3918,29 @@ impl Live {
         (tick - since).max(0) as u32
     }
 
+    /// The body admission test shared by drawing and picking (#555).
+    /// The session can supply its canonical world without swapping it in.
+    fn mobile_type(&self, w: &World, o: &Object) -> Option<(Kind, usize)> {
+        use glasnost_sim::econ::inplace::{Form, deployed_image};
+        if !o.kind.is_mobile() || !o.on_map {
+            return None;
+        }
+        // spec: S-0517 claim 12 (the presentation stands in for the
+        // vehicle during transitions, the deployed image only when deployed)
+        let drawn_type = match o.econ.deploy.form {
+            Form::Mobile => o.type_index,
+            Form::Deploying { .. } | Form::Undeploying { .. } => return None,
+            Form::Deployed => deployed_image(w, o.id).unwrap_or(o.type_index),
+        };
+        let idx = (*self.types.get(&(o.kind, drawn_type))?)?;
+        Some((import_kind(o.kind)?, idx))
+    }
+
     /// What one simulation object looks like now, if it is drawn.
     pub fn mobile(&self, inputs: &Inputs, id: ObjectId) -> Option<Mobile> {
         let w = &self.world;
         let o = w.obj(id)?;
-        if !o.kind.is_mobile() || !o.on_map {
-            return None;
-        }
-        // spec: S-0517 claim 12 (while a vehicle is in transition its own body is not drawn: the deploying presentation stands in for it)
-        if glasnost_sim::econ::inplace::body_hidden(w, id) {
-            return None;
-        }
-        let kind = import_kind(o.kind)?;
-        // spec: S-0517 claim 12 (while deployed, the image of the deployed image type when the type names one; the vehicle keeps its own type for every rule)
-        let drawn_type = glasnost_sim::econ::inplace::deployed_image(w, id).unwrap_or(o.type_index);
-        let idx = (*self.types.get(&(o.kind, drawn_type))?)?;
+        let (kind, idx) = self.mobile_type(w, o)?;
         let owner = o
             .owner
             .and_then(|h| w.houses.get(usize::from(h.0)))
@@ -4131,7 +4147,7 @@ impl Live {
         }
         self.sort_upper_layers();
         self.laps.layers += self.lap_end(&mut lap);
-        let ids: Vec<ObjectId> = self.mobile_order();
+        let ids: Vec<ObjectId> = self.mobile_order().collect();
         let mobiles: Vec<Mobile> = ids
             .iter()
             .filter_map(|&id| self.mobile(inputs, id))
