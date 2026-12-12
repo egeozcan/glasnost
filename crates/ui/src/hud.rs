@@ -197,6 +197,8 @@ pub struct HudModel {
     pub scroll: usize,
     /// The active mode, if any.
     pub mode: Option<Mode>,
+    /// Deathmatch has no sale or repair and no buildings after the bell.
+    pub deathmatch: bool,
     /// Whether the radar is available (S-0410).
     pub radar: bool,
     /// The tick number, for the tab flash (S-0411 claim 11).
@@ -422,6 +424,7 @@ pub fn model(
     let all = all_entries(w, house);
     let mut m = HudModel {
         credits,
+        deathmatch: glasnost_sim::deathmatch::active(w),
         shown: shown_of(&all, shown),
         tick: w.tick,
         flash_extra: w.rules().quirks.tab_flash_initial_extra_period,
@@ -570,6 +573,8 @@ pub enum HudHit {
     Scroll(i32),
     /// A mode button.
     Mode(Mode),
+    /// Lock the final-minute production choice in a Deathmatch.
+    Overdrive(glasnost_sim::deathmatch::Boost),
     /// The options menu (pause).
     Options,
 }
@@ -1019,6 +1024,10 @@ pub fn view(
     // in the game font over the sidebar, after it.
 
     for (r, (mode, sym)) in l.modes.iter().zip(MODE_BUTTONS) {
+        if !mode.available(m.deathmatch, m.tick) {
+            symbol_button(&mut d, *r, &sym, false, false);
+            continue;
+        }
         let active = m.mode == Some(mode);
         if !image(&mut d, *r, m.buttons.mode(mode), mode_frame(active)) {
             // design: S-0411 claim 19 (a file or frame that cannot be resolved, and the power button: our own symbol)

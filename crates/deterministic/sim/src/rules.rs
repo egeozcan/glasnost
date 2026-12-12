@@ -270,6 +270,11 @@ pub struct UnitRules {
 }
 
 impl UnitRules {
+    /// A primary weapon or a gattling stage weapon (S-0609 Terms).
+    pub fn armed(&self) -> bool {
+        self.primary.is_some() || (self.combat.gattling && self.combat.slots[0].is_some())
+    }
+
     /// The type's locomotor (S-0207 claim 14): the teleporting locomotor
     /// when no rules layer gives one.
     pub fn type_locomotor(&self) -> rs::Locomotor {

@@ -475,6 +475,11 @@ impl Play {
                 (None, true) => Some(tick),
             };
         }
+        if let Tool::Mode(m) = self.tool
+            && !m.available(glasnost_sim::deathmatch::active(w), w.tick)
+        {
+            self.tool = Tool::Select;
+        }
         if let Tool::Place(t) = self.tool
             && !icon_ready(w, house, t)
         {
@@ -866,7 +871,11 @@ impl Play {
             matches!(o, Order::GuardSpot { actor, .. }
                 if w.obj(*actor).is_some_and(|b| b.kind == glasnost_sim::rules::Kind::Building))
         });
-        if self.issue(r.orders.clone()) > 0 && rally {
+        let issued = self.issue(r.orders.clone());
+        if issued == 0 && glasnost_sim::deathmatch::preparing(&self.game.world) {
+            return;
+        }
+        if issued > 0 && rally {
             self.cues.push(UiCue::RallySet);
         }
         // spec: S-0214 claim 30 (the marker is click feedback on the clicking person's screen, at the input cell, not the destination claim 11 may choose)
@@ -1411,6 +1420,10 @@ impl Play {
     /// A click on a mode button: the mode, or back to selecting when it is
     /// on already.
     pub fn mode_click(&mut self, m: Mode) {
+        let w = &self.game.world;
+        if !m.available(glasnost_sim::deathmatch::active(w), w.tick) {
+            return;
+        }
         self.tool = if self.tool == Tool::Mode(m) {
             Tool::Select
         } else {

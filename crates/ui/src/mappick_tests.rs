@@ -244,6 +244,7 @@ fn with_no_match_the_selection_stays_and_the_game_does_not_start() {
         any: false,
         shown: Shown::NONE,
         dummy: false,
+        deathmatch: false,
     };
     let (d, t) = setup.view_listed((800, 600), &r, &m, None, &list);
     let texts = d.texts();
@@ -538,6 +539,7 @@ fn the_setup_screen_fits_its_preview() {
         any: true,
         shown: Shown::NONE,
         dummy: false,
+        deathmatch: false,
     };
     for size in [MIN_UI, (800, 600)] {
         let (d, t) = s

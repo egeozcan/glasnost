@@ -938,6 +938,12 @@ pub(crate) fn waypoint_cell(w: &mut World, wp: i32) -> Option<CellXY> {
 
 /// Fires an instance's actions in list order (S-0011 claim 11).
 fn fire_actions(w: &mut World, tag: u32, inst: &Instance) {
+    // Scenario actions can hand armies to a player, reveal other starts,
+    // order an early hunt or restore buildings after the bell. In our
+    // Deathmatch the mode alone determines these events.
+    if crate::deathmatch::active(w) {
+        return;
+    }
     w.triggers.fired += 1;
     let actions = w.triggers.map.triggers[inst.trigger as usize]
         .actions

@@ -106,10 +106,9 @@ pub struct Settings {
     /// The redeploy setting (S-0415).
     #[serde(default)]
     pub redeploy: Option<bool>,
-    /// A game mode of the all-base-units family (claim 13). Seam: setting
-    /// it refuses the setup until the mode is written.
+    /// Skirmish rules, including the reserved family of claim 13.
     #[serde(default)]
-    pub all_base_units: bool,
+    pub mode: crate::deathmatch::Mode,
     /// A network game (S-0213 claim 15, Network games): every machine
     /// checks an order's actor's owner immediately before applying it,
     /// not when the order is issued. Off for a skirmish game, a replay of
@@ -582,7 +581,7 @@ pub fn check(setup: &GameSetup, rules: &SimRules) -> Result<(), SetupError> {
         return Err(SetupError::ShortGameWithoutBases);
     }
     // S-0412 claim 13 (the all-base-units family) is a seam: such a mode is refused until it is written.
-    if setup.skirmish.all_base_units {
+    if setup.skirmish.mode == crate::deathmatch::Mode::AllBaseUnits {
         return Err(SetupError::AllBaseUnitsMode);
     }
     Ok(())
@@ -741,6 +740,7 @@ pub fn start_game(w: &mut World) {
     crate::econ::tech::assign_secret_labs(w);
     // spec: S-0414 claim 1 (in a skirmish every contender is tested)
     w.econ.end.active = true;
+    crate::deathmatch::start(w);
 }
 
 /// The live houses of game start: those the cleanup did not remove (S-0412

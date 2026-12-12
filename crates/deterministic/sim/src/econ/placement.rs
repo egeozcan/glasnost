@@ -855,6 +855,11 @@ fn place_legal_by(
     if t.kind != Kind::Building {
         return false;
     }
+    // Our Deathmatch staging boundary also applies to the preview and
+    // the computer's placement search.
+    if crate::deathmatch::active(w) && !crate::deathmatch::staging_site(w, house, cell, p.size) {
+        return false;
+    }
     let support = if p.upgrade_of.is_some() {
         // spec: S-0406 claim 12 (an upgrade order that names such a building passes claim 4)
         upgrade_target(w, house, t.index, cell).is_some()

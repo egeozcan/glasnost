@@ -180,6 +180,12 @@ impl Game {
             if on {
                 p.mark(Phase::Think(h.0));
             }
+            if glasnost_sim::deathmatch::active(&self.world) {
+                for order in crate::deathmatch::think(&self.world, h, self.replay.setup.seed) {
+                    orders::issue(&mut self.world, h, order);
+                }
+                continue;
+            }
             let lists = own.get_or_insert_with(|| {
                 if on {
                     p.mark(Phase::Part("ai:own_by_house"));

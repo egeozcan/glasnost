@@ -271,6 +271,7 @@ impl Client {
                 any: !list.is_empty(),
                 shown,
                 dummy: self.shell.dummy,
+                deathmatch: self.shell.deathmatch,
             };
             setup.view_listed(
                 size,

@@ -1632,6 +1632,7 @@ impl Client {
             // (lead's request 2026-11-13)); the room never offers it, nor
             // dummy mode (design: #439).
             SetupHit::Dummy
+            | SetupHit::Deathmatch
             | SetupHit::OpenMaps
             | SetupHit::PickMap(_)
             | SetupHit::SearchField

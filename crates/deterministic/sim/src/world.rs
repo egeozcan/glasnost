@@ -713,10 +713,10 @@ impl World {
     /// of house `actor` (#439): `target` is a dummy-mode house and `actor`
     /// is not, so `actor`'s objects never take `target`'s as a target and
     /// its AI never aims at them. The dummy house's own objects are spared
-    /// nothing. With dummy mode off it never holds.
+    /// nothing. During the Deathmatch truce everyone is protected.
     pub fn dummy_spares(&self, actor: Option<HouseId>, target: Option<HouseId>) -> bool {
         // design: #439 (the flag first: no house is marked with dummy mode off)
-        self.dummy_house(target) && !self.dummy_house(actor)
+        crate::deathmatch::preparing(self) || (self.dummy_house(target) && !self.dummy_house(actor))
     }
 
     /// The facing an object's body has now.

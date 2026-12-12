@@ -114,6 +114,9 @@ fn ship_entered_cell(w: &mut World, id: ObjectId, c: CellXY, crush_track: bool) 
 /// A driving vehicle reaches the centre of a cell (S-0210 claims 3, 5 and
 /// 8; `quirks.crush_slowdown_persists` off for the extra end of claim 9).
 pub fn at_cell_centre(w: &mut World, id: ObjectId) {
+    if crate::deathmatch::preparing(w) {
+        return;
+    }
     let Some(o) = w.obj(id).cloned() else { return };
     let q = w.rules().quirks;
     let c = o.pos.cell();

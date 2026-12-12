@@ -2359,6 +2359,9 @@ impl Session {
             Some(HudHit::Scroll(d)) if self.hud_at(p) == Some(HudHit::Scroll(d)) => {
                 self.hud_hit(HudHit::Scroll(d), b, false);
             }
+            Some(hit @ HudHit::Overdrive(_)) if self.hud_at(p) == Some(hit) => {
+                self.hud_hit(hit, b, false)
+            }
             Some(hit @ (HudHit::Tab(_) | HudHit::Cameo(_) | HudHit::Mode(_) | HudHit::Options)) => {
                 self.hud_hit(hit, b, mods.force_select)
             }
@@ -2442,6 +2445,12 @@ impl Session {
             return;
         }
         match hit {
+            HudHit::Overdrive(boost) => {
+                if b == Button::Left {
+                    self.play
+                        .issue(vec![glasnost_sim::orders::Order::Overdrive(boost)]);
+                }
+            }
             HudHit::Tab(i) => self.play.tab_click(i),
             HudHit::Cameo(n) => self.play.cameo_click(n, b, shift),
             HudHit::Scroll(d) => {
@@ -3283,6 +3292,23 @@ impl Session {
             Tool::Select => {
                 let sel = &self.play.selection;
                 let mods = self.mods;
+                if glasnost_sim::deathmatch::preparing(w) && !sel.is_empty() {
+                    let orders = targeting::click(w, local, sel, on, mods).orders;
+                    if !orders.is_empty()
+                        && orders
+                            .iter()
+                            .all(|o| !glasnost_sim::deathmatch::allows(w, local, o))
+                    {
+                        return Some((
+                            Offer::Action {
+                                action: targeting::Action::NoMove,
+                                in_range: false,
+                                shroud_moves: false,
+                            },
+                            false,
+                        ));
+                    }
+                }
                 if targeting::cursor_shows_arrow(w, sel, on) {
                     // spec: S-0214 claim 21 and Edge cases (quirks.berserk_action_cursor off: a berserk infantry or vehicle representative shows the arrow; the action and the click are unchanged)
                     Offer::BerserkArrow
@@ -4202,7 +4228,7 @@ impl Session {
         };
         let pointer = self.pointer;
         let hover = pointer.map(|p| self.ui.to_ui(p));
-        let (hud_list, targets) = if self.play.watching() {
+        let (hud_list, mut targets) = if self.play.watching() {
             // design: watch mode (lead request 2026-11-02, an extra not in the original): the watch panel in the sidebar's place
             let radar = self.radar.is_some().then_some(RADAR_IMAGE);
             watch::view(&self.watch_model(), self.ui.ui, radar, hover)
@@ -4214,6 +4240,15 @@ impl Session {
             hud::view(&model, self.ui.ui, Some(RADAR_IMAGE), hover)
         };
         ui.extend(hud_list);
+        if glasnost_sim::deathmatch::active(world) {
+            ui.extend(glasnost_ui::deathmatch::view(
+                world,
+                local,
+                lm,
+                hover,
+                &mut targets,
+            ));
+        }
         self.targets = targets;
         if self.paused {
             let speed = self.speed_offered().then(|| self.menu_speed());

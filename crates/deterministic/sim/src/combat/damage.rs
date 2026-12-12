@@ -364,7 +364,7 @@ pub fn apply(w: &mut World, target: ObjectId, hit: Hit) -> HitResult {
 /// death weapon keeps the rest of the hit as a frame and returns suspended.
 pub(crate) fn apply_in(w: &mut World, target: ObjectId, hit: Hit, chain: bool) -> Flow<HitResult> {
     // spec: S-0216 claim 8 (Removal before the groups: no object damages an idle test house's objects; design)
-    if w.of_idle_house(target) {
+    if w.of_idle_house(target) || crate::deathmatch::preparing(w) {
         return Flow::Done(HitResult::Unaffected);
     }
     let Flow::Done(result) = apply_hit(w, target, hit, chain) else {

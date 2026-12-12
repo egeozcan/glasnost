@@ -1111,6 +1111,11 @@ pub fn place_map_objects(w: &mut World, map: &Map, sandbox: bool) {
         for (n, p) in entries.iter().enumerate() {
             let fields = map.objects.fields(lk, n);
             let m = owner_of(w, &p.owner)
+                // Deathmatch gives every player exactly one builder regardless of map slots.
+                .filter(|&o| {
+                    !crate::deathmatch::active(w)
+                        || w.houses[usize::from(o.0)].role != crate::world::HouseRole::Player
+                })
                 .and_then(|o| type_index(&r, kind, &p.type_name).map(|t| (o, t)));
             // spec: S-0009 claims 27 and 40 (a structure dropped for a human owner gives no upgrade field)
             let human_dropped = kind == Kind::Building
