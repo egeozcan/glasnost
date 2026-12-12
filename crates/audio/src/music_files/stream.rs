@@ -68,7 +68,11 @@ impl WavSource for TrackStream {
             self.window.resize(size.min(self.len - offset), 0);
             self.file
                 .read_into(self.offset + offset as u64, &mut self.window)
-                .map_err(|_| Failure::Read)?;
+                .map_err(|_| {
+                    // A short read can overwrite part of the old window.
+                    self.window.clear();
+                    Failure::Read
+                })?;
             self.start = offset;
         }
         let at = offset - self.start;

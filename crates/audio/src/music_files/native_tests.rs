@@ -121,6 +121,25 @@ fn a_shortened_file_is_retried_and_a_bad_format_is_remembered() {
     assert!(matches!(files.clone().open(1), Load::Stream(..)));
 }
 
+// spec: S-0703 claims 8 and 8a. A partial read must not leave the next
+// window's samples cached at the header's offset.
+#[test]
+fn a_failed_refill_does_not_corrupt_a_later_header_read() {
+    let wav = Pcm::synthetic_tone(8000, 1, 100000, 40, 8000, 3).to_wav();
+    let fixture = Fixture::new("refill", &wav);
+    let Load::Stream(info, mut stream) = fixture.install(false).files.open(0) else {
+        panic!("expected a streamed track");
+    };
+    std::fs::write(&fixture.0, &wav[..70000]).unwrap();
+    let mut out = Vec::new();
+    assert!(info.decode_from(&mut stream, 8, &mut out).is_err());
+    std::fs::write(&fixture.0, &wav).unwrap();
+    assert_eq!(
+        glasnost_fmt::wav::WavInfo::parse_from(&mut stream).unwrap(),
+        info
+    );
+}
+
 // spec: S-0703 claim 12 (repeat only after the whole score track has
 // played out). Losing the file during a refill is not a completion.
 #[test]
