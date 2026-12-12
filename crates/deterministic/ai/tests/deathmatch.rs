@@ -366,3 +366,166 @@ fn three_players_stay_in_until_only_one_army_remains() {
         [(A, Verdict::Win), (B, Verdict::Loss), (c, Verdict::Loss)]
     );
 }
+
+#[test]
+fn formation_spread_cannot_push_the_outside_unit_past_the_truce_line() {
+    let mut g = game(1, false, [false, false]);
+    let home = dm::commander(&g.world, A).unwrap().home.unwrap();
+    let cell = |x| CellXY::new(home.x + x, home.y);
+    // spec: S-0213 claim 7 (the last actor leads a tie, the other spreads outwards)
+    let pair = [2, 1].map(|x| testkit::spawn(&mut g.world, Kind::Vehicle, "GUNNER", 0, cell(x), 0));
+    for actor in pair {
+        assert!(g.issue(
+            A,
+            Order::Behaviour {
+                actor,
+                behaviour: Behaviour::Move,
+                attack_move: false,
+                target: None,
+                dest: Some(Target::Cell(cell(dm::RADIUS)))
+            }
+        ));
+    }
+    g.step();
+    for actor in pair {
+        let Some(Target::Cell(dest)) = g.world.obj(actor).unwrap().dest else {
+            panic!("expected a staging move")
+        };
+        assert!(
+            dm::staging_cell(&g.world, A, dest),
+            "{dest:?} outside home {home:?}"
+        );
+    }
+}
+
+#[test]
+fn no_free_units_from_authored_player_slots() {
+    use glasnost_map::objects::{Placed, Unit};
+    let mut setup = fixture::setup(3);
+    let mut map = fixture::map();
+    map.objects.units.push(Unit {
+        placed: Placed {
+            key: b"0".to_vec(),
+            owner: b"Beta".to_vec(),
+            type_name: b"GUNNER".to_vec(),
+            health: 256,
+            cell: fixture::at(-5, 0),
+            facing: 0,
+            raw: Vec::new(),
+        },
+    });
+    let start = |s| {
+        Game::new(fixture::rules(), &map, "authored", fixture::catalogue(), s)
+            .unwrap()
+            .world
+    };
+    let standard = start(setup.clone());
+    let gunner = ty(&standard, Kind::Vehicle, "GUNNER");
+    let free = |w: &World| {
+        w.objects.values().any(|o| {
+            o.owner == Some(B)
+                && o.kind == gunner.kind
+                && o.type_index == gunner.index
+                && o.pos.cell() == fixture::at(-5, 0)
+        })
+    };
+    assert!(free(&standard));
+    dm::configure(&mut setup);
+    let w = start(setup);
+    assert!(!free(&w));
+    assert_eq!(w.objects.values().filter(|o| o.owner == Some(B)).count(), 1);
+}
+
+#[test]
+fn last_call_switches_to_the_affordable_line() {
+    // At equal enemy counts the vehicle line would normally get the boost.
+    let mut g = game(0, false, [true, false]);
+    run_to(&mut g, dm::LAST_CALL);
+    let troop = ty(&g.world, Kind::Infantry, "WALKER");
+    let tank = ty(&g.world, Kind::Vehicle, "GUNNER");
+    for t in [troop, tank] {
+        assert!(glasnost_ai::startable(&g.world, A, t));
+        production::cancel(&mut g.world, A, t, true);
+    }
+    let before = dm::armies(&g.world)[0];
+    g.world.houses[0].credits = production::price(&g.world, A, troop);
+    g.step();
+    assert_eq!(
+        dm::commander(&g.world, A).unwrap().boost,
+        Some(Boost::Infantry)
+    );
+    run_to(&mut g, dm::BELL - 1);
+    assert_eq!(dm::armies(&g.world)[0].infantry, before.infantry + 1);
+}
+
+#[test]
+fn hunt_ignores_a_closer_opponent_across_the_strait() {
+    let mut setup = fixture::setup(0);
+    setup.houses[1].ai = false;
+    dm::configure(&mut setup);
+    let mut g = Game::new(
+        fixture::rules(),
+        &fixture::map_strait(),
+        "strait",
+        fixture::catalogue(),
+        setup,
+    )
+    .unwrap();
+    let unit = testkit::spawn(
+        &mut g.world,
+        Kind::Infantry,
+        "WALKER",
+        0,
+        fixture::at(-6, 0),
+        0,
+    );
+    testkit::spawn(
+        &mut g.world,
+        Kind::Infantry,
+        "WALKER",
+        1,
+        fixture::at(6, 0),
+        0,
+    );
+    let reachable = fixture::at(-22, 0);
+    testkit::spawn(&mut g.world, Kind::Infantry, "WALKER", 1, reachable, 0);
+    g.world.tick = dm::BELL - 1;
+    g.step();
+    g.step();
+    assert_eq!(
+        g.world.obj(unit).unwrap().dest,
+        Some(Target::Cell(reachable))
+    );
+}
+
+#[test]
+fn release_on_the_final_build_tick_survives_without_factory_tether() {
+    let mut g = game(0, false, [true, true]);
+    run_to(&mut g, dm::LAST_CALL);
+    let troop = ty(&g.world, Kind::Infantry, "WALKER");
+    production::cancel(&mut g.world, A, troop, true);
+    production::build(&mut g.world, A, troop);
+    // S-0411 claim 9. Finish one tick before the last release opportunity.
+    let item = g
+        .world
+        .econ
+        .lines
+        .lines
+        .iter_mut()
+        .filter(|l| l.house == A)
+        .filter_map(|l| l.item.as_mut())
+        .find(|i| i.t == troop)
+        .unwrap();
+    item.progress = production::STEPS - 1;
+    item.due = dm::BELL - 2;
+    let id = item.object;
+    g.world.tick = dm::BELL - 2;
+    g.step();
+    assert!(!g.world.obj(id).unwrap().on_map);
+    g.step();
+    let unit = g.world.obj(id).unwrap();
+    assert!(unit.on_map);
+    assert_eq!(unit.contact, None);
+    assert!(unit.econ.exit.is_none());
+    assert!(g.issue(A, Order::Stop { actor: id }));
+}

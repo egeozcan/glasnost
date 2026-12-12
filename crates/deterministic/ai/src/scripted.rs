@@ -383,7 +383,7 @@ fn plays(w: &World, t: TypeRef, role: Role) -> bool {
 /// gattling type with a weapon in its stage slots (S-0609 Terms: its
 /// weapons are the slot list, often with no primary weapon set).
 pub(crate) fn armed(u: &glasnost_sim::rules::UnitRules) -> bool {
-    u.primary.is_some() || (u.combat.gattling && u.combat.slots[0].is_some())
+    u.armed()
 }
 
 /// Whether the house sends units of type `t` alone and loses them on use:
@@ -3051,7 +3051,7 @@ impl Script {
     /// that region to the goal, the first in cell order on equal distance,
     /// as a person sends ships to the water off an enemy base. `near`
     /// keeps the answers of one wave by zone and region.
-    fn reachable(
+    pub(crate) fn reachable(
         &self,
         w: &World,
         id: ObjectId,

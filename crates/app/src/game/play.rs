@@ -866,7 +866,11 @@ impl Play {
             matches!(o, Order::GuardSpot { actor, .. }
                 if w.obj(*actor).is_some_and(|b| b.kind == glasnost_sim::rules::Kind::Building))
         });
-        if self.issue(r.orders.clone()) > 0 && rally {
+        let issued = self.issue(r.orders.clone());
+        if issued == 0 && glasnost_sim::deathmatch::preparing(&self.game.world) {
+            return;
+        }
+        if issued > 0 && rally {
             self.cues.push(UiCue::RallySet);
         }
         // spec: S-0214 claim 30 (the marker is click feedback on the clicking person's screen, at the input cell, not the destination claim 11 may choose)

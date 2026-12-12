@@ -491,6 +491,12 @@ pub fn apply_pending(w: &mut World) {
                 // spec: S-0107 r46 claim 11, Changes of target (an earlier change settled first)
                 crate::infantry::watch_test(w, a);
             }
+            // The common cell was checked at issue. A formation offset
+            // outside the Deathmatch home zone must keep that common cell.
+            let d = d.filter(|dest| {
+                !crate::deathmatch::preparing(w)
+                    || matches!(*dest, Target::Cell(c) if crate::deathmatch::staging_cell(w, house, c))
+            });
             apply_behaviour(w, o, d);
             if let Some(a) = actor {
                 // spec: S-0215 r118 claim 11 (Other endings: a change of target by an order, at once) and S-0107 r46 claim 11, Changes of target (its request)

@@ -2125,3 +2125,31 @@ fn s0507_claim_6a_a_firing_parasite_is_lost_as_a_destination() {
     assert!(!w.obj(p).unwrap().on_map, "void: still on the map");
     assert_eq!(w.obj(h).unwrap().dest, None, "the holder lost it");
 }
+
+/// Deathmatch survival follows a live fighter through S-0614 claims 1 and 3.
+#[test]
+fn deathmatch_last_drone_survives_the_shot_and_takes_overtime_damage() {
+    use glasnost_sim::deathmatch as dm;
+    let mut w = game();
+    w.econ.settings.mode = dm::Mode::Deathmatch(vec![Default::default(); w.houses.len()]);
+    w.tick = dm::BELL;
+    let host = spawn(&mut w, Kind::Vehicle, "BUGGY", 1, cell(2, 0), 0);
+    spawn(&mut w, Kind::Vehicle, "DRONE", 1, cell(7, 4), 0);
+    let p = spawn(&mut w, Kind::Vehicle, "DRONE", 0, cell(0, 0), 64);
+    assert!(fire::shot(&mut w, p, 0, Target::Object(host)));
+    assert!(!w.obj(p).unwrap().on_map);
+    assert_eq!(dm::armies(&w)[0].total(), 1);
+    for _ in 0..50 {
+        if parasite::host_of(&w, p).is_some() {
+            break;
+        }
+        testkit::run(&mut w, 1);
+    }
+    assert_eq!(parasite::host_of(&w, p), Some(host));
+    assert_eq!(dm::armies(&w)[0].total(), 1);
+    let before = health(&w, p);
+    w.tick = dm::OVERTIME - 1;
+    testkit::run(&mut w, 1);
+    assert_eq!(health(&w, p), before - 5);
+    assert!(!w.houses[0].econ.result.defeated);
+}

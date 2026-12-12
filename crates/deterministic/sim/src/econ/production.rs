@@ -1001,13 +1001,12 @@ pub fn part(w: &mut World) {
         // deadline, including for a job that was already running.
         let steps = crate::deathmatch::steps(w, house, item.t.kind);
         for _ in 0..steps {
-            let item = w.econ.lines.lines[li].item.as_ref().unwrap();
-            let k = item.progress + 1;
-            let x = payment(k, item.owed);
             let credits = available_credits(w, house);
             let Some(item) = w.econ.lines.lines[li].item.as_mut() else {
-                continue;
+                break;
             };
+            let k = item.progress + 1;
+            let x = payment(k, item.owed);
             // spec: S-0403 State and ordering (the next step or retry is due R ticks later, with the R in force)
             item.due = tick + item.period;
             // spec: S-0404 claim 4 (the step is refused when xₖ > A, a signed comparison; no partial payment)
@@ -1018,11 +1017,11 @@ pub fn part(w: &mut World) {
             item.waiting = false;
             item.owed -= x;
             item.progress = k;
-            if item.done() {
+            let done = item.done();
+            if done {
                 // spec: S-0404 claim 7 (at step 54 the item is done)
                 item.done_tick = Some(tick);
             }
-            let done = item.done();
             pay(w, house, x);
             if done {
                 break;

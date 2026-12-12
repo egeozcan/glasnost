@@ -176,7 +176,7 @@ pub fn in_roster(w: &World, t: TypeRef) -> bool {
             matches!(
                 u.locomotor,
                 Locomotor::Drive | Locomotor::Walk | Locomotor::Teleport | Locomotor::Hover
-            ) && (u.primary.is_some() || u.combat.gattling && u.combat.slots[0].is_some())
+            ) && u.armed()
                 && !u.harvester
                 && !u.engineer
                 && !u.vehicle_thief
@@ -189,9 +189,20 @@ pub fn in_roster(w: &World, t: TypeRef) -> bool {
     }
 }
 
-/// What counts as a surviving unit. Production objects are never on the map.
+/// An on-map fighter the AI can command or target.
 pub fn fighter(w: &World, o: &Object) -> bool {
-    o.on_map
+    o.on_map && surviving(w, o)
+}
+
+fn surviving(w: &World, o: &Object) -> bool {
+    // spec: S-0507 and S-0614 claims 1, 3 and 21 (riders, carriers and hosts).
+    // An unplaced production item or a stranded parasite is not in play.
+    let in_play = o.on_map
+        || o.transport.riding.is_some()
+        || o.parasite.as_ref().is_some_and(|p| {
+            p.host.is_some() || p.carrier.is_some_and(|id| w.projectiles.contains_key(&id))
+        });
+    in_play
         && o.health > 0
         && matches!(o.kind, Kind::Vehicle | Kind::Infantry)
         && o.owner.is_some_and(|h| player(w, h))
@@ -207,7 +218,7 @@ pub fn fighter(w: &World, o: &Object) -> bool {
 /// Count the fielded forces in house order, with an empty entry for non-players.
 pub fn armies(w: &World) -> Vec<Army> {
     let mut counts = vec![Army::default(); w.houses.len()];
-    for o in w.objects.values().filter(|o| fighter(w, o)) {
+    for o in w.objects.values().filter(|o| surviving(w, o)) {
         let a = &mut counts[usize::from(o.owner.unwrap().0)];
         if o.kind == Kind::Infantry {
             a.infantry += 1;
@@ -299,13 +310,36 @@ pub fn steps(w: &World, h: HouseId, kind: Kind) -> i32 {
     1 + i32::from(boosted)
 }
 
-fn demolish(w: &mut World) {
-    // Drop queues before factories so a factory-loss event cannot restart
-    // an item, refund it or release a done unit into the final army.
-    for line in std::mem::take(&mut w.econ.lines.lines) {
-        if let Some(item) = line.item {
-            production::delete_item_object(w, item.object);
+// Drop queues before factories so a factory-loss event cannot restart
+// an item, refund it or release a done unit into the final army.
+fn drop_production(w: &mut World, house: Option<HouseId>) {
+    let mut items = Vec::new();
+    w.econ.lines.lines.retain(|line| {
+        if house.is_some_and(|h| h != line.house) {
+            return true;
         }
+        if let Some(item) = &line.item {
+            items.push(item.object);
+        }
+        false
+    });
+    for id in items {
+        production::delete_item_object(w, id);
+    }
+}
+
+fn demolish(w: &mut World) {
+    drop_production(w, None);
+    // Units released on the very last tick are already fielded. End their
+    // factory contacts without inflicting building-death damage.
+    let leaving: Vec<_> = w
+        .objects
+        .values()
+        .filter(|o| o.econ.exit.is_some())
+        .map(|o| o.id)
+        .collect();
+    for id in leaving {
+        crate::econ::release::report(w, id);
     }
     let ids: Vec<_> = w
         .objects
@@ -353,7 +387,7 @@ fn pulse(w: &mut World, tick: i32) {
     let hits: Vec<_> = w
         .objects
         .values()
-        .filter(|o| fighter(w, o))
+        .filter(|o| surviving(w, o))
         .filter_map(|o| {
             let max = w.rules().unit(o.kind, o.type_index)?.strength;
             // nocite: Deathmatch overtime, round up each twentieth
@@ -404,6 +438,7 @@ pub(crate) fn end_tick(w: &mut World) {
             r.doomed = false;
             r.defeated = true;
             radar::on_defeat(w, h);
+            drop_production(w, Some(h));
             let gone: Vec<_> = w
                 .objects
                 .values()

@@ -97,6 +97,18 @@ pub(crate) fn think(w: &World, h: HouseId, seed: u32) -> Vec<Order> {
         }
     }
 
+    // A line is only useful if an affordable unit can get out in time.
+    let can_train = |t: TypeRef, cash: i32, boost: Option<Boost>| {
+        let steps = 1 + i32::from(boost.is_some_and(|b| b.kind() == t.kind));
+        available(t)
+            && production::price(w, h, t) <= cash
+            && !scripted::spent_alone(w, t)
+            && dm::in_roster(w, t)
+            && w.tick
+                + production::period(w, h, t) * (production::STEPS / steps)
+                + scripted::THINK_PERIOD
+                < dm::BELL
+    };
     let mut boost = seat.boost;
     if w.tick >= dm::LAST_CALL && boost.is_none() {
         let mut infantry = 0;
@@ -112,13 +124,25 @@ pub(crate) fn think(w: &World, h: HouseId, seed: u32) -> Vec<Order> {
                 vehicles += s.snapshot.vehicles;
             }
         }
-        let pick = if has(veh) && (infantry >= vehicles || !has(inf)) {
-            Boost::Vehicles
+        let options = if infantry >= vehicles {
+            [Boost::Vehicles, Boost::Infantry]
         } else {
-            Boost::Infantry
+            [Boost::Infantry, Boost::Vehicles]
         };
-        out.push(Order::Overdrive(pick));
-        boost = Some(pick);
+        boost = options.into_iter().find(|&pick| {
+            lines()
+                .filter_map(|l| l.item.as_ref())
+                .any(|i| i.t.kind == pick.kind() && i.running() && !i.waiting)
+                || me
+                    .econ
+                    .tech
+                    .taken_up
+                    .iter()
+                    .any(|&t| t.kind == pick.kind() && can_train(t, cash, Some(pick)))
+        });
+        if let Some(pick) = boost {
+            out.push(Order::Overdrive(pick));
+        }
     }
     // nocite: keep one fifth back for last call rather than locking up every credit
     if w.tick < dm::LAST_CALL {
@@ -149,17 +173,7 @@ pub(crate) fn think(w: &World, h: HouseId, seed: u32) -> Vec<Order> {
             .taken_up
             .iter()
             .copied()
-            .filter(|&t| {
-                t.kind == kind
-                    && available(t)
-                    && production::price(w, h, t) <= cash
-                    && !scripted::spent_alone(w, t)
-                    && dm::in_roster(w, t)
-                    && w.tick
-                        + production::period(w, h, t) * (production::STEPS / dm::steps(w, h, kind))
-                        + scripted::THINK_PERIOD
-                        < dm::BELL
-            })
+            .filter(|&t| t.kind == kind && can_train(t, cash, boost))
             .collect();
         if candidates.is_empty() {
             continue;
@@ -205,16 +219,21 @@ fn deploy_order(w: &World, h: HouseId, actor: ObjectId) -> Option<Order> {
 fn hunt(w: &World, script: &Script) -> Vec<Order> {
     let targets = script.seen_enemies_where(w, |o| dm::fighter(w, o));
     let mut out = Vec::new();
+    let mut near = std::collections::BTreeMap::new();
     for actor in script.own(w) {
         let Some(o) = w.obj(actor) else { continue };
         if !dm::fighter(w, o) || !idle(w, actor) {
             continue;
         }
+        let region = script.reach_region(w, actor);
         if let Some(&(_, c)) = targets
             .iter()
-            .filter(|&&(id, _)| scripted::can_attack(w, actor, id))
+            .filter(|&&(id, c)| {
+                scripted::can_attack(w, actor, id) && script.reaches(w, actor, region, id, c)
+            })
             .min_by_key(|&&(_, p)| dist2(o.pos.cell(), p))
         {
+            let c = script.reachable(w, actor, c, near.entry(c).or_default());
             out.push(Order::Behaviour {
                 actor,
                 behaviour: Behaviour::Move,

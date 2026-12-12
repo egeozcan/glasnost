@@ -26,11 +26,15 @@ fn forecast(w: &World, h: HouseId) -> (usize, usize) {
         }
         let Some(i) = &l.item else { continue };
         total += 1 + l.queue.len();
-        if !i.running() || i.waiting {
-            continue;
-        }
         let speed = dm::steps(w, h, i.t.kind);
-        let mut eta = i.due + ((STEPS - i.progress - 1) / speed) * i.period + 1;
+        let mut eta = if i.done_tick == Some(w.tick - 1) {
+            // S-0411 claim 9. Release is due this tick, before the next job.
+            w.tick
+        } else if i.running() && !i.waiting {
+            i.due + ((STEPS - i.progress - 1) / speed) * i.period + 1
+        } else {
+            continue;
+        };
         if eta >= dm::BELL {
             continue;
         }

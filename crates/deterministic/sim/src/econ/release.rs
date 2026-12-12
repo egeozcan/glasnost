@@ -1585,7 +1585,7 @@ pub fn restore(w: &mut World, id: ObjectId) -> bool {
 
 /// The clear report of a tethered unit: its contact with K and the tether
 /// end (S-0417 claims 7 and 10). Returns the factory.
-fn report(w: &mut World, id: ObjectId) -> Option<ObjectId> {
+pub(crate) fn report(w: &mut World, id: ObjectId) -> Option<ObjectId> {
     let o = w.obj_mut(id)?;
     let e = o.econ.exit.take()?;
     // spec: S-0417 claim 7 (the report ends contact and the tether)
