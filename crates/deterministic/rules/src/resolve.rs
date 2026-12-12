@@ -547,16 +547,35 @@ fn overlay_members<'a>(
     path: &mut Path,
 ) {
     let mut at = KeyIndex::of(base_members, own_members.clone());
+    // Many parents can add one field each to the same nested object.
+    // Keep those overlays in encounter order by destination slot, so the
+    // nested object also gets one index and one compaction pass (#539).
+    let mut nested = BTreeMap::<usize, Vec<&[Member]>>::new();
     // design: perf (#539) a member `null` removes is marked here and all are dropped in one pass at the end, in order, as removing each at once left them
     let mut gone: Vec<bool> = vec![false; base_members.len()];
     for om in own_members {
         path.push(om.key.clone());
         match at.find_live(base_members, &gone, &om.key) {
             Some(i) if matches!(om.value.value, Value::Null) => {
+                nested.remove(&i);
                 gone[i] = true;
                 at.removed(&om.key, i);
             }
-            Some(i) => overlay(&mut base_members[i].value, &om.value, path),
+            Some(i) => {
+                let base = &mut base_members[i].value;
+                if matches!(at, KeyIndex::Indexed { .. })
+                    && let (Value::Object(_), Value::Object(fields)) =
+                        (&base.value, &om.value.value)
+                    && !is_set_field(path)
+                {
+                    nested.entry(i).or_default().push(fields);
+                } else {
+                    // Replacement discards any pending object fields. Set
+                    // operations always run immediately against the list.
+                    nested.remove(&i);
+                    overlay(base, &om.value, path);
+                }
+            }
             None if matches!(om.value.value, Value::Null) => {}
             // nocite: our own rules format (PLAN.md 4.6, #328): a new member is overlaid on nothing, so a set operation becomes its list before heirs see it
             None => {
@@ -573,6 +592,14 @@ fn overlay_members<'a>(
             }
         }
         path.pop();
+    }
+    for (i, layers) in nested {
+        let member = &mut base_members[i];
+        if let Value::Object(fields) = &mut member.value.value {
+            path.push(member.key.clone());
+            overlay_members(fields, layers.iter().copied().flatten(), path);
+            path.pop();
+        }
     }
     if gone.contains(&true) {
         let mut i = 0;
@@ -911,11 +938,25 @@ mod tests {
     #[test]
     fn wide_merges_and_overlays_match_one_member_at_a_time() {
         let fields = (0..64).map(|i| (format!("f{i}"), jsonc::integer(i)));
-        let duplicate = || ("dup".to_owned(), jsonc::integer(9));
+        let duplicate = |value| ("dup".to_owned(), jsonc::integer(value));
         let remove = || ("dup".to_owned(), jsonc::parse("null").unwrap());
-        let full = jsonc::object([duplicate()].into_iter().chain(fields).chain([duplicate()]));
+        let full = jsonc::object(
+            [duplicate(1)]
+                .into_iter()
+                .chain(fields)
+                .chain([duplicate(2)]),
+        );
+        let mut once = full.clone();
+        let single_removal = jsonc::object(
+            [remove()]
+                .into_iter()
+                .chain((0..64).map(|i| (format!("f{i}"), jsonc::integer(i)))),
+        );
+        overlay(&mut once, &single_removal, &mut Vec::new());
+        assert_eq!(once.get("dup"), Some(&jsonc::integer(2)));
+        assert_eq!(once.members().unwrap().last().unwrap().key, "dup");
         let incoming = jsonc::object(
-            [remove(), duplicate(), remove(), remove(), duplicate()]
+            [remove(), duplicate(3), remove(), remove(), duplicate(4)]
                 .into_iter()
                 .chain((0..64).rev().map(|i| {
                     let value = if i % 2 == 0 {
@@ -946,6 +987,40 @@ mod tests {
             assert_eq!(merged.finish(), scanned.finish());
             assert_eq!(overlaid, expected);
         }
+    }
+
+    // nocite: our own rules format (PLAN.md 4.6, #539)
+    #[test]
+    fn nested_overlays_preserve_order_and_drop_superseded_fields() {
+        let mut layer = String::from(r#"{"objects":{"#);
+        for i in 0..32 {
+            let reset = match i {
+                0..16 => r#"{"early":true}"#,
+                16 => "0",
+                _ => r#"{"late":true}"#,
+            };
+            layer.push_str(&format!(
+                r#""^p{i}":{{"nested":{{"f{i}":{i},"shared":{i}}},"reset":{reset},"owners":["o{i}"]}},"#
+            ));
+        }
+        layer.push_str(r#""child":{"nested":{"f0":null},"owners":{"+":["last"]},"inherits":["#);
+        for i in 0..32 {
+            layer.push_str(&format!(r#""^p{i}","#));
+        }
+        layer.push_str("]}}}");
+        let (tree, _) = resolve(&[&layer]);
+        let child = at(&tree, &["objects", "child"]).unwrap();
+        assert!(at(child, &["reset", "early"]).is_none());
+        assert!(at(child, &["reset", "late"]).is_some());
+        let nested = child.get("nested").unwrap();
+        assert_eq!(nested.members().unwrap().len(), 32);
+        assert_eq!(nested.members().unwrap()[0].key, "shared");
+        assert_eq!(render_value(nested.get("shared").unwrap()), "31");
+        assert!(nested.get("f0").is_none());
+        assert_eq!(
+            render_value(child.get("owners").unwrap()),
+            r#"["o31", "last"]"#
+        );
     }
 
     // nocite: our own rules format (PLAN.md 4.6, #539)
