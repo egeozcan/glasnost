@@ -5,9 +5,8 @@
 //! battlefield image; the battlefield itself is composed on the CPU here
 //! ([`Session::map_rgba`]) or on the GPU by the client from the same scene.
 //!
-//! The canonical world is the one in `play.game`; the live drawing state
-//! keeps a copy of the same start (both are `load::new_game` of one setup)
-//! and borrows the canonical world by swapping it in for each call that
+//! The loader's world moves into `play.game`. The live drawing state
+//! borrows it by swapping it in for each call that
 //! reads it ([`Session::with_live`]).
 
 use glasnost_rules::layers::Layers;
@@ -618,26 +617,14 @@ impl Session {
         // The game view draws art only: no debug markers for what has none.
         live.set_debug_markers(false);
         let setup: GameSetup = live.setup.clone();
-        let catalogue = live
-            .world
-            .catalogue
-            .clone()
-            .ok_or("the game has no tile catalogue")?;
-        let game = Game::new(
-            live.rules.clone(),
-            &loaded.map,
-            &map_id,
-            catalogue,
-            setup.clone(),
-        )
-        .map_err(|e| format!("the game did not start: {e}"))?;
-        debug_assert_eq!(
-            glasnost_sim::save::state_hash(&game.world),
-            glasnost_sim::save::state_hash(&live.world),
-            "the drawn copy and the game start alike"
-        );
-        // design: render (#149): the drawing's own start world is not read again
-        hollow(&mut live.world);
+        if live.world.catalogue.is_none() {
+            return Err("the game has no tile catalogue".into());
+        }
+        // design: perf (#557): the loader has already run the setup and
+        // all its draws (S-0009, S-0202). Hand that start to the AI once.
+        let empty = placeholder(&live.world);
+        let world = std::mem::replace(&mut live.world, empty);
+        let game = Game::from_start(world, &loaded.map, &map_id, setup.clone());
         // The same choice the loader made for the walls' colour (#94).
         let local = live::local_of(
             &setup,
@@ -4679,121 +4666,104 @@ async fn read_icons(
     (out, alt)
 }
 
-/// Empties the live drawing's own world of what a game's world holds in
-/// bulk (objects, houses, cells, economy, regions and the rest of the
-/// play), keeping its rules and tile catalogue.
-///
-/// design: render (#149): the session's live drawing reads its world only
-/// inside [`Session::with_live`], with the game's world swapped in; outside
-/// that call its own world is a placeholder that nothing reads. The copy
-/// the loader started it with (the same start as the game's, checked in a
-/// debug build) is therefore dropped once the game is made, which frees
-/// about the memory of a second world for the whole game.
-///
-/// Every field is named, with no rest pattern, so a field added to the
-/// world does not build here until it is sorted into the emptied or the
-/// kept ones (render batch R13).
-fn hollow(w: &mut glasnost_sim::world::World) {
-    let glasnost_sim::world::World {
-        // Kept: one number, flag or seed each, the map's small facts, and the
-        // rules and tile catalogue the drawing's own world goes on holding.
-        tick: _,
-        rng: _,
-        map_rng: _,
-        game_speed: _,
-        next_id: _,
-        orders_blocked_through: _,
-        acquisitions: _,
-        theater: _,
-        map_flags: _,
-        pathfinder: _,
-        rules: _,
-        catalogue: _,
-        census: _,
-        after_turn_pass: _,
-        trace: _,
-        // Emptied: everything the game holds in bulk.
-        houses,
-        objects,
-        update,
-        cells,
-        projectiles,
-        scaled_spawn_delay,
-        flying,
-        spawned,
-        effects,
-        notes,
-        econ,
-        cloak,
-        sw,
-        temporal,
-        mind,
-        crates,
-        strike,
-        radiation,
-        gas,
-        waves,
-        pieces,
-        discs,
-        walkers,
-        mutation,
-        drain,
-        routes,
-        domination,
-        depot_anims,
-        anims,
-        lighting,
-        triggers,
-        start_marks,
-        jump_slots,
-        threat,
-        leftovers,
-        regions,
-        scratch,
-        locomotion_under_way,
-        death_chain,
-    } = w;
-    *houses = Vec::new();
-    *objects = BTreeMap::new();
-    *update = Default::default();
-    *cells = glasnost_sim::cells::Cells::new(glasnost_map::CellGrid::new(
-        glasnost_map::Footprint::new(0, 0, [0; 4]),
-    ));
-    *projectiles = BTreeMap::new();
-    *scaled_spawn_delay = BTreeMap::new();
-    *flying = Default::default();
-    *spawned = Default::default();
-    *effects = Vec::new();
-    *notes = Vec::new();
-    *econ = Default::default();
-    *cloak = Default::default();
-    *sw = Default::default();
-    *temporal = Default::default();
-    *mind = Default::default();
-    *crates = Default::default();
-    *strike = Default::default();
-    *radiation = Default::default();
-    *gas = Default::default();
-    *waves = BTreeMap::new();
-    *pieces = BTreeMap::new();
-    *discs = Vec::new();
-    *walkers = BTreeMap::new();
-    *mutation = Default::default();
-    *drain = Default::default();
-    *routes = Default::default();
-    *domination = Default::default();
-    *depot_anims = Default::default();
-    *anims = Default::default();
-    *lighting = Default::default();
-    *triggers = Default::default();
-    *start_marks = None;
-    *jump_slots = BTreeMap::new();
-    *threat = Default::default();
-    *leftovers = BTreeMap::new();
-    *regions = Default::default();
-    *scratch = Default::default();
-    *locomotion_under_way = Vec::new();
-    *death_chain = Default::default();
+/// The drawing uses the game's world only inside [`Session::with_live`].
+/// Leave it the same small placeholder between swaps (#149), without
+/// constructing or cloning a second populated world (#557).
+fn placeholder(w: &glasnost_sim::world::World) -> glasnost_sim::world::World {
+    glasnost_sim::world::World {
+        tick: w.tick,
+        rng: w.rng.clone(),
+        map_rng: w.map_rng.clone(),
+        game_speed: w.game_speed,
+        next_id: w.next_id,
+        orders_blocked_through: w.orders_blocked_through,
+        acquisitions: w.acquisitions,
+        theater: w.theater,
+        map_flags: w.map_flags,
+        pathfinder: w.pathfinder,
+        rules: w.rules.clone(),
+        catalogue: w.catalogue.clone(),
+        census: None,
+        after_turn_pass: false,
+        trace: Default::default(),
+        houses: Default::default(),
+        objects: Default::default(),
+        update: Default::default(),
+        cells: glasnost_sim::cells::Cells::new(glasnost_map::CellGrid::new(
+            glasnost_map::Footprint::new(0, 0, [0; 4]),
+        )),
+        projectiles: Default::default(),
+        scaled_spawn_delay: Default::default(),
+        flying: Default::default(),
+        spawned: Default::default(),
+        effects: Default::default(),
+        notes: Default::default(),
+        econ: Default::default(),
+        cloak: Default::default(),
+        sw: Default::default(),
+        temporal: Default::default(),
+        mind: Default::default(),
+        crates: Default::default(),
+        strike: Default::default(),
+        radiation: Default::default(),
+        gas: Default::default(),
+        waves: Default::default(),
+        pieces: Default::default(),
+        discs: Default::default(),
+        walkers: Default::default(),
+        mutation: Default::default(),
+        drain: Default::default(),
+        routes: Default::default(),
+        domination: Default::default(),
+        depot_anims: Default::default(),
+        anims: Default::default(),
+        lighting: Default::default(),
+        triggers: Default::default(),
+        start_marks: Default::default(),
+        jump_slots: Default::default(),
+        threat: Default::default(),
+        leftovers: Default::default(),
+        regions: Default::default(),
+        scratch: Default::default(),
+        locomotion_under_way: Default::default(),
+        death_chain: Default::default(),
+    }
+}
+
+/// spec: S-0009, S-0202, S-0412. The same setup, seeds, initial seats
+/// and replay as a fresh game, including after both AIs start thinking.
+#[cfg(test)]
+#[test]
+fn assembly_moves_the_loaders_world_and_keeps_the_same_game() {
+    use glasnost_ai::fixture;
+    let setup = fixture::setup(7);
+    let loaded = Loaded::bare(
+        fixture::map(),
+        fixture::rules(),
+        fixture::catalogue(),
+        &setup,
+    )
+    .unwrap();
+    let live = loaded.live.as_ref().unwrap();
+    let houses = live.world.houses.as_ptr();
+    let mut reference = Game::new(
+        live.rules.clone(),
+        &loaded.map,
+        "synthetic",
+        live.world.catalogue_arc(),
+        setup,
+    )
+    .unwrap();
+    let mut session = Session::bare(loaded, "synthetic".into(), None).unwrap();
+    let game = &mut session.play.game;
+    assert_eq!(game.world.houses.as_ptr(), houses);
+    assert_eq!(game.save(), reference.save());
+    for _ in 0..32 {
+        game.step();
+        reference.step();
+    }
+    assert_eq!(game.state_hash(), reference.state_hash());
+    assert_eq!(game.save(), reference.save());
 }
 
 /// The parts of the battlefield rectangle `m`, showing world pixels from
