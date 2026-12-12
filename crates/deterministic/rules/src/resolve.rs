@@ -10,6 +10,7 @@
 //! words mean nothing special anywhere else.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Bound::{Included, Unbounded};
 
 use crate::jsonc::{self, Member, Node, Span, Value};
 
@@ -81,7 +82,7 @@ impl Provenance {
         prefix: &'a [String],
     ) -> impl Iterator<Item = (&'a Path, &'a [Origin])> {
         self.entries
-            .range(prefix.to_vec()..)
+            .range::<[String], _>((Included(prefix), Unbounded))
             .take_while(move |(p, _)| p.starts_with(prefix))
             .map(|(p, o)| (p, o.as_slice()))
     }
@@ -96,26 +97,31 @@ impl Provenance {
         self.entries.is_empty()
     }
 
-    fn copy_below(&mut self, from: &[String], to: &[String], parent: &str) {
-        let copied: Vec<(Path, Vec<Origin>)> = self
-            .below(from)
-            .map(|(p, o)| {
-                let mut q = to.to_vec();
-                q.extend_from_slice(&p[from.len()..]);
-                let o = o
-                    .iter()
-                    .map(|x| Origin {
-                        event: Event::Inherited(parent.to_owned()),
-                        ..x.clone()
-                    })
-                    .collect();
-                (q, o)
-            })
-            .collect();
-        for (q, mut o) in copied {
-            let own = self.entries.remove(&q).unwrap_or_default();
-            o.extend(own);
-            self.entries.insert(q, o);
+    /// Each parent used to prepend its whole history, moving all previous
+    /// entries again. Collect those blocks in their final order, then append
+    /// each path's own history just once (#539).
+    fn inherit(&mut self, to: &[String], parents: &[String]) {
+        let mut inherited = BTreeMap::<Path, Vec<Origin>>::new();
+        for parent in parents.iter().rev() {
+            let from = [to[0].clone(), parent.clone()];
+            for (path, origins) in self.below(&from) {
+                let dest = to.iter().chain(&path[from.len()..]).cloned().collect();
+                inherited
+                    .entry(dest)
+                    .or_default()
+                    .extend(origins.iter().map(|o| Origin {
+                        layer: o.layer.clone(),
+                        file: o.file.clone(),
+                        line: o.line,
+                        event: Event::Inherited(parent.clone()),
+                        detail: o.detail.clone(),
+                    }));
+            }
+        }
+        for (path, mut history) in inherited {
+            let own = self.entries.entry(path).or_default();
+            history.append(own);
+            *own = history;
         }
     }
 }
@@ -473,7 +479,7 @@ fn merge(target: &mut Node, patch: &Node, path: &mut Path, ctx: &mut Ctx) {
         ctx.record_leaves(patch, path);
         return;
     };
-    let mut at = KeyIndex::of(target_members, patch_members.len());
+    let mut at = KeyIndex::of(target_members, patch_members.iter());
     for pm in patch_members {
         path.push(pm.key.clone());
         let Value::Object(target_members) = &mut target.value else {
@@ -527,46 +533,48 @@ fn overlay(base: &mut Node, own: &Node, path: &mut Path) {
         *base = list_node(&op.apply(&list));
         return;
     }
-    let (Value::Object(own_members), Value::Object(_)) = (&own.value, &base.value) else {
+    let (Value::Object(own_members), Value::Object(base_members)) = (&own.value, &mut base.value)
+    else {
         *base = own.clone();
         return;
     };
-    let Value::Object(base_members) = &base.value else {
-        return;
-    };
-    let mut at = KeyIndex::of(base_members, own_members.len());
+    overlay_members(base_members, own_members.iter(), path);
+}
+
+fn overlay_members<'a>(
+    base_members: &mut Vec<Member>,
+    own_members: impl Iterator<Item = &'a Member> + Clone,
+    path: &mut Path,
+) {
+    let mut at = KeyIndex::of(base_members, own_members.clone());
     // design: perf (#539) a member `null` removes is marked here and all are dropped in one pass at the end, in order, as removing each at once left them
     let mut gone: Vec<bool> = vec![false; base_members.len()];
     for om in own_members {
         path.push(om.key.clone());
-        if let Value::Object(base_members) = &mut base.value {
-            match at.find_live(base_members, &gone, &om.key) {
-                Some(i) if matches!(om.value.value, Value::Null) => {
-                    gone[i] = true;
-                    at.removed(base_members, &gone, i);
-                }
-                Some(i) => overlay(&mut base_members[i].value, &om.value, path),
-                None if matches!(om.value.value, Value::Null) => {}
-                // nocite: our own rules format (PLAN.md 4.6, #328): a new member is overlaid on nothing, so a set operation becomes its list before heirs see it
-                None => {
-                    let mut value = empty_object();
-                    overlay(&mut value, &om.value, path);
-                    value.span = om.value.span;
-                    at.pushed(&om.key, base_members.len());
-                    gone.push(false);
-                    base_members.push(Member {
-                        key: om.key.clone(),
-                        key_span: om.key_span,
-                        value,
-                    });
-                }
+        match at.find_live(base_members, &gone, &om.key) {
+            Some(i) if matches!(om.value.value, Value::Null) => {
+                gone[i] = true;
+                at.removed(&om.key, i);
+            }
+            Some(i) => overlay(&mut base_members[i].value, &om.value, path),
+            None if matches!(om.value.value, Value::Null) => {}
+            // nocite: our own rules format (PLAN.md 4.6, #328): a new member is overlaid on nothing, so a set operation becomes its list before heirs see it
+            None => {
+                let mut value = empty_object();
+                overlay(&mut value, &om.value, path);
+                value.span = om.value.span;
+                at.pushed(&om.key, base_members.len());
+                gone.push(false);
+                base_members.push(Member {
+                    key: om.key.clone(),
+                    key_span: om.key_span,
+                    value,
+                });
             }
         }
         path.pop();
     }
-    if gone.contains(&true)
-        && let Value::Object(base_members) = &mut base.value
-    {
+    if gone.contains(&true) {
         let mut i = 0;
         base_members.retain(|_| {
             i += 1;
@@ -578,37 +586,45 @@ fn overlay(base: &mut Node, own: &Node, path: &mut Path) {
 /// Where each key stands among an object's members, the first of equal
 /// keys, as a scan from the front finds it.
 // design: perf (#539) an index for large merges, where a scan per incoming member was quadratic; small objects are scanned as before
-struct KeyIndex(Option<BTreeMap<String, usize>>);
+enum KeyIndex {
+    Scan,
+    Indexed {
+        first: BTreeMap<String, usize>,
+        // Only programmatically built objects can have duplicate keys.
+        next: BTreeMap<usize, usize>,
+    },
+}
 
 impl KeyIndex {
-    /// From how many members, on both sides, an index is built.
-    // nocite: design: perf (#539) below this a scan is as cheap as building the index
-    const FROM: usize = 16;
-
-    fn of(members: &[Member], incoming: usize) -> Self {
-        if members.len().min(incoming) < Self::FROM {
-            return KeyIndex(None);
+    fn of<'a>(members: &[Member], incoming: impl Iterator<Item = &'a Member>) -> Self {
+        // Even an empty target can grow by one member per lookup. Only
+        // look ahead as far as the threshold in a chain of parent fields.
+        if incoming.take(jsonc::INDEX_FROM).count() < jsonc::INDEX_FROM {
+            return Self::Scan;
         }
-        let mut ix = BTreeMap::new();
-        for (i, m) in members.iter().enumerate() {
-            ix.entry(m.key.clone()).or_insert(i);
+        let mut first = BTreeMap::new();
+        let mut next = BTreeMap::new();
+        for (i, m) in members.iter().enumerate().rev() {
+            if let Some(later) = first.insert(m.key.clone(), i) {
+                next.insert(i, later);
+            }
         }
-        KeyIndex(Some(ix))
+        Self::Indexed { first, next }
     }
 
     /// The first member with `key`.
     fn find(&self, members: &[Member], key: &str) -> Option<usize> {
-        match &self.0 {
-            Some(ix) => ix.get(key).copied(),
-            None => members.iter().position(|m| m.key == key),
+        match self {
+            Self::Indexed { first, .. } => first.get(key).copied(),
+            Self::Scan => members.iter().position(|m| m.key == key),
         }
     }
 
     /// The first member with `key` not marked `gone`.
     fn find_live(&self, members: &[Member], gone: &[bool], key: &str) -> Option<usize> {
-        match &self.0 {
-            Some(ix) => ix.get(key).copied(),
-            None => members
+        match self {
+            Self::Indexed { first, .. } => first.get(key).copied(),
+            Self::Scan => members
                 .iter()
                 .zip(gone)
                 .position(|(m, &g)| !g && m.key == key),
@@ -617,23 +633,19 @@ impl KeyIndex {
 
     /// A member was appended at `i`.
     fn pushed(&mut self, key: &str, i: usize) {
-        if let Some(ix) = &mut self.0 {
-            ix.entry(key.to_owned()).or_insert(i);
+        if let Self::Indexed { first, .. } = self {
+            first.insert(key.to_owned(), i);
         }
     }
 
     /// Member `i` was marked gone: its key now names the next live member
     /// with that key, if any.
-    fn removed(&mut self, members: &[Member], gone: &[bool], i: usize) {
-        if let Some(ix) = &mut self.0 {
-            let key = &members[i].key;
-            match (i + 1..members.len()).find(|&j| !gone[j] && members[j].key == *key) {
-                Some(j) => {
-                    ix.insert(key.clone(), j);
-                }
-                None => {
-                    ix.remove(key);
-                }
+    fn removed(&mut self, key: &str, i: usize) {
+        if let Self::Indexed { first, next } = self {
+            if let Some(j) = next.remove(&i) {
+                first.insert(key.to_owned(), j);
+            } else {
+                first.remove(key);
             }
         }
     }
@@ -706,20 +718,20 @@ fn resolve_instance(
     visiting: &mut Vec<String>,
     provenance: &mut Provenance,
     errors: &mut Vec<ResolveError>,
-) -> bool {
+) {
     // design: perf (#539) the answer is left in `done` for the caller to read, not copied out
     if done.contains_key(id) {
-        return true;
+        return;
     }
     if visiting.iter().any(|v| v == id) {
         errors.push(error(format!(
             "{collection}: inheritance cycle {} -> {id}",
             visiting.join(" -> ")
         )));
-        return false;
+        return;
     }
-    let Some(own) = node.get(id).map(|&n| n.clone()) else {
-        return false;
+    let Some(&own) = node.get(id) else {
+        return;
     };
     visiting.push(id.to_owned());
     // nocite: our own rules format (PLAN.md 4.6: `null` removes a key; a removed `inherits` names no parents)
@@ -733,7 +745,6 @@ fn resolve_instance(
             Vec::new()
         }),
     };
-    let mut base = empty_object();
     for parent in &parents {
         match node.get(parent.as_str()).map(|p| &p.value) {
             None => {
@@ -758,27 +769,32 @@ fn resolve_instance(
                 continue;
             }
         }
-        if resolve_instance(collection, parent, node, done, visiting, provenance, errors)
-            && let Some(p) = done.get(parent)
-        {
+        resolve_instance(collection, parent, node, done, visiting, provenance, errors);
+    }
+    visiting.pop();
+
+    // On failure only diagnostics escape. Still memoize the visit so a
+    // later reference does not repeat those diagnostics.
+    let mut base = empty_object();
+    if errors.is_empty() {
+        if let Some(fields) = own.members() {
             let mut path = vec![collection.to_owned(), id.to_owned()];
-            overlay(&mut base, p, &mut path);
-            provenance.copy_below(
-                &[collection.to_owned(), parent.clone()],
-                &[collection.to_owned(), id.to_owned()],
-                parent,
-            );
+            provenance.inherit(&path, &parents);
+            // Resolve parents first, then overlay their fields in list order
+            // and our own last. Many small parents share one index (#539).
+            let inherited = parents
+                .iter()
+                .filter_map(|p| done.get(p)?.members())
+                .flatten();
+            let own = fields.iter().filter(|m| m.key != "inherits");
+            let mut members = Vec::new();
+            overlay_members(&mut members, inherited.chain(own), &mut path);
+            base.value = Value::Object(members);
+        } else {
+            base = own.clone();
         }
     }
-    let mut own = own;
-    if let Value::Object(m) = &mut own.value {
-        m.retain(|x| x.key != "inherits");
-    }
-    let mut path = vec![collection.to_owned(), id.to_owned()];
-    overlay(&mut base, &own, &mut path);
-    visiting.pop();
     done.insert(id.to_owned(), base);
-    true
 }
 
 /// Removes `null` tombstones and turns leftover set operations into lists.
@@ -889,6 +905,107 @@ mod tests {
         assert_eq!(render_value(at(c, &["n07"]).unwrap()), "4");
     }
 
+    /// Programmatically built nodes can repeat keys. Applying one member
+    /// at a time always takes the scan path and removes tombstones at once.
+    // nocite: our own rules format (PLAN.md 4.6, #539)
+    #[test]
+    fn wide_merges_and_overlays_match_one_member_at_a_time() {
+        let fields = (0..64).map(|i| (format!("f{i}"), jsonc::integer(i)));
+        let duplicate = || ("dup".to_owned(), jsonc::integer(9));
+        let remove = || ("dup".to_owned(), jsonc::parse("null").unwrap());
+        let full = jsonc::object([duplicate()].into_iter().chain(fields).chain([duplicate()]));
+        let incoming = jsonc::object(
+            [remove(), duplicate(), remove(), remove(), duplicate()]
+                .into_iter()
+                .chain((0..64).rev().map(|i| {
+                    let value = if i % 2 == 0 {
+                        jsonc::parse("null").unwrap()
+                    } else {
+                        jsonc::integer(i + 1)
+                    };
+                    (format!("f{i}"), value)
+                })),
+        );
+        let src = Source {
+            layer: "test",
+            file: "layer",
+            text: "",
+        };
+        for base in [empty_object(), jsonc::parse(r#"{"f3":0}"#).unwrap(), full] {
+            let mut merged = Resolver::with_base(base.clone(), Provenance::default());
+            let mut scanned = merged.clone();
+            let mut overlaid = base.clone();
+            let mut expected = base;
+            merged.apply_node(&incoming, &src).unwrap();
+            overlay(&mut overlaid, &incoming, &mut Vec::new());
+            for m in incoming.members().unwrap() {
+                let one = jsonc::object([(m.key.clone(), m.value.clone())]);
+                scanned.apply_node(&one, &src).unwrap();
+                overlay(&mut expected, &one, &mut Vec::new());
+            }
+            assert_eq!(merged.finish(), scanned.finish());
+            assert_eq!(overlaid, expected);
+        }
+    }
+
+    // nocite: our own rules format (PLAN.md 4.6, #539)
+    #[test]
+    fn repeated_instance_ids_keep_the_first_definition_in_each_position() {
+        let objects = jsonc::object([
+            ("a".into(), jsonc::parse(r#"{"cost":3}"#).unwrap()),
+            ("b".into(), jsonc::parse(r#"{"inherits":["a"]}"#).unwrap()),
+            ("a".into(), jsonc::parse(r#"{"cost":9}"#).unwrap()),
+        ]);
+        let base = jsonc::object([("objects".into(), objects)]);
+        let (tree, _) = Resolver::with_base(base, Provenance::default())
+            .finish()
+            .unwrap();
+        let objects = tree.get("objects").unwrap().members().unwrap();
+        assert_eq!(
+            objects.iter().map(|m| &m.key).collect::<Vec<_>>(),
+            ["a", "b", "a"]
+        );
+        for m in objects {
+            assert_eq!(render_value(m.value.get("cost").unwrap()), "3");
+        }
+    }
+
+    // nocite: our own rules format (PLAN.md 4.6, #539)
+    #[test]
+    fn inherited_history_prepends_each_parent_as_a_block() {
+        let (tree, history) = resolve(&[
+            r#"{"objects":{
+                "child":{"inherits":["^a","^a","^b"],"cost":4},
+                "^a":{"inherits":["^grand"],"cost":2},
+                "^grand":{"cost":1},
+                "^b":{"cost":3}
+            }}"#,
+            r#"{"objects":{"^a":{"cost":5},"child":{"cost":null}}}"#,
+        ]);
+        assert!(at(&tree, &["objects", "child", "cost"]).is_none());
+        let path = ["objects".into(), "child".into(), "cost".into()];
+        let got: Vec<_> = history
+            .get(&path)
+            .iter()
+            .map(|o| (o.event.clone(), o.detail.as_str(), o.line, o.file.as_str()))
+            .collect();
+        let a = Event::Inherited("^a".into());
+        assert_eq!(
+            got,
+            [
+                (Event::Inherited("^b".into()), "3", 5, "layer0.jsonc"),
+                (a.clone(), "1", 4, "layer0.jsonc"),
+                (a.clone(), "2", 3, "layer0.jsonc"),
+                (a.clone(), "5", 1, "layer1.jsonc"),
+                (a.clone(), "1", 4, "layer0.jsonc"),
+                (a.clone(), "2", 3, "layer0.jsonc"),
+                (a, "5", 1, "layer1.jsonc"),
+                (Event::Set, "4", 2, "layer0.jsonc"),
+                (Event::Removed, "null", 1, "layer1.jsonc"),
+            ]
+        );
+    }
+
     #[test]
     fn merge_patch_and_null() {
         let (t, p) = resolve(&[
@@ -935,18 +1052,29 @@ mod tests {
         assert_eq!(h[0].event, Event::Inherited("^base".into()));
     }
 
+    // nocite: our own rules format (PLAN.md 4.6, #539)
     #[test]
-    fn cycles_and_unknown_parents_are_errors() {
+    fn parent_errors_keep_traversal_order_without_repeating_failed_visits() {
         let mut r = Resolver::default();
         r.apply(&Source {
             layer: "t",
             file: "f",
-            text: r#"{"objects": {"a": {"inherits": ["b"]}, "b": {"inherits": ["a"]}, "c": {"inherits": ["zz"]}}}"#,
+            text: r#"{"objects":{
+                "a":{"inherits":["b","missing"]},
+                "b":{"inherits":["a"]},
+                "c":{"inherits":["a","zz"]}
+            }}"#,
         })
         .unwrap();
         let errors = r.finish().unwrap_err();
-        assert!(errors.iter().any(|e| e.message.contains("cycle")));
-        assert!(errors.iter().any(|e| e.message.contains("unknown parent")));
+        assert_eq!(
+            errors,
+            [
+                error("objects: inheritance cycle a -> b -> a".into()),
+                error(r#"objects.a: unknown parent "missing""#.into()),
+                error(r#"objects.c: unknown parent "zz""#.into()),
+            ]
+        );
     }
 
     /// Imported names are bytes: `^`, `+`, `-` and `inherits` mean nothing there.
