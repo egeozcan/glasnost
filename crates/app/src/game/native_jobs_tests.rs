@@ -60,12 +60,12 @@ impl ByteSource for Source {
 }
 
 /// spec: S-0005, S-0009, S-0015, S-0412, S-0703. Two invented countries,
-/// a map with two starts, a string table and a short synthetic track.
+/// a map with two starts, a string table and a synthetic track.
 pub(in crate::game) fn files(gate: &Gate, count: usize) -> Vec<PickedFile> {
-    files_with_theme(gate, count, "Tone")
+    files_with_theme(gate, count, "Tone", 100)
 }
 
-fn files_with_theme(gate: &Gate, count: usize, theme: &str) -> Vec<PickedFile> {
+fn files_with_theme(gate: &Gate, count: usize, theme: &str, frames: usize) -> Vec<PickedFile> {
     let archive = |path: &str, mut files: Vec<(u32, Vec<u8>)>| {
         files.sort_by_key(|e| e.0);
         let bytes = MixWriter {
@@ -107,7 +107,7 @@ fn files_with_theme(gate: &Gate, count: usize, theme: &str) -> Vec<PickedFile> {
         ),
         (
             id_hash("tone.wav"),
-            glasnost_fmt::pcm::Pcm::synthetic_tone(8000, 1, 100, 40, 1000, 1).to_wav(),
+            glasnost_fmt::pcm::Pcm::synthetic_tone(8000, 1, frames, 40, 1000, 1).to_wav(),
         ),
     ];
     use glasnost_convert::map::synth::{MapText, Record, record_bytes};
@@ -193,7 +193,7 @@ fn mount_prepare_and_start_leave_the_client_free_until_delivery() {
 fn the_loading_player_receives_the_track_on_a_later_frame() {
     let (mut loader, rx) = loader();
     let mut c = Client::new();
-    c.mount(files_with_theme(&Gate::default(), 1, "LOADING"));
+    c.mount(files_with_theme(&Gate::default(), 1, "LOADING", 100));
     for _ in 0..2 {
         loader.dispatch(&mut c);
         loader.finish(&mut c, rx.recv_timeout(WAIT).unwrap());
@@ -214,7 +214,7 @@ fn a_slow_loading_track_does_not_hold_up_the_match_or_the_window() {
     let gate = Gate::default();
     let (mut loader, rx) = loader();
     let mut c = Client::new();
-    c.mount(files_with_theme(&gate, 1, "LOADING"));
+    c.mount(files_with_theme(&gate, 1, "LOADING", 100));
     for _ in 0..2 {
         loader.dispatch(&mut c);
         loader.finish(&mut c, rx.recv_timeout(WAIT).unwrap());
@@ -241,7 +241,9 @@ fn a_slow_loading_track_does_not_hold_up_the_match_or_the_window() {
 fn a_native_folder_can_be_opened_and_read_across_jobs() {
     let dir = std::env::temp_dir().join(format!("glasnost-loader-{}", std::process::id()));
     std::fs::create_dir(&dir).unwrap();
-    for file in files(&Gate::default(), 1) {
+    // spec: S-0703 claims 8, 10 and 11. Use a MIX member larger than
+    // the native playback window, both for the player and the loading job.
+    for file in files_with_theme(&Gate::default(), 1, "LOADING", 100_000) {
         let bytes = pollster::block_on(file.source.read_at(0, file.source.len() as usize)).unwrap();
         std::fs::write(dir.join(file.path), bytes).unwrap();
     }
@@ -257,6 +259,21 @@ fn a_native_folder_can_be_opened_and_read_across_jobs() {
         loader.finish(&mut c, rx.recv_timeout(WAIT).unwrap());
     }
     assert!(c.install.is_some(), "{}", c.status);
+    {
+        let files = &c.install.as_ref().unwrap().music.as_ref().unwrap().files;
+        let mut loading = LoadingTrack {
+            files: files.clone(),
+            pending: None,
+        };
+        assert!(matches!(loading.open(0), Load::Pending));
+        let delivered = loading.pending.take().unwrap().recv_timeout(WAIT).unwrap();
+        let regular = files.clone().open(0);
+        assert!(matches!(regular, Load::Stream(..)), "game track buffered");
+        assert!(
+            matches!(delivered, Load::Stream(..)),
+            "loading track buffered"
+        );
+    }
     start(&mut c);
     loader.dispatch(&mut c);
     loader.finish(&mut c, rx.recv_timeout(WAIT).unwrap());

@@ -51,6 +51,10 @@ impl ByteSource for SharedSource {
         Some(self.clone())
     }
 
+    fn native_file(&self) -> Option<FileSource> {
+        self.as_ref().native_file()
+    }
+
     fn len(&self) -> u64 {
         self.as_ref().len()
     }

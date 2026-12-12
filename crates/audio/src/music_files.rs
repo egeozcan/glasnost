@@ -71,6 +71,31 @@ impl TrackLocation {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+fn native_stream(
+    source: &dyn ByteSource,
+    offset: u64,
+    len: usize,
+) -> Option<Result<Load, stream::Failure>> {
+    if len <= HEAD_LEN as usize {
+        return None;
+    }
+    Some(stream::open(source.native_file()?, offset, len))
+}
+
+/// Open the loading screen's one-off track on its worker. Use the same
+/// window as in-game playback for large files, including archive members.
+#[cfg(not(target_arch = "wasm32"))]
+pub async fn open_loading_track(source: &dyn ByteSource, offset: u64, len: usize) -> Load {
+    if let Some(result) = native_stream(source, offset, len) {
+        return result.unwrap_or(Load::Failed);
+    }
+    source
+        .read_at(offset, len)
+        .await
+        .map_or(Load::Failed, |b| Load::Ready(Arc::new(b)))
+}
+
 type Read = Pin<Box<dyn Future<Output = io::Result<Vec<u8>>>>>;
 
 /// The track files of an install, by entry: a [`TrackSource`] over the
@@ -197,10 +222,8 @@ impl TrackSource for VfsTracks {
             return Load::Failed;
         }
         #[cfg(not(target_arch = "wasm32"))]
-        if f.len > HEAD_LEN
-            && let Some(file) = f.source.native_file()
-        {
-            return match stream::open(file, f.offset, n) {
+        if let Some(result) = native_stream(f.source.as_ref(), f.offset, n) {
+            return match result {
                 Ok(load) => load,
                 // spec: S-0703 claims 8 and 8a (unreadable files may come
                 // back, only a successful read can rule out a format).
