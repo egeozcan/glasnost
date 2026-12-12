@@ -1183,6 +1183,12 @@ fn deathmatch_from_the_setup_to_a_scaled_last_call_button() {
     click(&mut c, r);
     run_start(&mut c);
     assert!(dm::preparing(session(&c).play.world()));
+    assert!(
+        session(&c)
+            .hud_targets()
+            .rect_of(&HudHit::Mode(glasnost_ui::modes::Mode::Sell))
+            .is_none()
+    );
     assert_eq!(own(&c, Kind::Vehicle).len(), 1);
     deploy_base(&mut c);
     let h = session(&c).play.me();

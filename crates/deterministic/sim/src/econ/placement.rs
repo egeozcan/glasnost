@@ -857,7 +857,7 @@ fn place_legal_by(
     }
     // Our Deathmatch staging boundary also applies to the preview and
     // the computer's placement search.
-    if crate::deathmatch::preparing(w) && !crate::deathmatch::staging_cell(w, house, cell) {
+    if crate::deathmatch::active(w) && !crate::deathmatch::staging_site(w, house, cell, p.size) {
         return false;
     }
     let support = if p.upgrade_of.is_some() {

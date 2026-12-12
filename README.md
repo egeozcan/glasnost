@@ -78,7 +78,7 @@ Sound starts with your first click or key press, since browsers only allow sound
 
 **Deathmatch** is a local free-for-all under **Skirmish**. Choose connected land starts and turn **Deathmatch** on. Play against one or several computers or set every slot to AI to watch.
 
-- Each player starts with 8,000 credits and a construction vehicle. Select it and press **D** to deploy. You have four game minutes under truce to build power, barracks and land factories and produce an army. There is no income. Stage units within ten cells of home and short of halfway to the nearest start.
+- Each player starts with 8,000 credits and a construction vehicle. Select it and press **D** to deploy. You have four game minutes under truce to build power, barracks and land factories and produce an army. There is no income. Map scripts are disabled. Stage units within ten cells of home and short of halfway to the nearest start.
 - At **01:00** you see a one-time count of each opponent’s infantry and vehicles. Choose **Double infantry** or **Double vehicles** once. That line runs twice as fast for the rest of the minute at the same prices. Keep exits clear. The queue estimate assumes enough funds and room to deploy.
 - At **00:00** all buildings, unused construction vehicles and unfinished queues disappear. The map opens up. Command your surviving units to eliminate the other armies. After five minutes of combat, overtime takes an increasing share of every unit’s maximum health every ten game seconds. The last army wins. If none survive, the match is a draw.
 

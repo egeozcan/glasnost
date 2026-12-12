@@ -3292,6 +3292,23 @@ impl Session {
             Tool::Select => {
                 let sel = &self.play.selection;
                 let mods = self.mods;
+                if glasnost_sim::deathmatch::preparing(w) && !sel.is_empty() {
+                    let orders = targeting::click(w, local, sel, on, mods).orders;
+                    if !orders.is_empty()
+                        && orders
+                            .iter()
+                            .all(|o| !glasnost_sim::deathmatch::allows(w, local, o))
+                    {
+                        return Some((
+                            Offer::Action {
+                                action: targeting::Action::NoMove,
+                                in_range: false,
+                                shroud_moves: false,
+                            },
+                            false,
+                        ));
+                    }
+                }
                 if targeting::cursor_shows_arrow(w, sel, on) {
                     // spec: S-0214 claim 21 and Edge cases (quirks.berserk_action_cursor off: a berserk infantry or vehicle representative shows the arrow; the action and the click are unchanged)
                     Offer::BerserkArrow

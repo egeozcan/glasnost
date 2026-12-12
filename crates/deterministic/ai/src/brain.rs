@@ -2742,7 +2742,7 @@ fn nearest_first(of: &[(ObjectId, CellXY)], at: CellXY) -> Vec<(ObjectId, CellXY
 /// Whether unit `id` can drive to a cell: it lies in the reach region the
 /// unit stands in for its movement zone (S-0212 claim 4). Every cell passes
 /// for a unit with no zone or standing in no region.
-fn reach_test(w: &World, id: ObjectId) -> impl Fn(CellXY) -> bool + '_ {
+pub(crate) fn reach_test(w: &World, id: ObjectId) -> impl Fn(CellXY) -> bool + '_ {
     let at = w.obj(id).and_then(|o| {
         let zone = w.rules().unit(o.kind, o.type_index)?.zone;
         match regions::reach_in(w, o.pos.cell(), zone) {

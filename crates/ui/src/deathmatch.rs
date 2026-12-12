@@ -74,7 +74,7 @@ fn hint(w: &World, h: HouseId) -> &'static str {
     } else if !factory {
         "Place a barracks or factory. Keep the exit clear."
     } else {
-        "Stage near home. At 01:00 choose a line to double."
+        "Stage within 10 cells. Double a line at 01:00."
     }
 }
 

@@ -150,7 +150,11 @@ pub fn fits(w: &World, id: ObjectId, b: u32, at: CellXY) -> bool {
         anywhere: true,
         ignore: Some(id),
     };
-    super::placement::cell_test(w, b, at, &test)
+    let p = super::placement::place_type(w, b);
+    if crate::deathmatch::active(w) && !crate::deathmatch::staging_site(w, house, at, p.size) {
+        return false;
+    }
+    super::placement::cell_test_with(w, b, &p, at, &test)
 }
 
 /// Rounded body facing (S-0415 F1).

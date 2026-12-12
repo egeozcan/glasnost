@@ -171,9 +171,16 @@ impl End {
             } else {
                 colour::TEXT
             };
+            let result = if self.draw {
+                "Draw"
+            } else if r.won {
+                "Won"
+            } else {
+                "Lost"
+            };
             let values = [
                 (0, r.name.clone()),
-                (150, if r.won { "Won".into() } else { "Lost".into() }),
+                (150, result.into()),
                 (220, r.built.to_string()),
                 (280, r.kills.to_string()),
                 (340, r.losses.to_string()),
@@ -241,6 +248,17 @@ mod tests {
         assert_eq!(e.duration(), (1, 2, 5));
         e.units = i64::MAX;
         assert_eq!(e.duration(), (99, 59, 59));
+    }
+
+    #[test]
+    fn deathmatch_draw_has_no_losing_rows() {
+        let mut e = end(false);
+        e.draw = true;
+        e.rows[1].won = false;
+        let (screen, _) = e.view((640, 480), None);
+        let text = screen.texts();
+        assert!(text.contains(&"DRAW"));
+        assert_eq!(text.iter().filter(|&&s| s == "Draw").count(), 2);
     }
 
     #[test]

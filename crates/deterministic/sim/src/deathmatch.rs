@@ -248,7 +248,16 @@ pub fn staging_cell(w: &World, h: HouseId, at: CellXY) -> bool {
         })
 }
 
-pub(crate) fn allows(w: &World, h: HouseId, order: &Order) -> bool {
+// Both the foundation and the staging area are axis-aligned. Checking
+// opposite corners covers the whole site, including a deploying builder.
+pub(crate) fn staging_site(w: &World, h: HouseId, at: CellXY, size: (i32, i32)) -> bool {
+    preparing(w)
+        && staging_cell(w, h, at)
+        && staging_cell(w, h, CellXY::new(at.x + size.0 - 1, at.y + size.1 - 1))
+}
+
+/// The mode's order filter, shared by simulation input and cursor previews.
+pub fn allows(w: &World, h: HouseId, order: &Order) -> bool {
     if !active(w) {
         return !matches!(order, Order::Overdrive(_));
     }
@@ -404,6 +413,23 @@ fn pulse(w: &mut World, tick: i32) {
     }
 }
 
+fn eliminate(w: &mut World, h: HouseId) {
+    let r = &mut w.houses[usize::from(h.0)].econ.result;
+    r.doomed = false;
+    r.defeated = true;
+    radar::on_defeat(w, h);
+    drop_production(w, Some(h));
+    let gone: Vec<_> = w
+        .objects
+        .values()
+        .filter(|o| o.owner == Some(h))
+        .map(|o| o.id)
+        .collect();
+    for id in gone {
+        crate::objects::remove(w, id);
+    }
+}
+
 pub(crate) fn end_tick(w: &mut World) {
     if !active(w) || victory::ended(w) {
         return;
@@ -426,32 +452,25 @@ pub(crate) fn end_tick(w: &mut World) {
     if next < BELL && !w.houses.iter().any(|p| p.econ.result.doomed) {
         return;
     }
-    let counts = armies(w);
-    let mut remaining = 0;
-    for (i, a) in counts.iter().enumerate() {
+    // Removing a host or a transport can kill another player's last
+    // fighter. Settle surrenders first, then count after the removals.
+    for i in 0..w.houses.len() {
         let h = HouseId(i as u8);
-        if !player(w, h) {
-            continue;
-        }
-        let r = &mut w.houses[i].econ.result;
-        if r.doomed || next >= BELL && a.total() == 0 {
-            r.doomed = false;
-            r.defeated = true;
-            radar::on_defeat(w, h);
-            drop_production(w, Some(h));
-            let gone: Vec<_> = w
-                .objects
-                .values()
-                .filter(|o| o.owner == Some(h))
-                .map(|o| o.id)
-                .collect();
-            for id in gone {
-                crate::objects::remove(w, id);
-            }
-        } else {
-            remaining += 1;
+        if w.houses[i].econ.result.doomed && player(w, h) {
+            eliminate(w, h);
         }
     }
+    if next >= BELL {
+        for (i, army) in armies(w).into_iter().enumerate() {
+            let h = HouseId(i as u8);
+            if army.total() == 0 && player(w, h) {
+                eliminate(w, h);
+            }
+        }
+    }
+    let remaining = (0..w.houses.len())
+        .filter(|&i| player(w, HouseId(i as u8)))
+        .count();
     if remaining <= 1 {
         victory::end(w);
         w.econ.end.over = Some(w.tick);

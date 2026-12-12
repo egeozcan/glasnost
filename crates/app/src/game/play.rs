@@ -475,6 +475,11 @@ impl Play {
                 (None, true) => Some(tick),
             };
         }
+        if let Tool::Mode(m) = self.tool
+            && !m.available(glasnost_sim::deathmatch::active(w), w.tick)
+        {
+            self.tool = Tool::Select;
+        }
         if let Tool::Place(t) = self.tool
             && !icon_ready(w, house, t)
         {
@@ -1415,6 +1420,10 @@ impl Play {
     /// A click on a mode button: the mode, or back to selecting when it is
     /// on already.
     pub fn mode_click(&mut self, m: Mode) {
+        let w = &self.game.world;
+        if !m.available(glasnost_sim::deathmatch::active(w), w.tick) {
+            return;
+        }
         self.tool = if self.tool == Tool::Mode(m) {
             Tool::Select
         } else {

@@ -19,6 +19,13 @@ pub enum Mode {
     Power,
 }
 
+impl Mode {
+    /// Deathmatch allows power control only while buildings still stand.
+    pub fn available(self, deathmatch: bool, tick: i32) -> bool {
+        !deathmatch || self == Self::Power && tick < glasnost_sim::deathmatch::BELL
+    }
+}
+
 /// The order a click in `mode` on `on` gives, `None` for the refused
 /// action (*no-sell*, *no-repair*, *no-power*). A click that picks no
 /// object in sell mode gives a sell-wall order for the cursor cell when it

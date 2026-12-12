@@ -529,3 +529,52 @@ fn release_on_the_final_build_tick_survives_without_factory_tether() {
     assert!(unit.econ.exit.is_none());
     assert!(g.issue(A, Order::Stop { actor: id }));
 }
+
+#[test]
+fn yard_foundation_must_fit_inside_the_staging_zone() {
+    use glasnost_sim::econ::deploy;
+    let g = game(0, false, [false, false]);
+    let w = &g.world;
+    let mcv = w.objects.values().find(|o| o.owner == Some(A)).unwrap();
+    let yard = deploy::deploys_into(w, mcv.kind, mcv.type_index).unwrap();
+    let home = dm::commander(w, A).unwrap().home.unwrap();
+    let edge = CellXY::new(home.x + dm::RADIUS, home.y);
+    assert!(deploy::fits(w, mcv.id, yard, home));
+    assert!(dm::staging_cell(w, A, edge));
+    assert!(!deploy::fits(w, mcv.id, yard, edge));
+}
+
+#[test]
+fn builder_drives_back_along_a_spit_to_deploy() {
+    // S-0212 claim 4. The spot three cells east is across water. The
+    // causeway returns to the mainland to the west.
+    let mut map = fixture::map();
+    let start = fixture::at(-fixture::START_DX, 0);
+    let cells: Vec<_> = map.cells.iter().map(|(c, _)| c).collect();
+    for at in cells {
+        let dx = at.x - start.x;
+        if dx == 1 || ((-4..=0).contains(&dx) && at.y != start.y) {
+            let c = map.cells.get_mut(at).unwrap();
+            c.tile = fixture::WATER_TILE;
+            c.overlay = glasnost_map::NO_OVERLAY;
+        }
+    }
+    let mut setup = fixture::setup(0);
+    dm::configure(&mut setup);
+    let mut g = Game::new(
+        fixture::rules(),
+        &map,
+        "causeway",
+        fixture::catalogue(),
+        setup,
+    )
+    .unwrap();
+    let yard = ty(&g.world, Kind::Building, "YARD");
+    run_to(&mut g, dm::LAST_CALL);
+    assert!(g.world.objects.values().any(|o| o.owner == Some(A)
+        && o.kind == yard.kind
+        && o.type_index == yard.index
+        && o.on_map
+        && o.pos.cell().x < start.x));
+    assert!(dm::armies(&g.world)[0].total() > 0);
+}

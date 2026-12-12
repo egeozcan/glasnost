@@ -156,3 +156,15 @@ fn its_own_destruction_raise_leaves_the_owner_of_the_dying_carrier() {
         "the carrier whose destruction has begun keeps its owner"
     );
 }
+
+/// S-0011 claim 24 is a map script. It must not grant free fighters in Deathmatch.
+#[test]
+fn deathmatch_does_not_transfer_a_tagged_unit_to_another_player() {
+    use glasnost_sim::deathmatch as dm;
+    let mut w = game(ev(36, 0));
+    w.econ.settings.mode = dm::Mode::Deathmatch(vec![Default::default(); w.houses.len()]);
+    let man = carrier(&mut w, Kind::Infantry, "WALKER", 3);
+    w.triggers.variables[0] = true;
+    testkit::run(&mut w, 20);
+    assert_eq!(w.obj(man).unwrap().owner, Some(HouseId(0)));
+}

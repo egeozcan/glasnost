@@ -198,6 +198,13 @@ fn deploy_order(w: &World, h: HouseId, actor: ObjectId) -> Option<Order> {
     let size = placement::place_type(w, yard).size;
     let here = o.pos.cell();
     let fits = |c| deploy::fits(w, actor, yard, deploy::anchor(c, size));
+    let goes = crate::brain::reach_test(w, actor);
+    let site = |c| w.cells.usable(c) && goes(c) && fits(c);
+    // As in the standard brain, idle includes the last cells of a move.
+    // Let the builder arrive without restarting that path or its turn.
+    if matches!(o.dest, Some(Target::Cell(c)) if site(c)) {
+        return None;
+    }
     if fits(here) {
         return Some(Order::Deploy { actor });
     }
@@ -205,7 +212,7 @@ fn deploy_order(w: &World, h: HouseId, actor: ObjectId) -> Option<Order> {
     let home = dm::commander(w, h)?.home?;
     let at = (-dm::RADIUS..=dm::RADIUS)
         .flat_map(|x| (-dm::RADIUS..=dm::RADIUS).map(move |y| CellXY::new(home.x + x, home.y + y)))
-        .filter(|&c| w.cells.usable(c) && dm::staging_cell(w, h, c) && fits(c))
+        .filter(|&c| site(c))
         .min_by_key(|&c| dist2(c, here))?;
     Some(Order::Behaviour {
         actor,

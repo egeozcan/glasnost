@@ -2153,3 +2153,26 @@ fn deathmatch_last_drone_survives_the_shot_and_takes_overtime_damage() {
     assert_eq!(health(&w, p), before - 5);
     assert!(!w.houses[0].econ.result.defeated);
 }
+
+/// S-0614 claim 15. Surrender can also remove the opponent's last fighter.
+#[test]
+fn deathmatch_counts_survivors_after_the_surrendering_host_is_gone() {
+    use glasnost_sim::deathmatch as dm;
+    let (mut w, p, _, _) = latched();
+    w.econ.settings.mode = dm::Mode::Deathmatch(vec![Default::default(); w.houses.len()]);
+    w.econ.end.active = true;
+    w.tick = dm::BELL;
+    spawn(&mut w, Kind::Vehicle, "DRONE", 1, cell(7, 4), 0);
+    w.obj_mut(p)
+        .unwrap()
+        .parasite
+        .as_mut()
+        .unwrap()
+        .suppressed_until = Some(dm::BELL + 100);
+    assert_eq!(dm::armies(&w)[0].total(), 1);
+    glasnost_sim::econ::victory::surrender(&mut w, HouseId(1));
+    testkit::run(&mut w, 1);
+    assert!(w.obj(p).is_none());
+    assert!(w.houses[0].econ.result.defeated);
+    assert!(w.houses[1].econ.result.defeated);
+}
