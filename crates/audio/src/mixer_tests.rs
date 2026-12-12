@@ -252,9 +252,7 @@ fn shared_anchor_survives_pool_and_pass_compaction() {
 
 /// #561: a 250-instance pass with 200 movement updates, half of them
 /// misses, and 100 requests for one entry with a limit of five.
-#[test]
-#[ignore]
-fn bench_anchor_pass() {
+fn anchor_pass(moving: bool) -> (std::time::Duration, u64) {
     let mut m = mixer();
     m.set_view(view((0, 0)));
     let mut e = entry();
@@ -278,8 +276,12 @@ fn bench_anchor_pass() {
                 .unwrap();
         }
         let start = std::time::Instant::now();
-        for a in 50..250 {
-            m.move_anchor(a, at((a as i32 * 7 + t) % 1200, 300));
+        if moving {
+            // Include the first channels. At equal priority and level,
+            // later requests can keep replacing just channel zero.
+            for a in (0..100).chain(150..250) {
+                m.move_anchor(a, at((a as i32 * 7 + t) % 1200, 300));
+            }
         }
         m.service(i64::from(t) * 40);
         spent += start.elapsed();
@@ -287,8 +289,18 @@ fn bench_anchor_pass() {
             digest = digest.wrapping_mul(31).wrapping_add(s as u64);
         }
     }
-    // spec: S-0701 claims 7 to 10 (PCM from the full scan on b8cfe2d96).
-    assert_eq!(digest, 0x8ed4_6bdc_db96_9800);
+    (spent, digest)
+}
+
+// spec: S-0701 claims 7 to 10 (PCM from the full scan on b8cfe2d96).
+#[test]
+#[ignore]
+fn bench_anchor_pass() {
+    let (spent, digest) = anchor_pass(true);
+    let (_, stationary) = anchor_pass(false);
+    assert_ne!(digest, stationary, "movement must reach the output");
+    assert_eq!(stationary, 0x8ed4_6bdc_db96_9800);
+    assert_eq!(digest, 0xc2d2_dd3d_0305_2e00);
     println!(
         "anchor pass: {:.2} us, PCM {digest:016x}",
         spent.as_secs_f64() * 500.0
