@@ -4,7 +4,7 @@
 //! network screens, which depend on the relay's answers).
 
 use crate::end::End;
-use crate::mappick::{self, MapFacts, MapPicker};
+use crate::mappick::{self, MapFacts, MapList, MapPicker};
 use crate::menu::MenuHit;
 use crate::setup::{Lobby, MapEntry, Setup, SetupHit, SetupRules};
 
@@ -114,10 +114,22 @@ impl Shell {
     /// they leave none. Returns the maps they leave.
     pub fn refilter(&mut self, maps: &[MapEntry], facts: &[MapFacts]) -> Vec<usize> {
         let shown = self.maps_shown(maps, facts);
+        self.select_shown(maps, &shown);
+        shown
+    }
+
+    /// Apply the selection rule using the install's indexed maps.
+    pub fn refilter_list(&mut self, list: &mut MapList<'_>) {
+        let (maps, _, shown) = list.rows(&self.picker.query);
+        self.select_shown(maps, shown);
+    }
+
+    fn select_shown(&mut self, maps: &[MapEntry], shown: &[usize]) {
         if let Some(s) = self.setup.as_mut()
-            && let Some(i) = mappick::keep_or_first(s.map, &shown)
-            && i != s.map
+            && let Some(i) = mappick::keep_or_first(s.map, shown)
         {
+            // spec: S-0412 claim 15. A replacement install can offer
+            // fewer starts at the same index, even with the same query.
             s.choose_map(i, maps);
         }
         if let Some(s) = self.setup.as_ref()
@@ -125,7 +137,6 @@ impl Shell {
         {
             self.picker.reveal(at, shown.len());
         }
-        shown
     }
 
     /// A click on a setup target. `facts` holds what the map picker
@@ -139,8 +150,18 @@ impl Shell {
         maps: &[MapEntry],
         facts: &[MapFacts],
     ) -> Option<Event> {
+        self.setup_list(hit, rules, &mut MapList::new(maps, facts))
+    }
+
+    /// A setup click using the install's indexed maps.
+    pub fn setup_list(
+        &mut self,
+        hit: SetupHit,
+        rules: &SetupRules,
+        list: &mut MapList<'_>,
+    ) -> Option<Event> {
         self.setup.get_or_insert_with(|| Setup::new(rules));
-        let shown = self.maps_shown(maps, facts);
+        let (maps, facts, shown) = list.rows(&self.picker.query);
         let p = &mut self.picker;
         let s = self.setup.as_mut()?;
         match hit {
@@ -198,7 +219,7 @@ impl Shell {
             }
             h => s.apply(&h, rules, maps),
         }
-        self.refilter(maps, facts);
+        self.refilter_list(list);
         None
     }
 

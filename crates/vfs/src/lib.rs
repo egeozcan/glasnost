@@ -197,10 +197,10 @@ pub struct MountReport {
 }
 
 /// The mounted install.
-pub struct Vfs {
+pub struct Vfs<S = Rc<dyn ByteSource>> {
     keys: MixKeys,
     options: MountOptions,
-    sources: Vec<(String, Rc<dyn ByteSource>)>,
+    sources: Vec<(String, S)>,
     archives: Vec<Archive>,
     names: Names,
     loose: Vec<LooseFile>,
@@ -211,6 +211,59 @@ pub struct Vfs {
     /// Top-level files whose names differ only in letter case.
     case_clashes: Vec<(String, String)>,
     game: game::GameState,
+}
+
+/// A mounted native install between threads. Archive indexes, locations
+/// and search order move intact. Only the local handles are rewrapped.
+#[cfg(not(target_arch = "wasm32"))]
+pub type SharedVfs = Vfs<source::SharedSource>;
+
+#[cfg(not(target_arch = "wasm32"))]
+impl<S> Vfs<S> {
+    fn map_sources<T>(self, mut f: impl FnMut(S) -> T) -> Vfs<T> {
+        Vfs {
+            sources: self
+                .sources
+                .into_iter()
+                .map(|(name, s)| (name, f(s)))
+                .collect(),
+            keys: self.keys,
+            options: self.options,
+            archives: self.archives,
+            names: self.names,
+            loose: self.loose,
+            top: self.top,
+            search: self.search,
+            case_clashes: self.case_clashes,
+            game: self.game,
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Vfs {
+    /// Prepare a move to a worker. Return the original mount if it has
+    /// any thread-local sources (for example a custom test reader).
+    pub fn into_shared(self) -> Result<SharedVfs, Box<Self>> {
+        let Some(handles) = self
+            .sources
+            .iter()
+            .map(|(_, s)| s.shared())
+            .collect::<Option<Vec<_>>>()
+        else {
+            return Err(Box::new(self));
+        };
+        let mut handles = handles.into_iter();
+        Ok(self.map_sources(|_| handles.next().expect("one handle per source")))
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl SharedVfs {
+    /// Recreate the local handles on the receiving thread.
+    pub fn into_local(self) -> Vfs {
+        self.map_sources(|s| Rc::new(s) as Rc<dyn ByteSource>)
+    }
 }
 
 impl Default for Vfs {

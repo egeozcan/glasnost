@@ -354,6 +354,12 @@ impl Net {
     /// frames go to the session (which takes only the link's own slot's
     /// frames) and their signals to the relay. A game pings the relay too.
     fn pump_direct(&mut self, now: u64) {
+        // A slow map read must not leave the relay silent while the
+        // lockstep session is still being built (#557).
+        if self.begin.is_some() && now >= self.next_relay_ping {
+            self.next_relay_ping = now + RELAY_PING_MS;
+            self.send(&ToRelay::Ping { stamp: now as u32 });
+        }
         let Some(ls) = self.lockstep.as_mut() else {
             return;
         };
@@ -377,10 +383,6 @@ impl Net {
         }
         for m in mesh.take_signals() {
             self.link.send(lobby_wire::encode(&m));
-        }
-        if now >= self.next_relay_ping {
-            self.next_relay_ping = now + RELAY_PING_MS;
-            self.send(&ToRelay::Ping { stamp: now as u32 });
         }
     }
 
@@ -1071,8 +1073,10 @@ impl Client {
         let (Some(install), Some(vfs)) = (self.install.as_ref(), self.vfs.take()) else {
             return fail(self, "The install is busy.".into());
         };
-        let maps: Vec<MapEntry> = install.maps.iter().map(|(_, m)| m.clone()).collect();
-        let lobby = match b.local_setup(index).lobby(&install.setup, &maps) {
+        let lobby = match b
+            .local_setup(index)
+            .lobby(&install.setup, self.map_list.entries())
+        {
             // spec: S-0213 claim 15 (Network games: every machine checks an order's actor's owner immediately before applying it)
             Ok(mut l) => {
                 l.settings.network = true;
@@ -1693,7 +1697,7 @@ impl Client {
             }
         });
         let rules = self.shown_setup_rules(&install.setup);
-        let (mut d, t) = setup.view_framed(size, &rules, &maps, hover, Some(&frame));
+        let (mut d, t) = setup.view_framed(size, rules, &maps, hover, Some(&frame));
         self.setup_targets = t;
         let panel = Setup::panel_rect(size);
         let y = panel.bottom() + 6;

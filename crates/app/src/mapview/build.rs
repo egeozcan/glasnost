@@ -10,6 +10,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
+use std::sync::Arc;
 
 use glasnost_convert::Import;
 use glasnost_convert::art::ProjectileColour;
@@ -221,7 +222,7 @@ pub struct Built {
     /// index there (S-0010 claims 13 and 24), for the tile radar colour.
     /// The upper-case file name is shared by all cells that show the file
     /// (design: render (#149)).
-    pub shown_tiles: BTreeMap<CellXY, (Rc<[u8]>, usize)>,
+    pub shown_tiles: BTreeMap<CellXY, (Arc<[u8]>, usize)>,
 }
 
 /// The fixed house names of S-0009 Import mapping (claim 27).
@@ -1377,7 +1378,7 @@ pub struct Painter {
     /// Animation types' drawing fields, read from their own art sections
     /// (S-0007 claim 34) once, by import registration index: the art file
     /// does not change during a game.
-    anim_types: BTreeMap<usize, std::rc::Rc<slots::AnimType>>,
+    anim_types: BTreeMap<usize, Arc<slots::AnimType>>,
     /// Each type's image cache of voxel part and shadow images (S-0105
     /// claims 26, 31), as scene images with their offsets.
     voxels: BTreeMap<(Kind, usize), voxel::ImageCache<Option<PlacedPart>>>,
@@ -1428,11 +1429,11 @@ pub struct Painter {
     /// depth-option part draw.
     canvas: voxel::VoxelCanvas,
     /// Parsed voxel models by file.
-    models: BTreeMap<Vec<u8>, Option<std::rc::Rc<voxel::VoxelModel>>>,
+    models: BTreeMap<Vec<u8>, Option<Arc<voxel::VoxelModel>>>,
     /// The voxel lighting table, once read. Shared, so that handing it to
     /// a part draw is not a copy of its rows.
     // design: render (#134)
-    vpl: Option<Option<Rc<Vpl>>>,
+    vpl: Option<Option<Arc<Vpl>>>,
     /// The protection colour masks and the extra-light values, once read:
     /// both are read from the import alone, which does not change during a
     /// game.
@@ -1443,11 +1444,11 @@ pub struct Painter {
     /// bytes do not change during a game ([`Assets`] changes only when it
     /// is loaded), so nothing invalidates them.
     // design: render (#149)
-    tile_files: BTreeMap<Vec<u8>, Option<Rc<TileFile>>>,
+    tile_files: BTreeMap<Vec<u8>, Option<Arc<TileFile>>>,
     /// The same tile files by the name as the catalogue spells it, so that
     /// a cell's lookup needs no upper-case copy of the name.
     // design: render (#149)
-    tile_spellings: BTreeMap<Vec<u8>, Option<Rc<TileFile>>>,
+    tile_spellings: BTreeMap<Vec<u8>, Option<Arc<TileFile>>>,
     /// The shared building companion depth image (S-0102 claims 31 and
     /// 33), once read.
     companion: Option<Companion>,
@@ -1479,7 +1480,7 @@ pub struct Painter {
     /// its section index, are read from the import and the assets, which
     /// do not change during a game, so nothing invalidates it.
     // design: render (#140)
-    piece_models: BTreeMap<usize, Rc<voxel::VoxelModel>>,
+    piece_models: BTreeMap<usize, Arc<voxel::VoxelModel>>,
     /// The level factors of the object height terms (S-0104 claim 13),
     /// thousandths per height level: λ, chosen by claim 2's per-cell
     /// ranking, and λ<sub>air</sub>, the ion storm's or the normal one.
@@ -1518,7 +1519,7 @@ pub struct Painter {
     /// first drawing: they come from the import, the art, the game's files
     /// and the typed rules, none of which changes during a game.
     // design: render (#133)
-    voxel_types: BTreeMap<(Kind, usize), Rc<VoxelType>>,
+    voxel_types: BTreeMap<(Kind, usize), Arc<VoxelType>>,
     /// Each owner's colour definition and whether it is ours
     /// ([`owner_definition`]), by owner name, under the options they were
     /// read with: an owner's colour depends on the import, which does not
@@ -1534,7 +1535,7 @@ pub struct Painter {
 struct VoxelType {
     /// The main body's file and model (S-0105 claims 12, 29; S-0504 F5).
     main_file: Vec<u8>,
-    main_model: Option<Rc<voxel::VoxelModel>>,
+    main_model: Option<Arc<voxel::VoxelModel>>,
     /// The main body's frame count, `None` without a model (S-0105 claim
     /// 16).
     main_frames: Option<u32>,
@@ -1605,7 +1606,7 @@ pub(super) type PlacedPart = (u32, [i32; 2]);
 struct TileFile {
     /// Shared by every cell's [`Built::shown_tiles`] entry that shows it.
     // design: render (#149)
-    name: Rc<[u8]>,
+    name: Arc<[u8]>,
     width: i32,
     height: i32,
     cells: Vec<Option<TileImages>>,
@@ -1911,14 +1912,14 @@ pub fn build_parts_with(
 
 impl<'a> Builder<'a> {
     /// Animation type `idx`'s drawing fields, from its own art section.
-    fn anim_fields(&mut self, idx: usize) -> std::rc::Rc<slots::AnimType> {
+    fn anim_fields(&mut self, idx: usize) -> Arc<slots::AnimType> {
         let import = self.import;
         let p = &mut self.p;
         p.anim_types
             .entry(idx)
             .or_insert_with(|| {
                 // spec: S-0007 claim 34 (the playback and drawing fields come from the animation's own art section)
-                std::rc::Rc::new(slots::read_anim(&p.art, anim_own_section(import, idx)))
+                Arc::new(slots::read_anim(&p.art, anim_own_section(import, idx)))
             })
             .clone()
     }
@@ -2106,7 +2107,7 @@ impl<'a> Builder<'a> {
     }
 
     /// A tile file decoded once: its size in cells and its tile cells.
-    fn tile_file(&mut self, file: &[u8]) -> Option<Rc<TileFile>> {
+    fn tile_file(&mut self, file: &[u8]) -> Option<Arc<TileFile>> {
         // design: render (#149) (a hit is a shared handle: no copy of the file's cells or of its name)
         if let Some(t) = self.p.tile_spellings.get(file) {
             return t.clone();
@@ -2115,7 +2116,7 @@ impl<'a> Builder<'a> {
         let decoded = match self.p.tile_files.get(&key) {
             Some(t) => t.clone(),
             None => {
-                let d = self.decode_tile_file(&key).map(Rc::new);
+                let d = self.decode_tile_file(&key).map(Arc::new);
                 self.p.tile_files.insert(key, d.clone());
                 d
             }
@@ -2150,7 +2151,7 @@ impl<'a> Builder<'a> {
                 .map(|t| t.as_ref().map_or(0, |t| t.flags))
                 .collect();
             Some(TileFile {
-                name: Rc::from(key),
+                name: Arc::from(key),
                 width: tmp.cells_x as i32,
                 height: tmp.cells_y as i32,
                 cells,
@@ -2265,7 +2266,7 @@ impl<'a> Builder<'a> {
             // spec: S-0010 claim 20 (the radar's tile colour comes from the image variant the cell shows)
             self.built
                 .shown_tiles
-                .insert(c, (Rc::clone(&image.name), index));
+                .insert(c, (Arc::clone(&image.name), index));
             let cell_images = match image.cells.get(index).copied().flatten() {
                 Some(i) => i,
                 // spec: S-0010 claim 24 (missing tile cells: the plain image's tile cell at t mod (w × h) instead, our engine's correction with no switch; none there either: nothing painted)
@@ -4015,14 +4016,14 @@ impl<'a> Builder<'a> {
                 // spec: S-0317 claim 23 (the section drawn with claim 22's transform only, no motion-file transform)
                 // design: render (#140) (the one-section model made once per type and shared)
                 let one = match self.p.piece_models.get(&d.idx) {
-                    Some(m) => Rc::clone(m),
+                    Some(m) => Arc::clone(m),
                     None => {
-                        let m = Rc::new(voxel::VoxelModel::from_sections(
+                        let m = Arc::new(voxel::VoxelModel::from_sections(
                             vec![section.clone()],
                             None,
                             &q,
                         ));
-                        self.p.piece_models.insert(d.idx, Rc::clone(&m));
+                        self.p.piece_models.insert(d.idx, Arc::clone(&m));
                         m
                     }
                 };
@@ -5365,7 +5366,7 @@ impl<'a> Builder<'a> {
 
     /// A parsed voxel model and its motion file from the assets, parsed
     /// once.
-    fn voxel_model(&mut self, file: &[u8]) -> Option<std::rc::Rc<voxel::VoxelModel>> {
+    fn voxel_model(&mut self, file: &[u8]) -> Option<Arc<voxel::VoxelModel>> {
         let key = upper(file);
         if let Some(m) = self.p.models.get(&key) {
             return m.clone();
@@ -5375,7 +5376,7 @@ impl<'a> Builder<'a> {
                 .assets
                 .get(&hva_name(file))
                 .and_then(|b| Hva::parse(b).ok());
-            std::rc::Rc::new(voxel::VoxelModel::new(
+            Arc::new(voxel::VoxelModel::new(
                 &vxl,
                 hva.as_ref(),
                 &VoxelQuirks::default(),
@@ -5387,16 +5388,16 @@ impl<'a> Builder<'a> {
 
     /// A parsed voxel model without a motion file, parsed once (a voxel
     /// animation's own model, S-0007 claim 30).
-    fn bare_voxel_model(&mut self, file: &[u8]) -> Option<std::rc::Rc<voxel::VoxelModel>> {
+    fn bare_voxel_model(&mut self, file: &[u8]) -> Option<Arc<voxel::VoxelModel>> {
         let mut key = upper(file);
         // Our cache key: kept apart from the same file loaded with its motion file.
         key.extend_from_slice(b"|bare");
         if let Some(m) = self.p.models.get(&key) {
             return m.clone();
         }
-        let m = Vxl::parse(self.assets.get(file)?).ok().map(|vxl| {
-            std::rc::Rc::new(voxel::VoxelModel::new(&vxl, None, &VoxelQuirks::default()))
-        });
+        let m = Vxl::parse(self.assets.get(file)?)
+            .ok()
+            .map(|vxl| Arc::new(voxel::VoxelModel::new(&vxl, None, &VoxelQuirks::default())));
         self.p.models.insert(key, m.clone());
         m
     }
@@ -5426,7 +5427,7 @@ impl<'a> Builder<'a> {
     /// is S-0013's). A missing or too short file gives the
     /// empty table, whose rows all read as zero (claim 38,
     /// `quirks.vpl_unloaded_rows_blank`).
-    fn vpl(&mut self) -> Option<Rc<Vpl>> {
+    fn vpl(&mut self) -> Option<Arc<Vpl>> {
         let assets = self.assets;
         let v = self
             .p
@@ -5435,7 +5436,7 @@ impl<'a> Builder<'a> {
                 assets
                     .get(VPL_FILE)
                     .and_then(|b| Vpl::parse(b).ok())
-                    .map(Rc::new)
+                    .map(Arc::new)
             })
             .clone();
         let blank = VoxelQuirks::default().vpl_unloaded_rows_blank;
@@ -5467,7 +5468,7 @@ impl<'a> Builder<'a> {
                 } else {
                     notes::VPL_REJECTED
                 });
-                Rc::new(Vpl::empty())
+                Arc::new(Vpl::empty())
             }
         };
         Some(v)
@@ -5693,7 +5694,7 @@ impl<'a> Builder<'a> {
         kind: Kind,
         idx: usize,
         art: &glasnost_convert::art::TypeArt,
-    ) -> Option<Rc<VoxelType>> {
+    ) -> Option<Arc<VoxelType>> {
         if let Some(t) = self.p.voxel_types.get(&(kind, idx)) {
             return Some(t.clone());
         }
@@ -5797,7 +5798,7 @@ impl<'a> Builder<'a> {
             rule_angle(self.import, kind, idx, b"RollAngle", ROLL_ANGLE_DEFAULT),
             rule_real(self.import, kind, idx, b"PitchSpeed").unwrap_or(PITCH_SPEED_DEFAULT),
         );
-        let t = Rc::new(VoxelType {
+        let t = Arc::new(VoxelType {
             main_file,
             main_model,
             main_frames,
@@ -8045,7 +8046,7 @@ pub fn minimap(map: &Map, colours: &BTreeMap<CellXY, [u8; 3]>) -> (u32, u32, Vec
 /// tile cell its shown image holds (S-0010 claim 20; the second colour has
 /// no effect on the radar), for the cells whose tile file was found.
 pub fn tile_radar_colours(
-    shown: &BTreeMap<CellXY, (Rc<[u8]>, usize)>,
+    shown: &BTreeMap<CellXY, (Arc<[u8]>, usize)>,
     assets: &Assets,
 ) -> BTreeMap<CellXY, [u8; 3]> {
     let mut files: BTreeMap<&[u8], Option<Tmp>> = BTreeMap::new();

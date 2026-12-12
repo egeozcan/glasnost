@@ -53,6 +53,9 @@ use glasnost_ui::settings::SettingsHit;
 /// so the size of its largest variant does not matter.
 #[allow(clippy::large_enum_variant)]
 pub enum Job {
+    /// Enumerate a native folder and mount its files on the loader.
+    #[cfg(not(target_arch = "wasm32"))]
+    Folder(std::path::PathBuf),
     /// Mount the picked install files.
     Mount(Vec<PickedFile>),
     /// Read the menus' data from the mounted install.
@@ -100,17 +103,24 @@ pub enum Done {
     Started(Vfs, Box<Result<Session, String>>, SoundBank),
 }
 
+async fn mount(files: Vec<PickedFile>) -> Done {
+    let result = match crate::viewer::tasks::mount(files).await {
+        crate::viewer::tasks::TaskResult::Mounted(Ok(b)) => Ok(b.0),
+        crate::viewer::tasks::TaskResult::Mounted(Err(e)) => Err(e),
+        _ => Err("mounting gave no file system".into()),
+    };
+    Done::Mounted(result)
+}
+
 /// Runs a job.
 pub async fn run_job(job: Job) -> Done {
     match job {
-        Job::Mount(files) => {
-            let result = match crate::viewer::tasks::mount(files).await {
-                crate::viewer::tasks::TaskResult::Mounted(Ok(b)) => Ok(b.0),
-                crate::viewer::tasks::TaskResult::Mounted(Err(e)) => Err(e),
-                _ => Err("mounting gave no file system".into()),
-            };
-            Done::Mounted(result)
-        }
+        #[cfg(not(target_arch = "wasm32"))]
+        Job::Folder(dir) => match crate::viewer::tasks::native_files(&dir) {
+            Ok(files) => mount(files).await,
+            Err(e) => Done::Mounted(Err(e)),
+        },
+        Job::Mount(files) => mount(files).await,
         Job::Prepare(mut vfs) => {
             let r = install::prepare(&mut vfs).await.map(Box::new);
             Done::Prepared(vfs, r)
@@ -151,7 +161,7 @@ pub async fn run_job(job: Job) -> Done {
                 // spec: S-0701 claim 34 (each announcement a separate file, opened through the file lookup, never from the bank)
                 for name in speech.files(set) {
                     if let Some(f) = glasnost_convert::inputs::read(&vfs, &name).await {
-                        voices.add_file(&name, std::rc::Rc::from(f.bytes));
+                        voices.add_file_bytes(&name, &f.bytes);
                     }
                 }
             }
@@ -203,7 +213,8 @@ pub struct FrameImages {
 pub struct Client {
     /// The screens.
     pub shell: Shell,
-    /// The install's menu data, once read.
+    /// The install's menu data, once read. Replace through [`Done::Prepared`]
+    /// so the immutable map index, swatches and previews change with it.
     pub install: Option<Install>,
     /// The session's palette state as its last started game left it,
     /// handed to the next game (S-0103 claims 2 and 3); `None` before the
@@ -253,6 +264,8 @@ pub struct Client {
     /// The person asked to pick an install folder.
     pub pick_install: bool,
     busy: bool,
+    /// Distinguish a failed mount without a VFS from awaiting a folder.
+    pub(super) mount_failed: bool,
     pacer: Pacer,
     unsync: Rng,
     pointer: Option<Point>,
@@ -352,6 +365,9 @@ pub struct Client {
     /// The map picker's decoded previews (design: map picker (lead's
     /// request 2026-11-13)).
     previews: maps::Previews,
+    /// Indexed once per successful install, alongside the preview cache.
+    map_list: glasnost_ui::mappick::MapList<'static>,
+    blind_rules: Option<ui_setup::SetupRules>,
 }
 
 impl Client {
@@ -379,6 +395,7 @@ impl Client {
             quit: false,
             pick_install: false,
             busy: false,
+            mount_failed: false,
             pacer: Pacer::default(),
             unsync: Rng::new(1),
             pointer: None,
@@ -431,6 +448,8 @@ impl Client {
             wheel_carry: Carry::default(),
             wheel_strip: Strip::default(),
             previews: maps::Previews::default(),
+            map_list: Default::default(),
+            blind_rules: None,
         }
     }
 
@@ -440,7 +459,7 @@ impl Client {
         Scale::fit(i32::from(self.settings.ui_scale), self.size)
     }
 
-    /// Whether a job is running (on the web a job leaves `job` when it
+    /// Whether a job is running (a job leaves `job` when it
     /// starts and reports back later).
     pub fn busy(&self) -> bool {
         self.busy
@@ -516,9 +535,29 @@ impl Client {
         self.job = Some(Job::Mount(files));
     }
 
+    /// An unwinding loader lost its in-flight mount. Never reuse its
+    /// menu entries with another file system. A new mount can retry.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn loader_failed(&mut self) {
+        self.busy = false;
+        self.mount_failed = true;
+        self.status = "Loading failed. Pick the install again.".into();
+        if self.vfs.is_none() {
+            self.install = None;
+            self.map_list = Default::default();
+            self.blind_rules = None;
+            self.previews = maps::Previews::default();
+            self.palettes = None;
+            self.net_loading = false;
+            self.net_leave();
+            self.shell.screen = Screen::Menu;
+        }
+    }
+
     /// The result of a job.
     pub fn done(&mut self, d: Done) {
         self.busy = false;
+        self.mount_failed = matches!(d, Done::Mounted(Err(_)));
         match d {
             Done::Mounted(Ok(vfs)) => {
                 self.status = "Reading the rules and maps...".into();
@@ -527,11 +566,28 @@ impl Client {
             }
             Done::Mounted(Err(e)) => self.status = e,
             Done::Prepared(vfs, r) => {
-                self.vfs = Some(vfs);
+                // Keep an existing install and its file references together
+                // if loading a replacement fails.
+                if r.is_ok() || self.install.is_none() {
+                    self.vfs = Some(vfs);
+                }
                 match r {
                     Ok(i) => {
                         self.status = format!("Install ready: {}.", i.summary);
+                        self.map_list = glasnost_ui::mappick::MapList::new(
+                            i.maps.iter().map(|(_, m)| m.clone()).collect::<Vec<_>>(),
+                            i.map_info
+                                .iter()
+                                .map(|m| m.facts.clone())
+                                .collect::<Vec<_>>(),
+                        );
+                        let mut blind = i.setup.clone();
+                        blind.colours = install::colour_blind_swatches();
+                        self.blind_rules = Some(blind);
                         self.install = Some(*i);
+                        if self.shell.screen == Screen::Setup {
+                            self.refilter_maps();
+                        }
                         // Another install's maps: its previews are not these.
                         self.previews = maps::Previews::default();
                         // Another install: its first game reads the palettes as at program start.
@@ -558,6 +614,13 @@ impl Client {
                         // spec: S-0103 claim 3 (the session's palettes, as this game started them, for its next game)
                         self.palettes = Some(s.loaded.palettes.clone());
                         s.resize(self.size, self.ui_scale());
+                        // spec: S-0214 claim 35 (e), S-0111 claim 20.
+                        // Restore the pointer on the current tooltip clock.
+                        s.clock_ms = self.clock;
+                        s.mods = self.mods;
+                        if let Some(p) = self.pointer {
+                            s.pointer_moved(p);
+                        }
                         self.captions.clear();
                         // A fresh atlas per game: the icons of the last one go.
                         self.painter = Painter::with_side(self.atlas_side);
@@ -640,11 +703,11 @@ impl Client {
     /// A game starts to load (S-0703 claim 11): the music playing in the
     /// menus stops at once and the loading track, if any, starts.
     pub(super) fn loading_music(&mut self) {
-        let player = self
-            .install
-            .as_ref()
-            .and_then(|i| i.music.as_ref())
-            .map(|m| m.player_with(super::music_share::track_source(&m.files)));
+        let music = self.install.as_ref().and_then(|i| i.music.as_ref());
+        #[cfg(not(target_arch = "wasm32"))]
+        let player = music.map(super::native_jobs::loading_player);
+        #[cfg(target_arch = "wasm32")]
+        let player = music.map(|m| m.player_with(super::music_share::track_source(&m.files)));
         let Some(player) = player else {
             if let Some(a) = self.audio.as_mut() {
                 a.stop_music();
@@ -693,6 +756,11 @@ impl Client {
             _ => {
                 if !matches!(phase, MusicPhase::Menu | MusicPhase::Off) {
                     a.stop_music();
+                    if phase == MusicPhase::Loading {
+                        // A cancelled start can have an unpolled loading
+                        // voice. Drop its receiver and release its worker.
+                        a.set_music(None);
+                    }
                 }
                 a.menu_frame();
             }
@@ -1091,10 +1159,10 @@ impl Client {
             self.open_settings(false);
             return;
         }
-        let rules = self.install.as_ref().map(|i| i.setup.clone());
+        let rules = self.install.as_ref().map(|i| &i.setup);
         match rules {
             Some(r) => {
-                let e = self.shell.menu(hit, &r);
+                let e = self.shell.menu(hit, r);
                 if hit == MenuHit::Skirmish {
                     // A kept search and filters may leave out the map chosen.
                     self.refilter_maps();
@@ -1687,12 +1755,15 @@ impl Client {
 
     /// The setup values as the screens show them: with the colour-blind
     /// swatches when the person asked for them.
-    fn shown_setup_rules(&self, rules: &ui_setup::SetupRules) -> ui_setup::SetupRules {
-        let mut r = rules.clone();
+    fn shown_setup_rules<'a>(
+        &'a self,
+        rules: &'a ui_setup::SetupRules,
+    ) -> &'a ui_setup::SetupRules {
         if self.settings.colour_blind {
-            r.colours = install::colour_blind_swatches();
+            self.blind_rules.as_ref().unwrap_or(rules)
+        } else {
+            rules
         }
-        r
     }
 
     /// The whole frame drawn on the CPU (tests and local snapshots).

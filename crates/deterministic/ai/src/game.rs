@@ -113,18 +113,25 @@ impl Game {
         catalogue: Arc<TileCatalogue>,
         setup: GameSetup,
     ) -> Result<Self, LoadError> {
-        let world = new_game(rules.clone(), map, catalogue, &setup)?;
+        let world = new_game(rules, map, catalogue, &setup)?;
+        Ok(Self::from_start(world, map, map_name, setup))
+    }
+
+    /// Attach the same seats and replay as [`Game::new`] to the fresh
+    /// world returned by [`new_game`] for this map and setup. The client
+    /// already has that world for the initial drawing (design: #557).
+    pub fn from_start(world: World, map: &Map, map_name: &str, setup: GameSetup) -> Self {
         let seats = ai_houses(&setup)
             .into_iter()
             .filter(|&h| !world.houses[usize::from(h.0)].removed)
             .map(|h| Seat::start(setup.ai_seat(usize::from(h.0)), &world, map, h))
             .collect();
-        let replay = Replay::new(&rules, map_name, setup);
-        Ok(Self {
+        let replay = Replay::new(world.rules(), map_name, setup);
+        Self {
             world,
             seats,
             replay,
-        })
+        }
     }
 
     /// Issues a person's order in the current tick; it is recorded in the

@@ -11,8 +11,20 @@ use std::pin::Pin;
 /// Future returned by [`ByteSource::read_at`].
 pub type ReadFuture<'a> = Pin<Box<dyn Future<Output = io::Result<Vec<u8>>> + 'a>>;
 
+/// A native file handle which can travel with a mounted install. Reads
+/// themselves still run to completion on the thread that started them.
+#[cfg(not(target_arch = "wasm32"))]
+pub type SharedSource = std::sync::Arc<dyn ByteSource + Send + Sync>;
+
 /// A file that can be read by byte range.
 pub trait ByteSource {
+    /// Share a native source with the loading thread, when supported.
+    /// Custom, thread-local readers need not implement this.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn shared(&self) -> Option<SharedSource> {
+        None
+    }
+
     /// Length in bytes.
     fn len(&self) -> u64;
 
@@ -30,6 +42,25 @@ pub trait ByteSource {
     #[cfg(not(target_arch = "wasm32"))]
     fn native_file(&self) -> Option<FileSource> {
         None
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl ByteSource for SharedSource {
+    fn shared(&self) -> Option<SharedSource> {
+        Some(self.clone())
+    }
+
+    fn native_file(&self) -> Option<FileSource> {
+        self.as_ref().native_file()
+    }
+
+    fn len(&self) -> u64 {
+        self.as_ref().len()
+    }
+
+    fn read_at(&self, offset: u64, len: usize) -> ReadFuture<'_> {
+        self.as_ref().read_at(offset, len)
     }
 }
 
@@ -52,6 +83,11 @@ pub(crate) fn in_range(total: u64, offset: u64, len: usize) -> bool {
 pub struct MemSource(pub Vec<u8>);
 
 impl ByteSource for MemSource {
+    #[cfg(not(target_arch = "wasm32"))]
+    fn shared(&self) -> Option<SharedSource> {
+        Some(std::sync::Arc::new(self.clone()))
+    }
+
     fn len(&self) -> u64 {
         self.0.len() as u64
     }
@@ -74,6 +110,11 @@ impl ByteSource for MemSource {
 pub struct Unopened(pub u64);
 
 impl ByteSource for Unopened {
+    #[cfg(not(target_arch = "wasm32"))]
+    fn shared(&self) -> Option<SharedSource> {
+        Some(std::sync::Arc::new(*self))
+    }
+
     fn len(&self) -> u64 {
         self.0
     }
@@ -145,6 +186,10 @@ impl FileSource {
 
 #[cfg(not(target_arch = "wasm32"))]
 impl ByteSource for FileSource {
+    fn shared(&self) -> Option<SharedSource> {
+        Some(std::sync::Arc::new(self.clone()))
+    }
+
     fn len(&self) -> u64 {
         self.len
     }

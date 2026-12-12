@@ -16,6 +16,7 @@
 //! C1 part 1)".
 
 use std::sync::Arc;
+use std::task::Poll;
 
 use glasnost_fmt::wav::WavInfo;
 use glasnost_ini::Document;
@@ -472,11 +473,11 @@ impl TrackData {
         }
     }
 
-    fn decode(&mut self, info: &WavInfo, k: usize, out: &mut Vec<i16>) -> bool {
+    fn decode(&mut self, info: &WavInfo, k: usize, out: &mut Vec<i16>) -> Poll<Option<usize>> {
         match self {
-            Self::Whole(b) => info.decode_chunk(b, k, out).is_ok(),
+            Self::Whole(b) => Poll::Ready(info.decode_chunk(b, k, out).ok().map(|()| k + 1)),
             #[cfg(not(target_arch = "wasm32"))]
-            Self::Stream(s) => info.decode_from(s, k, out).is_ok(),
+            Self::Stream(s) => s.decode(info, k, out),
         }
     }
 }
@@ -529,7 +530,7 @@ impl MusicVoice {
 
     /// Decodes until frame `i` is held (or the file ends); drops frames
     /// before `keep`.
-    fn fill(&mut self, i: u64, keep: u64) {
+    fn fill(&mut self, i: u64, keep: u64) -> bool {
         while i >= self.end() && self.next_chunk < self.chunks {
             if keep > self.base {
                 let base = keep.min(self.end());
@@ -537,13 +538,14 @@ impl MusicVoice {
                 self.buf.drain(..drop);
                 self.base = base;
             }
-            let k = self.next_chunk;
-            self.next_chunk += 1;
-            if !self.file.decode(&self.info, k, &mut self.buf) {
+            match self.file.decode(&self.info, self.next_chunk, &mut self.buf) {
+                Poll::Pending => return false,
+                Poll::Ready(Some(next)) => self.next_chunk = next,
                 // A block that does not decode ends the track's sound.
-                self.chunks = self.next_chunk;
+                Poll::Ready(None) => self.chunks = self.next_chunk,
             }
         }
+        true
     }
 
     fn sample(&self, f: u64, c: usize) -> i64 {
@@ -569,8 +571,7 @@ impl MusicVoice {
         let frames = acc.len() / 2;
         for f in 0..frames {
             let i = self.pos >> 32;
-            self.fill(i + 1, i);
-            if i >= self.end() {
+            if !self.fill(i + 1, i) || i >= self.end() {
                 break;
             }
             let j = (i + 1).min(self.end() - 1);

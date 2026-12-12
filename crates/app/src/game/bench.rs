@@ -529,7 +529,7 @@ impl Bench {
             return;
         }
         let Some(install) = c.install.as_ref() else {
-            if c.vfs.is_some() {
+            if c.mount_failed || c.vfs.is_some() {
                 let why = format!("the install was not read: {}", c.status);
                 self.fail(why);
             }
@@ -726,6 +726,10 @@ impl Bench {
     }
 
     fn run(&mut self, c: &mut Client) {
+        // The benchmark owns the view. A pointer left at the edge while
+        // loading must not scroll it during the virtual clock's update.
+        c.pointer_left();
+        c.modifiers(Default::default());
         let start = now();
         if let Some(last) = self.rows.last_mut() {
             last.total = Some(start - last.start - std::mem::take(&mut self.excluded));
@@ -1701,6 +1705,42 @@ mod tests {
             start: now(),
             ..Row::default()
         });
+    }
+
+    #[test]
+    fn a_timed_view_ignores_the_window_pointer() {
+        use crate::mapview::load::Loaded;
+        use glasnost_ai::fixture;
+        use glasnost_ui::geom::Point;
+
+        let mut c = Client::new();
+        let mut setup = fixture::setup(7);
+        // Session::bare chooses a human viewer. The benchmark has a
+        // viewer even when all houses are AI-controlled.
+        setup.houses[0].ai = false;
+        let loaded = Loaded::bare(
+            fixture::map(),
+            fixture::rules(),
+            fixture::catalogue(),
+            &setup,
+        )
+        .unwrap();
+        let mut s = Session::bare(loaded, "synthetic".into(), None).unwrap();
+        s.resize((1024, 768), c.ui_scale());
+        s.set_test_cursor(504, (8, 8));
+        // spec: S-0201 claim 14, S-0214 claim 35 (e). No order block
+        // masks the pointer in this synthetic frame.
+        s.play.game.world.orders_blocked_through = s.play.game.world.tick - 1;
+        c.session = Some(s);
+        c.shell.screen = Screen::Game;
+        c.pointer_moved(Point::new(0, 100));
+        let s = c.session.as_mut().unwrap();
+        s.update_cursor(&mut c.painter);
+        assert!(s.cursor_frame().is_some());
+        running(0, 2).before_frame(&mut c);
+        let s = c.session.as_mut().unwrap();
+        s.update_cursor(&mut c.painter);
+        assert!(s.cursor_frame().is_none());
     }
 
     /// #92: a frame the window could not draw (no surface texture) is not a
