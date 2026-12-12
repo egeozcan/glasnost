@@ -945,7 +945,7 @@ fn voice_streams_ima_tracks() {
     let pcm = Pcm::synthetic_tone(RATE, 2, 9000, 40, 9000, 3);
     let (file, recon) = glasnost_fmt::wav::ima_wav(&pcm, 512);
     let info = WavInfo::parse(&file).unwrap();
-    let mut v = MusicVoice::new(info, Arc::from(file), RATE);
+    let mut v = MusicVoice::new(info, Arc::new(file), RATE);
     let mut acc = vec![0i64; 9000 * 2];
     v.mix(&mut acc, 1 << 16);
     let got: Vec<i16> = acc.iter().map(|&s| s as i16).collect();
@@ -1332,7 +1332,7 @@ fn mu10c_data_cut_short_or_longer() {
     }
     // The voice plays what the header gives, not the data after it.
     let info = playable(&long, long.len()).unwrap();
-    let mut v = MusicVoice::new(info, Arc::from(long.clone()), RATE);
+    let mut v = MusicVoice::new(info, Arc::new(long.clone()), RATE);
     let mut acc = vec![0i64; 1600 * 2];
     v.mix(&mut acc, 1 << 16);
     assert!(v.finished());

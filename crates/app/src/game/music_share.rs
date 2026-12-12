@@ -260,7 +260,7 @@ impl<S: ShareStore + 'static> SharedTracks<S> {
             Poll::Ready(r) => {
                 self.pending = None;
                 // spec: S-0703 claim 8 (a file that can no longer be read: the start fails)
-                r.map_or(Load::Failed, |b| Load::Ready(Arc::from(b)))
+                r.map_or(Load::Failed, |b| Load::Ready(Arc::new(b)))
             }
         }
     }

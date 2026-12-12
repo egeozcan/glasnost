@@ -501,7 +501,9 @@ impl Audio {
             self.mixer.set_music(Some(v));
         }
         // spec: S-0703 claim 12 (our engine: on the end screen the score track is timed by the audio output, not by audio passes)
-        if timed && let Some(v) = m.screen_update(self.mixer.has_music(), rate) {
+        if timed && self.mixer.take_music_interruption() {
+            m.screen_interrupted();
+        } else if timed && let Some(v) = m.screen_update(self.mixer.has_music(), rate) {
             self.mixer.set_music(v);
         }
     }

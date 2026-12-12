@@ -58,26 +58,59 @@ pub struct WavInfo {
     pub fact_frames: Option<u64>,
 }
 
+/// Byte ranges of a WAVE file, either in memory or in a sliding window.
+/// A read only has to hold one header field, PCM chunk or IMA block.
+pub trait WavSource {
+    /// The caller can distinguish read errors from format errors.
+    type Error: From<Error>;
+    /// Length of the file, including its header.
+    fn file_len(&self) -> usize;
+    /// Returns exactly `len` bytes at `offset` or an error.
+    fn bytes(&mut self, offset: usize, len: usize) -> std::result::Result<&[u8], Self::Error>;
+}
+
+impl WavSource for &[u8] {
+    type Error = Error;
+
+    fn file_len(&self) -> usize {
+        self.len()
+    }
+
+    fn bytes(&mut self, offset: usize, len: usize) -> Result<&[u8]> {
+        crate::bytes::slice(self, offset, len)
+    }
+}
+
 impl WavInfo {
     /// Reads the header of a WAVE file from its first bytes, which must
     /// reach the `data` chunk's header (not its body). Chunks other than
     /// `fmt `, `fact` and `data` are skipped (each padded to an even length,
     /// as RIFF requires). Formats other than plain PCM and IMA ADPCM are
     /// [`Error::Unsupported`].
-    pub fn parse(head: &[u8]) -> Result<Self> {
-        let mut r = Reader::new(head);
+    pub fn parse(mut head: &[u8]) -> Result<Self> {
+        Self::parse_from(&mut head)
+    }
+
+    /// Reads the header by range, skipping even large ancillary chunks
+    /// without loading their bodies.
+    pub fn parse_from<S: WavSource>(file: &mut S) -> std::result::Result<Self, S::Error> {
+        let total = file.file_len();
+        let mut r = Reader::new(file.bytes(0, total.min(12))?);
         if r.array::<4>()? != *b"RIFF" {
-            return Err(Error::Invalid("not a RIFF file"));
+            return Err(Error::Invalid("not a RIFF file").into());
         }
         r.skip(4)?;
         if r.array::<4>()? != *b"WAVE" {
-            return Err(Error::Invalid("not a WAVE file"));
+            return Err(Error::Invalid("not a WAVE file").into());
         }
         let mut format: Option<(WavCoding, u16, u32)> = None;
         let mut fact = None;
-        while r.remaining() >= 8 {
+        let mut pos = r.pos();
+        while total - pos >= 8 {
+            let mut r = Reader::new(file.bytes(pos, 8)?);
             let id = r.array::<4>()?;
             let len = r.u32()? as usize;
+            pos += 8;
             if &id == b"data" {
                 let (coding, channels, sample_rate) =
                     format.ok_or(Error::Invalid("WAVE data before its format"))?;
@@ -85,26 +118,26 @@ impl WavInfo {
                     coding,
                     sample_rate,
                     channels,
-                    data_offset: r.pos(),
+                    data_offset: pos,
                     data_len: len,
                     fact_frames: fact,
                 });
             }
-            let avail = len.min(r.remaining());
-            let body = r.bytes(avail)?;
+            let avail = len.min(total - pos);
             match &id {
-                b"fmt " => format = Some(parse_format(body)?),
-                b"fact" if body.len() >= 4 => {
-                    let mut f = Reader::new(body);
+                b"fmt " => format = Some(parse_format(file.bytes(pos, avail.min(16))?)?),
+                b"fact" if avail >= 4 => {
+                    let mut f = Reader::new(file.bytes(pos, 4)?);
                     fact = Some(u64::from(f.u32()?));
                 }
                 _ => {}
             }
-            if len % 2 == 1 && r.remaining() > 0 {
-                r.skip(1)?;
+            pos += avail;
+            if len % 2 == 1 && pos < total {
+                pos += 1;
             }
         }
-        Err(Error::Invalid("WAVE file without a data chunk"))
+        Err(Error::Invalid("WAVE file without a data chunk").into())
     }
 
     /// Bytes of each IMA block's channel headers.
@@ -188,21 +221,31 @@ impl WavInfo {
     /// file (or at least every byte through that chunk). Chunk boundaries
     /// fall on whole frames, so the chunks in order give exactly what
     /// [`Pcm::from_wav`] returns.
-    pub fn decode_chunk(&self, file: &[u8], k: usize, out: &mut Vec<i16>) -> Result<()> {
-        let present = self.data_present(file.len());
-        let data = file
-            .get(self.data_offset..self.data_offset + present)
-            .ok_or(Error::Invalid("WAVE data outside the file"))?;
+    pub fn decode_chunk(&self, mut file: &[u8], k: usize, out: &mut Vec<i16>) -> Result<()> {
+        self.decode_from(&mut file, k, out)
+    }
+
+    /// Like [`Self::decode_chunk`], reading just the selected range.
+    pub fn decode_from<S: WavSource>(
+        &self,
+        file: &mut S,
+        k: usize,
+        out: &mut Vec<i16>,
+    ) -> std::result::Result<(), S::Error> {
+        if self.data_offset > file.file_len() {
+            return Err(Error::Invalid("WAVE data outside the file").into());
+        }
+        let present = self.data_present(file.file_len());
         let ch = usize::from(self.channels);
         match self.coding {
             WavCoding::U8 | WavCoding::I16 => {
                 let width = if self.coding == WavCoding::U8 { 1 } else { 2 };
                 let frame = width * ch;
-                let start = k.saturating_mul(PCM_CHUNK_FRAMES * frame);
-                let end = start
-                    .saturating_add(PCM_CHUNK_FRAMES * frame)
-                    .min(data.len());
-                let body = data.get(start..end).unwrap_or(&[]);
+                let start = k.saturating_mul(PCM_CHUNK_FRAMES * frame).min(present);
+                let body = file.bytes(
+                    self.data_offset + start,
+                    (present - start).min(PCM_CHUNK_FRAMES * frame),
+                )?;
                 if width == 1 {
                     out.extend(body.iter().map(|&b| (i16::from(b) - 128) << 8));
                 } else {
@@ -216,10 +259,11 @@ impl WavInfo {
             }
             WavCoding::Ima { block_align } => {
                 let start = k.saturating_mul(block_align);
-                if start >= data.len() {
+                if start >= present {
                     return Ok(());
                 }
-                let block = &data[start..(start + block_align).min(data.len())];
+                let block =
+                    file.bytes(self.data_offset + start, (present - start).min(block_align))?;
                 let before = out.len();
                 ima_block_decode_into(block, self.channels, block_align, out)?;
                 if let Some(f) = self.fact_frames {
