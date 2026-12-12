@@ -184,6 +184,152 @@ fn attached_loop_dormant_and_restart() {
     assert!(m.is_playing(id));
 }
 
+// spec: S-0701 claims 7, 10 and 23 (a finishing loop still follows its
+// object, even if a new request on the same anchor fails or starts)
+#[test]
+fn shared_anchor_survives_pool_and_pass_compaction() {
+    let mut m = mixer();
+    m.set_view(view((0, 0)));
+    let mut e = entry();
+    e.control.looped = true;
+    e.limit = 0;
+    let p = prep_with(0, e, vec![clip(100, 1000)]);
+    let attached = |anchor| Where::Attached {
+        anchor,
+        pos: at(400, 300),
+    };
+    let hole = m.request(p.clone(), attached(7), FULL).unwrap();
+    let old = m.request(p.clone(), attached(7), FULL).unwrap();
+    let other = m.request(p.clone(), attached(8), FULL).unwrap();
+    m.service(0);
+    render(&mut m, 30);
+    m.finish_anchor(7);
+    m.stop(hole);
+    assert_eq!(
+        m.request(
+            p.clone(),
+            Where::Attached {
+                anchor: 7,
+                pos: at(5000, 300)
+            },
+            FULL
+        ),
+        Err(Refused::OutOfRange)
+    );
+    m.move_anchor(7, at(1100, 300));
+    assert_eq!(m.placement(old), Some((8192, 15360)));
+
+    for _ in 3..POOL {
+        m.request(p.clone(), attached(9), FULL).unwrap();
+    }
+    let new = m.request(p.clone(), attached(7), FULL).unwrap();
+    assert_eq!(
+        m.request(p.clone(), attached(7), FULL),
+        Err(Refused::PoolFull)
+    );
+    m.finish_anchor(9);
+    m.service(40);
+    assert_eq!(m.alive(), 3);
+    m.move_anchor(7, at(800, 300));
+    for id in [old, new] {
+        assert_eq!(m.placement(id), Some((FULL, 12288)));
+    }
+    assert_eq!(m.placement(other), Some((FULL, CENTRE)));
+    render(&mut m, 70);
+    assert!(!m.is_alive(old));
+    assert!(m.is_playing(new));
+    m.finish_anchor(7);
+    render(&mut m, 30);
+    assert!(!m.is_alive(new));
+    assert!(m.is_playing(other));
+
+    m.clear_sounds();
+    let fresh = m.request(p, attached(8), FULL).unwrap();
+    m.finish_anchor(7);
+    m.move_anchor(7, at(0, 0));
+    assert_eq!(m.placement(fresh), Some((FULL, CENTRE)));
+}
+
+/// #561: a 250-instance pass with 200 movement updates, half of them
+/// misses, and 100 requests for one entry with a limit of five.
+#[test]
+#[ignore]
+fn bench_anchor_pass() {
+    let mut m = mixer();
+    m.set_view(view((0, 0)));
+    let mut e = entry();
+    e.limit = 0;
+    let movement = prep(0, e.clone(), 1);
+    e.limit = 5;
+    let burst = prep(1, e, 1);
+    let mut spent = std::time::Duration::ZERO;
+    let mut digest = 0u64;
+    for t in 0..2000 {
+        m.clear();
+        for anchor in 0..150 {
+            let at = Where::Attached {
+                anchor,
+                pos: at(400, 300),
+            };
+            m.request(movement.clone(), at, FULL).unwrap();
+        }
+        for i in 0..100 {
+            m.request(burst.clone(), Where::Screen, FULL - (i * 127 + t) % FULL)
+                .unwrap();
+        }
+        let start = std::time::Instant::now();
+        for a in 50..250 {
+            m.move_anchor(a, at((a as i32 * 7 + t) % 1200, 300));
+        }
+        m.service(i64::from(t) * 40);
+        spent += start.elapsed();
+        for s in render(&mut m, 64) {
+            digest = digest.wrapping_mul(31).wrapping_add(s as u64);
+        }
+    }
+    println!(
+        "anchor pass: {:.2} us, PCM {digest:016x}",
+        spent.as_secs_f64() * 500.0
+    );
+}
+
+// spec: S-0701 claims 8, 9 and 13 (rank in list order even where the
+// loudness bands overlap, then allocate channels and draw for survivors).
+#[test]
+fn limiting_a_burst_matches_a_full_list_scan() {
+    let play = |interrupt| {
+        let mut m = mixer();
+        let mut e = entry();
+        e.limit = 5;
+        e.control.interrupt = interrupt;
+        e.fshift = (-5, 5);
+        let prep = prep(0, e, 1);
+        for i in 0..250 {
+            if i == 5 {
+                m.service(0);
+            }
+            let level = FULL - (i * 1103 % 7900);
+            m.request(prep.clone(), Where::Screen, level).unwrap();
+        }
+        m.service(40);
+        let survivors: Vec<_> = (0..250)
+            .map(InstanceId)
+            .filter(|&id| m.is_alive(id))
+            .collect();
+        assert_eq!(survivors.len(), 5);
+        (
+            survivors.into_iter().map(|id| id.0).collect::<Vec<_>>(),
+            m.rng().taken(),
+            render(&mut m, 1),
+        )
+    };
+    assert_eq!(play(false), (vec![0, 1, 2, 3, 8], 7, vec![2905; 2]));
+    assert_eq!(
+        play(true),
+        (vec![223, 230, 237, 244, 245], 16, vec![3085; 2])
+    );
+}
+
 // spec: S-0701 claim 8 (without interrupt a new request at about the same loudness is dropped)
 #[test]
 fn limit_drops_new_without_interrupt() {

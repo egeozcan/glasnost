@@ -13,7 +13,7 @@
 //! the stream it holds, which [`crate::Audio`] makes the client's
 //! unsynchronised stream (claim 30), never the scenario random stream.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::Arc;
 
 use glasnost_fmt::pcm::Pcm;
@@ -336,6 +336,8 @@ struct Instance {
     id: u64,
     prep: Prepared,
     at: Where,
+    /// Next instance on this anchor, in request order.
+    next_attached: Option<usize>,
     /// Request level ℓ.
     level: i32,
     pan: i32,
@@ -395,6 +397,9 @@ pub struct Mixer {
     quirks: MixQuirks,
     view: View,
     instances: Vec<Instance>,
+    /// First and last slots for each attachment chain. Lookup only, so
+    /// hashing cannot affect placement, channel order or draws.
+    anchors: HashMap<u64, (usize, usize)>,
     channels: [Option<u64>; CHANNELS],
     next: u64,
     rng: Rng,
@@ -432,6 +437,7 @@ impl Mixer {
             quirks,
             view: View::default(),
             instances: Vec::new(),
+            anchors: HashMap::new(),
             channels: [None; CHANNELS],
             next: 0,
             // spec: S-0701 claim 30 (per-instance draws on the unsynchronised stream, lent by the caller)
@@ -631,7 +637,7 @@ impl Mixer {
         // channel
         let follow = matches!(at, Where::Follow(_));
         if self.instances.len() >= POOL || (follow && self.instances.len() >= FOLLOW_POOL) {
-            self.instances.retain(Instance::alive);
+            self.compact();
         }
         if self.instances.len() >= POOL {
             return Err(Refused::PoolFull);
@@ -652,6 +658,7 @@ impl Mixer {
             id,
             prep,
             at,
+            next_attached: None,
             level,
             pan,
             phase: Phase::Requested,
@@ -661,17 +668,43 @@ impl Mixer {
             seq: None,
             voice: None,
         });
+        self.index_attachment(self.instances.len() - 1);
         Ok(InstanceId(id))
+    }
+
+    // design: perf (#561) a finishing loop can share its anchor with a
+    // new request. Keep every slot until compaction, skipping dead ones.
+    fn index_attachment(&mut self, i: usize) {
+        if let Where::Attached { anchor, .. } = self.instances[i].at {
+            self.instances[i].next_attached = None;
+            self.anchors
+                .entry(anchor)
+                .and_modify(|(_, last)| {
+                    self.instances[*last].next_attached = Some(i);
+                    *last = i;
+                })
+                .or_insert((i, i));
+        }
+    }
+
+    fn compact(&mut self) {
+        let before = self.instances.len();
+        self.instances.retain(Instance::alive);
+        if before != self.instances.len() && !self.anchors.is_empty() {
+            self.anchors.clear();
+            for i in 0..self.instances.len() {
+                self.index_attachment(i);
+            }
+        }
     }
 
     /// Moves an anchor's attached sounds and places them again (claim 7).
     pub fn move_anchor(&mut self, anchor: u64, pos: Pos) {
         let view = self.view;
-        for i in 0..self.instances.len() {
-            if let Where::Attached { anchor: a, .. } = self.instances[i].at
-                && a == anchor
-                && self.instances[i].alive()
-            {
+        let mut next = self.anchors.get(&anchor).map(|p| p.0);
+        while let Some(i) = next {
+            next = self.instances[i].next_attached;
+            if self.instances[i].alive() {
                 self.instances[i].at = Where::Attached { anchor, pos };
                 self.replace_one(i, &view);
             }
@@ -681,19 +714,13 @@ impl Mixer {
     /// Asks an anchor's attached sounds to finish looping: the current body
     /// pass ends, then the decay plays (claim 23).
     pub fn finish_anchor(&mut self, anchor: u64) {
-        for i in &mut self.instances {
-            if let Where::Attached { anchor: a, .. } = i.at
-                && a == anchor
-                && i.alive()
-            {
-                match &mut i.seq {
+        let mut next = self.anchors.get(&anchor).map(|p| p.0);
+        while let Some(i) = next {
+            next = self.instances[i].next_attached;
+            if self.instances[i].alive() {
+                match &mut self.instances[i].seq {
                     Some(s) => s.passes_left = Some(0),
-                    None => {
-                        i.phase = Phase::Dead;
-                        if let Some(c) = i.channel.take() {
-                            self.channels[c] = None;
-                        }
-                    }
+                    None => self.kill(i),
                 }
             }
         }
@@ -719,6 +746,7 @@ impl Mixer {
     /// place (used while a suspended browser output waits for a user gesture).
     pub fn clear_sounds(&mut self) {
         self.instances.clear();
+        self.anchors.clear();
         self.channels = [None; CHANNELS];
         self.speech = None;
     }
@@ -793,7 +821,7 @@ impl Mixer {
 
     /// One audio pass (claims 7 to 13, F3).
     fn pass(&mut self) {
-        self.instances.retain(Instance::alive);
+        self.compact();
         let view = self.view;
         // spec: S-0701 claim 7 (follow-placed and attached instances are placed again at passes)
         for i in 0..self.instances.len() {
@@ -812,7 +840,7 @@ impl Mixer {
         for i in pending {
             self.allocate(i);
         }
-        self.instances.retain(Instance::alive);
+        self.compact();
         // spec: S-0701 F3 (C = Σ ⌊20 × e / 16384⌋ over surviving instances; target 16384 when C ≤ 100, else ⌊1638400 / C⌋)
         let c: i64 = self
             .instances
@@ -839,7 +867,12 @@ impl Mixer {
                 entries.entry(inst.prep.id).or_default().push(i);
             }
         }
-        for (_, mut of) in entries {
+        // A cut only changes the scan from that slot on. Keep the lowest
+        // of each unchanged prefix, including the original order of ties
+        // (the loudness band is not transitive, so we cannot sort).
+        let mut lowest = [0; POOL];
+        for mut of in entries.into_values() {
+            let mut scanned = 0usize;
             while let Some(&first) = of.first() {
                 let entry = &self.instances[first].prep.entry;
                 // spec: S-0701 claim 8 (limit 0: no limit); negative limits are not established (Open questions), and are treated as none
@@ -849,15 +882,17 @@ impl Mixer {
                 // spec: S-0701 claim 8 (levels within ⌊e / 10⌋ count as equally loud)
                 let band = entry.level / 10;
                 let interrupt = entry.control.interrupt;
-                let mut low = 0;
-                for k in 1..of.len() {
+                let mut low = lowest[scanned.saturating_sub(1)];
+                for k in scanned.max(1)..of.len() {
                     if self.ranks_below(of[k], of[low], band, interrupt) {
                         low = k;
                     }
+                    lowest[k] = low;
                 }
                 // spec: S-0701 claim 8 (the lowest-ranked is cut, stopped at once if playing)
                 self.kill(of[low]);
                 of.remove(low);
+                scanned = low;
             }
         }
     }
