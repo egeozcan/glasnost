@@ -10,7 +10,7 @@
 //! after a layered load*). This module reproduces the winner exactly; it
 //! sorts only tables in which some name repeats, as S-0002 Formulas allow.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 
 use glasnost_fmt::mix::crc32_iter;
 
@@ -54,11 +54,11 @@ fn forgetting_peak(count: usize) -> bool {
 /// What a table compares: the name hash, and with hash identity off the
 /// name as well (S-0002 Edge cases, second row of the switch table: pairs
 /// order by hash, then by name as unsigned bytes, a prefix first).
-type Key = (i32, Option<Vec<u8>>);
+type Key = (i32, Option<Box<[u8]>>);
 
 /// The reference sort of S-0002 Formulas over `x`, comparing `key` only.
 /// Iterative, so hostile input cannot exhaust the stack.
-fn reference_sort<'k, T, K: Ord + Clone + 'k>(x: &mut [T], key: impl Fn(&T) -> &'k K) {
+fn reference_sort<'k, T, K: Ord + 'k>(x: &mut [T], key: impl Fn(&T) -> &'k K) {
     if x.len() < 2 {
         return;
     }
@@ -83,11 +83,11 @@ fn reference_sort<'k, T, K: Ord + Clone + 'k>(x: &mut [T], key: impl Fn(&T) -> &
         }
         // spec: S-0002 Formulas (partition for s > 8)
         x.swap(lo + s / 2, lo);
-        let v = key(&x[lo]).clone();
+        let v = key(&x[lo]);
         let (mut u, mut d) = (lo, hi + 1);
         loop {
-            let u_next = (u + 1..=hi).find(|&i| *key(&x[i]) > v).unwrap_or(hi + 1);
-            let d_next = (lo + 1..d).rev().find(|&i| *key(&x[i]) < v).unwrap_or(lo);
+            let u_next = (u + 1..=hi).find(|&i| key(&x[i]) > v).unwrap_or(hi + 1);
+            let d_next = (lo + 1..d).rev().find(|&i| key(&x[i]) < v).unwrap_or(lo);
             (u, d) = (u_next, d_next);
             if d >= u {
                 x.swap(u, d);
@@ -126,6 +126,29 @@ fn bisect<'k, T, K: Ord + 'k>(x: &[T], key: impl Fn(&T) -> &'k K, t: &K) -> Opti
     None
 }
 
+/// Keep the usual single occurrence in the index itself (#575).
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Occurrences {
+    One(u32),
+    Several(Vec<u32>),
+}
+
+impl Occurrences {
+    fn ids(&self) -> &[u32] {
+        match self {
+            Self::One(id) => std::slice::from_ref(id),
+            Self::Several(ids) => ids,
+        }
+    }
+
+    fn push(&mut self, id: u32) {
+        match self {
+            Self::One(first) => *self = Self::Several(vec![*first, id]),
+            Self::Several(ids) => ids.push(id),
+        }
+    }
+}
+
 /// One name table: the keys of a section, or the section names of a
 /// document.
 ///
@@ -142,12 +165,13 @@ pub struct Table {
     keys: Vec<Key>,
     /// Numbers of the occurrences still in the table, by key, each list in
     /// table order.
-    by_key: BTreeMap<Key, Vec<u32>>,
+    by_key: BTreeMap<Key, Occurrences>,
     /// Whether some key has more than one occurrence. A layered load never
     /// adds a repeat (it replaces the occurrence a lookup finds), so only a
     /// fresh load sets this.
     repeats: bool,
-    /// The working order (S-0002 Terms).
+    /// The working order (S-0002 Terms). Only needed when hash order
+    /// decides between repeated keys. Layering cannot introduce a repeat.
     working: Vec<u32>,
     /// Whether the working order is in reference-sort order (S-0002 Terms).
     ordered: bool,
@@ -166,10 +190,11 @@ impl Table {
     /// its number of occurrences as its peak count (S-0002 State and
     /// ordering).
     pub fn new<'a>(names: impl IntoIterator<Item = &'a [u8]>, quirks: &Quirks) -> Self {
+        let names = names.into_iter();
         let mut t = Self {
             order: quirks.ini_duplicate_hash_order,
             identity: quirks.ini_hash_identity,
-            keys: Vec::new(),
+            keys: Vec::with_capacity(names.size_hint().0),
             by_key: BTreeMap::new(),
             repeats: false,
             working: Vec::new(),
@@ -182,40 +207,52 @@ impl Table {
             t.push(name);
         }
         // spec: S-0002 State and ordering (a fresh load: peak count = number of occurrences)
-        t.peak = t.working.len();
+        t.peak = t.keys.len();
+        if t.order && t.repeats {
+            t.working = (0..u32::try_from(t.keys.len()).unwrap_or(u32::MAX)).collect();
+        }
         t.settle();
         t
     }
 
     fn key(&self, name: &[u8]) -> Key {
         // spec: S-0002 claim 3 (names are identified by hash alone); Edge cases (identity off: pairs)
-        (name_hash(name), (!self.identity).then(|| name.to_vec()))
+        (name_hash(name), (!self.identity).then(|| Box::from(name)))
     }
 
-    /// Appends an occurrence at the end of table order and of the working
-    /// order, and returns its number.
+    /// Appends an occurrence in table order and returns its number.
     fn push(&mut self, name: &[u8]) -> u32 {
         let id = u32::try_from(self.keys.len()).unwrap_or(u32::MAX);
         let key = self.key(name);
-        let same = self.by_key.entry(key.clone()).or_default();
-        same.push(id);
-        self.repeats |= same.len() > 1;
+        match self.by_key.entry(key.clone()) {
+            Entry::Vacant(slot) => {
+                slot.insert(Occurrences::One(id));
+            }
+            Entry::Occupied(mut slot) => {
+                slot.get_mut().push(id);
+                self.repeats = true;
+            }
+        }
         self.keys.push(key);
-        self.working.push(id);
         id
     }
 
     /// Whether two occurrences in the table share a name hash, whatever
     /// their names.
     pub fn has_repeated_hash(&self) -> bool {
-        let mut previous = None;
-        for (k, ids) in &self.by_key {
-            if ids.len() > 1 || previous == Some(k.0) {
-                return true;
-            }
-            previous = Some(k.0);
+        if self.repeats || self.identity {
+            return self.repeats;
         }
-        false
+        // With byte identity, distinct keys may still share a hash.
+        !self.by_key.keys().map(|k| k.0).is_sorted_by(|a, b| a < b)
+    }
+
+    /// The hash of each name, with the first id for that hash when the
+    /// index uses hash identity. Used only on fresh tables with repeats.
+    pub(crate) fn hash_and_first(&self, id: usize) -> (i32, Option<usize>) {
+        let key = &self.keys[id];
+        let first = self.identity.then(|| self.by_key[key].ids()[0] as usize);
+        (key.0, first)
     }
 
     /// The occurrence a lookup of `name` returns, without changing the
@@ -229,20 +266,18 @@ impl Table {
     /// order, and claim 11 has this engine give the same values.
     pub fn lookup(&self, name: &[u8]) -> Option<u32> {
         let k = self.key(name);
-        let same = self.by_key.get(&k)?;
-        if !self.order {
-            // spec: S-0002 Formulas (switch off: the last occurrence in the table's order wins)
-            return same.last().copied();
+        match self.by_key.get(&k)? {
+            // spec: S-0002 State and ordering (a unique key answers directly)
+            Occurrences::One(id) => return Some(*id),
+            // spec: S-0002 Formulas (the last occurrence with hash order off)
+            Occurrences::Several(ids) if !self.order => return ids.last().copied(),
+            Occurrences::Several(_) => {}
         }
         // spec: S-0002 State and ordering (the remembered occurrence answers a lookup of its key)
         if let Some(r) = self.remembered
             && self.keys[r as usize] == k
         {
             return Some(r);
-        }
-        // spec: S-0002 State and ordering (a name that does not repeat: its one occurrence)
-        if let [only] = same.as_slice() {
-            return Some(*only);
         }
         self.winners.get(&k).copied()
     }
@@ -251,20 +286,15 @@ impl Table {
     /// changing the table as the name-table model says.
     pub(crate) fn lookup_mut(&mut self, name: &[u8]) -> Option<u32> {
         // spec: S-0002 State and ordering (a table with no occurrences: nothing changes)
-        if self.working.is_empty() {
+        if self.by_key.is_empty() {
             return None;
         }
+        // spec: S-0002 State and ordering (without repeats, the lookup
+        // does not depend on the working order). Layering adds no repeats.
+        if !self.order || !self.repeats {
+            return self.lookup(name);
+        }
         let k = self.key(name);
-        if !self.order {
-            // spec: S-0002 Formulas (switch off: the last occurrence in the table's order)
-            return self.by_key.get(&k).and_then(|v| v.last().copied());
-        }
-        if !self.repeats {
-            // spec: S-0002 State and ordering (two consequences: in a table without a repeated
-            // name, every lookup returns the one occurrence of its name, whatever the model's
-            // state). The table never gains a repeat, so its state is never observed.
-            return self.by_key.get(&k).and_then(|v| v.first().copied());
-        }
         // spec: S-0002 State and ordering (row 1: the remembered occurrence; nothing changes),
         // claim 13 (a name whose hash equals the remembered one's is a hit, whatever its spelling)
         if let Some(r) = self.remembered
@@ -301,12 +331,18 @@ impl Table {
     /// Adds an occurrence of `name` (S-0002 State and ordering, rows 6 and
     /// 7) and returns its number.
     pub(crate) fn add(&mut self, name: &[u8]) -> u32 {
+        if !self.order || !self.repeats {
+            // spec: S-0002 State and ordering (the sole or last occurrence
+            // answers directly). No working order or remembered hits to maintain.
+            return self.push(name);
+        }
         let count = self.working.len();
         // spec: S-0002 State and ordering (row 6: an addition at a peak count that is a forgetting peak forgets)
         if count == self.peak && forgetting_peak(count) {
             self.remembered = None;
         }
         let id = self.push(name);
+        self.working.push(id);
         // spec: S-0002 State and ordering (rows 6 and 7: at the end of the working order, not ordered)
         self.ordered = false;
         self.peak = self.peak.max(count + 1);
@@ -317,14 +353,16 @@ impl Table {
     /// State and ordering, row 8). The caller then adds the new entry.
     pub(crate) fn replace(&mut self, id: u32) {
         // spec: S-0002 State and ordering (row 8: leaves the working order, which stays ordered if it was)
-        self.working.retain(|&x| x != id);
-        if let Some(key) = self.keys.get(id as usize)
-            && let Some(same) = self.by_key.get_mut(key)
-        {
-            same.retain(|&x| x != id);
-            if same.is_empty() {
+        if self.order && self.repeats {
+            self.working.retain(|&x| x != id);
+        }
+        let key = &self.keys[id as usize];
+        match self.by_key.get_mut(key) {
+            Some(Occurrences::One(_)) => {
                 self.by_key.remove(key);
             }
+            Some(Occurrences::Several(ids)) => ids.retain(|&x| x != id),
+            None => {}
         }
         // spec: S-0002 State and ordering (row 8: the table forgets its remembered occurrence)
         self.remembered = None;
@@ -348,7 +386,7 @@ impl Table {
         self.by_key
             .range((h, None)..)
             .take_while(|(k, _)| k.0 == h)
-            .flat_map(|(_, ids)| ids.iter().copied())
+            .flat_map(|(_, occurrences)| occurrences.ids().iter().copied())
             .find(|&id| name_at(id) != name)
     }
 
@@ -369,8 +407,16 @@ impl Table {
             self.keys = keys;
             self.working = self.working.iter().filter_map(|&id| map(id)).collect();
             self.remembered = self.remembered.and_then(map);
-            for ids in self.by_key.values_mut() {
-                *ids = ids.iter().filter_map(|&id| map(id)).collect();
+            for occurrences in self.by_key.values_mut() {
+                let ids = match occurrences {
+                    Occurrences::One(id) => std::slice::from_mut(id),
+                    Occurrences::Several(ids) => ids.as_mut_slice(),
+                };
+                for id in ids {
+                    if let Some(new) = map(*id) {
+                        *id = new;
+                    }
+                }
             }
         }
         self.settle();
@@ -382,6 +428,8 @@ impl Table {
     pub(crate) fn settle(&mut self) {
         self.winners.clear();
         if !self.order || !self.repeats {
+            // Layers only add or replace, so the final count is the peak.
+            self.peak = self.keys.len();
             return;
         }
         let keys = &self.keys;
@@ -390,7 +438,7 @@ impl Table {
             reference_sort(&mut view, |&id| &keys[id as usize]);
         }
         for (k, same) in &self.by_key {
-            if same.len() > 1
+            if same.ids().len() > 1
                 && let Some(q) = bisect(&view, |&id| &keys[id as usize], k)
             {
                 self.winners.insert(k.clone(), view[q]);

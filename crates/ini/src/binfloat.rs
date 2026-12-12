@@ -4,10 +4,11 @@
 //! 13) and how a percentage is multiplied by the double nearest to 0.01 and
 //! rounded toward zero (claims 7 and 17). The importer reproduces those
 //! results bit for bit without using floating-point types: a value is kept
-//! as its IEEE 754 bit pattern, and every conversion is done on big
-//! integers. Nothing here depends on the host's floating-point unit.
+//! as its IEEE 754 bit pattern, and every conversion uses integer
+//! arithmetic. Nothing here depends on the host's floating-point unit.
 
 use num_bigint::BigUint;
+use num_integer::Integer;
 
 /// A binary floating-point format.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -501,181 +502,164 @@ const DECIMAL_EXPONENT_LIMIT: i64 = 400; // nocite: engineering bound beyond bot
 /// Converts decimal text by the rule of S-0003 Formulas (claim 6), at the
 /// precision of `format` (claim 13 uses the double format).
 pub fn decimal_to_binary(text: &DecimalText, format: Format) -> Conversion {
-    let first = text.digits.iter().position(|&d| d != b'0');
-    let Some(first) = first else {
-        // x = 0: a zero of the prefix's sign.
-        return Conversion {
-            value: Binary::zero(format, text.neg),
-            uncovered: false,
-        };
-    };
-    let digits = &text.digits[first..];
-    let magnitude = digits.len() as i64 + text.exp10;
-    if magnitude > DECIMAL_EXPONENT_LIMIT {
-        return Conversion {
-            value: Binary::infinity(format, text.neg),
-            uncovered: false,
-        };
-    }
-    if magnitude < -DECIMAL_EXPONENT_LIMIT {
-        // Below the smallest subnormal: truncation gives zero (claim 6, case 1).
-        return Conversion {
-            value: Binary::zero(format, text.neg),
-            uncovered: true,
-        };
-    }
-    let n = BigUint::parse_bytes(digits, 10).unwrap_or_default();
-    let ten = BigUint::from(10u32);
-    let (num, den) = if text.exp10 >= 0 {
-        (n * ten.pow(text.exp10 as u32), BigUint::from(1u32))
-    } else {
-        (n, ten.pow((-text.exp10) as u32))
-    };
-    let p = i64::from(format.precision());
-    // spec: S-0003 Formulas (W: x is a whole number and x < 2^64)
-    let whole = (&num % &den) == BigUint::from(0u32);
-    let w = whole && num < (&den << 64u32);
-
-    // Find e with 2^(P-1) <= x / 2^e < 2^P.
-    let mut e = num.bits() as i64 - den.bits() as i64 - (p - 1);
-    let (mut t, mut rem, mut d) = scaled_quotient(&num, &den, e);
-    let lo = BigUint::from(1u32) << ((p - 1) as u32);
-    let hi = BigUint::from(1u32) << (p as u32);
-    while t >= hi {
-        e += 1;
-        (t, rem, d) = scaled_quotient(&num, &den, e);
-    }
-    while t < lo {
-        e -= 1;
-        (t, rem, d) = scaled_quotient(&num, &den, e);
-    }
-
-    // spec: S-0003 Formulas (importer warning test)
-    let below_normal = e + (p - 1) < format.emin();
-    let margin = BigUint::from(1u32) << ((60 - p) as u32);
-    let two_rem = &rem << 1u32;
-    let four_rem = &rem << 2u32;
-    let three_d = &d * 3u32;
-    let near_half = abs_diff(&two_rem, &d) * &margin <= (&d << 1u32);
-    let near_three_quarters = abs_diff(&four_rem, &three_d) * &margin <= (&d << 2u32);
-    let uncovered = below_normal || (!w && (near_half || near_three_quarters));
-
-    if below_normal {
-        // Our engine: round toward zero to a multiple of the smallest subnormal.
-        let sub_unit = format.emin() - (p - 1);
-        let (q, _, _) = scaled_quotient(&num, &den, sub_unit);
-        let q = u128::try_from(q).unwrap_or(0);
-        return Conversion {
-            value: Binary::round_toward_zero(format, text.neg, q, sub_unit),
-            uncovered,
-        };
-    }
-    // spec: S-0003 Formulas (f = t if r <= 1/2, or r = 3/4 and W; else t + 1)
-    let r_at_most_half = two_rem <= d;
-    let r_three_quarters = four_rem == three_d;
-    let keep = r_at_most_half || (r_three_quarters && w);
-    let mut t = u128::try_from(t).unwrap_or(0);
-    if !keep {
-        t += 1;
-    }
-    let top = e + bitlen(t) - 1;
-    let value = if top > format.emax() {
-        Binary::infinity(format, text.neg)
-    } else {
-        Binary::round_toward_zero(format, text.neg, t, e)
-    };
-    Conversion { value, uncovered }
+    decimal_to_binary_rounded(text, format, true)
 }
 
 /// [`decimal_to_binary`] as `quirks.decimal_conversion_rounding` says: on
-/// (`rule`), claim 6's rule; off, the value correctly rounded to `format`
-/// (ties to even, subnormals included, an infinity from the largest finite
-/// value plus half a unit). The warning test is the same in both settings.
-// spec: S-0003 Edge cases (quirks.decimal_conversion_rounding: off, every decimal correctly rounded, claims 6 and 13; the importer's warnings do not depend on the switch)
+/// (`rule`), claim 6's rule; off, correctly rounded to `format` (nearest,
+/// ties to even, subnormals included). Warnings use the same test either way.
 pub fn decimal_to_binary_rounded(text: &DecimalText, format: Format, rule: bool) -> Conversion {
-    let conv = decimal_to_binary(text, format);
-    if rule {
-        return conv;
+    convert_digits(&text.digits, text.exp10, text.neg, format, rule)
+}
+
+/// The same conversion for readers that already have a slice of digits.
+pub(crate) fn convert_digits(
+    digits: &[u8],
+    exp10: i64,
+    neg: bool,
+    format: Format,
+    rule: bool,
+) -> Conversion {
+    let Some(first) = digits.iter().position(|&d| d != b'0') else {
+        return Conversion {
+            value: Binary::zero(format, neg),
+            uncovered: false,
+        };
+    };
+    let digits = &digits[first..];
+    let magnitude = exp10.saturating_add(digits.len() as i64);
+    if magnitude > DECIMAL_EXPONENT_LIMIT {
+        return Conversion {
+            value: Binary::infinity(format, neg),
+            uncovered: false,
+        };
     }
-    Conversion {
-        value: nearest_binary(text, format),
-        uncovered: conv.uncovered,
+    if magnitude < -DECIMAL_EXPONENT_LIMIT {
+        return Conversion {
+            value: Binary::zero(format, neg),
+            uncovered: true,
+        };
+    }
+
+    // Remove decimal factors of ten. A nonzero value is now whole exactly
+    // when the remaining exponent is nonnegative (S-0003 Formulas, W).
+    let end = digits.iter().rposition(|&d| d != b'0').unwrap_or(0) + 1;
+    let digits = &digits[..end];
+    let exp10 = magnitude - end as i64;
+    let scaled = small_quotient(digits, exp10, format)
+        .unwrap_or_else(|| big_quotient(digits, exp10, format));
+    scaled.round(format, neg, exp10 >= 0, rule)
+}
+
+/// spec: S-0003 Formulas (the warning margin is 2^(P-60) of a kept unit).
+const WARNING_BITS: i64 = 60;
+
+/// One division suffices for both the rounding decision and the warning.
+/// `q` is floor(x / 2^scale), with `sticky` recording a nonzero remainder.
+struct Scaled {
+    q: u64,
+    sticky: bool,
+    scale: i64,
+}
+
+/// x = (n / d) × 2^exp10, having put the factors of five in n or d.
+/// The bit length difference estimates the leading exponent exactly or
+/// one high. Keep 60 or 61 bits so every warning boundary falls on an
+/// integer, clamping the scale for subnormals (which always warn).
+fn scale_for(n_bits: i64, d_bits: i64, exp10: i64, format: Format) -> i64 {
+    (n_bits - d_bits + exp10).max(format.emin()) - WARNING_BITS
+}
+
+/// Common case (#576). Check the bits shifted out as well as the shift
+/// count: checked_shl alone would allow loss of high bits.
+fn small_quotient(digits: &[u8], exp10: i64, format: Format) -> Option<Scaled> {
+    let mut n = std::str::from_utf8(digits).ok()?.parse::<u128>().ok()?;
+    let mut d = 1u128;
+    let five = 5u128.checked_pow(u32::try_from(exp10.unsigned_abs()).ok()?)?;
+    if exp10 >= 0 {
+        n = n.checked_mul(five)?;
+    } else {
+        d = five;
+    }
+    let scale = scale_for(bitlen(n), bitlen(d), exp10, format);
+    let shift = exp10 - scale;
+    let operand = if shift >= 0 { &mut n } else { &mut d };
+    if shift.abs() > i64::from(operand.leading_zeros()) {
+        return None;
+    }
+    *operand <<= shift.unsigned_abs();
+    Some(Scaled {
+        q: (n / d) as u64,
+        sticky: !n.is_multiple_of(d),
+        scale,
+    })
+}
+
+fn big_quotient(digits: &[u8], exp10: i64, format: Format) -> Scaled {
+    let mut n = BigUint::parse_bytes(digits, 10).unwrap_or_default();
+    let mut d = BigUint::from(1u32);
+    let five = BigUint::from(5u32).pow(exp10.unsigned_abs() as u32);
+    if exp10 >= 0 {
+        n *= five;
+    } else {
+        d = five;
+    }
+    let scale = scale_for(n.bits() as i64, d.bits() as i64, exp10, format);
+    if exp10 >= scale {
+        n <<= (exp10 - scale) as u64;
+    } else {
+        d <<= (scale - exp10) as u64;
+    }
+    let (q, rem) = n.div_rem(&d);
+    Scaled {
+        q: u64::try_from(q).unwrap_or(0),
+        sticky: rem.bits() != 0,
+        scale,
     }
 }
 
-/// Decimal text correctly rounded to `format`: to nearest, ties to even,
-/// subnormals included (S-0003 Edge cases, the switch off).
-// spec: S-0003 Edge cases (quirks.decimal_conversion_rounding off: correctly rounded, ties to even, subnormals included)
-fn nearest_binary(text: &DecimalText, format: Format) -> Binary {
-    let Some(first) = text.digits.iter().position(|&d| d != b'0') else {
-        return Binary::zero(format, text.neg);
-    };
-    let digits = &text.digits[first..];
-    let magnitude = digits.len() as i64 + text.exp10;
-    if magnitude > DECIMAL_EXPONENT_LIMIT {
-        return Binary::infinity(format, text.neg);
+impl Scaled {
+    fn round(self, format: Format, neg: bool, whole: bool, rule: bool) -> Conversion {
+        let p = i64::from(format.precision());
+        let top = self.scale + bitlen(u128::from(self.q)) - 1;
+        let below_normal = top < format.emin();
+        let e = top.max(format.emin()) - (p - 1);
+
+        // All thresholds are integer multiples of 2^scale. In half-units
+        // of that scale, an odd value denotes strictly between adjacent
+        // multiples. Thus even exact endpoints compare correctly.
+        let scaled = (self.q << 1) | u64::from(self.sticky);
+        let unit = 1u64 << (e - self.scale + 1);
+        let t = scaled / unit;
+        let r = scaled % unit;
+        let half = unit / 2;
+        let three_quarters = 3 * unit / 4;
+
+        // spec: S-0003 Formulas (W and the inclusive importer warning test)
+        let w = whole && top < 64;
+        let margin = unit >> (WARNING_BITS - p);
+        let uncovered = below_normal
+            || (!w && (r.abs_diff(half) <= margin || r.abs_diff(three_quarters) <= margin));
+
+        // spec: S-0003 claims 6 and 13, Edge cases. Claim 6 truncates
+        // subnormals. With the switch off, ties go to the even neighbour.
+        let increment = if rule {
+            !below_normal && r > half && !(w && r == three_quarters)
+        } else {
+            r > half || (r == half && t & 1 == 1)
+        };
+        let rounded = u128::from(t + u64::from(increment));
+        let value = if e + bitlen(rounded) - 1 > format.emax() {
+            Binary::infinity(format, neg)
+        } else {
+            Binary::round_toward_zero(format, neg, rounded, e)
+        };
+        Conversion { value, uncovered }
     }
-    if magnitude < -DECIMAL_EXPONENT_LIMIT {
-        return Binary::zero(format, text.neg);
-    }
-    let n = BigUint::parse_bytes(digits, 10).unwrap_or_default();
-    let ten = BigUint::from(10u32);
-    let (num, den) = if text.exp10 >= 0 {
-        (n * ten.pow(text.exp10 as u32), BigUint::from(1u32))
-    } else {
-        (n, ten.pow((-text.exp10) as u32))
-    };
-    let p = i64::from(format.precision());
-    let mut e = num.bits() as i64 - den.bits() as i64 - (p - 1);
-    let (mut t, mut rem, mut d) = scaled_quotient(&num, &den, e);
-    let lo = BigUint::from(1u32) << ((p - 1) as u32);
-    let hi = BigUint::from(1u32) << (p as u32);
-    while t >= hi {
-        e += 1;
-        (t, rem, d) = scaled_quotient(&num, &den, e);
-    }
-    while t < lo {
-        e -= 1;
-        (t, rem, d) = scaled_quotient(&num, &den, e);
-    }
-    if e + (p - 1) < format.emin() {
-        // Below the smallest normal: to the nearest multiple of the smallest subnormal.
-        e = format.emin() - (p - 1);
-        (t, rem, d) = scaled_quotient(&num, &den, e);
-    }
-    let two_rem = &rem << 1u32;
-    let odd = t.bit(0);
-    let mut t = u128::try_from(t).unwrap_or(0);
-    if two_rem > d || (two_rem == d && odd) {
-        t += 1;
-    }
-    if t == 0 {
-        return Binary::zero(format, text.neg);
-    }
-    if e + bitlen(t) - 1 > format.emax() {
-        return Binary::infinity(format, text.neg);
-    }
-    Binary::round_toward_zero(format, text.neg, t, e)
 }
 
 fn bitlen(t: u128) -> i64 {
     i64::from(128 - t.leading_zeros())
-}
-
-fn abs_diff(a: &BigUint, b: &BigUint) -> BigUint {
-    if a >= b { a - b } else { b - a }
-}
-
-/// floor(num / den / 2^e), the remainder, and the divisor the remainder
-/// is relative to.
-fn scaled_quotient(num: &BigUint, den: &BigUint, e: i64) -> (BigUint, BigUint, BigUint) {
-    if e >= 0 {
-        let d = den << (e as u64);
-        (num / &d, num % &d, d)
-    } else {
-        let n = num << ((-e) as u64);
-        (&n / den, &n % den, den.clone())
-    }
 }
 
 #[cfg(test)]
@@ -696,6 +680,157 @@ mod tests {
             neg,
             digits: format!("{int}{frac}").into_bytes(),
             exp10: exp - frac.len() as i64,
+        }
+    }
+
+    /// spec: S-0003 Formulas (claims 6 and 13). Reference using the full
+    /// power-of-ten ratio, normalizing directly at the target precision
+    /// and comparing unreduced remainders by cross multiplication.
+    fn reference(text: &DecimalText, format: Format, rule: bool) -> Conversion {
+        let mut n = BigUint::parse_bytes(&text.digits, 10).unwrap();
+        let mut d = BigUint::from(1u32);
+        if n.bits() == 0 {
+            return Conversion {
+                value: Binary::zero(format, text.neg),
+                uncovered: false,
+            };
+        }
+        // Preserve the original early exit, even for an enormous
+        // overflow whose exact discarded fraction would trigger a warning.
+        if n.to_string().len() as i64 + text.exp10 > 400 {
+            return Conversion {
+                value: Binary::infinity(format, text.neg),
+                uncovered: false,
+            };
+        }
+        let ten = BigUint::from(10u32).pow(text.exp10.unsigned_abs() as u32);
+        if text.exp10 < 0 {
+            d = ten;
+        } else {
+            n *= ten;
+        }
+        let w = (&n % &d).bits() == 0 && n < (&d << 64u32);
+        let mut top = n.bits() as i64 - d.bits() as i64;
+        if (&n << (-top).max(0) as u64) < (&d << top.max(0) as u64) {
+            top -= 1;
+        }
+        let p = format.precision();
+        let subnormal = top < format.emin();
+        let e = top.max(format.emin()) - (i64::from(p) - 1);
+        n <<= (-e).max(0) as u64;
+        d <<= e.max(0) as u64;
+        let t = u128::try_from(&n / &d).unwrap();
+        let rem = &n % &d;
+        let near = |a: u32, b: u32| {
+            let lhs = &rem * b;
+            let rhs = &d * a;
+            let delta = if lhs > rhs { lhs - rhs } else { rhs - lhs };
+            (delta << (60 - p)) <= &d * b
+        };
+        let uncovered = subnormal || (!w && (near(1, 2) || near(3, 4)));
+        let up = if rule {
+            !subnormal && &rem * 2u32 > d && !(w && &rem * 4u32 == &d * 3u32)
+        } else {
+            &rem * 2u32 > d || (&rem * 2u32 == d && t % 2 == 1)
+        };
+        let rounded = t + u128::from(up);
+        let value = if top > format.emax() || (top == format.emax() && rounded == 1u128 << p) {
+            Binary::infinity(format, text.neg)
+        } else {
+            Binary::round_toward_zero(format, text.neg, rounded, e)
+        };
+        Conversion { value, uncovered }
+    }
+
+    fn check(text: &DecimalText, format: Format) {
+        for rule in [true, false] {
+            assert_eq!(
+                decimal_to_binary_rounded(text, format, rule),
+                reference(text, format, rule),
+                "{text:?} {format:?} rule={rule}"
+            );
+        }
+    }
+
+    /// spec: S-0003 claims 6 and 13. Include coefficients, powers and
+    /// shifts that independently outgrow u128, and both sides of 2^64.
+    #[test]
+    fn decimal_paths_match_full_ratios() {
+        for format in [Format::Single, Format::Double] {
+            for s in [
+                "-0",
+                "00067.10887000e6",
+                "16777219",
+                "33554435",
+                "18446744073709551615",
+                "18446744073709551616",
+                "18446744073709554688",
+                "18446744073709554688.01",
+                "340282366920938463463374607431768211455",
+                "340282366920938463463374607431768211456",
+                "1e-30",
+                "1e-40",
+                "-1e-400",
+                "1e399",
+                "1e400",
+                "4252222804944715267e390",
+                "3.4028235e38",
+                "1.7976931348623157e308",
+            ] {
+                check(&dec(s), format);
+            }
+            check(&dec(&format!("{}e-510", "9".repeat(511))), format);
+            let mut rng = glasnost_fmt::synth::SynthRng::new(576);
+            for exp10 in (-401..=400).chain((-35..=35).cycle().take(2000)) {
+                let digits = rng.next_u64().to_string().into_bytes();
+                check(
+                    &DecimalText {
+                        neg: exp10 % 2 != 0,
+                        digits,
+                        exp10,
+                    },
+                    format,
+                );
+            }
+        }
+    }
+
+    /// spec: S-0003 Formulas. Exact halves, three quarters and both
+    /// inclusive edges of each warning band, plus one decimal step either
+    /// side. Also probe the subnormal and overflow rounding boundaries.
+    #[test]
+    fn decimal_warning_and_rounding_boundaries() {
+        for format in [Format::Single, Format::Double] {
+            let p = format.precision();
+            // Values near 1.0, expressed in units of 2^-59.
+            let unit = 1u64 << (60 - p);
+            let one = 1u64 << 59;
+            for center in [unit / 2, unit * 3 / 4] {
+                for edge in [center - 1, center, center + 1] {
+                    check_neighbours(format, one + unit + edge, -59);
+                }
+            }
+            let sub = format.emin() - i64::from(p);
+            for m in [1, 3, (1u64 << p) - 1, 1u64 << p] {
+                check_neighbours(format, m, sub);
+            }
+            check_neighbours(format, (1u64 << (p + 1)) - 1, format.emax() - i64::from(p));
+        }
+    }
+
+    fn check_neighbours(format: Format, m: u64, e: i64) {
+        let k = (-e).max(0) as u32;
+        let exact = (BigUint::from(m) << e.max(0) as u64) * BigUint::from(5u32).pow(k);
+        let n = exact * 10u32;
+        for digits in [&n - 1u32, n.clone(), &n + 1u32] {
+            check(
+                &DecimalText {
+                    neg: true,
+                    digits: digits.to_string().into_bytes(),
+                    exp10: -i64::from(k) - 1,
+                },
+                format,
+            );
         }
     }
 

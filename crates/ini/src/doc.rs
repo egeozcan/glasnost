@@ -117,10 +117,25 @@ pub struct Document {
     quirks: Quirks,
 }
 
+#[cfg(feature = "parse-counts")]
+thread_local! {
+    static PARSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl Document {
+    /// Run a test operation and count fresh parses on this thread during it.
+    #[cfg(feature = "parse-counts")]
+    pub fn count_parses<T>(run: impl FnOnce() -> T) -> (T, usize) {
+        let before = PARSES.get();
+        let result = run();
+        (result, PARSES.get().wrapping_sub(before))
+    }
+
     /// Reads `bytes` by a fresh load (S-0001, S-0002). Warnings are
     /// appended to `warnings`.
     pub fn parse(bytes: &[u8], quirks: Quirks, warnings: &mut Vec<Warning>) -> Self {
+        #[cfg(feature = "parse-counts")]
+        PARSES.set(PARSES.get().wrapping_add(1));
         let raw = lex::lex(bytes, &quirks, FinalLine::PerQuirk, warnings);
         // spec: S-0001 claim 12 (a section with no entries does not exist)
         let sections: Vec<Section> = raw
@@ -188,13 +203,17 @@ impl Document {
     fn duplicate_warnings(&self, warnings: &mut Vec<Warning>) {
         // spec: S-0002 Edge cases (importer warnings: repeated section names, repeated keys, shared hashes)
         names_warnings(
-            self.sections.iter().map(|s| (s.name.as_slice(), s.line)),
+            &self.sections,
+            |s| (&s.name, s.line),
+            Some(&self.table),
             None,
             warnings,
         );
         for s in &self.sections {
             names_warnings(
-                s.entries.iter().map(|e| (e.key.as_slice(), e.line)),
+                &s.entries,
+                |e| (&e.key, e.line),
+                Some(&s.table),
                 Some(&s.name),
                 warnings,
             );
@@ -213,7 +232,9 @@ impl Document {
         // The second file's own repeats warn too (S-0002 Edge cases).
         for s in &raw {
             names_warnings(
-                s.entries.iter().map(|e| (e.key.as_slice(), e.line)),
+                &s.entries,
+                |e| (&e.key, e.line),
+                None,
                 Some(&s.name),
                 warnings,
             );
@@ -351,49 +372,65 @@ impl Document {
 
 /// Warnings for one name table: repeated names and different names that
 /// share a hash.
-fn names_warnings<'a>(
-    names: impl Iterator<Item = (&'a [u8], u32)>,
+fn names_warnings<'a, T>(
+    items: &'a [T],
+    read: impl Fn(&'a T) -> (&'a [u8], u32),
+    table: Option<&Table>,
     section: Option<&[u8]>,
     warnings: &mut Vec<Warning>,
 ) {
-    let names: Vec<(&[u8], u32)> = names.collect();
-    let mut first_of: std::collections::BTreeMap<&[u8], u32> = Default::default();
-    let mut by_hash: std::collections::BTreeMap<i32, (&[u8], u32)> = Default::default();
-    for &(name, line) in &names {
-        if let Some(&first) = first_of.get(name) {
-            let kind = match section {
-                Some(s) => WarningKind::DuplicateKey {
-                    section: s.to_vec(),
-                    key: name.to_vec(),
-                    first_line: first,
-                },
-                None => WarningKind::DuplicateSection {
-                    name: name.to_vec(),
-                    first_line: first,
-                },
-            };
-            warnings.push(Warning::new(line, kind));
+    // A fresh table already knows whether there is anything to report.
+    if items.len() < 2 || table.is_some_and(|t| !t.has_repeated_hash()) {
+        return;
+    }
+    // The second file of a layer has no table. It and byte-identity
+    // tables need a first id per hash. Only actual collisions need an
+    // additional index, for the first line of each alternate spelling.
+    let mut by_hash = BTreeMap::new();
+    let mut other_spellings = BTreeMap::new();
+    for (id, item) in items.iter().enumerate() {
+        let (name, line) = read(item);
+        let (hash, indexed) = match table {
+            Some(t) => t.hash_and_first(id),
+            None => (name_hash(name), None),
+        };
+        let first = indexed.unwrap_or_else(|| *by_hash.entry(hash).or_insert(id));
+        if first == id {
             continue;
         }
-        first_of.insert(name, line);
-        let h = name_hash(name);
-        match by_hash.get(&h) {
-            Some(&(other, other_line)) if other != name => {
-                warnings.push(Warning::new(
-                    line,
-                    WarningKind::HashCollision {
-                        section: section.map(<[u8]>::to_vec),
-                        name: name.to_vec(),
-                        other: other.to_vec(),
-                        other_line,
-                    },
-                ));
+        let (other, other_line) = read(&items[first]);
+        let first_line = if name == other {
+            other_line
+        } else {
+            match other_spellings.entry(name) {
+                std::collections::btree_map::Entry::Occupied(e) => *e.get(),
+                std::collections::btree_map::Entry::Vacant(e) => {
+                    e.insert(line);
+                    warnings.push(Warning::new(
+                        line,
+                        WarningKind::HashCollision {
+                            section: section.map(<[u8]>::to_vec),
+                            name: name.to_vec(),
+                            other: other.to_vec(),
+                            other_line,
+                        },
+                    ));
+                    continue;
+                }
             }
-            Some(_) => {}
-            None => {
-                by_hash.insert(h, (name, line));
-            }
-        }
+        };
+        let kind = match section {
+            Some(s) => WarningKind::DuplicateKey {
+                section: s.to_vec(),
+                key: name.to_vec(),
+                first_line,
+            },
+            None => WarningKind::DuplicateSection {
+                name: name.to_vec(),
+                first_line,
+            },
+        };
+        warnings.push(Warning::new(line, kind));
     }
 }
 
@@ -678,6 +715,104 @@ mod tests {
             .collect();
         let winner = d.value(b"L", b"3").unwrap();
         assert_eq!(values, [winner, winner, &b"Gamma"[..]]);
+    }
+
+    /// spec: S-0001 claims 2 and 5, S-0002 Edge cases. Lexical warnings
+    /// precede section warnings, then key warnings in file order. Repeating
+    /// a colliding spelling refers back to that spelling's own first line.
+    #[test]
+    fn warning_order_and_first_lines_survive_collisions() {
+        let input = b"[Cost]\nCost=a\nZdxeLZgd=b\nZdxeLZgd=c\nCost=d\n[Cost]\n\
+                      [ZdxeLZgd]\nA=e\n[Cost]\nK=f\rg\nK=h";
+        let collision = |line, section, other_line| {
+            Warning::new(
+                line,
+                WarningKind::HashCollision {
+                    section,
+                    name: b"ZdxeLZgd".to_vec(),
+                    other: b"Cost".to_vec(),
+                    other_line,
+                },
+            )
+        };
+        let duplicate = |line, key: &[u8], first_line| {
+            Warning::new(
+                line,
+                WarningKind::DuplicateKey {
+                    section: b"Cost".to_vec(),
+                    key: key.to_vec(),
+                    first_line,
+                },
+            )
+        };
+        let expected = [
+            Warning::new(10, WarningKind::StrayCarriageReturn),
+            Warning::new(11, WarningKind::FinalLineIgnored),
+            collision(7, None, 1),
+            Warning::new(
+                9,
+                WarningKind::DuplicateSection {
+                    name: b"Cost".to_vec(),
+                    first_line: 1,
+                },
+            ),
+            collision(3, Some(b"Cost".to_vec()), 2),
+            duplicate(4, b"ZdxeLZgd", 3),
+            duplicate(5, b"Cost", 2),
+        ];
+        for identity in [true, false] {
+            for order in [true, false] {
+                let q = Quirks {
+                    ini_hash_identity: identity,
+                    ini_duplicate_hash_order: order,
+                    ..Quirks::default()
+                };
+                let mut w = Vec::new();
+                Document::parse(input, q, &mut w);
+                assert_eq!(w, expected);
+                let mut d = Document::parse(b"[Cost]\nCost=a\nCost=b\n", q, &mut w);
+                w.clear();
+                d.layer(b"[Cost]\nCost=x\nZdxeLZgd=y\nZdxeLZgd=z\nCost=w", &mut w);
+                assert_eq!(&w[..3], &expected[4..]);
+                assert_eq!(
+                    w[3],
+                    Warning::new(
+                        2,
+                        WarningKind::LayeredOntoRepeatedHash {
+                            section: Some(b"Cost".to_vec()),
+                        }
+                    )
+                );
+            }
+        }
+    }
+
+    /// spec: S-0002 claims 9 to 11. Replacing even newly added entries
+    /// leaves exactly the live entries in last-write order across layers.
+    #[test]
+    fn unique_names_after_repeated_replacements() {
+        for identity in [true, false] {
+            for order in [true, false] {
+                let q = Quirks {
+                    ini_hash_identity: identity,
+                    ini_duplicate_hash_order: order,
+                    ..Quirks::default()
+                };
+                let (mut d, mut w) = layered("[T]\nA=1\nB=2\nC=3\n", "[T]\nA=4\nD=5\nA=6\nD=7", q);
+                assert_eq!(w.len(), 2);
+                w.clear();
+                d.layer(b"[T]\nC=8\nB=9", &mut w);
+                assert!(w.is_empty());
+                let section = d.section(b"T").unwrap();
+                assert_eq!(section.entries().len(), 4);
+                for (i, &key) in b"ADCB".iter().enumerate() {
+                    let e = &section.entries()[i];
+                    assert_eq!(e.key, [key]);
+                    assert_eq!(e.value, [b'6' + i as u8]);
+                    assert_eq!(section.get(&[key]), Some(e));
+                }
+            }
+        }
     }
 
     /// spec: S-0002 claims 6, 9 and 10 (scenarios D5, D7)

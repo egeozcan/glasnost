@@ -83,3 +83,53 @@ fn pa2_resolve_time() {
         );
     }
 }
+
+/// Every parent contributes a distinct field and another origin for the
+/// same field. The child removes all the distinct fields in a patch.
+// nocite: synthetic probe for our own rules format (PLAN.md 4.6, #539)
+#[test]
+#[ignore]
+fn wide_inheritance_time() {
+    for n in [1_000usize, 5_000, 10_000] {
+        let mut base = String::from(r#"{"objects":{"#);
+        let mut patch = String::from(r#"{"objects":{"child":{"#);
+        for i in 0..n {
+            base.push_str(&format!(r#""^p{i}":{{"cost":{i},"f{i:05}":{i}}},"#));
+            patch.push_str(&format!(r#""f{i:05}":null,"#));
+        }
+        base.push_str(r#""child":{"inherits":["#);
+        for i in 0..n {
+            base.push_str(&format!(r#""^p{i}","#));
+        }
+        base.push_str("]}}}");
+        patch.push_str("}}}");
+
+        let mut best = u128::MAX;
+        for _ in 0..3 {
+            let start = Instant::now();
+            let mut r = Resolver::default();
+            for (file, text) in [("base", &base), ("patch", &patch)] {
+                r.apply(&Source {
+                    layer: file,
+                    file,
+                    text,
+                })
+                .unwrap();
+            }
+            let (root, history) = r.finish().unwrap();
+            best = best.min(start.elapsed().as_micros());
+            let child = root.get("objects").unwrap().get("child").unwrap();
+            assert_eq!(child.members().unwrap().len(), 1);
+            assert_eq!(
+                glasnost_rules::resolve::render_value(child.get("cost").unwrap()),
+                (n - 1).to_string()
+            );
+            let origins = history.get(&["objects".into(), "child".into(), "cost".into()]);
+            assert_eq!(origins.len(), n);
+            for (origin, i) in origins.iter().zip((0..n).rev()) {
+                assert_eq!(origin.detail, i.to_string());
+            }
+        }
+        println!("wide inheritance: {n} parents and removals, best of 3 = {best} us");
+    }
+}

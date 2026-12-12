@@ -14,6 +14,8 @@
 //! result (the same before and after a change that must not change the
 //! output). `GLASNOST_BENCH_TYPES` sets the types per kind (default 400),
 //! `GLASNOST_BENCH_ROUNDS` the timed rounds (default 5; the median is shown).
+//! Set `GLASNOST_BENCH_LARGE_MAP=1` for a 200 × 200 map with eight starts
+//! and a terrain record for every legal cell (#570).
 
 use std::fmt::Write as _;
 use std::rc::Rc;
@@ -239,25 +241,36 @@ fn install(n: usize) -> Install {
     for db in ["soundmd.ini", "evamd.ini", "thememd.ini"] {
         files.push((db.into(), b"[Section]\nKey=1\n".to_vec()));
     }
-    // The map: 100 x 100 cells of tiles, an overlay and a preview.
-    let size = 100u16;
+    let record = |x: u16, y: u16| Record {
+        x,
+        y,
+        tile: i32::from((x + y) % 400),
+        sub_tile: 0,
+        level: (x / 10 % 3) as u8,
+        ice: 0,
+    };
     let mut records = Vec::new();
-    for y in 0..size {
-        for x in 0..size {
-            records.push(Record {
-                x,
-                y,
-                tile: i32::from((x + y) % 400),
-                sub_tile: 0,
-                level: (x / 10 % 3) as u8,
-                ice: 0,
-            });
+    let mut ini = if std::env::var("GLASNOST_BENCH_LARGE_MAP").as_deref() == Ok("1") {
+        // spec: S-0009 claims 1, 3 and 7
+        let area = glasnost_map::Footprint::new(200, 200, [2, 4, 196, 192]);
+        for c in area.visiting_order(true) {
+            records.push(record(c.x as u16, c.y as u16));
         }
-    }
-    let mut ini = format!(
-        "[Basic]\nName=Bench map\nNewINIFormat=4\n[Map]\nTheater=TEMPERATE\nSize=0,0,{size},{size}\nLocalSize=2,4,96,92\n\
-         [Waypoints]\n0=10010\n1=50050\n2=80080\n[Preview]\nSize=0,0,100,50\n"
-    );
+        "[Basic]\nName=Large map\nNewINIFormat=4\n[Map]\nTheater=TEMPERATE\nSize=0,0,200,200\nLocalSize=2,4,196,192\n\
+         [Waypoints]\n0=140140\n1=140200\n2=140260\n3=200260\n4=260260\n5=260200\n6=260140\n7=200140\n[Preview]\nSize=0,0,100,50\n".to_owned()
+    } else {
+        // Keep the original PC1 fixture and digest by default.
+        let size = 100u16;
+        for y in 0..size {
+            for x in 0..size {
+                records.push(record(x, y));
+            }
+        }
+        format!(
+            "[Basic]\nName=Bench map\nNewINIFormat=4\n[Map]\nTheater=TEMPERATE\nSize=0,0,{size},{size}\nLocalSize=2,4,96,92\n\
+             [Waypoints]\n0=10010\n1=50050\n2=80080\n[Preview]\nSize=0,0,100,50\n"
+        )
+    };
     for i in (0..n).step_by(3) {
         let _ = writeln!(ini, "[VEH{i}]\nStrength={}\nSpeed=9.5\n", 300 + i);
     }

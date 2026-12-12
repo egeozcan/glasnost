@@ -11,6 +11,11 @@
 //! ruleset. **M1** adds the serde deserializer over this tree, the schema,
 //! merge patches, inheritance and the resolve pipeline.
 
+use std::collections::BTreeSet;
+
+/// Use a key index for wide objects in the parser and resolver.
+pub(crate) const INDEX_FROM: usize = 16; // nocite: design: perf (#539), small objects are cheaper to scan
+
 /// Byte range `start..end` in the source text.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Span {
@@ -563,6 +568,7 @@ impl Parser<'_> {
         }
         self.pos += 1; // {
         let mut members: Vec<Member> = Vec::new();
+        let mut keys = BTreeSet::new();
         loop {
             self.skip_trivia()?;
             match self.peek() {
@@ -579,7 +585,17 @@ impl Parser<'_> {
                 start: key_start,
                 end: self.pos,
             };
-            if members.iter().any(|m| m.key == key) {
+            // Check the decoded key here, before even looking for the colon,
+            // so a duplicate still wins over an error in the value.
+            let duplicate = if members.len() < INDEX_FROM {
+                members.iter().any(|m| m.key == key)
+            } else {
+                if members.len() == INDEX_FROM {
+                    keys.extend(members.iter().map(|m| m.key.clone()));
+                }
+                !keys.insert(key.clone())
+            };
+            if duplicate {
                 return Err(ParseError {
                     kind: ErrorKind::DuplicateKey(key),
                     span: key_span,
@@ -660,6 +676,27 @@ mod tests {
         let err = parse(src).unwrap_err();
         assert_eq!(err.kind, ErrorKind::DuplicateKey("k".into()));
         assert_eq!(&src[err.span.start..err.span.end], "\"k\"");
+    }
+
+    // nocite: our own JSONC format (PLAN.md 4.6, #539)
+    #[test]
+    fn wide_objects_report_the_second_decoded_key_before_its_value() {
+        let mut src = String::from("{");
+        for i in 0..64 {
+            src.push_str(&format!(r#""k{i}":{i},"#));
+        }
+        for key in ["k0", "k63"] {
+            let repeated = format!(r#""\u006b{}""#, &key[1..]);
+            let err = parse(&format!("{src}{repeated}:?}}")).unwrap_err();
+            assert_eq!(err.kind, ErrorKind::DuplicateKey(key.into()));
+            assert_eq!(
+                err.span,
+                Span {
+                    start: src.len(),
+                    end: src.len() + repeated.len()
+                }
+            );
+        }
     }
 
     #[test]

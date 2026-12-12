@@ -141,7 +141,7 @@ fn group(spots: Vec<Spot>) -> SpotGroup {
         at: usize::MAX,
         group: Group::Effects,
         provisional: false,
-        spots,
+        spots: spots.into(),
     }
 }
 

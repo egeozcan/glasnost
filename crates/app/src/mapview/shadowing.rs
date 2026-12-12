@@ -3,50 +3,31 @@
 //! shadowed cell takes claim 13's penalty.
 
 use glasnost_convert::theater::Catalogue;
-use glasnost_map::CellXY;
+use glasnost_map::{CellGrid, CellXY};
+use std::collections::BTreeSet;
 
 /// The terrain a mark reads in a cell: its tile number as stored and its
 /// overlay index.
 pub type CellTerrain = (i32, u8);
 
-/// The high-bridge overlay indices and their marking directions *d* as
-/// cell steps: 24 and 237 mark along map north, 25 and 238 along map west.
-// spec: S-0211 claim 15, Constants (high-bridge overlay indices and marking directions); S-0104 claim 19 (Bridge marks)
-const HIGH_BRIDGE_OVERLAYS: [(u8, (i32, i32)); 4] =
-    [(24, (0, -1)), (237, (0, -1)), (25, (-1, 0)), (238, (-1, 0))];
+/// Each marking direction's two high-bridge overlays, tested together.
+/// spec: S-0211 claim 15 and S-0104 claim 19 (north marks steps −1 to
+/// 2, west marks −2 to 2).
+const BRIDGES: [([u8; 2], (i32, i32), i32); 2] =
+    [([24, 237], (0, -1), -1), ([25, 238], (-1, 0), -2)];
 
-/// The steps *j* along *d* of the cells a high-bridge overlay marks,
-/// *o* + *j*·*d* from its own cell *o*.
-fn bridge_steps(d: (i32, i32)) -> &'static [i32] {
-    if d.0 == 0 {
-        // spec: S-0104 claim 19 (map north: one step against d, its own cell, one and two steps along d)
-        &[-1, 0, 1, 2]
-    } else {
-        // spec: S-0104 claim 19 (map west: those four and the cell two steps against d)
-        &[-2, -1, 0, 1, 2]
-    }
-}
-
-/// The displacements (*dx*, *dy*) a shadow-casting tile at position `p`
-/// marks from its cell (S-0104 claim 19, table T).
-fn tile_marks(p: i32) -> &'static [(i32, i32)] {
-    // spec: S-0104 claim 19 (table T; any other position, 40 and above included, marks nothing)
-    match p {
-        20 | 21 => &[(0, -1), (-1, -2)],
-        22..=24 => &[(-1, -3), (0, -3)],
-        25 => &[(0, -3)],
-        26 => &[(0, -3), (1, -3), (-1, -3), (-2, -3)],
-        27 => &[(0, -3), (-1, -3), (-2, -3), (-3, -2)],
-        28 | 29 => &[(0, -3), (-1, -3), (-2, -3)],
-        30 | 31 => &[(-2, -3)],
-        32 => &[(0, -3)],
-        _ => &[],
-    }
-}
-
-/// The positions table T lists.
-// spec: S-0104 claim 19 (the positions table T lists)
-const MARKING_POSITIONS: std::ops::RangeInclusive<i32> = 20..=32;
+/// Table T read by displacement: for each (dx, dy), the tileset positions
+/// that cast that mark. Look up the source cell just once for all of them.
+// spec: S-0104 claim 19 (table T)
+const TILE_MARKS: &[((i32, i32), &[i32])] = &[
+    ((0, -1), &[20, 21]),
+    ((-1, -2), &[20, 21]),
+    ((-1, -3), &[22, 23, 24, 26, 27, 28, 29]),
+    ((0, -3), &[22, 23, 24, 25, 26, 27, 28, 29, 32]),
+    ((1, -3), &[26]),
+    ((-2, -3), &[26, 27, 28, 29, 30, 31]),
+    ((-3, -2), &[27]),
+];
 
 /// The position of the tile stored as `stored` in its tileset when that
 /// tileset casts shadows (S-0104 claim 19, S-0010 claim 18), else `None`.
@@ -66,32 +47,61 @@ pub fn casting_position(catalogue: &Catalogue, stored: i32) -> Option<i32> {
 /// it would come from; a mark whose cell is outside the map marks nothing.
 pub fn cell_shadowed(
     c: CellXY,
-    cell: &dyn Fn(CellXY) -> Option<CellTerrain>,
-    position: &dyn Fn(i32) -> Option<i32>,
+    cell: impl Fn(CellXY) -> Option<CellTerrain>,
+    mut position: impl FnMut(i32) -> Option<i32>,
 ) -> bool {
-    // spec: S-0104 claim 19 (shadowed while at least one mark covers it; a mark outside the map marks nothing)
-    let bridge = HIGH_BRIDGE_OVERLAYS.iter().any(|&(overlay, d)| {
-        bridge_steps(d).iter().any(|&j| {
+    // spec: S-0104 claim 19 (one mark suffices, only intact bridges mark)
+    BRIDGES.iter().any(|&(overlays, d, first)| {
+        (first..=2).any(|j| {
             let from = CellXY::new(c.x - j * d.0, c.y - j * d.1);
-            // spec: S-0104 claim 19 (while its bridge is intact: a destroyed bridge's overlay is gone, S-0511)
-            cell(from).is_some_and(|(_, o)| o == overlay)
+            cell(from).is_some_and(|(_, o)| overlays.contains(&o))
         })
-    });
-    bridge
-        || MARKING_POSITIONS.into_iter().any(|p| {
-            tile_marks(p).iter().any(|&(dx, dy)| {
-                let from = CellXY::new(c.x - dx, c.y - dy);
-                // spec: S-0104 claim 19 (Tile marks: from each cell of a shadow-casting tile, at (x + dx, y + dy), whatever else the cells hold)
-                cell(from).is_some_and(|(tile, _)| position(tile) == Some(p))
-            })
-        })
+    }) || TILE_MARKS.iter().any(|&((dx, dy), positions)| {
+        let from = CellXY::new(c.x - dx, c.y - dy);
+        cell(from)
+            .and_then(|(tile, _)| position(tile))
+            .is_some_and(|p| positions.contains(&p))
+    })
+}
+
+/// The occupied cells under at least one mark. Read the current grid even
+/// on a second redraw of the same tick (S-0104 claim 19): tiles as well as
+/// bridges can change. Only the catalogue answer for a tile is reusable.
+pub(super) fn shadowed_cells(
+    grid: &CellGrid,
+    catalogue: &Catalogue,
+    occupied: impl Iterator<Item = CellXY>,
+) -> BTreeSet<CellXY> {
+    let mut cells: Vec<_> = occupied.collect();
+    cells.sort_unstable();
+    cells.dedup();
+    let terrain = |c| grid.get(c).map(|cell| (cell.tile, cell.overlay));
+    // design: perf (#554). Bound the scratch space independently of the
+    // theater's tile count. Collisions just repeat a catalogue lookup.
+    let mut positions = [None; 256];
+    let mut position = |tile: i32| {
+        let slot = tile as usize % positions.len();
+        let entry = &mut positions[slot];
+        if let Some((stored, p)) = *entry
+            && stored == tile
+        {
+            return p;
+        }
+        let p = casting_position(catalogue, tile);
+        *entry = Some((tile, p));
+        p
+    };
+    cells
+        .into_iter()
+        .filter(|&c| cell_shadowed(c, terrain, &mut position))
+        .collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use glasnost_map::NO_OVERLAY;
-    use std::collections::{BTreeMap, BTreeSet};
+    use std::collections::BTreeMap;
 
     /// A tile number of ours standing for a shadow-casting tile at position
     /// `p`; plain ground is tile 0, which casts none.
@@ -110,7 +120,7 @@ mod tests {
         grid.extend(placed.iter().copied());
         let cell = |c: CellXY| grid.get(&c).copied();
         grid.keys()
-            .filter(|&&c| cell_shadowed(c, &cell, &position))
+            .filter(|&&c| cell_shadowed(c, cell, position))
             .map(|c| (c.x, c.y))
             .collect()
     }
@@ -216,6 +226,49 @@ mod tests {
         assert!(shadowed(&[tile, bridge]).contains(&(8, 8)));
         let destroyed = (CellXY::new(8, 8), (0, NO_OVERLAY));
         assert_eq!(shadowed(&[tile, destroyed]), set(&[(8, 8)]));
+    }
+
+    /// design: perf (#554). Even with no early hit, each of the seven
+    /// tile displacements needs just one lookup (S-0104 claim 19).
+    #[test]
+    fn plain_ground_checks_each_tile_source_once() {
+        let mut tiles = BTreeSet::new();
+        let mut queries = 0;
+        assert!(!cell_shadowed(
+            CellXY::new(8, 8),
+            |c| Some((20 * c.y + c.x, NO_OVERLAY)),
+            |tile| {
+                queries += 1;
+                tiles.insert(tile);
+                None
+            }
+        ));
+        assert_eq!((tiles.len(), queries), (7, 7));
+    }
+
+    /// spec: S-0104 claim 19 and S-0010 claim 18. Tiles sharing a cache
+    /// slot, repeated mobile cells, and a bridge that appears between draws.
+    #[test]
+    fn occupied_cells_keep_distinct_tile_marks() {
+        use glasnost_ini::{Document, Quirks};
+        let text = b"[TileSet0000]\nTilesInSet=256\n[TileSet0001]\nTilesInSet=40\nShadowCaster=yes\nShadowTiles=1\n";
+        let doc = Document::parse(text, Quirks::default(), &mut Vec::new());
+        let catalogue = Catalogue::read(&doc, glasnost_vfs::theater::Theater::Temperate);
+        let mut grid = glasnost_sim::testkit::empty_map(32).cells;
+        let a = CellXY::new(30, 30);
+        let b = CellXY::new(35, 30);
+        let occupied = [b, a, b, a];
+        let marks = |g: &CellGrid| shadowed_cells(g, &catalogue, occupied.into_iter());
+        let source = |c: CellXY| CellXY::new(c.x, c.y + 3);
+        grid.get_mut(source(a)).unwrap().tile = 25;
+        grid.get_mut(source(b)).unwrap().tile = 256 + 25;
+        assert_eq!(marks(&grid), [b].into());
+        grid.get_mut(a).unwrap().overlay = 237;
+        assert_eq!(marks(&grid), [a, b].into());
+        grid.get_mut(a).unwrap().overlay = NO_OVERLAY;
+        grid.get_mut(source(a)).unwrap().tile = 256 + 25;
+        grid.get_mut(source(b)).unwrap().tile = 25;
+        assert_eq!(marks(&grid), [a].into());
     }
 
     /// spec: S-0104 claim 19 and S-0010 claim 18 (the position is the tile number minus its

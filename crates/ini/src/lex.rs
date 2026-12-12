@@ -5,8 +5,6 @@
 //! and a final line with no line feed is ignored in a fresh load. Keys and
 //! values are trimmed with the original's trimming defect.
 
-use std::borrow::Cow;
-
 use crate::{Quirks, Warning, WarningKind};
 
 // spec: S-0001 claim 3 (line length limit)
@@ -69,8 +67,8 @@ pub(crate) enum Line<'a> {
     Header(&'a [u8]),
     /// An entry; the flags say whether the defect kept whitespace.
     Entry {
-        key: Vec<u8>,
-        value: Vec<u8>,
+        key: &'a [u8],
+        value: &'a [u8],
         key_kept: bool,
         value_kept: bool,
     },
@@ -96,27 +94,19 @@ pub(crate) fn classify(line: &[u8], defect: bool) -> Line<'_> {
     let Some(eq) = text.iter().position(|&b| b == b'=') else {
         return Line::Ignored;
     };
-    // spec: S-0001 claim 9 (an empty or all-whitespace key creates no entry, no re-split)
-    if trim_full(&text[..eq]).is_empty() {
-        return Line::Ignored;
-    }
     let (key, key_k, value, value_k) = if commented {
         // spec: S-0001 Formulas (entry lines that carry a comment)
+        // The core's suffix and the K1 kept bytes are contiguous in text.
+        // The '=' is inside the core even if the key is empty.
         let (l1, c1, t1) = split_lct(text);
         let k1 = kept_trailing(l1, c1, t1, defect);
-        let core = &text[l1..l1 + c1];
-        // `=` is not whitespace, so it lies inside the core.
-        let eq_in_core = eq - l1;
-        let key = trim_full(&core[..eq_in_core]).to_vec();
-        let mut raw_value = core[eq_in_core + 1..].to_vec();
-        raw_value.extend_from_slice(&text[l1 + c1..l1 + c1 + k1]);
-        let (value, value_k) = trim_with_defect(&raw_value, defect);
-        (key, 0, value.to_vec(), value_k)
+        let (value, value_k) = trim_with_defect(&text[eq + 1..l1 + c1 + k1], defect);
+        (trim_full(&text[..eq]), 0, value, value_k)
     } else {
         // spec: S-0001 claims 9 and 10 (key and value each trimmed, with the defect)
         let (key, key_k) = trim_with_defect(&text[..eq], defect);
         let (value, value_k) = trim_with_defect(&text[eq + 1..], defect);
-        (key.to_vec(), key_k, value.to_vec(), value_k)
+        (key, key_k, value, value_k)
     };
     // spec: S-0001 claim 11 (an empty key or value creates no entry)
     if key.is_empty() || value.is_empty() {
@@ -164,8 +154,8 @@ pub enum FinalLine {
 /// The kept content of one physical line (S-0001 claims 2 to 4).
 ///
 /// A line with no CR before its end (or its first NUL) is borrowed rather
-/// than copied (#575); the rest are copied byte by byte.
-fn kept_bytes(segment: &[u8]) -> Cow<'_, [u8]> {
+/// than copied (#575). Interior CRs use the same scratch space on every line.
+fn kept_bytes<'a>(segment: &'a [u8], scratch: &'a mut [u8; LINE_LIMIT]) -> &'a [u8] {
     // spec: S-0001 claim 4 (a NUL ends the line's content)
     let content = segment
         .iter()
@@ -174,20 +164,14 @@ fn kept_bytes(segment: &[u8]) -> Cow<'_, [u8]> {
     // spec: S-0001 claims 2 and 3 (CR deleted; CR bytes do not count towards the limit)
     let content = content.strip_suffix(&[CR]).unwrap_or(content);
     if !content.contains(&CR) {
-        return Cow::Borrowed(&content[..content.len().min(LINE_LIMIT)]);
+        return &content[..content.len().min(LINE_LIMIT)];
     }
-    let mut kept = Vec::with_capacity(segment.len().min(LINE_LIMIT));
-    for &b in segment {
-        // spec: S-0001 claim 4 (a NUL ends the line's content)
-        if b == 0 || kept.len() == LINE_LIMIT {
-            break;
-        }
-        // spec: S-0001 claims 2 and 3 (CR deleted; CR bytes do not count towards the limit)
-        if b != CR {
-            kept.push(b);
-        }
+    let mut len = 0;
+    for &b in content.iter().filter(|&&b| b != CR).take(LINE_LIMIT) {
+        scratch[len] = b;
+        len += 1;
     }
-    Cow::Owned(kept)
+    &scratch[..len]
 }
 
 /// Splits `bytes` into sections (empty ones included), in file order.
@@ -208,14 +192,14 @@ pub(crate) fn lex(
     }
 
     let mut sections: Vec<RawSection> = Vec::new();
-    let segments: Vec<&[u8]> = bytes.split(|&b| b == LF).collect();
-    let last = segments.len() - 1;
-    for (i, segment) in segments.iter().enumerate() {
+    let mut scratch = [0; LINE_LIMIT];
+    let mut segments = bytes.split(|&b| b == LF).enumerate().peekable();
+    while let Some((i, segment)) = segments.next() {
         let line_no = u32::try_from(i + 1).unwrap_or(u32::MAX);
-        let kept = kept_bytes(segment);
-        let line = classify(&kept, quirks.ini_trim_defect);
+        let kept = kept_bytes(segment, &mut scratch);
+        let line = classify(kept, quirks.ini_trim_defect);
         // spec: S-0001 claim 5 (the final line, with no line feed after it, is ignored)
-        let unterminated = i == last;
+        let unterminated = segments.peek().is_none();
         if unterminated && final_line == FinalLine::PerQuirk && quirks.ini_final_line_needs_newline
         {
             let lost = match &line {
@@ -250,14 +234,14 @@ pub(crate) fn lex(
                     warnings.push(Warning::new(
                         line_no,
                         WarningKind::TrimKeptWhitespace {
-                            key: key.clone(),
+                            key: key.to_vec(),
                             in_key: key_kept,
                         },
                     ));
                 }
                 section.entries.push(RawEntry {
-                    key,
-                    value,
+                    key: key.to_vec(),
+                    value: value.to_vec(),
                     line: line_no,
                 });
             }
@@ -277,10 +261,10 @@ fn line_of(bytes: &[u8], at: usize) -> u32 {
 mod tests {
     use super::*;
 
-    fn entry(key: &str, value: &str) -> Line<'static> {
+    fn entry<'a>(key: &'a str, value: &'a str) -> Line<'a> {
         Line::Entry {
-            key: key.as_bytes().to_vec(),
-            value: value.as_bytes().to_vec(),
+            key: key.as_bytes(),
+            value: value.as_bytes(),
             key_kept: false,
             value_kept: false,
         }
@@ -351,13 +335,14 @@ mod tests {
     /// spec: S-0001 claims 2, 3 and 4
     #[test]
     fn kept_line_bytes() {
-        assert_eq!(&*kept_bytes(b"12\r3"), b"123");
-        assert_eq!(&*kept_bytes(b"12\x0034"), b"12");
+        let mut scratch = [0; LINE_LIMIT];
+        assert_eq!(kept_bytes(b"12\r3", &mut scratch), b"123");
+        assert_eq!(kept_bytes(b"12\x0034", &mut scratch), b"12");
         let long = vec![b'a'; 600];
-        assert_eq!(kept_bytes(&long).len(), LINE_LIMIT);
+        assert_eq!(kept_bytes(&long, &mut scratch).len(), LINE_LIMIT);
         let mut with_cr = vec![b'\r'; 10];
         with_cr.extend(vec![b'b'; 600]);
-        assert_eq!(kept_bytes(&with_cr).len(), LINE_LIMIT);
+        assert_eq!(kept_bytes(&with_cr, &mut scratch).len(), LINE_LIMIT);
     }
 
     /// spec: S-0001 claims 2, 3 and 4. The borrowed fast path (#575) keeps
@@ -401,10 +386,18 @@ mod tests {
             mid.insert(n / 2, CR);
             cases.push(mid);
         }
+        let mut scratch = [0; LINE_LIMIT];
         for c in &cases {
-            assert_eq!(&*kept_bytes(c), &copied(c)[..], "{c:?}");
+            assert_eq!(kept_bytes(c, &mut scratch), &copied(c)[..], "{c:?}");
         }
-        assert!(matches!(kept_bytes(b"k=v\r"), Cow::Borrowed(_)));
-        assert!(matches!(kept_bytes(b"k\r=v"), Cow::Owned(_)));
+        let ordinary = b"k=v\r";
+        assert_eq!(
+            kept_bytes(ordinary, &mut scratch).as_ptr(),
+            ordinary.as_ptr()
+        );
+        assert_eq!(
+            kept_bytes(b"k\r=v", &mut scratch).as_ptr(),
+            scratch.as_ptr()
+        );
     }
 }

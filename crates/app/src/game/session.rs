@@ -264,17 +264,17 @@ pub struct Session {
     pointer: Option<Point>,
     /// The pointer picks of the frame being drawn, from
     /// [`Session::begin_frame`] to [`Session::end_frame`]: each point's cell
-    /// and object (with the view centre and window size they were made
+    /// and object (with the view centre and battlefield area they were made
     /// for), made once and handed to the marks, the cursor, the tip and the
     /// drawing. `None` outside a frame, where every pick is made afresh.
     // design: render (#120)
     picks: Option<Vec<(Pick, Picked)>>,
-    /// The screen candidates the frame's picks test (S-0214 claim 35 (e):
-    /// against the candidates of the frame on screen), with the view centre
-    /// and window size they were made for; `None` until a pick in the frame
-    /// needs them, and outside a frame.
-    // design: render (#435) (made once per drawn frame, as the picks are)
+    /// Candidate geometry can outlive a frame. A body redraw drops it,
+    /// while a status-only redraw keeps it (design: perf #555).
     pick_candidates: Option<PickCandidates>,
+    /// Point lookups and candidate builds (tests).
+    #[cfg(test)]
+    pub(super) pick_work: (usize, usize),
     /// The hover: the cell and object the last drawn frame found under the
     /// pointer for the cursor and the hover mark (S-0214 claim 35 (e)), kept
     /// while it is not looked up again; `None` while the pointer is off the
@@ -387,16 +387,48 @@ pub struct Session {
     pub laps: StepLaps,
 }
 
-/// What a frame's pointer pick was made for: the point, the view centre
-/// and the window size (design: render (#120)).
-type Pick = (Point, (i32, i32), (i32, i32));
+/// Camera, actual battlefield area (including sidebar scaling) and
+/// live body drawing. A session can replace or remove the latter (#555).
+type PickView = ((i32, i32), Rect, Option<u64>);
+
+/// One point in the frame and the view it was picked in (#120).
+type Pick = (Point, PickView);
 
 /// What a pointer pick found: the cell and the object under the point.
 type Picked = (CellXY, Option<ObjectId>);
 
-/// A drawn frame's screen candidates for its picks: the view centre and
-/// window size they were made for, and the candidates in candidate order.
-type PickCandidates = ((i32, i32), (i32, i32), Vec<(ObjectId, Point)>);
+/// The world inputs to candidate admission and projection (S-0214 claims
+/// 24 and 25, S-0517 claim 12). The public world can change between frames
+/// without a tick or a redraw. Compare these in object order, including
+/// offscreen objects that could have moved into view.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct PickBody {
+    id: ObjectId,
+    pos: glasnost_sim::world::Pos,
+    kind: SimKind,
+    ty: u32,
+    on_map: bool,
+    form: glasnost_sim::econ::inplace::Form,
+}
+
+fn pick_bodies(w: &glasnost_sim::world::World) -> impl Iterator<Item = PickBody> {
+    w.objects.values().map(|o| PickBody {
+        id: o.id,
+        pos: o.pos,
+        kind: o.kind,
+        ty: o.type_index,
+        on_map: o.on_map,
+        form: o.econ.deploy.form,
+    })
+}
+
+struct PickCandidates {
+    view: PickView,
+    tick: i32,
+    rules: std::sync::Arc<glasnost_sim::rules::SimRules>,
+    bodies: Vec<PickBody>,
+    points: Vec<(ObjectId, Point)>,
+}
 
 /// Host-clock times of one step's parts, in milliseconds, for the
 /// performance benchmark (M8 step C4; our own tooling, never game state).
@@ -710,6 +742,8 @@ impl Session {
             pointer: None,
             picks: None,
             pick_candidates: None,
+            #[cfg(test)]
+            pick_work: (0, 0),
             hover: None,
             hover_mark: None,
             press_image: None,
@@ -783,6 +817,7 @@ impl Session {
 
     /// The scene, to change it.
     pub fn scene_mut(&mut self) -> &mut Scene {
+        self.forget_picks();
         self.scene_stamp = next_stamp();
         &mut self.scene
     }
@@ -807,8 +842,8 @@ impl Session {
         self.with_live_kept(f)
     }
 
-    /// [`Session::with_live`] for an `f` that leaves the scene as it is, so
-    /// that the frame's pointer picks stand.
+    /// [`Session::with_live`] for work that leaves the bodies and the
+    /// picking inputs alone. The scene stamp still advances (#112).
     fn with_live_kept<R>(
         &mut self,
         f: impl FnOnce(&mut Live, &Inputs, &mut Scene) -> R,
@@ -1636,7 +1671,6 @@ impl Session {
         // design: render (#138) (the frame shows the ticks whose frames were put off)
         self.draw_owed_frame();
         self.picks = Some(Vec::new());
-        self.pick_candidates = None;
     }
 
     /// Ends the drawn frame's pointer picks: from here on every pick is
@@ -1644,7 +1678,6 @@ impl Session {
     // design: render (#120)
     pub fn end_frame(&mut self) {
         self.picks = None;
-        self.pick_candidates = None;
     }
 
     /// Drops the frame's pointer picks made so far, for a scene that may
@@ -1662,7 +1695,12 @@ impl Session {
     pub fn under(&mut self, p: Point) -> (CellXY, Option<ObjectId>) {
         // design: render (#138) (a pick reads the scene a redraw after every tick would have left)
         self.draw_owed_frame();
-        let key = (p, self.centre, self.screen);
+        let view = (
+            self.centre,
+            self.map_rect(),
+            self.loaded.live.as_ref().map(Live::body_stamp),
+        );
+        let key = (p, view);
         if let Some(&(_, hit)) = self
             .picks
             .as_ref()
@@ -1670,7 +1708,7 @@ impl Session {
         {
             return hit;
         }
-        let hit = self.pick(p);
+        let hit = self.pick(p, view);
         if let Some(v) = self.picks.as_mut() {
             v.push((key, hit));
         }
@@ -1726,7 +1764,11 @@ impl Session {
     }
 
     /// [`Session::under`] made afresh.
-    fn pick(&mut self, p: Point) -> (CellXY, Option<ObjectId>) {
+    fn pick(&mut self, p: Point, view: PickView) -> (CellXY, Option<ObjectId>) {
+        #[cfg(test)]
+        {
+            self.pick_work.0 += 1;
+        }
         let (qx, qy) = self.world_point(p);
         // spec: S-0101 F8 (the probe reads each cell's height level): the world's cells, whose levels change in play (a collapsed pier), not the map file's (#83)
         let cells = &self.play.game.world.cells.grid;
@@ -1754,27 +1796,36 @@ impl Session {
         );
         let cell = CellXY::new(cell.0, cell.1);
         // spec: S-0214 claim 35 (the clicked object is found among the screen candidates of the frame on screen, each tested at one point; our engine does not use the pixel drawn at the pointer or S-0102's depth rules) and F7 (points relative to the battlefield view's top-left corner)
-        let m = self.map_rect();
+        let (_, m, _) = view;
         let pointer = Point::new(p.x - m.x, p.y - m.y);
-        let candidates = self.frame_candidates();
-        (cell, self.clicked_object(pointer, cell, &candidates))
-    }
-
-    /// The screen candidates of the frame on screen (S-0214 claims 20, 24
-    /// and 25), made once in a drawn frame for its view (claim 35 (e)).
-    fn frame_candidates(&mut self) -> Vec<(ObjectId, Point)> {
-        let key = (self.centre, self.screen);
-        if let Some((c, s, v)) = &self.pick_candidates
-            && (*c, *s) == key
+        // design: perf (#555). Only reuse the geometry. Each frame
+        // checks the pointer against current occupancy, shroud and cloak.
+        let w = &self.play.game.world;
+        if self.picks.is_some()
+            && let Some(kept) = &self.pick_candidates
+            && kept.view == view
+            && kept.tick == w.tick
+            && std::ptr::eq(kept.rules.as_ref(), w.rules())
+            && kept.bodies.iter().copied().eq(pick_bodies(w))
         {
-            return v.clone();
+            return (cell, self.clicked_object(pointer, cell, &kept.points));
         }
-        // design: render (#138) (the scene a redraw after every tick would have left: the positions of the frame on screen are the current tick's, so S-0214 claim 35 (b)'s objects that left play since the frame was drawn are not among them)
-        let v = self.screen_candidates();
+        #[cfg(test)]
+        {
+            self.pick_work.1 += 1;
+        }
+        let points = self.screen_candidates();
+        let found = self.clicked_object(pointer, cell, &points);
         if self.picks.is_some() {
-            self.pick_candidates = Some((key.0, key.1, v.clone()));
+            self.pick_candidates = Some(PickCandidates {
+                view,
+                tick: w.tick,
+                rules: w.rules_arc(),
+                bodies: pick_bodies(w).collect(),
+                points,
+            });
         }
-        v
+        (cell, found)
     }
 
     /// The clicked object at `pointer` (relative to the battlefield view's
@@ -2646,10 +2697,7 @@ impl Session {
     /// The screen candidates of S-0214 claims 24 and 25, admitted by claim
     /// 20, in candidate order, each with its box point relative to the
     /// battlefield view's top-left corner.
-    fn screen_candidates(&mut self) -> Vec<(ObjectId, Point)> {
-        let drawn = self
-            .live_only(|live, inputs| live.drawn_mobiles(inputs))
-            .unwrap_or_default();
+    fn screen_candidates(&self) -> Vec<(ObjectId, Point)> {
         let w = &self.play.game.world;
         let v = self.view();
         let m = self.map_rect();
@@ -2672,9 +2720,12 @@ impl Session {
             .map(|o| (o.id, point(o)))
             .filter(|&(_, q)| band::building_point_in(q, m.w, m.h));
         // spec: S-0214 claim 24 (a mobile object taking part in the frame's body drawing, its point within F7's expanded view) and claim 25 (in the current drawing order)
-        let mobile = drawn
-            .iter()
-            .filter_map(|&id| w.obj(id))
+        let mobile = self
+            .loaded
+            .live
+            .as_ref()
+            .into_iter()
+            .flat_map(|live| live.drawn_mobile_objects(w))
             .map(|o| (o.id, point(o)))
             .filter(|&(_, q)| band::mobile_point_in(q, m.w, m.h));
         // spec: S-0214 claims 20 and 25 (500 screen candidates, buildings before mobile objects, places consumed whether eligible or not)
@@ -3405,9 +3456,9 @@ impl Session {
             marks || groups || live.status_view_stale()
         });
         // design: render (#112): only a redraw hands the scene out, so a frame with no new marks keeps the battlefield
-        // design: render (#120) the status extras never supply the pick (#68), but the scene changed: `with_live` makes the frame's later picks again
+        // spec: S-0214 claim 35. Status extras change no candidate or hit.
         if stale == Some(true) {
-            self.with_live(|live, inputs, scene| live.redraw_status(inputs, scene));
+            self.with_live_kept(|live, inputs, scene| live.redraw_status(inputs, scene));
         }
     }
 

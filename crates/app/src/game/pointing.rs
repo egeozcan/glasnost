@@ -28,12 +28,10 @@ pub fn nearest(
 ) -> Option<ObjectId> {
     let mut best: Option<(i64, ObjectId)> = None;
     for &(id, point) in candidates {
-        if skipped(id) {
-            continue;
-        }
         let d = distance(point, pointer);
         // spec: S-0214 claim 35 (a) (in reach strictly below 200; on a tie the one first in claim 25's order is kept: only a strictly smaller d replaces it)
-        if d < POINTING_REACH && best.is_none_or(|(b, _)| d < b) {
+        // design: perf (#555). Only a possible winner needs a world lookup.
+        if d < POINTING_REACH && best.is_none_or(|(b, _)| d < b) && !skipped(id) {
             best = Some((d, id));
         }
     }

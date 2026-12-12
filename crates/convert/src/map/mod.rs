@@ -160,6 +160,8 @@ const PACK_LINE_LIMIT: usize = 127; // spec: S-0012 Constants (packed-entry read
 
 /// Decodes `doc` as a map.
 pub fn decode(doc: &Document, ctx: &DecodeContext<'_>) -> Decoded {
+    #[cfg(test)]
+    crate::pipeline_tests::count_decode();
     let mut d = Decoder {
         doc,
         ctx,

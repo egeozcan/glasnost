@@ -7,9 +7,14 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+# Converter tests count all parses, including calls outside the input helpers.
+parse-counts = []
+
 [dependencies]
 glasnost-fmt.workspace = true
 num-bigint = "0.5"
+num-integer = "0.1"
 
 [lints]
 workspace = true
