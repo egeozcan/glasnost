@@ -87,7 +87,7 @@ pub fn build(w: &World) -> Sectors {
     let region = &w.regions.region;
     // Cells of a region, row by row (increasing y, then x): sectors are
     // numbered in the order of their first cells (claim 12a).
-    let mut cells: Vec<(CellXY, usize)> = w
+    let cells: Vec<(CellXY, usize)> = w
         .cells
         .grid
         .iter()
@@ -95,7 +95,8 @@ pub fn build(w: &World) -> Sectors {
         // spec: S-0212 claim 13b (off-map cells belong to no sector)
         .filter(|&(_, i)| region.get(i).is_some_and(|&r| r != u32::MAX))
         .collect();
-    cells.sort_by_key(|&(c, _)| (c.y, c.x));
+    // CellGrid::iter promises this order, and neither filter changes it.
+    debug_assert!(cells.iter().is_sorted_by_key(|(c, _)| (c.y, c.x)));
     let n = w.cells.grid.len();
     // Each legal cell's level and usable-area answer, by dense index, and
     // each listed cell's neighbours' dense indices in step order, asked once

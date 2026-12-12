@@ -618,20 +618,6 @@ fn search_ring(c: glasnost_map::CellXY, r: i32) -> impl Iterator<Item = glasnost
         .take(if r == 0 { 1 } else { usize::MAX })
 }
 
-/// The friendly-row exceptions of a searcher (S-0309 Terms): attacks
-/// friendlies, berserk, a passenger of a mind-controlled open-topped
-/// transport (the permanent mark is not modelled).
-fn friendly_exception(w: &World, a: ObjectId) -> bool {
-    let Some(o) = w.obj(a) else { return false };
-    let attacks = w
-        .rules()
-        .unit(o.kind, o.type_index)
-        .is_some_and(|u| u.raw.attack_friendlies.unwrap_or(false));
-    let berserk = o.combat.berserk.is_some();
-    // spec: S-0309 Terms (a passenger of a mind-controlled open-topped transport, S-0601 Terms)
-    attacks || berserk || controlled_carrier_house(w, a).is_some()
-}
-
 /// The house that controls the open-topped transport searcher `a` rides
 /// in, when that transport is mind-controlled (S-0309 Terms, claim 10,
 /// table C row "controller's allies").
@@ -683,14 +669,14 @@ enum Verdict {
 /// (S-0309 claim 12; the score row follows in the caller).
 fn admit(
     w: &mut World,
-    a: ObjectId,
+    s: Searcher,
     t: ObjectId,
     c: Classes,
     big_r: i32,
     kind: SearchKind,
     zone: bool,
 ) -> bool {
-    match candidate(w, a, t, c, big_r, kind, zone) {
+    match candidate(w, s, t, c, big_r, kind, zone) {
         Verdict::Reject => false,
         Verdict::Accept => true,
         Verdict::Draw { rest } => {
@@ -699,7 +685,7 @@ fn admit(
             let d = w.rng.ranged(0, 99, half);
             // spec: S-0309 claim 25 (g) (the house's entry of the disguise-detection list, selected by its difficulty index; S-0309 Terms, Test-only exception: a marked house's oracle index)
             let entry = w
-                .obj(a)
+                .obj(s.id)
                 .and_then(|o| o.owner)
                 .and_then(|h| w.houses.get(usize::from(h.0)))
                 .and_then(|h| usize::try_from(h.econ.setup.difficulty).ok())
@@ -717,7 +703,7 @@ fn admit(
 // spec: S-0309 Constants (lowest searchable height −20 leptons)
 fn candidate(
     w: &World,
-    a: ObjectId,
+    s: Searcher,
     t: ObjectId,
     c: Classes,
     big_r: i32,
@@ -726,6 +712,7 @@ fn candidate(
 ) -> Verdict {
     // spec: S-0309 claim 25 (g) (an object that the capture, engineer, storage, bridge-layers, healer or score row rejects has still taken the draw)
     let mut six = false;
+    let a = s.id;
     let r = w.rules();
     let Some(ao) = w.obj(a) else {
         return Verdict::Reject;
@@ -745,7 +732,6 @@ fn candidate(
     if w.dummy_spares(ao.owner, to.owner) {
         return Verdict::Reject;
     }
-    let ttc = type_combat(w, t);
     // spec: S-0309 table C (legal target)
     let legal = match to.kind {
         Kind::Building => r.buildings[to.type_index as usize]
@@ -758,6 +744,38 @@ fn candidate(
             .is_none_or(|u| u.raw.legal_target.unwrap_or(true)),
     };
     if !legal || !class_ok(w, c, t) {
+        return Verdict::Reject;
+    }
+    // Only unconditional rejections move ahead of weapon selection. In
+    // particular, failing the healer row must still allow the disguise draw.
+    let allied = w.allied(ao.owner, to.owner);
+    let a_unit = r.unit(ao.kind, ao.type_index);
+    let engineer = a_unit.is_some_and(|u| u.engineer);
+    // spec: S-0309 table C (friendly)
+    if allied
+        && !s.any
+        && (!(s.healer || engineer) || to.health >= crate::combat::damage::strength(w, t))
+    {
+        return Verdict::Reject;
+    }
+    // spec: S-0309 table C (playfield and no-threat)
+    if !w.cells.usable(to.pos.cell()) || to.beh.seen().is_some_and(|b| r.behaviour(b).no_threat) {
+        return Verdict::Reject;
+    }
+    // spec: S-0309 F3 (positive radius: distance from the searcher,
+    // including in an area search centred on a different cell)
+    let delta = || {
+        if crate::combat::weapon::airborne_by_height(w, t) {
+            rho2(w, a, t)
+        } else {
+            rho3(w, a, t)
+        }
+    };
+    if kind != SearchKind::MapWide && big_r > 0 && delta() > i64::from(big_r) {
+        return Verdict::Reject;
+    }
+    // spec: S-0309 r144 table C (zone, only in the ground pass of a map-wide search)
+    if zone && !same_zone(w, a, t) {
         return Verdict::Reject;
     }
     let tt = Target::Object(t);
@@ -783,56 +801,32 @@ fn candidate(
     {
         return Verdict::Reject;
     }
-    // spec: S-0309 table C (playfield; no-threat; underground below −20)
-    if !w.cells.usable(to.pos.cell()) {
-        return Verdict::Reject;
-    }
-    if to.beh.seen().is_some_and(|b| r.behaviour(b).no_threat) {
-        return Verdict::Reject;
-    }
-    if w.height_above_surface(t) < -20 {
-        return Verdict::Reject;
-    }
-    // spec: S-0309 r144 table C (zone, in the ground-layer pass of a map-wide search that claim 7 restricts)
-    if zone && ao.kind.is_mobile() && ao.kind != Kind::Aircraft && !same_zone(w, a, t) {
-        return Verdict::Reject;
-    }
-    let allied = w.allied(ao.owner, to.owner);
-    let healer = crate::combat::weapon::healer_for_acquisition(w, a);
-    let engineer = r.unit(ao.kind, ao.type_index).is_some_and(|u| u.engineer);
-    let full = to.health >= crate::combat::damage::strength(w, t);
-    // spec: S-0309 table C (friendly)
-    if !friendly_exception(w, a) && allied && (!(healer || engineer) || full) {
+    // spec: S-0309 table C (underground below −20)
+    let height = w.height_above_surface(t);
+    if height < -20 {
         return Verdict::Reject;
     }
     // spec: S-0309 table C (healer: an infantry or vehicle healer rejects an object not allied)
-    if healer && matches!(ao.kind, Kind::Infantry | Kind::Vehicle) && !allied {
+    if s.healer && matches!(ao.kind, Kind::Infantry | Kind::Vehicle) && !allied {
         six = true;
     }
     // spec: S-0309 table C (healer aircraft)
-    if healer
+    if s.healer
         && ao.kind == Kind::Vehicle
         && allied
         && to.kind == Kind::Aircraft
-        && !friendly_exception(w, a)
-        && w.height_above_surface(t) > 0
+        && !s.any
+        && height > 0
     {
         six = true;
     }
-    // spec: S-0309 table C (distance: F3)
-    if kind != SearchKind::MapWide {
-        let delta = if crate::combat::weapon::airborne_by_height(w, t) {
-            rho2(w, a, t)
-        } else {
-            rho3(w, a, t)
-        };
-        let pass = if big_r > 0 {
-            delta <= i64::from(big_r)
-        } else if weapon.is_some() {
+    // spec: S-0309 F3 (without a positive radius use S-0307 weapon
+    // reach, or the guard range for an unarmed searcher)
+    if kind != SearchKind::MapWide && big_r <= 0 {
+        let pass = if weapon.is_some() {
             crate::combat::range::in_range(w, a, weapon, Some(tt), None)
         } else {
-            // spec: S-0309 F3 (unarmed: δ ≤ g, a building's guard range included)
-            delta <= i64::from(r.guard_range(ao.kind, ao.type_index))
+            delta() <= i64::from(r.guard_range(ao.kind, ao.type_index))
         };
         if !pass {
             return Verdict::Reject;
@@ -869,7 +863,6 @@ fn candidate(
         .and_then(|h| w.houses.get(usize::from(h.0)))
         .and_then(|h| r.countries.get(h.country as usize))
         .is_some_and(|c| c.passive);
-    let a_unit = r.unit(ao.kind, ao.type_index);
     let a_engineer = ao.kind == Kind::Infantry && a_unit.is_some_and(|u| u.engineer);
     let t_building = (to.kind == Kind::Building).then(|| &r.buildings[to.type_index as usize]);
     // spec: S-0309 claim 25 part e (for a searcher of the neutral or special house, or of a marked test house, the two rows let T through only when T is a building, A an infantry unit, and an engineer of another owner may capture it or A may occupy it)
@@ -882,6 +875,7 @@ fn candidate(
     if passive && (player || !house_exception) {
         return Verdict::Reject;
     }
+    let ttc = type_combat(w, t);
     // spec: S-0309 table C (insignificant: T not mind-controlled, not a building of a non-passive owner, A's owner a player house; claim 25 part e for the neutral and special houses)
     if ttc.is_some_and(|x| x.insignificant)
         && !crate::mind::mind_controlled(w, to.id)
@@ -891,14 +885,13 @@ fn candidate(
         return Verdict::Reject;
     }
     // spec: S-0309 table C (controller's allies: A a passenger of a mind-controlled open-topped transport and T allied with the house that controls the transport)
-    if let Some(h) = controlled_carrier_house(w, a)
+    if let Some(h) = s.carrier
         && w.allied(h, to.owner)
     {
         return Verdict::Reject;
     }
     // spec: S-0309 table C (train: T a train and A a vehicle thief)
-    if r.unit(ao.kind, ao.type_index)
-        .is_some_and(|u| u.vehicle_thief)
+    if a_unit.is_some_and(|u| u.vehicle_thief)
         && r.unit(to.kind, to.type_index).is_some_and(|u| u.train)
     {
         return Verdict::Reject;
@@ -983,6 +976,7 @@ fn rho2(w: &World, a: ObjectId, b: ObjectId) -> i64 {
 /// When A's deck read finds no bridge link, the restriction is omitted. The
 /// row applies only in the ground-layer pass of a map-wide search; an area
 /// search has claim 11's skip of a visited cell instead (`search`).
+/// The caller must have brought the regions up to date ([`crate::regions::ensure`]).
 pub fn same_zone(w: &World, a: ObjectId, t: ObjectId) -> bool {
     use crate::regions::{Reach, reach_read};
     let (Some(ao), Some(to)) = (w.obj(a), w.obj(t)) else {
@@ -1147,13 +1141,14 @@ fn score(w: &World, a: ObjectId, t: ObjectId, ground_pass: bool) -> Option<i32> 
     Some(sc.max(1))
 }
 
-/// The searcher's own facts that claims 9 and 10 read for every cell and
+/// The searcher's own facts that claims 7 to 12 read for every cell and
 /// candidate: none of them changes during one search (#408).
 #[derive(Clone, Copy)]
 struct Searcher {
+    id: ObjectId,
     /// `healer_for_acquisition`.
     healer: bool,
-    /// `friendly_exception`.
+    /// The friendly-row exceptions (S-0309 Terms).
     any: bool,
     /// `controlled_carrier_house`.
     carrier: Option<Option<HouseId>>,
@@ -1163,17 +1158,23 @@ struct Searcher {
 
 impl Searcher {
     fn of(w: &World, a: ObjectId) -> Self {
+        let carrier = controlled_carrier_house(w, a);
+        let attacks = attacks_or_berserk(w, a);
         Self {
+            id: a,
             healer: crate::combat::weapon::healer_for_acquisition(w, a),
-            any: friendly_exception(w, a),
-            carrier: controlled_carrier_house(w, a),
-            attacks: attacks_or_berserk(w, a),
+            // spec: S-0309 Terms (attacks friendlies, berserk or a
+            // passenger of a mind-controlled open-topped transport)
+            any: attacks || carrier.is_some(),
+            carrier,
+            attacks,
         }
     }
 }
 
 /// The object a visited cell offers (S-0309 claim 10).
-fn offered(w: &World, a: ObjectId, s: Searcher, c: glasnost_map::CellXY) -> Option<ObjectId> {
+fn offered(w: &World, s: Searcher, c: glasnost_map::CellXY) -> Option<ObjectId> {
+    let a = s.id;
     let ao = w.obj(a)?;
     let deck = w.cells.list(c, crate::world::Layer::Deck);
     let list = if !deck.is_empty() {
@@ -1222,7 +1223,6 @@ pub fn search(
 ) -> Option<ObjectId> {
     let rules = w.rules_arc();
     let half = rules.quirks.ranged_draw_half_span;
-    crate::regions::ensure(w);
     let ao = w.obj(a)?;
     // The searcher as the search begins, which the search reads.
     let (a_kind, a_type, a_owner, a_pos, a_target, a_guard_spot) = (
@@ -1301,13 +1301,19 @@ pub fn search(
         kind
     };
     let c = classes(w, a);
+    let s = Searcher::of(w, a);
+    let uses_zone = a_kind.is_mobile() && a_kind != Kind::Aircraft;
     let mut cands: Vec<(ObjectId, i32)> = Vec::new();
     if kind == SearchKind::MapWide {
         let ids: Vec<ObjectId> = w.objects.keys().copied().collect();
         // spec: S-0309 claim 7 (aircraft first when looking for aircraft, then ground-layer objects; allied ones only for a healer, every one with a friendly-row exception)
-        let healer = crate::combat::weapon::healer_for_acquisition(w, a);
-        let any = friendly_exception(w, a);
         for pass in 0..2 {
+            // spec: S-0212 claim 5 and S-0309 claim 7 (only the
+            // ground-layer pass reads the current reach regions)
+            let zone = pass == 1 && uses_zone;
+            if zone {
+                crate::regions::ensure(w);
+            }
             for &x in &ids {
                 let Some(o) = w.obj(x) else { continue };
                 // spec: S-0309 claim 7 (the second pass considers every infantry unit, vehicle, aircraft and building of the ground render layer, so landed aircraft are among them, considered again after the first pass; an object neither an aircraft nor in the ground layer, such as a hovering jumpjet, is never found)
@@ -1326,15 +1332,15 @@ pub fn search(
                     continue;
                 }
                 let allied = w.allied(a_owner, o.owner);
-                let consider = if healer { allied } else { any || !allied };
+                let consider = if s.healer { allied } else { s.any || !allied };
                 if !consider {
                     continue;
                 }
                 // spec: S-0309 claim 7 (the zone test applies to the ground-layer objects of the second pass)
-                if admit(w, a, x, c, 0, kind, pass == 1)
-                    && let Some(s) = score(w, a, x, pass == 1)
+                if admit(w, s, x, c, 0, kind, zone)
+                    && let Some(value) = score(w, a, x, pass == 1)
                 {
-                    cands.push((x, s));
+                    cands.push((x, value));
                 }
             }
         }
@@ -1346,9 +1352,6 @@ pub fn search(
                 .unwrap_or(a_pos.cell()),
             _ => a_pos.cell(),
         };
-        // The searcher's facts, the same for every cell and candidate below
-        // (the draws of claim 25 (g) change nothing they read).
-        let s = Searcher::of(w, a);
         // spec: S-0309 claim 9 (a range or area search that looks for aircraft first scans the tracked flying objects that S-0303's flying-object search finds around the centre cell, radius max(n, 1) cells; they precede cell candidates on equal scores, and count in K for the early stops)
         if c.aircraft && matches!(kind, SearchKind::Range | SearchKind::Area) {
             // spec: S-0309 table C row "class" (the scan of airborne objects also accepts infantry and vehicles)
@@ -1367,10 +1370,10 @@ pub fn search(
                 if w.allied(a_owner, o.owner) && !s.any {
                     continue;
                 }
-                if admit(w, a, x, ca, big_r, kind, false)
-                    && let Some(s) = score(w, a, x, false)
+                if admit(w, s, x, ca, big_r, kind, false)
+                    && let Some(value) = score(w, a, x, false)
                 {
-                    cands.push((x, s));
+                    cands.push((x, value));
                 }
             }
         }
@@ -1384,20 +1387,16 @@ pub fn search(
             // the last ring would (#401). The stops keep the uncapped n.
             let last = nrings.min(w.cells.ring_limit(centre).saturating_add(1));
             // spec: S-0309 claim 11 (an area search by a mobile searcher other than an aircraft: its own cell read for its deck when a bridge cell; claim 7's no-link deck case omits the restriction for every visited cell; a range search has none)
-            let own_reach =
-                if kind == SearchKind::Area && a_kind.is_mobile() && a_kind != Kind::Aircraft {
-                    rules
-                        .unit(a_kind, a_type)
-                        .map(|u| {
-                            (
-                                u.zone,
-                                crate::regions::reach_read(w, a_pos.cell(), u.zone, true),
-                            )
-                        })
-                        .filter(|&(_, own)| own != crate::regions::Reach::LoneDeck)
-                } else {
-                    None
-                };
+            let own_reach = if kind == SearchKind::Area
+                && uses_zone
+                && let Some(u) = rules.unit(a_kind, a_type)
+            {
+                crate::regions::ensure(w);
+                let own = crate::regions::reach_read(w, a_pos.cell(), u.zone, true);
+                (own != crate::regions::Reach::LoneDeck).then_some((u.zone, own))
+            } else {
+                None
+            };
             for ring in 0..last {
                 for cell in search_ring(centre, ring) {
                     if w.cells.cell(cell).is_none() {
@@ -1409,30 +1408,32 @@ pub fn search(
                     {
                         continue;
                     }
-                    // The one offered object needs no list.
-                    let one = rules.quirks.search_one_object_per_cell;
-                    let offered_here = if one { offered(w, a, s, cell) } else { None };
-                    let every: Vec<ObjectId> = if one {
-                        Vec::new()
-                    } else {
-                        // spec: S-0309 Edge cases (search_one_object_per_cell off: every unit and building of the cell)
-                        [crate::world::Layer::Ground, crate::world::Layer::Deck]
-                            .iter()
-                            .flat_map(|&l| w.cells.list(cell, l).to_vec())
-                            .filter(|&x| {
-                                x != a && w.obj(x).is_some_and(|o| o.kind != Kind::Terrain)
-                            })
-                            .collect()
-                    };
-                    for x in offered_here.into_iter().chain(every) {
+                    let mut consider = |w: &mut World, x| {
                         let allied = w.allied(a_owner, w.obj(x).and_then(|o| o.owner));
                         let tested = !allied || s.healer || s.any;
                         // spec: S-0309 r144 table C row "zone" (no zone row in an area search, whose only reach-region test is claim 11's skip of the visited cell, nor in a range search)
                         if tested
-                            && admit(w, a, x, c, big_r, kind, false)
-                            && let Some(s) = score(w, a, x, false)
+                            && admit(w, s, x, c, big_r, kind, false)
+                            && let Some(value) = score(w, a, x, false)
                         {
-                            cands.push((x, s));
+                            cands.push((x, value));
+                        }
+                    };
+                    if rules.quirks.search_one_object_per_cell {
+                        if let Some(x) = offered(w, s, cell) {
+                            consider(w, x);
+                        }
+                    } else {
+                        // spec: S-0309 Edge cases (every unit and building).
+                        // Copy one id at a time: admit can draw from w.rng
+                        // but cannot change either list.
+                        for layer in [crate::world::Layer::Ground, crate::world::Layer::Deck] {
+                            for i in 0..w.cells.list(cell, layer).len() {
+                                let x = w.cells.list(cell, layer)[i];
+                                if x != a && w.obj(x).is_some_and(|o| o.kind != Kind::Terrain) {
+                                    consider(w, x);
+                                }
+                            }
                         }
                     }
                 }
@@ -1879,13 +1880,14 @@ mod offered_tests {
                     ] {
                         for attacks in [false, true] {
                             let s = Searcher {
+                                id: a,
                                 healer,
                                 any,
                                 carrier,
                                 attacks,
                             };
                             for &cell in &cells {
-                                assert_eq!(offered(&w, a, s, cell), listed(&w, a, s, cell));
+                                assert_eq!(offered(&w, s, cell), listed(&w, a, s, cell));
                             }
                         }
                     }

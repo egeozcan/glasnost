@@ -814,6 +814,37 @@ fn one_object_per_cell_off() {
     assert_eq!(range_search(&mut w, a), Some(b));
 }
 
+// spec: S-0309 claims 9, 10, 17 and 25 (g) (every object, ties go to the
+// first, each blinking disguise gets its own draw in scan order)
+#[test]
+fn acquire_all_objects_keeps_ground_then_deck_order_and_draws() {
+    use glasnost_sim::world::Layer;
+    // Both draws pass at 100 (a tie). At 25 only the first passes, so
+    // assigning the draws in the opposite order would pick the deck.
+    for threshold in [100, 25] {
+        let mut r = detection(&[threshold; 3]);
+        r.globals.quirks.search_one_object_per_cell = false;
+        let mut w = game_role(&r, HouseRole::Neutral);
+        let a = veh(&mut w, "CART", 1, 0, 0);
+        let deck = veh(&mut w, "T0", 0, 1, 0);
+        w.cells.leave_both(at(1, 0), deck);
+        w.cells.enter(at(1, 0), Layer::Deck, deck, false);
+        w.obj_mut(deck).unwrap().layer = Layer::Deck;
+        w.obj_mut(deck).unwrap().pos.z = w.surface_for(deck);
+        let ground = veh(&mut w, "T0", 0, 1, 0);
+        let later = veh(&mut w, "T0", 0, 2, 0);
+        for t in [deck, ground, later] {
+            disguise(&mut w, t, true);
+        }
+        let half = w.rules().quirks.ranged_draw_half_span;
+        let mut expected = draws(&w.rng, &w, false);
+        assert!(expected.ranged(0, 99, half) <= threshold);
+        assert_eq!(expected.ranged(0, 99, half) <= threshold, threshold == 100);
+        assert_eq!(range_search(&mut w, a), Some(ground));
+        assert_eq!(w.rng, expected, "both layers, then the ring-1 stop");
+    }
+}
+
 // spec: S-0309 claim 10 (any other searcher selects the first object not allied with it; an allied first object does not hide it)
 #[test]
 fn allied_first_object_is_passed_over() {
@@ -1098,6 +1129,58 @@ fn healer_picks_damaged_ally() {
     let ally = put(&mut w, Kind::Infantry, "WALKER", 0, -1, 0);
     hurt(&mut w, ally, 40);
     assert_eq!(range_search(&mut w, m), Some(ally));
+}
+
+// spec: S-0309 claims 6, 10 and 25 (g) (a healer's fallback enemy
+// fails the healer row only after the draw, a distance failure prevents it)
+#[test]
+fn acquire_healer_rejects_blinking_enemy_after_the_draw() {
+    let mut r = healers(-5, 3);
+    r.sim.general.disguise_detection_percent = Some(vec![100; 3]);
+    guard(&mut r, "FIXER", "4");
+    let mut w = game_role(&r, HouseRole::Neutral);
+    let a = veh(&mut w, "FIXER", 1, 0, 0);
+    set_beh(&mut w, a, Behaviour::AreaGuard);
+    // Both cells are in rings visited by the search, only the second
+    // target is inside R. The first is still present on the second scan.
+    for (x, y, draw) in [(3, 3, false), (1, 0, true)] {
+        let enemy = veh(&mut w, "T0", 0, x, y);
+        hurt(&mut w, enemy, 40);
+        disguise(&mut w, enemy, true);
+        let expected = draws(&w.rng, &w, draw);
+        assert_eq!(range_search(&mut w, a), None);
+        assert_eq!(w.rng, expected, "only the enemy inside R takes a draw");
+    }
+}
+
+// spec: S-0309 claims 6 and 10 (a building healer keeps its weapon
+// classes and may take the fallback enemy, unlike a mobile healer)
+#[test]
+fn acquire_building_healer_can_take_the_fallback_enemy() {
+    let mut r = healers(-5, 3);
+    r.sim.buildings.get_mut("TOWER").unwrap().primary = Some("Mend".into());
+    let mut w = game(&r);
+    let a = put(&mut w, Kind::Building, "TOWER", 0, 0, 0);
+    let enemy = veh(&mut w, "T0", 1, 1, 0);
+    hurt(&mut w, enemy, 40);
+    assert_eq!(range_search(&mut w, a), Some(enemy));
+}
+
+// spec: S-0309 claim 6, table C (an allied aircraft above its surface
+// fails the vehicle healer's aircraft row unless the exception applies)
+#[test]
+fn acquire_vehicle_healer_aircraft_exception() {
+    for attacks in [false, true] {
+        let mut r = healers(-5, 3);
+        plane(&mut r);
+        r.sim.vehicles.get_mut("FIXER").unwrap().attack_friendlies = Some(attacks);
+        let mut w = game(&r);
+        let a = veh(&mut w, "FIXER", 0, 0, 0);
+        let ally = put(&mut w, Kind::Aircraft, "PLANE", 0, 1, 0);
+        hurt(&mut w, ally, 40);
+        w.obj_mut(ally).unwrap().pos.z += 1;
+        assert_eq!(range_search(&mut w, a), attacks.then_some(ally));
+    }
 }
 
 // spec: S-0308 claim 15 and scenario W10 (M = trunc(0 / 2) = 0 is no healer: it does not pick the damaged ally)
@@ -2644,6 +2727,81 @@ fn area_search_skips_other_regions() {
         None
     );
     assert_eq!(range_search(&mut w, a), Some(b));
+}
+
+// spec: S-0212 claim 5 and S-0309 claims 5, 8 and 9 (building searches
+// become range searches, area searches with zero rings visit no cells).
+#[test]
+fn acquire_building_and_empty_area_leave_refresh_to_tick_end() {
+    let mut r = base();
+    guard(&mut r, "CART", "0.25");
+    let mut w = game(&r);
+    let a = veh(&mut w, "CART", 0, 0, 0);
+    let tower = put(&mut w, Kind::Building, "TOWER", 0, 1, 0);
+    let b = veh(&mut w, "T0", 1, 3, 0);
+    let cell = at(-2, 0);
+    w.cells.grid.get_mut(cell).unwrap().land = glasnost_map::terrain::land::WATER;
+    glasnost_sim::regions::cell_changed(&mut w, cell);
+    assert!(w.regions.dirty);
+    assert_eq!(
+        acquire::search(&mut w, a, SearchKind::Area, SearchContext::Area),
+        None
+    );
+    assert_eq!(
+        acquire::search(&mut w, tower, SearchKind::MapWide, SearchContext::Hunt),
+        Some(b)
+    );
+    assert!(w.regions.dirty);
+    glasnost_sim::tick::step(&mut w);
+    assert!(!w.regions.dirty);
+}
+
+// spec: S-0212 claim 5 and S-0309 claims 4, 5, 7, 11 and 22. Range and
+// kept-target searches have no reach test, even when requested as hunts.
+#[test]
+fn acquire_only_refreshes_regions_for_a_reach_test() {
+    use glasnost_sim::{regions, save};
+    for (kind, ctx) in [
+        (SearchKind::Area, SearchContext::Area),
+        (SearchKind::MapWide, SearchContext::Hunt),
+    ] {
+        let mut w = walled_game(&base());
+        let a = veh(&mut w, "CART", 0, 0, 0);
+        let b = veh(&mut w, "T0", 1, 3, 0);
+        assert_eq!(acquire::search(&mut w, a, kind, ctx), None);
+        // Open a gap in the rock column after the first search.
+        let gap = at(2, 0);
+        w.cells.grid.get_mut(gap).unwrap().land = glasnost_map::terrain::land::CLEAR;
+        regions::cell_changed(&mut w, gap);
+        assert!(w.regions.dirty);
+        assert_eq!(range_search(&mut w, a), Some(b));
+        assert!(w.regions.dirty, "range has no reach test");
+        for opportunity in [false, true] {
+            set_target(&mut w, a, obj(b), opportunity);
+            let expected = draws(&w.rng, &w, false);
+            assert_eq!(acquire::search(&mut w, a, kind, ctx), None);
+            assert_eq!(w.rng, expected);
+            assert!(w.regions.dirty, "kept target");
+        }
+        set_target(&mut w, a, None, false);
+        w.obj_mut(a).unwrap().combat.limited_scan = true;
+        assert_eq!(acquire::search(&mut w, a, kind, ctx), Some(b));
+        assert!(w.regions.dirty, "limited scan becomes range");
+        w.obj_mut(a).unwrap().combat.limited_scan = false;
+        set_target(&mut w, a, None, false);
+
+        // Loading rebuilds the derived data eagerly. The lazy path must
+        // see the same opening, including when both searches run in one tick.
+        let mut loaded =
+            save::load(&save::save(&w), w.rules_arc(), w.catalogue.clone().unwrap()).unwrap();
+        assert_eq!(save::state_hash(&w), save::state_hash(&loaded));
+        for world in [&mut w, &mut loaded] {
+            assert_eq!(acquire::search(world, a, kind, ctx), Some(b));
+            assert!(!world.regions.dirty);
+        }
+        assert_eq!(w.regions.reach, loaded.regions.reach);
+        assert_eq!(save::state_hash(&w), save::state_hash(&loaded));
+    }
 }
 
 // spec: S-0309 claim 7 (a mobile searcher's map-wide search considers a ground-layer object only in its own region)
