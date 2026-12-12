@@ -55,6 +55,68 @@ impl Drop for Fixture {
     }
 }
 
+// spec: S-0703 claims 8, 10 and 11. Hold the loading worker after the
+// first batch. The mixer must return without reading the next window,
+// then pick up at the exact sample where the worker fell behind.
+#[test]
+fn a_delayed_loading_refill_keeps_the_voice_and_sample_position() {
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    struct Once(Load);
+    impl TrackSource for Once {
+        fn open(&mut self, _: usize) -> Load {
+            std::mem::replace(&mut self.0, Load::Failed)
+        }
+        fn poll(&mut self) -> Load {
+            Load::Pending
+        }
+    }
+
+    let pcm = Pcm {
+        sample_rate: 8000,
+        channels: 2,
+        samples: (0..100_000).map(|i| (i % 30_000 + 1) as i16).collect(),
+    };
+    let fixture = Fixture::new("loading-refill", &pcm.to_wav());
+    let mut install = fixture.install(false);
+    install.db.entries[0].id = crate::music::LOADING_TRACK.into();
+    let file = FileSource::open(&fixture.0).unwrap();
+    let (tx, rx) = mpsc::channel();
+    let (resume, wait) = mpsc::channel();
+    let timeout = Duration::from_secs(30);
+    let worker = std::thread::spawn(move || {
+        pollster::block_on(serve_loading_track(&file, 0, file.len() as usize, |load| {
+            tx.send(load).unwrap();
+            wait.recv_timeout(timeout).unwrap();
+        }));
+    });
+    let load = rx.recv_timeout(timeout).unwrap();
+    let mut player = install.player_with(Box::new(Once(load)));
+    let mut voice = player.loading_track(8000).unwrap();
+    let mut out = vec![0; pcm.samples.len()];
+    voice.mix(&mut out, 1 << 16);
+    let mut at = out.iter().position(|&s| s == 0).unwrap();
+    assert!(at > 0 && !voice.finished());
+    assert!(out[at..].iter().all(|&s| s == 0));
+    resume.send(()).unwrap();
+    let deadline = Instant::now() + timeout;
+    while !voice.finished() {
+        assert!(Instant::now() < deadline);
+        voice.mix(&mut out[at..], 1 << 16);
+        at += out[at..].iter().take_while(|&&s| s != 0).count();
+        std::thread::yield_now();
+    }
+    assert_eq!(at, pcm.samples.len());
+    assert!(
+        out.iter()
+            .copied()
+            .eq(pcm.samples.into_iter().map(i64::from))
+    );
+    drop(voice);
+    worker.join().unwrap();
+}
+
 // spec: S-0703 claims 8, 8a and 10; S-0005 claim 12 (mounted music
 // archive). A cut-short PCM member, a long odd-sized ancillary chunk and
 // an IMA fact count that ends partway through the final block.

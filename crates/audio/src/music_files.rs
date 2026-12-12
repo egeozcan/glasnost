@@ -83,17 +83,26 @@ fn native_stream(
     Some(stream::open(source.native_file()?, offset, len))
 }
 
-/// Open the loading screen's one-off track on its worker. Use the same
-/// window as in-game playback for large files, including archive members.
+/// Run on the loading screen's music worker. Deliver the first batch,
+/// then handle refills here while the loading voice is alive.
 #[cfg(not(target_arch = "wasm32"))]
-pub async fn open_loading_track(source: &dyn ByteSource, offset: u64, len: usize) -> Load {
+pub async fn serve_loading_track(
+    source: &dyn ByteSource,
+    offset: u64,
+    len: usize,
+    deliver: impl FnOnce(Load),
+) {
     if let Some(result) = native_stream(source, offset, len) {
-        return result.unwrap_or(Load::Failed);
+        return match result {
+            Ok(Load::Stream(info, stream)) => stream.serve(info, deliver),
+            _ => deliver(Load::Failed),
+        };
     }
-    source
+    let load = source
         .read_at(offset, len)
         .await
-        .map_or(Load::Failed, |b| Load::Ready(Arc::new(b)))
+        .map_or(Load::Failed, |b| Load::Ready(Arc::new(b)));
+    deliver(load);
 }
 
 type Read = Pin<Box<dyn Future<Output = io::Result<Vec<u8>>>>>;

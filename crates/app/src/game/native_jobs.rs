@@ -8,7 +8,7 @@ use std::sync::{Arc, Weak, mpsc};
 
 use glasnost_audio::bank::SoundBank;
 use glasnost_audio::music::{Load, Music, TrackSource};
-use glasnost_audio::music_files::{InstallMusic, VfsTracks, open_loading_track};
+use glasnost_audio::music_files::{InstallMusic, VfsTracks, serve_loading_track};
 use glasnost_vfs::PickedFile;
 
 use super::client::{Client, Done, Job, run_job};
@@ -42,8 +42,9 @@ impl TrackSource for LoadingTrack {
         let thread = std::thread::Builder::new()
             .name("loading-track".into())
             .spawn(move || {
-                let load = pollster::block_on(open_loading_track(&source, file.offset, len));
-                let _ = tx.send(load);
+                pollster::block_on(serve_loading_track(&source, file.offset, len, |load| {
+                    let _ = tx.send(load);
+                }));
             });
         if thread.is_err() {
             return Load::Failed;
