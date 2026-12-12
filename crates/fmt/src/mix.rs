@@ -13,7 +13,8 @@
 //! The index reader is incremental ([`MixIndex::parse`]): given a prefix of
 //! the archive it either returns the index or [`Error::Truncated`] with the
 //! prefix length it needs, so callers can read archives lazily (web
-//! `File.slice`, nested archives inside other archives).
+//! `File.slice`, nested archives inside other archives). Use a
+//! [`MixIndexReader`] to keep the cipher setup across reads.
 //!
 //! Layout details follow XCC's `mix_file.cpp` and OpenRA's `MixFile.cs` and
 //! `PackageEntry.cs` (both GPL-3.0-or-later; XCC Copyright (C) 2000 Olaf van
@@ -169,20 +170,47 @@ fn round_to_block(n: usize) -> usize {
     n.div_ceil(BLOCK) * BLOCK
 }
 
-impl MixIndex {
-    /// Reads the index from a prefix of an archive.
-    ///
-    /// Returns [`Error::Truncated`] with the prefix length needed when
-    /// `prefix` is too short; any longer prefix (up to the whole archive)
-    /// gives the same result.
-    pub fn parse(prefix: &[u8], keys: &MixKeys) -> Result<Self> {
+/// Reads successive prefixes of one archive with the same keys.
+pub struct MixIndexReader<'a> {
+    keys: &'a MixKeys,
+    // Keep the large Blowfish schedule out of the caller's async state.
+    pending: Option<Box<EncryptedHeader>>,
+    #[cfg(test)]
+    key_unwraps: usize,
+}
+
+struct EncryptedHeader {
+    source: [u8; KEY_SOURCE_LEN],
+    encrypted_block: [u8; BLOCK],
+    first_block: [u8; BLOCK],
+    cipher: KeyedCipher,
+}
+
+impl<'a> MixIndexReader<'a> {
+    /// Starts reading an index.
+    pub fn new(keys: &'a MixKeys) -> Self {
+        Self {
+            keys,
+            pending: None,
+            #[cfg(test)]
+            key_unwraps: 0,
+        }
+    }
+
+    /// Like [`MixIndex::parse`], but a retry after [`Error::Truncated`] can
+    /// reuse the key schedule and decrypted first block (#579).
+    pub fn parse(&mut self, prefix: &[u8]) -> Result<MixIndex> {
+        self.parse_prefix(prefix, true)
+    }
+
+    fn parse_prefix(&mut self, prefix: &[u8], keep_on_truncation: bool) -> Result<MixIndex> {
         let mut r = Reader::new(prefix);
         let first = r.u16()?;
         if first != 0 {
             let count = usize::from(first);
             let body_size = r.u32()?;
             let entries = read_entries(&mut r, count)?;
-            return Ok(Self::new(
+            return Ok(MixIndex::new(
                 MixLayout::Classic,
                 wide(r.pos()),
                 body_size,
@@ -202,34 +230,73 @@ impl MixIndex {
             let count = usize::from(r.u16()?);
             let body_size = r.u32()?;
             let entries = read_entries(&mut r, count)?;
-            return Ok(Self::new(layout, wide(r.pos()), body_size, entries));
+            return Ok(MixIndex::new(layout, wide(r.pos()), body_size, entries));
         }
 
         let source: [u8; KEY_SOURCE_LEN] = r.array()?;
-        let key = keys.rsa.unwrap_key(&source)?;
         let enc_start = r.pos();
-        let mut first_block: [u8; BLOCK] = r.array()?;
-        let cipher = keys.cipher.keyed(&key)?;
+        // A fresh read may differ. Only reuse work whose inputs still
+        // match; the flags above and all later blocks always come from it.
+        if let Some(header) = self.pending.as_deref()
+            && header.source == source
+            && prefix[enc_start..].starts_with(&header.encrypted_block)
+        {
+            return header.finish(layout, prefix, enc_start);
+        }
+        #[cfg(test)]
+        {
+            self.key_unwraps += 1;
+        }
+        let key = self.keys.rsa.unwrap_key(&source)?;
+        let encrypted_block = r.array()?;
+        let mut first_block = encrypted_block;
+        let cipher = self.keys.cipher.keyed(&key)?;
         cipher.run(&mut first_block, false);
-        let count = usize::from(u16::from_le_bytes([first_block[0], first_block[1]]));
+        let header = EncryptedHeader {
+            source,
+            encrypted_block,
+            first_block,
+            cipher,
+        };
+        let result = header.finish(layout, prefix, enc_start);
+        if keep_on_truncation && matches!(result, Err(Error::Truncated { .. })) {
+            self.pending = Some(Box::new(header));
+        }
+        result
+    }
+}
+
+impl EncryptedHeader {
+    fn finish(&self, layout: MixLayout, prefix: &[u8], enc_start: usize) -> Result<MixIndex> {
+        let count = usize::from(Reader::new(&self.first_block).u16()?);
         let enc_len = round_to_block(6 + count * ENTRY_LEN);
         let stored = Reader::at(prefix, enc_start).bytes(enc_len)?;
-        // The blocks are independent, so the first one, decrypted above, is
-        // reused and only the rest is decrypted now (#579).
+        // The blocks are independent, so only decrypt the remaining ones.
         let mut header = Vec::with_capacity(enc_len);
-        header.extend_from_slice(&first_block);
+        header.extend_from_slice(&self.first_block);
         header.extend_from_slice(&stored[BLOCK..]);
-        cipher.run(&mut header[BLOCK..], false);
+        self.cipher.run(&mut header[BLOCK..], false);
         let mut h = Reader::new(&header);
         h.skip(2)?;
         let body_size = h.u32()?;
         let entries = read_entries(&mut h, count)?;
-        Ok(Self::new(
+        Ok(MixIndex::new(
             layout,
             wide(enc_start + enc_len),
             body_size,
             entries,
         ))
+    }
+}
+
+impl MixIndex {
+    /// Reads the index from a prefix of an archive.
+    ///
+    /// Returns [`Error::Truncated`] with the prefix length needed when
+    /// `prefix` is too short; any longer prefix (up to the whole archive)
+    /// gives the same result.
+    pub fn parse(prefix: &[u8], keys: &MixKeys) -> Result<Self> {
+        MixIndexReader::new(keys).parse_prefix(prefix, false)
     }
 
     fn new(layout: MixLayout, body_offset: u64, body_size: u32, entries: Vec<MixEntry>) -> Self {
@@ -695,6 +762,59 @@ mod tests {
                 },
                 &synthetic_keys(cipher),
             );
+        }
+    }
+
+    #[test]
+    fn encrypted_prefix_retries_unwrap_the_key_once() {
+        for cipher in [
+            HeaderCipher::BigEndianWords,
+            HeaderCipher::LittleEndianWords,
+        ] {
+            let keys = synthetic_keys(cipher);
+            let bytes = MixWriter {
+                layout: WriteLayout::Encrypted {
+                    key: [7; BLOWFISH_KEY_LEN],
+                    rsa: RsaKeyPair::synthetic(),
+                    cipher,
+                },
+                files: files(579, 500),
+            }
+            .write();
+            let expected = MixIndex::parse(&bytes, &keys).unwrap();
+            let needed = expected.body_offset;
+            let mut reader = MixIndexReader::new(&keys);
+            for cut in [4 + KEY_SOURCE_LEN + BLOCK, 4096, needed as usize - 1] {
+                assert_eq!(
+                    reader.parse(&bytes[..cut]),
+                    Err(Error::Truncated { needed })
+                );
+            }
+            assert_eq!(reader.parse(&bytes[..needed as usize]), Ok(expected));
+            assert_eq!(reader.key_unwraps, 1);
+        }
+    }
+
+    #[test]
+    fn encrypted_retry_uses_the_current_bytes() {
+        let keys = synthetic_keys(HeaderCipher::BigEndianWords);
+        let bytes = SyntheticMix {
+            layout: "encrypted",
+        }
+        .writer()
+        .write();
+        let first = 4 + KEY_SOURCE_LEN;
+        // Change just the flags, key source, first block or a later block.
+        // Even a malformed retry must agree with a fresh parse.
+        for at in [3, 4, first, first + BLOCK] {
+            let mut reader = MixIndexReader::new(&keys);
+            assert!(matches!(
+                reader.parse(&bytes[..first + BLOCK]),
+                Err(Error::Truncated { .. })
+            ));
+            let mut changed = bytes.clone();
+            changed[at] ^= 0x80;
+            assert_eq!(reader.parse(&changed), MixIndex::parse(&changed, &keys));
         }
     }
 

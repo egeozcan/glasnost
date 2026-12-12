@@ -26,7 +26,9 @@
 use std::io;
 use std::rc::Rc;
 
-use glasnost_fmt::mix::{MixEntry, MixIndex, MixKeys, MixLayout, id_hash, may_be_mix};
+use glasnost_fmt::mix::{
+    MixEntry, MixIndex, MixIndexReader, MixKeys, MixLayout, id_hash, may_be_mix,
+};
 
 pub mod game;
 pub mod names;
@@ -218,7 +220,7 @@ impl Default for Vfs {
 }
 
 /// Bytes read first when looking for an archive's header; enough for most
-/// plain headers, and [`MixIndex::parse`] asks for more when needed.
+/// plain headers, and [`MixIndexReader::parse`] asks for more when needed.
 const FIRST_HEADER_READ: u64 = 4096;
 /// Bytes read from each entry to decide whether it may be an archive.
 const PROBE_LEN: u64 = 16;
@@ -694,20 +696,21 @@ pub struct NestedReport {
 }
 
 /// Reads an archive index at `base` in `source`, fetching more of the
-/// header as [`MixIndex::parse`] asks for it.
+/// header as [`MixIndexReader::parse`] asks for it.
 pub async fn read_index(
     source: &dyn ByteSource,
     base: u64,
     len: u64,
     keys: &MixKeys,
 ) -> Result<MixIndex, MountError> {
+    let mut reader = MixIndexReader::new(keys);
     let mut want = len.min(FIRST_HEADER_READ);
     // Each round at least grows the read; the header is bounded, so a few
     // rounds always suffice.
     for _ in 0..8 {
         let n = usize::try_from(want).map_err(|_| MountError::Limit("header too large"))?;
         let prefix = source.read_at(base, n).await?;
-        match MixIndex::parse(&prefix, keys) {
+        match reader.parse(&prefix) {
             Ok(index) => return Ok(index),
             Err(glasnost_fmt::Error::Truncated { needed }) if needed > want && needed <= len => {
                 want = needed;
