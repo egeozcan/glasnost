@@ -365,11 +365,12 @@ fn the_wheel_and_a_drag_scroll_the_picker() {
             starts: 2,
         })
         .collect();
-    let i = c.install.as_mut().unwrap();
+    let mut i = install();
     let first = i.maps[0].0.clone();
     i.maps = many.into_iter().map(|m| (first.clone(), m)).collect();
     i.map_info.clear();
     i.map_hashes = vec!["h".into(); 60];
+    c.done(Done::Prepared(Vfs::default(), Ok(Box::new(i))));
     c.wheel(-1);
     assert_eq!(c.shell.picker.scroll, 3, "content up: later rows");
     c.wheel(1);
@@ -452,4 +453,72 @@ fn large_previews_shrink_and_the_cache_is_bounded() {
         c.update(0);
     }
     assert!(c.previews.kept() <= n.min(32));
+}
+
+/// design: perf (#556). A full setup frame, including the visible controls,
+/// on an invented install. Warm the preview and list before timing.
+#[test]
+#[ignore = "timing probe"]
+fn setup_frame_cost() {
+    use glasnost_ui::mappick::Sort;
+    let mut i = install();
+    let first = i.maps[0].0.clone();
+    let mut entries = Vec::new();
+    let mut facts = Vec::new();
+    for n in 0..300 {
+        let map = n % i.maps.len();
+        let mut entry = i.maps[map].1.clone();
+        entry.label = format!("Northern {} {}", entry.label, (n * 71) % 300);
+        entries.push((first.clone(), entry));
+        facts.push(i.map_info[map].clone());
+    }
+    i.maps = entries;
+    i.map_info = facts;
+    i.map_hashes = (0..300).map(|n| format!("synthetic-{n}")).collect();
+    let mut c = Client::new();
+    c.resize((1024, 768));
+    c.done(Done::Prepared(Vfs::default(), Ok(Box::new(i))));
+    c.shell.picker.query.search = "NoRth".into();
+    c.shell.picker.query.sort = Sort::Name;
+    c.menu_press(MenuHit::Skirmish);
+    c.update(0);
+    for open in [false, true] {
+        c.shell.picker.open = open;
+        let _ = c.frame();
+        let mut times = [0; 9];
+        for t in &mut times {
+            let start = std::time::Instant::now();
+            for _ in 0..60 {
+                std::hint::black_box(c.frame());
+            }
+            *t = start.elapsed().as_micros();
+        }
+        times.sort_unstable();
+        eprintln!("300 maps, 60 frames, open={open}, median {} us", times[4]);
+    }
+}
+
+/// Replacing an install with the same number of maps must replace the
+/// index, the selected row and the empty-list state, even while closed.
+#[test]
+fn the_same_query_uses_the_replacement_install() {
+    let mut c = client();
+    c.setup_press(SetupHit::OpenMaps);
+    c.typed("amber");
+    c.setup_press(SetupHit::MapsDone);
+    assert_eq!(c.shell.setup.as_ref().unwrap().map, 0);
+    let mut other = install();
+    other.maps[0].1.label = "West".into();
+    other.maps[1].1.label = "Amber Valley".into();
+    c.done(Done::Prepared(Vfs::default(), Ok(Box::new(other))));
+    assert_eq!(c.shell.setup.as_ref().unwrap().map, 1);
+    let (d, _) = c.frame();
+    assert!(texts(&d).iter().any(|t| t.contains("Amber Valley")));
+    c.shell.picker.query.theater = "Snow".into();
+    let _ = c.frame();
+    assert!(c.setup_targets.rect_of(&SetupHit::Start_).is_none());
+    c.done(Done::Prepared(Vfs::default(), Ok(Box::new(install()))));
+    let _ = c.frame();
+    assert!(c.setup_targets.rect_of(&SetupHit::Start_).is_some());
+    assert_eq!(c.shell.setup.as_ref().unwrap().map, 0);
 }

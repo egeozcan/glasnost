@@ -352,6 +352,9 @@ pub struct Client {
     /// The map picker's decoded previews (design: map picker (lead's
     /// request 2026-11-13)).
     previews: maps::Previews,
+    /// Indexed once per successful install, alongside the preview cache.
+    map_list: glasnost_ui::mappick::MapList<'static>,
+    blind_rules: Option<ui_setup::SetupRules>,
 }
 
 impl Client {
@@ -431,6 +434,8 @@ impl Client {
             wheel_carry: Carry::default(),
             wheel_strip: Strip::default(),
             previews: maps::Previews::default(),
+            map_list: Default::default(),
+            blind_rules: None,
         }
     }
 
@@ -531,7 +536,20 @@ impl Client {
                 match r {
                     Ok(i) => {
                         self.status = format!("Install ready: {}.", i.summary);
+                        self.map_list = glasnost_ui::mappick::MapList::new(
+                            i.maps.iter().map(|(_, m)| m.clone()).collect::<Vec<_>>(),
+                            i.map_info
+                                .iter()
+                                .map(|m| m.facts.clone())
+                                .collect::<Vec<_>>(),
+                        );
+                        let mut blind = i.setup.clone();
+                        blind.colours = install::colour_blind_swatches();
+                        self.blind_rules = Some(blind);
                         self.install = Some(*i);
+                        if self.shell.screen == Screen::Setup {
+                            self.refilter_maps();
+                        }
                         // Another install's maps: its previews are not these.
                         self.previews = maps::Previews::default();
                         // Another install: its first game reads the palettes as at program start.
@@ -1091,10 +1109,10 @@ impl Client {
             self.open_settings(false);
             return;
         }
-        let rules = self.install.as_ref().map(|i| i.setup.clone());
+        let rules = self.install.as_ref().map(|i| &i.setup);
         match rules {
             Some(r) => {
-                let e = self.shell.menu(hit, &r);
+                let e = self.shell.menu(hit, r);
                 if hit == MenuHit::Skirmish {
                     // A kept search and filters may leave out the map chosen.
                     self.refilter_maps();
@@ -1687,12 +1705,15 @@ impl Client {
 
     /// The setup values as the screens show them: with the colour-blind
     /// swatches when the person asked for them.
-    fn shown_setup_rules(&self, rules: &ui_setup::SetupRules) -> ui_setup::SetupRules {
-        let mut r = rules.clone();
+    fn shown_setup_rules<'a>(
+        &'a self,
+        rules: &'a ui_setup::SetupRules,
+    ) -> &'a ui_setup::SetupRules {
         if self.settings.colour_blind {
-            r.colours = install::colour_blind_swatches();
+            self.blind_rules.as_ref().unwrap_or(rules)
+        } else {
+            rules
         }
-        r
     }
 
     /// The whole frame drawn on the CPU (tests and local snapshots).

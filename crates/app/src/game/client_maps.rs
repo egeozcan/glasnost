@@ -13,8 +13,8 @@ use std::collections::VecDeque;
 
 use glasnost_ui::draw::DrawList;
 use glasnost_ui::geom::{Point, Rect};
-use glasnost_ui::mappick::{self, MapFacts, PreviewShow, Shown};
-use glasnost_ui::setup::{Listed, MapEntry, SetupHit};
+use glasnost_ui::mappick::{self, PreviewShow, Shown};
+use glasnost_ui::setup::{Listed, SetupHit};
 use glasnost_ui::shell::Screen;
 use glasnost_ui::widget::Focus;
 
@@ -95,26 +95,10 @@ pub(super) fn preview_rgba(width: u32, height: u32, rgb: &[u8]) -> Decoded {
 }
 
 impl Client {
-    /// The offered maps' entries.
-    fn map_entries(&self) -> Vec<MapEntry> {
-        self.install.as_ref().map_or_else(Vec::new, |i| {
-            i.maps.iter().map(|(_, m)| m.clone()).collect()
-        })
-    }
-
-    /// The picker's facts of the offered maps, by index (none known for an
-    /// install read without them).
-    pub(super) fn map_facts(&self) -> Vec<MapFacts> {
-        self.install.as_ref().map_or_else(Vec::new, |i| {
-            i.map_info.iter().map(|m| m.facts.clone()).collect()
-        })
-    }
-
     /// Applies the picker's selection rule to the setup (after the
     /// skirmish screen opens with a kept search and filters).
     pub(super) fn refilter_maps(&mut self) {
-        let (maps, facts) = (self.map_entries(), self.map_facts());
-        self.shell.refilter(&maps, &facts);
+        self.shell.refilter_list(&mut self.map_list);
     }
 
     /// Keeps the picker's search and filters in the settings when they
@@ -136,10 +120,8 @@ impl Client {
         let Some(i) = self.install.as_ref() else {
             return;
         };
-        let rules = i.setup.clone();
-        let (maps, facts) = (self.map_entries(), self.map_facts());
         let was_open = self.shell.picker.open;
-        let e = self.shell.setup_with(hit, &rules, &maps, &facts);
+        let e = self.shell.setup_list(hit, &i.setup, &mut self.map_list);
         if self.shell.picker.open != was_open {
             // Another set of controls: the keyboard focus starts again.
             self.setup_focus = Focus::new();
@@ -150,8 +132,10 @@ impl Client {
 
     /// Text typed into the picker's search.
     pub(super) fn search_typed(&mut self, text: &str) {
-        let (maps, facts) = (self.map_entries(), self.map_facts());
-        self.shell.type_search(text, &maps, &facts);
+        if self.shell.picker.open && self.shell.picker.typing {
+            self.shell.picker.query.type_text(text);
+            self.refilter_maps();
+        }
         self.keep_map_query();
     }
 
@@ -166,8 +150,8 @@ impl Client {
         let free = !self.setup_focus.shown;
         match k {
             Key::Backspace if self.shell.picker.typing => {
-                let (maps, facts) = (self.map_entries(), self.map_facts());
-                self.shell.search_backspace(&maps, &facts);
+                self.shell.picker.query.backspace();
+                self.refilter_maps();
                 self.keep_map_query();
             }
             Key::Escape => self.setup_press(SetupHit::MapsDone),
@@ -272,25 +256,29 @@ impl Client {
         changed: &mut Vec<(u32, u32, u32, Vec<u8>)>,
     ) -> DrawList {
         let preview = self.preview_shown(changed);
-        let (maps, facts) = (self.map_entries(), self.map_facts());
         let (Some(setup), Some(i)) = (self.shell.setup.as_ref(), self.install.as_ref()) else {
             return DrawList::new();
         };
         let marks = i.map_info.get(setup.map).and_then(|m| m.marks.as_ref());
         let shown = Shown { preview, marks };
-        let list = self.shell.maps_shown(&maps, &facts);
+        let (maps, facts, list) = self.map_list.rows(&self.shell.picker.query);
         let (mut d, t) = if self.shell.picker.open {
             self.shell
                 .picker
-                .view(size, &maps, &facts, setup.map, &list, &shown, hover)
+                .view(size, maps, facts, setup.map, list, &shown, hover)
         } else {
-            let rules = self.shown_setup_rules(&i.setup);
             let listed = Listed {
                 any: !list.is_empty(),
                 shown,
                 dummy: self.shell.dummy,
             };
-            setup.view_listed(size, &rules, &maps, hover, &listed)
+            setup.view_listed(
+                size,
+                self.shown_setup_rules(&i.setup),
+                self.map_list.entries(),
+                hover,
+                &listed,
+            )
         };
         self.setup_focus.mark(&mut d, &t);
         if self.busy {

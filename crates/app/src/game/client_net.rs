@@ -1071,8 +1071,10 @@ impl Client {
         let (Some(install), Some(vfs)) = (self.install.as_ref(), self.vfs.take()) else {
             return fail(self, "The install is busy.".into());
         };
-        let maps: Vec<MapEntry> = install.maps.iter().map(|(_, m)| m.clone()).collect();
-        let lobby = match b.local_setup(index).lobby(&install.setup, &maps) {
+        let lobby = match b
+            .local_setup(index)
+            .lobby(&install.setup, self.map_list.entries())
+        {
             // spec: S-0213 claim 15 (Network games: every machine checks an order's actor's owner immediately before applying it)
             Ok(mut l) => {
                 l.settings.network = true;
@@ -1693,7 +1695,7 @@ impl Client {
             }
         });
         let rules = self.shown_setup_rules(&install.setup);
-        let (mut d, t) = setup.view_framed(size, &rules, &maps, hover, Some(&frame));
+        let (mut d, t) = setup.view_framed(size, rules, &maps, hover, Some(&frame));
         self.setup_targets = t;
         let panel = Setup::panel_rect(size);
         let y = panel.bottom() + 6;

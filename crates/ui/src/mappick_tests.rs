@@ -571,3 +571,41 @@ fn the_setup_screen_fits_its_preview() {
         }
     }
 }
+
+/// design: perf (#556). Query fields are public, so direct edits and a
+/// restored query must invalidate the result just like keyboard input.
+#[test]
+fn the_index_reuses_rows_until_any_part_of_the_query_changes() {
+    let (mut m, mut f) = sample();
+    m.push(entry("ÉCHO Ridge", 4));
+    m.push(entry("écho ridge", 4));
+    f.push(facts((90, 80), "Snow", true));
+    let mut list = MapList::new(m, f);
+    let mut q = query();
+    assert_eq!(list.rows(&q).2.len(), 8);
+    q.sort = Sort::Name;
+    assert_eq!(list.rows(&q).2, [1, 3, 4, 0, 2, 5, 6, 7]);
+    q.search = "  RIDGE éCHo ".into();
+    assert_eq!(list.rows(&q).2, [6, 7], "equal names keep install order");
+    q.preview = PreviewFilter::Without;
+    assert_eq!(list.rows(&q).2, [7], "missing facts");
+    q.preview = PreviewFilter::With;
+    assert_eq!(list.rows(&q).2, [6]);
+    q.players = 2;
+    assert!(list.rows(&q).2.is_empty());
+    q.players = 4;
+    q.theater = "snow".into();
+    assert_eq!(list.rows(&q).2, [6]);
+    q.theater = "Desert".into();
+    assert!(list.rows(&q).2.is_empty());
+    q.theater.clear();
+    assert_eq!(list.rows(&q).2, [6]);
+    q.size = SizeClass::Large;
+    assert!(list.rows(&q).2.is_empty());
+    q.size = SizeClass::Any;
+    assert_eq!(list.rows(&q).2, [6]);
+    // A hit must skip the filter, even if it would reuse the vector's storage.
+    let filters = list.filters;
+    assert_eq!(list.rows(&q).2, [6]);
+    assert_eq!(list.filters, filters);
+}

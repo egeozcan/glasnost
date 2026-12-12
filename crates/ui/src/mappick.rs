@@ -12,6 +12,8 @@
 //! install: it gives indices into the maps offered, and the setup keeps
 //! such an index as its map.
 
+use std::borrow::Cow;
+
 use crate::draw::{DrawList, Rgba, colour};
 use crate::font;
 use crate::geom::{Point, Rect};
@@ -228,6 +230,92 @@ pub fn size_classes(n: usize, facts: &[MapFacts]) -> Vec<SizeClass> {
     out
 }
 
+/// The picker data for one install. The entries and facts stay immutable
+/// for the lifetime of the index. A new install always gets a new list,
+/// even if all the lengths and the query are unchanged (design: #556).
+#[derive(Default)]
+pub struct MapList<'a> {
+    entries: Cow<'a, [MapEntry]>,
+    facts: Cow<'a, [MapFacts]>,
+    names: Vec<String>,
+    classes: Vec<SizeClass>,
+    query: Option<MapQuery>,
+    shown: Vec<usize>,
+    #[cfg(test)]
+    filters: usize,
+}
+
+impl<'a> MapList<'a> {
+    /// Index the offered maps once. A one-shot query can borrow both slices.
+    pub fn new(
+        entries: impl Into<Cow<'a, [MapEntry]>>,
+        facts: impl Into<Cow<'a, [MapFacts]>>,
+    ) -> Self {
+        let entries = entries.into();
+        let facts = facts.into();
+        Self {
+            names: entries.iter().map(|m| m.label.to_lowercase()).collect(),
+            classes: size_classes(entries.len(), &facts),
+            entries,
+            facts,
+            ..Self::default()
+        }
+    }
+
+    /// The original entries, in install order.
+    pub fn entries(&self) -> &[MapEntry] {
+        &self.entries
+    }
+
+    /// The maps in install order, their facts and the indices left by the
+    /// query. Scrolling, changing selection or closing the picker costs no
+    /// new query. Compare the whole query, including edits from settings.
+    pub fn rows(&mut self, q: &MapQuery) -> (&[MapEntry], &[MapFacts], &[usize]) {
+        if self.query.as_ref() != Some(q) {
+            self.filter(q);
+            self.query = Some(q.clone());
+        }
+        (&self.entries, &self.facts, &self.shown)
+    }
+
+    fn filter(&mut self, q: &MapQuery) {
+        #[cfg(test)]
+        {
+            self.filters += 1;
+        }
+        let words = q.search.to_lowercase();
+        let fact = |i: usize| self.facts.get(i).unwrap_or(&NO_FACTS);
+        self.shown.clear();
+        self.shown.extend((0..self.entries.len()).filter(|&i| {
+            let f = fact(i);
+            let m = &self.entries[i];
+            (q.players == 0 || m.starts == q.players)
+                && (q.size == SizeClass::Any || self.classes[i] == q.size)
+                && (q.theater.is_empty() || f.theater.eq_ignore_ascii_case(&q.theater))
+                && match q.preview {
+                    PreviewFilter::Any => true,
+                    PreviewFilter::With => f.preview,
+                    PreviewFilter::Without => !f.preview,
+                }
+                && words.split_whitespace().all(|w| self.names[i].contains(w))
+        }));
+        let name = |i: usize| self.names[i].as_str();
+        let area = |i: usize| {
+            let (w, h) = fact(i).size;
+            i64::from(w.max(0)) * i64::from(h.max(0))
+        };
+        // The install index breaks every tie, including equal folded names.
+        match q.sort {
+            Sort::Listed => {}
+            Sort::Name => self.shown.sort_unstable_by_key(|&i| (name(i), i)),
+            Sort::Players => self
+                .shown
+                .sort_unstable_by_key(|&i| (self.entries[i].starts, name(i), i)),
+            Sort::Size => self.shown.sort_unstable_by_key(|&i| (area(i), name(i), i)),
+        }
+    }
+}
+
 impl MapQuery {
     /// Whether nothing is filtered and the order is the install's.
     pub fn is_default(&self) -> bool {
@@ -262,42 +350,13 @@ impl MapQuery {
         }
     }
 
-    /// Whether map `i` passes the search and the filters.
-    fn passes(&self, m: &MapEntry, f: &MapFacts, class: SizeClass) -> bool {
-        let name = m.label.to_lowercase();
-        let words = self.search.to_lowercase();
-        words.split_whitespace().all(|w| name.contains(w))
-            && (self.players == 0 || m.starts == self.players)
-            && (self.size == SizeClass::Any || class == self.size)
-            && (self.theater.is_empty() || f.theater.eq_ignore_ascii_case(&self.theater))
-            && match self.preview {
-                PreviewFilter::Any => true,
-                PreviewFilter::With => f.preview,
-                PreviewFilter::Without => !f.preview,
-            }
-    }
-
     /// The maps that pass, as indices into `maps`, in the query's order.
     /// `facts` is by the same index; a map without facts has none of the
     /// filtered properties.
     pub fn shown(&self, maps: &[MapEntry], facts: &[MapFacts]) -> Vec<usize> {
-        let classes = size_classes(maps.len(), facts);
-        let fact = |i: usize| facts.get(i).unwrap_or(&NO_FACTS);
-        let mut v: Vec<usize> = (0..maps.len())
-            .filter(|&i| self.passes(&maps[i], fact(i), classes[i]))
-            .collect();
-        let name = |i: usize| maps[i].label.to_lowercase();
-        let area = |i: usize| {
-            let (w, h) = fact(i).size;
-            i64::from(w.max(0)) * i64::from(h.max(0))
-        };
-        match self.sort {
-            Sort::Listed => {}
-            Sort::Name => v.sort_by_cached_key(|&i| (name(i), i)),
-            Sort::Players => v.sort_by_cached_key(|&i| (maps[i].starts, name(i), i)),
-            Sort::Size => v.sort_by_cached_key(|&i| (area(i), name(i), i)),
-        }
-        v
+        let mut list = MapList::new(maps, facts);
+        list.filter(self);
+        list.shown
     }
 
     /// The query as kept in the settings: `(key, value)` pairs, values
