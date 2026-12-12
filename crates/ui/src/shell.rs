@@ -127,8 +127,9 @@ impl Shell {
     fn select_shown(&mut self, maps: &[MapEntry], shown: &[usize]) {
         if let Some(s) = self.setup.as_mut()
             && let Some(i) = mappick::keep_or_first(s.map, shown)
-            && i != s.map
         {
+            // spec: S-0412 claim 15. A replacement install can offer
+            // fewer starts at the same index, even with the same query.
             s.choose_map(i, maps);
         }
         if let Some(s) = self.setup.as_ref()

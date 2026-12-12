@@ -522,3 +522,28 @@ fn the_same_query_uses_the_replacement_install() {
     assert!(c.setup_targets.rect_of(&SetupHit::Start_).is_some());
     assert_eq!(c.shell.setup.as_ref().unwrap().map, 0);
 }
+
+/// spec: S-0412 claim 15. Back keeps the setup, but a new install
+/// can have a smaller map at exactly the retained index (#556).
+#[test]
+fn a_replacement_at_the_same_index_updates_the_player_rows() {
+    let mut c = client();
+    c.setup_press(SetupHit::Map(1));
+    c.setup_press(SetupHit::Kind(3, 1));
+    c.setup_press(SetupHit::Start(0, -1));
+    let setup = c.shell.setup.as_ref().unwrap();
+    assert_eq!(setup.map, 1);
+    assert_eq!(setup.players().count(), 3);
+    assert_eq!(setup.slots[0].start, Some(3));
+    c.setup_press(SetupHit::Back);
+    let mut other = install();
+    other.maps[1].1.starts = 2;
+    c.done(Done::Prepared(Vfs::default(), Ok(Box::new(other))));
+    c.menu_press(MenuHit::Skirmish);
+    let setup = c.shell.setup.as_ref().unwrap();
+    assert_eq!(setup.map, 1);
+    assert_eq!(setup.players().count(), 2);
+    assert_eq!(setup.slots[0].start, None);
+    let _ = c.frame();
+    assert!(c.setup_targets.rect_of(&SetupHit::Start_).is_some());
+}
