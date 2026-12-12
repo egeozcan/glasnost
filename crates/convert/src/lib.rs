@@ -32,6 +32,8 @@ pub mod theater;
 pub mod turrets;
 
 #[cfg(test)]
+mod pipeline_tests;
+#[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod turrets_tests;
@@ -47,7 +49,7 @@ use glasnost_rules::resolve::Provenance;
 use glasnost_vfs::Vfs;
 use glasnost_vfs::theater::Theater;
 
-use inputs::{DigestCheck, InputFile, Inputs};
+use inputs::{DigestCheck, InputFile, Inputs, Parsed};
 use layers::{GameKind, Layer, LayerQuirks, Outcome, Role, Warning};
 
 /// What to import.
@@ -111,16 +113,33 @@ pub struct Import {
 /// game's per-game archives are mounted (S-0005 claim 13) and every type's
 /// art is looked up (S-0007); the loading archives are released afterwards.
 pub async fn import(vfs: &mut Vfs, options: &ImportOptions) -> Import {
+    let map = options.map.as_ref().map(|f| Parsed::new(f, options.ini));
+    import_with_map(vfs, options, map).await.0
+}
+
+/// Borrow the map bytes for the import record and give the last layer's
+/// document back to the game loader for decoding (design: perf #570).
+async fn import_with_map(
+    vfs: &mut Vfs,
+    options: &ImportOptions,
+    map: Option<Parsed<&InputFile>>,
+) -> (Import, Document) {
     let (mode_name, mode_warnings) = mode_file(vfs, options).await;
-    let mut inputs =
-        inputs::read_inputs(vfs, mode_name.as_deref(), options.map.clone(), options.ini).await;
+    let (mut inputs, art) = inputs::read_with_art(vfs, mode_name.as_deref(), options.ini).await;
     inputs.mode_name = mode_name;
     inputs.mode_warnings = mode_warnings;
-    let (mut import, art_doc) = convert_with_art(&inputs, options);
-    if let Some(theater) = options.theater {
-        look_up_art(vfs, options, theater, &mut import, &inputs, &art_doc).await;
-    }
-    import
+    let Prepared {
+        mut import,
+        map,
+        art,
+    } = prepare(&inputs, options, map, art);
+    drop(inputs);
+    let notes = match options.theater {
+        Some(theater) => Some(look_up_art(vfs, options, theater, &mut import, &art).await),
+        None => None,
+    };
+    attach_sim(&mut import, options, &art, notes);
+    (import, map)
 }
 
 /// The game-mode file of the import: the one the options name, or for a
@@ -199,9 +218,8 @@ async fn look_up_art(
     options: &ImportOptions,
     theater: Theater,
     import: &mut Import,
-    inputs: &Inputs,
     art_doc: &Document,
-) {
+) -> Vec<Warning> {
     let countries = &import.outcome.registries[&kinds::Kind::Countries];
     let chosen = options.country.as_ref().and_then(|c| {
         countries
@@ -221,8 +239,6 @@ async fn look_up_art(
                 .into(),
         );
     }
-    // design: perf (#571): the art database as convert parsed it (the same
-    // bytes and switches), not a third parse
     // First pass: which model and motion files are asked for.
     let mut files = VfsFiles {
         vfs,
@@ -313,17 +329,6 @@ async fn look_up_art(
     vfs.finish_loading();
     let in_play = |n: &[u8]| vfs.resolve_bytes(n).is_some();
     art::note_vanishing_sprites(&mut arts, &in_play, &options.art);
-    let art_label = inputs
-        .art
-        .as_ref()
-        .map_or_else(|| inputs::ART.to_owned(), InputFile::label);
-    import
-        .warnings
-        .extend(notes.into_iter().map(|message| Warning {
-            file: art_label.clone(),
-            line: 0,
-            message,
-        }));
     emit::attach_art(
         &mut import.tree,
         &mut import.provenance,
@@ -331,25 +336,52 @@ async fn look_up_art(
         &arts,
         theater,
     );
-    // The art-dependent simulation fields, now with each type's art (S-0007).
-    let (sim_node, sim_warnings) = sim::build(sim::SimInputs {
+    import.arts = arts;
+    let art_label = import
+        .art_file
+        .as_ref()
+        .map_or_else(|| inputs::ART.to_owned(), InputFile::label);
+    notes
+        .into_iter()
+        .map(|message| Warning {
+            file: art_label.clone(),
+            line: 0,
+            message,
+        })
+        .collect()
+}
+
+/// Build the final simulation tree once. The historical warning order is
+/// the no-lookup build, then art lookup, then only new warnings from the
+/// build with art. Synchronous conversion never looks up art, even when
+/// a theater was specified for layer selection (design: perf #571).
+fn attach_sim(
+    import: &mut Import,
+    options: &ImportOptions,
+    art: &Document,
+    notes: Option<Vec<Warning>>,
+) {
+    let inputs = sim::SimInputs {
         outcome: &import.outcome,
-        art: art_doc,
-        arts: Some(&arts),
+        art,
+        arts: notes.as_ref().map(|_| &import.arts),
         quirks: &options.quirks,
         art_quirks: &options.art,
         ini_quirks: &options.ini,
         sim_quirks: &options.sim,
-    });
-    sim::attach(&mut import.tree, sim_node);
-    // design: perf (#571): a set of the warnings held, not a scan per warning
-    let mut held: std::collections::BTreeSet<Warning> = import.warnings.iter().cloned().collect();
-    for w in sim_warnings {
-        if held.insert(w.clone()) {
-            import.warnings.push(w);
-        }
+    };
+    let (node, warnings, mut extra) = sim::build_for_import(inputs);
+    sim::attach(&mut import.tree, node);
+    import.warnings.extend(warnings);
+    if let Some(notes) = notes {
+        import.warnings.extend(notes);
     }
-    import.arts = arts;
+    if !extra.is_empty() {
+        // The builder already deduplicated each group independently.
+        let held: std::collections::BTreeSet<_> = import.warnings.iter().collect();
+        extra.retain(|w| !held.contains(w));
+        import.warnings.extend(extra);
+    }
 }
 
 /// The frame count and canvas height of the sprite file `name`, once per
@@ -406,12 +438,28 @@ fn empty_layer(role: Role, file: &str, quirks: IniQuirks) -> Layer {
 /// The synchronous part of [`import`]: layers, tree and coverage from
 /// files already read.
 pub fn convert(inputs: &Inputs, options: &ImportOptions) -> Import {
-    convert_with_art(inputs, options).0
+    let map = inputs.map.as_ref().map(|f| Parsed::new(f, options.ini));
+    let art = inputs.art.clone().map(|f| Parsed::new(f, options.ini));
+    let Prepared {
+        mut import, art, ..
+    } = prepare(inputs, options, map, art);
+    attach_sim(&mut import, options, &art, None);
+    import
 }
 
-/// [`convert`], with the art database it parsed, for the art lookup.
-// design: perf (#571)
-fn convert_with_art(inputs: &Inputs, options: &ImportOptions) -> (Import, Document) {
+struct Prepared {
+    import: Import,
+    map: Document,
+    art: Document,
+}
+
+/// Layer the inputs and emit the common tree before art lookup and sim.
+fn prepare(
+    inputs: &Inputs,
+    options: &ImportOptions,
+    map: Option<Parsed<&InputFile>>,
+    art: Option<Parsed<InputFile>>,
+) -> Prepared {
     let q = options.ini;
     let mut ini_warnings = Vec::new();
     let mut errors = Vec::new();
@@ -517,24 +565,26 @@ fn convert_with_art(inputs: &Inputs, options: &ImportOptions) -> (Import, Docume
         }
     }
     // spec: S-0006 claim 1 (the map layer last)
-    match &inputs.map {
-        Some(f) => {
-            note_input("map", f);
+    match map {
+        Some(map) => {
+            note_input("map", map.file);
+            ini_warnings.extend(map.warnings);
             layers.push(Layer {
                 role: Role::Map,
-                file: f.label(),
-                doc: inputs::parse(f, q, &mut ini_warnings),
+                file: map.file.label(),
+                doc: map.doc,
             });
         }
         None => layers.push(empty_layer(Role::Map, "(no map)", q)),
     }
 
-    let (art, art_label) = match &inputs.art {
-        Some(f) => {
-            note_input("art database", f);
-            (inputs::parse(f, q, &mut ini_warnings), f.label())
+    let (art, art_label, art_file) = match art {
+        Some(art) => {
+            note_input("art database", &art.file);
+            ini_warnings.extend(art.warnings);
+            (art.doc, art.file.label(), Some(art.file))
         }
-        None => (Document::empty(q), inputs::ART.to_owned()),
+        None => (Document::empty(q), inputs::ART.to_owned(), None),
     };
     for (a, b) in &inputs.case_clashes {
         // spec: S-0005 Edge cases (an error at import until one of the two is removed)
@@ -604,18 +654,7 @@ fn convert_with_art(inputs: &Inputs, options: &ImportOptions) -> (Import, Docume
     }));
     warnings.extend(outcome.warnings.iter().cloned());
 
-    let (mut tree, provenance) = emit::emit(&outcome, &record, &art);
-    let (sim_node, sim_warnings) = sim::build(sim::SimInputs {
-        outcome: &outcome,
-        art: &art,
-        arts: None,
-        quirks: &options.quirks,
-        art_quirks: &options.art,
-        ini_quirks: &options.ini,
-        sim_quirks: &options.sim,
-    });
-    sim::attach(&mut tree, sim_node);
-    warnings.extend(sim_warnings);
+    let (tree, provenance) = emit::emit(&outcome, &record, &art);
     let turret_tables = turret_tables(&outcome, options.sim.turret_table_fixed_type_only);
     let base_doc = layers.first().map(|l| &l.doc);
     let coverage = base_doc
@@ -629,10 +668,11 @@ fn convert_with_art(inputs: &Inputs, options: &ImportOptions) -> (Import, Docume
         errors,
         warnings,
         arts: Default::default(),
-        art_file: inputs.art.clone(),
+        art_file,
         turret_tables,
     };
-    (import, art)
+    let map = layers.pop().expect("the map layer is always last").doc;
+    Prepared { import, map, art }
 }
 
 fn q_named(q: &IniQuirks) -> [(&'static str, bool); 7] {

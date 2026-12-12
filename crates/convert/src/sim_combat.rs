@@ -4154,7 +4154,7 @@ impl Builder<'_> {
             // spec: S-0601 Import mapping (DefaultSparkSystem absent: the overload pulse makes no spark systems and takes no spark placement draws, and the importer warns), S-0616 Import mapping (no game-wide spark type) and S-0316 claim 6 (no electric-bolt sparks, and the importer warns)
             self.warn_at(None, "[CombatDamage] DefaultSparkSystem is absent: the original's result is not established; our engine makes no overload, drone, electric-bolt or other game-wide spark systems and takes no overload spark placement draws (S-0601 Import mapping, S-0316 claim 6, a design fallback)".to_owned());
         }
-        self.loading_particle_checks();
+        self.lookup_only(|b| b.loading_particle_checks());
     }
 
     /// A cell animation that requests particles at its creation while the
