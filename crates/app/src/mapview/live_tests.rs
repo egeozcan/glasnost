@@ -7866,7 +7866,7 @@ fn claim_19_the_live_game_marks_shadowed_cells() {
         };
     // A west-marking high-bridge overlay two cells toward map west marks the cart's cell.
     let bridge = glasnost_map::CellXY::new(c.x - 2, c.y);
-    let old = live
+    let old_overlay = live
         .world
         .cells
         .cell(bridge)
@@ -7880,7 +7880,7 @@ fn claim_19_the_live_game_marks_shadowed_cells() {
         "beyond a west-marking deck"
     );
     // The bridge destroyed: its overlay gone, the mark goes.
-    terrain(&mut live, bridge, &|cell| cell.overlay = old);
+    terrain(&mut live, bridge, &|cell| cell.overlay = old_overlay);
     live.redraw(&inputs, &mut scene);
     assert!(live.shadowed_cells().is_empty());
     // A tile at position 25 three cells toward map south marks (0, −3) from its cell.
@@ -7889,8 +7889,14 @@ fn claim_19_the_live_game_marks_shadowed_cells() {
     terrain(&mut live, tile, &|cell| cell.tile = first + 25);
     live.redraw(&inputs, &mut scene);
     assert_eq!(live.shadowed_cells(), [c].into(), "a shadow-casting tile");
-    // Another tile replaces it: its marks end.
+    // Repair the bridge and change the tile under its mark. A redraw
+    // after a deferred frame must still see the surviving mark (#554).
+    terrain(&mut live, bridge, &|cell| cell.overlay = 238);
+    live.put_off_frame(&inputs, &mut scene);
     terrain(&mut live, tile, &|cell| cell.tile = first + 19);
+    live.redraw(&inputs, &mut scene);
+    assert_eq!(live.shadowed_cells(), [c].into(), "the repaired bridge");
+    terrain(&mut live, bridge, &|cell| cell.overlay = old_overlay);
     live.redraw(&inputs, &mut scene);
     assert!(
         live.shadowed_cells().is_empty(),
