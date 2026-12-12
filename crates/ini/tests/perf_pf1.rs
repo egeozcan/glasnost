@@ -111,3 +111,56 @@ fn bench_large_section() {
         black_box(doc);
     });
 }
+/// Decimal conversion only, excluding tokenization. Exercise both precisions
+/// and both settings of the rounding switch (#576).
+#[test]
+#[ignore = "bench; run in release with --nocapture"]
+fn bench_decimals() {
+    use glasnost_ini::binfloat::{Format, decimal_to_binary_rounded};
+    use glasnost_ini::value::decimal_prefix;
+
+    for (label, cases) in [
+        (
+            "short",
+            &[
+                "0",
+                "-1",
+                "0.125",
+                "0.1",
+                "50",
+                "33.3",
+                "-0.0123456789012345",
+                "16777219",
+                "33554435",
+                "1.25e8",
+            ][..],
+        ),
+        (
+            "wide",
+            &[
+                "1e-45",
+                "2.2250738585072014e-308",
+                "1.7976931348623157e308",
+                "1234567890123456789012345678901234567890123456789e-45",
+            ][..],
+        ),
+    ] {
+        let inputs: Vec<_> = cases
+            .iter()
+            .filter_map(|s| decimal_prefix(s.as_bytes()))
+            .collect();
+        for rule in [true, false] {
+            time(
+                &format!("ini: 10000 {label} decimals, rule={rule}"),
+                15,
+                || {
+                    for input in inputs.iter().cycle().take(5000) {
+                        for format in [Format::Single, Format::Double] {
+                            black_box(decimal_to_binary_rounded(black_box(input), format, rule));
+                        }
+                    }
+                },
+            );
+        }
+    }
+}

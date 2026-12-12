@@ -1536,7 +1536,7 @@ impl<'a> Builder<'a> {
                         true,
                         self.i.ini_quirks.decimal_conversion_rounding,
                     )
-                    && magnitude_above_one(&value.to_exact_decimal())
+                    && value::above_one(&value)
                 {
                     // spec: S-0003 claim 18 (a percentage field without `%` above 1 in magnitude)
                     self.warn(e.layer, e.line, format!(
@@ -3121,14 +3121,6 @@ impl<'a> Builder<'a> {
             }
         }
     }
-}
-
-/// Whether an exact decimal expansion is above 1 in magnitude.
-fn magnitude_above_one(exact: &str) -> bool {
-    let m = exact.trim_start_matches('-');
-    let (int, frac) = m.split_once('.').unwrap_or((m, ""));
-    let int = int.trim_start_matches('0');
-    !int.is_empty() && (int != "1" || frac.bytes().any(|b| b != b'0'))
 }
 
 /// A parsed sequence entry: S, C, M and the declared direction.

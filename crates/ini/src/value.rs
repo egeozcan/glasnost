@@ -117,22 +117,38 @@ pub fn decimal_integer(s: &[u8]) -> i32 {
 /// The longest prefix of `s` that forms a decimal number (S-0003 claim 6),
 /// or `None` if `s` starts with no number.
 pub fn decimal_prefix(s: &[u8]) -> Option<DecimalText> {
+    let prefix = decimal_parts(s)?;
+    Some(DecimalText {
+        neg: prefix.neg,
+        digits: [prefix.int, prefix.frac].concat(),
+        exp10: prefix.exp10,
+    })
+}
+
+struct DecimalParts<'a> {
+    neg: bool,
+    int: &'a [u8],
+    frac: &'a [u8],
+    exp10: i64,
+}
+
+/// Parse once for the owned text API and the numeric readers (S-0003 claim 6).
+fn decimal_parts(s: &[u8]) -> Option<DecimalParts<'_>> {
     let (neg, rest) = sign(s, true);
     let int_len = rest.iter().take_while(|b| b.is_ascii_digit()).count();
-    let mut digits = rest[..int_len].to_vec();
+    let int = &rest[..int_len];
     let mut i = int_len;
-    let mut frac_len = 0usize;
+    let mut frac = &[][..];
     if rest.get(i) == Some(&b'.') {
         let f = rest[i + 1..]
             .iter()
             .take_while(|b| b.is_ascii_digit())
             .count();
-        digits.extend_from_slice(&rest[i + 1..i + 1 + f]);
-        frac_len = f;
+        frac = &rest[i + 1..i + 1 + f];
         i += 1 + f;
     }
     // spec: S-0003 claim 6 (either side of the point may be empty, not both)
-    if digits.is_empty() {
+    if int.is_empty() && frac.is_empty() {
         return None;
     }
     let mut exp10 = 0i64;
@@ -160,10 +176,36 @@ pub fn decimal_prefix(s: &[u8]) -> Option<DecimalText> {
             exp10 = if eneg { -e } else { e };
         }
     }
-    Some(DecimalText {
+    Some(DecimalParts {
         neg,
-        digits,
-        exp10: exp10 - frac_len as i64,
+        int,
+        frac,
+        exp10: exp10 - frac.len() as i64,
+    })
+}
+
+/// Keep the common numeric readers allocation-free (#576). Only a point
+/// between two runs of digits requires joining them.
+fn converted_prefix(s: &[u8], format: Format, rule: bool) -> Option<Conversion> {
+    let DecimalParts {
+        neg,
+        int,
+        frac,
+        exp10,
+    } = decimal_parts(s)?;
+    let convert = |digits: &[u8]| binfloat::convert_digits(digits, exp10, neg, format, rule);
+    let len = int.len() + frac.len();
+    let mut buf = [0; u128::MAX.ilog10() as usize + 1];
+    Some(if frac.is_empty() {
+        convert(int)
+    } else if int.is_empty() {
+        convert(frac)
+    } else if len <= buf.len() {
+        buf[..int.len()].copy_from_slice(int);
+        buf[int.len()..len].copy_from_slice(frac);
+        convert(&buf[..len])
+    } else {
+        convert(&[int, frac].concat())
     })
 }
 
@@ -213,13 +255,12 @@ pub fn decimal_rounded(stored: &[u8], field: DecimalField, chop: bool) -> Decima
 /// `rule`: on, the single of claim 6's rule; off, the correctly rounded
 /// single (S-0003 Edge cases). The warning flag is the same in both.
 pub fn decimal_converted(stored: &[u8], field: DecimalField, chop: bool, rule: bool) -> Decimal {
-    let Some(text) = decimal_prefix(stored) else {
+    // spec: S-0003 claim 6 (single precision), Edge cases (quirks.decimal_conversion_rounding)
+    let Some(Conversion { value, uncovered }) = converted_prefix(stored, Format::Single, rule)
+    else {
         // spec: S-0003 claim 8 (our engine: keep the value in force)
         return Decimal::NoNumber;
     };
-    // spec: S-0003 claim 6 (single precision), Edge cases (quirks.decimal_conversion_rounding)
-    let Conversion { value, uncovered } =
-        binfloat::decimal_to_binary_rounded(&text, Format::Single, rule);
     // spec: S-0003 claim 7 and Formulas (a `%` anywhere multiplies by c: Q₅₃, RZ₅₃ with quirks.chop_rounding on, RN₅₃ off)
     let percent = stored.contains(&b'%');
     let value = if percent {
@@ -474,8 +515,7 @@ pub fn percent_list_rounded(
         .take(k)
         .map(|item| {
             // spec: S-0003 claim 13 (the decimal of an item at 53 bits, claim 6's rule), Edge cases (quirks.decimal_conversion_rounding off: correctly rounded)
-            let full = decimal_prefix(item).map(|text| {
-                let conv = binfloat::decimal_to_binary_rounded(&text, Format::Double, rule);
+            let full = converted_prefix(item, Format::Double, rule).map(|conv| {
                 notes.uncovered |= conv.uncovered;
                 conv.value
             });
@@ -522,8 +562,9 @@ pub fn percent_list_rounded(
     (out, notes)
 }
 
-/// Whether a value is greater than 1 in magnitude (infinity included).
-fn above_one(v: &Binary) -> bool {
+/// The magnitude warning test for a percentage without `%` (S-0003
+/// claims 13 and 18). All nonfinite values also trigger this warning.
+pub fn above_one(v: &Binary) -> bool {
     // design: perf (#576): from the value's integer part, not its decimal text
     match v.integer_part(2) {
         Some((_, int, frac)) => int >= 2 || (int == 1 && frac),
@@ -600,6 +641,27 @@ mod tests {
                 bits,
             })
             .collect()
+    }
+
+    /// spec: S-0003 claims 6 and 13. A borrowed or joined prefix reads
+    /// exactly like the owned form, including incomplete exponents.
+    #[test]
+    fn numeric_and_owned_prefixes_agree() {
+        for n in [0, 1, 37, 38, 39, 40, 510] {
+            for prefix in [" -1.", "+.", "0", ""] {
+                for suffix in ["e-2%", "E+", ".9", "x1"] {
+                    let s = format!("{prefix}{}{suffix}", "3".repeat(n));
+                    for format in [Format::Single, Format::Double] {
+                        for rule in [true, false] {
+                            let owned = decimal_prefix(s.as_bytes()).map(|text| {
+                                binfloat::decimal_to_binary_rounded(&text, format, rule)
+                            });
+                            assert_eq!(converted_prefix(s.as_bytes(), format, rule), owned, "{s}");
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// design: perf (#576); spec: S-0003 claim 13 (an item without `%` above 1 in magnitude): the integer-part test gives what the decimal-text test gave, over a sweep of doubles
