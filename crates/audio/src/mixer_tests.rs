@@ -896,7 +896,7 @@ fn clear_sounds_drops_instances_and_speech_but_keeps_music() {
     let info = glasnost_fmt::wav::WavInfo::parse(&wav).expect("wav header");
     m.set_music(Some(crate::music::MusicVoice::new(
         info,
-        Arc::from(wav),
+        Arc::new(wav),
         RATE,
     )));
     assert!(m.music.is_some());
