@@ -39,6 +39,8 @@ pub mod install;
 pub mod link;
 pub mod music_share;
 pub mod name_tip;
+#[cfg(not(target_arch = "wasm32"))]
+mod native_jobs;
 pub mod paint;
 pub mod play;
 pub mod pointing;

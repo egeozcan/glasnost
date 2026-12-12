@@ -354,6 +354,12 @@ impl Net {
     /// frames go to the session (which takes only the link's own slot's
     /// frames) and their signals to the relay. A game pings the relay too.
     fn pump_direct(&mut self, now: u64) {
+        // A slow map read must not leave the relay silent while the
+        // lockstep session is still being built (#557).
+        if self.begin.is_some() && now >= self.next_relay_ping {
+            self.next_relay_ping = now + RELAY_PING_MS;
+            self.send(&ToRelay::Ping { stamp: now as u32 });
+        }
         let Some(ls) = self.lockstep.as_mut() else {
             return;
         };
@@ -377,10 +383,6 @@ impl Net {
         }
         for m in mesh.take_signals() {
             self.link.send(lobby_wire::encode(&m));
-        }
-        if now >= self.next_relay_ping {
-            self.next_relay_ping = now + RELAY_PING_MS;
-            self.send(&ToRelay::Ping { stamp: now as u32 });
         }
     }
 

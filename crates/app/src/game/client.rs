@@ -53,6 +53,9 @@ use glasnost_ui::settings::SettingsHit;
 /// so the size of its largest variant does not matter.
 #[allow(clippy::large_enum_variant)]
 pub enum Job {
+    /// Enumerate a native folder and mount its files on the loader.
+    #[cfg(not(target_arch = "wasm32"))]
+    Folder(std::path::PathBuf),
     /// Mount the picked install files.
     Mount(Vec<PickedFile>),
     /// Read the menus' data from the mounted install.
@@ -100,17 +103,24 @@ pub enum Done {
     Started(Vfs, Box<Result<Session, String>>, SoundBank),
 }
 
+async fn mount(files: Vec<PickedFile>) -> Done {
+    let result = match crate::viewer::tasks::mount(files).await {
+        crate::viewer::tasks::TaskResult::Mounted(Ok(b)) => Ok(b.0),
+        crate::viewer::tasks::TaskResult::Mounted(Err(e)) => Err(e),
+        _ => Err("mounting gave no file system".into()),
+    };
+    Done::Mounted(result)
+}
+
 /// Runs a job.
 pub async fn run_job(job: Job) -> Done {
     match job {
-        Job::Mount(files) => {
-            let result = match crate::viewer::tasks::mount(files).await {
-                crate::viewer::tasks::TaskResult::Mounted(Ok(b)) => Ok(b.0),
-                crate::viewer::tasks::TaskResult::Mounted(Err(e)) => Err(e),
-                _ => Err("mounting gave no file system".into()),
-            };
-            Done::Mounted(result)
-        }
+        #[cfg(not(target_arch = "wasm32"))]
+        Job::Folder(dir) => match crate::viewer::tasks::native_files(&dir) {
+            Ok(files) => mount(files).await,
+            Err(e) => Done::Mounted(Err(e)),
+        },
+        Job::Mount(files) => mount(files).await,
         Job::Prepare(mut vfs) => {
             let r = install::prepare(&mut vfs).await.map(Box::new);
             Done::Prepared(vfs, r)
@@ -151,7 +161,7 @@ pub async fn run_job(job: Job) -> Done {
                 // spec: S-0701 claim 34 (each announcement a separate file, opened through the file lookup, never from the bank)
                 for name in speech.files(set) {
                     if let Some(f) = glasnost_convert::inputs::read(&vfs, &name).await {
-                        voices.add_file(&name, std::rc::Rc::from(f.bytes));
+                        voices.add_file_bytes(&name, &f.bytes);
                     }
                 }
             }
@@ -203,7 +213,8 @@ pub struct FrameImages {
 pub struct Client {
     /// The screens.
     pub shell: Shell,
-    /// The install's menu data, once read.
+    /// The install's menu data, once read. Replace through [`Done::Prepared`]
+    /// so the immutable map index, swatches and previews change with it.
     pub install: Option<Install>,
     /// The session's palette state as its last started game left it,
     /// handed to the next game (S-0103 claims 2 and 3); `None` before the
@@ -445,7 +456,7 @@ impl Client {
         Scale::fit(i32::from(self.settings.ui_scale), self.size)
     }
 
-    /// Whether a job is running (on the web a job leaves `job` when it
+    /// Whether a job is running (a job leaves `job` when it
     /// starts and reports back later).
     pub fn busy(&self) -> bool {
         self.busy
@@ -521,6 +532,24 @@ impl Client {
         self.job = Some(Job::Mount(files));
     }
 
+    /// An unwinding loader lost its in-flight mount. Never reuse its
+    /// menu entries with another file system. A new mount can retry.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn loader_failed(&mut self) {
+        self.busy = false;
+        self.status = "Loading failed. Pick the install again.".into();
+        if self.vfs.is_none() {
+            self.install = None;
+            self.map_list = Default::default();
+            self.blind_rules = None;
+            self.previews = maps::Previews::default();
+            self.palettes = None;
+            self.net_loading = false;
+            self.net_leave();
+            self.shell.screen = Screen::Menu;
+        }
+    }
+
     /// The result of a job.
     pub fn done(&mut self, d: Done) {
         self.busy = false;
@@ -532,7 +561,11 @@ impl Client {
             }
             Done::Mounted(Err(e)) => self.status = e,
             Done::Prepared(vfs, r) => {
-                self.vfs = Some(vfs);
+                // Keep an existing install and its file references together
+                // if loading a replacement fails.
+                if r.is_ok() || self.install.is_none() {
+                    self.vfs = Some(vfs);
+                }
                 match r {
                     Ok(i) => {
                         self.status = format!("Install ready: {}.", i.summary);

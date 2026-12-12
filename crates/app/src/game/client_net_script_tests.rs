@@ -892,3 +892,66 @@ fn the_room_s_colour_and_start_step_over_the_values_taken() {
     assert_eq!(asked_for(mine, others, SetupHit::Start(0, 1)).1, Some(4));
     assert_eq!(asked_for(mine, others, SetupHit::Start(0, -1)).1, Some(0));
 }
+
+/// #557: even without a redraw the link stays alive and drains early
+/// messages during a real, blocked native start. Losing the link then
+/// cancels that start, but the client gets its mounted install back.
+#[test]
+fn the_pump_runs_while_a_native_start_waits_for_io() {
+    use crate::game::native_jobs::tests::{Gate, files, loader};
+
+    let gate = Gate::default();
+    let (mut loader, events) = loader();
+    let mut c = scripted_client("Ann");
+    c.mount(files(&gate, 1));
+    for _ in 0..2 {
+        loader.dispatch(&mut c);
+        loader.finish(
+            &mut c,
+            events.recv_timeout(Duration::from_secs(30)).unwrap(),
+        );
+    }
+    let mut begin = begins(&["Ann"], 5).remove(0);
+    begin
+        .map
+        .hash
+        .clone_from(&c.install.as_ref().unwrap().map_hashes[0]);
+    c.shell.screen = Screen::Multiplayer;
+    c.net_menu(NetHit::Host);
+    let w = last_wire();
+    tell(&w, &FromRelay::Room(room_view(&["Ann"], 0)));
+    tell(&w, &FromRelay::Begin(begin));
+    c.update(0);
+    assert!(matches!(c.job, Some(Job::Start { .. })), "{}", c.status);
+    assert!(c.settings.rejoin.is_some());
+    let (entered, release) = gate.arm();
+    loader.dispatch(&mut c);
+    entered.recv_timeout(Duration::from_secs(30)).unwrap();
+    let _ = take_sent(&w);
+    tell(&w, &FromRelay::Pong { stamp: 1 });
+    let mut pump = Pump::default();
+    assert!(pump.between_frames(&mut c, 5_000));
+    assert!(w.borrow().inbox.is_empty());
+    assert!(
+        take_sent(&w)
+            .0
+            .iter()
+            .any(|m| matches!(m, ToRelay::Ping { .. }))
+    );
+    assert!(c.busy() && c.session.is_none());
+    w.borrow_mut().closed = Some("relay went away".into());
+    assert!(pump.between_frames(&mut c, 5_100));
+    assert_eq!(c.shell.screen, Screen::Multiplayer);
+    release.send(()).unwrap();
+    loader.finish(
+        &mut c,
+        events.recv_timeout(Duration::from_secs(30)).unwrap(),
+    );
+    assert!(c.vfs.is_some() && !c.busy() && c.session.is_none());
+    assert_eq!(c.shell.screen, Screen::Multiplayer);
+    assert!(
+        c.net_status.0.contains("relay went away"),
+        "{:?}",
+        c.net_status
+    );
+}

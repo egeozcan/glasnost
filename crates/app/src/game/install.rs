@@ -22,7 +22,7 @@ use glasnost_vfs::Vfs;
 use super::strings::StringTable;
 
 /// The install's data the menus need.
-pub struct Install {
+pub struct Install<M = InstallMusic> {
     /// The setup screen's values and ranges.
     pub setup: SetupRules,
     /// The multiplayer maps offered, with their entries.
@@ -48,7 +48,7 @@ pub struct Install {
     /// The music (S-0703): the music database, the shuffle and repeat
     /// settings and the track files found, or none when the music database
     /// does not resolve.
-    pub music: Option<InstallMusic>,
+    pub music: Option<M>,
     /// The cursor palette as the session keeps it (S-0111 claim 19a),
     /// read here, before any game, when the switch keeps it.
     pub cursor_palette: super::session::CursorPaletteKeep,
@@ -57,6 +57,30 @@ pub struct Install {
     pub strings: Option<StringTable>,
     /// What was found, for the menu's status line.
     pub summary: String,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl<M> Install<M> {
+    /// Move the install between threads without the music player's local
+    /// readers. Their file locations can be bound again from the same
+    /// mounted index without opening or reading any file.
+    pub(super) fn map_music<T>(self, f: impl FnOnce(M) -> T) -> Install<T> {
+        Install {
+            setup: self.setup,
+            maps: self.maps,
+            map_hashes: self.map_hashes,
+            map_info: self.map_info,
+            rules_hash: self.rules_hash,
+            names: self.names,
+            sounds: self.sounds,
+            speech: self.speech,
+            bank: self.bank,
+            music: self.music.map(f),
+            cursor_palette: self.cursor_palette,
+            strings: self.strings,
+            summary: self.summary,
+        }
+    }
 }
 
 /// The countries the setup screen offers (S-0412 claim 15), in

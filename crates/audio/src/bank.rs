@@ -25,9 +25,9 @@ use crate::mixer::Clip;
 #[derive(Clone, Debug)]
 enum Source {
     /// An entry of an indexed bank, with the bank's data file.
-    Idx { entry: IdxEntry, bag: Rc<[u8]> },
+    Idx { entry: IdxEntry, bag: Arc<[u8]> },
     /// An AUD file.
-    Aud(Rc<[u8]>),
+    Aud(Arc<[u8]>),
     /// Already decoded.
     Clip(Arc<Clip>),
 }
@@ -57,6 +57,10 @@ impl SoundBank {
     /// name the bank already holds keeps its first copy (Q-0263 interim).
     /// Returns how many samples were added.
     pub fn add_idx(&mut self, idx: &Idx, bag: Rc<[u8]>) -> usize {
+        self.add_shared_idx(idx, Arc::from(bag.as_ref()))
+    }
+
+    fn add_shared_idx(&mut self, idx: &Idx, bag: Arc<[u8]>) -> usize {
         let mut added = 0;
         for e in &idx.entries {
             if let std::collections::btree_map::Entry::Vacant(v) = self.sources.entry(key(&e.name))
@@ -75,17 +79,23 @@ impl SoundBank {
     /// A name the bank already holds keeps its first copy. Returns whether
     /// the bytes were recognised and added.
     pub fn add_file(&mut self, name: &str, bytes: Rc<[u8]>) -> bool {
+        self.add_file_bytes(name, &bytes)
+    }
+
+    /// Like [`Self::add_file`], borrowing the input so the loader need
+    /// not allocate a temporary reference-counted copy of each voice.
+    pub fn add_file_bytes(&mut self, name: &str, bytes: &[u8]) -> bool {
         let k = key(name);
         if self.sources.contains_key(&k) {
             return false;
         }
         let source = if bytes.starts_with(b"RIFF") {
-            match Pcm::from_wav(&bytes).ok().and_then(Clip::from_pcm) {
+            match Pcm::from_wav(bytes).ok().and_then(Clip::from_pcm) {
                 Some(c) => Source::Clip(Arc::new(c)),
                 None => return false,
             }
-        } else if Aud::parse(&bytes).is_ok() {
-            Source::Aud(bytes)
+        } else if Aud::parse(bytes).is_ok() {
+            Source::Aud(Arc::from(bytes))
         } else {
             return false;
         };
@@ -211,7 +221,7 @@ pub async fn discover(vfs: &Vfs) -> (SoundBank, DiscoverReport) {
         None => None,
     };
     match (idx, bag) {
-        (Some(idx), Some(bag)) => report.samples = bank.add_idx(&idx, Rc::from(bag)),
+        (Some(idx), Some(bag)) => report.samples = bank.add_shared_idx(&idx, Arc::from(bag)),
         _ => report.unpaired = 1,
     }
     (bank, report)

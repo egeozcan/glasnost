@@ -1,7 +1,6 @@
 //! The game client's window: winit events into [`Client`], its frames
 //! through the 2D batch (`glasnost_render::batch2d`) onto the surface, and
-//! its jobs run natively at once (after the frame that shows the work
-//! starting) or on the web on the page's event loop.
+//! its jobs run on a native worker or on the page's event loop.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -12,6 +11,7 @@ use glasnost_render::map_gpu::{COLOR_FORMAT, MapRenderer, targets};
 use glasnost_render::wgpu;
 use glasnost_sim::targeting::Modifiers;
 use glasnost_ui::geom::Point;
+#[cfg(target_arch = "wasm32")]
 use glasnost_vfs::PickedFile;
 use winit::application::ApplicationHandler;
 use winit::event::{ElementState, MouseButton, WindowEvent};
@@ -20,7 +20,11 @@ use winit::keyboard::{self, ModifiersState, NamedKey};
 use winit::window::{Window, WindowId};
 
 use super::bench::{self, Bench, FrameEnd};
-use super::client::{Client, Done, Key, run_job};
+use super::client::{Client, Key};
+#[cfg(target_arch = "wasm32")]
+use super::client::{Done, run_job};
+#[cfg(not(target_arch = "wasm32"))]
+use super::native_jobs::{Finished, Loader};
 use super::play::Button;
 use super::pump::Pump;
 use super::session::{MAP_IMAGE, Session};
@@ -98,9 +102,11 @@ pub struct GameOptions {
 /// Events delivered to the game's loop.
 enum GameEvent {
     Graphics(Box<Result<Gfx, String>>),
-    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    #[cfg(not(target_arch = "wasm32"))]
+    Done(Finished),
+    #[cfg(target_arch = "wasm32")]
     Done(Box<Done>),
-    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    #[cfg(target_arch = "wasm32")]
     Picked(Vec<PickedFile>),
 }
 
@@ -154,6 +160,13 @@ pub fn run_game(options: GameOptions) -> Result<(), winit::error::EventLoopError
         bench,
         options,
         client,
+        #[cfg(not(target_arch = "wasm32"))]
+        loader: {
+            let proxy = proxy.clone();
+            Loader::new(move |f| {
+                let _ = proxy.send_event(GameEvent::Done(f));
+            })
+        },
         proxy,
         window: None,
         gfx: None,
@@ -201,7 +214,8 @@ struct GameApp {
     bench: Option<Bench>,
     options: GameOptions,
     client: Client,
-    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    #[cfg(not(target_arch = "wasm32"))]
+    loader: Loader,
     proxy: EventLoopProxy<GameEvent>,
     window: Option<Arc<Window>>,
     gfx: Option<Gfx>,
@@ -280,9 +294,8 @@ impl GameApp {
             }
         }
         #[cfg(not(target_arch = "wasm32"))]
-        if now && let Some(job) = self.client.job.take() {
-            let done = pollster::block_on(run_job(job));
-            self.client.done(done);
+        if now {
+            self.loader.dispatch(&mut self.client);
         }
     }
 
@@ -368,10 +381,9 @@ impl GameApp {
             self.client.status = "Start with --game-dir DIR to read an install.".into();
             return;
         };
-        match crate::viewer::tasks::native_files(std::path::Path::new(&dir)) {
-            Ok(files) => self.client.mount(files),
-            Err(e) => self.client.status = e,
-        }
+        self.client.status = "Mounting the install...".into();
+        self.client
+            .begin_job(super::client::Job::Folder(dir.into()));
     }
 }
 
@@ -466,7 +478,11 @@ impl ApplicationHandler<GameEvent> for GameApp {
                     event_loop.exit();
                 }
             },
+            #[cfg(not(target_arch = "wasm32"))]
+            GameEvent::Done(f) => self.loader.finish(&mut self.client, f),
+            #[cfg(target_arch = "wasm32")]
             GameEvent::Done(d) => self.client.done(*d),
+            #[cfg(target_arch = "wasm32")]
             GameEvent::Picked(files) => self.client.mount(files),
         }
         self.run_jobs(false);

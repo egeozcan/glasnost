@@ -1,0 +1,347 @@
+//! Native loader tests on synthetic data. A blocked source gives the test
+//! complete control over when a job can finish, independent of CPU speed.
+
+use super::*;
+use crate::game::client::Key;
+use glasnost_fmt::csf::{Csf, CsfLabel, CsfString};
+use glasnost_fmt::mix::{MixWriter, WriteLayout, id_hash};
+use glasnost_sim::targeting::Modifiers;
+use glasnost_ui::shell::Screen;
+use glasnost_vfs::source::SharedSource;
+use glasnost_vfs::{ByteSource, MemSource, ReadFuture, Vfs};
+use std::sync::Mutex;
+use std::thread::{self, ThreadId};
+use std::time::{Duration, Instant};
+
+const WAIT: Duration = Duration::from_secs(30);
+
+pub(in crate::game) fn loader() -> (Loader, mpsc::Receiver<Finished>) {
+    let (tx, rx) = mpsc::channel();
+    (
+        Loader::new(move |f| {
+            let _ = tx.send(f);
+        }),
+        rx,
+    )
+}
+
+struct Pause {
+    entered: mpsc::Sender<ThreadId>,
+    release: mpsc::Receiver<()>,
+}
+
+#[derive(Default, Clone)]
+pub(in crate::game) struct Gate(Arc<Mutex<Option<Pause>>>);
+
+impl Gate {
+    pub(in crate::game) fn arm(&self) -> (mpsc::Receiver<ThreadId>, mpsc::Sender<()>) {
+        let (entered, rx) = mpsc::channel();
+        let (tx, release) = mpsc::channel();
+        *self.0.lock().unwrap() = Some(Pause { entered, release });
+        (rx, tx)
+    }
+}
+
+struct Source(MemSource, Gate);
+
+impl ByteSource for Source {
+    fn len(&self) -> u64 {
+        self.0.len()
+    }
+
+    fn read_at(&self, offset: u64, len: usize) -> ReadFuture<'_> {
+        let pause = self.1.0.lock().unwrap().take();
+        if let Some(p) = pause {
+            p.entered.send(thread::current().id()).unwrap();
+            p.release.recv_timeout(WAIT).unwrap();
+        }
+        self.0.read_at(offset, len)
+    }
+}
+
+/// spec: S-0005, S-0009, S-0015, S-0412, S-0703. Two invented countries,
+/// a map with two starts, a string table and a short synthetic track.
+pub(in crate::game) fn files(gate: &Gate, count: usize) -> Vec<PickedFile> {
+    let archive = |path: &str, mut files: Vec<(u32, Vec<u8>)>| {
+        files.sort_by_key(|e| e.0);
+        let bytes = MixWriter {
+            layout: WriteLayout::Plain,
+            files,
+        }
+        .write();
+        let source: SharedSource = Arc::new(Source(MemSource(bytes), gate.clone()));
+        PickedFile {
+            path: path.into(),
+            source: Rc::new(source),
+        }
+    };
+    let csf = Csf {
+        version: 3,
+        language: 0,
+        unused: 0,
+        labels: vec![CsfLabel {
+            name: b"North".to_vec(),
+            strings: vec![CsfString {
+                units: "North".encode_utf16().collect(),
+                extra: None,
+            }],
+        }],
+    }
+    .write();
+    let mut entries = vec![
+        (
+            id_hash("rulesmd.ini"),
+            b"[Countries]\n0=East\n1=West\n[East]\nMultiplay=yes\n[West]\nMultiplay=yes\n".to_vec(),
+        ),
+        (
+            id_hash("temperatmd.ini"),
+            b"[General]\nClearTile=0\n".to_vec(),
+        ),
+        (
+            id_hash("thememd.ini"),
+            b"[Themes]\n0=Tone\n[Tone]\nSound=tone\n".to_vec(),
+        ),
+        (
+            id_hash("tone.wav"),
+            glasnost_fmt::pcm::Pcm::synthetic_tone(8000, 1, 100, 40, 1000, 1).to_wav(),
+        ),
+    ];
+    use glasnost_convert::map::synth::{MapText, Record, record_bytes};
+    let terrain = record_bytes(&[Record {
+        x: 30,
+        y: 30,
+        tile: 0,
+        sub_tile: 0,
+        level: 0,
+        ice: 0,
+    }]);
+    for n in 0..count {
+        let map = MapText {
+            ini: format!("[Basic]\nName=North {n}\nNewINIFormat=4\n[Map]\nTheater=TEMPERATE\nSize=0,0,40,40\nLocalSize=2,4,36,32\n[Waypoints]\n0=30030\n1=50050\n"),
+            terrain: Some(terrain.clone()),
+            ..Default::default()
+        }.text();
+        entries.push((id_hash(&format!("north{n}.map")), map.into_bytes()));
+    }
+    vec![
+        archive("langmd.mix", vec![(id_hash("ra2md.csf"), csf)]),
+        archive("ra2md.mix", entries),
+    ]
+}
+
+fn start(c: &mut Client) {
+    let _ = c.frame();
+    c.key(Key::Enter, true);
+    c.key(Key::Enter, true);
+    assert_eq!(c.shell.screen, Screen::Setup);
+    let _ = c.frame();
+    c.modifiers(Modifiers {
+        force_select: true,
+        ..Default::default()
+    });
+    c.key(Key::Tab, true);
+    c.modifiers(Modifiers::default());
+    c.key(Key::Space, true);
+    assert!(matches!(c.job, Some(Job::Start { .. })));
+}
+
+#[test]
+fn mount_prepare_and_start_leave_the_client_free_until_delivery() {
+    let gate = Gate::default();
+    let (mut loader, rx) = loader();
+    let mut c = Client::new();
+    c.mount(files(&gate, 3));
+    for stage in ["mount", "prepare", "start"] {
+        let (entered, release) = gate.arm();
+        loader.dispatch(&mut c);
+        assert_ne!(entered.recv_timeout(WAIT).unwrap(), thread::current().id());
+        for t in 0..3 {
+            loader.dispatch(&mut c);
+            c.resize((900 + t, 700));
+            c.focus(t == 2);
+            c.update(i64::from(t));
+            assert!(!c.frame().0.prims.is_empty());
+            assert!(c.busy() && c.job.is_none() && c.session.is_none());
+            assert!(rx.try_recv().is_err());
+        }
+        release.send(()).unwrap();
+        let event = rx.recv_timeout(WAIT).unwrap();
+        assert!(c.busy(), "only the event loop applies the result");
+        loader.finish(&mut c, event);
+        match stage {
+            "mount" => assert!(matches!(c.job, Some(Job::Prepare(_))), "{}", c.status),
+            "prepare" => {
+                let i = c.install.as_ref().unwrap_or_else(|| panic!("{}", c.status));
+                assert_eq!(i.maps.len(), 3);
+                assert_eq!(i.music.as_ref().unwrap().present_count(), 1);
+                start(&mut c);
+            }
+            _ => {
+                assert!(!c.busy() && c.vfs.is_some());
+                assert!(c.session.is_some(), "{}", c.status);
+                assert_eq!(c.shell.screen, Screen::Game);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_native_folder_can_be_opened_and_read_across_jobs() {
+    let dir = std::env::temp_dir().join(format!("glasnost-loader-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    for file in files(&Gate::default(), 1) {
+        let bytes = pollster::block_on(file.source.read_at(0, file.source.len() as usize)).unwrap();
+        std::fs::write(dir.join(file.path), bytes).unwrap();
+    }
+    let (mut loader, rx) = loader();
+    let mut c = Client::new();
+    c.begin_job(Job::Folder(dir.join("missing")));
+    loader.dispatch(&mut c);
+    loader.finish(&mut c, rx.recv_timeout(WAIT).unwrap());
+    assert!(!c.busy() && c.status.contains("cannot list"));
+    c.begin_job(Job::Folder(dir.clone()));
+    for _ in 0..2 {
+        loader.dispatch(&mut c);
+        loader.finish(&mut c, rx.recv_timeout(WAIT).unwrap());
+    }
+    assert!(c.install.is_some(), "{}", c.status);
+    start(&mut c);
+    loader.dispatch(&mut c);
+    loader.finish(&mut c, rx.recv_timeout(WAIT).unwrap());
+    assert!(c.session.is_some(), "{}", c.status);
+    drop(c);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn an_old_completion_cannot_replace_the_new_job() {
+    let (mut loader, rx) = loader();
+    let mut c = Client::new();
+    c.mount(files(&Gate::default(), 1));
+    loader.dispatch(&mut c);
+    let old = rx.recv_timeout(WAIT).unwrap();
+    c.mount(Vec::new());
+    loader.dispatch(&mut c);
+    loader.finish(&mut c, old);
+    assert!(c.busy() && c.job.is_none());
+    loader.finish(&mut c, rx.recv_timeout(WAIT).unwrap());
+    assert!(!c.busy() && c.install.is_none() && c.job.is_none());
+    assert!(c.status.contains("no archives"));
+}
+
+#[test]
+fn closing_the_window_abandons_a_blocked_read_and_queued_work() {
+    let gate = Gate::default();
+    let (mut loader, rx) = loader();
+    let mut c = Client::new();
+    c.mount(files(&gate, 1));
+    let (entered, release) = gate.arm();
+    loader.dispatch(&mut c);
+    entered.recv_timeout(WAIT).unwrap();
+    c.mount(Vec::new());
+    loader.dispatch(&mut c);
+    drop(loader);
+    release.send(()).unwrap();
+    assert!(matches!(
+        rx.recv_timeout(WAIT),
+        Err(mpsc::RecvTimeoutError::Disconnected)
+    ));
+}
+
+#[test]
+fn a_missing_worker_clears_busy_and_returns_the_mount() {
+    let (tx, rx) = mpsc::channel();
+    drop(rx);
+    let mut loader = Loader { tx, active: None };
+    let mut c = Client::new();
+    c.begin_job(Job::Prepare(Vfs::default()));
+    loader.dispatch(&mut c);
+    assert!(!c.busy() && c.vfs.is_some() && c.job.is_none());
+    assert!(c.status.contains("could not start"));
+}
+
+#[test]
+fn a_failed_rescan_preserves_the_previous_install_and_file_references() {
+    let (mut loader, rx) = loader();
+    let mut c = Client::new();
+    c.mount(files(&Gate::default(), 1));
+    for _ in 0..2 {
+        loader.dispatch(&mut c);
+        loader.finish(&mut c, rx.recv_timeout(WAIT).unwrap());
+    }
+    c.begin_job(Job::Prepare(Vfs::default()));
+    loader.dispatch(&mut c);
+    loader.finish(&mut c, rx.recv_timeout(WAIT).unwrap());
+    assert!(!c.busy() && c.status.contains("cannot start"));
+    let file = c.install.as_ref().unwrap().maps[0].0.file;
+    assert!(pollster::block_on(c.vfs.as_ref().unwrap().read(&file)).is_ok());
+}
+
+#[test]
+fn a_failed_start_returns_the_mount_and_accepts_a_retry() {
+    let (mut loader, rx) = loader();
+    let mut c = Client::new();
+    c.mount(files(&Gate::default(), 1));
+    for _ in 0..2 {
+        loader.dispatch(&mut c);
+        loader.finish(&mut c, rx.recv_timeout(WAIT).unwrap());
+    }
+    start(&mut c);
+    let Some(Job::Start { file, .. }) = &mut c.job else {
+        unreachable!()
+    };
+    file.archive = glasnost_vfs::ArchiveId(u32::MAX);
+    loader.dispatch(&mut c);
+    loader.finish(&mut c, rx.recv_timeout(WAIT).unwrap());
+    assert_eq!(c.shell.screen, Screen::Setup);
+    assert!(!c.busy() && c.vfs.is_some() && c.session.is_none());
+    assert!(c.status.contains("could not be read"), "{}", c.status);
+    c.key(Key::Escape, true);
+    start(&mut c);
+    loader.dispatch(&mut c);
+    loader.finish(&mut c, rx.recv_timeout(WAIT).unwrap());
+    assert!(c.session.is_some(), "{}", c.status);
+}
+
+/// Compare the previous in-frame runner with the work the frame now does.
+/// The same jobs and inputs run both ways. No GPU or installed data.
+#[test]
+#[ignore = "timing probe"]
+fn native_dispatch_cost() {
+    let mut expected = None;
+    for inline in [true, false] {
+        let mut c = Client::new();
+        let (mut loader, rx) = loader();
+        c.mount(files(&Gate::default(), 300));
+        for stage in ["mount", "prepare", "start"] {
+            let frame = Instant::now();
+            c.update(0);
+            std::hint::black_box(c.frame());
+            let at = Instant::now();
+            let (dispatch, redraw, completion) = if inline {
+                let d = pollster::block_on(run_job(c.job.take().unwrap()));
+                c.done(d);
+                (at.elapsed(), frame.elapsed(), Duration::ZERO)
+            } else {
+                loader.dispatch(&mut c);
+                let dispatch = at.elapsed();
+                let redraw = frame.elapsed();
+                let event = rx.recv_timeout(WAIT).unwrap();
+                let done = Instant::now();
+                loader.finish(&mut c, event);
+                (dispatch, redraw, done.elapsed())
+            };
+            eprintln!(
+                "{stage}, inline={inline}, dispatch={dispatch:?}, redraw={redraw:?}, completion={completion:?}, total={:?}",
+                at.elapsed()
+            );
+            if stage == "prepare" {
+                assert_eq!(c.install.as_ref().unwrap().maps.len(), 300);
+                start(&mut c);
+            }
+        }
+        let game = &c.session.as_ref().unwrap().play.game;
+        eprintln!("hash={}", game.state_hash());
+        assert_eq!(&game.save(), expected.get_or_insert_with(|| game.save()));
+    }
+}
