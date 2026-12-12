@@ -287,6 +287,8 @@ fn bench_anchor_pass() {
             digest = digest.wrapping_mul(31).wrapping_add(s as u64);
         }
     }
+    // spec: S-0701 claims 7 to 10 (PCM from the full scan on b8cfe2d96).
+    assert_eq!(digest, 0x8ed4_6bdc_db96_9800);
     println!(
         "anchor pass: {:.2} us, PCM {digest:016x}",
         spent.as_secs_f64() * 500.0
