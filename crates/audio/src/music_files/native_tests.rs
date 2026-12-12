@@ -121,6 +121,34 @@ fn a_shortened_file_is_retried_and_a_bad_format_is_remembered() {
     assert!(matches!(files.clone().open(1), Load::Stream(..)));
 }
 
+// spec: S-0703 claim 12 (repeat only after the whole score track has
+// played out). Losing the file during a refill is not a completion.
+#[test]
+fn an_interrupted_score_track_does_not_repeat() {
+    let wav = Pcm::synthetic_tone(8000, 1, 100000, 40, 8000, 3).to_wav();
+    let fixture = Fixture::new("score", &wav);
+    let mut install = fixture.install(false);
+    install.db.entries[0].id = crate::music::SCORE_TRACK.into();
+    install.settings.repeat = true;
+    let mut audio = crate::Audio::new(Box::new(crate::output::NullOutput::new(8000, "test")));
+    audio.set_music(Some(install.player()));
+    audio.game_over_music();
+    let mut out = vec![0; 8000];
+    audio.mixer_mut().render(&mut out);
+    assert!(out.iter().any(|&s| s != 0));
+    std::fs::write(&fixture.0, []).unwrap();
+    for _ in 0..10 {
+        audio.mixer_mut().render(&mut out);
+    }
+    assert!(!audio.mixer().has_music());
+    std::fs::write(&fixture.0, &wav).unwrap();
+    audio.menu_service();
+    audio.menu_service();
+    assert_eq!(audio.music_mut().unwrap().take_log(), [Update::Started(0)]);
+    assert_eq!(audio.music().unwrap().playing(), None);
+    assert!(!audio.mixer().has_music());
+}
+
 /// #562: force one transition per frame, including a 60 ms output
 /// refill. File-system cache state is up to the host.
 #[test]

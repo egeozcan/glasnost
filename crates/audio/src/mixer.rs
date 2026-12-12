@@ -415,6 +415,8 @@ pub struct Mixer {
     /// The music track playing (S-0703), and our own music volume,
     /// 0 … 16384.
     music: Option<MusicVoice>,
+    /// The last voice ended before its full length (a failed refill).
+    music_interrupted: bool,
     music_option: i32,
     /// The music is held, silent at the point it had reached (lost focus,
     /// S-0701 claim 30).
@@ -451,6 +453,7 @@ impl Mixer {
             voice_option: FULL,
             speech: None,
             music: None,
+            music_interrupted: false,
             music_held: false,
             sounds_held: false,
             // nocite: our own UI (the music volume is at full unless the person sets it)
@@ -517,6 +520,12 @@ impl Mixer {
     /// music (`None`).
     pub fn set_music(&mut self, v: Option<MusicVoice>) {
         self.music = v;
+        self.music_interrupted = false;
+    }
+
+    /// Whether a screen voice ended early since the last update.
+    pub(crate) fn take_music_interruption(&mut self) -> bool {
+        std::mem::take(&mut self.music_interrupted)
     }
 
     /// Whether a music track is sounding.
@@ -754,7 +763,7 @@ impl Mixer {
     /// Stops every instance, the announcement and the music.
     pub fn clear(&mut self) {
         self.clear_sounds();
-        self.music = None;
+        self.set_music(None);
     }
 
     /// Places a follow-placed or attached instance again (claim 7).
@@ -1220,6 +1229,7 @@ impl Mixer {
             // nocite: our own UI (music skips the master level and the sound option; only our music volume scales it, Q-1700 question 5 open)
             m.mix(&mut self.acc, crate::music::music_gain(self.music_option));
             if m.finished() {
+                self.music_interrupted = !m.played_out();
                 self.music = None;
             }
         }

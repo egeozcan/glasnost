@@ -557,6 +557,12 @@ impl MusicVoice {
         self.next_chunk >= self.chunks && (self.pos >> 32) >= self.end()
     }
 
+    /// Once the voice ends, distinguish a failed refill from a complete
+    /// playthrough. The decoded end counts even the frames already drained.
+    pub(crate) fn played_out(&self) -> bool {
+        self.end() == self.info.frames(self.file.len())
+    }
+
     /// Mixes the next `acc.len() / 2` stereo frames into `acc` at gain `g`
     /// (16.16), advancing the voice.
     pub fn mix(&mut self, acc: &mut [i64], g: i64) {
@@ -946,6 +952,13 @@ impl Music {
         self.ended = Some(k);
         // spec: S-0703 claim 10 (the track picked starts in the same pass; its logical duration counts from it)
         Some(self.start(k, c, output_rate))
+    }
+
+    /// A screen voice was lost before it played out. Stay on this screen
+    /// without treating the interruption as a repeat point.
+    pub(crate) fn screen_interrupted(&mut self) {
+        // spec: S-0703 claim 12 (only a complete playthrough repeats)
+        self.state = State::Idle;
     }
 
     /// Off the audio passes (the end screen, the menus, a loading game):
