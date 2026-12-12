@@ -4,7 +4,7 @@
 //! generated here; ignored by default. Run in a release build:
 //!
 //! ```sh
-//! cargo test --release -p glasnost-ini --test perf_pf1 -- --ignored --nocapture
+//! cargo test --release -p glasnost-ini --test perf_pf1 -- --ignored --nocapture --test-threads=1
 //! ```
 
 // The clock and the printed figures belong to the bench.
@@ -72,12 +72,12 @@ fn bench_parse_layer_lookup() {
         })
         .collect();
     let mut found = 0;
-    time("ini: parse 34000-line document", 15, || {
+    time("ini: parse 33000-line document", 15, || {
         let mut w = Vec::new();
         black_box(Document::parse(black_box(&base), Quirks::default(), &mut w));
     });
     time(
-        "ini: parse and layer a 13600-line document over it",
+        "ini: parse and layer a 13200-line document over it",
         15,
         || {
             let mut w = Vec::new();
@@ -95,4 +95,19 @@ fn bench_parse_layer_lookup() {
         }
     });
     assert_eq!(found, 30_000);
+}
+
+/// A large section with no duplicates, every entry replaced (#575).
+#[test]
+#[ignore = "bench; run in release with --nocapture"]
+fn bench_large_section() {
+    let base = document(1, 4000, "v");
+    let layer = document(1, 4000, "w");
+    time("ini: parse and replace 4000 keys", 15, || {
+        let mut w = Vec::new();
+        let mut doc = Document::parse(&base, Quirks::default(), &mut w);
+        doc.layer(black_box(&layer), &mut w);
+        assert!(w.is_empty());
+        black_box(doc);
+    });
 }
