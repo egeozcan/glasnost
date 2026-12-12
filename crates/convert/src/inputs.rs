@@ -3,6 +3,8 @@
 //! of the language rules file (S-0005 claims 16, 21 and 21b; S-0006 claim
 //! 12).
 
+use std::borrow::Borrow;
+
 use base64::Engine as _;
 use glasnost_ini::value::{self, COMMON_TEXT_LIMIT};
 use glasnost_ini::{Document, Quirks, Warning as IniWarning};
@@ -103,32 +105,57 @@ pub async fn read_inputs(
     map: Option<InputFile>,
     quirks: Quirks,
 ) -> Inputs {
+    let (mut inputs, art) = read_with_art(vfs, mode, quirks).await;
+    inputs.art = art.map(|a| a.file);
+    inputs.map = map;
+    inputs
+}
+
+/// Keep the diagnostics with a document read early, so conversion can still
+/// report them in layer order (design: perf #570, #571).
+/// The map file is borrowed for its digest and the art file moves into
+/// the import for the renderer.
+pub(crate) struct Parsed<F> {
+    pub file: F,
+    pub doc: Document,
+    pub warnings: Vec<(String, IniWarning)>,
+}
+
+impl<F: Borrow<InputFile>> Parsed<F> {
+    pub fn new(file: F, quirks: Quirks) -> Self {
+        let mut warnings = Vec::new();
+        let doc = parse(file.borrow(), quirks, &mut warnings);
+        Self {
+            file,
+            doc,
+            warnings,
+        }
+    }
+}
+
+/// Read the installation files and retain the art database checked below.
+pub(crate) async fn read_with_art(
+    vfs: &Vfs,
+    mode: Option<&str>,
+    quirks: Quirks,
+) -> (Inputs, Option<Parsed<InputFile>>) {
     let mut inputs = Inputs {
         base: read(vfs, BASE_RULES).await,
         language: read(vfs, LANGUAGE_RULES).await,
-        art: read(vfs, ART).await,
-        map,
         case_clashes: vfs.case_clashes().to_vec(),
         ..Inputs::default()
     };
+    let art = read(vfs, ART).await.map(|f| Parsed::new(f, quirks));
     if let Some(m) = mode {
         inputs.mode = read(vfs, m).await;
     }
     for name in REQUIRED_DATABASES {
-        // design: perf (#571): the art database was read above under the same name; not read again
-        let again = if name == ART {
-            None
+        let ok = if name == ART {
+            art.as_ref().is_some_and(|a| !a.doc.is_empty())
         } else {
-            read(vfs, name).await
-        };
-        let file = if name == ART {
-            inputs.art.as_ref()
-        } else {
-            again.as_ref()
-        };
-        let ok = match file {
-            Some(f) => !Document::parse(&f.bytes, quirks, &mut Vec::new()).is_empty(),
-            None => false,
+            read(vfs, name)
+                .await
+                .is_some_and(|f| !Document::parse(&f.bytes, quirks, &mut Vec::new()).is_empty())
         };
         if !ok {
             inputs.missing_databases.push(name.to_owned());
@@ -142,7 +169,7 @@ pub async fn read_inputs(
             inputs.shadowing_loose.push(n.to_owned());
         }
     }
-    inputs
+    (inputs, art)
 }
 
 /// The outcome of the integrity digest check (S-0005 claim 21b).
@@ -232,6 +259,8 @@ pub fn parse(
     quirks: Quirks,
     warnings: &mut Vec<(String, IniWarning)>,
 ) -> Document {
+    #[cfg(test)]
+    crate::pipeline_tests::count_parse(&file.name);
     let mut w = Vec::new();
     let doc = Document::parse(&file.bytes, quirks, &mut w);
     let label = file.label();

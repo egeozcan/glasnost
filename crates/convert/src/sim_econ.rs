@@ -1709,7 +1709,7 @@ impl Builder<'_> {
             econ.put("gate_stages", int_node(v));
         }
         if buildup && art.is_some() {
-            self.single_stage_buildup_warning(t, frames, gate_stages);
+            self.lookup_only(|b| b.single_stage_buildup_warning(t, frames, gate_stages));
         }
         // spec: S-0402 Import mapping (the docking, payment and unloading animations: animation type names)
         for &(field, k) in DOCK_ANIMS {

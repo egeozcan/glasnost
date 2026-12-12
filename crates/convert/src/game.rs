@@ -11,7 +11,7 @@ use glasnost_rules::layers::Layers;
 use glasnost_vfs::Vfs;
 use glasnost_vfs::theater::Theater;
 
-use crate::inputs::InputFile;
+use crate::inputs::{InputFile, Parsed};
 use crate::map::{DecodeContext, Decoded, decode, theater_of, to_vfs_theater};
 use crate::theater::{Catalogue, data_file_names};
 use crate::{Import, ImportOptions};
@@ -47,23 +47,19 @@ async fn read_named(vfs: &Vfs, name: &str) -> Option<Vec<u8>> {
 /// the reference ruleset; M8 step C7).
 pub async fn load(vfs: &mut Vfs, bytes: Vec<u8>, origin: String, layers: Layers) -> GameInputs {
     let mut problems = Vec::new();
-    let doc = Document::parse(&bytes, Default::default(), &mut Vec::new());
-    // design: perf (#570): only the theater is read before the import, not
-    // a whole decode; the map bytes move into the import, not a copy
-    let theater: Theater = to_vfs_theater(theater_of(&doc));
-    let import = crate::import(
-        vfs,
-        &ImportOptions {
-            theater: Some(theater),
-            map: Some(InputFile {
-                name: "map".into(),
-                origin,
-                bytes,
-            }),
-            ..Default::default()
-        },
-    )
-    .await;
+    // design: perf (#570): the theater, last rules layer and decoder use
+    // the same document. Only the final decode needs to expand the packs.
+    let file = InputFile {
+        name: "map".into(),
+        origin,
+        bytes,
+    };
+    let mut options = ImportOptions::default();
+    let parsed = Parsed::new(&file, options.ini);
+    let theater: Theater = to_vfs_theater(theater_of(&parsed.doc));
+    options.theater = Some(theater);
+    let (import, doc) = crate::import_with_map(vfs, &options, Some(parsed)).await;
+    drop(file);
     problems.extend(import.errors.iter().cloned());
     let resolved = glasnost_rules::resolve_ruleset(
         Some((import.tree.clone(), import.provenance.clone())),

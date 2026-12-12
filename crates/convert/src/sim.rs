@@ -1145,12 +1145,17 @@ impl SimQuirks {
     }
 }
 
+#[derive(Default)]
+struct Warnings {
+    ordered: Vec<Warning>,
+    seen: BTreeSet<Warning>,
+}
+
 struct Builder<'a> {
     i: SimInputs<'a>,
-    warnings: Vec<Warning>,
-    /// The warnings in `warnings`, for the once-only check of `warn`.
-    // design: perf (#571)
-    seen: BTreeSet<Warning>,
+    warnings: Warnings,
+    /// Only a theater import needs the two historical warning groups.
+    after_lookup: Option<Warnings>,
     /// The game-wide default coefficients read so far, by key and layer.
     // design: perf (#576)
     coefficient_defaults: BTreeMap<(&'static str, Option<usize>), String>,
@@ -1294,9 +1299,22 @@ impl<'a> Builder<'a> {
         };
         // The same art section is read again at each type read: warn once.
         // design: perf (#571): a set of the warnings given, not a scan
-        if self.seen.insert(w.clone()) {
-            self.warnings.push(w);
+        if self.warnings.seen.insert(w.clone()) {
+            self.warnings.ordered.push(w);
         }
+    }
+
+    /// Keep diagnostics that depend on looked-up files after the lookup
+    /// notes. Each group deduplicates independently, so a later plain
+    /// warning always takes precedence. Nested checks already use the
+    /// right group, as does a standalone build (design: perf #571).
+    fn lookup_only(&mut self, check: impl FnOnce(&mut Self)) {
+        let Some(late) = self.after_lookup.take() else {
+            return check(self);
+        };
+        let early = std::mem::replace(&mut self.warnings, late);
+        check(self);
+        self.after_lookup = Some(std::mem::replace(&mut self.warnings, early));
     }
 
     fn art_warn(&mut self, line: u32, message: String) {
@@ -1453,7 +1471,9 @@ impl<'a> Builder<'a> {
         }
     }
 
-    fn build(mut self) -> (Node, Vec<Warning>) {
+    fn build(&mut self) -> Node {
+        #[cfg(test)]
+        crate::pipeline_tests::count_build();
         let mut root = Vec::new();
         let general = self.general();
         root.push(("general".to_owned(), general));
@@ -1486,7 +1506,7 @@ impl<'a> Builder<'a> {
         root.push(("difficulty".to_owned(), difficulty));
         self.cross_checks();
         self.gas_checks();
-        (jsonc::object(root), self.warnings)
+        jsonc::object(root)
     }
 
     fn general(&mut self) -> Node {
@@ -1782,14 +1802,8 @@ impl<'a> Builder<'a> {
                         rec.put("multiplay_passive_base", jsonc::boolean(b));
                     }
                 }
-                Kind::Infantry | Kind::Vehicles | Kind::Aircraft => self.unit(&mut rec, kind, i, t),
-                Kind::Buildings => {
-                    self.fields(&mut rec, t, kind, BUILDING_FIELDS);
-                    self.turret_snap_warning(t);
-                    let size = self.foundation(&mut rec, kind, i, t);
-                    self.bunker_foundation_warning(t, size);
-                    self.building_combat(&mut rec, i, t);
-                    self.type_econ(&mut rec, kind, i, t);
+                Kind::Infantry | Kind::Vehicles | Kind::Aircraft | Kind::Buildings => {
+                    self.buildable(&mut rec, kind, i, t);
                 }
                 Kind::Overlays => {
                     self.overlay(&mut rec, i, t);
@@ -1846,6 +1860,38 @@ impl<'a> Builder<'a> {
             }
         }
         jsonc::object(out)
+    }
+
+    /// The last image can change on snow (S-0007 claims 9 and 10).
+    /// Only then can a buildable lose warnings from its earlier section
+    /// (e.g. Foundation or an unreadable art tuple). Read just that type
+    /// with the plain image first, keeping the looked-up record for play.
+    fn buildable(&mut self, rec: &mut Rec, kind: Kind, index: usize, t: &TypeRec) {
+        let read = |b: &mut Self, rec: &mut Rec| {
+            if kind == Kind::Buildings {
+                b.fields(rec, t, kind, BUILDING_FIELDS);
+                b.turret_snap_warning(t);
+                let size = b.foundation(rec, kind, index, t);
+                b.bunker_foundation_warning(t, size);
+                b.building_combat(rec, index, t);
+                b.type_econ(rec, kind, index, t);
+            } else {
+                b.unit(rec, kind, index, t);
+            }
+        };
+        if self.after_lookup.is_some()
+            && let Some(a) = self.i.arts.and_then(|arts| arts.get(&(kind, index)))
+            && Self::plain_images(t)
+                .last()
+                .is_some_and(|image| image != a.image)
+        {
+            let arts = self.i.arts.take();
+            read(self, &mut Rec::default());
+            self.i.arts = arts;
+            self.lookup_only(|b| read(b, rec));
+        } else {
+            read(self, rec);
+        }
     }
 
     fn unit(&mut self, rec: &mut Rec, kind: Kind, index: usize, t: &TypeRec) {
@@ -2297,10 +2343,10 @@ impl<'a> Builder<'a> {
         if flaming && self.i.arts.is_some() && frames.is_none() {
             // spec: S-0615 claim 11 and Import mapping (Unknown frame count: a burning-walker type with no sprite, or one whose frame count is unknown, uses N = 0 and is removed at its first removal test with no damage over time; a departure, the importer warns)
             let line = t.reads.last().copied().unwrap_or(t.created_in);
-            self.warn(line, 0, format!(
+            self.lookup_only(|b| b.warn(line, 0, format!(
                 "animations {}: a burning walker (IsFlamingGuy) with no sprite frame count; our engine uses N = 0, so it is removed at its first removal test after expiry starts, with no damage over time (the original faults; S-0615 claim 11)",
                 show(&t.name)
-            ));
+            )));
         }
         // spec: S-0109 Import mapping (Damage: a decimal, δ of claim 17; absent 0)
         if let Some(d) = sec.value(b"Damage").and_then(decimal_text) {
@@ -2866,23 +2912,22 @@ impl<'a> Builder<'a> {
         .map(jsonc::string)
     }
 
-    /// The image name after each type read (S-0007 claim 1: the image key
-    /// replaces it, cut to 24 bytes). With the art lookup's result, the last
-    /// read uses its image (which carries the arctic suffix, S-0007 claims 9
-    /// and 10).
+    /// The image name after each type read before art lookup.
+    fn plain_images(t: &TypeRec) -> impl Iterator<Item = &[u8]> {
+        let mut image = t.name.as_slice();
+        t.reads.iter().map(move |&r| {
+            if let Some(v) = given_at(t, "Image", r) {
+                // spec: S-0007 claim 1 (the image key replaces the image name, cut to 24 bytes)
+                image = value::text(v, IMAGE_MAX);
+            }
+            image
+        })
+    }
+
+    /// The last read uses the looked-up image when available (S-0007
+    /// claims 9 and 10).
     fn images(&self, kind: Kind, index: usize, t: &TypeRec) -> Vec<Vec<u8>> {
-        let mut image = t.name.clone();
-        let mut out: Vec<Vec<u8>> = t
-            .reads
-            .iter()
-            .map(|&r| {
-                if let Some(v) = given_at(t, "Image", r) {
-                    // spec: S-0007 claim 1 (the image key replaces the image name, cut to 24 bytes)
-                    image = value::text(v, IMAGE_MAX).to_vec();
-                }
-                image.clone()
-            })
-            .collect();
+        let mut out: Vec<_> = Self::plain_images(t).map(<[u8]>::to_vec).collect();
         // A projectile's art keeps its own image rule (S-0007 claim 26), which this walk does not follow.
         if let (Some(last), Some(a)) = (
             out.last_mut(),
@@ -3186,20 +3231,40 @@ pub fn parse_sequence_entry(text: &[u8], case_sensitive: bool) -> (SequenceValue
 /// Builds the `sim` object of the converted tree and the importer warnings
 /// its reading raises.
 pub fn build(inputs: SimInputs<'_>) -> (Node, Vec<Warning>) {
-    let keys = inputs
-        .outcome
-        .registries
-        .iter()
-        .map(|(k, reg)| (*k, KindKeys::new(reg)))
-        .collect();
-    Builder {
-        i: inputs,
-        warnings: Vec::new(),
-        seen: BTreeSet::new(),
-        coefficient_defaults: BTreeMap::new(),
-        keys,
+    let mut builder = Builder::new(inputs);
+    let node = builder.build();
+    (node, builder.warnings.ordered)
+}
+
+/// The final tree, warnings before art lookup, and candidates for the
+/// additional warnings after lookup (design: perf #571).
+pub(super) fn build_for_import(inputs: SimInputs<'_>) -> (Node, Vec<Warning>, Vec<Warning>) {
+    let mut builder = Builder::new(inputs);
+    builder.after_lookup = builder.i.arts.map(|_| Warnings::default());
+    let node = builder.build();
+    (
+        node,
+        builder.warnings.ordered,
+        builder.after_lookup.unwrap_or_default().ordered,
+    )
+}
+
+impl<'a> Builder<'a> {
+    fn new(inputs: SimInputs<'a>) -> Self {
+        let keys = inputs
+            .outcome
+            .registries
+            .iter()
+            .map(|(k, reg)| (*k, KindKeys::new(reg)))
+            .collect();
+        Self {
+            i: inputs,
+            warnings: Warnings::default(),
+            after_lookup: None,
+            coefficient_defaults: BTreeMap::new(),
+            keys,
+        }
     }
-    .build()
 }
 
 /// Puts `sim` into the converted tree, replacing an earlier one.

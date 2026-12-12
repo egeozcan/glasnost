@@ -106,7 +106,7 @@ impl Builder<'_> {
             }
         }
         self.piece_type_checks(t);
-        self.piece_section_check(index, t);
+        self.lookup_only(|b| b.piece_section_check(index, t));
     }
 
     /// Claim 23's departure: a section index outside the type's own model.
