@@ -54,11 +54,11 @@ fn forgetting_peak(count: usize) -> bool {
 /// What a table compares: the name hash, and with hash identity off the
 /// name as well (S-0002 Edge cases, second row of the switch table: pairs
 /// order by hash, then by name as unsigned bytes, a prefix first).
-type Key = (i32, Option<Vec<u8>>);
+type Key = (i32, Option<Box<[u8]>>);
 
 /// The reference sort of S-0002 Formulas over `x`, comparing `key` only.
 /// Iterative, so hostile input cannot exhaust the stack.
-fn reference_sort<'k, T, K: Ord + Clone + 'k>(x: &mut [T], key: impl Fn(&T) -> &'k K) {
+fn reference_sort<'k, T, K: Ord + 'k>(x: &mut [T], key: impl Fn(&T) -> &'k K) {
     if x.len() < 2 {
         return;
     }
@@ -83,11 +83,11 @@ fn reference_sort<'k, T, K: Ord + Clone + 'k>(x: &mut [T], key: impl Fn(&T) -> &
         }
         // spec: S-0002 Formulas (partition for s > 8)
         x.swap(lo + s / 2, lo);
-        let v = key(&x[lo]).clone();
+        let v = key(&x[lo]);
         let (mut u, mut d) = (lo, hi + 1);
         loop {
-            let u_next = (u + 1..=hi).find(|&i| *key(&x[i]) > v).unwrap_or(hi + 1);
-            let d_next = (lo + 1..d).rev().find(|&i| *key(&x[i]) < v).unwrap_or(lo);
+            let u_next = (u + 1..=hi).find(|&i| key(&x[i]) > v).unwrap_or(hi + 1);
+            let d_next = (lo + 1..d).rev().find(|&i| key(&x[i]) < v).unwrap_or(lo);
             (u, d) = (u_next, d_next);
             if d >= u {
                 x.swap(u, d);
@@ -217,7 +217,7 @@ impl Table {
 
     fn key(&self, name: &[u8]) -> Key {
         // spec: S-0002 claim 3 (names are identified by hash alone); Edge cases (identity off: pairs)
-        (name_hash(name), (!self.identity).then(|| name.to_vec()))
+        (name_hash(name), (!self.identity).then(|| Box::from(name)))
     }
 
     /// Appends an occurrence in table order and returns its number.
@@ -266,21 +266,18 @@ impl Table {
     /// order, and claim 11 has this engine give the same values.
     pub fn lookup(&self, name: &[u8]) -> Option<u32> {
         let k = self.key(name);
-        let same = self.by_key.get(&k)?.ids();
-        if !self.order || !self.repeats {
-            // spec: S-0002 Formulas (the last occurrence with the switch
-            // off, or the only occurrence in a table without repeats)
-            return same.last().copied();
+        match self.by_key.get(&k)? {
+            // spec: S-0002 State and ordering (a unique key answers directly)
+            Occurrences::One(id) => return Some(*id),
+            // spec: S-0002 Formulas (the last occurrence with hash order off)
+            Occurrences::Several(ids) if !self.order => return ids.last().copied(),
+            Occurrences::Several(_) => {}
         }
         // spec: S-0002 State and ordering (the remembered occurrence answers a lookup of its key)
         if let Some(r) = self.remembered
             && self.keys[r as usize] == k
         {
             return Some(r);
-        }
-        // spec: S-0002 State and ordering (a name that does not repeat: its one occurrence)
-        if let [only] = same {
-            return Some(*only);
         }
         self.winners.get(&k).copied()
     }
