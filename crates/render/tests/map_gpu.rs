@@ -1431,7 +1431,7 @@ fn gpu_wave_sources_beyond_the_view_match_cpu() {
         at: usize::MAX,
         group: Group::Effects,
         provisional: false,
-        spots,
+        spots: spots.into(),
     });
     assert_eq!(differing_in_view(&device, &queue, &s, (0, 0)), 0);
 }
@@ -1461,7 +1461,7 @@ fn gpu_spots_match_cpu() {
         at: 6,
         group: Group::Effects,
         provisional: false,
-        spots: wave,
+        spots: wave.into(),
     });
     let mut beams = Vec::new();
     for k in 0..90 {
@@ -1503,7 +1503,7 @@ fn gpu_spots_match_cpu() {
         at: usize::MAX,
         group: Group::Effects,
         provisional: false,
-        spots: beams,
+        spots: beams.into(),
     });
     let mut r = MapRenderer::new(&device, &queue, &s, glasnost_render::map_gpu::COLOR_FORMAT)
         .expect("scene uploads");
@@ -1586,7 +1586,7 @@ fn gpu_strike_spots_match_cpu() {
             at: usize::MAX,
             group: Group::Effects,
             provisional: false,
-            spots: marker,
+            spots: marker.into(),
         });
     }
     let mut line = Vec::new();
@@ -1620,7 +1620,7 @@ fn gpu_strike_spots_match_cpu() {
         at: usize::MAX,
         group: Group::Effects,
         provisional: false,
-        spots: line,
+        spots: line.into(),
     });
     let mut r = MapRenderer::new(&device, &queue, &s, glasnost_render::map_gpu::COLOR_FORMAT)
         .expect("scene uploads");

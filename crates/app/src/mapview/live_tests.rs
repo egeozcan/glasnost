@@ -704,12 +704,12 @@ fn mobiles_are_drawn_layer_by_layer() {
     let a = own_mobile(&live, 0);
     let b = own_mobile(&live, 1);
     assert_eq!(live.layer_of(a), Some(Layer::Ground));
-    let before = live.mobile_order();
+    let before = live.mobile_order().collect::<Vec<_>>();
     // Under the default switch a rocket state appearing is no moment.
     live.world.obj_mut(a).unwrap().rocket = Some(Default::default());
     live.after_tick();
     assert_eq!(live.layer_of(a), Some(Layer::Ground));
-    assert_eq!(live.mobile_order(), before);
+    assert!(live.mobile_order().eq(before.iter().copied()));
     // Evaluated every tick: a goes to the air layer, then b after it.
     live.set_view_quirks(super::quirks::ViewQuirks {
         layer_change_on_events_only: false,
@@ -723,7 +723,7 @@ fn mobiles_are_drawn_layer_by_layer() {
         [Entrant::Object(a), Entrant::Object(b)]
     );
     assert!(live.ground().objects().all(|id| id != a && id != b));
-    let order = live.mobile_order();
+    let order = live.mobile_order().collect::<Vec<_>>();
     assert_eq!(order.len(), before.len());
     assert_eq!(order[order.len() - 2..], [a, b]);
 }
@@ -5462,6 +5462,10 @@ fn a_redraw_without_a_tick_keeps_the_bolt_shape() {
     live.redraw(&inputs, &mut scene);
     let again = beam_groups(&scene).into_iter().cloned().collect::<Vec<_>>();
     assert_eq!(first, again, "no new draws without a drawn frame");
+    assert!(
+        std::sync::Arc::ptr_eq(&first[0].spots, &again[0].spots),
+        "a repeated redraw shares the bolt pixels"
+    );
     // The next tick's drawn frame draws it anew.
     live.step();
     live.redraw(&inputs, &mut scene);
@@ -7862,7 +7866,7 @@ fn claim_19_the_live_game_marks_shadowed_cells() {
         };
     // A west-marking high-bridge overlay two cells toward map west marks the cart's cell.
     let bridge = glasnost_map::CellXY::new(c.x - 2, c.y);
-    let old = live
+    let old_overlay = live
         .world
         .cells
         .cell(bridge)
@@ -7876,7 +7880,7 @@ fn claim_19_the_live_game_marks_shadowed_cells() {
         "beyond a west-marking deck"
     );
     // The bridge destroyed: its overlay gone, the mark goes.
-    terrain(&mut live, bridge, &|cell| cell.overlay = old);
+    terrain(&mut live, bridge, &|cell| cell.overlay = old_overlay);
     live.redraw(&inputs, &mut scene);
     assert!(live.shadowed_cells().is_empty());
     // A tile at position 25 three cells toward map south marks (0, −3) from its cell.
@@ -7885,8 +7889,14 @@ fn claim_19_the_live_game_marks_shadowed_cells() {
     terrain(&mut live, tile, &|cell| cell.tile = first + 25);
     live.redraw(&inputs, &mut scene);
     assert_eq!(live.shadowed_cells(), [c].into(), "a shadow-casting tile");
-    // Another tile replaces it: its marks end.
+    // Repair the bridge and change the tile under its mark. A redraw
+    // after a deferred frame must still see the surviving mark (#554).
+    terrain(&mut live, bridge, &|cell| cell.overlay = 238);
+    live.put_off_frame(&inputs, &mut scene);
     terrain(&mut live, tile, &|cell| cell.tile = first + 19);
+    live.redraw(&inputs, &mut scene);
+    assert_eq!(live.shadowed_cells(), [c].into(), "the repaired bridge");
+    terrain(&mut live, bridge, &|cell| cell.overlay = old_overlay);
     live.redraw(&inputs, &mut scene);
     assert!(
         live.shadowed_cells().is_empty(),

@@ -1130,3 +1130,206 @@ fn claim_26_the_owner_hovers_and_targets_its_own_building_at_fade_15() {
     let _ = c.frame();
     assert_eq!(hovered(&mut c), None, "nor hovered");
 }
+
+/// design: perf (#554, #555). The same synthetic bodies, first drawing the
+/// world, then hovering one point and panning back and forth underneath it.
+/// Includes status redraws and an actual cursor (S-0214 claim 35 (e)).
+#[test]
+#[ignore = "timing probe, run in release with --ignored --nocapture"]
+fn live_frame_probe() {
+    use crate::game::bench::now as ms;
+    use std::hint::black_box;
+
+    let (mut c, unit, p) = hovering_with_cursor();
+    let s = c.session.as_mut().unwrap();
+    let w = &mut s.play.game.world;
+    let centre = w.obj(unit).unwrap().pos.cell();
+    let house = w.obj(unit).unwrap().owner.unwrap();
+    let mut cells: Vec<_> = w.cells.grid.iter().map(|(c, _)| c).collect();
+    cells.sort_by_key(|c| (c.x - centre.x).abs() + (c.y - centre.y).abs());
+    for cell in cells.into_iter().skip(1).take(599) {
+        testkit::spawn(w, Kind::Vehicle, "GUNNER", house.0, cell, 0);
+    }
+    const N: usize = 200;
+    s.with_live(|live, inputs, scene| {
+        live.after_tick(); // enter the newly placed units in ground order
+        live.redraw(inputs, scene);
+        live.lap_clock = Some(ms);
+        live.laps = Default::default();
+        for _ in 0..N {
+            live.redraw(inputs, scene);
+        }
+        let start = ms();
+        for _ in 0..N {
+            assert_eq!(black_box(live.drawn_mobiles(inputs)).len(), 600);
+        }
+        println!(
+            "600 mobiles, redraw mobiles {:.3} ms, drawn_mobiles {:.3} ms",
+            live.laps.mobiles / N as f64,
+            (ms() - start) / N as f64
+        );
+    })
+    .unwrap();
+    let centre = s.centre();
+    for pan in [false, true] {
+        let start = ms();
+        s.pick_work = (0, 0);
+        let mut hits = 0;
+        let mut redraws = 0;
+        for i in 0..N {
+            if pan {
+                s.set_centre((centre.0 + (i % 2) as i32 * 4, centre.1));
+            }
+            s.begin_frame();
+            let stamp = s.scene_stamp();
+            s.update_marks();
+            s.update_cursor(&mut c.painter);
+            hits += usize::from(s.under(p).1 == Some(unit));
+            redraws += usize::from(s.scene_stamp() != stamp);
+            s.end_frame();
+        }
+        println!(
+            "marks and cursor pan={pan} {:.3} ms/frame, {hits} hits, {redraws} status redraws",
+            (ms() - start) / N as f64
+        );
+        println!("lookups and candidate builds {:?}", s.pick_work);
+    }
+}
+
+fn frame_hit(s: &mut Session, p: Point) -> Option<ObjectId> {
+    s.begin_frame();
+    let hit = s.under(p).1;
+    s.end_frame();
+    hit
+}
+
+/// spec: S-0214 claims 24 and 35. A live drawing can be removed or
+/// replaced independently of the session's canonical game (#555).
+#[test]
+fn cached_points_follow_the_live_drawing() {
+    let (mut c, unit, p) = hovering();
+    let s = session_mut(&mut c);
+    assert_eq!(frame_hit(s, p), Some(unit));
+    let live = s.loaded.live.take().unwrap();
+    let fresh = s.under(p).1;
+    assert_ne!(fresh, Some(unit));
+    assert_eq!(frame_hit(s, p), fresh);
+    s.loaded.live = Some(live);
+    assert_eq!(frame_hit(s, p), Some(unit));
+    let (mut other, _) = game(); // no elevated unit in its drawing order
+    s.loaded.live = session_mut(&mut other).loaded.live.take();
+    let fresh = s.under(p).1;
+    assert_ne!(fresh, Some(unit));
+    assert_eq!(frame_hit(s, p), fresh, "different live drawing, same game");
+}
+
+/// spec: S-0214 claim 35 (e), S-0111 claim 3. A change to the status
+/// extras changes the scene stamp, but the cursor still uses the marks'
+/// lookup. Another frame gets a fresh hit on the same geometry (#555).
+#[test]
+fn status_redraw_keeps_the_pick_but_only_for_its_frame() {
+    let (mut c, unit, p) = hovering_with_cursor();
+    let s = c.session.as_mut().unwrap();
+    s.pick_work = (0, 0);
+    s.play.selection = vec![unit];
+    s.begin_frame();
+    let before = s.scene_stamp();
+    s.update_marks();
+    assert_ne!(before, s.scene_stamp());
+    assert_eq!(s.loaded.live.as_ref().unwrap().hovered_mark(), None);
+    s.update_cursor(&mut c.painter);
+    assert_eq!(s.under(p).1, Some(unit));
+    assert_eq!(s.pick_work, (1, 1));
+    assert_eq!(s.under(Point::new(p.x + 1, p.y)).1, Some(unit));
+    assert_eq!(s.pick_work, (2, 1), "pointer motion");
+    s.end_frame();
+    assert_eq!(frame_hit(s, p), Some(unit));
+    assert_eq!(s.pick_work, (3, 1), "a new frame");
+    s.begin_frame();
+    assert_eq!(s.under(p).1, Some(unit));
+    s.with_live(|live, inputs, scene| live.redraw(inputs, scene));
+    assert_eq!(s.under(p).1, Some(unit));
+    assert_eq!(s.pick_work, (5, 2), "body redraw at the same tick");
+    s.end_frame();
+    s.put_off_frames = true;
+    s.step();
+    let q = pixel(s, unit, (0, 0));
+    assert_eq!(frame_hit(s, q), Some(unit));
+    assert_eq!(s.pick_work, (6, 3), "deferred tick");
+}
+
+/// spec: S-0214 claims 24, 25 and 35. The point and candidate keys must
+/// both follow the camera, including a new sidebar scale at the same
+/// window size. A click between frames still selects at the new point.
+#[test]
+fn picks_follow_the_battlefield_view() {
+    let (mut c, unit, p) = hovering();
+    let s = session_mut(&mut c);
+    s.pick_work = (0, 0);
+    s.begin_frame();
+    assert_eq!(s.under(p).1, Some(unit));
+    let old = s.centre();
+    s.scroll((40, 0));
+    if s.centre() == old {
+        s.scroll((-40, 0));
+    }
+    let moved = pixel(s, unit, (0, 0));
+    assert_ne!(moved, p);
+    assert_ne!(s.under(p).1, Some(unit));
+    assert_eq!(s.under(moved).1, Some(unit));
+    let area = s.map_rect();
+    s.resize(s.screen, Scale::fit(125, s.screen));
+    assert_ne!(s.map_rect(), area);
+    let scaled = pixel(s, unit, (0, 0));
+    assert_ne!(s.under(moved).1, Some(unit));
+    assert_eq!(s.under(scaled).1, Some(unit));
+    assert_eq!(s.pick_work, (5, 3));
+    s.end_frame();
+    c.pointer_down(Button::Left, scaled);
+    c.pointer_up(Button::Left, scaled, Modifiers::default());
+    assert_eq!(session(&c).play.selection, [unit]);
+}
+
+/// spec: S-0214 claims 24 and 35, S-0517 claim 12, S-0516 claim 26.
+/// A replacement or a same-tick edit can change the bodies. A different
+/// viewer or cloak state changes the hit even with identical bodies.
+#[test]
+fn cached_points_follow_motion_deployment_and_visibility() {
+    use glasnost_sim::cloak::CloakState;
+    use glasnost_sim::econ::inplace::Form;
+    let (mut c, unit, p) = hovering();
+    let s = session_mut(&mut c);
+    s.pick_work = (0, 0);
+    assert_eq!(frame_hit(s, p), Some(unit));
+    let me = s.play.me();
+    let o = s.play.game.world.obj_mut(unit).unwrap();
+    o.owner = None;
+    o.cloak.state = CloakState::Cloaked;
+    assert_ne!(frame_hit(s, p), Some(unit), "not sensed");
+    s.play.game.world.obj_mut(unit).unwrap().owner = Some(me);
+    assert_eq!(frame_hit(s, p), Some(unit), "owner");
+    assert_eq!(s.pick_work, (3, 1));
+    for (form, drawn) in [
+        (Form::Deploying { since: 0 }, false),
+        (Form::Deployed, true),
+        (Form::Undeploying { since: 0 }, false),
+        (Form::Mobile, true),
+    ] {
+        s.play.game.world.obj_mut(unit).unwrap().econ.deploy.form = form;
+        assert_eq!(frame_hit(s, p) == Some(unit), drawn, "{form:?}");
+    }
+    s.play.game.world.obj_mut(unit).unwrap().pos.z = 4000;
+    assert_ne!(frame_hit(s, p), Some(unit));
+    s.play.game.world.obj_mut(unit).unwrap().pos.z = 1000;
+    assert_eq!(frame_hit(s, p), Some(unit));
+    let w = &s.play.game.world;
+    let mut replacement = glasnost_ai::game::Game::load(
+        &s.play.game.save(),
+        w.rules_arc(),
+        w.catalogue.clone().unwrap(),
+    )
+    .unwrap();
+    replacement.world.obj_mut(unit).unwrap().on_map = false;
+    s.replace_game(replacement);
+    assert_ne!(frame_hit(s, p), Some(unit));
+}

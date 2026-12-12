@@ -24,6 +24,7 @@ use glasnost_map::CellXY;
 use glasnost_map::terrain::land;
 use glasnost_render::projection::project_lifted;
 use glasnost_render::scene::{Item, Scene};
+use glasnost_render::spots::{Spot, SpotGroup};
 use glasnost_render::voxel;
 use glasnost_sim::combat::effects::Effect;
 use glasnost_sim::orders::{self, Order};
@@ -391,15 +392,21 @@ pub struct InputReport {
 struct DrawnLines {
     tick: i32,
     detail: u8,
-    spots: [Vec<glasnost_render::spots::Spot>; 3],
-    strikes: Option<StrikeSpots>,
+    effects: Vec<SpotGroup>,
+    bolt_pixels: usize,
+    strikes: Option<Vec<SpotGroup>>,
 }
 
-/// The strike lines' end markers and lines of a drawn frame.
-type StrikeSpots = Vec<(
-    Vec<glasnost_render::spots::Spot>,
-    Vec<glasnost_render::spots::Spot>,
-)>;
+/// spec: S-0102 claim 2 and S-0519 claim 27 (after all layers and status extras).
+/// design: perf (#552). Move the vector into shared storage once per drawing.
+fn line_group(spots: Vec<Spot>) -> Option<SpotGroup> {
+    (!spots.is_empty()).then(|| SpotGroup {
+        at: usize::MAX,
+        group: glasnost_render::scene::Group::Effects,
+        provisional: false,
+        spots: spots.into(),
+    })
+}
 
 /// One changed overlay cell's drawings, kept with the cell they were drawn
 /// from (design: render (#147)).
@@ -429,6 +436,8 @@ pub struct Live {
     pub substituted: Vec<String>,
     /// Import registration index of each simulation type (by name).
     types: BTreeMap<(SimKind, u32), Option<usize>>,
+    /// Identity of the current body drawing for picking (#555).
+    body_stamp: u64,
     /// Static object index (buildings of the built scene) → simulation
     /// object.
     pub building_ids: BTreeMap<u32, ObjectId>,
@@ -1520,6 +1529,7 @@ impl Live {
             setup,
             substituted,
             types,
+            body_stamp: 0, // the initial redraw gives it its first stamp
             building_ids,
             painter,
             static_ground,
@@ -3591,6 +3601,7 @@ impl Live {
     /// Brings the ground layer's members and keys up to date with the game
     /// and orders it for the next drawn frame (S-0102 claim 6).
     fn sync_ground(&mut self) {
+        self.renew_body_stamp();
         let mut members: Vec<(Entrant, i64)> = self
             .ground
             .list
@@ -3784,33 +3795,54 @@ impl Live {
     /// in their current drawing order (S-0102 claims 4 to 7, S-0214 claims
     /// 24 and 25): the simulation objects of the five layers that are
     /// drawn, layer by layer in drawing order.
-    pub fn drawn_mobiles(&self, inputs: &Inputs) -> Vec<ObjectId> {
-        self.mobile_order()
-            .into_iter()
-            .filter(|&id| self.mobile(inputs, id).is_some())
+    pub fn drawn_mobiles(&self, _inputs: &Inputs) -> Vec<ObjectId> {
+        self.drawn_mobile_objects(&self.world)
+            .map(|o| o.id)
             .collect()
+    }
+
+    /// A stamp unique across live drawings, including a replacement on
+    /// the same tick. Ground updates and full or deferred redraws can
+    /// change candidate order. Status extras leave it alone (#555).
+    pub(crate) fn body_stamp(&self) -> u64 {
+        self.body_stamp
+    }
+
+    fn renew_body_stamp(&mut self) {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        self.body_stamp = NEXT.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// The same bodies from the session's canonical world, without a list
+    /// allocation or an extra lookup per object. Stop at the admission cap.
+    pub(crate) fn drawn_mobile_objects<'a>(
+        &'a self,
+        world: &'a World,
+    ) -> impl Iterator<Item = &'a Object> {
+        self.mobile_order().filter_map(|id| {
+            let o = world.obj(id)?;
+            self.mobile_type(world, o)?;
+            Some(o)
+        })
     }
 
     /// The mobile objects in drawing order (S-0102 claims 1, 6 and 7):
     /// the underground and surface lists, the ground layer, then the air
     /// and top lists.
-    pub(super) fn mobile_order(&self) -> Vec<ObjectId> {
+    pub(super) fn mobile_order(&self) -> impl Iterator<Item = ObjectId> + '_ {
         use super::slots::Layer;
-        let upper = |which: &dyn Fn(Layer) -> bool| -> Vec<ObjectId> {
+        let upper = |before: bool| {
             self.layers
                 .upper()
-                .filter(|l| which(*l))
-                .flat_map(|l| self.layers.list(l).iter())
+                .filter(move |&l| (l < Layer::Ground) == before)
+                .flat_map(|l| self.layers.list(l))
                 .filter_map(|e| match e {
                     Entrant::Object(id) => Some(*id),
                     _ => None,
                 })
-                .collect()
         };
-        let mut v = upper(&|l| l < Layer::Ground);
-        v.extend(self.ground.objects());
-        v.extend(upper(&|l| l > Layer::Ground));
-        v
+        upper(true).chain(self.ground.objects()).chain(upper(false))
     }
 
     /// The objects whose status extras are drawn, in the object order of
@@ -3903,21 +3935,29 @@ impl Live {
         (tick - since).max(0) as u32
     }
 
+    /// The body admission test shared by drawing and picking (#555).
+    /// The session can supply its canonical world without swapping it in.
+    fn mobile_type(&self, w: &World, o: &Object) -> Option<(Kind, usize)> {
+        use glasnost_sim::econ::inplace::{Form, deployed_image};
+        if !o.kind.is_mobile() || !o.on_map {
+            return None;
+        }
+        // spec: S-0517 claim 12 (the presentation stands in for the
+        // vehicle during transitions, the deployed image only when deployed)
+        let drawn_type = match o.econ.deploy.form {
+            Form::Mobile => o.type_index,
+            Form::Deploying { .. } | Form::Undeploying { .. } => return None,
+            Form::Deployed => deployed_image(w, o.id).unwrap_or(o.type_index),
+        };
+        let idx = (*self.types.get(&(o.kind, drawn_type))?)?;
+        Some((import_kind(o.kind)?, idx))
+    }
+
     /// What one simulation object looks like now, if it is drawn.
     pub fn mobile(&self, inputs: &Inputs, id: ObjectId) -> Option<Mobile> {
         let w = &self.world;
         let o = w.obj(id)?;
-        if !o.kind.is_mobile() || !o.on_map {
-            return None;
-        }
-        // spec: S-0517 claim 12 (while a vehicle is in transition its own body is not drawn: the deploying presentation stands in for it)
-        if glasnost_sim::econ::inplace::body_hidden(w, id) {
-            return None;
-        }
-        let kind = import_kind(o.kind)?;
-        // spec: S-0517 claim 12 (while deployed, the image of the deployed image type when the type names one; the vehicle keeps its own type for every rule)
-        let drawn_type = glasnost_sim::econ::inplace::deployed_image(w, id).unwrap_or(o.type_index);
-        let idx = (*self.types.get(&(o.kind, drawn_type))?)?;
+        let (kind, idx) = self.mobile_type(w, o)?;
         let owner = o
             .owner
             .and_then(|h| w.houses.get(usize::from(h.0)))
@@ -4124,7 +4164,7 @@ impl Live {
         }
         self.sort_upper_layers();
         self.laps.layers += self.lap_end(&mut lap);
-        let ids: Vec<ObjectId> = self.mobile_order();
+        let ids: Vec<ObjectId> = self.mobile_order().collect();
         let mobiles: Vec<Mobile> = ids
             .iter()
             .filter_map(|&id| self.mobile(inputs, id))
@@ -4132,18 +4172,14 @@ impl Live {
         let (lambda, lambda_air) = object_levels(&self.world);
         self.painter.set_object_levels(lambda, lambda_air);
         // spec: S-0104 claim 19 (the marks of intact high bridges and of shadow-casting tiles, from the terrain the game holds now: a mark holds while its overlay or tile lies in its cell)
-        let terrain = |c| {
-            self.world
-                .cells
-                .cell(c)
-                .map(|cell| (cell.tile, cell.overlay))
-        };
-        let position = |t| super::shadowing::casting_position(inputs.catalogue, t);
-        let shadowed: BTreeSet<glasnost_map::CellXY> = mobiles
-            .iter()
-            .map(|m| glasnost_map::CellXY::new(m.pos.0 / 256, m.pos.1 / 256)) // spec: S-0204 claim 2 (the cell holding a position)
-            .filter(|&c| super::shadowing::cell_shadowed(c, &terrain, &position))
-            .collect();
+        let shadowed = super::shadowing::shadowed_cells(
+            &self.world.cells.grid,
+            inputs.catalogue,
+            // spec: S-0204 claim 2 (the cell holding a position)
+            mobiles
+                .iter()
+                .map(|m| CellXY::new(m.pos.0 / 256, m.pos.1 / 256)),
+        );
         self.painter.set_shadowed_cells(shadowed);
         // spec: S-0104 claims 3 and 5 (the tintable tables show the tint of the last global choice)
         self.painter
@@ -4592,7 +4628,7 @@ impl Live {
         particle_items.extend(self.piece_items(inputs, scene));
         self.laps.anims += self.lap_end(&mut lap);
         scene.spots.clear();
-        let waves = self.lines.wave_spots(self.shown_tick(), self.rules.mode);
+        let mut waves = self.lines.wave_spots(self.shown_tick(), self.rules.mode);
         // spec: S-0102 claims 1 and 7 (underground and surface before the ground layer, air and
         // top after it; each unsorted)
         self.draw_layers(
@@ -4600,7 +4636,7 @@ impl Live {
             &anim_items,
             &particle_items,
             &mut by_code,
-            &[],
+            &mut [],
             &own_layered,
             |l| l < super::slots::Layer::Ground,
         );
@@ -4641,7 +4677,7 @@ impl Live {
             &anim_items,
             &particle_items,
             &mut by_code,
-            &waves,
+            &mut waves,
             &own_layered,
             |l| l > super::slots::Layer::Ground,
         );
@@ -4660,40 +4696,17 @@ impl Live {
     /// (S-0102 claim 2): lasers first, then beam flashes (S-0514 claim 26),
     /// then the strike lines (S-0519 claim 27).
     fn draw_lines(&mut self, inputs: &Inputs, scene: &mut Scene) {
-        use glasnost_render::spots::SpotGroup;
         self.take_line_draws(inputs);
         let Some(drawn) = self.drawn_lines.as_ref() else {
             return;
         };
-        self.counts.bolt_pixels = drawn.spots[1].len();
-        // spec: S-0316 claim 12 (in the effects group after lasers, before trails and beam flashes)
-        for spots in drawn.spots.iter().cloned() {
-            if !spots.is_empty() {
-                // spec: S-0102 claim 2 (beam effects after all five layers and after the status extras)
-                scene.spots.push(SpotGroup {
-                    at: usize::MAX,
-                    group: glasnost_render::scene::Group::Effects,
-                    provisional: false,
-                    spots,
-                });
-            }
-        }
-        if self.route_mode {
-            // spec: S-0519 claim 27 (no strike line while the local player is in route mode)
-            return;
-        }
-        // spec: S-0519 claim 27 (strike lines after all the effects of S-0102 claim 2; each end marker before its line)
-        for (marker, line) in drawn.strikes.iter().flatten().cloned() {
-            for spots in [marker, line] {
-                if !spots.is_empty() {
-                    scene.spots.push(SpotGroup {
-                        at: usize::MAX,
-                        group: glasnost_render::scene::Group::Effects,
-                        provisional: false,
-                        spots,
-                    });
-                }
-            }
+        self.counts.bolt_pixels = drawn.bolt_pixels;
+        scene.spots.extend_from_slice(&drawn.effects);
+        // spec: S-0519 claim 27 (strike lines last, omitted in route mode)
+        if !self.route_mode
+            && let Some(strikes) = &drawn.strikes
+        {
+            scene.spots.extend_from_slice(strikes);
         }
     }
 
@@ -4731,7 +4744,12 @@ impl Live {
             self.drawn_lines = Some(DrawnLines {
                 tick: now,
                 detail,
-                spots: [beams, bolts, flashes],
+                bolt_pixels: bolts.len(),
+                // spec: S-0316 claim 12 (bolts after lasers, before flashes)
+                effects: [beams, bolts, flashes]
+                    .into_iter()
+                    .filter_map(line_group)
+                    .collect(),
                 strikes: None,
             });
         }
@@ -4747,15 +4765,19 @@ impl Live {
         let over = self.rules.quirks.airstrike_line_marker_over_shroud;
         let strikes = super::strike_line::lines(&self.world, now)
             .into_iter()
-            .map(|(from, to)| {
+            .flat_map(|(from, to)| {
                 // spec: S-0519 claim 27 and F8 (one inclusive ranged draw on the unsynchronised stream per line in each drawn frame, wherever the line lies)
                 let r = cosmetic.ranged(
                     super::strike_line::DRAW.0,
                     super::strike_line::DRAW.1,
                     quirk,
                 );
-                super::strike_line::spots(from, to, super::strike_line::colour(r), over)
+                // spec: S-0519 claim 27 (each end marker before its line)
+                let (marker, line) =
+                    super::strike_line::spots(from, to, super::strike_line::colour(r), over);
+                [marker, line]
             })
+            .filter_map(line_group)
             .collect();
         drawn.strikes = Some(strikes);
     }
@@ -4779,6 +4801,7 @@ impl Live {
 
     /// Sorts the layers other than ground by the keys of S-0102 claim 5.
     fn sort_upper_layers(&mut self) {
+        self.renew_body_stamp();
         if !self.view_quirks.unsorted_upper_layers {
             // spec: S-0102 Edge cases (quirks.unsorted_upper_layers off: the other layers are sorted like the ground layer, by the keys of claim 5)
             let keys = self.upper_keys();
@@ -5140,12 +5163,11 @@ impl Live {
         anims: &BTreeMap<u32, (super::slots::Layer, Vec<Item>)>,
         particles: &BTreeMap<ObjectId, Vec<Item>>,
         mobiles: &mut BTreeMap<u32, GroundEntry>,
-        waves: &[(u32, Vec<glasnost_render::spots::Spot>)],
+        waves: &mut [(u32, Vec<Spot>)],
         own: &[(super::slots::Layer, Vec<Item>)],
         which: impl Fn(super::slots::Layer) -> bool,
     ) {
         use super::slots::Layer;
-        use glasnost_render::spots::SpotGroup;
         let mut layers: Vec<Layer> = self.layers.upper().filter(|l| which(*l)).collect();
         for &(l, _) in own {
             if which(l) && l != Layer::Ground && !layers.contains(&l) {
@@ -5161,12 +5183,12 @@ impl Live {
             layers.push(l);
             layers.sort();
         }
-        let wave_group = |scene: &mut Scene, spots: &Vec<glasnost_render::spots::Spot>| {
+        let wave_group = |scene: &mut Scene, spots: &mut Vec<Spot>| {
             scene.spots.push(SpotGroup {
                 at: scene.items.len(),
                 group: glasnost_render::scene::Group::Effects,
                 provisional: false,
-                spots: spots.clone(),
+                spots: std::mem::take(spots).into(),
             });
         };
         for layer in layers {
@@ -5185,7 +5207,7 @@ impl Live {
                 Vec::new()
             };
             for (i, e) in list.iter().enumerate() {
-                for ((_, spots), _) in waves.iter().zip(&slots).filter(|(_, s)| **s == i) {
+                for ((_, spots), _) in waves.iter_mut().zip(&slots).filter(|(_, s)| **s == i) {
                     wave_group(scene, spots);
                 }
                 match *e {
@@ -5214,7 +5236,11 @@ impl Live {
                     Entrant::Static(_) => {}
                 }
             }
-            for ((_, spots), _) in waves.iter().zip(&slots).filter(|(_, s)| **s == list.len()) {
+            for ((_, spots), _) in waves
+                .iter_mut()
+                .zip(&slots)
+                .filter(|(_, s)| **s == list.len())
+            {
                 wave_group(scene, spots);
             }
         }

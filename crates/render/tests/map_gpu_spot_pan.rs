@@ -79,7 +79,7 @@ fn readers(y: i32, xs: std::ops::Range<i32>, seed: u8) -> SpotGroup {
         at: usize::MAX,
         group: Group::Effects,
         provisional: false,
-        spots,
+        spots: spots.into(),
     }
 }
 

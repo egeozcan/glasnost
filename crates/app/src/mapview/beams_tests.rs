@@ -36,7 +36,7 @@ fn draw(spots: Vec<Spot>, w: u32, h: u32) -> Screen {
             at: usize::MAX,
             group: Group::Effects,
             provisional: false,
-            spots,
+            spots: spots.into(),
         },
         (0, 0),
     );
@@ -597,7 +597,7 @@ fn wave_pixels() {
             at: 0,
             group: Group::Effects,
             provisional: false,
-            spots,
+            spots: spots.into(),
         },
         (-10, -40),
     );

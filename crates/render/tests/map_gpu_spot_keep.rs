@@ -103,7 +103,7 @@ fn beam(seed: u8) -> SpotGroup {
         at: usize::MAX,
         group: Group::Effects,
         provisional: false,
-        spots,
+        spots: spots.into(),
     }
 }
 
@@ -128,7 +128,7 @@ fn wave() -> SpotGroup {
         at: 1,
         group: Group::Effects,
         provisional: false,
-        spots,
+        spots: spots.into(),
     }
 }
 
@@ -218,6 +218,19 @@ fn every_change_of_the_spots_draws_anew() {
     let origin = (3, 2);
     let (mut last, differing, _) = draw(&device, &queue, &mut r, &s, origin, &shown);
     assert_eq!(differing, 0, "first frame");
+    // A regenerated group can still have exactly the same pixels. Keep
+    // its runs, then detect even a one-spot edit to the new allocation.
+    s.spots[0] = beam(90);
+    let (same, differing, stats) = draw(&device, &queue, &mut r, &s, origin, &shown);
+    assert_eq!(differing, 0);
+    assert_eq!((stats.uploads, stats.upload_bytes), (0, 0));
+    assert_eq!(same, last);
+    // design: perf (#552). The scene was the only owner before drawing.
+    // Keeping the old equal buffer would repeat the pixel scan next frame.
+    assert!(
+        std::sync::Arc::strong_count(&s.spots[0].spots) > 1,
+        "the layout adopted the regenerated pixels"
+    );
     let mut step = |s: &Scene, filter: &Filter, what: &str| {
         let (px, differing, _) = draw(&device, &queue, &mut r, s, origin, filter);
         assert_eq!(differing, 0, "{what}: as the CPU draws it");
@@ -232,10 +245,11 @@ fn every_change_of_the_spots_draws_anew() {
     // One spot's colour, at the same count and places.
     // (The flash of step k is spot 7k + 6; no later spot of the beam
     // covers it.)
-    s.spots[0].spots[7 * 10 + 6].kind = SpotKind::Flash { rgb: [10, 250, 10] };
+    std::sync::Arc::make_mut(&mut s.spots[0].spots)[7 * 10 + 6].kind =
+        SpotKind::Flash { rgb: [10, 250, 10] };
     step(&s, &shown, "one colour");
     // One spot moved, to a pixel of the ground alone.
-    s.spots[0].spots[7 * 30 + 6].y -= 1;
+    std::sync::Arc::make_mut(&mut s.spots[0].spots)[7 * 30 + 6].y -= 1;
     step(&s, &shown, "one place");
     // A group more, between the items.
     s.spots.insert(0, wave());
