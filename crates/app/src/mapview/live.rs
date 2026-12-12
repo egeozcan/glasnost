@@ -24,6 +24,7 @@ use glasnost_map::CellXY;
 use glasnost_map::terrain::land;
 use glasnost_render::projection::project_lifted;
 use glasnost_render::scene::{Item, Scene};
+use glasnost_render::spots::{Spot, SpotGroup};
 use glasnost_render::voxel;
 use glasnost_sim::combat::effects::Effect;
 use glasnost_sim::orders::{self, Order};
@@ -391,15 +392,21 @@ pub struct InputReport {
 struct DrawnLines {
     tick: i32,
     detail: u8,
-    spots: [Vec<glasnost_render::spots::Spot>; 3],
-    strikes: Option<StrikeSpots>,
+    effects: Vec<SpotGroup>,
+    bolt_pixels: usize,
+    strikes: Option<Vec<SpotGroup>>,
 }
 
-/// The strike lines' end markers and lines of a drawn frame.
-type StrikeSpots = Vec<(
-    Vec<glasnost_render::spots::Spot>,
-    Vec<glasnost_render::spots::Spot>,
-)>;
+/// spec: S-0102 claim 2 and S-0519 claim 27 (after all layers and status extras).
+/// design: perf (#552). Move the vector into shared storage once per drawing.
+fn line_group(spots: Vec<Spot>) -> Option<SpotGroup> {
+    (!spots.is_empty()).then(|| SpotGroup {
+        at: usize::MAX,
+        group: glasnost_render::scene::Group::Effects,
+        provisional: false,
+        spots: spots.into(),
+    })
+}
 
 /// One changed overlay cell's drawings, kept with the cell they were drawn
 /// from (design: render (#147)).
@@ -4592,7 +4599,7 @@ impl Live {
         particle_items.extend(self.piece_items(inputs, scene));
         self.laps.anims += self.lap_end(&mut lap);
         scene.spots.clear();
-        let waves = self.lines.wave_spots(self.shown_tick(), self.rules.mode);
+        let mut waves = self.lines.wave_spots(self.shown_tick(), self.rules.mode);
         // spec: S-0102 claims 1 and 7 (underground and surface before the ground layer, air and
         // top after it; each unsorted)
         self.draw_layers(
@@ -4600,7 +4607,7 @@ impl Live {
             &anim_items,
             &particle_items,
             &mut by_code,
-            &[],
+            &mut [],
             &own_layered,
             |l| l < super::slots::Layer::Ground,
         );
@@ -4641,7 +4648,7 @@ impl Live {
             &anim_items,
             &particle_items,
             &mut by_code,
-            &waves,
+            &mut waves,
             &own_layered,
             |l| l > super::slots::Layer::Ground,
         );
@@ -4660,40 +4667,17 @@ impl Live {
     /// (S-0102 claim 2): lasers first, then beam flashes (S-0514 claim 26),
     /// then the strike lines (S-0519 claim 27).
     fn draw_lines(&mut self, inputs: &Inputs, scene: &mut Scene) {
-        use glasnost_render::spots::SpotGroup;
         self.take_line_draws(inputs);
         let Some(drawn) = self.drawn_lines.as_ref() else {
             return;
         };
-        self.counts.bolt_pixels = drawn.spots[1].len();
-        // spec: S-0316 claim 12 (in the effects group after lasers, before trails and beam flashes)
-        for spots in drawn.spots.iter().cloned() {
-            if !spots.is_empty() {
-                // spec: S-0102 claim 2 (beam effects after all five layers and after the status extras)
-                scene.spots.push(SpotGroup {
-                    at: usize::MAX,
-                    group: glasnost_render::scene::Group::Effects,
-                    provisional: false,
-                    spots,
-                });
-            }
-        }
-        if self.route_mode {
-            // spec: S-0519 claim 27 (no strike line while the local player is in route mode)
-            return;
-        }
-        // spec: S-0519 claim 27 (strike lines after all the effects of S-0102 claim 2; each end marker before its line)
-        for (marker, line) in drawn.strikes.iter().flatten().cloned() {
-            for spots in [marker, line] {
-                if !spots.is_empty() {
-                    scene.spots.push(SpotGroup {
-                        at: usize::MAX,
-                        group: glasnost_render::scene::Group::Effects,
-                        provisional: false,
-                        spots,
-                    });
-                }
-            }
+        self.counts.bolt_pixels = drawn.bolt_pixels;
+        scene.spots.extend_from_slice(&drawn.effects);
+        // spec: S-0519 claim 27 (strike lines last, omitted in route mode)
+        if !self.route_mode
+            && let Some(strikes) = &drawn.strikes
+        {
+            scene.spots.extend_from_slice(strikes);
         }
     }
 
@@ -4731,7 +4715,12 @@ impl Live {
             self.drawn_lines = Some(DrawnLines {
                 tick: now,
                 detail,
-                spots: [beams, bolts, flashes],
+                bolt_pixels: bolts.len(),
+                // spec: S-0316 claim 12 (bolts after lasers, before flashes)
+                effects: [beams, bolts, flashes]
+                    .into_iter()
+                    .filter_map(line_group)
+                    .collect(),
                 strikes: None,
             });
         }
@@ -4747,15 +4736,19 @@ impl Live {
         let over = self.rules.quirks.airstrike_line_marker_over_shroud;
         let strikes = super::strike_line::lines(&self.world, now)
             .into_iter()
-            .map(|(from, to)| {
+            .flat_map(|(from, to)| {
                 // spec: S-0519 claim 27 and F8 (one inclusive ranged draw on the unsynchronised stream per line in each drawn frame, wherever the line lies)
                 let r = cosmetic.ranged(
                     super::strike_line::DRAW.0,
                     super::strike_line::DRAW.1,
                     quirk,
                 );
-                super::strike_line::spots(from, to, super::strike_line::colour(r), over)
+                // spec: S-0519 claim 27 (each end marker before its line)
+                let (marker, line) =
+                    super::strike_line::spots(from, to, super::strike_line::colour(r), over);
+                [marker, line]
             })
+            .filter_map(line_group)
             .collect();
         drawn.strikes = Some(strikes);
     }
@@ -5140,12 +5133,11 @@ impl Live {
         anims: &BTreeMap<u32, (super::slots::Layer, Vec<Item>)>,
         particles: &BTreeMap<ObjectId, Vec<Item>>,
         mobiles: &mut BTreeMap<u32, GroundEntry>,
-        waves: &[(u32, Vec<glasnost_render::spots::Spot>)],
+        waves: &mut [(u32, Vec<Spot>)],
         own: &[(super::slots::Layer, Vec<Item>)],
         which: impl Fn(super::slots::Layer) -> bool,
     ) {
         use super::slots::Layer;
-        use glasnost_render::spots::SpotGroup;
         let mut layers: Vec<Layer> = self.layers.upper().filter(|l| which(*l)).collect();
         for &(l, _) in own {
             if which(l) && l != Layer::Ground && !layers.contains(&l) {
@@ -5161,12 +5153,12 @@ impl Live {
             layers.push(l);
             layers.sort();
         }
-        let wave_group = |scene: &mut Scene, spots: &Vec<glasnost_render::spots::Spot>| {
+        let wave_group = |scene: &mut Scene, spots: &mut Vec<Spot>| {
             scene.spots.push(SpotGroup {
                 at: scene.items.len(),
                 group: glasnost_render::scene::Group::Effects,
                 provisional: false,
-                spots: spots.clone(),
+                spots: std::mem::take(spots).into(),
             });
         };
         for layer in layers {
@@ -5185,7 +5177,7 @@ impl Live {
                 Vec::new()
             };
             for (i, e) in list.iter().enumerate() {
-                for ((_, spots), _) in waves.iter().zip(&slots).filter(|(_, s)| **s == i) {
+                for ((_, spots), _) in waves.iter_mut().zip(&slots).filter(|(_, s)| **s == i) {
                     wave_group(scene, spots);
                 }
                 match *e {
@@ -5214,7 +5206,11 @@ impl Live {
                     Entrant::Static(_) => {}
                 }
             }
-            for ((_, spots), _) in waves.iter().zip(&slots).filter(|(_, s)| **s == list.len()) {
+            for ((_, spots), _) in waves
+                .iter_mut()
+                .zip(&slots)
+                .filter(|(_, s)| **s == list.len())
+            {
                 wave_group(scene, spots);
             }
         }

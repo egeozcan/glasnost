@@ -17,6 +17,8 @@
 //! claim 26, F7: an engine that keeps 8-bit channels packs to the same
 //! hi-colour pixel; the display path here keeps the expanded channels).
 
+use std::sync::Arc;
+
 use bytemuck::{Pod, Zeroable};
 use wgpu::util::DeviceExt;
 
@@ -2053,7 +2055,7 @@ impl PixelMarks {
 #[derive(Default)]
 struct GroupEntry {
     /// Its spots.
-    held: Vec<Spot>,
+    held: Option<Arc<Vec<Spot>>>,
     /// The world rectangle of its pixels.
     cover: Option<WorldRect>,
     /// Its runs in [`SpotLayout::batches`], once laid out.
@@ -2110,11 +2112,23 @@ impl SpotLayout {
         self.entries
             .resize_with(scene.spots.len(), GroupEntry::default);
         for (e, g) in self.entries.iter_mut().zip(&scene.spots) {
-            if e.held == g.spots {
+            // design: perf (#552). Holding a strong reference makes identity
+            // an exact test, including across scene changes. A new drawing
+            // can have the same pixels. Compare it once and adopt its handle
+            // even then, so subsequent frames skip the comparison.
+            if e.held
+                .as_ref()
+                .is_some_and(|held| Arc::ptr_eq(held, &g.spots))
+            {
+                continue;
+            }
+            if e.held
+                .replace(g.spots.clone())
+                .is_some_and(|held| held == g.spots)
+            {
                 continue;
             }
             dropped += instances_of(&e.laid);
-            e.held.clone_from(&g.spots);
             e.cover = g.spots.iter().fold(None, |mut r, s| {
                 widen(&mut r, s.x, s.y);
                 r

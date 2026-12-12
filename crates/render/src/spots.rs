@@ -97,8 +97,10 @@ pub struct SpotGroup {
     pub group: Group,
     /// Whether the drawing rests on a provisional choice (a spec request).
     pub provisional: bool,
-    /// The pixels, in drawing order.
-    pub spots: Vec<Spot>,
+    /// The pixels in drawing order, shared with the live frame and the GPU
+    /// layout. Use [`std::sync::Arc::make_mut`] to edit them. A layout
+    /// holding the previous pixels then sees a distinct allocation (#552).
+    pub spots: std::sync::Arc<Vec<Spot>>,
 }
 
 /// The magnetic wave's view-edge margin (S-0607 claim 25: not drawn within
@@ -287,7 +289,7 @@ pub fn apply(frame: &mut Frame, group: &SpotGroup, origin: (i32, i32)) {
         .collect();
     let mut sources = sources.into_iter();
     let w = frame.width as i32;
-    for s in &group.spots {
+    for s in group.spots.iter() {
         let Some((x, y)) = pixel(frame, s, origin) else {
             continue;
         };
@@ -356,7 +358,7 @@ mod tests {
             at: 0,
             group: Group::Effects,
             provisional: false,
-            spots,
+            spots: spots.into(),
         }
     }
 

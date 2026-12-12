@@ -513,11 +513,20 @@ fn the_strike_line_hides_in_route_mode_entered_between_ticks() {
         live.step();
         live.redraw(inputs, scene);
         let shown = snap(live, scene);
+        let groups = scene.spots.clone();
         live.route_mode = true;
         live.redraw(inputs, scene);
         let held = snap(live, scene);
         live.route_mode = false;
         live.redraw(inputs, scene);
+        assert_eq!(groups.len(), scene.spots.len());
+        assert!(
+            groups
+                .iter()
+                .zip(&scene.spots)
+                .all(|(a, b)| Arc::ptr_eq(&a.spots, &b.spots)),
+            "leaving route mode shares the same line pixels"
+        );
         vec![shown, held, snap(live, scene)]
     });
     for [shown, held, again] in frames.as_chunks::<3>().0 {

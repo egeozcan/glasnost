@@ -5462,6 +5462,10 @@ fn a_redraw_without_a_tick_keeps_the_bolt_shape() {
     live.redraw(&inputs, &mut scene);
     let again = beam_groups(&scene).into_iter().cloned().collect::<Vec<_>>();
     assert_eq!(first, again, "no new draws without a drawn frame");
+    assert!(
+        std::sync::Arc::ptr_eq(&first[0].spots, &again[0].spots),
+        "a repeated redraw shares the bolt pixels"
+    );
     // The next tick's drawn frame draws it anew.
     live.step();
     live.redraw(&inputs, &mut scene);

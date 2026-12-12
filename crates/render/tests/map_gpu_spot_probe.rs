@@ -100,7 +100,7 @@ fn beam(b: i32, seed: i32) -> SpotGroup {
         at: usize::MAX,
         group: Group::Effects,
         provisional: false,
-        spots,
+        spots: spots.into(),
     }
 }
 

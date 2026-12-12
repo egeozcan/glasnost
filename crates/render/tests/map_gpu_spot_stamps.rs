@@ -78,7 +78,8 @@ fn readers(y: i32, xs: std::ops::Range<i32>, seed: i32) -> SpotGroup {
                     rgb: [(x * 37 + seed) as u8, (x * 11) as u8, (seed * 50) as u8],
                 },
             })
-            .collect(),
+            .collect::<Vec<_>>()
+            .into(),
     }
 }
 
