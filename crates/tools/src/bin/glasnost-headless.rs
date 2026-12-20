@@ -77,6 +77,11 @@
 //!   house's think timed against the tick's step; writes a summary and the
 //!   state hashes to the git-ignored `local-lane/ai-issues/b2/bench/` (or
 //!   `out=`).
+//! - `glasnost-headless dm-tournament [key=value …]`: the Deathmatch
+//!   tournament (`dm_tournament`): free-for-alls of computer plans on the
+//!   synthetic fixture or, with `game=install` and `GLASNOST_GAME_DIR`
+//!   set, on the install's maps; `dm-tournament list` lists the install's
+//!   maps with their start counts.
 //! - `glasnost-headless ai-tournament [key=value …]`: the AI tournament
 //!   (#449, `glasnost_tools::ai_tournament`): a round robin of (script,
 //!   difficulty) entrants over seeds, grounds, starts and sides, rated by
@@ -104,8 +109,8 @@ use std::process::ExitCode;
 use glasnost_sim::save::Replay;
 use glasnost_tools::local_lane::GAME_DIR_VAR;
 use glasnost_tools::{
-    ai_bench, ai_tournament, arena, desync, headless, net_client, oracle, path_report, siege_watch,
-    skirmish_lane, soak, tick_bench, trigger_lane,
+    ai_bench, ai_tournament, arena, desync, dm_tournament, headless, net_client, oracle,
+    path_report, siege_watch, skirmish_lane, soak, tick_bench, trigger_lane,
 };
 
 fn arg<T: std::str::FromStr>(args: &[String], i: usize, default: T) -> T {
@@ -446,6 +451,36 @@ fn main() -> ExitCode {
                 }
                 Err(e) => {
                     eprintln!("glasnost-headless ai-tournament: {e}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        Some("dm-tournament") => {
+            let dir = std::env::var_os(GAME_DIR_VAR).map(std::path::PathBuf::from);
+            let r = if args.get(1).map(String::as_str) == Some("list") {
+                match &dir {
+                    Some(d) => dm_tournament::list(d),
+                    None => Err(format!("list needs {GAME_DIR_VAR}")),
+                }
+            } else {
+                match dm_tournament::Options::parse(&args[1..]) {
+                    Ok(o) => dm_tournament::run(&o, dir.as_deref()),
+                    Err(e) => {
+                        eprintln!(
+                            "glasnost-headless dm-tournament: {e}\nusage: glasnost-headless {}",
+                            dm_tournament::USAGE
+                        );
+                        return ExitCode::from(2);
+                    }
+                }
+            };
+            match r {
+                Ok(report) => {
+                    print!("{report}");
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("glasnost-headless dm-tournament: {e}");
                     ExitCode::FAILURE
                 }
             }
