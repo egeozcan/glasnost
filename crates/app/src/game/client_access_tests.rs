@@ -333,12 +333,12 @@ fn targets_hit_at_every_scale() {
 #[test]
 fn a_scale_too_large_is_lowered_and_named() {
     let mut c = client((1024, 768), 300);
-    assert_eq!(c.ui_scale().percent, 160);
+    assert_eq!(c.ui_scale().percent, 100);
     let r = c.menu_targets.rect_of(&MenuHit::Settings).unwrap();
     click(&mut c, r);
     let (list, _) = c.frame();
     assert!(
-        list.texts().contains(&"300% (160% fits)"),
+        list.texts().contains(&"300% (100% fits)"),
         "{:?}",
         list.texts()
     );

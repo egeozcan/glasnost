@@ -125,14 +125,18 @@ impl Scale {
     }
 
     /// The scale `percent` gives on a screen of `size`, lowered so that the
-    /// logical screen keeps at least [`MIN_UI`] (and never below 100). The
+    /// logical screen keeps at least [`MIN_UI`] (and never below 100). A
+    /// lowered scale is a whole multiple of 100, so every logical pixel,
+    /// and so every glyph pixel, covers the same number of screen pixels:
+    /// a fractional fit scales the bitmap font unevenly. The
     /// logical screen covers the whole screen with its right edge on the
     /// screen's right edge; part of a logical pixel may pass the left and
     /// bottom edges.
     pub fn fit(percent: i32, size: (i32, i32)) -> Self {
         let (w, h) = (size.0.max(1), size.1.max(1));
         let cap = (w * 100 / MIN_UI.0).min(h * 100 / MIN_UI.1);
-        let p = percent.min(cap).max(100);
+        // design: readable text and display scale (lead's request 2026-11-10): a lowered scale snaps down to a whole factor so text stays even
+        let p = if percent <= cap { percent } else { cap / 100 * 100 }.max(100);
         let ui = (ceil_div(w * 100, p), ceil_div(h * 100, p));
         Self {
             percent: p,
@@ -214,9 +218,13 @@ mod tests {
 
     #[test]
     fn a_scale_too_large_for_the_screen_is_lowered() {
-        assert_eq!(Scale::fit(300, (1024, 768)).percent, 160);
+        assert_eq!(Scale::fit(300, (1024, 768)).percent, 100);
+        assert_eq!(Scale::fit(300, (1920, 1080)).percent, 200);
         assert_eq!(Scale::fit(200, (1280, 960)).percent, 200);
-        assert_eq!(Scale::fit(200, (800, 600)).percent, 125);
+        assert_eq!(Scale::fit(200, (800, 600)).percent, 100);
+        assert_eq!(Scale::fit(200, (1011, 741)).percent, 100);
+        // A chosen fractional size that fits is kept as chosen.
+        assert_eq!(Scale::fit(150, (1280, 960)).percent, 150);
         assert_eq!(Scale::fit(150, (320, 200)).percent, 100);
         assert!(Scale::fit(100, (800, 600)).is_one());
         assert_eq!(Scale::fit(100, (800, 600)), Scale::one((800, 600)));
