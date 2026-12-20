@@ -578,3 +578,85 @@ fn builder_drives_back_along_a_spit_to_deploy() {
         && o.pos.cell().x < start.x));
     assert!(dm::armies(&g.world)[0].total() > 0);
 }
+
+/// A game past the bell with these armies of `WALKER`s, `(dx, dy)` from
+/// each house's home, played by no computer; stepped to a tick where house
+/// A's plan thinks.
+fn armies_at_bell(a: &[(i32, i32)], b: &[(i32, i32)]) -> Game {
+    let mut g = game(0, false, [false, false]);
+    for (h, cells) in [(A, a), (B, b)] {
+        let home = dm::commander(&g.world, h).unwrap().home.unwrap();
+        for &(dx, dy) in cells {
+            let c = CellXY::new(home.x + dx, home.y + dy);
+            testkit::spawn(&mut g.world, Kind::Infantry, "WALKER", h.0, c, 0);
+        }
+    }
+    g.world.tick = dm::BELL - 1;
+    g.step();
+    while !glasnost_ai::scripted::thinks_at(A, g.world.tick) {
+        g.step();
+    }
+    g
+}
+
+/// The cells house A's plan sends its units to now.
+fn plan_moves(g: &Game) -> Vec<CellXY> {
+    glasnost_ai::deathmatch::think_as(&g.world, A, 0, glasnost_ai::deathmatch::DEFAULT)
+        .into_iter()
+        .filter_map(|o| match o {
+            Order::Behaviour {
+                dest: Some(Target::Cell(c)),
+                ..
+            } => Some(c),
+            _ => None,
+        })
+        .collect()
+}
+
+fn line(n: i32, dx: i32) -> Vec<(i32, i32)> {
+    (0..n).map(|y| (dx, y - n / 2)).collect()
+}
+
+#[test]
+fn the_plan_holds_home_against_a_stronger_rival_then_strikes_when_ahead() {
+    // Three against six across the map: stay.
+    let g = armies_at_bell(&line(3, 0), &line(6, 0));
+    assert_eq!(plan_moves(&g), Vec::<CellXY>::new());
+    // Twelve against six: go for them, every unit.
+    let g = armies_at_bell(&line(12, 0), &line(6, 0));
+    let home_b = dm::commander(&g.world, B).unwrap().home.unwrap();
+    let moves = plan_moves(&g);
+    assert_eq!(moves.len(), 12);
+    assert!(
+        moves.iter().all(|c| (c.x - home_b.x).abs() <= 2),
+        "{moves:?}"
+    );
+}
+
+#[test]
+fn the_plan_strikes_what_comes_home_and_strikes_out_once_the_hold_ends() {
+    // A rival unit at home is hit, though the rival is stronger.
+    let mut g = armies_at_bell(&line(3, 0), &line(6, 0));
+    let home = dm::commander(&g.world, A).unwrap().home.unwrap();
+    let intruder = CellXY::new(home.x + 2, home.y);
+    testkit::spawn(&mut g.world, Kind::Infantry, "WALKER", 1, intruder, 0);
+    let moves = plan_moves(&g);
+    assert_eq!(moves.len(), 3);
+    assert!(moves.iter().all(|&c| c == intruder), "{moves:?}");
+    // Once the default plan's hold after the bell runs out, out it goes.
+    use glasnost_ai::deathmatch::{DEFAULT, Strategy, Tactic};
+    let Strategy::Tuned(k) = DEFAULT else {
+        panic!("the default is the tuned plan")
+    };
+    let Tactic::Patient(p) = k.tactic else {
+        panic!("the default plan is patient")
+    };
+    let mut g = armies_at_bell(&line(3, 0), &line(6, 0));
+    assert_eq!(plan_moves(&g), Vec::<CellXY>::new());
+    while g.world.tick < dm::BELL + p.hold * dm::SECOND
+        || !glasnost_ai::scripted::thinks_at(A, g.world.tick)
+    {
+        g.world.tick += 1;
+    }
+    assert_eq!(plan_moves(&g).len(), 3);
+}

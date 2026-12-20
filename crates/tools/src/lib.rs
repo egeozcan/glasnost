@@ -19,6 +19,7 @@ pub mod ai_bench;
 pub mod ai_tournament;
 pub mod arena;
 pub mod desync;
+pub mod dm_tournament;
 pub mod headless;
 pub mod inspect;
 pub mod local_lane;

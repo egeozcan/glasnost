@@ -1,4 +1,4 @@
-//! Our Deathmatch opponent. All memory needed for the plan is public
+//! The first Deathmatch plan, kept as it shipped. All memory needed for the plan is public
 //! (clock, last-call intelligence) or the house's own base and queues.
 //! As in skirmish, even placement and the opening deploy go through orders.
 
@@ -189,7 +189,7 @@ pub(crate) fn think(w: &World, h: HouseId, seed: u32) -> Vec<Order> {
     out
 }
 
-fn deploy_order(w: &World, h: HouseId, actor: ObjectId) -> Option<Order> {
+pub(super) fn deploy_order(w: &World, h: HouseId, actor: ObjectId) -> Option<Order> {
     let o = w.obj(actor)?;
     if !idle(w, actor) {
         return None;
@@ -223,7 +223,7 @@ fn deploy_order(w: &World, h: HouseId, actor: ObjectId) -> Option<Order> {
     })
 }
 
-fn hunt(w: &World, script: &Script) -> Vec<Order> {
+pub(super) fn hunt(w: &World, script: &Script) -> Vec<Order> {
     let targets = script.seen_enemies_where(w, |o| dm::fighter(w, o));
     let mut out = Vec::new();
     let mut near = std::collections::BTreeMap::new();
