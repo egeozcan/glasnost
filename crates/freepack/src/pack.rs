@@ -134,6 +134,7 @@ fn building(
     // Hurt, it stands among its own rubble.
     let wreck = |k: f32| {
         let mut m = at_rest.clone();
+        lens.wound(&mut m, (k * 10.0 - 3.0) as usize, seed);
         rubble(&mut m, size, k, seed);
         lens.body(&m).scorched(k, seed)
     };

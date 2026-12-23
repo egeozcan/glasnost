@@ -92,7 +92,7 @@ impl Style {
                 dark: mat(0.08, 0.06, 0.05),
             },
             Style::Choir => Look {
-                wall: mat(0.34, 0.21, 0.50).with(Pattern::Mottle(0.13)),
+                wall: mat(0.37, 0.22, 0.54).with(Pattern::Flesh(0.17)),
                 roof: mat(0.27, 0.50, 0.30).with(Pattern::Mottle(0.12)),
                 trim: mat(0.68, 0.62, 0.44).with(Pattern::Ribs(0.09)),
                 floor: mat(0.30, 0.27, 0.24).with(Pattern::Mottle(0.22)),
@@ -1253,6 +1253,8 @@ fn choir(m: &mut Model, role: Role, turn: f32) {
     let (w, h) = role.size();
     let (cx, cy) = (w as f32 / 2.0, h as f32 / 2.0);
     let sway = 0.05 * turn.sin();
+    // The owner's colour, as living skin.
+    let skin = HOUSE.with(Pattern::Flesh(0.17));
     let bone = mat(0.80, 0.74, 0.56);
     let leaf = mat(0.24, 0.48, 0.22).with(Pattern::Mottle(0.09));
     let roots = |m: &mut Model| {
@@ -1392,7 +1394,7 @@ fn choir(m: &mut Model, role: Role, turn: f32) {
                     ],
                     0.15,
                     0.07,
-                    HOUSE,
+                    skin,
                 );
                 m.cone(
                     p + V(0.34, 0.0, 0.10).yaw(a),
@@ -1405,7 +1407,7 @@ fn choir(m: &mut Model, role: Role, turn: f32) {
             m.ball(V(1.35, 1.35, 1.46), V(0.18, 0.18, 0.16), k.light);
             // A younger pod leans against it, tied by a root arch.
             pod(m, 0.62, 1.95, 0.46, 0.80);
-            m.ball(V(0.62, 1.95, 0.86), V(0.16, 0.16, 0.10), HOUSE);
+            m.ball(V(0.62, 1.95, 0.86), V(0.16, 0.16, 0.10), skin);
             limb(
                 m,
                 &[V(2.05, 0.55, 0.0), V(2.0, 0.75, 0.95), V(1.65, 1.05, 1.25)],
@@ -1445,11 +1447,7 @@ fn choir(m: &mut Model, role: Role, turn: f32) {
                 m.cone(p, p + V(-0.20, -0.14, 0.20), 0.07, 0.008, bone);
             }
             let beat = 1.0 + 0.7 * sway;
-            m.ball(
-                V(1.10, 1.10, 0.92),
-                V(0.36 * beat, 0.36 * beat, 0.42),
-                HOUSE,
-            );
+            m.ball(V(1.10, 1.10, 0.92), V(0.36 * beat, 0.36 * beat, 0.42), skin);
             m.ball(V(0.92, 1.26, 1.02), V(0.20, 0.20, 0.24), k.wall);
             m.ball(V(1.28, 1.16, 0.76), V(0.17, 0.17, 0.19), k.light);
             for (x, y) in [(1.72, 0.70), (0.72, 1.74), (1.62, 1.62)] {
@@ -1479,7 +1477,7 @@ fn choir(m: &mut Model, role: Role, turn: f32) {
                 &[V(0.85, 0.9, 0.95), V(0.45, 1.45, 1.05), V(0.65, 2.0, 0.65)],
                 0.14,
                 0.12,
-                HOUSE,
+                skin,
             );
             limb(
                 m,
@@ -1488,18 +1486,24 @@ fn choir(m: &mut Model, role: Role, turn: f32) {
                 0.13,
                 k.wall,
             );
-            m.cone(V(2.25, 1.35, 0.95), V(2.32, 1.5, 0.62), 0.13, 0.26, HOUSE);
+            m.cone(V(2.25, 1.35, 0.95), V(2.32, 1.5, 0.62), 0.13, 0.26, skin);
             m.ball(V(2.3, 1.5, 0.0), V(0.62, 0.52, 0.11), bone);
             m.ball(V(2.3, 1.5, 0.05), V(0.50, 0.40, 0.09), k.dark);
-            for i in 0..4 {
-                let y = 0.45 + i as f32 * 0.24;
-                limb(
-                    m,
-                    &[V(0.12, y, 0.0), V(0.35, y, 0.95), V(1.0, y, 1.08)],
-                    0.05,
-                    0.03,
-                    bone,
-                );
+            // Ribs grown round the great stomach.
+            for i in 0..5 {
+                let y = -0.76 + i as f32 * 0.36;
+                let k = (1.0f32 - y * y).sqrt() * 1.03;
+                let rib: Vec<V> = (0..8)
+                    .map(|j| {
+                        let a = 0.25 + j as f32 * 0.31;
+                        V(
+                            0.85 + 0.70 * k * a.cos(),
+                            0.80 + 0.62 * y,
+                            0.30 + 0.72 * k * a.sin(),
+                        )
+                    })
+                    .collect();
+                limb(m, &rib, 0.022, 0.060, bone);
             }
             crystals(m, V(1.55, 2.15, 0.05), 0.5, ORE, 12);
             m.vent(V(0.80, 2.18, 0.65), 0.9);
@@ -1523,7 +1527,7 @@ fn choir(m: &mut Model, role: Role, turn: f32) {
                 m.ball(
                     V(x, y, s * 0.7),
                     V(s, s, s * 1.35),
-                    if i % 2 == 0 { HOUSE } else { bone },
+                    if i % 2 == 0 { skin } else { bone },
                 );
                 m.ball(
                     V(x + s * 0.4, y + s * 0.4, s * 1.1),
@@ -1581,7 +1585,7 @@ fn choir(m: &mut Model, role: Role, turn: f32) {
             }
             for i in 0..4 {
                 let x = 0.68 + i as f32 * 0.46;
-                m.cone(V(x, 1.5, 1.15), V(x - 0.12, 1.5, 1.62), 0.12, 0.01, HOUSE);
+                m.cone(V(x, 1.5, 1.15), V(x - 0.12, 1.5, 1.62), 0.12, 0.01, skin);
             }
             ring(
                 m,
@@ -1589,7 +1593,7 @@ fn choir(m: &mut Model, role: Role, turn: f32) {
                 (Y, V(0.0, 0.0, 0.92)),
                 0.56,
                 0.09,
-                HOUSE,
+                skin,
             );
             m.ball(V(2.28, 1.5, 0.32), V(0.14, 0.50, 0.46), k.dark);
             m.ball(V(2.6, 1.5, 0.0), V(0.30, 0.42, 0.06), k.light);
@@ -1622,7 +1626,7 @@ fn choir(m: &mut Model, role: Role, turn: f32) {
                     ],
                     0.09,
                     0.05,
-                    HOUSE,
+                    skin,
                 );
             }
             m.cone(c, c + d.times(0.26), 0.10, 0.40, k.wall);
@@ -1653,12 +1657,12 @@ fn choir(m: &mut Model, role: Role, turn: f32) {
                     bone,
                 );
             }
-            m.ball(V(1.0, 1.0, 1.60), V(0.16, 0.16, 0.20), HOUSE);
+            m.ball(V(1.0, 1.0, 1.60), V(0.16, 0.16, 0.20), skin);
             for (x, y) in [(0.35, 1.55), (1.6, 0.42)] {
                 m.ball(V(x, y, 0.22), V(0.24, 0.24, 0.34), k.wall);
                 m.ball(V(x, y, 0.5), V(0.13, 0.13, 0.14), k.light);
             }
-            m.ball(V(1.0, 1.0, 0.1), V(0.62, 0.62, 0.12), HOUSE);
+            m.ball(V(1.0, 1.0, 0.1), V(0.62, 0.62, 0.12), skin);
         }
         Role::Pad => {
             roots(m);
@@ -1683,7 +1687,7 @@ fn choir(m: &mut Model, role: Role, turn: f32) {
                     bone,
                 );
             }
-            ring(m, V(1.0, 1.0, 0.17), (X, Y), 0.80, 0.05, HOUSE);
+            ring(m, V(1.0, 1.0, 0.17), (X, Y), 0.80, 0.05, skin);
             for i in 0..8 {
                 let a = i as f32 * 0.7854;
                 m.rod(
@@ -1729,7 +1733,7 @@ fn choir(m: &mut Model, role: Role, turn: f32) {
                     ],
                     0.14,
                     0.03,
-                    HOUSE,
+                    skin,
                 );
             }
             for i in 0..4 {
@@ -1780,7 +1784,7 @@ fn choir(m: &mut Model, role: Role, turn: f32) {
                     &[c, c + V(0.36, 0.0, -0.12).yaw(a), e],
                     0.07,
                     0.03,
-                    if i % 2 == 0 { HOUSE } else { bone },
+                    if i % 2 == 0 { skin } else { bone },
                 );
                 m.ball(e, V(0.06, 0.06, 0.06), k.light);
             }
@@ -1805,7 +1809,7 @@ fn choir(m: &mut Model, role: Role, turn: f32) {
                     );
                 }
                 m.ball(V(0.5, 0.5, 0.20), V(0.27, 0.27, 0.20), k.wall);
-                ring(m, V(0.5, 0.5, 0.36), (X, Y), 0.20, 0.045, HOUSE);
+                ring(m, V(0.5, 0.5, 0.36), (X, Y), 0.20, 0.045, skin);
                 for i in 0..6 {
                     let a = i as f32 * 1.0472 + 0.4;
                     let p = V(0.5, 0.5, 0.0) + V(0.36, 0.0, 0.10).yaw(a);
@@ -1832,7 +1836,7 @@ fn choir(m: &mut Model, role: Role, turn: f32) {
                     m.ball(
                         q,
                         V(0.15, 0.15, 0.035),
-                        if i % 2 == 0 { HOUSE } else { leaf },
+                        if i % 2 == 0 { skin } else { leaf },
                     );
                 }
                 m.ball(V(0.80, 0.80, 0.12), V(0.07, 0.07, 0.08), k.light);
@@ -1852,7 +1856,7 @@ fn choir(m: &mut Model, role: Role, turn: f32) {
                 0.09,
                 leaf,
             );
-            m.ball(V(0.66, 0.70, 1.22), V(0.25, 0.25, 0.22), HOUSE);
+            m.ball(V(0.66, 0.70, 1.22), V(0.25, 0.25, 0.22), skin);
             m.ball(V(0.80, 0.86, 1.18), V(0.13, 0.13, 0.13), k.light);
             for i in 0..3 {
                 let a = i as f32 * 0.7 + 0.1;
@@ -1886,7 +1890,7 @@ fn choir(m: &mut Model, role: Role, turn: f32) {
                         &[c, c + V(r * 0.75, 0.0, 0.12).yaw(a), e],
                         s * 0.72,
                         s * 0.30,
-                        if n == 8 && i % 2 == 1 { k.wall } else { HOUSE },
+                        if n == 8 && i % 2 == 1 { k.wall } else { skin },
                     );
                     m.cone(e, e + V(0.14, 0.0, -0.10).yaw(a), s * 0.28, 0.008, bone);
                 }
@@ -1913,7 +1917,7 @@ fn choir(m: &mut Model, role: Role, turn: f32) {
                 );
             }
             m.ball(V(1.0, 1.0, 1.25), V(0.55, 0.55, 0.52), k.wall);
-            m.ball(V(1.0, 1.0, 1.25), V(0.57, 0.57, 0.10), HOUSE);
+            m.ball(V(1.0, 1.0, 1.25), V(0.57, 0.57, 0.10), skin);
             let d = V(0.55, 0.62, 0.42).yaw(0.4 * turn.sin()).unit();
             m.ball(V(1.0, 1.0, 1.25) + d.times(0.30), V(0.32, 0.32, 0.32), bone);
             m.ball(
@@ -1933,7 +1937,7 @@ fn choir(m: &mut Model, role: Role, turn: f32) {
             crystals(m, V(1.05, 1.05, 0.1), 0.75, ORE, 21);
             crystals(m, V(0.6, 1.5, 0.05), 0.4, ORE, 4);
             ring(m, V(1.05, 1.05, 0.08), (X, Y), 0.52, 0.09, k.wall);
-            cap(m, 0.5, 0.6, 0.42, 0.9, HOUSE);
+            cap(m, 0.5, 0.6, 0.42, 0.9, skin);
             cap(m, 1.55, 0.45, 0.30, 0.65, leaf);
             cap(m, 1.6, 1.55, 0.24, 0.42, leaf);
         }
@@ -2026,17 +2030,48 @@ impl Civil {
         match self {
             Civil::Pump => {
                 m.slab(V(0.1, 0.1, 0.0), V(1.8, 1.8, 0.05), paving);
-                m.taper(
-                    V(0.65, 0.75, 0.05),
-                    V(0.5, 0.5, 0.85),
-                    [0.2, 0.2, 0.2, 0.2],
+                let rust = mat(0.50, 0.33, 0.24).with(Pattern::Mottle(0.08));
+                // A braced frame carries the beam.
+                let peak = V(0.90, 1.0, 0.98);
+                let feet = [(0.62, 0.74), (1.18, 0.74), (1.18, 1.26), (0.62, 1.26)];
+                for (i, &(x, y)) in feet.iter().enumerate() {
+                    let (a, b) = (V(x, y, 0.05), feet[(i + 1) % 4]);
+                    m.rod(a, peak, 0.028, steel);
+                    let part = |f: V, k: f32| f + (peak - f).times(k);
+                    let b = V(b.0, b.1, 0.05);
+                    m.rod(part(a, 0.40), part(b, 0.40), 0.018, steel);
+                    m.rod(part(a, 0.0), part(b, 0.40), 0.014, steel);
+                    m.rod(part(a, 0.72), part(b, 0.72), 0.016, steel);
+                }
+                let beam = V(0.72, 0.0, 0.24 * turn.sin());
+                let c = peak + V(0.0, 0.0, 0.04);
+                m.cone(c, c + beam, 0.085, 0.050, rust);
+                m.cone(c, c - beam, 0.085, 0.060, rust);
+                m.rod(c - V(0.0, 0.12, 0.0), c + V(0.0, 0.12, 0.0), 0.06, steel);
+                // The curved head over the well, and its rod.
+                for i in 0..5 {
+                    let a = (i as f32 - 2.0) * 0.42;
+                    m.ball(
+                        c + beam + V(0.10 * a.cos() - 0.02, 0.0, 0.20 * a.sin()),
+                        V(0.055, 0.045, 0.060),
+                        rust,
+                    );
+                }
+                m.rod(
+                    c + beam + V(0.09, 0.0, -0.1),
+                    V(1.71, 1.0, 0.05),
+                    0.014,
                     steel,
                 );
-                let beam = V(0.75, 0.0, 0.28 * turn.sin());
-                let c = V(0.9, 1.0, 0.95);
-                m.rod(c - beam, c + beam, 0.07, mat(0.80, 0.30, 0.15));
-                m.ball(c + beam, V(0.12, 0.12, 0.18), steel);
-                m.rod(c + beam, V(1.65, 1.0, 0.05), 0.02, steel);
+                m.rod(V(1.71, 1.0, 0.05), V(1.71, 1.0, 0.22), 0.07, steel);
+                // The crank with its counterweight, and the engine hut.
+                let w = V(0.26, 1.0, 0.30);
+                let arm = V(0.17 * turn.cos(), 0.0, 0.17 * turn.sin());
+                m.rod(w - V(0.0, 0.05, 0.0), w + V(0.0, 0.05, 0.0), 0.17, steel);
+                m.ball(w - arm, V(0.10, 0.09, 0.10), rust);
+                m.rod(w + arm + V(0.0, 0.08, 0.0), c - beam, 0.020, steel);
+                m.slab(V(0.14, 0.62, 0.05), V(0.30, 0.24, 0.26), rust);
+                m.slab(V(0.11, 0.59, 0.31), V(0.36, 0.30, 0.04), steel);
                 m.rod(
                     V(1.4, 0.4, 0.0),
                     V(1.4, 0.4, 0.5),

@@ -55,7 +55,6 @@ fn wisps(x: f32, y: f32, wave: f32, k: i32) -> f32 {
 #[derive(Clone, Copy)]
 struct Heat(Ramp, Ramp, u8);
 const FLAME: Heat = Heat(Ramp::Fire, Ramp::Grey, 1);
-const FROST: Heat = Heat(Ramp::Teal, Ramp::Steel, 8);
 
 /// A blast of a radius in pixels.
 fn blast(r: f32, frames: usize, seed: i32, heat: Heat) -> Vec<Picture> {
@@ -139,8 +138,6 @@ fn blast(r: f32, frames: usize, seed: i32, heat: Heat) -> Vec<Picture> {
                     1.30 - 2.25 * t + 0.62 * (body - 0.45) + 0.95 * (n - 0.5) + 0.45 * (fine - 0.5);
                 if hot > 1.42 && t < 0.35 {
                     Some(Dot::Lamp(0))
-                } else if heat.2 == FROST.2 && hot > 0.78 {
-                    Some(Dot::Lamp(heat.2))
                 } else if hot > 0.22 {
                     Some(Dot::Tone(heat.0, (0.10 + 0.72 * hot).min(1.08)))
                 } else {
@@ -292,6 +289,7 @@ fn splat(r: f32, frames: usize, ramp: Ramp, seed: i32) -> Vec<Picture> {
             let t = (f as f32 + 0.5) / frames as f32;
             paint(s, s, |x, y| {
                 let mut v = 0.0f32;
+                let mut all = 0.0f32;
                 let mut top = 0.0f32;
                 for i in 0..n {
                     let a = (i as f32 + noise(i, seed, 1)) / n as f32 * TAU;
@@ -311,11 +309,14 @@ fn splat(r: f32, frames: usize, ramp: Ramp, seed: i32) -> Vec<Picture> {
                     let long = 1.0 + 1.3 * noise(i, seed, 5) * (1.0 - t);
                     let rad = rad * (0.75 + 0.55 * smooth(x / 3.0 + 20.0, y / 3.0 + 20.0, seed));
                     let d = 1.0 - ((along / long).powi(2) + (across * 1.15).powi(2)) / (rad * rad);
-                    if d > v {
-                        v = d;
-                        top = ((x - px) * 0.5 - (y - py)) / rad;
+                    if d > 0.0 {
+                        // Drops that touch run into one another.
+                        v = v.max(d);
+                        all += d;
+                        top += d * ((x - px) * 0.5 - (y - py)) / rad;
                     }
                 }
+                let top = top / all.max(1e-3);
                 // The pool that spreads on the ground.
                 let pool = 1.0
                     - ((x / (r * (0.35 + 0.6 * t))).powi(2)
@@ -423,30 +424,141 @@ pub fn plume(on: &mut Picture, x: f32, y: f32, strength: f32, t: f32, seed: i32,
     } else {
         (Ramp::Snow, 0.72, 24.0)
     };
-    let puffs = 6;
-    // Old puffs first, so that fresh ones cover them.
-    let mut order: Vec<(f32, i32)> = (0..puffs)
-        .map(|i| ((t + i as f32 / puffs as f32).fract(), i))
+    // Puffs that melt into one trail, widening and thinning as it drifts off.
+    const PUFFS: i32 = 13;
+    let puffs: Vec<(f32, f32, f32, f32)> = (0..PUFFS)
+        .map(|i| {
+            let a = (t + i as f32 / PUFFS as f32).fract();
+            let side = (noise(i, 7, seed) - 0.5) * (2.0 + 9.0 * a);
+            (
+                x + strength * (17.0 * a * a + side),
+                y - rise * strength * a,
+                strength * (3.4 + 9.0 * a) * (0.8 + 0.4 * noise(i, 8, seed)),
+                a,
+            )
+        })
         .collect();
-    order.sort_by(|a, b| b.0.total_cmp(&a.0));
-    for (a, i) in order {
-        let r = strength * (3.6 + 9.5 * a);
-        let cx = x + 15.0 * a * a * strength + (noise(i, 7, seed) - 0.5) * 4.0 * a;
-        let cy = y - rise * strength * a;
-        let n = r.ceil() as i32;
-        for dy in -n..=n {
-            for dx in -n..=n {
-                let (px, py) = (cx as i32 + dx, cy as i32 + dy);
-                let d = ((dx * dx + dy * dy) as f32).sqrt() / r;
-                let edge = d + 0.55 * (wisps(px as f32, py as f32, 4.0, seed + i) - 0.5);
-                // It frays from the rim inward as it thins out.
-                if edge < 0.95 - 0.80 * a * a {
-                    let light = base + 0.22 * a + 0.20 * (-(dy as f32) - dx as f32 * 0.4) / r;
-                    on.set(px, py, index(Dot::Tone(ramp, light), px, py));
+    let reach = (rise * strength) as i32 + 16;
+    for py in y as i32 - reach..=y as i32 + 8 {
+        for px in x as i32 - 20..=x as i32 + 34 {
+            let (mut all, mut lit, mut age) = (0.0f32, 0.0f32, 0.0f32);
+            for &(cx, cy, r, a) in &puffs {
+                let (dx, dy) = (px as f32 + 0.5 - cx, py as f32 + 0.5 - cy);
+                let d = 1.0 - (dx * dx + dy * dy) / (r * r);
+                if d > 0.0 {
+                    // The youngest are dense, the oldest a haze.
+                    let k = d * (1.15 - a);
+                    all += k;
+                    lit += k * (dx * 0.4 - dy) / r;
+                    age += k * a;
                 }
             }
+            if all <= 0.0 {
+                continue;
+            }
+            let (lit, age) = (lit / all, age / all);
+            // The holes rise with the smoke and close on themselves.
+            let climb = (py as f32 - y) / (rise * strength) + t;
+            let ragged = 0.6 * noise_loop((px as f32 - x) / 5.0 + 30.0, climb * 9.0, 9, seed)
+                + 0.4 * noise_loop((px as f32 - x) / 2.4 + 30.0, climb * 18.0, 18, seed + 1);
+            if all < 0.16 + (0.10 + 1.0 * age * age) * ragged {
+                continue;
+            }
+            let light = base + 0.24 * age + 0.26 * lit + 0.18 * (ragged - 0.5);
+            on.set(px, py, ramp.at((light.clamp(0.0, 1.0) * 15.0 + 0.5) as i32));
         }
     }
+}
+
+/// Smooth noise that repeats after `n` steps of `y`.
+fn noise_loop(x: f32, y: f32, n: i32, k: i32) -> f32 {
+    let (i, j) = (x.floor(), y.floor());
+    let s = |t: f32| t * t * (3.0 - 2.0 * t);
+    let (a, b) = (s(x - i), s(y - j));
+    let g = |p: i32, q: i32| noise(i as i32 + p, (j as i32 + q).rem_euclid(n), k);
+    let top = g(0, 0) + (g(1, 0) - g(0, 0)) * a;
+    let low = g(0, 1) + (g(1, 1) - g(0, 1)) * a;
+    top + (low - top) * b
+}
+
+/// The Compact's burst: a white star, a broken ring of light and flying
+/// slivers of crystal.
+fn nova(r: f32, frames: usize, seed: i32) -> Vec<Picture> {
+    let size = (r * 3.2) as i32 / 2 * 2 + 8;
+    let n = 7 + (r / 5.0) as i32;
+    (0..frames)
+        .map(|f| {
+            let t = f as f32 / (frames - 1).max(1) as f32;
+            let mut p = paint(size, size, |x, y| {
+                let (x, y) = (x / r, y / r);
+                for i in 0..n {
+                    let q = |k: i32| noise(i, k, seed);
+                    let a = (i as f32 + 0.8 * q(1)) / n as f32 * TAU;
+                    let far = (0.75 + 0.65 * q(2)) * (1.0 - (1.0 - t).powf(2.4));
+                    let (c, s) = (a.cos(), a.sin() * 0.8);
+                    let (dx, dy) = (x - c * far, y - s * far - 0.35 * t * t * q(3));
+                    let l = (c * c + s * s).sqrt();
+                    let along = (dx * c + dy * s) / l;
+                    let across = (dy * c - dx * s) / l;
+                    let k = (1.0 - 0.75 * t) * (0.7 + 0.5 * q(4));
+                    let e = along.abs() / (0.26 * k) + across.abs() / (0.075 * k + 0.6 / r);
+                    if e < 1.0 && t > 0.06 {
+                        // Each sliver has a lit and a dark facet.
+                        return Some(if across > 0.0 {
+                            Dot::Tone(Ramp::Steel, 0.62 - 0.35 * t)
+                        } else if t < 0.6 {
+                            Dot::Lamp(if e < 0.35 { 0 } else { 8 })
+                        } else {
+                            Dot::Tone(Ramp::Teal, 0.95 - 0.4 * t)
+                        });
+                    }
+                }
+                let d = (x * x + y * y * 1.3).sqrt();
+                let a = y.atan2(x);
+                let star = 0.70 + 0.30 * (a * 5.0 + seed as f32).cos().abs().powi(4);
+                let core = 0.85 * star * (1.0 - t).powf(0.8) * (0.45 + 2.2 * t).min(1.0);
+                if d < core {
+                    let e = 1.0 - d / core;
+                    return Some(if e > 0.55 && t < 0.55 {
+                        Dot::Lamp(0)
+                    } else if e > 0.30 && t < 0.7 {
+                        Dot::Lamp(8)
+                    } else {
+                        Dot::Tone(Ramp::Teal, 0.45 + 0.9 * e)
+                    });
+                }
+                let front = 1.22 * (1.0 - (1.0 - t).powf(2.6));
+                let wide = 0.17 * (1.0 - t) + 0.04;
+                let e = 1.0 - (d - front).abs() / wide;
+                let piece = noise((a / TAU * 26.0).floor() as i32 + 40, 5, seed);
+                if e > 0.0 && t > 0.05 && piece > 1.25 * t - 0.25 {
+                    return Some(if e > 0.6 && t < 0.4 {
+                        Dot::Lamp(8)
+                    } else {
+                        Dot::Tone(Ramp::Teal, 0.30 + 0.70 * e * (1.0 - 0.6 * t))
+                    });
+                }
+                // A cold haze stays inside the ring for a while.
+                let haze = wisps(x * r, y * r - 9.0 * t, 3.0 + r * 0.10, seed);
+                (d < front && haze > 0.52 + 0.55 * (t - 0.35).abs())
+                    .then_some(Dot::Tone(Ramp::Steel, 0.30 + 0.5 * (haze - 0.4) - 0.15 * y))
+            });
+            let c = size as f32 / 2.0;
+            for i in 0..(3.0 * (1.0 - 1.4 * t)).ceil().max(0.0) as i32 {
+                let a = noise(i, f as i32, seed + 3) * TAU;
+                crook(
+                    &mut p,
+                    (c, c),
+                    (c + a.cos() * r * 1.05, c + a.sin() * r * 0.85),
+                    r * 0.4,
+                    seed + i + f as i32 * 7,
+                    LAMPS + 8,
+                    None,
+                );
+            }
+            p
+        })
+        .collect()
 }
 
 /// An ellipse on the ground.
@@ -1065,9 +1177,9 @@ pub fn frames(name: &str) -> Vec<Picture> {
         "PIFF2" => chips(Ramp::Concrete, 13, 6, 9),
         "PIFFC" => chips(Ramp::Teal, 11, 6, 5),
         "PIFFG" => chips(Ramp::Grass, 11, 6, 6),
-        "ZAPS" => blast(10.0, 9, 41, FROST),
-        "ZAPM" => blast(16.0, 11, 47, FROST),
-        "ZAPL" => blast(34.0, 15, 53, FROST),
+        "ZAPS" => nova(10.0, 9, 41),
+        "ZAPM" => nova(16.0, 11, 47),
+        "ZAPL" => nova(34.0, 15, 53),
         "ZAPG" => zap(17.0, 9, Ramp::Leaf, 6, 8),
         "SPLATS" => splat(13.0, 11, Ramp::Grass, 3),
         "SPLATL" => splat(34.0, 16, Ramp::Grass, 14),

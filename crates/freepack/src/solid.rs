@@ -79,6 +79,8 @@ pub enum Pattern {
     Bricks(f32),
     /// Diagonal warning stripes.
     Hazard(f32),
+    /// Folded skin with veins and pores of about this size.
+    Flesh(f32),
     /// Soft organic mottling.
     Mottle(f32),
 }
@@ -128,6 +130,11 @@ impl Mat {
     /// The same material with surface detail.
     pub const fn with(mut self, pattern: Pattern) -> Mat {
         self.pattern = pattern;
+        self
+    }
+    /// The same material in another colour.
+    pub fn tint(mut self, rgb: Rgb) -> Mat {
+        self.rgb = rgb;
         self
     }
     /// Its colour scaled by `k`.
@@ -394,6 +401,9 @@ pub struct Model {
     parts: Vec<(Shape, Mat)>,
     /// Where smoke or spores rise, with their strength.
     pub vents: Vec<(V, f32)>,
+    /// What is broken out of it: everything within the radius of a point and
+    /// above it.
+    bites: Vec<(V, f32)>,
 }
 
 impl Model {
@@ -447,6 +457,29 @@ impl Model {
     pub fn cone(&mut self, from: V, to: V, r0: f32, r1: f32, m: Mat) -> &mut Self {
         let a = to - from;
         self.put(Shape::Cone(from, a.unit(), a.len(), r0, r1), m)
+    }
+
+    /// A stone with flat broken faces about `at`, of radii `r`.
+    pub fn boulder(&mut self, at: V, r: V, seed: i32, m: Mat) -> &mut Self {
+        let mut planes = Vec::new();
+        for i in 0..15 {
+            let q = |k: i32| noise(i, k, seed);
+            // Spread evenly over the sphere, then shaken.
+            let z = 1.0 - (i as f32 + 0.5) / 7.5;
+            let a = i as f32 * 2.4 + 0.9 * q(1);
+            let w = (1.0 - z * z).max(0.0).sqrt();
+            let n = V(
+                w * a.cos() + 0.3 * (q(2) - 0.5),
+                w * a.sin() + 0.3 * (q(3) - 0.5),
+                z,
+            )
+            .unit();
+            let n = V(n.0 / r.0, n.1 / r.1, n.2 / r.2);
+            let k = (0.66 + 0.26 * q(4)) / n.len();
+            let n = n.unit();
+            planes.push((n, n.dot(at) + k));
+        }
+        self.put(Shape::Hull(planes), m)
     }
 
     /// A cylinder between two points.
@@ -504,6 +537,61 @@ impl Model {
             }
         }
         out
+    }
+
+    /// Whether the point is broken out. The breaks are ragged.
+    fn lost(&self, p: V) -> bool {
+        self.bites.iter().any(|&(c, r)| {
+            let d = V(p.0 - c.0, p.1 - c.1, (p.2 - c.2).min(0.0));
+            let r = r
+                * (0.72
+                    + 0.55
+                        * smooth(
+                            (p.0 - p.1) / 0.11 + 60.0,
+                            (p.2 * 1.2 - p.0) / 0.11 + 60.0,
+                            23,
+                        ));
+            d.dot(d) < r * r
+        })
+    }
+
+    /// The first surface that a ray meets, looking into what is broken open.
+    fn struck(&self, among: &[u16], o: V, d: V) -> Option<(f32, V, Mat)> {
+        const STEP: f32 = 0.012;
+        let mut gone = 0.0;
+        for _ in 0..12 {
+            let (t, n, m) = self.first(among, o + d.times(gone), d)?;
+            gone += t;
+            if !self.lost(o + d.times(gone)) {
+                return Some((gone, n, m));
+            }
+            while self.lost(o + d.times(gone)) {
+                gone += STEP;
+                if gone > 60.0 {
+                    return None;
+                }
+            }
+            let p = o + d.times(gone);
+            if let Some((m, _)) = self.sample(p) {
+                // The raw break: charred stuff, still glowing in the cracks.
+                let (c, _) = self.bites.iter().copied().min_by(|a, b| {
+                    let k = |b: &(V, f32)| (V(b.0.0, b.0.1, p.2.max(b.0.2)) - p).len() / b.1;
+                    k(a).total_cmp(&k(b))
+                })?;
+                let n = (V(c.0, c.1, p.2.max(c.2)) - p).unit();
+                let ember = smooth((p.0 - p.1) / 0.09 + 70.0, p.2 / 0.07 + 70.0, 29) > 0.84;
+                let m = if ember {
+                    glow(1.0, 0.38, 0.08)
+                } else {
+                    let grey = (m.rgb[0] + m.rgb[1] + m.rgb[2]) / 3.0;
+                    mat(0.0, 0.0, 0.0)
+                        .with(Pattern::Mottle(0.05))
+                        .tint(m.rgb.map(|c| 0.05 + 0.24 * c + 0.18 * grey))
+                };
+                return Some((gone, n, m));
+            }
+        }
+        None
     }
 
     /// The nearest of the parts in `among` that a ray meets.
@@ -735,6 +823,26 @@ impl Mat {
                 (if up { 1.0 } else { tone }, false)
             }
             Pattern::Hazard(s) => (if line(u + v, s, s * 0.5) { 0.18 } else { 1.05 }, false),
+            Pattern::Flesh(s) => {
+                // Laid out as the viewer sees it, so that nothing stretches.
+                let a = (p.0 - p.1) * 0.707 / s + 60.0;
+                let b = (p.2 * 0.87 - (p.0 + p.1) * 0.35) / s + 60.0;
+                let warp = smooth(a * 0.55, b * 0.55, 12);
+                let fold = ((p.2 / s * 0.75 + 1.7 * warp) * std::f32::consts::TAU).sin();
+                let vein = (smooth(a * 0.62, b * 0.62, 13) - 0.5).abs();
+                let pore = smooth(a * 3.4, b * 3.4, 14);
+                let tone = 1.0 + 0.13 * fold + 0.30 * (warp - 0.5);
+                let tone = if vein < 0.030 {
+                    tone * 1.32
+                } else if fold < -0.80 {
+                    tone * 0.72
+                } else if pore > 0.86 {
+                    tone * 0.74
+                } else {
+                    tone
+                };
+                (tone, false)
+            }
             Pattern::Mottle(s) => (0.72 + 0.5 * smooth(u / s, v / s, 11), false),
         }
     }
@@ -802,18 +910,11 @@ impl Picture {
                 let burn = 0.65 * smooth(u / 13.0, v / 11.0, seed)
                     + 0.35 * smooth(u / 4.0, v / 4.0, seed + 1)
                     - (1.0 - k);
-                let dark = if burn > 0.04 { 9 } else { 2 };
-                // Where it burnt deepest the skin is gone: a black hole with a
-                // torn bright edge.
-                let c = if burn > 0.20 && c < palette::LAMPS {
-                    Ramp::Earth.at(i32::from(burn < 0.23))
-                } else if burn > 0.185 && c < palette::LAMPS {
-                    // The rim still smoulders in places.
-                    if smooth(u / 9.0, v / 9.0, seed + 4) > 0.62 {
-                        palette::LAMPS + 3
-                    } else {
-                        Ramp::Concrete.at(7)
-                    }
+                // Soot lies thickest where it burnt longest.
+                let dark = 1 + (burn * 34.0).clamp(0.0, 8.0) as i32;
+                let c = if c == palette::LAMPS + 3 {
+                    // Embers glow on.
+                    c
                 } else if c >= palette::LAMPS {
                     if noise(x / 7, y / 7, seed) > k {
                         c
@@ -822,7 +923,7 @@ impl Picture {
                     }
                 } else if burn > 0.04 && c >= HOUSE_END {
                     // Soot takes the wall's own light.
-                    Ramp::Concrete.at(i32::from(c % 16) - dark + 3)
+                    Ramp::Concrete.at(i32::from(c % 16) - dark + 1)
                 } else if c >= HOUSE_END {
                     c - (c % 16).min(dark as u8)
                 } else {
@@ -969,7 +1070,7 @@ impl Lens {
                     for i in 0..n {
                         let at = |p: i32, k: i32| p as f32 + (k as f32 + 0.5) / n as f32;
                         let from = self.ground(at(x, i), at(y, j)) + eye.times(24.0);
-                        let Some((t, nn, m)) = model.first(among, from, eye.times(-1.0)) else {
+                        let Some((t, nn, m)) = model.struck(among, from, eye.times(-1.0)) else {
                             continue;
                         };
                         let p = from - eye.times(t);
@@ -1011,7 +1112,11 @@ impl Lens {
                         };
                         let tone = tone * (0.93 + 0.14 * stain);
                         let gloss = if clear {
-                            nn.dot(half).max(0.0).powi(24) * 0.14
+                            match m.pattern {
+                                // Skin is wet.
+                                Pattern::Flesh(_) => nn.dot(half).max(0.0).powi(40) * 0.42,
+                                _ => nn.dot(half).max(0.0).powi(24) * 0.14,
+                            }
                         } else {
                             0.0
                         };
@@ -1079,6 +1184,42 @@ impl Lens {
             }
         }
         out
+    }
+
+    /// Breaks pieces out of the model where they show: `n` places, the
+    /// highest first.
+    pub fn wound(&self, model: &mut Model, n: usize, seed: i32) {
+        let eye = eye();
+        let top = model.bounds().map_or(1.0, |b| b.1.2);
+        let all: Vec<u16> = (0..model.parts.len() as u16).collect();
+        let mut hurt: Vec<V> = Vec::new();
+        const TRIES: i32 = 900;
+        for i in 0..TRIES {
+            if hurt.len() == n {
+                break;
+            }
+            let q = |k: i32| noise(i, k, seed + 71);
+            let at = self.ground(q(1) * self.w as f32, q(2) * self.h as f32);
+            let from = at + eye.times(24.0);
+            let Some((t, _, _)) = model.first(&all, from, eye.times(-1.0)) else {
+                continue;
+            };
+            let p = from - eye.times(t);
+            let low = top * (0.80 - 0.55 * i as f32 / TRIES as f32);
+            if p.2 < low.max(0.16) || hurt.iter().any(|h| (*h - p).len() < 0.62) {
+                continue;
+            }
+            hurt.push(p);
+            let r = (0.17 + 0.10 * q(3)) * (0.6 + 0.4 * top.min(1.2));
+            // It gapes a little below what was hit.
+            let c = p - eye.times(0.05);
+            model.bites.push((c, r));
+            for j in 0..3 {
+                let a = (j as f32 + q(4)) * 2.1;
+                let side = V(a.cos(), a.sin(), 0.35 - 0.5 * q(5 + j)).times(r * 0.85);
+                model.bites.push((c + side, r * (0.45 + 0.35 * q(8 + j))));
+            }
+        }
     }
 
     /// The model's shadow on level ground.

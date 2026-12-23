@@ -125,7 +125,15 @@ impl Theater {
     /// variants, which differ only away from the edges.
     pub fn ground(self, kind: Ground, u: f32, v: f32, k: i32) -> Rgb {
         use Ground::{Clear, Green, Pave, Rough, Sand};
-        let g = grain(u, v, kind as i32 * 17 + self as i32 * 131);
+        // One pattern at the border, where cells meet, and each variant's own
+        // inside, so that a field of one ground never shows its cells.
+        let g = {
+            let s = kind as i32 * 17 + self as i32 * 131;
+            let f = if k > 0 { inside(u, v) } else { 0.0 };
+            // Mixing two noises flattens them; make up for it.
+            let full = 1.0 / (f * f + (1.0 - f) * (1.0 - f)).sqrt();
+            (grain(u, v, s) * (1.0 - f) + grain(u, v, s + k * 577 + 3000) * f) * full
+        };
         let own = |n: i32, s: i32| {
             (wrap(u, v, n, k * 53 + s + 900) - 0.5) * inside(u, v) * f32::from(u8::from(k > 0))
         };
@@ -279,12 +287,20 @@ impl Theater {
             Theater::NewUrban => [0.40, 0.37, 0.33],
             Theater::Lunar => [0.31, 0.31, 0.36],
         };
-        let n = 0.55 * wrap(u, v, 5, 141) + 0.30 * wrap(u, v, 12, 142) + 0.15 * wrap(u, v, 26, 143);
+        let layers = |s: i32| {
+            0.55 * wrap(u, v, 5, 141 + s)
+                + 0.30 * wrap(u, v, 12, 142 + s)
+                + 0.15 * wrap(u, v, 26, 143 + s)
+        };
+        let f = inside(u, v);
+        let n = layers(0) * (1.0 - f) + layers(k * 97) * f;
+        // Two variants in eight are scarred, the others nearly whole.
+        let scar = if k % 4 == 1 { 0.05 } else { -0.13 };
         // The variants differ inside the cell, so that no stain repeats.
         let own =
             0.95 * (wrap(u, v, 3, 160 + k * 11) - 0.62) + 0.4 * (wrap(u, v, 8, 161 + k * 11) - 0.5);
         let k = inside(u, v);
-        let n = n + own * k - 0.30 * (1.0 - k);
+        let n = n + (own + scar) * k - 0.30 * (1.0 - k);
         let c = mix(base, bare, (n - 1.02 + 0.52 * steep) * 5.0);
         // Pebbles.
         if wrap(u, v, 22, 144) > 1.12 - 0.22 * steep {
@@ -309,8 +325,11 @@ impl Theater {
 
     /// The colour of open water at a point of a cell.
     fn water(self, u: f32, v: f32, k: i32) -> Rgb {
-        let wave = ((u * 2.0 + v * 1.0) * TAU + 2.6 * (wrap(u, v, 3, 61) - 0.5)).sin() * 0.5
-            + ((u - v * 2.0) * TAU + 2.0 * (wrap(u, v, 4, 62) - 0.5)).sin() * 0.3;
+        // The swell bends its own way inside each variant.
+        let bend = |s: i32| 7.0 * (wrap(u, v, 2, k * 23 + s) - 0.5) * inside(u, v);
+        let wave = ((u * 2.0 + v * 1.0) * TAU + 2.6 * (wrap(u, v, 3, 61) - 0.5) + bend(81)).sin()
+            * 0.5
+            + ((u - v * 2.0) * TAU + 2.0 * (wrap(u, v, 4, 62) - 0.5) + bend(82)).sin() * 0.3;
         let own = (wrap(u, v, 4, k * 31 + 63) - 0.5) * inside(u, v);
         let (deep, crest) = match self {
             Theater::Snow => ([0.12, 0.27, 0.40], [0.42, 0.62, 0.74]),
@@ -649,7 +668,7 @@ pub fn tiles(th: Theater) -> Vec<(String, Vec<u8>)> {
         );
     }
     for (s, &corners) in CORNERS.iter().enumerate().skip(1) {
-        for k in 0..4 {
+        for k in 0..8 {
             put(
                 "ramp",
                 s,
@@ -749,7 +768,7 @@ pub fn tiles(th: Theater) -> Vec<(String, Vec<u8>)> {
     // of a cell and blended between them, so that neither shows its cells.
     for i in 0..81usize {
         let level = [i % 3, i / 3 % 3, i / 9 % 3, i / 27].map(|l| l as f32);
-        for k in 0..if i % 40 == 0 { 4 } else { 2 } {
+        for k in 0..if i % 40 == 0 { 8 } else { 3 } {
             put(
                 "ton",
                 i + 1,
@@ -778,7 +797,13 @@ pub fn tiles(th: Theater) -> Vec<(String, Vec<u8>)> {
         let hard = th == Theater::NewUrban && kind != Rough;
         for m in 0..16usize {
             let level = [0, 1, 2, 3].map(|c| if m & (1 << c) != 0 { 1.0 } else { 0.0 });
-            for k in 0..if hard { 1 } else { 4 } {
+            for k in 0..if hard {
+                1
+            } else if m == 15 {
+                8
+            } else {
+                4
+            } {
                 let paint = |u: f32, v: f32| {
                     let f = blend(level, u, v);
                     let a = th.ground(Clear, u, v, 0);
@@ -1175,30 +1200,20 @@ pub fn rock(th: Theater, i: usize) -> Model {
             rgb: tone.map(|v| v * q),
             ..mat(0.0, 0.0, 0.0).with(Pattern::Mottle(0.07))
         };
-        // Two crossed wedges and a shoulder read as one broken boulder.
-        let mut b = Model::new();
-        for (turn, w, tall) in [(0.0, 1.0, 1.0), (0.8, 0.86, 0.82), (1.7, 0.70, 1.12)] {
-            let (w, h) = (r * w, r * tall * (1.0 + 0.9 * n(5)));
-            let cut = |j: i32| w * (0.30 + 0.62 * n(j));
-            b.add(
-                &Model::new()
-                    .taper(
-                        V(-w, -w, 0.0),
-                        V(2.0 * w, 2.0 * w, h),
-                        [cut(6), cut(7), cut(8), cut(9)],
-                        stone,
-                    )
-                    .yaw(turn + n(10)),
-            );
-        }
-        m.add(&b.at(at));
+        m.boulder(
+            at + V(0.0, 0.0, r * 0.42),
+            V(r * 1.25, r * (0.95 + 0.4 * n(5)), r * (0.95 + 0.7 * n(6))),
+            seed + k * 31,
+            stone,
+        );
         for j in 11..14 {
             // Chips at the foot.
             let a = n(j) * TAU;
             let q = r * (0.12 + 0.14 * n(j + 5));
-            m.ball(
+            m.boulder(
                 at + V(a.cos(), a.sin(), 0.0).times(r * 1.35),
                 V(q, q, q),
+                seed + k * 31 + j,
                 stone,
             );
         }

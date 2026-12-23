@@ -178,32 +178,27 @@ fn meridian(id: &str) -> Craft {
             m.ball(V(0.50, 0.0, 0.08), V(0.09, 0.22, 0.03), CYAN);
         }
         "MESKIFF" => {
-            // A dart: a needle hull with a bubble, stub fins raked back and one
-            // long thin gun; the narrowest thing the Compact flies.
-            lift(&mut m, -0.05, 0.40, 0.20);
-            m.ball(V(-0.06, 0.0, 0.13), V(0.40, 0.21, 0.05), SHELL);
-            m.cone(V(-0.40, 0.0, 0.18), V(0.05, 0.0, 0.19), 0.09, 0.13, WHITE);
-            m.cone(V(0.05, 0.0, 0.19), V(0.62, 0.0, 0.14), 0.13, 0.015, WHITE);
-            m.ball(V(0.16, 0.0, 0.26), V(0.16, 0.08, 0.08), GLASS);
+            // An open hover trike: a snub seat pod with a windscreen, and two
+            // long lift floats held well out on arms, with daylight between.
+            m.ball(V(-0.08, 0.0, 0.19), V(0.32, 0.13, 0.10), WHITE);
+            m.ball(V(0.20, 0.0, 0.17), V(0.16, 0.10, 0.08), HOUSE);
+            m.ball(V(0.08, 0.0, 0.29), V(0.07, 0.10, 0.09), GLASS);
+            m.ball(V(-0.08, 0.0, 0.10), V(0.22, 0.10, 0.04), CYAN);
             for s in [-1.0, 1.0] {
-                limb(
-                    &mut m,
-                    &[
-                        V(0.02, 0.08 * s, 0.17),
-                        V(-0.20, 0.23 * s, 0.15),
-                        V(-0.46, 0.27 * s, 0.15),
-                    ],
-                    0.065,
-                    0.025,
-                    HOUSE,
+                m.rod(V(-0.20, 0.0, 0.20), V(-0.24, 0.34 * s, 0.17), 0.030, SHELL);
+                m.rod(V(0.12, 0.0, 0.18), V(0.16, 0.34 * s, 0.17), 0.030, SHELL);
+                m.cone(
+                    V(-0.44, 0.34 * s, 0.14),
+                    V(0.26, 0.34 * s, 0.14),
+                    0.070,
+                    0.070,
+                    WHITE,
                 );
-                m.rod(
-                    V(-0.47, 0.07 * s, 0.19),
-                    V(-0.38, 0.07 * s, 0.19),
-                    0.05,
-                    CYAN,
-                );
+                m.ball(V(0.27, 0.34 * s, 0.14), V(0.16, 0.075, 0.075), HOUSE);
+                m.ball(V(-0.08, 0.34 * s, 0.08), V(0.34, 0.055, 0.035), CYAN);
+                m.ball(V(-0.45, 0.34 * s, 0.14), V(0.04, 0.055, 0.055), CYAN);
             }
+            m.rod(V(-0.44, 0.0, 0.20), V(-0.36, 0.0, 0.20), 0.07, CYAN);
             let mut t = Model::new();
             t.rod(V(-0.14, 0.0, 0.27), V(-0.14, 0.0, 0.36), 0.075, HOUSE);
             t.ball(V(-0.14, 0.0, 0.37), V(0.10, 0.08, 0.06), WHITE);
