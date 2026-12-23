@@ -190,7 +190,9 @@ pub fn column_bytes(voxels: &[Voxel], size: [u8; 3]) -> Vec<Option<Vec<u8>>> {
     (0..sx * sy)
         .map(|col| {
             let (x, y) = ((col % sx) as u8, (col / sx) as u8);
-            let in_col: Vec<&Voxel> = sorted.iter().filter(|v| v.x == x && v.y == y).collect();
+            let start = sorted.partition_point(|v| (v.y, v.x) < (y, x));
+            let count = sorted[start..].partition_point(|v| (v.y, v.x) == (y, x));
+            let in_col = &sorted[start..start + count];
             if in_col.is_empty() {
                 return None;
             }
@@ -290,13 +292,16 @@ pub struct VxlWriter<'a> {
 
 impl VxlWriter<'_> {
     /// Serialises the model (spans as XCC writes them: one voxel per span,
-    /// and a closing empty span when the column stops short of the top).
+    /// and a closing empty span when the column stops short of the top). A
+    /// column without voxels is marked empty, unless [`Limb::columns`] holds
+    /// it as present with one empty span over its whole height.
     pub fn write(&self) -> Vec<u8> {
         let m = self.model;
         let mut body = Vec::new();
         let mut tailers = Vec::new();
         for limb in &m.limbs {
             let [sx, sy, _] = limb.size.map(usize::from);
+            let hollow = [limb.size[2], 0, 0];
             let start_ofs = body.len();
             body.resize(start_ofs + sx * sy * 8, 0);
             let data_ofs = body.len();
@@ -304,6 +309,8 @@ impl VxlWriter<'_> {
                 .into_iter()
                 .enumerate()
             {
+                let stored = limb.columns.get(col).and_then(Option::as_deref);
+                let data = data.or_else(|| stored.filter(|d| *d == hollow).map(<[u8]>::to_vec));
                 let (s, e) = match data {
                     None => (-1i32, -1i32),
                     Some(data) => {
@@ -490,5 +497,21 @@ mod tests {
         for cut in 0..bytes.len() {
             assert!(Vxl::parse(&bytes[..cut]).is_err());
         }
+    }
+
+    /// A column stored as present without a voxel stays present.
+    #[test]
+    fn hollow_columns_survive() {
+        let mut model = synthetic_model();
+        let limb = &mut model.limbs[0];
+        limb.voxels.retain(|v| (v.x, v.y) != (2, 1));
+        let col = usize::from(limb.size[0]) + 2;
+        limb.columns[col] = Some(vec![limb.size[2], 0, 0]);
+        let back = Vxl::parse(&VxlWriter { model: &model }.write()).unwrap();
+        assert_eq!(back.limbs, model.limbs);
+        // One marked empty stays empty, and stale data is not written.
+        model.limbs[0].columns[col] = None;
+        let back = Vxl::parse(&VxlWriter { model: &model }.write()).unwrap();
+        assert_eq!(back.limbs[0].columns[col], None);
     }
 }
