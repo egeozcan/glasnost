@@ -2376,20 +2376,20 @@ const BEHAVIOURS: &[(&str, [bool; 4], f32, f32)] = &[
 // spec: S-0103 (the lobby colours stand at fixed positions of the list)
 const COLOURS: [(&str, [u8; 3]); 16] = [
     ("LightGrey", [0, 0, 200]),
-    ("Amber", [36, 235, 250]),
+    ("Amber", [36, 200, 240]),
     ("Charcoal", [0, 0, 90]),
     ("Slate", [150, 60, 150]),
     ("Brick", [6, 170, 170]),
-    ("Scarlet", [0, 240, 235]),
-    ("Tangerine", [18, 240, 250]),
-    ("Rose", [240, 110, 250]),
-    ("Violet", [212, 225, 240]),
+    ("Scarlet", [0, 205, 222]),
+    ("Tangerine", [18, 205, 238]),
+    ("Rose", [240, 95, 238]),
+    ("Violet", [205, 165, 215]),
     ("Olive", [50, 160, 140]),
-    ("Cobalt", [156, 225, 235]),
-    ("Teal", [122, 200, 170]),
+    ("Cobalt", [156, 190, 222]),
+    ("Teal", [122, 170, 165]),
     ("Sky", [134, 150, 245]),
     ("Sand", [30, 90, 220]),
-    ("Leaf", [82, 220, 205]),
+    ("Leaf", [82, 175, 195]),
     ("White", [0, 0, 240]),
 ];
 

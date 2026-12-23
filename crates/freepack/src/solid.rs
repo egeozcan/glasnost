@@ -521,7 +521,7 @@ impl Model {
     }
 
     /// The middle and squared radius of a ball around each part.
-    fn balls(&self) -> Vec<(V, f32)> {
+    pub fn balls(&self) -> Vec<(V, f32)> {
         self.parts
             .iter()
             .map(|(s, _)| {
@@ -550,7 +550,7 @@ impl Model {
 
     /// How open the space above a surface point is, from 0 to 1: the share of
     /// a few short feelers that meet nothing.
-    fn open(&self, balls: &[(V, f32)], p: V, n: V) -> f32 {
+    pub fn open(&self, balls: &[(V, f32)], p: V, n: V) -> f32 {
         const REACH: f32 = 0.34;
         let side = if n.2.abs() < 0.9 {
             V(0.0, 0.0, 1.0)
@@ -695,7 +695,14 @@ impl Mat {
             Pattern::Bricks(s) => {
                 let row = (v / s).floor();
                 let seam = line(v, s, s * 0.22) || line(u + row * s, s * 2.0, s * 0.25);
-                (if seam && !up { 0.78 } else { 1.0 }, false)
+                // Pale mortar, and no two bricks fired alike.
+                let own = noise(
+                    (((u + row * s) / (s * 2.0)).floor()) as i32 + 99,
+                    row as i32,
+                    7,
+                );
+                let tone = if seam { 1.26 } else { 0.86 + 0.22 * own };
+                (if up { 1.0 } else { tone }, false)
             }
             Pattern::Hazard(s) => (if line(u + v, s, s * 0.5) { 0.18 } else { 1.05 }, false),
             Pattern::Mottle(s) => (0.72 + 0.5 * smooth(u / s, v / s, 11), false),

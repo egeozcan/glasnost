@@ -7,7 +7,7 @@ use glasnost_fmt::tmp::{TmpTile, TmpWriter, WriteTile};
 
 use crate::buildings::{Style, crystals, limb};
 use crate::palette::{self, Rgb};
-use crate::solid::{HOUSE, Lens, Mat, Model, Pattern, Picture, V, glow, mat, noise, sun};
+use crate::solid::{HOUSE, Lens, Mat, Model, Pattern, Picture, V, glow, mat, noise, smooth, sun};
 use crate::sprite;
 
 /// A theater.
@@ -130,7 +130,8 @@ impl Theater {
             (wrap(u, v, n, k * 53 + s + 900) - 0.5) * inside(u, v) * f32::from(u8::from(k > 0))
         };
         // Speckles: tufts, pebbles, cracks.
-        let dot = |n: i32, s: i32, p: f32| wrap(u, v, n, s) > p;
+        let deep = if inside(u, v) > 0.5 { 97 * k } else { 0 };
+        let dot = |n: i32, s: i32, p: f32| wrap(u, v, n, s + deep) > p;
         match (self, kind) {
             (Theater::Temperate | Theater::Urban, Clear) => {
                 let base = if self == Theater::Temperate {
@@ -428,7 +429,17 @@ fn tile(shape: usize, land: u8, paint: &dyn Fn(f32, f32) -> Rgb) -> Vec<u8> {
             let level = crate::solid::LEVEL;
             let (zx, zy) = lean(c, u, v);
             let normal = V(-zx * level, -zy * level, 1.0).unit();
-            let light = 1.0 + 0.50 * (normal.dot(s) - flat);
+            // Slopes that fall away from the viewer show only their crest;
+            // a deep shade there would read as a seam.
+            let away = (zx + zy).clamp(0.0, 1.0);
+            let lean = normal.dot(s) - flat;
+            let light = 1.0
+                + 0.50
+                    * if lean < 0.0 {
+                        lean * (1.0 - 0.75 * away)
+                    } else {
+                        lean
+                    };
             let rgb = scale(paint(u, v), light);
             average = [0, 1, 2].map(|k| average[k] + rgb[k]);
             let x = (30.0 + (u - v) * 30.0).floor() as i32;
@@ -649,44 +660,55 @@ pub fn tiles(th: Theater) -> Vec<(String, Vec<u8>)> {
         // Built surfaces end in a line, natural ones fray.
         let hard = kind == Pave || (th == Theater::NewUrban && kind != Rough);
         for m in 0..16 {
-            let paint = |u: f32, v: f32| {
-                let sides = [(1, v), (2, 1.0 - u), (4, 1.0 - v), (8, u)];
-                // The distance from the border, 0.5 at most; corners are round.
-                let bend = sides
-                    .iter()
-                    .filter(|s| m & s.0 != 0)
-                    .map(|s| (0.5 - s.1).max(0.0).powi(2))
-                    .sum::<f32>()
-                    .sqrt();
-                let near = 0.5 - bend;
-                let a = th.ground(Clear, u, v, 0);
-                let b = th.ground(kind, u, v, 0);
-                if hard {
-                    if near < 0.08 {
-                        a
-                    } else if near < 0.10 || (0.175..0.20).contains(&near) {
-                        // The gutters beside it.
-                        scale(b, 0.66)
-                    } else if near < 0.175 {
-                        // A kerb.
-                        scale([0.62, 0.60, 0.56], 0.95 + 0.2 * grain(u, v, 3))
+            // The game itself picks the edge tile from the four neighbours
+            // alone, so a cell inside a bend stays whole. The outline is
+            // therefore held close to the cell border at both ends of a side
+            // and wanders only between them.
+            // spec: S-0010 claim 10 (edge tiles by the four edge neighbours)
+            for k in 0..if hard { 1 } else { 4 } {
+                let paint = |u: f32, v: f32| {
+                    let sides = [(1, v, u), (2, 1.0 - u, v), (4, 1.0 - v, u), (8, u, v)];
+                    // The distance from the border, 0.5 at most; corners are
+                    // round.
+                    let bend = sides
+                        .iter()
+                        .filter(|s| m & s.0 != 0)
+                        .map(|s| {
+                            let wander = if hard {
+                                0.0
+                            } else {
+                                let free = (s.2 * std::f32::consts::PI).sin();
+                                free * (smooth(s.2 * 3.0 + 20.0, s.0 as f32 * 7.0, 90 + k) * 0.50
+                                    - 0.06)
+                            };
+                            (0.5 - s.1 + wander).clamp(0.0, 1.0).powi(2)
+                        })
+                        .sum::<f32>()
+                        .sqrt();
+                    let near = 0.5 - bend;
+                    let a = th.ground(Clear, u, v, 0);
+                    let b = th.ground(kind, u, v, 0);
+                    if hard {
+                        if near < 0.03 {
+                            a
+                        } else if near < 0.05 || (0.115..0.14).contains(&near) {
+                            // The gutters beside it.
+                            scale(b, 0.66)
+                        } else if near < 0.115 {
+                            // A kerb.
+                            scale([0.62, 0.60, 0.56], 0.95 + 0.2 * grain(u, v, 3))
+                        } else {
+                            b
+                        }
                     } else {
-                        b
+                        // Frayed: the ground thins out over a hand's breadth,
+                        // in tufts.
+                        let n = 0.8 * (wrap(u, v, 8, 88) - 0.5) + 0.8 * (wrap(u, v, 20, 89) - 0.5);
+                        mix(a, b, (near - 0.02) / 0.20 + n * 0.9)
                     }
-                } else {
-                    // It frays over most of the cell: tongues, then tufts.
-                    let q = (near * 2.0).clamp(0.0, 1.0);
-                    let n = 0.95 * (wrap(u, v, 3, 87) - 0.5)
-                        + 0.75 * (wrap(u, v, 8, 88) - 0.5)
-                        + 0.65 * (wrap(u, v, 20, 89) - 0.5);
-                    mix(
-                        a,
-                        b,
-                        (q - 0.55 + 0.9 * n * (q * (1.0 - q) * 4.0).sqrt()) * 2.4 + 0.12,
-                    )
-                }
-            };
-            put(&edges, m + 1, 0, tile(0, code, &paint));
+                };
+                put(&edges, m + 1, k as usize, tile(0, code, &paint));
+            }
         }
     }
     for i in 0..14 {
@@ -1188,10 +1210,32 @@ fn ore(tone: [Mat; 2], sharp: bool, s: usize, k: i32) -> Vec<u8> {
             let r = 0.05 + 0.055 * q(3) + 0.002 * stage as f32;
             let t = tone[usize::from(q(4) > 0.6)];
             if sharp {
+                // Now one tall point, now a clump that leans apart.
+                let r = r * (0.62 + 0.62 * q(8));
                 m.add(&gem(r, t, q(5), q(6)).at(at));
+                for j in 0..(q(7) * 3.6) as i32 {
+                    let d = V(r * 1.3, 0.0, 0.0).yaw(q(5) * TAU + 2.1 * j as f32);
+                    let foot = at + d.times(0.7);
+                    let tip = at + d.times(1.9) + V(0.0, 0.0, r * (1.6 + 1.5 * noise(i, j, 78)));
+                    m.cone(foot, tip, r * 0.55, r * 0.10, tone[(j as usize + 1) % 2]);
+                }
             } else {
-                m.ball(at, V(r * 1.25, r * 1.25, r * 1.05), t);
-                m.ball(at + V(r, -r * 0.4, 0.0), V(r * 0.7, r * 0.7, r * 0.6), t);
+                // Round lumps, long broken bars and heaps of pebbles.
+                let turn = q(5) * TAU;
+                if q(7) < 0.45 {
+                    m.ball(at, V(r * 1.25, r * 1.25, r * 1.05), t);
+                    m.ball(at + V(r, -r * 0.4, 0.0), V(r * 0.7, r * 0.7, r * 0.6), t);
+                } else if q(7) < 0.75 {
+                    let d = V(r * 1.5, 0.0, 0.0).yaw(turn);
+                    m.cone(at - d, at + d + V(0.0, 0.0, r * 0.5), r * 0.75, r * 0.95, t);
+                    m.ball(at + d.times(0.9), V(r * 0.8, r * 0.8, r * 0.7), tone[0]);
+                } else {
+                    for j in 0..4 {
+                        let d = V(r * 1.25, 0.0, 0.0).yaw(turn + j as f32 * 1.7);
+                        let z = r * (0.45 + 0.3 * noise(i, j, 77));
+                        m.ball(at + d, V(z, z, z), tone[j as usize % 2]);
+                    }
+                }
                 // Bare gold on top, so that ore never looks like stones.
                 m.ball(
                     at + V(0.0, 0.0, r * 0.62),

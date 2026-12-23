@@ -84,7 +84,7 @@ impl Style {
                 dark: mat(0.10, 0.13, 0.18),
             },
             Style::Kiln => Look {
-                wall: mat(0.52, 0.33, 0.24).with(Pattern::Bricks(0.085)),
+                wall: mat(0.60, 0.31, 0.21).with(Pattern::Bricks(0.085)),
                 roof: mat(0.36, 0.37, 0.40).with(Pattern::Ribs(0.12)),
                 trim: mat(0.27, 0.27, 0.29),
                 floor: mat(0.42, 0.39, 0.35).with(Pattern::Panels(0.34)),
@@ -912,9 +912,26 @@ fn kiln(m: &mut Model, role: Role, turn: f32) {
         }
         Role::Barracks => {
             plot(m);
-            // The shift house: a sawtooth hall with a furnace door, clocking
+            // The shift house: a gabled brick hall with a furnace door, clocking
             // posts under an iron gate, and a drill yard of scorched plate.
-            shed(m, V(0.18, 0.16, 0.05), V(1.62, 0.86, 0.62), 3, true);
+            m.slab(V(0.18, 0.16, 0.05), V(1.62, 0.86, 0.62), k.wall);
+            // A steep gable with a painted ridge and a bell turret.
+            m.taper(
+                V(0.13, 0.10, 0.67),
+                V(1.72, 0.98, 0.50),
+                [0.0, 0.0, 0.47, 0.47],
+                k.roof.with(Pattern::Ribs(0.12)),
+            );
+            m.rod(V(0.11, 0.59, 1.17), V(1.87, 0.59, 1.17), 0.06, HOUSE);
+            m.slab(V(1.30, 0.42, 0.90), V(0.34, 0.34, 0.46), k.wall);
+            m.slab(V(1.36, 0.74, 1.12), V(0.22, 0.04, 0.18), k.light);
+            m.slab(V(1.62, 0.48, 1.12), V(0.04, 0.22, 0.18), k.light);
+            m.taper(
+                V(1.25, 0.37, 1.36),
+                V(0.44, 0.44, 0.34),
+                [0.21, 0.21, 0.21, 0.21],
+                HOUSE,
+            );
             furnace(m, 0.72, 1.03, 0.52, 0.50);
             m.slab(V(0.28, 1.02, 0.26), V(0.26, 0.04, 0.18), k.light);
             m.slab(V(1.42, 1.02, 0.26), V(0.26, 0.04, 0.18), k.light);

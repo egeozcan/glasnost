@@ -125,25 +125,26 @@ fn blast(r: f32, frames: usize, seed: i32, heat: Heat) -> Vec<Picture> {
         .collect()
 }
 
-/// A muzzle or hit flash: a star that shrinks.
+/// A muzzle or hit flash: a hot core in a ragged ball of flame that breaks
+/// up as it cools.
 fn flash(r: f32, frames: usize, ramp: Ramp, lamp: u8, seed: i32) -> Vec<Picture> {
-    let s = (r * 2.0) as i32 / 2 * 2 + 4;
+    let s = (r * 2.4) as i32 / 2 * 2 + 4;
     (0..frames)
         .map(|f| {
             let t = f as f32 / frames as f32;
-            let k = r * (1.0 - 0.75 * t);
+            let k = r * (0.72 + 0.40 * t);
             paint(s, s, |x, y| {
-                let d = (x * x + y * y).sqrt();
-                let a = y.atan2(x);
-                let ray = (a / TAU * 9.0 + 0.37 * (seed + f as i32) as f32).rem_euclid(9.0);
-                let long = noise(ray as i32, f as i32, seed);
-                let star =
-                    0.44 + (0.15 + 0.45 * long) * (1.0 - (ray.fract() * 2.0 - 1.0).abs()).powi(2);
-                let v = 1.0 - d / (k * star);
-                (v > 0.0).then_some(if v > 0.55 {
-                    Dot::Lamp(if v > 0.75 { 0 } else { lamp })
+                let d = (x * x + y * y).sqrt().max(0.01);
+                let (c, z) = (x / d, y / d);
+                let g =
+                    |q: f32, n: i32| smooth(c * q + 40.0, z * q + 40.0, seed + n + 5 * f as i32);
+                let edge = 0.42 + 0.50 * g(2.6, 0) + 0.28 * (g(6.0, 1) - 0.5);
+                let curl = smooth(x / 3.2 + 60.0, y / 3.2 + 60.0, seed + f as i32) - 0.5;
+                let v = 1.0 - d / (k * edge) + 0.35 * curl - 0.75 * t * t;
+                (v > 0.02).then_some(if v > 0.62 - 0.1 * t {
+                    Dot::Lamp(if v > 0.76 && t < 0.5 { 0 } else { lamp })
                 } else {
-                    Dot::Tone(ramp, 0.45 + v)
+                    Dot::Tone(ramp, (0.34 + 0.95 * v) * (1.0 - 0.35 * t))
                 })
             })
         })
@@ -203,28 +204,6 @@ fn crook(
             a.1 + (b.1 - a.1) * t + ny * bend,
         );
         let (x, y) = (x as i32, y as i32);
-        if wild > 30.0 {
-            // A great bolt: a white core two pixels wide in a wide halo.
-            for j in -4..=4i32 {
-                for i in -5..=6i32 {
-                    let d = ((i * i + j * j) as f32).sqrt();
-                    if d < 4.6 && p.get(x + i, y + j) == 0 {
-                        let v = 1.0 - d / 4.6;
-                        if d < 2.5 || noise(x + i, y + j, seed) < v * 1.9 {
-                            let c = index(Dot::Tone(Ramp::Teal, 0.22 + 0.85 * v), x, y);
-                            p.set(x + i, y + j, c);
-                        }
-                    }
-                }
-            }
-            for (i, j) in [(-1, 0), (0, 0), (1, 0), (2, 0), (0, 1), (1, 1)] {
-                let edge = i == -1 || i == 2;
-                if !(edge && p.get(x + i, y + j) == LAMPS + core) {
-                    p.set(x + i, y + j, LAMPS + if edge { 8 } else { core });
-                }
-            }
-            continue;
-        }
         if let Some(r) = rim {
             for (i, j) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
                 if p.get(x + i, y + j) == 0 {
@@ -314,14 +293,13 @@ fn splat(r: f32, frames: usize, ramp: Ramp, seed: i32) -> Vec<Picture> {
                     // Wet drops: a highlight, a bright body and a dark skin.
                     Some(if ramp != Ramp::Grass {
                         Dot::Tone(ramp, 0.55 + 0.40 * top)
-                    } else if top > 0.45 && t < 0.7 {
+                    } else if top > 0.62 && v > 0.30 && t < 0.75 {
                         Dot::Lamp(1)
-                    } else if v > 0.35 && t < 0.8 {
+                    } else if top > 0.28 && t < 0.8 {
                         Dot::Lamp(6)
-                    } else if v > 0.12 {
-                        Dot::Lamp(7)
                     } else {
-                        Dot::Tone(ramp, 0.30)
+                        // Thick at the middle, dark and clear at the rim.
+                        Dot::Tone(ramp, 0.42 + 0.34 * top + 0.40 * v.min(0.7))
                     })
                 } else if pool > 0.0 {
                     Some(if ramp == Ramp::Grass && pool > 0.45 && t < 0.6 {
@@ -605,7 +583,7 @@ fn cloud(seed: i32) -> Vec<Picture> {
                     let q = |k: i32| noise(i, k, seed + 3);
                     let (cx, cy) = (
                         (i as f32 - 4.0) * 21.0 + 10.0 * (q(1) - 0.5),
-                        14.0 - 26.0 * q(2) * (1.0 - ((i as f32 - 4.0) / 5.0).abs()),
+                        18.0 * q(5) - 30.0 * q(2) * (1.0 - ((i as f32 - 4.0) / 5.0).abs()),
                     );
                     let r = 23.0 + 15.0 * q(3);
                     let e = 1.0 - (((x - cx) / r).powi(2) + ((y - cy) / (r * 0.78)).powi(2)).sqrt();
@@ -615,7 +593,8 @@ fn cloud(seed: i32) -> Vec<Picture> {
                     }
                 }
                 let n = wisps(x + 12.0 * t, y, 9.0, seed);
-                let base = ((y - 24.0) / 16.0).max(0.0);
+                let base = ((y - 34.0 - 14.0 * (smooth(x / 14.0 + 50.0, 4.0, seed) - 0.5)) / 16.0)
+                    .max(0.0);
                 let v = v - 0.42 * (1.0 - n) - 0.8 * base * base - 1.1 * (1.0 - on) + 0.12;
                 if v <= 0.0 {
                     return None;
@@ -641,40 +620,93 @@ fn cloud(seed: i32) -> Vec<Picture> {
         .collect()
 }
 
-/// A bolt that falls from the clouds to the canvas centre.
+/// One straight piece of lightning: its ends and the width at each.
+type Run = ((f32, f32), (f32, f32), f32, f32);
+
+/// Corner points of a stroke of lightning: straight runs of uneven length
+/// that keep falling.
+fn stroke(a: (f32, f32), b: (f32, f32), wild: f32, seed: i32) -> Vec<(f32, f32)> {
+    let mut out = vec![a];
+    let mut t = 0.0;
+    for i in 0.. {
+        t += (0.045 + 0.10 * noise(i, seed, 1)) * (60.0 / wild.max(20.0)).max(0.7);
+        if t >= 0.96 {
+            break;
+        }
+        let side = (noise(i, seed, 2) - 0.5) * wild * (1.0 - t * t);
+        out.push((a.0 + (b.0 - a.0) * t + side, a.1 + (b.1 - a.1) * t));
+    }
+    out.push(b);
+    out
+}
+
+/// A bolt that falls from the clouds to the canvas centre: a tapering trunk
+/// with branches, another shape at every restrike.
 fn bolt(seed: i32) -> Vec<Picture> {
-    (0..6)
-        .map(|f| {
-            let mut p = Picture::new(120, 640);
-            if f != 2 {
-                crook(
-                    &mut p,
-                    (60.0 + 30.0 * (noise(seed, 1, 1) - 0.5), 0.0),
-                    (60.0, 319.0),
-                    58.0,
-                    seed,
-                    0,
-                    Some(Ramp::Teal),
-                );
-                for k in 0..3 {
-                    let y = 90.0 + 70.0 * k as f32;
-                    crook(
-                        &mut p,
-                        (60.0, y),
-                        (60.0 + (noise(k, seed, 2) - 0.5) * 110.0, y + 60.0),
-                        16.0,
-                        seed + k + 3,
-                        8,
-                        None,
-                    );
+    // The strength of each frame and the shape it shows.
+    const SHOW: [(f32, i32); 6] = [(0.65, 0), (1.0, 0), (0.0, 0), (1.0, 1), (0.75, 1), (0.4, 2)];
+    SHOW.iter()
+        .map(|&(power, shape)| {
+            let k = seed * 10 + shape;
+            let from = (75.0 + 40.0 * (noise(k, 1, 1) - 0.5), 0.0);
+            let trunk = stroke(from, (75.0, 319.0), 46.0, k);
+            let mut runs: Vec<Run> = Vec::new();
+            let n = trunk.len() - 1;
+            for i in 0..n {
+                let w = |i: usize| 3.0 - 1.1 * i as f32 / n as f32;
+                runs.push((trunk[i], trunk[i + 1], w(i), w(i + 1)));
+                if i > 0 && i + 2 < n && noise(i as i32, k, 4) > 0.45 {
+                    let side = if noise(i as i32, k, 5) > 0.5 {
+                        1.0
+                    } else {
+                        -1.0
+                    };
+                    let p = trunk[i];
+                    let reach = 26.0 + 34.0 * noise(i as i32, k, 6);
+                    let end = (p.0 + side * reach, (p.1 + reach * 1.7).min(312.0));
+                    let arm = stroke(p, end, 16.0, k + 7 * i as i32);
+                    let m = arm.len() - 1;
+                    for j in 0..m {
+                        let w = |j: usize| 1.7 * (1.0 - j as f32 / m as f32) + 0.25;
+                        runs.push((arm[j], arm[j + 1], w(j), w(j + 1)));
+                    }
                 }
             }
-            p
+            paint(150, 640, |x, y| {
+                let (x, y) = (x + 75.0, y + 320.0);
+                if power == 0.0 || y > 330.0 {
+                    return None;
+                }
+                let mut v = 0.0f32;
+                for &(a, b, wa, wb) in &runs {
+                    if y < a.1.min(b.1) - 12.0 || y > a.1.max(b.1) + 12.0 {
+                        continue;
+                    }
+                    let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+                    let l = (dx * dx + dy * dy).max(0.01);
+                    let t = (((x - a.0) * dx + (y - a.1) * dy) / l).clamp(0.0, 1.0);
+                    let d = ((x - a.0 - dx * t).powi(2) + (y - a.1 - dy * t).powi(2)).sqrt();
+                    let w = (wa + (wb - wa) * t) * power;
+                    v = v.max(w / (d + 0.35 * w));
+                }
+                // Light on the ground where it strikes.
+                let g = 1.0 - ((x - 75.0).powi(2) + 4.0 * (y - 319.0).powi(2)).sqrt() / 26.0;
+                let v = v.max(1.6 * g * power);
+                if v > 1.7 {
+                    Some(Dot::Lamp(0))
+                } else if v > 1.0 {
+                    Some(Dot::Lamp(8))
+                } else {
+                    let n = noise(x as i32, y as i32, seed);
+                    (v > 0.28 + 0.30 * n).then_some(Dot::Tone(Ramp::Teal, 0.18 + 0.75 * v))
+                }
+            })
         })
         .collect()
 }
 
-/// The great chorus: rings and a pillar of violet light, then the burst.
+/// The great chorus: braided strands of violet light and sap spores gather
+/// into a pillar, then it bursts over the ground.
 fn chorus(second: bool) -> Vec<Picture> {
     let frames = if second { 16 } else { 24 };
     (0..frames)
@@ -682,43 +714,66 @@ fn chorus(second: bool) -> Vec<Picture> {
             let t = f as f32 / frames as f32;
             paint(300, 260, |x, y| {
                 let y = y - 40.0;
+                let q = noise(x as i32 + 300, y as i32 + 300, 11);
                 let d = (x * x + 4.0 * y * y).sqrt();
-                if second {
-                    let front = 145.0 * (1.0 - (1.0 - t).powi(2));
-                    let e = 1.0 - (d - front).abs() / (24.0 * (1.0 - t) + 1.0);
-                    let col = 1.0 - x.abs() / (16.0 * (1.0 - t));
-                    if y < 0.0 && col > 0.0 && t < 0.6 {
-                        return Some(if col > 0.5 {
-                            Dot::Lamp(0)
-                        } else {
-                            Dot::Lamp(12)
-                        });
-                    }
-                    (e > 0.0 && e > 0.5 * wisps(x, y, 6.0, 9))
-                        .then_some(Dot::Tone(Ramp::Violet, 0.5 + 0.6 * e - 0.3 * t))
+                // Spores drift up everywhere in the light.
+                let cell = ((x + 300.0) / 9.0, (y + 300.0 + 90.0 * t) / 9.0);
+                let own = (cell.0.floor() as i32, cell.1.floor() as i32);
+                let at = |k| 0.25 + 0.5 * noise(own.0, own.1, k);
+                let speck = (cell.0.fract() - at(1)).abs() < 0.13
+                    && (cell.1.fract() - at(2)).abs() < 0.13
+                    && noise(own.0, own.1, 3) > 0.80;
+                // The pillar: soft at the sides, broader at foot and top.
+                let height = (-y / 170.0).clamp(0.0, 1.0);
+                let girth =
+                    if second {
+                        30.0 * (1.0 - t).powf(0.7)
+                    } else {
+                        4.0 + 22.0 * t * t
+                    } * (0.72 + 1.1 * (1.0 - height * 5.0).max(0.0).powi(2) + 0.35 * height);
+                let sway = 0.22 * girth * (y / 17.0 + 9.0 * t).sin();
+                let fade = if second {
+                    1.0 - t * t
                 } else {
-                    for k in 0..5 {
-                        let q = (t * 1.6 - k as f32 * 0.14).clamp(0.0, 1.0);
-                        if q <= 0.0 || q >= 1.0 {
-                            continue;
-                        }
-                        let (r, h) = (120.0 * (1.0 - q) + 8.0, 105.0 * (1.0 - q));
-                        let d = (x * x + 4.0 * (y + h).powi(2)).sqrt();
-                        let e = 1.0 - (d - r).abs() / 3.4;
-                        if e > 0.0 {
-                            return Some(if e > 0.7 {
-                                Dot::Lamp(12)
-                            } else {
-                                Dot::Tone(Ramp::Violet, 0.5 + 0.5 * q)
-                            });
-                        }
+                    (t * 2.5 - 0.3).clamp(0.0, 1.0)
+                };
+                let flow = wisps(x * 2.2, y * 0.6 + 120.0 * t, 8.0, 4);
+                let pillar = if y < 4.0 {
+                    (1.0 - ((x - sway * 0.4) / girth.max(0.5)).powi(2))
+                        * fade
+                        * (0.62 + 0.75 * flow)
+                } else {
+                    0.0
+                };
+                // On the ground: a wave with a torn front, or a gathering glow.
+                let ground = if second {
+                    let a = (x / d.max(0.01), 2.0 * y / d.max(0.01));
+                    let torn = smooth(a.0 * 5.0 + 50.0, a.1 * 5.0 + 50.0, 21) - 0.5;
+                    let front = 140.0 * (1.0 - (1.0 - t).powi(2)) * (1.0 + 0.16 * torn);
+                    let behind = (front - d) / (62.0 * (1.0 - 0.4 * t));
+                    if behind < 0.0 {
+                        0.0
+                    } else {
+                        ((1.0 - behind) * 1.15 * (1.0 - t * 0.75)).max(0.0)
+                            * (0.45 + 0.9 * wisps(x, y * 2.0, 9.0, 9))
                     }
-                    let col = 1.0 - x.abs() / (3.0 + 10.0 * t);
-                    (y < 0.0
-                        && col > 0.0
-                        && t > 0.25
-                        && noise(x as i32 + 200, (y + 60.0 * t) as i32 + 300, 4) < col + 0.2)
-                        .then_some(Dot::Tone(Ramp::Violet, 0.6 + 0.5 * col))
+                } else {
+                    // Strands wind inward along the ground.
+                    let a = y.atan2(x * 0.5);
+                    let arm = ((a * 3.0 + d / 13.0 + 14.0 * t).sin() * 0.5 + 0.5).powi(3);
+                    let reach = 118.0 * (1.0 - t).powf(0.6) + 24.0;
+                    (1.0 - d / reach).max(0.0) * (0.30 + 1.15 * arm) * (t * 6.0).min(1.0)
+                };
+                let v = pillar.max(ground);
+                if speck && (v > 0.06 || (y < 0.0 && x.abs() < 70.0 * fade)) {
+                    return Some(Dot::Lamp(6));
+                }
+                if v > 1.02 {
+                    Some(Dot::Lamp(0))
+                } else if v > 0.84 {
+                    Some(Dot::Lamp(12))
+                } else {
+                    (v > 0.12 + 0.30 * q).then_some(Dot::Tone(Ramp::Violet, 0.28 + 0.80 * v))
                 }
             })
         })
@@ -1074,9 +1129,9 @@ pub fn frames(name: &str) -> Vec<Picture> {
                 let r = 14.0 + 9.0 * f as f32;
                 paint(260, 260, |x, y| {
                     // White inside, cooling outward, with long soft rays.
-                    let a = y.atan2(x) / TAU;
-                    let ray = smooth(a * 22.0 + 60.0, f as f32 * 0.4 + 9.0, 5);
-                    let d = (x * x + y * y).sqrt() / (r * (0.86 + 0.42 * ray));
+                    let q = (x * x + y * y).sqrt().max(0.01);
+                    let ray = smooth(x / q * 4.0 + 60.0, y / q * 4.0 + 60.0 + 0.1 * f as f32, 5);
+                    let d = q / (r * (0.86 + 0.42 * ray));
                     let grain = noise(x as i32 + 500, y as i32 + 500, 6 + f) * 0.16;
                     let v = 1.0 - d + grain;
                     if d >= 1.0 {

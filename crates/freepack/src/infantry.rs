@@ -449,14 +449,21 @@ fn figure(id: &str, pose: Pose) -> Model {
         "KIFOREM" => {
             // The champion: a giant with a stovepipe hat and a sledge.
             g.legs(0.110, SOOT, SOOT);
-            g.cone(v(0.0, 0.0, 0.36), v(0.0, 0.0, 0.84), 0.23, 0.25, HOUSE);
+            g.cone(v(0.0, 0.0, 0.36), v(0.0, 0.0, 0.84), 0.23, 0.25, SOOT);
+            g.cone(
+                v(-0.02, 0.0, 0.60),
+                v(-0.02, 0.0, 0.86),
+                0.255,
+                0.262,
+                HOUSE,
+            );
             g.cone(v(0.10, 0.0, 0.40), v(0.10, 0.0, 0.72), 0.15, 0.15, COAT);
             g.ball(v(0.0, 0.0, 0.97), 0.125, SKIN);
             g.ball(v(0.06, 0.0, 0.92), 0.10, mat(0.82, 0.80, 0.76));
             g.rod(v(0.0, 0.0, 1.05), v(0.0, 0.0, 1.075), 0.20, SOOT);
             g.rod(v(0.0, 0.0, 1.07), v(0.0, 0.0, 1.34), 0.125, SOOT);
             g.rod(v(0.0, 0.0, 1.09), v(0.0, 0.0, 1.14), 0.135, EMBER);
-            let (r, _) = g.arms(0.095, HOUSE, SKIN);
+            let (r, _) = g.arms(0.095, SOOT, SKIN);
             let d = match pose.arms {
                 Arms::Aim(k) => v(1.0, 0.0, 1.0 - 8.0 * k).unit(),
                 _ => v(0.25, 0.30, 1.0).unit(),
@@ -470,7 +477,7 @@ fn figure(id: &str, pose: Pose) -> Model {
         "VCACOLY" => {
             // A soldier of the Choir: bare green legs under a short mantle,
             // bone ribs over the chest, a thorn lance held level.
-            g.legs(0.056, LEAF, BONE);
+            g.legs(0.056, ROBE, BONE);
             g.cone(v(0.0, 0.0, 0.42), v(0.0, 0.0, 0.80), 0.145, 0.125, HOUSE);
             ribs(&mut g, 0.135);
             g.ball(v(0.0, 0.0, 0.92), 0.130, ROBE);
@@ -490,7 +497,7 @@ fn figure(id: &str, pose: Pose) -> Model {
         }
         "VCSPIT" => {
             // Bent under a living mortar.
-            g.legs(0.060, LEAF, BONE);
+            g.legs(0.060, ROBE, BONE);
             g.limb(
                 &[v(-0.02, 0.0, 0.46), v(0.02, 0.0, 0.66), v(0.14, 0.0, 0.76)],
                 0.14,
@@ -498,7 +505,7 @@ fn figure(id: &str, pose: Pose) -> Model {
                 ROBE,
             );
             ribs(&mut g, 0.16);
-            g.ball(v(0.24, 0.0, 0.80), 0.10, LEAF);
+            g.ball(v(0.24, 0.0, 0.80), 0.10, ROBE);
             g.ball(v(0.31, 0.05, 0.82), 0.035, SAP);
             g.ball(v(0.31, -0.05, 0.82), 0.035, SAP);
             let up = if matches!(pose.arms, Arms::Aim(_)) {
@@ -508,7 +515,8 @@ fn figure(id: &str, pose: Pose) -> Model {
             };
             let d = v(1.0 - up * 0.6, 0.0, up).unit();
             let c = v(-0.12, 0.0, 0.78);
-            g.ball(c, 0.25, HOUSE);
+            g.ball(c, 0.25, ROBE);
+            g.ball(c + v(0.0, 0.0, 0.10), 0.19, HOUSE);
             for s in [-1.0, 1.0] {
                 g.ball(c + v(-0.06, 0.19 * s, -0.03), 0.105, SAP);
             }
@@ -521,12 +529,12 @@ fn figure(id: &str, pose: Pose) -> Model {
             }
             g.ball(c + d.times(0.52), 0.07, SAP);
             g.flash(c + d.times(0.55), d, SAP);
-            g.arms(0.045, LEAF, BONE);
+            g.arms(0.045, ROBE, BONE);
         }
         "VCGRAFT" => {
             // A gardener under a toadstool cap: apron of leaves, ribs, a
             // satchel of cuttings and a long grafting hook.
-            g.legs(0.060, LEAF, BONE);
+            g.legs(0.060, ROBE, BONE);
             g.cone(v(0.0, 0.0, 0.40), v(0.0, 0.0, 0.84), 0.17, 0.13, OCHRE);
             ribs(&mut g, 0.15);
             let c = g.p(v(0.0, 0.0, 0.93));
@@ -569,7 +577,7 @@ fn figure(id: &str, pose: Pose) -> Model {
                 ],
                 0.058,
                 0.026,
-                STEEL,
+                BONE,
             );
         }
         "VCCANTOR" => {
@@ -641,7 +649,7 @@ fn figure(id: &str, pose: Pose) -> Model {
 }
 
 const SAFETY_FIRE: Mat = glow(1.0, 0.72, 0.18);
-const SAFETY_LEAF: Mat = mat(0.52, 0.40, 0.22);
+const SAFETY_LEAF: Mat = mat(0.44, 0.27, 0.56);
 
 /// The bone ribs that every walker of the Choir wears, with thorns on the
 /// shoulders; `r` is the girth of the chest.
@@ -683,7 +691,7 @@ fn hound(m: &mut Model, pose: Pose) {
     };
     m.ball(V(0.0, 0.0, z(0.40)), V(0.32, 0.15, 0.17), HOUSE);
     m.ball(V(0.24, 0.0, z(0.45)), V(0.16, 0.16, 0.17), ROBE);
-    m.ball(V(0.42 + lunge, 0.0, z(0.52)), V(0.14, 0.11, 0.11), LEAF);
+    m.ball(V(0.42 + lunge, 0.0, z(0.52)), V(0.14, 0.11, 0.11), ROBE);
     for s in [-1.0, 1.0] {
         m.ball(V(0.50 + lunge, 0.06 * s, z(0.57)), V(0.04, 0.04, 0.04), SAP);
         limb(
@@ -707,7 +715,7 @@ fn hound(m: &mut Model, pose: Pose) {
                 ],
                 0.060,
                 0.035,
-                LEAF,
+                ROBE,
             );
         }
     }

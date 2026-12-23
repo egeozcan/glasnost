@@ -15,6 +15,11 @@ use crate::solid::{Model, V};
 // spec: S-0105 Constants (model units per lepton) with 256 leptons a cell
 pub const UNITS: f32 = 42.4;
 
+/// Voxels to a model unit: the grid is finer than the picture, so that small
+/// parts and round outlines keep their shape. The bounds shrink it back.
+// spec: S-0105 F4 (voxel size from the bounds and the grid size)
+const FINE: f32 = 2.0;
+
 /// The scale stored with every section: a model unit in the units of the
 /// animation file's shifts.
 const SCALE: f32 = 1.0 / 12.0;
@@ -63,9 +68,10 @@ const STEPS: usize = 12;
 
 fn limb(model: &Model, number: usize) -> Option<Limb> {
     let (lo, hi) = model.bounds()?;
-    let cell = 1.0 / UNITS;
-    let lo = [lo.0, lo.1, lo.2].map(|v| (v * UNITS).floor() as i32 - 1);
-    let hi = [hi.0, hi.1, hi.2].map(|v| (v * UNITS).ceil() as i32 + 1);
+    let cell = 1.0 / (UNITS * FINE);
+    let rounds = model.balls();
+    let lo = [lo.0, lo.1, lo.2].map(|v| (v * UNITS * FINE).floor() as i32 - 1);
+    let hi = [hi.0, hi.1, hi.2].map(|v| (v * UNITS * FINE).ceil() as i32 + 1);
     let n: [i32; 3] = [0, 1, 2].map(|a| (hi[a] - lo[a]).clamp(1, 250));
     let point = |x: i32, y: i32, z: i32| {
         V(
@@ -119,7 +125,7 @@ fn limb(model: &Model, number: usize) -> Option<Limb> {
                 // which keeps thin parts lit.
                 let mut o = V(0.0, 0.0, 0.0);
                 for (dx, dy, dz) in ball(3) {
-                    if !solid(x + dx, y + dy, z + dz) {
+                    if !solid(x + 2 * dx, y + 2 * dy, z + 2 * dz) {
                         o = o + V(dx as f32, dy as f32, dz as f32);
                     }
                 }
@@ -131,7 +137,11 @@ fn limb(model: &Model, number: usize) -> Option<Limb> {
                     .fold((0, f32::MIN), |b, v| if v.1 > b.1 { v } else { b })
                     .0;
                 let (tone, _) = m.detail(p, nn);
-                let tone = tone * relief(&solid, x, y, z) * (0.78 + 0.22 * under(z, n[2]));
+                let open = model.open(&rounds, p, nn);
+                let tone = tone
+                    * (0.62 + 0.42 * open)
+                    * relief(&solid, x, y, z)
+                    * (0.78 + 0.22 * under(z, n[2]));
                 let color = if m.house {
                     palette::house(0.80 * tone)
                 } else if m.glow {
@@ -158,8 +168,8 @@ fn limb(model: &Model, number: usize) -> Option<Limb> {
         header_raw: [1, 0],
         scale: f(SCALE),
         transform: IDENTITY.map(|r| r.map(f)),
-        min: lo.map(|v| f(v as f32)),
-        max: [0, 1, 2].map(|a| f((lo[a] + n[a]) as f32)),
+        min: lo.map(|v| f(v as f32 / FINE)),
+        max: [0, 1, 2].map(|a| f((lo[a] + n[a]) as f32 / FINE)),
         size,
         normals_mode: 4,
         columns: column_bytes(&voxels, size),
@@ -178,7 +188,7 @@ fn relief(solid: &impl Fn(i32, i32, i32) -> bool, x: i32, y: i32, z: i32) -> f32
     let (mut near, mut all) = (0, 0);
     for (dx, dy, dz) in ball(3) {
         all += 1;
-        near += i32::from(solid(x + dx, y + dy, z + dz));
+        near += i32::from(solid(x + 2 * dx, y + 2 * dy, z + 2 * dz));
     }
     let k = near as f32 / all as f32;
     // Gentle curves stay even; only true edges and creases show.
@@ -200,7 +210,7 @@ fn thicken(voxels: &mut Vec<Voxel>, n: [i32; 3], full: &[bool]) {
         done[at(v.x.into(), v.y.into(), v.z.into())] = true;
     }
     let mut from = 0;
-    for _ in 0..3 {
+    for _ in 0..4 {
         let to = voxels.len();
         for i in from..to {
             let v = voxels[i];
