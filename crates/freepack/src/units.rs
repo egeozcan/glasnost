@@ -14,16 +14,16 @@ const Y: V = V(0.0, 1.0, 0.0);
 const Z: V = V(0.0, 0.0, 1.0);
 
 /// Paint in the owner's colour, in riveted plates.
-const HOUSE: Mat = PAINT.with(Pattern::Panels(0.33));
-const WHITE: Mat = mat(0.76, 0.79, 0.81).with(Pattern::Panels(0.31));
-const SHELL: Mat = mat(0.42, 0.51, 0.61).with(Pattern::Panels(0.23));
-const GLASS: Mat = mat(0.12, 0.34, 0.52).with(Pattern::Panels(0.24));
+const HOUSE: Mat = PAINT.with(Pattern::Hull(0.33));
+const WHITE: Mat = mat(0.75, 0.81, 0.87).with(Pattern::Hull(0.31));
+const SHELL: Mat = mat(0.42, 0.51, 0.61).with(Pattern::Hull(0.23));
+const GLASS: Mat = mat(0.12, 0.34, 0.52).with(Pattern::Hull(0.24));
 const CYAN: Mat = glow(0.35, 1.0, 0.95);
 
-const IRON: Mat = mat(0.40, 0.39, 0.385).with(Pattern::Panels(0.25));
-const PLATE: Mat = mat(0.56, 0.54, 0.51).with(Pattern::Panels(0.16));
+const IRON: Mat = mat(0.40, 0.39, 0.385).with(Pattern::Hull(0.25));
+const PLATE: Mat = mat(0.56, 0.54, 0.51).with(Pattern::Hull(0.16));
 const DARK: Mat = mat(0.15, 0.14, 0.14);
-const RUST: Mat = mat(0.58, 0.31, 0.20).with(Pattern::Panels(0.19));
+const RUST: Mat = mat(0.58, 0.31, 0.20).with(Pattern::Hull(0.19));
 const EMBER: Mat = glow(1.0, 0.38, 0.08);
 const TREAD: Mat = mat(0.20, 0.19, 0.18).with(Pattern::Ribs(0.10));
 
@@ -112,7 +112,7 @@ fn meridian(id: &str) -> Craft {
             m.ball(
                 V(-0.12, 0.0, 0.32),
                 V(0.40, 0.36, 0.30),
-                GLASS.with(Pattern::Panels(0.14)),
+                GLASS.with(Pattern::Hull(0.14)),
             );
             ring(&mut m, V(-0.12, 0.0, 0.32), (X, Y), 0.40, 0.045, WHITE);
             ring(&mut m, V(-0.12, 0.0, 0.32), (Y, Z), 0.38, 0.035, WHITE);
@@ -624,7 +624,7 @@ fn stack(m: &mut Model, x: f32, y: f32, z: f32, h: f32, r: f32) {
 
 fn kiln(id: &str) -> Craft {
     let mut m = Model::new();
-    let riveted = IRON.with(Pattern::Panels(0.16));
+    let riveted = IRON.with(Pattern::Hull(0.16));
     match id {
         "KIWORKS" => {
             tracks(&mut m, -0.62, 1.24, 0.36, 0.20, 0.24);
@@ -947,7 +947,7 @@ fn kiln(id: &str) -> Craft {
                 0.72,
                 0.26,
                 0.20,
-                RUST.with(Pattern::Panels(0.16)),
+                RUST.with(Pattern::Hull(0.16)),
             );
             hull(&mut m, -0.57, 0.74, 0.275, 0.05, DARK);
             // A painted rail, tyres along the sides and a towing post.
@@ -993,7 +993,7 @@ fn kiln(id: &str) -> Craft {
                 1.24,
                 0.29,
                 0.22,
-                IRON.with(Pattern::Panels(0.2)),
+                IRON.with(Pattern::Hull(0.2)),
             );
             hull(&mut m, -1.11, 1.25, 0.305, 0.05, RUST);
             m.cone(V(0.86, 0.0, 0.05), V(1.34, 0.0, 0.07), 0.10, 0.02, DARK);
@@ -1406,46 +1406,44 @@ fn choir(id: &str) -> Craft {
             );
         }
         "VCSNAIL" => {
-            // A walking mortar: a broad green shell with a spiral on each side
-            // and one facing ahead, and a neck that rears up to a wide funnel.
-            m.ball(V(0.02, 0.0, 0.10), V(0.58, 0.24, 0.10), shell);
-            m.ball(V(-0.16, 0.0, 0.36), V(0.36, 0.33, 0.32), LEAF);
+            // A walking mortar: a tall green shell carried high, a spiral on
+            // each side, a low blunt head with eyes on stalks, and the
+            // mortar's mouth standing up out of the shell's top.
+            m.ball(V(0.04, 0.0, 0.10), V(0.62, 0.24, 0.11), shell);
+            m.ball(V(-0.12, 0.0, 0.46), V(0.43, 0.42, 0.41), LEAF);
             for s in [-1.0, 1.0] {
-                for (r, k, y) in [(0.25, 0.045, 0.22), (0.15, 0.045, 0.29), (0.05, 0.05, 0.32)] {
-                    ring(&mut m, V(-0.16, y * s, 0.38), (X, Z), r, k, BONE);
+                for (r, k, y) in [(0.30, 0.055, 0.29), (0.17, 0.055, 0.38), (0.05, 0.06, 0.41)] {
+                    ring(&mut m, V(-0.12, y * s, 0.48), (X, Z), r, k, BONE);
                 }
-                m.ball(V(0.10, 0.23 * s, 0.32), V(0.07, 0.07, 0.07), SAP);
             }
-            ring(&mut m, V(-0.12, 0.0, 0.40), (Y, Z), 0.31, 0.05, HOUSE);
-            crest(&mut m, V(-0.12, 0.0, 0.66), V(-0.46, 0.0, 0.46), 0.26, 4);
-            limb(
-                &mut m,
-                &[
-                    V(0.30, 0.0, 0.14),
-                    V(0.48, 0.0, 0.36),
-                    V(0.42, 0.0, 0.66),
-                    V(0.46, 0.0, 0.84),
-                ],
-                0.12,
-                0.08,
-                shell,
-            );
-            m.cone(V(0.45, 0.0, 0.80), V(0.62, 0.0, 1.06), 0.09, 0.20, HOUSE);
-            m.ball(V(0.62, 0.0, 1.05), V(0.14, 0.15, 0.10), SAP);
-            for i in 0..6 {
-                let a = i as f32 * 1.0472;
-                let o = V(-0.84, 0.0, 0.54).times(a.cos() * 0.19) + Y.times(a.sin() * 0.19);
-                let c = V(0.62, 0.0, 1.06);
+            // The coil as it shows from ahead: ribs over the shell's brow.
+            for (x, r) in [(0.08, 0.37), (0.20, 0.29)] {
+                ring(&mut m, V(x, 0.0, 0.46), (Y, Z), r, 0.035, CHITIN);
+            }
+            ring(&mut m, V(-0.12, 0.0, 0.48), (Y, Z), 0.40, 0.055, HOUSE);
+            m.cone(V(-0.10, 0.0, 0.78), V(0.06, 0.0, 1.12), 0.15, 0.24, HOUSE);
+            m.ball(V(0.06, 0.0, 1.11), V(0.17, 0.18, 0.07), SAP);
+            for i in 0..7 {
+                let a = i as f32 * 0.8976;
+                let c = V(0.06 + 0.22 * a.cos(), 0.23 * a.sin(), 1.10);
                 m.cone(
-                    c + o,
-                    c + o.times(1.35) + V(0.07, 0.0, 0.10),
-                    0.035,
+                    c,
+                    c + V(0.10 * a.cos() + 0.03, 0.10 * a.sin(), 0.14),
+                    0.04,
                     0.008,
                     BONE,
                 );
             }
+            m.ball(V(0.56, 0.0, 0.20), V(0.18, 0.17, 0.15), shell);
             for s in [-1.0, 1.0] {
-                m.ball(V(0.56, 0.09 * s, 0.40), V(0.04, 0.04, 0.045), SAP);
+                limb(
+                    &mut m,
+                    &[V(0.60, 0.08 * s, 0.30), V(0.70, 0.20 * s, 0.48)],
+                    0.035,
+                    0.025,
+                    HIDE,
+                );
+                m.ball(V(0.70, 0.20 * s, 0.50), V(0.05, 0.05, 0.05), SAP);
             }
         }
         "VCLOUSE" => {
@@ -1571,50 +1569,62 @@ fn choir(id: &str) -> Craft {
             m.ball(V(0.60, 0.0, 0.72), V(0.055, 0.055, 0.055), SAP);
         }
         "VCKRAKEN" => {
-            m.ball(V(-0.30, 0.0, 0.30), V(0.52, 0.36, 0.36), shell);
-            m.ball(V(-0.70, 0.0, 0.42), V(0.24, 0.20, 0.20), HOUSE);
-            m.ball(V(-0.30, 0.0, 0.34), V(0.07, 0.38, 0.38), HOUSE);
-            // Ribs of bone show through the mantle, a crest runs down it and
-            // sap glows in its sides.
-            for x in [-0.52, -0.16, 0.0] {
-                let r = 0.38 - 0.25 * (x + 0.28_f32).powi(2);
-                for s in [-1.0, 1.0] {
-                    limb(
-                        &mut m,
-                        &[
-                            V(x, 0.05 * s, 0.30 + r),
-                            V(x + 0.03, 0.72 * r * s, 0.30 + 0.72 * r),
-                            V(x + 0.05, r * s, 0.26),
-                        ],
-                        0.035,
-                        0.02,
-                        BONE,
+            // A great squid at the surface: a long pointed mantle with fins
+            // behind, two huge eyes, arms fanned flat on the water ahead and
+            // foam around it all.
+            const FOAM: Mat = mat(0.80, 0.90, 0.94).with(Pattern::Mottle(0.05));
+            for i in 0..7 {
+                let i = i as f32;
+                let k = 1.0 - 0.11 * i;
+                m.ball(
+                    V(-0.02 - 0.13 * i, 0.0, 0.18),
+                    V(0.20, 0.32 * k, 0.29 * k),
+                    if i as i32 % 3 == 1 { HOUSE } else { shell },
+                );
+            }
+            // The tail's fins spread wide and flat.
+            for s in [-1.0, 1.0] {
+                for i in 0..6 {
+                    let i = i as f32;
+                    m.ball(
+                        V(-0.52 - 0.07 * i, (0.14 + 0.055 * (5.0 - i)) * s, 0.16),
+                        V(0.12, 0.13, 0.045),
+                        HOUSE,
                     );
-                    m.ball(V(x + 0.09, 0.86 * r * s, 0.42), V(0.05, 0.04, 0.05), SAP);
+                }
+                m.ball(V(0.12, 0.24 * s, 0.26), V(0.13, 0.10, 0.12), BONE);
+                m.ball(V(0.17, 0.29 * s, 0.27), V(0.08, 0.07, 0.085), SAP);
+                // Three arms a side, tapering, suckers along their edge.
+                for (k, (y, far, curl)) in
+                    [(0.10, 0.98, 0.10), (0.42, 0.86, 0.24), (0.74, 0.52, 0.30)]
+                        .into_iter()
+                        .enumerate()
+                {
+                    let path = [
+                        V(0.14, 0.10 * s, 0.12),
+                        V(far * 0.45, (y * 0.62 + 0.06) * s, 0.05),
+                        V(far * 0.80, (y + 0.05) * s, 0.06),
+                        V(far, y * s, 0.14 + 0.05 * k as f32),
+                        V(far - 0.04, (y - curl) * s, 0.24 + 0.06 * k as f32),
+                    ];
+                    limb(&mut m, &path, 0.105, 0.022, HIDE);
+                    for (a, b) in [(1, 2), (2, 3)] {
+                        for t in [0.2, 0.7] {
+                            let p = path[a] + (path[b] - path[a]).times(t);
+                            m.ball(p + V(0.0, 0.05 * s, 0.05), V(0.032, 0.032, 0.032), BONE);
+                        }
+                    }
                 }
             }
-            crest(&mut m, V(-0.02, 0.0, 0.62), V(-0.78, 0.0, 0.56), 0.26, 6);
-            for s in [-1.0, 1.0] {
-                m.ball(V(0.10, 0.22 * s, 0.34), V(0.11, 0.09, 0.11), BONE);
-                m.ball(V(0.17, 0.25 * s, 0.35), V(0.06, 0.06, 0.07), SAP);
-                for (k, (y, x, z)) in [(0.10, 1.05, 0.42), (0.30, 0.90, 0.52), (0.50, 0.55, 0.40)]
-                    .into_iter()
-                    .enumerate()
-                {
-                    limb(
-                        &mut m,
-                        &[
-                            V(0.05, 0.16 * s, 0.06),
-                            V(x * 0.55, (y + 0.10) * s, 0.02),
-                            V(x * 0.85, (y + 0.06) * s, z * 0.6),
-                            V(x, y * s, z),
-                            V(x - 0.12, y * 0.8 * s, z + 0.10),
-                        ],
-                        0.10,
-                        0.03,
-                        if k == 1 { HOUSE } else { HIDE },
-                    );
-                }
+            crest(&mut m, V(-0.10, 0.0, 0.44), V(-0.66, 0.0, 0.32), 0.16, 4);
+            for i in 0..26 {
+                let a = i as f32 * 0.2417;
+                let wide = 1.0 + 0.10 * (i as f32 * 2.4).sin();
+                m.ball(
+                    V(-0.30 + 0.60 * a.cos() * wide, 0.42 * a.sin() * wide, 0.01),
+                    V(0.075, 0.055, 0.02),
+                    FOAM,
+                );
             }
         }
         "VCMOTH" => {

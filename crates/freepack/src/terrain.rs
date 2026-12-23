@@ -219,10 +219,11 @@ impl Theater {
             (Theater::Desert, Green) => mix([0.34, 0.42, 0.16], [0.76, 0.62, 0.34], 0.30 + 2.0 * g),
             (Theater::NewUrban, Clear) => {
                 let slab = slabs(u, v, 2, 0.02);
-                scale(
+                let c = scale(
                     [0.50, 0.49, 0.46],
-                    slab * (1.0 + 0.30 * g + 0.12 * own(4, 0)),
-                )
+                    slab * (1.0 + 0.34 * g + 0.30 * own(3, 0)),
+                );
+                street(c, u, v, k)
             }
             (Theater::NewUrban, Rough) => {
                 scale([0.45, 0.38, 0.32], 0.95 + 1.2 * g + 0.3 * own(6, 1))
@@ -232,9 +233,26 @@ impl Theater {
                 let row = (v * 8.0).floor();
                 let seam = (v * 8.0).rem_euclid(1.0) < 0.16
                     || (u * 4.0 + row * 0.5).rem_euclid(1.0) < 0.09;
-                scale([0.56, 0.33, 0.24], if seam { 0.72 } else { 1.0 + 0.4 * g })
+                let brick = noise((u * 4.0 + row * 0.5).floor() as i32, row as i32, 57 + k);
+                scale(
+                    [0.54, 0.36, 0.27],
+                    if seam {
+                        0.72
+                    } else {
+                        0.86 + 0.24 * brick + 0.5 * g + 0.3 * own(3, 8)
+                    },
+                )
             }
-            (Theater::NewUrban, Green) => scale([0.26, 0.45, 0.19], 1.0 + 0.5 * g),
+            (Theater::NewUrban, Green) => {
+                // A park lawn: worn and clovered in places.
+                let c = mix(
+                    [0.25, 0.41, 0.17],
+                    [0.42, 0.47, 0.22],
+                    0.30 + 1.2 * g + 0.7 * own(3, 6),
+                );
+                let c = scale(c, 1.0 + 0.6 * g + 0.3 * own(6, 7));
+                if dot(28, 53, 0.90) { scale(c, 1.20) } else { c }
+            }
             (Theater::Lunar, Clear) => {
                 let c = scale([0.45, 0.45, 0.49], 1.0 + 0.55 * g + 0.25 * own(4, 0));
                 pits(c, u, v, k, 0)
@@ -341,10 +359,10 @@ impl Theater {
         // Broad swells and calm patches, and a glint here and there.
         let calm = (wrap(u, v, 2, k * 17 + 67) - 0.5) * inside(u, v);
         let t = 0.18
-            + (0.20 + 0.16 * calm) * wave
-            + 0.45 * own
-            + 0.30 * calm
-            + 0.4 * (wrap(u, v, 18, 64) - 0.5);
+            + (0.11 + 0.16 * calm) * wave
+            + 0.42 * own
+            + 0.34 * calm
+            + 0.22 * (wrap(u, v, 18, 64) - 0.5);
         let c = mix(deep, crest, t);
         if k % 4 == 1 && own > 0.16 && wrap(u, v, 24, 68) > 0.80 {
             mix(c, [0.90, 0.97, 1.0], 0.6)
@@ -360,6 +378,58 @@ fn blend(l: [f32; 4], u: f32, v: f32) -> f32 {
     let s = |t: f32| t * t * (3.0 - 2.0 * t);
     let (u, v) = (s(u), s(v));
     (l[0] * (1.0 - u) + l[1] * u) * (1.0 - v) + (l[3] * (1.0 - u) + l[2] * u) * v
+}
+
+/// What a city's pavement gathers, by variant: cracks, a manhole, a drain,
+/// relaid and sunken slabs, moss in the joints, an oil stain.
+fn street(c: Rgb, u: f32, v: f32, k: i32) -> Rgb {
+    let (x, y) = (u - 0.5, v - 0.5);
+    let quarter = (u > 0.5, v > 0.5);
+    let joint = (u * 2.0).fract().min((v * 2.0).fract()) < 0.05;
+    match k {
+        1 if quarter == (true, false) && !joint => scale([0.60, 0.57, 0.52], c[0] / 0.47),
+        2 => {
+            // A crack wanders from edge to edge of the cell's middle.
+            let line = 0.22 * (smooth(u * 7.0 + 3.0, 1.0, 811) - 0.5)
+                + 0.10 * (smooth(u * 19.0 + 3.0, 1.0, 812) - 0.5);
+            let d = (y - 0.5 * x - line).abs();
+            if d < 0.014 && x.abs() < 0.36 {
+                scale(c, 0.52)
+            } else if d < 0.030 && x.abs() < 0.34 {
+                scale(c, 1.10)
+            } else {
+                c
+            }
+        }
+        3 => {
+            let d = ((u - 0.25).powi(2) + (v - 0.72).powi(2)).sqrt();
+            if d < 0.115 {
+                let bars = (u * 26.0).fract() < 0.4 || (v * 26.0).fract() < 0.4;
+                scale([0.32, 0.31, 0.31], if bars { 1.15 } else { 0.72 })
+            } else if d < 0.145 {
+                scale(c, 0.62)
+            } else {
+                c
+            }
+        }
+        4 if quarter == (false, true) => scale(c, 0.86),
+        5 => {
+            let stain =
+                1.0 - (x * x + 1.6 * y * y).sqrt() / (0.20 + 0.20 * smooth(u * 5.0, v * 5.0, 813));
+            scale(c, 1.0 - 0.30 * (stain * 2.0).clamp(0.0, 1.0))
+        }
+        6 => {
+            // Moss creeps out of the crossing of the joints.
+            let d = x.abs().min(y.abs());
+            let n = smooth(u * 13.0, v * 13.0, 814);
+            if d < 0.045 * n + 0.012 && x.abs().max(y.abs()) < 0.40 {
+                mix(c, [0.27, 0.36, 0.18], 0.75)
+            } else {
+                c
+            }
+        }
+        _ => c,
+    }
 }
 
 /// Paving: darker joints between `n` slabs a side.
@@ -797,18 +867,18 @@ pub fn tiles(th: Theater) -> Vec<(String, Vec<u8>)> {
         let hard = th == Theater::NewUrban && kind != Rough;
         for m in 0..16usize {
             let level = [0, 1, 2, 3].map(|c| if m & (1 << c) != 0 { 1.0 } else { 0.0 });
-            for k in 0..if hard {
-                1
-            } else if m == 15 {
-                8
-            } else {
-                4
-            } {
+            for k in 0..if m == 15 { 8 } else { 4 } {
                 let paint = |u: f32, v: f32| {
                     let f = blend(level, u, v);
                     let a = th.ground(Clear, u, v, 0);
                     let b = th.ground(kind, u, v, k);
                     if hard {
+                        // Grass tufts over its kerb and wears thin beside it.
+                        let tuft =
+                            0.10 * (wrap(u, v, 14, 93) - 0.5) * f32::from(u8::from(kind == Green));
+                        if f + tuft >= 0.55 && f + tuft < 0.66 && kind == Green {
+                            return mix(b, [0.46, 0.40, 0.26], 0.45 * wrap(u, v, 6, 94) + 0.1);
+                        }
                         return if f < 0.40 {
                             a
                         } else if f < 0.43 || (0.52..0.55).contains(&f) {
@@ -909,6 +979,7 @@ fn rock_tone(th: Theater) -> Rgb {
 pub const PLANTS: usize = 8;
 
 fn crown(m: &mut Model, at: V, r: f32, tone: Mat, seed: i32) {
+    let tone = tone.with(Pattern::Leaves(0.085));
     m.ball(at, V(r * 0.80, r * 0.80, r * 0.70), tone);
     for i in 0..9 {
         let n = |k: i32| noise(i, k, seed);
@@ -925,6 +996,19 @@ fn crown(m: &mut Model, at: V, r: f32, tone: Mat, seed: i32) {
             at + V(a.cos() * r * out, a.sin() * r * out, r * up),
             V(r * q, r * q, r * q * 0.85),
             t,
+        );
+    }
+    // Sprigs break the outline.
+    for i in 0..22 {
+        let n = |k: i32| noise(i + 40, k, seed);
+        let a = i as f32 * 2.4 + n(1);
+        let up = 1.1 * n(2) - 0.30;
+        let out = 1.02 * (1.0 - (up * 0.85).powi(2)).max(0.0).sqrt();
+        let q = r * (0.10 + 0.10 * n(3));
+        m.ball(
+            at + V(a.cos() * r * out, a.sin() * r * out, r * up),
+            V(q, q, q * 0.7),
+            tone,
         );
     }
 }

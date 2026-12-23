@@ -145,7 +145,9 @@ fn limb(model: &Model, number: usize) -> Option<Limb> {
                 } else if m.glow {
                     palette::lamp(m.rgb)
                 } else {
-                    palette::nearest(m.rgb.map(|c| c * tone))
+                    // Shade leans to blue, light to yellow.
+                    let k = 1.0 + 0.14 * (tone - 1.0);
+                    palette::nearest([m.rgb[0] * tone * k, m.rgb[1] * tone, m.rgb[2] * tone / k])
                 };
                 voxels.push(Voxel {
                     x: x as u8,

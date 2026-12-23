@@ -12,7 +12,7 @@ use glasnost_fmt::wav::ima_wav;
 use crate::buildings::Civil;
 use crate::palette::Grade;
 use crate::rules::{CIVILS, SIDES};
-use crate::solid::{Lens, Model, Picture, V, mat, noise};
+use crate::solid::{Lens, Model, Picture, V, glow, mat, noise};
 use crate::terrain::Theater;
 use crate::{
     audio, font, fx, infantry, maps, palette, panel, rules, speech, sprite, terrain, text, units,
@@ -97,7 +97,7 @@ pub fn working(side: usize, t: f32) -> Vec<Picture> {
 }
 
 /// Broken pieces around the foot of a building; `k` is how much is lost.
-fn rubble(m: &mut Model, size: (i32, i32), k: f32, seed: i32) {
+fn rubble(m: &mut Model, size: (i32, i32), k: f32, seed: i32, side: &str) {
     let (w, h) = (size.0 as f32, size.1 as f32);
     let n = (k * 9.0 * (w + h)) as i32;
     for i in 0..n {
@@ -109,15 +109,63 @@ fn rubble(m: &mut Model, size: (i32, i32), k: f32, seed: i32) {
             V(w * q(3), h - 0.06 - 0.30 * q(2), 0.0)
         };
         let r = 0.035 + 0.075 * q(4);
-        let g = 0.20 + 0.32 * q(5);
-        let lump = Model::new()
-            .taper(
-                V(-r, -r, 0.0),
-                V(2.0 * r, 2.0 * r, r * (0.8 + 1.4 * q(6))),
-                [r * 0.7 * q(7), r * 0.7 * q(8), r * 0.5, r * 0.3],
-                mat(g * 1.05, g, g * 0.93),
-            )
-            .yaw(q(9) * 3.0);
+        let shade = 0.65 + 0.45 * q(5);
+        let own = |r: f32, g: f32, b: f32| mat(r * shade, g * shade, b * shade);
+        let block = |w: f32, h: f32, stuff| {
+            Model::new()
+                .taper(
+                    V(-r * w, -r, 0.0),
+                    V(2.0 * r * w, 2.0 * r, r * h),
+                    [r * 0.7 * q(7), r * 0.7 * q(8), r * 0.5, r * 0.3],
+                    stuff,
+                )
+                .yaw(q(9) * 3.0)
+        };
+        // Each side breaks into what it was built of.
+        let lump = match side {
+            // White shell in thin shards, and glass.
+            "ME" if q(6) > 0.30 => block(1.5, 0.9, own(0.80, 0.85, 0.90)),
+            "ME" => block(0.9, 1.8, own(0.16, 0.42, 0.62)),
+            // Bricks, and girders lying across them.
+            "KI" if q(6) > 0.22 => block(0.9, 1.0, own(0.66, 0.32, 0.18)),
+            "KI" => {
+                let mut bar = Model::new();
+                bar.rod(
+                    V(-3.2 * r, 0.0, 0.03),
+                    V(3.2 * r, 0.0, 0.03 + r),
+                    0.022,
+                    mat(0.22, 0.21, 0.21),
+                );
+                bar.yaw(q(9) * 3.0)
+            }
+            // Torn flesh, splintered bone and sap run out on the ground.
+            "VC" => {
+                let mut rag = Model::new();
+                if q(6) > 0.55 {
+                    rag.ball(
+                        V(0.0, 0.0, 0.3 * r),
+                        V(1.5 * r, r, 0.8 * r),
+                        own(0.46, 0.26, 0.62),
+                    );
+                } else if q(6) > 0.28 {
+                    rag.cone(
+                        V(0.0, 0.0, 0.0),
+                        V(1.6 * r, 0.0, 2.4 * r),
+                        0.35 * r,
+                        0.004,
+                        own(0.92, 0.84, 0.62),
+                    );
+                } else {
+                    rag.ball(
+                        V(0.0, 0.0, 0.0),
+                        V(1.7 * r, 1.4 * r, 0.02),
+                        glow(0.45, 1.0, 0.30),
+                    );
+                }
+                rag.yaw(q(9) * 3.0)
+            }
+            _ => block(1.0, 0.8 + 1.4 * q(6), own(0.50, 0.47, 0.43)),
+        };
         m.add(&lump.at(at));
     }
 }
@@ -127,13 +175,23 @@ fn seed_of(name: &str) -> i32 {
 }
 
 /// A building of which the share `k` is lost, among its own rubble.
-fn wreck(lens: &Lens, model: &Model, size: (i32, i32), k: f32, seed: i32) -> [Picture; 2] {
+fn wreck(
+    lens: &Lens,
+    model: &Model,
+    size: (i32, i32),
+    k: f32,
+    seed: i32,
+    name: &str,
+) -> [Picture; 2] {
     let mut m = model.clone();
     // The first breaks are the same however much is lost.
     lens.wound(&mut m, if k > 0.6 { 2 * HURT } else { HURT }, seed);
     let shadow = lens.shadow(&m);
     let bare = lens.body(&m);
-    rubble(&mut m, size, k, seed);
+    // A harbour's debris sinks.
+    if !name.ends_with("DOCK") {
+        rubble(&mut m, size, k, seed, &name[..2]);
+    }
     let mut body = lens.body(&m);
     // What lost its hold has fallen.
     for (x, y) in bare.loose() {
@@ -152,9 +210,10 @@ pub fn wrecks(side: usize) -> Vec<Picture> {
     let mut out = Vec::new();
     for (r, suffix) in rules::ROLES {
         let model = r.model(st, 0.0);
-        let seed = seed_of(&format!("{code}{suffix}"));
+        let name = format!("{code}{suffix}");
+        let seed = seed_of(&name);
         for k in [0.54, 0.74] {
-            let [body, mut p] = wreck(&lens, &model, r.size(), k, seed);
+            let [body, mut p] = wreck(&lens, &model, r.size(), k, seed, &name);
             p.paste(&body, 0, 0);
             out.push(p);
         }
@@ -173,8 +232,8 @@ fn building(
     let at_rest = model(0.0);
     let whole = lens.body(&at_rest);
     let seed = seed_of(name);
-    let [hurt, hurt_shadow] = wreck(&lens, &at_rest, size, 0.54, seed);
-    let [gone, gone_shadow] = wreck(&lens, &at_rest, size, 0.74, seed);
+    let [hurt, hurt_shadow] = wreck(&lens, &at_rest, size, 0.54, seed, name);
+    let [gone, gone_shadow] = wreck(&lens, &at_rest, size, 0.74, seed, name);
     let shadow = lens.shadow(&at_rest);
     let sprite = sprite::shp_shadowed(
         vec![whole.clone(), hurt, whole, gone],

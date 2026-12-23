@@ -11,6 +11,8 @@ const WHITE: Mat = mat(0.90, 0.91, 0.90);
 const PALE: Mat = mat(0.62, 0.68, 0.74);
 const GLASS: Mat = mat(0.14, 0.38, 0.56);
 const CYAN: Mat = glow(0.35, 1.0, 0.95);
+/// The Compact's undersuit.
+const NAVY: Mat = mat(0.16, 0.26, 0.40);
 const GOLD: Mat = mat(0.95, 0.76, 0.26);
 const COAT: Mat = mat(0.50, 0.33, 0.20);
 const SOOT: Mat = mat(0.17, 0.16, 0.16);
@@ -225,7 +227,8 @@ fn figure(id: &str, pose: Pose) -> Model {
     let d = g.aim();
     match id {
         "MEWARD" => {
-            g.legs(0.070, PALE, WHITE);
+            g.legs(0.070, NAVY, WHITE);
+            g.rod(v(0.0, 0.0, 0.43), v(0.0, 0.0, 0.48), 0.135, NAVY);
             g.cone(v(0.0, 0.0, 0.44), v(0.0, 0.0, 0.80), 0.125, 0.165, HOUSE);
             for s in [-1.0, 1.0] {
                 g.ball(v(0.0, 0.19 * s, 0.79), 0.085, WHITE);
@@ -234,18 +237,25 @@ fn figure(id: &str, pose: Pose) -> Model {
             // A small sun disc between the shoulders.
             g.rod(v(-0.17, 0.0, 0.66), v(-0.21, 0.0, 0.66), 0.115, WHITE);
             g.rod(v(-0.20, 0.0, 0.66), v(-0.225, 0.0, 0.66), 0.075, CYAN);
-            let (r, _) = g.arms(0.055, WHITE, PALE);
+            let (r, _) = g.arms(0.055, WHITE, NAVY);
             let e = r + d.times(0.50);
             g.rod(r - d.times(0.14), e, 0.035, WHITE);
+            g.rod(r - d.times(0.16), r + d.times(0.10), 0.055, NAVY);
             g.ball(e, 0.045, CYAN);
             g.flash(e, d, CYAN);
         }
         "MEARC" => {
-            g.legs(0.075, PALE, WHITE);
+            g.legs(0.085, NAVY, WHITE);
+            g.rod(v(0.0, 0.0, 0.42), v(0.0, 0.0, 0.47), 0.15, NAVY);
+            // A power pack on the back and heavy shoulders carry the tube.
+            g.rod(v(-0.20, 0.0, 0.50), v(-0.20, 0.0, 0.82), 0.12, NAVY);
+            for s in [-1.0, 1.0] {
+                g.ball(v(0.0, 0.22 * s, 0.80), 0.105, HOUSE);
+            }
             g.cone(v(0.0, 0.0, 0.44), v(0.0, 0.0, 0.80), 0.13, 0.17, WHITE);
             g.rod(v(0.0, 0.0, 0.56), v(0.0, 0.0, 0.66), 0.155, HOUSE);
             helmet(&mut g, HOUSE);
-            g.arms(0.055, WHITE, PALE);
+            g.arms(0.065, WHITE, NAVY);
             // A long tube over the shoulder.
             let up = if matches!(pose.arms, Arms::Aim(_)) {
                 0.24
@@ -260,7 +270,8 @@ fn figure(id: &str, pose: Pose) -> Model {
             g.flash(c + d.times(0.52), d, CYAN);
         }
         "MEWRIGHT" => {
-            g.legs(0.065, WHITE, GOLD);
+            g.legs(0.065, WHITE, NAVY);
+            g.rod(v(0.0, 0.0, 0.43), v(0.0, 0.0, 0.48), 0.13, NAVY);
             g.cone(v(0.0, 0.0, 0.44), v(0.0, 0.0, 0.80), 0.12, 0.155, GOLD);
             g.rod(v(0.0, 0.0, 0.68), v(0.0, 0.0, 0.76), 0.16, HOUSE);
             helmet(&mut g, GOLD);
@@ -274,7 +285,8 @@ fn figure(id: &str, pose: Pose) -> Model {
             }
         }
         "MEAEGIS" => {
-            g.legs(0.095, WHITE, PALE);
+            g.legs(0.095, NAVY, WHITE);
+            g.rod(v(0.0, 0.0, 0.41), v(0.0, 0.0, 0.47), 0.18, NAVY);
             g.cone(v(0.0, 0.0, 0.42), v(0.0, 0.0, 0.82), 0.17, 0.22, WHITE);
             for s in [-1.0, 1.0] {
                 g.ball(v(0.0, 0.25 * s, 0.82), 0.12, HOUSE);
@@ -519,13 +531,14 @@ fn figure(id: &str, pose: Pose) -> Model {
                 0.75
             };
             let d = v(1.0 - up * 0.6, 0.0, up).unit();
-            let c = v(-0.12, 0.0, 0.78);
-            g.ball(c, 0.25, ROBE);
-            g.ball(c + v(0.0, 0.0, 0.10), 0.19, HOUSE);
+            // The gland rides high on one shoulder, clear of the head.
+            let c = v(-0.10, -0.10, 0.92);
+            g.ball(c, 0.23, ROBE);
+            g.ball(c + v(0.0, 0.0, 0.10), 0.17, HOUSE);
             for s in [-1.0, 1.0] {
-                g.ball(c + v(-0.06, 0.19 * s, -0.03), 0.105, SAP);
+                g.ball(c + v(-0.12, 0.17 * s, -0.03), 0.075, SAP);
             }
-            g.cone(c, c + d.times(0.50), 0.13, 0.09, HOUSE);
+            g.cone(c, c + d.times(0.52), 0.13, 0.12, HOUSE);
             for i in 0..5 {
                 let a = i as f32 * 1.2566;
                 let side = V(0.0, 1.0, 0.0);
@@ -727,11 +740,13 @@ fn hound(m: &mut Model, pose: Pose) {
     } else {
         0.0
     };
-    m.ball(V(-0.04, 0.0, z(0.40)), V(0.30, 0.15, 0.17), HOUSE);
-    m.ball(V(0.20, 0.0, z(0.45)), V(0.17, 0.25, 0.19), ROBE);
-    m.ball(V(0.42 + lunge, 0.0, z(0.54)), V(0.15, 0.15, 0.13), ROBE);
+    m.ball(V(-0.10, 0.0, z(0.44)), V(0.34, 0.16, 0.17), HOUSE);
+    m.ball(V(0.18, 0.0, z(0.47)), V(0.18, 0.21, 0.19), ROBE);
+    // The head hangs low before the shoulders, so that the back shows over
+    // it from ahead.
+    m.ball(V(0.46 + lunge, 0.0, z(0.40)), V(0.16, 0.12, 0.11), ROBE);
     // A brow of bone and a wide jaw show from ahead.
-    m.ball(V(0.46 + lunge, 0.0, z(0.64)), V(0.10, 0.14, 0.05), BONE);
+    m.ball(V(0.48 + lunge, 0.0, z(0.49)), V(0.11, 0.10, 0.045), BONE);
     for s in [-1.0, 1.0] {
         m.cone(
             V(0.14, 0.18 * s, z(0.56)),
@@ -743,15 +758,15 @@ fn hound(m: &mut Model, pose: Pose) {
     }
     for s in [-1.0, 1.0] {
         m.ball(
-            V(0.55 + lunge, 0.085 * s, z(0.57)),
-            V(0.045, 0.045, 0.045),
+            V(0.58 + lunge, 0.075 * s, z(0.44)),
+            V(0.036, 0.036, 0.036),
             SAP,
         );
         limb(
             m,
             &[
-                V(0.48 + lunge, 0.13 * s, z(0.47)),
-                V(0.68 + lunge, 0.09 * s, z(0.42)),
+                V(0.52 + lunge, 0.10 * s, z(0.34)),
+                V(0.70 + lunge, 0.06 * s, z(0.29)),
             ],
             0.035,
             0.012,
@@ -762,9 +777,9 @@ fn hound(m: &mut Model, pose: Pose) {
             limb(
                 m,
                 &[
-                    V(x, 0.12 * s, z(0.40)),
-                    V(x + 0.10 * w - 0.03, 0.17 * s, z(0.22).max(0.05)),
-                    V(x + 0.20 * w, 0.16 * s, 0.04 + pose.lift),
+                    V(x, 0.12 * s, z(0.42)),
+                    V(x + 0.10 * w - 0.03, 0.22 * s, z(0.24).max(0.05)),
+                    V(x + 0.20 * w, 0.24 * s, 0.04 + pose.lift),
                 ],
                 0.060,
                 0.035,
@@ -787,8 +802,9 @@ fn hound(m: &mut Model, pose: Pose) {
         m,
         &[
             V(-0.30, 0.0, z(0.42)),
-            V(-0.50, 0.04 * u, z(0.52)),
-            V(-0.68, 0.12 * u, z(0.44)),
+            V(-0.52, 0.08 + 0.04 * u, z(0.66)),
+            V(-0.66, 0.20 + 0.12 * u, z(0.92)),
+            V(-0.58, 0.34 + 0.12 * u, z(1.02)),
         ],
         0.05,
         0.015,

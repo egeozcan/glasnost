@@ -71,6 +71,9 @@ pub enum Pattern {
     Plain,
     /// Plates with dark seams.
     Panels(f32),
+    /// A vehicle's hull: bevelled plates of three shades, some with a
+    /// recessed hatch.
+    Hull(f32),
     /// Lit windows on upright faces.
     Windows(f32),
     /// Ribs along the slope or height.
@@ -83,6 +86,8 @@ pub enum Pattern {
     Flesh(f32),
     /// Soft organic mottling.
     Mottle(f32),
+    /// Clumps of leaves of about this size, bright over dark hollows.
+    Leaves(f32),
 }
 
 /// What a part is made of.
@@ -807,6 +812,24 @@ impl Mat {
                 let seam = line(u, s, 0.02) || line(v, s, 0.02);
                 (if seam { 0.72 } else { tone }, false)
             }
+            Pattern::Hull(s) => {
+                let (i, j) = ((u / s + 40.0).floor(), (v / s + 40.0).floor());
+                let (a, b) = ((u / s + 40.0) - i, (v / s + 40.0) - j);
+                let own = noise(i as i32, j as i32, 7);
+                let plate = [0.90, 1.0, 1.07][(own * 2.99) as usize];
+                // Light runs along the upper edge, dirt gathers at the lower.
+                let edge = if b < 0.15 || a < 0.10 {
+                    0.80
+                } else if b > 0.84 {
+                    1.13
+                } else {
+                    1.0
+                };
+                let hatch = noise(i as i32, j as i32, 19) < 0.20
+                    && (0.32..0.74).contains(&a)
+                    && (0.32..0.70).contains(&b);
+                (plate * edge * if hatch { 0.66 } else { 1.0 }, false)
+            }
             Pattern::Windows(s) => {
                 if up {
                     return (1.0, false);
@@ -849,6 +872,18 @@ impl Mat {
                     tone
                 };
                 (tone, false)
+            }
+            Pattern::Leaves(s) => {
+                let a = (p.0 - p.1) * 0.707 / s + 60.0;
+                let b = (p.2 * 0.87 - (p.0 + p.1) * 0.35) / s + 60.0;
+                // Clumps catch the light above and are hollow below.
+                let here = smooth(a, b, 15) + 0.35 * smooth(a * 2.6, b * 2.6, 16);
+                let above =
+                    smooth(a + 0.2, b + 0.8, 15) + 0.35 * smooth(a * 2.6, b * 2.6 + 0.8, 16);
+                (
+                    (1.0 + 1.1 * (here - above) + 0.35 * (here - 0.67)).clamp(0.50, 1.45),
+                    false,
+                )
             }
             Pattern::Mottle(s) => (0.72 + 0.5 * smooth(u / s, v / s, 11), false),
         }
@@ -918,7 +953,7 @@ impl Picture {
                     + 0.35 * smooth(u / 4.0, v / 4.0, seed + 1)
                     - (1.0 - k);
                 // Soot lies thickest where it burnt longest.
-                let dark = 1 + (burn * 17.0).clamp(0.0, 5.0) as i32;
+                let dark = 1 + (burn * 13.0).clamp(0.0, 3.6) as i32;
                 let c = if c == palette::LAMPS + 3 {
                     // Embers glow on.
                     c
@@ -928,9 +963,9 @@ impl Picture {
                     } else {
                         Ramp::Steel.at(4)
                     }
-                } else if burn > 0.17 && c >= HOUSE_END {
+                } else if burn > 0.30 && c >= HOUSE_END {
                     // Soot takes the wall's own light.
-                    Ramp::Concrete.at(i32::from(c % 16) - dark + 1)
+                    Ramp::Concrete.at(i32::from(c % 16) - dark - 1)
                 } else if c >= HOUSE_END {
                     c - (c % 16).min(dark as u8)
                 } else {
