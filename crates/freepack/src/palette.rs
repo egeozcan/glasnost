@@ -243,6 +243,11 @@ pub fn toned(c: Rgb, tone: f32) -> u8 {
     best.unwrap_or(start) as u8
 }
 
+/// What a lamp of index `c` leaves when it is out: its own hue, dark.
+pub fn dead(c: u8) -> u8 {
+    toned(master()[usize::from(c)].map(|v| 0.05 + 0.5 * v), 0.55)
+}
+
 /// The lamp index nearest to `c`.
 pub fn lamp(c: Rgb) -> u8 {
     let mut best = (f32::MAX, 0);

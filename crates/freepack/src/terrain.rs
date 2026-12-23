@@ -263,7 +263,7 @@ impl Theater {
             }
             (Theater::Lunar, Rough) => scale([0.30, 0.29, 0.34], 1.0 + 1.1 * g + 0.4 * own(5, 1)),
             (Theater::Lunar, Sand) => scale([0.62, 0.61, 0.62], 1.0 + 0.35 * g + 0.15 * own(3, 1)),
-            (Theater::Lunar, Green) => mix([0.34, 0.22, 0.46], [0.46, 0.46, 0.50], 0.38 + 2.0 * g),
+            (Theater::Lunar, Green) => mix([0.20, 0.32, 0.38], [0.46, 0.46, 0.50], 0.42 + 2.0 * g),
             (Theater::Lunar, Pave) => {
                 let hatch = ((u + v) * 12.0).rem_euclid(1.0) < 0.22;
                 scale(
@@ -1228,7 +1228,7 @@ pub fn plant(th: Theater, i: usize) -> Model {
                 // Glassy spires.
                 let tone = [
                     mat(0.36, 0.72, 0.74),
-                    mat(0.56, 0.40, 0.78),
+                    mat(0.62, 0.74, 0.76),
                     mat(0.40, 0.55, 0.85),
                 ][i % 3];
                 for k in 0..5 {

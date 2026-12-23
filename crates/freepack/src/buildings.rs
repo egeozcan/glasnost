@@ -1448,7 +1448,11 @@ fn choir(m: &mut Model, role: Role, turn: f32) {
             }
             let beat = 1.0 + 0.7 * sway;
             m.ball(V(1.10, 1.10, 0.92), V(0.36 * beat, 0.36 * beat, 0.42), skin);
-            m.ball(V(0.92, 1.26, 1.02), V(0.20, 0.20, 0.24), k.wall);
+            // Bone straps hold it where the vessels enter.
+            for a in [0.3, 1.35, 2.4] {
+                let d = V(1.0, 0.0, 0.0).yaw(a);
+                ring(m, V(1.10, 1.10, 0.92), (d, Z), 0.375 * beat, 0.028, bone);
+            }
             m.ball(V(1.28, 1.16, 0.76), V(0.17, 0.17, 0.19), k.light);
             for (x, y) in [(1.72, 0.70), (0.72, 1.74), (1.62, 1.62)] {
                 limb(
@@ -2321,7 +2325,7 @@ impl Civil {
             }
             Civil::Store => {
                 m.slab(V(0.05, 0.05, 0.0), V(1.9, 1.9, 0.04), paving);
-                let wall = mat(0.52, 0.32, 0.24).with(Pattern::Bricks(0.075));
+                let wall = mat(0.66, 0.64, 0.52).with(Pattern::Bricks(0.075));
                 m.slab(V(0.18, 0.18, 0.04), V(1.36, 1.56, 0.86), wall);
                 // Three gabled roofs in a row.
                 for i in 0..3 {
@@ -2330,7 +2334,7 @@ impl Civil {
                         V(0.15, y, 0.90),
                         V(1.42, 0.52, 0.30),
                         [0.0, 0.0, 0.25, 0.25],
-                        mat(0.36, 0.38, 0.40).with(Pattern::Ribs(0.10)),
+                        mat(0.26, 0.44, 0.38).with(Pattern::Ribs(0.10)),
                     );
                 }
                 for y in [0.32, 0.84, 1.36] {
@@ -2427,7 +2431,7 @@ impl Civil {
                     m.rod(c(z + 0.21), c(z + 0.28), 0.66, mat(0.72, 0.68, 0.60));
                 }
                 m.rod(c(2.32), c(2.46), 0.40, mat(0.24, 0.40, 0.46));
-                m.ball(c(2.46), V(0.40, 0.40, 0.22), mat(0.36, 0.56, 0.52));
+                m.ball(c(2.46), V(0.40, 0.40, 0.22), mat(0.62, 0.40, 0.22));
                 m.rod(c(2.6), c(3.0), 0.025, steel);
             }
             Civil::Farm => {

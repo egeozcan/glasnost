@@ -93,7 +93,9 @@ fn limb(model: &Model, number: usize) -> Option<Limb> {
     };
     // spec: S-0105 claim 18 (the normal tables)
     let normals = glasnost_render::voxel::normal_table(4);
-    let mut voxels = Vec::new();
+    // The skin first, with the light on each of its voxels.
+    let mut skin = Vec::new();
+    let mut light = vec![f32::NAN; full.len()];
     for y in 0..n[1] {
         for x in 0..n[0] {
             for z in 0..n[2] {
@@ -123,7 +125,7 @@ fn limb(model: &Model, number: usize) -> Option<Limb> {
                         o = o + V(dx as f32, dy as f32, dz as f32);
                     }
                 }
-                let nn = (nn.unit().times(1.2) + o.unit().times(0.45)).unit();
+                let nn = (nn.unit().times(1.2) + o.unit().times(0.32)).unit();
                 let normal = normals
                     .iter()
                     .enumerate()
@@ -136,49 +138,61 @@ fn limb(model: &Model, number: usize) -> Option<Limb> {
                     *block = model.open(&rounds, p, nn);
                 }
                 let open = *block;
-                let tone = tone
-                    * (0.62 + 0.42 * open)
-                    * relief(&solid, x, y, z)
-                    * (0.78 + 0.22 * under(z, n[2]));
-                let color = if m.house {
-                    palette::house(0.80 * tone)
-                } else if m.glow {
-                    // White-hot above, cooler toward the rim and below.
-                    palette::burning(m.rgb, 0.32 + 0.38 * nn.2 + 0.20 * (open - 0.7))
-                } else {
-                    // Lamps tint what is close to them.
-                    let spill = [(3, 0.42), (6, 0.18)].into_iter().find_map(|(r, w)| {
-                        [
-                            (1, 0, 0),
-                            (-1, 0, 0),
-                            (0, 1, 0),
-                            (0, -1, 0),
-                            (0, 0, 1),
-                            (0, 0, -1),
-                        ]
-                        .into_iter()
-                        .map(|d| (x + r * d.0, y + r * d.1, z + r * d.2))
-                        .filter(|q| solid(q.0, q.1, q.2))
-                        .map(|q| model.owned(owner[at(q.0, q.1, q.2)], p).0)
-                        .find(|l| l.glow)
-                        .map(|l| (l.rgb, w))
-                    });
-                    match spill {
-                        Some((l, w)) => palette::nearest(
-                            [0, 1, 2].map(|i| m.rgb[i] * tone * (1.0 - w) + l[i] * w),
-                        ),
-                        None => palette::toned(m.rgb, tone),
-                    }
-                };
-                voxels.push(Voxel {
-                    x: x as u8,
-                    y: y as u8,
-                    z: z as u8,
-                    color,
-                    normal: normal as u8,
-                });
+                light[at(x, y, z)] =
+                    (0.62 + 0.42 * open) * relief(&solid, x, y, z) * (0.78 + 0.22 * under(z, n[2]));
+                skin.push((x, y, z, p, m, nn, normal, tone, open));
             }
         }
+    }
+    let mut voxels = Vec::new();
+    for (x, y, z, p, m, nn, normal, tone, open) in skin {
+        // Light runs smoothly over the skin, without grain.
+        let (mut sum, mut count) = (0.0, 0.0);
+        for (dx, dy, dz) in ball(2) {
+            let (x, y, z) = (x + dx, y + dy, z + dz);
+            if solid(x, y, z) && !light[at(x, y, z)].is_nan() {
+                sum += light[at(x, y, z)];
+                count += 1.0;
+            }
+        }
+        let tone = tone * sum / count;
+        let color = if m.house {
+            palette::house(0.80 * tone)
+        } else if m.glow {
+            // White-hot above, cooler toward the rim and below.
+            palette::burning(m.rgb, 0.36 + 0.44 * nn.2 + 0.20 * (open - 0.7))
+        } else {
+            // Lamps tint what is close to them.
+            let spill = [(3, 0.42), (6, 0.18)].into_iter().find_map(|(r, w)| {
+                [
+                    (1, 0, 0),
+                    (-1, 0, 0),
+                    (0, 1, 0),
+                    (0, -1, 0),
+                    (0, 0, 1),
+                    (0, 0, -1),
+                ]
+                .into_iter()
+                .map(|d| (x + r * d.0, y + r * d.1, z + r * d.2))
+                .filter(|q| solid(q.0, q.1, q.2))
+                .map(|q| model.owned(owner[at(q.0, q.1, q.2)], p).0)
+                .find(|l| l.glow)
+                .map(|l| (l.rgb, w))
+            });
+            match spill {
+                Some((l, w)) => {
+                    palette::nearest([0, 1, 2].map(|i| m.rgb[i] * tone * (1.0 - w) + l[i] * w))
+                }
+                None => palette::toned(m.rgb, tone),
+            }
+        };
+        voxels.push(Voxel {
+            x: x as u8,
+            y: y as u8,
+            z: z as u8,
+            color,
+            normal: normal as u8,
+        });
     }
     thicken(&mut voxels, n, &full);
     let size = n.map(|v| v as u8);

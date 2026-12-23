@@ -581,7 +581,10 @@ impl Model {
                     k(a).total_cmp(&k(b))
                 })?;
                 let n = (V(c.0, c.1, p.2.max(c.2)) - p).unit();
-                let ember = smooth((p.0 - p.1) / 0.09 + 70.0, p.2 / 0.07 + 70.0, 29) > 0.86;
+                // Fire sits in a few places, hottest in the middle.
+                let fire = smooth((p.0 - p.1) / 0.30 + 70.0, p.2 / 0.24 + 70.0, 29);
+                let lick = smooth((p.0 - p.1) / 0.06 + 70.0, p.2 / 0.10 + 70.0, 31);
+                let ember = fire + 0.22 * (lick - 0.5) > 0.80;
                 // Floors and struts show as pale edges in the dark inside.
                 let floor = p.2.rem_euclid(0.26) < 0.045;
                 let strut = (p.0 - p.1).rem_euclid(0.30) < 0.035;
@@ -589,16 +592,16 @@ impl Model {
                     glow(1.0, 0.38, 0.08)
                 } else {
                     let k = if floor {
-                        0.62
+                        0.86
                     } else if strut {
-                        0.46
+                        0.66
                     } else {
-                        0.24
+                        0.34 + 0.20 * lick
                     };
                     let grey = (m.rgb[0] + m.rgb[1] + m.rgb[2]) / 3.0;
                     mat(0.0, 0.0, 0.0)
                         .with(Pattern::Mottle(0.06))
-                        .tint(m.rgb.map(|c| 0.08 + k * (0.55 * c + 0.45 * grey)))
+                        .tint(m.rgb.map(|c| 0.09 + k * (0.78 * c + 0.22 * grey)))
                 };
                 return Some((gone, n, m));
             }
@@ -961,7 +964,7 @@ impl Picture {
                     if noise(x / 7, y / 7, seed) > k {
                         c
                     } else {
-                        Ramp::Steel.at(4)
+                        palette::dead(c)
                     }
                 } else if burn > 0.30 && c >= HOUSE_END {
                     // Soot takes the wall's own light.

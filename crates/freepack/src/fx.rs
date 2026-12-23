@@ -762,7 +762,14 @@ fn dome(r: f32, frames: usize, ramp: Ramp, lamp: u8) -> Vec<Picture> {
                     let seam = row.fract() < 0.13 || col.fract() < 0.09;
                     let rivet =
                         (row.fract() - 0.32).abs() < 0.06 && (col.fract() * 5.0).fract() < 0.22;
-                    if seam || rivet { 0.0 } else { 1.0 }
+                    if y > 0.0 {
+                        // Its foot lies open on the ground.
+                        1.0
+                    } else if seam || rivet {
+                        0.0
+                    } else {
+                        1.0
+                    }
                 } else {
                     hex
                 };
