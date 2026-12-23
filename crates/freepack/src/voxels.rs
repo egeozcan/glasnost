@@ -143,7 +143,7 @@ fn limb(model: &Model, number: usize) -> Option<Limb> {
                 } else if flat {
                     // Broad planes stay calm: seams show, small marks hardly.
                     if (0.60..1.15).contains(&tone) {
-                        1.0 + 0.22 * (tone - 1.0)
+                        1.0 + 0.12 * (tone - 1.0)
                     } else {
                         tone
                     }
@@ -225,15 +225,21 @@ fn limb(model: &Model, number: usize) -> Option<Limb> {
         let sheen =
             (-(slant / 0.10).powi(2)).exp() - 0.45 * (-((slant - 0.24) / 0.12).powi(2)).exp();
         let broad = nn.0.abs().max(nn.1.abs()).max(nn.2.abs()) > 0.94;
-        let band = band + if broad { 0.42 * m.metal * sheen } else { 0.0 };
+        let band = band
+            + if broad {
+                // Decks shine; upright plates have their light from above alone.
+                0.34 * m.metal * sheen * nn.2.max(0.0)
+            } else {
+                0.0
+            };
         // Upright metal runs from a dark foot to a bright shoulder.
         let high = (z as f32 + 0.5) / n[2] as f32;
-        let run = 1.0 + 0.55 * m.metal * (1.0 - nn.2.abs()) * (high - 0.42);
+        let run = 1.0 + 0.90 * m.metal * (1.0 - nn.2.abs()) * (high - 0.46);
         let tone = tone * even * run * (1.0 + band);
         let color = if m.house {
             // The paint is dull with dust in broad, soft patches.
             let dust = smooth(p.0 * 5.0 + 60.0, (p.1 + p.2) * 5.0 + 60.0, 17);
-            palette::house((0.55 + 0.22 * dust + 0.34 * worn) * tone)
+            palette::house((0.62 + 0.09 * dust + 0.40 * worn) * tone)
         } else if m.glow {
             // White-hot above, cooler toward the rim and below.
             palette::burning(m.rgb, 0.36 + 0.44 * nn.2 + 0.20 * (open - 0.7))

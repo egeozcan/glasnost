@@ -282,7 +282,12 @@ impl Plan {
         let cove = self.even(x, y, 2.7, 13) - 0.5;
         match self.water {
             Water::Dry => false,
-            Water::Pools => self.even(x, y, 9.0, 12) + 0.20 * cove > 0.66,
+            // Two waves over each other, so that no pool shows the grid
+            // that either is drawn on.
+            Water::Pools => {
+                0.62 * self.even(x, y, 9.0, 12) + 0.38 * self.even(x, y, 5.3, 14) + 0.27 * cove
+                    > 0.61
+            }
             Water::Lake => (a * a * 1.3 + b * b * 1.3).sqrt() + 0.34 * n + 0.13 * cove < 0.34,
             Water::River => {
                 // It runs down the middle, leaving three dry crossings.

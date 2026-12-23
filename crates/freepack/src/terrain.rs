@@ -1024,10 +1024,10 @@ pub fn tiles(th: Theater) -> Vec<(String, Vec<u8>)> {
                         let own = (wrap(u, v, 3, 95 + 7 * k) - 0.5) * inside(u, v);
                         let n = 0.55 * (wrap(u, v, 3, 87) - 0.5)
                             + 1.15 * own
-                            + 0.45 * (wrap(u, v, 9, 88) - 0.5)
-                            + 0.24 * (wrap(u, v, 22, 89) - 0.5);
+                            + 0.30 * (wrap(u, v, 9, 88) - 0.5)
+                            + 0.12 * (wrap(u, v, 22, 89) - 0.5);
                         let free = (4.0 * f * (1.0 - f)).max(0.0).sqrt();
-                        ((f - 0.5 + n * free) * 1.8 + 0.5).clamp(0.0, 1.0)
+                        ((f - 0.5 + n * free) * 1.45 + 0.5).clamp(0.0, 1.0)
                     };
                     // The worn ground lies lower: its lip toward the sun
                     // throws a shadow and the far one catches the light.
@@ -1074,8 +1074,8 @@ pub fn tiles(th: Theater) -> Vec<(String, Vec<u8>)> {
                 _ => sum(1.0),
             };
             let own = (wrap(u, v, 3, 200 + 7 * k as i32) - 0.5) * inside(u, v)
-                + 0.22 * (wrap(u, v, 6, 201 + 7 * k as i32) - 0.5) * inside(u, v);
-            let f = f + 0.05 + 0.075 * (wrap(u, v, 9, 90) - 0.5) + 0.62 * own;
+                + 0.10 * (wrap(u, v, 6, 201 + 7 * k as i32) - 0.5) * inside(u, v);
+            let f = f + 0.05 + 0.045 * (wrap(u, v, 9, 90) - 0.5) + 0.48 * own;
             let beach = match th {
                 Theater::Snow => [0.60, 0.68, 0.76],
                 Theater::Lunar => [0.36, 0.36, 0.40],

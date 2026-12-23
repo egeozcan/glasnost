@@ -209,9 +209,9 @@ impl Flesh {
             bone(
                 p,
                 v(0.68, 0.0, 0.08),
-                v(0.79 + 0.14 * nose, 0.0, -0.22 - 0.05 * (nose - 1.0)),
-                0.055 * nose.min(1.1),
-                0.074 * nose,
+                v(0.81 + 0.10 * nose, 0.0, -0.22 - 0.05 * (nose - 1.0)),
+                0.050 * nose.min(1.1),
+                0.034 + 0.026 * nose,
             ),
             0.07,
         );
@@ -219,8 +219,8 @@ impl Flesh {
             d,
             egg(
                 p,
-                v(0.75 + 0.08 * nose, 0.085 * nose, -0.245),
-                v(0.085, 0.06 * nose, 0.06 * nose),
+                v(0.74 + 0.08 * nose, 0.040 + 0.036 * nose, -0.245),
+                v(0.080, 0.022 + 0.026 * nose, 0.024 + 0.026 * nose),
             ),
             0.05,
         );
@@ -859,7 +859,7 @@ pub fn sit(id: &str) -> (Star, Look) {
             })
         }
         "MEWRIGHT" => {
-            bust(&mut m, OCHRE, plates, 0.96);
+            bust(&mut m, OCHRE, OCHRE.metal(0.2), 0.96);
             collar(&mut m, OCHRE, 0.60);
             // Goggles pushed up.
             for s in [-1.0, 1.0] {
@@ -1256,7 +1256,7 @@ pub fn sit(id: &str) -> (Star, Look) {
             look.mood = 0;
             look.bearing = 0.42;
             look.height = -0.26;
-            look.flares = &[(0.80, 0.62, 0.035, FIRE)];
+            look.flares = &[(0.80, 0.62, 0.018, FIRE)];
             Some(Flesh {
                 skin: [0.76, 0.48, 0.35],
                 hair: [0.17, 0.12, 0.10],

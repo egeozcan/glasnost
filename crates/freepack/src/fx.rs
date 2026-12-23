@@ -220,14 +220,14 @@ fn chips((ramp, base, lamp): (Ramp, f32, u8), n: i32, frames: usize, seed: i32) 
                 6 => Ramp::Grass,
                 _ => Ramp::Water,
             };
-            let thin = 0.95 * ((t - 0.25) / 0.75).max(0.0);
+            let thin = 0.80 * ((t - 0.25) / 0.75).max(0.0);
             let mut p = glowing((60, 60), &heap, (ramp, hot), base, thin, seed);
             // The strike itself flares for a moment.
             let spark = paint(60, 60, |x, y| {
                 // A star of short jets, never a disc.
                 let a = (y - 7.0).atan2(x);
                 let ray = smooth(a * 2.6 + 40.0, 3.0 * f as f32 + 9.0, seed + 15);
-                let d = (x * x + 1.5 * (y - 7.0).powi(2)).sqrt() / (5.0 + 15.0 * ray * ray);
+                let d = (x * x + 1.5 * (y - 7.0).powi(2)).sqrt() / (6.5 + 20.0 * ray * ray);
                 let v = 1.0 - d - 1.8 * t;
                 (v > 0.12).then_some(if v > 0.40 {
                     Dot::Lamp(0)
@@ -973,14 +973,15 @@ fn billow(
             }
         }
         let n = n.unit();
-        // The rim frays into the air.
-        if n.2 < 0.55 && grain > 0.16 + 1.5 * n.2 && front(x, y).is_none_or(|v| v.1 < z + 0.1) {
-            let open = [(3.0, 0.0), (-3.0, 0.0), (0.0, 3.0), (0.0, -3.0)]
-                .iter()
-                .any(|&(dx, dy)| front(x + dx, y + dy).is_none());
-            if open {
-                return None;
-            }
+        // Smoke is as dense as it is deep: toward the rim the ground shows
+        // through in an even screen, more in one place than in another.
+        let deep = here(x, y)
+            .iter()
+            .filter_map(|&j| Some((bulge(j, x, y)? - puffs[j].at.2) / mean))
+            .sum::<f32>();
+        let cover = 1.15 * deep * (0.35 + 1.3 * wisp) - 0.30 * thin.max(0.0);
+        if p.heat < 0.55 && cover < screen(x as i32 + w, y as i32 + h) {
+            return None;
         }
         let rough = 4.2 / p.r;
         let puff = |dx: f32, dy: f32| {
@@ -993,8 +994,8 @@ fn billow(
                     )
         };
         let n = (n + V(
-            0.55 * (puff(-1.6, 0.0) - puff(1.6, 0.0)),
-            0.55 * (puff(0.0, -1.6) - puff(0.0, 1.6)),
+            0.34 * (puff(-1.6, 0.0) - puff(1.6, 0.0)),
+            0.34 * (puff(0.0, -1.6) - puff(0.0, 1.6)),
             0.0,
         ))
         .unit();

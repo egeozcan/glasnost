@@ -741,7 +741,16 @@ fn meridian(m: &mut Model, role: Role, turn: f32) {
             for i in 0..11 {
                 let a = 1.7 + i as f32 * 0.42;
                 let p = V(1.5 + 1.12 * a.cos(), 1.5 + 1.12 * a.sin(), 0.0);
-                m.rod(p + V(0.0, 0.0, -0.1), p + V(0.0, 0.0, 0.18), 0.32, k.floor);
+                m.rod(p + V(0.0, 0.0, -0.1), p + V(0.0, 0.0, 0.13), 0.33, k.trim);
+                m.rod(p + V(0.0, 0.0, 0.10), p + V(0.0, 0.0, 0.15), 0.338, HOUSE);
+                m.rod(p + V(0.0, 0.0, 0.10), p + V(0.0, 0.0, 0.18), 0.31, k.floor);
+            }
+            // Struts hold the ring; lamps mark the mouth of the slip.
+            for (x, y) in [(2.40, 0.90), (0.90, 2.40)] {
+                let foot = V(x, y, 0.18);
+                let to = V(1.5 + (x - 1.5) * 0.74, 1.5 + (y - 1.5) * 0.74, 0.62);
+                m.rod(foot, to, 0.075, k.trim);
+                m.ball(foot + V(0.0, 0.0, 0.24), V(0.06, 0.06, 0.06), k.light);
             }
             ring(
                 m,
@@ -755,10 +764,6 @@ fn meridian(m: &mut Model, role: Role, turn: f32) {
             drum(m, 0.72, 0.72, 0.42, 0.72);
             m.ball(V(2.40, 0.90, 0.18), V(0.22, 0.22, 0.22), HOUSE);
             m.ball(V(0.90, 2.40, 0.18), V(0.22, 0.22, 0.22), HOUSE);
-            for i in 0..3 {
-                let p = V(1.35 + i as f32 * 0.35, 1.05 + i as f32 * 0.35, 0.0);
-                m.ball(p, V(0.05, 0.05, 0.05), k.light);
-            }
         }
         Role::Depot => {
             plate(m, 1.5, 1.5, 1.42);
@@ -1361,9 +1366,10 @@ fn kiln(m: &mut Model, role: Role, turn: f32) {
                 V(0.26, 0.26, 0.26),
                 HOUSE,
             );
+            // The hook is drawn up close under the arm.
             let e = c + u.times(1.4);
-            m.rod(V(e.0, e.1, 0.6), e, 0.015, iron);
-            m.slab(V(e.0 - 0.12, e.1 - 0.12, 0.45), V(0.24, 0.24, 0.16), k.roof);
+            m.rod(V(e.0, e.1, 1.24), e, 0.030, iron);
+            m.slab(V(e.0 - 0.10, e.1 - 0.10, 1.10), V(0.20, 0.20, 0.16), HOUSE);
         }
         Role::Depot => {
             plot(m);

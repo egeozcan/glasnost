@@ -857,10 +857,21 @@ impl Stage<'_> {
         let from = p + n.times(0.004 * self.span);
         let air = &self.air;
         let sun = n.dot(self.key).max(0.0);
-        let sunny = if sun > 0.0 && !self.blocked(from, self.key) {
-            1.0
-        } else {
+        let sunny = if sun <= 0.0 {
             0.0
+        } else if self.star.flesh.is_some() {
+            // A broad lamp for a portrait: its shadows are soft and never
+            // black.
+            let n = (0..4).filter(|i| {
+                let a = (*i as f32 + spin) * TAU / 4.0;
+                let off = V(0.0, 0.17 * a.cos(), 0.17 * a.sin());
+                !self.blocked(from, (self.key + off).unit())
+            });
+            0.30 + 0.175 * n.count() as f32
+        } else if self.blocked(from, self.key) {
+            0.0
+        } else {
+            1.0
         };
         let back = n.dot(self.rim).max(0.0);
         let backlit = if back > 0.0 && !self.blocked(from, self.rim) {
@@ -1534,9 +1545,9 @@ fn vehicle_shot(id: &str, style: Style, role: usize) -> Shot {
     }
     // Each has its own angle: what marks it in the field fills the frame.
     let angle = match id {
-        "MEFOUND" => (-0.72, 0.16, 0.98),
+        "MEFOUND" => (-0.72, 0.10, 0.98),
         "MEGLEAN" => (0.62, 0.10, 1.06),
-        "MESKIFF" => (0.62, 0.07, 1.22),
+        "MESKIFF" => (0.70, 0.14, 1.06),
         "MEHALO" => (0.46, -0.005, 1.14),
         "MEVIGIL" => (-0.62, 0.0, 1.06),
         "MELENS" => (-0.52, 0.01, 1.08),
@@ -1544,11 +1555,11 @@ fn vehicle_shot(id: &str, style: Style, role: usize) -> Shot {
         "MEKEEL" => (0.62, 0.04, 1.00),
         "MESPIRE" => (0.50, -0.02, 1.12),
         "KIWORKS" => (0.72, 0.0, 1.06),
-        "KIHAUL" => (-1.00, 0.30, 0.98),
-        "KIRIVET" => (0.70, 0.02, 1.24),
+        "KIHAUL" => (-1.20, 0.14, 1.04),
+        "KIRIVET" => (0.78, 0.06, 1.06),
         "KIANVIL" => (0.46, -0.005, 1.14),
         "KIRATTLE" => (0.66, 0.0, 1.10),
-        "KITHUMP" => (-0.62, 0.0, 1.05),
+        "KITHUMP" => (-0.55, 0.30, 0.96),
         "KICRATE" => (-0.60, 0.04, 1.24),
         "KITUG" => (0.66, 0.06, 1.08),
         "KIDREAD" => (0.24, 0.0, 1.50),
@@ -1556,7 +1567,7 @@ fn vehicle_shot(id: &str, style: Style, role: usize) -> Shot {
         "VCGRAZE" => (0.62, 0.05, 1.06),
         "VCBEETLE" => (0.52, 0.02, 1.10),
         "VCBEHEM" => (0.46, 0.03, 1.12),
-        "VCTHORN" => (-0.55, 0.0, 1.20),
+        "VCTHORN" => (-0.70, 0.16, 1.02),
         "VCSNAIL" => (0.62, 0.02, 1.16),
         "VCLOUSE" => (-0.60, 0.04, 1.12),
         "VCEEL" => (0.66, 0.04, 0.96),
@@ -1572,9 +1583,9 @@ fn vehicle_shot(id: &str, style: Style, role: usize) -> Shot {
     };
     // Closer still where the shape is known by its middle.
     s.tight *= match id {
-        "KIWORKS" | "KITHUMP" | "VCSNAIL" => 1.16,
+        "KIWORKS" | "VCSNAIL" => 1.16,
         "VCMOTHER" | "KIRATTLE" => 1.30,
-        "VCTHORN" => 1.36,
+        "VCTHORN" => 1.12,
         "KIHAUL" | "VCLOUSE" | "VCBEETLE" => 1.10,
         _ => 1.0,
     };
@@ -2023,6 +2034,33 @@ fn close_up(role: &Role, style: Style, shot: &mut Shot) -> Option<Star> {
             shot.focus = Some((V(0.45, 0.45, 0.36), V(1.45, 1.45, 1.20)));
             shot.sky = Sky::Night;
             shot.off = 1.2;
+        }
+        // Harbours and landing places, seen for themselves.
+        (Role::Dock | Role::Pad, _) => {
+            m = role.model(style, 0.1);
+            let (at, box_) = match (role, style) {
+                (Role::Dock, Style::Meridian) => {
+                    ((0.62, 0.05, 1.02), (V(0.55, 0.55, 0.3), V(2.45, 2.45, 2.0)))
+                }
+                (Role::Dock, Style::Kiln) => {
+                    ((0.22, 0.0, 1.04), (V(1.9, 0.0, 0.5), V(2.9, 2.0, 1.75)))
+                }
+                (Role::Dock, Style::Choir) => {
+                    ((0.70, 0.04, 1.0), (V(0.2, 0.2, 0.1), V(2.4, 2.4, 1.5)))
+                }
+                (_, Style::Meridian) => ((0.70, 0.30, 1.0), (V(0.1, 0.1, 0.1), V(1.8, 1.8, 1.2))),
+                (_, Style::Kiln) => ((0.62, 0.34, 1.04), (V(0.1, 0.1, 0.1), V(1.8, 1.8, 1.2))),
+                _ => ((0.70, 0.26, 1.0), (V(0.1, 0.1, 0.1), V(1.8, 1.8, 1.2))),
+            };
+            (shot.bearing, shot.height, shot.tight) = at;
+            shot.focus = Some(box_);
+            shot.off = 1.2;
+            if *role == Role::Dock {
+                shot.floor = Floor::Water;
+            } else if style == Style::Kiln {
+                shot.sky = Sky::Storm;
+                shot.flares = vec![(0.5, 0.46, 0.20, [0.9, 0.25, 0.08])];
+            }
         }
         (Role::Lab, Style::Kiln) => {
             m = role.model(style, 0.1);

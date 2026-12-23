@@ -341,10 +341,10 @@ fn figure(id: &str, pose: Pose) -> Model {
             let (side, up, c) = if aiming {
                 (0.0, 0.20, v(0.0, -0.20, 0.90))
             } else {
-                (0.66, 0.50, v(-0.04, -0.04, 0.93))
+                (0.55, 0.85, v(-0.06, -0.12, 0.96))
             };
             let d = v(1.0, side, up).unit();
-            g.rod(c - d.times(0.58), c + d.times(0.62), 0.080, STEEL);
+            g.rod(c - d.times(0.58), c + d.times(0.62), 0.092, STEEL);
             for k in [-0.58, -0.10] {
                 g.rod(c + d.times(k), c + d.times(k + 0.08), 0.100, GUNMETAL);
             }
@@ -354,7 +354,8 @@ fn figure(id: &str, pose: Pose) -> Model {
                 g.rod(c + d.times(k), c + d.times(k + 0.05), 0.116, GUNMETAL);
                 g.rod(c + d.times(k + 0.05), c + d.times(k + 0.07), 0.090, CYAN);
             }
-            g.rod(c + d.times(0.615), c + d.times(0.635), 0.058, CYAN);
+            g.rod(c + d.times(0.60), c + d.times(0.66), 0.150, STEEL);
+            g.ball(c + d.times(0.66), 0.115, CYAN);
             g.rod(
                 c + d.times(0.02) + v(0.0, 0.10, 0.06),
                 c + d.times(0.16) + v(0.0, 0.10, 0.06),
@@ -422,33 +423,38 @@ fn figure(id: &str, pose: Pose) -> Model {
             helmet(&mut g, STEEL, CYAN);
             let (r, l) = g.arms(0.062, NAVY, GLOVE);
             let c = l + v(0.11, 0.13, -0.17);
-            for (dz, w, tone) in [
-                (-0.34, 0.15, STEEL),
-                (-0.19, 0.18, STEEL),
-                (-0.04, 0.18, PAINT),
-                (0.11, 0.18, PAINT),
-                (0.26, 0.17, STEEL),
-                (0.38, 0.12, STEEL),
+            // Rimmed in blue light, its middle in the owner's paint, and dark
+            // behind.
+            g.slab(
+                c + v(-0.045, 0.0, -0.45),
+                c + v(-0.045, 0.0, 0.45),
+                (0.034, 0.24),
+                (0.034, 0.24),
+                GUNMETAL,
+            );
+            for (h, w, x, tone) in [
+                (0.47, 0.255, 0.0, CYAN),
+                (0.44, 0.225, 0.028, STEEL),
+                (0.25, 0.170, 0.056, PAINT),
             ] {
-                g.rod(c + v(0.0, -w, dz), c + v(0.0, w, dz), 0.075, tone);
-            }
-            for s in [-1.0, 1.0] {
-                g.rod(
-                    c + v(0.03, 0.19 * s, -0.36),
-                    c + v(0.03, 0.19 * s, 0.38),
-                    0.034,
-                    GUNMETAL,
+                g.slab(
+                    c + v(x, 0.0, -h),
+                    c + v(x, 0.0, h),
+                    (0.030, w),
+                    (0.030, w),
+                    tone,
                 );
             }
-            g.rod(
-                c + v(0.06, -0.10, 0.27),
-                c + v(0.06, 0.10, 0.27),
-                0.028,
-                CYAN,
+            g.slab(
+                c + v(0.07, 0.0, 0.29),
+                c + v(0.07, 0.0, 0.35),
+                (0.030, 0.14),
+                (0.030, 0.14),
+                SOOT,
             );
-            let e = r + d.times(0.36);
-            g.rod(r - d.times(0.08), e, 0.052, GUNMETAL);
-            g.ball(e, 0.040, CYAN);
+            let e = r + d.times(0.26);
+            g.rod(r - d.times(0.06), e, 0.040, GUNMETAL);
+            g.ball(e, 0.034, CYAN);
             g.flash(e, d, CYAN);
         }
         "MEAUREL" => {

@@ -27,14 +27,14 @@ const GUNMETAL: Mat = mat(0.22, 0.23, 0.25).metal(0.8);
 const CHROME: Mat = mat(0.62, 0.65, 0.68).metal(1.0);
 const TREAD: Mat = mat(0.17, 0.16, 0.15).with(Pattern::Ribs(0.085));
 
-const GREY: Mat = mat(0.50, 0.54, 0.56).with(Pattern::Hull(0.40)).metal(0.65);
+const GREY: Mat = mat(0.52, 0.57, 0.62).with(Pattern::Hull(0.52)).metal(0.95);
 const SLATE: Mat = mat(0.25, 0.29, 0.34).with(Pattern::Hull(0.36));
 const GLASS: Mat = mat(0.07, 0.14, 0.20).metal(1.0);
 const CYAN: Mat = glow(0.35, 1.0, 0.95);
 
 const IRON: Mat = mat(0.31, 0.30, 0.28).with(Pattern::Hull(0.38)).metal(0.7);
 /// Blackened boiler plate, beside all the rust.
-const STEEL: Mat = mat(0.36, 0.33, 0.29).with(Pattern::Hull(0.36)).metal(0.7);
+const STEEL: Mat = mat(0.42, 0.39, 0.34).with(Pattern::Hull(0.46)).metal(0.7);
 const PLATE: Mat = mat(0.42, 0.40, 0.37).with(Pattern::Hull(0.30)).metal(0.7);
 const OXIDE: Mat = mat(0.33, 0.215, 0.165)
     .with(Pattern::Hull(0.30))
@@ -71,6 +71,14 @@ pub fn craft(id: &str) -> Craft {
     // A tactical number or badge, where there is a deck for it.
     let place = IDS.iter().position(|i| *i == id).unwrap_or(0);
     let mark = match &id[..2] {
+        // Not on the small and slender, where it would only be a smudge.
+        _ if matches!(
+            id,
+            "MESKIFF" | "MESWIFT" | "MEKITE" | "KIBOMB" | "KIGYRO" | "KIRIVET"
+        ) =>
+        {
+            None
+        }
         "ME" => Some(Mark::digit(3 + 7 * place)),
         "KI" => Some(Mark::digit(5 + 3 * place)),
         "VC" => Some(Mark::eye()),
@@ -86,10 +94,11 @@ pub fn craft(id: &str) -> Craft {
     }
     // The small ones are drawn larger than life, to read at a glance.
     c.scale(match id {
-        "MESKIFF" | "KIRIVET" | "VCBEETLE" => 1.22,
+        "MESKIFF" | "KIRIVET" | "VCBEETLE" => 1.26,
         "MEVIGIL" | "KIRATTLE" | "VCTHORN" | "MEKITE" | "KIGYRO" | "VCWASP" => 1.20,
         "MELENS" | "KITHUMP" | "VCSNAIL" | "MEGLEAN" | "KIHAUL" | "VCGRAZE" => 1.12,
-        "MESWIFT" | "KIBOMB" | "VCMOTH" | "MEKEEL" | "KITUG" => 1.15,
+        "MESWIFT" | "KIBOMB" => 1.26,
+        "VCMOTH" | "MEKEEL" | "KITUG" => 1.15,
         "MEHALO" | "KIANVIL" | "MEFOUND" | "KIWORKS" | "VCMOTHER" => 1.10,
         "KIDREAD" => 1.12,
         "VCEEL" => 1.06,
@@ -681,7 +690,7 @@ fn meridian(id: &str) -> Craft {
                 }
             }
             // One great fan stands astern, as wide as the deck.
-            fan(&mut m, V(-0.56, 0.0, 0.70), 0.35, HOUSE);
+            fan(&mut m, V(-0.56, 0.0, 0.74), 0.41, HOUSE);
             for s in SIDES {
                 m.rod(
                     V(-0.56, 0.29 * s, 0.40),
@@ -703,7 +712,7 @@ fn meridian(id: &str) -> Craft {
             // Two rows of helmets in the well.
             for x in [-0.28, -0.12, 0.04, 0.20] {
                 for y in [-0.10, 0.10] {
-                    m.ball(V(x, y, 0.27), V(0.045, 0.045, 0.06), SLATE);
+                    m.ball(V(x, y, 0.29), V(0.056, 0.056, 0.075), HOUSE);
                 }
             }
             // The ramp hangs half open on its chains.
@@ -727,7 +736,22 @@ fn meridian(id: &str) -> Craft {
             // The patrol boat: a deep, short hull that sits in the water,
             // all of it the platform of one long gun in a round house.
             hull(&mut m, -0.62, 0.66, 0.215, 0.23, GREY);
-            hull(&mut m, -0.64, 0.68, 0.235, 0.05, CYAN);
+            // It rides on two lit floats, like all the Compact's craft.
+            for s in SIDES {
+                m.rod(
+                    V(-0.60, 0.225 * s, 0.05),
+                    V(0.34, 0.225 * s, 0.05),
+                    0.075,
+                    RUBBER,
+                );
+                m.ball(V(0.34, 0.225 * s, 0.05), V(0.17, 0.075, 0.075), RUBBER);
+                m.rod(
+                    V(-0.62, 0.255 * s, 0.03),
+                    V(0.40, 0.255 * s, 0.03),
+                    0.055,
+                    CYAN,
+                );
+            }
             hull(&mut m, -0.63, 0.67, 0.228, 0.09, RUBBER);
             for s in SIDES {
                 limb(
@@ -750,8 +774,12 @@ fn meridian(id: &str) -> Craft {
                 lamp(&mut m, V(-0.02, 0.10 * s, 0.40));
             }
             m.rod(V(0.24, 0.0, 0.22), V(0.24, 0.0, 0.27), 0.175, SLATE);
-            m.ball(V(0.24, 0.0, 0.29), V(0.165, 0.155, 0.135), HOUSE);
-            gun(&mut m, V(0.32, 0.0, 0.34), V(0.985, 0.0, 0.17), 0.56, 0.042);
+            m.ball(V(0.22, 0.0, 0.30), V(0.215, 0.195, 0.185), HOUSE);
+            gun(&mut m, V(0.34, 0.0, 0.38), V(0.985, 0.0, 0.17), 0.62, 0.062);
+            for k in [0.30, 0.42] {
+                let at = V(0.34, 0.0, 0.38) + V(0.985, 0.0, 0.17).times(k);
+                ring(&mut m, at, (Y, Z), 0.085, 0.026, CYAN);
+            }
             // The bridge: a drum with a ring of windows under a dome.
             m.rod(V(-0.18, 0.0, 0.22), V(-0.18, 0.0, 0.34), 0.150, GREY);
             m.rod(V(-0.18, 0.0, 0.34), V(-0.18, 0.0, 0.40), 0.158, GLASS);
@@ -774,16 +802,16 @@ fn meridian(id: &str) -> Craft {
             // them, and a radar tower that is also its gun.
             for s in SIDES {
                 let mut h = Model::new();
-                hull(&mut h, -0.98, 1.04, 0.105, 0.19, GREY);
-                hull(&mut h, -0.99, 1.05, 0.115, 0.06, RUBBER);
+                hull(&mut h, -0.92, 0.98, 0.125, 0.19, GREY);
+                hull(&mut h, -0.93, 0.99, 0.135, 0.07, RUBBER);
                 m.add(&h.at(V(0.0, 0.225 * s, 0.0)));
                 limb(
                     &mut m,
                     &[
                         V(-0.96, 0.325 * s, 0.185),
                         V(0.36, 0.325 * s, 0.185),
-                        V(0.76, 0.29 * s, 0.205),
-                        V(1.03, 0.225 * s, 0.25),
+                        V(0.72, 0.29 * s, 0.205),
+                        V(0.96, 0.225 * s, 0.25),
                     ],
                     0.036,
                     0.030,
@@ -836,12 +864,12 @@ fn meridian(id: &str) -> Craft {
                     HOUSE,
                 );
             }
-            m.cone(V(-0.12, 0.0, 0.68), V(-0.12, 0.0, 0.96), 0.095, 0.045, GREY);
-            m.rod(V(-0.12, 0.0, 0.80), V(-0.12, 0.0, 0.84), 0.095, HOUSE);
-            ring(&mut m, V(-0.12, 0.0, 1.08), (X, Y), 0.235, 0.052, HOUSE);
-            m.ball(V(-0.12, 0.0, 1.07), V(0.130, 0.130, 0.165), CYAN);
+            m.cone(V(-0.12, 0.0, 0.66), V(-0.12, 0.0, 0.96), 0.130, 0.075, GREY);
+            m.rod(V(-0.12, 0.0, 0.80), V(-0.12, 0.0, 0.85), 0.125, HOUSE);
+            ring(&mut m, V(-0.12, 0.0, 1.08), (X, Y), 0.330, 0.066, HOUSE);
+            m.ball(V(-0.12, 0.0, 1.09), V(0.190, 0.190, 0.215), CYAN);
             for i in 0..3 {
-                let d = V(0.225, 0.0, 0.0).yaw(i as f32 * 2.0944);
+                let d = V(0.320, 0.0, 0.0).yaw(i as f32 * 2.0944);
                 m.rod(
                     V(-0.12, 0.0, 0.88),
                     V(-0.12 + d.0, d.1, 1.08),
@@ -906,20 +934,11 @@ fn meridian(id: &str) -> Craft {
                     let y = 0.11 + 0.46 * t;
                     let front = 0.20 - 0.50 * t - 0.10 * (0.3 - t).max(0.0);
                     let back = -0.44 - 0.04 * t;
-                    let tone = if (0.52..0.86).contains(&t) {
-                        HOUSE
-                    } else {
-                        GREY
-                    };
+                    let tone = if t > 0.55 { HOUSE } else { GREY };
                     m.slab(
                         V(back, if s > 0.0 { y } else { -y - 0.042 }, 0.125),
                         V(front - back, 0.042, 0.034),
                         tone,
-                    );
-                    m.slab(
-                        V(back - 0.05, if s > 0.0 { y } else { -y - 0.042 }, 0.13),
-                        V(0.05, 0.042, 0.022),
-                        SLATE,
                     );
                 }
                 // Intake, engine, fin, missile, foreplane.
@@ -937,18 +956,6 @@ fn meridian(id: &str) -> Craft {
                     0.070,
                     CYAN,
                 );
-                for k in 0..4 {
-                    let u = k as f32;
-                    m.slab(
-                        V(
-                            -0.54 - 0.03 * u,
-                            (0.15 + 0.022 * u) * s - 0.014,
-                            0.19 + 0.055 * u,
-                        ),
-                        V(0.22 - 0.03 * u, 0.028, 0.056),
-                        HOUSE,
-                    );
-                }
                 m.rod(
                     V(-0.26, 0.32 * s, 0.09),
                     V(0.06, 0.32 * s, 0.09),
@@ -964,7 +971,8 @@ fn meridian(id: &str) -> Craft {
                 );
             }
             // A hoop of a wing round the tail.
-            ring(&mut m, V(-0.46, 0.0, 0.17), (Y, Z), 0.17, 0.034, CHROME);
+            ring(&mut m, V(-0.42, 0.0, 0.19), (Y, Z), 0.250, 0.040, HOUSE);
+            ring(&mut m, V(-0.475, 0.0, 0.19), (Y, Z), 0.235, 0.018, CYAN);
             // The lift ring set in its back.
             m.rod(V(-0.22, 0.0, 0.20), V(-0.22, 0.0, 0.222), 0.095, CYAN);
             ring(&mut m, V(-0.22, 0.0, 0.222), (X, Y), 0.110, 0.026, CHROME);
@@ -1645,9 +1653,9 @@ fn kiln(id: &str) -> Craft {
             );
             // The wave board at the bow.
             m.taper(
-                V(0.58, -0.30, 0.20),
-                V(0.05, 0.60, 0.20),
-                [-0.08, 0.10, 0.02, 0.02],
+                V(0.58, -0.36, 0.16),
+                V(0.07, 0.72, 0.34),
+                [-0.14, 0.16, 0.02, 0.02],
                 HAZARD,
             );
             // A snorkel as tall as a mast bends over the deck.
@@ -1834,8 +1842,12 @@ fn kiln(id: &str) -> Craft {
                 0.045,
                 STEEL,
             );
-            m.ball(V(0.36, 0.0, 0.15), V(0.15, 0.108, 0.105), GLASS);
-            ring(&mut m, V(0.40, 0.0, 0.15), (Y, Z), 0.100, 0.014, GUNMETAL);
+            m.ball(V(0.33, 0.0, 0.15), V(0.16, 0.128, 0.128), IRON);
+            ring(&mut m, V(0.36, 0.0, 0.15), (Y, Z), 0.120, 0.022, OXIDE);
+            // Fire behind the grate of its nose.
+            m.rod(V(0.44, 0.0, 0.15), V(0.482, 0.0, 0.15), 0.078, EMBER);
+            m.slab(V(0.44, -0.085, 0.138), V(0.055, 0.17, 0.024), GUNMETAL);
+            m.slab(V(0.44, -0.012, 0.07), V(0.055, 0.024, 0.16), GUNMETAL);
             m.ball(V(0.20, 0.0, 0.25), V(0.13, 0.065, 0.055), GLASS);
             m.slab(V(-0.30, -0.05, 0.255), V(0.36, 0.10, 0.02), HOUSE);
             // The furnace in its spine: a stack and a glowing belly door.
@@ -1888,10 +1900,10 @@ fn kiln(id: &str) -> Craft {
                         HOUSE,
                     );
                     m.rod(
-                        V(x + 0.055, y * s - 0.12, 0.13),
-                        V(x + 0.055, y * s + 0.12, 0.21),
-                        0.013,
-                        CHROME,
+                        V(x + 0.055, y * s - 0.10, 0.14),
+                        V(x + 0.055, y * s + 0.10, 0.20),
+                        0.016,
+                        GUNMETAL,
                     );
                 }
                 m.slab(
@@ -1920,12 +1932,11 @@ fn kiln(id: &str) -> Craft {
         }
         "KIGYRO" => {
             // The gunship: a boiler with a rotor and a chin gun.
-            m.taper(
-                V(-0.24, -0.15, 0.05),
-                V(0.44, 0.30, 0.22),
-                [0.06, 0.02, 0.05, 0.05],
-                OXIDE,
-            );
+            m.rod(V(-0.28, 0.0, 0.16), V(0.20, 0.0, 0.16), 0.165, IRON);
+            m.ball(V(-0.28, 0.0, 0.16), V(0.07, 0.155, 0.155), IRON);
+            for x in [-0.27, -0.06, 0.15] {
+                m.rod(V(x, 0.0, 0.16), V(x + 0.04, 0.0, 0.16), 0.178, OXIDE);
+            }
             m.taper(
                 V(0.18, -0.13, 0.05),
                 V(0.22, 0.26, 0.20),
@@ -1948,27 +1959,20 @@ fn kiln(id: &str) -> Craft {
             );
             m.rod(V(-0.70, -0.05, 0.24), V(-0.70, -0.05, 0.48), 0.014, CHROME);
             for s in SIDES {
-                m.rod(
-                    V(-0.26, 0.11 * s, 0.26),
-                    V(0.04, 0.11 * s, 0.26),
-                    0.065,
-                    OXIDE,
-                );
-                m.rod(V(0.03, 0.11 * s, 0.26), V(0.05, 0.11 * s, 0.26), 0.048, PIT);
                 // Stacks, raked back, and a grate in each flank.
                 m.rod(
-                    V(-0.20, 0.12 * s, 0.26),
-                    V(-0.34, 0.17 * s, 0.44),
-                    0.046,
+                    V(-0.18, 0.08 * s, 0.26),
+                    V(-0.32, 0.12 * s, 0.48),
+                    0.058,
                     GUNMETAL,
                 );
                 m.rod(
-                    V(-0.335, 0.168 * s, 0.433),
-                    V(-0.345, 0.172 * s, 0.448),
-                    0.044,
+                    V(-0.315, 0.119 * s, 0.472),
+                    V(-0.326, 0.122 * s, 0.489),
+                    0.050,
                     EMBER,
                 );
-                firebox(&mut m, V(-0.10, 0.150 * s, 0.14), 0.18, 0.08, s);
+                firebox(&mut m, V(-0.09, 0.160 * s, 0.13), 0.12, 0.09, s);
                 m.slab(
                     V(-0.16, if s > 0.0 { 0.13 } else { -0.37 }, 0.11),
                     V(0.18, 0.24, 0.035),
@@ -2596,7 +2600,7 @@ fn choir(id: &str) -> Craft {
             let bend = |x: f32| {
                 V(
                     x,
-                    0.17 * (x * 5.4).sin() * (0.62 - 0.55 * x),
+                    0.13 * (x * 5.4).sin() * (0.62 - 0.70 * x).max(0.0),
                     0.06 + 0.10 * (x - 0.10).max(0.0),
                 )
             };
@@ -2627,7 +2631,7 @@ fn choir(id: &str) -> Craft {
                 PATINA,
             );
             let c = bend(0.72);
-            m.ball(c + V(0.02, 0.0, 0.03), V(0.20, 0.150, 0.135), MOSS);
+            m.ball(c + V(0.02, 0.0, 0.04), V(0.23, 0.190, 0.160), PATINA);
             m.rod(
                 c + V(-0.13, 0.0, 0.02),
                 c + V(-0.06, 0.0, 0.02),
@@ -2636,23 +2640,23 @@ fn choir(id: &str) -> Craft {
             );
             m.ball(c + V(0.0, 0.0, 0.13), V(0.105, 0.075, 0.055), GLASS);
             for s in SIDES {
-                eye(&mut m, c + V(0.145, 0.085 * s, 0.05), X, 0.044);
+                eye(&mut m, c + V(0.190, 0.105 * s, 0.09), X, 0.056);
                 // Copper horns bow outward to the arc between their tips.
                 limb(
                     &mut m,
                     &[
-                        c + V(-0.05, 0.10 * s, 0.10),
-                        c + V(-0.02, 0.25 * s, 0.27),
-                        c + V(0.04, 0.22 * s, 0.45),
-                        c + V(0.08, 0.09 * s, 0.52),
+                        c + V(-0.05, 0.11 * s, 0.10),
+                        c + V(-0.02, 0.33 * s, 0.32),
+                        c + V(0.04, 0.30 * s, 0.56),
+                        c + V(0.08, 0.12 * s, 0.68),
                     ],
-                    0.036,
-                    0.022,
+                    0.050,
+                    0.034,
                     COPPER,
                 );
-                m.ball(c + V(0.08, 0.075 * s, 0.52), V(0.045, 0.045, 0.045), BRASS);
+                m.ball(c + V(0.08, 0.105 * s, 0.68), V(0.058, 0.058, 0.058), BRASS);
             }
-            m.ball(c + V(0.08, 0.0, 0.52), V(0.055, 0.050, 0.055), SAP);
+            m.ball(c + V(0.08, 0.0, 0.68), V(0.080, 0.075, 0.080), SAP);
         }
         "VCKRAKEN" => {
             // The heavy ship: a bathysphere behind six grappling arms.
