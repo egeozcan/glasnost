@@ -48,6 +48,12 @@ enum Sky {
     Murk,
     /// Copper light through poisoned cloud.
     Verdigris,
+    /// Inside a foundry: tall windows, girders and shafts of dusty light.
+    Forge,
+    /// Inside a hangar: ribs of light that run off into the distance.
+    Hangar,
+    /// Inside a vault: pointed windows of green glass between pipes.
+    Vault,
 }
 
 /// What the subject stands on.
@@ -207,6 +213,42 @@ impl Sky {
                 ground: [0.072, 0.066, 0.050],
                 rays: 0.34,
             },
+            Sky::Forge => Air {
+                zenith: [0.020, 0.012, 0.010],
+                horizon: [0.230, 0.090, 0.030],
+                cloud: [[0.200, 0.120, 0.070], [0.014, 0.010, 0.010]],
+                cover: 0.0,
+                sun: [0.300, 0.110, 0.025],
+                at: (0.10, -0.10),
+                key: [1.800, 1.420, 1.000],
+                rim: [1.500, 0.620, 0.160],
+                ground: [0.075, 0.055, 0.042],
+                rays: 0.00,
+            },
+            Sky::Hangar => Air {
+                zenith: [0.008, 0.018, 0.040],
+                horizon: [0.060, 0.150, 0.240],
+                cloud: [[0.100, 0.180, 0.260], [0.006, 0.014, 0.030]],
+                cover: 0.0,
+                sun: [0.120, 0.300, 0.420],
+                at: (0.05, 0.02),
+                key: [1.800, 1.600, 1.320],
+                rim: [0.300, 0.850, 1.500],
+                ground: [0.052, 0.062, 0.078],
+                rays: 0.00,
+            },
+            Sky::Vault => Air {
+                zenith: [0.008, 0.018, 0.014],
+                horizon: [0.070, 0.110, 0.050],
+                cloud: [[0.100, 0.160, 0.080], [0.006, 0.014, 0.010]],
+                cover: 0.0,
+                sun: [0.120, 0.200, 0.060],
+                at: (0.00, 0.05),
+                key: [1.800, 1.400, 0.960],
+                rim: [0.420, 1.200, 0.420],
+                ground: [0.055, 0.060, 0.044],
+                rays: 0.00,
+            },
         }
     }
 }
@@ -305,25 +347,31 @@ fn heat(t: f32) -> Rgb {
 /// The sky seen `az` to the right of the view and `el` above the horizon.
 /// `sharp` adds what a mirror need not show.
 fn sky(air: &Air, shot: &Shot, az: f32, el: f32, sharp: bool) -> Rgb {
+    if sharp && matches!(shot.sky, Sky::Forge | Sky::Hangar | Sky::Vault) {
+        return hall(air, shot, az, el);
+    }
     let up = el.max(0.0);
     let mut c = mix(air.horizon, air.zenith, (up / 0.62).powf(0.55));
     let (dx, dy) = (az - air.at.0, el - air.at.1);
     let away = (dx * dx + dy * dy).sqrt();
     if sharp {
-        // Clouds in perspective: flatter and closer together far away.
-        let far = 1.0 / (up + 0.16);
-        let (x, y) = (az * (1.2 + 0.55 * far), up * 7.5 - 0.6 * far);
-        let wx = 0.9 * fbm(x + 9.0, y + 4.0, shot.seed + 40);
-        let d = |x: f32, y: f32| fbm(x + wx, y + 30.0, shot.seed + 50);
+        // Heaped clouds: folds of noise, lit on the side of the sun and
+        // dark below, in banks that thin out overhead.
+        let d = |x: f32, y: f32| {
+            let warp = 0.5 * fbm(x * 0.8 + 9.0, y * 0.8 + 4.0, shot.seed + 40);
+            let n = fbm(x + warp, y + 30.0, shot.seed + 50);
+            let fold =
+                1.0 - (2.0 * smooth(x * 2.6 + 70.0, y * 2.6 + 70.0, shot.seed + 57) - 1.0).abs();
+            0.80 * n + 0.20 * fold
+        };
+        let (x, y) = (az * 3.4 + 20.0, el * 6.2 + 20.0);
         let here = d(x, y);
-        let toward = d(x - 0.16 * dx.signum(), y - 0.14 * dy.signum());
-        let lit = (0.45 + 4.5 * (here - toward) + 0.6 * (-away * 2.0).exp()).clamp(0.0, 1.0);
-        let thick = step(0.80 - 0.62 * air.cover, 1.02 - 0.62 * air.cover, here);
-        c = mix(
-            c,
-            mix(air.cloud[1], air.cloud[0], lit),
-            thick * (0.45 + 0.55 * step(0.0, 0.1, el)),
-        );
+        let (tx, ty) = (dx / (away + 0.05), dy / (away + 0.05));
+        let toward = d(x - 0.20 * tx, y - 0.26 * ty + 0.05);
+        let lit = (0.40 + 5.5 * (here - toward) + 0.6 * (-away * 2.0).exp()).clamp(0.0, 1.0);
+        let edge = 0.86 - 0.52 * air.cover + 0.16 * step(0.10, 0.60, up);
+        let thick = step(edge - 0.10, edge + 0.06, here);
+        c = mix(c, mix(air.cloud[1], air.cloud[0], lit), thick);
         if air.rays > 0.0 {
             let a = dy.atan2(dx) * 7.0;
             let beam = step(0.35, 0.65, 0.5 + 0.5 * (a * 2.0).sin());
@@ -352,6 +400,107 @@ fn sky(air: &Air, shot: &Shot, az: f32, el: f32, sharp: bool) -> Rgb {
     }
     c = plus(c, air.sun, (-away * 9.0).exp() + 0.28 * (-away * 3.0).exp());
     c
+}
+
+/// The inside of a hall, seen from its floor.
+fn hall(air: &Air, shot: &Shot, az: f32, el: f32) -> Rgb {
+    let base = mix(air.horizon, air.zenith, (el.max(0.0) / 0.5).powf(0.6));
+    let grit = 0.75 + 0.5 * fbm(az * 14.0 + 40.0, el * 14.0 + 40.0, shot.seed);
+    let mut c = scaled(base, grit);
+    match shot.sky {
+        Sky::Hangar => {
+            // Ribs of the roof with their lamps, one behind another, about
+            // the bright mouth of the hall.
+            let (x, y) = (az - 0.10, (el - 0.02) * 1.15);
+            let d = x.hypot(y);
+            let mouth = 1.0 - step(0.095, 0.110, d);
+            for i in 0..5 {
+                let r = 0.13 * 1.50f32.powi(i);
+                let w = 0.10 * r;
+                let k = 1.0 - ((d - r).abs() / w).min(1.0);
+                c = mix(
+                    c,
+                    scaled(air.horizon, 1.6 - 0.2 * i as f32),
+                    step(0.0, 0.5, k) * 0.8,
+                );
+                let turn = (y.atan2(x) / 0.26 + 0.5 * (i % 2) as f32).rem_euclid(1.0);
+                if (0.32..0.68).contains(&turn) {
+                    c = plus(c, [0.55, 1.05, 1.35], step(0.45, 0.8, k));
+                }
+            }
+            c = plus(c, [0.35, 0.75, 1.0], (-d * 7.0).exp() * 0.9);
+            mix(c, [0.75, 1.15, 1.30], mouth)
+        }
+        _ => {
+            let forge = shot.sky == Sky::Forge;
+            // Tall windows between piers.
+            let w = if forge { 0.42 } else { 0.33 };
+            let x = ((az + 0.07) / w).rem_euclid(1.0) - 0.5;
+            let half = 0.31;
+            let t = (x.abs() / half).min(1.0);
+            let arch = if forge {
+                0.30 + 0.07 * (1.0 - t * t).sqrt()
+            } else {
+                0.24 + 0.17 * (1.0 - t).powf(0.7)
+            };
+            let glass = if forge {
+                [1.55, 0.80, 0.24]
+            } else {
+                [0.42, 0.85, 0.20]
+            };
+            if t < 1.0 && (-0.04..arch).contains(&el) {
+                let (n, m) = if forge { (3.0, 0.075) } else { (2.0, 0.11) };
+                let bar = |v: f32| (v - v.round()).abs() < 0.10;
+                let lead = bar((x / half + 1.0) * n / 2.0) || bar((el + 0.04) / m);
+                let pane = noise(
+                    ((x / half + 1.0) * n / 2.0) as i32 + 9 * (az / w) as i32,
+                    ((el + 0.04) / m) as i32,
+                    shot.seed + 5,
+                );
+                let k = if pane > 0.88 {
+                    0.12
+                } else {
+                    0.45 + 0.55 * pane
+                };
+                let k = k * (0.75 + 0.8 * fbm(az * 9.0 + 9.0, el * 9.0 + 9.0, 31));
+                c = if lead {
+                    scaled(glass, 0.05)
+                } else {
+                    scaled(glass, k)
+                };
+            } else if t > 1.12 {
+                // Piers, or a rank of pipes, with an edge of light.
+                let p = ((x.abs() - half * 1.12) / (0.5 - half * 1.12)).min(1.0);
+                let round = if forge { p } else { (p * 2.0).fract() };
+                c = plus(
+                    scaled(c, 0.55),
+                    glass,
+                    0.16 * (1.0 - (round * 3.0 - 0.6).abs()).max(0.0),
+                );
+            }
+            // Light falls from the windows in slanting shafts.
+            let s = (az + 0.8 * el + 0.07) / w;
+            let s = (s.rem_euclid(1.0) - 0.5).abs();
+            let shaft = (1.0 - step(0.14, 0.36, s)) * step(0.55, 0.0, el);
+            c = plus(c, glass, 0.13 * shaft * grit);
+            if forge {
+                // A girder with its braces crosses the hall overhead.
+                let (y, k) = (el - 0.385 - 0.10 * az, 0.050);
+                let brace = ((az / 0.11).rem_euclid(1.0) * 2.0 - 1.0).abs();
+                let on = (y.abs() - k).abs() < 0.013
+                    || (y.abs() < k && ((y / k + 1.0) / 2.0 - brace).abs() < 0.17);
+                if on {
+                    c = plus([0.010, 0.008, 0.008], glass, if y > k { 0.10 } else { 0.0 });
+                }
+                // Sparks.
+                let (i, j) = ((az * 85.0).floor() as i32, (el * 85.0).floor() as i32);
+                if noise(i, j, shot.seed + 6) > 0.991 {
+                    c = plus(c, [2.4, 1.0, 0.20], 1.0);
+                }
+            }
+            c
+        }
+    }
 }
 
 /// How high the skyline stands at a bearing.
@@ -1291,25 +1440,25 @@ fn vehicle_shot(id: &str, style: Style, role: usize) -> Shot {
     let angle = match id {
         "MEFOUND" => (-0.72, 0.16, 0.98),
         "MEGLEAN" => (0.62, 0.10, 1.06),
-        "MESKIFF" => (0.66, 0.20, 1.10),
+        "MESKIFF" => (0.62, 0.07, 1.22),
         "MEHALO" => (0.46, -0.005, 1.14),
-        "MEVIGIL" => (-0.62, 0.03, 1.18),
+        "MEVIGIL" => (-0.62, 0.0, 1.06),
         "MELENS" => (-0.52, 0.01, 1.08),
         "MEBARGE" => (-0.62, 0.06, 1.10),
-        "MEKEEL" => (0.60, 0.05, 1.08),
+        "MEKEEL" => (0.62, 0.04, 1.00),
         "MESPIRE" => (0.60, 0.02, 1.36),
-        "KIWORKS" => (0.72, 0.0, 1.22),
-        "KIHAUL" => (-0.78, 0.10, 1.10),
+        "KIWORKS" => (0.72, 0.0, 1.06),
+        "KIHAUL" => (-1.00, 0.30, 0.98),
         "KIRIVET" => (0.70, 0.02, 1.24),
         "KIANVIL" => (0.46, -0.005, 1.14),
-        "KIRATTLE" => (0.60, -0.03, 1.22),
-        "KITHUMP" => (-0.50, -0.01, 1.14),
+        "KIRATTLE" => (0.66, 0.0, 1.10),
+        "KITHUMP" => (-0.62, 0.0, 1.05),
         "KICRATE" => (-0.60, 0.04, 1.24),
         "KITUG" => (0.66, 0.06, 1.08),
         "KIDREAD" => (0.20, 0.0, 1.62),
-        "VCMOTHER" => (-0.48, 0.02, 1.08),
+        "VCMOTHER" => (-0.48, 0.0, 0.94),
         "VCGRAZE" => (0.62, 0.05, 1.06),
-        "VCBEETLE" => (0.60, 0.02, 0.92),
+        "VCBEETLE" => (0.52, 0.02, 1.10),
         "VCBEHEM" => (0.46, 0.03, 1.12),
         "VCTHORN" => (-0.55, 0.0, 1.20),
         "VCSNAIL" => (0.62, 0.02, 1.16),
@@ -1324,14 +1473,15 @@ fn vehicle_shot(id: &str, style: Style, role: usize) -> Shot {
             s.sky = Sky::Dusk;
             s.skyline = Skyline::None;
         }
+        "MESKIFF" => s.sky = Sky::Dusk,
+        "MEGLEAN" => s.sky = Sky::Hangar,
         "KIWORKS" | "KIANVIL" => s.sky = Sky::Dusk,
         "KICRATE" | "KITHUMP" | "KIHAUL" | "KITUG" => s.sky = Sky::Dawn,
         // A plain sky for a crowded shape.
         "VCKRAKEN" => s.blasts.clear(),
         "VCMOTHER" => s.sky = Sky::Dusk,
-        "VCMOTH" => s.sky = Sky::Verdigris,
-        // The body, not the long legs, fills the frame.
-        "VCBEETLE" => s.focus = Some((V(-0.55, -0.42, 0.20), V(0.75, 0.42, 0.95))),
+        "VCMOTH" => s.sky = Sky::Storm,
+        "KIBOMB" => (s.bearing, s.height, s.roll) = (0.22, 0.30, 0.20),
         _ => {}
     }
     s
@@ -1470,9 +1620,10 @@ fn power(name: &str) -> (Star, Shot) {
             m.rod(z(0.75), z(1.45), 0.52, steel);
             m.rod(z(0.86), z(1.12), 0.535, paint);
             m.rod(z(1.45), z(1.56), 0.55, BRASS);
-            m.cone(z(1.56), z(1.95), 0.51, 0.37, paint);
-            m.cone(z(1.95), z(2.25), 0.37, 0.10, paint);
-            m.ball(z(2.25), V(0.10, 0.10, 0.12), CHROME);
+            m.cone(z(1.56), z(1.95), 0.51, 0.37, IRON);
+            m.cone(z(1.95), z(2.25), 0.37, 0.12, IRON);
+            m.rod(z(1.92), z(1.98), 0.385, BRASS);
+            m.rod(z(2.24), z(2.46), 0.035, CHROME);
             m.cone(z(0.12), z(0.42), 0.36, 0.22, IRON);
             m.rod(z(0.08), z(0.13), 0.33, glow(1.0, 0.85, 0.45));
             for i in 0..4 {
@@ -1485,6 +1636,19 @@ fn power(name: &str) -> (Star, Shot) {
                     paint,
                 );
                 m.add(&fin.yaw(a));
+            }
+            // Riveted straps, a hatch and soot about the nozzle: a boiler
+            // that happens to fly.
+            for h in [0.72, 1.24, 1.50] {
+                m.rod(z(h), z(h + 0.06), 0.556, IRON);
+                for i in 0..14 {
+                    let q = V(0.555, 0.0, h + 0.03).yaw(i as f32 * PI / 7.0);
+                    m.ball(q, V(0.028, 0.028, 0.028), CHROME);
+                }
+            }
+            for i in 0..3 {
+                let q = V(0.60, 0.0, 0.0).yaw(i as f32 * PI / 1.5 + 0.15);
+                m.rod(z(0.55) + q, z(1.62) + q.times(0.80), 0.045, COPPER);
             }
             s.sky = Sky::Storm;
             s.floor = Floor::None;
@@ -1691,11 +1855,12 @@ fn shoot(id: &str, job: &Job) -> Vec<Rgb> {
                 })
             };
             let on = match role {
-                Role::Pad => guest(10, V(1.0, 1.0, 0.42), 0.55),
+                Role::Pad => guest(10, V(1.0, 1.0, 0.46), 0.45),
                 Role::Depot if st == Style::Meridian => guest(3, V(1.5, 1.5, 0.16), 0.35),
                 Role::Depot if st == Style::Kiln => guest(3, V(1.6, 1.5, 0.16), 0.50),
-                Role::Dock if st == Style::Kiln => guest(7, V(2.3, 2.2, -0.05), 0.55),
-                Role::Dock if st == Style::Meridian => guest(6, V(2.1, 2.1, -0.05), 0.75),
+                Role::Depot => guest(3, V(1.5, 1.5, 0.16), 0.30),
+                Role::Dock if st == Style::Kiln => guest(8, V(2.3, 2.2, -0.05), 0.68),
+                Role::Dock => guest(7, V(2.2, 2.2, -0.05), 0.40),
                 _ => None,
             };
             // The camera lies on the ground and looks up at what matters.
@@ -1724,15 +1889,17 @@ fn shoot(id: &str, job: &Job) -> Vec<Rgb> {
                 }
             }
             if let Some(g) = on {
-                // The craft shows what the place is for; the place is the star.
-                if let Some((_, b)) = g.bounds() {
-                    let top = if *role == Role::Pad { b.2 + 0.22 } else { tall };
-                    shot.focus = Some((lo, V(hi.0, hi.1, top.max(0.5 * tall))));
-                    shot.tight = if *role == Role::Pad { 1.04 } else { 1.22 };
-                    shot.height = match role {
-                        Role::Pad => 0.10,
-                        _ => 0.30,
+                // The craft shows what the place is for: it is the star, and
+                // the place its stage.
+                if let Some((a, b)) = g.bounds() {
+                    let (room, foot, head) = match role {
+                        Role::Pad => (-0.10, 0.22, b.2),
+                        Role::Depot => (-0.05, 0.05, b.2 + 0.25),
+                        _ => (0.0, 0.10, b.2 + 0.30),
                     };
+                    let room = V(room, room, 0.0);
+                    shot.focus = Some((V(a.0, a.1, foot) - room, V(b.0, b.1, head) + room));
+                    shot.off = 1.9;
                 }
                 m.add(&g);
             }
@@ -1740,25 +1907,22 @@ fn shoot(id: &str, job: &Job) -> Vec<Rgb> {
                 (Role::Gun | Role::Flak, _) => shot.tight = 1.0,
                 (Role::Radar, Style::Meridian | Style::Kiln) => shot.tight = 1.08,
                 (Role::Refinery, Style::Kiln) => {
-                    (shot.bearing, shot.height, shot.tight) = (0.12, 0.07, 1.08);
-                    shot.focus = Some((V(0.2, 0.2, 0.35), V(2.8, 1.5, 1.6)));
-                    shot.blasts.clear();
+                    (shot.bearing, shot.height, shot.tight) = (0.62, 0.13, 1.14);
                 }
-                (Role::Dock, Style::Meridian) => {
-                    (shot.bearing, shot.height, shot.tight) = (0.72, 0.07, 1.10);
-                    shot.sky = Sky::Storm;
-                }
-                (Role::Dock, Style::Kiln) => {
-                    (shot.bearing, shot.height, shot.tight) = (0.40, 0.09, 1.10);
-                }
-                (Role::Depot, Style::Kiln) => {
-                    (shot.bearing, shot.height, shot.tight) = (0.62, 0.10, 1.16);
+                (Role::Mint, Style::Kiln) => {
+                    (shot.bearing, shot.height, shot.tight) = (0.92, 0.16, 1.02);
                 }
                 (Role::Depot, Style::Choir) => {
-                    (shot.bearing, shot.height, shot.tight) = (0.70, 0.05, 1.28);
+                    (shot.bearing, shot.height, shot.tight) = (0.72, 0.02, 1.28);
                 }
-                (Role::Dock, Style::Choir) => {
-                    (shot.bearing, shot.height, shot.tight) = (0.95, 0.08, 1.24);
+                (Role::Dock, _) => {
+                    (shot.bearing, shot.height, shot.tight) = (0.86, 0.06, 1.05);
+                }
+                (Role::Depot, _) => {
+                    (shot.bearing, shot.height, shot.tight) = (0.74, 0.07, 1.02);
+                }
+                (Role::Pad, _) => {
+                    (shot.bearing, shot.height, shot.tight) = (0.86, 0.05, 1.02);
                 }
                 (Role::Radar, Style::Choir) => {
                     (shot.bearing, shot.height, shot.tight) = (2.0, 0.05, 1.04);
@@ -1778,11 +1942,20 @@ fn shoot(id: &str, job: &Job) -> Vec<Rgb> {
                 if *role == Role::Dock {
                     shot.floor = Floor::Water;
                 }
-                shot.sky = match st {
-                    Style::Meridian => Sky::Dawn,
-                    Style::Kiln => Sky::Dusk,
-                    Style::Choir => Sky::Murk,
+                shot.sky = match (st, role) {
+                    (Style::Meridian, Role::Dock) => Sky::Dawn,
+                    (Style::Meridian, _) => Sky::Night,
+                    (Style::Kiln, Role::Depot) => Sky::Dawn,
+                    (Style::Kiln, Role::Dock) => Sky::Storm,
+                    (Style::Kiln, _) => Sky::Dusk,
+                    (Style::Choir, Role::Depot) => Sky::Murk,
+                    (Style::Choir, _) => Sky::Murk,
                 };
+            } else if st == Style::Meridian
+                && matches!(role, Role::Yard | Role::Refinery | Role::Mint)
+            {
+                // White domes need colour behind them.
+                shot.sky = Sky::Dusk;
             } else if (*k % 3 == 0 || *role == Role::Refinery) && st == Style::Kiln {
                 shot.sky = Sky::Storm;
             }
@@ -1819,6 +1992,18 @@ fn shoot(id: &str, job: &Job) -> Vec<Rgb> {
             shot.blasts = look.blasts.to_vec();
             shot.flares = look.flares.to_vec();
             shot.skyline = Skyline::None;
+            match *who {
+                "MEWARD" => shot.skyline = Skyline::Towers,
+                "MEWRIGHT" => shot.sky = Sky::Hangar,
+                "MEAEGIS" => shot.sky = Sky::Night,
+                "KISTOKE" | "KIFOREM" => shot.skyline = Skyline::Works,
+                "KIBOIL" => shot.sky = Sky::Storm,
+                "KIFITTER" => shot.sky = Sky::Forge,
+                "VCACOLY" | "VCGRAFT" => shot.sky = Sky::Vault,
+                "VCSPIT" => shot.skyline = Skyline::Ruins,
+                "VCHOUND" => shot.sky = Sky::Murk,
+                _ => {}
+            }
             take(&star, &shot, rules::name_of(who))
         }
         Job::Vehicle(who, s, role) => {

@@ -341,8 +341,27 @@ fn meridian(m: &mut Model, role: Role, turn: f32) {
         }
         Role::Refinery => {
             plate(m, 1.45, 1.45, 1.42);
-            drum(m, 0.85, 0.85, 0.62, 0.85);
-            m.vent(V(0.55, 1.25, 0.75), 0.8);
+            // A flat tank in a ring of standpipes.
+            let up = |z: f32| V(0.85, 0.85, z);
+            m.cone(up(0.05), up(0.16), 0.70, 0.63, k.trim);
+            m.rod(up(0.05), up(1.02), 0.60, k.wall);
+            m.rod(up(0.44), up(0.48), 0.615, k.trim);
+            m.rod(up(0.62), up(0.82), 0.612, HOUSE);
+            m.cone(up(1.02), up(1.12), 0.64, 0.56, white);
+            m.rod(up(1.12), up(1.14), 0.50, k.roof);
+            m.cone(up(1.14), up(1.34), 0.20, 0.13, k.trim);
+            m.rod(up(1.34), up(1.36), 0.09, k.light);
+            for i in 0..8 {
+                let q = |r: f32, z: f32| up(z) + V(r, 0.0, 0.0).yaw(i as f32 * 0.7854 + 0.2);
+                limb(
+                    m,
+                    &[q(0.68, 0.05), q(0.68, 1.12), q(0.60, 1.24), q(0.16, 1.24)],
+                    0.036,
+                    0.030,
+                    if i % 2 == 0 { white } else { k.trim },
+                );
+            }
+            m.vent(V(0.85, 0.85, 1.36), 0.8);
             for (x, y) in [(0.62, 2.05), (1.35, 2.15)] {
                 // A cradle of four legs under each globe.
                 for i in 0..4 {
@@ -385,21 +404,54 @@ fn meridian(m: &mut Model, role: Role, turn: f32) {
         }
         Role::Barracks => {
             plate(m, 1.0, 1.0, 0.95);
-            drum(m, 0.72, 0.74, 0.5, 0.48);
-            // Three sleeping pods around a drill circle.
-            for (x, y) in [(1.52, 0.55), (0.52, 1.52)] {
-                m.ball(V(x, y, 0.05), V(0.30, 0.30, 0.34), k.wall);
-                m.ball(V(x + 0.10, y + 0.10, 0.12), V(0.21, 0.21, 0.24), k.roof);
-                m.rod(V(x, y, 0.36), V(x, y, 0.42), 0.07, k.trim);
-                m.rod(V(x, y, 0.05), V(x, y, 0.09), 0.33, k.trim);
-                m.rod(V(x, y, 0.16), V(x, y, 0.21), 0.29, HOUSE);
+            // A crescent of barrack rooms about a drill circle, between two
+            // round gate towers.
+            let on = |a: f32, r: f32, z: f32| V(1.12 - r * a.cos(), 1.12 - r * a.sin(), z);
+            let arc = |r: f32, z: f32| -> Vec<V> {
+                (0..=14)
+                    .map(|i| on(-0.98 + 0.254 * i as f32, r, z))
+                    .collect()
+            };
+            limb(m, &arc(0.66, 0.16), 0.215, 0.215, k.trim);
+            limb(m, &arc(0.66, 0.36), 0.205, 0.205, k.roof);
+            limb(m, &arc(0.66, 0.545), 0.060, 0.060, HOUSE);
+            for i in 0..=14 {
+                let a = -0.98 + 0.254 * i as f32;
+                if i % 2 == 0 {
+                    let rib: Vec<V> = (0..=6)
+                        .map(|j| {
+                            let b = j as f32 * std::f32::consts::PI / 6.0;
+                            on(a, 0.66 + 0.225 * b.cos(), 0.34 + 0.225 * b.sin())
+                        })
+                        .collect();
+                    limb(m, &rib, 0.024, 0.024, white);
+                } else {
+                    m.rod(
+                        on(a, 0.40, 0.26),
+                        on(a, 0.47, 0.26),
+                        0.055,
+                        glow(1.0, 0.80, 0.42),
+                    );
+                }
             }
-            m.rod(V(1.38, 1.38, 0.08), V(1.38, 1.38, 0.10), 0.34, k.trim);
-            m.slab(V(0.98, 1.02, 0.05), V(0.22, 0.20, 0.32), k.dark);
-            // A standing hologram.
-            m.rod(V(1.38, 1.38, 0.10), V(1.38, 1.38, 0.13), 0.12, k.light);
-            m.cone(V(1.38, 1.38, 0.3), V(1.38, 1.38, 0.62), 0.09, 0.03, k.light);
-            m.ball(V(1.38, 1.38, 0.70), V(0.07, 0.07, 0.07), k.light);
+            for a in [-0.98, -0.98 + 0.254 * 14.0] {
+                let p = on(a, 0.66, 0.0);
+                let up = |z: f32| p + V(0.0, 0.0, z);
+                m.cone(p, up(0.12), 0.32, 0.27, k.trim);
+                m.rod(p, up(0.78), 0.25, k.wall);
+                m.rod(up(0.30), up(0.36), 0.262, k.trim);
+                m.rod(up(0.48), up(0.62), 0.262, HOUSE);
+                m.rod(up(0.78), up(0.86), 0.29, white);
+                m.cone(up(0.86), up(0.93), 0.22, 0.16, k.trim);
+                m.ball(up(0.97), V(0.075, 0.075, 0.09), k.light);
+            }
+            // The drill circle and its standard of light.
+            m.rod(V(1.16, 1.16, 0.08), V(1.16, 1.16, 0.10), 0.36, k.trim);
+            m.rod(V(1.16, 1.16, 0.09), V(1.16, 1.16, 0.105), 0.29, HAZARD);
+            m.rod(V(1.16, 1.16, 0.09), V(1.16, 1.16, 0.110), 0.23, k.floor);
+            m.rod(V(1.16, 1.16, 0.10), V(1.16, 1.16, 0.16), 0.10, white);
+            m.cone(V(1.16, 1.16, 0.2), V(1.16, 1.16, 0.56), 0.08, 0.03, k.light);
+            m.ball(V(1.16, 1.16, 0.64), V(0.065, 0.065, 0.065), k.light);
         }
         Role::Factory => {
             plate(m, 1.45, 1.5, 1.44);
@@ -523,40 +575,60 @@ fn meridian(m: &mut Model, role: Role, turn: f32) {
         }
         Role::Lab => {
             plate(m, 1.0, 1.0, 0.95);
-            // Glass discs under a tiled dome.
-            for (i, r) in [0.74, 0.66].into_iter().enumerate() {
-                let z = 0.05 + i as f32 * 0.36;
-                m.rod(
-                    V(1.0, 1.0, z),
-                    V(1.0, 1.0, z + 0.28),
-                    r - 0.06,
-                    GLASS.with(Pattern::Windows(0.16)),
+            // A drum of lit floors carries a great telescope in a fork.
+            let up = |z: f32| V(1.0, 1.0, z);
+            m.cone(up(0.05), up(0.18), 0.74, 0.66, k.trim);
+            m.rod(up(0.10), up(0.52), 0.62, k.wall);
+            m.rod(
+                up(0.24),
+                up(0.40),
+                0.628,
+                GLASS.with(Pattern::Windows(0.14)),
+            );
+            m.rod(up(0.52), up(0.62), 0.68, HOUSE);
+            m.cone(up(0.62), up(0.70), 0.62, 0.50, white);
+            m.rod(up(0.70), up(0.78), 0.44, k.trim);
+            let side = V(0.45, 0.893, 0.0);
+            let d = V(0.70, -0.353, 0.72).unit();
+            let c = up(1.22);
+            for t in [-1.0, 1.0] {
+                limb(
+                    m,
+                    &[
+                        up(0.74) + side.times(0.40 * t),
+                        up(1.00) + side.times(0.47 * t),
+                        c + side.times(0.42 * t),
+                    ],
+                    0.095,
+                    0.075,
+                    white,
                 );
-                m.rod(V(1.0, 1.0, z + 0.28), V(1.0, 1.0, z + 0.36), r, white);
-                if i == 1 {
-                    m.rod(
-                        V(1.0, 1.0, z + 0.30),
-                        V(1.0, 1.0, z + 0.35),
-                        r + 0.02,
-                        HOUSE,
-                    );
-                }
+                m.rod(
+                    c + side.times(0.28 * t),
+                    c + side.times(0.52 * t),
+                    0.105,
+                    k.trim,
+                );
             }
-            m.ball(V(1.0, 1.0, 0.80), V(0.60, 0.60, 0.62), k.roof);
-            // The dome's open slit, a telescope looking out of it.
-            let d = V(0.55, 0.55, 0.62).unit();
-            let c = V(1.0, 1.0, 0.80);
-            m.rod(c + d.times(0.30), c + d.times(0.98), 0.15, white);
-            m.rod(c + d.times(0.70), c + d.times(0.78), 0.17, HOUSE);
-            m.rod(c + d.times(0.96), c + d.times(1.0), 0.115, k.light);
-            ring(m, c, (X, Y), 0.80, 0.055, HOUSE);
-            ring(
-                m,
-                c + V(0.0, 0.0, 0.05 * turn.sin()),
-                (V(0.7071, -0.7071, 0.0), V(0.30, 0.30, 0.90).unit()),
-                0.78,
-                0.04,
-                white,
+            // It nods a little as it follows its star.
+            let d = (d + V(0.05, -0.025, 0.0).times(turn.sin())).unit();
+            let p = |t: f32| c + d.times(t);
+            m.cone(p(-0.52), p(-0.40), 0.16, 0.27, k.trim);
+            m.rod(p(-0.42), p(0.10), 0.29, k.roof);
+            m.rod(p(-0.10), p(0.04), 0.31, HOUSE);
+            m.rod(p(0.10), p(0.62), 0.245, k.wall);
+            m.rod(p(0.30), p(0.35), 0.262, k.trim);
+            m.cone(p(0.58), p(0.74), 0.265, 0.315, white);
+            m.rod(p(0.735), p(0.75), 0.27, k.dark);
+            m.rod(p(0.74), p(0.758), 0.20, k.light);
+            // The finder rides on its back.
+            let b = d.cross(side).unit();
+            let b = if b.2 < 0.0 { b.times(-1.0) } else { b };
+            m.rod(
+                p(-0.05) + b.times(0.36),
+                p(0.42) + b.times(0.33),
+                0.055,
+                k.trim,
             );
         }
         Role::Pad => {
@@ -957,11 +1029,35 @@ fn kiln(m: &mut Model, role: Role, turn: f32) {
         }
         Role::Power => {
             plot(m);
-            shed(m, V(0.2, 0.85, 0.05), V(1.55, 0.8, 0.6), 2, true);
+            // Two great boilers lie on brick cradles over their fires.
+            m.slab(V(0.2, 0.85, 0.05), V(1.55, 0.88, 0.34), k.wall);
+            for (i, x) in [0.58, 1.36].into_iter().enumerate() {
+                let q = |y: f32| V(x, y, 0.62);
+                m.rod(q(0.78), q(1.72), 0.33, iron.with(Pattern::Hull(0.22)));
+                for y in [0.86, 1.60] {
+                    m.rod(q(y), q(y + 0.07), 0.35, k.roof);
+                }
+                if i == 0 {
+                    m.rod(q(1.10), q(1.40), 0.345, HOUSE);
+                } else {
+                    m.rod(q(1.20), q(1.30), 0.345, HOUSE);
+                }
+                m.ball(q(1.72), V(0.31, 0.10, 0.31), iron);
+                m.rod(q(1.78), q(1.83), 0.17, k.roof);
+                m.rod(q(1.82), q(1.845), 0.11, k.light);
+                m.rod(V(x, 1.0, 0.90), V(x, 1.0, 1.08), 0.075, k.trim);
+                limb(
+                    m,
+                    &[V(x, 1.0, 1.06), V(x, 0.72, 1.16), V(x, 0.50, 1.05)],
+                    0.060,
+                    0.060,
+                    k.trim,
+                );
+            }
             chimney(m, 0.5, 0.45, 0.27, 1.95);
             chimney(m, 1.35, 0.45, 0.27, 1.95);
-            furnace(m, 0.32, 1.67, 0.34, 0.36);
-            furnace(m, 1.08, 1.67, 0.34, 0.36);
+            furnace(m, 0.41, 1.72, 0.34, 0.26);
+            furnace(m, 1.19, 1.72, 0.34, 0.26);
         }
         Role::Refinery => {
             plot(m);

@@ -9,7 +9,7 @@ use glasnost_fmt::idx::{IdxSound, IdxWriter};
 use glasnost_fmt::mix::{MixWriter, WriteLayout, id_hash};
 use glasnost_fmt::wav::ima_wav;
 
-use crate::buildings::Civil;
+use crate::buildings::{Civil, limb};
 use crate::palette::Grade;
 use crate::rules::{CIVILS, SIDES};
 use crate::solid::{Lens, Model, Picture, V, glow, mat, noise};
@@ -149,6 +149,61 @@ fn heap(m: &mut Model, at: V, r: f32, seed: i32, side: &str) {
         m.rod(foot, foot + lean.times(1.5 * r), 0.024, beam);
     }
     m.ball(at, V(r * 0.5, r * 0.5, r * 0.18), glow(1.0, 0.38, 0.08));
+}
+
+/// The frame that shows where walls and roofs are gone, about the points
+/// where they were hit.
+fn frame(m: &mut Model, hits: &[V], seed: i32, side: &str) {
+    let mut out = Model::new();
+    for (i, c) in hits.iter().enumerate().take(3) {
+        let q = |j: i32| noise(i as i32, j, seed + 90);
+        let (tall, wide) = (
+            (c.2 * (0.72 + 0.30 * q(1))).clamp(0.26, 0.86),
+            0.20 + 0.10 * q(2),
+        );
+        let turn = if q(3) > 0.5 { 0.0 } else { 1.5708 };
+        let foot = |s: f32| V(c.0, c.1, 0.0) + V(wide * s, 0.0, 0.0).yaw(turn);
+        let up = |z: f32| V(0.0, 0.0, z);
+        match side {
+            "KI" => {
+                // Posts with a beam that hangs from one of them.
+                let iron = mat(0.46, 0.37, 0.32).metal(0.4);
+                let short = tall * (0.50 + 0.4 * q(4));
+                out.rod(foot(-1.0), foot(-1.0) + up(tall), 0.046, iron);
+                out.rod(foot(1.0), foot(1.0) + up(short), 0.046, iron);
+                out.rod(
+                    foot(-1.1) + up(tall * 0.92),
+                    foot(1.0) + up(short * 0.92),
+                    0.040,
+                    iron,
+                );
+            }
+            _ => {
+                // Bent ribs that no longer meet.
+                let tone = if side == "ME" {
+                    mat(0.80, 0.84, 0.86).metal(0.4)
+                } else {
+                    mat(0.72, 0.55, 0.26).metal(0.7)
+                };
+                for (s, z) in [(-1.0, tall), (1.0, tall * (0.55 + 0.35 * q(5)))] {
+                    let bow = V(0.5 * wide * s, 0.0, 0.0).yaw(turn);
+                    limb(
+                        &mut out,
+                        &[
+                            foot(1.2 * s),
+                            foot(1.2 * s) + bow.times(0.35) + up(0.45 * z),
+                            foot(1.2 * s) + up(0.80 * z),
+                            foot(1.2 * s) - bow.times(0.9) + up(z),
+                        ],
+                        0.052,
+                        0.034,
+                        tone,
+                    );
+                }
+            }
+        }
+    }
+    m.bare(&out);
 }
 
 /// Broken pieces around the foot of a building; `k` is how much is lost.
@@ -355,6 +410,7 @@ fn wreck(
             let q = |j: i32| noise(i, j, seed + 3);
             hits.push(V(w * q(1), h * q(2), 0.0));
         }
+        let struck: Vec<V> = m.breaks().iter().step_by(4).map(|b| b.0).collect();
         let small = (w.min(h) / 2.0).min(1.0);
         for (i, c) in hits.iter().enumerate() {
             let i = i as i32;
@@ -366,6 +422,9 @@ fn wreck(
                 0.05,
             );
             heap(&mut m, at, r, seed + i * 7, &name[..2]);
+        }
+        if k > 0.6 && size.0 * size.1 > 1 && !name.ends_with("PADS") {
+            frame(&mut m, &struck, seed, &name[..2]);
         }
     }
     let mut body = lens.body(&m);

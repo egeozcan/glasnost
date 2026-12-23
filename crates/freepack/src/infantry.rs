@@ -766,9 +766,9 @@ fn figure(id: &str, pose: Pose) -> Model {
             g.cone(c, c + d.times(0.44), 0.110, 0.100, GUNMETAL);
             g.rod(c + d.times(0.20), c + d.times(0.27), 0.135, BRASS);
             g.cone(c + d.times(0.40), c + d.times(0.66), 0.105, 0.215, PAINT);
-            g.rod(c + d.times(0.63), c + d.times(0.67), 0.225, BRASS);
-            g.rod(c + d.times(0.64), c + d.times(0.690), 0.195, SOOT);
-            g.ball(c + d.times(0.66), 0.085, SAP);
+            g.rod(c + d.times(0.63), c + d.times(0.67), 0.215, COPPER);
+            g.rod(c + d.times(0.64), c + d.times(0.690), 0.170, SOOT);
+            g.ball(c + d.times(0.62), 0.085, SAP);
             g.flash(c + d.times(0.66), d, SAP);
             g.arms(0.050, SLIME, SOOT);
         }

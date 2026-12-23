@@ -426,6 +426,8 @@ pub struct Model {
     /// What is broken out of it: everything within the radius of a point and
     /// above it.
     bites: Vec<(V, f32)>,
+    /// The first of the parts that no break touches: the bared frame.
+    firm: Option<u16>,
     /// What fell because nothing holds it any longer.
     fallen: Option<std::sync::Arc<Cells>>,
 }
@@ -604,6 +606,13 @@ impl Model {
         self
     }
 
+    /// Adds a frame that stands where the walls around it broke away. Add
+    /// nothing else after it.
+    pub fn bare(&mut self, o: &Model) -> &mut Self {
+        self.firm.get_or_insert(self.parts.len() as u16);
+        self.add(o)
+    }
+
     /// This model with every primitive changed by `f`.
     fn each(&self, f: impl Fn(&mut Shape)) -> Model {
         let mut out = self.clone();
@@ -730,6 +739,20 @@ impl Model {
 
     /// The first surface that a ray meets, looking into what is broken open.
     fn struck(&self, among: &[u16], o: V, d: V) -> Option<(f32, V, Mat)> {
+        let Some(firm) = self.firm else {
+            return self.torn(among, o, d);
+        };
+        let cut = among.partition_point(|&i| i < firm);
+        let torn = self.torn(&among[..cut], o, d);
+        let bare = self.first(&among[cut..], o, d);
+        match (torn, bare) {
+            (Some(a), Some(b)) => Some(if a.0 < b.0 { a } else { b }),
+            (a, b) => a.or(b),
+        }
+    }
+
+    /// The same for the parts that breaks go through.
+    fn torn(&self, among: &[u16], o: V, d: V) -> Option<(f32, V, Mat)> {
         const STEP: f32 = 0.012;
         let mut gone = 0.0;
         for _ in 0..12 {
@@ -772,11 +795,11 @@ impl Model {
                     mat(0.16 + 0.62 * k * k, 0.07 + 0.13 * k * k, 0.05)
                 } else {
                     let k = if floor {
-                        0.86
+                        1.30
                     } else if strut {
-                        0.66
+                        0.98
                     } else {
-                        0.42 + 0.22 * lick
+                        0.44 + 0.30 * lick
                     };
                     let grey = (m.rgb[0] + m.rgb[1] + m.rgb[2]) / 3.0;
                     mat(0.0, 0.0, 0.0)

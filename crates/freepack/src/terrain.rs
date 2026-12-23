@@ -126,6 +126,46 @@ impl Theater {
     /// The colour of `kind` at a point of a cell; `k` picks one of the
     /// variants, which differ only away from the edges.
     pub fn ground(self, kind: Ground, u: f32, v: f32, k: i32) -> Rgb {
+        let c = self.earth(kind, u, v, k);
+        let paved = kind == Ground::Pave
+            || self == Theater::NewUrban && matches!(kind, Ground::Clear | Ground::Sand);
+        if paved {
+            return c;
+        }
+        // Clods and stones stand out: lit toward the sun, dark behind it,
+        // each with its shadow.
+        let deep = if inside(u, v) > 0.5 { 71 * k } else { 0 };
+        let field = |u: f32, v: f32| {
+            let s = kind as i32 * 13 + self as i32 * 37 + 400 + deep;
+            0.62 * wrap(u, v, 13, s) + 0.38 * wrap(u, v, 7, s + 1)
+        };
+        let (rich, hard) = match (self, kind) {
+            (Theater::Snow, Ground::Clear) => (0.80, 0.35),
+            (_, Ground::Clear) => (0.745, 0.80),
+            (_, Ground::Green) => (0.75, 0.70),
+            _ => (0.69, 1.0),
+        };
+        const D: f32 = 0.032;
+        let (here, sun, far) = (field(u, v), field(u - D, v + D), field(u + D, v - D));
+        let slope = 0.55 * (here - sun);
+        let k = if here > rich {
+            if sun < rich {
+                1.24
+            } else if far < rich {
+                0.86
+            } else {
+                1.08
+            }
+        } else if sun > rich {
+            0.64
+        } else {
+            1.0
+        };
+        scale(c, 1.0 + hard * (k - 1.0 + slope))
+    }
+
+    /// The same before its relief.
+    fn earth(self, kind: Ground, u: f32, v: f32, k: i32) -> Rgb {
         use Ground::{Clear, Green, Pave, Rough, Sand};
         // One pattern at the border, where cells meet, and each variant's own
         // inside, so that a field of one ground never shows its cells.
@@ -1607,6 +1647,21 @@ fn ore(tone: [Mat; 2], sharp: bool, s: usize, k: i32) -> Vec<u8> {
     for stage in 0..STAGES {
         let mut m = Model::new();
         let n = 3 + stage as i32 * 5 / 4;
+        // A bed of gravel and small shards ties the lumps into one seam.
+        for i in 0..6 + 3 * stage as i32 {
+            let q = |j: i32| noise(i, j, 900 + k * 29);
+            let (x, y) = (0.98 * q(1) - 0.49, 0.98 * q(2) - 0.49);
+            let (z, _, _) = height(CORNERS[s], x + 0.5, y + 0.5);
+            let at = V(x, y, z * crate::solid::LEVEL);
+            let r = 0.016 + 0.026 * q(3);
+            let t = tone[1].dim(0.62 + 0.55 * q(4));
+            if sharp {
+                let tip = V(0.8 * r * (q(5) - 0.5), 0.8 * r * (q(6) - 0.5), r * 2.2);
+                m.cone(at, at + tip, r * 0.9, r * 0.2, t);
+            } else {
+                m.boulder(at, V(r * 1.5, r * 1.4, r * 0.9), i * 5 + k, t);
+            }
+        }
         for i in 0..n {
             let q = |j: i32| noise(i, j, 500 + k * 19);
             // Two heaps and a few strays, one great lump among them.
@@ -1656,7 +1711,7 @@ fn ore(tone: [Mat; 2], sharp: bool, s: usize, k: i32) -> Vec<u8> {
                         at + V(-r * 0.2, -r * 0.2, r * 0.95),
                         V(z, z, z * 0.8),
                         seed + 5,
-                        mat(0.99, 0.88, 0.40).metal(1.0),
+                        mat(0.92, 0.76, 0.30).metal(1.0),
                     );
                 }
             }
@@ -1670,8 +1725,8 @@ fn ore(tone: [Mat; 2], sharp: bool, s: usize, k: i32) -> Vec<u8> {
 /// Ore (`A`) and crystal (`B`) overlays: twelve flat and eight sloped.
 pub fn resources() -> Vec<(String, Vec<u8>)> {
     let gold = [
-        mat(0.80, 0.58, 0.10).metal(0.7),
-        mat(0.44, 0.31, 0.15).metal(0.3),
+        mat(0.74, 0.52, 0.11).metal(0.7),
+        mat(0.46, 0.32, 0.14).metal(0.3),
     ];
     let gem = [
         mat(0.24, 0.62, 0.90).metal(0.8),
