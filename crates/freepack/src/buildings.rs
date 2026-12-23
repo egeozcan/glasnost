@@ -168,11 +168,13 @@ fn heap(m: &mut Model, at: V, r: f32, h: f32, tone: Mat) {
     );
 }
 
-const ORE: Mat = soft(0.70, 0.52, 0.20);
+/// Raw ore.
+pub const ORE: Mat = soft(0.70, 0.52, 0.20);
 const GLASS: Mat = mat(0.08, 0.16, 0.23).metal(1.0);
-const HAZARD: Mat = mat(0.68, 0.50, 0.13).with(Pattern::Hazard(0.14));
+/// Yellow and black warning paint.
+pub const HAZARD: Mat = mat(0.68, 0.50, 0.13).with(Pattern::Hazard(0.14));
 /// Paint in the owner's colour, in riveted plates.
-const HOUSE: Mat = PAINT.with(Pattern::Hull(0.21));
+pub const HOUSE: Mat = PAINT.with(Pattern::Hull(0.21));
 const COAL: Mat = soft(0.13, 0.12, 0.13);
 
 /// The Meridian Compact: round plans, grey drums under radomes, hoops and
@@ -604,8 +606,12 @@ fn meridian(m: &mut Model, role: Role, turn: f32) {
                 c + d.times(0.315),
                 0.40,
                 0.58,
-                k.roof.dim(0.6),
+                white.dim(0.80),
             );
+            // It hollows toward the middle.
+            for (r, l, dim) in [(0.42, 0.325, 0.62), (0.26, 0.335, 0.42)] {
+                m.cone(c + d.times(0.28), c + d.times(l), r, r, white.dim(dim));
+            }
             m.rod(c, c + d.times(0.72), 0.03, white);
             m.ball(c + d.times(0.72), V(0.08, 0.08, 0.08), k.light);
             m.rod(V(1.0, 1.0, 0.62), V(1.0, 1.0, 0.645), 0.29, k.light);
@@ -1255,20 +1261,41 @@ fn kiln(m: &mut Model, role: Role, turn: f32) {
             m.rod(V(1.0, 1.0, 0.9), V(1.0, 1.0, 1.16), 0.46, iron);
             m.rod(V(1.0, 1.0, 1.05), V(1.0, 1.0, 1.12), 0.48, HOUSE);
             m.rod(V(1.0, 1.0, 1.15), V(1.0, 1.0, 1.17), 0.37, k.light);
-            for (x, y) in [(0.3, 0.3), (1.7, 0.3), (0.3, 1.7), (1.7, 1.7)] {
-                m.rod(V(x, y, 0.0), V(x, y, 1.5), 0.07, iron);
+            // A draughtsman's dividers as tall as a house stand over it.
+            let top = V(1.0, 1.0, 2.05);
+            for s in [-1.0, 1.0] {
+                let foot = V(1.0 + 0.78 * s, 1.0 - 0.78 * s, 0.10);
+                let knee = top + (foot - top).times(0.62);
+                m.cone(top, knee, 0.085, 0.105, k.trim);
                 m.rod(
-                    V(x, y, 1.5),
-                    V(1.0 + (x - 1.0) * 0.45, 1.0 + (y - 1.0) * 0.45, 1.75),
-                    0.05,
-                    iron,
+                    knee - (foot - top).times(0.05),
+                    knee + (foot - top).times(0.03),
+                    0.135,
+                    HOUSE,
                 );
-                m.ball(
-                    V(1.0 + (x - 1.0) * 0.45, 1.0 + (y - 1.0) * 0.45, 1.75),
-                    V(0.08, 0.08, 0.08),
-                    k.light,
-                );
+                m.cone(knee, foot, 0.070, 0.022, mat(0.62, 0.62, 0.62).metal(0.9));
             }
+            let across = V(1.0, -1.0, 0.0).times(0.36);
+            let mid = V(1.0, 1.0, 1.16);
+            m.rod(
+                mid - across + V(0.0, 0.0, 0.10),
+                mid + across + V(0.0, 0.0, 0.10),
+                0.032,
+                iron,
+            );
+            m.rod(
+                top - V(0.13, 0.13, 0.0),
+                top + V(0.13, 0.13, 0.0),
+                0.185,
+                HOUSE,
+            );
+            m.rod(
+                top + V(0.12, 0.12, 0.0),
+                top + V(0.16, 0.16, 0.0),
+                0.095,
+                k.trim,
+            );
+            m.rod(top, top + V(0.0, 0.0, 0.34), 0.055, k.trim);
             furnace(m, 0.8, 1.82, 0.4, 0.4);
         }
         Role::Pad => {

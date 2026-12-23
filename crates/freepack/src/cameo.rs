@@ -12,7 +12,7 @@ use std::sync::OnceLock;
 use glasnost_fmt::image::{Palette, Rgb8};
 use glasnost_fmt::pal::Palette6;
 
-use crate::buildings::{Role, Style, ring};
+use crate::buildings::{HAZARD, HOUSE, ORE, Role, Style, crystals, limb, ring};
 use crate::font::{tiny, tiny_width};
 use crate::palette::Rgb;
 use crate::portrait::{self, Flesh};
@@ -908,11 +908,13 @@ impl Stage<'_> {
             air.rim,
             (0.2 + 1.2 * gloss) * r.dot(self.rim).max(0.0).powi(22) * backlit,
         );
-        // An edge of cool light parts the subject from its background.
+        // An edge of cool light parts the subject from its background; what
+        // is black as a pit takes none.
+        let body = ((base[0] + base[1] + base[2]) / 0.012).min(1.0);
         plus(
             c,
             air.rim,
-            0.62 * (1.0 - facing).powi(3) * open * (0.35 + 0.65 * back),
+            0.62 * body * (1.0 - facing).powi(3) * open * (0.35 + 0.65 * back),
         )
     }
 
@@ -1066,7 +1068,7 @@ fn film(star: &Star, shot: &Shot) -> Vec<Rgb> {
     // Fit the subject's outline into the frame by shifting the film.
     let (mut zoom, mut ox, mut oy) = (0.0245, 0.0, 0.0);
     if face {
-        (zoom, ox, oy) = (0.0098, 0.0, 0.0);
+        zoom = if star.flesh.is_some() { 0.0086 } else { 0.0098 };
     } else {
         // Thin limbs and masts count for little: they may leave the frame.
         let (mut across, mut down) = ([0u32; 120], [0u32; 120]);
@@ -1177,7 +1179,7 @@ fn film(star: &Star, shot: &Shot) -> Vec<Rgb> {
 fn compose(star: &[(Rgb, f32)], far: &[(Rgb, f32)], face: bool) -> Vec<Rgb> {
     let luma = |c: Rgb| 0.30 * c[0] + 0.59 * c[1] + 0.11 * c[2];
     let around = |v: &[(Rgb, f32)], x: i32, y: i32, r: i32, wide: f32| {
-        let (mut sum, mut n) = ([0.0f32; 3], 0.0f32);
+        let (mut sum, mut n, mut way) = ([0.0f32; 3], 0.0f32, 0.0f32);
         for j in -r..=r {
             for i in -r..=r {
                 let (a, b) = (x + i, y + j);
@@ -1186,10 +1188,11 @@ fn compose(star: &[(Rgb, f32)], far: &[(Rgb, f32)], face: bool) -> Vec<Rgb> {
                     let (c, m) = v[(b * W + a) as usize];
                     sum = plus(sum, c, k);
                     n += k * m;
+                    way += k * m * (j - i) as f32;
                 }
             }
         }
-        (sum, n)
+        (sum, n, way)
     };
     let mut out = Vec::with_capacity(star.len());
     for y in 0..H {
@@ -1197,22 +1200,26 @@ fn compose(star: &[(Rgb, f32)], far: &[(Rgb, f32)], face: bool) -> Vec<Rgb> {
             let i = (y * W + x) as usize;
             let (c, m) = star[i];
             let all = m + far[i].1;
-            let (b, n) = around(far, x, y, 3, if face { 2.4 } else { 1.5 });
+            let (b, n, _) = around(far, x, y, 3, if face { 2.4 } else { 1.5 });
             let mut back = if n > 0.0 {
                 scaled(b, 1.0 / n)
             } else {
                 [0.0; 3]
             };
             // How near the subject is, and how bright beside this point.
-            let (s, near) = around(star, x, y, 6, 14.0);
+            let (s, near, way) = around(star, x, y, 6, 14.0);
             let open = around(far, x, y, 6, 14.0).1;
             if near > 0.0 {
+                // The light comes over its shoulder: haze on the upper
+                // right, shade on the lower left.
+                let turn = 0.5 + 0.5 * (way / near / 2.5).clamp(-1.0, 1.0);
                 let share = (2.0 * near / (near + open)).min(1.0);
                 let (own, sky) = (luma(scaled(s, 1.0 / near)), luma(back));
                 if own < 1.15 * sky + 0.05 {
+                    let share = share * turn;
                     back = plus(scaled(back, 1.0 + 0.55 * share), [0.10, 0.095, 0.09], share);
                 } else {
-                    back = scaled(back, 1.0 - 0.48 * share);
+                    back = scaled(back, 1.0 - 0.48 * share * (1.25 - 0.5 * turn));
                 }
             }
             out.push(plus(scaled(c, 1.0 / all), back, 1.0 - m / all));
@@ -1240,7 +1247,6 @@ fn shots(name: &str) -> &'static [(f32, f32, f32, Rgb)] {
         "Spit Gun" => &[(1.12, 0.28, 0.18, LIME)],
         "Screamer" => &[(0.64, 0.10, 0.20, LIME)],
         "Slag Thrower" => &[(0.63, 0.08, 0.18, FLAME)],
-        "Ore Mint" => &[(0.63, 0.60, 0.15, FLAME)],
         "Halo Tank" => &[(1.00, 0.13, 0.17, BLUE)],
         "Keelboat" => &[(1.17, 0.11, 0.15, BLUE)],
         "Ironbreaker" => &[(1.14, 0.48, 0.13, FLAME)],
@@ -1414,7 +1420,7 @@ fn mood(style: Style, k: usize) -> Shot {
         height: 0.015,
         roll: 0.0,
         tight: 1.0,
-        off: 2.5,
+        off: 1.7,
         focus: None,
         blasts: Vec::new(),
         flares: Vec::new(),
@@ -1435,7 +1441,12 @@ fn vehicle_shot(id: &str, style: Style, role: usize) -> Shot {
     s.dust = 0.30;
     s.plated = true;
     s.tight = 1.16;
-    s.off = 1.55;
+    // A wide lens close by: what is near looms, what is far falls away.
+    s.off = match id {
+        "VCMOTHER" | "MESKIFF" | "KIDREAD" => 1.50,
+        "MESPIRE" | "KIANVIL" | "MEHALO" => 1.15,
+        _ => 1.02,
+    };
     if role % 3 == 1 {
         s.skyline = Skyline::Smoke;
     } else if role % 5 == 3 {
@@ -1540,7 +1551,7 @@ fn vehicle_shot(id: &str, style: Style, role: usize) -> Shot {
         "KITHUMP" => (-0.62, 0.0, 1.05),
         "KICRATE" => (-0.60, 0.04, 1.24),
         "KITUG" => (0.66, 0.06, 1.08),
-        "KIDREAD" => (0.20, 0.0, 1.62),
+        "KIDREAD" => (0.24, 0.0, 1.50),
         "VCMOTHER" => (-0.48, 0.0, 0.94),
         "VCGRAZE" => (0.62, 0.05, 1.06),
         "VCBEETLE" => (0.52, 0.02, 1.10),
@@ -1553,11 +1564,17 @@ fn vehicle_shot(id: &str, style: Style, role: usize) -> Shot {
         _ => (s.bearing, s.height, s.tight),
     };
     (s.bearing, s.height, s.tight) = angle;
+    // Low, but for what lies flat.
+    s.height = if s.height > 0.12 {
+        s.height
+    } else {
+        s.height - 0.05
+    };
     // Closer still where the shape is known by its middle.
     s.tight *= match id {
         "KIWORKS" | "KITHUMP" | "VCSNAIL" => 1.16,
-        "VCMOTHER" | "KIRATTLE" => 1.06,
-        "VCTHORN" => 1.14,
+        "VCMOTHER" | "KIRATTLE" => 1.30,
+        "VCTHORN" => 1.36,
         "KIHAUL" | "VCLOUSE" | "VCBEETLE" => 1.10,
         _ => 1.0,
     };
@@ -1918,6 +1935,110 @@ enum Job {
     Blank,
 }
 
+/// The one part that a crowded works is known by, as a star of its own.
+fn close_up(role: &Role, style: Style, shot: &mut Shot) -> Option<Star> {
+    let mut m = Model::new();
+    let iron = mat(0.24, 0.24, 0.25).metal(0.7);
+    let brick = soft(0.50, 0.30, 0.21).with(Pattern::Bricks(0.085));
+    let fire = glow(1.0, 0.55, 0.16);
+    let gold = mat(0.62, 0.40, 0.13).metal(1.0);
+    match (role, style) {
+        (Role::Mint, Style::Kiln) => {
+            // A pyramid of ingots, the topmost still hot from the mould.
+            for i in 0..3 {
+                for j in 0..(3 - i) {
+                    for d in 0..2 {
+                        let at = V(
+                            -0.96 + 0.66 * j as f32 + 0.33 * i as f32,
+                            -0.66 + 0.68 * d as f32 + 0.02 * i as f32,
+                            0.40 * i as f32,
+                        );
+                        m.taper(at, V(0.62, 0.60, 0.38), [0.10, 0.10, 0.07, 0.07], gold);
+                        m.slab(at + V(0.17, 0.14, 0.365), V(0.28, 0.32, 0.03), HOUSE);
+                        m.slab(
+                            at + V(0.0, 0.0, -0.012),
+                            V(0.62, 0.60, 0.016),
+                            iron.dim(0.3),
+                        );
+                    }
+                }
+            }
+            m.cone(V(-1.5, -1.5, 0.0), V(-1.5, -1.5, 3.4), 0.42, 0.30, brick);
+            m.rod(V(-1.5, -1.5, 1.2), V(-1.5, -1.5, 1.4), 0.41, HOUSE);
+            (shot.bearing, shot.height, shot.tight) = (0.98, 0.04, 1.10);
+            shot.focus = Some((V(-0.96, -0.6, 0.12), V(1.0, 0.65, 1.30)));
+            shot.sky = Sky::Storm;
+            shot.off = 1.3;
+        }
+        (Role::Refinery, Style::Kiln) => {
+            // The ladle tips and white-hot iron runs out over its lip.
+            let up = V(0.0, 0.45, 0.89).unit();
+            let c = V(0.0, 0.0, 1.10);
+            let at = |k: f32| c + up.times(k);
+            m.cone(
+                at(-0.62),
+                at(0.50),
+                0.42,
+                0.62,
+                iron.with(Pattern::Hull(0.30)),
+            );
+            m.ball(at(-0.62), V(0.41, 0.41, 0.30), iron);
+            m.rod(at(0.10), at(0.28), 0.625, HOUSE);
+            m.rod(at(0.44), at(0.58), 0.68, iron.dim(1.3));
+            m.rod(at(0.50), at(0.592), 0.55, fire);
+            let lip = at(0.56) + V(0.0, 0.62, -0.30);
+            m.rod(at(0.52) + V(0.0, 0.40, -0.19), lip, 0.16, iron.dim(1.2));
+            let pour = [
+                at(0.60) + V(0.0, 0.34, -0.14),
+                lip + V(0.0, 0.10, 0.08),
+                lip + V(0.0, 0.24, -0.35),
+                lip + V(0.0, 0.29, -1.5),
+            ];
+            limb(&mut m, &pour, 0.14, 0.09, fire);
+            for s in [-1.0, 1.0] {
+                m.rod(at(0.18), at(0.18) + V(0.86 * s, 0.0, 0.0), 0.13, iron);
+                m.rod(
+                    at(0.18) + V(0.82 * s, 0.0, -0.1),
+                    at(0.18) + V(0.82 * s, 0.0, 2.0),
+                    0.075,
+                    HAZARD,
+                );
+            }
+            (shot.bearing, shot.height, shot.tight) = (0.72, 0.02, 1.0);
+            shot.focus = Some((V(-0.75, -0.55, 0.42), V(0.75, 0.95, 1.95)));
+            shot.sky = Sky::Forge;
+            shot.off = 1.3;
+        }
+        (Role::Depot, Style::Choir) => {
+            m = role.model(style, 0.1);
+            (shot.bearing, shot.height, shot.tight) = (0.70, -0.04, 1.02);
+            shot.focus = Some((V(0.45, 0.45, 0.72), V(1.62, 1.62, 1.78)));
+            shot.sky = Sky::Dawn;
+            shot.off = 1.2;
+        }
+        (Role::Mint, Style::Meridian) => {
+            m = role.model(style, 0.1);
+            crystals(&mut m, V(0.95, 0.95, 0.42), 1.0, ORE, 9);
+            (shot.bearing, shot.height, shot.tight) = (0.66, 0.0, 1.0);
+            shot.focus = Some((V(0.45, 0.45, 0.36), V(1.45, 1.45, 1.20)));
+            shot.sky = Sky::Night;
+            shot.off = 1.2;
+        }
+        (Role::Lab, Style::Kiln) => {
+            m = role.model(style, 0.1);
+            (shot.bearing, shot.height, shot.tight) = (0.62, -0.02, 1.06);
+            shot.focus = Some((V(0.45, 0.45, 0.80), V(1.55, 1.55, 2.30)));
+            shot.sky = Sky::Dusk;
+            shot.off = 1.2;
+        }
+        _ => return None,
+    }
+    Some(Star {
+        model: m,
+        flesh: None,
+    })
+}
+
 fn shoot(id: &str, job: &Job) -> Vec<Rgb> {
     let side = |i: usize| SIDES[i].2;
     match job {
@@ -1931,6 +2052,10 @@ fn shoot(id: &str, job: &Job) -> Vec<Rgb> {
                 _ => None,
             };
             let mut shot = building_shot(id, st, *k);
+            // What a crowded works is known by fills the picture alone.
+            if let Some(star) = close_up(role, st, &mut shot) {
+                return take(&star, &shot, rules::name_of(id));
+            }
             let mut deck = 0.0;
             if let Some(g) = gun {
                 // It turns its muzzle past the camera's shoulder.
@@ -2003,7 +2128,11 @@ fn shoot(id: &str, job: &Job) -> Vec<Rgb> {
             match (role, st) {
                 (Role::Gun, _) => shot.tight = 1.06,
                 (Role::Flak, _) => shot.tight = 1.0,
-                (Role::Radar, Style::Meridian | Style::Kiln) => shot.tight = 1.08,
+                (Role::Radar, Style::Meridian) => {
+                    (shot.bearing, shot.height, shot.tight) = (1.05, -0.05, 1.06);
+                    shot.sky = Sky::Dusk;
+                }
+                (Role::Radar, Style::Kiln) => shot.tight = 1.08,
                 (Role::Refinery, Style::Kiln) => {
                     (shot.bearing, shot.height, shot.tight) = (0.62, 0.13, 1.14);
                 }
@@ -2012,6 +2141,10 @@ fn shoot(id: &str, job: &Job) -> Vec<Rgb> {
                 }
                 (Role::Depot, Style::Choir) => {
                     (shot.bearing, shot.height, shot.tight) = (0.72, 0.02, 1.28);
+                }
+                (Role::Dock, Style::Kiln) => {
+                    (shot.bearing, shot.height, shot.tight) = (0.92, -0.02, 1.22);
+                    shot.off = 1.3;
                 }
                 (Role::Dock, _) => {
                     (shot.bearing, shot.height, shot.tight) = (0.86, 0.06, 1.05);
@@ -2044,7 +2177,7 @@ fn shoot(id: &str, job: &Job) -> Vec<Rgb> {
                     (Style::Meridian, Role::Dock) => Sky::Dawn,
                     (Style::Meridian, _) => Sky::Night,
                     (Style::Kiln, Role::Depot) => Sky::Dawn,
-                    (Style::Kiln, Role::Dock) => Sky::Storm,
+                    (Style::Kiln, Role::Dock) => Sky::Dusk,
                     (Style::Kiln, _) => Sky::Dusk,
                     (Style::Choir, Role::Pad) => Sky::Murk,
                     (Style::Choir, _) => Sky::Dawn,

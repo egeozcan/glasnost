@@ -32,8 +32,20 @@ fn outline(p: &mut Picture) {
     let o = p.clone();
     for y in 0..p.h {
         for x in 0..p.w {
-            if o.get(x, y) == 0 && (-1..=1).any(|i| (-1..=1).any(|j| o.get(x + i, y + j) != 0)) {
+            if o.get(x, y) != 0 {
+                continue;
+            }
+            // A plate casts a shadow down to the right; elsewhere its own
+            // edge turns away from the light.
+            if o.get(x - 1, y - 1) != 0 {
                 p.set(x, y, INK);
+            } else if let Some(c) = [(1, 0), (0, 1), (-1, 0), (0, -1)]
+                .into_iter()
+                .map(|(i, j)| o.get(x + i, y + j))
+                .find(|c| *c != 0)
+            {
+                let c = palette::master()[usize::from(c)];
+                p.set(x, y, palette::any(c.map(|v| v * 0.30)));
             }
         }
     }
@@ -68,9 +80,9 @@ pub fn emboss(p: &Picture) -> Picture {
             .unit();
             let k = n.dot(light);
             let shine = ((k - 0.80) / 0.20).max(0.0).powi(2);
-            let tone = 0.50 + 0.72 * k;
+            let tone = 0.34 + 0.86 * k;
             let c = palette::master()[usize::from(p.get(x, y))];
-            let c = c.map(|v| (v * tone + 0.55 * shine).min(1.0));
+            let c = c.map(|v| (v * tone + 0.75 * shine).min(1.0));
             out.set(x, y, palette::any(c));
         }
     }

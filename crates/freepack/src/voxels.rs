@@ -174,8 +174,33 @@ fn limb(model: &Model, number: usize) -> Option<Limb> {
             }
         }
     }
+    // Marks smaller than a pixel would only flicker: each voxel takes the
+    // tone of its neighbours of the same stuff that lie the same way.
+    let mut mark = vec![(f32::NAN, 0.0f32, [0.0f32; 3]); full.len()];
+    for &(x, y, z, _, m, _, _, tone, _, worn, edge) in &skin {
+        mark[at(x, y, z)] = (tone * edge, worn, m.rgb);
+    }
     let mut voxels = Vec::new();
-    for (x, y, z, p, m, nn, normal, tone, open, worn, edge) in skin {
+    for (x, y, z, p, m, nn, normal, _, open, _, _) in skin {
+        let (mut tone, mut worn, mut all) = (0.0, 0.0, 0.0);
+        for (dx, dy, dz) in ball(2) {
+            let (a, b, c) = (x + dx, y + dy, z + dz);
+            if !solid(a, b, c) {
+                continue;
+            }
+            let (t, w, rgb) = mark[at(a, b, c)];
+            if !t.is_nan() && rgb == m.rgb {
+                let k = (facing[at(a, b, c)].dot(nn) - 0.55).max(0.0);
+                tone += k * t;
+                worn += k * w;
+                all += k;
+            }
+        }
+        let (tone, worn) = if all > 0.0 {
+            (tone / all, worn / all)
+        } else {
+            (mark[at(x, y, z)].0, mark[at(x, y, z)].1)
+        };
         // Light runs smoothly over the skin, without grain.
         let (mut sum, mut count) = (0.0, 0.0);
         for (dx, dy, dz) in ball(4) {
@@ -201,7 +226,10 @@ fn limb(model: &Model, number: usize) -> Option<Limb> {
             (-(slant / 0.10).powi(2)).exp() - 0.45 * (-((slant - 0.24) / 0.12).powi(2)).exp();
         let broad = nn.0.abs().max(nn.1.abs()).max(nn.2.abs()) > 0.94;
         let band = band + if broad { 0.42 * m.metal * sheen } else { 0.0 };
-        let tone = tone * even * edge * (1.0 + band);
+        // Upright metal runs from a dark foot to a bright shoulder.
+        let high = (z as f32 + 0.5) / n[2] as f32;
+        let run = 1.0 + 0.55 * m.metal * (1.0 - nn.2.abs()) * (high - 0.42);
+        let tone = tone * even * run * (1.0 + band);
         let color = if m.house {
             // The paint is dull with dust in broad, soft patches.
             let dust = smooth(p.0 * 5.0 + 60.0, (p.1 + p.2) * 5.0 + 60.0, 17);

@@ -1184,9 +1184,9 @@ fn hound(m: &mut Model, pose: Pose) {
 /// How tall a figure stands, in cells.
 fn height(id: &str) -> f32 {
     match id {
-        "MEAUREL" => 0.86,
-        "VCCANTOR" => 0.88,
-        "KIFOREM" => 0.90,
+        "MEAUREL" => 0.80,
+        "VCCANTOR" => 0.82,
+        "KIFOREM" => 0.82,
         "MEAEGIS" | "KIBURN" => 0.77,
         _ if id.starts_with("ME") => 0.76,
         _ if id.starts_with("KI") => 0.72,

@@ -256,11 +256,11 @@ fn meridian(id: &str) -> Craft {
                 m.ball(u + z(0.0, 0.20), V(0.075, 0.075, 0.065), GUNMETAL);
             }
             for s in SIDES {
-                // The pods lie along the stern quarters.
-                let y = 0.36 * s;
-                jet(&mut m, V(-0.18, y, 0.36), V(-0.66, y, 0.36), 0.115, CYAN);
-                m.ball(V(-0.18, y, 0.36), V(0.14, 0.115, 0.115), HOUSE);
-                m.rod(V(-0.42, y, 0.36), V(-0.36, y, 0.36), 0.135, HOUSE);
+                // Ducted fans stand on the stern quarters.
+                let y = 0.33 * s;
+                m.rod(V(-0.46, y, 0.24), V(-0.46, y, 0.36), 0.05, GUNMETAL);
+                fan(&mut m, V(-0.46, y, 0.46), 0.17, HOUSE);
+                m.cone(V(-0.52, y, 0.46), V(-0.40, y, 0.46), 0.075, 0.045, GUNMETAL);
             }
             m.rod(V(0.02, 0.0, 0.26), V(0.02, 0.0, 0.40), 0.35, SLATE);
             m.rod(V(0.02, 0.0, 0.33), V(0.02, 0.0, 0.38), 0.362, HOUSE);
@@ -284,12 +284,12 @@ fn meridian(id: &str) -> Craft {
             limb(
                 &mut m,
                 &[
-                    V(-0.24, 0.40, 0.30),
-                    V(0.42, 0.40, 0.36),
-                    V(0.56, 0.24, 0.44),
+                    V(-0.22, 0.42, 0.32),
+                    V(0.16, 0.46, 0.62),
+                    V(0.56, 0.36, 0.40),
                 ],
+                0.055,
                 0.045,
-                0.035,
                 HAZARD,
             );
             hatch(&mut m, V(0.44, 0.10, 0.268), 0.08, SLATE);
@@ -2286,10 +2286,10 @@ fn choir(id: &str) -> Craft {
         "VCBEETLE" => {
             // The scout: a round-backed beetle close to the ground, all shell
             // and horn.
-            m.ball(V(-0.04, 0.0, 0.17), V(0.30, 0.225, 0.08), MOSS);
+            m.ball(V(-0.04, 0.0, 0.18), V(0.33, 0.190, 0.08), MOSS);
             // Two wing cases with a brass seam between them.
             for s in SIDES {
-                m.ball(V(-0.08, 0.065 * s, 0.20), V(0.27, 0.165, 0.165), HOUSE);
+                m.ball(V(-0.09, 0.050 * s, 0.22), V(0.32, 0.135, 0.150), HOUSE);
             }
             m.rod(V(-0.34, 0.0, 0.245), V(0.10, 0.0, 0.345), 0.026, BRASS);
             m.rod(V(0.10, 0.0, 0.18), V(0.155, 0.0, 0.18), 0.185, BRASS);
@@ -2316,14 +2316,14 @@ fn choir(id: &str) -> Craft {
                 );
             }
             // The gun is its horn.
-            gun(&mut m, V(0.18, 0.0, 0.29), V(0.96, 0.0, 0.28), 0.42, 0.032);
+            gun(&mut m, V(0.18, 0.0, 0.29), V(0.96, 0.0, 0.28), 0.46, 0.046);
             return walker(
                 m,
                 legs_in(
                     &[-0.24, -0.02, 0.18],
-                    0.18,
-                    0.42,
-                    0.14,
+                    0.16,
+                    0.50,
+                    0.20,
                     0.036,
                     [JOINT, GUNMETAL],
                 ),
@@ -2333,13 +2333,20 @@ fn choir(id: &str) -> Craft {
         "VCBEHEM" => {
             // The main tank, low and broad: a crab under one great shell, with
             // crushing claws and an acid gun.
-            m.ball(V(-0.04, 0.0, 0.27), V(0.50, 0.45, 0.10), MOSS);
-            m.rod(V(-0.04, 0.0, 0.27), V(-0.04, 0.0, 0.325), 0.455, BRASS);
-            m.ball(V(-0.04, 0.0, 0.32), V(0.47, 0.44, 0.17), PATINA);
+            m.ball(V(-0.04, 0.0, 0.27), V(0.46, 0.54, 0.10), MOSS);
+            ring(
+                &mut m,
+                V(-0.04, 0.0, 0.29),
+                (X.times(0.84), Y),
+                0.51,
+                0.030,
+                BRASS,
+            );
+            m.ball(V(-0.04, 0.0, 0.32), V(0.43, 0.52, 0.17), PATINA);
             // One broad band of the owner's paint over the back.
             // Slices through the shell, a little proud of it.
-            for (x, k) in [(-0.34, 0.75), (0.17, 0.875)] {
-                m.ball(V(x, 0.0, 0.325), V(0.075, 0.445 * k, 0.178 * k), HOUSE);
+            for (x, k) in [(-0.29, 0.80), (0.15, 0.890)] {
+                m.ball(V(x, 0.0, 0.325), V(0.075, 0.525 * k, 0.178 * k), HOUSE);
             }
             for s in SIDES {
                 eye(&mut m, V(0.42, 0.11 * s, 0.33), X, 0.046);
@@ -2347,22 +2354,23 @@ fn choir(id: &str) -> Craft {
                 limb(
                     &mut m,
                     &[
-                        V(0.24, 0.38 * s, 0.30),
-                        V(0.48, 0.48 * s, 0.32),
-                        V(0.62, 0.42 * s, 0.24),
+                        V(0.22, 0.44 * s, 0.30),
+                        V(0.44, 0.60 * s, 0.34),
+                        V(0.60, 0.52 * s, 0.26),
                     ],
-                    0.075,
-                    0.075,
+                    0.085,
+                    0.085,
                     MOSS,
                 );
-                m.ball(V(0.67, 0.39 * s, 0.22), V(0.15, 0.100, 0.115), PATINA);
-                for (y, k) in [(0.47, 0.048), (0.31, 0.040)] {
+                m.ball(V(0.66, 0.48 * s, 0.25), V(0.19, 0.145, 0.145), HOUSE);
+                m.ball(V(0.58, 0.50 * s, 0.25), V(0.14, 0.148, 0.148), PATINA);
+                for (y, k) in [(0.59, 0.066), (0.36, 0.052)] {
                     limb(
                         &mut m,
                         &[
-                            V(0.74, y * s, 0.22),
-                            V(0.88, (y + 0.01) * s, 0.21),
-                            V(1.00, 0.385 * s, 0.19),
+                            V(0.74, y * s, 0.25),
+                            V(0.92, (y + 0.01) * s, 0.24),
+                            V(1.07, 0.46 * s, 0.20),
                         ],
                         k,
                         0.018,
@@ -2391,9 +2399,9 @@ fn choir(id: &str) -> Craft {
             return walker(
                 m,
                 legs_in(
-                    &[-0.36, -0.06, 0.20],
-                    0.36,
-                    0.74,
+                    &[-0.34, -0.08, 0.16],
+                    0.44,
+                    0.82,
                     0.24,
                     0.070,
                     [MOSS, GUNMETAL],

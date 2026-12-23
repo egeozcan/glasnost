@@ -1833,7 +1833,7 @@ pub fn wall(style: Style) -> Vec<u8> {
                         }
                         m.rod(up(0.05), d.times(reach) + up(0.05), 0.105, k.trim);
                         if stage == 0 {
-                            m.rod(up(0.42), d + up(0.42), 0.045, k.light);
+                            m.rod(up(0.40), d + up(0.40), 0.060, k.light);
                         }
                     }
                     Style::Kiln => {
@@ -1934,7 +1934,7 @@ pub fn wall(style: Style) -> Vec<u8> {
                         continue;
                     }
                     let n = |j: i32| noise(j, bit, 31 + stage as i32);
-                    for (i, z) in (0..3 - stage as i32).zip([0.22, 0.40]) {
+                    for (i, z) in (0..1).zip([0.40]) {
                         let from = 0.12 + 0.10 * n(i);
                         let to = from + 0.24 + 0.16 * n(i + 5);
                         m.rod(d.times(from) + up(z), d.times(to) + up(z), 0.028, k.light);

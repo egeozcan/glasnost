@@ -950,9 +950,14 @@ fn billow(
         // It tears open from its thin places as it goes.
         let wisp = wisps(x, y, tear, seed + 60);
         let grain = noise(x as i32 + 700, y as i32 + 700, seed + 61);
+        // It goes first where it is thin, at its rims.
+        let nz = ((z - p.at.2) / p.r).clamp(0.0, 1.0);
         if thin > 0.0
-            && 1.16 * wisp + 0.10 * screen(x as i32 + w, y as i32 + h) + 0.10 * grain
-                < 1.25 * thin + 0.02
+            && 1.10 * wisp
+                + 0.26 * screen(x as i32 + w, y as i32 + h)
+                + 0.10 * grain
+                + 0.55 * thin * (nz - 0.6)
+                < 1.30 * thin + 0.02
         {
             return None;
         }
@@ -969,7 +974,7 @@ fn billow(
         }
         let n = n.unit();
         // The rim frays into the air.
-        if n.2 < 0.42 && grain > 0.28 + 1.7 * n.2 && front(x, y).is_none_or(|v| v.1 < z + 0.1) {
+        if n.2 < 0.55 && grain > 0.16 + 1.5 * n.2 && front(x, y).is_none_or(|v| v.1 < z + 0.1) {
             let open = [(3.0, 0.0), (-3.0, 0.0), (0.0, 3.0), (0.0, -3.0)]
                 .iter()
                 .any(|&(dx, dy)| front(x + dx, y + dy).is_none());

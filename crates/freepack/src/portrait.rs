@@ -210,8 +210,8 @@ impl Flesh {
                 p,
                 v(0.68, 0.0, 0.08),
                 v(0.79 + 0.14 * nose, 0.0, -0.22 - 0.05 * (nose - 1.0)),
-                0.050 * nose.min(1.1),
-                0.085 * nose,
+                0.055 * nose.min(1.1),
+                0.074 * nose,
             ),
             0.07,
         );
@@ -242,22 +242,32 @@ impl Flesh {
         }
         let mut part = Part::Skin;
         // Mouth.
-        let open = 0.018 + 0.15 * self.shout;
+        // Its corners hang when it scowls; a champion smiles with one side.
+        let q = if glam {
+            V(p.0, p.1, p.2 - 0.16 * (w.1 + 0.05))
+        } else {
+            V(p.0, p.1, p.2 + 1.1 * s * p.1 * p.1)
+        };
+        let open = 0.012 + 0.15 * self.shout;
         let mz = -0.475 - 0.05 * self.shout;
         let full = if glam { 0.150 } else { 0.20 };
-        let lips = egg(p, v(0.655, 0.0, mz), v(0.125, full, 0.050 + open * 0.95));
+        let lips = egg(
+            q,
+            v(0.650, 0.0, mz),
+            v(if glam { 0.105 } else { 0.080 }, full, 0.040 + open * 0.95),
+        );
         if lips < d + 0.012 && lips < 0.03 {
             part = Part::Lip;
         }
         d = melt(d, lips, 0.05);
-        let hole = egg(p, v(0.76, 0.0, mz), v(0.20, 0.82 * full, open));
+        let hole = egg(q, v(0.76, 0.0, mz), v(0.20, 0.86 * full, open));
         if -hole > d {
             d = -hole;
             part = Part::Mouth;
         }
         if self.shout > 0.25 {
             for (z, h) in [(mz + open * 0.80, 0.045), (mz - open * 0.86, 0.035)] {
-                let t = egg(p, v(0.615, 0.0, z), v(0.085, 0.145, h));
+                let t = egg(q, v(0.625, 0.0, z), v(0.085, 0.150, h));
                 if t < d {
                     d = t;
                     part = Part::Teeth;
@@ -331,12 +341,46 @@ impl Flesh {
             );
             hair((cap + rough).max((line - p.2) * 0.7));
             if long > 0.0 {
-                // It falls behind the ears and curls out at the shoulder.
-                let end = -0.20 - 0.55 * long;
-                let (a, b) = (v(-0.34, 0.44, 0.25), v(-0.40, 0.56, end));
-                hair(bone(p, a, b, 0.26, 0.17) + rough);
-                let curl = bone(p, b, v(-0.24, 0.78, end - 0.06), 0.17, 0.10);
-                hair(curl + rough);
+                // A lock frames the cheek, and the wind takes the rest: two
+                // broad tresses with grooves along the way they fly.
+                let groove = |k: f32| {
+                    0.07 * (smooth(k * 7.0 + 60.0, w.1 * 0.8 + 60.0, 21) - 0.5)
+                        + 0.02 * (smooth(k * 21.0 + 60.0, w.1 * 2.6 + 60.0, 22) - 0.5)
+                };
+                let line = |pts: [V; 4], r: [f32; 4]| {
+                    (0..3).fold(9.0f32, |d, i| {
+                        melt(d, bone(w, pts[i], pts[i + 1], r[i], r[i + 1]), 0.12)
+                    })
+                };
+                let side = line(
+                    [
+                        v(0.22, 0.30, 0.92),
+                        v(0.34, 0.60, 0.44),
+                        v(0.10, 0.70, -0.16),
+                        v(0.16, 0.64, -0.70),
+                    ],
+                    [0.16, 0.15, 0.16, 0.05],
+                );
+                hair(side + 0.5 * groove(w.0 * 1.4));
+                let high = line(
+                    [
+                        v(-0.10, -0.25, 0.80),
+                        v(-0.30, -0.78, 0.74),
+                        v(-0.42, -1.22, 0.42),
+                        v(-0.50, -1.66, 0.52),
+                    ],
+                    [0.26, 0.27, 0.19, 0.03],
+                );
+                let low = line(
+                    [
+                        v(-0.20, -0.45, 0.30),
+                        v(-0.36, -0.86, 0.16),
+                        v(-0.44, -1.18, -0.16),
+                        v(-0.48, -1.52, -0.14),
+                    ],
+                    [0.32, 0.27, 0.18, 0.03],
+                );
+                hair(melt(high, low, 0.10) + groove(w.2 + 0.35 * w.1));
             }
         } else {
             // Cropped sides below the hat.
@@ -411,7 +455,7 @@ impl Flesh {
                     v(0.55, 0.0, 0.32),
                     v(0.62, 0.62, 0.05),
                 );
-                wear(peak.max(0.45 - w.0), Part::Mouth);
+                wear(peak.max(0.45 - w.0), Part::Trim);
             }
         }
         (d, part)
@@ -453,7 +497,16 @@ impl Flesh {
                 c = c.map(|v| (v * (1.0 - soft * shade.min(0.75)) * (1.0 + lift)).min(1.0));
                 // Shade on skin is warm.
                 c[0] = (c[0] * (1.0 + 0.10 * shade)).min(1.0);
-                tone(c, 0.13)
+                // Pores, weather and a day's stubble.
+                let n = smooth(p.1 * 34.0 + 90.0, p.2 * 34.0 + 90.0, 3) - 0.5;
+                let beard = step(-0.28, -0.50, p.2) * step(0.02, 0.20, p.0);
+                let k = if self.glamour {
+                    1.0 + 0.04 * n
+                } else {
+                    1.0 + 0.20 * n - 0.16 * beard * (0.8 + n)
+                };
+                c = c.map(|v| v * k);
+                tone(c, 0.03)
             }
             Part::Lip if self.glamour => tone(
                 [
@@ -461,7 +514,7 @@ impl Flesh {
                     self.skin[1] * 0.24,
                     self.skin[2] * 0.28,
                 ],
-                0.30,
+                0.12,
             ),
             Part::Lip => tone(
                 [
@@ -469,7 +522,7 @@ impl Flesh {
                     self.skin[1] * 0.44,
                     self.skin[2] * 0.42,
                 ],
-                0.15,
+                0.02,
             ),
             Part::Eye => {
                 let q = V(p.0 - 0.555, p.1.abs() - 0.245, p.2 - 0.018).unit();
@@ -496,7 +549,7 @@ impl Flesh {
             Part::Brow => tone(self.hair.map(|v| v * 0.30), 0.1),
             Part::Shell => self.shell,
             Part::Trim => GUNMETAL,
-            Part::Mouth => tone([0.05, 0.03, 0.03], 0.06),
+            Part::Mouth => tone([0.03, 0.015, 0.012], 0.0),
             Part::Teeth => tone([0.84, 0.76, 0.62], 0.10),
         }
     }
@@ -507,7 +560,7 @@ impl Flesh {
         let c = V(0.0, 0.0, -0.20);
         let w = c - o;
         let near = w.dot(d);
-        let gap = 1.75f32 * 1.75 - (w.dot(w) - near * near);
+        let gap = 2.0f32 * 2.0 - (w.dot(w) - near * near);
         if gap < 0.0 || near + gap.sqrt() < 0.0 {
             return None;
         }
@@ -982,36 +1035,13 @@ pub fn sit(id: &str) -> (Star, Look) {
             }
             m.rod(v(0.77, -0.10, 0.09), v(0.77, 0.10, 0.09), 0.030, BRASS);
             fist(&mut m, v(0.66, 1.16, -0.62), 1.0, RUBBER);
-            // The wind takes her hair.
-            for i in 0..6 {
-                let k = i as f32 / 5.0;
-                let lock = soft(0.80, 0.55, 0.22).metal(0.15);
-                let tone = if i % 2 == 0 {
-                    lock
-                } else {
-                    soft(0.66, 0.42, 0.15)
-                };
-                let (a, b) = (0.86 - 0.95 * k, 0.95 - 1.35 * k);
-                limb(
-                    &mut m,
-                    &[
-                        v(-0.10 - 0.2 * k, -0.30 - 0.28 * k, a),
-                        v(-0.22, -0.92, b - 0.02),
-                        v(-0.30, -1.36, b + 0.14 - 0.10 * k),
-                        v(-0.34, -1.78 + 0.2 * k, b + 0.02),
-                    ],
-                    0.250,
-                    0.050,
-                    tone,
-                );
-            }
             look.roll = -0.17;
             look.mood = 0;
             look.bearing = 0.40;
             look.height = -0.16;
             look.blasts = &[(1.02, 0.66, 0.26, 0.35)];
             Some(Flesh {
-                skin: [0.92, 0.70, 0.58],
+                skin: [0.88, 0.62, 0.48],
                 hair: [0.80, 0.55, 0.22],
                 scowl: 0.70,
                 glamour: true,
@@ -1226,7 +1256,7 @@ pub fn sit(id: &str) -> (Star, Look) {
             look.mood = 0;
             look.bearing = 0.42;
             look.height = -0.26;
-            look.flares = &[(0.80, 0.60, 0.07, FIRE)];
+            look.flares = &[(0.80, 0.62, 0.035, FIRE)];
             Some(Flesh {
                 skin: [0.76, 0.48, 0.35],
                 hair: [0.17, 0.12, 0.10],
