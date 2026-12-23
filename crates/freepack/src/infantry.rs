@@ -1085,43 +1085,45 @@ fn hound(m: &mut Model, pose: Pose) {
         PAINT,
     );
     // The head: a brass skull with trap jaws.
-    let h = V(0.50 + lunge, 0.0, z(0.52));
+    let h = V(0.54 + lunge, 0.0, z(0.58));
     m.cone(V(0.30, 0.0, z(0.54)), h, 0.085, 0.080, GUNMETAL);
-    m.ball(h, V(0.16, 0.150, 0.125), PATINA);
+    let mut head = Model::new();
+    head.ball(V(0.0, 0.0, 0.0), V(0.16, 0.150, 0.125), PATINA);
     // Ears of brass stand up and out.
     for s in [-1.0, 1.0] {
-        m.cone(
-            h + V(-0.05, 0.10 * s, 0.07),
-            h + V(-0.12, 0.20 * s, 0.26),
+        head.cone(
+            V(-0.05, 0.10 * s, 0.07),
+            V(-0.12, 0.20 * s, 0.26),
             0.050,
             0.006,
             BRASS,
         );
     }
-    m.taper(
-        h + V(0.04, -0.080, -0.03),
-        V(0.25, 0.16, 0.08),
-        [0.0, 0.04, 0.02, 0.02],
-        BRASS,
-    );
+    head.cone(V(0.04, 0.0, 0.0), V(0.25, 0.0, -0.01), 0.088, 0.055, BRASS);
+    head.ball(V(0.25, 0.0, 0.0), V(0.045, 0.055, 0.050), SOOT);
     let gape = if pose.flash { 0.09 } else { 0.03 };
-    m.taper(
-        h + V(0.04, -0.070, -0.10 - gape),
-        V(0.22, 0.14, 0.045),
-        [0.0, 0.02, 0.01, 0.01],
+    head.cone(
+        V(0.04, 0.0, -0.075 - 0.4 * gape),
+        V(0.23, 0.0, -0.075 - gape),
+        0.066,
+        0.038,
         GUNMETAL,
     );
     for s in [-1.0, 1.0] {
-        m.ball(h + V(0.10, 0.095 * s, 0.055), V(0.046, 0.040, 0.046), SAP);
+        head.ball(V(0.10, 0.095 * s, 0.055), V(0.046, 0.040, 0.046), SAP);
         for x in [0.14, 0.21] {
-            m.cone(
-                h + V(x, 0.062 * s, -0.02),
-                h + V(x, 0.062 * s, -0.10),
+            head.cone(
+                V(x, 0.062 * s, -0.02),
+                V(x, 0.062 * s, -0.10),
                 0.016,
                 0.003,
                 CHROME,
             );
         }
+    }
+    // The head is much too big for it, as befits its trade.
+    m.add(&head.scale(1.42).at(h));
+    for s in [-1.0, 1.0] {
         for (x, k) in [(0.22, 1.0), (-0.26, -1.0)] {
             let w = u * s * k;
             let hip = V(x, 0.17 * s, z(0.46));

@@ -239,15 +239,36 @@ impl Theater {
                 let row = (v * 8.0).floor();
                 let seam = (v * 8.0).rem_euclid(1.0) < 0.16
                     || (u * 4.0 + row * 0.5).rem_euclid(1.0) < 0.09;
-                let brick = noise((u * 4.0 + row * 0.5).floor() as i32, row as i32, 57 + k);
-                scale(
-                    [0.54, 0.36, 0.27],
-                    if seam {
-                        0.72
+                let column = (u * 4.0 + row * 0.5).floor() as i32;
+                let brick = noise(column, row as i32, 57 + k);
+                let deep = inside(u, v);
+                // Each variant wears its own way: bricks are gone from a
+                // hole, moss fills the joints, or slabs mend a corner.
+                let (x, y) = (u - 0.5, v - 0.5);
+                let hole = (x * x + y * y).sqrt() + 0.24 * (brick - 0.5) < 0.24;
+                match k {
+                    1 | 5 if hole && deep > 0.4 => {
+                        return scale(
+                            [0.36, 0.30, 0.23],
+                            0.86 + 1.1 * g + if seam { 0.0 } else { 0.10 * brick },
+                        );
+                    }
+                    3 if x.max(y) < 0.24 && x.min(y) > -0.24 => {
+                        return scale([0.46, 0.45, 0.42], slabs(u, v, 4, 0.03) + 0.4 * g);
+                    }
+                    _ => {}
+                }
+                let c = mix([0.47, 0.34, 0.27], [0.42, 0.36, 0.32], 1.6 * brick - 0.5);
+                if seam {
+                    let moss = k % 3 == 2 && wrap(u, v, 4, 58 + k) > 0.55;
+                    if moss {
+                        [0.27, 0.31, 0.17]
                     } else {
-                        0.86 + 0.24 * brick + 0.5 * g + 0.3 * own(3, 8)
-                    },
-                )
+                        scale(c, 0.72)
+                    }
+                } else {
+                    scale(c, 0.86 + 0.24 * brick + 0.6 * g + 0.4 * own(3, 8))
+                }
             }
             (Theater::NewUrban, Green) => {
                 // A park lawn: worn and clovered in places.
@@ -303,7 +324,7 @@ impl Theater {
             }
             (Theater::Urban | Theater::NewUrban, Pave) => {
                 // Asphalt.
-                let c = scale([0.30, 0.30, 0.32], 1.0 + 0.55 * g);
+                let c = scale([0.30, 0.30, 0.32], 1.0 + 0.26 * g);
                 if dot(26, 51, 0.93) { scale(c, 1.25) } else { c }
             }
         }
@@ -373,15 +394,15 @@ impl Theater {
         // Broad swells and calm patches, and a glint here and there.
         let calm = (wrap(u, v, 2, k * 17 + 67) - 0.5) * inside(u, v);
         let t = (0.13 + 0.12 * calm) * wave
-            + 0.32 * own
-            + 0.20 * calm
+            + 0.36 * own
+            + 0.30 * calm
             + 0.24 * (wrap(u, v, 18, 64) - 0.5);
-        let t = 0.17 * (t / 0.17).tanh();
+        let t = 0.20 * (t / 0.20).tanh();
         // A crest breaks here and there, a short streak across the wind.
         let (x, y) = (0.7 * (u - v), 0.7 * (u + v - 1.0));
         let bow = y - 0.05 * (x * 9.0).sin() - 0.10 * (noise(k, 3, 69) - 0.5);
         let crest = 1.0 - (bow / 0.045).powi(2) - (x / 0.20).powi(2);
-        if k % 5 == 2 && crest + 0.9 * (wrap(u, v, 24, 68) - 0.5) > 0.15 {
+        if k % 4 == 2 && crest + 0.9 * (wrap(u, v, 24, 68) - 0.5) > 0.15 {
             t + 0.40
         } else if k % 4 == 1 && own > 0.16 && wrap(u, v, 24, 68) > 0.80 {
             t + 0.45
@@ -909,38 +930,39 @@ pub fn tiles(th: Theater) -> Vec<(String, Vec<u8>)> {
                     let a = th.ground(Clear, u, v, 0);
                     let b = th.ground(kind, u, v, k);
                     if hard {
-                        // Pavers are laid to the grid: the outline goes along
-                        // the edges of whole slabs.
-                        let laid = |u: f32, v: f32| {
-                            let q = |t: f32| (t.clamp(0.0, 1.0) * 2.0).round() / 2.0;
-                            blend(level, q(u), q(v)) > 0.47
-                        };
-                        let here = laid(u, v);
-                        let near = |d: f32| {
-                            let around = [(d, 0.0), (-d, 0.0), (0.0, d), (0.0, -d)];
-                            around.iter().any(|o| laid(u + o.0, v + o.1) != here)
-                        };
-                        let f = match (here, near(0.026), near(0.055)) {
-                            (false, true, _) => 0.41,
-                            (false, ..) => 0.0,
-                            (true, true, _) => 0.47,
-                            (true, _, true) => 0.53,
-                            _ => blend(level, u, v).max(0.58),
-                        };
-                        // Grass tufts over its kerb and wears thin beside it.
-                        let tuft =
-                            0.10 * (wrap(u, v, 14, 93) - 0.5) * f32::from(u8::from(kind == Green));
-                        if f + tuft >= 0.55 && f + tuft < 0.66 && kind == Green {
-                            return mix(b, [0.46, 0.40, 0.26], 0.45 * wrap(u, v, 6, 94) + 0.1);
-                        }
-                        return if f < 0.40 {
-                            a
-                        } else if f < 0.43 || (0.52..0.55).contains(&f) {
-                            scale(b, 0.66)
-                        } else if f < 0.52 {
-                            scale([0.62, 0.60, 0.56], 0.95 + 0.2 * grain(u, v, 3))
-                        } else {
-                            b
+                        // A raised kerb of cut stones runs round the plot, its
+                        // corners rounded, with a gutter before it.
+                        let f = |u: f32, v: f32| blend(level, u.clamp(0.0, 1.0), v.clamp(0.0, 1.0));
+                        let t = f(u, v) - 0.5;
+                        let (dx, dy) = (
+                            (f(u + 0.02, v) - f(u - 0.02, v)) / 0.04,
+                            (f(u, v + 0.02) - f(u, v - 0.02)) / 0.04,
+                        );
+                        // The way from the outline, in cells.
+                        let d = t / (dx * dx + dy * dy).sqrt().max(0.35);
+                        let wear = 0.018 * (wrap(u, v, 9, 93 + k) - 0.5);
+                        // Its inner face lies in shade where it looks away from
+                        // the sun.
+                        let sunny = dx - dy;
+                        let crumb = k == 2 && wrap(u, v, 5, 96) > 0.72 && inside(u, v) > 0.3;
+                        return match d + wear {
+                            d if d < -0.115 => a,
+                            d if d < -0.070 => scale(a, 0.66),
+                            _ if crumb && d + wear < 0.05 => {
+                                scale([0.40, 0.37, 0.31], 0.9 + 1.4 * grain(u, v, 5))
+                            }
+                            d if d < 0.035 => {
+                                let along = if dx.abs() > dy.abs() { v } else { u };
+                                let joint = (along * 4.0).rem_euclid(1.0) < 0.10;
+                                let k = if joint { 0.72 } else { 1.0 };
+                                scale([0.66, 0.64, 0.59], k * (0.95 + 0.4 * grain(u, v, 3)))
+                            }
+                            d if d < 0.075 => scale(b, if sunny > 0.0 { 0.62 } else { 0.80 }),
+                            // Grass wears thin beside it, sand lies on bricks.
+                            d if d < 0.20 && wrap(u, v, 7, 94 + k) > 0.40 + 1.6 * d => {
+                                mix(b, [0.42, 0.37, 0.26], 0.55)
+                            }
+                            _ => b,
                         };
                     }
                     // Big lobes, then tufts; still at the corners themselves.
@@ -1695,7 +1717,7 @@ pub fn wall(style: Style) -> Vec<u8> {
                 let n = |j: i32| noise(j, bit, 9 + stage as i32);
                 match style {
                     Style::Meridian => {
-                        // A kerb and three bars of light; damage puts them out.
+                        // A low steel wall with one clean beam above it.
                         let reach = if stage == 2 { 0.62 } else { 1.0 };
                         if stage == 2 {
                             m.ball(
@@ -1704,9 +1726,26 @@ pub fn wall(style: Style) -> Vec<u8> {
                                 soft(0.80, 0.86, 0.92),
                             );
                         }
-                        m.rod(up(0.08), d.times(reach) + up(0.08), 0.085, k.wall);
-                        for z in [0.22, 0.36, 0.50].into_iter().filter(|_| stage == 0) {
-                            m.rod(up(z), d + up(z), 0.030, k.light);
+                        let side = V(d.1.abs(), d.0.abs(), 0.0);
+                        for i in 0..4 {
+                            let (a, b) = (i as f32 / 4.0 + 0.02, (i + 1) as f32 / 4.0 - 0.02);
+                            if b > reach {
+                                continue;
+                            }
+                            // Panels, each with a rib between.
+                            let sunk = if stage > 0 { 0.13 * n(i + 5) } else { 0.0 };
+                            let (p, q) = (d.times(a), d.times(b));
+                            let lo = V(p.0.min(q.0), p.1.min(q.1), 0.0) - side.times(0.075);
+                            let hi = V(p.0.max(q.0), p.1.max(q.1), 0.0) + side.times(0.075);
+                            m.slab(
+                                lo,
+                                hi - lo + up(0.27 - sunk),
+                                mat(0.66, 0.69, 0.72).metal(0.7),
+                            );
+                        }
+                        m.rod(up(0.05), d.times(reach) + up(0.05), 0.105, k.trim);
+                        if stage == 0 {
+                            m.rod(up(0.42), d + up(0.42), 0.045, k.light);
                         }
                     }
                     Style::Kiln => {
@@ -1735,23 +1774,24 @@ pub fn wall(style: Style) -> Vec<u8> {
                         }
                     }
                     Style::Choir => {
-                        m.rod(up(0.05), d + up(0.05), 0.10, patina.dim(0.75));
-                        m.rod(up(0.15), d + up(0.15), 0.030, brass);
-                        for i in 0..5 {
+                        m.rod(up(0.08), d + up(0.08), 0.13, patina.dim(0.85));
+                        m.rod(up(0.21), d + up(0.21), 0.040, brass);
+                        for i in 0..3 {
                             if stage as f32 * 0.32 > n(i + 40) {
                                 continue;
                             }
-                            let p = d.times((i as f32 + 0.6) / 5.0);
-                            let lean = V(n(i) - 0.5, n(i + 20) - 0.5, 0.0).times(0.26);
-                            let tall = h * (0.75 + 0.45 * n(i + 60));
+                            // Hooked claws in even rank, all bent the same way.
+                            let p = d.times((i as f32 + 0.75) / 3.0);
+                            let lean = V(0.10, 0.10, 0.0);
+                            let tall = h * if i == 1 { 1.12 } else { 0.90 };
                             let tip = p + lean + up(tall);
                             let mid = p + lean.times(-0.3) + up(tall * 0.5);
                             let sharp = stage == 0 || n(i + 80) > 0.5;
-                            limb(&mut m, &[p, mid, tip], 0.050, 0.012, patina);
-                            m.cone(p, p + up(0.17), 0.078, 0.062, brass);
+                            limb(&mut m, &[p, mid, tip], 0.078, 0.016, patina);
+                            m.cone(p, p + up(0.20), 0.115, 0.090, brass);
                             if sharp {
                                 let drop = tip - V(0.0, 0.0, 0.05);
-                                m.ball(drop, V(0.026, 0.026, 0.05), k.light);
+                                m.ball(drop, V(0.036, 0.036, 0.055), k.light);
                             } else {
                                 m.boulder(p + V(0.12, 0.12, 0.04), V(0.07, 0.07, 0.05), i, patina);
                             }
@@ -1761,10 +1801,13 @@ pub fn wall(style: Style) -> Vec<u8> {
             }
             match style {
                 Style::Meridian => {
-                    m.cone(up(0.0), up(h), 0.15, 0.10, k.wall);
-                    m.rod(up(h - 0.09), up(h - 0.03), 0.125, HOUSE);
+                    let steel = mat(0.72, 0.75, 0.78).metal(0.9);
+                    m.rod(up(0.0), up(0.08), 0.21, k.trim);
+                    m.cone(up(0.06), up(h - 0.06), 0.17, 0.13, steel);
+                    m.rod(up(h - 0.18), up(h - 0.07), 0.165, HOUSE);
+                    m.ball(up(h - 0.05), V(0.16, 0.16, 0.12), steel);
                     let lamp = if stage == 0 { k.light } else { k.dark };
-                    m.ball(up(h + 0.02), V(0.10, 0.10, 0.08), lamp);
+                    m.ball(up(h + 0.06), V(0.06, 0.06, 0.06), lamp);
                 }
                 Style::Kiln => {
                     m.slab(V(-0.14, -0.14, 0.0), V(0.28, 0.28, h), k.wall);
@@ -1797,7 +1840,7 @@ pub fn wall(style: Style) -> Vec<u8> {
             };
             if style == Style::Meridian && stage > 0 {
                 // The field fails: what is left of it sputters between gaps.
-                m.ball(up(h + 0.02), V(0.108, 0.108, 0.075), k.light);
+                m.ball(up(h + 0.06), V(0.07, 0.07, 0.07), k.light);
                 for (bit, d) in ways {
                     if bits & bit == 0 {
                         continue;

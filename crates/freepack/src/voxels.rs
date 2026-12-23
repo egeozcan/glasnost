@@ -194,12 +194,12 @@ fn limb(model: &Model, number: usize) -> Option<Limb> {
             light[at(x, y, z)]
         };
         // Polished plate mirrors the horizon as one clean band.
-        let band = m.metal * 0.42 * (-((nn.2 - 0.60) / 0.15).powi(2)).exp();
+        let band = m.metal * 0.62 * (-((nn.2 - 0.60) / 0.15).powi(2)).exp();
         let tone = tone * even * edge * (1.0 + band);
         let color = if m.house {
             // The paint is dull with dust in broad, soft patches.
             let dust = smooth(p.0 * 5.0 + 60.0, (p.1 + p.2) * 5.0 + 60.0, 17);
-            palette::house((0.60 + 0.22 * dust + 0.16 * worn) * tone)
+            palette::house((0.55 + 0.22 * dust + 0.34 * worn) * tone)
         } else if m.glow {
             // White-hot above, cooler toward the rim and below.
             palette::burning(m.rgb, 0.36 + 0.44 * nn.2 + 0.20 * (open - 0.7))

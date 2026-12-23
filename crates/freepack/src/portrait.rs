@@ -1131,8 +1131,8 @@ pub fn sit(id: &str) -> (Star, Look) {
                 );
             }
             look.roll = -0.07;
-            look.height = -0.28;
-            look.bearing = 0.06;
+            look.height = -0.22;
+            look.bearing = 0.52;
             look.mood = 1;
             look.blasts = &[(0.62, 0.60, 0.62, 0.10), (0.16, 0.36, 0.30, 0.30)];
             None

@@ -229,10 +229,24 @@ fn seed_of(name: &str) -> i32 {
     name.bytes().fold(7, |h, b| h * 5 % 9973 + i32::from(b))
 }
 
+/// The same view at half the size, quick to draw, to try things out on.
+fn rough(lens: &Lens) -> Lens {
+    Lens {
+        w: lens.w / 2,
+        h: lens.h / 2,
+        ox: lens.ox / 2.0,
+        oy: lens.oy / 2.0,
+        zoom: lens.zoom / 2.0,
+        samples: 1,
+        ..*lens
+    }
+}
+
 /// A building with the share `k` of it broken away.
 fn broken(lens: &Lens, model: &Model, post: bool, k: f32, seed: i32) -> Model {
     // The first breaks are the same however much is lost. Hits are added
     // or left out until the loss shows and yet the building is still known.
+    let lens = &rough(lens);
     let area = |p: &Picture| p.px.iter().filter(|c| **c != 0).count() as f32;
     let whole = lens.body(model);
     let peak = |p: &Picture| p.px.iter().position(|c| *c != 0).unwrap_or(0) as i32 / p.w;
@@ -254,7 +268,7 @@ fn broken(lens: &Lens, model: &Model, post: bool, k: f32, seed: i32) -> Model {
         let kept = area(&left) / area(&whole);
         let same = before.as_ref().is_some_and(|b| {
             let new = left.px.iter().zip(&b.px).filter(|(a, b)| a != b).count();
-            (new as f32) < if post { 0.27 } else { 0.16 } * area(b)
+            (new as f32) < if post { 0.27 } else { 0.22 } * area(b)
         });
         let (over, under) = if k > 0.6 {
             (
@@ -285,6 +299,30 @@ fn broken(lens: &Lens, model: &Model, post: bool, k: f32, seed: i32) -> Model {
         }
     }
     m
+}
+
+/// The breaks that suit a building best: hurt it keeps the most of itself,
+/// and nearly gone it looks the least like that.
+fn breaks(lens: &Lens, model: &Model, size: (i32, i32), name: &str) -> i32 {
+    let post = size.0 * size.1 == 1;
+    let count = |p: &Picture| p.px.iter().filter(|c| **c != 0).count() as f32;
+    let small = &rough(lens);
+    let whole = count(&small.body(model));
+    let worth = |seed: i32| {
+        let hurt = small.body(&broken(lens, model, post, 0.54, seed));
+        let gone = small.body(&broken(lens, model, post, 0.76, seed));
+        let new = hurt.px.iter().zip(&gone.px).filter(|(a, b)| a != b).count();
+        let kept = (count(&hurt) / whole).min(0.94);
+        kept + 1.2 * (new as f32 / whole).min(0.35)
+    };
+    let mut best = (f32::MIN, 0);
+    for seed in (0..4).map(|i| seed_of(name) + 31 * i) {
+        let w = worth(seed);
+        if w > best.0 {
+            best = (w, seed);
+        }
+    }
+    best.1
 }
 
 /// A building of which the share `k` is lost, among its own rubble.
@@ -345,18 +383,29 @@ fn wreck(
 pub fn wrecks(side: usize) -> Vec<Picture> {
     let (code, _, st, _) = SIDES[side];
     let lens = Lens::centred(320, 260);
-    let mut out = Vec::new();
-    for (r, suffix) in rules::ROLES {
-        let model = r.model(st, 0.0);
-        let name = format!("{code}{suffix}");
-        let seed = seed_of(&name);
-        for k in [0.54, 0.76] {
-            let [body, mut p] = wreck(&lens, &model, r.size(), k, seed, &name);
-            p.paste(&body, 0, 0);
-            out.push(p);
+    std::thread::scope(|scope| {
+        let hands: Vec<_> = rules::ROLES
+            .iter()
+            .map(|(r, suffix)| {
+                let lens = &lens;
+                scope.spawn(move || {
+                    let model = r.model(st, 0.0);
+                    let name = format!("{code}{suffix}");
+                    let seed = breaks(lens, &model, r.size(), &name);
+                    [0.54, 0.76].map(|k| {
+                        let [body, mut p] = wreck(lens, &model, r.size(), k, seed, &name);
+                        p.paste(&body, 0, 0);
+                        p
+                    })
+                })
+            })
+            .collect();
+        let mut out = Vec::new();
+        for h in hands {
+            out.extend(h.join().expect("a building"));
         }
-    }
-    out
+        out
+    })
 }
 
 /// A building's sprites: itself, its moving parts, and its rising.
@@ -369,7 +418,7 @@ fn building(
     let lens = building_lens(size);
     let at_rest = model(0.0);
     let whole = lens.body(&at_rest);
-    let seed = seed_of(name);
+    let seed = breaks(&lens, &at_rest, size, name);
     let [hurt, hurt_shadow] = wreck(&lens, &at_rest, size, 0.54, seed, name);
     let [gone, gone_shadow] = wreck(&lens, &at_rest, size, 0.76, seed, name);
     let shadow = lens.shadow(&at_rest);

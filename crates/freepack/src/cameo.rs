@@ -1293,26 +1293,26 @@ fn vehicle_shot(id: &str, style: Style, role: usize) -> Shot {
         "MEGLEAN" => (0.62, 0.10, 1.06),
         "MESKIFF" => (0.66, 0.20, 1.10),
         "MEHALO" => (0.46, -0.005, 1.14),
-        "MEVIGIL" => (-0.62, 0.03, 1.06),
+        "MEVIGIL" => (-0.62, 0.03, 1.18),
         "MELENS" => (-0.52, 0.01, 1.08),
         "MEBARGE" => (-0.62, 0.06, 1.10),
         "MEKEEL" => (0.60, 0.05, 1.08),
         "MESPIRE" => (0.60, 0.02, 1.36),
         "KIWORKS" => (0.72, 0.0, 1.22),
-        "KIHAUL" => (-0.62, 0.12, 1.02),
-        "KIRIVET" => (0.62, 0.06, 1.06),
+        "KIHAUL" => (-0.78, 0.10, 1.10),
+        "KIRIVET" => (0.70, 0.02, 1.24),
         "KIANVIL" => (0.46, -0.005, 1.14),
         "KIRATTLE" => (0.60, -0.03, 1.22),
-        "KITHUMP" => (-0.50, -0.01, 1.02),
-        "KICRATE" => (-0.66, 0.12, 1.04),
+        "KITHUMP" => (-0.50, -0.01, 1.14),
+        "KICRATE" => (-0.60, 0.04, 1.24),
         "KITUG" => (0.66, 0.06, 1.08),
-        "KIDREAD" => (0.40, 0.0, 1.12),
-        "VCMOTHER" => (-0.48, 0.04, 0.92),
+        "KIDREAD" => (0.20, 0.0, 1.62),
+        "VCMOTHER" => (-0.48, 0.02, 1.08),
         "VCGRAZE" => (0.62, 0.05, 1.06),
         "VCBEETLE" => (0.60, 0.02, 0.92),
         "VCBEHEM" => (0.46, 0.03, 1.12),
-        "VCTHORN" => (-0.55, 0.03, 1.06),
-        "VCSNAIL" => (0.62, 0.02, 1.02),
+        "VCTHORN" => (-0.55, 0.0, 1.20),
+        "VCSNAIL" => (0.62, 0.02, 1.16),
         "VCLOUSE" => (-0.60, 0.04, 1.12),
         "VCKRAKEN" => (0.62, 0.20, 1.06),
         _ => (s.bearing, s.height, s.tight),
@@ -1693,6 +1693,9 @@ fn shoot(id: &str, job: &Job) -> Vec<Rgb> {
             let on = match role {
                 Role::Pad => guest(10, V(1.0, 1.0, 0.42), 0.55),
                 Role::Depot if st == Style::Meridian => guest(3, V(1.5, 1.5, 0.16), 0.35),
+                Role::Depot if st == Style::Kiln => guest(3, V(1.6, 1.5, 0.16), 0.50),
+                Role::Dock if st == Style::Kiln => guest(7, V(2.3, 2.2, -0.05), 0.55),
+                Role::Dock if st == Style::Meridian => guest(6, V(2.1, 2.1, -0.05), 0.75),
                 _ => None,
             };
             // The camera lies on the ground and looks up at what matters.
@@ -1735,22 +1738,30 @@ fn shoot(id: &str, job: &Job) -> Vec<Rgb> {
             }
             match (role, st) {
                 (Role::Gun | Role::Flak, _) => shot.tight = 1.0,
-                (Role::Radar, _) => shot.tight = 1.08,
+                (Role::Radar, Style::Meridian | Style::Kiln) => shot.tight = 1.08,
                 (Role::Refinery, Style::Kiln) => {
-                    (shot.bearing, shot.height, shot.tight) = (1.02, 0.03, 1.0);
+                    (shot.bearing, shot.height, shot.tight) = (0.12, 0.07, 1.08);
+                    shot.focus = Some((V(0.2, 0.2, 0.35), V(2.8, 1.5, 1.6)));
                     shot.blasts.clear();
                 }
                 (Role::Dock, Style::Meridian) => {
-                    (shot.bearing, shot.height, shot.tight) = (0.72, 0.06, 1.02);
+                    (shot.bearing, shot.height, shot.tight) = (0.72, 0.07, 1.10);
+                    shot.sky = Sky::Storm;
                 }
                 (Role::Dock, Style::Kiln) => {
-                    (shot.bearing, shot.height, shot.tight) = (0.40, 0.06, 1.06);
+                    (shot.bearing, shot.height, shot.tight) = (0.40, 0.09, 1.10);
                 }
                 (Role::Depot, Style::Kiln) => {
-                    (shot.bearing, shot.height, shot.tight) = (0.62, 0.16, 1.06);
+                    (shot.bearing, shot.height, shot.tight) = (0.62, 0.10, 1.16);
                 }
                 (Role::Depot, Style::Choir) => {
-                    (shot.bearing, shot.height, shot.tight) = (0.70, 0.05, 1.18);
+                    (shot.bearing, shot.height, shot.tight) = (0.70, 0.05, 1.28);
+                }
+                (Role::Dock, Style::Choir) => {
+                    (shot.bearing, shot.height, shot.tight) = (0.95, 0.08, 1.24);
+                }
+                (Role::Radar, Style::Choir) => {
+                    (shot.bearing, shot.height, shot.tight) = (2.0, 0.05, 1.04);
                 }
                 (Role::Lab, Style::Kiln) => {
                     (shot.bearing, shot.height, shot.tight) = (0.62, 0.30, 1.04);
