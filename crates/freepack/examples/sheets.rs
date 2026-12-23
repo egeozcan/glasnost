@@ -7,7 +7,8 @@ use glasnost_fmt::{hva::Hva, shp::Shp, vpl::Vpl, vxl::Vxl};
 use glasnost_freepack::buildings::{Civil, Style};
 use glasnost_freepack::solid::{Lens, Model, Picture};
 use glasnost_freepack::{
-    audio, fx, infantry, maps, pack, palette, panel, rules, speech, sprite, terrain, text, units,
+    audio, cameo, fx, infantry, maps, pack, palette, panel, rules, speech, sprite, terrain, text,
+    units,
 };
 use glasnost_render::voxel::{self, VoxelQuirks};
 
@@ -126,6 +127,17 @@ fn main() {
         std::fs::write(dir.join(format!("{n}.png")), sprite::sheet(v, columns)).unwrap();
     };
 
+    let g = cameo::gallery();
+    let icons: Vec<_> = g.icons.iter().map(|i| i.1.clone()).collect();
+    std::fs::write(
+        dir.join("icons.png"),
+        sprite::sheet_in(&icons, 16, &g.colours),
+    )
+    .unwrap();
+    if std::env::args().nth(2).as_deref() == Some("icons") {
+        return;
+    }
+
     let mut v = Vec::new();
     for style in STYLES {
         for (role, _) in rules::ROLES {
@@ -191,11 +203,6 @@ fn main() {
         .collect();
     save("walls", &walls, 16);
 
-    save(
-        "icons",
-        &panel::icons().into_iter().map(|i| i.1).collect::<Vec<_>>(),
-        16,
-    );
     save(
         "buttons",
         &panel::buttons()

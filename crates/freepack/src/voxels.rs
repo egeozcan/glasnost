@@ -9,7 +9,7 @@ use glasnost_fmt::image::{Palette, Rgb8};
 use glasnost_fmt::vxl::{Limb, Voxel, Vxl, VxlWriter, column_bytes};
 
 use crate::palette;
-use crate::solid::{Model, V};
+use crate::solid::{Model, Pattern, V, smooth};
 
 /// Model units per cell.
 // spec: S-0105 Constants (model units per lepton) with 256 leptons a cell
@@ -133,19 +133,49 @@ fn limb(model: &Model, number: usize) -> Option<Limb> {
                     .fold((0, f32::MIN), |b, v| if v.1 > b.1 { v } else { b })
                     .0;
                 let (tone, _) = m.detail(p, nn);
+                // Fine marks on a round plate would break its shine into
+                // specks at this size; only seams stay.
+                let flat = nn.0.abs().max(nn.1.abs()).max(nn.2.abs()) > 0.94;
+                let bands = matches!(m.pattern, Pattern::Hazard(_) | Pattern::Ribs(_));
+                let tone = if bands {
+                    tone
+                } else if flat {
+                    // Broad planes stay calm: seams show, small marks hardly.
+                    if (0.60..1.15).contains(&tone) {
+                        1.0 + 0.55 * (tone - 1.0)
+                    } else {
+                        tone
+                    }
+                } else if tone > 0.60 {
+                    1.0 + 0.30 * (tone - 1.0)
+                } else {
+                    0.5 + 0.5 * tone
+                };
                 let block = &mut sky[at(x / 2, y / 2, z / 2)];
                 if block.is_nan() {
                     *block = model.open(&rounds, p, nn);
                 }
                 let open = *block;
-                light[at(x, y, z)] =
-                    (0.62 + 0.42 * open) * relief(&solid, x, y, z) * (0.78 + 0.22 * under(z, n[2]));
-                skin.push((x, y, z, p, m, nn, normal, tone, open));
+                // The engine leaves decks in shade (S-0105 claim 17), so they
+                // bring the light of the sky in their own colour, and faces
+                // that look down fall dark.
+                let lit = if nn.2 > 0.0 {
+                    0.80 + 0.78 * nn.2.powf(1.4)
+                } else {
+                    0.80 + 0.45 * nn.2
+                };
+                light[at(x, y, z)] = lit
+                    * (0.42 + 0.62 * open)
+                    * relief(&solid, x, y, z)
+                    * (0.78 + 0.22 * under(z, n[2]));
+                // Bare metal shows where edges are worn, and grime lies low.
+                let worn = worn(&solid, x, y, z) * (0.35 + 0.65 * nn.2.max(0.0));
+                skin.push((x, y, z, p, m, nn, normal, tone, open, worn));
             }
         }
     }
     let mut voxels = Vec::new();
-    for (x, y, z, p, m, nn, normal, tone, open) in skin {
+    for (x, y, z, p, m, nn, normal, tone, open, worn) in skin {
         // Light runs smoothly over the skin, without grain.
         let (mut sum, mut count) = (0.0, 0.0);
         for (dx, dy, dz) in ball(2) {
@@ -157,7 +187,9 @@ fn limb(model: &Model, number: usize) -> Option<Limb> {
         }
         let tone = tone * sum / count;
         let color = if m.house {
-            palette::house(0.80 * tone)
+            // The paint is dull with dust in broad, soft patches.
+            let dust = smooth(p.0 * 5.0 + 60.0, (p.1 + p.2) * 5.0 + 60.0, 17);
+            palette::house((0.60 + 0.22 * dust + 0.16 * worn) * tone)
         } else if m.glow {
             // White-hot above, cooler toward the rim and below.
             palette::burning(m.rgb, 0.36 + 0.44 * nn.2 + 0.20 * (open - 0.7))
@@ -182,6 +214,11 @@ fn limb(model: &Model, number: usize) -> Option<Limb> {
             match spill {
                 Some((l, w)) => {
                     palette::nearest([0, 1, 2].map(|i| m.rgb[i] * tone * (1.0 - w) + l[i] * w))
+                }
+                None if m.metal > 0.3 && worn > 0.05 => {
+                    let shine = [0.90, 0.88, 0.84];
+                    let w = (0.30 + 0.45 * m.metal) * worn;
+                    palette::nearest([0, 1, 2].map(|i| m.rgb[i] * tone * (1.0 - w) + shine[i] * w))
                 }
                 None => palette::toned(m.rgb, tone),
             }
@@ -230,10 +267,21 @@ fn relief(solid: &impl Fn(i32, i32, i32) -> bool, x: i32, y: i32, z: i32) -> f32
     if k > 0.68 {
         1.0 - 1.7 * (k - 0.68)
     } else if k < 0.46 {
-        1.0 + 0.60 * (0.46 - k)
+        // Paint wears off the edges.
+        1.0 + 1.10 * (0.46 - k)
     } else {
         1.0
     }
+}
+
+/// How sharply an edge juts out at a voxel, from 0 to 1.
+fn worn(solid: &impl Fn(i32, i32, i32) -> bool, x: i32, y: i32, z: i32) -> f32 {
+    let (mut near, mut all) = (0, 0);
+    for (dx, dy, dz) in ball(2) {
+        all += 1;
+        near += i32::from(solid(x + 2 * dx, y + 2 * dy, z + 2 * dz));
+    }
+    ((0.40 - near as f32 / all as f32) * 8.0).clamp(0.0, 1.0)
 }
 
 /// Grows the surface inward by a few layers of its own colour, so that no

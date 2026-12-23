@@ -1,0 +1,1884 @@
+//! The sidebar icons: small film posters of every unit, building and power.
+//!
+//! In the field a unit is a miniature seen from above. Here it is the star:
+//! a perspective camera close to the ground, a warm key light and a cool rim,
+//! mirrored skies in the metal, weather and explosions behind. The pictures
+//! are traced in linear light, developed like film, and reduced to a palette
+//! of their own that is fitted to all of them together.
+
+use std::f32::consts::{PI, TAU};
+use std::sync::OnceLock;
+
+use glasnost_fmt::image::{Palette, Rgb8};
+use glasnost_fmt::pal::Palette6;
+
+use crate::buildings::{Role, Style, ring};
+use crate::font::{tiny, tiny_width};
+use crate::palette::Rgb;
+use crate::portrait::{self, Flesh};
+use crate::rules::{self, SIDES};
+use crate::solid::{Mat, Model, Picture, V, glow, mat, noise, smooth, soft};
+use crate::units;
+
+/// The size of an icon.
+pub const W: i32 = 60;
+/// The height of an icon.
+pub const H: i32 = 48;
+/// Rays per pixel along each side.
+const RAYS: i32 = 4;
+
+/// The sky behind a subject.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Sky {
+    /// Low sun under burning clouds.
+    Dusk,
+    /// Overcast with factory smoke, a fire far off.
+    Soot,
+    /// A cold front with lightning in it.
+    Storm,
+    /// Pale gold over cold blue.
+    Dawn,
+    /// Fire on the horizon and black smoke.
+    Inferno,
+    /// Searchlights in the dark.
+    Night,
+    /// High sun over a field of cloud.
+    High,
+    /// Green murk with a pale disc in it.
+    Murk,
+    /// Copper light through poisoned cloud.
+    Verdigris,
+}
+
+/// What the subject stands on.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Floor {
+    /// Churned earth.
+    Earth,
+    /// Wet concrete.
+    Deck,
+    /// The sea.
+    Water,
+    /// Nothing: it flies, or the frame ends above it.
+    None,
+}
+
+/// What stands along the horizon.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Skyline {
+    None,
+    Works,
+    Towers,
+    Spires,
+    Ruins,
+    /// Bare ridges.
+    Hills,
+    /// Ridges under columns of smoke.
+    Smoke,
+}
+
+/// The light and weather of a picture.
+#[derive(Clone, Copy, Debug)]
+struct Air {
+    zenith: Rgb,
+    horizon: Rgb,
+    /// Lit and shaded cloud.
+    cloud: [Rgb; 2],
+    /// How much of the sky the clouds cover.
+    cover: f32,
+    sun: Rgb,
+    /// Where the sun stands: to the side of the view and above the horizon.
+    at: (f32, f32),
+    key: Rgb,
+    rim: Rgb,
+    ground: Rgb,
+    /// How strongly rays spread from the sun, as on a poster.
+    rays: f32,
+}
+
+impl Sky {
+    fn air(self) -> Air {
+        match self {
+            Sky::Dusk => Air {
+                zenith: [0.025, 0.035, 0.100],
+                horizon: [0.620, 0.220, 0.045],
+                cloud: [[0.800, 0.300, 0.090], [0.055, 0.030, 0.055]],
+                cover: 0.74,
+                sun: [1.500, 0.750, 0.220],
+                at: (0.30, 0.10),
+                key: [1.750, 1.360, 0.980],
+                rim: [0.400, 0.700, 1.350],
+                ground: [0.095, 0.075, 0.060],
+                rays: 0.30,
+            },
+            Sky::Soot => Air {
+                zenith: [0.022, 0.028, 0.038],
+                horizon: [0.340, 0.190, 0.100],
+                cloud: [[0.260, 0.220, 0.200], [0.020, 0.020, 0.024]],
+                cover: 0.80,
+                sun: [0.600, 0.280, 0.090],
+                at: (-0.20, 0.05),
+                key: [1.750, 1.500, 1.200],
+                rim: [0.550, 0.800, 1.150],
+                ground: [0.080, 0.070, 0.062],
+                rays: 0.00,
+            },
+            Sky::Storm => Air {
+                zenith: [0.008, 0.018, 0.040],
+                horizon: [0.130, 0.220, 0.300],
+                cloud: [[0.240, 0.340, 0.420], [0.012, 0.022, 0.042]],
+                cover: 0.76,
+                sun: [0.220, 0.340, 0.460],
+                at: (-0.35, 0.22),
+                key: [1.750, 1.620, 1.420],
+                rim: [0.300, 0.850, 1.450],
+                ground: [0.062, 0.070, 0.080],
+                rays: 0.00,
+            },
+            Sky::Dawn => Air {
+                zenith: [0.012, 0.050, 0.170],
+                horizon: [0.500, 0.340, 0.200],
+                cloud: [[0.620, 0.480, 0.340], [0.040, 0.075, 0.150]],
+                cover: 0.52,
+                sun: [1.300, 0.950, 0.500],
+                at: (-0.32, 0.12),
+                key: [1.800, 1.550, 1.180],
+                rim: [0.350, 0.800, 1.450],
+                ground: [0.080, 0.082, 0.088],
+                rays: 0.32,
+            },
+            Sky::Inferno => Air {
+                zenith: [0.016, 0.009, 0.010],
+                horizon: [0.520, 0.115, 0.018],
+                cloud: [[0.270, 0.085, 0.025], [0.012, 0.009, 0.010]],
+                cover: 0.80,
+                sun: [0.800, 0.280, 0.050],
+                at: (0.12, 0.05),
+                key: [1.750, 1.350, 0.950],
+                rim: [1.350, 0.500, 0.130],
+                ground: [0.075, 0.052, 0.040],
+                rays: 0.00,
+            },
+            Sky::Night => Air {
+                zenith: [0.004, 0.009, 0.030],
+                horizon: [0.040, 0.090, 0.190],
+                cloud: [[0.060, 0.115, 0.200], [0.006, 0.011, 0.028]],
+                cover: 0.58,
+                sun: [0.000, 0.000, 0.000],
+                at: (0.50, 0.40),
+                key: [1.700, 1.520, 1.250],
+                rim: [0.280, 0.720, 1.600],
+                ground: [0.048, 0.056, 0.070],
+                rays: 0.00,
+            },
+            Sky::High => Air {
+                zenith: [0.006, 0.045, 0.200],
+                horizon: [0.150, 0.290, 0.460],
+                cloud: [[0.800, 0.760, 0.700], [0.080, 0.130, 0.220]],
+                cover: 0.46,
+                sun: [1.100, 0.950, 0.680],
+                at: (-0.45, 0.40),
+                key: [1.950, 1.780, 1.450],
+                rim: [0.400, 0.720, 1.250],
+                ground: [0.100, 0.100, 0.090],
+                rays: 0.12,
+            },
+            Sky::Murk => Air {
+                zenith: [0.005, 0.012, 0.022],
+                horizon: [0.085, 0.140, 0.120],
+                cloud: [[0.120, 0.180, 0.150], [0.005, 0.016, 0.016]],
+                cover: 0.66,
+                sun: [0.340, 0.460, 0.220],
+                at: (0.30, 0.34),
+                key: [1.750, 1.420, 1.020],
+                rim: [0.300, 1.050, 0.620],
+                ground: [0.058, 0.062, 0.048],
+                rays: 0.16,
+            },
+            Sky::Verdigris => Air {
+                zenith: [0.007, 0.026, 0.036],
+                horizon: [0.420, 0.235, 0.070],
+                cloud: [[0.400, 0.270, 0.115], [0.014, 0.036, 0.038]],
+                cover: 0.66,
+                sun: [1.000, 0.620, 0.200],
+                at: (-0.30, 0.10),
+                key: [1.800, 1.420, 0.980],
+                rim: [0.280, 0.950, 0.720],
+                ground: [0.072, 0.066, 0.050],
+                rays: 0.34,
+            },
+        }
+    }
+}
+
+/// A fireball in the picture: its middle, radius and age from 0 (white hot)
+/// to 1 (black smoke).
+type Blast = (f32, f32, f32, f32);
+
+/// How a picture is staged.
+#[derive(Clone, Debug)]
+struct Shot {
+    sky: Sky,
+    floor: Floor,
+    skyline: Skyline,
+    /// The camera's bearing from straight ahead of the subject, and its
+    /// height over the subject's middle, as angles.
+    bearing: f32,
+    height: f32,
+    /// How far the camera is tilted sideways.
+    roll: f32,
+    /// How far the subject outgrows the frame; 1 just fits.
+    tight: f32,
+    /// How far the camera stands off, in spans: the nearer, the more the
+    /// subject towers.
+    off: f32,
+    /// The box that the frame is fitted to, if not the whole subject.
+    focus: Option<(V, V)>,
+    /// Behind the subject.
+    blasts: Vec<Blast>,
+    /// In front of it: a glow at a muzzle or a fire below the frame.
+    flares: Vec<(f32, f32, f32, Rgb)>,
+    /// The owner's paint in this picture.
+    paint: Rgb,
+    /// Smoke or dust that rises from the lower edge.
+    dust: f32,
+    /// Lightning, by the number of the bolt; 0 is none.
+    bolt: i32,
+    seed: i32,
+}
+
+/// The bold paint that stands for the owner's colour in a side's pictures.
+fn paint(style: Style) -> Rgb {
+    match style {
+        Style::Meridian => [0.012, 0.095, 0.48],
+        Style::Kiln => [0.50, 0.018, 0.012],
+        Style::Choir => [0.250, 0.085, 0.028],
+    }
+}
+
+fn mix(a: Rgb, b: Rgb, t: f32) -> Rgb {
+    let t = t.clamp(0.0, 1.0);
+    [0, 1, 2].map(|i| a[i] + (b[i] - a[i]) * t)
+}
+fn plus(a: Rgb, b: Rgb, k: f32) -> Rgb {
+    [0, 1, 2].map(|i| a[i] + b[i] * k)
+}
+fn by(a: Rgb, b: Rgb) -> Rgb {
+    [0, 1, 2].map(|i| a[i] * b[i])
+}
+fn scaled(a: Rgb, k: f32) -> Rgb {
+    a.map(|v| v * k)
+}
+fn step(a: f32, b: f32, x: f32) -> f32 {
+    let t = ((x - a) / (b - a)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Noise of several sizes, from 0 to 1.
+fn fbm(x: f32, y: f32, seed: i32) -> f32 {
+    let (mut sum, mut k, mut f) = (0.0, 0.5, 1.0);
+    for i in 0..5 {
+        sum += k * smooth(x * f + 61.0 * i as f32, y * f + 17.0 * i as f32, seed + i);
+        k *= 0.5;
+        f *= 2.07;
+    }
+    sum / 0.96875
+}
+
+/// The colour of fire and its smoke at heat `t`: 1 white hot, 0 black.
+fn heat(t: f32) -> Rgb {
+    const K: [Rgb; 6] = [
+        [0.012, 0.010, 0.010],
+        [0.060, 0.030, 0.022],
+        [0.60, 0.075, 0.010],
+        [2.0, 0.52, 0.045],
+        [3.4, 1.75, 0.30],
+        [4.6, 4.0, 2.4],
+    ];
+    let t = t.clamp(0.0, 0.9999) * 5.0;
+    let i = t as usize;
+    mix(K[i], K[i + 1], t.fract())
+}
+
+/// The sky seen `az` to the right of the view and `el` above the horizon.
+/// `sharp` adds what a mirror need not show.
+fn sky(air: &Air, shot: &Shot, az: f32, el: f32, sharp: bool) -> Rgb {
+    let up = el.max(0.0);
+    let mut c = mix(air.horizon, air.zenith, (up / 0.62).powf(0.55));
+    let (dx, dy) = (az - air.at.0, el - air.at.1);
+    let away = (dx * dx + dy * dy).sqrt();
+    if sharp {
+        // Clouds in perspective: flatter and closer together far away.
+        let far = 1.0 / (up + 0.16);
+        let (x, y) = (az * (1.2 + 0.55 * far), up * 7.5 - 0.6 * far);
+        let wx = 0.9 * fbm(x + 9.0, y + 4.0, shot.seed + 40);
+        let d = |x: f32, y: f32| fbm(x + wx, y + 30.0, shot.seed + 50);
+        let here = d(x, y);
+        let toward = d(x - 0.16 * dx.signum(), y - 0.14 * dy.signum());
+        let lit = (0.45 + 4.5 * (here - toward) + 0.6 * (-away * 2.0).exp()).clamp(0.0, 1.0);
+        let thick = step(0.80 - 0.62 * air.cover, 1.02 - 0.62 * air.cover, here);
+        c = mix(
+            c,
+            mix(air.cloud[1], air.cloud[0], lit),
+            thick * (0.45 + 0.55 * step(0.0, 0.1, el)),
+        );
+        if air.rays > 0.0 {
+            let a = dy.atan2(dx) * 7.0;
+            let beam = step(0.35, 0.65, 0.5 + 0.5 * (a * 2.0).sin());
+            c = scaled(
+                c,
+                1.0 + air.rays * (beam - 0.45) * (1.0 - (-away * 7.0).exp()),
+            );
+        }
+        if shot.sky == Sky::Night {
+            // Searchlights cross behind the subject.
+            for (x0, lean) in [(-0.42, 0.55), (0.10, -0.62), (0.52, -0.25)] {
+                let off = (az - x0 - lean * (el + 0.05)).abs();
+                let w = 0.018 + 0.09 * up;
+                if el > -0.02 {
+                    let k = (1.0 - off / w).max(0.0) * (0.9 - 0.9 * up).max(0.0);
+                    c = plus(c, [0.55, 0.85, 1.25], k * 0.8);
+                }
+            }
+        }
+        if shot.sky == Sky::Murk {
+            // A pale disc.
+            let disc = 1.0 - step(0.115, 0.130, away);
+            let face = 0.35 + 0.65 * fbm(dx * 22.0 + 30.0, dy * 22.0 + 30.0, 77);
+            c = mix(c, [0.55, 0.62, 0.36], disc * 0.8 * face);
+        }
+    }
+    c = plus(c, air.sun, (-away * 9.0).exp() + 0.28 * (-away * 3.0).exp());
+    c
+}
+
+/// How high the skyline stands at a bearing.
+fn skyline(kind: Skyline, az: f32, seed: i32) -> f32 {
+    let column = |w: f32, k: i32| {
+        let i = (az / w).floor() as i32;
+        (noise(i, k, seed), (az / w).rem_euclid(1.0))
+    };
+    match kind {
+        Skyline::None => -1.0,
+        Skyline::Works => {
+            let (a, x) = column(0.115, 1);
+            let hall = 0.03 + 0.05 * a + 0.025 * (x * 3.0).rem_euclid(1.0);
+            let (b, y) = column(0.075, 2);
+            let stack = if b > 0.45 && (0.30..0.56 + 0.1 * a).contains(&y) {
+                0.10 + 0.20 * b
+            } else {
+                0.0
+            };
+            hall.max(stack)
+        }
+        Skyline::Towers => {
+            let (a, x) = column(0.062, 3);
+            let (b, y) = column(0.028, 4);
+            let t = if (0.08..0.92).contains(&x) {
+                0.05 + 0.21 * a * a
+            } else {
+                0.02
+            };
+            let mast = if (0.42..0.58).contains(&y) {
+                t + 0.05 * b
+            } else {
+                0.0
+            };
+            t.max(mast)
+        }
+        Skyline::Spires => {
+            let (a, x) = column(0.13, 5);
+            let k = 1.0 - (x - 0.5).abs() * 2.0;
+            let (b, y) = column(0.052, 6);
+            let j = 1.0 - (y - 0.5).abs() * 2.0;
+            (0.04 + 0.30 * a * k.powf(2.2)).max(0.02 + 0.12 * b * j.powf(0.5))
+        }
+        Skyline::Hills | Skyline::Smoke => {
+            0.02 + 0.22 * (fbm(az * 2.2 + 30.0, 3.0, seed + 9) - 0.25).max(0.0)
+        }
+        Skyline::Ruins => {
+            let (a, x) = column(0.085, 7);
+            let bite = 0.05 * smooth(az * 60.0 + 400.0, 3.0, seed + 8);
+            if (0.10..0.86).contains(&x) {
+                0.03 + 0.17 * a - bite
+            } else {
+                0.018 + 0.3 * bite
+            }
+        }
+    }
+}
+
+/// Everything behind the subject, seen at an angle and a place in the frame.
+fn backdrop(air: &Air, shot: &Shot, az: f32, el: f32, u: f32, v: f32) -> Rgb {
+    let mut c = sky(air, shot, az, el, true);
+    let (x, y) = (u - 0.62, v - 0.42);
+    c = scaled(c, 1.0 - 0.38 * (-(x * x + y * y) * 9.0).exp());
+    if shot.bolt > 0 {
+        c = plus(c, [1.0, 1.5, 2.2], lightning(shot.bolt, u, v));
+    }
+    for &b in shot.blasts.iter() {
+        c = burst(c, b, u, v, shot.seed);
+    }
+    if shot.skyline == Skyline::Smoke {
+        // Three columns lean with the wind and swell as they rise.
+        for i in 0..3 {
+            let q = |k: i32| noise(shot.seed, k + 7 * i, 61);
+            let x0 = -0.55 + 0.5 * i as f32 + 0.25 * q(1);
+            let lean = (0.35 + 0.3 * q(2)) * el.max(0.0).powf(1.3);
+            let wide = 0.025 + (0.14 + 0.10 * q(3)) * el.max(0.0);
+            let puff = fbm(az * 9.0 + 40.0, el * 9.0 + 40.0, shot.seed + 65 + i);
+            let d = (az - x0 - lean).abs() / wide + 1.5 * (0.5 - puff);
+            let k = (1.0 - step(0.75, 1.10, d)) * step(-0.01, 0.02, el);
+            let glow = (-el.max(0.0) * 9.0).exp();
+            let tone = plus(
+                scaled(air.cloud[1], 0.8 + 1.6 * puff),
+                [0.9, 0.30, 0.05],
+                glow * puff,
+            );
+            c = mix(c, tone, 0.9 * k);
+        }
+    }
+    for (kind, k, veil) in [(shot.skyline, 1.0, 0.45), (shot.skyline, 0.62, 0.16)] {
+        let seed = shot.seed + (k * 100.0) as i32;
+        if el < k * skyline(kind, az + k, seed) {
+            let dark = scaled(mix(air.zenith, air.ground, 0.5), 0.5);
+            c = mix(
+                dark,
+                scaled(air.horizon, 0.8),
+                veil * (1.0 - 2.0 * el.max(0.0)),
+            );
+            let (i, j) = ((az * 190.0).floor(), (el * 150.0).floor());
+            if kind == Skyline::Towers && noise(i as i32, j as i32, seed + 3) > 0.975 {
+                c = plus(c, [0.9, 0.55, 0.20], 0.35);
+            }
+        }
+    }
+    c
+}
+
+/// A fireball that boils up through its own smoke, laid over `c`.
+fn burst(c: Rgb, (x, y, r, age): Blast, u: f32, v: f32, seed: i32) -> Rgb {
+    let (dx, dy) = ((u - x) / r, (v - y) / r);
+    // Rolling lumps: folds of noise that push the edge about.
+    let n = fbm(dx * 1.9 + 20.0, dy * 1.9 + 20.0, seed + 70);
+    let m = fbm(dx * 4.2 + 50.0 + 2.0 * n, dy * 4.2 + 20.0, seed + 80);
+    let d = (dx * dx + (dy * 1.05).powi(2)).sqrt() + 1.15 * (0.5 - n) + 0.45 * (0.5 - m);
+    let cover = 1.0 - step(0.82, 1.02, d);
+    if cover <= 0.0 {
+        return c;
+    }
+    // Light from the core shows through where the folds part.
+    let t = 1.10 - 0.72 * d - 0.62 * age - 0.85 * (0.52 - m).max(-0.2) + 0.10 * dy;
+    let lump = (0.5 - m) * 0.8 - 0.35 * dy;
+    let smoke = scaled([0.075, 0.065, 0.062], (0.7 + lump * 2.0).max(0.15));
+    mix(c, plus(heat(t), smoke, 1.0 - step(0.15, 0.5, t)), cover)
+}
+
+/// The brightness of a bolt of lightning at a place in the frame.
+fn lightning(bolt: i32, u: f32, v: f32) -> f32 {
+    let mut out = 0.0f32;
+    for k in 0..2 + bolt.min(3) {
+        let s = bolt * 31 + k * 7;
+        let x0 = 0.12 + 1.05 * noise(s, 1, 90);
+        let path = |v: f32| {
+            x0 + 0.34 * (smooth(v * 5.0 + 9.0, s as f32, 91) - 0.5)
+                + 0.12 * (smooth(v * 17.0 + 9.0, s as f32, 92) - 0.5)
+        };
+        let d = (u - path(v)).abs();
+        out += (1.0 - d / 0.013).max(0.0) * 2.6 + 0.12 * (-d * 16.0).exp();
+        // A branch.
+        let from = 0.25 + 0.3 * noise(s, 2, 90);
+        if v > from {
+            let lean = if noise(s, 3, 90) > 0.5 { 0.5 } else { -0.5 };
+            let d = (u - path(v) - lean * (v - from)).abs();
+            out += (1.0 - d / 0.010).max(0.0) * 1.3 * (1.0 - 1.6 * (v - from)).max(0.0);
+        }
+    }
+    out
+}
+
+/// The subject: hard parts, and flesh for those who show their faces.
+pub struct Star {
+    /// Hard surfaces.
+    pub model: Model,
+    /// A face.
+    pub flesh: Option<Flesh>,
+}
+
+struct Stage<'a> {
+    star: &'a Star,
+    balls: Vec<(V, f32)>,
+    lamps: Vec<(V, V, Rgb)>,
+    shot: &'a Shot,
+    air: Air,
+    /// Toward the key and rim lights.
+    key: V,
+    rim: V,
+    /// The view's axes: ahead and right.
+    ahead: V,
+    right: V,
+    eye: V,
+    ground: f32,
+    /// The size of the subject.
+    span: f32,
+}
+
+impl Stage<'_> {
+    fn meet(&self, o: V, d: V) -> Option<(f32, V, Mat)> {
+        let a = self.star.model.trace(&self.balls, o, d);
+        let b = self.star.flesh.as_ref().and_then(|f| f.march(o, d));
+        match (a, b) {
+            (Some(a), Some(b)) => Some(if a.0 < b.0 { a } else { b }),
+            (a, b) => a.or(b),
+        }
+    }
+
+    fn blocked(&self, o: V, d: V) -> bool {
+        self.star.model.blocked(&self.balls, o, d)
+            || self
+                .star
+                .flesh
+                .as_ref()
+                .is_some_and(|f| f.march(o, d).is_some())
+    }
+
+    /// How open the space over a point is.
+    fn open(&self, p: V, n: V, spin: f32) -> f32 {
+        let reach = 0.16 * self.span;
+        let side = if n.2.abs() < 0.9 {
+            V(0.0, 0.0, 1.0)
+        } else {
+            V(1.0, 0.0, 0.0)
+        };
+        let a = side.cross(n).unit();
+        let b = n.cross(a);
+        let from = p + n.times(0.004 * self.span);
+        let mut free = 0.0;
+        for k in 0..4 {
+            let t = (k as f32 + spin) * TAU / 4.0;
+            let d = (n.times(0.7) + a.times(t.cos()) + b.times(t.sin())).unit();
+            let mut way = reach;
+            if d.2 < 0.0 && self.shot.floor != Floor::None {
+                way = way.min((self.ground - from.2) / d.2);
+            }
+            if let Some(h) = self.star.model.trace(&self.balls, from, d) {
+                way = way.min(h.0);
+            }
+            free += (way / reach).clamp(0.0, 1.0);
+        }
+        free / 4.0
+    }
+
+    /// The bearing and height of a direction as the sky counts them.
+    fn angles(&self, d: V) -> (f32, f32) {
+        let flat = V(self.ahead.0, self.ahead.1, 0.0).unit();
+        (
+            d.dot(self.right).atan2(d.dot(flat)),
+            d.2.clamp(-1.0, 1.0).asin(),
+        )
+    }
+
+    /// What a mirror sees in direction `d`: the classic chrome of a bright
+    /// horizon between a dark ground and a deep sky.
+    fn mirrored(&self, d: V) -> Rgb {
+        let c = self.surroundings(d);
+        let l = 0.30 * c[0] + 0.59 * c[1] + 0.11 * c[2];
+        // The tint is held back, so that steel stays steel under any sky.
+        mix(c, [l * 1.02, l, l * 0.98], 0.45)
+    }
+
+    fn surroundings(&self, d: V) -> Rgb {
+        let (az, el) = self.angles(d);
+        let a = &self.air;
+        if el < 0.0 {
+            let c = mix(
+                scaled(a.horizon, 0.35),
+                scaled(a.ground, 0.45),
+                (-el * 5.0).min(1.0),
+            );
+            return plus(c, a.key, 0.025);
+        }
+        let mut c = mix(
+            scaled(a.horizon, 1.25),
+            scaled(a.zenith, 1.1),
+            (el / 0.9).powf(0.6),
+        );
+        // A bank of cloud lights the upper sky in patches.
+        let n = smooth(az * 2.6 + 30.0, el * 5.0 + 30.0, self.shot.seed);
+        c = plus(c, a.cloud[0], 0.75 * step(0.50, 0.75, n));
+        // Two studio lights: a broad warm one and a cool strip.
+        let k = d.dot(self.key).max(0.0);
+        c = plus(c, a.key, 1.1 * step(0.80, 0.95, k));
+        let r = d.dot(self.rim).max(0.0);
+        plus(c, a.rim, 0.9 * step(0.78, 0.92, r))
+    }
+
+    /// The light that a surface sends to the camera.
+    fn shade(&self, p: V, n: V, m: Mat, d: V, spin: f32) -> Rgb {
+        let shot = self.shot;
+        let bright = 0.30 * m.rgb[0] + 0.55 * m.rgb[1] + 0.15 * m.rgb[2];
+        let facing = (-d.dot(n)).clamp(0.0, 1.0);
+        let (detail, window) = m.detail(p, n);
+        if m.glow || window {
+            let pane = m.pane(p, n).unwrap_or(0.0);
+            if pane <= 0.0 {
+                return scaled(self.air.horizon, 0.05);
+            } else if pane < 1.0 {
+                let c = scaled(m.rgb.map(|v| v.powf(2.4)), 0.10 + 2.6 * pane * pane);
+                // The brightest glass burns out toward white.
+                return plus(c, [1.0; 3], 0.8 * step(0.75, 1.0, pane) + 0.02);
+            }
+            let c = if window { [1.0, 0.80, 0.42] } else { m.rgb };
+            let c = c.map(|v| v.powf(2.4));
+            let core = facing.powf(2.0);
+            return plus(scaled(c, 1.1 + 2.4 * core), [1.0; 3], 0.9 * core.powi(3));
+        }
+        let mut base = if m.house {
+            scaled(shot.paint, bright / 0.75)
+        } else {
+            m.rgb.map(|v| v.powf(1.95))
+        };
+        let gloss = m.polish();
+        // Wear: grime gathers low down, and paint is chipped.
+        let q = 5.0 / self.span;
+        let a = fbm(
+            (p.0 + 0.7 * p.2) * q + 40.0,
+            (p.1 - 0.6 * p.2) * q + 40.0,
+            6,
+        );
+        base = scaled(base, detail * (0.74 + 0.52 * a));
+        // Cloth has folds, and even plate is never quite flat.
+        let f = if gloss < 0.05 { 11.0 } else { 6.0 } / self.span;
+        let g = |k: i32| smooth((p.0 + p.2) * f + 50.0, (p.1 - 0.5 * p.2) * f + 50.0, k) - 0.5;
+        let k = if m.rgb[0] > 0.6 && gloss < 0.05 {
+            0.05
+        } else if gloss < 0.05 {
+            0.55
+        } else {
+            0.10
+        };
+        let n = (n + V(g(11), g(12), g(13)).times(k)).unit();
+        let from = p + n.times(0.004 * self.span);
+        let air = &self.air;
+        let sun = n.dot(self.key).max(0.0);
+        let sunny = if sun > 0.0 && !self.blocked(from, self.key) {
+            1.0
+        } else {
+            0.0
+        };
+        let back = n.dot(self.rim).max(0.0);
+        let backlit = if back > 0.0 && !self.blocked(from, self.rim) {
+            1.0
+        } else {
+            0.0
+        };
+        let open = self.open(p, n, spin);
+        let dome = mix(
+            scaled(mix(air.ground, air.horizon, 0.18), 0.55),
+            mix(air.zenith, air.horizon, 0.22),
+            0.5 + 0.5 * n.2,
+        );
+        let fill = if self.star.flesh.is_some() {
+            0.55
+        } else {
+            0.85
+        };
+        let mut light = scaled(plus(dome, [0.05, 0.055, 0.065], 1.0), open * open * fill);
+        light = plus(light, air.key, sun * sunny);
+        light = plus(light, air.rim, 1.05 * back * backlit);
+        light = plus(light, self.star.model.shine(&self.lamps, p, n), 1.5);
+        let mut c = scaled(by(base, light), 1.0 - 0.60 * gloss);
+        // Polish: tinted by the metal itself, and white at grazing angles.
+        let r = d - n.times(2.0 * d.dot(n));
+        let fresnel = (1.0 - facing).powi(4);
+        if gloss > 0.02 {
+            let own = mix(
+                plus(scaled(base, 1.5), [0.03; 3], 1.0),
+                [0.9; 3],
+                fresnel * 0.7,
+            );
+            c = plus(c, by(own, self.mirrored(r)), gloss * (0.30 + 0.70 * open));
+        }
+        let hot = r.dot(self.key).max(0.0);
+        let shine = 0.10 * hot.powi(9) + (0.15 + 1.9 * gloss) * hot.powi(48);
+        c = plus(c, air.key, shine * sunny);
+        c = plus(
+            c,
+            air.rim,
+            (0.2 + 1.2 * gloss) * r.dot(self.rim).max(0.0).powi(22) * backlit,
+        );
+        // An edge of cool light parts the subject from its background.
+        plus(
+            c,
+            air.rim,
+            0.62 * (1.0 - facing).powi(3) * open * (0.35 + 0.65 * back),
+        )
+    }
+
+    fn floor(&self, d: V, t: f32, spin: f32) -> Rgb {
+        let p = self.eye + d.times(t);
+        let air = &self.air;
+        let s = self.span;
+        let (x, y) = (p.0 / s, p.1 / s);
+        let far = 1.0 - (-t / (7.0 * s)).exp();
+        let mut c;
+        if self.shot.floor == Floor::Water {
+            let w = |k: i32| {
+                fbm(x * 7.0 + 30.0, y * 7.0 + 30.0, k)
+                    + 0.5 * fbm(x * 20.0 + 60.0, y * 20.0 + 60.0, k)
+                    - 0.75
+            };
+            let n = V(w(21) * 0.9, w(22) * 0.9, 1.0).unit();
+            let r = d - n.times(2.0 * d.dot(n));
+            let from = V(p.0, p.1, self.ground + 0.002 * s);
+            let r = V(r.0, r.1, r.2.abs());
+            let seen = match self.star.model.trace(&self.balls, from, r) {
+                Some((_, _, m)) => scaled(m.rgb.map(|v| v * v), 0.25),
+                None => self.mirrored(r),
+            };
+            let f = 0.10 + 0.65 * (1.0 + d.dot(n)).clamp(0.0, 1.0).powi(3);
+            c = plus(
+                scaled(mix(air.zenith, [0.010, 0.05, 0.065], 0.6), 0.8),
+                seen,
+                f,
+            );
+            // Foam where the hull cuts the water, and on the crests.
+            let near = (0..6).fold(9.0f32, |a, k| {
+                let t = (k as f32 + spin) * TAU / 6.0;
+                let ray = V(t.cos(), t.sin(), 0.12).unit();
+                self.star
+                    .model
+                    .trace(&self.balls, from, ray)
+                    .map_or(a, |h| a.min(h.0))
+            });
+            let foam = (1.0 - near / (0.10 * s)).max(0.0) + step(0.36, 0.62, w(23) + 0.05);
+            let k = foam * step(0.30, 0.62, fbm(x * 16.0 + 9.0, y * 16.0 + 9.0, 24));
+            c = mix(c, scaled(plus(air.key, air.horizon, 1.0), 0.33), k * 0.85);
+        } else {
+            let n = fbm(x * 5.0 + 40.0, y * 5.0 + 40.0, 25);
+            let rut = fbm(x * 19.0 + 40.0, y * 19.0 + 40.0, 26);
+            let wet = self.shot.floor == Floor::Deck;
+            let mut tone = 0.50 + 0.9 * n * n + 0.9 * (rut - 0.5);
+            if wet {
+                let seam = |v: f32| (v * 3.4).rem_euclid(1.0) < 0.035;
+                tone = if seam(x) || seam(y) {
+                    0.4
+                } else {
+                    0.8 + 0.5 * n
+                };
+            }
+            let from = V(p.0, p.1, self.ground + 0.003 * s);
+            let lit = if self.blocked(from, self.key) {
+                0.0
+            } else {
+                self.key.2
+            };
+            let open = self.open(from, V(0.0, 0.0, 1.0), spin);
+            let light = plus(
+                scaled(mix(air.zenith, air.horizon, 0.4), open * open),
+                air.key,
+                lit,
+            );
+            c = by(scaled(air.ground, tone * 1.5), light);
+            if wet {
+                let r = V(d.0 + 0.06 * (n - 0.5), d.1 + 0.06 * (rut - 0.5), -d.2);
+                let seen = match self.meet(from, r.unit()) {
+                    Some((h, n, m)) => {
+                        let _ = h;
+                        let l = 0.25 + 0.75 * n.dot(self.key).max(0.0);
+                        let own = if m.house {
+                            self.shot.paint
+                        } else {
+                            m.rgb.map(|v| v * v)
+                        };
+                        scaled(own, l)
+                    }
+                    None => self.mirrored(r),
+                };
+                c = plus(c, seen, 0.28 + 0.4 * (1.0 + d.2).powi(6).min(1.0) * 0.5);
+            }
+        }
+        mix(c, scaled(air.horizon, 0.62), far * far)
+    }
+}
+
+/// The parts of the frame that a subject fills, as left, top, right, bottom.
+const ROOM: [f32; 4] = [2.0, 2.0, 58.0, 40.5];
+
+/// How much of the subject may lie beyond each edge, in thousandths.
+const CROP: u32 = 22;
+
+/// Traces a picture in linear light.
+fn film(star: &Star, shot: &Shot) -> Vec<Rgb> {
+    let air = shot.sky.air();
+    let (lo, hi) = star
+        .model
+        .bounds()
+        .unwrap_or((V(-0.5, -0.5, 0.0), V(0.5, 0.5, 1.0)));
+    let face = star.flesh.is_some() || shot.tight == 0.0;
+    let (span, mid) = if face {
+        (2.6, V(0.05, 0.0, -0.30))
+    } else {
+        ((hi - lo).len() * 0.62, (lo + hi).times(0.5))
+    };
+    // Models face x; the camera stands ahead of them and to one side.
+    let (sb, cb) = shot.bearing.sin_cos();
+    let (sh, ch) = shot.height.sin_cos();
+    let back = V(cb * ch, sb * ch, sh);
+    let eye = mid + back.times(if face { 5.4 } else { shot.off * span });
+    let ahead = back.times(-1.0);
+    // The axes of the models are left-handed, like the map's.
+    let right = V(0.0, 0.0, 1.0).cross(ahead).unit();
+    let up = ahead.cross(right).unit();
+    // What the tilted film calls right and up.
+    let (sr, cr) = shot.roll.sin_cos();
+    let (right, up) = (
+        right.times(cr) + up.times(sr),
+        up.times(cr) - right.times(sr),
+    );
+    let toward =
+        |r: f32, u: f32, b: f32| (right.times(r) + V(0.0, 0.0, u) + V(cb, sb, 0.0).times(b)).unit();
+    let stage = Stage {
+        star,
+        balls: star.model.balls(),
+        lamps: star.model.lamps(),
+        shot,
+        air,
+        key: toward(-0.72, 0.62, 0.62),
+        rim: toward(0.80, 0.42, -0.62),
+        ahead,
+        right,
+        eye,
+        ground: lo.2.max(if star.flesh.is_none() { 0.0 } else { lo.2 }),
+        span,
+    };
+    // Fit the subject's outline into the frame by shifting the film.
+    let (mut zoom, mut ox, mut oy) = (0.0245, 0.0, 0.0);
+    if face {
+        (zoom, ox, oy) = (0.0098, 0.0, 0.0);
+    } else {
+        // Thin limbs and masts count for little: they may leave the frame.
+        let (mut across, mut down) = ([0u32; 120], [0u32; 120]);
+        let grid = 0.030 / shot.off;
+        for y in -60..60 {
+            for x in -60..60 {
+                let (x, y) = (x as f32, y as f32);
+                let d = ahead + right.times(x * grid) + up.times(-y * grid);
+                let d = d.unit();
+                if let Some((t, _, _)) = stage.meet(eye, d)
+                    && shot.focus.is_none_or(|(a, b)| {
+                        let p = eye + d.times(t);
+                        (a.0..b.0).contains(&p.0)
+                            && (a.1..b.1).contains(&p.1)
+                            && (a.2..b.2).contains(&p.2)
+                    })
+                {
+                    across[(x + 60.0) as usize] += 1;
+                    down[(y + 60.0) as usize] += 1;
+                }
+            }
+        }
+        let ends = |n: &[u32; 120]| {
+            let all: u32 = n.iter().sum();
+            let edge = |back: bool| {
+                let mut sum = 0;
+                let mut way = (0..120).map(|k| if back { 119 - k } else { k });
+                way.find(|&k| {
+                    sum += n[k];
+                    sum * 1000 > all * CROP
+                })
+                .unwrap_or(60)
+            };
+            let (a, b) = (edge(false), edge(true));
+            (a as f32 - 60.0, b as f32 - 59.0)
+        };
+        let ((x0, x1), (y0, y1)) = (ends(&across), ends(&down));
+        let b = [x0, y0, x1, y1];
+        if b[2] > b[0] {
+            let k = ((b[2] - b[0]) / (ROOM[2] - ROOM[0])).max((b[3] - b[1]) / (ROOM[3] - ROOM[1]));
+            zoom = grid * k / shot.tight;
+            ox = (b[0] + b[2]) / 2.0 * grid - zoom * ((ROOM[0] + ROOM[2]) / 2.0 - 30.0);
+            oy = (b[1] + b[3]) / 2.0 * grid - zoom * ((ROOM[1] + ROOM[3]) / 2.0 - 24.0);
+        }
+    }
+    let mut out = vec![[0.0f32; 3]; (W * H) as usize];
+    for py in 0..H {
+        for px in 0..W {
+            let mut sum = [0.0; 3];
+            for k in 0..RAYS * RAYS {
+                let spin = noise(px * 8 + k, py, 33);
+                let jx = (k % RAYS) as f32 + noise(px * 8 + k, py, 31);
+                let jy = (k / RAYS) as f32 + noise(px * 8 + k, py, 32);
+                let x = px as f32 + jx / RAYS as f32;
+                let y = py as f32 + jy / RAYS as f32;
+                let (u, v) = (x / H as f32, y / H as f32);
+                let d = (ahead
+                    + right.times(ox + (x - 30.0) * zoom)
+                    + up.times(-oy - (y - 24.0) * zoom))
+                .unit();
+                let (az, el) = stage.angles(d);
+                // The way to the ground, which hides what lies under it.
+                let low = if shot.floor != Floor::None && d.2 < -0.004 {
+                    (stage.ground - eye.2) / d.2
+                } else {
+                    f32::MAX
+                };
+                let c = match stage.meet(eye, d) {
+                    Some((t, n, m)) if t < low => {
+                        let n = if n.dot(d) > 0.0 { n.times(-1.0) } else { n };
+                        stage.shade(eye + d.times(t), n, m, d, spin)
+                    }
+                    _ if low < f32::MAX => stage.floor(d, low, spin),
+                    // A long lens spreads the sky less than the frame needs, and
+                    // what flies has sky below it too.
+                    _ => {
+                        let (k, lift) = if face {
+                            (1.35, 0.22)
+                        } else if shot.floor == Floor::None {
+                            (
+                                1.0,
+                                0.16 - shot.height.min(0.0) + 0.35 * shot.height.max(0.0),
+                            )
+                        } else {
+                            (1.0, 0.0)
+                        };
+                        backdrop(&air, shot, az * k, el * k + lift, u, v)
+                    }
+                };
+                sum = plus(sum, c, 1.0);
+            }
+            out[(py * W + px) as usize] = scaled(sum, 1.0 / (RAYS * RAYS) as f32);
+        }
+    }
+    out
+}
+
+/// What the air in front of the subject adds: drifting dust and flares.
+fn veil(film: &mut [Rgb], shot: &Shot) {
+    let air = shot.sky.air();
+    for py in 0..H {
+        for px in 0..W {
+            let (u, v) = ((px as f32 + 0.5) / H as f32, (py as f32 + 0.5) / H as f32);
+            let c = &mut film[(py * W + px) as usize];
+            if shot.dust > 0.0 {
+                let n = fbm(u * 4.0 + 8.0, v * 6.0 + 8.0, shot.seed + 90);
+                let k = step(0.52, 1.0, v + 0.9 * (n - 0.5)) * shot.dust;
+                let tone = mix(scaled(air.horizon, 0.40), scaled(air.key, 0.16), n);
+                *c = mix(*c, tone, k);
+            }
+            for &(x, y, r, tint) in &shot.flares {
+                let d = ((u - x).powi(2) + (v - y).powi(2)).sqrt() / r;
+                let spike = (1.0 - ((u - x).abs().min((v - y).abs())) / (0.10 * r)).max(0.0);
+                let k = 1.7 * (-d * d * 9.0).exp() + 0.32 * (-d * 2.2).exp();
+                *c = plus(*c, tint, k + 0.7 * spike * (1.0 - d).max(0.0).powi(2));
+            }
+        }
+    }
+}
+
+/// Develops the film: bloom, the shoulder and toe of the emulsion, a dark
+/// edge, sharpening for the small size, and grain. Gives display colours.
+fn develop(film: &[Rgb], seed: i32) -> Vec<Rgb> {
+    let at = |v: &[Rgb], x: i32, y: i32| v[(y.clamp(0, H - 1) * W + x.clamp(0, W - 1)) as usize];
+    let hot: Vec<Rgb> = film
+        .iter()
+        .map(|c| c.map(|v| (v - 1.1).clamp(0.0, 3.0)))
+        .collect();
+    let mut tones = Vec::with_capacity(film.len());
+    for y in 0..H {
+        for x in 0..W {
+            let mut c = film[(y * W + x) as usize];
+            let (mut glare, mut all) = ([0.0; 3], 0.0);
+            for j in -5..=5 {
+                for i in -5..=5 {
+                    let k = (-((i * i + j * j) as f32) / 9.0).exp();
+                    glare = plus(glare, at(&hot, x + i, y + j), k);
+                    all += k;
+                }
+            }
+            c = plus(c, glare, 0.55 / all);
+            let (u, v) = ((x as f32 - 29.5) / 34.0, (y as f32 - 21.0) / 30.0);
+            c = scaled(c, 1.0 - 0.42 * step(0.55, 1.25, (u * u + v * v).sqrt()));
+            // A filmic curve, with more colour than life.
+            let l = 0.30 * c[0] + 0.59 * c[1] + 0.11 * c[2];
+            let c = c.map(|v| (l + (v - l) * 1.10).max(0.0) * 0.86);
+            tones.push(c.map(|x| {
+                let y = x * (2.51 * x + 0.03) / (x * (2.43 * x + 0.59) + 0.14);
+                y.clamp(0.0, 1.0).powf(1.0 / 2.15)
+            }));
+        }
+    }
+    let mut out = Vec::with_capacity(tones.len());
+    for y in 0..H {
+        for x in 0..W {
+            let c = at(&tones, x, y);
+            let mut soft = [0.0; 3];
+            for (i, j) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+                soft = plus(soft, at(&tones, x + i, y + j), 0.25);
+            }
+            let grain = 0.040 * (noise(x, y, seed + 7) - 0.5);
+            out.push([0, 1, 2].map(|k| (c[k] + 0.38 * (c[k] - soft[k]) + grain).clamp(0.0, 1.0)));
+        }
+    }
+    out
+}
+
+/// Lays the name over the foot of the picture and a bevel around it.
+fn caption(p: &mut [Rgb], name: &str) {
+    let mut name = name.trim_start_matches("The ").to_owned();
+    while tiny_width(&name) > 56 {
+        name.pop();
+    }
+    let mut ink = Picture::new(W, H);
+    if !name.is_empty() {
+        for y in 36..H {
+            let k = 1.0 - 0.74 * step(37.0, 42.0, y as f32);
+            for x in 0..W {
+                let i = (y * W + x) as usize;
+                p[i] = scaled(p[i], k);
+            }
+        }
+        tiny(&mut ink, (W - tiny_width(&name)) / 2, 41, &name, 1);
+    }
+    for y in 0..H {
+        for x in 0..W {
+            let i = (y * W + x) as usize;
+            if ink.get(x, y) != 0 {
+                p[i] = mix([1.0, 0.97, 0.88], [0.94, 0.76, 0.42], (y - 41) as f32 / 5.0);
+            } else if ink.get(x - 1, y - 1) != 0 || ink.get(x, y - 1) != 0 || ink.get(x - 1, y) != 0
+            {
+                p[i] = [0.0; 3];
+            }
+            if x == 0 || y == 0 {
+                p[i] = mix(p[i], [0.80, 0.82, 0.84], 0.42);
+            } else if x == W - 1 || y == H - 1 {
+                p[i] = scaled(p[i], 0.35);
+            }
+        }
+    }
+}
+
+/// Takes a picture of a star.
+fn take(star: &Star, shot: &Shot, name: &str) -> Vec<Rgb> {
+    let mut f = film(star, shot);
+    veil(&mut f, shot);
+    let mut p = develop(&f, shot.seed);
+    caption(&mut p, name);
+    p
+}
+
+/// A number for a name, so that every picture has its own weather.
+fn seed_of(id: &str) -> i32 {
+    id.bytes().fold(7i32, |a, b| (a * 31 + i32::from(b)) % 9973)
+}
+
+/// The staging that a side favours; `k` picks among its moods.
+fn mood(style: Style, k: usize) -> Shot {
+    let (sky, skyline) = match style {
+        Style::Meridian => [
+            (Sky::Dawn, Skyline::Towers),
+            (Sky::Storm, Skyline::Towers),
+            (Sky::High, Skyline::None),
+            (Sky::Night, Skyline::Towers),
+            (Sky::Dusk, Skyline::Hills),
+        ][k % 5],
+        Style::Kiln => [
+            (Sky::Dusk, Skyline::Works),
+            (Sky::Soot, Skyline::Ruins),
+            (Sky::Inferno, Skyline::Ruins),
+            (Sky::Soot, Skyline::Works),
+            (Sky::Storm, Skyline::Works),
+        ][k % 5],
+        Style::Choir => [
+            (Sky::Murk, Skyline::Spires),
+            (Sky::Verdigris, Skyline::Spires),
+            (Sky::Verdigris, Skyline::Ruins),
+            (Sky::Murk, Skyline::Ruins),
+            (Sky::Dusk, Skyline::Spires),
+        ][k % 5],
+    };
+    Shot {
+        sky,
+        floor: Floor::Earth,
+        skyline,
+        bearing: 0.60,
+        height: 0.015,
+        roll: 0.0,
+        tight: 1.0,
+        off: 2.5,
+        focus: None,
+        blasts: Vec::new(),
+        flares: Vec::new(),
+        paint: paint(style),
+        dust: 0.0,
+        bolt: 0,
+        seed: 0,
+    }
+}
+
+const WARM: Rgb = [3.0, 1.35, 0.32];
+
+/// The stage for a vehicle in its place `role` on its side's list.
+fn vehicle_shot(id: &str, style: Style, role: usize) -> Shot {
+    let mut s = mood(style, role);
+    s.seed = seed_of(id);
+    s.dust = 0.30;
+    s.tight = 1.16;
+    s.off = 1.55;
+    if role % 3 == 1 {
+        s.skyline = Skyline::Smoke;
+    } else if role % 5 == 3 {
+        s.skyline = Skyline::Hills;
+    }
+    // The camera leans, now to one side and now to the other.
+    s.roll = if role.is_multiple_of(2) {
+        0.085
+    } else {
+        -0.085
+    };
+    match role {
+        // The base on wheels and the harvester at work.
+        0 => {
+            s.bearing = 0.50;
+            s.tight = 1.24;
+            s.height = 0.0;
+        }
+        1 => {
+            s.height = 0.05;
+            s.dust = 0.45;
+        }
+        2 => {
+            s.bearing = 0.72;
+            s.height = 0.0;
+            s.tight = 1.22;
+            s.dust = 0.40;
+        }
+        // The main tank meets the camera at the height of its tracks.
+        3 => {
+            s.bearing = 0.46;
+            s.height = -0.005;
+            s.tight = 1.22;
+            s.blasts = vec![(1.02, 0.26, 0.34, 0.25), (0.14, 0.40, 0.17, 0.5)];
+        }
+        4 => {
+            s.bearing = 0.52;
+            s.tight = 1.28;
+            s.height = 0.0;
+            s.blasts = vec![(0.24, 0.17, 0.12, 0.35), (1.06, 0.13, 0.09, 0.15)];
+        }
+        5 => {
+            s.bearing = 0.56;
+            s.height = 0.02;
+            s.tight = 1.18;
+            s.blasts = vec![(0.20, 0.36, 0.28, 0.55)];
+        }
+        6..=8 => {
+            s.floor = Floor::Water;
+            s.bearing = if role == 8 { 0.34 } else { 0.55 };
+            s.height = if role == 8 { -0.02 } else { 0.02 };
+            s.skyline = Skyline::None;
+            s.dust = 0.0;
+            if role == 8 {
+                s.blasts = vec![(1.05, 0.32, 0.26, 0.45)];
+            }
+        }
+        _ => {
+            s.floor = Floor::None;
+            s.skyline = Skyline::None;
+            s.dust = 0.0;
+            s.tight = 1.25;
+            // Seen from below and ahead, coming in.
+            s.height = if role == 9 { 0.42 } else { 0.24 };
+            s.bearing = if role == 9 { 0.42 } else { 0.55 };
+            s.roll = if role == 9 { 0.38 } else { 0.24 };
+            // Cold paint against a warm sky, and warm against a cold one.
+            if role == 9 && style != Style::Choir {
+                s.sky = if style == Style::Meridian {
+                    Sky::Dusk
+                } else {
+                    Sky::Storm
+                };
+            }
+            // Flak bursts hang in the clouds around it.
+            let q = |k: i32| noise(s.seed, k, 6);
+            s.blasts = vec![
+                (0.06 + 0.2 * q(1), 0.14 + 0.1 * q(2), 0.20, 1.25),
+                (1.08 + 0.1 * q(3), 0.10 + 0.5 * q(4), 0.17, 1.05),
+            ];
+            if style == Style::Kiln {
+                s.blasts.push((0.18, 0.62, 0.26, 0.40));
+            }
+        }
+    }
+    s
+}
+
+/// The stage for a building.
+fn building_shot(id: &str, style: Style, k: usize) -> Shot {
+    let mut s = mood(style, k * 3 + 1);
+    s.seed = seed_of(id);
+    s.floor = if style == Style::Meridian {
+        Floor::Deck
+    } else {
+        Floor::Earth
+    };
+    // From below and never quite level, first from one side and then from
+    // the other.
+    s.bearing = [0.80, 0.62, 0.96][k % 3];
+    s.off = 1.45;
+    s.roll = [0.08, -0.10, 0.12, -0.07][k % 4];
+    s.skyline = [s.skyline, Skyline::Hills, s.skyline, Skyline::Smoke][k % 4];
+    // Smoke stands over the horizon.
+    let q = |k: i32| noise(s.seed, k, 5);
+    s.blasts = vec![
+        (
+            0.05 + 0.25 * q(1),
+            0.30 + 0.1 * q(2),
+            0.16 + 0.12 * q(3),
+            0.80 + 0.35 * q(4),
+        ),
+        (
+            0.98 + 0.25 * q(5),
+            0.26 + 0.1 * q(6),
+            0.14 + 0.14 * q(7),
+            0.35 + 0.8 * q(8),
+        ),
+    ];
+    // Not every place is under fire, nor from both sides.
+    match k % 4 {
+        0 => drop(s.blasts.remove(0)),
+        1 => drop(s.blasts.remove(1)),
+        3 => s.blasts.clear(),
+        _ => {}
+    }
+    s
+}
+
+/// The superweapons: each is a scene of its own.
+fn power(name: &str) -> (Star, Shot) {
+    const CHROME: Mat = mat(0.62, 0.65, 0.67).metal(1.0);
+    const IRON: Mat = mat(0.29, 0.28, 0.27).metal(0.8);
+    const BRASS: Mat = mat(0.56, 0.43, 0.21).metal(1.0);
+    const COPPER: Mat = mat(0.46, 0.25, 0.14).metal(0.9);
+    let mut m = Model::new();
+    let up = V(0.0, 0.0, 1.0);
+    let style = match name {
+        "HaloStorm" | "AegisDome" => Style::Meridian,
+        "FurnaceRocket" | "SlagPlating" => Style::Kiln,
+        _ => Style::Choir,
+    };
+    let mut s = mood(style, 0);
+    s.seed = seed_of(name);
+    match name {
+        "HaloStorm" => {
+            // A ring of light comes down on a city.
+            for i in 0..7 {
+                let a = i as f32 * 0.9;
+                let r = 0.35 + 0.55 * noise(i, 1, 4);
+                let h = 0.5 + 0.9 * noise(i, 2, 4);
+                m.slab(
+                    V(r * a.cos() - 0.11, r * a.sin() - 0.11, 0.0),
+                    V(0.22, 0.22, h),
+                    mat(0.10, 0.12, 0.16),
+                );
+            }
+            let cyan = glow(0.45, 0.95, 1.0);
+            let (x, y) = (V(1.0, 0.0, 0.0), V(0.0, 1.0, 0.0));
+            ring(&mut m, V(0.0, 0.0, 2.15), (x, y), 1.15, 0.055, cyan);
+            ring(&mut m, V(0.0, 0.0, 2.30), (x, y), 0.80, 0.030, cyan);
+            m.cone(
+                V(0.0, 0.0, 0.0),
+                V(0.0, 0.0, 2.3),
+                0.10,
+                0.05,
+                glow(0.8, 1.0, 1.0),
+            );
+            s.sky = Sky::Storm;
+            s.skyline = Skyline::Towers;
+            s.floor = Floor::Deck;
+            s.height = -0.02;
+            s.bolt = 5;
+            s.flares = vec![(0.625, 0.80, 0.42, [0.25, 0.8, 1.2])];
+        }
+        "AegisDome" => {
+            m = Role::Lab.model(Style::Meridian, 0.1);
+            if let Some((lo, hi)) = m.bounds() {
+                m = m.at(V(-(lo.0 + hi.0) / 2.0, -(lo.1 + hi.1) / 2.0, 0.0));
+            }
+            // Meridians and parallels of light around it.
+            let cyan = glow(0.30, 0.85, 1.0);
+            let r = 1.55;
+            for i in 0..4 {
+                let a = i as f32 * PI / 4.0;
+                ring(
+                    &mut m,
+                    V(0.0, 0.0, 0.0),
+                    (V(a.cos(), a.sin(), 0.0), up),
+                    r,
+                    0.018,
+                    cyan,
+                );
+            }
+            for k in [0.0f32, 0.42, 0.84] {
+                let c = V(0.0, 0.0, r * k.sin());
+                ring(
+                    &mut m,
+                    c,
+                    (V(1.0, 0.0, 0.0), V(0.0, 1.0, 0.0)),
+                    r * k.cos(),
+                    0.018,
+                    cyan,
+                );
+            }
+            s.sky = Sky::Night;
+            s.floor = Floor::Deck;
+            s.bearing = 0.8;
+            s.height = 0.18;
+            s.blasts = vec![(0.10, 0.30, 0.20, 0.25), (1.14, 0.24, 0.22, 0.35)];
+            s.flares = vec![(0.625, 0.10, 0.30, [0.08, 0.35, 0.6])];
+        }
+        "FurnaceRocket" => {
+            // It leaves the launch pit straight past the camera.
+            let paint = crate::solid::HOUSE.with(crate::solid::Pattern::Hull(0.30));
+            m.rod(V(0.0, 0.0, 0.4), V(0.0, 0.0, 2.3), 0.36, paint);
+            m.cone(V(0.0, 0.0, 2.3), V(0.0, 0.0, 3.1), 0.36, 0.02, IRON);
+            m.rod(V(0.0, 0.0, 2.24), V(0.0, 0.0, 2.34), 0.39, CHROME);
+            m.rod(V(0.0, 0.0, 0.95), V(0.0, 0.0, 1.10), 0.385, IRON);
+            m.cone(V(0.0, 0.0, 0.05), V(0.0, 0.0, 0.42), 0.34, 0.24, IRON);
+            m.rod(
+                V(0.0, 0.0, 0.0),
+                V(0.0, 0.0, 0.06),
+                0.27,
+                glow(1.0, 0.8, 0.35),
+            );
+            for i in 0..4 {
+                let a = i as f32 * PI / 2.0 + 0.5;
+                let mut fin = Model::new();
+                fin.taper(
+                    V(0.30, -0.035, 0.12),
+                    V(0.50, 0.07, 0.95),
+                    [0.0, 0.48, 0.0, 0.0],
+                    IRON,
+                );
+                m.add(&fin.yaw(a));
+            }
+            s.sky = Sky::Inferno;
+            s.floor = Floor::None;
+            s.skyline = Skyline::Works;
+            s.height = -0.30;
+            s.bearing = 0.4;
+            s.tight = 1.30;
+            s.blasts = vec![(0.30, 0.92, 0.42, 0.20), (0.96, 0.90, 0.40, 0.30)];
+            s.flares = vec![(0.62, 0.84, 0.60, WARM)];
+        }
+        "SlagPlating" => {
+            // A tank with its new skin still running.
+            let m0 = units::craft("KIANVIL").whole();
+            m.add(&m0);
+            for i in 0..34 {
+                let q = |k: i32| noise(i, k, 19);
+                let from = V(q(1) * 1.5 - 0.75, q(2) * 0.9 - 0.45, 3.0);
+                let balls = m0.balls();
+                if let Some((t, _, _)) = m0.trace(&balls, from, V(0.0, 0.0, -1.0)) {
+                    let p = from - V(0.0, 0.0, t);
+                    let r = 0.035 + 0.045 * q(3);
+                    m.ball(p, V(r * 1.5, r * 1.2, r * 0.5), glow(1.0, 0.42, 0.08));
+                }
+            }
+            s.sky = Sky::Inferno;
+            s.height = 0.12;
+            s.bearing = 0.5;
+            s.tight = 1.08;
+            s.blasts = vec![(0.62, 0.20, 0.42, 0.30)];
+            s.flares = Vec::new();
+        }
+        "GrandChorus" => {
+            // The organ speaks: rings of sound leave its great horns.
+            for (y, z, r) in [(0.0, 1.05, 0.62), (-0.95, 0.75, 0.42), (0.95, 0.75, 0.42)] {
+                m.cone(V(-1.0, y * 0.5, 0.2), V(-0.35, y, z), 0.10, 0.16, BRASS);
+                m.cone(V(-0.40, y, z), V(0.25, y * 1.05, z), 0.14, r, BRASS);
+                m.rod(V(0.23, y * 1.05, z), V(0.27, y * 1.05, z), r + 0.04, COPPER);
+                m.rod(
+                    V(0.26, y * 1.05, z),
+                    V(0.285, y * 1.05, z),
+                    r * 0.86,
+                    soft(0.02, 0.03, 0.02),
+                );
+                m.ball(
+                    V(0.27, y * 1.05, z),
+                    V(0.10, r * 0.30, r * 0.30),
+                    glow(0.45, 1.0, 0.30),
+                );
+            }
+            for i in 0..3 {
+                let k = i as f32;
+                ring(
+                    &mut m,
+                    V(0.55 + 0.42 * k, 0.0, 1.05),
+                    (V(0.0, 1.0, 0.0), up),
+                    0.74 + 0.20 * k,
+                    0.020,
+                    glow(0.55, 1.0, 0.35),
+                );
+            }
+            s.sky = Sky::Murk;
+            s.skyline = Skyline::Spires;
+            s.bearing = 0.42;
+            s.height = -0.03;
+            s.tight = 1.25;
+            s.bolt = 0;
+            s.flares = vec![(0.62, 0.42, 0.34, [0.08, 0.35, 0.08])];
+        }
+        _ => {
+            // Far Whisper: a great ear of copper turned to the pale disc.
+            m.cone(
+                V(0.0, 0.0, 0.0),
+                V(0.0, 0.0, 0.9),
+                0.42,
+                0.24,
+                mat(0.18, 0.31, 0.28),
+            );
+            m.rod(V(0.0, 0.0, 0.84), V(0.0, 0.0, 0.94), 0.32, BRASS);
+            let d = V(0.55, -0.55, 0.62).unit();
+            let c = V(0.0, 0.0, 1.05);
+            m.ball(c, V(0.24, 0.24, 0.24), BRASS);
+            for (a, b, r0, r1) in [
+                (0.1, 0.55, 0.10, 0.22),
+                (0.5, 0.9, 0.20, 0.50),
+                (0.88, 1.12, 0.48, 0.92),
+            ] {
+                m.cone(c + d.times(a), c + d.times(b), r0, r1, COPPER);
+            }
+            m.rod(c + d.times(1.11), c + d.times(1.14), 0.97, BRASS);
+            m.rod(
+                c + d.times(1.135),
+                c + d.times(1.15),
+                0.84,
+                soft(0.02, 0.05, 0.03),
+            );
+            m.ball(
+                c + d.times(1.12),
+                V(0.30, 0.30, 0.30),
+                glow(0.45, 1.0, 0.30),
+            );
+            s.sky = Sky::Verdigris;
+            s.skyline = Skyline::Ruins;
+            s.bearing = -0.25;
+            s.height = -0.04;
+            s.tight = 1.10;
+        }
+    }
+    (
+        Star {
+            model: m,
+            flesh: None,
+        },
+        s,
+    )
+}
+
+/// A piece of a side's wall, seen along its length.
+fn wall(style: Style) -> Model {
+    let mut m = Model::new();
+    let k = style.look();
+    for i in 0..4 {
+        let y = i as f32 * 0.5;
+        match style {
+            Style::Meridian => {
+                m.wedge(V(-0.10, y, 0.0), V(0.20, 0.5, 0.40), 0.04, 0.0, k.wall);
+                m.wedge(
+                    V(-0.14, y - 0.06, 0.0),
+                    V(0.28, 0.12, 0.58),
+                    0.05,
+                    0.0,
+                    crate::solid::HOUSE,
+                );
+                m.rod(V(0.09, y, 0.30), V(0.09, y + 0.5, 0.30), 0.022, k.light);
+            }
+            Style::Kiln => {
+                m.slab(V(-0.1, y, 0.0), V(0.2, 0.5, 0.42), k.wall);
+                m.slab(V(-0.14, y, 0.0), V(0.28, 0.2, 0.54), k.wall);
+                m.slab(
+                    V(-0.16, y - 0.02, 0.50),
+                    V(0.32, 0.24, 0.07),
+                    crate::solid::HOUSE,
+                );
+            }
+            Style::Choir => {
+                m.rod(V(0.0, y, 0.08), V(0.0, y + 0.5, 0.08), 0.10, k.wall);
+                for j in 0..3 {
+                    let z = y + j as f32 * 0.17;
+                    m.cone(V(0.0, z, 0.0), V(0.10, z, 0.66), 0.06, 0.008, k.trim);
+                }
+                m.rod(
+                    V(0.02, y, 0.32),
+                    V(0.02, y + 0.5, 0.32),
+                    0.028,
+                    crate::solid::HOUSE,
+                );
+            }
+        }
+    }
+    m
+}
+
+/// Something to photograph.
+enum Job {
+    Building(usize, Role, usize),
+    Wall(usize),
+    Soldier(&'static str),
+    Vehicle(&'static str, usize, usize),
+    Power(String),
+    Blank,
+}
+
+fn shoot(id: &str, job: &Job) -> Vec<Rgb> {
+    let side = |i: usize| SIDES[i].2;
+    match job {
+        Job::Building(s, role, k) => {
+            let st = side(*s);
+            let mut m = role.model(st, 0.1);
+            // A gun post shows its gun, which the game draws as a unit.
+            let gun = match role {
+                Role::Gun => Some(format!("{}TURR", SIDES[*s].0)),
+                Role::Flak => Some(format!("{}FLAKT", SIDES[*s].0)),
+                _ => None,
+            };
+            let mut shot = building_shot(id, st, *k);
+            if let Some(g) = gun {
+                let gun = units::craft(&g).whole().yaw(0.42);
+                let z = |m: &Model, top: bool| {
+                    m.bounds().map_or(0.0, |b| if top { b.1.2 } else { b.0.2 })
+                };
+                m.add(&gun.at(V(0.0, 0.0, z(&m, true) - z(&gun, false) - 0.05)));
+                shot.blasts = vec![(1.02, 0.20, 0.16, 0.3)];
+            }
+            // Pads, pits and harbours show what they are for.
+            let guest = |place: usize, at: V, yaw: f32| {
+                let mut mine = units::IDS.iter().filter(|u| u.starts_with(SIDES[*s].0));
+                mine.nth(place).map(|u| {
+                    let c = units::craft(u).whole().yaw(yaw);
+                    let low = c.bounds().map_or(0.0, |b| b.0.2);
+                    c.at(at - V(0.0, 0.0, low))
+                })
+            };
+            let on = match role {
+                Role::Pad => guest(10, V(1.0, 1.0, 0.75), 0.55),
+                Role::Depot => guest(3, V(1.5, 1.5, 0.16), 0.35),
+                Role::Dock => guest(7, V(2.15, 1.75, 0.0), 0.80),
+                _ => None,
+            };
+            // The camera lies on the ground and looks up at what matters.
+            let (lo, hi) = m.bounds().unwrap_or((V(0.0, 0.0, 0.0), V(1.0, 1.0, 1.0)));
+            let (tall, long) = (hi.2, (hi - lo).len() * 0.62);
+            let look = |z: f32| {
+                ((z - tall / 2.0) / (shot.off * long))
+                    .clamp(-0.9, 0.9)
+                    .asin()
+            };
+            shot.height = look(0.16 * long.min(1.6 * tall));
+            shot.tight = 1.12;
+            shot.focus = Some((lo - V(1.0, 1.0, 1.0), hi + V(1.0, 1.0, 1.0)));
+            if let Some((a, _)) = shot.focus.as_mut() {
+                // Its foot may leave the frame.
+                a.2 = 0.22 * tall;
+                // At a gun post the gun is what counts.
+                if matches!(role, Role::Gun | Role::Flak) {
+                    a.2 = 0.42 * tall;
+                    shot.height = look(0.42 * tall);
+                }
+            }
+            if let Some(g) = on {
+                // A craft on the pad is the star, and the pad its stage.
+                if let Some((a, b)) = g.bounds() {
+                    let room = (b - a).times(0.06);
+                    shot.focus = Some((a - room, b + room));
+                    shot.tight = if *role == Role::Pad { 1.0 } else { 1.22 };
+                    if let (Role::Pad, Some((f, _))) = (role, shot.focus.as_mut()) {
+                        f.2 = 0.12;
+                    }
+                    shot.height = match role {
+                        // It has just left the deck, over the camera's head.
+                        Role::Pad => look(0.75 * a.2),
+                        Role::Dock => look(0.45 * b.2),
+                        _ => look(b.2 * 0.75),
+                    };
+                }
+                m.add(&g);
+            }
+            match role {
+                Role::Gun | Role::Flak => shot.tight = 1.02,
+                _ => {}
+            }
+            if (*role == Role::Pad || *k % 3 == 0) && st == Style::Kiln {
+                shot.sky = Sky::Storm;
+            }
+            take(
+                &Star {
+                    model: m,
+                    flesh: None,
+                },
+                &shot,
+                rules::name_of(id),
+            )
+        }
+        Job::Wall(s) => {
+            let mut shot = building_shot(id, side(*s), 2);
+            shot.bearing = 0.95;
+            shot.height = 0.16;
+            shot.tight = 1.25;
+            let star = Star {
+                model: wall(side(*s)),
+                flesh: None,
+            };
+            take(&star, &shot, rules::name_of(id))
+        }
+        Job::Soldier(who) => {
+            let s = SIDES.iter().position(|s| who.starts_with(s.0)).unwrap_or(0);
+            let (star, look) = portrait::sit(who);
+            let mut shot = mood(side(s), look.mood);
+            shot.seed = seed_of(id);
+            shot.floor = Floor::None;
+            shot.bearing = look.bearing;
+            shot.height = look.height;
+            shot.roll = look.roll;
+            shot.tight = 0.0;
+            shot.blasts = look.blasts.to_vec();
+            shot.flares = look.flares.to_vec();
+            shot.skyline = Skyline::None;
+            take(&star, &shot, rules::name_of(who))
+        }
+        Job::Vehicle(who, s, role) => {
+            let star = Star {
+                model: units::craft(who).whole(),
+                flesh: None,
+            };
+            take(
+                &star,
+                &vehicle_shot(who, side(*s), *role),
+                rules::name_of(who),
+            )
+        }
+        Job::Power(name) => {
+            let (star, shot) = power(name);
+            take(&star, &shot, rules::name_of(name))
+        }
+        Job::Blank => {
+            let mut p = vec![[0.16, 0.17, 0.18]; (W * H) as usize];
+            for (i, c) in p.iter_mut().enumerate() {
+                let (x, y) = (i as i32 % W, i as i32 / W);
+                *c = scaled(*c, 0.7 + 0.5 * noise(0, y, 3) + 0.10 * noise(x, y, 4));
+            }
+            caption(&mut p, "");
+            p
+        }
+    }
+}
+
+/// The icons and the palette they share.
+pub struct Gallery {
+    /// The colours, by index.
+    pub colours: [Rgb; 256],
+    /// File name and picture of each icon.
+    pub icons: Vec<(String, Picture)>,
+}
+
+/// Every icon, taken once.
+pub fn gallery() -> &'static Gallery {
+    static GALLERY: OnceLock<Gallery> = OnceLock::new();
+    GALLERY.get_or_init(|| {
+        let mut jobs: Vec<(String, Job)> = Vec::new();
+        for (i, (id, s, role)) in rules::side_buildings().into_iter().enumerate() {
+            jobs.push((id, Job::Building(s, role, i % 16)));
+        }
+        for (i, s) in SIDES.iter().enumerate() {
+            jobs.push((format!("{}WALL", s.0), Job::Wall(i)));
+        }
+        for id in crate::infantry::IDS {
+            if !id.starts_with("CV") {
+                jobs.push((id.to_owned(), Job::Soldier(id)));
+            }
+        }
+        for (i, s) in SIDES.iter().enumerate() {
+            let mine = units::IDS
+                .iter()
+                .filter(|u| u.starts_with(s.0) && rules::name_of(u) != "?");
+            for (role, id) in mine.enumerate() {
+                jobs.push(((*id).to_owned(), Job::Vehicle(id, i, role)));
+            }
+        }
+        for j in &mut jobs {
+            j.0.push_str("IC");
+        }
+        for (name, file) in rules::super_icons() {
+            jobs.push((file, Job::Power(name)));
+        }
+        jobs.push(("XXICON".into(), Job::Blank));
+        // The pictures do not depend on each other, so any thread may take
+        // any of them; the results keep the order of the list.
+        let threads = std::thread::available_parallelism().map_or(1, usize::from);
+        let shots: Vec<Vec<Rgb>> = std::thread::scope(|scope| {
+            let hands: Vec<_> = (0..threads)
+                .map(|t| {
+                    let jobs = &jobs;
+                    scope.spawn(move || {
+                        let mine = jobs.iter().skip(t).step_by(threads);
+                        mine.map(|(id, j)| shoot(id.trim_end_matches("IC"), j))
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            let mut piles: Vec<_> = hands
+                .into_iter()
+                .map(|h| h.join().expect("a camera thread").into_iter())
+                .collect();
+            (0..jobs.len())
+                .map(|i| piles[i % threads].next().expect("a picture for every job"))
+                .collect()
+        });
+        let colours = fit(&shots);
+        let icons = jobs
+            .into_iter()
+            .zip(&shots)
+            .map(|((id, _), s)| (id, reduce(s, &colours)))
+            .collect();
+        Gallery { colours, icons }
+    })
+}
+
+/// The first index that pictures may use: 0 is transparent and 1 is kept
+/// free, as in the other palettes.
+const FIRST: usize = 2;
+
+/// How far apart two colours look.
+fn gap(a: Rgb, b: Rgb) -> f32 {
+    let d = [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+    let l = 0.30 * d[0] + 0.59 * d[1] + 0.11 * d[2];
+    0.6 * d[0] * d[0] + 0.8 * d[1] * d[1] + 0.5 * d[2] * d[2] + 1.5 * l * l
+}
+
+/// Fits the palette to all pictures: boxes of colours are cut in two until
+/// there are enough, then each colour moves to the middle of what it stands
+/// for.
+fn fit(shots: &[Vec<Rgb>]) -> [Rgb; 256] {
+    // Pool the colours in a grid of five bits a component.
+    let mut pool = vec![([0.0f64; 3], 0.0f64); 1 << 15];
+    for c in shots.iter().flatten() {
+        let q = c.map(|v| (v * 31.0 + 0.5) as usize);
+        let e = &mut pool[(q[0] << 10) | (q[1] << 5) | q[2]];
+        for (all, v) in e.0.iter_mut().zip(c) {
+            *all += f64::from(*v);
+        }
+        e.1 += 1.0;
+    }
+    let mut pool: Vec<(Rgb, f32)> = pool
+        .into_iter()
+        .filter(|e| e.1 > 0.0)
+        // Rare colours count for more than their share: they are the lamps.
+        .map(|e| (e.0.map(|v| (v / e.1) as f32), (e.1 as f32).powf(0.62)))
+        .collect();
+    let mut boxes = vec![(0, pool.len())];
+    while boxes.len() < 256 - FIRST {
+        // Cut the box with the widest spread.
+        let spread = |&(a, b): &(usize, usize)| {
+            let mut best = (0.0f32, 0);
+            for k in 0..3 {
+                let w: f32 = pool[a..b].iter().map(|p| p.1).sum();
+                let mean = pool[a..b].iter().map(|p| p.0[k] * p.1).sum::<f32>() / w;
+                let v: f32 = pool[a..b]
+                    .iter()
+                    .map(|p| (p.0[k] - mean).powi(2) * p.1)
+                    .sum();
+                if v > best.0 {
+                    best = (v, k);
+                }
+            }
+            best
+        };
+        let Some((i, (v, k))) = boxes
+            .iter()
+            .map(spread)
+            .enumerate()
+            .max_by(|a, b| a.1.0.total_cmp(&b.1.0))
+        else {
+            break;
+        };
+        if v <= 0.0 {
+            break;
+        }
+        let (a, b) = boxes[i];
+        pool[a..b].sort_by(|x, y| x.0[k].total_cmp(&y.0[k]));
+        let half: f32 = pool[a..b].iter().map(|p| p.1).sum::<f32>() / 2.0;
+        let (mut sum, mut cut) = (0.0, a);
+        while cut < b - 1 && (cut == a || sum < half) {
+            sum += pool[cut].1;
+            cut += 1;
+        }
+        boxes[i] = (a, cut);
+        boxes.push((cut, b));
+    }
+    let mut out = [[0.0f32; 3]; 256];
+    for round in 0..7 {
+        let mut sums = vec![([0.0f32; 3], 0.0f32); 256];
+        if round == 0 {
+            for (i, &(a, b)) in boxes.iter().enumerate() {
+                for p in &pool[a..b] {
+                    sums[FIRST + i].0 = plus(sums[FIRST + i].0, p.0, p.1);
+                    sums[FIRST + i].1 += p.1;
+                }
+            }
+        } else {
+            for p in &pool {
+                let i = nearest(p.0, &out);
+                sums[i].0 = plus(sums[i].0, p.0, p.1);
+                sums[i].1 += p.1;
+            }
+        }
+        for (o, s) in out.iter_mut().zip(&sums).skip(FIRST) {
+            if s.1 > 0.0 {
+                *o = scaled(s.0, 1.0 / s.1);
+            }
+        }
+    }
+    // What the file can hold: six bits a component.
+    out.map(|c| c.map(|v| (v * 63.0).round() / 63.0))
+}
+
+fn nearest(c: Rgb, among: &[Rgb; 256]) -> usize {
+    let mut best = (f32::MAX, FIRST);
+    for (i, &p) in among.iter().enumerate().skip(FIRST) {
+        let d = gap(c, p);
+        if d < best.0 {
+            best = (d, i);
+        }
+    }
+    best.1
+}
+
+/// A picture in the shared colours, with the finest of dithers.
+fn reduce(shot: &[Rgb], colours: &[Rgb; 256]) -> Picture {
+    const BAYER: [f32; 16] = [
+        0.0, 8.0, 2.0, 10.0, 12.0, 4.0, 14.0, 6.0, 3.0, 11.0, 1.0, 9.0, 15.0, 7.0, 13.0, 5.0,
+    ];
+    let mut p = Picture::new(W, H);
+    for y in 0..H {
+        for x in 0..W {
+            let k = (BAYER[((x & 3) + 4 * (y & 3)) as usize] / 15.0 - 0.5) * 0.020;
+            let c = shot[(y * W + x) as usize].map(|v| (v + k).clamp(0.0, 1.0));
+            p.set(x, y, nearest(c, colours) as u8);
+        }
+    }
+    p
+}
+
+/// The palette file of the icons.
+pub fn palette_file() -> Vec<u8> {
+    let mut p = Palette {
+        colors: [Rgb8::new(0, 0, 0); 256],
+    };
+    for (o, c) in p.colors.iter_mut().zip(&gallery().colours) {
+        let v = c.map(|v| (v * 255.0).round() as u8);
+        *o = Rgb8::new(v[0], v[1], v[2]);
+    }
+    Palette6::from_palette(&p).write()
+}

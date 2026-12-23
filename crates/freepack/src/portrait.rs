@@ -1,0 +1,1427 @@
+//! The soldiers' portraits: heads and busts for the sidebar icons.
+//!
+//! Faces are sculpted from a distance field, whose parts melt into each
+//! other as flesh does; helmets, armour and weapons are ordinary models.
+//! One unit is about the height of a face; x points ahead, y to the left and
+//! z up, with the middle of the head at the origin.
+
+use std::f32::consts::TAU;
+
+use crate::buildings::{limb, ring};
+use crate::cameo::Star;
+use crate::palette::Rgb;
+use crate::solid::{HOUSE, Mat, Model, Pattern, V, glow, mat, smooth, soft};
+
+const PAINT: Mat = HOUSE.metal(0.35);
+const STEEL: Mat = mat(0.46, 0.50, 0.53).metal(0.85);
+const GUNMETAL: Mat = mat(0.20, 0.21, 0.23).metal(1.0);
+const CHROME: Mat = mat(0.66, 0.69, 0.72).metal(1.0);
+const IRON: Mat = mat(0.30, 0.29, 0.28).metal(0.8);
+const BRASS: Mat = mat(0.60, 0.46, 0.22).metal(1.0);
+const COPPER: Mat = mat(0.50, 0.27, 0.15).metal(0.9);
+const PATINA: Mat = mat(0.20, 0.34, 0.31).metal(0.6);
+const CYAN: Mat = glow(0.35, 0.92, 1.0);
+const EMBER: Mat = glow(1.0, 0.50, 0.12);
+const SAP: Mat = glow(0.38, 0.86, 0.22);
+const NAVY: Mat = soft(0.22, 0.28, 0.35);
+const COAT: Mat = soft(0.38, 0.28, 0.19);
+const HIDE: Mat = soft(0.46, 0.34, 0.22);
+const OCHRE: Mat = soft(0.66, 0.47, 0.18);
+const SLIME: Mat = soft(0.14, 0.22, 0.18).metal(0.35);
+const RUBBER: Mat = soft(0.13, 0.13, 0.13).metal(0.30);
+const SOOT: Mat = soft(0.12, 0.11, 0.11);
+
+/// How a portrait is staged.
+pub struct Look {
+    /// Which of the side's moods the sky has.
+    pub mood: usize,
+    /// The camera's bearing from straight ahead.
+    pub bearing: f32,
+    /// Its height, negative from below.
+    pub height: f32,
+    /// How far the camera leans.
+    pub roll: f32,
+    /// Explosions behind.
+    pub blasts: &'static [(f32, f32, f32, f32)],
+    /// Glare in front.
+    pub flares: &'static [(f32, f32, f32, Rgb)],
+}
+
+/// What covers a head.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Hat {
+    None,
+    /// A deep round shell with a brow and neck guard.
+    Shell,
+    /// A flat-brimmed pot.
+    Pot,
+    /// A peaked cap.
+    Cap,
+}
+
+/// A face as a distance field.
+#[derive(Clone, Debug)]
+pub struct Flesh {
+    skin: Rgb,
+    hair: Rgb,
+    /// How broad the jaw is.
+    jaw: f32,
+    /// How wide the mouth is open.
+    shout: f32,
+    /// How far the brows are drawn together, and one of them raised.
+    scowl: f32,
+    /// Length of the beard; 0 is clean.
+    beard: f32,
+    moustache: bool,
+    /// Length of the hair; 0 is cropped.
+    mane: f32,
+    hat: Hat,
+    shell: Mat,
+    iris: Rgb,
+    /// Size of the nose.
+    nose: f32,
+    /// How full the cheeks are.
+    fat: f32,
+    /// How deep age has cut.
+    age: f32,
+    /// How broad and how long the whole head is.
+    build: (f32, f32),
+    /// Painted lips, dark lashes and large eyes.
+    glamour: bool,
+}
+
+fn melt(a: f32, b: f32, k: f32) -> f32 {
+    let h = (k - (a - b).abs()).max(0.0) / k;
+    a.min(b) - h * h * k * 0.25
+}
+fn carve(a: f32, b: f32, k: f32) -> f32 {
+    -melt(-a, b, k)
+}
+fn egg(p: V, c: V, r: V) -> f32 {
+    let p = p - c;
+    let a = V(p.0 / r.0, p.1 / r.1, p.2 / r.2).len();
+    let b = V(p.0 / (r.0 * r.0), p.1 / (r.1 * r.1), p.2 / (r.2 * r.2)).len();
+    if b < 1e-6 {
+        -r.2.min(r.1)
+    } else {
+        a * (a - 1.0) / b
+    }
+}
+fn bone(p: V, a: V, b: V, r0: f32, r1: f32) -> f32 {
+    let (pa, ba) = (p - a, b - a);
+    let h = (pa.dot(ba) / ba.dot(ba)).clamp(0.0, 1.0);
+    (pa - ba.times(h)).len() - (r0 + (r1 - r0) * h)
+}
+
+/// The parts that a face shows.
+#[derive(Clone, Copy, PartialEq)]
+enum Part {
+    Skin,
+    Lip,
+    Eye,
+    Hair,
+    Brow,
+    Shell,
+    Trim,
+    Mouth,
+    Teeth,
+}
+
+impl Flesh {
+    fn field(&self, w: V) -> (f32, Part) {
+        let (wide, long) = self.build;
+        let (d, part) = self.shape(V(w.0, w.1 / wide, w.2 / long));
+        (d * wide.min(long).min(1.0), part)
+    }
+
+    /// The face before it is stretched to its build.
+    fn shape(&self, w: V) -> (f32, Part) {
+        let glam = self.glamour;
+        let p = V(w.0, w.1.abs(), w.2);
+        let v = |x: f32, y: f32, z: f32| V(x, y, z);
+        // Skull, muzzle, jaw and cheekbones.
+        let mut d = egg(p, v(-0.06, 0.0, 0.26), v(0.78, 0.60, 0.70));
+        d = melt(d, egg(p, v(0.20, 0.0, -0.22), v(0.50, 0.44, 0.60)), 0.22);
+        d = melt(
+            d,
+            egg(p, v(0.36, 0.0, -0.70), v(0.26, 0.25 * self.jaw, 0.17)),
+            0.22,
+        );
+        d = melt(
+            d,
+            bone(
+                p,
+                v(0.02, 0.44 * self.jaw, -0.34),
+                v(0.34, 0.22 * self.jaw, -0.70),
+                0.13,
+                0.12,
+            ),
+            0.16,
+        );
+        d = melt(d, egg(p, v(0.46, 0.33, -0.13), v(0.16, 0.14, 0.12)), 0.14);
+        if self.fat > 0.0 {
+            let k = 0.6 + 0.5 * self.fat;
+            d = melt(
+                d,
+                egg(p, v(0.36, 0.33, -0.42), v(0.27 * k, 0.24 * k, 0.24 * k)),
+                0.14,
+            );
+            d = melt(
+                d,
+                egg(p, v(0.16, 0.0, -0.86), v(0.34, 0.36, 0.20 * k)),
+                0.16,
+            );
+        }
+        // The brow hangs lower toward the nose when it scowls.
+        let s = self.scowl;
+        d = melt(
+            d,
+            bone(
+                p,
+                v(0.665, 0.09, 0.165 - 0.045 * s),
+                v(0.52, 0.38, 0.19 + 0.05 * s),
+                if glam { 0.040 } else { 0.075 },
+                if glam { 0.035 } else { 0.060 },
+            ),
+            0.08,
+        );
+        d = carve(
+            d,
+            egg(p, v(0.735, 0.245, 0.02), v(0.14, 0.135, 0.095)),
+            0.07,
+        );
+        // Neck.
+        d = melt(
+            d,
+            bone(
+                p,
+                v(-0.18, 0.0, -0.40),
+                v(-0.30, 0.0, -1.5),
+                if glam { 0.29 } else { 0.40 },
+                if glam { 0.34 } else { 0.46 },
+            ),
+            0.16,
+        );
+        // Nose.
+        let nose = self.nose;
+        d = melt(
+            d,
+            bone(
+                p,
+                v(0.68, 0.0, 0.08),
+                v(0.79 + 0.14 * nose, 0.0, -0.22 - 0.05 * (nose - 1.0)),
+                0.050 * nose.min(1.1),
+                0.085 * nose,
+            ),
+            0.07,
+        );
+        d = melt(
+            d,
+            egg(
+                p,
+                v(0.75 + 0.08 * nose, 0.085 * nose, -0.245),
+                v(0.085, 0.06 * nose, 0.06 * nose),
+            ),
+            0.05,
+        );
+        // Folds beside the mouth, and with age across the brow and under
+        // the eyes.
+        if !glam {
+            let k = 0.010 + 0.022 * self.age;
+            let fold = bone(p, v(0.80, 0.16, -0.27), v(0.62, 0.27, -0.55), k, k);
+            d = carve(d, fold, 0.07);
+        }
+        if self.age > 0.5 {
+            for (a, b) in [
+                (v(0.74, 0.0, 0.31), v(0.60, 0.34, 0.33)),
+                (v(0.72, 0.0, 0.42), v(0.58, 0.32, 0.43)),
+                (v(0.70, 0.17, -0.12), v(0.60, 0.33, -0.10)),
+            ] {
+                d = carve(d, bone(p, a, b, 0.012, 0.010), 0.05);
+            }
+        }
+        let mut part = Part::Skin;
+        // Mouth.
+        let open = 0.018 + 0.15 * self.shout;
+        let mz = -0.475 - 0.05 * self.shout;
+        let full = if glam { 0.150 } else { 0.20 };
+        let lips = egg(p, v(0.655, 0.0, mz), v(0.125, full, 0.050 + open * 0.95));
+        if lips < d + 0.012 && lips < 0.03 {
+            part = Part::Lip;
+        }
+        d = melt(d, lips, 0.05);
+        let hole = egg(p, v(0.76, 0.0, mz), v(0.20, 0.82 * full, open));
+        if -hole > d {
+            d = -hole;
+            part = Part::Mouth;
+        }
+        if self.shout > 0.25 {
+            for (z, h) in [(mz + open * 0.80, 0.045), (mz - open * 0.86, 0.035)] {
+                let t = egg(p, v(0.615, 0.0, z), v(0.085, 0.145, h));
+                if t < d {
+                    d = t;
+                    part = Part::Teeth;
+                }
+            }
+        }
+        // Eyes under heavy lids.
+        let e = v(0.555, 0.245, 0.018);
+        let eye = (p - e).len() - if glam { 0.146 } else { 0.128 };
+        let slant = 0.32 * s;
+        let lid_top = p.2 - (0.062 - 0.035 * s + slant * (p.1 - 0.245));
+        let lid_low = -0.052 - p.2 + 0.10 * (p.1 - 0.245).abs();
+        let lids = ((p - e).len() - if glam { 0.166 } else { 0.150 }).max(-lid_top.max(lid_low));
+        if lids < d {
+            // Lashes line the upper lid.
+            part = if glam && lid_top < 0.026 && p.2 > 0.02 {
+                Part::Mouth
+            } else {
+                Part::Skin
+            };
+        }
+        d = melt(d, lids, 0.03);
+        if eye < d {
+            d = eye;
+            part = Part::Eye;
+        }
+        // Ears.
+        let ear = egg(p, v(-0.06, 0.60, -0.02), v(0.13, 0.060, 0.20));
+        d = melt(d, ear, 0.05);
+        // Brows, hair and beard lie on the skin with a ragged edge.
+        let mut hair = |h: f32| {
+            if h < d {
+                d = h;
+                part = Part::Hair;
+            }
+        };
+        let rough = if glam { 0.015 } else { 0.045 }
+            * (smooth(w.1 * 22.0 + 60.0, (w.2 - w.0) * 7.0 + 60.0, 5) - 0.5);
+        hair(
+            bone(
+                p,
+                v(0.735, 0.10, 0.175 - 0.055 * s),
+                v(0.590, 0.36, 0.235 + 0.045 * s),
+                if glam { 0.030 } else { 0.036 },
+                if glam { 0.016 } else { 0.026 },
+            ) + if glam { 0.0 } else { 0.3 * rough },
+        );
+        if glam && part == Part::Hair {
+            part = Part::Brow;
+        }
+        let mut hair = |h: f32| {
+            if h < d {
+                d = h;
+                part = Part::Hair;
+            }
+        };
+        if self.hat == Hat::None {
+            // Parted on one side, the hair sweeps over the other brow.
+            let sweep = if glam {
+                0.16 * step(-0.05, 0.40, -w.1)
+            } else {
+                0.0
+            };
+            let low = if glam { 0.40 } else { 0.46 };
+            let line = low + 0.10 * (p.1 * 4.0).cos() - (0.32 - p.0).max(0.0) * 0.85 - sweep;
+            let long = self.mane;
+            let cap = egg(
+                p,
+                v(-0.09, 0.0, 0.29),
+                v(0.84, 0.655 + 0.05 * long, 0.77 + 0.03 * long),
+            );
+            hair((cap + rough).max((line - p.2) * 0.7));
+            if long > 0.0 {
+                // It falls behind the ears and curls out at the shoulder.
+                let end = -0.20 - 0.55 * long;
+                let (a, b) = (v(-0.34, 0.44, 0.25), v(-0.40, 0.56, end));
+                hair(bone(p, a, b, 0.26, 0.17) + rough);
+                let curl = bone(p, b, v(-0.24, 0.78, end - 0.06), 0.17, 0.10);
+                hair(curl + rough);
+            }
+        } else {
+            // Cropped sides below the hat.
+            let side = egg(p, v(-0.10, 0.0, 0.20), v(0.80, 0.625, 0.74));
+            let front = p.0 - 0.10;
+            hair((side + rough).max(front).max(0.02 - p.2));
+        }
+        if self.beard > 0.0 {
+            let b = self.beard;
+            let c = melt(
+                egg(
+                    p,
+                    v(0.36, 0.0, -0.72 - 0.16 * b),
+                    v(0.34, 0.34, 0.22 + 0.30 * b),
+                ),
+                bone(p, v(0.04, 0.47, -0.10), v(0.24, 0.36, -0.62), 0.11, 0.17),
+                0.22,
+            );
+            // It leaves the mouth free.
+            hair(carve(c + 1.7 * rough, lips - 0.035, 0.04));
+        }
+        if self.moustache {
+            hair(
+                bone(
+                    p,
+                    v(0.800, 0.03, -0.365),
+                    v(0.600, 0.27, -0.46),
+                    0.058,
+                    0.028,
+                ) + 0.7 * rough,
+            );
+        }
+        // The hat.
+        let mut wear = |h: f32, what: Part| {
+            if h < d {
+                d = h;
+                part = what;
+            }
+        };
+        match self.hat {
+            Hat::None => {}
+            Hat::Shell => {
+                let outer = egg(p, v(-0.08, 0.0, 0.30), v(0.97, 0.80, 0.86));
+                // Cut high over the face and low over the neck.
+                let cut = 0.30 - 0.62 * step(0.42, -0.10, w.0);
+                wear(outer.max((cut - w.2) * 0.8), Part::Shell);
+                let rim = outer
+                    .max((w.2 - cut - 0.07) * 0.8)
+                    .max((cut - 0.02 - w.2) * 0.8)
+                    - 0.028;
+                wear(rim, Part::Trim);
+            }
+            Hat::Pot => {
+                let bowl = egg(p, v(-0.05, 0.0, 0.30), v(0.86, 0.74, 0.80)).max(0.30 - w.2);
+                wear(bowl, Part::Shell);
+                let r = V(w.0 + 0.05, w.1 * 1.12, 0.0).len();
+                let brim = (r - 1.12).max((w.2 - 0.32 + 0.16 * (r - 0.8)).abs() - 0.028);
+                wear(brim * 0.8, Part::Shell);
+                let band = (r - 0.885).max((w.2 - 0.385).abs() - 0.045);
+                wear(band * 0.9, Part::Trim);
+            }
+            Hat::Cap => {
+                let r = V(w.0 + 0.04, w.1 * 1.12, 0.0).len();
+                let z = w.2 - 0.12 * w.0;
+                let band = (r - 0.80).max((z - 0.43).abs() - 0.12);
+                wear(band * 0.9, Part::Trim);
+                let crown = egg(V(w.0, w.1, z), v(0.0, 0.0, 0.72), v(1.05, 0.95, 0.24));
+                wear(crown.max(0.52 - z), Part::Shell);
+                // The peak.
+                let peak = egg(
+                    V(w.0, w.1, z + 0.30 * (w.0 - 0.6)),
+                    v(0.55, 0.0, 0.32),
+                    v(0.62, 0.62, 0.05),
+                );
+                wear(peak.max(0.45 - w.0), Part::Mouth);
+            }
+        }
+        (d, part)
+    }
+
+    fn mat(&self, part: Part, p: V) -> Mat {
+        let tone = |c: Rgb, m: f32| soft(c[0], c[1], c[2]).metal(m);
+        match part {
+            Part::Skin => {
+                // Redder at the nose and cheeks, blue about a shaven jaw.
+                let mut c = self.skin;
+                let red =
+                    (1.0 - (V(p.0 - 0.75, p.1.abs() - 0.18, p.2 + 0.18)).len() / 0.45).max(0.0);
+                c[1] *= 1.0 - 0.16 * red;
+                c[2] *= 1.0 - 0.18 * red;
+                if p.2 < -0.30 && p.0 > 0.0 && !self.glamour {
+                    c = c.map(|v| v * 0.86);
+                    c[2] *= 1.05;
+                }
+                tone(c, 0.13)
+            }
+            Part::Lip if self.glamour => tone(
+                [
+                    self.skin[0] * 0.74,
+                    self.skin[1] * 0.24,
+                    self.skin[2] * 0.28,
+                ],
+                0.30,
+            ),
+            Part::Lip => tone(
+                [
+                    self.skin[0] * 0.88,
+                    self.skin[1] * 0.62,
+                    self.skin[2] * 0.62,
+                ],
+                0.15,
+            ),
+            Part::Eye => {
+                let q = V(p.0 - 0.555, p.1.abs() - 0.245, p.2 - 0.018).unit();
+                // They look a little toward the camera.
+                let side = if p.1 > 0.0 { 0.22 } else { -0.22 };
+                let away = q.dot(V(1.0, side, -0.02).unit());
+                if away > 0.965 {
+                    tone([0.02; 3], 0.3)
+                } else if away > 0.84 {
+                    tone(self.iris, 0.3)
+                } else {
+                    tone([0.92, 0.90, 0.86], 0.1)
+                }
+            }
+            Part::Hair => {
+                let k = if self.glamour {
+                    // Broad locks that shine.
+                    0.62 + 0.80 * smooth(p.1 * 8.0 + 60.0, (p.2 - p.0) * 2.0 + 60.0, 9)
+                } else {
+                    0.75 + 0.55 * smooth(p.1 * 26.0 + 60.0, (p.2 - p.0) * 6.0 + 60.0, 9)
+                };
+                tone(self.hair.map(|v| v * k), 0.12)
+            }
+            Part::Brow => tone(self.hair.map(|v| v * 0.30), 0.1),
+            Part::Shell => self.shell,
+            Part::Trim => GUNMETAL,
+            Part::Mouth => tone([0.05, 0.03, 0.03], 0.35),
+            Part::Teeth => tone([0.84, 0.76, 0.62], 0.10),
+        }
+    }
+
+    /// Where a ray first meets the face.
+    pub fn march(&self, o: V, d: V) -> Option<(f32, V, Mat)> {
+        // The ball around the head and neck.
+        let c = V(0.0, 0.0, -0.20);
+        let w = c - o;
+        let near = w.dot(d);
+        let gap = 1.75f32 * 1.75 - (w.dot(w) - near * near);
+        if gap < 0.0 || near + gap.sqrt() < 0.0 {
+            return None;
+        }
+        let (mut t, end) = ((near - gap.sqrt()).max(0.0), near + gap.sqrt());
+        for _ in 0..72 {
+            let p = o + d.times(t);
+            let (h, part) = self.field(p);
+            if h < 0.0025 {
+                let e = 0.004;
+                let f = |v: V| self.field(p + v).0;
+                let n = V(
+                    f(V(e, 0.0, 0.0)) - f(V(-e, 0.0, 0.0)),
+                    f(V(0.0, e, 0.0)) - f(V(0.0, -e, 0.0)),
+                    f(V(0.0, 0.0, e)) - f(V(0.0, 0.0, -e)),
+                );
+                return Some((t, n.unit(), self.mat(part, p)));
+            }
+            t += h * 0.85;
+            if t > end {
+                break;
+            }
+        }
+        None
+    }
+}
+
+fn step(a: f32, b: f32, x: f32) -> f32 {
+    let t = ((x - a) / (b - a)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Shoulders and chest under the head.
+fn bust(m: &mut Model, cloth: Mat, plate: Mat, broad: f32) {
+    let v = |x: f32, y: f32, z: f32| V(x, y, z);
+    m.ball(v(-0.35, 0.0, -2.00), V(0.95, 1.40 * broad, 1.05), cloth);
+    m.cone(
+        v(-0.28, 0.0, -1.35),
+        v(-0.22, 0.0, -0.80),
+        0.82,
+        0.52,
+        cloth,
+    );
+    // Straps, and a plate over the breast.
+    m.ball(v(-0.18, 0.0, -2.10), V(0.92, 0.95 * broad, 0.98), plate);
+    for s in [-1.0, 1.0] {
+        m.ball(
+            v(-0.35, 1.12 * s * broad, -1.34),
+            V(0.60, 0.54, 0.44),
+            plate,
+        );
+        m.ball(
+            v(-0.35, 1.27 * s * broad, -1.62),
+            V(0.56, 0.50, 0.46),
+            plate,
+        );
+        m.ball(v(0.14, 1.10 * s * broad, -1.30), V(0.09, 0.09, 0.09), BRASS);
+        m.cone(
+            v(-0.35, 1.36 * s * broad, -1.75),
+            v(-0.10, 1.52 * s * broad, -3.0),
+            0.42,
+            0.36,
+            cloth,
+        );
+    }
+}
+
+/// A gorget around the neck.
+fn collar(m: &mut Model, tone: Mat, r: f32) {
+    m.cone(
+        V(-0.24, 0.0, -1.20),
+        V(-0.28, 0.0, -0.74),
+        r * 1.06,
+        r * 0.90,
+        tone,
+    );
+    m.cone(
+        V(-0.28, 0.0, -0.78),
+        V(-0.28, 0.0, -0.70),
+        r * 0.93,
+        r * 0.93,
+        GUNMETAL,
+    );
+}
+
+/// A gun held up beside the face.
+fn gun(m: &mut Model, foot: V, d: V, long: f32, r: f32, tone: Mat, tip: Mat) {
+    let d = d.unit();
+    m.rod(foot, foot + d.times(long * 0.55), r, tone);
+    m.rod(
+        foot + d.times(long * 0.5),
+        foot + d.times(long),
+        r * 0.55,
+        GUNMETAL,
+    );
+    for k in [0.18, 0.36, 0.52] {
+        m.rod(
+            foot + d.times(long * k),
+            foot + d.times(long * k + 0.10),
+            r * 1.16,
+            GUNMETAL,
+        );
+    }
+    m.rod(
+        foot + d.times(long * 0.94),
+        foot + d.times(long * 1.02),
+        r * 0.80,
+        STEEL,
+    );
+    m.rod(
+        foot + d.times(long * 1.0),
+        foot + d.times(long * 1.035),
+        r * 0.5,
+        tip,
+    );
+}
+
+/// A gas mask: a snout with a filter and round eyes in frames.
+fn snout(m: &mut Model, eyes: Mat, frame: Mat, filters: &[f32]) {
+    let v = |x: f32, y: f32, z: f32| V(x, y, z);
+    m.ball(v(0.12, 0.0, -0.10), V(0.66, 0.56, 0.78), RUBBER);
+    m.ball(v(0.56, 0.0, -0.46), V(0.34, 0.30, 0.30), RUBBER);
+    for s in [-1.0, 1.0] {
+        let c = v(0.60, 0.27 * s, 0.08);
+        let d = v(0.93, 0.32 * s, 0.05).unit();
+        m.rod(c - d.times(0.12), c + d.times(0.09), 0.235, frame);
+        m.rod(c + d.times(0.08), c + d.times(0.11), 0.185, eyes);
+    }
+    for &y in filters {
+        let c = v(0.76, y * 0.5, -0.52);
+        let d = v(0.80, y, -0.38).unit();
+        m.rod(c - d.times(0.1), c + d.times(0.34), 0.20, frame);
+        m.rod(c + d.times(0.33), c + d.times(0.36), 0.15, SOOT);
+        for k in [0.05, 0.17] {
+            m.rod(c + d.times(k), c + d.times(k + 0.05), 0.225, GUNMETAL);
+        }
+    }
+}
+
+const FACE: Flesh = Flesh {
+    skin: [0.80, 0.56, 0.42],
+    hair: [0.24, 0.16, 0.10],
+    jaw: 1.0,
+    shout: 0.0,
+    scowl: 0.8,
+    beard: 0.0,
+    moustache: false,
+    mane: 0.0,
+    hat: Hat::Shell,
+    shell: STEEL,
+    iris: [0.20, 0.40, 0.55],
+    nose: 1.0,
+    fat: 0.0,
+    age: 0.3,
+    build: (1.0, 1.0),
+    glamour: false,
+};
+
+const FIRE: Rgb = [3.2, 1.4, 0.32];
+
+/// Seats a soldier for the portrait.
+///
+/// # Panics
+///
+/// On an id that no side has.
+pub fn sit(id: &str) -> (Star, Look) {
+    let mut m = Model::new();
+    let v = |x: f32, y: f32, z: f32| V(x, y, z);
+    let mut look = Look {
+        mood: 0,
+        bearing: 0.36,
+        height: -0.12,
+        roll: 0.10,
+        blasts: &[],
+        flares: &[],
+    };
+    let plates = PAINT.with(Pattern::Hull(0.62));
+    let flesh = match id {
+        "MEWARD" => {
+            bust(&mut m, NAVY, plates, 1.0);
+            collar(&mut m, STEEL, 0.66);
+            // The visor is down.
+            let brow = [
+                v(0.30, -0.70, 0.10),
+                v(0.74, -0.46, 0.08),
+                v(0.93, 0.0, 0.07),
+                v(0.74, 0.46, 0.08),
+                v(0.30, 0.70, 0.10),
+            ];
+            limb(&mut m, &brow, 0.185, 0.185, GUNMETAL);
+            let slit = brow.map(|p| p + v(0.13, 0.0, 0.0));
+            limb(&mut m, &slit[1..4], 0.088, 0.088, CYAN);
+            // Guards over the cheeks, and the strap under the chin.
+            for s in [-1.0, 1.0] {
+                let side = [
+                    v(0.10, 0.70 * s, 0.0),
+                    v(0.26, 0.60 * s, -0.42),
+                    v(0.52, 0.38 * s, -0.74),
+                ];
+                limb(&mut m, &side, 0.150, 0.110, STEEL);
+            }
+            limb(
+                &mut m,
+                &[
+                    v(0.52, -0.38, -0.76),
+                    v(0.74, 0.0, -0.84),
+                    v(0.52, 0.38, -0.76),
+                ],
+                0.085,
+                0.085,
+                GUNMETAL,
+            );
+            gun(
+                &mut m,
+                v(0.42, -1.05, -1.9),
+                v(0.12, -0.05, 1.0),
+                2.7,
+                0.21,
+                STEEL,
+                CYAN,
+            );
+            look.roll = -0.12;
+            look.mood = 1;
+            look.blasts = &[(0.16, 0.42, 0.24, 0.45)];
+            Some(Flesh {
+                shell: STEEL,
+                skin: [0.84, 0.60, 0.46],
+                build: (1.04, 0.96),
+                jaw: 1.25,
+                nose: 1.05,
+                scowl: 1.0,
+                shout: 0.34,
+                age: 0.5,
+                ..FACE
+            })
+        }
+        "MEARC" => {
+            bust(&mut m, NAVY, STEEL, 1.0);
+            collar(&mut m, NAVY, 0.62);
+            // The launcher lies over the shoulder and points past the camera.
+            let d = v(1.0, -0.16, 0.10).unit();
+            let c = v(-0.6, -0.98, -0.62);
+            m.rod(c - d.times(0.9), c + d.times(1.65), 0.40, plates);
+            for k in [-0.3, 0.55, 1.45] {
+                m.rod(c + d.times(k), c + d.times(k + 0.20), 0.47, GUNMETAL);
+            }
+            m.rod(c + d.times(1.62), c + d.times(1.68), 0.31, CYAN);
+            // A gun sight on an arm of the helmet covers one eye.
+            let q = v(0.72, 0.25, 0.04);
+            let to = v(0.97, 0.24, 0.0).unit();
+            m.rod(q - to.times(0.10), q + to.times(0.26), 0.215, GUNMETAL);
+            m.rod(q + to.times(0.25), q + to.times(0.28), 0.165, CYAN);
+            limb(
+                &mut m,
+                &[v(0.0, 0.78, 0.32), v(0.55, 0.62, 0.22), q],
+                0.060,
+                0.060,
+                STEEL,
+            );
+            look.roll = 0.16;
+            look.mood = 0;
+            look.bearing = 0.42;
+            look.flares = &[(1.03, 0.52, 0.30, [0.25, 0.8, 1.2])];
+            Some(Flesh {
+                skin: [0.60, 0.39, 0.27],
+                hair: [0.10, 0.07, 0.06],
+                shout: 0.95,
+                scowl: 1.0,
+                jaw: 1.12,
+                build: (1.05, 0.95),
+                nose: 1.15,
+                age: 0.8,
+                shell: PAINT,
+                iris: [0.25, 0.15, 0.08],
+                ..FACE
+            })
+        }
+        "MEWRIGHT" => {
+            bust(&mut m, OCHRE, plates, 0.96);
+            collar(&mut m, OCHRE, 0.60);
+            // Goggles pushed up.
+            for s in [-1.0, 1.0] {
+                let c = v(0.74, 0.25 * s, 0.56);
+                let d = v(0.86, 0.26 * s, 0.38).unit();
+                m.rod(c, c + d.times(0.20), 0.20, GUNMETAL);
+                m.rod(
+                    c + d.times(0.19),
+                    c + d.times(0.22),
+                    0.155,
+                    glow(0.30, 0.72, 0.85),
+                );
+            }
+            // The cable drum on the back, and its aerial.
+            for y in [0.55, 1.35] {
+                m.rod(v(-0.95, y, -0.55), v(-0.95, y + 0.10, -0.55), 0.92, STEEL);
+            }
+            m.rod(v(-0.95, 0.6, -0.55), v(-0.95, 1.4, -0.55), 0.74, plates);
+            m.rod(v(-0.5, -0.95, -1.2), v(-0.7, -1.02, 1.0), 0.05, GUNMETAL);
+            m.ball(v(-0.70, -1.02, 0.95), V(0.13, 0.13, 0.13), CYAN);
+            look.roll = 0.08;
+            look.mood = 2;
+            look.bearing = -0.30;
+            Some(Flesh {
+                skin: [0.86, 0.63, 0.50],
+                hair: [0.70, 0.67, 0.62],
+                scowl: 0.15,
+                shout: 0.12,
+                jaw: 0.86,
+                build: (0.92, 1.08),
+                nose: 1.45,
+                age: 1.0,
+                moustache: true,
+                beard: 0.12,
+                shell: OCHRE.metal(0.3),
+                iris: [0.18, 0.45, 0.25],
+                ..FACE
+            })
+        }
+        "MEAEGIS" => {
+            // A closed helm behind a door of plate.
+            bust(&mut m, NAVY, plates, 1.12);
+            collar(&mut m, STEEL, 0.74);
+            m.ball(
+                v(-0.05, 0.0, 0.16),
+                V(0.86, 0.76, 0.90),
+                STEEL.with(Pattern::Hull(0.70)),
+            );
+            m.cone(v(0.10, 0.0, -0.80), v(0.10, 0.0, 0.0), 0.56, 0.74, STEEL);
+            m.taper(
+                v(0.35, -0.42, -0.72),
+                v(0.62, 0.84, 0.66),
+                [0.0, 0.10, 0.06, 0.06],
+                CHROME,
+            );
+            limb(
+                &mut m,
+                &[
+                    v(0.50, -0.62, 0.10),
+                    v(0.80, -0.32, 0.08),
+                    v(0.88, 0.0, 0.07),
+                    v(0.80, 0.32, 0.08),
+                    v(0.50, 0.62, 0.10),
+                ],
+                0.115,
+                0.115,
+                CYAN,
+            );
+            m.taper(
+                v(-0.72, -0.07, 0.72),
+                v(1.35, 0.14, 0.46),
+                [0.3, 0.7, 0.02, 0.02],
+                PAINT,
+            );
+            for y in [-0.18, 0.0, 0.18] {
+                m.rod(v(0.92, y, -0.46), v(0.98, y, -0.46), 0.075, SOOT);
+            }
+            // The shield's edge cuts the frame.
+            for i in 0..5 {
+                let z = -3.15 + 0.42 * i as f32;
+                m.taper(
+                    v(0.72, 0.42, z),
+                    v(0.24, 1.45, 0.38),
+                    [0.02, 0.05, 0.02, 0.02],
+                    if i % 2 == 0 { PAINT } else { STEEL },
+                );
+            }
+            look.roll = -0.09;
+            look.mood = 3;
+            look.flares = &[(0.98, 0.30, 0.20, [0.2, 0.6, 1.0])];
+            None
+        }
+        "MEAUREL" => {
+            bust(&mut m, PAINT.metal(0.15), CHROME, 0.96);
+            // The high collar of an admiral, and the ring of her radar.
+            m.cone(
+                v(-0.34, 0.0, -1.42),
+                v(-0.42, 0.0, -0.52),
+                0.60,
+                0.84,
+                PAINT.metal(0.15),
+            );
+            m.cone(
+                v(-0.38, 0.0, -0.60),
+                v(-0.42, 0.0, -0.50),
+                0.82,
+                0.86,
+                BRASS,
+            );
+            let c = v(-0.55, 0.0, 0.32);
+            ring(
+                &mut m,
+                c,
+                (v(0.0, 1.0, 0.0), v(0.0, 0.0, 1.0)),
+                1.34,
+                0.055,
+                CHROME,
+            );
+            for i in 0..10 {
+                let a = (i as f32 + 0.5) * TAU / 10.0;
+                let q = c + v(0.03, 1.34 * a.cos(), 1.34 * a.sin());
+                m.ball(
+                    q,
+                    V(0.10, 0.10, 0.10),
+                    if i % 2 == 0 { CYAN } else { CHROME },
+                );
+            }
+            gun(
+                &mut m,
+                v(0.50, 1.02, -2.2),
+                v(0.05, 0.10, 1.0),
+                3.2,
+                0.17,
+                CHROME,
+                CYAN,
+            );
+            // Mirrored flying glasses under a sweep of hair.
+            for s in [-1.0, 1.0] {
+                let c = v(0.66, 0.255 * s, 0.02);
+                let d = v(0.95, 0.30 * s, 0.06).unit();
+                m.ball(
+                    c + d.times(0.02) + v(0.0, 0.02 * s, -0.01),
+                    V(0.13, 0.245, 0.185),
+                    mat(0.02, 0.05, 0.08).metal(0.85),
+                );
+            }
+            m.rod(v(0.77, -0.10, 0.09), v(0.77, 0.10, 0.09), 0.030, BRASS);
+            look.roll = -0.17;
+            look.mood = 1;
+            look.bearing = 0.34;
+            look.height = -0.10;
+            Some(Flesh {
+                skin: [0.92, 0.70, 0.58],
+                hair: [0.80, 0.55, 0.22],
+                scowl: 0.70,
+                glamour: true,
+                nose: 0.72,
+                build: (1.04, 0.86),
+                age: 0.0,
+                shout: 0.10,
+                jaw: 0.92,
+                mane: 1.0,
+                hat: Hat::None,
+                iris: [0.15, 0.50, 0.75],
+                ..FACE
+            })
+        }
+        "KISTOKE" => {
+            bust(&mut m, COAT, plates, 1.14);
+            collar(&mut m, HIDE, 0.70);
+            gun(
+                &mut m,
+                v(0.42, -1.10, -1.9),
+                v(0.10, 0.02, 1.0),
+                2.5,
+                0.25,
+                IRON,
+                EMBER,
+            );
+            m.rod(v(0.30, -1.09, -0.70), v(0.62, -1.09, -0.70), 0.42, GUNMETAL);
+            look.roll = 0.12;
+            look.mood = 0;
+            look.bearing = -0.36;
+            look.blasts = &[(1.10, 0.46, 0.30, 0.35)];
+            Some(Flesh {
+                skin: [0.78, 0.50, 0.36],
+                jaw: 1.25,
+                scowl: 1.0,
+                shout: 0.35,
+                beard: 0.10,
+                build: (1.12, 0.94),
+                nose: 1.30,
+                age: 0.6,
+                hat: Hat::Pot,
+                shell: PAINT.with(Pattern::Mottle(0.2)),
+                ..FACE
+            })
+        }
+        "KIBOIL" => {
+            bust(&mut m, HIDE, IRON, 1.12);
+            collar(&mut m, COAT, 0.74);
+            for s in [-1.0, 1.0] {
+                let c = v(0.58, 0.25 * s, 0.03);
+                let d = v(0.94, 0.28 * s, 0.0).unit();
+                m.rod(c, c + d.times(0.24), 0.215, BRASS);
+                m.rod(c + d.times(0.23), c + d.times(0.26), 0.165, EMBER);
+            }
+            limb(
+                &mut m,
+                &[v(0.1, -0.66, 0.05), v(0.62, -0.42, 0.04)],
+                0.06,
+                0.06,
+                SOOT,
+            );
+            limb(
+                &mut m,
+                &[v(0.1, 0.66, 0.05), v(0.62, 0.42, 0.04)],
+                0.06,
+                0.06,
+                SOOT,
+            );
+            // The rocket in its pipe.
+            let d = v(1.0, 0.10, 0.22).unit();
+            let c = v(-0.5, 1.02, -0.45);
+            m.rod(c - d.times(0.6), c + d.times(0.75), 0.42, IRON);
+            m.rod(c + d.times(0.60), c + d.times(0.80), 0.49, GUNMETAL);
+            m.cone(c + d.times(0.72), c + d.times(1.55), 0.34, 0.03, plates);
+            m.rod(c + d.times(0.85), c + d.times(0.93), 0.335, CHROME);
+            look.roll = -0.15;
+            look.mood = 3;
+            look.bearing = 0.30;
+            Some(Flesh {
+                skin: [0.74, 0.50, 0.38],
+                hair: [0.36, 0.16, 0.07],
+                jaw: 1.15,
+                scowl: 0.8,
+                shout: 0.65,
+                moustache: true,
+                nose: 1.15,
+                age: 0.7,
+                hat: Hat::Pot,
+                shell: IRON.with(Pattern::Mottle(0.2)),
+                ..FACE
+            })
+        }
+        "KIFITTER" => {
+            bust(&mut m, OCHRE, HIDE, 1.08);
+            collar(&mut m, HIDE, 0.66);
+            for s in [-1.0, 1.0] {
+                m.cone(
+                    v(0.50, 0.55 * s, -2.0),
+                    v(0.05, 0.62 * s, -1.25),
+                    0.16,
+                    0.14,
+                    PAINT,
+                );
+            }
+            // The wrench over the shoulder.
+            let (a, b) = (v(0.10, -1.15, -1.8), v(0.02, -1.02, 0.18));
+            m.rod(a, b, 0.15, CHROME);
+            for s in [-1.0, 1.0] {
+                limb(
+                    &mut m,
+                    &[b, b + v(0.05, 0.34 * s, 0.22), b + v(0.05, 0.26 * s, 0.66)],
+                    0.18,
+                    0.13,
+                    CHROME,
+                );
+            }
+            // A brass loupe screwed into one eye.
+            m.cone(v(0.55, 0.26, 0.02), v(0.90, 0.29, 0.03), 0.20, 0.23, BRASS);
+            m.rod(v(0.89, 0.29, 0.03), v(0.93, 0.295, 0.03), 0.170, EMBER);
+            look.roll = 0.17;
+            look.mood = 1;
+            look.bearing = 0.10;
+            look.flares = &[(0.16, 0.40, 0.14, FIRE)];
+            Some(Flesh {
+                skin: [0.80, 0.52, 0.40],
+                hair: [0.20, 0.13, 0.09],
+                jaw: 1.12,
+                scowl: 0.05,
+                shout: 0.30,
+                moustache: true,
+                build: (1.10, 0.96),
+                nose: 1.55,
+                fat: 0.6,
+                age: 0.4,
+                beard: 0.0,
+                hat: Hat::Pot,
+                shell: OCHRE.metal(0.35).with(Pattern::Mottle(0.25)),
+                iris: [0.25, 0.16, 0.08],
+                ..FACE
+            })
+        }
+        "KIBURN" => {
+            // A welder's mask between two bottles.
+            bust(&mut m, SOOT, HIDE, 1.24);
+            collar(&mut m, HIDE, 0.84);
+            m.ball(
+                v(-0.08, 0.0, 0.12),
+                V(0.90, 0.84, 0.94),
+                IRON.with(Pattern::Mottle(0.2)),
+            );
+            m.taper(
+                v(0.22, -0.72, -0.98),
+                v(0.62, 1.44, 1.55),
+                [0.0, -0.12, 0.10, 0.10],
+                IRON.with(Pattern::Mottle(0.16)),
+            );
+            m.slab(v(0.80, -0.50, 0.02), v(0.20, 1.0, 0.34), GUNMETAL);
+            m.slab(
+                v(0.96, -0.40, 0.10),
+                v(0.07, 0.80, 0.18),
+                glow(1.0, 0.62, 0.18),
+            );
+            for y in [-0.36, -0.18, 0.0, 0.18, 0.36] {
+                m.slab(v(0.72, y - 0.04, -0.68), v(0.16, 0.08, 0.36), SOOT);
+            }
+            for (y, z) in [(-0.62, 0.42), (0.62, 0.42), (-0.60, -0.80), (0.60, -0.80)] {
+                m.ball(v(0.80, y, z), V(0.05, 0.05, 0.05), BRASS);
+            }
+            for s in [-1.0, 1.0] {
+                m.rod(
+                    v(-0.95, 0.98 * s, -2.4),
+                    v(-0.95, 0.98 * s, 0.12),
+                    0.46,
+                    plates,
+                );
+                m.ball(v(-0.95, 0.98 * s, 0.12), V(0.46, 0.46, 0.34), PAINT);
+                m.rod(
+                    v(-0.95, 0.98 * s, 0.40),
+                    v(-0.95, 0.98 * s, 0.66),
+                    0.13,
+                    BRASS,
+                );
+            }
+            look.roll = -0.07;
+            look.mood = 1;
+            look.blasts = &[(0.62, 0.60, 0.62, 0.10), (0.16, 0.36, 0.30, 0.30)];
+            None
+        }
+        "KIFOREM" => {
+            bust(&mut m, COAT, plates, 1.30);
+            m.cone(v(-0.26, 0.0, -1.45), v(-0.34, 0.0, -0.72), 0.78, 0.80, COAT);
+            m.ball(v(0.80, 0.0, 0.60), V(0.09, 0.13, 0.13), BRASS);
+            // A cigar, and the hammer behind the shoulder.
+            m.rod(
+                v(0.76, 0.14, -0.52),
+                v(1.12, 0.30, -0.56),
+                0.062,
+                soft(0.32, 0.18, 0.09),
+            );
+            m.rod(v(1.11, 0.295, -0.558), v(1.18, 0.325, -0.566), 0.060, EMBER);
+            m.rod(v(-0.55, -1.50, -1.8), v(-0.55, -1.42, 0.30), 0.12, GUNMETAL);
+            m.rod(v(-0.05, -1.70, 0.36), v(-1.05, -1.14, 0.36), 0.40, STEEL);
+            m.rod(v(-0.47, -1.47, 0.36), v(-0.63, -1.38, 0.36), 0.44, PAINT);
+            look.roll = 0.09;
+            look.mood = 0;
+            look.bearing = 0.34;
+            look.height = -0.16;
+            look.flares = &[(0.80, 0.60, 0.07, FIRE)];
+            Some(Flesh {
+                skin: [0.76, 0.48, 0.35],
+                hair: [0.17, 0.12, 0.10],
+                jaw: 1.30,
+                scowl: 1.0,
+                beard: 0.75,
+                moustache: true,
+                nose: 1.2,
+                age: 1.0,
+                build: (1.08, 1.0),
+                hat: Hat::Cap,
+                shell: soft(0.24, 0.20, 0.18),
+                iris: [0.35, 0.22, 0.08],
+                ..FACE
+            })
+        }
+        "VCACOLY" => {
+            bust(&mut m, SLIME, PATINA.with(Pattern::Hull(0.6)), 1.0);
+            // The hood stands around the mask.
+            m.cone(
+                v(-0.42, 0.0, -1.55),
+                v(-0.30, 0.0, -0.60),
+                0.98,
+                0.70,
+                PAINT.metal(0.1),
+            );
+            m.ball(v(-0.30, 0.0, 0.18), V(0.80, 0.80, 0.98), PAINT.metal(0.1));
+            m.cone(
+                v(-0.55, 0.0, 0.75),
+                v(-0.95, 0.0, 1.45),
+                0.50,
+                0.05,
+                PAINT.metal(0.1),
+            );
+            snout(&mut m, SAP, BRASS, &[0.0]);
+            // The lance with its ampoule.
+            let (a, d) = (v(0.35, 1.02, -2.2), v(-0.02, 0.06, 1.0).unit());
+            m.rod(a, a + d.times(2.8), 0.075, GUNMETAL);
+            m.rod(a + d.times(1.35), a + d.times(2.0), 0.17, SAP);
+            for k in [1.28, 1.98] {
+                m.rod(a + d.times(k), a + d.times(k + 0.12), 0.21, BRASS);
+            }
+            m.cone(a + d.times(2.8), a + d.times(3.4), 0.13, 0.01, CHROME);
+            look.roll = 0.15;
+            look.mood = 1;
+            None
+        }
+        "VCSPIT" => {
+            bust(&mut m, SLIME, COPPER, 1.08);
+            collar(&mut m, BRASS, 0.70);
+            m.ball(
+                v(-0.08, 0.0, 0.14),
+                V(0.84, 0.74, 0.90),
+                PATINA.with(Pattern::Hull(0.66)),
+            );
+            snout(&mut m, SAP, COPPER, &[-0.75, 0.75]);
+            // The horn gapes beside the head and drips.
+            let d = v(1.0, -0.22, 0.12).unit();
+            let c = v(-0.8, -1.05, -0.35);
+            m.rod(c - d.times(0.4), c + d.times(0.9), 0.32, COPPER);
+            m.cone(c + d.times(0.85), c + d.times(1.65), 0.34, 0.66, plates);
+            m.rod(c + d.times(1.62), c + d.times(1.70), 0.70, BRASS);
+            m.rod(c + d.times(1.69), c + d.times(1.72), 0.55, SOOT);
+            m.ball(c + d.times(1.62), V(0.34, 0.34, 0.34), SAP);
+            look.roll = -0.13;
+            look.mood = 1;
+            look.bearing = 0.24;
+            look.flares = &[(1.03, 0.50, 0.28, [0.10, 0.36, 0.07])];
+            None
+        }
+        "VCGRAFT" => {
+            bust(&mut m, HIDE, plates, 1.10);
+            collar(&mut m, BRASS, 0.86);
+            m.ball(v(0.0, 0.0, 0.04), V(0.98, 0.94, 0.98), COPPER);
+            m.rod(v(0.60, 0.0, 0.0), v(1.05, 0.0, 0.0), 0.62, BRASS);
+            m.rod(
+                v(1.04, 0.0, 0.0),
+                v(1.07, 0.0, 0.0),
+                0.47,
+                glow(0.32, 0.85, 0.30),
+            );
+            for i in 0..8 {
+                let a = (i as f32 + 0.5) * TAU / 8.0;
+                m.ball(
+                    v(1.06, 0.545 * a.cos(), 0.545 * a.sin()),
+                    V(0.05, 0.055, 0.055),
+                    CHROME,
+                );
+            }
+            // A dark head stands in the green light.
+            m.ball(v(1.02, 0.0, -0.08), V(0.10, 0.21, 0.27), SOOT);
+            for s in [-1.0, 1.0] {
+                m.ball(
+                    v(1.11, 0.085 * s, 0.0),
+                    V(0.03, 0.05, 0.035),
+                    glow(0.9, 1.0, 0.6),
+                );
+                m.rod(
+                    v(0.12, 0.86 * s, 0.10),
+                    v(0.16, 1.02 * s, 0.10),
+                    0.30,
+                    BRASS,
+                );
+                m.rod(v(0.16, 1.01 * s, 0.10), v(0.17, 1.04 * s, 0.10), 0.22, SAP);
+                // The second pair of arms.
+                limb(
+                    &mut m,
+                    &[
+                        v(-0.7, 1.0 * s, -1.4),
+                        v(-0.55, 1.42 * s, 0.55),
+                        v(0.5, 1.25 * s, 0.80),
+                    ],
+                    0.12,
+                    0.10,
+                    GUNMETAL,
+                );
+                m.cone(
+                    v(0.5, 1.25 * s, 0.80),
+                    v(0.90, 1.08 * s, 0.30),
+                    0.12,
+                    0.02,
+                    CHROME,
+                );
+            }
+            look.roll = 0.10;
+            look.mood = 2;
+            look.bearing = 0.30;
+            None
+        }
+        "VCHOUND" => {
+            // The hound turns on the camera with its jaws open: a skull of
+            // plates, trap teeth and two lamps for eyes.
+            let hide = PATINA.with(Pattern::Mottle(0.2));
+            m.cone(
+                v(-1.6, 0.0, -1.5),
+                v(-0.45, 0.0, -0.10),
+                1.05,
+                0.62,
+                GUNMETAL,
+            );
+            for i in 0..5 {
+                let k = i as f32 * 0.24;
+                let c = v(-1.45 + k, 0.0, -1.32 + 1.22 * k);
+                m.rod(c, c + v(0.09, 0.0, 0.11), 0.96 - 0.32 * k, BRASS);
+                m.cone(
+                    c + v(-0.35, 0.0, 0.62),
+                    c + v(-0.75, 0.0, 1.20),
+                    0.16,
+                    0.02,
+                    COPPER,
+                );
+            }
+            m.ball(v(-0.18, 0.0, 0.18), V(0.70, 0.62, 0.56), hide);
+            // Muzzle, brow plate and nose.
+            m.taper(
+                v(0.05, -0.40, -0.16),
+                v(1.05, 0.80, 0.48),
+                [0.0, 0.30, 0.14, 0.14],
+                hide,
+            );
+            m.taper(
+                v(-0.42, -0.30, 0.44),
+                v(1.05, 0.60, 0.34),
+                [0.10, 0.75, 0.16, 0.16],
+                PAINT,
+            );
+            m.ball(v(1.05, 0.0, 0.12), V(0.14, 0.20, 0.13), SOOT);
+            // The lower jaw hangs open over a furnace throat.
+            m.taper(
+                v(0.10, -0.32, -0.86),
+                v(0.86, 0.64, 0.24),
+                [0.0, 0.10, 0.06, 0.06],
+                GUNMETAL,
+            );
+            m.ball(v(0.12, 0.0, -0.36), V(0.34, 0.34, 0.30), SOOT);
+            m.ball(v(0.22, 0.0, -0.40), V(0.20, 0.20, 0.16), SAP);
+            for s in [-1.0, 1.0] {
+                m.rod(
+                    v(-0.02, 0.44 * s, -0.42),
+                    v(-0.02, 0.56 * s, -0.42),
+                    0.22,
+                    BRASS,
+                );
+                m.rod(
+                    v(0.02, 0.48 * s, -0.44),
+                    v(0.62, 0.36 * s, -0.70),
+                    0.055,
+                    CHROME,
+                );
+                // Sunken eyes under a hard brow.
+                m.ball(v(0.34, 0.42 * s, 0.36), V(0.20, 0.17, 0.15), SOOT);
+                m.ball(v(0.43, 0.46 * s, 0.35), V(0.12, 0.11, 0.085), SAP);
+                m.taper(
+                    v(0.02, 0.42 * s - 0.17, 0.44),
+                    v(0.62, 0.34, 0.16),
+                    [0.0, 0.18, 0.06, 0.06],
+                    BRASS,
+                );
+                // Ears laid back.
+                m.cone(
+                    v(-0.30, 0.42 * s, 0.52),
+                    v(-0.92, 0.66 * s, 1.06),
+                    0.20,
+                    0.03,
+                    COPPER,
+                );
+                for i in 0..5 {
+                    let x = 0.26 + 0.18 * i as f32;
+                    let long = if i == 4 { 0.40 } else { 0.24 };
+                    m.cone(
+                        v(x, 0.31 * s, -0.12),
+                        v(x + 0.04, 0.29 * s, -0.14 - long),
+                        0.075,
+                        0.010,
+                        CHROME,
+                    );
+                    if i < 4 {
+                        m.cone(
+                            v(x + 0.05, 0.25 * s, -0.66),
+                            v(x + 0.10, 0.25 * s, -0.42),
+                            0.065,
+                            0.010,
+                            CHROME,
+                        );
+                    }
+                }
+                for (x, z) in [(0.30, 0.06), (0.55, 0.05), (0.80, 0.03)] {
+                    m.ball(v(x, 0.40 * s, z), V(0.05, 0.05, 0.05), BRASS);
+                }
+            }
+            look.roll = -0.12;
+            look.mood = 1;
+            look.bearing = 0.62;
+            look.height = -0.10;
+            look.flares = &[(0.60, 0.62, 0.30, [0.15, 0.55, 0.10])];
+            None
+        }
+        "VCCANTOR" => {
+            bust(&mut m, SLIME, BRASS, 1.05);
+            // Organ pipes rise behind the cowl.
+            for i in 0..7 {
+                let k = i as f32 - 3.0;
+                let h = 1.35 - 0.20 * k.abs();
+                m.rod(v(-0.95, 0.38 * k, -2.0), v(-0.95, 0.38 * k, h), 0.17, BRASS);
+                m.rod(
+                    v(-0.95, 0.38 * k, h - 0.10),
+                    v(-0.95, 0.38 * k, h),
+                    0.21,
+                    COPPER,
+                );
+                m.taper(
+                    v(-0.80, 0.38 * k - 0.09, h - 0.62),
+                    v(0.05, 0.18, 0.16),
+                    [0.0; 4],
+                    SOOT,
+                );
+            }
+            m.cone(
+                v(-0.40, 0.0, -1.60),
+                v(-0.28, 0.0, -0.55),
+                1.05,
+                0.72,
+                PAINT.metal(0.1),
+            );
+            m.ball(v(-0.28, 0.0, 0.22), V(0.76, 0.72, 0.92), PAINT.metal(0.1));
+            // A long mask of brass with sunken, burning eyes.
+            m.cone(v(0.30, 0.0, -0.86), v(0.18, 0.0, 0.06), 0.24, 0.54, BRASS);
+            m.ball(v(0.20, 0.0, 0.16), V(0.54, 0.54, 0.62), BRASS);
+            m.taper(
+                v(0.62, -0.07, -0.34),
+                v(0.24, 0.14, 0.62),
+                [0.0, 0.16, 0.03, 0.03],
+                BRASS,
+            );
+            for s in [-1.0, 1.0] {
+                m.ball(v(0.62, 0.24 * s, 0.13), V(0.14, 0.155, 0.095), SOOT);
+                m.ball(v(0.70, 0.235 * s, 0.13), V(0.075, 0.085, 0.055), SAP);
+                m.cone(
+                    v(0.74, 0.08 * s, 0.24),
+                    v(0.56, 0.44 * s, 0.40),
+                    0.055,
+                    0.03,
+                    COPPER,
+                );
+            }
+            for i in 0..4 {
+                let y = -0.12 + 0.08 * i as f32;
+                m.slab(v(0.40, y - 0.018, -0.72), v(0.16, 0.036, 0.26), SOOT);
+            }
+            look.roll = 0.07;
+            look.mood = 1;
+            look.bearing = -0.30;
+            look.height = -0.16;
+            look.flares = &[(0.62, 0.02, 0.5, [0.15, 0.55, 0.10])];
+            None
+        }
+        _ => panic!("no portrait of {id}"),
+    };
+    (Star { model: m, flesh }, look)
+}

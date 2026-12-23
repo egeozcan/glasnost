@@ -2,12 +2,9 @@
 
 use std::f32::consts::{PI, TAU};
 
-use crate::buildings::{Role, Style};
-use crate::font::{tiny, tiny_width};
-use crate::palette::{HOUSE, LAMPS, Ramp};
-use crate::rules::{self, SIDES};
-use crate::solid::{Lens, Model, Picture, V, mat, noise, smooth};
-use crate::{fx, infantry, sprite, units};
+use crate::palette::{self, LAMPS, Ramp};
+use crate::solid::{Lens, Model, Picture, V, mat, noise};
+use crate::sprite;
 
 // The interface colours of the master palette.
 const GREEN: u8 = 3;
@@ -16,331 +13,6 @@ const RED: u8 = 5;
 const BLUE: u8 = 6;
 const INK: u8 = 2;
 const WHITE: u8 = 15;
-
-fn dither(x: i32, y: i32) -> f32 {
-    const M: [f32; 16] = [
-        0.0, 8.0, 2.0, 10.0, 12.0, 4.0, 14.0, 6.0, 3.0, 11.0, 1.0, 9.0, 15.0, 7.0, 13.0, 5.0,
-    ];
-    M[((x & 3) + 4 * (y & 3)) as usize] / 16.0
-}
-
-fn tone(r: Ramp, v: f32, x: i32, y: i32) -> u8 {
-    r.at((v * 15.0 + dither(x, y)) as i32)
-}
-
-/// The backdrop of a side's icons.
-fn backdrop(style: Option<Style>) -> Picture {
-    let mut p = Picture::new(60, 48);
-    for y in 0..48 {
-        for x in 0..60 {
-            let (u, v) = (x as f32 / 60.0, y as f32 / 48.0);
-            let c = match style {
-                Some(Style::Meridian) => {
-                    // Clear sky with two rays over a pale floor.
-                    let ray = ((u - 0.15 - v * 0.55) * 5.0).rem_euclid(1.0) < 0.35;
-                    if v > 0.70 {
-                        tone(Ramp::Snow, 0.30 + 0.35 * (v - 0.7), x, y)
-                    } else {
-                        tone(
-                            Ramp::Water,
-                            0.42 + 0.40 * v + if ray { 0.07 } else { 0.0 },
-                            x,
-                            y,
-                        )
-                    }
-                }
-                Some(Style::Kiln) => {
-                    // A furnace sunset behind chimneys.
-                    let chimney = [(6, 14), (15, 22), (46, 18), (53, 10)]
-                        .iter()
-                        .any(|(a, b)| (x - a).abs() < 3 && y > *b);
-                    if v > 0.72 {
-                        tone(Ramp::Earth, 0.22 + 0.2 * v, x, y)
-                    } else if chimney {
-                        tone(Ramp::Earth, 0.16, x, y)
-                    } else {
-                        tone(Ramp::Rust, 0.18 + 0.62 * v, x, y)
-                    }
-                }
-                Some(Style::Choir) => {
-                    // Mist among hanging stems.
-                    let n = smooth(x as f32 / 9.0 + 20.0, y as f32 / 6.0 + 20.0, 9);
-                    let stem = ((x as f32 + 3.0 * (v * 5.0).sin()) / 11.0).rem_euclid(1.0) < 0.13
-                        && y < 14 + (noise(x / 11, 2, 3) * 18.0) as i32;
-                    if stem {
-                        tone(Ramp::Leaf, 0.10, x, y)
-                    } else if v > 0.74 {
-                        tone(Ramp::Leaf, 0.10 + 0.20 * n, x, y)
-                    } else {
-                        tone(Ramp::Grass, 0.16 + 0.42 * v * (0.6 + n), x, y)
-                    }
-                }
-                None => tone(Ramp::Steel, 0.20 + 0.25 * v, x, y),
-            };
-            p.set(x, y, c);
-        }
-    }
-    p
-}
-
-/// The colours of a side that stand in for the owner's.
-fn livery(style: Option<Style>) -> Ramp {
-    match style {
-        Some(Style::Meridian) => Ramp::Teal,
-        Some(Style::Kiln) => Ramp::Fire,
-        Some(Style::Choir) => Ramp::Violet,
-        None => Ramp::Grey,
-    }
-}
-
-/// An icon showing `model` over a side's backdrop with its name.
-pub fn icon(model: &Model, style: Option<Style>, name: &str) -> Picture {
-    let mut p = backdrop(style);
-    if let Some((lo, hi)) = model.bounds() {
-        // Fit the picture's outline between the frame and the name.
-        let mut b = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
-        let mut trial = Lens::centred(240, 240);
-        let span = (hi - lo).len().max(0.2);
-        trial.zoom = 3.4 / span;
-        trial.samples = 1;
-        let q = trial.body(model);
-        for y in 0..q.h {
-            for x in 0..q.w {
-                if q.get(x, y) != 0 {
-                    b = [
-                        b[0].min(x as f32),
-                        b[1].min(y as f32),
-                        b[2].max(x as f32 + 1.0),
-                        b[3].max(y as f32 + 1.0),
-                    ];
-                }
-            }
-        }
-        let (w, h) = (b[2] - b[0], b[3] - b[1]);
-        let k = (54.0 / w).min(36.0 / h);
-        let mut lens = Lens::centred(60, 48);
-        lens.zoom = trial.zoom * k;
-        lens.samples = 3;
-        lens.ox = 30.0 - ((b[0] + b[2]) / 2.0 - 120.0) * k;
-        lens.oy = 21.0 - ((b[1] + b[3]) / 2.0 - 120.0) * k;
-        let body = lens.body(model);
-        let shade = lens.shadow(model);
-        let own = livery(style);
-        for y in 0..48 {
-            for x in 0..60 {
-                let c = body.get(x, y);
-                if (HOUSE..HOUSE + 16).contains(&c) {
-                    p.set(x, y, own.at(15 - i32::from(c - HOUSE)));
-                } else if c != 0 {
-                    p.set(x, y, c);
-                } else if shade.get(x, y) != 0 {
-                    // Darken the backdrop under the shadow.
-                    let o = i32::from(p.get(x, y)) - 32;
-                    if o >= 0 {
-                        p.set(x, y, (32 + o / 16 * 16 + (o % 16 - 3).max(0)) as u8);
-                    }
-                } else if [(1, 0), (-1, 0), (0, 1), (0, -1)]
-                    .iter()
-                    .any(|(i, j)| body.get(x + i, y + j) != 0)
-                {
-                    p.set(x, y, INK);
-                }
-            }
-        }
-    }
-    finish(&mut p, style, name);
-    p
-}
-
-/// The name strip and the frame.
-fn finish(p: &mut Picture, style: Option<Style>, name: &str) {
-    let edge = livery(style);
-    let mut name = name.trim_start_matches("The ").to_owned();
-    while tiny_width(&name) > 56 {
-        name.pop();
-    }
-    p.fill(0, 40, 60, 8, INK);
-    let x = (60 - tiny_width(&name)) / 2;
-    tiny(p, x, 41, &name, WHITE);
-    for i in 0..60 {
-        p.set(i, 0, edge.at(11));
-        p.set(i, 47, edge.at(6));
-        p.set(i, 39, edge.at(8));
-    }
-    for i in 0..48 {
-        p.set(0, i, edge.at(11));
-        p.set(59, i, edge.at(6));
-    }
-}
-
-/// An eye that sees through the mist.
-fn eye() -> Picture {
-    let mut p = backdrop(Some(Style::Choir));
-    for y in 1..39 {
-        for x in 1..59 {
-            let (u, v) = (x as f32 - 29.5, y as f32 - 20.0);
-            let lid = 13.0 * (1.0 - (u / 25.0).powi(2));
-            let r = (u * u + v * v).sqrt();
-            let c = if v.abs() < lid {
-                if r < 3.6 {
-                    if u > 0.0 && v < 0.0 { WHITE } else { INK }
-                } else if r < 10.0 {
-                    // Rays of the iris.
-                    let ray = noise((v.atan2(u) * 7.0) as i32, 1, 4);
-                    tone(Ramp::Violet, 0.45 + 0.3 * ray + 0.03 * r, x, y)
-                } else if r < 11.2 {
-                    Ramp::Violet.at(2)
-                } else {
-                    tone(
-                        Ramp::Sand,
-                        0.95 - 0.035 * (r - 11.0) - (v / lid).abs() * 0.12,
-                        x,
-                        y,
-                    )
-                }
-            } else if v.abs() < lid + 2.2 {
-                Ramp::Violet.at(if v < 0.0 { 11 } else { 7 })
-            } else if v < 0.0
-                && r < 27.0
-                && (v.atan2(u) * 6.0).rem_euclid(1.0) < 0.22
-                && v.abs() < lid + 8.0
-            {
-                Ramp::Violet.at(13)
-            } else {
-                continue;
-            };
-            p.set(x, y, c);
-        }
-    }
-    p
-}
-
-/// The picture of a superweapon's icon.
-fn power(name: &str) -> Picture {
-    if name == "FarWhisper" {
-        let mut p = eye();
-        finish(&mut p, Some(Style::Choir), rules::name_of(name));
-        return p;
-    }
-    let (style, anim, frame) = match name {
-        "HaloStorm" => (Style::Meridian, "BOLTHIT", 2),
-        "AegisDome" => (Style::Meridian, "DOMEUP", 9),
-        "FurnaceRocket" => (Style::Kiln, "NUKECLD", 13),
-        "SlagPlating" => (Style::Kiln, "SLAGUP", 8),
-        "GrandChorus" => (Style::Choir, "CHORUS1", 14),
-        _ => (Style::Choir, "CHORUS1", 14),
-    };
-    let mut p = backdrop(Some(style));
-    let f = &fx::frames(anim)[frame];
-    // Shrink the effect's opaque box into the icon.
-    let used: Vec<(i32, i32)> = (0..f.w * f.h)
-        .map(|i| (i % f.w, i / f.w))
-        .filter(|&(x, y)| f.get(x, y) != 0)
-        .collect();
-    let (x0, x1) = (
-        used.iter().map(|u| u.0).min().unwrap_or(0),
-        used.iter().map(|u| u.0).max().unwrap_or(1),
-    );
-    let (y0, y1) = (
-        used.iter().map(|u| u.1).min().unwrap_or(0),
-        used.iter().map(|u| u.1).max().unwrap_or(1),
-    );
-    let k = ((x1 - x0 + 1) as f32 / 54.0).max((y1 - y0 + 1) as f32 / 37.0);
-    for y in 1..39 {
-        for x in 1..59 {
-            let sx = (x0 + x1) as f32 / 2.0 + (x as f32 - 29.5) * k;
-            let sy = (y0 + y1) as f32 / 2.0 + (y as f32 - 19.5) * k;
-            let c = f.get(sx as i32, sy as i32);
-            if c != 0
-                && used
-                    .binary_search_by_key(&(sy as i32, sx as i32), |u| (u.1, u.0))
-                    .is_ok()
-            {
-                p.set(x, y, c);
-            }
-        }
-    }
-    finish(&mut p, Some(style), rules::name_of(name));
-    p
-}
-
-/// Every icon: file name and picture.
-pub fn icons() -> Vec<(String, Picture)> {
-    let mut out = Vec::new();
-    let side = |id: &str| SIDES.iter().find(|s| id.starts_with(s.0)).map(|s| s.2);
-    for (id, s, role) in rules::side_buildings() {
-        let st = rules::style_of(s);
-        let mut m = role.model(st, 0.1);
-        // A gun post shows its gun, which the game draws as a unit.
-        let gun = match role {
-            Role::Gun => Some(format!("{}TURR", SIDES[s].0)),
-            Role::Flak => Some(format!("{}FLAKT", SIDES[s].0)),
-            _ => None,
-        };
-        if let Some(g) = gun {
-            let gun = units::craft(&g).whole().yaw(0.42);
-            let z =
-                |m: &Model, top: bool| m.bounds().map_or(0.0, |b| if top { b.1.2 } else { b.0.2 });
-            m.add(&gun.at(V(0.0, 0.0, z(&m, true) - z(&gun, false) - 0.05)));
-        }
-        out.push((format!("{id}IC"), icon(&m, Some(st), rules::name_of(&id))));
-    }
-    for s in SIDES {
-        let mut m = Model::new();
-        let k = s.2.look();
-        for i in 0..4 {
-            let y = i as f32 * 0.5;
-            match s.2 {
-                Style::Meridian => {
-                    m.cone(V(0.0, y, 0.0), V(0.0, y, 0.45), 0.13, 0.09, k.wall);
-                    m.rod(V(0.0, y, 0.12), V(0.0, y + 0.5, 0.12), 0.06, k.wall);
-                    m.rod(V(0.0, y, 0.30), V(0.0, y + 0.5, 0.30), 0.03, k.light);
-                }
-                Style::Kiln => {
-                    m.slab(V(-0.1, y, 0.0), V(0.2, 0.5, 0.42), k.wall);
-                    m.slab(V(-0.14, y, 0.0), V(0.28, 0.2, 0.54), k.wall);
-                }
-                Style::Choir => {
-                    m.rod(V(0.0, y, 0.05), V(0.0, y + 0.5, 0.05), 0.09, k.wall);
-                    for j in 0..3 {
-                        let z = y + j as f32 * 0.17;
-                        m.cone(
-                            V(0.0, z, 0.0),
-                            V(0.12 - 0.12 * (j % 3) as f32, z, 0.62),
-                            0.07,
-                            0.01,
-                            k.trim,
-                        );
-                    }
-                }
-            }
-        }
-        let id = format!("{}WALL", s.0);
-        out.push((format!("{id}IC"), icon(&m, Some(s.2), rules::name_of(&id))));
-    }
-    for id in infantry::IDS {
-        if !id.starts_with("CV") {
-            out.push((
-                format!("{id}IC"),
-                icon(&infantry::portrait(id), side(id), rules::name_of(id)),
-            ));
-        }
-    }
-    for id in units::IDS {
-        if side(id).is_some() && rules::name_of(id) != "?" {
-            // Turned to show the front and one flank.
-            let m = units::craft(id).whole().yaw(0.42);
-            out.push((format!("{id}IC"), icon(&m, side(id), rules::name_of(id))));
-        }
-    }
-    for (name, file) in rules::super_icons() {
-        out.push((file, power(&name)));
-    }
-    let mut blank = backdrop(None);
-    finish(&mut blank, None, "");
-    out.push(("XXICON".into(), blank));
-    out
-}
 
 /// A cursor drawn from a function that gives ink at points from its middle.
 fn cursor(f: impl Fn(f32, f32) -> u8) -> Picture {
@@ -351,6 +23,7 @@ fn cursor(f: impl Fn(f32, f32) -> u8) -> Picture {
             p.set(x, y, f(x as f32 - 27.5, y as f32 - 21.5));
         }
     }
+    p = emboss(&p);
     outline(&mut p);
     p
 }
@@ -364,6 +37,44 @@ fn outline(p: &mut Picture) {
             }
         }
     }
+}
+
+/// Gives a flat sign the look of a small piece of painted metal: bevelled
+/// edges, lit from the upper left, with a glint on the bevel.
+pub fn emboss(p: &Picture) -> Picture {
+    const DEEP: f32 = 3.2;
+    let on = |x: i32, y: i32| !matches!(p.get(x, y), 0 | INK);
+    let height = |x: i32, y: i32| {
+        if !on(x, y) {
+            return 0.0;
+        }
+        let near = (-3..=3).flat_map(|j| (-3..=3).map(move |i| (i, j)));
+        near.filter(|&(i, j)| !on(x + i, y + j))
+            .map(|(i, j)| ((i * i + j * j) as f32).sqrt())
+            .fold(DEEP, f32::min)
+    };
+    let mut out = p.clone();
+    let light = V(-0.52, -0.66, 0.54);
+    for y in 0..p.h {
+        for x in 0..p.w {
+            if !on(x, y) {
+                continue;
+            }
+            let n = V(
+                height(x - 1, y) - height(x + 1, y),
+                height(x, y - 1) - height(x, y + 1),
+                1.9,
+            )
+            .unit();
+            let k = n.dot(light);
+            let shine = ((k - 0.80) / 0.20).max(0.0).powi(2);
+            let tone = 0.50 + 0.72 * k;
+            let c = palette::master()[usize::from(p.get(x, y))];
+            let c = c.map(|v| (v * tone + 0.55 * shine).min(1.0));
+            out.set(x, y, palette::any(c));
+        }
+    }
+    out
 }
 
 /// An arrowhead pointing along `a` whose tip is `r` from the middle.
@@ -397,6 +108,7 @@ pub fn cursors() -> Vec<u8> {
             }
         }
     }
+    arrow = emboss(&arrow);
     outline(&mut arrow);
     v[0] = arrow;
     let mut run = |from: usize, n: usize, f: &dyn Fn(f32, f32, f32) -> u8| {
@@ -652,14 +364,14 @@ pub fn cursors() -> Vec<u8> {
     run(
         488,
         8,
-        &aim(LAMPS + 12, |x, y| {
+        &aim(LAMPS + 6, |x, y| {
             (0..3).any(|k| ((x * x + (y * 1.8).powi(2)).sqrt() - 3.0 - 4.0 * k as f32).abs() < 1.1)
         }),
     );
     run(
         496,
         8,
-        &aim(LAMPS + 13, |x, y| {
+        &aim(LAMPS + 7, |x, y| {
             y.abs() < 6.0 * (1.0 - (x / 11.0).powi(2)) && x * x + y * y > 9.0
         }),
     );
@@ -757,6 +469,7 @@ fn button(w: i32, h: i32, n: usize, sign: impl Fn(f32, f32) -> bool) -> Vec<u8> 
                     p.set(x, y, Ramp::Steel.at(v));
                 }
             }
+            let mut mark = Picture::new(w, h);
             let push = i32::from(f == 1);
             for y in 0..h {
                 for x in 0..w {
@@ -764,10 +477,19 @@ fn button(w: i32, h: i32, n: usize, sign: impl Fn(f32, f32) -> bool) -> Vec<u8> 
                         (x - push) as f32 - (w - 1) as f32 / 2.0,
                         (y - push) as f32 - (h - 1) as f32 / 2.0,
                     ) {
-                        p.set(x, y, ink);
+                        mark.set(x, y, ink);
                     }
                 }
             }
+            // The sign stands out of the plate and throws a shadow on it.
+            for y in 0..h {
+                for x in 0..w {
+                    if mark.get(x, y) != 0 {
+                        p.set(x + 1, y + 1, Ramp::Steel.at(1));
+                    }
+                }
+            }
+            p.paste(&emboss(&mark), 0, 0);
             p
         })
         .collect();

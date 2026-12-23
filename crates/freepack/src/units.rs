@@ -1,42 +1,51 @@
-//! The vehicles, ships and aircraft of the three sides.
+//! The vehicles, ships and aircraft of the three sides, as painted model
+//! kits: a few big masses each, one oversized piece of equipment that says
+//! what the thing does, dark recesses and bright bare metal.
 //!
-//! - The Compact's craft float on a glowing ring: pale curved shells,
-//!   glass, hoops.
-//! - The Combine's roll on tracks: slabs of iron, stacks and big bores.
-//! - The Choir's walk or swim: shells, spines and sap.
+//! - The Compact's craft are hovercraft and jets in naval grey: rubber
+//!   skirts, ducted fans, radar and great lenses.
+//! - The Combine's are slabs of iron and oxide primer on tracks, with
+//!   stacks and big bores.
+//! - The Choir's walk or crawl: green copper armour on brass legs, with
+//!   boilers, coils and tanks of acid.
 
 use crate::buildings::{limb, ring};
-use crate::solid::{HOUSE as PAINT, Mat, Model, Pattern, V, glow, mat};
+use crate::solid::{HOUSE as PAINT, Mat, Model, Pattern, V, glow, mat, soft};
 use crate::voxels::{Craft, Section};
 
 const X: V = V(1.0, 0.0, 0.0);
 const Y: V = V(0.0, 1.0, 0.0);
 const Z: V = V(0.0, 0.0, 1.0);
 
-/// Paint in the owner's colour, in riveted plates.
-const HOUSE: Mat = PAINT.with(Pattern::Hull(0.33));
-const WHITE: Mat = mat(0.70, 0.77, 0.86).with(Pattern::Hull(0.31));
-const SHELL: Mat = mat(0.42, 0.51, 0.61).with(Pattern::Hull(0.23));
-const GLASS: Mat = mat(0.12, 0.34, 0.52).with(Pattern::Hull(0.24));
+/// Gloss paint in the owner's colour, in riveted plates.
+const HOUSE: Mat = PAINT.with(Pattern::Hull(0.34));
+/// Black openings.
+const PIT: Mat = soft(0.05, 0.05, 0.06);
+const RUBBER: Mat = soft(0.10, 0.10, 0.11);
+const GUNMETAL: Mat = mat(0.22, 0.23, 0.25).metal(0.8);
+const CHROME: Mat = mat(0.62, 0.65, 0.68).metal(1.0);
+const TREAD: Mat = mat(0.17, 0.16, 0.15).with(Pattern::Ribs(0.085));
+
+const GREY: Mat = mat(0.50, 0.54, 0.56).with(Pattern::Hull(0.30));
+const SLATE: Mat = mat(0.25, 0.29, 0.34).with(Pattern::Hull(0.24));
+const GLASS: Mat = mat(0.07, 0.14, 0.20).metal(1.0);
 const CYAN: Mat = glow(0.35, 1.0, 0.95);
 
-const IRON: Mat = mat(0.40, 0.39, 0.385).with(Pattern::Hull(0.25));
-const PLATE: Mat = mat(0.56, 0.54, 0.51).with(Pattern::Hull(0.16));
-const DARK: Mat = mat(0.15, 0.14, 0.14);
-const RUST: Mat = mat(0.58, 0.31, 0.20).with(Pattern::Hull(0.19));
+const IRON: Mat = mat(0.31, 0.30, 0.28).with(Pattern::Hull(0.25));
+const PLATE: Mat = mat(0.42, 0.40, 0.37).with(Pattern::Hull(0.20));
+const OXIDE: Mat = mat(0.42, 0.23, 0.145).with(Pattern::Hull(0.22));
+const CANVAS: Mat = soft(0.40, 0.35, 0.24).with(Pattern::Ribs(0.15));
 const EMBER: Mat = glow(1.0, 0.38, 0.08);
-const TREAD: Mat = mat(0.20, 0.19, 0.18).with(Pattern::Ribs(0.10));
+const LAMP: Mat = glow(1.0, 0.97, 0.55);
+const HAZARD: Mat = mat(0.72, 0.52, 0.12).with(Pattern::Hazard(0.13));
 
-const HIDE: Mat = mat(0.36, 0.22, 0.54).with(Pattern::Flesh(0.13));
-const BONE: Mat = mat(0.76, 0.69, 0.51).with(Pattern::Mottle(0.05));
-/// Dark horny plate.
-const CHITIN: Mat = mat(0.13, 0.22, 0.18).with(Pattern::Mottle(0.08));
-const LEAF: Mat = mat(0.24, 0.50, 0.24).with(Pattern::Mottle(0.06));
+const PATINA: Mat = mat(0.18, 0.31, 0.28).with(Pattern::Hull(0.26));
+const MOSS: Mat = mat(0.09, 0.15, 0.14).with(Pattern::Hull(0.20));
+const BRASS: Mat = mat(0.56, 0.43, 0.21).metal(0.9);
+const COPPER: Mat = mat(0.46, 0.25, 0.14).metal(0.8);
 const SAP: Mat = glow(0.45, 1.0, 0.30);
 
-const ORE: Mat = mat(0.95, 0.68, 0.16);
-const HAZARD: Mat = mat(0.95, 0.70, 0.12).with(Pattern::Hazard(0.16));
-const SCREW: Mat = mat(0.62, 0.60, 0.56);
+const ORE: Mat = soft(0.56, 0.44, 0.20).with(Pattern::Mottle(0.05));
 
 /// The craft with the given id.
 ///
@@ -52,13 +61,12 @@ pub fn craft(id: &str) -> Craft {
     };
     // The small ones are drawn larger than life, to read at a glance.
     c.scale(match id {
-        "MESKIFF" | "KIRIVET" => 1.22,
-        "VCBEETLE" => 1.18,
-        "MEVIGIL" | "KIRATTLE" | "VCTHORN" | "MEKITE" | "KIGYRO" | "VCWASP" => 1.25,
-        "MELENS" | "KITHUMP" | "VCSNAIL" | "MEGLEAN" | "KIHAUL" | "VCGRAZE" => 1.15,
-        "MESWIFT" | "VCMOTH" | "MEKEEL" | "KITUG" => 1.15,
-        "MEHALO" | "MEFOUND" | "KIWORKS" => 1.12,
-        "VCMOTHER" | "KIDREAD" => 1.16,
+        "MESKIFF" | "KIRIVET" | "VCBEETLE" => 1.22,
+        "MEVIGIL" | "KIRATTLE" | "VCTHORN" | "MEKITE" | "KIGYRO" | "VCWASP" => 1.20,
+        "MELENS" | "KITHUMP" | "VCSNAIL" | "MEGLEAN" | "KIHAUL" | "VCGRAZE" => 1.12,
+        "MESWIFT" | "KIBOMB" | "VCMOTH" | "MEKEEL" | "KITUG" => 1.15,
+        "MEHALO" | "KIANVIL" | "MEFOUND" | "KIWORKS" | "VCMOTHER" => 1.10,
+        "KIDREAD" => 1.12,
         _ => 1.0,
     })
 }
@@ -75,6 +83,12 @@ pub const IDS: [&str; 41] = [
     "CVCAR", "CVLORRY",
 ];
 
+/// The dull yellow paint of a works crane.
+const BOOM: Mat = mat(0.60, 0.43, 0.14);
+
+/// The two sides of a craft.
+const SIDES: [f32; 2] = [-1.0, 1.0];
+
 fn single(m: Model) -> Craft {
     Craft {
         body: vec![Section::fixed(m)],
@@ -82,491 +96,897 @@ fn single(m: Model) -> Craft {
     }
 }
 
-/// The glowing lift ring under a floating hull.
-fn lift(m: &mut Model, x: f32, rx: f32, ry: f32) {
-    m.ball(V(x, 0.0, 0.10), V(rx, ry, 0.07), CYAN);
-    m.ball(
-        V(x, 0.0, 0.14),
-        V(rx * 1.06, ry * 1.06, 0.07),
-        mat(0.42, 0.48, 0.54),
-    );
+fn armed(m: Model, turret: Model, barrel: Option<Model>) -> Craft {
+    Craft {
+        body: vec![Section::fixed(m)],
+        turret: Some(turret),
+        barrel,
+    }
 }
 
-/// What every beast of the Choir carries: a crest of bone thorns down its
-/// back from `a` to `b`, `h` high.
-fn crest(m: &mut Model, a: V, b: V, h: f32, n: i32) {
+/// A box given by its middle, seen from above, and its foot.
+fn block(m: &mut Model, c: V, size: V, tone: Mat) {
+    m.slab(V(c.0 - size.0 / 2.0, c.1 - size.1 / 2.0, c.2), size, tone);
+}
+
+/// A grating let into a deck: a dark pit under bright slats.
+fn grille(m: &mut Model, c: V, w: f32, d: f32) {
+    block(m, c, V(w, d, 0.012), PIT);
+    let n = (w / 0.055) as i32;
     for i in 0..n {
-        let t = i as f32 / (n - 1).max(1) as f32;
-        let p = a + (b - a).times(t);
-        let h = h * (1.0 - 0.45 * t);
-        m.cone(p, p + V(-0.45 * h, 0.0, h), 0.18 * h + 0.018, 0.008, BONE);
+        let x = c.0 - w / 2.0 + (i as f32 + 0.5) * w / n as f32;
+        block(m, V(x, c.1, c.2), V(0.022, d, 0.026), GUNMETAL);
     }
+}
+
+/// A round hatch with a bright rim.
+fn hatch(m: &mut Model, c: V, r: f32, tone: Mat) {
+    m.rod(c, c + V(0.0, 0.0, 0.022), r, CHROME);
+    m.cone(c, c + V(0.0, 0.0, 0.045), r * 0.82, r * 0.62, tone);
+}
+
+/// A head lamp in its housing, looking ahead.
+fn lamp(m: &mut Model, c: V) {
+    m.rod(c - V(0.05, 0.0, 0.0), c, 0.040, GUNMETAL);
+    m.ball(c, V(0.022, 0.032, 0.032), LAMP);
+}
+
+/// A whip aerial.
+fn whip(m: &mut Model, c: V, h: f32) {
+    m.rod(c, c + V(0.0, 0.0, 0.05), 0.028, GUNMETAL);
+    m.rod(c, c + V(-0.10 * h, 0.0, h), 0.012, GUNMETAL);
+}
+
+/// A gun from `at` along `d`: a thick sleeve, a slimmer tube and a heavy
+/// muzzle.
+fn gun(m: &mut Model, at: V, d: V, l: f32, r: f32) {
+    let p = |k: f32| at + d.times(l * k);
+    m.cone(p(0.0), p(0.45), r * 1.45, r * 1.25, GUNMETAL);
+    m.rod(p(0.40), p(1.0), r, CHROME.dim(0.72));
+    m.rod(p(0.86), p(1.0), r * 1.5, GUNMETAL);
+    m.rod(p(0.98), p(1.005), r * 0.9, PIT);
+}
+
+/// A shrouded fan of radius `r` that blows along x.
+fn fan(m: &mut Model, c: V, r: f32, tone: Mat) {
+    ring(m, c, (Y, Z), r, 0.040, tone);
+    m.rod(c - V(0.012, 0.0, 0.0), c + V(0.012, 0.0, 0.0), r, PIT);
+    for i in 0..4 {
+        let a = i as f32 * 1.5708 + 0.5;
+        let tip = c + V(0.0, r * 0.9 * a.cos(), r * 0.9 * a.sin());
+        m.rod(c, tip, 0.024, CHROME);
+    }
+    m.ball(c, V(0.06, 0.05, 0.05), CHROME);
+}
+
+/// A jet pipe that ends at `to`.
+fn jet(m: &mut Model, from: V, to: V, r: f32, fire: Mat) {
+    let d = (to - from).unit();
+    m.cone(from, to, r * 1.12, r, GUNMETAL);
+    m.rod(to - d.times(0.03), to + d.times(0.006), r * 0.80, PIT);
+    m.rod(to - d.times(0.03), to + d.times(0.012), r * 0.50, fire);
+}
+
+// ---------------------------------------------------------------------------
+// The Meridian Compact
+
+/// The rubber cushion of a hovercraft from the stern `x0` to the bow `x1`,
+/// `w` to each side, with a line of grey deck above it.
+fn cushion(m: &mut Model, x0: f32, x1: f32, w: f32, h: f32) {
+    let r = h * 0.55;
+    let nose = (x1 - x0) * 0.16;
+    let line = [
+        V(x0, -w, r),
+        V(x1 - nose, -w, r),
+        V(x1, -w * 0.55, r),
+        V(x1, w * 0.55, r),
+        V(x1 - nose, w, r),
+        V(x0, w, r),
+        V(x0, -w, r),
+    ];
+    limb(m, &line, r, r, RUBBER);
+    // The segments of the skirt.
+    for s in SIDES {
+        let n = ((x1 - x0) / 0.17) as i32;
+        for i in 0..n {
+            let x = x0 + 0.07 + 0.17 * i as f32;
+            if x < x1 - nose {
+                m.ball(
+                    V(x, w * s, r * 0.95),
+                    V(0.070, r * 1.10, r * 1.00),
+                    soft(0.17, 0.17, 0.18),
+                );
+            }
+        }
+    }
+    m.slab(V(x0, -w, 0.02), V(x1 - x0 - nose * 0.4, 2.0 * w, h), RUBBER);
+    // The lift field glows where the skirt meets the ground.
+    let low = line.map(|p| V(p.0 * 1.04, p.1 * 1.09, 0.030));
+    limb(m, &low, 0.040, 0.040, CYAN);
 }
 
 fn meridian(id: &str) -> Craft {
     let mut m = Model::new();
     match id {
         "MEFOUND" => {
-            lift(&mut m, 0.0, 0.62, 0.40);
-            m.ball(V(0.0, 0.0, 0.20), V(0.72, 0.42, 0.18), WHITE);
-            m.ball(V(0.0, 0.0, 0.20), V(0.735, 0.435, 0.05), HOUSE);
-            m.ball(
-                V(-0.12, 0.0, 0.32),
-                V(0.40, 0.36, 0.30),
-                GLASS.with(Pattern::Hull(0.14)),
+            // The base that unfolds: a landing hovercraft with the folded
+            // radar dome amidships, the bridge at one side, two great fans.
+            cushion(&mut m, -0.66, 0.68, 0.42, 0.17);
+            m.taper(
+                V(-0.70, -0.45, 0.15),
+                V(1.36, 0.90, 0.12),
+                [0.04, 0.12, 0.04, 0.04],
+                GREY,
             );
-            ring(&mut m, V(-0.12, 0.0, 0.32), (X, Y), 0.40, 0.045, WHITE);
-            ring(&mut m, V(-0.12, 0.0, 0.32), (Y, Z), 0.38, 0.035, WHITE);
-            m.ball(V(0.50, 0.0, 0.28), V(0.14, 0.17, 0.10), GLASS);
-            // The base it unfolds into rides along: two drums at the sides and
-            // the printing arch folded over the stern.
-            for s in [-1.0, 1.0] {
-                m.rod(
-                    V(0.20, 0.30 * s, 0.20),
-                    V(0.20, 0.30 * s, 0.42),
-                    0.14,
-                    WHITE,
-                );
-                m.rod(
-                    V(0.20, 0.30 * s, 0.32),
-                    V(0.20, 0.30 * s, 0.37),
-                    0.15,
-                    HOUSE,
-                );
-                m.ball(V(0.20, 0.30 * s, 0.42), V(0.125, 0.125, 0.09), GLASS);
-                limb(
-                    &mut m,
-                    &[
-                        V(-0.52, 0.34 * s, 0.24),
-                        V(-0.64, 0.33 * s, 0.56),
-                        V(-0.58, 0.18 * s, 0.80),
-                        V(-0.56, 0.0, 0.86),
-                    ],
-                    0.055,
-                    0.05,
-                    WHITE,
-                );
+            for s in SIDES {
+                m.slab(V(-0.62, 0.45 * s - 0.025, 0.16), V(1.06, 0.05, 0.10), HOUSE);
+                fan(&mut m, V(-0.62, 0.24 * s, 0.47), 0.19, HOUSE);
+                block(&mut m, V(-0.56, 0.24 * s, 0.26), V(0.14, 0.12, 0.10), SLATE);
+                block(&mut m, V(-0.40, 0.24 * s, 0.26), V(0.20, 0.26, 0.09), SLATE);
+                grille(&mut m, V(-0.40, 0.24 * s, 0.352), 0.16, 0.20);
             }
-            m.ball(V(-0.56, 0.0, 0.84), V(0.09, 0.09, 0.07), HOUSE);
-            m.ball(V(-0.56, 0.0, 0.76), V(0.05, 0.05, 0.05), CYAN);
-            m.cone(V(-0.12, 0.0, 0.55), V(-0.12, 0.0, 0.88), 0.03, 0.012, WHITE);
-            m.ball(V(-0.12, 0.0, 0.88), V(0.04, 0.04, 0.04), CYAN);
-        }
-        "MEGLEAN" => {
-            lift(&mut m, 0.0, 0.42, 0.30);
-            m.ball(V(-0.05, 0.0, 0.20), V(0.50, 0.32, 0.13), WHITE);
-            // Two ore globes and a collecting hoop in front.
-            for x in [-0.32, 0.02] {
-                m.ball(V(x, 0.0, 0.34), V(0.20, 0.24, 0.20), ORE);
-                ring(&mut m, V(x, 0.0, 0.34), (Y, Z), 0.24, 0.03, WHITE);
+            m.rod(V(0.02, 0.0, 0.26), V(0.02, 0.0, 0.40), 0.35, SLATE);
+            m.rod(V(0.02, 0.0, 0.33), V(0.02, 0.0, 0.38), 0.362, HOUSE);
+            m.ball(V(0.02, 0.0, 0.40), V(0.33, 0.33, 0.30), GREY);
+            for i in 0..3 {
+                let u = X.yaw(i as f32 * 1.0472);
+                ring(&mut m, V(0.02, 0.0, 0.40), (u, Z), 0.325, 0.022, GUNMETAL);
             }
-            m.ball(V(0.28, 0.0, 0.30), V(0.12, 0.15, 0.11), GLASS);
-            m.slab(V(-0.46, -0.30, 0.20), V(0.55, 0.05, 0.09), HOUSE);
-            m.slab(V(-0.46, 0.25, 0.20), V(0.55, 0.05, 0.09), HOUSE);
+            m.rod(V(0.02, 0.0, 0.68), V(0.02, 0.0, 0.74), 0.09, GUNMETAL);
+            m.ball(V(0.02, 0.0, 0.76), V(0.05, 0.05, 0.04), CYAN);
+            // The bridge.
+            m.taper(
+                V(0.40, -0.36, 0.26),
+                V(0.22, 0.30, 0.26),
+                [0.02, 0.06, 0.02, 0.02],
+                GREY,
+            );
+            m.slab(V(0.42, -0.375, 0.40), V(0.19, 0.33, 0.075), GLASS);
+            whip(&mut m, V(0.44, -0.30, 0.52), 0.30);
+            // Its crane arm lies folded along the other side.
             limb(
                 &mut m,
                 &[
-                    V(0.25, 0.26, 0.20),
-                    V(0.50, 0.30, 0.14),
-                    V(0.62, 0.0, 0.10),
-                    V(0.50, -0.30, 0.14),
-                    V(0.25, -0.26, 0.20),
+                    V(-0.24, 0.40, 0.30),
+                    V(0.42, 0.40, 0.36),
+                    V(0.56, 0.24, 0.44),
                 ],
-                0.05,
-                0.05,
-                HOUSE,
+                0.045,
+                0.035,
+                HAZARD,
             );
-            m.ball(V(0.50, 0.0, 0.08), V(0.09, 0.22, 0.03), CYAN);
+            hatch(&mut m, V(0.44, 0.10, 0.268), 0.08, SLATE);
+            lamp(&mut m, V(0.64, -0.24, 0.24));
+            lamp(&mut m, V(0.64, 0.24, 0.24));
         }
-        "MESKIFF" => {
-            // An open hover trike: a snub seat pod with a windscreen, and two
-            // long lift floats held well out on arms, with daylight between.
-            m.ball(V(-0.08, 0.0, 0.19), V(0.32, 0.13, 0.10), SHELL);
-            m.cone(V(0.10, 0.0, 0.18), V(0.60, 0.0, 0.13), 0.10, 0.012, HOUSE);
-            m.ball(V(0.08, 0.0, 0.29), V(0.07, 0.10, 0.09), GLASS);
-            m.ball(V(-0.08, 0.0, 0.10), V(0.22, 0.10, 0.04), CYAN);
-            for s in [-1.0, 1.0] {
-                m.rod(V(-0.20, 0.0, 0.20), V(-0.24, 0.34 * s, 0.17), 0.030, SHELL);
-                m.rod(V(0.12, 0.0, 0.18), V(0.16, 0.34 * s, 0.17), 0.030, SHELL);
-                m.cone(
-                    V(-0.44, 0.34 * s, 0.14),
-                    V(0.26, 0.34 * s, 0.14),
-                    0.070,
-                    0.070,
-                    WHITE,
-                );
-                m.ball(V(0.27, 0.34 * s, 0.14), V(0.16, 0.075, 0.075), HOUSE);
-                m.ball(V(-0.08, 0.34 * s, 0.08), V(0.34, 0.055, 0.035), CYAN);
-                m.ball(V(-0.45, 0.34 * s, 0.14), V(0.04, 0.055, 0.055), CYAN);
-            }
-            m.rod(V(-0.44, 0.0, 0.20), V(-0.36, 0.0, 0.20), 0.07, CYAN);
-            let mut t = Model::new();
-            t.rod(V(-0.14, 0.0, 0.27), V(-0.14, 0.0, 0.36), 0.075, HOUSE);
-            t.ball(V(-0.14, 0.0, 0.37), V(0.10, 0.08, 0.06), WHITE);
-            let mut b = Model::new();
-            b.rod(V(-0.06, 0.0, 0.38), V(0.36, 0.0, 0.38), 0.025, SHELL);
-            b.ball(V(0.36, 0.0, 0.38), V(0.04, 0.035, 0.035), CYAN);
-            return Craft {
-                body: vec![Section::fixed(m)],
-                turret: Some(t),
-                barrel: Some(b),
-            };
-        }
-        "MEHALO" => {
-            lift(&mut m, 0.0, 0.40, 0.40);
-            m.ball(V(0.0, 0.0, 0.20), V(0.40, 0.40, 0.13), WHITE);
-            ring(&mut m, V(0.0, 0.0, 0.22), (X, Y), 0.50, 0.055, HOUSE);
-            for i in 0..4 {
-                let d = V(0.5, 0.0, 0.0).yaw(i as f32 * 1.5708 + 0.785);
-                m.rod(V(0.0, 0.0, 0.22), V(d.0, d.1, 0.22), 0.04, WHITE);
-            }
-            let mut t = Model::new();
-            t.ball(V(-0.03, 0.0, 0.34), V(0.25, 0.23, 0.15), WHITE);
-            t.ball(V(0.03, 0.0, 0.41), V(0.14, 0.13, 0.12), GLASS);
-            t.slab(V(-0.32, -0.09, 0.31), V(0.12, 0.18, 0.08), HOUSE);
-            let mut b = Model::new();
-            for s in [-1.0, 1.0] {
-                b.rod(
-                    V(0.10, 0.11 * s, 0.35),
-                    V(0.58, 0.11 * s, 0.35),
-                    0.042,
-                    WHITE,
-                );
-                b.rod(
-                    V(0.38, 0.11 * s, 0.35),
-                    V(0.44, 0.11 * s, 0.35),
-                    0.058,
+        "MEGLEAN" => {
+            // The harvester: a suction mouth ahead, an open hopper amidships.
+            cushion(&mut m, -0.48, 0.42, 0.29, 0.14);
+            m.taper(
+                V(-0.52, -0.31, 0.13),
+                V(0.92, 0.62, 0.10),
+                [0.03, 0.08, 0.03, 0.03],
+                GREY,
+            );
+            m.taper(
+                V(-0.34, -0.29, 0.22),
+                V(0.48, 0.58, 0.24),
+                [-0.04, -0.04, -0.05, -0.05],
+                SLATE,
+            );
+            for s in SIDES {
+                m.taper(
+                    V(-0.36, 0.325 * s - 0.02, 0.25),
+                    V(0.52, 0.04, 0.18),
+                    [0.0, 0.0, -0.03 * s, 0.03 * s],
                     HOUSE,
                 );
-                b.ball(V(0.60, 0.11 * s, 0.35), V(0.045, 0.045, 0.045), CYAN);
+                for x in [-0.30, -0.10, 0.10] {
+                    m.rod(V(x, 0.31 * s, 0.22), V(x, 0.36 * s, 0.47), 0.022, GUNMETAL);
+                }
             }
-            return Craft {
-                body: vec![Section::fixed(m)],
-                turret: Some(t),
-                barrel: Some(b),
-            };
-        }
-        "MEVIGIL" => {
-            lift(&mut m, 0.0, 0.36, 0.24);
+            m.slab(V(-0.40, -0.34, 0.455), V(0.60, 0.68, 0.03), GREY);
+            m.slab(V(-0.35, -0.29, 0.46), V(0.50, 0.58, 0.03), PIT);
+            m.wedge(V(-0.33, -0.27, 0.46), V(0.46, 0.54, 0.13), 0.14, 0.16, ORE);
+            fan(&mut m, V(-0.50, 0.0, 0.40), 0.16, HOUSE);
+            // The cab hangs over the mouth.
             m.taper(
-                V(-0.42, -0.24, 0.14),
-                V(0.82, 0.48, 0.12),
-                [0.05, 0.14, 0.05, 0.05],
-                SHELL,
+                V(0.20, -0.15, 0.22),
+                V(0.24, 0.30, 0.24),
+                [0.0, 0.08, 0.02, 0.02],
+                GREY,
             );
-            m.slab(V(-0.40, -0.255, 0.16), V(0.68, 0.51, 0.055), HOUSE);
-            m.slab(V(-0.36, -0.17, 0.24), V(0.46, 0.34, 0.04), WHITE);
-            m.ball(V(0.27, 0.0, 0.27), V(0.13, 0.15, 0.10), GLASS);
-            // Four tubes held aloft in a fan before a listening plate.
-            let mut t = Model::new();
-            const CRADLE: Mat = mat(0.24, 0.34, 0.47);
-            t.rod(V(-0.08, 0.0, 0.22), V(-0.08, 0.0, 0.42), 0.09, CRADLE);
-            t.rod(V(-0.12, -0.38, 0.42), V(-0.12, 0.38, 0.42), 0.105, CRADLE);
-            for s in [-0.29, -0.14, 0.14, 0.29] {
-                t.rod(V(-0.15, s, 0.45), V(0.06, s, 0.76), 0.064, WHITE);
-                t.rod(V(-0.12, s, 0.50), V(-0.06, s, 0.58), 0.074, HOUSE);
-                t.rod(V(0.055, s, 0.752), V(0.072, s, 0.778), 0.050, CYAN);
-            }
-            return Craft {
-                body: vec![Section::fixed(m)],
-                turret: Some(t),
-                barrel: None,
-            };
-        }
-        "MELENS" => {
-            lift(&mut m, -0.1, 0.40, 0.18);
-            m.ball(V(-0.10, 0.0, 0.20), V(0.50, 0.20, 0.10), WHITE);
-            m.rod(V(-0.48, 0.0, 0.30), V(0.42, 0.0, 0.30), 0.055, SHELL);
-            // Three hoops narrowing to the front, the first a great lens.
-            for (x, r) in [(-0.36, 0.16), (-0.02, 0.23), (0.36, 0.31)] {
-                ring(
-                    &mut m,
-                    V(x, 0.0, 0.34),
-                    (Y, V(-0.42, 0.0, 0.907)),
-                    r,
-                    0.035,
-                    if r > 0.3 { HOUSE } else { WHITE },
-                );
-            }
-            let out = V(0.907, 0.0, 0.42);
-            m.rod(
-                V(0.35, 0.0, 0.335),
-                V(0.35, 0.0, 0.335) + out.times(0.03),
-                0.28,
+            m.taper(
+                V(0.30, -0.13, 0.31),
+                V(0.135, 0.26, 0.11),
+                [0.0, 0.045, 0.01, 0.01],
                 GLASS,
             );
-            m.rod(
-                V(0.38, 0.0, 0.35),
-                V(0.38, 0.0, 0.35) + out.times(0.02),
-                0.15,
-                CYAN,
+            // The mouth: a wide hood on two pipes, brushes glinting below.
+            m.taper(
+                V(0.46, -0.38, 0.03),
+                V(0.24, 0.76, 0.17),
+                [0.10, 0.02, 0.05, 0.05],
+                HOUSE,
             );
-            // Outriggers with lamps mark it from every side.
-            for s in [-1.0, 1.0] {
-                m.rod(
-                    V(-0.20, 0.10 * s, 0.22),
-                    V(-0.30, 0.44 * s, 0.17),
-                    0.035,
-                    SHELL,
+            m.slab(V(0.68, -0.35, 0.04), V(0.03, 0.70, 0.08), PIT);
+            for i in 0..8 {
+                let y = -0.31 + 0.088 * i as f32;
+                m.rod(V(0.69, y, 0.03), V(0.73, y, 0.10), 0.016, CHROME);
+            }
+            for s in SIDES {
+                limb(
+                    &mut m,
+                    &[
+                        V(0.56, 0.22 * s, 0.18),
+                        V(0.42, 0.25 * s, 0.38),
+                        V(0.16, 0.24 * s, 0.50),
+                    ],
+                    0.055,
+                    0.055,
+                    CHROME.dim(0.8),
                 );
-                m.ball(V(-0.30, 0.46 * s, 0.17), V(0.13, 0.06, 0.06), WHITE);
-                m.ball(V(-0.17, 0.46 * s, 0.17), V(0.04, 0.045, 0.045), CYAN);
             }
-            // Three stays meet at a bead before the glass.
-            let bead = V(0.36, 0.0, 0.34) + out.times(0.30);
-            for (y, z) in [(-0.28, 0.22), (0.28, 0.22), (0.0, 0.64)] {
-                m.rod(V(0.42 - 0.35 * z, y, z), bead, 0.018, WHITE);
-            }
-            m.ball(bead, V(0.045, 0.045, 0.045), CYAN);
-            m.ball(V(-0.50, 0.0, 0.26), V(0.12, 0.14, 0.12), GLASS);
-            m.slab(V(-0.42, -0.21, 0.18), V(0.5, 0.42, 0.03), HOUSE);
         }
-        "MEBARGE" => {
-            // A troop ferry: a long white cabin with a row of lit windows, a
-            // ramp let down at the bow, fat floats along the sides.
-            lift(&mut m, 0.0, 0.54, 0.34);
-            m.slab(V(-0.58, -0.31, 0.14), V(1.00, 0.62, 0.12), SHELL);
-            m.slab(V(-0.54, -0.24, 0.24), V(0.70, 0.48, 0.20), WHITE);
-            m.rod(V(-0.54, 0.0, 0.40), V(0.16, 0.0, 0.40), 0.24, WHITE);
-            for x in [-0.52, -0.28, -0.04] {
-                m.rod(V(x, 0.0, 0.40), V(x + 0.05, 0.0, 0.40), 0.255, HOUSE);
-            }
-            for s in [-1.0, 1.0] {
-                for x in [-0.42, -0.30, -0.18, -0.06, 0.06] {
-                    m.slab(V(x, 0.235 * s - 0.02, 0.32), V(0.07, 0.04, 0.09), CYAN);
-                }
-                m.rod(
-                    V(-0.60, 0.37 * s, 0.17),
-                    V(0.36, 0.37 * s, 0.17),
-                    0.095,
+        "MESKIFF" => {
+            // The scout: a racing sled in front of one great fan.
+            cushion(&mut m, -0.38, 0.40, 0.18, 0.11);
+            m.taper(
+                V(-0.40, -0.20, 0.10),
+                V(0.52, 0.40, 0.09),
+                [0.02, 0.0, 0.04, 0.04],
+                GREY,
+            );
+            m.taper(
+                V(0.10, -0.16, 0.10),
+                V(0.44, 0.32, 0.10),
+                [0.0, 0.34, 0.06, 0.06],
+                HOUSE,
+            );
+            m.ball(V(0.02, 0.0, 0.21), V(0.17, 0.095, 0.10), GLASS);
+            m.rod(V(-0.14, 0.0, 0.24), V(-0.36, 0.0, 0.32), 0.075, SLATE);
+            // Two low thrusters under a swept tail.
+            for s in SIDES {
+                m.taper(
+                    V(-0.56, 0.115 * s - 0.075, 0.17),
+                    V(0.34, 0.15, 0.14),
+                    [0.0, 0.14, 0.02, 0.02],
                     HOUSE,
                 );
-                m.ball(V(0.36, 0.37 * s, 0.17), V(0.13, 0.095, 0.095), HOUSE);
-                m.rod(
-                    V(-0.67, 0.37 * s, 0.17),
-                    V(-0.60, 0.37 * s, 0.17),
-                    0.065,
+                m.slab(
+                    V(-0.572, 0.115 * s - 0.055, 0.19),
+                    V(0.02, 0.11, 0.10),
                     CYAN,
                 );
-                // The bow gate's posts.
-                m.rod(
-                    V(0.38, 0.25 * s, 0.24),
-                    V(0.38, 0.25 * s, 0.50),
-                    0.03,
-                    WHITE,
+            }
+            m.slab(V(-0.60, -0.26, 0.44), V(0.15, 0.52, 0.035), GREY);
+            for s in SIDES {
+                m.wedge(
+                    V(-0.58, 0.19 * s - 0.014, 0.28),
+                    V(0.14, 0.028, 0.17),
+                    0.02,
+                    0.0,
+                    GREY,
                 );
+                // Twin guns on stub wings.
+                m.slab(
+                    V(-0.12, if s > 0.0 { 0.18 } else { -0.32 }, 0.15),
+                    V(0.16, 0.14, 0.035),
+                    SLATE,
+                );
+                gun(&mut m, V(-0.10, 0.27 * s, 0.17), X, 0.46, 0.026);
+                lamp(&mut m, V(0.27, 0.10 * s, 0.17));
             }
-            // The dark doorway and the ramp before it.
-            m.slab(
-                V(0.15, -0.17, 0.26),
-                V(0.03, 0.34, 0.26),
-                mat(0.08, 0.11, 0.17),
-            );
-            m.wedge(V(0.38, -0.24, 0.06), V(0.34, 0.48, 0.16), 0.0, 0.0, SHELL);
-            for i in 0..3 {
-                let x = 0.22 + 0.07 * i as f32;
-                m.slab(V(x, -0.20, 0.26), V(0.03, 0.40, 0.012), CYAN);
-            }
-            m.ball(V(-0.40, 0.0, 0.64), V(0.12, 0.14, 0.09), GLASS);
+            whip(&mut m, V(-0.20, 0.13, 0.19), 0.28);
         }
-        "MEKEEL" => {
-            for s in [-1.0, 1.0] {
-                m.cone(
-                    V(-0.55, 0.24 * s, 0.07),
-                    V(0.35, 0.24 * s, 0.07),
-                    0.09,
-                    0.09,
-                    WHITE,
+        "MEHALO" => {
+            // The main tank: a low hovering hull and a turret inside the
+            // great coil that feeds its guns.
+            cushion(&mut m, -0.56, 0.58, 0.36, 0.15);
+            m.taper(
+                V(-0.60, -0.39, 0.14),
+                V(1.20, 0.78, 0.13),
+                [0.05, 0.24, 0.06, 0.06],
+                GREY,
+            );
+            for s in SIDES {
+                m.taper(
+                    V(-0.52, 0.375 * s - 0.03, 0.155),
+                    V(0.90, 0.06, 0.09),
+                    [0.02, 0.12, 0.0, 0.0],
+                    HOUSE,
                 );
-                m.cone(
-                    V(0.35, 0.24 * s, 0.07),
-                    V(0.75, 0.24 * s, 0.12),
-                    0.09,
-                    0.015,
-                    WHITE,
+                block(&mut m, V(-0.46, 0.22 * s, 0.26), V(0.20, 0.20, 0.09), SLATE);
+                grille(&mut m, V(-0.46, 0.22 * s, 0.35), 0.16, 0.15);
+                jet(
+                    &mut m,
+                    V(-0.52, 0.22 * s, 0.31),
+                    V(-0.66, 0.22 * s, 0.31),
+                    0.075,
+                    CYAN,
                 );
-                m.slab(V(-0.52, 0.24 * s - 0.095, 0.06), V(0.8, 0.19, 0.035), HOUSE);
+                lamp(&mut m, V(0.50, 0.24 * s, 0.215));
+            }
+            m.slab(V(0.27, -0.12, 0.255), V(0.12, 0.24, 0.02), HOUSE);
+            let mut t = Model::new();
+            t.rod(V(0.0, 0.0, 0.26), V(0.0, 0.0, 0.32), 0.27, PIT);
+            t.cone(V(0.0, 0.0, 0.30), V(0.0, 0.0, 0.47), 0.31, 0.21, GREY);
+            t.taper(
+                V(-0.02, -0.20, 0.33),
+                V(0.34, 0.40, 0.13),
+                [0.0, 0.10, 0.05, 0.05],
+                SLATE,
+            );
+            ring(&mut t, V(0.0, 0.0, 0.38), (X, Y), 0.34, 0.050, HOUSE);
+            for i in 0..8 {
+                let d = V(0.345, 0.0, 0.0).yaw(i as f32 * 0.7854 + 0.39);
+                t.ball(V(d.0, d.1, 0.38), V(0.042, 0.042, 0.060), GUNMETAL);
+            }
+            hatch(&mut t, V(-0.06, 0.08, 0.47), 0.085, SLATE);
+            t.taper(
+                V(-0.12, -0.15, 0.47),
+                V(0.13, 0.10, 0.08),
+                [0.02, 0.02, 0.01, 0.01],
+                GUNMETAL,
+            );
+            t.slab(V(0.005, -0.135, 0.495), V(0.02, 0.07, 0.035), CYAN);
+            whip(&mut t, V(-0.18, -0.06, 0.45), 0.34);
+            let mut b = Model::new();
+            for s in SIDES {
+                let y = 0.095 * s;
+                b.rod(V(0.18, y, 0.39), V(0.80, y, 0.40), 0.042, CHROME.dim(0.8));
+                for k in 0..4 {
+                    let x = 0.32 + 0.11 * k as f32;
+                    b.rod(V(x, y, 0.395), V(x + 0.055, y, 0.395), 0.066, GUNMETAL);
+                }
+                b.rod(V(0.76, y, 0.40), V(0.88, y, 0.40), 0.068, SLATE);
+                b.rod(V(0.87, y, 0.40), V(0.888, y, 0.40), 0.044, CYAN);
+            }
+            return armed(m, t, Some(b));
+        }
+        "MEVIGIL" => {
+            // The air watch: a tilted plate of radar behind four missiles.
+            cushion(&mut m, -0.42, 0.40, 0.25, 0.12);
+            m.taper(
+                V(-0.46, -0.27, 0.11),
+                V(0.90, 0.54, 0.10),
+                [0.03, 0.14, 0.04, 0.04],
+                GREY,
+            );
+            for s in SIDES {
+                m.slab(V(-0.38, 0.27 * s - 0.02, 0.12), V(0.62, 0.04, 0.075), HOUSE);
+                lamp(&mut m, V(0.38, 0.17 * s, 0.165));
             }
             m.taper(
-                V(-0.45, -0.24, 0.13),
-                V(0.70, 0.48, 0.10),
-                [0.03, 0.12, 0.0, 0.0],
-                SHELL,
+                V(0.12, -0.18, 0.20),
+                V(0.22, 0.36, 0.15),
+                [0.0, 0.09, 0.02, 0.02],
+                SLATE,
             );
-            for s in [-1.0, 1.0] {
-                m.rod(
-                    V(-0.50, 0.33 * s, 0.05),
-                    V(0.34, 0.33 * s, 0.05),
-                    0.02,
-                    CYAN,
-                );
-            }
-            ring(&mut m, V(-0.44, 0.0, 0.32), (Y, Z), 0.22, 0.035, WHITE);
-            m.ball(V(-0.22, 0.0, 0.25), V(0.18, 0.15, 0.14), GLASS);
-            m.cone(V(-0.38, 0.0, 0.22), V(-0.44, 0.0, 0.58), 0.03, 0.012, WHITE);
+            m.taper(
+                V(0.20, -0.16, 0.25),
+                V(0.115, 0.32, 0.07),
+                [0.0, 0.05, 0.01, 0.01],
+                GLASS,
+            );
+            grille(&mut m, V(-0.38, 0.0, 0.212), 0.12, 0.34);
             let mut t = Model::new();
-            t.ball(V(0.0, 0.0, 0.27), V(0.12, 0.12, 0.09), WHITE);
-            t.rod(V(0.0, 0.0, 0.23), V(0.0, 0.0, 0.26), 0.13, HOUSE);
-            t.rod(V(0.05, 0.0, 0.30), V(0.36, 0.0, 0.30), 0.03, WHITE);
-            t.ball(V(0.37, 0.0, 0.30), V(0.04, 0.04, 0.04), CYAN);
-            return Craft {
-                body: vec![Section::fixed(m)],
-                turret: Some(t.at(V(0.16, 0.0, 0.0))),
-                barrel: None,
-            };
+            t.rod(V(-0.10, 0.0, 0.20), V(-0.10, 0.0, 0.34), 0.13, GUNMETAL);
+            block(&mut t, V(-0.10, 0.0, 0.34), V(0.18, 0.22, 0.15), SLATE);
+            let d = V(0.64, 0.0, 0.77);
+            for s in SIDES {
+                // A box of two missiles on each arm.
+                let c = V(-0.16, 0.24 * s, 0.38);
+                for (dy, dz) in [(-0.055, 0.0), (0.055, 0.0)] {
+                    let foot = c + V(0.0, dy, dz);
+                    t.rod(foot, foot + d.times(0.40), 0.060, GREY);
+                    t.rod(foot + d.times(0.10), foot + d.times(0.18), 0.068, HOUSE);
+                    t.cone(
+                        foot + d.times(0.38),
+                        foot + d.times(0.54),
+                        0.045,
+                        0.006,
+                        CHROME,
+                    );
+                }
+            }
+            t.rod(V(-0.10, -0.24, 0.42), V(-0.10, 0.24, 0.42), 0.045, GUNMETAL);
+            // A square slab of radar, tiled like a waffle iron.
+            t.rod(V(-0.20, 0.0, 0.46), V(-0.30, 0.0, 0.62), 0.035, GUNMETAL);
+            let n = V(0.907, 0.0, 0.42);
+            let v = V(-0.42, 0.0, 0.907);
+            let c = V(-0.30, 0.0, 0.72);
+            t.block(
+                (c - n.times(0.05), c),
+                (Y, v),
+                (0.21, 0.16),
+                (0.21, 0.16),
+                HOUSE,
+            );
+            t.block(
+                (c, c + n.times(0.012)),
+                (Y, v),
+                (0.18, 0.13),
+                (0.18, 0.13),
+                SLATE,
+            );
+            for a in [-0.12, -0.04, 0.04, 0.12] {
+                for b in [-0.085, 0.0, 0.085] {
+                    let p = c + Y.times(a) + v.times(b);
+                    t.block(
+                        (p, p + n.times(0.030)),
+                        (Y, v),
+                        (0.028, 0.030),
+                        (0.028, 0.030),
+                        if (a * b) == 0.0 { CYAN } else { CHROME },
+                    );
+                }
+            }
+            return armed(m, t, None);
         }
-        "MESPIRE" => {
-            m.cone(V(-0.85, 0.0, 0.10), V(0.50, 0.0, 0.10), 0.16, 0.18, WHITE);
-            m.cone(V(0.50, 0.0, 0.10), V(1.15, 0.0, 0.18), 0.18, 0.015, WHITE);
-            for s in [-1.0, 1.0] {
-                m.cone(
-                    V(-0.70, 0.36 * s, 0.05),
-                    V(0.10, 0.36 * s, 0.06),
-                    0.07,
-                    0.01,
-                    WHITE,
+        "MELENS" => {
+            // The siege engine: a lighthouse lens on a gun carriage, banks
+            // of capacitors behind it.
+            cushion(&mut m, -0.52, 0.40, 0.27, 0.13);
+            m.taper(
+                V(-0.56, -0.29, 0.12),
+                V(1.00, 0.58, 0.10),
+                [0.03, 0.14, 0.03, 0.03],
+                GREY,
+            );
+            for s in SIDES {
+                m.slab(V(-0.46, 0.29 * s - 0.02, 0.13), V(0.72, 0.04, 0.075), HOUSE);
+                // Yoke.
+                m.taper(
+                    V(0.00, 0.27 * s - 0.035, 0.21),
+                    V(0.24, 0.07, 0.32),
+                    [0.07, 0.07, 0.0, 0.0],
+                    SLATE,
+                );
+                m.rod(
+                    V(0.12, 0.23 * s, 0.50),
+                    V(0.12, 0.32 * s, 0.50),
+                    0.055,
+                    CHROME,
+                );
+                for x in [-0.48, -0.36, -0.24] {
+                    m.rod(V(x, 0.15 * s, 0.21), V(x, 0.15 * s, 0.40), 0.055, GUNMETAL);
+                    m.rod(V(x, 0.15 * s, 0.39), V(x, 0.15 * s, 0.425), 0.038, CHROME);
+                }
+            }
+            let d = V(0.94, 0.0, 0.342);
+            let c = V(0.12, 0.0, 0.50);
+            let up = V(-0.342, 0.0, 0.94);
+            let p = |k: f32| c + d.times(k);
+            m.cone(p(-0.34), p(-0.10), 0.09, 0.20, GUNMETAL);
+            m.cone(p(-0.10), p(0.22), 0.20, 0.275, GREY);
+            ring(&mut m, p(0.22), (Y, up), 0.275, 0.045, HOUSE);
+            m.rod(p(0.20), p(0.235), 0.245, GLASS);
+            for (r, k) in [(0.19, 0.016), (0.12, 0.014)] {
+                ring(&mut m, p(0.235), (Y, up), r, k, CHROME);
+            }
+            m.rod(p(0.23), p(0.255), 0.075, CYAN);
+            limb(
+                &mut m,
+                &[p(-0.32), V(-0.32, 0.0, 0.44), V(-0.36, 0.0, 0.24)],
+                0.05,
+                0.05,
+                RUBBER,
+            );
+            m.taper(
+                V(0.26, -0.27, 0.21),
+                V(0.14, 0.16, 0.11),
+                [0.0, 0.05, 0.02, 0.02],
+                GLASS,
+            );
+        }
+        "MEBARGE" => {
+            // The troop ferry: an open well deck between two side houses,
+            // a ramp at the bow, two fans astern.
+            cushion(&mut m, -0.60, 0.50, 0.36, 0.15);
+            m.slab(V(-0.62, -0.38, 0.14), V(1.12, 0.76, 0.08), GREY);
+            m.slab(V(-0.40, -0.20, 0.215), V(0.92, 0.40, 0.015), GUNMETAL);
+            for s in SIDES {
+                m.taper(
+                    V(-0.60, 0.29 * s - 0.09, 0.22),
+                    V(1.04, 0.18, 0.20),
+                    [0.0, 0.10, 0.02, 0.02],
+                    GREY,
                 );
                 m.slab(
-                    V(-0.60, if s > 0.0 { 0.10 } else { -0.36 }, 0.10),
-                    V(0.22, 0.26, 0.05),
-                    SHELL,
+                    V(-0.44, 0.385 * s - 0.012, 0.27),
+                    V(0.70, 0.024, 0.09),
+                    HOUSE,
+                );
+                for x in [-0.36, -0.14, 0.08] {
+                    hatch(&mut m, V(x, 0.29 * s, 0.42), 0.055, SLATE);
+                }
+            }
+            // One great fan stands astern, as wide as the deck.
+            fan(&mut m, V(-0.56, 0.0, 0.62), 0.27, HOUSE);
+            for s in SIDES {
+                m.rod(
+                    V(-0.56, 0.29 * s, 0.40),
+                    V(-0.56, 0.20 * s, 0.50),
+                    0.03,
+                    GUNMETAL,
+                );
+                m.slab(V(-0.72, 0.13 * s - 0.012, 0.44), V(0.13, 0.024, 0.36), GREY);
+            }
+            // The wheelhouse stands on the starboard house.
+            m.taper(
+                V(0.18, -0.38, 0.42),
+                V(0.20, 0.18, 0.15),
+                [0.02, 0.05, 0.02, 0.02],
+                GREY,
+            );
+            m.slab(V(0.20, -0.375, 0.47), V(0.18, 0.17, 0.055), GLASS);
+            whip(&mut m, V(0.22, -0.30, 0.57), 0.26);
+            // Two rows of helmets in the well.
+            for x in [-0.28, -0.12, 0.04, 0.20] {
+                for y in [-0.10, 0.10] {
+                    m.ball(V(x, y, 0.27), V(0.045, 0.045, 0.06), SLATE);
+                }
+            }
+            // The ramp hangs half open on its chains.
+            m.block(
+                (V(0.60, 0.0, 0.20), V(0.625, 0.0, 0.25)),
+                (Y, V(0.80, 0.0, 0.40).unit()),
+                (0.25, 0.17),
+                (0.25, 0.17),
+                HAZARD,
+            );
+            for s in SIDES {
+                m.rod(
+                    V(0.44, 0.27 * s, 0.42),
+                    V(0.72, 0.24 * s, 0.29),
+                    0.012,
+                    CHROME,
                 );
             }
-            m.slab(V(-0.80, -0.19, 0.14), V(1.35, 0.38, 0.05), HOUSE);
-            m.slab(V(-0.78, -0.15, 0.17), V(1.28, 0.30, 0.05), SHELL);
-            for s in [-1.0, 1.0] {
+        }
+        "MEKEEL" => {
+            // The patrol boat: a slim hydrofoil with a rapid gun forward.
+            hull(&mut m, -0.62, 0.68, 0.17, 0.17, GREY);
+            hull(&mut m, -0.63, 0.69, 0.180, 0.055, RUBBER);
+            for s in SIDES {
+                limb(
+                    &mut m,
+                    &[
+                        V(-0.62, 0.175 * s, 0.15),
+                        V(0.20, 0.180 * s, 0.15),
+                        V(0.46, 0.12 * s, 0.17),
+                        V(0.67, 0.0, 0.21),
+                    ],
+                    0.030,
+                    0.028,
+                    HOUSE,
+                );
+                // Foils.
+                m.slab(V(0.02, 0.17 * s, 0.0), V(0.12, 0.02, 0.08), CHROME);
+                m.slab(
+                    V(-0.02, if s > 0.0 { 0.17 } else { -0.36 }, 0.02),
+                    V(0.20, 0.19, 0.03),
+                    GREY,
+                );
+                // Missile tubes on the quarters.
                 m.rod(
-                    V(-0.84, 0.17 * s, 0.05),
-                    V(0.60, 0.17 * s, 0.05),
-                    0.022,
+                    V(-0.52, 0.105 * s, 0.22),
+                    V(-0.26, 0.105 * s, 0.31),
+                    0.050,
+                    SLATE,
+                );
+                m.rod(
+                    V(-0.27, 0.105 * s, 0.306),
+                    V(-0.25, 0.105 * s, 0.313),
+                    0.034,
+                    PIT,
+                );
+            }
+            m.taper(
+                V(-0.20, -0.12, 0.16),
+                V(0.34, 0.24, 0.15),
+                [0.02, 0.10, 0.02, 0.02],
+                GREY,
+            );
+            m.taper(
+                V(-0.02, -0.115, 0.22),
+                V(0.145, 0.23, 0.06),
+                [0.0, 0.04, 0.005, 0.005],
+                GLASS,
+            );
+            m.rod(V(-0.12, 0.0, 0.30), V(-0.12, 0.0, 0.52), 0.022, GUNMETAL);
+            m.slab(V(-0.14, -0.10, 0.46), V(0.035, 0.20, 0.05), GUNMETAL);
+            m.ball(V(-0.12, 0.0, 0.54), V(0.030, 0.030, 0.030), CYAN);
+            m.cone(V(0.32, 0.0, 0.16), V(0.32, 0.0, 0.27), 0.095, 0.065, HOUSE);
+            gun(&mut m, V(0.34, 0.0, 0.25), V(0.98, 0.0, 0.17), 0.30, 0.026);
+            // A dome bridge and a ring engine over the stern.
+            m.ball(V(-0.06, 0.0, 0.31), V(0.11, 0.10, 0.09), GREY);
+            m.taper(
+                V(-0.62, -0.11, 0.16),
+                V(0.22, 0.22, 0.13),
+                [0.0, 0.08, 0.02, 0.02],
+                HOUSE,
+            );
+            for s in SIDES {
+                m.rod(
+                    V(-0.63, 0.055 * s, 0.22),
+                    V(-0.61, 0.055 * s, 0.22),
+                    0.042,
                     CYAN,
                 );
             }
-            ring(&mut m, V(-0.62, 0.0, 0.30), (Y, Z), 0.27, 0.04, WHITE);
-            m.ball(V(-0.62, 0.0, 0.57), V(0.06, 0.06, 0.06), HOUSE);
-            // A stepped tower crowned with a lens.
-            for (i, r) in [0.23, 0.19, 0.15].into_iter().enumerate() {
-                let z = 0.20 + 0.16 * i as f32;
-                m.rod(V(-0.18, 0.0, z), V(-0.18, 0.0, z + 0.12), r - 0.03, GLASS);
-                m.rod(V(-0.18, 0.0, z + 0.11), V(-0.18, 0.0, z + 0.16), r, WHITE);
+            jet(&mut m, V(-0.58, 0.0, 0.08), V(-0.68, 0.0, 0.08), 0.07, CYAN);
+        }
+        "MESPIRE" => {
+            // The cruiser: a radar tower that is also its gun.
+            hull(&mut m, -0.98, 1.04, 0.28, 0.21, GREY);
+            hull(&mut m, -0.99, 1.05, 0.29, 0.06, RUBBER);
+            for s in SIDES {
+                limb(
+                    &mut m,
+                    &[
+                        V(-0.97, 0.285 * s, 0.19),
+                        V(0.28, 0.290 * s, 0.19),
+                        V(0.70, 0.19 * s, 0.22),
+                        V(1.03, 0.0, 0.26),
+                    ],
+                    0.034,
+                    0.030,
+                    HOUSE,
+                );
             }
-            m.ball(V(-0.18, 0.0, 0.80), V(0.10, 0.10, 0.12), CYAN);
-            ring(&mut m, V(-0.18, 0.0, 0.80), (X, Y), 0.20, 0.03, HOUSE);
-            for x in [0.30, 0.52] {
-                m.ball(V(x, 0.0, 0.24), V(0.09, 0.10, 0.09), WHITE);
-                m.ball(V(x, 0.0, 0.31), V(0.04, 0.04, 0.04), CYAN);
+            m.taper(
+                V(-0.44, -0.18, 0.19),
+                V(0.72, 0.36, 0.13),
+                [0.04, 0.10, 0.02, 0.02],
+                GREY,
+            );
+            m.taper(
+                V(-0.28, -0.14, 0.32),
+                V(0.42, 0.28, 0.13),
+                [0.03, 0.06, 0.02, 0.02],
+                SLATE,
+            );
+            m.taper(
+                V(-0.02, -0.145, 0.37),
+                V(0.165, 0.29, 0.05),
+                [0.0, 0.03, 0.005, 0.005],
+                GLASS,
+            );
+            // The tower narrows in steps to the emitter in its hoop.
+            m.taper(
+                V(-0.24, -0.11, 0.45),
+                V(0.24, 0.22, 0.24),
+                [0.05, 0.05, 0.04, 0.04],
+                GREY,
+            );
+            for s in SIDES {
+                m.slab(
+                    V(-0.21, 0.10 * s - 0.012, 0.50),
+                    V(0.17, 0.024, 0.13),
+                    HOUSE,
+                );
+            }
+            m.cone(V(-0.12, 0.0, 0.68), V(-0.12, 0.0, 0.96), 0.095, 0.045, GREY);
+            m.rod(V(-0.12, 0.0, 0.80), V(-0.12, 0.0, 0.84), 0.095, HOUSE);
+            ring(&mut m, V(-0.12, 0.0, 1.06), (X, Y), 0.15, 0.036, HOUSE);
+            m.ball(V(-0.12, 0.0, 1.04), V(0.085, 0.085, 0.120), CYAN);
+            for i in 0..3 {
+                let d = V(0.14, 0.0, 0.0).yaw(i as f32 * 2.0944);
+                m.rod(
+                    V(-0.12, 0.0, 0.92),
+                    V(-0.12 + d.0, d.1, 1.06),
+                    0.018,
+                    CHROME,
+                );
+            }
+            // Twin ring engines on the quarters.
+            for s in SIDES {
+                ring(
+                    &mut m,
+                    V(-0.92, 0.15 * s, 0.32),
+                    (Y, Z),
+                    0.110,
+                    0.030,
+                    HOUSE,
+                );
+                m.rod(
+                    V(-0.94, 0.15 * s, 0.32),
+                    V(-0.91, 0.15 * s, 0.32),
+                    0.082,
+                    CYAN,
+                );
+            }
+            m.ball(V(0.10, 0.0, 0.42), V(0.12, 0.11, 0.09), GREY);
+            // Launch hatches ahead, a helicopter's deck astern.
+            for x in [0.38, 0.50, 0.62] {
+                for y in [-0.065, 0.065] {
+                    block(&mut m, V(x, y, 0.205), V(0.09, 0.10, 0.025), SLATE);
+                    block(&mut m, V(x, y, 0.225), V(0.05, 0.06, 0.012), CHROME);
+                }
+            }
+            m.rod(V(-0.72, 0.0, 0.195), V(-0.72, 0.0, 0.215), 0.19, SLATE);
+            ring(&mut m, V(-0.72, 0.0, 0.212), (X, Y), 0.13, 0.016, CHROME);
+            for x in [-0.50, 0.30] {
+                m.rod(V(x, 0.0, 0.20), V(x, 0.0, 0.28), 0.07, GUNMETAL);
+                let d = if x < 0.0 { -1.0 } else { 1.0 };
+                gun(&mut m, V(x, 0.0, 0.27), V(d, 0.0, 0.10).unit(), 0.24, 0.024);
             }
         }
         "MESWIFT" => {
-            // A white delta swept far back, twin fins and a glowing hoop of an
-            // engine at the tail.
-            m.cone(V(-0.38, 0.0, 0.14), V(0.10, 0.0, 0.15), 0.12, 0.12, WHITE);
-            m.cone(V(0.10, 0.0, 0.15), V(0.70, 0.0, 0.11), 0.12, 0.012, WHITE);
-            m.ball(V(0.20, 0.0, 0.23), V(0.20, 0.075, 0.075), GLASS);
-            for s in [-1.0, 1.0] {
-                for i in 0..12 {
-                    let t = i as f32 / 11.0;
-                    let y = 0.08 + 0.52 * t;
-                    let front = 0.28 - 0.66 * t;
-                    let back = -0.40 - 0.08 * t;
+            // The strike jet: a cranked delta on two engines.
+            m.taper(
+                V(-0.50, -0.13, 0.10),
+                V(0.64, 0.26, 0.11),
+                [0.0, 0.12, 0.05, 0.05],
+                GREY,
+            );
+            m.cone(V(0.02, 0.0, 0.155), V(0.40, 0.0, 0.145), 0.085, 0.055, GREY);
+            m.cone(
+                V(0.38, 0.0, 0.146),
+                V(0.66, 0.0, 0.135),
+                0.056,
+                0.008,
+                SLATE,
+            );
+            m.ball(V(0.22, 0.0, 0.205), V(0.16, 0.050, 0.060), GLASS);
+            for s in SIDES {
+                // Wing, narrowing in strips from the root to the tip.
+                for i in 0..13 {
+                    let t = i as f32 / 12.0;
+                    let y = 0.11 + 0.46 * t;
+                    let front = 0.20 - 0.50 * t - 0.10 * (0.3 - t).max(0.0);
+                    let back = -0.44 - 0.04 * t;
+                    let tone = if (0.52..0.86).contains(&t) {
+                        HOUSE
+                    } else {
+                        GREY
+                    };
                     m.slab(
-                        V(back, if s > 0.0 { y } else { -y - 0.05 }, 0.10),
-                        V(front - back, 0.05, 0.045),
-                        if (0.42..0.78).contains(&t) {
-                            HOUSE
-                        } else {
-                            WHITE
-                        },
+                        V(back, if s > 0.0 { y } else { -y - 0.042 }, 0.125),
+                        V(front - back, 0.042, 0.034),
+                        tone,
+                    );
+                    m.slab(
+                        V(back - 0.05, if s > 0.0 { y } else { -y - 0.042 }, 0.13),
+                        V(0.05, 0.042, 0.022),
+                        SLATE,
+                    );
+                }
+                // Intake, engine, fin, missile, foreplane.
+                m.taper(
+                    V(-0.16, 0.105 * s - 0.045, 0.07),
+                    V(0.26, 0.09, 0.11),
+                    [0.0, 0.04, 0.0, 0.0],
+                    SLATE,
+                );
+                m.slab(V(0.085, 0.105 * s - 0.035, 0.085), V(0.02, 0.07, 0.07), PIT);
+                jet(
+                    &mut m,
+                    V(-0.40, 0.075 * s, 0.155),
+                    V(-0.60, 0.075 * s, 0.155),
+                    0.070,
+                    CYAN,
+                );
+                for k in 0..4 {
+                    let u = k as f32;
+                    m.slab(
+                        V(
+                            -0.54 - 0.03 * u,
+                            (0.15 + 0.022 * u) * s - 0.014,
+                            0.19 + 0.055 * u,
+                        ),
+                        V(0.22 - 0.03 * u, 0.028, 0.056),
+                        HOUSE,
                     );
                 }
                 m.rod(
-                    V(0.26, 0.10 * s, 0.13),
-                    V(-0.42, 0.62 * s, 0.13),
-                    0.028,
-                    SHELL,
+                    V(-0.26, 0.32 * s, 0.09),
+                    V(0.06, 0.32 * s, 0.09),
+                    0.026,
+                    CHROME,
                 );
-                m.wedge(
-                    V(-0.52, 0.27 * s - 0.02, 0.13),
-                    V(0.26, 0.04, 0.26),
-                    0.10,
-                    0.0,
+                m.cone(
+                    V(0.05, 0.32 * s, 0.09),
+                    V(0.13, 0.32 * s, 0.09),
+                    0.026,
+                    0.004,
                     HOUSE,
                 );
-                m.rod(
-                    V(-0.12, 0.34 * s, 0.07),
-                    V(0.10, 0.34 * s, 0.07),
-                    0.045,
-                    SHELL,
-                );
-                m.ball(V(0.11, 0.34 * s, 0.07), V(0.045, 0.04, 0.04), CYAN);
             }
-            ring(&mut m, V(-0.44, 0.0, 0.15), (Y, Z), 0.15, 0.04, WHITE);
-            m.rod(V(-0.47, 0.0, 0.15), V(-0.41, 0.0, 0.15), 0.12, CYAN);
+            // The lift ring set in its back.
+            m.rod(V(-0.22, 0.0, 0.20), V(-0.22, 0.0, 0.222), 0.095, CYAN);
+            ring(&mut m, V(-0.22, 0.0, 0.222), (X, Y), 0.110, 0.026, CHROME);
+            m.slab(V(-0.44, -0.035, 0.20), V(0.42, 0.07, 0.03), SLATE);
         }
         "MEKITE" => {
-            // Four small lift hoops round a slung cabin, a gun under each side.
-            m.ball(V(0.02, 0.0, 0.16), V(0.36, 0.15, 0.14), WHITE);
-            m.ball(V(0.22, 0.0, 0.19), V(0.17, 0.12, 0.11), GLASS);
-            for (x, y) in [(0.24, 0.36), (0.24, -0.36), (-0.34, 0.32), (-0.34, -0.32)] {
-                let c = V(x, y, 0.24);
-                m.rod(V(x * 0.4, 0.0, 0.20), c, 0.035, SHELL);
-                ring(
-                    &mut m,
-                    c,
-                    (X, Y),
-                    0.155,
-                    0.035,
-                    if x > 0.0 { HOUSE } else { WHITE },
-                );
-                m.rod(c, c + V(0.0, 0.0, 0.02), 0.12, CYAN);
-                m.rod(c, c + V(0.0, 0.0, 0.05), 0.045, WHITE);
-            }
-            for s in [-1.0, 1.0] {
+            // The gunship: four shrouded rotors about a glazed nose.
+            m.ball(V(0.02, 0.0, 0.14), V(0.28, 0.12, 0.11), GREY);
+            m.ball(V(0.20, 0.0, 0.14), V(0.14, 0.10, 0.09), GLASS);
+            m.cone(V(-0.20, 0.0, 0.16), V(-0.50, 0.0, 0.20), 0.07, 0.035, GREY);
+            m.wedge(
+                V(-0.58, -0.016, 0.19),
+                V(0.16, 0.032, 0.17),
+                0.04,
+                0.0,
+                HOUSE,
+            );
+            for s in SIDES {
+                for x in [-0.22, 0.24] {
+                    let c = V(x, 0.36 * s, 0.17);
+                    m.rod(V(x * 0.5, 0.0, 0.17), c, 0.034, SLATE);
+                    let rim = if x < 0.0 { HOUSE } else { GREY };
+                    ring(&mut m, c, (X, Y), 0.165, 0.036, rim);
+                    for i in 0..3 {
+                        let d = V(0.145, 0.0, 0.0).yaw(i as f32 * 1.0472 + x);
+                        m.rod(c - d, c + d, 0.012, CHROME);
+                    }
+                    m.ball(c, V(0.045, 0.045, 0.04), GUNMETAL);
+                }
+                // Gun pods under the chin and rocket drums inboard.
+                gun(&mut m, V(0.02, 0.10 * s, 0.03), X, 0.42, 0.024);
                 m.rod(
-                    V(0.0, 0.11 * s, 0.03),
-                    V(0.52, 0.11 * s, 0.02),
-                    0.038,
-                    SHELL,
+                    V(-0.14, 0.17 * s, 0.07),
+                    V(0.10, 0.17 * s, 0.07),
+                    0.050,
+                    SLATE,
                 );
                 m.rod(
-                    V(0.34, 0.11 * s, 0.02),
-                    V(0.41, 0.11 * s, 0.02),
-                    0.055,
-                    HOUSE,
+                    V(0.095, 0.17 * s, 0.07),
+                    V(0.105, 0.17 * s, 0.07),
+                    0.036,
+                    PIT,
                 );
-                m.ball(V(0.53, 0.11 * s, 0.02), V(0.045, 0.04, 0.04), CYAN);
             }
-            m.cone(V(-0.30, 0.0, 0.18), V(-0.62, 0.0, 0.22), 0.07, 0.03, WHITE);
-            m.wedge(V(-0.68, -0.02, 0.20), V(0.16, 0.04, 0.22), 0.05, 0.0, HOUSE);
         }
         "METURR" | "MEFLAKT" => {
             // Base-defence turrets stand on their pedestal's top.
             let z = 0.42;
             if id == "METURR" {
-                m.ball(V(0.0, 0.0, z + 0.10), V(0.21, 0.20, 0.17), WHITE);
-                m.ball(V(0.08, 0.0, z + 0.17), V(0.11, 0.11, 0.09), GLASS);
-                m.rod(V(0.10, 0.0, z + 0.10), V(0.52, 0.0, z + 0.10), 0.045, WHITE);
-                m.rod(V(0.34, 0.0, z + 0.10), V(0.39, 0.0, z + 0.10), 0.07, HOUSE);
-                m.ball(V(0.54, 0.0, z + 0.10), V(0.055, 0.055, 0.055), CYAN);
-            } else {
-                m.ball(V(0.0, 0.0, z + 0.06), V(0.14, 0.14, 0.12), WHITE);
-                m.rod(
-                    V(0.0, -0.26, z + 0.14),
-                    V(0.0, 0.26, z + 0.14),
-                    0.045,
+                m.cone(
+                    V(0.0, 0.0, z - 0.02),
+                    V(0.0, 0.0, z + 0.17),
+                    0.20,
+                    0.13,
+                    GREY,
+                );
+                m.taper(
+                    V(-0.22, -0.11, z + 0.02),
+                    V(0.16, 0.22, 0.15),
+                    [0.02, 0.0, 0.03, 0.03],
                     HOUSE,
                 );
-                for s in [-0.24, 0.24] {
-                    for dz in [0.0, 0.13] {
-                        m.rod(
-                            V(-0.14, s, z + dz + 0.02),
-                            V(0.16, s, z + dz + 0.24),
-                            0.058,
-                            WHITE,
-                        );
-                        m.ball(V(0.16, s, z + dz + 0.24), V(0.045, 0.045, 0.045), CYAN);
+                m.rod(
+                    V(0.08, 0.0, z + 0.10),
+                    V(0.52, 0.0, z + 0.11),
+                    0.045,
+                    CHROME,
+                );
+                for k in 0..3 {
+                    let x = 0.18 + 0.11 * k as f32;
+                    m.rod(
+                        V(x, 0.0, z + 0.10),
+                        V(x + 0.05, 0.0, z + 0.10),
+                        0.072,
+                        GUNMETAL,
+                    );
+                }
+                m.rod(V(0.50, 0.0, z + 0.11), V(0.56, 0.0, z + 0.11), 0.065, SLATE);
+                m.rod(V(0.555, 0.0, z + 0.11), V(0.57, 0.0, z + 0.11), 0.042, CYAN);
+            } else {
+                m.rod(V(0.0, 0.0, z - 0.04), V(0.0, 0.0, z + 0.10), 0.09, GUNMETAL);
+                block(&mut m, V(-0.02, 0.0, z + 0.05), V(0.16, 0.20, 0.13), SLATE);
+                let d = V(0.70, 0.0, 0.714);
+                for s in SIDES {
+                    for dz in [0.0, 0.115] {
+                        let f = V(-0.12 - 0.5 * dz, 0.17 * s, z + 0.03 + dz);
+                        m.rod(f, f + d.times(0.36), 0.052, GREY);
+                        m.rod(f + d.times(0.08), f + d.times(0.15), 0.060, HOUSE);
+                        m.cone(f + d.times(0.35), f + d.times(0.48), 0.040, 0.005, CHROME);
                     }
                 }
+                m.ball(V(0.07, 0.0, z + 0.14), V(0.035, 0.05, 0.035), CYAN);
             }
         }
         _ => panic!("no craft {id}"),
@@ -574,31 +994,43 @@ fn meridian(id: &str) -> Craft {
     single(m)
 }
 
-/// A pair of tracks `w` apart, from the rear `x` over length `l`.
+// ---------------------------------------------------------------------------
+// The Kiln Combine
+
+/// A pair of tracks `w` apart, from the rear `x` over length `l`, each `k`
+/// wide and `h` high.
 fn tracks(m: &mut Model, x: f32, l: f32, w: f32, k: f32, h: f32) {
-    for s in [-1.0, 1.0] {
-        let y = s * w - k / 2.0;
-        m.taper(
-            V(x, y, 0.0),
-            V(l, k, h * 0.55),
-            [-0.06, -0.06, 0.0, 0.0],
-            TREAD,
+    for s in SIDES {
+        let y = s * w;
+        let r = h / 2.0;
+        let (a, b) = (V(x + r, y, r), V(x + l - r, y, r));
+        let across = V(0.0, k / 2.0, 0.0);
+        // The belt around its two end wheels.
+        for c in [a, b] {
+            m.rod(c - across, c + across, r, TREAD);
+        }
+        block(m, V((a.0 + b.0) / 2.0, y, 0.0), V(l - h, k, h), TREAD);
+        // Cleats stand out along the top and the ends.
+        let n = (l / 0.095) as i32;
+        for i in 0..n {
+            let u = a.0 + (b.0 - a.0) * i as f32 / (n - 1) as f32;
+            block(m, V(u, y, h - 0.006), V(0.030, k, 0.024), GUNMETAL);
+        }
+        // Road wheels in the shadow of the side.
+        let out = V(0.0, s * (k / 2.0 - 0.006), 0.0);
+        let step = V(0.0, s * 0.026, 0.0);
+        block(
+            m,
+            V((a.0 + b.0) / 2.0, y + out.1, r * 0.35),
+            V(l - h, 0.018, h * 0.62),
+            PIT,
         );
-        m.taper(
-            V(x - 0.06, y, h * 0.55),
-            V(l + 0.12, k, h * 0.45),
-            [0.08, 0.08, 0.0, 0.0],
-            TREAD,
-        );
-        let out = s * (w + k / 2.0);
-        for i in 0..4 {
-            let u = x + l * (i as f32 + 0.5) / 4.0;
-            m.rod(
-                V(u, out - 0.02, h * 0.42),
-                V(u, out + 0.02, h * 0.42),
-                h * 0.26,
-                IRON,
-            );
+        let wheels = ((l - h) / (h * 0.66)).round().max(2.0) as i32;
+        for i in 0..=wheels {
+            let u = a.0 + (b.0 - a.0) * i as f32 / wheels as f32;
+            let c = V(u, y, r * 0.92) + out;
+            m.rod(c, c + step, h * 0.31, PLATE);
+            m.rod(c, c + step.times(1.6), h * 0.11, GUNMETAL);
         }
     }
 }
@@ -613,536 +1045,920 @@ fn hull(m: &mut Model, x0: f32, x1: f32, w: f32, h: f32, tone: Mat) {
         [-0.03, 0.0, -0.02, -0.02],
         tone,
     );
-    for i in 0..8 {
-        let u = i as f32 / 8.0;
-        let k = (1.0 - u * u).sqrt();
-        m.slab(
-            V(x0 + l * (0.62 + 0.38 * u), -w * k, 0.0),
-            V(l * 0.049, w * 2.0 * k, h * (1.0 + 0.35 * u * u)),
+    // The bow, bent from five plates a side that sweep up to the stem.
+    const N: i32 = 5;
+    let at = |i: i32| {
+        let u = (i as f32 / N as f32 * 1.5).sin() / 1.5f32.sin();
+        let k = (1.0 - u * u).max(0.0004).sqrt();
+        (x0 + l * (0.62 + 0.38 * u), w * k, h * (1.0 + 0.40 * u * u))
+    };
+    for i in 0..N {
+        let ((xa, wa, ha), (xb, wb, hb)) = (at(i), at(i + 1));
+        m.block(
+            (V(xa, 0.0, ha / 2.0), V(xb, 0.0, hb / 2.0)),
+            (V(0.0, 1.0, 0.0), V(0.0, 0.0, 1.0)),
+            (wa, ha / 2.0),
+            (wb, hb / 2.0),
             tone,
         );
     }
 }
 
+/// A smoke stack with a banded lip.
 fn stack(m: &mut Model, x: f32, y: f32, z: f32, h: f32, r: f32) {
-    m.rod(V(x, y, z), V(x, y, z + h), r, DARK);
-    m.rod(V(x, y, z + h - 0.05), V(x, y, z + h), r + 0.018, IRON);
+    m.rod(V(x, y, z), V(x, y, z + h), r, GUNMETAL);
+    m.rod(V(x, y, z + h - 0.045), V(x, y, z + h), r * 1.30, IRON);
     m.rod(
-        V(x, y, z + h - 0.02),
-        V(x, y, z + h + 0.015),
-        r * 0.62,
-        EMBER,
+        V(x, y, z + h * 0.40),
+        V(x, y, z + h * 0.40 + 0.03),
+        r * 1.18,
+        PLATE,
     );
+    m.rod(V(x, y, z + h - 0.01), V(x, y, z + h + 0.008), r * 0.85, PIT);
+}
+
+/// A furnace door: fire behind bars, facing along `x` if `side` is 0 and
+/// outward to that side otherwise.
+fn firebox(m: &mut Model, c: V, w: f32, h: f32, side: f32) {
+    if side == 0.0 {
+        m.slab(V(c.0 - 0.012, c.1 - w / 2.0, c.2), V(0.024, w, h), EMBER);
+        for i in 0..4 {
+            let y = c.1 - w / 2.0 + w * (i as f32 + 0.5) / 4.0;
+            m.slab(V(c.0 - 0.022, y - 0.011, c.2), V(0.044, 0.022, h), GUNMETAL);
+        }
+    } else {
+        m.slab(V(c.0 - w / 2.0, c.1 - 0.012, c.2), V(w, 0.024, h), EMBER);
+        for i in 0..4 {
+            let x = c.0 - w / 2.0 + w * (i as f32 + 0.5) / 4.0;
+            m.slab(V(x - 0.011, c.1 - 0.022, c.2), V(0.022, 0.044, h), GUNMETAL);
+        }
+    }
 }
 
 fn kiln(id: &str) -> Craft {
     let mut m = Model::new();
-    let riveted = IRON.with(Pattern::Hull(0.16));
     match id {
         "KIWORKS" => {
-            tracks(&mut m, -0.62, 1.24, 0.36, 0.20, 0.24);
-            m.slab(V(-0.66, -0.34, 0.16), V(1.28, 0.68, 0.18), riveted);
-            m.slab(
-                V(-0.62, -0.30, 0.34),
-                V(0.78, 0.60, 0.26),
-                RUST.with(Pattern::Bricks(0.09)),
-            );
-            m.wedge(
-                V(-0.64, -0.32, 0.60),
-                V(0.82, 0.64, 0.16),
-                0.02,
-                0.30,
-                HOUSE,
-            );
-            m.slab(V(0.24, -0.26, 0.34), V(0.30, 0.52, 0.24), IRON);
-            m.slab(V(0.52, -0.20, 0.44), V(0.04, 0.40, 0.10), EMBER);
-            // The crane of the coming yard, half raised: a boom from the
-            // tail to over the bow, its frame and its hook.
-            let boom = HAZARD;
-            for s in [-0.10, 0.10] {
-                m.rod(V(-0.42, s, 0.66), V(0.78, s * 0.4, 1.00), 0.032, boom);
-                m.rod(V(0.10, s * 2.4, 0.56), V(0.02, 0.0, 1.16), 0.03, DARK);
-            }
-            for k in 0..5 {
-                let t = k as f32 / 5.0;
-                let p = |t: f32, s: f32| V(-0.42 + 1.2 * t, s * (0.10 - 0.06 * t), 0.66 + 0.34 * t);
-                m.rod(p(t, -1.0), p(t + 0.2, 1.0), 0.018, DARK);
-            }
-            m.rod(V(0.02, 0.0, 1.16), V(0.78, 0.0, 1.00), 0.014, DARK);
-            m.rod(V(0.02, 0.0, 1.16), V(-0.42, 0.0, 0.72), 0.014, DARK);
-            m.rod(V(0.78, 0.0, 1.00), V(0.78, 0.0, 0.62), 0.014, DARK);
-            m.slab(V(0.71, -0.08, 0.50), V(0.14, 0.16, 0.13), HOUSE);
-            m.slab(V(-0.20, 0.29, 0.40), V(0.26, 0.03, 0.12), EMBER);
-            m.slab(V(-0.20, -0.32, 0.40), V(0.26, 0.03, 0.12), EMBER);
-            stack(&mut m, -0.50, 0.24, 0.55, 0.40, 0.06);
-            stack(&mut m, -0.50, -0.24, 0.55, 0.40, 0.06);
-        }
-        "KIHAUL" => {
-            tracks(&mut m, -0.46, 0.84, 0.28, 0.15, 0.20);
-            m.slab(V(-0.48, -0.27, 0.14), V(0.84, 0.54, 0.12), riveted);
-            m.taper(
-                V(-0.48, -0.22, 0.26),
-                V(0.54, 0.44, 0.26),
-                [-0.05, -0.05, -0.08, -0.08],
-                RUST.with(Pattern::Ribs(0.12)),
-            );
-            m.slab(V(-0.52, -0.29, 0.50), V(0.62, 0.58, 0.035), HOUSE);
-            m.taper(
-                V(-0.46, -0.23, 0.50),
-                V(0.50, 0.46, 0.13),
-                [0.16, 0.16, 0.16, 0.16],
-                ORE.with(Pattern::Mottle(0.05)),
-            );
-            m.slab(V(0.14, -0.20, 0.26), V(0.20, 0.24, 0.24), IRON);
-            m.slab(V(0.32, -0.17, 0.36), V(0.03, 0.18, 0.09), EMBER);
-            // The toothed drum.
-            m.rod(V(0.54, -0.34, 0.15), V(0.54, 0.34, 0.15), 0.11, DARK);
-            for i in 0..5 {
-                let y = -0.30 + i as f32 * 0.15;
-                m.rod(
-                    V(0.54, y - 0.025, 0.15),
-                    V(0.54, y + 0.025, 0.15),
-                    0.15,
-                    mat(0.90, 0.70, 0.12),
+            // The base on tracks: a railway crane over a boiler house.
+            tracks(&mut m, -0.68, 1.34, 0.37, 0.21, 0.26);
+            m.slab(V(-0.68, -0.33, 0.17), V(1.30, 0.66, 0.16), IRON);
+            for s in SIDES {
+                m.slab(
+                    V(-0.62, 0.37 * s - 0.12, 0.275),
+                    V(1.14, 0.24, 0.028),
+                    OXIDE,
                 );
             }
-            for s in [-0.33, 0.33] {
-                m.rod(V(0.30, s, 0.24), V(0.54, s, 0.15), 0.035, IRON);
+            m.slab(V(-0.60, -0.31, 0.33), V(0.70, 0.62, 0.24), OXIDE);
+            m.taper(
+                V(-0.63, -0.34, 0.57),
+                V(0.76, 0.68, 0.09),
+                [0.08, 0.08, 0.14, 0.14],
+                HOUSE,
+            );
+            firebox(&mut m, V(-0.61, 0.0, 0.38), 0.30, 0.12, 0.0);
+            for s in SIDES {
+                firebox(&mut m, V(-0.28, 0.315 * s, 0.40), 0.24, 0.10, s);
+                stack(&mut m, -0.48, 0.20 * s, 0.62, 0.36, 0.055);
+            }
+            // The driver's cab, low at the front.
+            m.taper(
+                V(0.24, -0.29, 0.33),
+                V(0.30, 0.26, 0.25),
+                [0.0, 0.05, 0.02, 0.02],
+                HOUSE,
+            );
+            m.slab(V(0.30, -0.30, 0.43), V(0.245, 0.28, 0.08), GLASS);
+            grille(&mut m, V(0.38, 0.16, 0.335), 0.22, 0.20);
+            // The boom: two lattice girders from the turntable over the bow.
+            m.rod(V(-0.10, 0.0, 0.62), V(-0.10, 0.0, 0.72), 0.20, GUNMETAL);
+            let p = |t: f32, s: f32, up: f32| {
+                V(
+                    -0.16 + 1.02 * t,
+                    s * (0.11 - 0.06 * t),
+                    0.72 + 0.30 * t + up * (0.11 - 0.05 * t),
+                )
+            };
+            for s in SIDES {
+                for up in [0.0, 1.0] {
+                    m.rod(p(0.0, s, up), p(1.0, s, up), 0.026, BOOM);
+                }
+                for k in 0..4 {
+                    let t = k as f32 / 4.0;
+                    let up = (k % 2) as f32;
+                    m.rod(p(t, s, up), p(t + 0.25, s, 1.0 - up), 0.018, BOOM);
+                }
+            }
+            block(&mut m, V(-0.32, 0.0, 0.68), V(0.22, 0.34, 0.20), IRON);
+            m.slab(V(-0.44, -0.18, 0.72), V(0.03, 0.36, 0.12), HOUSE);
+            m.rod(V(-0.16, 0.0, 0.84), V(-0.08, 0.0, 1.14), 0.022, GUNMETAL);
+            m.rod(V(-0.08, 0.0, 1.14), V(0.86, 0.0, 1.08), 0.012, GUNMETAL);
+            m.rod(V(-0.08, 0.0, 1.14), V(-0.36, 0.0, 0.88), 0.012, GUNMETAL);
+            m.rod(V(0.84, 0.0, 1.04), V(0.84, 0.0, 0.66), 0.013, GUNMETAL);
+            m.slab(V(0.76, -0.07, 0.54), V(0.16, 0.14, 0.13), HOUSE);
+            lamp(&mut m, V(0.64, -0.20, 0.27));
+            lamp(&mut m, V(0.64, 0.20, 0.27));
+        }
+        "KIHAUL" => {
+            // The harvester: a tipping bin behind a coal cutter's drum.
+            tracks(&mut m, -0.52, 0.94, 0.29, 0.17, 0.22);
+            m.slab(V(-0.52, -0.26, 0.15), V(0.88, 0.52, 0.12), IRON);
+            m.taper(
+                V(-0.50, -0.27, 0.27),
+                V(0.58, 0.54, 0.24),
+                [-0.05, -0.05, -0.07, -0.07],
+                OXIDE,
+            );
+            for s in SIDES {
+                m.taper(
+                    V(-0.52, 0.315 * s - 0.018, 0.33),
+                    V(0.62, 0.036, 0.15),
+                    [0.0, 0.0, -0.03 * s, 0.03 * s],
+                    HOUSE,
+                );
+                for x in [-0.46, -0.22, 0.02] {
+                    m.rod(V(x, 0.28 * s, 0.27), V(x, 0.36 * s, 0.52), 0.024, PLATE);
+                }
+            }
+            firebox(&mut m, V(-0.535, 0.0, 0.17), 0.34, 0.10, 0.0);
+            m.slab(V(-0.56, -0.36, 0.505), V(0.70, 0.72, 0.035), IRON);
+            m.slab(V(-0.51, -0.31, 0.515), V(0.60, 0.62, 0.03), PIT);
+            m.wedge(V(-0.48, -0.28, 0.52), V(0.54, 0.56, 0.14), 0.15, 0.16, ORE);
+            m.taper(
+                V(0.16, -0.24, 0.27),
+                V(0.22, 0.28, 0.27),
+                [0.0, 0.04, 0.02, 0.02],
+                PLATE,
+            );
+            m.slab(V(0.20, -0.25, 0.39), V(0.165, 0.30, 0.08), GLASS);
+            stack(&mut m, 0.26, 0.17, 0.26, 0.42, 0.045);
+            // The cutter: a toothed drum between two heavy arms.
+            for s in SIDES {
+                limb(
+                    &mut m,
+                    &[V(0.24, 0.37 * s, 0.26), V(0.60, 0.37 * s, 0.15)],
+                    0.050,
+                    0.045,
+                    HOUSE,
+                );
+                m.rod(
+                    V(0.26, 0.31 * s, 0.38),
+                    V(0.50, 0.36 * s, 0.22),
+                    0.020,
+                    CHROME,
+                );
+            }
+            m.rod(V(0.60, -0.34, 0.15), V(0.60, 0.34, 0.15), 0.115, GUNMETAL);
+            for i in 0..5 {
+                let y = -0.27 + 0.135 * i as f32;
+                for k in 0..5 {
+                    let a = k as f32 * 1.2566 + 0.6 * i as f32;
+                    let d = V(a.cos(), 0.0, a.sin());
+                    let c = V(0.60, y, 0.15);
+                    m.cone(c + d.times(0.09), c + d.times(0.185), 0.050, 0.010, PLATE);
+                }
             }
         }
         "KIRIVET" => {
-            // A motor tricycle: one wheel in a fork ahead, two great drive
-            // wheels behind, a brick firebox between them and the rider in
-            // the open at a pintle gun.
-            for s in [-1.0, 1.0] {
+            // The scout: an armoured motor tricycle with a naval gun on it.
+            for s in SIDES {
                 m.rod(
-                    V(-0.20, 0.17 * s, 0.17),
-                    V(-0.20, 0.27 * s, 0.17),
-                    0.175,
-                    DARK,
-                );
-                m.rod(
-                    V(-0.20, 0.265 * s, 0.17),
-                    V(-0.20, 0.285 * s, 0.17),
-                    0.095,
-                    IRON,
-                );
-                m.rod(
+                    V(-0.20, 0.16 * s, 0.17),
                     V(-0.20, 0.28 * s, 0.17),
-                    V(-0.20, 0.295 * s, 0.17),
-                    0.04,
-                    EMBER,
+                    0.175,
+                    RUBBER,
                 );
-                // Mudguards in the owner's colour.
-                m.slab(V(-0.36, 0.22 * s - 0.06, 0.345), V(0.32, 0.12, 0.03), HOUSE);
                 m.rod(
-                    V(0.16, 0.045 * s, 0.32),
-                    V(0.40, 0.055 * s, 0.13),
-                    0.022,
-                    IRON,
+                    V(-0.20, 0.27 * s, 0.17),
+                    V(-0.20, 0.292 * s, 0.17),
+                    0.105,
+                    PLATE,
                 );
-                m.rod(V(0.17, 0.0, 0.36), V(0.10, 0.17 * s, 0.40), 0.018, DARK);
+                m.rod(
+                    V(-0.20, 0.27 * s, 0.17),
+                    V(-0.20, 0.31 * s, 0.17),
+                    0.040,
+                    GUNMETAL,
+                );
+                m.taper(
+                    V(-0.40, 0.22 * s - 0.07, 0.34),
+                    V(0.40, 0.14, 0.05),
+                    [0.08, 0.08, 0.0, 0.0],
+                    PLATE,
+                );
+                m.rod(
+                    V(0.18, 0.055 * s, 0.33),
+                    V(0.44, 0.065 * s, 0.13),
+                    0.022,
+                    CHROME,
+                );
             }
-            m.rod(V(0.40, -0.035, 0.12), V(0.40, 0.035, 0.12), 0.125, DARK);
-            m.rod(V(0.40, -0.05, 0.12), V(0.40, 0.05, 0.12), 0.055, IRON);
-            m.slab(V(0.30, -0.05, 0.255), V(0.22, 0.10, 0.025), HOUSE);
-            m.ball(V(0.24, 0.0, 0.34), V(0.05, 0.05, 0.05), EMBER);
-            m.slab(
-                V(-0.40, -0.15, 0.14),
-                V(0.30, 0.30, 0.17),
-                RUST.with(Pattern::Bricks(0.05)),
-            );
-            m.slab(V(-0.415, -0.08, 0.17), V(0.02, 0.16, 0.10), EMBER);
+            m.rod(V(0.44, -0.05, 0.13), V(0.44, 0.05, 0.13), 0.135, RUBBER);
+            m.rod(V(0.44, -0.06, 0.13), V(0.44, 0.06, 0.13), 0.060, PLATE);
             m.taper(
-                V(-0.12, -0.09, 0.15),
-                V(0.34, 0.18, 0.15),
-                [0.0, 0.08, 0.02, 0.02],
+                V(0.32, -0.065, 0.27),
+                V(0.26, 0.13, 0.035),
+                [0.04, 0.04, 0.0, 0.0],
                 HOUSE,
             );
-            stack(&mut m, -0.34, 0.09, 0.30, 0.20, 0.04);
-            // The rider.
-            m.cone(V(-0.06, 0.0, 0.28), V(-0.04, 0.0, 0.45), 0.075, 0.065, DARK);
-            m.ball(
-                V(-0.03, 0.0, 0.51),
-                V(0.055, 0.055, 0.06),
-                mat(0.80, 0.58, 0.42),
+            m.taper(
+                V(-0.44, -0.15, 0.12),
+                V(0.66, 0.30, 0.16),
+                [0.03, 0.18, 0.04, 0.04],
+                IRON,
             );
-            m.ball(V(-0.04, 0.0, 0.55), V(0.065, 0.065, 0.045), HOUSE);
+            m.taper(
+                V(0.02, -0.12, 0.26),
+                V(0.20, 0.24, 0.12),
+                [0.06, 0.02, 0.03, 0.03],
+                HOUSE,
+            );
+            lamp(&mut m, V(0.27, 0.0, 0.34));
+            firebox(&mut m, V(-0.445, 0.0, 0.16), 0.18, 0.08, 0.0);
+            for s in SIDES {
+                m.rod(
+                    V(-0.20, 0.10 * s, 0.18),
+                    V(-0.48, 0.10 * s, 0.28),
+                    0.030,
+                    CHROME.dim(0.8),
+                );
+            }
+            // A little boiler and its stack ride behind.
+            m.rod(V(-0.42, -0.13, 0.30), V(-0.42, 0.13, 0.30), 0.075, OXIDE);
+            m.rod(V(-0.42, 0.15, 0.30), V(-0.42, 0.15, 0.56), 0.036, GUNMETAL);
+            m.rod(V(-0.42, 0.15, 0.53), V(-0.42, 0.15, 0.57), 0.046, IRON);
+            // The rider's helmet behind the shield.
+            m.ball(
+                V(-0.06, 0.0, 0.37),
+                V(0.07, 0.08, 0.10),
+                soft(0.20, 0.17, 0.13),
+            );
+            m.ball(V(-0.05, 0.0, 0.48), V(0.070, 0.070, 0.065), GUNMETAL);
             let mut t = Model::new();
-            t.rod(V(-0.27, 0.0, 0.30), V(-0.27, 0.0, 0.60), 0.03, IRON);
-            t.slab(V(-0.29, -0.09, 0.58), V(0.03, 0.18, 0.13), PLATE);
+            t.rod(V(-0.27, 0.0, 0.28), V(-0.27, 0.0, 0.56), 0.045, GUNMETAL);
+            t.taper(
+                V(-0.25, -0.15, 0.50),
+                V(0.05, 0.30, 0.20),
+                [0.03, 0.0, 0.05, 0.05],
+                HOUSE,
+            );
             let mut b = Model::new();
-            b.rod(V(-0.30, 0.0, 0.64), V(0.18, 0.0, 0.65), 0.032, DARK);
-            return Craft {
-                body: vec![Section::fixed(m)],
-                turret: Some(t),
-                barrel: Some(b),
-            };
+            gun(
+                &mut b,
+                V(-0.40, 0.0, 0.61),
+                V(1.0, 0.0, 0.03).unit(),
+                0.66,
+                0.030,
+            );
+            return armed(m, t, Some(b));
         }
         "KIANVIL" => {
-            tracks(&mut m, -0.58, 1.16, 0.42, 0.25, 0.27);
-            m.slab(V(-0.60, -0.34, 0.14), V(1.16, 0.68, 0.20), riveted);
-            for s in [-1.0, 1.0] {
-                m.slab(V(-0.50, 0.42 * s - 0.13, 0.275), V(0.92, 0.26, 0.03), HOUSE);
-            }
-            m.slab(V(-0.32, -0.27, 0.33), V(0.80, 0.54, 0.02), PLATE);
-            m.wedge(
-                V(0.46, -0.52, 0.10),
-                V(0.24, 1.04, 0.17),
-                0.10,
-                0.02,
-                mat(0.90, 0.70, 0.12).with(Pattern::Hazard(0.16)),
-            );
-            m.slab(
-                V(-0.62, -0.30, 0.34),
-                V(0.28, 0.60, 0.13),
-                RUST.with(Pattern::Bricks(0.06)),
-            );
-            m.slab(V(-0.635, -0.20, 0.20), V(0.02, 0.40, 0.09), EMBER);
-            stack(&mut m, -0.48, 0.18, 0.40, 0.26, 0.055);
-            stack(&mut m, -0.48, -0.18, 0.40, 0.26, 0.055);
-            let mut t = Model::new();
-            t.taper(
-                V(-0.32, -0.31, 0.35),
-                V(0.60, 0.62, 0.23),
-                [0.04, 0.12, 0.05, 0.05],
+            // The main tank: twice the armour anyone needs and two guns.
+            tracks(&mut m, -0.64, 1.28, 0.42, 0.25, 0.29);
+            m.taper(
+                V(-0.64, -0.36, 0.12),
+                V(1.26, 0.72, 0.22),
+                [0.06, 0.20, 0.0, 0.0],
                 IRON,
             );
-            t.slab(V(-0.30, -0.32, 0.42), V(0.42, 0.64, 0.08), HOUSE);
-            t.slab(V(-0.24, -0.20, 0.56), V(0.34, 0.40, 0.035), PLATE);
-            t.rod(V(-0.08, 0.10, 0.56), V(-0.08, 0.10, 0.62), 0.08, DARK);
-            let mut b = Model::new();
-            for s in [-0.13, 0.13] {
-                b.rod(V(0.18, s, 0.46), V(0.92, s, 0.47), 0.068, DARK);
-                b.rod(V(0.84, s, 0.47), V(1.00, s, 0.47), 0.100, IRON);
-                b.rod(V(0.34, s, 0.46), V(0.42, s, 0.46), 0.085, HOUSE);
+            for s in SIDES {
+                // Side skirts hung over the tracks.
+                m.slab(
+                    V(-0.58, 0.42 * s - 0.14, 0.295),
+                    V(1.12, 0.28, 0.030),
+                    OXIDE,
+                );
+                for x in [-0.56, -0.19, 0.18] {
+                    m.taper(
+                        V(x, 0.555 * s - 0.016, 0.13),
+                        V(0.34, 0.032, 0.18),
+                        [0.015, 0.015, 0.0, 0.0],
+                        HOUSE,
+                    );
+                }
+                stack(&mut m, -0.58, 0.16 * s, 0.30, 0.24, 0.050);
+                lamp(&mut m, V(0.52, 0.28 * s, 0.31));
             }
-            return Craft {
-                body: vec![Section::fixed(m)],
-                turret: Some(t),
-                barrel: Some(b),
-            };
+            m.taper(
+                V(0.44, -0.33, 0.12),
+                V(0.16, 0.66, 0.15),
+                [0.02, 0.12, 0.0, 0.0],
+                PLATE,
+            );
+            grille(&mut m, V(-0.44, 0.0, 0.342), 0.24, 0.50);
+            firebox(&mut m, V(-0.645, 0.0, 0.17), 0.36, 0.10, 0.0);
+            block(&mut m, V(0.36, 0.42, 0.325), V(0.22, 0.14, 0.07), GUNMETAL);
+            block(&mut m, V(0.36, -0.42, 0.325), V(0.18, 0.16, 0.08), CANVAS);
+            let mut t = Model::new();
+            t.rod(V(-0.02, 0.0, 0.33), V(-0.02, 0.0, 0.37), 0.29, PIT);
+            t.taper(
+                V(-0.36, -0.31, 0.36),
+                V(0.66, 0.62, 0.13),
+                [0.06, 0.16, 0.05, 0.05],
+                IRON,
+            );
+            t.taper(
+                V(-0.32, -0.27, 0.48),
+                V(0.50, 0.54, 0.09),
+                [0.04, 0.12, 0.09, 0.09],
+                HOUSE,
+            );
+            t.slab(V(-0.46, -0.22, 0.38), V(0.12, 0.44, 0.12), GUNMETAL);
+            t.slab(V(-0.455, -0.20, 0.49), V(0.10, 0.40, 0.035), CANVAS);
+            hatch(&mut t, V(-0.12, 0.13, 0.565), 0.090, PLATE);
+            t.rod(V(-0.14, -0.13, 0.56), V(-0.14, -0.13, 0.62), 0.075, IRON);
+            gun(&mut t, V(-0.12, -0.13, 0.64), X, 0.24, 0.016);
+            whip(&mut t, V(-0.30, 0.22, 0.52), 0.36);
+            let mut b = Model::new();
+            block(&mut b, V(0.24, 0.0, 0.39), V(0.14, 0.44, 0.14), GUNMETAL);
+            for s in SIDES {
+                gun(&mut b, V(0.24, 0.125 * s, 0.46), X, 0.78, 0.055);
+            }
+            return armed(m, t, Some(b));
         }
         "KIRATTLE" => {
-            // A half-track: wheels in front, tracks behind.
-            tracks(&mut m, -0.46, 0.48, 0.24, 0.13, 0.19);
-            for s in [-0.24, 0.24] {
+            // The flak wagon: a half-track under four long barrels.
+            tracks(&mut m, -0.52, 0.62, 0.24, 0.14, 0.21);
+            for s in SIDES {
                 m.rod(
-                    V(0.34, s - 0.05, 0.11),
-                    V(0.34, s + 0.05, 0.11),
-                    0.115,
-                    DARK,
+                    V(0.36, 0.17 * s, 0.12),
+                    V(0.36, 0.29 * s, 0.12),
+                    0.125,
+                    RUBBER,
                 );
+                m.rod(
+                    V(0.36, 0.28 * s, 0.12),
+                    V(0.36, 0.30 * s, 0.12),
+                    0.065,
+                    PLATE,
+                );
+                m.taper(
+                    V(0.22, 0.23 * s - 0.07, 0.24),
+                    V(0.28, 0.14, 0.04),
+                    [0.05, 0.05, 0.0, 0.0],
+                    HOUSE,
+                );
+                m.slab(
+                    V(-0.52, 0.24 * s - 0.08, 0.215),
+                    V(0.62, 0.16, 0.028),
+                    OXIDE,
+                );
+                lamp(&mut m, V(0.55, 0.10 * s, 0.24));
             }
-            m.slab(V(-0.48, -0.22, 0.15), V(0.62, 0.44, 0.09), riveted);
-            m.slab(V(-0.47, -0.21, 0.24), V(0.56, 0.42, 0.02), PLATE);
-            m.slab(V(0.10, -0.19, 0.15), V(0.20, 0.38, 0.27), RUST);
-            m.slab(V(0.08, -0.21, 0.41), V(0.24, 0.42, 0.03), HOUSE);
-            m.slab(V(0.29, -0.15, 0.30), V(0.02, 0.30, 0.09), EMBER);
+            m.slab(V(-0.54, -0.20, 0.14), V(1.04, 0.40, 0.10), IRON);
             m.taper(
-                V(0.28, -0.14, 0.13),
-                V(0.24, 0.28, 0.17),
-                [0.0, 0.05, 0.02, 0.02],
+                V(0.08, -0.19, 0.24),
+                V(0.20, 0.38, 0.19),
+                [0.02, 0.05, 0.02, 0.02],
+                HOUSE,
+            );
+            m.slab(V(0.12, -0.20, 0.32), V(0.145, 0.40, 0.065), GLASS);
+            m.taper(
+                V(0.26, -0.15, 0.22),
+                V(0.28, 0.30, 0.12),
+                [0.0, 0.05, 0.03, 0.03],
                 IRON,
             );
-            m.slab(V(-0.42, 0.215, 0.18), V(0.30, 0.02, 0.07), EMBER);
-            m.slab(V(-0.42, -0.235, 0.18), V(0.30, 0.02, 0.07), EMBER);
-            // Four long guns fan out high over the cab from a lattice stand.
+            m.slab(V(0.535, -0.09, 0.15), V(0.02, 0.18, 0.12), GUNMETAL);
+            m.slab(V(-0.54, -0.23, 0.24), V(0.60, 0.03, 0.08), IRON);
+            m.slab(V(-0.54, 0.20, 0.24), V(0.60, 0.03, 0.08), IRON);
+            // Its boiler behind the cab.
+            firebox(&mut m, V(-0.545, 0.0, 0.16), 0.26, 0.09, 0.0);
+            m.rod(V(0.02, 0.14, 0.24), V(0.02, 0.14, 0.60), 0.045, GUNMETAL);
+            m.rod(V(0.02, 0.14, 0.56), V(0.02, 0.14, 0.61), 0.057, IRON);
             let mut t = Model::new();
-            t.rod(V(0.0, 0.0, 0.24), V(0.0, 0.0, 0.30), 0.17, DARK);
-            for (x, y) in [(-0.12, -0.12), (-0.12, 0.12), (0.12, -0.12), (0.12, 0.12)] {
-                t.rod(V(x, y, 0.28), V(x * 0.4, y * 0.7, 0.54), 0.022, IRON);
-            }
-            t.slab(V(-0.10, -0.27, 0.50), V(0.14, 0.54, 0.09), HOUSE);
-            t.rod(V(-0.10, -0.24, 0.60), V(-0.10, 0.24, 0.60), 0.07, RUST);
-            for s in [-1.0, 1.0] {
-                for (y, k) in [(0.22, 0.30), (0.09, 0.12)] {
-                    let foot = V(-0.02, y * s, 0.57);
-                    let tip = V(0.32, k * s, 1.02);
-                    t.rod(foot, tip, 0.032, DARK);
-                    let d = (tip - foot).unit();
-                    t.rod(tip - d.times(0.07), tip + d.times(0.03), 0.052, IRON);
-                    t.ball(tip + d.times(0.03), V(0.035, 0.035, 0.035), EMBER);
+            t.rod(V(-0.22, 0.0, 0.23), V(-0.22, 0.0, 0.30), 0.17, GUNMETAL);
+            block(&mut t, V(-0.24, 0.0, 0.30), V(0.20, 0.20, 0.18), IRON);
+            for s in SIDES {
+                t.taper(
+                    V(-0.22, 0.24 * s - 0.09, 0.34),
+                    V(0.05, 0.18, 0.24),
+                    [0.02, 0.0, 0.02, 0.02],
+                    HOUSE,
+                );
+                for (y, z) in [(0.10, 0.44), (0.21, 0.52)] {
+                    let foot = V(-0.30, y * s, z - 0.08);
+                    let d = V(0.70, 0.05 * s, 0.71).unit();
+                    t.rod(foot, foot + d.times(0.26), 0.046, GUNMETAL);
+                    t.rod(foot, foot + d.times(0.70), 0.024, CHROME.dim(0.75));
+                    t.cone(
+                        foot + d.times(0.64),
+                        foot + d.times(0.76),
+                        0.030,
+                        0.050,
+                        GUNMETAL,
+                    );
                 }
+                t.rod(
+                    V(-0.34, 0.16 * s, 0.40),
+                    V(-0.24, 0.16 * s, 0.40),
+                    0.075,
+                    OXIDE,
+                );
             }
-            return Craft {
-                body: vec![Section::fixed(m)],
-                turret: Some(t.at(V(-0.20, 0.0, 0.0))),
-                barrel: None,
-            };
+            return armed(m, t, None);
         }
         "KITHUMP" => {
-            tracks(&mut m, -0.46, 0.92, 0.27, 0.15, 0.20);
-            m.slab(V(-0.48, -0.26, 0.12), V(0.96, 0.52, 0.14), riveted);
-            m.slab(V(-0.46, -0.24, 0.255), V(0.92, 0.48, 0.02), PLATE);
-            // One huge bore pointing at the sky.
-            m.rod(V(-0.18, 0.0, 0.26), V(0.26, 0.0, 0.78), 0.18, PLATE);
-            for k in [0.12, 0.42, 0.68] {
-                let p = |k: f32| V(-0.18, 0.0, 0.26) + V(0.44, 0.0, 0.52).times(k);
-                m.rod(p(k), p(k + 0.09), 0.20, DARK);
-            }
-            m.rod(V(0.20, 0.0, 0.71), V(0.30, 0.0, 0.83), 0.21, HOUSE);
-            m.rod(V(0.285, 0.0, 0.812), V(0.315, 0.0, 0.848), 0.14, DARK);
-            for s in [-1.0, 1.0] {
-                m.taper(
-                    V(-0.20, s * 0.22 - 0.03, 0.24),
-                    V(0.36, 0.06, 0.30),
-                    [0.10, 0.10, 0.0, 0.0],
-                    RUST,
-                );
-            }
-            // A brick firebox feeds it from behind.
-            m.slab(
-                V(-0.50, -0.20, 0.25),
-                V(0.24, 0.40, 0.20),
-                RUST.with(Pattern::Bricks(0.055)),
-            );
-            m.slab(V(-0.515, -0.12, 0.29), V(0.02, 0.24, 0.10), EMBER);
-            m.slab(V(-0.05, 0.265, 0.13), V(0.26, 0.03, 0.10), EMBER);
-            m.slab(V(-0.05, -0.295, 0.13), V(0.26, 0.03, 0.10), EMBER);
-            stack(&mut m, 0.40, 0.18, 0.36, 0.28, 0.05);
-            m.wedge(V(-0.66, -0.30, 0.02), V(0.20, 0.60, 0.22), 0.09, 0.0, DARK);
-            m.slab(V(0.30, 0.08, 0.26), V(0.16, 0.16, 0.12), IRON);
-            m.slab(
-                V(0.30, -0.24, 0.26),
-                V(0.16, 0.14, 0.09),
-                mat(0.90, 0.70, 0.12),
-            );
-        }
-        "KICRATE" => {
-            // Riveted floats along both sides carry it over water.
-            for s in [-1.0, 1.0] {
-                m.cone(
-                    V(-0.50, 0.31 * s, 0.14),
-                    V(0.36, 0.31 * s, 0.14),
-                    0.085,
-                    0.085,
-                    IRON,
-                );
-                m.ball(V(0.38, 0.31 * s, 0.14), V(0.14, 0.085, 0.085), HOUSE);
-                m.ball(V(-0.50, 0.31 * s, 0.14), V(0.07, 0.085, 0.085), DARK);
-            }
-            for x in [-0.42, -0.16, 0.38] {
-                for s in [-0.24, 0.24] {
-                    m.rod(V(x, s - 0.05, 0.11), V(x, s + 0.05, 0.11), 0.115, DARK);
-                    m.rod(V(x, s - 0.06, 0.11), V(x, s + 0.06, 0.11), 0.05, IRON);
-                }
-            }
-            m.slab(V(-0.58, -0.22, 0.13), V(1.12, 0.44, 0.07), DARK);
-            // A canvas tilt over hoops, open at the tail, where the
-            // lantern-lit benches show; men board over the let-down gate.
-            m.slab(
-                V(-0.60, -0.28, 0.20),
-                V(0.76, 0.56, 0.16),
-                RUST.with(Pattern::Ribs(0.10)),
-            );
-            let canvas = mat(0.72, 0.63, 0.45);
-            m.slab(V(-0.58, -0.27, 0.36), V(0.70, 0.54, 0.16), canvas);
-            m.rod(V(-0.58, 0.0, 0.50), V(0.12, 0.0, 0.50), 0.27, canvas);
-            for x in [-0.59, -0.36, -0.13, 0.10] {
-                m.rod(V(x, 0.0, 0.50), V(x + 0.035, 0.0, 0.50), 0.285, HOUSE);
-                m.slab(V(x, -0.285, 0.34), V(0.035, 0.57, 0.17), HOUSE);
-            }
-            m.rod(V(-0.605, 0.0, 0.50), V(-0.59, 0.0, 0.50), 0.21, DARK);
-            m.slab(V(-0.605, -0.21, 0.36), V(0.015, 0.42, 0.14), DARK);
-            m.ball(V(-0.61, 0.0, 0.58), V(0.04, 0.05, 0.05), EMBER);
-            m.wedge(V(-0.78, -0.22, 0.08), V(0.18, 0.44, 0.13), 0.12, 0.0, RUST);
-            // The cab: a visor, a lamp bar and a striped bumper.
-            m.slab(V(0.20, -0.21, 0.18), V(0.22, 0.42, 0.30), IRON);
-            m.slab(V(0.18, -0.23, 0.46), V(0.28, 0.46, 0.04), DARK);
-            m.slab(V(0.405, -0.17, 0.35), V(0.03, 0.34, 0.09), EMBER);
+            // The siege mortar: a bore a man could sleep in.
+            tracks(&mut m, -0.58, 1.12, 0.30, 0.18, 0.23);
             m.taper(
-                V(0.40, -0.17, 0.14),
-                V(0.20, 0.34, 0.17),
-                [0.0, 0.03, 0.02, 0.02],
+                V(-0.56, -0.29, 0.13),
+                V(1.08, 0.58, 0.16),
+                [0.03, 0.12, 0.0, 0.0],
                 IRON,
             );
-            m.slab(V(0.60, -0.22, 0.10), V(0.05, 0.44, 0.09), HAZARD);
-            stack(&mut m, 0.19, 0.24, 0.20, 0.42, 0.035);
+            for s in SIDES {
+                m.slab(
+                    V(-0.52, 0.30 * s - 0.10, 0.235),
+                    V(0.94, 0.20, 0.028),
+                    HOUSE,
+                );
+                // The cheeks that carry the trunnions.
+                m.taper(
+                    V(-0.26, 0.24 * s - 0.035, 0.28),
+                    V(0.44, 0.07, 0.30),
+                    [0.12, 0.12, 0.0, 0.0],
+                    OXIDE,
+                );
+                m.rod(
+                    V(-0.04, 0.20 * s, 0.52),
+                    V(-0.04, 0.31 * s, 0.52),
+                    0.060,
+                    CHROME,
+                );
+                m.rod(
+                    V(0.26, 0.12 * s, 0.30),
+                    V(0.10, 0.12 * s, 0.62),
+                    0.030,
+                    CHROME,
+                );
+            }
+            let d = V(0.60, 0.0, 0.80);
+            let p = |k: f32| V(-0.20, 0.0, 0.34) + d.times(k);
+            m.ball(p(0.0), V(0.20, 0.19, 0.19), GUNMETAL);
+            m.cone(p(0.0), p(0.50), 0.195, 0.165, PLATE);
+            for k in [0.14, 0.32] {
+                m.rod(p(k), p(k + 0.06), 0.205, GUNMETAL);
+            }
+            m.rod(p(0.46), p(0.62), 0.215, HOUSE);
+            m.rod(p(0.61), p(0.632), 0.160, PIT);
+            // A dozer spade that digs it in, and the next bomb waiting.
+            m.taper(
+                V(-0.74, -0.32, 0.02),
+                V(0.16, 0.64, 0.24),
+                [0.10, 0.0, 0.0, 0.0],
+                HAZARD,
+            );
+            m.cone(V(-0.50, 0.0, 0.40), V(-0.28, 0.0, 0.40), 0.10, 0.10, OXIDE);
+            m.ball(V(0.42, 0.17, 0.35), V(0.10, 0.10, 0.10), GUNMETAL);
+            m.taper(
+                V(0.32, -0.25, 0.29),
+                V(0.18, 0.20, 0.15),
+                [0.0, 0.05, 0.02, 0.02],
+                PLATE,
+            );
+            m.slab(V(0.36, -0.26, 0.36), V(0.135, 0.22, 0.04), GLASS);
+            lamp(&mut m, V(0.52, 0.18, 0.24));
+        }
+        "KICRATE" => {
+            // The amphibious carrier: a floating iron shed.
+            tracks(&mut m, -0.54, 1.02, 0.30, 0.17, 0.21);
+            m.taper(
+                V(-0.60, -0.29, 0.10),
+                V(1.22, 0.58, 0.20),
+                [0.06, -0.10, 0.0, 0.0],
+                IRON,
+            );
+            m.taper(
+                V(-0.58, -0.36, 0.29),
+                V(0.92, 0.72, 0.20),
+                [0.05, 0.10, 0.08, 0.08],
+                PLATE,
+            );
+            for s in SIDES {
+                m.taper(
+                    V(-0.50, 0.345 * s - 0.03, 0.30),
+                    V(0.74, 0.06, 0.12),
+                    [0.02, 0.06, 0.03 + 0.03 * s, 0.03 - 0.03 * s],
+                    HOUSE,
+                );
+                // Drums along the side keep it afloat.
+                m.rod(
+                    V(-0.54, 0.41 * s, 0.24),
+                    V(0.34, 0.41 * s, 0.24),
+                    0.075,
+                    OXIDE,
+                );
+                for x in [-0.40, -0.12, 0.16] {
+                    m.rod(
+                        V(x, 0.41 * s, 0.24),
+                        V(x + 0.04, 0.41 * s, 0.24),
+                        0.084,
+                        GUNMETAL,
+                    );
+                }
+                m.rod(
+                    V(-0.62, 0.17 * s, 0.16),
+                    V(-0.68, 0.17 * s, 0.16),
+                    0.075,
+                    BRASS,
+                );
+            }
+            m.slab(V(-0.50, -0.13, 0.485), V(0.42, 0.26, 0.022), CANVAS);
+            hatch(&mut m, V(0.06, 0.12, 0.488), 0.075, IRON);
+            m.taper(
+                V(0.40, -0.25, 0.28),
+                V(0.10, 0.50, 0.12),
+                [0.0, 0.07, 0.03, 0.03],
+                GLASS,
+            );
+            // The wave board at the bow.
+            m.taper(
+                V(0.58, -0.30, 0.20),
+                V(0.05, 0.60, 0.20),
+                [-0.08, 0.10, 0.02, 0.02],
+                HAZARD,
+            );
+            // A snorkel as tall as a mast bends over the deck.
+            limb(
+                &mut m,
+                &[
+                    V(-0.44, 0.20, 0.44),
+                    V(-0.44, 0.20, 0.98),
+                    V(-0.36, 0.20, 1.06),
+                    V(-0.24, 0.20, 1.04),
+                ],
+                0.055,
+                0.055,
+                OXIDE,
+            );
+            m.cone(
+                V(-0.26, 0.20, 1.04),
+                V(-0.16, 0.20, 1.00),
+                0.055,
+                0.105,
+                HOUSE,
+            );
+            for z in [0.62, 0.80] {
+                m.rod(V(-0.44, 0.20, z), V(-0.44, 0.20, z + 0.04), 0.068, GUNMETAL);
+            }
+            m.rod(V(0.06, -0.13, 0.48), V(0.06, -0.13, 0.57), 0.085, HOUSE);
+            gun(&mut m, V(0.08, -0.13, 0.545), X, 0.28, 0.020);
         }
         "KITUG" => {
-            hull(
-                &mut m,
-                -0.56,
-                0.72,
-                0.26,
-                0.20,
-                RUST.with(Pattern::Hull(0.16)),
-            );
-            hull(&mut m, -0.57, 0.74, 0.275, 0.05, DARK);
-            // A painted rail, tyres along the sides and a towing post.
-            for s in [-1.0, 1.0] {
+            // The patrol boat: a harbour tug with a howitzer.
+            hull(&mut m, -0.62, 0.66, 0.24, 0.21, IRON);
+            hull(&mut m, -0.63, 0.67, 0.252, 0.06, OXIDE);
+            for s in SIDES {
                 limb(
                     &mut m,
                     &[
-                        V(-0.55, 0.25 * s, 0.215),
-                        V(0.20, 0.27 * s, 0.22),
-                        V(0.50, 0.17 * s, 0.25),
-                        V(0.72, 0.0, 0.30),
+                        V(-0.60, 0.245 * s, 0.21),
+                        V(0.18, 0.250 * s, 0.21),
+                        V(0.48, 0.15 * s, 0.24),
+                        V(0.65, 0.0, 0.28),
                     ],
-                    0.045,
-                    0.045,
+                    0.036,
+                    0.034,
                     HOUSE,
                 );
-                for x in [-0.42, -0.18, 0.06] {
-                    m.rod(V(x, 0.265 * s, 0.13), V(x, 0.30 * s, 0.13), 0.075, DARK);
+                for x in [-0.44, -0.20, 0.04] {
+                    ring(&mut m, V(x, 0.26 * s, 0.14), (X, Z), 0.055, 0.024, RUBBER);
                 }
             }
-            m.rod(V(-0.50, 0.0, 0.18), V(-0.50, 0.0, 0.34), 0.05, IRON);
-            m.slab(V(-0.38, -0.16, 0.18), V(0.36, 0.32, 0.14), RUST);
-            m.slab(V(-0.32, -0.13, 0.32), V(0.26, 0.26, 0.16), IRON);
-            m.slab(V(-0.07, -0.11, 0.37), V(0.02, 0.22, 0.07), EMBER);
-            m.slab(V(-0.35, -0.16, 0.47), V(0.32, 0.32, 0.03), DARK);
-            stack(&mut m, -0.24, 0.0, 0.48, 0.32, 0.085);
-            m.rod(V(-0.24, 0.0, 0.60), V(-0.24, 0.0, 0.68), 0.092, HOUSE);
-            let mut t = Model::new();
-            t.cone(V(0.0, 0.0, 0.18), V(0.0, 0.0, 0.34), 0.15, 0.12, HOUSE);
-            t.rod(V(0.05, 0.0, 0.28), V(0.36, 0.0, 0.31), 0.05, DARK);
-            return Craft {
-                body: vec![Section::fixed(m)],
-                turret: Some(t.at(V(0.22, 0.0, 0.0))),
-                barrel: None,
-            };
+            m.taper(
+                V(-0.40, -0.16, 0.20),
+                V(0.48, 0.32, 0.12),
+                [0.0, 0.04, 0.02, 0.02],
+                OXIDE,
+            );
+            m.taper(
+                V(-0.12, -0.13, 0.32),
+                V(0.22, 0.26, 0.16),
+                [0.0, 0.03, 0.01, 0.01],
+                PLATE,
+            );
+            m.slab(V(-0.08, -0.14, 0.40), V(0.185, 0.28, 0.05), GLASS);
+            m.slab(V(-0.15, -0.16, 0.48), V(0.28, 0.32, 0.025), HOUSE);
+            m.rod(V(-0.27, 0.0, 0.30), V(-0.29, 0.0, 0.66), 0.095, IRON);
+            m.rod(V(-0.283, 0.0, 0.52), V(-0.287, 0.0, 0.60), 0.102, HOUSE);
+            m.rod(V(-0.29, 0.0, 0.655), V(-0.29, 0.0, 0.668), 0.075, PIT);
+            m.rod(V(0.30, 0.0, 0.20), V(0.30, 0.0, 0.29), 0.12, GUNMETAL);
+            m.taper(
+                V(0.20, -0.12, 0.28),
+                V(0.22, 0.24, 0.12),
+                [0.03, 0.06, 0.03, 0.03],
+                HOUSE,
+            );
+            gun(&mut m, V(0.36, 0.0, 0.34), V(0.97, 0.0, 0.24), 0.34, 0.042);
+            m.rod(V(-0.50, 0.0, 0.20), V(-0.50, 0.0, 0.30), 0.07, GUNMETAL);
         }
         "KIDREAD" => {
-            // A long iron hull with a ram bow, turrets stepped fore and aft
-            // of a brick citadel.
-            hull(
-                &mut m,
-                -1.10,
-                1.24,
-                0.29,
-                0.22,
-                IRON.with(Pattern::Hull(0.2)),
-            );
-            hull(&mut m, -1.11, 1.25, 0.305, 0.05, RUST);
-            m.cone(V(0.86, 0.0, 0.05), V(1.34, 0.0, 0.07), 0.10, 0.02, DARK);
-            for s in [-1.0, 1.0] {
+            // The battleship: a brick of iron, a tower of bridges, three
+            // great turrets.
+            hull(&mut m, -1.08, 1.12, 0.29, 0.21, IRON);
+            hull(&mut m, -1.09, 1.13, 0.302, 0.06, OXIDE);
+            for s in SIDES {
                 limb(
                     &mut m,
                     &[
-                        V(-1.06, 0.26 * s, 0.24),
-                        V(0.35, 0.29 * s, 0.24),
-                        V(0.85, 0.18 * s, 0.27),
-                        V(1.22, 0.0, 0.33),
+                        V(-1.06, 0.295 * s, 0.205),
+                        V(0.30, 0.300 * s, 0.205),
+                        V(0.78, 0.19 * s, 0.23),
+                        V(1.11, 0.0, 0.29),
                     ],
-                    0.05,
-                    0.045,
+                    0.034,
+                    0.032,
                     HOUSE,
                 );
+                // Casemate guns along the waist.
+                for x in [-0.42, -0.18, 0.06] {
+                    m.ball(V(x, 0.25 * s, 0.25), V(0.065, 0.055, 0.055), PLATE);
+                    m.rod(
+                        V(x, 0.27 * s, 0.26),
+                        V(x + 0.10, 0.40 * s, 0.28),
+                        0.020,
+                        GUNMETAL,
+                    );
+                }
             }
             m.slab(
-                V(-0.46, -0.23, 0.20),
-                V(0.70, 0.46, 0.24),
-                RUST.with(Pattern::Bricks(0.05)),
+                V(-1.00, -0.25, 0.208),
+                V(1.60, 0.50, 0.012),
+                soft(0.34, 0.26, 0.18),
             );
-            m.slab(V(-0.48, -0.24, 0.43), V(0.74, 0.48, 0.03), DARK);
-            m.slab(V(0.02, -0.14, 0.40), V(0.18, 0.28, 0.20), IRON);
-            m.slab(V(0.195, -0.12, 0.49), V(0.02, 0.24, 0.06), EMBER);
-            m.slab(V(-0.01, -0.17, 0.59), V(0.24, 0.34, 0.03), HAZARD);
-            m.rod(V(0.08, 0.0, 0.60), V(0.08, 0.0, 0.92), 0.02, DARK);
-            for x in [-0.34, -0.14] {
-                stack(&mut m, x, 0.0, 0.38, 0.38, 0.08);
-                m.rod(V(x, 0.0, 0.52), V(x, 0.0, 0.60), 0.088, HOUSE);
+            m.taper(
+                V(-0.52, -0.21, 0.21),
+                V(0.78, 0.42, 0.12),
+                [0.03, 0.05, 0.02, 0.02],
+                PLATE,
+            );
+            // The bridge tower.
+            m.taper(
+                V(0.00, -0.14, 0.33),
+                V(0.24, 0.28, 0.16),
+                [0.03, 0.03, 0.02, 0.02],
+                IRON,
+            );
+            m.slab(V(-0.02, -0.17, 0.48), V(0.27, 0.34, 0.03), HOUSE);
+            m.taper(
+                V(0.03, -0.11, 0.51),
+                V(0.17, 0.22, 0.13),
+                [0.02, 0.02, 0.01, 0.01],
+                PLATE,
+            );
+            m.slab(V(0.05, -0.12, 0.55), V(0.155, 0.24, 0.045), GLASS);
+            m.slab(V(0.02, -0.13, 0.64), V(0.20, 0.26, 0.025), HOUSE);
+            m.rod(V(0.10, 0.0, 0.66), V(0.10, 0.0, 0.96), 0.024, GUNMETAL);
+            m.slab(V(0.08, -0.13, 0.80), V(0.03, 0.26, 0.025), GUNMETAL);
+            m.rod(V(0.10, 0.0, 0.93), V(0.10, 0.0, 0.97), 0.045, PLATE);
+            for x in [-0.36, -0.16] {
+                m.rod(V(x, 0.0, 0.32), V(x - 0.03, 0.0, 0.70), 0.088, IRON);
+                m.rod(
+                    V(x - 0.018, 0.0, 0.55),
+                    V(x - 0.024, 0.0, 0.63),
+                    0.096,
+                    HOUSE,
+                );
+                m.rod(V(x - 0.03, 0.0, 0.695), V(x - 0.03, 0.0, 0.708), 0.070, PIT);
             }
-            for (x, d, z) in [(0.42, 1.0, 0.33), (0.76, 1.0, 0.24), (-0.74, -1.0, 0.24)] {
-                m.rod(V(x, 0.0, 0.18), V(x, 0.0, z), 0.13, IRON);
-                m.cone(V(x, 0.0, z), V(x, 0.0, z + 0.14), 0.165, 0.13, HOUSE);
-                for s in [-0.07, 0.07] {
-                    m.rod(V(x, s, z + 0.08), V(x + 0.38 * d, s, z + 0.13), 0.036, DARK);
+            for (x, d, z) in [(0.42, 1.0, 0.31), (0.74, 1.0, 0.22), (-0.76, -1.0, 0.22)] {
+                m.rod(V(x, 0.0, 0.20), V(x, 0.0, z), 0.15, GUNMETAL);
+                let front = if d > 0.0 { [0.03, 0.09] } else { [0.09, 0.03] };
+                m.taper(
+                    V(x - 0.17, -0.16, z),
+                    V(0.34, 0.32, 0.12),
+                    [front[0], front[1], 0.04, 0.04],
+                    HOUSE,
+                );
+                for y in [-0.085, 0.0, 0.085] {
+                    m.rod(
+                        V(x + 0.10 * d, y, z + 0.06),
+                        V(x + 0.46 * d, y, z + 0.11),
+                        0.029,
+                        GUNMETAL,
+                    );
+                    m.rod(
+                        V(x + 0.45 * d, y, z + 0.108),
+                        V(x + 0.465 * d, y, z + 0.111),
+                        0.018,
+                        PIT,
+                    );
                 }
             }
         }
         "KIBOMB" => {
-            // A fat bomber: two broad tan wings, a glass nose and two big
-            // engines, bombs slung below.
-            let cloth = mat(0.84, 0.68, 0.46).with(Pattern::Ribs(0.18));
-            m.cone(V(-0.10, 0.0, 0.12), V(0.40, 0.0, 0.12), 0.14, 0.13, riveted);
+            // The strike aircraft: a flying boxcar on four engines.
+            m.cone(V(-0.10, 0.0, 0.16), V(0.34, 0.0, 0.15), 0.115, 0.115, PLATE);
             m.cone(
-                V(-0.10, 0.0, 0.12),
-                V(-0.58, 0.0, 0.17),
-                0.14,
-                0.05,
-                riveted,
+                V(-0.10, 0.0, 0.16),
+                V(-0.62, 0.0, 0.22),
+                0.115,
+                0.045,
+                PLATE,
             );
-            m.ball(V(0.42, 0.0, 0.13), V(0.13, 0.12, 0.12), EMBER);
-            ring(&mut m, V(0.41, 0.0, 0.13), (Y, Z), 0.125, 0.025, DARK);
-            m.slab(V(-0.10, -0.74, 0.17), V(0.34, 1.48, 0.045), cloth);
-            for s in [-1.0, 1.0] {
-                m.slab(
-                    V(-0.11, if s > 0.0 { 0.50 } else { -0.75 }, 0.165),
-                    V(0.36, 0.25, 0.06),
-                    HOUSE,
-                );
-                m.rod(
-                    V(0.10, 0.32 * s, 0.16),
-                    V(0.34, 0.32 * s, 0.16),
-                    0.085,
-                    DARK,
-                );
-                m.rod(
-                    V(0.34, 0.32 * s, 0.16),
-                    V(0.37, 0.32 * s, 0.16),
-                    0.05,
-                    HOUSE,
-                );
-                m.rod(
-                    V(0.36, 0.32 * s, 0.16),
-                    V(0.372, 0.32 * s, 0.16),
-                    0.15,
-                    mat(0.60, 0.60, 0.58),
-                );
-                m.rod(V(-0.02, 0.13 * s, 0.0), V(0.20, 0.13 * s, 0.0), 0.05, DARK);
+            m.ball(V(0.36, 0.0, 0.15), V(0.15, 0.108, 0.105), GLASS);
+            ring(&mut m, V(0.40, 0.0, 0.15), (Y, Z), 0.100, 0.014, GUNMETAL);
+            m.ball(V(0.20, 0.0, 0.25), V(0.13, 0.065, 0.055), GLASS);
+            m.slab(V(-0.30, -0.05, 0.255), V(0.36, 0.10, 0.02), HOUSE);
+            // The furnace in its spine: a stack and a glowing belly door.
+            m.rod(V(-0.22, 0.0, 0.24), V(-0.30, 0.0, 0.44), 0.052, GUNMETAL);
+            m.rod(V(-0.285, 0.0, 0.40), V(-0.305, 0.0, 0.45), 0.064, IRON);
+            m.rod(V(-0.14, 0.0, 0.16), V(-0.10, 0.0, 0.16), 0.128, OXIDE);
+            m.rod(V(0.08, 0.0, 0.16), V(0.12, 0.0, 0.16), 0.128, OXIDE);
+            for s in SIDES {
+                firebox(&mut m, V(-0.01, 0.112 * s, 0.12), 0.16, 0.08, s);
             }
-            m.slab(V(-0.62, -0.28, 0.18), V(0.17, 0.56, 0.035), cloth);
-            m.slab(V(-0.64, -0.022, 0.18), V(0.20, 0.044, 0.24), HOUSE);
+            for s in SIDES {
+                for i in 0..12 {
+                    let t = i as f32 / 11.0;
+                    let y = 0.09 + 0.56 * t;
+                    let front = 0.17 - 0.10 * t;
+                    let l = 0.30 - 0.12 * t;
+                    m.slab(
+                        V(front - l, if s > 0.0 { y } else { -y - 0.054 }, 0.17),
+                        V(l, 0.054, 0.045),
+                        if t > 0.66 { HOUSE } else { PLATE },
+                    );
+                }
+                for (y, x) in [(0.24, 0.20), (0.45, 0.14)] {
+                    m.cone(
+                        V(x - 0.24, y * s, 0.17),
+                        V(x, y * s, 0.17),
+                        0.050,
+                        0.075,
+                        IRON,
+                    );
+                    m.rod(V(x, y * s, 0.17), V(x + 0.03, y * s, 0.17), 0.055, PIT);
+                    m.cone(
+                        V(x, y * s, 0.17),
+                        V(x + 0.09, y * s, 0.17),
+                        0.030,
+                        0.008,
+                        HOUSE,
+                    );
+                    m.rod(
+                        V(x + 0.055, y * s - 0.12, 0.13),
+                        V(x + 0.055, y * s + 0.12, 0.21),
+                        0.013,
+                        CHROME,
+                    );
+                }
+                m.slab(
+                    V(-0.64, if s > 0.0 { 0.02 } else { -0.26 }, 0.22),
+                    V(0.16, 0.24, 0.03),
+                    PLATE,
+                );
+                m.wedge(
+                    V(-0.68, 0.25 * s - 0.016, 0.15),
+                    V(0.20, 0.032, 0.24),
+                    0.04,
+                    0.0,
+                    HOUSE,
+                );
+                // Bombs on the racks.
+                m.cone(
+                    V(-0.14, 0.055 * s, 0.03),
+                    V(0.12, 0.055 * s, 0.03),
+                    0.030,
+                    0.055,
+                    OXIDE,
+                );
+                m.ball(V(0.12, 0.055 * s, 0.03), V(0.06, 0.055, 0.055), GUNMETAL);
+            }
+            m.rod(V(-0.62, 0.0, 0.22), V(-0.72, 0.0, 0.25), 0.030, GUNMETAL);
         }
         "KIGYRO" => {
+            // The gunship: a boiler with a rotor and a chin gun.
             m.taper(
-                V(-0.24, -0.15, 0.02),
-                V(0.50, 0.30, 0.24),
-                [0.03, 0.12, 0.03, 0.03],
-                RUST.with(Pattern::Bricks(0.08)),
+                V(-0.24, -0.15, 0.05),
+                V(0.44, 0.30, 0.22),
+                [0.06, 0.02, 0.05, 0.05],
+                IRON,
             );
-            m.slab(V(-0.25, -0.16, 0.02), V(0.40, 0.32, 0.08), IRON);
-            m.slab(V(0.13, -0.12, 0.13), V(0.10, 0.24, 0.10), EMBER);
-            m.slab(V(-0.25, -0.13, 0.25), V(0.36, 0.26, 0.03), HOUSE);
-            m.slab(V(0.06, -0.14, 0.02), V(0.05, 0.28, 0.24), PLATE);
-            // A striped boom, a boiler stack and stub wings with rockets.
-            m.rod(V(-0.20, 0.0, 0.17), V(-0.68, 0.0, 0.24), 0.05, HAZARD);
-            m.slab(V(-0.76, -0.022, 0.18), V(0.16, 0.044, 0.25), HOUSE);
-            m.rod(V(-0.70, 0.02, 0.30), V(-0.70, 0.04, 0.30), 0.14, SCREW);
-            stack(&mut m, -0.16, 0.0, 0.22, 0.16, 0.05);
-            m.slab(V(-0.12, -0.38, 0.10), V(0.16, 0.76, 0.045), IRON);
-            for s in [-0.34, 0.34] {
-                m.rod(V(-0.16, s, 0.07), V(0.20, s, 0.07), 0.075, DARK);
-                m.rod(V(0.20, s, 0.07), V(0.22, s, 0.07), 0.05, EMBER);
+            m.taper(
+                V(0.18, -0.13, 0.05),
+                V(0.22, 0.26, 0.20),
+                [0.0, 0.14, 0.05, 0.05],
+                GLASS,
+            );
+            m.taper(
+                V(0.14, -0.14, 0.02),
+                V(0.26, 0.28, 0.08),
+                [0.0, 0.03, 0.02, 0.02],
+                HOUSE,
+            );
+            m.cone(V(-0.22, 0.0, 0.20), V(-0.68, 0.0, 0.26), 0.085, 0.038, IRON);
+            m.wedge(V(-0.78, -0.02, 0.24), V(0.18, 0.04, 0.20), 0.05, 0.0, HOUSE);
+            m.rod(
+                V(-0.70, -0.045, 0.36),
+                V(-0.70, 0.03, 0.36),
+                0.030,
+                GUNMETAL,
+            );
+            m.rod(V(-0.70, -0.05, 0.24), V(-0.70, -0.05, 0.48), 0.014, CHROME);
+            for s in SIDES {
+                m.rod(
+                    V(-0.26, 0.11 * s, 0.26),
+                    V(0.04, 0.11 * s, 0.26),
+                    0.065,
+                    OXIDE,
+                );
+                m.rod(V(0.03, 0.11 * s, 0.26), V(0.05, 0.11 * s, 0.26), 0.048, PIT);
+                // Stacks, raked back, and a grate in each flank.
+                m.rod(
+                    V(-0.20, 0.12 * s, 0.26),
+                    V(-0.34, 0.17 * s, 0.44),
+                    0.042,
+                    GUNMETAL,
+                );
+                firebox(&mut m, V(-0.10, 0.150 * s, 0.14), 0.18, 0.08, s);
+                m.slab(
+                    V(-0.16, if s > 0.0 { 0.13 } else { -0.37 }, 0.11),
+                    V(0.18, 0.24, 0.035),
+                    HOUSE,
+                );
+                m.rod(
+                    V(-0.18, 0.29 * s, 0.06),
+                    V(0.08, 0.29 * s, 0.06),
+                    0.066,
+                    GUNMETAL,
+                );
+                m.rod(
+                    V(0.07, 0.29 * s, 0.06),
+                    V(0.085, 0.29 * s, 0.06),
+                    0.048,
+                    PIT,
+                );
+                m.rod(
+                    V(-0.16, 0.15 * s, -0.02),
+                    V(0.24, 0.15 * s, -0.02),
+                    0.020,
+                    GUNMETAL,
+                );
+                m.rod(
+                    V(-0.08, 0.11 * s, 0.06),
+                    V(-0.08, 0.15 * s, -0.02),
+                    0.016,
+                    GUNMETAL,
+                );
             }
-            m.rod(V(0.02, 0.0, 0.26), V(0.02, 0.0, 0.42), 0.035, DARK);
-            for i in 0..3 {
-                let d = V(0.60, 0.0, 0.0).yaw(i as f32 * 2.0944 + 0.5);
-                m.rod(V(0.02, 0.0, 0.42), V(0.02 + d.0, d.1, 0.42), 0.034, SCREW);
+            gun(
+                &mut m,
+                V(0.26, 0.0, 0.01),
+                V(1.0, 0.0, -0.08).unit(),
+                0.32,
+                0.028,
+            );
+            m.rod(V(-0.04, 0.0, 0.26), V(-0.04, 0.0, 0.40), 0.036, GUNMETAL);
+            m.rod(V(-0.04, 0.0, 0.38), V(-0.04, 0.0, 0.42), 0.070, CHROME);
+            for i in 0..4 {
+                let d = V(0.62, 0.0, 0.0).yaw(i as f32 * 1.5708 + 0.5);
+                let c = V(-0.04, 0.0, 0.40);
+                m.rod(c, c + d + V(0.0, 0.0, 0.03), 0.021, GUNMETAL);
+                m.rod(c + d.times(0.84), c + d + V(0.0, 0.0, 0.03), 0.026, HAZARD);
             }
         }
         "KITURR" | "KIFLAKT" => {
-            let z = 0.36;
+            let z = 0.42;
             if id == "KITURR" {
-                m.cone(V(0.0, 0.0, z), V(0.0, 0.0, z + 0.22), 0.27, 0.20, IRON);
-                m.rod(V(0.0, 0.0, z + 0.06), V(0.0, 0.0, z + 0.12), 0.27, HOUSE);
-                m.rod(V(0.10, 0.0, z + 0.12), V(0.56, 0.0, z + 0.14), 0.07, DARK);
-                m.rod(
-                    V(0.50, 0.0, z + 0.138),
-                    V(0.60, 0.0, z + 0.142),
-                    0.095,
+                m.taper(
+                    V(-0.24, -0.21, z - 0.03),
+                    V(0.46, 0.42, 0.20),
+                    [0.05, 0.10, 0.06, 0.06],
                     IRON,
                 );
-                stack(&mut m, -0.16, 0.0, z + 0.14, 0.18, 0.045);
+                m.taper(
+                    V(-0.19, -0.14, z + 0.165),
+                    V(0.28, 0.28, 0.05),
+                    [0.02, 0.02, 0.02, 0.02],
+                    HOUSE,
+                );
+                block(
+                    &mut m,
+                    V(0.20, 0.0, z + 0.02),
+                    V(0.10, 0.24, 0.13),
+                    GUNMETAL,
+                );
+                gun(&mut m, V(0.20, 0.0, z + 0.09), X, 0.50, 0.056);
+                hatch(&mut m, V(-0.06, 0.05, z + 0.21), 0.065, PLATE);
             } else {
-                m.rod(V(0.0, 0.0, z), V(0.0, 0.0, z + 0.10), 0.20, DARK);
-                m.slab(V(-0.05, -0.28, z + 0.05), V(0.06, 0.56, 0.24), HOUSE);
-                for s in [-0.20, -0.08, 0.08, 0.20] {
-                    m.rod(V(0.0, s, z + 0.14), V(0.34, s, z + 0.46), 0.035, DARK);
-                    m.rod(V(0.31, s, z + 0.43), V(0.36, s, z + 0.48), 0.05, IRON);
+                m.rod(V(0.0, 0.0, z - 0.05), V(0.0, 0.0, z + 0.06), 0.12, GUNMETAL);
+                block(&mut m, V(-0.04, 0.0, z + 0.04), V(0.18, 0.18, 0.14), IRON);
+                let d = V(0.70, 0.0, 0.714);
+                for s in SIDES {
+                    m.taper(
+                        V(0.02, 0.17 * s - 0.08, z + 0.03),
+                        V(0.04, 0.16, 0.20),
+                        [0.02, 0.0, 0.02, 0.02],
+                        HOUSE,
+                    );
+                    for y in [0.08, 0.20] {
+                        let f = V(-0.10, y * s, z + 0.08);
+                        m.rod(f, f + d.times(0.20), 0.045, GUNMETAL);
+                        m.rod(f, f + d.times(0.50), 0.023, CHROME.dim(0.75));
+                        m.cone(f + d.times(0.45), f + d.times(0.54), 0.028, 0.044, GUNMETAL);
+                    }
                 }
             }
         }
@@ -1151,34 +1967,66 @@ fn kiln(id: &str) -> Craft {
     single(m)
 }
 
-/// Pairs of walking legs at the given places along the body, as four
-/// sections that swing in turn.
-fn legs(at: &[f32], hip: f32, foot: f32, h: f32, r: f32, tone: Mat) -> Vec<Section> {
+// ---------------------------------------------------------------------------
+// The Verdant Choir
+
+/// Jointed legs at the places `at` along the body, both sides: they leave
+/// it at `hip`, stand at `foot`, and the hip is `h` high. Neighbours step
+/// in turn.
+fn legs(at: &[f32], hip: f32, foot: f32, h: f32, r: f32) -> Vec<Section> {
+    legs_in(at, hip, foot, h, r, [PATINA, GUNMETAL])
+}
+
+/// The same with thighs and shins of the materials given.
+fn legs_in(
+    at: &[f32],
+    hip: f32,
+    foot: f32,
+    h: f32,
+    r: f32,
+    [thigh, shin]: [Mat; 2],
+) -> Vec<Section> {
     let mut out = Vec::new();
-    for s in [-1.0f32, 1.0] {
+    for s in SIDES {
         for phase in 0..2 {
             let mut m = Model::new();
             for (i, &x) in at.iter().enumerate() {
                 if i % 2 != phase {
                     continue;
                 }
-                let lean = (x - at[at.len() / 2]) * 0.45;
-                limb(
-                    &mut m,
-                    &[
-                        V(x, hip * s, h * 0.72),
-                        V(x + lean * 0.6, (hip + foot) * 0.52 * s, h * 1.18),
-                        V(x + lean, foot * s, 0.02),
-                    ],
-                    r,
+                let lean = (x - (at[0] + at[at.len() - 1]) / 2.0) * 0.55;
+                let a = V(x, hip * s, h);
+                let knee = V(x + lean * 0.7, (hip + foot) * 0.55 * s, h * 1.42);
+                let toe = V(x + lean, foot * s, 0.03);
+                // Armoured thigh, brass joints, a bright piston for a shin.
+                m.ball(a, V(r * 1.5, r * 1.5, r * 1.5), BRASS);
+                m.cone(a, knee, r * 1.05, r * 1.35, thigh);
+                m.rod(
+                    knee - V(r * 1.3, 0.0, 0.0),
+                    knee + V(r * 1.3, 0.0, 0.0),
+                    r * 1.35,
+                    BRASS,
+                );
+                m.cone(knee, toe, r * 1.05, r * 0.62, shin);
+                let mid = (knee + toe).times(0.5);
+                m.rod(
+                    (a + knee).times(0.5) - V(0.0, 0.0, r),
+                    mid,
                     r * 0.42,
-                    tone,
+                    CHROME,
+                );
+                m.cone(
+                    toe - V(0.0, 0.0, 0.03),
+                    toe + V(0.0, 0.0, 0.03),
+                    r * 1.7,
+                    r * 0.8,
+                    BRASS,
                 );
             }
             let step = if s > 0.0 { phase } else { 1 - phase };
             out.push(Section {
                 model: m,
-                pivot: V(at[at.len() / 2], hip * s, 0.0),
+                pivot: V((at[0] + at[at.len() - 1]) / 2.0, hip * s, 0.0),
                 swing: 0.16 * s,
                 lift: 0.05,
                 phase: step as f32 * 0.5,
@@ -1188,614 +2036,778 @@ fn legs(at: &[f32], hip: f32, foot: f32, h: f32, r: f32, tone: Mat) -> Vec<Secti
     out
 }
 
+fn walker(m: Model, mut legs: Vec<Section>, turret: Option<Model>) -> Craft {
+    legs.push(Section::fixed(m));
+    Craft {
+        body: legs,
+        turret,
+        barrel: None,
+    }
+}
+
+/// A glass tank of acid in brass hoops, from `a` to `b`.
+fn tank(m: &mut Model, a: V, b: V, r: f32) {
+    let d = b - a;
+    let k = (0.030 / d.len()).min(0.2);
+    m.rod(a, b, r, SAP);
+    for t in [0.0, 0.5 - k / 2.0, 1.0 - k] {
+        m.rod(a + d.times(t), a + d.times(t + k), r * 1.18, BRASS);
+    }
+    for e in [a, b] {
+        m.ball(e, V(r * 0.9, r * 0.9, r * 0.9), COPPER);
+    }
+}
+
+/// An eye of green glass in a brass socket, looking along `d`.
+fn eye(m: &mut Model, c: V, d: V, r: f32) {
+    m.cone(
+        c - d.times(r),
+        c + d.times(r * 0.4),
+        r * 1.1,
+        r * 1.35,
+        BRASS,
+    );
+    m.ball(c + d.times(r * 0.4), V(r * 0.95, r * 0.95, r * 0.95), SAP);
+}
+
 fn choir(id: &str) -> Craft {
-    /// Living skin in the owner's colour.
-    const HOUSE: Mat = PAINT.with(Pattern::Flesh(0.15));
     let mut m = Model::new();
-    let shell = HIDE.with(Pattern::Flesh(0.17));
-    let walk = |m: Model, legs: Vec<Section>, turret: Option<Model>| {
-        let mut body = legs;
-        body.push(Section::fixed(m));
-        Craft {
-            body,
-            turret,
-            barrel: None,
-        }
-    };
     match id {
         "VCMOTHER" => {
-            // A walking seed: one tall closed bud, eggs around its foot.
-            m.ball(V(-0.05, 0.0, 0.32), V(0.58, 0.44, 0.28), shell);
-            m.ball(V(-0.08, 0.0, 0.70), V(0.22, 0.22, 0.34), LEAF);
+            // The base that walks: a boiler dome on six legs, crowned by the
+            // folded petals of the hall it will open into.
+            m.ball(V(0.0, 0.0, 0.40), V(0.56, 0.42, 0.20), PATINA);
+            m.rod(V(0.0, 0.0, 0.30), V(0.0, 0.0, 0.36), 0.40, MOSS);
+            m.rod(V(0.0, 0.0, 0.42), V(0.0, 0.0, 0.58), 0.33, MOSS);
+            m.rod(V(0.0, 0.0, 0.50), V(0.0, 0.0, 0.55), 0.345, BRASS);
+            m.ball(V(0.0, 0.0, 0.60), V(0.25, 0.25, 0.34), COPPER);
             for i in 0..6 {
-                let d = V(1.0, 0.0, 0.0).yaw(i as f32 * 1.0472);
-                let c = V(-0.08, 0.0, 0.0);
+                let d = X.yaw(i as f32 * 1.0472 + 0.52);
+                let c = V(0.0, 0.0, 0.0);
                 limb(
                     &mut m,
                     &[
-                        c + d.times(0.20) + V(0.0, 0.0, 0.52),
-                        c + d.times(0.30) + V(0.0, 0.0, 0.70),
-                        c + d.times(0.19) + V(0.0, 0.0, 0.96),
-                        c + d.times(0.03) + V(0.0, 0.0, 1.14),
+                        c + d.times(0.32) + V(0.0, 0.0, 0.56),
+                        c + d.times(0.32) + V(0.0, 0.0, 0.74),
+                        c + d.times(0.20) + V(0.0, 0.0, 0.94),
+                        c + d.times(0.05) + V(0.0, 0.0, 1.06),
                     ],
-                    0.135,
-                    0.035,
-                    HOUSE,
+                    0.105,
+                    0.045,
+                    if i % 2 == 0 { HOUSE } else { PATINA },
                 );
             }
-            m.ball(V(-0.08, 0.0, 1.16), V(0.055, 0.055, 0.07), SAP);
-            for i in 0..8 {
-                let d = V(0.40, 0.0, 0.0).yaw(i as f32 * 0.7854 + 0.4);
-                m.ball(V(-0.08 + d.0, 0.92 * d.1, 0.50), V(0.10, 0.10, 0.12), BONE);
-            }
-            crest(&mut m, V(0.34, 0.0, 0.50), V(0.52, 0.0, 0.38), 0.18, 2);
-            for s in [-1.0, 1.0] {
-                m.ball(V(-0.30, 0.34 * s, 0.30), V(0.12, 0.08, 0.10), SAP);
-                m.ball(V(0.08, 0.38 * s, 0.30), V(0.10, 0.06, 0.09), SAP);
-                limb(
+            m.rod(V(0.0, 0.0, 1.02), V(0.0, 0.0, 1.14), 0.060, BRASS);
+            m.ball(V(0.0, 0.0, 1.15), V(0.045, 0.045, 0.045), SAP);
+            for s in SIDES {
+                tank(
                     &mut m,
-                    &[
-                        V(0.50, 0.12 * s, 0.26),
-                        V(0.70, 0.20 * s, 0.22),
-                        V(0.80, 0.06 * s, 0.14),
-                    ],
-                    0.05,
-                    0.015,
-                    BONE,
+                    V(-0.42, 0.30 * s, 0.46),
+                    V(-0.12, 0.38 * s, 0.46),
+                    0.070,
                 );
+                eye(&mut m, V(0.55, 0.13 * s, 0.42), V(0.94, 0.0, -0.34), 0.055);
+                stack(&mut m, -0.44, 0.13 * s, 0.48, 0.40, 0.042);
             }
-            m.ball(V(0.52, 0.0, 0.26), V(0.17, 0.20, 0.14), LEAF);
-            return walk(
-                m,
-                legs(&[-0.42, -0.14, 0.14, 0.40], 0.30, 0.60, 0.30, 0.065, BONE),
-                None,
+            m.taper(
+                V(0.36, -0.20, 0.30),
+                V(0.24, 0.40, 0.16),
+                [0.0, 0.10, 0.06, 0.06],
+                HOUSE,
             );
+            return walker(m, legs(&[-0.40, 0.0, 0.40], 0.34, 0.66, 0.34, 0.055), None);
         }
         "VCGRAZE" => {
-            // A slug with swollen ore sacs and mandibles.
-            m.ball(V(-0.05, 0.0, 0.14), V(0.52, 0.26, 0.15), shell);
-            for (x, r) in [(-0.34, 0.15), (-0.08, 0.20), (0.18, 0.15)] {
-                m.ball(V(x, 0.0, 0.30), V(r, r * 1.1, r), ORE);
-            }
-            m.ball(V(-0.21, 0.0, 0.26), V(0.05, 0.24, 0.17), HOUSE);
-            m.ball(V(0.06, 0.0, 0.26), V(0.05, 0.24, 0.17), HOUSE);
-            m.ball(V(-0.46, 0.0, 0.22), V(0.08, 0.18, 0.12), HOUSE);
-            m.ball(V(0.42, 0.0, 0.20), V(0.15, 0.17, 0.13), shell);
-            for s in [-1.0, 1.0] {
-                for x in [-0.24, 0.06] {
-                    m.ball(V(x, 0.22 * s, 0.27), V(0.14, 0.10, 0.12), ORE);
-                }
-            }
-            for s in [-1.0, 1.0] {
-                limb(
-                    &mut m,
-                    &[
-                        V(0.45, 0.14 * s, 0.14),
-                        V(0.64, 0.24 * s, 0.09),
-                        V(0.74, 0.05 * s, 0.05),
-                    ],
-                    0.05,
-                    0.02,
-                    BONE,
-                );
-                limb(
-                    &mut m,
-                    &[V(0.46, 0.07 * s, 0.30), V(0.52, 0.12 * s, 0.46)],
-                    0.025,
-                    0.02,
-                    LEAF,
-                );
-                m.ball(V(0.52, 0.12 * s, 0.47), V(0.04, 0.04, 0.04), SAP);
-            }
-        }
-        "VCBEETLE" => {
-            // A flat runner: a slim striped body on long stilts, feelers
-            // laid back.
-            m.ball(V(-0.10, 0.0, 0.26), V(0.34, 0.17, 0.12), HOUSE);
-            for x in [-0.26, -0.12, 0.02] {
-                m.ball(V(x, 0.0, 0.27), V(0.030, 0.18, 0.13), HIDE);
-            }
-            m.ball(V(0.20, 0.0, 0.26), V(0.10, 0.09, 0.07), shell);
-            crest(&mut m, V(0.10, 0.0, 0.33), V(-0.34, 0.0, 0.31), 0.20, 4);
-            for s in [-1.0, 1.0] {
-                m.ball(V(0.26, 0.055 * s, 0.29), V(0.035, 0.035, 0.035), SAP);
-                limb(
-                    &mut m,
-                    &[
-                        V(0.26, 0.03 * s, 0.31),
-                        V(0.34, 0.12 * s, 0.48),
-                        V(0.12, 0.22 * s, 0.56),
-                    ],
-                    0.022,
-                    0.014,
-                    BONE,
-                );
-            }
-            // A thin sting carried forward.
-            limb(
-                &mut m,
-                &[V(0.26, 0.0, 0.26), V(0.38, 0.0, 0.24), V(0.50, 0.0, 0.28)],
-                0.035,
-                0.012,
-                BONE,
+            // The harvester: three copper retorts on six legs, sucking ore
+            // through a jointed trunk.
+            m.taper(
+                V(-0.54, -0.24, 0.12),
+                V(0.98, 0.48, 0.13),
+                [0.06, 0.10, 0.05, 0.05],
+                PATINA,
             );
-            m.ball(V(0.50, 0.0, 0.28), V(0.028, 0.028, 0.028), SAP);
-            return walk(
-                m,
-                legs(&[-0.24, -0.04, 0.16], 0.12, 0.44, 0.34, 0.040, BONE),
-                None,
-            );
-        }
-        "VCBEHEM" => {
-            // A crab: broad shell, great claws, a spitting stalk.
-            m.ball(V(-0.05, 0.0, 0.32), V(0.46, 0.54, 0.24), shell);
-            // A rim of green plates runs around it.
-            for i in 0..5 {
-                let d = V(1.0, 0.0, 0.0).yaw(3.1416 + 0.62 * (i as f32 - 2.0));
-                m.ball(
-                    V(-0.05 + 0.34 * d.0, 0.42 * d.1, 0.38),
-                    V(0.15, 0.15, 0.13),
-                    LEAF,
-                );
-            }
-            m.ball(V(-0.05, 0.0, 0.30), V(0.46, 0.52, 0.07), HOUSE);
-            for (x, y) in [(-0.24, 0.30), (-0.24, -0.30)] {
-                m.cone(
-                    V(x, y, 0.42),
-                    V(x - 0.10, y * 1.25, 0.72),
-                    0.065,
-                    0.01,
-                    BONE,
-                );
-            }
-            for s in [-1.0, 1.0] {
-                limb(
-                    &mut m,
-                    &[
-                        V(0.25, 0.32 * s, 0.30),
-                        V(0.48, 0.48 * s, 0.34),
-                        V(0.62, 0.36 * s, 0.26),
-                    ],
-                    0.09,
-                    0.09,
-                    HIDE,
-                );
-                m.ball(V(0.74, 0.30 * s, 0.24), V(0.19, 0.10, 0.12), HOUSE);
-                limb(
-                    &mut m,
-                    &[V(0.84, 0.36 * s, 0.24), V(1.0, 0.28 * s, 0.22)],
-                    0.05,
-                    0.015,
-                    BONE,
-                );
-                limb(
-                    &mut m,
-                    &[V(0.82, 0.22 * s, 0.24), V(0.98, 0.20 * s, 0.22)],
-                    0.05,
-                    0.015,
-                    BONE,
-                );
-            }
-            // A living cannon: a violet bulb with one great horn for a barrel,
-            // banded in the owner's colour, sap at its mouth.
-            let mut t = Model::new();
-            t.ball(V(-0.06, 0.0, 0.62), V(0.24, 0.21, 0.17), HIDE);
-            t.ball(V(-0.20, 0.0, 0.68), V(0.12, 0.13, 0.12), HOUSE);
-            t.cone(V(0.05, 0.0, 0.63), V(0.70, 0.0, 0.68), 0.085, 0.125, BONE);
-            for x in [0.18, 0.40, 0.60] {
-                let r = 0.100 + 0.06 * x;
-                t.rod(
-                    V(x, 0.0, 0.64 + 0.05 * x),
-                    V(x + 0.06, 0.0, 0.644 + 0.05 * x),
-                    r,
+            for s in SIDES {
+                m.slab(
+                    V(-0.46, 0.235 * s - 0.018, 0.15),
+                    V(0.76, 0.036, 0.09),
                     HOUSE,
                 );
             }
-            t.ball(V(0.71, 0.0, 0.68), V(0.04, 0.10, 0.10), SAP);
-            return walk(
-                m,
-                legs(&[-0.34, -0.10, 0.14], 0.38, 0.66, 0.30, 0.075, BONE),
-                Some(t),
+            for x in [-0.36, -0.08, 0.20] {
+                m.ball(V(x, 0.0, 0.33), V(0.145, 0.22, 0.17), COPPER);
+                m.rod(V(x, 0.0, 0.45), V(x, 0.0, 0.52), 0.080, BRASS);
+                m.rod(V(x, 0.0, 0.51), V(x, 0.0, 0.535), 0.060, ORE);
+                ring(&mut m, V(x, 0.0, 0.33), (Y, Z), 0.195, 0.024, HOUSE);
+            }
+            m.rod(V(-0.36, 0.0, 0.50), V(0.20, 0.0, 0.50), 0.026, BRASS);
+            m.taper(
+                V(0.32, -0.15, 0.20),
+                V(0.18, 0.30, 0.19),
+                [0.0, 0.06, 0.04, 0.04],
+                MOSS,
             );
-        }
-        "VCTHORN" => {
-            m.ball(V(-0.05, 0.0, 0.22), V(0.36, 0.25, 0.16), CHITIN);
-            m.ball(V(0.32, 0.0, 0.20), V(0.12, 0.12, 0.10), CHITIN);
-            m.ball(V(0.41, 0.0, 0.20), V(0.05, 0.06, 0.05), SAP);
-            m.ball(V(-0.05, 0.0, 0.18), V(0.38, 0.27, 0.05), HOUSE);
-
-            // A fan of quills for the sky.
-            let mut t = Model::new();
-            t.ball(V(0.0, 0.0, 0.36), V(0.17, 0.17, 0.08), HOUSE);
-            for i in 0..3 {
-                for j in 0..3 {
-                    let (u, v) = (i as f32 - 1.0, j as f32 - 1.0);
-                    let foot = V(0.09 * u, 0.09 * v, 0.36);
-                    let tip = foot + V(0.16 + 0.05 * u, 0.13 * v, 0.44 - 0.05 * u);
-                    t.cone(foot, tip, 0.036, 0.022, BONE);
-                    t.ball(tip, V(0.035, 0.035, 0.045), SAP);
-                }
-            }
-            return walk(
-                m,
-                legs(&[-0.28, -0.05, 0.18], 0.18, 0.38, 0.20, 0.045, HIDE),
-                Some(t.at(V(-0.08, 0.0, 0.0))),
-            );
-        }
-        "VCSNAIL" => {
-            // A walking mortar: a tall green shell carried high, a spiral on
-            // each side, a low blunt head with eyes on stalks, and the
-            // mortar's mouth standing up out of the shell's top.
-            m.ball(V(0.04, 0.0, 0.10), V(0.62, 0.24, 0.11), shell);
-            m.ball(V(-0.12, 0.0, 0.46), V(0.43, 0.42, 0.41), LEAF);
-            for s in [-1.0, 1.0] {
-                for (r, k, y) in [(0.30, 0.055, 0.29), (0.17, 0.055, 0.38), (0.05, 0.06, 0.41)] {
-                    ring(&mut m, V(-0.12, y * s, 0.48), (X, Z), r, k, BONE);
-                }
-            }
-            // The coil as it shows from ahead: ribs over the shell's brow.
-            for (x, r) in [(0.08, 0.37), (0.20, 0.29)] {
-                ring(&mut m, V(x, 0.0, 0.46), (Y, Z), r, 0.035, CHITIN);
-            }
-            ring(&mut m, V(-0.12, 0.0, 0.48), (Y, Z), 0.40, 0.055, HOUSE);
-            m.cone(V(-0.20, 0.0, 0.74), V(0.30, 0.0, 1.14), 0.17, 0.15, HOUSE);
-            for k in [0.30, 0.66, 1.0] {
-                let p = V(-0.20 + 0.50 * k, 0.0, 0.74 + 0.40 * k);
-                m.rod(p + V(-0.045, 0.0, -0.036), p, 0.195, BONE);
-            }
-            m.rod(V(0.29, 0.0, 1.132), V(0.315, 0.0, 1.152), 0.135, SAP);
-            m.ball(V(0.56, 0.0, 0.20), V(0.18, 0.17, 0.15), shell);
-            for s in [-1.0, 1.0] {
-                limb(
-                    &mut m,
-                    &[V(0.60, 0.08 * s, 0.30), V(0.70, 0.20 * s, 0.48)],
-                    0.035,
-                    0.025,
-                    HIDE,
-                );
-                m.ball(V(0.70, 0.20 * s, 0.50), V(0.05, 0.05, 0.05), SAP);
-            }
-        }
-        "VCLOUSE" => {
-            // Overlapping plates over a long low body.
-            for i in 0..6 {
-                let x = -0.52 + i as f32 * 0.20;
-                let k = 1.0 - 0.16 * (i as f32 - 2.3).abs() / 2.3;
-                m.ball(
-                    V(x, 0.0, 0.16),
-                    V(0.15, 0.34 * k, 0.25 * k),
-                    if i % 2 == 0 {
-                        BONE.with(Pattern::Flesh(0.13))
-                    } else {
-                        HOUSE
-                    },
-                );
-            }
-            // The brood's way out gapes behind.
-            m.ball(
-                V(-0.60, 0.0, 0.16),
-                V(0.07, 0.17, 0.14),
-                mat(0.10, 0.05, 0.13),
-            );
-            ring(&mut m, V(-0.64, 0.0, 0.16), (Y, Z), 0.16, 0.03, BONE);
-            m.ball(V(0.60, 0.0, 0.16), V(0.11, 0.18, 0.12), LEAF);
-            // Brood pouches along each side: bone lips round a dark hollow,
-            // pale passengers within.
-            for s in [-1.0, 1.0] {
-                for x in [-0.30, -0.02, 0.26] {
-                    let y = 0.31 * s;
-                    m.ball(V(x, y, 0.19), V(0.105, 0.05, 0.115), mat(0.10, 0.05, 0.13));
-                    ring(&mut m, V(x, y * 1.05, 0.19), (X, Z), 0.115, 0.028, BONE);
-                    m.ball(V(x, y * 1.12, 0.17), V(0.05, 0.03, 0.065), SAP);
-                }
-            }
-            for s in [-1.0, 1.0] {
-                limb(
-                    &mut m,
-                    &[
-                        V(0.66, 0.08 * s, 0.20),
-                        V(0.84, 0.18 * s, 0.34),
-                        V(0.96, 0.28 * s, 0.28),
-                    ],
-                    0.022,
-                    0.012,
-                    BONE,
-                );
-            }
-            for s in [-1.0, 1.0] {
-                m.ball(V(0.68, 0.08 * s, 0.22), V(0.04, 0.04, 0.04), SAP);
-            }
-            return walk(
-                m,
-                legs(
-                    &[-0.50, -0.30, -0.10, 0.10, 0.30, 0.48],
-                    0.26,
-                    0.43,
-                    0.14,
-                    0.032,
-                    BONE,
-                ),
-                None,
-            );
-        }
-        "VCEEL" => {
-            // Coils that swing from side to side behind a hooded head.
-            for (x, y, r, z) in [
-                (-0.72, -0.10, 0.13, 0.0),
-                (-0.42, 0.13, 0.17, 0.01),
-                (-0.08, -0.12, 0.20, 0.02),
-            ] {
-                let w = if y > 0.0 { 0.12 } else { -0.12 };
-                limb(
-                    &mut m,
-                    &[
-                        V(x - r, y - w, -0.02),
-                        V(x - r * 0.6, y, r * 0.8 + z),
-                        V(x, y + w * 0.4, r * 1.15 + z),
-                        V(x + r * 0.6, y, r * 0.8 + z),
-                        V(x + r, y - w, -0.02),
-                    ],
-                    0.10,
-                    0.10,
-                    shell,
-                );
-                for k in [-0.55, 0.55] {
-                    let c = V(x + r * k, y + w * 0.05, r * 0.88 + z);
-                    ring(&mut m, c, (Y, Z), 0.105, 0.022, BONE);
-                }
-                m.ball(V(x, y - w * 0.45, r * 0.95 + z), V(0.06, 0.05, 0.05), SAP);
-                m.cone(
-                    V(x, y + w * 0.4, r * 1.2 + z),
-                    V(x - 0.08, y + w * 0.6, r * 1.2 + 0.22 + z),
-                    0.08,
-                    0.01,
-                    HOUSE,
-                );
+            for s in SIDES {
+                eye(&mut m, V(0.49, 0.085 * s, 0.32), X, 0.040);
             }
             limb(
                 &mut m,
                 &[
-                    V(0.20, 0.04, -0.02),
-                    V(0.26, 0.0, 0.24),
-                    V(0.36, 0.0, 0.40),
-                    V(0.50, 0.0, 0.40),
+                    V(0.30, 0.0, 0.42),
+                    V(0.52, 0.0, 0.52),
+                    V(0.70, 0.0, 0.40),
+                    V(0.74, 0.0, 0.18),
                 ],
-                0.12,
-                0.10,
-                shell,
+                0.052,
+                0.060,
+                BRASS,
             );
-            // A wide hood with bone ribs, bright eyes and a charged horn.
-            for s in [-1.0, 1.0] {
-                for (dy, dz) in [(0.34, 0.50), (0.38, 0.36), (0.30, 0.22)] {
-                    limb(
-                        &mut m,
-                        &[V(0.40, 0.05 * s, 0.38), V(0.34, dy * s, dz)],
-                        0.075,
-                        0.045,
-                        HOUSE,
-                    );
+            m.cone(V(0.74, 0.0, 0.18), V(0.75, 0.0, 0.03), 0.06, 0.165, HOUSE);
+            m.rod(V(0.75, 0.0, 0.02), V(0.75, 0.0, 0.05), 0.175, GUNMETAL);
+            let m = m.at(V(0.0, 0.0, 0.05));
+            return walker(
+                m,
+                legs_in(
+                    &[-0.42, -0.08, 0.26],
+                    0.20,
+                    0.40,
+                    0.20,
+                    0.050,
+                    [COPPER, COPPER],
+                ),
+                None,
+            );
+        }
+        "VCBEETLE" => {
+            // The scout: a cockpit on stilts.
+            m.ball(V(0.0, 0.0, 0.42), V(0.24, 0.155, 0.115), PATINA);
+            m.taper(
+                V(-0.26, -0.13, 0.42),
+                V(0.32, 0.26, 0.12),
+                [0.10, 0.04, 0.05, 0.05],
+                HOUSE,
+            );
+            m.ball(V(0.17, 0.0, 0.44), V(0.11, 0.105, 0.085), GLASS);
+            for s in SIDES {
+                eye(&mut m, V(0.21, 0.085 * s, 0.36), X, 0.030);
+                m.rod(
+                    V(-0.22, 0.07 * s, 0.44),
+                    V(-0.36, 0.07 * s, 0.48),
+                    0.034,
+                    COPPER,
+                );
+                limb(
+                    &mut m,
+                    &[V(0.10, 0.06 * s, 0.50), V(0.02, 0.10 * s, 0.74)],
+                    0.014,
+                    0.010,
+                    BRASS,
+                );
+            }
+            tank(&mut m, V(-0.18, -0.12, 0.36), V(-0.18, 0.12, 0.36), 0.050);
+            m.rod(V(0.04, 0.0, 0.30), V(0.12, 0.0, 0.30), 0.055, BRASS);
+            gun(&mut m, V(0.06, 0.0, 0.29), X, 0.42, 0.024);
+            let m = m.at(V(0.0, 0.0, 0.07));
+            return walker(
+                m,
+                legs_in(&[-0.18, 0.18], 0.13, 0.34, 0.44, 0.030, [BRASS, CHROME]),
+                None,
+            );
+        }
+        "VCBEHEM" => {
+            // The main tank, low and broad: a crab of plate armour with crushing claws and
+            // an acid gun.
+            m.ball(V(-0.04, 0.0, 0.34), V(0.50, 0.44, 0.16), PATINA);
+            m.rod(V(-0.04, 0.0, 0.28), V(-0.04, 0.0, 0.33), 0.43, BRASS);
+            for (x, w) in [(-0.36, 0.26), (-0.16, 0.38), (0.06, 0.38), (0.26, 0.28)] {
+                m.taper(
+                    V(x - 0.09, -w, 0.38),
+                    V(0.18, 2.0 * w, 0.10),
+                    [0.01, 0.03, 0.14, 0.14],
+                    if (x + 0.16).abs() < 0.01 || x > 0.2 {
+                        HOUSE
+                    } else {
+                        MOSS
+                    },
+                );
+            }
+            for s in SIDES {
+                eye(&mut m, V(0.44, 0.10 * s, 0.33), X, 0.040);
+                // Hydraulic arms with toothed jaws.
+                m.ball(V(0.24, 0.36 * s, 0.32), V(0.09, 0.09, 0.09), BRASS);
+                limb(
+                    &mut m,
+                    &[
+                        V(0.24, 0.36 * s, 0.32),
+                        V(0.48, 0.46 * s, 0.34),
+                        V(0.62, 0.40 * s, 0.24),
+                    ],
+                    0.065,
+                    0.070,
+                    PATINA,
+                );
+                m.rod(
+                    V(0.28, 0.40 * s, 0.40),
+                    V(0.56, 0.46 * s, 0.30),
+                    0.024,
+                    CHROME,
+                );
+                m.ball(V(0.66, 0.38 * s, 0.22), V(0.13, 0.085, 0.10), HOUSE);
+                for (y, z) in [(0.44, 0.24), (0.31, 0.21)] {
                     limb(
                         &mut m,
                         &[
-                            V(0.45, 0.05 * s, 0.40),
-                            V(0.37, dy * s, dz + 0.01),
-                            V(0.32, (dy + 0.07) * s, dz + 0.02),
+                            V(0.72, y * s, z),
+                            V(0.84, (y + 0.02) * s, z - 0.01),
+                            V(0.94, 0.37 * s, z - 0.03),
                         ],
-                        0.03,
-                        0.015,
-                        BONE,
+                        0.044,
+                        0.014,
+                        CHROME,
                     );
                 }
-                m.ball(V(0.64, 0.09 * s, 0.46), V(0.05, 0.04, 0.05), SAP);
+                stack(&mut m, -0.42, 0.14 * s, 0.38, 0.22, 0.036);
             }
-            m.ball(V(0.58, 0.0, 0.40), V(0.19, 0.13, 0.11), shell);
-            m.cone(V(0.64, 0.0, 0.37), V(0.84, 0.0, 0.33), 0.08, 0.02, BONE);
-            m.cone(V(0.54, 0.0, 0.48), V(0.60, 0.0, 0.70), 0.04, 0.015, BONE);
-            m.ball(V(0.60, 0.0, 0.72), V(0.055, 0.055, 0.055), SAP);
+            let mut t = Model::new();
+            t.rod(V(-0.04, 0.0, 0.46), V(-0.04, 0.0, 0.52), 0.20, BRASS);
+            t.ball(V(-0.04, 0.0, 0.56), V(0.24, 0.20, 0.13), PATINA);
+            t.taper(
+                V(-0.22, -0.13, 0.60),
+                V(0.28, 0.26, 0.09),
+                [0.05, 0.05, 0.05, 0.05],
+                HOUSE,
+            );
+            for s in SIDES {
+                tank(
+                    &mut t,
+                    V(-0.22, 0.20 * s, 0.56),
+                    V(0.06, 0.20 * s, 0.56),
+                    0.055,
+                );
+            }
+            t.cone(
+                V(0.10, 0.0, 0.57),
+                V(0.62, 0.0, 0.60),
+                0.085,
+                0.060,
+                GUNMETAL,
+            );
+            for k in 0..3 {
+                let x = 0.24 + 0.12 * k as f32;
+                t.rod(V(x, 0.0, 0.58), V(x + 0.045, 0.0, 0.58), 0.100, BRASS);
+            }
+            t.cone(V(0.60, 0.0, 0.60), V(0.72, 0.0, 0.605), 0.065, 0.105, HOUSE);
+            t.rod(V(0.71, 0.0, 0.605), V(0.728, 0.0, 0.606), 0.075, SAP);
+            return walker(
+                m,
+                legs_in(
+                    &[-0.36, -0.06, 0.20],
+                    0.36,
+                    0.72,
+                    0.24,
+                    0.068,
+                    [PATINA, PATINA],
+                ),
+                Some(t),
+            );
+        }
+        "VCTHORN" => {
+            // The air watch: a sheaf of harpoons on a four-legged stand.
+            m.rod(V(0.0, 0.0, 0.22), V(0.0, 0.0, 0.34), 0.25, PATINA);
+            m.rod(V(0.0, 0.0, 0.26), V(0.0, 0.0, 0.30), 0.262, HOUSE);
+            m.ball(V(0.0, 0.0, 0.22), V(0.20, 0.20, 0.09), COPPER);
+            m.taper(
+                V(0.14, -0.10, 0.22),
+                V(0.20, 0.20, 0.13),
+                [0.0, 0.07, 0.03, 0.03],
+                MOSS,
+            );
+            eye(&mut m, V(0.31, 0.0, 0.29), X, 0.042);
+            let mut t = Model::new();
+            t.rod(V(0.0, 0.0, 0.33), V(0.0, 0.0, 0.38), 0.17, BRASS);
+            t.taper(
+                V(-0.13, -0.17, 0.37),
+                V(0.24, 0.34, 0.13),
+                [0.03, 0.03, 0.04, 0.04],
+                HOUSE,
+            );
+            let d = V(0.46, 0.0, 0.888);
+            for i in 0..3 {
+                for j in 0..3 {
+                    let (u, v) = (i as f32 - 1.0, j as f32 - 1.0);
+                    let f = V(-0.02 + 0.090 * u, 0.105 * v, 0.44);
+                    let d = (d + V(0.07 * u, 0.16 * v, 0.0)).unit();
+                    t.rod(f, f + d.times(0.26), 0.042, GUNMETAL);
+                    t.rod(f, f + d.times(0.42), 0.018, BRASS);
+                    t.cone(f + d.times(0.40), f + d.times(0.54), 0.042, 0.004, CHROME);
+                    t.ball(f + d.times(0.395), V(0.028, 0.028, 0.028), SAP);
+                }
+            }
+            return walker(
+                m,
+                legs_in(&[-0.18, 0.18], 0.20, 0.44, 0.26, 0.046, [MOSS, GUNMETAL]),
+                Some(t),
+            );
+        }
+        "VCSNAIL" => {
+            // The siege engine: a coiled still that lobs acid, creeping on a
+            // jointed foot of brass and rubber.
+            for i in 0..9 {
+                let x = -0.60 + 0.15 * i as f32;
+                let w = 0.27 - 0.010 * (i as f32 - 3.5).powi(2);
+                m.ball(V(x, 0.0, 0.055), V(0.085, w + 0.02, 0.085), BRASS);
+                m.ball(V(x + 0.075, 0.0, 0.06), V(0.070, w, 0.095), RUBBER);
+            }
+            m.taper(
+                V(-0.58, -0.23, 0.11),
+                V(1.16, 0.46, 0.11),
+                [0.06, 0.18, 0.04, 0.04],
+                PATINA,
+            );
+            // The coil: copper pipe wound flat on each side of a drum.
+            let c = V(-0.10, 0.0, 0.52);
+            m.rod(V(-0.10, -0.24, 0.52), V(-0.10, 0.24, 0.52), 0.33, MOSS);
+            // Whorls on the rim show from ahead as well.
+            for y in [-0.20, -0.11, 0.11, 0.20] {
+                ring(&mut m, V(-0.10, y, 0.52), (X, Z), 0.335, 0.036, COPPER);
+            }
+            m.rod(V(-0.10, -0.055, 0.52), V(-0.10, 0.055, 0.52), 0.375, HOUSE);
+            for s in SIDES {
+                let turn: Vec<V> = (0..34)
+                    .map(|i| {
+                        let a = i as f32 * 0.46;
+                        let r = 0.33 - 0.0088 * i as f32;
+                        c + V(r * a.cos(), (0.250 + 0.0026 * i as f32) * s, r * a.sin())
+                    })
+                    .collect();
+                limb(&mut m, &turn, 0.040, 0.034, COPPER);
+                m.rod(
+                    V(-0.10, 0.24 * s, 0.52),
+                    V(-0.10, 0.36 * s, 0.52),
+                    0.050,
+                    BRASS,
+                );
+                m.ball(V(-0.10, 0.36 * s, 0.52), V(0.036, 0.036, 0.036), SAP);
+                m.taper(
+                    V(-0.26, 0.255 * s - 0.03, 0.20),
+                    V(0.32, 0.06, 0.22),
+                    [0.10, 0.10, 0.0, 0.0],
+                    PATINA,
+                );
+            }
+            // The mortar over its brow.
+            let d = V(0.70, 0.0, 0.714);
+            let p = |k: f32| V(-0.02, 0.0, 0.66) + d.times(k);
+            m.cone(p(0.0), p(0.46), 0.120, 0.140, GUNMETAL);
+            m.rod(p(0.20), p(0.27), 0.160, BRASS);
+            m.cone(p(0.42), p(0.56), 0.145, 0.190, HOUSE);
+            m.rod(p(0.555), p(0.572), 0.140, SAP);
+            // The driver's hood with its lamps on stalks.
+            m.ball(V(0.46, 0.0, 0.24), V(0.17, 0.16, 0.13), MOSS);
+            m.taper(
+                V(0.40, -0.12, 0.30),
+                V(0.18, 0.24, 0.05),
+                [0.04, 0.04, 0.03, 0.03],
+                HOUSE,
+            );
+            for s in SIDES {
+                m.rod(
+                    V(0.48, 0.09 * s, 0.32),
+                    V(0.60, 0.24 * s, 0.52),
+                    0.022,
+                    BRASS,
+                );
+                eye(&mut m, V(0.61, 0.24 * s, 0.53), X, 0.046);
+            }
+            tank(&mut m, V(-0.52, -0.13, 0.30), V(-0.52, 0.13, 0.30), 0.080);
+        }
+        "VCLOUSE" => {
+            // The carrier: an armoured train of five hoops on many feet.
+            for i in 0..5 {
+                let x = -0.46 + 0.215 * i as f32;
+                let k = 1.0 - 0.05 * (i as f32 - 2.0).abs();
+                m.rod(
+                    V(x, 0.0, 0.22),
+                    V(x + 0.17, 0.0, 0.22),
+                    0.255 * k,
+                    if i % 2 == 0 { PATINA } else { HOUSE },
+                );
+                m.rod(
+                    V(x + 0.155, 0.0, 0.22),
+                    V(x + 0.185, 0.0, 0.22),
+                    0.275 * k,
+                    BRASS,
+                );
+                m.rod(
+                    V(x + 0.17, 0.0, 0.22),
+                    V(x + 0.22, 0.0, 0.22),
+                    0.22 * k,
+                    PIT,
+                );
+                for s in SIDES {
+                    let y = 0.250 * k * s;
+                    m.rod(
+                        V(x + 0.08, y, 0.26),
+                        V(x + 0.08, y + 0.018 * s, 0.26),
+                        0.052,
+                        BRASS,
+                    );
+                    m.rod(
+                        V(x + 0.08, y, 0.26),
+                        V(x + 0.08, y + 0.024 * s, 0.26),
+                        0.034,
+                        SAP,
+                    );
+                }
+            }
+            m.ball(V(0.62, 0.0, 0.21), V(0.15, 0.21, 0.19), MOSS);
+            m.taper(
+                V(0.60, -0.17, 0.27),
+                V(0.16, 0.34, 0.07),
+                [0.0, 0.08, 0.05, 0.05],
+                HOUSE,
+            );
+            for s in SIDES {
+                eye(&mut m, V(0.73, 0.09 * s, 0.22), X, 0.044);
+                m.rod(
+                    V(-0.40, 0.09 * s, 0.44),
+                    V(-0.48, 0.09 * s, 0.60),
+                    0.030,
+                    COPPER,
+                );
+            }
+            // The door astern.
+            m.rod(V(-0.50, 0.0, 0.22), V(-0.45, 0.0, 0.22), 0.19, GUNMETAL);
+            m.rod(V(-0.515, 0.0, 0.22), V(-0.49, 0.0, 0.22), 0.055, BRASS);
+            return walker(
+                m,
+                legs(&[-0.38, -0.17, 0.05, 0.26, 0.48], 0.20, 0.38, 0.14, 0.032),
+                None,
+            );
+        }
+        "VCEEL" => {
+            // The patrol boat: a jointed submersible that strikes with a
+            // spark between two prongs.
+            for (i, (x, r)) in [
+                (-0.62, 0.095),
+                (-0.36, 0.130),
+                (-0.08, 0.155),
+                (0.22, 0.165),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                m.ball(V(x, 0.0, 0.06), V(0.17, r, r * 1.05), PATINA);
+                m.rod(
+                    V(x - 0.035, 0.0, 0.06),
+                    V(x + 0.035, 0.0, 0.06),
+                    r * 1.10,
+                    if i % 2 == 0 { BRASS } else { HOUSE },
+                );
+                m.wedge(
+                    V(x - 0.10, -0.014, 0.06 + r * 0.8),
+                    V(0.20, 0.028, 0.16),
+                    0.06,
+                    0.0,
+                    HOUSE,
+                );
+            }
+            m.ball(V(0.46, 0.0, 0.09), V(0.20, 0.155, 0.15), MOSS);
+            m.ball(V(0.44, 0.0, 0.21), V(0.13, 0.09, 0.07), GLASS);
+            for s in SIDES {
+                eye(&mut m, V(0.62, 0.085 * s, 0.11), X, 0.042);
+                // Fins and the prongs.
+                m.taper(
+                    V(-0.02, 0.24 * s - 0.09, 0.05),
+                    V(0.22, 0.18, 0.03),
+                    [0.02, 0.10, 0.0, 0.0],
+                    HOUSE,
+                );
+                limb(
+                    &mut m,
+                    &[
+                        V(0.50, 0.10 * s, 0.20),
+                        V(0.66, 0.14 * s, 0.34),
+                        V(0.86, 0.08 * s, 0.32),
+                    ],
+                    0.032,
+                    0.018,
+                    COPPER,
+                );
+                m.ball(V(0.86, 0.08 * s, 0.32), V(0.034, 0.034, 0.034), SAP);
+            }
+            m.rod(V(-0.76, 0.0, 0.06), V(-0.82, 0.0, 0.06), 0.085, BRASS);
         }
         "VCKRAKEN" => {
-            // A great squid at the surface: a long pointed mantle with fins
-            // behind, two huge eyes, arms fanned flat on the water ahead and
-            // foam around it all.
-            const FOAM: Mat = mat(0.80, 0.90, 0.94).with(Pattern::Mottle(0.05));
-            for i in 0..7 {
-                let i = i as f32;
-                let k = 1.0 - 0.11 * i;
-                m.ball(
-                    V(-0.02 - 0.13 * i, 0.0, 0.18),
-                    V(0.20, 0.32 * k, 0.29 * k),
-                    if i as i32 % 3 == 1 { HOUSE } else { shell },
+            // The heavy ship: a bathysphere behind six grappling arms.
+            m.ball(V(-0.30, 0.0, 0.14), V(0.62, 0.30, 0.24), PATINA);
+            m.ball(V(0.28, 0.0, 0.18), V(0.30, 0.30, 0.27), COPPER);
+            for x in [-0.58_f32, -0.24, 0.10] {
+                let k = 0.30 * (1.0 - ((x + 0.30) / 0.75).powi(2)).max(0.2).sqrt();
+                ring(
+                    &mut m,
+                    V(x, 0.0, 0.14),
+                    (Y, V(0.0, 0.0, 0.82)),
+                    k + 0.012,
+                    0.028,
+                    BRASS,
                 );
             }
-            // The tail's fins spread wide and flat.
-            for s in [-1.0, 1.0] {
-                for i in 0..6 {
-                    let i = i as f32;
-                    m.ball(
-                        V(-0.52 - 0.07 * i, (0.14 + 0.055 * (5.0 - i)) * s, 0.16),
-                        V(0.12, 0.13, 0.045),
-                        HOUSE,
+            m.taper(
+                V(-0.62, -0.13, 0.34),
+                V(0.62, 0.26, 0.10),
+                [0.12, 0.05, 0.05, 0.05],
+                HOUSE,
+            );
+            m.taper(
+                V(-0.36, -0.11, 0.40),
+                V(0.34, 0.22, 0.34),
+                [0.04, 0.06, 0.03, 0.03],
+                MOSS,
+            );
+            m.slab(V(-0.33, -0.10, 0.66), V(0.27, 0.20, 0.035), BRASS);
+            for s in SIDES {
+                eye(&mut m, V(-0.05, 0.05 * s, 0.61), X, 0.030);
+            }
+            m.rod(V(-0.24, 0.03, 0.70), V(-0.24, 0.03, 0.96), 0.018, GUNMETAL);
+            // The great window.
+            ring(
+                &mut m,
+                V(0.50, 0.0, 0.24),
+                (Y, V(-0.34, 0.0, 0.94)),
+                0.155,
+                0.040,
+                BRASS,
+            );
+            m.ball(V(0.48, 0.0, 0.235), V(0.10, 0.145, 0.145), SAP);
+            for s in SIDES {
+                m.taper(
+                    V(-0.88, 0.22 * s - 0.12, 0.10),
+                    V(0.28, 0.24, 0.035),
+                    [0.10, 0.02, 0.0, 0.0],
+                    HOUSE,
+                );
+                for (y, z, out) in [(0.10, 0.02, 0.05), (0.22, 0.08, 0.14), (0.28, 0.19, 0.24)] {
+                    let line = [
+                        V(0.36, y * s, z),
+                        V(0.62, (y + out * 0.5) * s, z + 0.14),
+                        V(0.86, (y + out * 0.8) * s, z + 0.06),
+                        V(1.08, (y + out * 0.15) * s, z * 0.6 + 0.06),
+                    ];
+                    limb(&mut m, &line, 0.060, 0.030, PATINA);
+                    for p in &line[1..3] {
+                        m.ball(*p, V(0.066, 0.066, 0.066), BRASS);
+                    }
+                    m.cone(
+                        line[3],
+                        line[3] + V(0.10, -0.05 * s, 0.03),
+                        0.036,
+                        0.006,
+                        CHROME,
                     );
                 }
-                m.ball(V(0.12, 0.24 * s, 0.26), V(0.13, 0.10, 0.12), BONE);
-                m.ball(V(0.17, 0.29 * s, 0.27), V(0.08, 0.07, 0.085), SAP);
-                // Three arms a side, tapering, suckers along their edge.
-                for (k, (y, far, curl)) in
-                    [(0.10, 0.98, 0.10), (0.42, 0.86, 0.24), (0.74, 0.52, 0.30)]
-                        .into_iter()
-                        .enumerate()
-                {
-                    let path = [
-                        V(0.14, 0.10 * s, 0.12),
-                        V(far * 0.45, (y * 0.62 + 0.06) * s, 0.05),
-                        V(far * 0.80, (y + 0.05) * s, 0.06),
-                        V(far, y * s, 0.14 + 0.05 * k as f32),
-                        V(far - 0.04, (y - curl) * s, 0.24 + 0.06 * k as f32),
-                    ];
-                    limb(&mut m, &path, 0.105, 0.022, HIDE);
-                    for (a, b) in [(1, 2), (2, 3)] {
-                        for t in [0.2, 0.7] {
-                            let p = path[a] + (path[b] - path[a]).times(t);
-                            m.ball(p + V(0.0, 0.05 * s, 0.05), V(0.032, 0.032, 0.032), BONE);
-                        }
-                    }
-                }
             }
-            crest(&mut m, V(-0.10, 0.0, 0.44), V(-0.66, 0.0, 0.32), 0.16, 4);
-            for i in 0..26 {
-                let a = i as f32 * 0.2417;
-                let wide = 1.0 + 0.10 * (i as f32 * 2.4).sin();
-                m.ball(
-                    V(-0.30 + 0.60 * a.cos() * wide, 0.42 * a.sin() * wide, 0.01),
-                    V(0.075, 0.055, 0.02),
-                    FOAM,
-                );
-            }
+            m.wedge(
+                V(-1.04, -0.025, 0.04),
+                V(0.30, 0.05, 0.56),
+                0.10,
+                0.0,
+                HOUSE,
+            );
         }
         "VCMOTH" => {
-            // The bomber: one broad pair of wings swept back to points, bone
-            // along the leading edge, and a load of sap sacs slung below.
-            for (i, x) in [0.20, 0.04, -0.12, -0.28, -0.42].into_iter().enumerate() {
-                let i = i as f32;
-                m.ball(
-                    V(x, 0.0, 0.17),
-                    V(0.13, 0.15 - 0.02 * i, 0.14 - 0.018 * i),
-                    shell,
-                );
+            // The bomber: ribbed wings of oiled canvas on a copper body.
+            m.cone(
+                V(-0.10, 0.0, 0.16),
+                V(0.30, 0.0, 0.16),
+                0.100,
+                0.085,
+                PATINA,
+            );
+            m.cone(
+                V(-0.10, 0.0, 0.16),
+                V(-0.52, 0.0, 0.14),
+                0.100,
+                0.040,
+                COPPER,
+            );
+            m.ball(V(0.34, 0.0, 0.16), V(0.13, 0.10, 0.09), MOSS);
+            for x in [-0.36, -0.22, -0.08] {
+                m.rod(V(x, 0.0, 0.155), V(x + 0.03, 0.0, 0.155), 0.105, BRASS);
             }
-            crest(&mut m, V(0.20, 0.0, 0.28), V(-0.42, 0.0, 0.22), 0.20, 5);
-            m.ball(V(0.36, 0.0, 0.17), V(0.12, 0.11, 0.10), HIDE);
-            for s in [-1.0, 1.0] {
-                m.ball(V(0.43, 0.07 * s, 0.20), V(0.045, 0.045, 0.045), SAP);
-                for i in 0..9 {
-                    let t = i as f32 / 8.0;
-                    let y = 0.12 + 0.56 * t;
-                    let front = 0.24 - 0.62 * t * t - 0.10 * t;
-                    let back = -0.34 - 0.24 * t + 0.10 * (t * 12.0).sin();
-                    let (c, l) = ((front + back) / 2.0, (front - back).max(0.10) / 2.0);
-                    m.ball(
-                        V(c, y * s, 0.19 - 0.04 * t),
-                        V(l, 0.06, 0.030),
-                        if i % 4 == 3 { HIDE } else { HOUSE },
+            for s in SIDES {
+                eye(&mut m, V(0.42, 0.055 * s, 0.17), X, 0.042);
+                // Wing: canvas between four brass spars from the shoulder.
+                let root = V(0.20, 0.07 * s, 0.21);
+                for i in 0..14 {
+                    let t = i as f32 / 13.0;
+                    let y = 0.08 + 0.56 * t;
+                    let front = 0.26 - 0.16 * t * t;
+                    let back = -0.32 + 0.08 * (t * 9.42).sin().abs() + 0.10 * t;
+                    let z = 0.20 + 0.07 * t;
+                    m.slab(
+                        V(back, if s > 0.0 { y } else { -y - 0.044 }, z),
+                        V(front - back, 0.044, 0.022),
+                        if (0.40..0.80).contains(&t) {
+                            HOUSE
+                        } else {
+                            MOSS
+                        },
                     );
                 }
-                limb(
-                    &mut m,
-                    &[
-                        V(0.24, 0.10 * s, 0.21),
-                        V(0.12, 0.38 * s, 0.20),
-                        V(-0.16, 0.58 * s, 0.18),
-                        V(-0.60, 0.72 * s, 0.13),
-                    ],
-                    0.040,
-                    0.014,
-                    BONE,
-                );
-                // The load.
-                for x in [0.06, -0.16] {
-                    m.ball(V(x, 0.20 * s, 0.07), V(0.10, 0.075, 0.075), SAP);
+                for (x, y) in [(0.12, 0.66), (-0.08, 0.66), (-0.24, 0.52), (-0.32, 0.28)] {
+                    m.rod(root, V(x, y * s, 0.225 + 0.075 * y), 0.020, BRASS);
                 }
+                jet(
+                    &mut m,
+                    V(-0.06, 0.13 * s, 0.10),
+                    V(-0.36, 0.15 * s, 0.10),
+                    0.058,
+                    SAP,
+                );
+                // Flasks of acid under each wing.
+                tank(
+                    &mut m,
+                    V(-0.10, 0.30 * s, 0.13),
+                    V(0.10, 0.30 * s, 0.13),
+                    0.046,
+                );
                 limb(
                     &mut m,
-                    &[V(0.44, 0.04 * s, 0.23), V(0.58, 0.16 * s, 0.32)],
-                    0.028,
-                    0.014,
-                    BONE,
+                    &[V(0.40, 0.03 * s, 0.22), V(0.54, 0.12 * s, 0.32)],
+                    0.016,
+                    0.010,
+                    BRASS,
                 );
             }
+            m.wedge(
+                V(-0.60, -0.015, 0.14),
+                V(0.20, 0.03, 0.17),
+                0.05,
+                0.0,
+                HOUSE,
+            );
         }
         "VCWASP" => {
-            m.ball(V(0.0, 0.0, 0.18), V(0.17, 0.12, 0.13), HIDE);
-            m.ball(V(0.24, 0.0, 0.17), V(0.11, 0.11, 0.10), HIDE);
-            for s in [-1.0, 1.0] {
-                m.ball(V(0.29, 0.07 * s, 0.20), V(0.045, 0.045, 0.055), SAP);
+            // The gunship: two pairs of whirring blades, a nozzle gun and a
+            // barrel of acid for a tail.
+            m.ball(V(0.0, 0.0, 0.18), V(0.20, 0.13, 0.13), PATINA);
+            m.ball(V(0.20, 0.0, 0.18), V(0.13, 0.115, 0.105), GLASS);
+            ring(&mut m, V(0.14, 0.0, 0.18), (Y, Z), 0.115, 0.022, BRASS);
+            m.taper(
+                V(-0.14, -0.08, 0.26),
+                V(0.24, 0.16, 0.07),
+                [0.03, 0.03, 0.03, 0.03],
+                HOUSE,
+            );
+            m.cone(V(-0.16, 0.0, 0.18), V(-0.50, 0.0, 0.08), 0.085, 0.105, SAP);
+            for k in [0.0, 0.32, 0.64, 0.92] {
+                let p = |k: f32| V(-0.16 - 0.34 * k, 0.0, 0.18 - 0.10 * k);
+                m.rod(
+                    p(k),
+                    p(k + 0.10),
+                    0.098 + 0.020 * k,
+                    if k == 0.32 { HOUSE } else { BRASS },
+                );
+            }
+            m.cone(
+                V(-0.52, 0.0, 0.075),
+                V(-0.68, 0.0, 0.03),
+                0.080,
+                0.010,
+                COPPER,
+            );
+            for s in SIDES {
+                m.rod(
+                    V(-0.02, 0.05 * s, 0.30),
+                    V(-0.04, 0.18 * s, 0.36),
+                    0.032,
+                    BRASS,
+                );
+                for (x, y) in [(0.20, 0.62), (-0.30, 0.58)] {
+                    let hub = V(-0.04, 0.18 * s, 0.36);
+                    let tip = V(x, y * s, 0.40);
+                    let d = (tip - hub).unit();
+                    let side = Z.cross(d);
+                    for k in 0..4 {
+                        let o = side.times(0.030 * (k as f32 - 1.5));
+                        m.rod(hub + d.times(0.10) + o, tip + o.times(1.4), 0.017, BRASS);
+                    }
+                    m.rod(hub, tip, 0.024, CHROME);
+                }
+                gun(&mut m, V(0.02, 0.12 * s, 0.05), X, 0.44, 0.024);
+                m.ball(V(0.0, 0.12 * s, 0.06), V(0.10, 0.055, 0.055), MOSS);
                 limb(
                     &mut m,
                     &[
-                        V(0.02, 0.06 * s, 0.26),
-                        V(-0.06, 0.34 * s, 0.40),
-                        V(-0.26, 0.60 * s, 0.38),
+                        V(-0.02, 0.09 * s, 0.10),
+                        V(-0.06, 0.22 * s, 0.02),
+                        V(-0.12, 0.20 * s, -0.10),
                     ],
-                    0.045,
-                    0.07,
-                    BONE,
-                );
-                limb(
-                    &mut m,
-                    &[
-                        V(-0.02, 0.06 * s, 0.25),
-                        V(-0.22, 0.24 * s, 0.33),
-                        V(-0.42, 0.34 * s, 0.30),
-                    ],
-                    0.04,
-                    0.05,
-                    BONE,
-                );
-                limb(
-                    &mut m,
-                    &[
-                        V(0.08, 0.08 * s, 0.10),
-                        V(0.14, 0.20 * s, -0.02),
-                        V(0.04, 0.24 * s, -0.12),
-                    ],
-                    0.025,
-                    0.012,
-                    HIDE,
+                    0.022,
+                    0.014,
+                    GUNMETAL,
                 );
             }
-            for i in 0..5 {
-                let x = -0.20 - i as f32 * 0.09;
-                m.ball(
-                    V(x, 0.0, 0.15 - 0.035 * i as f32),
-                    V(0.075, 0.115 - 0.012 * i as f32, 0.115 - 0.012 * i as f32),
-                    if i % 2 == 0 { HOUSE } else { HIDE },
-                );
-            }
-            // Two quill guns slung under the chest, far ahead of the head.
-            for s in [-1.0, 1.0] {
-                m.ball(V(0.0, 0.13 * s, 0.04), V(0.13, 0.07, 0.07), HIDE);
-                m.cone(
-                    V(0.02, 0.13 * s, 0.03),
-                    V(0.50, 0.13 * s, 0.00),
-                    0.055,
-                    0.035,
-                    BONE,
-                );
-                m.ball(V(0.51, 0.13 * s, 0.0), V(0.05, 0.045, 0.045), SAP);
-            }
-            crest(&mut m, V(0.12, 0.0, 0.29), V(-0.30, 0.0, 0.24), 0.16, 4);
-            m.cone(V(-0.60, 0.0, 0.0), V(-0.74, 0.0, -0.10), 0.04, 0.008, BONE);
         }
         "VCTURR" | "VCFLAKT" => {
             let z = 0.42;
             if id == "VCTURR" {
-                // A snapping bud.
-                m.ball(V(0.02, 0.0, z + 0.08), V(0.22, 0.19, 0.17), shell);
-                for (y, dz) in [(0.0, 0.13), (0.12, -0.05), (-0.12, -0.05)] {
-                    limb(
+                m.ball(V(0.0, 0.0, z + 0.07), V(0.21, 0.19, 0.14), PATINA);
+                m.taper(
+                    V(-0.15, -0.12, z + 0.13),
+                    V(0.24, 0.24, 0.09),
+                    [0.05, 0.05, 0.05, 0.05],
+                    HOUSE,
+                );
+                for s in SIDES {
+                    tank(
                         &mut m,
-                        &[
-                            V(0.08, y, z + 0.08 + dz * 0.8),
-                            V(0.30, y * 1.3, z + 0.09 + dz * 1.4),
-                            V(0.46, y * 0.4, z + 0.08 + dz * 0.4),
-                        ],
-                        0.08,
-                        0.02,
-                        HOUSE,
+                        V(-0.16, 0.19 * s, z + 0.07),
+                        V(0.08, 0.19 * s, z + 0.07),
+                        0.050,
                     );
                 }
-                m.ball(V(0.26, 0.0, z + 0.08), V(0.10, 0.08, 0.08), SAP);
-            } else {
-                m.ball(V(0.0, 0.0, z + 0.06), V(0.17, 0.17, 0.12), LEAF);
-                for i in 0..7 {
-                    let d = V(0.13, 0.0, 0.0).yaw(i as f32 * 1.0472);
-                    let d = if i == 6 { V(0.0, 0.0, 0.0) } else { d };
-                    let foot = V(d.0 * 0.5, d.1 * 0.5, z + 0.12);
-                    let tip = foot + V(0.16 + d.0, d.1 * 1.3, 0.34);
-                    m.cone(foot, tip, 0.045, 0.02, BONE);
-                    m.ball(tip, V(0.035, 0.035, 0.045), SAP);
+                m.cone(
+                    V(0.10, 0.0, z + 0.08),
+                    V(0.48, 0.0, z + 0.10),
+                    0.075,
+                    0.055,
+                    GUNMETAL,
+                );
+                for x in [0.20, 0.32] {
+                    m.rod(
+                        V(x, 0.0, z + 0.09),
+                        V(x + 0.045, 0.0, z + 0.09),
+                        0.088,
+                        BRASS,
+                    );
                 }
-                m.ball(V(0.0, 0.0, z + 0.12), V(0.15, 0.15, 0.05), HOUSE);
+                m.cone(
+                    V(0.46, 0.0, z + 0.10),
+                    V(0.56, 0.0, z + 0.10),
+                    0.06,
+                    0.095,
+                    HOUSE,
+                );
+                m.rod(V(0.555, 0.0, z + 0.10), V(0.572, 0.0, z + 0.10), 0.066, SAP);
+            } else {
+                m.rod(V(0.0, 0.0, z - 0.03), V(0.0, 0.0, z + 0.05), 0.15, BRASS);
+                m.taper(
+                    V(-0.13, -0.15, z + 0.04),
+                    V(0.24, 0.30, 0.12),
+                    [0.03, 0.03, 0.04, 0.04],
+                    HOUSE,
+                );
+                for i in 0..7 {
+                    let d = V(0.10, 0.0, 0.0).yaw(i as f32 * 1.0472);
+                    let d = if i == 6 { V(0.0, 0.0, 0.0) } else { d };
+                    let f = V(d.0, d.1, z + 0.12);
+                    let a = V(0.42 + 1.1 * d.0, 1.4 * d.1, 0.90).unit();
+                    m.rod(f, f + a.times(0.20), 0.036, GUNMETAL);
+                    m.rod(f, f + a.times(0.32), 0.016, BRASS);
+                    m.cone(f + a.times(0.31), f + a.times(0.43), 0.036, 0.004, CHROME);
+                    m.ball(f + a.times(0.30), V(0.024, 0.024, 0.024), SAP);
+                }
             }
         }
         _ => panic!("no craft {id}"),
@@ -1803,70 +2815,73 @@ fn choir(id: &str) -> Craft {
     single(m)
 }
 
+// ---------------------------------------------------------------------------
+
 /// The unaligned traffic of the maps.
 fn stray(id: &str) -> Craft {
     let mut m = Model::new();
-    let l = if id == "CVCAR" { 0.30 } else { 0.48 };
-    for x in [-l * 0.62, l * 0.62] {
-        for s in [-0.15, 0.15] {
-            m.rod(V(x, s - 0.03, 0.07), V(x, s + 0.03, 0.07), 0.07, DARK);
-        }
-    }
+    let wheel = |m: &mut Model, x: f32, y: f32, r: f32| {
+        let s = y.signum();
+        m.rod(V(x, y - 0.05 * s, r), V(x, y, r), r, RUBBER);
+        m.rod(
+            V(x, y - 0.01 * s, r),
+            V(x, y + 0.010 * s, r),
+            r * 0.5,
+            CHROME.dim(0.8),
+        );
+    };
     match id {
         "CVCAR" => {
-            m.slab(
-                V(-0.32, -0.16, 0.06),
-                V(0.64, 0.32, 0.12),
-                mat(0.75, 0.62, 0.20),
-            );
+            // A finned saloon with too much chrome.
+            let body = mat(0.46, 0.52, 0.44).metal(0.8);
+            for s in SIDES {
+                wheel(&mut m, -0.22, 0.165 * s, 0.070);
+                wheel(&mut m, 0.23, 0.165 * s, 0.070);
+                m.wedge(
+                    V(-0.40, 0.145 * s - 0.014, 0.15),
+                    V(0.24, 0.028, 0.09),
+                    0.08,
+                    0.0,
+                    body,
+                );
+                m.slab(
+                    V(-0.40, 0.165 * s - 0.006, 0.115),
+                    V(0.78, 0.012, 0.018),
+                    CHROME,
+                );
+                m.ball(V(0.385, 0.115 * s, 0.135), V(0.018, 0.026, 0.026), LAMP);
+            }
+            m.slab(V(-0.40, -0.165, 0.07), V(0.78, 0.33, 0.10), body);
             m.taper(
-                V(-0.20, -0.14, 0.18),
-                V(0.36, 0.28, 0.11),
-                [0.06, 0.08, 0.03, 0.03],
-                mat(0.25, 0.32, 0.36),
+                V(-0.17, -0.135, 0.17),
+                V(0.30, 0.27, 0.10),
+                [0.05, 0.08, 0.025, 0.025],
+                GLASS,
             );
-            m.slab(
-                V(-0.12, -0.10, 0.285),
-                V(0.20, 0.20, 0.02),
-                mat(0.75, 0.62, 0.20),
-            );
+            m.slab(V(-0.11, -0.115, 0.262), V(0.165, 0.23, 0.018), body);
+            m.slab(V(0.37, -0.16, 0.065), V(0.03, 0.32, 0.035), CHROME);
         }
         "CVLORRY" => {
-            // A flat bed with a tilt of canvas, a blue cab with a pane, a
-            // grille and lamps, six dark wheels.
-            m.slab(V(-0.52, -0.17, 0.09), V(1.00, 0.34, 0.05), DARK);
-            let canvas = mat(0.62, 0.62, 0.54).with(Pattern::Ribs(0.14));
-            m.slab(
-                V(-0.52, -0.19, 0.14),
-                V(0.70, 0.38, 0.05),
-                mat(0.50, 0.36, 0.24),
-            );
-            m.slab(V(-0.50, -0.17, 0.19), V(0.66, 0.34, 0.10), canvas);
-            m.rod(V(-0.50, 0.0, 0.28), V(0.16, 0.0, 0.28), 0.17, canvas);
-            let cab = mat(0.26, 0.42, 0.60);
-            m.slab(V(0.22, -0.17, 0.12), V(0.28, 0.34, 0.12), cab);
-            m.slab(V(0.22, -0.155, 0.24), V(0.18, 0.31, 0.14), cab);
-            m.slab(
-                V(0.30, -0.16, 0.27),
-                V(0.105, 0.32, 0.08),
-                mat(0.14, 0.20, 0.26),
-            );
-            m.slab(
-                V(0.49, -0.09, 0.14),
-                V(0.025, 0.18, 0.07),
-                mat(0.70, 0.70, 0.68),
-            );
-            for s in [-1.0, 1.0] {
-                m.ball(
-                    V(0.50, 0.13 * s, 0.17),
-                    V(0.03, 0.03, 0.03),
-                    glow(1.0, 0.97, 0.55),
-                );
-                for x in [-0.38, -0.20, 0.34] {
-                    m.rod(V(x, 0.12 * s, 0.09), V(x, 0.20 * s, 0.09), 0.085, DARK);
-                    m.rod(V(x, 0.20 * s, 0.09), V(x, 0.21 * s, 0.09), 0.04, SCREW);
+            // A canvas-topped lorry on six wheels.
+            let cab = mat(0.24, 0.33, 0.38);
+            for s in SIDES {
+                for x in [-0.38, -0.19, 0.34] {
+                    wheel(&mut m, x, 0.185 * s, 0.085);
                 }
+                m.ball(V(0.505, 0.125 * s, 0.175), V(0.018, 0.028, 0.028), LAMP);
             }
+            m.slab(V(-0.52, -0.13, 0.09), V(1.02, 0.26, 0.05), GUNMETAL);
+            m.slab(
+                V(-0.52, -0.19, 0.15),
+                V(0.70, 0.38, 0.06),
+                soft(0.36, 0.26, 0.17),
+            );
+            m.slab(V(-0.50, -0.175, 0.20), V(0.66, 0.35, 0.10), CANVAS);
+            m.rod(V(-0.50, 0.0, 0.28), V(0.16, 0.0, 0.28), 0.175, CANVAS);
+            m.slab(V(0.22, -0.17, 0.13), V(0.28, 0.34, 0.12), cab);
+            m.slab(V(0.22, -0.155, 0.24), V(0.18, 0.31, 0.14), cab);
+            m.slab(V(0.29, -0.16, 0.27), V(0.115, 0.32, 0.08), GLASS);
+            m.slab(V(0.49, -0.09, 0.14), V(0.025, 0.18, 0.08), CHROME);
         }
         _ => panic!("no craft {id}"),
     }

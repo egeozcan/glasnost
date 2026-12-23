@@ -4,28 +4,41 @@
 //! origin and one unit tall, then scaled to the map.
 
 use crate::buildings::limb;
-use crate::solid::{HOUSE, Lens, Mat, Model, Picture, V, glow, mat};
+use crate::solid::{HOUSE, Lens, Mat, Model, Picture, V, glow, mat, soft};
 use crate::sprite;
 
-const WHITE: Mat = mat(0.80, 0.84, 0.90);
-const PALE: Mat = mat(0.62, 0.68, 0.74);
-const GLASS: Mat = mat(0.14, 0.38, 0.56);
+/// Gloss paint in the owner's colour.
+const PAINT: Mat = HOUSE.metal(0.3);
+const STEEL: Mat = mat(0.46, 0.50, 0.53).metal(0.8);
+const GUNMETAL: Mat = mat(0.17, 0.18, 0.20).metal(0.9);
+const CHROME: Mat = mat(0.64, 0.67, 0.70).metal(1.0);
+const IRON: Mat = mat(0.29, 0.28, 0.27).metal(0.7);
+const OXIDE: Mat = mat(0.38, 0.21, 0.14);
+const BRASS: Mat = mat(0.56, 0.43, 0.21).metal(0.9);
+const COPPER: Mat = mat(0.46, 0.25, 0.14).metal(0.8);
+const PATINA: Mat = mat(0.18, 0.31, 0.28).metal(0.6);
+const GLASS: Mat = mat(0.07, 0.14, 0.20).metal(1.0);
 const CYAN: Mat = glow(0.35, 1.0, 0.95);
-/// The Compact's undersuit.
-const NAVY: Mat = mat(0.16, 0.26, 0.40);
-const GOLD: Mat = mat(0.95, 0.76, 0.26);
-const COAT: Mat = mat(0.50, 0.33, 0.20);
-const SOOT: Mat = mat(0.17, 0.16, 0.16);
-const STEEL: Mat = mat(0.46, 0.47, 0.50);
 const EMBER: Mat = glow(1.0, 0.38, 0.08);
-const SAFETY: Mat = mat(0.98, 0.78, 0.12);
-const SKIN: Mat = mat(0.78, 0.56, 0.42);
-const ROBE: Mat = mat(0.34, 0.20, 0.52);
-const OCHRE: Mat = mat(0.80, 0.58, 0.20);
-const TAN: Mat = mat(0.74, 0.55, 0.34);
-const BONE: Mat = mat(0.80, 0.72, 0.53);
-const LEAF: Mat = mat(0.26, 0.55, 0.26);
 const SAP: Mat = glow(0.45, 1.0, 0.30);
+/// The Compact's battledress and webbing.
+const NAVY: Mat = soft(0.30, 0.37, 0.46);
+const DRILL: Mat = soft(0.52, 0.56, 0.57);
+/// The white overalls of the Compact's builders.
+const WHITE: Mat = soft(0.80, 0.80, 0.74);
+/// The Combine's greatcoats.
+const COAT: Mat = soft(0.44, 0.34, 0.23);
+/// Straps, pouches and holsters.
+const LEATHER: Mat = soft(0.58, 0.44, 0.27);
+/// The Choir's oiled rubber.
+const SLIME: Mat = soft(0.20, 0.31, 0.26).metal(0.25);
+const OCHRE: Mat = soft(0.60, 0.44, 0.18);
+const HIDE: Mat = soft(0.44, 0.34, 0.23);
+const WOOD: Mat = soft(0.36, 0.21, 0.12);
+const SOOT: Mat = soft(0.11, 0.10, 0.10);
+const RUBBER: Mat = soft(0.09, 0.10, 0.10);
+const GLOVE: Mat = soft(0.15, 0.14, 0.14);
+const SKIN: Mat = soft(0.68, 0.47, 0.35);
 
 /// What the arms do.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -111,6 +124,39 @@ impl Rig<'_> {
         self.m.ball(c, V(r, r, r), m);
     }
 
+    /// A block between a rectangle about `a` and one about `b`, given by
+    /// their half depths and widths.
+    fn slab(&mut self, a: V, b: V, s0: (f32, f32), s1: (f32, f32), m: Mat) {
+        let mid = (a + b).times(0.5);
+        let o = self.p(mid);
+        let x = (self.p(mid + V(0.01, 0.0, 0.0)) - o).unit();
+        let y = (self.p(mid + V(0.0, 0.01, 0.0)) - o).unit();
+        let (g, a, b) = (self.girth, self.p(a), self.p(b));
+        let k = |s: (f32, f32)| (s.0 * g, s.1 * g);
+        self.m.block((a, b), (x, y), k(s0), k(s1), m);
+    }
+
+    /// A body part with flat faces, about as thick as a cone of these radii.
+    fn trunk(&mut self, a: V, b: V, r0: f32, r1: f32, m: Mat) {
+        self.slab(a, b, (r0 * 0.74, r0 * 1.02), (r1 * 0.74, r1 * 1.02), m);
+    }
+
+    /// The skirts of a coat from the belt at `z1` to the hem at `z0`, split
+    /// before and behind so that they swing with the legs.
+    fn skirts(&mut self, z0: f32, z1: f32, r0: f32, r1: f32, m: Mat) {
+        for s in [-1.0, 1.0] {
+            let u = self.pose.stride * s;
+            let shift = 0.24 * u * (z1 - z0) / 0.35;
+            self.slab(
+                V(-0.02 + shift, 0.54 * r0 * s, z0),
+                V(0.0, 0.50 * r1 * s, z1),
+                (r0 * 0.80, r0 * 0.44),
+                (r1 * 0.74, r1 * 0.48),
+                m,
+            );
+        }
+    }
+
     fn limb(&mut self, points: &[V], r0: f32, r1: f32, m: Mat) {
         let points: Vec<V> = points.iter().map(|&v| self.p(v)).collect();
         limb(self.m, &points, r0 * self.girth, r1 * self.girth, m);
@@ -124,7 +170,8 @@ impl Rig<'_> {
             let knee = V(u * 0.20 + 0.05, 0.095 * s, 0.25);
             let foot = V(u * 0.33, 0.095 * s, 0.05 + 0.08 * (-u).max(0.0));
             self.limb(&[hip, knee, foot], r, r * 0.8, m);
-            self.limb(&[foot, foot + V(0.08, 0.0, -0.01)], r * 0.95, r * 0.8, b);
+            let (at, top) = (foot + V(0.035, 0.0, -0.05), foot + V(0.02, 0.0, 0.06));
+            self.slab(at, top, (r * 1.35, r * 0.85), (r * 0.95, r * 0.80), b);
         }
     }
 
@@ -186,640 +233,801 @@ fn figure(id: &str, pose: Pose) -> Model {
         pose,
         // Slim Compact, broad Combine, bent Choir.
         girth: match &id[..2] {
-            "ME" => 0.95,
-            "KI" => 1.13,
-            _ => 1.0,
+            "ME" => 1.0,
+            "KI" => 1.14,
+            _ => 1.02,
         },
         stoop: match id {
-            "VCSPIT" => 0.55,
-            "VCACOLY" | "VCGRAFT" => 0.30,
+            "VCSPIT" => 0.45,
+            "VCACOLY" | "VCGRAFT" => 0.18,
             _ => 0.0,
         },
     };
     let v = |x: f32, y: f32, z: f32| V(x, y, z);
-    // A round Compact helmet with its glowing visor.
-    let helmet = |g: &mut Rig<'_>, m: Mat| {
-        g.ball(v(0.0, 0.0, 0.96), 0.145, m);
-        g.limb(
-            &[
-                v(0.11, -0.07, 0.95),
-                v(0.135, 0.0, 0.95),
-                v(0.11, 0.07, 0.95),
-            ],
-            0.04,
-            0.04,
-            CYAN,
-        );
-    };
-    let hard_hat = |g: &mut Rig<'_>, m: Mat| {
-        g.ball(v(0.01, 0.0, 0.91), 0.105, SKIN);
-        g.cone(v(-0.01, 0.0, 0.95), v(-0.01, 0.0, 1.06), 0.13, 0.085, m);
-        g.cone(v(0.015, 0.0, 0.935), v(0.015, 0.0, 0.96), 0.175, 0.16, m);
-    };
-    // A skirt to the ground instead of legs.
-    let robe = |g: &mut Rig<'_>, m: Mat| {
-        let u = g.pose.stride;
-        g.cone(v(0.0, 0.0, 0.56), v(0.0, 0.0, 0.03), 0.12, 0.22, m);
-        for s in [-1.0, 1.0] {
-            g.ball(v(0.10 * u * s + 0.12, 0.08 * s, 0.05), 0.065, BONE);
-        }
-    };
     let d = g.aim();
+    let aiming = matches!(pose.arms, Arms::Aim(_));
+    let raised = matches!(pose.arms, Arms::Up(_));
     match id {
         "MEWARD" => {
-            g.legs(0.070, NAVY, WHITE);
-            g.rod(v(0.0, 0.0, 0.43), v(0.0, 0.0, 0.48), 0.135, NAVY);
-            g.cone(v(0.0, 0.0, 0.44), v(0.0, 0.0, 0.80), 0.125, 0.165, HOUSE);
+            // The rifleman: flak vest, closed helmet, a carbine with a
+            // cooling jacket as thick as his arm.
+            trousers(&mut g, 0.066, NAVY);
+            vest(&mut g, PAINT, DRILL, 0.125);
+            helmet(&mut g, STEEL, CYAN);
+            pack(&mut g, DRILL, 0.10);
+            // Plates of bright steel on the arms.
             for s in [-1.0, 1.0] {
-                g.ball(v(0.0, 0.19 * s, 0.79), 0.085, WHITE);
+                g.ball(v(0.0, 0.18 * s, 0.77), 0.070, STEEL);
             }
-            helmet(&mut g, WHITE);
-            // A small sun disc between the shoulders.
-            g.rod(v(-0.17, 0.0, 0.66), v(-0.21, 0.0, 0.66), 0.115, WHITE);
-            g.rod(v(-0.20, 0.0, 0.66), v(-0.225, 0.0, 0.66), 0.075, CYAN);
-            let (r, _) = g.arms(0.055, WHITE, NAVY);
-            let e = r + d.times(0.50);
-            g.rod(r - d.times(0.14), e, 0.035, WHITE);
-            g.rod(r - d.times(0.16), r + d.times(0.10), 0.055, NAVY);
-            g.ball(e, 0.045, CYAN);
+            let (r, _) = g.arms(0.050, NAVY, GLOVE);
+            let e = r + d.times(0.52);
+            g.rod(r - d.times(0.22), r + d.times(0.12), 0.050, GUNMETAL);
+            g.rod(r + d.times(0.10), r + d.times(0.40), 0.044, STEEL);
+            g.rod(r + d.times(0.36), e, 0.026, GUNMETAL);
+            g.ball(e, 0.028, CYAN);
+            g.rod(
+                r + d.times(0.02),
+                r + d.times(0.04) - v(0.0, 0.0, 0.12),
+                0.030,
+                GUNMETAL,
+            );
             g.flash(e, d, CYAN);
         }
         "MEARC" => {
-            g.legs(0.085, NAVY, WHITE);
-            g.rod(v(0.0, 0.0, 0.42), v(0.0, 0.0, 0.47), 0.15, NAVY);
-            // A power pack on the back and heavy shoulders carry the tube.
-            g.rod(v(-0.20, 0.0, 0.50), v(-0.20, 0.0, 0.82), 0.12, NAVY);
-            for s in [-1.0, 1.0] {
-                g.ball(v(0.0, 0.22 * s, 0.80), 0.105, HOUSE);
-            }
-            g.cone(v(0.0, 0.0, 0.44), v(0.0, 0.0, 0.80), 0.13, 0.17, WHITE);
-            g.rod(v(0.0, 0.0, 0.56), v(0.0, 0.0, 0.66), 0.155, HOUSE);
-            helmet(&mut g, HOUSE);
-            g.arms(0.065, WHITE, NAVY);
-            // A long tube over the shoulder.
-            let up = if matches!(pose.arms, Arms::Aim(_)) {
-                0.24
-            } else {
-                0.62
-            };
+            // The tank hunter: a launcher as long as she is tall.
+            trousers(&mut g, 0.070, NAVY);
+            vest(&mut g, DRILL, NAVY, 0.130);
+            g.rod(v(0.0, 0.0, 0.56), v(0.0, 0.0, 0.63), 0.150, PAINT);
+            helmet(&mut g, PAINT, CYAN);
+            g.rod(v(-0.19, 0.06, 0.46), v(-0.19, 0.06, 0.80), 0.090, GUNMETAL);
+            g.arms(0.054, NAVY, GLOVE);
+            let up = if aiming { 0.20 } else { 0.58 };
             let d = v(1.0, 0.0, up).unit();
-            let c = v(0.0, -0.21, 0.94);
-            g.rod(c - d.times(0.42), c + d.times(0.52), 0.095, WHITE);
-            g.rod(c + d.times(0.36), c + d.times(0.46), 0.115, HOUSE);
-            g.rod(c + d.times(0.50), c + d.times(0.54), 0.065, CYAN);
-            g.flash(c + d.times(0.52), d, CYAN);
+            let c = v(0.0, -0.20, 0.90);
+            g.rod(c - d.times(0.46), c + d.times(0.56), 0.078, STEEL);
+            for k in [-0.44, -0.08, 0.48] {
+                g.rod(c + d.times(k), c + d.times(k + 0.08), 0.098, GUNMETAL);
+            }
+            g.rod(c + d.times(0.12), c + d.times(0.30), 0.092, PAINT);
+            g.rod(c + d.times(0.555), c + d.times(0.575), 0.056, CYAN);
+            g.rod(
+                c + d.times(0.02) + v(0.0, 0.10, 0.06),
+                c + d.times(0.16) + v(0.0, 0.10, 0.06),
+                0.030,
+                GUNMETAL,
+            );
+            g.flash(c + d.times(0.56), d, CYAN);
         }
         "MEWRIGHT" => {
-            g.legs(0.065, WHITE, NAVY);
-            g.rod(v(0.0, 0.0, 0.43), v(0.0, 0.0, 0.48), 0.13, NAVY);
-            g.cone(v(0.0, 0.0, 0.44), v(0.0, 0.0, 0.80), 0.12, 0.155, GOLD);
-            g.rod(v(0.0, 0.0, 0.68), v(0.0, 0.0, 0.76), 0.16, HOUSE);
-            helmet(&mut g, GOLD);
-            g.ball(v(-0.19, 0.0, 0.70), 0.15, GLASS);
-            let (r, _) = g.arms(0.055, WHITE, PALE);
-            // A mending hoop.
-            for i in 0..10 {
-                let a = i as f32 * 0.6283;
-                let o = v(0.13, 0.13 * a.cos(), 0.13 * a.sin() - 0.02);
-                g.ball(r + o, 0.035, CYAN);
+            // The engineer: ochre coveralls, a folding dish on the back and
+            // a case of tools.
+            trousers(&mut g, 0.066, WHITE);
+            vest(&mut g, WHITE, SOOT, 0.120);
+            g.rod(v(0.0, 0.0, 0.66), v(0.0, 0.0, 0.76), 0.142, PAINT);
+            helmet(&mut g, STEEL, GLASS);
+            for s in [-1.0, 1.0] {
+                g.rod(
+                    v(-0.21, 0.11 * s, 0.70),
+                    v(-0.21, 0.14 * s, 0.70),
+                    0.165,
+                    STEEL,
+                );
             }
+            g.rod(v(-0.21, -0.11, 0.70), v(-0.21, 0.11, 0.70), 0.130, PAINT);
+            g.rod(v(-0.17, 0.16, 0.60), v(-0.24, 0.16, 1.22), 0.016, GUNMETAL);
+            g.ball(v(-0.245, 0.16, 1.23), 0.034, CYAN);
+            let (r, l) = g.arms(0.050, WHITE, GLOVE);
+            if !raised {
+                g.rod(
+                    l + v(-0.12, 0.10, -0.16),
+                    l + v(0.12, 0.10, -0.16),
+                    0.085,
+                    GUNMETAL,
+                );
+            }
+            let e = r + v(0.32, 0.0, 0.24).unit().times(0.34);
+            g.rod(r, e, 0.026, STEEL);
+            g.ball(e, 0.045, CYAN);
         }
         "MEAEGIS" => {
-            g.legs(0.095, NAVY, WHITE);
-            g.rod(v(0.0, 0.0, 0.41), v(0.0, 0.0, 0.47), 0.18, NAVY);
-            g.cone(v(0.0, 0.0, 0.42), v(0.0, 0.0, 0.82), 0.17, 0.22, WHITE);
+            // The shield bearer: a door of ship's plate with a sight slit.
+            trousers(&mut g, 0.082, NAVY);
+            vest(&mut g, STEEL, DRILL, 0.155);
             for s in [-1.0, 1.0] {
-                g.ball(v(0.0, 0.25 * s, 0.82), 0.12, HOUSE);
+                g.ball(v(0.0, 0.21 * s, 0.78), 0.095, PAINT);
             }
-            helmet(&mut g, WHITE);
-            let (r, l) = g.arms(0.075, WHITE, PALE);
-            // A tall glass shield before the body.
-            let c = l + v(0.13, 0.10, -0.10);
-            for (dz, w) in [
-                (-0.36, 0.13),
-                (-0.18, 0.18),
-                (0.0, 0.20),
-                (0.18, 0.18),
-                (0.36, 0.13),
+            helmet(&mut g, STEEL, CYAN);
+            let (r, l) = g.arms(0.062, NAVY, GLOVE);
+            let c = l + v(0.11, 0.13, -0.17);
+            for (dz, w, tone) in [
+                (-0.34, 0.15, STEEL),
+                (-0.19, 0.18, STEEL),
+                (-0.04, 0.18, PAINT),
+                (0.11, 0.18, PAINT),
+                (0.26, 0.17, STEEL),
+                (0.38, 0.12, STEEL),
             ] {
+                g.rod(c + v(0.0, -w, dz), c + v(0.0, w, dz), 0.075, tone);
+            }
+            for s in [-1.0, 1.0] {
                 g.rod(
-                    c + v(0.0, -w, dz),
-                    c + v(0.0, w, dz),
-                    0.095,
-                    mat(0.24, 0.58, 0.74),
+                    c + v(0.03, 0.19 * s, -0.36),
+                    c + v(0.03, 0.19 * s, 0.38),
+                    0.034,
+                    GUNMETAL,
                 );
-                for s in [-1.0, 1.0] {
-                    g.ball(c + v(0.0, s * (w + 0.05), dz), 0.065, CYAN);
-                }
             }
             g.rod(
-                c + v(0.05, 0.0, -0.40),
-                c + v(0.05, 0.0, 0.40),
-                0.085,
-                HOUSE,
+                c + v(0.06, -0.10, 0.27),
+                c + v(0.06, 0.10, 0.27),
+                0.028,
+                CYAN,
             );
-            let e = r + d.times(0.34);
-            g.rod(r, e, 0.06, PALE);
-            g.ball(e, 0.06, CYAN);
+            let e = r + d.times(0.36);
+            g.rod(r - d.times(0.08), e, 0.052, GUNMETAL);
+            g.ball(e, 0.040, CYAN);
             g.flash(e, d, CYAN);
         }
         "MEAUREL" => {
-            // The champion: a cape, a glaive and a halo.
-            g.legs(0.070, WHITE, GOLD);
-            g.cone(v(0.0, 0.0, 0.44), v(0.0, 0.0, 0.82), 0.115, 0.16, GOLD);
-            g.cone(
-                v(-0.11, 0.0, 0.84),
-                v(-0.25 - 0.05 * pose.stride.abs(), 0.0, 0.12),
-                0.14,
-                0.24,
-                HOUSE,
-            );
-            g.ball(v(0.02, 0.0, 0.95), 0.12, SKIN);
-            g.ball(v(-0.03, 0.0, 0.99), 0.135, WHITE);
-            for i in 0..14 {
-                let a = i as f32 * 0.4488;
-                g.ball(v(-0.07, 0.24 * a.cos(), 1.06 + 0.24 * a.sin()), 0.045, CYAN);
+            // The champion: an officer's greatcoat in the owner's colour, a
+            // collar of radar and a rifle meant for ships.
+            g.legs(0.064, NAVY, SOOT);
+            g.skirts(0.13, 0.52, 0.20, 0.135, DRILL);
+            g.trunk(v(0.0, 0.0, 0.46), v(0.0, 0.0, 0.80), 0.115, 0.160, PAINT);
+            g.rod(v(0.0, 0.0, 0.50), v(0.0, 0.0, 0.55), 0.138, GUNMETAL);
+            for s in [-1.0, 1.0] {
+                g.cone(
+                    v(0.02, 0.15 * s, 0.80),
+                    v(-0.02, 0.28 * s, 0.84),
+                    0.085,
+                    0.050,
+                    CHROME,
+                );
             }
-            let (r, _) = g.arms(0.055, WHITE, GOLD);
-            let e = r + d.times(0.62);
-            g.rod(r - d.times(0.40), e, 0.032, GOLD);
-            g.cone(e, e + d.times(0.28), 0.09, 0.01, CYAN);
-            g.flash(e + d.times(0.2), d, CYAN);
+            g.ball(v(0.02, 0.0, 0.92), 0.088, SKIN);
+            g.ball(v(-0.02, 0.0, 0.955), 0.096, soft(0.78, 0.58, 0.26));
+            for i in 0..9 {
+                let a = -0.4 + i as f32 * 0.49;
+                g.ball(
+                    v(-0.13, 0.22 * a.cos(), 0.92 + 0.22 * a.sin()),
+                    0.034,
+                    if i % 4 == 0 { CYAN } else { CHROME },
+                );
+            }
+            let (r, _) = g.arms(0.054, PAINT, GLOVE);
+            let e = r + d.times(0.86);
+            g.rod(r - d.times(0.30), r + d.times(0.16), 0.052, GUNMETAL);
+            g.rod(r + d.times(0.14), e, 0.032, CHROME);
+            for k in [0.30, 0.46, 0.62] {
+                g.rod(r + d.times(k), r + d.times(k + 0.06), 0.054, GUNMETAL);
+            }
+            g.ball(e, 0.050, CYAN);
+            g.flash(e, d, CYAN);
         }
         "KISTOKE" => {
-            g.legs(0.080, COAT, SOOT);
-            g.cone(v(0.0, 0.0, 0.32), v(0.0, 0.0, 0.80), 0.185, 0.165, TAN);
-            g.rod(v(0.0, 0.0, 0.50), v(0.0, 0.0, 0.56), 0.187, SOOT);
-            hard_hat(&mut g, HOUSE);
-            for s in [-1.0, 1.0] {
-                g.ball(v(0.0, 0.18 * s, 0.79), 0.075, HOUSE);
-            }
-            let (r, _) = g.arms(0.065, TAN, SOOT);
-            let e = r + d.times(0.44);
-            g.rod(r - d.times(0.22), r, 0.05, COAT);
-            g.rod(r, e, 0.048, SOOT);
+            // The stoker: a long coat, a pot helmet and a drum shotgun.
+            g.legs(0.074, COAT, SOOT);
+            coat(&mut g, COAT, 0.150);
+            g.trunk(v(0.0, 0.0, 0.66), v(0.0, 0.0, 0.82), 0.170, 0.150, PAINT);
+            pot(&mut g, PAINT, None);
+            pack(&mut g, HIDE, 0.115);
+            let (r, _) = g.arms(0.058, COAT, SOOT);
+            let e = r + d.times(0.46);
+            g.rod(r - d.times(0.28), r - d.times(0.02), 0.046, WOOD);
+            g.rod(r - d.times(0.04), e, 0.042, GUNMETAL);
+            g.rod(
+                r + d.times(0.10) - v(0.0, 0.0, 0.05),
+                r + d.times(0.18) - v(0.0, 0.0, 0.05),
+                0.090,
+                GUNMETAL,
+            );
+            g.rod(e - d.times(0.05), e, 0.056, STEEL);
             g.flash(e, d, EMBER);
         }
         "KIBOIL" => {
-            // A pale leather suit under the iron.
-            const HIDE: Mat = mat(0.58, 0.54, 0.47);
-            g.legs(0.085, HIDE, SOOT);
-            g.cone(v(0.0, 0.0, 0.38), v(0.0, 0.0, 0.80), 0.18, 0.17, HIDE);
-            g.rod(v(0.02, 0.0, 0.66), v(0.02, 0.0, 0.76), 0.175, STEEL);
-            g.rod(v(0.0, 0.0, 0.52), v(0.0, 0.0, 0.62), 0.19, HOUSE);
-            hard_hat(&mut g, STEEL);
-            g.arms(0.070, HIDE, SOOT);
-            // A stovepipe as long as a man on the shoulder, a finned rocket
+            // The rocketeer: a stovepipe as long as a man, a finned rocket
             // showing at its mouth.
-            let up = if matches!(pose.arms, Arms::Aim(_)) {
-                0.22
+            g.legs(0.078, SOOT, SOOT);
+            coat(&mut g, OCHRE.dim(0.78), 0.150);
+            g.rod(v(0.02, 0.0, 0.60), v(0.02, 0.0, 0.76), 0.160, IRON);
+            pot(&mut g, IRON, Some(EMBER));
+            g.arms(0.060, HIDE, SOOT);
+            let up = if aiming { 0.20 } else { 0.58 };
+            // On the march it lies aslant, so that it shows from every side.
+            let (side, c) = if aiming {
+                (0.0, v(-0.02, -0.20, 0.90))
             } else {
-                0.60
+                (0.62, v(-0.04, -0.06, 0.92))
             };
-            let d = v(1.0, 0.0, up).unit();
-            let c = v(-0.02, -0.21, 0.92);
-            g.rod(c - d.times(0.50), c + d.times(0.46), 0.105, SOOT);
-            for k in [-0.44, -0.10, 0.40] {
-                g.rod(c + d.times(k), c + d.times(k + 0.06), 0.125, STEEL);
+            let d = v(1.0, side, up).unit();
+            g.rod(c - d.times(0.52), c + d.times(0.46), 0.100, STEEL);
+            for k in [-0.50, -0.12, 0.38] {
+                g.rod(c + d.times(k), c + d.times(k + 0.07), 0.112, GUNMETAL);
             }
-            g.rod(c + d.times(0.10), c + d.times(0.24), 0.12, HOUSE);
-            g.cone(c + d.times(0.44), c + d.times(0.72), 0.095, 0.01, HOUSE);
+            g.rod(c + d.times(0.02), c + d.times(0.26), 0.106, PAINT);
+            g.cone(c + d.times(0.44), c + d.times(0.72), 0.080, 0.008, PAINT);
+            // Spare rockets on the back.
+            g.slab(
+                v(-0.22, 0.04, 0.36),
+                v(-0.22, 0.04, 0.60),
+                (0.09, 0.20),
+                (0.09, 0.20),
+                LEATHER,
+            );
+            for s in [-0.09, 0.04, 0.17] {
+                g.rod(v(-0.22, s, 0.44), v(-0.24, s, 0.84), 0.060, OXIDE);
+                g.cone(v(-0.24, s, 0.84), v(-0.25, s, 1.00), 0.060, 0.006, PAINT);
+            }
             if g.pose.flash && g.pose.pitch.abs() < 0.5 {
                 for i in 1..4 {
                     let k = i as f32;
-                    g.ball(c - d.times(0.45 + 0.13 * k), 0.06 + 0.03 * k, SAFETY_FIRE);
+                    g.ball(c - d.times(0.45 + 0.13 * k), 0.06 + 0.03 * k, FLARE);
                 }
             }
             g.flash(c + d.times(0.66), d, EMBER);
         }
         "KIFITTER" => {
-            g.legs(0.075, mat(0.24, 0.32, 0.45), SOOT);
-            g.cone(v(0.0, 0.0, 0.42), v(0.0, 0.0, 0.80), 0.155, 0.16, SAFETY);
-            g.rod(v(0.0, 0.0, 0.60), v(0.0, 0.0, 0.68), 0.168, HOUSE);
-            // A scorched leather apron, a toolbox and a smoking brazier on
-            // the back: a man of the works, not of the town.
-            g.cone(v(0.07, 0.0, 0.26), v(0.05, 0.0, 0.66), 0.15, 0.13, COAT);
-            g.rod(v(-0.21, 0.0, 0.46), v(-0.21, 0.0, 0.74), 0.125, SOOT);
-            g.rod(v(-0.21, 0.0, 0.73), v(-0.21, 0.0, 0.76), 0.095, EMBER);
-            g.rod(v(-0.27, 0.06, 0.74), v(-0.27, 0.06, 1.02), 0.035, STEEL);
-            hard_hat(&mut g, SAFETY);
-            for s in [-1.0, 1.0] {
-                g.ball(v(0.11, 0.05 * s, 0.925), 0.036, EMBER);
-            }
-            let (r, _) = g.arms(0.060, SAFETY, SOOT);
-            // A wrench as long as the fitter.
-            let d = if matches!(pose.arms, Arms::Up(_)) {
-                d
-            } else {
-                v(0.35, 0.15, 1.0).unit()
-            };
-            let e = r + d.times(0.52);
-            g.rod(r - d.times(0.30), e, 0.045, STEEL);
+            // The engineer: a leather apron, a chimney on the back and a
+            // wrench as long as the fitter.
+            g.legs(0.072, soft(0.20, 0.23, 0.27), SOOT);
+            g.trunk(v(0.0, 0.0, 0.42), v(0.0, 0.0, 0.80), 0.140, 0.150, HIVIS);
+            g.rod(v(0.0, 0.0, 0.66), v(0.0, 0.0, 0.76), 0.162, PAINT);
+            g.trunk(v(0.07, 0.0, 0.24), v(0.05, 0.0, 0.64), 0.140, 0.118, HIDE);
+            g.rod(v(-0.20, 0.0, 0.44), v(-0.20, 0.0, 0.76), 0.115, IRON);
+            g.rod(v(-0.20, 0.0, 0.755), v(-0.20, 0.0, 0.775), 0.080, EMBER);
+            g.rod(v(-0.27, 0.06, 0.72), v(-0.27, 0.06, 1.08), 0.034, GUNMETAL);
+            pot(&mut g, HIVIS, Some(EMBER));
+            let (r, _) = g.arms(0.056, HIVIS, SOOT);
+            let d = if raised { d } else { v(0.35, 0.15, 1.0).unit() };
+            let e = r + d.times(0.54);
+            g.rod(r - d.times(0.30), e, 0.040, STEEL);
             for s in [-1.0, 1.0] {
                 g.limb(
                     &[e, e + v(0.0, 0.11 * s, 0.06), e + v(0.0, 0.08 * s, 0.17)],
-                    0.05,
-                    0.04,
+                    0.046,
+                    0.036,
                     STEEL,
                 );
             }
         }
         "KIBURN" => {
-            g.legs(0.100, SOOT, SOOT);
-            g.cone(v(0.0, 0.0, 0.30), v(0.0, 0.0, 0.82), 0.22, 0.21, SOOT);
-            g.cone(v(0.08, 0.0, 0.30), v(0.08, 0.0, 0.74), 0.16, 0.15, COAT);
-            // A broad welding helmet with a burning visor.
-            g.ball(v(0.0, 0.0, 0.96), 0.175, STEEL);
-            g.rod(v(0.0, 0.0, 0.90), v(0.0, 0.0, 0.93), 0.215, SOOT);
+            // The burner: a furnaceman's suit between two great bottles.
+            g.legs(0.090, SOOT, SOOT);
+            g.trunk(v(0.0, 0.0, 0.30), v(0.0, 0.0, 0.82), 0.200, 0.185, SOOT);
+            g.trunk(v(0.07, 0.0, 0.28), v(0.08, 0.0, 0.72), 0.150, 0.130, HIDE);
+            g.rod(v(0.0, 0.0, 0.72), v(0.0, 0.0, 0.82), 0.200, IRON);
+            // A welder's mask with a burning slit.
+            g.ball(v(0.0, 0.0, 0.94), 0.140, IRON);
+            g.cone(v(0.05, 0.0, 0.84), v(0.07, 0.0, 1.00), 0.10, 0.12, GUNMETAL);
             g.limb(
                 &[
-                    v(0.15, -0.08, 0.99),
-                    v(0.165, 0.0, 0.99),
-                    v(0.15, 0.08, 0.99),
+                    v(0.17, -0.07, 0.95),
+                    v(0.19, 0.0, 0.95),
+                    v(0.17, 0.07, 0.95),
                 ],
-                0.045,
-                0.045,
+                0.028,
+                0.028,
                 EMBER,
             );
-            // Two great fuel bottles and the hose to the lance.
-            for s in [-0.14, 0.14] {
-                g.rod(v(-0.27, s, 0.40), v(-0.27, s, 0.92), 0.135, HOUSE);
-                g.ball(v(-0.27, s, 0.92), 0.13, HOUSE);
-                g.rod(v(-0.27, s, 0.62), v(-0.27, s, 0.68), 0.142, SAFETY);
-                g.rod(v(-0.27, s, 1.02), v(-0.27, s, 1.10), 0.04, STEEL);
+            for s in [-0.13, 0.13] {
+                g.rod(v(-0.26, s, 0.38), v(-0.26, s, 0.94), 0.118, PAINT);
+                g.ball(v(-0.26, s, 0.94), 0.115, PAINT);
+                g.rod(v(-0.26, s, 0.60), v(-0.26, s, 0.66), 0.128, GUNMETAL);
+                g.rod(v(-0.26, s, 1.03), v(-0.26, s, 1.12), 0.035, BRASS);
             }
-            let (r, _) = g.arms(0.080, SOOT, COAT);
+            let (r, _) = g.arms(0.070, SOOT, HIDE);
             g.limb(
-                &[v(-0.22, -0.24, 0.50), v(-0.02, -0.34, 0.42), r],
-                0.038,
-                0.038,
-                SAFETY,
+                &[v(-0.22, -0.24, 0.50), v(-0.02, -0.32, 0.42), r],
+                0.032,
+                0.032,
+                RUBBER,
             );
-            let e = r + d.times(0.50);
-            g.rod(r - d.times(0.1), e, 0.040, STEEL);
+            let e = r + d.times(0.54);
+            g.rod(r - d.times(0.1), e, 0.038, GUNMETAL);
+            g.cone(e - d.times(0.08), e, 0.040, 0.075, BRASS);
             // The pilot flame never goes out.
-            g.ball(e + d.times(0.03), 0.065, SAFETY_FIRE);
-            g.cone(e, e + d.times(0.18), 0.06, 0.01, EMBER);
+            g.ball(e + d.times(0.03), 0.045, FLARE);
             if g.pose.flash {
                 for i in 1..6 {
                     let k = i as f32;
                     g.ball(
                         e + d.times(0.13 * k),
                         0.05 + 0.028 * k,
-                        if i < 4 { SAFETY_FIRE } else { EMBER },
+                        if i < 4 { FLARE } else { EMBER },
                     );
                 }
             }
         }
         "KIFOREM" => {
-            // The champion: a giant with a stovepipe hat and a sledge.
-            g.legs(0.110, SOOT, SOOT);
-            g.cone(v(0.0, 0.0, 0.36), v(0.0, 0.0, 0.84), 0.23, 0.25, SOOT);
-            g.cone(
-                v(-0.02, 0.0, 0.60),
-                v(-0.02, 0.0, 0.86),
-                0.255,
-                0.262,
-                HOUSE,
+            // The champion: a giant in a greatcoat with a steam hammer.
+            g.legs(0.100, SOOT, SOOT);
+            g.skirts(0.17, 0.54, 0.265, 0.215, COAT);
+            g.trunk(v(0.0, 0.0, 0.42), v(0.0, 0.0, 0.70), 0.175, 0.225, COAT);
+            g.ball(v(0.0, 0.0, 0.70), 0.215, COAT);
+            g.rod(v(0.0, 0.0, 0.50), v(0.0, 0.0, 0.57), 0.222, SOOT);
+            // Shoulder boards of plate over a fur collar, a bandolier and a
+            // brass buckle.
+            for s in [-1.0, 1.0] {
+                let (a, b) = (v(0.0, 0.23 * s, 0.76), v(0.0, 0.22 * s, 0.88));
+                g.slab(a, b, (0.115, 0.085), (0.090, 0.065), PAINT);
+                g.slab(
+                    a - v(0.0, 0.0, 0.03),
+                    a,
+                    (0.12, 0.09),
+                    (0.12, 0.09),
+                    GUNMETAL,
+                );
+            }
+            g.rod(v(0.0, 0.0, 0.82), v(0.0, 0.0, 0.88), 0.150, HIDE);
+            g.limb(
+                &[
+                    v(0.16, 0.14, 0.80),
+                    v(0.19, 0.0, 0.68),
+                    v(0.165, -0.15, 0.56),
+                ],
+                0.026,
+                0.026,
+                LEATHER,
             );
-            g.cone(v(0.10, 0.0, 0.40), v(0.10, 0.0, 0.72), 0.15, 0.15, COAT);
-            g.ball(v(0.0, 0.0, 0.97), 0.125, SKIN);
-            g.ball(v(0.06, 0.0, 0.92), 0.10, mat(0.82, 0.80, 0.76));
-            g.rod(v(0.0, 0.0, 1.05), v(0.0, 0.0, 1.075), 0.20, SOOT);
-            g.rod(v(0.0, 0.0, 1.07), v(0.0, 0.0, 1.34), 0.125, SOOT);
-            g.rod(v(0.0, 0.0, 1.09), v(0.0, 0.0, 1.14), 0.135, EMBER);
-            let (r, _) = g.arms(0.095, SOOT, SKIN);
+            g.slab(
+                v(0.165, 0.0, 0.49),
+                v(0.165, 0.0, 0.58),
+                (0.025, 0.05),
+                (0.025, 0.05),
+                BRASS,
+            );
+            g.slab(
+                v(0.158, 0.0, 0.60),
+                v(0.162, 0.0, 0.80),
+                (0.012, 0.012),
+                (0.012, 0.012),
+                SOOT,
+            );
+            g.ball(v(0.03, 0.0, 0.955), 0.118, SKIN);
+            g.ball(v(0.07, 0.0, 0.90), 0.075, soft(0.16, 0.11, 0.08));
+            // A peaked cap with a badge.
+            g.cone(v(-0.01, 0.0, 1.01), v(-0.03, 0.0, 1.10), 0.112, 0.150, SOOT);
+            g.rod(v(-0.01, 0.0, 1.005), v(-0.01, 0.0, 1.030), 0.118, PAINT);
+            g.rod(v(0.05, 0.0, 1.005), v(0.06, 0.0, 1.015), 0.110, GUNMETAL);
+            g.ball(v(0.11, 0.0, 1.04), 0.034, BRASS);
+            // The hammer's boiler smokes on the back.
+            g.rod(v(-0.28, 0.0, 0.42), v(-0.28, 0.0, 0.84), 0.13, IRON);
+            g.rod(v(-0.30, 0.08, 0.80), v(-0.30, 0.08, 1.16), 0.040, GUNMETAL);
+            let (r, _) = g.arms(0.085, COAT, SOOT);
             let d = match pose.arms {
                 Arms::Aim(k) => v(1.0, 0.0, 1.0 - 8.0 * k).unit(),
-                _ => v(0.25, 0.30, 1.0).unit(),
+                _ => v(0.30, -0.42, 0.92).unit(),
             };
-            let e = r + d.times(0.58);
-            g.rod(r - d.times(0.25), e, 0.045, COAT);
+            let e = r + d.times(0.60);
+            g.rod(r - d.times(0.25), e, 0.042, GUNMETAL);
             let across = V(0.0, 1.0, 0.0).cross(d).unit();
-            g.rod(e - across.times(0.17), e + across.times(0.17), 0.11, STEEL);
+            g.rod(e - across.times(0.20), e + across.times(0.20), 0.115, STEEL);
+            g.rod(e - across.times(0.06), e + across.times(0.06), 0.130, PAINT);
             g.flash(e, d, EMBER);
         }
         "VCACOLY" => {
-            // A soldier of the Choir: bare green legs under a short mantle,
-            // bone ribs over the chest, a thorn lance held level.
-            g.legs(0.056, ROBE, BONE);
-            g.cone(v(0.0, 0.0, 0.42), v(0.0, 0.0, 0.80), 0.145, 0.125, HOUSE);
-            ribs(&mut g, 0.135);
-            g.ball(v(0.0, 0.0, 0.92), 0.130, ROBE);
-            g.cone(v(-0.04, 0.0, 0.96), v(-0.20, 0.0, 1.10), 0.10, 0.015, ROBE);
-            g.ball(v(0.09, 0.0, 0.92), 0.060, SAP);
-            let (r, _) = g.arms(0.055, ROBE, BONE);
+            // The soldier of the Choir: a rubber coat, a hood over a mask
+            // with two green eyes, and a lance with an ampoule of acid.
+            g.legs(0.060, SLIME, SOOT);
+            g.skirts(0.22, 0.54, 0.175, 0.130, SLIME);
+            g.trunk(v(0.0, 0.0, 0.46), v(0.0, 0.0, 0.80), 0.120, 0.140, PAINT);
+            g.rod(v(0.0, 0.0, 0.50), v(0.0, 0.0, 0.545), 0.136, BRASS);
+            mask(&mut g, SLIME);
+            pack(&mut g, PATINA, 0.095);
+            let (r, _) = g.arms(0.050, SLIME, SOOT);
             let d = if matches!(pose.arms, Arms::Carry) {
-                v(0.88, 0.42, 0.22).unit()
+                v(0.80, 0.40, 0.42).unit()
             } else {
                 d
             };
-            let e = r + d.times(0.52);
-            g.cone(r - d.times(0.34), e, 0.045, 0.036, BONE);
-            g.ball(r + d.times(0.10), 0.075, LEAF);
-            g.cone(e, e + d.times(0.18), 0.075, 0.01, SAP);
+            let e = r + d.times(0.56);
+            g.rod(r - d.times(0.36), e, 0.028, GUNMETAL);
+            g.rod(r + d.times(0.16), r + d.times(0.36), 0.056, SAP);
+            for k in [0.14, 0.35] {
+                g.rod(r + d.times(k), r + d.times(k + 0.04), 0.066, BRASS);
+            }
+            g.cone(e, e + d.times(0.18), 0.050, 0.006, CHROME);
             g.flash(e + d.times(0.10), d, SAP);
         }
         "VCSPIT" => {
-            // Bent under a living mortar.
-            g.legs(0.060, ROBE, BONE);
-            g.limb(
-                &[v(-0.02, 0.0, 0.46), v(0.02, 0.0, 0.66), v(0.14, 0.0, 0.76)],
-                0.14,
-                0.13,
-                ROBE,
-            );
-            ribs(&mut g, 0.16);
-            g.ball(v(0.24, 0.0, 0.80), 0.10, ROBE);
-            g.ball(v(0.31, 0.05, 0.82), 0.035, SAP);
-            g.ball(v(0.31, -0.05, 0.82), 0.035, SAP);
-            let up = if matches!(pose.arms, Arms::Aim(_)) {
-                0.35
-            } else {
-                0.75
-            };
+            // The acid mortar: a copper still on the back, its throat over
+            // one shoulder.
+            g.legs(0.066, SLIME, SOOT);
+            g.trunk(v(0.0, 0.0, 0.44), v(0.0, 0.0, 0.78), 0.130, 0.145, SLIME);
+            g.rod(v(0.0, 0.0, 0.58), v(0.0, 0.0, 0.66), 0.150, PATINA);
+            mask(&mut g, PATINA);
+            let up = if aiming { 0.35 } else { 0.75 };
             let d = v(1.0 - up * 0.6, 0.0, up).unit();
-            // The gland rides high on one shoulder, clear of the head.
-            let c = v(-0.10, -0.10, 0.92);
-            g.ball(c, 0.23, ROBE);
-            g.ball(c + v(0.0, 0.0, 0.10), 0.17, HOUSE);
-            for s in [-1.0, 1.0] {
-                g.ball(c + v(-0.12, 0.17 * s, -0.03), 0.075, SAP);
+            let c = v(-0.16, -0.10, 0.86);
+            g.ball(c, 0.185, COPPER);
+            g.rod(c - v(0.0, 0.0, 0.03), c + v(0.0, 0.0, 0.03), 0.198, PAINT);
+            g.rod(
+                c + v(-0.02, 0.24, -0.26),
+                c + v(-0.02, 0.24, 0.10),
+                0.082,
+                SAP,
+            );
+            for z in [-0.28, -0.08, 0.10] {
+                g.rod(
+                    c + v(-0.02, 0.24, z),
+                    c + v(-0.02, 0.24, z + 0.04),
+                    0.096,
+                    BRASS,
+                );
             }
-            g.cone(c, c + d.times(0.52), 0.13, 0.12, HOUSE);
-            for i in 0..5 {
-                let a = i as f32 * 1.2566;
-                let side = V(0.0, 1.0, 0.0);
-                let o = side.times(a.cos() * 0.12) + side.cross(d).times(a.sin() * 0.12);
-                g.cone(c + d.times(0.46), c + d.times(0.62) + o, 0.06, 0.025, BONE);
-            }
-            g.ball(c + d.times(0.52), 0.07, SAP);
-            g.flash(c + d.times(0.55), d, SAP);
-            g.arms(0.045, ROBE, BONE);
+            g.cone(c, c + d.times(0.48), 0.105, 0.090, GUNMETAL);
+            g.rod(c + d.times(0.22), c + d.times(0.28), 0.120, BRASS);
+            g.cone(c + d.times(0.46), c + d.times(0.62), 0.095, 0.150, PAINT);
+            g.rod(c + d.times(0.60), c + d.times(0.63), 0.110, SAP);
+            g.flash(c + d.times(0.60), d, SAP);
+            g.arms(0.050, SLIME, SOOT);
         }
         "VCGRAFT" => {
-            // A gardener under a toadstool cap: apron of leaves, ribs, a
-            // satchel of cuttings and a long grafting hook.
-            g.legs(0.060, ROBE, BONE);
-            g.cone(v(0.0, 0.0, 0.40), v(0.0, 0.0, 0.84), 0.17, 0.13, OCHRE);
-            ribs(&mut g, 0.15);
-            let c = g.p(v(0.0, 0.0, 0.93));
-            g.m.ball(c, V(0.21, 0.21, 0.14), HOUSE);
-            for i in 0..5 {
-                let a = i as f32 * 1.2566;
-                g.ball(v(0.16 * a.cos(), 0.16 * a.sin(), 1.02), 0.042, BONE);
+            // The engineer: a diver's copper helmet and two extra arms of
+            // steel that fold over the shoulders.
+            g.legs(0.068, SLIME, SOOT);
+            g.trunk(v(0.0, 0.0, 0.40), v(0.0, 0.0, 0.80), 0.140, 0.145, PATINA);
+            g.trunk(v(0.05, 0.0, 0.26), v(0.05, 0.0, 0.60), 0.130, 0.110, PAINT);
+            g.rod(v(0.0, 0.0, 0.78), v(0.0, 0.0, 0.83), 0.150, BRASS);
+            g.ball(v(0.0, 0.0, 0.94), 0.140, COPPER);
+            g.rod(v(0.10, 0.0, 0.94), v(0.15, 0.0, 0.94), 0.085, BRASS);
+            g.rod(v(0.14, 0.0, 0.94), v(0.155, 0.0, 0.94), 0.060, SAP);
+            for s in [-1.0, 1.0] {
+                g.rod(
+                    v(0.02, 0.11 * s, 0.95),
+                    v(0.03, 0.15 * s, 0.95),
+                    0.045,
+                    BRASS,
+                );
             }
-            g.ball(v(0.09, 0.0, 0.83), 0.055, SAP);
-            // The satchel.
-            g.ball(v(-0.12, 0.23, 0.48), 0.15, SAFETY_LEAF);
-            g.limb(
-                &[
-                    v(-0.10, 0.20, 0.58),
-                    v(0.10, 0.0, 0.76),
-                    v(0.0, -0.15, 0.82),
-                ],
-                0.03,
-                0.03,
-                SAFETY_LEAF,
-            );
-            for k in 0..3 {
-                let y = 0.14 + 0.06 * k as f32;
-                g.rod(v(-0.10, y, 0.56), v(-0.13, y, 0.74), 0.022, SAP);
+            g.rod(v(-0.20, 0.0, 0.46), v(-0.20, 0.0, 0.82), 0.110, PATINA);
+            g.arms(0.054, PATINA, SOOT);
+            let wave = if raised { 0.10 } else { 0.0 };
+            for s in [-1.0, 1.0] {
+                let a = v(-0.22, 0.10 * s, 0.80);
+                let b = v(-0.18, 0.34 * s, 1.20 + wave);
+                let c = v(0.26, 0.30 * s, 1.16 + 2.0 * wave);
+                let e = v(0.40, 0.22 * s, 0.92 + 3.0 * wave);
+                g.limb(&[a, b, c], 0.050, 0.044, CHROME);
+                g.rod(c, e, 0.036, BRASS);
+                for p in [b, c] {
+                    g.ball(p, 0.066, BRASS);
+                }
+                g.ball(e, 0.060, if s > 0.0 { SAP } else { CHROME });
             }
-            let (r, _) = g.arms(0.050, OCHRE, BONE);
-            let d = if matches!(pose.arms, Arms::Up(_)) {
-                d
-            } else {
-                v(0.35, -0.10, 1.0).unit()
-            };
-            let e = r + d.times(0.58);
-            g.rod(r - d.times(0.36), e, 0.036, BONE);
-            g.limb(
-                &[
-                    e,
-                    e + v(0.10, 0.0, 0.15),
-                    e + v(0.30, 0.0, 0.13),
-                    e + v(0.36, 0.0, -0.08),
-                ],
-                0.058,
-                0.026,
-                BONE,
-            );
         }
         "VCCANTOR" => {
-            // The champion: antlers, a long robe, a floating orb.
-            robe(&mut g, ROBE);
-            g.cone(v(0.0, 0.0, 0.48), v(0.0, 0.0, 0.88), 0.14, 0.19, HOUSE);
+            // The champion: a tall mask under a cowl, organ pipes on the
+            // back, a bell on a staff.
+            g.trunk(v(-0.02, 0.0, 0.03), v(0.0, 0.0, 0.56), 0.225, 0.13, SLIME);
+            g.trunk(v(0.10, 0.0, 0.08), v(0.05, 0.0, 0.80), 0.150, 0.10, PAINT);
+            g.trunk(v(0.0, 0.0, 0.50), v(0.0, 0.0, 0.88), 0.130, 0.175, PAINT);
             for s in [-1.0, 1.0] {
                 g.cone(
-                    v(-0.02, 0.10 * s, 0.86),
-                    v(-0.08, 0.34 * s, 0.98),
-                    0.08,
-                    0.02,
-                    HOUSE,
-                );
-            }
-            ribs(&mut g, 0.19);
-            g.ball(v(0.0, 0.0, 1.02), 0.115, BONE);
-            g.ball(v(0.09, 0.045, 1.03), 0.035, SAP);
-            g.ball(v(0.09, -0.045, 1.03), 0.035, SAP);
-            for s in [-1.0, 1.0] {
-                g.limb(
-                    &[
-                        v(-0.02, 0.06 * s, 1.10),
-                        v(-0.06, 0.20 * s, 1.24),
-                        v(0.0, 0.26 * s, 1.44),
-                    ],
+                    v(-0.01, 0.12 * s, 0.86),
+                    v(-0.05, 0.32 * s, 0.90),
+                    0.100,
                     0.040,
-                    0.018,
-                    BONE,
-                );
-                g.limb(
-                    &[v(-0.06, 0.20 * s, 1.24), v(0.06, 0.34 * s, 1.32)],
-                    0.030,
-                    0.015,
-                    BONE,
+                    BRASS,
                 );
             }
-            let (r, l) = g.arms(0.055, ROBE, BONE);
-            let c = (r + l).times(0.5) + v(0.17, 0.0, 0.06);
-            g.ball(c, 0.105, SAP);
-            g.flash(c, d, SAP);
+            g.ball(v(0.0, 0.0, 1.02), 0.115, SLIME);
+            g.cone(
+                v(-0.02, 0.0, 1.06),
+                v(-0.10, 0.0, 1.30),
+                0.105,
+                0.015,
+                SLIME,
+            );
+            g.cone(v(0.08, 0.0, 0.92), v(0.10, 0.0, 1.10), 0.045, 0.075, BRASS);
+            for s in [-1.0, 1.0] {
+                g.ball(v(0.155, 0.035 * s, 1.05), 0.026, SAP);
+            }
+            for i in 0..5 {
+                let y = 0.105 * (i as f32 - 2.0);
+                let h = 1.42 - 0.16 * (i as f32 - 2.0).abs();
+                g.rod(v(-0.20, y, 0.62), v(-0.24, y, h), 0.046, BRASS);
+                g.rod(v(-0.237, y, h - 0.04), v(-0.24, y, h), 0.058, COPPER);
+            }
+            let (r, l) = g.arms(0.054, SLIME, SOOT);
+            let d = if aiming {
+                v(0.9, 0.0, 0.5).unit()
+            } else {
+                v(0.10, 0.0, 1.0).unit()
+            };
+            let e = r + d.times(0.70);
+            g.rod(r - d.times(0.40), e, 0.030, GUNMETAL);
+            g.cone(e, e - v(0.0, 0.0, 0.20), 0.050, 0.120, COPPER);
+            g.ball(e - v(0.0, 0.0, 0.20), 0.060, SAP);
+            g.ball(l + v(0.10, 0.0, 0.05), 0.066, SAP);
+            g.flash(e, d, SAP);
         }
         "CVMAN" | "CVWOMAN" | "CVWORK" => {
-            let (coat, legs, hair) = match id {
+            let (top, legs, hair) = match id {
                 "CVMAN" => (
-                    mat(0.30, 0.42, 0.58),
-                    mat(0.36, 0.32, 0.28),
-                    mat(0.25, 0.16, 0.10),
+                    soft(0.27, 0.29, 0.32),
+                    soft(0.26, 0.23, 0.20),
+                    soft(0.18, 0.12, 0.08),
                 ),
                 "CVWOMAN" => (
-                    mat(0.30, 0.50, 0.46),
-                    mat(0.22, 0.22, 0.30),
-                    mat(0.40, 0.17, 0.09),
+                    soft(0.34, 0.18, 0.16),
+                    soft(0.18, 0.17, 0.18),
+                    soft(0.32, 0.17, 0.09),
                 ),
-                _ => (mat(0.56, 0.56, 0.52), mat(0.26, 0.30, 0.38), SAFETY),
+                _ => (soft(0.36, 0.36, 0.30), soft(0.20, 0.23, 0.27), OCHRE),
             };
-            g.legs(0.060, legs, SOOT);
-            if id == "CVWOMAN" {
-                g.cone(v(0.0, 0.0, 0.55), v(0.0, 0.0, 0.26), 0.11, 0.18, coat);
-            }
-            g.cone(v(0.0, 0.0, 0.44), v(0.0, 0.0, 0.80), 0.12, 0.14, coat);
+            g.legs(0.056, legs, SOOT);
+            g.trunk(v(0.0, 0.0, 0.44), v(0.0, 0.0, 0.80), 0.105, 0.130, top);
             match id {
-                // An open jacket over a white shirt and a belt.
+                // A long coat over a shirt and tie, and a hat.
                 "CVMAN" => {
+                    g.trunk(v(0.0, 0.0, 0.24), v(0.0, 0.0, 0.50), 0.150, 0.112, top);
                     g.cone(
-                        v(0.045, 0.0, 0.52),
-                        v(0.055, 0.0, 0.80),
-                        0.095,
-                        0.105,
-                        mat(0.84, 0.82, 0.76),
+                        v(0.055, 0.0, 0.60),
+                        v(0.060, 0.0, 0.80),
+                        0.050,
+                        0.075,
+                        soft(0.72, 0.70, 0.64),
                     );
-                    g.rod(v(0.0, 0.0, 0.45), v(0.0, 0.0, 0.49), 0.128, SOOT);
+                    g.cone(v(-0.01, 0.0, 0.97), v(-0.01, 0.0, 1.05), 0.090, 0.075, top);
+                    g.rod(v(0.0, 0.0, 0.965), v(0.0, 0.0, 0.98), 0.145, top);
                 }
-                // A pale blouse above the skirt.
+                // A coat with a pale scarf.
                 "CVWOMAN" => {
-                    g.cone(
-                        v(0.0, 0.0, 0.58),
-                        v(0.0, 0.0, 0.81),
-                        0.118,
-                        0.145,
-                        mat(0.86, 0.80, 0.70),
-                    );
-                }
-                // A safety vest.
-                _ => {
-                    g.cone(v(0.0, 0.0, 0.54), v(0.0, 0.0, 0.76), 0.140, 0.150, SAFETY);
+                    g.trunk(v(0.0, 0.0, 0.20), v(0.0, 0.0, 0.54), 0.170, 0.105, top);
                     g.rod(
-                        v(0.0, 0.0, 0.61),
-                        v(0.0, 0.0, 0.65),
-                        0.156,
-                        mat(0.9, 0.9, 0.86),
+                        v(0.0, 0.0, 0.78),
+                        v(0.0, 0.0, 0.84),
+                        0.090,
+                        soft(0.74, 0.68, 0.56),
                     );
+                    g.ball(v(-0.05, 0.0, 0.90), 0.095, hair);
+                }
+                // Dungarees and a cloth cap.
+                _ => {
+                    g.trunk(v(0.03, 0.0, 0.46), v(0.03, 0.0, 0.72), 0.095, 0.090, legs);
                 }
             }
-            g.ball(v(0.01, 0.0, 0.92), 0.10, SKIN);
-            g.ball(v(-0.03, 0.0, 0.96), 0.105, hair);
-            g.arms(0.050, coat, SKIN);
+            g.ball(v(0.01, 0.0, 0.91), 0.085, SKIN);
+            g.ball(v(-0.02, 0.0, 0.945), 0.090, hair);
+            g.arms(0.046, top, SKIN);
         }
         _ => panic!("no infantry {id}"),
     }
     model
 }
 
-const SAFETY_FIRE: Mat = glow(1.0, 0.72, 0.18);
-const SAFETY_LEAF: Mat = mat(0.44, 0.27, 0.56);
+const FLARE: Mat = glow(1.0, 0.72, 0.18);
 
-/// The bone ribs that every walker of the Choir wears, with thorns on the
-/// shoulders; `r` is the girth of the chest.
-fn ribs(g: &mut Rig<'_>, r: f32) {
-    for (z, k) in [(0.58, 0.95), (0.70, 1.0)] {
-        for s in [-1.0, 1.0] {
-            g.limb(
-                &[
-                    V(-r * 0.4, r * 1.02 * s * k, z + 0.03),
-                    V(r * 0.72, r * 0.82 * s * k, z),
-                    V(r * 1.12, r * 0.18 * s, z - 0.03),
-                ],
-                0.030,
-                0.024,
-                BONE,
-            );
-        }
-    }
+/// The orange of road menders.
+const HIVIS: Mat = soft(0.80, 0.40, 0.10);
+
+/// Legs in cloth with knee guards, boots and a belt.
+fn trousers(g: &mut Rig<'_>, r: f32, m: Mat) {
+    g.legs(r, m, SOOT);
     for s in [-1.0, 1.0] {
-        g.cone(
-            V(-0.02, 0.15 * s, 0.80),
-            V(-0.10, 0.31 * s, 0.98),
-            0.055,
-            0.012,
-            BONE,
+        let u = g.pose.stride * s;
+        let (a, b) = (
+            V(u * 0.20 + 0.085, 0.095 * s, 0.215),
+            V(u * 0.18 + 0.085, 0.095 * s, 0.31),
+        );
+        g.slab(a, b, (r * 0.55, r * 0.8), (r * 0.5, r * 0.7), GUNMETAL);
+    }
+    g.rod(V(0.0, 0.0, 0.43), V(0.0, 0.0, 0.48), 0.128, SOOT);
+    // Pouches on the belt.
+    for s in [-1.0, 1.0] {
+        let c = V(0.07, 0.115 * s, 0.41);
+        g.slab(
+            c,
+            c + V(0.0, 0.0, 0.085),
+            (0.045, 0.036),
+            (0.045, 0.036),
+            LEATHER,
         );
     }
 }
 
-/// The Choir's hunting beast.
+/// A flak vest `m` over a tunic, with shoulder plates.
+fn vest(g: &mut Rig<'_>, m: Mat, under: Mat, r: f32) {
+    g.trunk(V(0.0, 0.0, 0.46), V(0.0, 0.0, 0.56), r * 0.90, r, under);
+    g.trunk(V(0.0, 0.0, 0.54), V(0.0, 0.0, 0.81), r * 1.06, r * 1.18, m);
+    for s in [-1.0, 1.0] {
+        let c = V(0.0, 0.175 * s, 0.75);
+        g.slab(c, c + V(0.0, 0.0, 0.075), (0.070, 0.052), (0.052, 0.038), m);
+        // Magazines on the chest.
+        let c = V(r * 0.84, 0.05 * s, 0.57);
+        g.slab(
+            c,
+            c + V(0.0, 0.0, 0.09),
+            (0.026, 0.034),
+            (0.022, 0.034),
+            LEATHER,
+        );
+    }
+    g.cone(V(0.0, 0.0, 0.79), V(0.0, 0.0, 0.85), r * 0.72, 0.062, under);
+}
+
+/// A rucksack with a bed roll.
+fn pack(g: &mut Rig<'_>, m: Mat, r: f32) {
+    g.slab(
+        V(-0.17, 0.0, 0.51),
+        V(-0.165, 0.0, 0.74),
+        (r * 0.75, r * 1.15),
+        (r * 0.65, r * 1.0),
+        m,
+    );
+    g.rod(V(-0.17, -0.12, 0.77), V(-0.17, 0.12, 0.77), 0.052, HIDE);
+}
+
+/// The Compact's closed helmet: a shell, a neck guard and a visor slit.
+fn helmet(g: &mut Rig<'_>, m: Mat, visor: Mat) {
+    g.ball(V(0.015, 0.0, 0.905), 0.090, SOOT);
+    g.ball(V(-0.008, 0.0, 0.940), 0.112, m);
+    g.cone(V(-0.03, 0.0, 0.86), V(-0.02, 0.0, 0.93), 0.112, 0.112, m);
+    g.limb(
+        &[
+            V(0.086, -0.050, 0.918),
+            V(0.108, 0.0, 0.918),
+            V(0.086, 0.050, 0.918),
+        ],
+        0.024,
+        0.024,
+        visor,
+    );
+}
+
+/// The Combine's pot helmet over a face; `eyes` are goggles.
+fn pot(g: &mut Rig<'_>, m: Mat, eyes: Option<Mat>) {
+    g.ball(V(0.012, 0.0, 0.905), 0.088, SKIN);
+    g.cone(V(0.0, 0.0, 0.935), V(-0.005, 0.0, 1.03), 0.112, 0.070, m);
+    g.cone(V(0.005, 0.0, 0.925), V(0.005, 0.0, 0.945), 0.140, 0.118, m);
+    g.ball(V(0.055, 0.0, 0.865), 0.050, HIDE);
+    if let Some(e) = eyes {
+        for s in [-1.0, 1.0] {
+            g.ball(V(0.088, 0.036 * s, 0.912), 0.026, e);
+        }
+    }
+}
+
+/// A belted greatcoat.
+fn coat(g: &mut Rig<'_>, m: Mat, r: f32) {
+    g.skirts(0.21, 0.50, r * 1.20, r * 0.98, m);
+    g.trunk(V(0.0, 0.0, 0.46), V(0.0, 0.0, 0.81), r * 0.96, r * 1.10, m);
+    let belt = (r * 0.78, r * 1.06);
+    g.slab(V(0.0, 0.0, 0.47), V(0.0, 0.0, 0.52), belt, belt, SOOT);
+    let (front, s) = (r * 0.79, (0.014, 0.034));
+    g.slab(V(front, 0.0, 0.465), V(front, 0.0, 0.525), s, s, BRASS);
+    // A strap over one shoulder.
+    g.limb(
+        &[
+            V(r * 0.80, 0.10, 0.79),
+            V(r * 0.80, 0.0, 0.66),
+            V(r * 0.72, -0.12, 0.53),
+        ],
+        0.020,
+        0.020,
+        LEATHER,
+    );
+}
+
+/// The Choir's hooded gas mask with its two green eyes and its filter.
+fn mask(g: &mut Rig<'_>, hood: Mat) {
+    g.ball(V(-0.01, 0.0, 0.915), 0.112, hood);
+    g.cone(V(-0.04, 0.0, 0.94), V(-0.12, 0.0, 1.05), 0.085, 0.020, hood);
+    // A brass gorget and copper cups on the shoulders.
+    g.cone(V(0.0, 0.0, 0.765), V(0.0, 0.0, 0.835), 0.150, 0.095, BRASS);
+    for s in [-1.0, 1.0] {
+        g.ball(V(0.0, 0.185 * s, 0.775), 0.066, COPPER);
+    }
+    g.ball(V(0.060, 0.0, 0.900), 0.078, RUBBER);
+    for s in [-1.0, 1.0] {
+        g.ball(V(0.110, 0.036 * s, 0.922), 0.029, SAP);
+    }
+    g.rod(V(0.10, 0.0, 0.862), V(0.165, 0.0, 0.840), 0.036, BRASS);
+}
+
+/// The Choir's hunting machine: a hound of brass and green plate.
 fn hound(m: &mut Model, pose: Pose) {
     let u = pose.stride;
-    let low = 0.12 * pose.crouch + 0.16 * pose.pitch.abs().min(1.0);
+    let low = 0.12 * pose.crouch + 0.20 * pose.pitch.abs().min(1.0);
     let z = |h: f32| h - low + pose.lift;
     let lunge = if let Arms::Aim(k) = pose.arms {
         0.10 + k
     } else {
         0.0
     };
-    m.ball(V(-0.10, 0.0, z(0.44)), V(0.34, 0.16, 0.17), HOUSE);
-    m.ball(V(0.18, 0.0, z(0.47)), V(0.18, 0.21, 0.19), ROBE);
-    // The head hangs low before the shoulders, so that the back shows over
-    // it from ahead.
-    m.ball(V(0.46 + lunge, 0.0, z(0.40)), V(0.16, 0.12, 0.11), ROBE);
-    // A brow of bone and a wide jaw show from ahead.
-    m.ball(V(0.48 + lunge, 0.0, z(0.49)), V(0.11, 0.10, 0.045), BONE);
-    for s in [-1.0, 1.0] {
+    // Haunch and chest joined by a bare spine with a piston beneath.
+    m.ball(V(-0.26, 0.0, z(0.47)), V(0.17, 0.135, 0.145), PATINA);
+    m.ball(V(0.18, 0.0, z(0.50)), V(0.22, 0.165, 0.175), PATINA);
+    m.rod(V(-0.26, 0.0, z(0.54)), V(0.16, 0.0, z(0.58)), 0.055, BRASS);
+    m.rod(V(-0.20, 0.0, z(0.42)), V(0.10, 0.0, z(0.42)), 0.032, CHROME);
+    for x in [-0.16, -0.06, 0.04] {
         m.cone(
-            V(0.14, 0.18 * s, z(0.56)),
-            V(0.02, 0.36 * s, z(0.76)),
-            0.055,
-            0.010,
-            BONE,
+            V(x, 0.0, z(0.55)),
+            V(x - 0.06, 0.0, z(0.72)),
+            0.040,
+            0.008,
+            BRASS,
         );
     }
+    // Shoulder plates and a saddle in the owner's colour.
+    m.taper(
+        V(-0.40, -0.13, z(0.545)),
+        V(0.28, 0.26, 0.10),
+        [0.06, 0.04, 0.06, 0.06],
+        PAINT,
+    );
+    m.taper(
+        V(0.02, -0.16, z(0.60)),
+        V(0.32, 0.32, 0.10),
+        [0.05, 0.09, 0.07, 0.07],
+        PAINT,
+    );
+    // The head: a brass skull with trap jaws.
+    let h = V(0.50 + lunge, 0.0, z(0.52));
+    m.cone(V(0.30, 0.0, z(0.54)), h, 0.085, 0.080, GUNMETAL);
+    m.ball(h, V(0.16, 0.150, 0.125), PATINA);
+    // Ears of brass stand up and out.
     for s in [-1.0, 1.0] {
-        m.ball(
-            V(0.58 + lunge, 0.075 * s, z(0.44)),
-            V(0.036, 0.036, 0.036),
-            SAP,
+        m.cone(
+            h + V(-0.05, 0.10 * s, 0.07),
+            h + V(-0.12, 0.20 * s, 0.26),
+            0.050,
+            0.006,
+            BRASS,
         );
-        limb(
-            m,
-            &[
-                V(0.52 + lunge, 0.10 * s, z(0.34)),
-                V(0.70 + lunge, 0.06 * s, z(0.29)),
-            ],
-            0.035,
-            0.012,
-            BONE,
-        );
-        for (x, k) in [(0.22, 1.0), (-0.22, -1.0)] {
-            let w = u * s * k;
-            limb(
-                m,
-                &[
-                    V(x, 0.12 * s, z(0.42)),
-                    V(x + 0.10 * w - 0.03, 0.22 * s, z(0.24).max(0.05)),
-                    V(x + 0.20 * w, 0.24 * s, 0.04 + pose.lift),
-                ],
-                0.060,
-                0.035,
-                ROBE,
+    }
+    m.taper(
+        h + V(0.04, -0.080, -0.03),
+        V(0.25, 0.16, 0.08),
+        [0.0, 0.04, 0.02, 0.02],
+        BRASS,
+    );
+    let gape = if pose.flash { 0.09 } else { 0.03 };
+    m.taper(
+        h + V(0.04, -0.070, -0.10 - gape),
+        V(0.22, 0.14, 0.045),
+        [0.0, 0.02, 0.01, 0.01],
+        GUNMETAL,
+    );
+    for s in [-1.0, 1.0] {
+        m.ball(h + V(0.10, 0.095 * s, 0.055), V(0.046, 0.040, 0.046), SAP);
+        for x in [0.14, 0.21] {
+            m.cone(
+                h + V(x, 0.062 * s, -0.02),
+                h + V(x, 0.062 * s, -0.10),
+                0.016,
+                0.003,
+                CHROME,
             );
         }
+        for (x, k) in [(0.22, 1.0), (-0.26, -1.0)] {
+            let w = u * s * k;
+            let hip = V(x, 0.17 * s, z(0.46));
+            let knee = V(x + 0.10 * w - 0.08, 0.26 * s, z(0.27).max(0.06));
+            let toe = V(x + 0.22 * w + 0.03, 0.28 * s, 0.035 + pose.lift);
+            m.ball(hip, V(0.062, 0.062, 0.062), BRASS);
+            m.cone(hip, knee, 0.050, 0.044, PATINA);
+            m.ball(knee, V(0.048, 0.048, 0.048), BRASS);
+            m.cone(knee, toe, 0.036, 0.024, GUNMETAL);
+            m.cone(toe, toe + V(0.10, 0.0, -0.01), 0.036, 0.012, BRASS);
+        }
     }
-    // A crest of thorns and a whip tail.
-    for i in 0..5 {
-        let x = 0.28 - 0.14 * i as f32;
-        m.cone(
-            V(x, 0.0, z(0.52)),
-            V(x - 0.10, 0.0, z(0.80)),
-            0.045,
-            0.008,
-            BONE,
-        );
-    }
+    // A flask of acid at the flank and a whip aerial for a tail.
+    m.rod(V(-0.16, 0.11, z(0.44)), V(0.04, 0.14, z(0.44)), 0.045, SAP);
     limb(
         m,
         &[
-            V(-0.30, 0.0, z(0.42)),
-            V(-0.52, 0.08 + 0.04 * u, z(0.66)),
-            V(-0.66, 0.20 + 0.12 * u, z(0.92)),
-            V(-0.58, 0.34 + 0.12 * u, z(1.02)),
+            V(-0.42, 0.0, z(0.52)),
+            V(-0.56, 0.05 * u, z(0.66)),
+            V(-0.62, 0.14 * u, z(0.86)),
         ],
-        0.05,
-        0.015,
-        LEAF,
+        0.026,
+        0.012,
+        GUNMETAL,
     );
     if pose.flash {
-        m.ball(V(0.72 + lunge, 0.0, z(0.48)), V(0.08, 0.10, 0.10), SAP);
+        m.ball(h + V(0.26, 0.0, -0.08), V(0.07, 0.08, 0.08), SAP);
     }
 }
 
@@ -1068,19 +1276,6 @@ pub fn sprite(id: &str) -> Vec<u8> {
     let bodies = views.iter().map(|m| lens.body(m)).collect();
     let shadows = views.iter().map(|m| lens.shadow(m)).collect();
     sprite::shp_shadowed(bodies, shadows)
-}
-
-/// The standing figure facing the viewer half sideways, for its icon.
-pub fn portrait(id: &str) -> Model {
-    let pose = Pose {
-        arms: if id == "VCHOUND" {
-            Arms::Carry
-        } else {
-            Arms::Aim(0.0)
-        },
-        ..STAND
-    };
-    turned(&figure(id, pose), 5)
 }
 
 /// A few pictures of a type: standing, walking, firing, prone, dying.

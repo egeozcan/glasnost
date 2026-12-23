@@ -7,7 +7,9 @@ use glasnost_fmt::tmp::{TmpTile, TmpWriter, WriteTile};
 
 use crate::buildings::{Style, crystals, limb};
 use crate::palette::{self, Ramp, Rgb};
-use crate::solid::{HOUSE, Lens, Mat, Model, Pattern, Picture, V, glow, mat, noise, smooth, sun};
+use crate::solid::{
+    HOUSE, Lens, Mat, Model, Pattern, Picture, V, glow, mat, noise, smooth, soft, sun,
+};
 use crate::sprite;
 
 /// A theater.
@@ -113,11 +115,11 @@ impl Theater {
     pub fn grade(self) -> palette::Grade {
         palette::Grade(match self {
             Theater::Temperate => [1.0, 1.0, 1.0],
-            Theater::Snow => [0.96, 0.99, 1.05],
+            Theater::Snow => [1.0, 1.0, 1.0],
             Theater::Urban => [1.0, 0.98, 0.96],
-            Theater::Desert => [1.05, 1.0, 0.92],
+            Theater::Desert => [1.0, 0.99, 0.95],
             Theater::NewUrban => [0.98, 0.98, 1.0],
-            Theater::Lunar => [0.95, 0.96, 1.04],
+            Theater::Lunar => [1.0, 0.99, 0.98],
         })
     }
 
@@ -168,7 +170,7 @@ impl Theater {
                 if dot(24, 47, 0.90) { scale(c, 1.25) } else { c }
             }
             (Theater::Temperate, Green) => scale(
-                mix([0.21, 0.39, 0.14], [0.36, 0.45, 0.17], 0.3 + 1.5 * g),
+                mix([0.21, 0.29, 0.12], [0.33, 0.37, 0.17], 0.3 + 1.5 * g),
                 1.0 + 0.7 * g + 0.3 * own(5, 4),
             ),
             (Theater::Urban, Green) => {
@@ -178,33 +180,33 @@ impl Theater {
                 } else {
                     0.94
                 };
-                scale([0.27, 0.46, 0.18], stripe + 0.35 * g)
+                scale([0.25, 0.33, 0.15], stripe + 0.35 * g)
             }
             (Theater::Snow, Clear) => {
                 let drift = 0.05 * ((u + v) * TAU + 1.5 * (wrap(u, v, 2, 77) - 0.5)).sin();
                 let c = mix(
-                    [0.76, 0.83, 0.92],
-                    [0.95, 0.97, 1.0],
+                    [0.74, 0.78, 0.84],
+                    [0.93, 0.945, 0.96],
                     0.55 + 1.1 * g + 0.7 * own(3, 0) + drift,
                 );
                 if dot(30, 44, 0.93) { scale(c, 0.90) } else { c }
             }
             (Theater::Snow, Rough) => mix(
-                [0.42, 0.44, 0.48],
-                [0.86, 0.90, 0.96],
-                0.52 + 2.0 * g + 0.6 * own(5, 1),
+                [0.58, 0.61, 0.66],
+                [0.86, 0.89, 0.94],
+                0.50 + 1.3 * g + 0.5 * own(5, 1),
             ),
             (Theater::Snow, Sand) => mix(
                 [0.42, 0.33, 0.25],
                 [0.74, 0.74, 0.76],
                 0.28 + 1.5 * g + 0.4 * own(4, 1),
             ),
-            (Theater::Snow, Green) => mix([0.20, 0.33, 0.24], [0.82, 0.88, 0.94], 0.38 + 2.2 * g),
+            (Theater::Snow, Green) => mix([0.36, 0.42, 0.34], [0.80, 0.84, 0.86], 0.42 + 1.3 * g),
             (Theater::Desert, Clear) => {
                 let c = scale(
                     mix(
-                        [0.76, 0.58, 0.32],
-                        [0.88, 0.73, 0.46],
+                        [0.60, 0.50, 0.34],
+                        [0.73, 0.63, 0.45],
                         0.5 + 1.0 * g + 0.8 * own(3, 0),
                     ),
                     0.96 + 0.25 * g,
@@ -214,13 +216,13 @@ impl Theater {
             (Theater::Desert, Rough) => {
                 let ripple = ((u * 1.0 + v * 3.0) * TAU + 2.0 * (wrap(u, v, 3, 71) - 0.5)).sin();
                 scale(
-                    [0.72, 0.54, 0.30],
+                    [0.57, 0.46, 0.31],
                     0.98 + 0.10 * ripple * (0.35 + 1.3 * wrap(u, v, 2, 73) * inside(u, v))
                         + 0.5 * g,
                 )
             }
-            (Theater::Desert, Sand) => scale([0.62, 0.42, 0.25], 1.0 + 0.7 * g + 0.3 * own(4, 1)),
-            (Theater::Desert, Green) => mix([0.34, 0.42, 0.16], [0.76, 0.62, 0.34], 0.30 + 2.0 * g),
+            (Theater::Desert, Sand) => scale([0.47, 0.36, 0.25], 1.0 + 0.7 * g + 0.3 * own(4, 1)),
+            (Theater::Desert, Green) => mix([0.31, 0.34, 0.17], [0.60, 0.52, 0.33], 0.30 + 2.0 * g),
             (Theater::NewUrban, Clear) => {
                 let slab = slabs(u, v, 2, 0.02);
                 let c = scale(
@@ -250,20 +252,20 @@ impl Theater {
             (Theater::NewUrban, Green) => {
                 // A park lawn: worn and clovered in places.
                 let c = mix(
-                    [0.25, 0.41, 0.17],
-                    [0.42, 0.47, 0.22],
+                    [0.23, 0.31, 0.14],
+                    [0.38, 0.40, 0.20],
                     0.30 + 1.2 * g + 0.7 * own(3, 6),
                 );
                 let c = scale(c, 1.0 + 0.6 * g + 0.3 * own(6, 7));
                 if dot(28, 53, 0.90) { scale(c, 1.20) } else { c }
             }
             (Theater::Lunar, Clear) => {
-                let c = scale([0.45, 0.45, 0.49], 1.0 + 0.55 * g + 0.25 * own(4, 0));
+                let c = scale([0.41, 0.41, 0.42], 1.0 + 0.55 * g + 0.25 * own(4, 0));
                 pits(c, u, v, k, 0)
             }
-            (Theater::Lunar, Rough) => scale([0.30, 0.29, 0.34], 1.0 + 1.1 * g + 0.4 * own(5, 1)),
-            (Theater::Lunar, Sand) => scale([0.62, 0.61, 0.62], 1.0 + 0.35 * g + 0.15 * own(3, 1)),
-            (Theater::Lunar, Green) => mix([0.20, 0.32, 0.38], [0.46, 0.46, 0.50], 0.42 + 2.0 * g),
+            (Theater::Lunar, Rough) => scale([0.27, 0.27, 0.28], 1.0 + 1.1 * g + 0.4 * own(5, 1)),
+            (Theater::Lunar, Sand) => scale([0.53, 0.53, 0.53], 1.0 + 0.35 * g + 0.15 * own(3, 1)),
+            (Theater::Lunar, Green) => mix([0.29, 0.31, 0.34], [0.41, 0.41, 0.42], 0.42 + 2.0 * g),
             (Theater::Lunar, Pave) => {
                 let hatch = ((u + v) * 12.0).rem_euclid(1.0) < 0.22;
                 scale(
@@ -295,7 +297,7 @@ impl Theater {
                 // Worn stone with sand drifted over it.
                 mix(
                     scale([0.47, 0.42, 0.36], slabs(u, v, 3, 0.02) * (1.0 + 0.35 * g)),
-                    [0.80, 0.63, 0.37],
+                    [0.66, 0.56, 0.38],
                     (2.4 * g - 0.12).clamp(0.0, 0.85),
                 )
             }
@@ -317,9 +319,9 @@ impl Theater {
             Theater::Temperate => [0.45, 0.41, 0.24],
             Theater::Urban => [0.47, 0.40, 0.30],
             Theater::Snow => [0.56, 0.60, 0.68],
-            Theater::Desert => [0.66, 0.46, 0.26],
+            Theater::Desert => [0.48, 0.38, 0.27],
             Theater::NewUrban => [0.40, 0.37, 0.33],
-            Theater::Lunar => [0.31, 0.31, 0.36],
+            Theater::Lunar => [0.29, 0.29, 0.30],
         };
         let layers = |s: i32| {
             0.55 * wrap(u, v, 5, 141 + s)
@@ -348,8 +350,8 @@ impl Theater {
     fn sea(self, u: f32, v: f32, k: i32, depth: f32) -> Rgb {
         // One ramp for all depths: colours between two ramps would speckle.
         let (ramp, base) = match self {
-            Theater::Desert => (Ramp::Teal, 0.52),
-            Theater::Lunar => (Ramp::Teal, 0.56),
+            Theater::Desert => (Ramp::Water, 0.50),
+            Theater::Lunar => (Ramp::Teal, 0.42),
             Theater::Urban | Theater::NewUrban => (Ramp::Water, 0.42),
             Theater::Snow | Theater::Temperate => (Ramp::Water, 0.46),
         };
@@ -448,7 +450,8 @@ fn slabs(u: f32, v: f32, n: i32, w: f32) -> f32 {
     let (a, b) = (u * n as f32, v * n as f32);
     let joint = |x: f32| x.rem_euclid(1.0) < w * n as f32;
     if joint(a) || joint(b) {
-        0.76
+        // Some joints are packed with dust and hardly show.
+        0.78 + 0.17 * noise(a as i32 * 3 + 1, b as i32 * 3 + 2, 6)
     } else {
         0.95 + 0.10 * noise(a as i32, b as i32, 5)
     }
@@ -555,7 +558,7 @@ fn tile(shape: usize, land: u8, paint: &dyn Fn(f32, f32) -> Rgb) -> Vec<u8> {
             let away = (zx + zy).clamp(0.0, 1.0);
             let lean = normal.dot(s) - flat;
             let light = 1.0
-                + 0.62
+                + 0.86
                     * if lean < 0.0 {
                         lean * (1.0 - 0.75 * away)
                     } else {
@@ -921,11 +924,11 @@ pub fn tiles(th: Theater) -> Vec<(String, Vec<u8>)> {
                         let f = blend(level, u.clamp(0.0, 1.0), v.clamp(0.0, 1.0));
                         let own = (wrap(u, v, 3, 95 + 7 * k) - 0.5) * inside(u, v);
                         let n = 0.55 * (wrap(u, v, 3, 87) - 0.5)
-                            + 0.85 * own
-                            + 0.60 * (wrap(u, v, 9, 88) - 0.5)
-                            + 0.50 * (wrap(u, v, 22, 89) - 0.5);
+                            + 1.15 * own
+                            + 0.45 * (wrap(u, v, 9, 88) - 0.5)
+                            + 0.24 * (wrap(u, v, 22, 89) - 0.5);
                         let free = (4.0 * f * (1.0 - f)).max(0.0).sqrt();
-                        ((f - 0.5 + n * free) * 2.3 + 0.5).clamp(0.0, 1.0)
+                        ((f - 0.5 + n * free) * 1.8 + 0.5).clamp(0.0, 1.0)
                     };
                     // The worn ground lies lower: its lip toward the sun
                     // throws a shadow and the far one catches the light.
@@ -951,14 +954,29 @@ pub fn tiles(th: Theater) -> Vec<(String, Vec<u8>)> {
             }
         }
     }
-    for i in 0..42 {
-        let (m, k) = (i / 3 + 1, i % 3);
+    for (i, other) in (0..42).flat_map(|i| (0..3).map(move |o| (i, o))) {
+        let (m, k) = (i / 3 + 1, i % 3 + 3 * other);
         let wet = |c: usize| if m & (1 << c) != 0 { 1.0f32 } else { 0.0 };
         let paint = move |u: f32, v: f32| {
-            let f = (wet(0) * (1.0 - u) + wet(1) * u) * (1.0 - v)
-                + (wet(3) * (1.0 - u) + wet(2) * u) * v;
-            let own = (wrap(u, v, 4, 200 + k as i32) - 0.5) * inside(u, v);
-            let f = f + 0.10 * (wrap(u, v, 9, 90) - 0.5) + 0.22 * own;
+            // A corner alone is cut off by a nearly straight line, so that a
+            // shore across the screen runs level and only the noise bends it.
+            // Its ends are rounded off, or ponds would look cut out.
+            let far = |a: f32, b: f32| (a.powf(1.12) + b.powf(1.12)).powf(1.0 / 1.12);
+            let (x, y) = (1.0 - u, 1.0 - v);
+            let far = [far(u, v), far(x, v), far(x, y), far(u, y)];
+            let corner = |c: usize| (1.0 - far[c]).max(0.0);
+            let sum = |want: f32| (0..4).filter(|&c| wet(c) == want).map(corner).sum::<f32>();
+            let f = match m {
+                3 => 1.0 - v,
+                6 => u,
+                12 => v,
+                9 => 1.0 - u,
+                7 | 11 | 13 | 14 => 1.0 - sum(0.0),
+                _ => sum(1.0),
+            };
+            let own = (wrap(u, v, 3, 200 + 7 * k as i32) - 0.5) * inside(u, v)
+                + 0.5 * (wrap(u, v, 6, 201 + 7 * k as i32) - 0.5) * inside(u, v);
+            let f = f + 0.05 + 0.12 * (wrap(u, v, 9, 90) - 0.5) + 0.62 * own;
             let beach = match th {
                 Theater::Snow => [0.60, 0.68, 0.76],
                 Theater::Lunar => [0.36, 0.36, 0.40],
@@ -975,7 +993,7 @@ pub fn tiles(th: Theater) -> Vec<(String, Vec<u8>)> {
                     water,
                     (f - 0.62) * 5.0,
                 )
-            } else if f > 0.555 {
+            } else if f > 0.555 + 0.05 * wrap(u, v, 5, 97) {
                 foam
             } else if f > 0.46 {
                 scale(sand, 0.78)
@@ -983,7 +1001,7 @@ pub fn tiles(th: Theater) -> Vec<(String, Vec<u8>)> {
                 mix(th.ground(Clear, u, v, 0), sand, (f - 0.14) * 7.0)
             }
         };
-        put("shr", i + 1, 0, tile(0, land::BEACH, &paint));
+        put("shr", i + 1, other, tile(0, land::BEACH, &paint));
     }
     for i in 0..4 {
         // Bare rock breaking through.
@@ -1023,37 +1041,52 @@ fn rock_tone(th: Theater) -> Rgb {
 pub const PLANTS: usize = 8;
 
 fn crown(m: &mut Model, at: V, r: f32, tone: Mat, seed: i32) {
-    let tone = tone.with(Pattern::Leaves(0.085));
-    m.ball(at, V(r * 0.80, r * 0.80, r * 0.70), tone);
-    for i in 0..9 {
+    let dim = |k: f32| Mat {
+        rgb: tone.rgb.map(|v| v * k),
+        ..tone
+    };
+    // A dark heart, hidden but for the gaps between the boughs.
+    m.ball(at, V(r * 0.60, r * 0.60, r * 0.48), dim(0.42));
+    // Each bough carries a pad of leaves, flat below and rounded above.
+    let boughs = if r > 0.25 { 9 } else { 6 };
+    let mut pads = vec![(at + V(0.0, 0.0, r * 0.42), r * 0.50)];
+    for i in 0..boughs {
         let n = |k: i32| noise(i, k, seed);
-        let a = i as f32 * TAU / 6.0 + n(1);
-        let up = if i < 6 { 0.35 * n(2) - 0.15 } else { 0.55 };
-        let out = if i < 6 { 0.62 } else { 0.30 };
-        let q = 0.38 + 0.18 * n(3);
-        let k = 0.88 + 0.28 * n(4);
-        let t = Mat {
-            rgb: tone.rgb.map(|v| v * k),
-            ..tone
-        };
-        m.ball(
-            at + V(a.cos() * r * out, a.sin() * r * out, r * up),
-            V(r * q, r * q, r * q * 0.85),
-            t,
-        );
+        let a = (i as f32 + 0.8 * n(1)) * TAU / boughs as f32;
+        let out = r * (0.50 + 0.34 * n(2));
+        let up = r * (0.62 * n(3) - 0.26);
+        pads.push((
+            at + V(a.cos() * out, a.sin() * out, up),
+            r * (0.30 + 0.20 * n(4)),
+        ));
     }
-    // Sprigs break the outline.
-    for i in 0..22 {
-        let n = |k: i32| noise(i + 40, k, seed);
-        let a = i as f32 * 2.4 + n(1);
-        let up = 1.1 * n(2) - 0.30;
-        let out = 1.02 * (1.0 - (up * 0.85).powi(2)).max(0.0).sqrt();
-        let q = r * (0.10 + 0.10 * n(3));
-        m.ball(
-            at + V(a.cos() * r * out, a.sin() * r * out, r * up),
-            V(q, q, q * 0.7),
-            tone,
-        );
+    for (j, (c, q)) in pads.into_iter().enumerate() {
+        let j = j as i32 * 100;
+        m.ball(c, V(q * 0.78, q * 0.78, q * 0.55), dim(0.62));
+        let leaves = (q * 100.0) as i32 + 10;
+        for i in 0..leaves {
+            // Spread evenly over the upper shell of the pad.
+            let n = |k: i32| noise(i + j, k, seed + 7);
+            let z = 1.0 - 1.35 * (i as f32 + 0.5) / leaves as f32;
+            let a = i as f32 * 2.4 + 0.9 * n(1);
+            let flat = (1.0 - z * z).max(0.0).sqrt();
+            let p = c + V(
+                a.cos() * flat * q,
+                a.sin() * flat * q,
+                z * q * 0.68 + 0.10 * q * (n(2) - 0.5),
+            );
+            let k = 0.72 + 0.42 * n(3) + 0.18 * z;
+            let warm = 1.0 + 0.16 * (n(4) - 0.3);
+            let s = 0.030 + 0.020 * n(5);
+            m.ball(
+                p,
+                V(s, s, s * 0.8),
+                Mat {
+                    rgb: [tone.rgb[0] * k * warm, tone.rgb[1] * k, tone.rgb[2] * k],
+                    ..tone
+                },
+            );
+        }
     }
 }
 
@@ -1061,9 +1094,9 @@ fn crown(m: &mut Model, at: V, r: f32, tone: Mat, seed: i32) {
 pub fn plant(th: Theater, i: usize) -> Model {
     let mut m = Model::new();
     let seed = i as i32 * 7 + th as i32 * 101;
-    let bark = mat(0.36, 0.25, 0.16);
+    let bark = soft(0.36, 0.25, 0.16);
     let n = |k: i32| noise(k, 3, seed);
-    let mottle = |r: f32, g: f32, b: f32| mat(r, g, b).with(Pattern::Mottle(0.05));
+    let mottle = |r: f32, g: f32, b: f32| soft(r, g, b).with(Pattern::Mottle(0.05));
     let o = V(0.0, 0.0, 0.0);
     let pine = |m: &mut Model, h: f32, snow: bool| {
         m.rod(o, V(0.0, 0.0, h * 0.3), 0.045, bark);
@@ -1097,7 +1130,7 @@ pub fn plant(th: Theater, i: usize) -> Model {
                         top + (tip - top).times(0.80) + lift,
                         0.055 * h,
                         0.015,
-                        mat(0.90, 0.94, 1.0),
+                        soft(0.90, 0.94, 1.0),
                     );
                 }
             }
@@ -1164,7 +1197,13 @@ pub fn plant(th: Theater, i: usize) -> Model {
                     );
                 }
             }
-            _ => crown(&mut m, V(0.0, 0.0, 0.14), 0.26, mat(0.86, 0.91, 0.97), seed),
+            _ => crown(
+                &mut m,
+                V(0.0, 0.0, 0.14),
+                0.26,
+                soft(0.86, 0.91, 0.97),
+                seed,
+            ),
         },
         Theater::Desert => match i {
             0..=3 => {
@@ -1177,7 +1216,7 @@ pub fn plant(th: Theater, i: usize) -> Model {
                     &[o, V(0.0, 0.0, h * 0.5) + lean, top],
                     0.055,
                     0.035,
-                    mat(0.52, 0.40, 0.26).with(Pattern::Ribs(0.08)),
+                    soft(0.52, 0.40, 0.26).with(Pattern::Ribs(0.08)),
                 );
                 for k in 0..9 {
                     let a = k as f32 * TAU / 9.0 + n(3);
@@ -1194,10 +1233,10 @@ pub fn plant(th: Theater, i: usize) -> Model {
                         mottle(0.30, 0.46, 0.16),
                     );
                 }
-                m.ball(top, V(0.07, 0.07, 0.06), mat(0.56, 0.36, 0.14));
+                m.ball(top, V(0.07, 0.07, 0.06), soft(0.56, 0.36, 0.14));
             }
             4 | 5 => {
-                let green = mat(0.28, 0.46, 0.24).with(Pattern::Ribs(0.05));
+                let green = soft(0.28, 0.46, 0.24).with(Pattern::Ribs(0.05));
                 m.rod(o, V(0.0, 0.0, 0.62), 0.08, green);
                 m.ball(V(0.0, 0.0, 0.62), V(0.08, 0.08, 0.08), green);
                 for s in [-1.0, 1.0] {
@@ -1227,9 +1266,9 @@ pub fn plant(th: Theater, i: usize) -> Model {
             0..=4 => {
                 // Glassy spires.
                 let tone = [
-                    mat(0.36, 0.72, 0.74),
-                    mat(0.62, 0.74, 0.76),
-                    mat(0.40, 0.55, 0.85),
+                    soft(0.36, 0.72, 0.74),
+                    soft(0.62, 0.74, 0.76),
+                    soft(0.40, 0.55, 0.85),
                 ][i % 3];
                 for k in 0..5 {
                     let a = k as f32 * 1.2566 + n(1);
@@ -1256,7 +1295,7 @@ pub fn plant(th: Theater, i: usize) -> Model {
                     m.ball(
                         f + V(-0.01, 0.01, 0.02),
                         V(0.11, 0.11, 0.09 + 0.08 * n(k)),
-                        mat(0.30, 0.24, 0.40),
+                        soft(0.30, 0.24, 0.40),
                     );
                 }
             }
@@ -1284,15 +1323,22 @@ pub fn plant(th: Theater, i: usize) -> Model {
             3 | 4 => {
                 // A clipped cypress.
                 m.rod(o, V(0.0, 0.0, 0.15), 0.04, bark);
-                m.ball(
-                    V(0.0, 0.0, 0.58),
-                    V(0.15, 0.15, 0.48),
-                    mottle(0.14, 0.34, 0.18),
-                );
+                let h = if i == 3 { 1.0 } else { 0.82 };
+                for k in 0..9 {
+                    let up = k as f32 / 8.0;
+                    let w = 0.145 * (1.0 - up).powf(0.6) * (0.6 + 1.6 * up).min(1.0) + 0.025;
+                    crown(
+                        &mut m,
+                        V(0.0, 0.0, h * (0.16 + 0.84 * up)),
+                        w,
+                        mottle(0.13, 0.27, 0.13),
+                        seed + k,
+                    );
+                }
             }
             5 => {
                 // A planter.
-                m.rod(o, V(0.0, 0.0, 0.14), 0.24, mat(0.62, 0.60, 0.56));
+                m.rod(o, V(0.0, 0.0, 0.14), 0.24, soft(0.62, 0.60, 0.56));
                 crown(
                     &mut m,
                     V(0.0, 0.0, 0.26),
@@ -1326,7 +1372,7 @@ pub fn rock(th: Theater, i: usize) -> Model {
         let q = 0.85 + 0.35 * n(4);
         let stone = Mat {
             rgb: tone.map(|v| v * q),
-            ..mat(0.0, 0.0, 0.0).with(Pattern::Mottle(0.07))
+            ..soft(0.0, 0.0, 0.0).with(Pattern::Mottle(0.07))
         };
         m.boulder(
             at + V(0.0, 0.0, r * 0.42),
@@ -1349,7 +1395,7 @@ pub fn rock(th: Theater, i: usize) -> Model {
             m.ball(
                 at + V(0.0, 0.0, r * (1.15 + n(5))),
                 V(r * 0.7, r * 0.7, r * 0.2),
-                mat(0.92, 0.95, 1.0),
+                soft(0.92, 0.95, 1.0),
             );
         }
     }
@@ -1364,7 +1410,7 @@ pub fn lode() -> Model {
         V(0.0, 0.0, 0.36),
         0.44,
         0.20,
-        mat(0.40, 0.30, 0.22).with(Pattern::Mottle(0.08)),
+        soft(0.40, 0.30, 0.22).with(Pattern::Mottle(0.08)),
     );
     m.cone(
         V(0.0, 0.0, 0.32),
@@ -1373,8 +1419,8 @@ pub fn lode() -> Model {
         0.16,
         glow(1.0, 0.72, 0.18),
     );
-    crystals(&mut m, V(0.0, 0.0, 0.34), 0.34, mat(0.95, 0.68, 0.16), 3);
-    crystals(&mut m, V(0.30, 0.22, 0.02), 0.26, mat(0.95, 0.68, 0.16), 8);
+    crystals(&mut m, V(0.0, 0.0, 0.34), 0.34, soft(0.95, 0.68, 0.16), 3);
+    crystals(&mut m, V(0.30, 0.22, 0.02), 0.26, soft(0.95, 0.68, 0.16), 8);
     m
 }
 
@@ -1391,7 +1437,7 @@ pub fn objects(th: Theater) -> Vec<(String, Vec<u8>)> {
     for i in 0..PLANTS {
         out.push((
             format!("TREE{:02}.{e}", i + 1),
-            still(&plant(th, i), 240, 160),
+            still(&plant(th, i).scale(1.22), 240, 180),
         ));
     }
     for i in 0..3 {
@@ -1456,33 +1502,32 @@ fn ore(tone: [Mat; 2], sharp: bool, s: usize, k: i32) -> Vec<u8> {
                     m.cone(foot, tip, r * 0.55, r * 0.10, tone[(j as usize + 1) % 2]);
                 }
             } else {
-                // Round lumps, long broken bars and heaps of pebbles.
+                // Broken rock, one large piece or a few small ones, with
+                // bare metal in the breaks.
                 let turn = q(5) * TAU;
-                if q(7) < 0.45 {
-                    m.ball(at, V(r * 1.25, r * 1.25, r * 1.05), t);
-                    m.ball(at + V(r, -r * 0.4, 0.0), V(r * 0.7, r * 0.7, r * 0.6), t);
-                } else if q(7) < 0.75 {
-                    let d = V(r * 1.5, 0.0, 0.0).yaw(turn);
-                    m.cone(at - d, at + d + V(0.0, 0.0, r * 0.5), r * 0.75, r * 0.95, t);
-                    m.ball(at + d.times(0.9), V(r * 0.8, r * 0.8, r * 0.7), tone[0]);
+                let seed = i * 7 + k;
+                if q(7) < 0.55 {
+                    let size = V(r * 1.45, r * 1.30, r * 1.25);
+                    m.boulder(at + V(0.0, 0.0, r * 0.3), size, seed, t);
+                    let d = V(r * 1.4, 0.0, 0.0).yaw(turn);
+                    let z = r * 0.70;
+                    m.boulder(at + d, V(z, z, z), seed + 1, tone[0]);
                 } else {
-                    for j in 0..4 {
-                        let d = V(r * 1.25, 0.0, 0.0).yaw(turn + j as f32 * 1.7);
-                        let z = r * (0.45 + 0.3 * noise(i, j, 77));
-                        m.ball(at + d, V(z, z, z), tone[j as usize % 2]);
+                    for j in 0..3 {
+                        let d = V(r * 1.15, 0.0, 0.0).yaw(turn + j as f32 * 2.1);
+                        let z = r * (0.70 + 0.35 * noise(i, j, 77));
+                        m.boulder(at + d, V(z, z, z), seed + j, tone[j as usize % 2]);
                     }
                 }
-                // Bare gold on top, so that ore never looks like stones.
-                m.ball(
-                    at + V(0.0, 0.0, r * 0.62),
-                    V(r * 0.85, r * 0.85, r * 0.62),
-                    mat(1.0, 0.76, 0.17),
-                );
-                m.ball(
-                    at + V(r * 0.1, -r * 0.1, r * 1.12),
-                    V(r * 0.36, r * 0.36, r * 0.25),
-                    mat(1.0, 0.95, 0.56),
-                );
+                if q(8) > 0.45 {
+                    let z = r * 0.55;
+                    m.boulder(
+                        at + V(-r * 0.2, -r * 0.2, r * 0.95),
+                        V(z, z, z * 0.8),
+                        seed + 5,
+                        mat(0.98, 0.80, 0.34).metal(1.0),
+                    );
+                }
             }
         }
         body.push(lens.body(&m));
@@ -1493,8 +1538,14 @@ fn ore(tone: [Mat; 2], sharp: bool, s: usize, k: i32) -> Vec<u8> {
 
 /// Ore (`A`) and crystal (`B`) overlays: twelve flat and eight sloped.
 pub fn resources() -> Vec<(String, Vec<u8>)> {
-    let gold = [mat(1.0, 0.84, 0.22), mat(0.96, 0.62, 0.10)];
-    let gem = [mat(0.40, 0.60, 1.0), mat(0.80, 0.45, 0.95)];
+    let gold = [
+        mat(0.80, 0.60, 0.24).metal(0.7),
+        mat(0.52, 0.38, 0.17).metal(0.3),
+    ];
+    let gem = [
+        mat(0.34, 0.50, 0.66).metal(0.8),
+        mat(0.50, 0.40, 0.62).metal(0.8),
+    ];
     let mut out = Vec::new();
     for (stem, tone, sharp) in [("ORA", gold, false), ("ORB", gem, true)] {
         for k in 0..20usize {
@@ -1515,6 +1566,8 @@ pub fn wall(style: Style) -> Vec<u8> {
     let lens = Lens::centred(90, 90);
     let k = style.look();
     let up = |z: f32| V(0.0, 0.0, z);
+    let patina = mat(0.30, 0.50, 0.44).metal(0.5);
+    let brass = mat(0.60, 0.46, 0.22).metal(0.9);
     let (mut body, mut shade) = (Vec::new(), Vec::new());
     for stage in 0..3 {
         for bits in 0..16 {
@@ -1542,7 +1595,7 @@ pub fn wall(style: Style) -> Vec<u8> {
                             m.ball(
                                 d.times(0.86) + up(0.03),
                                 V(0.09, 0.07, 0.05),
-                                mat(0.80, 0.86, 0.92),
+                                soft(0.80, 0.86, 0.92),
                             );
                         }
                         m.rod(up(0.08), d.times(reach) + up(0.08), 0.085, k.wall);
@@ -1578,7 +1631,8 @@ pub fn wall(style: Style) -> Vec<u8> {
                         }
                     }
                     Style::Choir => {
-                        m.rod(up(0.05), d + up(0.05), 0.10, k.wall);
+                        m.rod(up(0.05), d + up(0.05), 0.10, patina.dim(0.75));
+                        m.rod(up(0.15), d + up(0.15), 0.030, brass);
                         for i in 0..5 {
                             if stage as f32 * 0.32 > n(i + 40) {
                                 continue;
@@ -1588,7 +1642,15 @@ pub fn wall(style: Style) -> Vec<u8> {
                             let tall = h * (0.75 + 0.45 * n(i + 60));
                             let tip = p + lean + up(tall);
                             let mid = p + lean.times(-0.3) + up(tall * 0.5);
-                            limb(&mut m, &[p, mid, tip], 0.055, 0.010, k.trim);
+                            let sharp = stage == 0 || n(i + 80) > 0.5;
+                            limb(&mut m, &[p, mid, tip], 0.050, 0.012, patina);
+                            m.cone(p, p + up(0.17), 0.078, 0.062, brass);
+                            if sharp {
+                                let drop = tip - V(0.0, 0.0, 0.05);
+                                m.ball(drop, V(0.026, 0.026, 0.05), k.light);
+                            } else {
+                                m.boulder(p + V(0.12, 0.12, 0.04), V(0.07, 0.07, 0.05), i, patina);
+                            }
                         }
                     }
                 }
@@ -1614,10 +1676,14 @@ pub fn wall(style: Style) -> Vec<u8> {
                     }
                 }
                 Style::Choir => {
-                    m.ball(up(0.10), V(0.18, 0.18, 0.17), k.wall);
-                    m.ball(up(0.24), V(0.12, 0.12, 0.07), HOUSE);
+                    m.ball(up(0.10), V(0.18, 0.18, 0.17), patina);
+                    m.rod(up(0.17), up(0.22), 0.165, brass);
+                    m.ball(up(0.24), V(0.14, 0.14, 0.10), HOUSE);
                     let bend = [up(0.2), V(0.05, 0.02, h * 0.7), V(-0.03, 0.04, h * 1.25)];
-                    limb(&mut m, &bend, 0.07, 0.012, k.trim);
+                    limb(&mut m, &bend, 0.07, 0.012, patina);
+                    if stage == 0 {
+                        m.ball(bend[2], V(0.035, 0.035, 0.05), k.light);
+                    }
                 }
             }
             let m = if stage > 0 {
@@ -1635,9 +1701,9 @@ pub fn wall(style: Style) -> Vec<u8> {
 /// The crates: on land, a wooden one, and afloat.
 pub fn crate_box(kind: usize) -> Vec<u8> {
     let mut m = Model::new();
-    let wood = mat(0.62, 0.44, 0.24).with(Pattern::Ribs(0.08));
-    let steel = mat(0.52, 0.56, 0.62).with(Pattern::Panels(0.14));
-    let band = mat(0.90, 0.72, 0.12);
+    let wood = soft(0.62, 0.44, 0.24).with(Pattern::Ribs(0.08));
+    let steel = soft(0.52, 0.56, 0.62).with(Pattern::Panels(0.14));
+    let band = soft(0.90, 0.72, 0.12);
     let tone = if kind == 1 { wood } else { steel };
     if kind == 2 {
         for s in [-0.2, 0.2] {

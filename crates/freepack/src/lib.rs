@@ -17,6 +17,7 @@
 
 pub mod audio;
 pub mod buildings;
+pub mod cameo;
 pub mod font;
 pub mod fx;
 pub mod infantry;
@@ -24,6 +25,7 @@ pub mod maps;
 pub mod pack;
 pub mod palette;
 pub mod panel;
+pub mod portrait;
 pub mod rules;
 pub mod solid;
 pub mod speech;

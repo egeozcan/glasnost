@@ -7,7 +7,7 @@ cargo run --release -p glasnost-freepack -- free-pack
 cargo run --release -p glasnost-platform-native -- --game --game-dir free-pack
 ```
 
-Writing the pack takes about 15 seconds. The generated folder holds files with the archives' usual extensions, so it is not committed: only its generator is.
+Writing the pack takes two to three minutes on four cores. The generated folder holds files with the archives' usual extensions, so it is not committed: only its generator is.
 
 ## Provenance
 
@@ -23,7 +23,8 @@ Every picture, model, sound, voice, tune, map, name and number is made by the co
 | Infantry | `infantry.rs` | sprites in eight directions: standing, walking, firing, crawling, dying |
 | Terrain | `terrain.rs` | six theaters: tiles, slopes, shores, roads, trees, rocks, ore, gems, walls, marks |
 | Effects and shots | `fx.rs` | explosions, fires, deaths, superweapon effects, projectiles |
-| Interface | `panel.rs`, `font.rs` | icons, cursors, buttons, health and load pips, the game font |
+| Icons | `cameo.rs`, `portrait.rs` | ray-traced scenes of every type and superweapon |
+| Interface | `panel.rs`, `font.rs` | cursors, buttons, health and load pips, the game font |
 | Colours | `palette.rs` | palettes, their theater versions and the voxel lighting table |
 | Sounds and speech | `audio.rs`, `speech.rs`, `text.rs` | effects, three announcers and a voice for every unit, spoken by a small formant synthesiser |
 | Music | `audio.rs` | nine tunes |
@@ -34,11 +35,19 @@ There is no campaign and there are no films. The film archive is an empty stand-
 
 ## The three sides
 
-- **Meridian Compact:** white shells, domes and rings with cyan light. It hovers and shoots beams.
-- **Kiln Combine:** brick, black iron and furnace fire. It drives on tracks and throws shells and slag.
-- **Verdant Choir:** violet flesh, bone and green sap. It walks on legs and spits.
+- **Meridian Compact:** polished steel domes, pale trim and rings with cyan light. It hovers and shoots beams.
+- **Kiln Combine:** riveted black iron, brick and furnace fire. It drives on tracks and throws shells and slag.
+- **Verdant Choir:** patinated copper, brass pipes and glass vats of green acid. It walks on legs and spits.
 
 A type's shape says what it does, and its side's materials say whose it is. A part of every type shows its owner's colour.
+
+## Art direction
+
+Campy Cold War retro-futurism meets military model kits and the film advertising of the 1990s. The machinery convinces, and is exaggerated on purpose.
+
+**In the game** everything is a painted miniature seen from above: chunky shapes, oversized guns, muted industrial metal with hard highlights and dark recesses, one light from the left and a clear shadow. The owner's colour is the only saturated paint. Glow is for lamps, fire and acid. Ground stays duller than what stands on it. Effects are grainy smoke, sparks and fire, without outlines.
+
+**The icons** (`cameo.rs`, `portrait.rs`) sell the same models as film stars: a low camera in perspective, a tight frame, mirrored metal, a warm key light against a cold rim, and smoke, ruins or a burning sky behind. Soldiers are portraits, with faces modelled for the purpose. The film is developed with bloom, grain and a palette of its own, which the pack writes as the icons' palette.
 
 ## Checks
 

@@ -76,6 +76,8 @@ pub enum Pattern {
     Hull(f32),
     /// Lit windows on upright faces.
     Windows(f32),
+    /// Of a lamp: a glass vat between two heights, not quite full.
+    Vat(f32, f32),
     /// Ribs along the slope or height.
     Ribs(f32),
     /// Courses of brick on upright faces.
@@ -101,6 +103,8 @@ pub struct Mat {
     pub glow: bool,
     /// Surface detail.
     pub pattern: Pattern,
+    /// How much it mirrors its surroundings: 0 cloth or earth, 1 chrome.
+    pub metal: f32,
 }
 
 /// A plain material.
@@ -110,7 +114,13 @@ pub const fn mat(r: f32, g: f32, b: f32) -> Mat {
         house: false,
         glow: false,
         pattern: Pattern::Plain,
+        metal: 0.45,
     }
+}
+
+/// Cloth, stone, earth: a material without gloss.
+pub const fn soft(r: f32, g: f32, b: f32) -> Mat {
+    mat(r, g, b).metal(0.0)
 }
 
 /// The owner's colour.
@@ -119,6 +129,7 @@ pub const HOUSE: Mat = Mat {
     house: true,
     glow: false,
     pattern: Pattern::Plain,
+    metal: 0.45,
 };
 
 /// A lamp of this colour.
@@ -128,6 +139,7 @@ pub const fn glow(r: f32, g: f32, b: f32) -> Mat {
         house: false,
         glow: true,
         pattern: Pattern::Plain,
+        metal: 0.0,
     }
 }
 
@@ -135,6 +147,11 @@ impl Mat {
     /// The same material with surface detail.
     pub const fn with(mut self, pattern: Pattern) -> Mat {
         self.pattern = pattern;
+        self
+    }
+    /// The same material as polished as `k` says.
+    pub const fn metal(mut self, k: f32) -> Mat {
+        self.metal = k;
         self
     }
     /// The same material in another colour.
@@ -409,6 +426,59 @@ pub struct Model {
     /// What is broken out of it: everything within the radius of a point and
     /// above it.
     bites: Vec<(V, f32)>,
+    /// What fell because nothing holds it any longer.
+    fallen: Option<std::sync::Arc<Cells>>,
+}
+
+/// Marked cells of the space around a model.
+#[derive(Debug)]
+struct Cells {
+    lo: V,
+    n: [i32; 3],
+    on: Vec<bool>,
+}
+
+/// The size of a cell and the samples along its side.
+const CELL: f32 = 0.075;
+const FINE: i32 = 3;
+
+impl Cells {
+    fn slot(&self, x: i32, y: i32, z: i32) -> Option<usize> {
+        let [a, b, c] = self.n;
+        ((0..a).contains(&x) && (0..b).contains(&y) && (0..c).contains(&z))
+            .then(|| ((z * b + y) * a + x) as usize)
+    }
+    fn holds(&self, p: V) -> bool {
+        let q = (p - self.lo).times(1.0 / CELL);
+        self.slot(q.0.floor() as i32, q.1.floor() as i32, q.2.floor() as i32)
+            .is_some_and(|i| self.on[i])
+    }
+    /// The marked cells within `reach` steps of one of `from`, all the way
+    /// if `on` leads there.
+    fn flood(&self, on: &[bool], ground: f32) -> Vec<bool> {
+        let mut seen = vec![false; on.len()];
+        let mut next = Vec::new();
+        let low = ((ground - self.lo.2) / CELL).ceil() as i32;
+        for z in 0..low.clamp(1, self.n[2]) {
+            for y in 0..self.n[1] {
+                for x in 0..self.n[0] {
+                    next.push((x, y, z));
+                }
+            }
+        }
+        while let Some((x, y, z)) = next.pop() {
+            let Some(i) = self.slot(x, y, z) else {
+                continue;
+            };
+            if !on[i] || std::mem::replace(&mut seen[i], true) {
+                continue;
+            }
+            for k in 0..27 {
+                next.push((x + k % 3 - 1, y + k / 3 % 3 - 1, z + k / 9 - 1));
+            }
+        }
+        seen
+    }
 }
 
 impl Model {
@@ -487,6 +557,35 @@ impl Model {
         self.put(Shape::Hull(planes), m)
     }
 
+    /// A block between a rectangle about `from` and one about `to`; `x` and
+    /// `y` are unit directions, `a` and `b` the half sizes along them.
+    pub fn block(
+        &mut self,
+        (from, to): (V, V),
+        (x, y): (V, V),
+        a: (f32, f32),
+        b: (f32, f32),
+        m: Mat,
+    ) -> &mut Self {
+        let axis = (to - from).unit();
+        let up = x.cross(y).unit();
+        let up = if up.dot(axis) < 0.0 {
+            up.times(-1.0)
+        } else {
+            up
+        };
+        let mut planes = vec![(up, up.dot(to)), (up.times(-1.0), -up.dot(from))];
+        for (d, e, p, q) in [(x, y, a.0, b.0), (y, x, a.1, b.1)] {
+            for s in [-1.0, 1.0] {
+                let foot = from + d.times(s * p);
+                let n = e.cross(to + d.times(s * q) - foot).unit();
+                let n = n.times((n.dot(d) * s).signum());
+                planes.push((n, n.dot(foot)));
+            }
+        }
+        self.put(Shape::Hull(planes), m)
+    }
+
     /// A cylinder between two points.
     pub fn rod(&mut self, from: V, to: V, r: f32, m: Mat) -> &mut Self {
         self.cone(from, to, r, r, m)
@@ -544,17 +643,88 @@ impl Model {
         out
     }
 
+    /// Lets go what the breaks left without a hold.
+    fn settle(&mut self) {
+        let Some((lo, hi)) = self.bounds() else {
+            return;
+        };
+        let lo = lo - V(CELL, CELL, CELL);
+        let n = [hi.0 - lo.0, hi.1 - lo.1, hi.2 - lo.2].map(|v| (v / CELL) as i32 + 2);
+        let size = (n[0] * n[1] * n[2]) as usize;
+        let mut cells = Cells {
+            lo,
+            n,
+            on: Vec::new(),
+        };
+        let (mut whole, mut left) = (vec![false; size], vec![false; size]);
+        let step = CELL / FINE as f32;
+        for (shape, _) in &self.parts {
+            let (a, b) = shape.bounds();
+            let from = [a.0 - lo.0, a.1 - lo.1, a.2 - lo.2].map(|v| (v / step) as i32);
+            let to = [b.0 - lo.0, b.1 - lo.1, b.2 - lo.2].map(|v| (v / step) as i32 + 1);
+            for z in from[2]..=to[2] {
+                for y in from[1]..=to[1] {
+                    for x in from[0]..=to[0] {
+                        let Some(i) = cells.slot(x / FINE, y / FINE, z / FINE) else {
+                            continue;
+                        };
+                        if left[i] {
+                            continue;
+                        }
+                        let p = lo + V(x as f32 + 0.5, y as f32 + 0.5, z as f32 + 0.5).times(step);
+                        if shape.holds(p) {
+                            whole[i] = true;
+                            left[i] = !self.lost(p);
+                        }
+                    }
+                }
+            }
+        }
+        let ground = 0.10;
+        let (before, after) = (cells.flood(&whole, ground), cells.flood(&left, ground));
+        let gone: Vec<bool> = (0..size)
+            .map(|i| left[i] && before[i] && !after[i])
+            .collect();
+        // What is too thin to be met by a sample goes with its neighbours.
+        let mut on = gone.clone();
+        for z in 0..n[2] {
+            for y in 0..n[1] {
+                for x in 0..n[0] {
+                    let near = |k: i32| {
+                        cells
+                            .slot(x + k % 3 - 1, y + k / 3 % 3 - 1, z + k / 9 - 1)
+                            .is_some_and(|i| gone[i])
+                    };
+                    if let Some(i) = cells.slot(x, y, z)
+                        && !after[i]
+                        && (0..27).any(near)
+                    {
+                        on[i] = true;
+                    }
+                }
+            }
+        }
+        cells.on = on;
+        self.fallen = Some(std::sync::Arc::new(cells));
+    }
+
+    /// The breaks: points with their radii.
+    pub fn breaks(&self) -> &[(V, f32)] {
+        &self.bites
+    }
+
     /// Whether the point is broken out. The breaks are ragged.
     fn lost(&self, p: V) -> bool {
-        self.bites.iter().any(|&(c, r)| {
-            let d = V(p.0 - c.0, p.1 - c.1, (p.2 - c.2).min(0.0));
-            // The outline is the same at every height above the point, so
-            // that no crumbs hang in the air.
-            let a = (p.0 - p.1) / 0.11 + 60.0;
-            let b = (p.2.min(c.2) * 1.2 - p.0 - p.1) / 0.11 + 60.0;
-            let r = r * (0.78 + 0.44 * smooth(a, b, 23));
-            d.dot(d) < r * r
-        })
+        self.fallen.as_ref().is_some_and(|f| f.holds(p))
+            || self.bites.iter().any(|&(c, r)| {
+                let d = V(p.0 - c.0, p.1 - c.1, (p.2 - c.2).min(0.0));
+                // The outline is the same at every height above the point, so
+                // that no crumbs hang in the air.
+                let a = (p.0 - p.1) / 0.11 + 60.0;
+                let b = (p.2.min(c.2) * 1.2 - p.0 - p.1) / 0.11 + 60.0;
+                let r = r * (0.78 + 0.44 * smooth(a, b, 23));
+                d.dot(d) < r * r
+            })
     }
 
     /// The first surface that a ray meets, looking into what is broken open.
@@ -584,29 +754,59 @@ impl Model {
                 // Fire sits in a few places, hottest in the middle.
                 let fire = smooth((p.0 - p.1) / 0.30 + 70.0, p.2 / 0.24 + 70.0, 29);
                 let lick = smooth((p.0 - p.1) / 0.06 + 70.0, p.2 / 0.10 + 70.0, 31);
-                let ember = fire + 0.22 * (lick - 0.5) > 0.80;
+                let hot = fire + 0.26 * (lick - 0.5);
                 // Floors and struts show as pale edges in the dark inside.
                 let floor = p.2.rem_euclid(0.26) < 0.045;
                 let strut = (p.0 - p.1).rem_euclid(0.30) < 0.035;
-                let m = if ember {
+                let m = if m.house || m.glow {
+                    mat(0.30, 0.29, 0.28)
+                } else {
+                    m
+                };
+                let m = if hot > 0.86 {
                     glow(1.0, 0.38, 0.08)
+                } else if hot > 0.70 {
+                    // Red heat dies away into the soot around it.
+                    let k = (hot - 0.70) / 0.16;
+                    mat(0.16 + 0.62 * k * k, 0.07 + 0.13 * k * k, 0.05)
                 } else {
                     let k = if floor {
                         0.86
                     } else if strut {
                         0.66
                     } else {
-                        0.34 + 0.20 * lick
+                        0.42 + 0.22 * lick
                     };
                     let grey = (m.rgb[0] + m.rgb[1] + m.rgb[2]) / 3.0;
                     mat(0.0, 0.0, 0.0)
                         .with(Pattern::Mottle(0.06))
-                        .tint(m.rgb.map(|c| 0.09 + k * (0.78 * c + 0.22 * grey)))
+                        .tint(m.rgb.map(|c| 0.12 + k * (0.78 * c + 0.22 * grey)))
                 };
                 return Some((gone, n, m));
             }
         }
         None
+    }
+
+    /// The nearest part that a ray meets; `balls` are [`Model::balls`].
+    pub fn trace(&self, balls: &[(V, f32)], o: V, d: V) -> Option<(f32, V, Mat)> {
+        let mut best: Option<(f32, V, Mat)> = None;
+        for ((s, m), &(c, r)) in self.parts.iter().zip(balls) {
+            let w = c - o;
+            let t = w.dot(d);
+            if w.dot(w) - t * t <= r
+                && let Some((t, n)) = s.hit(o, d)
+                && best.is_none_or(|b| t < b.0)
+            {
+                best = Some((t, n, *m));
+            }
+        }
+        best
+    }
+
+    /// The light that `lamps` throw on a point of this model.
+    pub fn shine(&self, lamps: &[(V, V, Rgb)], p: V, n: V) -> Rgb {
+        shine(lamps, p, n)
     }
 
     /// The nearest of the parts in `among` that a ray meets.
@@ -636,14 +836,14 @@ impl Model {
     }
 
     /// The boxes of its lamps with their colours.
-    fn lamps(&self) -> Vec<(V, V, Rgb)> {
+    pub fn lamps(&self) -> Vec<(V, V, Rgb)> {
         let lit = self.parts.iter().filter(|p| p.1.glow);
         lit.map(|(s, m)| (s.bounds().0, s.bounds().1, m.rgb))
             .collect()
     }
 
     /// Whether any part blocks the ray toward `d`.
-    fn blocked(&self, balls: &[(V, f32)], o: V, d: V) -> bool {
+    pub fn blocked(&self, balls: &[(V, f32)], o: V, d: V) -> bool {
         self.parts.iter().zip(balls).any(|((s, _), &(c, r))| {
             let w = c - o;
             let t = w.dot(d);
@@ -742,6 +942,30 @@ impl Model {
     }
 }
 
+/// How bright the acid in a glass vat glows at `p`, at height `h` of it.
+fn vat(p: V, n: V, h: f32) -> f32 {
+    const LEVEL: f32 = 0.86;
+    let facing = n.dot(V(0.707, 0.707, 0.0)).max(0.0);
+    // The hard reflection of the sky on the glass, broken by nothing.
+    if (0.955..0.985).contains(&n.dot(V(0.42, 0.907, 0.0))) {
+        return 0.99;
+    }
+    if h > LEVEL {
+        return 0.03 + 0.10 * facing;
+    }
+    // Clear and bright under the surface, thick with dregs at the bottom.
+    let drift = smooth((p.0 - p.1) / 0.16 + 50.0, p.2 / 0.12 + 50.0, 91) - 0.5;
+    let deep = 0.13 + 0.52 * h / LEVEL + 0.26 * drift;
+    let bubble = noise(
+        ((p.0 - p.1) / 0.045 + 400.0) as i32,
+        (p.2 / 0.045) as i32,
+        92,
+    );
+    let skin = if h > LEVEL - 0.07 { 0.30 } else { 0.0 };
+    let bright = if bubble > 0.90 { 0.24 } else { 0.0 };
+    ((deep + bright) * (0.30 + 0.80 * facing.powi(2)) + skin).clamp(0.05, 0.93)
+}
+
 /// The light that lamps throw on a surface at `p` facing `n`.
 fn shine(lamps: &[(V, V, Rgb)], p: V, n: V) -> Rgb {
     const REACH: f32 = 0.42;
@@ -759,9 +983,9 @@ fn shine(lamps: &[(V, V, Rgb)], p: V, n: V) -> Rgb {
         }
         let size = (*hi - *lo).len().min(0.5);
         let facing = if d > 0.01 { to.dot(n) / d } else { 0.5 };
-        // Green light would only grey the Choir's violet.
+        // Green light reads brighter than it is.
         let tame = if c[1] > c[0] && c[1] > 2.0 * c[2] {
-            0.35
+            0.7
         } else {
             1.0
         };
@@ -798,8 +1022,38 @@ pub fn smooth(x: f32, y: f32, k: i32) -> f32 {
 }
 
 impl Mat {
-    /// The colour factor of the surface detail at `p`, and whether the point
-    /// is a lit window.
+    /// How much of a mirror it is once its surface is taken into account.
+    pub fn polish(&self) -> f32 {
+        match self.pattern {
+            Pattern::Flesh(_) | Pattern::Mottle(_) => 0.5 * self.metal,
+            Pattern::Bricks(_) | Pattern::Leaves(_) | Pattern::Windows(_) => 0.0,
+            _ => self.metal,
+        }
+    }
+
+    /// For a lamp with panels, which is factory glazing: how bright the pane
+    /// at `p` is, from 0 for a dead one, or nothing on the bars between.
+    pub fn pane(&self, p: V, n: V) -> Option<f32> {
+        let s = match self.pattern {
+            Pattern::Panels(s) => s,
+            Pattern::Vat(z0, z1) => return Some(vat(p, n, (p.2 - z0) / (z1 - z0))),
+            _ => return Some(1.0),
+        };
+        let up = n.2 > 0.8;
+        let u = if up { p.0 } else { p.0 * -n.1 + p.1 * n.0 };
+        let v = if up { p.1 } else { p.2 };
+        if u.rem_euclid(s) < 0.022 || v.rem_euclid(s) < 0.022 {
+            return None;
+        }
+        let (i, j) = ((u / s).floor() as i32, (v / s).floor() as i32);
+        let q = noise(i, j, 61);
+        Some(if q < 0.38 {
+            0.0
+        } else {
+            0.10 + 0.55 * (q - 0.38)
+        })
+    }
+
     /// The pattern at a point: a brightness factor, and whether it is a
     /// lit window.
     pub fn detail(&self, p: V, n: V) -> (f32, bool) {
@@ -809,7 +1063,7 @@ impl Mat {
         let v = if up { p.1 } else { p.2 };
         let line = |x: f32, s: f32, w: f32| x.rem_euclid(s) < w;
         match self.pattern {
-            Pattern::Plain => (1.0, false),
+            Pattern::Plain | Pattern::Vat(..) => (1.0, false),
             Pattern::Panels(s) => {
                 let tone = 0.94 + 0.12 * noise((u / s).floor() as i32, (v / s).floor() as i32, 7);
                 let seam = line(u, s, 0.02) || line(v, s, 0.02);
@@ -819,19 +1073,33 @@ impl Mat {
                 let (i, j) = ((u / s + 40.0).floor(), (v / s + 40.0).floor());
                 let (a, b) = ((u / s + 40.0) - i, (v / s + 40.0) - j);
                 let own = noise(i as i32, j as i32, 7);
-                let plate = [0.90, 1.0, 1.07][(own * 2.99) as usize];
-                // Light runs along the upper edge, dirt gathers at the lower.
-                let edge = if b < 0.15 || a < 0.10 {
-                    0.80
-                } else if b > 0.84 {
-                    1.13
+                let plate = 0.95 + 0.10 * own;
+                // A dark seam, and light on the plate's edge beside it.
+                let w = 0.022 / s;
+                let edge = if b < w || a < w {
+                    0.55
+                } else if b > 1.0 - w || a > 1.0 - w {
+                    1.18
                 } else {
                     1.0
                 };
-                let hatch = noise(i as i32, j as i32, 19) < 0.20
-                    && (0.32..0.74).contains(&a)
-                    && (0.32..0.70).contains(&b);
-                (plate * edge * if hatch { 0.66 } else { 1.0 }, false)
+                // Bolts along the seams.
+                let near = |x: f32| (x - 0.13).abs() < 0.6 * w;
+                let bolt = near(b) && (a * s / 0.075).fract() < 0.36;
+                let hatch = noise(i as i32, j as i32, 19) < 0.16
+                    && (0.30..0.76).contains(&a)
+                    && (0.34..0.72).contains(&b);
+                // Grime runs down from the seams, paint wears on top.
+                let grime = smooth(u / 0.05 + 40.0, v / 0.22 + 40.0, 21);
+                let dirt = 1.0 - 0.16 * (grime - 0.35).max(0.0) * if up { 0.6 } else { 1.4 };
+                (
+                    plate
+                        * edge
+                        * dirt
+                        * if bolt { 1.22 } else { 1.0 }
+                        * if hatch { 0.72 } else { 1.0 },
+                    false,
+                )
             }
             Pattern::Windows(s) => {
                 if up {
@@ -839,8 +1107,12 @@ impl Mat {
                 }
                 let (a, b) = (u.rem_euclid(s) / s, v.rem_euclid(s * 1.25) / (s * 1.25));
                 let pane = (0.25..0.75).contains(&a) && (0.35..0.75).contains(&b);
-                let lit = noise((u / s).floor() as i32, (v / s / 1.25).floor() as i32, 3) > 0.45;
-                (if pane { 0.35 } else { 1.0 }, pane && lit)
+                let (i, j) = ((u / s).floor() as i32, (v / s / 1.25).floor() as i32);
+                // Whole floors are at work or gone home; blinds hang at some.
+                let (own, floor) = (noise(i, j, 3), noise(1, j, 4));
+                let lit = own > 0.86 - 0.40 * floor;
+                let blind = 0.26 + 0.34 * noise(i, j, 5).powi(2);
+                (if pane { blind } else { 1.0 }, pane && lit)
             }
             Pattern::Ribs(s) => (if line(u, s, s * 0.35) { 0.74 } else { 1.03 }, false),
             Pattern::Bricks(s) => {
@@ -890,6 +1162,16 @@ impl Mat {
             }
             Pattern::Mottle(s) => (0.72 + 0.5 * smooth(u / s, v / s, 11), false),
         }
+    }
+}
+
+/// How bright a mirror looks that shows the direction with height `z`: dark
+/// ground, a bright band over the horizon, a deeper sky above.
+pub fn mirrored(z: f32) -> f32 {
+    if z < 0.0 {
+        0.10 + 0.25 * (1.0 + z).powi(6)
+    } else {
+        0.35 + 0.75 * (-((z - 0.16) / 0.20).powi(2)).exp() + 0.25 * z
     }
 }
 
@@ -956,19 +1238,19 @@ impl Picture {
                     + 0.35 * smooth(u / 4.0, v / 4.0, seed + 1)
                     - (1.0 - k);
                 // Soot lies thickest where it burnt longest.
-                let dark = 1 + (burn * 13.0).clamp(0.0, 3.6) as i32;
+                let dark = (0.7 + burn * 9.0).clamp(0.0, 3.0) as i32;
                 let c = if c == palette::LAMPS + 3 {
                     // Embers glow on.
                     c
                 } else if c >= palette::LAMPS {
-                    if noise(x / 7, y / 7, seed) > k {
+                    if smooth(u / 9.0, v / 9.0, seed + 3) > 0.26 + 0.42 * k {
                         c
                     } else {
                         palette::dead(c)
                     }
                 } else if burn > 0.30 && c >= HOUSE_END {
                     // Soot takes the wall's own light.
-                    Ramp::Concrete.at(i32::from(c % 16) - dark - 1)
+                    Ramp::Concrete.at(i32::from(c % 16) - dark)
                 } else if c >= HOUSE_END {
                     c - (c % 16).min(dark as u8)
                 } else {
@@ -1157,12 +1439,16 @@ impl Lens {
                         hits += 1;
                         deep += t;
                         if m.glow {
-                            // Hot in the middle and cooler toward the rim,
-                            // with slow swirls.
-                            let u = (p.0 - p.1) / 0.15;
-                            let swirl = smooth(u, (p.0 + p.1 + p.2 * 2.0) / 0.22, 31);
-                            let t =
-                                0.28 + 0.62 * nn.dot(eye).max(0.0).powf(1.6) + 0.50 * (swirl - 0.5);
+                            // Hot in the middle and cooler toward the rim, like
+                            // light through thick glass.
+                            let t = match m.pane(p, nn) {
+                                Some(1.0) => 0.24 + 0.58 * nn.dot(eye).max(0.0).powf(2.0),
+                                Some(k) if k > 0.0 => 0.9 * k,
+                                _ => {
+                                    sum = [sum[0] + 0.09, sum[1] + 0.08, sum[2] + 0.08];
+                                    continue;
+                                }
+                            };
                             let (_, all, n) = lamp.unwrap_or((m.rgb, 0.0, 0.0));
                             lamp = Some((m.rgb, all + t, n + 1.0));
                             sum = [0, 1, 2].map(|k| sum[k] + m.rgb[k]);
@@ -1188,18 +1474,27 @@ impl Lens {
                             smooth(along / 0.07 + 40.0, p.2 / 0.5 + 40.0, 52)
                         };
                         let tone = tone * (0.93 + 0.14 * stain);
-                        let gloss = if clear {
-                            match m.pattern {
-                                // Skin is wet.
-                                Pattern::Flesh(_) => nn.dot(half).max(0.0).powi(40) * 0.42,
-                                _ => nn.dot(half).max(0.0).powi(24) * 0.14,
-                            }
+                        // Metal mirrors a dark ground, a bright horizon and a
+                        // dimmer sky; the sun is a hard glint in it.
+                        let metal = m.polish();
+                        let away = nn.times(2.0 * nn.dot(eye)) - eye;
+                        let gloss = if metal > 0.0 {
+                            let mirror = mirrored(away.2) * (0.25 + 0.75 * open) * light;
+                            let glint = if clear {
+                                nn.dot(half).max(0.0).powi(48) * 0.95
+                                    + nn.dot(half).max(0.0).powi(10) * 0.10
+                            } else {
+                                0.0
+                            };
+                            metal * (0.20 * mirror + glint)
                         } else {
                             0.0
                         };
-                        let round = (0.33 + 0.22 * sky) * (0.36 + 0.64 * open);
-                        let l =
-                            (round + 0.72 * direct * (0.80 + 0.20 * open)) * ground * tone * light;
+                        let round = (0.21 + 0.21 * sky) * (0.28 + 0.72 * open);
+                        let l = (round + (1.0 - 0.22 * metal) * direct * (0.80 + 0.20 * open))
+                            * ground
+                            * tone
+                            * light;
                         house += i32::from(m.house);
                         // Shadows lean blue and lit faces warm.
                         let warm = [l * 1.03, l, l * 0.94 + 0.03];
@@ -1270,25 +1565,37 @@ impl Lens {
         let top = model.bounds().map_or(1.0, |b| b.1.2);
         let all: Vec<u16> = (0..model.parts.len() as u16).collect();
         let mut hurt: Vec<V> = Vec::new();
+        // Small things take their hits closer together.
+        let wide = model
+            .bounds()
+            .map_or(1.0, |(a, b)| (b.0 - a.0).max(b.1 - a.1));
+        let apart = 0.62 * (wide / 1.8).clamp(0.45, 1.0);
         const TRIES: i32 = 900;
         for i in 0..TRIES {
             if hurt.len() == n {
                 break;
             }
             let q = |k: i32| noise(i, k, seed + 71);
-            let at = self.ground(q(1) * self.w as f32, q(2) * self.h as f32);
+            // The first tries look for the crown, so that no roof stays whole.
+            let at = if hurt.is_empty() && i < 400 {
+                let row = (i % 80) as f32 / 100.0;
+                self.ground(q(1) * self.w as f32, row * self.h as f32)
+            } else {
+                self.ground(q(1) * self.w as f32, q(2) * self.h as f32)
+            };
             let from = at + eye.times(24.0);
             let Some((t, _, _)) = model.first(&all, from, eye.times(-1.0)) else {
                 continue;
             };
             let p = from - eye.times(t);
             let low = top * (0.80 - 0.55 * i as f32 / TRIES as f32);
-            if p.2 < low.max(0.16) || hurt.iter().any(|h| (*h - p).len() < 0.62) {
+            if p.2 < low.max(0.13) || hurt.iter().any(|h| (*h - p).len() < apart) {
                 continue;
             }
             hurt.push(p);
             // The later breaks bring down whole parts.
-            let big = if hurt.len() > 2 { 1.5 } else { 1.0 };
+            let snug = (wide / 1.6).clamp(0.55, 1.0);
+            let big = snug * if hurt.len() > 2 { 1.5 * snug } else { 1.0 };
             let r = big * (0.23 + 0.12 * q(3)) * (0.6 + 0.4 * top.min(1.2));
             // It gapes a little below what was hit.
             let c = p - eye.times(0.05);
@@ -1299,6 +1606,7 @@ impl Lens {
                 model.bites.push((c + side, r * (0.45 + 0.35 * q(8 + j))));
             }
         }
+        model.settle();
         hurt.into_iter().map(|p| self.spot(p)).collect()
     }
 

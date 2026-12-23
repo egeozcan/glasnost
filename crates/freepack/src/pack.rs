@@ -15,7 +15,8 @@ use crate::rules::{CIVILS, SIDES};
 use crate::solid::{Lens, Model, Picture, V, glow, mat, noise};
 use crate::terrain::Theater;
 use crate::{
-    audio, font, fx, infantry, maps, palette, panel, rules, speech, sprite, terrain, text, units,
+    audio, cameo, font, fx, infantry, maps, palette, panel, rules, speech, sprite, terrain, text,
+    units,
 };
 
 /// One file of the pack: its archive, its name and its bytes.
@@ -96,6 +97,60 @@ pub fn working(side: usize, t: f32) -> Vec<Picture> {
         .collect()
 }
 
+/// What a side's buildings break into: heaps lie where the breaks let the
+/// upper works down, with beams on end in them.
+fn heap(m: &mut Model, at: V, r: f32, seed: i32, side: &str) {
+    let (plate, stone, beam) = match side {
+        "ME" => (
+            mat(0.42, 0.45, 0.48),
+            mat(0.30, 0.31, 0.32),
+            mat(0.52, 0.54, 0.55),
+        ),
+        "KI" => (
+            mat(0.25, 0.24, 0.23),
+            mat(0.42, 0.24, 0.16),
+            mat(0.36, 0.22, 0.15),
+        ),
+        _ => (
+            mat(0.18, 0.31, 0.28),
+            mat(0.25, 0.24, 0.20),
+            mat(0.56, 0.43, 0.21),
+        ),
+    };
+    let n = (34.0 * r) as i32 + 6;
+    for i in 0..n {
+        let q = |j: i32| noise(i, j, seed);
+        let far = q(1).sqrt();
+        let a = q(2) * std::f32::consts::TAU;
+        let z = 0.55 * r * (1.0 - far) * q(3);
+        let p = at + V(a.cos() * far * r, a.sin() * far * r, z);
+        let s = r * (0.13 + 0.17 * q(4));
+        let shade = 0.65 + 0.55 * q(5);
+        if q(6) < 0.62 {
+            m.boulder(p, V(s, s, s * 0.8), seed + i, stone.dim(shade));
+        } else {
+            // A sheet that lies askew.
+            let (x, y) = (V(1.0, 0.0, 0.0).yaw(a), V(0.0, 1.0, 0.0).yaw(a));
+            let x = V(x.0, x.1, 0.8 * (q(7) - 0.5)).unit();
+            m.block(
+                (p, p + x.cross(y).unit().times(0.03)),
+                (x, y),
+                (s * 1.5, s),
+                (s * 1.5, s),
+                plate.dim(shade),
+            );
+        }
+    }
+    for i in 0..3 {
+        let q = |j: i32| noise(i, j, seed + 40);
+        let a = q(1) * std::f32::consts::TAU;
+        let foot = at + V(a.cos(), a.sin(), 0.0).times(0.5 * r);
+        let lean = V(0.9 * (q(2) - 0.5), 0.9 * (q(3) - 0.5), 0.35 + 0.8 * q(4));
+        m.rod(foot, foot + lean.times(1.5 * r), 0.024, beam);
+    }
+    m.ball(at, V(r * 0.5, r * 0.5, r * 0.18), glow(1.0, 0.38, 0.08));
+}
+
 /// Broken pieces around the foot of a building; `k` is how much is lost.
 fn rubble(m: &mut Model, size: (i32, i32), k: f32, seed: i32, side: &str) {
     let (w, h) = (size.0 as f32, size.1 as f32);
@@ -123,11 +178,11 @@ fn rubble(m: &mut Model, size: (i32, i32), k: f32, seed: i32, side: &str) {
         };
         // Each side breaks into what it was built of.
         let lump = match side {
-            // White shell in thin shards, and glass.
-            "ME" if q(6) > 0.30 => block(1.5, 0.9, own(0.80, 0.85, 0.90)),
-            "ME" => block(0.9, 1.8, own(0.16, 0.42, 0.62)),
+            // Grey plate in thin shards, and radome.
+            "ME" if q(6) > 0.30 => block(1.5, 0.9, own(0.46, 0.49, 0.51)),
+            "ME" => block(0.9, 1.8, own(0.22, 0.28, 0.34)),
             // Bricks, and girders lying across them.
-            "KI" if q(6) > 0.22 => block(0.9, 1.0, own(0.66, 0.32, 0.18)),
+            "KI" if q(6) > 0.22 => block(0.9, 1.0, own(0.42, 0.24, 0.16)),
             "KI" => {
                 let mut bar = Model::new();
                 bar.rod(
@@ -138,22 +193,22 @@ fn rubble(m: &mut Model, size: (i32, i32), k: f32, seed: i32, side: &str) {
                 );
                 bar.yaw(q(9) * 3.0)
             }
-            // Torn flesh, splintered bone and sap run out on the ground.
+            // Torn green plate, bent brass and acid run out on the ground.
             "VC" => {
                 let mut rag = Model::new();
                 if q(6) > 0.55 {
-                    rag.ball(
-                        V(0.0, 0.0, 0.3 * r),
-                        V(1.5 * r, r, 0.8 * r),
-                        own(0.46, 0.26, 0.62),
+                    rag.taper(
+                        V(-1.5 * r, -r, 0.0),
+                        V(3.0 * r, 2.0 * r, 0.6 * r),
+                        [r * q(7), r * q(8), r * 0.5, r * 0.3],
+                        own(0.18, 0.31, 0.28),
                     );
                 } else if q(6) > 0.28 {
-                    rag.cone(
+                    rag.rod(
                         V(0.0, 0.0, 0.0),
-                        V(1.6 * r, 0.0, 2.4 * r),
-                        0.35 * r,
-                        0.004,
-                        own(0.92, 0.84, 0.62),
+                        V(2.2 * r, 0.0, 1.8 * r),
+                        0.32 * r,
+                        own(0.56, 0.43, 0.21),
                     );
                 } else {
                     rag.ball(
@@ -183,9 +238,34 @@ fn wreck(
     seed: i32,
     name: &str,
 ) -> [Picture; 2] {
+    // The first breaks are the same however much is lost. Hits are added
+    // or left out until the loss shows and yet the building is still known.
+    let area = |p: &Picture| p.px.iter().filter(|c| **c != 0).count() as f32;
+    let whole = lens.body(model);
+    let peak = |p: &Picture| p.px.iter().position(|c| *c != 0).unwrap_or(0) as i32 / p.w;
+    let mid = lens.h / 2;
+    let mut n = if k > 0.6 { 4 * HURT } else { HURT };
+    let least = if k > 0.6 { HURT + 1 } else { HURT };
     let mut m = model.clone();
-    // The first breaks are the same however much is lost.
-    lens.wound(&mut m, if k > 0.6 { 4 * HURT } else { HURT }, seed);
+    let mut more = true;
+    for _ in 0..16 {
+        m = model.clone();
+        lens.wound(&mut m, n, seed);
+        let left = lens.body(&m);
+        let low = (mid - peak(&left)) as f32 / (mid - peak(&whole)).max(1) as f32;
+        if k > 0.6 && (low < 0.42 || area(&left) < 0.55 * area(&whole)) && n > least {
+            n -= 1;
+            more = false;
+        } else if more
+            && (area(&left) > if k > 0.6 { 0.78 } else { 0.985 } * area(&whole)
+                || (k > 0.6 && low > 0.88 && area(&left) > 0.64 * area(&whole)))
+        {
+            // Too little shows.
+            n += 1;
+        } else {
+            break;
+        }
+    }
     let mut shadow = lens.shadow(&m);
     let bare = lens.body(&m);
     // No shadow of what no longer hangs there.
@@ -197,6 +277,26 @@ fn wreck(
     // A harbour's debris sinks.
     if !name.ends_with("DOCK") {
         rubble(&mut m, size, k, seed, &name[..2]);
+        let (w, h) = (size.0 as f32, size.1 as f32);
+        // Every fourth break is the middle of a hit.
+        let mut hits: Vec<V> = m.breaks().iter().step_by(4).map(|b| b.0).collect();
+        // What has nothing to lose above the ground is hit on the ground.
+        for i in hits.len() as i32..if k > 0.6 { 5 } else { 1 } {
+            let q = |j: i32| noise(i, j, seed + 3);
+            hits.push(V(w * q(1), h * q(2), 0.0));
+        }
+        let small = (w.min(h) / 2.0).min(1.0);
+        for (i, c) in hits.iter().enumerate() {
+            let i = i as i32;
+            let r = small * (0.26 + 0.16 * noise(i, 1, seed)) * if k > 0.6 { 1.25 } else { 1.0 };
+            let out = 0.30 * small + 0.35 * noise(i, 2, seed);
+            let at = V(
+                (c.0 + out).clamp(r, (w - r).max(r)),
+                (c.1 + out).clamp(r, (h - r).max(r)),
+                0.05,
+            );
+            heap(&mut m, at, r, seed + i * 7, &name[..2]);
+        }
     }
     let mut body = lens.body(&m);
     // What lost its hold has fallen.
@@ -324,7 +424,6 @@ fn jobs() -> Vec<Job> {
             "PALETTE.PAL",
             "MOUSEPAL.PAL",
             "ANIM.PAL",
-            "CAMEO.PAL",
             "SIDEBAR.PAL",
             "LIBMD.PAL",
         ]
@@ -346,6 +445,11 @@ fn jobs() -> Vec<Job> {
             palette::lighting_table(),
         ));
         out.push(("cache.mix".into(), "GAME.FNT".into(), font::file()));
+        out.push((
+            "cache.mix".into(),
+            "CAMEO.PAL".into(),
+            cameo::palette_file(),
+        ));
         out
     }));
 
@@ -363,13 +467,14 @@ fn jobs() -> Vec<Job> {
         out
     }));
     add(Box::new(move || {
-        panel::icons()
-            .into_iter()
+        cameo::gallery()
+            .icons
+            .iter()
             .map(|(n, p)| {
                 (
                     "cameo.mix".to_owned(),
                     format!("{n}.SHP"),
-                    sprite::shp(&[p]),
+                    sprite::shp(std::slice::from_ref(p)),
                 )
             })
             .collect()

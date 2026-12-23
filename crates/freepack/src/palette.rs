@@ -62,7 +62,7 @@ pub enum Ramp {
     Fire,
     /// Violet.
     Violet,
-    /// Teal.
+    /// Patina: green copper, from near black to pale.
     Teal,
     /// Snow, from blue shadow to white.
     Snow,
@@ -77,19 +77,19 @@ impl Ramp {
 
 /// Key colours of each ramp: dark, middle, bright.
 const KEYS: [[Rgb; 3]; 13] = [
-    [[0.04, 0.04, 0.05], [0.42, 0.42, 0.43], [0.95, 0.95, 0.95]],
-    [[0.05, 0.07, 0.11], [0.33, 0.42, 0.53], [0.80, 0.90, 0.98]],
-    [[0.09, 0.08, 0.07], [0.50, 0.47, 0.42], [0.90, 0.87, 0.78]],
-    [[0.09, 0.05, 0.03], [0.41, 0.28, 0.17], [0.76, 0.59, 0.40]],
-    [[0.17, 0.11, 0.04], [0.66, 0.51, 0.28], [0.98, 0.88, 0.62]],
-    [[0.06, 0.11, 0.03], [0.31, 0.42, 0.15], [0.67, 0.74, 0.36]],
-    [[0.02, 0.07, 0.04], [0.12, 0.31, 0.15], [0.43, 0.64, 0.33]],
-    [[0.02, 0.06, 0.15], [0.10, 0.31, 0.49], [0.56, 0.82, 0.90]],
-    [[0.12, 0.04, 0.02], [0.58, 0.26, 0.09], [0.98, 0.65, 0.33]],
-    [[0.22, 0.02, 0.01], [0.93, 0.33, 0.04], [1.00, 0.95, 0.60]],
-    [[0.06, 0.03, 0.14], [0.34, 0.20, 0.54], [0.80, 0.70, 0.96]],
-    [[0.01, 0.10, 0.11], [0.08, 0.48, 0.47], [0.62, 0.98, 0.90]],
-    [[0.20, 0.27, 0.40], [0.64, 0.72, 0.83], [1.00, 1.00, 1.00]],
+    [[0.02, 0.02, 0.03], [0.34, 0.34, 0.34], [0.96, 0.95, 0.92]],
+    [[0.03, 0.04, 0.06], [0.30, 0.35, 0.40], [0.88, 0.93, 0.97]],
+    [[0.06, 0.05, 0.05], [0.42, 0.40, 0.36], [0.88, 0.85, 0.77]],
+    [[0.06, 0.04, 0.03], [0.32, 0.24, 0.16], [0.68, 0.56, 0.41]],
+    [[0.10, 0.07, 0.03], [0.50, 0.40, 0.23], [0.98, 0.88, 0.62]],
+    [[0.04, 0.06, 0.02], [0.24, 0.29, 0.13], [0.57, 0.58, 0.33]],
+    [[0.02, 0.04, 0.03], [0.12, 0.21, 0.12], [0.41, 0.49, 0.30]],
+    [[0.02, 0.05, 0.09], [0.09, 0.22, 0.33], [0.52, 0.70, 0.78]],
+    [[0.07, 0.03, 0.02], [0.38, 0.20, 0.12], [0.86, 0.60, 0.40]],
+    [[0.18, 0.02, 0.01], [0.88, 0.32, 0.04], [1.00, 0.95, 0.62]],
+    [[0.05, 0.03, 0.08], [0.30, 0.19, 0.40], [0.78, 0.68, 0.88]],
+    [[0.02, 0.05, 0.05], [0.16, 0.31, 0.28], [0.74, 0.90, 0.80]],
+    [[0.17, 0.22, 0.31], [0.56, 0.62, 0.70], [0.97, 0.98, 1.00]],
 ];
 
 /// The colour at a place from 0 (dark) to 1 (bright) of a ramp.
@@ -215,6 +215,15 @@ fn search(c: Rgb) -> u8 {
     best.1 as u8
 }
 
+/// The index nearest to `c` among all that keep their colour on the
+/// screen, interface colours and lamps included.
+pub fn any(c: Rgb) -> u8 {
+    let m = master();
+    let keep = (2..usize::from(HOUSE)).chain(RAMPS_START..255);
+    keep.min_by(|&a, &b| distance(c, m[a]).total_cmp(&distance(c, m[b])))
+        .unwrap_or(2) as u8
+}
+
 /// The ramp index nearest to `c` (never transparent, shadow, house colour
 /// or lamp).
 pub fn nearest(c: Rgb) -> u8 {
@@ -263,13 +272,16 @@ pub fn lamp(c: Rgb) -> u8 {
 /// The colour of a lamp's surface where it is `t` bright, from 0 at its
 /// cool rim to 1 at its core.
 pub fn burning(c: Rgb, t: f32) -> u8 {
-    use Ramp::{Fire, Grass, Leaf, Teal};
+    use Ramp::{Fire, Grass, Leaf, Water};
     let l = |k: u8| LAMPS + k;
-    let steps: [u8; 7] = match lamp(c) - LAMPS {
-        2 => [Fire.at(8), Fire.at(10), l(2), l(2), Fire.at(13), l(1), l(0)],
-        3 => [Fire.at(4), Fire.at(6), l(3), Fire.at(9), l(2), l(1), l(1)],
-        6 => [
-            Leaf.at(8),
+    let steps: &[u8] = match lamp(c) - LAMPS {
+        2 => &[Fire.at(8), Fire.at(10), l(2), l(2), Fire.at(13), l(1), l(0)],
+        3 => &[Fire.at(4), Fire.at(6), l(3), Fire.at(9), l(2), l(1), l(1)],
+        6 => &[
+            Leaf.at(3),
+            Leaf.at(5),
+            Leaf.at(7),
+            Leaf.at(9),
             l(7),
             Grass.at(11),
             l(6),
@@ -277,10 +289,19 @@ pub fn burning(c: Rgb, t: f32) -> u8 {
             Grass.at(15),
             l(1),
         ],
-        8 => [Teal.at(5), l(9), Teal.at(10), l(8), l(8), Teal.at(15), l(0)],
+        8 => &[
+            Water.at(5),
+            Water.at(7),
+            l(9),
+            Water.at(12),
+            l(8),
+            l(8),
+            Water.at(15),
+            l(0),
+        ],
         other => return l(other),
     };
-    steps[(t.clamp(0.0, 0.999) * 7.0) as usize]
+    steps[(t.clamp(0.0, 0.999) * steps.len() as f32) as usize]
 }
 
 /// The house-colour index of a brightness from 0 (black) to 1.
@@ -297,14 +318,30 @@ pub fn lighting_table() -> Vec<u8> {
     let m = master();
     let rows = (0..ROWS)
         .map(|q| {
-            // Row 4 is an upright face and about 26 the best lit one
-            // (S-0105 claim 17), so the rise is gentle to keep decks readable.
-            let f = 0.72 + 0.58 * (q as f32 / 26.0);
+            // An upward face gets row 4 and the best lit side about 26
+            // (S-0105 claim 17). Decks bring their own light in their
+            // colour, so the rows can fall into deep shade and rise to the
+            // glint of bare metal.
+            let q = q as f32;
+            let f = 0.46 + 0.040 * q.min(20.0) + 0.074 * (q - 20.0).max(0.0);
+            let glint = 0.046 * (q - 21.0).max(0.0);
             let mut row = [0u8; 256];
             for (c, v) in row.iter_mut().enumerate().skip(1) {
                 *v = match c {
-                    16..=31 => (c as f32 + (1.05 - f) * 14.0).round().clamp(16.0, 30.0) as u8,
-                    32..=239 => nearest(m[c].map(|x| x * f)),
+                    16..=31 => {
+                        let lit = (1.0 - (c as f32 - 16.0) / 14.0) * f;
+                        (30.0 - lit * 14.0).round().clamp(16.0, 30.0) as u8
+                    }
+                    32..=239 => {
+                        let ramp = (c - RAMPS_START) / RAMP_LEN;
+                        let bright = |c: Rgb| 0.30 * c[0] + 0.55 * c[1] + 0.15 * c[2];
+                        let want = bright(m[c]) * f + glint * (0.35 + bright(m[c]));
+                        let start = RAMPS_START + ramp * RAMP_LEN;
+                        let gap = |i: usize| (bright(m[i]) - want).abs();
+                        (start..start + RAMP_LEN)
+                            .min_by(|&a, &b| gap(a).total_cmp(&gap(b)))
+                            .unwrap_or(c) as u8
+                    }
                     _ => c as u8,
                 };
             }
@@ -321,4 +358,10 @@ pub fn lighting_table() -> Vec<u8> {
         trailing: false,
     }
     .write()
+}
+
+/// How bright a colour looks, from 0 to 1.
+pub fn light(c: u8) -> f32 {
+    let q = master()[usize::from(c)];
+    0.30 * q[0] + 0.59 * q[1] + 0.11 * q[2]
 }

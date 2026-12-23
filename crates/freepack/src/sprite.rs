@@ -50,13 +50,17 @@ pub fn shp_shadowed(mut bodies: Vec<Picture>, shadows: Vec<Picture>) -> Vec<u8> 
 
 /// Pictures side by side on a grey ground, as a PNG file.
 pub fn sheet(pictures: &[Picture], columns: usize) -> Vec<u8> {
+    sheet_in(pictures, columns, palette::master())
+}
+
+/// The same for pictures in the colours `m`.
+pub fn sheet_in(pictures: &[Picture], columns: usize, m: &[palette::Rgb; 256]) -> Vec<u8> {
     let columns = columns.max(1);
     let cw = pictures.iter().map(|p| p.w).max().unwrap_or(1) + 4;
     let ch = pictures.iter().map(|p| p.h).max().unwrap_or(1) + 4;
     let rows = pictures.len().div_ceil(columns) as i32;
     let (w, h) = (cw * columns as i32, ch * rows.max(1));
     let mut rgb = vec![0x6A; (w * h * 3) as usize];
-    let m = palette::master();
     for (i, p) in pictures.iter().enumerate() {
         let (x0, y0) = ((i % columns) as i32 * cw + 2, (i / columns) as i32 * ch + 2);
         for y in 0..p.h {
