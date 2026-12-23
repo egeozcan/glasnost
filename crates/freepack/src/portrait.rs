@@ -839,7 +839,7 @@ pub fn sit(id: &str) -> (Star, Look) {
                 v(0.35, -0.42, -0.72),
                 v(0.62, 0.84, 0.66),
                 [0.0, 0.10, 0.06, 0.06],
-                CHROME,
+                mat(0.40, 0.43, 0.47).metal(0.9),
             );
             limb(
                 &mut m,
@@ -860,8 +860,9 @@ pub fn sit(id: &str) -> (Star, Look) {
                 [0.3, 0.7, 0.02, 0.02],
                 PAINT,
             );
-            for y in [-0.18, 0.0, 0.18] {
-                m.rod(v(0.92, y, -0.46), v(0.98, y, -0.46), 0.075, SOOT);
+            // Louvres to breathe through.
+            for z in [-0.60, -0.42, -0.24] {
+                m.slab(v(0.80, -0.26, z), v(0.17, 0.52, 0.085), SOOT);
             }
             // The shield's edge cuts the frame.
             for i in 0..5 {
@@ -875,8 +876,8 @@ pub fn sit(id: &str) -> (Star, Look) {
             }
             look.roll = -0.09;
             look.height = -0.24;
-            look.bearing = -0.55;
-            look.mood = 3;
+            look.bearing = 0.32;
+            look.mood = 0;
             look.flares = &[(0.98, 0.30, 0.20, [0.2, 0.6, 1.0])];
             None
         }
@@ -1184,12 +1185,20 @@ pub fn sit(id: &str) -> (Star, Look) {
             );
             m.ball(v(-0.30, 0.0, 0.18), V(0.80, 0.80, 0.98), PAINT.metal(0.1));
             m.cone(
-                v(-0.55, 0.0, 0.75),
-                v(-0.95, 0.0, 1.45),
-                0.50,
-                0.05,
+                v(-0.42, 0.0, 0.62),
+                v(-0.90, 0.0, 1.85),
+                0.70,
+                0.04,
                 PAINT.metal(0.1),
             );
+            // Its hem is stitched with brass and stands off the mask.
+            let hem: Vec<V> = (0..=12)
+                .map(|i| {
+                    let a = -2.3 + 4.6 * i as f32 / 12.0;
+                    v(0.18, 0.80 * a.sin(), 0.10 + 1.02 * a.cos())
+                })
+                .collect();
+            limb(&mut m, &hem, 0.12, 0.12, PAINT.metal(0.1));
             snout(&mut m, SAP, BRASS, &[0.0]);
             // The lance with its ampoule.
             let (a, d) = (v(0.35, 1.02, -2.2), v(-0.02, 0.06, 1.0).unit());
@@ -1213,6 +1222,11 @@ pub fn sit(id: &str) -> (Star, Look) {
                 V(0.84, 0.74, 0.90),
                 PATINA.with(Pattern::Hull(0.66)),
             );
+            // A broad kettle brim and a valve on the crown.
+            m.cone(v(-0.08, 0.0, 0.44), v(-0.08, 0.0, 0.62), 1.16, 0.80, COPPER);
+            m.rod(v(-0.08, 0.0, 0.40), v(-0.08, 0.0, 0.46), 1.18, BRASS);
+            m.rod(v(-0.08, 0.0, 0.95), v(-0.08, 0.0, 1.18), 0.16, BRASS);
+            m.rod(v(-0.08, -0.26, 1.18), v(-0.08, 0.26, 1.18), 0.075, BRASS);
             snout(&mut m, SAP, COPPER, &[-0.75, 0.75]);
             // The horn gapes beside the head and drips.
             let d = v(1.0, -0.22, 0.12).unit();

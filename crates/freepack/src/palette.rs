@@ -257,7 +257,8 @@ pub fn toned(c: Rgb, tone: f32) -> u8 {
 pub fn lit(c: Rgb, tone: f32, shine: f32) -> u8 {
     let i = usize::from(toned(c, tone)) - RAMPS_START;
     let (ramp, s) = (i / RAMP_LEN, (i % RAMP_LEN) as f32);
-    let s = s + (14.0 - s).max(0.0) * shine;
+    // White is left to the light itself.
+    let s = s + (13.0 - s).max(0.0) * shine;
     (RAMPS_START + ramp * RAMP_LEN + (s + 0.5) as usize) as u8
 }
 
@@ -332,8 +333,8 @@ pub fn lighting_table() -> Vec<u8> {
             // colour, so the rows can fall into deep shade and rise to the
             // glint of bare metal.
             let q = q as f32;
-            let f = 0.46 + 0.040 * q.min(20.0) + 0.074 * (q - 20.0).max(0.0);
-            let glint = 0.046 * (q - 21.0).max(0.0);
+            let f = 0.46 + 0.040 * q.min(20.0) + 0.052 * (q - 20.0).max(0.0);
+            let glint = 0.034 * (q - 21.0).max(0.0);
             let mut row = [0u8; 256];
             for (c, v) in row.iter_mut().enumerate().skip(1) {
                 *v = match c {

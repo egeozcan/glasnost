@@ -229,15 +229,8 @@ fn seed_of(name: &str) -> i32 {
     name.bytes().fold(7, |h, b| h * 5 % 9973 + i32::from(b))
 }
 
-/// A building of which the share `k` is lost, among its own rubble.
-fn wreck(
-    lens: &Lens,
-    model: &Model,
-    size: (i32, i32),
-    k: f32,
-    seed: i32,
-    name: &str,
-) -> [Picture; 2] {
+/// A building with the share `k` of it broken away.
+fn broken(lens: &Lens, model: &Model, post: bool, k: f32, seed: i32) -> Model {
     // The first breaks are the same however much is lost. Hits are added
     // or left out until the loss shows and yet the building is still known.
     let area = |p: &Picture| p.px.iter().filter(|c| **c != 0).count() as f32;
@@ -248,9 +241,9 @@ fn wreck(
     let least = if k > 0.6 { HURT + 1 } else { 1 };
     let mut m = model.clone();
     let mut more = true;
-    // A small post must lose more of itself for the loss to be seen.
-    let post = size.0 * size.1 == 1;
-    for _ in 0..16 {
+    // Nearly gone must not be mistaken for merely hurt.
+    let before = (k > 0.6).then(|| lens.body(&broken(lens, model, post, 0.54, seed)));
+    for _ in 0..20 {
         m = model.clone();
         lens.wound(&mut m, n, seed);
         let left = lens.body(&m);
@@ -259,16 +252,26 @@ fn wreck(
         let lost = left.px.iter().zip(&whole.px).filter(|(a, b)| a != b);
         let lost = lost.count() as f32 / area(&whole);
         let kept = area(&left) / area(&whole);
+        let same = before.as_ref().is_some_and(|b| {
+            let new = left.px.iter().zip(&b.px).filter(|(a, b)| a != b).count();
+            (new as f32) < if post { 0.27 } else { 0.16 } * area(b)
+        });
         let (over, under) = if k > 0.6 {
             (
-                low < if post { 0.25 } else { 0.40 } || kept < if post { 0.38 } else { 0.50 },
-                lost < 0.62 || (low > 0.80 && kept > 0.58) || (post && kept > 0.66),
+                kept < 0.44
+                    || !same
+                        && (low < if post { 0.25 } else { 0.42 }
+                            || kept < if post { 0.38 } else { 0.58 }),
+                (same && kept > 0.56)
+                    || lost < if post { 0.62 } else { 0.46 }
+                    || (low > 0.80 && kept > 0.58)
+                    || (post && kept > 0.66),
             )
         } else {
             if post {
                 (lost > 0.44, lost < 0.26)
             } else {
-                (lost > 0.34, lost < 0.12)
+                (lost > 0.36, lost < 0.17)
             }
         };
         if over && n > least {
@@ -281,6 +284,20 @@ fn wreck(
             break;
         }
     }
+    m
+}
+
+/// A building of which the share `k` is lost, among its own rubble.
+fn wreck(
+    lens: &Lens,
+    model: &Model,
+    size: (i32, i32),
+    k: f32,
+    seed: i32,
+    name: &str,
+) -> [Picture; 2] {
+    // A small post must lose more of itself for the loss to be seen.
+    let mut m = broken(lens, model, size.0 * size.1 == 1, k, seed);
     let mut shadow = lens.shadow(&m);
     let bare = lens.body(&m);
     // No shadow of what no longer hangs there.
@@ -333,7 +350,7 @@ pub fn wrecks(side: usize) -> Vec<Picture> {
         let model = r.model(st, 0.0);
         let name = format!("{code}{suffix}");
         let seed = seed_of(&name);
-        for k in [0.54, 0.74] {
+        for k in [0.54, 0.76] {
             let [body, mut p] = wreck(&lens, &model, r.size(), k, seed, &name);
             p.paste(&body, 0, 0);
             out.push(p);
@@ -354,7 +371,7 @@ fn building(
     let whole = lens.body(&at_rest);
     let seed = seed_of(name);
     let [hurt, hurt_shadow] = wreck(&lens, &at_rest, size, 0.54, seed, name);
-    let [gone, gone_shadow] = wreck(&lens, &at_rest, size, 0.74, seed, name);
+    let [gone, gone_shadow] = wreck(&lens, &at_rest, size, 0.76, seed, name);
     let shadow = lens.shadow(&at_rest);
     let sprite = sprite::shp_shadowed(
         vec![whole.clone(), hurt, whole, gone],

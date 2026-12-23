@@ -1048,8 +1048,10 @@ fn mask(g: &mut Rig<'_>, hood: Mat) {
 /// The Choir's hunting machine: a hound of brass and green plate.
 fn hound(m: &mut Model, pose: Pose) {
     let u = pose.stride;
-    let low = 0.12 * pose.crouch + 0.20 * pose.pitch.abs().min(1.0);
-    let z = |h: f32| h - low + pose.lift;
+    // Dying, it folds onto its belly and its legs slide out from under it.
+    let down = (pose.pitch.abs() / LIE).min(1.0);
+    let low = 0.12 * pose.crouch + 0.10 * down;
+    let z = |h: f32| (h - low) * (1.0 - 0.62 * down) + pose.lift;
     let lunge = if let Arms::Aim(k) = pose.arms {
         0.10 + k
     } else {
@@ -1123,8 +1125,16 @@ fn hound(m: &mut Model, pose: Pose) {
         for (x, k) in [(0.22, 1.0), (-0.26, -1.0)] {
             let w = u * s * k;
             let hip = V(x, 0.17 * s, z(0.46));
-            let knee = V(x + 0.10 * w - 0.08, 0.26 * s, z(0.27).max(0.06));
-            let toe = V(x + 0.22 * w + 0.03, 0.28 * s, 0.035 + pose.lift);
+            let knee = V(
+                x + 0.10 * w - 0.08 + 0.06 * k * down,
+                (0.26 + 0.10 * down) * s,
+                z(0.27).max(0.06),
+            );
+            let toe = V(
+                x + 0.22 * w + 0.03 + 0.16 * k * down,
+                (0.28 + 0.22 * down) * s,
+                0.035 + pose.lift,
+            );
             m.ball(hip, V(0.062, 0.062, 0.062), BRASS);
             m.cone(hip, knee, 0.050, 0.044, PATINA);
             m.ball(knee, V(0.048, 0.048, 0.048), BRASS);
@@ -1153,12 +1163,12 @@ fn hound(m: &mut Model, pose: Pose) {
 /// How tall a figure stands, in cells.
 fn height(id: &str) -> f32 {
     match id {
-        "MEAUREL" | "VCCANTOR" => 0.85,
-        "KIFOREM" => 0.89,
-        "MEAEGIS" | "KIBURN" => 0.81,
-        _ if id.starts_with("ME") => 0.80,
-        _ if id.starts_with("KI") => 0.76,
-        _ => 0.78,
+        "MEAUREL" | "VCCANTOR" => 0.80,
+        "KIFOREM" => 0.83,
+        "MEAEGIS" | "KIBURN" => 0.77,
+        _ if id.starts_with("ME") => 0.76,
+        _ if id.starts_with("KI") => 0.72,
+        _ => 0.74,
     }
 }
 

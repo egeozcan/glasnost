@@ -81,7 +81,7 @@ impl Style {
         match self {
             Style::Meridian => Look {
                 wall: mat(0.52, 0.55, 0.57).with(Pattern::Hull(0.27)),
-                roof: mat(0.24, 0.30, 0.37).metal(0.8).with(Pattern::Hull(0.24)),
+                roof: mat(0.35, 0.41, 0.47).metal(0.8).with(Pattern::Hull(0.24)),
                 trim: mat(0.34, 0.37, 0.41),
                 floor: soft(0.45, 0.45, 0.43).with(Pattern::Panels(0.33)),
                 light: glow(0.35, 1.0, 0.95),
@@ -452,6 +452,20 @@ fn meridian(m: &mut Model, role: Role, turn: f32) {
             m.slab(V(2.26, 0.88, 1.04), V(0.22, 1.24, 0.07), k.trim);
             m.slab(V(2.40, 0.90, 0.0), V(0.05, 1.20, 0.80), k.dark);
             m.slab(V(2.42, 0.92, 0.755), V(0.10, 1.16, 0.045), k.light);
+            // The lit bay behind: ribs of light down its walls, a work lamp at
+            // its back and rails on the floor.
+            for y in [0.96, 2.00] {
+                m.slab(V(2.445, y, 0.10), V(0.015, 0.05, 0.38), k.light);
+            }
+            m.slab(V(2.445, 1.22, 0.06), V(0.012, 0.56, 0.30), k.roof);
+            m.slab(V(2.45, 1.28, 0.24), V(0.015, 0.44, 0.07), HOUSE);
+            for y in [1.30, 1.66] {
+                m.ball(
+                    V(2.46, y, 0.17),
+                    V(0.02, 0.045, 0.045),
+                    glow(1.0, 0.97, 0.55),
+                );
+            }
             for i in 0..4 {
                 // The door, drawn half up.
                 m.slab(
@@ -1031,6 +1045,12 @@ fn kiln(m: &mut Model, role: Role, turn: f32) {
             m.slab(V(2.46, 0.95, 0.0), V(0.10, 1.2, 0.85), iron);
             m.slab(V(2.52, 1.05, 0.0), V(0.06, 1.0, 0.70), k.dark);
             m.slab(V(2.53, 1.0, 0.72), V(0.07, 1.1, 0.10), HAZARD);
+            // Fire deep in the hall, and iron columns black before it.
+            m.slab(V(2.575, 1.12, 0.06), V(0.012, 0.86, 0.30), k.light);
+            for y in [1.24, 1.50, 1.76] {
+                m.slab(V(2.585, y, 0.0), V(0.02, 0.09, 0.72), iron);
+            }
+            m.slab(V(2.585, 1.10, 0.36), V(0.02, 0.90, 0.07), iron);
             m.slab(V(2.55, 1.10, 0.05), V(0.38, 0.06, 0.03), iron);
             m.slab(V(2.55, 1.94, 0.05), V(0.38, 0.06, 0.03), iron);
             furnace(m, 0.45, 2.52, 0.4, 0.42);
@@ -1441,6 +1461,8 @@ fn choir(m: &mut Model, role: Role, turn: f32) {
         let s = n.cross(Z).unit();
         ring(m, c, (s, Z), r, r * 0.13, paint);
         m.rod(c - n.times(0.05), c, r * 0.98, k.dark);
+        // Something glows down the throat.
+        m.rod(c, c + n.times(0.008), r * 0.36, k.light);
         for i in 0..6 {
             let a = i as f32 * 1.0472 + 0.2;
             let p = c + s.times(r * 0.95 * a.cos()) + up(r * 0.95 * a.sin());
@@ -1782,8 +1804,28 @@ fn choir(m: &mut Model, role: Role, turn: f32) {
                 k.wall,
             );
             lens(m, V(0.42, 0.48, 1.04), V(0.60, 0.60, -0.53).unit(), 0.13);
-            vat(m, 1.72, 0.32, 0.11, 0.50);
-            vat(m, 0.32, 1.72, 0.11, 0.50);
+            // Tall vats at two corners feed it through bowed mains.
+            for (x, y) in [(1.72f32, 0.30f32), (0.30, 1.72)] {
+                vat(m, x, y, 0.15, 0.72);
+                let (i, j) = if x > y { (-1.0, 0.0) } else { (0.0, -1.0) };
+                limb(
+                    m,
+                    &[
+                        V(x, y, 0.80),
+                        V(x + 0.30 * i, y + 0.30 * j, 1.02),
+                        V(x + 0.85 * i, y + 0.85 * j, 0.95),
+                        V(x + 1.30 * i, y + 1.30 * j, 0.55),
+                    ],
+                    0.060,
+                    0.050,
+                    copper,
+                );
+                m.ball(
+                    V(x + 0.85 * i, y + 0.85 * j, 0.95),
+                    V(0.085, 0.085, 0.085),
+                    brass,
+                );
+            }
         }
         Role::Dock => {
             // Caissons in a horseshoe, joined by mains; jointed arms over
@@ -2053,7 +2095,7 @@ impl Role {
         let mut m = self.bare(style, t);
         let mark = match style {
             Style::Meridian => Mark::number(1 + self as usize),
-            Style::Kiln => Mark::number(61 + 2 * self as usize),
+            Style::Kiln => Mark::hammer(),
             Style::Choir => Mark::eye(),
         };
         // The place is chosen once, so that a mark stays where it is while

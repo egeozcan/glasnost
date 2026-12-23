@@ -1287,35 +1287,51 @@ fn vehicle_shot(id: &str, style: Style, role: usize) -> Shot {
             }
         }
     }
-    // Some show their best side elsewhere.
+    // Each has its own angle: what marks it in the field fills the frame.
+    let angle = match id {
+        "MEFOUND" => (-0.72, 0.16, 0.98),
+        "MEGLEAN" => (0.62, 0.10, 1.06),
+        "MESKIFF" => (0.66, 0.20, 1.10),
+        "MEHALO" => (0.46, -0.005, 1.14),
+        "MEVIGIL" => (-0.62, 0.03, 1.06),
+        "MELENS" => (-0.52, 0.01, 1.08),
+        "MEBARGE" => (-0.62, 0.06, 1.10),
+        "MEKEEL" => (0.60, 0.05, 1.08),
+        "MESPIRE" => (0.60, 0.02, 1.36),
+        "KIWORKS" => (0.72, 0.0, 1.22),
+        "KIHAUL" => (-0.62, 0.12, 1.02),
+        "KIRIVET" => (0.62, 0.06, 1.06),
+        "KIANVIL" => (0.46, -0.005, 1.14),
+        "KIRATTLE" => (0.60, -0.03, 1.22),
+        "KITHUMP" => (-0.50, -0.01, 1.02),
+        "KICRATE" => (-0.66, 0.12, 1.04),
+        "KITUG" => (0.66, 0.06, 1.08),
+        "KIDREAD" => (0.40, 0.0, 1.12),
+        "VCMOTHER" => (-0.48, 0.04, 0.92),
+        "VCGRAZE" => (0.62, 0.05, 1.06),
+        "VCBEETLE" => (0.60, 0.02, 0.92),
+        "VCBEHEM" => (0.46, 0.03, 1.12),
+        "VCTHORN" => (-0.55, 0.03, 1.06),
+        "VCSNAIL" => (0.62, 0.02, 1.02),
+        "VCLOUSE" => (-0.60, 0.04, 1.12),
+        "VCKRAKEN" => (0.62, 0.20, 1.06),
+        _ => (s.bearing, s.height, s.tight),
+    };
+    (s.bearing, s.height, s.tight) = angle;
     match id {
-        "MEFOUND" => (s.bearing, s.height, s.tight) = (0.95, 0.10, 1.22),
-        "KIWORKS" => {
-            (s.bearing, s.height, s.tight) = (0.72, 0.0, 1.34);
-            s.sky = Sky::Dusk;
-        }
-        "MEBARGE" => (s.bearing, s.height, s.tight) = (0.86, 0.08, 1.22),
-        "KICRATE" => {
-            (s.bearing, s.height, s.tight) = (0.55, 0.03, 1.22);
-            s.sky = Sky::Dawn;
-        }
-        "MEVIGIL" | "KIRATTLE" => (s.bearing, s.height, s.tight) = (0.66, -0.01, 1.42),
-        "MESPIRE" => (s.bearing, s.height, s.tight) = (0.60, 0.02, 1.50),
         // Black iron stands out against a burning sky.
         "KIDREAD" => {
             s.sky = Sky::Dusk;
             s.skyline = Skyline::None;
         }
-        "KIANVIL" => s.sky = Sky::Dusk,
-        "KITHUMP" => s.sky = Sky::Dawn,
-        "KIHAUL" => {
-            (s.bearing, s.height, s.tight) = (0.50, 0.10, 1.06);
-            s.sky = Sky::Dawn;
-        }
-        "KITUG" => {
-            (s.bearing, s.height, s.tight) = (0.70, 0.05, 1.18);
-            s.sky = Sky::Dawn;
-        }
+        "KIWORKS" | "KIANVIL" => s.sky = Sky::Dusk,
+        "KICRATE" | "KITHUMP" | "KIHAUL" | "KITUG" => s.sky = Sky::Dawn,
+        // A plain sky for a crowded shape.
+        "VCKRAKEN" => s.blasts.clear(),
+        "VCMOTHER" => s.sky = Sky::Dusk,
+        "VCMOTH" => s.sky = Sky::Verdigris,
+        // The body, not the long legs, fills the frame.
+        "VCBEETLE" => s.focus = Some((V(-0.55, -0.42, 0.20), V(0.75, 0.42, 0.95))),
         _ => {}
     }
     s
@@ -1446,38 +1462,39 @@ fn power(name: &str) -> (Star, Shot) {
             s.flares = vec![(0.625, 0.10, 0.30, [0.08, 0.35, 0.6])];
         }
         "FurnaceRocket" => {
-            // It leaves the launch pit straight past the camera.
-            let paint = crate::solid::HOUSE.with(crate::solid::Pattern::Hull(0.30));
-            m.rod(V(0.0, 0.0, 0.4), V(0.0, 0.0, 2.3), 0.36, paint);
-            m.cone(V(0.0, 0.0, 2.3), V(0.0, 0.0, 3.1), 0.36, 0.02, IRON);
-            m.rod(V(0.0, 0.0, 2.24), V(0.0, 0.0, 2.34), 0.39, CHROME);
-            m.rod(V(0.0, 0.0, 0.95), V(0.0, 0.0, 1.10), 0.385, IRON);
-            m.cone(V(0.0, 0.0, 0.05), V(0.0, 0.0, 0.42), 0.34, 0.24, IRON);
-            m.rod(
-                V(0.0, 0.0, 0.0),
-                V(0.0, 0.0, 0.06),
-                0.27,
-                glow(1.0, 0.8, 0.35),
-            );
+            // Fat and short, it climbs across the picture on its fire.
+            let paint = crate::solid::HOUSE.with(Pattern::Hull(0.30));
+            let steel = mat(0.60, 0.60, 0.58).metal(0.7);
+            let z = |z: f32| V(0.0, 0.0, z);
+            m.cone(z(0.40), z(0.75), 0.40, 0.52, steel);
+            m.rod(z(0.75), z(1.45), 0.52, steel);
+            m.rod(z(0.86), z(1.12), 0.535, paint);
+            m.rod(z(1.45), z(1.56), 0.55, BRASS);
+            m.cone(z(1.56), z(1.95), 0.51, 0.37, paint);
+            m.cone(z(1.95), z(2.25), 0.37, 0.10, paint);
+            m.ball(z(2.25), V(0.10, 0.10, 0.12), CHROME);
+            m.cone(z(0.12), z(0.42), 0.36, 0.22, IRON);
+            m.rod(z(0.08), z(0.13), 0.33, glow(1.0, 0.85, 0.45));
             for i in 0..4 {
                 let a = i as f32 * PI / 2.0 + 0.5;
                 let mut fin = Model::new();
                 fin.taper(
-                    V(0.30, -0.035, 0.12),
-                    V(0.50, 0.07, 0.95),
+                    V(0.36, -0.05, 0.05),
+                    V(0.58, 0.10, 0.95),
                     [0.0, 0.48, 0.0, 0.0],
-                    IRON,
+                    paint,
                 );
                 m.add(&fin.yaw(a));
             }
-            s.sky = Sky::Inferno;
+            s.sky = Sky::Storm;
             s.floor = Floor::None;
-            s.skyline = Skyline::Works;
-            s.height = -0.30;
+            s.skyline = Skyline::None;
+            s.height = -0.22;
             s.bearing = 0.4;
-            s.tight = 1.30;
-            s.blasts = vec![(0.30, 0.92, 0.42, 0.20), (0.96, 0.90, 0.40, 0.30)];
-            s.flares = vec![(0.62, 0.84, 0.60, WARM)];
+            s.roll = 0.66;
+            s.tight = 0.86;
+            s.blasts = vec![(0.14, 0.86, 0.40, 0.12), (0.02, 0.55, 0.30, 0.75)];
+            s.flares = vec![(0.24, 0.76, 0.42, WARM)];
         }
         "SlagPlating" => {
             // A tank with its new skin still running.
@@ -1675,8 +1692,7 @@ fn shoot(id: &str, job: &Job) -> Vec<Rgb> {
             };
             let on = match role {
                 Role::Pad => guest(10, V(1.0, 1.0, 0.42), 0.55),
-                Role::Depot if st != Style::Choir => guest(3, V(1.5, 1.5, 0.16), 0.35),
-                Role::Dock if st != Style::Choir => guest(7, V(2.15, 1.75, 0.0), 0.80),
+                Role::Depot if st == Style::Meridian => guest(3, V(1.5, 1.5, 0.16), 0.35),
                 _ => None,
             };
             // The camera lies on the ground and looks up at what matters.
@@ -1720,8 +1736,25 @@ fn shoot(id: &str, job: &Job) -> Vec<Rgb> {
             match (role, st) {
                 (Role::Gun | Role::Flak, _) => shot.tight = 1.0,
                 (Role::Radar, _) => shot.tight = 1.08,
-                (Role::Refinery, Style::Kiln) => shot.bearing = 1.25,
-                (Role::Lab, Style::Kiln) => shot.bearing = 0.42,
+                (Role::Refinery, Style::Kiln) => {
+                    (shot.bearing, shot.height, shot.tight) = (1.02, 0.03, 1.0);
+                    shot.blasts.clear();
+                }
+                (Role::Dock, Style::Meridian) => {
+                    (shot.bearing, shot.height, shot.tight) = (0.72, 0.06, 1.02);
+                }
+                (Role::Dock, Style::Kiln) => {
+                    (shot.bearing, shot.height, shot.tight) = (0.40, 0.06, 1.06);
+                }
+                (Role::Depot, Style::Kiln) => {
+                    (shot.bearing, shot.height, shot.tight) = (0.62, 0.16, 1.06);
+                }
+                (Role::Depot, Style::Choir) => {
+                    (shot.bearing, shot.height, shot.tight) = (0.70, 0.05, 1.18);
+                }
+                (Role::Lab, Style::Kiln) => {
+                    (shot.bearing, shot.height, shot.tight) = (0.62, 0.30, 1.04);
+                }
                 (Role::Refinery, Style::Choir) => shot.tight = 1.30,
                 _ => {}
             }
@@ -1739,7 +1772,7 @@ fn shoot(id: &str, job: &Job) -> Vec<Rgb> {
                     Style::Kiln => Sky::Dusk,
                     Style::Choir => Sky::Murk,
                 };
-            } else if *k % 3 == 0 && st == Style::Kiln {
+            } else if (*k % 3 == 0 || *role == Role::Refinery) && st == Style::Kiln {
                 shot.sky = Sky::Storm;
             }
             take(

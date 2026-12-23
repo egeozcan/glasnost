@@ -716,7 +716,8 @@ impl Model {
     /// Whether the point is broken out. The breaks are ragged.
     fn lost(&self, p: V) -> bool {
         self.fallen.as_ref().is_some_and(|f| f.holds(p))
-            || self.bites.iter().any(|&(c, r)| {
+            // The floor stays.
+            || p.2 > 0.055 && self.bites.iter().any(|&(c, r)| {
                 let d = V(p.0 - c.0, p.1 - c.1, (p.2 - c.2).min(0.0));
                 // The outline is the same at every height above the point, so
                 // that no crumbs hang in the air.
@@ -780,7 +781,7 @@ impl Model {
                     let grey = (m.rgb[0] + m.rgb[1] + m.rgb[2]) / 3.0;
                     mat(0.0, 0.0, 0.0)
                         .with(Pattern::Mottle(0.06))
-                        .tint(m.rgb.map(|c| 0.12 + k * (0.78 * c + 0.22 * grey)))
+                        .tint(m.rgb.map(|c| 0.17 + 1.2 * k * (0.78 * c + 0.22 * grey)))
                 };
                 return Some((gone, n, m));
             }
@@ -1454,7 +1455,16 @@ impl Lens {
                             // Hot in the middle and cooler toward the rim, like
                             // light through thick glass.
                             let t = match m.pane(p, nn) {
-                                Some(1.0) => 0.24 + 0.58 * nn.dot(eye).max(0.0).powf(2.0),
+                                Some(1.0) => {
+                                    // It seethes: brighter and duller drifts.
+                                    let drift = smooth(
+                                        (p.0 - 0.5 * p.2) / 0.085 + 60.0,
+                                        (p.1 - 0.5 * p.2) / 0.085 + 60.0,
+                                        93,
+                                    ) - 0.5;
+                                    let seen = nn.dot(eye).max(0.0).powf(2.0);
+                                    (0.25 + 0.58 * seen + 0.46 * drift).clamp(0.05, 0.95)
+                                }
                                 Some(k) if k > 0.0 => 0.9 * k,
                                 _ => {
                                     sum = [sum[0] + 0.09, sum[1] + 0.08, sum[2] + 0.08];
@@ -1594,15 +1604,20 @@ impl Lens {
             .bounds()
             .map_or(1.0, |(a, b)| (b.0 - a.0).max(b.1 - a.1));
         let post = wide < 1.25;
-        let apart = if post {
+        let mut apart = if post {
             0.17
         } else {
             0.62 * (wide / 1.8).clamp(0.45, 1.0)
         };
         const TRIES: i32 = 900;
-        for i in 0..TRIES {
+        for i in 0..4 * TRIES {
             if hurt.len() == n {
                 break;
+            }
+            // Where there is no more room, the hits come closer together and
+            // lower down.
+            if i > 0 && i % TRIES == 0 {
+                apart *= 0.62;
             }
             let q = |k: i32| noise(i, k, seed + 71);
             // The first tries look for the crown, so that no roof stays whole.
@@ -1617,7 +1632,7 @@ impl Lens {
                 continue;
             };
             let p = from - eye.times(t);
-            let low = top * (0.80 - 0.55 * i as f32 / TRIES as f32);
+            let low = top * (0.80 - 0.55 * i as f32 / TRIES as f32).max(0.26);
             if p.2 < low.max(0.13) || hurt.iter().any(|h| (*h - p).len() < apart) {
                 continue;
             }

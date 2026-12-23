@@ -20,6 +20,14 @@ const DIGITS: [[u8; 5]; 10] = [
 ];
 
 /// The Choir's badge: an eye under a vault.
+const HAMMER: [&str; 5] = [
+    ".#####.", //
+    "######.", //
+    "...#...", //
+    "...#...", //
+    "...#...",
+];
+
 const EYE: [&str; 5] = ["..###..", ".#...#.", "#..#..#", "#.###.#", "..###.."];
 
 /// A mark as dots, given by column and row.
@@ -57,8 +65,17 @@ impl Mark {
 
     /// The badge of the Choir.
     pub fn eye() -> Self {
+        Self::badge(&EYE)
+    }
+
+    /// The badge of the Kiln.
+    pub fn hammer() -> Self {
+        Self::badge(&HAMMER)
+    }
+
+    fn badge(rows: &[&str; 5]) -> Self {
         let mut dots = Vec::new();
-        for (y, row) in EYE.iter().enumerate() {
+        for (y, row) in rows.iter().enumerate() {
             for (x, c) in row.bytes().enumerate() {
                 if c == b'#' {
                     dots.push((x as i32, y as i32));
@@ -172,7 +189,7 @@ pub fn paint(m: &mut Model, mark: &Mark, at: Place) {
     let tone = if !ground.house && c[0] + c[1] + c[2] > 1.35 {
         soft(0.13, 0.14, 0.16)
     } else {
-        soft(0.86, 0.84, 0.76)
+        soft(0.70, 0.67, 0.58)
     };
     let bare = m.clone();
     let d = at.dot;

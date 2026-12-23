@@ -149,8 +149,8 @@ impl Theater {
                 } else {
                     [0.37, 0.41, 0.22]
                 };
-                let t = 1.0 + 0.55 * g + 0.30 * own(4, 0);
-                let c = mix(base, [0.50, 0.50, 0.20], 0.35 + 0.9 * own(3, 1) + 0.4 * g);
+                let t = 1.0 + 0.50 * g + 0.14 * own(5, 0);
+                let c = mix(base, [0.50, 0.50, 0.20], 0.33 + 0.42 * own(4, 1) + 0.5 * g);
                 let c = scale(c, t);
                 if dot(30, 41, 0.86) {
                     scale(c, 0.76)
@@ -1011,25 +1011,46 @@ pub fn tiles(th: Theater) -> Vec<(String, Vec<u8>)> {
             let sand = scale(beach, 1.0 + 0.4 * grain(u, v, 33));
             let foam = [0.88, 0.95, 0.97];
             let water = th.sea(u, v, 0, 0.0);
+            // Each variant has its own bank: a broad beach, a strand strewn
+            // with stones, or an undercut edge of dark earth.
+            let bank = k % 3;
+            let free = inside(u, v);
+            let stone = wrap(u, v, 11, 240 + k as i32) - 0.16 * (1.0 - free);
+            if bank == 1 && (0.30..0.80).contains(&f) && stone > 0.80 {
+                // Lit from the upper right, with a wet foot.
+                let lit = wrap(u + 0.03, v - 0.03, 11, 240 + k as i32) - stone;
+                return scale(rock_tone(th), (1.05 - 3.0 * lit).clamp(0.55, 1.5));
+            }
             if f > 0.62 {
-                mix(
-                    mix(water, [0.45, 0.72, 0.72], 0.45),
-                    water,
-                    (f - 0.62) * 5.0,
-                )
-            } else if f > 0.575 && wrap(u, v, 5, 97) > 0.52 {
-                // Foam only where a wave has just run up.
-                mix(foam, water, 0.35)
-            } else if f > 0.44 {
+                let shallow = mix(water, [0.45, 0.72, 0.72], 0.50);
+                let c = mix(shallow, water, (f - 0.62) * 3.2);
+                // A second line of foam rides in behind the first.
+                let line = f + 0.10 * (wrap(u, v, 6, 96) - 0.5);
+                if (0.735..0.765).contains(&line) && wrap(u, v, 7, 99) > 0.50 {
+                    mix(foam, c, 0.55)
+                } else {
+                    c
+                }
+            } else if f > 0.575 && wrap(u, v, 5, 97) > 0.36 {
+                // Foam where a wave has just run up.
+                mix(foam, water, 0.25)
+            } else if f > 0.47 {
                 // Wet and dark, then dry, then the ground itself: no rim.
-                scale(sand, 0.60 + (0.62 - f) * 1.1)
+                scale(sand, 0.62 + (0.62 - f) * 1.5)
             } else {
-                let dry = (f - 0.18) * 3.2 + 0.9 * (wrap(u, v, 7, 98) - 0.5);
-                mix(
+                let wide = match bank {
+                    0 => 0.02,
+                    1 => 0.10,
+                    _ => 0.10 + 0.14 * free,
+                };
+                let dry = (f - wide) * 3.4 + 0.9 * (wrap(u, v, 7, 98) - 0.5);
+                let cut = bank == 2 && (0.36..0.47).contains(&f);
+                let c = mix(
                     th.ground(Clear, u, v, 0),
-                    scale(sand, 0.90),
-                    dry.clamp(0.0, 0.8),
-                )
+                    scale(sand, 0.94),
+                    dry.clamp(0.0, 0.92),
+                );
+                scale(c, if cut { 1.0 - 0.38 * free } else { 1.0 })
             }
         };
         put("shr", i + 1, other, tile(0, land::BEACH, &paint));
@@ -1332,11 +1353,11 @@ pub fn plant(th: Theater, i: usize) -> Model {
         },
         Theater::Lunar => match i {
             0..=4 => {
-                // Glassy spires.
+                // Spires of dull basalt; only what can be mined shines.
                 let tone = [
-                    soft(0.36, 0.72, 0.74),
-                    soft(0.62, 0.74, 0.76),
-                    soft(0.40, 0.55, 0.85),
+                    soft(0.40, 0.38, 0.38),
+                    soft(0.30, 0.29, 0.31),
+                    soft(0.46, 0.43, 0.40),
                 ][i % 3];
                 for k in 0..5 {
                     let a = k as f32 * 1.2566 + n(1);
@@ -1550,9 +1571,9 @@ fn gem(r: f32, tone: Mat, turn: f32, lean: f32) -> Model {
             ..tone
         },
     );
-    if turn > 0.85 {
+    if turn > 0.62 {
         let s = r * 0.30;
-        m.ball(V(0.0, 0.0, h + r * 1.2), V(s, s, s), glow(0.80, 0.85, 0.90));
+        m.ball(V(0.0, 0.0, h + r * 1.2), V(s, s, s), glow(0.55, 0.95, 1.0));
     }
     m.yaw(turn * TAU)
 }
@@ -1563,7 +1584,7 @@ fn ore(tone: [Mat; 2], sharp: bool, s: usize, k: i32) -> Vec<u8> {
     let (mut body, mut shade) = (Vec::new(), Vec::new());
     for stage in 0..STAGES {
         let mut m = Model::new();
-        let n = 2 + stage as i32;
+        let n = 3 + stage as i32 * 5 / 4;
         for i in 0..n {
             let q = |j: i32| noise(i, j, 500 + k * 19);
             // Two heaps and a few strays, one great lump among them.
@@ -1607,13 +1628,13 @@ fn ore(tone: [Mat; 2], sharp: bool, s: usize, k: i32) -> Vec<u8> {
                         m.boulder(at + d, V(z, z, z), seed + j, tone[j as usize % 2]);
                     }
                 }
-                if q(8) > 0.72 {
-                    let z = r * 0.55;
+                if q(8) > 0.52 {
+                    let z = r * 0.62;
                     m.boulder(
                         at + V(-r * 0.2, -r * 0.2, r * 0.95),
                         V(z, z, z * 0.8),
                         seed + 5,
-                        mat(0.90, 0.72, 0.32).metal(1.0),
+                        mat(0.99, 0.88, 0.40).metal(1.0),
                     );
                 }
             }
@@ -1627,12 +1648,12 @@ fn ore(tone: [Mat; 2], sharp: bool, s: usize, k: i32) -> Vec<u8> {
 /// Ore (`A`) and crystal (`B`) overlays: twelve flat and eight sloped.
 pub fn resources() -> Vec<(String, Vec<u8>)> {
     let gold = [
-        mat(0.66, 0.50, 0.22).metal(0.6),
-        mat(0.50, 0.38, 0.19).metal(0.3),
+        mat(0.80, 0.58, 0.10).metal(0.7),
+        mat(0.44, 0.31, 0.15).metal(0.3),
     ];
     let gem = [
-        mat(0.34, 0.50, 0.66).metal(0.8),
-        mat(0.30, 0.38, 0.56).metal(0.8),
+        mat(0.24, 0.62, 0.90).metal(0.8),
+        mat(0.14, 0.34, 0.66).metal(0.8),
     ];
     let mut out = Vec::new();
     for (stem, tone, sharp) in [("ORA", gold, false), ("ORB", gem, true)] {

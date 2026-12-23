@@ -278,18 +278,21 @@ impl Plan {
         if near < 13.0 {
             return false;
         }
+        // Coves and spits: a finer wave on every bank.
+        let cove = self.even(x, y, 2.7, 13) - 0.5;
         match self.water {
             Water::Dry => false,
-            Water::Pools => self.even(x, y, 9.0, 12) > 0.66,
-            Water::Lake => (a * a * 1.3 + b * b * 1.3).sqrt() + 0.30 * n < 0.34,
+            Water::Pools => self.even(x, y, 9.0, 12) + 0.20 * cove > 0.66,
+            Water::Lake => (a * a * 1.3 + b * b * 1.3).sqrt() + 0.34 * n + 0.13 * cove < 0.34,
             Water::River => {
                 // It runs down the middle, leaving three dry crossings.
-                let bank = (a - 0.45 * b * (1.0 - b.abs())).abs() + 0.10 * n;
+                let bank = (a - 0.45 * b * (1.0 - b.abs())).abs() + 0.10 * n + 0.07 * cove;
                 let ford = [0.0f32, 0.52, -0.52].iter().any(|f| (b - f).abs() < 0.10);
                 bank < 0.10 && !ford
             }
             Water::Coast => {
-                b.abs() + 0.18 * n > 0.86 || (a.abs() < 0.16 + 0.2 * n && b.abs() > 0.60)
+                b.abs() + 0.18 * n + 0.10 * cove > 0.86
+                    || (a.abs() < 0.16 + 0.2 * n + 0.08 * cove && b.abs() > 0.60)
             }
         }
     }
@@ -543,20 +546,24 @@ impl Field {
                     (x, y)
                 };
                 let e = |w: f32, k: i32| {
-                    if k == 31 {
-                        self.plan.even(x, y, w, k)
+                    if self.plan.theater != Theater::NewUrban || k == 31 {
+                        // Tongues and bays on every patch.
+                        self.plan.even(x, y, w, k) + 0.22 * (self.plan.even(x, y, 2.3, k + 9) - 0.5)
                     } else {
                         self.plan.even(a, b, w, k)
                     }
                 };
                 let g = if road[self.at(x, y)] {
                     Ground::Pave
-                } else if e(6.0, 31) > 0.62 {
+                } else if e(6.0, 31) > 0.62 && self.plan.theater != Theater::NewUrban {
                     Ground::Rough
                 } else if e(8.0, 32) > 0.63 {
                     Ground::Sand
                 } else if e(7.0, 33) > 0.62 {
                     Ground::Green
+                } else if e(6.0, 31) > 0.62 {
+                    // In the city, wear stops where laid ground begins.
+                    Ground::Rough
                 } else {
                     Ground::Clear
                 };
@@ -890,7 +897,10 @@ impl Field {
         for y in 0..n - 1 {
             for x in 0..n - 1 {
                 let c = self.corners(x, y);
-                let first = c.iter().map(|&i| kind[i]).find(|&k| k != Ground::Clear);
+                let find = |f: &dyn Fn(Ground) -> bool| c.iter().map(|&i| kind[i]).find(|&k| f(k));
+                // Lawns and yards keep their outline against wear.
+                let first = find(&|k| k != Ground::Clear && k != Ground::Rough)
+                    .or_else(|| find(&|k| k != Ground::Clear));
                 for i in c {
                     if Some(kind[i]) != first {
                         kind[i] = Ground::Clear;
