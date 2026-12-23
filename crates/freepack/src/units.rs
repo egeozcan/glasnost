@@ -14,21 +14,23 @@ const Y: V = V(0.0, 1.0, 0.0);
 const Z: V = V(0.0, 0.0, 1.0);
 
 /// Paint in the owner's colour, in riveted plates.
-const HOUSE: Mat = PAINT.with(Pattern::Panels(0.19));
-const WHITE: Mat = mat(0.76, 0.79, 0.81).with(Pattern::Panels(0.17));
-const SHELL: Mat = mat(0.42, 0.51, 0.61).with(Pattern::Panels(0.12));
-const GLASS: Mat = mat(0.12, 0.34, 0.52).with(Pattern::Panels(0.13));
+const HOUSE: Mat = PAINT.with(Pattern::Panels(0.33));
+const WHITE: Mat = mat(0.76, 0.79, 0.81).with(Pattern::Panels(0.31));
+const SHELL: Mat = mat(0.42, 0.51, 0.61).with(Pattern::Panels(0.23));
+const GLASS: Mat = mat(0.12, 0.34, 0.52).with(Pattern::Panels(0.24));
 const CYAN: Mat = glow(0.35, 1.0, 0.95);
 
-const IRON: Mat = mat(0.40, 0.39, 0.385).with(Pattern::Panels(0.13));
+const IRON: Mat = mat(0.40, 0.39, 0.385).with(Pattern::Panels(0.25));
 const PLATE: Mat = mat(0.56, 0.54, 0.51).with(Pattern::Panels(0.16));
 const DARK: Mat = mat(0.15, 0.14, 0.14);
-const RUST: Mat = mat(0.58, 0.31, 0.20).with(Pattern::Panels(0.11));
+const RUST: Mat = mat(0.58, 0.31, 0.20).with(Pattern::Panels(0.19));
 const EMBER: Mat = glow(1.0, 0.38, 0.08);
 const TREAD: Mat = mat(0.20, 0.19, 0.18).with(Pattern::Ribs(0.10));
 
 const HIDE: Mat = mat(0.34, 0.21, 0.50).with(Pattern::Mottle(0.06));
-const BONE: Mat = mat(0.84, 0.77, 0.58);
+const BONE: Mat = mat(0.76, 0.69, 0.51).with(Pattern::Mottle(0.05));
+/// Dark horny plate.
+const CHITIN: Mat = mat(0.13, 0.22, 0.18).with(Pattern::Mottle(0.08));
 const LEAF: Mat = mat(0.24, 0.50, 0.24).with(Pattern::Mottle(0.06));
 const SAP: Mat = glow(0.45, 1.0, 0.30);
 
@@ -178,7 +180,8 @@ fn meridian(id: &str) -> Craft {
         "MESKIFF" => {
             // A dart: a needle hull with a bubble, stub fins raked back and one
             // long thin gun; the narrowest thing the Compact flies.
-            lift(&mut m, -0.05, 0.36, 0.13);
+            lift(&mut m, -0.05, 0.40, 0.20);
+            m.ball(V(-0.06, 0.0, 0.13), V(0.40, 0.21, 0.05), SHELL);
             m.cone(V(-0.40, 0.0, 0.18), V(0.05, 0.0, 0.19), 0.09, 0.13, WHITE);
             m.cone(V(0.05, 0.0, 0.19), V(0.62, 0.0, 0.14), 0.13, 0.015, WHITE);
             m.ball(V(0.16, 0.0, 0.26), V(0.16, 0.08, 0.08), GLASS);
@@ -187,8 +190,8 @@ fn meridian(id: &str) -> Craft {
                     &mut m,
                     &[
                         V(0.02, 0.08 * s, 0.17),
-                        V(-0.24, 0.24 * s, 0.17),
-                        V(-0.46, 0.30 * s, 0.32),
+                        V(-0.20, 0.23 * s, 0.15),
+                        V(-0.46, 0.27 * s, 0.15),
                     ],
                     0.065,
                     0.025,
@@ -700,55 +703,68 @@ fn kiln(id: &str) -> Craft {
             }
         }
         "KIRIVET" => {
-            // A half-track scout car: big wheels ahead, short tracks behind.
-            tracks(&mut m, -0.38, 0.34, 0.20, 0.12, 0.17);
+            // A motor tricycle: one wheel in a fork ahead, two great drive
+            // wheels behind, a brick firebox between them and the rider in
+            // the open at a pintle gun.
             for s in [-1.0, 1.0] {
                 m.rod(
-                    V(0.27, 0.15 * s, 0.12),
-                    V(0.27, 0.27 * s, 0.12),
-                    0.125,
+                    V(-0.20, 0.17 * s, 0.17),
+                    V(-0.20, 0.27 * s, 0.17),
+                    0.175,
                     DARK,
                 );
                 m.rod(
-                    V(0.27, 0.265 * s, 0.12),
-                    V(0.27, 0.28 * s, 0.12),
-                    0.06,
+                    V(-0.20, 0.265 * s, 0.17),
+                    V(-0.20, 0.285 * s, 0.17),
+                    0.095,
                     IRON,
                 );
-                m.slab(V(0.11, 0.20 * s - 0.08, 0.235), V(0.33, 0.16, 0.035), HOUSE);
-                m.ball(V(0.43, 0.20 * s, 0.22), V(0.05, 0.05, 0.05), EMBER);
+                m.rod(
+                    V(-0.20, 0.28 * s, 0.17),
+                    V(-0.20, 0.295 * s, 0.17),
+                    0.04,
+                    EMBER,
+                );
+                // Mudguards in the owner's colour.
+                m.slab(V(-0.36, 0.22 * s - 0.06, 0.345), V(0.32, 0.12, 0.03), HOUSE);
+                m.rod(
+                    V(0.16, 0.045 * s, 0.32),
+                    V(0.40, 0.055 * s, 0.13),
+                    0.022,
+                    IRON,
+                );
+                m.rod(V(0.17, 0.0, 0.36), V(0.10, 0.17 * s, 0.40), 0.018, DARK);
             }
-            m.taper(
-                V(-0.40, -0.17, 0.12),
-                V(0.50, 0.34, 0.17),
-                [0.05, 0.0, 0.03, 0.03],
-                PLATE,
+            m.rod(V(0.40, -0.035, 0.12), V(0.40, 0.035, 0.12), 0.125, DARK);
+            m.rod(V(0.40, -0.05, 0.12), V(0.40, 0.05, 0.12), 0.055, IRON);
+            m.slab(V(0.30, -0.05, 0.255), V(0.22, 0.10, 0.025), HOUSE);
+            m.ball(V(0.24, 0.0, 0.34), V(0.05, 0.05, 0.05), EMBER);
+            m.slab(
+                V(-0.40, -0.15, 0.14),
+                V(0.30, 0.30, 0.17),
+                RUST.with(Pattern::Bricks(0.05)),
             );
-            // The driver sits in the open behind a slit shield.
-            m.ball(
-                V(0.0, 0.09, 0.36),
-                V(0.06, 0.06, 0.065),
-                mat(0.80, 0.58, 0.42),
-            );
-            m.ball(V(-0.01, 0.09, 0.40), V(0.065, 0.065, 0.045), RUST);
-            // A bonnet with a glowing grille.
+            m.slab(V(-0.415, -0.08, 0.17), V(0.02, 0.16, 0.10), EMBER);
             m.taper(
-                V(0.08, -0.11, 0.12),
-                V(0.34, 0.22, 0.14),
-                [0.0, 0.05, 0.02, 0.02],
+                V(-0.12, -0.09, 0.15),
+                V(0.34, 0.18, 0.15),
+                [0.0, 0.08, 0.02, 0.02],
                 HOUSE,
             );
-            m.slab(V(0.415, -0.07, 0.14), V(0.02, 0.14, 0.08), EMBER);
-            m.slab(V(0.43, -0.28, 0.07), V(0.05, 0.56, 0.06), HAZARD);
-            m.slab(V(0.06, -0.15, 0.27), V(0.03, 0.30, 0.13), PLATE);
-            stack(&mut m, -0.36, 0.10, 0.26, 0.20, 0.04);
-            // An open ring with one light gun.
+            stack(&mut m, -0.34, 0.09, 0.30, 0.20, 0.04);
+            // The rider.
+            m.cone(V(-0.06, 0.0, 0.28), V(-0.04, 0.0, 0.45), 0.075, 0.065, DARK);
+            m.ball(
+                V(-0.03, 0.0, 0.51),
+                V(0.055, 0.055, 0.06),
+                mat(0.80, 0.58, 0.42),
+            );
+            m.ball(V(-0.04, 0.0, 0.55), V(0.065, 0.065, 0.045), HOUSE);
             let mut t = Model::new();
-            t.rod(V(-0.10, 0.0, 0.28), V(-0.10, 0.0, 0.33), 0.13, HOUSE);
-            t.rod(V(-0.10, 0.0, 0.32), V(-0.10, 0.0, 0.335), 0.09, DARK);
-            t.slab(V(-0.06, -0.10, 0.33), V(0.03, 0.20, 0.12), IRON);
+            t.rod(V(-0.27, 0.0, 0.30), V(-0.27, 0.0, 0.60), 0.03, IRON);
+            t.slab(V(-0.29, -0.09, 0.58), V(0.03, 0.18, 0.13), PLATE);
             let mut b = Model::new();
-            b.rod(V(-0.10, 0.0, 0.39), V(0.26, 0.0, 0.40), 0.030, DARK);
+            b.rod(V(-0.30, 0.0, 0.64), V(0.18, 0.0, 0.65), 0.032, DARK);
             return Craft {
                 body: vec![Section::fixed(m)],
                 turret: Some(t),
@@ -756,33 +772,42 @@ fn kiln(id: &str) -> Craft {
             };
         }
         "KIANVIL" => {
-            tracks(&mut m, -0.55, 1.10, 0.36, 0.22, 0.26);
-            m.slab(V(-0.58, -0.30, 0.14), V(1.12, 0.60, 0.20), riveted);
+            tracks(&mut m, -0.58, 1.16, 0.42, 0.25, 0.27);
+            m.slab(V(-0.60, -0.34, 0.14), V(1.16, 0.68, 0.20), riveted);
+            for s in [-1.0, 1.0] {
+                m.slab(V(-0.50, 0.42 * s - 0.13, 0.275), V(0.92, 0.26, 0.03), HOUSE);
+            }
             m.slab(V(-0.32, -0.27, 0.33), V(0.80, 0.54, 0.02), PLATE);
             m.wedge(
-                V(0.42, -0.42, 0.10),
-                V(0.24, 0.84, 0.16),
+                V(0.46, -0.52, 0.10),
+                V(0.24, 1.04, 0.17),
                 0.10,
                 0.02,
                 mat(0.90, 0.70, 0.12).with(Pattern::Hazard(0.16)),
             );
-            m.slab(V(-0.60, -0.26, 0.34), V(0.24, 0.52, 0.10), RUST);
+            m.slab(
+                V(-0.62, -0.30, 0.34),
+                V(0.28, 0.60, 0.13),
+                RUST.with(Pattern::Bricks(0.06)),
+            );
+            m.slab(V(-0.635, -0.20, 0.20), V(0.02, 0.40, 0.09), EMBER);
             stack(&mut m, -0.48, 0.18, 0.40, 0.26, 0.055);
             stack(&mut m, -0.48, -0.18, 0.40, 0.26, 0.055);
             let mut t = Model::new();
             t.taper(
-                V(-0.30, -0.26, 0.35),
-                V(0.56, 0.52, 0.22),
+                V(-0.32, -0.31, 0.35),
+                V(0.60, 0.62, 0.23),
                 [0.04, 0.12, 0.05, 0.05],
                 IRON,
             );
-            t.slab(V(-0.28, -0.27, 0.42), V(0.40, 0.54, 0.09), HOUSE);
+            t.slab(V(-0.30, -0.32, 0.42), V(0.42, 0.64, 0.08), HOUSE);
             t.slab(V(-0.24, -0.20, 0.56), V(0.34, 0.40, 0.035), PLATE);
             t.rod(V(-0.08, 0.10, 0.56), V(-0.08, 0.10, 0.62), 0.08, DARK);
             let mut b = Model::new();
             for s in [-0.13, 0.13] {
-                b.rod(V(0.18, s, 0.45), V(0.70, s, 0.45), 0.055, DARK);
-                b.rod(V(0.66, s, 0.45), V(0.78, s, 0.45), 0.080, IRON);
+                b.rod(V(0.18, s, 0.46), V(0.92, s, 0.47), 0.068, DARK);
+                b.rod(V(0.84, s, 0.47), V(1.00, s, 0.47), 0.100, IRON);
+                b.rod(V(0.34, s, 0.46), V(0.42, s, 0.46), 0.085, HOUSE);
             }
             return Craft {
                 body: vec![Section::fixed(m)],
@@ -803,7 +828,8 @@ fn kiln(id: &str) -> Craft {
             }
             m.slab(V(-0.48, -0.22, 0.15), V(0.62, 0.44, 0.09), riveted);
             m.slab(V(-0.47, -0.21, 0.24), V(0.56, 0.42, 0.02), PLATE);
-            m.slab(V(0.10, -0.19, 0.15), V(0.20, 0.38, 0.27), HOUSE);
+            m.slab(V(0.10, -0.19, 0.15), V(0.20, 0.38, 0.27), RUST);
+            m.slab(V(0.08, -0.21, 0.41), V(0.24, 0.42, 0.03), HOUSE);
             m.slab(V(0.29, -0.15, 0.30), V(0.02, 0.30, 0.09), EMBER);
             m.taper(
                 V(0.28, -0.14, 0.13),
@@ -811,15 +837,25 @@ fn kiln(id: &str) -> Craft {
                 [0.0, 0.05, 0.02, 0.02],
                 IRON,
             );
-            stack(&mut m, 0.18, 0.13, 0.40, 0.24, 0.045);
             m.slab(V(-0.42, 0.215, 0.18), V(0.30, 0.02, 0.07), EMBER);
             m.slab(V(-0.42, -0.235, 0.18), V(0.30, 0.02, 0.07), EMBER);
+            // Four long guns fan out high over the cab from a lattice stand.
             let mut t = Model::new();
-            t.rod(V(0.0, 0.0, 0.24), V(0.0, 0.0, 0.32), 0.14, DARK);
-            t.slab(V(-0.06, -0.24, 0.27), V(0.05, 0.48, 0.24), HOUSE);
-            for s in [-0.19, -0.09, 0.09, 0.19] {
-                t.rod(V(-0.02, s, 0.36), V(0.30, s, 0.66), 0.03, DARK);
-                t.rod(V(0.27, s, 0.63), V(0.32, s, 0.68), 0.045, IRON);
+            t.rod(V(0.0, 0.0, 0.24), V(0.0, 0.0, 0.30), 0.17, DARK);
+            for (x, y) in [(-0.12, -0.12), (-0.12, 0.12), (0.12, -0.12), (0.12, 0.12)] {
+                t.rod(V(x, y, 0.28), V(x * 0.4, y * 0.7, 0.54), 0.022, IRON);
+            }
+            t.slab(V(-0.10, -0.27, 0.50), V(0.14, 0.54, 0.09), HOUSE);
+            t.rod(V(-0.10, -0.24, 0.60), V(-0.10, 0.24, 0.60), 0.07, RUST);
+            for s in [-1.0, 1.0] {
+                for (y, k) in [(0.22, 0.30), (0.09, 0.12)] {
+                    let foot = V(-0.02, y * s, 0.57);
+                    let tip = V(0.32, k * s, 1.02);
+                    t.rod(foot, tip, 0.032, DARK);
+                    let d = (tip - foot).unit();
+                    t.rod(tip - d.times(0.07), tip + d.times(0.03), 0.052, IRON);
+                    t.ball(tip + d.times(0.03), V(0.035, 0.035, 0.035), EMBER);
+                }
             }
             return Craft {
                 body: vec![Section::fixed(m)],
@@ -859,6 +895,18 @@ fn kiln(id: &str) -> Craft {
             );
         }
         "KICRATE" => {
+            // Riveted floats along both sides carry it over water.
+            for s in [-1.0, 1.0] {
+                m.cone(
+                    V(-0.50, 0.31 * s, 0.14),
+                    V(0.36, 0.31 * s, 0.14),
+                    0.085,
+                    0.085,
+                    IRON,
+                );
+                m.ball(V(0.38, 0.31 * s, 0.14), V(0.14, 0.085, 0.085), HOUSE);
+                m.ball(V(-0.50, 0.31 * s, 0.14), V(0.07, 0.085, 0.085), DARK);
+            }
             for x in [-0.42, -0.16, 0.38] {
                 for s in [-0.24, 0.24] {
                     m.rod(V(x, s - 0.05, 0.11), V(x, s + 0.05, 0.11), 0.115, DARK);
@@ -1339,11 +1387,11 @@ fn choir(id: &str) -> Craft {
             );
         }
         "VCTHORN" => {
-            m.ball(V(-0.05, 0.0, 0.22), V(0.36, 0.25, 0.16), shell);
-            m.ball(V(0.32, 0.0, 0.20), V(0.12, 0.12, 0.10), shell);
+            m.ball(V(-0.05, 0.0, 0.22), V(0.36, 0.25, 0.16), CHITIN);
+            m.ball(V(0.32, 0.0, 0.20), V(0.12, 0.12, 0.10), CHITIN);
             m.ball(V(0.41, 0.0, 0.20), V(0.05, 0.06, 0.05), SAP);
             m.ball(V(-0.05, 0.0, 0.18), V(0.38, 0.27, 0.05), HOUSE);
-            crest(&mut m, V(0.30, 0.0, 0.28), V(0.16, 0.0, 0.34), 0.16, 2);
+
             // A fan of quills for the sky.
             let mut t = Model::new();
             t.ball(V(0.0, 0.0, 0.36), V(0.17, 0.17, 0.08), HOUSE);
@@ -1418,6 +1466,16 @@ fn choir(id: &str) -> Craft {
             }
             crest(&mut m, V(0.44, 0.0, 0.34), V(-0.56, 0.0, 0.32), 0.17, 6);
             m.ball(V(0.60, 0.0, 0.16), V(0.11, 0.18, 0.12), LEAF);
+            // Brood pouches along each side: bone lips round a dark hollow,
+            // pale passengers within.
+            for s in [-1.0, 1.0] {
+                for x in [-0.30, -0.02, 0.26] {
+                    let y = 0.31 * s;
+                    m.ball(V(x, y, 0.19), V(0.105, 0.05, 0.115), mat(0.10, 0.05, 0.13));
+                    ring(&mut m, V(x, y * 1.05, 0.19), (X, Z), 0.115, 0.028, BONE);
+                    m.ball(V(x, y * 1.12, 0.17), V(0.05, 0.03, 0.065), SAP);
+                }
+            }
             for s in [-1.0, 1.0] {
                 limb(
                     &mut m,

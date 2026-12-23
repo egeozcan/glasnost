@@ -21,7 +21,7 @@ const SKIN: Mat = mat(0.78, 0.56, 0.42);
 const ROBE: Mat = mat(0.34, 0.20, 0.52);
 const OCHRE: Mat = mat(0.80, 0.58, 0.20);
 const TAN: Mat = mat(0.74, 0.55, 0.34);
-const BONE: Mat = mat(0.88, 0.80, 0.60);
+const BONE: Mat = mat(0.80, 0.72, 0.53);
 const LEAF: Mat = mat(0.26, 0.55, 0.26);
 const SAP: Mat = glow(0.45, 1.0, 0.30);
 
@@ -231,6 +231,9 @@ fn figure(id: &str, pose: Pose) -> Model {
                 g.ball(v(0.0, 0.19 * s, 0.79), 0.085, WHITE);
             }
             helmet(&mut g, WHITE);
+            // A small sun disc between the shoulders.
+            g.rod(v(-0.17, 0.0, 0.66), v(-0.21, 0.0, 0.66), 0.115, WHITE);
+            g.rod(v(-0.20, 0.0, 0.66), v(-0.225, 0.0, 0.66), 0.075, CYAN);
             let (r, _) = g.arms(0.055, WHITE, PALE);
             let e = r + d.times(0.50);
             g.rod(r - d.times(0.14), e, 0.035, WHITE);
@@ -338,12 +341,14 @@ fn figure(id: &str, pose: Pose) -> Model {
             g.flash(e, d, EMBER);
         }
         "KIBOIL" => {
-            g.legs(0.085, SOOT, SOOT);
-            g.cone(v(0.0, 0.0, 0.38), v(0.0, 0.0, 0.80), 0.18, 0.17, SOOT);
+            // A pale leather suit under the iron.
+            const HIDE: Mat = mat(0.58, 0.54, 0.47);
+            g.legs(0.085, HIDE, SOOT);
+            g.cone(v(0.0, 0.0, 0.38), v(0.0, 0.0, 0.80), 0.18, 0.17, HIDE);
             g.rod(v(0.02, 0.0, 0.66), v(0.02, 0.0, 0.76), 0.175, STEEL);
             g.rod(v(0.0, 0.0, 0.52), v(0.0, 0.0, 0.62), 0.19, HOUSE);
             hard_hat(&mut g, STEEL);
-            g.arms(0.070, COAT, SOOT);
+            g.arms(0.070, HIDE, SOOT);
             // A stovepipe as long as a man on the shoulder, a finned rocket
             // showing at its mouth.
             let up = if matches!(pose.arms, Arms::Aim(_)) {
@@ -359,7 +364,7 @@ fn figure(id: &str, pose: Pose) -> Model {
             }
             g.rod(c + d.times(0.10), c + d.times(0.24), 0.12, HOUSE);
             g.cone(c + d.times(0.44), c + d.times(0.72), 0.095, 0.01, HOUSE);
-            if g.pose.flash {
+            if g.pose.flash && g.pose.pitch.abs() < 0.5 {
                 for i in 1..4 {
                     let k = i as f32;
                     g.ball(c - d.times(0.45 + 0.13 * k), 0.06 + 0.03 * k, SAFETY_FIRE);
@@ -689,16 +694,31 @@ fn hound(m: &mut Model, pose: Pose) {
     } else {
         0.0
     };
-    m.ball(V(0.0, 0.0, z(0.40)), V(0.32, 0.15, 0.17), HOUSE);
-    m.ball(V(0.24, 0.0, z(0.45)), V(0.16, 0.16, 0.17), ROBE);
-    m.ball(V(0.42 + lunge, 0.0, z(0.52)), V(0.14, 0.11, 0.11), ROBE);
+    m.ball(V(-0.04, 0.0, z(0.40)), V(0.30, 0.15, 0.17), HOUSE);
+    m.ball(V(0.20, 0.0, z(0.45)), V(0.17, 0.25, 0.19), ROBE);
+    m.ball(V(0.42 + lunge, 0.0, z(0.54)), V(0.15, 0.15, 0.13), ROBE);
+    // A brow of bone and a wide jaw show from ahead.
+    m.ball(V(0.46 + lunge, 0.0, z(0.64)), V(0.10, 0.14, 0.05), BONE);
     for s in [-1.0, 1.0] {
-        m.ball(V(0.50 + lunge, 0.06 * s, z(0.57)), V(0.04, 0.04, 0.04), SAP);
+        m.cone(
+            V(0.14, 0.18 * s, z(0.56)),
+            V(0.02, 0.36 * s, z(0.76)),
+            0.055,
+            0.010,
+            BONE,
+        );
+    }
+    for s in [-1.0, 1.0] {
+        m.ball(
+            V(0.55 + lunge, 0.085 * s, z(0.57)),
+            V(0.045, 0.045, 0.045),
+            SAP,
+        );
         limb(
             m,
             &[
-                V(0.50 + lunge, 0.05 * s, z(0.47)),
-                V(0.66 + lunge, 0.06 * s, z(0.42)),
+                V(0.48 + lunge, 0.13 * s, z(0.47)),
+                V(0.68 + lunge, 0.09 * s, z(0.42)),
             ],
             0.035,
             0.012,

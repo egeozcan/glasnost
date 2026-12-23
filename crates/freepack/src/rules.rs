@@ -3035,7 +3035,11 @@ pub fn art_ini() -> String {
             id,
             "METURR" | "MEFLAKT" | "KITURR" | "KIFLAKT" | "VCTURR" | "VCFLAKT"
         );
-        let _ = writeln!(out, "\n[{id}]\nImage={id}\nVoxel=yes\nRemapable=yes");
+        let _ = writeln!(
+            out,
+            "\n[{id}]\nImage={id}\nVoxel=yes\nRemapable=yes\nShadowIndex={}",
+            crate::voxels::SHADOW_SECTION
+        );
         if !turret && !id.starts_with("CV") {
             let _ = writeln!(out, "Cameo={id}IC");
         }
@@ -3160,7 +3164,7 @@ pub const NAMES: &[(&str, &str)] = &[
     ("MESWIFT", "Swift"),
     ("KIWORKS", "Works Wagon"),
     ("KIHAUL", "Hauler"),
-    ("KIRIVET", "Rivet Tank"),
+    ("KIRIVET", "Rivet Trike"),
     ("KIANVIL", "Anvil"),
     ("KIRATTLE", "Rattler"),
     ("KITHUMP", "Thumper"),

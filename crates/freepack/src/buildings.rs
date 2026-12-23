@@ -2073,7 +2073,7 @@ impl Civil {
                 m.slab(
                     V(0.2, 0.2, 0.04),
                     V(1.5, 1.2, 0.6),
-                    mat(0.62, 0.46, 0.30).with(Pattern::Bricks(0.08)),
+                    mat(0.70, 0.69, 0.64).with(Pattern::Ribs(0.14)),
                 );
                 m.wedge(
                     V(0.16, 0.16, 0.64),

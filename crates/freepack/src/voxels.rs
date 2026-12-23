@@ -81,14 +81,10 @@ fn limb(model: &Model, number: usize) -> Option<Limb> {
         )
     };
     let at = |x: i32, y: i32, z: i32| ((z * n[1] + y) * n[0] + x) as usize;
-    let mut full = vec![false; (n[0] * n[1] * n[2]) as usize];
-    for z in 0..n[2] {
-        for y in 0..n[1] {
-            for x in 0..n[0] {
-                full[at(x, y, z)] = model.sample(point(x, y, z)).is_some();
-            }
-        }
-    }
+    let owner = model.owners(point(0, 0, 0), cell, n);
+    let full: Vec<bool> = owner.iter().map(|&o| o > 0).collect();
+    // Neighbours share their share of open sky.
+    let mut sky = vec![f32::NAN; full.len()];
     let solid = |x: i32, y: i32, z: i32| {
         (0..n[0]).contains(&x)
             && (0..n[1]).contains(&y)
@@ -118,9 +114,7 @@ fn limb(model: &Model, number: usize) -> Option<Limb> {
                     continue;
                 }
                 let p = point(x, y, z);
-                let Some((m, nn)) = model.sample(p) else {
-                    continue;
-                };
+                let (m, nn) = model.owned(owner[at(x, y, z)], p);
                 // Average the surface's own normal with the open directions,
                 // which keeps thin parts lit.
                 let mut o = V(0.0, 0.0, 0.0);
@@ -137,7 +131,11 @@ fn limb(model: &Model, number: usize) -> Option<Limb> {
                     .fold((0, f32::MIN), |b, v| if v.1 > b.1 { v } else { b })
                     .0;
                 let (tone, _) = m.detail(p, nn);
-                let open = model.open(&rounds, p, nn);
+                let block = &mut sky[at(x / 2, y / 2, z / 2)];
+                if block.is_nan() {
+                    *block = model.open(&rounds, p, nn);
+                }
+                let open = *block;
                 let tone = tone
                     * (0.62 + 0.42 * open)
                     * relief(&solid, x, y, z)
@@ -264,13 +262,103 @@ fn name(s: &str) -> [u8; 16] {
     out
 }
 
-/// The model file and its animation file.
-pub fn files(sections: &[Section]) -> (Vec<u8>, Vec<u8>) {
-    let limbs: Vec<(Limb, &Section)> = sections
+/// A section over the same box as `l` with one voxel for each model unit. It
+/// holds a single voxel, a copy of one that `l` shows in the same place.
+fn plain(l: &Limb) -> Option<Limb> {
+    let size = l.size.map(|v| (f32::from(v) / FINE).round().max(1.0) as u8);
+    let v = l.voxels.get(l.voxels.len() / 2)?;
+    let down = |v: u8, n: u8| ((f32::from(v) / FINE) as u8).min(n - 1);
+    let voxels = vec![Voxel {
+        x: down(v.x, size[0]),
+        y: down(v.y, size[1]),
+        z: down(v.z, size[2]),
+        ..*v
+    }];
+    Some(Limb {
+        name: name("size").to_vec(),
+        size,
+        columns: column_bytes(&voxels, size),
+        voxels,
+        ..l.clone()
+    })
+}
+
+/// The section that casts the shadow, as the art settings name it.
+// spec: S-0105 Import mapping (`ShadowIndex`)
+pub const SHADOW_SECTION: usize = 1;
+
+/// A flat sheet on the ground under all of `limbs`, a little wider than they
+/// are. Its columns are present but hold no voxel: they mark the shadow and
+/// show nothing themselves.
+// spec: S-0105 claim 30 (the shadow is the footprint of one section, by its present columns)
+fn shade(limbs: &[&Limb]) -> Option<Limb> {
+    const WIDER: i32 = 4;
+    let first = limbs.first()?;
+    // The columns that hold anything, in model units.
+    let mut feet = std::collections::BTreeSet::new();
+    let mut floor = f32::MAX;
+    for l in limbs {
+        let lo = l.min.map(|v| v.get());
+        floor = floor.min(lo[2]);
+        for v in &l.voxels {
+            let at = |lo: f32, v: u8| (lo + f32::from(v) / FINE).floor() as i32;
+            feet.insert((at(lo[0], v.x), at(lo[1], v.y)));
+        }
+    }
+    let x = feet.iter().map(|p| p.0);
+    let y = feet.iter().map(|p| p.1);
+    let lo = [x.clone().min()? - WIDER, y.clone().min()? - WIDER];
+    let hi = [x.max()? + WIDER + 1, y.max()? + WIDER + 1];
+    let size = [0, 1].map(|a| (hi[a] - lo[a]).min(250) as u8);
+    let mut columns = Vec::new();
+    for y in 0..size[1] {
+        for x in 0..size[0] {
+            let (cx, cy) = (lo[0] + i32::from(x), lo[1] + i32::from(y));
+            let near = (-WIDER..=WIDER).any(|j| {
+                (-WIDER..=WIDER)
+                    .any(|i| i * i + j * j <= WIDER * WIDER && feet.contains(&(cx + i, cy + j)))
+            });
+            columns.push(near.then(|| vec![1, 0, 0]));
+        }
+    }
+    let size = [size[0], size[1], 1];
+    let f = |v: i32| F32Bits::new(v as f32);
+    Some(Limb {
+        name: name("shade").to_vec(),
+        min: [f(lo[0]), f(lo[1]), F32Bits::new(floor)],
+        max: [
+            f(lo[0] + i32::from(size[0])),
+            f(lo[1] + i32::from(size[1])),
+            F32Bits::new(floor + 1.0),
+        ],
+        size,
+        columns,
+        voxels: Vec::new(),
+        ..(*first).clone()
+    })
+}
+
+/// The model file and its animation file. A `body` gets the two sections that
+/// set its rocking and its shadow.
+pub fn files(sections: &[Section], body: bool) -> (Vec<u8>, Vec<u8>) {
+    let still = Section::fixed(Model::new());
+    let mut limbs: Vec<(Limb, &Section)> = sections
         .iter()
         .enumerate()
         .filter_map(|(i, s)| Some((limb(&s.model, i)?, s)))
         .collect();
+    // A body rocks by the grid size of its first section, a voxel for a model
+    // unit, so a section of that size leads the fine ones.
+    // spec: S-0504 F5 (rocking size from the first section's grid)
+    let fine: Vec<&Limb> = limbs.iter().map(|(l, _)| l).collect();
+    let sheet = shade(&fine).map(|l| (l, &still));
+    let first = limbs.first().and_then(|(l, s)| Some((plain(l)?, *s)));
+    if let (true, Some(first), Some(sheet)) = (body, first, sheet) {
+        limbs.splice(0..0, [first, sheet]);
+    }
+    for (i, (l, _)) in limbs.iter_mut().enumerate() {
+        l.number = i as u32;
+    }
     let moving = limbs.iter().any(|(_, s)| s.swing != 0.0 || s.lift != 0.0);
     let frames = if moving { STEPS } else { 1 };
     let mut matrices = Vec::new();
@@ -332,11 +420,11 @@ impl Craft {
     /// Its files: suffix (`""`, `"TUR"`, `"BARL"`), model and animation.
     pub fn files(&self) -> Vec<(&'static str, Vec<u8>, Vec<u8>)> {
         let mut out = Vec::new();
-        let (v, h) = files(&self.body);
+        let (v, h) = files(&self.body, true);
         out.push(("", v, h));
         for (suffix, m) in [("TUR", &self.turret), ("BARL", &self.barrel)] {
             if let Some(m) = m {
-                let (v, h) = files(&[Section::fixed(m.clone())]);
+                let (v, h) = files(&[Section::fixed(m.clone())], false);
                 out.push((suffix, v, h));
             }
         }
@@ -354,5 +442,36 @@ impl Craft {
             m.add(t);
         }
         m.mirror_y()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::solid::mat;
+
+    /// A body rocks by its real size and casts a shadow wider than itself.
+    // spec: S-0504 F5 (rocking size); S-0105 claim 30 (shadow footprint)
+    #[test]
+    fn bodies_lead_with_size_and_shadow() {
+        let mut m = Model::new();
+        m.slab(V(-0.5, -0.25, 0.0), V(1.0, 0.5, 0.3), mat(0.5, 0.5, 0.5));
+        let craft = Craft {
+            body: vec![Section::fixed(m.clone())],
+            turret: Some(m),
+            barrel: None,
+        };
+        let files = craft.files();
+        let body = Vxl::parse(&files[0].1).unwrap();
+        let [size, shade, hull] = &body.limbs[..] else {
+            panic!("{} sections", body.limbs.len());
+        };
+        assert!((i32::from(size.size[0]) - UNITS as i32).abs() <= 3);
+        assert_eq!((size.min, size.max), (hull.min, hull.max));
+        assert_eq!(body.limbs[SHADOW_SECTION].name, shade.name);
+        assert!(shade.voxels.is_empty());
+        let marked = shade.columns.iter().flatten().count() as f32;
+        assert!(marked > UNITS * UNITS * 0.5);
+        assert_eq!(Vxl::parse(&files[1].1).unwrap().limbs.len(), 1);
     }
 }

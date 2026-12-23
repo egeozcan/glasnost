@@ -294,6 +294,19 @@ impl Theater {
         }
     }
 
+    /// Water of a depth from 0 at the shore to 2 far out.
+    fn sea(self, u: f32, v: f32, k: i32, depth: f32) -> Rgb {
+        let shallow = match self {
+            Theater::Snow => [0.44, 0.66, 0.76],
+            Theater::Desert => [0.42, 0.76, 0.70],
+            Theater::Lunar => [0.36, 0.80, 0.78],
+            Theater::Urban | Theater::NewUrban => [0.34, 0.52, 0.56],
+            Theater::Temperate => [0.32, 0.62, 0.68],
+        };
+        let c = mix(self.water(u, v, k), shallow, 0.34 * (1.0 - depth).max(0.0));
+        scale(c, 1.04 - 0.15 * depth)
+    }
+
     /// The colour of open water at a point of a cell.
     fn water(self, u: f32, v: f32, k: i32) -> Rgb {
         let wave = ((u * 2.0 + v * 1.0) * TAU + 2.6 * (wrap(u, v, 3, 61) - 0.5)).sin() * 0.5
@@ -320,6 +333,14 @@ impl Theater {
             c
         }
     }
+}
+
+/// The level at a point of a cell from those at its corners: north, east,
+/// south and west on the screen.
+fn blend(l: [f32; 4], u: f32, v: f32) -> f32 {
+    let s = |t: f32| t * t * (3.0 - 2.0 * t);
+    let (u, v) = (s(u), s(v));
+    (l[0] * (1.0 - u) + l[1] * u) * (1.0 - v) + (l[3] * (1.0 - u) + l[2] * u) * v
 }
 
 /// Paving: darker joints between `n` slabs a side.
@@ -434,7 +455,7 @@ fn tile(shape: usize, land: u8, paint: &dyn Fn(f32, f32) -> Rgb) -> Vec<u8> {
             let away = (zx + zy).clamp(0.0, 1.0);
             let lean = normal.dot(s) - flat;
             let light = 1.0
-                + 0.50
+                + 0.62
                     * if lean < 0.0 {
                         lean * (1.0 - 0.75 * away)
                     } else {
@@ -553,7 +574,7 @@ mod land {
 
 /// The tilesets in their order: name, file stem, tiles, role key, and
 /// whether ore may grow and the ground may take ramps.
-pub const SETS: [(&str, &str, usize, &str, bool); 15] = [
+pub const SETS: [(&str, &str, usize, &str, bool); 20] = [
     ("Ground", "clr", 1, "ClearTile", true),
     ("Slopes", "ramp", 20, "RampBase", false),
     ("Slope edges", "rmps", 12, "RampSmooth", false),
@@ -569,6 +590,11 @@ pub const SETS: [(&str, &str, usize, &str, bool); 15] = [
     ("Shores", "shr", 42, "ShorePieces", false),
     ("Outcrops", "out", 4, "", false),
     ("Road marks", "mrk", 2, "", false),
+    ("Ground tones", "ton", 81, "", true),
+    ("Water depths", "dep", 81, "", false),
+    ("Rough patches", "rgm", 16, "", true),
+    ("Bare patches", "sdm", 16, "", true),
+    ("Growth patches", "gnm", 16, "", true),
 ];
 
 /// The number of a set's first tile.
@@ -719,6 +745,73 @@ pub fn tiles(th: Theater) -> Vec<(String, Vec<u8>)> {
             tile(0, land::WATER, &|u, v| th.water(u, v, i as i32)),
         );
     }
+    // Ground in three tones and water in three depths, given at the corners
+    // of a cell and blended between them, so that neither shows its cells.
+    for i in 0..81usize {
+        let level = [i % 3, i / 3 % 3, i / 9 % 3, i / 27].map(|l| l as f32);
+        for k in 0..if i % 40 == 0 { 4 } else { 2 } {
+            put(
+                "ton",
+                i + 1,
+                k,
+                tile(0, land::CLEAR, &|u, v| {
+                    let c = th.ground(Clear, u, v, k as i32 + 1);
+                    scale(c, 1.0 + 0.115 * (blend(level, u, v) - 1.0))
+                }),
+            );
+            put(
+                "dep",
+                i + 1,
+                k,
+                tile(0, land::WATER, &|u, v| {
+                    th.sea(u, v, (i + 5 * k) as i32, blend(level, u, v))
+                }),
+            );
+        }
+    }
+    // Patches of other ground by the corners that lie in them.
+    for (kind, stem, code) in [
+        (Rough, "rgm", land::ROUGH),
+        (Sand, "sdm", land::CLEAR),
+        (Green, "gnm", land::CLEAR),
+    ] {
+        let hard = th == Theater::NewUrban && kind != Rough;
+        for m in 0..16usize {
+            let level = [0, 1, 2, 3].map(|c| if m & (1 << c) != 0 { 1.0 } else { 0.0 });
+            for k in 0..if hard { 1 } else { 4 } {
+                let paint = |u: f32, v: f32| {
+                    let f = blend(level, u, v);
+                    let a = th.ground(Clear, u, v, 0);
+                    let b = th.ground(kind, u, v, k);
+                    if hard {
+                        return if f < 0.40 {
+                            a
+                        } else if f < 0.43 || (0.52..0.55).contains(&f) {
+                            scale(b, 0.66)
+                        } else if f < 0.52 {
+                            scale([0.62, 0.60, 0.56], 0.95 + 0.2 * grain(u, v, 3))
+                        } else {
+                            b
+                        };
+                    }
+                    // Big lobes, then tufts; still at the corners themselves.
+                    let own = (wrap(u, v, 3, 95 + 7 * k) - 0.5) * inside(u, v);
+                    let n = 0.55 * (wrap(u, v, 3, 87) - 0.5)
+                        + 0.75 * own
+                        + 0.65 * (wrap(u, v, 9, 88) - 0.5)
+                        + 0.60 * (wrap(u, v, 22, 89) - 0.5);
+                    let free = (4.0 * f * (1.0 - f)).max(0.0).sqrt();
+                    mix(a, mix(a, b, 0.86), (f - 0.5 + n * free) * 2.6 + 0.5)
+                };
+                let code = if m.count_ones() > 1 {
+                    code
+                } else {
+                    land::CLEAR
+                };
+                put(stem, m + 1, k as usize, tile(0, code, &paint));
+            }
+        }
+    }
     for i in 0..42 {
         let (m, k) = (i / 3 + 1, i % 3);
         let wet = |c: usize| if m & (1 << c) != 0 { 1.0f32 } else { 0.0 };
@@ -736,7 +829,7 @@ pub fn tiles(th: Theater) -> Vec<(String, Vec<u8>)> {
             };
             let sand = scale(beach, 1.0 + 0.4 * grain(u, v, 33));
             let foam = [0.88, 0.95, 0.97];
-            let water = th.water(u, v, 0);
+            let water = th.sea(u, v, 0, 0.0);
             if f > 0.62 {
                 mix(
                     mix(water, [0.45, 0.72, 0.72], 0.45),

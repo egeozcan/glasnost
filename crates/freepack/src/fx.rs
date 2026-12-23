@@ -97,27 +97,60 @@ fn blast(r: f32, frames: usize, seed: i32, heat: Heat) -> Vec<Picture> {
                     }
                 }
                 let n = wisps(x * r, y * r - 14.0 * t, 5.0 + r * 0.10, seed);
-                let body = best.sqrt() * 1.25 - 0.55 * (1.0 - n) - (t - 0.45).max(0.0) * 1.55;
-                if body <= 0.10 {
-                    // Sparks fly ahead of the blast.
-                    let a = y.atan2(x);
-                    let ray = ((a / TAU * 23.0).floor()) as i32;
-                    let d = (x * x + y * y).sqrt();
-                    let reach = (0.55 + 0.75 * noise(ray, seed, 6)) * grow * 1.25;
-                    let near = (d - reach).abs() < 0.045
-                        && ((a / TAU * 23.0).fract() - 0.5).abs() < 0.10 / d.max(0.2) * 0.5;
-                    return (near && t < 0.7 && noise(ray, seed, 7) > 0.4)
-                        .then_some(Dot::Lamp(heat.2));
+                let fine = wisps(x * r + 90.0, y * r - 20.0 * t, 2.6 + r * 0.03, seed + 5);
+                // The cloud tears open as it thins.
+                let tear = (t - 0.40).max(0.0);
+                let body = best.sqrt() * 1.25
+                    - 0.60 * (1.0 - n)
+                    - 0.30 * (1.0 - fine)
+                    - tear * (1.0 + 1.1 * (1.0 - fine));
+                if body <= 0.08 {
+                    // Splinters fly ahead of the blast, burning at the tip
+                    // and trailing smoke, and drop as they slow.
+                    let mut out = None;
+                    for i in 0..(7 + (r / 6.0) as i32) {
+                        let q = |k: i32| noise(i, seed, 20 + k);
+                        let a = q(0) * TAU;
+                        let far = (0.9 + 0.75 * q(1)) * (1.0 - (1.0 - t).powf(2.2));
+                        let (dx, dy) = (a.cos(), a.sin() * 0.75 - 0.35);
+                        let drop = 0.55 * t * t * q(2);
+                        let along = (x * dx + (y - drop) * dy) / (dx * dx + dy * dy);
+                        if along > far || along < far * 0.35 || t > 0.72 {
+                            continue;
+                        }
+                        let off =
+                            ((x - dx * along).powi(2) + (y - drop - dy * along).powi(2)).sqrt();
+                        let k = (along - far * 0.35) / (far * 0.65).max(0.01);
+                        if off * r < 0.45 + 1.1 * k * (1.0 - t) {
+                            out = Some(if k > 0.80 {
+                                Dot::Lamp(heat.2)
+                            } else if k > 0.5 && t < 0.45 {
+                                Dot::Tone(heat.0, 0.35 + 0.6 * k)
+                            } else {
+                                Dot::Tone(heat.1, 0.40)
+                            });
+                        }
+                    }
+                    return out;
                 }
-                let hot = body * 1.35 + 0.95 - t * 2.35 + 0.25 * (n - 0.5);
-                if hot > 1.35 && t < 0.35 {
+                // Hot in the middle of each lobe and in the folds, cooling
+                // from the rim inward.
+                let hot =
+                    1.30 - 2.25 * t + 0.62 * (body - 0.45) + 0.95 * (n - 0.5) + 0.45 * (fine - 0.5);
+                if hot > 1.42 && t < 0.35 {
                     Some(Dot::Lamp(0))
-                } else if hot > 0.25 {
-                    Some(Dot::Tone(heat.0, hot.min(1.25) * 0.86))
+                } else if heat.2 == FROST.2 && hot > 0.78 {
+                    Some(Dot::Lamp(heat.2))
+                } else if hot > 0.22 {
+                    Some(Dot::Tone(heat.0, (0.10 + 0.72 * hot).min(1.08)))
                 } else {
+                    // Smoke, lit from above, glowing where it is still thin.
+                    let rim = (0.30 - body).max(0.0);
                     Some(Dot::Tone(
                         heat.1,
-                        (0.12 + 0.34 * lit + 0.26 * (n - 0.4)) * (1.0 + 0.25 * t),
+                        (0.10 + 0.42 * lit + 0.40 * (n - 0.4) + 0.25 * (fine - 0.5))
+                            * (1.0 + 0.35 * t)
+                            + 0.4 * rim,
                     ))
                 }
             })
@@ -586,7 +619,7 @@ fn cloud(seed: i32) -> Vec<Picture> {
                         18.0 * q(5) - 30.0 * q(2) * (1.0 - ((i as f32 - 4.0) / 5.0).abs()),
                     );
                     let r = 23.0 + 15.0 * q(3);
-                    let e = 1.0 - (((x - cx) / r).powi(2) + ((y - cy) / (r * 0.78)).powi(2)).sqrt();
+                    let e = 1.0 - (((x - cx) / r).powi(2) + ((y - cy) / (r * 0.98)).powi(2)).sqrt();
                     if e > v {
                         v = e;
                         top = (-(y - cy) * 0.9 + (cx - x) * 0.35) / r;
@@ -738,7 +771,9 @@ fn chorus(second: bool) -> Vec<Picture> {
                     (t * 2.5 - 0.3).clamp(0.0, 1.0)
                 };
                 let flow = wisps(x * 2.2, y * 0.6 + 120.0 * t, 8.0, 4);
-                let pillar = if y < 4.0 {
+                // It stands on the ground with a rounded, soft foot.
+                let side = (1.0 - (x / (girth * 1.15).max(0.5)).powi(2)).max(0.0);
+                let pillar = if y < 9.0 * side.sqrt() + 5.0 * (q - 0.5) {
                     (1.0 - ((x - sway * 0.4) / girth.max(0.5)).powi(2))
                         * fade
                         * (0.62 + 0.75 * flow)
@@ -825,7 +860,7 @@ fn debris(kind: i32) -> Vec<Picture> {
 
 /// A death: a figure and what happens to it.
 fn death(kind: &str) -> Vec<Picture> {
-    let lens = Lens::centred(56, 72);
+    let lens = Lens::centred(64, 104);
     let one = |t: f32, facing: usize, seed: i32| {
         let p = lens.body(&infantry::victim(kind, t, facing));
         let (w, h) = (p.w, p.h);

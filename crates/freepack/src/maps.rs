@@ -148,6 +148,13 @@ pub const MAPS: [Plan; 8] = [
     },
 ];
 
+/// Levels at the corner points of the cells.
+struct Shades {
+    kind: Vec<Ground>,
+    tone: Vec<u8>,
+    depth: Vec<u8>,
+}
+
 /// A generated battlefield.
 #[derive(Clone, Debug)]
 pub struct Field {
@@ -523,11 +530,11 @@ impl Field {
                 let e = |w: f32, k: i32| self.plan.even(x, y, w, k);
                 let g = if road[self.at(x, y)] {
                     Ground::Pave
-                } else if e(6.0, 31) > 0.66 {
+                } else if e(6.0, 31) > 0.62 {
                     Ground::Rough
-                } else if e(8.0, 32) > 0.68 {
+                } else if e(8.0, 32) > 0.63 {
                     Ground::Sand
-                } else if e(7.0, 33) > 0.66 {
+                } else if e(7.0, 33) > 0.62 {
                     Ground::Green
                 } else {
                     Ground::Clear
@@ -797,8 +804,70 @@ impl Field {
         }
     }
 
+    /// The corner levels that [`Field::tile`] blends: the ground kind, the
+    /// tone and the depth of the water at each corner point.
+    fn shades(&self) -> Shades {
+        let n = self.side;
+        let around =
+            |x: i32, y: i32| [(-1, -1), (0, -1), (0, 0), (-1, 0)].map(|(i, j)| (x + i, y + j));
+        let within = |(x, y): (i32, i32)| x >= 0 && y >= 0 && x < n - 1 && y < n - 1;
+        // Plain cells: flat, dry and unpaved.
+        let plain = |c: (i32, i32)| {
+            within(c) && self.open(c.0, c.1) && self.ground[self.at(c.0, c.1)] != Ground::Pave
+        };
+        let mut kind = self.ground.clone();
+        for y in 0..n {
+            for x in 0..n {
+                if !around(x, y).into_iter().all(plain) {
+                    kind[self.at(x, y)] = Ground::Clear;
+                }
+            }
+        }
+        // A cell blends one kind into plain ground, never two into each other.
+        for y in 0..n - 1 {
+            for x in 0..n - 1 {
+                let c = self.corners(x, y);
+                let first = c.iter().map(|&i| kind[i]).find(|&k| k != Ground::Clear);
+                for i in c {
+                    if Some(kind[i]) != first {
+                        kind[i] = Ground::Clear;
+                    }
+                }
+            }
+        }
+        let mut tone = vec![1u8; kind.len()];
+        let mut depth = vec![0u8; kind.len()];
+        for y in 0..n {
+            for x in 0..n {
+                let even = around(x, y).into_iter().all(|c| {
+                    plain(c)
+                        && self
+                            .corners(c.0, c.1)
+                            .iter()
+                            .all(|&i| kind[i] == Ground::Clear)
+                });
+                let e = self.plan.even(x, y, 5.0, 35);
+                if even && e < 0.40 {
+                    tone[self.at(x, y)] = 0;
+                } else if even && e > 0.60 {
+                    tone[self.at(x, y)] = 2;
+                }
+                let wet = |r: i32| {
+                    square(r).all(|(i, j)| {
+                        let (a, b) = (x + i, y + j);
+                        a < 0 || b < 0 || a >= n || b >= n || self.wet[self.at(a, b)]
+                    })
+                };
+                depth[self.at(x, y)] = u8::from(wet(1)) + u8::from(wet(3));
+            }
+        }
+        Shades { kind, tone, depth }
+    }
+
     /// The tile and level of a cell.
-    fn tile(&self, x: i32, y: i32) -> (i32, u8) {
+    fn tile(&self, shades: &Shades, x: i32, y: i32) -> (i32, u8) {
+        let three =
+            |l: &[u8], c: [usize; 4]| c.iter().rev().fold(0, |n, &i| 3 * n + i32::from(l[i]));
         let c = self.corners(x, y);
         let h = c.map(|i| self.heights[i]);
         let low = *h.iter().min().unwrap_or(&0);
@@ -816,19 +885,41 @@ impl Field {
             .sum();
         let k = (x * 7 + y * 13) as usize;
         if m == 15 {
-            return (terrain::first("wat") + (k % 14) as i32, low);
+            return (terrain::first("dep") + three(&shades.depth, c), low);
         }
         if m > 0 {
             return (terrain::first("shr") + ((m - 1) * 3 + k % 3) as i32, low);
         }
         let kind = self.ground[c[0]];
-        let stem = match kind {
-            Ground::Clear => return (terrain::first("clr"), low),
-            Ground::Rough => "rgh",
-            Ground::Sand => "snd",
-            Ground::Green => "grn",
-            Ground::Pave => "pav",
-        };
+        if kind != Ground::Pave {
+            let patch = c
+                .iter()
+                .map(|&i| shades.kind[i])
+                .find(|&k| k != Ground::Clear);
+            let stem = match patch {
+                Some(Ground::Rough) => "rgm",
+                Some(Ground::Sand) => "sdm",
+                Some(Ground::Green) => "gnm",
+                _ => {
+                    let t = three(&shades.tone, c);
+                    // Even ground has the most variants.
+                    let plain = t == 40;
+                    let tile = if plain {
+                        terrain::first("clr")
+                    } else {
+                        terrain::first("ton") + t
+                    };
+                    return (tile, low);
+                }
+            };
+            let m: usize = c
+                .iter()
+                .enumerate()
+                .map(|(i, &k)| usize::from(shades.kind[k] != Ground::Clear) << i)
+                .sum();
+            return (terrain::first(stem) + m as i32, low);
+        }
+        let stem = "pav";
         let out = |i: i32, j: i32| {
             let (a, b) = (x + i, y + j);
             a < 0 || b < 0 || a >= self.side || b >= self.side || self.ground[self.at(a, b)] != kind
@@ -850,10 +941,11 @@ impl Field {
         let plan = self.plan;
         let (w, h) = plan.size;
         let mut records = Vec::new();
+        let shades = self.shades();
         for y in 0..self.side - 1 {
             for x in 0..self.side - 1 {
                 if plan.legal(x, y) {
-                    let (tile, level) = self.tile(x, y);
+                    let (tile, level) = self.tile(&shades, x, y);
                     records.push(Record {
                         x: x as u16,
                         y: y as u16,

@@ -598,6 +598,36 @@ impl Model {
         })
     }
 
+    /// The part that owns each point of a grid, counted from 1, or 0 for
+    /// none. Point (0, 0, 0) is at `from` and the points are `cell` apart.
+    pub fn owners(&self, from: V, cell: f32, n: [i32; 3]) -> Vec<u16> {
+        let mut out = vec![0u16; (n[0] * n[1] * n[2]) as usize];
+        for (i, (s, _)) in self.parts.iter().enumerate() {
+            let (lo, hi) = s.bounds();
+            let range = |lo: f32, hi: f32, from: f32, n: i32| {
+                let k = |v: f32| ((v - from) / cell).floor() as i32;
+                (k(lo) - 1).max(0)..(k(hi) + 2).min(n)
+            };
+            for z in range(lo.2, hi.2, from.2, n[2]) {
+                for y in range(lo.1, hi.1, from.1, n[1]) {
+                    for x in range(lo.0, hi.0, from.0, n[0]) {
+                        let p = from + V(x as f32, y as f32, z as f32).times(cell);
+                        if s.holds(p) {
+                            out[((z * n[1] + y) * n[0] + x) as usize] = i as u16 + 1;
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// The material of part `owner` of [`Model::owners`] and its normal at `p`.
+    pub fn owned(&self, owner: u16, p: V) -> (Mat, V) {
+        let (s, m) = &self.parts[usize::from(owner) - 1];
+        (*m, s.normal(p))
+    }
+
     /// The material and surface normal at `p`, if a part holds it. Later
     /// parts lie on top of earlier ones.
     pub fn sample(&self, p: V) -> Option<(Mat, V)> {
