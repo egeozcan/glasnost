@@ -392,6 +392,8 @@ impl Shape {
 #[derive(Clone, Debug, Default)]
 pub struct Model {
     parts: Vec<(Shape, Mat)>,
+    /// Where smoke or spores rise, with their strength.
+    pub vents: Vec<(V, f32)>,
 }
 
 impl Model {
@@ -435,6 +437,12 @@ impl Model {
         self.put(Shape::Hull(planes), m)
     }
 
+    /// A place where smoke or spores rise.
+    pub fn vent(&mut self, at: V, strength: f32) -> &mut Self {
+        self.vents.push((at, strength));
+        self
+    }
+
     /// A cylinder or cone between two points.
     pub fn cone(&mut self, from: V, to: V, r0: f32, r1: f32, m: Mat) -> &mut Self {
         let a = to - from;
@@ -455,6 +463,7 @@ impl Model {
     /// Adds another model's parts.
     pub fn add(&mut self, o: &Model) -> &mut Self {
         self.parts.extend(o.parts.iter().cloned());
+        self.vents.extend(&o.vents);
         self
     }
 
@@ -471,7 +480,9 @@ impl Model {
     }
     /// Moved.
     pub fn at(&self, by: V) -> Model {
-        self.each(|s| s.shift(by))
+        let mut out = self.each(|s| s.shift(by));
+        out.vents.iter_mut().for_each(|v| v.0 = v.0 + by);
+        out
     }
     /// Scaled about the origin.
     pub fn scale(&self, k: f32) -> Model {
@@ -521,6 +532,13 @@ impl Model {
             .collect()
     }
 
+    /// The boxes of its lamps with their colours.
+    fn lamps(&self) -> Vec<(V, V, Rgb)> {
+        let lit = self.parts.iter().filter(|p| p.1.glow);
+        lit.map(|(s, m)| (s.bounds().0, s.bounds().1, m.rgb))
+            .collect()
+    }
+
     /// Whether any part blocks the ray toward `d`.
     fn blocked(&self, balls: &[(V, f32)], o: V, d: V) -> bool {
         self.parts.iter().zip(balls).any(|((s, _), &(c, r))| {
@@ -550,6 +568,37 @@ impl Model {
             .find(|(s, _)| s.holds(p))
             .map(|(s, m)| (*m, s.normal(p)))
     }
+}
+
+/// The light that lamps throw on a surface at `p` facing `n`.
+fn shine(lamps: &[(V, V, Rgb)], p: V, n: V) -> Rgb {
+    const REACH: f32 = 0.42;
+    let mut out = [0.0f32; 3];
+    for (lo, hi, c) in lamps {
+        let near = V(
+            p.0.clamp(lo.0, hi.0),
+            p.1.clamp(lo.1, hi.1),
+            p.2.clamp(lo.2, hi.2),
+        );
+        let to = near - p;
+        let d = to.len();
+        if d >= REACH {
+            continue;
+        }
+        let size = (*hi - *lo).len().min(0.5);
+        let facing = if d > 0.01 { to.dot(n) / d } else { 0.5 };
+        // Green light would only grey the Choir's violet.
+        let tame = if c[1] > c[0] && c[1] > 2.0 * c[2] {
+            0.35
+        } else {
+            1.0
+        };
+        let k = tame * (1.0 - d / REACH).powi(2) * (0.35 + 0.65 * facing.max(0.0)) * size * 2.0;
+        for i in 0..3 {
+            out[i] = out[i].max(c[i] * k);
+        }
+    }
+    out
 }
 
 /// A cheap repeatable noise value from 0 to 1.
@@ -764,6 +813,14 @@ impl Lens {
         V((u + v) / 2.0, (v - u) / 2.0, 0.0)
     }
 
+    /// The pixel that shows a point.
+    pub fn spot(&self, p: V) -> (f32, f32) {
+        (
+            self.ox + 30.0 * self.zoom * (p.0 - p.1),
+            self.oy + self.zoom * (15.0 * (p.0 + p.1) - Z_PIXELS * p.2),
+        )
+    }
+
     /// The parts that may show in each block of [`BLOCK`] pixels, row by
     /// row, seen along `eye`, or cast down along `sun` for a shadow.
     fn blocks(&self, model: &Model, along: V) -> Vec<Vec<u16>> {
@@ -806,13 +863,15 @@ impl Lens {
         let mut out = Picture::new(self.w, self.h);
         let n = self.samples;
         let (blocks, balls) = (self.blocks(model, eye), model.balls());
+        let lamps = model.lamps();
         for y in 0..self.h {
             for x in 0..self.w {
                 let among = &blocks[(y / BLOCK * (self.w / BLOCK + 1) + x / BLOCK) as usize];
                 if among.is_empty() {
                     continue;
                 }
-                let (mut sum, mut hits, mut house, mut lamp) = ([0.0f32; 3], 0, 0, None);
+                let (mut sum, mut hits, mut house) = ([0.0f32; 3], 0, 0);
+                let mut lamp: Option<(Rgb, f32, f32)> = None;
                 for j in 0..n {
                     for i in 0..n {
                         let at = |p: i32, k: i32| p as f32 + (k as f32 + 0.5) / n as f32;
@@ -826,7 +885,14 @@ impl Lens {
                         }
                         hits += 1;
                         if m.glow {
-                            lamp = Some(m.rgb);
+                            // Hot in the middle and cooler toward the rim,
+                            // with slow swirls.
+                            let u = (p.0 - p.1) / 0.15;
+                            let swirl = smooth(u, (p.0 + p.1 + p.2 * 2.0) / 0.22, 31);
+                            let t =
+                                0.28 + 0.62 * nn.dot(eye).max(0.0).powf(1.6) + 0.50 * (swirl - 0.5);
+                            let (_, all, n) = lamp.unwrap_or((m.rgb, 0.0, 0.0));
+                            lamp = Some((m.rgb, all + t, n + 1.0));
                             sum = [0, 1, 2].map(|k| sum[k] + m.rgb[k]);
                             continue;
                         }
@@ -850,7 +916,10 @@ impl Lens {
                         house += i32::from(m.house);
                         // Shadows lean blue and lit faces warm.
                         let warm = [l * 1.03, l, l * 0.94 + 0.03];
-                        sum = [0, 1, 2].map(|k| sum[k] + m.rgb[k] * warm[k] + gloss);
+                        let near = shine(&lamps, p, nn);
+                        sum = [0, 1, 2].map(|k| {
+                            sum[k] + m.rgb[k] * (warm[k] + near[k]) + 0.10 * near[k] + gloss
+                        });
                     }
                 }
                 if hits * 2 < n * n {
@@ -860,7 +929,7 @@ impl Lens {
                 let i = if house * 2 > hits {
                     palette::house((c[0] * 0.3 + c[1] * 0.6 + c[2] * 0.1) * 1.05)
                 } else if let Some(l) = lamp {
-                    palette::lamp(l)
+                    palette::burning(l.0, l.1 / l.2)
                 } else {
                     palette::nearest(c)
                 };

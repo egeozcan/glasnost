@@ -142,6 +142,32 @@ fn imports_cleanly() {
     );
 }
 
+/// Every animation that a setting names is in the list of animations;
+/// otherwise the game leaves it out without a word.
+// spec: S-0108 claim 11 (what an unknown name starts is left open there; the engine starts nothing)
+#[test]
+fn every_named_animation_is_listed() {
+    let rules = ini("rulesmd.ini");
+    let known: BTreeSet<&str> = rules["Animations"].iter().map(|k| k.1.as_str()).collect();
+    let keys = ["ActiveAnim", "Trailer", "Anim", "AnimList", "Explosion"];
+    let art = ini("artmd.ini");
+    let (mut named, mut lost) = (0, Vec::new());
+    // The crates' section has a kind of crate called `Explosion`.
+    let sections = rules.iter().chain(&art).filter(|s| s.0 != "Powerups");
+    for (section, entries) in sections {
+        for (key, value) in entries.iter().filter(|e| keys.contains(&e.0.as_str())) {
+            for name in value.split(',').map(str::trim).filter(|n| !n.is_empty()) {
+                named += 1;
+                if !known.contains(name) {
+                    lost.push(format!("[{section}] {key}={name}"));
+                }
+            }
+        }
+    }
+    assert!(named > 100, "only {named} names found");
+    assert!(lost.is_empty(), "{lost:#?}");
+}
+
 /// Every sound a type names is in the sound list, and every sample the
 /// lists name is in the sound bank and can be heard.
 #[test]
@@ -212,11 +238,13 @@ fn every_label_has_a_text() {
     }
 }
 
-/// Every map gives each start as much ore and gems nearby.
+/// Every map gives each start as much ore and gems nearby, and
+/// nothing stands in water or on a slope.
 #[test]
 fn maps_are_fair() {
     for plan in maps::MAPS {
         let field = plan.field();
+        assert!(field.dry(), "{}: something stands in water", plan.name);
         let near = field.riches(18);
         assert_eq!(near.len(), field.starts.len());
         assert!(near[0] > 0, "{}: a start without ore", plan.name);

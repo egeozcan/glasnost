@@ -327,7 +327,13 @@ impl Plan {
             for y in 0..side {
                 for x in 0..side {
                     let (a, b) = self.place(x, y);
-                    if near(x, y, 15) || road[at(x, y)] || a.abs() > 0.93 || b.abs() > 0.88 {
+                    // A ragged rim, so that no ridge runs dead straight.
+                    let rim = 0.30 * self.even(x, y, 3.5, 23);
+                    if near(x, y, 15)
+                        || road[at(x, y)]
+                        || a.abs() + rim > 1.04
+                        || b.abs() + rim > 1.0
+                    {
                         low[at(x, y)] = true;
                     }
                     if wet[at(x, y)] {
@@ -462,6 +468,15 @@ impl Field {
             self.at(x + 1, y + 1),
             self.at(x, y + 1),
         ]
+    }
+
+    /// Whether everything that stands on the ground stands on dry ground.
+    pub fn dry(&self) -> bool {
+        let spots = (self.cars.iter().chain(&self.people).map(|c| (c.0, c.1)))
+            .chain(self.houses.iter().map(|h| (h.0, h.1)))
+            .chain(self.ore.iter().map(|o| (o.0, o.1)))
+            .chain(self.starts.iter().copied());
+        spots.into_iter().all(|(x, y)| self.open(x, y))
     }
 
     /// The ore and gems within `r` cells of each start, in stages.
@@ -674,8 +689,12 @@ impl Field {
             }
         }
         let kinds: &[&str] = match plan.theater {
-            Theater::Urban => &["CVCOTT", "CVFLAT", "CVCOTT", "CVTOWR", "CVCOTT", "CVFARM"],
-            Theater::NewUrban => &["CVFLAT", "CVTOWR", "CVTOWR", "CVFLAT", "CVCOTT"],
+            Theater::Urban => &[
+                "CVCOTT", "CVFLAT", "CVCOTT", "CVTERR", "CVTOWR", "CVCOTT", "CVROTU",
+            ],
+            Theater::NewUrban => &[
+                "CVFLAT", "CVTOWR", "CVTERR", "CVROTU", "CVCOTT", "CVTERR", "CVTOWR",
+            ],
             Theater::Lunar => &[],
             _ => &["CVFARM", "CVCOTT", "CVCOTT", "CVCIST", "CVRUIN"],
         };
@@ -697,7 +716,7 @@ impl Field {
                 {
                     self.houses.push((x, y, kinds[k % kinds.len()]));
                     k += 1;
-                } else if road[self.at(x, y)] && noise(x, y, 52) < 0.025 {
+                } else if road[self.at(x, y)] && self.open(x, y) && noise(x, y, 52) < 0.025 {
                     self.cars.push((
                         x,
                         y,

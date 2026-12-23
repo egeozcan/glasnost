@@ -69,6 +69,31 @@ fn shows(v: &[Picture]) -> bool {
         .any(|p| (0..p.h).any(|y| (0..p.w).any(|x| p.get(x, y) != 0)))
 }
 
+/// A building at time `t` of its working loop, with what rises from it.
+fn at_work(lens: &Lens, model: &impl Fn(f32) -> Model, t: f32, seed: i32, side: &str) -> Picture {
+    let m = model(t);
+    let mut view = lens.body(&m);
+    for (k, &(at, strength)) in m.vents.iter().enumerate() {
+        let (x, y) = lens.spot(at);
+        fx::plume(&mut view, x, y, strength, t, seed + k as i32, side);
+    }
+    view
+}
+
+/// A side's buildings as they look at work, on their shadows.
+pub fn working(side: usize, t: f32) -> Vec<Picture> {
+    let (code, _, st, _) = SIDES[side];
+    rules::ROLES
+        .iter()
+        .map(|(r, _)| {
+            let lens = Lens::centred(224, 260);
+            let mut p = lens.shadow(&r.model(st, 0.0));
+            p.paste(&at_work(&lens, &|t| r.model(st, t), t, 7, code), 0, 0);
+            p
+        })
+        .collect()
+}
+
 /// A building's sprites: itself, its moving parts, and its rising.
 fn building(
     name: &str,
@@ -88,7 +113,7 @@ fn building(
     let ar = |n: String, b: Vec<u8>| ("conquer.mix".to_owned(), n, b);
     let mut out = vec![ar(format!("{name}.SHP"), sprite)];
     let views: Vec<Picture> = (0..PHASES)
-        .map(|i| lens.body(&model(i as f32 / PHASES as f32)))
+        .map(|i| at_work(&lens, &model, i as f32 / PHASES as f32, seed, &name[..2]))
         .collect();
     let parts = moving(&views);
     if shows(&parts) {

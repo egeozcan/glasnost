@@ -54,13 +54,15 @@ pub const ROLES: [(Role, &str); 16] = [
 ];
 
 /// The neutral buildings.
-pub const CIVILS: [(Civil, &str); 10] = [
+pub const CIVILS: [(Civil, &str); 12] = [
     (Civil::Pump, "CVPUMP"),
     (Civil::Infirmary, "CVINFI"),
     (Civil::Workshop, "CVWORX"),
     (Civil::Cottage, "CVCOTT"),
     (Civil::Flats, "CVFLAT"),
     (Civil::Tower, "CVTOWR"),
+    (Civil::Terrace, "CVTERR"),
+    (Civil::Rotunda, "CVROTU"),
     (Civil::Farm, "CVFARM"),
     (Civil::Cistern, "CVCIST"),
     (Civil::Ruin, "CVRUIN"),
@@ -917,6 +919,20 @@ Sight=6
 CanBeOccupied=yes
 MaxNumberOccupants=10
 CanOccupyFire=yes
+[CVTERR]
+Strength=480
+Armor=concrete
+Sight=5
+CanBeOccupied=yes
+MaxNumberOccupants=8
+CanOccupyFire=yes
+[CVROTU]
+Strength=600
+Armor=concrete
+Sight=6
+CanBeOccupied=yes
+MaxNumberOccupants=10
+CanOccupyFire=yes
 [CVFARM]
 Strength=300
 Armor=wood
@@ -980,10 +996,11 @@ Projectile=Unseen
 Warhead=Beam
 Report=SndBeam
 IsLaser=yes
-LaserInnerColor=190,250,255
-LaserOuterColor=30,170,220
-LaserOuterSpread=0,40,40
+LaserInnerColor=205,255,255
+LaserOuterColor=0,200,255
+LaserOuterSpread=0,30,0
 LaserDuration=11
+Anim=FLASHC
 [SunLance]
 Damage=125
 ROF=46
@@ -997,6 +1014,7 @@ LaserInnerColor=255,240,190
 LaserOuterColor=255,170,60
 LaserOuterSpread=0,30,20
 LaserDuration=14
+Anim=FLASHX
 [SunFlare]
 Damage=70
 ROF=50
@@ -1023,10 +1041,11 @@ Projectile=Unseen
 Warhead=Beam
 Report=SndBeam
 IsLaser=yes
-LaserInnerColor=210,255,255
-LaserOuterColor=40,190,235
-LaserOuterSpread=0,45,45
+LaserInnerColor=205,255,255
+LaserOuterColor=0,200,255
+LaserOuterSpread=0,30,0
 LaserDuration=15
+Anim=FLASHX
 [VigilPulse]
 Damage=16
 ROF=18
@@ -1055,10 +1074,11 @@ Projectile=Unseen
 Warhead=SplitBeam
 Report=SndLens
 IsLaser=yes
-LaserInnerColor=255,255,255
-LaserOuterColor=90,140,255
-LaserOuterSpread=30,40,0
+LaserInnerColor=205,255,255
+LaserOuterColor=0,200,255
+LaserOuterSpread=0,30,0
 LaserDuration=22
+Anim=FLASHX
 [KiteBolts]
 Damage=21
 ROF=15
@@ -1087,10 +1107,11 @@ Projectile=Unseen
 Warhead=SplitBeam
 Report=SndLens
 IsLaser=yes
-LaserInnerColor=255,255,255
-LaserOuterColor=60,200,255
-LaserOuterSpread=30,40,0
+LaserInnerColor=205,255,255
+LaserOuterColor=0,200,255
+LaserOuterSpread=0,30,0
 LaserDuration=26
+Anim=FLASHX
 [SwiftDart]
 Damage=110
 ROF=26
@@ -2361,8 +2382,8 @@ const COLOURS: [(&str, [u8; 3]); 16] = [
     ("Brick", [6, 170, 170]),
     ("Scarlet", [0, 240, 235]),
     ("Tangerine", [18, 240, 250]),
-    ("Rose", [222, 130, 250]),
-    ("Violet", [196, 200, 220]),
+    ("Rose", [240, 110, 250]),
+    ("Violet", [212, 225, 240]),
     ("Olive", [50, 160, 140]),
     ("Cobalt", [156, 225, 235]),
     ("Teal", [122, 200, 170]),
@@ -2396,6 +2417,8 @@ pub const ANIMATIONS: &[(&str, &str)] = &[
     ("FLASHO", "Rate=900"),
     ("FLASHB", "Rate=900"),
     ("FLASHC", "Rate=900"),
+    ("FLASHX", "Rate=900"),
+    ("DRIP", "Rate=450"),
     ("FLASHG", "Rate=900"),
     ("FIRE1", "LoopStart=0\nLoopCount=-1"),
     ("FIRE2", "LoopStart=0\nLoopCount=-1"),
@@ -2458,6 +2481,20 @@ pub const ANIMATIONS: &[(&str, &str)] = &[
     ("PWSPEED", "Rate=450"),
     ("PWRANK", "Rate=450"),
 ];
+
+/// The buildings' animations of their moving parts. An animation that is not
+/// in the list of animations never starts.
+// spec: S-0108 claim 11 (what an unknown name starts is left open there; the engine starts nothing)
+fn working_parts() -> impl Iterator<Item = String> {
+    let ours = SIDES
+        .into_iter()
+        .flat_map(|s| ROLES.map(|(_, end)| format!("{}{end}A", s.0)));
+    let pump = CIVILS
+        .into_iter()
+        .filter(|c| c.0 == Civil::Pump)
+        .map(|c| format!("{}A", c.1));
+    ours.chain(pump)
+}
 
 /// Projectile pictures, and whether they turn with their flight.
 pub const SHOTS: [(&str, bool); 13] = [
@@ -2611,6 +2648,7 @@ pub fn rules_ini() -> String {
         &ANIMATIONS
             .iter()
             .map(|a| a.0.to_owned())
+            .chain(working_parts())
             .collect::<Vec<_>>(),
     );
     list(
@@ -3030,6 +3068,9 @@ pub fn art_ini() -> String {
         if !turns {
             out += "AnimLow=0\nAnimHigh=3\nAnimRate=2\n";
         }
+        if name == "PRSPIT" || name == "PRGLOB" {
+            out += "Trailer=DRIP\nSpawnDelay=3\n";
+        }
         if name == "PRROCK" || name == "PRSLAG" {
             out += "Trailer=TRAIL\nSpawnDelay=2\n";
         }
@@ -3198,6 +3239,8 @@ pub const NAMES: &[(&str, &str)] = &[
     ("CVCOTT", "Cottage"),
     ("CVFLAT", "Flats"),
     ("CVTOWR", "Office Tower"),
+    ("CVTERR", "Terrace"),
+    ("CVROTU", "Round House"),
     ("CVFARM", "Farmhouse"),
     ("CVCIST", "Cistern"),
     ("CVRUIN", "Ruin"),

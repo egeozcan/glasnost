@@ -248,13 +248,42 @@ impl Theater {
                 (3.2 * g - 0.10).max(0.0),
             ),
             (Theater::Desert, Pave) => {
-                scale([0.72, 0.60, 0.42], slabs(u, v, 2, 0.02) * (1.0 + 0.35 * g))
+                // Worn stone with sand drifted over it.
+                mix(
+                    scale([0.47, 0.42, 0.36], slabs(u, v, 3, 0.02) * (1.0 + 0.35 * g)),
+                    [0.80, 0.63, 0.37],
+                    (2.4 * g - 0.12).clamp(0.0, 0.85),
+                )
             }
             (Theater::Urban | Theater::NewUrban, Pave) => {
                 // Asphalt.
                 let c = scale([0.30, 0.30, 0.32], 1.0 + 0.55 * g);
                 if dot(26, 51, 0.93) { scale(c, 1.25) } else { c }
             }
+        }
+    }
+
+    /// The ground of a slope: the steeper it is, the more bare earth and
+    /// stone break through.
+    fn hillside(self, c: [u8; 4], u: f32, v: f32) -> Rgb {
+        let (x, y) = lean(c, u, v);
+        let steep = (x * x + y * y).sqrt().min(1.5);
+        let base = self.ground(Ground::Clear, u, v, 0);
+        let bare = match self {
+            Theater::Temperate => [0.40, 0.33, 0.20],
+            Theater::Urban => [0.47, 0.40, 0.30],
+            Theater::Snow => [0.56, 0.60, 0.68],
+            Theater::Desert => [0.66, 0.46, 0.26],
+            Theater::NewUrban => [0.40, 0.37, 0.33],
+            Theater::Lunar => [0.31, 0.31, 0.36],
+        };
+        let n = 0.55 * wrap(u, v, 5, 141) + 0.30 * wrap(u, v, 12, 142) + 0.15 * wrap(u, v, 26, 143);
+        let c = mix(base, bare, (n - 1.02 + 0.52 * steep) * 5.0);
+        // Pebbles.
+        if wrap(u, v, 22, 144) > 1.12 - 0.22 * steep {
+            scale(bare, 1.28)
+        } else {
+            c
         }
     }
 
@@ -350,6 +379,17 @@ fn height(c: [u8; 4], u: f32, v: f32) -> (f32, f32, f32) {
     }
 }
 
+/// How steep the ground looks along x and y at a point of a shape. On an
+/// edge it follows from that edge alone, so neighbours always agree and
+/// hills look round.
+fn lean(c: [u8; 4], u: f32, v: f32) -> (f32, f32) {
+    let [t, r, b, l] = c.map(f32::from);
+    let round = |a: f32| 0.42 + 0.58 * (a * std::f32::consts::PI).sin();
+    let x = (r - t) * (1.0 - v) + (b - l) * v;
+    let y = (l - t) * (1.0 - u) + (b - r) * u;
+    (x * round(u), y * round(v))
+}
+
 /// One tile's file: a slope shape painted by `paint(u, v)`, with a land
 /// code.
 fn tile(shape: usize, land: u8, paint: &dyn Fn(f32, f32) -> Rgb) -> Vec<u8> {
@@ -367,10 +407,11 @@ fn tile(shape: usize, land: u8, paint: &dyn Fn(f32, f32) -> Rgb) -> Vec<u8> {
     for j in 0..n {
         for i in 0..n {
             let (u, v) = ((i as f32 + 0.5) / n as f32, (j as f32 + 0.5) / n as f32);
-            let (z, zx, zy) = height(c, u, v);
+            let (z, _, _) = height(c, u, v);
             let level = crate::solid::LEVEL;
+            let (zx, zy) = lean(c, u, v);
             let normal = V(-zx * level, -zy * level, 1.0).unit();
-            let light = 1.0 + 0.46 * (normal.dot(s) - flat);
+            let light = 1.0 + 0.50 * (normal.dot(s) - flat);
             let rgb = scale(paint(u, v), light);
             average = [0, 1, 2].map(|k| average[k] + rgb[k]);
             let x = (30.0 + (u - v) * 30.0).floor() as i32;
@@ -553,12 +594,12 @@ pub fn tiles(th: Theater) -> Vec<(String, Vec<u8>)> {
             tile(0, land::CLEAR, &|u, v| th.ground(Clear, u, v, k as i32)),
         );
     }
-    for s in 1..=20 {
+    for (s, &corners) in CORNERS.iter().enumerate().skip(1) {
         put(
             "ramp",
             s,
             0,
-            tile(s, land::CLEAR, &|u, v| th.ground(Clear, u, v, 0)),
+            tile(s, land::CLEAR, &|u, v| th.hillside(corners, u, v)),
         );
     }
     for i in 0..12 {
@@ -566,7 +607,9 @@ pub fn tiles(th: Theater) -> Vec<(String, Vec<u8>)> {
             "rmps",
             i + 1,
             0,
-            tile(i / 3 + 1, land::CLEAR, &|u, v| th.ground(Clear, u, v, 0)),
+            tile(i / 3 + 1, land::CLEAR, &|u, v| {
+                th.hillside(CORNERS[i / 3 + 1], u, v)
+            }),
         );
     }
     for (kind, stem, code) in [
@@ -723,24 +766,39 @@ pub fn plant(th: Theater, i: usize) -> Model {
     let o = V(0.0, 0.0, 0.0);
     let pine = |m: &mut Model, h: f32, snow: bool| {
         m.rod(o, V(0.0, 0.0, h * 0.3), 0.045, bark);
-        for k in 0..4 {
-            let z = h * (0.18 + 0.19 * k as f32);
-            let r = 0.34 * h * (1.0 - 0.21 * k as f32) / 1.1;
+        // Whorls of drooping boughs around a dark core.
+        let tiers = 6;
+        for k in 0..tiers {
+            let up = k as f32 / tiers as f32;
+            let z = h * (0.24 + 0.72 * up);
+            let r = 0.36 * h * (1.0 - 0.88 * up) / 1.1;
             m.cone(
-                V(0.0, 0.0, z),
-                V(0.0, 0.0, z + h * 0.34),
-                r,
-                0.02,
-                mottle(0.12, 0.31, 0.20),
+                V(0.0, 0.0, z - h * 0.05),
+                V(0.0, 0.0, z + h * 0.15),
+                r * 0.62,
+                0.015,
+                mottle(0.08, 0.22, 0.15),
             );
-            if snow {
-                m.cone(
-                    V(-0.01, 0.01, z + h * 0.09),
-                    V(-0.01, 0.01, z + h * 0.36),
-                    r * 0.76,
-                    0.02,
-                    mat(0.90, 0.94, 1.0),
-                );
+            let boughs = 9 - k;
+            for j in 0..boughs {
+                let q = noise(j, k, seed + 5);
+                let a = (j as f32 + 0.6 * q) * TAU / boughs as f32 + k as f32 * 0.7;
+                let d = V(a.cos(), a.sin(), 0.0);
+                let len = r * (0.82 + 0.36 * q);
+                let top = V(0.0, 0.0, z + h * 0.05);
+                let tip = d.times(len) + V(0.0, 0.0, z - h * 0.08);
+                let tone = mottle(0.11 + 0.06 * q, 0.29 + 0.09 * q, 0.17 + 0.04 * q);
+                m.cone(top, tip, 0.075 * h, 0.018, tone);
+                if snow && q > 0.22 {
+                    let lift = V(0.0, 0.0, 0.035 * h);
+                    m.cone(
+                        top + lift,
+                        top + (tip - top).times(0.80) + lift,
+                        0.055 * h,
+                        0.015,
+                        mat(0.90, 0.94, 1.0),
+                    );
+                }
             }
         }
     };
@@ -884,7 +942,7 @@ pub fn plant(th: Theater, i: usize) -> Model {
             3 => leafy(&mut m, 0.9, 0.33, mottle(0.42, 0.46, 0.16)),
             4 => pine(&mut m, 1.05, false),
             5 => pine(&mut m, 1.35, false),
-            6 => leafy(&mut m, 0.85, 0.30, mottle(0.60, 0.36, 0.14)),
+            6 => leafy(&mut m, 0.85, 0.30, mottle(0.50, 0.38, 0.15)),
             _ => crown(
                 &mut m,
                 V(0.0, 0.0, 0.13),
@@ -920,7 +978,7 @@ pub fn plant(th: Theater, i: usize) -> Model {
                     seed,
                 );
             }
-            6 => leafy(&mut m, 0.8, 0.28, mottle(0.62, 0.42, 0.15)),
+            6 => leafy(&mut m, 0.8, 0.28, mottle(0.52, 0.42, 0.17)),
             _ => {
                 m.slab(
                     V(-0.35, -0.10, 0.0),
@@ -1021,6 +1079,29 @@ pub fn objects(th: Theater) -> Vec<(String, Vec<u8>)> {
 // spec: S-0112 claim 10 (twelve stage pictures)
 const STAGES: usize = 12;
 
+/// A cut crystal: a leaning prism with flat faces and a bright point.
+fn gem(r: f32, tone: Mat, turn: f32, lean: f32) -> Model {
+    let mut m = Model::new();
+    let h = r * (2.4 + 1.8 * lean);
+    let w = r * 0.78;
+    m.taper(V(-w, -w, 0.0), V(2.0 * w, 2.0 * w, h), [w * 0.18; 4], tone);
+    let v = w * 0.82;
+    m.taper(
+        V(-v, -v, h),
+        V(2.0 * v, 2.0 * v, r * 1.3),
+        [v * 0.96, v * 0.96, v * 0.96, v * 0.96],
+        Mat {
+            rgb: tone.rgb.map(|c| (c * 1.25 + 0.08).min(1.0)),
+            ..tone
+        },
+    );
+    if turn > 0.55 {
+        let s = r * 0.30;
+        m.ball(V(0.0, 0.0, h + r * 1.2), V(s, s, s), glow(0.80, 0.85, 0.90));
+    }
+    m.yaw(turn * TAU)
+}
+
 /// One ore sprite: `rich` crystals of `tone`, lying on slope shape `s`.
 fn ore(tone: [Mat; 2], sharp: bool, s: usize, k: i32) -> Vec<u8> {
     let lens = Lens::centred(60, 60);
@@ -1036,8 +1117,7 @@ fn ore(tone: [Mat; 2], sharp: bool, s: usize, k: i32) -> Vec<u8> {
             let r = 0.05 + 0.055 * q(3) + 0.002 * stage as f32;
             let t = tone[usize::from(q(4) > 0.6)];
             if sharp {
-                let lean = V(q(5) - 0.5, q(6) - 0.5, 1.3).unit();
-                m.cone(at, at + lean.times(r * 4.2), r * 0.95, 0.008, t);
+                m.add(&gem(r, t, q(5), q(6)).at(at));
             } else {
                 m.ball(at, V(r * 1.25, r * 1.25, r * 1.05), t);
                 m.ball(at + V(r, -r * 0.4, 0.0), V(r * 0.7, r * 0.7, r * 0.6), t);
@@ -1045,12 +1125,12 @@ fn ore(tone: [Mat; 2], sharp: bool, s: usize, k: i32) -> Vec<u8> {
                 m.ball(
                     at + V(0.0, 0.0, r * 0.62),
                     V(r * 0.85, r * 0.85, r * 0.62),
-                    glow(1.0, 0.72, 0.18),
+                    mat(1.0, 0.76, 0.17),
                 );
                 m.ball(
                     at + V(r * 0.1, -r * 0.1, r * 1.12),
                     V(r * 0.36, r * 0.36, r * 0.25),
-                    glow(1.0, 0.97, 0.55),
+                    mat(1.0, 0.95, 0.56),
                 );
             }
         }
@@ -1081,8 +1161,9 @@ pub fn resources() -> Vec<(String, Vec<u8>)> {
 /// A side's wall: sixteen connections in three states of repair.
 // spec: S-0112 claim 7 (frame = 16 × damage stage + connection bits)
 pub fn wall(style: Style) -> Vec<u8> {
-    let lens = Lens::centred(80, 80);
+    let lens = Lens::centred(90, 90);
     let k = style.look();
+    let up = |z: f32| V(0.0, 0.0, z);
     let (mut body, mut shade) = (Vec::new(), Vec::new());
     for stage in 0..3 {
         for bits in 0..16 {
@@ -1093,74 +1174,93 @@ pub fn wall(style: Style) -> Vec<u8> {
                 (4, V(0.0, 0.5, 0.0)),
                 (8, V(-0.5, 0.0, 0.0)),
             ];
-            let h = 0.40 - 0.10 * stage as f32;
+            let h = [0.58, 0.52, 0.34][stage];
             for (bit, d) in ways {
                 if bits & bit == 0 {
                     continue;
                 }
+                let n = |j: i32| noise(j, bit, 9 + stage as i32);
                 match style {
                     Style::Meridian => {
-                        m.rod(V(0.0, 0.0, 0.10), d + V(0.0, 0.0, 0.10), 0.07, k.wall);
-                        if stage < 2 {
-                            m.rod(V(0.0, 0.0, 0.28), d + V(0.0, 0.0, 0.28), 0.035, k.light);
+                        // A kerb and three bars of light; damage puts them out.
+                        let reach = if stage == 2 { 0.62 } else { 1.0 };
+                        m.rod(up(0.08), d.times(reach) + up(0.08), 0.085, k.wall);
+                        for (i, z) in [0.22, 0.36, 0.50].into_iter().enumerate() {
+                            if i + stage < 3 && !(stage == 1 && n(i as i32) > 0.6) {
+                                m.rod(up(z), d + up(z), 0.030, k.light);
+                            }
                         }
                     }
                     Style::Kiln => {
-                        let (a, b) = (
-                            V(d.0.min(0.0) - 0.08, d.1.min(0.0) - 0.08, 0.0),
-                            V(d.0.abs() + 0.16, d.1.abs() + 0.16, h),
-                        );
-                        // Neighbours share an edge, so stop flush with it.
-                        let size = V(
-                            if d.0 > 0.0 {
-                                b.0 - 0.08
-                            } else {
-                                b.0.min(0.58 + 0.08)
-                            },
-                            if d.1 > 0.0 { b.1 - 0.08 } else { b.1.min(0.66) },
-                            h,
-                        );
-                        m.slab(V(a.0.max(-0.5), a.1.max(-0.5), 0.0), size, k.wall);
+                        // Four blocks of brick a side, some of them shot away.
+                        for i in 0..4 {
+                            let lost =
+                                stage as f32 * 0.24 * n(i) + if stage == 2 { 0.08 } else { 0.0 };
+                            let (a, b) = (d.times(i as f32 / 4.0), d.times((i + 1) as f32 / 4.0));
+                            let lo = V(a.0.min(b.0), a.1.min(b.1), 0.0);
+                            let hi = V(a.0.max(b.0), a.1.max(b.1), 0.0);
+                            let w = V(
+                                if d.0 == 0.0 { 0.10 } else { 0.0 },
+                                if d.1 == 0.0 { 0.10 } else { 0.0 },
+                                0.0,
+                            );
+                            let size = hi - lo + w.times(2.0);
+                            let top = (h - 0.06 - lost).max(0.08);
+                            m.slab(lo - w, size + up(top), k.wall);
+                            if lost < 0.05 {
+                                m.slab(
+                                    lo - w.times(1.25) + up(top),
+                                    size + w.times(0.5) + up(0.05),
+                                    k.trim,
+                                );
+                            }
+                        }
                     }
                     Style::Choir => {
-                        for i in 1..4 {
-                            let p = d.times(i as f32 / 3.5);
-                            let lean =
-                                V(noise(i, bit, 9) - 0.5, noise(i, bit, 10) - 0.5, 0.0).times(0.18);
-                            m.cone(p, p + lean + V(0.0, 0.0, h * 1.15), 0.055, 0.008, k.trim);
+                        m.rod(up(0.05), d + up(0.05), 0.10, k.wall);
+                        for i in 0..5 {
+                            if stage as f32 * 0.32 > n(i + 40) {
+                                continue;
+                            }
+                            let p = d.times((i as f32 + 0.6) / 5.0);
+                            let lean = V(n(i) - 0.5, n(i + 20) - 0.5, 0.0).times(0.26);
+                            let tall = h * (0.75 + 0.45 * n(i + 60));
+                            let tip = p + lean + up(tall);
+                            let mid = p + lean.times(-0.3) + up(tall * 0.5);
+                            limb(&mut m, &[p, mid, tip], 0.055, 0.010, k.trim);
                         }
-                        m.rod(V(0.0, 0.0, 0.04), d + V(0.0, 0.0, 0.04), 0.075, k.wall);
                     }
                 }
             }
             match style {
                 Style::Meridian => {
-                    m.cone(V(0.0, 0.0, 0.0), V(0.0, 0.0, h), 0.13, 0.09, k.wall);
-                    m.ball(
-                        V(0.0, 0.0, h),
-                        V(0.095, 0.095, 0.07),
-                        if stage == 0 { HOUSE } else { k.dark },
-                    );
+                    m.cone(up(0.0), up(h), 0.15, 0.10, k.wall);
+                    m.rod(up(h - 0.09), up(h - 0.03), 0.125, HOUSE);
+                    let lamp = if stage == 0 { k.light } else { k.dark };
+                    m.ball(up(h + 0.02), V(0.10, 0.10, 0.08), lamp);
                 }
                 Style::Kiln => {
-                    m.slab(V(-0.13, -0.13, 0.0), V(0.26, 0.26, h + 0.06), k.wall);
-                    m.slab(
-                        V(-0.15, -0.15, h + 0.05),
-                        V(0.30, 0.30, 0.05),
-                        if stage == 0 { HOUSE } else { k.trim },
-                    );
+                    m.slab(V(-0.14, -0.14, 0.0), V(0.28, 0.28, h), k.wall);
+                    m.slab(V(-0.17, -0.17, h), V(0.34, 0.34, 0.05), k.trim);
+                    if stage < 2 {
+                        m.wedge(
+                            V(-0.13, -0.13, h + 0.05),
+                            V(0.26, 0.26, 0.12),
+                            0.13,
+                            0.13,
+                            HOUSE,
+                        );
+                    }
                 }
                 Style::Choir => {
-                    m.cone(V(0.0, 0.0, 0.0), V(0.05, 0.0, h * 1.5), 0.10, 0.015, k.trim);
-                    m.ball(
-                        V(0.0, 0.0, 0.05),
-                        V(0.14, 0.14, 0.11),
-                        if stage == 0 { HOUSE } else { k.wall },
-                    );
+                    m.ball(up(0.10), V(0.18, 0.18, 0.17), k.wall);
+                    m.ball(up(0.24), V(0.12, 0.12, 0.07), HOUSE);
+                    let bend = [up(0.2), V(0.05, 0.02, h * 0.7), V(-0.03, 0.04, h * 1.25)];
+                    limb(&mut m, &bend, 0.07, 0.012, k.trim);
                 }
             }
             let m = if stage > 0 {
-                m.charred(1.0 - 0.22 * stage as f32)
+                m.charred(1.0 - 0.14 * stage as f32)
             } else {
                 m
             };

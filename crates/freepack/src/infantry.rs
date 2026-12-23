@@ -18,7 +18,7 @@ const STEEL: Mat = mat(0.46, 0.47, 0.50);
 const EMBER: Mat = glow(1.0, 0.38, 0.08);
 const SAFETY: Mat = mat(0.98, 0.78, 0.12);
 const SKIN: Mat = mat(0.78, 0.56, 0.42);
-const ROBE: Mat = mat(0.46, 0.25, 0.56);
+const ROBE: Mat = mat(0.42, 0.23, 0.50);
 const BONE: Mat = mat(0.88, 0.80, 0.60);
 const LEAF: Mat = mat(0.26, 0.55, 0.26);
 const SAP: Mat = glow(0.45, 1.0, 0.30);
@@ -219,14 +219,14 @@ fn figure(id: &str, pose: Pose) -> Model {
             g.arms(0.055, WHITE, PALE);
             // A long tube over the shoulder.
             let up = if matches!(pose.arms, Arms::Aim(_)) {
-                0.10
+                0.24
             } else {
-                0.42
+                0.62
             };
             let d = v(1.0, 0.0, up).unit();
             let c = v(0.0, -0.21, 0.94);
-            g.rod(c - d.times(0.42), c + d.times(0.52), 0.085, WHITE);
-            g.rod(c + d.times(0.36), c + d.times(0.46), 0.10, HOUSE);
+            g.rod(c - d.times(0.42), c + d.times(0.52), 0.095, WHITE);
+            g.rod(c + d.times(0.36), c + d.times(0.46), 0.115, HOUSE);
             g.rod(c + d.times(0.50), c + d.times(0.54), 0.065, CYAN);
             g.flash(c + d.times(0.52), d, CYAN);
         }
@@ -313,18 +313,32 @@ fn figure(id: &str, pose: Pose) -> Model {
         }
         "KIBOIL" => {
             g.legs(0.085, COAT, SOOT);
-            g.cone(v(0.0, 0.0, 0.38), v(0.0, 0.0, 0.80), 0.18, 0.18, SOOT);
+            g.cone(v(0.0, 0.0, 0.38), v(0.0, 0.0, 0.80), 0.18, 0.17, COAT);
+            g.rod(v(0.0, 0.0, 0.52), v(0.0, 0.0, 0.62), 0.19, HOUSE);
             hard_hat(&mut g, STEEL);
-            // A boiler on the back feeding a fat launcher.
-            g.rod(v(-0.24, 0.0, 0.48), v(-0.24, 0.0, 0.94), 0.16, HOUSE);
-            g.ball(v(-0.24, 0.0, 0.94), 0.155, HOUSE);
-            g.rod(v(-0.24, 0.0, 1.0), v(-0.24, 0.0, 1.20), 0.045, SOOT);
-            let (r, _) = g.arms(0.070, COAT, SOOT);
-            let e = r + d.times(0.40);
-            g.rod(r - d.times(0.18), e, 0.09, STEEL);
-            g.cone(e, e + d.times(0.10), 0.09, 0.14, STEEL);
-            g.ball(e + d.times(0.12), 0.07, EMBER);
-            g.flash(e + d.times(0.1), d, EMBER);
+            g.arms(0.070, COAT, SOOT);
+            // A stovepipe as long as a man on the shoulder, a finned rocket
+            // showing at its mouth.
+            let up = if matches!(pose.arms, Arms::Aim(_)) {
+                0.22
+            } else {
+                0.60
+            };
+            let d = v(1.0, 0.0, up).unit();
+            let c = v(-0.02, -0.21, 0.92);
+            g.rod(c - d.times(0.50), c + d.times(0.46), 0.105, SOOT);
+            for k in [-0.44, -0.10, 0.40] {
+                g.rod(c + d.times(k), c + d.times(k + 0.06), 0.125, STEEL);
+            }
+            g.rod(c + d.times(0.10), c + d.times(0.24), 0.12, HOUSE);
+            g.cone(c + d.times(0.44), c + d.times(0.72), 0.095, 0.01, HOUSE);
+            if g.pose.flash {
+                for i in 1..4 {
+                    let k = i as f32;
+                    g.ball(c - d.times(0.45 + 0.13 * k), 0.06 + 0.03 * k, SAFETY_FIRE);
+                }
+            }
+            g.flash(c + d.times(0.66), d, EMBER);
         }
         "KIFITTER" => {
             g.legs(0.075, mat(0.24, 0.32, 0.45), SOOT);
@@ -352,30 +366,46 @@ fn figure(id: &str, pose: Pose) -> Model {
         "KIBURN" => {
             g.legs(0.100, SOOT, SOOT);
             g.cone(v(0.0, 0.0, 0.30), v(0.0, 0.0, 0.82), 0.22, 0.21, SOOT);
-            g.cone(v(0.08, 0.0, 0.30), v(0.08, 0.0, 0.74), 0.16, 0.15, HOUSE);
-            // A welding mask with one burning slit.
-            g.ball(v(0.0, 0.0, 0.95), 0.15, STEEL);
+            g.cone(v(0.08, 0.0, 0.30), v(0.08, 0.0, 0.74), 0.16, 0.15, COAT);
+            // A broad welding helmet with a burning visor.
+            g.ball(v(0.0, 0.0, 0.96), 0.175, STEEL);
+            g.rod(v(0.0, 0.0, 0.90), v(0.0, 0.0, 0.93), 0.215, SOOT);
             g.limb(
-                &[v(0.12, -0.06, 0.97), v(0.12, 0.06, 0.97)],
-                0.038,
-                0.038,
+                &[
+                    v(0.15, -0.08, 0.99),
+                    v(0.165, 0.0, 0.99),
+                    v(0.15, 0.08, 0.99),
+                ],
+                0.045,
+                0.045,
                 EMBER,
             );
-            for s in [-0.11, 0.11] {
-                g.rod(v(-0.25, s, 0.44), v(-0.25, s, 0.90), 0.10, SAFETY);
-                g.ball(v(-0.25, s, 0.90), 0.10, SAFETY);
+            // Two great fuel bottles and the hose to the lance.
+            for s in [-0.14, 0.14] {
+                g.rod(v(-0.27, s, 0.40), v(-0.27, s, 0.92), 0.135, HOUSE);
+                g.ball(v(-0.27, s, 0.92), 0.13, HOUSE);
+                g.rod(v(-0.27, s, 0.62), v(-0.27, s, 0.68), 0.142, SAFETY);
+                g.rod(v(-0.27, s, 1.02), v(-0.27, s, 1.10), 0.04, STEEL);
             }
             let (r, _) = g.arms(0.080, SOOT, COAT);
-            let e = r + d.times(0.46);
-            g.rod(r - d.times(0.1), e, 0.045, STEEL);
-            g.ball(e, 0.05, EMBER);
+            g.limb(
+                &[v(-0.22, -0.24, 0.50), v(-0.02, -0.34, 0.42), r],
+                0.038,
+                0.038,
+                SAFETY,
+            );
+            let e = r + d.times(0.50);
+            g.rod(r - d.times(0.1), e, 0.040, STEEL);
+            // The pilot flame never goes out.
+            g.ball(e + d.times(0.03), 0.065, SAFETY_FIRE);
+            g.cone(e, e + d.times(0.18), 0.06, 0.01, EMBER);
             if g.pose.flash {
-                for i in 1..5 {
+                for i in 1..6 {
                     let k = i as f32;
                     g.ball(
                         e + d.times(0.13 * k),
-                        0.05 + 0.025 * k,
-                        if i < 3 { SAFETY_FIRE } else { EMBER },
+                        0.05 + 0.028 * k,
+                        if i < 4 { SAFETY_FIRE } else { EMBER },
                     );
                 }
             }
@@ -402,23 +432,25 @@ fn figure(id: &str, pose: Pose) -> Model {
             g.flash(e, d, EMBER);
         }
         "VCACOLY" => {
-            robe(&mut g, HOUSE);
-            g.cone(v(0.0, 0.0, 0.50), v(0.0, 0.0, 0.82), 0.13, 0.14, HOUSE);
-            // A pointed hood over a glowing face.
-            g.ball(v(0.0, 0.0, 0.92), 0.135, ROBE);
-            g.cone(v(-0.02, 0.0, 0.94), v(-0.14, 0.0, 1.20), 0.13, 0.015, ROBE);
-            g.ball(v(0.09, 0.0, 0.92), 0.075, SAP);
+            // A soldier of the Choir: bare green legs under a short mantle,
+            // bone ribs over the chest, a thorn lance held level.
+            g.legs(0.070, LEAF, BONE);
+            g.cone(v(0.0, 0.0, 0.42), v(0.0, 0.0, 0.80), 0.19, 0.15, HOUSE);
+            ribs(&mut g, 0.17);
+            g.ball(v(0.0, 0.0, 0.92), 0.130, ROBE);
+            g.cone(v(-0.04, 0.0, 0.96), v(-0.20, 0.0, 1.10), 0.10, 0.015, ROBE);
+            g.ball(v(0.09, 0.0, 0.92), 0.060, SAP);
             let (r, _) = g.arms(0.055, ROBE, BONE);
-            // A thorned staff.
             let d = if matches!(pose.arms, Arms::Carry) {
-                v(0.18, 0.10, 1.0).unit()
+                v(0.88, 0.42, 0.22).unit()
             } else {
                 d
             };
-            let e = r + d.times(0.55);
-            g.rod(r - d.times(0.42), e, 0.032, BONE);
-            g.ball(e, 0.075, SAP);
-            g.flash(e, d, SAP);
+            let e = r + d.times(0.52);
+            g.cone(r - d.times(0.34), e, 0.045, 0.036, BONE);
+            g.ball(r + d.times(0.10), 0.075, LEAF);
+            g.cone(e, e + d.times(0.18), 0.075, 0.01, SAP);
+            g.flash(e + d.times(0.10), d, SAP);
         }
         "VCSPIT" => {
             // Bent under a living mortar.
@@ -429,6 +461,7 @@ fn figure(id: &str, pose: Pose) -> Model {
                 0.13,
                 ROBE,
             );
+            ribs(&mut g, 0.16);
             g.ball(v(0.24, 0.0, 0.80), 0.10, LEAF);
             g.ball(v(0.31, 0.05, 0.82), 0.035, SAP);
             g.ball(v(0.31, -0.05, 0.82), 0.035, SAP);
@@ -452,26 +485,43 @@ fn figure(id: &str, pose: Pose) -> Model {
             g.arms(0.045, LEAF, BONE);
         }
         "VCGRAFT" => {
-            // A walking toadstool with a basket.
-            g.legs(0.055, BONE, BONE);
-            g.cone(v(0.0, 0.0, 0.42), v(0.0, 0.0, 0.86), 0.14, 0.09, BONE);
-            let c = g.p(v(0.0, 0.0, 0.88));
-            g.m.ball(c, V(0.27, 0.27, 0.17), HOUSE);
+            // A gardener under a toadstool cap: apron of leaves, ribs, a
+            // satchel of cuttings and a long grafting hook.
+            g.legs(0.060, LEAF, BONE);
+            g.cone(v(0.0, 0.0, 0.40), v(0.0, 0.0, 0.84), 0.16, 0.11, ROBE);
+            ribs(&mut g, 0.15);
+            let c = g.p(v(0.0, 0.0, 0.93));
+            g.m.ball(c, V(0.25, 0.25, 0.15), HOUSE);
             for i in 0..5 {
                 let a = i as f32 * 1.2566;
-                g.ball(v(0.17 * a.cos(), 0.17 * a.sin(), 0.99), 0.042, BONE);
+                g.ball(v(0.16 * a.cos(), 0.16 * a.sin(), 1.02), 0.042, BONE);
             }
-            g.ball(v(0.10, 0.045, 0.74), 0.03, SOOT);
-            g.ball(v(0.10, -0.045, 0.74), 0.03, SOOT);
-            let (_, l) = g.arms(0.042, BONE, BONE);
-            g.cone(
-                l + v(0.03, 0.0, -0.14),
-                l + v(0.03, 0.0, -0.01),
-                0.075,
-                0.11,
-                LEAF,
+            g.ball(v(0.09, 0.0, 0.83), 0.055, SAP);
+            // The satchel.
+            g.ball(v(-0.10, 0.20, 0.50), 0.12, SAFETY_LEAF);
+            for k in 0..3 {
+                let y = 0.14 + 0.06 * k as f32;
+                g.rod(v(-0.10, y, 0.56), v(-0.13, y, 0.74), 0.022, SAP);
+            }
+            let (r, _) = g.arms(0.050, ROBE, BONE);
+            let d = if matches!(pose.arms, Arms::Up(_)) {
+                d
+            } else {
+                v(0.35, -0.10, 1.0).unit()
+            };
+            let e = r + d.times(0.58);
+            g.rod(r - d.times(0.36), e, 0.036, BONE);
+            g.limb(
+                &[
+                    e,
+                    e + v(0.10, 0.0, 0.12),
+                    e + v(0.24, 0.0, 0.10),
+                    e + v(0.27, 0.0, -0.05),
+                ],
+                0.042,
+                0.02,
+                STEEL,
             );
-            g.ball(l + v(0.03, 0.0, 0.0), 0.08, SAP);
         }
         "VCCANTOR" => {
             // The champion: antlers, a long robe, a floating orb.
@@ -486,6 +536,7 @@ fn figure(id: &str, pose: Pose) -> Model {
                     HOUSE,
                 );
             }
+            ribs(&mut g, 0.19);
             g.ball(v(0.0, 0.0, 1.02), 0.115, BONE);
             g.ball(v(0.09, 0.045, 1.03), 0.035, SAP);
             g.ball(v(0.09, -0.045, 1.03), 0.035, SAP);
@@ -541,6 +592,35 @@ fn figure(id: &str, pose: Pose) -> Model {
 }
 
 const SAFETY_FIRE: Mat = glow(1.0, 0.72, 0.18);
+const SAFETY_LEAF: Mat = mat(0.52, 0.40, 0.22);
+
+/// The bone ribs that every walker of the Choir wears, with thorns on the
+/// shoulders; `r` is the girth of the chest.
+fn ribs(g: &mut Rig<'_>, r: f32) {
+    for (z, k) in [(0.58, 0.95), (0.70, 1.0)] {
+        for s in [-1.0, 1.0] {
+            g.limb(
+                &[
+                    V(-r * 0.4, r * 1.02 * s * k, z + 0.03),
+                    V(r * 0.72, r * 0.82 * s * k, z),
+                    V(r * 1.12, r * 0.18 * s, z - 0.03),
+                ],
+                0.030,
+                0.024,
+                BONE,
+            );
+        }
+    }
+    for s in [-1.0, 1.0] {
+        g.cone(
+            V(-0.02, 0.15 * s, 0.80),
+            V(-0.10, 0.31 * s, 0.98),
+            0.055,
+            0.012,
+            BONE,
+        );
+    }
+}
 
 /// The Choir's hunting beast.
 fn hound(m: &mut Model, pose: Pose) {

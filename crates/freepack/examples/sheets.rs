@@ -7,7 +7,7 @@ use glasnost_fmt::{hva::Hva, shp::Shp, vpl::Vpl, vxl::Vxl};
 use glasnost_freepack::buildings::{Civil, Style};
 use glasnost_freepack::solid::{Lens, Model, Picture};
 use glasnost_freepack::{
-    audio, fx, infantry, maps, palette, panel, rules, speech, sprite, terrain, text, units,
+    audio, fx, infantry, maps, pack, palette, panel, rules, speech, sprite, terrain, text, units,
 };
 use glasnost_render::voxel::{self, VoxelQuirks};
 
@@ -135,6 +135,9 @@ fn main() {
         }
     }
     save("buildings", &v, 8);
+    for (i, s) in rules::SIDES.iter().enumerate() {
+        save(&format!("working-{}", s.0), &pack::working(i, 0.3), 8);
+    }
     let civil: Vec<_> = Civil::ALL
         .iter()
         .map(|c| stand(&c.model(0.1), 220, 220))

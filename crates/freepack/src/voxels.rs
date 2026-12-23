@@ -131,8 +131,9 @@ fn limb(model: &Model, number: usize) -> Option<Limb> {
                     .fold((0, f32::MIN), |b, v| if v.1 > b.1 { v } else { b })
                     .0;
                 let (tone, _) = m.detail(p, nn);
+                let tone = tone * relief(&solid, x, y, z) * (0.78 + 0.22 * under(z, n[2]));
                 let color = if m.house {
-                    palette::house(0.78 * tone)
+                    palette::house(0.80 * tone)
                 } else if m.glow {
                     palette::lamp(m.rgb)
                 } else {
@@ -164,6 +165,33 @@ fn limb(model: &Model, number: usize) -> Option<Limb> {
         columns: column_bytes(&voxels, size),
         voxels,
     })
+}
+
+/// Light at the foot of a hull: 0 at its lowest layers and 1 above.
+fn under(z: i32, height: i32) -> f32 {
+    ((z as f32 + 0.5) / (height as f32 * 0.34)).min(1.0)
+}
+
+/// Edges catch the light and creases lose it: a factor from how much of the
+/// space around a voxel is filled, against one half on a flat face.
+fn relief(solid: &impl Fn(i32, i32, i32) -> bool, x: i32, y: i32, z: i32) -> f32 {
+    let (mut near, mut all) = (0, 0);
+    for dz in -2..=2i32 {
+        for dy in -2..=2i32 {
+            for dx in -2..=2i32 {
+                if dx * dx + dy * dy + dz * dz <= 6 {
+                    all += 1;
+                    near += i32::from(solid(x + dx, y + dy, z + dz));
+                }
+            }
+        }
+    }
+    let k = near as f32 / all as f32;
+    if k > 0.60 {
+        1.0 - 1.5 * (k - 0.60)
+    } else {
+        1.0 + 0.45 * (0.60 - k)
+    }
 }
 
 /// Grows the surface inward by a few layers of its own colour, so that no

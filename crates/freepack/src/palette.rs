@@ -233,6 +233,29 @@ pub fn lamp(c: Rgb) -> u8 {
     LAMPS + best.1 as u8
 }
 
+/// The colour of a lamp's surface where it is `t` bright, from 0 at its
+/// cool rim to 1 at its core.
+pub fn burning(c: Rgb, t: f32) -> u8 {
+    use Ramp::{Fire, Grass, Leaf, Teal};
+    let l = |k: u8| LAMPS + k;
+    let steps: [u8; 7] = match lamp(c) - LAMPS {
+        2 => [Fire.at(8), Fire.at(10), l(2), l(2), Fire.at(13), l(1), l(0)],
+        3 => [Fire.at(4), Fire.at(6), l(3), Fire.at(9), l(2), l(1), l(1)],
+        6 => [
+            Leaf.at(8),
+            l(7),
+            Grass.at(11),
+            l(6),
+            l(6),
+            Grass.at(15),
+            l(1),
+        ],
+        8 => [Teal.at(5), l(9), Teal.at(10), l(8), l(8), Teal.at(15), l(0)],
+        other => return l(other),
+    };
+    steps[(t.clamp(0.0, 0.999) * 7.0) as usize]
+}
+
 /// The house-colour index of a brightness from 0 (black) to 1.
 pub fn house(v: f32) -> u8 {
     // The darkest entry is always black (S-0103 claim 6), so stop short of it.

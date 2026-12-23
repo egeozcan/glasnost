@@ -340,6 +340,58 @@ fn smoke(r: f32, frames: usize, ramp: Ramp, base: f32, seed: i32) -> Vec<Picture
         .collect()
 }
 
+/// Draws what rises from a building's vent at time `t` of an endless loop
+/// from 0 to 1: smoke for the Combine, mist for the Compact, spores for the
+/// Choir.
+pub fn plume(on: &mut Picture, x: f32, y: f32, strength: f32, t: f32, seed: i32, side: &str) {
+    if side == "VC" {
+        for i in 0..(15.0 * strength) as i32 {
+            let a = (t + noise(i, 1, seed)).fract();
+            let sway = (a * 5.0 + noise(i, 2, seed) * TAU).sin() * 5.0;
+            let from = (noise(i, 3, seed) - 0.5) * 26.0 * strength;
+            let (px, py) = ((x + from + sway) as i32, (y - 42.0 * strength * a) as i32);
+            let c = if a < 0.55 { LAMPS + 6 } else { LAMPS + 7 };
+            on.set(px, py, c);
+            if a < 0.7 {
+                on.set(px + 1, py, c);
+                on.set(px + 1, py - 1, c);
+                on.set(px, py - 1, Ramp::Grass.at(if a < 0.4 { 15 } else { 10 }));
+            }
+        }
+        return;
+    }
+    let (ramp, base, rise) = if side == "KI" {
+        (Ramp::Grey, 0.40, 54.0)
+    } else {
+        (Ramp::Snow, 0.72, 24.0)
+    };
+    let puffs = 6;
+    // Old puffs first, so that fresh ones cover them.
+    let mut order: Vec<(f32, i32)> = (0..puffs)
+        .map(|i| ((t + i as f32 / puffs as f32).fract(), i))
+        .collect();
+    order.sort_by(|a, b| b.0.total_cmp(&a.0));
+    for (a, i) in order {
+        let r = strength * (3.6 + 9.5 * a);
+        let cx = x + 15.0 * a * a * strength + (noise(i, 7, seed) - 0.5) * 4.0 * a;
+        let cy = y - rise * strength * a;
+        let n = r.ceil() as i32;
+        for dy in -n..=n {
+            for dx in -n..=n {
+                let (px, py) = (cx as i32 + dx, cy as i32 + dy);
+                let d = ((dx * dx + dy * dy) as f32).sqrt() / r;
+                let edge = d + 0.55 * (wisps(px as f32, py as f32, 4.0, seed + i) - 0.5);
+                // It thins out in a fixed screen of dots.
+                let screen = [0.1, 0.6, 0.85, 0.35][((px & 1) + 2 * (py & 1)) as usize];
+                if edge < 0.92 && screen < 1.45 * (1.0 - a) {
+                    let light = base + 0.22 * a + 0.20 * (-(dy as f32) - dx as f32 * 0.4) / r;
+                    on.set(px, py, index(Dot::Tone(ramp, light), px, py));
+                }
+            }
+        }
+    }
+}
+
 /// An ellipse on the ground.
 fn ring(r: f32, frames: usize, ramp: Ramp, out: bool, thick: f32) -> Vec<Picture> {
     let (w, h) = ((r * 2.0) as i32 / 2 * 2 + 6, r as i32 / 2 * 2 + 6);
@@ -861,6 +913,8 @@ pub fn frames(name: &str) -> Vec<Picture> {
         "FLASHO" => flash(8.0, 3, Ramp::Fire, 1, 1),
         "FLASHB" => flash(17.0, 5, Ramp::Fire, 2, 2),
         "FLASHC" => flash(9.0, 3, Ramp::Teal, 8, 1),
+        "FLASHX" => flash(15.0, 5, Ramp::Teal, 8, 4),
+        "DRIP" => drip(7),
         "FLASHG" => flash(7.0, 3, Ramp::Grass, 6, 1),
         "FIRE1" => fire(7.0, 17.0, 12, 1),
         "FIRE2" => fire(12.0, 28.0, 14, 2),
@@ -1089,6 +1143,53 @@ fn blob(r: f32, ramp: Ramp, hot: Option<u8>, seed: i32) -> Vec<Picture> {
         .collect()
 }
 
+/// A gob of slime in four wobbles: a dark skin, a bright body and a wet
+/// highlight.
+fn slime(r: f32, seed: i32) -> Vec<Picture> {
+    let s = (r * 2.6) as i32 / 2 * 2 + 4;
+    (0..4)
+        .map(|f| {
+            let q = 0.16 * (f as f32 * TAU / 4.0).sin();
+            paint(s, s, |x, y| {
+                let (u, v) = (x / (1.0 + q), y / (1.0 - q));
+                let k = r * (0.86 + 0.20 * smooth(v.atan2(u) + 9.0, f as f32 * 1.7, seed));
+                let d = (u * u + v * v).sqrt() / k;
+                let shine = ((u + 0.30 * r).powi(2) + (v + 0.35 * r).powi(2)).sqrt() / k;
+                (d < 1.0).then_some(if shine < 0.26 {
+                    Dot::Lamp(0)
+                } else if shine < 0.42 {
+                    Dot::Lamp(1)
+                } else if d < 0.74 {
+                    Dot::Lamp(6)
+                } else {
+                    Dot::Lamp(7)
+                })
+            })
+        })
+        .collect()
+}
+
+/// Drops that a gob of slime loses on its way.
+fn drip(frames: usize) -> Vec<Picture> {
+    (0..frames)
+        .map(|f| {
+            let t = f as f32 / frames as f32;
+            paint(20, 28, |x, y| {
+                (0..4).find_map(|i| {
+                    let n = |k: i32| noise(i, k, 71);
+                    let (cx, cy) = ((n(1) - 0.5) * 9.0, (n(2) - 0.5) * 6.0 + 13.0 * t * t);
+                    let d = ((x - cx).powi(2) + (y - cy).powi(2)).sqrt();
+                    (d < (1.0 - t) * (1.4 + 1.3 * n(3))).then_some(Dot::Lamp(if d < 0.9 {
+                        6
+                    } else {
+                        7
+                    }))
+                })
+            })
+        })
+        .collect()
+}
+
 /// The projectiles' sprites.
 pub fn projectiles() -> Vec<(String, Vec<u8>)> {
     let mut out = Vec::new();
@@ -1110,8 +1211,8 @@ pub fn projectiles() -> Vec<(String, Vec<u8>)> {
                 "PRBALL" => blob(5.0, Ramp::Grey, None, 3),
                 "PRSLAG" => blob(7.0, Ramp::Fire, Some(2), 4),
                 "PRFIRE" => blob(8.0, Ramp::Fire, Some(1), 5),
-                "PRSPIT" => blob(4.0, Ramp::Grass, Some(6), 6),
-                "PRGLOB" => blob(7.0, Ramp::Grass, None, 7),
+                "PRSPIT" => slime(4.2, 6),
+                "PRGLOB" => slime(7.0, 7),
                 _ => blob(5.0, Ramp::Leaf, Some(6), 8),
             }
         };
