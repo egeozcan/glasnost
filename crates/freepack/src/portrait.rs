@@ -12,7 +12,7 @@ use crate::cameo::Star;
 use crate::palette::Rgb;
 use crate::solid::{HOUSE, Mat, Model, Pattern, V, glow, mat, smooth, soft};
 
-const PAINT: Mat = HOUSE.metal(0.35);
+const PAINT: Mat = HOUSE.metal(0.55);
 const STEEL: Mat = mat(0.46, 0.50, 0.53).metal(0.85);
 const GUNMETAL: Mat = mat(0.20, 0.21, 0.23).metal(1.0);
 const CHROME: Mat = mat(0.66, 0.69, 0.72).metal(1.0);
@@ -248,13 +248,22 @@ impl Flesh {
         } else {
             V(p.0, p.1, p.2 + 1.1 * s * p.1 * p.1)
         };
-        let open = 0.012 + 0.15 * self.shout;
+        // Shut it is one hard line; a shout bares clenched teeth.
+        let open = if self.shout > 0.25 {
+            0.045 + 0.10 * self.shout
+        } else {
+            0.010
+        };
         let mz = -0.475 - 0.05 * self.shout;
-        let full = if glam { 0.150 } else { 0.20 };
+        let full = if glam { 0.150 } else { 0.225 };
         let lips = egg(
             q,
             v(0.650, 0.0, mz),
-            v(if glam { 0.105 } else { 0.080 }, full, 0.040 + open * 0.95),
+            v(
+                if glam { 0.105 } else { 0.080 },
+                full,
+                if glam { 0.040 } else { 0.030 } + open * 0.95,
+            ),
         );
         if lips < d + 0.012 && lips < 0.03 {
             part = Part::Lip;
@@ -266,8 +275,11 @@ impl Flesh {
             part = Part::Mouth;
         }
         if self.shout > 0.25 {
-            for (z, h) in [(mz + open * 0.80, 0.045), (mz - open * 0.86, 0.035)] {
-                let t = egg(q, v(0.625, 0.0, z), v(0.085, 0.150, h));
+            for (z, h) in [
+                (mz + open * 0.46, open * 0.42),
+                (mz - open * 0.50, open * 0.42),
+            ] {
+                let t = egg(q, v(0.632, 0.0, z), v(0.098, 0.205, h));
                 if t < d {
                     d = t;
                     part = Part::Teeth;
@@ -490,8 +502,8 @@ impl Flesh {
                     + 0.55 * blob(V(0.62, 0.0, -0.60), V(0.20, 0.17, 0.045))
                     + 0.40 * blob(V(0.72, 0.15, -0.10), V(0.18, 0.05, 0.13))
                     + 0.55 * blob(V(0.0, 0.0, -1.0), V(0.60, 0.70, 0.22));
-                let lift = 0.34 * blob(V(0.52, 0.36, -0.14), V(0.22, 0.14, 0.09))
-                    + 0.30 * blob(V(0.86, 0.0, -0.08), V(0.16, 0.05, 0.20))
+                let lift = 0.46 * blob(V(0.52, 0.36, -0.14), V(0.22, 0.14, 0.09))
+                    + 0.38 * blob(V(0.86, 0.0, -0.08), V(0.16, 0.05, 0.20))
                     + 0.24 * blob(V(0.70, 0.0, 0.34), V(0.24, 0.30, 0.10))
                     + 0.24 * blob(V(0.60, 0.0, -0.74), V(0.16, 0.13, 0.07));
                 c = c.map(|v| (v * (1.0 - soft * shade.min(0.75)) * (1.0 + lift)).min(1.0));
@@ -518,9 +530,9 @@ impl Flesh {
             ),
             Part::Lip => tone(
                 [
-                    self.skin[0] * 0.66,
-                    self.skin[1] * 0.44,
-                    self.skin[2] * 0.42,
+                    self.skin[0] * 0.70,
+                    self.skin[1] * 0.56,
+                    self.skin[2] * 0.54,
                 ],
                 0.02,
             ),

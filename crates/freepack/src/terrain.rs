@@ -357,9 +357,9 @@ impl Theater {
             (Theater::Desert, Pave) => {
                 // Worn stone with sand drifted over it.
                 mix(
-                    scale([0.47, 0.42, 0.36], slabs(u, v, 3, 0.02) * (1.0 + 0.35 * g)),
+                    scale([0.50, 0.49, 0.48], slabs(u, v, 3, 0.02) * (1.0 + 0.35 * g)),
                     [0.66, 0.56, 0.38],
-                    (2.4 * g - 0.12).clamp(0.0, 0.85),
+                    (2.0 * g - 0.20).clamp(0.0, 0.70),
                 )
             }
             (Theater::Urban | Theater::NewUrban, Pave) => {

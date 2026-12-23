@@ -9,11 +9,11 @@ use crate::solid::{HOUSE, Lens, Mat, Model, Picture, V, glow, mat, soft};
 use crate::sprite;
 
 /// Gloss paint in the owner's colour.
-const PAINT: Mat = HOUSE.metal(0.3);
+const PAINT: Mat = HOUSE.metal(0.6);
 const STEEL: Mat = mat(0.46, 0.50, 0.53).metal(0.8);
 const GUNMETAL: Mat = mat(0.17, 0.18, 0.20).metal(0.9);
 const CHROME: Mat = mat(0.64, 0.67, 0.70).metal(1.0);
-const IRON: Mat = mat(0.29, 0.28, 0.27).metal(0.7);
+const IRON: Mat = mat(0.40, 0.39, 0.38).metal(0.7);
 const OXIDE: Mat = mat(0.38, 0.21, 0.14);
 const BRASS: Mat = mat(0.56, 0.43, 0.21).metal(0.9);
 /// The polished masks of the Choir.
@@ -30,11 +30,11 @@ const DRILL: Mat = soft(0.52, 0.56, 0.57);
 /// The white overalls of the Compact's builders.
 const WHITE: Mat = soft(0.80, 0.80, 0.74);
 /// The Combine's greatcoats.
-const COAT: Mat = soft(0.52, 0.41, 0.28);
+const COAT: Mat = soft(0.62, 0.49, 0.33);
 /// Straps, pouches and holsters.
 const LEATHER: Mat = soft(0.58, 0.44, 0.27);
 /// The Choir's oiled rubber.
-const SLIME: Mat = soft(0.20, 0.31, 0.26).metal(0.25);
+const SLIME: Mat = soft(0.25, 0.40, 0.34).metal(0.25);
 const OCHRE: Mat = soft(0.60, 0.44, 0.18);
 const HIDE: Mat = soft(0.44, 0.34, 0.23);
 /// Pale tarred canvas, for the Combine's rocketeers.
@@ -45,7 +45,7 @@ const WOOD: Mat = soft(0.36, 0.21, 0.12);
 const SOOT: Mat = soft(0.11, 0.10, 0.10);
 /// Worn boots and grimy trousers, light enough to show a stride.
 const BOOT: Mat = soft(0.24, 0.20, 0.17);
-const SOOTY: Mat = soft(0.30, 0.26, 0.23);
+const SOOTY: Mat = soft(0.40, 0.35, 0.31);
 const RUBBER: Mat = soft(0.09, 0.10, 0.10);
 const GLOVE: Mat = soft(0.15, 0.14, 0.14);
 const SKIN: Mat = soft(0.68, 0.47, 0.35);
@@ -723,12 +723,20 @@ fn figure(id: &str, pose: Pose) -> Model {
             g.trunk(v(0.0, 0.0, 0.46), v(0.0, 0.0, 0.80), 0.120, 0.140, PAINT);
             g.rod(v(0.0, 0.0, 0.50), v(0.0, 0.0, 0.545), 0.136, BRASS);
             mask(&mut g, PATINA_PALE);
+            // A steel-helmet's flare at the neck and a brass comb over it.
             g.cone(
-                v(-0.04, 0.0, 0.93),
-                v(-0.21, 0.0, 1.07),
-                0.108,
-                0.020,
-                PATINA,
+                v(-0.02, 0.0, 0.95),
+                v(-0.05, 0.0, 0.865),
+                0.105,
+                0.165,
+                PATINA_PALE,
+            );
+            g.slab(
+                v(-0.02, 0.0, 0.98),
+                v(-0.03, 0.0, 1.075),
+                (0.115, 0.020),
+                (0.070, 0.016),
+                BRASS,
             );
             // Copper caps on the shoulders.
             for s in [-1.0, 1.0] {
@@ -1057,7 +1065,6 @@ fn coat(g: &mut Rig<'_>, m: Mat, r: f32) {
 /// The Choir's hooded gas mask with its two green eyes and its filter.
 fn mask(g: &mut Rig<'_>, hood: Mat) {
     g.ball(V(-0.01, 0.0, 0.915), 0.112, hood);
-    g.cone(V(-0.04, 0.0, 0.94), V(-0.12, 0.0, 1.05), 0.085, 0.020, hood);
     // A brass gorget and copper cups on the shoulders.
     g.cone(V(0.0, 0.0, 0.765), V(0.0, 0.0, 0.835), 0.150, 0.095, BRASS);
     for s in [-1.0, 1.0] {

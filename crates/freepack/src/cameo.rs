@@ -912,7 +912,13 @@ impl Stage<'_> {
             c = plus(c, by(own, self.mirrored(r)), gloss * (0.30 + 0.70 * open));
         }
         let hot = r.dot(self.key).max(0.0);
-        let shine = 0.10 * hot.powi(9) + (0.15 + 1.9 * gloss) * hot.powi(48);
+        // Skin is matt: only hard things glint.
+        let matt = if self.star.flesh.is_some() && gloss < 0.05 {
+            0.25
+        } else {
+            1.0
+        };
+        let shine = matt * (0.10 * hot.powi(9) + (0.15 + 1.9 * gloss) * hot.powi(48));
         c = plus(c, air.key, shine * sunny);
         c = plus(
             c,
@@ -1552,7 +1558,7 @@ fn vehicle_shot(id: &str, style: Style, role: usize) -> Shot {
         "MEVIGIL" => (-0.62, 0.0, 1.06),
         "MELENS" => (-0.52, 0.01, 1.08),
         "MEBARGE" => (-0.62, 0.06, 1.10),
-        "MEKEEL" => (0.62, 0.04, 1.00),
+        "MEKEEL" => (0.72, 0.20, 1.00),
         "MESPIRE" => (0.50, -0.02, 1.12),
         "KIWORKS" => (0.72, 0.0, 1.06),
         "KIHAUL" => (0.60, 0.16, 1.04),
@@ -1570,7 +1576,7 @@ fn vehicle_shot(id: &str, style: Style, role: usize) -> Shot {
         "VCTHORN" => (-0.62, 0.02, 1.02),
         "VCSNAIL" => (0.62, 0.02, 1.16),
         "VCLOUSE" => (-0.60, 0.04, 1.12),
-        "VCEEL" => (0.50, 0.06, 0.96),
+        "VCEEL" => (0.50, 0.06, 1.12),
         "VCKRAKEN" => (0.62, 0.20, 1.06),
         _ => (s.bearing, s.height, s.tight),
     };
@@ -2006,7 +2012,7 @@ fn close_up(role: &Role, style: Style, shot: &mut Shot) -> Option<Star> {
                     ((0.62, 0.05, 1.02), (V(0.55, 0.55, 0.3), V(2.45, 2.45, 2.0)))
                 }
                 (Role::Dock, Style::Kiln) => {
-                    ((0.22, 0.0, 1.04), (V(1.9, 0.0, 0.5), V(2.9, 2.0, 1.75)))
+                    ((0.60, -0.06, 1.04), (V(2.05, 0.2, 0.75), V(3.0, 2.0, 1.75)))
                 }
                 (Role::Dock, Style::Choir) => {
                     ((0.70, 0.04, 1.0), (V(0.2, 0.2, 0.1), V(2.4, 2.4, 1.5)))
@@ -2024,6 +2030,14 @@ fn close_up(role: &Role, style: Style, shot: &mut Shot) -> Option<Star> {
                 shot.sky = Sky::Storm;
                 shot.flares = vec![(0.5, 0.46, 0.20, [0.9, 0.25, 0.08])];
             }
+        }
+        (Role::Radar, Style::Kiln) => {
+            m = role.model(style, 0.1);
+            (shot.bearing, shot.height, shot.tight) = (1.20, -0.06, 1.05);
+            // The slotted array and the head of its mast.
+            shot.focus = Some((V(0.72, 0.15, 1.16), V(1.98, 1.25, 2.02)));
+            shot.sky = Sky::Dusk;
+            shot.off = 1.2;
         }
         (Role::Lab, Style::Kiln) => {
             m = role.model(style, 0.1);
@@ -2254,9 +2268,12 @@ fn shoot(id: &str, job: &Job) -> Vec<Rgb> {
             // height, fills the frame; the rest may leave it.
             let part = match *who {
                 "VCTHORN" => Some(([0.18, 0.12, 0.30], [0.95, 0.88, 1.0])),
-                "VCEEL" => Some(([0.62, 0.0, 0.0], [1.0, 1.0, 1.0])),
+                "VCEEL" => Some(([0.66, 0.05, 0.05], [1.0, 0.95, 0.96])),
                 "KITHUMP" => Some(([0.25, 0.10, 0.28], [0.95, 0.90, 1.0])),
                 "MESPIRE" => Some(([0.30, 0.0, 0.18], [0.75, 1.0, 1.0])),
+                "KIWORKS" => Some(([0.20, 0.10, 0.10], [0.92, 0.90, 0.92])),
+                "KIRATTLE" => Some(([0.15, 0.10, 0.25], [0.90, 0.90, 0.92])),
+                "MEKEEL" => Some(([0.36, 0.0, 0.14], [0.94, 1.0, 0.80])),
                 "MEVIGIL" => Some(([0.15, 0.12, 0.10], [1.0, 0.88, 1.0])),
                 "MEHALO" => Some(([0.25, 0.05, 0.10], [1.0, 0.95, 0.95])),
                 "KIANVIL" => Some(([0.30, 0.05, 0.10], [1.0, 0.95, 0.95])),

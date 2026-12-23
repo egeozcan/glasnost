@@ -23,6 +23,8 @@ const HOUSE: Mat = PAINT.with(Pattern::Hull(0.51));
 /// Black openings.
 const PIT: Mat = soft(0.05, 0.05, 0.06);
 const RUBBER: Mat = soft(0.10, 0.10, 0.11);
+/// Broken water.
+const FOAM: Mat = soft(0.84, 0.90, 0.92);
 const GUNMETAL: Mat = mat(0.22, 0.23, 0.25).metal(0.8);
 const CHROME: Mat = mat(0.62, 0.65, 0.68).metal(1.0);
 const TREAD: Mat = mat(0.17, 0.16, 0.15).with(Pattern::Ribs(0.085));
@@ -746,69 +748,76 @@ fn meridian(id: &str) -> Craft {
             }
         }
         "MEKEEL" => {
-            // The patrol boat: a deep, short hull that sits in the water,
-            // all of it the platform of one long gun in a round house.
-            hull(&mut m, -0.62, 0.66, 0.215, 0.23, GREY);
-            // It rides on two lit floats, like all the Compact's craft.
-            for s in SIDES {
-                m.rod(
-                    V(-0.60, 0.225 * s, 0.05),
-                    V(0.34, 0.225 * s, 0.05),
-                    0.075,
-                    RUBBER,
-                );
-                m.ball(V(0.34, 0.225 * s, 0.05), V(0.17, 0.075, 0.075), RUBBER);
-                for i in 0..4 {
-                    let x = -0.60 + 0.26 * i as f32;
-                    m.rod(
-                        V(x, 0.255 * s, 0.03),
-                        V(x + 0.15, 0.255 * s, 0.03),
-                        0.055,
-                        CYAN,
-                    );
-                }
-            }
-            hull(&mut m, -0.63, 0.67, 0.228, 0.09, RUBBER);
+            // The patrol boat: a knife of a hull with a high raked bow, a
+            // white bow wave, a tall bridge with its mast amidships and one
+            // gun on the foredeck.
+            hull(&mut m, -0.90, 0.92, 0.200, 0.21, GREY);
+            hull(&mut m, -0.91, 0.90, 0.212, 0.075, RUBBER);
+            // The raised forecastle runs out to the stem.
+            m.block(
+                (V(0.30, 0.0, 0.25), V(1.06, 0.0, 0.36)),
+                (Y, Z),
+                (0.165, 0.055),
+                (0.012, 0.065),
+                GREY,
+            );
             for s in SIDES {
                 limb(
                     &mut m,
                     &[
-                        V(-0.62, 0.215 * s, 0.215),
-                        V(0.20, 0.220 * s, 0.215),
-                        V(0.46, 0.14 * s, 0.24),
-                        V(0.66, 0.0, 0.29),
+                        V(-0.88, 0.200 * s, 0.205),
+                        V(0.28, 0.195 * s, 0.215),
+                        V(0.36, 0.165 * s, 0.300),
+                        V(1.06, 0.0, 0.420),
                     ],
-                    0.032,
                     0.030,
+                    0.028,
                     HOUSE,
+                );
+                // Foam: a wave parted by the bow, dying along the side.
+                limb(
+                    &mut m,
+                    &[
+                        V(0.94, 0.02 * s, 0.030),
+                        V(0.62, 0.190 * s, 0.040),
+                        V(0.20, 0.285 * s, 0.018),
+                    ],
+                    0.050,
+                    0.018,
+                    FOAM,
                 );
                 // Depth charges in their racks at the stern.
                 for k in 0..3 {
-                    let x = -0.56 + 0.095 * k as f32;
-                    m.rod(V(x, 0.10 * s, 0.27), V(x, 0.19 * s, 0.27), 0.042, GUNMETAL);
+                    let x = -0.80 + 0.095 * k as f32;
+                    m.rod(V(x, 0.07 * s, 0.25), V(x, 0.17 * s, 0.25), 0.042, GUNMETAL);
                 }
-                lamp(&mut m, V(-0.02, 0.10 * s, 0.40));
             }
-            m.rod(V(0.24, 0.0, 0.22), V(0.24, 0.0, 0.27), 0.175, SLATE);
-            m.ball(V(0.22, 0.0, 0.30), V(0.215, 0.195, 0.185), HOUSE);
-            gun(&mut m, V(0.34, 0.0, 0.38), V(0.985, 0.0, 0.17), 0.62, 0.062);
-            for k in [0.30, 0.42] {
-                let at = V(0.34, 0.0, 0.38) + V(0.985, 0.0, 0.17).times(k);
-                ring(&mut m, at, (Y, Z), 0.085, 0.026, CYAN);
-            }
+            // The gun house, no higher than the bridge windows.
+            m.rod(V(0.34, 0.0, 0.29), V(0.34, 0.0, 0.33), 0.130, SLATE);
+            m.ball(V(0.33, 0.0, 0.34), V(0.135, 0.125, 0.115), HOUSE);
+            gun(&mut m, V(0.42, 0.0, 0.39), V(0.96, 0.0, 0.28), 0.40, 0.044);
             // The bridge: a drum with a ring of windows under a dome.
-            m.rod(V(-0.18, 0.0, 0.22), V(-0.18, 0.0, 0.34), 0.150, GREY);
-            m.rod(V(-0.18, 0.0, 0.34), V(-0.18, 0.0, 0.40), 0.158, GLASS);
-            m.ball(V(-0.18, 0.0, 0.40), V(0.150, 0.150, 0.095), GREY);
-            m.rod(V(-0.22, 0.0, 0.46), V(-0.22, 0.0, 0.64), 0.024, GUNMETAL);
-            m.slab(V(-0.24, -0.11, 0.58), V(0.04, 0.22, 0.055), GUNMETAL);
-            m.ball(V(-0.22, 0.0, 0.66), V(0.032, 0.032, 0.032), CYAN);
+            m.slab(V(-0.46, -0.125, 0.20), V(0.54, 0.25, 0.13), GREY);
+            m.rod(V(-0.06, 0.0, 0.30), V(-0.06, 0.0, 0.46), 0.140, GREY);
+            m.rod(V(-0.06, 0.0, 0.46), V(-0.06, 0.0, 0.53), 0.150, GLASS);
+            m.ball(V(-0.06, 0.0, 0.53), V(0.145, 0.145, 0.085), GREY);
+            // The mast astern of it, with a yard and the ring of its radar.
+            m.cone(
+                V(-0.30, 0.0, 0.30),
+                V(-0.36, 0.0, 0.98),
+                0.040,
+                0.018,
+                GUNMETAL,
+            );
+            m.rod(V(-0.34, -0.17, 0.72), V(-0.34, 0.17, 0.72), 0.020, GUNMETAL);
+            ring(&mut m, V(-0.36, 0.0, 0.92), (Y, Z), 0.115, 0.030, CYAN);
+            m.slab(V(-0.60, -0.012, 0.50), V(0.24, 0.024, 0.15), HOUSE);
             for s in SIDES {
                 jet(
                     &mut m,
-                    V(-0.56, 0.10 * s, 0.13),
-                    V(-0.70, 0.10 * s, 0.13),
-                    0.070,
+                    V(-0.84, 0.10 * s, 0.11),
+                    V(-0.98, 0.10 * s, 0.11),
+                    0.062,
                     CYAN,
                 );
             }

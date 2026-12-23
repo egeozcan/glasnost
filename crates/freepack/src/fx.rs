@@ -602,9 +602,9 @@ pub fn plume(on: &mut Picture, x: f32, y: f32, strength: f32, t: f32, seed: i32,
     } else if side == "FIRE" {
         (Ramp::Grey, 0.12, 62.0)
     } else if side == "VC" {
-        (Ramp::Grass, 0.44, 34.0)
+        (Ramp::Grass, 0.54, 46.0)
     } else {
-        (Ramp::Grey, 0.62, 24.0)
+        (Ramp::Grey, 0.64, 44.0)
     };
     // Puffs that melt into one trail, widening and thinning as it drifts off.
     const PUFFS: i32 = 13;
@@ -643,13 +643,14 @@ pub fn plume(on: &mut Picture, x: f32, y: f32, strength: f32, t: f32, seed: i32,
             let climb = (py as f32 - y) / (rise * strength) + t;
             let ragged = 0.6 * noise_loop((px as f32 - x) / 5.0 + 30.0, climb * 9.0, 9, seed)
                 + 0.4 * noise_loop((px as f32 - x) / 2.4 + 30.0, climb * 18.0, 18, seed + 1);
-            // It thins into single grains toward its rim and its end.
-            let grain = noise(px + 300, py + 300, seed + 9);
+            // It thins in an even screen toward its rim and its end.
+            let grain =
+                0.35 * noise(px + 300, py + 300, seed + 9) + 0.65 * screen(px + 512, py + 512);
             if all < 0.08 + (0.22 + 1.1 * age) * (0.55 * ragged + 0.75 * grain) {
                 continue;
             }
             let light =
-                base + 0.20 * age + 0.42 * lit + 0.34 * (ragged - 0.5) + 0.05 * (grain - 0.5);
+                base + 0.12 * age + 0.42 * lit + 0.34 * (ragged - 0.5) + 0.05 * (grain - 0.5);
             on.set(px, py, ramp.at((light.clamp(0.0, 1.0) * 15.0 + 0.5) as i32));
         }
     }
@@ -755,17 +756,17 @@ fn splash(r: f32, frames: usize, seed: i32) -> Vec<Picture> {
         .map(|f| {
             let t = (f as f32 + 0.5) / frames as f32;
             // The column stands up in lumps of foam and falls back.
-            let tall = r * 1.25 * (t * PI).sin().max(0.05);
+            let tall = r * 1.75 * (t * PI).sin().max(0.05);
             let heap: Vec<Puff> = (0..16)
                 .map(|i| {
                     let q = |k: i32| noise(i, k, seed + 5);
                     let k = (i as f32 + q(1)) / 16.0;
-                    let out = r * (0.10 + 0.26 * t) * (1.0 - 0.5 * k);
+                    let out = r * (0.10 + 0.30 * t) * (1.0 - 0.6 * k);
                     let a = i as f32 * 2.4;
                     let at = stand(a.cos() * out, a.sin() * out, k * tall);
                     Puff {
                         at,
-                        r: (r * (0.20 - 0.10 * k) * (0.7 + 0.6 * q(2))).max(1.2),
+                        r: (r * (0.31 - 0.17 * k) * (0.7 + 0.6 * q(2))).max(1.4),
                         heat: -1.0,
                     }
                 })
@@ -1726,7 +1727,7 @@ pub fn frames(name: &str) -> Vec<Picture> {
         "SPLATL" => acid(30.0, 18, 14),
         "FLASHO" => flash(25.0, 3, Ramp::Fire, 1, 1),
         "FLASHB" => flash(29.0, 5, Ramp::Fire, 2, 2),
-        "FLASHC" => flash(25.0, 3, Ramp::Water, 8, 1),
+        "FLASHC" => zap(21.0, 3, Ramp::Water, 8, 1),
         "FLASHX" => flash(26.0, 5, Ramp::Water, 8, 4),
         "DRIP" => drip(7),
         "FLASHG" => flash(25.0, 3, Ramp::Grass, 6, 1),

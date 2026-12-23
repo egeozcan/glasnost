@@ -1393,14 +1393,28 @@ fn kiln(m: &mut Model, role: Role, turn: f32) {
             heap(m, V(2.55, 0.4, 0.05), 0.22, 0.2, mat(0.38, 0.24, 0.17));
         }
         Role::Gun | Role::Flak => {
-            m.taper(V(0.06, 0.06, 0.0), V(0.88, 0.88, 0.30), [0.12; 4], k.wall);
-            m.slab(V(0.16, 0.16, 0.30), V(0.68, 0.68, 0.05), iron);
-            for (x, y) in [(0.06, 0.06), (0.78, 0.06), (0.06, 0.78), (0.78, 0.78)] {
-                m.slab(
-                    V(x, y, 0.0),
-                    V(0.16, 0.16, 0.34),
-                    if role == Role::Gun { HOUSE } else { iron },
-                );
+            if role == Role::Gun {
+                m.taper(V(0.06, 0.06, 0.0), V(0.88, 0.88, 0.30), [0.12; 4], k.wall);
+                m.slab(V(0.16, 0.16, 0.30), V(0.68, 0.68, 0.05), iron);
+                for (x, y) in [(0.06, 0.06), (0.78, 0.06), (0.06, 0.78), (0.78, 0.78)] {
+                    m.slab(V(x, y, 0.0), V(0.16, 0.16, 0.34), HOUSE);
+                }
+            } else {
+                // The flak stands on the round lid of an old boiler, banded
+                // and bolted, with its firebox below.
+                let c = |z: f32| V(0.5, 0.5, z);
+                m.cone(c(0.0), c(0.30), 0.46, 0.40, iron);
+                m.rod(c(0.05), c(0.11), 0.47, k.trim);
+                m.rod(c(0.20), c(0.29), 0.44, HOUSE);
+                m.rod(c(0.29), c(0.35), 0.40, k.trim);
+                for i in 0..10 {
+                    let a = i as f32 * 0.6283;
+                    m.ball(
+                        c(0.355) + V(0.35 * a.cos(), 0.35 * a.sin(), 0.0),
+                        V(0.03, 0.03, 0.02),
+                        iron.dim(1.5),
+                    );
+                }
             }
             // Sandbags in two courses, a brazier and the ready ammunition.
             let sack = soft(0.52, 0.44, 0.29);
@@ -2028,7 +2042,7 @@ fn choir(m: &mut Model, role: Role, turn: f32) {
                     p + up(0.10),
                     p + up(0.19),
                     0.35,
-                    if i % 5 == 0 { paint } else { steel },
+                    if i % 2 == 0 { brass } else { steel },
                 );
                 m.rod(p + up(0.18), p + up(0.20), 0.27, k.floor);
             }
