@@ -1,0 +1,3263 @@
+//! The rules, art settings and other text data of the pack: an invented
+//! world of three sides. Every number here is our own.
+//!
+//! The texts use a few shorthands that [`expand`] fills in: `@ME`, `@KI`
+//! and `@VC` are the countries of a side, `@ALL` those of all three, and
+//! `@drive`, `@hover`, `@walk`, `@fly`, `@ship` and `@jet` the movement
+//! methods.
+
+use std::fmt::Write as _;
+
+use crate::buildings::{Civil, Role, Style};
+use crate::{infantry, terrain, units};
+
+/// The sides: letters of their types, name, style and countries.
+pub const SIDES: [(&str, &str, Style, &[&str]); 3] = [
+    (
+        "ME",
+        "Meridian Compact",
+        Style::Meridian,
+        &["Averne", "Solhavn", "Tirenne", "Brightwater"],
+    ),
+    (
+        "KI",
+        "Kiln Combine",
+        Style::Kiln,
+        &["Dravik", "Morrowgate", "Cinderholt"],
+    ),
+    (
+        "VC",
+        "Verdant Choir",
+        Style::Choir,
+        &["Lithe", "Vesper", "Umbrel"],
+    ),
+];
+
+/// The building roles with the endings of their type names and icons.
+pub const ROLES: [(Role, &str); 16] = [
+    (Role::Yard, "YARD"),
+    (Role::Power, "POWR"),
+    (Role::Refinery, "REFN"),
+    (Role::Barracks, "BARR"),
+    (Role::Factory, "FACT"),
+    (Role::Radar, "RADR"),
+    (Role::Lab, "LABO"),
+    (Role::Pad, "PADS"),
+    (Role::Dock, "DOCK"),
+    (Role::Depot, "DEPO"),
+    (Role::Gun, "GUNN"),
+    (Role::Flak, "FLAK"),
+    (Role::Heavy, "HEVY"),
+    (Role::Strike, "STRK"),
+    (Role::Support, "SUPP"),
+    (Role::Mint, "MINT"),
+];
+
+/// The neutral buildings.
+pub const CIVILS: [(Civil, &str); 10] = [
+    (Civil::Pump, "CVPUMP"),
+    (Civil::Infirmary, "CVINFI"),
+    (Civil::Workshop, "CVWORX"),
+    (Civil::Cottage, "CVCOTT"),
+    (Civil::Flats, "CVFLAT"),
+    (Civil::Tower, "CVTOWR"),
+    (Civil::Farm, "CVFARM"),
+    (Civil::Cistern, "CVCIST"),
+    (Civil::Ruin, "CVRUIN"),
+    (Civil::Lamp, "CVLAMP"),
+];
+
+fn style(side: usize) -> Style {
+    SIDES[side].2
+}
+
+/// Fills in the shorthands.
+pub fn expand(text: &str) -> String {
+    let all: Vec<&str> = SIDES.iter().flat_map(|s| s.3.iter().copied()).collect();
+    let mut t = text.replace("@ALL", &all.join(","));
+    for (letters, _, _, countries) in SIDES {
+        t = t.replace(&format!("@{letters}"), &countries.join(","));
+    }
+    for (k, id) in [
+        ("@drive", "{4A582741-9839-11d1-B709-00A024DDAFD1}"),
+        ("@hover", "{4A582742-9839-11d1-B709-00A024DDAFD1}"),
+        ("@walk", "{4A582744-9839-11d1-B709-00A024DDAFD1}"),
+        ("@fly", "{4A582746-9839-11d1-B709-00A024DDAFD1}"),
+        ("@ship", "{2BEA74E1-7CCA-11d3-BE14-00104B62A16C}"),
+        ("@jet", "{92612C46-F71F-11d1-AC9F-006008055BB5}"),
+    ] {
+        t = t.replace(k, id);
+    }
+    t
+}
+
+/// The section names of a text.
+pub fn sections(text: &str) -> Vec<String> {
+    text.lines()
+        .filter_map(|l| Some(l.trim().strip_prefix('[')?.strip_suffix(']')?.to_owned()))
+        .collect()
+}
+
+/// The value of `key` in `section`.
+pub fn value(text: &str, section: &str, key: &str) -> Option<String> {
+    let mut on = false;
+    for l in text.lines().map(str::trim) {
+        if let Some(s) = l.strip_prefix('[') {
+            on = s.strip_suffix(']') == Some(section);
+        } else if on
+            && let Some((k, v)) = l.split_once('=')
+            && k == key
+        {
+            return Some(v.to_owned());
+        }
+    }
+    None
+}
+
+/// Soldiers: type, name, line of description, and settings.
+const INFANTRY: &str = "
+[MEWARD]
+Cost=190
+Strength=105
+Armor=none
+Speed=4
+Sight=6
+Primary=PulseRifle
+Prerequisite=MEBARR
+Occupier=yes
+OccupyWeapon=PulseNest
+Owner=@ME
+[MEARC]
+Cost=330
+Strength=95
+Armor=none
+Speed=4
+Sight=8
+Primary=ArcTube
+Prerequisite=MEBARR
+Owner=@ME
+[MEWRIGHT]
+Cost=520
+Strength=80
+Armor=none
+Speed=4
+Sight=5
+Engineer=yes
+Prerequisite=MEBARR
+Owner=@ME
+[MEAEGIS]
+Cost=560
+Strength=265
+Armor=plate
+Speed=3
+Sight=7
+Primary=BeamLance
+Prerequisite=MEBARR,MERADR
+Crushable=no
+Owner=@ME
+[MEAUREL]
+Cost=1450
+Strength=240
+Armor=flak
+Speed=6
+Sight=9
+Primary=SunLance
+Secondary=SunFlare
+C4=yes
+SelfHealing=yes
+BuildLimit=1
+Prerequisite=MEBARR,MELABO
+Owner=@ME
+[KISTOKE]
+Cost=130
+Strength=120
+Armor=none
+Speed=4
+Sight=5
+Primary=StubGun
+Prerequisite=KIBARR
+Occupier=yes
+OccupyWeapon=StubNest
+Owner=@KI
+[KIBOIL]
+Cost=290
+Strength=125
+Armor=flak
+Speed=3
+Sight=7
+Primary=BoilerRocket
+Prerequisite=KIBARR
+Owner=@KI
+[KIFITTER]
+Cost=490
+Strength=95
+Armor=none
+Speed=4
+Sight=5
+Engineer=yes
+Prerequisite=KIBARR
+Owner=@KI
+[KIBURN]
+Cost=470
+Strength=230
+Armor=flak
+Speed=4
+Sight=6
+Primary=TorchJet
+Prerequisite=KIBARR,KIRADR
+Explodes=yes
+Owner=@KI
+[KIFOREM]
+Cost=1550
+Strength=380
+Armor=plate
+Speed=4
+Sight=8
+Primary=RivetCannon
+C4=yes
+SelfHealing=yes
+BuildLimit=1
+Prerequisite=KIBARR,KILABO
+Owner=@KI
+[VCACOLY]
+Cost=150
+Strength=90
+Armor=none
+Speed=5
+Sight=6
+Primary=ThornRifle
+Prerequisite=VCBARR
+Occupier=yes
+OccupyWeapon=ThornNest
+SelfHealing=yes
+Owner=@VC
+[VCSPIT]
+Cost=310
+Strength=100
+Armor=none
+Speed=5
+Sight=8
+Primary=SeekerSpore
+Prerequisite=VCBARR
+SelfHealing=yes
+Owner=@VC
+[VCGRAFT]
+Cost=505
+Strength=85
+Armor=none
+Speed=5
+Sight=5
+Engineer=yes
+Prerequisite=VCBARR
+Owner=@VC
+[VCHOUND]
+Cost=240
+Strength=150
+Armor=none
+Speed=9
+Sight=8
+Primary=HoundBite
+Prerequisite=VCBARR
+Crushable=yes
+DetectDisguise=yes
+SelfHealing=yes
+Owner=@VC
+[VCCANTOR]
+Cost=1500
+Strength=260
+Armor=flak
+Speed=5
+Sight=9
+Primary=ChoirHymn
+Secondary=CantorShriek
+PipScale=MindControl
+SelfHealing=yes
+ImmuneToPsionics=yes
+BuildLimit=1
+Prerequisite=VCBARR,VCLABO
+Owner=@VC
+[CVMAN]
+Cost=45
+Strength=40
+Armor=none
+Speed=3
+Sight=2
+TechLevel=-1
+Fraidycat=yes
+Nominal=yes
+[CVWOMAN]
+Cost=45
+Strength=40
+Armor=none
+Speed=3
+Sight=2
+TechLevel=-1
+Fraidycat=yes
+Nominal=yes
+[CVWORK]
+Cost=45
+Strength=55
+Armor=none
+Speed=3
+Sight=2
+TechLevel=-1
+Fraidycat=yes
+Nominal=yes
+";
+
+/// Vehicles, ships and hovering craft.
+const VEHICLES: &str = "
+[MEFOUND]
+Cost=2900
+Strength=950
+Armor=heavy
+Speed=4
+Sight=6
+DeploysInto=MEYARD
+Prerequisite=MEFACT,MEDEPO
+Weight=5
+Owner=@ME
+[MEGLEAN]
+Cost=1250
+Strength=840
+Armor=medium
+Speed=6
+Sight=4
+Harvester=yes
+Storage=20
+Dock=MEREFN
+Prerequisite=MEFACT,MEREFN
+Weight=4
+Owner=@ME
+[MESKIFF]
+Cost=660
+Strength=310
+Armor=medium
+Speed=8
+Sight=7
+Turret=yes
+Primary=SkiffBolt
+Prerequisite=MEFACT
+Weight=3
+Owner=@ME
+[MEHALO]
+Cost=1280
+Strength=610
+Armor=heavy
+Speed=5
+Sight=7
+Turret=yes
+Primary=HaloBeam
+Prerequisite=MEFACT,MELABO
+Weight=4
+Owner=@ME
+[MEVIGIL]
+Cost=580
+Strength=240
+Armor=light
+Speed=9
+Sight=8
+Turret=yes
+Primary=VigilPulse
+Secondary=VigilFlak
+Prerequisite=MEFACT
+Weight=2
+Owner=@ME
+[MELENS]
+Cost=1180
+Strength=260
+Armor=light
+Speed=5
+Sight=8
+Turret=yes
+Primary=LensBeam
+Prerequisite=MEFACT,MERADR
+Weight=3
+Owner=@ME
+[MEBARGE]
+Cost=820
+Strength=420
+Armor=light
+Speed=7
+Sight=5
+Passengers=8
+SizeLimit=6
+PipScale=Passengers
+Locomotor=@hover
+SpeedType=Hover
+MovementZone=Amphibious
+Naval=yes
+Prerequisite=MEDOCK
+Weight=4
+Owner=@ME
+[MEKITE]
+Cost=940
+Strength=280
+Armor=light
+Speed=14
+Sight=8
+Turret=no
+Primary=KiteBolts
+JumpjetSpeed=17
+JumpjetHeight=620
+JumpjetTurnRate=6
+Prerequisite=MEFACT,MERADR
+Owner=@ME
+[MEKEEL]
+Cost=980
+Strength=620
+Armor=medium
+Speed=8
+Sight=7
+Turret=yes
+Primary=KeelBolt
+Secondary=VigilFlak
+Prerequisite=MEDOCK
+Weight=5
+Owner=@ME
+[MESPIRE]
+Cost=2150
+Strength=1150
+Armor=heavy
+Speed=4
+Sight=9
+Turret=yes
+Primary=SpireBeam
+Prerequisite=MEDOCK,MELABO
+Weight=7
+Owner=@ME
+[KIWORKS]
+Cost=2900
+Strength=1100
+Armor=heavy
+Speed=3
+Sight=6
+DeploysInto=KIYARD
+Prerequisite=KIFACT,KIDEPO
+Weight=6
+Owner=@KI
+[KIHAUL]
+Cost=1200
+Strength=1050
+Armor=heavy
+Speed=4
+Sight=4
+Harvester=yes
+Storage=26
+Dock=KIREFN
+Prerequisite=KIFACT,KIREFN
+Weight=5
+Owner=@KI
+[KIRIVET]
+Cost=720
+Strength=430
+Armor=heavy
+Speed=6
+Sight=6
+Turret=yes
+Primary=RivetShell
+Prerequisite=KIFACT
+Weight=4
+Owner=@KI
+[KIANVIL]
+Cost=1540
+Strength=880
+Armor=heavy
+Speed=3
+Sight=6
+Turret=yes
+Primary=AnvilTwin
+Secondary=AnvilRack
+SelfHealing=yes
+Prerequisite=KIFACT,KILABO
+Weight=6
+Owner=@KI
+[KIRATTLE]
+Cost=520
+Strength=290
+Armor=light
+Speed=7
+Sight=8
+Turret=yes
+Primary=RattleGun
+Secondary=RattleFlak
+Prerequisite=KIFACT
+Weight=3
+Owner=@KI
+[KITHUMP]
+Cost=990
+Strength=230
+Armor=light
+Speed=4
+Sight=7
+Primary=ThumperMortar
+Prerequisite=KIFACT,KIRADR
+Weight=4
+Owner=@KI
+[KICRATE]
+Cost=780
+Strength=520
+Armor=medium
+Speed=5
+Sight=5
+Passengers=10
+SizeLimit=6
+PipScale=Passengers
+Locomotor=@hover
+SpeedType=Hover
+MovementZone=Amphibious
+Naval=yes
+Prerequisite=KIDOCK
+Weight=5
+Owner=@KI
+[KIGYRO]
+Cost=880
+Strength=330
+Armor=light
+Speed=12
+Sight=8
+Turret=no
+Primary=GyroGun
+JumpjetSpeed=13
+JumpjetHeight=560
+JumpjetTurnRate=5
+Prerequisite=KIFACT,KIRADR
+Owner=@KI
+[KITUG]
+Cost=1050
+Strength=760
+Armor=heavy
+Speed=6
+Sight=7
+Turret=yes
+Primary=TugShell
+Secondary=RattleFlak
+Prerequisite=KIDOCK
+Weight=6
+Owner=@KI
+[KIDREAD]
+Cost=2350
+Strength=1400
+Armor=heavy
+Speed=3
+Sight=8
+Turret=yes
+Primary=DreadShell
+Prerequisite=KIDOCK,KILABO
+Weight=9
+Owner=@KI
+[VCMOTHER]
+Cost=2900
+Strength=900
+Armor=heavy
+Speed=4
+Sight=6
+DeploysInto=VCYARD
+SelfHealing=yes
+Prerequisite=VCFACT,VCDEPO
+Weight=5
+Owner=@VC
+[VCGRAZE]
+Cost=1150
+Strength=780
+Armor=medium
+Speed=5
+Sight=4
+Harvester=yes
+Storage=22
+Dock=VCREFN
+SelfHealing=yes
+Prerequisite=VCFACT,VCREFN
+Weight=4
+Owner=@VC
+[VCBEETLE]
+Cost=610
+Strength=330
+Armor=medium
+Speed=8
+Sight=7
+Turret=yes
+Primary=BeetleSpit
+SelfHealing=yes
+Prerequisite=VCFACT
+Weight=3
+Owner=@VC
+[VCBEHEM]
+Cost=1420
+Strength=790
+Armor=heavy
+Speed=4
+Sight=6
+Turret=yes
+Primary=BehemothBile
+Secondary=BehemothGore
+SelfHealing=yes
+Prerequisite=VCFACT,VCLABO
+Weight=6
+Owner=@VC
+[VCTHORN]
+Cost=560
+Strength=265
+Armor=light
+Speed=8
+Sight=8
+Turret=yes
+Primary=ThornBurst
+Secondary=ThornQuills
+SelfHealing=yes
+Prerequisite=VCFACT
+Weight=2
+Owner=@VC
+[VCSNAIL]
+Cost=1080
+Strength=310
+Armor=medium
+Speed=3
+Sight=7
+Primary=SnailLob
+SelfHealing=yes
+Prerequisite=VCFACT,VCRADR
+Weight=4
+Owner=@VC
+[VCLOUSE]
+Cost=760
+Strength=460
+Armor=light
+Speed=7
+Sight=5
+Passengers=8
+SizeLimit=6
+PipScale=Passengers
+Locomotor=@hover
+SpeedType=Hover
+MovementZone=Amphibious
+Naval=yes
+SelfHealing=yes
+Prerequisite=VCDOCK
+Weight=4
+Owner=@VC
+[VCWASP]
+Cost=900
+Strength=255
+Armor=light
+Speed=15
+Sight=8
+Turret=no
+Primary=WaspSting
+JumpjetSpeed=19
+JumpjetHeight=590
+JumpjetTurnRate=8
+SelfHealing=yes
+Prerequisite=VCFACT,VCRADR
+Owner=@VC
+[VCEEL]
+Cost=960
+Strength=580
+Armor=medium
+Speed=9
+Sight=7
+Turret=yes
+Primary=EelJolt
+Secondary=ThornQuills
+SelfHealing=yes
+Prerequisite=VCDOCK
+Weight=5
+Owner=@VC
+[VCKRAKEN]
+Cost=2250
+Strength=1250
+Armor=heavy
+Speed=4
+Sight=8
+Turret=yes
+Primary=KrakenGush
+SelfHealing=yes
+Prerequisite=VCDOCK,VCLABO
+Weight=8
+Owner=@VC
+[CVCAR]
+Cost=300
+Strength=140
+Armor=light
+Speed=8
+Sight=2
+TechLevel=-1
+Weight=2
+[CVLORRY]
+Cost=400
+Strength=210
+Armor=light
+Speed=6
+Sight=2
+TechLevel=-1
+Weight=3
+";
+
+/// Aircraft that fly from a pad.
+const AIRCRAFT: &str = "
+[MESWIFT]
+Cost=1150
+Strength=170
+Armor=light
+Speed=32
+ROT=4
+Sight=8
+Ammo=2
+Primary=SwiftDart
+Fighter=yes
+Dock=MEPADS
+Prerequisite=MEPADS
+Owner=@ME
+[KIBOMB]
+Cost=1300
+Strength=290
+Armor=light
+Speed=22
+ROT=3
+Sight=7
+Ammo=3
+Primary=DropBomb
+Dock=KIPADS
+Prerequisite=KIPADS
+Owner=@KI
+[VCMOTH]
+Cost=1100
+Strength=210
+Armor=light
+Speed=27
+ROT=5
+Sight=8
+Ammo=2
+Primary=MothDust
+Dock=VCPADS
+SelfHealing=yes
+Prerequisite=VCPADS
+Owner=@VC
+";
+
+/// What differs between the sides' buildings of a role: cost, strength and
+/// power for the three sides, and the settings they share, where `#` stands
+/// for the side's letters.
+const BUILDINGS: [(Role, [[i32; 3]; 3], &str); 16] = [
+    (
+        Role::Yard,
+        [[2900, 1300, 0], [2900, 1600, 0], [2900, 1200, 0]],
+        "TechLevel=-1\nFactory=BuildingType\nUndeploysInto=%\nConstructionYard=yes\nArmor=concrete\nSight=8\nBaseNormal=yes\nPrerequisite=\n",
+    ),
+    (
+        Role::Power,
+        [[640, 640, 130], [560, 760, 100], [600, 600, 115]],
+        "Armor=wood\nSight=4\nBuildCat=Power\n",
+    ),
+    (
+        Role::Refinery,
+        [[1750, 940, -45], [1700, 1150, -40], [1650, 900, -35]],
+        "Armor=wood\nSight=6\nRefinery=yes\nDockUnload=yes\nStorage=200\nFreeUnit=%\nPrerequisite=POWER\nBuildCat=Resource\n",
+    ),
+    (
+        Role::Barracks,
+        [[480, 560, -12], [420, 720, -10], [450, 520, -10]],
+        "Armor=steel\nSight=5\nFactory=InfantryType\nPrerequisite=POWER\nExitCoord=128,256,0\n",
+    ),
+    (
+        Role::Factory,
+        [[1850, 1050, -35], [1900, 1350, -30], [1800, 980, -30]],
+        "Armor=steel\nSight=5\nFactory=UnitType\nWeaponsFactory=yes\nPrerequisite=PROC,BARRACKS\nExitCoord=512,256,0\n",
+    ),
+    (
+        Role::Radar,
+        [[950, 620, -55], [1000, 800, -50], [900, 600, -45]],
+        "Armor=wood\nSight=11\nRadar=yes\nPowered=yes\nPrerequisite=PROC\n",
+    ),
+    (
+        Role::Lab,
+        [[1900, 560, -95], [2000, 720, -90], [1850, 540, -85]],
+        "Armor=wood\nSight=6\nPrerequisite=FACTORY,RADAR\n",
+    ),
+    (
+        Role::Pad,
+        [[880, 620, -30], [840, 760, -25], [860, 590, -25]],
+        "Armor=wood\nSight=5\nFactory=AircraftType\nHelipad=yes\nUnitReload=yes\nNumberOfDocks=1\nPrerequisite=RADAR\n",
+    ),
+    (
+        Role::Dock,
+        [[1050, 1080, -28], [1100, 1300, -25], [1000, 1000, -22]],
+        "Armor=concrete\nSight=8\nFactory=UnitType\nNaval=yes\nWaterBound=yes\nWeaponsFactory=yes\nPrerequisite=PROC\n",
+    ),
+    (
+        Role::Depot,
+        [[780, 1020, -30], [740, 1200, -25], [760, 960, -25]],
+        "Armor=wood\nSight=5\nUnitRepair=yes\nNumberOfDocks=1\nPrerequisite=FACTORY\n",
+    ),
+    (
+        Role::Gun,
+        [[620, 470, -18], [580, 620, -12], [600, 450, -12]],
+        "Armor=steel\nSight=7\nBuildCat=Combat\nTurret=yes\nTurretAnimIsVoxel=yes\nPowered=yes\nPrerequisite=BARRACKS\nGuardRange=9\nIsBaseDefense=yes\n",
+    ),
+    (
+        Role::Flak,
+        [[760, 480, -28], [700, 640, -22], [720, 460, -20]],
+        "Armor=steel\nSight=9\nBuildCat=Combat\nTurret=yes\nTurretAnimIsVoxel=yes\nPowered=yes\nPrerequisite=BARRACKS\nGuardRange=11\nIsBaseDefense=yes\n",
+    ),
+    (
+        Role::Heavy,
+        [[1450, 640, -80], [1550, 860, -65], [1500, 620, -70]],
+        "Armor=steel\nSight=9\nBuildCat=Combat\nPowered=yes\nPrerequisite=RADAR\nGuardRange=11\nIsBaseDefense=yes\n",
+    ),
+    (
+        Role::Strike,
+        [[4700, 1050, -190], [4900, 1300, -180], [4600, 980, -175]],
+        "Armor=concrete\nSight=5\nPowered=yes\nBuildLimit=1\nPrerequisite=TECH\n",
+    ),
+    (
+        Role::Support,
+        [[2300, 780, -95], [2400, 950, -90], [2200, 740, -85]],
+        "Armor=wood\nSight=6\nPowered=yes\nBuildLimit=1\nPrerequisite=TECH\n",
+    ),
+    (
+        Role::Mint,
+        [[2450, 840, -140], [2350, 1000, -130], [2300, 800, -125]],
+        "Armor=wood\nSight=5\nOrePurifier=yes\nPowered=yes\nBuildLimit=1\nPrerequisite=TECH\n",
+    ),
+];
+
+/// What a single side's building adds.
+const BUILDING_EXTRAS: &str = "
+[MEGUNN]
+Primary=TowerBolt
+TurretAnim=METURR
+[MEFLAK]
+Primary=TowerDart
+TurretAnim=MEFLAKT
+[MEHEVY]
+Primary=PrismLance
+[KIGUNN]
+Primary=TowerShell
+TurretAnim=KITURR
+[KIFLAK]
+Primary=TowerFlak
+TurretAnim=KIFLAKT
+[KIHEVY]
+Primary=SlagMortar
+[VCGUNN]
+Primary=TowerSpit
+TurretAnim=VCTURR
+[VCFLAK]
+Primary=TowerQuills
+TurretAnim=VCFLAKT
+[VCHEVY]
+Primary=Screamer
+[MESTRK]
+SuperWeapon=HaloStorm
+[KISTRK]
+SuperWeapon=FurnaceRocket
+NukeSilo=yes
+[VCSTRK]
+SuperWeapon=GrandChorus
+[MESUPP]
+SuperWeapon=AegisDome
+[KISUPP]
+SuperWeapon=SlagPlating
+[VCSUPP]
+SuperWeapon=FarWhisper
+PsychicDetectionRadius=12
+[VCPOWR]
+SelfHealing=yes
+[MEPOWR]
+Powered=no
+";
+
+/// Neutral buildings.
+const CIVIL: &str = "
+[CVPUMP]
+Strength=620
+Armor=steel
+Sight=6
+Capturable=yes
+NeedsEngineer=yes
+ProduceCashStartup=800
+ProduceCashAmount=25
+ProduceCashDelay=110
+Unsellable=yes
+Explodes=yes
+[CVINFI]
+Strength=560
+Armor=wood
+Sight=6
+Capturable=yes
+NeedsEngineer=yes
+InfantryGainSelfHeal=1
+Unsellable=yes
+[CVWORX]
+Strength=640
+Armor=wood
+Sight=6
+Capturable=yes
+NeedsEngineer=yes
+UnitsGainSelfHeal=1
+Unsellable=yes
+[CVCOTT]
+Strength=260
+Armor=wood
+Sight=4
+CanBeOccupied=yes
+MaxNumberOccupants=4
+CanOccupyFire=yes
+[CVFLAT]
+Strength=520
+Armor=concrete
+Sight=5
+CanBeOccupied=yes
+MaxNumberOccupants=8
+CanOccupyFire=yes
+[CVTOWR]
+Strength=640
+Armor=concrete
+Sight=6
+CanBeOccupied=yes
+MaxNumberOccupants=10
+CanOccupyFire=yes
+[CVFARM]
+Strength=300
+Armor=wood
+Sight=4
+CanBeOccupied=yes
+MaxNumberOccupants=5
+CanOccupyFire=yes
+[CVCIST]
+Strength=240
+Armor=steel
+Sight=3
+[CVRUIN]
+Strength=420
+Armor=concrete
+Sight=3
+CanBeOccupied=yes
+MaxNumberOccupants=6
+CanOccupyFire=yes
+[CVLAMP]
+Strength=30
+Armor=none
+Sight=1
+Insignificant=yes
+";
+
+/// Weapons. The first two letters of the comments give their side.
+const WEAPONS: &str = "
+[PulseRifle]
+Damage=17
+ROF=22
+Range=4.75
+Speed=100
+Projectile=Unseen
+Warhead=Pulse
+Report=SndPulse
+Anim=FLASHC
+[PulseNest]
+Damage=20
+ROF=20
+Range=6
+Speed=100
+Projectile=Unseen
+Warhead=Pulse
+Report=SndPulse
+OccupantAnim=FLASHC
+[ArcTube]
+Damage=40
+ROF=62
+Range=7.5
+Speed=42
+Projectile=ArcDart
+Warhead=Lance
+Report=SndArc
+Anim=FLASHC
+[BeamLance]
+Damage=46
+ROF=52
+Range=5.25
+Speed=100
+Projectile=Unseen
+Warhead=Beam
+Report=SndBeam
+IsLaser=yes
+LaserInnerColor=190,250,255
+LaserOuterColor=30,170,220
+LaserOuterSpread=0,40,40
+LaserDuration=11
+[SunLance]
+Damage=125
+ROF=46
+Range=7.5
+Speed=100
+Projectile=Unseen
+Warhead=Beam
+Report=SndSun
+IsLaser=yes
+LaserInnerColor=255,240,190
+LaserOuterColor=255,170,60
+LaserOuterSpread=0,30,20
+LaserDuration=14
+[SunFlare]
+Damage=70
+ROF=50
+Range=9
+Speed=60
+Projectile=AirDart
+Warhead=Burst
+Report=SndArc
+[SkiffBolt]
+Damage=44
+ROF=46
+Range=5.75
+Speed=70
+Projectile=Bolt
+Warhead=Lance
+Report=SndBolt
+Anim=FLASHC
+[HaloBeam]
+Damage=84
+ROF=62
+Range=6.25
+Speed=100
+Projectile=Unseen
+Warhead=Beam
+Report=SndBeam
+IsLaser=yes
+LaserInnerColor=210,255,255
+LaserOuterColor=40,190,235
+LaserOuterSpread=0,45,45
+LaserDuration=15
+[VigilPulse]
+Damage=16
+ROF=18
+Range=5
+Speed=100
+Projectile=Unseen
+Warhead=Pulse
+Report=SndPulse
+Anim=FLASHC
+[VigilFlak]
+Damage=32
+ROF=22
+Range=9.5
+Speed=80
+Projectile=AirBolt
+Warhead=Burst
+Report=SndArc
+Anim=FLASHC
+[LensBeam]
+Damage=135
+ROF=128
+Range=11.5
+MinimumRange=3
+Speed=100
+Projectile=Unseen
+Warhead=SplitBeam
+Report=SndLens
+IsLaser=yes
+LaserInnerColor=255,255,255
+LaserOuterColor=90,140,255
+LaserOuterSpread=30,40,0
+LaserDuration=22
+[KiteBolts]
+Damage=21
+ROF=15
+Range=5.5
+Speed=90
+Projectile=Bolt
+Warhead=Lance
+Report=SndPulse
+Burst=2
+[KeelBolt]
+Damage=54
+ROF=42
+Range=7.5
+Speed=70
+Projectile=Bolt
+Warhead=Lance
+Report=SndBolt
+Anim=FLASHC
+[SpireBeam]
+Damage=205
+ROF=118
+Range=14.5
+MinimumRange=2
+Speed=100
+Projectile=Unseen
+Warhead=SplitBeam
+Report=SndLens
+IsLaser=yes
+LaserInnerColor=255,255,255
+LaserOuterColor=60,200,255
+LaserOuterSpread=30,40,0
+LaserDuration=26
+[SwiftDart]
+Damage=110
+ROF=26
+Range=6
+Speed=70
+Projectile=ArcDart
+Warhead=Lance
+Report=SndArc
+Burst=2
+[TowerBolt]
+Damage=62
+ROF=38
+Range=7.75
+Speed=80
+Projectile=Bolt
+Warhead=Lance
+Report=SndBolt
+Anim=FLASHC
+[TowerDart]
+Damage=48
+ROF=30
+Range=10.5
+Speed=60
+Projectile=AirDart
+Warhead=Burst
+Report=SndArc
+Anim=FLASHC
+[PrismLance]
+Damage=170
+ROF=92
+Range=9.5
+Speed=100
+Projectile=Unseen
+Warhead=Beam
+Report=SndLens
+IsLaser=yes
+LaserInnerColor=255,255,255
+LaserOuterColor=40,220,255
+LaserOuterSpread=30,30,0
+LaserDuration=20
+[StubGun]
+Damage=15
+ROF=17
+Range=4.25
+Speed=100
+Projectile=Unseen
+Warhead=Slug
+Report=SndStub
+Anim=FLASHO
+[StubNest]
+Damage=18
+ROF=15
+Range=5.5
+Speed=100
+Projectile=Unseen
+Warhead=Slug
+Report=SndStub
+OccupantAnim=FLASHO
+[BoilerRocket]
+Damage=46
+ROF=74
+Range=6.75
+Speed=32
+Projectile=Rocket
+Warhead=Pierce
+Report=SndRocket
+Anim=FLASHO
+[TorchJet]
+Damage=36
+ROF=28
+Range=3.25
+Speed=30
+Projectile=FireGout
+Warhead=Torch
+Report=SndFlame
+[RivetCannon]
+Damage=98
+ROF=34
+Range=6.25
+Speed=90
+Projectile=Shell
+Warhead=Pierce
+Report=SndRivet
+Anim=FLASHO
+[RivetShell]
+Damage=52
+ROF=54
+Range=5.5
+Speed=60
+Projectile=Shell
+Warhead=Pierce
+Report=SndShell
+Anim=FLASHB
+[AnvilTwin]
+Damage=74
+ROF=88
+Range=6
+Speed=60
+Projectile=Shell
+Warhead=Pierce
+Report=SndHeavy
+Anim=FLASHB
+Burst=2
+[AnvilRack]
+Damage=40
+ROF=80
+Range=7.5
+Speed=36
+Projectile=AirRocket
+Warhead=Blast
+Report=SndRocket
+Burst=2
+[RattleGun]
+Damage=14
+ROF=11
+Range=5
+Speed=100
+Projectile=Unseen
+Warhead=Slug
+Report=SndRattle
+Anim=FLASHO
+[RattleFlak]
+Damage=30
+ROF=19
+Range=9
+Speed=70
+Projectile=FlakShell
+Warhead=Burst
+Report=SndFlak
+Anim=FLASHO
+[ThumperMortar]
+Damage=125
+ROF=136
+Range=12.5
+MinimumRange=4
+Speed=30
+Projectile=Mortar
+Warhead=Blast
+Report=SndMortar
+Anim=FLASHB
+[GyroGun]
+Damage=25
+ROF=13
+Range=5
+Speed=100
+Projectile=Unseen
+Warhead=Slug
+Report=SndRattle
+Anim=FLASHO
+[TugShell]
+Damage=62
+ROF=56
+Range=7
+Speed=60
+Projectile=Shell
+Warhead=Pierce
+Report=SndShell
+Anim=FLASHB
+[DreadShell]
+Damage=130
+ROF=150
+Range=15.5
+MinimumRange=4
+Speed=34
+Projectile=Mortar
+Warhead=BigBlast
+Report=SndHeavy
+Anim=FLASHB
+Burst=2
+[DropBomb]
+Damage=155
+ROF=14
+Range=2.5
+Speed=20
+Projectile=Bomb
+Warhead=BigBlast
+Report=SndDrop
+[TowerShell]
+Damage=78
+ROF=52
+Range=7.25
+Speed=70
+Projectile=Shell
+Warhead=Pierce
+Report=SndShell
+Anim=FLASHB
+[TowerFlak]
+Damage=44
+ROF=24
+Range=10
+Speed=70
+Projectile=FlakShell
+Warhead=Burst
+Report=SndFlak
+Anim=FLASHO
+[SlagMortar]
+Damage=165
+ROF=104
+Range=9
+MinimumRange=1.5
+Speed=32
+Projectile=SlagGob
+Warhead=Torch
+Report=SndMortar
+Anim=FLASHB
+[ThornRifle]
+Damage=14
+ROF=16
+Range=4.5
+Speed=90
+Projectile=Thorn
+Warhead=Barb
+Report=SndThorn
+[ThornNest]
+Damage=17
+ROF=14
+Range=5.75
+Speed=90
+Projectile=Thorn
+Warhead=Barb
+Report=SndThorn
+OccupantAnim=FLASHG
+[SeekerSpore]
+Damage=39
+ROF=64
+Range=7.25
+Speed=34
+Projectile=Spore
+Warhead=Acid
+Report=SndSpore
+[HoundBite]
+Damage=78
+ROF=24
+Range=1.5
+Speed=100
+Projectile=Unseen
+Warhead=Bite
+Report=SndBite
+[ChoirHymn]
+Damage=2
+ROF=95
+Range=7
+Speed=100
+Projectile=Unseen
+Warhead=Hymn
+Report=SndHymn
+[CantorShriek]
+Damage=85
+ROF=70
+Range=2.5
+Speed=100
+Projectile=Unseen
+Warhead=Shriek
+Report=SndShriek
+AreaFire=yes
+[BeetleSpit]
+Damage=47
+ROF=48
+Range=5.5
+Speed=44
+Projectile=Spit
+Warhead=Acid
+Report=SndSpit
+[BehemothBile]
+Damage=108
+ROF=74
+Range=5.75
+Speed=36
+Projectile=BigSpit
+Warhead=Bile
+Report=SndSpitBig
+[BehemothGore]
+Damage=52
+ROF=52
+Range=7.5
+Speed=40
+Projectile=Quill
+Warhead=Burst
+Report=SndThorn
+Burst=2
+[ThornBurst]
+Damage=15
+ROF=13
+Range=5
+Speed=90
+Projectile=Thorn
+Warhead=Barb
+Report=SndThorn
+[ThornQuills]
+Damage=31
+ROF=20
+Range=9.25
+Speed=60
+Projectile=Quill
+Warhead=Burst
+Report=SndThorn
+[SnailLob]
+Damage=118
+ROF=132
+Range=12
+MinimumRange=3.5
+Speed=26
+Projectile=BileLob
+Warhead=Bile
+Report=SndSpitBig
+[WaspSting]
+Damage=34
+ROF=24
+Range=5
+Speed=60
+Projectile=Sting
+Warhead=Barb
+Report=SndThorn
+Burst=2
+[EelJolt]
+Damage=58
+ROF=46
+Range=6.75
+Speed=100
+Projectile=Unseen
+Warhead=Shock
+Report=SndZap
+IsElectricBolt=yes
+[KrakenGush]
+Damage=225
+ROF=134
+Range=14
+MinimumRange=3
+Speed=30
+Projectile=BileLob
+Warhead=Bile
+Report=SndSpitBig
+[MothDust]
+Damage=115
+ROF=22
+Range=5
+Speed=40
+Projectile=Spore
+Warhead=Bile
+Report=SndSpore
+Burst=2
+[TowerSpit]
+Damage=68
+ROF=44
+Range=7.5
+Speed=48
+Projectile=Spit
+Warhead=Acid
+Report=SndSpit
+[TowerQuills]
+Damage=46
+ROF=26
+Range=10.25
+Speed=64
+Projectile=Quill
+Warhead=Burst
+Report=SndThorn
+[Screamer]
+Damage=175
+ROF=98
+Range=9.25
+Speed=100
+Projectile=Unseen
+Warhead=Shock
+Report=SndZap
+IsElectricBolt=yes
+[FurnaceLift]
+Damage=100
+ROF=10
+Range=20
+Speed=255
+Projectile=FurnaceUp
+Warhead=FurnaceMaker
+Report=SndHeavy
+[NukePayload]
+Damage=420
+ROF=10
+Range=20
+Speed=40
+Projectile=FurnaceDown
+Warhead=NUKE
+RadLevel=300
+[BoilerBurst]
+Damage=70
+ROF=1
+Range=1
+Speed=100
+Projectile=Unseen
+Warhead=Torch
+";
+
+/// Projectiles.
+const PROJECTILES: &str = "
+[Unseen]
+Inviso=yes
+Image=none
+AA=yes
+Shadow=no
+[Bolt]
+Image=PRBOLT
+ROT=0
+AA=yes
+Shadow=no
+SubjectToCliffs=yes
+[AirBolt]
+Image=PRBOLT
+ROT=60
+AA=yes
+AG=no
+Shadow=no
+[ArcDart]
+Image=PRDART
+ROT=14
+AA=yes
+Acceleration=6
+[AirDart]
+Image=PRDART
+ROT=20
+AA=yes
+AG=no
+Acceleration=8
+[Shell]
+Image=PRSHELL
+SubjectToCliffs=yes
+SubjectToWalls=yes
+Shadow=no
+[FlakShell]
+Image=PRFLAK
+ROT=60
+AA=yes
+AG=no
+Shadow=no
+[Rocket]
+Image=PRROCK
+ROT=11
+AA=yes
+Acceleration=4
+[AirRocket]
+Image=PRROCK
+ROT=16
+AA=yes
+AG=no
+Acceleration=5
+[Mortar]
+Image=PRBALL
+Arcing=yes
+Shadow=yes
+[SlagGob]
+Image=PRSLAG
+Arcing=yes
+[FireGout]
+Image=PRFIRE
+ROT=1
+Shadow=no
+[Bomb]
+Image=PRBOMB
+Arcing=yes
+[Thorn]
+Image=PRTHRN
+Shadow=no
+[Quill]
+Image=PRTHRN
+ROT=60
+AA=yes
+AG=no
+Shadow=no
+[Sting]
+Image=PRTHRN
+ROT=20
+AA=yes
+Shadow=no
+[Spit]
+Image=PRSPIT
+Shadow=yes
+[BigSpit]
+Image=PRGLOB
+Shadow=yes
+[Spore]
+Image=PRSPOR
+ROT=12
+AA=yes
+Acceleration=3
+[BileLob]
+Image=PRGLOB
+Arcing=yes
+[FurnaceUp]
+Image=PRFURN
+Vertical=yes
+DetonationAltitude=20000
+Shadow=no
+[FurnaceDown]
+Image=PRFURD
+Vertical=yes
+DetonationAltitude=20000
+Shadow=no
+";
+
+/// Warheads. The eleven values are for the armour classes none, flak,
+/// plate, light, medium, heavy, wood, steel, concrete and two special ones.
+const WARHEADS: &str = "
+[Pulse]
+Verses=100%,85%,75%,60%,38%,28%,50%,36%,24%,60%,50%
+InfDeath=1
+AnimList=PIFFC
+[Slug]
+Verses=100%,90%,68%,58%,34%,24%,55%,34%,22%,60%,50%
+InfDeath=1
+AnimList=PIFF,PIFF2
+[Barb]
+Verses=105%,88%,72%,58%,36%,24%,46%,32%,22%,60%,50%
+InfDeath=2
+AnimList=PIFFG
+[Lance]
+Verses=38%,42%,50%,100%,94%,84%,62%,68%,50%,80%,70%
+InfDeath=2
+CellSpread=.3
+PercentAtMax=.5
+Wall=yes
+AnimList=ZAPS,ZAPM
+[Beam]
+Verses=72%,70%,66%,88%,92%,94%,66%,72%,56%,80%,70%
+InfDeath=5
+CellSpread=.3
+PercentAtMax=.5
+Wall=yes
+AnimList=ZAPM
+[SplitBeam]
+Verses=95%,90%,84%,80%,70%,62%,95%,90%,82%,80%,70%
+InfDeath=5
+CellSpread=1.2
+PercentAtMax=.35
+Wall=yes
+Wood=yes
+AnimList=ZAPM,ZAPL
+Bright=yes
+[Burst]
+Verses=95%,95%,80%,85%,62%,42%,30%,26%,20%,70%,60%
+InfDeath=2
+CellSpread=1
+PercentAtMax=.4
+AnimList=BOOMAIR
+[Pierce]
+Verses=30%,36%,44%,100%,96%,92%,64%,66%,48%,80%,70%
+InfDeath=3
+CellSpread=.3
+PercentAtMax=.5
+Wall=yes
+Wood=yes
+Rocker=yes
+AnimList=BOOMS,BOOMM
+[Blast]
+Verses=105%,95%,84%,82%,66%,54%,96%,88%,74%,80%,70%
+InfDeath=3
+CellSpread=1.3
+PercentAtMax=.3
+Wall=yes
+Wood=yes
+Rocker=yes
+AnimList=BOOMM,BOOML
+Bright=yes
+[BigBlast]
+Verses=100%,95%,88%,85%,76%,68%,100%,94%,86%,80%,70%
+InfDeath=3
+CellSpread=1.7
+PercentAtMax=.3
+Wall=yes
+Wood=yes
+Rocker=yes
+AnimList=BOOML
+Bright=yes
+[Torch]
+Verses=140%,120%,96%,72%,44%,34%,125%,66%,40%,70%,60%
+InfDeath=4
+CellSpread=.8
+PercentAtMax=.4
+Wood=yes
+AnimList=BLAZE
+Bright=yes
+[Acid]
+Verses=62%,64%,62%,96%,92%,82%,72%,74%,58%,80%,70%
+InfDeath=8
+CellSpread=.4
+PercentAtMax=.5
+Wall=yes
+AnimList=SPLATS
+[Bile]
+Verses=110%,96%,86%,84%,74%,64%,98%,86%,74%,80%,70%
+InfDeath=8
+CellSpread=1.4
+PercentAtMax=.35
+Wall=yes
+Wood=yes
+AnimList=SPLATL
+[Shock]
+Verses=110%,100%,96%,90%,88%,80%,64%,60%,52%,80%,70%
+InfDeath=5
+CellSpread=.3
+PercentAtMax=.5
+AnimList=ZAPG
+[Bite]
+Verses=130%,110%,80%,0%,0%,0%,0%,0%,0%,0%,0%
+InfDeath=1
+[Hymn]
+Verses=100%,100%,100%,100%,100%,100%,0%,0%,0%,0%,0%
+MindControl=yes
+InfDeath=0
+AnimList=PSYRING
+[Shriek]
+Verses=140%,120%,90%,55%,40%,30%,40%,30%,20%,50%,50%
+InfDeath=6
+CellSpread=2.5
+PercentAtMax=.5
+AffectsAllies=no
+AnimList=PSYRING
+[Crush]
+Verses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%
+InfDeath=1
+[Demolish]
+Verses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%
+InfDeath=3
+CellSpread=1
+PercentAtMax=.4
+Wall=yes
+Wood=yes
+AnimList=BOOML
+[Flames]
+Verses=110%,90%,70%,50%,30%,20%,100%,50%,20%,50%,50%
+InfDeath=4
+CellSpread=.5
+PercentAtMax=.5
+Wood=yes
+AnimList=BLAZE
+[Storm]
+Verses=100%,100%,95%,90%,85%,80%,90%,85%,75%,80%,70%
+InfDeath=5
+CellSpread=1.5
+PercentAtMax=.4
+Wall=yes
+Wood=yes
+AnimList=ZAPL
+Bright=yes
+[NUKE]
+Verses=100%,100%,100%,95%,90%,85%,100%,95%,90%,80%,70%
+InfDeath=7
+CellSpread=8
+PercentAtMax=.25
+Wall=yes
+Wood=yes
+Rocker=yes
+AnimList=NUKECLD
+Bright=yes
+[FurnaceMaker]
+NukeMaker=yes
+Verses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%
+[Glow]
+Verses=100%,80%,60%,30%,15%,10%,0%,0%,0%,0%,0%
+InfDeath=7
+[GAS]
+Verses=100%,90%,60%,15%,10%,5%,0%,0%,0%,0%,0%
+InfDeath=8
+CellSpread=.6
+PercentAtMax=1
+[Chorus]
+Verses=100%,100%,95%,90%,85%,80%,100%,95%,90%,80%,70%
+InfDeath=6
+CellSpread=4
+PercentAtMax=.3
+Wall=yes
+AnimList=SPLATL
+[Mutate]
+Verses=100%,100%,100%,0%,0%,0%,0%,0%,0%,0%,0%
+InfDeath=9
+";
+
+/// Superweapons.
+const SUPERS: &str = "
+[HaloStorm]
+Type=LightningStorm
+Action=LightningStorm
+RechargeTime=10
+SidebarImage=SWSTORMI
+ShowTimer=yes
+DisableableFromShell=yes
+Range=10
+[FurnaceRocket]
+Type=MultiMissile
+Action=Nuke
+RechargeTime=11
+WeaponType=FurnaceLift
+SidebarImage=SWFURNI
+ShowTimer=yes
+DisableableFromShell=yes
+Range=8
+[GrandChorus]
+Type=PsychicDominator
+Action=PsychicDominator
+RechargeTime=10.5
+SidebarImage=SWCHORI
+ShowTimer=yes
+DisableableFromShell=yes
+Range=6
+[AegisDome]
+Type=ForceShield
+Action=ForceShield
+RechargeTime=6
+SidebarImage=SWAEGII
+ShowTimer=no
+Range=4
+[SlagPlating]
+Type=IronCurtain
+WeaponType=NukePayload
+Action=IronCurtain
+RechargeTime=5.5
+SidebarImage=SWSLAGI
+ShowTimer=no
+Range=2
+[FarWhisper]
+Type=PsychicReveal
+Action=PsychicReveal
+RechargeTime=3
+SidebarImage=SWWHISI
+ShowTimer=no
+Range=6
+";
+
+/// The game-wide settings.
+const GLOBAL: &str = "
+[General]
+Name=Glasnost free pack
+BaseUnit=MEFOUND,KIWORKS,VCMOTHER
+HarvesterUnit=MEGLEAN,KIHAUL,VCGRAZE
+PadAircraft=MESWIFT,KIBOMB,VCMOTH
+BuildSpeed=.72
+BuildupTime=.055
+RefundPercent=50%
+RepairPercent=22%
+RepairRate=.016
+RepairStep=7
+URepairRate=.016
+IRepairRate=.012
+IRepairStep=6
+ReloadRate=.28
+SelfHealInfantryFrames=80
+SelfHealInfantryAmount=6
+SelfHealUnitFrames=90
+SelfHealUnitAmount=5
+SeparateAircraft=yes
+CurleyShuffle=yes
+FlightLevel=1350
+HoverHeight=110
+HoverBob=26
+MissileSafetyAltitude=700
+VeteranRatio=3
+VeteranCombat=1.2
+VeteranArmor=1.35
+VeteranSpeed=1.15
+VeteranROF=.78
+VeteranSight=1.3
+VeteranCap=2
+MultipleFactory=.8
+LowPowerPenaltyModifier=1.1
+MinLowPowerProductionSpeed=.4
+MaxLowPowerProductionSpeed=.85
+WallBuildSpeedCoefficient=1.4
+HarvesterLoadRate=3
+HarvesterDumpRate=.017
+TiberiumShortScan=7
+TiberiumLongScan=52
+PurifierBonus=.24
+CrewEscape=.45
+AlliedSurvivorDivisor=520
+SovietSurvivorDivisor=260
+ThirdSurvivorDivisor=620
+AlliedCrew=MEWARD
+SovietCrew=KISTOKE
+ThirdCrew=VCACOLY
+Technician=CVWORK
+Engineer=MEWRIGHT
+Pilot=CVMAN
+PrerequisitePower=MEPOWR,KIPOWR,VCPOWR
+PrerequisiteFactory=MEFACT,KIFACT,VCFACT
+PrerequisiteBarracks=MEBARR,KIBARR,VCBARR
+PrerequisiteRadar=MERADR,KIRADR,VCRADR
+PrerequisiteTech=MELABO,KILABO,VCLABO
+PrerequisiteProc=MEREFN,KIREFN,VCREFN
+RepairBay=MEDEPO,KIDEPO,VCDEPO
+Shipyard=MEDOCK,KIDOCK,VCDOCK
+GDIPowerPlant=MEPOWR
+NodRegularPower=KIPOWR
+ThirdPowerPlant=VCPOWR
+DamageFireTypes=FIRE1,FIRE2,FIRE3
+DeadBodies=
+MetallicDebris=DEBRIS1,DEBRIS2,DEBRIS3
+InfantryExplode=POPMAN
+FlamingInfantry=BURNMAN
+InfantryHeadPop=PSYMAN
+InfantryNuked=ASHMAN
+InfantryVirus=MELTMAN
+WindDirection=2
+GuardModeStray=5
+BridgeExplosions=BOOMM,BOOMS
+InfantryMutate=PSYMAN
+InfantryBrute=POPMAN
+MoveFlash=ORDER
+OreTwinkle=SPARKLE
+Parachute=PARACH
+Wake=WAKE
+WarpOut=ZAPL
+WarpIn=ZAPL
+WarpAway=ZAPL
+ChronoPlacement=ZAPL
+ChronoBlast=ZAPL
+ChronoBlastDest=ZAPL
+IronCurtainInvokeAnim=SLAGUP
+ForceShieldInvokeAnim=DOMEUP
+ForceShieldRadius=4
+ForceShieldDuration=420
+ForceShieldBlackoutDuration=900
+NukeTakeOff=LIFTOFF
+WeatherConClouds=CLOUD1,CLOUD2
+WeatherConBolts=BOLT1,BOLT2
+WeatherConBoltExplosion=BOLTHIT
+DominatorFirstAnim=CHORUS1
+DominatorSecondAnim=CHORUS2
+DominatorWarhead=Chorus
+DominatorDamage=130
+DominatorCaptureRange=2
+DominatorFireAtPercentage=65
+LightningWarhead=Storm
+LightningDamage=230
+LightningStormDuration=340
+LightningDeferment=260
+LightningHitDelay=26
+LightningScatterDelay=13
+LightningCellSpread=8
+LightningSeparation=3
+LightningPrintText=yes
+MissileROTVar=.2
+SpyPowerBlackout=900
+CloakDelay=.03
+AttackingAircraftSightRange=4
+GuardAreaTargetingDelay=22
+NormalTargetingDelay=18
+MyEffectivenessCoefficientDefault=100
+TargetEffectivenessCoefficientDefault=-100
+TargetSpecialThreatCoefficientDefault=100
+TargetStrengthCoefficientDefault=0
+TargetDistanceCoefficientDefault=-8
+EnemyHouseThreatBonus=300
+ShipSinkingWeight=3
+GapRadiusInCells=8
+SpyMoneyStealPercent=.4
+ConditionRedSparkingProbability=.03
+ConditionYellowSparkingProbability=.01
+RefinerySmokeFrames=30
+
+[MultiplayerDialogSettings]
+MinMoney=3000
+Money=9000
+MaxMoney=24000
+MoneyIncrement=500
+MinUnitCount=0
+UnitCount=4
+MaxUnitCount=10
+TechLevel=10
+GameSpeed=1
+Crates=yes
+Bases=yes
+ShortGame=yes
+MCVRedeploys=yes
+SuperWeaponsAllowed=yes
+BuildOffAlly=yes
+AlliesAllowed=yes
+AllyChangeAllowed=yes
+BridgeDestruction=yes
+FogOfWar=no
+
+[AudioVisual]
+ConditionRed=25%
+ConditionYellow=50%
+Gravity=5
+ScrollMultiplier=.07
+AllyReveal=yes
+ShroudGrow=no
+SavourDelay=.05
+PoseDir=2
+DeployDir=4
+SmallFire=FIRE1
+LargeFire=FIRE2
+OnFire=FIRE1,FIRE2,FIRE3
+TreeFire=FIRE1,FIRE2
+Smoke=SMOKE1
+OreTwinkleChance=40
+IronCurtainColor=1
+ForceShieldColor=2
+BerserkColor=3
+LaserTargetColor=1
+ExtraUnitLight=.18
+ExtraInfantryLight=.18
+ExtraAircraftLight=.18
+BuildingSlam=SndPlace
+SellSound=SndSell
+GenericClick=SndClick
+GenericBeep=SndClick
+GUIBuildSound=SndClick
+GUITabSound=SndTab
+GUIOpenSound=SndTab
+GUICloseSound=SndTab
+GUIMainButtonSound=SndClick
+GUICheckboxSound=SndClick
+GUIComboOpenSound=SndTab
+GUIComboCloseSound=SndTab
+ScoldSound=SndScold
+CreditTicks=SndMoneyUp,SndMoneyDown
+RadarOn=SndRadarOn
+RadarOff=SndRadarOff
+UpgradeVeteranSound=SndPromote
+UpgradeEliteSound=SndPromote
+BaseUnderAttackSound=SndAlarm
+BuildingDamageSound=BoomS
+BuildingDieSound=BoomL
+BuildingGarrisonedSound=SndPlace
+BuildingRepairedSound=SndRepair
+CreateUnitSound=SndDoor
+CreateInfantrySound=SndDoor
+CreateAircraftSound=SndDoor
+PackupSound=SndDoor
+DeploySound=SndDoor
+CrushSound=SndCrush
+StormSound=SndStorm
+LightningSounds=SndThunder
+DigSound=SndSiren
+CloakSound=SndHymn
+CrateMoneySound=SndMoneyUp
+CrateRevealSound=SndRadarOn
+CrateFireSound=SndPromote
+CrateArmourSound=SndPromote
+CrateSpeedSound=SndPromote
+CrateUnitSound=SndDoor
+CratePromoteSound=SndPromote
+PsychicDominatorActivateSound=SndChorus
+PsychicRevealActivateSound=SndHymn
+PlaceBeaconSound=SndTab
+ChuteSound=SndDrop
+EnterWaterSound=SndSplash
+LeaveWaterSound=SndSplash
+
+[CombatDamage]
+AmmoCrateDamage=130
+BallisticScatter=.8
+BridgeStrength=900
+C4Delay=.028
+C4Warhead=Demolish
+CrushWarhead=Crush
+FlameDamage=Flames
+FlameDamage2=Flames
+V3Warhead=BigBlast
+V3EliteWarhead=BigBlast
+DMislWarhead=BigBlast
+DMislEliteWarhead=BigBlast
+CMislWarhead=BigBlast
+CMislEliteWarhead=BigBlast
+IonCannonWarhead=Storm
+IvanWarhead=Demolish
+DeathWeapon=BoilerBurst
+IronCurtainDuration=640
+MaxDamage=9000
+OccupyWeaponRange=6
+OccupyDamageMultiplier=1.15
+OccupyROFMultiplier=1.2
+PlayerAutoCrush=no
+PlayerReturnFire=yes
+PlayerScatter=no
+PsychicRevealRadius=8
+SplashList=SPLASH1,SPLASH2
+TiberiumExplosionDamage=60
+TreeStrength=220
+ControlledAnimationType=PSYLINK
+PermaControlledAnimationType=PSYLINK
+Scorches=SCORCH1
+Scorches1=SCORCH1
+Scorches2=SCORCH2
+Scorches3=SCORCH3
+Scorches4=SCORCH4
+DefaultSparkSystem=SparkSys
+DefaultSmallGreySmokeSystem=SmokeSys
+DefaultLargeGreySmokeSystem=SmokeSys
+
+[Radiation]
+RadDurationMultiple=1
+RadApplicationDelay=18
+RadLevelMax=420
+RadLevelDelay=90
+RadLightDelay=90
+RadLevelFactor=.18
+RadLightFactor=.11
+RadTintFactor=1
+RadColor=255,150,40
+RadSiteWarhead=Glow
+
+[SpecialWeapons]
+NukeProjectile=FurnaceUp
+NukeDown=FurnaceDown
+NukeWarhead=NUKE
+MutateWarhead=Mutate
+MutateExplosionWarhead=Mutate
+
+[ElevationModel]
+ElevationIncrement=4
+ElevationIncrementBonus=1
+ElevationBonusCap=2
+
+[WallModel]
+AlliedWallTransparency=yes
+WallPenetratorThreshold=0%
+
+[CrateRules]
+CrateMaximum=40
+CrateMinimum=2
+CrateRadius=3
+CrateRegen=3
+UnitCrateType=none
+WoodCrateImg=CRATEW
+CrateImg=CRATE
+WaterCrateImg=CRATES
+HealCrateSound=SndPromote
+
+[Powerups]
+Armor=10,PWARMOR,yes,1.4
+Firepower=10,PWPOWER,yes,1.5
+HealBase=8,PWHEAL,yes
+Money=30,PWMONEY,yes,1700
+Reveal=8,PWEYE,yes
+Speed=10,PWSPEED,yes,1.2
+Veteran=14,PWRANK,yes,1
+Unit=16,none,no
+Invulnerability=0,none,no
+IonStorm=0,none,no
+Gas=0,none,no
+Tiberium=0,none,no
+Pod=0,none,no
+Cloak=0,none,no
+Darkness=0,none,no
+Explosion=0,none,no
+ICBM=0,none,no
+Napalm=0,none,no
+Squad=0,none,no
+
+[IQ]
+MaxIQLevels=5
+SuperWeapons=4
+Production=5
+GuardArea=4
+RepairSell=1
+AutoCrush=2
+Scatter=3
+ContentScan=4
+Aircraft=4
+Harvester=2
+SellBack=2
+
+[Easy]
+Firepower=.9
+Armor=1
+ROF=1.15
+BuildSpeed=1
+[Normal]
+Firepower=1
+Armor=1
+ROF=1
+BuildSpeed=1
+[Difficult]
+Firepower=1.1
+Armor=1
+ROF=.92
+BuildSpeed=1
+
+[AI]
+BuildConst=MEYARD,KIYARD,VCYARD
+BuildPower=MEPOWR,KIPOWR,VCPOWR
+BuildRefinery=MEREFN,KIREFN,VCREFN
+BuildBarracks=MEBARR,KIBARR,VCBARR
+BuildWeapons=MEFACT,KIFACT,VCFACT
+BuildRadar=MERADR,KIRADR,VCRADR
+BuildTech=MELABO,KILABO,VCLABO
+BuildNavalYard=MEDOCK,KIDOCK,VCDOCK
+BuildHelipad=MEPADS,KIPADS,VCPADS
+BuildDefense=MEGUNN,KIGUNN,VCGUNN,MEHEVY,KIHEVY,VCHEVY
+BuildPDefense=MEGUNN,KIGUNN,VCGUNN
+BuildAA=MEFLAK,KIFLAK,VCFLAK
+ConcreteWalls=MEWALL,KIWALL,VCWALL
+AlliedBaseDefenses=MEGUNN,MEFLAK,MEHEVY
+SovietBaseDefenses=KIGUNN,KIFLAK,KIHEVY
+ThirdBaseDefenses=VCGUNN,VCFLAK,VCHEVY
+NeutralTechBuildings=CVPUMP,CVINFI,CVWORX
+CreditReserve=400
+PathDelay=.012
+BlockagePathDelay=50
+
+[Clear]
+Foot=100%
+Track=100%
+Wheel=100%
+Hover=100%
+Float=0%
+Amphibious=100%
+FloatBeach=0%
+Buildable=yes
+[Rough]
+Foot=92%
+Track=78%
+Wheel=62%
+Hover=96%
+Float=0%
+Amphibious=78%
+FloatBeach=0%
+Buildable=yes
+[Road]
+Foot=100%
+Track=112%
+Wheel=125%
+Hover=105%
+Float=0%
+Amphibious=110%
+FloatBeach=0%
+Buildable=yes
+[Water]
+Foot=0%
+Track=0%
+Wheel=0%
+Hover=100%
+Float=100%
+Amphibious=90%
+FloatBeach=100%
+Buildable=no
+[Beach]
+Foot=88%
+Track=76%
+Wheel=60%
+Hover=100%
+Float=0%
+Amphibious=80%
+FloatBeach=60%
+Buildable=no
+[Rock]
+Foot=0%
+Track=0%
+Wheel=0%
+Hover=0%
+Float=0%
+Amphibious=0%
+FloatBeach=0%
+Buildable=no
+[Wall]
+Foot=0%
+Track=0%
+Wheel=0%
+Hover=0%
+Float=0%
+Amphibious=0%
+FloatBeach=0%
+Buildable=no
+[Tiberium]
+Foot=90%
+Track=74%
+Wheel=60%
+Hover=92%
+Float=0%
+Amphibious=72%
+FloatBeach=0%
+Buildable=no
+[Ice]
+Foot=80%
+Track=80%
+Wheel=60%
+Hover=100%
+Float=0%
+Amphibious=80%
+FloatBeach=0%
+Buildable=no
+[Railroad]
+Foot=95%
+Track=90%
+Wheel=70%
+Hover=100%
+Float=0%
+Amphibious=90%
+FloatBeach=0%
+Buildable=no
+[Tunnel]
+Foot=100%
+Track=100%
+Wheel=100%
+Hover=100%
+Float=0%
+Amphibious=100%
+FloatBeach=0%
+Buildable=no
+[Weeds]
+Foot=80%
+Track=70%
+Wheel=60%
+Hover=90%
+Float=0%
+Amphibious=70%
+FloatBeach=0%
+Buildable=no
+
+[ORE]
+Name=Ore
+UIName=Name:ORE
+Image=1
+Value=28
+Growth=2100
+GrowthPercentage=.055
+Spread=2100
+SpreadPercentage=.05
+[GEMS]
+Name=Crystal
+UIName=Name:GEMS
+Image=2
+Value=52
+Growth=9500
+GrowthPercentage=.02
+Spread=9500
+SpreadPercentage=.02
+";
+
+/// The behaviour sections: name, whether it ignores threats, may be
+/// recruited, strikes back and scatters, and its two delays in minutes.
+const BEHAVIOURS: &[(&str, [bool; 4], f32, f32)] = &[
+    ("Sleep", [true, false, false, false], 0.08, 0.08),
+    ("Harmless", [true, false, false, false], 0.08, 0.08),
+    ("Ambush", [false, false, true, true], 0.03, 0.03),
+    ("Attack", [false, false, true, true], 0.016, 0.016),
+    ("Capture", [false, false, false, false], 0.016, 0.016),
+    ("Eaten", [false, false, false, false], 0.016, 0.016),
+    ("Guard", [false, true, true, true], 0.016, 0.011),
+    ("Area Guard", [false, true, true, true], 0.016, 0.011),
+    ("Harvest", [false, false, false, false], 0.016, 0.016),
+    ("Hunt", [false, true, true, true], 0.016, 0.016),
+    ("Move", [false, false, false, false], 0.016, 0.016),
+    ("Retreat", [false, false, false, false], 0.016, 0.016),
+    ("Return", [false, false, false, false], 0.016, 0.016),
+    ("Stop", [false, true, true, true], 0.016, 0.016),
+    ("Unload", [false, false, false, false], 0.016, 0.016),
+    ("Enter", [false, false, false, false], 0.016, 0.016),
+    ("Construction", [true, false, false, false], 0.003, 0.003),
+    ("Selling", [true, false, false, false], 0.003, 0.003),
+    ("Repair", [true, false, false, false], 0.016, 0.016),
+    ("Missile", [true, false, false, false], 0.016, 0.016),
+    ("Open", [true, false, false, false], 0.016, 0.016),
+    ("Rescue", [false, false, true, true], 0.016, 0.016),
+    ("Patrol", [false, false, true, true], 0.016, 0.016),
+    ("Sticky", [false, false, true, false], 0.016, 0.016),
+    ("QMove", [false, false, false, false], 0.016, 0.016),
+    ("Sabotage", [false, false, false, false], 0.016, 0.016),
+];
+
+/// The colour definitions, in the order the lobby's slots pick from: hue,
+/// saturation and brightness.
+// spec: S-0103 (the lobby colours stand at fixed positions of the list)
+const COLOURS: [(&str, [u8; 3]); 16] = [
+    ("LightGrey", [0, 0, 200]),
+    ("Amber", [36, 235, 250]),
+    ("Charcoal", [0, 0, 90]),
+    ("Slate", [150, 60, 150]),
+    ("Brick", [6, 170, 170]),
+    ("Scarlet", [0, 240, 235]),
+    ("Tangerine", [18, 240, 250]),
+    ("Rose", [222, 130, 250]),
+    ("Violet", [196, 200, 220]),
+    ("Olive", [50, 160, 140]),
+    ("Cobalt", [156, 225, 235]),
+    ("Teal", [122, 200, 170]),
+    ("Sky", [134, 150, 245]),
+    ("Sand", [30, 90, 220]),
+    ("Leaf", [82, 220, 205]),
+    ("White", [0, 0, 240]),
+];
+
+/// The animation types with their art settings. A rate is in frames a game
+/// minute of 900 ticks.
+// spec: S-0109 claim 2 (rate)
+pub const ANIMATIONS: &[(&str, &str)] = &[
+    ("BOOMS", "Report=BoomS\nScorch=yes"),
+    // spec: S-0615 (the second animation of the list is the electric death)
+    ("SHOCKED", "Report=SndZap"),
+    ("BOOMM", "Report=BoomM\nCrater=yes"),
+    ("BOOML", "Report=BoomL\nCrater=yes"),
+    ("BOOMAIR", "Report=BoomS"),
+    ("BLAZE", "Report=SndFlame\nScorch=yes"),
+    ("PIFF", "Report=HitPing"),
+    ("PIFF2", "Report=HitPing"),
+    ("PIFFC", ""),
+    ("PIFFG", ""),
+    ("ZAPS", "Report=HitZap"),
+    ("ZAPM", "Report=HitZap\nScorch=yes"),
+    ("ZAPL", "Report=HitZap\nScorch=yes"),
+    ("ZAPG", "Report=HitZap"),
+    ("SPLATS", "Report=HitAcid"),
+    ("SPLATL", "Report=HitAcid\nScorch=yes"),
+    ("FLASHO", "Rate=900"),
+    ("FLASHB", "Rate=900"),
+    ("FLASHC", "Rate=900"),
+    ("FLASHG", "Rate=900"),
+    ("FIRE1", "LoopStart=0\nLoopCount=-1"),
+    ("FIRE2", "LoopStart=0\nLoopCount=-1"),
+    ("FIRE3", "LoopStart=0\nLoopCount=-1"),
+    ("SMOKE1", "Rate=300"),
+    ("SGRYSMK1", "Rate=450"),
+    ("TRAIL", "Rate=450"),
+    ("SPLASH1", "Report=SndSplash"),
+    ("SPLASH2", "Report=SndSplash"),
+    ("WAKE", "Rate=225\nFlat=yes"),
+    ("ORDER", "Rate=450\nFlat=yes"),
+    ("SPARKLE", "Rate=300"),
+    ("PARACH", "LoopCount=-1"),
+    ("PSYLINK", "LoopCount=-1"),
+    ("PSYRING", "Rate=450"),
+    (
+        "BURNMAN",
+        "Rate=450\nReport=SndFlame\nIsFlamingGuy=yes\nRunningFrames=6",
+    ),
+    ("POPMAN", ""),
+    ("PSYMAN", ""),
+    ("ASHMAN", ""),
+    (
+        "MELTMAN",
+        "Report=HitAcid\nSpawnsParticle=Smoke\nNumParticles=2",
+    ),
+    (
+        "DEBRIS1",
+        "Bouncer=yes\nElasticity=.4\nMaxXYVel=16\nMinZVel=14\nLoopCount=-1",
+    ),
+    (
+        "DEBRIS2",
+        "Bouncer=yes\nElasticity=.4\nMaxXYVel=14\nMinZVel=12\nLoopCount=-1",
+    ),
+    (
+        "DEBRIS3",
+        "Bouncer=yes\nElasticity=.4\nMaxXYVel=18\nMinZVel=11\nLoopCount=-1",
+    ),
+    ("SLAGUP", "Report=SndPlace"),
+    ("DOMEUP", "Report=SndDome"),
+    ("LIFTOFF", "Report=SndRocket"),
+    ("NUKEBALL", ""),
+    (
+        "NUKECLD",
+        "Rate=300\nReport=BoomNuke\nForceBigCraters=yes\nCrater=yes",
+    ),
+    ("PSIWARN", "LoopCount=-1\nRate=3"),
+    ("CLOUD1", "Rate=300"),
+    ("CLOUD2", "Rate=300"),
+    ("BOLT1", "Rate=900"),
+    ("BOLT2", "Rate=900"),
+    ("BOLTHIT", "Report=SndThunder\nScorch=yes"),
+    ("CHORUS1", "Rate=300\nReport=SndChorus"),
+    ("CHORUS2", "Rate=450\nReport=BoomL"),
+    ("PWARMOR", "Rate=450"),
+    ("PWPOWER", "Rate=450"),
+    ("PWHEAL", "Rate=450"),
+    ("PWMONEY", "Rate=450"),
+    ("PWEYE", "Rate=450"),
+    ("PWSPEED", "Rate=450"),
+    ("PWRANK", "Rate=450"),
+];
+
+/// Projectile pictures, and whether they turn with their flight.
+pub const SHOTS: [(&str, bool); 13] = [
+    ("PRBOLT", true),
+    ("PRDART", true),
+    ("PRSHELL", false),
+    ("PRFLAK", false),
+    ("PRROCK", true),
+    ("PRBALL", false),
+    ("PRSLAG", false),
+    ("PRFIRE", false),
+    ("PRBOMB", true),
+    ("PRTHRN", true),
+    ("PRSPIT", false),
+    ("PRGLOB", false),
+    ("PRSPOR", false),
+];
+
+fn list(out: &mut String, name: &str, items: &[String]) {
+    let _ = writeln!(out, "\n[{name}]");
+    for (i, v) in items.iter().enumerate() {
+        let _ = writeln!(out, "{}={v}", i + 1);
+    }
+}
+
+/// The building types of the three sides: name, side, role.
+pub fn side_buildings() -> Vec<(String, usize, Role)> {
+    (0..3)
+        .flat_map(|s| ROLES.map(|(r, end)| (format!("{}{end}", SIDES[s].0), s, r)))
+        .collect()
+}
+
+/// A side's vehicle for a role: base unit or harvester.
+fn special(side: usize, role: Role) -> &'static str {
+    match (role, side) {
+        (Role::Yard, 0) => "MEFOUND",
+        (Role::Yard, 1) => "KIWORKS",
+        (Role::Yard, _) => "VCMOTHER",
+        (_, 0) => "MEGLEAN",
+        (_, 1) => "KIHAUL",
+        (_, _) => "VCGRAZE",
+    }
+}
+
+/// The name an overlay has at each position of the engine's list.
+// spec: S-0112 (the fixed positions of ore, walls, crates and veins)
+pub fn overlays() -> Vec<String> {
+    let mut v: Vec<String> = (0..241).map(|i| format!("BLANK{i:03}")).collect();
+    v[0] = "WALLME".into();
+    v[2] = "WALLVC".into();
+    v[26] = "WALLKI".into();
+    v[4] = "CRATE".into();
+    v[5] = "CRATEW".into();
+    v[6] = "CRATES".into();
+    for k in 0..20 {
+        v[102 + k] = format!("ORA{:02}", k + 1);
+        v[27 + k] = format!("ORB{:02}", k + 1);
+    }
+    v
+}
+
+/// The rules file.
+pub fn rules_ini() -> String {
+    let mut out =
+        String::from("; Rules of the Glasnost free pack: an invented game, no stock values.\n");
+    let countries: Vec<String> = SIDES
+        .iter()
+        .flat_map(|s| s.3.iter().map(|c| (*c).to_owned()))
+        .chain(["Neutral".to_owned(), "Special".to_owned()])
+        .collect();
+    list(&mut out, "Countries", &countries);
+    out += "\n[Sides]\n";
+    for s in SIDES {
+        let _ = writeln!(out, "{}={}", s.1.replace(' ', ""), s.3.join(","));
+    }
+    out += "Civilian=Neutral\nMutant=Special\n";
+    // Each country has one leaning.
+    let leanings = [
+        ("Averne", "ROF=.94"),
+        ("Solhavn", "CostAircraftMult=.88"),
+        ("Tirenne", "SpeedUnitsMult=1.08"),
+        ("Brightwater", "IncomeMult=1.07"),
+        ("Dravik", "ArmorUnitsMult=.93"),
+        ("Morrowgate", "BuildTimeUnitsMult=.9"),
+        ("Cinderholt", "Firepower=1.06"),
+        ("Lithe", "SpeedInfantryMult=1.15"),
+        ("Vesper", "CostInfantryMult=.86"),
+        ("Umbrel", "CostDefensesMult=.86"),
+    ];
+    let colours = [
+        "Cobalt",
+        "Sky",
+        "Teal",
+        "Amber",
+        "Scarlet",
+        "Tangerine",
+        "Brick",
+        "Leaf",
+        "Violet",
+        "Rose",
+    ];
+    for (i, (c, key)) in leanings.iter().enumerate() {
+        let side = SIDES.iter().find(|s| s.3.contains(c)).map_or("", |s| s.1);
+        let _ = writeln!(
+            out,
+            "\n[{c}]\nUIName=Name:{c}\nName={c}\nSuffix={}\nPrefix={}\nColor={}\nMultiplay=yes\nMultiplayPassive=no\nSide={}\nSmartAI=yes\n{key}",
+            &c[..3],
+            &c[..1],
+            colours[i],
+            side.replace(' ', ""),
+        );
+    }
+    for (c, side) in [("Neutral", "Civilian"), ("Special", "Mutant")] {
+        let _ = writeln!(
+            out,
+            "\n[{c}]\nUIName=Name:{c}\nName={c}\nSuffix={}\nPrefix=N\nColor=LightGrey\nMultiplay=no\nMultiplayPassive=yes\nSide={side}",
+            &c[..3]
+        );
+    }
+    out += "\n[Colors]\n";
+    for (n, [h, s, v]) in COLOURS {
+        let _ = writeln!(out, "{n}={h},{s},{v}");
+    }
+    out += "\n[ColorAdd]\nNone=0,0,0\nSlag=90,30,0\nDome=0,60,90\nHymn=60,0,70\n";
+    for (n, k, rate, aa) in BEHAVIOURS {
+        let yes = |b: bool| if b { "yes" } else { "no" };
+        let _ = writeln!(
+            out,
+            "\n[{n}]\nNoThreat={}\nZombie=no\nRecruitable={}\nParalyzed=no\nRetaliate={}\nScatter={}\nRate={rate}\nAARate={aa}",
+            yes(k[0]),
+            yes(k[1]),
+            yes(k[2]),
+            yes(k[3]),
+        );
+    }
+
+    let mut buildings: Vec<String> = side_buildings().into_iter().map(|b| b.0).collect();
+    buildings.extend(SIDES.map(|s| format!("{}WALL", s.0)));
+    buildings.extend(CIVILS.map(|c| c.1.to_owned()));
+    list(&mut out, "BuildingTypes", &buildings);
+    list(&mut out, "InfantryTypes", &sections(INFANTRY));
+    list(&mut out, "VehicleTypes", &sections(VEHICLES));
+    list(&mut out, "AircraftTypes", &sections(AIRCRAFT));
+    list(&mut out, "WeaponTypes", &sections(WEAPONS));
+    list(&mut out, "Projectiles", &sections(PROJECTILES));
+    list(&mut out, "Warheads", &sections(WARHEADS));
+    list(&mut out, "SuperWeaponTypes", &sections(SUPERS));
+    list(
+        &mut out,
+        "Animations",
+        &ANIMATIONS
+            .iter()
+            .map(|a| a.0.to_owned())
+            .collect::<Vec<_>>(),
+    );
+    list(
+        &mut out,
+        "Tiberiums",
+        &["ORE".to_owned(), "GEMS".to_owned()],
+    );
+    let overlays = overlays();
+    out += "\n[OverlayTypes]\n";
+    for (i, v) in overlays.iter().enumerate() {
+        let _ = writeln!(out, "{i}={v}");
+    }
+    let mut plants: Vec<String> = (1..=terrain::PLANTS)
+        .map(|i| format!("TREE{i:02}"))
+        .collect();
+    plants.extend((1..=3).map(|i| format!("ROCK{i:02}")));
+    plants.push("LODE".into());
+    list(&mut out, "TerrainTypes", &plants);
+    let smudges: Vec<String> = ["CRATER", "SCORCH"]
+        .iter()
+        .flat_map(|s| (1..=4).map(move |i| format!("{s}{i}")))
+        .collect();
+    list(&mut out, "SmudgeTypes", &smudges);
+    list(
+        &mut out,
+        "Particles",
+        &["Spark".to_owned(), "Smoke".to_owned()],
+    );
+    list(
+        &mut out,
+        "ParticleSystems",
+        &[
+            "SparkSys".to_owned(),
+            "SmokeSys".to_owned(),
+            "GasCloudSys".to_owned(),
+        ],
+    );
+    out += GLOBAL;
+    out += "
+[Spark]
+BehavesLike=Spark
+MaxEC=26
+XVelocity=14
+YVelocity=14
+MinZVelocity=9
+ZVelocityRange=14
+ColorList=(255,240,190),(255,170,50),(160,60,10)
+StartColor1=255,255,220
+StartColor2=255,190,90
+ColorSpeed=.12
+[Smoke]
+Image=SMOKE1
+BehavesLike=Smoke
+MaxEC=60
+Velocity=2
+Deacc=.02
+WindEffect=2
+StateAIAdvance=5
+StartStateAI=0
+EndStateAI=9
+DeleteOnStateLimit=yes
+[SparkSys]
+BehavesLike=Spark
+HoldsWhat=Spark
+Lifetime=20
+SpawnFrames=1
+ParticleCap=12
+SparkSpawnFrames=6
+SpawnSparkPercentage=.4
+[SmokeSys]
+BehavesLike=Smoke
+HoldsWhat=Smoke
+Lifetime=40
+SpawnFrames=6
+SpawnRadius=20
+[GasCloudSys]
+BehavesLike=Gas
+HoldsWhat=Smoke
+Lifetime=-1
+";
+
+    for (side, (letters, _, _, countries)) in SIDES.iter().enumerate() {
+        for (role, per, common) in BUILDINGS {
+            let id = format!(
+                "{letters}{}",
+                ROLES.iter().find(|r| r.0 == role).map_or("", |r| r.1)
+            );
+            let [cost, strength, power] = per[side];
+            let common = common.replace('%', special(side, role));
+            let level = if common.contains("TechLevel=") {
+                ""
+            } else {
+                "TechLevel=1\n"
+            };
+            let _ = write!(
+                out,
+                "\n[{id}]\nUIName=Name:{id}\nName={id}\nCost={cost}\nStrength={strength}\nPower={power}\n{level}{common}Owner={}\nAIBasePlanningSide={side}\nRepairable=yes\nCapturable=yes\nCrewed=yes\nExplosion=BOOML,BOOMM\nDebrisAnims=DEBRIS1,DEBRIS2,DEBRIS3\nMinDebris=3\nMaxDebris=7\nLeaveRubble=no\nThreatPosed={}\nAdjacent=4\nBombable=yes\nWorkingSound={}\nDieSound=BoomL\n",
+                countries.join(","),
+                match role {
+                    Role::Gun | Role::Flak => 25,
+                    Role::Heavy => 40,
+                    Role::Strike => 30,
+                    _ => 0,
+                },
+                match (role, side) {
+                    (Role::Power, 0) => "AmbHum",
+                    (Role::Power, 1) => "AmbEngine",
+                    (Role::Power, _) => "AmbBreath",
+                    _ => "",
+                },
+            );
+            let _ = writeln!(out, "{}", section_body(BUILDING_EXTRAS, &id));
+        }
+        let _ = write!(
+            out,
+            "\n[{letters}WALL]\nUIName=Name:{letters}WALL\nName={letters}WALL\nCost={}\nStrength={}\nArmor=concrete\nTechLevel=1\nOwner={}\nWall=yes\nToOverlay=WALL{letters}\nPrerequisite=BARRACKS\nAdjacent=5\nGuardRange=5\nBuildCat=Combat\nBaseNormal=no\nRepairable=no\nSelectable=no\nNominal=yes\nSight=1\n",
+            [95, 80, 75][side],
+            [160, 210, 150][side],
+            countries.join(","),
+        );
+        let _ = write!(
+            out,
+            "\n[WALL{letters}]\nName={letters} wall\nWall=yes\nLand=Wall\nArmor=concrete\nStrength={}\nCrushable=no\nLegalTarget=yes\n",
+            [160, 210, 150][side]
+        );
+    }
+    for id in sections(CIVIL) {
+        let _ = writeln!(
+            out,
+            "\n[{id}]\nUIName=Name:{id}\nName={id}\nCost=500\nTechLevel=-1\nPower=0\nRepairable=yes\nBaseNormal=no\nExplosion=BOOMM,BOOML\nDebrisAnims=DEBRIS1,DEBRIS2\nMinDebris=1\nMaxDebris=4\nLeaveRubble=no\nDieSound=BoomL\n{}",
+            section_body(CIVIL, &id)
+        );
+    }
+    for id in sections(INFANTRY) {
+        let body = section_body(INFANTRY, &id);
+        let level = if body.contains("TechLevel=") {
+            ""
+        } else {
+            "TechLevel=1\n"
+        };
+        let who = if id.starts_with("CV") { "" } else { &id };
+        let voice = voices(who);
+        let _ = writeln!(
+            out,
+            "\n[{id}]\nUIName=Name:{id}\nName={id}\n{level}Locomotor=@walk\nMovementZone=Infantry\nSpeedType=Foot\nCategory=Soldier\nPip={}\nSize=1\nThreatPosed=10\nSuppressionThreshold=60\n{}VeteranAbilities=STRONGER,FIREPOWER,SIGHT\nEliteAbilities=SELF_HEAL,STRONGER,FIREPOWER,ROF\nDieSound={}\n{voice}{body}",
+            if body.contains("Engineer") {
+                "yellow"
+            } else if body.contains("BuildLimit") {
+                "red"
+            } else {
+                "green"
+            },
+            if body.contains("Crushable") {
+                ""
+            } else {
+                "Crushable=yes\n"
+            },
+            match &id[..2] {
+                "VC" => "DieChoir",
+                "KI" => "DieKiln",
+                _ => "DieMan",
+            },
+        );
+    }
+    for id in sections(VEHICLES) {
+        // The turret setting follows the model.
+        let mut body = section_body(VEHICLES, &id)
+            .replace("Turret=yes\n", "")
+            .replace("Turret=no\n", "");
+        if units::craft(&id).turret.is_some() {
+            body += "Turret=yes\n";
+        }
+        let level = if body.contains("TechLevel=") {
+            ""
+        } else {
+            "TechLevel=1\n"
+        };
+        let motion = if body.contains("JumpjetSpeed") {
+            "Locomotor=@jet\nJumpJet=yes\nBalloonHover=yes\nMovementZone=Fly\nSpeedType=Hover\nConsideredAircraft=yes\nHoverAttack=yes\nCrashable=yes\nJumpjetClimb=12\nJumpjetCrash=16\nJumpjetAccel=2\nJumpjetWobbles=.06\nJumpjetDeviation=30\nWeight=1\n"
+        } else if body.contains("Locomotor=") {
+            ""
+        } else if naval(&id) {
+            "Locomotor=@ship\nSpeedType=Float\nMovementZone=Water\nNaval=yes\n"
+        } else if id.starts_with("CV") {
+            "Locomotor=@drive\nSpeedType=Wheel\nMovementZone=Normal\n"
+        } else {
+            "Locomotor=@drive\nSpeedType=Track\nMovementZone=Crusher\nCrusher=yes\n"
+        };
+        let quick =
+            ["MESKIFF", "MEVIGIL", "VCBEETLE", "VCTHORN", "KIRATTLE"].contains(&id.as_str());
+        let who = if id.starts_with("CV") { "" } else { &id };
+        let _ = writeln!(
+            out,
+            "\n[{id}]\nUIName=Name:{id}\nName={id}\n{level}{motion}ROT={}\nCategory=AFV\nSize=3\nThreatPosed=15\nCrewed=no\nExplosion=BOOMM,BOOML\nDebrisAnims=DEBRIS1,DEBRIS2\nMinDebris=2\nMaxDebris=5\nBombable=yes\nVeteranAbilities=STRONGER,FIREPOWER,SIGHT\nEliteAbilities=SELF_HEAL,STRONGER,FIREPOWER,ROF\nMoveSound={}\nDieSound=BoomM\n{}{}",
+            if quick { 8 } else { 5 },
+            move_sound(&id, body.contains("JumpjetSpeed")),
+            voices(who),
+            body,
+        );
+    }
+    for id in sections(AIRCRAFT) {
+        let _ = writeln!(
+            out,
+            "\n[{id}]\nUIName=Name:{id}\nName={id}\nTechLevel=1\nLocomotor=@fly\nMovementZone=Fly\nSpeedType=Winged\nLandable=yes\nAirportBound=yes\nCrashable=yes\nCategory=AirPower\nPipScale=Ammo\nThreatPosed=20\nConsideredAircraft=yes\nExplosion=BOOMM\nVeteranAbilities=STRONGER,FIREPOWER\nEliteAbilities=STRONGER,FIREPOWER,ROF\nMoveSound={}\nDieSound=BoomM\n{}{}",
+            move_sound(&id, true),
+            voices(&id),
+            section_body(AIRCRAFT, &id)
+        );
+    }
+    for text in [WEAPONS, PROJECTILES, WARHEADS] {
+        out += text;
+    }
+    for id in sections(SUPERS) {
+        let _ = writeln!(
+            out,
+            "\n[{id}]\nUIName=Name:{id}\nName={id}\nIsPowered=yes\n{}",
+            section_body(SUPERS, &id)
+        );
+    }
+    for v in &overlays {
+        if v.starts_with("OR") {
+            let _ = writeln!(
+                out,
+                "\n[{v}]\nName={v}\nTiberium=yes\nLand=Tiberium\nLegalTarget=no\nRadarInvisible=no"
+            );
+        } else if v.starts_with("CRATE") {
+            let _ = writeln!(
+                out,
+                "\n[{v}]\nName={v}\nCrate=yes\nLegalTarget=no\nRadarInvisible=yes"
+            );
+        }
+    }
+    for p in &plants {
+        let extra = if p == "LODE" {
+            "SpawnsTiberium=yes\nIsAnimated=yes\nAnimationRate=3\nAnimationProbability=.003\nImmune=yes\nLightVisibility=2500\nLightIntensity=.02"
+        } else if p.starts_with("ROCK") {
+            "Immune=yes"
+        } else {
+            "Strength=220\nArmor=wood"
+        };
+        let _ = writeln!(
+            out,
+            "\n[{p}]\nName={p}\nUIName=Name:{}\nTheater=yes\nRadarInvisible=no\nTemperateOccupationBits=7\nSnowOccupationBits=7\n{extra}",
+            &p[..4]
+        );
+    }
+    for s in &smudges {
+        let big = s.ends_with('3') || s.ends_with('4');
+        let _ = writeln!(
+            out,
+            "\n[{s}]\nTheater=yes\n{}=yes\nWidth={n}\nHeight={n}",
+            if s.starts_with("CR") {
+                "Crater"
+            } else {
+                "Burn"
+            },
+            n = 1 + i32::from(big),
+        );
+    }
+    expand(&out)
+}
+
+/// Whether a vehicle is a ship.
+pub fn naval(id: &str) -> bool {
+    ["MEKEEL", "MESPIRE", "KITUG", "KIDREAD", "VCEEL", "VCKRAKEN"].contains(&id)
+}
+
+fn move_sound(id: &str, air: bool) -> &'static str {
+    match (&id[..2], air, naval(id)) {
+        ("ME", true, _) => "MovJet",
+        ("KI", true, _) => "MovRotor",
+        ("VC", true, _) => "MovWing",
+        (_, _, true) => "MovShip",
+        ("ME", ..) => "MovHover",
+        ("VC", ..) => "MovLegs",
+        ("KI", ..) => "MovTrack",
+        _ => "MovCar",
+    }
+}
+
+/// The voice settings of a unit that has a voice.
+fn voices(id: &str) -> String {
+    if id.is_empty() {
+        return String::new();
+    }
+    format!("VoiceSelect={id}Sel\nVoiceMove={id}Mov\nVoiceAttack={id}Att\nVoiceFeedback=\n")
+}
+
+/// The settings a text gives in a section.
+fn section_body(text: &str, section: &str) -> String {
+    let mut on = false;
+    let mut out = String::new();
+    for l in text.lines() {
+        if let Some(s) = l.trim().strip_prefix('[') {
+            on = s.strip_suffix(']') == Some(section);
+        } else if on && !l.trim().is_empty() {
+            out += l.trim();
+            out.push('\n');
+        }
+    }
+    out
+}
+
+/// Where a soldier's shot leaves: forward, left and up.
+fn muzzle(id: &str) -> [i32; 3] {
+    match id {
+        "MEARC" | "KIBOIL" | "VCSPIT" => [90, 0, 130],
+        "VCHOUND" => [80, 0, 60],
+        _ => [90, 0, 95],
+    }
+}
+
+/// The art file.
+pub fn art_ini() -> String {
+    let mut out = String::from("; Art settings of the Glasnost free pack.\n");
+    for (name, _, role) in side_buildings() {
+        let (w, h) = role.size();
+        let _ = writeln!(
+            out,
+            "\n[{name}]\nImage={name}\nCameo={name}IC\nFoundation={w}x{h}\nHeight={}\nBuildup={name}MK\nActiveAnim={name}A\nActiveAnimPowered=yes\nTheater=no\nNewTheater=no\nPrimaryFireFLH=0,0,{}",
+            height_of(role),
+            if role == Role::Heavy { 420 } else { 160 },
+        );
+        match role {
+            Role::Refinery => out += "QueueingCell=3,1\nDockingOffset0=256,0,0\n",
+            Role::Pad => out += "DockingOffset0=0,0,40\n",
+            Role::Depot => out += "DockingOffset0=0,0,20\n",
+            _ => {}
+        }
+        let _ = writeln!(
+            out,
+            "\n[{name}A]\nImage={name}A\nLoopStart=0\nLoopCount=-1\nRate=300\nNormalized=yes"
+        );
+    }
+    for (c, name) in CIVILS {
+        let (w, h) = c.size();
+        let _ = writeln!(
+            out,
+            "\n[{name}]\nImage={name}\nFoundation={w}x{h}\nHeight=3\nTheater=no\nNewTheater=no"
+        );
+        for (n, (x, y)) in [
+            (0, 6),
+            (18, -4),
+            (-18, -4),
+            (9, 2),
+            (-9, 2),
+            (26, 0),
+            (-26, 0),
+            (0, -10),
+            (14, -14),
+            (-14, -14),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let _ = writeln!(out, "MuzzleFlash{n}={x},{y}");
+        }
+        if c == Civil::Pump {
+            let _ = writeln!(
+                out,
+                "ActiveAnim={name}A\n\n[{name}A]\nImage={name}A\nLoopStart=0\nLoopCount=-1\nRate=300\nNormalized=yes"
+            );
+        }
+    }
+    for s in SIDES {
+        let _ = writeln!(
+            out,
+            "\n[{0}WALL]\nImage={0}WALL\nCameo={0}WALLIC\nFoundation=1x1\nHeight=1\nTheater=no\n\n[WALL{0}]\nImage=WALL{0}\nTheater=no\nDamageLevels=3",
+            s.0
+        );
+    }
+    for id in infantry::IDS {
+        let [f, l, u] = muzzle(id);
+        let _ = writeln!(
+            out,
+            "\n[{id}]\nImage={id}\nCameo={id}IC\nSequence={id}Sequence\nCrawls=yes\nRemapable=yes\nFireUp=2\nFireProne=2\nPrimaryFireFLH={f},{l},{u}\nSecondaryFireFLH={f},{l},{u}\n\n[{id}Sequence]"
+        );
+        for (k, v) in infantry::sequence() {
+            let _ = writeln!(out, "{k}={v}");
+        }
+    }
+    for id in units::IDS {
+        let turret = matches!(
+            id,
+            "METURR" | "MEFLAKT" | "KITURR" | "KIFLAKT" | "VCTURR" | "VCFLAKT"
+        );
+        let _ = writeln!(out, "\n[{id}]\nImage={id}\nVoxel=yes\nRemapable=yes");
+        if !turret && !id.starts_with("CV") {
+            let _ = writeln!(out, "Cameo={id}IC");
+        }
+        if !turret {
+            let [f, l, u] = gun(id);
+            let _ = writeln!(
+                out,
+                "PrimaryFireFLH={f},{l},{u}\nSecondaryFireFLH={f},{l},{}",
+                u + 30
+            );
+        }
+    }
+    for (name, keys) in ANIMATIONS {
+        let _ = writeln!(
+            out,
+            "\n[{name}]\nImage={name}\n{keys}{}",
+            if keys.contains("Rate=") || keys.is_empty() {
+                ""
+            } else {
+                "\nRate=450"
+            }
+        );
+    }
+    for (name, turns) in SHOTS {
+        let _ = writeln!(
+            out,
+            "\n[{name}]\nImage={name}\nRotates={}\nAnimPalette=yes",
+            if turns { "yes" } else { "no" }
+        );
+        if !turns {
+            out += "AnimLow=0\nAnimHigh=3\nAnimRate=2\n";
+        }
+        if name == "PRROCK" || name == "PRSLAG" {
+            out += "Trailer=TRAIL\nSpawnDelay=2\n";
+        }
+    }
+    for name in ["PRFURN", "PRFURD"] {
+        let _ = writeln!(
+            out,
+            "\n[{name}]\nImage={name}\nAnimPalette=yes\nTrailer=TRAIL\nSpawnDelay=1"
+        );
+    }
+    for v in overlays() {
+        if v.starts_with("OR") || v.starts_with("CRATE") {
+            let _ = writeln!(out, "\n[{v}]\nImage={v}\nTheater=no");
+        }
+    }
+    for i in 1..=terrain::PLANTS {
+        let _ = writeln!(out, "\n[TREE{i:02}]\nImage=TREE{i:02}\nTheater=yes");
+    }
+    for i in 1..=3 {
+        let _ = writeln!(out, "\n[ROCK{i:02}]\nImage=ROCK{i:02}\nTheater=yes");
+    }
+    out += "\n[LODE]\nImage=LODE\nTheater=yes\n";
+    for i in 1..=4 {
+        let _ = writeln!(
+            out,
+            "\n[CRATER{i}]\nImage=CRATER{i}\nTheater=yes\n\n[SCORCH{i}]\nImage=SCORCH{i}\nTheater=yes"
+        );
+    }
+    out
+}
+
+/// A building's height in levels.
+pub fn height_of(role: Role) -> i32 {
+    match role {
+        Role::Gun | Role::Flak => 2,
+        Role::Pad | Role::Depot => 2,
+        Role::Heavy | Role::Radar | Role::Strike => 6,
+        _ => 4,
+    }
+}
+
+/// Where a craft's shot leaves.
+fn gun(id: &str) -> [i32; 3] {
+    match id {
+        "MEHALO" | "KIANVIL" | "VCBEHEM" => [170, 0, 130],
+        "MELENS" => [120, 0, 190],
+        "KITHUMP" | "VCSNAIL" => [60, 0, 230],
+        "MESPIRE" => [120, 0, 330],
+        "KIDREAD" | "VCKRAKEN" => [220, 0, 180],
+        "MEKITE" | "KIGYRO" | "VCWASP" => [140, 40, 20],
+        "MESWIFT" | "VCMOTH" => [120, 40, 0],
+        "KIBOMB" => [0, 0, -30],
+        _ => [140, 0, 110],
+    }
+}
+
+/// The names shown in the game: type and display name, and a line about it.
+pub const NAMES: &[(&str, &str)] = &[
+    ("MEWARD", "Warden"),
+    ("MEARC", "Arcbearer"),
+    ("MEWRIGHT", "Wright"),
+    ("MEAEGIS", "Aegis Guard"),
+    ("MEAUREL", "Aurelie"),
+    ("KISTOKE", "Stoker"),
+    ("KIBOIL", "Boilermaker"),
+    ("KIFITTER", "Fitter"),
+    ("KIBURN", "Burner"),
+    ("KIFOREM", "The Foreman"),
+    ("VCACOLY", "Acolyte"),
+    ("VCSPIT", "Spitter"),
+    ("VCGRAFT", "Grafter"),
+    ("VCHOUND", "Briar Hound"),
+    ("VCCANTOR", "The Cantor"),
+    ("CVMAN", "Civilian"),
+    ("CVWOMAN", "Civilian"),
+    ("CVWORK", "Technician"),
+    ("MEFOUND", "Founder"),
+    ("MEGLEAN", "Gleaner"),
+    ("MESKIFF", "Skiff"),
+    ("MEHALO", "Halo Tank"),
+    ("MEVIGIL", "Vigil"),
+    ("MELENS", "Lens Carriage"),
+    ("MEBARGE", "Air Barge"),
+    ("MEKITE", "Kite"),
+    ("MEKEEL", "Keelboat"),
+    ("MESPIRE", "Spireship"),
+    ("MESWIFT", "Swift"),
+    ("KIWORKS", "Works Wagon"),
+    ("KIHAUL", "Hauler"),
+    ("KIRIVET", "Rivet Tank"),
+    ("KIANVIL", "Anvil"),
+    ("KIRATTLE", "Rattler"),
+    ("KITHUMP", "Thumper"),
+    ("KICRATE", "Crate Car"),
+    ("KIGYRO", "Gyro"),
+    ("KITUG", "War Tug"),
+    ("KIDREAD", "Ironbreaker"),
+    ("KIBOMB", "Dropforge"),
+    ("VCMOTHER", "Mother Pod"),
+    ("VCGRAZE", "Grazer"),
+    ("VCBEETLE", "Beetle"),
+    ("VCBEHEM", "Behemoth"),
+    ("VCTHORN", "Thornback"),
+    ("VCSNAIL", "Bile Snail"),
+    ("VCLOUSE", "Carrier Louse"),
+    ("VCWASP", "Wasp"),
+    ("VCEEL", "Volt Eel"),
+    ("VCKRAKEN", "Deep One"),
+    ("VCMOTH", "Dust Moth"),
+    ("CVCAR", "Motor Car"),
+    ("CVLORRY", "Lorry"),
+    ("MEYARD", "Compact Yard"),
+    ("MEPOWR", "Sun Dome"),
+    ("MEREFN", "Ore Lock"),
+    ("MEBARR", "Warden Hall"),
+    ("MEFACT", "Assembly Bay"),
+    ("MERADR", "Listening Dish"),
+    ("MELABO", "Observatory"),
+    ("MEPADS", "Landing Ring"),
+    ("MEDOCK", "Harbour Ring"),
+    ("MEDEPO", "Service Bay"),
+    ("MEGUNN", "Bolt Post"),
+    ("MEFLAK", "Dart Post"),
+    ("MEHEVY", "Prism Column"),
+    ("MESTRK", "Storm Crown"),
+    ("MESUPP", "Aegis Dome"),
+    ("MEMINT", "Ore Mint"),
+    ("MEWALL", "Light Fence"),
+    ("KIYARD", "Works Yard"),
+    ("KIPOWR", "Boiler House"),
+    ("KIREFN", "Smelter"),
+    ("KIBARR", "Muster Shed"),
+    ("KIFACT", "Tank Foundry"),
+    ("KIRADR", "Signal Mast"),
+    ("KILABO", "Drawing Office"),
+    ("KIPADS", "Air Deck"),
+    ("KIDOCK", "Slipway"),
+    ("KIDEPO", "Repair Pit"),
+    ("KIGUNN", "Gun Pit"),
+    ("KIFLAK", "Flak Nest"),
+    ("KIHEVY", "Slag Thrower"),
+    ("KISTRK", "Rocket Furnace"),
+    ("KISUPP", "Plating Works"),
+    ("KIMINT", "Ingot Mill"),
+    ("KIWALL", "Brick Wall"),
+    ("VCYARD", "Heartwood"),
+    ("VCPOWR", "Sap Bulb"),
+    ("VCREFN", "Ore Maw"),
+    ("VCBARR", "Brood Hollow"),
+    ("VCFACT", "Shell Hatchery"),
+    ("VCRADR", "Ear Stalk"),
+    ("VCLABO", "Mind Grove"),
+    ("VCPADS", "Moth Perch"),
+    ("VCDOCK", "Tide Pool"),
+    ("VCDEPO", "Mending Bed"),
+    ("VCGUNN", "Spit Pod"),
+    ("VCFLAK", "Quill Pod"),
+    ("VCHEVY", "Screamer"),
+    ("VCSTRK", "Choir Loft"),
+    ("VCSUPP", "Far Eye"),
+    ("VCMINT", "Ore Gizzard"),
+    ("VCWALL", "Bramble"),
+    ("CVPUMP", "Oil Pump"),
+    ("CVINFI", "Infirmary"),
+    ("CVWORX", "Workshop"),
+    ("CVCOTT", "Cottage"),
+    ("CVFLAT", "Flats"),
+    ("CVTOWR", "Office Tower"),
+    ("CVFARM", "Farmhouse"),
+    ("CVCIST", "Cistern"),
+    ("CVRUIN", "Ruin"),
+    ("CVLAMP", "Street Lamp"),
+    ("HaloStorm", "Halo Storm"),
+    ("FurnaceRocket", "Furnace Rocket"),
+    ("GrandChorus", "Grand Chorus"),
+    ("AegisDome", "Aegis Dome"),
+    ("SlagPlating", "Slag Plating"),
+    ("FarWhisper", "Far Whisper"),
+    ("ORE", "Ore"),
+    ("GEMS", "Crystal"),
+    ("TREE", "Plant"),
+    ("ROCK", "Rock"),
+    ("LODE", "Ore Lode"),
+    ("Averne", "Averne"),
+    ("Solhavn", "Solhavn"),
+    ("Tirenne", "Tirenne"),
+    ("Brightwater", "Brightwater"),
+    ("Dravik", "Dravik"),
+    ("Morrowgate", "Morrowgate"),
+    ("Cinderholt", "Cinderholt"),
+    ("Lithe", "Lithe"),
+    ("Vesper", "Vesper"),
+    ("Umbrel", "Umbrel"),
+    ("Neutral", "Neutral"),
+    ("Special", "Special"),
+];
+
+/// The display name of a type.
+pub fn name_of(id: &str) -> &'static str {
+    NAMES.iter().find(|n| n.0 == id).map_or("?", |n| n.1)
+}
+
+/// The names of the units that speak.
+pub fn speakers() -> Vec<String> {
+    [INFANTRY, VEHICLES, AIRCRAFT]
+        .iter()
+        .flat_map(|t| sections(t))
+        .filter(|s| !s.starts_with("CV"))
+        .collect()
+}
+
+/// The superweapons and their icons' names.
+pub fn super_icons() -> Vec<(String, String)> {
+    sections(SUPERS)
+        .into_iter()
+        .map(|s| {
+            let icon = value(SUPERS, &s, "SidebarImage").unwrap_or_default();
+            (s, icon)
+        })
+        .collect()
+}
+
+/// A side's style by its number.
+pub fn style_of(side: usize) -> Style {
+    style(side)
+}
+
+/// The skirmish modes.
+pub fn modes_ini() -> String {
+    "[Battle]\n1=MODE:Battle,TIP:Battle,FPBATTLE.INI,standard\n[FreeForAll]\n2=MODE:Free,TIP:Free,FPFREE.INI,standard\n[ManBattle]\n[Siege]\n[Unholy]\n[Cooperative]\n".into()
+}

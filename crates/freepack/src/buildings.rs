@@ -1,0 +1,1732 @@
+//! The buildings: three building styles, one per side, and the shapes of
+//! every role in each, plus the unaligned buildings of the maps.
+//!
+//! Models stand on a foundation whose top corner is the origin (S-0108
+//! claim 8), x along its width and y along its height, in cells.
+
+use crate::solid::{HOUSE, Mat, Model, Pattern, V, glow, mat};
+
+/// A side's building style.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Style {
+    /// The Meridian Compact: pale ceramic shells, domes and glass.
+    Meridian,
+    /// The Kiln Combine: riveted iron, brick, chimneys and furnaces.
+    Kiln,
+    /// The Verdant Choir: grown shells, stalks and glowing sap.
+    Choir,
+}
+
+/// What a building is for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Role {
+    /// Construction yard.
+    Yard,
+    /// Power plant.
+    Power,
+    /// Ore refinery.
+    Refinery,
+    /// Infantry factory.
+    Barracks,
+    /// Vehicle factory.
+    Factory,
+    /// Radar.
+    Radar,
+    /// Technology centre.
+    Lab,
+    /// Aircraft pad.
+    Pad,
+    /// Shipyard.
+    Dock,
+    /// Repair depot.
+    Depot,
+    /// Base defence against ground units (the turret is a voxel model).
+    Gun,
+    /// Base defence against aircraft (the turret is a voxel model).
+    Flak,
+    /// Heavy base defence.
+    Heavy,
+    /// The building of the striking superweapon.
+    Strike,
+    /// The building of the supporting superweapon.
+    Support,
+    /// Economy building.
+    Mint,
+}
+
+/// A side's materials.
+#[derive(Clone, Copy, Debug)]
+pub struct Look {
+    /// Main walls.
+    pub wall: Mat,
+    /// Roofs.
+    pub roof: Mat,
+    /// Machinery and trim.
+    pub trim: Mat,
+    /// Paving.
+    pub floor: Mat,
+    /// Lights.
+    pub light: Mat,
+    /// Dark openings.
+    pub dark: Mat,
+}
+
+impl Style {
+    /// Its materials.
+    pub fn look(self) -> Look {
+        match self {
+            Style::Meridian => Look {
+                wall: mat(0.86, 0.87, 0.86).with(Pattern::Panels(0.31)),
+                roof: mat(0.46, 0.60, 0.72).with(Pattern::Panels(0.24)),
+                trim: mat(0.50, 0.55, 0.60),
+                floor: mat(0.66, 0.67, 0.66).with(Pattern::Panels(0.5)),
+                light: glow(0.35, 1.0, 0.95),
+                dark: mat(0.10, 0.13, 0.18),
+            },
+            Style::Kiln => Look {
+                wall: mat(0.52, 0.33, 0.24).with(Pattern::Bricks(0.085)),
+                roof: mat(0.36, 0.37, 0.40).with(Pattern::Ribs(0.12)),
+                trim: mat(0.27, 0.27, 0.29),
+                floor: mat(0.42, 0.39, 0.35).with(Pattern::Panels(0.34)),
+                light: glow(1.0, 0.38, 0.08),
+                dark: mat(0.08, 0.06, 0.05),
+            },
+            Style::Choir => Look {
+                wall: mat(0.45, 0.31, 0.52).with(Pattern::Mottle(0.16)),
+                roof: mat(0.27, 0.50, 0.30).with(Pattern::Mottle(0.12)),
+                trim: mat(0.68, 0.62, 0.44).with(Pattern::Ribs(0.09)),
+                floor: mat(0.30, 0.27, 0.24).with(Pattern::Mottle(0.22)),
+                light: glow(0.45, 1.0, 0.30),
+                dark: mat(0.09, 0.05, 0.11),
+            },
+        }
+    }
+}
+
+/// A cluster of ore crystals.
+pub fn crystals(m: &mut Model, at: V, s: f32, tone: Mat, seed: i32) {
+    for i in 0..5 {
+        let n = |k: i32| crate::solid::noise(i, k, seed);
+        let foot = at + V((n(1) - 0.5) * s, (n(2) - 0.5) * s, 0.0);
+        let lean = V(
+            (n(3) - 0.5) * 0.5 * s,
+            (n(4) - 0.5) * 0.5 * s,
+            s * (0.45 + 0.6 * n(5)),
+        );
+        m.cone(foot, foot + lean, s * 0.17, s * 0.02, tone);
+    }
+}
+
+/// A ring of radius `r` and thickness `k` about `c`, in the plane of the
+/// unit vectors `u` and `v`.
+pub fn ring(m: &mut Model, c: V, (u, v): (V, V), r: f32, k: f32, tone: Mat) {
+    let n = 20;
+    let p = |i: i32| {
+        let a = i as f32 * std::f32::consts::TAU / n as f32;
+        c + u.times(r * a.cos()) + v.times(r * a.sin())
+    };
+    for i in 0..n {
+        m.rod(p(i), p(i + 1), k, tone);
+        m.ball(p(i), V(k, k, k), tone);
+    }
+}
+
+const X: V = V(1.0, 0.0, 0.0);
+const Y: V = V(0.0, 1.0, 0.0);
+const Z: V = V(0.0, 0.0, 1.0);
+
+/// A tapering limb through `points`.
+pub fn limb(m: &mut Model, points: &[V], r0: f32, r1: f32, tone: Mat) {
+    let n = points.len().max(2) - 1;
+    let r = |i: usize| r0 + (r1 - r0) * i as f32 / n as f32;
+    for i in 0..n {
+        m.cone(points[i], points[i + 1], r(i), r(i + 1), tone);
+        let k = r(i + 1);
+        m.ball(points[i + 1], V(k, k, k), tone);
+    }
+}
+
+/// A pile of loose stuff.
+fn heap(m: &mut Model, at: V, r: f32, h: f32, tone: Mat) {
+    m.cone(
+        at,
+        at + V(0.0, 0.0, h),
+        r,
+        r * 0.15,
+        tone.with(Pattern::Mottle(0.05)),
+    );
+    m.cone(
+        at + V(r * 0.6, r * 0.25, 0.0),
+        at + V(r * 0.6, r * 0.25, h * 0.6),
+        r * 0.6,
+        r * 0.08,
+        tone.with(Pattern::Mottle(0.06)),
+    );
+}
+
+const ORE: Mat = mat(0.92, 0.66, 0.16);
+const GLASS: Mat = mat(0.20, 0.42, 0.60);
+const HAZARD: Mat = mat(0.90, 0.72, 0.10).with(Pattern::Hazard(0.14));
+const COAL: Mat = mat(0.13, 0.12, 0.13);
+
+/// The Meridian Compact: round plans, white drums, glass domes and rings
+/// that seem to float; nothing is crooked and nothing smokes.
+fn meridian(m: &mut Model, role: Role, turn: f32) {
+    let k = Style::Meridian.look();
+    let white = mat(0.88, 0.89, 0.88);
+    let plate = |m: &mut Model, x: f32, y: f32, r: f32| {
+        m.cone(V(x, y, 0.0), V(x, y, 0.07), r, r - 0.05, k.floor);
+        m.rod(V(x, y, 0.045), V(x, y, 0.075), r - 0.10, HOUSE);
+        m.rod(V(x, y, 0.05), V(x, y, 0.085), r - 0.16, k.floor);
+    };
+    // A white drum under a glass dome, belted in the owner's colour.
+    let drum = |m: &mut Model, x: f32, y: f32, r: f32, h: f32| {
+        m.rod(V(x, y, 0.0), V(x, y, h), r, k.wall);
+        m.rod(
+            V(x, y, h * 0.70),
+            V(x, y, h * 0.70 + 0.07),
+            r + 0.015,
+            HOUSE,
+        );
+        m.rod(V(x, y, h), V(x, y, h + 0.05), r + 0.03, white);
+        m.ball(V(x, y, h + 0.04), V(r * 0.93, r * 0.93, r * 0.66), k.roof);
+    };
+    let needle = |m: &mut Model, x: f32, y: f32, z: f32, h: f32| {
+        m.cone(V(x, y, z), V(x, y, z + h), 0.045, 0.01, white);
+        m.ball(V(x, y, z + h), V(0.045, 0.045, 0.045), k.light);
+    };
+    match role {
+        Role::Yard => {
+            plate(m, 1.5, 1.5, 1.45);
+            drum(m, 1.25, 1.15, 0.86, 0.80);
+            needle(m, 1.25, 1.15, 1.35, 0.7);
+            drum(m, 0.62, 2.1, 0.36, 0.55);
+            drum(m, 2.25, 0.72, 0.36, 0.55);
+            // A printing gantry: a half ring gliding over the south pad.
+            m.rod(V(2.05, 2.05, 0.08), V(2.05, 2.05, 0.11), 0.52, k.trim);
+            let s = 0.22 * turn.sin();
+            ring(
+                m,
+                V(2.05 + s, 2.05 - s, 0.15),
+                (V(0.7071, 0.7071, 0.0), Z),
+                0.56,
+                0.05,
+                white,
+            );
+            m.ball(V(2.05 + s, 2.05 - s, 0.68), V(0.09, 0.09, 0.09), k.light);
+            m.taper(V(1.88, 1.88, 0.10), V(0.34, 0.34, 0.2), [0.05; 4], HOUSE);
+        }
+        Role::Power => {
+            plate(m, 1.0, 1.0, 0.95);
+            m.cone(V(1.0, 1.0, 0.0), V(1.0, 1.0, 0.32), 0.66, 0.45, k.wall);
+            m.ball(V(1.0, 1.0, 0.95), V(0.40, 0.40, 0.40), GLASS);
+            m.ball(V(1.18, 1.18, 1.10), V(0.24, 0.24, 0.24), k.light);
+            let a = 0.35 * turn.sin();
+            ring(
+                m,
+                V(1.0, 1.0, 0.95),
+                (X, V(0.0, a.cos(), a.sin())),
+                0.68,
+                0.055,
+                white,
+            );
+            ring(
+                m,
+                V(1.0, 1.0, 0.95),
+                (V(0.7071, -0.7071, 0.0), Z),
+                0.58,
+                0.045,
+                HOUSE,
+            );
+        }
+        Role::Refinery => {
+            plate(m, 1.45, 1.45, 1.42);
+            drum(m, 0.85, 0.85, 0.62, 0.85);
+            for (x, y) in [(0.62, 2.05), (1.35, 2.15)] {
+                m.rod(V(x, y, 0.05), V(x, y, 0.20), 0.18, k.trim);
+                m.ball(V(x, y, 0.52), V(0.36, 0.36, 0.36), white);
+                m.rod(V(x, y, 0.49), V(x, y, 0.55), 0.375, HOUSE);
+            }
+            limb(
+                m,
+                &[V(0.62, 2.05, 0.85), V(0.9, 1.6, 1.0), V(1.35, 2.15, 0.85)],
+                0.045,
+                0.045,
+                k.light,
+            );
+            // The ore pad with a lifting beam.
+            m.rod(V(2.25, 1.5, 0.05), V(2.25, 1.5, 0.12), 0.56, k.trim);
+            m.rod(V(2.25, 1.5, 0.10), V(2.25, 1.5, 0.125), 0.44, k.light);
+            m.rod(V(2.25, 1.5, 0.11), V(2.25, 1.5, 0.13), 0.38, k.floor);
+            limb(
+                m,
+                &[V(1.55, 1.0, 0.0), V(1.75, 1.15, 1.0), V(2.2, 1.45, 1.1)],
+                0.10,
+                0.05,
+                white,
+            );
+            crystals(m, V(2.2, 0.62, 0.05), 0.4, ORE, 5);
+        }
+        Role::Barracks => {
+            plate(m, 1.0, 1.0, 0.95);
+            drum(m, 0.72, 0.74, 0.5, 0.48);
+            // Three sleeping pods around a drill circle.
+            for (x, y) in [(1.52, 0.55), (0.52, 1.52)] {
+                m.ball(V(x, y, 0.05), V(0.30, 0.30, 0.34), k.wall);
+                m.rod(V(x, y, 0.16), V(x, y, 0.21), 0.29, HOUSE);
+            }
+            m.rod(V(1.38, 1.38, 0.08), V(1.38, 1.38, 0.10), 0.34, k.trim);
+            m.slab(V(0.98, 1.02, 0.05), V(0.22, 0.20, 0.32), k.dark);
+            // A standing hologram.
+            m.rod(V(1.38, 1.38, 0.10), V(1.38, 1.38, 0.13), 0.12, k.light);
+            m.cone(V(1.38, 1.38, 0.3), V(1.38, 1.38, 0.62), 0.09, 0.03, k.light);
+            m.ball(V(1.38, 1.38, 0.70), V(0.07, 0.07, 0.07), k.light);
+        }
+        Role::Factory => {
+            plate(m, 1.45, 1.5, 1.44);
+            // A long vault with ribs.
+            m.rod(V(0.25, 1.5, 0.30), V(2.42, 1.5, 0.30), 0.80, k.roof);
+            m.slab(V(0.25, 0.70, 0.0), V(2.17, 1.60, 0.34), k.wall);
+            for x in [0.25, 0.97, 1.70, 2.40] {
+                ring(
+                    m,
+                    V(x, 1.5, 0.30),
+                    (Y, Z),
+                    0.82,
+                    0.055,
+                    if x > 2.0 { HOUSE } else { white },
+                );
+            }
+            m.rod(V(2.425, 1.5, 0.30), V(2.44, 1.5, 0.30), 0.64, k.dark);
+            m.slab(V(2.42, 0.92, 0.0), V(0.05, 1.16, 0.35), k.dark);
+            m.rod(V(2.43, 1.5, 0.94), V(2.50, 1.5, 0.94), 0.06, k.light);
+            m.slab(V(2.45, 1.05, 0.07), V(0.45, 0.05, 0.02), k.light);
+            m.slab(V(2.45, 1.90, 0.07), V(0.45, 0.05, 0.02), k.light);
+            drum(m, 0.7, 0.42, 0.28, 0.9);
+        }
+        Role::Radar => {
+            plate(m, 1.0, 1.0, 0.95);
+            m.cone(V(1.0, 1.0, 0.0), V(1.0, 1.0, 1.15), 0.42, 0.14, k.wall);
+            m.rod(V(1.0, 1.0, 0.30), V(1.0, 1.0, 0.37), 0.37, HOUSE);
+            // A white bowl with a glowing focus.
+            let d = V(0.65, 0.45, 0.5).yaw(turn).unit();
+            let c = V(1.0, 1.0, 1.30);
+            m.cone(c, c + d.times(0.30), 0.16, 0.66, white);
+            m.cone(
+                c + d.times(0.24),
+                c + d.times(0.315),
+                0.40,
+                0.58,
+                k.roof.dim(0.6),
+            );
+            m.rod(c, c + d.times(0.72), 0.03, white);
+            m.ball(c + d.times(0.72), V(0.08, 0.08, 0.08), k.light);
+            for (x, y) in [(0.42, 1.35), (1.55, 0.6), (1.40, 1.55)] {
+                m.ball(V(x, y, 0.05), V(0.2, 0.2, 0.22), k.wall);
+            }
+        }
+        Role::Lab => {
+            plate(m, 1.0, 1.0, 0.95);
+            // Stacked glass discs.
+            for (i, r) in [0.72, 0.60, 0.48, 0.36].into_iter().enumerate() {
+                let z = 0.05 + i as f32 * 0.36;
+                m.rod(
+                    V(1.0, 1.0, z),
+                    V(1.0, 1.0, z + 0.28),
+                    r - 0.06,
+                    GLASS.with(Pattern::Windows(0.16)),
+                );
+                m.rod(V(1.0, 1.0, z + 0.28), V(1.0, 1.0, z + 0.36), r, white);
+                if i == 1 {
+                    m.rod(
+                        V(1.0, 1.0, z + 0.30),
+                        V(1.0, 1.0, z + 0.35),
+                        r + 0.02,
+                        HOUSE,
+                    );
+                }
+            }
+            needle(m, 1.0, 1.0, 1.48, 0.7);
+            ring(m, V(1.0, 1.0, 1.85), (X, Y), 0.26, 0.03, k.light);
+        }
+        Role::Pad => {
+            plate(m, 1.0, 1.0, 0.97);
+            m.rod(V(1.0, 1.0, 0.08), V(1.0, 1.0, 0.16), 0.70, white);
+            m.rod(V(1.0, 1.0, 0.15), V(1.0, 1.0, 0.165), 0.56, k.light);
+            m.rod(V(1.0, 1.0, 0.15), V(1.0, 1.0, 0.17), 0.51, k.trim);
+            m.slab(V(0.72, 0.95, 0.165), V(0.56, 0.1, 0.01), white);
+            m.slab(V(0.72, 0.75, 0.165), V(0.1, 0.5, 0.01), white);
+            m.slab(V(1.18, 0.75, 0.165), V(0.1, 0.5, 0.01), white);
+            m.cone(V(0.28, 0.28, 0.0), V(0.28, 0.28, 0.85), 0.13, 0.08, k.wall);
+            m.ball(V(0.28, 0.28, 0.98), V(0.24, 0.24, 0.16), GLASS);
+            m.rod(V(0.28, 0.28, 0.93), V(0.28, 0.28, 0.99), 0.25, HOUSE);
+        }
+        Role::Dock => {
+            // A horseshoe pier around the slip.
+            for i in 0..11 {
+                let a = 1.7 + i as f32 * 0.42;
+                let p = V(1.5 + 1.12 * a.cos(), 1.5 + 1.12 * a.sin(), 0.0);
+                m.rod(p + V(0.0, 0.0, -0.1), p + V(0.0, 0.0, 0.18), 0.32, k.floor);
+            }
+            ring(
+                m,
+                V(1.5, 1.5, 0.95),
+                (V(0.7071, -0.7071, 0.0), Z),
+                1.02,
+                0.07,
+                white,
+            );
+            m.ball(V(1.5, 1.5, 1.96), V(0.13, 0.13, 0.10), HOUSE);
+            drum(m, 0.72, 0.72, 0.42, 0.72);
+            m.ball(V(2.40, 0.90, 0.18), V(0.22, 0.22, 0.22), HOUSE);
+            m.ball(V(0.90, 2.40, 0.18), V(0.22, 0.22, 0.22), HOUSE);
+            for i in 0..3 {
+                let p = V(1.35 + i as f32 * 0.35, 1.05 + i as f32 * 0.35, 0.0);
+                m.ball(p, V(0.05, 0.05, 0.05), k.light);
+            }
+        }
+        Role::Depot => {
+            plate(m, 1.5, 1.5, 1.42);
+            m.rod(V(1.5, 1.5, 0.08), V(1.5, 1.5, 0.12), 0.85, k.trim);
+            m.rod(V(1.5, 1.5, 0.10), V(1.5, 1.5, 0.125), 0.70, k.light);
+            m.rod(V(1.5, 1.5, 0.11), V(1.5, 1.5, 0.13), 0.62, k.floor);
+            // Three mending arms bowed over the pad.
+            for i in 0..3 {
+                let a = i as f32 * 2.0944 + 0.5;
+                let b = a + 0.25 * turn.sin();
+                let c = V(1.5, 1.5, 0.0);
+                limb(
+                    m,
+                    &[
+                        c + V(1.15, 0.0, 0.0).yaw(a),
+                        c + V(1.10, 0.0, 0.85).yaw(a),
+                        c + V(0.55, 0.0, 1.15).yaw(b),
+                    ],
+                    0.12,
+                    0.05,
+                    white,
+                );
+                m.ball(c + V(0.52, 0.0, 1.10).yaw(b), V(0.07, 0.07, 0.09), k.light);
+                m.ball(c + V(1.15, 0.0, 0.05).yaw(a), V(0.2, 0.2, 0.16), HOUSE);
+            }
+        }
+        Role::Gun | Role::Flak => {
+            m.cone(V(0.5, 0.5, 0.0), V(0.5, 0.5, 0.12), 0.46, 0.40, k.floor);
+            m.cone(V(0.5, 0.5, 0.12), V(0.5, 0.5, 0.40), 0.24, 0.18, white);
+            m.rod(V(0.5, 0.5, 0.14), V(0.5, 0.5, 0.19), 0.36, HOUSE);
+            if role == Role::Flak {
+                for i in 0..3 {
+                    let p = V(0.36, 0.0, 0.12).yaw(i as f32 * 2.0944) + V(0.5, 0.5, 0.0);
+                    m.ball(p, V(0.10, 0.10, 0.16), white);
+                }
+            }
+        }
+        Role::Heavy => {
+            m.cone(V(0.5, 0.5, 0.0), V(0.5, 0.5, 0.14), 0.46, 0.40, k.floor);
+            m.cone(V(0.5, 0.5, 0.14), V(0.5, 0.5, 1.15), 0.20, 0.07, white);
+            m.rod(V(0.5, 0.5, 0.40), V(0.5, 0.5, 0.48), 0.20, HOUSE);
+            m.ball(V(0.5, 0.5, 1.40), V(0.17, 0.17, 0.26), k.light);
+            ring(m, V(0.5, 0.5, 1.40), (X, Y), 0.32, 0.04, white);
+            ring(m, V(0.5, 0.5, 1.22), (X, Y), 0.22, 0.03, HOUSE);
+        }
+        Role::Strike => {
+            plate(m, 1.0, 1.0, 0.96);
+            for i in 0..3 {
+                let a = i as f32 * 2.0944 + 0.4;
+                let c = V(1.0, 1.0, 0.0);
+                limb(
+                    m,
+                    &[
+                        c + V(0.72, 0.0, 0.0).yaw(a),
+                        c + V(0.78, 0.0, 0.9).yaw(a),
+                        c + V(0.55, 0.0, 1.5).yaw(a),
+                    ],
+                    0.10,
+                    0.06,
+                    white,
+                );
+            }
+            m.rod(V(1.0, 1.0, 1.48), V(1.0, 1.0, 1.56), 0.60, HOUSE);
+            m.ball(V(1.0, 1.0, 1.56), V(0.50, 0.50, 0.20), GLASS);
+            m.cone(V(1.0, 1.0, 0.05), V(1.0, 1.0, 0.5), 0.34, 0.16, k.wall);
+            m.cone(V(1.0, 1.0, 0.5), V(1.0, 1.0, 1.45), 0.05, 0.12, k.light);
+        }
+        Role::Support => {
+            plate(m, 1.0, 1.0, 0.96);
+            m.taper(V(0.45, 0.45, 0.05), V(1.1, 1.1, 0.22), [0.12; 4], k.wall);
+            ring(
+                m,
+                V(1.0, 1.0, 1.0),
+                (V(0.7071, -0.7071, 0.0), Z),
+                0.72,
+                0.10,
+                white,
+            );
+            ring(
+                m,
+                V(1.0, 1.0, 1.0),
+                (V(0.7071, -0.7071, 0.0), Z),
+                0.58,
+                0.05,
+                k.light,
+            );
+            for a in [0.8f32, 2.35, 3.95, 5.5] {
+                let r = 0.72;
+                let p = V(
+                    1.0 + 0.7071 * r * a.cos(),
+                    1.0 - 0.7071 * r * a.cos(),
+                    1.0 + r * a.sin(),
+                );
+                m.ball(p, V(0.15, 0.15, 0.15), HOUSE);
+            }
+        }
+        Role::Mint => {
+            plate(m, 1.0, 1.0, 0.95);
+            // A crystal grown under glass.
+            m.rod(V(0.95, 0.95, 0.05), V(0.95, 0.95, 0.40), 0.55, k.wall);
+            m.rod(V(0.95, 0.95, 0.28), V(0.95, 0.95, 0.35), 0.565, HOUSE);
+            crystals(m, V(0.95, 0.95, 0.40), 0.62, ORE, 9);
+            for i in 0..4 {
+                let a = i as f32 * 1.5708 + 0.4;
+                let c = V(0.95, 0.95, 0.0);
+                limb(
+                    m,
+                    &[
+                        c + V(0.55, 0.0, 0.4).yaw(a),
+                        c + V(0.5, 0.0, 1.0).yaw(a),
+                        c + V(0.0, 0.0, 1.42),
+                    ],
+                    0.04,
+                    0.03,
+                    white,
+                );
+            }
+            m.ball(V(0.95, 0.95, 1.45), V(0.08, 0.08, 0.08), k.light);
+            for (x, y) in [(1.62, 1.05), (1.05, 1.62)] {
+                m.ball(V(x, y, 0.1), V(0.17, 0.17, 0.2), white);
+            }
+        }
+    }
+}
+
+/// The Kiln Combine: square plots, brick, black iron, sawtooth roofs, a
+/// chimney on everything and fire behind every opening.
+fn kiln(m: &mut Model, role: Role, turn: f32) {
+    let k = Style::Kiln.look();
+    let (w, h) = role.size();
+    let (w, h) = (w as f32, h as f32);
+    let iron = mat(0.25, 0.25, 0.28);
+    let plot = |m: &mut Model| {
+        m.slab(V(0.05, 0.05, 0.0), V(w - 0.1, h - 0.1, 0.05), k.floor);
+        for (x, y) in [
+            (0.05, 0.05),
+            (w - 0.17, 0.05),
+            (0.05, h - 0.17),
+            (w - 0.17, h - 0.17),
+        ] {
+            m.slab(V(x, y, 0.0), V(0.12, 0.12, 0.16), iron);
+        }
+    };
+    let chimney = |m: &mut Model, x: f32, y: f32, r: f32, h: f32| {
+        m.slab(
+            V(x - r * 1.2, y - r * 1.2, 0.0),
+            V(r * 2.4, r * 2.4, h * 0.24),
+            k.wall,
+        );
+        m.cone(V(x, y, h * 0.2), V(x, y, h), r, r * 0.66, k.wall);
+        m.rod(V(x, y, h * 0.60), V(x, y, h * 0.66), r * 0.90, iron);
+        m.rod(V(x, y, h * 0.94), V(x, y, h * 1.01), r * 0.82, iron);
+        m.rod(V(x, y, h * 1.0), V(x, y, h * 1.02), r * 0.55, k.light);
+    };
+    // A brick shed under a sawtooth roof, its glazing glowing.
+    let shed = |m: &mut Model, at: V, s: V, teeth: i32, painted: bool| {
+        m.slab(at, s, k.wall);
+        let n = (s.0 / 0.5) as i32;
+        for i in 0..=n {
+            let u = at.0 + (s.0 - 0.07) * i as f32 / n.max(1) as f32;
+            m.slab(V(u, at.1 + s.1, at.2), V(0.07, 0.05, s.2), iron);
+        }
+        let d = s.0 / teeth as f32;
+        for i in 0..teeth {
+            let p = V(at.0 + i as f32 * d, at.1 - 0.03, at.2 + s.2);
+            m.taper(
+                p,
+                V(d, s.1 + 0.06, 0.34),
+                [d * 0.95, 0.0, 0.0, 0.0],
+                if painted && i == 0 { HOUSE } else { k.roof },
+            );
+            m.slab(
+                V(p.0 + d - 0.012, p.1 + 0.08, p.2 + 0.08),
+                V(0.02, s.1 - 0.10, 0.17),
+                k.light,
+            );
+        }
+    };
+    let furnace = |m: &mut Model, x: f32, y: f32, w: f32, h: f32| {
+        m.slab(V(x - 0.05, y - 0.03, 0.0), V(w + 0.1, 0.08, h + 0.08), iron);
+        m.slab(V(x, y, 0.05), V(w, 0.06, h - 0.05), k.light);
+        for i in 1..3 {
+            m.slab(
+                V(x + w * i as f32 / 3.0 - 0.015, y + 0.03, 0.05),
+                V(0.03, 0.04, h - 0.05),
+                iron,
+            );
+        }
+    };
+    let girder = |m: &mut Model, a: V, b: V| {
+        m.rod(a, b, 0.045, iron);
+        let up = V(0.0, 0.0, 0.15);
+        m.rod(a + up, b + up, 0.03, iron);
+        for i in 0..6 {
+            let p = |t: f32| a + (b - a).times(t / 6.0);
+            m.rod(p(i as f32), p(i as f32 + 0.5) + up, 0.02, iron);
+            m.rod(p(i as f32 + 0.5) + up, p(i as f32 + 1.0), 0.02, iron);
+        }
+    };
+    match role {
+        Role::Yard => {
+            plot(m);
+            shed(m, V(0.2, 0.2, 0.05), V(1.7, 1.45, 0.85), 3, true);
+            chimney(m, 2.35, 0.5, 0.26, 2.05);
+            // A travelling crane on trestles over the works.
+            for (x, y) in [(0.25, 2.75), (2.75, 2.75), (0.25, 1.95), (2.75, 1.95)] {
+                m.rod(
+                    V(x, y, 0.0),
+                    V(x, if y > 2.0 { y - 0.35 } else { y + 0.35 }, 1.2),
+                    0.05,
+                    iron,
+                );
+            }
+            girder(m, V(0.2, 2.36, 1.2), V(2.8, 2.36, 1.2));
+            let x = 1.5 + 0.8 * turn.sin();
+            m.slab(V(x - 0.17, 2.2, 1.12), V(0.34, 0.32, 0.26), HOUSE);
+            m.rod(V(x, 2.36, 0.55), V(x, 2.36, 1.12), 0.015, iron);
+            m.slab(V(x - 0.2, 2.26, 0.42), V(0.4, 0.2, 0.14), k.roof);
+            furnace(m, 0.75, 1.67, 0.5, 0.5);
+            heap(m, V(2.4, 1.35, 0.05), 0.3, 0.3, COAL);
+        }
+        Role::Power => {
+            plot(m);
+            shed(m, V(0.2, 0.85, 0.05), V(1.55, 0.8, 0.6), 2, true);
+            chimney(m, 0.5, 0.45, 0.27, 1.95);
+            chimney(m, 1.35, 0.45, 0.27, 1.95);
+            furnace(m, 0.32, 1.67, 0.34, 0.36);
+            furnace(m, 1.08, 1.67, 0.34, 0.36);
+        }
+        Role::Refinery => {
+            plot(m);
+            // A blast furnace fed by an ore conveyor.
+            m.cone(V(0.85, 0.85, 0.0), V(0.85, 0.85, 0.55), 0.62, 0.52, k.wall);
+            m.cone(
+                V(0.85, 0.85, 0.55),
+                V(0.85, 0.85, 1.45),
+                0.52,
+                0.30,
+                iron.with(Pattern::Ribs(0.14)),
+            );
+            m.rod(V(0.85, 0.85, 0.52), V(0.85, 0.85, 0.60), 0.56, HOUSE);
+            m.rod(V(0.85, 0.85, 1.42), V(0.85, 0.85, 1.50), 0.34, iron);
+            m.rod(V(0.85, 0.85, 1.50), V(0.85, 0.85, 1.51), 0.24, k.light);
+            furnace(m, 0.65, 1.42, 0.36, 0.34);
+            m.slab(V(1.75, 0.95, 0.05), V(1.15, 1.05, 0.05), HAZARD);
+            m.slab(V(1.83, 1.03, 0.06), V(0.99, 0.89, 0.06), iron);
+            girder(m, V(2.1, 0.9, 0.25), V(1.0, 0.85, 1.42));
+            m.taper(
+                V(1.95, 0.35, 0.05),
+                V(0.75, 0.55, 0.4),
+                [-0.1, -0.1, -0.1, -0.1],
+                HOUSE,
+            );
+            heap(m, V(2.3, 0.62, 0.42), 0.26, 0.18, ORE);
+            shed(m, V(0.2, 1.95, 0.05), V(1.35, 0.75, 0.55), 2, false);
+            chimney(m, 1.9, 2.45, 0.2, 1.35);
+        }
+        Role::Barracks => {
+            plot(m);
+            // A fort: walls, a gatehouse and corner towers.
+            m.slab(V(0.22, 0.22, 0.05), V(1.56, 1.56, 0.42), k.wall);
+            m.slab(V(0.42, 0.42, 0.10), V(1.16, 1.16, 0.38), k.floor.dim(0.7));
+            for (x, y) in [(0.12, 0.12), (1.5, 0.12), (0.12, 1.5), (1.5, 1.5)] {
+                m.slab(V(x, y, 0.0), V(0.38, 0.38, 0.72), k.wall);
+                m.wedge(
+                    V(x - 0.03, y - 0.03, 0.72),
+                    V(0.44, 0.44, 0.24),
+                    0.2,
+                    0.2,
+                    HOUSE,
+                );
+            }
+            m.slab(V(0.75, 1.72, 0.0), V(0.5, 0.12, 0.6), iron);
+            m.slab(V(0.84, 1.80, 0.0), V(0.32, 0.06, 0.42), k.dark);
+            m.slab(V(0.8, 1.82, 0.47), V(0.4, 0.04, 0.05), k.light);
+            chimney(m, 0.95, 0.75, 0.15, 1.2);
+        }
+        Role::Factory => {
+            plot(m);
+            shed(m, V(0.15, 0.6, 0.05), V(2.35, 1.9, 0.95), 4, true);
+            chimney(m, 0.5, 0.33, 0.21, 2.1);
+            chimney(m, 1.2, 0.33, 0.21, 1.8);
+            m.slab(V(2.46, 0.95, 0.0), V(0.10, 1.2, 0.85), iron);
+            m.slab(V(2.52, 1.05, 0.0), V(0.06, 1.0, 0.70), k.dark);
+            m.slab(V(2.53, 1.0, 0.72), V(0.07, 1.1, 0.10), HAZARD);
+            m.slab(V(2.55, 1.10, 0.05), V(0.38, 0.06, 0.03), iron);
+            m.slab(V(2.55, 1.94, 0.05), V(0.38, 0.06, 0.03), iron);
+            furnace(m, 0.45, 2.52, 0.4, 0.42);
+            furnace(m, 1.45, 2.52, 0.4, 0.42);
+        }
+        Role::Radar => {
+            plot(m);
+            shed(m, V(0.2, 0.95, 0.05), V(0.85, 0.75, 0.5), 1, false);
+            // A lattice mast with a turning slotted array.
+            for (x, y) in [(1.0, 0.35), (1.7, 0.35), (1.0, 1.05), (1.7, 1.05)] {
+                m.rod(
+                    V(x, y, 0.0),
+                    V(1.35 + (x - 1.35) * 0.3, 0.7 + (y - 0.7) * 0.3, 1.45),
+                    0.035,
+                    iron,
+                );
+            }
+            for i in 0..3 {
+                let z = 0.35 + i as f32 * 0.38;
+                let r = 0.33 - z * 0.15;
+                m.slab(V(1.35 - r, 0.7 - r, z), V(r * 2.0, r * 2.0, 0.03), iron);
+            }
+            let c = V(1.35, 0.7, 1.62);
+            m.rod(V(1.35, 0.7, 1.4), c, 0.08, iron);
+            let u = V(0.78, 0.0, 0.0).yaw(turn);
+            for z in [-0.12, 0.0, 0.12, 0.24] {
+                m.rod(c - u + V(0.0, 0.0, z), c + u + V(0.0, 0.0, z), 0.035, HOUSE);
+            }
+            for t in [-1.0, -0.5, 0.0, 0.5, 1.0] {
+                m.rod(
+                    c + u.times(t) + V(0.0, 0.0, -0.14),
+                    c + u.times(t) + V(0.0, 0.0, 0.26),
+                    0.03,
+                    iron,
+                );
+            }
+            chimney(m, 0.45, 0.5, 0.15, 1.05);
+            furnace(m, 0.45, 1.72, 0.34, 0.32);
+        }
+        Role::Lab => {
+            plot(m);
+            // A foundry hall with a crucible sunk in its roof.
+            m.slab(V(0.2, 0.2, 0.05), V(1.6, 1.6, 0.5), k.wall);
+            m.taper(V(0.2, 0.2, 0.55), V(1.6, 1.6, 0.45), [0.3; 4], k.roof);
+            m.rod(V(1.0, 1.0, 0.9), V(1.0, 1.0, 1.16), 0.46, iron);
+            m.rod(V(1.0, 1.0, 1.05), V(1.0, 1.0, 1.12), 0.48, HOUSE);
+            m.rod(V(1.0, 1.0, 1.15), V(1.0, 1.0, 1.17), 0.37, k.light);
+            for (x, y) in [(0.3, 0.3), (1.7, 0.3), (0.3, 1.7), (1.7, 1.7)] {
+                m.rod(V(x, y, 0.0), V(x, y, 1.5), 0.07, iron);
+                m.rod(
+                    V(x, y, 1.5),
+                    V(1.0 + (x - 1.0) * 0.45, 1.0 + (y - 1.0) * 0.45, 1.75),
+                    0.05,
+                    iron,
+                );
+                m.ball(
+                    V(1.0 + (x - 1.0) * 0.45, 1.0 + (y - 1.0) * 0.45, 1.75),
+                    V(0.08, 0.08, 0.08),
+                    k.light,
+                );
+            }
+            furnace(m, 0.8, 1.82, 0.4, 0.4);
+        }
+        Role::Pad => {
+            plot(m);
+            m.slab(
+                V(0.35, 0.35, 0.05),
+                V(1.55, 1.55, 0.14),
+                iron.with(Pattern::Panels(0.22)),
+            );
+            m.slab(V(0.35, 0.35, 0.18), V(1.55, 1.55, 0.02), HAZARD);
+            m.slab(
+                V(0.46, 0.46, 0.18),
+                V(1.33, 1.33, 0.03),
+                iron.with(Pattern::Panels(0.22)),
+            );
+            for i in 0..3 {
+                m.taper(
+                    V(0.8 + i as f32 * 0.22, 0.85, 0.205),
+                    V(0.2, 0.55, 0.012),
+                    [0.0, 0.0, 0.0, 0.0],
+                    HOUSE,
+                );
+            }
+            // A control cabin on stilts and a fuel tank.
+            for (x, y) in [(0.14, 0.14), (0.44, 0.14), (0.14, 0.44)] {
+                m.rod(V(x, y, 0.0), V(x, y, 0.8), 0.03, iron);
+            }
+            m.slab(V(0.08, 0.08, 0.8), V(0.44, 0.44, 0.24), k.wall);
+            m.slab(V(0.10, 0.5, 0.86), V(0.4, 0.03, 0.12), k.light);
+            m.wedge(V(0.05, 0.05, 1.04), V(0.5, 0.5, 0.16), 0.0, 0.25, k.roof);
+        }
+        Role::Dock => {
+            // Timber and iron piers, a slipway and a hammerhead crane.
+            for (at, s) in [
+                (V(0.03, 0.03, -0.08), V(2.94, 0.85, 0.28)),
+                (V(0.03, 0.88, -0.08), V(0.62, 2.05, 0.28)),
+            ] {
+                m.slab(at, s, mat(0.40, 0.30, 0.22).with(Pattern::Ribs(0.12)));
+            }
+            for i in 0..5 {
+                m.rod(
+                    V(0.62, 1.0 + i as f32 * 0.45, -0.1),
+                    V(0.62, 1.0 + i as f32 * 0.45, 0.32),
+                    0.05,
+                    iron,
+                );
+            }
+            shed(m, V(0.15, 0.12, 0.20), V(1.5, 0.62, 0.62), 3, true);
+            chimney(m, 2.0, 0.42, 0.17, 1.5);
+            for (x, y) in [(2.3, 0.2), (2.75, 0.2), (2.3, 0.7), (2.75, 0.7)] {
+                m.rod(
+                    V(x, y, 0.15),
+                    V(2.52 + (x - 2.52) * 0.4, 0.45 + (y - 0.45) * 0.4, 1.45),
+                    0.04,
+                    iron,
+                );
+            }
+            let c = V(2.52, 0.45, 1.5);
+            let u = V(0.0, 1.0, 0.0).yaw(0.35 * turn.sin() + 0.25);
+            girder(m, c - u.times(0.45), c + u.times(1.6));
+            m.slab(
+                c - u.times(0.45) + V(-0.13, -0.13, -0.08),
+                V(0.26, 0.26, 0.26),
+                HOUSE,
+            );
+            let e = c + u.times(1.4);
+            m.rod(V(e.0, e.1, 0.6), e, 0.015, iron);
+            m.slab(V(e.0 - 0.12, e.1 - 0.12, 0.45), V(0.24, 0.24, 0.16), k.roof);
+        }
+        Role::Depot => {
+            plot(m);
+            // An inspection pit between rails under a gantry.
+            m.slab(V(0.45, 0.75, 0.05), V(2.1, 1.5, 0.08), iron);
+            m.slab(V(0.45, 0.75, 0.12), V(2.1, 0.12, 0.02), HAZARD);
+            m.slab(V(0.45, 2.13, 0.12), V(2.1, 0.12, 0.02), HAZARD);
+            m.slab(V(0.7, 1.25, 0.12), V(1.6, 0.5, 0.015), k.dark);
+            m.slab(V(0.75, 1.45, 0.13), V(1.5, 0.1, 0.01), k.light);
+            for y in [0.6, 2.4] {
+                for x in [1.05, 1.95] {
+                    m.rod(V(x, y, 0.0), V(1.5 + (x - 1.5) * 0.35, y, 1.35), 0.05, iron);
+                }
+            }
+            girder(m, V(1.5, 0.55, 1.35), V(1.5, 2.45, 1.35));
+            let y = 1.5 + 0.55 * turn.sin();
+            m.slab(V(1.32, y - 0.15, 1.24), V(0.36, 0.3, 0.26), HOUSE);
+            m.rod(V(1.5, y, 0.75), V(1.5, y, 1.25), 0.03, iron);
+            m.ball(V(1.5, y, 0.72), V(0.07, 0.07, 0.07), k.light);
+            shed(m, V(0.15, 0.1, 0.05), V(0.85, 0.42, 0.5), 1, false);
+            heap(m, V(2.55, 0.4, 0.05), 0.22, 0.2, mat(0.38, 0.24, 0.17));
+        }
+        Role::Gun | Role::Flak => {
+            m.taper(V(0.06, 0.06, 0.0), V(0.88, 0.88, 0.30), [0.12; 4], k.wall);
+            m.slab(V(0.16, 0.16, 0.30), V(0.68, 0.68, 0.05), iron);
+            for (x, y) in [(0.06, 0.06), (0.78, 0.06), (0.06, 0.78), (0.78, 0.78)] {
+                m.slab(
+                    V(x, y, 0.0),
+                    V(0.16, 0.16, 0.34),
+                    if role == Role::Gun { HOUSE } else { iron },
+                );
+            }
+            if role == Role::Flak {
+                m.slab(V(0.2, 0.90, 0.05), V(0.6, 0.05, 0.14), HOUSE);
+            }
+        }
+        Role::Heavy => {
+            m.slab(V(0.08, 0.08, 0.0), V(0.84, 0.84, 0.22), k.wall);
+            for (x, y) in [(0.16, 0.16), (0.76, 0.16), (0.16, 0.76), (0.76, 0.76)] {
+                m.cone(
+                    V(x + 0.04, y + 0.04, 0.2),
+                    V(0.5, 0.5, 1.35),
+                    0.055,
+                    0.035,
+                    iron,
+                );
+            }
+            for i in 0..4 {
+                let z = 0.42 + i as f32 * 0.2;
+                m.rod(
+                    V(0.5, 0.5, z),
+                    V(0.5, 0.5, z + 0.09),
+                    0.27 - i as f32 * 0.045,
+                    HOUSE,
+                );
+            }
+            m.rod(V(0.5, 0.5, 1.28), V(0.5, 0.5, 1.36), 0.24, iron);
+            m.ball(V(0.5, 0.5, 1.46), V(0.13, 0.13, 0.13), k.light);
+        }
+        Role::Strike => {
+            plot(m);
+            m.cone(V(1.05, 1.05, 0.0), V(1.05, 1.05, 0.40), 0.82, 0.66, k.wall);
+            m.rod(V(1.05, 1.05, 0.38), V(1.05, 1.05, 0.46), 0.70, iron);
+            m.rod(V(1.05, 1.05, 0.45), V(1.05, 1.05, 0.47), 0.54, k.light);
+            m.rod(
+                V(1.05, 1.05, 0.3),
+                V(1.05, 1.05, 1.35),
+                0.24,
+                mat(0.80, 0.78, 0.72).with(Pattern::Panels(0.3)),
+            );
+            m.cone(V(1.05, 1.05, 1.35), V(1.05, 1.05, 1.85), 0.24, 0.02, HOUSE);
+            m.rod(V(1.05, 1.05, 0.95), V(1.05, 1.05, 1.03), 0.25, HOUSE);
+            for (x, y) in [(0.3, 0.55), (0.55, 0.3)] {
+                m.rod(V(x, y, 0.0), V(x, y, 1.75), 0.04, iron);
+            }
+            for i in 0..5 {
+                let z = 0.3 + i as f32 * 0.33;
+                m.rod(V(0.3, 0.55, z), V(0.55, 0.3, z + 0.16), 0.025, iron);
+            }
+            m.rod(V(0.42, 0.42, 1.25), V(0.95, 0.95, 1.25), 0.04, iron);
+        }
+        Role::Support => {
+            plot(m);
+            // Four field coils around an anvil.
+            for (x, y) in [(0.42, 0.42), (1.58, 0.42), (0.42, 1.58), (1.58, 1.58)] {
+                m.slab(V(x - 0.2, y - 0.2, 0.0), V(0.4, 0.4, 0.22), k.wall);
+                m.rod(V(x, y, 0.2), V(x, y, 1.05), 0.10, iron);
+                for i in 0..3 {
+                    let z = 0.32 + i as f32 * 0.22;
+                    m.rod(V(x, y, z), V(x, y, z + 0.11), 0.19, HOUSE);
+                }
+                m.ball(V(x, y, 1.14), V(0.13, 0.13, 0.13), k.light);
+            }
+            m.taper(V(0.72, 0.72, 0.05), V(0.56, 0.56, 0.35), [0.14; 4], iron);
+            m.taper(
+                V(0.60, 0.70, 0.40),
+                V(0.80, 0.60, 0.22),
+                [-0.08, -0.08, 0.0, 0.0],
+                iron,
+            );
+        }
+        Role::Mint => {
+            plot(m);
+            shed(m, V(0.2, 0.25, 0.05), V(0.95, 0.9, 0.7), 2, true);
+            // Ingot stacks under a hopper.
+            for i in 0..3 {
+                for j in 0..(3 - i) {
+                    m.taper(
+                        V(
+                            0.45 + j as f32 * 0.26 + i as f32 * 0.13,
+                            1.45,
+                            0.05 + i as f32 * 0.13,
+                        ),
+                        V(0.24, 0.42, 0.13),
+                        [0.03; 4],
+                        ORE,
+                    );
+                }
+            }
+            m.taper(V(1.32, 0.3, 0.55), V(0.55, 0.55, 0.45), [-0.12; 4], HOUSE);
+            for (x, y) in [(1.36, 0.34), (1.82, 0.34), (1.36, 0.8), (1.82, 0.8)] {
+                m.rod(V(x, y, 0.0), V(x, y, 0.6), 0.035, iron);
+            }
+            heap(m, V(1.55, 0.57, 0.98), 0.26, 0.18, ORE);
+            chimney(m, 1.62, 1.5, 0.18, 1.35);
+        }
+    }
+}
+
+/// The Verdant Choir: nothing is built, everything is grown: caps on
+/// stalks, pods, thorns, petals and pools of sap on creeping roots.
+fn choir(m: &mut Model, role: Role, turn: f32) {
+    let k = Style::Choir.look();
+    let (w, h) = role.size();
+    let (cx, cy) = (w as f32 / 2.0, h as f32 / 2.0);
+    let sway = 0.05 * turn.sin();
+    let bone = mat(0.80, 0.74, 0.56);
+    let leaf = mat(0.24, 0.48, 0.22).with(Pattern::Mottle(0.09));
+    let roots = |m: &mut Model| {
+        m.ball(V(cx, cy, 0.0), V(cx * 0.90, cy * 0.90, 0.07), k.floor);
+        for i in 0..7 {
+            let a = i as f32 * 0.8976 + cx;
+            let f = V(cx * 0.95, 0.0, 0.0).yaw(a);
+            let g = V(cx * 0.55, 0.0, 0.0).yaw(a + 0.35);
+            limb(
+                m,
+                &[V(cx, cy, 0.05), V(cx, cy, 0.09) + g, V(cx, cy, 0.0) + f],
+                0.12,
+                0.03,
+                k.floor,
+            );
+        }
+    };
+    // A mushroom: a stalk under a cap in the owner's colour with pale spots.
+    let cap = |m: &mut Model, x: f32, y: f32, r: f32, h: f32, tone: Mat| {
+        let top = V(x + sway * h, y - sway * h, h);
+        limb(
+            m,
+            &[V(x, y, 0.0), V(x + r * 0.12, y - r * 0.08, h * 0.5), top],
+            r * 0.34,
+            r * 0.24,
+            bone,
+        );
+        m.ball(top, V(r, r, r * 0.16), k.dark);
+        m.ball(
+            top + V(0.0, 0.0, 0.01),
+            V(r * 1.02, r * 1.02, r * 0.52),
+            tone,
+        );
+        for i in 0..4 {
+            let a = i as f32 * 1.5708 + r * 9.0;
+            let q = V(r * 0.60, 0.0, r * 0.42).yaw(a);
+            m.ball(top + q, V(r * 0.15, r * 0.15, r * 0.09), bone);
+        }
+    };
+    let pod = |m: &mut Model, x: f32, y: f32, r: f32, h: f32| {
+        m.ball(V(x, y, h * 0.42), V(r, r, h * 0.58), k.wall);
+        for i in 0..5 {
+            let a = i as f32 * 1.2566 + r * 5.0;
+            let c = V(x, y, 0.0);
+            limb(
+                m,
+                &[
+                    c + V(r * 1.08, 0.0, 0.0).yaw(a),
+                    c + V(r * 1.04, 0.0, h * 0.45).yaw(a),
+                    c + V(r * 0.35, 0.0, h * 0.99).yaw(a),
+                ],
+                0.05,
+                0.025,
+                bone,
+            );
+        }
+    };
+    let mouth = |m: &mut Model, x: f32, y: f32, w: f32, h: f32, a: f32| {
+        let n = V(0.0, 1.0, 0.0).yaw(a);
+        let s = V(1.0, 0.0, 0.0).yaw(a);
+        ring(
+            m,
+            V(x, y, h * 0.42) + n.times(0.02),
+            (s.times(w), V(0.0, 0.0, h)),
+            0.55,
+            0.05,
+            bone,
+        );
+        for (j, tone) in [(0.0, k.dark), (0.05, k.dark)] {
+            m.ball(
+                V(x, y, h * 0.38) + n.times(j),
+                V(
+                    w * 0.48 * s.0.abs() + 0.07,
+                    w * 0.48 * s.1.abs() + 0.07,
+                    h * 0.52,
+                ),
+                tone,
+            );
+        }
+    };
+    match role {
+        Role::Yard => {
+            roots(m);
+            // The mother pod with a crown of petals.
+            pod(m, 1.35, 1.35, 0.92, 1.35);
+            for i in 0..6 {
+                let a = i as f32 * 1.0472 + 0.3;
+                let p = V(1.35, 1.35, 1.38) + V(0.36 + 0.04 * turn.sin(), 0.0, 0.0).yaw(a);
+                m.ball(p, V(0.24, 0.24, 0.11), HOUSE);
+            }
+            m.ball(V(1.35, 1.35, 1.46), V(0.18, 0.18, 0.16), k.light);
+            cap(m, 0.42, 2.25, 0.36, 0.55, leaf);
+            cap(m, 2.45, 0.5, 0.32, 0.75, leaf);
+            // The birthing pool.
+            ring(m, V(2.2, 2.25, 0.08), (X, Y), 0.45, 0.08, k.wall);
+            m.ball(V(2.2, 2.25, 0.05), V(0.42, 0.42, 0.06), k.light);
+            mouth(m, 1.85, 1.90, 0.62, 0.6, -0.785);
+        }
+        Role::Power => {
+            roots(m);
+            m.ball(V(1.0, 1.0, 0.0), V(0.78, 0.78, 0.30), k.wall);
+            m.ball(V(1.0, 1.0, 0.26), V(0.50, 0.50, 0.09), k.light);
+            for i in 0..7 {
+                let a = i as f32 * 0.8976;
+                let c = V(1.0, 1.0, 0.0);
+                limb(
+                    m,
+                    &[
+                        c + V(0.74, 0.0, 0.05).yaw(a),
+                        c + V(0.86, 0.0, 0.75).yaw(a),
+                        c + V(0.55, 0.0, 1.35).yaw(a + 0.2),
+                    ],
+                    0.11,
+                    0.015,
+                    bone,
+                );
+            }
+            m.ball(V(1.0, 1.0, 0.95 + sway), V(0.24, 0.24, 0.28), HOUSE);
+            m.ball(V(1.10, 1.14, 1.02 + sway), V(0.15, 0.15, 0.17), k.light);
+        }
+        Role::Refinery => {
+            roots(m);
+            // Digesting stomachs joined by gullets.
+            m.ball(V(0.85, 0.80, 0.30), V(0.70, 0.62, 0.72), k.wall);
+            m.ball(V(0.70, 2.0, 0.20), V(0.50, 0.55, 0.50), k.wall);
+            m.ball(V(0.80, 2.18, 0.42), V(0.24, 0.24, 0.26), k.light);
+            limb(
+                m,
+                &[V(0.85, 0.9, 0.95), V(0.45, 1.45, 1.05), V(0.65, 2.0, 0.65)],
+                0.14,
+                0.12,
+                HOUSE,
+            );
+            limb(
+                m,
+                &[V(1.3, 0.8, 0.7), V(1.85, 0.75, 1.0), V(2.25, 1.35, 0.95)],
+                0.20,
+                0.13,
+                k.wall,
+            );
+            m.cone(V(2.25, 1.35, 0.95), V(2.32, 1.5, 0.62), 0.13, 0.26, HOUSE);
+            m.ball(V(2.3, 1.5, 0.0), V(0.62, 0.52, 0.11), bone);
+            m.ball(V(2.3, 1.5, 0.05), V(0.50, 0.40, 0.09), k.dark);
+            for i in 0..4 {
+                let y = 0.45 + i as f32 * 0.24;
+                limb(
+                    m,
+                    &[V(0.12, y, 0.0), V(0.35, y, 0.95), V(1.0, y, 1.08)],
+                    0.05,
+                    0.03,
+                    bone,
+                );
+            }
+            crystals(m, V(1.55, 2.15, 0.05), 0.5, ORE, 12);
+            cap(m, 2.3, 2.45, 0.24, 0.5, leaf);
+        }
+        Role::Barracks => {
+            roots(m);
+            // Egg clutch around a hatchery mouth.
+            pod(m, 0.72, 0.72, 0.52, 0.85);
+            mouth(m, 1.05, 1.05, 0.46, 0.44, -0.785);
+            for (i, (x, y, s)) in [
+                (1.45, 0.62, 0.22),
+                (1.68, 0.98, 0.17),
+                (0.60, 1.48, 0.22),
+                (0.98, 1.68, 0.17),
+                (1.62, 1.55, 0.19),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                m.ball(
+                    V(x, y, s * 0.7),
+                    V(s, s, s * 1.35),
+                    if i % 2 == 0 { HOUSE } else { bone },
+                );
+                m.ball(
+                    V(x + s * 0.4, y + s * 0.4, s * 1.1),
+                    V(s * 0.45, s * 0.45, s * 0.6),
+                    k.light,
+                );
+            }
+            limb(
+                m,
+                &[
+                    V(0.72, 0.72, 0.8),
+                    V(0.6, 0.6, 1.25),
+                    V(0.85 + sway, 0.8, 1.5),
+                ],
+                0.07,
+                0.02,
+                leaf,
+            );
+        }
+        Role::Factory => {
+            roots(m);
+            // A great beast's shell with ribs and a birth canal.
+            m.ball(V(1.15, 1.5, 0.15), V(1.22, 0.98, 1.10), k.wall);
+            for i in 0..4 {
+                let x = 0.45 + i as f32 * 0.48;
+                let r = 1.02 - 0.16 * (i as f32 - 1.3).abs();
+                limb(
+                    m,
+                    &[
+                        V(x, 1.5 - r, 0.0),
+                        V(x, 1.5 - r * 0.86, 0.75),
+                        V(x, 1.5, 1.32 - 0.1 * (i as f32 - 1.3).abs()),
+                        V(x, 1.5 + r * 0.86, 0.75),
+                        V(x, 1.5 + r, 0.0),
+                    ],
+                    0.07,
+                    0.07,
+                    bone,
+                );
+            }
+            for i in 0..4 {
+                let x = 0.68 + i as f32 * 0.46;
+                m.cone(V(x, 1.5, 1.15), V(x - 0.12, 1.5, 1.62), 0.12, 0.01, HOUSE);
+            }
+            ring(
+                m,
+                V(2.32, 1.5, 0.35),
+                (Y, V(0.0, 0.0, 0.92)),
+                0.56,
+                0.09,
+                HOUSE,
+            );
+            m.ball(V(2.28, 1.5, 0.32), V(0.14, 0.50, 0.46), k.dark);
+            m.ball(V(2.6, 1.5, 0.0), V(0.30, 0.42, 0.06), k.light);
+            cap(m, 0.45, 0.35, 0.28, 0.8, leaf);
+        }
+        Role::Radar => {
+            roots(m);
+            // A listening flower on a bent stalk.
+            pod(m, 0.62, 1.32, 0.42, 0.62);
+            limb(
+                m,
+                &[V(1.25, 0.65, 0.0), V(1.05, 0.55, 0.65), V(1.22, 0.75, 1.2)],
+                0.17,
+                0.09,
+                leaf,
+            );
+            let d = V(0.62, 0.42, 0.55).yaw(turn).unit();
+            let c = V(1.22, 0.75, 1.25);
+            let side = d.cross(Z).unit();
+            let up = side.cross(d).unit();
+            for i in 0..8 {
+                let a = i as f32 * 0.7854;
+                let o = side.times(a.cos()) + up.times(a.sin());
+                limb(
+                    m,
+                    &[
+                        c,
+                        c + d.times(0.18) + o.times(0.34),
+                        c + d.times(0.36) + o.times(0.62),
+                    ],
+                    0.09,
+                    0.05,
+                    HOUSE,
+                );
+            }
+            m.cone(c, c + d.times(0.26), 0.10, 0.40, k.wall);
+            m.ball(c + d.times(0.40), V(0.11, 0.11, 0.11), k.light);
+            limb(m, &[c, c + d.times(0.42)], 0.05, 0.04, bone);
+        }
+        Role::Lab => {
+            roots(m);
+            // A brain in a rib cage.
+            m.ball(
+                V(1.0, 1.0, 0.78),
+                V(0.55, 0.55, 0.48),
+                mat(0.78, 0.45, 0.62).with(Pattern::Ribs(0.10)),
+            );
+            for i in 0..8 {
+                let a = i as f32 * 0.7854 + 0.2;
+                let c = V(1.0, 1.0, 0.0);
+                limb(
+                    m,
+                    &[
+                        c + V(0.55, 0.0, 0.0).yaw(a),
+                        c + V(0.76, 0.0, 0.6).yaw(a),
+                        c + V(0.45, 0.0, 1.25).yaw(a),
+                        c + V(0.0, 0.0, 1.55),
+                    ],
+                    0.055,
+                    0.04,
+                    bone,
+                );
+            }
+            m.ball(V(1.0, 1.0, 1.60), V(0.16, 0.16, 0.20), HOUSE);
+            for (x, y) in [(0.35, 1.55), (1.6, 0.42)] {
+                m.ball(V(x, y, 0.22), V(0.24, 0.24, 0.34), k.wall);
+                m.ball(V(x, y, 0.5), V(0.13, 0.13, 0.14), k.light);
+            }
+            m.ball(V(1.0, 1.0, 0.1), V(0.62, 0.62, 0.12), HOUSE);
+        }
+        Role::Pad => {
+            roots(m);
+            // A lily pad with curled rim leaves.
+            m.ball(V(1.0, 1.0, 0.12), V(0.86, 0.86, 0.06), leaf);
+            ring(m, V(1.0, 1.0, 0.17), (X, Y), 0.80, 0.05, HOUSE);
+            for i in 0..8 {
+                let a = i as f32 * 0.7854;
+                m.rod(
+                    V(1.0, 1.0, 0.175),
+                    V(1.0, 1.0, 0.14) + V(0.78, 0.0, 0.0).yaw(a),
+                    0.018,
+                    mat(0.45, 0.68, 0.32),
+                );
+            }
+            m.ball(V(1.0, 1.0, 0.16), V(0.13, 0.13, 0.05), k.light);
+            limb(
+                m,
+                &[V(0.28, 0.35, 0.0), V(0.12, 0.22, 0.6), V(0.35, 0.40, 1.05)],
+                0.10,
+                0.05,
+                bone,
+            );
+            m.ball(V(0.38, 0.44, 1.05), V(0.17, 0.17, 0.14), k.wall);
+            m.ball(V(0.45, 0.52, 1.02), V(0.09, 0.09, 0.09), k.light);
+        }
+        Role::Dock => {
+            // Reef arms around the spawning water.
+            for i in 0..12 {
+                let a = 1.75 + i as f32 * 0.39;
+                let r = 1.15 + 0.10 * (i as f32 * 2.1).sin();
+                let p = V(1.5 + r * a.cos(), 1.5 + r * a.sin(), 0.02);
+                m.ball(
+                    p,
+                    V(0.34, 0.34, 0.20),
+                    if i % 3 == 0 { leaf } else { k.wall },
+                );
+            }
+            pod(m, 0.75, 0.75, 0.55, 0.95);
+            for (x, y, a) in [(2.5, 0.8, 2.6f32), (0.8, 2.5, -1.0)] {
+                let c = V(x, y, 0.0);
+                limb(
+                    m,
+                    &[
+                        c,
+                        c + V(0.15, 0.0, 0.7).yaw(a),
+                        c + V(0.55, 0.0, 1.05 + sway).yaw(a),
+                        c + V(0.75, 0.0, 0.75).yaw(a),
+                    ],
+                    0.14,
+                    0.03,
+                    HOUSE,
+                );
+            }
+            for i in 0..4 {
+                let n = |j| crate::solid::noise(i, j, 77);
+                m.ball(
+                    V(1.3 + n(1) * 0.9, 1.3 + n(2) * 0.9, 0.0),
+                    V(0.09, 0.09, 0.05),
+                    k.light,
+                );
+            }
+            cap(m, 1.75, 0.35, 0.26, 0.65, leaf);
+        }
+        Role::Depot => {
+            roots(m);
+            // A healing anemone: a sap basin inside waving arms.
+            m.ball(V(1.5, 1.5, 0.0), V(1.12, 1.12, 0.14), k.wall);
+            m.ball(V(1.5, 1.5, 0.08), V(0.86, 0.86, 0.09), leaf);
+            m.ball(V(1.5, 1.5, 0.12), V(0.40, 0.40, 0.07), k.light);
+            for i in 0..9 {
+                let a = i as f32 * 0.6981;
+                let c = V(1.5, 1.5, 0.0);
+                let s = 0.18 * (turn + i as f32).sin();
+                limb(
+                    m,
+                    &[
+                        c + V(1.05, 0.0, 0.05).yaw(a),
+                        c + V(1.22, 0.0, 0.5).yaw(a),
+                        c + V(1.0, 0.0, 0.88).yaw(a + s),
+                    ],
+                    0.10,
+                    0.05,
+                    if i % 3 == 0 { HOUSE } else { bone },
+                );
+                m.ball(
+                    c + V(0.98, 0.0, 0.92).yaw(a + s),
+                    V(0.08, 0.08, 0.08),
+                    k.light,
+                );
+            }
+        }
+        Role::Gun | Role::Flak => {
+            m.ball(V(0.5, 0.5, 0.0), V(0.42, 0.42, 0.16), k.floor);
+            limb(
+                m,
+                &[V(0.5, 0.5, 0.0), V(0.42, 0.45, 0.25), V(0.5, 0.5, 0.42)],
+                0.17,
+                0.12,
+                leaf,
+            );
+            let n = if role == Role::Gun { 5 } else { 3 };
+            for i in 0..n {
+                let a = i as f32 * std::f32::consts::TAU / n as f32 + 0.4;
+                let c = V(0.5, 0.5, 0.0);
+                limb(
+                    m,
+                    &[
+                        c + V(0.2, 0.0, 0.05).yaw(a),
+                        c + V(0.38, 0.0, 0.20).yaw(a),
+                        c + V(0.44, 0.0, 0.40).yaw(a),
+                    ],
+                    0.06,
+                    0.012,
+                    if role == Role::Gun { HOUSE } else { bone },
+                );
+            }
+            if role == Role::Flak {
+                m.ball(V(0.5, 0.5, 0.2), V(0.2, 0.2, 0.08), HOUSE);
+            }
+        }
+        Role::Heavy => {
+            m.ball(V(0.5, 0.5, 0.0), V(0.44, 0.44, 0.18), k.wall);
+            limb(
+                m,
+                &[
+                    V(0.45, 0.45, 0.0),
+                    V(0.28, 0.35, 0.55),
+                    V(0.40, 0.45, 1.05),
+                    V(0.62, 0.65, 1.25),
+                ],
+                0.18,
+                0.09,
+                leaf,
+            );
+            m.ball(V(0.66, 0.70, 1.22), V(0.25, 0.25, 0.22), HOUSE);
+            m.ball(V(0.80, 0.86, 1.18), V(0.13, 0.13, 0.13), k.light);
+            for i in 0..3 {
+                let a = i as f32 * 0.7 + 0.1;
+                m.cone(
+                    V(0.66, 0.70, 1.2) + V(0.18, 0.0, 0.12).yaw(a),
+                    V(0.66, 0.70, 1.2) + V(0.46, 0.0, 0.10).yaw(a),
+                    0.05,
+                    0.01,
+                    bone,
+                );
+            }
+        }
+        Role::Strike => {
+            roots(m);
+            m.ball(V(1.0, 1.0, 0.0), V(0.70, 0.70, 0.35), k.wall);
+            limb(
+                m,
+                &[V(1.0, 1.0, 0.2), V(0.9, 0.95, 0.65), V(1.0, 1.0, 1.05)],
+                0.22,
+                0.14,
+                leaf,
+            );
+            for (n, r, z, s) in [(8, 0.62, 1.10, 0.25), (6, 0.36, 1.25, 0.20)] {
+                for i in 0..n {
+                    let a = i as f32 * std::f32::consts::TAU / n as f32 + z;
+                    m.ball(
+                        V(1.0, 1.0, z) + V(r + sway, 0.0, 0.0).yaw(a),
+                        V(s, s, 0.09),
+                        HOUSE,
+                    );
+                }
+            }
+            m.ball(V(1.0, 1.0, 1.36), V(0.25, 0.25, 0.22), k.light);
+        }
+        Role::Support => {
+            roots(m);
+            // A great eye held up by thorns.
+            for i in 0..5 {
+                let a = i as f32 * 1.2566;
+                let c = V(1.0, 1.0, 0.0);
+                limb(
+                    m,
+                    &[
+                        c + V(0.75, 0.0, 0.0).yaw(a),
+                        c + V(0.70, 0.0, 0.7).yaw(a),
+                        c + V(0.38, 0.0, 1.0).yaw(a),
+                    ],
+                    0.11,
+                    0.05,
+                    bone,
+                );
+            }
+            m.ball(V(1.0, 1.0, 1.25), V(0.55, 0.55, 0.52), k.wall);
+            m.ball(V(1.0, 1.0, 1.25), V(0.57, 0.57, 0.10), HOUSE);
+            let d = V(0.55, 0.62, 0.42).yaw(0.4 * turn.sin()).unit();
+            m.ball(V(1.0, 1.0, 1.25) + d.times(0.30), V(0.32, 0.32, 0.32), bone);
+            m.ball(
+                V(1.0, 1.0, 1.25) + d.times(0.45),
+                V(0.22, 0.22, 0.22),
+                k.light,
+            );
+            m.ball(
+                V(1.0, 1.0, 1.25) + d.times(0.60),
+                V(0.10, 0.10, 0.12),
+                k.dark,
+            );
+        }
+        Role::Mint => {
+            roots(m);
+            // Crystals farmed by caps.
+            crystals(m, V(1.05, 1.05, 0.1), 0.75, ORE, 21);
+            crystals(m, V(0.6, 1.5, 0.05), 0.4, ORE, 4);
+            ring(m, V(1.05, 1.05, 0.08), (X, Y), 0.52, 0.09, k.wall);
+            cap(m, 0.5, 0.6, 0.42, 0.9, HOUSE);
+            cap(m, 1.55, 0.45, 0.30, 0.65, leaf);
+            cap(m, 1.6, 1.55, 0.24, 0.42, leaf);
+        }
+    }
+}
+
+impl Role {
+    /// Its foundation's width and height in cells.
+    pub fn size(self) -> (i32, i32) {
+        match self {
+            Role::Yard | Role::Refinery | Role::Factory | Role::Dock | Role::Depot => (3, 3),
+            Role::Gun | Role::Flak | Role::Heavy => (1, 1),
+            _ => (2, 2),
+        }
+    }
+
+    /// Its model in `style`; `t` from 0 to 1 is the phase of its moving
+    /// parts.
+    pub fn model(self, style: Style, t: f32) -> Model {
+        let mut m = Model::new();
+        let turn = t * std::f32::consts::TAU;
+        match style {
+            Style::Meridian => meridian(&mut m, self, turn),
+            Style::Kiln => kiln(&mut m, self, turn),
+            Style::Choir => choir(&mut m, self, turn),
+        }
+        m
+    }
+}
+
+/// The unaligned buildings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Civil {
+    /// An ore pump that pays its owner.
+    Pump,
+    /// An infirmary that heals its owner's infantry.
+    Infirmary,
+    /// A workshop that mends its owner's vehicles.
+    Workshop,
+    /// A small house.
+    Cottage,
+    /// A block of flats.
+    Flats,
+    /// An office tower.
+    Tower,
+    /// A farm.
+    Farm,
+    /// A water tower.
+    Cistern,
+    /// A temple ruin.
+    Ruin,
+    /// A lamp post.
+    Lamp,
+}
+
+impl Civil {
+    /// All of them.
+    pub const ALL: [Civil; 10] = [
+        Civil::Pump,
+        Civil::Infirmary,
+        Civil::Workshop,
+        Civil::Cottage,
+        Civil::Flats,
+        Civil::Tower,
+        Civil::Farm,
+        Civil::Cistern,
+        Civil::Ruin,
+        Civil::Lamp,
+    ];
+    /// Its foundation.
+    pub fn size(self) -> (i32, i32) {
+        match self {
+            Civil::Lamp | Civil::Cistern | Civil::Cottage => (1, 1),
+            _ => (2, 2),
+        }
+    }
+
+    /// Its model; `t` is the phase of its moving parts.
+    pub fn model(self, t: f32) -> Model {
+        let mut m = Model::new();
+        let turn = t * std::f32::consts::TAU;
+        let paving = mat(0.55, 0.53, 0.49).with(Pattern::Panels(0.25));
+        let steel = mat(0.45, 0.47, 0.50);
+        match self {
+            Civil::Pump => {
+                m.slab(V(0.1, 0.1, 0.0), V(1.8, 1.8, 0.05), paving);
+                m.taper(
+                    V(0.65, 0.75, 0.05),
+                    V(0.5, 0.5, 0.85),
+                    [0.2, 0.2, 0.2, 0.2],
+                    steel,
+                );
+                let beam = V(0.75, 0.0, 0.28 * turn.sin());
+                let c = V(0.9, 1.0, 0.95);
+                m.rod(c - beam, c + beam, 0.07, mat(0.80, 0.30, 0.15));
+                m.ball(c + beam, V(0.12, 0.12, 0.18), steel);
+                m.rod(c + beam, V(1.65, 1.0, 0.05), 0.02, steel);
+                m.rod(
+                    V(1.4, 0.4, 0.0),
+                    V(1.4, 0.4, 0.5),
+                    0.26,
+                    mat(0.72, 0.70, 0.62),
+                );
+                m.rod(V(1.4, 0.4, 0.3), V(1.4, 0.4, 0.38), 0.27, HOUSE);
+                m.rod(
+                    V(0.4, 1.6, 0.0),
+                    V(0.4, 1.6, 0.36),
+                    0.22,
+                    mat(0.72, 0.70, 0.62),
+                );
+            }
+            Civil::Infirmary => {
+                let white = mat(0.88, 0.87, 0.83).with(Pattern::Windows(0.24));
+                m.slab(V(0.08, 0.08, 0.0), V(1.84, 1.84, 0.04), paving);
+                m.slab(V(0.2, 0.2, 0.04), V(1.5, 1.1, 0.8), white);
+                m.slab(V(0.35, 1.25, 0.04), V(0.7, 0.5, 0.45), white);
+                m.slab(V(0.16, 0.16, 0.84), V(1.58, 1.18, 0.05), HOUSE);
+                let green = mat(0.15, 0.62, 0.30);
+                m.slab(V(0.75, 0.55, 0.89), V(0.36, 0.12, 0.03), green);
+                m.slab(V(0.87, 0.43, 0.89), V(0.12, 0.36, 0.03), green);
+            }
+            Civil::Workshop => {
+                m.slab(V(0.08, 0.08, 0.0), V(1.84, 1.84, 0.04), paving);
+                m.slab(
+                    V(0.2, 0.2, 0.04),
+                    V(1.5, 1.2, 0.6),
+                    mat(0.62, 0.46, 0.30).with(Pattern::Bricks(0.08)),
+                );
+                m.wedge(
+                    V(0.16, 0.16, 0.64),
+                    V(1.58, 1.28, 0.32),
+                    0.03,
+                    0.55,
+                    mat(0.40, 0.44, 0.46).with(Pattern::Ribs(0.1)),
+                );
+                m.slab(V(0.5, 1.4, 0.04), V(0.8, 0.03, 0.45), mat(0.12, 0.12, 0.13));
+                m.slab(V(0.4, 1.4, 0.5), V(1.0, 0.06, 0.1), HOUSE);
+                m.rod(
+                    V(1.75, 1.65, 0.12),
+                    V(1.75, 1.65, 0.24),
+                    0.14,
+                    mat(0.12, 0.12, 0.13),
+                );
+            }
+            Civil::Cottage => {
+                m.slab(
+                    V(0.14, 0.18, 0.0),
+                    V(0.7, 0.6, 0.38),
+                    mat(0.82, 0.74, 0.58).with(Pattern::Windows(0.24)),
+                );
+                m.wedge(
+                    V(0.08, 0.12, 0.38),
+                    V(0.82, 0.72, 0.32),
+                    0.03,
+                    0.33,
+                    mat(0.62, 0.24, 0.15).with(Pattern::Ribs(0.07)),
+                );
+                m.slab(
+                    V(0.65, 0.3, 0.4),
+                    V(0.1, 0.1, 0.4),
+                    mat(0.5, 0.36, 0.3).with(Pattern::Bricks(0.05)),
+                );
+            }
+            Civil::Flats => {
+                m.slab(V(0.05, 0.05, 0.0), V(1.9, 1.9, 0.04), paving);
+                m.slab(
+                    V(0.2, 0.2, 0.04),
+                    V(1.5, 0.75, 1.5),
+                    mat(0.70, 0.58, 0.46).with(Pattern::Windows(0.22)),
+                );
+                m.slab(
+                    V(0.2, 0.9, 0.04),
+                    V(0.7, 0.8, 1.05),
+                    mat(0.62, 0.50, 0.40).with(Pattern::Windows(0.22)),
+                );
+                m.slab(
+                    V(0.17, 0.17, 1.54),
+                    V(1.56, 0.81, 0.06),
+                    mat(0.42, 0.38, 0.36),
+                );
+                m.slab(V(1.2, 0.35, 1.6), V(0.25, 0.25, 0.2), steel);
+                m.ball(
+                    V(1.4, 1.4, 0.2),
+                    V(0.2, 0.2, 0.25),
+                    mat(0.16, 0.36, 0.14).with(Pattern::Mottle(0.06)),
+                );
+            }
+            Civil::Tower => {
+                m.slab(V(0.05, 0.05, 0.0), V(1.9, 1.9, 0.04), paving);
+                let glass = mat(0.34, 0.45, 0.55).with(Pattern::Windows(0.17));
+                m.slab(
+                    V(0.25, 0.25, 0.04),
+                    V(1.45, 1.45, 0.7),
+                    mat(0.6, 0.6, 0.58).with(Pattern::Windows(0.2)),
+                );
+                m.slab(V(0.4, 0.4, 0.74), V(1.1, 1.1, 1.8), glass);
+                m.taper(
+                    V(0.4, 0.4, 2.54),
+                    V(1.1, 1.1, 0.3),
+                    [0.3; 4],
+                    mat(0.5, 0.55, 0.58),
+                );
+                m.rod(V(0.95, 0.95, 2.8), V(0.95, 0.95, 3.3), 0.025, steel);
+                m.ball(
+                    V(0.95, 0.95, 3.3),
+                    V(0.05, 0.05, 0.05),
+                    glow(1.0, 0.1, 0.08),
+                );
+            }
+            Civil::Farm => {
+                m.slab(
+                    V(0.15, 0.2, 0.0),
+                    V(1.2, 0.85, 0.5),
+                    mat(0.55, 0.20, 0.14).with(Pattern::Ribs(0.1)),
+                );
+                m.wedge(
+                    V(0.1, 0.15, 0.5),
+                    V(1.3, 0.95, 0.42),
+                    0.03,
+                    0.42,
+                    mat(0.45, 0.42, 0.40).with(Pattern::Ribs(0.09)),
+                );
+                m.slab(
+                    V(0.55, 1.05, 0.0),
+                    V(0.4, 0.03, 0.36),
+                    mat(0.88, 0.84, 0.74),
+                );
+                m.rod(
+                    V(1.6, 0.5, 0.0),
+                    V(1.6, 0.5, 1.0),
+                    0.23,
+                    mat(0.68, 0.70, 0.70),
+                );
+                m.ball(V(1.6, 0.5, 1.0), V(0.23, 0.23, 0.18), mat(0.60, 0.26, 0.18));
+                m.ball(
+                    V(0.45, 1.6, 0.0),
+                    V(0.3, 0.22, 0.24),
+                    mat(0.84, 0.68, 0.30).with(Pattern::Mottle(0.05)),
+                );
+                m.ball(
+                    V(1.2, 1.55, 0.0),
+                    V(0.26, 0.24, 0.2),
+                    mat(0.84, 0.68, 0.30).with(Pattern::Mottle(0.05)),
+                );
+            }
+            Civil::Cistern => {
+                for (x, y) in [(0.25, 0.25), (0.75, 0.25), (0.25, 0.75), (0.75, 0.75)] {
+                    m.rod(
+                        V(x, y, 0.0),
+                        V(0.5 + (x - 0.5) * 0.7, 0.5 + (y - 0.5) * 0.7, 0.9),
+                        0.03,
+                        steel,
+                    );
+                }
+                m.rod(
+                    V(0.5, 0.5, 0.9),
+                    V(0.5, 0.5, 1.3),
+                    0.34,
+                    mat(0.58, 0.42, 0.28).with(Pattern::Ribs(0.09)),
+                );
+                m.cone(
+                    V(0.5, 0.5, 1.3),
+                    V(0.5, 0.5, 1.52),
+                    0.37,
+                    0.04,
+                    mat(0.42, 0.40, 0.38),
+                );
+            }
+            Civil::Ruin => {
+                let stone = mat(0.72, 0.68, 0.58).with(Pattern::Mottle(0.09));
+                m.slab(V(0.1, 0.1, 0.0), V(1.8, 1.8, 0.1), stone);
+                m.slab(V(0.25, 0.25, 0.1), V(1.5, 1.5, 0.08), stone);
+                for i in 0..4 {
+                    for (j, x) in [(0, 0.4), (1, 1.6)] {
+                        let y = 0.4 + i as f32 * 0.4;
+                        let h = if (i + j) % 3 == 1 { 0.35 } else { 1.0 };
+                        m.rod(V(x, y, 0.18), V(x, y, 0.18 + h), 0.09, stone);
+                    }
+                }
+                m.slab(V(0.28, 0.28, 1.18), V(0.24, 0.6, 0.12), stone);
+                m.ball(V(1.0, 1.0, 0.2), V(0.22, 0.15, 0.1), stone);
+            }
+            Civil::Lamp => {
+                m.rod(V(0.5, 0.5, 0.0), V(0.5, 0.5, 0.85), 0.025, steel);
+                m.rod(V(0.5, 0.5, 0.0), V(0.5, 0.5, 0.08), 0.07, steel);
+                m.ball(V(0.5, 0.5, 0.9), V(0.08, 0.08, 0.08), glow(1.0, 0.97, 0.55));
+            }
+        }
+        m
+    }
+}

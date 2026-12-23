@@ -1,0 +1,534 @@
+//! The whole pack: every file, sorted into the archives of a game folder.
+
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use glasnost_fmt::idx::{IdxSound, IdxWriter};
+use glasnost_fmt::mix::{MixWriter, WriteLayout, id_hash};
+use glasnost_fmt::wav::ima_wav;
+
+use crate::buildings::Civil;
+use crate::palette::Grade;
+use crate::rules::{CIVILS, SIDES};
+use crate::solid::{Lens, Model, Picture, V};
+use crate::terrain::Theater;
+use crate::{
+    audio, font, fx, infantry, maps, palette, panel, rules, speech, sprite, terrain, text, units,
+};
+
+/// One file of the pack: its archive, its name and its bytes.
+type Item = (String, String, Vec<u8>);
+/// Work that makes some files.
+type Job = Box<dyn Fn() -> Vec<Item> + Send + Sync>;
+
+/// The archives of a folder by name, each with its files.
+pub type Archives = BTreeMap<String, Vec<(String, Vec<u8>)>>;
+
+const PHASES: usize = 12;
+
+fn building_lens(size: (i32, i32)) -> Lens {
+    let n = size.0 + size.1;
+    let mut l = Lens::centred(n * 30 + 60, n * 30 + 220);
+    // spec: S-0108 (the canvas centre is the foundation's top corner)
+    l.oy = (l.h / 2) as f32;
+    l
+}
+
+/// The part of a picture that changes over `views`, frame by frame.
+fn moving(views: &[Picture]) -> Vec<Picture> {
+    let (w, h) = (views[0].w, views[0].h);
+    let mut on = vec![false; (w * h) as usize];
+    for v in &views[1..] {
+        for y in 0..h {
+            for x in 0..w {
+                on[(y * w + x) as usize] |= v.get(x, y) != views[0].get(x, y);
+            }
+        }
+    }
+    views
+        .iter()
+        .map(|v| {
+            let mut p = Picture::new(w, h);
+            for y in 0..h {
+                for x in 0..w {
+                    if on[(y * w + x) as usize] {
+                        p.set(x, y, v.get(x, y));
+                    }
+                }
+            }
+            p
+        })
+        .collect()
+}
+
+/// Whether any picture shows anything.
+fn shows(v: &[Picture]) -> bool {
+    v.iter()
+        .any(|p| (0..p.h).any(|y| (0..p.w).any(|x| p.get(x, y) != 0)))
+}
+
+/// A building's sprites: itself, its moving parts, and its rising.
+fn building(
+    name: &str,
+    size: (i32, i32),
+    buildup: bool,
+    model: impl Fn(f32) -> Model,
+) -> Vec<Item> {
+    let lens = building_lens(size);
+    let at_rest = model(0.0);
+    let whole = lens.body(&at_rest);
+    let seed = name.bytes().fold(7, |h, b| h * 5 % 9973 + i32::from(b));
+    let (hurt, gone) = (whole.scorched(0.52, seed), whole.scorched(0.72, seed));
+    let sprite = sprite::shp_shadowed(
+        vec![whole.clone(), hurt, whole, gone],
+        vec![lens.shadow(&at_rest); 4],
+    );
+    let ar = |n: String, b: Vec<u8>| ("conquer.mix".to_owned(), n, b);
+    let mut out = vec![ar(format!("{name}.SHP"), sprite)];
+    let views: Vec<Picture> = (0..PHASES)
+        .map(|i| lens.body(&model(i as f32 / PHASES as f32)))
+        .collect();
+    let parts = moving(&views);
+    if shows(&parts) {
+        out.push(ar(format!("{name}A.SHP"), sprite::shp(&parts)));
+    } else {
+        // A still building keeps an empty sprite for its setting.
+        out.push(ar(
+            format!("{name}A.SHP"),
+            sprite::shp(&[Picture::new(8, 8)]),
+        ));
+    }
+    if buildup {
+        const N: usize = 20;
+        let top = at_rest.bounds().map_or(1.0, |b| b.1.2);
+        let up: Vec<Model> = (0..N)
+            .map(|i| {
+                let t = (i + 1) as f32 / N as f32;
+                at_rest.at(V(0.0, 0.0, -top * (1.0 - t).powf(1.4)))
+            })
+            .collect();
+        out.push(ar(
+            format!("{name}MK.SHP"),
+            sprite::shp_shadowed(
+                up.iter().map(|m| lens.body(m)).collect(),
+                up.iter().map(|m| lens.shadow(m)).collect(),
+            ),
+        ));
+    }
+    out
+}
+
+fn jobs() -> Vec<Job> {
+    let mut v: Vec<Job> = Vec::new();
+    let mut add = |f: Box<dyn Fn() -> Vec<Item> + Send + Sync>| v.push(f);
+    let to = |a: &'static str| move |(n, b): (String, Vec<u8>)| (a.to_owned(), n, b);
+
+    // The settings and texts.
+    add(Box::new(move || {
+        let l = |n: &str, t: String| ("local.mix".to_owned(), n.to_owned(), t.into_bytes());
+        let mut out = vec![
+            l("rulesmd.ini", rules::rules_ini()),
+            l("rules.ini", rules::rules_ini()),
+            l("artmd.ini", rules::art_ini()),
+            l("art.ini", rules::art_ini()),
+            l("soundmd.ini", text::sound_ini()),
+            l("sound.ini", text::sound_ini()),
+            l("evamd.ini", text::news_ini()),
+            l("eva.ini", text::news_ini()),
+            l("thememd.ini", text::theme_ini()),
+            l("theme.ini", text::theme_ini()),
+            l("mpmodesmd.ini", rules::modes_ini()),
+            l("mpmodes.ini", rules::modes_ini()),
+            l("fpbattle.ini", "; The rules as they are.\n[General]\n".into()),
+            l("fpfree.ini", "[MultiplayerDialogSettings]\nAlliesAllowed=no\nAllyChangeAllowed=no\n".into()),
+            l("aimd.ini", "; The engine brings its own opponents.\n[TaskForces]\n[ScriptTypes]\n[TeamTypes]\n[AITriggerTypes]\n".into()),
+            l("ai.ini", "; The engine brings its own opponents.\n[TaskForces]\n[ScriptTypes]\n[TeamTypes]\n[AITriggerTypes]\n".into()),
+        ];
+        for a in ["langmd.mix", "language.mix"] {
+            out.push((a.into(), "ra2md.csf".into(), text::strings()));
+            out.push((a.into(), "ra2.csf".into(), text::strings()));
+        }
+        out
+    }));
+
+    // Palettes and the lighting table.
+    add(Box::new(move || {
+        let plain = || palette::file(Grade([1.0; 3]));
+        let mut out: Vec<Item> = [
+            "PALETTE.PAL",
+            "MOUSEPAL.PAL",
+            "ANIM.PAL",
+            "CAMEO.PAL",
+            "SIDEBAR.PAL",
+            "LIBMD.PAL",
+        ]
+        .iter()
+        .map(|n| ("cache.mix".to_owned(), (*n).to_owned(), plain()))
+        .collect();
+        for (th, e, c) in THEATER_NAMES {
+            out.push(("cache.mix".into(), format!("UNIT{e}.PAL"), plain()));
+            out.push((
+                "cache.mix".into(),
+                format!("ISO{e}.PAL"),
+                palette::file(th.grade()),
+            ));
+            out.push(("cache.mix".into(), format!("{c}.PAL"), plain()));
+        }
+        out.push((
+            "cache.mix".into(),
+            "VOXELS.VPL".into(),
+            palette::lighting_table(),
+        ));
+        out.push(("cache.mix".into(), "GAME.FNT".into(), font::file()));
+        out
+    }));
+
+    // Interface art.
+    add(Box::new(move || {
+        panel::sprites().into_iter().map(to("cache.mix")).collect()
+    }));
+    add(Box::new(move || {
+        let mut out = Vec::new();
+        for a in ["sidec01.mix", "sidec02.mix"] {
+            for (n, b) in panel::buttons() {
+                out.push((a.to_owned(), n, b));
+            }
+        }
+        out
+    }));
+    add(Box::new(move || {
+        panel::icons()
+            .into_iter()
+            .map(|(n, p)| {
+                (
+                    "cameo.mix".to_owned(),
+                    format!("{n}.SHP"),
+                    sprite::shp(&[p]),
+                )
+            })
+            .collect()
+    }));
+
+    // Effects.
+    add(Box::new(move || {
+        fx::animations()
+            .into_iter()
+            .map(to("conquer.mix"))
+            .collect()
+    }));
+    add(Box::new(move || {
+        let mut out: Vec<Item> = fx::projectiles()
+            .into_iter()
+            .map(to("conquer.mix"))
+            .collect();
+        for (n, k) in [("CRATE", 0), ("CRATEW", 1), ("CRATES", 2)] {
+            out.push((
+                "conquer.mix".into(),
+                format!("{n}.SHP"),
+                terrain::crate_box(k),
+            ));
+        }
+        out.push((
+            "conquer.mix".into(),
+            "SHROUD.SHP".into(),
+            terrain::shroud(false),
+        ));
+        out.push((
+            "conquer.mix".into(),
+            "FOG.SHP".into(),
+            terrain::shroud(true),
+        ));
+        out
+    }));
+
+    // Buildings.
+    for (name, side, role) in rules::side_buildings() {
+        add(Box::new(move || {
+            let st = rules::style_of(side);
+            // The guns turn as voxels of their own.
+            building(&name, role.size(), true, |t| role.model(st, t))
+        }));
+    }
+    for (c, name) in CIVILS {
+        add(Box::new(move || {
+            let c: Civil = c;
+            building(name, c.size(), false, |t| c.model(t))
+        }));
+    }
+    for s in SIDES {
+        add(Box::new(move || {
+            let w = terrain::wall(s.2);
+            vec![
+                ("conquer.mix".into(), format!("WALL{}.SHP", s.0), w.clone()),
+                ("conquer.mix".into(), format!("{}WALL.SHP", s.0), w),
+            ]
+        }));
+    }
+
+    // Units.
+    for id in infantry::IDS {
+        add(Box::new(move || {
+            vec![(
+                "conquer.mix".into(),
+                format!("{id}.SHP"),
+                infantry::sprite(id),
+            )]
+        }));
+    }
+    for id in units::IDS {
+        add(Box::new(move || {
+            units::craft(id)
+                .files()
+                .into_iter()
+                .flat_map(|(end, vxl, hva)| {
+                    [
+                        ("local.mix".to_owned(), format!("{id}{end}.VXL"), vxl),
+                        ("local.mix".to_owned(), format!("{id}{end}.HVA"), hva),
+                    ]
+                })
+                .collect()
+        }));
+    }
+
+    // Theaters.
+    for (th, _, c) in THEATER_NAMES {
+        // spec: S-0005 claim 14 (a theater's archives)
+        let archive = format!("{}.mix", c.to_lowercase());
+        let a = archive.clone();
+        add(Box::new(move || {
+            let mut out: Vec<Item> = terrain::tiles(th)
+                .into_iter()
+                .map(|(n, b)| (a.clone(), n, b))
+                .collect();
+            let s = th.suffix();
+            for i in 1..=4 {
+                let (n, k) = (1 + (i - 1) / 2, i);
+                out.push((
+                    a.clone(),
+                    format!("CRATER{i}.{s}"),
+                    terrain::smudge(th, n, false, k),
+                ));
+                out.push((
+                    a.clone(),
+                    format!("SCORCH{i}.{s}"),
+                    terrain::smudge(th, n, true, k),
+                ));
+            }
+            out
+        }));
+        add(Box::new(move || {
+            terrain::objects(th)
+                .into_iter()
+                .map(|(n, b)| (archive.clone(), n, b))
+                .collect()
+        }));
+    }
+    add(Box::new(move || {
+        THEATERS_INI
+            .iter()
+            .map(|n| {
+                (
+                    "local.mix".to_owned(),
+                    (*n).to_owned(),
+                    terrain::theater_ini().into_bytes(),
+                )
+            })
+            .collect()
+    }));
+    add(Box::new(move || {
+        terrain::resources()
+            .into_iter()
+            .map(to("conquer.mix"))
+            .collect()
+    }));
+
+    // Maps.
+    for p in maps::MAPS {
+        add(Box::new(move || {
+            vec![(
+                "multimd.mix".into(),
+                format!("{}.map", p.file),
+                p.field().text(),
+            )]
+        }));
+    }
+
+    // Music.
+    for (i, t) in text::TUNES.iter().enumerate() {
+        add(Box::new(move || {
+            vec![(
+                "thememd.mix".into(),
+                format!("{}.wav", t.0),
+                ima_wav(&audio::tune(i), 1024).0,
+            )]
+        }));
+    }
+    v
+}
+
+/// The theaters with the letters of their palettes and the names of their
+/// archives.
+const THEATER_NAMES: [(Theater, &str, &str); 6] = [
+    (Theater::Temperate, "TEM", "TEMPERAT"),
+    (Theater::Snow, "SNO", "SNOW"),
+    (Theater::Urban, "URB", "URBAN"),
+    (Theater::Desert, "DES", "DESERT"),
+    (Theater::NewUrban, "UBN", "URBANN"),
+    (Theater::Lunar, "LUN", "LUNAR"),
+];
+
+const THEATERS_INI: [&str; 6] = [
+    "TEMPERATMD.INI",
+    "SNOWMD.INI",
+    "URBANMD.INI",
+    "DESERTMD.INI",
+    "URBANNMD.INI",
+    "LUNARMD.INI",
+];
+
+/// Every spoken line and sound: the bank's two files.
+fn bank() -> (Vec<u8>, Vec<u8>) {
+    type Clip = Box<dyn Fn() -> glasnost_fmt::pcm::Pcm + Send + Sync>;
+    let mut all: Vec<(String, Clip)> = Vec::new();
+    for s in audio::SOUNDS {
+        for i in 0..s.takes {
+            all.push((audio::file(s.name, i), Box::new(move || s.take(i))));
+        }
+    }
+    for (id, lines) in text::LINES {
+        for (i, l) in lines.iter().enumerate() {
+            all.push((
+                text::voice_file(id, i),
+                Box::new(move || {
+                    audio::pcm(speech::line(l, speech::voice_of(id), i as u32 + 1), 0.9)
+                }),
+            ));
+        }
+    }
+    for (letter, who) in [("nm", "NME"), ("nk", "NKI"), ("nv", "NVC")] {
+        for (i, n) in text::NEWS.iter().enumerate() {
+            all.push((
+                format!("{letter}{i:02}"),
+                Box::new(move || {
+                    audio::pcm(speech::line(n.1, speech::voice_of(who), i as u32 + 1), 0.9)
+                }),
+            ));
+        }
+    }
+    let mut sounds = spread(all.len(), |i| IdxSound {
+        name: all[i].0.clone(),
+        pcm: (all[i].1)(),
+        encoding: glasnost_fmt::idx::IdxEncoding::Ima,
+    });
+    sounds.sort_by(|a, b| a.name.cmp(&b.name));
+    IdxWriter { sounds }.write()
+}
+
+/// Runs `n` pieces of work on all cores and gives the results in order.
+fn spread<T: Send>(n: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
+    let (next, done) = (AtomicUsize::new(0), Mutex::new(Vec::new()));
+    let cores = std::thread::available_parallelism().map_or(2, usize::from);
+    std::thread::scope(|s| {
+        for _ in 0..cores {
+            s.spawn(|| {
+                loop {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    if i >= n {
+                        return;
+                    }
+                    let r = f(i);
+                    done.lock()
+                        .expect("no worker fails holding the lock")
+                        .push((i, r));
+                }
+            });
+        }
+    });
+    let mut v = done.into_inner().expect("the workers are done");
+    v.sort_by_key(|e| e.0);
+    v.into_iter().map(|e| e.1).collect()
+}
+
+/// Makes every file of the pack.
+pub fn build() -> Archives {
+    let jobs = jobs();
+    let mut out: Archives = BTreeMap::new();
+    for items in spread(jobs.len(), |i| jobs[i]()) {
+        for (archive, name, bytes) in items {
+            out.entry(archive).or_default().push((name, bytes));
+        }
+    }
+    let (idx, bag) = bank();
+    let audio = out.entry("audiomd.mix".into()).or_default();
+    audio.push(("audio.idx".into(), idx));
+    audio.push(("audio.bag".into(), bag));
+    // Archives a game folder must have, though nothing here needs them.
+    // spec: S-0005 claim 16 (required archives)
+    for a in ["conqmd.mix", "cameomd.mix", "mapsmd03.mix", "movmd03.mix"] {
+        out.entry(a.into())
+            .or_default()
+            .push(("filler.ini".into(), b"; Nothing here.\n".to_vec()));
+    }
+    out
+}
+
+/// The bytes of an archive.
+pub fn mix(files: &[(String, Vec<u8>)]) -> Vec<u8> {
+    let mut files: Vec<(u32, Vec<u8>)> =
+        files.iter().map(|(n, b)| (id_hash(n), b.clone())).collect();
+    files.sort_by_key(|f| f.0 as i32);
+    MixWriter {
+        layout: WriteLayout::Plain,
+        files,
+    }
+    .write()
+}
+
+/// The archives that lie loose in the folder; the rest go inside the main
+/// archive.
+fn loose(name: &str) -> bool {
+    [
+        "langmd.mix",
+        "language.mix",
+        "mapsmd03.mix",
+        "multimd.mix",
+        "thememd.mix",
+        "movmd03.mix",
+    ]
+    .contains(&name)
+}
+
+/// Writes the pack into a folder. Gives each file's name and size.
+pub fn write(dir: &Path) -> std::io::Result<Vec<(String, usize)>> {
+    std::fs::create_dir_all(dir)?;
+    let all = build();
+    let mut inner: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut out = Vec::new();
+    let mut save = |name: &str, bytes: Vec<u8>| {
+        out.push((name.to_owned(), bytes.len()));
+        std::fs::write(dir.join(name), bytes)
+    };
+    for (name, files) in &all {
+        let bytes = mix(files);
+        if loose(name) {
+            save(name, bytes)?;
+        } else {
+            inner.push((name.clone(), bytes));
+        }
+    }
+    save("ra2md.mix", mix(&inner))?;
+    save(
+        "ra2.mix",
+        mix(&[("filler.ini".to_owned(), b"; Nothing here.\n".to_vec())]),
+    )?;
+    save(
+        "README.txt",
+        b"This folder was made by the Glasnost free pack generator (crates/freepack).\r\n\
+          Everything in it is original work under GPL-3.0-or-later; it holds no file\r\n\
+          of any commercial game.\r\n"
+            .to_vec(),
+    )?;
+    Ok(out)
+}

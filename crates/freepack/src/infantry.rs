@@ -1,0 +1,865 @@
+//! The infantry: posed figures drawn from eight sides.
+//!
+//! A figure is built with x forward, y left and z up, its feet at the
+//! origin and one unit tall, then scaled to the map.
+
+use crate::buildings::limb;
+use crate::solid::{HOUSE, Lens, Mat, Model, Picture, V, glow, mat};
+use crate::sprite;
+
+const WHITE: Mat = mat(0.90, 0.91, 0.90);
+const PALE: Mat = mat(0.62, 0.68, 0.74);
+const GLASS: Mat = mat(0.14, 0.38, 0.56);
+const CYAN: Mat = glow(0.35, 1.0, 0.95);
+const GOLD: Mat = mat(0.95, 0.76, 0.26);
+const COAT: Mat = mat(0.50, 0.33, 0.20);
+const SOOT: Mat = mat(0.17, 0.16, 0.16);
+const STEEL: Mat = mat(0.46, 0.47, 0.50);
+const EMBER: Mat = glow(1.0, 0.38, 0.08);
+const SAFETY: Mat = mat(0.98, 0.78, 0.12);
+const SKIN: Mat = mat(0.78, 0.56, 0.42);
+const ROBE: Mat = mat(0.46, 0.25, 0.56);
+const BONE: Mat = mat(0.88, 0.80, 0.60);
+const LEAF: Mat = mat(0.26, 0.55, 0.26);
+const SAP: Mat = glow(0.45, 1.0, 0.30);
+
+/// What the arms do.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Arms {
+    /// Hold the weapon across the body.
+    Carry,
+    /// Point it ahead, thrown back by the given recoil.
+    Aim(f32),
+    /// Raise both arms, waving with the given phase.
+    Up(f32),
+}
+
+/// A pose.
+#[derive(Clone, Copy, Debug)]
+struct Pose {
+    /// Pitch of the whole body: 0 upright, positive forward.
+    pitch: f32,
+    /// Leg swing.
+    stride: f32,
+    /// Knee bend that lowers the body.
+    crouch: f32,
+    /// Turn of the upper body.
+    twist: f32,
+    /// Height above the ground.
+    lift: f32,
+    arms: Arms,
+    /// The muzzle flash is lit.
+    flash: bool,
+}
+
+const STAND: Pose = Pose {
+    pitch: 0.0,
+    stride: 0.0,
+    crouch: 0.0,
+    twist: 0.0,
+    lift: 0.0,
+    arms: Arms::Carry,
+    flash: false,
+};
+
+/// Builds a figure through a pose's transform.
+struct Rig<'a> {
+    m: &'a mut Model,
+    pose: Pose,
+}
+
+impl Rig<'_> {
+    /// A body point: bent at the knees, twisted, then pitched on the feet.
+    fn p(&self, v: V) -> V {
+        let k = 1.0 - 0.28 * self.pose.crouch;
+        let mut q = V(v.0, v.1, v.2 * k);
+        if v.2 > 0.45 {
+            q = q.yaw(self.pose.twist);
+        }
+        let (s, c) = self.pose.pitch.sin_cos();
+        // Lying down, the body rests on the ground around its middle.
+        let back = V(-0.45 * s, 0.0, 0.10 * s.abs() + self.pose.lift);
+        V(q.0 * c + q.2 * s, q.1, q.2 * c - q.0 * s) + back
+    }
+
+    fn rod(&mut self, a: V, b: V, r: f32, m: Mat) {
+        let (a, b) = (self.p(a), self.p(b));
+        self.m.rod(a, b, r, m);
+    }
+
+    fn cone(&mut self, a: V, b: V, r0: f32, r1: f32, m: Mat) {
+        let (a, b) = (self.p(a), self.p(b));
+        self.m.cone(a, b, r0, r1, m);
+    }
+
+    fn ball(&mut self, c: V, r: f32, m: Mat) {
+        let c = self.p(c);
+        self.m.ball(c, V(r, r, r), m);
+    }
+
+    fn limb(&mut self, points: &[V], r0: f32, r1: f32, m: Mat) {
+        let points: Vec<V> = points.iter().map(|&v| self.p(v)).collect();
+        limb(self.m, &points, r0, r1, m);
+    }
+
+    /// Two legs in trousers `m` and boots `b`.
+    fn legs(&mut self, r: f32, m: Mat, b: Mat) {
+        for s in [-1.0, 1.0] {
+            let u = self.pose.stride * s;
+            let hip = V(0.0, 0.085 * s, 0.46);
+            let knee = V(u * 0.16 + 0.04, 0.095 * s, 0.24);
+            let foot = V(u * 0.24, 0.095 * s, 0.05 + 0.07 * (-u).max(0.0));
+            self.limb(&[hip, knee, foot], r, r * 0.8, m);
+            self.limb(&[foot, foot + V(0.08, 0.0, -0.01)], r * 0.95, r * 0.8, b);
+        }
+    }
+
+    /// Arms in sleeves `m`; returns the hands' points, right and left.
+    fn arms(&mut self, r: f32, m: Mat, hand: Mat) -> (V, V) {
+        let (sr, sl) = (V(0.0, -0.18, 0.74), V(0.0, 0.18, 0.74));
+        let (hr, hl) = match self.pose.arms {
+            Arms::Carry => (V(0.13, -0.14, 0.50), V(0.20, 0.08, 0.58)),
+            Arms::Aim(k) => (V(0.14 - k, -0.10, 0.70), V(0.32 - k, 0.02, 0.71)),
+            Arms::Up(t) => (
+                V(0.04, -0.24 - 0.05 * t, 1.10),
+                V(0.04, 0.24 - 0.05 * t, 1.10),
+            ),
+        };
+        for (s, h, side) in [(sr, hr, -1.0), (sl, hl, 1.0)] {
+            let elbow = (s + h).times(0.5) + V(-0.03, 0.06 * side, -0.05);
+            self.limb(&[s, elbow, h], r, r * 0.85, m);
+            self.ball(h, r * 1.05, hand);
+        }
+        (hr, hl)
+    }
+
+    /// The direction the weapon points.
+    fn aim(&self) -> V {
+        match self.pose.arms {
+            Arms::Carry => V(0.72, 0.55, 0.28).unit(),
+            Arms::Aim(_) => V(1.0, 0.0, 0.0),
+            Arms::Up(_) => V(0.15, 0.25, 1.0).unit(),
+        }
+    }
+
+    fn flash(&mut self, at: V, d: V, m: Mat) {
+        if self.pose.flash {
+            self.ball(at + d.times(0.07), 0.075, m);
+            self.cone(at + d.times(0.05), at + d.times(0.30), 0.06, 0.01, m);
+        }
+    }
+}
+
+/// Every infantry type of the pack.
+pub const IDS: [&str; 18] = [
+    "MEWARD", "MEARC", "MEWRIGHT", "MEAEGIS", "MEAUREL", //
+    "KISTOKE", "KIBOIL", "KIFITTER", "KIBURN", "KIFOREM", //
+    "VCACOLY", "VCSPIT", "VCGRAFT", "VCHOUND", "VCCANTOR", //
+    "CVMAN", "CVWOMAN", "CVWORK",
+];
+
+fn figure(id: &str, pose: Pose) -> Model {
+    let mut model = Model::new();
+    if id == "VCHOUND" {
+        hound(&mut model, pose);
+        return model;
+    }
+    let mut g = Rig {
+        m: &mut model,
+        pose,
+    };
+    let v = |x: f32, y: f32, z: f32| V(x, y, z);
+    // A round Compact helmet with its glowing visor.
+    let helmet = |g: &mut Rig<'_>, m: Mat| {
+        g.ball(v(0.0, 0.0, 0.96), 0.145, m);
+        g.limb(
+            &[
+                v(0.11, -0.07, 0.95),
+                v(0.135, 0.0, 0.95),
+                v(0.11, 0.07, 0.95),
+            ],
+            0.04,
+            0.04,
+            CYAN,
+        );
+    };
+    let hard_hat = |g: &mut Rig<'_>, m: Mat| {
+        g.ball(v(0.01, 0.0, 0.91), 0.105, SKIN);
+        g.cone(v(-0.01, 0.0, 0.95), v(-0.01, 0.0, 1.06), 0.13, 0.085, m);
+        g.cone(v(0.015, 0.0, 0.935), v(0.015, 0.0, 0.96), 0.175, 0.16, m);
+    };
+    // A skirt to the ground instead of legs.
+    let robe = |g: &mut Rig<'_>, m: Mat| {
+        let u = g.pose.stride;
+        g.cone(v(0.0, 0.0, 0.56), v(0.0, 0.0, 0.03), 0.12, 0.22, m);
+        for s in [-1.0, 1.0] {
+            g.ball(v(0.10 * u * s + 0.12, 0.08 * s, 0.05), 0.065, BONE);
+        }
+    };
+    let d = g.aim();
+    match id {
+        "MEWARD" => {
+            g.legs(0.070, PALE, WHITE);
+            g.cone(v(0.0, 0.0, 0.44), v(0.0, 0.0, 0.80), 0.125, 0.165, HOUSE);
+            for s in [-1.0, 1.0] {
+                g.ball(v(0.0, 0.19 * s, 0.79), 0.085, WHITE);
+            }
+            helmet(&mut g, WHITE);
+            let (r, _) = g.arms(0.055, WHITE, PALE);
+            let e = r + d.times(0.50);
+            g.rod(r - d.times(0.14), e, 0.035, WHITE);
+            g.ball(e, 0.045, CYAN);
+            g.flash(e, d, CYAN);
+        }
+        "MEARC" => {
+            g.legs(0.075, PALE, WHITE);
+            g.cone(v(0.0, 0.0, 0.44), v(0.0, 0.0, 0.80), 0.13, 0.17, WHITE);
+            g.rod(v(0.0, 0.0, 0.56), v(0.0, 0.0, 0.66), 0.155, HOUSE);
+            helmet(&mut g, HOUSE);
+            g.arms(0.055, WHITE, PALE);
+            // A long tube over the shoulder.
+            let up = if matches!(pose.arms, Arms::Aim(_)) {
+                0.10
+            } else {
+                0.42
+            };
+            let d = v(1.0, 0.0, up).unit();
+            let c = v(0.0, -0.21, 0.94);
+            g.rod(c - d.times(0.42), c + d.times(0.52), 0.085, WHITE);
+            g.rod(c + d.times(0.36), c + d.times(0.46), 0.10, HOUSE);
+            g.rod(c + d.times(0.50), c + d.times(0.54), 0.065, CYAN);
+            g.flash(c + d.times(0.52), d, CYAN);
+        }
+        "MEWRIGHT" => {
+            g.legs(0.065, WHITE, GOLD);
+            g.cone(v(0.0, 0.0, 0.44), v(0.0, 0.0, 0.80), 0.12, 0.155, GOLD);
+            g.rod(v(0.0, 0.0, 0.68), v(0.0, 0.0, 0.76), 0.16, HOUSE);
+            helmet(&mut g, GOLD);
+            g.ball(v(-0.19, 0.0, 0.70), 0.15, GLASS);
+            let (r, _) = g.arms(0.055, WHITE, PALE);
+            // A mending hoop.
+            for i in 0..10 {
+                let a = i as f32 * 0.6283;
+                let o = v(0.13, 0.13 * a.cos(), 0.13 * a.sin() - 0.02);
+                g.ball(r + o, 0.035, CYAN);
+            }
+        }
+        "MEAEGIS" => {
+            g.legs(0.095, WHITE, PALE);
+            g.cone(v(0.0, 0.0, 0.42), v(0.0, 0.0, 0.82), 0.17, 0.22, WHITE);
+            for s in [-1.0, 1.0] {
+                g.ball(v(0.0, 0.25 * s, 0.82), 0.12, HOUSE);
+            }
+            helmet(&mut g, WHITE);
+            let (r, l) = g.arms(0.075, WHITE, PALE);
+            // A tall glass shield before the body.
+            let c = l + v(0.13, 0.10, -0.10);
+            for (dz, w) in [
+                (-0.30, 0.10),
+                (-0.15, 0.15),
+                (0.0, 0.17),
+                (0.15, 0.15),
+                (0.30, 0.10),
+            ] {
+                g.rod(c + v(0.0, -w, dz), c + v(0.0, w, dz), 0.085, GLASS);
+            }
+            g.rod(
+                c + v(0.03, 0.0, -0.36),
+                c + v(0.03, 0.0, 0.36),
+                0.075,
+                HOUSE,
+            );
+            let e = r + d.times(0.34);
+            g.rod(r, e, 0.06, PALE);
+            g.ball(e, 0.06, CYAN);
+            g.flash(e, d, CYAN);
+        }
+        "MEAUREL" => {
+            // The champion: a cape, a glaive and a halo.
+            g.legs(0.070, WHITE, GOLD);
+            g.cone(v(0.0, 0.0, 0.44), v(0.0, 0.0, 0.82), 0.115, 0.16, GOLD);
+            g.cone(
+                v(-0.11, 0.0, 0.84),
+                v(-0.25 - 0.05 * pose.stride.abs(), 0.0, 0.12),
+                0.14,
+                0.24,
+                HOUSE,
+            );
+            g.ball(v(0.02, 0.0, 0.95), 0.12, SKIN);
+            g.ball(v(-0.03, 0.0, 0.99), 0.135, WHITE);
+            for i in 0..14 {
+                let a = i as f32 * 0.4488;
+                g.ball(v(-0.07, 0.24 * a.cos(), 1.06 + 0.24 * a.sin()), 0.045, CYAN);
+            }
+            let (r, _) = g.arms(0.055, WHITE, GOLD);
+            let e = r + d.times(0.62);
+            g.rod(r - d.times(0.40), e, 0.032, GOLD);
+            g.cone(e, e + d.times(0.28), 0.09, 0.01, CYAN);
+            g.flash(e + d.times(0.2), d, CYAN);
+        }
+        "KISTOKE" => {
+            g.legs(0.080, SOOT, SOOT);
+            g.cone(v(0.0, 0.0, 0.34), v(0.0, 0.0, 0.80), 0.18, 0.165, COAT);
+            g.rod(v(0.0, 0.0, 0.50), v(0.0, 0.0, 0.56), 0.182, SOOT);
+            hard_hat(&mut g, HOUSE);
+            for s in [-1.0, 1.0] {
+                g.ball(v(0.0, 0.18 * s, 0.79), 0.075, HOUSE);
+            }
+            let (r, _) = g.arms(0.065, COAT, SOOT);
+            let e = r + d.times(0.44);
+            g.rod(r - d.times(0.22), r, 0.05, COAT);
+            g.rod(r, e, 0.048, SOOT);
+            g.flash(e, d, EMBER);
+        }
+        "KIBOIL" => {
+            g.legs(0.085, COAT, SOOT);
+            g.cone(v(0.0, 0.0, 0.38), v(0.0, 0.0, 0.80), 0.18, 0.18, SOOT);
+            hard_hat(&mut g, STEEL);
+            // A boiler on the back feeding a fat launcher.
+            g.rod(v(-0.24, 0.0, 0.48), v(-0.24, 0.0, 0.94), 0.16, HOUSE);
+            g.ball(v(-0.24, 0.0, 0.94), 0.155, HOUSE);
+            g.rod(v(-0.24, 0.0, 1.0), v(-0.24, 0.0, 1.20), 0.045, SOOT);
+            let (r, _) = g.arms(0.070, COAT, SOOT);
+            let e = r + d.times(0.40);
+            g.rod(r - d.times(0.18), e, 0.09, STEEL);
+            g.cone(e, e + d.times(0.10), 0.09, 0.14, STEEL);
+            g.ball(e + d.times(0.12), 0.07, EMBER);
+            g.flash(e + d.times(0.1), d, EMBER);
+        }
+        "KIFITTER" => {
+            g.legs(0.075, mat(0.24, 0.32, 0.45), SOOT);
+            g.cone(v(0.0, 0.0, 0.42), v(0.0, 0.0, 0.80), 0.155, 0.16, SAFETY);
+            g.rod(v(0.0, 0.0, 0.60), v(0.0, 0.0, 0.68), 0.168, HOUSE);
+            hard_hat(&mut g, SAFETY);
+            let (r, _) = g.arms(0.060, SAFETY, SOOT);
+            // A wrench as long as the fitter.
+            let d = if matches!(pose.arms, Arms::Up(_)) {
+                d
+            } else {
+                v(0.35, 0.15, 1.0).unit()
+            };
+            let e = r + d.times(0.52);
+            g.rod(r - d.times(0.30), e, 0.045, STEEL);
+            for s in [-1.0, 1.0] {
+                g.limb(
+                    &[e, e + v(0.0, 0.11 * s, 0.06), e + v(0.0, 0.08 * s, 0.17)],
+                    0.05,
+                    0.04,
+                    STEEL,
+                );
+            }
+        }
+        "KIBURN" => {
+            g.legs(0.100, SOOT, SOOT);
+            g.cone(v(0.0, 0.0, 0.30), v(0.0, 0.0, 0.82), 0.22, 0.21, SOOT);
+            g.cone(v(0.08, 0.0, 0.30), v(0.08, 0.0, 0.74), 0.16, 0.15, HOUSE);
+            // A welding mask with one burning slit.
+            g.ball(v(0.0, 0.0, 0.95), 0.15, STEEL);
+            g.limb(
+                &[v(0.12, -0.06, 0.97), v(0.12, 0.06, 0.97)],
+                0.038,
+                0.038,
+                EMBER,
+            );
+            for s in [-0.11, 0.11] {
+                g.rod(v(-0.25, s, 0.44), v(-0.25, s, 0.90), 0.10, SAFETY);
+                g.ball(v(-0.25, s, 0.90), 0.10, SAFETY);
+            }
+            let (r, _) = g.arms(0.080, SOOT, COAT);
+            let e = r + d.times(0.46);
+            g.rod(r - d.times(0.1), e, 0.045, STEEL);
+            g.ball(e, 0.05, EMBER);
+            if g.pose.flash {
+                for i in 1..5 {
+                    let k = i as f32;
+                    g.ball(
+                        e + d.times(0.13 * k),
+                        0.05 + 0.025 * k,
+                        if i < 3 { SAFETY_FIRE } else { EMBER },
+                    );
+                }
+            }
+        }
+        "KIFOREM" => {
+            // The champion: a giant with a stovepipe hat and a sledge.
+            g.legs(0.110, SOOT, SOOT);
+            g.cone(v(0.0, 0.0, 0.36), v(0.0, 0.0, 0.84), 0.23, 0.25, HOUSE);
+            g.cone(v(0.10, 0.0, 0.40), v(0.10, 0.0, 0.72), 0.15, 0.15, COAT);
+            g.ball(v(0.0, 0.0, 0.97), 0.125, SKIN);
+            g.ball(v(0.06, 0.0, 0.92), 0.10, mat(0.82, 0.80, 0.76));
+            g.rod(v(0.0, 0.0, 1.05), v(0.0, 0.0, 1.075), 0.20, SOOT);
+            g.rod(v(0.0, 0.0, 1.07), v(0.0, 0.0, 1.34), 0.125, SOOT);
+            g.rod(v(0.0, 0.0, 1.09), v(0.0, 0.0, 1.14), 0.135, EMBER);
+            let (r, _) = g.arms(0.095, HOUSE, SKIN);
+            let d = match pose.arms {
+                Arms::Aim(k) => v(1.0, 0.0, 1.0 - 8.0 * k).unit(),
+                _ => v(0.25, 0.30, 1.0).unit(),
+            };
+            let e = r + d.times(0.58);
+            g.rod(r - d.times(0.25), e, 0.045, COAT);
+            let across = V(0.0, 1.0, 0.0).cross(d).unit();
+            g.rod(e - across.times(0.17), e + across.times(0.17), 0.11, STEEL);
+            g.flash(e, d, EMBER);
+        }
+        "VCACOLY" => {
+            robe(&mut g, HOUSE);
+            g.cone(v(0.0, 0.0, 0.50), v(0.0, 0.0, 0.82), 0.13, 0.14, HOUSE);
+            // A pointed hood over a glowing face.
+            g.ball(v(0.0, 0.0, 0.92), 0.135, ROBE);
+            g.cone(v(-0.02, 0.0, 0.94), v(-0.14, 0.0, 1.20), 0.13, 0.015, ROBE);
+            g.ball(v(0.09, 0.0, 0.92), 0.075, SAP);
+            let (r, _) = g.arms(0.055, ROBE, BONE);
+            // A thorned staff.
+            let d = if matches!(pose.arms, Arms::Carry) {
+                v(0.18, 0.10, 1.0).unit()
+            } else {
+                d
+            };
+            let e = r + d.times(0.55);
+            g.rod(r - d.times(0.42), e, 0.032, BONE);
+            g.ball(e, 0.075, SAP);
+            g.flash(e, d, SAP);
+        }
+        "VCSPIT" => {
+            // Bent under a living mortar.
+            g.legs(0.060, LEAF, BONE);
+            g.limb(
+                &[v(-0.02, 0.0, 0.46), v(0.02, 0.0, 0.66), v(0.14, 0.0, 0.76)],
+                0.14,
+                0.13,
+                ROBE,
+            );
+            g.ball(v(0.24, 0.0, 0.80), 0.10, LEAF);
+            g.ball(v(0.31, 0.05, 0.82), 0.035, SAP);
+            g.ball(v(0.31, -0.05, 0.82), 0.035, SAP);
+            let up = if matches!(pose.arms, Arms::Aim(_)) {
+                0.35
+            } else {
+                0.75
+            };
+            let d = v(1.0 - up * 0.6, 0.0, up).unit();
+            let c = v(-0.12, 0.0, 0.78);
+            g.ball(c, 0.17, HOUSE);
+            g.cone(c, c + d.times(0.50), 0.13, 0.09, HOUSE);
+            for i in 0..5 {
+                let a = i as f32 * 1.2566;
+                let side = V(0.0, 1.0, 0.0);
+                let o = side.times(a.cos() * 0.12) + side.cross(d).times(a.sin() * 0.12);
+                g.cone(c + d.times(0.46), c + d.times(0.62) + o, 0.06, 0.025, BONE);
+            }
+            g.ball(c + d.times(0.52), 0.07, SAP);
+            g.flash(c + d.times(0.55), d, SAP);
+            g.arms(0.045, LEAF, BONE);
+        }
+        "VCGRAFT" => {
+            // A walking toadstool with a basket.
+            g.legs(0.055, BONE, BONE);
+            g.cone(v(0.0, 0.0, 0.42), v(0.0, 0.0, 0.86), 0.14, 0.09, BONE);
+            let c = g.p(v(0.0, 0.0, 0.88));
+            g.m.ball(c, V(0.27, 0.27, 0.17), HOUSE);
+            for i in 0..5 {
+                let a = i as f32 * 1.2566;
+                g.ball(v(0.17 * a.cos(), 0.17 * a.sin(), 0.99), 0.042, BONE);
+            }
+            g.ball(v(0.10, 0.045, 0.74), 0.03, SOOT);
+            g.ball(v(0.10, -0.045, 0.74), 0.03, SOOT);
+            let (_, l) = g.arms(0.042, BONE, BONE);
+            g.cone(
+                l + v(0.03, 0.0, -0.14),
+                l + v(0.03, 0.0, -0.01),
+                0.075,
+                0.11,
+                LEAF,
+            );
+            g.ball(l + v(0.03, 0.0, 0.0), 0.08, SAP);
+        }
+        "VCCANTOR" => {
+            // The champion: antlers, a long robe, a floating orb.
+            robe(&mut g, ROBE);
+            g.cone(v(0.0, 0.0, 0.48), v(0.0, 0.0, 0.88), 0.14, 0.19, HOUSE);
+            for s in [-1.0, 1.0] {
+                g.cone(
+                    v(-0.02, 0.10 * s, 0.86),
+                    v(-0.08, 0.34 * s, 0.98),
+                    0.08,
+                    0.02,
+                    HOUSE,
+                );
+            }
+            g.ball(v(0.0, 0.0, 1.02), 0.115, BONE);
+            g.ball(v(0.09, 0.045, 1.03), 0.035, SAP);
+            g.ball(v(0.09, -0.045, 1.03), 0.035, SAP);
+            for s in [-1.0, 1.0] {
+                g.limb(
+                    &[
+                        v(-0.02, 0.06 * s, 1.10),
+                        v(-0.06, 0.20 * s, 1.24),
+                        v(0.0, 0.26 * s, 1.44),
+                    ],
+                    0.040,
+                    0.018,
+                    BONE,
+                );
+                g.limb(
+                    &[v(-0.06, 0.20 * s, 1.24), v(0.06, 0.34 * s, 1.32)],
+                    0.030,
+                    0.015,
+                    BONE,
+                );
+            }
+            let (r, l) = g.arms(0.055, ROBE, BONE);
+            let c = (r + l).times(0.5) + v(0.17, 0.0, 0.06);
+            g.ball(c, 0.105, SAP);
+            g.flash(c, d, SAP);
+        }
+        "CVMAN" | "CVWOMAN" | "CVWORK" => {
+            let (coat, legs, hair) = match id {
+                "CVMAN" => (
+                    mat(0.30, 0.42, 0.58),
+                    mat(0.36, 0.32, 0.28),
+                    mat(0.25, 0.16, 0.10),
+                ),
+                "CVWOMAN" => (
+                    mat(0.72, 0.36, 0.42),
+                    mat(0.72, 0.36, 0.42),
+                    mat(0.62, 0.44, 0.20),
+                ),
+                _ => (mat(0.82, 0.50, 0.18), mat(0.26, 0.30, 0.36), SAFETY),
+            };
+            g.legs(0.060, legs, SOOT);
+            if id == "CVWOMAN" {
+                g.cone(v(0.0, 0.0, 0.55), v(0.0, 0.0, 0.26), 0.11, 0.18, coat);
+            }
+            g.cone(v(0.0, 0.0, 0.44), v(0.0, 0.0, 0.80), 0.12, 0.14, coat);
+            g.ball(v(0.01, 0.0, 0.92), 0.10, SKIN);
+            g.ball(v(-0.03, 0.0, 0.96), 0.105, hair);
+            g.arms(0.050, coat, SKIN);
+        }
+        _ => panic!("no infantry {id}"),
+    }
+    model
+}
+
+const SAFETY_FIRE: Mat = glow(1.0, 0.72, 0.18);
+
+/// The Choir's hunting beast.
+fn hound(m: &mut Model, pose: Pose) {
+    let u = pose.stride;
+    let low = 0.12 * pose.crouch + 0.16 * pose.pitch.abs().min(1.0);
+    let z = |h: f32| h - low + pose.lift;
+    let lunge = if let Arms::Aim(k) = pose.arms {
+        0.10 + k
+    } else {
+        0.0
+    };
+    m.ball(V(0.0, 0.0, z(0.40)), V(0.32, 0.15, 0.17), HOUSE);
+    m.ball(V(0.24, 0.0, z(0.45)), V(0.16, 0.16, 0.17), ROBE);
+    m.ball(V(0.42 + lunge, 0.0, z(0.52)), V(0.14, 0.11, 0.11), LEAF);
+    for s in [-1.0, 1.0] {
+        m.ball(V(0.50 + lunge, 0.06 * s, z(0.57)), V(0.04, 0.04, 0.04), SAP);
+        limb(
+            m,
+            &[
+                V(0.50 + lunge, 0.05 * s, z(0.47)),
+                V(0.66 + lunge, 0.06 * s, z(0.42)),
+            ],
+            0.035,
+            0.012,
+            BONE,
+        );
+        for (x, k) in [(0.22, 1.0), (-0.22, -1.0)] {
+            let w = u * s * k;
+            limb(
+                m,
+                &[
+                    V(x, 0.12 * s, z(0.40)),
+                    V(x + 0.10 * w - 0.03, 0.17 * s, z(0.22).max(0.05)),
+                    V(x + 0.20 * w, 0.16 * s, 0.04 + pose.lift),
+                ],
+                0.060,
+                0.035,
+                LEAF,
+            );
+        }
+    }
+    // A crest of thorns and a whip tail.
+    for i in 0..5 {
+        let x = 0.28 - 0.14 * i as f32;
+        m.cone(
+            V(x, 0.0, z(0.52)),
+            V(x - 0.10, 0.0, z(0.80)),
+            0.045,
+            0.008,
+            BONE,
+        );
+    }
+    limb(
+        m,
+        &[
+            V(-0.30, 0.0, z(0.42)),
+            V(-0.50, 0.04 * u, z(0.52)),
+            V(-0.68, 0.12 * u, z(0.44)),
+        ],
+        0.05,
+        0.015,
+        LEAF,
+    );
+    if pose.flash {
+        m.ball(V(0.72 + lunge, 0.0, z(0.48)), V(0.08, 0.10, 0.10), SAP);
+    }
+}
+
+/// How tall a figure stands, in cells.
+fn height(id: &str) -> f32 {
+    match id {
+        "MEAUREL" | "VCCANTOR" => 0.80,
+        "KIFOREM" => 0.84,
+        "MEAEGIS" | "KIBURN" => 0.76,
+        _ => 0.72,
+    }
+}
+
+/// A block of the sprite: its sequence key, stages, whether it is drawn
+/// from eight sides, and the pose of a stage from 0 to 1.
+type Block = (&'static str, usize, bool, fn(f32) -> Pose);
+
+const LIE: f32 = 1.45;
+
+fn walk(t: f32) -> Pose {
+    let a = t * std::f32::consts::TAU;
+    Pose {
+        stride: a.sin(),
+        crouch: 0.16 * a.cos().abs(),
+        pitch: 0.10,
+        twist: 0.12 * a.sin(),
+        ..STAND
+    }
+}
+
+/// The blocks in file order.
+const BLOCKS: [Block; 16] = [
+    ("Ready", 1, true, |_| STAND),
+    ("Walk", 8, true, walk),
+    ("FireUp", 6, true, |t| Pose {
+        arms: Arms::Aim(0.10 * (1.0 - t) * f32::from(u8::from(t > 0.1))),
+        crouch: 0.15,
+        flash: t < 0.34,
+        ..STAND
+    }),
+    ("Prone", 1, true, |_| Pose {
+        pitch: LIE,
+        arms: Arms::Aim(0.0),
+        ..STAND
+    }),
+    ("Down", 2, true, |t| Pose {
+        pitch: 0.5 + 1.2 * t,
+        crouch: 0.6,
+        ..STAND
+    }),
+    ("Up", 2, true, |t| Pose {
+        pitch: 1.1 - 1.2 * t,
+        crouch: 0.6,
+        ..STAND
+    }),
+    ("Crawl", 6, true, |t| Pose {
+        pitch: LIE,
+        stride: 0.8 * (t * std::f32::consts::TAU).sin(),
+        twist: 0.18 * (t * std::f32::consts::TAU).cos(),
+        arms: Arms::Aim(0.0),
+        ..STAND
+    }),
+    ("FireProne", 6, true, |t| Pose {
+        pitch: LIE,
+        arms: Arms::Aim(0.08 * (1.0 - t) * f32::from(u8::from(t > 0.1))),
+        flash: t < 0.34,
+        ..STAND
+    }),
+    ("Idle1", 12, false, |t| Pose {
+        twist: 0.7 * (t * std::f32::consts::TAU).sin(),
+        ..STAND
+    }),
+    ("Idle2", 12, false, |t| Pose {
+        crouch: 0.8 * (t * std::f32::consts::PI).sin(),
+        pitch: 0.16 * (t * std::f32::consts::PI).sin(),
+        ..STAND
+    }),
+    ("Die1", 12, false, |t| Pose {
+        pitch: -LIE * (t * 1.7).min(1.0).powf(1.6),
+        stride: 0.5 * t,
+        arms: Arms::Up(t),
+        ..STAND
+    }),
+    ("Die2", 12, false, |t| Pose {
+        pitch: LIE * (t * 1.5).min(1.0).powf(1.8),
+        crouch: (t * 2.0).min(1.0),
+        twist: 0.8 * t,
+        ..STAND
+    }),
+    ("Die3", 12, false, |t| Pose {
+        // Thrown up by a blast.
+        pitch: -LIE * (t * 1.3).min(1.0),
+        lift: (1.4 * (t * 1.25).min(1.0) * std::f32::consts::PI)
+            .sin()
+            .max(0.0)
+            * 0.55,
+        stride: (t * 9.0).sin() * (1.0 - t),
+        arms: Arms::Up(0.0),
+        ..STAND
+    }),
+    ("Cheer", 8, false, |t| Pose {
+        arms: Arms::Up((t * std::f32::consts::TAU).sin()),
+        lift: 0.10 * (t * std::f32::consts::TAU).sin().max(0.0),
+        ..STAND
+    }),
+    ("Paradrop", 1, false, |_| Pose {
+        arms: Arms::Up(0.0),
+        stride: 0.3,
+        ..STAND
+    }),
+    ("Panic", 6, true, |t| Pose {
+        arms: Arms::Up((t * std::f32::consts::TAU).sin()),
+        ..walk(t)
+    }),
+];
+
+/// The art section's sequence entries.
+// spec: S-0107 Import mapping (start, count, multiplier, direction)
+pub fn sequence() -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut start = 0;
+    for (key, n, sides, _) in BLOCKS {
+        out.push((
+            key.to_string(),
+            if sides {
+                format!("{start},{n},{n}")
+            } else {
+                format!("{start},{n},0,S")
+            },
+        ));
+        start += if sides { n * 8 } else { n };
+    }
+    // The other deaths and the free fall share these.
+    let find = |k: &str| {
+        out.iter()
+            .find(|e| e.0 == k)
+            .map(|e| e.1.clone())
+            .unwrap_or_default()
+    };
+    let more = [
+        ("Guard", find("Ready")),
+        ("Die4", find("Die1")),
+        ("Die5", find("Die2")),
+        ("Tumble", find("Die3")),
+        ("Hover", find("Ready")),
+        ("Fly", find("Ready")),
+        ("Deployed", find("Prone")),
+        ("DeployedFire", find("FireProne")),
+        ("DeployedIdle", find("Prone")),
+        ("Deploy", find("Down")),
+        ("Undeploy", find("Up")),
+    ];
+    out.extend(more.map(|(k, v)| (k.to_string(), v)));
+    out
+}
+
+const W: i32 = 72;
+const H: i32 = 96;
+
+/// Turns a figure built ahead of +x to face the block `g`.
+// spec: S-0107 (block g = 7 is north, falling clockwise)
+fn turned(m: &Model, g: usize) -> Model {
+    let a = (7 - g) as f32 * std::f32::consts::FRAC_PI_4;
+    m.mirror_y().yaw(a - std::f32::consts::FRAC_PI_2)
+}
+
+fn views(id: &str) -> Vec<Model> {
+    let k = height(id);
+    let mut out = Vec::new();
+    for (_, n, sides, pose) in BLOCKS {
+        let stage = |i: usize| figure(id, pose(i as f32 / n as f32)).scale(k);
+        for g in if sides { 0..8 } else { 0..1 } {
+            // One-sided blocks face the viewer.
+            let g = if sides { g } else { 4 };
+            out.extend((0..n).map(|i| turned(&stage(i), g)));
+        }
+    }
+    out
+}
+
+/// The sprite of an infantry type: bodies, then shadows.
+pub fn sprite(id: &str) -> Vec<u8> {
+    let lens = Lens::centred(W, H);
+    let views = views(id);
+    let bodies = views.iter().map(|m| lens.body(m)).collect();
+    let shadows = views.iter().map(|m| lens.shadow(m)).collect();
+    sprite::shp_shadowed(bodies, shadows)
+}
+
+/// The standing figure facing the viewer half sideways, for its icon.
+pub fn portrait(id: &str) -> Model {
+    let pose = Pose {
+        arms: if id == "VCHOUND" {
+            Arms::Carry
+        } else {
+            Arms::Aim(0.0)
+        },
+        ..STAND
+    };
+    turned(&figure(id, pose), 5)
+}
+
+/// A few pictures of a type: standing, walking, firing, prone, dying.
+pub fn look(id: &str) -> Vec<Picture> {
+    let lens = Lens::centred(W, H);
+    let k = height(id);
+    let mut out = Vec::new();
+    let mut one = |pose: Pose, g: usize| {
+        let m = turned(&figure(id, pose).scale(k), g);
+        let mut p = lens.shadow(&m);
+        p.paste(&lens.body(&m), 0, 0);
+        out.push(p);
+    };
+    one(STAND, 4);
+    one(STAND, 5);
+    one(STAND, 1);
+    one(walk(0.25), 3);
+    one((BLOCKS[2].3)(0.0), 5);
+    one((BLOCKS[7].3)(0.0), 5);
+    one((BLOCKS[10].3)(0.9), 4);
+    one((BLOCKS[13].3)(0.2), 4);
+    out
+}
+
+/// How a figure of the death animations looks at time `t` from 0 to 1.
+pub fn victim(kind: &str, t: f32, facing: usize) -> Model {
+    let base = "CVMAN";
+    let pose = match kind {
+        "BURNMAN" => Pose {
+            arms: Arms::Up((t * std::f32::consts::TAU).sin()),
+            ..walk(t)
+        },
+        "SHOCKED" => Pose {
+            arms: Arms::Up((t * 40.0).sin()),
+            pitch: 0.25 * (t * 31.0).sin() * (1.0 - t) + LIE * ((t - 0.75) * 4.0).clamp(0.0, 1.0),
+            ..STAND
+        },
+        "PSYMAN" => Pose {
+            arms: Arms::Up(0.4),
+            lift: 0.55 * t,
+            twist: t * 3.0,
+            ..STAND
+        },
+        "POPMAN" => Pose {
+            pitch: -LIE * t.min(1.0),
+            lift: 1.1 * t * (1.0 - t),
+            arms: Arms::Up(0.2),
+            ..STAND
+        },
+        _ => Pose {
+            crouch: 0.6 * t,
+            pitch: 0.4 * t,
+            ..STAND
+        },
+    };
+    turned(&figure(base, pose).scale(height(base)), facing)
+}

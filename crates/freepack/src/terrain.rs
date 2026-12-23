@@ -1,0 +1,1328 @@
+//! The ground: tiles of the six theaters, with trees, rocks, ore, walls,
+//! crates, craters and the shroud.
+
+use std::f32::consts::TAU;
+
+use glasnost_fmt::tmp::{TmpTile, TmpWriter, WriteTile};
+
+use crate::buildings::{Style, crystals, limb};
+use crate::palette::{self, Rgb};
+use crate::solid::{HOUSE, Lens, Mat, Model, Pattern, Picture, V, glow, mat, noise, sun};
+use crate::sprite;
+
+/// A theater.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Theater {
+    /// Meadows.
+    Temperate,
+    /// Snowfields.
+    Snow,
+    /// Town outskirts.
+    Urban,
+    /// Desert.
+    Desert,
+    /// City centre.
+    NewUrban,
+    /// The moon.
+    Lunar,
+}
+
+/// The theaters in their fixed order.
+pub const THEATERS: [Theater; 6] = [
+    Theater::Temperate,
+    Theater::Snow,
+    Theater::Urban,
+    Theater::Desert,
+    Theater::NewUrban,
+    Theater::Lunar,
+];
+
+/// The kinds of ground.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ground {
+    /// The usual ground.
+    Clear,
+    /// Rough ground.
+    Rough,
+    /// Bare soil or sand.
+    Sand,
+    /// Growth.
+    Green,
+    /// Paving.
+    Pave,
+}
+
+fn mix(a: Rgb, b: Rgb, t: f32) -> Rgb {
+    [0, 1, 2].map(|i| a[i] + (b[i] - a[i]) * t.clamp(0.0, 1.0))
+}
+
+fn scale(a: Rgb, k: f32) -> Rgb {
+    a.map(|v| v * k)
+}
+
+/// Noise over a cell that repeats at its edges, `n` waves across.
+fn wrap(u: f32, v: f32, n: i32, k: i32) -> f32 {
+    let (x, y) = (u * n as f32, v * n as f32);
+    let (i, j) = (x.floor() as i32, y.floor() as i32);
+    let s = |t: f32| t * t * (3.0 - 2.0 * t);
+    let (a, b) = (s(x - x.floor()), s(y - y.floor()));
+    let g = |di: i32, dj: i32| noise((i + di).rem_euclid(n), (j + dj).rem_euclid(n), k);
+    let top = g(0, 0) + (g(1, 0) - g(0, 0)) * a;
+    let low = g(0, 1) + (g(1, 1) - g(0, 1)) * a;
+    top + (low - top) * b
+}
+
+/// Layered noise around 0.
+fn grain(u: f32, v: f32, k: i32) -> f32 {
+    0.30 * (wrap(u, v, 5, k) - 0.5)
+        + 0.32 * (wrap(u, v, 11, k + 1) - 0.5)
+        + 0.38 * (wrap(u, v, 26, k + 2) - 0.5)
+}
+
+/// How far a point is from the cell's edge, 0 there and 1 well inside.
+fn inside(u: f32, v: f32) -> f32 {
+    (u.min(v).min(1.0 - u).min(1.0 - v) * 5.0).clamp(0.0, 1.0)
+}
+
+impl Theater {
+    /// The letter suffix of its files.
+    pub fn suffix(self) -> &'static str {
+        match self {
+            Theater::Temperate => "TEM",
+            Theater::Snow => "SNO",
+            Theater::Urban => "URB",
+            Theater::Desert => "DES",
+            Theater::NewUrban => "UBN",
+            Theater::Lunar => "LUN",
+        }
+    }
+
+    /// The name a map uses.
+    pub fn name(self) -> &'static str {
+        match self {
+            Theater::Temperate => "TEMPERATE",
+            Theater::Snow => "SNOW",
+            Theater::Urban => "URBAN",
+            Theater::Desert => "DESERT",
+            Theater::NewUrban => "NEWURBAN",
+            Theater::Lunar => "LUNAR",
+        }
+    }
+
+    /// Its palettes' tint.
+    pub fn grade(self) -> palette::Grade {
+        palette::Grade(match self {
+            Theater::Temperate => [1.0, 1.0, 1.0],
+            Theater::Snow => [0.96, 0.99, 1.05],
+            Theater::Urban => [1.0, 0.98, 0.96],
+            Theater::Desert => [1.05, 1.0, 0.92],
+            Theater::NewUrban => [0.98, 0.98, 1.0],
+            Theater::Lunar => [0.95, 0.96, 1.04],
+        })
+    }
+
+    /// The colour of `kind` at a point of a cell; `k` picks one of the
+    /// variants, which differ only away from the edges.
+    pub fn ground(self, kind: Ground, u: f32, v: f32, k: i32) -> Rgb {
+        use Ground::{Clear, Green, Pave, Rough, Sand};
+        let g = grain(u, v, kind as i32 * 17 + self as i32 * 131);
+        let own = |n: i32, s: i32| {
+            (wrap(u, v, n, k * 53 + s + 900) - 0.5) * inside(u, v) * f32::from(u8::from(k > 0))
+        };
+        // Speckles: tufts, pebbles, cracks.
+        let dot = |n: i32, s: i32, p: f32| wrap(u, v, n, s) > p;
+        match (self, kind) {
+            (Theater::Temperate | Theater::Urban, Clear) => {
+                let base = if self == Theater::Temperate {
+                    [0.30, 0.42, 0.15]
+                } else {
+                    [0.37, 0.41, 0.22]
+                };
+                let t = 1.0 + 0.55 * g + 0.30 * own(4, 0);
+                let c = mix(base, [0.50, 0.50, 0.20], 0.35 + 0.9 * own(3, 1) + 0.4 * g);
+                let c = scale(c, t);
+                if dot(30, 41, 0.86) {
+                    scale(c, 0.76)
+                } else if dot(28, 43, 0.90) {
+                    scale(c, 1.22)
+                } else {
+                    c
+                }
+            }
+            (Theater::Temperate, Rough) => scale(
+                mix([0.24, 0.33, 0.12], [0.38, 0.36, 0.17], 0.4 + 1.4 * g),
+                0.95 + 0.9 * g + 0.3 * own(6, 2),
+            ),
+            (Theater::Urban, Rough) => scale([0.47, 0.42, 0.34], 0.92 + 1.1 * g + 0.3 * own(6, 2)),
+            (Theater::Temperate | Theater::Urban, Sand) => {
+                let c = scale([0.56, 0.42, 0.26], 1.0 + 0.6 * g + 0.25 * own(4, 3));
+                if dot(24, 47, 0.90) { scale(c, 1.25) } else { c }
+            }
+            (Theater::Temperate, Green) => {
+                scale([0.18, 0.40, 0.16], 1.0 + 0.7 * g + 0.3 * own(5, 4))
+            }
+            (Theater::Urban, Green) => {
+                // A mown lawn.
+                let stripe = if (u * 4.0).rem_euclid(1.0) < 0.5 {
+                    1.06
+                } else {
+                    0.94
+                };
+                scale([0.27, 0.46, 0.18], stripe + 0.35 * g)
+            }
+            (Theater::Snow, Clear) => {
+                let drift = 0.05 * ((u + v) * TAU + 1.5 * (wrap(u, v, 2, 77) - 0.5)).sin();
+                let c = mix(
+                    [0.76, 0.83, 0.92],
+                    [0.95, 0.97, 1.0],
+                    0.55 + 1.1 * g + 0.7 * own(3, 0) + drift,
+                );
+                if dot(30, 44, 0.93) { scale(c, 0.90) } else { c }
+            }
+            (Theater::Snow, Rough) => mix(
+                [0.42, 0.44, 0.48],
+                [0.86, 0.90, 0.96],
+                0.52 + 2.0 * g + 0.6 * own(5, 1),
+            ),
+            (Theater::Snow, Sand) => mix(
+                [0.42, 0.33, 0.25],
+                [0.74, 0.74, 0.76],
+                0.28 + 1.5 * g + 0.4 * own(4, 1),
+            ),
+            (Theater::Snow, Green) => mix([0.20, 0.33, 0.24], [0.82, 0.88, 0.94], 0.38 + 2.2 * g),
+            (Theater::Desert, Clear) => {
+                let c = scale(
+                    mix(
+                        [0.76, 0.58, 0.32],
+                        [0.88, 0.73, 0.46],
+                        0.5 + 1.0 * g + 0.8 * own(3, 0),
+                    ),
+                    0.96 + 0.25 * g,
+                );
+                if dot(28, 45, 0.92) { scale(c, 0.80) } else { c }
+            }
+            (Theater::Desert, Rough) => {
+                let ripple = ((u * 1.0 + v * 3.0) * TAU + 2.0 * (wrap(u, v, 3, 71) - 0.5)).sin();
+                scale([0.70, 0.51, 0.27], 0.96 + 0.10 * ripple + 0.5 * g)
+            }
+            (Theater::Desert, Sand) => scale([0.62, 0.42, 0.25], 1.0 + 0.7 * g + 0.3 * own(4, 1)),
+            (Theater::Desert, Green) => mix([0.34, 0.42, 0.16], [0.76, 0.62, 0.34], 0.30 + 2.0 * g),
+            (Theater::NewUrban, Clear) => {
+                let slab = slabs(u, v, 2, 0.02);
+                scale(
+                    [0.50, 0.49, 0.46],
+                    slab * (1.0 + 0.30 * g + 0.12 * own(4, 0)),
+                )
+            }
+            (Theater::NewUrban, Rough) => {
+                scale([0.45, 0.38, 0.32], 0.95 + 1.2 * g + 0.3 * own(6, 1))
+            }
+            (Theater::NewUrban, Sand) => {
+                // Brick paving.
+                let row = (v * 8.0).floor();
+                let seam = (v * 8.0).rem_euclid(1.0) < 0.16
+                    || (u * 4.0 + row * 0.5).rem_euclid(1.0) < 0.09;
+                scale([0.56, 0.33, 0.24], if seam { 0.72 } else { 1.0 + 0.4 * g })
+            }
+            (Theater::NewUrban, Green) => scale([0.26, 0.45, 0.19], 1.0 + 0.5 * g),
+            (Theater::Lunar, Clear) => {
+                let c = scale([0.45, 0.45, 0.49], 1.0 + 0.55 * g + 0.25 * own(4, 0));
+                pits(c, u, v, k, 0)
+            }
+            (Theater::Lunar, Rough) => scale([0.30, 0.29, 0.34], 1.0 + 1.1 * g + 0.4 * own(5, 1)),
+            (Theater::Lunar, Sand) => scale([0.62, 0.61, 0.62], 1.0 + 0.35 * g + 0.15 * own(3, 1)),
+            (Theater::Lunar, Green) => mix([0.34, 0.22, 0.46], [0.46, 0.46, 0.50], 0.38 + 2.0 * g),
+            (Theater::Lunar, Pave) => {
+                let hatch = ((u + v) * 12.0).rem_euclid(1.0) < 0.22;
+                scale(
+                    [0.42, 0.46, 0.54],
+                    slabs(u, v, 2, 0.025) * if hatch { 0.90 } else { 1.0 } + 0.15 * g,
+                )
+            }
+            (Theater::Temperate, Pave) => {
+                scale([0.55, 0.52, 0.46], slabs(u, v, 3, 0.02) * (1.0 + 0.35 * g))
+            }
+            (Theater::Snow, Pave) => mix(
+                scale([0.52, 0.54, 0.58], slabs(u, v, 3, 0.02)),
+                [0.92, 0.95, 1.0],
+                (3.2 * g - 0.10).max(0.0),
+            ),
+            (Theater::Desert, Pave) => {
+                scale([0.72, 0.60, 0.42], slabs(u, v, 2, 0.02) * (1.0 + 0.35 * g))
+            }
+            (Theater::Urban | Theater::NewUrban, Pave) => {
+                // Asphalt.
+                let c = scale([0.30, 0.30, 0.32], 1.0 + 0.55 * g);
+                if dot(26, 51, 0.93) { scale(c, 1.25) } else { c }
+            }
+        }
+    }
+
+    /// The colour of open water at a point of a cell.
+    fn water(self, u: f32, v: f32, k: i32) -> Rgb {
+        let wave = ((u * 2.0 + v * 1.0) * TAU + 2.6 * (wrap(u, v, 3, 61) - 0.5)).sin() * 0.5
+            + ((u - v * 2.0) * TAU + 2.0 * (wrap(u, v, 4, 62) - 0.5)).sin() * 0.3;
+        let own = (wrap(u, v, 4, k * 31 + 63) - 0.5) * inside(u, v);
+        let (deep, crest) = match self {
+            Theater::Snow => ([0.12, 0.27, 0.40], [0.42, 0.62, 0.74]),
+            Theater::Desert => ([0.08, 0.38, 0.45], [0.38, 0.72, 0.72]),
+            Theater::Lunar => ([0.05, 0.40, 0.42], [0.35, 0.86, 0.80]),
+            Theater::Urban | Theater::NewUrban => ([0.10, 0.24, 0.34], [0.32, 0.50, 0.58]),
+            Theater::Temperate => ([0.08, 0.27, 0.44], [0.30, 0.56, 0.70]),
+        };
+        let t = 0.18 + 0.20 * wave + 0.45 * own + 0.4 * (wrap(u, v, 18, 64) - 0.5);
+        mix(deep, crest, t)
+    }
+}
+
+/// Paving: darker joints between `n` slabs a side.
+fn slabs(u: f32, v: f32, n: i32, w: f32) -> f32 {
+    let (a, b) = (u * n as f32, v * n as f32);
+    let joint = |x: f32| x.rem_euclid(1.0) < w * n as f32;
+    if joint(a) || joint(b) {
+        0.76
+    } else {
+        0.95 + 0.10 * noise(a as i32, b as i32, 5)
+    }
+}
+
+/// Small craters of a lunar variant.
+fn pits(c: Rgb, u: f32, v: f32, k: i32, s: i32) -> Rgb {
+    let mut c = c;
+    for i in 0..k.min(3) {
+        let r = 0.07 + 0.10 * noise(i, k, s + 5);
+        let (x, y) = (
+            0.25 + 0.5 * noise(i, k, s + 6),
+            0.25 + 0.5 * noise(i, k, s + 7),
+        );
+        let (dx, dy) = (u - x, v - y);
+        let d = (dx * dx + dy * dy).sqrt() / r;
+        if d < 1.0 {
+            c = scale(c, 0.72 + 0.35 * d + 0.18 * (dy - dx) / r);
+        } else if d < 1.3 {
+            c = scale(c, 1.18);
+        }
+    }
+    c
+}
+
+/// Corner heights (top, right, bottom, left) of slope shape `s`.
+// spec: S-0106 (the corner table of the slope shapes); the saddles 17 to 20
+// have no established corners and are drawn level
+pub const CORNERS: [[u8; 4]; 21] = [
+    [0, 0, 0, 0],
+    [0, 1, 1, 0],
+    [0, 0, 1, 1],
+    [1, 0, 0, 1],
+    [1, 1, 0, 0],
+    [0, 0, 1, 0],
+    [0, 0, 0, 1],
+    [1, 0, 0, 0],
+    [0, 1, 0, 0],
+    [0, 1, 1, 1],
+    [1, 0, 1, 1],
+    [1, 1, 0, 1],
+    [1, 1, 1, 0],
+    [0, 1, 2, 1],
+    [1, 0, 1, 2],
+    [2, 1, 0, 1],
+    [1, 2, 1, 0],
+    [0, 0, 0, 0],
+    [0, 0, 0, 0],
+    [0, 0, 0, 0],
+    [0, 0, 0, 0],
+];
+
+/// Height in levels and its slope along x and y at a point of a shape.
+fn height(c: [u8; 4], u: f32, v: f32) -> (f32, f32, f32) {
+    let [t, r, b, l] = c.map(f32::from);
+    // The fold runs along the diagonal whose ends are level.
+    if (t - b).abs() <= (r - l).abs() && t == b {
+        if u > v {
+            (t + (r - t) * u + (b - r) * v, r - t, b - r)
+        } else {
+            (t + (l - t) * v + (b - l) * u, b - l, l - t)
+        }
+    } else if u + v < 1.0 {
+        (t + (r - t) * u + (l - t) * v, r - t, l - t)
+    } else {
+        (b + (l - b) * (1.0 - u) + (r - b) * (1.0 - v), b - l, b - r)
+    }
+}
+
+/// One tile's file: a slope shape painted by `paint(u, v)`, with a land
+/// code.
+fn tile(shape: usize, land: u8, paint: &dyn Fn(f32, f32) -> Rgb) -> Vec<u8> {
+    const RISE: i32 = 30;
+    let (w, h) = (60, 30 + RISE);
+    let c = CORNERS[shape];
+    let s = sun();
+    let flat = s.2;
+    let n = 150;
+    // Front points come last and win; the sum of a pixel's front points
+    // smooths it.
+    let mut sum = vec![[0.0f32; 4]; (w * h) as usize];
+    let mut depth = vec![-1.0f32; (w * h) as usize];
+    let mut average = [0.0f32; 3];
+    for j in 0..n {
+        for i in 0..n {
+            let (u, v) = ((i as f32 + 0.5) / n as f32, (j as f32 + 0.5) / n as f32);
+            let (z, zx, zy) = height(c, u, v);
+            let level = crate::solid::LEVEL;
+            let normal = V(-zx * level, -zy * level, 1.0).unit();
+            let light = 1.0 + 0.46 * (normal.dot(s) - flat);
+            let rgb = scale(paint(u, v), light);
+            average = [0, 1, 2].map(|k| average[k] + rgb[k]);
+            let x = (30.0 + (u - v) * 30.0).floor() as i32;
+            let y = ((u + v) * 15.0 - 15.0 * z).floor() as i32 + RISE;
+            if !(0..w).contains(&x) || !(0..h).contains(&y) {
+                continue;
+            }
+            let at = (y * w + x) as usize;
+            let d = u + v;
+            if d > depth[at] + 0.10 {
+                sum[at] = [0.0; 4];
+                depth[at] = d;
+            } else if d < depth[at] - 0.10 {
+                continue;
+            }
+            for k in 0..3 {
+                sum[at][k] += rgb[k];
+            }
+            sum[at][3] += 1.0;
+        }
+    }
+    let px = |x: i32, y: i32| {
+        let s = sum[(y * w + x) as usize];
+        (s[3] > 0.0).then(|| {
+            // A little dither hides the palette's steps.
+            let d = 1.0 + 0.035 * (noise(x, y, 97) - 0.5);
+            palette::nearest([0, 1, 2].map(|k| s[k] / s[3] * d))
+        })
+    };
+    let mut diamond = Vec::with_capacity(900);
+    for r in 0..29 {
+        let first = if r <= 14 { 28 - 2 * r } else { 2 * (r - 14) };
+        for x in first..60 - first {
+            // Below a raised edge the ground in front covers the gap.
+            let c = px(x, r + RISE)
+                .or_else(|| (0..=RISE).find_map(|d| px(x, r + RISE - d)))
+                .unwrap_or_else(|| palette::nearest(paint(0.5, 0.5)));
+            diamond.push(c);
+        }
+    }
+    // What rises above the diamond goes into the extra image.
+    let in_diamond = |x: i32, y: i32| {
+        let r = y - RISE;
+        if !(0..29).contains(&r) {
+            return false;
+        }
+        let first = if r <= 14 { 28 - 2 * r } else { 2 * (r - 14) };
+        (first..60 - first).contains(&x)
+    };
+    let over: Vec<(i32, i32, u8)> = (0..RISE + 15)
+        .flat_map(|y| (0..w).map(move |x| (x, y)))
+        .filter(|&(x, y)| !in_diamond(x, y))
+        .filter_map(|(x, y)| Some((x, y, px(x, y)?)))
+        .collect();
+    let average = average.map(|v| (v / (n * n) as f32 * 255.0).clamp(0.0, 255.0) as u8);
+    let mut header = TmpTile {
+        offset: 0,
+        x: 0,
+        y: 0,
+        extra_offset: 0,
+        depth_offset: 0,
+        extra_depth_offset: 0,
+        extra_x: 0,
+        extra_y: 0,
+        extra_width: 0,
+        extra_height: 0,
+        flags: 0,
+        height: 0,
+        terrain_type: land,
+        ramp_type: shape as u8,
+        radar_left: average,
+        radar_right: average,
+    };
+    let top = over.iter().map(|o| o.1).min();
+    let extra = top.filter(|_| c != [0; 4]).map(|top| {
+        let low = over.iter().map(|o| o.1).max().unwrap_or(top) + 1;
+        header.extra_y = top - RISE;
+        header.extra_width = w;
+        header.extra_height = low - top;
+        let mut e = vec![0u8; (w * (low - top)) as usize];
+        for (x, y, c) in over {
+            e[((y - top) * w + x) as usize] = c;
+        }
+        (e, None)
+    });
+    TmpWriter {
+        cells_x: 1,
+        cells_y: 1,
+        tile_width: 60,
+        tile_height: 30,
+        tiles: vec![Some(WriteTile {
+            header,
+            diamond,
+            depth: None,
+            extra,
+        })],
+    }
+    .write()
+}
+
+/// The land codes used.
+// spec: S-0211 claim 6 (tile land codes)
+mod land {
+    pub const CLEAR: u8 = 0;
+    pub const ROCK: u8 = 7;
+    pub const WATER: u8 = 9;
+    pub const BEACH: u8 = 10;
+    pub const ROAD: u8 = 11;
+    pub const ROUGH: u8 = 14;
+}
+
+/// The tilesets in their order: name, file stem, tiles, role key, and
+/// whether ore may grow and the ground may take ramps.
+pub const SETS: [(&str, &str, usize, &str, bool); 15] = [
+    ("Ground", "clr", 1, "ClearTile", true),
+    ("Slopes", "ramp", 20, "RampBase", false),
+    ("Slope edges", "rmps", 12, "RampSmooth", false),
+    ("Rough ground", "rgh", 1, "RoughTile", true),
+    ("Rough edges", "rghl", 16, "ClearToRoughLat", true),
+    ("Bare ground", "snd", 1, "SandTile", true),
+    ("Bare edges", "sndl", 16, "ClearToSandLat", true),
+    ("Growth", "grn", 1, "GreenTile", true),
+    ("Growth edges", "grnl", 16, "ClearToGreenLat", true),
+    ("Paving", "pav", 1, "PaveTile", false),
+    ("Paving edges", "pavl", 16, "ClearToPaveLat", false),
+    ("Water", "wat", 14, "WaterSet", false),
+    ("Shores", "shr", 42, "ShorePieces", false),
+    ("Outcrops", "out", 4, "", false),
+    ("Road marks", "mrk", 2, "", false),
+];
+
+/// The number of a set's first tile.
+pub fn first(stem: &str) -> i32 {
+    let mut n = 0;
+    for s in SETS {
+        if s.1 == stem {
+            return n;
+        }
+        n += s.2 as i32;
+    }
+    panic!("no tileset {stem}")
+}
+
+/// The theater's data file.
+pub fn theater_ini() -> String {
+    let mut s = String::from("; Tilesets of the Glasnost free pack.\n[General]\n");
+    for (i, set) in SETS.iter().enumerate() {
+        if !set.3.is_empty() {
+            s += &format!("{}={i}\n", set.3);
+        }
+    }
+    for (i, (name, stem, n, _, ore)) in SETS.iter().enumerate() {
+        s += &format!(
+            "\n[TileSet{i:04}]\nSetName={name}\nFileName={stem}\nTilesInSet={n}\nMorphable={}\nAllowTiberium={}\nAllowBurrowing=yes\n",
+            if i == 0 { "yes" } else { "no" },
+            if *ore { "yes" } else { "no" },
+        );
+    }
+    s
+}
+
+/// The tile files of a theater: name and bytes.
+pub fn tiles(th: Theater) -> Vec<(String, Vec<u8>)> {
+    let mut out: Vec<(String, Vec<u8>)> = Vec::new();
+    let e = th.suffix();
+    let mut put = |stem: &str, n: usize, variant: usize, data: Vec<u8>| {
+        let letter = if variant == 0 {
+            String::new()
+        } else {
+            char::from(b'a' + variant as u8 - 1).to_string()
+        };
+        out.push((format!("{stem}{n:02}{letter}.{e}"), data));
+    };
+    use Ground::{Clear, Green, Pave, Rough, Sand};
+    for k in 0..8 {
+        put(
+            "clr",
+            1,
+            k,
+            tile(0, land::CLEAR, &|u, v| th.ground(Clear, u, v, k as i32)),
+        );
+    }
+    for s in 1..=20 {
+        put(
+            "ramp",
+            s,
+            0,
+            tile(s, land::CLEAR, &|u, v| th.ground(Clear, u, v, 0)),
+        );
+    }
+    for i in 0..12 {
+        put(
+            "rmps",
+            i + 1,
+            0,
+            tile(i / 3 + 1, land::CLEAR, &|u, v| th.ground(Clear, u, v, 0)),
+        );
+    }
+    for (kind, stem, code) in [
+        (Rough, "rgh", land::ROUGH),
+        (Sand, "snd", land::CLEAR),
+        (Green, "grn", land::CLEAR),
+        (Pave, "pav", land::ROAD),
+    ] {
+        for k in 0..4 {
+            put(
+                stem,
+                1,
+                k,
+                tile(0, code, &|u, v| th.ground(kind, u, v, k as i32)),
+            );
+        }
+        let edges = format!("{stem}l");
+        // Built surfaces end in a line, natural ones fray.
+        let hard = kind == Pave || (th == Theater::NewUrban && kind != Rough);
+        for m in 0..16 {
+            let paint = |u: f32, v: f32| {
+                let sides = [(1, v), (2, 1.0 - u), (4, 1.0 - v), (8, u)];
+                let near = sides
+                    .iter()
+                    .filter(|s| m & s.0 != 0)
+                    .map(|s| s.1)
+                    .fold(1.0f32, f32::min);
+                let a = th.ground(Clear, u, v, 0);
+                let b = th.ground(kind, u, v, 0);
+                if hard {
+                    if near < 0.10 {
+                        a
+                    } else if near < 0.17 {
+                        // A kerb.
+                        scale([0.62, 0.60, 0.56], 0.95 + 0.2 * grain(u, v, 3))
+                    } else {
+                        b
+                    }
+                } else {
+                    let n = 0.55 * (wrap(u, v, 6, 88) - 0.5) + 0.25 * (wrap(u, v, 14, 89) - 0.5);
+                    mix(a, b, (near - 0.20 + n * 0.45) * 7.0)
+                }
+            };
+            put(&edges, m + 1, 0, tile(0, code, &paint));
+        }
+    }
+    for i in 0..14 {
+        put(
+            "wat",
+            i + 1,
+            0,
+            tile(0, land::WATER, &|u, v| th.water(u, v, i as i32)),
+        );
+    }
+    for i in 0..42 {
+        let (m, k) = (i / 3 + 1, i % 3);
+        let wet = |c: usize| if m & (1 << c) != 0 { 1.0f32 } else { 0.0 };
+        let paint = move |u: f32, v: f32| {
+            let f = (wet(0) * (1.0 - u) + wet(1) * u) * (1.0 - v)
+                + (wet(3) * (1.0 - u) + wet(2) * u) * v;
+            let own = (wrap(u, v, 4, 200 + k as i32) - 0.5) * inside(u, v);
+            let f = f + 0.10 * (wrap(u, v, 9, 90) - 0.5) + 0.22 * own;
+            let beach = match th {
+                Theater::Snow => [0.60, 0.68, 0.76],
+                Theater::Lunar => [0.36, 0.36, 0.40],
+                Theater::NewUrban => [0.58, 0.56, 0.52],
+                Theater::Desert => [0.90, 0.78, 0.54],
+                _ => [0.76, 0.64, 0.42],
+            };
+            let sand = scale(beach, 1.0 + 0.4 * grain(u, v, 33));
+            let foam = [0.88, 0.95, 0.97];
+            let water = th.water(u, v, 0);
+            if f > 0.62 {
+                mix(
+                    mix(water, [0.45, 0.72, 0.72], 0.45),
+                    water,
+                    (f - 0.62) * 5.0,
+                )
+            } else if f > 0.555 {
+                foam
+            } else if f > 0.46 {
+                scale(sand, 0.78)
+            } else {
+                mix(th.ground(Clear, u, v, 0), sand, (f - 0.14) * 7.0)
+            }
+        };
+        put("shr", i + 1, 0, tile(0, land::BEACH, &paint));
+    }
+    for i in 0..4 {
+        // Bare rock breaking through.
+        let paint = |u: f32, v: f32| {
+            let f = inside(u, v) - 0.35 + 1.1 * (wrap(u, v, 5, 300 + i) - 0.5);
+            let rock = scale(rock_tone(th), 0.75 + 0.9 * wrap(u, v, 7, 310 + i));
+            mix(th.ground(Clear, u, v, 0), rock, f * 6.0)
+        };
+        put("out", i as usize + 1, 0, tile(0, land::ROCK, &paint));
+    }
+    for i in 0..2 {
+        // A dashed line along x, then along y.
+        let paint = |u: f32, v: f32| {
+            let (a, b) = if i == 0 { (u, v) } else { (v, u) };
+            let on = (b - 0.5).abs() < 0.045 && (0.2..0.8).contains(&a);
+            if on && matches!(th, Theater::Urban | Theater::NewUrban) {
+                [0.86, 0.80, 0.55]
+            } else {
+                th.ground(Pave, u, v, 0)
+            }
+        };
+        put("mrk", i + 1, 0, tile(0, land::ROAD, &paint));
+    }
+    out
+}
+
+fn rock_tone(th: Theater) -> Rgb {
+    match th {
+        Theater::Snow => [0.44, 0.47, 0.54],
+        Theater::Desert => [0.62, 0.38, 0.24],
+        Theater::Lunar => [0.30, 0.30, 0.36],
+        _ => [0.46, 0.43, 0.38],
+    }
+}
+
+/// Terrain-object types: eight plants, three rocks and an ore vein's mouth.
+pub const PLANTS: usize = 8;
+
+fn crown(m: &mut Model, at: V, r: f32, tone: Mat, seed: i32) {
+    m.ball(at, V(r * 0.80, r * 0.80, r * 0.70), tone);
+    for i in 0..9 {
+        let n = |k: i32| noise(i, k, seed);
+        let a = i as f32 * TAU / 6.0 + n(1);
+        let up = if i < 6 { 0.35 * n(2) - 0.15 } else { 0.55 };
+        let out = if i < 6 { 0.62 } else { 0.30 };
+        let q = 0.38 + 0.18 * n(3);
+        let k = 0.88 + 0.28 * n(4);
+        let t = Mat {
+            rgb: tone.rgb.map(|v| v * k),
+            ..tone
+        };
+        m.ball(
+            at + V(a.cos() * r * out, a.sin() * r * out, r * up),
+            V(r * q, r * q, r * q * 0.85),
+            t,
+        );
+    }
+}
+
+/// The model of plant `i` of a theater, standing at the origin.
+pub fn plant(th: Theater, i: usize) -> Model {
+    let mut m = Model::new();
+    let seed = i as i32 * 7 + th as i32 * 101;
+    let bark = mat(0.36, 0.25, 0.16);
+    let n = |k: i32| noise(k, 3, seed);
+    let mottle = |r: f32, g: f32, b: f32| mat(r, g, b).with(Pattern::Mottle(0.05));
+    let o = V(0.0, 0.0, 0.0);
+    let pine = |m: &mut Model, h: f32, snow: bool| {
+        m.rod(o, V(0.0, 0.0, h * 0.3), 0.045, bark);
+        for k in 0..4 {
+            let z = h * (0.18 + 0.19 * k as f32);
+            let r = 0.34 * h * (1.0 - 0.21 * k as f32) / 1.1;
+            m.cone(
+                V(0.0, 0.0, z),
+                V(0.0, 0.0, z + h * 0.34),
+                r,
+                0.02,
+                mottle(0.12, 0.31, 0.20),
+            );
+            if snow {
+                m.cone(
+                    V(-0.01, 0.01, z + h * 0.09),
+                    V(-0.01, 0.01, z + h * 0.36),
+                    r * 0.76,
+                    0.02,
+                    mat(0.90, 0.94, 1.0),
+                );
+            }
+        }
+    };
+    let leafy = |m: &mut Model, h: f32, r: f32, tone: Mat| {
+        limb(
+            m,
+            &[o, V(0.02, 0.0, h * 0.4), V(0.0, 0.03, h * 0.7)],
+            0.06,
+            0.04,
+            bark,
+        );
+        crown(m, V(0.0, 0.0, h * 0.82), r, tone, seed);
+    };
+    match th {
+        Theater::Snow => match i {
+            0..=4 => pine(&mut m, 0.9 + 0.16 * i as f32, true),
+            5 | 6 => {
+                // A bare tree.
+                let h = 0.85 + 0.2 * n(1);
+                limb(&mut m, &[o, V(0.0, 0.0, h * 0.5)], 0.055, 0.04, bark);
+                for k in 0..6 {
+                    let a = k as f32 * TAU / 6.0 + n(k);
+                    let z = h * (0.40 + 0.04 * k as f32);
+                    limb(
+                        &mut m,
+                        &[
+                            V(0.0, 0.0, z),
+                            V(0.16 * a.cos(), 0.16 * a.sin(), z + 0.2),
+                            V(0.26 * a.cos(), 0.26 * a.sin(), z + 0.45),
+                        ],
+                        0.03,
+                        0.01,
+                        bark,
+                    );
+                }
+            }
+            _ => crown(&mut m, V(0.0, 0.0, 0.14), 0.26, mat(0.86, 0.91, 0.97), seed),
+        },
+        Theater::Desert => match i {
+            0..=3 => {
+                // Palms.
+                let h = 0.95 + 0.14 * i as f32;
+                let lean = V(0.10 * (n(1) - 0.5), 0.14 * (n(2) - 0.5), 0.0);
+                let top = V(0.0, 0.0, h) + lean.times(2.0);
+                limb(
+                    &mut m,
+                    &[o, V(0.0, 0.0, h * 0.5) + lean, top],
+                    0.055,
+                    0.035,
+                    mat(0.52, 0.40, 0.26).with(Pattern::Ribs(0.08)),
+                );
+                for k in 0..9 {
+                    let a = k as f32 * TAU / 9.0 + n(3);
+                    let d = V(a.cos(), a.sin(), 0.0);
+                    limb(
+                        &mut m,
+                        &[
+                            top,
+                            top + d.times(0.22) + V(0.0, 0.0, 0.09),
+                            top + d.times(0.42) + V(0.0, 0.0, -0.10),
+                        ],
+                        0.05,
+                        0.02,
+                        mottle(0.30, 0.46, 0.16),
+                    );
+                }
+                m.ball(top, V(0.07, 0.07, 0.06), mat(0.56, 0.36, 0.14));
+            }
+            4 | 5 => {
+                let green = mat(0.28, 0.46, 0.24).with(Pattern::Ribs(0.05));
+                m.rod(o, V(0.0, 0.0, 0.62), 0.08, green);
+                m.ball(V(0.0, 0.0, 0.62), V(0.08, 0.08, 0.08), green);
+                for s in [-1.0, 1.0] {
+                    let z = 0.26 + 0.10 * s * (i as f32 - 4.5);
+                    limb(
+                        &mut m,
+                        &[
+                            V(0.0, 0.0, z),
+                            V(0.14 * s, -0.14 * s, z + 0.02),
+                            V(0.15 * s, -0.15 * s, z + 0.24),
+                        ],
+                        0.055,
+                        0.05,
+                        green,
+                    );
+                }
+            }
+            _ => crown(
+                &mut m,
+                V(0.0, 0.0, 0.12),
+                0.22,
+                mottle(0.50, 0.50, 0.22),
+                seed,
+            ),
+        },
+        Theater::Lunar => match i {
+            0..=4 => {
+                // Glassy spires.
+                let tone = [
+                    mat(0.36, 0.72, 0.74),
+                    mat(0.56, 0.40, 0.78),
+                    mat(0.40, 0.55, 0.85),
+                ][i % 3];
+                for k in 0..5 {
+                    let a = k as f32 * 1.2566 + n(1);
+                    let r = if k == 0 { 0.0 } else { 0.15 };
+                    let h = if k == 0 {
+                        0.75 + 0.08 * i as f32
+                    } else {
+                        0.26 + 0.24 * n(k + 4)
+                    };
+                    let f = V(r * a.cos(), r * a.sin(), 0.0);
+                    m.cone(
+                        f,
+                        f + V(0.10 * a.cos() * r * 6.0, 0.10 * a.sin() * r * 6.0, h),
+                        0.075,
+                        0.01,
+                        tone,
+                    );
+                }
+            }
+            _ => {
+                for k in 0..4 {
+                    let f = V((n(k) - 0.5) * 0.4, (n(k + 9) - 0.5) * 0.4, 0.0);
+                    m.ball(f, V(0.10, 0.10, 0.10 + 0.08 * n(k)), glow(0.05, 0.62, 0.70));
+                    m.ball(
+                        f + V(-0.01, 0.01, 0.02),
+                        V(0.11, 0.11, 0.09 + 0.08 * n(k)),
+                        mat(0.30, 0.24, 0.40),
+                    );
+                }
+            }
+        },
+        Theater::Temperate => match i {
+            0..=2 => leafy(
+                &mut m,
+                0.82 + 0.10 * i as f32,
+                0.32 + 0.03 * i as f32,
+                mottle(0.24, 0.42, 0.15),
+            ),
+            3 => leafy(&mut m, 0.9, 0.33, mottle(0.42, 0.46, 0.16)),
+            4 => pine(&mut m, 1.05, false),
+            5 => pine(&mut m, 1.35, false),
+            6 => leafy(&mut m, 0.85, 0.30, mottle(0.60, 0.36, 0.14)),
+            _ => crown(
+                &mut m,
+                V(0.0, 0.0, 0.13),
+                0.24,
+                mottle(0.26, 0.44, 0.17),
+                seed,
+            ),
+        },
+        Theater::Urban | Theater::NewUrban => match i {
+            0..=2 => leafy(
+                &mut m,
+                0.74 + 0.08 * i as f32,
+                0.28,
+                mottle(0.26, 0.46, 0.18),
+            ),
+            3 | 4 => {
+                // A clipped cypress.
+                m.rod(o, V(0.0, 0.0, 0.15), 0.04, bark);
+                m.ball(
+                    V(0.0, 0.0, 0.58),
+                    V(0.15, 0.15, 0.48),
+                    mottle(0.14, 0.34, 0.18),
+                );
+            }
+            5 => {
+                // A planter.
+                m.rod(o, V(0.0, 0.0, 0.14), 0.24, mat(0.62, 0.60, 0.56));
+                crown(
+                    &mut m,
+                    V(0.0, 0.0, 0.26),
+                    0.20,
+                    mottle(0.62, 0.30, 0.36),
+                    seed,
+                );
+            }
+            6 => leafy(&mut m, 0.8, 0.28, mottle(0.62, 0.42, 0.15)),
+            _ => {
+                m.slab(
+                    V(-0.35, -0.10, 0.0),
+                    V(0.70, 0.20, 0.24),
+                    mottle(0.20, 0.38, 0.17),
+                );
+            }
+        },
+    }
+    m
+}
+
+/// The model of rock `i`.
+pub fn rock(th: Theater, i: usize) -> Model {
+    let mut m = Model::new();
+    let tone = rock_tone(th);
+    let seed = 400 + i as i32 * 13 + th as i32;
+    for k in 0..4 + i as i32 * 2 {
+        let n = |j: i32| noise(k, j, seed);
+        let r = (0.13 + 0.15 * n(1)) * (1.0 + 0.25 * i as f32);
+        let at = V((n(2) - 0.5) * 0.45, (n(3) - 0.5) * 0.45, 0.0);
+        let q = 0.85 + 0.35 * n(4);
+        let stone = Mat {
+            rgb: tone.map(|v| v * q),
+            ..mat(0.0, 0.0, 0.0).with(Pattern::Mottle(0.07))
+        };
+        m.taper(
+            at - V(r, r, 0.0),
+            V(2.0 * r, 2.0 * r, r * (1.2 + n(5))),
+            [
+                r * 0.5 * n(6),
+                r * 0.8 * n(7),
+                r * 0.8 * n(8),
+                r * 0.5 * n(9),
+            ],
+            stone,
+        );
+        if th == Theater::Snow {
+            m.ball(
+                at + V(0.0, 0.0, r * (1.15 + n(5))),
+                V(r * 0.7, r * 0.7, r * 0.2),
+                mat(0.92, 0.95, 1.0),
+            );
+        }
+    }
+    m
+}
+
+/// The mouth of an ore vein: a cracked cone with crystals.
+pub fn lode() -> Model {
+    let mut m = Model::new();
+    m.cone(
+        V(0.0, 0.0, 0.0),
+        V(0.0, 0.0, 0.36),
+        0.44,
+        0.20,
+        mat(0.40, 0.30, 0.22).with(Pattern::Mottle(0.08)),
+    );
+    m.cone(
+        V(0.0, 0.0, 0.32),
+        V(0.0, 0.0, 0.37),
+        0.16,
+        0.16,
+        glow(1.0, 0.72, 0.18),
+    );
+    crystals(&mut m, V(0.0, 0.0, 0.34), 0.34, mat(0.95, 0.68, 0.16), 3);
+    crystals(&mut m, V(0.30, 0.22, 0.02), 0.26, mat(0.95, 0.68, 0.16), 8);
+    m
+}
+
+/// A body with its shadow as a sprite file.
+fn still(m: &Model, w: i32, h: i32) -> Vec<u8> {
+    let lens = Lens::centred(w, h);
+    sprite::shp_shadowed(vec![lens.body(m)], vec![lens.shadow(m)])
+}
+
+/// The theater's terrain-object files.
+pub fn objects(th: Theater) -> Vec<(String, Vec<u8>)> {
+    let e = th.suffix();
+    let mut out = Vec::new();
+    for i in 0..PLANTS {
+        out.push((
+            format!("TREE{:02}.{e}", i + 1),
+            still(&plant(th, i), 140, 140),
+        ));
+    }
+    for i in 0..3 {
+        out.push((
+            format!("ROCK{:02}.{e}", i + 1),
+            still(&rock(th, i), 120, 100),
+        ));
+    }
+    out.push((format!("LODE.{e}"), still(&lode(), 100, 100)));
+    out
+}
+
+/// Stages of an ore overlay.
+// spec: S-0112 claim 10 (twelve stage pictures)
+const STAGES: usize = 12;
+
+/// One ore sprite: `rich` crystals of `tone`, lying on slope shape `s`.
+fn ore(tone: [Mat; 2], sharp: bool, s: usize, k: i32) -> Vec<u8> {
+    let lens = Lens::centred(60, 60);
+    let (mut body, mut shade) = (Vec::new(), Vec::new());
+    for stage in 0..STAGES {
+        let mut m = Model::new();
+        let n = 2 + stage as i32 * 5 / 4;
+        for i in 0..n {
+            let q = |j: i32| noise(i, j, 500 + k * 19);
+            let (x, y) = (q(1) * 0.86 - 0.43, q(2) * 0.86 - 0.43);
+            let (z, _, _) = height(CORNERS[s], x + 0.5, y + 0.5);
+            let at = V(x, y, z * crate::solid::LEVEL);
+            let r = 0.05 + 0.055 * q(3) + 0.002 * stage as f32;
+            let t = tone[usize::from(q(4) > 0.6)];
+            if sharp {
+                let lean = V(q(5) - 0.5, q(6) - 0.5, 1.3).unit();
+                m.cone(at, at + lean.times(r * 4.2), r * 0.95, 0.008, t);
+            } else {
+                m.ball(at, V(r * 1.25, r * 1.25, r * 1.05), t);
+                m.ball(at + V(r, -r * 0.4, 0.0), V(r * 0.7, r * 0.7, r * 0.6), t);
+                // Bare gold on top, so that ore never looks like stones.
+                m.ball(
+                    at + V(0.0, 0.0, r * 0.62),
+                    V(r * 0.85, r * 0.85, r * 0.62),
+                    glow(1.0, 0.72, 0.18),
+                );
+                m.ball(
+                    at + V(r * 0.1, -r * 0.1, r * 1.12),
+                    V(r * 0.36, r * 0.36, r * 0.25),
+                    glow(1.0, 0.97, 0.55),
+                );
+            }
+        }
+        body.push(lens.body(&m));
+        shade.push(lens.shadow(&m));
+    }
+    sprite::shp_shadowed(body, shade)
+}
+
+/// Ore (`A`) and crystal (`B`) overlays: twelve flat and eight sloped.
+pub fn resources() -> Vec<(String, Vec<u8>)> {
+    let gold = [mat(1.0, 0.84, 0.22), mat(0.96, 0.62, 0.10)];
+    let gem = [mat(0.40, 0.60, 1.0), mat(0.80, 0.45, 0.95)];
+    let mut out = Vec::new();
+    for (stem, tone, sharp) in [("ORA", gold, false), ("ORB", gem, true)] {
+        for k in 0..20usize {
+            // spec: S-0112 claim 4 (the sloped types follow, two a shape)
+            let s = if k < 12 { 0 } else { (k - 12) / 2 + 1 };
+            out.push((
+                format!("{stem}{:02}.SHP", k + 1),
+                ore(tone, sharp, s, k as i32),
+            ));
+        }
+    }
+    out
+}
+
+/// A side's wall: sixteen connections in three states of repair.
+// spec: S-0112 claim 7 (frame = 16 × damage stage + connection bits)
+pub fn wall(style: Style) -> Vec<u8> {
+    let lens = Lens::centred(80, 80);
+    let k = style.look();
+    let (mut body, mut shade) = (Vec::new(), Vec::new());
+    for stage in 0..3 {
+        for bits in 0..16 {
+            let mut m = Model::new();
+            let ways = [
+                (1, V(0.0, -0.5, 0.0)),
+                (2, V(0.5, 0.0, 0.0)),
+                (4, V(0.0, 0.5, 0.0)),
+                (8, V(-0.5, 0.0, 0.0)),
+            ];
+            let h = 0.40 - 0.10 * stage as f32;
+            for (bit, d) in ways {
+                if bits & bit == 0 {
+                    continue;
+                }
+                match style {
+                    Style::Meridian => {
+                        m.rod(V(0.0, 0.0, 0.10), d + V(0.0, 0.0, 0.10), 0.07, k.wall);
+                        if stage < 2 {
+                            m.rod(V(0.0, 0.0, 0.28), d + V(0.0, 0.0, 0.28), 0.035, k.light);
+                        }
+                    }
+                    Style::Kiln => {
+                        let (a, b) = (
+                            V(d.0.min(0.0) - 0.08, d.1.min(0.0) - 0.08, 0.0),
+                            V(d.0.abs() + 0.16, d.1.abs() + 0.16, h),
+                        );
+                        // Neighbours share an edge, so stop flush with it.
+                        let size = V(
+                            if d.0 > 0.0 {
+                                b.0 - 0.08
+                            } else {
+                                b.0.min(0.58 + 0.08)
+                            },
+                            if d.1 > 0.0 { b.1 - 0.08 } else { b.1.min(0.66) },
+                            h,
+                        );
+                        m.slab(V(a.0.max(-0.5), a.1.max(-0.5), 0.0), size, k.wall);
+                    }
+                    Style::Choir => {
+                        for i in 1..4 {
+                            let p = d.times(i as f32 / 3.5);
+                            let lean =
+                                V(noise(i, bit, 9) - 0.5, noise(i, bit, 10) - 0.5, 0.0).times(0.18);
+                            m.cone(p, p + lean + V(0.0, 0.0, h * 1.15), 0.055, 0.008, k.trim);
+                        }
+                        m.rod(V(0.0, 0.0, 0.04), d + V(0.0, 0.0, 0.04), 0.075, k.wall);
+                    }
+                }
+            }
+            match style {
+                Style::Meridian => {
+                    m.cone(V(0.0, 0.0, 0.0), V(0.0, 0.0, h), 0.13, 0.09, k.wall);
+                    m.ball(
+                        V(0.0, 0.0, h),
+                        V(0.095, 0.095, 0.07),
+                        if stage == 0 { HOUSE } else { k.dark },
+                    );
+                }
+                Style::Kiln => {
+                    m.slab(V(-0.13, -0.13, 0.0), V(0.26, 0.26, h + 0.06), k.wall);
+                    m.slab(
+                        V(-0.15, -0.15, h + 0.05),
+                        V(0.30, 0.30, 0.05),
+                        if stage == 0 { HOUSE } else { k.trim },
+                    );
+                }
+                Style::Choir => {
+                    m.cone(V(0.0, 0.0, 0.0), V(0.05, 0.0, h * 1.5), 0.10, 0.015, k.trim);
+                    m.ball(
+                        V(0.0, 0.0, 0.05),
+                        V(0.14, 0.14, 0.11),
+                        if stage == 0 { HOUSE } else { k.wall },
+                    );
+                }
+            }
+            let m = if stage > 0 {
+                m.charred(1.0 - 0.22 * stage as f32)
+            } else {
+                m
+            };
+            body.push(lens.body(&m));
+            shade.push(lens.shadow(&m));
+        }
+    }
+    sprite::shp_shadowed(body, shade)
+}
+
+/// The crates: on land, a wooden one, and afloat.
+pub fn crate_box(kind: usize) -> Vec<u8> {
+    let mut m = Model::new();
+    let wood = mat(0.62, 0.44, 0.24).with(Pattern::Ribs(0.08));
+    let steel = mat(0.52, 0.56, 0.62).with(Pattern::Panels(0.14));
+    let band = mat(0.90, 0.72, 0.12);
+    let tone = if kind == 1 { wood } else { steel };
+    if kind == 2 {
+        for s in [-0.2, 0.2] {
+            m.rod(V(-0.24, s, 0.04), V(0.24, s, 0.04), 0.08, band);
+        }
+    }
+    m.slab(V(-0.19, -0.19, 0.02), V(0.38, 0.38, 0.32), tone);
+    m.slab(V(-0.20, -0.05, 0.02), V(0.40, 0.10, 0.33), band);
+    m.slab(V(-0.05, -0.20, 0.02), V(0.10, 0.40, 0.33), band);
+    still(&m, 60, 60)
+}
+
+/// A crater or scorch over `n` cells a side.
+pub fn smudge(th: Theater, n: i32, scorch: bool, k: i32) -> Vec<u8> {
+    let (w, h) = (60 * n, 30 * n);
+    let mut frames = Vec::new();
+    let mut p = Picture::new(w, h);
+    let base = th.ground(Ground::Clear, 0.5, 0.5, 0);
+    for y in 0..h {
+        for x in 0..w {
+            let (sx, sy) = ((x - w / 2) as f32 / 30.0, (y - h / 2) as f32 / 15.0);
+            let (u, v) = ((sx + sy) / 2.0, (sy - sx) / 2.0);
+            let r = 0.40 * n as f32;
+            let a = v.atan2(u);
+            let edge = 1.0
+                + 0.22 * (wrap(a / TAU + 0.5, 0.3, 7, 700 + k) - 0.5)
+                + 0.12 * (wrap(a / TAU + 0.5, 0.7, 17, 710 + k) - 0.5);
+            let d = (u * u + v * v).sqrt() / (r * edge);
+            let grit = 0.80 + 0.4 * noise(x, y, 720 + k);
+            let c = if scorch {
+                (d < 1.0 && noise(x, y, 730 + k) > d * d * 0.95)
+                    .then(|| scale(base, (0.26 + 0.30 * d) * grit))
+            } else if d < 0.72 {
+                // Dark on the lit side, bright on the far side.
+                Some(scale(base, (0.52 + 0.30 * (u - v) / r) * grit))
+            } else if d < 1.0 {
+                Some(scale(base, (1.0 - 0.28 * (u - v) / r) * grit))
+            } else {
+                (d < 1.5 && noise(x, y, 740 + k) > 0.55 + 0.45 * (d - 1.0) / 0.5)
+                    .then(|| scale(base, 0.70 * grit))
+            };
+            if let Some(c) = c {
+                p.set(x, y, palette::nearest(c));
+            }
+        }
+    }
+    frames.push(p);
+    sprite::shp(&frames)
+}
+
+/// The edge and corner neighbours each cover picture shows covered, as bits:
+/// N 1, E 2, S 4, W 8, NW 16, NE 32, SE 64, SW 128.
+// spec: S-0110 T1 (cover pictures)
+fn cover(frame: usize) -> u8 {
+    const NW: u8 = 16;
+    const NE: u8 = 32;
+    const SE: u8 = 64;
+    const SW: u8 = 128;
+    const T: [u8; 31] = [
+        1 | SE,
+        2 | SW,
+        1 | 2 | SW,
+        4 | NW,
+        2 | 4 | NW,
+        8 | NE,
+        1 | 8 | SE,
+        4 | 8 | NE,
+        1 | SW,
+        2 | NW,
+        4 | NE,
+        8 | SE,
+        1 | SE | SW,
+        2 | NW | SW,
+        4 | NW | NE,
+        8 | NE | SE,
+        NW,
+        NE,
+        SE,
+        SW,
+        NW | NE,
+        NE | SE,
+        SE | SW,
+        NW | SW,
+        NW | NE | SE,
+        NE | SE | SW,
+        NW | SE | SW,
+        NW | NE | SW,
+        NW | SE,
+        NE | SW,
+        NW | NE | SE | SW,
+    ];
+    if frame < 16 {
+        frame as u8
+    } else {
+        T[frame - 16]
+    }
+}
+
+/// The 47 cover pictures of the shroud or the fog: how much light each
+/// pixel lets through, 127 for all of it.
+// spec: S-0110 (light values; the shroud's transparent value 254)
+pub fn shroud(fog: bool) -> Vec<u8> {
+    let frames: Vec<Picture> = (0..47)
+        .map(|f| {
+            let c = cover(f);
+            let on = |b: u8| c & b != 0;
+            let mut p = Picture::new(60, 30);
+            p.fill(0, 0, 60, 30, if fog { 127 } else { 254 });
+            for y in 0..30 {
+                for x in 0..60 {
+                    let (sx, sy) = ((x as f32 + 0.5 - 30.0) / 30.0, (y as f32 + 0.5) / 15.0);
+                    let (u, v) = ((sy + sx) / 2.0, (sy - sx) / 2.0);
+                    if !(-0.02..=1.02).contains(&u) || !(-0.02..=1.02).contains(&v) {
+                        continue;
+                    }
+                    // Distance to the nearest covered side or corner.
+                    let mut d = 1.0f32;
+                    for (b, q) in [(1, v), (2, 1.0 - u), (4, 1.0 - v), (8, u)] {
+                        if on(b) {
+                            d = d.min(q);
+                        }
+                    }
+                    for (b, q, r) in [
+                        (16, u, v),
+                        (32, 1.0 - u, v),
+                        (64, 1.0 - u, 1.0 - v),
+                        (128, u, 1.0 - v),
+                    ] {
+                        if on(b) {
+                            d = d.min((q * q + r * r).sqrt());
+                        }
+                    }
+                    let t = if c == 15 {
+                        0.0
+                    } else {
+                        (d / 0.62).clamp(0.0, 1.0)
+                    };
+                    let t = t * t * (3.0 - 2.0 * t);
+                    let v = if fog { 76.0 + 51.0 * t } else { 127.0 * t };
+                    let v = (v as u8).min(127);
+                    // Index 0 is a hole in the file, so black is 1.
+                    p.set(x, y, if v == 127 && !fog { 254 } else { v.max(1) });
+                }
+            }
+            p
+        })
+        .collect();
+    sprite::shp(&frames)
+}

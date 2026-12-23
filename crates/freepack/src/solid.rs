@@ -1,0 +1,893 @@
+//! Solid models built from a few primitives, and the two ways the pack uses
+//! them: ray-traced isometric sprites with shadows, and voxel models.
+//!
+//! Sprite space is in cells: x toward map east, y toward map south, z up,
+//! all on one scale (a cell is one unit wide and [`LEVEL`] is one height
+//! level).
+
+use crate::palette::{self, Ramp, Rgb};
+
+/// Screen pixels per unit of height.
+const Z_PIXELS: f32 = 15.0 / LEVEL;
+/// One height level in cells: 104 leptons of 256.
+// spec: S-0101 (a level lifts 15 pixels; glossary: 104 leptons)
+pub const LEVEL: f32 = 104.0 / 256.0;
+
+/// A point or direction.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct V(pub f32, pub f32, pub f32);
+
+impl V {
+    /// The dot product.
+    pub fn dot(self, o: V) -> f32 {
+        self.0 * o.0 + self.1 * o.1 + self.2 * o.2
+    }
+    /// The cross product.
+    pub fn cross(self, o: V) -> V {
+        V(
+            self.1 * o.2 - self.2 * o.1,
+            self.2 * o.0 - self.0 * o.2,
+            self.0 * o.1 - self.1 * o.0,
+        )
+    }
+    /// Scaled by `k`.
+    pub fn times(self, k: f32) -> V {
+        V(self.0 * k, self.1 * k, self.2 * k)
+    }
+    /// The length.
+    pub fn len(self) -> f32 {
+        self.dot(self).sqrt()
+    }
+    /// The unit vector (or itself when zero).
+    pub fn unit(self) -> V {
+        let l = self.len();
+        if l > 0.0 { self.times(1.0 / l) } else { self }
+    }
+    /// Turned about the z axis by `a` radians, x toward y.
+    pub fn yaw(self, a: f32) -> V {
+        let (s, c) = a.sin_cos();
+        V(self.0 * c - self.1 * s, self.0 * s + self.1 * c, self.2)
+    }
+}
+
+impl std::ops::Add for V {
+    type Output = V;
+    fn add(self, o: V) -> V {
+        V(self.0 + o.0, self.1 + o.1, self.2 + o.2)
+    }
+}
+
+impl std::ops::Sub for V {
+    type Output = V;
+    fn sub(self, o: V) -> V {
+        V(self.0 - o.0, self.1 - o.1, self.2 - o.2)
+    }
+}
+
+/// Surface detail, as a function of position. The number is the spacing.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Pattern {
+    /// Plain.
+    Plain,
+    /// Plates with dark seams.
+    Panels(f32),
+    /// Lit windows on upright faces.
+    Windows(f32),
+    /// Ribs along the slope or height.
+    Ribs(f32),
+    /// Courses of brick on upright faces.
+    Bricks(f32),
+    /// Diagonal warning stripes.
+    Hazard(f32),
+    /// Soft organic mottling.
+    Mottle(f32),
+}
+
+/// What a part is made of.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Mat {
+    /// Base colour; its brightness alone counts for house colour.
+    pub rgb: Rgb,
+    /// Drawn in the owner's colour.
+    pub house: bool,
+    /// Gives its own light.
+    pub glow: bool,
+    /// Surface detail.
+    pub pattern: Pattern,
+}
+
+/// A plain material.
+pub const fn mat(r: f32, g: f32, b: f32) -> Mat {
+    Mat {
+        rgb: [r, g, b],
+        house: false,
+        glow: false,
+        pattern: Pattern::Plain,
+    }
+}
+
+/// The owner's colour.
+pub const HOUSE: Mat = Mat {
+    rgb: [0.82; 3],
+    house: true,
+    glow: false,
+    pattern: Pattern::Plain,
+};
+
+/// A lamp of this colour.
+pub const fn glow(r: f32, g: f32, b: f32) -> Mat {
+    Mat {
+        rgb: [r, g, b],
+        house: false,
+        glow: true,
+        pattern: Pattern::Plain,
+    }
+}
+
+impl Mat {
+    /// The same material with surface detail.
+    pub const fn with(mut self, pattern: Pattern) -> Mat {
+        self.pattern = pattern;
+        self
+    }
+    /// Its colour scaled by `k`.
+    pub fn dim(mut self, k: f32) -> Mat {
+        self.rgb = self.rgb.map(|c| c * k);
+        self
+    }
+}
+
+#[derive(Clone, Debug)]
+enum Shape {
+    /// Convex: outward unit normals with their distances.
+    Hull(Vec<(V, f32)>),
+    /// A capped cone frustum: base centre, unit axis, height, radii.
+    Cone(V, V, f32, f32, f32),
+    /// An ellipsoid: centre and orthogonal semi-axes.
+    Ball(V, [V; 3]),
+}
+
+impl Shape {
+    /// The distance along the ray and the normal where it enters.
+    fn hit(&self, o: V, d: V) -> Option<(f32, V)> {
+        match self {
+            Shape::Hull(planes) => {
+                let (mut near, mut far, mut n) = (f32::MIN, f32::MAX, V(0.0, 0.0, 1.0));
+                for &(p, k) in planes {
+                    let (nd, no) = (p.dot(d), k - p.dot(o));
+                    if nd.abs() < 1e-7 {
+                        if no < 0.0 {
+                            return None;
+                        }
+                        continue;
+                    }
+                    let t = no / nd;
+                    if nd < 0.0 {
+                        if t > near {
+                            near = t;
+                            n = p;
+                        }
+                    } else {
+                        far = far.min(t);
+                    }
+                }
+                (near < far && near > 0.0).then_some((near, n))
+            }
+            &Shape::Cone(b, a, h, r0, r1) => {
+                let mut best: Option<(f32, V)> = None;
+                let mut take = |t: f32, n: V| {
+                    if t > 1e-5 && best.is_none_or(|(s, _)| t < s) {
+                        best = Some((t, n));
+                    }
+                };
+                let w = o - b;
+                let (dz, wz) = (d.dot(a), w.dot(a));
+                let (dp, wp) = (d - a.times(dz), w - a.times(wz));
+                let k = (r1 - r0) / h;
+                // |wp + t dp|² = (r0 + k (wz + t dz))²
+                let r = r0 + k * wz;
+                let qa = dp.dot(dp) - k * k * dz * dz;
+                let qb = wp.dot(dp) - r * k * dz;
+                let qc = wp.dot(wp) - r * r;
+                let disc = qb * qb - qa * qc;
+                if qa.abs() > 1e-9 && disc >= 0.0 {
+                    let s = disc.sqrt();
+                    for t in [(-qb - s) / qa, (-qb + s) / qa] {
+                        let z = wz + t * dz;
+                        if (0.0..=h).contains(&z) && r0 + k * z >= 0.0 {
+                            let side = (wp + dp.times(t)).unit();
+                            take(t, (side - a.times(k)).unit());
+                        }
+                    }
+                }
+                if dz.abs() > 1e-7 {
+                    for (z, r, n) in [(0.0, r0, a.times(-1.0)), (h, r1, a)] {
+                        let t = (z - wz) / dz;
+                        if (wp + dp.times(t)).len() <= r {
+                            take(t, n);
+                        }
+                    }
+                }
+                best
+            }
+            Shape::Ball(c, axes) => {
+                let w = o - *c;
+                let l = |v: V| {
+                    V(
+                        v.dot(axes[0]) / axes[0].dot(axes[0]),
+                        v.dot(axes[1]) / axes[1].dot(axes[1]),
+                        v.dot(axes[2]) / axes[2].dot(axes[2]),
+                    )
+                };
+                let (p, q) = (l(w), l(d));
+                let (a, b, k) = (q.dot(q), p.dot(q), p.dot(p) - 1.0);
+                let disc = b * b - a * k;
+                if disc < 0.0 {
+                    return None;
+                }
+                let t = (-b - disc.sqrt()) / a;
+                (t > 1e-5).then(|| (t, self.normal(o + d.times(t))))
+            }
+        }
+    }
+
+    /// Whether `p` is inside.
+    fn holds(&self, p: V) -> bool {
+        match self {
+            Shape::Hull(planes) => planes.iter().all(|&(n, k)| n.dot(p) <= k + 1e-4),
+            &Shape::Cone(b, a, h, r0, r1) => {
+                let z = (p - b).dot(a);
+                (-1e-4..=h + 1e-4).contains(&z)
+                    && (p - b - a.times(z)).len() <= r0 + (r1 - r0) * z / h + 1e-4
+            }
+            Shape::Ball(c, axes) => {
+                axes.iter()
+                    .map(|a| ((p - *c).dot(*a) / a.dot(*a)).powi(2))
+                    .sum::<f32>()
+                    <= 1.0
+            }
+        }
+    }
+
+    /// The outward normal of the surface near `p`.
+    fn normal(&self, p: V) -> V {
+        match self {
+            Shape::Hull(planes) => {
+                planes
+                    .iter()
+                    .map(|&(n, k)| (n.dot(p) - k, n))
+                    .fold(
+                        (f32::MIN, V(0.0, 0.0, 1.0)),
+                        |a, b| if b.0 > a.0 { b } else { a },
+                    )
+                    .1
+            }
+            &Shape::Cone(b, a, h, r0, r1) => {
+                let z = (p - b).dot(a);
+                let side = p - b - a.times(z);
+                let r = r0 + (r1 - r0) * z / h;
+                if h - z < r - side.len() {
+                    a
+                } else if z < r - side.len() {
+                    a.times(-1.0)
+                } else {
+                    (side.unit() - a.times((r1 - r0) / h)).unit()
+                }
+            }
+            Shape::Ball(c, axes) => {
+                let w = p - *c;
+                let mut n = V(0.0, 0.0, 0.0);
+                for a in axes {
+                    n = n + a.times(w.dot(*a) / a.dot(*a).powi(2));
+                }
+                n.unit()
+            }
+        }
+    }
+
+    /// The box around it.
+    fn bounds(&self) -> (V, V) {
+        let around = |c: V, r: V| (c - r, c + r);
+        match self {
+            Shape::Hull(planes) => {
+                // The corners are where three faces meet inside the hull.
+                let (mut lo, mut hi) = (V(9.0, 9.0, 9.0), V(-9.0, -9.0, -9.0));
+                for (i, a) in planes.iter().enumerate() {
+                    for (j, b) in planes.iter().enumerate().skip(i + 1) {
+                        for c in &planes[j + 1..] {
+                            let bc = b.0.cross(c.0);
+                            let det = a.0.dot(bc);
+                            if det.abs() < 1e-6 {
+                                continue;
+                            }
+                            let p = (bc.times(a.1)
+                                + c.0.cross(a.0).times(b.1)
+                                + a.0.cross(b.0).times(c.1))
+                            .times(1.0 / det);
+                            if planes.iter().all(|&(n, k)| n.dot(p) <= k + 1e-3) {
+                                lo = V(lo.0.min(p.0), lo.1.min(p.1), lo.2.min(p.2));
+                                hi = V(hi.0.max(p.0), hi.1.max(p.1), hi.2.max(p.2));
+                            }
+                        }
+                    }
+                }
+                (lo, hi)
+            }
+            &Shape::Cone(b, a, h, r0, r1) => {
+                let e = |r: f32| {
+                    V(
+                        r * (1.0 - a.0 * a.0).max(0.0).sqrt(),
+                        r * (1.0 - a.1 * a.1).max(0.0).sqrt(),
+                        r * (1.0 - a.2 * a.2).max(0.0).sqrt(),
+                    )
+                };
+                let (p, q) = (around(b, e(r0)), around(b + a.times(h), e(r1)));
+                (
+                    V(p.0.0.min(q.0.0), p.0.1.min(q.0.1), p.0.2.min(q.0.2)),
+                    V(p.1.0.max(q.1.0), p.1.1.max(q.1.1), p.1.2.max(q.1.2)),
+                )
+            }
+            Shape::Ball(c, x) => {
+                let e = |f: fn(&V) -> f32| x.iter().map(|a| f(a) * f(a)).sum::<f32>().sqrt();
+                around(*c, V(e(|a| a.0), e(|a| a.1), e(|a| a.2)))
+            }
+        }
+    }
+
+    fn yaw(&mut self, a: f32) {
+        match self {
+            Shape::Hull(p) => p.iter_mut().for_each(|p| p.0 = p.0.yaw(a)),
+            Shape::Cone(b, x, ..) => {
+                *b = b.yaw(a);
+                *x = x.yaw(a);
+            }
+            Shape::Ball(c, x) => {
+                *c = c.yaw(a);
+                x.iter_mut().for_each(|x| *x = x.yaw(a));
+            }
+        }
+    }
+
+    fn mirror_y(&mut self) {
+        let m = |v: &mut V| v.1 = -v.1;
+        match self {
+            Shape::Hull(p) => p.iter_mut().for_each(|p| m(&mut p.0)),
+            Shape::Cone(b, x, ..) => {
+                m(b);
+                m(x);
+            }
+            Shape::Ball(c, x) => {
+                m(c);
+                x.iter_mut().for_each(m);
+            }
+        }
+    }
+
+    fn scale(&mut self, k: f32) {
+        match self {
+            Shape::Hull(p) => p.iter_mut().for_each(|p| p.1 *= k),
+            Shape::Cone(b, _, h, r0, r1) => {
+                *b = b.times(k);
+                *h *= k;
+                *r0 *= k;
+                *r1 *= k;
+            }
+            Shape::Ball(c, x) => {
+                *c = c.times(k);
+                x.iter_mut().for_each(|x| *x = x.times(k));
+            }
+        }
+    }
+
+    fn shift(&mut self, by: V) {
+        match self {
+            Shape::Hull(p) => p.iter_mut().for_each(|p| p.1 += p.0.dot(by)),
+            Shape::Cone(b, ..) => *b = *b + by,
+            Shape::Ball(c, _) => *c = *c + by,
+        }
+    }
+}
+
+/// A model: primitives with their materials.
+#[derive(Clone, Debug, Default)]
+pub struct Model {
+    parts: Vec<(Shape, Mat)>,
+}
+
+impl Model {
+    /// An empty model.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn put(&mut self, s: Shape, m: Mat) -> &mut Self {
+        self.parts.push((s, m));
+        self
+    }
+
+    /// A box from its lowest corner and its size.
+    pub fn slab(&mut self, at: V, size: V, m: Mat) -> &mut Self {
+        self.wedge(at, size, 0.0, 0.0, m)
+    }
+
+    /// A box whose top is drawn in by `ix` on both x sides and `iy` on both
+    /// y sides: a roof (`iy` half the depth gives a ridge along x) or a
+    /// tapered body.
+    pub fn wedge(&mut self, at: V, size: V, ix: f32, iy: f32, m: Mat) -> &mut Self {
+        self.taper(at, size, [ix, ix, iy, iy], m)
+    }
+
+    /// A box whose top is drawn in by `i` on its low x, high x, low y and
+    /// high y sides.
+    pub fn taper(&mut self, at: V, size: V, i: [f32; 4], m: Mat) -> &mut Self {
+        let far = at + size;
+        let slope = |n: V, i: f32| {
+            let v = V(n.0 * size.2, n.1 * size.2, i);
+            v.unit()
+        };
+        let (a, b) = (V(-1.0, 0.0, 0.0), V(1.0, 0.0, 0.0));
+        let (c, d) = (V(0.0, -1.0, 0.0), V(0.0, 1.0, 0.0));
+        let mut planes = vec![(V(0.0, 0.0, -1.0), -at.2), (V(0.0, 0.0, 1.0), far.2)];
+        for (n, p, i) in [(a, at, i[0]), (b, far, i[1]), (c, at, i[2]), (d, far, i[3])] {
+            let n = slope(n, i);
+            planes.push((n, n.dot(V(p.0, p.1, at.2))));
+        }
+        self.put(Shape::Hull(planes), m)
+    }
+
+    /// A cylinder or cone between two points.
+    pub fn cone(&mut self, from: V, to: V, r0: f32, r1: f32, m: Mat) -> &mut Self {
+        let a = to - from;
+        self.put(Shape::Cone(from, a.unit(), a.len(), r0, r1), m)
+    }
+
+    /// A cylinder between two points.
+    pub fn rod(&mut self, from: V, to: V, r: f32, m: Mat) -> &mut Self {
+        self.cone(from, to, r, r, m)
+    }
+
+    /// An ellipsoid with its semi-axes along the coordinate axes.
+    pub fn ball(&mut self, c: V, r: V, m: Mat) -> &mut Self {
+        let axes = [V(r.0, 0.0, 0.0), V(0.0, r.1, 0.0), V(0.0, 0.0, r.2)];
+        self.put(Shape::Ball(c, axes), m)
+    }
+
+    /// Adds another model's parts.
+    pub fn add(&mut self, o: &Model) -> &mut Self {
+        self.parts.extend(o.parts.iter().cloned());
+        self
+    }
+
+    /// This model with every primitive changed by `f`.
+    fn each(&self, f: impl Fn(&mut Shape)) -> Model {
+        let mut out = self.clone();
+        out.parts.iter_mut().for_each(|p| f(&mut p.0));
+        out
+    }
+
+    /// Turned about the z axis, x toward y.
+    pub fn yaw(&self, a: f32) -> Model {
+        self.each(|s| s.yaw(a))
+    }
+    /// Moved.
+    pub fn at(&self, by: V) -> Model {
+        self.each(|s| s.shift(by))
+    }
+    /// Scaled about the origin.
+    pub fn scale(&self, k: f32) -> Model {
+        self.each(|s| s.scale(k))
+    }
+    /// With y reversed (voxel models have y to the left).
+    pub fn mirror_y(&self) -> Model {
+        self.each(Shape::mirror_y)
+    }
+
+    /// With every colour scaled and lamps put out: the wrecked look.
+    pub fn charred(&self, k: f32) -> Model {
+        let mut out = self.clone();
+        for (i, (_, m)) in out.parts.iter_mut().enumerate() {
+            if m.glow {
+                *m = mat(0.10, 0.09, 0.08);
+            } else {
+                *m = m.dim(if i % 3 == 0 { k * 0.7 } else { k });
+            }
+        }
+        out
+    }
+
+    /// The nearest of the parts in `among` that a ray meets.
+    fn first(&self, among: &[u16], o: V, d: V) -> Option<(f32, V, Mat)> {
+        let mut best: Option<(f32, V, Mat)> = None;
+        for &i in among {
+            let (s, m) = &self.parts[usize::from(i)];
+            if let Some((t, n)) = s.hit(o, d)
+                && best.is_none_or(|b| t < b.0)
+            {
+                best = Some((t, n, *m));
+            }
+        }
+        best
+    }
+
+    /// The middle and squared radius of a ball around each part.
+    fn balls(&self) -> Vec<(V, f32)> {
+        self.parts
+            .iter()
+            .map(|(s, _)| {
+                let (lo, hi) = s.bounds();
+                let r = (hi - lo).times(0.5);
+                ((lo + hi).times(0.5), r.dot(r) + 1e-4)
+            })
+            .collect()
+    }
+
+    /// Whether any part blocks the ray toward `d`.
+    fn blocked(&self, balls: &[(V, f32)], o: V, d: V) -> bool {
+        self.parts.iter().zip(balls).any(|((s, _), &(c, r))| {
+            let w = c - o;
+            let t = w.dot(d);
+            w.dot(w) - t * t <= r && s.hit(o, d).is_some()
+        })
+    }
+
+    /// The smallest box around the model, if it has parts.
+    pub fn bounds(&self) -> Option<(V, V)> {
+        let all = self.parts.iter().map(|(s, _)| s.bounds());
+        all.reduce(|a, b| {
+            (
+                V(a.0.0.min(b.0.0), a.0.1.min(b.0.1), a.0.2.min(b.0.2)),
+                V(a.1.0.max(b.1.0), a.1.1.max(b.1.1), a.1.2.max(b.1.2)),
+            )
+        })
+    }
+
+    /// The material and surface normal at `p`, if a part holds it. Later
+    /// parts lie on top of earlier ones.
+    pub fn sample(&self, p: V) -> Option<(Mat, V)> {
+        self.parts
+            .iter()
+            .rev()
+            .find(|(s, _)| s.holds(p))
+            .map(|(s, m)| (*m, s.normal(p)))
+    }
+}
+
+/// A cheap repeatable noise value from 0 to 1.
+pub fn noise(x: i32, y: i32, k: i32) -> f32 {
+    let mut h = (x as u32).wrapping_mul(0x9E37_79B1)
+        ^ (y as u32).wrapping_mul(0x85EB_CA77)
+        ^ (k as u32).wrapping_mul(0xC2B2_AE3D);
+    h ^= h >> 15;
+    h = h.wrapping_mul(0x2C1B_3C6D);
+    h ^= h >> 12;
+    h = h.wrapping_mul(0x297A_2D39);
+    h ^= h >> 15;
+    (h & 0xFFFF) as f32 / 65535.0
+}
+
+/// Smooth noise from 0 to 1.
+pub fn smooth(x: f32, y: f32, k: i32) -> f32 {
+    let (ix, iy) = (x.floor(), y.floor());
+    let s = |t: f32| t * t * (3.0 - 2.0 * t);
+    let (fx, fy) = (s(x - ix), s(y - iy));
+    let n = |dx: i32, dy: i32| noise(ix as i32 + dx, iy as i32 + dy, k);
+    let a = n(0, 0) + (n(1, 0) - n(0, 0)) * fx;
+    let b = n(0, 1) + (n(1, 1) - n(0, 1)) * fx;
+    a + (b - a) * fy
+}
+
+impl Mat {
+    /// The colour factor of the surface detail at `p`, and whether the point
+    /// is a lit window.
+    /// The pattern at a point: a brightness factor, and whether it is a
+    /// lit window.
+    pub fn detail(&self, p: V, n: V) -> (f32, bool) {
+        let up = n.2 > 0.8;
+        // Along the face: the horizontal direction lying in it.
+        let u = if up { p.0 } else { p.0 * -n.1 + p.1 * n.0 };
+        let v = if up { p.1 } else { p.2 };
+        let line = |x: f32, s: f32, w: f32| x.rem_euclid(s) < w;
+        match self.pattern {
+            Pattern::Plain => (1.0, false),
+            Pattern::Panels(s) => {
+                let tone = 0.94 + 0.12 * noise((u / s).floor() as i32, (v / s).floor() as i32, 7);
+                let seam = line(u, s, 0.02) || line(v, s, 0.02);
+                (if seam { 0.72 } else { tone }, false)
+            }
+            Pattern::Windows(s) => {
+                if up {
+                    return (1.0, false);
+                }
+                let (a, b) = (u.rem_euclid(s) / s, v.rem_euclid(s * 1.25) / (s * 1.25));
+                let pane = (0.25..0.75).contains(&a) && (0.35..0.75).contains(&b);
+                let lit = noise((u / s).floor() as i32, (v / s / 1.25).floor() as i32, 3) > 0.45;
+                (if pane { 0.35 } else { 1.0 }, pane && lit)
+            }
+            Pattern::Ribs(s) => (if line(u, s, s * 0.35) { 0.74 } else { 1.03 }, false),
+            Pattern::Bricks(s) => {
+                let row = (v / s).floor();
+                let seam = line(v, s, s * 0.22) || line(u + row * s, s * 2.0, s * 0.25);
+                (if seam && !up { 0.78 } else { 1.0 }, false)
+            }
+            Pattern::Hazard(s) => (if line(u + v, s, s * 0.5) { 0.18 } else { 1.05 }, false),
+            Pattern::Mottle(s) => (0.72 + 0.5 * smooth(u / s, v / s, 11), false),
+        }
+    }
+}
+
+/// Toward the sun.
+pub fn sun() -> V {
+    V(-0.25, 0.72, 0.95).unit()
+}
+
+/// Toward the viewer: along it x and y rise by *t* and z by just as much as
+/// keeps the screen row, 30 *t* pixels.
+fn eye() -> V {
+    V(1.0, 1.0, 30.0 / Z_PIXELS).unit()
+}
+
+/// The first palette index after the house colours.
+const HOUSE_END: u8 = palette::HOUSE + 16;
+
+/// An indexed picture with the pixel that shows the model's origin.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Picture {
+    /// Width in pixels.
+    pub w: i32,
+    /// Height in pixels.
+    pub h: i32,
+    /// Palette indices, row by row.
+    pub px: Vec<u8>,
+}
+
+impl Picture {
+    /// A transparent picture.
+    pub fn new(w: i32, h: i32) -> Self {
+        Self {
+            w,
+            h,
+            px: vec![0; (w * h) as usize],
+        }
+    }
+    /// Sets a pixel, if it is inside.
+    pub fn set(&mut self, x: i32, y: i32, c: u8) {
+        if (0..self.w).contains(&x) && (0..self.h).contains(&y) {
+            self.px[(y * self.w + x) as usize] = c;
+        }
+    }
+    /// The pixel, 0 outside.
+    pub fn get(&self, x: i32, y: i32) -> u8 {
+        if (0..self.w).contains(&x) && (0..self.h).contains(&y) {
+            self.px[(y * self.w + x) as usize]
+        } else {
+            0
+        }
+    }
+    /// Marked by fire and shells: sooty patches with glowing rims, and
+    /// lamps mostly out. `k` from 0 to 1 is how much is burnt.
+    pub fn scorched(&self, k: f32, seed: i32) -> Picture {
+        let mut out = self.clone();
+        for y in 0..self.h {
+            for x in 0..self.w {
+                let c = self.get(x, y);
+                if c == 0 {
+                    continue;
+                }
+                let (u, v) = (x as f32, y as f32);
+                let burn = 0.65 * smooth(u / 13.0, v / 11.0, seed)
+                    + 0.35 * smooth(u / 4.0, v / 4.0, seed + 1)
+                    - (1.0 - k);
+                let dark = if burn > 0.04 { 9 } else { 2 };
+                let c = if burn > 0.0 && burn < 0.03 && noise(x / 2, y / 2, seed) > 0.72 {
+                    palette::LAMPS + 3
+                } else if c >= palette::LAMPS {
+                    if noise(x / 7, y / 7, seed) > k {
+                        c
+                    } else {
+                        Ramp::Steel.at(4)
+                    }
+                } else if burn > 0.04 && c >= HOUSE_END {
+                    // Soot takes the wall's own light.
+                    Ramp::Concrete.at(i32::from(c % 16) - dark + 3)
+                } else if c >= HOUSE_END {
+                    c - (c % 16).min(dark as u8)
+                } else {
+                    // The livery's ramp runs from bright to dark.
+                    (c + dark as u8).min(HOUSE_END - 1)
+                };
+                out.set(x, y, c);
+            }
+        }
+        out
+    }
+    /// Fills a rectangle.
+    pub fn fill(&mut self, x: i32, y: i32, w: i32, h: i32, c: u8) {
+        for j in y..y + h {
+            for i in x..x + w {
+                self.set(i, j, c);
+            }
+        }
+    }
+    /// Draws the opaque pixels of `o` at (x, y).
+    pub fn paste(&mut self, o: &Picture, x: i32, y: i32) {
+        for j in 0..o.h {
+            for i in 0..o.w {
+                let c = o.get(i, j);
+                if c != 0 {
+                    self.set(x + i, y + j, c);
+                }
+            }
+        }
+    }
+}
+
+/// The side of the squares in which a picture sorts a model's parts.
+const BLOCK: i32 = 8;
+
+/// Where a picture looks at sprite space: its size, the pixel showing the
+/// origin, and a magnification.
+#[derive(Clone, Copy, Debug)]
+pub struct Lens {
+    /// Width in pixels.
+    pub w: i32,
+    /// Height in pixels.
+    pub h: i32,
+    /// The origin's column.
+    pub ox: f32,
+    /// The origin's row.
+    pub oy: f32,
+    /// The magnification.
+    pub zoom: f32,
+    /// Samples per pixel and axis.
+    pub samples: i32,
+}
+
+impl Lens {
+    /// A canvas with the origin at its centre.
+    pub fn centred(w: i32, h: i32) -> Self {
+        Self {
+            w,
+            h,
+            ox: w as f32 / 2.0,
+            oy: h as f32 / 2.0,
+            zoom: 1.0,
+            samples: 2,
+        }
+    }
+
+    /// The ground point seen at a screen point.
+    fn ground(&self, sx: f32, sy: f32) -> V {
+        let (u, v) = (
+            (sx - self.ox) / (30.0 * self.zoom),
+            (sy - self.oy) / (15.0 * self.zoom),
+        );
+        V((u + v) / 2.0, (v - u) / 2.0, 0.0)
+    }
+
+    /// The parts that may show in each block of [`BLOCK`] pixels, row by
+    /// row, seen along `eye`, or cast down along `sun` for a shadow.
+    fn blocks(&self, model: &Model, along: V) -> Vec<Vec<u16>> {
+        let (bw, bh) = (self.w / BLOCK + 1, self.h / BLOCK + 1);
+        let mut out = vec![Vec::new(); (bw * bh) as usize];
+        for (i, (s, _)) in model.parts.iter().enumerate() {
+            let (lo, hi) = s.bounds();
+            let (mut a, mut b) = ((f32::MAX, f32::MAX), (f32::MIN, f32::MIN));
+            for k in 0..8 {
+                let p = V(
+                    if k & 1 == 0 { lo.0 } else { hi.0 },
+                    if k & 2 == 0 { lo.1 } else { hi.1 },
+                    if k & 4 == 0 { lo.2 } else { hi.2 },
+                );
+                let q = p - along.times(p.2 / along.2);
+                let x = self.ox + (q.0 - q.1) * 30.0 * self.zoom;
+                let y = self.oy + (q.0 + q.1) * 15.0 * self.zoom;
+                a = (a.0.min(x), a.1.min(y));
+                b = (b.0.max(x), b.1.max(y));
+            }
+            let cell = |v: f32, n: i32| ((v / BLOCK as f32).floor() as i32).clamp(0, n - 1);
+            for y in cell(a.1 - 1.0, bh)..=cell(b.1 + 1.0, bh) {
+                for x in cell(a.0 - 1.0, bw)..=cell(b.0 + 1.0, bw) {
+                    out[(y * bw + x) as usize].push(i as u16);
+                }
+            }
+        }
+        out
+    }
+
+    /// The model's picture.
+    pub fn body(&self, model: &Model) -> Picture {
+        self.lit(model, 1.0)
+    }
+
+    /// The model's picture with its light scaled by `light`.
+    pub fn lit(&self, model: &Model, light: f32) -> Picture {
+        let (eye, sun) = (eye(), sun());
+        let half = (eye + sun).unit();
+        let mut out = Picture::new(self.w, self.h);
+        let n = self.samples;
+        let (blocks, balls) = (self.blocks(model, eye), model.balls());
+        for y in 0..self.h {
+            for x in 0..self.w {
+                let among = &blocks[(y / BLOCK * (self.w / BLOCK + 1) + x / BLOCK) as usize];
+                if among.is_empty() {
+                    continue;
+                }
+                let (mut sum, mut hits, mut house, mut lamp) = ([0.0f32; 3], 0, 0, None);
+                for j in 0..n {
+                    for i in 0..n {
+                        let at = |p: i32, k: i32| p as f32 + (k as f32 + 0.5) / n as f32;
+                        let from = self.ground(at(x, i), at(y, j)) + eye.times(24.0);
+                        let Some((t, nn, m)) = model.first(among, from, eye.times(-1.0)) else {
+                            continue;
+                        };
+                        let p = from - eye.times(t);
+                        if p.2 < -0.01 {
+                            continue;
+                        }
+                        hits += 1;
+                        if m.glow {
+                            lamp = Some(m.rgb);
+                            sum = [0, 1, 2].map(|k| sum[k] + m.rgb[k]);
+                            continue;
+                        }
+                        let (tone, window) = m.detail(p, nn);
+                        if window {
+                            sum = [sum[0] + 0.98, sum[1] + 0.85, sum[2] + 0.45];
+                            continue;
+                        }
+                        let facing = nn.dot(sun).max(0.0);
+                        let clear =
+                            facing > 0.0 && !model.blocked(&balls, p + nn.times(0.004), sun);
+                        let direct = if clear { facing } else { 0.0 };
+                        let sky = 0.5 + 0.5 * nn.2;
+                        let ground = 1.0 - 0.28 * (-p.2 * 7.0).exp();
+                        let gloss = if clear {
+                            nn.dot(half).max(0.0).powi(24) * 0.14
+                        } else {
+                            0.0
+                        };
+                        let l = (0.30 + 0.20 * sky + 0.70 * direct) * ground * tone * light;
+                        house += i32::from(m.house);
+                        // Shadows lean blue and lit faces warm.
+                        let warm = [l * 1.03, l, l * 0.94 + 0.03];
+                        sum = [0, 1, 2].map(|k| sum[k] + m.rgb[k] * warm[k] + gloss);
+                    }
+                }
+                if hits * 2 < n * n {
+                    continue;
+                }
+                let c = sum.map(|v| v / hits as f32);
+                let i = if house * 2 > hits {
+                    palette::house((c[0] * 0.3 + c[1] * 0.6 + c[2] * 0.1) * 1.05)
+                } else if let Some(l) = lamp {
+                    palette::lamp(l)
+                } else {
+                    palette::nearest(c)
+                };
+                out.set(x, y, i);
+            }
+        }
+        out
+    }
+
+    /// The model's shadow on level ground.
+    pub fn shadow(&self, model: &Model) -> Picture {
+        let sun = sun();
+        let mut out = Picture::new(self.w, self.h);
+        let (blocks, balls) = (self.blocks(model, sun), model.balls());
+        for y in 0..self.h {
+            for x in 0..self.w {
+                if blocks[(y / BLOCK * (self.w / BLOCK + 1) + x / BLOCK) as usize].is_empty() {
+                    continue;
+                }
+                let p = self.ground(x as f32 + 0.5, y as f32 + 0.5);
+                if model.blocked(&balls, p + V(0.0, 0.0, 0.01), sun)
+                    || model.sample(p + V(0.0, 0.0, 0.01)).is_some()
+                {
+                    out.set(x, y, palette::SHADOW);
+                }
+            }
+        }
+        out
+    }
+}
