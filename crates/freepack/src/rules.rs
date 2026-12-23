@@ -3164,7 +3164,7 @@ pub const NAMES: &[(&str, &str)] = &[
     ("KIANVIL", "Anvil"),
     ("KIRATTLE", "Rattler"),
     ("KITHUMP", "Thumper"),
-    ("KICRATE", "Crate Car"),
+    ("KICRATE", "Shift Wagon"),
     ("KIGYRO", "Gyro"),
     ("KITUG", "War Tug"),
     ("KIDREAD", "Ironbreaker"),

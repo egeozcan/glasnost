@@ -12,7 +12,7 @@ use glasnost_fmt::wav::ima_wav;
 use crate::buildings::Civil;
 use crate::palette::Grade;
 use crate::rules::{CIVILS, SIDES};
-use crate::solid::{Lens, Model, Picture, V};
+use crate::solid::{Lens, Model, Picture, V, mat, noise};
 use crate::terrain::Theater;
 use crate::{
     audio, font, fx, infantry, maps, palette, panel, rules, speech, sprite, terrain, text, units,
@@ -30,7 +30,7 @@ const PHASES: usize = 12;
 
 fn building_lens(size: (i32, i32)) -> Lens {
     let n = size.0 + size.1;
-    let mut l = Lens::centred(n * 30 + 60, n * 30 + 220);
+    let mut l = Lens::centred(n * 30 + 260, n * 30 + 220);
     // spec: S-0108 (the canvas centre is the foundation's top corner)
     l.oy = (l.h / 2) as f32;
     l
@@ -86,12 +86,38 @@ pub fn working(side: usize, t: f32) -> Vec<Picture> {
     rules::ROLES
         .iter()
         .map(|(r, _)| {
-            let lens = Lens::centred(224, 260);
+            let lens = Lens::centred(320, 260);
             let mut p = lens.shadow(&r.model(st, 0.0));
             p.paste(&at_work(&lens, &|t| r.model(st, t), t, 7, code), 0, 0);
             p
         })
         .collect()
+}
+
+/// Broken pieces around the foot of a building; `k` is how much is lost.
+fn rubble(m: &mut Model, size: (i32, i32), k: f32, seed: i32) {
+    let (w, h) = (size.0 as f32, size.1 as f32);
+    let n = (k * 9.0 * (w + h)) as i32;
+    for i in 0..n {
+        let q = |j: i32| noise(i, j, seed);
+        // Along the two sides that face the viewer.
+        let at = if q(1) > 0.5 {
+            V(w - 0.06 - 0.30 * q(2), h * q(3), 0.0)
+        } else {
+            V(w * q(3), h - 0.06 - 0.30 * q(2), 0.0)
+        };
+        let r = 0.035 + 0.075 * q(4);
+        let g = 0.20 + 0.32 * q(5);
+        let lump = Model::new()
+            .taper(
+                V(-r, -r, 0.0),
+                V(2.0 * r, 2.0 * r, r * (0.8 + 1.4 * q(6))),
+                [r * 0.7 * q(7), r * 0.7 * q(8), r * 0.5, r * 0.3],
+                mat(g * 1.05, g, g * 0.93),
+            )
+            .yaw(q(9) * 3.0);
+        m.add(&lump.at(at));
+    }
 }
 
 /// A building's sprites: itself, its moving parts, and its rising.
@@ -105,7 +131,13 @@ fn building(
     let at_rest = model(0.0);
     let whole = lens.body(&at_rest);
     let seed = name.bytes().fold(7, |h, b| h * 5 % 9973 + i32::from(b));
-    let (hurt, gone) = (whole.scorched(0.52, seed), whole.scorched(0.72, seed));
+    // Hurt, it stands among its own rubble.
+    let wreck = |k: f32| {
+        let mut m = at_rest.clone();
+        rubble(&mut m, size, k, seed);
+        lens.body(&m).scorched(k, seed)
+    };
+    let (hurt, gone) = (wreck(0.54), wreck(0.74));
     let sprite = sprite::shp_shadowed(
         vec![whole.clone(), hurt, whole, gone],
         vec![lens.shadow(&at_rest); 4],

@@ -548,6 +548,45 @@ impl Model {
         })
     }
 
+    /// How open the space above a surface point is, from 0 to 1: the share of
+    /// a few short feelers that meet nothing.
+    fn open(&self, balls: &[(V, f32)], p: V, n: V) -> f32 {
+        const REACH: f32 = 0.34;
+        let side = if n.2.abs() < 0.9 {
+            V(0.0, 0.0, 1.0)
+        } else {
+            V(1.0, 0.0, 0.0)
+        };
+        let a = side.cross(n).unit();
+        let b = n.cross(a);
+        let from = p + n.times(0.012);
+        let near: Vec<&Shape> = self
+            .parts
+            .iter()
+            .zip(balls)
+            .filter(|(_, (c, r))| (*c - from).len() < r.sqrt() + REACH)
+            .map(|((s, _), _)| s)
+            .collect();
+        let mut free = 0.0;
+        for k in 0..7 {
+            let t = k as f32 * std::f32::consts::TAU / 6.0;
+            let d = if k == 6 {
+                n
+            } else {
+                (n.times(0.62) + a.times(t.cos()) + b.times(t.sin())).unit()
+            };
+            // The ground closes the space below.
+            let floor = if d.2 < 0.0 { -from.2 / d.2 } else { REACH };
+            let way = near
+                .iter()
+                .filter_map(|s| s.hit(from, d))
+                .map(|h| h.0)
+                .fold(floor.min(REACH), f32::min);
+            free += (way / REACH).clamp(0.0, 1.0);
+        }
+        free / 7.0
+    }
+
     /// The smallest box around the model, if it has parts.
     pub fn bounds(&self) -> Option<(V, V)> {
         let all = self.parts.iter().map(|(s, _)| s.bounds());
@@ -727,8 +766,17 @@ impl Picture {
                     + 0.35 * smooth(u / 4.0, v / 4.0, seed + 1)
                     - (1.0 - k);
                 let dark = if burn > 0.04 { 9 } else { 2 };
-                let c = if burn > 0.0 && burn < 0.03 && noise(x / 2, y / 2, seed) > 0.72 {
-                    palette::LAMPS + 3
+                // Where it burnt deepest the skin is gone: a black hole with a
+                // torn bright edge.
+                let c = if burn > 0.20 && c < palette::LAMPS {
+                    Ramp::Earth.at(i32::from(burn < 0.23))
+                } else if burn > 0.185 && c < palette::LAMPS {
+                    // The rim still smoulders in places.
+                    if smooth(u / 9.0, v / 9.0, seed + 4) > 0.62 {
+                        palette::LAMPS + 3
+                    } else {
+                        Ramp::Concrete.at(7)
+                    }
                 } else if c >= palette::LAMPS {
                     if noise(x / 7, y / 7, seed) > k {
                         c
@@ -790,6 +838,9 @@ pub struct Lens {
     /// Samples per pixel and axis.
     pub samples: i32,
 }
+
+/// A lamp seen in a pixel: its colour, how squarely and how brightly.
+type Lit = (Rgb, f32, f32);
 
 impl Lens {
     /// A canvas with the origin at its centre.
@@ -861,6 +912,9 @@ impl Lens {
         let (eye, sun) = (eye(), sun());
         let half = (eye + sun).unit();
         let mut out = Picture::new(self.w, self.h);
+        let area = (self.w * self.h) as usize;
+        let mut depth = vec![f32::MAX; area];
+        let mut flat: Vec<Option<(Rgb, bool, Option<Lit>)>> = vec![None; area];
         let n = self.samples;
         let (blocks, balls) = (self.blocks(model, eye), model.balls());
         let lamps = model.lamps();
@@ -871,7 +925,9 @@ impl Lens {
                     continue;
                 }
                 let (mut sum, mut hits, mut house) = ([0.0f32; 3], 0, 0);
-                let mut lamp: Option<(Rgb, f32, f32)> = None;
+                let mut lamp: Option<Lit> = None;
+                let mut open: Option<f32> = None;
+                let mut deep = 0.0;
                 for j in 0..n {
                     for i in 0..n {
                         let at = |p: i32, k: i32| p as f32 + (k as f32 + 0.5) / n as f32;
@@ -884,6 +940,7 @@ impl Lens {
                             continue;
                         }
                         hits += 1;
+                        deep += t;
                         if m.glow {
                             // Hot in the middle and cooler toward the rim,
                             // with slow swirls.
@@ -906,13 +963,24 @@ impl Lens {
                             facing > 0.0 && !model.blocked(&balls, p + nn.times(0.004), sun);
                         let direct = if clear { facing } else { 0.0 };
                         let sky = 0.5 + 0.5 * nn.2;
-                        let ground = 1.0 - 0.28 * (-p.2 * 7.0).exp();
+                        let ground = 1.0 - 0.22 * (-p.2 * 7.0).exp();
+                        let open = *open.get_or_insert_with(|| model.open(&balls, p, nn));
+                        // Weather: broad stains and streaks down the walls.
+                        let along = p.0 * -nn.1 + p.1 * nn.0;
+                        let stain = if nn.2 > 0.7 {
+                            smooth(p.0 / 0.23 + 40.0, p.1 / 0.23 + 40.0, 51)
+                        } else {
+                            smooth(along / 0.07 + 40.0, p.2 / 0.5 + 40.0, 52)
+                        };
+                        let tone = tone * (0.93 + 0.14 * stain);
                         let gloss = if clear {
                             nn.dot(half).max(0.0).powi(24) * 0.14
                         } else {
                             0.0
                         };
-                        let l = (0.30 + 0.20 * sky + 0.70 * direct) * ground * tone * light;
+                        let round = (0.33 + 0.22 * sky) * (0.36 + 0.64 * open);
+                        let l =
+                            (round + 0.72 * direct * (0.80 + 0.20 * open)) * ground * tone * light;
                         house += i32::from(m.house);
                         // Shadows lean blue and lit faces warm.
                         let warm = [l * 1.03, l, l * 0.94 + 0.03];
@@ -926,7 +994,44 @@ impl Lens {
                     continue;
                 }
                 let c = sum.map(|v| v / hits as f32);
-                let i = if house * 2 > hits {
+                let at = (y * self.w + x) as usize;
+                depth[at] = deep / hits as f32;
+                flat[at] = Some((c, house * 2 > hits, lamp));
+            }
+        }
+        // Edges as a painter would touch them up: light along the tops, a dark
+        // line where one part passes in front of another.
+        let see = |x: i32, y: i32| {
+            if (0..self.w).contains(&x) && (0..self.h).contains(&y) {
+                depth[(y * self.w + x) as usize]
+            } else {
+                f32::MAX
+            }
+        };
+        for y in 0..self.h {
+            for x in 0..self.w {
+                let Some((c, house, lamp)) = flat[(y * self.w + x) as usize] else {
+                    continue;
+                };
+                let d = see(x, y);
+                let gap = 0.16 / self.zoom.max(0.4);
+                let up = see(x, y - 1) - d > gap;
+                let left = see(x - 1, y) - d > gap;
+                let under = d - see(x, y + 1) > gap || d - see(x + 1, y) > gap;
+                let foot = see(x, y + 1) == f32::MAX;
+                let k = if under {
+                    0.70
+                } else if up {
+                    1.16
+                } else if left {
+                    1.07
+                } else if foot {
+                    0.80
+                } else {
+                    1.0
+                };
+                let c = c.map(|v| v * k);
+                let i = if house {
                     palette::house((c[0] * 0.3 + c[1] * 0.6 + c[2] * 0.1) * 1.05)
                 } else if let Some(l) = lamp {
                     palette::burning(l.0, l.1 / l.2)

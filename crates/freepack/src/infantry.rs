@@ -18,7 +18,9 @@ const STEEL: Mat = mat(0.46, 0.47, 0.50);
 const EMBER: Mat = glow(1.0, 0.38, 0.08);
 const SAFETY: Mat = mat(0.98, 0.78, 0.12);
 const SKIN: Mat = mat(0.78, 0.56, 0.42);
-const ROBE: Mat = mat(0.42, 0.23, 0.50);
+const ROBE: Mat = mat(0.34, 0.20, 0.52);
+const OCHRE: Mat = mat(0.80, 0.58, 0.20);
+const TAN: Mat = mat(0.74, 0.55, 0.34);
 const BONE: Mat = mat(0.88, 0.80, 0.60);
 const LEAF: Mat = mat(0.26, 0.55, 0.26);
 const SAP: Mat = glow(0.45, 1.0, 0.30);
@@ -66,13 +68,22 @@ const STAND: Pose = Pose {
 struct Rig<'a> {
     m: &'a mut Model,
     pose: Pose,
+    /// How broad the figure is; 1 is an ordinary build.
+    girth: f32,
+    /// How far the shoulders and head hang forward.
+    stoop: f32,
 }
 
 impl Rig<'_> {
     /// A body point: bent at the knees, twisted, then pitched on the feet.
     fn p(&self, v: V) -> V {
         let k = 1.0 - 0.28 * self.pose.crouch;
-        let mut q = V(v.0, v.1, v.2 * k);
+        let over = (v.2 - 0.46).max(0.0);
+        let mut q = V(
+            v.0 + self.stoop * over,
+            v.1 * self.girth,
+            (v.2 - 0.5 * self.stoop * self.stoop * over) * k,
+        );
         if v.2 > 0.45 {
             q = q.yaw(self.pose.twist);
         }
@@ -84,22 +95,23 @@ impl Rig<'_> {
 
     fn rod(&mut self, a: V, b: V, r: f32, m: Mat) {
         let (a, b) = (self.p(a), self.p(b));
-        self.m.rod(a, b, r, m);
+        self.m.rod(a, b, r * self.girth, m);
     }
 
     fn cone(&mut self, a: V, b: V, r0: f32, r1: f32, m: Mat) {
         let (a, b) = (self.p(a), self.p(b));
-        self.m.cone(a, b, r0, r1, m);
+        self.m.cone(a, b, r0 * self.girth, r1 * self.girth, m);
     }
 
     fn ball(&mut self, c: V, r: f32, m: Mat) {
         let c = self.p(c);
+        let r = r * self.girth;
         self.m.ball(c, V(r, r, r), m);
     }
 
     fn limb(&mut self, points: &[V], r0: f32, r1: f32, m: Mat) {
         let points: Vec<V> = points.iter().map(|&v| self.p(v)).collect();
-        limb(self.m, &points, r0, r1, m);
+        limb(self.m, &points, r0 * self.girth, r1 * self.girth, m);
     }
 
     /// Two legs in trousers `m` and boots `b`.
@@ -107,8 +119,8 @@ impl Rig<'_> {
         for s in [-1.0, 1.0] {
             let u = self.pose.stride * s;
             let hip = V(0.0, 0.085 * s, 0.46);
-            let knee = V(u * 0.16 + 0.04, 0.095 * s, 0.24);
-            let foot = V(u * 0.24, 0.095 * s, 0.05 + 0.07 * (-u).max(0.0));
+            let knee = V(u * 0.20 + 0.05, 0.095 * s, 0.25);
+            let foot = V(u * 0.33, 0.095 * s, 0.05 + 0.08 * (-u).max(0.0));
             self.limb(&[hip, knee, foot], r, r * 0.8, m);
             self.limb(&[foot, foot + V(0.08, 0.0, -0.01)], r * 0.95, r * 0.8, b);
         }
@@ -118,7 +130,10 @@ impl Rig<'_> {
     fn arms(&mut self, r: f32, m: Mat, hand: Mat) -> (V, V) {
         let (sr, sl) = (V(0.0, -0.18, 0.74), V(0.0, 0.18, 0.74));
         let (hr, hl) = match self.pose.arms {
-            Arms::Carry => (V(0.13, -0.14, 0.50), V(0.20, 0.08, 0.58)),
+            Arms::Carry => {
+                let u = 0.07 * self.pose.stride;
+                (V(0.13 + u, -0.14, 0.50), V(0.20 + u, 0.08 + 0.5 * u, 0.58))
+            }
             Arms::Aim(k) => (V(0.14 - k, -0.10, 0.70), V(0.32 - k, 0.02, 0.71)),
             Arms::Up(t) => (
                 V(0.04, -0.24 - 0.05 * t, 1.10),
@@ -167,6 +182,17 @@ fn figure(id: &str, pose: Pose) -> Model {
     let mut g = Rig {
         m: &mut model,
         pose,
+        // Slim Compact, broad Combine, bent Choir.
+        girth: match &id[..2] {
+            "ME" => 0.95,
+            "KI" => 1.13,
+            _ => 1.0,
+        },
+        stoop: match id {
+            "VCSPIT" => 0.55,
+            "VCACOLY" | "VCGRAFT" => 0.30,
+            _ => 0.0,
+        },
     };
     let v = |x: f32, y: f32, z: f32| V(x, y, z);
     // A round Compact helmet with its glowing visor.
@@ -298,22 +324,23 @@ fn figure(id: &str, pose: Pose) -> Model {
             g.flash(e + d.times(0.2), d, CYAN);
         }
         "KISTOKE" => {
-            g.legs(0.080, SOOT, SOOT);
-            g.cone(v(0.0, 0.0, 0.34), v(0.0, 0.0, 0.80), 0.18, 0.165, COAT);
-            g.rod(v(0.0, 0.0, 0.50), v(0.0, 0.0, 0.56), 0.182, SOOT);
+            g.legs(0.080, COAT, SOOT);
+            g.cone(v(0.0, 0.0, 0.32), v(0.0, 0.0, 0.80), 0.185, 0.165, TAN);
+            g.rod(v(0.0, 0.0, 0.50), v(0.0, 0.0, 0.56), 0.187, SOOT);
             hard_hat(&mut g, HOUSE);
             for s in [-1.0, 1.0] {
                 g.ball(v(0.0, 0.18 * s, 0.79), 0.075, HOUSE);
             }
-            let (r, _) = g.arms(0.065, COAT, SOOT);
+            let (r, _) = g.arms(0.065, TAN, SOOT);
             let e = r + d.times(0.44);
             g.rod(r - d.times(0.22), r, 0.05, COAT);
             g.rod(r, e, 0.048, SOOT);
             g.flash(e, d, EMBER);
         }
         "KIBOIL" => {
-            g.legs(0.085, COAT, SOOT);
-            g.cone(v(0.0, 0.0, 0.38), v(0.0, 0.0, 0.80), 0.18, 0.17, COAT);
+            g.legs(0.085, SOOT, SOOT);
+            g.cone(v(0.0, 0.0, 0.38), v(0.0, 0.0, 0.80), 0.18, 0.17, SOOT);
+            g.rod(v(0.02, 0.0, 0.66), v(0.02, 0.0, 0.76), 0.175, STEEL);
             g.rod(v(0.0, 0.0, 0.52), v(0.0, 0.0, 0.62), 0.19, HOUSE);
             hard_hat(&mut g, STEEL);
             g.arms(0.070, COAT, SOOT);
@@ -344,7 +371,16 @@ fn figure(id: &str, pose: Pose) -> Model {
             g.legs(0.075, mat(0.24, 0.32, 0.45), SOOT);
             g.cone(v(0.0, 0.0, 0.42), v(0.0, 0.0, 0.80), 0.155, 0.16, SAFETY);
             g.rod(v(0.0, 0.0, 0.60), v(0.0, 0.0, 0.68), 0.168, HOUSE);
+            // A scorched leather apron, a toolbox and a smoking brazier on
+            // the back: a man of the works, not of the town.
+            g.cone(v(0.07, 0.0, 0.26), v(0.05, 0.0, 0.66), 0.15, 0.13, COAT);
+            g.rod(v(-0.21, 0.0, 0.46), v(-0.21, 0.0, 0.74), 0.125, SOOT);
+            g.rod(v(-0.21, 0.0, 0.73), v(-0.21, 0.0, 0.76), 0.095, EMBER);
+            g.rod(v(-0.27, 0.06, 0.74), v(-0.27, 0.06, 1.02), 0.035, STEEL);
             hard_hat(&mut g, SAFETY);
+            for s in [-1.0, 1.0] {
+                g.ball(v(0.11, 0.05 * s, 0.925), 0.036, EMBER);
+            }
             let (r, _) = g.arms(0.060, SAFETY, SOOT);
             // A wrench as long as the fitter.
             let d = if matches!(pose.arms, Arms::Up(_)) {
@@ -434,9 +470,9 @@ fn figure(id: &str, pose: Pose) -> Model {
         "VCACOLY" => {
             // A soldier of the Choir: bare green legs under a short mantle,
             // bone ribs over the chest, a thorn lance held level.
-            g.legs(0.070, LEAF, BONE);
-            g.cone(v(0.0, 0.0, 0.42), v(0.0, 0.0, 0.80), 0.19, 0.15, HOUSE);
-            ribs(&mut g, 0.17);
+            g.legs(0.056, LEAF, BONE);
+            g.cone(v(0.0, 0.0, 0.42), v(0.0, 0.0, 0.80), 0.145, 0.125, HOUSE);
+            ribs(&mut g, 0.135);
             g.ball(v(0.0, 0.0, 0.92), 0.130, ROBE);
             g.cone(v(-0.04, 0.0, 0.96), v(-0.20, 0.0, 1.10), 0.10, 0.015, ROBE);
             g.ball(v(0.09, 0.0, 0.92), 0.060, SAP);
@@ -472,7 +508,10 @@ fn figure(id: &str, pose: Pose) -> Model {
             };
             let d = v(1.0 - up * 0.6, 0.0, up).unit();
             let c = v(-0.12, 0.0, 0.78);
-            g.ball(c, 0.17, HOUSE);
+            g.ball(c, 0.25, HOUSE);
+            for s in [-1.0, 1.0] {
+                g.ball(c + v(-0.06, 0.19 * s, -0.03), 0.105, SAP);
+            }
             g.cone(c, c + d.times(0.50), 0.13, 0.09, HOUSE);
             for i in 0..5 {
                 let a = i as f32 * 1.2566;
@@ -488,22 +527,32 @@ fn figure(id: &str, pose: Pose) -> Model {
             // A gardener under a toadstool cap: apron of leaves, ribs, a
             // satchel of cuttings and a long grafting hook.
             g.legs(0.060, LEAF, BONE);
-            g.cone(v(0.0, 0.0, 0.40), v(0.0, 0.0, 0.84), 0.16, 0.11, ROBE);
+            g.cone(v(0.0, 0.0, 0.40), v(0.0, 0.0, 0.84), 0.17, 0.13, OCHRE);
             ribs(&mut g, 0.15);
             let c = g.p(v(0.0, 0.0, 0.93));
-            g.m.ball(c, V(0.25, 0.25, 0.15), HOUSE);
+            g.m.ball(c, V(0.21, 0.21, 0.14), HOUSE);
             for i in 0..5 {
                 let a = i as f32 * 1.2566;
                 g.ball(v(0.16 * a.cos(), 0.16 * a.sin(), 1.02), 0.042, BONE);
             }
             g.ball(v(0.09, 0.0, 0.83), 0.055, SAP);
             // The satchel.
-            g.ball(v(-0.10, 0.20, 0.50), 0.12, SAFETY_LEAF);
+            g.ball(v(-0.12, 0.23, 0.48), 0.15, SAFETY_LEAF);
+            g.limb(
+                &[
+                    v(-0.10, 0.20, 0.58),
+                    v(0.10, 0.0, 0.76),
+                    v(0.0, -0.15, 0.82),
+                ],
+                0.03,
+                0.03,
+                SAFETY_LEAF,
+            );
             for k in 0..3 {
                 let y = 0.14 + 0.06 * k as f32;
                 g.rod(v(-0.10, y, 0.56), v(-0.13, y, 0.74), 0.022, SAP);
             }
-            let (r, _) = g.arms(0.050, ROBE, BONE);
+            let (r, _) = g.arms(0.050, OCHRE, BONE);
             let d = if matches!(pose.arms, Arms::Up(_)) {
                 d
             } else {
@@ -514,12 +563,12 @@ fn figure(id: &str, pose: Pose) -> Model {
             g.limb(
                 &[
                     e,
-                    e + v(0.10, 0.0, 0.12),
-                    e + v(0.24, 0.0, 0.10),
-                    e + v(0.27, 0.0, -0.05),
+                    e + v(0.10, 0.0, 0.15),
+                    e + v(0.30, 0.0, 0.13),
+                    e + v(0.36, 0.0, -0.08),
                 ],
-                0.042,
-                0.02,
+                0.058,
+                0.026,
                 STEEL,
             );
         }
@@ -695,6 +744,8 @@ fn height(id: &str) -> f32 {
         "MEAUREL" | "VCCANTOR" => 0.80,
         "KIFOREM" => 0.84,
         "MEAEGIS" | "KIBURN" => 0.76,
+        _ if id.starts_with("ME") => 0.75,
+        _ if id.starts_with("KI") => 0.70,
         _ => 0.72,
     }
 }
@@ -716,13 +767,69 @@ fn walk(t: f32) -> Pose {
     }
 }
 
+/// How the people of each side fidget and fall in their own way.
+fn manner(id: &str, key: &str, t: f32, pose: Pose) -> Pose {
+    let a = t * std::f32::consts::TAU;
+    let rise = (t * std::f32::consts::PI).sin();
+    match (&id[..2], key) {
+        // Raise the weapon and look along it.
+        ("ME", "Idle2") => Pose {
+            arms: Arms::Aim(0.0),
+            twist: 0.5 * a.sin(),
+            crouch: 0.0,
+            pitch: 0.0,
+            ..pose
+        },
+        // Stamp warm.
+        ("KI", "Idle1") => Pose {
+            stride: 0.5 * (2.0 * a).sin(),
+            crouch: 0.2 * (2.0 * a).sin().abs(),
+            twist: 0.15 * (2.0 * a).sin(),
+            ..pose
+        },
+        // Sway in a trance, then raise the arms.
+        ("VC", "Idle1") => Pose {
+            twist: 0.45 * a.sin(),
+            pitch: 0.14 * (a * 2.0).sin(),
+            ..pose
+        },
+        ("VC", "Idle2") => Pose {
+            arms: if rise > 0.4 {
+                Arms::Up((a * 2.0).sin())
+            } else {
+                Arms::Carry
+            },
+            crouch: 0.0,
+            pitch: -0.18 * rise,
+            ..pose
+        },
+        // Sink to the knees first, then topple.
+        ("KI", "Die1") => Pose {
+            crouch: (t * 3.0).min(1.0),
+            pitch: LIE * ((t - 0.35) * 2.2).clamp(0.0, 1.0).powf(1.6),
+            arms: Arms::Carry,
+            ..pose
+        },
+        // Spin down.
+        ("VC", "Die2") => Pose {
+            twist: 5.0 * t * (1.0 - 0.5 * t),
+            ..pose
+        },
+        _ => pose,
+    }
+}
+
 /// The blocks in file order.
 const BLOCKS: [Block; 16] = [
     ("Ready", 1, true, |_| STAND),
     ("Walk", 8, true, walk),
     ("FireUp", 6, true, |t| Pose {
         arms: Arms::Aim(0.10 * (1.0 - t) * f32::from(u8::from(t > 0.1))),
-        crouch: 0.15,
+        // One foot ahead, the weight behind the shot.
+        crouch: 0.22,
+        stride: 0.55,
+        pitch: 0.09 - 0.12 * (1.0 - t) * f32::from(u8::from(t > 0.1)),
+        twist: 0.16,
         flash: t < 0.34,
         ..STAND
     }),
@@ -842,7 +949,7 @@ pub fn sequence() -> Vec<(String, String)> {
     out
 }
 
-const W: i32 = 72;
+const W: i32 = 120;
 const H: i32 = 96;
 
 /// Turns a figure built ahead of +x to face the block `g`.
@@ -855,8 +962,11 @@ fn turned(m: &Model, g: usize) -> Model {
 fn views(id: &str) -> Vec<Model> {
     let k = height(id);
     let mut out = Vec::new();
-    for (_, n, sides, pose) in BLOCKS {
-        let stage = |i: usize| figure(id, pose(i as f32 / n as f32)).scale(k);
+    for (key, n, sides, pose) in BLOCKS {
+        let stage = |i: usize| {
+            let t = i as f32 / n as f32;
+            figure(id, manner(id, key, t, pose(t))).scale(k)
+        };
         for g in if sides { 0..8 } else { 0..1 } {
             // One-sided blocks face the viewer.
             let g = if sides { g } else { 4 };

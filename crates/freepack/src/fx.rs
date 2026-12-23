@@ -155,24 +155,24 @@ fn chips(ramp: Ramp, n: i32, frames: usize, seed: i32) -> Vec<Picture> {
     (0..frames)
         .map(|f| {
             let t = (f as f32 + 0.6) / frames as f32;
-            let mut p = paint(24, 24, |x, y| {
+            let mut p = paint(44, 44, |x, y| {
                 let d =
-                    ((x / 6.5).powi(2) + ((y + 3.0 * t) / 4.5).powi(2)).sqrt() / (0.35 + 0.8 * t);
+                    ((x / 12.0).powi(2) + ((y + 7.0 * t) / 8.5).powi(2)).sqrt() / (0.35 + 0.8 * t);
                 let v = (1.0 - d) * (1.0 - t)
-                    - 0.35 * (1.0 - smooth(x / 2.5 + 40.0, y / 2.5 + 40.0, seed));
-                (v > 0.0).then_some(Dot::Tone(Ramp::Concrete, 0.45 + v * 0.7))
+                    - 0.30 * (1.0 - smooth(x / 3.0 + 40.0, y / 3.0 + 40.0, seed));
+                (v > 0.0).then_some(Dot::Tone(ramp, 0.50 + v * 0.7))
             });
             for i in 0..n {
-                let (a, s) = (noise(i, seed, 1) * PI, 5.0 + 7.0 * noise(i, seed, 2));
+                let (a, s) = (noise(i, seed, 1) * PI, 8.0 + 11.0 * noise(i, seed, 2));
                 let (x, y) = (
-                    12.0 + a.cos() * s * t,
-                    13.0 - a.sin() * s * t * 1.5 + 9.0 * t * t,
+                    22.0 + a.cos() * s * t,
+                    23.0 - a.sin() * s * t * 1.5 + 15.0 * t * t,
                 );
-                p.set(
-                    x as i32,
-                    y as i32,
-                    index(Dot::Tone(ramp, 1.0 - 0.5 * t), 0, 0),
-                );
+                let c = index(Dot::Tone(ramp, 1.0 - 0.5 * t), 0, 0);
+                p.set(x as i32, y as i32, c);
+                if i % 2 == 0 && t < 0.6 {
+                    p.set(x as i32 + 1, y as i32, c);
+                }
             }
             p
         })
@@ -203,6 +203,28 @@ fn crook(
             a.1 + (b.1 - a.1) * t + ny * bend,
         );
         let (x, y) = (x as i32, y as i32);
+        if wild > 30.0 {
+            // A great bolt: a white core two pixels wide in a wide halo.
+            for j in -4..=4i32 {
+                for i in -5..=6i32 {
+                    let d = ((i * i + j * j) as f32).sqrt();
+                    if d < 4.6 && p.get(x + i, y + j) == 0 {
+                        let v = 1.0 - d / 4.6;
+                        if d < 2.5 || noise(x + i, y + j, seed) < v * 1.9 {
+                            let c = index(Dot::Tone(Ramp::Teal, 0.22 + 0.85 * v), x, y);
+                            p.set(x + i, y + j, c);
+                        }
+                    }
+                }
+            }
+            for (i, j) in [(-1, 0), (0, 0), (1, 0), (2, 0), (0, 1), (1, 1)] {
+                let edge = i == -1 || i == 2;
+                if !(edge && p.get(x + i, y + j) == LAMPS + core) {
+                    p.set(x + i, y + j, LAMPS + if edge { 8 } else { core });
+                }
+            }
+            continue;
+        }
         if let Some(r) = rim {
             for (i, j) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
                 if p.get(x + i, y + j) == 0 {
@@ -268,7 +290,15 @@ fn splat(r: f32, frames: usize, ramp: Ramp, seed: i32) -> Vec<Picture> {
                             - r * 1.5 * (0.5 + noise(i, seed, 3)) * t * (1.0 - t),
                     );
                     let rad = r * (0.13 + 0.16 * noise(i, seed, 4)) * (1.0 - 0.75 * t).max(0.1);
-                    let d = 1.0 - ((x - px).powi(2) + (y - py).powi(2)) / (rad * rad);
+                    // Drops stretch along their flight and wobble.
+                    let (c, z) = (a.cos(), a.sin() * 0.55 - 0.9 * (1.0 - 2.0 * t));
+                    let l = (c * c + z * z).sqrt().max(0.1);
+                    let (c, z) = (c / l, z / l);
+                    let along = (x - px) * c + (y - py) * z;
+                    let across = (y - py) * c - (x - px) * z;
+                    let long = 1.0 + 1.3 * noise(i, seed, 5) * (1.0 - t);
+                    let rad = rad * (0.75 + 0.55 * smooth(x / 3.0 + 20.0, y / 3.0 + 20.0, seed));
+                    let d = 1.0 - ((along / long).powi(2) + (across * 1.15).powi(2)) / (rad * rad);
                     if d > v {
                         v = d;
                         top = ((x - px) * 0.5 - (y - py)) / rad;
@@ -281,9 +311,24 @@ fn splat(r: f32, frames: usize, ramp: Ramp, seed: i32) -> Vec<Picture> {
                     - 0.7 * (1.0 - smooth(x / 4.0 + 30.0, y / 4.0 + 30.0, seed))
                     - (t - 0.5).max(0.0) * 1.6;
                 if v > 0.0 {
-                    Some(Dot::Tone(ramp, 0.55 + 0.40 * top))
+                    // Wet drops: a highlight, a bright body and a dark skin.
+                    Some(if ramp != Ramp::Grass {
+                        Dot::Tone(ramp, 0.55 + 0.40 * top)
+                    } else if top > 0.45 && t < 0.7 {
+                        Dot::Lamp(1)
+                    } else if v > 0.35 && t < 0.8 {
+                        Dot::Lamp(6)
+                    } else if v > 0.12 {
+                        Dot::Lamp(7)
+                    } else {
+                        Dot::Tone(ramp, 0.30)
+                    })
                 } else if pool > 0.0 {
-                    Some(Dot::Tone(ramp, 0.34 + 0.5 * pool.min(0.8)))
+                    Some(if ramp == Ramp::Grass && pool > 0.45 && t < 0.6 {
+                        Dot::Lamp(7)
+                    } else {
+                        Dot::Tone(ramp, 0.34 + 0.5 * pool.min(0.8))
+                    })
                 } else {
                     None
                 }
@@ -308,7 +353,9 @@ fn fire(w: f32, h: f32, frames: usize, seed: i32) -> Vec<Picture> {
                 let n = one(t) * (1.0 - t) + one(t - 1.0) * t;
                 let sway = (up * 4.0 + t * TAU).sin() * 0.10 * up;
                 let side = (x / w - sway).abs() / (1.0 - 0.75 * up.max(0.0)).max(0.1);
-                let v = 1.15 - side * 1.55 - up * 0.85 + (n - 0.5) * 1.7;
+                // The foot is round, as on uneven ground.
+                let foot = ((0.14 - up) / 0.19).max(0.0).powi(2) * (0.35 + 1.4 * side);
+                let v = 1.15 - side * 1.55 - up * 0.85 + (n - 0.5) * 1.7 - foot;
                 if v > 0.95 {
                     Some(Dot::Lamp(1))
                 } else if v > 0.18 {
@@ -381,9 +428,8 @@ pub fn plume(on: &mut Picture, x: f32, y: f32, strength: f32, t: f32, seed: i32,
                 let (px, py) = (cx as i32 + dx, cy as i32 + dy);
                 let d = ((dx * dx + dy * dy) as f32).sqrt() / r;
                 let edge = d + 0.55 * (wisps(px as f32, py as f32, 4.0, seed + i) - 0.5);
-                // It thins out in a fixed screen of dots.
-                let screen = [0.1, 0.6, 0.85, 0.35][((px & 1) + 2 * (py & 1)) as usize];
-                if edge < 0.92 && screen < 1.45 * (1.0 - a) {
+                // It frays from the rim inward as it thins out.
+                if edge < 0.95 - 0.80 * a * a {
                     let light = base + 0.22 * a + 0.20 * (-(dy as f32) - dx as f32 * 0.4) / r;
                     on.set(px, py, index(Dot::Tone(ramp, light), px, py));
                 }
@@ -487,7 +533,7 @@ fn mushroom(frames: usize) -> Vec<Picture> {
     (0..frames)
         .map(|f| {
             let t = f as f32 / (frames - 1) as f32;
-            paint(280, 330, |x, y| {
+            paint(296, 400, |x, y| {
                 let up = 1.0 - (1.0 - t).powf(2.4);
                 let foot = 40.0;
                 let top = foot - 60.0 - 105.0 * up;
@@ -551,19 +597,44 @@ fn cloud(seed: i32) -> Vec<Picture> {
             let t = f as f32 / frames as f32;
             let on = (t * 5.0).min(1.0) * ((1.0 - t) * 5.0).min(1.0);
             let spark = noise(f, seed, 8) > 0.62;
-            paint(190, 110, |x, y| {
-                let n = wisps(x + 12.0 * t, y, 15.0, seed);
-                let v =
-                    1.0 - ((x / 90.0).powi(2) + (y / 45.0).powi(2)) - 0.95 * (1.0 - n) - (1.0 - on);
-                if v <= -0.12 {
+            paint(230, 140, |x, y| {
+                // Heaped lobes with a flat dark base.
+                let mut v = -1.0f32;
+                let mut top = 0.0f32;
+                for i in 0..9 {
+                    let q = |k: i32| noise(i, k, seed + 3);
+                    let (cx, cy) = (
+                        (i as f32 - 4.0) * 21.0 + 10.0 * (q(1) - 0.5),
+                        14.0 - 26.0 * q(2) * (1.0 - ((i as f32 - 4.0) / 5.0).abs()),
+                    );
+                    let r = 23.0 + 15.0 * q(3);
+                    let e = 1.0 - (((x - cx) / r).powi(2) + ((y - cy) / (r * 0.78)).powi(2)).sqrt();
+                    if e > v {
+                        v = e;
+                        top = (-(y - cy) * 0.9 + (cx - x) * 0.35) / r;
+                    }
+                }
+                let n = wisps(x + 12.0 * t, y, 9.0, seed);
+                let base = ((y - 24.0) / 16.0).max(0.0);
+                let v = v - 0.42 * (1.0 - n) - 0.8 * base * base - 1.1 * (1.0 - on) + 0.12;
+                if v <= 0.0 {
                     return None;
                 }
-                let glow =
-                    spark && ((x - 20.0).powi(2) + (y * 1.6).powi(2)).sqrt() < 46.0 * n + 8.0;
-                Some(if glow {
-                    Dot::Tone(Ramp::Teal, 0.65 + 0.5 * (n - 0.3))
+                let core = ((x - 20.0).powi(2) + ((y - 6.0) * 1.5).powi(2)).sqrt();
+                let glow = if spark {
+                    (1.15 - core / 62.0 + 0.7 * (n - 0.5)).max(0.0)
                 } else {
-                    Dot::Tone(Ramp::Steel, 0.16 + 0.55 * (n - 0.25) - 0.0035 * y)
+                    0.0
+                };
+                Some(if glow > 0.80 {
+                    Dot::Lamp(if glow > 0.98 { 0 } else { 8 })
+                } else if glow > 0.38 {
+                    Dot::Tone(Ramp::Teal, 0.10 + 0.85 * glow)
+                } else {
+                    Dot::Tone(
+                        Ramp::Steel,
+                        0.20 + 0.20 * top + 0.42 * (n - 0.4) + 0.3 * glow,
+                    )
                 })
             })
         })
@@ -900,28 +971,28 @@ pub fn frames(name: &str) -> Vec<Picture> {
             v.extend(smoke(14.0, 6, Ramp::Grey, 0.28, 6));
             v
         }
-        "PIFF" => chips(Ramp::Sand, 5, 6, 1),
-        "PIFF2" => chips(Ramp::Concrete, 7, 6, 9),
-        "PIFFC" => chips(Ramp::Teal, 6, 6, 5),
-        "PIFFG" => chips(Ramp::Grass, 6, 6, 6),
+        "PIFF" => chips(Ramp::Sand, 10, 6, 1),
+        "PIFF2" => chips(Ramp::Concrete, 13, 6, 9),
+        "PIFFC" => chips(Ramp::Teal, 11, 6, 5),
+        "PIFFG" => chips(Ramp::Grass, 11, 6, 6),
         "ZAPS" => blast(10.0, 9, 41, FROST),
         "ZAPM" => blast(16.0, 11, 47, FROST),
         "ZAPL" => blast(34.0, 15, 53, FROST),
         "ZAPG" => zap(17.0, 9, Ramp::Leaf, 6, 8),
         "SPLATS" => splat(13.0, 11, Ramp::Grass, 3),
         "SPLATL" => splat(34.0, 16, Ramp::Grass, 14),
-        "FLASHO" => flash(8.0, 3, Ramp::Fire, 1, 1),
-        "FLASHB" => flash(17.0, 5, Ramp::Fire, 2, 2),
-        "FLASHC" => flash(9.0, 3, Ramp::Teal, 8, 1),
-        "FLASHX" => flash(15.0, 5, Ramp::Teal, 8, 4),
+        "FLASHO" => flash(12.0, 3, Ramp::Fire, 1, 1),
+        "FLASHB" => flash(22.0, 5, Ramp::Fire, 2, 2),
+        "FLASHC" => flash(13.0, 3, Ramp::Teal, 8, 1),
+        "FLASHX" => flash(20.0, 5, Ramp::Teal, 8, 4),
         "DRIP" => drip(7),
-        "FLASHG" => flash(7.0, 3, Ramp::Grass, 6, 1),
+        "FLASHG" => flash(12.0, 3, Ramp::Grass, 6, 1),
         "FIRE1" => fire(7.0, 17.0, 12, 1),
         "FIRE2" => fire(12.0, 28.0, 14, 2),
         "FIRE3" => fire(18.0, 40.0, 16, 3),
-        "SMOKE1" => smoke(11.0, 14, Ramp::Grey, 0.38, 2),
-        "SGRYSMK1" => smoke(9.0, 12, Ramp::Grey, 0.50, 3),
-        "TRAIL" => smoke(6.0, 9, Ramp::Concrete, 0.55, 4),
+        "SMOKE1" => smoke(17.0, 14, Ramp::Grey, 0.38, 2),
+        "SGRYSMK1" => smoke(14.0, 12, Ramp::Grey, 0.50, 3),
+        "TRAIL" => smoke(10.0, 9, Ramp::Concrete, 0.55, 4),
         "SPLASH1" => splash(11.0, 11, 1),
         "SPLASH2" => splash(20.0, 14, 2),
         "WAKE" => ring(24.0, 11, Ramp::Snow, true, 2.6),
@@ -967,7 +1038,7 @@ pub fn frames(name: &str) -> Vec<Picture> {
                         mat(0.85, 0.85, 0.8),
                     );
                 }
-                lump(&m, 64, 84, 1.0)
+                lump(&m, 72, 140, 1.0)
             })
             .collect(),
         "PSYLINK" => (0..12)
@@ -1001,9 +1072,22 @@ pub fn frames(name: &str) -> Vec<Picture> {
         "NUKEBALL" => (0..10)
             .map(|f| {
                 let r = 14.0 + 9.0 * f as f32;
-                paint(220, 220, |x, y| {
-                    let d = (x * x + y * y).sqrt() / r;
-                    (d < 1.0).then_some(if d < 0.7 { Dot::Lamp(0) } else { Dot::Lamp(1) })
+                paint(260, 260, |x, y| {
+                    // White inside, cooling outward, with long soft rays.
+                    let a = y.atan2(x) / TAU;
+                    let ray = smooth(a * 22.0 + 60.0, f as f32 * 0.4 + 9.0, 5);
+                    let d = (x * x + y * y).sqrt() / (r * (0.86 + 0.42 * ray));
+                    let grain = noise(x as i32 + 500, y as i32 + 500, 6 + f) * 0.16;
+                    let v = 1.0 - d + grain;
+                    if d >= 1.0 {
+                        None
+                    } else if v > 0.52 {
+                        Some(Dot::Lamp(0))
+                    } else if v > 0.36 {
+                        Some(Dot::Lamp(1))
+                    } else {
+                        (v > 0.13 || grain > 0.07).then_some(Dot::Tone(Ramp::Fire, 0.42 + 1.5 * v))
+                    }
                 })
             })
             .collect(),

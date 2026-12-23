@@ -76,10 +76,10 @@ impl Style {
     pub fn look(self) -> Look {
         match self {
             Style::Meridian => Look {
-                wall: mat(0.86, 0.87, 0.86).with(Pattern::Panels(0.31)),
-                roof: mat(0.46, 0.60, 0.72).with(Pattern::Panels(0.24)),
+                wall: mat(0.95, 0.97, 0.98).with(Pattern::Panels(0.27)),
+                roof: mat(0.15, 0.35, 0.53).with(Pattern::Panels(0.24)),
                 trim: mat(0.50, 0.55, 0.60),
-                floor: mat(0.66, 0.67, 0.66).with(Pattern::Panels(0.5)),
+                floor: mat(0.66, 0.71, 0.75).with(Pattern::Panels(0.33)),
                 light: glow(0.35, 1.0, 0.95),
                 dark: mat(0.10, 0.13, 0.18),
             },
@@ -92,7 +92,7 @@ impl Style {
                 dark: mat(0.08, 0.06, 0.05),
             },
             Style::Choir => Look {
-                wall: mat(0.42, 0.25, 0.47).with(Pattern::Mottle(0.16)),
+                wall: mat(0.34, 0.21, 0.50).with(Pattern::Mottle(0.13)),
                 roof: mat(0.27, 0.50, 0.30).with(Pattern::Mottle(0.12)),
                 trim: mat(0.68, 0.62, 0.44).with(Pattern::Ribs(0.09)),
                 floor: mat(0.30, 0.27, 0.24).with(Pattern::Mottle(0.22)),
@@ -173,23 +173,93 @@ const COAL: Mat = mat(0.13, 0.12, 0.13);
 /// that seem to float; nothing is crooked and nothing smokes.
 fn meridian(m: &mut Model, role: Role, turn: f32) {
     let k = Style::Meridian.look();
-    let white = mat(0.88, 0.89, 0.88);
+    let white = mat(0.95, 0.97, 0.98);
     let plate = |m: &mut Model, x: f32, y: f32, r: f32| {
         m.cone(V(x, y, 0.0), V(x, y, 0.07), r, r - 0.05, k.floor);
         m.rod(V(x, y, 0.045), V(x, y, 0.075), r - 0.10, HOUSE);
-        m.rod(V(x, y, 0.05), V(x, y, 0.085), r - 0.16, k.floor);
+        m.rod(V(x, y, 0.05), V(x, y, 0.085), r - 0.15, k.floor);
+        m.rod(V(x, y, 0.05), V(x, y, 0.088), r - 0.30, k.trim);
+        m.rod(V(x, y, 0.05), V(x, y, 0.092), r - 0.33, k.floor);
+        // Lamps let into the rim, and service hatches between them.
+        let n = (r * 8.0) as i32;
+        for i in 0..n {
+            let a = i as f32 * std::f32::consts::TAU / n as f32 + 0.2;
+            let c = V(x, y, 0.075);
+            m.ball(
+                c + V(r - 0.06, 0.0, 0.0).yaw(a),
+                V(0.03, 0.03, 0.025),
+                k.light,
+            );
+            if i % 3 == 1 {
+                let p = c + V(r - 0.22, 0.0, 0.0).yaw(a + 0.25);
+                m.slab(p - V(0.05, 0.05, 0.0), V(0.10, 0.10, 0.05), white);
+                m.slab(p - V(0.03, 0.03, 0.0), V(0.06, 0.06, 0.06), k.trim);
+            }
+        }
     };
-    // A white drum under a glass dome, belted in the owner's colour.
+    // A white drum under a dark glass dome: buttresses, a window band, a seam
+    // of light, a belt in the owner's colour, ribs over the glass.
     let drum = |m: &mut Model, x: f32, y: f32, r: f32, h: f32| {
+        m.cone(V(x, y, 0.0), V(x, y, h * 0.16), r + 0.07, r + 0.01, k.trim);
         m.rod(V(x, y, 0.0), V(x, y, h), r, k.wall);
+        m.rod(
+            V(x, y, h * 0.22),
+            V(x, y, h * 0.22 + 0.025),
+            r + 0.010,
+            k.light,
+        );
+        m.rod(
+            V(x, y, h * 0.36),
+            V(x, y, h * 0.36 + 0.16 * h),
+            r + 0.008,
+            GLASS.with(Pattern::Windows(0.11)),
+        );
         m.rod(
             V(x, y, h * 0.70),
             V(x, y, h * 0.70 + 0.07),
             r + 0.015,
             HOUSE,
         );
-        m.rod(V(x, y, h), V(x, y, h + 0.05), r + 0.03, white);
-        m.ball(V(x, y, h + 0.04), V(r * 0.93, r * 0.93, r * 0.66), k.roof);
+        m.rod(V(x, y, h), V(x, y, h + 0.05), r + 0.04, white);
+        let n = (r * 9.0) as i32 + 3;
+        for i in 0..n {
+            let a = i as f32 * std::f32::consts::TAU / n as f32 + 0.35;
+            let c = V(x, y, 0.0);
+            limb(
+                m,
+                &[
+                    c + V(r + 0.07, 0.0, 0.0).yaw(a),
+                    c + V(r + 0.045, 0.0, h * 0.62).yaw(a),
+                    c + V(r + 0.02, 0.0, h + 0.02).yaw(a),
+                ],
+                0.035,
+                0.028,
+                white,
+            );
+        }
+        let top = V(x, y, h + 0.04);
+        m.ball(top, V(r * 0.93, r * 0.93, r * 0.66), k.roof);
+        for i in 0..3 {
+            let u = V(1.0, 0.0, 0.0).yaw(i as f32 * 1.0472 + 0.35);
+            let arc: Vec<V> = (0..9)
+                .map(|j| {
+                    let b = j as f32 * std::f32::consts::PI / 8.0;
+                    top + u.times(r * 0.94 * b.cos()) + V(0.0, 0.0, r * 0.67 * b.sin())
+                })
+                .collect();
+            limb(m, &arc, 0.018, 0.018, white);
+        }
+        m.rod(
+            top + V(0.0, 0.0, r * 0.62),
+            top + V(0.0, 0.0, r * 0.62 + 0.07),
+            r * 0.20,
+            white,
+        );
+        m.ball(
+            top + V(0.0, 0.0, r * 0.62 + 0.08),
+            V(0.04, 0.04, 0.03),
+            k.light,
+        );
     };
     let needle = |m: &mut Model, x: f32, y: f32, z: f32, h: f32| {
         m.cone(V(x, y, z), V(x, y, z + h), 0.045, 0.01, white);
@@ -219,7 +289,28 @@ fn meridian(m: &mut Model, role: Role, turn: f32) {
         Role::Power => {
             plate(m, 1.0, 1.0, 0.95);
             m.cone(V(1.0, 1.0, 0.0), V(1.0, 1.0, 0.32), 0.66, 0.45, k.wall);
-            m.ball(V(1.0, 1.0, 0.95), V(0.40, 0.40, 0.40), GLASS);
+            m.rod(V(1.0, 1.0, 0.12), V(1.0, 1.0, 0.145), 0.62, k.light);
+            // Conduits to four transformer posts.
+            for i in 0..4 {
+                let a = i as f32 * 1.5708 + 0.785;
+                let c = V(1.0, 1.0, 0.0);
+                let p = c + V(0.76, 0.0, 0.0).yaw(a);
+                m.rod(p, p + V(0.0, 0.0, 0.34), 0.075, white);
+                m.rod(p + V(0.0, 0.0, 0.18), p + V(0.0, 0.0, 0.24), 0.09, k.trim);
+                m.ball(p + V(0.0, 0.0, 0.36), V(0.06, 0.06, 0.06), k.light);
+                m.rod(
+                    p + V(0.0, 0.0, 0.28),
+                    c + V(0.45, 0.0, 0.30).yaw(a),
+                    0.028,
+                    k.trim,
+                );
+            }
+            m.rod(V(1.0, 1.0, 0.30), V(1.0, 1.0, 0.36), 0.49, white);
+            m.ball(
+                V(1.0, 1.0, 0.95),
+                V(0.40, 0.40, 0.40),
+                GLASS.with(Pattern::Panels(0.14)),
+            );
             m.ball(V(1.18, 1.18, 1.10), V(0.24, 0.24, 0.24), k.light);
             let a = 0.35 * turn.sin();
             ring(
@@ -244,6 +335,17 @@ fn meridian(m: &mut Model, role: Role, turn: f32) {
             drum(m, 0.85, 0.85, 0.62, 0.85);
             m.vent(V(0.55, 1.25, 0.75), 0.8);
             for (x, y) in [(0.62, 2.05), (1.35, 2.15)] {
+                // A cradle of four legs under each globe.
+                for i in 0..4 {
+                    let q = V(0.30, 0.0, 0.0).yaw(i as f32 * 1.5708 + 0.4);
+                    m.rod(
+                        V(x, y, 0.05) + q,
+                        V(x, y, 0.42) + q.times(1.1),
+                        0.03,
+                        k.trim,
+                    );
+                }
+                m.rod(V(x, y, 0.84), V(x, y, 0.92), 0.10, k.trim);
                 m.rod(V(x, y, 0.05), V(x, y, 0.20), 0.18, k.trim);
                 m.ball(V(x, y, 0.52), V(0.36, 0.36, 0.36), white);
                 m.rod(V(x, y, 0.49), V(x, y, 0.55), 0.375, HOUSE);
@@ -274,6 +376,9 @@ fn meridian(m: &mut Model, role: Role, turn: f32) {
             // Three sleeping pods around a drill circle.
             for (x, y) in [(1.52, 0.55), (0.52, 1.52)] {
                 m.ball(V(x, y, 0.05), V(0.30, 0.30, 0.34), k.wall);
+                m.ball(V(x + 0.10, y + 0.10, 0.12), V(0.21, 0.21, 0.24), k.roof);
+                m.rod(V(x, y, 0.36), V(x, y, 0.42), 0.07, k.trim);
+                m.rod(V(x, y, 0.06), V(x, y, 0.08), 0.32, k.light);
                 m.rod(V(x, y, 0.16), V(x, y, 0.21), 0.29, HOUSE);
             }
             m.rod(V(1.38, 1.38, 0.08), V(1.38, 1.38, 0.10), 0.34, k.trim);
@@ -299,6 +404,18 @@ fn meridian(m: &mut Model, role: Role, turn: f32) {
                     if x > 2.0 { HOUSE } else { white },
                 );
             }
+            // Roof units along the ridge and a pipe down each flank.
+            for x in [0.50, 1.22, 1.95] {
+                m.slab(V(x, 1.36, 1.05), V(0.26, 0.28, 0.12), white);
+                m.slab(V(x + 0.04, 1.40, 1.16), V(0.18, 0.20, 0.02), k.trim);
+            }
+            m.slab(V(0.30, 2.29, 0.14), V(2.05, 0.03, 0.03), k.light);
+            for i in 0..5 {
+                let x = 0.42 + i as f32 * 0.40;
+                m.slab(V(x, 2.28, 0.18), V(0.22, 0.05, 0.12), GLASS);
+            }
+            m.slab(V(2.40, 0.72, 0.0), V(0.10, 0.14, 0.62), white);
+            m.slab(V(2.40, 2.14, 0.0), V(0.10, 0.14, 0.62), white);
             m.rod(V(2.425, 1.5, 0.30), V(2.44, 1.5, 0.30), 0.64, k.dark);
             m.slab(V(2.42, 0.92, 0.0), V(0.05, 1.16, 0.35), k.dark);
             m.rod(V(2.43, 1.5, 0.94), V(2.50, 1.5, 0.94), 0.06, k.light);
@@ -323,7 +440,29 @@ fn meridian(m: &mut Model, role: Role, turn: f32) {
             );
             m.rod(c, c + d.times(0.72), 0.03, white);
             m.ball(c + d.times(0.72), V(0.08, 0.08, 0.08), k.light);
+            m.rod(V(1.0, 1.0, 0.62), V(1.0, 1.0, 0.645), 0.29, k.light);
+            m.rod(V(1.0, 1.0, 0.88), V(1.0, 1.0, 0.96), 0.27, k.trim);
+            for i in 0..4 {
+                let a = i as f32 * 1.5708 + 0.3;
+                let c = V(1.0, 1.0, 0.0);
+                limb(
+                    m,
+                    &[c + V(0.62, 0.0, 0.0).yaw(a), c + V(0.22, 0.0, 0.80).yaw(a)],
+                    0.05,
+                    0.03,
+                    white,
+                );
+            }
+            for i in 0..3 {
+                // Stays from the rim to the focus.
+                let side = d.cross(Z).unit();
+                let up = side.cross(d).unit();
+                let a = i as f32 * 2.0944 + 1.57;
+                let rim = c + d.times(0.30) + side.times(0.64 * a.cos()) + up.times(0.64 * a.sin());
+                m.rod(rim, c + d.times(0.72), 0.018, k.trim);
+            }
             for (x, y) in [(0.42, 1.35), (1.55, 0.6), (1.40, 1.55)] {
+                m.ball(V(x + 0.07, y + 0.07, 0.09), V(0.14, 0.14, 0.15), k.roof);
                 m.ball(V(x, y, 0.05), V(0.2, 0.2, 0.22), k.wall);
             }
         }
@@ -373,6 +512,32 @@ fn meridian(m: &mut Model, role: Role, turn: f32) {
             m.slab(V(0.72, 0.95, 0.165), V(0.56, 0.1, 0.01), white);
             m.slab(V(0.72, 0.75, 0.165), V(0.1, 0.5, 0.01), white);
             m.slab(V(1.18, 0.75, 0.165), V(0.1, 0.5, 0.01), white);
+            for i in 0..8 {
+                let a = i as f32 * 0.7854 + 0.39;
+                let p = V(1.0, 1.0, 0.08) + V(0.78, 0.0, 0.0).yaw(a);
+                m.taper(
+                    p - V(0.05, 0.05, 0.0),
+                    V(0.10, 0.10, 0.10),
+                    [0.02; 4],
+                    if i % 2 == 0 { HOUSE } else { white },
+                );
+            }
+            // A fuel arm, its tank and a service locker.
+            m.ball(V(1.72, 0.30, 0.22), V(0.17, 0.17, 0.20), white);
+            m.rod(V(1.72, 0.30, 0.18), V(1.72, 0.30, 0.24), 0.18, HOUSE);
+            limb(
+                m,
+                &[
+                    V(1.72, 0.30, 0.40),
+                    V(1.62, 0.46, 0.56),
+                    V(1.42, 0.62, 0.44),
+                ],
+                0.04,
+                0.03,
+                k.trim,
+            );
+            m.slab(V(0.22, 1.60, 0.05), V(0.20, 0.24, 0.24), white);
+            m.slab(V(0.42, 1.64, 0.10), V(0.015, 0.16, 0.12), k.light);
             m.cone(V(0.28, 0.28, 0.0), V(0.28, 0.28, 0.85), 0.13, 0.08, k.wall);
             m.ball(V(0.28, 0.28, 0.98), V(0.24, 0.24, 0.16), GLASS);
             m.rod(V(0.28, 0.28, 0.93), V(0.28, 0.28, 0.99), 0.25, HOUSE);
@@ -406,6 +571,24 @@ fn meridian(m: &mut Model, role: Role, turn: f32) {
             m.rod(V(1.5, 1.5, 0.08), V(1.5, 1.5, 0.12), 0.85, k.trim);
             m.rod(V(1.5, 1.5, 0.10), V(1.5, 1.5, 0.125), 0.70, k.light);
             m.rod(V(1.5, 1.5, 0.11), V(1.5, 1.5, 0.13), 0.62, k.floor);
+            for i in 0..12 {
+                let p = V(1.5, 1.5, 0.12) + V(0.92, 0.0, 0.0).yaw(i as f32 * 0.5236);
+                m.slab(
+                    p - V(0.05, 0.05, 0.0),
+                    V(0.10, 0.10, 0.035),
+                    if i % 3 == 0 { HOUSE } else { white },
+                );
+            }
+            // A control pod and a rack of spare plates.
+            drum(m, 0.52, 0.62, 0.24, 0.40);
+            for i in 0..4 {
+                let x = 2.05 + 0.09 * i as f32;
+                m.slab(
+                    V(x, 0.45, 0.06),
+                    V(0.045, 0.30, 0.34),
+                    if i == 1 { HOUSE } else { white },
+                );
+            }
             // Three mending arms bowed over the pad.
             for i in 0..3 {
                 let a = i as f32 * 2.0944 + 0.5;
@@ -427,14 +610,40 @@ fn meridian(m: &mut Model, role: Role, turn: f32) {
             }
         }
         Role::Gun | Role::Flak => {
-            m.cone(V(0.5, 0.5, 0.0), V(0.5, 0.5, 0.12), 0.46, 0.40, k.floor);
-            m.cone(V(0.5, 0.5, 0.12), V(0.5, 0.5, 0.40), 0.24, 0.18, white);
-            m.rod(V(0.5, 0.5, 0.14), V(0.5, 0.5, 0.19), 0.36, HOUSE);
-            if role == Role::Flak {
-                for i in 0..3 {
-                    let p = V(0.36, 0.0, 0.12).yaw(i as f32 * 2.0944) + V(0.5, 0.5, 0.0);
-                    m.ball(p, V(0.10, 0.10, 0.16), white);
+            if role == Role::Gun {
+                // A round plinth in petals.
+                m.cone(V(0.5, 0.5, 0.0), V(0.5, 0.5, 0.12), 0.46, 0.40, k.floor);
+                m.rod(V(0.5, 0.5, 0.10), V(0.5, 0.5, 0.17), 0.36, HOUSE);
+                m.cone(V(0.5, 0.5, 0.12), V(0.5, 0.5, 0.40), 0.30, 0.20, white);
+                m.rod(V(0.5, 0.5, 0.24), V(0.5, 0.5, 0.265), 0.27, k.light);
+                for i in 0..6 {
+                    let p = V(0.5, 0.5, 0.0) + V(0.36, 0.0, 0.08).yaw(i as f32 * 1.0472);
+                    m.taper(
+                        p - V(0.06, 0.06, 0.0),
+                        V(0.12, 0.12, 0.13),
+                        [0.03; 4],
+                        white,
+                    );
                 }
+            } else {
+                // An open tripod with a magazine drum at each foot.
+                m.cone(V(0.5, 0.5, 0.0), V(0.5, 0.5, 0.05), 0.30, 0.26, k.floor);
+                for i in 0..3 {
+                    let a = i as f32 * 2.0944 + 0.785;
+                    let c = V(0.5, 0.5, 0.0);
+                    let p = c + V(0.40, 0.0, 0.0).yaw(a);
+                    m.rod(p, p + V(0.0, 0.0, 0.26), 0.115, white);
+                    m.rod(p + V(0.0, 0.0, 0.13), p + V(0.0, 0.0, 0.19), 0.125, HOUSE);
+                    m.ball(p + V(0.0, 0.0, 0.27), V(0.075, 0.075, 0.05), k.light);
+                    limb(
+                        m,
+                        &[p + V(0.0, 0.0, 0.16), c + V(0.0, 0.0, 0.38)],
+                        0.05,
+                        0.05,
+                        k.trim,
+                    );
+                }
+                m.rod(V(0.5, 0.5, 0.32), V(0.5, 0.5, 0.41), 0.17, white);
             }
         }
         Role::Heavy => {
@@ -464,12 +673,41 @@ fn meridian(m: &mut Model, role: Role, turn: f32) {
             }
             m.rod(V(1.0, 1.0, 1.48), V(1.0, 1.0, 1.56), 0.60, HOUSE);
             m.ball(V(1.0, 1.0, 1.56), V(0.50, 0.50, 0.20), GLASS);
+            for i in 0..6 {
+                let p = V(1.0, 1.0, 0.0) + V(0.52, 0.0, 0.0).yaw(i as f32 * 1.0472 + 0.9);
+                m.taper(
+                    p - V(0.07, 0.07, 0.0),
+                    V(0.14, 0.14, 0.26),
+                    [0.03; 4],
+                    if i % 2 == 0 { k.trim } else { white },
+                );
+            }
+            for i in 0..8 {
+                let a = i as f32 * 0.7854;
+                m.rod(
+                    V(1.0, 1.0, 1.57) + V(0.12, 0.0, 0.18).yaw(a),
+                    V(1.0, 1.0, 1.57) + V(0.55, 0.0, 0.0).yaw(a),
+                    0.018,
+                    white,
+                );
+            }
             m.cone(V(1.0, 1.0, 0.05), V(1.0, 1.0, 0.5), 0.34, 0.16, k.wall);
             m.cone(V(1.0, 1.0, 0.5), V(1.0, 1.0, 1.45), 0.05, 0.12, k.light);
         }
         Role::Support => {
             plate(m, 1.0, 1.0, 0.96);
             m.taper(V(0.45, 0.45, 0.05), V(1.1, 1.1, 0.22), [0.12; 4], k.wall);
+            m.taper(V(0.58, 0.58, 0.27), V(0.84, 0.84, 0.10), [0.10; 4], k.trim);
+            m.slab(V(0.44, 0.44, 0.10), V(1.12, 1.12, 0.03), k.light);
+            for (x, y) in [(0.36, 1.0), (1.0, 0.36), (1.64, 1.0), (1.0, 1.64)] {
+                m.taper(
+                    V(x - 0.10, y - 0.10, 0.05),
+                    V(0.20, 0.20, 0.30),
+                    [0.05; 4],
+                    white,
+                );
+                m.ball(V(x, y, 0.36), V(0.05, 0.05, 0.05), k.light);
+            }
             ring(
                 m,
                 V(1.0, 1.0, 1.0),
@@ -518,7 +756,21 @@ fn meridian(m: &mut Model, role: Role, turn: f32) {
                 );
             }
             m.ball(V(0.95, 0.95, 1.45), V(0.08, 0.08, 0.08), k.light);
+            m.rod(V(0.95, 0.95, 0.12), V(0.95, 0.95, 0.145), 0.565, k.light);
+            m.rod(V(0.95, 0.95, 0.40), V(0.95, 0.95, 0.44), 0.58, white);
+            limb(
+                m,
+                &[
+                    V(1.62, 1.05, 0.28),
+                    V(1.42, 1.42, 0.34),
+                    V(1.05, 1.62, 0.28),
+                ],
+                0.045,
+                0.045,
+                k.trim,
+            );
             for (x, y) in [(1.62, 1.05), (1.05, 1.62)] {
+                m.rod(V(x, y, 0.12), V(x, y, 0.16), 0.18, HOUSE);
                 m.ball(V(x, y, 0.1), V(0.17, 0.17, 0.2), white);
             }
         }
@@ -660,23 +912,32 @@ fn kiln(m: &mut Model, role: Role, turn: f32) {
         }
         Role::Barracks => {
             plot(m);
-            // A fort: walls, a gatehouse and corner towers.
-            m.slab(V(0.22, 0.22, 0.05), V(1.56, 1.56, 0.42), k.wall);
-            m.slab(V(0.42, 0.42, 0.10), V(1.16, 1.16, 0.38), k.floor.dim(0.7));
-            for (x, y) in [(0.12, 0.12), (1.5, 0.12), (0.12, 1.5), (1.5, 1.5)] {
-                m.slab(V(x, y, 0.0), V(0.38, 0.38, 0.72), k.wall);
-                m.wedge(
-                    V(x - 0.03, y - 0.03, 0.72),
-                    V(0.44, 0.44, 0.24),
-                    0.2,
-                    0.2,
-                    HOUSE,
+            // The shift house: a sawtooth hall with a furnace door, clocking
+            // posts under an iron gate, and a drill yard of scorched plate.
+            shed(m, V(0.18, 0.16, 0.05), V(1.62, 0.86, 0.62), 3, true);
+            furnace(m, 0.72, 1.03, 0.52, 0.50);
+            m.slab(V(0.28, 1.02, 0.26), V(0.26, 0.04, 0.18), k.light);
+            m.slab(V(1.42, 1.02, 0.26), V(0.26, 0.04, 0.18), k.light);
+            chimney(m, 0.34, 1.34, 0.15, 1.45);
+            m.slab(
+                V(0.62, 1.16, 0.05),
+                V(1.14, 0.64, 0.03),
+                iron.with(Pattern::Panels(0.16)),
+            );
+            m.slab(V(0.62, 1.16, 0.075), V(1.14, 0.06, 0.015), HAZARD);
+            for x in [0.66, 1.72] {
+                m.rod(V(x, 1.82, 0.0), V(x, 1.82, 0.74), 0.045, iron);
+                m.ball(V(x, 1.82, 0.80), V(0.065, 0.065, 0.065), k.light);
+            }
+            m.slab(V(0.66, 1.79, 0.58), V(1.06, 0.06, 0.14), HOUSE);
+            // Lockers and a stack of bunks.
+            for i in 0..3 {
+                m.slab(
+                    V(1.56, 1.26 + 0.14 * i as f32, 0.07),
+                    V(0.16, 0.12, 0.26),
+                    k.roof,
                 );
             }
-            m.slab(V(0.75, 1.72, 0.0), V(0.5, 0.12, 0.6), iron);
-            m.slab(V(0.84, 1.80, 0.0), V(0.32, 0.06, 0.42), k.dark);
-            m.slab(V(0.8, 1.82, 0.47), V(0.4, 0.04, 0.05), k.light);
-            chimney(m, 0.95, 0.75, 0.15, 1.2);
         }
         Role::Factory => {
             plot(m);
@@ -990,6 +1251,14 @@ fn choir(m: &mut Model, role: Role, turn: f32) {
                 0.03,
                 k.floor,
             );
+            // Thorns and blisters break from the roots.
+            let p = V(cx, cy, 0.04) + V(cx * 0.80, 0.0, 0.0).yaw(a + 0.5);
+            m.cone(p, p + V(0.05, 0.0, 0.20).yaw(a), 0.045, 0.008, bone);
+            let q = V(cx, cy, 0.03) + V(cx * 0.74, 0.0, 0.0).yaw(a + 0.68);
+            m.ball(q, V(0.085, 0.085, 0.07), k.wall);
+            if i % 2 == 0 {
+                m.ball(q + V(0.03, 0.03, 0.05), V(0.035, 0.035, 0.03), k.light);
+            }
         }
     };
     // A mushroom: a stalk under a cap in the owner's colour with pale spots.
@@ -1010,8 +1279,19 @@ fn choir(m: &mut Model, role: Role, turn: f32) {
         );
         for i in 0..4 {
             let a = i as f32 * 1.5708 + r * 9.0;
+            // Poison glands and gill hooks, no cheerful spots.
             let q = V(r * 0.60, 0.0, r * 0.42).yaw(a);
-            m.ball(top + q, V(r * 0.15, r * 0.15, r * 0.09), bone);
+            if i % 2 == 0 {
+                m.ball(top + q, V(r * 0.17, r * 0.17, r * 0.10), k.light);
+            }
+            let e = top + V(r * 0.95, 0.0, 0.0).yaw(a + 0.8);
+            m.cone(
+                e,
+                e + V(r * 0.12, 0.0, -r * 0.45).yaw(a + 0.8),
+                r * 0.09,
+                0.008,
+                bone,
+            );
         }
     };
     let pod = |m: &mut Model, x: f32, y: f32, r: f32, h: f32| {
@@ -1030,6 +1310,27 @@ fn choir(m: &mut Model, role: Role, turn: f32) {
                 0.025,
                 bone,
             );
+            // A vein between the ribs and a boil on every other one.
+            let b = a + 0.62;
+            limb(
+                m,
+                &[
+                    c + V(r * 1.0, 0.0, 0.0).yaw(b),
+                    c + V(r * 1.0, 0.0, h * 0.40).yaw(b + 0.10),
+                    c + V(r * 0.80, 0.0, h * 0.74).yaw(b - 0.08),
+                    c + V(r * 0.30, 0.0, h * 0.97).yaw(b),
+                ],
+                0.040,
+                0.018,
+                leaf,
+            );
+            if i % 2 == 0 {
+                m.ball(
+                    c + V(r * 0.93, 0.0, h * 0.56).yaw(b - 0.24),
+                    V(0.05, 0.05, 0.055),
+                    k.light,
+                );
+            }
         }
     };
     let mouth = |m: &mut Model, x: f32, y: f32, w: f32, h: f32, a: f32| {
@@ -1063,7 +1364,26 @@ fn choir(m: &mut Model, role: Role, turn: f32) {
             for i in 0..6 {
                 let a = i as f32 * 1.0472 + 0.3;
                 let p = V(1.35, 1.35, 1.38) + V(0.36 + 0.04 * turn.sin(), 0.0, 0.0).yaw(a);
-                m.ball(p, V(0.24, 0.24, 0.11), HOUSE);
+                // Hooked petals, tipped with bone.
+                let q = V(1.35, 1.35, 1.38);
+                limb(
+                    m,
+                    &[
+                        q + V(0.10, 0.0, 0.0).yaw(a),
+                        p + V(0.12, 0.0, 0.16).yaw(a),
+                        p + V(0.34, 0.0, 0.10).yaw(a),
+                    ],
+                    0.15,
+                    0.07,
+                    HOUSE,
+                );
+                m.cone(
+                    p + V(0.34, 0.0, 0.10).yaw(a),
+                    p + V(0.44, 0.0, -0.06).yaw(a),
+                    0.06,
+                    0.008,
+                    bone,
+                );
             }
             m.ball(V(1.35, 1.35, 1.46), V(0.18, 0.18, 0.16), k.light);
             // A younger pod leans against it, tied by a root arch.
@@ -1086,26 +1406,50 @@ fn choir(m: &mut Model, role: Role, turn: f32) {
         }
         Role::Power => {
             roots(m);
-            m.ball(V(1.0, 1.0, 0.0), V(0.78, 0.78, 0.30), k.wall);
-            m.ball(V(1.0, 1.0, 0.26), V(0.50, 0.50, 0.09), k.light);
-            for i in 0..7 {
-                let a = i as f32 * 0.8976;
-                let c = V(1.0, 1.0, 0.0);
+            // A great heart hung from one bent spine over a pool of sap.
+            m.ball(V(1.10, 1.10, 0.0), V(0.70, 0.70, 0.22), k.wall);
+            m.ball(V(1.16, 1.16, 0.18), V(0.46, 0.46, 0.07), k.light);
+            limb(
+                m,
+                &[
+                    V(0.30, 0.42, 0.0),
+                    V(0.22, 0.30, 0.70),
+                    V(0.40, 0.45, 1.30),
+                    V(0.82, 0.86, 1.62),
+                    V(1.14, 1.18, 1.46),
+                ],
+                0.17,
+                0.07,
+                bone,
+            );
+            for i in 0..5 {
+                let t = i as f32 / 4.0;
+                let p = V(0.22 + 0.30 * t * t, 0.32 + 0.30 * t * t, 0.45 + 0.95 * t);
+                m.cone(p, p + V(-0.20, -0.14, 0.20), 0.07, 0.008, bone);
+            }
+            let beat = 1.0 + 0.7 * sway;
+            m.ball(
+                V(1.10, 1.10, 0.92),
+                V(0.36 * beat, 0.36 * beat, 0.42),
+                HOUSE,
+            );
+            m.ball(V(0.92, 1.26, 1.02), V(0.20, 0.20, 0.24), k.wall);
+            m.ball(V(1.28, 1.16, 0.76), V(0.17, 0.17, 0.19), k.light);
+            for (x, y) in [(1.72, 0.70), (0.72, 1.74), (1.62, 1.62)] {
                 limb(
                     m,
                     &[
-                        c + V(0.74, 0.0, 0.05).yaw(a),
-                        c + V(0.86, 0.0, 0.75).yaw(a),
-                        c + V(0.55, 0.0, 1.35).yaw(a + 0.2),
+                        V(1.10, 1.10, 0.78),
+                        V((1.1 + x) / 2.0, (1.1 + y) / 2.0, 0.82),
+                        V(x, y, 0.0),
                     ],
-                    0.11,
-                    0.015,
-                    bone,
+                    0.075,
+                    0.05,
+                    k.wall,
                 );
+                m.ball(V(x, y, 0.06), V(0.15, 0.15, 0.12), leaf);
             }
-            m.ball(V(1.0, 1.0, 0.95 + sway), V(0.24, 0.24, 0.28), HOUSE);
-            m.ball(V(1.10, 1.14, 1.02 + sway), V(0.15, 0.15, 0.17), k.light);
-            m.vent(V(1.0, 1.0, 0.55), 1.0);
+            m.vent(V(1.16, 1.16, 0.35), 1.0);
         }
         Role::Refinery => {
             roots(m);
@@ -1303,6 +1647,25 @@ fn choir(m: &mut Model, role: Role, turn: f32) {
             roots(m);
             // A lily pad with curled rim leaves.
             m.ball(V(1.0, 1.0, 0.12), V(0.86, 0.86, 0.06), leaf);
+            // Smaller leaves crowd one side, and hooks rise from the rim.
+            m.ball(V(1.68, 0.42, 0.08), V(0.34, 0.34, 0.05), leaf);
+            m.ball(V(0.36, 1.66, 0.07), V(0.28, 0.28, 0.05), k.wall);
+            m.ball(V(0.36, 1.66, 0.11), V(0.10, 0.10, 0.04), k.light);
+            for i in 0..5 {
+                let a = 2.6 + i as f32 * 0.42;
+                let p = V(1.0, 1.0, 0.10) + V(0.86, 0.0, 0.0).yaw(a);
+                limb(
+                    m,
+                    &[
+                        p,
+                        p + V(0.12, 0.0, 0.20).yaw(a),
+                        p + V(0.02, 0.0, 0.42).yaw(a),
+                    ],
+                    0.06,
+                    0.012,
+                    bone,
+                );
+            }
             ring(m, V(1.0, 1.0, 0.17), (X, Y), 0.80, 0.05, HOUSE);
             for i in 0..8 {
                 let a = i as f32 * 0.7854;
@@ -1364,56 +1727,99 @@ fn choir(m: &mut Model, role: Role, turn: f32) {
         }
         Role::Depot => {
             roots(m);
-            // A healing anemone: a sap basin inside waving arms.
-            m.ball(V(1.5, 1.5, 0.0), V(1.12, 1.12, 0.14), k.wall);
-            m.ball(V(1.5, 1.5, 0.08), V(0.86, 0.86, 0.09), leaf);
-            m.ball(V(1.5, 1.5, 0.12), V(0.40, 0.40, 0.07), k.light);
-            for i in 0..9 {
-                let a = i as f32 * 0.6981;
-                let c = V(1.5, 1.5, 0.0);
-                let s = 0.18 * (turn + i as f32).sin();
+            // A healing maw: a basin of sap before one huge bowed trunk, whose
+            // feelers comb whatever lies in it.
+            m.ball(V(1.62, 1.62, 0.0), V(1.02, 1.02, 0.13), k.wall);
+            m.ball(V(1.62, 1.62, 0.08), V(0.80, 0.80, 0.08), leaf);
+            m.ball(V(1.62, 1.62, 0.12), V(0.42, 0.42, 0.06), k.light);
+            pod(m, 0.62, 0.72, 0.50, 0.80);
+            limb(
+                m,
+                &[
+                    V(0.55, 0.55, 0.40),
+                    V(0.50, 0.50, 1.15),
+                    V(0.95, 0.95, 1.62),
+                    V(1.45, 1.45, 1.55),
+                ],
+                0.24,
+                0.13,
+                k.wall,
+            );
+            for i in 0..5 {
+                let p = V(
+                    0.40 + 0.13 * i as f32,
+                    0.40 + 0.13 * i as f32,
+                    0.95 + 0.17 * i as f32,
+                );
+                m.cone(p, p + V(-0.14, -0.14, 0.26), 0.07, 0.008, bone);
+            }
+            for i in 0..5 {
+                let a = i as f32 * 1.2566 + 0.3;
+                let s = 0.22 * (turn + i as f32).sin();
+                let c = V(1.45, 1.45, 1.50);
+                let e = c + V(0.40, 0.0, -0.66).yaw(a + s);
                 limb(
                     m,
-                    &[
-                        c + V(1.05, 0.0, 0.05).yaw(a),
-                        c + V(1.22, 0.0, 0.5).yaw(a),
-                        c + V(1.0, 0.0, 0.88).yaw(a + s),
-                    ],
-                    0.10,
-                    0.05,
-                    if i % 3 == 0 { HOUSE } else { bone },
+                    &[c, c + V(0.36, 0.0, -0.12).yaw(a), e],
+                    0.07,
+                    0.03,
+                    if i % 2 == 0 { HOUSE } else { bone },
                 );
-                m.ball(
-                    c + V(0.98, 0.0, 0.92).yaw(a + s),
-                    V(0.08, 0.08, 0.08),
-                    k.light,
-                );
+                m.ball(e, V(0.06, 0.06, 0.06), k.light);
+            }
+            for i in 0..6 {
+                let a = -1.0 + i as f32 * 0.55;
+                let p = V(1.62, 1.62, 0.04) + V(1.0, 0.0, 0.0).yaw(a);
+                m.cone(p, p + V(-0.10, 0.0, 0.32).yaw(a), 0.08, 0.01, bone);
             }
         }
         Role::Gun | Role::Flak => {
-            m.ball(V(0.5, 0.5, 0.0), V(0.47, 0.47, 0.14), k.floor);
-            m.ball(V(0.5, 0.5, 0.12), V(0.33, 0.33, 0.27), k.wall);
-            m.ball(V(0.5, 0.5, 0.38), V(0.19, 0.19, 0.07), leaf);
-            for (x, y) in [(0.80, 0.66), (0.66, 0.80)] {
-                m.ball(V(x, y, 0.17), V(0.07, 0.07, 0.07), k.light);
+            m.ball(V(0.5, 0.5, 0.0), V(0.47, 0.47, 0.12), k.floor);
+            if role == Role::Gun {
+                // A coiled neck in a collar of thorns.
+                for (i, r) in [0.34, 0.29, 0.23].into_iter().enumerate() {
+                    ring(
+                        m,
+                        V(0.5, 0.5, 0.09 + 0.12 * i as f32),
+                        (X, Y),
+                        r,
+                        0.075,
+                        k.wall,
+                    );
+                }
+                m.ball(V(0.5, 0.5, 0.20), V(0.27, 0.27, 0.20), k.wall);
+                ring(m, V(0.5, 0.5, 0.36), (X, Y), 0.20, 0.045, HOUSE);
+                for i in 0..6 {
+                    let a = i as f32 * 1.0472 + 0.4;
+                    let p = V(0.5, 0.5, 0.0) + V(0.36, 0.0, 0.10).yaw(a);
+                    m.cone(p, p + V(0.12, 0.0, 0.26).yaw(a), 0.055, 0.008, bone);
+                }
+            } else {
+                // A stump on spread roots, ringed by broad leaves.
+                m.cone(V(0.5, 0.5, 0.0), V(0.5, 0.5, 0.40), 0.20, 0.15, bone);
+                for i in 0..4 {
+                    let a = i as f32 * 1.5708 + 0.785;
+                    let c = V(0.5, 0.5, 0.0);
+                    limb(
+                        m,
+                        &[
+                            c + V(0.12, 0.0, 0.30).yaw(a),
+                            c + V(0.34, 0.0, 0.20).yaw(a),
+                            c + V(0.48, 0.0, 0.0).yaw(a),
+                        ],
+                        0.075,
+                        0.03,
+                        bone,
+                    );
+                    let q = c + V(0.27, 0.0, 0.33).yaw(a + 0.785);
+                    m.ball(
+                        q,
+                        V(0.15, 0.15, 0.035),
+                        if i % 2 == 0 { HOUSE } else { leaf },
+                    );
+                }
+                m.ball(V(0.80, 0.80, 0.12), V(0.07, 0.07, 0.08), k.light);
             }
-            let n = if role == Role::Gun { 5 } else { 3 };
-            for i in 0..n {
-                let a = i as f32 * std::f32::consts::TAU / n as f32 + 0.4;
-                let c = V(0.5, 0.5, 0.0);
-                limb(
-                    m,
-                    &[
-                        c + V(0.36, 0.0, 0.02).yaw(a),
-                        c + V(0.44, 0.0, 0.22).yaw(a),
-                        c + V(0.36, 0.0, 0.50).yaw(a),
-                    ],
-                    0.06,
-                    0.012,
-                    bone,
-                );
-            }
-            ring(m, V(0.5, 0.5, 0.33), (X, Y), 0.25, 0.05, HOUSE);
         }
         Role::Heavy => {
             m.ball(V(0.5, 0.5, 0.0), V(0.44, 0.44, 0.18), k.wall);
@@ -1455,11 +1861,17 @@ fn choir(m: &mut Model, role: Role, turn: f32) {
             for (n, r, z, s) in [(8, 0.62, 1.10, 0.25), (6, 0.36, 1.25, 0.20)] {
                 for i in 0..n {
                     let a = i as f32 * std::f32::consts::TAU / n as f32 + z;
-                    m.ball(
-                        V(1.0, 1.0, z) + V(r + sway, 0.0, 0.0).yaw(a),
-                        V(s, s, 0.09),
-                        HOUSE,
+                    // Barbed petals, dark between.
+                    let c = V(1.0, 1.0, z);
+                    let e = c + V(r + s + sway, 0.0, 0.10).yaw(a);
+                    limb(
+                        m,
+                        &[c, c + V(r * 0.75, 0.0, 0.12).yaw(a), e],
+                        s * 0.72,
+                        s * 0.30,
+                        if n == 8 && i % 2 == 1 { k.wall } else { HOUSE },
                     );
+                    m.cone(e, e + V(0.14, 0.0, -0.10).yaw(a), s * 0.28, 0.008, bone);
                 }
             }
             m.ball(V(1.0, 1.0, 1.36), V(0.25, 0.25, 0.22), k.light);

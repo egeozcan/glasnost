@@ -118,12 +118,12 @@ fn limb(model: &Model, number: usize) -> Option<Limb> {
                 // Average the surface's own normal with the open directions,
                 // which keeps thin parts lit.
                 let mut o = V(0.0, 0.0, 0.0);
-                for (dx, dy, dz) in cube() {
+                for (dx, dy, dz) in ball(3) {
                     if !solid(x + dx, y + dy, z + dz) {
                         o = o + V(dx as f32, dy as f32, dz as f32);
                     }
                 }
-                let nn = (nn.unit().times(1.2) + o.times(0.09)).unit();
+                let nn = (nn.unit().times(1.2) + o.unit().times(0.45)).unit();
                 let normal = normals
                     .iter()
                     .enumerate()
@@ -176,21 +176,18 @@ fn under(z: i32, height: i32) -> f32 {
 /// space around a voxel is filled, against one half on a flat face.
 fn relief(solid: &impl Fn(i32, i32, i32) -> bool, x: i32, y: i32, z: i32) -> f32 {
     let (mut near, mut all) = (0, 0);
-    for dz in -2..=2i32 {
-        for dy in -2..=2i32 {
-            for dx in -2..=2i32 {
-                if dx * dx + dy * dy + dz * dz <= 6 {
-                    all += 1;
-                    near += i32::from(solid(x + dx, y + dy, z + dz));
-                }
-            }
-        }
+    for (dx, dy, dz) in ball(3) {
+        all += 1;
+        near += i32::from(solid(x + dx, y + dy, z + dz));
     }
     let k = near as f32 / all as f32;
-    if k > 0.60 {
-        1.0 - 1.5 * (k - 0.60)
+    // Gentle curves stay even; only true edges and creases show.
+    if k > 0.68 {
+        1.0 - 1.7 * (k - 0.68)
+    } else if k < 0.46 {
+        1.0 + 0.60 * (0.46 - k)
     } else {
-        1.0 + 0.45 * (0.60 - k)
+        1.0
     }
 }
 
@@ -236,6 +233,14 @@ const IDENTITY: [[f32; 4]; 3] = [
     [0.0, 1.0, 0.0, 0.0],
     [0.0, 0.0, 1.0, 0.0],
 ];
+
+/// The steps to the voxels within `r`.
+fn ball(r: i32) -> impl Iterator<Item = (i32, i32, i32)> {
+    let line = move || -r..=r;
+    line()
+        .flat_map(move |z| line().flat_map(move |y| line().map(move |x| (x, y, z))))
+        .filter(move |d| d.0 * d.0 + d.1 * d.1 + d.2 * d.2 <= r * r + 1)
+}
 
 fn cube() -> impl Iterator<Item = (i32, i32, i32)> {
     (0..27).map(|i| (i % 3 - 1, i / 3 % 3 - 1, i / 9 - 1))

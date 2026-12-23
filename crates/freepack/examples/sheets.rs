@@ -161,12 +161,19 @@ fn main() {
         16,
     );
 
-    let mut v = Vec::new();
+    // The big ones on a sheet of their own, so that nothing is cut off.
+    let (mut small, mut large) = (Vec::new(), Vec::new());
     for (name, _) in rules::ANIMATIONS {
         let f = fx::frames(name);
-        v.extend((0..6).map(|k| middle(&f[k * (f.len() - 1) / 5], 100, 90)));
+        let six = (0..6).map(|k| &f[k * (f.len() - 1) / 5]);
+        if f.iter().all(|p| p.w <= 100 && p.h <= 100) {
+            small.extend(six.map(|p| middle(p, 100, 100)));
+        } else {
+            large.extend(six.map(|p| middle(p, 300, 400)));
+        }
     }
-    save("effects", &v, 18);
+    save("effects", &small, 18);
+    save("effects-large", &large, 6);
 
     let mut v = Vec::new();
     for t in terrain::THEATERS {
