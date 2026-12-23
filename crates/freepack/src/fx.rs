@@ -33,7 +33,7 @@ fn index(d: Dot, x: i32, y: i32) -> u8 {
             let o = [0.0, 0.5, 0.75, 0.25][((x & 1) + 2 * (y & 1)) as usize];
             palette::burning(
                 [0.50, 0.72, 0.22],
-                (0.86 * v - 0.02 + 0.08 * o).clamp(0.0, 0.80),
+                (1.16 * v - 0.27 + 0.08 * o).clamp(0.0, 0.80),
             )
         }
     }
@@ -204,12 +204,12 @@ fn chips((ramp, base, lamp): (Ramp, f32, u8), n: i32, frames: usize, seed: i32) 
                 .map(|i| {
                     let q = |k: i32| noise(i, k, seed + 2);
                     let a = (i as f32 + q(4)) / 13.0 * PI;
-                    let far = 16.0 * out * (0.25 + 0.75 * q(1));
+                    let far = 20.0 * out * (0.25 + 0.75 * q(1));
                     // Tall jets in the middle, a low skirt at the sides.
                     let up = a.sin() * far * (0.9 + 0.7 * q(5));
                     Puff {
                         at: V(a.cos() * far, 9.0 - up + 5.0 * t * t, 6.0 * (q(6) - 0.5)),
-                        r: (2.2 + 4.2 * out) * (0.6 + 0.7 * q(3)),
+                        r: (2.8 + 5.2 * out) * (0.6 + 0.7 * q(3)),
                         heat: -1.0,
                     }
                 })
@@ -218,7 +218,11 @@ fn chips((ramp, base, lamp): (Ramp, f32, u8), n: i32, frames: usize, seed: i32) 
             let mut p = veil((60, 60), &heap, ramp, base, thin, seed);
             // The strike itself flares for a moment.
             let spark = paint(60, 60, |x, y| {
-                let v = 1.0 - (x * x + 1.5 * (y - 7.0).powi(2)).sqrt() / 9.5 - 2.6 * t;
+                // A star of short jets, never a disc.
+                let a = (y - 7.0).atan2(x);
+                let ray = smooth(a * 2.6 + 40.0, 3.0 * f as f32 + 9.0, seed + 15);
+                let d = (x * x + 1.5 * (y - 7.0).powi(2)).sqrt() / (5.0 + 15.0 * ray * ray);
+                let v = 1.0 - d - 1.8 * t;
                 (v > 0.12).then_some(if v > 0.40 {
                     Dot::Lamp(0)
                 } else if v > 0.24 {
@@ -231,7 +235,7 @@ fn chips((ramp, base, lamp): (Ramp, f32, u8), n: i32, frames: usize, seed: i32) 
             // Sparks fly off in streaks and cool.
             for i in 0..if (0.12..0.45).contains(&t) { n / 2 } else { 0 } {
                 let a = (0.12 + 0.76 * (i as f32 + noise(i, seed, 6)) / (n / 2) as f32) * PI;
-                let far = 30.0 * out * (0.55 + 0.45 * noise(i, seed, 7));
+                let far = 36.0 * out * (0.55 + 0.45 * noise(i, seed, 7));
                 for k in 0..5 {
                     let q = far - k as f32;
                     p.set(
@@ -416,7 +420,7 @@ fn acid(r: f32, frames: usize, seed: i32) -> Vec<Picture> {
                 let mist = wisps(x + 6.0 * up, y + r * 1.3 * t, 3.4 + r * 0.10, seed + 6);
                 let k = mist + 0.30 * spread - 0.55 * up - 0.45 * (t - 0.55).abs();
                 let gap = ((x.floor() + y.floor()) as i32).rem_euclid(2) == 0;
-                ((0.0..1.0).contains(&up) && spread > 0.0 && k > if gap { 0.58 } else { 0.76 })
+                ((0.0..1.0).contains(&up) && spread > 0.0 && k > if gap { 0.50 } else { 0.64 })
                     .then_some(Dot::Tone(Ramp::Grass, 0.34 + 0.45 * k))
             })
         })
@@ -890,7 +894,7 @@ fn billow(
         }
     }
     let mean = puffs.iter().map(|p| p.r).sum::<f32>() / puffs.len().max(1) as f32;
-    let tear = (0.75 * mean).clamp(3.0, 9.0);
+    let tear = (0.95 * mean).clamp(4.5, 13.0);
     let here = |x: f32, y: f32| {
         let (i, j) = (
             ((x + w as f32 / 2.0) as i32 / CELL).clamp(0, cw - 1),
@@ -929,7 +933,7 @@ fn billow(
         let wisp = wisps(x, y, tear, seed + 60);
         let grain = noise(x as i32 + 700, y as i32 + 700, seed + 61);
         if thin > 0.0
-            && 0.85 * wisp + 0.24 * screen(x as i32 + w, y as i32 + h) + 0.30 * grain
+            && 1.16 * wisp + 0.10 * screen(x as i32 + w, y as i32 + h) + 0.10 * grain
                 < 1.25 * thin + 0.02
         {
             return None;
@@ -1403,25 +1407,25 @@ fn death(kind: &str) -> Vec<Picture> {
                     "SHOCKED" if c != 0 => Some(if (t * 14.0) as i32 % 2 == 0 && t < 0.75 {
                         Dot::Lamp(if n < 0.4 { 0 } else { 8 })
                     } else {
-                        Dot::Tone(Ramp::Grey, 0.16 + 0.60 * lit)
+                        Dot::Tone(Ramp::Grey, 0.30 + 0.70 * lit)
                     }),
                     "ASHMAN" if c != 0 => (n > t * 1.2 - 0.15).then_some(if n < t * 1.2 {
                         Dot::Lamp(2)
                     } else {
-                        Dot::Tone(Ramp::Grey, 0.16 + 0.70 * lit)
+                        Dot::Tone(Ramp::Grey, 0.28 + 0.75 * lit)
                     }),
                     "MELTMAN" if c != 0 => (fy > -26.0 + 26.0 * t).then_some(Dot::Tone(
                         if n < t * 1.6 { Ramp::Grass } else { Ramp::Leaf },
-                        0.30 + 0.90 * lit,
+                        0.46 + 0.90 * lit,
                     )),
                     "PSYMAN" if c != 0 => (n > (t - 0.6) * 3.0).then_some(if n < t {
                         Dot::Tone(Ramp::Grass, 0.35 + 0.75 * lit)
                     } else {
-                        Dot::Tone(Ramp::Grey, 0.18 + 0.75 * lit)
+                        Dot::Tone(Ramp::Grey, 0.32 + 0.75 * lit)
                     }),
                     "BURNMAN" if c != 0 => Some(Dot::Tone(
                         if n < 0.35 { Ramp::Fire } else { Ramp::Earth },
-                        0.18 + 0.30 * n + 0.60 * lit,
+                        0.32 + 0.30 * n + 0.70 * lit,
                     )),
                     "POPMAN" if c != 0 => None,
                     _ => None,
@@ -1668,7 +1672,7 @@ fn gift(kind: &str) -> Vec<Picture> {
 /// The frames of an animation.
 pub fn frames(name: &str) -> Vec<Picture> {
     match name {
-        "BOOMS" => blast(18.0, 13, 3, FLAME),
+        "BOOMS" => blast(22.0, 13, 3, FLAME),
         "BOOMM" => blast(28.0, 17, 12, FLAME),
         "BOOML" => blast(50.0, 22, 25, FLAME),
         // The Compact's craft go up in cold light, the Choir's in sap.
@@ -1684,25 +1688,25 @@ pub fn frames(name: &str) -> Vec<Picture> {
         "PIFF2" => chips((Ramp::Concrete, 0.66, 1), 13, 6, 9),
         "PIFFC" => chips((Ramp::Snow, 0.72, 8), 11, 6, 5),
         "PIFFG" => chips((Ramp::Grass, 0.92, 6), 11, 6, 6),
-        "ZAPS" => nova(10.0, 9, 41),
-        "ZAPM" => nova(16.0, 11, 47),
+        "ZAPS" => nova(14.0, 9, 41),
+        "ZAPM" => nova(20.0, 11, 47),
         "ZAPL" => nova(34.0, 15, 53),
         "ZAPG" => zap(17.0, 9, Ramp::Grass, 6, 8),
-        "SPLATS" => acid(15.0, 11, 3),
+        "SPLATS" => acid(18.0, 11, 3),
         "SPLATL" => acid(30.0, 18, 14),
-        "FLASHO" => flash(16.0, 3, Ramp::Fire, 1, 1),
+        "FLASHO" => flash(20.0, 3, Ramp::Fire, 1, 1),
         "FLASHB" => flash(29.0, 5, Ramp::Fire, 2, 2),
-        "FLASHC" => flash(16.0, 3, Ramp::Water, 8, 1),
+        "FLASHC" => flash(20.0, 3, Ramp::Water, 8, 1),
         "FLASHX" => flash(26.0, 5, Ramp::Water, 8, 4),
         "DRIP" => drip(7),
-        "FLASHG" => flash(16.0, 3, Ramp::Grass, 6, 1),
+        "FLASHG" => flash(20.0, 3, Ramp::Grass, 6, 1),
         "FIRE1" => fire(7.0, 17.0, 12, 1),
         "FIRE2" => fire(12.0, 28.0, 14, 2),
         "FIRE3" => fire(18.0, 40.0, 16, 3),
         "SMOKE1" => smoke(17.0, 14, Ramp::Grey, 0.38, 2),
         "SGRYSMK1" => smoke(14.0, 12, Ramp::Grey, 0.50, 3),
         "TRAIL" => smoke(10.0, 9, Ramp::Concrete, 0.55, 4),
-        "SPLASH1" => splash(14.0, 11, 1),
+        "SPLASH1" => splash(17.0, 11, 1),
         "SPLASH2" => splash(25.0, 14, 2),
         "WAKE" => ring(24.0, 11, Ramp::Snow, true, 2.6),
         "ORDER" => {

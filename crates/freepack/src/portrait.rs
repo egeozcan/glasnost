@@ -839,7 +839,7 @@ pub fn sit(id: &str) -> (Star, Look) {
                 v(0.35, -0.42, -0.72),
                 v(0.62, 0.84, 0.66),
                 [0.0, 0.10, 0.06, 0.06],
-                mat(0.40, 0.43, 0.47).metal(0.9),
+                PAINT.metal(0.6),
             );
             limb(
                 &mut m,
@@ -860,6 +860,29 @@ pub fn sit(id: &str) -> (Star, Look) {
                 [0.3, 0.7, 0.02, 0.02],
                 PAINT,
             );
+            // Bolts round the brow, a gouge a shell once left, and a number.
+            for i in 0..9 {
+                let a = (i as f32 - 4.0) * 0.30;
+                m.ball(
+                    v(-0.05 + 0.83 * a.cos(), 0.75 * a.sin(), 0.31),
+                    V(0.055, 0.055, 0.055),
+                    CHROME,
+                );
+            }
+            limb(
+                &mut m,
+                &[
+                    v(0.80, -0.10, 0.40),
+                    v(0.66, -0.30, 0.66),
+                    v(0.42, -0.44, 0.88),
+                ],
+                0.045,
+                0.020,
+                SOOT,
+            );
+            for y in [0.24, 0.36, 0.48] {
+                m.rod(v(0.95, y, -0.60), v(0.97, y, -0.14), 0.040, CHROME);
+            }
             // Louvres to breathe through.
             for z in [-0.60, -0.42, -0.24] {
                 m.slab(v(0.80, -0.26, z), v(0.17, 0.52, 0.085), SOOT);

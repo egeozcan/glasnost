@@ -419,7 +419,7 @@ impl Theater {
         let shore = 0.16 * (1.0 - depth).max(0.0);
         palette::shade(
             ramp,
-            base + shore - 0.075 * depth + 0.50 * self.swell(u, v, k),
+            base + shore - 0.055 * depth + 0.62 * self.swell(u, v, k),
         )
     }
 
@@ -1061,8 +1061,8 @@ pub fn tiles(th: Theater) -> Vec<(String, Vec<u8>)> {
                 _ => sum(1.0),
             };
             let own = (wrap(u, v, 3, 200 + 7 * k as i32) - 0.5) * inside(u, v)
-                + 0.5 * (wrap(u, v, 6, 201 + 7 * k as i32) - 0.5) * inside(u, v);
-            let f = f + 0.05 + 0.12 * (wrap(u, v, 9, 90) - 0.5) + 0.62 * own;
+                + 0.22 * (wrap(u, v, 6, 201 + 7 * k as i32) - 0.5) * inside(u, v);
+            let f = f + 0.05 + 0.075 * (wrap(u, v, 9, 90) - 0.5) + 0.62 * own;
             let beach = match th {
                 Theater::Snow => [0.60, 0.68, 0.76],
                 Theater::Lunar => [0.36, 0.36, 0.40],
@@ -1071,6 +1071,11 @@ pub fn tiles(th: Theater) -> Vec<(String, Vec<u8>)> {
                 _ => [0.62, 0.54, 0.37],
             };
             let sand = scale(beach, 1.0 + 0.4 * grain(u, v, 33));
+            // Wet snow keeps to one ramp, or the palette would tint it.
+            let wet_sand = |k: f32| match th {
+                Theater::Snow => palette::shade(Ramp::Steel, 0.86 * k + 0.2 * grain(u, v, 33)),
+                _ => scale(sand, k),
+            };
             let foam = [0.88, 0.95, 0.97];
             let water = th.sea(u, v, 0, 0.0);
             // Each variant has its own bank: a broad beach, a strand strewn
@@ -1083,6 +1088,22 @@ pub fn tiles(th: Theater) -> Vec<(String, Vec<u8>)> {
                 let lit = wrap(u + 0.03, v - 0.03, 11, 240 + k as i32) - stone;
                 return scale(rock_tone(th), (1.05 - 3.0 * lit).clamp(0.55, 1.5));
             }
+            // Ice holds along a frozen shore, in plates with dark cracks.
+            if th == Theater::Snow && f > 0.56 {
+                let floe = wrap(u, v, 4, 260) + 0.5 * (wrap(u, v, 9, 261) - 0.5);
+                let left = floe - 0.22 - 2.1 * (f - 0.56).max(0.0);
+                if left > 0.0 {
+                    let crack = (wrap(u, v, 6, 262) - 0.5).abs() < 0.035;
+                    let tone = if crack {
+                        0.56
+                    } else if left < 0.05 {
+                        0.96
+                    } else {
+                        0.80 + 0.22 * (wrap(u, v, 12, 263) - 0.5)
+                    };
+                    return palette::shade(Ramp::Steel, tone);
+                }
+            }
             if f > 0.62 {
                 let shallow = mix(water, [0.45, 0.72, 0.72], 0.50);
                 let c = mix(shallow, water, (f - 0.62) * 3.2);
@@ -1093,12 +1114,12 @@ pub fn tiles(th: Theater) -> Vec<(String, Vec<u8>)> {
                 } else {
                     c
                 }
-            } else if f > 0.575 && wrap(u, v, 5, 97) > 0.36 {
+            } else if f > 0.555 && wrap(u, v, 5, 97) > 0.26 {
                 // Foam where a wave has just run up.
                 mix(foam, water, 0.25)
             } else if f > 0.47 {
                 // Wet and dark, then dry, then the ground itself: no rim.
-                scale(sand, 0.62 + (0.62 - f) * 1.5)
+                wet_sand(0.62 + (0.62 - f) * 1.5)
             } else {
                 let wide = match bank {
                     0 => 0.02,
@@ -1223,9 +1244,11 @@ fn crown(m: &mut Model, at: V, r: f32, tone: Mat, seed: i32) {
             let k = 0.72 + 0.42 * n(3) + 0.18 * z;
             let warm = 1.0 + 0.16 * (n(4) - 0.3);
             let s = 0.030 + 0.020 * n(5);
-            m.ball(
+            // Tufts with edges, not beads.
+            m.boulder(
                 p,
-                V(s, s, s * 0.8),
+                V(s * 1.45, s * 1.45, s * 1.05),
+                seed + i + j,
                 Mat {
                     rgb: [tone.rgb[0] * k * warm, tone.rgb[1] * k, tone.rgb[2] * k],
                     ..tone
@@ -1525,12 +1548,12 @@ pub fn rock(th: Theater, i: usize) -> Model {
             rgb: tone.map(|v| v * q),
             ..soft(0.0, 0.0, 0.0).with(Pattern::Mottle(0.07))
         };
-        m.boulder(
+        let block = (
             at + V(0.0, 0.0, r * 0.42),
             V(r * 1.25, r * (0.95 + 0.4 * n(5)), r * (0.95 + 0.7 * n(6))),
             seed + k * 31,
-            stone,
         );
+        m.boulder(block.0, block.1, block.2, stone);
         for j in 11..14 {
             // Chips at the foot.
             let a = n(j) * TAU;
@@ -1543,11 +1566,8 @@ pub fn rock(th: Theater, i: usize) -> Model {
             );
         }
         if th == Theater::Snow {
-            m.ball(
-                at + V(0.0, 0.0, r * (1.15 + n(5))),
-                V(r * 0.7, r * 0.7, r * 0.2),
-                soft(0.92, 0.95, 1.0),
-            );
+            let z = block.0.2 + block.1.2 * (0.22 + 0.25 * n(7));
+            m.drift(block, z, 0.028, soft(0.84, 0.89, 0.98));
         }
     }
     m
@@ -1672,9 +1692,9 @@ fn ore(tone: [Mat; 2], sharp: bool, s: usize, k: i32) -> Vec<u8> {
             let (z, _, _) = height(CORNERS[s], x + 0.5, y + 0.5);
             let at = V(x, y, z * crate::solid::LEVEL);
             let r = if i == 0 {
-                0.070 + 0.0055 * stage as f32
+                0.070 + 0.0085 * stage as f32
             } else {
-                0.034 + 0.062 * q(3) * q(3) + 0.0022 * stage as f32
+                0.034 + 0.062 * q(3) * q(3) + 0.0038 * stage as f32
             };
             let t = tone[usize::from(q(4) > 0.6)];
             if sharp {

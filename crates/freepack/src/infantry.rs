@@ -23,12 +23,12 @@ const CYAN: Mat = glow(0.35, 1.0, 0.95);
 const EMBER: Mat = glow(1.0, 0.38, 0.08);
 const SAP: Mat = glow(0.45, 1.0, 0.30);
 /// The Compact's battledress and webbing.
-const NAVY: Mat = soft(0.30, 0.37, 0.46);
+const NAVY: Mat = soft(0.36, 0.44, 0.53);
 const DRILL: Mat = soft(0.52, 0.56, 0.57);
 /// The white overalls of the Compact's builders.
 const WHITE: Mat = soft(0.80, 0.80, 0.74);
 /// The Combine's greatcoats.
-const COAT: Mat = soft(0.44, 0.34, 0.23);
+const COAT: Mat = soft(0.52, 0.41, 0.28);
 /// Straps, pouches and holsters.
 const LEATHER: Mat = soft(0.58, 0.44, 0.27);
 /// The Choir's oiled rubber.
@@ -41,6 +41,9 @@ const PATINA_PALE: Mat = mat(0.36, 0.52, 0.45).metal(0.5);
 const COPPER_PALE: Mat = mat(0.66, 0.38, 0.22).metal(0.8);
 const WOOD: Mat = soft(0.36, 0.21, 0.12);
 const SOOT: Mat = soft(0.11, 0.10, 0.10);
+/// Worn boots and grimy trousers, light enough to show a stride.
+const BOOT: Mat = soft(0.24, 0.20, 0.17);
+const SOOTY: Mat = soft(0.30, 0.26, 0.23);
 const RUBBER: Mat = soft(0.09, 0.10, 0.10);
 const GLOVE: Mat = soft(0.15, 0.14, 0.14);
 const SKIN: Mat = soft(0.68, 0.47, 0.35);
@@ -449,7 +452,7 @@ fn figure(id: &str, pose: Pose) -> Model {
         "MEAUREL" => {
             // The champion: an officer's greatcoat in the owner's colour, a
             // collar of radar and a rifle meant for ships.
-            g.legs(0.064, NAVY, SOOT);
+            g.legs(0.064, NAVY, BOOT);
             g.skirts(0.13, 0.52, 0.20, 0.135, DRILL);
             g.trunk(v(0.0, 0.0, 0.46), v(0.0, 0.0, 0.80), 0.115, 0.160, PAINT);
             g.rod(v(0.0, 0.0, 0.50), v(0.0, 0.0, 0.55), 0.138, GUNMETAL);
@@ -484,7 +487,7 @@ fn figure(id: &str, pose: Pose) -> Model {
         }
         "KISTOKE" => {
             // The stoker: a long coat, a pot helmet and a drum shotgun.
-            g.legs(0.074, COAT, SOOT);
+            g.legs(0.074, COAT, BOOT);
             coat(&mut g, COAT, 0.150);
             g.trunk(v(0.0, 0.0, 0.66), v(0.0, 0.0, 0.82), 0.170, 0.150, PAINT);
             pot(&mut g, PAINT, None);
@@ -506,7 +509,7 @@ fn figure(id: &str, pose: Pose) -> Model {
         "KIBOIL" => {
             // The rocketeer: a stovepipe as long as a man, a finned rocket
             // showing at its mouth.
-            g.legs(0.078, SOOT, SOOT);
+            g.legs(0.078, SOOTY, BOOT);
             coat(&mut g, CANVAS, 0.150);
             belts(&mut g, 0.158);
             g.rod(v(0.02, 0.0, 0.60), v(0.02, 0.0, 0.76), 0.160, IRON);
@@ -549,7 +552,7 @@ fn figure(id: &str, pose: Pose) -> Model {
         "KIFITTER" => {
             // The engineer: a leather apron, a chimney on the back and a
             // wrench as long as the fitter.
-            g.legs(0.072, soft(0.20, 0.23, 0.27), SOOT);
+            g.legs(0.072, soft(0.20, 0.23, 0.27), BOOT);
             g.trunk(v(0.0, 0.0, 0.42), v(0.0, 0.0, 0.80), 0.140, 0.150, HIVIS);
             g.rod(v(0.0, 0.0, 0.66), v(0.0, 0.0, 0.76), 0.162, PAINT);
             g.trunk(v(0.07, 0.0, 0.24), v(0.05, 0.0, 0.64), 0.140, 0.118, HIDE);
@@ -576,7 +579,7 @@ fn figure(id: &str, pose: Pose) -> Model {
         }
         "KIBURN" => {
             // The burner: a furnaceman's suit between two great bottles.
-            g.legs(0.090, SOOT, SOOT);
+            g.legs(0.090, SOOTY, BOOT);
             g.trunk(v(0.0, 0.0, 0.30), v(0.0, 0.0, 0.82), 0.200, 0.185, SOOT);
             g.trunk(v(0.07, 0.0, 0.28), v(0.08, 0.0, 0.72), 0.150, 0.130, HIDE);
             g.rod(v(0.0, 0.0, 0.72), v(0.0, 0.0, 0.82), 0.200, IRON);
@@ -624,7 +627,7 @@ fn figure(id: &str, pose: Pose) -> Model {
         }
         "KIFOREM" => {
             // The champion: a giant in a greatcoat with a steam hammer.
-            g.legs(0.100, SOOT, SOOT);
+            g.legs(0.100, SOOTY, BOOT);
             g.skirts(0.17, 0.54, 0.265, 0.215, OXIDE);
             g.trunk(v(0.0, 0.0, 0.42), v(0.0, 0.0, 0.70), 0.175, 0.225, OXIDE);
             g.ball(v(0.0, 0.0, 0.70), 0.215, OXIDE);
@@ -700,7 +703,7 @@ fn figure(id: &str, pose: Pose) -> Model {
         "VCACOLY" => {
             // The soldier of the Choir: a rubber coat, a hood over a mask
             // with two green eyes, and a lance with an ampoule of acid.
-            g.legs(0.060, SLIME, SOOT);
+            g.legs(0.060, SLIME, BOOT);
             g.skirts(0.22, 0.54, 0.175, 0.130, SLIME);
             g.trunk(v(0.0, 0.0, 0.46), v(0.0, 0.0, 0.80), 0.120, 0.140, PAINT);
             g.rod(v(0.0, 0.0, 0.50), v(0.0, 0.0, 0.545), 0.136, BRASS);
@@ -735,7 +738,7 @@ fn figure(id: &str, pose: Pose) -> Model {
         "VCSPIT" => {
             // The acid mortar: a copper still on the back, its throat over
             // one shoulder.
-            g.legs(0.066, SLIME, SOOT);
+            g.legs(0.066, SLIME, BOOT);
             g.trunk(v(0.0, 0.0, 0.44), v(0.0, 0.0, 0.78), 0.130, 0.145, SLIME);
             g.rod(v(0.0, 0.0, 0.58), v(0.0, 0.0, 0.66), 0.150, PATINA);
             mask(&mut g, PATINA);
@@ -766,7 +769,7 @@ fn figure(id: &str, pose: Pose) -> Model {
             g.cone(c, c + d.times(0.44), 0.110, 0.100, GUNMETAL);
             g.rod(c + d.times(0.20), c + d.times(0.27), 0.135, BRASS);
             g.cone(c + d.times(0.40), c + d.times(0.66), 0.105, 0.215, PAINT);
-            g.rod(c + d.times(0.63), c + d.times(0.67), 0.215, COPPER);
+            g.rod(c + d.times(0.63), c + d.times(0.67), 0.215, HIDE);
             g.rod(c + d.times(0.64), c + d.times(0.690), 0.170, SOOT);
             g.ball(c + d.times(0.62), 0.085, SAP);
             g.flash(c + d.times(0.66), d, SAP);
@@ -775,7 +778,7 @@ fn figure(id: &str, pose: Pose) -> Model {
         "VCGRAFT" => {
             // The engineer: a diver's copper helmet and two extra arms of
             // steel that fold over the shoulders.
-            g.legs(0.068, SLIME, SOOT);
+            g.legs(0.068, SLIME, BOOT);
             g.trunk(v(0.0, 0.0, 0.40), v(0.0, 0.0, 0.80), 0.140, 0.152, SAFETY);
             g.trunk(v(0.05, 0.0, 0.26), v(0.05, 0.0, 0.60), 0.130, 0.110, PAINT);
             g.rod(v(0.0, 0.0, 0.78), v(0.0, 0.0, 0.83), 0.150, BRASS);
@@ -866,7 +869,7 @@ fn figure(id: &str, pose: Pose) -> Model {
                 ),
                 _ => (soft(0.36, 0.36, 0.30), soft(0.20, 0.23, 0.27), OCHRE),
             };
-            g.legs(0.056, legs, SOOT);
+            g.legs(0.056, legs, BOOT);
             g.trunk(v(0.0, 0.0, 0.44), v(0.0, 0.0, 0.80), 0.105, 0.130, top);
             match id {
                 // A long coat over a shirt and tie, and a hat.
@@ -917,7 +920,7 @@ const HIVIS: Mat = soft(0.76, 0.50, 0.14);
 
 /// Legs in cloth with knee guards, boots and a belt.
 fn trousers(g: &mut Rig<'_>, r: f32, m: Mat) {
-    g.legs(r, m, SOOT);
+    g.legs(r, m, BOOT);
     for s in [-1.0, 1.0] {
         let u = g.pose.stride * s;
         let (a, b) = (

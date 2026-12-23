@@ -1467,6 +1467,14 @@ fn vehicle_shot(id: &str, style: Style, role: usize) -> Shot {
         _ => (s.bearing, s.height, s.tight),
     };
     (s.bearing, s.height, s.tight) = angle;
+    // Closer still where the shape is known by its middle.
+    s.tight *= match id {
+        "KIWORKS" | "KITHUMP" | "VCSNAIL" => 1.16,
+        "VCMOTHER" | "KIRATTLE" => 1.26,
+        "VCTHORN" => 1.24,
+        "KIHAUL" | "VCLOUSE" | "VCBEETLE" => 1.10,
+        _ => 1.0,
+    };
     match id {
         // Black iron stands out against a burning sky.
         "KIDREAD" => {
@@ -1478,7 +1486,10 @@ fn vehicle_shot(id: &str, style: Style, role: usize) -> Shot {
         "KIWORKS" | "KIANVIL" => s.sky = Sky::Dusk,
         "KICRATE" | "KITHUMP" | "KIHAUL" | "KITUG" => s.sky = Sky::Dawn,
         // A plain sky for a crowded shape.
-        "VCKRAKEN" => s.blasts.clear(),
+        "VCKRAKEN" => {
+            s.blasts.clear();
+            s.sky = Sky::Dawn;
+        }
         "VCMOTHER" => s.sky = Sky::Dusk,
         "VCMOTH" => s.sky = Sky::Storm,
         "KIBOMB" => (s.bearing, s.height, s.roll) = (0.22, 0.30, 0.20),
@@ -1880,7 +1891,7 @@ fn shoot(id: &str, job: &Job) -> Vec<Rgb> {
                 // At a gun post the gun is what counts.
                 match role {
                     Role::Gun | Role::Flak => {
-                        a.2 = deck - 0.10;
+                        a.2 = deck + if *role == Role::Flak { 0.10 } else { -0.10 };
                         shot.height = look(deck + 0.30 * (tall - deck));
                     }
                     // The mast's head towers over the camera.
@@ -1904,7 +1915,8 @@ fn shoot(id: &str, job: &Job) -> Vec<Rgb> {
                 m.add(&g);
             }
             match (role, st) {
-                (Role::Gun | Role::Flak, _) => shot.tight = 1.0,
+                (Role::Gun, _) => shot.tight = 1.06,
+                (Role::Flak, _) => shot.tight = 1.0,
                 (Role::Radar, Style::Meridian | Style::Kiln) => shot.tight = 1.08,
                 (Role::Refinery, Style::Kiln) => {
                     (shot.bearing, shot.height, shot.tight) = (0.62, 0.13, 1.14);
@@ -1948,8 +1960,8 @@ fn shoot(id: &str, job: &Job) -> Vec<Rgb> {
                     (Style::Kiln, Role::Depot) => Sky::Dawn,
                     (Style::Kiln, Role::Dock) => Sky::Storm,
                     (Style::Kiln, _) => Sky::Dusk,
-                    (Style::Choir, Role::Depot) => Sky::Murk,
-                    (Style::Choir, _) => Sky::Murk,
+                    (Style::Choir, Role::Pad) => Sky::Murk,
+                    (Style::Choir, _) => Sky::Dawn,
                 };
             } else if st == Style::Meridian
                 && matches!(role, Role::Yard | Role::Refinery | Role::Mint)

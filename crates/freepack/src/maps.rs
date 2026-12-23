@@ -323,6 +323,24 @@ impl Plan {
                 wet[at(x, y)] = self.waters(x, y, &starts);
             }
         }
+        // The banks are worn smooth: no single cell juts out or bites in.
+        for _ in 0..2 {
+            let old = wet.clone();
+            for y in 2..side - 2 {
+                for x in 2..side - 2 {
+                    let (mut sum, mut all) = (0, 0);
+                    for dy in -2..=2i32 {
+                        for dx in -2..=2i32 {
+                            if dx * dx + dy * dy <= 5 {
+                                all += 1;
+                                sum += i32::from(old[at(x + dx, y + dy)]);
+                            }
+                        }
+                    }
+                    wet[at(x, y)] = !near(x, y, 12) && 2 * sum > all;
+                }
+            }
+        }
         // Heights at the corners: terraces that keep off bases, water and
         // roads.
         let mut heights = vec![0u8; n];
@@ -932,7 +950,7 @@ impl Field {
                     })
                 };
                 // Shoals lighten the open water here and there.
-                let shoal = self.plan.even(x, y, 4.5, 36) > 0.60;
+                let shoal = self.plan.even(x, y, 5.5, 36) > 0.53;
                 depth[self.at(x, y)] = u8::from(wet(1)) + u8::from(wet(3) && !shoal);
             }
         }

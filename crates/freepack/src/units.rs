@@ -27,7 +27,7 @@ const GUNMETAL: Mat = mat(0.22, 0.23, 0.25).metal(0.8);
 const CHROME: Mat = mat(0.62, 0.65, 0.68).metal(1.0);
 const TREAD: Mat = mat(0.17, 0.16, 0.15).with(Pattern::Ribs(0.085));
 
-const GREY: Mat = mat(0.50, 0.54, 0.56).with(Pattern::Hull(0.45));
+const GREY: Mat = mat(0.50, 0.54, 0.56).with(Pattern::Hull(0.40)).metal(0.65);
 const SLATE: Mat = mat(0.25, 0.29, 0.34).with(Pattern::Hull(0.36));
 const GLASS: Mat = mat(0.07, 0.14, 0.20).metal(1.0);
 const CYAN: Mat = glow(0.35, 1.0, 0.95);
@@ -36,17 +36,19 @@ const IRON: Mat = mat(0.31, 0.30, 0.28).with(Pattern::Hull(0.38)).metal(0.7);
 /// Blackened boiler plate, beside all the rust.
 const STEEL: Mat = mat(0.36, 0.33, 0.29).with(Pattern::Hull(0.36)).metal(0.7);
 const PLATE: Mat = mat(0.42, 0.40, 0.37).with(Pattern::Hull(0.30)).metal(0.7);
-const OXIDE: Mat = mat(0.42, 0.23, 0.145).with(Pattern::Hull(0.33));
+const OXIDE: Mat = mat(0.33, 0.215, 0.165)
+    .with(Pattern::Hull(0.30))
+    .metal(0.25);
 const CANVAS: Mat = soft(0.40, 0.35, 0.24).with(Pattern::Ribs(0.15));
 const EMBER: Mat = glow(1.0, 0.38, 0.08);
 const LAMP: Mat = glow(1.0, 0.97, 0.55);
 const HAZARD: Mat = mat(0.72, 0.52, 0.12).with(Pattern::Hazard(0.13));
 
-const PATINA: Mat = mat(0.18, 0.31, 0.28).with(Pattern::Hull(0.39));
+const PATINA: Mat = mat(0.18, 0.31, 0.28).with(Pattern::Hull(0.34)).metal(0.45);
 const MOSS: Mat = mat(0.09, 0.15, 0.14).with(Pattern::Hull(0.30));
 const BRASS: Mat = mat(0.56, 0.43, 0.21).metal(0.9);
 /// Oiled brass of the joints, darker than the plates they carry.
-const JOINT: Mat = mat(0.33, 0.25, 0.13).metal(0.7);
+const JOINT: Mat = mat(0.24, 0.185, 0.11).metal(0.5);
 /// Horn and bone, for points.
 const BONE: Mat = soft(0.62, 0.56, 0.38);
 const COPPER: Mat = mat(0.46, 0.25, 0.14).metal(0.8);
@@ -2149,6 +2151,12 @@ fn eye(m: &mut Model, c: V, d: V, r: f32) {
         c + d.times(r * 0.4),
         V(r * 0.95, r * 0.95, r * 0.95),
         glow(0.32, 0.76, 0.20),
+    );
+    // A heavy lid half shuts it.
+    m.ball(
+        c + d.times(r * 0.25) + V(0.0, 0.0, r * 0.95),
+        V(r * 1.45, r * 1.45, r * 0.75),
+        PATINA,
     );
 }
 

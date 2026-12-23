@@ -179,13 +179,60 @@ const COAL: Mat = soft(0.13, 0.12, 0.13);
 /// lenses; nothing is crooked and nothing smokes.
 fn meridian(m: &mut Model, role: Role, turn: f32) {
     let k = Style::Meridian.look();
-    let white = mat(0.62, 0.65, 0.67).metal(0.6);
+    let white = mat(0.62, 0.65, 0.67).with(Pattern::Hull(0.24)).metal(0.6);
+    // Numbers in worn white paint on a deck, read from the south.
+    let stencil = |m: &mut Model, at: V, code: i32, s: f32| {
+        const LIT: [u8; 10] = [
+            0b111_0111, 0b010_0100, 0b101_1101, 0b110_1101, 0b010_1110, 0b110_1011, 0b111_1011,
+            0b010_0101, 0b111_1111, 0b110_1111,
+        ];
+        let ink = soft(0.80, 0.80, 0.74);
+        // The way along a line across the screen, and up it.
+        let (u, v) = (V(0.7071, -0.7071, 0.0), V(-0.7071, -0.7071, 0.0));
+        for (i, digit) in [code / 10 % 10, code % 10].into_iter().enumerate() {
+            let on = LIT[digit as usize];
+            let foot = at + u.times((i as f32 - 0.5) * 1.35 * s);
+            let bar = |m: &mut Model, a: (f32, f32), b: (f32, f32)| {
+                let p = |q: (f32, f32)| foot + u.times((q.0 - 0.5) * s) + v.times((q.1 - 1.0) * s);
+                m.rod(p(a), p(b), 0.15 * s, ink);
+            };
+            for (bit, a, b) in [
+                (0, (0.0, 2.0), (1.0, 2.0)),
+                (1, (0.0, 1.0), (0.0, 2.0)),
+                (2, (1.0, 1.0), (1.0, 2.0)),
+                (3, (0.0, 1.0), (1.0, 1.0)),
+                (4, (0.0, 0.0), (0.0, 1.0)),
+                (5, (1.0, 0.0), (1.0, 1.0)),
+                (6, (0.0, 0.0), (1.0, 0.0)),
+            ] {
+                if on & (1 << bit) != 0 {
+                    bar(m, a, b);
+                }
+            }
+        }
+    };
     let plate = |m: &mut Model, x: f32, y: f32, r: f32| {
         m.cone(V(x, y, 0.0), V(x, y, 0.07), r, r - 0.05, k.floor);
         m.rod(V(x, y, 0.045), V(x, y, 0.075), r - 0.10, HOUSE);
         m.rod(V(x, y, 0.05), V(x, y, 0.085), r - 0.15, k.floor);
         m.rod(V(x, y, 0.05), V(x, y, 0.088), r - 0.30, k.trim);
         m.rod(V(x, y, 0.05), V(x, y, 0.092), r - 0.33, k.floor);
+        // The base's number, and warning stripes where craft pass.
+        let front = V(x, y, 0.0) + V(0.7071, 0.7071, 0.0).times(r - 0.40);
+        if r > 0.8 {
+            stencil(m, front + V(0.0, 0.0, 0.080), 47, 0.20);
+        }
+        for a in [0.05f32, 1.35] {
+            let c = V(x, y, 0.0) + V(r - 0.20, 0.0, 0.0).yaw(a);
+            let side = V(0.0, 1.0, 0.0).yaw(a);
+            m.block(
+                (c, c + V(0.0, 0.0, 0.096)),
+                (V(1.0, 0.0, 0.0).yaw(a), side),
+                (0.055, 0.20),
+                (0.055, 0.20),
+                HAZARD,
+            );
+        }
         // Lamps let into the rim, and service hatches between them.
         let n = (r * 8.0) as i32;
         for i in 0..n {
@@ -271,7 +318,21 @@ fn meridian(m: &mut Model, role: Role, turn: f32) {
         );
     };
     let needle = |m: &mut Model, x: f32, y: f32, z: f32, h: f32| {
-        m.cone(V(x, y, z), V(x, y, z + h), 0.045, 0.01, white);
+        // A mast in red and white with whips and a cross arm.
+        for i in 0..5 {
+            let t = |k: i32| V(x, y, z + h * k as f32 / 5.0);
+            let tone = if i % 2 == 0 {
+                soft(0.62, 0.10, 0.08)
+            } else {
+                soft(0.82, 0.82, 0.78)
+            };
+            m.rod(t(i), t(i + 1), 0.040 - 0.005 * i as f32, tone);
+        }
+        for (up, l) in [(0.55, 0.16), (0.78, 0.10)] {
+            let c = V(x, y, z + h * up);
+            let d = V(0.7071, -0.7071, 0.0).times(l);
+            m.rod(c - d, c + d, 0.016, k.trim);
+        }
         m.ball(V(x, y, z + h), V(0.045, 0.045, 0.045), k.light);
     };
     match role {

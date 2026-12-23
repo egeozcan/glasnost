@@ -143,7 +143,7 @@ fn limb(model: &Model, number: usize) -> Option<Limb> {
                 } else if flat {
                     // Broad planes stay calm: seams show, small marks hardly.
                     if (0.60..1.15).contains(&tone) {
-                        1.0 + 0.45 * (tone - 1.0)
+                        1.0 + 0.22 * (tone - 1.0)
                     } else {
                         tone
                     }
@@ -195,6 +195,12 @@ fn limb(model: &Model, number: usize) -> Option<Limb> {
         };
         // Polished plate mirrors the horizon as one clean band.
         let band = m.metal * 0.62 * (-((nn.2 - 0.60) / 0.15).powi(2)).exp();
+        // And a sheen lies slantwise over its broad faces, dark beside it.
+        let slant = (p.0 + 0.7 * p.1 + 0.9 * p.2 + 9.0).rem_euclid(0.62) / 0.62 - 0.5;
+        let sheen =
+            (-(slant / 0.10).powi(2)).exp() - 0.45 * (-((slant - 0.24) / 0.12).powi(2)).exp();
+        let broad = nn.0.abs().max(nn.1.abs()).max(nn.2.abs()) > 0.94;
+        let band = band + if broad { 0.42 * m.metal * sheen } else { 0.0 };
         let tone = tone * even * edge * (1.0 + band);
         let color = if m.house {
             // The paint is dull with dust in broad, soft patches.
@@ -226,7 +232,7 @@ fn limb(model: &Model, number: usize) -> Option<Limb> {
                     palette::nearest([0, 1, 2].map(|i| m.rgb[i] * tone * (1.0 - w) + l[i] * w))
                 }
                 // Bright metal stays in its own hue, or it would speckle.
-                None => palette::lit(m.rgb, tone, (0.22 + 0.42 * m.metal) * worn),
+                None => palette::lit(m.rgb, tone, (0.26 + 0.52 * m.metal) * worn),
             }
         };
         voxels.push(Voxel {
@@ -271,10 +277,10 @@ fn relief(solid: &impl Fn(i32, i32, i32) -> bool, x: i32, y: i32, z: i32) -> f32
     let k = near as f32 / all as f32;
     // Gentle curves stay even; only true edges and creases show.
     if k > 0.68 {
-        1.0 - 1.7 * (k - 0.68)
+        1.0 - 2.3 * (k - 0.68)
     } else if k < 0.46 {
         // Paint wears off the edges.
-        1.0 + 1.05 * (0.46 - k)
+        1.0 + 1.7 * (0.46 - k)
     } else {
         1.0
     }

@@ -538,6 +538,25 @@ impl Model {
 
     /// A stone with flat broken faces about `at`, of radii `r`.
     pub fn boulder(&mut self, at: V, r: V, seed: i32, m: Mat) -> &mut Self {
+        self.put(Shape::Hull(Self::facets(at, r, seed)), m)
+    }
+
+    /// What lies on a boulder of the same figures, above the height `z`: its
+    /// own planes, a little `thick`er.
+    pub fn drift(&mut self, (at, r, seed): (V, V, i32), z: f32, thick: f32, m: Mat) -> &mut Self {
+        let mut planes = Self::facets(at, r, seed);
+        for (n, k) in &mut planes {
+            *k += thick * n.2.max(0.15);
+        }
+        // Its foot runs aslant, as the wind left it.
+        for a in [0.4f32, 2.5, 4.6] {
+            let n = V(0.42 * a.cos(), 0.42 * a.sin(), -1.0).unit();
+            planes.push((n, n.dot(V(at.0, at.1, z))));
+        }
+        self.put(Shape::Hull(planes), m)
+    }
+
+    fn facets(at: V, r: V, seed: i32) -> Vec<(V, f32)> {
         let mut planes = Vec::new();
         for i in 0..15 {
             let q = |k: i32| noise(i, k, seed);
@@ -556,7 +575,7 @@ impl Model {
             let n = n.unit();
             planes.push((n, n.dot(at) + k));
         }
-        self.put(Shape::Hull(planes), m)
+        planes
     }
 
     /// A block between a rectangle about `from` and one about `to`; `x` and
@@ -1584,7 +1603,7 @@ impl Lens {
                 } else {
                     0.16 / self.zoom.max(0.4)
                 };
-                let ink = if self.figure { 1.7 } else { 1.0 };
+                let ink = if self.figure { 1.7 } else { 1.45 };
                 let up = see(x, y - 1) - d > gap;
                 let left = see(x - 1, y) - d > gap;
                 let under = d - see(x, y + 1) > gap || d - see(x + 1, y) > gap;
@@ -1601,6 +1620,8 @@ impl Lens {
                     1.0
                 };
                 let k = 1.0 + ink * (k - 1.0);
+                // The grain that voxels have too.
+                let k = k * (0.955 + 0.09 * noise(x, y, 37));
                 let c = c.map(|v| v * k);
                 let i = if house {
                     palette::house((c[0] * 0.3 + c[1] * 0.6 + c[2] * 0.1) * 1.05)
