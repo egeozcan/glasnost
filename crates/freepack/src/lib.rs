@@ -30,6 +30,7 @@ pub mod rules;
 pub mod solid;
 pub mod speech;
 pub mod sprite;
+pub mod stencil;
 pub mod terrain;
 pub mod text;
 pub mod units;

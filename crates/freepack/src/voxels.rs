@@ -96,6 +96,7 @@ fn limb(model: &Model, number: usize) -> Option<Limb> {
     // The skin first, with the light on each of its voxels.
     let mut skin = Vec::new();
     let mut light = vec![f32::NAN; full.len()];
+    let mut facing = vec![V(0.0, 0.0, 0.0); full.len()];
     for y in 0..n[1] {
         for x in 0..n[0] {
             for z in 0..n[2] {
@@ -142,7 +143,7 @@ fn limb(model: &Model, number: usize) -> Option<Limb> {
                 } else if flat {
                     // Broad planes stay calm: seams show, small marks hardly.
                     if (0.60..1.15).contains(&tone) {
-                        1.0 + 0.55 * (tone - 1.0)
+                        1.0 + 0.45 * (tone - 1.0)
                     } else {
                         tone
                     }
@@ -164,28 +165,37 @@ fn limb(model: &Model, number: usize) -> Option<Limb> {
                 } else {
                     0.80 + 0.45 * nn.2
                 };
-                light[at(x, y, z)] = lit
-                    * (0.42 + 0.62 * open)
-                    * relief(&solid, x, y, z)
-                    * (0.78 + 0.22 * under(z, n[2]));
+                light[at(x, y, z)] = lit * (0.34 + 0.72 * open) * (0.78 + 0.22 * under(z, n[2]));
                 // Bare metal shows where edges are worn, and grime lies low.
                 let worn = worn(&solid, x, y, z) * (0.35 + 0.65 * nn.2.max(0.0));
-                skin.push((x, y, z, p, m, nn, normal, tone, open, worn));
+                facing[at(x, y, z)] = nn;
+                let edge = relief(&solid, x, y, z);
+                skin.push((x, y, z, p, m, nn, normal, tone, open, worn, edge));
             }
         }
     }
     let mut voxels = Vec::new();
-    for (x, y, z, p, m, nn, normal, tone, open, worn) in skin {
+    for (x, y, z, p, m, nn, normal, tone, open, worn, edge) in skin {
         // Light runs smoothly over the skin, without grain.
         let (mut sum, mut count) = (0.0, 0.0);
-        for (dx, dy, dz) in ball(2) {
+        for (dx, dy, dz) in ball(4) {
             let (x, y, z) = (x + dx, y + dy, z + dz);
             if solid(x, y, z) && !light[at(x, y, z)].is_nan() {
-                sum += light[at(x, y, z)];
-                count += 1.0;
+                let i = at(x, y, z);
+                // Only what lies the same way round lends its light.
+                let w = (facing[i].dot(nn) - 0.70).max(0.0);
+                sum += w * light[i];
+                count += w;
             }
         }
-        let tone = tone * sum / count;
+        let even = if count > 0.0 {
+            sum / count
+        } else {
+            light[at(x, y, z)]
+        };
+        // Polished plate mirrors the horizon as one clean band.
+        let band = m.metal * 0.42 * (-((nn.2 - 0.60) / 0.15).powi(2)).exp();
+        let tone = tone * even * edge * (1.0 + band);
         let color = if m.house {
             // The paint is dull with dust in broad, soft patches.
             let dust = smooth(p.0 * 5.0 + 60.0, (p.1 + p.2) * 5.0 + 60.0, 17);
@@ -215,12 +225,8 @@ fn limb(model: &Model, number: usize) -> Option<Limb> {
                 Some((l, w)) => {
                     palette::nearest([0, 1, 2].map(|i| m.rgb[i] * tone * (1.0 - w) + l[i] * w))
                 }
-                None if m.metal > 0.3 && worn > 0.05 => {
-                    let shine = [0.90, 0.88, 0.84];
-                    let w = (0.30 + 0.45 * m.metal) * worn;
-                    palette::nearest([0, 1, 2].map(|i| m.rgb[i] * tone * (1.0 - w) + shine[i] * w))
-                }
-                None => palette::toned(m.rgb, tone),
+                // Bright metal stays in its own hue, or it would speckle.
+                None => palette::lit(m.rgb, tone, 0.62 * m.metal * worn),
             }
         };
         voxels.push(Voxel {

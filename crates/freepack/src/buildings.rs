@@ -4,7 +4,11 @@
 //! Models stand on a foundation whose top corner is the origin (S-0108
 //! claim 8), x along its width and y along its height, in cells.
 
-use crate::solid::{HOUSE as PAINT, Mat, Model, Pattern, V, glow, mat, soft};
+use std::collections::BTreeMap;
+use std::sync::Mutex;
+
+use crate::solid::{HOUSE as PAINT, Mat, Model, Pattern, V, eye, glow, mat, soft};
+use crate::stencil::{self, Mark, Place};
 
 /// A side's building style.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -414,20 +418,48 @@ fn meridian(m: &mut Model, role: Role, turn: f32) {
                 );
             }
             // Roof units along the ridge and a pipe down each flank.
-            for x in [0.50, 1.22, 1.95] {
-                m.slab(V(x, 1.36, 1.05), V(0.26, 0.28, 0.12), white);
-                m.slab(V(x + 0.04, 1.40, 1.16), V(0.18, 0.20, 0.02), k.trim);
+            for x in [0.61, 1.34] {
+                let c = V(x, 1.5, 1.13);
+                m.rod(c - V(0.0, 0.0, 0.14), c, 0.25, k.trim);
+                m.rod(c, c + V(0.0, 0.0, 0.012), 0.21, k.dark);
+                ring(m, c + V(0.0, 0.0, 0.02), (X, Y), 0.235, 0.040, HOUSE);
+                for i in 0..3 {
+                    let d = V(0.20, 0.0, 0.0).yaw(i as f32 * 1.0472 + 2.0 * turn);
+                    m.rod(
+                        c - d + V(0.0, 0.0, 0.02),
+                        c + d + V(0.0, 0.0, 0.02),
+                        0.020,
+                        white,
+                    );
+                }
             }
             m.slab(V(0.30, 2.29, 0.12), V(2.05, 0.05, 0.05), k.trim);
             for i in 0..5 {
                 let x = 0.42 + i as f32 * 0.40;
                 m.slab(V(x, 2.28, 0.18), V(0.22, 0.05, 0.12), GLASS);
             }
-            m.slab(V(2.40, 0.72, 0.0), V(0.10, 0.14, 0.62), white);
-            m.slab(V(2.40, 2.14, 0.0), V(0.10, 0.14, 0.62), white);
-            m.rod(V(2.425, 1.5, 0.30), V(2.44, 1.5, 0.30), 0.64, k.dark);
-            m.slab(V(2.42, 0.92, 0.0), V(0.05, 1.16, 0.35), k.dark);
-            m.rod(V(2.43, 1.5, 0.94), V(2.50, 1.5, 0.94), 0.06, k.light);
+            // A square portal stands before it, its lintel in the owner's
+            // paint and a strip of light under that.
+            for y in [0.66, 2.10] {
+                m.taper(
+                    V(2.18, y, 0.0),
+                    V(0.36, 0.24, 1.02),
+                    [0.10, 0.02, 0.02, 0.02],
+                    white,
+                );
+            }
+            m.slab(V(2.22, 0.66, 0.80), V(0.32, 1.68, 0.24), HOUSE);
+            m.slab(V(2.26, 0.88, 1.04), V(0.22, 1.24, 0.07), k.trim);
+            m.slab(V(2.40, 0.90, 0.0), V(0.05, 1.20, 0.80), k.dark);
+            m.slab(V(2.42, 0.92, 0.755), V(0.10, 1.16, 0.045), k.light);
+            for i in 0..4 {
+                // The door, drawn half up.
+                m.slab(
+                    V(2.445, 0.92, 0.50 + 0.063 * i as f32),
+                    V(0.02, 1.16, 0.045),
+                    k.trim,
+                );
+            }
             m.slab(V(2.45, 1.05, 0.07), V(0.45, 0.05, 0.02), k.light);
             m.slab(V(2.45, 1.90, 0.07), V(0.45, 0.05, 0.02), k.light);
             drum(m, 0.7, 0.42, 0.28, 0.9);
@@ -2018,6 +2050,34 @@ impl Role {
     /// Its model in `style`; `t` from 0 to 1 is the phase of its moving
     /// parts.
     pub fn model(self, style: Style, t: f32) -> Model {
+        let mut m = self.bare(style, t);
+        let mark = match style {
+            Style::Meridian => Mark::number(1 + self as usize),
+            Style::Kiln => Mark::number(61 + 2 * self as usize),
+            Style::Choir => Mark::eye(),
+        };
+        // The place is chosen once, so that a mark stays where it is while
+        // parts move and walls fall.
+        type Places = BTreeMap<(usize, usize), Option<Place>>;
+        static PLACES: Mutex<Places> = Mutex::new(BTreeMap::new());
+        let key = (style as usize, self as usize);
+        let known = PLACES.lock().ok().and_then(|p| p.get(&key).copied());
+        let at = known.unwrap_or_else(|| {
+            let still = self.bare(style, 0.0);
+            let at = stencil::place(&still, &[], &mark, (-1.0, eye()), &[0.075, 0.060, 0.050]);
+            if let Ok(mut p) = PLACES.lock() {
+                p.insert(key, at);
+            }
+            at
+        });
+        if let Some(at) = at {
+            stencil::paint(&mut m, &mark, at);
+        }
+        m
+    }
+
+    /// The model without its number.
+    fn bare(self, style: Style, t: f32) -> Model {
         let mut m = Model::new();
         let turn = t * std::f32::consts::TAU;
         match style {

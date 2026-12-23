@@ -245,7 +245,7 @@ fn wreck(
     let peak = |p: &Picture| p.px.iter().position(|c| *c != 0).unwrap_or(0) as i32 / p.w;
     let mid = lens.h / 2;
     let mut n = if k > 0.6 { 4 * HURT } else { HURT };
-    let least = if k > 0.6 { HURT + 1 } else { HURT };
+    let least = if k > 0.6 { HURT + 1 } else { 1 };
     let mut m = model.clone();
     let mut more = true;
     for _ in 0..16 {
@@ -253,13 +253,22 @@ fn wreck(
         lens.wound(&mut m, n, seed);
         let left = lens.body(&m);
         let low = (mid - peak(&left)) as f32 / (mid - peak(&whole)).max(1) as f32;
-        if k > 0.6 && (low < 0.42 || area(&left) < 0.55 * area(&whole)) && n > least {
+        // The share of the picture that no longer looks as it did.
+        let lost = left.px.iter().zip(&whole.px).filter(|(a, b)| a != b);
+        let lost = lost.count() as f32 / area(&whole);
+        let kept = area(&left) / area(&whole);
+        let (over, under) = if k > 0.6 {
+            (
+                low < 0.40 || kept < 0.50,
+                lost < 0.62 || (low > 0.80 && kept > 0.58),
+            )
+        } else {
+            (lost > 0.34, lost < 0.12)
+        };
+        if over && n > least {
             n -= 1;
             more = false;
-        } else if more
-            && (area(&left) > if k > 0.6 { 0.78 } else { 0.985 } * area(&whole)
-                || (k > 0.6 && low > 0.88 && area(&left) > 0.64 * area(&whole)))
-        {
+        } else if more && under {
             // Too little shows.
             n += 1;
         } else {

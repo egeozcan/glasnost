@@ -809,6 +809,13 @@ impl Model {
         shine(lamps, p, n)
     }
 
+    /// The first surface of any part that a ray meets: how far off it is, its
+    /// normal and its material.
+    pub fn meet(&self, o: V, d: V) -> Option<(f32, V, Mat)> {
+        let all: Vec<u16> = (0..self.parts.len() as u16).collect();
+        self.first(&all, o, d)
+    }
+
     /// The nearest of the parts in `among` that a ray meets.
     fn first(&self, among: &[u16], o: V, d: V) -> Option<(f32, V, Mat)> {
         let mut best: Option<(f32, V, Mat)> = None;
@@ -1182,7 +1189,7 @@ pub fn sun() -> V {
 
 /// Toward the viewer: along it x and y rise by *t* and z by just as much as
 /// keeps the screen row, 30 *t* pixels.
-fn eye() -> V {
+pub fn eye() -> V {
     V(1.0, 1.0, 30.0 / Z_PIXELS).unit()
 }
 
@@ -1334,6 +1341,10 @@ pub struct Lens {
     pub zoom: f32,
     /// Samples per pixel and axis.
     pub samples: i32,
+    /// Whether it shows figures of a few pixels: they get harder light and
+    /// darker gaps between their parts, as a painter of small lead soldiers
+    /// would give them.
+    pub figure: bool,
 }
 
 /// A lamp seen in a pixel: its colour, how squarely and how brightly.
@@ -1349,6 +1360,7 @@ impl Lens {
             oy: h as f32 / 2.0,
             zoom: 1.0,
             samples: 2,
+            figure: false,
         }
     }
 
@@ -1491,6 +1503,12 @@ impl Lens {
                             0.0
                         };
                         let round = (0.21 + 0.21 * sky) * (0.28 + 0.72 * open);
+                        let (round, direct) = if self.figure {
+                            (0.80 * round, 1.32 * direct)
+                        } else {
+                            (round, direct)
+                        };
+                        let gloss = if self.figure { 1.5 * gloss } else { gloss };
                         let l = (round + (1.0 - 0.22 * metal) * direct * (0.80 + 0.20 * open))
                             * ground
                             * tone
@@ -1528,7 +1546,12 @@ impl Lens {
                     continue;
                 };
                 let d = see(x, y);
-                let gap = 0.16 / self.zoom.max(0.4);
+                let gap = if self.figure {
+                    0.055
+                } else {
+                    0.16 / self.zoom.max(0.4)
+                };
+                let ink = if self.figure { 1.7 } else { 1.0 };
                 let up = see(x, y - 1) - d > gap;
                 let left = see(x - 1, y) - d > gap;
                 let under = d - see(x, y + 1) > gap || d - see(x + 1, y) > gap;
@@ -1544,6 +1567,7 @@ impl Lens {
                 } else {
                     1.0
                 };
+                let k = 1.0 + ink * (k - 1.0);
                 let c = c.map(|v| v * k);
                 let i = if house {
                     palette::house((c[0] * 0.3 + c[1] * 0.6 + c[2] * 0.1) * 1.05)

@@ -252,6 +252,15 @@ pub fn toned(c: Rgb, tone: f32) -> u8 {
     best.unwrap_or(start) as u8
 }
 
+/// As [`toned`], but moved by `shine`, from 0 to 1, toward the bright end of
+/// the ramp.
+pub fn lit(c: Rgb, tone: f32, shine: f32) -> u8 {
+    let i = usize::from(toned(c, tone)) - RAMPS_START;
+    let (ramp, s) = (i / RAMP_LEN, (i % RAMP_LEN) as f32);
+    let s = s + (14.0 - s).max(0.0) * shine;
+    (RAMPS_START + ramp * RAMP_LEN + (s + 0.5) as usize) as u8
+}
+
 /// What a lamp of index `c` leaves when it is out: its own hue, dark.
 pub fn dead(c: u8) -> u8 {
     toned(master()[usize::from(c)].map(|v| 0.05 + 0.5 * v), 0.55)

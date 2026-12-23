@@ -17,7 +17,7 @@ use crate::font::{tiny, tiny_width};
 use crate::palette::Rgb;
 use crate::portrait::{self, Flesh};
 use crate::rules::{self, SIDES};
-use crate::solid::{Mat, Model, Picture, V, glow, mat, noise, smooth, soft};
+use crate::solid::{Mat, Model, Pattern, Picture, V, glow, mat, noise, smooth, soft};
 use crate::units;
 
 /// The size of an icon.
@@ -245,6 +245,8 @@ struct Shot {
     /// Lightning, by the number of the bolt; 0 is none.
     bolt: i32,
     seed: i32,
+    /// Whether the subject is riveted together from plates.
+    plated: bool,
 }
 
 /// The bold paint that stands for the owner's colour in a side's pictures.
@@ -408,6 +410,43 @@ fn skyline(kind: Skyline, az: f32, seed: i32) -> f32 {
     }
 }
 
+/// The skin of a machine: seams between plates, their bevels and rows of
+/// rivets. Gives the tilted normal and a brightness.
+fn plates(p: V, n: V) -> (V, f32) {
+    const S: f32 = 0.21;
+    let (u, v, a, b) = if n.2.abs() > 0.72 {
+        (p.0, p.1, V(1.0, 0.0, 0.0), V(0.0, 1.0, 0.0))
+    } else {
+        let a = V(-n.1, n.0, 0.0).unit();
+        (p.dot(a), p.2, a, V(0.0, 0.0, 1.0))
+    };
+    let row = (v / S).floor();
+    let (x, y) = ((u + 0.5 * S * row).rem_euclid(S), v.rem_euclid(S));
+    let (dx, dy) = (x.min(S - x), y.min(S - y));
+    let near = dx.min(dy);
+    if near < 0.008 {
+        return (n, 0.34);
+    }
+    // Plates curve away at their rims.
+    let k = 0.55 * (1.0 - ((near - 0.008) / 0.020).min(1.0));
+    let tilt = if dx < dy {
+        a.times(if x < S / 2.0 { -k } else { k })
+    } else {
+        b.times(if y < S / 2.0 { -k } else { k })
+    };
+    let bolt = |w: f32| (w.rem_euclid(S / 3.0) - S / 6.0).abs();
+    let (r, side) = if dx < dy {
+        ((dx - 0.032).hypot(bolt(y)), dx - 0.032)
+    } else {
+        ((dy - 0.032).hypot(bolt(x)), dy - 0.032)
+    };
+    if r < 0.013 {
+        return ((n + b.times(-side * 30.0)).unit(), 1.45);
+    }
+    let own = 0.90 + 0.20 * noise((u / S) as i32 + 40, row as i32 + 40, 15);
+    ((n + tilt).unit(), own)
+}
+
 /// Everything behind the subject, seen at an angle and a place in the frame.
 fn backdrop(air: &Air, shot: &Shot, az: f32, el: f32, u: f32, v: f32) -> Rgb {
     let mut c = sky(air, shot, az, el, true);
@@ -506,6 +545,8 @@ pub struct Star {
 }
 
 struct Stage<'a> {
+    /// The ways to the fires behind the subject, and their strengths.
+    fires: Vec<(V, f32)>,
     star: &'a Star,
     balls: Vec<(V, f32)>,
     lamps: Vec<(V, V, Rgb)>,
@@ -658,6 +699,12 @@ impl Stage<'_> {
             0.10
         };
         let n = (n + V(g(11), g(12), g(13)).times(k)).unit();
+        let (n, plate) = if shot.plated && !matches!(m.pattern, Pattern::Hazard(_)) {
+            plates(p, n)
+        } else {
+            (n, 1.0)
+        };
+        base = scaled(base, plate);
         let from = p + n.times(0.004 * self.span);
         let air = &self.air;
         let sun = n.dot(self.key).max(0.0);
@@ -687,6 +734,11 @@ impl Stage<'_> {
         light = plus(light, air.key, sun * sunny);
         light = plus(light, air.rim, 1.05 * back * backlit);
         light = plus(light, self.star.model.shine(&self.lamps, p, n), 1.5);
+        // What burns behind it lights its flank.
+        for &(way, k) in &self.fires {
+            let warm = (n.dot(way) + 0.15).max(0.0) * k * open;
+            light = plus(light, [2.3, 0.85, 0.20], warm);
+        }
         let mut c = scaled(by(base, light), 1.0 - 0.60 * gloss);
         // Polish: tinted by the metal itself, and white at grazing angles.
         let r = d - n.times(2.0 * d.dot(n));
@@ -803,7 +855,7 @@ impl Stage<'_> {
 }
 
 /// The parts of the frame that a subject fills, as left, top, right, bottom.
-const ROOM: [f32; 4] = [2.0, 2.0, 58.0, 40.5];
+const ROOM: [f32; 4] = [2.0, 1.0, 58.0, 39.0];
 
 /// How much of the subject may lie beyond each edge, in thousandths.
 const CROP: u32 = 22;
@@ -838,8 +890,18 @@ fn film(star: &Star, shot: &Shot) -> Vec<Rgb> {
     );
     let toward =
         |r: f32, u: f32, b: f32| (right.times(r) + V(0.0, 0.0, u) + V(cb, sb, 0.0).times(b)).unit();
+    let fires = shot
+        .blasts
+        .iter()
+        .filter(|b| b.3 < 0.7)
+        .map(|&(x, y, r, age)| {
+            let way = toward(1.6 * (x - 0.62), 0.9 * (0.45 - y), -0.35);
+            (way, (6.0 * r * (1.0 - age)).min(1.6))
+        })
+        .collect();
     let stage = Stage {
         star,
+        fires,
         balls: star.model.balls(),
         lamps: star.model.lamps(),
         shot,
@@ -966,6 +1028,20 @@ fn veil(film: &mut [Rgb], shot: &Shot) {
                 let tone = mix(scaled(air.horizon, 0.40), scaled(air.key, 0.16), n);
                 *c = mix(*c, tone, k);
             }
+            // Sparks from a fresh fire blow across the frame.
+            if let Some(b) = shot.blasts.iter().find(|b| b.3 < 0.7) {
+                for i in 0..8 {
+                    let q = |k: i32| noise(shot.seed + i, k, 95);
+                    let far = 0.15 + 0.75 * q(1);
+                    let turn = -2.6 + 3.4 * q(2) + if b.0 < 0.6 { 1.4 } else { 0.0 };
+                    let (dx, dy) = (turn.cos(), turn.sin());
+                    let (x, y) = (b.0 + dx * far, b.1 + dy * far * 0.8);
+                    let along = (u - x) * dx + (v - y) * dy;
+                    let off = (u - x) * dy - (v - y) * dx;
+                    let k = (-(along / 0.030).powi(2) - (off / 0.010).powi(2)).exp();
+                    *c = plus(*c, [2.6, 1.1, 0.25], 0.9 * k * (1.1 - far));
+                }
+            }
             for &(x, y, r, tint) in &shot.flares {
                 let d = ((u - x).powi(2) + (v - y).powi(2)).sqrt() / r;
                 let spike = (1.0 - ((u - x).abs().min((v - y).abs())) / (0.10 * r)).max(0.0);
@@ -1031,8 +1107,8 @@ fn caption(p: &mut [Rgb], name: &str) {
     }
     let mut ink = Picture::new(W, H);
     if !name.is_empty() {
-        for y in 36..H {
-            let k = 1.0 - 0.74 * step(37.0, 42.0, y as f32);
+        for y in 38..H {
+            let k = 1.0 - 0.62 * step(38.0, 42.0, y as f32);
             for x in 0..W {
                 let i = (y * W + x) as usize;
                 p[i] = scaled(p[i], k);
@@ -1045,8 +1121,7 @@ fn caption(p: &mut [Rgb], name: &str) {
             let i = (y * W + x) as usize;
             if ink.get(x, y) != 0 {
                 p[i] = mix([1.0, 0.97, 0.88], [0.94, 0.76, 0.42], (y - 41) as f32 / 5.0);
-            } else if ink.get(x - 1, y - 1) != 0 || ink.get(x, y - 1) != 0 || ink.get(x - 1, y) != 0
-            {
+            } else if (-1..=1).any(|j| (-1..=1).any(|i| ink.get(x + i, y + j) != 0)) {
                 p[i] = [0.0; 3];
             }
             if x == 0 || y == 0 {
@@ -1113,6 +1188,7 @@ fn mood(style: Style, k: usize) -> Shot {
         dust: 0.0,
         bolt: 0,
         seed: 0,
+        plated: false,
     }
 }
 
@@ -1123,6 +1199,7 @@ fn vehicle_shot(id: &str, style: Style, role: usize) -> Shot {
     let mut s = mood(style, role);
     s.seed = seed_of(id);
     s.dust = 0.30;
+    s.plated = true;
     s.tight = 1.16;
     s.off = 1.55;
     if role % 3 == 1 {
@@ -1209,6 +1286,27 @@ fn vehicle_shot(id: &str, style: Style, role: usize) -> Shot {
                 s.blasts.push((0.18, 0.62, 0.26, 0.40));
             }
         }
+    }
+    // Some show their best side elsewhere.
+    match id {
+        "MEFOUND" => (s.bearing, s.height, s.tight) = (0.95, 0.10, 1.22),
+        "KIWORKS" => {
+            (s.bearing, s.height, s.tight) = (0.72, 0.0, 1.34);
+            s.sky = Sky::Storm;
+        }
+        "MEBARGE" => (s.bearing, s.height, s.tight) = (0.86, 0.08, 1.22),
+        "KICRATE" => {
+            (s.bearing, s.height, s.tight) = (0.55, 0.03, 1.22);
+            s.sky = Sky::Storm;
+        }
+        "MEVIGIL" | "KIRATTLE" => (s.bearing, s.height, s.tight) = (0.66, -0.01, 1.42),
+        "MESPIRE" => (s.bearing, s.height, s.tight) = (0.60, 0.02, 1.50),
+        "KIDREAD" | "KIANVIL" => s.sky = Sky::Storm,
+        "KITUG" => {
+            (s.bearing, s.height, s.tight) = (0.70, 0.05, 1.18);
+            s.sky = Sky::Storm;
+        }
+        _ => {}
     }
     s
 }
@@ -1545,8 +1643,11 @@ fn shoot(id: &str, job: &Job) -> Vec<Rgb> {
                 _ => None,
             };
             let mut shot = building_shot(id, st, *k);
+            let mut deck = 0.0;
             if let Some(g) = gun {
-                let gun = units::craft(&g).whole().yaw(0.42);
+                // It turns its muzzle past the camera's shoulder.
+                let gun = units::craft(&g).whole().yaw(shot.bearing - 0.50);
+                deck = m.bounds().map_or(0.0, |b| b.1.2);
                 let z = |m: &Model, top: bool| {
                     m.bounds().map_or(0.0, |b| if top { b.1.2 } else { b.0.2 })
                 };
@@ -1564,8 +1665,16 @@ fn shoot(id: &str, job: &Job) -> Vec<Rgb> {
             };
             let on = match role {
                 Role::Pad => guest(10, V(1.0, 1.0, 0.75), 0.55),
-                Role::Depot => guest(3, V(1.5, 1.5, 0.16), 0.35),
-                Role::Dock => guest(7, V(2.15, 1.75, 0.0), 0.80),
+                Role::Depot => guest(
+                    if st == Style::Choir { 5 } else { 3 },
+                    V(1.5, 1.5, 0.16),
+                    0.35,
+                ),
+                Role::Dock => guest(
+                    if st == Style::Choir { 8 } else { 7 },
+                    V(2.15, 1.75, 0.0),
+                    0.80,
+                ),
                 _ => None,
             };
             // The camera lies on the ground and looks up at what matters.
@@ -1583,9 +1692,14 @@ fn shoot(id: &str, job: &Job) -> Vec<Rgb> {
                 // Its foot may leave the frame.
                 a.2 = 0.22 * tall;
                 // At a gun post the gun is what counts.
-                if matches!(role, Role::Gun | Role::Flak) {
-                    a.2 = 0.42 * tall;
-                    shot.height = look(0.42 * tall);
+                match role {
+                    Role::Gun | Role::Flak => {
+                        a.2 = deck - 0.10;
+                        shot.height = look(deck + 0.30 * (tall - deck));
+                    }
+                    // The mast's head towers over the camera.
+                    Role::Radar => a.2 = 0.48 * tall,
+                    _ => {}
                 }
             }
             if let Some(g) = on {
@@ -1593,9 +1707,9 @@ fn shoot(id: &str, job: &Job) -> Vec<Rgb> {
                 if let Some((a, b)) = g.bounds() {
                     let room = (b - a).times(0.06);
                     shot.focus = Some((a - room, b + room));
-                    shot.tight = if *role == Role::Pad { 1.0 } else { 1.22 };
+                    shot.tight = if *role == Role::Pad { 1.18 } else { 1.34 };
                     if let (Role::Pad, Some((f, _))) = (role, shot.focus.as_mut()) {
-                        f.2 = 0.12;
+                        f.2 = a.2 - 0.20;
                     }
                     shot.height = match role {
                         // It has just left the deck, over the camera's head.
@@ -1606,8 +1720,12 @@ fn shoot(id: &str, job: &Job) -> Vec<Rgb> {
                 }
                 m.add(&g);
             }
-            match role {
-                Role::Gun | Role::Flak => shot.tight = 1.02,
+            match (role, st) {
+                (Role::Gun | Role::Flak, _) => shot.tight = 1.0,
+                (Role::Radar, _) => shot.tight = 1.08,
+                (Role::Refinery, Style::Kiln) => shot.bearing = 1.25,
+                (Role::Lab, Style::Kiln) => shot.bearing = 0.42,
+                (Role::Refinery, Style::Choir) => shot.tight = 1.30,
                 _ => {}
             }
             if (*role == Role::Pad || *k % 3 == 0) && st == Style::Kiln {
