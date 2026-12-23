@@ -162,7 +162,9 @@ fn flash(r: f32, frames: usize, ramp: Ramp, lamp: u8, seed: i32) -> Vec<Picture>
                 let (c, z) = (x / d, y / d);
                 let g =
                     |q: f32, n: i32| smooth(c * q + 40.0, z * q + 40.0, seed + n + 5 * f as i32);
-                let edge = 0.62 + 0.70 * (g(1.9, 0) - 0.30).max(0.0) + 0.2 * (g(4.0, 2) - 0.5);
+                // Long tongues of fire between short ones.
+                let tongue = (g(2.6, 0) - 0.42).max(0.0);
+                let edge = 0.46 + 1.35 * tongue + 0.2 * (g(4.0, 2) - 0.5);
                 let curl = smooth(x / 4.0 + 60.0, y / 4.0 + 60.0, seed + f as i32) - 0.5;
                 let v = 1.0 - d / (k * edge) + (0.30 + 0.9 * t) * curl - 0.52 * t;
                 let grain = noise(x as i32 + 300, y as i32 + 300, seed + f as i32);
@@ -1722,12 +1724,12 @@ pub fn frames(name: &str) -> Vec<Picture> {
         "ZAPG" => zap(17.0, 9, Ramp::Grass, 6, 8),
         "SPLATS" => acid(18.0, 11, 3),
         "SPLATL" => acid(30.0, 18, 14),
-        "FLASHO" => flash(20.0, 3, Ramp::Fire, 1, 1),
+        "FLASHO" => flash(25.0, 3, Ramp::Fire, 1, 1),
         "FLASHB" => flash(29.0, 5, Ramp::Fire, 2, 2),
-        "FLASHC" => flash(20.0, 3, Ramp::Water, 8, 1),
+        "FLASHC" => flash(25.0, 3, Ramp::Water, 8, 1),
         "FLASHX" => flash(26.0, 5, Ramp::Water, 8, 4),
         "DRIP" => drip(7),
-        "FLASHG" => flash(20.0, 3, Ramp::Grass, 6, 1),
+        "FLASHG" => flash(25.0, 3, Ramp::Grass, 6, 1),
         "FIRE1" => fire(7.0, 17.0, 12, 1),
         "FIRE2" => fire(12.0, 28.0, 14, 2),
         "FIRE3" => fire(18.0, 40.0, 16, 3),

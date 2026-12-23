@@ -256,7 +256,11 @@ fn meridian(id: &str) -> Craft {
             let z = |x: f32, z: f32| V(x, 0.0, z);
             m.rod(z(0.0, 0.03), z(0.0, 0.17), 0.60, RUBBER);
             ring(&mut m, z(0.0, 0.10), (X, Y), 0.58, 0.085, RUBBER);
-            ring(&mut m, z(0.0, 0.03), (X, Y), 0.65, 0.028, CYAN);
+            // Lift pads burn round its rim with dark gaps between them.
+            for i in 0..9 {
+                let (s, c) = (i as f32 * std::f32::consts::TAU / 9.0).sin_cos();
+                m.ball(V(0.64 * c, 0.64 * s, 0.03), V(0.085, 0.085, 0.035), CYAN);
+            }
             m.cone(z(0.0, 0.15), z(0.0, 0.26), 0.62, 0.55, GREY);
             // The rim carries the owner's paint between its four lashings.
             ring(&mut m, z(0.0, 0.215), (X, Y), 0.60, 0.040, HOUSE);
@@ -523,7 +527,16 @@ fn meridian(id: &str) -> Craft {
                 V(-0.45, 0.43, 0.030),
                 V(-0.45, -0.43, 0.030),
             ];
-            limb(&mut m, &edge, 0.026, 0.026, CYAN);
+            // Lift pads along its edges, with dark gaps between them.
+            limb(&mut m, &edge, 0.026, 0.026, GUNMETAL);
+            for e in edge.windows(2) {
+                let way = e[1] - e[0];
+                let n = if way.len() > 0.6 { 3 } else { 1 };
+                for i in 0..n {
+                    let t = |k: f32| e[0] + way.times((i as f32 + k) / n as f32);
+                    m.rod(t(0.26), t(0.74), 0.034, CYAN);
+                }
+            }
             for s in SIDES {
                 limb(
                     &mut m,
@@ -745,12 +758,15 @@ fn meridian(id: &str) -> Craft {
                     RUBBER,
                 );
                 m.ball(V(0.34, 0.225 * s, 0.05), V(0.17, 0.075, 0.075), RUBBER);
-                m.rod(
-                    V(-0.62, 0.255 * s, 0.03),
-                    V(0.40, 0.255 * s, 0.03),
-                    0.055,
-                    CYAN,
-                );
+                for i in 0..4 {
+                    let x = -0.60 + 0.26 * i as f32;
+                    m.rod(
+                        V(x, 0.255 * s, 0.03),
+                        V(x + 0.15, 0.255 * s, 0.03),
+                        0.055,
+                        CYAN,
+                    );
+                }
             }
             hull(&mut m, -0.63, 0.67, 0.228, 0.09, RUBBER);
             for s in SIDES {
@@ -2427,6 +2443,15 @@ fn choir(id: &str) -> Craft {
             eye(&mut m, V(0.31, 0.0, 0.29), X, 0.042);
             let mut t = Model::new();
             t.rod(V(0.0, 0.0, 0.33), V(0.0, 0.0, 0.38), 0.17, BRASS);
+            // Striped blast plates to both sides, a flask of gas behind.
+            for s in SIDES {
+                t.slab(
+                    V(-0.18, 0.225 * s - 0.018, 0.36),
+                    V(0.34, 0.036, 0.20),
+                    HAZARD,
+                );
+            }
+            tank(&mut t, V(-0.24, -0.15, 0.44), V(-0.24, 0.15, 0.44), 0.065);
             t.taper(
                 V(-0.17, -0.21, 0.37),
                 V(0.30, 0.42, 0.13),
@@ -2587,7 +2612,31 @@ fn choir(id: &str) -> Craft {
             }
             // The door astern.
             m.rod(V(-0.50, 0.0, 0.22), V(-0.45, 0.0, 0.22), 0.19, GUNMETAL);
-            m.rod(V(-0.515, 0.0, 0.22), V(-0.49, 0.0, 0.22), 0.055, BRASS);
+            // It stands open: a lit hold over a striped ramp let down behind.
+            m.rod(
+                V(-0.515, 0.0, 0.25),
+                V(-0.49, 0.0, 0.25),
+                0.135,
+                SAP.dim(0.7),
+            );
+            m.block(
+                (V(-0.50, 0.0, 0.12), V(-0.80, 0.0, 0.0)),
+                (Y, V(-0.37, 0.0, 0.93)),
+                (0.19, 0.022),
+                (0.17, 0.020),
+                HAZARD,
+            );
+            // A gunner's cupola rides on its shoulders.
+            m.rod(V(0.36, 0.0, 0.42), V(0.36, 0.0, 0.54), 0.115, GUNMETAL);
+            m.ball(V(0.36, 0.0, 0.54), V(0.105, 0.105, 0.07), MOSS);
+            for s in SIDES {
+                m.rod(
+                    V(0.42, 0.05 * s, 0.55),
+                    V(0.72, 0.05 * s, 0.60),
+                    0.026,
+                    GUNMETAL,
+                );
+            }
             return walker(
                 m,
                 legs(&[-0.38, -0.17, 0.05, 0.26, 0.48], 0.20, 0.38, 0.14, 0.032),
@@ -2760,6 +2809,20 @@ fn choir(id: &str) -> Craft {
                 COPPER,
             );
             m.ball(V(0.34, 0.0, 0.16), V(0.13, 0.10, 0.09), MOSS);
+            for s in SIDES {
+                // Guns in its cheeks, stripes at its wingtips.
+                m.rod(
+                    V(0.36, 0.085 * s, 0.12),
+                    V(0.60, 0.085 * s, 0.11),
+                    0.024,
+                    GUNMETAL,
+                );
+                m.slab(
+                    V(-0.20, 0.665 * s - 0.03, 0.265),
+                    V(0.26, 0.06, 0.045),
+                    HAZARD,
+                );
+            }
             for x in [-0.36, -0.22, -0.08] {
                 m.rod(V(x, 0.0, 0.155), V(x + 0.03, 0.0, 0.155), 0.105, BRASS);
             }

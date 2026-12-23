@@ -1555,11 +1555,11 @@ fn vehicle_shot(id: &str, style: Style, role: usize) -> Shot {
         "MEKEEL" => (0.62, 0.04, 1.00),
         "MESPIRE" => (0.50, -0.02, 1.12),
         "KIWORKS" => (0.72, 0.0, 1.06),
-        "KIHAUL" => (-1.20, 0.14, 1.04),
+        "KIHAUL" => (0.60, 0.16, 1.04),
         "KIRIVET" => (0.78, 0.06, 1.06),
         "KIANVIL" => (0.46, -0.005, 1.14),
         "KIRATTLE" => (0.66, 0.0, 1.10),
-        "KITHUMP" => (-0.55, 0.30, 0.96),
+        "KITHUMP" => (-0.50, 0.12, 0.96),
         "KICRATE" => (-0.60, 0.04, 1.24),
         "KITUG" => (0.66, 0.06, 1.08),
         "KIDREAD" => (0.24, 0.0, 1.50),
@@ -1567,10 +1567,10 @@ fn vehicle_shot(id: &str, style: Style, role: usize) -> Shot {
         "VCGRAZE" => (0.62, 0.05, 1.06),
         "VCBEETLE" => (0.52, 0.02, 1.10),
         "VCBEHEM" => (0.46, 0.03, 1.12),
-        "VCTHORN" => (-0.70, 0.16, 1.02),
+        "VCTHORN" => (-0.62, 0.02, 1.02),
         "VCSNAIL" => (0.62, 0.02, 1.16),
         "VCLOUSE" => (-0.60, 0.04, 1.12),
-        "VCEEL" => (0.66, 0.04, 0.96),
+        "VCEEL" => (0.50, 0.06, 0.96),
         "VCKRAKEN" => (0.62, 0.20, 1.06),
         _ => (s.bearing, s.height, s.tight),
     };
@@ -1598,7 +1598,7 @@ fn vehicle_shot(id: &str, style: Style, role: usize) -> Shot {
         "MESKIFF" => s.sky = Sky::Dusk,
         "MEGLEAN" => s.sky = Sky::Hangar,
         "KIWORKS" | "KIANVIL" => s.sky = Sky::Dusk,
-        "KICRATE" | "KITHUMP" | "KIHAUL" | "KITUG" => s.sky = Sky::Dawn,
+        "KICRATE" | "KITHUMP" | "KIHAUL" | "KITUG" | "VCTHORN" | "VCEEL" => s.sky = Sky::Dawn,
         // A plain sky for a crowded shape.
         "VCKRAKEN" => {
             s.blasts.clear();
@@ -1700,39 +1700,38 @@ fn power(name: &str) -> (Star, Shot) {
             s.flares = vec![(0.625, 0.80, 0.42, [0.25, 0.8, 1.2])];
         }
         "AegisDome" => {
-            m = Role::Lab.model(Style::Meridian, 0.1);
-            if let Some((lo, hi)) = m.bounds() {
-                m = m.at(V(-(lo.0 + hi.0) / 2.0, -(lo.1 + hi.1) / 2.0, 0.0));
-            }
+            // A tank sits out a barrage under the field.
+            m = units::craft("MEHALO").whole();
             // Meridians and parallels of light around it.
             let cyan = glow(0.30, 0.85, 1.0);
-            let r = 1.55;
-            for i in 0..4 {
-                let a = i as f32 * PI / 4.0;
+            let r = 0.92;
+            for i in 0..3 {
+                let a = 0.35 + i as f32 * PI / 3.0;
                 ring(
                     &mut m,
                     V(0.0, 0.0, 0.0),
                     (V(a.cos(), a.sin(), 0.0), up),
                     r,
-                    0.018,
+                    0.026,
                     cyan,
                 );
             }
-            for k in [0.0f32, 0.42, 0.84] {
+            for k in [0.0f32, 0.62] {
                 let c = V(0.0, 0.0, r * k.sin());
                 ring(
                     &mut m,
                     c,
                     (V(1.0, 0.0, 0.0), V(0.0, 1.0, 0.0)),
                     r * k.cos(),
-                    0.018,
+                    0.026,
                     cyan,
                 );
             }
-            s.sky = Sky::Night;
-            s.floor = Floor::Deck;
-            s.bearing = 0.8;
-            s.height = 0.18;
+            s.sky = Sky::Inferno;
+            s.floor = Floor::Earth;
+            s.focus = Some((V(-0.80, -0.80, 0.0), V(0.80, 0.80, 0.98)));
+            s.bearing = 0.62;
+            s.height = 0.10;
             s.blasts = vec![(0.10, 0.30, 0.20, 0.25), (1.14, 0.24, 0.22, 0.35)];
             s.flares = vec![(0.625, 0.10, 0.30, [0.08, 0.35, 0.6])];
         }
@@ -1894,44 +1893,8 @@ fn power(name: &str) -> (Star, Shot) {
 /// A piece of a side's wall, seen along its length.
 fn wall(style: Style) -> Model {
     let mut m = Model::new();
-    let k = style.look();
     for i in 0..4 {
-        let y = i as f32 * 0.5;
-        match style {
-            Style::Meridian => {
-                m.wedge(V(-0.10, y, 0.0), V(0.20, 0.5, 0.40), 0.04, 0.0, k.wall);
-                m.wedge(
-                    V(-0.14, y - 0.06, 0.0),
-                    V(0.28, 0.12, 0.58),
-                    0.05,
-                    0.0,
-                    crate::solid::HOUSE,
-                );
-                m.rod(V(0.09, y, 0.30), V(0.09, y + 0.5, 0.30), 0.022, k.light);
-            }
-            Style::Kiln => {
-                m.slab(V(-0.1, y, 0.0), V(0.2, 0.5, 0.42), k.wall);
-                m.slab(V(-0.14, y, 0.0), V(0.28, 0.2, 0.54), k.wall);
-                m.slab(
-                    V(-0.16, y - 0.02, 0.50),
-                    V(0.32, 0.24, 0.07),
-                    crate::solid::HOUSE,
-                );
-            }
-            Style::Choir => {
-                m.rod(V(0.0, y, 0.08), V(0.0, y + 0.5, 0.08), 0.10, k.wall);
-                for j in 0..3 {
-                    let z = y + j as f32 * 0.17;
-                    m.cone(V(0.0, z, 0.0), V(0.10, z, 0.66), 0.06, 0.008, k.trim);
-                }
-                m.rod(
-                    V(0.02, y, 0.32),
-                    V(0.02, y + 0.5, 0.32),
-                    0.028,
-                    crate::solid::HOUSE,
-                );
-            }
-        }
+        m.add(&crate::terrain::wall_piece(style, 5, 0).at(V(0.0, i as f32, 0.0)));
     }
     m
 }
@@ -2048,9 +2011,9 @@ fn close_up(role: &Role, style: Style, shot: &mut Shot) -> Option<Star> {
                 (Role::Dock, Style::Choir) => {
                     ((0.70, 0.04, 1.0), (V(0.2, 0.2, 0.1), V(2.4, 2.4, 1.5)))
                 }
-                (_, Style::Meridian) => ((0.70, 0.30, 1.0), (V(0.1, 0.1, 0.1), V(1.8, 1.8, 1.2))),
-                (_, Style::Kiln) => ((0.62, 0.34, 1.04), (V(0.1, 0.1, 0.1), V(1.8, 1.8, 1.2))),
-                _ => ((0.70, 0.26, 1.0), (V(0.1, 0.1, 0.1), V(1.8, 1.8, 1.2))),
+                (_, Style::Meridian) => ((0.70, 0.17, 1.06), (V(0.1, 0.1, 0.1), V(1.8, 1.8, 1.2))),
+                (_, Style::Kiln) => ((0.62, 0.20, 1.12), (V(0.1, 0.1, 0.1), V(1.8, 1.8, 1.2))),
+                _ => ((0.70, 0.14, 1.06), (V(0.1, 0.1, 0.1), V(1.8, 1.8, 1.2))),
             };
             (shot.bearing, shot.height, shot.tight) = at;
             shot.focus = Some(box_);
@@ -2239,9 +2202,18 @@ fn shoot(id: &str, job: &Job) -> Vec<Rgb> {
         }
         Job::Wall(s) => {
             let mut shot = building_shot(id, side(*s), 2);
-            shot.bearing = 0.95;
-            shot.height = 0.16;
-            shot.tight = 1.25;
+            // Down among the rubble at its foot, fire on the other side.
+            shot.bearing = 0.98;
+            shot.height = 0.02;
+            shot.tight = 1.0;
+            shot.off = 1.0;
+            shot.focus = Some((V(-0.2, 1.5, 0.10), V(0.2, 3.6, 0.72)));
+            shot.sky = if side(*s) == Style::Meridian {
+                Sky::Night
+            } else {
+                Sky::Inferno
+            };
+            shot.blasts = vec![(0.22, 0.36, 0.26, 0.35)];
             let star = Star {
                 model: wall(side(*s)),
                 flesh: None,
@@ -2276,15 +2248,32 @@ fn shoot(id: &str, job: &Job) -> Vec<Rgb> {
             take(&star, &shot, rules::name_of(who))
         }
         Job::Vehicle(who, s, role) => {
-            let star = Star {
-                model: units::craft(who).whole(),
-                flesh: None,
+            let model = units::craft(who).whole();
+            let mut shot = vehicle_shot(who, side(*s), *role);
+            // The part it is known by, as shares of its length, width and
+            // height, fills the frame; the rest may leave it.
+            let part = match *who {
+                "VCTHORN" => Some(([0.18, 0.12, 0.30], [0.95, 0.88, 1.0])),
+                "VCEEL" => Some(([0.62, 0.0, 0.0], [1.0, 1.0, 1.0])),
+                "KITHUMP" => Some(([0.25, 0.10, 0.28], [0.95, 0.90, 1.0])),
+                "MESPIRE" => Some(([0.30, 0.0, 0.18], [0.75, 1.0, 1.0])),
+                "MEVIGIL" => Some(([0.15, 0.12, 0.10], [1.0, 0.88, 1.0])),
+                "MEHALO" => Some(([0.25, 0.05, 0.10], [1.0, 0.95, 0.95])),
+                "KIANVIL" => Some(([0.30, 0.05, 0.10], [1.0, 0.95, 0.95])),
+                _ => None,
             };
-            take(
-                &star,
-                &vehicle_shot(who, side(*s), *role),
-                rules::name_of(who),
-            )
+            if let (Some((a, b)), Some((lo, hi))) = (part, model.bounds()) {
+                let at = |k: [f32; 3]| {
+                    V(
+                        lo.0 + (hi.0 - lo.0) * k[0],
+                        lo.1 + (hi.1 - lo.1) * k[1],
+                        lo.2 + (hi.2 - lo.2) * k[2],
+                    )
+                };
+                shot.focus = Some((at(a), at(b)));
+                shot.tight = 1.02;
+            }
+            take(&Star { model, flesh: None }, &shot, rules::name_of(who))
         }
         Job::Power(name) => {
             let (star, shot) = power(name);

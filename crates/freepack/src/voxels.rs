@@ -239,10 +239,17 @@ fn limb(model: &Model, number: usize) -> Option<Limb> {
         let color = if m.house {
             // The paint is dull with dust in broad, soft patches.
             let dust = smooth(p.0 * 5.0 + 60.0, (p.1 + p.2) * 5.0 + 60.0, 17);
-            palette::house((0.62 + 0.09 * dust + 0.40 * worn) * tone)
+            // Its shades run wider than those of bare plate.
+            palette::house((0.62 + 0.10 * dust + 0.46 * worn) * tone.powf(1.30))
         } else if m.glow {
             // White-hot above, cooler toward the rim and below.
-            palette::burning(m.rgb, 0.36 + 0.44 * nn.2 + 0.20 * (open - 0.7))
+            // Lift fire under a hull flickers from white to nearly out.
+            let low = 1.0 - ((z as f32 / n[2] as f32) / 0.22).min(1.0);
+            let wave = smooth(p.0 * 9.0 + 60.0, p.1 * 9.0 + 60.0, 23) - 0.55;
+            palette::burning(
+                m.rgb,
+                0.36 + 0.44 * nn.2 + 0.20 * (open - 0.7) + 1.1 * low * wave,
+            )
         } else {
             // Lamps tint what is close to them.
             let spill = [(3, 0.42), (6, 0.18)].into_iter().find_map(|(r, w)| {
@@ -310,11 +317,11 @@ fn relief(solid: &impl Fn(i32, i32, i32) -> bool, x: i32, y: i32, z: i32) -> f32
     }
     let k = near as f32 / all as f32;
     // Gentle curves stay even; only true edges and creases show.
-    if k > 0.68 {
-        1.0 - 2.3 * (k - 0.68)
+    if k > 0.64 {
+        1.0 - 3.2 * (k - 0.64)
     } else if k < 0.46 {
         // Paint wears off the edges.
-        1.0 + 1.7 * (0.46 - k)
+        1.0 + 2.3 * (0.46 - k)
     } else {
         1.0
     }

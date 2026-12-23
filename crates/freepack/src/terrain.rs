@@ -1783,173 +1783,225 @@ pub fn resources() -> Vec<(String, Vec<u8>)> {
 // spec: S-0112 claim 7 (frame = 16 × damage stage + connection bits)
 pub fn wall(style: Style) -> Vec<u8> {
     let lens = Lens::centred(90, 90);
-    let k = style.look();
-    let up = |z: f32| V(0.0, 0.0, z);
-    let patina = mat(0.30, 0.50, 0.44).metal(0.5);
-    let brass = mat(0.60, 0.46, 0.22).metal(0.9);
     let (mut body, mut shade) = (Vec::new(), Vec::new());
     for stage in 0..3 {
         for bits in 0..16 {
-            let mut m = Model::new();
-            let ways = [
-                (1, V(0.0, -0.5, 0.0)),
-                (2, V(0.5, 0.0, 0.0)),
-                (4, V(0.0, 0.5, 0.0)),
-                (8, V(-0.5, 0.0, 0.0)),
-            ];
-            let h = [0.58, 0.52, 0.34][stage];
-            for (bit, d) in ways {
-                if bits & bit == 0 {
-                    continue;
-                }
-                let n = |j: i32| noise(j, bit, 9 + stage as i32);
-                match style {
-                    Style::Meridian => {
-                        // A low steel wall with one clean beam above it.
-                        let reach = if stage == 2 { 0.62 } else { 1.0 };
-                        if stage == 2 {
-                            m.ball(
-                                d.times(0.86) + up(0.03),
-                                V(0.09, 0.07, 0.05),
-                                soft(0.80, 0.86, 0.92),
-                            );
-                        }
-                        let side = V(d.1.abs(), d.0.abs(), 0.0);
-                        for i in 0..4 {
-                            let (a, b) = (i as f32 / 4.0 + 0.02, (i + 1) as f32 / 4.0 - 0.02);
-                            if b > reach {
-                                continue;
-                            }
-                            // Panels, each with a rib between.
-                            let sunk = if stage > 0 { 0.13 * n(i + 5) } else { 0.0 };
-                            let (p, q) = (d.times(a), d.times(b));
-                            let lo = V(p.0.min(q.0), p.1.min(q.1), 0.0) - side.times(0.075);
-                            let hi = V(p.0.max(q.0), p.1.max(q.1), 0.0) + side.times(0.075);
-                            m.slab(
-                                lo,
-                                hi - lo + up(0.27 - sunk),
-                                mat(0.66, 0.69, 0.72).metal(0.7),
-                            );
-                        }
-                        m.rod(up(0.05), d.times(reach) + up(0.05), 0.105, k.trim);
-                        if stage == 0 {
-                            m.rod(up(0.40), d + up(0.40), 0.060, k.light);
-                        }
-                    }
-                    Style::Kiln => {
-                        // Four blocks of brick a side, some of them shot away.
-                        for i in 0..4 {
-                            let lost =
-                                stage as f32 * 0.24 * n(i) + if stage == 2 { 0.08 } else { 0.0 };
-                            let (a, b) = (d.times(i as f32 / 4.0), d.times((i + 1) as f32 / 4.0));
-                            let lo = V(a.0.min(b.0), a.1.min(b.1), 0.0);
-                            let hi = V(a.0.max(b.0), a.1.max(b.1), 0.0);
-                            let w = V(
-                                if d.0 == 0.0 { 0.10 } else { 0.0 },
-                                if d.1 == 0.0 { 0.10 } else { 0.0 },
-                                0.0,
-                            );
-                            let size = hi - lo + w.times(2.0);
-                            let top = (h - 0.06 - lost).max(0.08);
-                            m.slab(lo - w, size + up(top), k.wall);
-                            if lost < 0.05 {
-                                m.slab(
-                                    lo - w.times(1.25) + up(top),
-                                    size + w.times(0.5) + up(0.05),
-                                    k.trim,
-                                );
-                            }
-                        }
-                    }
-                    Style::Choir => {
-                        m.rod(up(0.08), d + up(0.08), 0.13, patina.dim(0.85));
-                        m.rod(up(0.21), d + up(0.21), 0.040, brass);
-                        for i in 0..3 {
-                            if stage as f32 * 0.32 > n(i + 40) {
-                                continue;
-                            }
-                            // Hooked claws in even rank, all bent the same way.
-                            let p = d.times((i as f32 + 0.75) / 3.0);
-                            let lean = V(0.10, 0.10, 0.0);
-                            let tall = h * if i == 1 { 1.12 } else { 0.90 };
-                            let tip = p + lean + up(tall);
-                            let mid = p + lean.times(-0.3) + up(tall * 0.5);
-                            let sharp = stage == 0 || n(i + 80) > 0.5;
-                            limb(&mut m, &[p, mid, tip], 0.078, 0.016, patina);
-                            m.cone(p, p + up(0.20), 0.115, 0.090, brass);
-                            if sharp {
-                                let drop = tip - V(0.0, 0.0, 0.05);
-                                m.ball(drop, V(0.036, 0.036, 0.055), k.light);
-                            } else {
-                                m.boulder(p + V(0.12, 0.12, 0.04), V(0.07, 0.07, 0.05), i, patina);
-                            }
-                        }
-                    }
-                }
-            }
-            match style {
-                Style::Meridian => {
-                    let steel = mat(0.72, 0.75, 0.78).metal(0.9);
-                    m.rod(up(0.0), up(0.08), 0.21, k.trim);
-                    m.cone(up(0.06), up(h - 0.06), 0.17, 0.13, steel);
-                    m.rod(up(h - 0.18), up(h - 0.07), 0.165, HOUSE);
-                    m.ball(up(h - 0.05), V(0.16, 0.16, 0.12), steel);
-                    let lamp = if stage == 0 { k.light } else { k.dark };
-                    m.ball(up(h + 0.06), V(0.06, 0.06, 0.06), lamp);
-                }
-                Style::Kiln => {
-                    m.slab(V(-0.14, -0.14, 0.0), V(0.28, 0.28, h), k.wall);
-                    m.slab(V(-0.17, -0.17, h), V(0.34, 0.34, 0.05), k.trim);
-                    if stage < 2 {
-                        m.wedge(
-                            V(-0.13, -0.13, h + 0.05),
-                            V(0.26, 0.26, 0.12),
-                            0.13,
-                            0.13,
-                            HOUSE,
-                        );
-                    }
-                }
-                Style::Choir => {
-                    m.ball(up(0.10), V(0.18, 0.18, 0.17), patina);
-                    m.rod(up(0.17), up(0.22), 0.165, brass);
-                    m.ball(up(0.24), V(0.14, 0.14, 0.10), HOUSE);
-                    let bend = [up(0.2), V(0.05, 0.02, h * 0.7), V(-0.03, 0.04, h * 1.25)];
-                    limb(&mut m, &bend, 0.07, 0.012, patina);
-                    if stage == 0 {
-                        m.ball(bend[2], V(0.035, 0.035, 0.05), k.light);
-                    }
-                }
-            }
-            let mut m = if stage > 0 {
-                m.charred(1.0 - 0.14 * stage as f32)
-            } else {
-                m
-            };
-            if style == Style::Meridian && stage > 0 {
-                // The field fails: what is left of it sputters between gaps.
-                m.ball(up(h + 0.06), V(0.07, 0.07, 0.07), k.light);
-                for (bit, d) in ways {
-                    if bits & bit == 0 {
-                        continue;
-                    }
-                    let n = |j: i32| noise(j, bit, 31 + stage as i32);
-                    for (i, z) in (0..1).zip([0.40]) {
-                        let from = 0.12 + 0.10 * n(i);
-                        let to = from + 0.24 + 0.16 * n(i + 5);
-                        m.rod(d.times(from) + up(z), d.times(to) + up(z), 0.028, k.light);
-                        if stage == 1 {
-                            let on = to + 0.14 + 0.10 * n(i + 9);
-                            m.rod(d.times(on) + up(z), d + up(z), 0.028, k.light);
-                        }
-                    }
-                }
-            }
+            let m = wall_piece(style, bits, stage);
             body.push(lens.body(&m));
             shade.push(lens.shadow(&m));
         }
     }
     sprite::shp_shadowed(body, shade)
+}
+
+/// The wall in one cell, about its middle: `bits` tells to which sides it
+/// goes on and `stage` how much of it is shot away.
+pub fn wall_piece(style: Style, bits: i32, stage: usize) -> Model {
+    let k = style.look();
+    let up = |z: f32| V(0.0, 0.0, z);
+    let patina = mat(0.22, 0.38, 0.34).metal(0.5);
+    let brass = mat(0.60, 0.46, 0.22).metal(0.9);
+    let steel = mat(0.62, 0.66, 0.70).metal(0.95);
+    let dark = mat(0.20, 0.22, 0.25).metal(0.8);
+    let footing = soft(0.40, 0.39, 0.36);
+    let mut m = Model::new();
+    let ways = [
+        (1, V(0.0, -0.5, 0.0)),
+        (2, V(0.5, 0.0, 0.0)),
+        (4, V(0.0, 0.5, 0.0)),
+        (8, V(-0.5, 0.0, 0.0)),
+    ];
+    for (bit, d) in ways {
+        if bits & bit == 0 {
+            continue;
+        }
+        let n = |j: i32| noise(j, bit, 9 + stage as i32);
+        let side = V(d.1.abs(), d.0.abs(), 0.0);
+        // A piece of the run from `a` to `b` of the way out, `w` to each
+        // side, from the height `z` to `top`.
+        let piece = |m: &mut Model, (a, b): (f32, f32), w: f32, (z, top): (f32, f32), t: Mat| {
+            let (p, q) = (d.times(a), d.times(b));
+            let lo = V(p.0.min(q.0), p.1.min(q.1), z) - side.times(w);
+            let hi = V(p.0.max(q.0), p.1.max(q.1), top) + side.times(w);
+            m.slab(lo, hi - lo, t);
+        };
+        // Broken lumps lie at its foot.
+        let lumps = |m: &mut Model, count: i32, tone: Mat| {
+            for i in 0..count {
+                let out = if n(i + 60) > 0.5 { 1.0 } else { -1.0 };
+                let r = 0.045 + 0.055 * n(i + 61);
+                let at =
+                    d.times(0.15 + 0.85 * n(i + 62)) + side.times(out * (0.13 + 0.12 * n(i + 63)));
+                m.boulder(at + up(r * 0.5), V(r, r * 0.9, r * 0.8), i + bit, tone);
+            }
+        };
+        piece(&mut m, (0.0, 1.0), 0.155, (0.0, 0.045), footing);
+        match style {
+            Style::Meridian => {
+                // A steel trough, and over it three bars of light held taut
+                // between ribs of the same steel as the Compact's domes.
+                let foot = [0.17, 0.14, 0.09][stage];
+                piece(&mut m, (0.0, 1.0), 0.105, (0.04, foot), dark);
+                piece(&mut m, (0.0, 1.0), 0.075, (foot, foot + 0.035), steel);
+                for (i, t) in [0.40f32, 0.86].into_iter().enumerate() {
+                    let i = i as i32;
+                    let lost = stage as f32 * 0.42 > n(i + 5) + 0.12;
+                    let tall = if lost { 0.24 + 0.08 * n(i) } else { 0.62 };
+                    let p = d.times(t);
+                    let out = side.times(if lost { 0.10 } else { 0.0 });
+                    m.cone(p + up(foot), p + out + up(tall), 0.050, 0.036, steel);
+                    if !lost {
+                        m.rod(p + up(0.53), p + up(0.60), 0.062, HOUSE);
+                    }
+                }
+                for (i, z) in [0.27, 0.38, 0.49].into_iter().enumerate() {
+                    match stage {
+                        0 => {
+                            m.rod(up(z), d + up(z), 0.026, k.light);
+                        }
+                        1 if i != 1 => {
+                            // The field fails and only sputters.
+                            let from = 0.20 + 0.25 * n(i as i32 + 20);
+                            m.rod(d.times(from) + up(z), d + up(z), 0.020, k.light);
+                        }
+                        _ => {}
+                    }
+                }
+                lumps(&mut m, 3 * stage as i32, dark);
+            }
+            Style::Kiln => {
+                // Brick between iron piers, under a coping of cast iron with
+                // spikes; a shot wall is ragged course by course.
+                let parts = 10;
+                for i in 0..parts {
+                    let t = |j: i32| (i + j) as f32 / parts as f32;
+                    let wave = (0.55 * n(i / 3) + 0.45 * n(i + 30)) * stage as f32;
+                    let top = (0.48 - 0.30 * wave).max(0.10);
+                    let whole = top > 0.40;
+                    piece(&mut m, (t(0), t(1)), 0.095, (0.04, top), k.wall);
+                    if whole {
+                        piece(&mut m, (t(0), t(1)), 0.125, (top, top + 0.05), k.trim);
+                    }
+                }
+                for t in [0.42, 0.92] {
+                    let top = if stage == 0 {
+                        0.56
+                    } else {
+                        0.52 - 0.34 * n((t * 9.0) as i32) * stage as f32
+                    };
+                    piece(
+                        &mut m,
+                        (t - 0.055, t + 0.055),
+                        0.130,
+                        (0.0, top.max(0.16)),
+                        dark,
+                    );
+                    if stage == 0 {
+                        m.cone(
+                            d.times(t) + up(0.54),
+                            d.times(t) + up(0.70),
+                            0.035,
+                            0.006,
+                            dark,
+                        );
+                    }
+                }
+                if stage == 0 {
+                    // A loophole with fire behind it.
+                    piece(&mut m, (0.60, 0.74), 0.100, (0.25, 0.33), k.light);
+                }
+                lumps(&mut m, 5 * stage as i32, k.wall);
+            }
+            Style::Choir => {
+                m.rod(up(0.11), d + up(0.11), 0.135, patina);
+                m.rod(up(0.25), d + up(0.25), 0.036, brass);
+                for t in [0.30, 0.72] {
+                    m.rod(
+                        d.times(t) + up(0.11),
+                        d.times(t + 0.07) + up(0.11),
+                        0.150,
+                        brass,
+                    );
+                }
+                for i in 0..3 {
+                    // Hooked claws in even rank, all bent the same way.
+                    let p = d.times((i as f32 + 0.75) / 3.0);
+                    if stage as f32 * 0.34 > n(i + 40) {
+                        m.cone(p + up(0.18), p + up(0.27), 0.085, 0.070, brass);
+                        continue;
+                    }
+                    let lean = V(0.10, 0.10, 0.0);
+                    let tall = [0.62, 0.56, 0.44][stage] * if i == 1 { 1.12 } else { 0.90 };
+                    let tip = p + lean + up(tall);
+                    let mid = p + lean.times(-0.3) + up(tall * 0.5);
+                    limb(&mut m, &[p, mid, tip], 0.074, 0.014, patina);
+                    m.cone(p, p + up(0.22), 0.110, 0.088, brass);
+                    if stage == 0 || n(i + 80) > 0.6 {
+                        m.ball(tip - up(0.05), V(0.036, 0.036, 0.055), k.light);
+                    }
+                }
+                lumps(&mut m, 3 * stage as i32, patina);
+            }
+        }
+    }
+    let h = [0.62, 0.56, 0.36][stage];
+    match style {
+        Style::Meridian => {
+            // The post carries a ring, the Compact's mark, about its lamp.
+            m.cone(up(0.0), up(0.12), 0.215, 0.185, dark);
+            m.cone(up(0.10), up(h - 0.10), 0.145, 0.105, steel);
+            m.rod(up(0.24), up(0.33), 0.146, HOUSE);
+            if stage < 2 {
+                m.rod(up(h - 0.12), up(h - 0.04), 0.135, dark);
+                crate::buildings::ring(
+                    &mut m,
+                    up(h + 0.06),
+                    (V(0.7071, -0.7071, 0.0), V(0.0, 0.0, 1.0)),
+                    0.125,
+                    0.034,
+                    steel,
+                );
+                m.ball(
+                    up(h + 0.06),
+                    V(0.070, 0.070, 0.070),
+                    if stage == 0 { k.light } else { k.dark },
+                );
+            }
+        }
+        Style::Kiln => {
+            m.slab(V(-0.17, -0.17, 0.0), V(0.34, 0.34, 0.09), dark);
+            m.slab(V(-0.14, -0.14, 0.0), V(0.28, 0.28, h), k.wall);
+            if stage < 2 {
+                m.slab(V(-0.17, -0.17, h), V(0.34, 0.34, 0.05), k.trim);
+                m.wedge(
+                    V(-0.13, -0.13, h + 0.05),
+                    V(0.26, 0.26, 0.12),
+                    0.13,
+                    0.13,
+                    HOUSE,
+                );
+            } else {
+                m.slab(V(-0.14, -0.14, h), V(0.15, 0.28, 0.12), k.wall);
+                m.slab(V(-0.14, -0.14, h), V(0.28, 0.12, 0.06), k.wall);
+            }
+        }
+        Style::Choir => {
+            m.cone(up(0.0), up(0.06), 0.20, 0.18, footing);
+            m.ball(up(0.14), V(0.185, 0.185, 0.17), patina);
+            m.rod(up(0.20), up(0.25), 0.170, brass);
+            m.ball(up(0.27), V(0.145, 0.145, 0.11), HOUSE);
+            let bend = [up(0.2), V(0.05, 0.02, h * 0.7), V(-0.03, 0.04, h * 1.25)];
+            limb(&mut m, &bend, 0.07, 0.012, patina);
+            if stage == 0 {
+                m.ball(bend[2], V(0.040, 0.040, 0.055), k.light);
+            }
+        }
+    }
+    if stage > 0 {
+        m.charred(1.0 - 0.12 * stage as f32)
+    } else {
+        m
+    }
 }
 
 /// The crates: on land, a wooden one, and afloat.
