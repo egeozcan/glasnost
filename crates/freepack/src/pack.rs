@@ -27,6 +27,8 @@ type Job = Box<dyn Fn() -> Vec<Item> + Send + Sync>;
 pub type Archives = BTreeMap<String, Vec<(String, Vec<u8>)>>;
 
 const PHASES: usize = 12;
+/// Places where a damaged building is broken open.
+const HURT: usize = 2;
 
 fn building_lens(size: (i32, i32)) -> Lens {
     let n = size.0 + size.1;
@@ -120,6 +122,46 @@ fn rubble(m: &mut Model, size: (i32, i32), k: f32, seed: i32) {
     }
 }
 
+fn seed_of(name: &str) -> i32 {
+    name.bytes().fold(7, |h, b| h * 5 % 9973 + i32::from(b))
+}
+
+/// A building of which the share `k` is lost, among its own rubble.
+fn wreck(lens: &Lens, model: &Model, size: (i32, i32), k: f32, seed: i32) -> [Picture; 2] {
+    let mut m = model.clone();
+    // The first breaks are the same however much is lost.
+    lens.wound(&mut m, if k > 0.6 { 2 * HURT } else { HURT }, seed);
+    let shadow = lens.shadow(&m);
+    let bare = lens.body(&m);
+    rubble(&mut m, size, k, seed);
+    let mut body = lens.body(&m);
+    // What lost its hold has fallen.
+    for (x, y) in bare.loose() {
+        if body.get(x, y) == bare.get(x, y) {
+            body.set(x, y, 0);
+        }
+    }
+    [body.scorched(k, seed), shadow]
+}
+
+/// Every building of a side, damaged and nearly destroyed, for a contact
+/// sheet.
+pub fn wrecks(side: usize) -> Vec<Picture> {
+    let (code, _, st, _) = SIDES[side];
+    let lens = Lens::centred(320, 260);
+    let mut out = Vec::new();
+    for (r, suffix) in rules::ROLES {
+        let model = r.model(st, 0.0);
+        let seed = seed_of(&format!("{code}{suffix}"));
+        for k in [0.54, 0.74] {
+            let [body, mut p] = wreck(&lens, &model, r.size(), k, seed);
+            p.paste(&body, 0, 0);
+            out.push(p);
+        }
+    }
+    out
+}
+
 /// A building's sprites: itself, its moving parts, and its rising.
 fn building(
     name: &str,
@@ -130,18 +172,13 @@ fn building(
     let lens = building_lens(size);
     let at_rest = model(0.0);
     let whole = lens.body(&at_rest);
-    let seed = name.bytes().fold(7, |h, b| h * 5 % 9973 + i32::from(b));
-    // Hurt, it stands among its own rubble.
-    let wreck = |k: f32| {
-        let mut m = at_rest.clone();
-        lens.wound(&mut m, (k * 10.0 - 3.0) as usize, seed);
-        rubble(&mut m, size, k, seed);
-        lens.body(&m).scorched(k, seed)
-    };
-    let (hurt, gone) = (wreck(0.54), wreck(0.74));
+    let seed = seed_of(name);
+    let [hurt, hurt_shadow] = wreck(&lens, &at_rest, size, 0.54, seed);
+    let [gone, gone_shadow] = wreck(&lens, &at_rest, size, 0.74, seed);
+    let shadow = lens.shadow(&at_rest);
     let sprite = sprite::shp_shadowed(
         vec![whole.clone(), hurt, whole, gone],
-        vec![lens.shadow(&at_rest); 4],
+        vec![shadow.clone(), hurt_shadow, shadow, gone_shadow],
     );
     let ar = |n: String, b: Vec<u8>| ("conquer.mix".to_owned(), n, b);
     let mut out = vec![ar(format!("{name}.SHP"), sprite)];
@@ -159,6 +196,10 @@ fn building(
         ));
     }
     if buildup {
+        // Damaged, its machines stand still and it burns.
+        let at = lens.wound(&mut at_rest.clone(), HURT, seed);
+        let blaze = fx::blaze((lens.w, lens.h), &at, PHASES, seed);
+        out.push(ar(format!("{name}AD.SHP"), sprite::shp(&blaze)));
         const N: usize = 20;
         let top = at_rest.bounds().map_or(1.0, |b| b.1.2);
         let up: Vec<Model> = (0..N)

@@ -543,14 +543,11 @@ impl Model {
     fn lost(&self, p: V) -> bool {
         self.bites.iter().any(|&(c, r)| {
             let d = V(p.0 - c.0, p.1 - c.1, (p.2 - c.2).min(0.0));
-            let r = r
-                * (0.72
-                    + 0.55
-                        * smooth(
-                            (p.0 - p.1) / 0.11 + 60.0,
-                            (p.2 * 1.2 - p.0) / 0.11 + 60.0,
-                            23,
-                        ));
+            // The outline is the same at every height above the point, so
+            // that no crumbs hang in the air.
+            let a = (p.0 - p.1) / 0.11 + 60.0;
+            let b = (p.2.min(c.2) * 1.2 - p.0 - p.1) / 0.11 + 60.0;
+            let r = r * (0.78 + 0.44 * smooth(a, b, 23));
             d.dot(d) < r * r
         })
     }
@@ -579,14 +576,24 @@ impl Model {
                     k(a).total_cmp(&k(b))
                 })?;
                 let n = (V(c.0, c.1, p.2.max(c.2)) - p).unit();
-                let ember = smooth((p.0 - p.1) / 0.09 + 70.0, p.2 / 0.07 + 70.0, 29) > 0.84;
+                let ember = smooth((p.0 - p.1) / 0.09 + 70.0, p.2 / 0.07 + 70.0, 29) > 0.86;
+                // Floors and struts show as pale edges in the dark inside.
+                let floor = p.2.rem_euclid(0.26) < 0.045;
+                let strut = (p.0 - p.1).rem_euclid(0.30) < 0.035;
                 let m = if ember {
                     glow(1.0, 0.38, 0.08)
                 } else {
+                    let k = if floor {
+                        0.62
+                    } else if strut {
+                        0.46
+                    } else {
+                        0.24
+                    };
                     let grey = (m.rgb[0] + m.rgb[1] + m.rgb[2]) / 3.0;
                     mat(0.0, 0.0, 0.0)
-                        .with(Pattern::Mottle(0.05))
-                        .tint(m.rgb.map(|c| 0.05 + 0.24 * c + 0.18 * grey))
+                        .with(Pattern::Mottle(0.06))
+                        .tint(m.rgb.map(|c| 0.08 + k * (0.55 * c + 0.45 * grey)))
                 };
                 return Some((gone, n, m));
             }
@@ -911,7 +918,7 @@ impl Picture {
                     + 0.35 * smooth(u / 4.0, v / 4.0, seed + 1)
                     - (1.0 - k);
                 // Soot lies thickest where it burnt longest.
-                let dark = 1 + (burn * 34.0).clamp(0.0, 8.0) as i32;
+                let dark = 1 + (burn * 17.0).clamp(0.0, 5.0) as i32;
                 let c = if c == palette::LAMPS + 3 {
                     // Embers glow on.
                     c
@@ -921,7 +928,7 @@ impl Picture {
                     } else {
                         Ramp::Steel.at(4)
                     }
-                } else if burn > 0.04 && c >= HOUSE_END {
+                } else if burn > 0.17 && c >= HOUSE_END {
                     // Soot takes the wall's own light.
                     Ramp::Concrete.at(i32::from(c % 16) - dark + 1)
                 } else if c >= HOUSE_END {
@@ -934,6 +941,38 @@ impl Picture {
             }
         }
         out
+    }
+    /// The pixels of pieces that hang loose: every patch that does not touch
+    /// the largest one.
+    pub fn loose(&self) -> Vec<(i32, i32)> {
+        let mut seen = vec![false; (self.w * self.h) as usize];
+        let mut patches: Vec<Vec<(i32, i32)>> = Vec::new();
+        for y in 0..self.h {
+            for x in 0..self.w {
+                let mut patch = Vec::new();
+                let mut next = vec![(x, y)];
+                while let Some((x, y)) = next.pop() {
+                    if !(0..self.w).contains(&x) || !(0..self.h).contains(&y) {
+                        continue;
+                    }
+                    let at = (y * self.w + x) as usize;
+                    if self.get(x, y) == 0 || std::mem::replace(&mut seen[at], true) {
+                        continue;
+                    }
+                    patch.push((x, y));
+                    for j in -1..=1 {
+                        for i in -1..=1 {
+                            next.push((x + i, y + j));
+                        }
+                    }
+                }
+                if !patch.is_empty() {
+                    patches.push(patch);
+                }
+            }
+        }
+        patches.sort_by_key(|p| std::cmp::Reverse(p.len()));
+        patches.into_iter().skip(1).flatten().collect()
     }
     /// Fills a rectangle.
     pub fn fill(&mut self, x: i32, y: i32, w: i32, h: i32, c: u8) {
@@ -1187,8 +1226,8 @@ impl Lens {
     }
 
     /// Breaks pieces out of the model where they show: `n` places, the
-    /// highest first.
-    pub fn wound(&self, model: &mut Model, n: usize, seed: i32) {
+    /// highest first. Gives the pixels where it broke.
+    pub fn wound(&self, model: &mut Model, n: usize, seed: i32) -> Vec<(f32, f32)> {
         let eye = eye();
         let top = model.bounds().map_or(1.0, |b| b.1.2);
         let all: Vec<u16> = (0..model.parts.len() as u16).collect();
@@ -1210,7 +1249,7 @@ impl Lens {
                 continue;
             }
             hurt.push(p);
-            let r = (0.17 + 0.10 * q(3)) * (0.6 + 0.4 * top.min(1.2));
+            let r = (0.23 + 0.12 * q(3)) * (0.6 + 0.4 * top.min(1.2));
             // It gapes a little below what was hit.
             let c = p - eye.times(0.05);
             model.bites.push((c, r));
@@ -1220,6 +1259,7 @@ impl Lens {
                 model.bites.push((c + side, r * (0.45 + 0.35 * q(8 + j))));
             }
         }
+        hurt.into_iter().map(|p| self.spot(p)).collect()
     }
 
     /// The model's shadow on level ground.
@@ -1227,13 +1267,16 @@ impl Lens {
         let sun = sun();
         let mut out = Picture::new(self.w, self.h);
         let (blocks, balls) = (self.blocks(model, sun), model.balls());
+        let all: Vec<u16> = (0..model.parts.len() as u16).collect();
         for y in 0..self.h {
             for x in 0..self.w {
                 if blocks[(y / BLOCK * (self.w / BLOCK + 1) + x / BLOCK) as usize].is_empty() {
                     continue;
                 }
                 let p = self.ground(x as f32 + 0.5, y as f32 + 0.5);
-                if model.blocked(&balls, p + V(0.0, 0.0, 0.01), sun)
+                let from = p + V(0.0, 0.0, 0.01);
+                if model.blocked(&balls, from, sun)
+                    && (model.bites.is_empty() || model.struck(&all, from, sun).is_some())
                     || model.sample(p + V(0.0, 0.0, 0.01)).is_some()
                 {
                     out.set(x, y, palette::SHADOW);

@@ -129,14 +129,13 @@ fn main() {
     let mut v = Vec::new();
     for style in STYLES {
         for (role, _) in rules::ROLES {
-            let p = stand(&role.model(style, 0.1), 220, 220);
-            v.push(p.clone());
-            v.push(p.scorched(0.52, v.len() as i32));
+            v.push(stand(&role.model(style, 0.1), 220, 220));
         }
     }
     save("buildings", &v, 8);
     for (i, s) in rules::SIDES.iter().enumerate() {
         save(&format!("working-{}", s.0), &pack::working(i, 0.3), 8);
+        save(&format!("wrecks-{}", s.0), &pack::wrecks(i), 8);
     }
     let civil: Vec<_> = Civil::ALL
         .iter()

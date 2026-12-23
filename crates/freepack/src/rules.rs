@@ -2488,7 +2488,8 @@ pub const ANIMATIONS: &[(&str, &str)] = &[
 fn working_parts() -> impl Iterator<Item = String> {
     let ours = SIDES
         .into_iter()
-        .flat_map(|s| ROLES.map(|(_, end)| format!("{}{end}A", s.0)));
+        .flat_map(|s| ["A", "AD"].map(|k| (s.0, k)))
+        .flat_map(|(side, k)| ROLES.map(|(_, end)| format!("{side}{end}{k}")));
     let pump = CIVILS
         .into_iter()
         .filter(|c| c.0 == Civil::Pump)
@@ -2968,7 +2969,7 @@ pub fn art_ini() -> String {
         let (w, h) = role.size();
         let _ = writeln!(
             out,
-            "\n[{name}]\nImage={name}\nCameo={name}IC\nFoundation={w}x{h}\nHeight={}\nBuildup={name}MK\nActiveAnim={name}A\nActiveAnimPowered=yes\nTheater=no\nNewTheater=no\nPrimaryFireFLH=0,0,{}",
+            "\n[{name}]\nImage={name}\nCameo={name}IC\nFoundation={w}x{h}\nHeight={}\nBuildup={name}MK\nActiveAnim={name}A\nActiveAnimDamaged={name}AD\nActiveAnimPowered=yes\nTheater=no\nNewTheater=no\nPrimaryFireFLH=0,0,{}",
             height_of(role),
             if role == Role::Heavy { 420 } else { 160 },
         );
@@ -2981,6 +2982,11 @@ pub fn art_ini() -> String {
         let _ = writeln!(
             out,
             "\n[{name}A]\nImage={name}A\nLoopStart=0\nLoopCount=-1\nRate=300\nNormalized=yes"
+        );
+        // spec: S-0108 (a slot's damaged name)
+        let _ = writeln!(
+            out,
+            "\n[{name}AD]\nImage={name}AD\nLoopStart=0\nLoopCount=-1\nRate=500\nNormalized=yes"
         );
     }
     for (c, name) in CIVILS {

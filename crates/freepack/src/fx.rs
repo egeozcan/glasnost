@@ -280,8 +280,106 @@ fn zap(r: f32, frames: usize, ramp: Ramp, lamp: u8, seed: i32) -> Vec<Picture> {
         .collect()
 }
 
-/// A splash of drops of a liquid.
-fn splat(r: f32, frames: usize, ramp: Ramp, seed: i32) -> Vec<Picture> {
+/// Sap that bursts, spreads in a seething pool and eats away in vapour.
+fn acid(r: f32, frames: usize, seed: i32) -> Vec<Picture> {
+    let (w, h) = ((r * 2.6) as i32 / 2 * 2 + 4, (r * 2.8) as i32 / 2 * 2 + 4);
+    (0..frames)
+        .map(|f| {
+            let t = (f as f32 + 0.5) / frames as f32;
+            let wide = r * (0.35 + 0.65 * (1.0 - (1.0 - t).powi(4)));
+            let dry = (t - 0.55).max(0.0) * 2.2;
+            paint(w, h, |x, y| {
+                // Drops thrown out in low arcs, each with a thin tail.
+                for i in 0..(9 + (r * 0.35) as i32) {
+                    let q = |k: i32| noise(i, k, seed + 9);
+                    let a = (i as f32 + q(1)) * 2.4;
+                    let far = r * (0.45 + 0.70 * q(2));
+                    let life = 0.45 + 0.35 * q(3);
+                    for tail in 0..3 {
+                        let u = t / life - tail as f32 * 0.055;
+                        if !(0.0..1.0).contains(&u) || t > life {
+                            continue;
+                        }
+                        let px = a.cos() * far * u;
+                        let py = a.sin() * far * 0.5 * u - r * (1.2 + 1.8 * q(4)) * u * (1.0 - u);
+                        let size = (0.7 + r * 0.045 * (0.5 + q(5))) * (1.0 - 0.28 * tail as f32);
+                        let (dx, dy) = (x - px, y - py);
+                        if dx * dx + dy * dy < size * size {
+                            return Some(if tail == 0 && dx - dy > size * 0.3 {
+                                Dot::Lamp(1)
+                            } else if tail < 2 {
+                                Dot::Lamp(6)
+                            } else {
+                                Dot::Tone(Ramp::Grass, 0.55)
+                            });
+                        }
+                    }
+                }
+                // The first gush stands up in the middle.
+                let gush = 1.0 - t / 0.34;
+                if gush > 0.0 {
+                    let up = -y / (r * 1.15 * (0.35 + 2.6 * t).min(1.0));
+                    let half = r
+                        * 0.34
+                        * gush.sqrt()
+                        * (1.0 - 0.75 * up)
+                        * (0.65 + 0.8 * wisps(x + 40.0, y + 60.0 * t, 3.0 + r * 0.06, seed + 2));
+                    if (-0.12..1.0).contains(&up) && x.abs() < half {
+                        let lit = 0.5 + 0.5 * x / half;
+                        return Some(if lit > 0.80 {
+                            Dot::Lamp(1)
+                        } else if lit > 0.42 {
+                            Dot::Lamp(6)
+                        } else {
+                            Dot::Tone(Ramp::Grass, 0.40 + 0.7 * lit)
+                        });
+                    }
+                }
+                // Bubbles swell in the pool and burst.
+                for i in 0..(5 + (r * 0.35) as i32) {
+                    let q = |k: i32| noise(i, k, seed + 31);
+                    let u = (t * 2.6 + q(1)).fract();
+                    let (a, d) = (q(2) * TAU, wide * 0.72 * q(3).sqrt());
+                    let size = (0.8 + r * 0.10 * (0.4 + q(4))) * u;
+                    let (dx, dy) = (x - a.cos() * d, y - a.sin() * d * 0.5 + size * 0.4);
+                    let e = (dx * dx + dy * dy).sqrt() / size.max(0.1);
+                    if e < 1.0 && t > 0.08 && dry < 0.75 {
+                        return Some(if dx - dy > size * 0.7 {
+                            Dot::Lamp(1)
+                        } else if e > 0.72 {
+                            Dot::Tone(Ramp::Grass, 0.28)
+                        } else {
+                            Dot::Tone(Ramp::Grass, 0.80)
+                        });
+                    }
+                }
+                let ragged = wisps(x, y * 2.0, 3.0 + r * 0.12, seed);
+                let d = ((x / wide).powi(2) + (y * 2.0 / wide).powi(2)).sqrt();
+                let pool = 1.0 - d - 0.55 * (1.0 - ragged) - dry * (0.4 + ragged * 0.8) + 0.12;
+                if pool > 0.0 {
+                    return Some(if pool < 0.09 {
+                        Dot::Tone(Ramp::Grass, 0.22)
+                    } else if pool > 0.34 && dry < 0.2 {
+                        Dot::Lamp(6)
+                    } else {
+                        Dot::Tone(Ramp::Grass, 0.42 + 0.9 * pool)
+                    });
+                }
+                // Vapour, thin enough to see through.
+                let up = -y / (r * 1.25);
+                let spread = 1.0 - (x / (wide * (0.75 + 0.35 * up))).powi(2);
+                let mist = wisps(x + 6.0 * up, y + r * 1.3 * t, 3.4 + r * 0.10, seed + 6);
+                let k = mist + 0.30 * spread - 0.55 * up - 0.45 * (t - 0.55).abs();
+                let gap = ((x.floor() + y.floor()) as i32).rem_euclid(2) == 0;
+                ((0.0..1.0).contains(&up) && spread > 0.0 && k > if gap { 0.58 } else { 0.76 })
+                    .then_some(Dot::Tone(Ramp::Grass, 0.34 + 0.45 * k))
+            })
+        })
+        .collect()
+}
+
+/// Drops of water thrown out.
+fn splat(r: f32, frames: usize, seed: i32) -> Vec<Picture> {
     let s = (r * 2.8) as i32 / 2 * 2 + 4;
     let n = 9 + (r * 0.5) as i32;
     (0..frames)
@@ -324,29 +422,33 @@ fn splat(r: f32, frames: usize, ramp: Ramp, seed: i32) -> Vec<Picture> {
                     - 0.7 * (1.0 - smooth(x / 4.0 + 30.0, y / 4.0 + 30.0, seed))
                     - (t - 0.5).max(0.0) * 1.6;
                 if v > 0.0 {
-                    // Wet drops: a highlight, a bright body and a dark skin.
-                    Some(if ramp != Ramp::Grass {
-                        Dot::Tone(ramp, 0.55 + 0.40 * top)
-                    } else if top > 0.62 && v > 0.30 && t < 0.75 {
-                        Dot::Lamp(1)
-                    } else if top > 0.28 && t < 0.8 {
-                        Dot::Lamp(6)
-                    } else {
-                        // Thick at the middle, dark and clear at the rim.
-                        Dot::Tone(ramp, 0.42 + 0.34 * top + 0.40 * v.min(0.7))
-                    })
+                    Some(Dot::Tone(Ramp::Water, 0.55 + 0.40 * top))
                 } else if pool > 0.0 {
-                    Some(if ramp == Ramp::Grass && pool > 0.45 && t < 0.6 {
-                        Dot::Lamp(7)
-                    } else {
-                        Dot::Tone(ramp, 0.34 + 0.5 * pool.min(0.8))
-                    })
+                    Some(Dot::Tone(Ramp::Water, 0.34 + 0.5 * pool.min(0.8)))
                 } else {
                     None
                 }
             })
         })
         .collect()
+}
+
+/// Flames and black smoke from the pixels where a building broke, as an
+/// endless loop of pictures of a size.
+pub fn blaze((w, h): (i32, i32), at: &[(f32, f32)], frames: usize, seed: i32) -> Vec<Picture> {
+    let mut out = vec![Picture::new(w, h); frames];
+    for (k, &(x, y)) in at.iter().enumerate() {
+        let k = k as i32;
+        let big = 1.0 - 0.25 * (k % 3) as f32;
+        let flames = fire(8.0 * big, 19.0 * big, frames, seed + 13 * k);
+        for (f, on) in out.iter_mut().enumerate() {
+            let t = f as f32 / frames as f32;
+            plume(on, x, y - 12.0 * big, 0.62 * big, t, seed + k, "FIRE");
+            let p = &flames[f];
+            on.paste(p, x as i32 - p.w / 2, y as i32 + 4 - p.h / 2);
+        }
+    }
+    out
 }
 
 /// A fire that burns without end.
@@ -421,6 +523,8 @@ pub fn plume(on: &mut Picture, x: f32, y: f32, strength: f32, t: f32, seed: i32,
     }
     let (ramp, base, rise) = if side == "KI" {
         (Ramp::Grey, 0.40, 54.0)
+    } else if side == "FIRE" {
+        (Ramp::Grey, 0.12, 62.0)
     } else {
         (Ramp::Snow, 0.72, 24.0)
     };
@@ -580,7 +684,7 @@ fn ring(r: f32, frames: usize, ramp: Ramp, out: bool, thick: f32) -> Vec<Picture
 /// Water thrown up.
 fn splash(r: f32, frames: usize, seed: i32) -> Vec<Picture> {
     let s = (r * 3.0) as i32 / 2 * 2;
-    let drops = splat(r, frames, Ramp::Water, seed);
+    let drops = splat(r, frames, seed);
     (0..frames)
         .map(|f| {
             let t = (f as f32 + 0.5) / frames as f32;
@@ -1181,8 +1285,8 @@ pub fn frames(name: &str) -> Vec<Picture> {
         "ZAPM" => nova(16.0, 11, 47),
         "ZAPL" => nova(34.0, 15, 53),
         "ZAPG" => zap(17.0, 9, Ramp::Leaf, 6, 8),
-        "SPLATS" => splat(13.0, 11, Ramp::Grass, 3),
-        "SPLATL" => splat(34.0, 16, Ramp::Grass, 14),
+        "SPLATS" => acid(13.0, 11, 3),
+        "SPLATL" => acid(30.0, 18, 14),
         "FLASHO" => flash(12.0, 3, Ramp::Fire, 1, 1),
         "FLASHB" => flash(22.0, 5, Ramp::Fire, 2, 2),
         "FLASHC" => flash(13.0, 3, Ramp::Teal, 8, 1),
