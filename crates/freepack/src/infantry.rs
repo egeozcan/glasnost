@@ -7,7 +7,7 @@ use crate::buildings::limb;
 use crate::solid::{HOUSE, Lens, Mat, Model, Picture, V, glow, mat};
 use crate::sprite;
 
-const WHITE: Mat = mat(0.90, 0.91, 0.90);
+const WHITE: Mat = mat(0.80, 0.84, 0.90);
 const PALE: Mat = mat(0.62, 0.68, 0.74);
 const GLASS: Mat = mat(0.14, 0.38, 0.56);
 const CYAN: Mat = glow(0.35, 1.0, 0.95);

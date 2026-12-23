@@ -753,6 +753,19 @@ fn dome(r: f32, frames: usize, ramp: Ramp, lamp: u8) -> Vec<Picture> {
                 let hex =
                     ((x * 0.22).sin() + (x * 0.11 + y * 0.19).sin() + (x * 0.11 - y * 0.19).sin())
                         .abs();
+                let hex = if ramp == Ramp::Rust {
+                    // The Combine's is of riveted plates, molten at the seams.
+                    let (a, b) = (x / k.max(1.0), (y / k.max(1.0)).min(0.0));
+                    let row = (1.0 + b) * 5.0;
+                    let round = a / (1.0 - 0.95 * b * b).max(0.05).sqrt();
+                    let col = round.clamp(-1.0, 1.0).asin() * 2.6 + 0.5 * (row.floor() % 2.0) + 9.0;
+                    let seam = row.fract() < 0.13 || col.fract() < 0.09;
+                    let rivet =
+                        (row.fract() - 0.32).abs() < 0.06 && (col.fract() * 5.0).fract() < 0.22;
+                    if seam || rivet { 0.0 } else { 1.0 }
+                } else {
+                    hex
+                };
                 let rim = edge.powi(5);
                 let v = rim * 1.1 + if hex < 0.22 { 0.45 } else { 0.0 } - thin;
                 let speck = noise(x as i32 + 200, y as i32 + 200, 5) < 0.10 * (1.0 - thin);
@@ -1312,6 +1325,9 @@ pub fn frames(name: &str) -> Vec<Picture> {
         "BOOMS" => blast(13.0, 11, 3, FLAME),
         "BOOMM" => blast(28.0, 17, 12, FLAME),
         "BOOML" => blast(50.0, 22, 25, FLAME),
+        // The Compact's craft go up in cold light, the Choir's in sap.
+        "BURSTME" => blast(36.0, 19, 31, Heat(Ramp::Teal, Ramp::Steel, 8)),
+        "BURSTVC" => blast(36.0, 19, 44, Heat(Ramp::Grass, Ramp::Violet, 6)),
         "BOOMAIR" => blast(17.0, 12, 37, FLAME),
         "BLAZE" => {
             let mut v = fire(13.0, 24.0, 10, 4);

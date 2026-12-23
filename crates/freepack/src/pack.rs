@@ -185,9 +185,15 @@ fn wreck(
 ) -> [Picture; 2] {
     let mut m = model.clone();
     // The first breaks are the same however much is lost.
-    lens.wound(&mut m, if k > 0.6 { 2 * HURT } else { HURT }, seed);
-    let shadow = lens.shadow(&m);
+    lens.wound(&mut m, if k > 0.6 { 4 * HURT } else { HURT }, seed);
+    let mut shadow = lens.shadow(&m);
     let bare = lens.body(&m);
+    // No shadow of what no longer hangs there.
+    let mut both = shadow.clone();
+    both.paste(&bare, 0, 0);
+    for (x, y) in both.loose() {
+        shadow.set(x, y, 0);
+    }
     // A harbour's debris sinks.
     if !name.ends_with("DOCK") {
         rubble(&mut m, size, k, seed, &name[..2]);

@@ -1284,7 +1284,9 @@ impl Lens {
                 continue;
             }
             hurt.push(p);
-            let r = (0.23 + 0.12 * q(3)) * (0.6 + 0.4 * top.min(1.2));
+            // The later breaks bring down whole parts.
+            let big = if hurt.len() > 2 { 1.5 } else { 1.0 };
+            let r = big * (0.23 + 0.12 * q(3)) * (0.6 + 0.4 * top.min(1.2));
             // It gapes a little below what was hit.
             let c = p - eye.times(0.05);
             model.bites.push((c, r));
@@ -1301,6 +1303,10 @@ impl Lens {
     pub fn shadow(&self, model: &Model) -> Picture {
         let sun = sun();
         let mut out = Picture::new(self.w, self.h);
+        // Light throws no shadow.
+        let mut model = model.clone();
+        model.parts.retain(|(_, m)| !m.glow);
+        let model = &model;
         let (blocks, balls) = (self.blocks(model, sun), model.balls());
         let all: Vec<u16> = (0..model.parts.len() as u16).collect();
         for y in 0..self.h {

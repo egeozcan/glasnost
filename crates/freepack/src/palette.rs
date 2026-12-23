@@ -230,6 +230,19 @@ pub fn nearest(c: Rgb) -> u8 {
     cube[(q[0] * N + q[1]) * N + q[2]]
 }
 
+/// `c` at `tone` times its brightness, kept within the ramp nearest to it,
+/// so that light and shade never change its hue.
+pub fn toned(c: Rgb, tone: f32) -> u8 {
+    let bright = |c: Rgb| 0.30 * c[0] + 0.55 * c[1] + 0.15 * c[2];
+    let ramp = (usize::from(nearest(c)) - RAMPS_START) / RAMP_LEN;
+    let want = bright(c) * tone;
+    let m = master();
+    let start = RAMPS_START + ramp * RAMP_LEN;
+    let gap = |i: usize| (bright(m[i]) - want).abs();
+    let best = (start..start + RAMP_LEN).min_by(|&a, &b| gap(a).total_cmp(&gap(b)));
+    best.unwrap_or(start) as u8
+}
+
 /// The lamp index nearest to `c`.
 pub fn lamp(c: Rgb) -> u8 {
     let mut best = (f32::MAX, 0);

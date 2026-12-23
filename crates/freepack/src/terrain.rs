@@ -213,7 +213,11 @@ impl Theater {
             }
             (Theater::Desert, Rough) => {
                 let ripple = ((u * 1.0 + v * 3.0) * TAU + 2.0 * (wrap(u, v, 3, 71) - 0.5)).sin();
-                scale([0.70, 0.51, 0.27], 0.96 + 0.10 * ripple + 0.5 * g)
+                scale(
+                    [0.72, 0.54, 0.30],
+                    0.98 + 0.10 * ripple * (0.35 + 1.3 * wrap(u, v, 2, 73) * inside(u, v))
+                        + 0.5 * g,
+                )
             }
             (Theater::Desert, Sand) => scale([0.62, 0.42, 0.25], 1.0 + 0.7 * g + 0.3 * own(4, 1)),
             (Theater::Desert, Green) => mix([0.34, 0.42, 0.16], [0.76, 0.62, 0.34], 0.30 + 2.0 * g),
@@ -268,7 +272,19 @@ impl Theater {
                 )
             }
             (Theater::Temperate, Pave) => {
-                scale([0.55, 0.52, 0.46], slabs(u, v, 3, 0.02) * (1.0 + 0.35 * g))
+                // Grass comes up between old slabs.
+                let c = scale(
+                    [0.55, 0.52, 0.46],
+                    slabs(u, v, 3, 0.02) * (1.0 + 0.40 * g + 0.25 * own(3, 9)),
+                );
+                let joint = ((u * 3.0).fract() - 0.03)
+                    .abs()
+                    .min(((v * 3.0).fract() - 0.03).abs());
+                if joint < 0.13 * (wrap(u, v, 9, 131) - 0.45) {
+                    mix(c, [0.30, 0.41, 0.16], 0.8)
+                } else {
+                    c
+                }
             }
             (Theater::Snow, Pave) => mix(
                 scale([0.52, 0.54, 0.58], slabs(u, v, 3, 0.02)),
@@ -298,7 +314,7 @@ impl Theater {
         let steep = (x * x + y * y).sqrt().min(1.5);
         let base = self.ground(Ground::Clear, u, v, k);
         let bare = match self {
-            Theater::Temperate => [0.40, 0.33, 0.20],
+            Theater::Temperate => [0.45, 0.41, 0.24],
             Theater::Urban => [0.47, 0.40, 0.30],
             Theater::Snow => [0.56, 0.60, 0.68],
             Theater::Desert => [0.66, 0.46, 0.26],
@@ -769,13 +785,16 @@ pub fn tiles(th: Theater) -> Vec<(String, Vec<u8>)> {
         let edges = format!("{stem}l");
         // Built surfaces end in a line, natural ones fray.
         let hard = kind == Pave || (th == Theater::NewUrban && kind != Rough);
+        // Country roads crumble at the edge.
+        let old =
+            kind == Pave && !matches!(th, Theater::Urban | Theater::NewUrban | Theater::Lunar);
         for m in 0..16 {
             // The game itself picks the edge tile from the four neighbours
             // alone, so a cell inside a bend stays whole. The outline is
             // therefore held close to the cell border at both ends of a side
             // and wanders only between them.
             // spec: S-0010 claim 10 (edge tiles by the four edge neighbours)
-            for k in 0..if hard { 1 } else { 4 } {
+            for k in 0..if hard && !old { 1 } else { 4 } {
                 let paint = |u: f32, v: f32| {
                     let sides = [(1, v, u), (2, 1.0 - u, v), (4, 1.0 - v, u), (8, u, v)];
                     // The distance from the border, 0.5 at most; corners are
@@ -796,9 +815,22 @@ pub fn tiles(th: Theater) -> Vec<(String, Vec<u8>)> {
                         .sum::<f32>()
                         .sqrt();
                     let near = 0.5 - bend;
+                    // Bites out of the edge, none where two cells meet.
+                    let whole = [u, 1.0 - u, v, 1.0 - v].map(|d| (d * 9.0).min(1.0));
+                    let free = whole.iter().fold(1.0f32, |a, b| a.min(*b));
+                    let gone = if old {
+                        free * (smooth(u * 6.0 + 9.0, v * 6.0 + 9.0, 230 + k) - 0.42).max(0.0)
+                            * 0.55
+                    } else {
+                        0.0
+                    };
+                    let near = near - gone;
                     let a = th.ground(Clear, u, v, 0);
                     let b = th.ground(kind, u, v, 0);
-                    if hard {
+                    if old && (0.03..0.14).contains(&near) && gone > 0.015 {
+                        // A broken edge shows its bed, without a kerb.
+                        scale(b, if near < 0.055 { 0.62 } else { 0.90 })
+                    } else if hard {
                         if near < 0.03 {
                             a
                         } else if near < 0.05 || (0.115..0.14).contains(&near) {
@@ -885,13 +917,30 @@ pub fn tiles(th: Theater) -> Vec<(String, Vec<u8>)> {
                         };
                     }
                     // Big lobes, then tufts; still at the corners themselves.
-                    let own = (wrap(u, v, 3, 95 + 7 * k) - 0.5) * inside(u, v);
-                    let n = 0.55 * (wrap(u, v, 3, 87) - 0.5)
-                        + 0.75 * own
-                        + 0.65 * (wrap(u, v, 9, 88) - 0.5)
-                        + 0.60 * (wrap(u, v, 22, 89) - 0.5);
-                    let free = (4.0 * f * (1.0 - f)).max(0.0).sqrt();
-                    mix(a, mix(a, b, 0.86), (f - 0.5 + n * free) * 2.6 + 0.5)
+                    let bare = |u: f32, v: f32| {
+                        let f = blend(level, u.clamp(0.0, 1.0), v.clamp(0.0, 1.0));
+                        let own = (wrap(u, v, 3, 95 + 7 * k) - 0.5) * inside(u, v);
+                        let n = 0.55 * (wrap(u, v, 3, 87) - 0.5)
+                            + 0.85 * own
+                            + 0.60 * (wrap(u, v, 9, 88) - 0.5)
+                            + 0.50 * (wrap(u, v, 22, 89) - 0.5);
+                        let free = (4.0 * f * (1.0 - f)).max(0.0).sqrt();
+                        ((f - 0.5 + n * free) * 2.3 + 0.5).clamp(0.0, 1.0)
+                    };
+                    // The worn ground lies lower: its lip toward the sun
+                    // throws a shadow and the far one catches the light.
+                    let (t, toward) = (bare(u, v), bare(u - 0.025, v + 0.06));
+                    let edge = (1.0 - (2.0 * t - 1.0).abs()).clamp(0.0, 1.0).sqrt();
+                    let lip = 1.0 + edge * (1.1 * (toward - t)).clamp(-0.30, 0.18);
+                    let c = scale(mix(a, mix(a, b, 0.86), t), lip);
+                    // Tufts stand out in the open, pebbles lie along the edge.
+                    if t > 0.45 && wrap(u, v, 13, 121 + 5 * k) > 1.10 - 0.22 * edge {
+                        scale(mix(a, b, 0.15), 0.80)
+                    } else if t > 0.55 && wrap(u, v, 21, 122 + 5 * k) > 0.93 {
+                        scale(b, 1.26)
+                    } else {
+                        c
+                    }
                 };
                 let code = if m.count_ones() > 1 {
                     code
@@ -1486,6 +1535,16 @@ pub fn wall(style: Style) -> Vec<u8> {
                     Style::Meridian => {
                         // A kerb and three bars of light; damage puts them out.
                         let reach = if stage == 2 { 0.62 } else { 1.0 };
+                        if stage == 2 {
+                            // Stumps still spit light over the shards.
+                            let at = d.times(0.40 + 0.2 * n(5));
+                            m.rod(at + up(0.10), at + up(0.26), 0.030, k.light);
+                            m.ball(
+                                d.times(0.86) + up(0.03),
+                                V(0.09, 0.07, 0.05),
+                                mat(0.80, 0.86, 0.92),
+                            );
+                        }
                         m.rod(up(0.08), d.times(reach) + up(0.08), 0.085, k.wall);
                         for (i, z) in [0.22, 0.36, 0.50].into_iter().enumerate() {
                             if i + stage < 3 && !(stage == 1 && n(i as i32) > 0.6) {

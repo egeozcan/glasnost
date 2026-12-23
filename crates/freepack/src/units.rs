@@ -15,7 +15,7 @@ const Z: V = V(0.0, 0.0, 1.0);
 
 /// Paint in the owner's colour, in riveted plates.
 const HOUSE: Mat = PAINT.with(Pattern::Hull(0.33));
-const WHITE: Mat = mat(0.75, 0.81, 0.87).with(Pattern::Hull(0.31));
+const WHITE: Mat = mat(0.70, 0.77, 0.86).with(Pattern::Hull(0.31));
 const SHELL: Mat = mat(0.42, 0.51, 0.61).with(Pattern::Hull(0.23));
 const GLASS: Mat = mat(0.12, 0.34, 0.52).with(Pattern::Hull(0.24));
 const CYAN: Mat = glow(0.35, 1.0, 0.95);
@@ -27,7 +27,7 @@ const RUST: Mat = mat(0.58, 0.31, 0.20).with(Pattern::Hull(0.19));
 const EMBER: Mat = glow(1.0, 0.38, 0.08);
 const TREAD: Mat = mat(0.20, 0.19, 0.18).with(Pattern::Ribs(0.10));
 
-const HIDE: Mat = mat(0.34, 0.21, 0.50).with(Pattern::Mottle(0.06));
+const HIDE: Mat = mat(0.36, 0.22, 0.54).with(Pattern::Flesh(0.13));
 const BONE: Mat = mat(0.76, 0.69, 0.51).with(Pattern::Mottle(0.05));
 /// Dark horny plate.
 const CHITIN: Mat = mat(0.13, 0.22, 0.18).with(Pattern::Mottle(0.08));
@@ -58,6 +58,7 @@ pub fn craft(id: &str) -> Craft {
         "MELENS" | "KITHUMP" | "VCSNAIL" | "MEGLEAN" | "KIHAUL" | "VCGRAZE" => 1.15,
         "MESWIFT" | "VCMOTH" | "MEKEEL" | "KITUG" => 1.15,
         "MEHALO" | "MEFOUND" | "KIWORKS" => 1.12,
+        "VCMOTHER" => 1.16,
         _ => 1.0,
     })
 }
@@ -180,8 +181,8 @@ fn meridian(id: &str) -> Craft {
         "MESKIFF" => {
             // An open hover trike: a snub seat pod with a windscreen, and two
             // long lift floats held well out on arms, with daylight between.
-            m.ball(V(-0.08, 0.0, 0.19), V(0.32, 0.13, 0.10), WHITE);
-            m.ball(V(0.20, 0.0, 0.17), V(0.16, 0.10, 0.08), HOUSE);
+            m.ball(V(-0.08, 0.0, 0.19), V(0.32, 0.13, 0.10), SHELL);
+            m.cone(V(0.10, 0.0, 0.18), V(0.60, 0.0, 0.13), 0.10, 0.012, HOUSE);
             m.ball(V(0.08, 0.0, 0.29), V(0.07, 0.10, 0.09), GLASS);
             m.ball(V(-0.08, 0.0, 0.10), V(0.22, 0.10, 0.04), CYAN);
             for s in [-1.0, 1.0] {
@@ -258,12 +259,13 @@ fn meridian(id: &str) -> Craft {
             m.ball(V(0.27, 0.0, 0.27), V(0.13, 0.15, 0.10), GLASS);
             // Four tubes held aloft in a fan before a listening plate.
             let mut t = Model::new();
-            t.rod(V(-0.08, 0.0, 0.22), V(-0.08, 0.0, 0.42), 0.07, SHELL);
-            t.rod(V(-0.08, -0.30, 0.42), V(-0.08, 0.30, 0.42), 0.055, HOUSE);
+            const CRADLE: Mat = mat(0.13, 0.20, 0.30);
+            t.rod(V(-0.08, 0.0, 0.22), V(-0.08, 0.0, 0.42), 0.09, CRADLE);
+            t.slab(V(-0.24, -0.36, 0.34), V(0.20, 0.72, 0.12), CRADLE);
             for s in [-0.29, -0.14, 0.14, 0.29] {
-                t.rod(V(-0.26, s, 0.32), V(0.14, s, 0.62), 0.064, WHITE);
-                t.rod(V(-0.10, s, 0.44), V(-0.02, s, 0.50), 0.072, HOUSE);
-                t.rod(V(0.13, s, 0.613), V(0.155, s, 0.632), 0.050, CYAN);
+                t.rod(V(-0.24, s, 0.32), V(0.06, s, 0.76), 0.064, WHITE);
+                t.rod(V(-0.12, s, 0.50), V(-0.06, s, 0.58), 0.074, HOUSE);
+                t.rod(V(0.055, s, 0.752), V(0.072, s, 0.778), 0.050, CYAN);
             }
             return Craft {
                 body: vec![Section::fixed(m)],
@@ -1170,9 +1172,9 @@ fn legs(at: &[f32], hip: f32, foot: f32, h: f32, r: f32, tone: Mat) -> Vec<Secti
 
 fn choir(id: &str) -> Craft {
     /// Living skin in the owner's colour.
-    const HOUSE: Mat = PAINT.with(Pattern::Mottle(0.07));
+    const HOUSE: Mat = PAINT.with(Pattern::Flesh(0.15));
     let mut m = Model::new();
-    let shell = HIDE.with(Pattern::Mottle(0.10));
+    let shell = HIDE.with(Pattern::Flesh(0.17));
     let walk = |m: Model, legs: Vec<Section>, turret: Option<Model>| {
         let mut body = legs;
         body.push(Section::fixed(m));

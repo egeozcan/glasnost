@@ -1995,11 +1995,19 @@ pub enum Civil {
     Ruin,
     /// A lamp post.
     Lamp,
+    /// A row of shops under awnings.
+    Shop,
+    /// A hotel on a corner.
+    Hotel,
+    /// A picture house.
+    Cinema,
+    /// A brick warehouse.
+    Store,
 }
 
 impl Civil {
     /// All of them.
-    pub const ALL: [Civil; 12] = [
+    pub const ALL: [Civil; 16] = [
         Civil::Pump,
         Civil::Infirmary,
         Civil::Workshop,
@@ -2012,6 +2020,10 @@ impl Civil {
         Civil::Cistern,
         Civil::Ruin,
         Civil::Lamp,
+        Civil::Shop,
+        Civil::Hotel,
+        Civil::Cinema,
+        Civil::Store,
     ];
     /// Its foundation.
     pub fn size(self) -> (i32, i32) {
@@ -2168,6 +2180,187 @@ impl Civil {
                     V(0.2, 0.2, 0.25),
                     mat(0.16, 0.36, 0.14).with(Pattern::Mottle(0.06)),
                 );
+            }
+            Civil::Shop => {
+                m.slab(V(0.05, 0.05, 0.0), V(1.9, 1.9, 0.04), paving);
+                // Three narrow houses of different heights, each with its own
+                // front, awning and roof.
+                let fronts = [
+                    (mat(0.78, 0.66, 0.44), mat(0.62, 0.18, 0.14), 1.00),
+                    (mat(0.56, 0.62, 0.62), mat(0.16, 0.38, 0.30), 1.30),
+                    (mat(0.70, 0.42, 0.32), mat(0.76, 0.58, 0.20), 0.86),
+                ];
+                for (i, (wall, cloth, h)) in fronts.into_iter().enumerate() {
+                    let y = 0.14 + 0.58 * i as f32;
+                    m.slab(
+                        V(0.20, y, 0.04),
+                        V(1.22, 0.57, h),
+                        wall.with(Pattern::Windows(0.21)),
+                    );
+                    m.slab(
+                        V(0.18, y - 0.01, h),
+                        V(1.27, 0.59, 0.09),
+                        mat(0.40, 0.37, 0.34),
+                    );
+                    // Shop window, awning and sign.
+                    m.slab(
+                        V(1.41, y + 0.06, 0.08),
+                        V(0.03, 0.45, 0.24),
+                        glow(1.0, 0.72, 0.18),
+                    );
+                    m.taper(
+                        V(1.40, y + 0.03, 0.34),
+                        V(0.30, 0.51, 0.09),
+                        [0.0, 0.24, 0.0, 0.0],
+                        cloth.with(Pattern::Ribs(0.12)),
+                    );
+                    m.rod(
+                        V(0.45, y + 0.15, h + 0.08),
+                        V(0.45, y + 0.15, h + 0.26),
+                        0.05,
+                        mat(0.50, 0.30, 0.22),
+                    );
+                    m.slab(V(0.80, y + 0.25, h + 0.08), V(0.24, 0.18, 0.10), steel);
+                }
+            }
+            Civil::Hotel => {
+                m.slab(V(0.05, 0.05, 0.0), V(1.9, 1.9, 0.04), paving);
+                let wall = mat(0.80, 0.74, 0.66).with(Pattern::Windows(0.20));
+                let ledge = mat(0.90, 0.87, 0.80);
+                let slate = mat(0.24, 0.32, 0.40).with(Pattern::Ribs(0.10));
+                // Two wings meet at a round corner under a dome.
+                for (at, size) in [
+                    (V(0.22, 0.22, 0.04), V(0.72, 1.40, 1.30)),
+                    (V(0.22, 0.22, 0.04), V(1.40, 0.72, 1.30)),
+                ] {
+                    m.slab(at, size, wall);
+                    for z in [0.40, 0.86, 1.30] {
+                        m.slab(
+                            V(at.0 - 0.03, at.1 - 0.03, z),
+                            V(size.0 + 0.06, size.1 + 0.06, 0.045),
+                            ledge,
+                        );
+                    }
+                    m.taper(
+                        V(at.0, at.1, 1.34),
+                        V(size.0, size.1, 0.30),
+                        [0.18; 4],
+                        slate,
+                    );
+                }
+                m.rod(V(0.96, 0.96, 0.04), V(0.96, 0.96, 1.52), 0.30, wall);
+                m.ball(V(0.96, 0.96, 1.52), V(0.30, 0.30, 0.26), slate);
+                m.rod(V(0.96, 0.96, 1.76), V(0.96, 0.96, 1.98), 0.02, steel);
+                // A lit porch in the court.
+                m.slab(
+                    V(1.10, 1.10, 0.30),
+                    V(0.42, 0.42, 0.05),
+                    mat(0.62, 0.18, 0.14),
+                );
+                m.slab(
+                    V(1.12, 1.12, 0.27),
+                    V(0.38, 0.38, 0.03),
+                    glow(1.0, 0.72, 0.18),
+                );
+                for (x, y) in [(1.48, 1.14), (1.14, 1.48), (1.48, 1.48)] {
+                    m.rod(V(x, y, 0.04), V(x, y, 0.30), 0.02, steel);
+                }
+                for (x, y) in [(1.70, 0.60), (0.60, 1.70)] {
+                    m.ball(
+                        V(x, y, 0.16),
+                        V(0.13, 0.13, 0.15),
+                        mat(0.20, 0.40, 0.16).with(Pattern::Leaves(0.08)),
+                    );
+                }
+            }
+            Civil::Cinema => {
+                m.slab(V(0.05, 0.05, 0.0), V(1.9, 1.9, 0.04), paving);
+                let wall = mat(0.62, 0.36, 0.30).with(Pattern::Bricks(0.07));
+                // A long barrel-roofed hall behind a stepped front.
+                m.slab(V(0.15, 0.30, 0.04), V(1.20, 1.40, 0.78), wall);
+                m.cone(
+                    V(0.16, 1.00, 0.70),
+                    V(1.30, 1.00, 0.70),
+                    0.66,
+                    0.66,
+                    mat(0.42, 0.45, 0.47).with(Pattern::Ribs(0.14)),
+                );
+                let cream = mat(0.88, 0.82, 0.68);
+                for (y, w, h) in [(0.25, 1.50, 1.05), (0.50, 1.00, 1.42), (0.80, 0.40, 1.80)] {
+                    m.slab(V(1.28, y, 0.04), V(0.16, w, h), cream);
+                }
+                // The name in lights down the middle, a canopy edged with bulbs.
+                m.slab(
+                    V(1.43, 0.93, 0.62),
+                    V(0.05, 0.14, 1.12),
+                    glow(1.0, 0.10, 0.08),
+                );
+                m.slab(
+                    V(1.42, 0.35, 0.40),
+                    V(0.34, 1.30, 0.09),
+                    mat(0.24, 0.22, 0.26),
+                );
+                for i in 0..9 {
+                    let y = 0.38 + 0.155 * i as f32;
+                    let on = ((i as f32 / 3.0 + t * 2.0).fract()) < 0.6;
+                    m.ball(
+                        V(1.77, y, 0.445),
+                        V(0.035, 0.035, 0.035),
+                        if on {
+                            glow(1.0, 0.97, 0.55)
+                        } else {
+                            mat(0.55, 0.45, 0.25)
+                        },
+                    );
+                }
+                m.slab(
+                    V(1.43, 0.62, 0.06),
+                    V(0.03, 0.76, 0.30),
+                    glow(1.0, 0.72, 0.18),
+                );
+            }
+            Civil::Store => {
+                m.slab(V(0.05, 0.05, 0.0), V(1.9, 1.9, 0.04), paving);
+                let wall = mat(0.52, 0.32, 0.24).with(Pattern::Bricks(0.075));
+                m.slab(V(0.18, 0.18, 0.04), V(1.36, 1.56, 0.86), wall);
+                // Three gabled roofs in a row.
+                for i in 0..3 {
+                    let y = 0.18 + 0.52 * i as f32;
+                    m.taper(
+                        V(0.15, y, 0.90),
+                        V(1.42, 0.52, 0.30),
+                        [0.0, 0.0, 0.25, 0.25],
+                        mat(0.36, 0.38, 0.40).with(Pattern::Ribs(0.10)),
+                    );
+                }
+                for y in [0.32, 0.84, 1.36] {
+                    m.slab(
+                        V(1.53, y, 0.10),
+                        V(0.03, 0.26, 0.42),
+                        mat(0.24, 0.38, 0.42).with(Pattern::Ribs(0.07)),
+                    );
+                    m.ball(
+                        V(1.58, y + 0.13, 0.62),
+                        V(0.035, 0.035, 0.035),
+                        glow(1.0, 0.72, 0.18),
+                    );
+                }
+                // Crates and barrels wait by the ramp.
+                for (x, y, r) in [(1.72, 0.30, 0.10), (1.70, 0.54, 0.08), (1.74, 1.62, 0.09)] {
+                    m.slab(
+                        V(x - r, y - r, 0.04),
+                        V(2.0 * r, 2.0 * r, 1.8 * r),
+                        mat(0.62, 0.46, 0.28).with(Pattern::Ribs(0.07)),
+                    );
+                }
+                for y in [1.02, 1.18] {
+                    m.rod(
+                        V(1.74, y, 0.04),
+                        V(1.74, y, 0.24),
+                        0.07,
+                        mat(0.20, 0.36, 0.46),
+                    );
+                }
             }
             Civil::Tower => {
                 m.slab(V(0.05, 0.05, 0.0), V(1.9, 1.9, 0.04), paving);

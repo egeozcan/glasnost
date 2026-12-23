@@ -143,11 +143,32 @@ fn limb(model: &Model, number: usize) -> Option<Limb> {
                 let color = if m.house {
                     palette::house(0.80 * tone)
                 } else if m.glow {
-                    palette::lamp(m.rgb)
+                    // White-hot above, cooler toward the rim and below.
+                    palette::burning(m.rgb, 0.32 + 0.38 * nn.2 + 0.20 * (open - 0.7))
                 } else {
-                    // Shade leans to blue, light to yellow.
-                    let k = 1.0 + 0.14 * (tone - 1.0);
-                    palette::nearest([m.rgb[0] * tone * k, m.rgb[1] * tone, m.rgb[2] * tone / k])
+                    // Lamps tint what is close to them.
+                    let spill = [(3, 0.42), (6, 0.18)].into_iter().find_map(|(r, w)| {
+                        [
+                            (1, 0, 0),
+                            (-1, 0, 0),
+                            (0, 1, 0),
+                            (0, -1, 0),
+                            (0, 0, 1),
+                            (0, 0, -1),
+                        ]
+                        .into_iter()
+                        .map(|d| (x + r * d.0, y + r * d.1, z + r * d.2))
+                        .filter(|q| solid(q.0, q.1, q.2))
+                        .map(|q| model.owned(owner[at(q.0, q.1, q.2)], p).0)
+                        .find(|l| l.glow)
+                        .map(|l| (l.rgb, w))
+                    });
+                    match spill {
+                        Some((l, w)) => palette::nearest(
+                            [0, 1, 2].map(|i| m.rgb[i] * tone * (1.0 - w) + l[i] * w),
+                        ),
+                        None => palette::toned(m.rgb, tone),
+                    }
                 };
                 voxels.push(Voxel {
                     x: x as u8,

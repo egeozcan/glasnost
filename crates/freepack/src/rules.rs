@@ -54,7 +54,7 @@ pub const ROLES: [(Role, &str); 16] = [
 ];
 
 /// The neutral buildings.
-pub const CIVILS: [(Civil, &str); 12] = [
+pub const CIVILS: [(Civil, &str); 16] = [
     (Civil::Pump, "CVPUMP"),
     (Civil::Infirmary, "CVINFI"),
     (Civil::Workshop, "CVWORX"),
@@ -67,6 +67,10 @@ pub const CIVILS: [(Civil, &str); 12] = [
     (Civil::Cistern, "CVCIST"),
     (Civil::Ruin, "CVRUIN"),
     (Civil::Lamp, "CVLAMP"),
+    (Civil::Shop, "CVSHOP"),
+    (Civil::Hotel, "CVHOTL"),
+    (Civil::Cinema, "CVCINE"),
+    (Civil::Store, "CVSTOR"),
 ];
 
 fn style(side: usize) -> Style {
@@ -932,6 +936,34 @@ Armor=concrete
 Sight=6
 CanBeOccupied=yes
 MaxNumberOccupants=10
+CanOccupyFire=yes
+[CVSHOP]
+Strength=420
+Armor=concrete
+Sight=5
+CanBeOccupied=yes
+MaxNumberOccupants=6
+CanOccupyFire=yes
+[CVHOTL]
+Strength=560
+Armor=concrete
+Sight=5
+CanBeOccupied=yes
+MaxNumberOccupants=8
+CanOccupyFire=yes
+[CVCINE]
+Strength=480
+Armor=concrete
+Sight=5
+CanBeOccupied=yes
+MaxNumberOccupants=6
+CanOccupyFire=yes
+[CVSTOR]
+Strength=520
+Armor=concrete
+Sight=5
+CanBeOccupied=yes
+MaxNumberOccupants=8
 CanOccupyFire=yes
 [CVFARM]
 Strength=300
@@ -2402,6 +2434,8 @@ pub const ANIMATIONS: &[(&str, &str)] = &[
     ("SHOCKED", "Report=SndZap"),
     ("BOOMM", "Report=BoomM\nCrater=yes"),
     ("BOOML", "Report=BoomL\nCrater=yes"),
+    ("BURSTME", "Report=BoomM\nScorch=yes"),
+    ("BURSTVC", "Report=BoomM\nScorch=yes"),
     ("BOOMAIR", "Report=BoomS"),
     ("BLAZE", "Report=SndFlame\nScorch=yes"),
     ("PIFF", "Report=HitPing"),
@@ -2843,8 +2877,9 @@ Lifetime=-1
         let who = if id.starts_with("CV") { "" } else { &id };
         let _ = writeln!(
             out,
-            "\n[{id}]\nUIName=Name:{id}\nName={id}\n{level}{motion}ROT={}\nCategory=AFV\nSize=3\nThreatPosed=15\nCrewed=no\nExplosion=BOOMM,BOOML\nDebrisAnims=DEBRIS1,DEBRIS2\nMinDebris=2\nMaxDebris=5\nBombable=yes\nVeteranAbilities=STRONGER,FIREPOWER,SIGHT\nEliteAbilities=SELF_HEAL,STRONGER,FIREPOWER,ROF\nMoveSound={}\nDieSound=BoomM\n{}{}",
+            "\n[{id}]\nUIName=Name:{id}\nName={id}\n{level}{motion}ROT={}\nCategory=AFV\nSize=3\nThreatPosed=15\nCrewed=no\nExplosion={}\nDebrisAnims=DEBRIS1,DEBRIS2\nMinDebris=2\nMaxDebris=5\nBombable=yes\nVeteranAbilities=STRONGER,FIREPOWER,SIGHT\nEliteAbilities=SELF_HEAL,STRONGER,FIREPOWER,ROF\nMoveSound={}\nDieSound=BoomM\n{}{}",
             if quick { 8 } else { 5 },
+            burst(&id),
             move_sound(&id, body.contains("JumpjetSpeed")),
             voices(who),
             body,
@@ -2853,7 +2888,8 @@ Lifetime=-1
     for id in sections(AIRCRAFT) {
         let _ = writeln!(
             out,
-            "\n[{id}]\nUIName=Name:{id}\nName={id}\nTechLevel=1\nLocomotor=@fly\nMovementZone=Fly\nSpeedType=Winged\nLandable=yes\nAirportBound=yes\nCrashable=yes\nCategory=AirPower\nPipScale=Ammo\nThreatPosed=20\nConsideredAircraft=yes\nExplosion=BOOMM\nVeteranAbilities=STRONGER,FIREPOWER\nEliteAbilities=STRONGER,FIREPOWER,ROF\nMoveSound={}\nDieSound=BoomM\n{}{}",
+            "\n[{id}]\nUIName=Name:{id}\nName={id}\nTechLevel=1\nLocomotor=@fly\nMovementZone=Fly\nSpeedType=Winged\nLandable=yes\nAirportBound=yes\nCrashable=yes\nCategory=AirPower\nPipScale=Ammo\nThreatPosed=20\nConsideredAircraft=yes\nExplosion={}\nVeteranAbilities=STRONGER,FIREPOWER\nEliteAbilities=STRONGER,FIREPOWER,ROF\nMoveSound={}\nDieSound=BoomM\n{}{}",
+            burst(&id),
             move_sound(&id, true),
             voices(&id),
             section_body(AIRCRAFT, &id)
@@ -2915,6 +2951,15 @@ Lifetime=-1
 /// Whether a vehicle is a ship.
 pub fn naval(id: &str) -> bool {
     ["MEKEEL", "MESPIRE", "KITUG", "KIDREAD", "VCEEL", "VCKRAKEN"].contains(&id)
+}
+
+/// What a unit's end looks like.
+fn burst(id: &str) -> &'static str {
+    match &id[..2] {
+        "ME" => "BURSTME",
+        "VC" => "BURSTVC",
+        _ => "BOOMM,BOOML",
+    }
 }
 
 fn move_sound(id: &str, air: bool) -> &'static str {
@@ -3255,6 +3300,10 @@ pub const NAMES: &[(&str, &str)] = &[
     ("CVCIST", "Cistern"),
     ("CVRUIN", "Ruin"),
     ("CVLAMP", "Street Lamp"),
+    ("CVSHOP", "Shops"),
+    ("CVHOTL", "Hotel"),
+    ("CVCINE", "Picture House"),
+    ("CVSTOR", "Warehouse"),
     ("HaloStorm", "Halo Storm"),
     ("FurnaceRocket", "Furnace Rocket"),
     ("GrandChorus", "Grand Chorus"),
