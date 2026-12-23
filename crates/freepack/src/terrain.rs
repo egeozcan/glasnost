@@ -890,17 +890,30 @@ pub fn tiles(th: Theater) -> Vec<(String, Vec<u8>)> {
                     let whole = [u, 1.0 - u, v, 1.0 - v].map(|d| (d * 9.0).min(1.0));
                     let free = whole.iter().fold(1.0f32, |a, b| a.min(*b));
                     let gone = if old {
-                        free * (smooth(u * 6.0 + 9.0, v * 6.0 + 9.0, 230 + k) - 0.42).max(0.0)
-                            * 0.55
+                        free * (smooth(u * 5.0 + 9.0, v * 5.0 + 9.0, 230 + k) - 0.35).max(0.0)
+                            * 0.22
                     } else {
                         0.0
                     };
-                    let near = near - gone;
                     let a = th.ground(Clear, u, v, 0);
                     let b = th.ground(kind, u, v, 0);
-                    if old && (0.03..0.14).contains(&near) && gone > 0.015 {
-                        // A broken edge shows its bed, without a kerb.
-                        scale(b, if near < 0.055 { 0.62 } else { 0.90 })
+                    if old {
+                        // Grass thins out into a shoulder of beaten gravel,
+                        // a gutter runs beside the slabs, and their rim is
+                        // chipped and pale with dust.
+                        let rough = th.ground(Rough, u, v, k);
+                        let n = wrap(u, v, 9, 88) - 0.5 + 0.7 * (wrap(u, v, 22, 89) - 0.5);
+                        let slab = near - 0.20 - gone;
+                        let grit = grain(u, v, 71 + k);
+                        let bed = scale(mix(rough, scale(b, 0.92), 0.42), 0.80 + 0.34 * grit);
+                        if slab < 0.0 {
+                            let on = (near + 0.16 * n - 0.015) / 0.085;
+                            mix(a, scale(bed, if slab > -0.022 { 0.62 } else { 1.0 }), on)
+                        } else if slab < 0.022 {
+                            scale(b, 1.16)
+                        } else {
+                            mix(b, bed, 0.5 * (1.0 - slab / 0.12) + 0.6 * n)
+                        }
                     } else if hard {
                         if near < 0.03 {
                             a
@@ -1159,21 +1172,21 @@ pub fn tiles(th: Theater) -> Vec<(String, Vec<u8>)> {
                         + 0.9 * (wrap(u, v, 7, 330 + k) - 0.5)
                         + 0.25,
                 );
-                let few = [0.88, 0.46, 0.14][i];
-                // Slabs four to a side, each a little out of true.
-                let (a, b) = ((u * 4.0).floor(), (v * 4.0).floor());
-                let q = |s: i32| noise(a as i32, b as i32, 340 + s + 9 * k + 50 * i as i32);
-                let turn = 0.5 * (q(2) - 0.5) * i as f32;
-                let (x, y) = (u * 4.0 - a - 0.5, v * 4.0 - b - 0.5);
-                let (x, y) = (x + turn * y, y - turn * x);
-                let size = 0.47 - 0.10 * i as f32 * q(3);
-                let bite = 0.16 * (wrap(u, v, 14, 350 + k) - 0.4).max(0.0);
-                let rim = size - bite - x.abs().max(y.abs());
-                if q(1) > few || rim < 0.0 {
-                    return earth;
+                // What is left of the paving lies in worn islands that
+                // still show their joints.
+                let few = [0.33, 0.53, 0.68][i];
+                let n = 0.72 * wrap(u, v, 4, 340 + k) + 0.28 * wrap(u, v, 13, 350 + k);
+                let rim = n + 0.10 * inside(u, v) - few;
+                if rim < 0.0 {
+                    // Dust and crumbs around them.
+                    let near = 1.0 + rim / 0.10;
+                    let grit = scale(th.ground(Pave, u, v, 0), 0.80 + 0.3 * grain(u, v, 9 + k));
+                    return mix(earth, grit, 0.55 * near.max(0.0));
                 }
-                let c = th.ground(Pave, u, v, 0);
-                scale(c, if rim < 0.06 { 0.60 } else { 0.86 + 0.22 * q(4) })
+                scale(
+                    th.ground(Pave, u, v, 0),
+                    if rim < 0.022 { 0.62 } else { 0.94 },
+                )
             };
             put("pae", i + 1, k as usize, tile(0, land::CLEAR, &paint));
         }

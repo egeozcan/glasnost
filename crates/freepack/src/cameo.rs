@@ -875,7 +875,7 @@ impl Stage<'_> {
             0.5 + 0.5 * n.2,
         );
         let fill = if self.star.flesh.is_some() {
-            0.55
+            0.46
         } else {
             0.85
         };
@@ -1112,10 +1112,12 @@ fn film(star: &Star, shot: &Shot) -> Vec<Rgb> {
             oy = (b[1] + b[3]) / 2.0 * grid - zoom * ((ROOM[1] + ROOM[3]) / 2.0 - 24.0);
         }
     }
-    let mut out = vec![[0.0f32; 3]; (W * H) as usize];
+    // The subject and what lies behind it, each with its share of the rays.
+    let mut star = vec![([0.0f32; 3], 0.0f32); (W * H) as usize];
+    let mut far = star.clone();
     for py in 0..H {
         for px in 0..W {
-            let mut sum = [0.0; 3];
+            let i = (py * W + px) as usize;
             for k in 0..RAYS * RAYS {
                 let spin = noise(px * 8 + k, py, 33);
                 let jx = (k % RAYS) as f32 + noise(px * 8 + k, py, 31);
@@ -1134,12 +1136,17 @@ fn film(star: &Star, shot: &Shot) -> Vec<Rgb> {
                 } else {
                     f32::MAX
                 };
-                let c = match stage.meet(eye, d) {
+                match stage.meet(eye, d) {
                     Some((t, n, m)) if t < low => {
                         let n = if n.dot(d) > 0.0 { n.times(-1.0) } else { n };
-                        stage.shade(eye + d.times(t), n, m, d, spin)
+                        let c = stage.shade(eye + d.times(t), n, m, d, spin);
+                        star[i].0 = plus(star[i].0, c, 1.0);
+                        star[i].1 += 1.0;
                     }
-                    _ if low < f32::MAX => stage.floor(d, low, spin),
+                    _ if low < f32::MAX => {
+                        far[i].0 = plus(far[i].0, stage.floor(d, low, spin), 1.0);
+                        far[i].1 += 1.0;
+                    }
                     // A long lens spreads the sky less than the frame needs, and
                     // what flies has sky below it too.
                     _ => {
@@ -1153,19 +1160,97 @@ fn film(star: &Star, shot: &Shot) -> Vec<Rgb> {
                         } else {
                             (1.0, 0.0)
                         };
-                        backdrop(&air, shot, az * k, el * k + lift, u, v)
+                        let c = backdrop(&air, shot, az * k, el * k + lift, u, v);
+                        far[i].0 = plus(far[i].0, c, 1.0);
+                        far[i].1 += 1.0;
                     }
-                };
-                sum = plus(sum, c, 1.0);
+                }
             }
-            out[(py * W + px) as usize] = scaled(sum, 1.0 / (RAYS * RAYS) as f32);
+        }
+    }
+    compose(&star, &far, face)
+}
+
+/// Lays the subject over its background. A long lens leaves the background
+/// a little out of focus, and air between the two sets a dark subject off
+/// against light haze and a bright one against shade.
+fn compose(star: &[(Rgb, f32)], far: &[(Rgb, f32)], face: bool) -> Vec<Rgb> {
+    let luma = |c: Rgb| 0.30 * c[0] + 0.59 * c[1] + 0.11 * c[2];
+    let around = |v: &[(Rgb, f32)], x: i32, y: i32, r: i32, wide: f32| {
+        let (mut sum, mut n) = ([0.0f32; 3], 0.0f32);
+        for j in -r..=r {
+            for i in -r..=r {
+                let (a, b) = (x + i, y + j);
+                if (0..W).contains(&a) && (0..H).contains(&b) {
+                    let k = (-((i * i + j * j) as f32) / wide).exp();
+                    let (c, m) = v[(b * W + a) as usize];
+                    sum = plus(sum, c, k);
+                    n += k * m;
+                }
+            }
+        }
+        (sum, n)
+    };
+    let mut out = Vec::with_capacity(star.len());
+    for y in 0..H {
+        for x in 0..W {
+            let i = (y * W + x) as usize;
+            let (c, m) = star[i];
+            let all = m + far[i].1;
+            let (b, n) = around(far, x, y, 3, if face { 2.4 } else { 1.5 });
+            let mut back = if n > 0.0 {
+                scaled(b, 1.0 / n)
+            } else {
+                [0.0; 3]
+            };
+            // How near the subject is, and how bright beside this point.
+            let (s, near) = around(star, x, y, 6, 14.0);
+            let open = around(far, x, y, 6, 14.0).1;
+            if near > 0.0 {
+                let share = (2.0 * near / (near + open)).min(1.0);
+                let (own, sky) = (luma(scaled(s, 1.0 / near)), luma(back));
+                if own < 1.15 * sky + 0.05 {
+                    back = plus(scaled(back, 1.0 + 0.55 * share), [0.10, 0.095, 0.09], share);
+                } else {
+                    back = scaled(back, 1.0 - 0.48 * share);
+                }
+            }
+            out.push(plus(scaled(c, 1.0 / all), back, 1.0 - m / all));
         }
     }
     out
 }
 
+/// What the subject fires or gives off when its picture is taken.
+fn shots(name: &str) -> &'static [(f32, f32, f32, Rgb)] {
+    const BLUE: Rgb = [0.3, 1.1, 1.7];
+    const LIME: Rgb = [0.35, 1.4, 0.22];
+    const FLAME: Rgb = [2.4, 1.0, 0.20];
+    match name {
+        "Bolt Post" => &[(1.13, 0.27, 0.19, BLUE)],
+        "Prism Column" => &[(0.63, 0.14, 0.24, BLUE)],
+        "Dart Post" => &[(0.62, 0.78, 0.22, FLAME)],
+        "Flak Nest" => &[
+            (0.36, 0.05, 0.14, FLAME),
+            (0.76, 0.03, 0.11, FLAME),
+            (1.00, 0.06, 0.15, FLAME),
+        ],
+        "Quill Gun" => &[(0.62, 0.30, 0.13, LIME)],
+        "Gun Pit" => &[(1.14, 0.33, 0.20, FLAME)],
+        "Spit Gun" => &[(1.12, 0.28, 0.18, LIME)],
+        "Screamer" => &[(0.64, 0.10, 0.20, LIME)],
+        "Slag Thrower" => &[(0.63, 0.08, 0.18, FLAME)],
+        "Ore Mint" => &[(0.63, 0.60, 0.15, FLAME)],
+        "Halo Tank" => &[(1.00, 0.13, 0.17, BLUE)],
+        "Keelboat" => &[(1.17, 0.11, 0.15, BLUE)],
+        "Ironbreaker" => &[(1.14, 0.48, 0.13, FLAME)],
+        _ => &[],
+    }
+}
+
 /// What the air in front of the subject adds: drifting dust and flares.
-fn veil(film: &mut [Rgb], shot: &Shot) {
+fn veil(film: &mut [Rgb], shot: &Shot, name: &str) {
+    let flares: Vec<_> = shot.flares.iter().chain(shots(name)).copied().collect();
     let air = shot.sky.air();
     for py in 0..H {
         for px in 0..W {
@@ -1191,7 +1276,7 @@ fn veil(film: &mut [Rgb], shot: &Shot) {
                     *c = plus(*c, [2.6, 1.1, 0.25], 0.9 * k * (1.1 - far));
                 }
             }
-            for &(x, y, r, tint) in &shot.flares {
+            for &(x, y, r, tint) in &flares {
                 let d = ((u - x).powi(2) + (v - y).powi(2)).sqrt() / r;
                 let spike = (1.0 - ((u - x).abs().min((v - y).abs())) / (0.10 * r)).max(0.0);
                 let k = 1.7 * (-d * d * 9.0).exp() + 0.32 * (-d * 2.2).exp();
@@ -1285,7 +1370,7 @@ fn caption(p: &mut [Rgb], name: &str) {
 /// Takes a picture of a star.
 fn take(star: &Star, shot: &Shot, name: &str) -> Vec<Rgb> {
     let mut f = film(star, shot);
-    veil(&mut f, shot);
+    veil(&mut f, shot, name);
     let mut p = develop(&f, shot.seed);
     caption(&mut p, name);
     p
@@ -1446,7 +1531,7 @@ fn vehicle_shot(id: &str, style: Style, role: usize) -> Shot {
         "MELENS" => (-0.52, 0.01, 1.08),
         "MEBARGE" => (-0.62, 0.06, 1.10),
         "MEKEEL" => (0.62, 0.04, 1.00),
-        "MESPIRE" => (0.60, 0.02, 1.36),
+        "MESPIRE" => (0.50, -0.02, 1.12),
         "KIWORKS" => (0.72, 0.0, 1.06),
         "KIHAUL" => (-1.00, 0.30, 0.98),
         "KIRIVET" => (0.70, 0.02, 1.24),
@@ -1463,6 +1548,7 @@ fn vehicle_shot(id: &str, style: Style, role: usize) -> Shot {
         "VCTHORN" => (-0.55, 0.0, 1.20),
         "VCSNAIL" => (0.62, 0.02, 1.16),
         "VCLOUSE" => (-0.60, 0.04, 1.12),
+        "VCEEL" => (0.66, 0.04, 0.96),
         "VCKRAKEN" => (0.62, 0.20, 1.06),
         _ => (s.bearing, s.height, s.tight),
     };
@@ -1470,8 +1556,8 @@ fn vehicle_shot(id: &str, style: Style, role: usize) -> Shot {
     // Closer still where the shape is known by its middle.
     s.tight *= match id {
         "KIWORKS" | "KITHUMP" | "VCSNAIL" => 1.16,
-        "VCMOTHER" | "KIRATTLE" => 1.26,
-        "VCTHORN" => 1.24,
+        "VCMOTHER" | "KIRATTLE" => 1.06,
+        "VCTHORN" => 1.14,
         "KIHAUL" | "VCLOUSE" | "VCBEETLE" => 1.10,
         _ => 1.0,
     };

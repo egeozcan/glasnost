@@ -795,12 +795,20 @@ impl Model {
                 })?;
                 let n = (V(c.0, c.1, p.2.max(c.2)) - p).unit();
                 // Fire sits in a few places, hottest in the middle.
-                let fire = smooth((p.0 - p.1) / 0.30 + 70.0, p.2 / 0.24 + 70.0, 29);
-                let lick = smooth((p.0 - p.1) / 0.06 + 70.0, p.2 / 0.10 + 70.0, 31);
+                // Three crossed fields, so that no side shows it as a strip.
+                let field = |s: f32, seed: i32| {
+                    let q = p.times(1.0 / s) + V(70.0, 70.0, 70.0);
+                    let a = smooth(q.0 + 0.4 * q.2, q.1 - 0.3 * q.2, seed);
+                    let b = smooth(q.1 + 0.5 * q.0, q.2, seed + 1);
+                    let c = smooth(q.0 - 0.5 * q.1, q.2, seed + 2);
+                    0.5 + 1.5 * ((a + b + c) / 3.0 - 0.5)
+                };
+                let fire = field(0.20, 29);
+                let lick = field(0.05, 33);
                 let hot = fire + 0.26 * (lick - 0.5);
                 // Floors and struts show as pale edges in the dark inside.
-                let floor = p.2.rem_euclid(0.26) < 0.045;
-                let strut = (p.0 - p.1).rem_euclid(0.30) < 0.035;
+                let floor = p.2.rem_euclid(0.26) < 0.055;
+                let strut = p.0.rem_euclid(0.32) < 0.050 || (p.1 + 0.1).rem_euclid(0.32) < 0.050;
                 let m = if m.house || m.glow {
                     mat(0.30, 0.29, 0.28)
                 } else {
@@ -814,16 +822,22 @@ impl Model {
                     mat(0.16 + 0.62 * k * k, 0.07 + 0.13 * k * k, 0.05)
                 } else {
                     let k = if floor {
-                        1.30
+                        2.10
                     } else if strut {
-                        0.98
+                        1.70
                     } else {
-                        0.44 + 0.30 * lick
+                        0.50 + 0.40 * lick
                     };
                     let grey = (m.rgb[0] + m.rgb[1] + m.rgb[2]) / 3.0;
                     mat(0.0, 0.0, 0.0)
                         .with(Pattern::Mottle(0.06))
-                        .tint(m.rgb.map(|c| 0.17 + 1.2 * k * (0.78 * c + 0.22 * grey)))
+                        .tint([0, 1, 2].map(|i| {
+                            // Firelight from below warms the dark inside.
+                            let base = [0.27, 0.21, 0.17][i];
+                            let bones = if k > 1.0 { 0.34 } else { 0.0 };
+                            (base + bones + 1.2 * k * (0.70 * m.rgb[i] + 0.22 * grey))
+                                .min([0.74, 0.70, 0.66][i])
+                        }))
                 };
                 return Some((gone, n, m));
             }

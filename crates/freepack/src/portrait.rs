@@ -431,6 +431,28 @@ impl Flesh {
                     c = c.map(|v| v * 0.86);
                     c[2] *= 1.05;
                 }
+                // Airbrushed planes: shade in the hollows and light on the
+                // bones, so that a face still reads at the size of a stamp.
+                let q = V(p.0, p.1.abs(), p.2);
+                let blob = |c: V, r: V| {
+                    let d = q - c;
+                    let d = V(d.0 / r.0, d.1 / r.1, d.2 / r.2);
+                    (-1.6 * d.dot(d)).exp()
+                };
+                let soft = if self.glamour { 0.55 } else { 1.0 };
+                let shade = 0.62 * blob(V(0.60, 0.25, 0.06), V(0.30, 0.20, 0.13))
+                    + 0.58 * blob(V(0.36, 0.42, -0.42), V(0.40, 0.15, 0.17))
+                    + 0.50 * blob(V(0.72, 0.0, -0.335), V(0.20, 0.14, 0.05))
+                    + 0.55 * blob(V(0.62, 0.0, -0.60), V(0.20, 0.17, 0.045))
+                    + 0.40 * blob(V(0.72, 0.15, -0.10), V(0.18, 0.05, 0.13))
+                    + 0.55 * blob(V(0.0, 0.0, -1.0), V(0.60, 0.70, 0.22));
+                let lift = 0.34 * blob(V(0.52, 0.36, -0.14), V(0.22, 0.14, 0.09))
+                    + 0.30 * blob(V(0.86, 0.0, -0.08), V(0.16, 0.05, 0.20))
+                    + 0.24 * blob(V(0.70, 0.0, 0.34), V(0.24, 0.30, 0.10))
+                    + 0.24 * blob(V(0.60, 0.0, -0.74), V(0.16, 0.13, 0.07));
+                c = c.map(|v| (v * (1.0 - soft * shade.min(0.75)) * (1.0 + lift)).min(1.0));
+                // Shade on skin is warm.
+                c[0] = (c[0] * (1.0 + 0.10 * shade)).min(1.0);
                 tone(c, 0.13)
             }
             Part::Lip if self.glamour => tone(
@@ -443,9 +465,9 @@ impl Flesh {
             ),
             Part::Lip => tone(
                 [
-                    self.skin[0] * 0.88,
-                    self.skin[1] * 0.62,
-                    self.skin[2] * 0.62,
+                    self.skin[0] * 0.66,
+                    self.skin[1] * 0.44,
+                    self.skin[2] * 0.42,
                 ],
                 0.15,
             ),
@@ -474,7 +496,7 @@ impl Flesh {
             Part::Brow => tone(self.hair.map(|v| v * 0.30), 0.1),
             Part::Shell => self.shell,
             Part::Trim => GUNMETAL,
-            Part::Mouth => tone([0.05, 0.03, 0.03], 0.35),
+            Part::Mouth => tone([0.05, 0.03, 0.03], 0.06),
             Part::Teeth => tone([0.84, 0.76, 0.62], 0.10),
         }
     }
@@ -767,14 +789,14 @@ pub fn sit(id: &str) -> (Star, Look) {
             look.roll = 0.16;
             look.height = -0.20;
             look.mood = 0;
-            look.bearing = 0.74;
+            look.bearing = 0.30;
             look.flares = &[(1.03, 0.52, 0.30, [0.25, 0.8, 1.2])];
             Some(Flesh {
                 skin: [0.60, 0.39, 0.27],
                 hair: [0.10, 0.07, 0.06],
-                shout: 0.60,
+                shout: 0.42,
                 scowl: 1.0,
-                jaw: 1.12,
+                jaw: 1.18,
                 build: (1.05, 0.95),
                 nose: 1.15,
                 age: 0.8,
@@ -960,10 +982,34 @@ pub fn sit(id: &str) -> (Star, Look) {
             }
             m.rod(v(0.77, -0.10, 0.09), v(0.77, 0.10, 0.09), 0.030, BRASS);
             fist(&mut m, v(0.66, 1.16, -0.62), 1.0, RUBBER);
+            // The wind takes her hair.
+            for i in 0..6 {
+                let k = i as f32 / 5.0;
+                let lock = soft(0.80, 0.55, 0.22).metal(0.15);
+                let tone = if i % 2 == 0 {
+                    lock
+                } else {
+                    soft(0.66, 0.42, 0.15)
+                };
+                let (a, b) = (0.86 - 0.95 * k, 0.95 - 1.35 * k);
+                limb(
+                    &mut m,
+                    &[
+                        v(-0.10 - 0.2 * k, -0.30 - 0.28 * k, a),
+                        v(-0.22, -0.92, b - 0.02),
+                        v(-0.30, -1.36, b + 0.14 - 0.10 * k),
+                        v(-0.34, -1.78 + 0.2 * k, b + 0.02),
+                    ],
+                    0.250,
+                    0.050,
+                    tone,
+                );
+            }
             look.roll = -0.17;
-            look.mood = 1;
-            look.bearing = 0.44;
-            look.height = -0.06;
+            look.mood = 0;
+            look.bearing = 0.40;
+            look.height = -0.16;
+            look.blasts = &[(1.02, 0.66, 0.26, 0.35)];
             Some(Flesh {
                 skin: [0.92, 0.70, 0.58],
                 hair: [0.80, 0.55, 0.22],
@@ -1052,7 +1098,7 @@ pub fn sit(id: &str) -> (Star, Look) {
                 hair: [0.36, 0.16, 0.07],
                 jaw: 1.15,
                 scowl: 0.8,
-                shout: 0.30,
+                shout: 0.46,
                 moustache: true,
                 nose: 1.15,
                 age: 0.7,
@@ -1173,11 +1219,12 @@ pub fn sit(id: &str) -> (Star, Look) {
             );
             m.rod(v(1.11, 0.295, -0.558), v(1.18, 0.325, -0.566), 0.060, EMBER);
             m.rod(v(-0.55, -1.50, -1.8), v(-0.55, -1.42, 0.30), 0.12, GUNMETAL);
-            m.rod(v(-0.05, -1.70, 0.36), v(-1.05, -1.14, 0.36), 0.40, STEEL);
-            m.rod(v(-0.47, -1.47, 0.36), v(-0.63, -1.38, 0.36), 0.44, PAINT);
+            m.rod(v(-0.05, -1.70, 0.36), v(-1.05, -1.14, 0.36), 0.44, IRON);
+            m.rod(v(0.0, -1.73, 0.36), v(-0.08, -1.69, 0.36), 0.47, SOOT);
+            m.rod(v(-0.47, -1.47, 0.36), v(-0.63, -1.38, 0.36), 0.50, GUNMETAL);
             look.roll = 0.09;
             look.mood = 0;
-            look.bearing = 0.50;
+            look.bearing = 0.42;
             look.height = -0.26;
             look.flares = &[(0.80, 0.60, 0.07, FIRE)];
             Some(Flesh {

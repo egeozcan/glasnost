@@ -92,7 +92,8 @@ pub fn craft(id: &str) -> Craft {
         "MESWIFT" | "KIBOMB" | "VCMOTH" | "MEKEEL" | "KITUG" => 1.15,
         "MEHALO" | "KIANVIL" | "MEFOUND" | "KIWORKS" | "VCMOTHER" => 1.10,
         "KIDREAD" => 1.12,
-        "VCEEL" => 1.24,
+        "VCEEL" => 1.06,
+        "VCKRAKEN" => 1.10,
         _ => 1.0,
     })
 }
@@ -210,25 +211,31 @@ fn cushion(m: &mut Model, x0: f32, x1: f32, w: f32, h: f32) {
         V(x0, w, r),
         V(x0, -w, r),
     ];
-    limb(m, &line, r, r, RUBBER);
-    // The segments of the skirt.
+    // A smooth collar that floats clear of the ground.
+    let up = V(0.0, 0.0, 0.035);
+    limb(m, &line.map(|p| p + up), r * 0.92, r * 0.92, SLATE);
+    let belly = V(x0 + 0.03, -w * 0.9, 0.05);
+    m.slab(belly, V(x1 - x0 - nose * 0.5, 1.8 * w, h - 0.03), RUBBER);
+    // Blue fire burns in a row of lift nozzles under it.
+    let n = ((x1 - x0) / 0.27) as i32;
     for s in SIDES {
-        let n = ((x1 - x0) / 0.17) as i32;
         for i in 0..n {
-            let x = x0 + 0.07 + 0.17 * i as f32;
-            if x < x1 - nose {
-                m.ball(
-                    V(x, w * s, r * 0.95),
-                    V(0.070, r * 1.10, r * 1.00),
-                    soft(0.17, 0.17, 0.18),
-                );
-            }
+            let x = x0 + (x1 - nose - x0) * (i as f32 + 0.5) / n as f32;
+            m.rod(
+                V(x, w * 0.98 * s, 0.035),
+                V(x, w * 0.98 * s, 0.075),
+                0.082,
+                GUNMETAL,
+            );
+            m.ball(V(x, w * 1.07 * s, 0.026), V(0.082, 0.062, 0.040), CYAN);
         }
+        m.ball(
+            V(x1 * 0.99, w * 0.42 * s, 0.024),
+            V(0.062, 0.080, 0.040),
+            CYAN,
+        );
+        m.ball(V(x0, w * 0.55 * s, 0.024), V(0.062, 0.080, 0.040), CYAN);
     }
-    m.slab(V(x0, -w, 0.02), V(x1 - x0 - nose * 0.4, 2.0 * w, h), RUBBER);
-    // The lift field glows where the skirt meets the ground.
-    let low = line.map(|p| V(p.0 * 1.04, p.1 * 1.09, 0.030));
-    limb(m, &low, 0.040, 0.040, CYAN);
 }
 
 fn meridian(id: &str) -> Craft {
@@ -388,7 +395,7 @@ fn meridian(id: &str) -> Craft {
                 // The guns ride on the tips.
                 let tip = horn(s * 2.1, 0.39, 0.19);
                 m.ball(tip, V(0.075, 0.075, 0.075), GREY);
-                gun(&mut m, tip, X, 0.40, 0.034);
+                gun(&mut m, tip, X, 0.21, 0.040);
                 m.rod(
                     V(-0.10, 0.0, 0.17),
                     horn(s * 1.35, 0.36, 0.18),
@@ -404,9 +411,18 @@ fn meridian(id: &str) -> Craft {
                 GREY,
             );
             m.slab(V(-0.572, -0.090, 0.18), V(0.03, 0.18, 0.08), CYAN);
-            m.ball(V(-0.05, 0.0, 0.17), V(0.20, 0.145, 0.09), GREY);
-            m.ball(V(0.0, 0.0, 0.23), V(0.135, 0.105, 0.10), GLASS);
-            whip(&mut m, V(-0.34, 0.09, 0.28), 0.28);
+            // The driver sits in the open behind a raked screen.
+            m.ball(V(-0.05, 0.0, 0.17), V(0.21, 0.150, 0.09), GREY);
+            m.taper(
+                V(0.02, -0.12, 0.22),
+                V(0.09, 0.24, 0.15),
+                [0.0, 0.07, 0.03, 0.03],
+                GLASS,
+            );
+            m.ball(V(-0.09, 0.0, 0.25), V(0.075, 0.095, 0.085), SLATE);
+            m.ball(V(-0.08, 0.0, 0.365), V(0.062, 0.062, 0.066), HOUSE);
+            m.slab(V(-0.045, -0.05, 0.345), V(0.035, 0.10, 0.030), CYAN);
+            whip(&mut m, V(-0.34, 0.09, 0.28), 0.40);
         }
         "MEHALO" => {
             // The main tank: a low hovering hull and a turret inside the
@@ -822,14 +838,14 @@ fn meridian(id: &str) -> Craft {
             }
             m.cone(V(-0.12, 0.0, 0.68), V(-0.12, 0.0, 0.96), 0.095, 0.045, GREY);
             m.rod(V(-0.12, 0.0, 0.80), V(-0.12, 0.0, 0.84), 0.095, HOUSE);
-            ring(&mut m, V(-0.12, 0.0, 1.06), (X, Y), 0.15, 0.036, HOUSE);
-            m.ball(V(-0.12, 0.0, 1.04), V(0.085, 0.085, 0.120), CYAN);
+            ring(&mut m, V(-0.12, 0.0, 1.08), (X, Y), 0.235, 0.052, HOUSE);
+            m.ball(V(-0.12, 0.0, 1.07), V(0.130, 0.130, 0.165), CYAN);
             for i in 0..3 {
-                let d = V(0.14, 0.0, 0.0).yaw(i as f32 * 2.0944);
+                let d = V(0.225, 0.0, 0.0).yaw(i as f32 * 2.0944);
                 m.rod(
-                    V(-0.12, 0.0, 0.92),
-                    V(-0.12 + d.0, d.1, 1.06),
-                    0.018,
+                    V(-0.12, 0.0, 0.88),
+                    V(-0.12 + d.0, d.1, 1.08),
+                    0.028,
                     CHROME,
                 );
             }
@@ -2567,59 +2583,68 @@ fn choir(id: &str) -> Craft {
             );
         }
         "VCEEL" => {
-            // The patrol boat: a jointed submersible that strikes with a
-            // spark between two prongs.
-            for (i, (x, r)) in [
-                (-0.62, 0.095),
-                (-0.36, 0.130),
-                (-0.08, 0.155),
-                (0.22, 0.165),
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                m.ball(V(x, 0.0, 0.06), V(0.17, r, r * 1.05), PATINA);
-                m.rod(
-                    V(x - 0.035, 0.0, 0.06),
-                    V(x + 0.035, 0.0, 0.06),
-                    r * 1.10,
-                    if i % 2 == 0 { BRASS } else { HOUSE },
-                );
-                m.wedge(
-                    V(x - 0.10, -0.014, 0.06 + r * 0.8),
-                    V(0.20, 0.028, 0.16),
-                    0.06,
-                    0.0,
-                    HOUSE,
-                );
+            // The patrol boat: a thin jointed eel that swims in bends, with
+            // a comb of fins along its back and an arc between its horns.
+            let bend = |x: f32| {
+                V(
+                    x,
+                    0.17 * (x * 5.4).sin() * (0.62 - 0.55 * x),
+                    0.06 + 0.10 * (x - 0.10).max(0.0),
+                )
+            };
+            for i in 0..11 {
+                let x = -0.92 + 0.145 * i as f32;
+                let r = 0.066 + 0.0080 * i as f32;
+                let (p, q) = (bend(x), bend(x + 0.145));
+                m.cone(p, q, r, r + 0.012, if i % 3 == 1 { HOUSE } else { PATINA });
+                m.ball(p, V(0.024 + r * 0.34, r * 1.16, r * 1.16), COPPER);
+                if i > 0 {
+                    // The comb of fins.
+                    let up = V(0.0, 0.0, r * 0.8);
+                    m.wedge(
+                        p + up + V(-0.02, -0.018, 0.0),
+                        V(0.150, 0.036, 0.07 + 0.09 * (i as f32 * 0.29).sin()),
+                        0.03,
+                        0.0,
+                        PATINA,
+                    );
+                }
             }
-            // The battery: a glass drum of acid along the back.
-            tank(&mut m, V(-0.26, 0.0, 0.20), V(0.16, 0.0, 0.20), 0.125);
-            m.ball(V(0.46, 0.0, 0.09), V(0.20, 0.155, 0.15), MOSS);
-            m.ball(V(0.44, 0.0, 0.21), V(0.13, 0.09, 0.07), GLASS);
+            // A flat fluke astern.
+            let t = bend(-0.95);
+            m.taper(
+                t + V(-0.18, -0.20, -0.01),
+                V(0.24, 0.40, 0.040),
+                [0.0, 0.16, 0.10, 0.10],
+                PATINA,
+            );
+            let c = bend(0.72);
+            m.ball(c + V(0.02, 0.0, 0.03), V(0.20, 0.150, 0.135), MOSS);
+            m.rod(
+                c + V(-0.13, 0.0, 0.02),
+                c + V(-0.06, 0.0, 0.02),
+                0.160,
+                BRASS,
+            );
+            m.ball(c + V(0.0, 0.0, 0.13), V(0.105, 0.075, 0.055), GLASS);
             for s in SIDES {
-                eye(&mut m, V(0.62, 0.085 * s, 0.11), X, 0.042);
-                // Fins and the prongs.
-                m.taper(
-                    V(-0.02, 0.24 * s - 0.09, 0.05),
-                    V(0.22, 0.18, 0.03),
-                    [0.02, 0.10, 0.0, 0.0],
-                    HOUSE,
-                );
+                eye(&mut m, c + V(0.145, 0.085 * s, 0.05), X, 0.044);
+                // Copper horns bow outward to the arc between their tips.
                 limb(
                     &mut m,
                     &[
-                        V(0.50, 0.10 * s, 0.20),
-                        V(0.66, 0.14 * s, 0.34),
-                        V(0.86, 0.08 * s, 0.32),
+                        c + V(-0.05, 0.10 * s, 0.10),
+                        c + V(-0.02, 0.25 * s, 0.27),
+                        c + V(0.04, 0.22 * s, 0.45),
+                        c + V(0.08, 0.09 * s, 0.52),
                     ],
-                    0.032,
-                    0.018,
+                    0.036,
+                    0.022,
                     COPPER,
                 );
-                m.ball(V(0.86, 0.08 * s, 0.32), V(0.034, 0.034, 0.034), SAP);
+                m.ball(c + V(0.08, 0.075 * s, 0.52), V(0.045, 0.045, 0.045), BRASS);
             }
-            m.rod(V(-0.76, 0.0, 0.06), V(-0.82, 0.0, 0.06), 0.085, BRASS);
+            m.ball(c + V(0.08, 0.0, 0.52), V(0.055, 0.050, 0.055), SAP);
         }
         "VCKRAKEN" => {
             // The heavy ship: a bathysphere behind six grappling arms.
@@ -2644,15 +2669,16 @@ fn choir(id: &str) -> Craft {
             );
             m.taper(
                 V(-0.36, -0.11, 0.40),
-                V(0.34, 0.22, 0.34),
+                V(0.34, 0.22, 0.44),
                 [0.04, 0.06, 0.03, 0.03],
                 MOSS,
             );
-            m.slab(V(-0.33, -0.10, 0.66), V(0.27, 0.20, 0.035), BRASS);
+            m.slab(V(-0.33, -0.10, 0.80), V(0.27, 0.20, 0.035), BRASS);
+            m.rod(V(-0.26, 0.0, 0.62), V(-0.26, 0.0, 0.70), 0.165, HOUSE);
             for s in SIDES {
-                eye(&mut m, V(-0.05, 0.05 * s, 0.61), X, 0.030);
+                eye(&mut m, V(-0.05, 0.05 * s, 0.75), X, 0.036);
             }
-            m.rod(V(-0.24, 0.03, 0.70), V(-0.24, 0.03, 0.96), 0.018, GUNMETAL);
+            m.rod(V(-0.24, 0.03, 0.82), V(-0.24, 0.03, 1.08), 0.020, GUNMETAL);
             // The great window.
             ring(
                 &mut m,

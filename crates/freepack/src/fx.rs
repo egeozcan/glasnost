@@ -210,12 +210,18 @@ fn chips((ramp, base, lamp): (Ramp, f32, u8), n: i32, frames: usize, seed: i32) 
                     Puff {
                         at: V(a.cos() * far, 9.0 - up + 5.0 * t * t, 6.0 * (q(6) - 0.5)),
                         r: (2.8 + 5.2 * out) * (0.6 + 0.7 * q(3)),
-                        heat: -1.0,
+                        // Lit from within while the strike is fresh.
+                        heat: 1.15 - 3.4 * t - 0.5 * q(7),
                     }
                 })
                 .collect();
+            let hot = match lamp {
+                1 => Ramp::Fire,
+                6 => Ramp::Grass,
+                _ => Ramp::Water,
+            };
             let thin = 0.95 * ((t - 0.25) / 0.75).max(0.0);
-            let mut p = veil((60, 60), &heap, ramp, base, thin, seed);
+            let mut p = glowing((60, 60), &heap, (ramp, hot), base, thin, seed);
             // The strike itself flares for a moment.
             let spark = paint(60, 60, |x, y| {
                 // A star of short jets, never a disc.
@@ -562,12 +568,24 @@ fn smoke(r: f32, frames: usize, ramp: Ramp, base: f32, seed: i32) -> Vec<Picture
 
 /// Puffs of smoke or dust whose middle tone is `base`.
 fn veil(size: (i32, i32), puffs: &[Puff], ramp: Ramp, base: f32, thin: f32, seed: i32) -> Picture {
-    let mut p = billow(size, puffs, (ramp, Ramp::Fire), thin, seed);
+    glowing(size, puffs, (ramp, Ramp::Fire), base, thin, seed)
+}
+
+/// The same, burning in the second of the ramps where the puffs are hot.
+fn glowing(
+    size: (i32, i32),
+    puffs: &[Puff],
+    (ramp, hot): (Ramp, Ramp),
+    base: f32,
+    thin: f32,
+    seed: i32,
+) -> Picture {
+    let mut p = billow(size, puffs, (ramp, hot), thin, seed);
     let first = ramp.at(0);
     for c in &mut p.px {
-        if (first..first + 16).contains(c) {
+        if hot != ramp && (first..first + 16).contains(c) {
             let v = f32::from(*c - first) - 6.5;
-            *c = ramp.at((base * 15.0 + 0.85 * v) as i32);
+            *c = ramp.at((base * 15.0 + 1.25 * v) as i32);
         }
     }
     p
@@ -995,7 +1013,11 @@ fn billow(
         Some(if fire > 0.98 {
             Dot::Lamp(0)
         } else if fire > 0.84 {
-            Dot::Lamp(if hot == Ramp::Fire { 1 } else { 8 })
+            Dot::Lamp(match hot {
+                Ramp::Fire => 1,
+                Ramp::Grass => 6,
+                _ => 8,
+            })
         } else if fire > 0.34 {
             // Fire burns in dark creases; a storm's glow shines through.
             let base = if hot == Ramp::Fire {
@@ -1684,10 +1706,10 @@ pub fn frames(name: &str) -> Vec<Picture> {
             v.extend(smoke(14.0, 6, Ramp::Grey, 0.28, 6));
             v
         }
-        "PIFF" => chips((Ramp::Sand, 0.62, 1), 10, 6, 1),
+        "PIFF" => chips((Ramp::Sand, 0.54, 1), 10, 6, 1),
         "PIFF2" => chips((Ramp::Concrete, 0.66, 1), 13, 6, 9),
         "PIFFC" => chips((Ramp::Snow, 0.72, 8), 11, 6, 5),
-        "PIFFG" => chips((Ramp::Grass, 0.92, 6), 11, 6, 6),
+        "PIFFG" => chips((Ramp::Concrete, 0.50, 6), 11, 6, 6),
         "ZAPS" => nova(14.0, 9, 41),
         "ZAPM" => nova(20.0, 11, 47),
         "ZAPL" => nova(34.0, 15, 53),

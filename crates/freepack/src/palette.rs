@@ -264,6 +264,10 @@ pub fn lit(c: Rgb, tone: f32, shine: f32) -> u8 {
 
 /// What a lamp of index `c` leaves when it is out: its own hue, dark.
 pub fn dead(c: u8) -> u8 {
+    // Embers die to dull red, not to olive.
+    if (1..=4).contains(&(c - LAMPS)) {
+        return Ramp::Fire.at(2);
+    }
     toned(master()[usize::from(c)].map(|v| 0.05 + 0.5 * v), 0.55)
 }
 

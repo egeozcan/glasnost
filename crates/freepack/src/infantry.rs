@@ -16,6 +16,8 @@ const CHROME: Mat = mat(0.64, 0.67, 0.70).metal(1.0);
 const IRON: Mat = mat(0.29, 0.28, 0.27).metal(0.7);
 const OXIDE: Mat = mat(0.38, 0.21, 0.14);
 const BRASS: Mat = mat(0.56, 0.43, 0.21).metal(0.9);
+/// The polished masks of the Choir.
+const GILT: Mat = mat(0.78, 0.60, 0.26).metal(0.9);
 const COPPER: Mat = mat(0.46, 0.25, 0.14).metal(0.8);
 const PATINA: Mat = mat(0.18, 0.31, 0.28).metal(0.6);
 const GLASS: Mat = mat(0.07, 0.14, 0.20).metal(1.0);
@@ -696,8 +698,15 @@ fn figure(id: &str, pose: Pose) -> Model {
             let e = r + d.times(0.60);
             g.rod(r - d.times(0.25), e, 0.042, GUNMETAL);
             let across = V(0.0, 1.0, 0.0).cross(d).unit();
-            g.rod(e - across.times(0.20), e + across.times(0.20), 0.115, STEEL);
-            g.rod(e - across.times(0.06), e + across.times(0.06), 0.130, PAINT);
+            g.rod(e - across.times(0.22), e + across.times(0.22), 0.112, IRON);
+            for s in [-1.0, 1.0] {
+                g.rod(
+                    e + across.times(0.15 * s),
+                    e + across.times(0.23 * s),
+                    0.134,
+                    GUNMETAL,
+                );
+            }
             g.flash(e, d, EMBER);
         }
         "VCACOLY" => {
@@ -779,7 +788,13 @@ fn figure(id: &str, pose: Pose) -> Model {
             // The engineer: a diver's copper helmet and two extra arms of
             // steel that fold over the shoulders.
             g.legs(0.068, SLIME, BOOT);
-            g.trunk(v(0.0, 0.0, 0.40), v(0.0, 0.0, 0.80), 0.140, 0.152, SAFETY);
+            g.trunk(
+                v(0.0, 0.0, 0.40),
+                v(0.0, 0.0, 0.80),
+                0.140,
+                0.152,
+                PATINA_PALE,
+            );
             g.trunk(v(0.05, 0.0, 0.26), v(0.05, 0.0, 0.60), 0.130, 0.110, PAINT);
             g.rod(v(0.0, 0.0, 0.78), v(0.0, 0.0, 0.83), 0.150, BRASS);
             g.ball(v(0.0, 0.0, 0.94), 0.140, COPPER);
@@ -794,15 +809,15 @@ fn figure(id: &str, pose: Pose) -> Model {
                 );
             }
             g.rod(v(-0.20, 0.0, 0.46), v(-0.20, 0.0, 0.82), 0.110, PATINA);
-            g.arms(0.054, SAFETY, SOOT);
+            g.arms(0.054, PATINA_PALE, SOOT);
             let wave = if raised { 0.10 } else { 0.0 };
             for s in [-1.0, 1.0] {
                 let a = v(-0.22, 0.10 * s, 0.80);
                 let b = v(-0.18, 0.34 * s, 1.20 + wave);
                 let c = v(0.26, 0.30 * s, 1.16 + 2.0 * wave);
                 let e = v(0.40, 0.22 * s, 0.92 + 3.0 * wave);
-                g.limb(&[a, b, c], 0.062, 0.056, STEEL);
-                g.rod(c, e, 0.048, BRASS);
+                g.limb(&[a, b, c], 0.062, 0.056, COPPER.dim(1.15));
+                g.rod(c, e, 0.048, PATINA);
                 for p in [b, c] {
                     g.ball(p, 0.080, BRASS);
                 }
@@ -830,11 +845,12 @@ fn figure(id: &str, pose: Pose) -> Model {
                 v(-0.10, 0.0, 1.30),
                 0.105,
                 0.015,
-                SLIME,
+                PATINA,
             );
-            g.cone(v(0.08, 0.0, 0.92), v(0.10, 0.0, 1.10), 0.045, 0.075, BRASS);
+            g.cone(v(0.07, 0.0, 0.84), v(0.08, 0.0, 1.10), 0.050, 0.112, GILT);
+            g.ball(v(0.07, 0.0, 1.11), 0.112, GILT);
             for s in [-1.0, 1.0] {
-                g.ball(v(0.155, 0.035 * s, 1.05), 0.026, SAP);
+                g.ball(v(0.175, 0.050 * s, 1.08), 0.032, SAP);
             }
             for i in 0..5 {
                 let y = 0.105 * (i as f32 - 2.0);
@@ -1168,8 +1184,9 @@ fn hound(m: &mut Model, pose: Pose) {
 /// How tall a figure stands, in cells.
 fn height(id: &str) -> f32 {
     match id {
-        "MEAUREL" | "VCCANTOR" => 0.80,
-        "KIFOREM" => 0.83,
+        "MEAUREL" => 0.86,
+        "VCCANTOR" => 0.88,
+        "KIFOREM" => 0.90,
         "MEAEGIS" | "KIBURN" => 0.77,
         _ if id.starts_with("ME") => 0.76,
         _ if id.starts_with("KI") => 0.72,
