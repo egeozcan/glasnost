@@ -495,7 +495,7 @@ impl Flesh {
                     let d = V(d.0 / r.0, d.1 / r.1, d.2 / r.2);
                     (-1.6 * d.dot(d)).exp()
                 };
-                let soft = if self.glamour { 0.55 } else { 1.0 };
+                let soft = if self.glamour { 0.45 } else { 0.80 };
                 let shade = 0.62 * blob(V(0.60, 0.25, 0.06), V(0.30, 0.20, 0.13))
                     + 0.58 * blob(V(0.36, 0.42, -0.42), V(0.40, 0.15, 0.17))
                     + 0.50 * blob(V(0.72, 0.0, -0.335), V(0.20, 0.14, 0.05))
@@ -515,7 +515,7 @@ impl Flesh {
                 let k = if self.glamour {
                     1.0 + 0.04 * n
                 } else {
-                    1.0 + 0.20 * n - 0.16 * beard * (0.8 + n)
+                    1.0 + 0.07 * n - 0.14 * beard * (0.8 + 0.4 * n)
                 };
                 c = c.map(|v| v * k);
                 tone(c, 0.03)

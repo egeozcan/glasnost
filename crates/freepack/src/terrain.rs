@@ -474,9 +474,9 @@ fn street(c: Rgb, u: f32, v: f32, k: i32) -> Rgb {
                 + 0.10 * (smooth(u * 19.0 + 3.0, 1.0, 812) - 0.5);
             let d = (y - 0.5 * x - line).abs();
             if d < 0.014 && x.abs() < 0.36 {
-                scale(c, 0.52)
+                scale(c, 0.74)
             } else if d < 0.030 && x.abs() < 0.34 {
-                scale(c, 1.10)
+                scale(c, 1.04)
             } else {
                 c
             }
@@ -503,7 +503,7 @@ fn street(c: Rgb, u: f32, v: f32, k: i32) -> Rgb {
             let d = x.abs().min(y.abs());
             let n = smooth(u * 13.0, v * 13.0, 814);
             if d < 0.045 * n + 0.012 && x.abs().max(y.abs()) < 0.40 {
-                mix(c, [0.27, 0.36, 0.18], 0.75)
+                mix(c, [0.27, 0.34, 0.20], 0.38)
             } else {
                 c
             }

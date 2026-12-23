@@ -1567,8 +1567,8 @@ fn vehicle_shot(id: &str, style: Style, role: usize) -> Shot {
         "KIRATTLE" => (0.66, 0.0, 1.10),
         "KITHUMP" => (-0.50, 0.12, 0.96),
         "KICRATE" => (-0.60, 0.04, 1.24),
-        "KITUG" => (0.66, 0.06, 1.08),
-        "KIDREAD" => (0.24, 0.0, 1.50),
+        "KITUG" => (1.05, 0.10, 1.04),
+        "KIDREAD" => (0.40, 0.14, 1.04),
         "VCMOTHER" => (-0.48, 0.0, 0.94),
         "VCGRAZE" => (0.62, 0.05, 1.06),
         "VCBEETLE" => (0.52, 0.02, 1.10),
@@ -2039,6 +2039,14 @@ fn close_up(role: &Role, style: Style, shot: &mut Shot) -> Option<Star> {
             shot.sky = Sky::Dusk;
             shot.off = 1.2;
         }
+        (Role::Yard, Style::Meridian) => {
+            // Under the bulge of its great dome, looking up.
+            m = role.model(style, 0.1);
+            (shot.bearing, shot.height, shot.tight) = (0.62, -0.10, 1.04);
+            let (_, hi) = m.bounds().unwrap_or((V(0.0, 0.0, 0.0), V(1.0, 1.0, 1.0)));
+            shot.focus = Some((V(0.75, 0.75, 0.30), V(2.75, 2.35, hi.2 * 0.92)));
+            shot.off = 1.05;
+        }
         (Role::Lab, Style::Kiln) => {
             m = role.model(style, 0.1);
             (shot.bearing, shot.height, shot.tight) = (0.62, -0.02, 1.06);
@@ -2273,6 +2281,8 @@ fn shoot(id: &str, job: &Job) -> Vec<Rgb> {
                 "MESPIRE" => Some(([0.30, 0.0, 0.18], [0.75, 1.0, 1.0])),
                 "KIWORKS" => Some(([0.20, 0.10, 0.10], [0.92, 0.90, 0.92])),
                 "KIRATTLE" => Some(([0.15, 0.10, 0.25], [0.90, 0.90, 0.92])),
+                "KITUG" => Some(([0.10, 0.0, 0.25], [0.95, 1.0, 1.0])),
+                "KIDREAD" => Some(([0.52, 0.0, 0.30], [1.0, 1.0, 0.86])),
                 "MEKEEL" => Some(([0.36, 0.0, 0.14], [0.94, 1.0, 0.80])),
                 "MEVIGIL" => Some(([0.15, 0.12, 0.10], [1.0, 0.88, 1.0])),
                 "MEHALO" => Some(([0.25, 0.05, 0.10], [1.0, 0.95, 0.95])),

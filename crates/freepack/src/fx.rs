@@ -378,7 +378,7 @@ fn acid(r: f32, frames: usize, seed: i32) -> Vec<Picture> {
                         let (dx, dy) = (x - px, y - py);
                         if dx * dx + dy * dy < size * size {
                             let lit = 0.5 + 0.35 * (dx - dy) / size;
-                            return Some(Dot::Juice(0.42 + 0.26 * lit - 0.12 * tail as f32));
+                            return Some(Dot::Juice(0.54 + 0.28 * lit - 0.10 * tail as f32));
                         }
                     }
                 }
@@ -396,7 +396,7 @@ fn acid(r: f32, frames: usize, seed: i32) -> Vec<Picture> {
                         let lit = 0.5 + 0.5 * x / half;
                         let fold =
                             wisps(x * 1.2 + 70.0, y + 60.0 * t, 5.0 + r * 0.12, seed + 3) - 0.5;
-                        return Some(Dot::Juice(0.44 + 0.32 * lit + 0.16 * fold + 0.10 * up));
+                        return Some(Dot::Juice(0.52 + 0.36 * lit + 0.16 * fold + 0.10 * up));
                     }
                 }
                 // Bubbles swell in the pool and burst.
@@ -419,7 +419,7 @@ fn acid(r: f32, frames: usize, seed: i32) -> Vec<Picture> {
                     // Swirls of light in it, darker where it runs thin.
                     let swirl = wisps(x + 9.0 * t, y * 2.0 + 90.0, 5.0 + r * 0.14, seed + 5) - 0.5;
                     return Some(Dot::Juice(
-                        0.36 + 0.75 * pool.min(0.6) + 0.26 * swirl - 0.25 * dry,
+                        0.48 + 0.75 * pool.min(0.6) + 0.26 * swirl - 0.22 * dry,
                     ));
                 }
                 // Vapour, thin enough to see through.
@@ -520,13 +520,14 @@ fn fire(w: f32, h: f32, frames: usize, seed: i32) -> Vec<Picture> {
                 if !(-0.05..1.15).contains(&up) {
                     return None;
                 }
-                let one = |s: f32| wisps(x, y + s * h, 4.0 + w * 0.10, seed);
+                // Several tongues, each with a will of its own.
+                let one = |s: f32| wisps(x, 0.55 * (y + s * h), 3.0 + w * 0.10, seed);
                 let n = one(t) * (1.0 - t) + one(t - 1.0) * t;
                 let sway = (up * 4.0 + t * TAU).sin() * 0.10 * up;
                 let side = (x / w - sway).abs() / (1.0 - 0.75 * up.max(0.0)).max(0.1);
                 // The foot is round, as on uneven ground.
                 let foot = ((0.14 - up) / 0.19).max(0.0).powi(2) * (0.35 + 1.4 * side);
-                let v = 1.15 - side * 1.55 - up * 0.85 + (n - 0.5) * 1.7 - foot;
+                let v = 1.15 - side * 1.30 - up * 0.90 + (n - 0.5) * 2.4 - foot;
                 if v > 0.95 {
                     Some(Dot::Lamp(1))
                 } else if v > 0.18 {

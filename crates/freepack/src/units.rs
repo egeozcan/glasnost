@@ -100,11 +100,14 @@ pub fn craft(id: &str) -> Craft {
         "MEVIGIL" | "KIRATTLE" | "VCTHORN" | "MEKITE" | "KIGYRO" | "VCWASP" => 1.20,
         "MELENS" | "KITHUMP" | "VCSNAIL" | "MEGLEAN" | "KIHAUL" | "VCGRAZE" => 1.12,
         "MESWIFT" | "KIBOMB" => 1.26,
-        "VCMOTH" | "MEKEEL" | "KITUG" => 1.15,
+        "VCMOTH" | "KITUG" => 1.15,
+        // A patrol boat is two thirds of its fleet's cruiser.
+        "MEKEEL" => 0.84,
+        "MESPIRE" => 1.20,
         "MEHALO" | "KIANVIL" | "MEFOUND" | "KIWORKS" | "VCMOTHER" => 1.10,
         "KIDREAD" => 1.12,
-        "VCEEL" => 1.06,
-        "VCKRAKEN" => 1.10,
+        "VCEEL" => 0.84,
+        "VCKRAKEN" => 1.18,
         _ => 1.0,
     })
 }
@@ -2664,7 +2667,7 @@ fn choir(id: &str) -> Craft {
             };
             for i in 0..11 {
                 let x = -0.92 + 0.145 * i as f32;
-                let r = 0.066 + 0.0080 * i as f32;
+                let r = 0.084 + 0.0100 * i as f32;
                 let (p, q) = (bend(x), bend(x + 0.145));
                 m.cone(p, q, r, r + 0.012, if i % 3 == 1 { HOUSE } else { PATINA });
                 m.ball(p, V(0.024 + r * 0.34, r * 1.16, r * 1.16), COPPER);

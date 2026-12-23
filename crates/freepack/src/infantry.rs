@@ -1197,9 +1197,9 @@ fn hound(m: &mut Model, pose: Pose) {
 /// How tall a figure stands, in cells.
 fn height(id: &str) -> f32 {
     match id {
-        "MEAUREL" => 0.80,
-        "VCCANTOR" => 0.82,
-        "KIFOREM" => 0.82,
+        "MEAUREL" => 0.88,
+        "VCCANTOR" => 0.88,
+        "KIFOREM" => 0.87,
         "MEAEGIS" | "KIBURN" => 0.77,
         _ if id.starts_with("ME") => 0.76,
         _ if id.starts_with("KI") => 0.72,
@@ -1456,9 +1456,48 @@ fn turned(m: &Model, g: usize) -> Model {
     m.mirror_y().yaw(a - std::f32::consts::FRAC_PI_2)
 }
 
+/// Takes out single pixels that agree with none of those around them, so
+/// that a man is a few clear patches and not a sprinkling. Lamps stay.
+fn calm(p: &Picture) -> Picture {
+    let mut out = p.clone();
+    for y in 0..p.h {
+        for x in 0..p.w {
+            let c = p.get(x, y);
+            if c == 0 || c >= palette::LAMPS {
+                continue;
+            }
+            let round = [
+                (0, -1),
+                (-1, 0),
+                (1, 0),
+                (0, 1),
+                (-1, -1),
+                (1, -1),
+                (-1, 1),
+                (1, 1),
+            ]
+            .map(|(dx, dy)| p.get(x + dx, y + dy));
+            let kin = |a: u8, b: u8| a / 16 == b / 16 && a.abs_diff(b) < 5;
+            if round.iter().any(|&o| kin(o, c)) {
+                continue;
+            }
+            let body = |o: &&u8| **o != 0 && **o < palette::LAMPS;
+            let best = round
+                .iter()
+                .filter(body)
+                .max_by_key(|&&o| round.iter().filter(|&&q| kin(q, o)).count());
+            if let Some(&o) = best {
+                out.set(x, y, o);
+            }
+        }
+    }
+    out
+}
+
 /// Picks out a figure's outline as a brush does: a light line where the sun
 /// strikes it, a dark one on the far side.
 fn edged(p: &Picture) -> Picture {
+    let p = &calm(p);
     let mut out = p.clone();
     for y in 0..p.h {
         for x in 0..p.w {
