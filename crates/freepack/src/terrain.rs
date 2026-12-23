@@ -6,7 +6,7 @@ use std::f32::consts::TAU;
 use glasnost_fmt::tmp::{TmpTile, TmpWriter, WriteTile};
 
 use crate::buildings::{Style, crystals, limb};
-use crate::palette::{self, Rgb};
+use crate::palette::{self, Ramp, Rgb};
 use crate::solid::{HOUSE, Lens, Mat, Model, Pattern, Picture, V, glow, mat, noise, smooth, sun};
 use crate::sprite;
 
@@ -330,44 +330,39 @@ impl Theater {
 
     /// Water of a depth from 0 at the shore to 2 far out.
     fn sea(self, u: f32, v: f32, k: i32, depth: f32) -> Rgb {
-        let shallow = match self {
-            Theater::Snow => [0.44, 0.66, 0.76],
-            Theater::Desert => [0.42, 0.76, 0.70],
-            Theater::Lunar => [0.36, 0.80, 0.78],
-            Theater::Urban | Theater::NewUrban => [0.34, 0.52, 0.56],
-            Theater::Temperate => [0.32, 0.62, 0.68],
+        // One ramp for all depths: colours between two ramps would speckle.
+        let (ramp, base) = match self {
+            Theater::Desert => (Ramp::Teal, 0.52),
+            Theater::Lunar => (Ramp::Teal, 0.56),
+            Theater::Urban | Theater::NewUrban => (Ramp::Water, 0.42),
+            Theater::Snow | Theater::Temperate => (Ramp::Water, 0.46),
         };
-        let c = mix(self.water(u, v, k), shallow, 0.34 * (1.0 - depth).max(0.0));
-        scale(c, 1.04 - 0.15 * depth)
+        let shore = 0.16 * (1.0 - depth).max(0.0);
+        palette::shade(
+            ramp,
+            base + shore - 0.075 * depth + 0.50 * self.swell(u, v, k),
+        )
     }
 
-    /// The colour of open water at a point of a cell.
-    fn water(self, u: f32, v: f32, k: i32) -> Rgb {
+    /// How bright open water is at a point of a cell, around 0.
+    fn swell(self, u: f32, v: f32, k: i32) -> f32 {
         // The swell bends its own way inside each variant.
         let bend = |s: i32| 7.0 * (wrap(u, v, 2, k * 23 + s) - 0.5) * inside(u, v);
         let wave = ((u * 2.0 + v * 1.0) * TAU + 2.6 * (wrap(u, v, 3, 61) - 0.5) + bend(81)).sin()
             * 0.5
             + ((u - v * 2.0) * TAU + 2.0 * (wrap(u, v, 4, 62) - 0.5) + bend(82)).sin() * 0.3;
         let own = (wrap(u, v, 4, k * 31 + 63) - 0.5) * inside(u, v);
-        let (deep, crest) = match self {
-            Theater::Snow => ([0.12, 0.27, 0.40], [0.42, 0.62, 0.74]),
-            Theater::Desert => ([0.08, 0.38, 0.45], [0.38, 0.72, 0.72]),
-            Theater::Lunar => ([0.05, 0.40, 0.42], [0.35, 0.86, 0.80]),
-            Theater::Urban | Theater::NewUrban => ([0.10, 0.24, 0.34], [0.32, 0.50, 0.58]),
-            Theater::Temperate => ([0.08, 0.27, 0.44], [0.30, 0.56, 0.70]),
-        };
         // Broad swells and calm patches, and a glint here and there.
         let calm = (wrap(u, v, 2, k * 17 + 67) - 0.5) * inside(u, v);
-        let t = 0.18
-            + (0.11 + 0.16 * calm) * wave
-            + 0.42 * own
-            + 0.34 * calm
-            + 0.22 * (wrap(u, v, 18, 64) - 0.5);
-        let c = mix(deep, crest, t);
+        let t = (0.13 + 0.12 * calm) * wave
+            + 0.32 * own
+            + 0.20 * calm
+            + 0.24 * (wrap(u, v, 18, 64) - 0.5);
+        let t = 0.17 * (t / 0.17).tanh();
         if k % 4 == 1 && own > 0.16 && wrap(u, v, 24, 68) > 0.80 {
-            mix(c, [0.90, 0.97, 1.0], 0.6)
+            t + 0.45
         } else {
-            c
+            t
         }
     }
 }
@@ -403,10 +398,10 @@ fn street(c: Rgb, u: f32, v: f32, k: i32) -> Rgb {
         }
         3 => {
             let d = ((u - 0.25).powi(2) + (v - 0.72).powi(2)).sqrt();
-            if d < 0.115 {
-                let bars = (u * 26.0).fract() < 0.4 || (v * 26.0).fract() < 0.4;
-                scale([0.32, 0.31, 0.31], if bars { 1.15 } else { 0.72 })
-            } else if d < 0.145 {
+            if d < 0.070 {
+                let bars = (u * 30.0).fract() < 0.4 || (v * 30.0).fract() < 0.4;
+                scale([0.38, 0.37, 0.36], if bars { 1.12 } else { 0.84 })
+            } else if d < 0.088 {
                 scale(c, 0.62)
             } else {
                 c
@@ -831,7 +826,7 @@ pub fn tiles(th: Theater) -> Vec<(String, Vec<u8>)> {
             "wat",
             i + 1,
             0,
-            tile(0, land::WATER, &|u, v| th.water(u, v, i as i32)),
+            tile(0, land::WATER, &|u, v| th.sea(u, v, i as i32, 0.0)),
         );
     }
     // Ground in three tones and water in three depths, given at the corners

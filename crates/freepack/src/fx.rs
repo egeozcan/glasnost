@@ -669,7 +669,7 @@ fn nova(r: f32, frames: usize, seed: i32) -> Vec<Picture> {
                     (c + a.cos() * r * 1.05, c + a.sin() * r * 0.85),
                     r * 0.4,
                     seed + i + f as i32 * 7,
-                    LAMPS + 8,
+                    8,
                     None,
                 );
             }

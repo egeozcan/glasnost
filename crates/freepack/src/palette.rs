@@ -92,6 +92,19 @@ const KEYS: [[Rgb; 3]; 13] = [
     [[0.20, 0.27, 0.40], [0.64, 0.72, 0.83], [1.00, 1.00, 1.00]],
 ];
 
+/// The colour at a place from 0 (dark) to 1 (bright) of a ramp.
+pub fn shade(r: Ramp, t: f32) -> Rgb {
+    along(&KEYS[r as usize], t.clamp(0.0, 1.0))
+}
+
+fn along(k: &[Rgb; 3], t: f32) -> Rgb {
+    if t < 0.5 {
+        lerp(k[0], k[1], t * 2.0)
+    } else {
+        lerp(k[1], k[2], t * 2.0 - 1.0)
+    }
+}
+
 /// The lamp colours, from index 240.
 const LAMP_COLOURS: [Rgb; 15] = [
     [1.0, 1.0, 1.0],
@@ -147,11 +160,7 @@ pub fn master() -> &'static [Rgb; 256] {
         for (r, k) in KEYS.iter().enumerate() {
             for s in 0..RAMP_LEN {
                 let t = s as f32 / (RAMP_LEN - 1) as f32;
-                out[RAMPS_START + r * RAMP_LEN + s] = if t < 0.5 {
-                    lerp(k[0], k[1], t * 2.0)
-                } else {
-                    lerp(k[1], k[2], t * 2.0 - 1.0)
-                };
+                out[RAMPS_START + r * RAMP_LEN + s] = along(k, t);
             }
         }
         out[usize::from(LAMPS)..255].copy_from_slice(&LAMP_COLOURS);
