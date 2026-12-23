@@ -1102,7 +1102,7 @@ fn develop(film: &[Rgb], seed: i32) -> Vec<Rgb> {
 /// Lays the name over the foot of the picture and a bevel around it.
 fn caption(p: &mut [Rgb], name: &str) {
     let mut name = name.trim_start_matches("The ").to_owned();
-    while tiny_width(&name) > 56 {
+    while tiny_width(&name) > 58 {
         name.pop();
     }
     let mut ink = Picture::new(W, H);
@@ -1292,19 +1292,29 @@ fn vehicle_shot(id: &str, style: Style, role: usize) -> Shot {
         "MEFOUND" => (s.bearing, s.height, s.tight) = (0.95, 0.10, 1.22),
         "KIWORKS" => {
             (s.bearing, s.height, s.tight) = (0.72, 0.0, 1.34);
-            s.sky = Sky::Storm;
+            s.sky = Sky::Dusk;
         }
         "MEBARGE" => (s.bearing, s.height, s.tight) = (0.86, 0.08, 1.22),
         "KICRATE" => {
             (s.bearing, s.height, s.tight) = (0.55, 0.03, 1.22);
-            s.sky = Sky::Storm;
+            s.sky = Sky::Dawn;
         }
         "MEVIGIL" | "KIRATTLE" => (s.bearing, s.height, s.tight) = (0.66, -0.01, 1.42),
         "MESPIRE" => (s.bearing, s.height, s.tight) = (0.60, 0.02, 1.50),
-        "KIDREAD" | "KIANVIL" => s.sky = Sky::Storm,
+        // Black iron stands out against a burning sky.
+        "KIDREAD" => {
+            s.sky = Sky::Dusk;
+            s.skyline = Skyline::None;
+        }
+        "KIANVIL" => s.sky = Sky::Dusk,
+        "KITHUMP" => s.sky = Sky::Dawn,
+        "KIHAUL" => {
+            (s.bearing, s.height, s.tight) = (0.50, 0.10, 1.06);
+            s.sky = Sky::Dawn;
+        }
         "KITUG" => {
             (s.bearing, s.height, s.tight) = (0.70, 0.05, 1.18);
-            s.sky = Sky::Storm;
+            s.sky = Sky::Dawn;
         }
         _ => {}
     }
@@ -1664,17 +1674,9 @@ fn shoot(id: &str, job: &Job) -> Vec<Rgb> {
                 })
             };
             let on = match role {
-                Role::Pad => guest(10, V(1.0, 1.0, 0.75), 0.55),
-                Role::Depot => guest(
-                    if st == Style::Choir { 5 } else { 3 },
-                    V(1.5, 1.5, 0.16),
-                    0.35,
-                ),
-                Role::Dock => guest(
-                    if st == Style::Choir { 8 } else { 7 },
-                    V(2.15, 1.75, 0.0),
-                    0.80,
-                ),
+                Role::Pad => guest(10, V(1.0, 1.0, 0.42), 0.55),
+                Role::Depot if st != Style::Choir => guest(3, V(1.5, 1.5, 0.16), 0.35),
+                Role::Dock if st != Style::Choir => guest(7, V(2.15, 1.75, 0.0), 0.80),
                 _ => None,
             };
             // The camera lies on the ground and looks up at what matters.
@@ -1703,19 +1705,14 @@ fn shoot(id: &str, job: &Job) -> Vec<Rgb> {
                 }
             }
             if let Some(g) = on {
-                // A craft on the pad is the star, and the pad its stage.
-                if let Some((a, b)) = g.bounds() {
-                    let room = (b - a).times(0.06);
-                    shot.focus = Some((a - room, b + room));
-                    shot.tight = if *role == Role::Pad { 1.18 } else { 1.34 };
-                    if let (Role::Pad, Some((f, _))) = (role, shot.focus.as_mut()) {
-                        f.2 = a.2 - 0.20;
-                    }
+                // The craft shows what the place is for; the place is the star.
+                if let Some((_, b)) = g.bounds() {
+                    let top = if *role == Role::Pad { b.2 + 0.22 } else { tall };
+                    shot.focus = Some((lo, V(hi.0, hi.1, top.max(0.5 * tall))));
+                    shot.tight = if *role == Role::Pad { 1.04 } else { 1.22 };
                     shot.height = match role {
-                        // It has just left the deck, over the camera's head.
-                        Role::Pad => look(0.75 * a.2),
-                        Role::Dock => look(0.45 * b.2),
-                        _ => look(b.2 * 0.75),
+                        Role::Pad => 0.10,
+                        _ => 0.30,
                     };
                 }
                 m.add(&g);
@@ -1728,7 +1725,21 @@ fn shoot(id: &str, job: &Job) -> Vec<Rgb> {
                 (Role::Refinery, Style::Choir) => shot.tight = 1.30,
                 _ => {}
             }
-            if (*role == Role::Pad || *k % 3 == 0) && st == Style::Kiln {
+            // Crowded shapes stand against an empty, lighter sky.
+            if matches!(role, Role::Pad | Role::Dock | Role::Depot)
+                || (*role == Role::Refinery && st == Style::Choir)
+            {
+                shot.blasts.clear();
+                shot.skyline = Skyline::None;
+                if *role == Role::Dock {
+                    shot.floor = Floor::Water;
+                }
+                shot.sky = match st {
+                    Style::Meridian => Sky::Dawn,
+                    Style::Kiln => Sky::Dusk,
+                    Style::Choir => Sky::Murk,
+                };
+            } else if *k % 3 == 0 && st == Style::Kiln {
                 shot.sky = Sky::Storm;
             }
             take(

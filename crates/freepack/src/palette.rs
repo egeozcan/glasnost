@@ -60,8 +60,8 @@ pub enum Ramp {
     Rust,
     /// Fire, from dark red to pale yellow.
     Fire,
-    /// Violet.
-    Violet,
+    /// Signal yellow: engineers, warning stripes, gold.
+    Signal,
     /// Patina: green copper, from near black to pale.
     Teal,
     /// Snow, from blue shadow to white.
@@ -87,7 +87,7 @@ const KEYS: [[Rgb; 3]; 13] = [
     [[0.02, 0.05, 0.09], [0.09, 0.22, 0.33], [0.52, 0.70, 0.78]],
     [[0.07, 0.03, 0.02], [0.38, 0.20, 0.12], [0.86, 0.60, 0.40]],
     [[0.18, 0.02, 0.01], [0.88, 0.32, 0.04], [1.00, 0.95, 0.62]],
-    [[0.05, 0.03, 0.08], [0.30, 0.19, 0.40], [0.78, 0.68, 0.88]],
+    [[0.08, 0.05, 0.01], [0.56, 0.42, 0.06], [0.99, 0.90, 0.40]],
     [[0.02, 0.05, 0.05], [0.16, 0.31, 0.28], [0.74, 0.90, 0.80]],
     [[0.17, 0.22, 0.31], [0.56, 0.62, 0.70], [0.97, 0.98, 1.00]],
 ];
@@ -367,6 +367,23 @@ pub fn lighting_table() -> Vec<u8> {
         trailing: false,
     }
     .write()
+}
+
+/// `c` moved `k` steps toward the bright end of its own ramp. Lamps, the
+/// shadow and interface colours stay as they are.
+pub fn step(c: u8, k: i32) -> u8 {
+    let (c, ramps) = (i32::from(c), RAMPS_START as i32);
+    let len = RAMP_LEN as i32;
+    let house = i32::from(HOUSE);
+    if (house..house + len).contains(&c) {
+        // The owner's ramp runs from bright to dark.
+        (c - k).clamp(house, house + len - 1) as u8
+    } else if (ramps..i32::from(LAMPS)).contains(&c) {
+        let foot = ramps + (c - ramps) / len * len;
+        (c + k).clamp(foot, foot + len - 1) as u8
+    } else {
+        c as u8
+    }
 }
 
 /// How bright a colour looks, from 0 to 1.

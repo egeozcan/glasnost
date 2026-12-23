@@ -645,6 +645,24 @@ const FACE: Flesh = Flesh {
 
 const FIRE: Rgb = [3.2, 1.4, 0.32];
 
+/// A gloved fist about something upright; `s` is the side its arm comes
+/// from.
+fn fist(m: &mut Model, at: V, s: f32, tone: Mat) {
+    m.ball(at + V(-0.10, 0.10 * s, 0.0), V(0.24, 0.20, 0.30), tone);
+    for i in 0..4 {
+        // Four fingers, one above the other, and the thumb across them.
+        let z = 0.21 - 0.14 * i as f32;
+        let row = [
+            at + V(-0.10, 0.24 * s, z),
+            at + V(0.20, 0.17 * s, z),
+            at + V(0.25, -0.12 * s, z - 0.01),
+        ];
+        limb(m, &row, 0.080, 0.072, tone);
+    }
+    let thumb = [at + V(0.0, -0.16 * s, 0.28), at + V(0.22, 0.02 * s, 0.33)];
+    limb(m, &thumb, 0.085, 0.070, tone);
+}
+
 /// Seats a soldier for the portrait.
 ///
 /// # Panics
@@ -706,7 +724,9 @@ pub fn sit(id: &str) -> (Star, Look) {
                 STEEL,
                 CYAN,
             );
+            fist(&mut m, v(0.62, -1.1, -0.62), -1.0, RUBBER);
             look.roll = -0.12;
+            look.bearing = 0.52;
             look.mood = 1;
             look.blasts = &[(0.16, 0.42, 0.24, 0.45)];
             Some(Flesh {
@@ -716,7 +736,7 @@ pub fn sit(id: &str) -> (Star, Look) {
                 jaw: 1.25,
                 nose: 1.05,
                 scowl: 1.0,
-                shout: 0.34,
+                shout: 0.10,
                 age: 0.5,
                 ..FACE
             })
@@ -745,13 +765,14 @@ pub fn sit(id: &str) -> (Star, Look) {
                 STEEL,
             );
             look.roll = 0.16;
+            look.height = -0.20;
             look.mood = 0;
-            look.bearing = 0.42;
+            look.bearing = 0.74;
             look.flares = &[(1.03, 0.52, 0.30, [0.25, 0.8, 1.2])];
             Some(Flesh {
                 skin: [0.60, 0.39, 0.27],
                 hair: [0.10, 0.07, 0.06],
-                shout: 0.95,
+                shout: 0.60,
                 scowl: 1.0,
                 jaw: 1.12,
                 build: (1.05, 0.95),
@@ -785,8 +806,9 @@ pub fn sit(id: &str) -> (Star, Look) {
             m.rod(v(-0.5, -0.95, -1.2), v(-0.7, -1.02, 1.0), 0.05, GUNMETAL);
             m.ball(v(-0.70, -1.02, 0.95), V(0.13, 0.13, 0.13), CYAN);
             look.roll = 0.08;
+            look.height = 0.02;
             look.mood = 2;
-            look.bearing = -0.30;
+            look.bearing = -0.22;
             Some(Flesh {
                 skin: [0.86, 0.63, 0.50],
                 hair: [0.70, 0.67, 0.62],
@@ -852,6 +874,8 @@ pub fn sit(id: &str) -> (Star, Look) {
                 );
             }
             look.roll = -0.09;
+            look.height = -0.24;
+            look.bearing = -0.55;
             look.mood = 3;
             look.flares = &[(0.98, 0.30, 0.20, [0.2, 0.6, 1.0])];
             None
@@ -911,10 +935,11 @@ pub fn sit(id: &str) -> (Star, Look) {
                 );
             }
             m.rod(v(0.77, -0.10, 0.09), v(0.77, 0.10, 0.09), 0.030, BRASS);
+            fist(&mut m, v(0.66, 1.16, -0.62), 1.0, RUBBER);
             look.roll = -0.17;
             look.mood = 1;
-            look.bearing = 0.34;
-            look.height = -0.10;
+            look.bearing = 0.44;
+            look.height = -0.06;
             Some(Flesh {
                 skin: [0.92, 0.70, 0.58],
                 hair: [0.80, 0.55, 0.22],
@@ -944,15 +969,17 @@ pub fn sit(id: &str) -> (Star, Look) {
                 EMBER,
             );
             m.rod(v(0.30, -1.09, -0.70), v(0.62, -1.09, -0.70), 0.42, GUNMETAL);
+            fist(&mut m, v(0.62, -1.08, -0.62), -1.0, HIDE);
             look.roll = 0.12;
+            look.height = -0.20;
             look.mood = 0;
-            look.bearing = -0.36;
+            look.bearing = -0.66;
             look.blasts = &[(1.10, 0.46, 0.30, 0.35)];
             Some(Flesh {
                 skin: [0.78, 0.50, 0.36],
                 jaw: 1.25,
                 scowl: 1.0,
-                shout: 0.35,
+                shout: 0.12,
                 beard: 0.10,
                 build: (1.12, 0.94),
                 nose: 1.30,
@@ -993,14 +1020,15 @@ pub fn sit(id: &str) -> (Star, Look) {
             m.cone(c + d.times(0.72), c + d.times(1.55), 0.34, 0.03, plates);
             m.rod(c + d.times(0.85), c + d.times(0.93), 0.335, CHROME);
             look.roll = -0.15;
+            look.height = -0.02;
             look.mood = 3;
-            look.bearing = 0.30;
+            look.bearing = 0.44;
             Some(Flesh {
                 skin: [0.74, 0.50, 0.38],
                 hair: [0.36, 0.16, 0.07],
                 jaw: 1.15,
                 scowl: 0.8,
-                shout: 0.65,
+                shout: 0.30,
                 moustache: true,
                 nose: 1.15,
                 age: 0.7,
@@ -1037,15 +1065,16 @@ pub fn sit(id: &str) -> (Star, Look) {
             m.cone(v(0.55, 0.26, 0.02), v(0.90, 0.29, 0.03), 0.20, 0.23, BRASS);
             m.rod(v(0.89, 0.29, 0.03), v(0.93, 0.295, 0.03), 0.170, EMBER);
             look.roll = 0.17;
+            look.height = -0.14;
             look.mood = 1;
-            look.bearing = 0.10;
+            look.bearing = -0.42;
             look.flares = &[(0.16, 0.40, 0.14, FIRE)];
             Some(Flesh {
                 skin: [0.80, 0.52, 0.40],
                 hair: [0.20, 0.13, 0.09],
                 jaw: 1.12,
                 scowl: 0.05,
-                shout: 0.30,
+                shout: 0.10,
                 moustache: true,
                 build: (1.10, 0.96),
                 nose: 1.55,
@@ -1101,6 +1130,8 @@ pub fn sit(id: &str) -> (Star, Look) {
                 );
             }
             look.roll = -0.07;
+            look.height = -0.28;
+            look.bearing = 0.06;
             look.mood = 1;
             look.blasts = &[(0.62, 0.60, 0.62, 0.10), (0.16, 0.36, 0.30, 0.30)];
             None
@@ -1122,8 +1153,8 @@ pub fn sit(id: &str) -> (Star, Look) {
             m.rod(v(-0.47, -1.47, 0.36), v(-0.63, -1.38, 0.36), 0.44, PAINT);
             look.roll = 0.09;
             look.mood = 0;
-            look.bearing = 0.34;
-            look.height = -0.16;
+            look.bearing = 0.50;
+            look.height = -0.26;
             look.flares = &[(0.80, 0.60, 0.07, FIRE)];
             Some(Flesh {
                 skin: [0.76, 0.48, 0.35],
@@ -1169,6 +1200,8 @@ pub fn sit(id: &str) -> (Star, Look) {
             }
             m.cone(a + d.times(2.8), a + d.times(3.4), 0.13, 0.01, CHROME);
             look.roll = 0.15;
+            look.height = -0.04;
+            look.bearing = -0.50;
             look.mood = 1;
             None
         }
@@ -1190,8 +1223,9 @@ pub fn sit(id: &str) -> (Star, Look) {
             m.rod(c + d.times(1.69), c + d.times(1.72), 0.55, SOOT);
             m.ball(c + d.times(1.62), V(0.34, 0.34, 0.34), SAP);
             look.roll = -0.13;
+            look.height = -0.22;
             look.mood = 1;
-            look.bearing = 0.24;
+            look.bearing = 0.55;
             look.flares = &[(1.03, 0.50, 0.28, [0.10, 0.36, 0.07])];
             None
         }
@@ -1416,8 +1450,8 @@ pub fn sit(id: &str) -> (Star, Look) {
             }
             look.roll = 0.07;
             look.mood = 1;
-            look.bearing = -0.30;
-            look.height = -0.16;
+            look.bearing = -0.04;
+            look.height = -0.26;
             look.flares = &[(0.62, 0.02, 0.5, [0.15, 0.55, 0.10])];
             None
         }

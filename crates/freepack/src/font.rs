@@ -203,12 +203,42 @@ pub fn file() -> Vec<u8> {
 }
 
 /// Narrow capitals, three by five, a bit per point from the top left.
-const TINY: &str = "A2bed B6bae C3923 D6b6e E79a7 F79a4 G396b H5bed I7497 J126a K5bad L4927 M5f6d N6b6d O2b6a P6ba4 Q2b7b R6bad S388e T7492 U5b6f V5b52 W5b7d X5aad Y5a92 Z72a7";
+const TINY: &str = "A2bed B6bae C3923 D6b6e E79a7 F79a4 G396b H5bed I7497 J126a L4927 O2b6a P6ba4 Q2b7b R6bad S388e T7492 U5b6f V5b52 X5aad Y5a92 Z72a7";
+
+/// The letters that need more than three columns.
+const BROAD: [(char, [&str; 5]); 4] = [
+    ('K', ["#..#", "#.#.", "##..", "#.#.", "#..#"]),
+    ('M', ["#...#", "##.##", "#.#.#", "#...#", "#...#"]),
+    ('N', ["#..#", "##.#", "#.##", "#..#", "#..#"]),
+    ('W', ["#...#", "#...#", "#.#.#", "#.#.#", ".#.#."]),
+];
+
+fn broad(c: char) -> Option<[&'static str; 5]> {
+    BROAD.iter().find(|b| b.0 == c).map(|b| b.1)
+}
+
+/// The columns that a letter and the gap after it take.
+fn advance(c: char) -> i32 {
+    match broad(c.to_ascii_uppercase()) {
+        Some(b) => b[0].len() as i32 + 1,
+        None if c == ' ' => 2,
+        None => 4,
+    }
+}
 
 /// Writes text in the narrow capitals; returns the column after it.
 pub fn tiny(p: &mut Picture, x: i32, y: i32, text: &str, ink: u8) -> i32 {
     let mut x = x;
     for c in text.to_uppercase().chars() {
+        if let Some(b) = broad(c) {
+            for (j, row) in (0..).zip(b) {
+                for (i, dot) in (0..).zip(row.chars()) {
+                    if dot == '#' {
+                        p.set(x + i, y + j, ink);
+                    }
+                }
+            }
+        }
         let bits = TINY
             .split(' ')
             .find(|e| e.starts_with(c) && e.len() == 5)
@@ -220,15 +250,12 @@ pub fn tiny(p: &mut Picture, x: i32, y: i32, text: &str, ink: u8) -> i32 {
                 }
             }
         }
-        x += if c == ' ' { 2 } else { 4 };
+        x += advance(c);
     }
     x
 }
 
 /// The width of text in the narrow capitals.
 pub fn tiny_width(text: &str) -> i32 {
-    text.chars()
-        .map(|c| if c == ' ' { 2 } else { 4 })
-        .sum::<i32>()
-        - 1
+    text.chars().map(advance).sum::<i32>() - 1
 }

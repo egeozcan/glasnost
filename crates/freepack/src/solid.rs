@@ -1593,7 +1593,12 @@ impl Lens {
         let wide = model
             .bounds()
             .map_or(1.0, |(a, b)| (b.0 - a.0).max(b.1 - a.1));
-        let apart = 0.62 * (wide / 1.8).clamp(0.45, 1.0);
+        let post = wide < 1.25;
+        let apart = if post {
+            0.17
+        } else {
+            0.62 * (wide / 1.8).clamp(0.45, 1.0)
+        };
         const TRIES: i32 = 900;
         for i in 0..TRIES {
             if hurt.len() == n {
@@ -1620,7 +1625,7 @@ impl Lens {
             // The later breaks bring down whole parts.
             let snug = (wide / 1.6).clamp(0.55, 1.0);
             let big = snug * if hurt.len() > 2 { 1.5 * snug } else { 1.0 };
-            let r = big * (0.23 + 0.12 * q(3)) * (0.6 + 0.4 * top.min(1.2));
+            let r = big * (0.23 + 0.12 * q(3)) * if post { 1.35 } else { 0.6 + 0.4 * top.min(1.2) };
             // It gapes a little below what was hit.
             let c = p - eye.times(0.05);
             model.bites.push((c, r));

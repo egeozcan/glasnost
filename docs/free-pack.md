@@ -21,7 +21,7 @@ Every picture, model, sound, voice, tune, map, name and number is made by the co
 | Buildings | `buildings.rs`, `solid.rs` | ray-traced sprites with shadows, build-up, working parts and damage |
 | Vehicles and aircraft | `units.rs`, `voxels.rs` | voxel models with their motion files |
 | Infantry | `infantry.rs` | sprites in eight directions: standing, walking, firing, crawling, dying |
-| Terrain | `terrain.rs` | six theaters: tiles, slopes, shores, roads, trees, rocks, ore, gems, walls, marks |
+| Terrain | `terrain.rs` | six theaters: tiles, slopes, shores, roads and their crumbling ends, trees, rocks, ore, gems, walls, marks |
 | Effects and shots | `fx.rs` | explosions, fires, deaths, superweapon effects, projectiles |
 | Icons | `cameo.rs`, `portrait.rs` | ray-traced scenes of every type and superweapon |
 | Interface | `panel.rs`, `font.rs` | cursors, buttons, health and load pips, the game font |

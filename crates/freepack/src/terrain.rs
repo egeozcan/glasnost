@@ -5,7 +5,7 @@ use std::f32::consts::TAU;
 
 use glasnost_fmt::tmp::{TmpTile, TmpWriter, WriteTile};
 
-use crate::buildings::{Style, crystals, limb};
+use crate::buildings::{Style, limb};
 use crate::palette::{self, Ramp, Rgb};
 use crate::solid::{
     HOUSE, Lens, Mat, Model, Pattern, Picture, V, glow, mat, noise, smooth, soft, sun,
@@ -377,7 +377,13 @@ impl Theater {
             + 0.20 * calm
             + 0.24 * (wrap(u, v, 18, 64) - 0.5);
         let t = 0.17 * (t / 0.17).tanh();
-        if k % 4 == 1 && own > 0.16 && wrap(u, v, 24, 68) > 0.80 {
+        // A crest breaks here and there, a short streak across the wind.
+        let (x, y) = (0.7 * (u - v), 0.7 * (u + v - 1.0));
+        let bow = y - 0.05 * (x * 9.0).sin() - 0.10 * (noise(k, 3, 69) - 0.5);
+        let crest = 1.0 - (bow / 0.045).powi(2) - (x / 0.20).powi(2);
+        if k % 5 == 2 && crest + 0.9 * (wrap(u, v, 24, 68) - 0.5) > 0.15 {
+            t + 0.40
+        } else if k % 4 == 1 && own > 0.16 && wrap(u, v, 24, 68) > 0.80 {
             t + 0.45
         } else {
             t
@@ -677,7 +683,7 @@ mod land {
 
 /// The tilesets in their order: name, file stem, tiles, role key, and
 /// whether ore may grow and the ground may take ramps.
-pub const SETS: [(&str, &str, usize, &str, bool); 20] = [
+pub const SETS: [(&str, &str, usize, &str, bool); 21] = [
     ("Ground", "clr", 1, "ClearTile", true),
     ("Slopes", "ramp", 20, "RampBase", false),
     ("Slope edges", "rmps", 12, "RampSmooth", false),
@@ -698,6 +704,7 @@ pub const SETS: [(&str, &str, usize, &str, bool); 20] = [
     ("Rough patches", "rgm", 16, "", true),
     ("Bare patches", "sdm", 16, "", true),
     ("Growth patches", "gnm", 16, "", true),
+    ("Road ends", "pae", 3, "", false),
 ];
 
 /// The number of a set's first tile.
@@ -1036,6 +1043,37 @@ pub fn tiles(th: Theater) -> Vec<(String, Vec<u8>)> {
         };
         put("out", i as usize + 1, 0, tile(0, land::ROCK, &paint));
     }
+    // Where a road gives out: whole slabs, then loose ones, then crumbs in
+    // the worn earth.
+    for i in 0..3usize {
+        for k in 0..4 {
+            let paint = |u: f32, v: f32| {
+                let earth = mix(
+                    th.ground(Clear, u, v, 0),
+                    th.ground(Rough, u, v, k),
+                    1.6 * inside(u, v) * (1.0 - 0.25 * i as f32)
+                        + 0.9 * (wrap(u, v, 7, 330 + k) - 0.5)
+                        + 0.25,
+                );
+                let few = [0.88, 0.46, 0.14][i];
+                // Slabs four to a side, each a little out of true.
+                let (a, b) = ((u * 4.0).floor(), (v * 4.0).floor());
+                let q = |s: i32| noise(a as i32, b as i32, 340 + s + 9 * k + 50 * i as i32);
+                let turn = 0.5 * (q(2) - 0.5) * i as f32;
+                let (x, y) = (u * 4.0 - a - 0.5, v * 4.0 - b - 0.5);
+                let (x, y) = (x + turn * y, y - turn * x);
+                let size = 0.47 - 0.10 * i as f32 * q(3);
+                let bite = 0.16 * (wrap(u, v, 14, 350 + k) - 0.4).max(0.0);
+                let rim = size - bite - x.abs().max(y.abs());
+                if q(1) > few || rim < 0.0 {
+                    return earth;
+                }
+                let c = th.ground(Pave, u, v, 0);
+                scale(c, if rim < 0.06 { 0.60 } else { 0.86 + 0.22 * q(4) })
+            };
+            put("pae", i + 1, k as usize, tile(0, land::CLEAR, &paint));
+        }
+    }
     for i in 0..2 {
         // A dashed line along x, then along y.
         let paint = |u: f32, v: f32| {
@@ -1168,7 +1206,13 @@ pub fn plant(th: Theater, i: usize) -> Model {
             0.04,
             bark,
         );
-        crown(m, V(0.0, 0.0, h * 0.82), r, tone, seed);
+        crown(m, V(0.0, 0.0, h * 0.76), r, tone, seed);
+        // A lower bough on one side breaks the ball.
+        let a = n(21) * TAU;
+        let out = V(a.cos(), a.sin(), 0.0).times(r * 0.72);
+        let at = out + V(0.0, 0.0, h * 0.76 - r * 0.42);
+        m.rod(V(0.0, 0.0, h * 0.42), at, 0.030, bark);
+        crown(m, at, r * 0.52, tone, seed + 5);
     };
     // A tall narrow tree, a spreading one on boughs, and a leaning pair.
     let tall = |m: &mut Model, h: f32, tone: Mat| {
@@ -1426,25 +1470,37 @@ pub fn rock(th: Theater, i: usize) -> Model {
     m
 }
 
-/// The mouth of an ore vein: a cracked cone with crystals.
+/// The mouth of an ore vein: split rock round a dark shaft, with veins of
+/// raw metal standing out of the cracks.
 pub fn lode() -> Model {
     let mut m = Model::new();
-    m.cone(
-        V(0.0, 0.0, 0.0),
-        V(0.0, 0.0, 0.36),
-        0.44,
-        0.20,
-        soft(0.40, 0.30, 0.22).with(Pattern::Mottle(0.08)),
+    let stone = soft(0.34, 0.27, 0.21).with(Pattern::Mottle(0.10));
+    let raw = mat(0.78, 0.58, 0.18).metal(0.9);
+    m.cone(V(0.0, 0.0, 0.0), V(0.0, 0.0, 0.22), 0.46, 0.30, stone);
+    for i in 0..9 {
+        let q = |k: i32| noise(i, k, 611);
+        let a = (i as f32 + 0.5 * q(1)) * TAU / 9.0;
+        let d = V(a.cos(), a.sin(), 0.0);
+        let tall = 0.16 + 0.24 * q(2);
+        m.boulder(
+            d.times(0.32) + V(0.0, 0.0, 0.16),
+            V(0.13, 0.13, tall),
+            620 + i,
+            stone,
+        );
+        if i % 3 != 1 {
+            // A seam of metal breaks out between the stones.
+            let foot = d.yaw(0.32).times(0.34) + V(0.0, 0.0, 0.08);
+            m.boulder(foot, V(0.10, 0.10, 0.12 + 0.10 * q(3)), 640 + i, raw);
+        }
+    }
+    m.rod(
+        V(0.0, 0.0, 0.20),
+        V(0.0, 0.0, 0.26),
+        0.17,
+        soft(0.05, 0.04, 0.04),
     );
-    m.cone(
-        V(0.0, 0.0, 0.32),
-        V(0.0, 0.0, 0.37),
-        0.16,
-        0.16,
-        glow(1.0, 0.72, 0.18),
-    );
-    crystals(&mut m, V(0.0, 0.0, 0.34), 0.34, soft(0.95, 0.68, 0.16), 3);
-    crystals(&mut m, V(0.30, 0.22, 0.02), 0.26, soft(0.95, 0.68, 0.16), 8);
+    m.boulder(V(0.05, -0.02, 0.26), V(0.09, 0.08, 0.10), 660, raw);
     m
 }
 
@@ -1510,10 +1566,18 @@ fn ore(tone: [Mat; 2], sharp: bool, s: usize, k: i32) -> Vec<u8> {
         let n = 2 + stage as i32;
         for i in 0..n {
             let q = |j: i32| noise(i, j, 500 + k * 19);
-            let (x, y) = (q(1) * 0.86 - 0.43, q(2) * 0.86 - 0.43);
+            // Two heaps and a few strays, one great lump among them.
+            let heap = |j: i32| noise(i % 2, j, 700 + k * 23);
+            let near = if q(9) > 0.78 { 0.05 } else { 0.62 };
+            let place = |a: f32, b: f32| (a + (b - a) * near) * 0.86 - 0.43;
+            let (x, y) = (place(q(1), heap(1)), place(q(2), heap(2)));
             let (z, _, _) = height(CORNERS[s], x + 0.5, y + 0.5);
             let at = V(x, y, z * crate::solid::LEVEL);
-            let r = 0.05 + 0.055 * q(3) + 0.002 * stage as f32;
+            let r = if i == 0 {
+                0.070 + 0.0055 * stage as f32
+            } else {
+                0.034 + 0.062 * q(3) * q(3) + 0.0022 * stage as f32
+            };
             let t = tone[usize::from(q(4) > 0.6)];
             if sharp {
                 // Now one tall point, now a clump that leans apart.
@@ -1613,9 +1677,6 @@ pub fn wall(style: Style) -> Vec<u8> {
                         // A kerb and three bars of light; damage puts them out.
                         let reach = if stage == 2 { 0.62 } else { 1.0 };
                         if stage == 2 {
-                            // Stumps still spit light over the shards.
-                            let at = d.times(0.40 + 0.2 * n(5));
-                            m.rod(at + up(0.10), at + up(0.26), 0.030, k.light);
                             m.ball(
                                 d.times(0.86) + up(0.03),
                                 V(0.09, 0.07, 0.05),
@@ -1623,10 +1684,8 @@ pub fn wall(style: Style) -> Vec<u8> {
                             );
                         }
                         m.rod(up(0.08), d.times(reach) + up(0.08), 0.085, k.wall);
-                        for (i, z) in [0.22, 0.36, 0.50].into_iter().enumerate() {
-                            if i + stage < 3 && !(stage == 1 && n(i as i32) > 0.6) {
-                                m.rod(up(z), d + up(z), 0.030, k.light);
-                            }
+                        for z in [0.22, 0.36, 0.50].into_iter().filter(|_| stage == 0) {
+                            m.rod(up(z), d + up(z), 0.030, k.light);
                         }
                     }
                     Style::Kiln => {
@@ -1710,11 +1769,30 @@ pub fn wall(style: Style) -> Vec<u8> {
                     }
                 }
             }
-            let m = if stage > 0 {
+            let mut m = if stage > 0 {
                 m.charred(1.0 - 0.14 * stage as f32)
             } else {
                 m
             };
+            if style == Style::Meridian && stage > 0 {
+                // The field fails: what is left of it sputters between gaps.
+                m.ball(up(h + 0.02), V(0.108, 0.108, 0.075), k.light);
+                for (bit, d) in ways {
+                    if bits & bit == 0 {
+                        continue;
+                    }
+                    let n = |j: i32| noise(j, bit, 31 + stage as i32);
+                    for (i, z) in (0..3 - stage as i32).zip([0.22, 0.40]) {
+                        let from = 0.12 + 0.10 * n(i);
+                        let to = from + 0.24 + 0.16 * n(i + 5);
+                        m.rod(d.times(from) + up(z), d.times(to) + up(z), 0.028, k.light);
+                        if stage == 1 {
+                            let on = to + 0.14 + 0.10 * n(i + 9);
+                            m.rod(d.times(on) + up(z), d + up(z), 0.028, k.light);
+                        }
+                    }
+                }
+            }
             body.push(lens.body(&m));
             shade.push(lens.shadow(&m));
         }

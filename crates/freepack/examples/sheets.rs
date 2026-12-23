@@ -127,6 +127,43 @@ fn main() {
         std::fs::write(dir.join(format!("{n}.png")), sprite::sheet(v, columns)).unwrap();
     };
 
+    // A second argument asks for one group of sheets only.
+    let only = std::env::args().nth(2);
+    let want = |k: &str| only.as_deref().is_none_or(|o| o == k);
+    if want("icons") {
+        icons(&dir);
+    }
+    if want("buildings") {
+        buildings(&save);
+    }
+    if want("vehicles") {
+        let v: Vec<_> = units::IDS.iter().flat_map(|i| vehicle(i)).collect();
+        save("vehicles", &v, 12);
+    }
+    if want("infantry") {
+        let v: Vec<_> = infantry::IDS
+            .iter()
+            .flat_map(|i| infantry::look(i))
+            .collect();
+        save("infantry", &v, 16);
+    }
+    if want("effects") {
+        effects(&save);
+    }
+    if want("land") {
+        land(&save);
+    }
+    if want("panel") {
+        interface(&dir, &save);
+    }
+    if only.as_deref() == Some("sounds") {
+        sounds(&dir);
+    }
+}
+
+type Save<'a> = &'a dyn Fn(&str, &[Picture], usize);
+
+fn icons(dir: &std::path::Path) {
     let g = cameo::gallery();
     let icons: Vec<_> = g.icons.iter().map(|i| i.1.clone()).collect();
     std::fs::write(
@@ -134,10 +171,9 @@ fn main() {
         sprite::sheet_in(&icons, 16, &g.colours),
     )
     .unwrap();
-    if std::env::args().nth(2).as_deref() == Some("icons") {
-        return;
-    }
+}
 
+fn buildings(save: Save) {
     let mut v = Vec::new();
     for style in STYLES {
         for (role, _) in rules::ROLES {
@@ -154,24 +190,9 @@ fn main() {
         .map(|c| stand(&c.model(0.1), 220, 220))
         .collect();
     save("civil", &civil, 5);
+}
 
-    save(
-        "vehicles",
-        &units::IDS
-            .iter()
-            .flat_map(|i| vehicle(i))
-            .collect::<Vec<_>>(),
-        12,
-    );
-    save(
-        "infantry",
-        &infantry::IDS
-            .iter()
-            .flat_map(|i| infantry::look(i))
-            .collect::<Vec<_>>(),
-        16,
-    );
-
+fn effects(save: Save) {
     // The big ones on a sheet of their own, so that nothing is cut off.
     let (mut small, mut large) = (Vec::new(), Vec::new());
     for (name, _) in rules::ANIMATIONS {
@@ -185,7 +206,9 @@ fn main() {
     }
     save("effects", &small, 18);
     save("effects-large", &large, 6);
+}
 
+fn land(save: Save) {
     let mut v = Vec::new();
     for t in terrain::THEATERS {
         v.extend((0..8).map(|i| stand(&terrain::plant(t, i), 120, 130)));
@@ -202,7 +225,9 @@ fn main() {
         .flat_map(|s| load(&terrain::wall(*s)).into_iter().take(48))
         .collect();
     save("walls", &walls, 16);
+}
 
+fn interface(dir: &std::path::Path, save: Save) {
     save(
         "buttons",
         &panel::buttons()
@@ -228,8 +253,5 @@ fn main() {
             sprite::png(w as u32, h as u32 * 2, &tall),
         )
         .unwrap();
-    }
-    if std::env::args().nth(2).as_deref() == Some("sounds") {
-        sounds(&dir);
     }
 }

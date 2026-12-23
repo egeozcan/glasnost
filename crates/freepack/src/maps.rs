@@ -172,6 +172,8 @@ pub struct Field {
     cars: Vec<(i32, i32, &'static str)>,
     people: Vec<(i32, i32, &'static str)>,
     ground: Vec<Ground>,
+    /// Cells where a road gives out, and how far from its end they lie.
+    ends: Vec<(i32, i32, i32)>,
 }
 
 impl Plan {
@@ -373,8 +375,10 @@ impl Plan {
             cars: Vec::new(),
             people: Vec::new(),
             ground: vec![Ground::Clear; n],
+            ends: Vec::new(),
         };
         f.paint_ground(&road);
+        f.road_ends();
         f.place_ore();
         f.place_town(&road);
         f.place_woods(&road);
@@ -427,7 +431,7 @@ fn settle(h: &mut [u8], side: i32) {
         // Lower what stands too high; this ends, for heights only fall.
         for y in 0..side {
             for x in 0..side {
-                for (i, j) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+                for (i, j) in [(1i32, 0i32), (-1, 0), (0, 1), (0, -1)] {
                     let (a, b) = (x + i, y + j);
                     let o = if (0..side).contains(&a) && (0..side).contains(&b) {
                         h[at(a, b)]
@@ -527,7 +531,24 @@ impl Field {
                 if !self.open(x, y) {
                     continue;
                 }
-                let e = |w: f32, k: i32| self.plan.even(x, y, w, k);
+                // In the city, lawns and yards fill whole blocks of cells,
+                // counted from the middle of the map.
+                let (a, b) = if self.plan.theater == Theater::NewUrban {
+                    const BLOCK: i32 = 5;
+                    let mid = self.plan.cell((0.0, 0.0));
+                    let q =
+                        |v: i32, m: i32| m + (v - m + if v < m { -2 } else { 2 }) / BLOCK * BLOCK;
+                    (q(x, mid.0), q(y, mid.1))
+                } else {
+                    (x, y)
+                };
+                let e = |w: f32, k: i32| {
+                    if k == 31 {
+                        self.plan.even(x, y, w, k)
+                    } else {
+                        self.plan.even(a, b, w, k)
+                    }
+                };
                 let g = if road[self.at(x, y)] {
                     Ground::Pave
                 } else if e(6.0, 31) > 0.62 {
@@ -543,6 +564,43 @@ impl Field {
                 self.ground[i] = g;
             }
         }
+    }
+
+    /// The cells beyond the last paved ones of each road, where it gives
+    /// out in three steps.
+    fn road_ends(&mut self) {
+        let paved =
+            |f: &Field, x: i32, y: i32| f.plan.legal(x, y) && f.ground[f.at(x, y)] == Ground::Pave;
+        let mut ends = Vec::new();
+        for y in 1..self.side - 2 {
+            for x in 1..self.side - 2 {
+                for (i, j) in [(1i32, 0i32), (-1, 0), (0, 1), (0, -1)] {
+                    // Two cells abreast with nothing ahead, and the road
+                    // behind them.
+                    let two = [(x, y), (x + j.abs(), y + i.abs())];
+                    let last = two.iter().all(|c| {
+                        paved(self, c.0, c.1)
+                            && paved(self, c.0 - 2 * i, c.1 - 2 * j)
+                            && !paved(self, c.0 + i, c.1 + j)
+                    });
+                    let wider = paved(self, x - j.abs(), y - i.abs())
+                        || paved(self, x + 2 * j.abs(), y + 2 * i.abs());
+                    if last && !wider {
+                        for (c, k) in two.iter().flat_map(|c| (0..3).map(move |k| (c, k))) {
+                            let (a, b) = (c.0 + i * (k + 1), c.1 + j * (k + 1));
+                            if self.plan.legal(a, b) && self.open(a, b) {
+                                ends.push((a, b, k));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for &(x, y, _) in &ends {
+            let at = self.at(x, y);
+            self.ground[at] = Ground::Clear;
+        }
+        self.ends = ends;
     }
 
     fn ore_patch(&mut self, (cx, cy): (i32, i32), r: f32, first: u8, lode: bool, seed: i32) {
@@ -815,7 +873,10 @@ impl Field {
         let within = |(x, y): (i32, i32)| x >= 0 && y >= 0 && x < n - 1 && y < n - 1;
         // Plain cells: flat, dry and unpaved.
         let plain = |c: (i32, i32)| {
-            within(c) && self.open(c.0, c.1) && self.ground[self.at(c.0, c.1)] != Ground::Pave
+            within(c)
+                && self.open(c.0, c.1)
+                && self.ground[self.at(c.0, c.1)] != Ground::Pave
+                && !self.ends.iter().any(|e| (e.0, e.1) == c)
         };
         let mut kind = self.ground.clone();
         for y in 0..n {
@@ -860,7 +921,9 @@ impl Field {
                         a < 0 || b < 0 || a >= n || b >= n || self.wet[self.at(a, b)]
                     })
                 };
-                depth[self.at(x, y)] = u8::from(wet(1)) + u8::from(wet(3));
+                // Shoals lighten the open water here and there.
+                let shoal = self.plan.even(x, y, 4.5, 36) > 0.60;
+                depth[self.at(x, y)] = u8::from(wet(1)) + u8::from(wet(3) && !shoal);
             }
         }
         Shades { kind, tone, depth }
@@ -893,6 +956,9 @@ impl Field {
             return (terrain::first("shr") + ((m - 1) * 3 + k % 3) as i32, low);
         }
         let kind = self.ground[c[0]];
+        if let Some(e) = self.ends.iter().find(|e| (e.0, e.1) == (x, y)) {
+            return (terrain::first("pae") + e.2, low);
+        }
         if kind != Ground::Pave {
             let patch = c
                 .iter()

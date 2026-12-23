@@ -163,7 +163,7 @@ fn limb(model: &Model, number: usize) -> Option<Limb> {
                 let lit = if nn.2 > 0.0 {
                     0.80 + 0.78 * nn.2.powf(1.4)
                 } else {
-                    0.80 + 0.45 * nn.2
+                    0.76 + 0.50 * nn.2
                 };
                 light[at(x, y, z)] = lit * (0.34 + 0.72 * open) * (0.78 + 0.22 * under(z, n[2]));
                 // Bare metal shows where edges are worn, and grime lies low.
@@ -226,7 +226,7 @@ fn limb(model: &Model, number: usize) -> Option<Limb> {
                     palette::nearest([0, 1, 2].map(|i| m.rgb[i] * tone * (1.0 - w) + l[i] * w))
                 }
                 // Bright metal stays in its own hue, or it would speckle.
-                None => palette::lit(m.rgb, tone, 0.62 * m.metal * worn),
+                None => palette::lit(m.rgb, tone, (0.30 + 0.62 * m.metal).min(0.80) * worn),
             }
         };
         voxels.push(Voxel {
@@ -274,7 +274,7 @@ fn relief(solid: &impl Fn(i32, i32, i32) -> bool, x: i32, y: i32, z: i32) -> f32
         1.0 - 1.7 * (k - 0.68)
     } else if k < 0.46 {
         // Paint wears off the edges.
-        1.0 + 1.10 * (0.46 - k)
+        1.0 + 1.45 * (0.46 - k)
     } else {
         1.0
     }

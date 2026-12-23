@@ -248,6 +248,8 @@ fn wreck(
     let least = if k > 0.6 { HURT + 1 } else { 1 };
     let mut m = model.clone();
     let mut more = true;
+    // A small post must lose more of itself for the loss to be seen.
+    let post = size.0 * size.1 == 1;
     for _ in 0..16 {
         m = model.clone();
         lens.wound(&mut m, n, seed);
@@ -259,11 +261,15 @@ fn wreck(
         let kept = area(&left) / area(&whole);
         let (over, under) = if k > 0.6 {
             (
-                low < 0.40 || kept < 0.50,
-                lost < 0.62 || (low > 0.80 && kept > 0.58),
+                low < if post { 0.25 } else { 0.40 } || kept < if post { 0.38 } else { 0.50 },
+                lost < 0.62 || (low > 0.80 && kept > 0.58) || (post && kept > 0.66),
             )
         } else {
-            (lost > 0.34, lost < 0.12)
+            if post {
+                (lost > 0.44, lost < 0.26)
+            } else {
+                (lost > 0.34, lost < 0.12)
+            }
         };
         if over && n > least {
             n -= 1;
