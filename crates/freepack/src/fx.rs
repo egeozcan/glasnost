@@ -18,6 +18,8 @@ use crate::volume::{Puff, look, pick};
 enum Dot {
     Tone(Ramp, f32),
     Lamp(u8),
+    /// Pure light in the hue of a ramp, from its last dark haze to white.
+    Ray(Ramp, f32),
     /// Glowing acid, from a dark green rim to a white-green core.
     Juice(f32),
 }
@@ -27,6 +29,15 @@ fn index(d: Dot, x: i32, y: i32) -> u8 {
         // An ordered screen smooths the steps.
         Dot::Tone(r, v) => r.at((v.clamp(0.0, 1.0) * 15.0 + screen(x, y)) as i32),
         Dot::Lamp(k) => LAMPS + k,
+        Dot::Ray(r, v) => {
+            let l = |k: u8| LAMPS + k;
+            let steps = match r {
+                Ramp::Grass => [Ramp::Leaf.at(4), l(13), l(7), l(12), l(6), l(0)],
+                Ramp::Fire => [r.at(3), r.at(6), l(3), l(2), l(1), l(0)],
+                _ => [r.at(4), r.at(6), r.at(8), l(9), l(8), l(0)],
+            };
+            steps[(v * 5.0 + screen(x, y)).clamp(0.0, 5.0) as usize]
+        }
         // Sap is a dull green liquid: only its crests are bright.
         Dot::Juice(v) => {
             let s = v * 15.0 + 1.1 * screen(x, y) - 0.4;
@@ -175,7 +186,7 @@ fn flash(r: f32, frames: usize, ramp: Ramp, lamp: u8, seed: i32) -> Vec<Picture>
                     // The rest of the charge drifts off as smoke.
                     Dot::Tone(Ramp::Grey, 0.34 + 0.8 * v)
                 } else {
-                    Dot::Tone(ramp, 0.32 + 1.05 * v)
+                    Dot::Ray(ramp, 0.12 + 1.10 * v)
                 })
             });
             let mid = s as f32 / 2.0;
@@ -328,22 +339,13 @@ fn zap(r: f32, frames: usize, ramp: Ramp, lamp: u8, seed: i32) -> Vec<Picture> {
         .map(|f| {
             let t = f as f32 / frames as f32;
             let c = s as f32 / 2.0;
+            // A ball of light: white at its heart, thinning evenly outward.
             let mut p = paint(s, s, |x, y| {
-                let d = (x * x + y * y * 1.6).sqrt() / (r * (0.55 + 0.35 * t));
-                let v = (1.0 - d) * (1.0 - t) * 1.5
-                    - 0.25 * smooth(x / 3.0 + 50.0, y / 3.0 + 50.0, seed + f as i32);
-                let grain = noise(
-                    x.floor() as i32 + 300,
-                    y.floor() as i32 + 300,
-                    seed + f as i32,
-                );
-                (v > 0.05 + 0.45 * grain).then_some(if v > 0.70 {
-                    Dot::Lamp(0)
-                } else if v > 0.50 {
-                    Dot::Lamp(lamp)
-                } else {
-                    Dot::Tone(ramp, 0.66 + 0.5 * v)
-                })
+                let d = (x * x + y * y * 1.6).sqrt() / (r * (0.62 + 0.38 * t));
+                let own = smooth(x / 5.0 + 50.0, y / 5.0 + 50.0, seed + f as i32);
+                let v = (1.0 - t).powf(0.9) * (1.0 - d * (0.80 + 0.40 * own)).max(0.0);
+                let dot = screen(x.floor() as i32 + s, y.floor() as i32 + s);
+                (v > 0.03 + 0.17 * dot).then_some(Dot::Ray(ramp, 1.45 * v))
             });
             for i in 0..(5.0 * (1.0 - t) + 1.0) as i32 {
                 let a = noise(i, f as i32, seed) * TAU;
@@ -389,7 +391,7 @@ fn acid(r: f32, frames: usize, seed: i32) -> Vec<Picture> {
                         let (dx, dy) = (x - px, y - py);
                         if dx * dx + dy * dy < size * size {
                             let lit = 0.5 + 0.35 * (dx - dy) / size;
-                            return Some(Dot::Juice(0.54 + 0.28 * lit - 0.10 * tail as f32));
+                            return Some(Dot::Juice(0.70 + 0.28 * lit - 0.10 * tail as f32));
                         }
                     }
                 }
@@ -411,7 +413,7 @@ fn acid(r: f32, frames: usize, seed: i32) -> Vec<Picture> {
                         let lit = 0.5 + 0.5 * x / half;
                         let fold =
                             wisps(x * 1.2 + 70.0, y + 60.0 * t, 5.0 + r * 0.12, seed + 3) - 0.5;
-                        return Some(Dot::Juice(0.52 + 0.36 * lit + 0.16 * fold + 0.10 * up));
+                        return Some(Dot::Juice(0.66 + 0.36 * lit + 0.16 * fold + 0.10 * up));
                     }
                 }
                 // Bubbles swell in the pool and burst.
@@ -423,7 +425,7 @@ fn acid(r: f32, frames: usize, seed: i32) -> Vec<Picture> {
                     let (dx, dy) = (x - a.cos() * d, y - a.sin() * d * 0.5 + size * 0.4);
                     let e = (dx * dx + dy * dy).sqrt() / size.max(0.1);
                     if e < 1.0 && t > 0.08 && dry < 0.75 {
-                        return Some(Dot::Juice(0.60 + 0.22 * (dx - dy) / size.max(0.1)));
+                        return Some(Dot::Juice(0.76 + 0.22 * (dx - dy) / size.max(0.1)));
                     }
                 }
                 let ragged = wisps(x, y * 2.0, 3.0 + r * 0.12, seed);
@@ -766,18 +768,15 @@ fn nova(r: f32, frames: usize, seed: i32) -> Vec<Picture> {
                 let lump = wisps(x * r, y * r, 2.5 + r * 0.12, seed + f as i32 / 2);
                 let size = (0.45 + 1.3 * t).min(0.95) * (1.0 - 0.35 * t);
                 let v = (1.0 - d / size) * (1.0 - t).powf(0.7) + 0.35 * (lump - 0.5);
-                if d < size && v > 0.74 {
-                    return Some(Dot::Lamp(0));
-                } else if d < size && v > 0.54 {
-                    return Some(Dot::Lamp(8));
-                } else if d < size * 1.25 && v > 0.04 + 0.42 * grain {
-                    return Some(Dot::Tone(Ramp::Water, 0.40 + 1.0 * v));
+                let dot = screen((x * r) as i32 + 512, (y * r) as i32 + 512);
+                if d < size * 1.25 && v > 0.03 + 0.17 * dot {
+                    return Some(Dot::Ray(Ramp::Water, 1.25 * v));
                 }
                 // Thin smoke is left.
                 let drift = y + 0.45 * t;
                 let haze = wisps(x * r, drift * r, 3.0 + r * 0.10, seed + 3);
                 let d = (x * x + drift * drift * 1.5).sqrt() / (0.5 + 0.5 * t);
-                (t > 0.25 && haze - 0.45 * d - 0.28 * grain > 0.02 + 0.45 * (t - 0.35).max(0.0))
+                (t > 0.25 && haze - 0.45 * d - 0.16 * grain > 0.02 + 0.45 * (t - 0.35).max(0.0))
                     .then_some(Dot::Tone(Ramp::Steel, 0.22 + 0.45 * haze))
             });
             // Arcs feel their way along the ground.
@@ -1021,6 +1020,12 @@ fn billow(
         inks.extend((2..14).map(|k| Ramp::Rust.at(k)));
         inks.extend([LAMPS + 2, LAMPS + 3]);
     }
+    if hot == Ramp::Grass {
+        inks.extend([LAMPS + 7, LAMPS + 12, LAMPS + 13]);
+    }
+    if hot == Ramp::Water {
+        inks.push(LAMPS + 9);
+    }
     inks.extend([LAMPS, LAMPS + lamp]);
     let mut p = Picture::new(w, h);
     let sights = look((w, h), puffs, thin, seed);
@@ -1028,16 +1033,26 @@ fn billow(
         let (x, y) = (i as i32 % w, i as i32 / w);
         let dot = screen(x, y) - 0.47;
         // Its rim is ragged but whole: no loose dots about it.
-        if s.cover < 0.42 + 0.16 * dot {
+        if s.cover < 0.46 + 0.50 * dot {
             continue;
         }
-        let tone = (0.06 + 0.74 * s.light).clamp(0.0, 1.0);
+        let tone = (0.02 + 0.86 * s.light.powf(1.15)).clamp(0.0, 1.0);
         let c = if s.fire < 0.06 {
             cold.at((tone * 15.0 + 0.5 + 0.7 * dot) as i32)
         } else {
             // From dull red through the ramp to white heat.
             let t = s.heat + 0.05 * dot;
-            let bright = palette::shade(hot, 0.06 + 1.20 * t);
+            let bright = match hot {
+                Ramp::Grass => {
+                    let k = (1.3 * t).clamp(0.0, 1.0);
+                    [0.05 + 0.50 * k * k, 0.16 + 0.80 * k, 0.05 + 0.25 * k]
+                }
+                Ramp::Water => {
+                    let k = (1.3 * t).clamp(0.0, 1.0);
+                    [0.04 + 0.42 * k * k, 0.14 + 0.80 * k, 0.24 + 0.72 * k]
+                }
+                _ => palette::shade(hot, 0.06 + 1.20 * t),
+            };
             let white = ((t - 0.78) / 0.20).clamp(0.0, 1.0);
             let smoke = palette::shade(cold, tone);
             let c = [0, 1, 2].map(|k| {
@@ -1302,14 +1317,16 @@ fn chorus(second: bool) -> Vec<Picture> {
     let frames = if second { 16 } else { 24 };
     // Light of a strength, from a deep green haze to white.
     let light = |v: f32, x: f32, y: f32| {
-        if v > 0.92 {
-            Some(Dot::Lamp(0))
-        } else if v > 0.72 {
-            Some(Dot::Lamp(6))
+        let dot = screen(x.floor() as i32 + 512, y.floor() as i32 + 512);
+        // Dust drifts through the light and breaks it up.
+        let dust = 0.6 * smooth(x / 13.0 + 40.0, y / 8.0 + 40.0, 81)
+            + 0.4 * smooth(x / 4.5 + 40.0, y / 3.0 + 40.0, 82);
+        let v = if v > 0.80 {
+            v
         } else {
-            let fade = 0.06 + 0.46 * screen(x.floor() as i32 + 512, y.floor() as i32 + 512);
-            (v > fade).then_some(Dot::Tone(Ramp::Grass, 0.40 + 0.75 * v))
-        }
+            v * (0.52 + 0.85 * dust)
+        };
+        (v > 0.05 + 0.24 * dot).then_some(Dot::Ray(Ramp::Grass, 0.94 * v))
     };
     (0..frames)
         .map(|f| {
@@ -1326,14 +1343,14 @@ fn chorus(second: bool) -> Vec<Picture> {
                 let y = y - foot;
                 // The pillar: a white core in a soft sheath, cut round at
                 // its foot, with rings of light climbing it.
-                let flat = (1.0 - (x / (girth * 1.7).max(0.5)).powi(2)).max(0.0).sqrt();
+                let flat = (1.0 - (x / (girth * 3.2).max(0.5)).powi(2)).max(0.0).sqrt();
                 let mut v = 0.0f32;
                 if y < 0.42 * girth * flat {
                     let d = (x / girth.max(0.5)).abs();
                     let pulse = 0.5 + 0.5 * ((y + 0.35 * girth * flat) / 11.0 + 14.0 * t).sin();
                     let core = (-(d / 0.42).powi(2)).exp();
-                    let sheath = (-(d / 1.05).powi(2)).exp();
-                    v = power * (0.80 * core + sheath * (0.42 + 0.26 * pulse.powi(3)));
+                    let sheath = (-(d / 0.95).powi(2)).exp() + 0.35 * (-d / 1.1).exp();
+                    v = power * (0.72 * core + sheath * (0.40 + 0.30 * pulse.powi(3)));
                 }
                 // Light lies on the ground about its foot.
                 let d = (x * x + 4.0 * y * y).sqrt();
@@ -1365,7 +1382,7 @@ fn chorus(second: bool) -> Vec<Picture> {
                     // Rings run inward and feed the pillar.
                     for i in 0..3 {
                         let u = (2.0 * t + i as f32 / 3.0).fract();
-                        let k = (d - 124.0 * (1.0 - u)) / 4.0;
+                        let k = (d - 124.0 * (1.0 - u)) / (4.0 + 6.0 * (1.0 - u));
                         let on = (u * 5.0).min(1.0) * (t * 8.0).min(1.0);
                         v = v.max(on * (0.35 + 0.45 * u) * (-k * k).exp());
                     }
@@ -1464,7 +1481,7 @@ fn death(kind: &str) -> Vec<Picture> {
                         0.46 + 0.90 * lit,
                     )),
                     "PSYMAN" if c != 0 => (n > (t - 0.6) * 3.0).then_some(if n < t {
-                        Dot::Tone(Ramp::Grass, 0.35 + 0.75 * lit)
+                        Dot::Ray(Ramp::Grass, 0.25 + 0.70 * lit)
                     } else {
                         Dot::Tone(Ramp::Grey, 0.32 + 0.75 * lit)
                     }),

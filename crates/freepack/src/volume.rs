@@ -86,9 +86,9 @@ fn lump(p: V) -> [f32; 2] {
         0.48 * p.0 + 0.30 * p.1 + 0.82 * p.2,
     );
     let c = [
-        q.0 + 3.2 * (0.31 * q.1 + 1.0).sin(),
-        q.1 + 3.2 * (0.27 * q.2 + 2.0).sin(),
-        q.2 + 3.2 * (0.29 * q.0 + 3.0).sin(),
+        q.0 + 1.3 * (0.31 * q.1 + 1.0).sin(),
+        q.1 + 1.3 * (0.27 * q.2 + 2.0).sin(),
+        q.2 + 1.3 * (0.29 * q.0 + 3.0).sin(),
     ];
     let i = c.map(|v| v.floor());
     let f = [0, 1, 2].map(|a| c[a] - i[a]);
@@ -199,7 +199,7 @@ pub fn look((w, h): (i32, i32), puffs: &[Puff], thin: f32, seed: i32) -> Vec<Sig
         }
     }
     // Lumps swell out of it and creases cut into it.
-    let wide = 16.0 / (0.95 * mean).max(3.0);
+    let wide = 16.0 / (1.25 * mean).max(3.0);
     let (go, own) = (thin.clamp(0.0, 1.2), seed as f32 * 7.31);
     let mut grid = Grid {
         n,
@@ -226,10 +226,10 @@ pub fn look((w, h): (i32, i32), puffs: &[Puff], thin: f32, seed: i32) -> Vec<Sig
                 };
                 let rim = 0.30 + 0.40 * go;
                 let v = shape - rim
-                    + (1.10 - 0.5 * go.min(1.0)) * (round - 0.60)
-                    + 0.30 * (wisp - 0.5)
+                    + (0.95 - 0.4 * go.min(1.0)) * (round - 0.60)
+                    + 0.55 * (wisp - 0.5)
                     + go * (1.6 * (wisp - 0.5) + 1.7 * fine);
-                grid.dens[at] = (v / 0.22).clamp(0.0, 1.0) * (1.0 - 0.80 * go).max(0.06);
+                grid.dens[at] = (v / 0.30).clamp(0.0, 1.0) * (1.0 - 0.80 * go).max(0.06);
                 // Fire licks out along the wisps.
                 warm[at] = heat + 1.10 * (wisp - 0.5) + 0.45 * (shape - 0.8) - 0.75 * (round - 0.6);
             }

@@ -1946,7 +1946,7 @@ fn ore(tone: [Mat; 2], sharp: bool, s: usize, k: i32) -> Vec<u8> {
         let mut m = Model::new();
         let n = 2 + (stage as i32 * 7 + 4) / 9;
         // A bed of gravel and small shards ties the lumps into one seam.
-        for i in 0..4 + 2 * stage as i32 {
+        for i in 0..3 + stage as i32 / 2 {
             let q = |j: i32| noise(i, j, 900 + k * 29);
             let (x, y) = (0.98 * q(1) - 0.49, 0.98 * q(2) - 0.49);
             let (z, _, _) = height(CORNERS[s], x + 0.5, y + 0.5);
@@ -1970,7 +1970,7 @@ fn ore(tone: [Mat; 2], sharp: bool, s: usize, k: i32) -> Vec<u8> {
             let (z, _, _) = height(CORNERS[s], x + 0.5, y + 0.5);
             let at = V(x, y, z * crate::solid::LEVEL);
             let r = if i == 0 {
-                0.085 + 0.0095 * stage as f32
+                0.100 + 0.0100 * stage as f32
             } else {
                 0.048 + 0.062 * q(3) * q(3) + 0.0048 * stage as f32
             };
@@ -2009,7 +2009,7 @@ fn ore(tone: [Mat; 2], sharp: bool, s: usize, k: i32) -> Vec<u8> {
                         at + V(-r * 0.2, -r * 0.2, r * 0.95),
                         V(z, z, z * 0.8),
                         seed + 5,
-                        mat(0.92, 0.76, 0.30).metal(1.0),
+                        mat(0.72, 0.56, 0.22).metal(0.8),
                     );
                 }
             }
@@ -2214,8 +2214,21 @@ pub fn wall_piece(style: Style, bits: i32, stage: usize) -> Model {
         Style::Meridian => {
             // The post carries a ring, the Compact's mark, about its lamp.
             m.cone(up(0.0), up(0.12), 0.215, 0.185, dark);
-            m.cone(up(0.10), up(h - 0.10), 0.145, 0.105, steel);
-            m.rod(up(0.24), up(0.33), 0.146, HOUSE);
+            // A square pylon, the owner's plate on two of its sides.
+            m.taper(
+                V(-0.115, -0.115, 0.10),
+                V(0.23, 0.23, h - 0.20),
+                [0.035, 0.035, 0.035, 0.035],
+                steel.dim(0.85),
+            );
+            for (x, y) in [(1.0, 0.0), (0.0, 1.0)] {
+                m.taper(
+                    V(0.080 * x - 0.055, 0.080 * y - 0.055, 0.16),
+                    V(0.11, 0.11, h - 0.34),
+                    [0.012, 0.012, 0.012, 0.012],
+                    HOUSE,
+                );
+            }
             if stage < 2 {
                 m.rod(up(h - 0.12), up(h - 0.04), 0.135, dark);
                 crate::buildings::ring(

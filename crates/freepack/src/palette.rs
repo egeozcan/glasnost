@@ -119,8 +119,8 @@ const LAMP_COLOURS: [Rgb; 15] = [
     [0.05, 0.62, 0.70],
     [0.35, 0.62, 1.0],
     [0.12, 0.25, 0.85],
-    [0.86, 0.52, 0.96],
-    [0.60, 0.12, 0.80],
+    [0.36, 0.74, 0.20],
+    [0.09, 0.34, 0.10],
     [0.80, 0.85, 0.90],
 ];
 
@@ -276,7 +276,8 @@ pub fn lamp(c: Rgb) -> u8 {
     let mut best = (f32::MAX, 0);
     for (i, &p) in LAMP_COLOURS.iter().enumerate() {
         let d = distance(c, p);
-        if d < best.0 {
+        // The two steps of acid light belong to the effects.
+        if d < best.0 && i != 12 && i != 13 {
             best = (d, i);
         }
     }

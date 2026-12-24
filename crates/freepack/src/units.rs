@@ -660,6 +660,20 @@ fn meridian(id: &str) -> Craft {
             ];
             // Lift pads along its edges, with dark gaps between them.
             limb(&mut m, &edge, 0.026, 0.026, GUNMETAL);
+            // A fat rolled skirt runs all round, as on a dodgem.
+            let skirt = edge.map(|e| V(e.0, e.1, 0.115));
+            limb(&mut m, &skirt, 0.075, 0.075, GREY);
+            for s in SIDES {
+                m.rod(
+                    V(-0.26, 0.402 * s, 0.115),
+                    V(0.22, 0.333 * s, 0.115),
+                    0.086,
+                    HOUSE,
+                );
+            }
+            for e in skirt {
+                m.ball(e, V(0.105, 0.105, 0.085), CHROME);
+            }
             for e in edge.windows(2) {
                 let way = e[1] - e[0];
                 let n = if way.len() > 0.6 { 3 } else { 1 };
@@ -2644,7 +2658,7 @@ fn choir(id: &str) -> Craft {
                 0.030,
                 BRASS,
             );
-            m.ball(V(-0.04, 0.0, 0.32), V(0.43, 0.52, 0.17), PATINA);
+            m.ball(V(-0.04, 0.0, 0.32), V(0.43, 0.52, 0.17), MOSS);
             // One broad band of the owner's paint over the back.
             // Slices through the shell, a little proud of it.
             for (x, k) in [(-0.29, 0.80), (0.15, 0.890)] {
@@ -2666,7 +2680,7 @@ fn choir(id: &str) -> Craft {
                     MOSS,
                 );
                 m.ball(V(0.66, 0.48 * s, 0.25), V(0.19, 0.145, 0.145), HOUSE);
-                m.ball(V(0.58, 0.50 * s, 0.25), V(0.14, 0.148, 0.148), PATINA);
+                m.ball(V(0.58, 0.50 * s, 0.25), V(0.14, 0.148, 0.148), MOSS);
                 for (y, k) in [(0.59, 0.066), (0.36, 0.052)] {
                     limb(
                         &mut m,
@@ -2724,14 +2738,14 @@ fn choir(id: &str) -> Craft {
                     0.76,
                     0.22,
                     0.092,
-                    [PATINA, GUNMETAL, MOSS],
+                    [MOSS, GUNMETAL, JOINT],
                 ),
                 Some(t),
             );
         }
         "VCTHORN" => {
             // The air watch: a sheaf of harpoons on a four-legged stand.
-            m.rod(V(0.0, 0.0, 0.22), V(0.0, 0.0, 0.34), 0.25, PATINA);
+            m.rod(V(0.0, 0.0, 0.22), V(0.0, 0.0, 0.34), 0.25, PALE);
             m.rod(V(0.0, 0.0, 0.24), V(0.0, 0.0, 0.345), 0.268, HOUSE);
             m.ball(V(0.0, 0.0, 0.22), V(0.20, 0.20, 0.09), COPPER);
             m.taper(
@@ -2778,7 +2792,7 @@ fn choir(id: &str) -> Craft {
                     0.44,
                     0.26,
                     0.050,
-                    [PATINA, COPPER, PATINA],
+                    [PALE, GUNMETAL, PALE],
                 ),
                 Some(t),
             );
@@ -2800,9 +2814,9 @@ fn choir(id: &str) -> Craft {
             );
             // The coil: copper pipe wound flat on each side of a drum.
             let c = V(-0.10, 0.0, 0.52);
-            m.rod(V(-0.10, -0.24, 0.52), V(-0.10, 0.24, 0.52), 0.33, JOINT);
+            m.rod(V(-0.10, -0.30, 0.52), V(-0.10, 0.30, 0.52), 0.33, JOINT);
             // Whorls on the rim show from ahead as well.
-            for y in [-0.20, -0.11, 0.11, 0.20] {
+            for y in [-0.27, -0.17, 0.17, 0.27] {
                 ring(&mut m, V(-0.10, y, 0.52), (X, Z), 0.335, 0.036, COPPER);
             }
             m.rod(V(-0.10, -0.085, 0.52), V(-0.10, 0.085, 0.52), 0.375, HOUSE);
@@ -2811,19 +2825,20 @@ fn choir(id: &str) -> Craft {
                     .map(|i| {
                         let a = i as f32 * 0.46;
                         let r = 0.33 - 0.0088 * i as f32;
-                        c + V(r * a.cos(), (0.250 + 0.0026 * i as f32) * s, r * a.sin())
+                        c + V(r * a.cos(), (0.300 + 0.0062 * i as f32) * s, r * a.sin())
                     })
                     .collect();
-                limb(&mut m, &turn, 0.040, 0.034, COPPER);
+                limb(&mut m, &turn[..15], 0.040, 0.038, COPPER.dim(1.12));
+                limb(&mut m, &turn[14..], 0.040, 0.034, PATINA.dim(1.15));
                 m.rod(
-                    V(-0.10, 0.24 * s, 0.52),
-                    V(-0.10, 0.36 * s, 0.52),
+                    V(-0.10, 0.40 * s, 0.52),
+                    V(-0.10, 0.56 * s, 0.52),
                     0.050,
                     BRASS,
                 );
-                m.ball(V(-0.10, 0.36 * s, 0.52), V(0.036, 0.036, 0.036), SAP);
+                m.ball(V(-0.10, 0.56 * s, 0.52), V(0.044, 0.044, 0.044), SAP);
                 m.taper(
-                    V(-0.26, 0.255 * s - 0.03, 0.20),
+                    V(-0.26, 0.315 * s - 0.03, 0.20),
                     V(0.32, 0.06, 0.22),
                     [0.10, 0.10, 0.0, 0.0],
                     PATINA,
@@ -2832,17 +2847,17 @@ fn choir(id: &str) -> Craft {
             // The mortar over its brow.
             let d = V(0.70, 0.0, 0.714);
             let p = |k: f32| V(-0.02, 0.0, 0.66) + d.times(k);
-            m.cone(p(0.0), p(0.46), 0.120, 0.140, GUNMETAL);
+            m.cone(p(0.0), p(0.46), 0.140, 0.165, GUNMETAL);
             m.rod(p(0.20), p(0.27), 0.160, BRASS);
             // Its recoil cylinders and a heavy banded muzzle.
             for s in SIDES {
                 let q = |k: f32| p(k) + V(0.0, 0.150 * s, 0.0);
                 m.rod(q(0.06), q(0.40), 0.036, BRONZE);
             }
-            m.rod(p(0.42), p(0.60), 0.175, GUNMETAL);
-            m.rod(p(0.46), p(0.52), 0.188, HOUSE);
-            m.rod(p(0.590), p(0.604), 0.140, PIT);
-            m.rod(p(0.595), p(0.608), 0.070, SAP);
+            m.rod(p(0.42), p(0.64), 0.210, GUNMETAL);
+            m.rod(p(0.46), p(0.54), 0.225, HOUSE);
+            m.rod(p(0.630), p(0.644), 0.170, PIT);
+            m.rod(p(0.635), p(0.648), 0.085, SAP);
             // The driver's hood with its lamps on stalks.
             m.ball(V(0.46, 0.0, 0.24), V(0.17, 0.16, 0.13), COPPER);
             m.taper(
@@ -2880,7 +2895,7 @@ fn choir(id: &str) -> Craft {
                     V(x, 0.0, 0.22),
                     V(x + 0.17, 0.0, 0.22),
                     0.255 * k,
-                    if i % 2 == 0 { PATINA } else { HOUSE },
+                    if i % 2 == 0 { COPPER } else { HOUSE },
                 );
                 m.rod(
                     V(x + 0.155, 0.0, 0.22),
@@ -2910,7 +2925,7 @@ fn choir(id: &str) -> Craft {
                     );
                 }
             }
-            m.ball(V(0.62, 0.0, 0.21), V(0.15, 0.21, 0.19), MOSS);
+            m.ball(V(0.62, 0.0, 0.21), V(0.15, 0.21, 0.19), COPPER);
             m.taper(
                 V(0.60, -0.17, 0.27),
                 V(0.16, 0.34, 0.07),
@@ -2962,7 +2977,14 @@ fn choir(id: &str) -> Craft {
             }
             return walker(
                 m,
-                legs(&[-0.38, -0.17, 0.05, 0.26, 0.48], 0.20, 0.38, 0.14, 0.032),
+                legs_in(
+                    &[-0.38, -0.17, 0.05, 0.26, 0.48],
+                    0.20,
+                    0.38,
+                    0.14,
+                    0.032,
+                    [GUNMETAL, BRASS, GUNMETAL],
+                ),
                 None,
             );
         }
@@ -2972,14 +2994,14 @@ fn choir(id: &str) -> Craft {
             let bend = |x: f32| {
                 V(
                     x,
-                    0.34 * (x * 5.4).sin() * (0.62 - 0.70 * x).clamp(0.0, 0.80),
+                    0.20 * (x * 5.0).sin() * (0.62 - 0.70 * x).clamp(0.0, 0.90),
                     0.06 + 0.10 * (x - 0.10).max(0.0),
                 )
             };
             for i in 0..11 {
-                let x = -0.92 + 0.145 * i as f32;
-                let r = 0.084 + 0.0100 * i as f32;
-                let (p, q) = (bend(x), bend(x + 0.145));
+                let x = -1.10 + 0.162 * i as f32;
+                let r = 0.084 + 0.0110 * i as f32;
+                let (p, q) = (bend(x), bend(x + 0.162));
                 m.cone(
                     p,
                     q,
@@ -3001,7 +3023,7 @@ fn choir(id: &str) -> Craft {
                 }
             }
             // A flat fluke astern.
-            let t = bend(-0.95);
+            let t = bend(-1.12);
             m.taper(
                 t + V(-0.18, -0.20, -0.01),
                 V(0.24, 0.40, 0.040),
