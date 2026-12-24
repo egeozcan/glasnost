@@ -848,8 +848,8 @@ pub fn sit(id: &str) -> (Star, Look) {
                 jaw: 1.10,
                 nose: 0.90,
                 scowl: 1.0,
-                shout: 1.0,
-                age: 0.9,
+                shout: 0.0,
+                age: 1.0,
                 ..FACE
             })
         }
@@ -884,7 +884,7 @@ pub fn sit(id: &str) -> (Star, Look) {
             Some(Flesh {
                 skin: [0.64, 0.41, 0.29],
                 hair: [0.10, 0.07, 0.06],
-                shout: 0.80,
+                shout: 0.0,
                 scowl: 1.0,
                 jaw: 0.84,
                 build: (1.02, 0.94),
@@ -1068,17 +1068,17 @@ pub fn sit(id: &str) -> (Star, Look) {
                 CHROME,
                 CYAN,
             );
-            // Flying goggles over the eyes, on a dark strap.
+            // Flying goggles pushed up over the brow, on a dark strap.
             for q in [-1.0, 1.0] {
                 limb(
                     &mut m,
-                    &[v(0.05, 0.70 * q, 0.12), v(0.62, 0.42 * q, 0.08)],
+                    &[v(0.05, 0.72 * q, 0.44), v(0.60, 0.44 * q, 0.62)],
                     0.075,
                     0.075,
                     GUNMETAL,
                 );
-                let c = v(0.60, 0.250 * q, 0.06);
-                let d = v(0.94, 0.24 * q, 0.02).unit();
+                let c = v(0.62, 0.250 * q, 0.66);
+                let d = v(0.90, 0.20 * q, 0.35).unit();
                 m.rod(c, c + d.times(0.18), 0.225, BRASS);
                 m.ball(
                     c + d.times(0.15),
@@ -1182,7 +1182,7 @@ pub fn sit(id: &str) -> (Star, Look) {
                 hair: [0.36, 0.16, 0.07],
                 jaw: 1.15,
                 scowl: 1.0,
-                shout: 0.45,
+                shout: 0.0,
                 moustache: true,
                 nose: 1.15,
                 age: 0.7,

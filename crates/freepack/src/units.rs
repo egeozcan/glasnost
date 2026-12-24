@@ -116,7 +116,9 @@ pub fn craft(id: &str) -> Craft {
         "VCTHORN" => 0.78,
         "VCBEHEM" => 0.88,
         "VCBEETLE" | "VCLOUSE" => 1.22,
-        "KICRATE" | "KIBOMB" => 0.88,
+        // The Combine's iron is black beside the fire in it.
+        "KICRATE" | "KIBOMB" | "KIANVIL" => 0.80,
+        "KITHUMP" | "KIHAUL" | "KIRATTLE" => 0.86,
         _ => 1.0,
     };
     for s in &mut c.body {
@@ -1308,7 +1310,8 @@ fn kiln(id: &str) -> Craft {
             m.slab(V(0.30, -0.30, 0.43), V(0.245, 0.28, 0.08), GLASS);
             grille(&mut m, V(0.38, 0.16, 0.335), 0.22, 0.20);
             // The boom: two lattice girders from the turntable over the bow.
-            m.rod(V(-0.10, 0.0, 0.62), V(-0.10, 0.0, 0.72), 0.20, GUNMETAL);
+            let mut c = Model::new();
+            c.rod(V(-0.10, 0.0, 0.62), V(-0.10, 0.0, 0.72), 0.20, GUNMETAL);
             let p = |t: f32, s: f32, up: f32| {
                 V(
                     -0.16 + 1.02 * t,
@@ -1318,23 +1321,26 @@ fn kiln(id: &str) -> Craft {
             };
             for s in SIDES {
                 for up in [0.0, 1.0] {
-                    m.rod(p(0.0, s, up), p(1.0, s, up), 0.026, BOOM);
+                    c.rod(p(0.0, s, up), p(1.0, s, up), 0.026, BOOM);
                 }
                 for k in 0..4 {
                     let t = k as f32 / 4.0;
                     let up = (k % 2) as f32;
-                    m.rod(p(t, s, up), p(t + 0.25, s, 1.0 - up), 0.018, BOOM);
+                    c.rod(p(t, s, up), p(t + 0.25, s, 1.0 - up), 0.018, BOOM);
                 }
             }
-            block(&mut m, V(-0.32, 0.0, 0.68), V(0.22, 0.34, 0.20), IRON);
-            m.slab(V(-0.44, -0.18, 0.72), V(0.03, 0.36, 0.12), HOUSE);
-            m.rod(V(-0.16, 0.0, 0.84), V(-0.08, 0.0, 1.14), 0.022, GUNMETAL);
-            m.rod(V(-0.08, 0.0, 1.14), V(0.86, 0.0, 1.08), 0.012, GUNMETAL);
-            m.rod(V(-0.08, 0.0, 1.14), V(-0.36, 0.0, 0.88), 0.012, GUNMETAL);
-            m.rod(V(0.84, 0.0, 1.04), V(0.84, 0.0, 0.66), 0.013, GUNMETAL);
-            m.slab(V(0.76, -0.07, 0.54), V(0.16, 0.14, 0.13), HOUSE);
-            lamp(&mut m, V(0.64, -0.20, 0.27));
-            lamp(&mut m, V(0.64, 0.20, 0.27));
+            block(&mut c, V(-0.32, 0.0, 0.68), V(0.22, 0.34, 0.20), IRON);
+            c.slab(V(-0.44, -0.18, 0.72), V(0.03, 0.36, 0.12), HOUSE);
+            c.rod(V(-0.16, 0.0, 0.84), V(-0.08, 0.0, 1.14), 0.022, GUNMETAL);
+            c.rod(V(-0.08, 0.0, 1.14), V(0.86, 0.0, 1.08), 0.012, GUNMETAL);
+            c.rod(V(-0.08, 0.0, 1.14), V(-0.36, 0.0, 0.88), 0.012, GUNMETAL);
+            c.rod(V(0.84, 0.0, 1.04), V(0.84, 0.0, 0.66), 0.013, GUNMETAL);
+            c.slab(V(0.76, -0.07, 0.54), V(0.16, 0.14, 0.13), HOUSE);
+            // It swings to one side, so that it shows from ahead as well.
+            m.add(&c.at(V(0.10, 0.0, 0.0)).yaw(0.42).at(V(-0.10, 0.0, 0.0)));
+            firebox(&mut m, V(0.622, 0.0, 0.18), 0.30, 0.10, 0.0);
+            lamp(&mut m, V(0.64, -0.24, 0.29));
+            lamp(&mut m, V(0.64, 0.24, 0.29));
         }
         "KIHAUL" => {
             // The harvester: a tipping bin behind a coal cutter's drum.
@@ -1369,6 +1375,7 @@ fn kiln(id: &str) -> Craft {
             );
             m.slab(V(0.20, -0.25, 0.39), V(0.165, 0.30, 0.08), GLASS);
             stack(&mut m, 0.26, 0.17, 0.26, 0.42, 0.045);
+            firebox(&mut m, V(0.372, 0.0, 0.165), 0.30, 0.085, 0.0);
             // The cutter: a toothed drum between two heavy arms.
             for s in SIDES {
                 limb(
@@ -1524,6 +1531,7 @@ fn kiln(id: &str) -> Craft {
             );
             grille(&mut m, V(-0.44, 0.0, 0.342), 0.24, 0.50);
             firebox(&mut m, V(-0.645, 0.0, 0.17), 0.36, 0.10, 0.0);
+            firebox(&mut m, V(0.592, 0.0, 0.135), 0.32, 0.085, 0.0);
             block(&mut m, V(0.36, 0.42, 0.325), V(0.22, 0.14, 0.07), GUNMETAL);
             block(&mut m, V(0.36, -0.42, 0.325), V(0.18, 0.16, 0.08), CANVAS);
             let mut t = Model::new();
@@ -1541,6 +1549,9 @@ fn kiln(id: &str) -> Craft {
                 HOUSE,
             );
             t.slab(V(-0.46, -0.22, 0.38), V(0.12, 0.44, 0.12), GUNMETAL);
+            for s in SIDES {
+                firebox(&mut t, V(-0.16, 0.302 * s, 0.385), 0.24, 0.060, s);
+            }
             t.slab(V(-0.455, -0.20, 0.49), V(0.10, 0.40, 0.035), CANVAS);
             hatch(&mut t, V(-0.12, 0.13, 0.565), 0.090, PLATE);
             t.rod(V(-0.14, -0.13, 0.56), V(-0.14, -0.13, 0.62), 0.075, IRON);
@@ -1596,7 +1607,11 @@ fn kiln(id: &str) -> Craft {
                 [0.0, 0.05, 0.03, 0.03],
                 IRON,
             );
-            m.slab(V(0.535, -0.09, 0.15), V(0.02, 0.18, 0.12), GUNMETAL);
+            m.slab(V(0.535, -0.11, 0.14), V(0.02, 0.22, 0.14), GUNMETAL);
+            firebox(&mut m, V(0.560, 0.0, 0.155), 0.18, 0.10, 0.0);
+            for s in SIDES {
+                firebox(&mut m, V(-0.34, 0.236 * s, 0.25), 0.24, 0.055, s);
+            }
             m.slab(V(-0.54, -0.23, 0.24), V(0.60, 0.03, 0.08), IRON);
             m.slab(V(-0.54, 0.20, 0.24), V(0.60, 0.03, 0.08), IRON);
             // Its boiler behind the cab.
@@ -1613,9 +1628,9 @@ fn kiln(id: &str) -> Craft {
                     [0.02, 0.0, 0.02, 0.02],
                     HOUSE,
                 );
-                for (y, z) in [(0.10, 0.44), (0.21, 0.52)] {
+                for (y, z) in [(0.12, 0.44), (0.25, 0.52)] {
                     let foot = V(-0.30, y * s, z - 0.08);
-                    let d = V(0.70, 0.05 * s, 0.71).unit();
+                    let d = V(0.70, 0.16 * s, 0.71).unit();
                     t.rod(foot, foot + d.times(0.26), 0.046, GUNMETAL);
                     t.rod(foot, foot + d.times(0.70), 0.026, GUNMETAL);
                     t.cone(
@@ -1657,6 +1672,7 @@ fn kiln(id: &str) -> Craft {
                     [0.12, 0.12, 0.0, 0.0],
                     OXIDE,
                 );
+                firebox(&mut m, V(-0.06, 0.285 * s, 0.33), 0.20, 0.075, s);
                 m.rod(
                     V(-0.04, 0.20 * s, 0.52),
                     V(-0.04, 0.31 * s, 0.52),
@@ -1696,6 +1712,7 @@ fn kiln(id: &str) -> Craft {
             );
             m.slab(V(0.36, -0.26, 0.36), V(0.135, 0.22, 0.04), GLASS);
             lamp(&mut m, V(0.52, 0.18, 0.24));
+            firebox(&mut m, V(0.515, -0.04, 0.145), 0.24, 0.08, 0.0);
         }
         "KICRATE" => {
             // The amphibious carrier: a floating iron shed.
@@ -1710,7 +1727,7 @@ fn kiln(id: &str) -> Craft {
                 V(-0.58, -0.36, 0.29),
                 V(0.92, 0.72, 0.20),
                 [0.05, 0.10, 0.08, 0.08],
-                STEEL,
+                IRON,
             );
             for s in SIDES {
                 m.taper(
@@ -1744,7 +1761,7 @@ fn kiln(id: &str) -> Craft {
             // Lit portholes along the sides, and a ramp let down behind.
             for s in SIDES {
                 for x in [-0.44, -0.28, -0.12, 0.04] {
-                    m.rod(V(x, 0.33 * s, 0.43), V(x, 0.362 * s, 0.43), 0.042, LAMP);
+                    m.rod(V(x, 0.33 * s, 0.43), V(x, 0.362 * s, 0.43), 0.042, EMBER);
                 }
             }
             m.slab(V(-0.60, -0.16, 0.22), V(0.03, 0.32, 0.24), PIT);

@@ -1218,6 +1218,10 @@ fn film(star: &Star, shot: &Shot) -> Vec<Rgb> {
     let (mut zoom, mut ox, mut oy) = (0.0245, 0.0, 0.0);
     if face {
         zoom = if star.flesh.is_some() { 0.0086 } else { 0.0098 };
+        // Some are shown with what they carry.
+        if shot.tight > 0.0 {
+            zoom /= shot.tight;
+        }
     } else {
         // Thin limbs and masts count for little: they may leave the frame.
         let (mut across, mut down) = ([0u32; 120], [0u32; 120]);
@@ -1708,7 +1712,7 @@ fn vehicle_shot(id: &str, style: Style, role: usize) -> Shot {
         "KIWORKS" => Some((Sky::Forge, Skyline::None)),
         "KIHAUL" => Some((Sky::Dusk, Skyline::Works)),
         "KIRIVET" => Some((Sky::Dawn, Skyline::Ruins)),
-        "KIRATTLE" => Some((Sky::Night, Skyline::Works)),
+        "KIRATTLE" => Some((Sky::Inferno, Skyline::Works)),
         "KITHUMP" => Some((Sky::Inferno, Skyline::Smoke)),
         "KICRATE" => Some((Sky::Storm, Skyline::Ruins)),
         "VCMOTHER" => Some((Sky::Vault, Skyline::None)),
@@ -1737,7 +1741,7 @@ fn vehicle_shot(id: &str, style: Style, role: usize) -> Shot {
         "KIHAUL" => (0.60, 0.16, 1.04),
         "KIRIVET" => (0.78, 0.06, 1.06),
         "KIANVIL" => (0.46, -0.005, 1.14),
-        "KIRATTLE" => (0.58, -0.02, 1.24),
+        "KIRATTLE" => (0.62, 0.04, 1.24),
         "KITHUMP" => (-0.50, 0.12, 0.96),
         "KICRATE" => (-0.60, 0.04, 1.24),
         "KITUG" => (0.62, 0.02, 1.04),
@@ -2017,17 +2021,6 @@ fn power(name: &str) -> (Star, Shot) {
                     V(0.27, y * 1.05, z),
                     V(0.10, r * 0.30, r * 0.30),
                     glow(0.45, 1.0, 0.30),
-                );
-            }
-            for i in 0..3 {
-                let k = i as f32;
-                ring(
-                    &mut m,
-                    V(0.55 + 0.42 * k, 0.0, 1.05),
-                    (V(0.0, 1.0, 0.0), up),
-                    0.74 + 0.20 * k,
-                    0.020,
-                    glow(0.55, 1.0, 0.35),
                 );
             }
             s.sky = Sky::Murk;
@@ -2801,6 +2794,7 @@ fn shoot(id: &str, job: &Job) -> Vec<Rgb> {
             match *who {
                 "MEWARD" => shot.skyline = Skyline::Towers,
                 "MEWRIGHT" => shot.sky = Sky::Hangar,
+                "MEAUREL" => shot.tight = 0.76,
                 "MEAEGIS" => shot.sky = Sky::Night,
                 "KISTOKE" | "KIFOREM" => shot.skyline = Skyline::Works,
                 "KIBOIL" => shot.sky = Sky::Storm,
@@ -2819,20 +2813,20 @@ fn shoot(id: &str, job: &Job) -> Vec<Rgb> {
             // height, fills the frame; the rest may leave it.
             let part = match *who {
                 "VCTHORN" => Some(([0.25, 0.20, 0.42], [0.90, 0.80, 1.0])),
-                "KIHAUL" => Some(([0.55, 0.04, 0.0], [1.0, 0.96, 0.78])),
+                "KIHAUL" => Some(([0.30, 0.0, 0.0], [1.0, 1.0, 0.95])),
                 "KIBOMB" => Some(([0.50, 0.30, 0.05], [1.0, 0.70, 0.95])),
                 "VCMOTH" => Some(([0.45, 0.30, 0.0], [1.0, 0.76, 1.0])),
                 "KIGYRO" => Some(([0.40, 0.18, 0.0], [1.0, 0.82, 0.88])),
                 "KICRATE" => Some(([0.50, 0.0, 0.05], [1.0, 1.0, 0.80])),
                 "VCMOTHER" => Some(([0.18, 0.12, 0.30], [0.86, 0.88, 1.0])),
-                "VCEEL" => Some(([0.52, 0.15, 0.05], [1.0, 0.85, 0.80])),
+                "VCEEL" => Some(([0.40, 0.05, 0.30], [1.0, 0.95, 1.0])),
                 "VCBEETLE" => Some(([0.34, 0.16, 0.10], [1.0, 0.84, 1.0])),
                 "MEKITE" => Some(([0.30, 0.08, 0.0], [1.0, 0.92, 1.0])),
-                "VCGRAZE" => Some(([0.46, 0.10, 0.05], [1.0, 0.90, 0.88])),
+                "VCGRAZE" => Some(([0.26, 0.05, 0.0], [1.0, 0.95, 1.0])),
                 "KITHUMP" => Some(([0.25, 0.10, 0.28], [0.95, 0.90, 1.0])),
                 "MESPIRE" => Some(([0.30, 0.0, 0.18], [0.75, 1.0, 1.0])),
                 "KIWORKS" => Some(([0.24, 0.10, 0.30], [1.0, 0.90, 1.0])),
-                "KIRATTLE" => Some(([0.15, 0.10, 0.25], [0.90, 0.90, 0.92])),
+                "KIRATTLE" => Some(([0.10, 0.0, 0.42], [1.0, 1.0, 1.0])),
                 "KITUG" => Some(([0.10, 0.0, 0.25], [0.95, 1.0, 1.0])),
                 "KIDREAD" => Some(([0.36, 0.0, 0.20], [1.0, 1.0, 1.0])),
                 "MEKEEL" => Some(([0.10, 0.0, 0.10], [1.0, 1.0, 1.0])),
@@ -2853,7 +2847,12 @@ fn shoot(id: &str, job: &Job) -> Vec<Rgb> {
                     )
                 };
                 shot.focus = Some((at(a), at(b)));
-                shot.tight = 1.02;
+                // Thin barrels and necks need room above them.
+                shot.tight = match *who {
+                    "KIRATTLE" => 0.88,
+                    "VCEEL" => 0.86,
+                    _ => 1.02,
+                };
             }
             take(&Star { model, flesh: None }, &shot, rules::name_of(who))
         }

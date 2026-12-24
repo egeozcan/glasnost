@@ -625,7 +625,8 @@ pub fn plume(on: &mut Picture, x: f32, y: f32, strength: f32, t: f32, seed: i32,
     } else if side == "VC" {
         (Ramp::Grass, 0.54, 56.0)
     } else {
-        (Ramp::Grey, 0.64, 56.0)
+        // The Compact's works give off clean, cold vapour.
+        (Ramp::Snow, 0.60, 56.0)
     };
     // Puffs that melt into one trail, widening and thinning as it drifts off.
     const PUFFS: i32 = 13;
@@ -1026,7 +1027,7 @@ fn billow(
         let rough = 4.2 / p.r;
         let puff = |dx: f32, dy: f32| {
             smooth((x + dx) * rough + 90.0, (y + dy) * rough + 90.0, seed + 64)
-                + 0.45
+                + 0.22
                     * smooth(
                         (x + dx) * rough * 2.1 + 90.0,
                         (y + dy) * rough * 2.1 + 90.0,
@@ -1068,7 +1069,7 @@ fn billow(
             // Fire burns in dark creases; a storm's glow shines through.
             let base = if hot == Ramp::Fire {
                 // Never black while the blast is young.
-                0.08 + 0.34 * (p.heat - 0.6).clamp(0.0, 1.0)
+                0.20 + 0.30 * (p.heat - 0.6).clamp(0.0, 1.0)
             } else {
                 0.12 + 0.34 * light
             };
@@ -1076,7 +1077,7 @@ fn billow(
         } else {
             Dot::Tone(
                 cold,
-                0.13 + 0.62 * light - 0.20 * deep.max(0.0) + 0.05 * (grain - 0.5),
+                0.22 + 0.50 * light - 0.14 * deep.max(0.0) + 0.04 * (grain - 0.5),
             )
         })
     })
@@ -1369,13 +1370,20 @@ fn chorus(second: bool) -> Vec<Picture> {
                 } else {
                     (t * 2.5 - 0.3).clamp(0.0, 1.0)
                 };
-                let flow = wisps(x * 2.2, y * 0.6 + 120.0 * t, 8.0, 4);
+                // Streams of sap rush up it, coarse and fine, dark between.
+                let flow =
+                    0.62 * wisps(
+                        x * 2.2 + 6.0 * (y / 23.0).sin(),
+                        y * 0.5 + 120.0 * t,
+                        10.0,
+                        4,
+                    ) + 0.38 * wisps(x * 3.0, y * 0.9 + 190.0 * t, 5.0, 14);
                 // It stands on the ground with a rounded, soft foot.
                 let side = (1.0 - (x / (girth * 1.15).max(0.5)).powi(2)).max(0.0);
                 let pillar = if y < 9.0 * side.sqrt() + 5.0 * (q - 0.5) {
                     (1.0 - ((x - sway * 0.4) / girth.max(0.5)).powi(2))
                         * fade
-                        * (0.62 + 0.75 * flow)
+                        * (0.05 + 1.75 * flow)
                 } else {
                     0.0
                 };
@@ -1388,18 +1396,19 @@ fn chorus(second: bool) -> Vec<Picture> {
                     let a = y.atan2(x * 0.5);
                     let arm = ((a * 3.0 + d / 13.0 + 14.0 * t).sin() * 0.5 + 0.5).powi(3);
                     let reach = 118.0 * (1.0 - t).powf(0.6) + 24.0;
-                    (1.0 - d / reach).max(0.0) * (0.30 + 1.15 * arm) * (t * 6.0).min(1.0)
+                    (1.0 - d / reach).max(0.0)
+                        * (0.22 + 1.05 * arm)
+                        * (0.35 + 1.3 * wisps(x, 2.0 * y + 60.0 * t, 13.0, 24))
+                        * (t * 6.0).min(1.0)
                 };
                 let v = pillar.max(ground);
                 if speck && (v > 0.06 || (y < 0.0 && x.abs() < 70.0 * fade)) {
                     return Some(Dot::Lamp(6));
                 }
-                if v > 1.02 {
+                if v > 1.22 {
                     Some(Dot::Lamp(0))
-                } else if v > 0.84 {
-                    Some(Dot::Lamp(6))
                 } else {
-                    (v > 0.12 + 0.30 * q).then_some(Dot::Juice(0.26 + 0.62 * v))
+                    (v > 0.10 + 0.34 * q).then_some(Dot::Juice(0.08 + 0.74 * v))
                 }
             });
             if !second {
@@ -1421,7 +1430,7 @@ fn chorus(second: bool) -> Vec<Picture> {
                             0.5 * d * a.sin(),
                         ),
                         r: (11.0 + 11.0 * q(4)) * (0.45 + 0.75 * t),
-                        heat: 1.55 - 1.70 * t + 0.6 * (q(5) - 0.5),
+                        heat: 1.15 - 1.35 * t + 0.6 * (q(5) - 0.5),
                     }
                 })
                 .collect();
@@ -1785,9 +1794,9 @@ fn over(under: Vec<Picture>, top: &[Picture]) -> Vec<Picture> {
 /// The frames of an animation.
 pub fn frames(name: &str) -> Vec<Picture> {
     match name {
-        "BOOMS" => blast(22.0, 13, 3, FLAME),
-        "BOOMM" => blast(28.0, 17, 12, FLAME),
-        "BOOML" => blast(50.0, 22, 25, FLAME),
+        "BOOMS" => blast(25.0, 13, 3, FLAME),
+        "BOOMM" => blast(34.0, 17, 12, FLAME),
+        "BOOML" => blast(58.0, 22, 25, FLAME),
         // The Compact's craft go up in cold light, the Choir's in sap.
         "BURSTME" => {
             let heat = Heat(Ramp::Water, Ramp::Steel, 8);
@@ -1797,7 +1806,7 @@ pub fn frames(name: &str) -> Vec<Picture> {
             let heat = Heat(Ramp::Grass, Ramp::Grey, 6);
             over(blast(28.0, 19, 44, heat), &acid(34.0, 19, 45))
         }
-        "BOOMAIR" => blast(22.0, 13, 37, FLAME),
+        "BOOMAIR" => blast(26.0, 13, 37, FLAME),
         "BLAZE" => {
             let mut v = fire(13.0, 24.0, 10, 4);
             v.extend(smoke(14.0, 6, Ramp::Grey, 0.28, 6));
@@ -1927,11 +1936,12 @@ pub fn frames(name: &str) -> Vec<Picture> {
                     // grains of orange.
                     let d = (x * x + y * y).sqrt() / r;
                     let grain = noise(x as i32 + 500, y as i32 + 500, 6 + f);
-                    let lump = smooth(x / 11.0 + 60.0, y / 11.0 + 60.0, 5) - 0.5;
+                    let lump = smooth(x / 11.0 + 60.0, y / 11.0 + 60.0, 5) - 0.5
+                        + 0.8 * (smooth(x / 4.0 + 90.0, y / 4.0 + 90.0, 15 + f) - 0.5);
                     // Shafts of light stand out of it.
                     let a = y.atan2(x);
                     let ray = smooth(a * 4.5 + 40.0, 0.4 * f as f32 + 9.0, 8);
-                    let v = 1.0 - d / (0.86 + 0.16 * ray * ray) + 0.10 * lump;
+                    let v = 1.0 - d / (0.86 + 0.16 * ray * ray) + 0.26 * lump;
                     if v > 0.46 + 0.05 * grain {
                         Some(Dot::Lamp(0))
                     } else if v > 0.30 + 0.12 * grain {

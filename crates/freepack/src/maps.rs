@@ -1002,8 +1002,10 @@ impl Field {
                     })
                 };
                 // Shoals lighten the open water here and there.
-                let shoal = self.plan.even(x, y, 5.5, 36) > 0.53;
-                depth[self.at(x, y)] = u8::from(wet(1)) + u8::from(wet(3) && !shoal);
+                // and banks of sand come near the surface.
+                let bed = self.plan.even(x, y, 5.5, 36);
+                depth[self.at(x, y)] =
+                    u8::from(wet(1) && bed < 0.66) + u8::from(wet(3) && bed < 0.52);
             }
         }
         // The feet of hills are of the middle tone.

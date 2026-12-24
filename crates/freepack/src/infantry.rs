@@ -912,15 +912,27 @@ fn figure(id: &str, pose: Pose) -> Model {
             let wave = if raised { 0.10 } else { 0.0 };
             for s in [-1.0, 1.0] {
                 let a = v(-0.22, 0.10 * s, 0.80);
-                let b = v(-0.18, 0.34 * s, 1.20 + wave);
-                let c = v(0.26, 0.30 * s, 1.16 + 2.0 * wave);
-                let e = v(0.40, 0.22 * s, 0.92 + 3.0 * wave);
+                // One is raised to look, the other low with a needle in it.
+                let (low, on) = if s > 0.0 { (0.0, 0.0) } else { (0.34, 0.14) };
+                let b = v(-0.16, 0.36 * s, 1.20 + wave - 0.6 * low);
+                let c = v(0.26 + on, 0.32 * s, 1.16 + 2.0 * wave - low);
+                let e = v(0.40 + on, 0.24 * s, 0.92 + 3.0 * wave - 0.9 * low);
                 g.limb(&[a, b, c], 0.062, 0.056, COPPER.dim(1.15));
                 g.rod(c, e, 0.048, PATINA);
                 for p in [b, c] {
                     g.ball(p, 0.080, BRASS);
                 }
                 g.ball(e, 0.074, if s > 0.0 { SAP } else { CHROME });
+                if s < 0.0 {
+                    g.rod(e, e + v(0.20, 0.0, -0.02), 0.052, SAP);
+                    g.cone(
+                        e + v(0.20, 0.0, -0.02),
+                        e + v(0.42, 0.0, -0.05),
+                        0.030,
+                        0.006,
+                        CHROME,
+                    );
+                }
             }
         }
         "VCCANTOR" => {

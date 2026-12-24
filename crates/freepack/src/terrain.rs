@@ -424,7 +424,7 @@ impl Theater {
         let shore = 0.17 * (1.0 - depth).max(0.0).powf(1.4);
         palette::shade(
             ramp,
-            base + shore - 0.070 * depth + 0.80 * self.swell(u, v, k),
+            base + shore - 0.085 * depth + 0.80 * self.swell(u, v, k),
         )
     }
 
