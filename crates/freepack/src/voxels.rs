@@ -248,7 +248,7 @@ fn limb(model: &Model, number: usize) -> Option<Limb> {
             light[at(x, y, z)]
         };
         // Polished plate mirrors the horizon as one clean band.
-        let band = m.metal * 0.50 * (-((nn.2 - 0.60) / 0.15).powi(2)).exp();
+        let band = m.metal * 0.85 * (-((nn.2 - 0.60) / 0.15).powi(2)).exp();
         // And a sheen lies slantwise over its broad faces, dark beside it.
         let slant = (p.0 + 0.7 * p.1 + 0.9 * p.2 + 9.0).rem_euclid(0.62) / 0.62 - 0.5;
         let sheen =
@@ -257,7 +257,7 @@ fn limb(model: &Model, number: usize) -> Option<Limb> {
         let band = band
             + if broad {
                 // Decks shine; upright plates have their light from above alone.
-                0.34 * m.metal * sheen * nn.2.max(0.0)
+                0.80 * m.metal * sheen * nn.2.max(0.0)
             } else {
                 0.0
             };
@@ -319,10 +319,10 @@ fn limb(model: &Model, number: usize) -> Option<Limb> {
                 // Bright metal stays in its own hue, or it would speckle.
                 None => {
                     // Bare edges of plate shine; the faces beside them do not.
-                    let glint = 1.0 + 0.45 * m.metal * worn * nn.2.max(0.2);
+                    let glint = 1.0 + 0.70 * m.metal * worn * nn.2.max(0.2);
                     palette::lit(
                         m.rgb,
-                        (tone * glint).min(1.55 + 0.3 * worn),
+                        (tone * glint).min(1.95 + 0.3 * worn),
                         (0.18 + 0.42 * m.metal) * worn,
                     )
                 }

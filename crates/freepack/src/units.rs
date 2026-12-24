@@ -252,13 +252,13 @@ fn cushion(m: &mut Model, x0: f32, x1: f32, w: f32, h: f32) {
         m.rod(
             V(x0 + 0.05, w * 1.02 * s, 0.022),
             V(x1 - nose, w * 1.02 * s, 0.022),
-            0.042,
+            0.032,
             CYAN,
         );
         m.rod(
             V(x1 - nose, w * 1.02 * s, 0.022),
             V(x1 * 0.99, w * 0.55 * s, 0.022),
-            0.038,
+            0.030,
             CYAN,
         );
     }
@@ -2170,7 +2170,7 @@ fn legs_in(
                         JOINT,
                     );
                 }
-                m.cone(knee, toe, r * 1.05, r * 0.62, shin);
+                m.cone(knee, toe, r * 1.15, r * 0.88, shin);
                 let mid = (knee + toe).times(0.5);
                 m.rod(
                     (a + knee).times(0.5) - V(0.0, 0.0, r),

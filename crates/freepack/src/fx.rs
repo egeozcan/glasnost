@@ -28,7 +28,7 @@ fn index(d: Dot, x: i32, y: i32) -> u8 {
         Dot::Lamp(k) => LAMPS + k,
         Dot::Juice(v) => palette::burning(
             [0.50, 0.72, 0.22],
-            (1.16 * v - 0.29 + 0.17 * screen(x, y)).clamp(0.0, 0.80),
+            (1.08 * v - 0.33 + 0.17 * screen(x, y)).clamp(0.0, 0.76),
         ),
     }
 }
@@ -878,6 +878,18 @@ fn dome(r: f32, frames: usize, ramp: Ramp, lamp: u8) -> Vec<Picture> {
                     Some(Dot::Lamp(lamp))
                 } else if v > 0.25 || speck {
                     Some(Dot::Tone(ramp, 0.45 + 0.6 * v.max(0.1)))
+                } else if thin < 0.6 && {
+                    // The skin between is glass: denser toward the rim, with
+                    // the sun's gleam on its shoulder.
+                    let (gx, gy) = (x / k.max(1.0) + 0.38, y / k.max(1.0) + 0.55);
+                    let gleam = 1.0 - (gx * gx + 1.8 * gy * gy).sqrt() / 0.30;
+                    0.10 + 0.55 * edge.powi(3) + 0.8 * gleam.max(0.0)
+                        > screen(x as i32 + 512, y as i32 + 512)
+                } {
+                    Some(Dot::Tone(
+                        ramp,
+                        0.34 + 0.40 * edge.powi(2) - 0.30 * y / k.max(1.0),
+                    ))
                 } else {
                     None
                 }
@@ -1481,15 +1493,8 @@ fn death(kind: &str) -> Vec<Picture> {
                 let (fx, fy) = (x as f32 - w as f32 / 2.0, y as f32 - h as f32 / 2.0);
                 let d = match kind {
                     "SHOCKED" if c != 0 => Some(if (t * 14.0) as i32 % 2 == 0 && t < 0.75 {
-                        // The light behind shows it black, edged with fire.
-                        let edge = [(1, 0), (-1, 0), (0, -1)]
-                            .iter()
-                            .any(|d| p.get(x + d.0, y + d.1) == 0);
-                        if edge {
-                            Dot::Lamp(if n < 0.4 { 0 } else { 8 })
-                        } else {
-                            Dot::Tone(Ramp::Water, 0.06 + 0.55 * lit * n)
-                        }
+                        // The current lights it blue from within.
+                        Dot::Tone(Ramp::Water, 0.14 + 0.62 * lit + 0.42 * (n - 0.4))
                     } else {
                         Dot::Tone(Ramp::Grey, 0.30 + 0.70 * lit)
                     }),
@@ -1845,9 +1850,10 @@ pub fn frames(name: &str) -> Vec<Picture> {
             .map(|f| {
                 let a = (f as f32 / 8.0 * TAU).sin() * 0.05;
                 let mut m = Model::new();
-                let sail = [HOUSE, soft(0.66, 0.62, 0.50)];
+                let sail = [soft(0.40, 0.38, 0.27), soft(0.33, 0.32, 0.24)];
                 let load = V(0.0, 0.0, 0.22);
-                // Sixteen gores in two colours, bellied between the cords.
+                // Sixteen gores of drab silk, bellied between the cords, and the
+                // owner's mark on two of them.
                 for i in 0..16 {
                     let d = |k: f32, r: f32, z: f32| {
                         V(r, 0.0, z).yaw((i as f32 + k) * TAU / 16.0) + V(a, -a, 0.0)
@@ -1858,7 +1864,17 @@ pub fn frames(name: &str) -> Vec<Picture> {
                         d(0.5, 0.44, 1.25),
                         d(0.5, 0.53, 1.06),
                     ];
-                    limb(&mut m, &line, 0.040, 0.104, sail[i / 2 % 2]);
+                    limb(
+                        &mut m,
+                        &line,
+                        0.040,
+                        0.104,
+                        if i / 2 == 0 || i / 2 == 4 {
+                            HOUSE
+                        } else {
+                            sail[i / 2 % 2]
+                        },
+                    );
                     if i % 2 == 0 {
                         m.rod(d(0.0, 0.54, 0.99), load, 0.013, soft(0.60, 0.58, 0.50));
                     }
