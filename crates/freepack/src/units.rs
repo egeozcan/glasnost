@@ -520,7 +520,16 @@ fn meridian(id: &str) -> Craft {
             m.ball(V(-0.09, 0.0, 0.25), V(0.075, 0.095, 0.085), SLATE);
             m.ball(V(-0.08, 0.0, 0.365), V(0.062, 0.062, 0.066), HOUSE);
             m.slab(V(-0.045, -0.05, 0.345), V(0.035, 0.10, 0.030), CYAN);
-            whip(&mut m, V(-0.34, 0.09, 0.28), 0.40);
+            // A hoop over the seat carries a light gun.
+            let hoop: Vec<V> = (0..=6)
+                .map(|i| {
+                    let a = i as f32 * std::f32::consts::PI / 6.0;
+                    V(-0.22, 0.135 * a.cos(), 0.27 + 0.235 * a.sin())
+                })
+                .collect();
+            limb(&mut m, &hoop, 0.028, 0.028, CHROME);
+            m.rod(V(-0.30, 0.0, 0.535), V(-0.10, 0.0, 0.535), 0.050, GUNMETAL);
+            m.rod(V(-0.12, 0.0, 0.535), V(0.22, 0.0, 0.535), 0.030, STEEL);
         }
         "MEHALO" => {
             // The main tank: a floating ring, open inside but for the four
@@ -610,26 +619,26 @@ fn meridian(id: &str) -> Craft {
         }
         "MEVIGIL" => {
             // The air watch: a tilted plate of radar behind four missiles.
-            // It rides on an arrowhead, broad astern and sharp ahead.
+            // It rides on a blunt plate, a little narrower ahead.
             let at = |x: f32, z: f32| V(x, 0.0, z);
             m.block(
-                (at(-0.42, 0.08), at(0.46, 0.08)),
+                (at(-0.42, 0.08), at(0.42, 0.08)),
                 (Y, Z),
-                (0.40, 0.065),
-                (0.09, 0.065),
+                (0.38, 0.065),
+                (0.27, 0.065),
                 RUBBER,
             );
             m.block(
-                (at(-0.44, 0.16), at(0.50, 0.15)),
+                (at(-0.44, 0.16), at(0.45, 0.15)),
                 (Y, Z),
-                (0.42, 0.055),
-                (0.09, 0.035),
+                (0.40, 0.055),
+                (0.29, 0.035),
                 GREY,
             );
             let edge = [
                 V(-0.45, -0.43, 0.030),
-                V(0.50, -0.09, 0.030),
-                V(0.50, 0.09, 0.030),
+                V(0.45, -0.30, 0.030),
+                V(0.45, 0.30, 0.030),
                 V(-0.45, 0.43, 0.030),
                 V(-0.45, -0.43, 0.030),
             ];
@@ -647,12 +656,12 @@ fn meridian(id: &str) -> Craft {
             for s in SIDES {
                 limb(
                     &mut m,
-                    &[V(-0.42, 0.40 * s, 0.17), V(0.44, 0.10 * s, 0.16)],
+                    &[V(-0.42, 0.40 * s, 0.17), V(0.42, 0.29 * s, 0.16)],
                     0.040,
                     0.034,
                     HOUSE,
                 );
-                lamp(&mut m, V(0.52, 0.055 * s, 0.155));
+                lamp(&mut m, V(0.47, 0.20 * s, 0.155));
             }
             m.taper(
                 V(0.12, -0.18, 0.20),
@@ -1886,7 +1895,7 @@ fn kiln(id: &str) -> Craft {
                 V(-0.40, -0.16, 0.20),
                 V(0.48, 0.32, 0.12),
                 [0.0, 0.04, 0.02, 0.02],
-                OXIDE,
+                BRICK,
             );
             m.taper(
                 V(-0.12, -0.13, 0.32),
@@ -1948,7 +1957,7 @@ fn kiln(id: &str) -> Craft {
                 V(-0.52, -0.21, 0.21),
                 V(0.78, 0.42, 0.12),
                 [0.03, 0.05, 0.02, 0.02],
-                OXIDE,
+                BRICK,
             );
             for s in SIDES {
                 // Fire doors of the boiler rooms.
@@ -2486,10 +2495,10 @@ fn choir(id: &str) -> Craft {
         "VCBEETLE" => {
             // The scout: a round-backed beetle close to the ground, all shell
             // and horn.
-            m.ball(V(-0.12, 0.0, 0.15), V(0.44, 0.185, 0.07), MOSS);
+            m.ball(V(-0.12, 0.0, 0.15), V(0.45, 0.250, 0.07), MOSS);
             // Two wing cases with a brass seam between them.
             for s in SIDES {
-                m.ball(V(-0.19, 0.050 * s, 0.18), V(0.42, 0.130, 0.125), HOUSE);
+                m.ball(V(-0.19, 0.085 * s, 0.18), V(0.42, 0.165, 0.135), HOUSE);
             }
             m.rod(V(-0.52, 0.0, 0.20), V(0.08, 0.0, 0.29), 0.026, BRASS);
             // Dark hoops hold the cases down, with bolts along them.
@@ -2497,7 +2506,7 @@ fn choir(id: &str) -> Craft {
                 let hoop: Vec<V> = (-4..=4)
                     .map(|i| {
                         let a = i as f32 * 0.36;
-                        V(x, 0.186 * k * a.sin(), 0.175 + 0.138 * k * a.cos())
+                        V(x, 0.252 * k * a.sin(), 0.175 + 0.146 * k * a.cos())
                     })
                     .collect();
                 limb(&mut m, &hoop, 0.022, 0.022, GUNMETAL);
@@ -2534,7 +2543,7 @@ fn choir(id: &str) -> Craft {
                 legs_in(
                     &[-0.40, -0.12, 0.16],
                     0.13,
-                    0.64,
+                    0.50,
                     0.19,
                     0.038,
                     [BONE, GUNMETAL, BONE],

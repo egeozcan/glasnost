@@ -922,12 +922,12 @@ fn dome(r: f32, frames: usize, ramp: Ramp, lamp: u8) -> Vec<Picture> {
                 let foot = (-(p.2 / 0.05).powi(2)).exp();
                 let pulse = noise((n.0 * 50.0) as i32, (n.1 * 50.0) as i32, 5 + (f / 3) as i32);
                 let light = n.dot(sun).max(0.0);
-                let line = if seam < 2.2 / k {
-                    0.42 + 0.3 * light
+                let line = if seam < 1.5 / k {
+                    0.36 + 0.3 * light
                 } else {
                     0.0
                 };
-                let v = line + 0.75 * rim + 0.55 * wave + 0.5 * foot - thin * (0.5 + pulse);
+                let v = line + 1.05 * rim + 0.55 * wave + 0.5 * foot - thin * (0.30 + 0.35 * pulse);
                 let dots = screen(x.floor() as i32 + 512, y.floor() as i32 + 512);
                 if v > 0.92 {
                     return Some(Dot::Lamp(lamp));
@@ -937,10 +937,10 @@ fn dome(r: f32, frames: usize, ramp: Ramp, lamp: u8) -> Vec<Picture> {
                 }
                 // How much each facet hides, and how it shines.
                 let gleam = light.powi(9);
-                let cover = 0.16 + 0.26 * rim + 0.18 * pulse + 0.75 * gleam + 0.4 * wave;
-                (cover * (1.0 - thin) > dots).then_some(Dot::Tone(
+                let cover = 0.10 + 0.70 * rim + 0.05 * pulse + 0.75 * gleam + 0.4 * wave;
+                (cover * (1.0 - 0.75 * thin) > dots).then_some(Dot::Tone(
                     ramp,
-                    0.22 + 0.36 * light + 0.45 * gleam + 0.3 * wave,
+                    0.24 + 0.40 * light + 0.45 * gleam + 0.3 * wave,
                 ))
             })
         })
@@ -971,7 +971,7 @@ fn billow(
     let puffs: Vec<Puff> = puffs
         .iter()
         .map(|p| Puff {
-            r: p.r * (1.0 - 0.50 * thin.clamp(0.0, 1.0).powf(1.4)),
+            r: p.r * (1.0 - 0.22 * thin.clamp(0.0, 1.0).powf(1.4)),
             ..*p
         })
         .collect();
@@ -1048,7 +1048,7 @@ fn billow(
                 + 0.26 * screen(x.floor() as i32 + w, y.floor() as i32 + h)
                 + 0.10 * grain
                 + 0.55 * thin * (nz - 0.6)
-                < 1.30 * thin + 0.02
+                < 1.05 * thin + 0.02
         {
             return None;
         }
@@ -1075,7 +1075,8 @@ fn billow(
             .iter()
             .filter_map(|&j| Some((bulge(j, x, y)? - puffs[j].at.2) / mean))
             .sum::<f32>();
-        let cover = 1.15 * deep * (0.35 + 1.3 * wisp) - 0.30 * thin.max(0.0);
+        // Going, it lets more and more of the ground through all over.
+        let cover = (0.95 * deep * (0.35 + 1.3 * wisp)).min(1.0) * (1.0 - 0.80 * thin.max(0.0));
         if heat < 0.55 && cover < screen(x.floor() as i32 + w, y.floor() as i32 + h) {
             return None;
         }
@@ -1136,7 +1137,12 @@ fn billow(
         } else {
             Dot::Tone(
                 cold,
-                0.22 + 0.50 * light - 0.14 * deep.max(0.0) + 0.04 * (grain - 0.5),
+                // Small puffs are too thin to be dark inside.
+                if mean < 9.0 {
+                    0.34 + 0.34 * light
+                } else {
+                    0.22 + 0.50 * light - 0.14 * deep.max(0.0)
+                } + 0.04 * (grain - 0.5),
             )
         })
     })

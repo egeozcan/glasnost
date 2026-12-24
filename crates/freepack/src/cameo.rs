@@ -1352,6 +1352,26 @@ fn compose(star: &[(Rgb, f32)], far: &[(Rgb, f32)], face: bool) -> Vec<Rgb> {
         }
         (sum, n, way)
     };
+    // The field keeps out of the subject's way: calmer than it is, and as a
+    // whole much darker than a bright machine or much lighter than a dark
+    // one.
+    let sum = |v: &[(Rgb, f32)]| {
+        let all: f32 = v.iter().map(|p| p.1).sum();
+        let dark: f32 = v.iter().map(|p| luma(p.0).min(1.2 * p.1)).sum();
+        dark / all.max(0.01)
+    };
+    let (own, field) = (sum(star), sum(far).max(0.02));
+    let calm = if face { 1.0 } else { 0.62 };
+    let aim = if own > 0.21 {
+        0.30 * own
+    } else {
+        2.1 * own + 0.10
+    };
+    let lift = if face {
+        1.0
+    } else {
+        (aim / field).clamp(0.45, 1.9)
+    };
     let mut out = Vec::with_capacity(star.len());
     for y in 0..H {
         for x in 0..W {
@@ -1364,6 +1384,10 @@ fn compose(star: &[(Rgb, f32)], far: &[(Rgb, f32)], face: bool) -> Vec<Rgb> {
             } else {
                 [0.0; 3]
             };
+            if !face && luma(back) < 1.1 {
+                let k = (field / luma(back).max(0.004)).powf(1.0 - calm);
+                back = scaled(back, k.clamp(0.35, 3.0) * lift);
+            }
             // How near the subject is, and how bright beside this point.
             let (s, near, way) = around(star, x, y, 6, 14.0);
             let open = around(far, x, y, 6, 14.0).1;
@@ -1744,7 +1768,7 @@ fn vehicle_shot(id: &str, style: Style, role: usize) -> Shot {
         "MELENS" => (-0.52, 0.01, 1.08),
         "MEBARGE" => (-0.62, 0.06, 1.10),
         "MEKEEL" => (0.26, 0.05, 1.12),
-        "MESPIRE" => (0.50, -0.02, 1.12),
+        "MESPIRE" => (0.36, -0.02, 1.12),
         "KIWORKS" => (0.50, -0.05, 1.16),
         "KIHAUL" => (0.60, 0.16, 1.04),
         "KIRIVET" => (0.78, 0.06, 1.06),
@@ -1753,15 +1777,15 @@ fn vehicle_shot(id: &str, style: Style, role: usize) -> Shot {
         "KITHUMP" => (-0.50, 0.12, 0.96),
         "KICRATE" => (1.18, 0.16, 1.10),
         "KITUG" => (0.62, 0.02, 1.04),
-        "KIDREAD" => (0.40, 0.14, 1.04),
+        "KIDREAD" => (0.30, 0.02, 1.04),
         "VCMOTHER" => (-0.48, 0.0, 0.94),
         "VCGRAZE" => (0.62, 0.05, 1.06),
-        "VCBEETLE" => (0.40, 0.16, 1.10),
-        "VCBEHEM" => (0.10, 0.13, 1.10),
+        "VCBEETLE" => (0.42, 0.06, 1.10),
+        "VCBEHEM" => (0.44, 0.10, 1.10),
         "VCTHORN" => (-0.62, 0.02, 1.02),
         "VCSNAIL" => (0.62, 0.02, 1.16),
         "VCLOUSE" => (-0.60, 0.04, 1.12),
-        "VCEEL" => (0.66, 0.16, 1.12),
+        "VCEEL" => (0.34, 0.06, 1.12),
         "VCKRAKEN" => (0.62, 0.20, 1.06),
         _ => (s.bearing, s.height, s.tight),
     };
@@ -2501,10 +2525,13 @@ fn close_up(role: &Role, style: Style, shot: &mut Shot) -> Option<Star> {
                 iron.dim(1.7),
             );
             m.cone(y(-0.47, 0.42), y(-0.50, 0.68), 0.12, 0.02, iron.dim(1.7));
-            (shot.bearing, shot.height, shot.tight) = (0.42, -0.04, 1.02);
+            // The warship it fits out lies behind it.
+            let ship = units::craft("KIDREAD").scale(1.7).whole().yaw(0.95);
+            m.add(&ship.at(V(-1.75, 0.15, 0.02)));
+            (shot.bearing, shot.height, shot.tight) = (0.42, 0.02, 1.02);
             shot.focus = Some((V(-0.2, -0.75, 0.0), V(0.2, 0.75, 2.05)));
             shot.floor = Floor::Water;
-            shot.sky = Sky::Storm;
+            shot.sky = Sky::Dawn;
             shot.off = 1.2;
             shot.blasts.clear();
         }
@@ -2755,6 +2782,16 @@ fn shoot(id: &str, job: &Job) -> Vec<Rgb> {
                         *b = hi;
                     }
                 }
+                (Role::Support, Style::Meridian) => {
+                    // The ring from the side, so that it is a ring.
+                    (shot.bearing, shot.height, shot.tight) = (1.62, 0.04, 1.04);
+                    shot.sky = Sky::Dusk;
+                    shot.blasts.clear();
+                }
+                (Role::Lab, Style::Meridian) => {
+                    (shot.sky, shot.height) = (Sky::Night, -0.02);
+                    shot.blasts.clear();
+                }
                 (Role::Gun, _) => shot.tight = 1.06,
                 (Role::Flak, Style::Choir) => shot.tight = 0.80,
                 (Role::Flak, _) => shot.tight = 1.0,
@@ -2894,28 +2931,28 @@ fn shoot(id: &str, job: &Job) -> Vec<Rgb> {
                 "VCTHORN" => Some(([0.25, 0.20, 0.42], [0.90, 0.80, 1.0])),
                 "KIHAUL" => Some(([0.30, 0.0, 0.0], [1.0, 1.0, 0.95])),
                 "KIBOMB" => Some(([0.50, 0.30, 0.05], [1.0, 0.70, 0.95])),
-                "VCMOTH" => Some(([0.20, 0.10, 0.0], [1.0, 0.90, 1.0])),
+                "VCMOTH" => Some(([0.46, 0.22, 0.0], [1.0, 0.78, 1.0])),
                 "KIGYRO" => Some(([0.12, 0.10, 0.0], [1.0, 0.90, 1.0])),
                 "KICRATE" => Some(([0.12, 0.0, 0.0], [1.0, 1.0, 1.0])),
                 "VCMOTHER" => Some(([0.18, 0.12, 0.30], [0.86, 0.88, 1.0])),
-                "VCEEL" => Some(([0.46, 0.10, 0.20], [1.0, 0.90, 0.95])),
-                "VCBEETLE" => Some(([0.34, 0.16, 0.10], [1.0, 0.84, 1.0])),
+                "VCEEL" => Some(([0.62, 0.12, 0.20], [1.0, 0.88, 1.0])),
+                "VCBEETLE" => Some(([0.52, 0.27, 0.12], [0.92, 0.73, 0.98])),
                 "MEKITE" => Some(([0.05, 0.0, 0.0], [1.0, 1.0, 1.0])),
                 "VCGRAZE" => Some(([0.26, 0.05, 0.0], [1.0, 0.95, 1.0])),
                 "KITHUMP" => Some(([0.25, 0.10, 0.28], [0.95, 0.90, 1.0])),
-                "MESPIRE" => Some(([0.12, 0.0, 0.05], [0.95, 1.0, 1.0])),
+                "MESPIRE" => Some(([0.34, 0.0, 0.12], [1.0, 1.0, 1.0])),
                 "KIWORKS" => Some(([0.24, 0.10, 0.30], [1.0, 0.90, 1.0])),
-                "KIRATTLE" => Some(([0.10, 0.0, 0.25], [1.0, 1.0, 1.0])),
+                "KIRATTLE" => Some(([0.16, 0.05, 0.36], [0.95, 0.95, 1.0])),
                 "KITUG" => Some(([0.10, 0.0, 0.25], [0.95, 1.0, 1.0])),
-                "KIDREAD" => Some(([0.36, 0.0, 0.20], [1.0, 1.0, 1.0])),
-                "MEKEEL" => Some(([0.10, 0.0, 0.10], [1.0, 1.0, 1.0])),
+                "KIDREAD" => Some(([0.52, 0.02, 0.18], [1.0, 0.98, 0.92])),
+                "MEKEEL" => Some(([0.24, 0.0, 0.26], [1.0, 1.0, 1.0])),
                 "MEFOUND" => Some(([0.02, 0.0, 0.05], [1.0, 1.0, 1.0])),
                 "MESKIFF" => Some(([0.04, 0.0, 0.05], [1.0, 1.0, 0.95])),
                 "MEVIGIL" => Some(([0.12, 0.0, 0.24], [1.0, 1.0, 1.0])),
-                "KIRIVET" => Some(([0.04, 0.0, 0.0], [1.0, 1.0, 1.0])),
+                "KIRIVET" => Some(([0.28, 0.08, 0.05], [1.0, 0.92, 0.95])),
                 "MEHALO" => Some(([0.02, 0.0, 0.0], [1.0, 1.0, 0.80])),
                 "KIANVIL" => Some(([0.30, 0.05, 0.10], [1.0, 0.95, 0.95])),
-                "VCBEHEM" => Some(([0.45, 0.08, 0.0], [1.0, 0.92, 1.0])),
+                "VCBEHEM" => Some(([0.40, 0.02, 0.10], [1.0, 0.72, 1.0])),
                 _ => None,
             };
             if let (Some((a, b)), Some((lo, hi))) = (part, model.bounds()) {

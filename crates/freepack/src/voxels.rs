@@ -372,8 +372,11 @@ fn limb(model: &Model, number: usize) -> Option<Limb> {
             normal: normal as u8,
         });
     }
-    calm(&mut voxels);
-    calm(&mut voxels);
+    // Two passes a pixel and a half wide, so that a plate has one tone in
+    // the middle and one on each side, not a scatter.
+    calm(&mut voxels, 3, 10);
+    calm(&mut voxels, 3, 10);
+    calm(&mut voxels, 2, 6);
     // Only edges long enough to be seen as lines shine.
     for v in &mut voxels {
         let (x, y, z) = (i32::from(v.x), i32::from(v.y), i32::from(v.z));
@@ -381,7 +384,7 @@ fn limb(model: &Model, number: usize) -> Option<Limb> {
             let run = ball(4)
                 .filter(|d| rims.contains_key(&(x + d.0, y + d.1, z + d.2)))
                 .count();
-            if run >= 14 {
+            if run >= 18 {
                 v.color = c;
             }
         }
@@ -408,7 +411,7 @@ fn limb(model: &Model, number: usize) -> Option<Limb> {
 /// A voxel is smaller than a pixel: what is to be seen must be wider than
 /// one. Each takes the middle tone of those of its own hue about it, and one
 /// whose hue is rare there the middle of all.
-fn calm(voxels: &mut [Voxel]) {
+fn calm(voxels: &mut [Voxel], r: i32, far: i32) {
     let all: BTreeMap<(i32, i32, i32), u8> = voxels
         .iter()
         .map(|v| ((v.x.into(), v.y.into(), v.z.into()), v.color))
@@ -417,8 +420,8 @@ fn calm(voxels: &mut [Voxel]) {
         if v.color >= palette::LAMPS {
             continue;
         }
-        let mut near: Vec<u8> = ball(2)
-            .filter(|d| d.0 * d.0 + d.1 * d.1 + d.2 * d.2 <= 6)
+        let mut near: Vec<u8> = ball(r)
+            .filter(|d| d.0 * d.0 + d.1 * d.1 + d.2 * d.2 <= far)
             .filter_map(|d| {
                 all.get(&(
                     i32::from(v.x) + d.0,
