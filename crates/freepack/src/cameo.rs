@@ -1741,9 +1741,9 @@ fn vehicle_shot(id: &str, style: Style, role: usize) -> Shot {
         _ => 1.0,
     };
     match id {
-        // Black iron stands out against a burning sky.
+        // Red and brown stand out against cold cloud.
         "KIDREAD" => {
-            s.sky = Sky::Dusk;
+            s.sky = Sky::Storm;
             s.skyline = Skyline::None;
         }
         "MEGLEAN" => s.sky = Sky::Hangar,
@@ -1752,7 +1752,10 @@ fn vehicle_shot(id: &str, style: Style, role: usize) -> Shot {
             s.sky = Sky::Storm;
             s.skyline = Skyline::Works;
         }
-        "KICRATE" | "KITHUMP" | "KIHAUL" | "KITUG" | "VCTHORN" | "VCEEL" => s.sky = Sky::Dawn,
+        "KITHUMP" | "KIHAUL" | "VCTHORN" | "VCEEL" => s.sky = Sky::Dawn,
+        "KICRATE" | "KITUG" => s.sky = Sky::Storm,
+        // Pale hulls stand against a burning evening.
+        "MEKEEL" | "MEBARGE" => s.sky = Sky::Dusk,
         // A plain sky for a crowded shape.
         "VCKRAKEN" => {
             s.blasts.clear();
@@ -2163,13 +2166,13 @@ fn close_up(role: &Role, style: Style, shot: &mut Shot) -> Option<Star> {
             m = role.model(style, 0.1);
             let (at, box_) = match (role, style) {
                 (Role::Dock, Style::Meridian) => {
-                    ((0.62, 0.05, 1.02), (V(0.55, 0.55, 0.3), V(2.45, 2.45, 2.0)))
+                    ((0.62, 0.05, 1.10), (V(0.80, 0.80, 0.2), V(2.20, 2.20, 1.7)))
                 }
                 (Role::Dock, Style::Kiln) => {
                     ((0.60, -0.06, 1.04), (V(2.05, 0.2, 0.75), V(3.0, 2.0, 1.75)))
                 }
                 (Role::Dock, Style::Choir) => {
-                    ((0.70, 0.04, 1.0), (V(0.2, 0.2, 0.1), V(2.4, 2.4, 1.5)))
+                    ((0.70, 0.02, 1.0), (V(0.72, 0.72, 0.1), V(1.95, 1.95, 1.05)))
                 }
                 (_, Style::Meridian) => ((0.70, 0.17, 1.06), (V(0.1, 0.1, 0.1), V(1.8, 1.8, 1.2))),
                 (_, Style::Kiln) => ((0.62, 0.20, 1.12), (V(0.1, 0.1, 0.1), V(1.8, 1.8, 1.2))),
@@ -2353,7 +2356,10 @@ fn shoot(id: &str, job: &Job) -> Vec<Rgb> {
                 (Role::Lab, Style::Kiln) => {
                     (shot.bearing, shot.height, shot.tight) = (0.62, 0.30, 1.04);
                 }
-                (Role::Refinery, Style::Choir) => shot.tight = 1.30,
+                (Role::Refinery, Style::Choir) => {
+                    (shot.bearing, shot.height, shot.tight) = (0.80, 0.02, 1.0);
+                    shot.focus = Some((V(1.5, 0.6, 0.3), V(3.0, 2.3, 1.5)));
+                }
                 _ => {}
             }
             // Crowded shapes stand against an empty, lighter sky.
@@ -2445,6 +2451,7 @@ fn shoot(id: &str, job: &Job) -> Vec<Rgb> {
             // height, fills the frame; the rest may leave it.
             let part = match *who {
                 "VCTHORN" => Some(([0.18, 0.12, 0.30], [0.95, 0.88, 1.0])),
+                "VCMOTHER" => Some(([0.18, 0.12, 0.30], [0.86, 0.88, 1.0])),
                 "VCEEL" => Some(([0.68, 0.10, 0.16], [1.0, 0.90, 0.92])),
                 "VCGRAZE" => Some(([0.30, 0.14, 0.20], [1.0, 0.86, 0.92])),
                 "KITHUMP" => Some(([0.25, 0.10, 0.28], [0.95, 0.90, 1.0])),

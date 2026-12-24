@@ -23,19 +23,13 @@ enum Dot {
 
 fn index(d: Dot, x: i32, y: i32) -> u8 {
     match d {
-        // A little ordered dither smooths the steps.
-        Dot::Tone(r, v) => {
-            let o = [0.0, 0.5, 0.75, 0.25][((x & 1) + 2 * (y & 1)) as usize];
-            r.at((v.clamp(0.0, 1.0) * 15.0 + o) as i32)
-        }
+        // An ordered screen smooths the steps.
+        Dot::Tone(r, v) => r.at((v.clamp(0.0, 1.0) * 15.0 + screen(x, y)) as i32),
         Dot::Lamp(k) => LAMPS + k,
-        Dot::Juice(v) => {
-            let o = [0.0, 0.5, 0.75, 0.25][((x & 1) + 2 * (y & 1)) as usize];
-            palette::burning(
-                [0.50, 0.72, 0.22],
-                (1.16 * v - 0.27 + 0.08 * o).clamp(0.0, 0.80),
-            )
-        }
+        Dot::Juice(v) => palette::burning(
+            [0.50, 0.72, 0.22],
+            (1.16 * v - 0.29 + 0.17 * screen(x, y)).clamp(0.0, 0.80),
+        ),
     }
 }
 
@@ -1486,7 +1480,15 @@ fn death(kind: &str) -> Vec<Picture> {
                 let (fx, fy) = (x as f32 - w as f32 / 2.0, y as f32 - h as f32 / 2.0);
                 let d = match kind {
                     "SHOCKED" if c != 0 => Some(if (t * 14.0) as i32 % 2 == 0 && t < 0.75 {
-                        Dot::Lamp(if n < 0.4 { 0 } else { 8 })
+                        // The light behind shows it black, edged with fire.
+                        let edge = [(1, 0), (-1, 0), (0, -1)]
+                            .iter()
+                            .any(|d| p.get(x + d.0, y + d.1) == 0);
+                        if edge {
+                            Dot::Lamp(if n < 0.4 { 0 } else { 8 })
+                        } else {
+                            Dot::Tone(Ramp::Water, 0.06 + 0.55 * lit * n)
+                        }
                     } else {
                         Dot::Tone(Ramp::Grey, 0.30 + 0.70 * lit)
                     }),

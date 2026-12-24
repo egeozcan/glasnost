@@ -267,7 +267,8 @@ impl Theater {
                 let slab = slabs(u, v, 2, 0.02);
                 let c = scale(
                     [0.50, 0.49, 0.46],
-                    slab * (1.0 + 0.34 * g + 0.30 * own(3, 0)),
+                    slab * (1.0 + 0.34 * g + 0.30 * own(3, 0))
+                        * (0.35 + 0.65 * worn_slab(u, v, 2.0, k)),
                 );
                 street(c, u, v, k)
             }
@@ -338,7 +339,9 @@ impl Theater {
                 // Grass comes up between old slabs.
                 let c = scale(
                     [0.55, 0.52, 0.46],
-                    slabs(u, v, 3, 0.02) * (1.0 + 0.40 * g + 0.25 * own(3, 9)) * worn_slab(u, v, k),
+                    slabs(u, v, 3, 0.02)
+                        * (1.0 + 0.40 * g + 0.25 * own(3, 9))
+                        * worn_slab(u, v, 3.0, k),
                 );
                 let joint = ((u * 3.0).fract() - 0.03)
                     .abs()
@@ -359,7 +362,7 @@ impl Theater {
                 mix(
                     scale(
                         [0.50, 0.49, 0.48],
-                        slabs(u, v, 3, 0.02) * (1.0 + 0.35 * g) * worn_slab(u, v, k),
+                        slabs(u, v, 3, 0.02) * (1.0 + 0.35 * g) * worn_slab(u, v, 3.0, k),
                     ),
                     [0.66, 0.56, 0.38],
                     (2.0 * g - 0.20).clamp(0.0, 0.70),
@@ -543,8 +546,8 @@ fn street(c: Rgb, u: f32, v: f32, k: i32) -> Rgb {
 
 /// How age has treated the slab of a country road: some are bleached or
 /// stained, some cracked across, and corners have broken away.
-fn worn_slab(u: f32, v: f32, k: i32) -> f32 {
-    let (a, b) = (u * 3.0, v * 3.0);
+fn worn_slab(u: f32, v: f32, n: f32, k: i32) -> f32 {
+    let (a, b) = (u * n, v * n);
     let (i, j) = (a.floor() as i32, b.floor() as i32);
     let (x, y) = (a - a.floor() - 0.5, b - b.floor() - 0.5);
     let q = |s: i32| noise(i + 7 * k, j + 11 * k, 820 + s);

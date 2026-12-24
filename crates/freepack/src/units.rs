@@ -26,10 +26,10 @@ const RUBBER: Mat = soft(0.10, 0.10, 0.11);
 /// Broken water.
 const FOAM: Mat = soft(0.84, 0.90, 0.92);
 const GUNMETAL: Mat = mat(0.22, 0.23, 0.25).metal(0.8);
-const CHROME: Mat = mat(0.62, 0.65, 0.68).metal(1.0);
+const CHROME: Mat = mat(0.52, 0.55, 0.58).metal(1.0);
 const TREAD: Mat = mat(0.17, 0.16, 0.15).with(Pattern::Ribs(0.085));
 
-const GREY: Mat = mat(0.52, 0.57, 0.62).with(Pattern::Hull(0.52)).metal(0.95);
+const GREY: Mat = mat(0.44, 0.49, 0.55).with(Pattern::Hull(0.52)).metal(0.95);
 const SLATE: Mat = mat(0.25, 0.29, 0.34).with(Pattern::Hull(0.36));
 const GLASS: Mat = mat(0.07, 0.14, 0.20).metal(1.0);
 const CYAN: Mat = glow(0.35, 1.0, 0.95);
@@ -37,7 +37,7 @@ const CYAN: Mat = glow(0.35, 1.0, 0.95);
 const IRON: Mat = mat(0.31, 0.30, 0.28).with(Pattern::Hull(0.38)).metal(0.7);
 /// Blackened boiler plate, beside all the rust.
 const STEEL: Mat = mat(0.42, 0.39, 0.34).with(Pattern::Hull(0.46)).metal(0.7);
-const PLATE: Mat = mat(0.42, 0.40, 0.37).with(Pattern::Hull(0.30)).metal(0.7);
+const PLATE: Mat = mat(0.36, 0.34, 0.31).with(Pattern::Hull(0.30)).metal(0.7);
 /// Firebrick about a boiler.
 const BRICK: Mat = soft(0.50, 0.24, 0.15).with(Pattern::Bricks(0.075));
 const OXIDE: Mat = mat(0.33, 0.215, 0.165)
@@ -3079,7 +3079,8 @@ fn stray(id: &str) -> Craft {
     match id {
         "CVCAR" => {
             // A finned saloon with too much chrome.
-            let body = mat(0.46, 0.52, 0.44).metal(0.8);
+            let body = mat(0.13, 0.27, 0.31).metal(0.35);
+            let roof = mat(0.50, 0.46, 0.36);
             for s in SIDES {
                 wheel(&mut m, -0.22, 0.165 * s, 0.070);
                 wheel(&mut m, 0.23, 0.165 * s, 0.070);
@@ -3104,7 +3105,7 @@ fn stray(id: &str) -> Craft {
                 [0.05, 0.08, 0.025, 0.025],
                 GLASS,
             );
-            m.slab(V(-0.11, -0.115, 0.262), V(0.165, 0.23, 0.018), body);
+            m.slab(V(-0.11, -0.115, 0.262), V(0.165, 0.23, 0.018), roof);
             m.slab(V(0.37, -0.16, 0.065), V(0.03, 0.32, 0.035), CHROME);
         }
         "CVLORRY" => {

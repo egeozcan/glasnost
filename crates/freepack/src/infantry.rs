@@ -523,7 +523,8 @@ fn figure(id: &str, pose: Pose) -> Model {
             g.rod(v(0.02, 0.0, 0.60), v(0.02, 0.0, 0.76), 0.160, IRON);
             pot(&mut g, IRON, Some(EMBER));
             g.arms(0.060, CANVAS, SOOT);
-            let up = if aiming { 0.20 } else { 0.58 };
+            // Steeper than the viewer looks down, it never points straight away.
+            let up = if aiming { 0.20 } else { 1.05 };
             // On the march it lies aslant, so that it shows from every side.
             let (side, c) = if aiming {
                 (0.0, v(-0.02, -0.20, 0.90))

@@ -224,7 +224,7 @@ fn limb(model: &Model, number: usize) -> Option<Limb> {
             light[at(x, y, z)]
         };
         // Polished plate mirrors the horizon as one clean band.
-        let band = m.metal * 0.62 * (-((nn.2 - 0.60) / 0.15).powi(2)).exp();
+        let band = m.metal * 0.50 * (-((nn.2 - 0.60) / 0.15).powi(2)).exp();
         // And a sheen lies slantwise over its broad faces, dark beside it.
         let slant = (p.0 + 0.7 * p.1 + 0.9 * p.2 + 9.0).rem_euclid(0.62) / 0.62 - 0.5;
         let sheen =
@@ -293,7 +293,7 @@ fn limb(model: &Model, number: usize) -> Option<Limb> {
                     palette::nearest([0, 1, 2].map(|i| m.rgb[i] * tone * (1.0 - w) + l[i] * w))
                 }
                 // Bright metal stays in its own hue, or it would speckle.
-                None => palette::lit(m.rgb, tone, (0.26 + 0.52 * m.metal) * worn),
+                None => palette::lit(m.rgb, tone.min(1.55), (0.16 + 0.34 * m.metal) * worn),
             }
         };
         voxels.push(Voxel {

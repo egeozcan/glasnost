@@ -149,6 +149,24 @@ fn heap(m: &mut Model, at: V, r: f32, seed: i32, side: &str) {
         m.rod(foot, foot + lean.times(1.5 * r), 0.024, beam);
     }
     m.ball(at, V(r * 0.5, r * 0.5, r * 0.18), glow(1.0, 0.38, 0.08));
+    // What ran in its veins comes out: sparks of light, slag, or sap.
+    let blood = match side {
+        "ME" => glow(0.35, 1.0, 0.95),
+        "KI" => glow(1.0, 0.55, 0.12),
+        _ => glow(0.45, 1.0, 0.30),
+    };
+    for i in 0..5 {
+        let q = |j: i32| noise(i, j, seed + 60);
+        let a = q(1) * std::f32::consts::TAU;
+        let p = at + V(a.cos(), a.sin(), 0.0).times(r * (0.45 + 0.6 * q(2)));
+        let s = 0.022 + 0.05 * q(3);
+        let flat = if side == "ME" { 0.8 } else { 0.35 };
+        m.ball(
+            p + V(0.0, 0.0, 0.10 * r),
+            V(s * 1.6, s * 1.3, s * flat),
+            blood,
+        );
+    }
 }
 
 /// The frame that shows where walls and roofs are gone, about the points

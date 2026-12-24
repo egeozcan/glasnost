@@ -833,9 +833,9 @@ impl Model {
                         .with(Pattern::Mottle(0.06))
                         .tint([0, 1, 2].map(|i| {
                             // Firelight from below warms the dark inside.
-                            let base = [0.27, 0.21, 0.17][i];
-                            let bones = if k > 1.0 { 0.34 } else { 0.0 };
-                            (base + bones + 1.2 * k * (0.70 * m.rgb[i] + 0.22 * grey))
+                            let base = [0.13, 0.10, 0.08][i];
+                            let bones = if k > 1.0 { 0.20 } else { 0.0 };
+                            (base + bones + 0.74 * k * (0.70 * m.rgb[i] + 0.22 * grey))
                                 .min([0.74, 0.70, 0.66][i])
                         }))
                 };

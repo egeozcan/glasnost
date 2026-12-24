@@ -523,9 +523,9 @@ impl Flesh {
             }
             Part::Lip if self.glamour => tone(
                 [
-                    self.skin[0] * 0.74,
-                    self.skin[1] * 0.24,
-                    self.skin[2] * 0.28,
+                    self.skin[0] * 0.62,
+                    self.skin[1] * 0.32,
+                    self.skin[2] * 0.32,
                 ],
                 0.12,
             ),
@@ -553,7 +553,7 @@ impl Flesh {
             Part::Hair => {
                 let k = if self.glamour {
                     // Broad locks that shine.
-                    0.62 + 0.80 * smooth(p.1 * 8.0 + 60.0, (p.2 - p.0) * 2.0 + 60.0, 9)
+                    0.34 + 1.20 * smooth(p.1 * 17.0 + 60.0, (p.2 - p.0) * 2.0 + 60.0, 9)
                 } else {
                     0.75 + 0.55 * smooth(p.1 * 26.0 + 60.0, (p.2 - p.0) * 6.0 + 60.0, 9)
                 };
@@ -1087,10 +1087,10 @@ pub fn sit(id: &str) -> (Star, Look) {
             look.mood = 0;
             look.bearing = -0.46;
             look.height = -0.16;
-            look.blasts = &[(1.02, 0.66, 0.26, 0.35)];
+            look.blasts = &[(1.10, 0.30, 0.20, 0.55)];
             Some(Flesh {
-                skin: [0.88, 0.62, 0.48],
-                hair: [0.80, 0.55, 0.22],
+                skin: [0.84, 0.66, 0.56],
+                hair: [0.70, 0.52, 0.26],
                 scowl: 0.85,
                 glamour: true,
                 nose: 0.72,
