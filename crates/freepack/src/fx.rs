@@ -875,7 +875,9 @@ fn dome(r: f32, frames: usize, ramp: Ramp, lamp: u8) -> Vec<Picture> {
                     hex
                 };
                 let rim = edge.powi(5);
-                let v = rim * 1.1 + if hex < 0.22 { 0.45 } else { 0.0 } - thin;
+                // The field flickers: brighter in slow swells, torn where weak.
+                let surge = wisps(x + 40.0, y + 70.0 * t + 40.0, 0.22 * r, 19) - 0.5;
+                let v = rim * 1.1 + if hex < 0.22 { 0.40 } else { 0.0 } + 1.1 * surge - thin;
                 let speck = noise(x as i32 + 200, y as i32 + 200, 5) < 0.10 * (1.0 - thin);
                 if v > 0.95 {
                     Some(Dot::Lamp(lamp))
@@ -1327,7 +1329,7 @@ fn chorus(second: bool) -> Vec<Picture> {
     (0..frames)
         .map(|f| {
             let t = f as f32 / frames as f32;
-            paint(300, 260, |x, y| {
+            let light = paint(300, 260, |x, y| {
                 let y = y - 40.0;
                 let q = noise(x as i32 + 300, y as i32 + 300, 11);
                 let d = (x * x + 4.0 * y * y).sqrt();
@@ -1362,18 +1364,10 @@ fn chorus(second: bool) -> Vec<Picture> {
                 } else {
                     0.0
                 };
-                // On the ground: a wave with a torn front, or a gathering glow.
+                // On the ground a glow gathers.
                 let ground = if second {
-                    let a = (x / d.max(0.01), 2.0 * y / d.max(0.01));
-                    let torn = smooth(a.0 * 5.0 + 50.0, a.1 * 5.0 + 50.0, 21) - 0.5;
-                    let front = 140.0 * (1.0 - (1.0 - t).powi(2)) * (1.0 + 0.16 * torn);
-                    let behind = (front - d) / (62.0 * (1.0 - 0.4 * t));
-                    if behind < 0.0 {
-                        0.0
-                    } else {
-                        ((1.0 - behind) * 1.15 * (1.0 - t * 0.75)).max(0.0)
-                            * (0.45 + 0.9 * wisps(x, y * 2.0, 9.0, 9))
-                    }
+                    // The wave is laid under it below.
+                    0.0
                 } else {
                     // Strands wind inward along the ground.
                     let a = y.atan2(x * 0.5);
@@ -1390,9 +1384,44 @@ fn chorus(second: bool) -> Vec<Picture> {
                 } else if v > 0.84 {
                     Some(Dot::Lamp(6))
                 } else {
-                    (v > 0.12 + 0.30 * q).then_some(Dot::Tone(Ramp::Grass, 0.28 + 0.80 * v))
+                    (v > 0.12 + 0.30 * q).then_some(Dot::Juice(0.26 + 0.62 * v))
                 }
-            })
+            });
+            if !second {
+                return light;
+            }
+            // Where the wave runs, sap boils up out of the ground in a
+            // rolling bank.
+            let front = 128.0 * (1.0 - (1.0 - t).powi(2));
+            let puffs: Vec<Puff> = (0..64)
+                .map(|i| {
+                    let q = |k: i32| noise(i, k, 77);
+                    let a = (i as f32 + 0.7 * q(1)) / 64.0 * TAU;
+                    let d = front * (0.72 + 0.32 * q(2));
+                    let up = (4.0 + 26.0 * q(3)) * t;
+                    Puff {
+                        at: V(
+                            d * a.cos(),
+                            40.0 + 0.5 * d * a.sin() - up,
+                            0.5 * d * a.sin(),
+                        ),
+                        r: (11.0 + 11.0 * q(4)) * (0.45 + 0.75 * t),
+                        heat: 1.55 - 1.70 * t + 0.6 * (q(5) - 0.5),
+                    }
+                })
+                .collect();
+            let thin = ((t - 0.62) / 0.38).max(0.0);
+            let mut p = billow((300, 260), &puffs, (Ramp::Leaf, Ramp::Grass), thin, 78);
+            // The pillar stands in the middle of it.
+            for y in 0..200 {
+                for x in 100..200 {
+                    let c = light.get(x, y);
+                    if c != 0 {
+                        p.set(x, y, c);
+                    }
+                }
+            }
+            p
         })
         .collect()
 }
@@ -1721,6 +1750,22 @@ fn gift(kind: &str) -> Vec<Picture> {
         .collect()
 }
 
+/// Lays one animation over the middle of another; the shorter ends early.
+fn over(under: Vec<Picture>, top: &[Picture]) -> Vec<Picture> {
+    under
+        .into_iter()
+        .enumerate()
+        .map(|(f, u)| {
+            let Some(o) = top.get(f) else { return u };
+            let (w, h) = (u.w.max(o.w), u.h.max(o.h));
+            let mut p = Picture::new(w, h);
+            p.paste(&u, (w - u.w) / 2, (h - u.h) / 2);
+            p.paste(o, (w - o.w) / 2, (h - o.h) / 2);
+            p
+        })
+        .collect()
+}
+
 /// The frames of an animation.
 pub fn frames(name: &str) -> Vec<Picture> {
     match name {
@@ -1728,8 +1773,14 @@ pub fn frames(name: &str) -> Vec<Picture> {
         "BOOMM" => blast(28.0, 17, 12, FLAME),
         "BOOML" => blast(50.0, 22, 25, FLAME),
         // The Compact's craft go up in cold light, the Choir's in sap.
-        "BURSTME" => blast(36.0, 19, 31, Heat(Ramp::Water, Ramp::Steel, 8)),
-        "BURSTVC" => blast(36.0, 19, 44, Heat(Ramp::Grass, Ramp::Leaf, 6)),
+        "BURSTME" => {
+            let heat = Heat(Ramp::Water, Ramp::Steel, 8);
+            over(blast(32.0, 19, 31, heat), &nova(34.0, 13, 33))
+        }
+        "BURSTVC" => {
+            let heat = Heat(Ramp::Grass, Ramp::Leaf, 6);
+            over(blast(28.0, 19, 44, heat), &acid(34.0, 19, 45))
+        }
         "BOOMAIR" => blast(22.0, 13, 37, FLAME),
         "BLAZE" => {
             let mut v = fire(13.0, 24.0, 10, 4);

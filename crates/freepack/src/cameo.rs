@@ -564,7 +564,7 @@ fn skyline(kind: Skyline, az: f32, seed: i32) -> f32 {
 /// The skin of a machine: seams between plates, their bevels and rows of
 /// rivets. Gives the tilted normal and a brightness.
 fn plates(p: V, n: V) -> (V, f32) {
-    const S: f32 = 0.21;
+    const S: f32 = 0.34;
     let (u, v, a, b) = if n.2.abs() > 0.72 {
         (p.0, p.1, V(1.0, 0.0, 0.0), V(0.0, 1.0, 0.0))
     } else {
@@ -576,7 +576,7 @@ fn plates(p: V, n: V) -> (V, f32) {
     let (dx, dy) = (x.min(S - x), y.min(S - y));
     let near = dx.min(dy);
     if near < 0.008 {
-        return (n, 0.34);
+        return (n, 0.42);
     }
     // Plates curve away at their rims.
     let k = 0.55 * (1.0 - ((near - 0.008) / 0.020).min(1.0));
@@ -1365,9 +1365,9 @@ fn compose(star: &[(Rgb, f32)], far: &[(Rgb, f32)], face: bool) -> Vec<Rgb> {
                 let (own, sky) = (luma(scaled(s, 1.0 / near)), luma(back));
                 if own < 1.15 * sky + 0.05 {
                     let share = share * turn;
-                    back = plus(scaled(back, 1.0 + 0.55 * share), [0.10, 0.095, 0.09], share);
+                    back = plus(scaled(back, 1.0 + 0.85 * share), [0.13, 0.125, 0.12], share);
                 } else {
-                    back = scaled(back, 1.0 - 0.48 * share * (1.25 - 0.5 * turn));
+                    back = scaled(back, 1.0 - 0.58 * share * (1.25 - 0.5 * turn));
                 }
             }
             out.push(plus(scaled(c, 1.0 / all), back, 1.0 - m / all));

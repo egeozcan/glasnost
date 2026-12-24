@@ -698,7 +698,7 @@ fn snout(m: &mut Model, eyes: Mat, frame: Mat, filters: &[f32]) {
         let c = v(0.60, 0.27 * s, 0.08);
         let d = v(0.93, 0.32 * s, 0.05).unit();
         m.rod(c - d.times(0.12), c + d.times(0.09), 0.235, frame);
-        m.rod(c + d.times(0.08), c + d.times(0.11), 0.185, eyes);
+        m.ball(c + d.times(0.05), V(0.100, 0.200, 0.200), eyes);
     }
     for &y in filters {
         let c = v(0.76, y * 0.5, -0.52);
@@ -731,6 +731,12 @@ const FACE: Flesh = Flesh {
 };
 
 const FIRE: Rgb = [3.2, 1.4, 0.32];
+
+/// A round eyepiece that looks along x: a rim and a bulging, lit glass.
+fn lens(m: &mut Model, c: V, r: f32, rim: Mat, glass: Mat) {
+    m.rod(c - V(0.10, 0.0, 0.0), c, r * 1.22, rim);
+    m.ball(c, V(r * 0.42, r, r), glass);
+}
 
 /// A gloved fist about something upright; `s` is the side its arm comes
 /// from.
@@ -863,7 +869,7 @@ pub fn sit(id: &str) -> (Star, Look) {
             let q = v(0.72, 0.25, 0.04);
             let to = v(0.97, 0.24, 0.0).unit();
             m.rod(q - to.times(0.10), q + to.times(0.26), 0.215, GUNMETAL);
-            m.rod(q + to.times(0.25), q + to.times(0.28), 0.165, CYAN);
+            m.ball(q + to.times(0.22), V(0.090, 0.175, 0.175), CYAN);
             limb(
                 &mut m,
                 &[v(0.0, 0.78, 0.32), v(0.55, 0.62, 0.22), q],
@@ -879,7 +885,7 @@ pub fn sit(id: &str) -> (Star, Look) {
             Some(Flesh {
                 skin: [0.60, 0.39, 0.27],
                 hair: [0.10, 0.07, 0.06],
-                shout: 0.42,
+                shout: 0.0,
                 scowl: 1.0,
                 jaw: 1.18,
                 build: (1.05, 0.95),
@@ -905,10 +911,9 @@ pub fn sit(id: &str) -> (Star, Look) {
                 let c = v(0.56, 0.245 * s, 0.04);
                 let d = v(0.94, 0.26 * s, 0.02).unit();
                 m.rod(c, c + d.times(0.20), 0.215, GUNMETAL);
-                m.rod(
-                    c + d.times(0.19),
-                    c + d.times(0.22),
-                    0.155,
+                m.ball(
+                    c + d.times(0.16),
+                    V(0.085, 0.165, 0.165),
                     glow(0.30, 0.72, 0.85),
                 );
             }
@@ -1062,56 +1067,35 @@ pub fn sit(id: &str) -> (Star, Look) {
                 CHROME,
                 CYAN,
             );
-            // Mirrored flying glasses under a sweep of hair.
-            for s in [-1.0, 1.0] {
-                let c = v(0.66, 0.255 * s, 0.02);
-                let d = v(0.95, 0.30 * s, 0.06).unit();
-                m.ball(
-                    c + d.times(0.02) + v(0.0, 0.02 * s, -0.01),
-                    V(0.13, 0.245, 0.185),
-                    mat(0.02, 0.05, 0.08).metal(0.85),
-                );
-            }
-            m.rod(v(0.77, -0.10, 0.09), v(0.77, 0.10, 0.09), 0.030, BRASS);
-            // A pilot's breathing mask, its hose slung to one side.
-            m.ball(v(0.42, 0.0, -0.47), V(0.40, 0.36, 0.30), GUNMETAL.dim(1.5));
-            m.rod(v(0.78, 0.0, -0.46), v(0.87, 0.0, -0.49), 0.135, CHROME);
-            m.rod(v(0.86, 0.0, -0.488), v(0.885, 0.0, -0.495), 0.085, CYAN);
-            for s in [-1.0, 1.0] {
-                limb(
-                    &mut m,
-                    &[v(0.52, 0.27 * s, -0.38), v(0.05, 0.60 * s, -0.18)],
-                    0.045,
-                    0.045,
-                    SOOT,
-                );
-            }
+            // A gun sight on a boom before one eye, from a band about the
+            // head.
             limb(
                 &mut m,
                 &[
-                    v(0.70, -0.20, -0.58),
-                    v(0.74, -0.48, -0.88),
-                    v(0.50, -0.72, -1.30),
+                    v(0.02, 0.70, 0.12),
+                    v(0.52, 0.66, 0.10),
+                    v(0.88, 0.44, 0.06),
                 ],
-                0.095,
-                0.095,
+                0.050,
+                0.040,
                 GUNMETAL,
             );
+            lens(&mut m, v(0.92, 0.27, 0.04), 0.165, CHROME, CYAN);
             fist(&mut m, v(0.66, 1.16, -0.62), 1.0, RUBBER);
             look.roll = -0.17;
             look.mood = 0;
-            look.bearing = 0.40;
+            look.bearing = -0.46;
             look.height = -0.16;
             look.blasts = &[(1.02, 0.66, 0.26, 0.35)];
             Some(Flesh {
                 skin: [0.88, 0.62, 0.48],
                 hair: [0.80, 0.55, 0.22],
-                scowl: 0.70,
+                scowl: 0.85,
                 glamour: true,
                 nose: 0.72,
                 build: (1.04, 0.86),
                 age: 0.0,
-                shout: 0.10,
+                shout: 0.0,
                 jaw: 0.92,
                 mane: 1.0,
                 hat: Hat::None,
@@ -1160,7 +1144,7 @@ pub fn sit(id: &str) -> (Star, Look) {
                 let c = v(0.58, 0.25 * s, 0.03);
                 let d = v(0.94, 0.28 * s, 0.0).unit();
                 m.rod(c, c + d.times(0.24), 0.215, BRASS);
-                m.rod(c + d.times(0.23), c + d.times(0.26), 0.165, EMBER);
+                m.ball(c + d.times(0.20), V(0.090, 0.175, 0.175), EMBER);
             }
             limb(
                 &mut m,
@@ -1192,7 +1176,7 @@ pub fn sit(id: &str) -> (Star, Look) {
                 hair: [0.36, 0.16, 0.07],
                 jaw: 1.15,
                 scowl: 0.8,
-                shout: 0.46,
+                shout: 0.0,
                 moustache: true,
                 nose: 1.15,
                 age: 0.7,
@@ -1227,7 +1211,7 @@ pub fn sit(id: &str) -> (Star, Look) {
             }
             // A brass loupe screwed into one eye.
             m.cone(v(0.55, 0.26, 0.02), v(0.90, 0.29, 0.03), 0.20, 0.23, BRASS);
-            m.rod(v(0.89, 0.29, 0.03), v(0.93, 0.295, 0.03), 0.170, EMBER);
+            m.ball(v(0.87, 0.29, 0.03), V(0.09, 0.185, 0.185), EMBER);
             look.roll = 0.17;
             look.height = -0.14;
             look.mood = 1;
@@ -1412,11 +1396,10 @@ pub fn sit(id: &str) -> (Star, Look) {
             collar(&mut m, BRASS, 0.86);
             m.ball(v(0.0, 0.0, 0.04), V(0.98, 0.94, 0.98), COPPER);
             m.rod(v(0.60, 0.0, 0.0), v(1.05, 0.0, 0.0), 0.62, BRASS);
-            m.rod(
-                v(1.04, 0.0, 0.0),
-                v(1.07, 0.0, 0.0),
-                0.47,
-                glow(0.32, 0.85, 0.30),
+            m.ball(
+                v(0.96, 0.0, 0.0),
+                V(0.19, 0.50, 0.50),
+                glow(0.24, 0.62, 0.22),
             );
             for i in 0..8 {
                 let a = (i as f32 + 0.5) * TAU / 8.0;
@@ -1427,10 +1410,10 @@ pub fn sit(id: &str) -> (Star, Look) {
                 );
             }
             // A dark head stands in the green light.
-            m.ball(v(1.02, 0.0, -0.08), V(0.10, 0.21, 0.27), SOOT);
+            m.ball(v(1.10, 0.0, -0.08), V(0.10, 0.20, 0.26), SOOT);
             for s in [-1.0, 1.0] {
                 m.ball(
-                    v(1.11, 0.085 * s, 0.0),
+                    v(1.19, 0.085 * s, 0.0),
                     V(0.03, 0.05, 0.035),
                     glow(0.9, 1.0, 0.6),
                 );

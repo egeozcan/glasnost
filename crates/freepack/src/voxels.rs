@@ -165,7 +165,7 @@ fn limb(model: &Model, number: usize) -> Option<Limb> {
                 } else {
                     0.76 + 0.50 * nn.2
                 };
-                light[at(x, y, z)] = lit * (0.34 + 0.72 * open) * (0.78 + 0.22 * under(z, n[2]));
+                light[at(x, y, z)] = lit * (0.24 + 0.84 * open) * (0.78 + 0.22 * under(z, n[2]));
                 // Bare metal shows where edges are worn, and grime lies low.
                 let worn = worn(&solid, x, y, z) * (0.35 + 0.65 * nn.2.max(0.0));
                 facing[at(x, y, z)] = nn;
@@ -235,7 +235,12 @@ fn limb(model: &Model, number: usize) -> Option<Limb> {
         // Upright metal runs from a dark foot to a bright shoulder.
         let high = (z as f32 + 0.5) / n[2] as f32;
         let run = 1.0 + 1.10 * m.metal.max(0.45) * (1.0 - nn.2.abs()) * (high - 0.46);
-        let tone = tone * even * run * (1.0 + band);
+        // Broad plates darken from one end to the other and in slow swells,
+        // as an airbrush leaves them.
+        let swell = smooth(p.0 * 2.3 + 60.0, (p.1 + 1.3 * p.2) * 2.3 + 60.0, 29) - 0.5;
+        let along = (x as f32 + 0.5) / n[0] as f32 - 0.5;
+        let wash = 1.0 + 0.62 * swell + if broad { 0.30 * along } else { 0.0 };
+        let tone = tone * even * run * (1.0 + band) * wash;
         let color = if m.house {
             // The paint is dull with dust in broad, soft patches.
             let dust = smooth(p.0 * 5.0 + 60.0, (p.1 + p.2) * 5.0 + 60.0, 17);
