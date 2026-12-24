@@ -22,7 +22,7 @@ Every picture, model, sound, voice, tune, map, name and number is made by the co
 | Vehicles and aircraft | `units.rs`, `voxels.rs` | voxel models with their motion files |
 | Infantry | `infantry.rs` | sprites in eight directions: standing, walking, firing, crawling, dying |
 | Terrain | `terrain.rs` | six theaters: tiles, slopes, shores, roads and their crumbling ends, trees, rocks, ore, gems, walls, marks |
-| Effects and shots | `fx.rs` | explosions, fires, deaths, superweapon effects, projectiles |
+| Effects and shots | `fx.rs`, `volume.rs` | explosions, fires, deaths, superweapon effects, projectiles |
 | Icons | `cameo.rs`, `portrait.rs` | ray-traced scenes of every type and superweapon |
 | Interface | `panel.rs`, `font.rs` | cursors, buttons, health and load pips, the game font |
 | Colours | `palette.rs` | palettes, their theater versions and the voxel lighting table |
@@ -45,9 +45,11 @@ A type's shape says what it does, and its side's materials say whose it is. A pa
 
 Campy Cold War retro-futurism meets military model kits and the film advertising of the 1990s. The machinery convinces, and is exaggerated on purpose.
 
-**In the game** everything is a painted miniature seen from above: chunky shapes, oversized guns, muted industrial metal with hard highlights and dark recesses, one light from the left and a clear shadow. The owner's colour is the only saturated paint. Glow is for lamps, fire and acid. Ground stays duller than what stands on it. Effects are grainy smoke, sparks and fire, without outlines.
+**In the game** everything is a painted miniature seen from above: chunky shapes, oversized guns, muted industrial metal with hard highlights and dark recesses, one light from the left and a clear shadow. The owner's colour is the only saturated paint. Glow is for lamps, fire and acid. Ground stays duller than what stands on it. Fire and smoke are bodies of gas (`volume.rs`): white heat that breaks up into flame, blackens with soot and pales as it drifts off. Discharges and acid burst the same way in cyan and green. Nothing has an outline.
 
-**The icons** (`cameo.rs`, `portrait.rs`) sell the same models as film stars: a low camera in perspective, a tight frame, mirrored metal, a warm key light against a cold rim, and smoke, ruins or a burning sky behind. Soldiers are portraits, with faces modelled for the purpose. The film is developed with bloom, grain and a palette of its own, which the pack writes as the icons' palette.
+Each side carries its materials through all it owns. The Compact has pale domes, round pads and rings, and yellow jerrycans on its hulls. The Combine has brick deckhouses, glowing fireboxes, hazard stripes and square pads. The Choir has ribs, copper hoops, vats and eight-sided pads, and each of its walkers has a hull colour of its own, so that a herd does not melt into one. Walls, wrecks, explosions and leaks of a ruined building follow suit. Most town buildings have a recoloured twin, so that streets do not repeat.
+
+**The icons** (`cameo.rs`, `portrait.rs`) sell the same models as film stars: a low camera in perspective, a tight frame, mirrored metal, a warm key light against a cold rim, and smoke, ruins or a burning sky behind. Soldiers are portraits, with faces or masks modelled for the purpose. Buildings are shown at work: a tank rolls out of its foundry, a ship slides through its ring, a moth settles on its perch. The subject stands above the strip with the name. The film is developed with bloom, grain and a palette of its own, which the pack writes as the icons' palette.
 
 ## Checks
 

@@ -2539,8 +2539,8 @@ pub const ANIMATIONS: &[(&str, &str)] = &[
         "DEBRIS3",
         "Bouncer=yes\nElasticity=.4\nMaxXYVel=18\nMinZVel=11\nLoopCount=-1",
     ),
-    ("SLAGUP", "Report=SndPlace"),
-    ("DOMEUP", "Translucency=25\nReport=SndDome"),
+    ("SLAGUP", "Translucency=50\nReport=SndPlace"),
+    ("DOMEUP", "Translucency=50\nReport=SndDome"),
     ("LIFTOFF", "Report=SndRocket"),
     ("NUKEBALL", ""),
     (

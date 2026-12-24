@@ -361,7 +361,7 @@ fn broken(lens: &Lens, model: &Model, post: bool, k: f32, seed: i32) -> Model {
     let whole = lens.body(model);
     let peak = |p: &Picture| p.px.iter().position(|c| *c != 0).unwrap_or(0) as i32 / p.w;
     let mid = lens.h / 2;
-    let mut n = if k > 0.6 { 4 * HURT } else { HURT };
+    let mut n = if k > 0.6 { 2 * HURT } else { HURT };
     let least = if k > 0.6 { HURT + 1 } else { 1 };
     let mut m = model.clone();
     let mut more = true;
@@ -378,18 +378,18 @@ fn broken(lens: &Lens, model: &Model, post: bool, k: f32, seed: i32) -> Model {
         let kept = area(&left) / area(&whole);
         let same = before.as_ref().is_some_and(|b| {
             let new = left.px.iter().zip(&b.px).filter(|(a, b)| a != b).count();
-            (new as f32) < 0.32 * area(b)
+            (new as f32) < 0.20 * area(b)
         });
         let (over, under) = if k > 0.6 {
             (
-                kept < 0.52
+                kept < 0.66
                     || !same
-                        && (low < if post { 0.30 } else { 0.44 }
-                            || kept < if post { 0.46 } else { 0.58 }),
-                (same && kept > 0.56)
-                    || lost < if post { 0.54 } else { 0.40 }
-                    || (low > 0.72 && kept > 0.60)
-                    || (post && kept > 0.72),
+                        && (low < if post { 0.40 } else { 0.55 }
+                            || kept < if post { 0.60 } else { 0.72 }
+                            || lost > if post { 0.62 } else { 0.50 }),
+                (same && kept > 0.70)
+                    || lost < if post { 0.46 } else { 0.32 }
+                    || (post && kept > 0.84),
             )
         } else {
             if post {
@@ -420,7 +420,7 @@ fn breaks(lens: &Lens, model: &Model, size: (i32, i32), name: &str) -> i32 {
     let whole = count(&small.body(model));
     let worth = |seed: i32| {
         let hurt = small.body(&broken(lens, model, post, 0.54, seed));
-        let gone = small.body(&broken(lens, model, post, 0.76, seed));
+        let gone = small.body(&broken(lens, model, post, 0.68, seed));
         let new = hurt.px.iter().zip(&gone.px).filter(|(a, b)| a != b).count();
         let kept = (count(&hurt) / whole).min(0.94);
         kept + 1.2 * (new as f32 / whole).min(0.35)
@@ -503,7 +503,7 @@ fn wreck(
     // Even when nearly gone, some walls and paint show what it was.
     // Hurt, it is still clean; nearly gone, it is black with soot.
     [
-        body.scorched(if k > 0.6 { 0.58 } else { 0.38 }, seed),
+        body.scorched(if k > 0.6 { 0.44 } else { 0.34 }, seed),
         shadow,
     ]
 }
@@ -522,7 +522,7 @@ pub fn wrecks(side: usize) -> Vec<Picture> {
                     let model = r.model(st, 0.0);
                     let name = format!("{code}{suffix}");
                     let seed = breaks(lens, &model, r.size(), &name);
-                    [0.54, 0.76].map(|k| {
+                    [0.54, 0.68].map(|k| {
                         let [body, mut p] = wreck(lens, &model, r.size(), k, seed, &name);
                         p.paste(&body, 0, 0);
                         p
@@ -550,7 +550,7 @@ fn building(
     let whole = lens.body(&at_rest);
     let seed = breaks(&lens, &at_rest, size, name);
     let [hurt, hurt_shadow] = wreck(&lens, &at_rest, size, 0.54, seed, name);
-    let [gone, gone_shadow] = wreck(&lens, &at_rest, size, 0.76, seed, name);
+    let [gone, gone_shadow] = wreck(&lens, &at_rest, size, 0.68, seed, name);
     let shadow = lens.shadow(&at_rest);
     let ar = |n: String, b: Vec<u8>| ("conquer.mix".to_owned(), n, b);
     let views: Vec<Picture> = (0..PHASES)

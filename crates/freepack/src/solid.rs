@@ -877,7 +877,7 @@ impl Model {
                         .with(Pattern::Mottle(0.06))
                         .tint([0, 1, 2].map(|i| {
                             // Firelight from below warms the dark inside.
-                            let base = [0.215, 0.180, 0.145][i];
+                            let base = [0.255, 0.215, 0.175][i];
                             let bones = if k > 1.2 { 0.10 } else { 0.0 };
                             (base + bones + 0.92 * k * (0.78 * m.rgb[i] + 0.22 * grey))
                                 .min([0.56, 0.51, 0.46][i])
@@ -1811,7 +1811,7 @@ impl Lens {
             hurt.push(p);
             // The later breaks bring down whole parts.
             let snug = (wide / 1.6).clamp(0.55, 1.0);
-            let big = snug * if hurt.len() > 2 { 1.5 * snug } else { 1.0 };
+            let big = snug * if hurt.len() > 2 { 1.12 * snug } else { 1.0 };
             let r = big * (0.23 + 0.12 * q(3)) * if post { 1.35 } else { 0.6 + 0.4 * top.min(1.2) };
             // It gapes a little below what was hit.
             let c = p - eye.times(0.05);

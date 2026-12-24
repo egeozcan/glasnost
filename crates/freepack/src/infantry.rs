@@ -26,6 +26,8 @@ const EMBER: Mat = glow(1.0, 0.38, 0.08);
 const SAP: Mat = glow(0.45, 1.0, 0.30);
 /// The Compact's battledress and webbing.
 const NAVY: Mat = soft(0.36, 0.44, 0.53);
+/// The dark overalls of its launcher crews.
+const SLATE: Mat = soft(0.23, 0.27, 0.35);
 const DRILL: Mat = soft(0.52, 0.56, 0.57);
 /// The white overalls of the Compact's builders.
 const WHITE: Mat = soft(0.80, 0.80, 0.74);
@@ -45,6 +47,8 @@ const PATINA_PALE: Mat = mat(0.36, 0.52, 0.45).metal(0.5);
 const COPPER_PALE: Mat = mat(0.66, 0.38, 0.22).metal(0.8);
 const WOOD: Mat = soft(0.36, 0.21, 0.12);
 const SOOT: Mat = soft(0.11, 0.10, 0.10);
+/// The Foreman's sheepskin.
+const SHEEP: Mat = soft(0.66, 0.59, 0.46);
 /// Worn boots and grimy trousers, light enough to show a stride.
 const BOOT: Mat = soft(0.24, 0.20, 0.17);
 const SOOTY: Mat = soft(0.40, 0.35, 0.31);
@@ -407,12 +411,12 @@ fn figure(id: &str, pose: Pose) -> Model {
         }
         "MEARC" => {
             // The tank hunter: a launcher as long as she is tall.
-            trousers(&mut g, 0.070, NAVY);
-            vest(&mut g, DRILL, NAVY, 0.130);
+            trousers(&mut g, 0.070, SLATE);
+            vest(&mut g, GUNMETAL, SLATE, 0.138);
             g.rod(v(0.0, 0.0, 0.56), v(0.0, 0.0, 0.63), 0.150, PAINT);
             helmet(&mut g, PAINT, CYAN);
             g.rod(v(-0.19, 0.06, 0.46), v(-0.19, 0.06, 0.80), 0.090, GUNMETAL);
-            g.arms(0.054, NAVY, GLOVE);
+            g.arms(0.058, SLATE, GLOVE);
             // On the march it lies aslant, so that it shows from every side.
             let (side, up, c) = if aiming {
                 (0.0, 0.20, v(0.0, -0.20, 0.90))
@@ -430,7 +434,7 @@ fn figure(id: &str, pose: Pose) -> Model {
                 g.rod(c + d.times(k), c + d.times(k + 0.05), 0.116, GUNMETAL);
                 g.rod(c + d.times(k + 0.05), c + d.times(k + 0.07), 0.090, CYAN);
             }
-            g.rod(c + d.times(0.60), c + d.times(0.66), 0.150, STEEL);
+            g.rod(c + d.times(0.60), c + d.times(0.66), 0.165, STEEL);
             g.ball(c + d.times(0.66), 0.115, CYAN);
             g.rod(
                 c + d.times(0.02) + v(0.0, 0.10, 0.06),
@@ -647,7 +651,7 @@ fn figure(id: &str, pose: Pose) -> Model {
             let (side, c) = if aiming {
                 (0.0, v(-0.02, -0.20, 0.90))
             } else {
-                (0.50, v(-0.04, -0.15, 0.98))
+                (0.75, v(-0.04, -0.12, 1.08))
             };
             let d = g.level(v(1.0, side, up).unit());
             g.rod(c - d.times(0.52), c + d.times(0.46), 0.100, STEEL);
@@ -769,9 +773,9 @@ fn figure(id: &str, pose: Pose) -> Model {
         "KIFOREM" => {
             // The champion: a giant in a greatcoat with a steam hammer.
             g.legs(0.100, SOOTY, BOOT);
-            g.skirts(0.17, 0.54, 0.265, 0.215, OXIDE);
-            g.trunk(v(0.0, 0.0, 0.42), v(0.0, 0.0, 0.70), 0.175, 0.225, OXIDE);
-            g.ball(v(0.0, 0.0, 0.70), 0.215, OXIDE);
+            g.skirts(0.17, 0.54, 0.265, 0.215, SHEEP);
+            g.trunk(v(0.0, 0.0, 0.42), v(0.0, 0.0, 0.70), 0.175, 0.225, SHEEP);
+            g.ball(v(0.0, 0.0, 0.70), 0.215, SHEEP);
             // A breastplate with a gauge in it.
             g.slab(
                 v(0.13, 0.0, 0.58),
@@ -829,7 +833,7 @@ fn figure(id: &str, pose: Pose) -> Model {
             // The hammer's boiler smokes on the back.
             g.rod(v(-0.28, 0.0, 0.42), v(-0.28, 0.0, 0.84), 0.13, IRON);
             g.rod(v(-0.30, 0.08, 0.80), v(-0.30, 0.08, 1.16), 0.040, GUNMETAL);
-            let (r, _) = g.arms(0.085, COAT, GLOVE);
+            let (r, _) = g.arms(0.085, SHEEP, GLOVE);
             let d = match pose.arms {
                 Arms::Aim(k) => g.level(v(1.0, 0.0, 1.0 - 8.0 * k).unit()),
                 _ => v(0.30, -0.42, 0.92).unit(),
@@ -837,12 +841,12 @@ fn figure(id: &str, pose: Pose) -> Model {
             let e = r + d.times(0.60);
             g.rod(r - d.times(0.25), e, 0.042, GUNMETAL);
             let across = V(0.0, 1.0, 0.0).cross(d).unit();
-            g.rod(e - across.times(0.22), e + across.times(0.22), 0.112, IRON);
+            g.rod(e - across.times(0.27), e + across.times(0.27), 0.128, IRON);
             for s in [-1.0, 1.0] {
                 g.rod(
-                    e + across.times(0.15 * s),
-                    e + across.times(0.23 * s),
-                    0.134,
+                    e + across.times(0.19 * s),
+                    e + across.times(0.29 * s),
+                    0.152,
                     GUNMETAL,
                 );
             }

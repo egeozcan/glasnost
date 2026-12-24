@@ -207,35 +207,40 @@ fn blast(r: f32, frames: usize, seed: i32, heat: Heat) -> Vec<Picture> {
 /// loose grains, with sparks ahead of it.
 fn flash(r: f32, frames: usize, ramp: Ramp, lamp: u8, seed: i32) -> Vec<Picture> {
     let s = (r * 3.0) as i32 / 2 * 2 + 4;
+    let cold = if ramp == Ramp::Water {
+        Ramp::Steel
+    } else {
+        Ramp::Concrete
+    };
     (0..frames)
         .map(|f| {
             let t = f as f32 / frames as f32;
             // It leaps out at once, then hollows and tears apart.
-            let k = r * [1.05, 1.28, 1.02, 0.76, 0.55][f.min(4)];
-            let mut p = paint(s, s, |x, y| {
-                let d = (x * x + y * y).sqrt().max(0.01);
-                let (c, z) = (x / d, y / d);
-                let g =
-                    |q: f32, n: i32| smooth(c * q + 40.0, z * q + 40.0, seed + n + 5 * f as i32);
+            let out = [0.72, 1.0, 1.08, 1.12, 1.16][f.min(4)];
+            let mut puffs = vec![Puff {
+                at: V(0.0, 0.0, 0.0),
+                r: r * (0.42 - 0.20 * t),
+                heat: 1.50 - 1.2 * t,
+            }];
+            for i in 0..8 {
                 // Long tongues of fire between short ones.
-                let tongue = (g(2.6, 0) - 0.42).max(0.0);
-                let edge = 0.62 + 0.80 * tongue + 0.2 * (g(4.0, 2) - 0.5);
-                let curl = smooth(x / 4.0 + 60.0, y / 4.0 + 60.0, seed + f as i32) - 0.5;
-                let v = 1.0 - d / (k * edge) + (0.30 + 0.9 * t) * curl - 0.52 * t;
-                let grain = noise(
-                    x.floor() as i32 + 300,
-                    y.floor() as i32 + 300,
-                    seed + f as i32,
-                );
-                (v > 0.04 + 0.42 * grain).then_some(if v > 0.74 - 0.2 * t {
-                    Dot::Lamp(0)
-                } else if v < 0.22 && t > 0.3 {
-                    // The rest of the charge drifts off as smoke.
-                    Dot::Tone(Ramp::Grey, 0.34 + 0.8 * v)
-                } else {
-                    Dot::Ray(ramp, 0.12 + 1.10 * v)
-                })
-            });
+                let q = |k: i32| noise(i, k, seed + 5);
+                let a = (i as f32 + 0.9 * q(1)) / 8.0 * TAU;
+                let far = out * (0.42 + 0.62 * q(2) * q(2));
+                for k in 0..4 {
+                    let u = 0.30 + 0.25 * k as f32;
+                    puffs.push(Puff {
+                        at: V(
+                            r * a.cos() * far * u,
+                            r * 0.85 * a.sin() * far * u,
+                            r * 0.3 * a.sin() * far * u,
+                        ),
+                        r: r * (0.23 - 0.045 * k as f32) * (1.0 - 0.35 * t),
+                        heat: 1.22 - 1.1 * t - 0.10 * k as f32,
+                    });
+                }
+            }
+            let mut p = billow((s, s), &puffs, (cold, ramp), 0.08 + 0.75 * t, seed + 3);
             let mid = s as f32 / 2.0;
             for i in 0..5 {
                 let a = (i as f32 + noise(i, seed, 11)) / 5.0 * TAU;
@@ -783,7 +788,7 @@ fn plasma(r: f32, frames: usize, (hot, cold, lamp): (Ramp, Ramp, u8), seed: i32)
                             r * 0.6 * a.sin() * far * u,
                         ),
                         r: r * (0.27 - 0.065 * k as f32) * (1.0 - 0.30 * t),
-                        heat: 1.42 - 1.75 * t - 0.16 * k as f32 + 0.35 * (q(3) - 0.5),
+                        heat: 1.22 - 1.5 * t - 0.14 * k as f32 + 0.35 * (q(3) - 0.5),
                     });
                 }
             }
@@ -1000,32 +1005,37 @@ fn dome(r: f32, frames: usize, ramp: Ramp, lamp: u8) -> Vec<Picture> {
                     }
                     (one.1, 3.2 * (one.0 - two))
                 };
-                let rim = (1.0 - deep).powi(3);
+                let rim = (1.0 - deep).powi(2);
                 // A wave of light climbs the shield as it closes and sinks.
-                let wave = (-((p.2 - 1.6 * t) / 0.16).powi(2)).exp();
-                let foot = (-(p.2 / 0.05).powi(2)).exp();
+                let wave = (-((p.2 - 1.6 * t) / 0.20).powi(2)).exp();
+                let foot = (-(p.2 / 0.07).powi(2)).exp();
                 let pulse = noise((n.0 * 50.0) as i32, (n.1 * 50.0) as i32, 5 + (f / 3) as i32);
                 let light = n.dot(sun).max(0.0);
-                let line = if seam < 1.5 / k {
-                    0.36 + 0.3 * light
-                } else {
-                    0.0
-                };
-                let v = line + 1.05 * rim + 0.55 * wave + 0.5 * foot - thin * (0.30 + 0.35 * pulse);
-                let dots = screen(x.floor() as i32 + 512, y.floor() as i32 + 512);
-                if v > 0.92 {
+                let gleam = light.powi(10);
+                // It is torn into rags, not worn into dots.
+                let haze = wisps(x, y - 3.0 * f as f32, 0.16 * r, 61);
+                if thin > 0.0 && haze < 0.12 + 0.80 * thin {
+                    return None;
+                }
+                // The joints glow unevenly, brightest where the wave passes.
+                let lines = (1.0 - seam * k / 1.9).max(0.0) * (0.25 + 0.9 * haze) * (0.35 + wave);
+                let slag = ramp == Ramp::Rust;
+                let v = 0.10
+                    + 0.26 * light
+                    + 0.50 * gleam
+                    + 0.62 * rim
+                    + 0.30 * wave
+                    + 0.35 * foot
+                    + 0.10 * (pulse - 0.5)
+                    + 0.55 * (haze - 0.5);
+                let hot = lines + 0.45 * wave * haze + 0.3 * foot;
+                if slag && hot > 0.42 {
+                    return Some(Dot::Ray(Ramp::Fire, 0.9 * hot - 0.10));
+                }
+                if v + lines > 1.12 {
                     return Some(Dot::Lamp(lamp));
                 }
-                if v > 0.34 + 0.25 * thin * dots {
-                    return Some(Dot::Tone(ramp, 0.34 + 0.62 * v));
-                }
-                // How much each facet hides, and how it shines.
-                let gleam = light.powi(9);
-                let cover = 0.10 + 0.70 * rim + 0.05 * pulse + 0.75 * gleam + 0.4 * wave;
-                (cover * (1.0 - 0.75 * thin) > dots).then_some(Dot::Tone(
-                    ramp,
-                    0.24 + 0.40 * light + 0.45 * gleam + 0.3 * wave,
-                ))
+                Some(Dot::Tone(ramp, v + 0.55 * lines))
             })
         })
         .collect()

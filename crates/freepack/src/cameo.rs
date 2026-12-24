@@ -561,41 +561,50 @@ fn skyline(kind: Skyline, az: f32, seed: i32) -> f32 {
     }
 }
 
-/// The skin of a machine: seams between plates, their bevels and rows of
-/// rivets. Gives the tilted normal and a brightness.
-fn plates(p: V, n: V) -> (V, f32) {
-    const S: f32 = 0.34;
-    let (u, v, a, b) = if n.2.abs() > 0.72 {
+/// The skin of a machine: seams between plates, their bevels, rows of rivets
+/// and streaks of rust under them. `u` is about a pixel of the picture. Gives
+/// the tilted normal and a brightness.
+fn plates(p: V, n: V, u: f32) -> (V, f32) {
+    let s = 9.5 * u;
+    let (x, y, a, b) = if n.2.abs() > 0.72 {
         (p.0, p.1, V(1.0, 0.0, 0.0), V(0.0, 1.0, 0.0))
     } else {
         let a = V(-n.1, n.0, 0.0).unit();
         (p.dot(a), p.2, a, V(0.0, 0.0, 1.0))
     };
-    let row = (v / S).floor();
-    let (x, y) = ((u + 0.5 * S * row).rem_euclid(S), v.rem_euclid(S));
-    let (dx, dy) = (x.min(S - x), y.min(S - y));
+    let row = (y / s).floor();
+    let wide = x + 0.5 * s * row;
+    let own = noise((wide / s).floor() as i32 + 40, row as i32 + 40, 15);
+    let (x, y) = (wide.rem_euclid(s), y.rem_euclid(s));
+    let (dx, dy) = (x.min(s - x), y.min(s - y));
     let near = dx.min(dy);
-    if near < 0.008 {
-        return (n, 0.42);
+    if near < 0.30 * u {
+        return (n, 0.34);
     }
     // Plates curve away at their rims.
-    let k = 0.55 * (1.0 - ((near - 0.008) / 0.020).min(1.0));
+    let k = 0.60 * (1.0 - ((near - 0.30 * u) / (1.1 * u)).min(1.0));
     let tilt = if dx < dy {
-        a.times(if x < S / 2.0 { -k } else { k })
+        a.times(if x < s / 2.0 { -k } else { k })
     } else {
-        b.times(if y < S / 2.0 { -k } else { k })
+        b.times(if y < s / 2.0 { -k } else { k })
     };
-    let bolt = |w: f32| (w.rem_euclid(S / 3.0) - S / 6.0).abs();
+    let bolt = |w: f32| (w.rem_euclid(s / 3.0) - s / 6.0).abs();
+    let in_ = 1.5 * u;
     let (r, side) = if dx < dy {
-        ((dx - 0.032).hypot(bolt(y)), dx - 0.032)
+        ((dx - in_).hypot(bolt(y)), dx - in_)
     } else {
-        ((dy - 0.032).hypot(bolt(x)), dy - 0.032)
+        ((dy - in_).hypot(bolt(x)), dy - in_)
     };
-    if r < 0.013 {
-        return ((n + b.times(-side * 30.0)).unit(), 1.45);
+    if own > 0.35 && r < 0.48 * u {
+        return ((n + b.times(-side / u)).unit(), 1.6);
     }
-    let own = 0.90 + 0.20 * noise((u / S) as i32 + 40, row as i32 + 40, 15);
-    ((n + tilt).unit(), own)
+    // Water runs down from the upper seam and leaves its mark.
+    let drip = smooth(wide / (0.8 * u) + 200.0, 7.5, 16);
+    let run = (drip - 0.55).max(0.0) * 1.7 * (y / s) * f32::from(u8::from(n.2.abs() < 0.72));
+    // Here and there the paint is scratched to the metal.
+    let scar = smooth(wide / (2.2 * u) + 90.0, y / (0.7 * u) + 90.0, 17);
+    let scar = if scar > 0.86 { 1.45 } else { 1.0 };
+    ((n + tilt).unit(), (0.80 + 0.36 * own) * (1.0 - run) * scar)
 }
 
 /// The great works that stand behind a side's subjects, three to a side.
@@ -980,8 +989,10 @@ impl Stage<'_> {
             0.10
         };
         let n = (n + V(g(11), g(12), g(13)).times(k)).unit();
-        let (n, plate) = if shot.plated && !matches!(m.pattern, Pattern::Hazard(_)) {
-            plates(p, n)
+        let (n, plate) = if (shot.plated || self.star.flesh.is_none() && gloss > 0.10)
+            && !matches!(m.pattern, Pattern::Hazard(_))
+        {
+            plates(p, n, 0.028 * self.span / shot.tight.max(0.7))
         } else {
             (n, 1.0)
         };
@@ -1761,8 +1772,8 @@ fn vehicle_shot(id: &str, style: Style, role: usize) -> Shot {
     // Each has its own angle: what marks it in the field fills the frame.
     let angle = match id {
         "MEFOUND" => (-0.70, 0.20, 1.02),
-        "MEGLEAN" => (0.46, 0.02, 1.0),
-        "MESKIFF" => (0.52, 0.26, 1.06),
+        "MEGLEAN" => (0.40, 0.0, 1.0),
+        "MESKIFF" => (0.44, 0.10, 1.16),
         "MEHALO" => (0.52, 0.04, 1.06),
         "MEVIGIL" => (0.60, 0.10, 1.02),
         "MELENS" => (-0.52, 0.01, 1.08),
@@ -1771,9 +1782,9 @@ fn vehicle_shot(id: &str, style: Style, role: usize) -> Shot {
         "MESPIRE" => (0.46, 0.04, 1.04),
         "KIWORKS" => (0.50, -0.05, 1.16),
         "KIHAUL" => (0.60, 0.16, 1.04),
-        "KIRIVET" => (0.78, 0.06, 1.06),
+        "KIRIVET" => (0.62, 0.0, 1.20),
         "KIANVIL" => (0.46, -0.005, 1.14),
-        "KIRATTLE" => (0.62, 0.04, 1.12),
+        "KIRATTLE" => (0.52, -0.02, 1.16),
         "KITHUMP" => (-0.50, 0.12, 0.96),
         "KICRATE" => (0.56, 0.10, 1.04),
         "KITUG" => (0.66, 0.14, 1.02),
