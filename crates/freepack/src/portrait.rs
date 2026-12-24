@@ -496,7 +496,7 @@ impl Flesh {
                     let d = V(d.0 / r.0, d.1 / r.1, d.2 / r.2);
                     (-1.6 * d.dot(d)).exp()
                 };
-                let soft = if self.glamour { 0.24 } else { 0.38 };
+                let soft = if self.glamour { 0.42 } else { 0.62 };
                 let shade = 0.62 * blob(V(0.60, 0.25, 0.06), V(0.30, 0.20, 0.13))
                     + if self.glamour { 0.22 } else { 0.42 }
                         * blob(V(0.36, 0.42, -0.42), V(0.40, 0.15, 0.17))
@@ -514,19 +514,22 @@ impl Flesh {
                 // Pores, weather and a day's stubble.
                 let n = smooth(p.1 * 34.0 + 90.0, p.2 * 34.0 + 90.0, 3) - 0.5;
                 let beard = step(-0.28, -0.50, p.2) * step(0.02, 0.20, p.0);
+                // Broad blotches of sun, sweat and soot, which still show at
+                // the size of a stamp.
+                let m = smooth(p.1 * 9.0 + 40.0, (p.2 + 0.3 * p.0) * 9.0 + 40.0, 13) - 0.5;
                 let k = if self.glamour {
-                    1.0 + 0.04 * n
+                    1.0 + 0.10 * n + 0.12 * m
                 } else {
-                    1.0 + 0.07 * n - 0.14 * beard * (0.8 + 0.4 * n)
+                    1.0 + 0.20 * n + 0.30 * m - 0.24 * beard * (0.8 + 0.6 * n)
                 };
                 c = c.map(|v| v * k);
                 tone(c, 0.03)
             }
             Part::Lip if self.glamour => tone(
                 [
-                    self.skin[0] * 0.92,
-                    self.skin[1] * 0.20,
-                    self.skin[2] * 0.22,
+                    self.skin[0] * 0.80,
+                    self.skin[1] * 0.40,
+                    self.skin[2] * 0.40,
                 ],
                 0.12,
             ),

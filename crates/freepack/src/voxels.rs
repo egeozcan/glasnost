@@ -3,6 +3,8 @@
 //! A craft is modelled in cells with x forward, y left and z up, its
 //! origin on the ground under its middle.
 
+use std::collections::BTreeMap;
+
 use glasnost_fmt::bytes::F32Bits;
 use glasnost_fmt::hva::Hva;
 use glasnost_fmt::image::{Palette, Rgb8};
@@ -336,6 +338,7 @@ fn limb(model: &Model, number: usize) -> Option<Limb> {
             normal: normal as u8,
         });
     }
+    settle(&mut voxels);
     thicken(&mut voxels, n, &full);
     let size = n.map(|v| v as u8);
     let f = |v: f32| F32Bits::new(v);
@@ -352,6 +355,42 @@ fn limb(model: &Model, number: usize) -> Option<Limb> {
         columns: column_bytes(&voxels, size),
         voxels,
     })
+}
+
+/// Gives a speck that no neighbour comes near in brightness the tone of the
+/// neighbour nearest to it, so that plates stay clean. Lamps keep theirs.
+fn settle(voxels: &mut [Voxel]) {
+    let all: BTreeMap<(u8, u8, u8), u8> =
+        voxels.iter().map(|v| ((v.x, v.y, v.z), v.color)).collect();
+    for v in voxels.iter_mut() {
+        if v.color >= palette::LAMPS {
+            continue;
+        }
+        let own = palette::light(v.color);
+        let mut kin = 0;
+        let mut best: Option<(f32, u8)> = None;
+        for d in 0..27i32 {
+            let at = |a: u8, k: i32| u8::try_from(i32::from(a) + k - 1).ok();
+            let (Some(x), Some(y), Some(z)) = (at(v.x, d % 3), at(v.y, d / 3 % 3), at(v.z, d / 9))
+            else {
+                continue;
+            };
+            let Some(&c) = all
+                .get(&(x, y, z))
+                .filter(|&&c| d != 13 && c < palette::LAMPS)
+            else {
+                continue;
+            };
+            let gap = (palette::light(c) - own).abs();
+            kin += i32::from(gap < 0.07);
+            if best.is_none_or(|b| gap < b.0) {
+                best = Some((gap, c));
+            }
+        }
+        if let Some((_, c)) = best.filter(|_| kin < 2) {
+            v.color = c;
+        }
+    }
 }
 
 /// Light at the foot of a hull: 0 at its lowest layers and 1 above.

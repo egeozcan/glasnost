@@ -1694,6 +1694,30 @@ fn vehicle_shot(id: &str, style: Style, role: usize) -> Shot {
             }
         }
     }
+    // And its own place: a coast, a city, a works or a front at night.
+    if let Some((sky, skyline)) = match id {
+        "MEFOUND" => Some((Sky::Hangar, Skyline::None)),
+        "MEGLEAN" => Some((Sky::Dusk, Skyline::Hills)),
+        "MESKIFF" => Some((Sky::Dawn, Skyline::Towers)),
+        "MEVIGIL" => Some((Sky::Night, Skyline::Towers)),
+        "MELENS" => Some((Sky::Inferno, Skyline::Towers)),
+        "KIWORKS" => Some((Sky::Forge, Skyline::None)),
+        "KIHAUL" => Some((Sky::Dusk, Skyline::Works)),
+        "KIRIVET" => Some((Sky::Dawn, Skyline::Ruins)),
+        "KIRATTLE" => Some((Sky::Night, Skyline::Works)),
+        "KITHUMP" => Some((Sky::Inferno, Skyline::Smoke)),
+        "KICRATE" => Some((Sky::Storm, Skyline::Ruins)),
+        "VCMOTHER" => Some((Sky::Vault, Skyline::None)),
+        "VCBEETLE" => Some((Sky::Dawn, Skyline::Spires)),
+        "VCBEHEM" => Some((Sky::Storm, Skyline::Ruins)),
+        "VCTHORN" => Some((Sky::Night, Skyline::Spires)),
+        "VCLOUSE" => Some((Sky::Storm, Skyline::Hills)),
+        "MEKEEL" => Some((Sky::Storm, Skyline::None)),
+        "KIDREAD" => Some((Sky::Inferno, Skyline::None)),
+        _ => None,
+    } {
+        (s.sky, s.skyline) = (sky, skyline);
+    }
     // Each has its own angle: what marks it in the field fills the frame.
     let angle = match id {
         "MEFOUND" => (-0.72, 0.10, 0.98),

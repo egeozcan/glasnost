@@ -381,7 +381,8 @@ impl Theater {
     fn hillside(self, c: [u8; 4], u: f32, v: f32, k: i32) -> Rgb {
         let (corners, variant) = (c, k);
         let (x, y) = lean(c, u, v);
-        let steep = (x * x + y * y).sqrt().min(1.5);
+        // Its far side is seen edge-on, where a change of ground would be a seam.
+        let steep = (x * x + y * y).sqrt().min(1.5) * (1.0 - (1.6 * (x + y)).clamp(0.0, 1.0));
         let base = self.ground(Ground::Clear, u, v, k);
         let bare = match self {
             Theater::Temperate => [0.45, 0.41, 0.24],
@@ -441,10 +442,10 @@ impl Theater {
             Theater::Snow | Theater::Temperate => (Ramp::Water, 0.46),
         };
         // Sand shines through the shallows; far out it falls away dark.
-        let shore = 0.24 * (1.0 - depth).max(0.0).powf(1.4);
+        let shore = 0.17 * (1.0 - depth).max(0.0).powf(1.4);
         palette::shade(
             ramp,
-            base + shore - 0.068 * depth + 0.80 * self.swell(u, v, k),
+            base + shore - 0.050 * depth + 0.80 * self.swell(u, v, k),
         )
     }
 
@@ -674,12 +675,12 @@ fn tile(shape: usize, land: u8, paint: &dyn Fn(f32, f32) -> Rgb) -> Vec<u8> {
             let normal = V(-zx * level, -zy * level, 1.0).unit();
             // Slopes that fall away from the viewer show only their crest;
             // a deep shade there would read as a seam.
-            let away = (zx + zy).clamp(0.0, 1.0);
+            let away = (1.6 * (zx + zy)).clamp(0.0, 1.0);
             let lean = normal.dot(s) - flat;
             let light = 1.0
                 + 1.12
                     * if lean < 0.0 {
-                        lean * (1.0 - 0.75 * away)
+                        lean * (1.0 - away)
                     } else {
                         lean
                     };

@@ -58,7 +58,7 @@ const BRASS: Mat = mat(0.40, 0.31, 0.16).metal(0.9);
 /// Oiled brass of the joints, darker than the plates they carry.
 const JOINT: Mat = mat(0.21, 0.18, 0.135).metal(0.7);
 /// Ground steel, for points.
-const BONE: Mat = mat(0.36, 0.35, 0.31).metal(0.6);
+const BONE: Mat = mat(0.30, 0.285, 0.24).metal(0.3);
 const COPPER: Mat = mat(0.37, 0.215, 0.13).metal(1.0);
 const SAP: Mat = glow(0.45, 1.0, 0.30);
 
@@ -516,11 +516,9 @@ fn meridian(id: &str) -> Craft {
             let mut b = Model::new();
             for s in SIDES {
                 let y = 0.095 * s;
-                b.rod(V(0.18, y, 0.39), V(0.80, y, 0.40), 0.042, CHROME.dim(0.8));
-                for k in 0..4 {
-                    let x = 0.32 + 0.11 * k as f32;
-                    b.rod(V(x, y, 0.395), V(x + 0.055, y, 0.395), 0.066, GUNMETAL);
-                }
+                b.rod(V(0.18, y, 0.39), V(0.80, y, 0.40), 0.046, CHROME.dim(0.62));
+                // One long jacket: narrow rings would break up at this size.
+                b.rod(V(0.26, y, 0.395), V(0.54, y, 0.397), 0.070, GUNMETAL);
                 b.rod(V(0.76, y, 0.40), V(0.88, y, 0.40), 0.068, SLATE);
                 b.rod(V(0.87, y, 0.40), V(0.888, y, 0.40), 0.044, CYAN);
             }

@@ -1636,7 +1636,13 @@ impl Lens {
                 let k = 1.0 + ink * (k - 1.0);
                 // The grain that voxels have too.
                 let k = k * (0.955 + 0.09 * noise(x, y, 37));
-                let c = c.map(|v| v * k);
+                let mut c = c.map(|v| v * k);
+                let top = c[0].max(c[1]).max(c[2]);
+                if self.figure && top > 0.62 && lamp.is_none() {
+                    // Bright metal keeps its form; only a glint is white.
+                    let soft = 0.62 + 0.30 * ((top - 0.62) / 0.42).tanh();
+                    c = c.map(|v| v * soft / top);
+                }
                 let i = if house {
                     palette::house((c[0] * 0.3 + c[1] * 0.6 + c[2] * 0.1) * 1.05)
                 } else if let Some(l) = lamp {

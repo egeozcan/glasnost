@@ -397,9 +397,9 @@ fn acid(r: f32, frames: usize, seed: i32) -> Vec<Picture> {
                     }
                 }
                 // The first gush stands up in the middle.
-                let gush = 1.0 - t / 0.34;
+                let gush = 1.0 - t / 0.22;
                 if gush > 0.0 {
-                    let up = -y / (r * 1.15 * (0.35 + 2.6 * t).min(1.0));
+                    let up = -y / (r * 0.85 * (0.35 + 2.6 * t).min(1.0));
                     let half = r
                         * 0.34
                         * gush.sqrt()
@@ -441,9 +441,10 @@ fn acid(r: f32, frames: usize, seed: i32) -> Vec<Picture> {
                 let spread = 1.0 - (x / (wide * (0.75 + 0.35 * up))).powi(2);
                 let mist = wisps(x + 6.0 * up, y + r * 1.3 * t, 3.4 + r * 0.10, seed + 6);
                 let k = mist + 0.30 * spread - 0.55 * up - 0.45 * (t - 0.55).abs();
-                let gap = ((x.floor() + y.floor()) as i32).rem_euclid(2) == 0;
-                ((0.0..1.0).contains(&up) && spread > 0.0 && k > if gap { 0.50 } else { 0.64 })
-                    .then_some(Dot::Tone(Ramp::Grass, 0.34 + 0.45 * k))
+                ((0.0..1.0).contains(&up)
+                    && spread > 0.0
+                    && k > 0.58 + 0.12 * screen(x as i32 + 512, y as i32 + 512))
+                .then_some(Dot::Tone(Ramp::Grey, 0.30 + 0.45 * k))
             })
         })
         .collect()
