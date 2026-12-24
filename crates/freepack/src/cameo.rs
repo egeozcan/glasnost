@@ -1779,7 +1779,7 @@ fn vehicle_shot(id: &str, style: Style, role: usize) -> Shot {
             s.sky = Sky::Dawn;
             s.skyline = Skyline::Works;
         }
-        "VCBEHEM" => s.sky = Sky::Dawn,
+        "VCBEHEM" => (s.sky, s.skyline) = (Sky::Dawn, Skyline::None),
         "KIRIVET" => {
             s.sky = Sky::Storm;
             s.skyline = Skyline::Works;
@@ -2179,11 +2179,135 @@ fn close_up(role: &Role, style: Style, shot: &mut Shot) -> Option<Star> {
             shot.off = 1.3;
         }
         (Role::Depot, Style::Choir) => {
-            m = role.model(style, 0.1);
-            (shot.bearing, shot.height, shot.tight) = (0.70, -0.04, 1.02);
-            shot.focus = Some((V(0.45, 0.45, 0.72), V(1.62, 1.62, 1.78)));
+            // Three jointed fingers stitch a torn plate with a needle of
+            // light.
+            let copper = mat(0.56, 0.29, 0.15).metal(1.0);
+            let sap = glow(0.45, 1.0, 0.30);
+            let shell = mat(0.16, 0.34, 0.30).metal(0.9);
+            m.ball(V(-0.1, 0.0, -1.35), V(1.5, 2.0, 1.75), shell);
+            for i in 0..5 {
+                let y = -0.88 + 0.20 * i as f32;
+                let z = 0.40 - 0.42 * y * y;
+                m.rod(
+                    V(0.10, y, z - 0.02),
+                    V(0.52, y + 0.05, z - 0.10),
+                    0.045,
+                    gold,
+                );
+            }
+            for i in 0..14 {
+                let y = -1.0 + 0.085 * i as f32;
+                m.ball(V(0.34, y, 0.375 - 0.42 * y * y), V(0.05, 0.05, 0.035), sap);
+            }
+            let tip = V(0.35, 0.16, 0.42);
+            for (at, elbow) in [
+                (V(-0.10, -0.55, 2.10), V(0.42, -0.62, 1.42)),
+                (V(-0.20, 0.35, 2.20), V(0.60, 0.20, 1.60)),
+                (V(-0.10, 1.05, 2.05), V(0.42, 0.98, 1.36)),
+            ] {
+                let hold = tip + V(0.02, (elbow.1 - 0.16) * 0.16, 0.50);
+                limb(&mut m, &[at, elbow], 0.17, 0.15, copper);
+                limb(&mut m, &[elbow, hold], 0.13, 0.055, iron.dim(1.9));
+                m.ball(elbow, V(0.20, 0.20, 0.20), HOUSE);
+            }
+            m.cone(tip + V(0.0, 0.0, 0.80), tip, 0.085, 0.012, sap);
+            m.rod(tip + V(0.0, 0.0, 0.62), tip + V(0.0, 0.0, 0.74), 0.13, gold);
+            (shot.bearing, shot.height, shot.tight) = (0.24, 0.06, 1.04);
+            shot.focus = Some((V(-0.1, -0.85, 0.05), V(0.4, 1.10, 1.72)));
             shot.sky = Sky::Dawn;
             shot.off = 1.2;
+            shot.blasts.clear();
+            shot.flares = vec![(0.52, 0.66, 0.20, [0.35, 1.1, 0.25])];
+        }
+        (Role::Depot, Style::Meridian) => {
+            // A great jointed arm welds a hull in a shower of blue light.
+            let steel = mat(0.46, 0.51, 0.57).metal(1.0);
+            let cyan = glow(0.35, 1.0, 0.95);
+            let plate = steel.dim(0.62).with(Pattern::Hull(0.34));
+            m.block(
+                (V(0.1, 0.0, -0.30), V(0.1, 0.0, 0.28)),
+                (V(1.0, 0.0, 0.0), V(0.0, 1.0, 0.0)),
+                (0.9, 1.9),
+                (0.7, 1.6),
+                plate,
+            );
+            m.rod(V(0.42, -1.5, 0.29), V(0.42, 0.52, 0.29), 0.035, cyan);
+            let (a, b, c, tip) = (
+                V(-0.35, -1.25, 0.2),
+                V(-0.25, -0.90, 1.62),
+                V(0.25, 0.52, 1.36),
+                V(0.42, 0.56, 0.42),
+            );
+            m.rod(a, b, 0.24, steel);
+            m.rod(b, c, 0.19, steel);
+            m.rod(
+                b + V(0.12, 0.08, 0.27),
+                c + V(0.02, -0.12, 0.25),
+                0.045,
+                iron,
+            );
+            m.cone(c, tip + V(0.0, 0.0, 0.34), 0.17, 0.11, iron.dim(1.4));
+            m.cone(tip + V(0.0, 0.0, 0.36), tip, 0.075, 0.025, gold);
+            for (p, r) in [(b, 0.34), (c, 0.28)] {
+                m.rod(p - V(0.30, 0.0, 0.0), p + V(0.30, 0.0, 0.0), r, HOUSE);
+                m.rod(p + V(0.29, 0.0, 0.0), p + V(0.34, 0.0, 0.0), 0.5 * r, steel);
+            }
+            m.ball(tip, V(0.12, 0.12, 0.10), cyan);
+            for i in 0..16 {
+                let q = |k: i32| noise(i, k, 57);
+                let a = PI * (0.06 + 0.88 * q(1));
+                let far = 0.24 + 0.62 * q(2);
+                let at = tip + V(0.1, a.cos() * far, 0.75 * a.sin() * far);
+                m.ball(at, V(0.022, 0.022, 0.022), cyan);
+            }
+            (shot.bearing, shot.height, shot.tight) = (0.26, 0.05, 1.04);
+            shot.focus = Some((V(-0.1, -1.15, 0.02), V(0.4, 1.05, 1.82)));
+            shot.sky = Sky::Hangar;
+            shot.off = 1.2;
+            shot.blasts.clear();
+            shot.flares = vec![(0.68, 0.66, 0.34, [0.35, 1.0, 1.3])];
+        }
+        (Role::Yard, Style::Kiln) => {
+            // The two great gears that turn the whole works.
+            let mut gear = |at: V, r: f32, teeth: i32, turn: f32, tone: Mat, face: Mat| {
+                let x = V(1.0, 0.0, 0.0);
+                let axes = (V(0.0, 1.0, 0.0), V(0.0, 0.0, 1.0));
+                let round = |a: f32, r: f32| V(0.0, r * a.cos(), r * a.sin());
+                ring(&mut m, at, axes, 0.84 * r, 0.13 * r, tone);
+                m.rod(
+                    at - x.times(0.10),
+                    at + x.times(0.10),
+                    0.80 * r,
+                    tone.dim(0.45),
+                );
+                ring(&mut m, at + x.times(0.13), axes, 0.72 * r, 0.05 * r, face);
+                for i in 0..teeth {
+                    let a = turn + i as f32 / teeth as f32 * TAU;
+                    let out = round(a, 1.0);
+                    m.block(
+                        (at + out.times(0.88 * r), at + out.times(1.13 * r)),
+                        (x, round(a + 0.5 * PI, 1.0)),
+                        (0.15, 1.55 * r / teeth as f32),
+                        (0.13, 1.05 * r / teeth as f32),
+                        tone,
+                    );
+                }
+                for i in 0..6 {
+                    let a = turn + i as f32 / 6.0 * TAU;
+                    let front = at + x.times(0.13);
+                    m.rod(front, front + round(a, 0.76 * r), 0.085 * r, tone);
+                }
+                m.rod(at, at + x.times(0.26), 0.30 * r, face);
+                m.rod(at, at + x.times(0.34), 0.13 * r, tone.dim(1.3));
+            };
+            let forged = iron.dim(1.75);
+            gear(V(0.0, -0.42, 0.72), 0.92, 14, 0.10, forged, HOUSE);
+            gear(V(-0.05, 0.92, 1.42), 0.62, 9, 0.30, gold.dim(0.85), iron);
+            m.ball(V(-0.60, 0.55, 0.35), V(0.10, 0.42, 0.34), fire);
+            (shot.bearing, shot.height, shot.tight) = (0.46, -0.03, 1.04);
+            shot.focus = Some((V(-0.1, -1.05, 0.10), V(0.2, 1.20, 1.85)));
+            shot.sky = Sky::Storm;
+            shot.off = 1.1;
         }
         (Role::Mint, Style::Meridian) => {
             m = role.model(style, 0.1);
@@ -2403,11 +2527,56 @@ fn close_up(role: &Role, style: Style, shot: &mut Shot) -> Option<Star> {
             shot.off = 1.05;
         }
         (Role::Lab, Style::Kiln) => {
-            m = role.model(style, 0.1);
-            (shot.bearing, shot.height, shot.tight) = (0.62, 0.34, 1.04);
-            shot.focus = Some((V(0.30, 0.30, 0.55), V(1.70, 1.70, 2.05)));
-            shot.sky = Sky::Dusk;
+            // Dividers as tall as a man stand on the plan of a wheel.
+            let paper = mat(0.10, 0.22, 0.44);
+            let chalk = mat(0.80, 0.86, 0.92);
+            let steel = iron.dim(2.3);
+            m.slab(V(-1.3, -1.6, -0.06), V(2.6, 3.4, 0.06), paper);
+            let flat = (V(1.0, 0.0, 0.0), V(0.0, 1.0, 0.0));
+            let hub = V(0.1, 0.0, 0.01);
+            for r in [0.36, 0.74, 0.98] {
+                ring(&mut m, hub, flat, r, 0.022, chalk);
+            }
+            for i in 0..12 {
+                let a = i as f32 / 12.0 * TAU;
+                let out = V(a.cos(), a.sin(), 0.0);
+                m.rod(hub + out.times(0.36), hub + out.times(1.12), 0.018, chalk);
+            }
+            let top = V(0.1, 0.42, 1.72);
+            let (one, two) = (hub, V(0.1, 0.98, 0.0));
+            for foot in [one, two] {
+                let d = (foot - top).unit();
+                let far = (foot - top).len();
+                m.cone(top, top + d.times(0.72 * far), 0.125, 0.085, steel);
+                m.rod(
+                    top + d.times(0.52 * far),
+                    top + d.times(0.74 * far),
+                    0.115,
+                    gold,
+                );
+                m.cone(top + d.times(0.72 * far), foot, 0.055, 0.008, chalk);
+            }
+            m.rod(
+                top - V(0.16, 0.0, 0.0),
+                top + V(0.16, 0.0, 0.0),
+                0.24,
+                HOUSE,
+            );
+            m.rod(top + V(0.15, 0.0, 0.0), top + V(0.20, 0.0, 0.0), 0.12, gold);
+            m.rod(top, top + V(0.0, 0.0, 0.46), 0.075, gold);
+            // The sheet curls up at its end.
+            m.rod(
+                V(-1.2, -1.45, 0.16),
+                V(1.2, -1.45, 0.16),
+                0.22,
+                paper.dim(1.3),
+            );
+            (shot.bearing, shot.height, shot.tight) = (0.30, 0.24, 1.04);
+            shot.focus = Some((V(-0.4, -0.75, 0.0), V(0.4, 1.25, 1.85)));
+            shot.sky = Sky::Forge;
+            shot.skyline = Skyline::None;
             shot.off = 1.2;
+            shot.blasts.clear();
         }
         _ => return None,
     }
@@ -2644,7 +2813,7 @@ fn shoot(id: &str, job: &Job) -> Vec<Rgb> {
                 "VCEEL" => Some(([0.40, 0.05, 0.10], [1.0, 0.95, 1.0])),
                 "VCBEETLE" => Some(([0.34, 0.26, 0.16], [1.0, 0.74, 1.0])),
                 "MEKITE" => Some(([0.30, 0.08, 0.0], [1.0, 0.92, 1.0])),
-                "VCGRAZE" => Some(([0.30, 0.14, 0.20], [1.0, 0.86, 0.92])),
+                "VCGRAZE" => Some(([0.46, 0.10, 0.05], [1.0, 0.90, 0.88])),
                 "KITHUMP" => Some(([0.25, 0.10, 0.28], [0.95, 0.90, 1.0])),
                 "MESPIRE" => Some(([0.30, 0.0, 0.18], [0.75, 1.0, 1.0])),
                 "KIWORKS" => Some(([0.24, 0.10, 0.30], [1.0, 0.90, 1.0])),
@@ -2657,6 +2826,7 @@ fn shoot(id: &str, job: &Job) -> Vec<Rgb> {
                 "MEVIGIL" => Some(([0.12, 0.05, 0.15], [1.0, 0.95, 1.0])),
                 "MEHALO" => Some(([0.25, 0.05, 0.10], [1.0, 0.95, 0.95])),
                 "KIANVIL" => Some(([0.30, 0.05, 0.10], [1.0, 0.95, 0.95])),
+                "VCBEHEM" => Some(([0.40, 0.20, 0.18], [1.0, 0.84, 1.0])),
                 _ => None,
             };
             if let (Some((a, b)), Some((lo, hi))) = (part, model.bounds()) {

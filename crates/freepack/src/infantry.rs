@@ -821,8 +821,8 @@ fn figure(id: &str, pose: Pose) -> Model {
             } else {
                 d
             };
-            let e = r + d.times(0.62);
-            g.rod(r - d.times(0.36), e, 0.036, GUNMETAL);
+            let e = r + d.times(0.70);
+            g.rod(r - d.times(0.36), e, 0.044, CHROME);
             g.rod(r + d.times(0.16), r + d.times(0.40), 0.074, SAP);
             for k in [0.13, 0.39] {
                 g.rod(r + d.times(k), r + d.times(k + 0.05), 0.086, BRASS);
@@ -874,13 +874,7 @@ fn figure(id: &str, pose: Pose) -> Model {
             // The engineer: a diver's copper helmet and two extra arms of
             // steel that fold over the shoulders.
             g.legs(0.068, SLIME, BOOT);
-            g.trunk(
-                v(0.0, 0.0, 0.40),
-                v(0.0, 0.0, 0.80),
-                0.140,
-                0.152,
-                PATINA_PALE,
-            );
+            g.trunk(v(0.0, 0.0, 0.40), v(0.0, 0.0, 0.80), 0.140, 0.152, OCHRE);
             g.trunk(v(0.05, 0.0, 0.26), v(0.05, 0.0, 0.60), 0.130, 0.110, PAINT);
             g.rod(v(0.0, 0.0, 0.78), v(0.0, 0.0, 0.83), 0.150, BRASS);
             g.ball(v(0.0, 0.0, 0.94), 0.140, COPPER);
@@ -895,7 +889,23 @@ fn figure(id: &str, pose: Pose) -> Model {
                 );
             }
             g.rod(v(-0.20, 0.0, 0.46), v(-0.20, 0.0, 0.82), 0.110, PATINA);
-            g.arms(0.054, PATINA_PALE, SOOT);
+            let (_, l) = g.arms(0.054, OCHRE, SOOT);
+            // A chest of grafts and vials in the left hand.
+            let c = l + v(0.02, 0.05, -0.20);
+            g.slab(
+                c - v(0.0, 0.0, 0.09),
+                c + v(0.0, 0.0, 0.09),
+                (0.17, 0.075),
+                (0.17, 0.075),
+                PATINA,
+            );
+            g.slab(
+                c - v(0.0, 0.0, 0.02),
+                c + v(0.0, 0.0, 0.03),
+                (0.18, 0.082),
+                (0.18, 0.082),
+                SAP,
+            );
             let wave = if raised { 0.10 } else { 0.0 };
             for s in [-1.0, 1.0] {
                 let a = v(-0.22, 0.10 * s, 0.80);

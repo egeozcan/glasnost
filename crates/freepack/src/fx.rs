@@ -108,8 +108,8 @@ fn blast(r: f32, frames: usize, seed: i32, heat: Heat) -> Vec<Picture> {
                 let far = (x * x + 3.4 * (y - 0.10).powi(2)).sqrt() / 1.05;
                 let glare = burn * (1.0 - far);
                 let a = y.atan2(x);
-                let ray = smooth(a * 5.0 + 60.0, 7.0, seed + 5);
-                let reach = (0.52 + 0.46 * ray) * (1.10 - 0.9 * y.max(0.0)).max(0.3);
+                let ray = smooth(a * 2.6 + 60.0, 7.0, seed + 5);
+                let reach = (0.66 + 0.30 * ray) * (1.10 - 0.9 * y.max(0.0)).max(0.3);
                 let d = (x * x + y * y).sqrt() / reach / (0.62 + 0.9 * t / 0.30);
                 if burn > 0.0 && d < 1.0 {
                     let lick =
@@ -889,7 +889,8 @@ fn dome(r: f32, frames: usize, ramp: Ramp, lamp: u8) -> Vec<Picture> {
                     let (gx, gy) = (x / k.max(1.0) + 0.38, y / k.max(1.0) + 0.55);
                     let gleam = 1.0 - (gx * gx + 1.8 * gy * gy).sqrt() / 0.30;
                     0.10 + 0.55 * edge.powi(3) + 0.8 * gleam.max(0.0)
-                        > screen(x as i32 + 512, y as i32 + 512)
+                        > 0.35 * screen(x as i32 + 512, y as i32 + 512)
+                            + 0.65 * noise(x as i32 + 512, y as i32 + 512, 21)
                 } {
                     Some(Dot::Tone(
                         ramp,
@@ -1065,7 +1066,8 @@ fn billow(
         } else if fire > 0.34 {
             // Fire burns in dark creases; a storm's glow shines through.
             let base = if hot == Ramp::Fire {
-                0.08
+                // Never black while the blast is young.
+                0.08 + 0.34 * (p.heat - 0.6).clamp(0.0, 1.0)
             } else {
                 0.12 + 0.34 * light
             };

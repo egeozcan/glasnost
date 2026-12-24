@@ -424,7 +424,7 @@ impl Theater {
         let shore = 0.17 * (1.0 - depth).max(0.0).powf(1.4);
         palette::shade(
             ramp,
-            base + shore - 0.050 * depth + 0.80 * self.swell(u, v, k),
+            base + shore - 0.070 * depth + 0.80 * self.swell(u, v, k),
         )
     }
 
@@ -687,7 +687,7 @@ pub type Bank = ([u8; 4], [i8; 4]);
 /// A bank's file.
 fn bank(th: Theater, (c, light): Bank, k: i32) -> Vec<u8> {
     let shape = CORNERS.iter().position(|s| *s == c).unwrap_or(0);
-    let light = light.map(|l| if l > 0 { 1.25 } else { 0.90 } * STEP * f32::from(l));
+    let light = light.map(|l| if l > 0 { 1.45 } else { 1.10 } * STEP * f32::from(l));
     let glow = |u: f32, v: f32| {
         1.0 + (light[0] * (1.0 - u) + light[1] * u) * (1.0 - v)
             + (light[3] * (1.0 - u) + light[2] * u) * v

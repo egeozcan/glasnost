@@ -212,6 +212,7 @@ fn limb(model: &Model, number: usize) -> Option<Limb> {
         mark[at(x, y, z)] = (tone * edge, worn, m.rgb);
     }
     let mut voxels = Vec::new();
+    let mut rims = BTreeMap::new();
     for (x, y, z, p, m, nn, normal, _, open, _, _) in skin {
         let (mut tone, mut worn, mut all) = (0.0, 0.0, 0.0);
         for (dx, dy, dz) in ball(2) {
@@ -322,9 +323,14 @@ fn limb(model: &Model, number: usize) -> Option<Limb> {
                 None => {
                     // Bare edges of plate shine; the faces beside them do not.
                     // The upper rim of a plate catches the sun as a hard line.
+                    // It is as wide as a pixel and a half, or it would break
+                    // up into dots.
                     let drop = |dx: i32, dy: i32| {
-                        (0..3).all(|k| !solid(x + dx, y + dy, z - k))
-                            && solid(x - 2 * dx, y - 2 * dy, z)
+                        solid(x - 2 * dx, y - 2 * dy, z)
+                            && (1..4).any(|w| {
+                                (0..3).all(|k| !solid(x + w * dx, y + w * dy, z - k))
+                                    && (1..w).all(|i| solid(x + i * dx, y + i * dy, z))
+                            })
                     };
                     let rim = m.metal > 0.3
                         && (1..4).all(|k| !solid(x, y, z + k))
@@ -332,18 +338,11 @@ fn limb(model: &Model, number: usize) -> Option<Limb> {
                             .iter()
                             .any(|d| drop(d.0, d.1));
                     if rim {
-                        voxels.push(Voxel {
-                            x: x as u8,
-                            y: y as u8,
-                            z: z as u8,
-                            color: palette::lit(
-                                m.rgb,
-                                (1.55 * tone).clamp(1.0, 2.2),
-                                0.62 * m.metal.max(0.6),
-                            ),
-                            normal: normal as u8,
-                        });
-                        continue;
+                        let shine = (1.6 * tone).clamp(1.0, 2.3);
+                        rims.insert(
+                            (x, y, z),
+                            palette::lit(m.rgb, shine, 0.62 * m.metal.max(0.6)),
+                        );
                     }
                     let glint = 1.0 + 1.15 * m.metal * worn * nn.2.max(0.25);
                     palette::lit(
@@ -362,6 +361,20 @@ fn limb(model: &Model, number: usize) -> Option<Limb> {
             normal: normal as u8,
         });
     }
+    calm(&mut voxels);
+    calm(&mut voxels);
+    // Only edges long enough to be seen as lines shine.
+    for v in &mut voxels {
+        let (x, y, z) = (i32::from(v.x), i32::from(v.y), i32::from(v.z));
+        if let Some(&c) = rims.get(&(x, y, z)) {
+            let run = ball(4)
+                .filter(|d| rims.contains_key(&(x + d.0, y + d.1, z + d.2)))
+                .count();
+            if run >= 14 {
+                v.color = c;
+            }
+        }
+    }
     settle(&mut voxels);
     thicken(&mut voxels, n, &full);
     let size = n.map(|v| v as u8);
@@ -379,6 +392,40 @@ fn limb(model: &Model, number: usize) -> Option<Limb> {
         columns: column_bytes(&voxels, size),
         voxels,
     })
+}
+
+/// A voxel is smaller than a pixel: what is to be seen must be wider than
+/// one. Each takes the middle tone of those of its own hue about it, and one
+/// whose hue is rare there the middle of all.
+fn calm(voxels: &mut [Voxel]) {
+    let all: BTreeMap<(i32, i32, i32), u8> = voxels
+        .iter()
+        .map(|v| ((v.x.into(), v.y.into(), v.z.into()), v.color))
+        .collect();
+    for v in voxels.iter_mut() {
+        if v.color >= palette::LAMPS {
+            continue;
+        }
+        let mut near: Vec<u8> = ball(2)
+            .filter(|d| d.0 * d.0 + d.1 * d.1 + d.2 * d.2 <= 6)
+            .filter_map(|d| {
+                all.get(&(
+                    i32::from(v.x) + d.0,
+                    i32::from(v.y) + d.1,
+                    i32::from(v.z) + d.2,
+                ))
+            })
+            .copied()
+            .filter(|&c| c < palette::LAMPS)
+            .collect();
+        let hue = v.color / 16;
+        let kin = near.iter().filter(|&&c| c / 16 == hue).count();
+        if 5 * kin >= near.len() {
+            near.retain(|c| c / 16 == hue);
+        }
+        near.sort_by(|a, b| palette::light(*a).total_cmp(&palette::light(*b)));
+        v.color = near[near.len() / 2];
+    }
 }
 
 /// Gives a speck that no neighbour comes near in brightness the tone of the
