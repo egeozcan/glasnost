@@ -2056,7 +2056,7 @@ fn power(name: &str) -> (Star, Shot) {
                 mat(0.18, 0.31, 0.28),
             );
             m.rod(V(0.0, 0.0, 0.84), V(0.0, 0.0, 0.94), 0.32, BRASS);
-            let d = V(0.10, -0.80, 0.55).unit();
+            let d = V(0.66, -0.52, 0.50).unit();
             let c = V(0.0, 0.0, 1.05);
             m.ball(c, V(0.24, 0.24, 0.24), BRASS);
             for (a, b, r0, r1) in [
@@ -2080,9 +2080,10 @@ fn power(name: &str) -> (Star, Shot) {
             );
             s.sky = Sky::Verdigris;
             s.skyline = Skyline::Ruins;
-            s.bearing = -0.25;
-            s.height = -0.04;
-            s.tight = 0.84;
+            s.bearing = 0.20;
+            s.height = -0.12;
+            s.tight = 0.98;
+            s.flares = vec![(0.62, 0.34, 0.30, [0.25, 1.0, 0.20])];
         }
     }
     (

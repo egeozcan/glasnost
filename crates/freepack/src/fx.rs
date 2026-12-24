@@ -52,7 +52,9 @@ fn paint(w: i32, h: i32, f: impl Fn(f32, f32) -> Option<Dot>) -> Picture {
 /// The threshold, from 0 to 1, of an ordered screen of four by four dots.
 fn screen(x: i32, y: i32) -> f32 {
     const DOTS: [[u8; 4]; 4] = [[0, 8, 2, 10], [12, 4, 14, 6], [3, 11, 1, 9], [15, 7, 13, 5]];
-    f32::from(DOTS[(y & 3) as usize][(x & 3) as usize]) / 16.0
+    // Shaken a little, so that it never shows as a grid.
+    let dot = f32::from(DOTS[(y & 3) as usize][(x & 3) as usize]) / 16.0;
+    (0.55 * dot + 0.45 * noise(x, y, 515)).clamp(0.0, 0.94)
 }
 
 /// Two layers of moving noise.

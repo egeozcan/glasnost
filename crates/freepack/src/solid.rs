@@ -680,6 +680,17 @@ impl Model {
         out
     }
 
+    /// With about the share `k` of its lamps gone out.
+    pub fn doused(&self, k: f32, seed: i32) -> Model {
+        let mut out = self.clone();
+        for (i, (_, m)) in out.parts.iter_mut().enumerate() {
+            if m.glow && noise(i as i32, 7, seed) < k {
+                *m = mat(0.055, 0.055, 0.065).metal(0.5);
+            }
+        }
+        out
+    }
+
     /// Lets go what the breaks left without a hold.
     fn settle(&mut self) {
         let Some((lo, hi)) = self.bounds() else {

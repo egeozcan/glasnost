@@ -905,23 +905,24 @@ fn figure(id: &str, pose: Pose) -> Model {
                     BRASS,
                 );
             }
-            g.rod(v(-0.20, 0.0, 0.46), v(-0.20, 0.0, 0.82), 0.110, PATINA);
+            g.rod(v(-0.20, 0.0, 0.46), v(-0.20, 0.0, 0.82), 0.118, SAFETY);
+            g.rod(v(-0.20, 0.0, 0.60), v(-0.20, 0.0, 0.67), 0.124, GUNMETAL);
             let (_, l) = g.arms(0.054, OCHRE, SOOT);
             // A chest of grafts and vials in the left hand.
             let c = l + v(0.02, 0.05, -0.20);
             g.slab(
                 c - v(0.0, 0.0, 0.09),
                 c + v(0.0, 0.0, 0.09),
-                (0.17, 0.075),
-                (0.17, 0.075),
-                PATINA,
+                (0.19, 0.085),
+                (0.19, 0.085),
+                SAFETY,
             );
             g.slab(
                 c - v(0.0, 0.0, 0.02),
                 c + v(0.0, 0.0, 0.03),
-                (0.18, 0.082),
-                (0.18, 0.082),
-                SAP,
+                (0.195, 0.092),
+                (0.195, 0.092),
+                GUNMETAL,
             );
             let wave = if raised { 0.10 } else { 0.0 };
             for s in [-1.0, 1.0] {

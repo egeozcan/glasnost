@@ -66,6 +66,8 @@ const BRASS: Mat = mat(0.40, 0.31, 0.16).metal(0.9);
 const JOINT: Mat = mat(0.21, 0.18, 0.135).metal(0.7);
 /// Ground steel, for points.
 const BONE: Mat = mat(0.30, 0.285, 0.24).metal(0.3);
+/// Bare zinc, for the machines that look at the sky.
+const PALE: Mat = mat(0.47, 0.48, 0.41).with(Pattern::Hull(0.30)).metal(0.7);
 const COPPER: Mat = mat(0.37, 0.215, 0.13).metal(1.0);
 const SAP: Mat = glow(0.45, 1.0, 0.30);
 
@@ -113,7 +115,7 @@ pub fn craft(id: &str) -> Craft {
         "MEHALO" => 1.0,
         "MELENS" | "MEBARGE" => 1.22,
         "MESKIFF" => 1.12,
-        "VCTHORN" => 0.78,
+        "VCTHORN" => 0.96,
         "VCBEHEM" => 0.88,
         "VCBEETLE" | "VCLOUSE" => 1.22,
         // The Combine's iron is black beside the fire in it.
@@ -2250,17 +2252,18 @@ fn kiln(id: &str) -> Craft {
 /// it at `hip`, stand at `foot`, and the hip is `h` high. Neighbours step
 /// in turn.
 fn legs(at: &[f32], hip: f32, foot: f32, h: f32, r: f32) -> Vec<Section> {
-    legs_in(at, hip, foot, h, r, [PATINA, GUNMETAL])
+    legs_in(at, hip, foot, h, r, [PATINA, GUNMETAL, COPPER])
 }
 
-/// The same with thighs and shins of the materials given.
+/// The same with thighs, shins and greaves of the materials given, so that
+/// each walker has a colour of its own in a crowd.
 fn legs_in(
     at: &[f32],
     hip: f32,
     foot: f32,
     h: f32,
     r: f32,
-    [thigh, shin]: [Mat; 2],
+    [thigh, shin, greave]: [Mat; 3],
 ) -> Vec<Section> {
     let mut out = Vec::new();
     for s in SIDES {
@@ -2292,13 +2295,13 @@ fn legs_in(
                     );
                 }
                 m.cone(knee, toe, r * 1.34, r * 0.96, shin);
-                // A copper greave on it.
+                // A greave on it.
                 m.cone(
                     knee + (toe - knee).times(0.22),
                     knee + (toe - knee).times(0.60),
                     r * 1.44,
                     r * 1.26,
-                    COPPER,
+                    greave,
                 );
                 let mid = (knee + toe).times(0.5);
                 m.rod(
@@ -2469,7 +2472,14 @@ fn choir(id: &str) -> Craft {
             let m = m.at(V(0.0, 0.0, 0.14));
             return walker(
                 m,
-                legs_in(&[-0.40, 0.24], 0.22, 0.56, 0.40, 0.054, [COPPER, COPPER]),
+                legs_in(
+                    &[-0.40, 0.24],
+                    0.22,
+                    0.56,
+                    0.40,
+                    0.054,
+                    [COPPER, COPPER, COPPER],
+                ),
                 None,
             );
         }
@@ -2526,8 +2536,8 @@ fn choir(id: &str) -> Craft {
                     0.13,
                     0.64,
                     0.19,
-                    0.030,
-                    [JOINT, GUNMETAL],
+                    0.038,
+                    [BONE, GUNMETAL, BONE],
                 ),
                 None,
             );
@@ -2617,7 +2627,14 @@ fn choir(id: &str) -> Craft {
             return walker(
                 m,
                 // Four pillars, thick as gun barrels.
-                legs_in(&[-0.36, 0.14], 0.46, 0.76, 0.22, 0.092, [PATINA, GUNMETAL]),
+                legs_in(
+                    &[-0.36, 0.14],
+                    0.46,
+                    0.76,
+                    0.22,
+                    0.092,
+                    [PATINA, GUNMETAL, MOSS],
+                ),
                 Some(t),
             );
         }
@@ -2640,7 +2657,7 @@ fn choir(id: &str) -> Craft {
                 t.slab(
                     V(-0.18, 0.225 * s - 0.018, 0.36),
                     V(0.34, 0.036, 0.20),
-                    COPPER.with(Pattern::Ribs(0.07)),
+                    PALE,
                 );
             }
             tank(&mut t, V(-0.24, -0.15, 0.44), V(-0.24, 0.15, 0.44), 0.065);
@@ -2664,7 +2681,14 @@ fn choir(id: &str) -> Craft {
             }
             return walker(
                 m,
-                legs_in(&[-0.18, 0.18], 0.20, 0.44, 0.26, 0.046, [COPPER, GUNMETAL]),
+                legs_in(
+                    &[-0.18, 0.18],
+                    0.20,
+                    0.44,
+                    0.26,
+                    0.050,
+                    [PALE, GUNMETAL, PALE],
+                ),
                 Some(t),
             );
         }
@@ -2681,11 +2705,11 @@ fn choir(id: &str) -> Craft {
                 V(-0.58, -0.23, 0.11),
                 V(1.16, 0.46, 0.11),
                 [0.06, 0.18, 0.04, 0.04],
-                PATINA,
+                COPPER.dim(0.80),
             );
             // The coil: copper pipe wound flat on each side of a drum.
             let c = V(-0.10, 0.0, 0.52);
-            m.rod(V(-0.10, -0.24, 0.52), V(-0.10, 0.24, 0.52), 0.33, MOSS);
+            m.rod(V(-0.10, -0.24, 0.52), V(-0.10, 0.24, 0.52), 0.33, JOINT);
             // Whorls on the rim show from ahead as well.
             for y in [-0.20, -0.11, 0.11, 0.20] {
                 ring(&mut m, V(-0.10, y, 0.52), (X, Z), 0.335, 0.036, COPPER);
@@ -2729,7 +2753,7 @@ fn choir(id: &str) -> Craft {
             m.rod(p(0.590), p(0.604), 0.140, PIT);
             m.rod(p(0.595), p(0.608), 0.070, SAP);
             // The driver's hood with its lamps on stalks.
-            m.ball(V(0.46, 0.0, 0.24), V(0.17, 0.16, 0.13), MOSS);
+            m.ball(V(0.46, 0.0, 0.24), V(0.17, 0.16, 0.13), COPPER);
             m.taper(
                 V(0.40, -0.12, 0.30),
                 V(0.18, 0.24, 0.05),
