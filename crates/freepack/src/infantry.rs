@@ -47,7 +47,7 @@ const PATINA_PALE: Mat = mat(0.36, 0.52, 0.45).metal(0.5);
 const WOOD: Mat = soft(0.36, 0.21, 0.12);
 const SOOT: Mat = soft(0.11, 0.10, 0.10);
 /// The Foreman's sheepskin.
-const SHEEP: Mat = soft(0.66, 0.59, 0.46);
+const SHEEP: Mat = soft(0.33, 0.285, 0.26);
 /// Worn boots and grimy trousers, light enough to show a stride.
 const BOOT: Mat = soft(0.24, 0.20, 0.17);
 const SOOTY: Mat = soft(0.40, 0.35, 0.31);
@@ -832,12 +832,13 @@ fn figure(id: &str, pose: Pose) -> Model {
                 (0.025, 0.05),
                 BRASS,
             );
+            // A furnace door glows in the breastplate.
             g.slab(
-                v(0.158, 0.0, 0.60),
-                v(0.162, 0.0, 0.80),
-                (0.012, 0.012),
-                (0.012, 0.012),
-                SOOT,
+                v(0.185, 0.0, 0.63),
+                v(0.190, 0.0, 0.73),
+                (0.020, 0.062),
+                (0.020, 0.062),
+                EMBER,
             );
             g.ball(v(0.03, 0.0, 0.955), 0.118, SKIN);
             g.ball(v(0.07, 0.0, 0.90), 0.075, soft(0.16, 0.11, 0.08));
@@ -1089,16 +1090,16 @@ fn figure(id: &str, pose: Pose) -> Model {
         "CVMAN" | "CVWOMAN" | "CVWORK" => {
             let (top, legs, hair) = match id {
                 "CVMAN" => (
-                    soft(0.60, 0.56, 0.47),
-                    soft(0.28, 0.24, 0.20),
+                    soft(0.30, 0.36, 0.45),
+                    soft(0.20, 0.22, 0.27),
                     soft(0.18, 0.12, 0.08),
                 ),
                 "CVWOMAN" => (
-                    soft(0.52, 0.38, 0.22),
+                    soft(0.33, 0.38, 0.27),
                     soft(0.18, 0.17, 0.16),
                     soft(0.32, 0.17, 0.09),
                 ),
-                _ => (soft(0.66, 0.62, 0.54), soft(0.33, 0.26, 0.18), OCHRE),
+                _ => (soft(0.70, 0.66, 0.58), soft(0.24, 0.31, 0.42), OCHRE),
             };
             g.legs(0.056, legs, BOOT);
             g.trunk(v(0.0, 0.0, 0.44), v(0.0, 0.0, 0.80), 0.105, 0.130, top);

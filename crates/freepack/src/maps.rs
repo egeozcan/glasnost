@@ -288,10 +288,10 @@ impl Plan {
             // Two waves over each other, so that no pool shows the grid
             // that either is drawn on.
             Water::Pools => {
-                0.62 * self.even(x, y, 9.0, 12) + 0.38 * self.even(x, y, 5.3, 14) + 0.27 * cove
+                0.62 * self.even(x, y, 9.0, 12) + 0.38 * self.even(x, y, 5.3, 14) + 0.40 * cove
                     > 0.61
             }
-            Water::Lake => (a * a * 1.3 + b * b * 1.3).sqrt() + 0.34 * n + 0.13 * cove < 0.34,
+            Water::Lake => (a * a * 1.3 + b * b * 1.3).sqrt() + 0.34 * n + 0.22 * cove < 0.34,
             Water::River => {
                 // It runs down the middle, leaving three dry crossings.
                 let bank = (a - 0.45 * b * (1.0 - b.abs())).abs() + 0.10 * n + 0.07 * cove;
@@ -299,7 +299,7 @@ impl Plan {
                 bank < 0.10 && !ford
             }
             Water::Coast => {
-                b.abs() + 0.18 * n + 0.10 * cove > 0.86
+                b.abs() + 0.24 * n + 0.18 * cove > 0.86
                     || (a.abs() < 0.16 + 0.2 * n + 0.08 * cove && b.abs() > 0.60)
             }
         }
@@ -608,7 +608,11 @@ impl Field {
                     Ground::Green
                 } else if e(6.0, 31) > 0.62 {
                     // In the city, wear stops where laid ground begins.
-                    Ground::Rough
+                    if e(6.0, 31) > 0.72 {
+                        Ground::Rough
+                    } else {
+                        Ground::Clear
+                    }
                 } else {
                     Ground::Clear
                 };

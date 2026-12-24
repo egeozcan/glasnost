@@ -624,7 +624,7 @@ fn plates(p: V, n: V, u: f32) -> (V, f32) {
     }
     // Water runs down from the upper seam and leaves its mark.
     let drip = smooth(wide / (0.8 * u) + 200.0, 7.5, 16);
-    let run = (drip - 0.55).max(0.0) * 1.7 * (y / s) * f32::from(u8::from(n.2.abs() < 0.72));
+    let run = (drip - 0.62).max(0.0) * 0.7 * (y / s) * f32::from(u8::from(n.2.abs() < 0.72));
     // Here and there the paint is scratched to the metal.
     let scar = smooth(wide / (2.2 * u) + 90.0, y / (0.7 * u) + 90.0, 17);
     let scar = if scar > 0.86 { 1.45 } else { 1.0 };
@@ -1977,31 +1977,31 @@ fn vehicle_shot(id: &str, style: Style, role: usize) -> Shot {
     // Each has its own angle: what marks it in the field fills the frame.
     let angle = match id {
         "MEFOUND" => (-0.60, 0.04, 1.10),
-        "MEGLEAN" => (0.66, 0.16, 0.90),
-        "MESKIFF" => (0.44, 0.10, 1.16),
+        "MEGLEAN" => (0.70, 0.06, 1.0),
+        "MESKIFF" => (0.60, 0.08, 1.02),
         "MEHALO" => (0.52, 0.04, 1.06),
         "MEVIGIL" => (0.50, 0.02, 0.98),
         "MELENS" => (-0.44, 0.02, 1.0),
         "MEBARGE" => (-0.50, -0.06, 1.06),
-        "MEKEEL" => (0.30, -0.08, 1.22),
+        "MEKEEL" => (0.44, 0.0, 1.10),
         "MESPIRE" => (0.40, -0.06, 1.06),
-        "KIWORKS" => (0.50, -0.05, 1.16),
-        "KIHAUL" => (0.62, 0.12, 1.0),
+        "KIWORKS" => (0.78, -0.04, 0.96),
+        "KIHAUL" => (0.62, 0.02, 1.04),
         "KIRIVET" => (0.40, -0.06, 1.30),
         "KIANVIL" => (0.46, -0.005, 1.14),
         "KIRATTLE" => (-1.05, 0.0, 1.10),
         "KITHUMP" => (-0.56, 0.05, 1.0),
-        "KICRATE" => (0.50, 0.14, 1.04),
+        "KICRATE" => (0.72, 0.10, 1.0),
         "KITUG" => (0.52, 0.02, 1.12),
-        "KIDREAD" => (0.22, -0.08, 1.16),
-        "VCMOTHER" => (-0.48, 0.0, 0.94),
-        "VCGRAZE" => (0.80, 0.02, 1.0),
-        "VCBEETLE" => (0.34, 0.16, 1.0),
-        "VCBEHEM" => (0.14, 0.24, 1.02),
-        "VCTHORN" => (-0.42, 0.02, 1.0),
-        "VCSNAIL" => (0.55, 0.02, 1.0),
+        "KIDREAD" => (0.46, -0.04, 1.02),
+        "VCMOTHER" => (-0.70, -0.04, 0.98),
+        "VCGRAZE" => (0.95, 0.14, 1.02),
+        "VCBEETLE" => (0.40, 0.30, 1.14),
+        "VCBEHEM" => (0.24, 0.18, 1.10),
+        "VCTHORN" => (-0.42, 0.02, 1.16),
+        "VCSNAIL" => (0.86, 0.02, 1.0),
         "VCLOUSE" => (-0.95, 0.10, 1.0),
-        "VCEEL" => (0.34, 0.06, 1.12),
+        "VCEEL" => (0.56, 0.04, 0.94),
         "VCKRAKEN" => (0.52, 0.06, 1.06),
         _ => (s.bearing, s.height, s.tight),
     };
@@ -2032,7 +2032,10 @@ fn vehicle_shot(id: &str, style: Style, role: usize) -> Shot {
             s.sky = Sky::Dawn;
             s.skyline = Skyline::Works;
         }
-        "VCBEHEM" => (s.sky, s.skyline) = (Sky::Dawn, Skyline::None),
+        "VCBEHEM" => {
+            (s.sky, s.skyline) = (Sky::Dusk, Skyline::None);
+            s.blasts.clear();
+        }
         "KIRIVET" => {
             s.sky = Sky::Storm;
             s.skyline = Skyline::Works;
@@ -2057,8 +2060,12 @@ fn vehicle_shot(id: &str, style: Style, role: usize) -> Shot {
             s.sky = Sky::Dawn;
         }
         "VCMOTHER" => s.sky = Sky::Dusk,
-        "VCMOTH" => s.sky = Sky::Dawn,
+        "VCMOTH" => {
+            s.sky = Sky::Dawn;
+            (s.bearing, s.height, s.tight) = (0.50, 0.44, 1.06);
+        }
         "KIBOMB" => (s.bearing, s.height, s.roll) = (0.22, 0.30, 0.20),
+        "MESWIFT" => (s.bearing, s.height, s.tight) = (0.62, 0.30, 1.08),
         _ => {}
     }
     if s.floor != Floor::None && s.skyline != Skyline::Smoke {

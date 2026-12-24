@@ -525,7 +525,7 @@ fn acid(r: f32, frames: usize, seed: i32) -> Vec<Picture> {
                     let (high, deep) = (get(x, y), wet[(y * w + x) as usize]);
                     // It soaks away into the ground at its rim.
                     // and where it is thin one sees through it.
-                    if high <= 0.0 || deep < 0.02 + 0.20 * screen(x + 512, y + 512) {
+                    if high <= 0.0 || deep < 0.02 + 0.10 * screen(x + 512, y + 512) {
                         continue;
                     }
                     let n = V(
@@ -851,7 +851,7 @@ fn plasma(r: f32, frames: usize, (hot, cold, lamp): (Ramp, Ramp, u8), seed: i32)
             let mut puffs = vec![Puff {
                 at: V(0.0, 0.0, 0.0),
                 r: r * (0.34 + 0.22 * open) * (1.0 - 0.4 * t),
-                heat: 2.0 - 1.6 * t,
+                heat: 2.2 - 1.5 * t,
             }];
             // Tongues of it lash out to all sides.
             for i in 0..n {
@@ -867,14 +867,14 @@ fn plasma(r: f32, frames: usize, (hot, cold, lamp): (Ramp, Ramp, u8), seed: i32)
                             r * 0.6 * a.sin() * far * u,
                         ),
                         r: r * (0.27 - 0.065 * k as f32) * (1.0 - 0.30 * t),
-                        heat: 1.40 - 1.35 * t - 0.14 * k as f32 + 0.35 * (q(3) - 0.5),
+                        heat: 1.55 - 1.10 * t - 0.14 * k as f32 + 0.35 * (q(3) - 0.5),
                     });
                 }
             }
             // Smoke that is only lit by it hangs about the whole.
-            for i in 0..9 {
+            for i in 0..5 {
                 let q = |k: i32| noise(i, k, seed + 9);
-                let a = (i as f32 + q(1)) / 9.0 * TAU;
+                let a = (i as f32 + q(1)) / 5.0 * TAU;
                 let far = r * (0.40 + 0.40 * q(2)) * open;
                 puffs.push(Puff {
                     at: V(a.cos() * far, 0.66 * a.sin() * far - 0.3 * r * t, -0.2 * r),
@@ -882,7 +882,7 @@ fn plasma(r: f32, frames: usize, (hot, cold, lamp): (Ramp, Ramp, u8), seed: i32)
                     heat: 0.46 - 0.9 * t,
                 });
             }
-            let thin = 0.22 + 0.95 * t;
+            let thin = 0.12 + 1.10 * t * t;
             let mut p = billow((size, size), &puffs, (cold, hot), thin, seed + 5);
             let mid = size as f32 / 2.0;
             for i in 0..n {
@@ -899,6 +899,10 @@ fn plasma(r: f32, frames: usize, (hot, cold, lamp): (Ramp, Ramp, u8), seed: i32)
                     }
                     let far = r * (0.6 + 0.7 * q(2)) * (1.0 - (1.0 - u).powi(2));
                     let drop = r * 0.8 * u * u * (0.5 + q(3));
+                    if far < 0.55 * r {
+                        continue;
+                    }
+
                     let c = [LAMPS, LAMPS + lamp, hot.at(8)][k];
                     p.set(
                         (mid + a.cos() * far) as i32,
@@ -1119,6 +1123,22 @@ fn dome(r: f32, frames: usize, ramp: Ramp, lamp: u8) -> Vec<Picture> {
                     + 0.10 * (pulse - 0.5)
                     + 0.55 * (haze - 0.5);
                 let hot = lines + 0.45 * wave * haze + 0.3 * foot;
+                // One sees through it but for its rim, its joints and where
+                // the light lies: every other dot, or one in four, is glass.
+                let body = (1.5 * rim)
+                    .max(1.3 * lines)
+                    .max(0.8 * wave)
+                    .max(0.9 * foot)
+                    .max(1.2 * gleam);
+                let (i, j) = ((x + 4096.0) as i32, (y + 4096.0) as i32);
+                let shown = match body {
+                    b if b > 0.62 => true,
+                    b if b > 0.26 => (i + j) % 2 == 0,
+                    _ => i % 2 == 0 && j % 2 == 0,
+                };
+                if !shown {
+                    return None;
+                }
                 if slag && hot > 0.42 {
                     return Some(Dot::Ray(Ramp::Fire, 0.9 * hot - 0.10));
                 }
@@ -1175,7 +1195,7 @@ fn billow(
         if s.cover < 0.46 + 0.50 * dot {
             continue;
         }
-        let tone = (0.02 + 0.86 * s.light.powf(1.15)).clamp(0.0, 1.0);
+        let tone = (0.02 + 0.74 * s.light.powf(1.25)).clamp(0.0, 1.0);
         let c = if s.fire < 0.06 {
             cold.at((tone * 15.0 + 0.5 + 0.7 * dot) as i32)
         } else {
@@ -1254,7 +1274,7 @@ fn mushroom(frames: usize) -> Vec<Picture> {
                     let z = tall + tube * 0.80 * b.sin();
                     let r = wide * (0.24 + 0.14 * q(3));
                     // Its under side is still alight.
-                    let heat = 1.12 - 1.05 * cool - 0.22 * b.sin() + 0.25 * (q(4) - 0.5);
+                    let heat = 1.16 - 0.92 * cool - 0.34 * b.sin() + 0.25 * (q(4) - 0.5);
                     add(a.cos() * out, a.sin() * out, z, r, heat);
                 }
             }
@@ -1294,11 +1314,11 @@ fn mushroom(frames: usize) -> Vec<Picture> {
                     a.cos() * out,
                     a.sin() * out,
                     2.0 + 7.0 * up * q(3),
-                    (10.0 + 13.0 * up) * (0.65 + 0.6 * q(4)),
+                    (13.0 + 18.0 * up) * (0.65 + 0.6 * q(4)),
                     0.80 - 1.6 * cool,
                 );
             }
-            let thin = ((t - 0.70) / 0.30).max(0.0);
+            let thin = 0.62 * ((t - 0.62) / 0.38).max(0.0);
             let mut p = billow((296, 400), &puffs, (Ramp::Concrete, Ramp::Fire), thin, 71);
             if t < 0.09 {
                 // The first light shines past everything.

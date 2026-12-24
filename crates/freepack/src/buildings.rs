@@ -2440,12 +2440,12 @@ pub enum Civil {
 
 /// The buildings of a town that come in a second kind, with the tint of it.
 const TWINS: [(Civil, [f32; 3]); 6] = [
-    (Civil::Flats, [0.78, 0.88, 1.02]),
-    (Civil::Tower, [1.30, 1.06, 0.80]),
-    (Civil::Shop, [1.20, 0.86, 0.72]),
-    (Civil::Hotel, [0.80, 1.04, 0.92]),
-    (Civil::Store, [0.82, 0.94, 1.18]),
-    (Civil::Terrace, [1.22, 0.96, 0.78]),
+    (Civil::Flats, [1.12, 1.16, 1.20]),
+    (Civil::Tower, [1.12, 1.06, 0.98]),
+    (Civil::Shop, [0.92, 1.00, 1.10]),
+    (Civil::Hotel, [1.04, 0.94, 0.86]),
+    (Civil::Store, [1.12, 1.02, 0.92]),
+    (Civil::Terrace, [1.06, 1.02, 0.96]),
 ];
 
 /// Roof furniture on a flat roof at `at`: ventilators, ducts, a tank, a
@@ -2843,7 +2843,7 @@ impl Civil {
             }
             Civil::Cinema => {
                 m.slab(V(0.05, 0.05, 0.0), V(1.9, 1.9, 0.04), paving);
-                let wall = mat(0.62, 0.36, 0.30).with(Pattern::Bricks(0.07));
+                let wall = mat(0.60, 0.56, 0.50).with(Pattern::Bricks(0.07));
                 // A long barrel-roofed hall behind a stepped front.
                 m.slab(V(0.15, 0.30, 0.04), V(1.20, 1.40, 0.78), wall);
                 m.cone(
@@ -2911,7 +2911,7 @@ impl Civil {
                         V(0.15, y, 0.90),
                         V(1.42, 0.52, 0.30),
                         [0.0, 0.0, 0.25, 0.25],
-                        mat(0.26, 0.44, 0.38).with(Pattern::Ribs(0.10)),
+                        mat(0.40, 0.42, 0.44).with(Pattern::Ribs(0.10)),
                     );
                 }
                 for y in [0.32, 0.84, 1.36] {

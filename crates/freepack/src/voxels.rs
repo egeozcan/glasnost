@@ -323,8 +323,8 @@ fn limb(model: &Model, number: usize) -> Option<Limb> {
                 };
             // Panels meet in dark joints across it.
             let joint = (p.0 * 2.9 + 0.35).rem_euclid(1.0) < 0.13 && nn.0.abs() < 0.8;
-            let bare = if joint { 0.62 } else { 1.0 };
-            palette::house((0.38 + 0.42 * worn + gloss) * tone.powf(1.45) * bare)
+            let bare = if joint { 0.50 } else { 1.0 };
+            palette::house((0.24 + 0.40 * worn + 1.25 * gloss) * tone.powf(1.5) * bare)
         } else if m.glow {
             // White-hot above, cooler toward the rim and below.
             // Lift fire under a hull flickers from white to nearly out.

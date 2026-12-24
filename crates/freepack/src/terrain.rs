@@ -283,39 +283,25 @@ impl Theater {
                 scale([0.42, 0.39, 0.35], 0.97 + 0.65 * g + 0.2 * own(6, 1))
             }
             (Theater::NewUrban, Sand) => {
-                // Brick paving.
-                let row = (v * 8.0).floor();
-                let seam = (v * 8.0).rem_euclid(1.0) < 0.16
-                    || (u * 4.0 + row * 0.5).rem_euclid(1.0) < 0.09;
-                let column = (u * 4.0 + row * 0.5).floor() as i32;
-                let brick = noise(column, row as i32, 57 + k);
-                let deep = inside(u, v);
-                // Each variant wears its own way: bricks are gone from a
-                // hole, moss fills the joints, or slabs mend a corner.
+                // A car park: tarmac paler than the street, painted bays.
+                let c = scale([0.37, 0.365, 0.36], 1.0 + 0.30 * g + 0.22 * own(3, 8));
                 let (x, y) = (u - 0.5, v - 0.5);
-                let hole = (x * x + y * y).sqrt() + 0.24 * (brick - 0.5) < 0.24;
-                match k {
-                    1 | 5 if hole && deep > 0.4 => {
-                        return scale(
-                            [0.36, 0.30, 0.23],
-                            0.86 + 1.1 * g + if seam { 0.0 } else { 0.10 * brick },
-                        );
+                let drop = (x * x + 1.4 * y * y).sqrt() + 0.10 * (wrap(u, v, 6, 57 + k) - 0.5);
+                let c = match k {
+                    // Oil has dripped in some bays, others are patched.
+                    1 | 5 if (x + 0.22).hypot(y) < 0.10 + 0.05 * wrap(u, v, 7, 59) => {
+                        scale(c, 0.62)
                     }
-                    3 if x.max(y) < 0.24 && x.min(y) > -0.24 => {
-                        return scale([0.46, 0.45, 0.42], slabs(u, v, 4, 0.03) + 0.4 * g);
-                    }
-                    _ => {}
-                }
-                let c = mix([0.47, 0.34, 0.27], [0.42, 0.36, 0.32], 1.6 * brick - 0.5);
-                if seam {
-                    let moss = k % 3 == 2 && wrap(u, v, 4, 58 + k) > 0.55;
-                    if moss {
-                        [0.27, 0.31, 0.17]
-                    } else {
-                        scale(c, 0.72)
-                    }
+                    3 if x.max(y) < 0.24 && x.min(y) > -0.24 => scale(c, 0.80),
+                    6 if (0.10..0.13).contains(&drop) => scale(c, 0.76),
+                    _ => c,
+                };
+                let line = (u * 2.0 + 0.04).rem_euclid(1.0) < 0.085 && (0.10..0.92).contains(&v)
+                    || (0.10..0.135).contains(&v);
+                if line && wrap(u, v, 12, 58 + k) > 0.30 {
+                    mix(c, [0.86, 0.85, 0.80], 0.72)
                 } else {
-                    scale(c, 0.86 + 0.24 * brick + 0.6 * g + 0.4 * own(3, 8))
+                    c
                 }
             }
             (Theater::NewUrban, Green) => {
@@ -1089,8 +1075,22 @@ pub fn tiles(th: Theater, banks: &[Bank]) -> Vec<(String, Vec<u8>)> {
                             mix(b, bed, 0.5 * (1.0 - slab / 0.12) + 0.6 * n)
                         }
                     } else if hard {
+                        // A broken white line along the far side of a lane.
+                        let lane = match m {
+                            1 => Some((1.0 - v, u)),
+                            4 => Some((v, u)),
+                            2 => Some((u, v)),
+                            8 => Some((1.0 - u, v)),
+                            _ => None,
+                        };
+                        let dash = th == Theater::NewUrban
+                            && lane.is_some_and(|(d, l)| {
+                                d < 0.028 && (0.18..0.70).contains(&l) && wrap(u, v, 14, 61) > 0.24
+                            });
                         if near < 0.03 {
                             a
+                        } else if dash {
+                            mix(b, [0.88, 0.87, 0.80], 0.80)
                         } else if near < 0.05 || (0.115..0.14).contains(&near) {
                             // The gutters beside it.
                             scale(b, 0.66)
@@ -1338,14 +1338,14 @@ pub fn tiles(th: Theater, banks: &[Bank]) -> Vec<(String, Vec<u8>)> {
                 }
             }
             if f > 0.62 {
-                let shallow = mix(water, [0.45, 0.72, 0.72], 0.50);
+                let shallow = mix(water, [0.50, 0.78, 0.76], 0.62);
                 let c = mix(shallow, water, (f - 0.62) * 2.65);
                 let shade = (-sunny).max(0.0) * (1.0 - (f - 0.62) / 0.14).clamp(0.0, 1.0);
                 let c = scale(c, 1.0 - 0.45 * shade);
                 // A second line of foam rides in behind the first.
                 let line = f + 0.10 * (wrap(u, v, 6, 96) - 0.5);
-                if (0.735..0.765).contains(&line) && wrap(u, v, 7, 99) > 0.50 {
-                    mix(foam, c, 0.55)
+                if (0.735..0.775).contains(&line) && wrap(u, v, 7, 99) > 0.42 {
+                    mix(foam, c, 0.42)
                 } else {
                     c
                 }
@@ -1898,15 +1898,15 @@ pub fn rock(th: Theater, i: usize) -> Model {
 pub fn lode() -> Model {
     let mut m = Model::new();
     let stone = soft(0.34, 0.27, 0.21).with(Pattern::Mottle(0.10));
-    let raw = mat(0.78, 0.58, 0.18).metal(0.9);
-    m.cone(V(0.0, 0.0, 0.0), V(0.0, 0.0, 0.22), 0.46, 0.30, stone);
+    let raw = mat(0.60, 0.47, 0.08).metal(0.75);
+    m.cone(V(0.0, 0.0, 0.0), V(0.0, 0.0, 0.18), 0.44, 0.30, stone);
     for i in 0..9 {
         let q = |k: i32| noise(i, k, 611);
         let a = (i as f32 + 0.5 * q(1)) * TAU / 9.0;
         let d = V(a.cos(), a.sin(), 0.0);
-        let tall = 0.16 + 0.24 * q(2);
+        let tall = 0.09 + 0.10 * q(2);
         m.boulder(
-            d.times(0.32) + V(0.0, 0.0, 0.16),
+            d.times(0.36) + V(0.0, 0.0, 0.08),
             V(0.13, 0.13, tall),
             620 + i,
             stone,
@@ -1917,24 +1917,24 @@ pub fn lode() -> Model {
             m.boulder(foot, V(0.10, 0.10, 0.12 + 0.10 * q(3)), 640 + i, raw);
         }
     }
-    // Out of its mouth stands a sheaf of square crystals.
+    // Out of its mouth stands a sheaf of square crystals, polished above.
     for i in 0..7 {
         let q = |k: i32| noise(i, k, 667);
         let a = i as f32 * TAU / 6.0;
-        let lean = if i == 6 { 0.0 } else { 0.32 };
+        let lean = if i == 6 { 0.0 } else { 0.34 };
         let up = V(lean * a.cos(), lean * a.sin(), 1.0).unit();
-        let foot = V(0.55 * lean * a.cos(), 0.55 * lean * a.sin(), 0.10);
+        let foot = V(0.62 * lean * a.cos(), 0.62 * lean * a.sin(), 0.10);
         let u = V(-a.sin(), a.cos(), 0.0);
-        let w = 0.055 + 0.035 * q(1);
+        let w = 0.085 + 0.045 * q(1);
+        let tip = foot + up.times(0.26 + 0.24 * q(2) + if i == 6 { 0.26 } else { 0.0 });
+        let v = up.cross(u);
+        m.block((foot, tip), (u, v), (w, w), (w, w), raw);
         m.block(
-            (
-                foot,
-                foot + up.times(0.34 + 0.22 * q(2) + if i == 6 { 0.16 } else { 0.0 }),
-            ),
-            (u, up.cross(u)),
-            (w, w),
-            (w * 0.9, w * 0.9),
-            raw,
+            (tip, tip + up.times(0.02)),
+            (u, v),
+            (w * 0.86, w * 0.86),
+            (w * 0.80, w * 0.80),
+            mat(0.94, 0.78, 0.24).metal(0.75),
         );
     }
     m
@@ -1973,7 +1973,7 @@ const STAGES: usize = 12;
 /// A cut crystal: a leaning prism with flat faces and a bright point.
 fn gem(r: f32, tone: Mat, turn: f32, lean: f32) -> Model {
     let mut m = Model::new();
-    let h = r * (2.4 + 1.8 * lean);
+    let h = r * (1.8 + 1.1 * lean);
     let w = r * 0.78;
     m.taper(V(-w, -w, 0.0), V(2.0 * w, 2.0 * w, h), [w * 0.18; 4], tone);
     // One face mirrors the sky.
@@ -1982,7 +1982,7 @@ fn gem(r: f32, tone: Mat, turn: f32, lean: f32) -> Model {
         V(w * 0.24, w * 0.9, h * 0.74),
         [0.0, w * 0.10, 0.0, w * 0.25],
         Mat {
-            rgb: tone.rgb.map(|c| (c * 1.5 + 0.22).min(1.0)),
+            rgb: tone.rgb.map(|c| (c * 1.7 + 0.30).min(1.0)),
             ..tone
         },
     );
@@ -2051,27 +2051,52 @@ fn ore(tone: [Mat; 2], sharp: bool, s: usize, k: i32) -> Vec<u8> {
                     m.cone(foot, tip, r * 0.55, r * 0.10, tone[(j as usize + 1) % 2]);
                 }
             } else {
-                // Square crystals grown through each other, as in pyrite.
+                // Square crystals grown through each other, as in pyrite:
+                // they stand upright, big ones behind and low ones before.
+                let turn = q(5) * 1.57;
                 for j in 0..3 + i32::from(q(7) > 0.45) {
                     let p = |a: i32| noise(i * 7 + j, a, 80 + k);
-                    let size = r * if j == 0 { 0.95 } else { 0.55 + 0.30 * p(1) };
+                    let size = r * if j == 0 { 1.0 } else { 0.50 + 0.28 * p(1) };
                     let off = if j == 0 {
-                        V(0.0, 0.0, r * 0.45)
+                        V(0.0, 0.0, size * 0.55)
                     } else {
-                        let d = V(r * 1.15, 0.0, 0.0).yaw(q(5) * TAU + 2.3 * j as f32);
-                        d + V(0.0, 0.0, r * 0.25)
+                        let d = V(r * 1.05, 0.0, 0.0).yaw(q(5) * TAU + 2.3 * j as f32);
+                        d + V(0.0, 0.0, size * 0.45)
                     };
-                    let up = V(0.9 * (p(2) - 0.5), 0.9 * (p(3) - 0.5), 1.0).unit();
-                    let u = V(1.0, 0.0, 0.0).yaw(p(4) * TAU).cross(up).unit();
+                    let up = V(0.36 * (p(2) - 0.5), 0.36 * (p(3) - 0.5), 1.0).unit();
+                    let u = V(1.0, 0.0, 0.0)
+                        .yaw(turn + 0.5 * (p(4) - 0.5))
+                        .cross(up)
+                        .unit();
                     let w = up.cross(u);
                     let c = at + off;
+                    let t = if j == 0 { t } else { tone[j as usize % 2] };
                     m.block(
-                        (c - up.times(size), c + up.times(size)),
+                        (c - up.times(size), c + up.times(size * 0.92)),
                         (u, w),
-                        (size, size),
-                        (size * 0.66, size * 0.66),
-                        if j == 0 { t } else { tone[j as usize % 2] },
+                        (size * 0.92, size * 0.92),
+                        (size * 0.92, size * 0.92),
+                        t,
                     );
+                    // The upper face is polished and catches the sun.
+                    m.block(
+                        (c + up.times(size * 0.90), c + up.times(size * 0.99)),
+                        (u, w),
+                        (size * 0.80, size * 0.80),
+                        (size * 0.74, size * 0.74),
+                        Mat {
+                            rgb: [
+                                (t.rgb[0] * 1.45 + 0.06).min(0.96),
+                                (t.rgb[1] * 1.50 + 0.05).min(0.86),
+                                t.rgb[2] * 1.7,
+                            ],
+                            ..t
+                        },
+                    );
+                    if j == 0 && i < 2 && q(6) > 0.35 {
+                        let edge = c + (up + u + w).times(size * 0.88);
+                        m.ball(edge, V(0.022, 0.022, 0.022), glow(1.0, 0.95, 0.62));
+                    }
                 }
             }
         }
