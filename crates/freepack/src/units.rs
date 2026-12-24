@@ -467,9 +467,9 @@ fn meridian(id: &str) -> Craft {
             }
         }
         "MESKIFF" => {
-            // The scout: a crescent of a hover sled, open to the front, with
-            // the driver in a bubble between its horns.
-            let horn = |a: f32, r: f32, z: f32| V(-0.04 - r * a.cos(), r * a.sin(), z);
+            // The scout: a hover sled like a tuning fork, long, narrow and
+            // open to the front, with the driver between its prongs.
+            let horn = |a: f32, r: f32, z: f32| V(0.02 - 1.62 * r * a.cos(), 0.66 * r * a.sin(), z);
             for s in SIDES {
                 let line = |z: f32, r: f32| {
                     (0..=9)
@@ -478,7 +478,9 @@ fn meridian(id: &str) -> Craft {
                 };
                 limb(&mut m, &line(0.035, 0.43), 0.055, 0.045, CYAN);
                 limb(&mut m, &line(0.095, 0.40), 0.085, 0.060, RUBBER);
-                limb(&mut m, &line(0.170, 0.38), 0.085, 0.058, HOUSE);
+                let deck = line(0.170, 0.38);
+                limb(&mut m, &deck[..5], 0.085, 0.074, GREY);
+                limb(&mut m, &deck[4..], 0.078, 0.058, HOUSE);
                 // Steel straps divide the tube into chambers.
                 for (a, r) in [(0.42, 0.094), (1.05, 0.086), (1.68, 0.077)] {
                     let way = horn(s * (a + 0.07), 0.38, 0.17) - horn(s * (a - 0.07), 0.38, 0.17);

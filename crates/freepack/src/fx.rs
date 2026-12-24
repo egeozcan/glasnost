@@ -991,6 +991,15 @@ fn billow(
             }
         }
     }
+    // The cloud as one mass: its middle and its reach.
+    let whole = puffs.iter().map(|p| p.r * p.r).sum::<f32>().max(1.0);
+    let middle = puffs
+        .iter()
+        .fold(V(0.0, 0.0, 0.0), |a, p| a + p.at.times(p.r * p.r / whole));
+    let reach = puffs
+        .iter()
+        .map(|p| (p.at - middle).len() + 0.6 * p.r)
+        .fold(1.0, f32::max);
     let mean = puffs.iter().map(|p| p.r).sum::<f32>() / puffs.len().max(1) as f32;
     let tear = (0.95 * mean).clamp(4.5, 13.0);
     let here = |x: f32, y: f32| {
@@ -1009,7 +1018,7 @@ fn billow(
         let lump = smooth(dx * k + 40.0, dy * k + 40.0, s) - 0.5
             + 0.42 * (smooth(dx * k * 2.2 + 80.0, dy * k * 2.2 + 80.0, s + 1) - 0.5)
             + 0.14 * (smooth(dx * k * 5.5 + 80.0, dy * k * 5.5 + 80.0, s + 2) - 0.5);
-        let r = p.r * (1.0 + 0.50 * lump);
+        let r = p.r * (1.0 + 0.42 * lump);
         let d = r * r - dx * dx - dy * dy;
         (d > 0.0).then(|| p.at.2 + d.sqrt())
     };
@@ -1100,6 +1109,10 @@ fn billow(
         }
         // Light soaks into smoke and reaches round it.
         let light = ((n.dot(sun) + 0.45) / 1.45).max(0.0).powf(1.2) * (1.0 - 0.36 * shade);
+        // The whole of it has a bright shoulder and a dark side, broader
+        // than any one lump.
+        let broad = (V(x, y, z) - middle).times(1.0 / reach).dot(sun);
+        let light = 0.66 * light + 0.34 * (0.50 + 0.80 * broad).clamp(0.0, 1.0);
         let fire = heat + 0.85 * deep + 0.5 * (wisp - 0.5) - 0.16 * light;
         Some(if fire > 0.98 {
             Dot::Lamp(0)

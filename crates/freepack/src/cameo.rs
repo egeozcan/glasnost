@@ -1724,7 +1724,7 @@ fn vehicle_shot(id: &str, style: Style, role: usize) -> Shot {
         "KITHUMP" => Some((Sky::Inferno, Skyline::Smoke)),
         "KICRATE" => Some((Sky::Storm, Skyline::Ruins)),
         "VCMOTHER" => Some((Sky::Vault, Skyline::None)),
-        "VCBEETLE" => Some((Sky::Dusk, Skyline::Spires)),
+        "VCBEETLE" => Some((Sky::Storm, Skyline::None)),
         "VCBEHEM" => Some((Sky::Verdigris, Skyline::Ruins)),
         "VCTHORN" => Some((Sky::Night, Skyline::Spires)),
         "VCLOUSE" => Some((Sky::Dusk, Skyline::Hills)),
@@ -1743,7 +1743,7 @@ fn vehicle_shot(id: &str, style: Style, role: usize) -> Shot {
         "MEVIGIL" => (-0.62, 0.0, 1.06),
         "MELENS" => (-0.52, 0.01, 1.08),
         "MEBARGE" => (-0.62, 0.06, 1.10),
-        "MEKEEL" => (0.56, 0.20, 1.02),
+        "MEKEEL" => (0.26, 0.05, 1.12),
         "MESPIRE" => (0.50, -0.02, 1.12),
         "KIWORKS" => (0.50, -0.05, 1.16),
         "KIHAUL" => (0.60, 0.16, 1.04),
@@ -2121,6 +2121,91 @@ fn close_up(role: &Role, style: Style, shot: &mut Shot) -> Option<Star> {
     let fire = glow(1.0, 0.55, 0.16);
     let gold = mat(0.62, 0.40, 0.13).metal(1.0);
     match (role, style) {
+        (Role::Gun, Style::Kiln) => {
+            // The gun itself: a barrel like a chimney over a wall of bags.
+            let d = V(0.36, -0.86, 0.36).unit();
+            let foot = V(-0.35, 0.62, 0.78);
+            let at = |k: f32| foot + d.times(k);
+            m.rod(at(-0.35), at(0.55), 0.34, iron.dim(1.25));
+            m.rod(at(0.50), at(0.66), 0.38, HOUSE);
+            m.cone(at(0.60), at(1.75), 0.235, 0.185, iron.dim(1.5));
+            for k in [0.95, 1.28] {
+                m.rod(at(k), at(k + 0.07), 0.25, gold);
+            }
+            m.rod(at(1.70), at(2.02), 0.285, iron.dim(1.25));
+            m.rod(at(2.0), at(2.035), 0.19, iron.dim(0.2));
+            // Its shield, with the slit the crew look through.
+            m.taper(
+                V(-0.55, 0.05, 0.36),
+                V(0.42, 1.15, 0.98),
+                [0.02, 0.24, 0.10, 0.10],
+                HOUSE,
+            );
+            m.slab(V(-0.32, 0.80, 1.02), V(0.32, 0.26, 0.07), iron.dim(0.2));
+            for (y, z) in [(0.22, 0.50), (1.06, 0.50), (0.30, 1.18), (0.96, 1.18)] {
+                m.ball(V(-0.10 - 0.14 * (z - 0.4), y, z), V(0.05, 0.05, 0.05), gold);
+            }
+            let bag = soft(0.42, 0.34, 0.22);
+            for i in 0..14 {
+                let row = i / 7;
+                let y = -1.5 + 0.46 * (i % 7) as f32 + 0.23 * row as f32;
+                m.boulder(
+                    V(0.62 - 0.05 * row as f32, y, 0.10 + 0.24 * row as f32),
+                    V(0.20, 0.26, 0.15),
+                    i * 3,
+                    bag.dim(0.85 + 0.3 * noise(i, 1, 9)),
+                );
+            }
+            (shot.bearing, shot.height, shot.tight) = (0.24, -0.02, 1.0);
+            shot.focus = Some((V(-0.2, -1.35, 0.0), V(0.2, 1.30, 1.95)));
+            shot.sky = Sky::Storm;
+            shot.off = 1.2;
+            shot.blasts = vec![(0.16, 0.16, 0.20, 0.7)];
+            shot.skyline = Skyline::Ruins;
+        }
+        (Role::Barracks, Style::Kiln) => {
+            // A rank falls in before the glowing door.
+            m.slab(V(-1.9, -1.7, 0.0), V(0.4, 3.4, 2.6), brick);
+            m.slab(
+                V(-1.55, -0.75, 0.0),
+                V(0.10, 1.50, 1.75),
+                soft(0.72, 0.22, 0.06),
+            );
+            m.slab(V(-1.55, -1.7, 1.85), V(0.20, 3.4, 0.30), HOUSE);
+            let coat = soft(0.30, 0.21, 0.15);
+            for i in 0..4 {
+                let q = i as f32;
+                let c = V(0.55 - 0.40 * q, 0.95 - 0.66 * q, 0.0);
+                let up = |z: f32| c + V(0.0, 0.0, z);
+                m.taper(
+                    c + V(-0.20, -0.32, 0.0),
+                    V(0.40, 0.64, 0.98),
+                    [0.05, 0.05, 0.10, 0.10],
+                    coat,
+                );
+                m.ball(up(1.18), V(0.155, 0.145, 0.18), soft(0.52, 0.33, 0.23));
+                // A gas mask with round eyes.
+                m.rod(up(1.11), up(1.08) + V(0.22, 0.0, 0.0), 0.075, iron);
+                for s in [-0.065, 0.065] {
+                    m.ball(up(1.215) + V(0.135, s, 0.0), V(0.03, 0.04, 0.04), fire);
+                }
+                m.ball(up(1.275), V(0.205, 0.200, 0.145), HOUSE);
+                m.rod(up(1.255), up(1.285), 0.245, HOUSE);
+                // And the rifle at the shoulder.
+                m.rod(
+                    up(0.45) + V(0.16, 0.24, 0.0),
+                    up(1.72) + V(0.02, 0.30, 0.0),
+                    0.036,
+                    iron.dim(1.6),
+                );
+            }
+            (shot.bearing, shot.height, shot.tight) = (0.30, -0.02, 1.0);
+            shot.focus = Some((V(-0.4, -0.95, 0.72), V(0.2, 1.05, 1.72)));
+            shot.sky = Sky::Storm;
+            shot.off = 2.0;
+            shot.blasts.clear();
+            shot.flares = vec![(1.12, 0.10, 0.30, [0.9, 0.36, 0.09])];
+        }
         (Role::Mint, Style::Kiln) => {
             // A pyramid of ingots, the topmost still hot from the mould.
             for i in 0..3 {
@@ -2131,8 +2216,11 @@ fn close_up(role: &Role, style: Style, shot: &mut Shot) -> Option<Star> {
                             -0.66 + 0.68 * d as f32 + 0.02 * i as f32,
                             0.40 * i as f32,
                         );
-                        m.taper(at, V(0.62, 0.60, 0.38), [0.10, 0.10, 0.07, 0.07], gold);
-                        m.slab(at + V(0.17, 0.14, 0.365), V(0.28, 0.32, 0.03), HOUSE);
+                        let hot = if i == 2 { fire } else { gold };
+                        m.taper(at, V(0.62, 0.60, 0.38), [0.10, 0.10, 0.07, 0.07], hot);
+                        if i < 2 {
+                            m.slab(at + V(0.17, 0.14, 0.365), V(0.28, 0.32, 0.03), HOUSE);
+                        }
                         m.slab(
                             at + V(0.0, 0.0, -0.012),
                             V(0.62, 0.60, 0.016),
@@ -2145,7 +2233,8 @@ fn close_up(role: &Role, style: Style, shot: &mut Shot) -> Option<Star> {
             m.rod(V(-1.5, -1.5, 1.2), V(-1.5, -1.5, 1.4), 0.41, HOUSE);
             (shot.bearing, shot.height, shot.tight) = (0.98, 0.04, 1.10);
             shot.focus = Some((V(-0.96, -0.6, 0.12), V(1.0, 0.65, 1.30)));
-            shot.sky = Sky::Storm;
+            shot.sky = Sky::Forge;
+            shot.flares = vec![(0.60, 0.16, 0.40, [1.5, 0.62, 0.14])];
             shot.off = 1.3;
         }
         (Role::Refinery, Style::Kiln) => {
@@ -2495,7 +2584,7 @@ fn close_up(role: &Role, style: Style, shot: &mut Shot) -> Option<Star> {
         }
         (Role::Lab, Style::Kiln) => {
             // Dividers as tall as a man stand on the plan of a wheel.
-            let paper = mat(0.10, 0.22, 0.44);
+            let paper = mat(0.08, 0.26, 0.62);
             let chalk = mat(0.80, 0.86, 0.92);
             let steel = iron.dim(2.3);
             m.slab(V(-1.3, -1.6, -0.06), V(2.6, 3.4, 0.06), paper);
@@ -2540,7 +2629,7 @@ fn close_up(role: &Role, style: Style, shot: &mut Shot) -> Option<Star> {
             );
             (shot.bearing, shot.height, shot.tight) = (0.30, 0.24, 1.04);
             shot.focus = Some((V(-0.4, -0.75, 0.0), V(0.4, 1.25, 1.85)));
-            shot.sky = Sky::Forge;
+            shot.sky = Sky::Hangar;
             shot.skyline = Skyline::None;
             shot.off = 1.2;
             shot.blasts.clear();

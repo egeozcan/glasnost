@@ -147,17 +147,17 @@ impl Theater {
         };
         const D: f32 = 0.032;
         let (here, sun, far) = (field(u, v), field(u - D, v + D), field(u + D, v - D));
-        let slope = 0.55 * (here - sun);
+        let slope = 0.40 * (here - sun);
         let k = if here > rich {
             if sun < rich {
-                1.24
+                1.17
             } else if far < rich {
-                0.86
+                0.90
             } else {
-                1.08
+                1.05
             }
         } else if sun > rich {
-            0.64
+            0.74
         } else {
             1.0
         };
@@ -1868,9 +1868,9 @@ fn ore(tone: [Mat; 2], sharp: bool, s: usize, k: i32) -> Vec<u8> {
     let (mut body, mut shade) = (Vec::new(), Vec::new());
     for stage in 0..STAGES {
         let mut m = Model::new();
-        let n = 3 + stage as i32 * 5 / 4;
+        let n = 2 + (stage as i32 * 7 + 4) / 9;
         // A bed of gravel and small shards ties the lumps into one seam.
-        for i in 0..6 + 3 * stage as i32 {
+        for i in 0..4 + 2 * stage as i32 {
             let q = |j: i32| noise(i, j, 900 + k * 29);
             let (x, y) = (0.98 * q(1) - 0.49, 0.98 * q(2) - 0.49);
             let (z, _, _) = height(CORNERS[s], x + 0.5, y + 0.5);
@@ -1894,9 +1894,9 @@ fn ore(tone: [Mat; 2], sharp: bool, s: usize, k: i32) -> Vec<u8> {
             let (z, _, _) = height(CORNERS[s], x + 0.5, y + 0.5);
             let at = V(x, y, z * crate::solid::LEVEL);
             let r = if i == 0 {
-                0.070 + 0.0085 * stage as f32
+                0.085 + 0.0095 * stage as f32
             } else {
-                0.034 + 0.062 * q(3) * q(3) + 0.0038 * stage as f32
+                0.048 + 0.062 * q(3) * q(3) + 0.0048 * stage as f32
             };
             let t = tone[usize::from(q(4) > 0.6)];
             if sharp {
