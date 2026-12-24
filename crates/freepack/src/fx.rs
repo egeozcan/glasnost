@@ -105,13 +105,33 @@ fn blast(r: f32, frames: usize, seed: i32, heat: Heat) -> Vec<Picture> {
                 .collect();
             let thin = ((t - 0.50) / 0.50).max(0.0);
             let cloud = billow((size, size), &puffs, (heat.1, heat.0), thin, seed + 9);
-            // The flash lights the ground about it, in loose grains.
+            // The flash lights the ground about it, thinning through an
+            // ordered screen, and throws ragged tongues up and outward.
+            let burn = (1.0 - t / 0.30).max(0.0);
             let mut p = paint(size, size, |x, y| {
-                let grain = noise(x as i32 + 400, y as i32 + 400, seed + f as i32);
-                let (x, y) = (x / r, y / r);
-                let far = (x * x + 2.8 * (y - 0.30).powi(2)).sqrt() / 1.02;
-                let glare = (1.0 - t / 0.36).max(0.0) * (1.0 - far);
-                (glare > 0.05 + 0.50 * grain).then_some(Dot::Tone(heat.0, 0.16 + 0.52 * glare))
+                let dots = screen(x as i32 + 400, y as i32 + 400);
+                let (x, y) = (x / r, y / r - 0.16);
+                let far = (x * x + 3.4 * (y - 0.10).powi(2)).sqrt() / 1.05;
+                let glare = burn * (1.0 - far);
+                let a = y.atan2(x);
+                let ray = smooth(a * 5.0 + 60.0, 7.0, seed + 5);
+                let reach = (0.52 + 0.46 * ray) * (1.10 - 0.9 * y.max(0.0)).max(0.3);
+                let d = (x * x + y * y).sqrt() / reach / (0.62 + 0.9 * t / 0.30);
+                if burn > 0.0 && d < 1.0 {
+                    let lick =
+                        0.75 * (wisps(x * r + 90.0, y * r + 90.0, 3.4, seed + f as i32) - 0.5);
+                    let v = 1.0 - d + lick;
+                    if v > 0.66 {
+                        return Some(Dot::Lamp(0));
+                    }
+                    if v > 0.42 {
+                        return Some(Dot::Lamp(heat.2));
+                    }
+                    if v > 0.06 {
+                        return Some(Dot::Tone(heat.0, 0.30 + 1.35 * v));
+                    }
+                }
+                (glare > 0.06 + 0.55 * dots).then_some(Dot::Tone(heat.0, 0.14 + 0.36 * glare))
             });
             p.paste(&cloud, 0, 0);
             // Splinters burn at the tip and trail smoke, and drop as they

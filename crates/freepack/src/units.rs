@@ -183,8 +183,8 @@ fn whip(m: &mut Model, c: V, h: f32) {
 fn gun(m: &mut Model, at: V, d: V, l: f32, r: f32) {
     let p = |k: f32| at + d.times(l * k);
     m.cone(p(0.0), p(0.45), r * 1.45, r * 1.25, GUNMETAL);
-    m.rod(p(0.40), p(1.0), r, CHROME.dim(0.72));
-    m.rod(p(0.86), p(1.0), r * 1.5, GUNMETAL);
+    m.rod(p(0.40), p(1.0), r * 1.05, CHROME.dim(0.60));
+    m.rod(p(0.88), p(1.0), r * 1.45, GUNMETAL);
     m.rod(p(0.98), p(1.005), r * 0.9, PIT);
 }
 
@@ -2299,26 +2299,20 @@ fn choir(id: &str) -> Craft {
                 &[
                     V(0.30, 0.0, 0.42),
                     V(0.52, 0.0, 0.52),
-                    V(0.70, 0.0, 0.40),
-                    V(0.74, 0.0, 0.18),
+                    V(0.72, 0.0, 0.40),
+                    V(0.76, 0.0, 0.08),
                 ],
                 0.052,
                 0.060,
                 BRASS,
             );
-            m.cone(V(0.74, 0.0, 0.18), V(0.75, 0.0, 0.03), 0.06, 0.165, HOUSE);
-            m.rod(V(0.75, 0.0, 0.02), V(0.75, 0.0, 0.05), 0.175, GUNMETAL);
-            let m = m.at(V(0.0, 0.0, 0.05));
+            m.cone(V(0.76, 0.0, 0.10), V(0.77, 0.0, -0.08), 0.06, 0.175, HOUSE);
+            m.rod(V(0.77, 0.0, -0.09), V(0.77, 0.0, -0.06), 0.185, GUNMETAL);
+            // It wades through the ore on two pairs of high stilts.
+            let m = m.at(V(0.0, 0.0, 0.14));
             return walker(
                 m,
-                legs_in(
-                    &[-0.42, -0.08, 0.26],
-                    0.20,
-                    0.40,
-                    0.20,
-                    0.050,
-                    [COPPER, COPPER],
-                ),
+                legs_in(&[-0.40, 0.24], 0.22, 0.56, 0.40, 0.054, [COPPER, COPPER]),
                 None,
             );
         }
@@ -2447,14 +2441,8 @@ fn choir(id: &str) -> Craft {
             t.rod(V(0.775, 0.0, 0.605), V(0.788, 0.0, 0.606), 0.070, SAP);
             return walker(
                 m,
-                legs_in(
-                    &[-0.34, -0.08, 0.16],
-                    0.44,
-                    0.82,
-                    0.24,
-                    0.070,
-                    [MOSS, GUNMETAL],
-                ),
+                // Four pillars, thick as gun barrels.
+                legs_in(&[-0.36, 0.14], 0.42, 0.70, 0.27, 0.112, [MOSS, JOINT]),
                 Some(t),
             );
         }
@@ -2678,7 +2666,7 @@ fn choir(id: &str) -> Craft {
             let bend = |x: f32| {
                 V(
                     x,
-                    0.13 * (x * 5.4).sin() * (0.62 - 0.70 * x).max(0.0),
+                    0.34 * (x * 5.4).sin() * (0.62 - 0.70 * x).clamp(0.0, 0.80),
                     0.06 + 0.10 * (x - 0.10).max(0.0),
                 )
             };
@@ -2716,7 +2704,27 @@ fn choir(id: &str) -> Craft {
                 0.160,
                 BRASS,
             );
-            m.ball(c + V(0.0, 0.0, 0.13), V(0.105, 0.075, 0.055), GLASS);
+            // A bridge behind the brow, and a bow wave.
+            m.taper(
+                c + V(-0.20, -0.105, 0.10),
+                V(0.24, 0.21, 0.20),
+                [0.05, 0.07, 0.03, 0.03],
+                COPPER,
+            );
+            m.slab(c + V(-0.015, -0.08, 0.20), V(0.03, 0.16, 0.05), GLASS);
+            for s in SIDES {
+                limb(
+                    &mut m,
+                    &[
+                        c + V(0.26, 0.03 * s, -0.10),
+                        c + V(0.10, 0.24 * s, -0.11),
+                        c + V(-0.16, 0.33 * s, -0.12),
+                    ],
+                    0.045,
+                    0.020,
+                    FOAM,
+                );
+            }
             for s in SIDES {
                 eye(&mut m, c + V(0.190, 0.105 * s, 0.09), X, 0.056);
                 // Copper horns bow outward to the arc between their tips.

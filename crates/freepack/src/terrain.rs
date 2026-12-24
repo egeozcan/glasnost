@@ -438,12 +438,19 @@ impl Theater {
             + 0.30 * calm
             + 0.24 * (wrap(u, v, 18, 64) - 0.5);
         let t = 0.20 * (t / 0.20).tanh();
-        // A crest breaks here and there, a short streak across the wind.
-        let (x, y) = (0.7 * (u - v), 0.7 * (u + v - 1.0));
-        let bow = y - 0.05 * (x * 9.0).sin() - 0.10 * (noise(k, 3, 69) - 0.5);
-        let crest = 1.0 - (bow / 0.045).powi(2) - (x / 0.20).powi(2);
-        if k % 4 == 2 && crest + 0.9 * (wrap(u, v, 24, 68) - 0.5) > 0.15 {
-            t + 0.40
+        // Crests break in loose groups, each a streak of its own length.
+        let crest = (0..[0, 3, 0, 0, 1, 0, 2][k as usize % 7])
+            .map(|i| {
+                let q = |s: i32| noise(k * 5 + i, s, 69);
+                let (x0, y0) = (0.44 * (q(1) - 0.5), 0.52 * (q(2) - 0.5));
+                let (x, y) = (0.7 * (u - v) - x0, 0.7 * (u + v - 1.0) - y0);
+                let long = 0.06 + 0.13 * q(3);
+                let bow = y - 0.04 * (x * (7.0 + 5.0 * q(4))).sin();
+                1.0 - (bow / (0.022 + 0.022 * q(5))).powi(2) - (x / long).powi(2)
+            })
+            .fold(f32::MIN, f32::max);
+        if crest + 0.9 * (wrap(u, v, 24, 68) - 0.5) > 0.15 {
+            t + 0.36
         } else if k % 4 == 1 && own > 0.16 && wrap(u, v, 24, 68) > 0.80 {
             t + 0.45
         } else {
@@ -625,7 +632,7 @@ fn tile(shape: usize, land: u8, paint: &dyn Fn(f32, f32) -> Rgb) -> Vec<u8> {
             let away = (zx + zy).clamp(0.0, 1.0);
             let lean = normal.dot(s) - flat;
             let light = 1.0
-                + 0.86
+                + 1.12
                     * if lean < 0.0 {
                         lean * (1.0 - 0.75 * away)
                     } else {

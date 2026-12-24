@@ -263,6 +263,8 @@ struct Shot {
     sky: Sky,
     floor: Floor,
     skyline: Skyline,
+    /// A great work in the distance: which, where across the frame, how big.
+    mark: Option<(i32, f32, f32)>,
     /// The camera's bearing from straight ahead of the subject, and its
     /// height over the subject's middle, as angles.
     bearing: f32,
@@ -596,6 +598,105 @@ fn plates(p: V, n: V) -> (V, f32) {
     ((n + tilt).unit(), own)
 }
 
+/// The great works that stand behind a side's subjects, three to a side.
+/// `x` runs from the middle of the thing to the right, `y` from 0 at its foot
+/// to about 1.
+fn landmark(kind: i32, x: f32, y: f32) -> bool {
+    let far = |a: f32, b: f32| (x - a).hypot(y - b);
+    if y < 0.0 {
+        return false;
+    }
+    match kind {
+        // A mast that carries a ring about a ball.
+        0 => {
+            x.abs() < 0.045 + 0.16 * (0.22 - y).max(0.0) && y < 0.60
+                || (far(0.0, 0.78) - 0.205).abs() < 0.045
+                || far(0.0, 0.78) < 0.085
+                || x.abs() < 0.25 && y < 0.07
+        }
+        // A great dome with an aerial, a small one leaning on it.
+        1 => {
+            far(0.0, 0.10) < 0.42 && y > 0.10
+                || x.abs() < 0.46 && y < 0.12
+                || x.abs() < 0.018 && y < 0.82
+                || (y - 0.66).abs() < 0.016 && x.abs() < 0.09
+                || far(0.46, 0.05) < 0.17
+        }
+        // A dish on a lattice.
+        2 => {
+            let (u, v) = (0.8 * x + 0.6 * (y - 0.72), 0.8 * (y - 0.72) - 0.6 * x);
+            let leg = 0.17 * (1.0 - y / 0.75);
+            (u / 0.36).powi(2) + (v / 0.10).powi(2) < 1.0
+                || u.abs() < 0.02 && (0.0..0.24).contains(&v)
+                || y < 0.66
+                    && ((x.abs() - leg).abs() < 0.026 || (y * 7.0).fract() < 0.18 && x.abs() < leg)
+        }
+        // Three stacks behind a saw-toothed hall.
+        3 => {
+            let stack = [(-0.20, 0.72), (0.02, 0.98), (0.24, 0.60)]
+                .iter()
+                .any(|&(c, h)| {
+                    let w = 0.060 - 0.020 * y + if y > h - 0.07 { 0.018 } else { 0.0 };
+                    (x - c).abs() < w && y < h
+                });
+            stack || x.abs() < 0.44 && y < 0.15 + 0.10 * (x * 4.5 + 9.0).fract()
+        }
+        // A gantry crane with its load.
+        4 => {
+            (x + 0.16).abs() < 0.040 && y < 0.92
+                || (y - 0.78).abs() < 0.030 && (-0.40..0.46).contains(&x)
+                || (y - 0.92 + 0.42 * (x + 0.16).abs()).abs() < 0.014 && y > 0.78
+                || (x - 0.34).abs() < 0.011 && (0.48..0.78).contains(&y)
+                || (x - 0.34).abs() < 0.09 && (0.36..0.49).contains(&y)
+                || (x + 0.34).abs() < 0.07 && (0.64..0.78).contains(&y)
+                || (x + 0.16).abs() < 0.13 && y < 0.08
+        }
+        // A blast furnace and its downcomer.
+        5 => {
+            x.abs() < 0.20 - 0.13 * y && y < 0.78
+                || x.abs() < 0.13 && (0.74..0.84).contains(&y)
+                || (y - 0.86 + 0.95 * (x - 0.08)).abs() < 0.045 && (0.08..0.48).contains(&x)
+                || (x - 0.44).abs() < 0.075 && y < 0.52
+                || (x + 0.34).abs() < 0.045 && y < 0.66
+        }
+        // A rank of organ pipes.
+        6 => {
+            let i = (x / 0.115).round();
+            let h = 0.98 - 0.13 * i.abs();
+            i.abs() < 3.5 && ((x / 0.115 - i).abs() < 0.36 && y < h || y < 0.14)
+        }
+        // A copper dome like an onion, with a spike.
+        7 => {
+            let w = if y < 0.30 {
+                0.20
+            } else if y < 0.72 {
+                0.20 + 0.11 * ((y - 0.30) / 0.42 * PI).sin() - 0.20 * ((y - 0.30) / 0.42).powi(3)
+            } else {
+                0.022
+            };
+            x.abs() < w && y < 0.98
+                || (x.abs() - 0.38).abs() < 0.05 && y < 0.40
+                || (x.abs() - 0.38).abs() < 0.012 && y < 0.56
+        }
+        // A vat striding on three legs.
+        _ => {
+            let leg = |a: f32, b: f32| {
+                let knee = if y > 0.38 {
+                    a + (b - a) * (0.62 - y) / 0.24
+                } else {
+                    b
+                };
+                (x - knee).abs() < 0.024 && y < 0.62
+            };
+            (x / 0.27).powi(2) + ((y - 0.72) / 0.15).powi(2) < 1.0
+                || x.abs() < 0.07 && (0.72..0.95).contains(&y)
+                || leg(-0.16, -0.36)
+                || leg(0.0, 0.07)
+                || leg(0.16, 0.38)
+        }
+    }
+}
+
 /// Everything behind the subject, seen at an angle and a place in the frame.
 fn backdrop(air: &Air, shot: &Shot, az: f32, el: f32, u: f32, v: f32) -> Rgb {
     let mut c = sky(air, shot, az, el, true);
@@ -603,6 +704,36 @@ fn backdrop(air: &Air, shot: &Shot, az: f32, el: f32, u: f32, v: f32) -> Rgb {
     c = scaled(c, 1.0 - 0.38 * (-(x * x + y * y) * 9.0).exp());
     if shot.bolt > 0 {
         c = plus(c, [1.0, 1.5, 2.2], lightning(shot.bolt, u, v));
+    }
+    if let Some((kind, x0, size)) = shot.mark {
+        // Smoke leans from its stacks, and it stands in the haze of its
+        // distance with the last light along one flank.
+        let turn = shot.roll * 0.8;
+        let (a, b) = (u - x0, 0.74 - v);
+        let (x, y) = ((a + b * turn) / size, (b - a * turn) / size);
+        if matches!(kind, 3 | 5) && y > 0.55 {
+            let rise = y - if kind == 3 { 0.98 } else { 0.70 };
+            let foot = if kind == 3 { 0.02 } else { -0.34 };
+            let d = (x - foot - 0.75 * rise.max(0.0)).abs() / (0.05 + 0.32 * rise.max(0.0));
+            let puff = fbm(u * 11.0 + 40.0, v * 11.0 + 40.0, shot.seed + 65);
+            let k = (1.0 - step(0.70, 1.15, d + 1.4 * (0.5 - puff))) * step(-0.02, 0.05, rise);
+            c = mix(
+                c,
+                scaled(plus(air.cloud[1], air.horizon, 0.22), 0.5 + 1.1 * puff),
+                0.92 * k,
+            );
+        }
+        if el > -0.01 && landmark(kind, x, y) {
+            let dark = scaled(mix(air.zenith, air.ground, 0.4), 0.55);
+            let body = mix(dark, air.horizon, 0.04 + 0.12 * (1.0 - y).clamp(0.0, 1.0));
+            let side = if air.at.0 > 0.0 { 0.05 } else { -0.05 };
+            let open = !landmark(kind, x + side, y + 0.02);
+            c = if open {
+                plus(body, mix(air.horizon, air.sun, 0.4), 0.55)
+            } else {
+                body
+            };
+        }
     }
     for &b in shot.blasts.iter() {
         c = burst(c, b, u, v, shot.seed);
@@ -1217,7 +1348,7 @@ fn compose(star: &[(Rgb, f32)], far: &[(Rgb, f32)], face: bool) -> Vec<Rgb> {
             let i = (y * W + x) as usize;
             let (c, m) = star[i];
             let all = m + far[i].1;
-            let (b, n, _) = around(far, x, y, 3, if face { 2.4 } else { 1.5 });
+            let (b, n, _) = around(far, x, y, 3, if face { 1.8 } else { 0.75 });
             let mut back = if n > 0.0 {
                 scaled(b, 1.0 / n)
             } else {
@@ -1433,6 +1564,7 @@ fn mood(style: Style, k: usize) -> Shot {
         sky,
         floor: Floor::Earth,
         skyline,
+        mark: None,
         bearing: 0.60,
         height: 0.015,
         roll: 0.0,
@@ -1450,6 +1582,18 @@ fn mood(style: Style, k: usize) -> Shot {
 }
 
 const WARM: Rgb = [3.0, 1.35, 0.32];
+
+/// Picks one of a side's great works for a picture and the side of the frame
+/// where it stands.
+fn far_works(style: Style, k: usize, right: bool) -> Option<(i32, f32, f32)> {
+    let first = match style {
+        Style::Meridian => 0,
+        Style::Kiln => 3,
+        Style::Choir => 6,
+    };
+    let x = if right { 1.02 } else { 0.22 };
+    Some((first + k as i32 % 3, x, 0.62))
+}
 
 /// The stage for a vehicle in its place `role` on its side's list.
 fn vehicle_shot(id: &str, style: Style, role: usize) -> Shot {
@@ -1615,6 +1759,9 @@ fn vehicle_shot(id: &str, style: Style, role: usize) -> Shot {
         "KIBOMB" => (s.bearing, s.height, s.roll) = (0.22, 0.30, 0.20),
         _ => {}
     }
+    if s.floor != Floor::None && s.skyline != Skyline::Smoke {
+        s.mark = far_works(style, role, s.bearing < 0.0);
+    }
     s
 }
 
@@ -1655,6 +1802,9 @@ fn building_shot(id: &str, style: Style, k: usize) -> Shot {
         1 => drop(s.blasts.remove(1)),
         3 => s.blasts.clear(),
         _ => {}
+    }
+    if k % 4 != 2 {
+        s.mark = far_works(style, k, k % 4 == 1);
     }
     s
 }
@@ -2276,7 +2426,8 @@ fn shoot(id: &str, job: &Job) -> Vec<Rgb> {
             // height, fills the frame; the rest may leave it.
             let part = match *who {
                 "VCTHORN" => Some(([0.18, 0.12, 0.30], [0.95, 0.88, 1.0])),
-                "VCEEL" => Some(([0.66, 0.05, 0.05], [1.0, 0.95, 0.96])),
+                "VCEEL" => Some(([0.62, 0.05, 0.10], [1.0, 0.95, 0.96])),
+                "VCGRAZE" => Some(([0.30, 0.14, 0.20], [1.0, 0.86, 0.92])),
                 "KITHUMP" => Some(([0.25, 0.10, 0.28], [0.95, 0.90, 1.0])),
                 "MESPIRE" => Some(([0.30, 0.0, 0.18], [0.75, 1.0, 1.0])),
                 "KIWORKS" => Some(([0.20, 0.10, 0.10], [0.92, 0.90, 0.92])),
