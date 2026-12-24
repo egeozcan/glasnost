@@ -1712,7 +1712,7 @@ fn vehicle_shot(id: &str, style: Style, role: usize) -> Shot {
         "KIWORKS" => Some((Sky::Forge, Skyline::None)),
         "KIHAUL" => Some((Sky::Dusk, Skyline::Works)),
         "KIRIVET" => Some((Sky::Dawn, Skyline::Ruins)),
-        "KIRATTLE" => Some((Sky::Inferno, Skyline::Works)),
+        "KIRATTLE" => Some((Sky::Dawn, Skyline::Ruins)),
         "KITHUMP" => Some((Sky::Inferno, Skyline::Smoke)),
         "KICRATE" => Some((Sky::Storm, Skyline::Ruins)),
         "VCMOTHER" => Some((Sky::Vault, Skyline::None)),
@@ -2261,48 +2261,6 @@ fn close_up(role: &Role, style: Style, shot: &mut Shot) -> Option<Star> {
             shot.blasts.clear();
             shot.flares = vec![(0.68, 0.66, 0.34, [0.35, 1.0, 1.3])];
         }
-        (Role::Yard, Style::Kiln) => {
-            // The two great gears that turn the whole works.
-            let mut gear = |at: V, r: f32, teeth: i32, turn: f32, tone: Mat, face: Mat| {
-                let x = V(1.0, 0.0, 0.0);
-                let axes = (V(0.0, 1.0, 0.0), V(0.0, 0.0, 1.0));
-                let round = |a: f32, r: f32| V(0.0, r * a.cos(), r * a.sin());
-                ring(&mut m, at, axes, 0.84 * r, 0.13 * r, tone);
-                m.rod(
-                    at - x.times(0.10),
-                    at + x.times(0.10),
-                    0.80 * r,
-                    tone.dim(0.45),
-                );
-                ring(&mut m, at + x.times(0.13), axes, 0.72 * r, 0.05 * r, face);
-                for i in 0..teeth {
-                    let a = turn + i as f32 / teeth as f32 * TAU;
-                    let out = round(a, 1.0);
-                    m.block(
-                        (at + out.times(0.88 * r), at + out.times(1.13 * r)),
-                        (x, round(a + 0.5 * PI, 1.0)),
-                        (0.15, 1.55 * r / teeth as f32),
-                        (0.13, 1.05 * r / teeth as f32),
-                        tone,
-                    );
-                }
-                for i in 0..6 {
-                    let a = turn + i as f32 / 6.0 * TAU;
-                    let front = at + x.times(0.13);
-                    m.rod(front, front + round(a, 0.76 * r), 0.085 * r, tone);
-                }
-                m.rod(at, at + x.times(0.26), 0.30 * r, face);
-                m.rod(at, at + x.times(0.34), 0.13 * r, tone.dim(1.3));
-            };
-            let forged = iron.dim(1.75);
-            gear(V(0.0, -0.42, 0.72), 0.92, 14, 0.10, forged, HOUSE);
-            gear(V(-0.05, 0.92, 1.42), 0.62, 9, 0.30, gold.dim(0.85), iron);
-            m.ball(V(-0.60, 0.55, 0.35), V(0.10, 0.42, 0.34), fire);
-            (shot.bearing, shot.height, shot.tight) = (0.46, -0.03, 1.04);
-            shot.focus = Some((V(-0.1, -1.05, 0.10), V(0.2, 1.20, 1.85)));
-            shot.sky = Sky::Storm;
-            shot.off = 1.1;
-        }
         (Role::Mint, Style::Meridian) => {
             m = role.model(style, 0.1);
             crystals(&mut m, V(0.95, 0.95, 0.42), 1.0, ORE, 9);
@@ -2816,15 +2774,15 @@ fn shoot(id: &str, job: &Job) -> Vec<Rgb> {
                 "KIHAUL" => Some(([0.30, 0.0, 0.0], [1.0, 1.0, 0.95])),
                 "KIBOMB" => Some(([0.50, 0.30, 0.05], [1.0, 0.70, 0.95])),
                 "VCMOTH" => Some(([0.45, 0.30, 0.0], [1.0, 0.76, 1.0])),
-                "KIGYRO" => Some(([0.40, 0.18, 0.0], [1.0, 0.82, 0.88])),
+                "KIGYRO" => Some(([0.12, 0.10, 0.0], [1.0, 0.90, 1.0])),
                 "KICRATE" => Some(([0.50, 0.0, 0.05], [1.0, 1.0, 0.80])),
                 "VCMOTHER" => Some(([0.18, 0.12, 0.30], [0.86, 0.88, 1.0])),
                 "VCEEL" => Some(([0.40, 0.05, 0.30], [1.0, 0.95, 1.0])),
                 "VCBEETLE" => Some(([0.34, 0.16, 0.10], [1.0, 0.84, 1.0])),
-                "MEKITE" => Some(([0.30, 0.08, 0.0], [1.0, 0.92, 1.0])),
+                "MEKITE" => Some(([0.05, 0.0, 0.0], [1.0, 1.0, 1.0])),
                 "VCGRAZE" => Some(([0.26, 0.05, 0.0], [1.0, 0.95, 1.0])),
                 "KITHUMP" => Some(([0.25, 0.10, 0.28], [0.95, 0.90, 1.0])),
-                "MESPIRE" => Some(([0.30, 0.0, 0.18], [0.75, 1.0, 1.0])),
+                "MESPIRE" => Some(([0.12, 0.0, 0.05], [0.95, 1.0, 1.0])),
                 "KIWORKS" => Some(([0.24, 0.10, 0.30], [1.0, 0.90, 1.0])),
                 "KIRATTLE" => Some(([0.10, 0.0, 0.42], [1.0, 1.0, 1.0])),
                 "KITUG" => Some(([0.10, 0.0, 0.25], [0.95, 1.0, 1.0])),
@@ -2832,7 +2790,7 @@ fn shoot(id: &str, job: &Job) -> Vec<Rgb> {
                 "MEKEEL" => Some(([0.10, 0.0, 0.10], [1.0, 1.0, 1.0])),
                 "MEFOUND" => Some(([0.02, 0.0, 0.05], [1.0, 1.0, 1.0])),
                 "MESKIFF" => Some(([0.04, 0.0, 0.05], [1.0, 1.0, 0.95])),
-                "MEVIGIL" => Some(([0.12, 0.05, 0.15], [1.0, 0.95, 1.0])),
+                "MEVIGIL" => Some(([0.12, 0.0, 0.42], [1.0, 1.0, 1.0])),
                 "MEHALO" => Some(([0.02, 0.0, 0.0], [1.0, 1.0, 0.80])),
                 "KIANVIL" => Some(([0.30, 0.05, 0.10], [1.0, 0.95, 0.95])),
                 "VCBEHEM" => Some(([0.56, 0.42, 0.0], [1.0, 1.0, 0.92])),

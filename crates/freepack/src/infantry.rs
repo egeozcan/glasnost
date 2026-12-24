@@ -34,7 +34,7 @@ const COAT: Mat = soft(0.62, 0.49, 0.33);
 /// Straps, pouches and holsters.
 const LEATHER: Mat = soft(0.58, 0.44, 0.27);
 /// The Choir's oiled rubber.
-const SLIME: Mat = soft(0.24, 0.32, 0.275).metal(0.25);
+const SLIME: Mat = soft(0.33, 0.43, 0.36).metal(0.25);
 const OCHRE: Mat = soft(0.60, 0.44, 0.18);
 const HIDE: Mat = soft(0.44, 0.34, 0.23);
 /// Pale tarred canvas, for the Combine's rocketeers.
@@ -439,10 +439,10 @@ fn figure(id: &str, pose: Pose) -> Model {
             g.flash(c + d.times(0.62), d, CYAN);
         }
         "MEWRIGHT" => {
-            // The engineer: yellow coveralls, a white helmet, a wireless on
+            // The engineer: white coveralls, a yellow helmet, a wireless on
             // the back and a chest of tools in the owner's colour.
-            trousers(&mut g, 0.068, SAFETY);
-            vest(&mut g, SAFETY, SAFETY, 0.120);
+            trousers(&mut g, 0.068, WHITE);
+            vest(&mut g, WHITE, WHITE, 0.120);
             for s in [-1.0, 1.0] {
                 // Braces.
                 g.slab(
@@ -453,7 +453,7 @@ fn figure(id: &str, pose: Pose) -> Model {
                     PAINT,
                 );
             }
-            helmet(&mut g, WHITE, GLASS);
+            helmet(&mut g, SAFETY, GLASS);
             g.slab(
                 v(-0.17, 0.0, 0.50),
                 v(-0.17, 0.0, 0.76),
@@ -463,7 +463,7 @@ fn figure(id: &str, pose: Pose) -> Model {
             );
             g.rod(v(-0.17, 0.08, 0.74), v(-0.22, 0.08, 1.20), 0.015, GUNMETAL);
             g.ball(v(-0.225, 0.08, 1.21), 0.032, CYAN);
-            let (r, l) = g.arms(0.052, SAFETY, GLOVE);
+            let (r, l) = g.arms(0.052, WHITE, GLOVE);
             if !raised {
                 let c = l + v(0.02, 0.16, -0.30);
                 let (deep, wide) = (0.165, 0.080);

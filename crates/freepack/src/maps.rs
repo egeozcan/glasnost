@@ -989,7 +989,11 @@ impl Field {
                             .iter()
                             .all(|&i| kind[i] == Ground::Clear)
                 });
-                let e = self.plan.even(x, y, 5.0, 35);
+                // Tone and depth are only seen: they need not match from side
+                // to side as the lie of the land must.
+                let free =
+                    |wave: f32, k: i32| smooth(x as f32 / wave + 70.0, y as f32 / wave + 70.0, k);
+                let e = free(5.0, 35);
                 if even && e < 0.40 {
                     tone[self.at(x, y)] = 0;
                 } else if even && e > 0.60 {
@@ -1001,11 +1005,12 @@ impl Field {
                         a < 0 || b < 0 || a >= n || b >= n || self.wet[self.at(a, b)]
                     })
                 };
-                // Shoals lighten the open water here and there.
-                // and banks of sand come near the surface.
-                let bed = self.plan.even(x, y, 5.5, 36);
-                depth[self.at(x, y)] =
-                    u8::from(wet(1) && bed < 0.66) + u8::from(wet(3) && bed < 0.52);
+                // The bed falls away in bays and tongues, here at once and
+                // there after a long shallow.
+                let bed = 0.65 * free(4.0, 36) + 0.35 * free(1.9, 37);
+                let shelf = 1 + (4.6 * (bed - 0.30).max(0.0)) as i32;
+                let deep = shelf + 1 + (5.0 * free(5.5, 38)) as i32;
+                depth[self.at(x, y)] = u8::from(wet(shelf)) + u8::from(wet(deep));
             }
         }
         // The feet of hills are of the middle tone.

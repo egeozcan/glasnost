@@ -898,8 +898,9 @@ pub fn sit(id: &str) -> (Star, Look) {
             })
         }
         "MEWRIGHT" => {
-            bust(&mut m, OCHRE, OCHRE.metal(0.2), 0.96);
-            collar(&mut m, OCHRE, 0.60);
+            let white = soft(0.74, 0.75, 0.72);
+            bust(&mut m, white, white.metal(0.2), 0.96);
+            collar(&mut m, white, 0.60);
             // Goggles down over the eyes, on a broad strap.
             for s in [-1.0, 1.0] {
                 limb(

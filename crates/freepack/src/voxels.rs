@@ -250,8 +250,11 @@ fn limb(model: &Model, number: usize) -> Option<Limb> {
         } else {
             light[at(x, y, z)]
         };
-        // Polished plate mirrors the horizon as one clean band.
-        let band = m.metal * 0.85 * (-((nn.2 - 0.60) / 0.15).powi(2)).exp();
+        // Polished plate mirrors the horizon as one clean band,
+        // with the dark line of the land under it.
+        let band = m.metal
+            * (1.25 * (-((nn.2 - 0.62) / 0.13).powi(2)).exp()
+                - 0.42 * (-((nn.2 - 0.22) / 0.20).powi(2)).exp());
         // And a sheen lies slantwise over its broad faces, dark beside it.
         let slant = (p.0 + 0.7 * p.1 + 0.9 * p.2 + 9.0).rem_euclid(0.62) / 0.62 - 0.5;
         let sheen =
@@ -271,7 +274,7 @@ fn limb(model: &Model, number: usize) -> Option<Limb> {
         // as an airbrush leaves them.
         let swell = smooth(p.0 * 2.3 + 60.0, (p.1 + 1.3 * p.2) * 2.3 + 60.0, 29) - 0.5;
         let along = (x as f32 + 0.5) / n[0] as f32 - 0.5;
-        let wash = 1.0 + 0.62 * swell + if broad { 0.30 * along } else { 0.0 };
+        let wash = 1.0 + 0.42 * swell + if broad { 0.30 * along } else { 0.0 };
         let tone = tone * even * run * (1.0 + band) * wash;
         let color = if m.house {
             // The paint is dull with dust in broad, soft patches.

@@ -110,7 +110,7 @@ pub fn craft(id: &str) -> Craft {
     // In a crowd each kind stands out by how light its hull is.
     let tone = match id {
         "MEVIGIL" => 0.66,
-        "MEHALO" => 0.82,
+        "MEHALO" => 1.0,
         "MELENS" | "MEBARGE" => 1.22,
         "MESKIFF" => 1.12,
         "VCTHORN" => 0.78,

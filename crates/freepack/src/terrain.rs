@@ -1308,7 +1308,7 @@ pub fn tiles(th: Theater, banks: &[Bank]) -> Vec<(String, Vec<u8>)> {
             }
             if f > 0.62 {
                 let shallow = mix(water, [0.45, 0.72, 0.72], 0.50);
-                let c = mix(shallow, water, (f - 0.62) * 3.2);
+                let c = mix(shallow, water, (f - 0.62) * 2.65);
                 // A second line of foam rides in behind the first.
                 let line = f + 0.10 * (wrap(u, v, 6, 96) - 0.5);
                 if (0.735..0.765).contains(&line) && wrap(u, v, 7, 99) > 0.50 {
@@ -1328,7 +1328,7 @@ pub fn tiles(th: Theater, banks: &[Bank]) -> Vec<(String, Vec<u8>)> {
                     1 => 0.10,
                     _ => 0.10 + 0.14 * free,
                 };
-                let dry = (f - wide) * 3.4 + 0.9 * (wrap(u, v, 7, 98) - 0.5);
+                let dry = (f - wide) * 5.2 + 0.35 + 0.9 * (wrap(u, v, 7, 98) - 0.5);
                 let cut = bank == 2 && (0.36..0.47).contains(&f);
                 let c = mix(
                     th.ground(Clear, u, v, 0),
