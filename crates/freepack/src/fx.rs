@@ -1206,7 +1206,12 @@ fn billow(
                 _ => 0.45 + 0.55 * ((s.cover - 0.45) / 0.50).clamp(0.0, 1.0),
             };
             // Each lobe of fire is a body: white hot above, dull red below.
-            let t = s.heat * rim * (0.62 + 0.60 * s.form).min(1.06) + 0.05 * dot;
+            // A charge glows through and through, with no shaded side.
+            let body = match hot {
+                Ramp::Fire => (0.62 + 0.60 * s.form).min(1.06),
+                _ => (0.86 + 0.22 * s.form).min(1.06),
+            };
+            let t = s.heat * rim * body + 0.05 * dot;
             let bright = match hot {
                 Ramp::Grass => {
                     let k = (1.3 * t).clamp(0.0, 1.0);
@@ -1224,7 +1229,7 @@ fn billow(
             };
             let white = ((t - 0.80) / 0.20).clamp(0.0, 1.0);
             let smoke = palette::shade(cold, tone);
-            let rough = if hot == Ramp::Water { 0.26 } else { 0.10 };
+            let rough = 0.10;
             let c = [0, 1, 2].map(|k| {
                 let f = bright[k] + (1.0 - bright[k]) * white;
                 (smoke[k] + (f - smoke[k]) * s.fire) * (1.0 + rough * dot)

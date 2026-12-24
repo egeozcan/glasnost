@@ -2051,7 +2051,20 @@ fn ore(tone: [Mat; 2], sharp: bool, s: usize, k: i32) -> Vec<u8> {
                     m.cone(foot, tip, r * 0.55, r * 0.10, tone[(j as usize + 1) % 2]);
                 }
             } else {
+                // They sit in lumps of the dark rock that bore them.
+                for j in 0..2 {
+                    let p = |a: i32| noise(i * 5 + j, a, 300 + k);
+                    let d = V(r * (0.75 + 0.5 * p(1)), 0.0, 0.0).yaw(p(2) * TAU);
+                    let h = r * (0.55 + 0.45 * p(3));
+                    m.boulder(
+                        at + d + V(0.0, 0.0, 0.3 * h),
+                        V(1.25 * h, 1.05 * h, 0.85 * h),
+                        i * 9 + j + k,
+                        soft(0.27, 0.22, 0.17),
+                    );
+                }
                 // Square crystals grown through each other, as in pyrite:
+
                 // they stand upright, big ones behind and low ones before.
                 let turn = q(5) * 1.57;
                 for j in 0..3 + i32::from(q(7) > 0.45) {
@@ -2086,9 +2099,9 @@ fn ore(tone: [Mat; 2], sharp: bool, s: usize, k: i32) -> Vec<u8> {
                         (size * 0.74, size * 0.74),
                         Mat {
                             rgb: [
-                                (t.rgb[0] * 1.45 + 0.06).min(0.96),
-                                (t.rgb[1] * 1.50 + 0.05).min(0.86),
-                                t.rgb[2] * 1.7,
+                                (t.rgb[0] * 1.35 + 0.04).min(0.96),
+                                (t.rgb[1] * 1.38 + 0.03).min(0.86),
+                                t.rgb[2] * 1.5,
                             ],
                             ..t
                         },
@@ -2109,8 +2122,8 @@ fn ore(tone: [Mat; 2], sharp: bool, s: usize, k: i32) -> Vec<u8> {
 /// Ore (`A`) and crystal (`B`) overlays: twelve flat and eight sloped.
 pub fn resources() -> Vec<(String, Vec<u8>)> {
     let gold = [
-        mat(0.60, 0.47, 0.08).metal(0.75),
-        mat(0.40, 0.31, 0.09).metal(0.60),
+        mat(0.52, 0.38, 0.09).metal(0.75),
+        mat(0.34, 0.26, 0.11).metal(0.55),
     ];
     let gem = [
         mat(0.20, 0.50, 0.72).metal(0.7),

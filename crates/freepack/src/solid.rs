@@ -436,7 +436,7 @@ pub struct Model {
 
 /// Whether a point lies in one of the floors inside a building.
 fn storey(p: V) -> bool {
-    (p.2 - 0.02).rem_euclid(0.21) < 0.040
+    (p.2 - 0.02).rem_euclid(0.46) < 0.040
 }
 
 /// Marked cells of the space around a model.
@@ -815,10 +815,10 @@ impl Model {
                 // that no crumbs hang in the air.
                 let a = (p.0 - p.1) / 0.11 + 60.0;
                 let b = (p.2.min(c.2) * 1.2 - p.0 - p.1) / 0.11 + 60.0;
-                let r = r * (0.78 + 0.44 * smooth(a, b, 23));
+                let r = r * (0.88 + 0.28 * smooth(a, b, 23));
                 // Storeys stand out into the hole with a broken edge.
                 let r = if storey(p) {
-                    r * (0.62 + 0.36 * smooth(p.0 / 0.07 + 60.0, p.1 / 0.07 + 60.0, 24))
+                    r * (0.70 + 0.28 * smooth(p.0 / 0.07 + 60.0, p.1 / 0.07 + 60.0, 24))
                 } else {
                     r
                 };
@@ -875,61 +875,90 @@ impl Model {
                 };
                 let fire = field(0.20, 29);
                 let lick = field(0.05, 33);
-                let hot = fire + 0.26 * (lick - 0.5);
-                // Floors and struts show as pale edges in the dark inside.
-                let floor = storey(p);
-                // What light falls in comes from above.
-                let up = if floor { 0.90 } else { 0.42 };
-                let n = (n.times(1.0 - 0.45 * up) + V(0.0, 0.0, up)).unit();
-                let strut = p.0.rem_euclid(0.24) < 0.045 || (p.1 + 0.1).rem_euclid(0.24) < 0.045;
-                let m = if m.house || m.glow {
-                    mat(0.30, 0.29, 0.28)
-                } else {
-                    m
+                // A building is hollow: behind the torn edge of its skin lie
+                // rooms, with floors, columns and the far wall in the dark.
+                let raw = |m: Mat| {
+                    if m.house || m.glow {
+                        mat(0.30, 0.29, 0.28)
+                    } else {
+                        m
+                    }
+                };
+                let side = |v: V| self.sample(p + v).is_none();
+                const SKIN: f32 = 0.034;
+                let edge = side(V(SKIN, 0.0, 0.0))
+                    || side(V(-SKIN, 0.0, 0.0))
+                    || side(V(0.0, SKIN, 0.0))
+                    || side(V(0.0, -SKIN, 0.0))
+                    || side(V(0.0, 0.0, SKIN));
+                if edge || storey(p) {
+                    // Torn plate and broken slabs are bright along the break.
+                    let m = raw(m);
+                    let k = 0.95 + 0.45 * lick;
+                    let add = if edge { 0.13 } else { 0.20 };
+                    let c = m.rgb.map(|v| (v * k + add).min(0.72));
+                    let n = (n.times(0.65) + V(0.0, 0.0, 0.40)).unit();
+                    return Some((gone, n, mat(c[0], c[1], c[2])));
+                }
+                let mut far = 0.0;
+                let inner = loop {
+                    far += 0.02;
+                    if far > 1.8 {
+                        break None;
+                    }
+                    let q = p + d.times(far);
+                    if self.lost(q) {
+                        continue;
+                    }
+                    let Some((m, _)) = self.sample(q) else {
+                        break Some((q, 0, m));
+                    };
+                    if storey(q) && d.2 < 0.0 {
+                        break Some((q, 1, m));
+                    }
+                    let post = |v: f32| (v + 0.11).rem_euclid(0.33) < 0.050;
+                    if post(q.0) && post(q.1) {
+                        break Some((q, 2, m));
+                    }
+                };
+                let Some((q, kind, m)) = inner else {
+                    gone += far;
+                    continue;
                 };
                 // Half of the places burn, the others leak.
                 let leak = self.leak.filter(|_| field(0.55, 41) > 0.42);
-                let m = if hot > 0.86 {
-                    match leak {
+                let fire = fire + 0.20 * (lick - 0.5);
+                if fire > 0.80 && kind == 1 {
+                    let m = match leak {
                         Some([r, g, b]) => glow(r, g, b),
                         None => glow(1.0, 0.38, 0.08),
-                    }
-                } else if let Some(l) = leak.filter(|_| hot > 0.70) {
-                    let k = (hot - 0.70) / 0.16;
-                    mat(
-                        0.07 + 0.35 * l[0] * k * k,
-                        0.07 + 0.45 * l[1] * k * k,
-                        0.06 + 0.45 * l[2] * k * k,
-                    )
-                } else if hot > 0.70 {
-                    // Red heat dies away into the soot around it.
-                    let k = (hot - 0.70) / 0.16;
-                    mat(0.16 + 0.62 * k * k, 0.07 + 0.13 * k * k, 0.05)
-                } else {
-                    let k = if floor {
-                        1.75
-                    } else if strut {
-                        1.30
-                    } else {
-                        0.72 + 0.45 * lick
                     };
-                    let grey = (m.rgb[0] + m.rgb[1] + m.rgb[2]) / 3.0;
-                    mat(0.0, 0.0, 0.0)
-                        .with(Pattern::Mottle(0.06))
-                        .tint([0, 1, 2].map(|i| {
-                            // Firelight from below warms the dark inside.
-                            let base = [0.200, 0.165, 0.130][i];
-                            let bones = if k > 1.2 { 0.16 } else { 0.0 };
-                            (base + bones + 0.92 * k * (0.78 * m.rgb[i] + 0.22 * grey)).min(
-                                if floor || strut {
-                                    [0.50, 0.46, 0.41][i]
-                                } else {
-                                    [0.37, 0.32, 0.27][i]
-                                },
-                            )
-                        }))
+                    return Some((gone + far, V(0.0, 0.0, 1.0), m));
+                }
+                // It gets darker the deeper one looks, but for the firelight.
+                let dim = 0.62 * (-2.2 * far).exp();
+                let warm = ((fire - 0.56) / 0.24).clamp(0.0, 1.0).powi(2);
+                let light = leak.unwrap_or([1.0, 0.42, 0.12]);
+                let c = raw(m).rgb;
+                let (c, n) = match kind {
+                    0 => {
+                        // Studs on the back of the far wall.
+                        let u = q.0 * 0.7 - q.1 * 0.7;
+                        let k = if u.rem_euclid(0.13) < 0.035 {
+                            1.25
+                        } else {
+                            0.62
+                        };
+                        (c.map(|v| (0.5 * v + 0.07) * k), V(-d.0, -d.1, 0.15).unit())
+                    }
+                    1 => {
+                        let k = 0.75 + 0.5 * smooth(q.0 / 0.05 + 80.0, q.1 / 0.05 + 80.0, 37);
+                        ([0.56 * k, 0.52 * k, 0.46 * k], V(0.0, 0.0, 1.0))
+                    }
+                    _ => (c.map(|v| 0.9 * v + 0.24), V(-d.0, -d.1, 0.0).unit()),
                 };
-                return Some((gone, n, m));
+                let c = [0, 1, 2].map(|i| (c[i] * dim + 0.55 * warm * light[i]).min(0.9));
+                return Some((gone + far, n, mat(c[0], c[1], c[2])));
             }
         }
         None
@@ -1699,7 +1728,7 @@ impl Lens {
                             // Soot, in broad drifts.
                             let q = p.times(1.0 / 0.17) + V(50.0, 50.0, 50.0);
                             let soot = smooth(q.0 + 0.6 * q.2, q.1 - 0.6 * q.2, 61);
-                            tone * (1.18 - 0.85 * soot)
+                            tone * (1.12 - 0.36 * soot)
                         } else {
                             tone
                         };

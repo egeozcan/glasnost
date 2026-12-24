@@ -2149,7 +2149,6 @@ fn power(name: &str) -> (Star, Shot) {
     const BRASS: Mat = mat(0.56, 0.43, 0.21).metal(1.0);
     const COPPER: Mat = mat(0.46, 0.25, 0.14).metal(0.9);
     let mut m = Model::new();
-    let up = V(0.0, 0.0, 1.0);
     let style = match name {
         "HaloStorm" | "AegisDome" => Style::Meridian,
         "FurnaceRocket" | "SlagPlating" => Style::Kiln,
@@ -2191,30 +2190,28 @@ fn power(name: &str) -> (Star, Shot) {
         "AegisDome" => {
             // A tank sits out a barrage under the field.
             m = units::craft("MEHALO").whole();
-            // Meridians and parallels of light around it.
-            let cyan = glow(0.30, 0.85, 1.0);
-            let r = 0.92;
-            for i in 0..3 {
-                let a = 0.35 + i as f32 * PI / 3.0;
-                ring(
-                    &mut m,
-                    V(0.0, 0.0, 0.0),
-                    (V(a.cos(), a.sin(), 0.0), up),
-                    r,
-                    0.026,
-                    cyan,
-                );
-            }
-            for k in [0.0f32, 0.62] {
-                let c = V(0.0, 0.0, r * k.sin());
-                ring(
-                    &mut m,
-                    c,
-                    (V(1.0, 0.0, 0.0), V(0.0, 1.0, 0.0)),
-                    r * k.cos(),
-                    0.026,
-                    cyan,
-                );
+            // Panes of light lock together over it, turned to the shells.
+            let cyan = glow(0.30, 0.90, 1.0);
+            let face = V(0.62, 0.50, 0.60).unit();
+            let (x, y) = (
+                V(-0.50, 0.62, 0.0).unit(),
+                face.cross(V(-0.50, 0.62, 0.0).unit()),
+            );
+            for i in 0..7 {
+                let a = i as f32 * PI / 3.0 + PI / 6.0;
+                let r = if i == 6 { 0.0 } else { 0.55 };
+                let c = (face + x.times(r * a.cos()) + y.times(r * a.sin())).unit();
+                let hub = c.times(1.06);
+                let u = x - c.times(x.dot(c));
+                let u = u.unit();
+                let w = c.cross(u);
+                let at = |k: i32| {
+                    let b = k as f32 * PI / 3.0;
+                    hub + u.times(0.265 * b.cos()) + w.times(0.265 * b.sin())
+                };
+                for k in 0..6 {
+                    m.rod(at(k), at(k + 1), 0.030, cyan);
+                }
             }
             s.sky = Sky::Inferno;
             s.floor = Floor::Earth;
@@ -2835,28 +2832,50 @@ fn close_up(role: &Role, style: Style, shot: &mut Shot) -> Option<Star> {
             shot.blasts.clear();
         }
         (Role::Dock, Style::Meridian) => {
-            // A ship slides out through the ring that built it.
-            m = units::craft("MEKEEL")
-                .scale(1.55)
-                .whole()
-                .at(V(0.15, 0.0, 0.0));
-            let axes = (V(0.0, 1.0, 0.0), V(0.0, 0.0, 1.0));
-            let steel = mat(0.46, 0.51, 0.57).metal(1.0);
-            ring(&mut m, V(-0.25, 0.0, 0.42), axes, 0.98, 0.13, steel);
-            ring(&mut m, V(-0.13, 0.0, 0.42), axes, 0.98, 0.060, HOUSE);
-            ring(
-                &mut m,
-                V(-0.16, 0.0, 0.42),
-                axes,
-                0.86,
-                0.030,
-                glow(0.35, 1.0, 0.95),
+            // An anchor as tall as a house comes up out of the sea.
+            let steel = mat(0.50, 0.55, 0.61).metal(1.0);
+            let cyan = glow(0.35, 1.0, 0.95);
+            let (y, z) = (V(0.0, 1.0, 0.0), V(0.0, 0.0, 1.0));
+            m.cone(z.times(0.30), z.times(1.62), 0.17, 0.12, steel);
+            m.rod(z.times(0.62), z.times(0.92), 0.19, HOUSE);
+            for q in [-1.0, 1.0] {
+                // The arms sweep up to their flukes.
+                let arm: Vec<V> = (0..=9)
+                    .map(|i| {
+                        let a = i as f32 / 9.0 * 1.25;
+                        V(0.0, q * 0.98 * a.sin(), 1.16 - 0.96 * a.cos())
+                    })
+                    .collect();
+                limb(&mut m, &arm, 0.17, 0.12, steel);
+                let tip = arm[9];
+                m.block(
+                    (tip - z.times(0.26) - y.times(0.10 * q), tip + z.times(0.40)),
+                    (V(1.0, 0.0, 0.0), y),
+                    (0.30, 0.10),
+                    (0.03, 0.03),
+                    HOUSE,
+                );
+            }
+            m.rod(
+                z.times(1.42) - y.times(0.58),
+                z.times(1.42) + y.times(0.58),
+                0.085,
+                steel,
             );
-            (shot.bearing, shot.height, shot.tight) = (0.42, 0.06, 1.06);
-            shot.focus = Some((V(-0.2, -0.85, 0.05), V(0.75, 0.85, 1.35)));
+            for q in [-1.0, 1.0] {
+                m.ball(z.times(1.42) + y.times(0.58 * q), V(0.13, 0.13, 0.13), cyan);
+            }
+            ring(&mut m, z.times(1.84), (y, z), 0.24, 0.070, steel);
+            for i in 0..5 {
+                let c = z.times(2.16 + 0.30 * i as f32);
+                let x = if i % 2 == 0 { V(1.0, 0.0, 0.0) } else { y };
+                ring(&mut m, c, (x, z), 0.17, 0.062, iron.dim(1.5));
+            }
+            (shot.bearing, shot.height, shot.tight) = (0.42, -0.02, 1.04);
+            shot.focus = Some((V(-0.2, -1.00, -0.10), V(0.2, 1.00, 2.06)));
             shot.floor = Floor::Water;
-            shot.sky = Sky::Dusk;
-            shot.off = 1.2;
+            shot.sky = Sky::Dawn;
+            (shot.off, shot.roll) = (1.2, -0.12);
             shot.blasts.clear();
         }
         (Role::Radar, Style::Kiln) => {
@@ -2909,41 +2928,36 @@ fn close_up(role: &Role, style: Style, shot: &mut Shot) -> Option<Star> {
             shot.flares.clear();
         }
         (Role::Factory, Style::Meridian) => {
-            // A tank floats out through an iris of light.
-            let steel = mat(0.46, 0.51, 0.57).metal(1.0);
-            let axes = (V(0.0, 1.0, 0.0), V(0.0, 0.0, 1.0));
-            let c = |x: f32| V(x, 0.0, 0.70);
-            ring(
-                &mut m,
-                c(-0.70),
-                axes,
-                1.22,
-                0.26,
-                steel.with(Pattern::Hull(0.36)),
-            );
-            ring(&mut m, c(-0.44), axes, 1.22, 0.10, HOUSE);
-            ring(&mut m, c(-0.52), axes, 0.96, 0.045, glow(0.35, 1.0, 0.95));
-            m.rod(c(-1.15), c(-1.05), 1.0, iron.dim(0.35));
-            for i in 0..8 {
-                // The leaves of the iris, drawn back.
-                let a = i as f32 * TAU / 8.0 + 0.2;
-                let (y, z) = (a.cos(), a.sin());
-                m.cone(
-                    c(-0.80) + V(0.0, 0.98 * y, 0.98 * z),
-                    c(-0.80) + V(0.0, 0.60 * y - 0.22 * z, 0.60 * z + 0.22 * y),
-                    0.20,
-                    0.05,
-                    steel.dim(0.7),
+            // Arms of steel weld the armour of a tank that already floats.
+            let steel = mat(0.52, 0.57, 0.63).metal(1.0);
+            let cyan = glow(0.35, 1.0, 0.95);
+            let tank = units::craft("MEHALO").scale(1.30).whole();
+            m.add(&tank.at(V(0.0, 0.0, 0.10)));
+            for (q, z) in [(-1.0, 0.0), (1.0, 0.22)] {
+                let at = |x: f32, y: f32, h: f32| V(x, y * q, h + z);
+                let (a, b, c) = (
+                    at(-0.55, 1.25, 1.95),
+                    at(-0.05, 0.98, 1.30),
+                    at(0.22, 0.48, 0.84),
                 );
+                m.rod(a, b, 0.15, HOUSE);
+                m.ball(b, V(0.20, 0.20, 0.20), steel);
+                m.cone(b, c + (b - c).times(0.22), 0.12, 0.09, steel);
+                m.cone(c + (b - c).times(0.24), c, 0.10, 0.02, iron.dim(1.4));
+                m.ball(c, V(0.07, 0.07, 0.07), glow(0.85, 1.0, 1.0));
             }
-            let tank = units::craft("MEHALO").scale(1.20).whole();
-            m.add(&tank.at(V(0.15, 0.0, 0.16)));
-            (shot.bearing, shot.height, shot.tight) = (0.40, 0.02, 1.04);
-            shot.focus = Some((V(-0.45, -1.10, -0.40), V(0.65, 1.10, 1.45)));
-            shot.sky = Sky::Night;
-            shot.off = 1.2;
+            m.rod(V(0.0, 0.0, -0.10), V(0.0, 0.0, -0.02), 1.25, steel.dim(0.5));
+            m.rod(V(0.0, 0.0, -0.06), V(0.0, 0.0, 0.0), 1.10, cyan);
+            m.rod(V(0.0, 0.0, -0.04), V(0.0, 0.0, 0.02), 0.98, steel.dim(0.4));
+            (shot.bearing, shot.height, shot.tight) = (0.62, 0.04, 1.04);
+            shot.focus = Some((V(-0.60, -1.12, 0.02), V(0.80, 1.12, 1.84)));
+            shot.sky = Sky::Hangar;
+            (shot.off, shot.roll) = (1.2, 0.10);
             shot.blasts.clear();
-            shot.flares = vec![(0.60, 0.45, 0.50, [0.04, 0.14, 0.20])];
+            shot.flares = vec![
+                (0.40, 0.50, 0.24, [0.45, 0.95, 1.1]),
+                (0.86, 0.56, 0.20, [0.45, 0.95, 1.1]),
+            ];
         }
         (Role::Radar, Style::Meridian) => {
             // Its call goes out in rings of light across the night.

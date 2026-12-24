@@ -378,7 +378,7 @@ fn broken(lens: &Lens, model: &Model, post: bool, k: f32, seed: i32) -> Model {
         let kept = area(&left) / area(&whole);
         let same = before.as_ref().is_some_and(|b| {
             let new = left.px.iter().zip(&b.px).filter(|(a, b)| a != b).count();
-            (new as f32) < 0.20 * area(b)
+            (new as f32) < 0.29 * area(b)
         });
         let (over, under) = if k > 0.6 {
             (
@@ -386,7 +386,7 @@ fn broken(lens: &Lens, model: &Model, post: bool, k: f32, seed: i32) -> Model {
                     || !same
                         && (low < if post { 0.40 } else { 0.55 }
                             || kept < if post { 0.60 } else { 0.72 }
-                            || lost > if post { 0.62 } else { 0.50 }),
+                            || lost > if post { 0.66 } else { 0.58 }),
                 (same && kept > 0.70)
                     || lost < if post { 0.46 } else { 0.32 }
                     || (post && kept > 0.84),
@@ -503,7 +503,7 @@ fn wreck(
     // Even when nearly gone, some walls and paint show what it was.
     // Hurt, it is still clean; nearly gone, it is black with soot.
     [
-        body.scorched(if k > 0.6 { 0.44 } else { 0.34 }, seed),
+        body.scorched(if k > 0.6 { 0.34 } else { 0.20 }, seed),
         shadow,
     ]
 }
