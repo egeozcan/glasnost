@@ -356,8 +356,8 @@ impl Flesh {
                 // A lock frames the cheek, and the wind takes the rest: two
                 // broad tresses with grooves along the way they fly.
                 let groove = |k: f32| {
-                    0.07 * (smooth(k * 7.0 + 60.0, w.1 * 0.8 + 60.0, 21) - 0.5)
-                        + 0.02 * (smooth(k * 21.0 + 60.0, w.1 * 2.6 + 60.0, 22) - 0.5)
+                    0.030 * (smooth(k * 7.0 + 60.0, w.1 * 0.8 + 60.0, 21) - 0.5)
+                        + 0.008 * (smooth(k * 21.0 + 60.0, w.1 * 2.6 + 60.0, 22) - 0.5)
                 };
                 let line = |pts: [V; 4], r: [f32; 4]| {
                     (0..3).fold(9.0f32, |d, i| {
@@ -378,19 +378,19 @@ impl Flesh {
                     [
                         v(-0.10, -0.25, 0.80),
                         v(-0.30, -0.78, 0.74),
-                        v(-0.42, -1.22, 0.42),
-                        v(-0.50, -1.66, 0.52),
+                        v(-0.42, -1.10, 0.36),
+                        v(-0.50, -1.42, -0.06),
                     ],
-                    [0.26, 0.27, 0.19, 0.03],
+                    [0.34, 0.36, 0.30, 0.10],
                 );
                 let low = line(
                     [
                         v(-0.20, -0.45, 0.30),
                         v(-0.36, -0.86, 0.16),
-                        v(-0.44, -1.18, -0.16),
-                        v(-0.48, -1.52, -0.14),
+                        v(-0.44, -1.02, -0.24),
+                        v(-0.48, -1.16, -0.72),
                     ],
-                    [0.32, 0.27, 0.18, 0.03],
+                    [0.36, 0.34, 0.28, 0.08],
                 );
                 hair(melt(high, low, 0.10) + groove(w.2 + 0.35 * w.1));
             }
@@ -894,7 +894,7 @@ pub fn sit(id: &str) -> (Star, Look) {
             Some(Flesh {
                 skin: [0.64, 0.41, 0.29],
                 hair: [0.10, 0.07, 0.06],
-                shout: 0.75,
+                shout: 0.35,
                 scowl: 1.0,
                 jaw: 0.84,
                 build: (1.02, 0.94),
@@ -1098,7 +1098,7 @@ pub fn sit(id: &str) -> (Star, Look) {
                 );
             }
             fist(&mut m, v(0.66, 1.16, -0.62), 1.0, RUBBER);
-            look.roll = -0.17;
+            look.roll = -0.08;
             look.mood = 0;
             look.bearing = -0.46;
             look.height = -0.16;
@@ -1106,12 +1106,12 @@ pub fn sit(id: &str) -> (Star, Look) {
             Some(Flesh {
                 skin: [0.76, 0.54, 0.43],
                 hair: [0.50, 0.16, 0.06],
-                scowl: 1.0,
+                scowl: 0.45,
                 glamour: true,
                 nose: 0.40,
                 build: (1.00, 0.92),
-                age: 0.25,
-                shout: 0.6,
+                age: 0.0,
+                shout: 0.0,
                 fat: 0.30,
                 jaw: 0.74,
                 mane: 1.0,
@@ -1133,7 +1133,7 @@ pub fn sit(id: &str) -> (Star, Look) {
                 EMBER,
             );
             m.rod(v(0.30, -1.09, -0.70), v(0.62, -1.09, -0.70), 0.42, GUNMETAL);
-            fist(&mut m, v(0.62, -1.08, -0.62), -1.0, HIDE);
+            fist(&mut m, v(0.62, -1.08, -0.62), -1.0, HIDE.dim(0.55));
             scarf(&mut m, PAINT.metal(0.0).dim(0.62));
             look.roll = 0.12;
             look.height = -0.20;

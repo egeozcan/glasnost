@@ -379,39 +379,6 @@ fn crook(
     }
 }
 
-/// A discharge around a point.
-fn zap(r: f32, frames: usize, ramp: Ramp, lamp: u8, seed: i32) -> Vec<Picture> {
-    let s = (r * 2.4) as i32 / 2 * 2 + 4;
-    (0..frames)
-        .map(|f| {
-            let t = f as f32 / frames as f32;
-            let c = s as f32 / 2.0;
-            // A ball of light: white at its heart, thinning evenly outward.
-            let mut p = paint(s, s, |x, y| {
-                let d = (x * x + y * y * 1.6).sqrt() / (r * (0.62 + 0.38 * t));
-                let own = smooth(x / 5.0 + 50.0, y / 5.0 + 50.0, seed + f as i32);
-                let v = (1.0 - t).powf(0.9) * (1.0 - d * (0.80 + 0.40 * own)).max(0.0);
-                let dot = screen(x.floor() as i32 + s, y.floor() as i32 + s);
-                (v > 0.03 + 0.17 * dot).then_some(Dot::Ray(ramp, 1.45 * v))
-            });
-            for i in 0..(5.0 * (1.0 - t) + 1.0) as i32 {
-                let a = noise(i, f as i32, seed) * TAU;
-                let d = r * (0.6 + 0.6 * noise(i, f as i32, seed + 1)) * (0.6 + 0.5 * t);
-                crook(
-                    &mut p,
-                    (c, c),
-                    (c + a.cos() * d, c + a.sin() * d * 0.7),
-                    r * 0.5,
-                    seed + i + f as i32 * 9,
-                    lamp,
-                    None,
-                );
-            }
-            p
-        })
-        .collect()
-}
-
 /// Sap that bursts, spreads in a seething pool and eats away in vapour.
 fn acid(r: f32, frames: usize, seed: i32) -> Vec<Picture> {
     let (w, h) = ((r * 2.6) as i32 / 2 * 2 + 4, (r * 2.8) as i32 / 2 * 2 + 4);
@@ -788,56 +755,73 @@ fn noise_loop(x: f32, y: f32, n: i32, k: i32) -> f32 {
     top + (low - top) * b
 }
 
-/// The Compact's burst: a white star, a broken ring of light and flying
-/// slivers of crystal.
-fn nova(r: f32, frames: usize, seed: i32) -> Vec<Picture> {
-    let size = (r * 3.2) as i32 / 2 * 2 + 8;
-    let n = 5 + (r / 3.0) as i32;
+/// A discharge: a knot of glowing gas that swells, tears open and leaves
+/// thin smoke, with sparks thrown out of it and arcs over the ground.
+fn plasma(r: f32, frames: usize, (hot, cold, lamp): (Ramp, Ramp, u8), seed: i32) -> Vec<Picture> {
+    let size = (r * 3.6) as i32 / 2 * 2 + 8;
+    let n = 7 + (r / 6.0) as i32;
     (0..frames)
         .map(|f| {
-            let t = f as f32 / (frames - 1).max(1) as f32;
-            let mut p = paint(size, size, |x, y| {
-                let (x, y) = (x / r, y / r);
+            let t = (f as f32 + 0.4) / frames as f32;
+            let open = 1.0 - (1.0 - t).powf(4.0);
+            let mut puffs = vec![Puff {
+                at: V(0.0, 0.0, 0.0),
+                r: r * (0.34 + 0.22 * open) * (1.0 - 0.4 * t),
+                heat: 1.75 - 1.9 * t,
+            }];
+            // Tongues of it lash out to all sides.
+            for i in 0..n {
+                let q = |k: i32| noise(i, k, seed);
+                let a = (i as f32 + 0.9 * q(1)) / n as f32 * TAU;
+                let far = (0.50 + 0.55 * q(2)) * open;
+                for k in 0..3 {
+                    let u = 0.42 + 0.29 * k as f32;
+                    puffs.push(Puff {
+                        at: V(
+                            r * a.cos() * far * u,
+                            r * (0.66 * a.sin() * far * u - 0.42 * t * t),
+                            r * 0.6 * a.sin() * far * u,
+                        ),
+                        r: r * (0.27 - 0.065 * k as f32) * (1.0 - 0.30 * t),
+                        heat: 1.42 - 1.75 * t - 0.16 * k as f32 + 0.35 * (q(3) - 0.5),
+                    });
+                }
+            }
+            let thin = 0.22 + 0.95 * t;
+            let mut p = billow((size, size), &puffs, (cold, hot), thin, seed + 5);
+            let mid = size as f32 / 2.0;
+            for i in 0..n {
                 // Sparks fly out and fall.
-                for i in 0..n {
-                    let q = |k: i32| noise(i, k, seed);
-                    let a = (i as f32 + 0.8 * q(1)) / n as f32 * TAU;
-                    let far = (0.6 + 0.8 * q(2)) * (1.0 - (1.0 - t).powf(2.0));
-                    let drop = 0.7 * t * t * (0.5 + q(3));
-                    let (dx, dy) = (x - a.cos() * far, y - a.sin() * 0.7 * far - drop);
-                    if t > 0.08 && t < 0.55 + 0.4 * q(4) && dx * dx + dy * dy < (0.9 / r).powi(2) {
-                        return Some(Dot::Lamp(if t < 0.45 { 0 } else { 8 }));
+                let q = |k: i32| noise(i, k, seed + 40);
+                if t > 0.45 + 0.4 * q(4) {
+                    continue;
+                }
+                let a = (i as f32 + 0.8 * q(1)) / n as f32 * TAU;
+                for k in 0..3 {
+                    let u = t - 0.022 * k as f32;
+                    if u < 0.10 {
+                        continue;
                     }
+                    let far = r * (0.6 + 0.7 * q(2)) * (1.0 - (1.0 - u).powi(2));
+                    let drop = r * 0.8 * u * u * (0.5 + q(3));
+                    let c = [LAMPS, LAMPS + lamp, hot.at(8)][k];
+                    p.set(
+                        (mid + a.cos() * far) as i32,
+                        (mid + a.sin() * 0.7 * far + drop) as i32,
+                        c,
+                    );
                 }
-                // A ball of light with a soft, broken edge that collapses.
-                let grain = noise((x * r) as i32 + 300, (y * r) as i32 + 300, seed + f as i32);
-                let d = (x * x + y * y * 1.35).sqrt();
-                let lump = wisps(x * r, y * r, 2.5 + r * 0.12, seed + f as i32 / 2);
-                let size = (0.45 + 1.3 * t).min(0.95) * (1.0 - 0.35 * t);
-                let v = (1.0 - d / size) * (1.0 - t).powf(0.7) + 0.35 * (lump - 0.5);
-                let dot = screen((x * r) as i32 + 512, (y * r) as i32 + 512);
-                if d < size * 1.25 && v > 0.03 + 0.17 * dot {
-                    return Some(Dot::Ray(Ramp::Water, 1.25 * v));
-                }
-                // Thin smoke is left.
-                let drift = y + 0.45 * t;
-                let haze = wisps(x * r, drift * r, 3.0 + r * 0.10, seed + 3);
-                let d = (x * x + drift * drift * 1.5).sqrt() / (0.5 + 0.5 * t);
-                (t > 0.25 && haze - 0.45 * d - 0.16 * grain > 0.02 + 0.45 * (t - 0.35).max(0.0))
-                    .then_some(Dot::Tone(Ramp::Steel, 0.22 + 0.45 * haze))
-            });
-            // Arcs feel their way along the ground.
-            let c = size as f32 / 2.0;
-            for i in 0..(5.0 * (1.0 - 1.25 * t)).ceil().max(0.0) as i32 {
+            }
+            for i in 0..(4.0 * (1.0 - 1.5 * t)).ceil().max(0.0) as i32 {
                 let a = noise(i, f as i32, seed + 3) * TAU;
-                let far = r * (0.65 + 0.7 * noise(i, f as i32, seed + 4));
+                let far = r * (0.70 + 0.55 * noise(i, f as i32, seed + 4));
                 crook(
                     &mut p,
-                    (c, c),
-                    (c + a.cos() * far, c + a.sin() * far * 0.65),
-                    r * 0.5,
+                    (mid + a.cos() * 0.3 * r, mid + a.sin() * 0.2 * r),
+                    (mid + a.cos() * far, mid + a.sin() * far * 0.65),
+                    r * 0.4,
                     seed + i + f as i32 * 7,
-                    8,
+                    lamp,
                     None,
                 );
             }
@@ -1762,7 +1746,8 @@ fn gift(kind: &str) -> Vec<Picture> {
                 let d = ((x / 20.0).powi(2) + ((y - 16.0) / 9.0).powi(2)).sqrt();
                 let wide = 0.25 + 0.75 * (1.0 - (1.0 - t).powi(3));
                 let v = 1.0 - (d - wide).abs() * 7.0;
-                (v > 0.25 && t < 0.7).then_some(Dot::Tone(Ramp::Fire, 0.55 + 0.45 * v - 0.5 * t))
+                let v = v * (1.0 - t / 0.7) + 0.5 * (noise(x as i32 + 60, y as i32 + 60, 77) - 0.5);
+                (v > 0.18 && t < 0.7).then_some(Dot::Ray(Ramp::Fire, 0.15 + 0.6 * v))
             });
             let small = 1.0 - ((t - 0.75) * 3.6).max(0.0);
             let p = lump(&m.yaw(TAU * t + 0.6).scale(small), 40, 40, 1.0);
@@ -1804,7 +1789,10 @@ pub fn frames(name: &str) -> Vec<Picture> {
         // The Compact's craft go up in cold light, the Choir's in sap.
         "BURSTME" => {
             let heat = Heat(Ramp::Water, Ramp::Steel, 8);
-            over(blast(42.0, 21, 31, heat), &nova(44.0, 15, 33))
+            over(
+                blast(42.0, 21, 31, heat),
+                &plasma(42.0, 15, (Ramp::Water, Ramp::Steel, 8), 33),
+            )
         }
         "BURSTVC" => {
             let heat = Heat(Ramp::Grass, Ramp::Grey, 6);
@@ -1820,15 +1808,15 @@ pub fn frames(name: &str) -> Vec<Picture> {
         "PIFF2" => chips((Ramp::Concrete, 0.66, 1), 13, 6, 9),
         "PIFFC" => chips((Ramp::Snow, 0.72, 8), 11, 6, 5),
         "PIFFG" => chips((Ramp::Concrete, 0.50, 6), 11, 6, 6),
-        "ZAPS" => nova(20.0, 11, 41),
-        "ZAPM" => nova(27.0, 13, 47),
-        "ZAPL" => nova(42.0, 17, 53),
-        "ZAPG" => zap(23.0, 10, Ramp::Grass, 6, 8),
+        "ZAPS" => plasma(20.0, 11, (Ramp::Water, Ramp::Steel, 8), 41),
+        "ZAPM" => plasma(28.0, 13, (Ramp::Water, Ramp::Steel, 8), 47),
+        "ZAPL" => plasma(43.0, 17, (Ramp::Water, Ramp::Steel, 8), 53),
+        "ZAPG" => plasma(24.0, 10, (Ramp::Grass, Ramp::Concrete, 6), 8),
         "SPLATS" => acid(25.0, 14, 3),
         "SPLATL" => acid(38.0, 20, 14),
         "FLASHO" => flash(30.0, 5, Ramp::Fire, 1, 1),
         "FLASHB" => flash(36.0, 5, Ramp::Fire, 2, 2),
-        "FLASHC" => zap(27.0, 5, Ramp::Water, 8, 1),
+        "FLASHC" => plasma(25.0, 5, (Ramp::Water, Ramp::Steel, 8), 1),
         "FLASHX" => flash(32.0, 5, Ramp::Water, 8, 4),
         "DRIP" => drip(7),
         "FLASHG" => flash(30.0, 5, Ramp::Grass, 6, 1),
@@ -1968,7 +1956,7 @@ pub fn frames(name: &str) -> Vec<Picture> {
         "CLOUD2" => cloud(95),
         "BOLT1" => bolt(7),
         "BOLT2" => bolt(19),
-        "BOLTHIT" => zap(34.0, 12, Ramp::Water, 8, 33),
+        "BOLTHIT" => plasma(34.0, 12, (Ramp::Water, Ramp::Steel, 8), 33),
         "CHORUS1" => chorus(false),
         "CHORUS2" => chorus(true),
         _ => gift(name),

@@ -1217,7 +1217,7 @@ pub fn tiles(th: Theater, banks: &[Bank]) -> Vec<(String, Vec<u8>)> {
                     // throws a shadow and the far one catches the light.
                     let (t, toward) = (bare(u, v), bare(u - 0.025, v + 0.06));
                     let edge = (1.0 - (2.0 * t - 1.0).abs()).clamp(0.0, 1.0).sqrt();
-                    let lip = 1.0 + edge * (1.1 * (toward - t)).clamp(-0.30, 0.18);
+                    let lip = 1.0 + edge * (1.7 * (toward - t)).clamp(-0.40, 0.26);
                     // Blade by blade the one gives way to the other.
                     let blades =
                         0.62 * (wrap(u, v, 26, 123) - 0.5) + 0.40 * (wrap(u, v, 14, 124) - 0.5);
@@ -1245,7 +1245,7 @@ pub fn tiles(th: Theater, banks: &[Bank]) -> Vec<(String, Vec<u8>)> {
     for (i, other) in (0..42).flat_map(|i| (0..3).map(move |o| (i, o))) {
         let (m, k) = (i / 3 + 1, i % 3 + 3 * other);
         let wet = |c: usize| if m & (1 << c) != 0 { 1.0f32 } else { 0.0 };
-        let paint = move |u: f32, v: f32| {
+        let depth = move |u: f32, v: f32| {
             // A corner alone is cut off by a nearly straight line, so that a
             // shore across the screen runs level and only the noise bends it.
             // Its ends are rounded off, or ponds would look cut out.
@@ -1264,7 +1264,16 @@ pub fn tiles(th: Theater, banks: &[Bank]) -> Vec<(String, Vec<u8>)> {
             };
             let own = (wrap(u, v, 3, 200 + 7 * k as i32) - 0.5) * inside(u, v)
                 + 0.10 * (wrap(u, v, 6, 201 + 7 * k as i32) - 0.5) * inside(u, v);
-            let f = f + 0.05 + 0.045 * (wrap(u, v, 9, 90) - 0.5) + 0.48 * own;
+            f + 0.05 + 0.045 * (wrap(u, v, 9, 90) - 0.5) + 0.48 * own
+        };
+        let paint = move |u: f32, v: f32| {
+            let f = depth(u, v);
+            // The land ends in a bank: where it looks away from the sun it is
+            // dark and throws a shadow on the water, elsewhere it is lit.
+            const D: f32 = 0.05;
+            let (cu, cv) = (u.clamp(D, 1.0 - D), v.clamp(D, 1.0 - D));
+            let sunny = (depth(cu - D, cv + D) - depth(cu + D, cv - D)) / 0.11;
+            let sunny = sunny.clamp(-1.0, 1.0);
             let beach = match th {
                 Theater::Snow => [0.60, 0.68, 0.76],
                 Theater::Lunar => [0.36, 0.36, 0.40],
@@ -1309,6 +1318,8 @@ pub fn tiles(th: Theater, banks: &[Bank]) -> Vec<(String, Vec<u8>)> {
             if f > 0.62 {
                 let shallow = mix(water, [0.45, 0.72, 0.72], 0.50);
                 let c = mix(shallow, water, (f - 0.62) * 2.65);
+                let shade = (-sunny).max(0.0) * (1.0 - (f - 0.62) / 0.14).clamp(0.0, 1.0);
+                let c = scale(c, 1.0 - 0.45 * shade);
                 // A second line of foam rides in behind the first.
                 let line = f + 0.10 * (wrap(u, v, 6, 96) - 0.5);
                 if (0.735..0.765).contains(&line) && wrap(u, v, 7, 99) > 0.50 {
@@ -1321,7 +1332,7 @@ pub fn tiles(th: Theater, banks: &[Bank]) -> Vec<(String, Vec<u8>)> {
                 mix(foam, water, 0.25)
             } else if f > 0.47 {
                 // Wet and dark, then dry, then the ground itself: no rim.
-                wet_sand(0.62 + (0.62 - f) * 1.5)
+                wet_sand((0.62 + (0.62 - f) * 1.5) * (1.0 + 0.40 * sunny))
             } else {
                 let wide = match bank {
                     0 => 0.02,
@@ -1335,7 +1346,14 @@ pub fn tiles(th: Theater, banks: &[Bank]) -> Vec<(String, Vec<u8>)> {
                     scale(sand, 0.94),
                     dry.clamp(0.0, 0.92),
                 );
-                scale(c, if cut { 1.0 - 0.38 * free } else { 1.0 })
+                let face = ((f - 0.355) / 0.03).clamp(0.0, 1.0) * (0.55 + 0.45 * free);
+                let lip = if (0.325..0.355).contains(&f) {
+                    0.14 * free
+                } else {
+                    0.0
+                };
+                let k = if cut { 1.0 - 0.20 * free } else { 1.0 };
+                scale(c, (k + lip) * (1.0 + 0.42 * sunny * face - 0.10 * face))
             }
         };
         put("shr", i + 1, other, tile(0, land::BEACH, &paint));

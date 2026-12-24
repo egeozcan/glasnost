@@ -517,24 +517,33 @@ fn meridian(id: &str) -> Craft {
                     SLATE,
                 );
             }
-            // Two lift fans lie flat beside the engine, like a dragonfly's
-            // wings: it is no boat.
+            // One great caged propeller stands astern, taller than the driver.
+            let hub = V(-0.60, 0.0, 0.50);
+            ring(&mut m, hub, (Y, Z), 0.265, 0.045, HOUSE);
+            m.rod(hub - V(0.02, 0.0, 0.0), hub, 0.235, PIT);
+            for a in [0.6f32, 1.65, 2.70] {
+                let d = V(0.0, 0.225 * a.cos(), 0.225 * a.sin());
+                m.rod(
+                    hub + V(0.02, 0.0, 0.0) - d,
+                    hub + V(0.02, 0.0, 0.0) + d,
+                    0.030,
+                    CHROME,
+                );
+                m.rod(
+                    hub - V(0.05, 0.0, 0.0) - d,
+                    hub - V(0.05, 0.0, 0.0) + d,
+                    0.030,
+                    CHROME,
+                );
+            }
+            m.cone(hub, hub + V(0.13, 0.0, 0.0), 0.075, 0.030, GREY);
             for s in SIDES {
-                let c = V(-0.40, 0.47 * s, 0.27);
-                m.rod(c - V(0.0, 0.0, 0.05), c + V(0.0, 0.0, 0.05), 0.200, GREY);
-                m.rod(c + V(0.0, 0.0, 0.03), c + V(0.0, 0.0, 0.065), 0.205, HOUSE);
-                m.rod(c + V(0.0, 0.0, 0.04), c + V(0.0, 0.0, 0.070), 0.155, PIT);
-                for a in [0.5f32, 2.07] {
-                    let d = V(0.150 * a.cos(), 0.150 * a.sin(), 0.0);
-                    m.rod(
-                        c + V(0.0, 0.0, 0.07) - d,
-                        c + V(0.0, 0.0, 0.07) + d,
-                        0.026,
-                        STEEL,
-                    );
-                }
-                m.ball(c + V(0.0, 0.0, 0.08), V(0.045, 0.045, 0.035), CHROME);
-                m.rod(c - V(0.0, 0.0, 0.10), c - V(0.0, 0.0, 0.05), 0.150, CYAN);
+                m.rod(
+                    V(-0.50, 0.12 * s, 0.22),
+                    hub + V(0.0, 0.16 * s, -0.20),
+                    0.030,
+                    GUNMETAL,
+                );
             }
             // The engine at the crown of the arch.
             m.taper(
@@ -2776,7 +2785,7 @@ fn choir(id: &str) -> Craft {
                 t.slab(
                     V(-0.18, 0.225 * s - 0.018, 0.36),
                     V(0.34, 0.036, 0.20),
-                    PALE,
+                    HOUSE,
                 );
             }
             tank(&mut t, V(-0.24, -0.15, 0.44), V(-0.24, 0.15, 0.44), 0.065);
@@ -2792,7 +2801,7 @@ fn choir(id: &str) -> Craft {
                     let (u, v) = (i as f32 - 1.0, j as f32 - 1.0);
                     let f = V(-0.02 + 0.090 * u, 0.105 * v, 0.44);
                     let d = (d + V(0.07 * u, 0.16 * v, 0.0)).unit();
-                    t.rod(f, f + d.times(0.26), 0.042, GUNMETAL);
+                    t.rod(f, f + d.times(0.26), 0.042, COPPER);
                     t.rod(f, f + d.times(0.42), 0.018, BRASS);
                     t.cone(f + d.times(0.38), f + d.times(0.58), 0.042, 0.006, BONE);
                     t.ball(f + d.times(0.375), V(0.040, 0.040, 0.034), SAP);
@@ -2806,7 +2815,7 @@ fn choir(id: &str) -> Craft {
                     0.44,
                     0.26,
                     0.050,
-                    [PALE, GUNMETAL, PALE],
+                    [PALE, COPPER, PATINA],
                 ),
                 Some(t),
             );
