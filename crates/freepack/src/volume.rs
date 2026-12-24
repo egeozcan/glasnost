@@ -29,6 +29,8 @@ pub struct Sight {
     pub fire: f32,
     /// How hot that fire is, 0 to 1.
     pub heat: f32,
+    /// How open to the sky that spot is, 0 to 1, whatever it is made of.
+    pub form: f32,
 }
 
 const N: usize = 64;
@@ -247,10 +249,10 @@ pub fn look((w, h): (i32, i32), puffs: &[Puff], thin: f32, seed: i32) -> Vec<Sig
     let sun = V(0.52, -0.66, 0.54).unit();
     let thick = 5.4 / mean.max(3.0);
     let stride = (0.26 * mean).max(cell);
-    let lit: Vec<f32> = (0..all)
+    let lit: Vec<[f32; 2]> = (0..all)
         .map(|at| {
             if grid.dens[at] <= 0.0 {
-                return 0.0;
+                return [0.0; 2];
             }
             let (i, j, k) = (at % n[0], at / n[0] % n[1], at / n[0] / n[1]);
             let p = lo + V(i as f32 + 0.5, j as f32 + 0.5, k as f32 + 0.5).times(cell);
@@ -262,10 +264,9 @@ pub fn look((w, h): (i32, i32), puffs: &[Puff], thin: f32, seed: i32) -> Vec<Sig
                 .sum();
             // What has just burnt is black with soot; it pales as it cools.
             let soot = 1.0 - 0.62 * ((warm[at] + 0.45) / 0.70).clamp(0.0, 1.0);
-            (0.68 * (-0.80 * thick * stride * deep).exp()
-                + 0.32 * (-0.80 * thick * stride * sky).exp())
-                * soot
-                * grain[at]
+            let open = 0.68 * (-0.80 * thick * stride * deep).exp()
+                + 0.32 * (-0.80 * thick * stride * sky).exp();
+            [open * soot * grain[at], open]
         })
         .collect();
     for y in 0..h {
@@ -294,6 +295,7 @@ pub fn look((w, h): (i32, i32), puffs: &[Puff], thin: f32, seed: i32) -> Vec<Sig
                 let ci = ci.clamp(0.0, n[0] as f32 - 1.0) as usize;
                 let cj = cj.clamp(0.0, n[1] as f32 - 1.0) as usize;
                 let (mut left, mut light, mut fire, mut heat) = (1.0f32, 0.0, 0.0, 0.0);
+                let mut form = 0.0;
                 for k in (0..n[2]).rev() {
                     let at = (k * n[1] + cj) * n[0] + ci;
                     let d = grid.dens[at];
@@ -302,7 +304,8 @@ pub fn look((w, h): (i32, i32), puffs: &[Puff], thin: f32, seed: i32) -> Vec<Sig
                     }
                     let hide = left * (1.0 - (-thick * cell * d * 1.25).exp());
                     let burn = ((warm[at] - 0.30) / 0.22).clamp(0.0, 1.0);
-                    light += hide * (1.0 - burn) * lit[at];
+                    light += hide * (1.0 - burn) * lit[at][0];
+                    form += hide * lit[at][1];
                     fire += hide * burn;
                     heat += hide * burn * ((warm[at] - 0.30) / 1.05).clamp(0.0, 1.0);
                     left -= hide;
@@ -315,12 +318,14 @@ pub fn look((w, h): (i32, i32), puffs: &[Puff], thin: f32, seed: i32) -> Vec<Sig
                 s.light += w * light;
                 s.fire += w * fire;
                 s.heat += w * heat;
+                s.form += w * form;
             }
             out[(y * w + x) as usize] = Sight {
                 cover: s.cover,
                 light: s.light / (s.cover - s.fire).max(0.02),
                 fire: s.fire / s.cover.max(0.02),
                 heat: s.heat / s.fire.max(0.02),
+                form: s.form / s.cover.max(0.02),
             };
         }
     }

@@ -285,6 +285,32 @@ fn limb(model: &Model, number: usize) -> Option<Limb> {
         // Dirt clings to its foot.
         let dirt = 1.0 - 0.36 * ((0.22 - high) / 0.08).clamp(0.0, 1.0);
         let tone = tone * even * run * (1.0 + band) * wash * dirt;
+        // The upper edge of a plate, where it drops by more than a pixel.
+        let drop = |dx: i32, dy: i32| {
+            solid(x - 2 * dx, y - 2 * dy, z)
+                && (1..4).any(|w| {
+                    (0..3).all(|k| !solid(x + w * dx, y + w * dy, z - k))
+                        && (1..w).all(|i| solid(x + i * dx, y + i * dy, z))
+                })
+        };
+        let rim = (m.metal > 0.12 || m.house)
+            && !m.glow
+            && (1..4).all(|k| !solid(x, y, z + k))
+            && [(1, 0), (-1, 0), (0, 1), (0, -1)]
+                .iter()
+                .any(|d| drop(d.0, d.1));
+        if rim && m.house {
+            // Paint is brightest along its edges, and chipped there to steel.
+            let chip = smooth(p.0 * 13.0 + 40.0, (p.1 + p.2) * 13.0 + 40.0, 31);
+            rims.insert(
+                (x, y, z),
+                if chip > 0.70 {
+                    palette::nearest([0.60, 0.61, 0.62])
+                } else {
+                    palette::house(1.0)
+                },
+            );
+        }
         let color = if m.house {
             // Its shades run wider than those of bare plate.
             // Gloss lies along its shoulders and in a slanting streak over
@@ -336,26 +362,15 @@ fn limb(model: &Model, number: usize) -> Option<Limb> {
                     // The upper rim of a plate catches the sun as a hard line.
                     // It is as wide as a pixel and a half, or it would break
                     // up into dots.
-                    let drop = |dx: i32, dy: i32| {
-                        solid(x - 2 * dx, y - 2 * dy, z)
-                            && (1..4).any(|w| {
-                                (0..3).all(|k| !solid(x + w * dx, y + w * dy, z - k))
-                                    && (1..w).all(|i| solid(x + i * dx, y + i * dy, z))
-                            })
-                    };
-                    let rim = m.metal > 0.12
-                        && (1..4).all(|k| !solid(x, y, z + k))
-                        && [(1, 0), (-1, 0), (0, 1), (0, -1)]
-                            .iter()
-                            .any(|d| drop(d.0, d.1));
+
                     if rim {
-                        let shine = (1.6 * tone).clamp(1.0, 2.1);
+                        let shine = (1.8 * tone).clamp(1.25, 2.2);
                         rims.insert(
                             (x, y, z),
                             // However dark the plate, its edge is bare steel.
                             palette::lit(
                                 m.rgb
-                                    .map(|c| c.max(0.36 * m.metal.max(0.6)) * 0.70 + c * 0.30),
+                                    .map(|c| c.max(0.44 * m.metal.max(0.7)) * 0.75 + c * 0.25),
                                 shine,
                                 0.66 * m.metal.max(0.6),
                             ),

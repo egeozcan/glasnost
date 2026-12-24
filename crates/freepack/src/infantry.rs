@@ -44,7 +44,6 @@ const HIDE: Mat = soft(0.44, 0.34, 0.23);
 /// Pale tarred canvas, for the Combine's rocketeers.
 const CANVAS: Mat = soft(0.40, 0.33, 0.29);
 const PATINA_PALE: Mat = mat(0.36, 0.52, 0.45).metal(0.5);
-const COPPER_PALE: Mat = mat(0.66, 0.38, 0.22).metal(0.8);
 const WOOD: Mat = soft(0.36, 0.21, 0.12);
 const SOOT: Mat = soft(0.11, 0.10, 0.10);
 /// The Foreman's sheepskin.
@@ -512,6 +511,23 @@ fn figure(id: &str, pose: Pose) -> Model {
                 (0.034, 0.24),
                 GUNMETAL,
             );
+            // Ribs and a padded strap on its back.
+            for z in [-0.30, 0.02, 0.34] {
+                g.slab(
+                    c + v(-0.085, 0.0, z - 0.03),
+                    c + v(-0.085, 0.0, z + 0.03),
+                    (0.026, 0.20),
+                    (0.026, 0.20),
+                    STEEL,
+                );
+            }
+            g.slab(
+                c + v(-0.105, 0.0, -0.18),
+                c + v(-0.105, 0.0, 0.22),
+                (0.024, 0.055),
+                (0.024, 0.055),
+                LEATHER,
+            );
             for (h, w, x, tone) in [
                 (0.47, 0.255, 0.0, CYAN),
                 (0.44, 0.225, 0.028, STEEL),
@@ -857,7 +873,8 @@ fn figure(id: &str, pose: Pose) -> Model {
             // with two green eyes, and a lance with an ampoule of acid.
             g.legs(0.060, BONE, BOOT);
             g.skirts(0.22, 0.54, 0.175, 0.130, BONE);
-            g.trunk(v(0.0, 0.0, 0.46), v(0.0, 0.0, 0.80), 0.120, 0.140, PAINT);
+            g.trunk(v(0.0, 0.0, 0.46), v(0.0, 0.0, 0.80), 0.124, 0.146, BONE);
+            g.trunk(v(0.04, 0.0, 0.54), v(0.04, 0.0, 0.80), 0.108, 0.124, PAINT);
             g.rod(v(0.0, 0.0, 0.50), v(0.0, 0.0, 0.545), 0.136, BRASS);
             mask(&mut g, PATINA_PALE);
             // A steel-helmet's flare at the neck and a brass comb over it.
@@ -875,9 +892,9 @@ fn figure(id: &str, pose: Pose) -> Model {
                 (0.070, 0.016),
                 BRASS,
             );
-            // Copper caps on the shoulders.
+            // Painted caps on the shoulders.
             for s in [-1.0, 1.0] {
-                g.ball(v(0.0, 0.17 * s, 0.78), 0.082, COPPER_PALE);
+                g.ball(v(0.0, 0.17 * s, 0.78), 0.090, PAINT);
             }
             pack(&mut g, PATINA, 0.095);
             let (r, _) = g.arms(0.050, BONE, SOOT);
@@ -938,7 +955,7 @@ fn figure(id: &str, pose: Pose) -> Model {
         "VCGRAFT" => {
             // The engineer: a diver's copper helmet and two extra arms of
             // steel that fold over the shoulders.
-            g.legs(0.068, SLIME, BOOT);
+            g.legs(0.068, OCHRE, BOOT);
             g.trunk(v(0.0, 0.0, 0.40), v(0.0, 0.0, 0.80), 0.140, 0.152, OCHRE);
             g.trunk(v(0.05, 0.0, 0.26), v(0.05, 0.0, 0.60), 0.130, 0.110, PAINT);
             g.rod(v(0.0, 0.0, 0.78), v(0.0, 0.0, 0.83), 0.150, BRASS);
@@ -963,7 +980,7 @@ fn figure(id: &str, pose: Pose) -> Model {
                 c + v(0.0, 0.0, 0.09),
                 (0.19, 0.085),
                 (0.19, 0.085),
-                SAFETY,
+                PAINT,
             );
             g.slab(
                 c - v(0.0, 0.0, 0.02),

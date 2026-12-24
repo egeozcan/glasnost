@@ -1981,26 +1981,26 @@ fn vehicle_shot(id: &str, style: Style, role: usize) -> Shot {
         "MESKIFF" => (0.44, 0.10, 1.16),
         "MEHALO" => (0.52, 0.04, 1.06),
         "MEVIGIL" => (0.50, 0.02, 0.98),
-        "MELENS" => (-0.52, 0.01, 1.08),
+        "MELENS" => (-0.44, 0.02, 1.0),
         "MEBARGE" => (-0.50, -0.06, 1.06),
         "MEKEEL" => (0.40, 0.02, 1.10),
         "MESPIRE" => (0.40, -0.06, 1.06),
         "KIWORKS" => (0.50, -0.05, 1.16),
-        "KIHAUL" => (0.66, 0.16, 0.92),
+        "KIHAUL" => (0.62, 0.12, 1.0),
         "KIRIVET" => (0.62, 0.0, 1.20),
         "KIANVIL" => (0.46, -0.005, 1.14),
         "KIRATTLE" => (-1.05, 0.0, 1.10),
         "KITHUMP" => (-0.56, 0.05, 1.0),
-        "KICRATE" => (0.46, -0.02, 1.10),
+        "KICRATE" => (0.50, 0.14, 1.04),
         "KITUG" => (0.66, 0.14, 1.02),
         "KIDREAD" => (0.30, 0.02, 1.04),
         "VCMOTHER" => (-0.48, 0.0, 0.94),
-        "VCGRAZE" => (0.66, 0.17, 0.98),
-        "VCBEETLE" => (-0.42, 0.13, 1.0),
+        "VCGRAZE" => (0.80, 0.02, 1.0),
+        "VCBEETLE" => (0.34, 0.16, 1.0),
         "VCBEHEM" => (0.14, 0.24, 1.02),
         "VCTHORN" => (-0.42, 0.02, 1.0),
         "VCSNAIL" => (0.55, 0.02, 1.0),
-        "VCLOUSE" => (-0.62, 0.08, 1.06),
+        "VCLOUSE" => (-0.95, 0.10, 1.0),
         "VCEEL" => (0.34, 0.06, 1.12),
         "VCKRAKEN" => (0.52, 0.06, 1.06),
         _ => (s.bearing, s.height, s.tight),
@@ -2038,7 +2038,13 @@ fn vehicle_shot(id: &str, style: Style, role: usize) -> Shot {
             s.skyline = Skyline::Works;
         }
         "KITHUMP" | "KIHAUL" | "VCEEL" => s.sky = Sky::Dawn,
-        "KICRATE" | "KITUG" => s.sky = Sky::Storm,
+        // It swims as well as it drives.
+        "KICRATE" => {
+            (s.sky, s.skyline) = (Sky::Dawn, Skyline::Ruins);
+            s.floor = Floor::Water;
+        }
+        "KITUG" => s.sky = Sky::Storm,
+        "VCSNAIL" => (s.sky, s.skyline) = (Sky::Dawn, Skyline::Spires),
         // Pale hulls stand against a burning evening.
         "MEKEEL" => s.sky = Sky::Dusk,
         "MEBARGE" => {
@@ -2066,9 +2072,10 @@ fn vehicle_shot(id: &str, style: Style, role: usize) -> Shot {
         "MEVIGIL" => Place::Raid,
         "MEHALO" | "KITHUMP" | "VCBEHEM" => Place::Burning,
         "MEBARGE" | "KIRIVET" | "VCBEETLE" => Place::Alps,
-        "KIHAUL" | "VCLOUSE" | "VCGRAZE" => Place::Mesa,
-        "KIANVIL" | "KICRATE" | "KITUG" => Place::Balloons,
-        "MELENS" | "VCSNAIL" | "VCWASP" => Place::Moon,
+        "VCLOUSE" | "VCGRAZE" => Place::Mesa,
+        "MELENS" => Place::Burning,
+        "KIANVIL" | "KITUG" => Place::Balloons,
+        "VCWASP" => Place::Moon,
         _ => Place::Open,
     };
     if s.place != Place::Open {
@@ -2078,7 +2085,7 @@ fn vehicle_shot(id: &str, style: Style, role: usize) -> Shot {
     match s.place {
         Place::Raid | Place::Moon => s.sky = Sky::Night,
         Place::Alps => s.sky = Sky::High,
-        Place::Mesa => s.sky = Sky::Storm,
+        Place::Mesa => s.sky = Sky::High,
         _ => {}
     }
     s
@@ -2432,47 +2439,61 @@ fn close_up(role: &Role, style: Style, shot: &mut Shot) -> Option<Star> {
             shot.skyline = Skyline::Ruins;
         }
         (Role::Barracks, Style::Kiln) => {
-            // A rank falls in before the glowing door.
-            m.slab(V(-1.9, -1.7, 0.0), V(0.4, 3.4, 2.6), brick);
-            m.slab(
-                V(-1.55, -0.75, 0.0),
-                V(0.10, 1.50, 1.75),
-                soft(0.72, 0.22, 0.06),
-            );
-            m.slab(V(-1.55, -1.7, 1.85), V(0.20, 3.4, 0.30), HOUSE);
-            let coat = soft(0.30, 0.21, 0.15);
-            for i in 0..4 {
-                let q = i as f32;
-                let c = V(0.55 - 0.40 * q, 0.95 - 0.66 * q, 0.0);
-                let up = |z: f32| c + V(0.0, 0.0, z);
-                m.taper(
-                    c + V(-0.20, -0.32, 0.0),
-                    V(0.40, 0.64, 0.98),
-                    [0.05, 0.05, 0.10, 0.10],
-                    coat,
+            // Stokers fall in, masked, their eyes lit by the furnace.
+            let coat = soft(0.26, 0.19, 0.14);
+            let hose = mat(0.30, 0.31, 0.33).metal(0.7);
+            for i in 0..3 {
+                let c = V(-0.60 * i as f32, 0.92 * i as f32 - 0.56, 1.0);
+                let to = |x: f32, y: f32, z: f32| c + V(x, y, z);
+                // The helmet, a deep pot with a brim and a rim of rivets.
+                m.ball(to(-0.02, 0.0, 0.16), V(0.44, 0.41, 0.40), HOUSE);
+                m.rod(to(0.0, 0.0, 0.10), to(0.0, 0.0, 0.17), 0.50, HOUSE);
+                m.block(
+                    (to(-0.30, 0.0, 0.50), to(0.30, 0.0, 0.50)),
+                    (V(0.0, 1.0, 0.0), V(0.0, 0.0, 1.0)),
+                    (0.04, 0.09),
+                    (0.04, 0.09),
+                    gold,
                 );
-                m.ball(up(1.18), V(0.155, 0.145, 0.18), soft(0.52, 0.33, 0.23));
-                // A gas mask with round eyes.
-                m.rod(up(1.11), up(1.08) + V(0.22, 0.0, 0.0), 0.075, iron);
-                for s in [-0.065, 0.065] {
-                    m.ball(up(1.215) + V(0.135, s, 0.0), V(0.03, 0.04, 0.04), fire);
+                // The mask: two round panes, a snout and its hose.
+                m.ball(to(0.04, 0.0, -0.10), V(0.32, 0.30, 0.34), iron.dim(0.9));
+                for q in [-1.0, 1.0] {
+                    let eye = to(0.29, 0.135 * q, -0.02);
+                    m.rod(eye, eye + V(0.08, 0.02 * q, 0.0), 0.120, gold);
+                    m.rod(
+                        eye + V(0.05, 0.01 * q, 0.0),
+                        eye + V(0.10, 0.02 * q, 0.0),
+                        0.090,
+                        glow(1.0, 0.62, 0.20),
+                    );
                 }
-                m.ball(up(1.275), V(0.205, 0.200, 0.145), HOUSE);
-                m.rod(up(1.255), up(1.285), 0.245, HOUSE);
-                // And the rifle at the shoulder.
+                m.rod(to(0.24, 0.0, -0.24), to(0.52, 0.0, -0.32), 0.125, hose);
+                m.rod(to(0.50, 0.0, -0.31), to(0.56, 0.0, -0.33), 0.150, gold);
+                m.ball(to(-0.08, 0.0, -0.78), V(0.46, 0.68, 0.46), coat);
+                m.ball(to(-0.02, 0.56, -0.52), V(0.30, 0.25, 0.20), iron.dim(1.3));
+                m.ball(to(-0.02, -0.56, -0.52), V(0.30, 0.25, 0.20), iron.dim(1.3));
+                // A stoker's shovel stands at the shoulder like a rifle.
                 m.rod(
-                    up(0.45) + V(0.16, 0.24, 0.0),
-                    up(1.72) + V(0.02, 0.30, 0.0),
-                    0.036,
-                    iron.dim(1.6),
+                    to(0.12, -0.52, -1.0),
+                    to(0.06, -0.52, 0.30),
+                    0.045,
+                    soft(0.42, 0.24, 0.12),
+                );
+                m.taper(
+                    to(0.02, -0.68, 0.28),
+                    V(0.06, 0.32, 0.46),
+                    [0.0, 0.0, 0.09, 0.09],
+                    mat(0.62, 0.65, 0.68).metal(1.0),
                 );
             }
-            (shot.bearing, shot.height, shot.tight) = (0.30, -0.02, 1.0);
-            shot.focus = Some((V(-0.4, -0.95, 0.72), V(0.2, 1.05, 1.72)));
-            shot.sky = Sky::Storm;
-            shot.off = 2.0;
+            (shot.bearing, shot.height, shot.tight) = (0.26, -0.06, 1.05);
+            shot.focus = Some((V(-1.0, -0.98, 0.46), V(0.4, 1.00, 1.66)));
+            (shot.off, shot.roll) = (1.1, 0.07);
+            shot.sky = Sky::Dawn;
+            shot.place = Place::Balloons;
+            (shot.skyline, shot.mark) = (Skyline::None, None);
             shot.blasts.clear();
-            shot.flares = vec![(1.12, 0.10, 0.30, [0.9, 0.36, 0.09])];
+            shot.floor = Floor::None;
         }
         (Role::Mint, Style::Kiln) => {
             // A pyramid of ingots, the topmost still hot from the mould.
@@ -2840,31 +2861,43 @@ fn close_up(role: &Role, style: Style, shot: &mut Shot) -> Option<Star> {
             shot.off = 1.2;
         }
         (Role::Factory, Style::Kiln) => {
-            // A tank rolls out of the furnace light under the great arch.
-            m.slab(V(-0.95, -1.75, 0.0), V(0.60, 0.72, 2.6), brick);
-            m.slab(V(-0.95, 1.03, 0.0), V(0.60, 0.72, 2.6), brick);
-            m.slab(V(-0.95, -1.75, 1.52), V(0.60, 3.5, 1.1), brick);
-            m.slab(V(-0.98, -1.12, 1.44), V(0.70, 2.24, 0.20), HAZARD);
-            m.slab(V(-0.42, -1.75, 1.78), V(0.12, 3.5, 0.26), HOUSE);
-            m.slab(
-                V(-1.15, -1.05, 0.0),
-                V(0.10, 2.10, 1.5),
-                soft(0.60, 0.17, 0.04),
-            );
-            m.slab(
-                V(-1.05, -1.05, 0.0),
-                V(0.05, 2.10, 0.42),
-                glow(1.0, 0.62, 0.18),
-            );
-            for q in [-0.62, -0.2, 0.2, 0.62] {
-                m.slab(V(-1.03, q - 0.03, 0.0), V(0.05, 0.06, 1.5), iron.dim(0.4));
+            // The turret comes down on its chains to a hull still hot from
+            // the furnace.
+            let craft = units::craft("KIANVIL").scale(1.25);
+            for part in &craft.body {
+                m.add(&part.model);
             }
-            let tank = units::craft("KIANVIL").scale(1.25).whole();
-            m.add(&tank.at(V(0.15, 0.0, 0.0)));
-            (shot.bearing, shot.height, shot.tight) = (0.40, 0.02, 1.04);
-            shot.focus = Some((V(-0.45, -1.02, -0.42), V(0.68, 0.98, 1.36)));
-            shot.sky = Sky::Forge;
-            shot.off = 1.2;
+            let chain = mat(0.50, 0.50, 0.52).metal(1.0);
+            let up = V(-0.06, 0.0, 0.34);
+            for part in [&craft.turret, &craft.barrel].into_iter().flatten() {
+                m.add(&part.clone().at(up));
+            }
+            let hook = V(-0.05, 0.0, 2.30);
+            for (x, y) in [(-0.42, -0.36), (-0.42, 0.36), (0.32, -0.32), (0.32, 0.32)] {
+                m.rod(V(x, y, 1.05), hook, 0.030, chain);
+            }
+            m.slab(hook + V(-0.22, -0.26, 0.0), V(0.44, 0.52, 0.34), HOUSE);
+            // The glow of the open ring under it.
+            m.rod(
+                V(-0.08, 0.0, 0.55),
+                V(-0.08, 0.0, 0.63),
+                0.36,
+                glow(1.0, 0.56, 0.16),
+            );
+            for i in 0..18 {
+                let q = |k: i32| noise(i, k, 57);
+                let a = TAU * q(1);
+                let far = 0.45 + 0.45 * q(2);
+                m.ball(
+                    V(-0.08 + a.cos() * far, a.sin() * far, 0.70 + 0.34 * q(3)),
+                    V(0.020, 0.020, 0.020),
+                    glow(1.0, 0.85, 0.45),
+                );
+            }
+            (shot.bearing, shot.height, shot.tight) = (0.50, 0.04, 1.12);
+            shot.focus = Some((V(-0.50, -0.86, -0.12), V(1.10, 0.86, 1.78)));
+            (shot.sky, shot.skyline) = (Sky::Dawn, Skyline::Works);
+            shot.off = 1.3;
             shot.blasts.clear();
             shot.flares.clear();
         }
@@ -3575,61 +3608,49 @@ fn close_up(role: &Role, style: Style, shot: &mut Shot) -> Option<Star> {
             shot.flares = vec![(0.24, 0.24, 0.22, [1.3, 0.62, 0.16])];
         }
         (Role::Lab, Style::Kiln) => {
-            // The dividers walk over a blueprint of a greater gun.
-            let blue = soft(0.030, 0.105, 0.30);
-            let chalk = soft(0.62, 0.72, 0.86);
-            m.slab(V(-1.8, -2.2, -0.1), V(3.6, 4.4, 0.1), blue);
-            let mut line = |a: (f32, f32), b: (f32, f32)| {
-                m.rod(V(a.0, a.1, 0.0), V(b.0, b.1, 0.0), 0.016, chalk);
+            // Great cogs turn against each other before a furnace.
+            let steel = mat(0.70, 0.73, 0.77).metal(0.9);
+            let mut cog = |c: V, r: f32, teeth: i32, turn: f32, body: Mat, rim: Mat| {
+                let front = V(1.0, 0.0, 0.0);
+                m.rod(c - front.times(0.16), c + front.times(0.10), r * 0.84, body);
+                m.rod(c, c + front.times(0.17), r * 0.90, rim);
+                m.rod(c, c + front.times(0.18), r * 0.66, body.dim(0.55));
+                for i in 0..teeth {
+                    let a = (i as f32 + turn) * TAU / teeth as f32;
+                    let d = V(0.0, a.cos(), a.sin());
+                    let w = V(0.0, -a.sin(), a.cos());
+                    m.block(
+                        (c + d.times(r * 0.82), c + d.times(r * 1.10)),
+                        (front, w),
+                        (0.15, 0.96 * r / teeth as f32 * 1.75),
+                        (0.15, 0.96 * r / teeth as f32 * 1.10),
+                        rim,
+                    );
+                }
+                for i in 0..5 {
+                    let a = (i as f32 + turn) * TAU / 5.0;
+                    let d = V(0.0, a.cos(), a.sin());
+                    let w = V(0.0, -a.sin(), a.cos());
+                    m.block(
+                        (c + d.times(r * 0.15), c + d.times(r * 0.75)),
+                        (front, w),
+                        (0.22, r * 0.12),
+                        (0.22, r * 0.08),
+                        rim,
+                    );
+                }
+                m.rod(c, c + front.times(0.30), r * 0.26, HOUSE);
+                m.rod(c, c + front.times(0.36), r * 0.12, gold);
             };
-            for i in 0..9 {
-                let y = -2.0 + 0.5 * i as f32;
-                line((-1.7, y), (1.7, y));
-            }
-            for i in 0..7 {
-                let x = -1.5 + 0.5 * i as f32;
-                line((x, -2.1), (x, 2.1));
-            }
-            for (r0, w) in [(0.80, 0.036), (0.50, 0.030)] {
-                let hoop: Vec<V> = (0..=40)
-                    .map(|k| {
-                        let a = k as f32 * std::f32::consts::TAU / 40.0;
-                        V(0.1 + r0 * a.cos(), 0.25 + r0 * a.sin(), 0.0)
-                    })
-                    .collect();
-                limb(&mut m, &hoop, w, w, soft(0.90, 0.94, 1.0));
-            }
-            let top = V(-0.1, -0.12, 1.55);
-            for (foot, tone) in [
-                (V(0.1, 0.25, 0.0), iron.dim(1.5)),
-                (V(0.35, -0.52, 0.0), iron.dim(1.5)),
-            ] {
-                m.cone(foot, foot + (top - foot).times(0.24), 0.008, 0.055, gold);
-                m.cone(foot + (top - foot).times(0.22), top, 0.085, 0.13, tone);
-                m.rod(
-                    foot + (top - foot).times(0.42),
-                    foot + (top - foot).times(0.62),
-                    0.125,
-                    HOUSE,
-                );
-            }
-            m.rod(top - V(0.16, 0.0, 0.0), top + V(0.20, 0.0, 0.0), 0.22, gold);
-            m.rod(top + V(0.18, 0.0, 0.0), top + V(0.24, 0.0, 0.0), 0.12, iron);
-            m.rod(top, top + V(-0.04, -0.03, 0.40), 0.07, gold);
-            // A model of the gun holds the sheet down.
-            m.slab(V(-0.80, 0.95, 0.0), V(0.62, 0.52, 0.22), HOUSE);
-            m.cone(
-                V(-0.62, 1.10, 0.28),
-                V(-0.05, 0.62, 0.62),
-                0.13,
-                0.10,
-                iron.dim(1.4),
-            );
-            m = m.at(V(0.0, 0.0, 0.5));
-            (shot.bearing, shot.height, shot.tight) = (0.16, 0.40, 1.04);
-            shot.focus = Some((V(-0.55, -1.05, 0.22), V(0.55, 1.25, 2.50)));
-            shot.sky = Sky::Forge;
-            shot.off = 1.3;
+            cog(V(0.0, -0.10, 1.05), 0.98, 12, 0.0, iron, steel);
+            cog(V(-0.30, 1.42, 1.80), 0.72, 10, 0.32, HOUSE, HOUSE);
+            cog(V(-0.30, -1.42, 0.40), 0.66, 10, 0.1, gold, gold);
+            (shot.bearing, shot.height, shot.tight) = (0.30, -0.08, 1.0);
+            shot.focus = Some((V(-0.1, -1.05, -0.15), V(0.2, 1.05, 2.05)));
+            shot.sky = Sky::Dawn;
+            (shot.off, shot.roll) = (1.1, 0.06);
+            (shot.skyline, shot.mark) = (Skyline::None, None);
+            shot.floor = Floor::None;
             shot.blasts.clear();
         }
         _ => return None,
@@ -3911,19 +3932,22 @@ fn shoot(id: &str, job: &Job) -> Vec<Rgb> {
             // height, fills the frame; the rest may leave it.
             let part = match *who {
                 "VCTHORN" => Some(([0.0, 0.0, 0.18], [1.0, 1.0, 1.0])),
-                "KIHAUL" => Some(([0.10, 0.0, 0.0], [1.0, 1.0, 1.0])),
+                "KIHAUL" => Some(([0.30, 0.0, 0.0], [1.0, 1.0, 1.0])),
                 "KIBOMB" => Some(([0.50, 0.30, 0.05], [1.0, 0.70, 0.95])),
                 "VCMOTH" => Some(([0.36, 0.14, 0.0], [1.0, 0.86, 1.0])),
                 "KIGYRO" => Some(([0.12, 0.10, 0.0], [1.0, 0.90, 1.0])),
-                "KICRATE" => Some(([0.24, 0.0, 0.0], [1.0, 1.0, 0.90])),
+                "KICRATE" => Some(([0.14, 0.0, 0.0], [1.0, 1.0, 0.90])),
                 "VCMOTHER" => Some(([0.18, 0.12, 0.30], [0.86, 0.88, 1.0])),
                 "VCEEL" => Some(([0.62, 0.12, 0.20], [1.0, 0.88, 1.0])),
-                "VCBEETLE" => Some(([0.0, 0.0, 0.05], [1.0, 1.0, 1.0])),
+                "VCBEETLE" => Some(([0.25, 0.0, 0.10], [1.0, 1.0, 1.0])),
+                "MELENS" => Some(([0.22, 0.05, 0.22], [1.0, 0.95, 1.0])),
+                "VCWASP" => Some(([0.30, 0.10, 0.0], [1.0, 0.90, 0.92])),
+                "VCSNAIL" => Some(([0.10, 0.0, 0.05], [1.0, 1.0, 1.0])),
                 "MEKITE" => Some(([0.36, 0.22, 0.0], [1.0, 1.0, 1.0])),
                 "VCLOUSE" => Some(([0.24, 0.0, 0.0], [1.0, 1.0, 1.0])),
                 "MEGLEAN" => Some(([0.12, 0.0, 0.0], [1.0, 1.0, 1.0])),
                 "MEBARGE" => Some(([0.10, 0.0, 0.0], [1.0, 1.0, 1.0])),
-                "VCGRAZE" => Some(([0.05, 0.05, 0.12], [1.0, 1.0, 1.0])),
+                "VCGRAZE" => Some(([0.0, 0.0, 0.05], [1.0, 1.0, 1.0])),
                 "KITHUMP" => Some(([0.24, 0.08, 0.26], [0.96, 0.92, 1.0])),
                 "MESPIRE" => Some(([0.20, 0.0, 0.20], [1.0, 1.0, 1.0])),
                 "KIWORKS" => Some(([0.24, 0.10, 0.30], [1.0, 0.90, 1.0])),

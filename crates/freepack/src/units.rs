@@ -507,7 +507,7 @@ fn meridian(id: &str) -> Craft {
                 limb(&mut m, &line(0.035, 0.43), 0.055, 0.045, CYAN);
                 limb(&mut m, &line(0.095, 0.40), 0.085, 0.060, RUBBER);
                 let deck = line(0.170, 0.38);
-                limb(&mut m, &deck[..5], 0.085, 0.074, GREY);
+                limb(&mut m, &deck[..5], 0.085, 0.074, HOUSE);
                 limb(&mut m, &deck[4..], 0.078, 0.058, HOUSE);
                 // Steel straps divide the tube into chambers.
                 for (a, r) in [(0.42, 0.094), (1.05, 0.086), (1.68, 0.077)] {
@@ -529,7 +529,7 @@ fn meridian(id: &str) -> Craft {
             }
             // One great caged propeller stands astern, taller than the driver.
             let hub = V(-0.60, 0.0, 0.50);
-            ring(&mut m, hub, (Y, Z), 0.265, 0.045, HOUSE);
+            ring(&mut m, hub, (Y, Z), 0.265, 0.045, CHROME);
             m.rod(hub - V(0.02, 0.0, 0.0), hub, 0.235, PIT);
             for a in [0.6f32, 1.65, 2.70] {
                 let d = V(0.0, 0.225 * a.cos(), 0.225 * a.sin());
@@ -887,7 +887,7 @@ fn meridian(id: &str) -> Craft {
                     V(-0.60, 0.29 * s - 0.09, 0.22),
                     V(1.04, 0.18, 0.20),
                     [0.0, 0.10, 0.02, 0.02],
-                    GREY,
+                    HOUSE,
                 );
                 m.slab(
                     V(-0.44, 0.385 * s - 0.012, 0.27),
@@ -903,7 +903,7 @@ fn meridian(id: &str) -> Craft {
                 let c = V(-0.54, 0.235 * s, 0.68);
                 let at = |x: f32| c + V(x, 0.0, 0.0);
                 m.cone(at(-0.12), at(0.06), 0.225, 0.250, GREY);
-                m.rod(at(0.04), at(0.105), 0.262, HOUSE);
+                m.rod(at(0.04), at(0.105), 0.262, SLATE);
                 m.rod(at(0.09), at(0.110), 0.215, PIT);
                 m.rod(at(-0.125), at(-0.11), 0.190, PIT);
                 for i in 0..2 {

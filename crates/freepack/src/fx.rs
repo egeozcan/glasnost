@@ -140,10 +140,48 @@ fn blast(r: f32, frames: usize, seed: i32, heat: Heat) -> Vec<Picture> {
                     });
                 }
             }
+            // A skirt of dust runs out over the ground from under it.
+            let skirt = 22 + (r / 3.0) as i32;
+            for i in 0..if t > 0.05 { skirt } else { 0 } {
+                let q = |k: i32| noise(i, k, seed + 133);
+                let a = (i as f32 + 0.9 * q(1)) / skirt as f32 * TAU;
+                let far = (0.40 + 0.85 * q(2)) * (1.0 - (1.0 - t).powf(3.2));
+                puffs.push(Puff {
+                    at: V(
+                        r * 1.18 * a.cos() * far,
+                        r * (0.40 + 0.46 * a.sin() * far - 0.10 * q(3) - 0.22 * t * t),
+                        r * 0.6 * a.sin() * far,
+                    ),
+                    r: r * (0.10 + 0.12 * q(4)) * (1.0 + 0.8 * t),
+                    heat: 0.55 - 6.0 * t,
+                });
+            }
             // It is torn open early and gone before its last frame.
             let thin = 1.12 * ((t - 0.36) / 0.62).max(0.0).powf(1.25);
             let cloud = billow((size, size), &puffs, (heat.1, heat.0), thin, seed + 9);
             let mut p = cloud;
+            // It begins as a glare that hides its heart: white in the
+            // middle, torn by dust, and gone in a few frames.
+            let flare = 1.0 - (f as f32) / (1.0 + 0.16 * frames as f32).min(3.6);
+            if flare > 0.0 {
+                let glare = paint(size, size, |x, y| {
+                    let y = y - r * 0.12;
+                    let (d, a) = ((x * x + 1.7 * y * y).sqrt() / r, y.atan2(x));
+                    // Broad tongues, no two alike.
+                    let c = (a.cos() * 1.7 + 9.0, a.sin() * 1.7 + 9.0);
+                    let tongue = smooth(c.0 * 1.6, c.1 * 1.6, seed + 211) - 0.5;
+                    let rag = wisps(x, y, 0.14 * r + 1.5, seed + 5) - 0.5;
+                    let reach = (0.52 + 0.55 * tongue) * (0.35 + 0.65 * flare);
+                    let v = 1.0 - d / reach.max(0.05) + 0.75 * rag;
+                    let dot = screen(x.floor() as i32 + 512, y.floor() as i32 + 512);
+                    (v > 0.02 + 0.38 * dot).then_some(if v > 0.62 {
+                        Dot::Lamp(0)
+                    } else {
+                        Dot::Tone(heat.0, 0.42 + 0.85 * v)
+                    })
+                });
+                p.paste(&glare, 0, 0);
+            }
             // Splinters burn at the tip and trail smoke, and drop as they
             // slow.
             let mid = size as f32 / 2.0;
@@ -386,91 +424,131 @@ fn crook(
 
 /// Sap that bursts, spreads in a seething pool and eats away in vapour.
 fn acid(r: f32, frames: usize, seed: i32) -> Vec<Picture> {
-    let (w, h) = ((r * 2.6) as i32 / 2 * 2 + 4, (r * 2.8) as i32 / 2 * 2 + 4);
+    let (w, h) = ((r * 2.8) as i32 / 2 * 2 + 4, (r * 3.0) as i32 / 2 * 2 + 4);
+    let (hw, hh) = (w as f32 / 2.0, h as f32 / 2.0);
     (0..frames)
         .map(|f| {
             let t = (f as f32 + 0.5) / frames as f32;
-            let wide = r * (0.35 + 0.65 * (1.0 - (1.0 - t).powi(4)));
-            let dry = (t - 0.55).max(0.0) * 2.2;
-            paint(w, h, |x, y| {
-                // Drops thrown out in low arcs, each with a thin tail.
-                for i in 0..(9 + (r * 0.35) as i32) {
-                    let q = |k: i32| noise(i, k, seed + 9);
-                    let a = (i as f32 + q(1)) * 2.4;
-                    let far = r * (0.45 + 0.70 * q(2));
-                    let life = 0.45 + 0.35 * q(3);
-                    for tail in 0..3 {
-                        let u = t / life - tail as f32 * 0.055;
-                        if !(0.0..1.0).contains(&u) || t > life {
-                            continue;
-                        }
-                        let px = a.cos() * far * u;
-                        let py = a.sin() * far * 0.5 * u - r * (1.2 + 1.8 * q(4)) * u * (1.0 - u);
-                        let size = (0.7 + r * 0.045 * (0.5 + q(5))) * (1.0 - 0.28 * tail as f32);
-                        let (dx, dy) = (x - px, y - py);
-                        if dx * dx + dy * dy < size * size {
-                            let lit = 0.5 + 0.35 * (dx - dy) / size;
-                            return Some(Dot::Juice(0.70 + 0.28 * lit - 0.10 * tail as f32));
-                        }
+            let wide = r * (0.30 + 0.70 * (1.0 - (1.0 - t).powi(4)));
+            let dry = ((t - 0.55) / 0.45).max(0.0);
+            // Beads of it: middle, radius, and how far they are drawn out.
+            let mut beads: Vec<((f32, f32), f32)> = Vec::new();
+            // A crown is thrown up and out, each arm a string of beads.
+            let arms = 12 + (r / 6.0) as i32;
+            for i in 0..arms {
+                let q = |k: i32| noise(i, k, seed + 9);
+                let a = (i as f32 + 0.7 * q(1)) / arms as f32 * TAU;
+                let far = r * (0.60 + 0.50 * q(2));
+                let life = 0.42 + 0.26 * q(3);
+                for tail in 0..5 {
+                    let u = t / life - tail as f32 * 0.075;
+                    if !(0.0..1.0).contains(&u) {
+                        continue;
                     }
-                }
-                // The first gush stands up in the middle.
-                let gush = 1.0 - t / 0.22;
-                if gush > 0.0 {
-                    let up = -y / (r * 0.85 * (0.35 + 2.6 * t).min(1.0));
-                    let half = r
-                        * 0.34
-                        * gush.sqrt()
-                        * (1.0 - 0.75 * up)
-                        * (0.65 + 0.8 * wisps(x + 40.0, y + 60.0 * t, 3.0 + r * 0.06, seed + 2));
-                    let spray = noise(
-                        x.floor() as i32 + 300,
-                        y.floor() as i32 + 300,
-                        seed + f as i32,
-                    );
-                    if (-0.12..1.0).contains(&up) && x.abs() < half * (0.70 + 0.6 * spray) {
-                        let lit = 0.5 + 0.5 * x / half;
-                        let fold =
-                            wisps(x * 1.2 + 70.0, y + 60.0 * t, 5.0 + r * 0.12, seed + 3) - 0.5;
-                        return Some(Dot::Juice(0.66 + 0.36 * lit + 0.16 * fold + 0.10 * up));
-                    }
-                }
-                // Bubbles swell in the pool and burst.
-                for i in 0..(5 + (r * 0.35) as i32) {
-                    let q = |k: i32| noise(i, k, seed + 31);
-                    let u = (t * 2.6 + q(1)).fract();
-                    let (a, d) = (q(2) * TAU, wide * 0.72 * q(3).sqrt());
-                    let size = (0.8 + r * 0.10 * (0.4 + q(4))) * u;
-                    let (dx, dy) = (x - a.cos() * d, y - a.sin() * d * 0.5 + size * 0.4);
-                    let e = (dx * dx + dy * dy).sqrt() / size.max(0.1);
-                    if e < 1.0 && t > 0.08 && dry < 0.75 {
-                        return Some(Dot::Juice(0.76 + 0.22 * (dx - dy) / size.max(0.1)));
-                    }
-                }
-                let ragged = wisps(x, y * 2.0, 3.0 + r * 0.12, seed);
-                let d = ((x / wide).powi(2) + (y * 2.0 / wide).powi(2)).sqrt();
-                let pool = 1.0 - d - 0.55 * (1.0 - ragged) - dry * (0.4 + ragged * 0.8) + 0.12;
-                let grain = noise(x.floor() as i32 + 300, y.floor() as i32 + 300, seed + 8);
-                // At its edge it soaks away into the ground.
-                let edge = screen(x.floor() as i32 + 512, y.floor() as i32 + 512);
-                if pool > 0.04 * grain + 0.20 * edge {
-                    // Swirls of light in it, darker where it runs thin.
-                    let swirl = wisps(x + 9.0 * t, y * 2.0 + 90.0, 5.0 + r * 0.14, seed + 5) - 0.5;
-                    return Some(Dot::Juice(
-                        // A dark rim, a bright body, white where it gleams.
-                        0.26 + 1.05 * pool.min(0.6) + 0.62 * swirl - 0.16 * dry,
+                    let up = r * (1.5 + 1.7 * q(4)) * u * (1.0 - u);
+                    beads.push((
+                        (a.cos() * far * u, a.sin() * far * 0.5 * u - up),
+                        (0.7 + r * (0.024 + 0.034 * q(5))) * (1.0 - 0.14 * tail as f32),
                     ));
                 }
-                // Vapour, thin enough to see through.
+            }
+            // The first gush stands up in the middle and falls back.
+            let gush = 1.0 - t / 0.34;
+            if gush > 0.0 {
+                let tall = r * 1.05 * (PI * (0.10 + 0.90 * t / 0.34)).sin();
+                for k in 0..7 {
+                    let u = k as f32 / 6.0;
+                    let sway = 0.34 * r * (noise(k, 3, seed) - 0.5) * u;
+                    beads.push((
+                        (sway, -tall * u),
+                        r * (0.20 - 0.11 * u + 0.05 * noise(k, 7, seed)) * (0.45 + 0.55 * gush),
+                    ));
+                }
+            }
+            // How high the liquid stands at each point.
+            let mut tall = vec![0.0f32; (w * h) as usize];
+            let mut wet = vec![0.0f32; (w * h) as usize];
+            for (at, high) in tall.iter_mut().enumerate() {
+                let x = (at as i32 % w) as f32 + 0.5 - hw;
+                let y = (at as i32 / w) as f32 + 0.5 - hh;
+                let ragged = wisps(x, y * 2.0, 3.0 + r * 0.16, seed);
+                let d = (x * x + 4.0 * y * y).sqrt() / wide;
+                let pool = 1.0 - d - 0.70 * (1.0 - ragged) - dry * (0.35 + 0.9 * ragged) + 0.20;
+                if pool > 0.0 {
+                    // Slow swells run through it, and its rim stands proud.
+                    let swell = wisps(x + 7.0 * t, y * 2.0 + 90.0, 4.0 + r * 0.10, seed + 5);
+                    let roll = (d * 9.0 - 11.0 * t).sin() * (1.0 - t).max(0.0);
+                    *high = (pool * 7.0).min(1.0).sqrt() * (1.0 + r * 0.035)
+                        + r * (0.11 * swell + 0.028 * roll);
+                    wet[at] = pool;
+                }
+                // Beads near one another run together.
+                let mut sum = 0.0f32;
+                for ((bx, by), b) in &beads {
+                    let q = ((x - bx).powi(2) + (y - by).powi(2)) / (b * b * 1.9);
+                    if q < 1.0 {
+                        sum += (1.0 - q).powi(2);
+                    }
+                }
+                if sum > 0.28 {
+                    let b = (sum - 0.28).min(1.3).sqrt() * (1.6 + r * 0.10);
+                    *high = high.max(b + 1.0);
+                    wet[at] = 1.0;
+                }
+            }
+            // Vapour rises off it, thin enough to see through.
+            let mut p = paint(w, h, |x, y| {
                 let up = -y / (r * 1.25);
                 let spread = 1.0 - (x / (wide * (0.75 + 0.35 * up))).powi(2);
                 let mist = wisps(x + 6.0 * up, y + r * 1.3 * t, 3.4 + r * 0.10, seed + 6);
                 let k = mist + 0.30 * spread - 0.55 * up - 0.45 * (t - 0.55).abs();
                 ((0.0..1.0).contains(&up)
                     && spread > 0.0
-                    && k > 0.58 + 0.12 * screen(x.floor() as i32 + 512, y.floor() as i32 + 512))
-                .then_some(Dot::Tone(Ramp::Grey, 0.30 + 0.45 * k))
-            })
+                    && k > 0.62 + 0.12 * screen(x.floor() as i32 + 512, y.floor() as i32 + 512))
+                .then_some(Dot::Tone(Ramp::Grey, 0.26 + 0.45 * k))
+            });
+            let sun = V(0.50, -0.62, 0.60).unit();
+            let mut inks: Vec<u8> = (0..16).map(|k| Ramp::Grass.at(k)).collect();
+            inks.extend((0..16).map(|k| Ramp::Leaf.at(k)));
+            inks.extend([6, 7, 12, 13].map(|k| LAMPS + k));
+            inks.push(Ramp::Snow.at(14));
+            for y in 0..h {
+                for x in 0..w {
+                    let get = |i: i32, j: i32| {
+                        let inside = (0..w).contains(&i) && (0..h).contains(&j);
+                        if inside {
+                            tall[(j * w + i) as usize]
+                        } else {
+                            0.0
+                        }
+                    };
+                    let (high, deep) = (get(x, y), wet[(y * w + x) as usize]);
+                    // It soaks away into the ground at its rim.
+                    if high <= 0.0 || deep < 0.10 * screen(x + 512, y + 512) {
+                        continue;
+                    }
+                    let n = V(
+                        get(x - 1, y) - get(x + 1, y),
+                        get(x, y - 1) - get(x, y + 1),
+                        1.5,
+                    )
+                    .unit();
+                    let lit = n.dot(sun).max(0.0);
+                    let glint = ((n.dot(sun) - 0.90) / 0.10).clamp(0.0, 1.0);
+                    // It glows from within where it is deep.
+                    let v = 0.24 + 0.44 * lit + 0.12 * deep.min(1.0) + 0.36 * glint - 0.12 * dry;
+                    let v = (v + 0.05 * (screen(x, y) - 0.5)).clamp(0.0, 1.0);
+                    let c = if v < 0.80 {
+                        let k = v / 0.80;
+                        [0.09 + 0.36 * k, 0.15 + 0.62 * k, 0.04 + 0.10 * k]
+                    } else {
+                        let k = (v - 0.80) / 0.20;
+                        [0.47 + 0.43 * k, 0.74 + 0.22 * k, 0.15 + 0.62 * k]
+                    };
+                    p.set(x, y, pick(&inks, c));
+                }
+            }
+            p
         })
         .collect()
 }
@@ -1106,7 +1184,8 @@ fn billow(
                 Ramp::Fire => 1.0,
                 _ => 0.45 + 0.55 * ((s.cover - 0.45) / 0.50).clamp(0.0, 1.0),
             };
-            let t = s.heat * rim + 0.05 * dot;
+            // Each lobe of fire is a body: white hot above, dull red below.
+            let t = s.heat * rim * (0.62 + 0.60 * s.form).min(1.06) + 0.05 * dot;
             let bright = match hot {
                 Ramp::Grass => {
                     let k = (1.3 * t).clamp(0.0, 1.0);
@@ -1122,7 +1201,7 @@ fn billow(
                 }
                 _ => palette::shade(hot, 0.06 + 1.20 * t),
             };
-            let white = ((t - 0.78) / 0.20).clamp(0.0, 1.0);
+            let white = ((t - 0.80) / 0.20).clamp(0.0, 1.0);
             let smoke = palette::shade(cold, tone);
             let rough = if hot == Ramp::Water { 0.26 } else { 0.10 };
             let c = [0, 1, 2].map(|k| {
