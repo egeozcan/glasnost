@@ -234,7 +234,7 @@ fn limb(model: &Model, number: usize) -> Option<Limb> {
             };
         // Upright metal runs from a dark foot to a bright shoulder.
         let high = (z as f32 + 0.5) / n[2] as f32;
-        let run = 1.0 + 0.90 * m.metal * (1.0 - nn.2.abs()) * (high - 0.46);
+        let run = 1.0 + 1.10 * m.metal.max(0.45) * (1.0 - nn.2.abs()) * (high - 0.46);
         let tone = tone * even * run * (1.0 + band);
         let color = if m.house {
             // The paint is dull with dust in broad, soft patches.

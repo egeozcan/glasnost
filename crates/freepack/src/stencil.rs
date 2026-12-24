@@ -28,6 +28,9 @@ const HAMMER: [&str; 5] = [
     "...#...",
 ];
 
+/// The Compact's badge: a globe in its ring.
+const GLOBE: [&str; 5] = ["..###..", ".#...#.", "#######", ".#...#.", "..###.."];
+
 const EYE: [&str; 5] = ["..###..", ".#...#.", "#..#..#", "#.###.#", "..###.."];
 
 /// A mark as dots, given by column and row.
@@ -66,6 +69,11 @@ impl Mark {
     /// The badge of the Choir.
     pub fn eye() -> Self {
         Self::badge(&EYE)
+    }
+
+    /// The badge of the Compact.
+    pub fn globe() -> Self {
+        Self::badge(&GLOBE)
     }
 
     /// The badge of the Kiln.

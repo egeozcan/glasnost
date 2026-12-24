@@ -410,6 +410,13 @@ fn meridian(id: &str) -> Craft {
                 limb(&mut m, &line(0.035, 0.43), 0.055, 0.045, CYAN);
                 limb(&mut m, &line(0.095, 0.40), 0.085, 0.060, RUBBER);
                 limb(&mut m, &line(0.170, 0.38), 0.085, 0.058, HOUSE);
+                // Steel straps divide the tube into chambers.
+                for (a, r) in [(0.42, 0.094), (1.05, 0.086), (1.68, 0.077)] {
+                    let way = horn(s * (a + 0.07), 0.38, 0.17) - horn(s * (a - 0.07), 0.38, 0.17);
+                    let c = horn(s * a, 0.38, 0.17);
+                    let d = way.unit().times(0.014);
+                    m.rod(c - d, c + d, r, GUNMETAL);
+                }
                 // The guns ride on the tips.
                 let tip = horn(s * 2.1, 0.39, 0.19);
                 m.ball(tip, V(0.075, 0.075, 0.075), GREY);
@@ -2324,6 +2331,16 @@ fn choir(id: &str) -> Craft {
                 m.ball(V(-0.09, 0.050 * s, 0.22), V(0.32, 0.135, 0.150), HOUSE);
             }
             m.rod(V(-0.34, 0.0, 0.245), V(0.10, 0.0, 0.345), 0.026, BRASS);
+            // Dark hoops hold the cases down, with bolts along them.
+            for (x, k) in [(-0.27, 0.86), (-0.10, 1.0)] {
+                let hoop: Vec<V> = (-4..=4)
+                    .map(|i| {
+                        let a = i as f32 * 0.36;
+                        V(x, 0.186 * k * a.sin(), 0.215 + 0.160 * k * a.cos())
+                    })
+                    .collect();
+                limb(&mut m, &hoop, 0.022, 0.022, GUNMETAL);
+            }
             m.rod(V(0.10, 0.0, 0.18), V(0.155, 0.0, 0.18), 0.185, BRASS);
             m.ball(V(0.21, 0.0, 0.19), V(0.135, 0.150, 0.115), PATINA);
             for s in SIDES {
@@ -2455,12 +2472,12 @@ fn choir(id: &str) -> Craft {
             eye(&mut m, V(0.31, 0.0, 0.29), X, 0.042);
             let mut t = Model::new();
             t.rod(V(0.0, 0.0, 0.33), V(0.0, 0.0, 0.38), 0.17, BRASS);
-            // Striped blast plates to both sides, a flask of gas behind.
+            // Ribbed blast plates to both sides, a flask of gas behind.
             for s in SIDES {
                 t.slab(
                     V(-0.18, 0.225 * s - 0.018, 0.36),
                     V(0.34, 0.036, 0.20),
-                    HAZARD,
+                    COPPER.with(Pattern::Ribs(0.07)),
                 );
             }
             tank(&mut t, V(-0.24, -0.15, 0.44), V(-0.24, 0.15, 0.44), 0.065);
@@ -2624,7 +2641,7 @@ fn choir(id: &str) -> Craft {
             }
             // The door astern.
             m.rod(V(-0.50, 0.0, 0.22), V(-0.45, 0.0, 0.22), 0.19, GUNMETAL);
-            // It stands open: a lit hold over a striped ramp let down behind.
+            // It stands open: a lit hold over a ribbed brass ramp let down behind.
             m.rod(
                 V(-0.515, 0.0, 0.25),
                 V(-0.49, 0.0, 0.25),
@@ -2636,7 +2653,7 @@ fn choir(id: &str) -> Craft {
                 (Y, V(-0.37, 0.0, 0.93)),
                 (0.19, 0.022),
                 (0.17, 0.020),
-                HAZARD,
+                BRASS.with(Pattern::Ribs(0.07)),
             );
             // A gunner's cupola rides on its shoulders.
             m.rod(V(0.36, 0.0, 0.42), V(0.36, 0.0, 0.54), 0.115, GUNMETAL);
@@ -2822,7 +2839,7 @@ fn choir(id: &str) -> Craft {
             );
             m.ball(V(0.34, 0.0, 0.16), V(0.13, 0.10, 0.09), MOSS);
             for s in SIDES {
-                // Guns in its cheeks, stripes at its wingtips.
+                // Guns in its cheeks, brass at its wingtips.
                 m.rod(
                     V(0.36, 0.085 * s, 0.12),
                     V(0.60, 0.085 * s, 0.11),
@@ -2832,7 +2849,7 @@ fn choir(id: &str) -> Craft {
                 m.slab(
                     V(-0.20, 0.665 * s - 0.03, 0.265),
                     V(0.26, 0.06, 0.045),
-                    HAZARD,
+                    BRASS,
                 );
             }
             for x in [-0.36, -0.22, -0.08] {

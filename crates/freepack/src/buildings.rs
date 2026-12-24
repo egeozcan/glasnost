@@ -2298,7 +2298,7 @@ impl Role {
     pub fn model(self, style: Style, t: f32) -> Model {
         let mut m = self.bare(style, t);
         let mark = match style {
-            Style::Meridian => Mark::number(1 + self as usize),
+            Style::Meridian => Mark::globe(),
             Style::Kiln => Mark::hammer(),
             Style::Choir => Mark::eye(),
         };

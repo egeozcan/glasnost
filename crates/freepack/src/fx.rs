@@ -1958,22 +1958,30 @@ fn missile(name: &str) -> Model {
     m
 }
 
-/// A ball of something, four frames.
+/// A ball of something, four frames; a `hot` one burns, ragged at its rim,
+/// with a white heart and tongues that lick upward.
 fn blob(r: f32, ramp: Ramp, hot: Option<u8>, seed: i32) -> Vec<Picture> {
-    let s = (r * 2.0) as i32 / 2 * 2 + 4;
+    let s = (r * 3.2) as i32 / 2 * 2 + 4;
     (0..4)
         .map(|f| {
             paint(s, s, |x, y| {
-                let k = r * (0.85 + 0.15 * smooth(y.atan2(x) + 9.0, f as f32 * 2.0, seed));
-                let d = (x * x + y * y).sqrt() / k;
-                if d > 1.0 {
-                    return None;
-                }
-                let light = 0.55 + 0.45 * (x * 0.5 - y) / k;
-                Some(match hot {
-                    Some(l) if d < 0.55 => Dot::Lamp(l),
-                    Some(_) => Dot::Tone(ramp, 1.0 - 0.4 * d),
-                    None => Dot::Tone(ramp, light),
+                let Some(lamp) = hot else {
+                    let k = r * (0.85 + 0.15 * smooth(y.atan2(x) + 9.0, f as f32 * 2.0, seed));
+                    let d = (x * x + y * y).sqrt() / k;
+                    let light = 0.55 + 0.45 * (x * 0.5 - y) / k;
+                    return (d <= 1.0).then_some(Dot::Tone(ramp, light));
+                };
+                let up = (-y / r).max(0.0);
+                let d = (x * x * (1.0 + 0.9 * up) + y * y * (1.0 - 0.28 * up.min(1.4))).sqrt() / r;
+                let lick = wisps(x + 40.0, y + 3.0 * f as f32 + 40.0, 1.6 + 0.35 * r, seed) - 0.5;
+                let v = 1.12 - d + 1.1 * lick;
+                let gap = 0.22 * screen(x as i32 + s, y as i32 + s);
+                (v > 0.06 + gap).then_some(if v > 0.92 {
+                    Dot::Lamp(0)
+                } else if v > 0.70 {
+                    Dot::Lamp(lamp)
+                } else {
+                    Dot::Tone(ramp, 0.34 + 0.85 * v)
                 })
             })
         })

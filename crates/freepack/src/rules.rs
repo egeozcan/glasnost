@@ -3124,10 +3124,10 @@ pub fn art_ini() -> String {
             out += "AnimLow=0\nAnimHigh=3\nAnimRate=2\n";
         }
         if name == "PRSPIT" || name == "PRGLOB" {
-            out += "Trailer=DRIP\nSpawnDelay=3\n";
+            out += "Trailer=DRIP\nSpawnDelay=1\n";
         }
         if name == "PRROCK" || name == "PRSLAG" {
-            out += "Trailer=TRAIL\nSpawnDelay=2\n";
+            out += "Trailer=TRAIL\nSpawnDelay=1\n";
         }
     }
     for name in ["PRFURN", "PRFURD"] {

@@ -750,6 +750,26 @@ fn fist(m: &mut Model, at: V, s: f32, tone: Mat) {
     limb(m, &thumb, 0.085, 0.070, tone);
 }
 
+/// A scarf drawn up over nose and chin, wound twice and knotted behind.
+fn scarf(m: &mut Model, tone: Mat) {
+    for (z, out, r) in [
+        (-0.40, 0.0, 0.17),
+        (-0.62, 0.02, 0.19),
+        (-0.86, -0.02, 0.21),
+    ] {
+        let turn = [
+            V(-0.20, -0.66, z + 0.10),
+            V(0.30, -0.50, z + 0.03),
+            V(0.62 + out, -0.24, z),
+            V(0.73 + out, 0.0, z - 0.02),
+            V(0.62 + out, 0.24, z),
+            V(0.30, 0.50, z + 0.03),
+            V(-0.20, 0.66, z + 0.10),
+        ];
+        limb(m, &turn, r, r, tone);
+    }
+}
+
 /// Seats a soldier for the portrait.
 ///
 /// # Panics
@@ -873,11 +893,18 @@ pub fn sit(id: &str) -> (Star, Look) {
         "MEWRIGHT" => {
             bust(&mut m, OCHRE, OCHRE.metal(0.2), 0.96);
             collar(&mut m, OCHRE, 0.60);
-            // Goggles pushed up.
+            // Goggles down over the eyes, on a broad strap.
             for s in [-1.0, 1.0] {
-                let c = v(0.74, 0.25 * s, 0.56);
-                let d = v(0.86, 0.26 * s, 0.38).unit();
-                m.rod(c, c + d.times(0.20), 0.20, GUNMETAL);
+                limb(
+                    &mut m,
+                    &[v(0.05, 0.70 * s, 0.10), v(0.62, 0.42 * s, 0.06)],
+                    0.075,
+                    0.075,
+                    SOOT,
+                );
+                let c = v(0.56, 0.245 * s, 0.04);
+                let d = v(0.94, 0.26 * s, 0.02).unit();
+                m.rod(c, c + d.times(0.20), 0.215, GUNMETAL);
                 m.rod(
                     c + d.times(0.19),
                     c + d.times(0.22),
@@ -1046,6 +1073,30 @@ pub fn sit(id: &str) -> (Star, Look) {
                 );
             }
             m.rod(v(0.77, -0.10, 0.09), v(0.77, 0.10, 0.09), 0.030, BRASS);
+            // A pilot's breathing mask, its hose slung to one side.
+            m.ball(v(0.42, 0.0, -0.47), V(0.40, 0.36, 0.30), GUNMETAL.dim(1.5));
+            m.rod(v(0.78, 0.0, -0.46), v(0.87, 0.0, -0.49), 0.135, CHROME);
+            m.rod(v(0.86, 0.0, -0.488), v(0.885, 0.0, -0.495), 0.085, CYAN);
+            for s in [-1.0, 1.0] {
+                limb(
+                    &mut m,
+                    &[v(0.52, 0.27 * s, -0.38), v(0.05, 0.60 * s, -0.18)],
+                    0.045,
+                    0.045,
+                    SOOT,
+                );
+            }
+            limb(
+                &mut m,
+                &[
+                    v(0.70, -0.20, -0.58),
+                    v(0.74, -0.48, -0.88),
+                    v(0.50, -0.72, -1.30),
+                ],
+                0.095,
+                0.095,
+                GUNMETAL,
+            );
             fist(&mut m, v(0.66, 1.16, -0.62), 1.0, RUBBER);
             look.roll = -0.17;
             look.mood = 0;
@@ -1082,6 +1133,7 @@ pub fn sit(id: &str) -> (Star, Look) {
             );
             m.rod(v(0.30, -1.09, -0.70), v(0.62, -1.09, -0.70), 0.42, GUNMETAL);
             fist(&mut m, v(0.62, -1.08, -0.62), -1.0, HIDE);
+            scarf(&mut m, PAINT.metal(0.0).dim(0.62));
             look.roll = 0.12;
             look.height = -0.20;
             look.mood = 0;
