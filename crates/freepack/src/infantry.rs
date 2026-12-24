@@ -1127,7 +1127,7 @@ fn figure(id: &str, pose: Pose) -> Model {
 const FLARE: Mat = glow(1.0, 0.72, 0.18);
 
 /// The yellow by which an engineer is known on every side.
-const SAFETY: Mat = soft(0.80, 0.64, 0.14);
+const SAFETY: Mat = soft(0.64, 0.51, 0.17);
 
 /// The ochre oilskin of a road mender.
 const HIVIS: Mat = soft(0.76, 0.50, 0.14);

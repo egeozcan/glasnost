@@ -970,7 +970,7 @@ pub fn sit(id: &str) -> (Star, Look) {
                 v(0.35, -0.42, -0.72),
                 v(0.62, 0.84, 0.66),
                 [0.0, 0.10, 0.06, 0.06],
-                PAINT.metal(0.6),
+                CHROME,
             );
             limb(
                 &mut m,
@@ -981,10 +981,21 @@ pub fn sit(id: &str) -> (Star, Look) {
                     v(0.80, 0.32, 0.08),
                     v(0.50, 0.62, 0.10),
                 ],
-                0.115,
-                0.115,
-                CYAN,
+                0.150,
+                0.150,
+                SOOT,
             );
+            // Two lenses glare out of the slot from under a slanting brow.
+            for s in [-1.0, 1.0] {
+                m.ball(v(0.88, 0.27 * s, 0.07), V(0.12, 0.165, 0.105), CYAN);
+                limb(
+                    &mut m,
+                    &[v(0.98, 0.07 * s, 0.12), v(0.82, 0.58 * s, 0.33)],
+                    0.105,
+                    0.080,
+                    STEEL,
+                );
+            }
             m.taper(
                 v(-0.72, -0.07, 0.72),
                 v(1.35, 0.14, 0.46),
@@ -1106,7 +1117,7 @@ pub fn sit(id: &str) -> (Star, Look) {
             Some(Flesh {
                 skin: [0.76, 0.54, 0.43],
                 hair: [0.50, 0.16, 0.06],
-                scowl: 0.9,
+                scowl: 0.55,
                 glamour: true,
                 nose: 0.55,
                 build: (1.00, 0.92),

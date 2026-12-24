@@ -89,7 +89,7 @@ const KEYS: [[Rgb; 3]; 13] = [
     [[0.18, 0.02, 0.01], [0.88, 0.32, 0.04], [1.00, 0.95, 0.62]],
     [[0.08, 0.05, 0.01], [0.56, 0.42, 0.06], [0.99, 0.90, 0.40]],
     [[0.02, 0.05, 0.05], [0.16, 0.31, 0.28], [0.74, 0.90, 0.80]],
-    [[0.17, 0.22, 0.31], [0.56, 0.62, 0.70], [0.97, 0.98, 1.00]],
+    [[0.18, 0.22, 0.28], [0.59, 0.63, 0.68], [0.98, 0.98, 0.98]],
 ];
 
 /// The colour at a place from 0 (dark) to 1 (bright) of a ramp.
@@ -353,7 +353,7 @@ pub fn lighting_table() -> Vec<u8> {
                         let want = bright(m[c]) * f + glint * (0.35 + bright(m[c]));
                         // What is bright already rises less: only lamps are
                         // white, and paint is as calm as that of a house.
-                        let want = want.min(0.50 + 0.45 * (want - 0.50));
+                        let want = want.min(0.50 + 0.62 * (want - 0.50));
                         let start = RAMPS_START + ramp * RAMP_LEN;
                         let gap = |i: usize| (bright(m[i]) - want).abs();
                         (start..start + RAMP_LEN)

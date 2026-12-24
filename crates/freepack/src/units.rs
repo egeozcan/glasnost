@@ -49,7 +49,7 @@ const FORGED: Mat = mat(0.30, 0.265, 0.23).metal(0.9);
 const BRONZE: Mat = mat(0.29, 0.29, 0.20).metal(0.9);
 /// Firebrick about a boiler.
 const BRICK: Mat = soft(0.50, 0.24, 0.15).with(Pattern::Bricks(0.075));
-const OXIDE: Mat = mat(0.40, 0.235, 0.165)
+const OXIDE: Mat = mat(0.375, 0.265, 0.185)
     .with(Pattern::Hull(0.30))
     .metal(0.25);
 const CANVAS: Mat = soft(0.40, 0.35, 0.24).with(Pattern::Ribs(0.15));
@@ -2605,7 +2605,7 @@ fn choir(id: &str) -> Craft {
                     0.56,
                     0.40,
                     0.054,
-                    [COPPER, COPPER, COPPER],
+                    [PATINA, COPPER, GUNMETAL],
                 ),
                 None,
             );
@@ -2842,14 +2842,15 @@ fn choir(id: &str) -> Craft {
                 V(-0.58, -0.23, 0.11),
                 V(1.16, 0.46, 0.11),
                 [0.06, 0.18, 0.04, 0.04],
-                COPPER.dim(0.80),
+                MOSS,
             );
             // The coil: copper pipe wound flat on each side of a drum.
             let c = V(-0.10, 0.0, 0.52);
             m.rod(V(-0.10, -0.30, 0.52), V(-0.10, 0.30, 0.52), 0.33, JOINT);
             // Whorls on the rim show from ahead as well.
-            for y in [-0.27, -0.17, 0.17, 0.27] {
-                ring(&mut m, V(-0.10, y, 0.52), (X, Z), 0.335, 0.036, COPPER);
+            for y in [-0.27f32, -0.17, 0.17, 0.27] {
+                let tone = if y.abs() > 0.2 { PATINA } else { COPPER };
+                ring(&mut m, V(-0.10, y, 0.52), (X, Z), 0.335, 0.036, tone);
             }
             m.rod(V(-0.10, -0.085, 0.52), V(-0.10, 0.085, 0.52), 0.375, HOUSE);
             for s in SIDES {
@@ -2891,7 +2892,7 @@ fn choir(id: &str) -> Craft {
             m.rod(p(0.630), p(0.644), 0.170, PIT);
             m.rod(p(0.635), p(0.648), 0.085, SAP);
             // The driver's hood with its lamps on stalks.
-            m.ball(V(0.46, 0.0, 0.24), V(0.17, 0.16, 0.13), COPPER);
+            m.ball(V(0.46, 0.0, 0.24), V(0.17, 0.16, 0.13), PATINA);
             m.taper(
                 V(0.40, -0.12, 0.30),
                 V(0.18, 0.24, 0.05),

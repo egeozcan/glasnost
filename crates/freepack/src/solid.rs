@@ -434,6 +434,11 @@ pub struct Model {
     pub leak: Option<Rgb>,
 }
 
+/// Whether a point lies in one of the floors inside a building.
+fn storey(p: V) -> bool {
+    (p.2 - 0.02).rem_euclid(0.21) < 0.040
+}
+
 /// Marked cells of the space around a model.
 #[derive(Debug)]
 struct Cells {
@@ -784,6 +789,12 @@ impl Model {
                 let a = (p.0 - p.1) / 0.11 + 60.0;
                 let b = (p.2.min(c.2) * 1.2 - p.0 - p.1) / 0.11 + 60.0;
                 let r = r * (0.78 + 0.44 * smooth(a, b, 23));
+                // Storeys stand out into the hole with a broken edge.
+                let r = if storey(p) {
+                    r * (0.62 + 0.36 * smooth(p.0 / 0.07 + 60.0, p.1 / 0.07 + 60.0, 24))
+                } else {
+                    r
+                };
                 d.dot(d) < r * r
             })
     }
@@ -839,8 +850,11 @@ impl Model {
                 let lick = field(0.05, 33);
                 let hot = fire + 0.26 * (lick - 0.5);
                 // Floors and struts show as pale edges in the dark inside.
-                let floor = p.2.rem_euclid(0.26) < 0.055;
-                let strut = p.0.rem_euclid(0.32) < 0.050 || (p.1 + 0.1).rem_euclid(0.32) < 0.050;
+                let floor = storey(p);
+                // What light falls in comes from above.
+                let up = if floor { 0.90 } else { 0.42 };
+                let n = (n.times(1.0 - 0.45 * up) + V(0.0, 0.0, up)).unit();
+                let strut = p.0.rem_euclid(0.24) < 0.045 || (p.1 + 0.1).rem_euclid(0.24) < 0.045;
                 let m = if m.house || m.glow {
                     mat(0.30, 0.29, 0.28)
                 } else {
@@ -866,7 +880,7 @@ impl Model {
                     mat(0.16 + 0.62 * k * k, 0.07 + 0.13 * k * k, 0.05)
                 } else {
                     let k = if floor {
-                        1.55
+                        1.75
                     } else if strut {
                         1.30
                     } else {
@@ -877,10 +891,15 @@ impl Model {
                         .with(Pattern::Mottle(0.06))
                         .tint([0, 1, 2].map(|i| {
                             // Firelight from below warms the dark inside.
-                            let base = [0.255, 0.215, 0.175][i];
-                            let bones = if k > 1.2 { 0.10 } else { 0.0 };
-                            (base + bones + 0.92 * k * (0.78 * m.rgb[i] + 0.22 * grey))
-                                .min([0.56, 0.51, 0.46][i])
+                            let base = [0.200, 0.165, 0.130][i];
+                            let bones = if k > 1.2 { 0.16 } else { 0.0 };
+                            (base + bones + 0.92 * k * (0.78 * m.rgb[i] + 0.22 * grey)).min(
+                                if floor || strut {
+                                    [0.50, 0.46, 0.41][i]
+                                } else {
+                                    [0.37, 0.32, 0.27][i]
+                                },
+                            )
                         }))
                 };
                 return Some((gone, n, m));
@@ -1582,6 +1601,7 @@ impl Lens {
         let n = self.samples;
         let (blocks, balls) = (self.blocks(model, eye), model.balls());
         let lamps = model.lamps();
+        let every: Vec<u16> = (0..model.parts.len() as u16).collect();
         for y in 0..self.h {
             for x in 0..self.w {
                 let among = &blocks[(y / BLOCK * (self.w / BLOCK + 1) + x / BLOCK) as usize];
@@ -1636,12 +1656,31 @@ impl Lens {
                             continue;
                         }
                         let facing = nn.dot(sun).max(0.0);
-                        let clear =
-                            facing > 0.0 && !model.blocked(&balls, p + nn.times(0.004), sun);
+                        // Inside a break only what still stands is in the way.
+                        let hollow =
+                            !model.bites.is_empty() && model.sample(p + nn.times(0.02)).is_some();
+                        let clear = facing > 0.0
+                            && if hollow {
+                                model.struck(&every, p + nn.times(0.02), sun).is_none()
+                            } else {
+                                !model.blocked(&balls, p + nn.times(0.004), sun)
+                            };
                         let direct = if clear { facing } else { 0.0 };
                         let sky = 0.5 + 0.5 * nn.2;
                         let ground = 1.0 - 0.22 * (-p.2 * 7.0).exp();
-                        let open = *open.get_or_insert_with(|| model.open(&balls, p, nn));
+                        let tone = if hollow {
+                            // Soot, in broad drifts.
+                            let q = p.times(1.0 / 0.17) + V(50.0, 50.0, 50.0);
+                            let soot = smooth(q.0 + 0.6 * q.2, q.1 - 0.6 * q.2, 61);
+                            tone * (1.18 - 0.85 * soot)
+                        } else {
+                            tone
+                        };
+                        let open = if hollow {
+                            0.50
+                        } else {
+                            *open.get_or_insert_with(|| model.open(&balls, p, nn))
+                        };
                         // Weather: broad stains and streaks down the walls.
                         let along = p.0 * -nn.1 + p.1 * nn.0;
                         let stain = if nn.2 > 0.7 {

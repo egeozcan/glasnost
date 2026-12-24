@@ -141,9 +141,9 @@ impl Theater {
         };
         let (rich, hard) = match (self, kind) {
             (Theater::Snow, Ground::Clear) => (0.78, 0.60),
-            (_, Ground::Clear) => (0.725, 1.15),
-            (_, Ground::Green) => (0.73, 1.10),
-            _ => (0.68, 1.25),
+            (_, Ground::Clear) => (0.735, 0.86),
+            (_, Ground::Green) => (0.735, 0.86),
+            _ => (0.69, 1.00),
         };
         const D: f32 = 0.032;
         let (here, sun, far) = (field(u, v), field(u - D, v + D), field(u + D, v - D));
@@ -194,9 +194,9 @@ impl Theater {
                 let c = scale(c, t);
                 // Blades of grass, in dark tufts with bright tips.
                 if dot(34, 41, 0.80) {
-                    scale(c, 0.70)
+                    scale(c, 0.79)
                 } else if dot(32, 43, 0.86) {
-                    scale(c, 1.30)
+                    scale(c, 1.20)
                 } else {
                     c
                 }
@@ -226,8 +226,8 @@ impl Theater {
             (Theater::Snow, Clear) => {
                 let drift = 0.05 * ((u + v) * TAU + 1.5 * (wrap(u, v, 2, 77) - 0.5)).sin();
                 let c = mix(
-                    [0.74, 0.78, 0.84],
-                    [0.93, 0.945, 0.96],
+                    [0.765, 0.785, 0.815],
+                    [0.935, 0.94, 0.945],
                     0.55 + 1.1 * g + 0.7 * own(3, 0) + drift,
                 );
                 if dot(30, 44, 0.93) { scale(c, 0.90) } else { c }
@@ -1992,13 +1992,13 @@ fn ore(tone: [Mat; 2], sharp: bool, s: usize, k: i32) -> Vec<u8> {
         let mut m = Model::new();
         let n = 2 + (stage as i32 * 7 + 4) / 9;
         // A bed of gravel and small shards ties the lumps into one seam.
-        for i in 0..3 + stage as i32 / 2 {
+        for i in 0..2 + stage as i32 / 4 {
             let q = |j: i32| noise(i, j, 900 + k * 29);
             let (x, y) = (0.98 * q(1) - 0.49, 0.98 * q(2) - 0.49);
             let (z, _, _) = height(CORNERS[s], x + 0.5, y + 0.5);
             let at = V(x, y, z * crate::solid::LEVEL);
             let r = 0.016 + 0.026 * q(3);
-            let t = tone[1].dim(0.62 + 0.55 * q(4));
+            let t = tone[1].dim(0.72 + 0.30 * q(4));
             if sharp {
                 let tip = V(0.8 * r * (q(5) - 0.5), 0.8 * r * (q(6) - 0.5), r * 2.2);
                 m.cone(at, at + tip, r * 0.9, r * 0.2, t);

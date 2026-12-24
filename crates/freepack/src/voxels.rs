@@ -276,29 +276,24 @@ fn limb(model: &Model, number: usize) -> Option<Limb> {
         // as an airbrush leaves them.
         let swell = smooth(p.0 * 2.3 + 60.0, (p.1 + 1.3 * p.2) * 2.3 + 60.0, 29) - 0.5;
         let along = (x as f32 + 0.5) / n[0] as f32 - 0.5;
-        let wash = 1.0 + 0.42 * swell + if broad { 0.30 * along } else { 0.0 };
-        // Dirt clings to its foot, thrown up in uneven tongues.
-        let splash = smooth(p.0 * 8.0 + 60.0, p.1 * 8.0 + 60.0, 37);
-        let dirt = 1.0 - 0.42 * ((0.16 + 0.16 * splash - high) / 0.14).clamp(0.0, 1.0);
+        let wash = 1.0 + 0.12 * swell + if broad { 0.30 * along } else { 0.0 };
+        // Dirt clings to its foot.
+        let dirt = 1.0 - 0.36 * ((0.22 - high) / 0.08).clamp(0.0, 1.0);
         let tone = tone * even * run * (1.0 + band) * wash * dirt;
         let color = if m.house {
-            // The paint is dull with dust in broad, soft patches.
-            let dust = smooth(p.0 * 5.0 + 60.0, (p.1 + p.2) * 5.0 + 60.0, 17);
             // Its shades run wider than those of bare plate.
             // Gloss lies along its shoulders and in a slanting streak over
-            // its decks; its foot goes deep, and it is chipped here and there.
+            // its decks; its foot goes deep.
             let gloss = 0.40 * (-((nn.2 - 0.64) / 0.17).powi(2)).exp()
                 + if broad {
                     0.26 * sheen * nn.2.max(0.0)
                 } else {
                     0.0
                 };
-            let chip = smooth(p.0 * 15.0 + 60.0, (p.1 + p.2) * 15.0 + 90.0, 31) > 0.90;
-            let bare = if chip { 0.62 } else { 1.0 };
             // Panels meet in dark joints across it.
             let joint = (p.0 * 2.9 + 0.35).rem_euclid(1.0) < 0.13 && nn.0.abs() < 0.8;
-            let bare = if joint { 0.66 * bare } else { bare };
-            palette::house((0.33 + 0.12 * dust + 0.42 * worn + gloss) * tone.powf(1.45) * bare)
+            let bare = if joint { 0.62 } else { 1.0 };
+            palette::house((0.38 + 0.42 * worn + gloss) * tone.powf(1.45) * bare)
         } else if m.glow {
             // White-hot above, cooler toward the rim and below.
             // Lift fire under a hull flickers from white to nearly out.
@@ -349,7 +344,7 @@ fn limb(model: &Model, number: usize) -> Option<Limb> {
                             .iter()
                             .any(|d| drop(d.0, d.1));
                     if rim {
-                        let shine = (1.4 * tone).clamp(0.9, 1.75);
+                        let shine = (1.6 * tone).clamp(1.0, 2.1);
                         rims.insert(
                             (x, y, z),
                             // However dark the plate, its edge is bare steel.
@@ -359,6 +354,28 @@ fn limb(model: &Model, number: usize) -> Option<Limb> {
                                 shine,
                                 0.66 * m.metal.max(0.6),
                             ),
+                        );
+                    }
+                    // The sun lies on round metal as a short hard streak, on
+                    // whichever side of it one looks.
+                    let turn = nn.1.atan2(nn.0);
+                    let round = ball(3).any(|d| {
+                        let q = (x + d.0, y + d.1, z + d.2);
+                        solid(q.0, q.1, q.2) && {
+                            let k = facing[at(q.0, q.1, q.2)].dot(nn);
+                            (0.60..0.985).contains(&k)
+                        }
+                    });
+                    if m.metal > 0.6
+                        && round
+                        && !broad
+                        && open > 0.55
+                        && (nn.2 - 0.68).abs() < 0.085
+                        && (2.0 * turn).cos().abs() > 0.80
+                    {
+                        rims.insert(
+                            (x, y, z),
+                            palette::lit(m.rgb.map(|c| 0.5 * c + 0.30), 2.0, 0.75),
                         );
                     }
                     let glint = 1.0 + 1.15 * m.metal * worn * nn.2.max(0.25);

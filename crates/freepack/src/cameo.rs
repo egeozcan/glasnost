@@ -1142,14 +1142,21 @@ impl Stage<'_> {
             if pane <= 0.0 {
                 return scaled(self.air.horizon, 0.05);
             } else if pane < 1.0 {
-                let c = scaled(m.rgb.map(|v| v.powf(2.4)), 0.10 + 2.6 * pane * pane);
+                let c = scaled(m.rgb.map(|v| v.powf(2.4)), 0.06 + 1.7 * pane.powf(2.3));
                 // The brightest glass burns out toward white.
-                return plus(c, [1.0; 3], 0.8 * step(0.75, 1.0, pane) + 0.02);
+                return plus(c, [1.0; 3], 0.55 * step(0.84, 1.0, pane) + 0.015);
             }
             let c = if window { [1.0, 0.80, 0.42] } else { m.rgb };
             let c = c.map(|v| v.powf(2.4));
-            let core = facing.powf(2.0);
-            return plus(scaled(c, 1.1 + 2.4 * core), [1.0; 3], 0.9 * core.powi(3));
+            // The glow drifts inside its glass, and sinks toward the rim.
+            let q = 9.0 / self.span;
+            let drift = fbm(
+                (p.0 + 0.5 * p.2) * q + 40.0,
+                (p.1 - 0.7 * p.2) * q + 40.0,
+                9,
+            );
+            let core = facing.powf(2.0) * (0.45 + 1.1 * drift).min(1.15);
+            return plus(scaled(c, 0.45 + 2.4 * core), [1.0; 3], 0.9 * core.powi(3));
         }
         let mut base = if m.house {
             scaled(shot.paint, bright / 0.75)
@@ -1970,16 +1977,16 @@ fn vehicle_shot(id: &str, style: Style, role: usize) -> Shot {
     // Each has its own angle: what marks it in the field fills the frame.
     let angle = match id {
         "MEFOUND" => (-0.70, 0.20, 1.02),
-        "MEGLEAN" => (0.40, 0.0, 1.0),
+        "MEGLEAN" => (0.66, 0.16, 0.90),
         "MESKIFF" => (0.44, 0.10, 1.16),
         "MEHALO" => (0.52, 0.04, 1.06),
-        "MEVIGIL" => (0.50, -0.02, 1.06),
+        "MEVIGIL" => (0.50, 0.02, 0.98),
         "MELENS" => (-0.52, 0.01, 1.08),
         "MEBARGE" => (-0.50, -0.06, 1.06),
         "MEKEEL" => (0.46, 0.10, 1.04),
         "MESPIRE" => (0.40, -0.06, 1.06),
         "KIWORKS" => (0.50, -0.05, 1.16),
-        "KIHAUL" => (0.50, 0.04, 1.04),
+        "KIHAUL" => (0.66, 0.16, 0.92),
         "KIRIVET" => (0.62, 0.0, 1.20),
         "KIANVIL" => (0.46, -0.005, 1.14),
         "KIRATTLE" => (0.52, -0.02, 1.16),
@@ -1988,10 +1995,10 @@ fn vehicle_shot(id: &str, style: Style, role: usize) -> Shot {
         "KITUG" => (0.66, 0.14, 1.02),
         "KIDREAD" => (0.30, 0.02, 1.04),
         "VCMOTHER" => (-0.48, 0.0, 0.94),
-        "VCGRAZE" => (0.50, 0.02, 1.0),
+        "VCGRAZE" => (0.66, 0.17, 0.98),
         "VCBEETLE" => (0.50, 0.06, 1.0),
         "VCBEHEM" => (0.14, 0.24, 1.02),
-        "VCTHORN" => (0.46, 0.0, 0.96),
+        "VCTHORN" => (0.62, 0.04, 0.96),
         "VCSNAIL" => (0.72, 0.06, 1.10),
         "VCLOUSE" => (0.56, -0.05, 1.06),
         "VCEEL" => (0.34, 0.06, 1.12),
@@ -2059,9 +2066,9 @@ fn vehicle_shot(id: &str, style: Style, role: usize) -> Shot {
         "MEVIGIL" | "KIRATTLE" => Place::Raid,
         "MEHALO" | "KITHUMP" | "VCBEHEM" => Place::Burning,
         "MEBARGE" | "KIRIVET" | "VCBEETLE" => Place::Alps,
-        "KIHAUL" | "VCLOUSE" | "VCGRAZE" => Place::Mesa,
+        "KIHAUL" | "VCLOUSE" | "VCTHORN" | "VCGRAZE" => Place::Mesa,
         "KIANVIL" | "KICRATE" | "KITUG" => Place::Balloons,
-        "MELENS" | "VCTHORN" | "VCSNAIL" | "VCWASP" => Place::Moon,
+        "MELENS" | "VCSNAIL" | "VCWASP" => Place::Moon,
         _ => Place::Open,
     };
     if s.place != Place::Open {
@@ -3135,6 +3142,61 @@ fn close_up(role: &Role, style: Style, shot: &mut Shot) -> Option<Star> {
             (shot.sky, shot.place) = (Sky::Storm, Place::Balloons);
             shot.mark = None;
         }
+        (Role::Mint, Style::Choir) => {
+            // Ore grown in a flower: a nugget as big as a cart lies in petals
+            // of copper, and sap feeds it.
+            let copper = mat(0.56, 0.29, 0.15).metal(1.0);
+            let sap = glow(0.45, 1.0, 0.30);
+            let ore = mat(0.90, 0.60, 0.13).metal(0.8);
+            let vine = mat(0.17, 0.36, 0.30).metal(0.8);
+            m.cone(V(0.0, 0.0, -0.8), V(0.0, 0.0, 0.42), 0.20, 0.34, vine);
+            for z in [-0.30, -0.05, 0.20] {
+                m.rod(V(0.0, 0.0, z), V(0.0, 0.0, z + 0.07), 0.36, copper);
+            }
+            for i in 0..8 {
+                let a = (i as f32 + 0.5) * std::f32::consts::TAU / 8.0;
+                let at = |r: f32, z: f32| V(r * a.cos(), r * a.sin(), z);
+                let petal = if i % 2 == 0 { copper } else { vine };
+                m.cone(at(0.22, 0.36), at(0.72, 0.52), 0.15, 0.24, petal);
+                m.cone(at(0.72, 0.52), at(1.06, 0.98), 0.24, 0.05, petal);
+                m.ball(at(1.08, 1.02), V(0.06, 0.06, 0.06), sap);
+            }
+            m.boulder(V(0.0, 0.0, 0.98), V(0.60, 0.62, 0.60), 11, ore);
+            m.boulder(V(0.30, -0.44, 0.72), V(0.26, 0.26, 0.24), 14, ore);
+            m.boulder(V(0.34, 0.42, 0.70), V(0.22, 0.24, 0.22), 17, ore);
+            for s in [-1.0, 1.0] {
+                limb(
+                    &mut m,
+                    &[
+                        V(-0.5, 1.30 * s, -0.3),
+                        V(-0.4, 1.25 * s, 1.3),
+                        V(-0.1, 0.70 * s, 1.75),
+                    ],
+                    0.10,
+                    0.08,
+                    gold,
+                );
+                m.cone(
+                    V(-0.1, 0.70 * s, 1.80),
+                    V(0.0, 0.52 * s, 1.56),
+                    0.15,
+                    0.05,
+                    HOUSE,
+                );
+                m.cone(
+                    V(0.0, 0.52 * s, 1.56),
+                    V(0.05, 0.42 * s, 1.34),
+                    0.035,
+                    0.05,
+                    sap,
+                );
+            }
+            (shot.bearing, shot.height, shot.tight) = (0.20, 0.10, 1.04);
+            shot.focus = Some((V(-0.5, -1.05, 0.05), V(0.6, 1.05, 1.78)));
+            shot.off = 1.25;
+            shot.blasts.clear();
+            shot.flares = vec![(0.50, 0.92, 0.30, [0.25, 0.8, 0.18])];
+        }
         (Role::Pad, Style::Choir) => {
             // A moth sits on a hoop of copper over the glow of the vat.
             let copper = mat(0.56, 0.29, 0.15).metal(1.0);
@@ -3143,7 +3205,16 @@ fn close_up(role: &Role, style: Style, shot: &mut Shot) -> Option<Star> {
             m.rod(V(0.0, 0.0, -0.5), V(0.0, 0.0, -0.06), 1.20, shell);
             m.rod(V(0.0, 0.0, -0.2), V(0.0, 0.0, 0.0), 1.26, copper);
             m.rod(V(0.0, 0.0, -0.1), V(0.0, 0.0, 0.012), 1.10, shell.dim(0.4));
-            m.rod(V(0.0, 0.0, -0.1), V(0.0, 0.0, 0.020), 0.62, sap);
+            m.rod(V(0.0, 0.0, -0.1), V(0.0, 0.0, 0.020), 0.44, sap.dim(0.75));
+            m.rod(V(0.0, 0.0, -0.1), V(0.0, 0.0, 0.016), 0.62, shell.dim(0.8));
+            for i in 0..14 {
+                let a = i as f32 * std::f32::consts::TAU / 14.0;
+                m.ball(
+                    V(0.80 * a.cos(), 0.80 * a.sin(), 0.02),
+                    V(0.05, 0.05, 0.05),
+                    sap,
+                );
+            }
             for i in 0..7 {
                 let a = i as f32 * std::f32::consts::TAU / 7.0;
                 let (c, z) = (a.cos(), a.sin());
@@ -3555,7 +3626,7 @@ fn shoot(id: &str, job: &Job) -> Vec<Rgb> {
             match *who {
                 "MEWARD" => shot.skyline = Skyline::Towers,
                 "MEWRIGHT" => shot.sky = Sky::Hangar,
-                "MEAUREL" => shot.tight = 0.76,
+                "MEAUREL" => shot.tight = 0.85,
                 "MEAEGIS" => shot.sky = Sky::Night,
                 "KISTOKE" | "KIFOREM" => shot.skyline = Skyline::Works,
                 "KIBOIL" => shot.sky = Sky::Storm,
@@ -3585,8 +3656,8 @@ fn shoot(id: &str, job: &Job) -> Vec<Rgb> {
             // The part it is known by, as shares of its length, width and
             // height, fills the frame; the rest may leave it.
             let part = match *who {
-                "VCTHORN" => Some(([0.18, 0.05, 0.26], [1.0, 0.95, 0.90])),
-                "KIHAUL" => Some(([0.30, 0.0, 0.0], [1.0, 1.0, 0.95])),
+                "VCTHORN" => Some(([0.18, 0.05, 0.26], [1.0, 0.95, 0.95])),
+                "KIHAUL" => Some(([0.10, 0.0, 0.0], [1.0, 1.0, 1.0])),
                 "KIBOMB" => Some(([0.50, 0.30, 0.05], [1.0, 0.70, 0.95])),
                 "VCMOTH" => Some(([0.36, 0.14, 0.0], [1.0, 0.86, 1.0])),
                 "KIGYRO" => Some(([0.12, 0.10, 0.0], [1.0, 0.90, 1.0])),
@@ -3598,7 +3669,7 @@ fn shoot(id: &str, job: &Job) -> Vec<Rgb> {
                 "VCLOUSE" => Some(([0.40, 0.0, 0.0], [1.0, 1.0, 1.0])),
                 "MEGLEAN" => Some(([0.12, 0.0, 0.0], [1.0, 1.0, 1.0])),
                 "MEBARGE" => Some(([0.10, 0.0, 0.0], [1.0, 1.0, 1.0])),
-                "VCGRAZE" => Some(([0.20, 0.0, 0.10], [1.0, 1.0, 1.0])),
+                "VCGRAZE" => Some(([0.05, 0.05, 0.12], [1.0, 1.0, 1.0])),
                 "KITHUMP" => Some(([0.25, 0.10, 0.28], [0.95, 0.90, 1.0])),
                 "MESPIRE" => Some(([0.20, 0.0, 0.20], [1.0, 1.0, 1.0])),
                 "KIWORKS" => Some(([0.24, 0.10, 0.30], [1.0, 0.90, 1.0])),
@@ -3608,7 +3679,7 @@ fn shoot(id: &str, job: &Job) -> Vec<Rgb> {
                 "MEKEEL" => Some(([0.16, 0.0, 0.10], [1.0, 1.0, 0.92])),
                 "MEFOUND" => Some(([0.0, 0.0, 0.10], [1.0, 1.0, 1.0])),
                 "MESKIFF" => Some(([0.04, 0.0, 0.05], [1.0, 1.0, 0.95])),
-                "MEVIGIL" => Some(([0.08, 0.05, 0.22], [1.0, 0.95, 1.18])),
+                "MEVIGIL" => Some(([0.12, 0.05, 0.30], [1.0, 0.95, 1.36])),
                 "KIRIVET" => Some(([0.28, 0.08, 0.05], [1.0, 0.92, 0.95])),
                 "MEHALO" => Some(([0.02, 0.0, 0.0], [1.0, 1.0, 0.80])),
                 "KIANVIL" => Some(([0.30, 0.05, 0.10], [1.0, 0.95, 0.95])),

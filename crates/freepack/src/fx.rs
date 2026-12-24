@@ -1043,8 +1043,16 @@ fn dome(r: f32, frames: usize, ramp: Ramp, lamp: u8) -> Vec<Picture> {
                 if slag && hot > 0.42 {
                     return Some(Dot::Ray(Ramp::Fire, 0.9 * hot - 0.10));
                 }
-                if v + lines > 1.12 {
-                    return Some(Dot::Lamp(lamp));
+                let over = v + lines - 1.08;
+                if over > 0.0 {
+                    return Some(if over > 0.50 {
+                        Dot::Lamp(lamp)
+                    } else if slag {
+                        Dot::Tone(Ramp::Fire, 0.70 + 0.6 * over)
+                    } else {
+                        // Bright glass, not yet pure light.
+                        Dot::Tone(Ramp::Steel, 0.80 + 0.5 * over)
+                    });
                 }
                 Some(Dot::Tone(ramp, v + 0.55 * lines))
             })
@@ -1106,15 +1114,20 @@ fn billow(
                 }
                 Ramp::Water => {
                     let k = (1.3 * t).clamp(0.0, 1.0);
-                    [0.04 + 0.42 * k * k, 0.14 + 0.80 * k, 0.24 + 0.72 * k]
+                    // Deep blue for most of the way, cyan only near the heart.
+                    let deep = palette::shade(Ramp::Water, 0.10 + 0.95 * k);
+                    let cyan = [0.10 + 0.40 * k, 0.86, 0.95];
+                    let near = ((k - 0.62) / 0.38).clamp(0.0, 1.0).powf(1.4);
+                    [0, 1, 2].map(|i| deep[i] + (cyan[i] - deep[i]) * near)
                 }
                 _ => palette::shade(hot, 0.06 + 1.20 * t),
             };
             let white = ((t - 0.78) / 0.20).clamp(0.0, 1.0);
             let smoke = palette::shade(cold, tone);
+            let rough = if hot == Ramp::Water { 0.26 } else { 0.10 };
             let c = [0, 1, 2].map(|k| {
                 let f = bright[k] + (1.0 - bright[k]) * white;
-                (smoke[k] + (f - smoke[k]) * s.fire) * (1.0 + 0.10 * dot)
+                (smoke[k] + (f - smoke[k]) * s.fire) * (1.0 + rough * dot)
             });
             pick(&inks, c)
         };
@@ -1396,7 +1409,7 @@ fn chorus(second: bool) -> Vec<Picture> {
         } else {
             v * (0.52 + 0.85 * dust)
         };
-        (v > 0.05 + 0.24 * dot).then_some(Dot::Ray(Ramp::Grass, 0.94 * v))
+        (v > 0.05 + 0.24 * dot).then_some(Dot::Ray(Ramp::Grass, 0.82 * v))
     };
     (0..frames)
         .map(|f| {
@@ -2024,12 +2037,29 @@ pub fn frames(name: &str) -> Vec<Picture> {
                 let puffs: Vec<Puff> = (0..22)
                     .map(|i| {
                         let q = |k: i32| noise(i, k, 57);
-                        let (a, b) = (i as f32 * 2.4, (2.0 * q(1) - 1.0).asin());
-                        let d = if i == 0 { 0.0 } else { 0.52 * r };
+                        // It boils: every lobe swells, turns and cools in its
+                        // own time.
+                        let at = f as f32;
+                        let a = i as f32 * 2.4 + 0.22 * at * (q(3) - 0.5);
+                        let b = (2.0 * q(1) - 1.0).asin() + 0.16 * at * (q(4) - 0.5);
+                        let beat = (at * (0.7 + 0.7 * q(5)) + TAU * q(6)).sin();
+                        let d = if i == 0 {
+                            0.0
+                        } else {
+                            (0.50 + 0.10 * beat) * r
+                        };
                         Puff {
                             at: V(d * a.cos() * b.cos(), d * b.sin(), d * a.sin() * b.cos()),
-                            r: r * if i == 0 { 0.80 } else { 0.40 + 0.14 * q(2) },
-                            heat: if i == 0 { 1.6 } else { 1.30 - 0.03 * f as f32 },
+                            r: r * if i == 0 {
+                                0.76
+                            } else {
+                                0.38 + 0.14 * q(2) + 0.06 * beat
+                            },
+                            heat: if i == 0 {
+                                1.6
+                            } else {
+                                1.38 - (0.02 + 0.07 * q(7)) * at
+                            },
                         }
                     })
                     .collect();
