@@ -1281,6 +1281,13 @@ pub fn tiles(th: Theater, banks: &[Bank]) -> Vec<(String, Vec<u8>)> {
             let (cu, cv) = (u.clamp(D, 1.0 - D), v.clamp(D, 1.0 - D));
             let sunny = (depth(cu - D, cv + D) - depth(cu + D, cv - D)) / 0.11;
             let sunny = sunny.clamp(-1.0, 1.0);
+            // How fast the ground falls: on a level reach foam is a thin line
+            // too, not a sheet.
+            let fall = {
+                let du = depth(cu + D, cv) - depth(cu - D, cv);
+                let dv = depth(cu, cv + D) - depth(cu, cv - D);
+                (du.hypot(dv) / (2.0 * D)).clamp(0.15, 1.0)
+            };
             let beach = match th {
                 Theater::Snow => [0.60, 0.68, 0.76],
                 Theater::Lunar => [0.36, 0.36, 0.40],
@@ -1291,7 +1298,9 @@ pub fn tiles(th: Theater, banks: &[Bank]) -> Vec<(String, Vec<u8>)> {
             let sand = scale(beach, 1.0 + 0.4 * grain(u, v, 33));
             // Wet snow keeps to one ramp, or the palette would tint it.
             let wet_sand = |k: f32| match th {
-                Theater::Snow => palette::shade(Ramp::Steel, 0.86 * k + 0.2 * grain(u, v, 33)),
+                Theater::Snow => {
+                    palette::shade(Ramp::Steel, 0.42 + 0.44 * k + 0.2 * grain(u, v, 33))
+                }
                 _ => scale(sand, k),
             };
             let foam = [0.88, 0.95, 0.97];
@@ -1334,9 +1343,21 @@ pub fn tiles(th: Theater, banks: &[Bank]) -> Vec<(String, Vec<u8>)> {
                 } else {
                     c
                 }
-            } else if f > 0.555 && wrap(u, v, 5, 97) > 0.26 {
-                // Foam where a wave has just run up.
-                mix(foam, water, 0.25)
+            } else if f > 0.555 {
+                // Lace of foam where a wave has just run up, then the clear
+                // edge of the water over sand.
+                let edge = (0.62 - f) / fall;
+                let lace = wrap(u, v, 13, 97) + 0.6 * (wrap(u, v, 5, 95) - 0.5);
+                let clear = match th {
+                    // Slush, not mud.
+                    Theater::Snow => palette::shade(Ramp::Steel, 0.72),
+                    _ => mix(wet_sand(0.66), [0.36, 0.58, 0.58], 0.55),
+                };
+                if edge < 0.055 && lace > 0.34 || edge < 0.10 && lace > 0.66 {
+                    mix(foam, water, 0.18 + 2.0 * edge)
+                } else {
+                    scale(clear, 1.0 + 0.3 * (lace - 0.5))
+                }
             } else if f > 0.47 {
                 // Wet and dark, then dry, then the ground itself: no rim.
                 wet_sand((0.62 + (0.62 - f) * 1.5) * (1.0 + 0.40 * sunny))

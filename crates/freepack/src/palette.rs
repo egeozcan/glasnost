@@ -338,8 +338,8 @@ pub fn lighting_table() -> Vec<u8> {
             // colour, so the rows can fall into deep shade and rise to the
             // glint of bare metal.
             let q = q as f32;
-            let f = 0.46 + 0.040 * q.min(20.0) + 0.052 * (q - 20.0).max(0.0);
-            let glint = 0.034 * (q - 21.0).max(0.0);
+            let f = 0.46 + 0.040 * q.min(20.0) + 0.036 * (q - 20.0).max(0.0);
+            let glint = 0.024 * (q - 21.0).max(0.0);
             let mut row = [0u8; 256];
             for (c, v) in row.iter_mut().enumerate().skip(1) {
                 *v = match c {
@@ -351,6 +351,9 @@ pub fn lighting_table() -> Vec<u8> {
                         let ramp = (c - RAMPS_START) / RAMP_LEN;
                         let bright = |c: Rgb| 0.30 * c[0] + 0.55 * c[1] + 0.15 * c[2];
                         let want = bright(m[c]) * f + glint * (0.35 + bright(m[c]));
+                        // What is bright already rises less: only lamps are
+                        // white, and paint is as calm as that of a house.
+                        let want = want.min(0.50 + 0.45 * (want - 0.50));
                         let start = RAMPS_START + ramp * RAMP_LEN;
                         let gap = |i: usize| (bright(m[i]) - want).abs();
                         (start..start + RAMP_LEN)

@@ -980,12 +980,27 @@ fn figure(id: &str, pose: Pose) -> Model {
                 let b = v(-0.16, 0.36 * s, 1.20 + wave - 0.6 * low);
                 let c = v(0.26 + on, 0.32 * s, 1.16 + 2.0 * wave - low);
                 let e = v(0.40 + on, 0.24 * s, 0.92 + 3.0 * wave - 0.9 * low);
-                g.limb(&[a, b, c], 0.078, 0.068, COPPER.dim(1.15));
+                g.limb(&[a, b, c], 0.074, 0.062, SAFETY);
                 g.rod(c, e, 0.062, PATINA);
                 for p in [b, c] {
                     g.ball(p, 0.080, BRASS);
                 }
                 g.ball(e, 0.074, if s > 0.0 { SAP } else { CHROME });
+                if s > 0.0 {
+                    // The jaws of a great spanner.
+                    for t in [-1.0, 1.0] {
+                        g.limb(
+                            &[
+                                e,
+                                e + v(0.08, 0.10 * t, -0.03),
+                                e + v(0.22, 0.07 * t, -0.08),
+                            ],
+                            0.044,
+                            0.036,
+                            CHROME,
+                        );
+                    }
+                }
                 if s < 0.0 {
                     g.rod(e, e + v(0.20, 0.0, -0.02), 0.052, SAP);
                     g.cone(

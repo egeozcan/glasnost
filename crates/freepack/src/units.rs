@@ -57,10 +57,10 @@ const EMBER: Mat = glow(1.0, 0.38, 0.08);
 const LAMP: Mat = glow(1.0, 0.97, 0.55);
 const HAZARD: Mat = mat(0.72, 0.52, 0.12).with(Pattern::Hazard(0.13));
 
-const PATINA: Mat = mat(0.195, 0.305, 0.280)
+const PATINA: Mat = mat(0.215, 0.330, 0.300)
     .with(Pattern::Hull(0.34))
     .metal(0.9);
-const MOSS: Mat = mat(0.115, 0.175, 0.160)
+const MOSS: Mat = mat(0.150, 0.220, 0.200)
     .with(Pattern::Hull(0.30))
     .metal(0.6);
 const BRASS: Mat = mat(0.40, 0.31, 0.16).metal(0.9);
@@ -73,7 +73,7 @@ const PALE: Mat = mat(0.47, 0.48, 0.41).with(Pattern::Hull(0.30)).metal(0.7);
 const COPPER: Mat = mat(0.37, 0.215, 0.13).metal(1.0);
 const SAP: Mat = glow(0.45, 1.0, 0.30);
 
-const ORE: Mat = soft(0.70, 0.49, 0.13).with(Pattern::Mottle(0.05));
+const ORE: Mat = soft(0.52, 0.365, 0.12).with(Pattern::Mottle(0.05));
 
 /// The craft with the given id.
 ///
@@ -1721,7 +1721,7 @@ fn kiln(id: &str) -> Craft {
                     V(-0.52, 0.255 * s, 0.245),
                     V(0.08, 0.255 * s, 0.245),
                     0.058,
-                    CANVAS.dim(1.25),
+                    CANVAS.dim(0.85),
                 );
                 lamp(&mut m, V(0.55, 0.10 * s, 0.24));
             }
@@ -1768,9 +1768,9 @@ fn kiln(id: &str) -> Craft {
                     t.cone(
                         foot + d.times(0.64),
                         foot + d.times(0.76),
-                        0.032,
-                        0.054,
-                        PLATE,
+                        0.030,
+                        0.050,
+                        GUNMETAL,
                     );
                 }
                 t.rod(
@@ -1898,8 +1898,14 @@ fn kiln(id: &str) -> Craft {
             }
             m.slab(V(-0.60, -0.16, 0.22), V(0.03, 0.32, 0.24), PIT);
             m.wedge(V(-0.86, -0.16, 0.07), V(0.28, 0.32, 0.04), 0.0, 0.0, CANVAS);
-            m.slab(V(-0.50, -0.24, 0.485), V(0.42, 0.48, 0.030), HOUSE);
-            m.slab(V(-0.42, -0.10, 0.505), V(0.26, 0.20, 0.022), CANVAS);
+            // An open hold with the crew's helmets in rows between benches.
+            m.slab(V(-0.52, -0.27, 0.480), V(0.48, 0.54, 0.040), GUNMETAL);
+            m.slab(V(-0.49, -0.24, 0.485), V(0.42, 0.48, 0.040), PIT);
+            for x in [-0.42, -0.28, -0.14] {
+                for y in [-0.15, 0.0, 0.13] {
+                    m.ball(V(x, y, 0.530), V(0.058, 0.058, 0.060), HOUSE);
+                }
+            }
             hatch(&mut m, V(0.06, 0.12, 0.488), 0.075, IRON);
             m.taper(
                 V(0.40, -0.25, 0.28),
@@ -2110,7 +2116,8 @@ fn kiln(id: &str) -> Craft {
             // The furnace in its spine: a stack and a glowing belly door.
             m.rod(V(-0.22, 0.0, 0.24), V(-0.30, 0.0, 0.44), 0.052, GUNMETAL);
             m.rod(V(-0.285, 0.0, 0.40), V(-0.305, 0.0, 0.45), 0.064, IRON);
-            m.rod(V(-0.303, 0.0, 0.445), V(-0.308, 0.0, 0.470), 0.056, EMBER);
+            m.rod(V(-0.303, 0.0, 0.445), V(-0.306, 0.0, 0.456), 0.036, EMBER);
+            m.rod(V(-0.12, 0.0, 0.16), V(0.10, 0.0, 0.16), 0.122, BRICK);
             m.rod(V(-0.14, 0.0, 0.16), V(-0.10, 0.0, 0.16), 0.128, OXIDE);
             m.rod(V(0.08, 0.0, 0.16), V(0.12, 0.0, 0.16), 0.128, OXIDE);
             for s in SIDES {
@@ -2146,7 +2153,7 @@ fn kiln(id: &str) -> Craft {
                     m.rod(
                         V(x - 0.255, y * s, 0.17),
                         V(x - 0.23, y * s, 0.17),
-                        0.052,
+                        0.034,
                         EMBER,
                     );
                     m.cone(
@@ -2191,6 +2198,8 @@ fn kiln(id: &str) -> Craft {
             // The gunship: a boiler with a rotor and a chin gun.
             m.rod(V(-0.28, 0.0, 0.16), V(0.20, 0.0, 0.16), 0.165, IRON);
             m.ball(V(-0.28, 0.0, 0.16), V(0.07, 0.155, 0.155), IRON);
+            // Firebrick about the boiler, between its hoops.
+            m.rod(V(-0.24, 0.0, 0.16), V(-0.05, 0.0, 0.16), 0.174, BRICK);
             for x in [-0.27, -0.06, 0.15] {
                 m.rod(V(x, 0.0, 0.16), V(x + 0.04, 0.0, 0.16), 0.178, OXIDE);
             }
@@ -2220,13 +2229,13 @@ fn kiln(id: &str) -> Craft {
                 m.rod(
                     V(-0.18, 0.08 * s, 0.26),
                     V(-0.32, 0.12 * s, 0.48),
-                    0.058,
+                    0.064,
                     GUNMETAL,
                 );
                 m.rod(
                     V(-0.315, 0.119 * s, 0.472),
                     V(-0.326, 0.122 * s, 0.489),
-                    0.050,
+                    0.034,
                     EMBER,
                 );
                 firebox(&mut m, V(-0.09, 0.160 * s, 0.13), 0.12, 0.09, s);
@@ -2273,7 +2282,7 @@ fn kiln(id: &str) -> Craft {
                 let d = V(0.62, 0.0, 0.0).yaw(i as f32 * 1.5708 + 0.5);
                 let c = V(-0.04, 0.0, 0.40);
                 m.rod(c, c + d + V(0.0, 0.0, 0.03), 0.021, soft(0.16, 0.16, 0.17));
-                m.rod(c + d.times(0.84), c + d + V(0.0, 0.0, 0.03), 0.026, HAZARD);
+                m.rod(c + d.times(0.90), c + d + V(0.0, 0.0, 0.03), 0.026, HAZARD);
             }
         }
         "KITURR" | "KIFLAKT" => {
@@ -2664,7 +2673,7 @@ fn choir(id: &str) -> Craft {
                     0.50,
                     0.19,
                     0.038,
-                    [COPPER, BRASS, COPPER],
+                    [COPPER.dim(0.8), COPPER, GUNMETAL],
                 ),
                 None,
             );

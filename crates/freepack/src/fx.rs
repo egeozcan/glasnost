@@ -792,6 +792,17 @@ fn plasma(r: f32, frames: usize, (hot, cold, lamp): (Ramp, Ramp, u8), seed: i32)
                     });
                 }
             }
+            // Smoke that is only lit by it hangs about the whole.
+            for i in 0..9 {
+                let q = |k: i32| noise(i, k, seed + 9);
+                let a = (i as f32 + q(1)) / 9.0 * TAU;
+                let far = r * (0.40 + 0.40 * q(2)) * open;
+                puffs.push(Puff {
+                    at: V(a.cos() * far, 0.66 * a.sin() * far - 0.3 * r * t, -0.2 * r),
+                    r: r * (0.16 + 0.12 * q(3)) * (0.6 + 0.6 * t),
+                    heat: 0.46 - 0.9 * t,
+                });
+            }
             let thin = 0.22 + 0.95 * t;
             let mut p = billow((size, size), &puffs, (cold, hot), thin, seed + 5);
             let mid = size as f32 / 2.0;
@@ -1082,7 +1093,12 @@ fn billow(
             cold.at((tone * 15.0 + 0.5 + 0.7 * dot) as i32)
         } else {
             // From dull red through the ramp to white heat.
-            let t = s.heat + 0.05 * dot;
+            // Glowing gas is thin at its rim, and so dimmer there.
+            let rim = match hot {
+                Ramp::Fire => 1.0,
+                _ => 0.45 + 0.55 * ((s.cover - 0.45) / 0.50).clamp(0.0, 1.0),
+            };
+            let t = s.heat * rim + 0.05 * dot;
             let bright = match hot {
                 Ramp::Grass => {
                     let k = (1.3 * t).clamp(0.0, 1.0);
@@ -1227,7 +1243,7 @@ fn cloud(seed: i32) -> Vec<Picture> {
             let spark = noise(f, seed, 8) > 0.62;
             let from = (60.0 * (noise(f, seed, 9) - 0.5), 4.0);
             // A towering heap over a flat base, slowly turning over.
-            let puffs: Vec<Puff> = (0..46)
+            let mut puffs: Vec<Puff> = (0..46)
                 .map(|i| {
                     let q = |k: i32| noise(i, k, seed + 3);
                     let a = i as f32 * 2.4;
@@ -1242,11 +1258,24 @@ fn cloud(seed: i32) -> Vec<Picture> {
                     Puff {
                         at: V(at.0, at.1 + 18.0, at.2),
                         r: r * (0.85 + 0.15 * on),
-                        heat: if spark { 1.25 - d / 48.0 } else { -1.0 },
+                        // Lit from within: brightest at the heart, fading out.
+                        heat: if spark { 1.02 - d / 62.0 } else { -1.0 },
                     }
                 })
                 .collect();
-            let thin = (1.0 - on).max(0.0) * 0.95;
+            // Rags of scud trail about it, lower and thinner.
+            for i in 0..26 {
+                let q = |k: i32| noise(i, k, seed + 4);
+                let a = i as f32 * 2.4 + 0.5 * (TAU * t + q(1) * TAU).sin();
+                let out = 0.92 + 0.30 * q(2);
+                let at = stand(92.0 * out * a.cos(), 62.0 * out * a.sin(), 2.0 + 8.0 * q(3));
+                puffs.push(Puff {
+                    at: V(at.0, at.1 + 18.0, at.2),
+                    r: 6.0 + 9.0 * q(4),
+                    heat: -1.0,
+                });
+            }
+            let thin = 0.26 + (1.0 - on).max(0.0) * 0.75;
             billow((250, 190), &puffs, (Ramp::Steel, Ramp::Water), thin, seed)
         })
         .collect()
@@ -1387,11 +1416,30 @@ fn chorus(second: bool) -> Vec<Picture> {
                 let flat = (1.0 - (x / (girth * 3.2).max(0.5)).powi(2)).max(0.0).sqrt();
                 let mut v = 0.0f32;
                 if y < 0.42 * girth * flat {
-                    let d = (x / girth.max(0.5)).abs();
+                    // Strands wind about one another in it, never twice alike.
+                    let bend = |k: f32| {
+                        let step = (y / 9.0 + 60.0, 3.1 * k + 26.0 * t + 9.0);
+                        let kink = (y / 3.5 + 60.0, 2.3 * k + 40.0 * t + 9.0);
+                        3.2 * (smooth(step.0, step.1, 72) - 0.5)
+                            + 0.8 * (smooth(kink.0, kink.1, 71) - 0.5)
+                    };
+                    let wide = 1.0 + 0.45 * (smooth(y / 15.0 + 60.0, 9.0 * t + 9.0, 77) - 0.5);
+                    let d = (x / (girth * wide).max(0.5)).abs();
+                    let strand = (0..4)
+                        .map(|i| {
+                            let mid = 0.62 * girth * bend(1.9 * i as f32);
+                            let w = 0.7 + 0.04 * girth;
+                            (-((x - mid) / w).powi(2)).exp()
+                        })
+                        .fold(0.0f32, f32::max);
                     let pulse = 0.5 + 0.5 * ((y + 0.35 * girth * flat) / 11.0 + 14.0 * t).sin();
                     let core = (-(d / 0.42).powi(2)).exp();
                     let sheath = (-(d / 0.95).powi(2)).exp() + 0.35 * (-d / 1.1).exp();
-                    v = power * (0.72 * core + sheath * (0.40 + 0.30 * pulse.powi(3)));
+                    let torn = 0.45 + 0.9 * smooth(x / 5.0 + 60.0, y / 17.0 + 14.0 * t + 60.0, 78);
+                    v = power
+                        * (0.62 * core * (0.5 + 0.6 * torn)
+                            + sheath * torn * (0.32 + 0.24 * pulse.powi(3))
+                            + 0.60 * strand);
                 }
                 // Light lies on the ground about its foot.
                 let d = (x * x + 4.0 * y * y).sqrt();
@@ -1405,7 +1453,9 @@ fn chorus(second: bool) -> Vec<Picture> {
                     } else {
                         (-0.22 * k * k).exp()
                     };
-                    v = v.max((1.05 - 0.55 * t) * ring);
+                    let a = (2.0 * y).atan2(x);
+                    let clot = smooth(11.0 * a.cos() + 40.0, 11.0 * a.sin() + 40.0, 75);
+                    v = v.max((0.75 - 0.75 * t) * ring * (1.7 * clot - 0.35).max(0.0));
                     // A curtain of light stands on it, torn into streamers.
                     let tall = 46.0 * (t * 6.0).min(1.0) * (1.0 - t).powf(0.7);
                     for i in 1..24 {
@@ -1415,7 +1465,7 @@ fn chorus(second: bool) -> Vec<Picture> {
                         if (d - front).abs() < 3.0 {
                             let a = (2.0 * foot).atan2(x);
                             let band = smooth(9.0 * a + 60.0, 6.0 * t + 0.8 * up + 9.0, 79);
-                            let k = (1.0 - up).powf(1.4) * (0.10 + 1.0 * band);
+                            let k = (1.0 - up).powf(1.4) * (1.1 * band - 0.35).max(0.0);
                             v = v.max((1.0 - t).sqrt() * k);
                         }
                     }
@@ -1425,12 +1475,17 @@ fn chorus(second: bool) -> Vec<Picture> {
                         let u = (2.0 * t + i as f32 / 3.0).fract();
                         let k = (d - 124.0 * (1.0 - u)) / (4.0 + 6.0 * (1.0 - u));
                         let on = (u * 5.0).min(1.0) * (t * 8.0).min(1.0);
-                        v = v.max(on * (0.35 + 0.45 * u) * (-k * k).exp());
+                        // Not rings but driven dust, thick here and thin there.
+                        let a = (2.0 * y).atan2(x);
+                        let own = 9.0 * a.sin() + 40.0 + 30.0 * i as f32;
+                        let clot = smooth(9.0 * a.cos() + 40.0, own, 76);
+                        let clot = 0.7 * (1.9 * clot - 0.30).clamp(0.0, 1.0);
+                        v = v.max(on * clot * (0.35 + 0.45 * u) * (-k * k).exp());
                     }
                 }
                 v
             };
-            paint(300, 260, |x, y| {
+            let shine = paint(300, 260, |x, y| {
                 // Sparks of sap hang in the light and climb.
                 let cell = ((x + 300.0) / 11.0, (y + 300.0 + 90.0 * t) / 11.0);
                 let own = (cell.0.floor() as i32, cell.1.floor() as i32);
@@ -1442,7 +1497,40 @@ fn chorus(second: bool) -> Vec<Picture> {
                     return Some(Dot::Lamp(6));
                 }
                 light(glow(x, y), x, y)
-            })
+            });
+            // Earth is torn loose about its foot and thrown outward.
+            let mut puffs = Vec::new();
+            for i in 0..if second { 84 } else { 44 } {
+                let q = |k: i32| noise(i, k, 74);
+                let a = i as f32 * 2.4 + 0.6 * q(1);
+                let (out, high, r, heat) = if second {
+                    let run = front * (0.86 + 0.18 * q(2));
+                    let high = 30.0 * q(3) * (t * 5.0).min(1.0) * (1.0 - t);
+                    let r = (7.0 + 10.0 * q(4)) * (0.5 + 0.9 * t);
+                    (run, high, r, 0.95 - 1.2 * t + 0.3 * (q(5) - 0.5))
+                } else {
+                    let u = (q(2) + 1.6 * t).fract();
+                    let r = (5.0 + 8.0 * q(4)) * (t * 1.4).min(1.0) * (1.0 - u * u);
+                    (
+                        (20.0 + 52.0 * u) * t.sqrt(),
+                        30.0 * u,
+                        1.3 * r,
+                        0.80 - 0.7 * u,
+                    )
+                };
+                let p = stand(a.cos() * out, a.sin() * out, high);
+                puffs.push(Puff {
+                    at: V(p.0, p.1 + foot, p.2),
+                    r,
+                    heat,
+                });
+            }
+            let thin = if second { 0.18 + 0.95 * t } else { 0.30 };
+            let dust = billow((300, 260), &puffs, (Ramp::Earth, Ramp::Grass), thin, 73);
+            let mut p = Picture::new(300, 260);
+            p.paste(&dust, 0, 0);
+            p.paste(&shine, 0, 0);
+            p
         })
         .collect()
 }

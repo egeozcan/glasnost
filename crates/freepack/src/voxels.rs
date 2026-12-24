@@ -277,7 +277,10 @@ fn limb(model: &Model, number: usize) -> Option<Limb> {
         let swell = smooth(p.0 * 2.3 + 60.0, (p.1 + 1.3 * p.2) * 2.3 + 60.0, 29) - 0.5;
         let along = (x as f32 + 0.5) / n[0] as f32 - 0.5;
         let wash = 1.0 + 0.42 * swell + if broad { 0.30 * along } else { 0.0 };
-        let tone = tone * even * run * (1.0 + band) * wash;
+        // Dirt clings to its foot, thrown up in uneven tongues.
+        let splash = smooth(p.0 * 8.0 + 60.0, p.1 * 8.0 + 60.0, 37);
+        let dirt = 1.0 - 0.42 * ((0.16 + 0.16 * splash - high) / 0.14).clamp(0.0, 1.0);
+        let tone = tone * even * run * (1.0 + band) * wash * dirt;
         let color = if m.house {
             // The paint is dull with dust in broad, soft patches.
             let dust = smooth(p.0 * 5.0 + 60.0, (p.1 + p.2) * 5.0 + 60.0, 17);
@@ -346,7 +349,7 @@ fn limb(model: &Model, number: usize) -> Option<Limb> {
                             .iter()
                             .any(|d| drop(d.0, d.1));
                     if rim {
-                        let shine = (1.6 * tone).clamp(1.0, 2.3);
+                        let shine = (1.4 * tone).clamp(0.9, 1.75);
                         rims.insert(
                             (x, y, z),
                             // However dark the plate, its edge is bare steel.
@@ -377,7 +380,7 @@ fn limb(model: &Model, number: usize) -> Option<Limb> {
     }
     // Two passes a pixel and a half wide, so that a plate has one tone in
     // the middle and one on each side, not a scatter.
-    calm(&mut voxels, 4, 16);
+    calm(&mut voxels, 5, 25);
     calm(&mut voxels, 3, 10);
     calm(&mut voxels, 2, 6);
     // Only edges long enough to be seen as lines shine.
