@@ -34,4 +34,5 @@ pub mod stencil;
 pub mod terrain;
 pub mod text;
 pub mod units;
+pub mod volume;
 pub mod voxels;

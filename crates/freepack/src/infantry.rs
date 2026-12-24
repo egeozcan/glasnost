@@ -34,7 +34,7 @@ const COAT: Mat = soft(0.62, 0.49, 0.33);
 /// Straps, pouches and holsters.
 const LEATHER: Mat = soft(0.58, 0.44, 0.27);
 /// The Choir's oiled rubber.
-const SLIME: Mat = soft(0.33, 0.43, 0.36).metal(0.25);
+const SLIME: Mat = soft(0.29, 0.36, 0.30).metal(0.25);
 const OCHRE: Mat = soft(0.60, 0.44, 0.18);
 const HIDE: Mat = soft(0.44, 0.34, 0.23);
 /// Pale tarred canvas, for the Combine's rocketeers.
@@ -983,6 +983,7 @@ fn figure(id: &str, pose: Pose) -> Model {
             for i in 0..5 {
                 let y = 0.105 * (i as f32 - 2.0);
                 let h = 1.42 - 0.16 * (i as f32 - 2.0).abs();
+                g.rod(v(-0.215, y, 0.60), v(-0.225, y, 0.92), 0.058, PAINT);
                 g.rod(v(-0.20, y, 0.62), v(-0.24, y, h), 0.046, BRASS);
                 g.rod(v(-0.237, y, h - 0.04), v(-0.24, y, h), 0.058, COPPER);
             }
@@ -1003,15 +1004,15 @@ fn figure(id: &str, pose: Pose) -> Model {
             let (top, legs, hair) = match id {
                 "CVMAN" => (
                     soft(0.60, 0.56, 0.47),
-                    soft(0.24, 0.27, 0.34),
+                    soft(0.28, 0.24, 0.20),
                     soft(0.18, 0.12, 0.08),
                 ),
                 "CVWOMAN" => (
-                    soft(0.30, 0.46, 0.56),
-                    soft(0.18, 0.17, 0.18),
+                    soft(0.52, 0.38, 0.22),
+                    soft(0.18, 0.17, 0.16),
                     soft(0.32, 0.17, 0.09),
                 ),
-                _ => (soft(0.66, 0.66, 0.62), soft(0.20, 0.23, 0.27), OCHRE),
+                _ => (soft(0.66, 0.62, 0.54), soft(0.33, 0.26, 0.18), OCHRE),
             };
             g.legs(0.056, legs, BOOT);
             g.trunk(v(0.0, 0.0, 0.44), v(0.0, 0.0, 0.80), 0.105, 0.130, top);

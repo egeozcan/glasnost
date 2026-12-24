@@ -1398,8 +1398,8 @@ fn compose(star: &[(Rgb, f32)], far: &[(Rgb, f32)], face: bool) -> Vec<Rgb> {
                 let share = (2.0 * near / (near + open)).min(1.0);
                 let (own, sky) = (luma(scaled(s, 1.0 / near)), luma(back));
                 if own < 1.15 * sky + 0.05 {
-                    let share = share * turn;
-                    back = plus(scaled(back, 1.0 + 1.35 * share), [0.17, 0.16, 0.15], share);
+                    let share = share * turn * turn * turn;
+                    back = plus(scaled(back, 1.0 + 1.10 * share), [0.13, 0.12, 0.11], share);
                 } else {
                     back = scaled(back, 1.0 - 0.74 * share * (1.20 - 0.4 * turn));
                 }
@@ -1761,14 +1761,14 @@ fn vehicle_shot(id: &str, style: Style, role: usize) -> Shot {
     // Each has its own angle: what marks it in the field fills the frame.
     let angle = match id {
         "MEFOUND" => (-0.44, 0.14, 0.96),
-        "MEGLEAN" => (0.62, 0.16, 1.02),
+        "MEGLEAN" => (0.46, 0.02, 1.0),
         "MESKIFF" => (0.52, 0.26, 1.06),
         "MEHALO" => (-0.66, 0.15, 1.06),
         "MEVIGIL" => (0.50, 0.04, 0.98),
         "MELENS" => (-0.52, 0.01, 1.08),
-        "MEBARGE" => (-0.40, 0.08, 1.08),
+        "MEBARGE" => (-0.52, 0.02, 1.0),
         "MEKEEL" => (0.46, 0.10, 1.04),
-        "MESPIRE" => (0.60, 0.26, 1.06),
+        "MESPIRE" => (0.46, 0.04, 1.04),
         "KIWORKS" => (0.50, -0.05, 1.16),
         "KIHAUL" => (0.60, 0.16, 1.04),
         "KIRIVET" => (0.78, 0.06, 1.06),
@@ -1779,12 +1779,12 @@ fn vehicle_shot(id: &str, style: Style, role: usize) -> Shot {
         "KITUG" => (0.62, 0.02, 1.04),
         "KIDREAD" => (0.30, 0.02, 1.04),
         "VCMOTHER" => (-0.48, 0.0, 0.94),
-        "VCGRAZE" => (0.70, 0.30, 1.0),
+        "VCGRAZE" => (0.50, 0.02, 1.0),
         "VCBEETLE" => (0.42, 0.06, 1.10),
         "VCBEHEM" => (0.50, 0.10, 1.04),
         "VCTHORN" => (0.46, 0.0, 0.96),
         "VCSNAIL" => (0.62, 0.02, 1.16),
-        "VCLOUSE" => (0.52, 0.08, 1.02),
+        "VCLOUSE" => (0.40, -0.04, 1.02),
         "VCEEL" => (0.34, 0.06, 1.12),
         "VCKRAKEN" => (0.62, 0.20, 1.06),
         _ => (s.bearing, s.height, s.tight),
@@ -2893,19 +2893,19 @@ fn shoot(id: &str, job: &Job) -> Vec<Rgb> {
                 "VCTHORN" => Some(([0.18, 0.05, 0.26], [1.0, 0.95, 0.90])),
                 "KIHAUL" => Some(([0.30, 0.0, 0.0], [1.0, 1.0, 0.95])),
                 "KIBOMB" => Some(([0.50, 0.30, 0.05], [1.0, 0.70, 0.95])),
-                "VCMOTH" => Some(([0.46, 0.22, 0.0], [1.0, 0.78, 1.0])),
+                "VCMOTH" => Some(([0.36, 0.14, 0.0], [1.0, 0.86, 1.0])),
                 "KIGYRO" => Some(([0.12, 0.10, 0.0], [1.0, 0.90, 1.0])),
                 "KICRATE" => Some(([0.24, 0.0, 0.0], [1.0, 1.0, 0.90])),
                 "VCMOTHER" => Some(([0.18, 0.12, 0.30], [0.86, 0.88, 1.0])),
                 "VCEEL" => Some(([0.62, 0.12, 0.20], [1.0, 0.88, 1.0])),
                 "VCBEETLE" => Some(([0.52, 0.27, 0.12], [0.92, 0.73, 0.98])),
                 "MEKITE" => Some(([0.36, 0.22, 0.0], [1.0, 1.0, 1.0])),
-                "VCLOUSE" => Some(([0.26, 0.0, 0.0], [1.0, 1.0, 1.0])),
-                "MEGLEAN" => Some(([0.20, 0.0, 0.0], [1.0, 1.0, 1.0])),
-                "MEBARGE" => Some(([0.34, 0.0, 0.0], [1.0, 1.0, 0.95])),
-                "VCGRAZE" => Some(([0.12, 0.08, 0.46], [1.0, 0.92, 1.0])),
+                "VCLOUSE" => Some(([0.40, 0.0, 0.0], [1.0, 1.0, 1.0])),
+                "MEGLEAN" => Some(([0.12, 0.0, 0.0], [1.0, 1.0, 1.0])),
+                "MEBARGE" => Some(([0.10, 0.0, 0.0], [1.0, 1.0, 1.0])),
+                "VCGRAZE" => Some(([0.20, 0.0, 0.10], [1.0, 1.0, 1.0])),
                 "KITHUMP" => Some(([0.25, 0.10, 0.28], [0.95, 0.90, 1.0])),
-                "MESPIRE" => Some(([0.24, 0.0, 0.26], [0.80, 1.0, 1.0])),
+                "MESPIRE" => Some(([0.20, 0.0, 0.20], [1.0, 1.0, 1.0])),
                 "KIWORKS" => Some(([0.24, 0.10, 0.30], [1.0, 0.90, 1.0])),
                 "KIRATTLE" => Some(([0.16, 0.05, 0.16], [1.0, 0.95, 0.88])),
                 "KITUG" => Some(([0.10, 0.0, 0.25], [0.95, 1.0, 1.0])),

@@ -2417,6 +2417,32 @@ fn eye(m: &mut Model, c: V, d: V, r: f32) {
     );
 }
 
+/// A round ship's lamp: a brass port with a bulging lens.
+fn port(m: &mut Model, c: V, d: V, r: f32) {
+    let at = |k: f32| c + d.times(r * k);
+    m.cone(at(-1.0), at(0.4), r * 1.05, r * 1.30, GUNMETAL);
+    m.rod(at(0.2), at(0.50), r * 1.40, BRASS);
+    m.ball(at(0.45), V(r * 0.55, r, r), glow(0.40, 0.86, 0.24));
+}
+
+/// A tank driver's slit: one bar of light across the brow under an iron lid.
+fn visor(m: &mut Model, c: V, half: f32, r: f32) {
+    let side = V(0.0, half, 0.0);
+    m.rod(
+        c - side.times(1.25),
+        c + side.times(1.25),
+        r * 1.5,
+        GUNMETAL,
+    );
+    let q = c + V(r * 1.15, 0.0, 0.0);
+    m.rod(q - side, q + side, r * 0.62, glow(0.40, 0.86, 0.24));
+    m.slab(
+        c + V(-r, -half * 1.3, r * 1.1),
+        V(r * 3.1, half * 2.6, r * 0.7),
+        BRASS,
+    );
+}
+
 fn choir(id: &str) -> Craft {
     let mut m = Model::new();
     match id {
@@ -2495,7 +2521,7 @@ fn choir(id: &str) -> Craft {
                 V(-0.46, -0.20, 0.44),
                 V(0.70, 0.40, 0.12),
                 [-0.03, -0.03, -0.03, -0.03],
-                BRASS,
+                HOUSE,
             );
             for (i, x) in [-0.34, -0.20, -0.06, 0.08, 0.17].into_iter().enumerate() {
                 let y = [0.05, -0.06, 0.03, -0.04, 0.05][i];
@@ -2508,9 +2534,7 @@ fn choir(id: &str) -> Craft {
                 [0.0, 0.06, 0.04, 0.04],
                 MOSS,
             );
-            for s in SIDES {
-                eye(&mut m, V(0.49, 0.085 * s, 0.32), X, 0.040);
-            }
+            port(&mut m, V(0.50, 0.0, 0.30), X, 0.075);
             limb(
                 &mut m,
                 &[
@@ -2564,8 +2588,8 @@ fn choir(id: &str) -> Craft {
             // A flask of sap glows in its tail.
             tank(&mut m, V(-0.70, 0.0, 0.17), V(-0.54, 0.0, 0.17), 0.075);
             m.ball(V(0.21, 0.0, 0.17), V(0.145, 0.150, 0.105), PATINA);
+            visor(&mut m, V(0.325, 0.0, 0.215), 0.105, 0.034);
             for s in SIDES {
-                eye(&mut m, V(0.30, 0.095 * s, 0.22), X, 0.038);
                 // The jaws.
                 limb(
                     &mut m,
@@ -2627,7 +2651,8 @@ fn choir(id: &str) -> Craft {
                 m.ball(V(x, 0.0, 0.325), V(0.105, 0.525 * k, 0.182 * k), HOUSE);
             }
             for s in SIDES {
-                eye(&mut m, V(0.42, 0.11 * s, 0.33), X, 0.046);
+                port(&mut m, V(0.43, 0.070 * s, 0.35), X, 0.046);
+                port(&mut m, V(0.40, 0.185 * s, 0.31), X, 0.034);
                 // Arms that end in crushing jaws.
                 limb(
                     &mut m,
@@ -2780,7 +2805,7 @@ fn choir(id: &str) -> Craft {
             for y in [-0.20, -0.11, 0.11, 0.20] {
                 ring(&mut m, V(-0.10, y, 0.52), (X, Z), 0.335, 0.036, COPPER);
             }
-            m.rod(V(-0.10, -0.055, 0.52), V(-0.10, 0.055, 0.52), 0.375, HOUSE);
+            m.rod(V(-0.10, -0.085, 0.52), V(-0.10, 0.085, 0.52), 0.375, HOUSE);
             for s in SIDES {
                 let turn: Vec<V> = (0..34)
                     .map(|i| {
@@ -2833,7 +2858,7 @@ fn choir(id: &str) -> Craft {
                     0.022,
                     BRASS,
                 );
-                eye(&mut m, V(0.58, 0.17 * s, 0.41), X, 0.050);
+                port(&mut m, V(0.58, 0.17 * s, 0.41), X, 0.056);
             }
             tank(&mut m, V(-0.52, -0.13, 0.30), V(-0.52, 0.13, 0.30), 0.080);
             kit(&mut m, V(-0.48, 0.0, 0.36), 0.9);
@@ -2892,8 +2917,8 @@ fn choir(id: &str) -> Craft {
                 [0.0, 0.08, 0.05, 0.05],
                 HOUSE,
             );
+            port(&mut m, V(0.72, 0.0, 0.24), X, 0.085);
             for s in SIDES {
-                eye(&mut m, V(0.73, 0.09 * s, 0.22), X, 0.044);
                 m.rod(
                     V(-0.40, 0.09 * s, 0.44),
                     V(-0.48, 0.09 * s, 0.60),
@@ -3161,7 +3186,12 @@ fn choir(id: &str) -> Craft {
                 m.rod(V(x, 0.0, 0.155), V(x + 0.03, 0.0, 0.155), 0.105, BRASS);
             }
             for s in SIDES {
-                eye(&mut m, V(0.42, 0.055 * s, 0.17), X, 0.042);
+                port(
+                    &mut m,
+                    V(0.40, 0.075 * s, 0.19),
+                    V(0.80, 0.60 * s, 0.0),
+                    0.056,
+                );
                 // Wing: two broad plates, the owner's between dark ones, on
                 // a single brass spar.
                 let root = V(0.20, 0.07 * s, 0.21);
@@ -3364,7 +3394,7 @@ fn stray(id: &str) -> Craft {
     match id {
         "CVCAR" => {
             // A finned saloon with too much chrome.
-            let body = mat(0.13, 0.27, 0.31).metal(0.35);
+            let body = mat(0.40, 0.33, 0.19).metal(0.35);
             let roof = mat(0.50, 0.46, 0.36);
             for s in SIDES {
                 wheel(&mut m, -0.22, 0.165 * s, 0.070);
@@ -3417,5 +3447,6 @@ fn stray(id: &str) -> Craft {
         }
         _ => panic!("no craft {id}"),
     }
-    single(m)
+    // Big enough for the people who stand beside them.
+    single(m.scale(1.30))
 }

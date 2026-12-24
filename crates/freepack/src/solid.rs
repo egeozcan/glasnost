@@ -867,10 +867,10 @@ impl Model {
                         .with(Pattern::Mottle(0.06))
                         .tint([0, 1, 2].map(|i| {
                             // Firelight from below warms the dark inside.
-                            let base = [0.145, 0.125, 0.105][i];
+                            let base = [0.215, 0.180, 0.145][i];
                             let bones = if k > 1.2 { 0.10 } else { 0.0 };
-                            (base + bones + 0.74 * k * (0.70 * m.rgb[i] + 0.22 * grey))
-                                .min([0.48, 0.44, 0.40][i])
+                            (base + bones + 0.92 * k * (0.78 * m.rgb[i] + 0.22 * grey))
+                                .min([0.56, 0.51, 0.46][i])
                         }))
                 };
                 return Some((gone, n, m));
@@ -1402,9 +1402,9 @@ impl Picture {
                     }
                 } else if burn > 0.30 && c >= HOUSE_END {
                     // Soot takes the wall's own light.
-                    Ramp::Concrete.at(i32::from(c % 16) - dark)
+                    Ramp::Concrete.at((i32::from(c % 16) - dark).max(3))
                 } else if c >= HOUSE_END {
-                    c - (c % 16).min(dark as u8)
+                    c - (c % 16).saturating_sub(2).min(dark as u8)
                 } else {
                     // The livery's ramp runs from bright to dark.
                     (c + dark as u8).min(HOUSE_END - 1)

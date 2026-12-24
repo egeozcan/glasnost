@@ -2505,8 +2505,8 @@ pub const ANIMATIONS: &[(&str, &str)] = &[
     ("BOLT1", "Rate=900"),
     ("BOLT2", "Rate=900"),
     ("BOLTHIT", "Report=SndThunder\nScorch=yes"),
-    ("CHORUS1", "Rate=300\nReport=SndChorus"),
-    ("CHORUS2", "Rate=450\nReport=BoomL"),
+    ("CHORUS1", "Translucency=25\nRate=300\nReport=SndChorus"),
+    ("CHORUS2", "Translucency=25\nRate=450\nReport=BoomL"),
     ("PWARMOR", "Rate=450"),
     ("PWPOWER", "Rate=450"),
     ("PWHEAL", "Rate=450"),
@@ -2535,7 +2535,7 @@ fn working_parts() -> impl Iterator<Item = String> {
 pub const SHOTS: [(&str, bool); 13] = [
     ("PRBOLT", true),
     ("PRDART", true),
-    ("PRSHELL", false),
+    ("PRSHELL", true),
     ("PRFLAK", false),
     ("PRROCK", true),
     ("PRBALL", false),
@@ -3161,7 +3161,7 @@ pub fn art_ini() -> String {
         if name == "PRSPIT" || name == "PRGLOB" {
             out += "Trailer=DRIP\nSpawnDelay=1\n";
         }
-        if name == "PRROCK" || name == "PRSLAG" {
+        if name == "PRROCK" || name == "PRSLAG" || name == "PRBALL" {
             out += "Trailer=TRAIL\nSpawnDelay=1\n";
         }
     }
