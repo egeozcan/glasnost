@@ -269,17 +269,26 @@ pub fn cursors() -> Vec<u8> {
             spanner(x, y, 0.0)
         }
     });
+    // A charge: three sticks in a strap under a clock whose light blinks.
     let bomb = |x: f32, y: f32, t: f32| {
-        let r = (x * x + (y - 2.0).powi(2)).sqrt();
-        if r < 8.0 {
-            if r < 3.0 && x < 0.0 { 12 } else { 11 }
-        } else if (x - 5.0).abs() < 1.5 && (-11.0..-5.0).contains(&y) {
-            14
+        if x * x + (y - 1.0).powi(2) < 14.0 {
+            let hand = (x.abs() < 0.8 && (-2.0..1.5).contains(&y))
+                || (y.abs() < 1.6 && y > 0.2 && (0.0..2.5).contains(&x));
+            if hand { 11 } else { WHITE }
+        } else if x * x + (y - 1.0).powi(2) < 24.0 {
+            11
+        } else if (x - 7.0).powi(2) + (y + 11.0).powi(2) < 2.0 + 7.0 * (t * TAU).sin().abs() {
+            YELLOW
+        } else if x.abs() < 10.0 && (-8.0..11.0).contains(&y) {
+            if (y - 1.0).abs() < 2.4 {
+                12
+            } else if (x.abs() - 3.3).abs() < 0.6 {
+                11
+            } else {
+                RED
+            }
         } else {
-            when(
-                (x - 6.0).powi(2) + (y + 12.0).powi(2) < 6.0 + 8.0 * (t * TAU).sin().abs(),
-                YELLOW,
-            )
+            when((x - 7.0).abs() < 0.9 && (-11.0..-8.0).contains(&y), 14)
         }
     };
     run(204, 1, &bomb);

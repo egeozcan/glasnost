@@ -1161,7 +1161,7 @@ const ROOM: [f32; 4] = [2.0, 1.0, 58.0, 39.0];
 const CROP: u32 = 22;
 
 /// Traces a picture in linear light.
-fn film(star: &Star, shot: &Shot) -> Vec<Rgb> {
+fn film(star: &Star, shot: &Shot) -> (Vec<Rgb>, Vec<f32>) {
     let air = shot.sky.air();
     let (lo, hi) = star
         .model
@@ -1323,7 +1323,12 @@ fn film(star: &Star, shot: &Shot) -> Vec<Rgb> {
             }
         }
     }
-    compose(&star, &far, face)
+    let share = star
+        .iter()
+        .zip(&far)
+        .map(|(s, f)| s.1 / (s.1 + f.1))
+        .collect();
+    (compose(&star, &far, face), share)
 }
 
 /// Lays the subject over its background. A long lens leaves the background
@@ -1447,7 +1452,7 @@ fn veil(film: &mut [Rgb], shot: &Shot, name: &str) {
 
 /// Develops the film: bloom, the shoulder and toe of the emulsion, a dark
 /// edge, sharpening for the small size, and grain. Gives display colours.
-fn develop(film: &[Rgb], seed: i32) -> Vec<Rgb> {
+fn develop(film: &[Rgb], share: &[f32], seed: i32) -> Vec<Rgb> {
     let at = |v: &[Rgb], x: i32, y: i32| v[(y.clamp(0, H - 1) * W + x.clamp(0, W - 1)) as usize];
     let hot: Vec<Rgb> = film
         .iter()
@@ -1485,8 +1490,11 @@ fn develop(film: &[Rgb], seed: i32) -> Vec<Rgb> {
             for (i, j) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
                 soft = plus(soft, at(&tones, x + i, y + j), 0.25);
             }
-            let grain = 0.040 * (noise(x, y, seed + 7) - 0.5);
-            out.push([0, 1, 2].map(|k| (c[k] + 0.38 * (c[k] - soft[k]) + grain).clamp(0.0, 1.0)));
+            // The subject is sharp and clean before a softer, grainy field.
+            let own = share[(y * W + x) as usize];
+            let grain = (0.060 - 0.045 * own) * (noise(x, y, seed + 7) - 0.5);
+            let edge = 0.14 + 0.32 * own;
+            out.push([0, 1, 2].map(|k| (c[k] + edge * (c[k] - soft[k]) + grain).clamp(0.0, 1.0)));
         }
     }
     out
@@ -1528,9 +1536,9 @@ fn caption(p: &mut [Rgb], name: &str) {
 
 /// Takes a picture of a star.
 fn take(star: &Star, shot: &Shot, name: &str) -> Vec<Rgb> {
-    let mut f = film(star, shot);
+    let (mut f, share) = film(star, shot);
     veil(&mut f, shot, name);
-    let mut p = develop(&f, shot.seed);
+    let mut p = develop(&f, &share, shot.seed);
     caption(&mut p, name);
     p
 }
@@ -1741,7 +1749,7 @@ fn vehicle_shot(id: &str, style: Style, role: usize) -> Shot {
         "KIHAUL" => (0.60, 0.16, 1.04),
         "KIRIVET" => (0.78, 0.06, 1.06),
         "KIANVIL" => (0.46, -0.005, 1.14),
-        "KIRATTLE" => (0.62, 0.04, 1.24),
+        "KIRATTLE" => (0.30, 0.0, 1.24),
         "KITHUMP" => (-0.50, 0.12, 0.96),
         "KICRATE" => (-0.60, 0.04, 1.24),
         "KITUG" => (0.62, 0.02, 1.04),
@@ -1749,7 +1757,7 @@ fn vehicle_shot(id: &str, style: Style, role: usize) -> Shot {
         "VCMOTHER" => (-0.48, 0.0, 0.94),
         "VCGRAZE" => (0.62, 0.05, 1.06),
         "VCBEETLE" => (0.40, 0.16, 1.10),
-        "VCBEHEM" => (0.34, 0.10, 1.10),
+        "VCBEHEM" => (0.10, 0.13, 1.10),
         "VCTHORN" => (-0.62, 0.02, 1.02),
         "VCSNAIL" => (0.62, 0.02, 1.16),
         "VCLOUSE" => (-0.60, 0.04, 1.12),
@@ -1799,7 +1807,7 @@ fn vehicle_shot(id: &str, style: Style, role: usize) -> Shot {
             s.sky = Sky::Dawn;
         }
         "VCMOTHER" => s.sky = Sky::Dusk,
-        "VCMOTH" => s.sky = Sky::Storm,
+        "VCMOTH" => s.sky = Sky::Dawn,
         "KIBOMB" => (s.bearing, s.height, s.roll) = (0.22, 0.30, 0.20),
         _ => {}
     }
@@ -2780,7 +2788,7 @@ fn shoot(id: &str, job: &Job) -> Vec<Rgb> {
                 "VCTHORN" => Some(([0.25, 0.20, 0.42], [0.90, 0.80, 1.0])),
                 "KIHAUL" => Some(([0.30, 0.0, 0.0], [1.0, 1.0, 0.95])),
                 "KIBOMB" => Some(([0.50, 0.30, 0.05], [1.0, 0.70, 0.95])),
-                "VCMOTH" => Some(([0.45, 0.30, 0.0], [1.0, 0.76, 1.0])),
+                "VCMOTH" => Some(([0.20, 0.10, 0.0], [1.0, 0.90, 1.0])),
                 "KIGYRO" => Some(([0.12, 0.10, 0.0], [1.0, 0.90, 1.0])),
                 "KICRATE" => Some(([0.50, 0.0, 0.05], [1.0, 1.0, 0.80])),
                 "VCMOTHER" => Some(([0.18, 0.12, 0.30], [0.86, 0.88, 1.0])),
@@ -2791,16 +2799,17 @@ fn shoot(id: &str, job: &Job) -> Vec<Rgb> {
                 "KITHUMP" => Some(([0.25, 0.10, 0.28], [0.95, 0.90, 1.0])),
                 "MESPIRE" => Some(([0.12, 0.0, 0.05], [0.95, 1.0, 1.0])),
                 "KIWORKS" => Some(([0.24, 0.10, 0.30], [1.0, 0.90, 1.0])),
-                "KIRATTLE" => Some(([0.10, 0.0, 0.42], [1.0, 1.0, 1.0])),
+                "KIRATTLE" => Some(([0.10, 0.0, 0.25], [1.0, 1.0, 1.0])),
                 "KITUG" => Some(([0.10, 0.0, 0.25], [0.95, 1.0, 1.0])),
                 "KIDREAD" => Some(([0.36, 0.0, 0.20], [1.0, 1.0, 1.0])),
                 "MEKEEL" => Some(([0.10, 0.0, 0.10], [1.0, 1.0, 1.0])),
                 "MEFOUND" => Some(([0.02, 0.0, 0.05], [1.0, 1.0, 1.0])),
                 "MESKIFF" => Some(([0.04, 0.0, 0.05], [1.0, 1.0, 0.95])),
                 "MEVIGIL" => Some(([0.12, 0.0, 0.24], [1.0, 1.0, 1.0])),
+                "KIRIVET" => Some(([0.04, 0.0, 0.0], [1.0, 1.0, 1.0])),
                 "MEHALO" => Some(([0.02, 0.0, 0.0], [1.0, 1.0, 0.80])),
                 "KIANVIL" => Some(([0.30, 0.05, 0.10], [1.0, 0.95, 0.95])),
-                "VCBEHEM" => Some(([0.56, 0.42, 0.0], [1.0, 1.0, 0.92])),
+                "VCBEHEM" => Some(([0.45, 0.08, 0.0], [1.0, 0.92, 1.0])),
                 _ => None,
             };
             if let (Some((a, b)), Some((lo, hi))) = (part, model.bounds()) {
@@ -2814,7 +2823,7 @@ fn shoot(id: &str, job: &Job) -> Vec<Rgb> {
                 shot.focus = Some((at(a), at(b)));
                 // Thin barrels and necks need room above them.
                 shot.tight = match *who {
-                    "KIRATTLE" => 0.88,
+                    "KIRATTLE" | "KIRIVET" => 0.94,
                     "VCEEL" => 0.86,
                     _ => 1.02,
                 };

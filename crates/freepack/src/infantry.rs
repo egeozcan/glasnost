@@ -625,9 +625,18 @@ fn figure(id: &str, pose: Pose) -> Model {
                 g.cone(v(-0.24, s, 0.84), v(-0.25, s, 1.00), 0.060, 0.006, PAINT);
             }
             if g.pose.flash && g.pose.pitch.abs() < 0.5 {
-                for i in 1..4 {
-                    let k = i as f32;
-                    g.ball(c - d.times(0.45 + 0.13 * k), 0.06 + 0.03 * k, FLARE);
+                // A cone of fire that frays into smoke.
+                for i in 0..12 {
+                    let k = i as f32 / 11.0;
+                    let q = |j: i32| crate::solid::noise(i, j, 83) - 0.5;
+                    let off = v(0.0, 0.34 * k * q(1), 0.34 * k * q(2));
+                    let r = (0.045 + 0.075 * k) * (0.7 + 0.7 * (q(3) + 0.5));
+                    let tone = match i {
+                        0..4 => FLARE,
+                        4..8 => EMBER,
+                        _ => IRON,
+                    };
+                    g.ball(c - d.times(0.45 + 0.50 * k) + off, r, tone);
                 }
             }
             g.flash(c + d.times(0.66), d, EMBER);
@@ -698,13 +707,18 @@ fn figure(id: &str, pose: Pose) -> Model {
             // The pilot flame never goes out.
             g.ball(e + d.times(0.03), 0.045, FLARE);
             if g.pose.flash {
-                for i in 1..6 {
-                    let k = i as f32;
-                    g.ball(
-                        e + d.times(0.13 * k),
-                        0.05 + 0.028 * k,
-                        if i < 4 { FLARE } else { EMBER },
-                    );
+                // A jet that licks and tears, and rolls up in smoke.
+                for i in 1..15 {
+                    let k = i as f32 / 14.0;
+                    let q = |j: i32| crate::solid::noise(i, j, 77) - 0.5;
+                    let off = v(0.0, 0.30 * k * q(1), 0.30 * k * q(2) + 0.16 * k * k);
+                    let r = (0.030 + 0.115 * k) * (0.75 + 0.7 * (q(3) + 0.5));
+                    let tone = match i {
+                        0..5 => FLARE,
+                        5..11 => EMBER,
+                        _ => SOOT,
+                    };
+                    g.ball(e + d.times(0.72 * k) + off, r, tone);
                 }
             }
         }

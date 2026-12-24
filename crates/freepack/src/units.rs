@@ -27,7 +27,7 @@ const RUBBER: Mat = soft(0.10, 0.10, 0.11);
 const FOAM: Mat = soft(0.84, 0.90, 0.92);
 const GUNMETAL: Mat = mat(0.22, 0.23, 0.25).metal(0.8);
 const CHROME: Mat = mat(0.42, 0.45, 0.48).metal(1.0);
-const TREAD: Mat = mat(0.17, 0.16, 0.15).with(Pattern::Ribs(0.085));
+const TREAD: Mat = mat(0.23, 0.215, 0.20).with(Pattern::Ribs(0.085));
 
 const GREY: Mat = mat(0.335, 0.375, 0.42)
     .with(Pattern::Hull(0.52))
@@ -38,12 +38,12 @@ const CYAN: Mat = glow(0.35, 1.0, 0.95);
 /// Where that light falls off.
 const SPILL: Mat = soft(0.07, 0.25, 0.29);
 
-const IRON: Mat = mat(0.255, 0.225, 0.20).with(Pattern::Hull(0.38)).metal(0.7);
+const IRON: Mat = mat(0.245, 0.235, 0.235)
+    .with(Pattern::Hull(0.38))
+    .metal(0.95);
 /// Blackened boiler plate, beside all the rust.
-const STEEL: Mat = mat(0.315, 0.265, 0.215)
-    .with(Pattern::Hull(0.46))
-    .metal(0.6);
-const PLATE: Mat = mat(0.285, 0.24, 0.20).with(Pattern::Hull(0.30)).metal(0.6);
+const STEEL: Mat = mat(0.31, 0.28, 0.255).with(Pattern::Hull(0.46)).metal(0.9);
+const PLATE: Mat = mat(0.29, 0.265, 0.245).with(Pattern::Hull(0.30)).metal(0.9);
 /// The Combine's bright work is oily iron, the Choir's a greenish bronze.
 const FORGED: Mat = mat(0.30, 0.265, 0.23).metal(0.9);
 const BRONZE: Mat = mat(0.29, 0.29, 0.20).metal(0.9);
@@ -109,7 +109,7 @@ pub fn craft(id: &str) -> Craft {
     }
     // In a crowd each kind stands out by how light its hull is.
     let tone = match id {
-        "MEVIGIL" => 0.66,
+        "MEVIGIL" => 0.92,
         "MEHALO" => 1.0,
         "MELENS" | "MEBARGE" => 1.22,
         "MESKIFF" => 1.12,
@@ -663,6 +663,8 @@ fn meridian(id: &str) -> Craft {
                 GLASS,
             );
             grille(&mut m, V(-0.38, 0.0, 0.212), 0.12, 0.34);
+            // The mount turns in the ring that marks the Compact's work.
+            ring(&mut m, V(-0.10, 0.0, 0.225), (X, Y), 0.235, 0.045, CHROME);
             let mut t = Model::new();
             t.rod(V(-0.10, 0.0, 0.20), V(-0.10, 0.0, 0.34), 0.13, GUNMETAL);
             block(&mut t, V(-0.10, 0.0, 0.34), V(0.18, 0.22, 0.15), SLATE);
@@ -1235,7 +1237,7 @@ fn tracks(m: &mut Model, x: f32, l: f32, w: f32, k: f32, h: f32) {
         for i in 0..=wheels {
             let u = a.0 + (b.0 - a.0) * i as f32 / wheels as f32;
             let c = V(u, y, r * 0.92) + out;
-            m.rod(c, c + step, h * 0.31, PLATE);
+            m.rod(c, c + step, h * 0.31, soft(0.27, 0.25, 0.23));
             m.rod(c, c + step.times(1.6), h * 0.11, GUNMETAL);
         }
     }

@@ -103,7 +103,7 @@ fn blast(r: f32, frames: usize, seed: i32, heat: Heat) -> Vec<Picture> {
             // ordered screen, and throws ragged tongues up and outward.
             let burn = (1.0 - t / 0.30).max(0.0);
             let mut p = paint(size, size, |x, y| {
-                let dots = screen(x as i32 + 400, y as i32 + 400);
+                let dots = screen(x.floor() as i32 + 400, y.floor() as i32 + 400);
                 let (x, y) = (x / r, y / r - 0.16);
                 let far = (x * x + 3.4 * (y - 0.10).powi(2)).sqrt() / 1.05;
                 let glare = burn * (1.0 - far);
@@ -148,12 +148,12 @@ fn blast(r: f32, frames: usize, seed: i32, heat: Heat) -> Vec<Picture> {
                         _ if u < 0.04 => continue,
                         0 | 1 => LAMPS + heat.2,
                         2..=4 if t < 0.5 => index(Dot::Tone(heat.0, 0.75), 0, 0),
-                        _ if screen(x as i32, y as i32) > 0.7 => continue,
+                        _ if screen(x.floor() as i32, y.floor() as i32) > 0.7 => continue,
                         _ => index(Dot::Tone(heat.1, 0.42), 0, 0),
                     };
-                    p.set(x as i32, y as i32, c);
+                    p.set(x.floor() as i32, y.floor() as i32, c);
                     if k < 2 && r > 24.0 {
-                        p.set(x as i32 + 1, y as i32, c);
+                        p.set(x.floor() as i32 + 1, y.floor() as i32, c);
                     }
                 }
             }
@@ -181,7 +181,11 @@ fn flash(r: f32, frames: usize, ramp: Ramp, lamp: u8, seed: i32) -> Vec<Picture>
                 let edge = 0.62 + 0.80 * tongue + 0.2 * (g(4.0, 2) - 0.5);
                 let curl = smooth(x / 4.0 + 60.0, y / 4.0 + 60.0, seed + f as i32) - 0.5;
                 let v = 1.0 - d / (k * edge) + (0.30 + 0.9 * t) * curl - 0.52 * t;
-                let grain = noise(x as i32 + 300, y as i32 + 300, seed + f as i32);
+                let grain = noise(
+                    x.floor() as i32 + 300,
+                    y.floor() as i32 + 300,
+                    seed + f as i32,
+                );
                 (v > 0.04 + 0.30 * grain).then_some(if v > 0.70 - 0.2 * t {
                     Dot::Lamp(0)
                 } else if v > 0.55 {
@@ -285,7 +289,7 @@ fn chips((ramp, base, lamp): (Ramp, f32, u8), n: i32, frames: usize, seed: i32) 
                 }
                 let lit = index(Dot::Tone(ramp, 1.0 - 0.4 * t), 0, 0);
                 let dark = index(Dot::Tone(ramp, 0.35), 0, 0);
-                let (x, y) = (x as i32, y as i32);
+                let (x, y) = (x.floor() as i32, y.floor() as i32);
                 p.set(x, y, lit);
                 p.set(x + 1, y, lit);
                 p.set(x, y + 1, dark);
@@ -319,7 +323,7 @@ fn crook(
             a.0 + (b.0 - a.0) * t + nx * bend,
             a.1 + (b.1 - a.1) * t + ny * bend,
         );
-        let (x, y) = (x as i32, y as i32);
+        let (x, y) = (x.floor() as i32, y.floor() as i32);
         if let Some(r) = rim {
             for (i, j) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
                 if p.get(x + i, y + j) == 0 {
@@ -342,7 +346,11 @@ fn zap(r: f32, frames: usize, ramp: Ramp, lamp: u8, seed: i32) -> Vec<Picture> {
                 let d = (x * x + y * y * 1.6).sqrt() / (r * (0.55 + 0.35 * t));
                 let v = (1.0 - d) * (1.0 - t) * 1.5
                     - 0.25 * smooth(x / 3.0 + 50.0, y / 3.0 + 50.0, seed + f as i32);
-                let grain = noise(x as i32 + 300, y as i32 + 300, seed + f as i32);
+                let grain = noise(
+                    x.floor() as i32 + 300,
+                    y.floor() as i32 + 300,
+                    seed + f as i32,
+                );
                 (v > 0.05 + 0.45 * grain).then_some(if v > 0.70 {
                     Dot::Lamp(0)
                 } else if v > 0.50 {
@@ -408,7 +416,11 @@ fn acid(r: f32, frames: usize, seed: i32) -> Vec<Picture> {
                         * gush.sqrt()
                         * (1.0 - 0.75 * up)
                         * (0.65 + 0.8 * wisps(x + 40.0, y + 60.0 * t, 3.0 + r * 0.06, seed + 2));
-                    let spray = noise(x as i32 + 300, y as i32 + 300, seed + f as i32);
+                    let spray = noise(
+                        x.floor() as i32 + 300,
+                        y.floor() as i32 + 300,
+                        seed + f as i32,
+                    );
                     if (-0.12..1.0).contains(&up) && x.abs() < half * (0.70 + 0.6 * spray) {
                         let lit = 0.5 + 0.5 * x / half;
                         let fold =
@@ -431,7 +443,7 @@ fn acid(r: f32, frames: usize, seed: i32) -> Vec<Picture> {
                 let ragged = wisps(x, y * 2.0, 3.0 + r * 0.12, seed);
                 let d = ((x / wide).powi(2) + (y * 2.0 / wide).powi(2)).sqrt();
                 let pool = 1.0 - d - 0.55 * (1.0 - ragged) - dry * (0.4 + ragged * 0.8) + 0.12;
-                let grain = noise(x as i32 + 300, y as i32 + 300, seed + 8);
+                let grain = noise(x.floor() as i32 + 300, y.floor() as i32 + 300, seed + 8);
                 if pool > 0.20 * grain {
                     // Swirls of light in it, darker where it runs thin.
                     let swirl = wisps(x + 9.0 * t, y * 2.0 + 90.0, 5.0 + r * 0.14, seed + 5) - 0.5;
@@ -447,7 +459,7 @@ fn acid(r: f32, frames: usize, seed: i32) -> Vec<Picture> {
                 let k = mist + 0.30 * spread - 0.55 * up - 0.45 * (t - 0.55).abs();
                 ((0.0..1.0).contains(&up)
                     && spread > 0.0
-                    && k > 0.58 + 0.12 * screen(x as i32 + 512, y as i32 + 512))
+                    && k > 0.58 + 0.12 * screen(x.floor() as i32 + 512, y.floor() as i32 + 512))
                 .then_some(Dot::Tone(Ramp::Grey, 0.30 + 0.45 * k))
             })
         })
@@ -521,7 +533,11 @@ pub fn blaze((w, h): (i32, i32), at: &[(f32, f32)], frames: usize, seed: i32) ->
             let t = f as f32 / frames as f32;
             plume(on, x, y - 10.0 * big, 0.98 * big, t, seed + k, "FIRE");
             let p = &flames[f];
-            on.paste(p, x as i32 - p.w / 2, y as i32 + 4 - p.h / 2);
+            on.paste(
+                p,
+                x.floor() as i32 - p.w / 2,
+                y.floor() as i32 + 4 - p.h / 2,
+            );
         }
     }
     out
@@ -644,8 +660,8 @@ pub fn plume(on: &mut Picture, x: f32, y: f32, strength: f32, t: f32, seed: i32,
         .collect();
     let reach = ((rise + 24.0) * strength) as i32 + 4;
     let wide = (30.0 * strength) as i32 + 4;
-    for py in y as i32 - reach..=y as i32 + 8 {
-        for px in x as i32 - wide..=x as i32 + 2 * wide {
+    for py in y.floor() as i32 - reach..=y.floor() as i32 + 8 {
+        for px in x.floor() as i32 - wide..=x.floor() as i32 + 2 * wide {
             let (mut all, mut lit, mut age) = (0.0f32, 0.0f32, 0.0f32);
             for &(cx, cy, r, a) in &puffs {
                 let (dx, dy) = (px as f32 + 0.5 - cx, py as f32 + 0.5 - cy);
@@ -762,7 +778,7 @@ fn ring(r: f32, frames: usize, ramp: Ramp, out: bool, thick: f32) -> Vec<Picture
                 let d = (x * x + 4.0 * y * y).sqrt();
                 let e = 1.0 - (d - r * k).abs() / (thick * (1.5 - 0.6 * t));
                 // Dust and light, not a drawn line.
-                let grain = noise(x as i32 + 300, y as i32 + 300, f as i32 + 5);
+                let grain = noise(x.floor() as i32 + 300, y.floor() as i32 + 300, f as i32 + 5);
                 let lump = smooth(x / 5.0 + 60.0, y / 3.0 + 60.0, 17);
                 (e > (0.2 + 0.7 * t) * (0.5 * grain + 0.8 * lump))
                     .then_some(Dot::Tone(ramp, 1.0 - 0.55 * t - 0.4 * (1.0 - e)))
@@ -804,7 +820,11 @@ fn splash(r: f32, frames: usize, seed: i32) -> Vec<Picture> {
             let mut p = paint(s, s, |x, y| {
                 let d = (x * x + 4.0 * y * y).sqrt();
                 let e = 1.0 - (d - r * (0.4 + 0.9 * t)).abs() / (2.6 * (1.0 - t) + 0.4);
-                let grain = noise(x as i32 + 300, y as i32 + 300, seed + f as i32);
+                let grain = noise(
+                    x.floor() as i32 + 300,
+                    y.floor() as i32 + 300,
+                    seed + f as i32,
+                );
                 (e > (0.25 + 0.6 * t) * grain)
                     .then_some(Dot::Tone(Ramp::Water, 0.72 + 0.26 * e - 0.3 * t))
             });
@@ -906,7 +926,7 @@ fn dome(r: f32, frames: usize, ramp: Ramp, lamp: u8) -> Vec<Picture> {
                     0.0
                 };
                 let v = line + 0.75 * rim + 0.55 * wave + 0.5 * foot - thin * (0.5 + pulse);
-                let dots = screen(x as i32 + 512, y as i32 + 512);
+                let dots = screen(x.floor() as i32 + 512, y.floor() as i32 + 512);
                 if v > 0.92 {
                     return Some(Dot::Lamp(lamp));
                 }
@@ -989,7 +1009,7 @@ fn billow(
         let lump = smooth(dx * k + 40.0, dy * k + 40.0, s) - 0.5
             + 0.42 * (smooth(dx * k * 2.2 + 80.0, dy * k * 2.2 + 80.0, s + 1) - 0.5)
             + 0.14 * (smooth(dx * k * 5.5 + 80.0, dy * k * 5.5 + 80.0, s + 2) - 0.5);
-        let r = p.r * (1.0 + 0.62 * lump);
+        let r = p.r * (1.0 + 0.50 * lump);
         let d = r * r - dx * dx - dy * dy;
         (d > 0.0).then(|| p.at.2 + d.sqrt())
     };
@@ -1009,12 +1029,12 @@ fn billow(
         let p = &puffs[i];
         // It tears open from its thin places as it goes.
         let wisp = wisps(x, y, tear, seed + 60);
-        let grain = noise(x as i32 + 700, y as i32 + 700, seed + 61);
+        let grain = noise(x.floor() as i32 + 700, y.floor() as i32 + 700, seed + 61);
         // It goes first where it is thin, at its rims.
         let nz = ((z - p.at.2) / p.r).clamp(0.0, 1.0);
         if thin > 0.0
             && 1.10 * wisp
-                + 0.26 * screen(x as i32 + w, y as i32 + h)
+                + 0.26 * screen(x.floor() as i32 + w, y.floor() as i32 + h)
                 + 0.10 * grain
                 + 0.55 * thin * (nz - 0.6)
                 < 1.30 * thin + 0.02
@@ -1025,13 +1045,18 @@ fn billow(
         // Puffs melt into each other: each lends its roundness by how near it
         // comes to the front, and only then is the surface roughened.
         let mut n = V(0.0, 0.0, 0.0);
+        let (mut warm, mut all) = (0.0, 0.0);
         for &j in here(x, y) {
             if let Some(b) = bulge(j, x, y) {
                 let q = &puffs[j];
-                let w = ((b - z) / (0.80 * q.r)).exp();
+                let w = ((b - z) / (1.05 * q.r)).exp();
                 n = n + V(x - q.at.0, y - q.at.1, b - q.at.2).times(w / q.r);
+                warm += w * q.heat;
+                all += w;
             }
         }
+        // Heat passes from one to the next without a step.
+        let heat = warm / all;
         let n = n.unit();
         // Smoke is as dense as it is deep: toward the rim the ground shows
         // through in an even screen, more in one place than in another.
@@ -1040,7 +1065,7 @@ fn billow(
             .filter_map(|&j| Some((bulge(j, x, y)? - puffs[j].at.2) / mean))
             .sum::<f32>();
         let cover = 1.15 * deep * (0.35 + 1.3 * wisp) - 0.30 * thin.max(0.0);
-        if p.heat < 0.55 && cover < screen(x as i32 + w, y as i32 + h) {
+        if heat < 0.55 && cover < screen(x.floor() as i32 + w, y.floor() as i32 + h) {
             return None;
         }
         let rough = 4.2 / p.r;
@@ -1075,7 +1100,7 @@ fn billow(
         }
         // Light soaks into smoke and reaches round it.
         let light = ((n.dot(sun) + 0.45) / 1.45).max(0.0).powf(1.2) * (1.0 - 0.36 * shade);
-        let fire = p.heat + 0.85 * deep + 0.5 * (wisp - 0.5) - 0.16 * light;
+        let fire = heat + 0.85 * deep + 0.5 * (wisp - 0.5) - 0.16 * light;
         Some(if fire > 0.98 {
             Dot::Lamp(0)
         } else if fire > 0.84 {
@@ -1088,7 +1113,7 @@ fn billow(
             // Fire burns in dark creases; a storm's glow shines through.
             let base = if hot == Ramp::Fire {
                 // Never black while the blast is young.
-                0.20 + 0.30 * (p.heat - 0.6).clamp(0.0, 1.0)
+                0.20 + 0.30 * (heat - 0.6).clamp(0.0, 1.0)
             } else {
                 0.12 + 0.34 * light
             };
@@ -1203,7 +1228,7 @@ fn mushroom(frames: usize) -> Vec<Picture> {
                     let a = (y - foot + 20.0).atan2(x);
                     let ray = smooth(a * 5.0 + 40.0, 3.0, 5);
                     let v = 1.0 - d / (70.0 + 60.0 * ray + 200.0 * t);
-                    let (i, j) = (x as i32 + 400, y as i32 + 400);
+                    let (i, j) = (x.floor() as i32 + 400, y.floor() as i32 + 400);
                     let grain = 0.3 * screen(i, j) + 0.7 * noise(i, j, 47 + f as i32);
                     if v > 0.62 - 1.5 * t {
                         (t < 0.10).then_some(Dot::Lamp(0))
@@ -1349,7 +1374,7 @@ fn bolt(seed: i32) -> Vec<Picture> {
                 } else if v > 1.0 {
                     Some(Dot::Lamp(8))
                 } else {
-                    let n = noise(x as i32, y as i32, seed);
+                    let n = noise(x.floor() as i32, y.floor() as i32, seed);
                     (v > 0.28 + 0.30 * n).then_some(Dot::Tone(Ramp::Water, 0.18 + 0.75 * v))
                 }
             })
@@ -1366,7 +1391,7 @@ fn chorus(second: bool) -> Vec<Picture> {
             let t = f as f32 / frames as f32;
             let light = paint(300, 260, |x, y| {
                 let y = y - 40.0;
-                let q = noise(x as i32 + 300, y as i32 + 300, 11);
+                let q = noise(x.floor() as i32 + 300, y.floor() as i32 + 300, 11);
                 let d = (x * x + 4.0 * y * y).sqrt();
                 // Spores drift up everywhere in the light.
                 let cell = ((x + 300.0) / 9.0, (y + 300.0 + 90.0 * t) / 9.0);
@@ -1776,7 +1801,8 @@ fn gift(kind: &str) -> Vec<Picture> {
             // A soft pool of light on the ground under it.
             let mut out = paint(48, 90, |x, y| {
                 let foot = 1.0 - ((x / 13.0).powi(2) + ((y - 16.0) / 5.0).powi(2));
-                (foot > 0.15 + 0.85 * noise(x as i32 + 60, y as i32 + 60, 3) && t < 0.8)
+                (foot > 0.15 + 0.85 * noise(x.floor() as i32 + 60, y.floor() as i32 + 60, 3)
+                    && t < 0.8)
                     .then_some(Dot::Tone(Ramp::Snow, 0.55 + 0.35 * foot))
             });
             let small = 1.0 - ((t - 0.75) * 3.6).max(0.0);
@@ -1954,7 +1980,7 @@ pub fn frames(name: &str) -> Vec<Picture> {
                     // A round bloom: white inside, then gold, dissolving into
                     // grains of orange.
                     let d = (x * x + y * y).sqrt() / r;
-                    let grain = noise(x as i32 + 500, y as i32 + 500, 6 + f);
+                    let grain = noise(x.floor() as i32 + 500, y.floor() as i32 + 500, 6 + f);
                     let lump = smooth(x / 11.0 + 60.0, y / 11.0 + 60.0, 5) - 0.5
                         + 0.8 * (smooth(x / 4.0 + 90.0, y / 4.0 + 90.0, 15 + f) - 0.5);
                     // Shafts of light stand out of it.
@@ -2102,7 +2128,7 @@ fn blob(r: f32, ramp: Ramp, hot: Option<u8>, seed: i32) -> Vec<Picture> {
                 let d = (x * x * (1.0 + 0.9 * up) + y * y * (1.0 - 0.28 * up.min(1.4))).sqrt() / r;
                 let lick = wisps(x + 40.0, y + 3.0 * f as f32 + 40.0, 1.6 + 0.35 * r, seed) - 0.5;
                 let v = 1.12 - d + 1.1 * lick;
-                let gap = 0.22 * screen(x as i32 + s, y as i32 + s);
+                let gap = 0.22 * screen(x.floor() as i32 + s, y.floor() as i32 + s);
                 (v > 0.06 + gap).then_some(if v > 0.92 {
                     Dot::Lamp(0)
                 } else if v > 0.70 {
