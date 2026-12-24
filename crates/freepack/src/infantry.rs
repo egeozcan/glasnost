@@ -115,12 +115,47 @@ impl Rig<'_> {
             (v.2 - 0.5 * self.stoop * self.stoop * over) * k,
         );
         if v.2 > 0.45 {
-            q = q.yaw(self.pose.twist);
+            q = q.yaw(self.pose.twist * (1.0 - 0.75 * self.limp()));
         }
         let (s, c) = self.pose.pitch.sin_cos();
         // Lying down, the body rests on the ground around its middle.
         let back = V(-0.45 * s, 0.0, 0.10 * s.abs() + self.pose.lift);
-        V(q.0 * c + q.2 * s, q.1, q.2 * c - q.0 * s) + back
+        let lean = |q: V, (s, c): (f32, f32)| V(q.0 * c + q.2 * s, q.1, q.2 * c - q.0 * s);
+        let prop = self.prone() * PROP;
+        if prop > 0.0 && v.2 > 0.46 {
+            // Who aims from the ground props the chest up on the elbows.
+            let waist = V(0.0, 0.0, 0.46 * k);
+            return lean(waist, (s, c))
+                + lean(q - waist, (self.pose.pitch - prop).sin_cos())
+                + back;
+        }
+        lean(q, (s, c)) + back
+    }
+
+    /// How far down the body is, 0 to 1.
+    fn down(&self) -> f32 {
+        ((self.pose.pitch.abs() - 0.95) / 0.45).clamp(0.0, 1.0)
+    }
+
+    /// The same if it still aims.
+    fn prone(&self) -> f32 {
+        if matches!(self.pose.arms, Arms::Aim(_)) {
+            self.down()
+        } else {
+            0.0
+        }
+    }
+
+    /// A direction ahead (x) and up (z) as the chest sees it: a weapon stays
+    /// level when its bearer lies down.
+    fn level(&self, d: V) -> V {
+        let (s, c) = (self.prone() * (LIE - PROP)).sin_cos();
+        V(d.0 * c - d.2 * s, d.1, d.0 * s + d.2 * c)
+    }
+
+    /// How far the body has gone limp on the ground, 0 to 1.
+    fn limp(&self) -> f32 {
+        self.down() - self.prone()
     }
 
     fn rod(&mut self, a: V, b: V, r: f32, m: Mat) {
@@ -153,7 +188,16 @@ impl Rig<'_> {
 
     /// A body part with flat faces, about as thick as a cone of these radii.
     fn trunk(&mut self, a: V, b: V, r0: f32, r1: f32, m: Mat) {
-        self.slab(a, b, (r0 * 0.74, r0 * 1.02), (r1 * 0.74, r1 * 1.02), m);
+        // Cloth below the belt falls flat on the ground.
+        let flat = |z: f32| {
+            0.74 * if z < 0.45 {
+                1.0 - 0.55 * self.down()
+            } else {
+                1.0
+            }
+        };
+        let (d0, d1) = (r0 * flat(a.2), r1 * flat(b.2));
+        self.slab(a, b, (d0, r0 * 1.02), (d1, r1 * 1.02), m);
     }
 
     /// The skirts of a coat from the belt at `z1` to the hem at `z0`, split
@@ -165,7 +209,7 @@ impl Rig<'_> {
             self.slab(
                 V(-0.02 + shift, 0.54 * r0 * s, z0),
                 V(0.0, 0.50 * r1 * s, z1),
-                (r0 * 0.80, r0 * 0.44),
+                (r0 * 0.80 * (1.0 - 0.55 * self.down()), r0 * 0.44),
                 (r1 * 0.74, r1 * 0.48),
                 m,
             );
@@ -181,9 +225,21 @@ impl Rig<'_> {
     fn legs(&mut self, r: f32, m: Mat, b: Mat) {
         for s in [-1.0, 1.0] {
             let u = self.pose.stride * s;
+            // On the ground they fall apart, one drawn up.
+            let l = self.limp();
+            let up = if s > 0.0 { l } else { 0.0 };
+            let u = u * (1.0 - l);
             let hip = V(0.0, 0.080 * s, 0.46);
-            let knee = V(u * 0.19 + 0.05, 0.100 * s, 0.25);
-            let foot = V(u * 0.33, 0.110 * s, 0.05 + 0.08 * (-u - 0.35).max(0.0));
+            let knee = V(
+                u * 0.19 + 0.05 * (1.0 - l),
+                (0.100 + 0.09 * l + 0.10 * up) * s,
+                0.25 + 0.07 * up,
+            );
+            let foot = V(
+                u * 0.33,
+                (0.110 + 0.13 * l - 0.03 * up) * s,
+                0.05 + 0.08 * (-u - 0.35).max(0.0) + 0.07 * up,
+            );
             // A full thigh, a leaner calf in a tall boot.
             self.cone(hip, knee, r * 1.22, r * 0.94, m);
             self.ball(knee, r * 0.96, m);
@@ -214,6 +270,18 @@ impl Rig<'_> {
                 V(0.10, 0.40, 0.62 - 0.12 * t),
             ),
         };
+        // The fallen lie with one arm thrown up and one out.
+        let l = self.limp();
+        // Those who aim from the ground hold the weapon before the chin.
+        let g = self.prone();
+        let k = match self.pose.arms {
+            Arms::Aim(k) => k,
+            _ => 0.0,
+        };
+        let hr = hr.times(1.0 - g) + V(0.20 - 0.6 * k, -0.11, 0.84 - 0.8 * k).times(g);
+        let hl = hl.times(1.0 - g) + V(0.28 - 0.6 * k, 0.06, 0.95 - 0.8 * k).times(g);
+        let hr = hr.times(1.0 - l) + V(0.02, -0.36, 1.02).times(l);
+        let hl = hl.times(1.0 - l) + V(0.02, 0.44, 0.60).times(l);
         for (s, h, side) in [(sr, hr, -1.0), (sl, hl, 1.0)] {
             let elbow = (s + h).times(0.5) + V(-0.04, 0.07 * side, -0.06);
             self.ball(s, r * 1.32, m);
@@ -229,13 +297,16 @@ impl Rig<'_> {
 
     /// The direction the weapon points.
     fn aim(&self) -> V {
-        match self.pose.arms {
+        let l = self.limp();
+        let d = match self.pose.arms {
             Arms::Carry => V(0.72, 0.55, 0.28).unit(),
-            Arms::Aim(_) => V(1.0, 0.0, 0.0),
+            Arms::Aim(_) => self.level(V(1.0, 0.0, 0.0)),
             Arms::Up(_) => V(0.15, 0.25, 1.0).unit(),
             Arms::Hail(_) => V(0.45, 0.10, 1.0).unit(),
             Arms::Flung(_) => V(0.30, -0.80, 0.20).unit(),
-        }
+        };
+        // A dropped weapon lies flat beside its owner.
+        (d.times(1.0 - l) + V(0.0, -0.62, -0.78).times(l)).unit()
     }
 
     fn flash(&mut self, at: V, d: V, m: Mat) {
@@ -343,7 +414,7 @@ fn figure(id: &str, pose: Pose) -> Model {
             } else {
                 (0.55, 0.85, v(-0.06, -0.12, 0.96))
             };
-            let d = v(1.0, side, up).unit();
+            let d = g.level(v(1.0, side, up).unit());
             g.rod(c - d.times(0.58), c + d.times(0.62), 0.092, STEEL);
             for k in [-0.58, -0.10] {
                 g.rod(c + d.times(k), c + d.times(k + 0.08), 0.100, GUNMETAL);
@@ -524,14 +595,14 @@ fn figure(id: &str, pose: Pose) -> Model {
             pot(&mut g, IRON, Some(EMBER));
             g.arms(0.060, CANVAS, SOOT);
             // Nearly level, it never points straight at the viewer.
-            let up = if aiming { 0.20 } else { 0.16 };
+            let up = if aiming { 0.20 } else { 0.62 };
             // On the march it lies aslant, so that it shows from every side.
             let (side, c) = if aiming {
                 (0.0, v(-0.02, -0.20, 0.90))
             } else {
-                (0.34, v(-0.02, -0.17, 0.90))
+                (0.50, v(-0.04, -0.15, 0.98))
             };
-            let d = v(1.0, side, up).unit();
+            let d = g.level(v(1.0, side, up).unit());
             g.rod(c - d.times(0.52), c + d.times(0.46), 0.100, STEEL);
             for k in [-0.50, -0.12, 0.38] {
                 g.rod(c + d.times(k), c + d.times(k + 0.07), 0.112, GUNMETAL);
@@ -699,7 +770,7 @@ fn figure(id: &str, pose: Pose) -> Model {
             g.rod(v(-0.30, 0.08, 0.80), v(-0.30, 0.08, 1.16), 0.040, GUNMETAL);
             let (r, _) = g.arms(0.085, COAT, GLOVE);
             let d = match pose.arms {
-                Arms::Aim(k) => v(1.0, 0.0, 1.0 - 8.0 * k).unit(),
+                Arms::Aim(k) => g.level(v(1.0, 0.0, 1.0 - 8.0 * k).unit()),
                 _ => v(0.30, -0.42, 0.92).unit(),
             };
             let e = r + d.times(0.60);
@@ -769,7 +840,7 @@ fn figure(id: &str, pose: Pose) -> Model {
             let up = if aiming { 0.35 } else { 0.75 };
             // At rest the horn stands up beside the head.
             let d = if aiming {
-                v(1.0 - up * 0.6, 0.0, up).unit()
+                g.level(v(1.0 - up * 0.6, 0.0, up).unit())
             } else {
                 v(0.34, -0.42, 0.85).unit()
             };
@@ -875,7 +946,7 @@ fn figure(id: &str, pose: Pose) -> Model {
             }
             let (r, l) = g.arms(0.054, SLIME, SOOT);
             let d = if aiming {
-                v(0.9, 0.0, 0.5).unit()
+                g.level(v(0.9, 0.0, 0.5).unit())
             } else {
                 v(0.10, 0.0, 1.0).unit()
             };
@@ -1214,6 +1285,9 @@ type Block = (&'static str, usize, bool, fn(f32) -> Pose);
 
 const LIE: f32 = 1.45;
 
+/// How far the chest is propped up in aiming from the ground.
+const PROP: f32 = 0.60;
+
 fn walk(t: f32) -> Pose {
     let a = t * std::f32::consts::TAU;
     Pose {
@@ -1339,11 +1413,13 @@ const BLOCKS: [Block; 16] = [
     ("Down", 2, true, |t| Pose {
         pitch: 0.5 + 1.2 * t,
         crouch: 0.6,
+        arms: Arms::Aim(0.0),
         ..STAND
     }),
     ("Up", 2, true, |t| Pose {
         pitch: 1.1 - 1.2 * t,
         crouch: 0.6,
+        arms: Arms::Aim(0.0),
         ..STAND
     }),
     ("Crawl", 6, true, |t| Pose {

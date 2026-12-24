@@ -335,39 +335,18 @@ impl Theater {
                     slabs(u, v, 2, 0.025) * if hatch { 0.90 } else { 1.0 } + 0.15 * g,
                 )
             }
-            (Theater::Temperate, Pave) => {
-                // Grass comes up between old slabs.
-                let c = scale(
-                    [0.55, 0.52, 0.46],
-                    slabs(u, v, 3, 0.02)
-                        * (1.0 + 0.40 * g + 0.25 * own(3, 9))
-                        * worn_slab(u, v, 3.0, k),
-                );
-                let joint = ((u * 3.0).fract() - 0.03)
-                    .abs()
-                    .min(((v * 3.0).fract() - 0.03).abs());
-                if joint < 0.13 * (wrap(u, v, 9, 131) - 0.45) {
-                    mix(c, [0.30, 0.41, 0.16], 0.8)
-                } else {
-                    c
-                }
-            }
+            (Theater::Temperate, Pave) => tarmac([0.40, 0.385, 0.355], g, u, v, k),
             (Theater::Snow, Pave) => mix(
-                scale([0.52, 0.54, 0.58], slabs(u, v, 3, 0.02)),
+                tarmac([0.44, 0.46, 0.50], g, u, v, k),
                 [0.92, 0.95, 1.0],
-                (3.2 * g - 0.10).max(0.0),
+                (3.0 * g - 0.16).clamp(0.0, 0.8),
             ),
-            (Theater::Desert, Pave) => {
-                // Worn stone with sand drifted over it.
-                mix(
-                    scale(
-                        [0.50, 0.49, 0.48],
-                        slabs(u, v, 3, 0.02) * (1.0 + 0.35 * g) * worn_slab(u, v, 3.0, k),
-                    ),
-                    [0.66, 0.56, 0.38],
-                    (2.0 * g - 0.20).clamp(0.0, 0.70),
-                )
-            }
+            // Sand drifts over it.
+            (Theater::Desert, Pave) => mix(
+                tarmac([0.44, 0.41, 0.365], g, u, v, k),
+                [0.64, 0.53, 0.35],
+                (2.2 * g - 0.14).clamp(0.0, 0.75),
+            ),
             (Theater::Urban | Theater::NewUrban, Pave) => {
                 // Asphalt.
                 let c = scale([0.30, 0.30, 0.32], 1.0 + 0.26 * g);
@@ -545,6 +524,33 @@ fn street(c: Rgb, u: f32, v: f32, k: i32) -> Rgb {
     }
 }
 
+/// Old tarmac: a few long cracks, filled with tar here and there, and mended
+/// squares.
+fn tarmac(base: Rgb, g: f32, u: f32, v: f32, k: i32) -> Rgb {
+    let deep = inside(u, v);
+    let field = wrap(u, v, 3, 131) * (1.0 - deep) + wrap(u, v, 3, 132 + 9 * k) * deep;
+    let crack = (field - 0.5 + 0.05 * (wrap(u, v, 17, 133) - 0.5)).abs();
+    let c = scale(base, 1.0 + 0.42 * g + 0.10 * (wrap(u, v, 28, 134) - 0.5));
+    let (x, y) = (u - 0.5, v - 0.5);
+    if k % 4 == 2 && x.abs().max((y - 0.04).abs()) < 0.17 {
+        return scale(
+            c,
+            if x.abs().max((y - 0.04).abs()) > 0.15 {
+                0.62
+            } else {
+                0.80
+            },
+        );
+    }
+    if crack < 0.010 {
+        scale(c, 0.58)
+    } else if crack < 0.022 {
+        scale(c, 1.10)
+    } else {
+        c
+    }
+}
+
 /// How age has treated the slab of a country road: some are bleached or
 /// stained, some cracked across, and corners have broken away.
 fn worn_slab(u: f32, v: f32, n: f32, k: i32) -> f32 {
@@ -653,9 +659,61 @@ fn lean(c: [u8; 4], u: f32, v: f32) -> (f32, f32) {
     (x * round(u), y * round(v))
 }
 
+/// How the ground is lit where it rises by `x` and `y` levels a cell, in the
+/// steps of [`Bank`]; 0 is level ground.
+pub fn lit(x: f32, y: f32) -> i8 {
+    let level = crate::solid::LEVEL;
+    let s = sun();
+    let lean = V(-x * level, -y * level, 1.0).unit().dot(s) - s.2;
+    // Ground that falls away from the viewer shows only its crest; a deep
+    // shade there would read as a seam.
+    let away = (1.6 * (x + y)).clamp(0.0, 1.0);
+    let lean = if lean < 0.0 {
+        lean * (1.0 - away)
+    } else {
+        lean
+    };
+    (lean / STEP).round() as i8
+}
+
+/// A step of [`lit`].
+const STEP: f32 = 0.07;
+
+/// A cell of a hill: its corner heights and how each corner is lit, which
+/// follows from the ground on all sides of it. Cells that meet agree at
+/// their corners, so that a hill is round and shows no cell.
+pub type Bank = ([u8; 4], [i8; 4]);
+
+/// A bank's file.
+fn bank(th: Theater, (c, light): Bank, k: i32) -> Vec<u8> {
+    let shape = CORNERS.iter().position(|s| *s == c).unwrap_or(0);
+    let light = light.map(|l| if l > 0 { 1.25 } else { 0.90 } * STEP * f32::from(l));
+    let glow = |u: f32, v: f32| {
+        1.0 + (light[0] * (1.0 - u) + light[1] * u) * (1.0 - v)
+            + (light[3] * (1.0 - u) + light[2] * u) * v
+    };
+    tile_lit(shape, land::CLEAR, Some(&glow), &|u, v| {
+        if shape == 0 {
+            th.ground(Ground::Clear, u, v, k)
+        } else {
+            th.hillside(c, u, v, k)
+        }
+    })
+}
+
 /// One tile's file: a slope shape painted by `paint(u, v)`, with a land
 /// code.
 fn tile(shape: usize, land: u8, paint: &dyn Fn(f32, f32) -> Rgb) -> Vec<u8> {
+    tile_lit(shape, land, None, paint)
+}
+
+/// The same with its light given.
+fn tile_lit(
+    shape: usize,
+    land: u8,
+    glow: Option<&dyn Fn(f32, f32) -> f32>,
+    paint: &dyn Fn(f32, f32) -> Rgb,
+) -> Vec<u8> {
     const RISE: i32 = 30;
     let (w, h) = (60, 30 + RISE);
     let c = CORNERS[shape];
@@ -685,6 +743,7 @@ fn tile(shape: usize, land: u8, paint: &dyn Fn(f32, f32) -> Rgb) -> Vec<u8> {
                     } else {
                         lean
                     };
+            let light = glow.map_or(light, |g| g(u, v));
             let rgb = scale(paint(u, v), light);
             average = [0, 1, 2].map(|k| average[k] + rgb[k]);
             let x = (30.0 + (u - v) * 30.0).floor() as i32;
@@ -834,15 +893,20 @@ pub fn first(stem: &str) -> i32 {
     panic!("no tileset {stem}")
 }
 
-/// The theater's data file.
-pub fn theater_ini() -> String {
+/// The theater's data file; `banks` counts its hill cells: slopes, then
+/// their level feet.
+pub fn theater_ini(banks: (usize, usize)) -> String {
     let mut s = String::from("; Tilesets of the Glasnost free pack.\n[General]\n");
     for (i, set) in SETS.iter().enumerate() {
         if !set.3.is_empty() {
             s += &format!("{}={i}\n", set.3);
         }
     }
-    for (i, (name, stem, n, _, ore)) in SETS.iter().enumerate() {
+    let hills = [
+        ("Hills", "hil", banks.0, "", false),
+        ("Hill feet", "fot", banks.1, "", true),
+    ];
+    for (i, (name, stem, n, _, ore)) in SETS.iter().chain(&hills).enumerate() {
         s += &format!(
             "\n[TileSet{i:04}]\nSetName={name}\nFileName={stem}\nTilesInSet={n}\nMorphable={}\nAllowTiberium={}\nAllowBurrowing=yes\n",
             if i == 0 { "yes" } else { "no" },
@@ -852,8 +916,14 @@ pub fn theater_ini() -> String {
     s
 }
 
-/// The tile files of a theater: name and bytes.
-pub fn tiles(th: Theater) -> Vec<(String, Vec<u8>)> {
+/// The number of the first hill cell, after all the sets.
+pub fn first_bank() -> i32 {
+    SETS.iter().map(|s| s.2 as i32).sum()
+}
+
+/// The tile files of a theater: name and bytes; `banks` are the hill cells
+/// its maps need, slopes first.
+pub fn tiles(th: Theater, banks: &[Bank]) -> Vec<(String, Vec<u8>)> {
     let mut out: Vec<(String, Vec<u8>)> = Vec::new();
     let e = th.suffix();
     let mut put = |stem: &str, n: usize, variant: usize, data: Vec<u8>| {
@@ -881,6 +951,17 @@ pub fn tiles(th: Theater) -> Vec<(String, Vec<u8>)> {
                 k,
                 tile(s, land::CLEAR, &|u, v| th.hillside(corners, u, v, k as i32)),
             );
+        }
+    }
+    let slopes = banks.iter().filter(|b| b.0 != [0; 4]).count();
+    for (i, &b) in banks.iter().enumerate() {
+        let (stem, n) = if i < slopes {
+            ("hil", i + 1)
+        } else {
+            ("fot", i - slopes + 1)
+        };
+        for k in 0..3 {
+            put(stem, n, k, bank(th, b, (i % 3 + 3 * k) as i32 % 8));
         }
     }
     for i in 0..12 {
@@ -950,7 +1031,23 @@ pub fn tiles(th: Theater) -> Vec<(String, Vec<u8>)> {
                         0.0
                     };
                     let a = th.ground(Clear, u, v, 0);
-                    let b = th.ground(kind, u, v, 0);
+                    let b = th.ground(kind, u, v, if old { k } else { 0 });
+                    // Two ruts follow the road, round its bends too.
+                    let turn = |x: f32, y: f32| Some((x * x + y * y).sqrt());
+                    let across = match m {
+                        5 => Some(v),
+                        10 => Some(u),
+                        3 => turn(u, 1.0 - v),
+                        6 => turn(u, v),
+                        12 => turn(1.0 - u, v),
+                        9 => turn(1.0 - u, 1.0 - v),
+                        _ => None,
+                    };
+                    let rut = across.map_or(0.0, |a| {
+                        let d = ((a - 0.5).abs() - 0.135).abs();
+                        (1.0 - d / 0.055).clamp(0.0, 1.0) * (0.55 + 0.7 * wrap(u, v, 6, 135))
+                    });
+                    let b = scale(b, 1.0 - 0.26 * rut.min(1.0));
                     if old {
                         // Grass thins out into a shoulder of beaten gravel,
                         // a gutter runs beside the slabs, and their rim is

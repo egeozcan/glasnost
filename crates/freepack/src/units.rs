@@ -2167,7 +2167,7 @@ fn legs_in(
                 );
                 // Armoured thigh, brass joints, a bright piston for a shin.
                 m.ball(a, V(r * 1.2, r * 1.2, r * 1.2), JOINT);
-                m.cone(a, knee, r * 0.95, r * 1.20, thigh);
+                m.cone(a, knee, r * 1.12, r * 1.34, thigh);
                 if r > 0.08 {
                     m.ball(knee, V(r * 1.36, r * 1.15, r * 1.36), thigh);
                 } else {
@@ -2178,7 +2178,15 @@ fn legs_in(
                         JOINT,
                     );
                 }
-                m.cone(knee, toe, r * 1.15, r * 0.88, shin);
+                m.cone(knee, toe, r * 1.34, r * 0.96, shin);
+                // A copper greave on it.
+                m.cone(
+                    knee + (toe - knee).times(0.22),
+                    knee + (toe - knee).times(0.60),
+                    r * 1.44,
+                    r * 1.26,
+                    COPPER,
+                );
                 let mid = (knee + toe).times(0.5);
                 m.rod(
                     (a + knee).times(0.5) - V(0.0, 0.0, r),

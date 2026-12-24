@@ -1730,7 +1730,7 @@ fn vehicle_shot(id: &str, style: Style, role: usize) -> Shot {
         "MEVIGIL" => (-0.62, 0.0, 1.06),
         "MELENS" => (-0.52, 0.01, 1.08),
         "MEBARGE" => (-0.62, 0.06, 1.10),
-        "MEKEEL" => (0.46, 0.03, 1.00),
+        "MEKEEL" => (0.56, 0.20, 1.02),
         "MESPIRE" => (0.50, -0.02, 1.12),
         "KIWORKS" => (0.50, -0.05, 1.16),
         "KIHAUL" => (0.60, 0.16, 1.04),
@@ -1744,7 +1744,7 @@ fn vehicle_shot(id: &str, style: Style, role: usize) -> Shot {
         "VCMOTHER" => (-0.48, 0.0, 0.94),
         "VCGRAZE" => (0.62, 0.05, 1.06),
         "VCBEETLE" => (0.40, 0.16, 1.10),
-        "VCBEHEM" => (0.46, 0.03, 1.12),
+        "VCBEHEM" => (0.30, 0.13, 1.14),
         "VCTHORN" => (-0.62, 0.02, 1.02),
         "VCSNAIL" => (0.62, 0.02, 1.16),
         "VCLOUSE" => (-0.60, 0.04, 1.12),
@@ -1775,7 +1775,12 @@ fn vehicle_shot(id: &str, style: Style, role: usize) -> Shot {
         }
         "MEGLEAN" => s.sky = Sky::Hangar,
         // Brown iron stands out against a cold front with fire below it.
-        "KIWORKS" | "KIANVIL" | "KIRIVET" => {
+        "KIWORKS" | "KIANVIL" => {
+            s.sky = Sky::Dawn;
+            s.skyline = Skyline::Works;
+        }
+        "VCBEHEM" => s.sky = Sky::Dawn,
+        "KIRIVET" => {
             s.sky = Sky::Storm;
             s.skyline = Skyline::Works;
         }
@@ -2642,7 +2647,7 @@ fn shoot(id: &str, job: &Job) -> Vec<Rgb> {
                 "VCGRAZE" => Some(([0.30, 0.14, 0.20], [1.0, 0.86, 0.92])),
                 "KITHUMP" => Some(([0.25, 0.10, 0.28], [0.95, 0.90, 1.0])),
                 "MESPIRE" => Some(([0.30, 0.0, 0.18], [0.75, 1.0, 1.0])),
-                "KIWORKS" => Some(([0.14, 0.05, 0.08], [1.0, 0.95, 0.98])),
+                "KIWORKS" => Some(([0.24, 0.10, 0.30], [1.0, 0.90, 1.0])),
                 "KIRATTLE" => Some(([0.15, 0.10, 0.25], [0.90, 0.90, 0.92])),
                 "KITUG" => Some(([0.10, 0.0, 0.25], [0.95, 1.0, 1.0])),
                 "KIDREAD" => Some(([0.36, 0.0, 0.20], [1.0, 1.0, 1.0])),

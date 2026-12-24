@@ -279,7 +279,7 @@ impl Flesh {
                 (mz + open * 0.46, open * 0.42),
                 (mz - open * 0.50, open * 0.42),
             ] {
-                let t = egg(q, v(0.632, 0.0, z), v(0.098, 0.205, h));
+                let t = egg(q, v(0.622, 0.0, z), v(0.094, 0.84 * full, h));
                 if t < d {
                     d = t;
                     part = Part::Teeth;
@@ -888,10 +888,10 @@ pub fn sit(id: &str) -> (Star, Look) {
             look.bearing = -0.34;
             look.flares = &[(1.03, 0.52, 0.30, [0.25, 0.8, 1.2])];
             Some(Flesh {
-                skin: [0.62, 0.42, 0.31],
+                skin: [0.64, 0.41, 0.29],
                 hair: [0.10, 0.07, 0.06],
-                shout: 0.0,
-                scowl: 0.8,
+                shout: 0.42,
+                scowl: 1.0,
                 jaw: 0.84,
                 build: (1.02, 0.94),
                 nose: 0.70,
@@ -1097,7 +1097,7 @@ pub fn sit(id: &str) -> (Star, Look) {
             look.height = -0.16;
             look.blasts = &[(1.10, 0.30, 0.20, 0.55)];
             Some(Flesh {
-                skin: [0.74, 0.56, 0.47],
+                skin: [0.76, 0.54, 0.43],
                 hair: [0.50, 0.16, 0.06],
                 scowl: 0.55,
                 glamour: true,

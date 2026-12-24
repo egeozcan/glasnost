@@ -1,12 +1,13 @@
 //! The battlefields: eight generated maps, two to eight players, across
 //! the six theaters.
 
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
 use glasnost_convert::map::synth::{MapText, Record, overlay_stream, record_bytes};
 
 use crate::solid::{noise, smooth};
-use crate::terrain::{self, CORNERS, Ground, Theater};
+use crate::terrain::{self, Bank, CORNERS, Ground, Theater};
 
 /// What a map looks like before it is generated.
 #[derive(Clone, Copy, Debug)]
@@ -153,6 +154,8 @@ struct Shades {
     kind: Vec<Ground>,
     tone: Vec<u8>,
     depth: Vec<u8>,
+    /// How a hill is lit there, 0 on level ground.
+    light: Vec<i8>,
 }
 
 /// A generated battlefield.
@@ -491,6 +494,25 @@ fn settle(h: &mut [u8], side: i32) {
             return;
         }
     }
+}
+
+/// The hill cells that the maps of a theater need: slopes, then their feet.
+pub fn banks(th: Theater) -> Vec<Bank> {
+    let mut all = BTreeSet::new();
+    for plan in MAPS.iter().filter(|p| p.theater == th) {
+        let f = plan.field();
+        let shades = f.shades();
+        for y in 0..f.side - 1 {
+            for x in 0..f.side - 1 {
+                if plan.legal(x, y)
+                    && let Some(b) = f.bank(&shades, x, y)
+                {
+                    all.insert((b.0 == [0; 4], b));
+                }
+            }
+        }
+    }
+    all.into_iter().map(|b| b.1).collect()
 }
 
 impl Field {
@@ -908,10 +930,35 @@ impl Field {
                 && self.ground[self.at(c.0, c.1)] != Ground::Pave
                 && !self.ends.iter().any(|e| (e.0, e.1) == c)
         };
+        // Slopes blend into plain cells about them, not into roads and shores.
+        let mut light = vec![0i8; self.ground.len()];
+        let high =
+            |x: i32, y: i32| f32::from(self.heights[self.at(x.clamp(0, n - 1), y.clamp(0, n - 1))]);
+        let hill = |c: (i32, i32)| {
+            within(c)
+                && self.shape(c.0, c.1) > 0
+                && !self.corners(c.0, c.1).iter().any(|&i| self.wet[i])
+        };
+        for y in 0..n {
+            for x in 0..n {
+                if around(x, y)
+                    .into_iter()
+                    .all(|c| !within(c) || plain(c) || hill(c))
+                {
+                    light[self.at(x, y)] = terrain::lit(
+                        (high(x + 1, y) - high(x - 1, y)) / 2.0,
+                        (high(x, y + 1) - high(x, y - 1)) / 2.0,
+                    );
+                }
+            }
+        }
         let mut kind = self.ground.clone();
         for y in 0..n {
             for x in 0..n {
-                if !around(x, y).into_iter().all(plain) {
+                let on_hill = |c: (i32, i32)| {
+                    within(c) && self.corners(c.0, c.1).iter().any(|&i| light[i] != 0)
+                };
+                if !around(x, y).into_iter().all(|c| plain(c) && !on_hill(c)) {
                     kind[self.at(x, y)] = Ground::Clear;
                 }
             }
@@ -959,11 +1006,59 @@ impl Field {
                 depth[self.at(x, y)] = u8::from(wet(1)) + u8::from(wet(3) && !shoal);
             }
         }
-        Shades { kind, tone, depth }
+        // The feet of hills are of the middle tone.
+        for y in 0..n - 1 {
+            for x in 0..n - 1 {
+                let c = self.corners(x, y);
+                if c.iter().any(|&i| light[i] != 0) {
+                    for i in c {
+                        tone[i] = 1;
+                    }
+                }
+            }
+        }
+        Shades {
+            kind,
+            tone,
+            depth,
+            light,
+        }
     }
 
-    /// The tile and level of a cell.
-    fn tile(&self, shades: &Shades, x: i32, y: i32) -> (i32, u8) {
+    /// The slope shape of a cell.
+    fn shape(&self, x: i32, y: i32) -> usize {
+        let h = self.corners(x, y).map(|i| self.heights[i]);
+        let low = *h.iter().min().unwrap_or(&0);
+        CORNERS
+            .iter()
+            .position(|s| *s == h.map(|v| v - low))
+            .unwrap_or(0)
+    }
+
+    /// The hill cell to draw at a place, if it is one.
+    fn bank(&self, shades: &Shades, x: i32, y: i32) -> Option<Bank> {
+        let c = self.corners(x, y);
+        let light = c.map(|i| shades.light[i]);
+        let shape = self.shape(x, y);
+        let plain = shape > 0
+            || self.open(x, y)
+                && self.ground[c[0]] != Ground::Pave
+                && !self.ends.iter().any(|e| (e.0, e.1) == (x, y));
+        (plain && (shape > 0 || light != [0; 4])).then_some((CORNERS[shape], light))
+    }
+
+    /// The tile and level of a cell; `banks` are those of its theater.
+    fn tile(&self, shades: &Shades, banks: &[Bank], x: i32, y: i32) -> (i32, u8) {
+        if let Some(i) = self
+            .bank(shades, x, y)
+            .and_then(|b| banks.iter().position(|a| *a == b))
+        {
+            let low = self.corners(x, y).map(|i| self.heights[i]);
+            return (
+                terrain::first_bank() + i as i32,
+                *low.iter().min().unwrap_or(&0),
+            );
+        }
         let three =
             |l: &[u8], c: [usize; 4]| c.iter().rev().fold(0, |n, &i| 3 * n + i32::from(l[i]));
         let c = self.corners(x, y);
@@ -1043,10 +1138,11 @@ impl Field {
         let (w, h) = plan.size;
         let mut records = Vec::new();
         let shades = self.shades();
+        let banks = banks(plan.theater);
         for y in 0..self.side - 1 {
             for x in 0..self.side - 1 {
                 if plan.legal(x, y) {
-                    let (tile, level) = self.tile(&shades, x, y);
+                    let (tile, level) = self.tile(&shades, &banks, x, y);
                     records.push(Record {
                         x: x as u16,
                         y: y as u16,

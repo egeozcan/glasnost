@@ -739,7 +739,7 @@ fn jobs() -> Vec<Job> {
         let archive = format!("{}.mix", c.to_lowercase());
         let a = archive.clone();
         add(Box::new(move || {
-            let mut out: Vec<Item> = terrain::tiles(th)
+            let mut out: Vec<Item> = terrain::tiles(th, &maps::banks(th))
                 .into_iter()
                 .map(|(n, b)| (a.clone(), n, b))
                 .collect();
@@ -769,11 +769,14 @@ fn jobs() -> Vec<Job> {
     add(Box::new(move || {
         THEATERS_INI
             .iter()
-            .map(|n| {
+            .zip(THEATER_NAMES)
+            .map(|(n, (th, _, _))| {
+                let banks = maps::banks(th);
+                let slopes = banks.iter().filter(|b| b.0 != [0; 4]).count();
                 (
                     "local.mix".to_owned(),
                     (*n).to_owned(),
-                    terrain::theater_ini().into_bytes(),
+                    terrain::theater_ini((slopes, banks.len() - slopes)).into_bytes(),
                 )
             })
             .collect()

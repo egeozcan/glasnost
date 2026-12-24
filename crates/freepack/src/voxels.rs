@@ -321,11 +321,35 @@ fn limb(model: &Model, number: usize) -> Option<Limb> {
                 // Bright metal stays in its own hue, or it would speckle.
                 None => {
                     // Bare edges of plate shine; the faces beside them do not.
-                    let glint = 1.0 + 0.70 * m.metal * worn * nn.2.max(0.2);
+                    // The upper rim of a plate catches the sun as a hard line.
+                    let drop = |dx: i32, dy: i32| {
+                        (0..3).all(|k| !solid(x + dx, y + dy, z - k))
+                            && solid(x - 2 * dx, y - 2 * dy, z)
+                    };
+                    let rim = m.metal > 0.3
+                        && (1..4).all(|k| !solid(x, y, z + k))
+                        && [(1, 0), (-1, 0), (0, 1), (0, -1)]
+                            .iter()
+                            .any(|d| drop(d.0, d.1));
+                    if rim {
+                        voxels.push(Voxel {
+                            x: x as u8,
+                            y: y as u8,
+                            z: z as u8,
+                            color: palette::lit(
+                                m.rgb,
+                                (1.55 * tone).clamp(1.0, 2.2),
+                                0.62 * m.metal.max(0.6),
+                            ),
+                            normal: normal as u8,
+                        });
+                        continue;
+                    }
+                    let glint = 1.0 + 1.15 * m.metal * worn * nn.2.max(0.25);
                     palette::lit(
                         m.rgb,
-                        (tone * glint).min(1.62 + 0.3 * worn),
-                        (0.18 + 0.42 * m.metal) * worn,
+                        (tone * glint).min(1.62 + 0.75 * m.metal * worn),
+                        (0.18 + 0.56 * m.metal) * worn,
                     )
                 }
             }

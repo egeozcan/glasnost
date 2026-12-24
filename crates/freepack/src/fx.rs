@@ -125,7 +125,7 @@ fn blast(r: f32, frames: usize, seed: i32, heat: Heat) -> Vec<Picture> {
                         return Some(Dot::Tone(heat.0, 0.30 + 1.35 * v));
                     }
                 }
-                (glare > 0.06 + 0.55 * dots).then_some(Dot::Tone(heat.0, 0.14 + 0.36 * glare))
+                (glare > 0.42 + 0.45 * dots).then_some(Dot::Tone(heat.0, 0.18 + 0.40 * glare))
             });
             p.paste(&cloud, 0, 0);
             // Splinters burn at the tip and trail smoke, and drop as they
@@ -436,7 +436,8 @@ fn acid(r: f32, frames: usize, seed: i32) -> Vec<Picture> {
                     // Swirls of light in it, darker where it runs thin.
                     let swirl = wisps(x + 9.0 * t, y * 2.0 + 90.0, 5.0 + r * 0.14, seed + 5) - 0.5;
                     return Some(Dot::Juice(
-                        0.48 + 0.75 * pool.min(0.6) + 0.26 * swirl - 0.22 * dry,
+                        // A dark rim, a bright body, white where it gleams.
+                        0.16 + 1.05 * pool.min(0.6) + 0.80 * swirl - 0.18 * dry,
                     ));
                 }
                 // Vapour, thin enough to see through.
