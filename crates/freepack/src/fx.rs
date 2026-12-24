@@ -170,7 +170,7 @@ fn flash(r: f32, frames: usize, ramp: Ramp, lamp: u8, seed: i32) -> Vec<Picture>
         .map(|f| {
             let t = f as f32 / frames as f32;
             // It leaps out at once, then hollows and tears apart.
-            let k = r * [0.62, 1.02, 1.10, 1.02, 0.92][f.min(4)];
+            let k = r * [0.80, 1.12, 0.94, 0.74, 0.55][f.min(4)];
             let mut p = paint(s, s, |x, y| {
                 let d = (x * x + y * y).sqrt().max(0.01);
                 let (c, z) = (x / d, y / d);
@@ -573,7 +573,8 @@ fn smoke(r: f32, frames: usize, ramp: Ramp, base: f32, seed: i32) -> Vec<Picture
                             r * 0.5 * (q(5) - 0.5),
                         ),
                         r: r * (0.17 + 0.30 * g.sqrt()) * (0.7 + 0.6 * q(3)),
-                        heat: -1.0,
+                        // Each breath is born in fire and cools at once.
+                        heat: 0.95 - 5.5 * g,
                     })
                 })
                 .collect();

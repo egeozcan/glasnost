@@ -179,6 +179,30 @@ fn limb(model: &Model, number: usize) -> Option<Limb> {
             }
         }
     }
+    // On a curve the steps of the grid would each catch another light. The
+    // skin takes the mean direction of what lies about it, so that a curve is
+    // shaded as one.
+    let steps = facing.clone();
+    for (x, y, z, _, _, nn, normal, ..) in &mut skin {
+        let mut sum = V(0.0, 0.0, 0.0);
+        for (dx, dy, dz) in ball(3) {
+            let (a, b, c) = (*x + dx, *y + dy, *z + dz);
+            if solid(a, b, c) {
+                let o = steps[at(a, b, c)];
+                sum = sum + o.times((o.dot(*nn) - 0.45).max(0.0));
+            }
+        }
+        if sum.len() > 1e-3 {
+            *nn = sum.unit();
+            facing[at(*x, *y, *z)] = *nn;
+            *normal = normals
+                .iter()
+                .enumerate()
+                .map(|(i, t)| (i, t[0] * nn.0 + t[1] * nn.1 + t[2] * nn.2))
+                .fold((0, f32::MIN), |b, v| if v.1 > b.1 { v } else { b })
+                .0;
+        }
+    }
     // Marks smaller than a pixel would only flicker: each voxel takes the
     // tone of its neighbours of the same stuff that lie the same way.
     let mut mark = vec![(f32::NAN, 0.0f32, [0.0f32; 3]); full.len()];
@@ -293,7 +317,15 @@ fn limb(model: &Model, number: usize) -> Option<Limb> {
                     palette::nearest([0, 1, 2].map(|i| m.rgb[i] * tone * (1.0 - w) + l[i] * w))
                 }
                 // Bright metal stays in its own hue, or it would speckle.
-                None => palette::lit(m.rgb, tone.min(1.55), (0.16 + 0.34 * m.metal) * worn),
+                None => {
+                    // Bare edges of plate shine; the faces beside them do not.
+                    let glint = 1.0 + 0.45 * m.metal * worn * nn.2.max(0.2);
+                    palette::lit(
+                        m.rgb,
+                        (tone * glint).min(1.75),
+                        (0.18 + 0.42 * m.metal) * worn,
+                    )
+                }
             }
         };
         voxels.push(Voxel {

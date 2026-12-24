@@ -1705,11 +1705,11 @@ fn vehicle_shot(id: &str, style: Style, role: usize) -> Shot {
         "MEBARGE" => (-0.62, 0.06, 1.10),
         "MEKEEL" => (0.60, 0.16, 1.00),
         "MESPIRE" => (0.50, -0.02, 1.12),
-        "KIWORKS" => (0.72, 0.0, 1.06),
+        "KIWORKS" => (0.72, -0.02, 1.16),
         "KIHAUL" => (0.60, 0.16, 1.04),
         "KIRIVET" => (0.78, 0.06, 1.06),
         "KIANVIL" => (0.46, -0.005, 1.14),
-        "KIRATTLE" => (0.66, 0.0, 1.10),
+        "KIRATTLE" => (0.58, -0.02, 1.24),
         "KITHUMP" => (-0.50, 0.12, 0.96),
         "KICRATE" => (-0.60, 0.04, 1.24),
         "KITUG" => (1.05, 0.10, 1.04),
@@ -2161,19 +2161,170 @@ fn close_up(role: &Role, style: Style, shot: &mut Shot) -> Option<Star> {
             shot.sky = Sky::Night;
             shot.off = 1.2;
         }
+        (Role::Refinery, Style::Meridian) => {
+            // A round lock stands open on a hoard of ore.
+            let steel = mat(0.46, 0.51, 0.57).metal(1.0);
+            let hub = |x: f32| V(x, 0.0, 1.0);
+            let round = |r: f32, a: f32| V(0.0, r * a.cos(), r * a.sin());
+            m.rod(hub(-0.75), hub(-0.45), 1.02, iron.dim(0.35));
+            ring(
+                &mut m,
+                hub(0.0),
+                (V(0.0, 1.0, 0.0), V(0.0, 0.0, 1.0)),
+                1.06,
+                0.20,
+                steel,
+            );
+            ring(
+                &mut m,
+                hub(0.19),
+                (V(0.0, 1.0, 0.0), V(0.0, 0.0, 1.0)),
+                1.04,
+                0.085,
+                HOUSE,
+            );
+            ring(
+                &mut m,
+                hub(0.10),
+                (V(0.0, 1.0, 0.0), V(0.0, 0.0, 1.0)),
+                0.86,
+                0.035,
+                glow(0.35, 1.0, 0.95),
+            );
+            for i in 0..12 {
+                let at = hub(0.16) + round(1.19, i as f32 * TAU / 12.0);
+                m.ball(at, V(0.075, 0.075, 0.075), iron);
+            }
+            crystals(&mut m, V(0.25, -0.05, 0.25), 1.60, ORE.dim(1.25), 9);
+            crystals(&mut m, V(0.45, 0.40, 0.05), 1.0, ORE.dim(1.25), 4);
+            // The hoard shines from within.
+            m.ball(
+                V(-0.42, -0.1, 0.75),
+                V(0.06, 0.62, 0.62),
+                glow(1.0, 0.72, 0.25),
+            );
+            // Its door, swung aside.
+            m.rod(
+                V(0.62, 1.30, 1.0),
+                V(0.78, 1.36, 1.0),
+                0.86,
+                steel.with(Pattern::Hull(0.40)),
+            );
+            m.rod(V(0.76, 1.355, 1.0), V(0.86, 1.39, 1.0), 0.30, HOUSE);
+            (shot.bearing, shot.height, shot.tight) = (0.20, 0.0, 1.06);
+            shot.focus = Some((V(-0.1, -0.95, 0.10), V(0.2, 1.10, 1.95)));
+            shot.sky = Sky::Storm;
+            shot.off = 1.2;
+            shot.blasts.clear();
+        }
+        (Role::Refinery, Style::Choir) => {
+            // One great retort, and what drips from its beak.
+            let copper = mat(0.56, 0.29, 0.15).metal(1.0);
+            let sap = glow(0.45, 1.0, 0.30);
+            m.ball(V(0.0, -0.35, 1.15), V(0.68, 0.68, 0.66), copper);
+            for k in [-0.24, 0.24] {
+                m.rod(
+                    V(0.0, -0.35, 1.13 + k),
+                    V(0.0, -0.35, 1.19 + k),
+                    0.665,
+                    gold.dim(0.8),
+                );
+            }
+            m.rod(V(0.0, -0.35, 1.05), V(0.0, -0.35, 1.25), 0.70, HOUSE);
+            limb(
+                &mut m,
+                &[
+                    V(0.0, -0.30, 1.70),
+                    V(0.05, 0.10, 2.02),
+                    V(0.10, 0.62, 1.72),
+                    V(0.12, 0.98, 1.10),
+                ],
+                0.34,
+                0.12,
+                copper,
+            );
+            m.rod(V(0.12, 0.98, 0.98), V(0.12, 0.98, 1.10), 0.16, gold);
+            m.rod(V(0.12, 0.98, 0.62), V(0.12, 0.98, 1.0), 0.055, sap);
+            m.ball(V(0.12, 0.98, 0.34), V(0.36, 0.36, 0.34), sap);
+            m.rod(V(0.12, 0.98, 0.30), V(0.12, 0.98, 0.36), 0.375, gold);
+            m.cone(V(0.0, -0.35, 0.0), V(0.0, -0.35, 0.60), 0.50, 0.40, iron);
+            m.ball(V(0.42, -0.30, 0.42), V(0.20, 0.20, 0.20), fire);
+            (shot.bearing, shot.height, shot.tight) = (0.28, 0.0, 1.06);
+            shot.focus = Some((V(-0.2, -0.90, 0.25), V(0.2, 1.20, 2.05)));
+            shot.sky = Sky::Vault;
+            shot.off = 1.2;
+            shot.blasts.clear();
+        }
+        (Role::Dock, Style::Kiln) => {
+            // The hook of the great crane, as big as a boat, with the
+            // chain that carries it.
+            let dark = iron.dim(1.35);
+            let y = |y: f32, z: f32| V(0.0, y, z);
+            for q in [-0.30, 0.30] {
+                m.rod(y(q, 2.0), y(q * 0.8, 4.2), 0.045, dark);
+                m.rod(y(q * 0.4, 2.0), y(q * 0.3, 4.2), 0.045, dark);
+            }
+            // The block with its two wheels.
+            m.slab(V(-0.20, -0.52, 1.52), V(0.40, 1.04, 0.62), HOUSE);
+            m.slab(V(-0.215, -0.54, 1.46), V(0.43, 1.08, 0.14), HAZARD);
+            m.rod(V(-0.26, 0.0, 1.86), V(0.26, 0.0, 1.86), 0.26, dark);
+            m.rod(V(-0.29, 0.0, 1.86), V(0.29, 0.0, 1.86), 0.10, gold);
+            m.rod(y(0.0, 1.10), y(0.0, 1.50), 0.13, dark);
+            m.rod(y(0.0, 1.22), y(0.0, 1.32), 0.20, gold);
+            limb(
+                &mut m,
+                &[
+                    y(0.0, 1.12),
+                    y(0.05, 0.92),
+                    y(0.30, 0.70),
+                    y(0.38, 0.42),
+                    y(0.22, 0.14),
+                    y(-0.08, 0.05),
+                    y(-0.36, 0.16),
+                    y(-0.47, 0.42),
+                ],
+                0.20,
+                0.12,
+                iron.dim(1.7),
+            );
+            m.cone(y(-0.47, 0.42), y(-0.50, 0.68), 0.12, 0.02, iron.dim(1.7));
+            (shot.bearing, shot.height, shot.tight) = (0.42, -0.04, 1.02);
+            shot.focus = Some((V(-0.2, -0.75, 0.0), V(0.2, 0.75, 2.05)));
+            shot.floor = Floor::Water;
+            shot.sky = Sky::Inferno;
+            shot.off = 1.2;
+            shot.blasts.clear();
+        }
+        (Role::Dock, Style::Meridian) => {
+            // A ship slides out through the ring that built it.
+            m = units::craft("MEKEEL")
+                .scale(1.55)
+                .whole()
+                .at(V(0.15, 0.0, 0.0));
+            let axes = (V(0.0, 1.0, 0.0), V(0.0, 0.0, 1.0));
+            let steel = mat(0.46, 0.51, 0.57).metal(1.0);
+            ring(&mut m, V(-0.25, 0.0, 0.42), axes, 0.98, 0.13, steel);
+            ring(&mut m, V(-0.13, 0.0, 0.42), axes, 0.98, 0.060, HOUSE);
+            ring(
+                &mut m,
+                V(-0.16, 0.0, 0.42),
+                axes,
+                0.86,
+                0.030,
+                glow(0.35, 1.0, 0.95),
+            );
+            (shot.bearing, shot.height, shot.tight) = (0.42, 0.06, 1.06);
+            shot.focus = Some((V(-0.2, -0.85, 0.05), V(0.75, 0.85, 1.35)));
+            shot.floor = Floor::Water;
+            shot.sky = Sky::Dusk;
+            shot.off = 1.2;
+            shot.blasts.clear();
+        }
         // Harbours and landing places, seen for themselves.
         (Role::Dock | Role::Pad, _) => {
             m = role.model(style, 0.1);
             let (at, box_) = match (role, style) {
-                (Role::Dock, Style::Meridian) => {
-                    ((0.62, 0.05, 1.10), (V(0.80, 0.80, 0.2), V(2.20, 2.20, 1.7)))
-                }
-                (Role::Dock, Style::Kiln) => {
-                    ((0.60, -0.06, 1.04), (V(2.05, 0.2, 0.75), V(3.0, 2.0, 1.75)))
-                }
-                (Role::Dock, Style::Choir) => {
-                    ((0.70, 0.02, 1.0), (V(0.72, 0.72, 0.1), V(1.95, 1.95, 1.05)))
-                }
+                (Role::Dock, _) => ((0.70, 0.02, 1.0), (V(0.72, 0.72, 0.1), V(1.95, 1.95, 1.05))),
                 (_, Style::Meridian) => ((0.70, 0.17, 1.06), (V(0.1, 0.1, 0.1), V(1.8, 1.8, 1.2))),
                 (_, Style::Kiln) => ((0.62, 0.20, 1.12), (V(0.1, 0.1, 0.1), V(1.8, 1.8, 1.2))),
                 _ => ((0.70, 0.14, 1.06), (V(0.1, 0.1, 0.1), V(1.8, 1.8, 1.2))),
@@ -2185,15 +2336,15 @@ fn close_up(role: &Role, style: Style, shot: &mut Shot) -> Option<Star> {
                 // An aircraft lifts off past the camera.
                 let (who, z) = match style {
                     Style::Meridian => ("MESWIFT", 0.40),
-                    Style::Kiln => ("KIGYRO", 0.30),
+                    Style::Kiln => ("KIGYRO", 0.26),
                     Style::Choir => ("VCMOTH", 0.44),
                 };
                 let craft = units::craft(who).whole().yaw(shot.bearing - 0.55);
                 let low = craft.bounds().map_or(0.0, |b| b.0.2);
                 m.add(&craft.at(V(1.05, 1.05, z - low)));
-                let foot = if style == Style::Kiln { 0.02 } else { 0.24 };
+                let foot = if style == Style::Kiln { 0.14 } else { 0.24 };
                 shot.focus = Some((V(0.40, 0.40, foot), V(1.70, 1.70, foot + 1.02)));
-                (shot.height, shot.tight) = (0.03, 1.04);
+                (shot.height, shot.tight) = (0.03, if style == Style::Kiln { 0.80 } else { 1.04 });
                 shot.blasts.clear();
             }
             if *role == Role::Dock {
@@ -2373,6 +2524,7 @@ fn shoot(id: &str, job: &Job) -> Vec<Rgb> {
                 }
                 shot.sky = match (st, role) {
                     (Style::Meridian, Role::Dock) => Sky::Dawn,
+                    (Style::Meridian, Role::Depot) => Sky::Dusk,
                     (Style::Meridian, _) => Sky::Night,
                     (Style::Kiln, Role::Depot) => Sky::Dawn,
                     (Style::Kiln, Role::Dock) => Sky::Dusk,

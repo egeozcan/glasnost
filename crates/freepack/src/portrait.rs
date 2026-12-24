@@ -246,7 +246,7 @@ impl Flesh {
         let q = if glam {
             V(p.0, p.1, p.2 - 0.16 * (w.1 + 0.05))
         } else {
-            V(p.0, p.1, p.2 + 1.1 * s * p.1 * p.1)
+            V(p.0, p.1, p.2 + 0.45 * s * p.1 * p.1)
         };
         // Shut it is one hard line; a shout bares clenched teeth.
         let open = if self.shout > 0.25 {
@@ -496,9 +496,10 @@ impl Flesh {
                     let d = V(d.0 / r.0, d.1 / r.1, d.2 / r.2);
                     (-1.6 * d.dot(d)).exp()
                 };
-                let soft = if self.glamour { 0.45 } else { 0.80 };
+                let soft = if self.glamour { 0.24 } else { 0.72 };
                 let shade = 0.62 * blob(V(0.60, 0.25, 0.06), V(0.30, 0.20, 0.13))
-                    + 0.58 * blob(V(0.36, 0.42, -0.42), V(0.40, 0.15, 0.17))
+                    + if self.glamour { 0.22 } else { 0.42 }
+                        * blob(V(0.36, 0.42, -0.42), V(0.40, 0.15, 0.17))
                     + 0.50 * blob(V(0.72, 0.0, -0.335), V(0.20, 0.14, 0.05))
                     + 0.55 * blob(V(0.62, 0.0, -0.60), V(0.20, 0.17, 0.045))
                     + 0.40 * blob(V(0.72, 0.15, -0.10), V(0.18, 0.05, 0.13))
@@ -523,9 +524,9 @@ impl Flesh {
             }
             Part::Lip if self.glamour => tone(
                 [
-                    self.skin[0] * 0.62,
-                    self.skin[1] * 0.32,
-                    self.skin[2] * 0.32,
+                    self.skin[0] * 0.92,
+                    self.skin[1] * 0.20,
+                    self.skin[2] * 0.22,
                 ],
                 0.12,
             ),
@@ -1068,20 +1069,22 @@ pub fn sit(id: &str) -> (Star, Look) {
                 CHROME,
                 CYAN,
             );
-            // A gun sight on a boom before one eye, from a band about the
-            // head.
-            limb(
-                &mut m,
-                &[
-                    v(0.02, 0.70, 0.12),
-                    v(0.52, 0.66, 0.10),
-                    v(0.88, 0.44, 0.06),
-                ],
-                0.050,
-                0.040,
-                GUNMETAL,
-            );
-            lens(&mut m, v(0.92, 0.27, 0.04), 0.165, CHROME, CYAN);
+            // Flying goggles pushed up over the brow, on a dark strap.
+            for q in [-1.0, 1.0] {
+                limb(
+                    &mut m,
+                    &[
+                        v(-0.10, 0.72 * q, 0.42),
+                        v(0.42, 0.60 * q, 0.60),
+                        v(0.66, 0.40 * q, 0.70),
+                    ],
+                    0.060,
+                    0.060,
+                    GUNMETAL,
+                );
+                lens(&mut m, v(0.86, 0.26 * q, 0.72), 0.185, BRASS, CYAN.dim(0.8));
+            }
+            m.rod(v(0.80, -0.10, 0.72), v(0.80, 0.10, 0.72), 0.05, BRASS);
             fist(&mut m, v(0.66, 1.16, -0.62), 1.0, RUBBER);
             look.roll = -0.17;
             look.mood = 0;
@@ -1089,15 +1092,16 @@ pub fn sit(id: &str) -> (Star, Look) {
             look.height = -0.16;
             look.blasts = &[(1.10, 0.30, 0.20, 0.55)];
             Some(Flesh {
-                skin: [0.84, 0.66, 0.56],
-                hair: [0.70, 0.52, 0.26],
-                scowl: 0.85,
+                skin: [0.74, 0.56, 0.47],
+                hair: [0.50, 0.16, 0.06],
+                scowl: 0.55,
                 glamour: true,
-                nose: 0.72,
-                build: (1.04, 0.86),
+                nose: 0.55,
+                build: (1.00, 0.92),
                 age: 0.0,
                 shout: 0.0,
-                jaw: 0.92,
+                fat: 0.30,
+                jaw: 0.74,
                 mane: 1.0,
                 hat: Hat::None,
                 iris: [0.15, 0.50, 0.75],

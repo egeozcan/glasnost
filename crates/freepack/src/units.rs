@@ -50,9 +50,9 @@ const HAZARD: Mat = mat(0.72, 0.52, 0.12).with(Pattern::Hazard(0.13));
 
 const PATINA: Mat = mat(0.18, 0.31, 0.28).with(Pattern::Hull(0.34)).metal(0.45);
 const MOSS: Mat = mat(0.09, 0.15, 0.14).with(Pattern::Hull(0.30));
-const BRASS: Mat = mat(0.56, 0.43, 0.21).metal(0.9);
+const BRASS: Mat = mat(0.45, 0.33, 0.15).metal(0.9);
 /// Oiled brass of the joints, darker than the plates they carry.
-const JOINT: Mat = mat(0.24, 0.185, 0.11).metal(0.5);
+const JOINT: Mat = mat(0.21, 0.18, 0.135).metal(0.7);
 /// Horn and bone, for points.
 const BONE: Mat = soft(0.62, 0.56, 0.38);
 const COPPER: Mat = mat(0.46, 0.25, 0.14).metal(0.8);
@@ -232,7 +232,7 @@ fn cushion(m: &mut Model, x0: f32, x1: f32, w: f32, h: f32) {
     limb(m, &line.map(|p| p + up), r * 0.92, r * 0.92, SLATE);
     let belly = V(x0 + 0.03, -w * 0.9, 0.05);
     m.slab(belly, V(x1 - x0 - nose * 0.5, 1.8 * w, h - 0.03), RUBBER);
-    // Blue fire burns in a row of lift nozzles under it.
+    // A row of lift nozzles under it.
     let n = ((x1 - x0) / 0.27) as i32;
     for s in SIDES {
         for i in 0..n {
@@ -243,14 +243,20 @@ fn cushion(m: &mut Model, x0: f32, x1: f32, w: f32, h: f32) {
                 0.082,
                 GUNMETAL,
             );
-            m.ball(V(x, w * 1.07 * s, 0.026), V(0.082, 0.062, 0.040), CYAN);
         }
-        m.ball(
-            V(x1 * 0.99, w * 0.42 * s, 0.024),
-            V(0.062, 0.080, 0.040),
+        // Its light runs along the ground as one soft line.
+        m.rod(
+            V(x0 + 0.05, w * 1.02 * s, 0.022),
+            V(x1 - nose, w * 1.02 * s, 0.022),
+            0.042,
             CYAN,
         );
-        m.ball(V(x0, w * 0.55 * s, 0.024), V(0.062, 0.080, 0.040), CYAN);
+        m.rod(
+            V(x1 - nose, w * 1.02 * s, 0.022),
+            V(x1 * 0.99, w * 0.55 * s, 0.022),
+            0.038,
+            CYAN,
+        );
     }
 }
 
@@ -548,7 +554,7 @@ fn meridian(id: &str) -> Craft {
                 let n = if way.len() > 0.6 { 3 } else { 1 };
                 for i in 0..n {
                     let t = |k: f32| e[0] + way.times((i as f32 + k) / n as f32);
-                    m.rod(t(0.26), t(0.74), 0.034, CYAN);
+                    m.rod(t(0.04), t(0.96), 0.026, CYAN);
                 }
             }
             for s in SIDES {
@@ -2142,16 +2148,24 @@ fn legs_in(
                 let lean = (x - (at[0] + at[at.len() - 1]) / 2.0) * 0.55;
                 let a = V(x, hip * s, h);
                 let knee = V(x + lean * 0.7, (hip + foot) * 0.55 * s, h * 1.42);
-                let toe = V(x + lean, foot * s, 0.03);
+                let toe = V(
+                    x + lean * if foot > 0.6 { 1.9 } else { 1.0 },
+                    foot * s,
+                    0.03,
+                );
                 // Armoured thigh, brass joints, a bright piston for a shin.
                 m.ball(a, V(r * 1.2, r * 1.2, r * 1.2), JOINT);
                 m.cone(a, knee, r * 0.95, r * 1.20, thigh);
-                m.rod(
-                    knee - V(r * 1.3, 0.0, 0.0),
-                    knee + V(r * 1.3, 0.0, 0.0),
-                    r * 1.30,
-                    JOINT,
-                );
+                if r > 0.08 {
+                    m.ball(knee, V(r * 1.36, r * 1.15, r * 1.36), thigh);
+                } else {
+                    m.rod(
+                        knee - V(r * 1.3, 0.0, 0.0),
+                        knee + V(r * 1.3, 0.0, 0.0),
+                        r * 1.30,
+                        JOINT,
+                    );
+                }
                 m.cone(knee, toe, r * 1.05, r * 0.62, shin);
                 let mid = (knee + toe).times(0.5);
                 m.rod(
@@ -2371,15 +2385,15 @@ fn choir(id: &str) -> Craft {
                 );
             }
             // The gun is its horn.
-            gun(&mut m, V(0.18, 0.0, 0.25), V(0.98, 0.0, 0.24), 0.46, 0.046);
+            gun(&mut m, V(0.18, 0.0, 0.25), V(0.98, 0.0, 0.24), 0.32, 0.034);
             return walker(
                 m,
                 legs_in(
                     &[-0.40, -0.12, 0.16],
                     0.13,
-                    0.52,
-                    0.13,
-                    0.036,
+                    0.64,
+                    0.19,
+                    0.030,
                     [JOINT, GUNMETAL],
                 ),
                 None,
@@ -2401,7 +2415,7 @@ fn choir(id: &str) -> Craft {
             // One broad band of the owner's paint over the back.
             // Slices through the shell, a little proud of it.
             for (x, k) in [(-0.29, 0.80), (0.15, 0.890)] {
-                m.ball(V(x, 0.0, 0.325), V(0.075, 0.525 * k, 0.178 * k), HOUSE);
+                m.ball(V(x, 0.0, 0.325), V(0.105, 0.525 * k, 0.182 * k), HOUSE);
             }
             for s in SIDES {
                 eye(&mut m, V(0.42, 0.11 * s, 0.33), X, 0.046);
@@ -2454,7 +2468,7 @@ fn choir(id: &str) -> Craft {
             return walker(
                 m,
                 // Four pillars, thick as gun barrels.
-                legs_in(&[-0.36, 0.14], 0.42, 0.70, 0.27, 0.112, [MOSS, JOINT]),
+                legs_in(&[-0.36, 0.14], 0.46, 0.76, 0.22, 0.092, [PATINA, GUNMETAL]),
                 Some(t),
             );
         }

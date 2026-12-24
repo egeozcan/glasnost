@@ -474,7 +474,7 @@ fn figure(id: &str, pose: Pose) -> Model {
                 );
             }
             g.ball(v(0.02, 0.0, 0.92), 0.088, SKIN);
-            g.ball(v(-0.02, 0.0, 0.955), 0.096, soft(0.78, 0.58, 0.26));
+            g.ball(v(-0.02, 0.0, 0.955), 0.096, soft(0.52, 0.18, 0.08));
             for i in 0..9 {
                 let a = -0.4 + i as f32 * 0.49;
                 g.ball(
@@ -523,13 +523,13 @@ fn figure(id: &str, pose: Pose) -> Model {
             g.rod(v(0.02, 0.0, 0.60), v(0.02, 0.0, 0.76), 0.160, IRON);
             pot(&mut g, IRON, Some(EMBER));
             g.arms(0.060, CANVAS, SOOT);
-            // Steeper than the viewer looks down, it never points straight away.
-            let up = if aiming { 0.20 } else { 1.05 };
+            // Nearly level, it never points straight at the viewer.
+            let up = if aiming { 0.20 } else { 0.16 };
             // On the march it lies aslant, so that it shows from every side.
             let (side, c) = if aiming {
                 (0.0, v(-0.02, -0.20, 0.90))
             } else {
-                (0.62, v(-0.04, -0.06, 0.92))
+                (0.34, v(-0.02, -0.17, 0.90))
             };
             let d = v(1.0, side, up).unit();
             g.rod(c - d.times(0.52), c + d.times(0.46), 0.100, STEEL);
@@ -1033,7 +1033,7 @@ fn helmet(g: &mut Rig<'_>, m: Mat, visor: Mat) {
 fn pot(g: &mut Rig<'_>, m: Mat, eyes: Option<Mat>) {
     g.ball(V(0.012, 0.0, 0.905), 0.088, SKIN);
     g.cone(V(0.0, 0.0, 0.935), V(-0.005, 0.0, 1.03), 0.112, 0.070, m);
-    g.cone(V(0.005, 0.0, 0.920), V(0.005, 0.0, 0.945), 0.160, 0.120, m);
+    g.cone(V(0.005, 0.0, 0.920), V(0.005, 0.0, 0.945), 0.138, 0.114, m);
     g.ball(V(0.055, 0.0, 0.865), 0.050, HIDE);
     if let Some(e) = eyes {
         for s in [-1.0, 1.0] {

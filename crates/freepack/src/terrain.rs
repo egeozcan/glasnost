@@ -268,7 +268,7 @@ impl Theater {
                 let c = scale(
                     [0.50, 0.49, 0.46],
                     slab * (1.0 + 0.34 * g + 0.30 * own(3, 0))
-                        * (0.35 + 0.65 * worn_slab(u, v, 2.0, k)),
+                        * (0.60 + 0.40 * worn_slab(u, v, 2.0, k)),
                 );
                 street(c, u, v, k)
             }
@@ -570,7 +570,7 @@ fn slabs(u: f32, v: f32, n: i32, w: f32) -> f32 {
     let joint = |x: f32| x.rem_euclid(1.0) < w * n as f32;
     if joint(a) || joint(b) {
         // Some joints are packed with dust and hardly show.
-        0.78 + 0.17 * noise(a as i32 * 3 + 1, b as i32 * 3 + 2, 6)
+        0.84 + 0.13 * noise(a as i32 * 3 + 1, b as i32 * 3 + 2, 6)
     } else {
         0.95 + 0.10 * noise(a as i32, b as i32, 5)
     }
