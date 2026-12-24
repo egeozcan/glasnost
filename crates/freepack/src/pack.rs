@@ -66,6 +66,19 @@ fn moving(views: &[Picture]) -> Vec<Picture> {
         .collect()
 }
 
+/// `whole` without what moves: where a moving part leaves its place, the
+/// still picture must not show it.
+fn still(whole: &Picture, parts: &[Picture], views: &[Picture]) -> Picture {
+    let mut p = whole.clone();
+    for (i, c) in p.px.iter_mut().enumerate() {
+        let moves = parts.iter().any(|v| v.px[i] != 0);
+        if moves && views.iter().any(|v| v.px[i] == 0) {
+            *c = 0;
+        }
+    }
+    p
+}
+
 /// Whether any picture shows anything.
 fn shows(v: &[Picture]) -> bool {
     v.iter()
@@ -539,18 +552,24 @@ fn building(
     let [hurt, hurt_shadow] = wreck(&lens, &at_rest, size, 0.54, seed, name);
     let [gone, gone_shadow] = wreck(&lens, &at_rest, size, 0.76, seed, name);
     let shadow = lens.shadow(&at_rest);
-    let sprite = sprite::shp_shadowed(
-        vec![whole.clone(), hurt, whole, gone],
-        vec![shadow.clone(), hurt_shadow, shadow, gone_shadow],
-    );
     let ar = |n: String, b: Vec<u8>| ("conquer.mix".to_owned(), n, b);
-    let mut out = vec![ar(format!("{name}.SHP"), sprite)];
     let views: Vec<Picture> = (0..PHASES)
         .map(|i| lens.body(&model(i as f32 / PHASES as f32)))
         .collect();
     let parts = moving(&views);
+    let whole = still(&whole, &parts, &views);
+    let sprite = sprite::shp_shadowed(
+        vec![whole.clone(), hurt, whole, gone],
+        vec![shadow.clone(), hurt_shadow, shadow, gone_shadow],
+    );
+    let mut out = vec![ar(format!("{name}.SHP"), sprite)];
+    // What moves on it stands where it stands.
+    let foot = (0..lens.h)
+        .rev()
+        .find(|&y| (0..lens.w).any(|x| views[0].get(x, y) != 0))
+        .unwrap_or(0);
     if shows(&parts) {
-        out.push(ar(format!("{name}A.SHP"), sprite::shp(&parts)));
+        out.push(ar(format!("{name}A.SHP"), sprite::shp_from(&parts, foot)));
     } else {
         // A still building keeps an empty sprite for its setting.
         out.push(ar(
@@ -567,7 +586,10 @@ fn building(
             } else {
                 vec![Picture::new(8, 8)]
             };
-            out.push(ar(format!("{name}{k}{end}.SHP"), sprite::shp(&v)));
+            out.push(ar(
+                format!("{name}{k}{end}.SHP"),
+                sprite::shp_from(&v, foot),
+            ));
         }
     };
     // Its lamps and fires light the ground.
@@ -589,7 +611,7 @@ fn building(
         // Damaged, its machines stand still and it burns.
         let at = lens.wound(&mut at_rest.clone(), HURT, seed);
         let blaze = fx::blaze((lens.w, lens.h), &at, PHASES, seed);
-        out.push(ar(format!("{name}AD.SHP"), sprite::shp(&blaze)));
+        out.push(ar(format!("{name}AD.SHP"), sprite::shp_from(&blaze, foot)));
         let reek = |veil| fx::reek((lens.w, lens.h), &at, PHASES, seed, veil);
         layers(&reek, "D", &mut out);
         const N: usize = 20;

@@ -115,7 +115,8 @@ pub fn craft(id: &str) -> Craft {
     let tone = match id {
         "MEVIGIL" => 0.92,
         "MEHALO" => 1.0,
-        "MELENS" | "MEBARGE" => 1.22,
+        "MELENS" | "MEBARGE" | "MEKEEL" => 1.22,
+        "MESPIRE" => 1.14,
         "MESKIFF" => 1.12,
         "VCTHORN" => 0.96,
         "VCBEHEM" => 1.04,
@@ -322,7 +323,7 @@ fn cushion(m: &mut Model, x0: f32, x1: f32, w: f32, h: f32) {
                 GUNMETAL,
             );
         }
-        // Its light: lamps set apart in a dim tube, each fading at its ends.
+        // Its light: one long lamp in a dim tube, fading at its ends.
         let run = [
             V(x0 + 0.05, w * 1.02 * s, 0.022),
             V(x1 - nose, w * 1.02 * s, 0.022),
@@ -330,12 +331,8 @@ fn cushion(m: &mut Model, x0: f32, x1: f32, w: f32, h: f32) {
         ];
         for (a, b) in [(run[0], run[1]), (run[1], run[2])] {
             m.rod(a, b, 0.026, SPILL);
-            let d = b - a;
-            let n = (d.len() / 0.24).round().max(1.0) as i32;
-            for i in 0..n {
-                let at = |k: f32| a + d.times((i as f32 + k) / n as f32);
-                m.rod(at(0.28), at(0.72), 0.032, CYAN);
-            }
+            let at = |k: f32| a + (b - a).times(k);
+            m.rod(at(0.14), at(0.86), 0.034, CYAN);
         }
     }
 }
@@ -929,6 +926,13 @@ fn meridian(id: &str) -> Craft {
                     0.028,
                     HOUSE,
                 );
+                // The lift lamps of the Compact, all along the waterline.
+                m.rod(
+                    V(-0.80, 0.222 * s, 0.085),
+                    V(0.30, 0.222 * s, 0.085),
+                    0.024,
+                    CYAN,
+                );
                 // Foam: a wave parted by the bow, dying along the side.
                 limb(
                     &mut m,
@@ -986,6 +990,12 @@ fn meridian(id: &str) -> Craft {
                 let mut h = Model::new();
                 hull(&mut h, -0.92, 0.98, 0.125, 0.19, GREY);
                 hull(&mut h, -0.93, 0.99, 0.135, 0.07, RUBBER);
+                h.rod(
+                    V(-0.84, 0.138 * s, 0.080),
+                    V(0.42, 0.138 * s, 0.080),
+                    0.024,
+                    CYAN,
+                );
                 m.add(&h.at(V(0.0, 0.225 * s, 0.0)));
                 limb(
                     &mut m,
@@ -1342,16 +1352,18 @@ fn stack(m: &mut Model, x: f32, y: f32, z: f32, h: f32, r: f32) {
 fn firebox(m: &mut Model, c: V, w: f32, h: f32, side: f32) {
     if side == 0.0 {
         m.slab(V(c.0 - 0.012, c.1 - w / 2.0, c.2), V(0.024, w, h), EMBER);
-        for i in 0..4 {
-            let y = c.1 - w / 2.0 + w * (i as f32 + 0.5) / 4.0;
-            m.slab(V(c.0 - 0.022, y - 0.011, c.2), V(0.044, 0.022, h), GUNMETAL);
-        }
+        m.slab(
+            V(c.0 - 0.026, c.1 - 0.024, c.2),
+            V(0.052, 0.048, h),
+            GUNMETAL,
+        );
     } else {
         m.slab(V(c.0 - w / 2.0, c.1 - 0.012, c.2), V(w, 0.024, h), EMBER);
-        for i in 0..4 {
-            let x = c.0 - w / 2.0 + w * (i as f32 + 0.5) / 4.0;
-            m.slab(V(x - 0.011, c.1 - 0.022, c.2), V(0.022, 0.044, h), GUNMETAL);
-        }
+        m.slab(
+            V(c.0 - 0.024, c.1 - 0.026, c.2),
+            V(0.048, 0.052, h),
+            GUNMETAL,
+        );
     }
 }
 
@@ -1667,10 +1679,12 @@ fn kiln(id: &str) -> Craft {
                     [0.05, 0.05, 0.0, 0.0],
                     HOUSE,
                 );
-                m.slab(
-                    V(-0.52, 0.24 * s - 0.08, 0.215),
-                    V(0.62, 0.16, 0.028),
-                    OXIDE,
+                // Rolled tarpaulins over the tracks.
+                m.rod(
+                    V(-0.52, 0.255 * s, 0.245),
+                    V(0.08, 0.255 * s, 0.245),
+                    0.058,
+                    CANVAS.dim(1.25),
                 );
                 lamp(&mut m, V(0.55, 0.10 * s, 0.24));
             }
@@ -2533,6 +2547,7 @@ fn choir(id: &str) -> Craft {
             // Two wing cases with a brass seam between them.
             for s in SIDES {
                 m.ball(V(-0.19, 0.085 * s, 0.18), V(0.42, 0.165, 0.135), HOUSE);
+                m.ball(V(-0.42, 0.085 * s, 0.18), V(0.20, 0.158, 0.128), PATINA);
             }
             m.rod(V(-0.52, 0.0, 0.20), V(0.08, 0.0, 0.29), 0.026, BRASS);
             // Dark hoops hold the cases down, with bolts along them.
@@ -2570,8 +2585,16 @@ fn choir(id: &str) -> Craft {
                     COPPER,
                 );
             }
-            // The gun is its horn.
-            gun(&mut m, V(0.18, 0.0, 0.25), V(0.98, 0.0, 0.24), 0.32, 0.034);
+            // The gun sits on its shoulders in a ball mount.
+            m.ball(V(0.02, 0.0, 0.315), V(0.13, 0.115, 0.085), PATINA);
+            m.rod(V(0.02, 0.0, 0.29), V(0.02, 0.0, 0.31), 0.135, BRASS);
+            gun(
+                &mut m,
+                V(0.08, 0.0, 0.345),
+                V(0.88, 0.0, 0.365),
+                0.32,
+                0.046,
+            );
             return walker(
                 m,
                 legs_in(
@@ -2580,7 +2603,7 @@ fn choir(id: &str) -> Craft {
                     0.50,
                     0.19,
                     0.038,
-                    [BONE, GUNMETAL, BONE],
+                    [COPPER, BRASS, COPPER],
                 ),
                 None,
             );
@@ -2730,7 +2753,7 @@ fn choir(id: &str) -> Craft {
                     0.44,
                     0.26,
                     0.050,
-                    [PALE, GUNMETAL, PALE],
+                    [PATINA, COPPER, PATINA],
                 ),
                 Some(t),
             );
@@ -3158,7 +3181,7 @@ fn choir(id: &str) -> Craft {
                         },
                     );
                 }
-                m.rod(root, V(0.08, 0.69 * s, 0.285), 0.026, BRASS);
+                m.rod(root, V(0.08, 0.69 * s, 0.285), 0.036, PALE);
                 jet(
                     &mut m,
                     V(-0.06, 0.13 * s, 0.10),

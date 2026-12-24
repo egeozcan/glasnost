@@ -95,7 +95,7 @@ fn blast(r: f32, frames: usize, seed: i32, heat: Heat) -> Vec<Picture> {
                     // The first is the heart of the fire.
                     let d = if i == 0 { 0.0 } else { 0.22 + 0.55 * q(2) };
                     let (x, y) = (a.cos() * d, a.sin() * d);
-                    let rise = (0.20 + 0.75 * q(5)) * g * g;
+                    let rise = (0.25 + 1.15 * q(5)) * g * g;
                     let r0 = if i == 0 { 0.52 } else { 0.24 + 0.20 * q(3) };
                     Puff {
                         at: V(
@@ -236,12 +236,12 @@ fn chips((ramp, base, lamp): (Ramp, f32, u8), n: i32, frames: usize, seed: i32) 
                 .map(|i| {
                     let q = |k: i32| noise(i, k, seed + 2);
                     let a = (i as f32 + q(4)) / 13.0 * PI;
-                    let far = 20.0 * out * (0.25 + 0.75 * q(1));
+                    let far = 25.0 * out * (0.20 + 0.80 * q(1));
                     // Tall jets in the middle, a low skirt at the sides.
                     let up = a.sin() * far * (0.9 + 0.7 * q(5));
                     Puff {
                         at: V(a.cos() * far, 9.0 - up + 5.0 * t * t, 6.0 * (q(6) - 0.5)),
-                        r: (2.8 + 5.2 * out) * (0.6 + 0.7 * q(3)),
+                        r: (2.4 + 3.4 * out) * (0.45 + 0.95 * q(3)),
                         // Lit from within while the strike is fresh.
                         heat: 1.15 - 3.4 * t - 0.5 * q(7),
                     }
@@ -714,13 +714,17 @@ pub fn plume(
             )
         })
         .collect();
-    let reach = ((rise + 24.0) * strength) as i32 + 4;
-    let wide = (30.0 * strength) as i32 + 4;
-    for py in y.floor() as i32 - reach..=y.floor() as i32 + 8 {
-        for px in x.floor() as i32 - wide..=x.floor() as i32 + 2 * wide {
+    let reach = ((rise + 32.0) * strength) as i32 + 8;
+    let wide = (34.0 * strength) as i32 + 8;
+    for py in y.floor() as i32 - reach..=y.floor() as i32 + 12 {
+        for px in x.floor() as i32 - wide..=x.floor() as i32 + 2 * wide + 12 {
             let (mut all, mut lit, mut age) = (0.0f32, 0.0f32, 0.0f32);
+            // The trail winds more the higher it is.
+            let climb = (py as f32 - y) / (rise * strength) + t;
+            let high = ((y - py as f32) / (rise * strength)).clamp(0.0, 1.2);
+            let sway = 26.0 * strength * high * (noise_loop(40.0, climb * 4.0, 4, seed + 2) - 0.5);
             for &(cx, cy, r, a) in &puffs {
-                let (dx, dy) = (px as f32 + 0.5 - cx, py as f32 + 0.5 - cy);
+                let (dx, dy) = (px as f32 + 0.5 - cx - sway, py as f32 + 0.5 - cy);
                 let d = 1.0 - (dx * dx + dy * dy) / (r * r);
                 if d > 0.0 {
                     // The youngest are dense, the oldest a haze.
@@ -735,16 +739,18 @@ pub fn plume(
             }
             let (lit, age) = (lit / all, age / all);
             // The holes rise with the smoke and close on themselves.
-            let climb = (py as f32 - y) / (rise * strength) + t;
             let ragged = 0.6 * noise_loop((px as f32 - x) / 5.0 + 30.0, climb * 9.0, 9, seed)
                 + 0.4 * noise_loop((px as f32 - x) / 2.4 + 30.0, climb * 18.0, 18, seed + 1);
             // It thins in an even screen toward its rim and its end.
             let grain =
                 0.35 * noise(px + 300, py + 300, seed + 9) + 0.65 * screen(px + 512, py + 512);
+            // Whole billows part from it near its end.
+            let billow = noise_loop((px as f32 - x) / 9.0 + 30.0, climb * 6.0, 6, seed + 3);
+            let torn = 0.9 * age * age * (billow - 0.30).max(0.0);
             let least = if veil {
-                0.05 + (0.10 + 0.45 * age) * (0.75 * ragged + 0.25 * grain)
+                torn + 0.05 + (0.10 + 0.45 * age) * (0.75 * ragged + 0.25 * grain)
             } else {
-                0.12 + (0.28 + 1.0 * age) * (0.80 * ragged + 0.30 * grain)
+                torn + 0.12 + (0.28 + 1.0 * age) * (0.80 * ragged + 0.30 * grain)
             };
             if all < least {
                 continue;
@@ -1135,8 +1141,8 @@ fn billow(
             .filter_map(|&j| Some((bulge(j, x, y)? - puffs[j].at.2) / mean))
             .sum::<f32>();
         // Going, it lets more and more of the ground through all over.
-        let cover = (0.95 * deep * (0.35 + 1.3 * wisp)).min(1.0) * (1.0 - 0.45 * thin.max(0.0));
-        if heat < 0.55 && cover < 0.14 + 0.34 * screen(x.floor() as i32 + w, y.floor() as i32 + h) {
+        let cover = (0.80 * deep * (0.15 + 1.6 * wisp)).min(1.0) * (1.0 - 0.45 * thin.max(0.0));
+        if heat < 0.55 && cover < 0.10 + 0.50 * screen(x.floor() as i32 + w, y.floor() as i32 + h) {
             return None;
         }
         let rough = 4.2 / p.r;
@@ -1919,19 +1925,19 @@ fn over(under: Vec<Picture>, top: &[Picture]) -> Vec<Picture> {
 /// The frames of an animation.
 pub fn frames(name: &str) -> Vec<Picture> {
     match name {
-        "BOOMS" => blast(25.0, 13, 3, FLAME),
-        "BOOMM" => blast(34.0, 17, 12, FLAME),
-        "BOOML" => blast(58.0, 22, 25, FLAME),
+        "BOOMS" => blast(33.0, 15, 3, FLAME),
+        "BOOMM" => blast(45.0, 20, 12, FLAME),
+        "BOOML" => blast(68.0, 26, 25, FLAME),
         // The Compact's craft go up in cold light, the Choir's in sap.
         "BURSTME" => {
             let heat = Heat(Ramp::Water, Ramp::Steel, 8);
-            over(blast(32.0, 19, 31, heat), &nova(34.0, 13, 33))
+            over(blast(42.0, 21, 31, heat), &nova(44.0, 15, 33))
         }
         "BURSTVC" => {
             let heat = Heat(Ramp::Grass, Ramp::Grey, 6);
-            over(blast(28.0, 19, 44, heat), &acid(34.0, 19, 45))
+            over(blast(38.0, 21, 44, heat), &acid(42.0, 21, 45))
         }
-        "BOOMAIR" => blast(26.0, 13, 37, FLAME),
+        "BOOMAIR" => blast(34.0, 15, 37, FLAME),
         "BLAZE" => {
             let mut v = fire(13.0, 24.0, 10, 4);
             v.extend(smoke(14.0, 6, Ramp::Grey, 0.28, 6));
@@ -1941,18 +1947,18 @@ pub fn frames(name: &str) -> Vec<Picture> {
         "PIFF2" => chips((Ramp::Concrete, 0.66, 1), 13, 6, 9),
         "PIFFC" => chips((Ramp::Snow, 0.72, 8), 11, 6, 5),
         "PIFFG" => chips((Ramp::Concrete, 0.50, 6), 11, 6, 6),
-        "ZAPS" => nova(14.0, 9, 41),
-        "ZAPM" => nova(20.0, 11, 47),
-        "ZAPL" => nova(34.0, 15, 53),
-        "ZAPG" => zap(17.0, 9, Ramp::Grass, 6, 8),
-        "SPLATS" => acid(18.0, 11, 3),
-        "SPLATL" => acid(30.0, 18, 14),
-        "FLASHO" => flash(25.0, 3, Ramp::Fire, 1, 1),
-        "FLASHB" => flash(29.0, 5, Ramp::Fire, 2, 2),
-        "FLASHC" => zap(21.0, 3, Ramp::Water, 8, 1),
-        "FLASHX" => flash(26.0, 5, Ramp::Water, 8, 4),
+        "ZAPS" => nova(20.0, 11, 41),
+        "ZAPM" => nova(27.0, 13, 47),
+        "ZAPL" => nova(42.0, 17, 53),
+        "ZAPG" => zap(23.0, 10, Ramp::Grass, 6, 8),
+        "SPLATS" => acid(25.0, 14, 3),
+        "SPLATL" => acid(38.0, 20, 14),
+        "FLASHO" => flash(30.0, 5, Ramp::Fire, 1, 1),
+        "FLASHB" => flash(36.0, 5, Ramp::Fire, 2, 2),
+        "FLASHC" => zap(27.0, 5, Ramp::Water, 8, 1),
+        "FLASHX" => flash(32.0, 5, Ramp::Water, 8, 4),
         "DRIP" => drip(7),
-        "FLASHG" => flash(25.0, 3, Ramp::Grass, 6, 1),
+        "FLASHG" => flash(30.0, 5, Ramp::Grass, 6, 1),
         "FIRE1" => fire(7.0, 17.0, 12, 1),
         "FIRE2" => fire(12.0, 28.0, 14, 2),
         "FIRE3" => fire(18.0, 40.0, 16, 3),

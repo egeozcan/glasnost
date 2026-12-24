@@ -1399,9 +1399,9 @@ fn compose(star: &[(Rgb, f32)], far: &[(Rgb, f32)], face: bool) -> Vec<Rgb> {
                 let (own, sky) = (luma(scaled(s, 1.0 / near)), luma(back));
                 if own < 1.15 * sky + 0.05 {
                     let share = share * turn;
-                    back = plus(scaled(back, 1.0 + 0.85 * share), [0.13, 0.125, 0.12], share);
+                    back = plus(scaled(back, 1.0 + 1.35 * share), [0.17, 0.16, 0.15], share);
                 } else {
-                    back = scaled(back, 1.0 - 0.58 * share * (1.25 - 0.5 * turn));
+                    back = scaled(back, 1.0 - 0.74 * share * (1.20 - 0.4 * turn));
                 }
             }
             out.push(plus(scaled(c, 1.0 / all), back, 1.0 - m / all));
@@ -1761,21 +1761,21 @@ fn vehicle_shot(id: &str, style: Style, role: usize) -> Shot {
     // Each has its own angle: what marks it in the field fills the frame.
     let angle = match id {
         "MEFOUND" => (-0.44, 0.14, 0.96),
-        "MEGLEAN" => (0.52, 0.10, 1.06),
+        "MEGLEAN" => (0.62, 0.16, 1.02),
         "MESKIFF" => (0.52, 0.26, 1.06),
         "MEHALO" => (-0.66, 0.15, 1.06),
-        "MEVIGIL" => (-0.62, 0.0, 1.06),
+        "MEVIGIL" => (0.50, 0.04, 0.98),
         "MELENS" => (-0.52, 0.01, 1.08),
         "MEBARGE" => (-0.40, 0.08, 1.08),
-        "MEKEEL" => (0.48, 0.20, 1.10),
+        "MEKEEL" => (0.46, 0.10, 1.04),
         "MESPIRE" => (0.60, 0.26, 1.06),
         "KIWORKS" => (0.50, -0.05, 1.16),
         "KIHAUL" => (0.60, 0.16, 1.04),
         "KIRIVET" => (0.78, 0.06, 1.06),
         "KIANVIL" => (0.46, -0.005, 1.14),
-        "KIRATTLE" => (0.30, 0.0, 1.24),
+        "KIRATTLE" => (0.52, 0.0, 1.30),
         "KITHUMP" => (-0.50, 0.12, 0.96),
-        "KICRATE" => (0.52, 0.04, 1.08),
+        "KICRATE" => (0.56, 0.10, 1.04),
         "KITUG" => (0.62, 0.02, 1.04),
         "KIDREAD" => (0.30, 0.02, 1.04),
         "VCMOTHER" => (-0.48, 0.0, 0.94),
@@ -1784,7 +1784,7 @@ fn vehicle_shot(id: &str, style: Style, role: usize) -> Shot {
         "VCBEHEM" => (0.50, 0.10, 1.04),
         "VCTHORN" => (0.46, 0.0, 0.96),
         "VCSNAIL" => (0.62, 0.02, 1.16),
-        "VCLOUSE" => (-0.38, 0.02, 1.06),
+        "VCLOUSE" => (0.52, 0.08, 1.02),
         "VCEEL" => (0.34, 0.06, 1.12),
         "VCKRAKEN" => (0.62, 0.20, 1.06),
         _ => (s.bearing, s.height, s.tight),
@@ -2611,54 +2611,16 @@ fn close_up(role: &Role, style: Style, shot: &mut Shot) -> Option<Star> {
             shot.off = 1.05;
         }
         (Role::Lab, Style::Kiln) => {
-            // Dividers as tall as a man stand on the plan of a wheel.
-            let paper = mat(0.08, 0.26, 0.62);
-            let chalk = mat(0.80, 0.86, 0.92);
-            let steel = iron.dim(2.3);
-            m.slab(V(-1.3, -1.6, -0.06), V(2.6, 3.4, 0.06), paper);
-            let flat = (V(1.0, 0.0, 0.0), V(0.0, 1.0, 0.0));
-            let hub = V(0.1, 0.0, 0.01);
-            for r in [0.36, 0.74, 0.98] {
-                ring(&mut m, hub, flat, r, 0.022, chalk);
-            }
-            for i in 0..12 {
-                let a = i as f32 / 12.0 * TAU;
-                let out = V(a.cos(), a.sin(), 0.0);
-                m.rod(hub + out.times(0.36), hub + out.times(1.12), 0.018, chalk);
-            }
-            let top = V(0.1, 0.42, 1.72);
-            let (one, two) = (hub, V(0.1, 0.98, 0.0));
-            for foot in [one, two] {
-                let d = (foot - top).unit();
-                let far = (foot - top).len();
-                m.cone(top, top + d.times(0.72 * far), 0.125, 0.085, steel);
-                m.rod(
-                    top + d.times(0.52 * far),
-                    top + d.times(0.74 * far),
-                    0.115,
-                    gold,
-                );
-                m.cone(top + d.times(0.72 * far), foot, 0.055, 0.008, chalk);
-            }
-            m.rod(
-                top - V(0.16, 0.0, 0.0),
-                top + V(0.16, 0.0, 0.0),
-                0.24,
-                HOUSE,
-            );
-            m.rod(top + V(0.15, 0.0, 0.0), top + V(0.20, 0.0, 0.0), 0.12, gold);
-            m.rod(top, top + V(0.0, 0.0, 0.46), 0.075, gold);
-            // The sheet curls up at its end.
-            m.rod(
-                V(-1.2, -1.45, 0.16),
-                V(1.2, -1.45, 0.16),
-                0.22,
-                paper.dim(1.3),
-            );
-            (shot.bearing, shot.height, shot.tight) = (0.30, 0.24, 1.04);
-            shot.focus = Some((V(-0.4, -0.75, 0.0), V(0.4, 1.25, 1.85)));
-            shot.sky = Sky::Hangar;
-            shot.skyline = Skyline::None;
+            // The hot vat in the roof and the tripod over it.
+            m = role.model(style, 0.1);
+            (shot.bearing, shot.height, shot.tight) = (0.62, 0.16, 1.02);
+            let (lo, hi) = m.bounds().unwrap_or((V(0.0, 0.0, 0.0), V(1.0, 1.0, 1.0)));
+            let at = |x: f32, z: f32| {
+                let d = hi - lo;
+                V(lo.0 + x * d.0, lo.1 + x * d.1, lo.2 + z * d.2)
+            };
+            shot.focus = Some((at(0.20, 0.34), at(0.80, 1.0)));
+            shot.sky = Sky::Storm;
             shot.off = 1.2;
             shot.blasts.clear();
         }
@@ -2933,25 +2895,25 @@ fn shoot(id: &str, job: &Job) -> Vec<Rgb> {
                 "KIBOMB" => Some(([0.50, 0.30, 0.05], [1.0, 0.70, 0.95])),
                 "VCMOTH" => Some(([0.46, 0.22, 0.0], [1.0, 0.78, 1.0])),
                 "KIGYRO" => Some(([0.12, 0.10, 0.0], [1.0, 0.90, 1.0])),
-                "KICRATE" => Some(([0.42, 0.0, 0.0], [1.0, 1.0, 0.72])),
+                "KICRATE" => Some(([0.24, 0.0, 0.0], [1.0, 1.0, 0.90])),
                 "VCMOTHER" => Some(([0.18, 0.12, 0.30], [0.86, 0.88, 1.0])),
                 "VCEEL" => Some(([0.62, 0.12, 0.20], [1.0, 0.88, 1.0])),
                 "VCBEETLE" => Some(([0.52, 0.27, 0.12], [0.92, 0.73, 0.98])),
                 "MEKITE" => Some(([0.36, 0.22, 0.0], [1.0, 1.0, 1.0])),
-                "VCLOUSE" => Some(([0.48, 0.06, 0.10], [1.0, 0.94, 0.95])),
-                "MEGLEAN" => Some(([0.46, 0.0, 0.0], [1.0, 1.0, 0.92])),
+                "VCLOUSE" => Some(([0.26, 0.0, 0.0], [1.0, 1.0, 1.0])),
+                "MEGLEAN" => Some(([0.20, 0.0, 0.0], [1.0, 1.0, 1.0])),
                 "MEBARGE" => Some(([0.34, 0.0, 0.0], [1.0, 1.0, 0.95])),
                 "VCGRAZE" => Some(([0.12, 0.08, 0.46], [1.0, 0.92, 1.0])),
                 "KITHUMP" => Some(([0.25, 0.10, 0.28], [0.95, 0.90, 1.0])),
                 "MESPIRE" => Some(([0.24, 0.0, 0.26], [0.80, 1.0, 1.0])),
                 "KIWORKS" => Some(([0.24, 0.10, 0.30], [1.0, 0.90, 1.0])),
-                "KIRATTLE" => Some(([0.16, 0.05, 0.36], [0.95, 0.95, 1.0])),
+                "KIRATTLE" => Some(([0.16, 0.05, 0.16], [1.0, 0.95, 0.88])),
                 "KITUG" => Some(([0.10, 0.0, 0.25], [0.95, 1.0, 1.0])),
                 "KIDREAD" => Some(([0.52, 0.02, 0.18], [1.0, 0.98, 0.92])),
-                "MEKEEL" => Some(([0.36, 0.05, 0.30], [0.98, 0.95, 0.72])),
+                "MEKEEL" => Some(([0.16, 0.0, 0.10], [1.0, 1.0, 0.92])),
                 "MEFOUND" => Some(([0.10, 0.0, 0.10], [1.0, 1.0, 1.0])),
                 "MESKIFF" => Some(([0.04, 0.0, 0.05], [1.0, 1.0, 0.95])),
-                "MEVIGIL" => Some(([0.12, 0.0, 0.24], [1.0, 1.0, 1.0])),
+                "MEVIGIL" => Some(([0.10, 0.05, 0.30], [1.0, 0.95, 1.0])),
                 "KIRIVET" => Some(([0.28, 0.08, 0.05], [1.0, 0.92, 0.95])),
                 "MEHALO" => Some(([0.02, 0.0, 0.0], [1.0, 1.0, 0.80])),
                 "KIANVIL" => Some(([0.30, 0.05, 0.10], [1.0, 0.95, 0.95])),

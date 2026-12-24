@@ -1234,7 +1234,16 @@ impl Mat {
                     && (0.34..0.72).contains(&b);
                 // Grime runs down from the seams, paint wears on top.
                 let grime = smooth(u / 0.05 + 40.0, v / 0.22 + 40.0, 21);
-                let dirt = 1.0 - 0.16 * (grime - 0.35).max(0.0) * if up { 0.6 } else { 1.4 };
+                let much = if self.house { 0.40 } else { 0.16 };
+                let dirt = 1.0 - much * (grime - 0.35).max(0.0) * if up { 0.6 } else { 1.4 };
+                // The owner's paint has faded and sooted in broad patches.
+                let dirt = if self.house {
+                    let patch = 0.6 * smooth(u / 0.34 + 40.0, v / 0.30 + 40.0, 23)
+                        + 0.4 * smooth(u / 0.13 + 40.0, v / 0.13 + 40.0, 24);
+                    dirt * (0.74 + 0.44 * patch)
+                } else {
+                    dirt
+                };
                 (
                     plate
                         * edge
@@ -1776,6 +1785,16 @@ impl Lens {
             };
             let p = from - eye.times(t);
             let low = top * (0.80 - 0.55 * i as f32 / TRIES as f32).max(0.26);
+            // A mast or tower only comes down once more than the first hits
+            // have been struck.
+            if !post && top > 0.75 && hurt.len() < 2 && p.2 > 0.72 * top {
+                continue;
+            }
+            let low = if hurt.len() < 2 {
+                low.min(0.40 * top)
+            } else {
+                low
+            };
             if p.2 < low.max(0.13) || hurt.iter().any(|h| (*h - p).len() < apart) {
                 continue;
             }

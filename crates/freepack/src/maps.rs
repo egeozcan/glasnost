@@ -1195,7 +1195,7 @@ impl Field {
         };
         let _ = write!(
             ini,
-            "[Lighting]\nAmbient={ambient}\nRed={red}\nGreen={green}\nBlue={blue}\nGround=0\nLevel=.03\nIonAmbient=.55\nIonRed=.6\nIonGreen=.8\nIonBlue=1.2\nIonGround=0\nIonLevel=.02\n[Waypoints]\n"
+            "[Lighting]\nAmbient={ambient}\nRed={red}\nGreen={green}\nBlue={blue}\nGround=0\nLevel=0\nIonAmbient=.55\nIonRed=.6\nIonGreen=.8\nIonBlue=1.2\nIonGround=0\nIonLevel=.02\n[Waypoints]\n"
         );
         for (i, s) in self.starts.iter().enumerate() {
             let _ = writeln!(ini, "{i}={}", s.0 + 1000 * s.1);

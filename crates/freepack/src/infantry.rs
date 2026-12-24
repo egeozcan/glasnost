@@ -578,16 +578,16 @@ fn figure(id: &str, pose: Pose) -> Model {
             pack(&mut g, OXIDE, 0.115);
             belts(&mut g, 0.158);
             let (r, _) = g.arms(0.058, COAT, SOOT);
-            let e = r + d.times(0.58);
-            g.rod(r - d.times(0.30), r - d.times(0.02), 0.056, WOOD);
-            g.rod(r - d.times(0.04), e, 0.054, GUNMETAL);
+            let e = r + d.times(0.70);
+            g.rod(r - d.times(0.30), r - d.times(0.02), 0.066, WOOD);
+            g.rod(r - d.times(0.04), e, 0.062, GUNMETAL);
             g.rod(
                 r + d.times(0.10) - v(0.0, 0.0, 0.05),
                 r + d.times(0.18) - v(0.0, 0.0, 0.05),
-                0.120,
-                GUNMETAL,
+                0.150,
+                STEEL,
             );
-            g.rod(e - d.times(0.07), e, 0.074, STEEL);
+            g.rod(e - d.times(0.07), e, 0.092, STEEL);
             g.flash(e, d, EMBER);
         }
         "KIBOIL" => {
@@ -934,8 +934,8 @@ fn figure(id: &str, pose: Pose) -> Model {
                 let b = v(-0.16, 0.36 * s, 1.20 + wave - 0.6 * low);
                 let c = v(0.26 + on, 0.32 * s, 1.16 + 2.0 * wave - low);
                 let e = v(0.40 + on, 0.24 * s, 0.92 + 3.0 * wave - 0.9 * low);
-                g.limb(&[a, b, c], 0.062, 0.056, COPPER.dim(1.15));
-                g.rod(c, e, 0.048, PATINA);
+                g.limb(&[a, b, c], 0.078, 0.068, COPPER.dim(1.15));
+                g.rod(c, e, 0.062, PATINA);
                 for p in [b, c] {
                     g.ball(p, 0.080, BRASS);
                 }
@@ -1317,7 +1317,9 @@ fn height(id: &str) -> f32 {
         "MEAUREL" => 0.88,
         "VCCANTOR" => 0.88,
         "KIFOREM" => 0.87,
-        "MEAEGIS" | "KIBURN" => 0.77,
+        "MEAEGIS" | "KIBURN" => 0.79,
+        // The men of the line are met most, and must be read at a glance.
+        "MEWARD" | "KISTOKE" | "VCACOLY" => 0.80,
         _ if id.starts_with("ME") => 0.76,
         _ if id.starts_with("KI") => 0.72,
         _ => 0.74,

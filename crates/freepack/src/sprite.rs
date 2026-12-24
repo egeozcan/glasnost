@@ -6,8 +6,9 @@ use glasnost_fmt::shp::{ShpWriter, WriteFrame};
 use crate::palette;
 use crate::solid::Picture;
 
-/// A frame of the file: the picture cut to its opaque pixels.
-fn frame(p: &Picture) -> WriteFrame {
+/// A frame of the file: the picture cut to its opaque pixels, but down to
+/// the row `foot` at the least.
+fn frame(p: &Picture, foot: i32) -> WriteFrame {
     let used = |x: i32, y: i32| p.get(x, y) != 0;
     let rows: Vec<i32> = (0..p.h).filter(|&y| (0..p.w).any(|x| used(x, y))).collect();
     let cols: Vec<i32> = (0..p.w).filter(|&x| (0..p.h).any(|y| used(x, y))).collect();
@@ -21,7 +22,7 @@ fn frame(p: &Picture) -> WriteFrame {
             compression: 0,
         };
     };
-    let (w, h) = (x1 - x0 + 1, y1 - y0 + 1);
+    let (w, h) = (x1 - x0 + 1, y1.max(foot.min(p.h - 1)) - y0 + 1);
     let px = (0..w * h).map(|i| p.get(x0 + i % w, y0 + i / w)).collect();
     WriteFrame {
         x: x0 as u16,
@@ -33,11 +34,19 @@ fn frame(p: &Picture) -> WriteFrame {
 
 /// The sprite file of `frames`, which all have one size.
 pub fn shp(frames: &[Picture]) -> Vec<u8> {
+    shp_from(frames, 0)
+}
+
+/// The same for what stands on the row `foot` with nothing between: the game
+/// takes a picture to stand on its lowest row, so a dish cut to itself would
+/// stand behind the tower that bears it.
+// spec: S-0102 F2 (the depth of an upright image, from its bottom row)
+pub fn shp_from(frames: &[Picture], foot: i32) -> Vec<u8> {
     let (w, h) = frames.first().map_or((1, 1), |f| (f.w, f.h));
     ShpWriter {
         width: w as u16,
         height: h as u16,
-        frames: frames.iter().map(frame).collect(),
+        frames: frames.iter().map(|p| frame(p, foot)).collect(),
     }
     .write()
 }

@@ -393,14 +393,14 @@ impl Theater {
         let step = (h + bend + 0.23 * variant as f32).rem_euclid(1.0);
         let runs = wrap(u, v, 3, 147 + 23 * variant) * inside(u, v).sqrt()
             + 0.25 * (wrap(u, v, 11, 148 + variant) - 0.5);
-        if variant % 3 != 1 && steep > 0.3 && runs > 0.50 {
+        if variant % 3 != 1 && steep > 0.36 && runs > 0.55 {
             let ledge = scale(mix(bare, base, 0.25), 0.90 + 0.3 * wrap(u, v, 18, 149));
             if step < 0.07 {
-                return scale(ledge, 0.52);
+                return scale(ledge, 0.74);
             } else if step < 0.17 {
-                return scale(ledge, 0.86);
+                return scale(ledge, 0.92);
             } else if step < 0.22 {
-                return scale(ledge, 1.34);
+                return scale(ledge, 1.16);
             }
         }
         // Pebbles.

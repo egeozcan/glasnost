@@ -3032,7 +3032,7 @@ pub fn art_ini() -> String {
         let (w, h) = role.size();
         let _ = writeln!(
             out,
-            "\n[{name}]\nImage={name}\nCameo={name}IC\nFoundation={w}x{h}\nHeight={}\nBuildup={name}MK\nActiveAnim={name}A\nActiveAnimDamaged={name}AD\nActiveAnimPowered=yes\nTheater=no\nNewTheater=no\nPrimaryFireFLH=0,0,{}",
+            "\n[{name}]\nImage={name}\nCameo={name}IC\nFoundation={w}x{h}\nHeight={}\nBuildup={name}MK\nActiveAnim={name}A\nActiveAnimDamaged={name}AD\nActiveAnimPowered=yes\nActiveAnimZAdjust=-12\nTheater=no\nNewTheater=no\nPrimaryFireFLH=0,0,{}",
             height_of(role),
             if role == Role::Heavy { 420 } else { 160 },
         );
@@ -3042,12 +3042,14 @@ pub fn art_ini() -> String {
             Role::Depot => out += "DockingOffset0=0,0,20\n",
             _ => {}
         }
+        // What moves lies before the body it belongs to.
+        // spec: S-0102 claims 13, 17 (a slot's depth adjustment; less is nearer)
         // Smoke is seen through: a dense core within a thin veil.
         // spec: S-0109 claim 20 (translucency codes)
         for (slot, k, code) in [("Two", "B", 25), ("Three", "C", 50)] {
             let _ = writeln!(
                 out,
-                "ActiveAnim{slot}={name}{k}\nActiveAnim{slot}Damaged={name}{k}D\nActiveAnim{slot}Powered=yes"
+                "ActiveAnim{slot}={name}{k}\nActiveAnim{slot}Damaged={name}{k}D\nActiveAnim{slot}Powered=yes\nActiveAnim{slot}ZAdjust=-12"
             );
             for (end, rate) in [("", 300), ("D", 500)] {
                 let _ = writeln!(
@@ -3093,7 +3095,7 @@ pub fn art_ini() -> String {
         if c == Civil::Pump {
             let _ = writeln!(
                 out,
-                "ActiveAnim={name}A\n\n[{name}A]\nImage={name}A\nLoopStart=0\nLoopCount=-1\nRate=300\nNormalized=yes"
+                "ActiveAnim={name}A\nActiveAnimZAdjust=-12\n\n[{name}A]\nImage={name}A\nLoopStart=0\nLoopCount=-1\nRate=300\nNormalized=yes"
             );
         }
     }
