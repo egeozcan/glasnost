@@ -36,10 +36,15 @@ const SLATE: Mat = mat(0.195, 0.225, 0.265).with(Pattern::Hull(0.36));
 const GLASS: Mat = mat(0.07, 0.14, 0.20).metal(1.0);
 const CYAN: Mat = glow(0.35, 1.0, 0.95);
 
-const IRON: Mat = mat(0.31, 0.30, 0.28).with(Pattern::Hull(0.38)).metal(0.7);
+const IRON: Mat = mat(0.255, 0.225, 0.20).with(Pattern::Hull(0.38)).metal(0.7);
 /// Blackened boiler plate, beside all the rust.
-const STEEL: Mat = mat(0.42, 0.39, 0.34).with(Pattern::Hull(0.46)).metal(0.7);
-const PLATE: Mat = mat(0.36, 0.34, 0.31).with(Pattern::Hull(0.30)).metal(0.7);
+const STEEL: Mat = mat(0.315, 0.265, 0.215)
+    .with(Pattern::Hull(0.46))
+    .metal(0.6);
+const PLATE: Mat = mat(0.285, 0.24, 0.20).with(Pattern::Hull(0.30)).metal(0.6);
+/// The Combine's bright work is oily iron, the Choir's a greenish bronze.
+const FORGED: Mat = mat(0.30, 0.265, 0.23).metal(0.9);
+const BRONZE: Mat = mat(0.29, 0.29, 0.20).metal(0.9);
 /// Firebrick about a boiler.
 const BRICK: Mat = soft(0.50, 0.24, 0.15).with(Pattern::Bricks(0.075));
 const OXIDE: Mat = mat(0.33, 0.215, 0.165)
@@ -1328,7 +1333,7 @@ fn kiln(id: &str) -> Craft {
                     V(0.26, 0.31 * s, 0.38),
                     V(0.50, 0.36 * s, 0.22),
                     0.020,
-                    CHROME,
+                    FORGED,
                 );
             }
             m.rod(V(0.60, -0.34, 0.15), V(0.60, 0.34, 0.15), 0.115, GUNMETAL);
@@ -1373,7 +1378,7 @@ fn kiln(id: &str) -> Craft {
                     V(0.18, 0.055 * s, 0.33),
                     V(0.44, 0.065 * s, 0.13),
                     0.022,
-                    CHROME,
+                    FORGED,
                 );
             }
             m.rod(V(0.44, -0.05, 0.13), V(0.44, 0.05, 0.13), 0.135, RUBBER);
@@ -1403,7 +1408,7 @@ fn kiln(id: &str) -> Craft {
                     V(-0.20, 0.10 * s, 0.18),
                     V(-0.48, 0.10 * s, 0.28),
                     0.030,
-                    CHROME.dim(0.8),
+                    FORGED.dim(0.8),
                 );
             }
             // A little boiler and its stack ride behind.
@@ -1607,13 +1612,13 @@ fn kiln(id: &str) -> Craft {
                     V(-0.04, 0.20 * s, 0.52),
                     V(-0.04, 0.31 * s, 0.52),
                     0.060,
-                    CHROME,
+                    FORGED,
                 );
                 m.rod(
                     V(0.26, 0.12 * s, 0.30),
                     V(0.10, 0.12 * s, 0.62),
                     0.030,
-                    CHROME,
+                    FORGED,
                 );
             }
             let d = V(0.60, 0.0, 0.80);
@@ -2010,7 +2015,7 @@ fn kiln(id: &str) -> Craft {
                 0.030,
                 GUNMETAL,
             );
-            m.rod(V(-0.70, -0.05, 0.24), V(-0.70, -0.05, 0.48), 0.014, CHROME);
+            m.rod(V(-0.70, -0.05, 0.24), V(-0.70, -0.05, 0.48), 0.014, FORGED);
             for s in SIDES {
                 // Stacks, raked back, and a grate in each flank.
                 m.rod(
@@ -2064,7 +2069,7 @@ fn kiln(id: &str) -> Craft {
                 0.028,
             );
             m.rod(V(-0.04, 0.0, 0.26), V(-0.04, 0.0, 0.40), 0.036, GUNMETAL);
-            m.rod(V(-0.04, 0.0, 0.38), V(-0.04, 0.0, 0.42), 0.070, CHROME);
+            m.rod(V(-0.04, 0.0, 0.38), V(-0.04, 0.0, 0.42), 0.070, FORGED);
             for i in 0..4 {
                 let d = V(0.62, 0.0, 0.0).yaw(i as f32 * 1.5708 + 0.5);
                 let c = V(-0.04, 0.0, 0.40);
@@ -2109,7 +2114,7 @@ fn kiln(id: &str) -> Craft {
                     for y in [0.08, 0.20] {
                         let f = V(-0.10, y * s, z + 0.08);
                         m.rod(f, f + d.times(0.20), 0.045, GUNMETAL);
-                        m.rod(f, f + d.times(0.50), 0.023, CHROME.dim(0.75));
+                        m.rod(f, f + d.times(0.50), 0.023, FORGED.dim(0.75));
                         m.cone(f + d.times(0.45), f + d.times(0.54), 0.028, 0.044, GUNMETAL);
                     }
                 }
@@ -2575,7 +2580,7 @@ fn choir(id: &str) -> Craft {
             // Its recoil cylinders and a heavy banded muzzle.
             for s in SIDES {
                 let q = |k: f32| p(k) + V(0.0, 0.150 * s, 0.0);
-                m.rod(q(0.06), q(0.40), 0.036, CHROME);
+                m.rod(q(0.06), q(0.40), 0.036, BRONZE);
             }
             m.rod(p(0.42), p(0.60), 0.175, GUNMETAL);
             m.rod(p(0.46), p(0.52), 0.188, HOUSE);
@@ -2845,7 +2850,7 @@ fn choir(id: &str) -> Craft {
                         line[3] + V(0.10, -0.05 * s, 0.03),
                         0.036,
                         0.006,
-                        CHROME,
+                        BRONZE,
                     );
                 }
             }
@@ -3067,7 +3072,7 @@ fn choir(id: &str) -> Craft {
                     let a = V(0.42 + 1.1 * d.0, 1.4 * d.1, 0.90).unit();
                     m.rod(f, f + a.times(0.20), 0.036, GUNMETAL);
                     m.rod(f, f + a.times(0.32), 0.016, BRASS);
-                    m.cone(f + a.times(0.31), f + a.times(0.43), 0.036, 0.004, CHROME);
+                    m.cone(f + a.times(0.31), f + a.times(0.43), 0.036, 0.004, BRONZE);
                     m.ball(f + a.times(0.30), V(0.024, 0.024, 0.024), SAP);
                 }
             }

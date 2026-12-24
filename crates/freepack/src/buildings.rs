@@ -179,6 +179,61 @@ const COAL: Mat = soft(0.13, 0.12, 0.13);
 
 /// The Meridian Compact: round plans, grey drums under radomes, hoops and
 /// lenses; nothing is crooked and nothing smokes.
+/// What stands about at a service pad: drums, crates and gas bottles in a
+/// loose row from `at` along `d`, each `s` large.
+fn stores(m: &mut Model, at: V, d: V, n: i32, s: f32, [drum, chest]: [Mat; 2], seed: i32) {
+    let dark = soft(0.10, 0.10, 0.11);
+    for i in 0..n {
+        let q = |k: i32| crate::solid::noise(i, k, seed);
+        let p = at + d.times(i as f32 * s * 1.25) + V(0.3 * s * q(1), 0.3 * s * q(2), 0.0);
+        match (q(3) * 3.0) as i32 {
+            0 => {
+                m.rod(p, p + V(0.0, 0.0, 1.25 * s), 0.46 * s, drum);
+                for z in [0.35, 0.85] {
+                    m.rod(
+                        p + V(0.0, 0.0, z * s),
+                        p + V(0.0, 0.0, (z + 0.10) * s),
+                        0.51 * s,
+                        dark,
+                    );
+                }
+            }
+            1 => {
+                m.slab(
+                    p - V(0.45 * s, 0.45 * s, 0.0),
+                    V(0.9 * s, 0.9 * s, 0.8 * s),
+                    chest,
+                );
+                m.slab(
+                    p + V(-0.48 * s, -0.10 * s, 0.0),
+                    V(0.96 * s, 0.2 * s, 0.83 * s),
+                    dark,
+                );
+                if q(4) > 0.4 {
+                    m.slab(
+                        p + V(-0.35 * s, -0.30 * s, 0.8 * s),
+                        V(0.6 * s, 0.6 * s, 0.55 * s),
+                        HOUSE,
+                    );
+                }
+            }
+            _ => {
+                for j in [-0.25, 0.25] {
+                    let b = p + V(j * s, -j * s, 0.0);
+                    m.rod(b, b + V(0.0, 0.0, 1.5 * s), 0.24 * s, drum);
+                    m.ball(b + V(0.0, 0.0, 1.5 * s), V(0.24, 0.24, 0.22).times(s), drum);
+                    m.rod(
+                        b + V(0.0, 0.0, 1.6 * s),
+                        b + V(0.0, 0.0, 1.85 * s),
+                        0.08 * s,
+                        dark,
+                    );
+                }
+            }
+        }
+    }
+}
+
 fn meridian(m: &mut Model, role: Role, turn: f32) {
     let k = Style::Meridian.look();
     let white = mat(0.62, 0.65, 0.67).with(Pattern::Hull(0.24)).metal(0.6);
@@ -695,6 +750,25 @@ fn meridian(m: &mut Model, role: Role, turn: f32) {
                 0.03,
                 k.trim,
             );
+            let kit = [mat(0.62, 0.50, 0.18), mat(0.30, 0.34, 0.38)];
+            stores(
+                m,
+                V(0.52, 1.72, 0.08),
+                V(0.95, 0.20, 0.0).unit(),
+                3,
+                0.13,
+                kit,
+                3,
+            );
+            stores(
+                m,
+                V(1.72, 1.30, 0.08),
+                V(0.10, -0.95, 0.0).unit(),
+                3,
+                0.13,
+                kit,
+                6,
+            );
             m.slab(V(0.22, 1.60, 0.05), V(0.20, 0.24, 0.24), white);
             m.slab(V(0.42, 1.64, 0.10), V(0.015, 0.16, 0.12), k.light);
             m.cone(V(0.28, 0.28, 0.0), V(0.28, 0.28, 0.85), 0.13, 0.08, k.wall);
@@ -745,6 +819,17 @@ fn meridian(m: &mut Model, role: Role, turn: f32) {
             }
             // A control pod and a rack of spare plates.
             drum(m, 0.52, 0.62, 0.24, 0.40);
+            let kit = [mat(0.62, 0.50, 0.18), mat(0.30, 0.34, 0.38)];
+            stores(
+                m,
+                V(0.36, 2.05, 0.09),
+                V(0.55, 0.60, 0.0).unit(),
+                5,
+                0.17,
+                kit,
+                5,
+            );
+            stores(m, V(2.35, 2.35, 0.09), V(0.6, -0.8, 0.0), 3, 0.17, kit, 8);
             for i in 0..4 {
                 let x = 2.05 + 0.09 * i as f32;
                 m.slab(
@@ -1289,6 +1374,12 @@ fn kiln(m: &mut Model, role: Role, turn: f32) {
                     HOUSE,
                 );
             }
+            // Fuel and bombs along the edges, and a stove-pipe by the cabin.
+            let kit = [mat(0.46, 0.17, 0.10), soft(0.40, 0.28, 0.16)];
+            stores(m, V(0.62, 0.20, 0.05), V(1.0, 0.0, 0.0), 6, 0.15, kit, 4);
+            stores(m, V(0.18, 0.72, 0.05), V(0.0, 1.0, 0.0), 6, 0.15, kit, 7);
+            m.rod(V(0.46, 0.12, 0.0), V(0.46, 0.12, 1.42), 0.045, iron);
+            m.rod(V(0.46, 0.12, 1.36), V(0.46, 0.12, 1.42), 0.065, k.dark);
             // A control cabin on stilts and a fuel tank.
             for (x, y) in [(0.14, 0.14), (0.44, 0.14), (0.14, 0.44)] {
                 m.rod(V(x, y, 0.0), V(x, y, 0.8), 0.03, iron);
@@ -1355,6 +1446,10 @@ fn kiln(m: &mut Model, role: Role, turn: f32) {
             m.rod(V(1.5, y, 0.75), V(1.5, y, 1.25), 0.03, iron);
             m.ball(V(1.5, y, 0.72), V(0.07, 0.07, 0.07), k.light);
             shed(m, V(0.15, 0.1, 0.05), V(0.85, 0.42, 0.5), 1, false);
+            let kit = [mat(0.46, 0.17, 0.10), soft(0.40, 0.28, 0.16)];
+            stores(m, V(1.30, 0.22, 0.05), V(1.0, 0.0, 0.0), 4, 0.17, kit, 9);
+            stores(m, V(0.22, 0.85, 0.05), V(0.0, 1.0, 0.0), 6, 0.18, kit, 12);
+            stores(m, V(2.78, 1.0, 0.05), V(0.0, 1.0, 0.0), 6, 0.16, kit, 15);
             heap(m, V(2.55, 0.4, 0.05), 0.22, 0.2, mat(0.38, 0.24, 0.17));
         }
         Role::Gun | Role::Flak => {

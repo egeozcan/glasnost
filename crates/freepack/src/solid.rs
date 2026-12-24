@@ -826,14 +826,14 @@ impl Model {
                     } else if strut {
                         1.70
                     } else {
-                        0.50 + 0.40 * lick
+                        0.72 + 0.45 * lick
                     };
                     let grey = (m.rgb[0] + m.rgb[1] + m.rgb[2]) / 3.0;
                     mat(0.0, 0.0, 0.0)
                         .with(Pattern::Mottle(0.06))
                         .tint([0, 1, 2].map(|i| {
                             // Firelight from below warms the dark inside.
-                            let base = [0.13, 0.10, 0.08][i];
+                            let base = [0.19, 0.155, 0.13][i];
                             let bones = if k > 1.0 { 0.20 } else { 0.0 };
                             (base + bones + 0.74 * k * (0.70 * m.rgb[i] + 0.22 * grey))
                                 .min([0.74, 0.70, 0.66][i])

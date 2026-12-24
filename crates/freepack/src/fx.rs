@@ -28,7 +28,7 @@ fn index(d: Dot, x: i32, y: i32) -> u8 {
         Dot::Lamp(k) => LAMPS + k,
         Dot::Juice(v) => palette::burning(
             [0.50, 0.72, 0.22],
-            (1.08 * v - 0.33 + 0.17 * screen(x, y)).clamp(0.0, 0.76),
+            (0.92 * v - 0.16 + 0.17 * screen(x, y)).clamp(0.0, 0.76),
         ),
     }
 }
@@ -178,16 +178,19 @@ fn flash(r: f32, frames: usize, ramp: Ramp, lamp: u8, seed: i32) -> Vec<Picture>
                     |q: f32, n: i32| smooth(c * q + 40.0, z * q + 40.0, seed + n + 5 * f as i32);
                 // Long tongues of fire between short ones.
                 let tongue = (g(2.6, 0) - 0.42).max(0.0);
-                let edge = 0.46 + 1.35 * tongue + 0.2 * (g(4.0, 2) - 0.5);
+                let edge = 0.62 + 0.80 * tongue + 0.2 * (g(4.0, 2) - 0.5);
                 let curl = smooth(x / 4.0 + 60.0, y / 4.0 + 60.0, seed + f as i32) - 0.5;
                 let v = 1.0 - d / (k * edge) + (0.30 + 0.9 * t) * curl - 0.52 * t;
                 let grain = noise(x as i32 + 300, y as i32 + 300, seed + f as i32);
-                (v > 0.05 + 0.42 * grain).then_some(if v > 0.64 {
+                (v > 0.04 + 0.30 * grain).then_some(if v > 0.70 - 0.2 * t {
                     Dot::Lamp(0)
-                } else if v > 0.42 {
+                } else if v > 0.55 {
                     Dot::Lamp(lamp)
+                } else if v < 0.22 && t > 0.3 {
+                    // The rest of the charge drifts off as smoke.
+                    Dot::Tone(Ramp::Grey, 0.34 + 0.8 * v)
                 } else {
-                    Dot::Tone(ramp, 0.62 + 0.65 * v - 0.12 * t)
+                    Dot::Tone(ramp, 0.32 + 1.05 * v)
                 })
             });
             let mid = s as f32 / 2.0;
@@ -1787,7 +1790,7 @@ pub fn frames(name: &str) -> Vec<Picture> {
             over(blast(32.0, 19, 31, heat), &nova(34.0, 13, 33))
         }
         "BURSTVC" => {
-            let heat = Heat(Ramp::Grass, Ramp::Leaf, 6);
+            let heat = Heat(Ramp::Grass, Ramp::Grey, 6);
             over(blast(28.0, 19, 44, heat), &acid(34.0, 19, 45))
         }
         "BOOMAIR" => blast(22.0, 13, 37, FLAME),

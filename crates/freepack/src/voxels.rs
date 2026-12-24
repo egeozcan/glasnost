@@ -324,7 +324,7 @@ fn limb(model: &Model, number: usize) -> Option<Limb> {
                     let glint = 1.0 + 0.70 * m.metal * worn * nn.2.max(0.2);
                     palette::lit(
                         m.rgb,
-                        (tone * glint).min(1.95 + 0.3 * worn),
+                        (tone * glint).min(1.62 + 0.3 * worn),
                         (0.18 + 0.42 * m.metal) * worn,
                     )
                 }

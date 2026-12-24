@@ -354,14 +354,14 @@ fn broken(lens: &Lens, model: &Model, post: bool, k: f32, seed: i32) -> Model {
         });
         let (over, under) = if k > 0.6 {
             (
-                kept < 0.44
+                kept < 0.52
                     || !same
-                        && (low < if post { 0.25 } else { 0.42 }
-                            || kept < if post { 0.38 } else { 0.58 }),
-                (same && kept > 0.56)
-                    || lost < if post { 0.62 } else { 0.46 }
-                    || (low > 0.80 && kept > 0.58)
-                    || (post && kept > 0.66),
+                        && (low < if post { 0.30 } else { 0.52 }
+                            || kept < if post { 0.46 } else { 0.66 }),
+                (same && kept > 0.64)
+                    || lost < if post { 0.54 } else { 0.40 }
+                    || (low > 0.84 && kept > 0.68)
+                    || (post && kept > 0.72),
             )
         } else {
             if post {
@@ -461,7 +461,8 @@ fn wreck(
             body.set(x, y, 0);
         }
     }
-    [body.scorched(k, seed), shadow]
+    // Even when nearly gone, some walls and paint show what it was.
+    [body.scorched(k.min(0.66), seed), shadow]
 }
 
 /// Every building of a side, damaged and nearly destroyed, for a contact
