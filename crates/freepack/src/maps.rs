@@ -669,7 +669,12 @@ impl Field {
             if self.ground[at] == Ground::Pave {
                 continue;
             }
-            self.ground[at] = Ground::Clear;
+            // Ore lies in a bed of bare, worked soil; in the city on slabs.
+            self.ground[at] = if self.plan.theater == Theater::NewUrban {
+                Ground::Clear
+            } else {
+                Ground::Sand
+            };
             let stage = ((1.0 - d / (r + 0.5)) * 12.0).clamp(2.0, 11.0) as u8;
             // spec: S-0112 claim 4 (the body type of a resource cell)
             let kind = first + (x.wrapping_mul(y) % 12) as u8;
@@ -1188,7 +1193,7 @@ impl Field {
         );
         let (ambient, red, green, blue) = match plan.theater {
             Theater::Temperate => (0.90, 1.0, 1.0, 0.98),
-            Theater::Snow => (0.88, 0.99, 0.99, 1.01),
+            Theater::Snow => (0.93, 1.0, 1.0, 0.97),
             Theater::Urban => (0.88, 1.02, 0.99, 0.95),
             Theater::Desert => (0.92, 1.04, 1.0, 0.93),
             Theater::NewUrban => (0.86, 0.98, 0.98, 1.03),

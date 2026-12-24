@@ -355,6 +355,9 @@ pub fn lighting_table() -> Vec<u8> {
             for (c, v) in row.iter_mut().enumerate().skip(1) {
                 *v = match c {
                     16..=31 => {
+                        // Paint cannot be made brighter than the owner's
+                        // colour, so a painted deck keeps more of its light.
+                        let f = f.max(0.98 - 0.09 * (q - 4.0).abs());
                         let lit = (1.0 - (c as f32 - 16.0) / 14.0) * f;
                         (30.0 - lit * 14.0).round().clamp(16.0, 30.0) as u8
                     }

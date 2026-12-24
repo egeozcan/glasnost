@@ -2831,29 +2831,6 @@ fn close_up(role: &Role, style: Style, shot: &mut Shot) -> Option<Star> {
             shot.off = 1.2;
             shot.blasts.clear();
         }
-        (Role::Dock, Style::Choir) => {
-            // What was bred in the tank swims out under its arch.
-            m = units::craft("VCKRAKEN")
-                .scale(1.30)
-                .whole()
-                .at(V(0.35, 0.0, -0.05));
-            let axes = (V(0.0, 1.0, 0.0), V(0.0, 0.0, 1.0));
-            let copper = mat(0.56, 0.29, 0.15).metal(1.0);
-            let shell = mat(0.16, 0.34, 0.30).metal(0.9);
-            ring(&mut m, V(-0.50, 0.0, 0.10), axes, 1.10, 0.15, copper);
-            ring(&mut m, V(-0.40, 0.0, 0.10), axes, 0.96, 0.06, shell);
-            for i in 0..7 {
-                let a = (0.06 + 0.147 * i as f32) * PI;
-                let p = V(-0.38, 1.10 * a.cos(), 0.10 + 1.10 * a.sin());
-                m.ball(p, V(0.06, 0.07, 0.07), mat(0.70, 0.52, 0.22).metal(1.0));
-            }
-            (shot.bearing, shot.height, shot.tight) = (0.62, 0.10, 0.98);
-            shot.focus = Some((V(-0.6, -1.2, 0.0), V(2.4, 1.2, 1.35)));
-            shot.floor = Floor::Water;
-            shot.sky = Sky::Dusk;
-            shot.off = 1.2;
-            shot.blasts.clear();
-        }
         (Role::Radar, Style::Kiln) => {
             m = role.model(style, 0.1);
             (shot.bearing, shot.height, shot.tight) = (1.20, -0.06, 1.05);
@@ -2963,12 +2940,289 @@ fn close_up(role: &Role, style: Style, shot: &mut Shot) -> Option<Star> {
             shot.off = 1.2;
         }
         (Role::Yard, Style::Meridian) => {
-            // Under the bulge of its great dome, looking up.
-            m = role.model(style, 0.1);
-            (shot.bearing, shot.height, shot.tight) = (0.62, -0.10, 1.04);
-            let (_, hi) = m.bounds().unwrap_or((V(0.0, 0.0, 0.0), V(1.0, 1.0, 1.0)));
-            shot.focus = Some((V(0.75, 0.75, 0.30), V(2.75, 2.35, hi.2 * 0.92)));
-            shot.off = 1.05;
+            // It opens like a flower of plate, light pouring from its heart.
+            let steel = mat(0.52, 0.56, 0.61).metal(1.0);
+            let cyan = glow(0.45, 0.95, 1.0);
+            let hub = V(0.0, 0.0, 0.0);
+            m.cone(hub, V(0.0, 0.0, 0.34), 0.95, 0.72, iron);
+            m.rod(V(0.0, 0.0, 0.30), V(0.0, 0.0, 0.40), 0.62, cyan);
+            for i in 0..7 {
+                let a = i as f32 * TAU / 7.0 + 0.20;
+                let out = V(a.cos(), a.sin(), 0.0);
+                let along = V(-a.sin(), a.cos(), 0.0);
+                let up = V(0.0, 0.0, 1.0);
+                let foot = out.times(0.74) + up.times(0.30);
+                let near = a.cos() > 0.75;
+                let low = if near { 0.45 } else { 1.0 };
+                let mid = out.times(1.30) + up.times(0.30 + 0.50 * low);
+                let tip = out.times(1.52) + up.times(0.30 + 1.02 * low);
+                let face = (out.times(0.73) - up.times(0.68)).unit();
+                m.block(
+                    (foot, mid),
+                    (along, face),
+                    (0.26, 0.05),
+                    (0.44, 0.06),
+                    steel,
+                );
+                m.block((mid, tip), (along, out), (0.44, 0.06), (0.34, 0.05), HOUSE);
+                // A rib down the back and a light at the point.
+                m.rod(foot - face.times(0.02), mid + out.times(0.05), 0.045, gold);
+                m.ball(tip, V(0.075, 0.075, 0.075), cyan);
+                m.ball(mid, V(0.09, 0.09, 0.09), iron.dim(1.5));
+            }
+            // The mast that rises out of it, with a crane's arm.
+            m.rod(V(0.0, 0.0, 0.3), V(0.0, 0.0, 1.55), 0.20, steel);
+            for z in [0.62, 0.92, 1.22] {
+                m.rod(V(0.0, 0.0, z), V(0.0, 0.0, z + 0.09), 0.26, cyan);
+            }
+            m.ball(V(0.0, 0.0, 1.62), V(0.34, 0.34, 0.27), steel);
+            m.rod(V(0.0, 0.0, 1.52), V(0.0, 0.0, 1.62), 0.36, HOUSE);
+            m.rod(V(0.0, 0.0, 1.8), V(0.0, 0.0, 2.3), 0.03, steel);
+            (shot.bearing, shot.height, shot.tight) = (0.30, 0.04, 1.06);
+            shot.focus = Some((V(-0.9, -1.30, 0.20), V(0.9, 1.30, 1.96)));
+            (shot.off, shot.roll) = (1.1, 0.12);
+            shot.sky = Sky::Dusk;
+            shot.blasts.clear();
+            shot.flares = vec![(0.62, 0.62, 0.26, [0.15, 0.5, 0.7])];
+        }
+        (Role::Barracks, Style::Meridian) => {
+            // A rank of Wardens, visors lit, rifles at the shoulder.
+            let steel = mat(0.56, 0.60, 0.65).metal(1.0);
+            let cyan = glow(0.40, 0.95, 1.0);
+            let navy = soft(0.16, 0.21, 0.28);
+            for i in 0..4 {
+                let c = V(-0.62 * i as f32, 0.86 * i as f32 - 0.62, 1.0);
+                let to = |x: f32, y: f32, z: f32| c + V(x, y, z);
+                m.ball(to(0.0, 0.0, 0.10), V(0.40, 0.36, 0.38), steel);
+                m.block(
+                    (to(-0.10, 0.0, 0.40), to(-0.02, 0.0, 0.54)),
+                    (V(1.0, 0.0, 0.0), V(0.0, 1.0, 0.0)),
+                    (0.30, 0.05),
+                    (0.16, 0.03),
+                    HOUSE,
+                );
+                m.ball(to(0.03, 0.0, -0.13), V(0.31, 0.27, 0.32), iron.dim(0.8));
+                for k in -4..=4 {
+                    let a = k as f32 * 0.20;
+                    m.ball(
+                        to(0.385 * a.cos(), 0.36 * a.sin(), 0.02),
+                        V(0.055, 0.075, 0.060),
+                        cyan,
+                    );
+                }
+                for q in [-1.0, 1.0] {
+                    m.rod(
+                        to(0.24, 0.10 * q, -0.22),
+                        to(0.42, 0.19 * q, -0.30),
+                        0.085,
+                        steel,
+                    );
+                }
+                m.ball(to(-0.06, 0.0, -0.72), V(0.42, 0.62, 0.42), navy);
+                m.ball(to(-0.02, -0.50, -0.50), V(0.27, 0.24, 0.23), HOUSE);
+                m.ball(to(-0.02, 0.50, -0.50), V(0.27, 0.24, 0.23), HOUSE);
+                // The rifle stands up before the shoulder.
+                m.rod(
+                    to(0.24, -0.46, -0.95),
+                    to(0.16, -0.46, 0.42),
+                    0.070,
+                    iron.dim(1.3),
+                );
+                m.rod(to(0.17, -0.46, 0.30), to(0.15, -0.46, 0.62), 0.042, steel);
+                m.ball(to(0.15, -0.46, 0.64), V(0.05, 0.05, 0.07), cyan);
+                m.ball(to(0.27, -0.42, -0.42), V(0.12, 0.13, 0.11), iron.dim(0.6));
+            }
+            (shot.bearing, shot.height, shot.tight) = (0.30, -0.06, 1.05);
+            shot.focus = Some((V(-1.2, -1.05, 0.48), V(0.4, 1.05, 1.62)));
+            (shot.off, shot.roll) = (1.1, -0.08);
+            shot.sky = Sky::Night;
+            shot.place = Place::Raid;
+            (shot.skyline, shot.mark) = (Skyline::None, None);
+            shot.blasts.clear();
+            shot.floor = Floor::None;
+        }
+        (Role::Heavy, Style::Meridian) => {
+            // The cut stone itself between its rings, throwing its beam.
+            let steel = mat(0.52, 0.56, 0.61).metal(1.0);
+            let c = V(0.0, 0.0, 1.0);
+            for (k, r, h) in [(0.0f32, 0.46, 0.98), (0.52, 0.42, 0.82)] {
+                let (x, y) = (V(k.cos(), k.sin(), 0.0), V(-k.sin(), k.cos(), 0.0));
+                let up = V(0.0, 0.0, h);
+                let glass = mat(0.30, 0.78, 0.92).metal(0.9);
+                m.block((c, c + up), (x, y), (r, r), (0.02, 0.02), glass);
+                m.block((c, c - up.times(0.75)), (x, y), (r, r), (0.02, 0.02), glass);
+            }
+            m.ball(c, V(0.10, 0.10, 0.20), glow(0.75, 1.0, 1.0));
+            let (x, y) = (V(1.0, 0.0, 0.22).unit(), V(0.0, 1.0, 0.0));
+            ring(&mut m, c, (x, y), 0.92, 0.085, HOUSE);
+            ring(&mut m, c, (x, y), 0.80, 0.030, glow(0.4, 0.9, 1.0));
+            let (x, y) = (V(0.2, 0.9, 0.42).unit(), V(0.0, -0.42, 0.9).unit());
+            ring(&mut m, c, (x, y), 1.12, 0.050, steel);
+            for i in 0..4 {
+                let a = i as f32 * TAU / 4.0 + 0.6;
+                let foot = V(0.62 * a.cos(), 0.62 * a.sin(), -0.35);
+                let knee = V(0.86 * a.cos(), 0.86 * a.sin(), 0.42);
+                m.rod(foot, knee, 0.085, steel);
+                m.rod(knee, V(0.36 * a.cos(), 0.36 * a.sin(), 0.60), 0.060, steel);
+                m.ball(knee, V(0.12, 0.12, 0.12), iron.dim(1.4));
+            }
+            m.cone(V(0.0, 0.0, -1.2), V(0.0, 0.0, 0.30), 0.62, 0.38, steel);
+            m.rod(V(0.0, 0.0, 0.02), V(0.0, 0.0, 0.16), 0.47, HOUSE);
+            let d = V(0.55, -0.80, 0.34).unit();
+            m.rod(c, c + d.times(5.0), 0.085, glow(0.75, 1.0, 1.0));
+            (shot.bearing, shot.height, shot.tight) = (0.28, -0.08, 1.04);
+            shot.focus = Some((V(-0.4, -0.98, 0.10), V(0.4, 0.98, 1.92)));
+            (shot.off, shot.roll) = (1.1, -0.20);
+            (shot.sky, shot.skyline) = (Sky::Dusk, Skyline::None);
+            shot.mark = None;
+            shot.flares = vec![(0.98, 0.20, 0.30, [0.25, 0.8, 1.0])];
+            shot.blasts.clear();
+        }
+        (Role::Depot, Style::Kiln) => {
+            // A spanner as long as a truck bites on a glowing nut.
+            let steel = mat(0.62, 0.66, 0.70).metal(1.0);
+            let c = V(0.0, 0.30, 0.98);
+            let d = V(0.0, -0.80, 0.60).unit();
+            let n = V(0.0, 0.60, 0.80);
+            let front = V(1.0, 0.0, 0.0);
+            // The plate it is screwed to, with its rivets.
+            m.slab(
+                V(-0.62, -2.6, -0.6),
+                V(0.40, 5.2, 3.2),
+                iron.with(Pattern::Hull(0.7)),
+            );
+            for i in 0..14 {
+                let y = -2.1 + 0.33 * i as f32;
+                for z in [0.12, 2.0] {
+                    m.ball(V(-0.21, y, z), V(0.05, 0.07, 0.07), steel);
+                }
+            }
+            m.slab(V(-0.24, -2.6, 0.30), V(0.05, 5.2, 0.26), HOUSE);
+            // The nut: three boxes across each other make six sides.
+            for i in 0..3 {
+                let a = i as f32 * PI / 3.0 + 0.92;
+                let u = V(0.0, a.cos(), a.sin());
+                let w = V(0.0, -a.sin(), a.cos());
+                m.block(
+                    (c - front.times(0.22), c + front.times(0.14)),
+                    (u, w),
+                    (0.36, 0.208),
+                    (0.36, 0.208),
+                    soft(0.98, 0.42, 0.10),
+                );
+            }
+            m.rod(c, c + front.times(0.30), 0.20, iron.dim(1.4));
+            // The jaws, the neck and the long handle.
+            for q in [-1.0, 1.0] {
+                m.block(
+                    (
+                        c + n.times(0.56 * q) + d.times(0.40),
+                        c + n.times(0.54 * q) - d.times(0.44),
+                    ),
+                    (front, n),
+                    (0.15, 0.15),
+                    (0.13, 0.11),
+                    steel,
+                );
+            }
+            m.block(
+                (c + d.times(0.40), c + d.times(0.80)),
+                (front, n),
+                (0.16, 0.71),
+                (0.14, 0.28),
+                steel,
+            );
+            m.block(
+                (c + d.times(0.70), c + d.times(3.2)),
+                (front, n),
+                (0.13, 0.21),
+                (0.13, 0.17),
+                steel,
+            );
+            m.block(
+                (c + d.times(0.92), c + d.times(1.30)),
+                (front, n),
+                (0.15, 0.235),
+                (0.15, 0.23),
+                HOUSE,
+            );
+            // Sparks jump from the nut.
+            for i in 0..22 {
+                let q = |k: i32| noise(i, k, 83);
+                let a = TAU * q(1);
+                let far = 0.45 + 0.60 * q(2);
+                m.ball(
+                    c + V(0.30 + 0.3 * q(3), a.cos() * far, a.sin() * far),
+                    V(0.022, 0.022, 0.022),
+                    glow(1.0, 0.85, 0.45),
+                );
+            }
+            (shot.bearing, shot.height, shot.tight) = (0.36, -0.10, 1.08);
+            shot.focus = Some((V(-0.1, -1.75, 0.10), V(0.2, 0.95, 2.20)));
+            (shot.off, shot.roll) = (1.1, 0.06);
+            shot.sky = Sky::Inferno;
+            shot.blasts.clear();
+            shot.flares = vec![(0.42, 0.42, 0.14, [0.5, 0.2, 0.05])];
+        }
+        (Role::Dock, Style::Choir) => {
+            // A brass screw like a flower, at the stern of what is grown here.
+            let hull = mat(0.18, 0.33, 0.29).metal(0.8);
+            let copper = mat(0.56, 0.31, 0.17).metal(1.0);
+            let green = glow(0.42, 1.0, 0.28);
+            let c = V(0.0, 0.0, 0.98);
+            m.ball(c - V(2.1, 0.0, 0.0), V(2.0, 0.92, 0.86), hull);
+            for i in 0..4 {
+                let x = -0.75 - 0.42 * i as f32;
+                let r = (1.0 - ((x + 2.1) / 2.0).powi(2)).max(0.0).sqrt();
+                m.rod(
+                    c + V(x - 0.05, 0.0, 0.0),
+                    c + V(x + 0.05, 0.0, 0.0),
+                    0.93 * r,
+                    gold,
+                );
+            }
+            // Fins above and below, lit along the edge.
+            for q in [-1.0, 1.0] {
+                m.block(
+                    (c + V(-1.0, 0.0, 0.30 * q), c + V(-0.72, 0.0, 1.30 * q)),
+                    (V(1.0, 0.0, 0.0), V(0.0, 1.0, 0.0)),
+                    (0.50, 0.07),
+                    (0.22, 0.03),
+                    HOUSE,
+                );
+            }
+            m.cone(
+                c - V(0.30, 0.0, 0.0),
+                c + V(0.02, 0.0, 0.0),
+                0.34,
+                0.24,
+                copper,
+            );
+            m.rod(c, c + V(0.16, 0.0, 0.0), 0.24, gold);
+            m.ball(c + V(0.17, 0.0, 0.0), V(0.15, 0.20, 0.20), copper);
+            m.ball(c + V(0.28, 0.0, 0.0), V(0.07, 0.08, 0.08), green);
+            for i in 0..5 {
+                let a = i as f32 * TAU / 5.0 + 0.35;
+                let out = V(0.0, a.cos(), a.sin());
+                let turn = V(0.55, -0.83 * a.sin(), 0.83 * a.cos()).unit();
+                let thin = V(0.83, 0.55 * a.sin(), -0.55 * a.cos()).unit();
+                let at = |k: f32| c + out.times(k) + V(0.06, 0.0, 0.0);
+                for (p, q, w0, w1) in [
+                    (0.16, 0.46, 0.12, 0.31),
+                    (0.46, 0.78, 0.31, 0.34),
+                    (0.78, 1.00, 0.34, 0.20),
+                ] {
+                    m.block((at(p), at(q)), (turn, thin), (w0, 0.035), (w1, 0.028), gold);
+                }
+            }
+            (shot.bearing, shot.height, shot.tight) = (0.34, 0.02, 1.0);
+            shot.focus = Some((V(-0.3, -1.06, 0.06), V(0.2, 1.06, 1.94)));
+            (shot.off, shot.roll) = (1.1, 0.10);
+            shot.sky = Sky::Storm;
+            shot.skyline = Skyline::None;
+            shot.floor = Floor::Water;
+            shot.blasts.clear();
+            shot.flares.clear();
         }
         (Role::Pad, Style::Meridian) => {
             // The Swift lifts off the ring on a column of light.
@@ -3626,7 +3880,7 @@ fn shoot(id: &str, job: &Job) -> Vec<Rgb> {
             match *who {
                 "MEWARD" => shot.skyline = Skyline::Towers,
                 "MEWRIGHT" => shot.sky = Sky::Hangar,
-                "MEAUREL" => shot.tight = 0.85,
+                "MEAUREL" => shot.tight = 0.96,
                 "MEAEGIS" => shot.sky = Sky::Night,
                 "KISTOKE" | "KIFOREM" => shot.skyline = Skyline::Works,
                 "KIBOIL" => shot.sky = Sky::Storm,

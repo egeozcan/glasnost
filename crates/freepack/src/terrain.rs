@@ -269,7 +269,7 @@ impl Theater {
                 )
             }
             (Theater::Desert, Sand) => scale([0.47, 0.36, 0.25], 1.0 + 0.7 * g + 0.3 * own(4, 1)),
-            (Theater::Desert, Green) => mix([0.31, 0.34, 0.17], [0.60, 0.52, 0.33], 0.30 + 2.0 * g),
+            (Theater::Desert, Green) => mix([0.35, 0.35, 0.18], [0.62, 0.53, 0.35], 0.46 + 2.0 * g),
             (Theater::NewUrban, Clear) => {
                 let slab = slabs(u, v, 2, 0.02);
                 let c = scale(
@@ -513,7 +513,7 @@ fn street(c: Rgb, u: f32, v: f32, k: i32) -> Rgb {
         5 => {
             let stain =
                 1.0 - (x * x + 1.6 * y * y).sqrt() / (0.20 + 0.20 * smooth(u * 5.0, v * 5.0, 813));
-            scale(c, 1.0 - 0.30 * (stain * 2.0).clamp(0.0, 1.0))
+            scale(c, 1.0 - 0.13 * (stain * 2.0).clamp(0.0, 1.0))
         }
         6 => {
             // Moss creeps out of the crossing of the joints.

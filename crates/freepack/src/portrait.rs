@@ -527,9 +527,9 @@ impl Flesh {
             }
             Part::Lip if self.glamour => tone(
                 [
-                    self.skin[0] * 0.80,
-                    self.skin[1] * 0.40,
-                    self.skin[2] * 0.40,
+                    self.skin[0] * 0.86,
+                    self.skin[1] * 0.16,
+                    self.skin[2] * 0.18,
                 ],
                 0.12,
             ),
@@ -739,6 +739,34 @@ const FIRE: Rgb = [3.2, 1.4, 0.32];
 
 /// A gloved fist about something upright; `s` is the side its arm comes
 /// from.
+/// Goggles over the eyes on a dark strap: two deep cups with lenses.
+fn goggles(m: &mut Model, cup: Mat, lens: Mat, size: f32) {
+    let v = |x: f32, y: f32, z: f32| V(x, y, z);
+    for q in [-1.0, 1.0] {
+        limb(
+            m,
+            &[
+                v(0.02, 0.70 * q, 0.10),
+                v(0.40, 0.58 * q, 0.08),
+                v(0.62, 0.36 * q, 0.05),
+            ],
+            0.105,
+            0.085,
+            SOOT,
+        );
+        let c = v(0.58, 0.262 * q, 0.03);
+        let d = v(0.97, 0.20 * q, 0.02).unit();
+        m.rod(c, c + d.times(0.25), size, cup);
+        m.rod(c + d.times(0.22), c + d.times(0.29), size + 0.022, cup);
+        m.ball(
+            c + d.times(0.245),
+            V(0.085, size - 0.035, size - 0.035),
+            lens,
+        );
+    }
+    m.rod(v(0.80, -0.10, 0.06), v(0.80, 0.10, 0.06), 0.045, cup);
+}
+
 fn fist(m: &mut Model, at: V, s: f32, tone: Mat) {
     m.ball(at + V(-0.10, 0.10 * s, 0.0), V(0.24, 0.20, 0.30), tone);
     for i in 0..4 {
@@ -874,11 +902,24 @@ pub fn sit(id: &str) -> (Star, Look) {
                 m.rod(c + d.times(k), c + d.times(k + 0.20), 0.47, GUNMETAL);
             }
             m.rod(c + d.times(1.62), c + d.times(1.68), 0.31, CYAN);
-            // A gun sight on an arm of the helmet covers one eye.
-            let q = v(0.72, 0.25, 0.04);
+            // A dark visor, and a gun sight before one eye.
+            limb(
+                &mut m,
+                &[
+                    v(0.12, -0.66, 0.08),
+                    v(0.62, -0.42, 0.06),
+                    v(0.82, 0.0, 0.05),
+                    v(0.62, 0.42, 0.06),
+                    v(0.12, 0.66, 0.08),
+                ],
+                0.150,
+                0.150,
+                mat(0.05, 0.08, 0.11).metal(1.0),
+            );
+            let q = v(0.78, 0.25, 0.04);
             let to = v(0.97, 0.24, 0.0).unit();
             m.rod(q - to.times(0.10), q + to.times(0.26), 0.215, GUNMETAL);
-            m.ball(q + to.times(0.22), V(0.090, 0.175, 0.175), CYAN);
+            m.ball(q + to.times(0.24), V(0.090, 0.175, 0.175), CYAN);
             limb(
                 &mut m,
                 &[v(0.0, 0.78, 0.32), v(0.55, 0.62, 0.22), q],
@@ -894,7 +935,7 @@ pub fn sit(id: &str) -> (Star, Look) {
             Some(Flesh {
                 skin: [0.64, 0.41, 0.29],
                 hair: [0.10, 0.07, 0.06],
-                shout: 0.0,
+                shout: 0.85,
                 scowl: 1.6,
                 jaw: 1.05,
                 build: (1.02, 0.94),
@@ -911,24 +952,8 @@ pub fn sit(id: &str) -> (Star, Look) {
             let white = soft(0.74, 0.75, 0.72);
             bust(&mut m, white, white.metal(0.2), 0.96);
             collar(&mut m, white, 0.60);
-            // Goggles pushed up on the helmet, on a broad strap.
-            for s in [-1.0, 1.0] {
-                limb(
-                    &mut m,
-                    &[v(0.05, 0.76 * s, 0.50), v(0.66, 0.42 * s, 0.62)],
-                    0.075,
-                    0.075,
-                    SOOT,
-                );
-                let c = v(0.66, 0.245 * s, 0.66);
-                let d = v(0.90, 0.22 * s, 0.36).unit();
-                m.rod(c, c + d.times(0.20), 0.215, GUNMETAL);
-                m.ball(
-                    c + d.times(0.16),
-                    V(0.085, 0.165, 0.165),
-                    mat(0.10, 0.20, 0.26).metal(1.0),
-                );
-            }
+            // Work goggles, bright with the sparks before them.
+            goggles(&mut m, GUNMETAL, glow(0.20, 0.66, 0.84), 0.225);
             // The cable drum on the back, and its aerial.
             for y in [0.55, 1.35] {
                 m.rod(v(-0.95, y, -0.55), v(-0.95, y + 0.10, -0.55), 0.92, STEEL);
@@ -940,6 +965,7 @@ pub fn sit(id: &str) -> (Star, Look) {
             look.height = -0.12;
             look.mood = 2;
             look.bearing = -0.40;
+            look.flares = &[(0.10, 0.62, 0.20, [0.35, 0.9, 1.2])];
             Some(Flesh {
                 skin: [0.86, 0.63, 0.50],
                 hair: [0.70, 0.67, 0.62],
@@ -1090,24 +1116,8 @@ pub fn sit(id: &str) -> (Star, Look) {
                 CHROME,
                 CYAN,
             );
-            // Flying goggles pushed up over the brow, on a dark strap.
-            for q in [-1.0, 1.0] {
-                limb(
-                    &mut m,
-                    &[v(0.05, 0.72 * q, 0.44), v(0.60, 0.44 * q, 0.62)],
-                    0.075,
-                    0.075,
-                    GUNMETAL,
-                );
-                let c = v(0.62, 0.250 * q, 0.66);
-                let d = v(0.90, 0.20 * q, 0.35).unit();
-                m.rod(c, c + d.times(0.18), 0.225, BRASS);
-                m.ball(
-                    c + d.times(0.15),
-                    V(0.075, 0.170, 0.170),
-                    glow(0.28, 0.80, 0.95),
-                );
-            }
+            // Flying goggles that mirror the sky, on a dark strap.
+            goggles(&mut m, GUNMETAL, glow(1.0, 0.56, 0.16), 0.205);
             fist(&mut m, v(0.66, 1.16, -0.62), 1.0, RUBBER);
             look.roll = -0.08;
             look.mood = 0;
@@ -1269,8 +1279,8 @@ pub fn sit(id: &str) -> (Star, Look) {
                 skin: [0.80, 0.52, 0.40],
                 hair: [0.20, 0.13, 0.09],
                 jaw: 1.12,
-                scowl: 0.05,
-                shout: 0.10,
+                scowl: 0.9,
+                shout: 0.55,
                 moustache: true,
                 build: (1.10, 0.96),
                 nose: 1.55,
