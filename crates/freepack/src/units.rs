@@ -206,6 +206,33 @@ fn lamp(m: &mut Model, c: V) {
     m.ball(c, V(0.022, 0.032, 0.032), LAMP);
 }
 
+/// What a crew hangs on its machine: a hatch, two cans in a rack, a crate
+/// with a warning on it and an aerial.
+fn kit(m: &mut Model, c: V, k: f32) {
+    for i in 0..2 {
+        let y = 0.075 * k * (i as f32 - 0.5) * 2.0;
+        block(
+            m,
+            c + V(0.0, y, 0.0),
+            V(0.07 * k, 0.13 * k, 0.15 * k),
+            CANVAS,
+        );
+        block(
+            m,
+            c + V(0.0, y, 0.15 * k),
+            V(0.03 * k, 0.05 * k, 0.03 * k),
+            GUNMETAL,
+        );
+    }
+    block(
+        m,
+        c + V(0.0, 0.0, 0.05 * k),
+        V(0.085 * k, 0.32 * k, 0.025),
+        GUNMETAL,
+    );
+    whip(m, c + V(0.0, 0.17 * k, 0.05), 0.40);
+}
+
 /// A whip aerial.
 fn whip(m: &mut Model, c: V, h: f32) {
     m.rod(c, c + V(0.0, 0.0, 0.05), 0.028, GUNMETAL);
@@ -2529,6 +2556,22 @@ fn choir(id: &str) -> Craft {
                     );
                 }
             }
+            kit(&mut m, V(-0.44, 0.0, 0.34), 1.1);
+            // Bolted plates over the shoulders of its shell.
+            for s in SIDES {
+                m.taper(
+                    V(-0.22, 0.42 * s - 0.09, 0.30),
+                    V(0.30, 0.18, 0.12),
+                    [0.05, 0.05, 0.03, 0.03],
+                    GUNMETAL,
+                );
+                m.taper(
+                    V(0.33, 0.20 * s - 0.08, 0.36),
+                    V(0.05, 0.16, 0.08),
+                    [0.02, 0.0, 0.0, 0.0],
+                    HAZARD,
+                );
+            }
             let mut t = Model::new();
             t.rod(V(-0.04, 0.0, 0.46), V(-0.04, 0.0, 0.52), 0.21, BRASS);
             t.ball(V(-0.04, 0.0, 0.54), V(0.26, 0.21, 0.15), HOUSE);
@@ -2679,6 +2722,15 @@ fn choir(id: &str) -> Craft {
                 eye(&mut m, V(0.61, 0.24 * s, 0.53), X, 0.046);
             }
             tank(&mut m, V(-0.52, -0.13, 0.30), V(-0.52, 0.13, 0.30), 0.080);
+            kit(&mut m, V(-0.48, 0.0, 0.36), 0.9);
+            for s in SIDES {
+                m.taper(
+                    V(0.10, 0.23 * s - 0.02, 0.10),
+                    V(0.34, 0.04, 0.13),
+                    [0.04, 0.04, 0.0, 0.0],
+                    HAZARD,
+                );
+            }
         }
         "VCLOUSE" => {
             // The carrier: an armoured train of five hoops on many feet.
@@ -2735,6 +2787,13 @@ fn choir(id: &str) -> Craft {
                     COPPER,
                 );
             }
+            kit(&mut m, V(-0.20, 0.0, 0.44), 0.9);
+            m.taper(
+                V(0.72, -0.18, 0.06),
+                V(0.06, 0.36, 0.09),
+                [0.0, 0.02, 0.03, 0.03],
+                HAZARD,
+            );
             // The door astern.
             m.rod(V(-0.50, 0.0, 0.22), V(-0.45, 0.0, 0.22), 0.19, GUNMETAL);
             // It stands open: a lit hold over a ribbed brass ramp let down behind.

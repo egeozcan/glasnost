@@ -350,17 +350,17 @@ fn broken(lens: &Lens, model: &Model, post: bool, k: f32, seed: i32) -> Model {
         let kept = area(&left) / area(&whole);
         let same = before.as_ref().is_some_and(|b| {
             let new = left.px.iter().zip(&b.px).filter(|(a, b)| a != b).count();
-            (new as f32) < if post { 0.27 } else { 0.22 } * area(b)
+            (new as f32) < 0.32 * area(b)
         });
         let (over, under) = if k > 0.6 {
             (
                 kept < 0.52
                     || !same
-                        && (low < if post { 0.30 } else { 0.52 }
-                            || kept < if post { 0.46 } else { 0.66 }),
-                (same && kept > 0.64)
+                        && (low < if post { 0.30 } else { 0.44 }
+                            || kept < if post { 0.46 } else { 0.58 }),
+                (same && kept > 0.56)
                     || lost < if post { 0.54 } else { 0.40 }
-                    || (low > 0.84 && kept > 0.68)
+                    || (low > 0.72 && kept > 0.60)
                     || (post && kept > 0.72),
             )
         } else {
@@ -466,7 +466,11 @@ fn wreck(
         }
     }
     // Even when nearly gone, some walls and paint show what it was.
-    [body.scorched(k.min(0.52), seed), shadow]
+    // Hurt, it is still clean; nearly gone, it is black with soot.
+    [
+        body.scorched(if k > 0.6 { 0.58 } else { 0.38 }, seed),
+        shadow,
+    ]
 }
 
 /// Every building of a side, damaged and nearly destroyed, for a contact

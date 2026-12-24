@@ -93,7 +93,7 @@ fn blast(r: f32, frames: usize, seed: i32, heat: Heat) -> Vec<Picture> {
                             r * (0.55 * y * open + 0.2 * q(6)),
                         ),
                         r: r * r0 * (0.30 + 0.80 * open + 0.18 * g),
-                        heat: 1.62 - 2.75 * g - 0.55 * rise + 0.20 * y + 0.70 * (q(7) - 0.5),
+                        heat: 1.46 - 2.55 * g - 0.55 * rise + 0.20 * y + 0.70 * (q(7) - 0.5),
                     }
                 })
                 .collect();
@@ -834,73 +834,92 @@ fn splash(r: f32, frames: usize, seed: i32) -> Vec<Picture> {
         .collect()
 }
 
-/// A dome that closes over a place.
+/// A shield closing over the ground: half a ball of flat facets. Each takes
+/// the light its own way and lets the ground through accordingly; the
+/// Compact's are cut like glass, the Combine's are riveted plates.
 fn dome(r: f32, frames: usize, ramp: Ramp, lamp: u8) -> Vec<Picture> {
     let (w, h) = ((r * 2.0) as i32 / 2 * 2 + 8, (r * 2.0) as i32 / 2 * 2 + 8);
+    let sun = V(-0.45, 0.35, 0.82).unit();
+    let facets: Vec<V> = (0..150)
+        .map(|i| {
+            let z = 1.0 - 2.0 * (i as f32 + 0.5) / 150.0;
+            let a = i as f32 * 2.399_963;
+            let q = (1.0 - z * z).sqrt();
+            V(q * a.cos(), q * a.sin(), z)
+        })
+        .collect();
     (0..frames)
         .map(|f| {
             let t = (f as f32 + 0.5) / frames as f32;
             let (grow, thin) = ((t * 2.2).min(1.0), ((t - 0.6) * 2.5).max(0.0));
+            let k = (r * (1.0 - (1.0 - grow).powi(2))).max(1.0);
             paint(w, h, |x, y| {
-                let y = y + r * 0.05;
-                let k = r * (1.0 - (1.0 - grow).powi(2));
-                // The upper half of a ball and its foot on the ground.
-                let edge = if y < 0.0 {
-                    (x * x + y * y * 1.3).sqrt()
-                } else {
-                    (x * x + 4.0 * y * y).sqrt()
-                } / k.max(1.0);
-                if edge > 1.0 {
+                let (a, b) = (x / k, -y / k);
+                let near = 1.0 - a * a - b * b;
+                if near < 0.0 {
                     return None;
                 }
-                let hex =
-                    ((x * 0.22).sin() + (x * 0.11 + y * 0.19).sin() + (x * 0.11 - y * 0.19).sin())
-                        .abs();
-                let hex = if ramp == Ramp::Rust {
-                    // The Combine's is of riveted plates, molten at the seams.
-                    let (a, b) = (x / k.max(1.0), (y / k.max(1.0)).min(0.0));
-                    let row = (1.0 + b) * 5.0;
-                    let round = a / (1.0 - 0.95 * b * b).max(0.05).sqrt();
-                    let col = round.clamp(-1.0, 1.0).asin() * 2.6 + 0.5 * (row.floor() % 2.0) + 9.0;
-                    let seam = row.fract() < 0.13 || col.fract() < 0.09;
-                    let rivet =
-                        (row.fract() - 0.32).abs() < 0.06 && (col.fract() * 5.0).fract() < 0.22;
-                    if y > 0.0 {
-                        // Its foot lies open on the ground.
-                        1.0
-                    } else if seam || rivet {
-                        0.0
-                    } else {
-                        1.0
-                    }
-                } else {
-                    hex
-                };
-                let rim = edge.powi(5);
-                // The field flickers: brighter in slow swells, torn where weak.
-                let surge = wisps(x + 40.0, y + 70.0 * t + 40.0, 0.22 * r, 19) - 0.5;
-                let v = rim * 1.1 + if hex < 0.22 { 0.40 } else { 0.0 } + 1.1 * surge - thin;
-                let speck = noise(x as i32 + 200, y as i32 + 200, 5) < 0.10 * (1.0 - thin);
-                if v > 0.95 {
-                    Some(Dot::Lamp(lamp))
-                } else if v > 0.25 || speck {
-                    Some(Dot::Tone(ramp, 0.45 + 0.6 * v.max(0.1)))
-                } else if thin < 0.6 && {
-                    // The skin between is glass: denser toward the rim, with
-                    // the sun's gleam on its shoulder.
-                    let (gx, gy) = (x / k.max(1.0) + 0.38, y / k.max(1.0) + 0.55);
-                    let gleam = 1.0 - (gx * gx + 1.8 * gy * gy).sqrt() / 0.30;
-                    0.10 + 0.55 * edge.powi(3) + 0.8 * gleam.max(0.0)
-                        > 0.35 * screen(x as i32 + 512, y as i32 + 512)
-                            + 0.65 * noise(x as i32 + 512, y as i32 + 512, 21)
-                } {
-                    Some(Dot::Tone(
-                        ramp,
-                        0.34 + 0.40 * edge.powi(2) - 0.30 * y / k.max(1.0),
-                    ))
-                } else {
-                    None
+                // The point of the ball that the viewer sees here.
+                let deep = near.sqrt();
+                let p = V(a, 0.87 * deep - 0.5 * b, 0.5 * deep + 0.87 * b);
+                if p.2 < 0.0 {
+                    return None;
                 }
+                let (n, seam) = if ramp == Ramp::Rust {
+                    let row = p.2.asin() / (0.5 * PI) * 5.0;
+                    let round = (row.floor() + 0.5) / 5.0 * 0.5 * PI;
+                    let count = (16.0 * round.cos()).round().max(3.0);
+                    let col = (p.1.atan2(p.0) / TAU + 0.5) * count + 0.5 * (row.floor() % 2.0);
+                    let turn =
+                        ((col.floor() + 0.5 - 0.5 * (row.floor() % 2.0)) / count - 0.5) * TAU;
+                    let n = V(
+                        round.cos() * turn.cos(),
+                        round.cos() * turn.sin(),
+                        round.sin(),
+                    );
+                    let side = (col.fract() - 0.5).abs() * round.cos() * TAU / count;
+                    let edge = (0.5 * round.cos() * TAU / count - side)
+                        .min((0.5 - (row.fract() - 0.5).abs()) * 0.1 * PI);
+                    (n, edge)
+                } else {
+                    let (mut one, mut two) = ((f32::MIN, V(0.0, 0.0, 1.0)), f32::MIN);
+                    for &q in &facets {
+                        let d = q.dot(p);
+                        if d > one.0 {
+                            two = one.0;
+                            one = (d, q);
+                        } else if d > two {
+                            two = d;
+                        }
+                    }
+                    (one.1, 3.2 * (one.0 - two))
+                };
+                let rim = (1.0 - deep).powi(3);
+                // A wave of light climbs the shield as it closes and sinks.
+                let wave = (-((p.2 - 1.6 * t) / 0.16).powi(2)).exp();
+                let foot = (-(p.2 / 0.05).powi(2)).exp();
+                let pulse = noise((n.0 * 50.0) as i32, (n.1 * 50.0) as i32, 5 + (f / 3) as i32);
+                let light = n.dot(sun).max(0.0);
+                let line = if seam < 2.2 / k {
+                    0.42 + 0.3 * light
+                } else {
+                    0.0
+                };
+                let v = line + 0.75 * rim + 0.55 * wave + 0.5 * foot - thin * (0.5 + pulse);
+                let dots = screen(x as i32 + 512, y as i32 + 512);
+                if v > 0.92 {
+                    return Some(Dot::Lamp(lamp));
+                }
+                if v > 0.34 + 0.25 * thin * dots {
+                    return Some(Dot::Tone(ramp, 0.34 + 0.62 * v));
+                }
+                // How much each facet hides, and how it shines.
+                let gleam = light.powi(9);
+                let cover = 0.16 + 0.26 * rim + 0.18 * pulse + 0.75 * gleam + 0.4 * wave;
+                (cover * (1.0 - thin) > dots).then_some(Dot::Tone(
+                    ramp,
+                    0.22 + 0.36 * light + 0.45 * gleam + 0.3 * wave,
+                ))
             })
         })
         .collect()
@@ -1228,7 +1247,7 @@ fn cloud(seed: i32) -> Vec<Picture> {
                     Puff {
                         at: V(at.0, at.1 + 18.0, at.2),
                         r: r * (0.45 + 0.55 * on),
-                        heat: if spark { 0.95 - d / 60.0 } else { -1.0 },
+                        heat: if spark { 1.25 - d / 48.0 } else { -1.0 },
                     }
                 })
                 .collect();

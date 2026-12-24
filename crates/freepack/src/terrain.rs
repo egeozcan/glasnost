@@ -438,18 +438,18 @@ impl Theater {
         let own = (wrap(u, v, 4, k * 31 + 63) - 0.5) * inside(u, v);
         // Broad swells and calm patches, and a glint here and there.
         let calm = (wrap(u, v, 2, k * 17 + 67) - 0.5) * inside(u, v);
-        let t = (0.06 + 0.10 * calm) * wave
+        let t = (0.105 + 0.12 * calm) * wave
             + 0.42 * own
             + 0.40 * calm
             + 0.24 * (wrap(u, v, 18, 64) - 0.5);
         let t = 0.20 * (t / 0.20).tanh();
         // Crests break in loose groups, each a streak of its own length.
-        let crest = (0..[0, 2, 0, 0, 0, 0, 1][k as usize % 7])
+        let crest = (0..[1, 3, 0, 1, 2, 0, 1][k as usize % 7])
             .map(|i| {
                 let q = |s: i32| noise(k * 5 + i, s, 69);
                 let (x0, y0) = (0.44 * (q(1) - 0.5), 0.52 * (q(2) - 0.5));
                 let (x, y) = (0.7 * (u - v) - x0, 0.7 * (u + v - 1.0) - y0);
-                let long = 0.06 + 0.13 * q(3);
+                let long = 0.07 + 0.17 * q(3);
                 let bow = y - 0.04 * (x * (7.0 + 5.0 * q(4))).sin();
                 1.0 - (bow / (0.022 + 0.022 * q(5))).powi(2) - (x / long).powi(2)
             })

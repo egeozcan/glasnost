@@ -827,6 +827,16 @@ pub fn sit(id: &str) -> (Star, Look) {
                 0.085,
                 GUNMETAL,
             );
+            // A respirator with a filter on each side of a steel snout.
+            m.ball(v(0.62, 0.0, -0.46), V(0.33, 0.36, 0.30), RUBBER);
+            m.rod(v(0.80, 0.0, -0.46), v(1.02, 0.0, -0.49), 0.150, STEEL);
+            m.rod(v(1.00, 0.0, -0.49), v(1.03, 0.0, -0.49), 0.100, SOOT);
+            for s in [-1.0, 1.0] {
+                let (a, b) = (v(0.70, 0.26 * s, -0.55), v(0.96, 0.52 * s, -0.68));
+                m.rod(a, b, 0.170, GUNMETAL);
+                m.rod(a + v(0.17, 0.17 * s, -0.09), b, 0.195, STEEL);
+                m.rod(b, b + v(0.02, 0.02 * s, -0.01), 0.120, SOOT);
+            }
             gun(
                 &mut m,
                 v(0.42, -1.05, -1.9),
@@ -1167,6 +1177,14 @@ pub fn sit(id: &str) -> (Star, Look) {
                 0.06,
                 SOOT,
             );
+            // An iron jaw guard, slotted to breathe through.
+            m.ball(v(0.50, 0.0, -0.60), V(0.42, 0.50, 0.30), IRON);
+            m.rod(v(0.10, -0.50, -0.36), v(0.10, 0.50, -0.36), 0.05, BRASS);
+            for i in -2..=2 {
+                let a = 0.36 * i as f32;
+                let q = |z: f32| v(0.50 + 0.43 * a.cos(), 0.50 * a.sin(), z);
+                m.rod(q(-0.68), q(-0.50), 0.034, EMBER);
+            }
             // The rocket in its pipe.
             let d = v(1.0, 0.10, 0.22).unit();
             let c = v(-0.5, 1.02, -0.45);

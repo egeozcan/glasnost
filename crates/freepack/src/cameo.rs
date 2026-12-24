@@ -1729,7 +1729,7 @@ fn vehicle_shot(id: &str, style: Style, role: usize) -> Shot {
     // Each has its own angle: what marks it in the field fills the frame.
     let angle = match id {
         "MEFOUND" => (-0.72, 0.10, 0.98),
-        "MEGLEAN" => (0.62, 0.10, 1.06),
+        "MEGLEAN" => (0.95, 0.10, 1.06),
         "MESKIFF" => (0.52, 0.26, 1.06),
         "MEHALO" => (-0.66, 0.15, 1.06),
         "MEVIGIL" => (-0.62, 0.0, 1.06),
@@ -2006,30 +2006,37 @@ fn power(name: &str) -> (Star, Shot) {
             s.flares = Vec::new();
         }
         "GrandChorus" => {
-            // The organ speaks: rings of sound leave its great horns.
-            for (y, z, r) in [(0.0, 1.05, 0.62), (-0.95, 0.75, 0.42), (0.95, 0.75, 0.42)] {
-                m.cone(V(-1.0, y * 0.5, 0.2), V(-0.35, y, z), 0.10, 0.16, BRASS);
-                m.cone(V(-0.40, y, z), V(0.25, y * 1.05, z), 0.14, r, BRASS);
-                m.rod(V(0.23, y * 1.05, z), V(0.27, y * 1.05, z), r + 0.04, COPPER);
+            // The organ speaks: a rank of great pipes, light roaring from
+            // their throats.
+            for i in 0..7 {
+                let y = -1.26 + 0.42 * i as f32;
+                let tall = [1.05, 1.45, 1.85, 2.20, 1.95, 1.50, 1.10][i];
+                let tone = if i % 2 == 0 { COPPER } else { BRASS };
+                m.cone(V(0.0, y, -0.2), V(0.0, y, 0.25), 0.05, 0.19, tone);
+                m.rod(V(0.0, y, 0.25), V(0.0, y, tall), 0.19, tone);
+                m.rod(V(0.0, y, tall - 0.14), V(0.0, y, tall), 0.225, HOUSE);
                 m.rod(
-                    V(0.26, y * 1.05, z),
-                    V(0.285, y * 1.05, z),
-                    r * 0.86,
-                    soft(0.02, 0.03, 0.02),
+                    V(0.0, y, tall),
+                    V(0.0, y, tall + 0.02),
+                    0.16,
+                    glow(0.55, 1.0, 0.35),
                 );
-                m.ball(
-                    V(0.27, y * 1.05, z),
-                    V(0.10, r * 0.30, r * 0.30),
+                // The mouth, lit from inside, under its lip.
+                m.slab(
+                    V(0.12, y - 0.11, 0.34),
+                    V(0.09, 0.22, 0.17),
                     glow(0.45, 1.0, 0.30),
                 );
+                m.slab(V(0.13, y - 0.14, 0.50), V(0.11, 0.28, 0.05), tone.dim(1.3));
             }
+            m.slab(V(-0.3, -1.6, 0.86), V(0.52, 3.2, 0.10), IRON);
             s.sky = Sky::Murk;
             s.skyline = Skyline::Spires;
-            s.bearing = 0.42;
-            s.height = -0.03;
-            s.tight = 1.25;
+            s.bearing = 0.52;
+            s.height = -0.10;
+            s.tight = 1.12;
             s.bolt = 0;
-            s.flares = vec![(0.62, 0.42, 0.34, [0.08, 0.35, 0.08])];
+            s.flares = vec![(0.50, 0.10, 0.42, [0.20, 0.75, 0.18])];
         }
         _ => {
             // Far Whisper: a great ear of copper turned to the pale disc.
@@ -2041,7 +2048,7 @@ fn power(name: &str) -> (Star, Shot) {
                 mat(0.18, 0.31, 0.28),
             );
             m.rod(V(0.0, 0.0, 0.84), V(0.0, 0.0, 0.94), 0.32, BRASS);
-            let d = V(0.55, -0.55, 0.62).unit();
+            let d = V(0.10, -0.80, 0.55).unit();
             let c = V(0.0, 0.0, 1.05);
             m.ball(c, V(0.24, 0.24, 0.24), BRASS);
             for (a, b, r0, r1) in [
@@ -2060,14 +2067,14 @@ fn power(name: &str) -> (Star, Shot) {
             );
             m.ball(
                 c + d.times(1.12),
-                V(0.30, 0.30, 0.30),
+                V(0.16, 0.16, 0.16),
                 glow(0.45, 1.0, 0.30),
             );
             s.sky = Sky::Verdigris;
             s.skyline = Skyline::Ruins;
             s.bearing = -0.25;
             s.height = -0.04;
-            s.tight = 1.10;
+            s.tight = 0.84;
         }
     }
     (
@@ -2790,7 +2797,7 @@ fn shoot(id: &str, job: &Job) -> Vec<Rgb> {
                 "MEKEEL" => Some(([0.10, 0.0, 0.10], [1.0, 1.0, 1.0])),
                 "MEFOUND" => Some(([0.02, 0.0, 0.05], [1.0, 1.0, 1.0])),
                 "MESKIFF" => Some(([0.04, 0.0, 0.05], [1.0, 1.0, 0.95])),
-                "MEVIGIL" => Some(([0.12, 0.0, 0.42], [1.0, 1.0, 1.0])),
+                "MEVIGIL" => Some(([0.12, 0.0, 0.24], [1.0, 1.0, 1.0])),
                 "MEHALO" => Some(([0.02, 0.0, 0.0], [1.0, 1.0, 0.80])),
                 "KIANVIL" => Some(([0.30, 0.05, 0.10], [1.0, 0.95, 0.95])),
                 "VCBEHEM" => Some(([0.56, 0.42, 0.0], [1.0, 1.0, 0.92])),
