@@ -1180,10 +1180,22 @@ pub fn sit(id: &str) -> (Star, Look) {
             // An iron jaw guard, slotted to breathe through.
             m.ball(v(0.50, 0.0, -0.60), V(0.42, 0.50, 0.30), IRON);
             m.rod(v(0.10, -0.50, -0.36), v(0.10, 0.50, -0.36), 0.05, BRASS);
-            for i in -2..=2 {
-                let a = 0.36 * i as f32;
-                let q = |z: f32| v(0.50 + 0.43 * a.cos(), 0.50 * a.sin(), z);
-                m.rod(q(-0.68), q(-0.50), 0.034, EMBER);
+            let c = v(0.86, 0.0, -0.62);
+            m.rod(c, c + v(0.14, 0.0, -0.02), 0.20, GUNMETAL);
+            m.rod(
+                c + v(0.10, 0.0, -0.01),
+                c + v(0.17, 0.0, -0.02),
+                0.225,
+                BRASS,
+            );
+            m.rod(c + v(0.15, 0.0, -0.02), c + v(0.18, 0.0, -0.03), 0.17, SOOT);
+            for z in [-0.08, 0.0, 0.08] {
+                m.rod(
+                    c + v(0.18, -0.13, z - 0.02),
+                    c + v(0.18, 0.13, z - 0.02),
+                    0.022,
+                    IRON,
+                );
             }
             // The rocket in its pipe.
             let d = v(1.0, 0.10, 0.22).unit();
@@ -1440,11 +1452,18 @@ pub fn sit(id: &str) -> (Star, Look) {
                 );
             }
             // A dark head stands in the green light.
-            m.ball(v(1.10, 0.0, -0.08), V(0.10, 0.20, 0.26), SOOT);
+            m.ball(v(1.02, 0.0, -0.34), V(0.12, 0.30, 0.20), SOOT);
+            m.ball(v(1.04, 0.0, 0.0), V(0.12, 0.23, 0.25), SOOT);
+            // And a cage of brass across the glass.
+            for q in [-0.30, 0.0, 0.30] {
+                let h = (0.52f32 * 0.52 - q * q).sqrt();
+                m.rod(v(1.20, q, -h), v(1.20, q, h), 0.038, BRASS);
+            }
+            m.rod(v(1.21, -0.50, 0.20), v(1.21, 0.50, 0.20), 0.038, BRASS);
             for s in [-1.0, 1.0] {
                 m.ball(
-                    v(1.19, 0.085 * s, 0.0),
-                    V(0.03, 0.05, 0.035),
+                    v(1.16, 0.115 * s, 0.02),
+                    V(0.03, 0.055, 0.030),
                     glow(0.9, 1.0, 0.6),
                 );
                 m.rod(

@@ -1492,7 +1492,7 @@ fn develop(film: &[Rgb], share: &[f32], seed: i32) -> Vec<Rgb> {
             }
             // The subject is sharp and clean before a softer, grainy field.
             let own = share[(y * W + x) as usize];
-            let grain = (0.060 - 0.045 * own) * (noise(x, y, seed + 7) - 0.5);
+            let grain = (0.048 - 0.040 * own) * (noise(x, y, seed + 7) - 0.5);
             let edge = 0.14 + 0.32 * own;
             out.push([0, 1, 2].map(|k| (c[k] + edge * (c[k] - soft[k]) + grain).clamp(0.0, 1.0)));
         }
@@ -1751,7 +1751,7 @@ fn vehicle_shot(id: &str, style: Style, role: usize) -> Shot {
         "KIANVIL" => (0.46, -0.005, 1.14),
         "KIRATTLE" => (0.30, 0.0, 1.24),
         "KITHUMP" => (-0.50, 0.12, 0.96),
-        "KICRATE" => (-0.60, 0.04, 1.24),
+        "KICRATE" => (1.18, 0.16, 1.10),
         "KITUG" => (0.62, 0.02, 1.04),
         "KIDREAD" => (0.40, 0.14, 1.04),
         "VCMOTHER" => (-0.48, 0.0, 0.94),
@@ -2671,6 +2671,9 @@ fn shoot(id: &str, job: &Job) -> Vec<Rgb> {
                 shot.blasts = vec![(1.02, 0.20, 0.16, 0.3)];
             }
             // Pads, pits and harbours show what they are for.
+            if (role, st) == (&Role::Flak, Style::Choir) {
+                (shot.bearing, shot.sky) = (0.36, Sky::Night);
+            }
             let guest = |place: usize, at: V, yaw: f32| {
                 let mut mine = units::IDS.iter().filter(|u| u.starts_with(SIDES[*s].0));
                 mine.nth(place).map(|u| {
@@ -2718,6 +2721,7 @@ fn shoot(id: &str, job: &Job) -> Vec<Rgb> {
                 // the place its stage.
                 if let Some((a, b)) = g.bounds() {
                     let (room, foot, head) = match role {
+                        Role::Pad if st == Style::Meridian => (-0.30, 0.34, b.2),
                         Role::Pad => (-0.10, 0.22, b.2),
                         Role::Depot => (-0.05, 0.05, b.2 + 0.25),
                         _ => (0.0, 0.10, b.2 + 0.30),
@@ -2743,7 +2747,15 @@ fn shoot(id: &str, job: &Job) -> Vec<Rgb> {
                     shot.focus = Some((V(c.0, c.1, 0.0) + up - side, V(c.0, c.1, hi.2) + side));
                     shot.sky = Sky::Night;
                 }
+                (Role::Gun, Style::Meridian) => {
+                    (shot.sky, shot.tight, shot.height) = (Sky::Night, 1.0, 0.10);
+                    if let Some((a, b)) = shot.focus.as_mut() {
+                        *a = V(lo.0, lo.1, deck - 0.05);
+                        *b = hi;
+                    }
+                }
                 (Role::Gun, _) => shot.tight = 1.06,
+                (Role::Flak, Style::Choir) => shot.tight = 0.80,
                 (Role::Flak, _) => shot.tight = 1.0,
                 (Role::Radar, Style::Meridian) => {
                     (shot.bearing, shot.height, shot.tight) = (1.05, -0.05, 1.06);
@@ -2768,6 +2780,10 @@ fn shoot(id: &str, job: &Job) -> Vec<Rgb> {
                 }
                 (Role::Depot, _) => {
                     (shot.bearing, shot.height, shot.tight) = (0.74, 0.07, 1.02);
+                }
+                (Role::Pad, Style::Meridian) => {
+                    (shot.bearing, shot.height, shot.tight) = (0.42, -0.06, 1.30);
+                    shot.sky = Sky::Dusk;
                 }
                 (Role::Pad, _) => {
                     (shot.bearing, shot.height, shot.tight) = (0.86, 0.05, 1.02);
@@ -2796,7 +2812,7 @@ fn shoot(id: &str, job: &Job) -> Vec<Rgb> {
                 shot.sky = match (st, role) {
                     (Style::Meridian, Role::Dock) => Sky::Dawn,
                     (Style::Meridian, Role::Depot) => Sky::Dusk,
-                    (Style::Meridian, _) => Sky::Night,
+                    (Style::Meridian, _) => Sky::Dusk,
                     (Style::Kiln, Role::Depot) => Sky::Dawn,
                     (Style::Kiln, Role::Dock) => Sky::Dusk,
                     (Style::Kiln, _) => Sky::Dusk,
@@ -2879,9 +2895,9 @@ fn shoot(id: &str, job: &Job) -> Vec<Rgb> {
                 "KIBOMB" => Some(([0.50, 0.30, 0.05], [1.0, 0.70, 0.95])),
                 "VCMOTH" => Some(([0.20, 0.10, 0.0], [1.0, 0.90, 1.0])),
                 "KIGYRO" => Some(([0.12, 0.10, 0.0], [1.0, 0.90, 1.0])),
-                "KICRATE" => Some(([0.50, 0.0, 0.05], [1.0, 1.0, 0.80])),
+                "KICRATE" => Some(([0.12, 0.0, 0.0], [1.0, 1.0, 1.0])),
                 "VCMOTHER" => Some(([0.18, 0.12, 0.30], [0.86, 0.88, 1.0])),
-                "VCEEL" => Some(([0.40, 0.05, 0.30], [1.0, 0.95, 1.0])),
+                "VCEEL" => Some(([0.46, 0.10, 0.20], [1.0, 0.90, 0.95])),
                 "VCBEETLE" => Some(([0.34, 0.16, 0.10], [1.0, 0.84, 1.0])),
                 "MEKITE" => Some(([0.05, 0.0, 0.0], [1.0, 1.0, 1.0])),
                 "VCGRAZE" => Some(([0.26, 0.05, 0.0], [1.0, 0.95, 1.0])),
@@ -2913,7 +2929,7 @@ fn shoot(id: &str, job: &Job) -> Vec<Rgb> {
                 // Thin barrels and necks need room above them.
                 shot.tight = match *who {
                     "KIRATTLE" | "KIRIVET" => 0.94,
-                    "VCEEL" => 0.86,
+                    "VCEEL" => 1.04,
                     _ => 1.02,
                 };
             }
@@ -3123,7 +3139,7 @@ fn reduce(shot: &[Rgb], colours: &[Rgb; 256]) -> Picture {
     let mut p = Picture::new(W, H);
     for y in 0..H {
         for x in 0..W {
-            let k = (BAYER[((x & 3) + 4 * (y & 3)) as usize] / 15.0 - 0.5) * 0.020;
+            let k = (BAYER[((x & 3) + 4 * (y & 3)) as usize] / 15.0 - 0.5) * 0.012;
             let c = shot[(y * W + x) as usize].map(|v| (v + k).clamp(0.0, 1.0));
             p.set(x, y, nearest(c, colours) as u8);
         }

@@ -437,19 +437,19 @@ fn acid(r: f32, frames: usize, seed: i32) -> Vec<Picture> {
                     let (dx, dy) = (x - a.cos() * d, y - a.sin() * d * 0.5 + size * 0.4);
                     let e = (dx * dx + dy * dy).sqrt() / size.max(0.1);
                     if e < 1.0 && t > 0.08 && dry < 0.75 {
-                        return Some(Dot::Juice(0.44 + 0.20 * (dx - dy) / size.max(0.1)));
+                        return Some(Dot::Juice(0.60 + 0.22 * (dx - dy) / size.max(0.1)));
                     }
                 }
                 let ragged = wisps(x, y * 2.0, 3.0 + r * 0.12, seed);
                 let d = ((x / wide).powi(2) + (y * 2.0 / wide).powi(2)).sqrt();
                 let pool = 1.0 - d - 0.55 * (1.0 - ragged) - dry * (0.4 + ragged * 0.8) + 0.12;
                 let grain = noise(x.floor() as i32 + 300, y.floor() as i32 + 300, seed + 8);
-                if pool > 0.20 * grain {
+                if pool > 0.08 * grain {
                     // Swirls of light in it, darker where it runs thin.
                     let swirl = wisps(x + 9.0 * t, y * 2.0 + 90.0, 5.0 + r * 0.14, seed + 5) - 0.5;
                     return Some(Dot::Juice(
                         // A dark rim, a bright body, white where it gleams.
-                        0.16 + 1.05 * pool.min(0.6) + 0.80 * swirl - 0.18 * dry,
+                        0.26 + 1.05 * pool.min(0.6) + 0.62 * swirl - 0.16 * dry,
                     ));
                 }
                 // Vapour, thin enough to see through.
@@ -1568,7 +1568,7 @@ fn death(kind: &str) -> Vec<Picture> {
                 let d = match kind {
                     "SHOCKED" if c != 0 => Some(if (t * 14.0) as i32 % 2 == 0 && t < 0.75 {
                         // The current lights it blue from within.
-                        Dot::Tone(Ramp::Water, 0.14 + 0.62 * lit + 0.42 * (n - 0.4))
+                        Dot::Tone(Ramp::Water, 0.36 + 0.70 * lit + 0.42 * (n - 0.4))
                     } else {
                         Dot::Tone(Ramp::Grey, 0.30 + 0.70 * lit)
                     }),
@@ -1612,7 +1612,7 @@ fn death(kind: &str) -> Vec<Picture> {
     };
     if kind == "BURNMAN" {
         // spec: S-0615 F1 (eight cycles, stored counter-clockwise from north-west)
-        let flames = fire(7.0, 26.0, 6, 31);
+        let flames = fire(8.5, 30.0, 6, 31);
         let mut v = Vec::new();
         for cycle in 0..8 {
             for (f, o) in flames.iter().enumerate() {

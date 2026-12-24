@@ -1097,7 +1097,7 @@ pub fn tiles(th: Theater, banks: &[Bank]) -> Vec<(String, Vec<u8>)> {
                         // Frayed: the ground thins out over a hand's breadth,
                         // in tufts.
                         let n = 0.8 * (wrap(u, v, 8, 88) - 0.5) + 0.8 * (wrap(u, v, 20, 89) - 0.5);
-                        mix(a, b, (near - 0.02) / 0.20 + n * 0.9)
+                        mix(a, b, (near - 0.02) / 0.30 + n * 0.85)
                     }
                 };
                 put(&edges, m + 1, k as usize, tile(0, code, &paint));
@@ -1594,22 +1594,45 @@ pub fn plant(th: Theater, i: usize) -> Model {
                     0.035,
                     soft(0.52, 0.40, 0.26).with(Pattern::Ribs(0.08)),
                 );
-                for k in 0..9 {
-                    let a = k as f32 * TAU / 9.0 + n(3);
+                // Fronds that arch and hang, each a rib with leaves down both
+                // sides; the oldest hang dry against the trunk.
+                for k in 0..15 {
+                    let q = |j: i32| noise(k, j, seed + 11);
+                    let dry = k >= 11;
+                    let a = k as f32 * 2.4 + 0.5 * q(1);
                     let d = V(a.cos(), a.sin(), 0.0);
-                    limb(
-                        &mut m,
-                        &[
-                            top,
-                            top + d.times(0.22) + V(0.0, 0.0, 0.09),
-                            top + d.times(0.42) + V(0.0, 0.0, -0.10),
-                        ],
-                        0.05,
-                        0.02,
-                        mottle(0.30, 0.46, 0.16),
+                    let side = V(-d.1, d.0, 0.0);
+                    let l = if dry { 0.20 } else { 0.40 + 0.12 * q(2) };
+                    let rise = if dry { -0.30 } else { 0.62 - 0.06 * k as f32 };
+                    let at = |u: f32| {
+                        top + d.times(l * u)
+                            + V(0.0, 0.0, l * (rise * u - (0.75 + 0.5 * q(3)) * u * u))
+                    };
+                    let tone = if dry {
+                        soft(0.44, 0.33, 0.17)
+                    } else {
+                        let g = 0.78 + 0.45 * q(4);
+                        soft(0.25 * g, 0.38 * g, 0.13 * g)
+                    };
+                    for i in 0..6 {
+                        let u = i as f32 / 6.0;
+                        m.rod(at(u), at(u + 1.0 / 6.0), 0.016, tone.dim(1.25));
+                        let leaf = 0.11 * (1.15 - 0.75 * u);
+                        for s in [-1.0, 1.0] {
+                            let tip =
+                                at(u + 0.22) + side.times(s * leaf) - V(0.0, 0.0, 0.55 * leaf);
+                            m.cone(at(u + 0.05), tip, 0.028, 0.006, tone);
+                        }
+                    }
+                }
+                for k in 0..4 {
+                    let a = k as f32 * 1.57;
+                    m.ball(
+                        top + V(0.05 * a.cos(), 0.05 * a.sin(), -0.05),
+                        V(0.034, 0.034, 0.040),
+                        soft(0.34, 0.22, 0.10),
                     );
                 }
-                m.ball(top, V(0.07, 0.07, 0.06), soft(0.56, 0.36, 0.14));
             }
             4 | 5 => {
                 let green = soft(0.28, 0.46, 0.24).with(Pattern::Ribs(0.05));
@@ -1646,20 +1669,44 @@ pub fn plant(th: Theater, i: usize) -> Model {
                     soft(0.30, 0.29, 0.31),
                     soft(0.46, 0.43, 0.40),
                 ][i % 3];
+                // Broken columns that lean together, tallest in the middle,
+                // with their own rubble at the foot.
+                let lean = V(0.30 * (n(1) - 0.5), 0.30 * (n(2) - 0.5), 1.0).unit();
+                let across = lean.cross(V(1.0, 0.2, 0.0)).unit();
+                let along = across.cross(lean).unit();
+                for k in 0..9 {
+                    let q = |j: i32| noise(k, j, seed + 21);
+                    let a = k as f32 * 2.4;
+                    let out = 0.085 * (k as f32).sqrt();
+                    let f = V(out * a.cos(), out * a.sin(), -0.05);
+                    let tall = (0.62 + 0.09 * i as f32) * (1.0 - 0.085 * k as f32);
+                    let h = tall * (0.75 + 0.40 * q(1));
+                    let w = 0.052 + 0.022 * q(2);
+                    let tone = tone.dim(0.85 + 0.35 * q(3));
+                    let top = f + lean.times(h);
+                    m.block(
+                        (f, top),
+                        (across, along),
+                        (w, w),
+                        (w * 0.86, w * 0.80),
+                        tone,
+                    );
+                    m.block(
+                        (top, top + lean.times(0.05 + 0.06 * q(4))),
+                        (across, along),
+                        (w * 0.86, w * 0.80),
+                        (w * 0.30, w * 0.66),
+                        tone.dim(1.18),
+                    );
+                }
                 for k in 0..5 {
-                    let a = k as f32 * 1.2566 + n(1);
-                    let r = if k == 0 { 0.0 } else { 0.15 };
-                    let h = if k == 0 {
-                        0.75 + 0.08 * i as f32
-                    } else {
-                        0.26 + 0.24 * n(k + 4)
-                    };
-                    let f = V(r * a.cos(), r * a.sin(), 0.0);
-                    m.cone(
-                        f,
-                        f + V(0.10 * a.cos() * r * 6.0, 0.10 * a.sin() * r * 6.0, h),
-                        0.075,
-                        0.01,
+                    let q = |j: i32| noise(k, j, seed + 41);
+                    let a = k as f32 * 1.3 + q(1);
+                    let r = 0.035 + 0.04 * q(2);
+                    m.boulder(
+                        V(a.cos(), a.sin(), 0.0).times(0.24 + 0.14 * q(3)),
+                        V(r, r, r * 0.8),
+                        k + seed,
                         tone,
                     );
                 }

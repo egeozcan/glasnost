@@ -809,8 +809,28 @@ fn meridian(id: &str) -> Craft {
                     hatch(&mut m, V(x, 0.29 * s, 0.42), 0.055, SLATE);
                 }
             }
-            // One great fan stands astern, as wide as the deck.
-            fan(&mut m, V(-0.56, 0.0, 0.74), 0.41, HOUSE);
+            // Two fans in square ducts stand astern, a tail fin on each.
+            for s in SIDES {
+                let c = V(-0.54, 0.20 * s, 0.62);
+                block(&mut m, V(-0.55, c.1, 0.40), V(0.17, 0.37, 0.42), SLATE);
+                m.rod(c + V(0.07, 0.0, 0.0), c + V(0.092, 0.0, 0.0), 0.165, PIT);
+                m.rod(c - V(0.092, 0.0, 0.0), c - V(0.07, 0.0, 0.0), 0.165, PIT);
+                for i in 0..3 {
+                    let a = i as f32 * 1.0472 + 0.3;
+                    let d = V(0.0, 0.155 * a.cos(), 0.155 * a.sin());
+                    for x in [0.095, -0.095] {
+                        let c = c + V(x, 0.0, 0.0);
+                        m.rod(c - d, c + d, 0.020, CHROME);
+                    }
+                }
+                block(&mut m, V(-0.55, c.1, 0.82), V(0.20, 0.40, 0.045), HOUSE);
+                m.taper(
+                    V(-0.76, 0.36 * s - 0.02, 0.44),
+                    V(0.22, 0.04, 0.60),
+                    [0.02, 0.12, 0.0, 0.0],
+                    HOUSE,
+                );
+            }
             for s in SIDES {
                 m.rod(
                     V(-0.56, 0.29 * s, 0.40),

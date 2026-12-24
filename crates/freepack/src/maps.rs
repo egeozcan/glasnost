@@ -1010,7 +1010,10 @@ impl Field {
                 let bed = 0.65 * free(4.0, 36) + 0.35 * free(1.9, 37);
                 let shelf = 1 + (4.6 * (bed - 0.30).max(0.0)) as i32;
                 let deep = shelf + 1 + (5.0 * free(5.5, 38)) as i32;
-                depth[self.at(x, y)] = u8::from(wet(shelf)) + u8::from(wet(deep));
+                // Banks lie under the open water too, so that no lake is one
+                // dark field.
+                let bank = 0.6 * free(6.5, 41) + 0.4 * free(3.0, 42) > 0.60;
+                depth[self.at(x, y)] = u8::from(wet(shelf)) + u8::from(wet(deep) && !bank);
             }
         }
         // The feet of hills are of the middle tone.
