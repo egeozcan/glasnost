@@ -1711,10 +1711,10 @@ fn vehicle_shot(id: &str, style: Style, role: usize) -> Shot {
         "KITHUMP" => Some((Sky::Inferno, Skyline::Smoke)),
         "KICRATE" => Some((Sky::Storm, Skyline::Ruins)),
         "VCMOTHER" => Some((Sky::Vault, Skyline::None)),
-        "VCBEETLE" => Some((Sky::Dawn, Skyline::Spires)),
-        "VCBEHEM" => Some((Sky::Storm, Skyline::Ruins)),
+        "VCBEETLE" => Some((Sky::Dusk, Skyline::Spires)),
+        "VCBEHEM" => Some((Sky::Verdigris, Skyline::Ruins)),
         "VCTHORN" => Some((Sky::Night, Skyline::Spires)),
-        "VCLOUSE" => Some((Sky::Storm, Skyline::Hills)),
+        "VCLOUSE" => Some((Sky::Dusk, Skyline::Hills)),
         "MEKEEL" => Some((Sky::Storm, Skyline::None)),
         "KIDREAD" => Some((Sky::Inferno, Skyline::None)),
         _ => None,
@@ -1743,7 +1743,7 @@ fn vehicle_shot(id: &str, style: Style, role: usize) -> Shot {
         "KIDREAD" => (0.40, 0.14, 1.04),
         "VCMOTHER" => (-0.48, 0.0, 0.94),
         "VCGRAZE" => (0.62, 0.05, 1.06),
-        "VCBEETLE" => (0.52, 0.02, 1.10),
+        "VCBEETLE" => (0.40, 0.16, 1.10),
         "VCBEHEM" => (0.46, 0.03, 1.12),
         "VCTHORN" => (-0.62, 0.02, 1.02),
         "VCSNAIL" => (0.62, 0.02, 1.16),
@@ -2399,8 +2399,8 @@ fn close_up(role: &Role, style: Style, shot: &mut Shot) -> Option<Star> {
         }
         (Role::Lab, Style::Kiln) => {
             m = role.model(style, 0.1);
-            (shot.bearing, shot.height, shot.tight) = (0.62, -0.02, 1.06);
-            shot.focus = Some((V(0.45, 0.45, 0.80), V(1.55, 1.55, 2.30)));
+            (shot.bearing, shot.height, shot.tight) = (0.62, 0.34, 1.04);
+            shot.focus = Some((V(0.30, 0.30, 0.55), V(1.70, 1.70, 2.05)));
             shot.sky = Sky::Dusk;
             shot.off = 1.2;
         }
@@ -2636,15 +2636,17 @@ fn shoot(id: &str, job: &Job) -> Vec<Rgb> {
                 "KIGYRO" => Some(([0.40, 0.18, 0.0], [1.0, 0.82, 0.88])),
                 "KICRATE" => Some(([0.50, 0.0, 0.05], [1.0, 1.0, 0.80])),
                 "VCMOTHER" => Some(([0.18, 0.12, 0.30], [0.86, 0.88, 1.0])),
-                "VCEEL" => Some(([0.68, 0.10, 0.16], [1.0, 0.90, 0.92])),
+                "VCEEL" => Some(([0.40, 0.05, 0.10], [1.0, 0.95, 1.0])),
+                "VCBEETLE" => Some(([0.34, 0.26, 0.16], [1.0, 0.74, 1.0])),
+                "MEKITE" => Some(([0.30, 0.08, 0.0], [1.0, 0.92, 1.0])),
                 "VCGRAZE" => Some(([0.30, 0.14, 0.20], [1.0, 0.86, 0.92])),
                 "KITHUMP" => Some(([0.25, 0.10, 0.28], [0.95, 0.90, 1.0])),
                 "MESPIRE" => Some(([0.30, 0.0, 0.18], [0.75, 1.0, 1.0])),
-                "KIWORKS" => Some(([0.05, 0.05, 0.05], [1.0, 0.95, 0.97])),
+                "KIWORKS" => Some(([0.14, 0.05, 0.08], [1.0, 0.95, 0.98])),
                 "KIRATTLE" => Some(([0.15, 0.10, 0.25], [0.90, 0.90, 0.92])),
                 "KITUG" => Some(([0.10, 0.0, 0.25], [0.95, 1.0, 1.0])),
                 "KIDREAD" => Some(([0.36, 0.0, 0.20], [1.0, 1.0, 1.0])),
-                "MEKEEL" => Some(([0.28, 0.0, 0.34], [0.94, 1.0, 1.0])),
+                "MEKEEL" => Some(([0.10, 0.0, 0.10], [1.0, 1.0, 1.0])),
                 "MEFOUND" => Some(([0.02, 0.0, 0.05], [1.0, 1.0, 1.0])),
                 "MESKIFF" => Some(([0.04, 0.0, 0.05], [1.0, 1.0, 0.95])),
                 "MEVIGIL" => Some(([0.12, 0.05, 0.15], [1.0, 0.95, 1.0])),

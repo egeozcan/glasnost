@@ -646,7 +646,8 @@ fn height(c: [u8; 4], u: f32, v: f32) -> (f32, f32, f32) {
 /// hills look round.
 fn lean(c: [u8; 4], u: f32, v: f32) -> (f32, f32) {
     let [t, r, b, l] = c.map(f32::from);
-    let round = |a: f32| 0.05 + 0.95 * (a * std::f32::consts::PI).sin();
+    // Only half of it: more would rib a long slope at every cell.
+    let round = |a: f32| 0.44 + 0.42 * (a * std::f32::consts::PI).sin();
     let x = (r - t) * (1.0 - v) + (b - l) * v;
     let y = (l - t) * (1.0 - u) + (b - r) * u;
     (x * round(u), y * round(v))
@@ -1903,7 +1904,7 @@ pub fn wall_piece(style: Style, bits: i32, stage: usize) -> Model {
                 piece(&mut m, (0.0, 1.0), 0.075, (foot, foot + 0.035), steel);
                 for (i, t) in [0.40f32, 0.86].into_iter().enumerate() {
                     let i = i as i32;
-                    let lost = stage as f32 * 0.42 > n(i + 5) + 0.12;
+                    let lost = stage == 2 || 0.42 > n(i + 5) + 0.12 && stage > 0;
                     let tall = if lost { 0.24 + 0.08 * n(i) } else { 0.62 };
                     let p = d.times(t);
                     let out = side.times(if lost { 0.10 } else { 0.0 });
@@ -2055,11 +2056,41 @@ pub fn wall_piece(style: Style, bits: i32, stage: usize) -> Model {
             }
         }
     }
-    if stage > 0 {
-        m.charred(1.0 - 0.12 * stage as f32)
-    } else {
-        m
+    if stage == 0 {
+        return m;
     }
+    let mut m = m.charred(1.0 - 0.10 * stage as f32);
+    // What powers it still sputters in the breach: stumps of the light bars,
+    // embers in the brick, sap run out of the claws.
+    for (bit, d) in ways {
+        if bits & bit == 0 {
+            continue;
+        }
+        let n = |j: i32| noise(j, bit, 47 + stage as i32);
+        for i in 0..2 {
+            let p = d.times(0.30 + 0.45 * i as f32 + 0.15 * n(i));
+            match style {
+                Style::Meridian => {
+                    let z = [0.27, 0.49][i as usize] - 0.10 * (stage - 1) as f32;
+                    let long = 0.16 + 0.14 * n(i + 5);
+                    m.rod(p + up(z), p + d.times(long) + up(z - 0.03), 0.026, k.light);
+                }
+                Style::Kiln => {
+                    let out = V(d.1.abs(), d.0.abs(), 0.0).times(0.10);
+                    m.ball(
+                        p + out + up(0.10 + 0.08 * n(i)),
+                        V(0.05, 0.05, 0.035),
+                        k.light,
+                    );
+                }
+                Style::Choir => {
+                    let out = V(d.1.abs(), d.0.abs(), 0.0).times(0.17);
+                    m.ball(p + out + up(0.03), V(0.09, 0.07, 0.02), k.light);
+                }
+            }
+        }
+    }
+    m
 }
 
 /// The crates: on land, a wooden one, and afloat.

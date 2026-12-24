@@ -316,11 +316,11 @@ fn figure(id: &str, pose: Pose) -> Model {
             for s in [-1.0, 1.0] {
                 g.ball(v(0.0, 0.19 * s, 0.775), 0.082, STEEL);
             }
-            let e = r + d.times(0.52);
-            g.rod(r - d.times(0.22), r + d.times(0.12), 0.050, GUNMETAL);
-            g.rod(r + d.times(0.10), r + d.times(0.40), 0.044, STEEL);
-            g.rod(r + d.times(0.36), e, 0.026, GUNMETAL);
-            g.ball(e, 0.028, CYAN);
+            let e = r + d.times(0.64);
+            g.rod(r - d.times(0.24), r + d.times(0.14), 0.066, GUNMETAL);
+            g.rod(r + d.times(0.12), r + d.times(0.48), 0.060, STEEL);
+            g.rod(r + d.times(0.46), e, 0.036, GUNMETAL);
+            g.ball(e, 0.040, CYAN);
             g.rod(
                 r + d.times(0.02),
                 r + d.times(0.04) - v(0.0, 0.0, 0.12),
@@ -502,16 +502,16 @@ fn figure(id: &str, pose: Pose) -> Model {
             pack(&mut g, OXIDE, 0.115);
             belts(&mut g, 0.158);
             let (r, _) = g.arms(0.058, COAT, SOOT);
-            let e = r + d.times(0.46);
-            g.rod(r - d.times(0.28), r - d.times(0.02), 0.046, WOOD);
-            g.rod(r - d.times(0.04), e, 0.042, GUNMETAL);
+            let e = r + d.times(0.58);
+            g.rod(r - d.times(0.30), r - d.times(0.02), 0.056, WOOD);
+            g.rod(r - d.times(0.04), e, 0.054, GUNMETAL);
             g.rod(
                 r + d.times(0.10) - v(0.0, 0.0, 0.05),
                 r + d.times(0.18) - v(0.0, 0.0, 0.05),
-                0.090,
+                0.120,
                 GUNMETAL,
             );
-            g.rod(e - d.times(0.05), e, 0.056, STEEL);
+            g.rod(e - d.times(0.07), e, 0.074, STEEL);
             g.flash(e, d, EMBER);
         }
         "KIBOIL" => {
@@ -750,13 +750,13 @@ fn figure(id: &str, pose: Pose) -> Model {
             } else {
                 d
             };
-            let e = r + d.times(0.56);
-            g.rod(r - d.times(0.36), e, 0.028, GUNMETAL);
-            g.rod(r + d.times(0.16), r + d.times(0.36), 0.056, SAP);
-            for k in [0.14, 0.35] {
-                g.rod(r + d.times(k), r + d.times(k + 0.04), 0.066, BRASS);
+            let e = r + d.times(0.62);
+            g.rod(r - d.times(0.36), e, 0.036, GUNMETAL);
+            g.rod(r + d.times(0.16), r + d.times(0.40), 0.074, SAP);
+            for k in [0.13, 0.39] {
+                g.rod(r + d.times(k), r + d.times(k + 0.05), 0.086, BRASS);
             }
-            g.cone(e, e + d.times(0.18), 0.050, 0.006, CHROME);
+            g.cone(e, e + d.times(0.20), 0.062, 0.006, CHROME);
             g.flash(e + d.times(0.10), d, SAP);
         }
         "VCSPIT" => {
@@ -1571,7 +1571,9 @@ pub fn look(id: &str) -> Vec<Picture> {
 
 /// How a figure of the death animations looks at time `t` from 0 to 1.
 pub fn victim(kind: &str, t: f32, facing: usize) -> Model {
-    let base = "CVMAN";
+    // A soldier in helmet and kit; the one that is thrown keeps his colours,
+    // and those must be nobody's.
+    let base = if kind == "POPMAN" { "CVMAN" } else { "MEWARD" };
     let pose = match kind {
         "BURNMAN" => Pose {
             // Beats at the flames.

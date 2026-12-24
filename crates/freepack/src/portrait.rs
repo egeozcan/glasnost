@@ -288,11 +288,11 @@ impl Flesh {
         }
         // Eyes under heavy lids.
         let e = v(0.555, 0.245, 0.018);
-        let eye = (p - e).len() - if glam { 0.146 } else { 0.128 };
+        let eye = (p - e).len() - if glam { 0.132 } else { 0.114 };
         let slant = 0.32 * s;
-        let lid_top = p.2 - (0.062 - 0.035 * s + slant * (p.1 - 0.245));
-        let lid_low = -0.052 - p.2 + 0.10 * (p.1 - 0.245).abs();
-        let lids = ((p - e).len() - if glam { 0.166 } else { 0.150 }).max(-lid_top.max(lid_low));
+        let lid_top = p.2 - (0.048 - 0.032 * s + slant * (p.1 - 0.245));
+        let lid_low = -0.040 - p.2 + 0.10 * (p.1 - 0.245).abs();
+        let lids = ((p - e).len() - if glam { 0.150 } else { 0.136 }).max(-lid_top.max(lid_low));
         if lids < d {
             // Lashes line the upper lid.
             part = if glam && lid_top < 0.026 && p.2 > 0.02 {
@@ -323,8 +323,8 @@ impl Flesh {
                 p,
                 v(0.735, 0.10, 0.175 - 0.055 * s),
                 v(0.590, 0.36, 0.235 + 0.045 * s),
-                if glam { 0.030 } else { 0.036 },
-                if glam { 0.016 } else { 0.026 },
+                if glam { 0.022 } else { 0.030 },
+                if glam { 0.012 } else { 0.020 },
             ) + if glam { 0.0 } else { 0.3 * rough },
         );
         if glam && part == Part::Hair {
@@ -551,7 +551,7 @@ impl Flesh {
                 } else if away > 0.84 {
                     tone(self.iris, 0.3)
                 } else {
-                    tone([0.92, 0.90, 0.86], 0.1)
+                    tone([0.70, 0.67, 0.62], 0.1)
                 }
             }
             Part::Hair => {

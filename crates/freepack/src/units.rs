@@ -35,6 +35,8 @@ const GREY: Mat = mat(0.335, 0.375, 0.42)
 const SLATE: Mat = mat(0.195, 0.225, 0.265).with(Pattern::Hull(0.36));
 const GLASS: Mat = mat(0.07, 0.14, 0.20).metal(1.0);
 const CYAN: Mat = glow(0.35, 1.0, 0.95);
+/// Where that light falls off.
+const SPILL: Mat = soft(0.07, 0.25, 0.29);
 
 const IRON: Mat = mat(0.255, 0.225, 0.20).with(Pattern::Hull(0.38)).metal(0.7);
 /// Blackened boiler plate, beside all the rust.
@@ -107,7 +109,8 @@ pub fn craft(id: &str) -> Craft {
     }
     // The small ones are drawn larger than life, to read at a glance.
     c.scale(match id {
-        "MESKIFF" | "KIRIVET" | "VCBEETLE" => 1.26,
+        "MESKIFF" | "KIRIVET" => 1.26,
+        "VCBEETLE" => 1.08,
         "MEVIGIL" | "KIRATTLE" | "VCTHORN" | "MEKITE" | "KIGYRO" | "VCWASP" => 1.20,
         "MELENS" | "KITHUMP" | "VCSNAIL" | "MEGLEAN" | "KIHAUL" | "VCGRAZE" => 1.12,
         "MESWIFT" | "KIBOMB" => 1.26,
@@ -253,19 +256,21 @@ fn cushion(m: &mut Model, x0: f32, x1: f32, w: f32, h: f32) {
                 GUNMETAL,
             );
         }
-        // Its light runs along the ground as one soft line.
-        m.rod(
+        // Its light: lamps set apart in a dim tube, each fading at its ends.
+        let run = [
             V(x0 + 0.05, w * 1.02 * s, 0.022),
             V(x1 - nose, w * 1.02 * s, 0.022),
-            0.032,
-            CYAN,
-        );
-        m.rod(
-            V(x1 - nose, w * 1.02 * s, 0.022),
             V(x1 * 0.99, w * 0.55 * s, 0.022),
-            0.030,
-            CYAN,
-        );
+        ];
+        for (a, b) in [(run[0], run[1]), (run[1], run[2])] {
+            m.rod(a, b, 0.026, SPILL);
+            let d = b - a;
+            let n = (d.len() / 0.24).round().max(1.0) as i32;
+            for i in 0..n {
+                let at = |k: f32| a + d.times((i as f32 + k) / n as f32);
+                m.rod(at(0.28), at(0.72), 0.032, CYAN);
+            }
+        }
     }
 }
 
@@ -1777,9 +1782,9 @@ fn kiln(id: &str) -> Craft {
             );
             m.slab(V(-0.08, -0.14, 0.40), V(0.185, 0.28, 0.05), GLASS);
             m.slab(V(-0.15, -0.16, 0.48), V(0.28, 0.32, 0.025), OXIDE);
-            m.rod(V(-0.27, 0.0, 0.30), V(-0.29, 0.0, 0.66), 0.095, IRON);
-            m.rod(V(-0.283, 0.0, 0.52), V(-0.287, 0.0, 0.60), 0.102, HOUSE);
-            m.rod(V(-0.29, 0.0, 0.655), V(-0.29, 0.0, 0.668), 0.075, PIT);
+            m.rod(V(-0.27, 0.0, 0.30), V(-0.29, 0.0, 0.84), 0.105, IRON);
+            m.rod(V(-0.283, 0.0, 0.62), V(-0.287, 0.0, 0.74), 0.113, HOUSE);
+            m.rod(V(-0.29, 0.0, 0.835), V(-0.29, 0.0, 0.850), 0.080, EMBER);
             m.rod(V(0.30, 0.0, 0.20), V(0.30, 0.0, 0.29), 0.12, GUNMETAL);
             m.taper(
                 V(0.20, -0.12, 0.28),

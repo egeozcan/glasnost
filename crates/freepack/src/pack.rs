@@ -453,6 +453,10 @@ fn wreck(
         if k > 0.6 && size.0 * size.1 > 1 && !name.ends_with("PADS") {
             frame(&mut m, &struck, seed, &name[..2]);
         }
+    } else if k > 0.6 {
+        // But its ribs still stand out of the water.
+        let struck: Vec<V> = m.breaks().iter().step_by(4).map(|b| b.0).collect();
+        frame(&mut m, &struck, seed, &name[..2]);
     }
     let mut body = lens.body(&m);
     // What lost its hold has fallen.
