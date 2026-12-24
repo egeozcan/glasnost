@@ -206,12 +206,12 @@ fn blast(r: f32, frames: usize, seed: i32, heat: Heat) -> Vec<Picture> {
 /// A muzzle or hit flash: a white heart in a burst of light that thins into
 /// loose grains, with sparks ahead of it.
 fn flash(r: f32, frames: usize, ramp: Ramp, lamp: u8, seed: i32) -> Vec<Picture> {
-    let s = (r * 2.6) as i32 / 2 * 2 + 4;
+    let s = (r * 3.0) as i32 / 2 * 2 + 4;
     (0..frames)
         .map(|f| {
             let t = f as f32 / frames as f32;
             // It leaps out at once, then hollows and tears apart.
-            let k = r * [0.80, 1.12, 0.94, 0.74, 0.55][f.min(4)];
+            let k = r * [1.05, 1.28, 1.02, 0.76, 0.55][f.min(4)];
             let mut p = paint(s, s, |x, y| {
                 let d = (x * x + y * y).sqrt().max(0.01);
                 let (c, z) = (x / d, y / d);

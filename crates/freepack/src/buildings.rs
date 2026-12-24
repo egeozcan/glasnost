@@ -2856,10 +2856,23 @@ impl Civil {
                 }
                 // The name in lights down the middle, a canopy edged with bulbs.
                 m.slab(
-                    V(1.43, 0.93, 0.62),
-                    V(0.05, 0.14, 1.12),
-                    glow(1.0, 0.10, 0.08),
+                    V(1.43, 0.91, 0.60),
+                    V(0.03, 0.18, 1.16),
+                    mat(0.30, 0.12, 0.10),
                 );
+                for i in 0..6 {
+                    // Letters of old tubes; one of them is out.
+                    let tube = if i == 4 {
+                        mat(0.34, 0.16, 0.14)
+                    } else {
+                        glow(0.86, 0.24, 0.12)
+                    };
+                    m.slab(
+                        V(1.45, 0.94, 0.66 + 0.18 * i as f32),
+                        V(0.03, 0.12, 0.11),
+                        tube,
+                    );
+                }
                 m.slab(
                     V(1.42, 0.35, 0.40),
                     V(0.34, 1.30, 0.09),

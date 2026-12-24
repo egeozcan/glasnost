@@ -30,7 +30,7 @@ const DRILL: Mat = soft(0.52, 0.56, 0.57);
 /// The white overalls of the Compact's builders.
 const WHITE: Mat = soft(0.80, 0.80, 0.74);
 /// The Combine's greatcoats.
-const COAT: Mat = soft(0.62, 0.49, 0.33);
+const COAT: Mat = soft(0.53, 0.37, 0.27);
 /// Straps, pouches and holsters.
 const LEATHER: Mat = soft(0.58, 0.44, 0.27);
 /// The Choir's oiled rubber.
@@ -40,7 +40,7 @@ const BONE: Mat = soft(0.56, 0.53, 0.42);
 const OCHRE: Mat = soft(0.60, 0.44, 0.18);
 const HIDE: Mat = soft(0.44, 0.34, 0.23);
 /// Pale tarred canvas, for the Combine's rocketeers.
-const CANVAS: Mat = soft(0.60, 0.53, 0.38);
+const CANVAS: Mat = soft(0.40, 0.33, 0.29);
 const PATINA_PALE: Mat = mat(0.36, 0.52, 0.45).metal(0.5);
 const COPPER_PALE: Mat = mat(0.66, 0.38, 0.22).metal(0.8);
 const WOOD: Mat = soft(0.36, 0.21, 0.12);
@@ -1371,6 +1371,8 @@ fn height(id: &str) -> f32 {
         "MEAEGIS" | "KIBURN" => 0.79,
         // The men of the line are met most, and must be read at a glance.
         "MEWARD" | "KISTOKE" | "VCACOLY" => 0.80,
+        // Townsfolk are small beside their houses.
+        _ if id.starts_with("CV") => 0.60,
         _ if id.starts_with("ME") => 0.76,
         _ if id.starts_with("KI") => 0.72,
         _ => 0.74,

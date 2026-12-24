@@ -140,10 +140,10 @@ impl Theater {
             0.62 * wrap(u, v, 13, s) + 0.38 * wrap(u, v, 7, s + 1)
         };
         let (rich, hard) = match (self, kind) {
-            (Theater::Snow, Ground::Clear) => (0.80, 0.35),
-            (_, Ground::Clear) => (0.745, 0.80),
-            (_, Ground::Green) => (0.75, 0.70),
-            _ => (0.69, 1.0),
+            (Theater::Snow, Ground::Clear) => (0.78, 0.60),
+            (_, Ground::Clear) => (0.725, 1.15),
+            (_, Ground::Green) => (0.73, 1.10),
+            _ => (0.68, 1.25),
         };
         const D: f32 = 0.032;
         let (here, sun, far) = (field(u, v), field(u - D, v + D), field(u + D, v - D));
@@ -192,10 +192,11 @@ impl Theater {
                 let t = 1.0 + 0.50 * g + 0.14 * own(5, 0);
                 let c = mix(base, [0.50, 0.50, 0.20], 0.33 + 0.42 * own(4, 1) + 0.5 * g);
                 let c = scale(c, t);
-                if dot(30, 41, 0.86) {
-                    scale(c, 0.76)
-                } else if dot(28, 43, 0.90) {
-                    scale(c, 1.22)
+                // Blades of grass, in dark tufts with bright tips.
+                if dot(34, 41, 0.80) {
+                    scale(c, 0.70)
+                } else if dot(32, 43, 0.86) {
+                    scale(c, 1.30)
                 } else {
                     c
                 }
@@ -251,7 +252,13 @@ impl Theater {
                     ),
                     0.96 + 0.25 * g,
                 );
-                if dot(28, 45, 0.92) { scale(c, 0.80) } else { c }
+                if dot(32, 45, 0.87) {
+                    scale(c, 0.76)
+                } else if dot(30, 46, 0.88) {
+                    scale(c, 1.16)
+                } else {
+                    c
+                }
             }
             (Theater::Desert, Rough) => {
                 let ripple = ((u * 1.0 + v * 3.0) * TAU + 2.0 * (wrap(u, v, 3, 71) - 0.5)).sin();
@@ -1416,7 +1423,7 @@ pub fn tiles(th: Theater, banks: &[Bank]) -> Vec<(String, Vec<u8>)> {
 
 fn rock_tone(th: Theater) -> Rgb {
     match th {
-        Theater::Snow => [0.36, 0.37, 0.41],
+        Theater::Snow => [0.47, 0.50, 0.57],
         Theater::Desert => [0.62, 0.38, 0.24],
         Theater::Lunar => [0.30, 0.30, 0.36],
         _ => [0.46, 0.43, 0.38],
@@ -1853,7 +1860,7 @@ pub fn rock(th: Theater, i: usize) -> Model {
         }
         if th == Theater::Snow {
             let z = block.0.2 + block.1.2 * (0.42 + 0.25 * n(7));
-            m.drift(block, z, 0.028, soft(0.60, 0.68, 0.82));
+            m.drift(block, z, 0.028, soft(0.52, 0.61, 0.78));
         }
     }
     m
@@ -2027,7 +2034,7 @@ fn ore(tone: [Mat; 2], sharp: bool, s: usize, k: i32) -> Vec<u8> {
                         at + V(-r * 0.2, -r * 0.2, r * 0.95),
                         V(z, z, z * 0.8),
                         seed + 5,
-                        mat(0.68, 0.51, 0.17).metal(0.45),
+                        mat(0.58, 0.44, 0.17).metal(0.45),
                     );
                 }
             }
@@ -2041,12 +2048,12 @@ fn ore(tone: [Mat; 2], sharp: bool, s: usize, k: i32) -> Vec<u8> {
 /// Ore (`A`) and crystal (`B`) overlays: twelve flat and eight sloped.
 pub fn resources() -> Vec<(String, Vec<u8>)> {
     let gold = [
-        mat(0.60, 0.42, 0.11).metal(0.35),
-        mat(0.42, 0.29, 0.13).metal(0.2),
+        mat(0.50, 0.36, 0.11).metal(0.30),
+        mat(0.36, 0.26, 0.13).metal(0.2),
     ];
     let gem = [
-        mat(0.24, 0.62, 0.90).metal(0.8),
-        mat(0.14, 0.34, 0.66).metal(0.8),
+        mat(0.20, 0.50, 0.72).metal(0.7),
+        mat(0.12, 0.28, 0.54).metal(0.7),
     ];
     let mut out = Vec::new();
     for (stem, tone, sharp) in [("ORA", gold, false), ("ORB", gem, true)] {

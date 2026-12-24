@@ -2595,39 +2595,28 @@ fn close_up(role: &Role, style: Style, shot: &mut Shot) -> Option<Star> {
             shot.off = 1.2;
             shot.blasts.clear();
         }
-        // Harbours and landing places, seen for themselves.
-        (Role::Dock, _) => {
-            m = role.model(style, 0.1);
-            let (at, box_) = match (role, style) {
-                (Role::Dock, _) => ((0.70, 0.02, 1.0), (V(0.72, 0.72, 0.1), V(1.95, 1.95, 1.05))),
-                (_, Style::Meridian) => ((0.70, 0.17, 1.06), (V(0.1, 0.1, 0.1), V(1.8, 1.8, 1.2))),
-                (_, Style::Kiln) => ((0.62, 0.20, 1.12), (V(0.1, 0.1, 0.1), V(1.8, 1.8, 1.2))),
-                _ => ((0.70, 0.14, 1.06), (V(0.1, 0.1, 0.1), V(1.8, 1.8, 1.2))),
-            };
-            (shot.bearing, shot.height, shot.tight) = at;
-            shot.focus = Some(box_);
+        (Role::Dock, Style::Choir) => {
+            // What was bred in the tank swims out under its arch.
+            m = units::craft("VCKRAKEN")
+                .scale(1.30)
+                .whole()
+                .at(V(0.35, 0.0, -0.05));
+            let axes = (V(0.0, 1.0, 0.0), V(0.0, 0.0, 1.0));
+            let copper = mat(0.56, 0.29, 0.15).metal(1.0);
+            let shell = mat(0.16, 0.34, 0.30).metal(0.9);
+            ring(&mut m, V(-0.50, 0.0, 0.10), axes, 1.10, 0.15, copper);
+            ring(&mut m, V(-0.40, 0.0, 0.10), axes, 0.96, 0.06, shell);
+            for i in 0..7 {
+                let a = (0.06 + 0.147 * i as f32) * PI;
+                let p = V(-0.38, 1.10 * a.cos(), 0.10 + 1.10 * a.sin());
+                m.ball(p, V(0.06, 0.07, 0.07), mat(0.70, 0.52, 0.22).metal(1.0));
+            }
+            (shot.bearing, shot.height, shot.tight) = (0.62, 0.10, 0.98);
+            shot.focus = Some((V(-0.6, -1.2, 0.0), V(2.4, 1.2, 1.35)));
+            shot.floor = Floor::Water;
+            shot.sky = Sky::Dusk;
             shot.off = 1.2;
-            if *role == Role::Pad {
-                // An aircraft lifts off past the camera.
-                let (who, z) = match style {
-                    Style::Meridian => ("MESWIFT", 0.40),
-                    Style::Kiln => ("KIGYRO", 0.26),
-                    Style::Choir => ("VCMOTH", 0.44),
-                };
-                let craft = units::craft(who).whole().yaw(shot.bearing - 0.55);
-                let low = craft.bounds().map_or(0.0, |b| b.0.2);
-                m.add(&craft.at(V(1.05, 1.05, z - low)));
-                let foot = if style == Style::Kiln { 0.14 } else { 0.24 };
-                shot.focus = Some((V(0.40, 0.40, foot), V(1.70, 1.70, foot + 1.02)));
-                (shot.height, shot.tight) = (0.03, if style == Style::Kiln { 0.80 } else { 1.04 });
-                shot.blasts.clear();
-            }
-            if *role == Role::Dock {
-                shot.floor = Floor::Water;
-            } else if style == Style::Kiln {
-                shot.sky = Sky::Storm;
-                shot.flares = vec![(0.5, 0.46, 0.20, [0.9, 0.25, 0.08])];
-            }
+            shot.blasts.clear();
         }
         (Role::Radar, Style::Kiln) => {
             m = role.model(style, 0.1);
@@ -2730,10 +2719,10 @@ fn close_up(role: &Role, style: Style, shot: &mut Shot) -> Option<Star> {
                     glow(0.35, 1.0, 0.95),
                 );
             }
-            shot.sky = Sky::Night;
+            shot.sky = Sky::Dusk;
             shot.skyline = Skyline::Hills;
             shot.blasts.clear();
-            (shot.bearing, shot.height, shot.tight) = (0.95, -0.04, 1.0);
+            (shot.bearing, shot.height, shot.tight) = (0.95, -0.10, 1.22);
             shot.focus = Some((c - V(0.75, 0.95, 0.62), c + V(1.15, 0.75, 1.25)));
             shot.off = 1.2;
         }
@@ -2803,10 +2792,13 @@ fn close_up(role: &Role, style: Style, shot: &mut Shot) -> Option<Star> {
                 );
             }
             let craft = units::craft("VCMOTH").scale(1.45).whole();
-            m.add(&craft.at(V(0.0, 0.0, 0.26)));
-            (shot.bearing, shot.height, shot.tight) = (0.50, 0.16, 1.04);
-            shot.focus = Some((V(-0.85, -1.05, 0.35), V(1.0, 1.05, 1.80)));
+            m.add(&craft.at(V(0.0, 0.0, 0.55)));
+            (shot.bearing, shot.height, shot.tight) = (0.16, 0.50, 1.10);
+            shot.focus = Some((V(-1.0, -1.05, 0.30), V(1.35, 1.05, 1.90)));
             shot.off = 1.3;
+            shot.sky = Sky::Dawn;
+            shot.skyline = Skyline::None;
+            shot.blasts.clear();
         }
         (Role::Lab, Style::Meridian) => {
             // The great glass stares down at you like an eye.

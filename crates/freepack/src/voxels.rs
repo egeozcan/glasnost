@@ -340,7 +340,7 @@ fn limb(model: &Model, number: usize) -> Option<Limb> {
                                     && (1..w).all(|i| solid(x + i * dx, y + i * dy, z))
                             })
                     };
-                    let rim = m.metal > 0.3
+                    let rim = m.metal > 0.12
                         && (1..4).all(|k| !solid(x, y, z + k))
                         && [(1, 0), (-1, 0), (0, 1), (0, -1)]
                             .iter()
@@ -351,7 +351,8 @@ fn limb(model: &Model, number: usize) -> Option<Limb> {
                             (x, y, z),
                             // However dark the plate, its edge is bare steel.
                             palette::lit(
-                                m.rgb.map(|c| c.max(0.30 * m.metal) * 0.65 + c * 0.35),
+                                m.rgb
+                                    .map(|c| c.max(0.36 * m.metal.max(0.6)) * 0.70 + c * 0.30),
                                 shine,
                                 0.66 * m.metal.max(0.6),
                             ),
@@ -376,7 +377,7 @@ fn limb(model: &Model, number: usize) -> Option<Limb> {
     }
     // Two passes a pixel and a half wide, so that a plate has one tone in
     // the middle and one on each side, not a scatter.
-    calm(&mut voxels, 3, 10);
+    calm(&mut voxels, 4, 16);
     calm(&mut voxels, 3, 10);
     calm(&mut voxels, 2, 6);
     // Only edges long enough to be seen as lines shine.

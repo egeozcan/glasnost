@@ -200,6 +200,7 @@ pub fn look((w, h): (i32, i32), puffs: &[Puff], thin: f32, seed: i32) -> Vec<Sig
             }
         }
     }
+    let mut grain = vec![1.0f32; all];
     // Lumps swell out of it and creases cut into it.
     let wide = 16.0 / (1.25 * mean).max(3.0);
     let (go, own) = (thin.clamp(0.0, 1.2), seed as f32 * 7.31);
@@ -220,20 +221,25 @@ pub fn look((w, h): (i32, i32), puffs: &[Puff], thin: f32, seed: i32) -> Vec<Sig
                 let [round, wisp] = lump(p.times(wide) + V(own, 0.6 * own, 0.3 * own));
                 let heat = warm[at] / sum[at];
                 let shape = 1.0 - gap[at];
-                // Going, it is torn along finer wisps than its lumps.
-                let fine = if go > 0.0 {
-                    lump(p.times(1.7 * wide) + V(own, 0.0, own))[1] - 0.5
-                } else {
-                    0.0
-                };
+                // Going, it is torn along finer wisps than its lumps; and
+                // always its skin is in turmoil down to the size of a pixel.
+                let fine = lump(p.times(1.7 * wide) + V(own, 0.0, own))[1] - 0.5;
+                let [knot, curl] = lump(p.times(3.1 * wide) + V(0.0, own, own));
+                let rough = 0.42 * (knot - 0.60) + 0.75 * (curl - 0.5);
                 let rim = 0.30 + 0.40 * go;
                 let v = shape - rim
                     + (0.95 - 0.4 * go.min(1.0)) * (round - 0.60)
                     + 0.55 * (wisp - 0.5)
+                    + 0.55 * fine
+                    + rough
                     + go * (1.6 * (wisp - 0.5) + 1.7 * fine);
                 grid.dens[at] = (v / 0.30).clamp(0.0, 1.0) * (1.0 - 0.80 * go).max(0.06);
                 // Fire licks out along the wisps.
-                warm[at] = heat + 1.10 * (wisp - 0.5) + 0.45 * (shape - 0.8) - 0.75 * (round - 0.6);
+                warm[at] = heat + 1.10 * (wisp - 0.5) + 0.80 * (shape - 0.86)
+                    - 0.75 * (round - 0.6)
+                    + 1.5 * fine
+                    + 0.8 * rough;
+                grain[at] = (1.0 + 1.5 * rough + 1.1 * fine).clamp(0.45, 1.5);
             }
         }
     }
@@ -254,8 +260,12 @@ pub fn look((w, h): (i32, i32), puffs: &[Puff], thin: f32, seed: i32) -> Vec<Sig
             let sky: f32 = (1..4)
                 .map(|s| grid.at(p + V(0.0, -1.0, 0.45).times(1.5 * stride * s as f32)))
                 .sum();
-            0.68 * (-0.80 * thick * stride * deep).exp()
-                + 0.32 * (-0.80 * thick * stride * sky).exp()
+            // What has just burnt is black with soot; it pales as it cools.
+            let soot = 1.0 - 0.62 * ((warm[at] + 0.45) / 0.70).clamp(0.0, 1.0);
+            (0.68 * (-0.80 * thick * stride * deep).exp()
+                + 0.32 * (-0.80 * thick * stride * sky).exp())
+                * soot
+                * grain[at]
         })
         .collect();
     for y in 0..h {
