@@ -134,7 +134,7 @@ fn main() {
         icons(&dir);
     }
     if want("buildings") {
-        buildings(&save);
+        buildings(&dir, &save);
     }
     if want("vehicles") {
         let v: Vec<_> = units::IDS.iter().flat_map(|i| vehicle(i)).collect();
@@ -148,7 +148,7 @@ fn main() {
         save("infantry", &v, 16);
     }
     if want("effects") {
-        effects(&save);
+        effects(&dir);
     }
     if want("land") {
         land(&save);
@@ -173,7 +173,7 @@ fn icons(dir: &std::path::Path) {
     .unwrap();
 }
 
-fn buildings(save: Save) {
+fn buildings(dir: &std::path::Path, save: Save) {
     let mut v = Vec::new();
     for style in STYLES {
         for (role, _) in rules::ROLES {
@@ -182,7 +182,11 @@ fn buildings(save: Save) {
     }
     save("buildings", &v, 8);
     for (i, s) in rules::SIDES.iter().enumerate() {
-        save(&format!("working-{}", s.0), &pack::working(i, 0.3), 8);
+        std::fs::write(
+            dir.join(format!("working-{}.png", s.0)),
+            sprite::layered(&pack::working(i, 0.3), 8),
+        )
+        .unwrap();
         save(&format!("wrecks-{}", s.0), &pack::wrecks(i), 8);
     }
     let civil: Vec<_> = Civil::ALL
@@ -192,20 +196,37 @@ fn buildings(save: Save) {
     save("civil", &civil, 5);
 }
 
-fn effects(save: Save) {
+fn effects(dir: &std::path::Path) {
     // The big ones on a sheet of their own, so that nothing is cut off.
     let (mut small, mut large) = (Vec::new(), Vec::new());
-    for (name, _) in rules::ANIMATIONS {
+    for (name, keys) in rules::ANIMATIONS {
         let f = fx::frames(name);
-        let six = (0..6).map(|k| &f[k * (f.len() - 1) / 5]);
+        // As the game shows them: some fade as they run, some are always
+        // seen through.
+        // spec: S-0109 claim 20
+        let code = |i: usize| -> u8 {
+            let done = i as f32 / f.len() as f32;
+            match keys {
+                k if k.contains("Translucent=yes") => {
+                    [0.2, 0.4, 0.6].iter().filter(|t| done > **t).count() as u8
+                }
+                k if k.contains("Translucency=25") => 1,
+                k if k.contains("Translucency=50") => 2,
+                _ => 0,
+            }
+        };
+        let six = (0..6)
+            .map(|k| k * (f.len() - 1) / 5)
+            .map(|i| (&f[i], code(i)));
         if f.iter().all(|p| p.w <= 100 && p.h <= 100) {
-            small.extend(six.map(|p| middle(p, 100, 100)));
+            small.extend(six.map(|(p, c)| vec![(middle(p, 100, 100), c)]));
         } else {
-            large.extend(six.map(|p| middle(p, 300, 400)));
+            large.extend(six.map(|(p, c)| vec![(middle(p, 300, 400), c)]));
         }
     }
-    save("effects", &small, 18);
-    save("effects-large", &large, 6);
+    for (n, v, columns) in [("effects", small, 18), ("effects-large", large, 6)] {
+        std::fs::write(dir.join(format!("{n}.png")), sprite::layered(&v, columns)).unwrap();
+    }
 }
 
 fn land(save: Save) {

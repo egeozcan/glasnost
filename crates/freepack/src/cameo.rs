@@ -1760,7 +1760,7 @@ fn vehicle_shot(id: &str, style: Style, role: usize) -> Shot {
     }
     // Each has its own angle: what marks it in the field fills the frame.
     let angle = match id {
-        "MEFOUND" => (-0.44, 0.02, 1.0),
+        "MEFOUND" => (-0.44, 0.14, 0.96),
         "MEGLEAN" => (0.52, 0.10, 1.06),
         "MESKIFF" => (0.52, 0.26, 1.06),
         "MEHALO" => (-0.66, 0.15, 1.06),
@@ -1779,9 +1779,9 @@ fn vehicle_shot(id: &str, style: Style, role: usize) -> Shot {
         "KITUG" => (0.62, 0.02, 1.04),
         "KIDREAD" => (0.30, 0.02, 1.04),
         "VCMOTHER" => (-0.48, 0.0, 0.94),
-        "VCGRAZE" => (0.62, 0.05, 1.06),
+        "VCGRAZE" => (0.70, 0.30, 1.0),
         "VCBEETLE" => (0.42, 0.06, 1.10),
-        "VCBEHEM" => (0.44, 0.10, 1.10),
+        "VCBEHEM" => (0.50, 0.10, 1.04),
         "VCTHORN" => (0.46, 0.0, 0.96),
         "VCSNAIL" => (0.62, 0.02, 1.16),
         "VCLOUSE" => (-0.38, 0.02, 1.06),
@@ -2941,7 +2941,7 @@ fn shoot(id: &str, job: &Job) -> Vec<Rgb> {
                 "VCLOUSE" => Some(([0.48, 0.06, 0.10], [1.0, 0.94, 0.95])),
                 "MEGLEAN" => Some(([0.46, 0.0, 0.0], [1.0, 1.0, 0.92])),
                 "MEBARGE" => Some(([0.34, 0.0, 0.0], [1.0, 1.0, 0.95])),
-                "VCGRAZE" => Some(([0.26, 0.05, 0.0], [1.0, 0.95, 1.0])),
+                "VCGRAZE" => Some(([0.12, 0.08, 0.46], [1.0, 0.92, 1.0])),
                 "KITHUMP" => Some(([0.25, 0.10, 0.28], [0.95, 0.90, 1.0])),
                 "MESPIRE" => Some(([0.24, 0.0, 0.26], [0.80, 1.0, 1.0])),
                 "KIWORKS" => Some(([0.24, 0.10, 0.30], [1.0, 0.90, 1.0])),
@@ -2949,13 +2949,13 @@ fn shoot(id: &str, job: &Job) -> Vec<Rgb> {
                 "KITUG" => Some(([0.10, 0.0, 0.25], [0.95, 1.0, 1.0])),
                 "KIDREAD" => Some(([0.52, 0.02, 0.18], [1.0, 0.98, 0.92])),
                 "MEKEEL" => Some(([0.36, 0.05, 0.30], [0.98, 0.95, 0.72])),
-                "MEFOUND" => Some(([0.22, 0.0, 0.08], [1.0, 0.86, 0.98])),
+                "MEFOUND" => Some(([0.10, 0.0, 0.10], [1.0, 1.0, 1.0])),
                 "MESKIFF" => Some(([0.04, 0.0, 0.05], [1.0, 1.0, 0.95])),
                 "MEVIGIL" => Some(([0.12, 0.0, 0.24], [1.0, 1.0, 1.0])),
                 "KIRIVET" => Some(([0.28, 0.08, 0.05], [1.0, 0.92, 0.95])),
                 "MEHALO" => Some(([0.02, 0.0, 0.0], [1.0, 1.0, 0.80])),
                 "KIANVIL" => Some(([0.30, 0.05, 0.10], [1.0, 0.95, 0.95])),
-                "VCBEHEM" => Some(([0.40, 0.02, 0.10], [1.0, 0.72, 1.0])),
+                "VCBEHEM" => Some(([0.30, 0.18, 0.20], [1.0, 0.98, 1.0])),
                 _ => None,
             };
             if let (Some((a, b)), Some((lo, hi))) = (part, model.bounds()) {

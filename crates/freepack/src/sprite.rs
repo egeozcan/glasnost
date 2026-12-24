@@ -78,6 +78,34 @@ pub fn sheet_in(pictures: &[Picture], columns: usize, m: &[palette::Rgb; 256]) -
     png(w as u32, h as u32, &rgb)
 }
 
+/// Cells of layers side by side on a grey ground, each layer seen through as
+/// the game blends it.
+// spec: S-0102 F8 (codes 1, 2 and 3 let 25, 50 and 75 % of the ground through)
+pub fn layered(cells: &[Vec<(Picture, u8)>], columns: usize) -> Vec<u8> {
+    let m = palette::master();
+    let all = || cells.iter().flatten().map(|l| &l.0);
+    let cw = all().map(|p| p.w).max().unwrap_or(1) + 4;
+    let ch = all().map(|p| p.h).max().unwrap_or(1) + 4;
+    let rows = cells.len().div_ceil(columns) as i32;
+    let (w, h) = (cw * columns as i32, ch * rows.max(1));
+    let mut rgb = vec![0x6A; (w * h * 3) as usize];
+    for (i, cell) in cells.iter().enumerate() {
+        let (x0, y0) = ((i % columns) as i32 * cw + 2, (i / columns) as i32 * ch + 2);
+        for (p, code) in cell {
+            let through = f32::from(*code) / 4.0;
+            for (j, &c) in p.px.iter().enumerate().filter(|(_, c)| **c != 0) {
+                let (x, y) = (j as i32 % p.w, j as i32 / p.w);
+                let at = (((y0 + y) * w + x0 + x) * 3) as usize;
+                for k in 0..3 {
+                    let v = m[usize::from(c)][k] * 255.0;
+                    rgb[at + k] = (v * (1.0 - through) + f32::from(rgb[at + k]) * through) as u8;
+                }
+            }
+        }
+    }
+    png(w as u32, h as u32, &rgb)
+}
+
 /// An RGB picture as a PNG file (stored, not compressed).
 pub fn png(w: u32, h: u32, rgb: &[u8]) -> Vec<u8> {
     let mut raw = Vec::with_capacity(rgb.len() + h as usize);

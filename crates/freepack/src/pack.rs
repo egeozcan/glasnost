@@ -72,27 +72,42 @@ fn shows(v: &[Picture]) -> bool {
         .any(|p| (0..p.h).any(|y| (0..p.w).any(|x| p.get(x, y) != 0)))
 }
 
-/// A building at time `t` of its working loop, with what rises from it.
-fn at_work(lens: &Lens, model: &impl Fn(f32) -> Model, t: f32, seed: i32, side: &str) -> Picture {
-    let m = model(t);
-    let mut view = lens.body(&m);
+/// What rises from a building at time `t` of its working loop, in one of the
+/// two layers of [`fx::plume`].
+fn breath(lens: &Lens, m: &Model, t: f32, seed: i32, side: &str, veil: bool) -> Picture {
+    let mut view = Picture::new(lens.w, lens.h);
     for (k, &(at, strength)) in m.vents.iter().enumerate() {
-        let (x, y) = lens.spot(at);
-        fx::plume(&mut view, x, y, strength, t, seed + k as i32, side);
+        fx::plume(
+            &mut view,
+            lens.spot(at),
+            strength,
+            t,
+            seed + k as i32,
+            side,
+            veil,
+        );
     }
     view
 }
 
 /// A side's buildings as they look at work, on their shadows.
-pub fn working(side: usize, t: f32) -> Vec<Picture> {
+///
+/// Each is a list of layers with the game's code of how far one sees through
+/// them.
+pub fn working(side: usize, t: f32) -> Vec<Vec<(Picture, u8)>> {
     let (code, _, st, _) = SIDES[side];
     rules::ROLES
         .iter()
         .map(|(r, _)| {
             let lens = Lens::centred(320, 260);
             let mut p = lens.shadow(&r.model(st, 0.0));
-            p.paste(&at_work(&lens, &|t| r.model(st, t), t, 7, code), 0, 0);
-            p
+            let m = r.model(st, t);
+            p.paste(&lens.body(&m), 0, 0);
+            vec![
+                (p, 0),
+                (breath(&lens, &m, t, 7, code, true), 2),
+                (breath(&lens, &m, t, 7, code, false), 1),
+            ]
         })
         .collect()
 }
@@ -531,7 +546,7 @@ fn building(
     let ar = |n: String, b: Vec<u8>| ("conquer.mix".to_owned(), n, b);
     let mut out = vec![ar(format!("{name}.SHP"), sprite)];
     let views: Vec<Picture> = (0..PHASES)
-        .map(|i| at_work(&lens, &model, i as f32 / PHASES as f32, seed, &name[..2]))
+        .map(|i| lens.body(&model(i as f32 / PHASES as f32)))
         .collect();
     let parts = moving(&views);
     if shows(&parts) {
@@ -543,11 +558,40 @@ fn building(
             sprite::shp(&[Picture::new(8, 8)]),
         ));
     }
+    // The smoke is seen through, so it has sprites of its own.
+    let layers = |f: &dyn Fn(bool) -> Vec<Picture>, end: &str, out: &mut Vec<Item>| {
+        for (k, veil) in [("B", false), ("C", true)] {
+            let v = f(veil);
+            let v = if shows(&v) {
+                v
+            } else {
+                vec![Picture::new(8, 8)]
+            };
+            out.push(ar(format!("{name}{k}{end}.SHP"), sprite::shp(&v)));
+        }
+    };
+    // Its lamps and fires light the ground.
+    let mid = V(size.0 as f32 / 2.0, size.1 as f32 / 2.0, 0.0);
+    out.push(ar(
+        format!("{name}GL.SHP"),
+        sprite::shp(&[at_rest.pool(mid)]),
+    ));
     if buildup {
+        let smoke = |veil| {
+            (0..PHASES)
+                .map(|i| {
+                    let t = i as f32 / PHASES as f32;
+                    breath(&lens, &model(t), t, seed, &name[..2], veil)
+                })
+                .collect()
+        };
+        layers(&smoke, "", &mut out);
         // Damaged, its machines stand still and it burns.
         let at = lens.wound(&mut at_rest.clone(), HURT, seed);
         let blaze = fx::blaze((lens.w, lens.h), &at, PHASES, seed);
         out.push(ar(format!("{name}AD.SHP"), sprite::shp(&blaze)));
+        let reek = |veil| fx::reek((lens.w, lens.h), &at, PHASES, seed, veil);
+        layers(&reek, "D", &mut out);
         const N: usize = 20;
         let top = at_rest.bounds().map_or(1.0, |b| b.1.2);
         let up: Vec<Model> = (0..N)

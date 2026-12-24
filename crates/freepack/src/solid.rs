@@ -940,6 +940,51 @@ impl Model {
             .collect()
     }
 
+    /// The light its lamps and fires throw on the ground about it, as the
+    /// game's light-glow picture: 127 leaves the light as it is, and more
+    /// brightens. The middle of the canvas is the point `mid`.
+    // spec: S-0110 claim 6 (a pixel g turns a light value a into a * g / 127), claim 11 (placed by its middle)
+    pub fn pool(&self, mid: V) -> Picture {
+        let lamps: Vec<(V, f32)> = self
+            .lamps()
+            .iter()
+            .map(|(a, b, c)| {
+                let d = *b - *a;
+                let size = (d.0 * d.1 + d.1 * d.2 + d.2 * d.0).max(0.0).sqrt();
+                let bright = 0.35 * c[0] + 0.45 * c[1] + 0.20 * c[2];
+                ((*a + *b).times(0.5), size.min(0.5) * (0.4 + bright))
+            })
+            .collect();
+        let reach = self
+            .bounds()
+            .map_or(1.0, |(a, b)| (b.0 - a.0).max(b.1 - a.1));
+        let w = ((60.0 * (reach + 2.6)) as i32) / 2 * 2;
+        let mut p = Picture::new(w, w / 2);
+        for y in 0..p.h {
+            for x in 0..p.w {
+                let (u, v) = (
+                    (x as f32 + 0.5 - p.w as f32 / 2.0) / 30.0,
+                    (y as f32 + 0.5 - p.h as f32 / 2.0) / 15.0,
+                );
+                let at = mid + V((u + v) / 2.0, (v - u) / 2.0, 0.0);
+                let sum: f32 = lamps
+                    .iter()
+                    .map(|&(c, k)| {
+                        let d = at - c;
+                        let far = d.0 * d.0 + d.1 * d.1 + 0.6 * c.2 * c.2;
+                        k * (-far / 0.55).exp()
+                    })
+                    .sum();
+                // It is gone before the edge of the picture.
+                let e = (1.0 - (u.abs().max(v.abs()) * 60.0 / p.w as f32).powi(4)).max(0.0);
+                let dots = 0.5 + 0.8 * (noise(x, y, 88) - 0.5);
+                let lift = 0.52 * (1.0 - (-1.9 * sum).exp()) * e;
+                p.set(x, y, (127.0 * (1.0 + lift) + dots) as u8);
+            }
+        }
+        p
+    }
+
     /// Whether any part blocks the ray toward `d`.
     pub fn blocked(&self, balls: &[(V, f32)], o: V, d: V) -> bool {
         self.parts.iter().zip(balls).any(|((s, _), &(c, r))| {

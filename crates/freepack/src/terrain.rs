@@ -1492,18 +1492,37 @@ pub fn plant(th: Theater, i: usize) -> Model {
                 let top = V(0.0, 0.0, z + h * 0.05);
                 let tip = d.times(len) + V(0.0, 0.0, z - h * 0.08);
                 let tone = mottle(0.11 + 0.06 * q, 0.29 + 0.09 * q, 0.17 + 0.04 * q);
-                m.cone(top, tip, 0.075 * h, 0.018, tone);
+                m.cone(top, tip, 0.075 * h * (1.0 - 0.62 * up), 0.018, tone);
                 if snow && q > 0.22 {
                     let lift = V(0.0, 0.0, 0.035 * h);
                     m.cone(
                         top + lift,
                         top + (tip - top).times(0.80) + lift,
-                        0.055 * h,
+                        0.055 * h * (1.0 - 0.62 * up),
                         0.015,
                         soft(0.90, 0.94, 1.0),
                     );
                 }
             }
+        }
+        // The leader stands up thin above the rest.
+        let tip = |z: f32| V(0.0, 0.0, z * h);
+        m.cone(
+            tip(0.80),
+            tip(1.16),
+            0.055 * h,
+            0.006,
+            mottle(0.12, 0.31, 0.18),
+        );
+        if snow {
+            let white = soft(0.90, 0.94, 1.0);
+            m.cone(
+                tip(0.98) + V(0.01, -0.01, 0.0),
+                tip(1.17),
+                0.034 * h,
+                0.006,
+                white,
+            );
         }
     };
     let leafy = |m: &mut Model, h: f32, r: f32, tone: Mat| {

@@ -73,7 +73,7 @@ const PALE: Mat = mat(0.47, 0.48, 0.41).with(Pattern::Hull(0.30)).metal(0.7);
 const COPPER: Mat = mat(0.37, 0.215, 0.13).metal(1.0);
 const SAP: Mat = glow(0.45, 1.0, 0.30);
 
-const ORE: Mat = soft(0.56, 0.44, 0.20).with(Pattern::Mottle(0.05));
+const ORE: Mat = soft(0.70, 0.49, 0.13).with(Pattern::Mottle(0.05));
 
 /// The craft with the given id.
 ///
@@ -2381,24 +2381,24 @@ fn tank(m: &mut Model, a: V, b: V, r: f32) {
     }
 }
 
-/// An eye of green glass in a brass socket, looking along `d`.
+/// A hooded lamp that looks along `d`: a riveted can with a slit of green
+/// light, as on a vehicle that drives by night.
 fn eye(m: &mut Model, c: V, d: V, r: f32) {
-    m.cone(
-        c - d.times(r),
-        c + d.times(r * 0.4),
-        r * 1.1,
-        r * 1.35,
-        BRASS,
+    let at = |k: f32| c + d.times(r * k);
+    m.cone(at(-1.2), at(0.5), r * 1.15, r * 1.35, GUNMETAL);
+    m.rod(at(0.2), at(0.58), r * 1.45, BRASS);
+    m.rod(at(0.5), at(0.62), r * 1.12, PIT);
+    let side = V(0.0, r * 0.82, 0.0);
+    m.rod(
+        at(0.62) - side,
+        at(0.62) + side,
+        r * 0.44,
+        glow(0.40, 0.86, 0.24),
     );
-    m.ball(
-        c + d.times(r * 0.4),
-        V(r * 0.95, r * 0.95, r * 0.95),
-        glow(0.32, 0.76, 0.20),
-    );
-    // A heavy lid half shuts it.
-    m.ball(
-        c + d.times(r * 0.25) + V(0.0, 0.0, r * 0.95),
-        V(r * 1.45, r * 1.45, r * 0.75),
+    // The hood keeps the light off the sky.
+    m.slab(
+        at(0.2) + V(-r * 0.6, -r * 1.4, r * 0.85),
+        V(r * 2.0, r * 2.8, r * 0.55),
         PATINA,
     );
 }
@@ -2476,7 +2476,18 @@ fn choir(id: &str) -> Craft {
                 m.rod(V(x, 0.0, 0.51), V(x, 0.0, 0.535), 0.060, ORE);
                 ring(&mut m, V(x, 0.0, 0.33), (Y, Z), 0.195, 0.024, HOUSE);
             }
-            m.rod(V(-0.36, 0.0, 0.50), V(0.20, 0.0, 0.50), 0.026, BRASS);
+            // Its hopper is open and heaped with ore.
+            m.taper(
+                V(-0.46, -0.20, 0.44),
+                V(0.70, 0.40, 0.12),
+                [-0.03, -0.03, -0.03, -0.03],
+                BRASS,
+            );
+            for (i, x) in [-0.34, -0.20, -0.06, 0.08, 0.17].into_iter().enumerate() {
+                let y = [0.05, -0.06, 0.03, -0.04, 0.05][i];
+                let z = 0.120 - 0.012 * (i as f32 - 2.0).abs();
+                m.boulder(V(x, y, 0.56), V(0.125, 0.150, z), 31 + i as i32, ORE);
+            }
             m.taper(
                 V(0.32, -0.15, 0.20),
                 V(0.18, 0.30, 0.19),
@@ -2795,11 +2806,11 @@ fn choir(id: &str) -> Craft {
             for s in SIDES {
                 m.rod(
                     V(0.48, 0.09 * s, 0.32),
-                    V(0.60, 0.24 * s, 0.52),
+                    V(0.57, 0.17 * s, 0.40),
                     0.022,
                     BRASS,
                 );
-                eye(&mut m, V(0.61, 0.24 * s, 0.53), X, 0.046);
+                eye(&mut m, V(0.58, 0.17 * s, 0.41), X, 0.050);
             }
             tank(&mut m, V(-0.52, -0.13, 0.30), V(-0.52, 0.13, 0.30), 0.080);
             kit(&mut m, V(-0.48, 0.0, 0.36), 0.9);
@@ -2985,17 +2996,17 @@ fn choir(id: &str) -> Craft {
                     &mut m,
                     &[
                         c + V(-0.05, 0.11 * s, 0.10),
-                        c + V(-0.02, 0.43 * s, 0.34),
-                        c + V(0.04, 0.38 * s, 0.64),
-                        c + V(0.08, 0.15 * s, 0.78),
+                        c + V(-0.02, 0.33 * s, 0.26),
+                        c + V(0.04, 0.30 * s, 0.46),
+                        c + V(0.08, 0.13 * s, 0.57),
                     ],
                     0.062,
                     0.044,
                     COPPER,
                 );
-                m.ball(c + V(0.08, 0.125 * s, 0.78), V(0.058, 0.058, 0.058), BRASS);
+                m.ball(c + V(0.08, 0.110 * s, 0.57), V(0.052, 0.052, 0.052), BRASS);
             }
-            m.ball(c + V(0.08, 0.0, 0.78), V(0.095, 0.095, 0.095), SAP);
+            m.ball(c + V(0.08, 0.0, 0.57), V(0.085, 0.085, 0.085), SAP);
         }
         "VCKRAKEN" => {
             // The heavy ship: a bathysphere behind six grappling arms.
@@ -3030,6 +3041,16 @@ fn choir(id: &str) -> Craft {
                 eye(&mut m, V(-0.05, 0.05 * s, 0.75), X, 0.036);
             }
             m.rod(V(-0.24, 0.03, 0.82), V(-0.24, 0.03, 1.08), 0.020, GUNMETAL);
+            // It shoulders the water aside.
+            for s in SIDES {
+                let wave = [
+                    V(0.62, 0.02 * s, -0.02),
+                    V(0.40, 0.36 * s, -0.03),
+                    V(-0.05, 0.50 * s, -0.04),
+                    V(-0.60, 0.44 * s, -0.05),
+                ];
+                limb(&mut m, &wave, 0.055, 0.022, FOAM);
+            }
             // The great window.
             ring(
                 &mut m,

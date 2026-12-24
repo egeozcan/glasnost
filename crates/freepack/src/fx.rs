@@ -108,7 +108,7 @@ fn blast(r: f32, frames: usize, seed: i32, heat: Heat) -> Vec<Picture> {
                     }
                 })
                 .collect();
-            let thin = ((t - 0.50) / 0.50).max(0.0);
+            let thin = 0.75 * ((t - 0.66) / 0.34).max(0.0);
             let cloud = billow((size, size), &puffs, (heat.1, heat.0), thin, seed + 9);
             // The flash lights the ground about it, thinning through an
             // ordered screen, and throws ragged tongues up and outward.
@@ -252,7 +252,7 @@ fn chips((ramp, base, lamp): (Ramp, f32, u8), n: i32, frames: usize, seed: i32) 
                 6 => Ramp::Grass,
                 _ => Ramp::Water,
             };
-            let thin = 0.80 * ((t - 0.25) / 0.75).max(0.0);
+            let thin = 0.70 * ((t - 0.55) / 0.45).max(0.0);
             let mut p = glowing((60, 60), &heap, (ramp, hot), base, thin, seed);
             // The strike itself flares for a moment: a ragged jet, thrown up
             // and to one side, white only in its heart.
@@ -552,8 +552,6 @@ pub fn blaze((w, h): (i32, i32), at: &[(f32, f32)], frames: usize, seed: i32) ->
         let big = 1.0 - 0.25 * (k % 3) as f32;
         let flames = fire(8.0 * big, 19.0 * big, frames, seed + 13 * k);
         for (f, on) in out.iter_mut().enumerate() {
-            let t = f as f32 / frames as f32;
-            plume(on, x, y - 10.0 * big, 0.98 * big, t, seed + k, "FIRE");
             let p = &flames[f];
             on.paste(
                 p,
@@ -563,6 +561,28 @@ pub fn blaze((w, h): (i32, i32), at: &[(f32, f32)], frames: usize, seed: i32) ->
         }
     }
     out
+}
+
+/// The smoke over [`blaze`], in one of the two layers of [`plume`].
+pub fn reek(
+    (w, h): (i32, i32),
+    at: &[(f32, f32)],
+    frames: usize,
+    seed: i32,
+    veil: bool,
+) -> Vec<Picture> {
+    (0..frames)
+        .map(|f| {
+            let mut on = Picture::new(w, h);
+            for (k, &(x, y)) in at.iter().enumerate() {
+                let big = 1.0 - 0.25 * (k % 3) as f32;
+                let t = f as f32 / frames as f32;
+                let top = (x, y - 10.0 * big);
+                plume(&mut on, top, 0.98 * big, t, seed + k as i32, "FIRE", veil);
+            }
+            on
+        })
+        .collect()
 }
 
 /// A fire that burns without end.
@@ -621,7 +641,7 @@ fn smoke(r: f32, frames: usize, ramp: Ramp, base: f32, seed: i32) -> Vec<Picture
                     })
                 })
                 .collect();
-            let thin = 0.95 * ((t - 0.30) / 0.70).max(0.0).powf(1.3);
+            let thin = 0.75 * ((t - 0.50) / 0.50).max(0.0);
             veil((size, size + 8), &puffs, ramp, base, thin, seed)
         })
         .collect()
@@ -655,11 +675,22 @@ fn glowing(
 /// Draws what rises from a building's vent at time `t` of an endless loop
 /// from 0 to 1: smoke for the Combine, steam for the Compact, green vapour
 /// for the Choir.
-pub fn plume(on: &mut Picture, x: f32, y: f32, strength: f32, t: f32, seed: i32, side: &str) {
+///
+/// The game draws it in two layers that the ground shows through: a dense
+/// core, and a wide thin `veil` about it.
+pub fn plume(
+    on: &mut Picture,
+    (x, y): (f32, f32),
+    strength: f32,
+    t: f32,
+    seed: i32,
+    side: &str,
+    veil: bool,
+) {
     let (ramp, base, rise) = if side == "KI" {
-        (Ramp::Grey, 0.30, 66.0)
+        (Ramp::Grey, 0.40, 66.0)
     } else if side == "FIRE" {
-        (Ramp::Grey, 0.24, 50.0)
+        (Ramp::Grey, 0.30, 50.0)
     } else if side == "VC" {
         (Ramp::Grass, 0.54, 56.0)
     } else {
@@ -675,7 +706,10 @@ pub fn plume(on: &mut Picture, x: f32, y: f32, strength: f32, t: f32, seed: i32,
             (
                 x + strength * (24.0 * a * a + side),
                 y - rise * strength * a,
-                strength * (3.0 + 15.0 * a.powf(0.8)) * (0.75 + 0.5 * noise(i, 8, seed)),
+                strength
+                    * (3.0 + 15.0 * a.powf(0.8))
+                    * (0.75 + 0.5 * noise(i, 8, seed))
+                    * if veil { 1.25 } else { 0.95 },
                 a,
             )
         })
@@ -707,7 +741,12 @@ pub fn plume(on: &mut Picture, x: f32, y: f32, strength: f32, t: f32, seed: i32,
             // It thins in an even screen toward its rim and its end.
             let grain =
                 0.35 * noise(px + 300, py + 300, seed + 9) + 0.65 * screen(px + 512, py + 512);
-            if all < 0.08 + (0.22 + 1.1 * age) * (0.55 * ragged + 0.75 * grain) {
+            let least = if veil {
+                0.05 + (0.10 + 0.45 * age) * (0.75 * ragged + 0.25 * grain)
+            } else {
+                0.12 + (0.28 + 1.0 * age) * (0.80 * ragged + 0.30 * grain)
+            };
+            if all < least {
                 continue;
             }
             let light =
@@ -1096,8 +1135,8 @@ fn billow(
             .filter_map(|&j| Some((bulge(j, x, y)? - puffs[j].at.2) / mean))
             .sum::<f32>();
         // Going, it lets more and more of the ground through all over.
-        let cover = (0.95 * deep * (0.35 + 1.3 * wisp)).min(1.0) * (1.0 - 0.80 * thin.max(0.0));
-        if heat < 0.55 && cover < screen(x.floor() as i32 + w, y.floor() as i32 + h) {
+        let cover = (0.95 * deep * (0.35 + 1.3 * wisp)).min(1.0) * (1.0 - 0.45 * thin.max(0.0));
+        if heat < 0.55 && cover < 0.14 + 0.34 * screen(x.floor() as i32 + w, y.floor() as i32 + h) {
             return None;
         }
         let rough = 4.2 / p.r;
@@ -1839,12 +1878,12 @@ fn gift(kind: &str) -> Vec<Picture> {
         .map(|f| {
             let t = f as f32 / frames as f32;
             let lift = 26.0 * t;
-            // A soft pool of light on the ground under it.
+            // A ring of light runs out over the ground under it.
             let mut out = paint(48, 90, |x, y| {
-                let foot = 1.0 - ((x / 13.0).powi(2) + ((y - 16.0) / 5.0).powi(2));
-                (foot > 0.15 + 0.85 * noise(x.floor() as i32 + 60, y.floor() as i32 + 60, 3)
-                    && t < 0.8)
-                    .then_some(Dot::Tone(Ramp::Snow, 0.55 + 0.35 * foot))
+                let d = ((x / 20.0).powi(2) + ((y - 16.0) / 9.0).powi(2)).sqrt();
+                let wide = 0.25 + 0.75 * (1.0 - (1.0 - t).powi(3));
+                let v = 1.0 - (d - wide).abs() * 7.0;
+                (v > 0.25 && t < 0.7).then_some(Dot::Tone(Ramp::Fire, 0.55 + 0.45 * v - 0.5 * t))
             });
             let small = 1.0 - ((t - 0.75) * 3.6).max(0.0);
             let p = lump(&m.yaw(TAU * t + 0.6).scale(small), 40, 40, 1.0);

@@ -2041,9 +2041,9 @@ IronCurtainColor=1
 ForceShieldColor=2
 BerserkColor=3
 LaserTargetColor=1
-ExtraUnitLight=.18
-ExtraInfantryLight=.18
-ExtraAircraftLight=.18
+ExtraUnitLight=.32
+ExtraInfantryLight=.34
+ExtraAircraftLight=.32
 BuildingSlam=SndPlace
 SellSound=SndSell
 GenericClick=SndClick
@@ -2429,25 +2429,25 @@ const COLOURS: [(&str, [u8; 3]); 16] = [
 /// minute of 900 ticks.
 // spec: S-0109 claim 2 (rate)
 pub const ANIMATIONS: &[(&str, &str)] = &[
-    ("BOOMS", "Report=BoomS\nScorch=yes"),
+    ("BOOMS", "Translucent=yes\nReport=BoomS\nScorch=yes"),
     // spec: S-0615 (the second animation of the list is the electric death)
     ("SHOCKED", "Report=SndZap"),
-    ("BOOMM", "Report=BoomM\nCrater=yes"),
-    ("BOOML", "Report=BoomL\nCrater=yes"),
-    ("BURSTME", "Report=BoomM\nScorch=yes"),
-    ("BURSTVC", "Report=BoomM\nScorch=yes"),
-    ("BOOMAIR", "Report=BoomS"),
+    ("BOOMM", "Translucent=yes\nReport=BoomM\nCrater=yes"),
+    ("BOOML", "Translucent=yes\nReport=BoomL\nCrater=yes"),
+    ("BURSTME", "Translucent=yes\nReport=BoomM\nScorch=yes"),
+    ("BURSTVC", "Translucent=yes\nReport=BoomM\nScorch=yes"),
+    ("BOOMAIR", "Translucent=yes\nReport=BoomS"),
     ("BLAZE", "Report=SndFlame\nScorch=yes"),
-    ("PIFF", "Report=HitPing"),
-    ("PIFF2", "Report=HitPing"),
-    ("PIFFC", ""),
-    ("PIFFG", ""),
-    ("ZAPS", "Report=HitZap"),
-    ("ZAPM", "Report=HitZap\nScorch=yes"),
-    ("ZAPL", "Report=HitZap\nScorch=yes"),
-    ("ZAPG", "Report=HitZap"),
-    ("SPLATS", "Report=HitAcid"),
-    ("SPLATL", "Report=HitAcid\nScorch=yes"),
+    ("PIFF", "Translucent=yes\nReport=HitPing"),
+    ("PIFF2", "Translucent=yes\nReport=HitPing"),
+    ("PIFFC", "Translucent=yes"),
+    ("PIFFG", "Translucent=yes"),
+    ("ZAPS", "Translucent=yes\nReport=HitZap"),
+    ("ZAPM", "Translucent=yes\nReport=HitZap\nScorch=yes"),
+    ("ZAPL", "Translucent=yes\nReport=HitZap\nScorch=yes"),
+    ("ZAPG", "Translucent=yes\nReport=HitZap"),
+    ("SPLATS", "Translucent=yes\nReport=HitAcid"),
+    ("SPLATL", "Translucent=yes\nReport=HitAcid\nScorch=yes"),
     ("FLASHO", "Rate=900"),
     ("FLASHB", "Rate=900"),
     ("FLASHC", "Rate=900"),
@@ -2457,17 +2457,17 @@ pub const ANIMATIONS: &[(&str, &str)] = &[
     ("FIRE1", "LoopStart=0\nLoopCount=-1"),
     ("FIRE2", "LoopStart=0\nLoopCount=-1"),
     ("FIRE3", "LoopStart=0\nLoopCount=-1"),
-    ("SMOKE1", "Rate=300"),
-    ("SGRYSMK1", "Rate=450"),
-    ("TRAIL", "Rate=450"),
-    ("SPLASH1", "Report=SndSplash"),
-    ("SPLASH2", "Report=SndSplash"),
-    ("WAKE", "Rate=225\nFlat=yes"),
+    ("SMOKE1", "Translucent=yes\nRate=300"),
+    ("SGRYSMK1", "Translucent=yes\nRate=450"),
+    ("TRAIL", "Translucent=yes\nRate=450"),
+    ("SPLASH1", "Translucent=yes\nReport=SndSplash"),
+    ("SPLASH2", "Translucent=yes\nReport=SndSplash"),
+    ("WAKE", "Translucent=yes\nRate=225\nFlat=yes"),
     ("ORDER", "Rate=450\nFlat=yes"),
     ("SPARKLE", "Rate=300"),
     ("PARACH", "LoopCount=-1"),
     ("PSYLINK", "LoopCount=-1"),
-    ("PSYRING", "Rate=450"),
+    ("PSYRING", "Translucent=yes\nRate=450"),
     (
         "BURNMAN",
         "Rate=450\nReport=SndFlame\nIsFlamingGuy=yes\nRunningFrames=6",
@@ -2492,7 +2492,7 @@ pub const ANIMATIONS: &[(&str, &str)] = &[
         "Bouncer=yes\nElasticity=.4\nMaxXYVel=18\nMinZVel=11\nLoopCount=-1",
     ),
     ("SLAGUP", "Report=SndPlace"),
-    ("DOMEUP", "Report=SndDome"),
+    ("DOMEUP", "Translucency=25\nReport=SndDome"),
     ("LIFTOFF", "Report=SndRocket"),
     ("NUKEBALL", ""),
     (
@@ -2500,8 +2500,8 @@ pub const ANIMATIONS: &[(&str, &str)] = &[
         "Rate=300\nReport=BoomNuke\nForceBigCraters=yes\nCrater=yes",
     ),
     ("PSIWARN", "LoopCount=-1\nRate=3"),
-    ("CLOUD1", "Rate=300"),
-    ("CLOUD2", "Rate=300"),
+    ("CLOUD1", "Translucency=25\nRate=300"),
+    ("CLOUD2", "Translucency=25\nRate=300"),
     ("BOLT1", "Rate=900"),
     ("BOLT2", "Rate=900"),
     ("BOLTHIT", "Report=SndThunder\nScorch=yes"),
@@ -2522,7 +2522,7 @@ pub const ANIMATIONS: &[(&str, &str)] = &[
 fn working_parts() -> impl Iterator<Item = String> {
     let ours = SIDES
         .into_iter()
-        .flat_map(|s| ["A", "AD"].map(|k| (s.0, k)))
+        .flat_map(|s| ["A", "AD", "B", "BD", "C", "CD"].map(|k| (s.0, k)))
         .flat_map(|(side, k)| ROLES.map(|(_, end)| format!("{side}{end}{k}")));
     let pump = CIVILS
         .into_iter()
@@ -2947,6 +2947,21 @@ Lifetime=-1
             n = 1 + i32::from(big),
         );
     }
+    // Each building lights the ground about it.
+    // spec: S-0007 claim 23 (`AlphaImage`)
+    let ours = side_buildings().into_iter().map(|b| b.0);
+    for name in ours.chain(CIVILS.map(|c| c.1.to_owned())) {
+        let head = format!("\n[{name}]\n");
+        // A side's own fire colours the ground: slag, cold coils, sap.
+        // spec: S-0104 claims 9 and 11 (a light's level and tint, falling off to its radius)
+        let (far, level, [red, green, blue]) = match &name[..2] {
+            "ME" => (1100, 0.05, [0.0, 0.13, 0.20]),
+            "KI" => (1100, 0.05, [0.36, 0.11, 0.0]),
+            "VC" => (1100, 0.04, [0.03, 0.20, 0.0]),
+            _ => (900, 0.03, [0.12, 0.08, 0.0]),
+        };
+        out = out.replacen(&head, &format!("{head}AlphaImage={name}GL\nLightVisibility={far}\nLightIntensity={level}\nLightRedTint={red}\nLightGreenTint={green}\nLightBlueTint={blue}\n"), 1);
+    }
     expand(&out)
 }
 
@@ -3012,6 +3027,7 @@ fn muzzle(id: &str) -> [i32; 3] {
 /// The art file.
 pub fn art_ini() -> String {
     let mut out = String::from("; Art settings of the Glasnost free pack.\n");
+    let mut anims = String::new();
     for (name, _, role) in side_buildings() {
         let (w, h) = role.size();
         let _ = writeln!(
@@ -3026,6 +3042,20 @@ pub fn art_ini() -> String {
             Role::Depot => out += "DockingOffset0=0,0,20\n",
             _ => {}
         }
+        // Smoke is seen through: a dense core within a thin veil.
+        // spec: S-0109 claim 20 (translucency codes)
+        for (slot, k, code) in [("Two", "B", 25), ("Three", "C", 50)] {
+            let _ = writeln!(
+                out,
+                "ActiveAnim{slot}={name}{k}\nActiveAnim{slot}Damaged={name}{k}D\nActiveAnim{slot}Powered=yes"
+            );
+            for (end, rate) in [("", 300), ("D", 500)] {
+                let _ = writeln!(
+                    anims,
+                    "\n[{name}{k}{end}]\nImage={name}{k}{end}\nLoopStart=0\nLoopCount=-1\nRate={rate}\nNormalized=yes\nTranslucency={code}"
+                );
+            }
+        }
         let _ = writeln!(
             out,
             "\n[{name}A]\nImage={name}A\nLoopStart=0\nLoopCount=-1\nRate=300\nNormalized=yes"
@@ -3036,6 +3066,7 @@ pub fn art_ini() -> String {
             "\n[{name}AD]\nImage={name}AD\nLoopStart=0\nLoopCount=-1\nRate=500\nNormalized=yes"
         );
     }
+    out += &anims;
     for (c, name) in CIVILS {
         let (w, h) = c.size();
         let _ = writeln!(
