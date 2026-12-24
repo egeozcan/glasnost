@@ -2780,8 +2780,10 @@ Lifetime=-1
             };
             let _ = write!(
                 out,
-                "\n[{id}]\nUIName=Name:{id}\nName={id}\nCost={cost}\nStrength={strength}\nPower={power}\n{level}{common}Owner={}\nAIBasePlanningSide={side}\nRepairable=yes\nCapturable=yes\nCrewed=yes\nExplosion=BOOML,BOOMM\nDebrisAnims=DEBRIS1,DEBRIS2,DEBRIS3\nMinDebris=3\nMaxDebris=7\nLeaveRubble=no\nThreatPosed={}\nAdjacent=4\nBombable=yes\nWorkingSound={}\nDieSound=BoomL\n",
+                "\n[{id}]\nUIName=Name:{id}\nName={id}\nCost={cost}\nStrength={strength}\nPower={power}\n{level}{common}Owner={}\nAIBasePlanningSide={side}\nRepairable=yes\nCapturable=yes\nCrewed=yes\nExplosion={}\nDebrisAnims=DEBRIS1,DEBRIS2,DEBRIS3\nMinDebris=3\nMaxDebris=7\nLeaveRubble=no\nThreatPosed={}\nAdjacent=4\nBombable=yes\nWorkingSound={}\nDieSound=BoomL\n",
                 countries.join(","),
+                // What a side is driven by burns in its houses as well.
+                ["BOOML,BURSTME", "BOOML,BOOMM", "BOOML,BURSTVC"][side],
                 match role {
                     Role::Gun | Role::Flak => 25,
                     Role::Heavy => 40,

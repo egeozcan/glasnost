@@ -911,22 +911,22 @@ pub fn sit(id: &str) -> (Star, Look) {
             let white = soft(0.74, 0.75, 0.72);
             bust(&mut m, white, white.metal(0.2), 0.96);
             collar(&mut m, white, 0.60);
-            // Goggles down over the eyes, on a broad strap.
+            // Goggles pushed up on the helmet, on a broad strap.
             for s in [-1.0, 1.0] {
                 limb(
                     &mut m,
-                    &[v(0.05, 0.70 * s, 0.10), v(0.62, 0.42 * s, 0.06)],
+                    &[v(0.05, 0.76 * s, 0.50), v(0.66, 0.42 * s, 0.62)],
                     0.075,
                     0.075,
                     SOOT,
                 );
-                let c = v(0.56, 0.245 * s, 0.04);
-                let d = v(0.94, 0.26 * s, 0.02).unit();
+                let c = v(0.66, 0.245 * s, 0.66);
+                let d = v(0.90, 0.22 * s, 0.36).unit();
                 m.rod(c, c + d.times(0.20), 0.215, GUNMETAL);
                 m.ball(
                     c + d.times(0.16),
                     V(0.085, 0.165, 0.165),
-                    glow(0.30, 0.72, 0.85),
+                    mat(0.10, 0.20, 0.26).metal(1.0),
                 );
             }
             // The cable drum on the back, and its aerial.
@@ -937,14 +937,14 @@ pub fn sit(id: &str) -> (Star, Look) {
             m.rod(v(-0.5, -0.95, -1.2), v(-0.7, -1.02, 1.0), 0.05, GUNMETAL);
             m.ball(v(-0.70, -1.02, 0.95), V(0.13, 0.13, 0.13), CYAN);
             look.roll = 0.08;
-            look.height = 0.02;
+            look.height = -0.12;
             look.mood = 2;
-            look.bearing = -0.22;
+            look.bearing = -0.40;
             Some(Flesh {
                 skin: [0.86, 0.63, 0.50],
                 hair: [0.70, 0.67, 0.62],
-                scowl: 0.15,
-                shout: 0.12,
+                scowl: 0.75,
+                shout: 0.0,
                 jaw: 0.86,
                 build: (0.92, 1.08),
                 nose: 1.45,
@@ -1645,7 +1645,7 @@ pub fn sit(id: &str) -> (Star, Look) {
             );
             for s in [-1.0, 1.0] {
                 m.ball(v(0.62, 0.24 * s, 0.13), V(0.14, 0.155, 0.095), SOOT);
-                m.ball(v(0.70, 0.235 * s, 0.13), V(0.075, 0.085, 0.055), SAP);
+                m.ball(v(0.70, 0.235 * s, 0.13), V(0.095, 0.100, 0.065), SAP);
                 m.cone(
                     v(0.74, 0.08 * s, 0.24),
                     v(0.56, 0.44 * s, 0.40),
@@ -1654,14 +1654,14 @@ pub fn sit(id: &str) -> (Star, Look) {
                     COPPER,
                 );
             }
-            for i in 0..4 {
-                let y = -0.12 + 0.08 * i as f32;
-                m.slab(v(0.40, y - 0.018, -0.72), v(0.16, 0.036, 0.26), SOOT);
-            }
-            look.roll = 0.07;
+            // It sings: the mouth stands open on the light within.
+            m.ball(v(0.44, 0.0, -0.52), V(0.17, 0.20, 0.27), COPPER);
+            m.ball(v(0.50, 0.0, -0.52), V(0.145, 0.155, 0.22), SOOT);
+            m.ball(v(0.53, 0.0, -0.57), V(0.125, 0.095, 0.12), SAP);
+            look.roll = 0.14;
             look.mood = 1;
-            look.bearing = -0.04;
-            look.height = -0.26;
+            look.bearing = -0.28;
+            look.height = -0.20;
             look.flares = &[(0.62, 0.02, 0.5, [0.15, 0.55, 0.10])];
             None
         }

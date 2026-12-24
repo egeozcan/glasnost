@@ -255,6 +255,8 @@ fn limb(model: &Model, number: usize) -> Option<Limb> {
         let band = m.metal
             * (1.25 * (-((nn.2 - 0.62) / 0.13).powi(2)).exp()
                 - 0.42 * (-((nn.2 - 0.22) / 0.20).powi(2)).exp());
+        // Where it is brightest the light itself lies on it.
+        let spot = m.metal * (-((nn.2 - 0.66) / 0.10).powi(2)).exp() * open;
         // And a sheen lies slantwise over its broad faces, dark beside it.
         let slant = (p.0 + 0.7 * p.1 + 0.9 * p.2 + 9.0).rem_euclid(0.62) / 0.62 - 0.5;
         let sheen =
@@ -359,7 +361,7 @@ fn limb(model: &Model, number: usize) -> Option<Limb> {
                     palette::lit(
                         m.rgb,
                         (tone * glint).min(1.62 + 0.75 * m.metal * worn),
-                        (0.18 + 0.56 * m.metal) * worn,
+                        (0.18 + 0.56 * m.metal) * worn + 0.30 * spot,
                     )
                 }
             }

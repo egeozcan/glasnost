@@ -446,9 +446,17 @@ fn acid(r: f32, frames: usize, seed: i32) -> Vec<Picture> {
                 let d = ((x / wide).powi(2) + (y * 2.0 / wide).powi(2)).sqrt();
                 let pool = 1.0 - d - 0.55 * (1.0 - ragged) - dry * (0.4 + ragged * 0.8) + 0.12;
                 let grain = noise(x.floor() as i32 + 300, y.floor() as i32 + 300, seed + 8);
-                if pool > 0.08 * grain {
+                // At its edge it soaks away into the ground.
+                let edge = screen(x.floor() as i32 + 512, y.floor() as i32 + 512);
+                if pool > 0.04 * grain + 0.20 * edge {
                     // Swirls of light in it, darker where it runs thin.
                     let swirl = wisps(x + 9.0 * t, y * 2.0 + 90.0, 5.0 + r * 0.14, seed + 5) - 0.5;
+                    // Dirty froth gathers in rafts and dries to a crust.
+                    let froth = wisps(x + 200.0, y * 2.0 + 50.0, 3.2 + r * 0.05, seed + 41);
+                    if froth > 0.70 - 0.14 * t {
+                        let lump = 1.6 * (froth - 0.55) + 0.25 * (grain - 0.5);
+                        return Some(Dot::Tone(Ramp::Sand, 0.46 + lump - 0.35 * dry));
+                    }
                     return Some(Dot::Juice(
                         // A dark rim, a bright body, white where it gleams.
                         0.26 + 1.05 * pool.min(0.6) + 0.62 * swirl - 0.16 * dry,

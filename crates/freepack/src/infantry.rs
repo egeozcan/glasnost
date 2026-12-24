@@ -549,13 +549,15 @@ fn figure(id: &str, pose: Pose) -> Model {
             }
             g.ball(v(0.02, 0.0, 0.92), 0.088, SKIN);
             g.ball(v(-0.02, 0.0, 0.955), 0.096, soft(0.52, 0.18, 0.08));
-            for i in 0..9 {
+            let halo = |i: usize| {
                 let a = -0.4 + i as f32 * 0.49;
-                g.ball(
-                    v(-0.13, 0.22 * a.cos(), 0.92 + 0.22 * a.sin()),
-                    0.034,
-                    if i % 4 == 0 { CYAN } else { CHROME },
-                );
+                v(-0.13, 0.22 * a.cos(), 0.92 + 0.22 * a.sin())
+            };
+            for i in 0..8 {
+                g.rod(halo(i), halo(i + 1), 0.032, CHROME);
+            }
+            for i in [0, 4, 8] {
+                g.ball(halo(i), 0.046, CYAN);
             }
             let (r, _) = g.arms(0.054, PAINT, GLOVE);
             let e = r + d.times(0.86);

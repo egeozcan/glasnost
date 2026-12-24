@@ -57,10 +57,12 @@ const EMBER: Mat = glow(1.0, 0.38, 0.08);
 const LAMP: Mat = glow(1.0, 0.97, 0.55);
 const HAZARD: Mat = mat(0.72, 0.52, 0.12).with(Pattern::Hazard(0.13));
 
-const PATINA: Mat = mat(0.165, 0.245, 0.215)
+const PATINA: Mat = mat(0.195, 0.305, 0.280)
     .with(Pattern::Hull(0.34))
     .metal(0.9);
-const MOSS: Mat = mat(0.10, 0.145, 0.13).with(Pattern::Hull(0.30)).metal(0.6);
+const MOSS: Mat = mat(0.115, 0.175, 0.160)
+    .with(Pattern::Hull(0.30))
+    .metal(0.6);
 const BRASS: Mat = mat(0.40, 0.31, 0.16).metal(0.9);
 /// Oiled brass of the joints, darker than the plates they carry.
 const JOINT: Mat = mat(0.21, 0.18, 0.135).metal(0.7);
@@ -162,6 +164,21 @@ pub const IDS: [&str; 41] = [
 
 /// The dull yellow paint of a works crane.
 const BOOM: Mat = mat(0.60, 0.43, 0.14);
+
+/// Two jerrycans strapped to a flank or a deck, their foot at `at`.
+fn cans(m: &mut Model, at: V) {
+    const OLIVE: Mat = mat(0.31, 0.32, 0.17);
+    for i in 0..2 {
+        let c = at + V(0.135 * i as f32, 0.0, 0.0);
+        m.taper(
+            c - V(0.055, 0.045, 0.0),
+            V(0.11, 0.09, 0.15),
+            [0.0, 0.02, 0.0, 0.0],
+            OLIVE,
+        );
+    }
+    m.slab(at + V(-0.065, -0.052, 0.055), V(0.265, 0.104, 0.035), PIT);
+}
 
 /// The two sides of a craft.
 const SIDES: [f32; 2] = [-1.0, 1.0];
@@ -330,6 +347,7 @@ fn meridian(id: &str) -> Craft {
             // The base that unfolds: a round landing raft under the folded
             // radar dome, the bridge on its bow, two jet pods astern.
             let z = |x: f32, z: f32| V(x, 0.0, z);
+            cans(&mut m, V(-0.02, -0.47, 0.26));
             m.rod(z(0.0, 0.03), z(0.0, 0.17), 0.60, RUBBER);
             ring(&mut m, z(0.0, 0.10), (X, Y), 0.58, 0.085, RUBBER);
             // Lift pads burn round its rim with dark gaps between them.
@@ -388,6 +406,7 @@ fn meridian(id: &str) -> Craft {
         "MEGLEAN" => {
             // The harvester: a suction mouth ahead, a drum of ore amidships.
             cushion(&mut m, -0.48, 0.42, 0.29, 0.14);
+            cans(&mut m, V(0.20, -0.22, 0.23));
             m.taper(
                 V(-0.52, -0.31, 0.13),
                 V(0.92, 0.62, 0.10),
@@ -2390,6 +2409,9 @@ fn choir(id: &str) -> Craft {
         "VCMOTHER" => {
             // The base that walks: a boiler dome on six legs, crowned by the
             // folded petals of the hall it will open into.
+            for s in SIDES {
+                cans(&mut m, V(-0.07, 0.41 * s, 0.36));
+            }
             m.ball(V(0.0, 0.0, 0.40), V(0.56, 0.42, 0.20), PATINA);
             m.rod(V(0.0, 0.0, 0.30), V(0.0, 0.0, 0.36), 0.40, MOSS);
             m.rod(V(0.0, 0.0, 0.42), V(0.0, 0.0, 0.58), 0.33, MOSS);
@@ -2434,6 +2456,7 @@ fn choir(id: &str) -> Craft {
         "VCGRAZE" => {
             // The harvester: three copper retorts on six legs, sucking ore
             // through a jointed trunk.
+            cans(&mut m, V(0.20, -0.25, 0.22));
             m.taper(
                 V(-0.54, -0.24, 0.12),
                 V(0.98, 0.48, 0.13),
@@ -2898,7 +2921,13 @@ fn choir(id: &str) -> Craft {
                 let x = -0.92 + 0.145 * i as f32;
                 let r = 0.084 + 0.0100 * i as f32;
                 let (p, q) = (bend(x), bend(x + 0.145));
-                m.cone(p, q, r, r + 0.012, if i % 3 == 1 { HOUSE } else { PATINA });
+                m.cone(
+                    p,
+                    q,
+                    r,
+                    r + 0.012,
+                    if (4..8).contains(&i) { HOUSE } else { PATINA },
+                );
                 m.ball(p, V(0.024 + r * 0.34, r * 1.16, r * 1.16), COPPER);
                 if i > 0 {
                     // The comb of fins.
@@ -2921,7 +2950,7 @@ fn choir(id: &str) -> Craft {
                 PATINA,
             );
             let c = bend(0.72);
-            m.ball(c + V(0.02, 0.0, 0.04), V(0.23, 0.190, 0.160), PATINA);
+            m.ball(c + V(0.02, 0.0, 0.04), V(0.24, 0.225, 0.165), PATINA);
             m.rod(
                 c + V(-0.13, 0.0, 0.02),
                 c + V(-0.06, 0.0, 0.02),
@@ -2950,23 +2979,23 @@ fn choir(id: &str) -> Craft {
                 );
             }
             for s in SIDES {
-                eye(&mut m, c + V(0.190, 0.105 * s, 0.09), X, 0.056);
+                eye(&mut m, c + V(0.195, 0.125 * s, 0.09), X, 0.064);
                 // Copper horns bow outward to the arc between their tips.
                 limb(
                     &mut m,
                     &[
                         c + V(-0.05, 0.11 * s, 0.10),
-                        c + V(-0.02, 0.33 * s, 0.32),
-                        c + V(0.04, 0.30 * s, 0.56),
-                        c + V(0.08, 0.12 * s, 0.68),
+                        c + V(-0.02, 0.43 * s, 0.34),
+                        c + V(0.04, 0.38 * s, 0.64),
+                        c + V(0.08, 0.15 * s, 0.78),
                     ],
-                    0.050,
-                    0.034,
+                    0.062,
+                    0.044,
                     COPPER,
                 );
-                m.ball(c + V(0.08, 0.105 * s, 0.68), V(0.058, 0.058, 0.058), BRASS);
+                m.ball(c + V(0.08, 0.125 * s, 0.78), V(0.058, 0.058, 0.058), BRASS);
             }
-            m.ball(c + V(0.08, 0.0, 0.68), V(0.080, 0.075, 0.080), SAP);
+            m.ball(c + V(0.08, 0.0, 0.78), V(0.095, 0.095, 0.095), SAP);
         }
         "VCKRAKEN" => {
             // The heavy ship: a bathysphere behind six grappling arms.
