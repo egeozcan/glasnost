@@ -211,7 +211,7 @@ fn blast(r: f32, frames: usize, seed: i32, heat: Heat) -> Vec<Picture> {
                 }
             }
             // Torn plate tumbles out of it, black against the fire.
-            for i in 0..if (0.14..0.80).contains(&t) {
+            for i in 0..if (0.30..0.80).contains(&t) {
                 3 + (r / 14.0) as i32
             } else {
                 0
@@ -434,13 +434,13 @@ fn acid(r: f32, frames: usize, seed: i32) -> Vec<Picture> {
             // Beads of it: middle, radius, and how far they are drawn out.
             let mut beads: Vec<((f32, f32), f32)> = Vec::new();
             // A crown is thrown up and out, each arm a string of beads.
-            let arms = 12 + (r / 6.0) as i32;
+            let arms = 6 + (r / 9.0) as i32;
             for i in 0..arms {
                 let q = |k: i32| noise(i, k, seed + 9);
                 let a = (i as f32 + 0.7 * q(1)) / arms as f32 * TAU;
                 let far = r * (0.60 + 0.50 * q(2));
                 let life = 0.42 + 0.26 * q(3);
-                for tail in 0..5 {
+                for tail in 0..4 {
                     let u = t / life - tail as f32 * 0.075;
                     if !(0.0..1.0).contains(&u) {
                         continue;
@@ -448,7 +448,7 @@ fn acid(r: f32, frames: usize, seed: i32) -> Vec<Picture> {
                     let up = r * (1.5 + 1.7 * q(4)) * u * (1.0 - u);
                     beads.push((
                         (a.cos() * far * u, a.sin() * far * 0.5 * u - up),
-                        (0.7 + r * (0.024 + 0.034 * q(5))) * (1.0 - 0.14 * tail as f32),
+                        (1.0 + r * (0.046 + 0.050 * q(5))) * (1.0 - 0.20 * tail as f32),
                     ));
                 }
             }
@@ -850,14 +850,14 @@ fn plasma(r: f32, frames: usize, (hot, cold, lamp): (Ramp, Ramp, u8), seed: i32)
             let open = 1.0 - (1.0 - t).powf(4.0);
             let mut puffs = vec![Puff {
                 at: V(0.0, 0.0, 0.0),
-                r: r * (0.34 + 0.22 * open) * (1.0 - 0.4 * t),
-                heat: 2.2 - 1.5 * t,
+                r: r * (0.36 + 0.20 * open) * (1.0 - 0.72 * t),
+                heat: 2.3 - 0.9 * t,
             }];
             // Tongues of it lash out to all sides.
             for i in 0..n {
                 let q = |k: i32| noise(i, k, seed);
                 let a = (i as f32 + 0.9 * q(1)) / n as f32 * TAU;
-                let far = (0.50 + 0.55 * q(2)) * open;
+                let far = (0.50 + 0.85 * q(2)) * open;
                 for k in 0..3 {
                     let u = 0.42 + 0.29 * k as f32;
                     puffs.push(Puff {
@@ -866,8 +866,8 @@ fn plasma(r: f32, frames: usize, (hot, cold, lamp): (Ramp, Ramp, u8), seed: i32)
                             r * (0.66 * a.sin() * far * u - 0.42 * t * t),
                             r * 0.6 * a.sin() * far * u,
                         ),
-                        r: r * (0.27 - 0.065 * k as f32) * (1.0 - 0.30 * t),
-                        heat: 1.55 - 1.10 * t - 0.14 * k as f32 + 0.35 * (q(3) - 0.5),
+                        r: r * (0.24 - 0.068 * k as f32) * (1.0 - 0.62 * t),
+                        heat: 1.55 - 1.30 * t - 0.20 * k as f32 + 0.30 * (q(3) - 0.5),
                     });
                 }
             }
@@ -882,7 +882,7 @@ fn plasma(r: f32, frames: usize, (hot, cold, lamp): (Ramp, Ramp, u8), seed: i32)
                     heat: 0.46 - 0.9 * t,
                 });
             }
-            let thin = 0.12 + 1.10 * t * t;
+            let thin = 0.08 + 0.80 * t * t;
             let mut p = billow((size, size), &puffs, (cold, hot), thin, seed + 5);
             let mid = size as f32 / 2.0;
             for i in 0..n {
@@ -1256,7 +1256,7 @@ fn mushroom(frames: usize) -> Vec<Picture> {
             let up = 1.0 - (1.0 - t).powf(2.2);
             let foot = 44.0;
             let tall = 34.0 + 150.0 * up;
-            let wide = 24.0 + 50.0 * up;
+            let wide = 26.0 + 58.0 * up;
             let cool = (t * 1.55).min(1.0);
             let mut puffs = Vec::new();
             let mut add = |x: f32, y: f32, z: f32, r: f32, heat: f32| {
@@ -1296,34 +1296,34 @@ fn mushroom(frames: usize) -> Vec<Picture> {
                 );
             }
             // The stem is drawn up in twisting lumps.
-            for i in 0..26 {
+            for i in 0..34 {
                 let q = |k: i32| noise(i, k, 92);
-                let k = ((i as f32 + q(1)) / 26.0 + 0.9 * t).fract();
+                let k = ((i as f32 + q(1)) / 34.0 + 0.9 * t).fract();
                 let a = i as f32 * 2.4 + 3.0 * t;
-                let neck = 1.0 + 1.3 * (1.0 - k).powi(3) + 0.5 * k.powi(4);
+                let neck = 1.15 + 1.5 * (1.0 - k).powi(3) + 0.7 * k.powi(4);
                 let out = (6.0 + 8.0 * up) * neck * 0.8;
                 add(
                     a.cos() * out,
                     a.sin() * out,
                     k * tall,
-                    (8.0 + 7.0 * up) * (0.75 + 0.5 * q(2)) * neck.sqrt(),
-                    1.10 - 1.05 * cool - 0.10 * (1.0 - k) + 0.25 * (q(3) - 0.5),
+                    (9.0 + 11.0 * up) * (0.80 + 0.45 * q(2)) * neck.sqrt(),
+                    1.12 - 0.85 * cool - 0.10 * (1.0 - k) + 0.25 * (q(3) - 0.5),
                 );
             }
             // Dust runs out along the ground.
-            for i in 0..34 {
+            for i in 0..60 {
                 let q = |k: i32| noise(i, k, 93);
                 let a = i as f32 * 2.4 + 0.5 * q(1);
-                let out = (18.0 + 88.0 * up) * ((i as f32 + 0.5) / 34.0).powf(0.42);
+                let out = (18.0 + 92.0 * up) * ((i as f32 + 0.5) / 60.0).powf(0.62);
                 add(
                     a.cos() * out,
                     a.sin() * out,
-                    2.0 + 7.0 * up * q(3),
-                    (13.0 + 18.0 * up) * (0.65 + 0.6 * q(4)),
+                    2.0 + 5.0 * up * q(3) + 16.0 * up * (1.0 - out / 110.0).max(0.0),
+                    (12.0 + 13.0 * up) * (0.65 + 0.5 * q(4)),
                     0.80 - 1.6 * cool,
                 );
             }
-            let thin = 0.62 * ((t - 0.62) / 0.38).max(0.0);
+            let thin = 0.40 * ((t - 0.72) / 0.28).max(0.0);
             let mut p = billow((296, 400), &puffs, (Ramp::Concrete, Ramp::Fire), thin, 71);
             if t < 0.09 {
                 // The first light shines past everything.

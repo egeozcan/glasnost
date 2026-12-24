@@ -88,7 +88,7 @@ pub struct Flesh {
     build: (f32, f32),
     /// Painted lips, dark lashes and large eyes.
     glamour: bool,
-    /// Whether the face is a mask of polished steel with burning eyes.
+    /// Whether a half mask of polished steel with burning eyes covers it.
     mask: bool,
 }
 
@@ -478,7 +478,14 @@ impl Flesh {
     fn mat(&self, part: Part, p: V) -> Mat {
         let tone = |c: Rgb, m: f32| soft(c[0], c[1], c[2]).metal(m);
         match part {
-            Part::Skin if self.mask => mat(0.40, 0.44, 0.51).metal(0.85),
+            // The mask ends over the lip in a dark edge; the jaw is her own.
+            Part::Skin if self.mask && p.2 > mask_edge(p) => {
+                if p.2 < mask_edge(p) + 0.045 {
+                    SOOT
+                } else {
+                    mat(0.40, 0.44, 0.51).metal(0.85)
+                }
+            }
 
             Part::Skin => {
                 // Redder at the nose and cheeks, blue about a shaven jaw.
@@ -529,9 +536,9 @@ impl Flesh {
                 c = c.map(|v| v * k);
                 tone(c, 0.03)
             }
-            Part::Lip if self.mask => mat(0.46, 0.05, 0.04).metal(0.8),
+
             Part::Eye if self.mask => CYAN,
-            Part::Mouth if self.mask => SOOT,
+
             Part::Lip if self.glamour => tone(
                 [
                     self.skin[0] * 0.86,
@@ -699,6 +706,11 @@ fn gun(m: &mut Model, foot: V, d: V, long: f32, r: f32, tone: Mat, tip: Mat) {
         r * 0.5,
         tip,
     );
+}
+
+/// Where a half mask ends on a face, lower toward the ears.
+fn mask_edge(p: V) -> f32 {
+    -0.235 - 0.30 * (p.1.abs() - 0.20).max(0.0)
 }
 
 /// A gas mask: a snout with a filter and round eyes in frames.
@@ -1178,7 +1190,7 @@ pub fn sit(id: &str) -> (Star, Look) {
                 nose: 0.55,
                 build: (1.00, 0.92),
                 age: 0.0,
-                shout: 0.0,
+                shout: 0.16,
                 fat: 0.10,
                 jaw: 0.74,
                 mane: 1.0,

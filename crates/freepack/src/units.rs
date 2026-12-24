@@ -27,11 +27,11 @@ const RUBBER: Mat = soft(0.10, 0.10, 0.11);
 const FOAM: Mat = soft(0.84, 0.90, 0.92);
 const GUNMETAL: Mat = mat(0.22, 0.23, 0.25).metal(0.8);
 /// Oiled gun barrels of the Combine, browner than the Compact's.
-const BARREL: Mat = mat(0.215, 0.196, 0.180).metal(0.9);
+const BARREL: Mat = mat(0.262, 0.240, 0.222).metal(1.0);
 /// The Choir's machines stand on dark legs under lighter bodies.
-const LIMB: Mat = mat(0.125, 0.145, 0.145).metal(0.9);
+const LIMB: Mat = mat(0.225, 0.220, 0.180).metal(0.95);
 const CHROME: Mat = mat(0.42, 0.45, 0.48).metal(1.0);
-const TREAD: Mat = mat(0.34, 0.32, 0.30).with(Pattern::Ribs(0.085));
+const TREAD: Mat = mat(0.38, 0.355, 0.33).with(Pattern::Ribs(0.085));
 
 const GREY: Mat = mat(0.355, 0.410, 0.475)
     .with(Pattern::Hull(0.52))
@@ -530,31 +530,25 @@ fn meridian(id: &str) -> Craft {
                     SLATE,
                 );
             }
-            // One great caged propeller stands astern, taller than the driver.
-            let hub = V(-0.60, 0.0, 0.50);
-            ring(&mut m, hub, (Y, Z), 0.265, 0.045, CHROME);
-            m.rod(hub - V(0.02, 0.0, 0.0), hub, 0.235, PIT);
-            for a in [0.6f32, 1.65, 2.70] {
-                let d = V(0.0, 0.225 * a.cos(), 0.225 * a.sin());
-                m.rod(
-                    hub + V(0.02, 0.0, 0.0) - d,
-                    hub + V(0.02, 0.0, 0.0) + d,
-                    0.030,
-                    CHROME,
-                );
-                m.rod(
-                    hub - V(0.05, 0.0, 0.0) - d,
-                    hub - V(0.05, 0.0, 0.0) + d,
-                    0.030,
-                    CHROME,
-                );
-            }
-            m.cone(hub, hub + V(0.13, 0.0, 0.0), 0.075, 0.030, GREY);
+            // One long jet lies over the stern, under a swept tail fin.
+            let at = |x: f32| V(x, 0.0, 0.43);
+            m.cone(at(-0.74), at(-0.30), 0.105, 0.150, GREY);
+            m.cone(at(-0.30), at(-0.12), 0.150, 0.110, CHROME);
+            m.cone(at(-0.12), at(0.10), 0.075, 0.012, CHROME);
+            m.rod(at(-0.50), at(-0.43), 0.150, HOUSE);
+            m.rod(at(-0.765), at(-0.735), 0.085, CYAN);
+            m.block(
+                (V(-0.52, 0.0, 0.54), V(-0.80, 0.0, 0.98)),
+                (X, Y),
+                (0.170, 0.026),
+                (0.075, 0.016),
+                HOUSE,
+            );
             for s in SIDES {
                 m.rod(
-                    V(-0.50, 0.12 * s, 0.22),
-                    hub + V(0.0, 0.16 * s, -0.20),
-                    0.030,
+                    V(-0.46, 0.13 * s, 0.24),
+                    V(-0.42, 0.06 * s, 0.38),
+                    0.032,
                     GUNMETAL,
                 );
             }
@@ -1359,7 +1353,7 @@ fn tracks(m: &mut Model, x: f32, l: f32, w: f32, k: f32, h: f32) {
         for i in 0..=wheels {
             let u = a.0 + (b.0 - a.0) * i as f32 / wheels as f32;
             let c = V(u, y, r * 0.92) + out;
-            m.rod(c, c + step, h * 0.31, soft(0.27, 0.25, 0.23));
+            m.rod(c, c + step, h * 0.31, mat(0.34, 0.31, 0.28).metal(0.8));
             m.rod(c, c + step.times(1.6), h * 0.11, GUNMETAL);
         }
     }
@@ -2662,7 +2656,7 @@ fn choir(id: &str) -> Craft {
                 0.32,
                 0.046,
             );
-            return walker(
+            let mut small = walker(
                 m,
                 legs_in(
                     &[-0.40, -0.12, 0.16],
@@ -2674,6 +2668,12 @@ fn choir(id: &str) -> Craft {
                 ),
                 None,
             );
+            // Hardly higher than a man.
+            for part in &mut small.body {
+                part.model = part.model.scale(0.86);
+                part.pivot = part.pivot.times(0.86);
+            }
+            return small;
         }
         "VCBEHEM" => {
             // The main tank, low and broad: a crab under one great shell, with
@@ -2708,15 +2708,15 @@ fn choir(id: &str) -> Craft {
                     0.085,
                     MOSS,
                 );
-                m.ball(V(0.66, 0.48 * s, 0.25), V(0.19, 0.145, 0.145), HOUSE);
+                m.ball(V(0.68, 0.49 * s, 0.26), V(0.22, 0.185, 0.175), HOUSE);
                 m.ball(V(0.58, 0.50 * s, 0.25), V(0.14, 0.148, 0.148), MOSS);
-                for (y, k) in [(0.59, 0.066), (0.36, 0.052)] {
+                for (y, k) in [(0.62, 0.080), (0.35, 0.064)] {
                     limb(
                         &mut m,
                         &[
                             V(0.74, y * s, 0.25),
-                            V(0.92, (y + 0.01) * s, 0.24),
-                            V(1.07, 0.46 * s, 0.20),
+                            V(0.96, (y + 0.01) * s, 0.24),
+                            V(1.14, 0.46 * s, 0.20),
                         ],
                         k,
                         0.018,
@@ -2760,7 +2760,7 @@ fn choir(id: &str) -> Craft {
             return walker(
                 m,
                 // Four pillars, thick as gun barrels.
-                legs_in(&[-0.36, 0.14], 0.46, 0.76, 0.22, 0.092, [LIMB, LIMB, LIMB]),
+                legs_in(&[-0.36, 0.14], 0.46, 0.76, 0.22, 0.092, [MOSS, LIMB, LIMB]),
                 Some(t),
             );
         }

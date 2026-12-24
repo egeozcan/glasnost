@@ -205,7 +205,33 @@ fn limb(model: &Model, number: usize) -> Option<Limb> {
                 .0;
         }
     }
+    // The table's directions are coarse. Where two of them fit a curve about
+    // as well they would alternate as grain: the more common one wins.
+    let mut ways = vec![u16::MAX; full.len()];
+    for _ in 0..2 {
+        for v in &skin {
+            ways[at(v.0, v.1, v.2)] = v.6 as u16;
+        }
+        for (x, y, z, _, _, nn, normal, ..) in &mut skin {
+            let mut votes: Vec<(u32, u16)> = Vec::new();
+            for (dx, dy, dz) in ball(4) {
+                let (a, b, c) = (*x + dx, *y + dy, *z + dz);
+                if solid(a, b, c) && facing[at(a, b, c)].dot(*nn) > 0.86 {
+                    let w = ways[at(a, b, c)];
+                    match votes.iter_mut().find(|v| v.1 == w) {
+                        _ if w == u16::MAX => {}
+                        Some(v) => v.0 += 1,
+                        None => votes.push((1, w)),
+                    }
+                }
+            }
+            if let Some((_, w)) = votes.into_iter().max() {
+                *normal = usize::from(w);
+            }
+        }
+    }
     // Marks smaller than a pixel would only flicker: each voxel takes the
+
     // tone of its neighbours of the same stuff that lie the same way.
     let mut mark = vec![(f32::NAN, 0.0f32, [0.0f32; 3]); full.len()];
     for &(x, y, z, _, m, _, _, tone, _, worn, edge) in &skin {

@@ -593,7 +593,9 @@ impl Field {
                 let e = |w: f32, k: i32| {
                     if self.plan.theater != Theater::NewUrban || k == 31 {
                         // Tongues and bays on every patch.
-                        self.plan.even(x, y, w, k) + 0.22 * (self.plan.even(x, y, 2.3, k + 9) - 0.5)
+                        self.plan.even(x, y, w, k)
+                            + 0.42 * (self.plan.even(x, y, 2.6, k + 9) - 0.5)
+                            + 0.16 * (self.plan.even(x, y, 1.4, k + 19) - 0.5)
                     } else {
                         self.plan.even(a, b, w, k)
                     }
