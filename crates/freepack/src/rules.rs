@@ -54,7 +54,7 @@ pub const ROLES: [(Role, &str); 16] = [
 ];
 
 /// The neutral buildings.
-pub const CIVILS: [(Civil, &str); 16] = [
+pub const CIVILS: [(Civil, &str); 22] = [
     (Civil::Pump, "CVPUMP"),
     (Civil::Infirmary, "CVINFI"),
     (Civil::Workshop, "CVWORX"),
@@ -71,6 +71,12 @@ pub const CIVILS: [(Civil, &str); 16] = [
     (Civil::Hotel, "CVHOTL"),
     (Civil::Cinema, "CVCINE"),
     (Civil::Store, "CVSTOR"),
+    (Civil::Twin(0), "CVFLT2"),
+    (Civil::Twin(1), "CVTWR2"),
+    (Civil::Twin(2), "CVSHP2"),
+    (Civil::Twin(3), "CVHTL2"),
+    (Civil::Twin(4), "CVSTR2"),
+    (Civil::Twin(5), "CVTER2"),
 ];
 
 fn style(side: usize) -> Style {
@@ -988,6 +994,48 @@ Strength=30
 Armor=none
 Sight=1
 Insignificant=yes
+[CVFLT2]
+Strength=520
+Armor=concrete
+Sight=5
+CanBeOccupied=yes
+MaxNumberOccupants=8
+CanOccupyFire=yes
+[CVTWR2]
+Strength=640
+Armor=concrete
+Sight=6
+CanBeOccupied=yes
+MaxNumberOccupants=10
+CanOccupyFire=yes
+[CVSHP2]
+Strength=420
+Armor=concrete
+Sight=5
+CanBeOccupied=yes
+MaxNumberOccupants=6
+CanOccupyFire=yes
+[CVHTL2]
+Strength=560
+Armor=concrete
+Sight=5
+CanBeOccupied=yes
+MaxNumberOccupants=8
+CanOccupyFire=yes
+[CVSTR2]
+Strength=520
+Armor=concrete
+Sight=5
+CanBeOccupied=yes
+MaxNumberOccupants=8
+CanOccupyFire=yes
+[CVTER2]
+Strength=480
+Armor=concrete
+Sight=5
+CanBeOccupied=yes
+MaxNumberOccupants=8
+CanOccupyFire=yes
 ";
 
 /// Weapons. The first two letters of the comments give their side.
@@ -3339,6 +3387,12 @@ pub const NAMES: &[(&str, &str)] = &[
     ("CVHOTL", "Hotel"),
     ("CVCINE", "Picture House"),
     ("CVSTOR", "Warehouse"),
+    ("CVFLT2", "Mansions"),
+    ("CVTWR2", "Insurance Tower"),
+    ("CVSHP2", "Arcade"),
+    ("CVHTL2", "Grand Hotel"),
+    ("CVSTR2", "Bonded Store"),
+    ("CVTER2", "Garden Block"),
     ("HaloStorm", "Halo Storm"),
     ("FurnaceRocket", "Furnace Rocket"),
     ("GrandChorus", "Grand Chorus"),

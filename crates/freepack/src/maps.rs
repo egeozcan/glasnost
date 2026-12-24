@@ -807,12 +807,13 @@ impl Field {
         }
         let kinds: &[&str] = match plan.theater {
             Theater::Urban => &[
-                "CVCOTT", "CVFLAT", "CVSHOP", "CVCOTT", "CVTERR", "CVSTOR", "CVCOTT", "CVCINE",
-                "CVTOWR", "CVSHOP", "CVCOTT", "CVROTU", "CVHOTL",
+                "CVCOTT", "CVFLAT", "CVSHOP", "CVCOTT", "CVTERR", "CVSTR2", "CVCOTT", "CVCINE",
+                "CVTWR2", "CVSHP2", "CVCOTT", "CVROTU", "CVHOTL", "CVFLT2", "CVSTOR", "CVCOTT",
+                "CVTER2", "CVHTL2",
             ],
             Theater::NewUrban => &[
-                "CVFLAT", "CVHOTL", "CVTOWR", "CVSHOP", "CVCINE", "CVTERR", "CVSTOR", "CVROTU",
-                "CVSHOP", "CVTOWR", "CVHOTL", "CVFLAT", "CVCINE",
+                "CVFLAT", "CVHTL2", "CVTOWR", "CVSHP2", "CVCINE", "CVTER2", "CVSTOR", "CVROTU",
+                "CVSHOP", "CVTWR2", "CVHOTL", "CVFLT2", "CVTERR", "CVSTR2",
             ],
             Theater::Lunar => &[],
             _ => &["CVFARM", "CVCOTT", "CVCOTT", "CVCIST", "CVRUIN"],

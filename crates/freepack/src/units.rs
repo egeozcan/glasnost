@@ -27,7 +27,7 @@ const RUBBER: Mat = soft(0.10, 0.10, 0.11);
 const FOAM: Mat = soft(0.84, 0.90, 0.92);
 const GUNMETAL: Mat = mat(0.22, 0.23, 0.25).metal(0.8);
 const CHROME: Mat = mat(0.42, 0.45, 0.48).metal(1.0);
-const TREAD: Mat = mat(0.28, 0.265, 0.25).with(Pattern::Ribs(0.085));
+const TREAD: Mat = mat(0.34, 0.32, 0.30).with(Pattern::Ribs(0.085));
 
 const GREY: Mat = mat(0.335, 0.375, 0.42)
     .with(Pattern::Hull(0.52))
@@ -38,7 +38,7 @@ const CYAN: Mat = glow(0.35, 1.0, 0.95);
 /// Where that light falls off.
 const SPILL: Mat = soft(0.07, 0.25, 0.29);
 
-const IRON: Mat = mat(0.245, 0.235, 0.235)
+const IRON: Mat = mat(0.285, 0.272, 0.268)
     .with(Pattern::Hull(0.38))
     .metal(0.95);
 /// Blackened boiler plate, beside all the rust.
@@ -517,6 +517,25 @@ fn meridian(id: &str) -> Craft {
                     SLATE,
                 );
             }
+            // Two lift fans lie flat beside the engine, like a dragonfly's
+            // wings: it is no boat.
+            for s in SIDES {
+                let c = V(-0.40, 0.47 * s, 0.27);
+                m.rod(c - V(0.0, 0.0, 0.05), c + V(0.0, 0.0, 0.05), 0.200, GREY);
+                m.rod(c + V(0.0, 0.0, 0.03), c + V(0.0, 0.0, 0.065), 0.205, HOUSE);
+                m.rod(c + V(0.0, 0.0, 0.04), c + V(0.0, 0.0, 0.070), 0.155, PIT);
+                for a in [0.5f32, 2.07] {
+                    let d = V(0.150 * a.cos(), 0.150 * a.sin(), 0.0);
+                    m.rod(
+                        c + V(0.0, 0.0, 0.07) - d,
+                        c + V(0.0, 0.0, 0.07) + d,
+                        0.026,
+                        STEEL,
+                    );
+                }
+                m.ball(c + V(0.0, 0.0, 0.08), V(0.045, 0.045, 0.035), CHROME);
+                m.rod(c - V(0.0, 0.0, 0.10), c - V(0.0, 0.0, 0.05), 0.150, CYAN);
+            }
             // The engine at the crown of the arch.
             m.taper(
                 V(-0.56, -0.13, 0.15),
@@ -850,27 +869,22 @@ fn meridian(id: &str) -> Craft {
                     hatch(&mut m, V(x, 0.29 * s, 0.42), 0.055, SLATE);
                 }
             }
-            // Two fans in square ducts stand astern, a tail fin on each.
+            // Two great fans in round ducts stand astern.
             for s in SIDES {
-                let c = V(-0.54, 0.20 * s, 0.62);
-                block(&mut m, V(-0.55, c.1, 0.40), V(0.17, 0.37, 0.42), SLATE);
-                m.rod(c + V(0.07, 0.0, 0.0), c + V(0.092, 0.0, 0.0), 0.165, PIT);
-                m.rod(c - V(0.092, 0.0, 0.0), c - V(0.07, 0.0, 0.0), 0.165, PIT);
-                for i in 0..3 {
-                    let a = i as f32 * 1.0472 + 0.3;
-                    let d = V(0.0, 0.155 * a.cos(), 0.155 * a.sin());
-                    for x in [0.095, -0.095] {
-                        let c = c + V(x, 0.0, 0.0);
-                        m.rod(c - d, c + d, 0.020, CHROME);
+                let c = V(-0.54, 0.235 * s, 0.68);
+                let at = |x: f32| c + V(x, 0.0, 0.0);
+                m.cone(at(-0.12), at(0.06), 0.225, 0.250, GREY);
+                m.rod(at(0.04), at(0.105), 0.262, HOUSE);
+                m.rod(at(0.09), at(0.110), 0.215, PIT);
+                m.rod(at(-0.125), at(-0.11), 0.190, PIT);
+                for i in 0..2 {
+                    let a = i as f32 * 1.5708 + 0.5;
+                    let d = V(0.0, 0.205 * a.cos(), 0.205 * a.sin());
+                    for x in [0.115, -0.125] {
+                        m.rod(at(x) - d, at(x) + d, 0.030, STEEL);
                     }
                 }
-                block(&mut m, V(-0.55, c.1, 0.82), V(0.20, 0.40, 0.045), HOUSE);
-                m.taper(
-                    V(-0.76, 0.36 * s - 0.02, 0.44),
-                    V(0.22, 0.04, 0.60),
-                    [0.02, 0.12, 0.0, 0.0],
-                    HOUSE,
-                );
+                m.cone(at(0.10), at(0.19), 0.070, 0.020, CHROME);
             }
             for s in SIDES {
                 m.rod(
@@ -2104,10 +2118,10 @@ fn kiln(id: &str) -> Craft {
                         V(l, 0.054, 0.045),
                         if t > 0.66 {
                             HOUSE
-                        } else if (0.28..0.40).contains(&t) {
+                        } else if (0.05..0.20).contains(&t) {
                             GUNMETAL
                         } else {
-                            OXIDE
+                            IRON
                         },
                     );
                 }
@@ -3152,9 +3166,9 @@ fn choir(id: &str) -> Craft {
                         V(0.86, (y + out * 0.8) * s, z + 0.06),
                         V(1.08, (y + out * 0.15) * s, z * 0.6 + 0.06),
                     ];
-                    limb(&mut m, &line, 0.060, 0.030, PATINA);
+                    limb(&mut m, &line, 0.076, 0.036, PATINA);
                     for p in &line[1..3] {
-                        m.ball(*p, V(0.066, 0.066, 0.066), BRASS);
+                        m.ball(*p, V(0.074, 0.074, 0.074), COPPER);
                     }
                     m.cone(
                         line[3],

@@ -34,7 +34,7 @@ fn index(d: Dot, x: i32, y: i32) -> u8 {
             let steps = match r {
                 Ramp::Grass => [Ramp::Leaf.at(4), l(13), l(7), l(12), l(6), l(0)],
                 Ramp::Fire => [r.at(3), r.at(6), l(3), l(2), l(1), l(0)],
-                _ => [r.at(4), r.at(6), r.at(8), l(9), l(8), l(0)],
+                _ => [r.at(8), r.at(10), l(9), l(9), l(8), l(0)],
             };
             steps[(v * 5.0 + screen(x, y)).clamp(0.0, 5.0) as usize]
         }
@@ -87,17 +87,19 @@ fn wisps(x: f32, y: f32, wave: f32, k: i32) -> f32 {
 /// The colours a blast runs through: its hot ramp and its smoke.
 #[derive(Clone, Copy)]
 struct Heat(Ramp, Ramp, u8);
-const FLAME: Heat = Heat(Ramp::Fire, Ramp::Grey, 1);
+const FLAME: Heat = Heat(Ramp::Fire, Ramp::Concrete, 1);
 
 /// A blast of a radius in pixels: balls of fire that roll outward, cool from
 /// the crown down and rise as smoke, with splinters ahead of them.
 fn blast(r: f32, frames: usize, seed: i32, heat: Heat) -> Vec<Picture> {
-    let size = (r * 3.3) as i32 / 2 * 2 + 8;
+    // Room for the smoke that rises out of it.
+    let size = (r * 4.6) as i32 / 2 * 2 + 8;
     let n = 9 + (r / 4.5) as i32;
+    let jets = 4 + (r / 16.0) as i32;
     (0..frames)
         .map(|f| {
             let t = (f as f32 + 0.5) / frames as f32;
-            let puffs: Vec<Puff> = (0..n)
+            let mut puffs: Vec<Puff> = (0..n)
                 .map(|i| {
                     let q = |k: i32| noise(i, k, seed);
                     let late = 0.16 * q(4);
@@ -120,7 +122,26 @@ fn blast(r: f32, frames: usize, seed: i32, heat: Heat) -> Vec<Picture> {
                     }
                 })
                 .collect();
-            let thin = 0.75 * ((t - 0.66) / 0.34).max(0.0);
+            // Jets of fire break out of it and leave its edge ragged.
+            for i in 0..jets {
+                let q = |k: i32| noise(i, k, seed + 71);
+                let a = (i as f32 + 0.8 * q(1)) / jets as f32 * TAU;
+                let far = (0.95 + 0.55 * q(2)) * (1.0 - (1.0 - t).powf(4.0));
+                for k in 0..4 {
+                    let u = 0.45 + 0.18 * k as f32;
+                    puffs.push(Puff {
+                        at: V(
+                            r * a.cos() * far * u,
+                            r * (0.66 * a.sin() * far * u - 0.10 - 0.7 * t * t * q(3)),
+                            r * 0.4 * a.sin() * far * u,
+                        ),
+                        r: r * (0.25 - 0.045 * k as f32) * (1.0 - 0.45 * t),
+                        heat: 1.45 - 2.6 * t - 0.16 * k as f32,
+                    });
+                }
+            }
+            // It is torn open early and gone before its last frame.
+            let thin = 1.12 * ((t - 0.36) / 0.62).max(0.0).powf(1.25);
             let cloud = billow((size, size), &puffs, (heat.1, heat.0), thin, seed + 9);
             let mut p = cloud;
             // Splinters burn at the tip and trail smoke, and drop as they
@@ -151,6 +172,32 @@ fn blast(r: f32, frames: usize, seed: i32, heat: Heat) -> Vec<Picture> {
                     }
                 }
             }
+            // Torn plate tumbles out of it, black against the fire.
+            for i in 0..if (0.14..0.80).contains(&t) {
+                3 + (r / 14.0) as i32
+            } else {
+                0
+            } {
+                let q = |k: i32| noise(i, seed, 50 + k);
+                let a = (0.06 + 0.88 * (i as f32 + q(0)) / (3.0 + (r / 14.0).floor())) * PI;
+                let far = r * (0.75 + 0.70 * q(1)) * (1.0 - (1.0 - t).powf(1.8));
+                let x = mid + a.cos() * far;
+                let y = mid - a.sin() * far * 1.15 + r * 1.9 * t * t * (0.6 + 0.5 * q(2));
+                let turn = 14.0 * t * (0.6 + q(3)) + 6.0 * q(4);
+                let big = 1.0 + r / 34.0 * (0.6 + 0.7 * q(5));
+                let (c, z) = (turn.cos(), turn.sin());
+                let reach = (big * 1.6) as i32 + 1;
+                for j in -reach..=reach {
+                    for i in -reach..=reach {
+                        let (u, v) = (i as f32 * c + j as f32 * z, j as f32 * c - i as f32 * z);
+                        if u.abs() < big * 1.4 && v.abs() < big * (0.35 + 0.5 * turn.sin().abs()) {
+                            let tone = if u > big * 0.8 { 9 } else { 2 };
+                            p.set(x as i32 + i, y as i32 + j, Ramp::Grey.at(tone));
+                        }
+                    }
+                }
+            }
+
             p
         })
         .collect()

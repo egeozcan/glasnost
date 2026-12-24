@@ -1398,7 +1398,7 @@ pub fn tiles(th: Theater, banks: &[Bank]) -> Vec<(String, Vec<u8>)> {
 
 fn rock_tone(th: Theater) -> Rgb {
     match th {
-        Theater::Snow => [0.44, 0.47, 0.54],
+        Theater::Snow => [0.36, 0.37, 0.41],
         Theater::Desert => [0.62, 0.38, 0.24],
         Theater::Lunar => [0.30, 0.30, 0.36],
         _ => [0.46, 0.43, 0.38],
@@ -1834,8 +1834,8 @@ pub fn rock(th: Theater, i: usize) -> Model {
             );
         }
         if th == Theater::Snow {
-            let z = block.0.2 + block.1.2 * (0.22 + 0.25 * n(7));
-            m.drift(block, z, 0.028, soft(0.84, 0.89, 0.98));
+            let z = block.0.2 + block.1.2 * (0.42 + 0.25 * n(7));
+            m.drift(block, z, 0.028, soft(0.60, 0.68, 0.82));
         }
     }
     m
@@ -2009,7 +2009,7 @@ fn ore(tone: [Mat; 2], sharp: bool, s: usize, k: i32) -> Vec<u8> {
                         at + V(-r * 0.2, -r * 0.2, r * 0.95),
                         V(z, z, z * 0.8),
                         seed + 5,
-                        mat(0.72, 0.56, 0.22).metal(0.8),
+                        mat(0.68, 0.51, 0.17).metal(0.45),
                     );
                 }
             }
@@ -2023,8 +2023,8 @@ fn ore(tone: [Mat; 2], sharp: bool, s: usize, k: i32) -> Vec<u8> {
 /// Ore (`A`) and crystal (`B`) overlays: twelve flat and eight sloped.
 pub fn resources() -> Vec<(String, Vec<u8>)> {
     let gold = [
-        mat(0.74, 0.52, 0.11).metal(0.7),
-        mat(0.46, 0.32, 0.14).metal(0.3),
+        mat(0.60, 0.42, 0.11).metal(0.35),
+        mat(0.42, 0.29, 0.13).metal(0.2),
     ];
     let gem = [
         mat(0.24, 0.62, 0.90).metal(0.8),

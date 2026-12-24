@@ -2430,7 +2430,20 @@ pub enum Civil {
     Cinema,
     /// A brick warehouse.
     Store,
+    /// One of the others in another colour and turned the other way: which
+    /// of [`TWINS`].
+    Twin(u8),
 }
+
+/// The buildings of a town that come in a second kind, with the tint of it.
+const TWINS: [(Civil, [f32; 3]); 6] = [
+    (Civil::Flats, [0.78, 0.88, 1.02]),
+    (Civil::Tower, [1.30, 1.06, 0.80]),
+    (Civil::Shop, [1.20, 0.86, 0.72]),
+    (Civil::Hotel, [0.80, 1.04, 0.92]),
+    (Civil::Store, [0.82, 0.94, 1.18]),
+    (Civil::Terrace, [1.22, 0.96, 0.78]),
+];
 
 /// Roof furniture on a flat roof at `at`: ventilators, ducts, a tank, a
 /// skylight, aerials and a low parapet.
@@ -2483,7 +2496,7 @@ fn clutter(m: &mut Model, at: V, (w, h): (f32, f32), seed: i32) {
 
 impl Civil {
     /// All of them.
-    pub const ALL: [Civil; 16] = [
+    pub const ALL: [Civil; 22] = [
         Civil::Pump,
         Civil::Infirmary,
         Civil::Workshop,
@@ -2500,6 +2513,12 @@ impl Civil {
         Civil::Hotel,
         Civil::Cinema,
         Civil::Store,
+        Civil::Twin(0),
+        Civil::Twin(1),
+        Civil::Twin(2),
+        Civil::Twin(3),
+        Civil::Twin(4),
+        Civil::Twin(5),
     ];
     /// Its foundation.
     pub fn size(self) -> (i32, i32) {
@@ -2511,6 +2530,17 @@ impl Civil {
 
     /// Its model; `t` is the phase of its moving parts.
     pub fn model(self, t: f32) -> Model {
+        if let Civil::Twin(k) = self {
+            // Its x and y change places, so that the street front stays in
+            // sight.
+            let (of, tint) = TWINS[usize::from(k)];
+            return of
+                .model(t)
+                .mirror_y()
+                .yaw(std::f32::consts::FRAC_PI_2)
+                .tinted(tint)
+                .doused(0.45, 60 + i32::from(k));
+        }
         let mut m = Model::new();
         // What stands about on the roofs of a town.
         for (at, size, k) in match self {
@@ -2573,6 +2603,8 @@ impl Civil {
         let paving = mat(0.55, 0.53, 0.49).with(Pattern::Panels(0.25));
         let steel = mat(0.45, 0.47, 0.50);
         match self {
+            // Made of its other above.
+            Civil::Twin(_) => {}
             Civil::Pump => {
                 m.slab(V(0.1, 0.1, 0.0), V(1.8, 1.8, 0.05), paving);
                 let rust = mat(0.50, 0.33, 0.24).with(Pattern::Mottle(0.08));

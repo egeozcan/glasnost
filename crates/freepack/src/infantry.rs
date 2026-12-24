@@ -35,6 +35,8 @@ const COAT: Mat = soft(0.62, 0.49, 0.33);
 const LEATHER: Mat = soft(0.58, 0.44, 0.27);
 /// The Choir's oiled rubber.
 const SLIME: Mat = soft(0.29, 0.36, 0.30).metal(0.25);
+/// Oilskin gone pale: the common soldiers of the Choir.
+const BONE: Mat = soft(0.56, 0.53, 0.42);
 const OCHRE: Mat = soft(0.60, 0.44, 0.18);
 const HIDE: Mat = soft(0.44, 0.34, 0.23);
 /// Pale tarred canvas, for the Combine's rocketeers.
@@ -526,6 +528,27 @@ fn figure(id: &str, pose: Pose) -> Model {
                 (0.030, 0.14),
                 SOOT,
             );
+            // The Compact's ring stands on it as a boss, over a dark bar.
+            g.slab(
+                c + v(0.074, 0.0, -0.25),
+                c + v(0.074, 0.0, 0.25),
+                (0.020, 0.035),
+                (0.020, 0.035),
+                STEEL,
+            );
+            g.rod(
+                c + v(0.05, 0.0, -0.02),
+                c + v(0.100, 0.0, -0.02),
+                0.135,
+                CHROME,
+            );
+            g.rod(
+                c + v(0.06, 0.0, -0.02),
+                c + v(0.108, 0.0, -0.02),
+                0.088,
+                SOOT,
+            );
+            g.ball(c + v(0.09, 0.0, -0.02), 0.055, CYAN);
             let e = r + d.times(0.26);
             g.rod(r - d.times(0.06), e, 0.040, GUNMETAL);
             g.ball(e, 0.034, CYAN);
@@ -538,6 +561,25 @@ fn figure(id: &str, pose: Pose) -> Model {
             g.skirts(0.13, 0.52, 0.20, 0.135, DRILL);
             g.trunk(v(0.0, 0.0, 0.46), v(0.0, 0.0, 0.80), 0.115, 0.160, PAINT);
             g.rod(v(0.0, 0.0, 0.50), v(0.0, 0.0, 0.55), 0.138, GUNMETAL);
+            // Dark lapels, a strap across and a white collar.
+            for s in [-1.0, 1.0] {
+                g.limb(
+                    &[v(0.125, 0.015 * s, 0.56), v(0.150, 0.085 * s, 0.79)],
+                    0.020,
+                    0.044,
+                    NAVY,
+                );
+            }
+            g.limb(
+                &[
+                    v(0.150, -0.11, 0.56),
+                    v(0.172, 0.02, 0.68),
+                    v(0.12, 0.14, 0.80),
+                ],
+                0.024,
+                0.024,
+                GUNMETAL,
+            );
             for s in [-1.0, 1.0] {
                 g.cone(
                     v(0.02, 0.15 * s, 0.80),
@@ -809,8 +851,8 @@ fn figure(id: &str, pose: Pose) -> Model {
         "VCACOLY" => {
             // The soldier of the Choir: a rubber coat, a hood over a mask
             // with two green eyes, and a lance with an ampoule of acid.
-            g.legs(0.060, SLIME, BOOT);
-            g.skirts(0.22, 0.54, 0.175, 0.130, SLIME);
+            g.legs(0.060, BONE, BOOT);
+            g.skirts(0.22, 0.54, 0.175, 0.130, BONE);
             g.trunk(v(0.0, 0.0, 0.46), v(0.0, 0.0, 0.80), 0.120, 0.140, PAINT);
             g.rod(v(0.0, 0.0, 0.50), v(0.0, 0.0, 0.545), 0.136, BRASS);
             mask(&mut g, PATINA_PALE);
@@ -834,7 +876,7 @@ fn figure(id: &str, pose: Pose) -> Model {
                 g.ball(v(0.0, 0.17 * s, 0.78), 0.082, COPPER_PALE);
             }
             pack(&mut g, PATINA, 0.095);
-            let (r, _) = g.arms(0.050, SLIME, SOOT);
+            let (r, _) = g.arms(0.050, BONE, SOOT);
             let d = if matches!(pose.arms, Arms::Carry) {
                 v(0.80, 0.40, 0.42).unit()
             } else {
@@ -957,6 +999,14 @@ fn figure(id: &str, pose: Pose) -> Model {
             // back, a bell on a staff.
             g.trunk(v(-0.02, 0.0, 0.03), v(0.0, 0.0, 0.56), 0.225, 0.13, SLIME);
             g.trunk(v(0.10, 0.0, 0.08), v(0.05, 0.0, 0.80), 0.150, 0.10, PAINT);
+            // A stole with dark folds, edged in brass.
+            for (y, r, tone) in [
+                (-0.115, 0.022, BRASS),
+                (0.0, 0.026, SLIME),
+                (0.115, 0.022, BRASS),
+            ] {
+                g.rod(v(0.235, y * 1.15, 0.09), v(0.150, 0.75 * y, 0.80), r, tone);
+            }
             g.trunk(v(0.0, 0.0, 0.50), v(0.0, 0.0, 0.88), 0.130, 0.175, PAINT);
             for s in [-1.0, 1.0] {
                 g.cone(

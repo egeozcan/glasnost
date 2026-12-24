@@ -150,7 +150,9 @@ pub fn look((w, h): (i32, i32), puffs: &[Puff], thin: f32, seed: i32) -> Vec<Sig
     if puffs.is_empty() {
         return out;
     }
-    let mean = puffs.iter().map(|p| p.r).sum::<f32>() / puffs.len() as f32;
+    // Small jets do not make the lumps of a great cloud small.
+    let total: f32 = puffs.iter().map(|p| p.r).sum();
+    let mean = puffs.iter().map(|p| p.r * p.r).sum::<f32>() / total;
     let cell = (mean / 9.0).clamp(0.7, 1.7);
     const REACH: f32 = 1.30;
     let edge = |f: fn(f32, f32) -> f32, k: f32, g: &dyn Fn(&Puff) -> f32| {

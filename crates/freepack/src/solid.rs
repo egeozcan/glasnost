@@ -682,6 +682,16 @@ impl Model {
         out
     }
 
+    /// With every colour multiplied by `k`, but for its lamps and the first
+    /// part, the paving it stands on.
+    pub fn tinted(&self, k: [f32; 3]) -> Model {
+        let mut out = self.clone();
+        for (_, m) in out.parts.iter_mut().skip(1).filter(|p| !p.1.glow) {
+            m.rgb = [0, 1, 2].map(|i| (m.rgb[i] * k[i]).min(1.0));
+        }
+        out
+    }
+
     /// With about the share `k` of its lamps gone out.
     pub fn doused(&self, k: f32, seed: i32) -> Model {
         let mut out = self.clone();
