@@ -496,7 +496,7 @@ impl Flesh {
                     let d = V(d.0 / r.0, d.1 / r.1, d.2 / r.2);
                     (-1.6 * d.dot(d)).exp()
                 };
-                let soft = if self.glamour { 0.24 } else { 0.72 };
+                let soft = if self.glamour { 0.24 } else { 0.38 };
                 let shade = 0.62 * blob(V(0.60, 0.25, 0.06), V(0.30, 0.20, 0.13))
                     + if self.glamour { 0.22 } else { 0.42 }
                         * blob(V(0.36, 0.42, -0.42), V(0.40, 0.15, 0.17))
@@ -848,10 +848,10 @@ pub fn sit(id: &str) -> (Star, Look) {
                 shell: STEEL,
                 skin: [0.84, 0.60, 0.46],
                 build: (1.04, 0.96),
-                jaw: 1.25,
-                nose: 1.05,
+                jaw: 1.10,
+                nose: 0.90,
                 scowl: 1.0,
-                shout: 0.10,
+                shout: 0.60,
                 age: 0.5,
                 ..FACE
             })
@@ -880,19 +880,21 @@ pub fn sit(id: &str) -> (Star, Look) {
                 STEEL,
             );
             look.roll = 0.16;
-            look.height = -0.20;
+            look.height = -0.14;
             look.mood = 0;
-            look.bearing = 0.30;
+            look.bearing = -0.34;
             look.flares = &[(1.03, 0.52, 0.30, [0.25, 0.8, 1.2])];
             Some(Flesh {
-                skin: [0.60, 0.39, 0.27],
+                skin: [0.62, 0.42, 0.31],
                 hair: [0.10, 0.07, 0.06],
                 shout: 0.0,
-                scowl: 1.0,
-                jaw: 1.18,
-                build: (1.05, 0.95),
-                nose: 1.15,
-                age: 0.8,
+                scowl: 0.8,
+                jaw: 0.84,
+                build: (1.02, 0.94),
+                nose: 0.70,
+                age: 0.0,
+                fat: 0.25,
+                glamour: true,
                 shell: PAINT,
                 iris: [0.25, 0.15, 0.08],
                 ..FACE
@@ -1180,8 +1182,8 @@ pub fn sit(id: &str) -> (Star, Look) {
                 skin: [0.74, 0.50, 0.38],
                 hair: [0.36, 0.16, 0.07],
                 jaw: 1.15,
-                scowl: 0.8,
-                shout: 0.0,
+                scowl: 1.0,
+                shout: 0.45,
                 moustache: true,
                 nose: 1.15,
                 age: 0.7,

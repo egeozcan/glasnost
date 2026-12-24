@@ -26,11 +26,13 @@ const RUBBER: Mat = soft(0.10, 0.10, 0.11);
 /// Broken water.
 const FOAM: Mat = soft(0.84, 0.90, 0.92);
 const GUNMETAL: Mat = mat(0.22, 0.23, 0.25).metal(0.8);
-const CHROME: Mat = mat(0.52, 0.55, 0.58).metal(1.0);
+const CHROME: Mat = mat(0.42, 0.45, 0.48).metal(1.0);
 const TREAD: Mat = mat(0.17, 0.16, 0.15).with(Pattern::Ribs(0.085));
 
-const GREY: Mat = mat(0.44, 0.49, 0.55).with(Pattern::Hull(0.52)).metal(0.95);
-const SLATE: Mat = mat(0.25, 0.29, 0.34).with(Pattern::Hull(0.36));
+const GREY: Mat = mat(0.335, 0.375, 0.42)
+    .with(Pattern::Hull(0.52))
+    .metal(0.95);
+const SLATE: Mat = mat(0.195, 0.225, 0.265).with(Pattern::Hull(0.36));
 const GLASS: Mat = mat(0.07, 0.14, 0.20).metal(1.0);
 const CYAN: Mat = glow(0.35, 1.0, 0.95);
 
@@ -48,14 +50,16 @@ const EMBER: Mat = glow(1.0, 0.38, 0.08);
 const LAMP: Mat = glow(1.0, 0.97, 0.55);
 const HAZARD: Mat = mat(0.72, 0.52, 0.12).with(Pattern::Hazard(0.13));
 
-const PATINA: Mat = mat(0.18, 0.31, 0.28).with(Pattern::Hull(0.34)).metal(0.45);
-const MOSS: Mat = mat(0.09, 0.15, 0.14).with(Pattern::Hull(0.30));
-const BRASS: Mat = mat(0.45, 0.33, 0.15).metal(0.9);
+const PATINA: Mat = mat(0.165, 0.245, 0.215)
+    .with(Pattern::Hull(0.34))
+    .metal(0.9);
+const MOSS: Mat = mat(0.10, 0.145, 0.13).with(Pattern::Hull(0.30)).metal(0.6);
+const BRASS: Mat = mat(0.40, 0.31, 0.16).metal(0.9);
 /// Oiled brass of the joints, darker than the plates they carry.
 const JOINT: Mat = mat(0.21, 0.18, 0.135).metal(0.7);
-/// Horn and bone, for points.
-const BONE: Mat = soft(0.62, 0.56, 0.38);
-const COPPER: Mat = mat(0.46, 0.25, 0.14).metal(0.8);
+/// Ground steel, for points.
+const BONE: Mat = mat(0.36, 0.35, 0.31).metal(0.6);
+const COPPER: Mat = mat(0.37, 0.215, 0.13).metal(1.0);
 const SAP: Mat = glow(0.45, 1.0, 0.30);
 
 const ORE: Mat = soft(0.56, 0.44, 0.20).with(Pattern::Mottle(0.05));

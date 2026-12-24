@@ -2291,7 +2291,7 @@ fn close_up(role: &Role, style: Style, shot: &mut Shot) -> Option<Star> {
             (shot.bearing, shot.height, shot.tight) = (0.42, -0.04, 1.02);
             shot.focus = Some((V(-0.2, -0.75, 0.0), V(0.2, 0.75, 2.05)));
             shot.floor = Floor::Water;
-            shot.sky = Sky::Inferno;
+            shot.sky = Sky::Storm;
             shot.off = 1.2;
             shot.blasts.clear();
         }

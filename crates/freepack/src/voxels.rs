@@ -284,7 +284,7 @@ fn limb(model: &Model, number: usize) -> Option<Limb> {
                 };
             let chip = smooth(p.0 * 15.0 + 60.0, (p.1 + p.2) * 15.0 + 90.0, 31) > 0.90;
             let bare = if chip { 0.62 } else { 1.0 };
-            palette::house((0.42 + 0.12 * dust + 0.46 * worn + gloss) * tone.powf(1.45) * bare)
+            palette::house((0.33 + 0.12 * dust + 0.42 * worn + gloss) * tone.powf(1.45) * bare)
         } else if m.glow {
             // White-hot above, cooler toward the rim and below.
             // Lift fire under a hull flickers from white to nearly out.
@@ -322,7 +322,7 @@ fn limb(model: &Model, number: usize) -> Option<Limb> {
                     let glint = 1.0 + 0.45 * m.metal * worn * nn.2.max(0.2);
                     palette::lit(
                         m.rgb,
-                        (tone * glint).min(1.75),
+                        (tone * glint).min(1.55 + 0.3 * worn),
                         (0.18 + 0.42 * m.metal) * worn,
                     )
                 }

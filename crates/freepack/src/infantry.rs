@@ -10,16 +10,16 @@ use crate::sprite;
 
 /// Gloss paint in the owner's colour.
 const PAINT: Mat = HOUSE.metal(0.6);
-const STEEL: Mat = mat(0.46, 0.50, 0.53).metal(0.8);
+const STEEL: Mat = mat(0.33, 0.36, 0.39).metal(0.8);
 const GUNMETAL: Mat = mat(0.17, 0.18, 0.20).metal(0.9);
-const CHROME: Mat = mat(0.64, 0.67, 0.70).metal(1.0);
+const CHROME: Mat = mat(0.44, 0.47, 0.50).metal(1.0);
 const IRON: Mat = mat(0.40, 0.39, 0.38).metal(0.7);
 const OXIDE: Mat = mat(0.38, 0.21, 0.14);
-const BRASS: Mat = mat(0.56, 0.43, 0.21).metal(0.9);
+const BRASS: Mat = mat(0.42, 0.32, 0.16).metal(0.9);
 /// The polished masks of the Choir.
-const GILT: Mat = mat(0.78, 0.60, 0.26).metal(0.9);
-const COPPER: Mat = mat(0.46, 0.25, 0.14).metal(0.8);
-const PATINA: Mat = mat(0.18, 0.31, 0.28).metal(0.6);
+const GILT: Mat = mat(0.58, 0.45, 0.21).metal(0.9);
+const COPPER: Mat = mat(0.37, 0.215, 0.13).metal(0.8);
+const PATINA: Mat = mat(0.165, 0.245, 0.215).metal(0.6);
 const GLASS: Mat = mat(0.07, 0.14, 0.20).metal(1.0);
 const CYAN: Mat = glow(0.35, 1.0, 0.95);
 const EMBER: Mat = glow(1.0, 0.38, 0.08);
@@ -34,7 +34,7 @@ const COAT: Mat = soft(0.62, 0.49, 0.33);
 /// Straps, pouches and holsters.
 const LEATHER: Mat = soft(0.58, 0.44, 0.27);
 /// The Choir's oiled rubber.
-const SLIME: Mat = soft(0.25, 0.40, 0.34).metal(0.25);
+const SLIME: Mat = soft(0.24, 0.32, 0.275).metal(0.25);
 const OCHRE: Mat = soft(0.60, 0.44, 0.18);
 const HIDE: Mat = soft(0.44, 0.34, 0.23);
 /// Pale tarred canvas, for the Combine's rocketeers.
@@ -792,9 +792,9 @@ fn figure(id: &str, pose: Pose) -> Model {
             }
             g.cone(c, c + d.times(0.44), 0.110, 0.100, GUNMETAL);
             g.rod(c + d.times(0.20), c + d.times(0.27), 0.135, BRASS);
-            g.cone(c + d.times(0.40), c + d.times(0.66), 0.105, 0.215, PAINT);
-            g.rod(c + d.times(0.63), c + d.times(0.67), 0.215, HIDE);
-            g.rod(c + d.times(0.64), c + d.times(0.690), 0.170, SOOT);
+            g.cone(c + d.times(0.40), c + d.times(0.64), 0.105, 0.185, COPPER);
+            g.rod(c + d.times(0.62), c + d.times(0.67), 0.190, PAINT);
+            g.rod(c + d.times(0.64), c + d.times(0.690), 0.150, SOOT);
             g.ball(c + d.times(0.62), 0.085, SAP);
             g.flash(c + d.times(0.66), d, SAP);
             g.arms(0.050, SLIME, SOOT);

@@ -1079,13 +1079,18 @@ pub fn tiles(th: Theater) -> Vec<(String, Vec<u8>)> {
                             + 0.30 * (wrap(u, v, 9, 88) - 0.5)
                             + 0.12 * (wrap(u, v, 22, 89) - 0.5);
                         let free = (4.0 * f * (1.0 - f)).max(0.0).sqrt();
-                        ((f - 0.5 + n * free) * 1.45 + 0.5).clamp(0.0, 1.0)
+                        ((f - 0.5 + 0.9 * n * free) * 1.05 + 0.5).clamp(0.0, 1.0)
                     };
                     // The worn ground lies lower: its lip toward the sun
                     // throws a shadow and the far one catches the light.
                     let (t, toward) = (bare(u, v), bare(u - 0.025, v + 0.06));
                     let edge = (1.0 - (2.0 * t - 1.0).abs()).clamp(0.0, 1.0).sqrt();
                     let lip = 1.0 + edge * (1.1 * (toward - t)).clamp(-0.30, 0.18);
+                    // Blade by blade the one gives way to the other.
+                    let blades =
+                        0.62 * (wrap(u, v, 26, 123) - 0.5) + 0.40 * (wrap(u, v, 14, 124) - 0.5);
+                    let mid = (4.0 * t * (1.0 - t)).max(0.0).sqrt();
+                    let t = (t + 1.3 * blades * mid).clamp(0.0, 1.0);
                     let c = scale(mix(a, mix(a, b, 0.86), t), lip);
                     // Tufts stand out in the open, pebbles lie along the edge.
                     if t > 0.45 && wrap(u, v, 13, 121 + 5 * k) > 1.10 - 0.22 * edge {

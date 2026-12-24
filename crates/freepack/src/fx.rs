@@ -514,7 +514,7 @@ pub fn blaze((w, h): (i32, i32), at: &[(f32, f32)], frames: usize, seed: i32) ->
         let flames = fire(8.0 * big, 19.0 * big, frames, seed + 13 * k);
         for (f, on) in out.iter_mut().enumerate() {
             let t = f as f32 / frames as f32;
-            plume(on, x, y - 12.0 * big, 0.62 * big, t, seed + k, "FIRE");
+            plume(on, x, y - 10.0 * big, 0.98 * big, t, seed + k, "FIRE");
             let p = &flames[f];
             on.paste(p, x as i32 - p.w / 2, y as i32 + 4 - p.h / 2);
         }
@@ -616,7 +616,7 @@ pub fn plume(on: &mut Picture, x: f32, y: f32, strength: f32, t: f32, seed: i32,
     let (ramp, base, rise) = if side == "KI" {
         (Ramp::Grey, 0.30, 54.0)
     } else if side == "FIRE" {
-        (Ramp::Grey, 0.12, 62.0)
+        (Ramp::Grey, 0.24, 50.0)
     } else if side == "VC" {
         (Ramp::Grass, 0.54, 46.0)
     } else {
