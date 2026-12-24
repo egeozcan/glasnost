@@ -747,9 +747,36 @@ impl Model {
         }
         let ground = 0.10;
         let (before, after) = (cells.flood(&whole, ground), cells.flood(&left, ground));
-        let gone: Vec<bool> = (0..size)
+        let mut gone: Vec<bool> = (0..size)
             .map(|i| left[i] && before[i] && !after[i])
             .collect();
+        // What hung by something too thin to be sampled falls as well, once
+        // a break has come close to it.
+        let mut seen = vec![false; size];
+        for i in 0..size {
+            if seen[i] || !left[i] || before[i] || after[i] {
+                continue;
+            }
+            let (mut lump, mut next, mut near) = (Vec::new(), vec![i], false);
+            while let Some(i) = next.pop() {
+                if !left[i] || before[i] || std::mem::replace(&mut seen[i], true) {
+                    continue;
+                }
+                lump.push(i);
+                let j = i as i32;
+                let (x, y, z) = (j % n[0], j / n[0] % n[1], j / n[0] / n[1]);
+                let p = lo + V(x as f32 + 0.5, y as f32 + 0.5, z as f32 + 0.5).times(CELL);
+                near |= self.bites.iter().any(|b| (b.0 - p).len() < b.1 + 0.30);
+                for k in 0..27 {
+                    next.extend(cells.slot(x + k % 3 - 1, y + k / 3 % 3 - 1, z + k / 9 - 1));
+                }
+            }
+            if near {
+                for i in lump {
+                    gone[i] = true;
+                }
+            }
+        }
         // What is too thin to be met by a sample goes with its neighbours.
         let mut on = gone.clone();
         for z in 0..n[2] {

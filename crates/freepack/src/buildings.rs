@@ -1415,6 +1415,9 @@ fn kiln(m: &mut Model, role: Role, turn: f32) {
                 );
             }
             let c = V(2.52, 0.45, 1.5);
+            // The arm turns on a drum that the four legs carry.
+            m.rod(c - V(0.0, 0.0, 0.16), c - V(0.0, 0.0, 0.03), 0.21, iron);
+            m.rod(c - V(0.0, 0.0, 0.12), c - V(0.0, 0.0, 0.07), 0.225, HOUSE);
             let u = V(0.0, 1.0, 0.0).yaw(0.35 * turn.sin() + 0.25);
             girder(m, c - u.times(0.45), c + u.times(1.6));
             m.slab(

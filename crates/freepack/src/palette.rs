@@ -239,6 +239,17 @@ pub fn nearest(c: Rgb) -> u8 {
     cube[(q[0] * N + q[1]) * N + q[2]]
 }
 
+/// The colour `n` shades darker in its own ramp; lamps stay lit.
+pub fn darker(c: u8, n: u8) -> u8 {
+    if (HOUSE..HOUSE + 16).contains(&c) {
+        (c + n).min(HOUSE + 13)
+    } else if (RAMPS_START..usize::from(LAMPS)).contains(&usize::from(c)) {
+        c - n.min((c % 16).saturating_sub(1))
+    } else {
+        c
+    }
+}
+
 /// `c` at `tone` times its brightness, kept within the ramp nearest to it,
 /// so that light and shade never change its hue.
 pub fn toned(c: Rgb, tone: f32) -> u8 {

@@ -953,7 +953,7 @@ fn figure(id: &str, pose: Pose) -> Model {
                     BRASS,
                 );
             }
-            g.rod(v(-0.20, 0.0, 0.46), v(-0.20, 0.0, 0.82), 0.118, SAFETY);
+            g.rod(v(-0.20, 0.0, 0.46), v(-0.20, 0.0, 0.82), 0.118, PATINA);
             g.rod(v(-0.20, 0.0, 0.60), v(-0.20, 0.0, 0.67), 0.124, GUNMETAL);
             let (_, l) = g.arms(0.054, OCHRE, SOOT);
             // A chest of grafts and vials in the left hand.
@@ -980,10 +980,10 @@ fn figure(id: &str, pose: Pose) -> Model {
                 let b = v(-0.16, 0.36 * s, 1.20 + wave - 0.6 * low);
                 let c = v(0.26 + on, 0.32 * s, 1.16 + 2.0 * wave - low);
                 let e = v(0.40 + on, 0.24 * s, 0.92 + 3.0 * wave - 0.9 * low);
-                g.limb(&[a, b, c], 0.074, 0.062, SAFETY);
+                g.limb(&[a, b, c], 0.074, 0.062, BRASS);
                 g.rod(c, e, 0.062, PATINA);
                 for p in [b, c] {
-                    g.ball(p, 0.080, BRASS);
+                    g.ball(p, 0.084, PATINA);
                 }
                 g.ball(e, 0.074, if s > 0.0 { SAP } else { CHROME });
                 if s > 0.0 {

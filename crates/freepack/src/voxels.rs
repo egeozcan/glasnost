@@ -213,7 +213,12 @@ fn limb(model: &Model, number: usize) -> Option<Limb> {
     }
     let mut voxels = Vec::new();
     let mut rims = BTreeMap::new();
+    let mut folds = BTreeMap::new();
     for (x, y, z, p, m, nn, normal, _, open, _, _) in skin {
+        let deep = filled(&solid, x, y, z);
+        if deep > 0.635 {
+            folds.insert((x, y, z), deep);
+        }
         let (mut tone, mut worn, mut all) = (0.0, 0.0, 0.0);
         for (dx, dy, dz) in ball(2) {
             let (a, b, c) = (x + dx, y + dy, z + dz);
@@ -253,8 +258,8 @@ fn limb(model: &Model, number: usize) -> Option<Limb> {
         // Polished plate mirrors the horizon as one clean band,
         // with the dark line of the land under it.
         let band = m.metal
-            * (1.25 * (-((nn.2 - 0.62) / 0.13).powi(2)).exp()
-                - 0.42 * (-((nn.2 - 0.22) / 0.20).powi(2)).exp());
+            * (1.55 * (-((nn.2 - 0.62) / 0.13).powi(2)).exp()
+                - 0.52 * (-((nn.2 - 0.20) / 0.22).powi(2)).exp());
         // Where it is brightest the light itself lies on it.
         let spot = m.metal * (-((nn.2 - 0.66) / 0.10).powi(2)).exp() * open;
         // And a sheen lies slantwise over its broad faces, dark beside it.
@@ -400,6 +405,18 @@ fn limb(model: &Model, number: usize) -> Option<Limb> {
     calm(&mut voxels, 5, 25);
     calm(&mut voxels, 3, 10);
     calm(&mut voxels, 2, 6);
+    // Where two parts meet, a dark line runs between them.
+    for v in &mut voxels {
+        let (x, y, z) = (i32::from(v.x), i32::from(v.y), i32::from(v.z));
+        if let Some(&k) = folds.get(&(x, y, z)) {
+            let run = ball(4)
+                .filter(|d| folds.contains_key(&(x + d.0, y + d.1, z + d.2)))
+                .count();
+            if run >= 14 {
+                v.color = palette::darker(v.color, (2.0 + 26.0 * (k - 0.635)).min(6.0) as u8);
+            }
+        }
+    }
     // Only edges long enough to be seen as lines shine.
     for v in &mut voxels {
         let (x, y, z) = (i32::from(v.x), i32::from(v.y), i32::from(v.z));
@@ -407,7 +424,7 @@ fn limb(model: &Model, number: usize) -> Option<Limb> {
             let run = ball(4)
                 .filter(|d| rims.contains_key(&(x + d.0, y + d.1, z + d.2)))
                 .count();
-            if run >= 18 {
+            if run >= 24 {
                 v.color = c;
             }
         }
@@ -506,15 +523,20 @@ fn under(z: i32, height: i32) -> f32 {
     ((z as f32 + 0.5) / (height as f32 * 0.34)).min(1.0)
 }
 
-/// Edges catch the light and creases lose it: a factor from how much of the
-/// space around a voxel is filled, against one half on a flat face.
-fn relief(solid: &impl Fn(i32, i32, i32) -> bool, x: i32, y: i32, z: i32) -> f32 {
+/// How much of the space close around a voxel is filled, from 0 to 1.
+fn filled(solid: &impl Fn(i32, i32, i32) -> bool, x: i32, y: i32, z: i32) -> f32 {
     let (mut near, mut all) = (0, 0);
     for (dx, dy, dz) in ball(3) {
         all += 1;
         near += i32::from(solid(x + 2 * dx, y + 2 * dy, z + 2 * dz));
     }
-    let k = near as f32 / all as f32;
+    near as f32 / all as f32
+}
+
+/// Edges catch the light and creases lose it: a factor from how much of the
+/// space around a voxel is filled, against one half on a flat face.
+fn relief(solid: &impl Fn(i32, i32, i32) -> bool, x: i32, y: i32, z: i32) -> f32 {
+    let k = filled(solid, x, y, z);
     // Gentle curves stay even; only true edges and creases show.
     if k > 0.64 {
         1.0 - 3.2 * (k - 0.64)

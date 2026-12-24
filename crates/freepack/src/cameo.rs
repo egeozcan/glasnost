@@ -1960,13 +1960,13 @@ fn vehicle_shot(id: &str, style: Style, role: usize) -> Shot {
         "KIWORKS" => Some((Sky::Forge, Skyline::None)),
         "KIHAUL" => Some((Sky::Dusk, Skyline::Works)),
         "KIRIVET" => Some((Sky::Dawn, Skyline::Ruins)),
-        "KIRATTLE" => Some((Sky::Dawn, Skyline::Ruins)),
+        "KIRATTLE" => Some((Sky::Dawn, Skyline::Smoke)),
         "KITHUMP" => Some((Sky::Inferno, Skyline::Smoke)),
         "KICRATE" => Some((Sky::Storm, Skyline::Ruins)),
         "VCMOTHER" => Some((Sky::Vault, Skyline::None)),
         "VCBEETLE" => Some((Sky::Storm, Skyline::None)),
         "VCBEHEM" => Some((Sky::Verdigris, Skyline::Ruins)),
-        "VCTHORN" => Some((Sky::Night, Skyline::Spires)),
+        "VCTHORN" => Some((Sky::Dusk, Skyline::Hills)),
         "VCLOUSE" => Some((Sky::Dusk, Skyline::Hills)),
         "MEKEEL" => Some((Sky::Storm, Skyline::None)),
         "KIDREAD" => Some((Sky::Inferno, Skyline::None)),
@@ -1976,31 +1976,31 @@ fn vehicle_shot(id: &str, style: Style, role: usize) -> Shot {
     }
     // Each has its own angle: what marks it in the field fills the frame.
     let angle = match id {
-        "MEFOUND" => (-0.70, 0.20, 1.02),
+        "MEFOUND" => (-0.70, 0.15, 1.02),
         "MEGLEAN" => (0.66, 0.16, 0.90),
         "MESKIFF" => (0.44, 0.10, 1.16),
         "MEHALO" => (0.52, 0.04, 1.06),
         "MEVIGIL" => (0.50, 0.02, 0.98),
         "MELENS" => (-0.52, 0.01, 1.08),
         "MEBARGE" => (-0.50, -0.06, 1.06),
-        "MEKEEL" => (0.46, 0.10, 1.04),
+        "MEKEEL" => (0.40, 0.02, 1.10),
         "MESPIRE" => (0.40, -0.06, 1.06),
         "KIWORKS" => (0.50, -0.05, 1.16),
         "KIHAUL" => (0.66, 0.16, 0.92),
         "KIRIVET" => (0.62, 0.0, 1.20),
         "KIANVIL" => (0.46, -0.005, 1.14),
-        "KIRATTLE" => (0.52, -0.02, 1.16),
-        "KITHUMP" => (-0.50, 0.12, 0.96),
+        "KIRATTLE" => (-1.05, 0.0, 1.10),
+        "KITHUMP" => (-0.56, 0.05, 1.0),
         "KICRATE" => (0.46, -0.02, 1.10),
         "KITUG" => (0.66, 0.14, 1.02),
         "KIDREAD" => (0.30, 0.02, 1.04),
         "VCMOTHER" => (-0.48, 0.0, 0.94),
         "VCGRAZE" => (0.66, 0.17, 0.98),
-        "VCBEETLE" => (0.50, 0.06, 1.0),
+        "VCBEETLE" => (-0.42, 0.13, 1.0),
         "VCBEHEM" => (0.14, 0.24, 1.02),
-        "VCTHORN" => (0.62, 0.04, 0.96),
-        "VCSNAIL" => (0.72, 0.06, 1.10),
-        "VCLOUSE" => (0.56, -0.05, 1.06),
+        "VCTHORN" => (-0.42, 0.02, 1.0),
+        "VCSNAIL" => (0.55, 0.02, 1.0),
+        "VCLOUSE" => (-0.62, 0.08, 1.06),
         "VCEEL" => (0.34, 0.06, 1.12),
         "VCKRAKEN" => (0.52, 0.06, 1.06),
         _ => (s.bearing, s.height, s.tight),
@@ -2015,7 +2015,7 @@ fn vehicle_shot(id: &str, style: Style, role: usize) -> Shot {
     // Closer still where the shape is known by its middle.
     s.tight *= match id {
         "KIWORKS" | "VCSNAIL" => 1.16,
-        "VCMOTHER" | "KIRATTLE" => 1.30,
+        "VCMOTHER" => 1.30,
         "VCTHORN" => 1.12,
         "KIHAUL" | "VCLOUSE" | "VCBEETLE" => 1.10,
         _ => 1.0,
@@ -2037,7 +2037,7 @@ fn vehicle_shot(id: &str, style: Style, role: usize) -> Shot {
             s.sky = Sky::Storm;
             s.skyline = Skyline::Works;
         }
-        "KITHUMP" | "KIHAUL" | "VCTHORN" | "VCEEL" => s.sky = Sky::Dawn,
+        "KITHUMP" | "KIHAUL" | "VCEEL" => s.sky = Sky::Dawn,
         "KICRATE" | "KITUG" => s.sky = Sky::Storm,
         // Pale hulls stand against a burning evening.
         "MEKEEL" => s.sky = Sky::Dusk,
@@ -2063,10 +2063,10 @@ fn vehicle_shot(id: &str, style: Style, role: usize) -> Shot {
     }
     s.place = match id {
         "MESKIFF" | "KIDREAD" => Place::Quay,
-        "MEVIGIL" | "KIRATTLE" => Place::Raid,
+        "MEVIGIL" => Place::Raid,
         "MEHALO" | "KITHUMP" | "VCBEHEM" => Place::Burning,
         "MEBARGE" | "KIRIVET" | "VCBEETLE" => Place::Alps,
-        "KIHAUL" | "VCLOUSE" | "VCTHORN" | "VCGRAZE" => Place::Mesa,
+        "KIHAUL" | "VCLOUSE" | "VCGRAZE" => Place::Mesa,
         "KIANVIL" | "KICRATE" | "KITUG" => Place::Balloons,
         "MELENS" | "VCSNAIL" | "VCWASP" => Place::Moon,
         _ => Place::Open,
@@ -3656,7 +3656,7 @@ fn shoot(id: &str, job: &Job) -> Vec<Rgb> {
             // The part it is known by, as shares of its length, width and
             // height, fills the frame; the rest may leave it.
             let part = match *who {
-                "VCTHORN" => Some(([0.18, 0.05, 0.26], [1.0, 0.95, 0.95])),
+                "VCTHORN" => Some(([0.0, 0.0, 0.18], [1.0, 1.0, 1.0])),
                 "KIHAUL" => Some(([0.10, 0.0, 0.0], [1.0, 1.0, 1.0])),
                 "KIBOMB" => Some(([0.50, 0.30, 0.05], [1.0, 0.70, 0.95])),
                 "VCMOTH" => Some(([0.36, 0.14, 0.0], [1.0, 0.86, 1.0])),
@@ -3666,17 +3666,17 @@ fn shoot(id: &str, job: &Job) -> Vec<Rgb> {
                 "VCEEL" => Some(([0.62, 0.12, 0.20], [1.0, 0.88, 1.0])),
                 "VCBEETLE" => Some(([0.0, 0.0, 0.05], [1.0, 1.0, 1.0])),
                 "MEKITE" => Some(([0.36, 0.22, 0.0], [1.0, 1.0, 1.0])),
-                "VCLOUSE" => Some(([0.40, 0.0, 0.0], [1.0, 1.0, 1.0])),
+                "VCLOUSE" => Some(([0.24, 0.0, 0.0], [1.0, 1.0, 1.0])),
                 "MEGLEAN" => Some(([0.12, 0.0, 0.0], [1.0, 1.0, 1.0])),
                 "MEBARGE" => Some(([0.10, 0.0, 0.0], [1.0, 1.0, 1.0])),
                 "VCGRAZE" => Some(([0.05, 0.05, 0.12], [1.0, 1.0, 1.0])),
-                "KITHUMP" => Some(([0.25, 0.10, 0.28], [0.95, 0.90, 1.0])),
+                "KITHUMP" => Some(([0.24, 0.08, 0.26], [0.96, 0.92, 1.0])),
                 "MESPIRE" => Some(([0.20, 0.0, 0.20], [1.0, 1.0, 1.0])),
                 "KIWORKS" => Some(([0.24, 0.10, 0.30], [1.0, 0.90, 1.0])),
-                "KIRATTLE" => Some(([0.10, 0.02, 0.05], [1.0, 0.98, 0.78])),
+                "KIRATTLE" => Some(([0.12, 0.10, 0.22], [0.98, 0.90, 0.96])),
                 "KITUG" => Some(([0.20, 0.0, 0.10], [1.0, 1.0, 0.95])),
                 "KIDREAD" => Some(([0.52, 0.02, 0.18], [1.0, 0.98, 0.92])),
-                "MEKEEL" => Some(([0.16, 0.0, 0.10], [1.0, 1.0, 0.92])),
+                "MEKEEL" => Some(([0.30, 0.0, 0.0], [1.0, 1.0, 0.80])),
                 "MEFOUND" => Some(([0.0, 0.0, 0.10], [1.0, 1.0, 1.0])),
                 "MESKIFF" => Some(([0.04, 0.0, 0.05], [1.0, 1.0, 0.95])),
                 "MEVIGIL" => Some(([0.12, 0.05, 0.30], [1.0, 0.95, 1.36])),
@@ -3697,7 +3697,9 @@ fn shoot(id: &str, job: &Job) -> Vec<Rgb> {
                 shot.focus = Some((at(a), at(b)));
                 // Thin barrels and necks need room above them.
                 shot.tight = match *who {
-                    "KIRATTLE" | "KIRIVET" => 0.94,
+                    "KIRIVET" => 0.94,
+                    "KIRATTLE" => 1.06,
+                    "VCTHORN" => 0.98,
                     "VCEEL" => 1.04,
                     _ => 1.02,
                 };

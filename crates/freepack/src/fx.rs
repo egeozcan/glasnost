@@ -219,8 +219,8 @@ fn flash(r: f32, frames: usize, ramp: Ramp, lamp: u8, seed: i32) -> Vec<Picture>
             let out = [0.72, 1.0, 1.08, 1.12, 1.16][f.min(4)];
             let mut puffs = vec![Puff {
                 at: V(0.0, 0.0, 0.0),
-                r: r * (0.42 - 0.20 * t),
-                heat: 1.50 - 1.2 * t,
+                r: r * (0.44 - 0.32 * t),
+                heat: 1.50 - 0.7 * t,
             }];
             for i in 0..8 {
                 // Long tongues of fire between short ones.
@@ -235,12 +235,12 @@ fn flash(r: f32, frames: usize, ramp: Ramp, lamp: u8, seed: i32) -> Vec<Picture>
                             r * 0.85 * a.sin() * far * u,
                             r * 0.3 * a.sin() * far * u,
                         ),
-                        r: r * (0.23 - 0.045 * k as f32) * (1.0 - 0.35 * t),
-                        heat: 1.22 - 1.1 * t - 0.10 * k as f32,
+                        r: r * (0.24 - 0.045 * k as f32) * (1.0 - 0.72 * t),
+                        heat: 1.24 - 0.55 * t - 0.10 * k as f32,
                     });
                 }
             }
-            let mut p = billow((s, s), &puffs, (cold, ramp), 0.08 + 0.75 * t, seed + 3);
+            let mut p = billow((s, s), &puffs, (cold, ramp), 0.08 + 0.50 * t, seed + 3);
             let mid = s as f32 / 2.0;
             for i in 0..5 {
                 let a = (i as f32 + noise(i, seed, 11)) / 5.0 * TAU;
@@ -271,12 +271,12 @@ fn chips((ramp, base, lamp): (Ramp, f32, u8), n: i32, frames: usize, seed: i32) 
                 .map(|i| {
                     let q = |k: i32| noise(i, k, seed + 2);
                     let a = (i as f32 + q(4)) / 13.0 * PI;
-                    let far = 25.0 * out * (0.20 + 0.80 * q(1));
+                    let far = 19.0 * out * (0.15 + 0.85 * q(1));
                     // Tall jets in the middle, a low skirt at the sides.
                     let up = a.sin() * far * (0.9 + 0.7 * q(5));
                     Puff {
                         at: V(a.cos() * far, 9.0 - up + 5.0 * t * t, 6.0 * (q(6) - 0.5)),
-                        r: (2.4 + 3.4 * out) * (0.45 + 0.95 * q(3)),
+                        r: (3.0 + 5.4 * out) * (0.62 + 0.62 * q(3)),
                         // Lit from within while the strike is fresh.
                         heat: 1.15 - 3.4 * t - 0.5 * q(7),
                     }
@@ -287,7 +287,7 @@ fn chips((ramp, base, lamp): (Ramp, f32, u8), n: i32, frames: usize, seed: i32) 
                 6 => Ramp::Grass,
                 _ => Ramp::Water,
             };
-            let thin = 0.70 * ((t - 0.55) / 0.45).max(0.0);
+            let thin = 0.62 * ((t - 0.50) / 0.50).max(0.0);
             let mut p = glowing((60, 60), &heap, (ramp, hot), base, thin, seed);
             // The strike itself flares for a moment: a ragged jet, thrown up
             // and to one side, white only in its heart.
@@ -902,12 +902,12 @@ fn splash(r: f32, frames: usize, seed: i32) -> Vec<Picture> {
                 .map(|i| {
                     let q = |k: i32| noise(i, k, seed + 5);
                     let k = (i as f32 + q(1)) / 16.0;
-                    let out = r * (0.10 + 0.30 * t) * (1.0 - 0.6 * k);
+                    let out = r * (0.14 + 0.34 * t) * (1.0 - 0.75 * k);
                     let a = i as f32 * 2.4;
                     let at = stand(a.cos() * out, a.sin() * out, k * tall);
                     Puff {
                         at,
-                        r: (r * (0.31 - 0.17 * k) * (0.7 + 0.6 * q(2))).max(1.4),
+                        r: (r * (0.36 - 0.18 * k) * (0.8 + 0.4 * q(2))).max(1.8),
                         heat: -1.0,
                     }
                 })
@@ -1110,12 +1110,12 @@ fn billow(
             let bright = match hot {
                 Ramp::Grass => {
                     let k = (1.3 * t).clamp(0.0, 1.0);
-                    [0.05 + 0.50 * k * k, 0.16 + 0.80 * k, 0.05 + 0.25 * k]
+                    [0.08 + 0.47 * k * k, 0.24 + 0.72 * k, 0.07 + 0.23 * k]
                 }
                 Ramp::Water => {
                     let k = (1.3 * t).clamp(0.0, 1.0);
                     // Deep blue for most of the way, cyan only near the heart.
-                    let deep = palette::shade(Ramp::Water, 0.10 + 0.95 * k);
+                    let deep = palette::shade(Ramp::Water, 0.32 + 0.72 * k);
                     let cyan = [0.10 + 0.40 * k, 0.86, 0.95];
                     let near = ((k - 0.62) / 0.38).clamp(0.0, 1.0).powf(1.4);
                     [0, 1, 2].map(|i| deep[i] + (cyan[i] - deep[i]) * near)

@@ -1188,7 +1188,7 @@ impl Field {
         );
         let (ambient, red, green, blue) = match plan.theater {
             Theater::Temperate => (0.90, 1.0, 1.0, 0.98),
-            Theater::Snow => (0.86, 0.95, 0.98, 1.06),
+            Theater::Snow => (0.88, 0.99, 0.99, 1.01),
             Theater::Urban => (0.88, 1.02, 0.99, 0.95),
             Theater::Desert => (0.92, 1.04, 1.0, 0.93),
             Theater::NewUrban => (0.86, 0.98, 0.98, 1.03),
