@@ -38,6 +38,8 @@ const IRON: Mat = mat(0.31, 0.30, 0.28).with(Pattern::Hull(0.38)).metal(0.7);
 /// Blackened boiler plate, beside all the rust.
 const STEEL: Mat = mat(0.42, 0.39, 0.34).with(Pattern::Hull(0.46)).metal(0.7);
 const PLATE: Mat = mat(0.42, 0.40, 0.37).with(Pattern::Hull(0.30)).metal(0.7);
+/// Firebrick about a boiler.
+const BRICK: Mat = soft(0.50, 0.24, 0.15).with(Pattern::Bricks(0.075));
 const OXIDE: Mat = mat(0.33, 0.215, 0.165)
     .with(Pattern::Hull(0.30))
     .metal(0.25);
@@ -1222,7 +1224,7 @@ fn kiln(id: &str) -> Craft {
                     OXIDE,
                 );
             }
-            m.slab(V(-0.60, -0.31, 0.33), V(0.70, 0.62, 0.24), OXIDE);
+            m.slab(V(-0.60, -0.31, 0.33), V(0.70, 0.62, 0.24), BRICK);
             m.taper(
                 V(-0.63, -0.34, 0.57),
                 V(0.76, 0.68, 0.09),
@@ -1677,6 +1679,14 @@ fn kiln(id: &str) -> Craft {
                     BRASS,
                 );
             }
+            // Lit portholes along the sides, and a ramp let down behind.
+            for s in SIDES {
+                for x in [-0.44, -0.28, -0.12, 0.04] {
+                    m.rod(V(x, 0.33 * s, 0.43), V(x, 0.362 * s, 0.43), 0.042, LAMP);
+                }
+            }
+            m.slab(V(-0.60, -0.16, 0.22), V(0.03, 0.32, 0.24), PIT);
+            m.wedge(V(-0.86, -0.16, 0.07), V(0.28, 0.32, 0.04), 0.0, 0.0, CANVAS);
             m.slab(V(-0.50, -0.24, 0.485), V(0.42, 0.48, 0.030), HOUSE);
             m.slab(V(-0.42, -0.10, 0.505), V(0.26, 0.20, 0.022), CANVAS);
             hatch(&mut m, V(0.06, 0.12, 0.488), 0.075, IRON);
@@ -2319,24 +2329,26 @@ fn choir(id: &str) -> Craft {
         "VCBEETLE" => {
             // The scout: a round-backed beetle close to the ground, all shell
             // and horn.
-            m.ball(V(-0.04, 0.0, 0.18), V(0.33, 0.190, 0.08), MOSS);
+            m.ball(V(-0.12, 0.0, 0.15), V(0.44, 0.185, 0.07), MOSS);
             // Two wing cases with a brass seam between them.
             for s in SIDES {
-                m.ball(V(-0.09, 0.050 * s, 0.22), V(0.32, 0.135, 0.150), HOUSE);
+                m.ball(V(-0.19, 0.050 * s, 0.18), V(0.42, 0.130, 0.125), HOUSE);
             }
-            m.rod(V(-0.34, 0.0, 0.245), V(0.10, 0.0, 0.345), 0.026, BRASS);
+            m.rod(V(-0.52, 0.0, 0.20), V(0.08, 0.0, 0.29), 0.026, BRASS);
             // Dark hoops hold the cases down, with bolts along them.
-            for (x, k) in [(-0.27, 0.86), (-0.10, 1.0)] {
+            for (x, k) in [(-0.42, 0.78), (-0.24, 0.96), (-0.06, 0.96)] {
                 let hoop: Vec<V> = (-4..=4)
                     .map(|i| {
                         let a = i as f32 * 0.36;
-                        V(x, 0.186 * k * a.sin(), 0.215 + 0.160 * k * a.cos())
+                        V(x, 0.186 * k * a.sin(), 0.175 + 0.138 * k * a.cos())
                     })
                     .collect();
                 limb(&mut m, &hoop, 0.022, 0.022, GUNMETAL);
             }
-            m.rod(V(0.10, 0.0, 0.18), V(0.155, 0.0, 0.18), 0.185, BRASS);
-            m.ball(V(0.21, 0.0, 0.19), V(0.135, 0.150, 0.115), PATINA);
+            m.rod(V(0.10, 0.0, 0.155), V(0.155, 0.0, 0.155), 0.165, BRASS);
+            // A flask of sap glows in its tail.
+            tank(&mut m, V(-0.70, 0.0, 0.17), V(-0.54, 0.0, 0.17), 0.075);
+            m.ball(V(0.21, 0.0, 0.17), V(0.145, 0.150, 0.105), PATINA);
             for s in SIDES {
                 eye(&mut m, V(0.30, 0.095 * s, 0.22), X, 0.038);
                 // The jaws.
@@ -2352,21 +2364,21 @@ fn choir(id: &str) -> Craft {
                     BONE,
                 );
                 m.rod(
-                    V(-0.30, 0.09 * s, 0.17),
-                    V(-0.42, 0.09 * s, 0.19),
+                    V(-0.52, 0.09 * s, 0.13),
+                    V(-0.64, 0.09 * s, 0.15),
                     0.036,
                     COPPER,
                 );
             }
             // The gun is its horn.
-            gun(&mut m, V(0.18, 0.0, 0.29), V(0.96, 0.0, 0.28), 0.46, 0.046);
+            gun(&mut m, V(0.18, 0.0, 0.25), V(0.98, 0.0, 0.24), 0.46, 0.046);
             return walker(
                 m,
                 legs_in(
-                    &[-0.24, -0.02, 0.18],
-                    0.16,
-                    0.50,
-                    0.20,
+                    &[-0.40, -0.12, 0.16],
+                    0.13,
+                    0.52,
+                    0.13,
                     0.036,
                     [JOINT, GUNMETAL],
                 ),

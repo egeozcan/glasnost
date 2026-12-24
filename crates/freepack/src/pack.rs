@@ -220,9 +220,9 @@ fn rubble(m: &mut Model, size: (i32, i32), k: f32, seed: i32, side: &str) {
         };
         // Round halls stand in a round litter, and none lies in a strict row.
         let (cx, cy) = (w / 2.0, h / 2.0);
-        let at = if side == "ME" || i % 3 == 0 {
+        let at = if side == "ME" || side == "VC" || i % 3 == 0 {
             let a = -0.6 + 2.8 * q(3);
-            let far = 0.98 - 0.28 * q(2) * q(2);
+            let far = 0.86 - 0.26 * q(2) * q(2);
             V(cx + cx * far * a.cos(), cy + cy * far * a.sin(), 0.0)
         } else {
             at

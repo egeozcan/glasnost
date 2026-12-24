@@ -971,7 +971,8 @@ impl Stage<'_> {
         // Cloth has folds, and even plate is never quite flat.
         let f = if gloss < 0.05 { 11.0 } else { 6.0 } / self.span;
         let g = |k: i32| smooth((p.0 + p.2) * f + 50.0, (p.1 - 0.5 * p.2) * f + 50.0, k) - 0.5;
-        let k = if m.rgb[0] > 0.6 && gloss < 0.05 {
+        // Skin is told by its trace of gloss; shaded or not, it has no folds.
+        let k = if (0.015..0.05).contains(&m.metal) || (m.rgb[0] > 0.6 && gloss < 0.05) {
             0.05
         } else if gloss < 0.05 {
             0.55
@@ -1697,12 +1698,12 @@ fn vehicle_shot(id: &str, style: Style, role: usize) -> Shot {
     let angle = match id {
         "MEFOUND" => (-0.72, 0.10, 0.98),
         "MEGLEAN" => (0.62, 0.10, 1.06),
-        "MESKIFF" => (0.70, 0.14, 1.06),
+        "MESKIFF" => (0.52, 0.26, 1.06),
         "MEHALO" => (0.46, -0.005, 1.14),
         "MEVIGIL" => (-0.62, 0.0, 1.06),
         "MELENS" => (-0.52, 0.01, 1.08),
         "MEBARGE" => (-0.62, 0.06, 1.10),
-        "MEKEEL" => (0.72, 0.20, 1.00),
+        "MEKEEL" => (0.60, 0.16, 1.00),
         "MESPIRE" => (0.50, -0.02, 1.12),
         "KIWORKS" => (0.72, 0.0, 1.06),
         "KIHAUL" => (0.60, 0.16, 1.04),
@@ -1745,9 +1746,12 @@ fn vehicle_shot(id: &str, style: Style, role: usize) -> Shot {
             s.sky = Sky::Dusk;
             s.skyline = Skyline::None;
         }
-        "MESKIFF" => s.sky = Sky::Dusk,
         "MEGLEAN" => s.sky = Sky::Hangar,
-        "KIWORKS" | "KIANVIL" => s.sky = Sky::Dusk,
+        // Brown iron stands out against a cold front with fire below it.
+        "KIWORKS" | "KIANVIL" | "KIRIVET" => {
+            s.sky = Sky::Storm;
+            s.skyline = Skyline::Works;
+        }
         "KICRATE" | "KITHUMP" | "KIHAUL" | "KITUG" | "VCTHORN" | "VCEEL" => s.sky = Sky::Dawn,
         // A plain sky for a crowded shape.
         "VCKRAKEN" => {
@@ -2174,6 +2178,21 @@ fn close_up(role: &Role, style: Style, shot: &mut Shot) -> Option<Star> {
             (shot.bearing, shot.height, shot.tight) = at;
             shot.focus = Some(box_);
             shot.off = 1.2;
+            if *role == Role::Pad {
+                // An aircraft lifts off past the camera.
+                let (who, z) = match style {
+                    Style::Meridian => ("MESWIFT", 0.40),
+                    Style::Kiln => ("KIGYRO", 0.30),
+                    Style::Choir => ("VCMOTH", 0.44),
+                };
+                let craft = units::craft(who).whole().yaw(shot.bearing - 0.55);
+                let low = craft.bounds().map_or(0.0, |b| b.0.2);
+                m.add(&craft.at(V(1.05, 1.05, z - low)));
+                let foot = if style == Style::Kiln { 0.02 } else { 0.24 };
+                shot.focus = Some((V(0.40, 0.40, foot), V(1.70, 1.70, foot + 1.02)));
+                (shot.height, shot.tight) = (0.03, 1.04);
+                shot.blasts.clear();
+            }
             if *role == Role::Dock {
                 shot.floor = Floor::Water;
             } else if style == Style::Kiln {
@@ -2426,7 +2445,7 @@ fn shoot(id: &str, job: &Job) -> Vec<Rgb> {
             // height, fills the frame; the rest may leave it.
             let part = match *who {
                 "VCTHORN" => Some(([0.18, 0.12, 0.30], [0.95, 0.88, 1.0])),
-                "VCEEL" => Some(([0.62, 0.05, 0.10], [1.0, 0.95, 0.96])),
+                "VCEEL" => Some(([0.68, 0.10, 0.16], [1.0, 0.90, 0.92])),
                 "VCGRAZE" => Some(([0.30, 0.14, 0.20], [1.0, 0.86, 0.92])),
                 "KITHUMP" => Some(([0.25, 0.10, 0.28], [0.95, 0.90, 1.0])),
                 "MESPIRE" => Some(([0.30, 0.0, 0.18], [0.75, 1.0, 1.0])),
@@ -2434,7 +2453,9 @@ fn shoot(id: &str, job: &Job) -> Vec<Rgb> {
                 "KIRATTLE" => Some(([0.15, 0.10, 0.25], [0.90, 0.90, 0.92])),
                 "KITUG" => Some(([0.10, 0.0, 0.25], [0.95, 1.0, 1.0])),
                 "KIDREAD" => Some(([0.52, 0.0, 0.30], [1.0, 1.0, 0.86])),
-                "MEKEEL" => Some(([0.36, 0.0, 0.14], [0.94, 1.0, 0.80])),
+                "MEKEEL" => Some(([0.28, 0.0, 0.34], [0.94, 1.0, 1.0])),
+                "MEFOUND" => Some(([0.20, 0.06, 0.10], [1.0, 0.94, 0.90])),
+                "MESKIFF" => Some(([0.12, 0.04, 0.10], [1.0, 0.96, 0.80])),
                 "MEVIGIL" => Some(([0.15, 0.12, 0.10], [1.0, 0.88, 1.0])),
                 "MEHALO" => Some(([0.25, 0.05, 0.10], [1.0, 0.95, 0.95])),
                 "KIANVIL" => Some(([0.30, 0.05, 0.10], [1.0, 0.95, 0.95])),

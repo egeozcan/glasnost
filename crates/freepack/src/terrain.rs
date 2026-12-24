@@ -338,7 +338,7 @@ impl Theater {
                 // Grass comes up between old slabs.
                 let c = scale(
                     [0.55, 0.52, 0.46],
-                    slabs(u, v, 3, 0.02) * (1.0 + 0.40 * g + 0.25 * own(3, 9)),
+                    slabs(u, v, 3, 0.02) * (1.0 + 0.40 * g + 0.25 * own(3, 9)) * worn_slab(u, v, k),
                 );
                 let joint = ((u * 3.0).fract() - 0.03)
                     .abs()
@@ -357,7 +357,10 @@ impl Theater {
             (Theater::Desert, Pave) => {
                 // Worn stone with sand drifted over it.
                 mix(
-                    scale([0.50, 0.49, 0.48], slabs(u, v, 3, 0.02) * (1.0 + 0.35 * g)),
+                    scale(
+                        [0.50, 0.49, 0.48],
+                        slabs(u, v, 3, 0.02) * (1.0 + 0.35 * g) * worn_slab(u, v, k),
+                    ),
                     [0.66, 0.56, 0.38],
                     (2.0 * g - 0.20).clamp(0.0, 0.70),
                 )
@@ -373,6 +376,7 @@ impl Theater {
     /// The ground of a slope: the steeper it is, the more bare earth and
     /// stone break through.
     fn hillside(self, c: [u8; 4], u: f32, v: f32, k: i32) -> Rgb {
+        let (corners, variant) = (c, k);
         let (x, y) = lean(c, u, v);
         let steep = (x * x + y * y).sqrt().min(1.5);
         let base = self.ground(Ground::Clear, u, v, k);
@@ -399,6 +403,23 @@ impl Theater {
         let k = inside(u, v);
         let n = n + (own + scar) * k - 0.30 * (1.0 - k);
         let c = mix(base, bare, (n - 1.02 + 0.52 * steep) * 5.0);
+        // Ledges of rock step down it in broken lines along the height.
+        let h = height(corners, u, v).0;
+        let bend = 0.55 * (wrap(u, v, 3, 145 + 19 * variant) - 0.5)
+            + 0.18 * (wrap(u, v, 13, 146 + 19 * variant) - 0.5);
+        let step = (h + bend + 0.23 * variant as f32).rem_euclid(1.0);
+        let runs = wrap(u, v, 3, 147 + 23 * variant) * inside(u, v).sqrt()
+            + 0.25 * (wrap(u, v, 11, 148 + variant) - 0.5);
+        if variant % 3 != 1 && steep > 0.3 && runs > 0.50 {
+            let ledge = scale(mix(bare, base, 0.25), 0.90 + 0.3 * wrap(u, v, 18, 149));
+            if step < 0.07 {
+                return scale(ledge, 0.52);
+            } else if step < 0.17 {
+                return scale(ledge, 0.86);
+            } else if step < 0.22 {
+                return scale(ledge, 1.34);
+            }
+        }
         // Pebbles.
         if wrap(u, v, 22, 144) > 1.12 - 0.22 * steep {
             scale(bare, 1.28)
@@ -416,10 +437,11 @@ impl Theater {
             Theater::Urban | Theater::NewUrban => (Ramp::Water, 0.42),
             Theater::Snow | Theater::Temperate => (Ramp::Water, 0.46),
         };
-        let shore = 0.16 * (1.0 - depth).max(0.0);
+        // Sand shines through the shallows; far out it falls away dark.
+        let shore = 0.24 * (1.0 - depth).max(0.0).powf(1.4);
         palette::shade(
             ramp,
-            base + shore - 0.055 * depth + 0.62 * self.swell(u, v, k),
+            base + shore - 0.068 * depth + 0.80 * self.swell(u, v, k),
         )
     }
 
@@ -517,6 +539,26 @@ fn street(c: Rgb, u: f32, v: f32, k: i32) -> Rgb {
         }
         _ => c,
     }
+}
+
+/// How age has treated the slab of a country road: some are bleached or
+/// stained, some cracked across, and corners have broken away.
+fn worn_slab(u: f32, v: f32, k: i32) -> f32 {
+    let (a, b) = (u * 3.0, v * 3.0);
+    let (i, j) = (a.floor() as i32, b.floor() as i32);
+    let (x, y) = (a - a.floor() - 0.5, b - b.floor() - 0.5);
+    let q = |s: i32| noise(i + 7 * k, j + 11 * k, 820 + s);
+    let tone = 0.86 + 0.26 * q(0);
+    let side = if q(1) > 0.5 { 1.0 } else { -1.0 };
+    let crack = y - side * 0.8 * x - 0.30 * (smooth(u * 21.0 + 9.0, v * 21.0 + 9.0, 821) - 0.5);
+    if q(2) > 0.62 && crack.abs() < 0.045 {
+        return 0.62;
+    }
+    let corner = side * x + y;
+    if q(3) > 0.70 && corner > 0.62 + 0.3 * (smooth(u * 30.0, v * 30.0, 822) - 0.5) {
+        return 0.66;
+    }
+    tone
 }
 
 /// Paving: darker joints between `n` slabs a side.

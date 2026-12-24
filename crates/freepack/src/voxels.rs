@@ -126,7 +126,12 @@ fn limb(model: &Model, number: usize) -> Option<Limb> {
                         o = o + V(dx as f32, dy as f32, dz as f32);
                     }
                 }
-                let nn = (nn.unit().times(1.2) + o.unit().times(0.32)).unit();
+                let mut nn = (nn.unit().times(1.2) + o.unit().times(0.32)).unit();
+                // The top row of a wall belongs to the deck as well: lit as
+                // wall alone, small steps in a wing show as dark dots.
+                if nn.2.abs() < 0.45 && !solid(x, y, z + 1) {
+                    nn = (nn + V(0.0, 0.0, 1.1)).unit();
+                }
                 let normal = normals
                     .iter()
                     .enumerate()
@@ -245,7 +250,17 @@ fn limb(model: &Model, number: usize) -> Option<Limb> {
             // The paint is dull with dust in broad, soft patches.
             let dust = smooth(p.0 * 5.0 + 60.0, (p.1 + p.2) * 5.0 + 60.0, 17);
             // Its shades run wider than those of bare plate.
-            palette::house((0.62 + 0.10 * dust + 0.46 * worn) * tone.powf(1.30))
+            // Gloss lies along its shoulders and in a slanting streak over
+            // its decks; its foot goes deep, and it is chipped here and there.
+            let gloss = 0.40 * (-((nn.2 - 0.64) / 0.17).powi(2)).exp()
+                + if broad {
+                    0.26 * sheen * nn.2.max(0.0)
+                } else {
+                    0.0
+                };
+            let chip = smooth(p.0 * 15.0 + 60.0, (p.1 + p.2) * 15.0 + 90.0, 31) > 0.90;
+            let bare = if chip { 0.62 } else { 1.0 };
+            palette::house((0.42 + 0.12 * dust + 0.46 * worn + gloss) * tone.powf(1.45) * bare)
         } else if m.glow {
             // White-hot above, cooler toward the rim and below.
             // Lift fire under a hull flickers from white to nearly out.

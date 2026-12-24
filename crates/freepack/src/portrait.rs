@@ -252,7 +252,7 @@ impl Flesh {
         let open = if self.shout > 0.25 {
             0.045 + 0.10 * self.shout
         } else {
-            0.010
+            0.004
         };
         let mz = -0.475 - 0.05 * self.shout;
         let full = if glam { 0.150 } else { 0.225 };
@@ -262,7 +262,7 @@ impl Flesh {
             v(
                 if glam { 0.105 } else { 0.080 },
                 full,
-                if glam { 0.040 } else { 0.030 } + open * 0.95,
+                if glam { 0.040 } else { 0.020 } + open * 0.95,
             ),
         );
         if lips < d + 0.012 && lips < 0.03 {
@@ -483,9 +483,10 @@ impl Flesh {
                     (1.0 - (V(p.0 - 0.75, p.1.abs() - 0.18, p.2 + 0.18)).len() / 0.45).max(0.0);
                 c[1] *= 1.0 - 0.16 * red;
                 c[2] *= 1.0 - 0.18 * red;
-                if p.2 < -0.30 && p.0 > 0.0 && !self.glamour {
-                    c = c.map(|v| v * 0.86);
-                    c[2] *= 1.05;
+                if !self.glamour {
+                    let blue = step(-0.22, -0.48, p.2) * step(-0.10, 0.25, p.0);
+                    c = c.map(|v| v * (1.0 - 0.14 * blue));
+                    c[2] *= 1.0 + 0.05 * blue;
                 }
                 // Airbrushed planes: shade in the hollows and light on the
                 // bones, so that a face still reads at the size of a stamp.
@@ -561,7 +562,7 @@ impl Flesh {
             Part::Brow => tone(self.hair.map(|v| v * 0.30), 0.1),
             Part::Shell => self.shell,
             Part::Trim => GUNMETAL,
-            Part::Mouth => tone([0.03, 0.015, 0.012], 0.0),
+            Part::Mouth => tone([0.10, 0.035, 0.028], 0.03),
             Part::Teeth => tone([0.84, 0.76, 0.62], 0.10),
         }
     }
@@ -1290,12 +1291,17 @@ pub fn sit(id: &str) -> (Star, Look) {
             m.ball(v(0.80, 0.0, 0.60), V(0.09, 0.13, 0.13), BRASS);
             // A cigar, and the hammer behind the shoulder.
             m.rod(
-                v(0.76, 0.14, -0.52),
-                v(1.12, 0.30, -0.56),
+                v(0.76, -0.06, -0.52),
+                v(1.12, -0.26, -0.56),
                 0.062,
                 soft(0.32, 0.18, 0.09),
             );
-            m.rod(v(1.11, 0.295, -0.558), v(1.18, 0.325, -0.566), 0.060, EMBER);
+            m.rod(
+                v(1.11, -0.255, -0.558),
+                v(1.16, -0.285, -0.565),
+                0.058,
+                glow(0.9, 0.30, 0.06),
+            );
             m.rod(v(-0.55, -1.50, -1.8), v(-0.55, -1.42, 0.30), 0.12, GUNMETAL);
             m.rod(v(-0.05, -1.70, 0.36), v(-1.05, -1.14, 0.36), 0.44, IRON);
             m.rod(v(0.0, -1.73, 0.36), v(-0.08, -1.69, 0.36), 0.47, SOOT);
@@ -1304,7 +1310,7 @@ pub fn sit(id: &str) -> (Star, Look) {
             look.mood = 0;
             look.bearing = 0.42;
             look.height = -0.26;
-            look.flares = &[(0.80, 0.62, 0.018, FIRE)];
+
             Some(Flesh {
                 skin: [0.76, 0.48, 0.35],
                 hair: [0.17, 0.12, 0.10],
