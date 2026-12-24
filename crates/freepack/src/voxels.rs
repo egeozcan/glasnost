@@ -287,6 +287,9 @@ fn limb(model: &Model, number: usize) -> Option<Limb> {
                 };
             let chip = smooth(p.0 * 15.0 + 60.0, (p.1 + p.2) * 15.0 + 90.0, 31) > 0.90;
             let bare = if chip { 0.62 } else { 1.0 };
+            // Panels meet in dark joints across it.
+            let joint = (p.0 * 2.9 + 0.35).rem_euclid(1.0) < 0.13 && nn.0.abs() < 0.8;
+            let bare = if joint { 0.66 * bare } else { bare };
             palette::house((0.33 + 0.12 * dust + 0.42 * worn + gloss) * tone.powf(1.45) * bare)
         } else if m.glow {
             // White-hot above, cooler toward the rim and below.

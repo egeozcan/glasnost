@@ -489,6 +489,15 @@ impl Model {
         Self::default()
     }
 
+    /// All its materials but lamps and the owner's paint, lightened by `k`.
+    pub fn tone(&mut self, k: f32) {
+        for (_, m) in &mut self.parts {
+            if !m.glow && !m.house {
+                *m = m.dim(k);
+            }
+        }
+    }
+
     fn put(&mut self, s: Shape, m: Mat) -> &mut Self {
         self.parts.push((s, m));
         self

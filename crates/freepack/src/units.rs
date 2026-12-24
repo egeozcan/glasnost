@@ -107,6 +107,24 @@ pub fn craft(id: &str) -> Craft {
             stencil::paint(&mut hull.model, &mark, at);
         }
     }
+    // In a crowd each kind stands out by how light its hull is.
+    let tone = match id {
+        "MEVIGIL" => 0.66,
+        "MEHALO" => 0.82,
+        "MELENS" | "MEBARGE" => 1.22,
+        "MESKIFF" => 1.12,
+        "VCTHORN" => 0.78,
+        "VCBEHEM" => 0.88,
+        "VCBEETLE" | "VCLOUSE" => 1.22,
+        "KICRATE" | "KIBOMB" => 0.88,
+        _ => 1.0,
+    };
+    for s in &mut c.body {
+        s.model.tone(tone);
+    }
+    for m in [&mut c.turret, &mut c.barrel].into_iter().flatten() {
+        m.tone(tone);
+    }
     // The small ones are drawn larger than life, to read at a glance.
     c.scale(match id {
         "MESKIFF" | "KIRIVET" => 1.26,
@@ -566,7 +584,8 @@ fn meridian(id: &str) -> Craft {
                 let n = if way.len() > 0.6 { 3 } else { 1 };
                 for i in 0..n {
                     let t = |k: f32| e[0] + way.times((i as f32 + k) / n as f32);
-                    m.rod(t(0.04), t(0.96), 0.026, CYAN);
+                    m.rod(t(0.04), t(0.96), 0.026, SPILL);
+                    m.rod(t(0.34), t(0.66), 0.034, CYAN);
                 }
             }
             for s in SIDES {
@@ -824,6 +843,7 @@ fn meridian(id: &str) -> Craft {
             }
             // The gun house, no higher than the bridge windows.
             m.rod(V(0.34, 0.0, 0.29), V(0.34, 0.0, 0.33), 0.130, SLATE);
+            ring(&mut m, V(0.34, 0.0, 0.335), (X, Y), 0.165, 0.030, CHROME);
             m.ball(V(0.33, 0.0, 0.34), V(0.135, 0.125, 0.115), HOUSE);
             gun(&mut m, V(0.42, 0.0, 0.39), V(0.96, 0.0, 0.28), 0.40, 0.044);
             // The bridge: a drum with a ring of windows under a dome.
@@ -840,7 +860,8 @@ fn meridian(id: &str) -> Craft {
                 GUNMETAL,
             );
             m.rod(V(-0.34, -0.17, 0.72), V(-0.34, 0.17, 0.72), 0.020, GUNMETAL);
-            ring(&mut m, V(-0.36, 0.0, 0.92), (Y, Z), 0.115, 0.030, CYAN);
+            ring(&mut m, V(-0.36, 0.0, 0.94), (Y, Z), 0.190, 0.036, HOUSE);
+            m.ball(V(-0.36, 0.0, 0.94), V(0.05, 0.05, 0.05), CYAN);
             m.slab(V(-0.60, -0.012, 0.50), V(0.24, 0.024, 0.15), HOUSE);
             for s in SIDES {
                 jet(

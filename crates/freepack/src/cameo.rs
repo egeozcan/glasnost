@@ -1703,7 +1703,7 @@ fn vehicle_shot(id: &str, style: Style, role: usize) -> Shot {
         "KIANVIL" => Some((Sky::Dawn, Skyline::Smoke)),
         "VCMOTH" => Some((Sky::Dusk, Skyline::None)),
         "MEHALO" => Some((Sky::Night, Skyline::Towers)),
-        "MELENS" => Some((Sky::Inferno, Skyline::Towers)),
+        "MELENS" => Some((Sky::Night, Skyline::Towers)),
         "KIWORKS" => Some((Sky::Forge, Skyline::None)),
         "KIHAUL" => Some((Sky::Dusk, Skyline::Works)),
         "KIRIVET" => Some((Sky::Dawn, Skyline::Ruins)),
@@ -1744,11 +1744,11 @@ fn vehicle_shot(id: &str, style: Style, role: usize) -> Shot {
         "VCMOTHER" => (-0.48, 0.0, 0.94),
         "VCGRAZE" => (0.62, 0.05, 1.06),
         "VCBEETLE" => (0.40, 0.16, 1.10),
-        "VCBEHEM" => (0.30, 0.13, 1.14),
+        "VCBEHEM" => (0.40, 0.36, 1.10),
         "VCTHORN" => (-0.62, 0.02, 1.02),
         "VCSNAIL" => (0.62, 0.02, 1.16),
         "VCLOUSE" => (-0.60, 0.04, 1.12),
-        "VCEEL" => (0.50, 0.06, 1.12),
+        "VCEEL" => (0.66, 0.16, 1.12),
         "VCKRAKEN" => (0.62, 0.20, 1.06),
         _ => (s.bearing, s.height, s.tight),
     };
@@ -2673,6 +2673,20 @@ fn shoot(id: &str, job: &Job) -> Vec<Rgb> {
                 m.add(&g);
             }
             match (role, st) {
+                (Role::Heavy, Style::Meridian) => {
+                    // It fires: a hard beam over the camera's shoulder.
+                    let (lo, hi) = m.bounds().unwrap_or((V(0.0, 0.0, 0.0), V(1.0, 1.0, 1.0)));
+                    let c = (lo + hi).times(0.5);
+                    let a = shot.bearing + 0.5 * PI - 0.35;
+                    let top = V(c.0, c.1, hi.2 - 0.16);
+                    let far = top + V(3.2 * a.cos(), 3.2 * a.sin(), 0.35);
+                    m.rod(top, far, 0.055, glow(0.7, 1.0, 1.0));
+                    (shot.height, shot.roll, shot.tight) = (-0.04, -0.16, 1.02);
+                    let up = V(0.0, 0.0, 0.45 * hi.2);
+                    let side = V(0.35, 0.35, 0.0);
+                    shot.focus = Some((V(c.0, c.1, 0.0) + up - side, V(c.0, c.1, hi.2) + side));
+                    shot.sky = Sky::Night;
+                }
                 (Role::Gun, _) => shot.tight = 1.06,
                 (Role::Flak, _) => shot.tight = 1.0,
                 (Role::Radar, Style::Meridian) => {
@@ -2810,8 +2824,8 @@ fn shoot(id: &str, job: &Job) -> Vec<Rgb> {
                 "KIGYRO" => Some(([0.40, 0.18, 0.0], [1.0, 0.82, 0.88])),
                 "KICRATE" => Some(([0.50, 0.0, 0.05], [1.0, 1.0, 0.80])),
                 "VCMOTHER" => Some(([0.18, 0.12, 0.30], [0.86, 0.88, 1.0])),
-                "VCEEL" => Some(([0.40, 0.05, 0.10], [1.0, 0.95, 1.0])),
-                "VCBEETLE" => Some(([0.34, 0.26, 0.16], [1.0, 0.74, 1.0])),
+                "VCEEL" => Some(([0.52, 0.15, 0.05], [1.0, 0.85, 0.80])),
+                "VCBEETLE" => Some(([0.34, 0.16, 0.10], [1.0, 0.84, 1.0])),
                 "MEKITE" => Some(([0.30, 0.08, 0.0], [1.0, 0.92, 1.0])),
                 "VCGRAZE" => Some(([0.46, 0.10, 0.05], [1.0, 0.90, 0.88])),
                 "KITHUMP" => Some(([0.25, 0.10, 0.28], [0.95, 0.90, 1.0])),
@@ -2826,7 +2840,7 @@ fn shoot(id: &str, job: &Job) -> Vec<Rgb> {
                 "MEVIGIL" => Some(([0.12, 0.05, 0.15], [1.0, 0.95, 1.0])),
                 "MEHALO" => Some(([0.25, 0.05, 0.10], [1.0, 0.95, 0.95])),
                 "KIANVIL" => Some(([0.30, 0.05, 0.10], [1.0, 0.95, 0.95])),
-                "VCBEHEM" => Some(([0.40, 0.20, 0.18], [1.0, 0.84, 1.0])),
+                "VCBEHEM" => Some(([0.42, 0.14, 0.05], [1.0, 0.86, 0.90])),
                 _ => None,
             };
             if let (Some((a, b)), Some((lo, hi))) = (part, model.bounds()) {

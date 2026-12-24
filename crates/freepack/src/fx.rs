@@ -619,13 +619,13 @@ fn glowing(
 /// for the Choir.
 pub fn plume(on: &mut Picture, x: f32, y: f32, strength: f32, t: f32, seed: i32, side: &str) {
     let (ramp, base, rise) = if side == "KI" {
-        (Ramp::Grey, 0.30, 54.0)
+        (Ramp::Grey, 0.30, 66.0)
     } else if side == "FIRE" {
         (Ramp::Grey, 0.24, 50.0)
     } else if side == "VC" {
-        (Ramp::Grass, 0.54, 46.0)
+        (Ramp::Grass, 0.54, 56.0)
     } else {
-        (Ramp::Grey, 0.64, 44.0)
+        (Ramp::Grey, 0.64, 56.0)
     };
     // Puffs that melt into one trail, widening and thinning as it drifts off.
     const PUFFS: i32 = 13;
@@ -634,16 +634,17 @@ pub fn plume(on: &mut Picture, x: f32, y: f32, strength: f32, t: f32, seed: i32,
             let a = (t + i as f32 / PUFFS as f32).fract();
             let side = (noise(i, 7, seed) - 0.5) * (2.0 + 9.0 * a);
             (
-                x + strength * (17.0 * a * a + side),
+                x + strength * (24.0 * a * a + side),
                 y - rise * strength * a,
                 strength * (3.0 + 15.0 * a.powf(0.8)) * (0.75 + 0.5 * noise(i, 8, seed)),
                 a,
             )
         })
         .collect();
-    let reach = (rise * strength) as i32 + 16;
+    let reach = ((rise + 24.0) * strength) as i32 + 4;
+    let wide = (30.0 * strength) as i32 + 4;
     for py in y as i32 - reach..=y as i32 + 8 {
-        for px in x as i32 - 24..=x as i32 + 42 {
+        for px in x as i32 - wide..=x as i32 + 2 * wide {
             let (mut all, mut lit, mut age) = (0.0f32, 0.0f32, 0.0f32);
             for &(cx, cy, r, a) in &puffs {
                 let (dx, dy) = (px as f32 + 0.5 - cx, py as f32 + 0.5 - cy);
@@ -966,8 +967,8 @@ fn billow(
         let k = 2.6 / p.r;
         let s = seed + i as i32 * 13;
         let lump = smooth(dx * k + 40.0, dy * k + 40.0, s) - 0.5
-            + 0.55 * (smooth(dx * k * 2.6 + 80.0, dy * k * 2.6 + 80.0, s + 1) - 0.5)
-            + 0.30 * (smooth(dx * k * 5.5 + 80.0, dy * k * 5.5 + 80.0, s + 2) - 0.5);
+            + 0.42 * (smooth(dx * k * 2.2 + 80.0, dy * k * 2.2 + 80.0, s + 1) - 0.5)
+            + 0.14 * (smooth(dx * k * 5.5 + 80.0, dy * k * 5.5 + 80.0, s + 2) - 0.5);
         let r = p.r * (1.0 + 0.62 * lump);
         let d = r * r - dx * dx - dy * dy;
         (d > 0.0).then(|| p.at.2 + d.sqrt())

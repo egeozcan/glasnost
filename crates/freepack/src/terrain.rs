@@ -455,9 +455,7 @@ impl Theater {
             })
             .fold(f32::MIN, f32::max);
         if crest + 0.9 * (wrap(u, v, 24, 68) - 0.5) > 0.15 {
-            t + 0.36
-        } else if k % 4 == 1 && own > 0.16 && wrap(u, v, 24, 68) > 0.80 {
-            t + 0.45
+            t + 0.27
         } else {
             t
         }
@@ -857,7 +855,7 @@ mod land {
 
 /// The tilesets in their order: name, file stem, tiles, role key, and
 /// whether ore may grow and the ground may take ramps.
-pub const SETS: [(&str, &str, usize, &str, bool); 21] = [
+pub const SETS: [(&str, &str, usize, &str, bool); 23] = [
     ("Ground", "clr", 1, "ClearTile", true),
     ("Slopes", "ramp", 20, "RampBase", false),
     ("Slope edges", "rmps", 12, "RampSmooth", false),
@@ -879,7 +877,24 @@ pub const SETS: [(&str, &str, usize, &str, bool); 21] = [
     ("Bare patches", "sdm", 16, "", true),
     ("Growth patches", "gnm", 16, "", true),
     ("Road ends", "pae", 3, "", false),
+    ("Plain ground", "clx", PLAIN as usize, "", true),
+    ("Open water", "dpx", 3 * PLAIN as usize, "", false),
 ];
+
+/// Different pictures of even ground and of open water at each depth. The
+/// game repeats the variants of one tile in a small square of cells; that
+/// many tiles hide it.
+const PLAIN: i32 = 32;
+
+/// Which of them a cell shows: never the one beside it.
+pub fn plain(x: i32, y: i32) -> i32 {
+    8 * ((noise(x, y, 301) * 4.0) as i32).min(3) + (x + 3 * y).rem_euclid(8)
+}
+
+/// The tile of open water at a depth.
+pub fn open_water(depth: i32, x: i32, y: i32) -> i32 {
+    first("dpx") + depth * PLAIN + plain(x, y)
+}
 
 /// The number of a set's first tile.
 pub fn first(stem: &str) -> i32 {
@@ -960,8 +975,9 @@ pub fn tiles(th: Theater, banks: &[Bank]) -> Vec<(String, Vec<u8>)> {
         } else {
             ("fot", i - slopes + 1)
         };
-        for k in 0..3 {
-            put(stem, n, k, bank(th, b, (i % 3 + 3 * k) as i32 % 8));
+        // Five, so that the game spreads them over its larger square.
+        for k in 0..5 {
+            put(stem, n, k, bank(th, b, (i % 5 + 5 * k) as i32));
         }
     }
     for i in 0..12 {
@@ -1100,7 +1116,7 @@ pub fn tiles(th: Theater, banks: &[Bank]) -> Vec<(String, Vec<u8>)> {
     // of a cell and blended between them, so that neither shows its cells.
     for i in 0..81usize {
         let level = [i % 3, i / 3 % 3, i / 9 % 3, i / 27].map(|l| l as f32);
-        for k in 0..if i % 40 == 0 { 8 } else { 3 } {
+        for k in 0..if i % 40 == 0 { 8 } else { 5 } {
             put(
                 "ton",
                 i + 1,
@@ -1117,6 +1133,23 @@ pub fn tiles(th: Theater, banks: &[Bank]) -> Vec<(String, Vec<u8>)> {
                 tile(0, land::WATER, &|u, v| {
                     th.sea(u, v, (i + 5 * k) as i32, blend(level, u, v))
                 }),
+            );
+        }
+    }
+    for i in 0..PLAIN {
+        let n = i as usize + 1;
+        put(
+            "clx",
+            n,
+            0,
+            tile(0, land::CLEAR, &|u, v| th.ground(Clear, u, v, i + 9)),
+        );
+        for depth in 0..3 {
+            put(
+                "dpx",
+                n + (depth * PLAIN) as usize,
+                0,
+                tile(0, land::WATER, &|u, v| th.sea(u, v, i + 50, depth as f32)),
             );
         }
     }

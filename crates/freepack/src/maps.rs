@@ -1078,7 +1078,12 @@ impl Field {
             .sum();
         let k = (x * 7 + y * 13) as usize;
         if m == 15 {
-            return (terrain::first("dep") + three(&shades.depth, c), low);
+            let t = three(&shades.depth, c);
+            return if t % 40 == 0 {
+                (terrain::open_water(t / 40, x, y), low)
+            } else {
+                (terrain::first("dep") + t, low)
+            };
         }
         if m > 0 {
             return (terrain::first("shr") + ((m - 1) * 3 + k % 3) as i32, low);
@@ -1098,10 +1103,8 @@ impl Field {
                 Some(Ground::Green) => "gnm",
                 _ => {
                     let t = three(&shades.tone, c);
-                    // Even ground has the most variants.
-                    let plain = t == 40;
-                    let tile = if plain {
-                        terrain::first("clr")
+                    let tile = if t == 40 {
+                        terrain::first("clx") + terrain::plain(x, y)
                     } else {
                         terrain::first("ton") + t
                     };

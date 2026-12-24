@@ -737,12 +737,6 @@ const FACE: Flesh = Flesh {
 
 const FIRE: Rgb = [3.2, 1.4, 0.32];
 
-/// A round eyepiece that looks along x: a rim and a bulging, lit glass.
-fn lens(m: &mut Model, c: V, r: f32, rim: Mat, glass: Mat) {
-    m.rod(c - V(0.10, 0.0, 0.0), c, r * 1.22, rim);
-    m.ball(c, V(r * 0.42, r, r), glass);
-}
-
 /// A gloved fist about something upright; `s` is the side its arm comes
 /// from.
 fn fist(m: &mut Model, at: V, s: f32, tone: Mat) {
@@ -854,8 +848,8 @@ pub fn sit(id: &str) -> (Star, Look) {
                 jaw: 1.10,
                 nose: 0.90,
                 scowl: 1.0,
-                shout: 0.60,
-                age: 0.5,
+                shout: 1.0,
+                age: 0.9,
                 ..FACE
             })
         }
@@ -890,14 +884,14 @@ pub fn sit(id: &str) -> (Star, Look) {
             Some(Flesh {
                 skin: [0.64, 0.41, 0.29],
                 hair: [0.10, 0.07, 0.06],
-                shout: 0.42,
+                shout: 0.80,
                 scowl: 1.0,
                 jaw: 0.84,
                 build: (1.02, 0.94),
-                nose: 0.70,
-                age: 0.0,
+                nose: 0.9,
+                age: 0.7,
                 fat: 0.25,
-                glamour: true,
+                glamour: false,
                 shell: PAINT,
                 iris: [0.25, 0.15, 0.08],
                 ..FACE
@@ -1074,22 +1068,24 @@ pub fn sit(id: &str) -> (Star, Look) {
                 CHROME,
                 CYAN,
             );
-            // Flying goggles pushed up over the brow, on a dark strap.
+            // Flying goggles over the eyes, on a dark strap.
             for q in [-1.0, 1.0] {
                 limb(
                     &mut m,
-                    &[
-                        v(-0.10, 0.72 * q, 0.42),
-                        v(0.42, 0.60 * q, 0.60),
-                        v(0.66, 0.40 * q, 0.70),
-                    ],
-                    0.060,
-                    0.060,
+                    &[v(0.05, 0.70 * q, 0.12), v(0.62, 0.42 * q, 0.08)],
+                    0.075,
+                    0.075,
                     GUNMETAL,
                 );
-                lens(&mut m, v(0.86, 0.26 * q, 0.72), 0.185, BRASS, CYAN.dim(0.8));
+                let c = v(0.60, 0.250 * q, 0.06);
+                let d = v(0.94, 0.24 * q, 0.02).unit();
+                m.rod(c, c + d.times(0.18), 0.225, BRASS);
+                m.ball(
+                    c + d.times(0.15),
+                    V(0.075, 0.170, 0.170),
+                    glow(0.28, 0.80, 0.95),
+                );
             }
-            m.rod(v(0.80, -0.10, 0.72), v(0.80, 0.10, 0.72), 0.05, BRASS);
             fist(&mut m, v(0.66, 1.16, -0.62), 1.0, RUBBER);
             look.roll = -0.17;
             look.mood = 0;
@@ -1104,7 +1100,7 @@ pub fn sit(id: &str) -> (Star, Look) {
                 nose: 0.55,
                 build: (1.00, 0.92),
                 age: 0.0,
-                shout: 0.0,
+                shout: 0.45,
                 fat: 0.30,
                 jaw: 0.74,
                 mane: 1.0,
