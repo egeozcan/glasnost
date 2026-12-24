@@ -344,7 +344,12 @@ fn limb(model: &Model, number: usize) -> Option<Limb> {
                         let shine = (1.6 * tone).clamp(1.0, 2.3);
                         rims.insert(
                             (x, y, z),
-                            palette::lit(m.rgb, shine, 0.62 * m.metal.max(0.6)),
+                            // However dark the plate, its edge is bare steel.
+                            palette::lit(
+                                m.rgb.map(|c| c.max(0.30 * m.metal) * 0.65 + c * 0.35),
+                                shine,
+                                0.66 * m.metal.max(0.6),
+                            ),
                         );
                     }
                     let glint = 1.0 + 1.15 * m.metal * worn * nn.2.max(0.25);

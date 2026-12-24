@@ -1606,7 +1606,8 @@ fn vehicle_shot(id: &str, style: Style, role: usize) -> Shot {
     // A wide lens close by: what is near looms, what is far falls away.
     s.off = match id {
         "VCMOTHER" | "MESKIFF" | "KIDREAD" => 1.50,
-        "MESPIRE" | "KIANVIL" | "MEHALO" => 1.15,
+        "MESPIRE" | "KIANVIL" => 1.15,
+        "MEHALO" => 1.6,
         _ => 1.02,
     };
     if role % 3 == 1 {
@@ -1702,7 +1703,7 @@ fn vehicle_shot(id: &str, style: Style, role: usize) -> Shot {
         "MEVIGIL" => Some((Sky::Dusk, Skyline::Towers)),
         "KIANVIL" => Some((Sky::Dawn, Skyline::Smoke)),
         "VCMOTH" => Some((Sky::Dusk, Skyline::None)),
-        "MEHALO" => Some((Sky::Night, Skyline::Towers)),
+        "MEHALO" => Some((Sky::Dusk, Skyline::Towers)),
         "MELENS" => Some((Sky::Night, Skyline::Towers)),
         "KIWORKS" => Some((Sky::Forge, Skyline::None)),
         "KIHAUL" => Some((Sky::Dusk, Skyline::Works)),
@@ -1726,7 +1727,7 @@ fn vehicle_shot(id: &str, style: Style, role: usize) -> Shot {
         "MEFOUND" => (-0.72, 0.10, 0.98),
         "MEGLEAN" => (0.62, 0.10, 1.06),
         "MESKIFF" => (0.52, 0.26, 1.06),
-        "MEHALO" => (0.46, -0.005, 1.14),
+        "MEHALO" => (-0.66, 0.15, 1.06),
         "MEVIGIL" => (-0.62, 0.0, 1.06),
         "MELENS" => (-0.52, 0.01, 1.08),
         "MEBARGE" => (-0.62, 0.06, 1.10),
@@ -1744,7 +1745,7 @@ fn vehicle_shot(id: &str, style: Style, role: usize) -> Shot {
         "VCMOTHER" => (-0.48, 0.0, 0.94),
         "VCGRAZE" => (0.62, 0.05, 1.06),
         "VCBEETLE" => (0.40, 0.16, 1.10),
-        "VCBEHEM" => (0.40, 0.36, 1.10),
+        "VCBEHEM" => (0.34, 0.10, 1.10),
         "VCTHORN" => (-0.62, 0.02, 1.02),
         "VCSNAIL" => (0.62, 0.02, 1.16),
         "VCLOUSE" => (-0.60, 0.04, 1.12),
@@ -2838,9 +2839,9 @@ fn shoot(id: &str, job: &Job) -> Vec<Rgb> {
                 "MEFOUND" => Some(([0.02, 0.0, 0.05], [1.0, 1.0, 1.0])),
                 "MESKIFF" => Some(([0.04, 0.0, 0.05], [1.0, 1.0, 0.95])),
                 "MEVIGIL" => Some(([0.12, 0.05, 0.15], [1.0, 0.95, 1.0])),
-                "MEHALO" => Some(([0.25, 0.05, 0.10], [1.0, 0.95, 0.95])),
+                "MEHALO" => Some(([0.02, 0.0, 0.0], [1.0, 1.0, 0.80])),
                 "KIANVIL" => Some(([0.30, 0.05, 0.10], [1.0, 0.95, 0.95])),
-                "VCBEHEM" => Some(([0.42, 0.14, 0.05], [1.0, 0.86, 0.90])),
+                "VCBEHEM" => Some(([0.56, 0.42, 0.0], [1.0, 1.0, 0.92])),
                 _ => None,
             };
             if let (Some((a, b)), Some((lo, hi))) = (part, model.bounds()) {

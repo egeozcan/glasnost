@@ -117,14 +117,14 @@ fn heap(m: &mut Model, at: V, r: f32, seed: i32, side: &str) {
             mat(0.56, 0.43, 0.21),
         ),
     };
-    let n = (34.0 * r) as i32 + 6;
+    let n = (18.0 * r) as i32 + 5;
     for i in 0..n {
         let q = |j: i32| noise(i, j, seed);
         let far = q(1).sqrt();
         let a = q(2) * std::f32::consts::TAU;
         let z = 0.55 * r * (1.0 - far) * q(3);
         let p = at + V(a.cos() * far * r, a.sin() * far * r, z);
-        let s = r * (0.13 + 0.17 * q(4));
+        let s = r * (0.20 + 0.22 * q(4));
         let shade = 0.65 + 0.55 * q(5);
         if q(6) < 0.62 {
             m.boulder(p, V(s, s, s * 0.8), seed + i, stone.dim(shade));
@@ -466,7 +466,7 @@ fn wreck(
         }
     }
     // Even when nearly gone, some walls and paint show what it was.
-    [body.scorched(k.min(0.66), seed), shadow]
+    [body.scorched(k.min(0.52), seed), shadow]
 }
 
 /// Every building of a side, damaged and nearly destroyed, for a contact

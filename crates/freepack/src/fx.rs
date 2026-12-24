@@ -716,12 +716,12 @@ fn nova(r: f32, frames: usize, seed: i32) -> Vec<Picture> {
                 let lump = wisps(x * r, y * r, 2.5 + r * 0.12, seed + f as i32 / 2);
                 let size = (0.45 + 1.3 * t).min(0.95) * (1.0 - 0.35 * t);
                 let v = (1.0 - d / size) * (1.0 - t).powf(0.7) + 0.35 * (lump - 0.5);
-                if d < size && v > 0.62 {
+                if d < size && v > 0.74 {
                     return Some(Dot::Lamp(0));
-                } else if d < size && v > 0.40 {
+                } else if d < size && v > 0.54 {
                     return Some(Dot::Lamp(8));
                 } else if d < size * 1.25 && v > 0.04 + 0.42 * grain {
-                    return Some(Dot::Tone(Ramp::Water, 0.68 + 0.7 * v));
+                    return Some(Dot::Tone(Ramp::Water, 0.40 + 1.0 * v));
                 }
                 // Thin smoke is left.
                 let drift = y + 0.45 * t;

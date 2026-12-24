@@ -240,6 +240,9 @@ impl Rig<'_> {
                 (0.110 + 0.13 * l - 0.03 * up) * s,
                 0.05 + 0.08 * (-u - 0.35).max(0.0) + 0.07 * up,
             );
+            // The hind leg lies in shade, so that the two stay apart.
+            let near = if u >= 0.0 { 1.45 } else { 0.95 };
+            let (m, b) = (m.dim(near), b.dim(1.15 * near));
             // A full thigh, a leaner calf in a tall boot.
             self.cone(hip, knee, r * 1.22, r * 0.94, m);
             self.ball(knee, r * 0.96, m);
@@ -566,7 +569,7 @@ fn figure(id: &str, pose: Pose) -> Model {
         }
         "KISTOKE" => {
             // The stoker: a long coat, a pot helmet and a drum shotgun.
-            g.legs(0.074, COAT, BOOT);
+            g.legs(0.074, SOOTY, BOOT);
             coat(&mut g, COAT, 0.150);
             g.trunk(v(0.0, 0.0, 0.66), v(0.0, 0.0, 0.82), 0.170, 0.150, PAINT);
             pot(&mut g, PAINT, None);
@@ -1095,30 +1098,33 @@ fn pack(g: &mut Rig<'_>, m: Mat, r: f32) {
 
 /// The Compact's closed helmet: a shell, a neck guard and a visor slit.
 fn helmet(g: &mut Rig<'_>, m: Mat, visor: Mat) {
-    g.ball(V(0.015, 0.0, 0.905), 0.090, SOOT);
-    g.ball(V(-0.008, 0.0, 0.940), 0.112, m);
-    g.cone(V(-0.03, 0.0, 0.86), V(-0.02, 0.0, 0.93), 0.112, 0.112, m);
+    g.rod(V(0.0, 0.0, 0.81), V(0.01, 0.0, 0.89), 0.070, SOOT);
+    g.ball(V(0.020, 0.0, 0.930), 0.094, SOOT);
+    g.ball(V(-0.006, 0.0, 0.968), 0.120, m);
+    g.cone(V(-0.03, 0.0, 0.885), V(-0.02, 0.0, 0.955), 0.118, 0.120, m);
     g.limb(
         &[
-            V(0.086, -0.050, 0.918),
-            V(0.108, 0.0, 0.918),
-            V(0.086, 0.050, 0.918),
+            V(0.092, -0.056, 0.942),
+            V(0.116, 0.0, 0.942),
+            V(0.092, 0.056, 0.942),
         ],
-        0.024,
-        0.024,
+        0.028,
+        0.028,
         visor,
     );
 }
 
 /// The Combine's pot helmet over a face; `eyes` are goggles.
 fn pot(g: &mut Rig<'_>, m: Mat, eyes: Option<Mat>) {
-    g.ball(V(0.012, 0.0, 0.905), 0.088, SKIN);
-    g.cone(V(0.0, 0.0, 0.935), V(-0.005, 0.0, 1.03), 0.112, 0.070, m);
-    g.cone(V(0.005, 0.0, 0.920), V(0.005, 0.0, 0.945), 0.138, 0.114, m);
-    g.ball(V(0.055, 0.0, 0.865), 0.050, HIDE);
+    g.rod(V(0.0, 0.0, 0.81), V(0.01, 0.0, 0.88), 0.066, SOOT);
+    g.ball(V(0.018, 0.0, 0.920), 0.096, SKIN.dim(1.2));
+    g.cone(V(0.0, 0.0, 0.965), V(-0.005, 0.0, 1.06), 0.118, 0.074, m);
+    g.cone(V(0.005, 0.0, 0.950), V(0.005, 0.0, 0.975), 0.146, 0.120, m);
+    // A jaw dark with stubble.
+    g.ball(V(0.050, 0.0, 0.880), 0.052, SKIN.dim(0.72));
     if let Some(e) = eyes {
         for s in [-1.0, 1.0] {
-            g.ball(V(0.088, 0.036 * s, 0.912), 0.026, e);
+            g.ball(V(0.098, 0.040 * s, 0.930), 0.029, e);
         }
     }
 }
@@ -1592,7 +1598,7 @@ fn edged(p: &Picture) -> Picture {
             let open = |dx: i32, dy: i32| p.get(x + dx, y + dy) == 0;
             let k = 2 * i32::from(open(0, -1)) + i32::from(open(-1, 0))
                 - i32::from(open(1, 0))
-                - 2 * i32::from(open(0, 1));
+                - i32::from(open(0, 1));
             if c != 0 && k != 0 {
                 out.set(x, y, palette::step(c, k));
             }

@@ -1579,7 +1579,7 @@ impl Lens {
                         };
                         let round = (0.21 + 0.21 * sky) * (0.28 + 0.72 * open);
                         let (round, direct) = if self.figure {
-                            (0.80 * round, 1.32 * direct)
+                            (1.22 * round, 1.26 * direct)
                         } else {
                             (round, direct)
                         };

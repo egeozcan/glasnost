@@ -490,34 +490,57 @@ fn meridian(id: &str) -> Craft {
             whip(&mut m, V(-0.34, 0.09, 0.28), 0.40);
         }
         "MEHALO" => {
-            // The main tank: a low hovering hull and a turret inside the
-            // great coil that feeds its guns.
-            cushion(&mut m, -0.56, 0.58, 0.36, 0.15);
-            m.taper(
-                V(-0.60, -0.39, 0.14),
-                V(1.20, 0.78, 0.13),
-                [0.05, 0.24, 0.06, 0.06],
-                GREY,
-            );
+            // The main tank: a floating ring, open inside but for the four
+            // beams that hold its turret. Light falls out of the gap.
+            let hoop = |a: f32, r: f32, z: f32| V(r * a.cos() * 1.10, r * a.sin(), z);
+            let full: Vec<V> = (0..=20)
+                .map(|i| hoop(i as f32 * 0.31416, 0.47, 0.17))
+                .collect();
+            limb(&mut m, &full, 0.125, 0.125, GREY);
+            // The owner's plates lie on its shoulders.
+            for (a, b) in [(0.55f32, 1.25f32), (1.90, 2.60)] {
+                for s in SIDES {
+                    let arc: Vec<V> = (0..=5)
+                        .map(|i| hoop((a + (b - a) * i as f32 / 5.0) * s, 0.480, 0.240))
+                        .collect();
+                    limb(&mut m, &arc, 0.082, 0.082, HOUSE);
+                }
+            }
+            for i in 0..8 {
+                let a = (i as f32 + 0.5) * 0.7854;
+                let (p, q) = (hoop(a, 0.40, 0.05), hoop(a, 0.52, 0.05));
+                m.rod(p, q, 0.055, CYAN);
+            }
+            for d in [X, X.times(-1.0), Y, Y.times(-1.0)] {
+                m.block(
+                    (d.times(0.16) + Z.times(0.17), d.times(0.44) + Z.times(0.17)),
+                    (Z, d.cross(Z)),
+                    (0.07, 0.085),
+                    (0.05, 0.060),
+                    SLATE,
+                );
+            }
+            m.rod(V(0.0, 0.0, 0.06), V(0.0, 0.0, 0.27), 0.24, SLATE);
+            m.rod(V(0.0, 0.0, 0.03), V(0.0, 0.0, 0.07), 0.17, CYAN);
+            // A forked prow with its lamps, and two engines astern.
             for s in SIDES {
                 m.taper(
-                    V(-0.52, 0.375 * s - 0.03, 0.155),
-                    V(0.90, 0.06, 0.09),
-                    [0.02, 0.12, 0.0, 0.0],
-                    HOUSE,
+                    V(0.42, 0.20 * s - 0.075, 0.09),
+                    V(0.34, 0.15, 0.17),
+                    [0.0, 0.20, 0.02, 0.02],
+                    GREY,
                 );
-                block(&mut m, V(-0.46, 0.22 * s, 0.26), V(0.20, 0.20, 0.09), SLATE);
-                grille(&mut m, V(-0.46, 0.22 * s, 0.35), 0.16, 0.15);
+                lamp(&mut m, V(0.70, 0.20 * s, 0.17));
+                block(&mut m, V(-0.55, 0.20 * s, 0.24), V(0.24, 0.20, 0.10), SLATE);
+                grille(&mut m, V(-0.55, 0.20 * s, 0.34), 0.18, 0.15);
                 jet(
                     &mut m,
-                    V(-0.52, 0.22 * s, 0.31),
-                    V(-0.66, 0.22 * s, 0.31),
+                    V(-0.62, 0.20 * s, 0.29),
+                    V(-0.76, 0.20 * s, 0.29),
                     0.075,
                     CYAN,
                 );
-                lamp(&mut m, V(0.50, 0.24 * s, 0.215));
             }
-            m.slab(V(0.27, -0.12, 0.255), V(0.12, 0.24, 0.02), HOUSE);
             let mut t = Model::new();
             t.rod(V(0.0, 0.0, 0.26), V(0.0, 0.0, 0.32), 0.27, PIT);
             t.cone(V(0.0, 0.0, 0.30), V(0.0, 0.0, 0.47), 0.31, 0.21, GREY);
