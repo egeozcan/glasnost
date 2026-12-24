@@ -418,7 +418,12 @@ fn wreck(
 ) -> [Picture; 2] {
     // A small post must lose more of itself for the loss to be seen.
     // Its windows go dark, most of them once it is nearly gone.
-    let dark = model.doused(if k > 0.6 { 0.85 } else { 0.55 }, seed);
+    let mut dark = model.doused(if k > 0.6 { 0.85 } else { 0.55 }, seed);
+    dark.leak = match &name[..2] {
+        "ME" => Some([0.35, 1.0, 0.95]),
+        "VC" => Some([0.45, 1.0, 0.30]),
+        _ => None,
+    };
     let mut m = broken(lens, &dark, size.0 * size.1 == 1, k, seed);
     let mut shadow = lens.shadow(&m);
     let bare = lens.body(&m);

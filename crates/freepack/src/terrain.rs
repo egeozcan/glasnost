@@ -1892,6 +1892,16 @@ fn gem(r: f32, tone: Mat, turn: f32, lean: f32) -> Model {
     let h = r * (2.4 + 1.8 * lean);
     let w = r * 0.78;
     m.taper(V(-w, -w, 0.0), V(2.0 * w, 2.0 * w, h), [w * 0.18; 4], tone);
+    // One face mirrors the sky.
+    m.taper(
+        V(w * 0.80, -w * 0.62, h * 0.18),
+        V(w * 0.24, w * 0.9, h * 0.74),
+        [0.0, w * 0.10, 0.0, w * 0.25],
+        Mat {
+            rgb: tone.rgb.map(|c| (c * 1.5 + 0.22).min(1.0)),
+            ..tone
+        },
+    );
     let v = w * 0.82;
     m.taper(
         V(-v, -v, h),

@@ -430,6 +430,8 @@ pub struct Model {
     firm: Option<u16>,
     /// What fell because nothing holds it any longer.
     fallen: Option<std::sync::Arc<Cells>>,
+    /// What leaks out of the breaks beside fire: a side's own glow.
+    pub leak: Option<Rgb>,
 }
 
 /// Marked cells of the space around a model.
@@ -834,17 +836,29 @@ impl Model {
                 } else {
                     m
                 };
+                // Half of the places burn, the others leak.
+                let leak = self.leak.filter(|_| field(0.55, 41) > 0.42);
                 let m = if hot > 0.86 {
-                    glow(1.0, 0.38, 0.08)
+                    match leak {
+                        Some([r, g, b]) => glow(r, g, b),
+                        None => glow(1.0, 0.38, 0.08),
+                    }
+                } else if let Some(l) = leak.filter(|_| hot > 0.70) {
+                    let k = (hot - 0.70) / 0.16;
+                    mat(
+                        0.07 + 0.35 * l[0] * k * k,
+                        0.07 + 0.45 * l[1] * k * k,
+                        0.06 + 0.45 * l[2] * k * k,
+                    )
                 } else if hot > 0.70 {
                     // Red heat dies away into the soot around it.
                     let k = (hot - 0.70) / 0.16;
                     mat(0.16 + 0.62 * k * k, 0.07 + 0.13 * k * k, 0.05)
                 } else {
                     let k = if floor {
-                        2.10
+                        1.55
                     } else if strut {
-                        1.70
+                        1.30
                     } else {
                         0.72 + 0.45 * lick
                     };
@@ -853,10 +867,10 @@ impl Model {
                         .with(Pattern::Mottle(0.06))
                         .tint([0, 1, 2].map(|i| {
                             // Firelight from below warms the dark inside.
-                            let base = [0.19, 0.155, 0.13][i];
-                            let bones = if k > 1.0 { 0.20 } else { 0.0 };
+                            let base = [0.145, 0.125, 0.105][i];
+                            let bones = if k > 1.2 { 0.10 } else { 0.0 };
                             (base + bones + 0.74 * k * (0.70 * m.rgb[i] + 0.22 * grey))
-                                .min([0.74, 0.70, 0.66][i])
+                                .min([0.48, 0.44, 0.40][i])
                         }))
                 };
                 return Some((gone, n, m));

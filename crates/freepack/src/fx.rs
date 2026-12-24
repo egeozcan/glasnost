@@ -26,10 +26,19 @@ fn index(d: Dot, x: i32, y: i32) -> u8 {
         // An ordered screen smooths the steps.
         Dot::Tone(r, v) => r.at((v.clamp(0.0, 1.0) * 15.0 + screen(x, y)) as i32),
         Dot::Lamp(k) => LAMPS + k,
-        Dot::Juice(v) => palette::burning(
-            [0.50, 0.72, 0.22],
-            (0.92 * v - 0.16 + 0.17 * screen(x, y)).clamp(0.0, 0.76),
-        ),
+        // Sap is a dull green liquid: only its crests are bright.
+        Dot::Juice(v) => {
+            let s = v * 15.0 + 1.1 * screen(x, y) - 0.4;
+            if s > 13.6 {
+                Ramp::Snow.at(14)
+            } else if s > 11.8 {
+                LAMPS + 6
+            } else if s > 6.5 {
+                Ramp::Grass.at((s + 1.0) as i32)
+            } else {
+                Ramp::Leaf.at((s + 1.6) as i32)
+            }
+        }
     }
 }
 
@@ -188,10 +197,8 @@ fn flash(r: f32, frames: usize, ramp: Ramp, lamp: u8, seed: i32) -> Vec<Picture>
                     y.floor() as i32 + 300,
                     seed + f as i32,
                 );
-                (v > 0.04 + 0.30 * grain).then_some(if v > 0.70 - 0.2 * t {
+                (v > 0.04 + 0.42 * grain).then_some(if v > 0.74 - 0.2 * t {
                     Dot::Lamp(0)
-                } else if v > 0.55 {
-                    Dot::Lamp(lamp)
                 } else if v < 0.22 && t > 0.3 {
                     // The rest of the charge drifts off as smoke.
                     Dot::Tone(Ramp::Grey, 0.34 + 0.8 * v)
@@ -247,19 +254,24 @@ fn chips((ramp, base, lamp): (Ramp, f32, u8), n: i32, frames: usize, seed: i32) 
             };
             let thin = 0.80 * ((t - 0.25) / 0.75).max(0.0);
             let mut p = glowing((60, 60), &heap, (ramp, hot), base, thin, seed);
-            // The strike itself flares for a moment.
+            // The strike itself flares for a moment: a ragged jet, thrown up
+            // and to one side, white only in its heart.
+            let lean = noise(seed, 3, 8) - 0.5;
             let spark = paint(60, 60, |x, y| {
-                // A star of short jets, never a disc.
-                let a = (y - 7.0).atan2(x);
-                let ray = smooth(a * 2.6 + 40.0, 3.0 * f as f32 + 9.0, seed + 15);
-                let d = (x * x + 1.5 * (y - 7.0).powi(2)).sqrt() / (6.5 + 20.0 * ray * ray);
-                let v = 1.0 - d - 1.8 * t;
-                (v > 0.12).then_some(if v > 0.40 {
+                let up = (9.0 - y) / 17.0;
+                let side = (x - lean * 12.0 * up) / (6.5 + 3.0 * up);
+                let curl = wisps(x + 50.0, y + 50.0 + 22.0 * t, 2.8, seed + 15);
+                let grain = noise(
+                    x.floor() as i32 + 90,
+                    y.floor() as i32 + 90,
+                    seed + f as i32,
+                );
+                let v =
+                    1.05 - side * side - (1.5 * up - 0.45).powi(2) + 1.5 * (curl - 0.5) - 3.4 * t;
+                (v > 0.10 + 0.40 * grain).then_some(if v > 0.95 {
                     Dot::Lamp(0)
-                } else if v > 0.24 {
-                    Dot::Lamp(lamp)
                 } else {
-                    Dot::Tone(if lamp == 1 { Ramp::Fire } else { ramp }, 0.85)
+                    Dot::Tone(if lamp == 1 { Ramp::Fire } else { hot }, 0.42 + 0.58 * v)
                 })
             });
             p.paste(&spark, 0, 0);

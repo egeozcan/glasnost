@@ -27,7 +27,7 @@ const RUBBER: Mat = soft(0.10, 0.10, 0.11);
 const FOAM: Mat = soft(0.84, 0.90, 0.92);
 const GUNMETAL: Mat = mat(0.22, 0.23, 0.25).metal(0.8);
 const CHROME: Mat = mat(0.42, 0.45, 0.48).metal(1.0);
-const TREAD: Mat = mat(0.23, 0.215, 0.20).with(Pattern::Ribs(0.085));
+const TREAD: Mat = mat(0.28, 0.265, 0.25).with(Pattern::Ribs(0.085));
 
 const GREY: Mat = mat(0.335, 0.375, 0.42)
     .with(Pattern::Hull(0.52))
@@ -49,7 +49,7 @@ const FORGED: Mat = mat(0.30, 0.265, 0.23).metal(0.9);
 const BRONZE: Mat = mat(0.29, 0.29, 0.20).metal(0.9);
 /// Firebrick about a boiler.
 const BRICK: Mat = soft(0.50, 0.24, 0.15).with(Pattern::Bricks(0.075));
-const OXIDE: Mat = mat(0.33, 0.215, 0.165)
+const OXIDE: Mat = mat(0.40, 0.235, 0.165)
     .with(Pattern::Hull(0.30))
     .metal(0.25);
 const CANVAS: Mat = soft(0.40, 0.35, 0.24).with(Pattern::Ribs(0.15));
@@ -118,11 +118,11 @@ pub fn craft(id: &str) -> Craft {
         "MELENS" | "MEBARGE" => 1.22,
         "MESKIFF" => 1.12,
         "VCTHORN" => 0.96,
-        "VCBEHEM" => 0.88,
+        "VCBEHEM" => 1.04,
         "VCBEETLE" | "VCLOUSE" => 1.22,
         // The Combine's iron is black beside the fire in it.
-        "KICRATE" | "KIBOMB" | "KIANVIL" => 0.80,
-        "KITHUMP" | "KIHAUL" | "KIRATTLE" => 0.86,
+        "KICRATE" | "KIBOMB" | "KIANVIL" => 0.98,
+        "KITHUMP" | "KIHAUL" | "KIRATTLE" => 1.02,
         _ => 1.0,
     };
     for s in &mut c.body {

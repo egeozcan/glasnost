@@ -1002,16 +1002,16 @@ fn figure(id: &str, pose: Pose) -> Model {
         "CVMAN" | "CVWOMAN" | "CVWORK" => {
             let (top, legs, hair) = match id {
                 "CVMAN" => (
-                    soft(0.27, 0.29, 0.32),
-                    soft(0.26, 0.23, 0.20),
+                    soft(0.60, 0.56, 0.47),
+                    soft(0.24, 0.27, 0.34),
                     soft(0.18, 0.12, 0.08),
                 ),
                 "CVWOMAN" => (
-                    soft(0.34, 0.18, 0.16),
+                    soft(0.30, 0.46, 0.56),
                     soft(0.18, 0.17, 0.18),
                     soft(0.32, 0.17, 0.09),
                 ),
-                _ => (soft(0.36, 0.36, 0.30), soft(0.20, 0.23, 0.27), OCHRE),
+                _ => (soft(0.66, 0.66, 0.62), soft(0.20, 0.23, 0.27), OCHRE),
             };
             g.legs(0.056, legs, BOOT);
             g.trunk(v(0.0, 0.0, 0.44), v(0.0, 0.0, 0.80), 0.105, 0.130, top);
