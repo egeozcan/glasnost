@@ -1230,7 +1230,13 @@ pub fn tiles(th: Theater, banks: &[Bank]) -> Vec<(String, Vec<u8>)> {
                         0.62 * (wrap(u, v, 26, 123) - 0.5) + 0.40 * (wrap(u, v, 14, 124) - 0.5);
                     let mid = (4.0 * t * (1.0 - t)).max(0.0).sqrt();
                     let t = (t + 1.3 * blades * mid).clamp(0.0, 1.0);
-                    let c = scale(mix(a, mix(a, b, 0.86), t), lip);
+                    // On snow it is only ground scoured half bare.
+                    let (full, lip) = if th == Theater::Snow {
+                        (0.62, 1.0 + 0.45 * (lip - 1.0))
+                    } else {
+                        (0.80, lip)
+                    };
+                    let c = scale(mix(a, mix(a, b, full), t), lip);
                     // Tufts stand out in the open, pebbles lie along the edge.
                     if t > 0.45 && wrap(u, v, 13, 121 + 5 * k) > 1.10 - 0.22 * edge {
                         scale(mix(a, b, 0.15), 0.80)
@@ -1911,13 +1917,26 @@ pub fn lode() -> Model {
             m.boulder(foot, V(0.10, 0.10, 0.12 + 0.10 * q(3)), 640 + i, raw);
         }
     }
-    m.rod(
-        V(0.0, 0.0, 0.20),
-        V(0.0, 0.0, 0.26),
-        0.17,
-        soft(0.05, 0.04, 0.04),
-    );
-    m.boulder(V(0.05, -0.02, 0.26), V(0.09, 0.08, 0.10), 660, raw);
+    // Out of its mouth stands a sheaf of square crystals.
+    for i in 0..7 {
+        let q = |k: i32| noise(i, k, 667);
+        let a = i as f32 * TAU / 6.0;
+        let lean = if i == 6 { 0.0 } else { 0.32 };
+        let up = V(lean * a.cos(), lean * a.sin(), 1.0).unit();
+        let foot = V(0.55 * lean * a.cos(), 0.55 * lean * a.sin(), 0.10);
+        let u = V(-a.sin(), a.cos(), 0.0);
+        let w = 0.055 + 0.035 * q(1);
+        m.block(
+            (
+                foot,
+                foot + up.times(0.34 + 0.22 * q(2) + if i == 6 { 0.16 } else { 0.0 }),
+            ),
+            (u, up.cross(u)),
+            (w, w),
+            (w * 0.9, w * 0.9),
+            raw,
+        );
+    }
     m
 }
 
@@ -2032,30 +2051,26 @@ fn ore(tone: [Mat; 2], sharp: bool, s: usize, k: i32) -> Vec<u8> {
                     m.cone(foot, tip, r * 0.55, r * 0.10, tone[(j as usize + 1) % 2]);
                 }
             } else {
-                // Broken rock, one large piece or a few small ones, with
-                // bare metal in the breaks.
-                let turn = q(5) * TAU;
-                let seed = i * 7 + k;
-                if q(7) < 0.55 {
-                    let size = V(r * 1.45, r * 1.30, r * 1.25);
-                    m.boulder(at + V(0.0, 0.0, r * 0.3), size, seed, t);
-                    let d = V(r * 1.4, 0.0, 0.0).yaw(turn);
-                    let z = r * 0.70;
-                    m.boulder(at + d, V(z, z, z), seed + 1, tone[0]);
-                } else {
-                    for j in 0..3 {
-                        let d = V(r * 1.15, 0.0, 0.0).yaw(turn + j as f32 * 2.1);
-                        let z = r * (0.70 + 0.35 * noise(i, j, 77));
-                        m.boulder(at + d, V(z, z, z), seed + j, tone[j as usize % 2]);
-                    }
-                }
-                if q(8) > 0.52 {
-                    let z = r * 0.62;
-                    m.boulder(
-                        at + V(-r * 0.2, -r * 0.2, r * 0.95),
-                        V(z, z, z * 0.8),
-                        seed + 5,
-                        mat(0.58, 0.44, 0.17).metal(0.45),
+                // Square crystals grown through each other, as in pyrite.
+                for j in 0..3 + i32::from(q(7) > 0.45) {
+                    let p = |a: i32| noise(i * 7 + j, a, 80 + k);
+                    let size = r * if j == 0 { 0.95 } else { 0.55 + 0.30 * p(1) };
+                    let off = if j == 0 {
+                        V(0.0, 0.0, r * 0.45)
+                    } else {
+                        let d = V(r * 1.15, 0.0, 0.0).yaw(q(5) * TAU + 2.3 * j as f32);
+                        d + V(0.0, 0.0, r * 0.25)
+                    };
+                    let up = V(0.9 * (p(2) - 0.5), 0.9 * (p(3) - 0.5), 1.0).unit();
+                    let u = V(1.0, 0.0, 0.0).yaw(p(4) * TAU).cross(up).unit();
+                    let w = up.cross(u);
+                    let c = at + off;
+                    m.block(
+                        (c - up.times(size), c + up.times(size)),
+                        (u, w),
+                        (size, size),
+                        (size * 0.66, size * 0.66),
+                        if j == 0 { t } else { tone[j as usize % 2] },
                     );
                 }
             }
@@ -2069,8 +2084,8 @@ fn ore(tone: [Mat; 2], sharp: bool, s: usize, k: i32) -> Vec<u8> {
 /// Ore (`A`) and crystal (`B`) overlays: twelve flat and eight sloped.
 pub fn resources() -> Vec<(String, Vec<u8>)> {
     let gold = [
-        mat(0.50, 0.36, 0.11).metal(0.30),
-        mat(0.36, 0.26, 0.13).metal(0.2),
+        mat(0.60, 0.47, 0.08).metal(0.75),
+        mat(0.40, 0.31, 0.09).metal(0.60),
     ];
     let gem = [
         mat(0.20, 0.50, 0.72).metal(0.7),

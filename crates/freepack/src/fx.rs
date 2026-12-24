@@ -504,7 +504,7 @@ fn acid(r: f32, frames: usize, seed: i32) -> Vec<Picture> {
                 let k = mist + 0.30 * spread - 0.55 * up - 0.45 * (t - 0.55).abs();
                 ((0.0..1.0).contains(&up)
                     && spread > 0.0
-                    && k > 0.62 + 0.12 * screen(x.floor() as i32 + 512, y.floor() as i32 + 512))
+                    && k > 0.50 + 0.16 * screen(x.floor() as i32 + 512, y.floor() as i32 + 512))
                 .then_some(Dot::Tone(Ramp::Grey, 0.26 + 0.45 * k))
             });
             let sun = V(0.50, -0.62, 0.60).unit();
@@ -524,7 +524,8 @@ fn acid(r: f32, frames: usize, seed: i32) -> Vec<Picture> {
                     };
                     let (high, deep) = (get(x, y), wet[(y * w + x) as usize]);
                     // It soaks away into the ground at its rim.
-                    if high <= 0.0 || deep < 0.10 * screen(x + 512, y + 512) {
+                    // and where it is thin one sees through it.
+                    if high <= 0.0 || deep < 0.02 + 0.20 * screen(x + 512, y + 512) {
                         continue;
                     }
                     let n = V(
@@ -540,7 +541,7 @@ fn acid(r: f32, frames: usize, seed: i32) -> Vec<Picture> {
                     let v = (v + 0.05 * (screen(x, y) - 0.5)).clamp(0.0, 1.0);
                     let c = if v < 0.80 {
                         let k = v / 0.80;
-                        [0.09 + 0.36 * k, 0.15 + 0.62 * k, 0.04 + 0.10 * k]
+                        [0.08 + 0.32 * k, 0.13 + 0.52 * k, 0.03 + 0.08 * k]
                     } else {
                         let k = (v - 0.80) / 0.20;
                         [0.47 + 0.43 * k, 0.74 + 0.22 * k, 0.15 + 0.62 * k]
@@ -850,7 +851,7 @@ fn plasma(r: f32, frames: usize, (hot, cold, lamp): (Ramp, Ramp, u8), seed: i32)
             let mut puffs = vec![Puff {
                 at: V(0.0, 0.0, 0.0),
                 r: r * (0.34 + 0.22 * open) * (1.0 - 0.4 * t),
-                heat: 1.75 - 1.9 * t,
+                heat: 2.0 - 1.6 * t,
             }];
             // Tongues of it lash out to all sides.
             for i in 0..n {
@@ -866,7 +867,7 @@ fn plasma(r: f32, frames: usize, (hot, cold, lamp): (Ramp, Ramp, u8), seed: i32)
                             r * 0.6 * a.sin() * far * u,
                         ),
                         r: r * (0.27 - 0.065 * k as f32) * (1.0 - 0.30 * t),
-                        heat: 1.22 - 1.5 * t - 0.14 * k as f32 + 0.35 * (q(3) - 0.5),
+                        heat: 1.40 - 1.35 * t - 0.14 * k as f32 + 0.35 * (q(3) - 0.5),
                     });
                 }
             }
@@ -1194,9 +1195,9 @@ fn billow(
                 Ramp::Water => {
                     let k = (1.3 * t).clamp(0.0, 1.0);
                     // Deep blue for most of the way, cyan only near the heart.
-                    let deep = palette::shade(Ramp::Water, 0.32 + 0.72 * k);
+                    let deep = palette::shade(Ramp::Water, 0.42 + 0.62 * k);
                     let cyan = [0.10 + 0.40 * k, 0.86, 0.95];
-                    let near = ((k - 0.62) / 0.38).clamp(0.0, 1.0).powf(1.4);
+                    let near = ((k - 0.40) / 0.45).clamp(0.0, 1.0);
                     [0, 1, 2].map(|i| deep[i] + (cyan[i] - deep[i]) * near)
                 }
                 _ => palette::shade(hot, 0.06 + 1.20 * t),

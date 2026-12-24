@@ -88,6 +88,8 @@ pub struct Flesh {
     build: (f32, f32),
     /// Painted lips, dark lashes and large eyes.
     glamour: bool,
+    /// Whether the face is a mask of polished steel with burning eyes.
+    mask: bool,
 }
 
 fn melt(a: f32, b: f32, k: f32) -> f32 {
@@ -476,6 +478,8 @@ impl Flesh {
     fn mat(&self, part: Part, p: V) -> Mat {
         let tone = |c: Rgb, m: f32| soft(c[0], c[1], c[2]).metal(m);
         match part {
+            Part::Skin if self.mask => mat(0.40, 0.44, 0.51).metal(0.85),
+
             Part::Skin => {
                 // Redder at the nose and cheeks, blue about a shaven jaw.
                 let mut c = self.skin;
@@ -525,6 +529,9 @@ impl Flesh {
                 c = c.map(|v| v * k);
                 tone(c, 0.03)
             }
+            Part::Lip if self.mask => mat(0.46, 0.05, 0.04).metal(0.8),
+            Part::Eye if self.mask => CYAN,
+            Part::Mouth if self.mask => SOOT,
             Part::Lip if self.glamour => tone(
                 [
                     self.skin[0] * 0.86,
@@ -733,6 +740,7 @@ const FACE: Flesh = Flesh {
     age: 0.3,
     build: (1.0, 1.0),
     glamour: false,
+    mask: false,
 };
 
 const FIRE: Rgb = [3.2, 1.4, 0.32];
@@ -902,6 +910,20 @@ pub fn sit(id: &str) -> (Star, Look) {
                 m.rod(c + d.times(k), c + d.times(k + 0.20), 0.47, GUNMETAL);
             }
             m.rod(c + d.times(1.62), c + d.times(1.68), 0.31, CYAN);
+            // The strap of the helmet runs under the chin.
+            limb(
+                &mut m,
+                &[
+                    v(0.16, -0.62, -0.10),
+                    v(0.44, -0.44, -0.66),
+                    v(0.70, 0.0, -0.88),
+                    v(0.44, 0.44, -0.66),
+                    v(0.16, 0.62, -0.10),
+                ],
+                0.075,
+                0.085,
+                SOOT,
+            );
             // A dark visor, and a gun sight before one eye.
             limb(
                 &mut m,
@@ -935,7 +957,8 @@ pub fn sit(id: &str) -> (Star, Look) {
             Some(Flesh {
                 skin: [0.64, 0.41, 0.29],
                 hair: [0.10, 0.07, 0.06],
-                shout: 0.85,
+                shout: 0.60,
+                beard: 0.10,
                 scowl: 1.6,
                 jaw: 1.05,
                 build: (1.02, 0.94),
@@ -1116,17 +1139,40 @@ pub fn sit(id: &str) -> (Star, Look) {
                 CHROME,
                 CYAN,
             );
-            // Flying goggles that mirror the sky, on a dark strap.
-            goggles(&mut m, GUNMETAL, glow(1.0, 0.56, 0.16), 0.205);
             fist(&mut m, v(0.66, 1.16, -0.62), 1.0, RUBBER);
+            // Light burns in the slits of her mask, under dark brows.
+            for q in [-1.0, 1.0] {
+                limb(
+                    &mut m,
+                    &[
+                        v(0.755, 0.100 * q, 0.000),
+                        v(0.715, 0.245 * q, 0.030),
+                        v(0.585, 0.390 * q, 0.085),
+                    ],
+                    0.062,
+                    0.040,
+                    CYAN,
+                );
+                limb(
+                    &mut m,
+                    &[
+                        v(0.800, 0.085 * q, 0.100),
+                        v(0.745, 0.255 * q, 0.150),
+                        v(0.590, 0.425 * q, 0.215),
+                    ],
+                    0.042,
+                    0.028,
+                    GUNMETAL.dim(0.5),
+                );
+            }
             look.roll = -0.08;
             look.mood = 0;
-            look.bearing = -0.46;
-            look.height = -0.16;
+            look.bearing = -0.36;
+            look.height = -0.18;
             look.blasts = &[(1.10, 0.30, 0.20, 0.55)];
             Some(Flesh {
                 skin: [0.76, 0.54, 0.43],
-                hair: [0.50, 0.16, 0.06],
+                hair: [0.56, 0.11, 0.03],
                 scowl: 0.55,
                 glamour: true,
                 nose: 0.55,
@@ -1137,6 +1183,7 @@ pub fn sit(id: &str) -> (Star, Look) {
                 jaw: 0.74,
                 mane: 1.0,
                 hat: Hat::None,
+                mask: true,
                 iris: [0.15, 0.50, 0.75],
                 ..FACE
             })

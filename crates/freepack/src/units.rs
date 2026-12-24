@@ -38,14 +38,16 @@ const CYAN: Mat = glow(0.35, 1.0, 0.95);
 /// Where that light falls off.
 const SPILL: Mat = soft(0.07, 0.25, 0.29);
 
-const IRON: Mat = mat(0.285, 0.272, 0.268)
+const IRON: Mat = mat(0.262, 0.262, 0.272)
     .with(Pattern::Hull(0.38))
     .metal(0.95);
 /// Blackened boiler plate, beside all the rust.
 const STEEL: Mat = mat(0.31, 0.28, 0.255).with(Pattern::Hull(0.46)).metal(0.9);
-const PLATE: Mat = mat(0.29, 0.265, 0.245).with(Pattern::Hull(0.30)).metal(0.9);
+const PLATE: Mat = mat(0.305, 0.292, 0.285)
+    .with(Pattern::Hull(0.30))
+    .metal(0.9);
 /// The Combine's bright work is oily iron, the Choir's a greenish bronze.
-const FORGED: Mat = mat(0.30, 0.265, 0.23).metal(0.9);
+const FORGED: Mat = mat(0.37, 0.34, 0.315).metal(1.0);
 const BRONZE: Mat = mat(0.29, 0.29, 0.20).metal(0.9);
 /// Firebrick about a boiler.
 const BRICK: Mat = soft(0.50, 0.24, 0.15).with(Pattern::Bricks(0.075));
@@ -57,12 +59,12 @@ const EMBER: Mat = glow(1.0, 0.38, 0.08);
 const LAMP: Mat = glow(1.0, 0.97, 0.55);
 const HAZARD: Mat = mat(0.72, 0.52, 0.12).with(Pattern::Hazard(0.13));
 
-const PATINA: Mat = mat(0.215, 0.330, 0.300)
+const PATINA: Mat = mat(0.235, 0.365, 0.330)
     .with(Pattern::Hull(0.34))
-    .metal(0.9);
-const MOSS: Mat = mat(0.150, 0.220, 0.200)
+    .metal(1.0);
+const MOSS: Mat = mat(0.180, 0.275, 0.248)
     .with(Pattern::Hull(0.30))
-    .metal(0.6);
+    .metal(0.9);
 const BRASS: Mat = mat(0.40, 0.31, 0.16).metal(0.9);
 /// Oiled brass of the joints, darker than the plates they carry.
 const JOINT: Mat = mat(0.21, 0.18, 0.135).metal(0.7);
@@ -347,11 +349,8 @@ fn meridian(id: &str) -> Craft {
             cans(&mut m, V(-0.02, -0.47, 0.26));
             m.rod(z(0.0, 0.03), z(0.0, 0.17), 0.60, RUBBER);
             ring(&mut m, z(0.0, 0.10), (X, Y), 0.58, 0.085, RUBBER);
-            // Lift pads burn round its rim with dark gaps between them.
-            for i in 0..9 {
-                let (s, c) = (i as f32 * std::f32::consts::TAU / 9.0).sin_cos();
-                m.ball(V(0.64 * c, 0.64 * s, 0.03), V(0.085, 0.085, 0.035), CYAN);
-            }
+            // Its lift burns as one ring under the rim.
+            ring(&mut m, z(0.0, 0.035), (X, Y), 0.63, 0.040, CYAN);
             m.cone(z(0.0, 0.15), z(0.0, 0.26), 0.62, 0.55, GREY);
             // The rim carries the owner's paint between its four lashings.
             ring(&mut m, z(0.0, 0.215), (X, Y), 0.60, 0.040, HOUSE);
@@ -1888,7 +1887,7 @@ fn kiln(id: &str) -> Craft {
                     V(-0.50, 0.345 * s - 0.03, 0.30),
                     V(0.74, 0.06, 0.12),
                     [0.02, 0.06, 0.03 + 0.03 * s, 0.03 - 0.03 * s],
-                    HOUSE,
+                    PLATE,
                 );
                 // Drums along the side keep it afloat.
                 m.rod(
@@ -1920,14 +1919,14 @@ fn kiln(id: &str) -> Craft {
             }
             m.slab(V(-0.60, -0.16, 0.22), V(0.03, 0.32, 0.24), PIT);
             m.wedge(V(-0.86, -0.16, 0.07), V(0.28, 0.32, 0.04), 0.0, 0.0, CANVAS);
-            // An open hold with the crew's helmets in rows between benches.
+            // The hold.
             m.slab(V(-0.52, -0.27, 0.480), V(0.48, 0.54, 0.040), GUNMETAL);
             m.slab(V(-0.49, -0.24, 0.485), V(0.42, 0.48, 0.040), PIT);
-            for x in [-0.42, -0.28, -0.14] {
-                for y in [-0.15, 0.0, 0.13] {
-                    m.ball(V(x, y, 0.530), V(0.058, 0.058, 0.060), HOUSE);
-                }
+            // A tarpaulin in the owner's paint is stretched over it on hoops.
+            for x in [-0.53, -0.37, -0.21, -0.05] {
+                m.rod(V(x, 0.0, 0.40), V(x + 0.045, 0.0, 0.40), 0.262, GUNMETAL);
             }
+            m.rod(V(-0.52, 0.0, 0.40), V(-0.02, 0.0, 0.40), 0.245, HOUSE);
             hatch(&mut m, V(0.06, 0.12, 0.488), 0.075, IRON);
             m.taper(
                 V(0.40, -0.25, 0.28),
@@ -2966,12 +2965,7 @@ fn choir(id: &str) -> Craft {
             for i in 0..5 {
                 let x = -0.46 + 0.215 * i as f32;
                 let k = 1.0 - 0.05 * (i as f32 - 2.0).abs();
-                m.rod(
-                    V(x, 0.0, 0.22),
-                    V(x + 0.17, 0.0, 0.22),
-                    0.255 * k,
-                    if i % 2 == 0 { MOSS } else { PATINA },
-                );
+                m.rod(V(x, 0.0, 0.22), V(x + 0.17, 0.0, 0.22), 0.255 * k, PATINA);
                 // A saddle of plate in the owner's paint on every hoop.
                 m.taper(
                     V(x - 0.01, -0.185 * k, 0.395 * k),
@@ -2992,17 +2986,20 @@ fn choir(id: &str) -> Craft {
                     PIT,
                 );
                 for s in SIDES {
+                    if i % 2 == 0 {
+                        continue;
+                    }
                     let y = 0.250 * k * s;
                     m.rod(
                         V(x + 0.08, y, 0.26),
                         V(x + 0.08, y + 0.018 * s, 0.26),
-                        0.052,
+                        0.070,
                         BRASS,
                     );
                     m.rod(
                         V(x + 0.08, y, 0.26),
                         V(x + 0.08, y + 0.024 * s, 0.26),
-                        0.034,
+                        0.050,
                         SAP,
                     );
                 }
@@ -3064,7 +3061,7 @@ fn choir(id: &str) -> Craft {
                     0.38,
                     0.15,
                     0.046,
-                    [GUNMETAL, BRASS, GUNMETAL],
+                    [PATINA, GUNMETAL, GUNMETAL],
                 ),
                 None,
             );

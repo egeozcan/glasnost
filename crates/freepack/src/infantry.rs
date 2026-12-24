@@ -609,7 +609,7 @@ fn figure(id: &str, pose: Pose) -> Model {
                     CHROME,
                 );
             }
-            g.ball(v(0.02, 0.0, 0.92), 0.088, SKIN);
+            g.ball(v(0.02, 0.0, 0.92), 0.090, CHROME);
             g.ball(v(-0.02, 0.0, 0.955), 0.096, soft(0.52, 0.18, 0.08));
             let halo = |i: usize| {
                 let a = -0.4 + i as f32 * 0.49;
@@ -1272,7 +1272,7 @@ fn mask(g: &mut Rig<'_>, hood: Mat) {
     // A brass gorget and copper cups on the shoulders.
     g.cone(V(0.0, 0.0, 0.765), V(0.0, 0.0, 0.835), 0.150, 0.095, BRASS);
     for s in [-1.0, 1.0] {
-        g.ball(V(0.0, 0.185 * s, 0.775), 0.066, COPPER);
+        g.ball(V(0.0, 0.185 * s, 0.775), 0.070, hood);
     }
     g.ball(V(0.060, 0.0, 0.900), 0.078, RUBBER);
     for s in [-1.0, 1.0] {

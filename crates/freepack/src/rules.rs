@@ -3003,9 +3003,9 @@ Lifetime=-1
         // A side's own fire colours the ground: slag, cold coils, sap.
         // spec: S-0104 claims 9 and 11 (a light's level and tint, falling off to its radius)
         let (far, level, [red, green, blue]) = match &name[..2] {
-            "ME" => (1100, 0.05, [0.0, 0.13, 0.20]),
-            "KI" => (1100, 0.05, [0.36, 0.11, 0.0]),
-            "VC" => (1100, 0.04, [0.03, 0.20, 0.0]),
+            "ME" => (1100, 0.05, [0.0, 0.08, 0.13]),
+            "KI" => (1100, 0.05, [0.25, 0.08, 0.0]),
+            "VC" => (1100, 0.04, [0.02, 0.13, 0.0]),
             _ => (900, 0.03, [0.12, 0.08, 0.0]),
         };
         out = out.replacen(&head, &format!("{head}AlphaImage={name}GL\nLightVisibility={far}\nLightIntensity={level}\nLightRedTint={red}\nLightGreenTint={green}\nLightBlueTint={blue}\n"), 1);
