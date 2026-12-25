@@ -136,7 +136,12 @@ impl Scale {
         let (w, h) = (size.0.max(1), size.1.max(1));
         let cap = (w * 100 / MIN_UI.0).min(h * 100 / MIN_UI.1);
         // design: readable text and display scale (lead's request 2026-11-10): a lowered scale snaps down to a whole factor so text stays even
-        let p = if percent <= cap { percent } else { cap / 100 * 100 }.max(100);
+        let p = if percent <= cap {
+            percent
+        } else {
+            cap / 100 * 100
+        }
+        .max(100);
         let ui = (ceil_div(w * 100, p), ceil_div(h * 100, p));
         Self {
             percent: p,
