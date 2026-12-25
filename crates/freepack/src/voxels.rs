@@ -96,6 +96,7 @@ fn limb(model: &Model, number: usize) -> Option<Limb> {
     // spec: S-0105 claim 18 (the normal tables)
     let normals = glasnost_render::voxel::normal_table(4);
     // The skin first, with the light on each of its voxels.
+    let near = [0, 1, 2, 3, 4].map(|r| ball(r).collect::<Vec<_>>());
     let mut skin = Vec::new();
     let mut light = vec![f32::NAN; full.len()];
     let mut facing = vec![V(0.0, 0.0, 0.0); full.len()];
@@ -123,7 +124,7 @@ fn limb(model: &Model, number: usize) -> Option<Limb> {
                 // Average the surface's own normal with the open directions,
                 // which keeps thin parts lit.
                 let mut o = V(0.0, 0.0, 0.0);
-                for (dx, dy, dz) in ball(3) {
+                for (dx, dy, dz) in near[3].iter().copied() {
                     if !solid(x + 2 * dx, y + 2 * dy, z + 2 * dz) {
                         o = o + V(dx as f32, dy as f32, dz as f32);
                     }
@@ -187,7 +188,7 @@ fn limb(model: &Model, number: usize) -> Option<Limb> {
     let steps = facing.clone();
     for (x, y, z, _, _, nn, normal, ..) in &mut skin {
         let mut sum = V(0.0, 0.0, 0.0);
-        for (dx, dy, dz) in ball(3) {
+        for (dx, dy, dz) in near[3].iter().copied() {
             let (a, b, c) = (*x + dx, *y + dy, *z + dz);
             if solid(a, b, c) {
                 let o = steps[at(a, b, c)];
@@ -214,7 +215,7 @@ fn limb(model: &Model, number: usize) -> Option<Limb> {
         }
         for (x, y, z, _, _, nn, normal, ..) in &mut skin {
             let mut votes: Vec<(u32, u16)> = Vec::new();
-            for (dx, dy, dz) in ball(4) {
+            for (dx, dy, dz) in near[4].iter().copied() {
                 let (a, b, c) = (*x + dx, *y + dy, *z + dz);
                 if solid(a, b, c) && facing[at(a, b, c)].dot(*nn) > 0.86 {
                     let w = ways[at(a, b, c)];
@@ -246,7 +247,7 @@ fn limb(model: &Model, number: usize) -> Option<Limb> {
             folds.insert((x, y, z), deep);
         }
         let (mut tone, mut worn, mut all) = (0.0, 0.0, 0.0);
-        for (dx, dy, dz) in ball(2) {
+        for (dx, dy, dz) in near[2].iter().copied() {
             let (a, b, c) = (x + dx, y + dy, z + dz);
             if !solid(a, b, c) {
                 continue;
@@ -266,7 +267,7 @@ fn limb(model: &Model, number: usize) -> Option<Limb> {
         };
         // Light runs smoothly over the skin, without grain.
         let (mut sum, mut count) = (0.0, 0.0);
-        for (dx, dy, dz) in ball(4) {
+        for (dx, dy, dz) in near[4].iter().copied() {
             let (x, y, z) = (x + dx, y + dy, z + dz);
             if solid(x, y, z) && !light[at(x, y, z)].is_nan() {
                 let i = at(x, y, z);
@@ -405,7 +406,7 @@ fn limb(model: &Model, number: usize) -> Option<Limb> {
                     // The sun lies on round metal as a short hard streak, on
                     // whichever side of it one looks.
                     let turn = nn.1.atan2(nn.0);
-                    let round = ball(3).any(|d| {
+                    let round = near[3].iter().copied().any(|d| {
                         let q = (x + d.0, y + d.1, z + d.2);
                         solid(q.0, q.1, q.2) && {
                             let k = facing[at(q.0, q.1, q.2)].dot(nn);
@@ -443,14 +444,16 @@ fn limb(model: &Model, number: usize) -> Option<Limb> {
     }
     // Two passes a pixel and a half wide, so that a plate has one tone in
     // the middle and one on each side, not a scatter.
-    calm(&mut voxels, 5, 25);
-    calm(&mut voxels, 3, 10);
-    calm(&mut voxels, 2, 6);
+    calm(&mut voxels, n, 5, 25);
+    calm(&mut voxels, n, 3, 10);
+    calm(&mut voxels, n, 2, 6);
     // Where two parts meet, a dark line runs between them.
     for v in &mut voxels {
         let (x, y, z) = (i32::from(v.x), i32::from(v.y), i32::from(v.z));
         if let Some(&k) = folds.get(&(x, y, z)) {
-            let run = ball(4)
+            let run = near[4]
+                .iter()
+                .copied()
                 .filter(|d| folds.contains_key(&(x + d.0, y + d.1, z + d.2)))
                 .count();
             if run >= 14 {
@@ -462,7 +465,9 @@ fn limb(model: &Model, number: usize) -> Option<Limb> {
     for v in &mut voxels {
         let (x, y, z) = (i32::from(v.x), i32::from(v.y), i32::from(v.z));
         if let Some(&c) = rims.get(&(x, y, z)) {
-            let run = ball(4)
+            let run = near[4]
+                .iter()
+                .copied()
                 .filter(|d| rims.contains_key(&(x + d.0, y + d.1, z + d.2)))
                 .count();
             if run >= 24 {
@@ -492,33 +497,39 @@ fn limb(model: &Model, number: usize) -> Option<Limb> {
 /// A voxel is smaller than a pixel: what is to be seen must be wider than
 /// one. Each takes the middle tone of those of its own hue about it, and one
 /// whose hue is rare there the middle of all.
-fn calm(voxels: &mut [Voxel], r: i32, far: i32) {
-    let all: BTreeMap<(i32, i32, i32), u8> = voxels
-        .iter()
-        .map(|v| ((v.x.into(), v.y.into(), v.z.into()), v.color))
+fn calm(voxels: &mut [Voxel], n: [i32; 3], r: i32, far: i32) {
+    const NONE: u16 = u16::MAX;
+    let at = |x: i32, y: i32, z: i32| ((z * n[1] + y) * n[0] + x) as usize;
+    let mut all = vec![NONE; (n[0] * n[1] * n[2]) as usize];
+    for v in voxels.iter() {
+        all[at(v.x.into(), v.y.into(), v.z.into())] = v.color.into();
+    }
+    let light: Vec<f32> = (0..=255).map(palette::light).collect();
+    let steps: Vec<_> = ball(r)
+        .filter(|d| d.0 * d.0 + d.1 * d.1 + d.2 * d.2 <= far)
         .collect();
+    let mut near: Vec<u8> = Vec::new();
     for v in voxels.iter_mut() {
         if v.color >= palette::LAMPS {
             continue;
         }
-        let mut near: Vec<u8> = ball(r)
-            .filter(|d| d.0 * d.0 + d.1 * d.1 + d.2 * d.2 <= far)
-            .filter_map(|d| {
-                all.get(&(
-                    i32::from(v.x) + d.0,
-                    i32::from(v.y) + d.1,
-                    i32::from(v.z) + d.2,
-                ))
-            })
-            .copied()
-            .filter(|&c| c < palette::LAMPS)
-            .collect();
+        near.clear();
+        near.extend(steps.iter().filter_map(|d| {
+            let (x, y, z) = (
+                i32::from(v.x) + d.0,
+                i32::from(v.y) + d.1,
+                i32::from(v.z) + d.2,
+            );
+            let inside = (0..n[0]).contains(&x) && (0..n[1]).contains(&y) && (0..n[2]).contains(&z);
+            let c = if inside { all[at(x, y, z)] } else { NONE };
+            u8::try_from(c).ok().filter(|&c| c < palette::LAMPS)
+        }));
         let hue = v.color / 16;
         let kin = near.iter().filter(|&&c| c / 16 == hue).count();
         if 5 * kin >= near.len() {
             near.retain(|c| c / 16 == hue);
         }
-        near.sort_by(|a, b| palette::light(*a).total_cmp(&palette::light(*b)));
+        near.sort_by(|a, b| light[usize::from(*a)].total_cmp(&light[usize::from(*b)]));
         v.color = near[near.len() / 2];
     }
 }

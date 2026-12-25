@@ -811,6 +811,10 @@ impl Model {
             // The floor stays.
             || p.2 > 0.055 && self.bites.iter().any(|&(c, r)| {
                 let d = V(p.0 - c.0, p.1 - c.1, (p.2 - c.2).min(0.0));
+                // Beyond the farthest rag of it, as most points are.
+                if d.dot(d) > 1.36 * r * r {
+                    return false;
+                }
                 // The outline is the same at every height above the point, so
                 // that no crumbs hang in the air.
                 let a = (p.0 - p.1) / 0.11 + 60.0;
@@ -827,13 +831,13 @@ impl Model {
     }
 
     /// The first surface that a ray meets, looking into what is broken open.
-    fn struck(&self, among: &[u16], o: V, d: V) -> Option<(f32, V, Mat)> {
+    fn struck(&self, balls: &[(V, f32)], among: &[u16], o: V, d: V) -> Option<(f32, V, Mat)> {
         let Some(firm) = self.firm else {
-            return self.torn(among, o, d);
+            return self.torn(balls, among, o, d);
         };
         let cut = among.partition_point(|&i| i < firm);
-        let torn = self.torn(&among[..cut], o, d);
-        let bare = self.first(&among[cut..], o, d);
+        let torn = self.torn(balls, &among[..cut], o, d);
+        let bare = self.first(balls, &among[cut..], o, d);
         match (torn, bare) {
             (Some(a), Some(b)) => Some(if a.0 < b.0 { a } else { b }),
             (a, b) => a.or(b),
@@ -841,11 +845,11 @@ impl Model {
     }
 
     /// The same for the parts that breaks go through.
-    fn torn(&self, among: &[u16], o: V, d: V) -> Option<(f32, V, Mat)> {
+    fn torn(&self, balls: &[(V, f32)], among: &[u16], o: V, d: V) -> Option<(f32, V, Mat)> {
         const STEP: f32 = 0.012;
         let mut gone = 0.0;
         for _ in 0..12 {
-            let (t, n, m) = self.first(among, o + d.times(gone), d)?;
+            let (t, n, m) = self.first(balls, among, o + d.times(gone), d)?;
             gone += t;
             if !self.lost(o + d.times(gone)) {
                 return Some((gone, n, m));
@@ -857,7 +861,7 @@ impl Model {
                 }
             }
             let p = o + d.times(gone);
-            if let Some((m, _)) = self.sample(p) {
+            if let Some((m, _)) = self.sample(balls, p) {
                 // The raw break: charred stuff, still glowing in the cracks.
                 let (c, _) = self.bites.iter().copied().min_by(|a, b| {
                     let k = |b: &(V, f32)| (V(b.0.0, b.0.1, p.2.max(b.0.2)) - p).len() / b.1;
@@ -884,7 +888,7 @@ impl Model {
                         m
                     }
                 };
-                let side = |v: V| self.sample(p + v).is_none();
+                let side = |v: V| self.sample(balls, p + v).is_none();
                 const SKIN: f32 = 0.034;
                 let edge = side(V(SKIN, 0.0, 0.0))
                     || side(V(-SKIN, 0.0, 0.0))
@@ -910,7 +914,7 @@ impl Model {
                     if self.lost(q) {
                         continue;
                     }
-                    let Some((m, _)) = self.sample(q) else {
+                    let Some((m, _)) = self.sample(balls, q) else {
                         break Some((q, 0, m));
                     };
                     if storey(q) && d.2 < 0.0 {
@@ -989,15 +993,19 @@ impl Model {
     /// normal and its material.
     pub fn meet(&self, o: V, d: V) -> Option<(f32, V, Mat)> {
         let all: Vec<u16> = (0..self.parts.len() as u16).collect();
-        self.first(&all, o, d)
+        self.first(&self.balls(), &all, o, d)
     }
 
     /// The nearest of the parts in `among` that a ray meets.
-    fn first(&self, among: &[u16], o: V, d: V) -> Option<(f32, V, Mat)> {
+    fn first(&self, balls: &[(V, f32)], among: &[u16], o: V, d: V) -> Option<(f32, V, Mat)> {
         let mut best: Option<(f32, V, Mat)> = None;
         for &i in among {
             let (s, m) = &self.parts[usize::from(i)];
-            if let Some((t, n)) = s.hit(o, d)
+            let (c, r) = balls[usize::from(i)];
+            let w = c - o;
+            let t = w.dot(d);
+            if w.dot(w) - t * t <= r + 1e-3
+                && let Some((t, n)) = s.hit(o, d)
                 && best.is_none_or(|b| t < b.0)
             {
                 best = Some((t, n, *m));
@@ -1160,13 +1168,14 @@ impl Model {
     }
 
     /// The material and surface normal at `p`, if a part holds it. Later
-    /// parts lie on top of earlier ones.
-    pub fn sample(&self, p: V) -> Option<(Mat, V)> {
+    /// parts lie on top of earlier ones; `balls` are [`Model::balls`].
+    pub fn sample(&self, balls: &[(V, f32)], p: V) -> Option<(Mat, V)> {
         self.parts
             .iter()
+            .zip(balls)
             .rev()
-            .find(|(s, _)| s.holds(p))
-            .map(|(s, m)| (*m, s.normal(p)))
+            .find(|((s, _), (c, r))| (*c - p).dot(*c - p) <= r + 1e-3 && s.holds(p))
+            .map(|((s, m), _)| (*m, s.normal(p)))
     }
 }
 
@@ -1672,7 +1681,8 @@ impl Lens {
                     for i in 0..n {
                         let at = |p: i32, k: i32| p as f32 + (k as f32 + 0.5) / n as f32;
                         let from = self.ground(at(x, i), at(y, j)) + eye.times(24.0);
-                        let Some((t, nn, m)) = model.struck(among, from, eye.times(-1.0)) else {
+                        let Some((t, nn, m)) = model.struck(&balls, among, from, eye.times(-1.0))
+                        else {
                             continue;
                         };
                         let p = from - eye.times(t);
@@ -1713,11 +1723,13 @@ impl Lens {
                         }
                         let facing = nn.dot(sun).max(0.0);
                         // Inside a break only what still stands is in the way.
-                        let hollow =
-                            !model.bites.is_empty() && model.sample(p + nn.times(0.02)).is_some();
+                        let hollow = !model.bites.is_empty()
+                            && model.sample(&balls, p + nn.times(0.02)).is_some();
                         let clear = facing > 0.0
                             && if hollow {
-                                model.struck(&every, p + nn.times(0.02), sun).is_none()
+                                model
+                                    .struck(&balls, &every, p + nn.times(0.02), sun)
+                                    .is_none()
                             } else {
                                 !model.blocked(&balls, p + nn.times(0.004), sun)
                             };
@@ -1854,6 +1866,7 @@ impl Lens {
     pub fn wound(&self, model: &mut Model, n: usize, seed: i32) -> Vec<(f32, f32)> {
         let eye = eye();
         let top = model.bounds().map_or(1.0, |b| b.1.2);
+        let balls = model.balls();
         let all: Vec<u16> = (0..model.parts.len() as u16).collect();
         let mut hurt: Vec<V> = Vec::new();
         // Small things take their hits closer together.
@@ -1885,7 +1898,7 @@ impl Lens {
                 self.ground(q(1) * self.w as f32, q(2) * self.h as f32)
             };
             let from = at + eye.times(24.0);
-            let Some((t, _, _)) = model.first(&all, from, eye.times(-1.0)) else {
+            let Some((t, _, _)) = model.first(&balls, &all, from, eye.times(-1.0)) else {
                 continue;
             };
             let p = from - eye.times(t);
@@ -1939,8 +1952,8 @@ impl Lens {
                 let p = self.ground(x as f32 + 0.5, y as f32 + 0.5);
                 let from = p + V(0.0, 0.0, 0.01);
                 if model.blocked(&balls, from, sun)
-                    && (model.bites.is_empty() || model.struck(&all, from, sun).is_some())
-                    || model.sample(p + V(0.0, 0.0, 0.01)).is_some()
+                    && (model.bites.is_empty() || model.struck(&balls, &all, from, sun).is_some())
+                    || model.sample(&balls, p + V(0.0, 0.0, 0.01)).is_some()
                 {
                     out.set(x, y, palette::SHADOW);
                 }

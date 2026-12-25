@@ -1,6 +1,9 @@
 //! The ground: tiles of the six theaters, with trees, rocks, ore, walls,
 //! crates, craters and the shroud.
 
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+
 use std::f32::consts::TAU;
 
 use glasnost_fmt::tmp::{TmpTile, TmpWriter, WriteTile};
@@ -86,6 +89,39 @@ fn inside(u: f32, v: f32) -> f32 {
     (u.min(v).min(1.0 - u).min(1.0 - v) * 5.0).clamp(0.0, 1.0)
 }
 
+/// The points along a cell's side at which a tile is painted.
+const POINTS: i32 = 150;
+
+/// What is kept: a theater, a kind of paint, a slope and a variant.
+type Coat = (u8, u8, [u8; 4], i32);
+
+thread_local! {
+    /// The colours at the points of a cell, as far as they are known. Many
+    /// tiles differ only in their light or in what covers the same ground.
+    static COATS: RefCell<BTreeMap<Coat, Vec<Rgb>>> = const { RefCell::new(BTreeMap::new()) };
+}
+
+/// `f`, asked only once for each point of a tile.
+fn kept(coat: Coat, u: f32, v: f32, f: impl FnOnce() -> Rgb) -> Rgb {
+    let n = POINTS as f32;
+    let (i, j) = ((u * n) as usize, (v * n) as usize);
+    let point = |i: usize| (i as f32 + 0.5) / n;
+    if i.max(j) >= POINTS as usize || point(i) != u || point(j) != v {
+        return f();
+    }
+    let at = j * POINTS as usize + i;
+    let known = COATS.with_borrow(|c| c.get(&coat).map(|c| c[at]));
+    if let Some(c) = known.filter(|c| !c[0].is_nan()) {
+        return c;
+    }
+    let c = f();
+    COATS.with_borrow_mut(|all| {
+        let blank = || vec![[f32::NAN; 3]; (POINTS * POINTS) as usize];
+        all.entry(coat).or_insert_with(blank)[at] = c;
+    });
+    c
+}
+
 impl Theater {
     /// The letter suffix of its files.
     pub fn suffix(self) -> &'static str {
@@ -126,6 +162,12 @@ impl Theater {
     /// The colour of `kind` at a point of a cell; `k` picks one of the
     /// variants, which differ only away from the edges.
     pub fn ground(self, kind: Ground, u: f32, v: f32, k: i32) -> Rgb {
+        kept((self as u8, 1 + kind as u8, [0; 4], k), u, v, || {
+            self.ground_at(kind, u, v, k)
+        })
+    }
+
+    fn ground_at(self, kind: Ground, u: f32, v: f32, k: i32) -> Rgb {
         let c = self.earth(kind, u, v, k);
         let paved = kind == Ground::Pave
             || self == Theater::NewUrban && matches!(kind, Ground::Clear | Ground::Sand);
@@ -351,6 +393,10 @@ impl Theater {
     /// The ground of a slope: the steeper it is, the more bare earth and
     /// stone break through.
     fn hillside(self, c: [u8; 4], u: f32, v: f32, k: i32) -> Rgb {
+        kept((self as u8, 0, c, k), u, v, || self.hillside_at(c, u, v, k))
+    }
+
+    fn hillside_at(self, c: [u8; 4], u: f32, v: f32, k: i32) -> Rgb {
         let (corners, variant) = (c, k);
         let (x, y) = lean(c, u, v);
         // Its far side is seen edge-on, where a change of ground would be a seam.
@@ -417,7 +463,11 @@ impl Theater {
         let shore = 0.17 * (1.0 - depth).max(0.0).powf(1.4);
         palette::shade(
             ramp,
-            base + shore - 0.085 * depth + 0.80 * self.swell(u, v, k),
+            base + shore - 0.085 * depth
+                + 0.80
+                    * kept((self as u8, 255, [0; 4], k), u, v, || {
+                        [self.swell(u, v, k); 3]
+                    })[0],
         )
     }
 
@@ -710,7 +760,7 @@ fn tile_lit(
     let c = CORNERS[shape];
     let s = sun();
     let flat = s.2;
-    let n = 150;
+    let n = POINTS;
     // Front points come last and win; the sum of a pixel's front points
     // smooths it.
     let mut sum = vec![[0.0f32; 4]; (w * h) as usize];
@@ -932,6 +982,7 @@ pub fn first_bank() -> i32 {
 /// The tile files of a theater: name and bytes; `banks` are the hill cells
 /// its maps need, slopes first.
 pub fn tiles(th: Theater, banks: &[Bank]) -> Vec<(String, Vec<u8>)> {
+    COATS.take();
     let mut out: Vec<(String, Vec<u8>)> = Vec::new();
     let e = th.suffix();
     let mut put = |stem: &str, n: usize, variant: usize, data: Vec<u8>| {

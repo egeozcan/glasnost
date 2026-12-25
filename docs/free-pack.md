@@ -7,7 +7,7 @@ cargo run --release -p glasnost-freepack -- free-pack
 cargo run --release -p glasnost-platform-native -- --game --game-dir free-pack
 ```
 
-Writing the pack takes two to three minutes on four cores. The generated folder holds files with the archives' usual extensions, so it is not committed: only its generator is.
+Writing the pack takes about three minutes on four cores. The generated folder holds files with the archives' usual extensions, so it is not committed: only its generator is.
 
 ## Provenance
 

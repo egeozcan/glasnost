@@ -1023,15 +1023,19 @@ fn loose(name: &str) -> bool {
 
 /// Writes the pack into a folder. Gives each file's name and size.
 pub fn write(dir: &Path) -> std::io::Result<Vec<(String, usize)>> {
+    save(&build(), dir)
+}
+
+/// Writes what [`build`] made into a folder.
+pub fn save(all: &Archives, dir: &Path) -> std::io::Result<Vec<(String, usize)>> {
     std::fs::create_dir_all(dir)?;
-    let all = build();
     let mut inner: Vec<(String, Vec<u8>)> = Vec::new();
     let mut out = Vec::new();
     let mut save = |name: &str, bytes: Vec<u8>| {
         out.push((name.to_owned(), bytes.len()));
         std::fs::write(dir.join(name), bytes)
     };
-    for (name, files) in &all {
+    for (name, files) in all {
         let bytes = mix(files);
         if loose(name) {
             save(name, bytes)?;

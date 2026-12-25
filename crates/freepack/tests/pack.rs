@@ -7,17 +7,24 @@ use std::sync::OnceLock;
 
 use glasnost_convert::{Import, ImportOptions, import, kinds::Kind};
 use glasnost_fmt::{csf::Csf, idx::Idx};
+use glasnost_freepack::pack::{Archives, build, save};
 use glasnost_freepack::{maps, speech, text};
 use glasnost_vfs::source::FileSource;
 use glasnost_vfs::theater::Theater;
 use glasnost_vfs::{GameOptions, MountOptions, PickedFile, Vfs};
+
+/// The pack, made once for all tests: it takes minutes.
+fn made() -> &'static Archives {
+    static MADE: OnceLock<Archives> = OnceLock::new();
+    MADE.get_or_init(build)
+}
 
 /// The pack, written once into the test's own folder.
 fn pack() -> &'static Path {
     static DIR: OnceLock<PathBuf> = OnceLock::new();
     DIR.get_or_init(|| {
         let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("free-pack");
-        glasnost_freepack::pack::write(&dir).unwrap();
+        save(made(), &dir).unwrap();
         dir
     })
 }
@@ -26,10 +33,10 @@ fn pack() -> &'static Path {
 fn files() -> &'static BTreeMap<String, Vec<u8>> {
     static FILES: OnceLock<BTreeMap<String, Vec<u8>>> = OnceLock::new();
     FILES.get_or_init(|| {
-        glasnost_freepack::pack::build()
-            .into_values()
+        made()
+            .values()
             .flatten()
-            .map(|(n, b)| (n.to_lowercase(), b))
+            .map(|(n, b)| (n.to_lowercase(), b.clone()))
             .collect()
     })
 }
