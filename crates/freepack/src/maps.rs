@@ -1,6 +1,9 @@
-//! The battlefields: eight generated maps, two to eight players, across
+//! The battlefields: generated maps, two to eight players, across
 //! the six theaters.
 
+mod atlas;
+
+use atlas::{Site::*, chart};
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
@@ -20,23 +23,34 @@ pub struct Plan {
     pub theater: Theater,
     /// Its width and height.
     pub size: (i32, i32),
+    design: Design,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Design {
+    Classic(Classic),
+    Atlas(atlas::Chart),
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Classic {
     /// One start of each group, as parts of the half width and height.
-    pub starts: &'static [(f32, f32)],
+    starts: &'static [(f32, f32)],
     /// Whether the map mirrors left to right as well as turning.
-    pub mirror: bool,
+    mirror: bool,
     /// Its water.
-    pub water: Water,
+    water: Water,
     /// How hilly it is, 0 to 1.
-    pub hills: f32,
+    hills: f32,
     /// How overgrown it is, 0 to 1.
-    pub woods: f32,
+    woods: f32,
     /// How built up it is, 0 to 1.
-    pub town: f32,
+    town: f32,
 }
 
 /// Where a map has water.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Water {
+enum Water {
     /// None.
     Dry,
     /// Scattered pools.
@@ -50,103 +64,280 @@ pub enum Water {
 }
 
 /// The maps.
-pub const MAPS: [Plan; 8] = [
+pub const MAPS: [Plan; 28] = [
     Plan {
         file: "fplock",
         name: "Lockwater",
         theater: Theater::Temperate,
         size: (62, 58),
-        starts: &[(-0.58, -0.34)],
-        mirror: false,
-        water: Water::River,
-        hills: 0.5,
-        woods: 0.6,
-        town: 0.1,
+        design: Design::Classic(Classic {
+            starts: &[(-0.58, -0.34)],
+            mirror: false,
+            water: Water::River,
+            hills: 0.5,
+            woods: 0.6,
+            town: 0.1,
+        }),
     },
     Plan {
         file: "fptwin",
         name: "Twin Dunes",
         theater: Theater::Desert,
         size: (58, 58),
-        starts: &[(0.05, -0.66)],
-        mirror: false,
-        water: Water::Pools,
-        hills: 0.7,
-        woods: 0.35,
-        town: 0.1,
+        design: Design::Classic(Classic {
+            starts: &[(0.05, -0.66)],
+            mirror: false,
+            water: Water::Pools,
+            hills: 0.7,
+            woods: 0.35,
+            town: 0.1,
+        }),
     },
     Plan {
         file: "fpfrost",
         name: "Frostmere",
         theater: Theater::Snow,
         size: (84, 78),
-        starts: &[(-0.62, -0.52)],
-        mirror: true,
-        water: Water::Lake,
-        hills: 0.4,
-        woods: 0.6,
-        town: 0.1,
+        design: Design::Classic(Classic {
+            starts: &[(-0.62, -0.52)],
+            mirror: true,
+            water: Water::Lake,
+            hills: 0.4,
+            woods: 0.6,
+            town: 0.1,
+        }),
     },
     Plan {
         file: "fpparish",
         name: "Parish Ring",
         theater: Theater::Urban,
         size: (80, 76),
-        starts: &[(-0.62, -0.52)],
-        mirror: true,
-        water: Water::Dry,
-        hills: 0.3,
-        woods: 0.35,
-        town: 0.8,
+        design: Design::Classic(Classic {
+            starts: &[(-0.62, -0.52)],
+            mirror: true,
+            water: Water::Dry,
+            hills: 0.3,
+            woods: 0.35,
+            town: 0.8,
+        }),
     },
     Plan {
         file: "fpbasin",
         name: "Quiet Basin",
         theater: Theater::Lunar,
         size: (80, 76),
-        starts: &[(-0.60, -0.54)],
-        mirror: true,
-        water: Water::Pools,
-        hills: 0.8,
-        woods: 0.3,
-        town: 0.0,
+        design: Design::Classic(Classic {
+            starts: &[(-0.60, -0.54)],
+            mirror: true,
+            water: Water::Pools,
+            hills: 0.8,
+            woods: 0.3,
+            town: 0.0,
+        }),
     },
     Plan {
         file: "fpmarket",
         name: "Salt Market",
         theater: Theater::Desert,
         size: (84, 80),
-        starts: &[(-0.62, -0.52)],
-        mirror: true,
-        water: Water::Coast,
-        hills: 0.4,
-        woods: 0.3,
-        town: 0.4,
+        design: Design::Classic(Classic {
+            starts: &[(-0.62, -0.52)],
+            mirror: true,
+            water: Water::Coast,
+            hills: 0.4,
+            woods: 0.3,
+            town: 0.4,
+        }),
     },
     Plan {
         file: "fprow",
         name: "Embassy Row",
         theater: Theater::NewUrban,
         size: (96, 90),
-        starts: &[(-0.55, -0.64), (-0.74, 0.0)],
-        mirror: true,
-        water: Water::Dry,
-        hills: 0.0,
-        woods: 0.35,
-        town: 1.0,
+        design: Design::Classic(Classic {
+            starts: &[(-0.55, -0.64), (-0.74, 0.0)],
+            mirror: true,
+            water: Water::Dry,
+            hills: 0.0,
+            woods: 0.35,
+            town: 1.0,
+        }),
     },
     Plan {
         file: "fpeight",
         name: "Eightfold Shore",
         theater: Theater::Temperate,
         size: (110, 104),
-        starts: &[(-0.32, -0.72), (-0.72, -0.28)],
-        mirror: true,
-        water: Water::Lake,
-        hills: 0.4,
-        woods: 0.6,
-        town: 0.2,
+        design: Design::Classic(Classic {
+            starts: &[(-0.32, -0.72), (-0.72, -0.28)],
+            mirror: true,
+            water: Water::Lake,
+            hills: 0.4,
+            woods: 0.6,
+            town: 0.2,
+        }),
     },
+    // Width, height, seats, distance from centre, bearing in degrees.
+    chart(
+        "fpweir",
+        "The Weir",
+        Theater::Temperate,
+        (86, 70),
+        (2, 34, 0.0),
+        Weir,
+    ),
+    chart(
+        "fpglass",
+        "Glassworks",
+        Theater::NewUrban,
+        (76, 76),
+        (2, 38, 45.0),
+        Glass,
+    ),
+    chart(
+        "fpmoth",
+        "Moth Wings",
+        Theater::Snow,
+        (86, 92),
+        (2, 36, 90.0),
+        Moth,
+    ),
+    chart(
+        "fpsun",
+        "Sun Dog",
+        Theater::Desert,
+        (90, 68),
+        (2, 36, 0.0),
+        Sun,
+    ),
+    chart(
+        "fpkite",
+        "Kite String",
+        Theater::Lunar,
+        (88, 88),
+        (3, 35, -90.0),
+        Kite,
+    ),
+    chart(
+        "fpdelta",
+        "Heron Delta",
+        Theater::Temperate,
+        (92, 92),
+        (3, 37, 9.0),
+        Delta,
+    ),
+    chart(
+        "fpgrid",
+        "Night Tram",
+        Theater::NewUrban,
+        (88, 88),
+        (4, 43, 45.0),
+        Tram,
+    ),
+    chart(
+        "fpclaw",
+        "Crab Pots",
+        Theater::Temperate,
+        (98, 98),
+        (4, 38, 0.0),
+        Crab,
+    ),
+    chart(
+        "fpfold",
+        "Paper Mountains",
+        Theater::Snow,
+        (86, 86),
+        (4, 42, 45.0),
+        Fold,
+    ),
+    chart(
+        "fptank",
+        "Tank Farm",
+        Theater::Desert,
+        (98, 98),
+        (4, 39, 0.0),
+        Tank,
+    ),
+    chart(
+        "fpstar",
+        "Evening Star",
+        Theater::Lunar,
+        (104, 104),
+        (5, 43, -90.0),
+        Star,
+    ),
+    chart(
+        "fpfan",
+        "Silk Fans",
+        Theater::Urban,
+        (106, 106),
+        (5, 45, 9.0),
+        Fan,
+    ),
+    chart(
+        "fphive",
+        "Honeycomb",
+        Theater::Desert,
+        (108, 108),
+        (6, 46, 29.0),
+        Hive,
+    ),
+    chart(
+        "fptune",
+        "Tuning Forks",
+        Theater::Snow,
+        (110, 110),
+        (6, 48, 30.0),
+        Fork,
+    ),
+    chart(
+        "fpring",
+        "Closing Time",
+        Theater::Urban,
+        (106, 106),
+        (6, 45, 0.0),
+        Bell,
+    ),
+    chart(
+        "fpleaf",
+        "Water Lilies",
+        Theater::Temperate,
+        (116, 116),
+        (7, 51, -90.0),
+        Lily,
+    ),
+    chart(
+        "fpgear",
+        "Escapement",
+        Theater::NewUrban,
+        (116, 116),
+        (7, 51, 0.0),
+        Gear,
+    ),
+    chart(
+        "fppier",
+        "Breakwater",
+        Theater::Urban,
+        (118, 118),
+        (8, 56, 22.5),
+        Pier,
+    ),
+    chart(
+        "fpnova",
+        "Redshift",
+        Theater::Lunar,
+        (120, 120),
+        (8, 56, 22.5),
+        Nova,
+    ),
+    chart(
+        "fpwind",
+        "Wind Rose",
+        Theater::Snow,
+        (120, 120),
+        (8, 56, 22.5),
+        Wind,
+    ),
 ];
 
 /// Levels at the corner points of the cells.
@@ -208,9 +399,13 @@ impl Plan {
         )
     }
 
+    fn mirrored(&self) -> bool {
+        matches!(self.design, Design::Classic(Classic { mirror: true, .. }))
+    }
+
     /// The places a place turns and mirrors into.
     fn group(&self, (a, b): (f32, f32)) -> Vec<(f32, f32)> {
-        let all = if self.mirror {
+        let all = if self.mirrored() {
             vec![(a, b), (-a, -b), (-a, b), (a, -b)]
         } else {
             vec![(a, b), (-a, -b)]
@@ -243,7 +438,7 @@ impl Plan {
     /// Grain that is the same at all the cells of a group.
     fn same(&self, x: i32, y: i32, k: i32) -> f32 {
         let (d, s) = (x - y, x + y - self.size.0 - self.size.1);
-        let (d, s) = if self.mirror {
+        let (d, s) = if self.mirrored() {
             (d.abs(), s.abs())
         } else {
             (d, s).max((-d, -s))
@@ -256,7 +451,7 @@ impl Plan {
         let mid = self.size.0 + self.size.1;
         let (d, s) = (x - y, x + y - mid);
         let mut out: Vec<(i32, i32)> = Vec::new();
-        let ways: &[(i32, i32)] = if self.mirror {
+        let ways: &[(i32, i32)] = if self.mirrored() {
             &[(1, 1), (-1, -1), (-1, 1), (1, -1)]
         } else {
             &[(1, 1), (-1, -1)]
@@ -271,7 +466,7 @@ impl Plan {
         out
     }
 
-    fn waters(&self, x: i32, y: i32, starts: &[(i32, i32)]) -> bool {
+    fn waters(&self, water: Water, x: i32, y: i32, starts: &[(i32, i32)]) -> bool {
         let (a, b) = self.place(x, y);
         let n = self.even(x, y, 7.0, 11) - 0.5;
         let near = starts
@@ -283,7 +478,7 @@ impl Plan {
         }
         // Coves and spits: a finer wave on every bank.
         let cove = self.even(x, y, 2.7, 13) - 0.5;
-        match self.water {
+        match water {
             Water::Dry => false,
             // Two waves over each other, so that no pool shows the grid
             // that either is drawn on.
@@ -307,11 +502,15 @@ impl Plan {
 
     /// Generates the battlefield.
     pub fn field(&self) -> Field {
+        let classic = match self.design {
+            Design::Atlas(chart) => return chart.field(*self),
+            Design::Classic(c) => c,
+        };
         let side = self.size.0 + self.size.1 + 2;
         let mut starts = Vec::new();
         // The first starts face each other.
         for k in 0..4 {
-            for s in self.starts {
+            for s in classic.starts {
                 if let Some(c) = self.twins(self.cell(*s)).get(k) {
                     starts.push(*c);
                 }
@@ -328,7 +527,7 @@ impl Plan {
         let mut wet = vec![false; n];
         for y in 0..side {
             for x in 0..side {
-                wet[at(x, y)] = self.waters(x, y, &starts);
+                wet[at(x, y)] = self.waters(classic.water, x, y, &starts);
             }
         }
         // The banks are worn smooth: no single cell juts out or bites in.
@@ -352,12 +551,12 @@ impl Plan {
         // Heights at the corners: terraces that keep off bases, water and
         // roads.
         let mut heights = vec![0u8; n];
-        let road = self.roads(&starts, side);
-        if self.hills > 0.0 {
+        let road = self.roads(&starts, side, classic.town);
+        if classic.hills > 0.0 {
             for y in 1..side - 1 {
                 for x in 1..side - 1 {
                     let v = self.even(x, y, 11.0, 21);
-                    let top = ((v - 0.62 + 0.14 * self.hills) * 26.0).clamp(0.0, 3.0) as u8;
+                    let top = ((v - 0.62 + 0.14 * classic.hills) * 26.0).clamp(0.0, 3.0) as u8;
                     heights[at(x, y)] = top;
                 }
             }
@@ -391,33 +590,21 @@ impl Plan {
             settle(&mut heights, side);
         }
 
-        let mut f = Field {
-            plan: *self,
-            starts: starts.clone(),
-            side,
-            heights,
-            wet,
-            ore: Vec::new(),
-            lodes: Vec::new(),
-            objects: Vec::new(),
-            houses: Vec::new(),
-            cars: Vec::new(),
-            people: Vec::new(),
-            ground: vec![Ground::Clear; n],
-            ends: Vec::new(),
-        };
+        let mut f = Field::empty(*self, starts);
+        f.heights = heights;
+        f.wet = wet;
         f.paint_ground(&road);
         f.road_ends();
-        f.place_ore();
-        f.place_town(&road);
-        f.place_woods(&road);
+        f.place_ore(classic.starts);
+        f.place_town(&road, classic.town);
+        f.place_woods(&road, classic.woods);
         f
     }
 
     /// The cells of the roads: from each start to the middle.
-    fn roads(&self, starts: &[(i32, i32)], side: i32) -> Vec<bool> {
+    fn roads(&self, starts: &[(i32, i32)], side: i32, town: f32) -> Vec<bool> {
         let mut out = vec![false; (side * side) as usize];
-        if self.town <= 0.0 {
+        if town <= 0.0 {
             return out;
         }
         let mid = self.cell((0.0, 0.0));
@@ -499,7 +686,12 @@ fn settle(h: &mut [u8], side: i32) {
 /// The hill cells that the maps of a theater need: slopes, then their feet.
 pub fn banks(th: Theater) -> Vec<Bank> {
     let mut all = BTreeSet::new();
-    for plan in MAPS.iter().filter(|p| p.theater == th) {
+    // Keep the original bank indices stable. New maps reuse these tiles
+    // and the standard ramps, so only the map archive needs replacing.
+    for plan in MAPS
+        .iter()
+        .filter(|p| p.theater == th && matches!(p.design, Design::Classic(_)))
+    {
         let f = plan.field();
         let shades = f.shades();
         for y in 0..f.side - 1 {
@@ -516,6 +708,26 @@ pub fn banks(th: Theater) -> Vec<Bank> {
 }
 
 impl Field {
+    fn empty(plan: Plan, starts: Vec<(i32, i32)>) -> Self {
+        let side = plan.size.0 + plan.size.1 + 2;
+        let n = (side * side) as usize;
+        Self {
+            plan,
+            starts,
+            side,
+            heights: vec![0; n],
+            wet: vec![false; n],
+            ore: Vec::new(),
+            lodes: Vec::new(),
+            objects: Vec::new(),
+            houses: Vec::new(),
+            cars: Vec::new(),
+            people: Vec::new(),
+            ground: vec![Ground::Clear; n],
+            ends: Vec::new(),
+        }
+    }
+
     fn at(&self, x: i32, y: i32) -> usize {
         (y * self.side + x) as usize
     }
@@ -691,12 +903,12 @@ impl Field {
         }
     }
 
-    fn place_ore(&mut self) {
+    fn place_ore(&mut self, starts: &[(f32, f32)]) {
         const ORE: u8 = 102;
         const GEMS: u8 = 27;
         let plan = self.plan;
         // Beside each base, turned toward the nearer edge of the map.
-        for s in plan.starts.iter().map(|p| plan.cell(*p)) {
+        for s in starts.iter().map(|p| plan.cell(*p)) {
             let (a, b) = plan.place(s.0, s.1);
             let mut best: Option<(i32, (i32, i32))> = None;
             for k in 0..24 {
@@ -758,7 +970,7 @@ impl Field {
             }
             let twins = plan.twins(c);
             // Where starts are not all twins, none may have a patch to itself.
-            let apart = if plan.starts.len() > 1 { 22 } else { 13 };
+            let apart = if starts.len() > 1 { 22 } else { 13 };
             let fit = |c: &(i32, i32)| {
                 ok(self, *c) && !self.near_start(c.0, c.1, apart) && self.inside(c.0, c.1)
             };
@@ -787,7 +999,7 @@ impl Field {
         })
     }
 
-    fn place_town(&mut self, road: &[bool]) {
+    fn place_town(&mut self, road: &[bool], town: f32) {
         let plan = self.plan;
         // The buildings worth capturing, in fair places.
         for (place, id) in [
@@ -842,7 +1054,7 @@ impl Field {
                 });
                 if beside
                     && !kinds.is_empty()
-                    && noise(x, y, 51) < 0.55 * plan.town
+                    && noise(x, y, 51) < 0.55 * town
                     && self.lot_beside_road(x, y)
                 {
                     self.houses.push((x, y, kinds[k % kinds.len()]));
@@ -857,7 +1069,7 @@ impl Field {
                             "CVLORRY"
                         },
                     ));
-                } else if beside && self.open(x, y) && noise(x, y, 54) < 0.05 * plan.town {
+                } else if beside && self.open(x, y) && noise(x, y, 54) < 0.05 * town {
                     self.people
                         .push((x, y, ["CVMAN", "CVWOMAN", "CVWORK"][k % 3]));
                 }
@@ -887,7 +1099,7 @@ impl Field {
             .any(|o| (o.0 - x).abs() < 4 && (o.1 - y).abs() < 4)
     }
 
-    fn place_woods(&mut self, road: &[bool]) {
+    fn place_woods(&mut self, road: &[bool], woods: f32) {
         let plan = self.plan;
         for y in 1..self.side - 2 {
             for x in 1..self.side - 2 {
@@ -912,7 +1124,7 @@ impl Field {
                 }
                 let v = plan.even(x, y, 6.0, 61);
                 let r = noise(x, y, 62);
-                let dense = ((v - 0.72 + 0.22 * plan.woods) * 4.0).clamp(0.0, 0.6);
+                let dense = ((v - 0.72 + 0.22 * woods) * 4.0).clamp(0.0, 0.6);
                 if r < dense + 0.008 {
                     let n =
                         (noise(x, y, 63) * terrain::PLANTS as f32) as usize % terrain::PLANTS + 1;
@@ -1284,13 +1496,26 @@ impl Field {
         let mut out = Vec::with_capacity((pw * ph * 3) as usize);
         for py in 0..ph {
             for px in 0..pw {
-                let (d, s) = (px - w, 2 * py + w + 1);
+                // On the staggered grid, sample the lower half-row to keep
+                // the entire top row inside the map. Preserve classic previews.
+                let atlas = matches!(self.plan.design, Design::Atlas(_));
+                let (d, s) = if atlas {
+                    ((px - w).max(1 - w), 2 * py + w + 2)
+                } else {
+                    (px - w, 2 * py + w + 1)
+                };
                 let (x, y) = ((s + d).div_euclid(2), (s - d).div_euclid(2));
                 let mut c = [0.0f32; 3];
                 if self.plan.legal(x, y) && x + 1 < self.side && y + 1 < self.side {
                     let at = self.corners(x, y);
                     c = if at.iter().any(|&i| self.wet[i]) {
                         [0.12, 0.30, 0.48]
+                    } else if atlas && self.ground[at[0]] == Ground::Pave {
+                        if th == Theater::Snow {
+                            [0.48, 0.42, 0.34]
+                        } else {
+                            [0.87, 0.82, 0.69]
+                        }
                     } else {
                         th.ground(self.ground[at[0]], 0.37, 0.61, 0)
                     };
