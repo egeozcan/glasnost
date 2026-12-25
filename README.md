@@ -6,7 +6,7 @@ It comes with its own computer opponent that plays all three sides, multiplayer 
 
 ## You need the original game
 
-Glasnost contains none of the game: no graphics, sounds, maps, rules or programs. You need your own installed copy of Yuri's Revenge.
+Glasnost contains none of the game: no graphics, sounds, maps, rules or programs. You need your own installed copy of Yuri's Revenge. Without one, you can play with our own [free pack](docs/free-pack.md), an original set of sides, units, sounds and maps that a program in this repository writes for you.
 
 You point Glasnost at your game folder, the one with the game's `.mix` archive files directly inside it. Glasnost reads those archives and nothing is uploaded anywhere. It never changes your game folder.
 

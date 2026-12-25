@@ -1,0 +1,23 @@
+[package]
+name = "glasnost-freepack"
+description = "Glasnost free pack: generates a complete, original set of game data in the game's file formats"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+glasnost-fmt.workspace = true
+glasnost-vfs.workspace = true
+glasnost-convert.workspace = true
+# The normal tables of the voxel models (S-0105).
+glasnost-render.workspace = true
+
+[dev-dependencies]
+glasnost-rules.workspace = true
+glasnost-sim.workspace = true
+pollster = "0.4"
+
+[lints]
+workspace = true

@@ -24,6 +24,7 @@ Rust stable (pinned in `rust-toolchain.toml`), one Cargo workspace. Package name
 | `platform-native` | `crates/platform-native` | M0 | Native binary `glasnost`; default feature `audio` (the device output) |
 | `platform-web` | `crates/platform-web` | M0 | wasm entry point |
 | `tools` | `crates/tools` | M0 fixtures, M1 local lane, M3 runner | `glasnost-fixtures`, `glasnost-local-lane`, `glasnost-headless`; later sync-diff |
+| `freepack` | `crates/freepack` | [free pack](free-pack.md) | `glasnost-freepack`: writes our own game data in the original formats; outside the simulation, so floats and threads are allowed |
 | `sim-gate` | `crates/sim-gate` | M3 | The determinism gate: per-tick state hashes of a synthetic replay, native and wasm32 |
 | `xtask` | `xtask` | M0 | Repository checks and build helpers (`cargo xtask help`) |
 

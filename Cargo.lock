@@ -1632,6 +1632,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "glasnost-freepack"
+version = "0.0.0"
+dependencies = [
+ "glasnost-convert",
+ "glasnost-fmt",
+ "glasnost-render",
+ "glasnost-rules",
+ "glasnost-sim",
+ "glasnost-vfs",
+ "pollster",
+]
+
+[[package]]
 name = "glasnost-headless-web"
 version = "0.0.0"
 dependencies = [
