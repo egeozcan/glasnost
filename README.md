@@ -12,7 +12,9 @@ You point Glasnost at your game folder, the one with the game's `.mix` archive f
 
 ## Play in your browser
 
-There is no hosted version yet, so you build the web version yourself and run it on your own computer. You need the same tools as for the desktop version: install Rust as described in [Play on your desktop](#play-on-your-desktop) and get the source code. Then, in the source folder:
+Open **<https://egeozcan.github.io/glasnost/>**. It plays our own [free pack](docs/free-pack.md) right away, with nothing to install or pick. The first visit downloads about 47 MB, and later visits only what changed. To play with your own copy of the game there, click **Game folder** on the main menu.
+
+You can also build the web version yourself and run it on your own computer. You need the same tools as for the desktop version: install Rust as described in [Play on your desktop](#play-on-your-desktop) and get the source code. Then, in the source folder:
 
 ```sh
 cargo install wasm-bindgen-cli --version 0.2.129 --locked   # once
@@ -190,7 +192,7 @@ When you report a bug, say what you did and what you expected. Also give the **b
 - The campaign is not playable.
 - You cannot save and load a game, and there is no replay viewer.
 - Windows and macOS desktop builds are untested.
-- There is no hosted web version, and the browser asks for your game folder on every visit.
+- The browser asks for your game folder on every visit.
 - There is no zoom.
 - Big late-game battles can stutter, especially in the browser.
 - Some things look or play differently from the original. The sidebar has our own layout, and some fights don't yet end the way they do in the original. We are still working on these.

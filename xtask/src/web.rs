@@ -8,9 +8,12 @@ use std::process::Command;
 
 use crate::workspace;
 
-const PACKAGE: &str = "glasnost-platform-web";
+pub const PACKAGE: &str = "glasnost-platform-web";
 const WASM_NAME: &str = "glasnost_platform_web.wasm";
-const TARGET: &str = "wasm32-unknown-unknown";
+pub const TARGET: &str = "wasm32-unknown-unknown";
+/// What `wasm-bindgen` makes of [`WASM_NAME`].
+pub const JS_NAME: &str = "glasnost_platform_web.js";
+pub const BOUND_WASM_NAME: &str = "glasnost_platform_web_bg.wasm";
 
 /// The `wasm-bindgen` version pinned in Cargo.lock.
 fn locked_wasm_bindgen(root: &Path) -> Result<String, String> {
@@ -43,13 +46,19 @@ fn check_cli(version: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn run_cmd(cmd: &mut Command) -> Result<(), String> {
+pub fn run_cmd(cmd: &mut Command) -> Result<(), String> {
     let status = cmd.status().map_err(|e| format!("{cmd:?}: {e}"))?;
     if status.success() {
         Ok(())
     } else {
         Err(format!("{cmd:?} failed with {status}"))
     }
+}
+
+/// Cargo's own target directory: `CARGO_TARGET_DIR` when set (relative to
+/// the workspace root, or absolute), else `target`.
+pub fn target_dir(root: &Path) -> PathBuf {
+    std::env::var_os("CARGO_TARGET_DIR").map_or_else(|| root.join("target"), |d| root.join(d))
 }
 
 /// Builds the demo. Returns the output directory.
@@ -69,11 +78,7 @@ pub fn build(release: bool) -> Result<PathBuf, String> {
     run_cmd(&mut build)?;
 
     let profile = if release { "release" } else { "debug" };
-    // Cargo's own target directory: `CARGO_TARGET_DIR` when set (relative
-    // to the workspace root, or absolute), else `target`.
-    let target_dir =
-        std::env::var_os("CARGO_TARGET_DIR").map_or_else(|| root.join("target"), |d| root.join(d));
-    let wasm = target_dir.join(TARGET).join(profile).join(WASM_NAME);
+    let wasm = target_dir(&root).join(TARGET).join(profile).join(WASM_NAME);
     let out = root.join("dist/web");
     let _ = std::fs::remove_dir_all(&out);
     std::fs::create_dir_all(&out).map_err(|e| e.to_string())?;
@@ -126,6 +131,7 @@ fn content_type(path: &Path) -> &'static str {
         Some("wasm") => "application/wasm",
         Some("css") => "text/css; charset=utf-8",
         Some("json") => "application/json",
+        Some("txt") => "text/plain; charset=utf-8",
         _ => "application/octet-stream",
     }
 }
