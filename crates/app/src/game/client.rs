@@ -1003,6 +1003,7 @@ impl Client {
             if self.shell.screen == Screen::Game
                 && let Some(s) = self.session.as_mut()
                 && s.play.watching()
+                && self.touches.starts_gesture(id)
             {
                 s.start_watch_touch(p, mods);
             }
@@ -1030,6 +1031,7 @@ impl Client {
             Some(Gesture::Pan(d)) => {
                 if self.shell.screen == Screen::Game
                     && let Some(s) = self.session.as_mut()
+                    && (!s.play.watching() || s.watch_drag_active())
                 {
                     s.pan(d);
                 }

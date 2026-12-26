@@ -1103,6 +1103,39 @@ fn watch_a_sidebar_swipe_does_not_zoom_at_the_mouse() {
     assert_eq!(session(&c).centre(), at);
 }
 
+// design: watch mode. Switching perspective while dragging the battlefield
+// retires the old drag. Adding a second contact cannot revive it.
+#[test]
+fn watch_a_drag_cannot_cancel_the_new_players_follow() {
+    use super::super::touch::Phase;
+    let mut c = client((800, 600), 100);
+    start_watch(&mut c);
+    while glasnost_sim::orders::blocked(session(&c).play.world()) {
+        session_mut(&mut c).step();
+    }
+    key(&mut c, Key::Char('1'));
+    let touch = |c: &mut Client, phase, id, x, t| {
+        c.touch(phase, id, Point::new(x, 245), t, Modifiers::default())
+    };
+    touch(&mut c, Phase::Start, 1, 200, 0);
+    touch(&mut c, Phase::Move, 1, 250, 20);
+    assert!(!profile(&c).following);
+    key(&mut c, Key::Char('2'));
+    let at = session(&c).centre();
+    touch(&mut c, Phase::Move, 1, 300, 40);
+    assert!(profile(&c).following);
+    touch(&mut c, Phase::Start, 2, 350, 60);
+    touch(&mut c, Phase::Move, 1, 320, 80);
+    touch(&mut c, Phase::End, 2, 350, 100);
+    touch(&mut c, Phase::End, 1, 320, 120);
+    assert!(profile(&c).following);
+    assert_eq!(session(&c).centre(), at);
+    touch(&mut c, Phase::Start, 1, 320, 160);
+    touch(&mut c, Phase::Move, 1, 240, 180);
+    touch(&mut c, Phase::End, 1, 240, 200);
+    assert!(!profile(&c).following);
+}
+
 // design: watch mode. A tap and a one-finger pan pass through the same
 // client paths as ordinary touch play. The pan retains the profile.
 #[test]

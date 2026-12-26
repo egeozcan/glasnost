@@ -78,6 +78,12 @@ impl Session {
         self.observer.touched = self.watch_press_target(p, mods);
     }
 
+    /// A profile change cancels a held drag as well as a tap. Otherwise
+    /// the next movement of the old finger would interrupt Follow.
+    pub(crate) fn watch_drag_active(&self) -> bool {
+        self.observer.touched == Some(Press::Game(HudHit::Map))
+    }
+
     pub(crate) fn watch_tap_matches(&mut self, p: Point, mods: Modifiers) -> bool {
         self.observer
             .touched

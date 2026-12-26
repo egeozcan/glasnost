@@ -187,6 +187,12 @@ impl Touches {
         self.contacts.iter().any(|c| c.down)
     }
 
+    /// A new contact owns the gesture only if no other finger is down.
+    /// A repeated ID starts over after a lost end event.
+    pub(super) fn starts_gesture(&self, id: u64) -> bool {
+        !self.contacts.iter().any(|c| c.down && c.id != id)
+    }
+
     /// Ignore the rest of a gesture while keeping emulated mouse events
     /// quiet until the fingers have actually lifted.
     pub(super) fn discard_gesture(&mut self) {
@@ -230,10 +236,10 @@ impl Touches {
     }
 
     fn start(&mut self, id: u64, p: Point, now_ms: i64, region: Region) {
-        // A stale contact of the same id (a lost end) starts over.
-        self.contacts.retain(|c| c.id != id);
-        if !self.active() {
+        if self.starts_gesture(id) {
             self.contacts.clear();
+        } else {
+            self.contacts.retain(|c| c.id != id);
         }
         self.contacts.push(Contact {
             id,
