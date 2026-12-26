@@ -9,6 +9,7 @@ use glasnost_num::{F64, Rounding, trig};
 use serde::{Deserialize, Serialize};
 
 use crate::cells::position;
+use crate::drive::clearance;
 use crate::occupancy::{self, Outcome};
 use crate::path::{self, Mode, Search};
 use crate::regions::STEPS;
@@ -16,7 +17,7 @@ use crate::rules::{Behaviour, Kind, Locomotor};
 use crate::scatter;
 use crate::teleport::{DECK_HEIGHT, reservation_layer};
 use crate::trace;
-use crate::world::{Layer, ObjectId, Pos, Target, World};
+use crate::world::{Layer, Object, ObjectId, Pos, Target, World};
 
 /// A walking unit's locomotor state.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -885,7 +886,6 @@ pub fn cell_destination_height(w: &World, id: ObjectId, c: CellXY) -> i32 {
 /// The walker's asking tick (S-0209 claims 6 to 10). `first`: the first ask
 /// of the tick.
 fn ask(w: &mut World, id: ObjectId, first: bool) {
-    let t = w.tick;
     let Some(o) = w.obj(id) else { return };
     let Some(&d) = o.path.steps.first() else {
         return;
@@ -893,11 +893,6 @@ fn ask(w: &mut World, id: ObjectId, first: bool) {
     let here = o.pos.cell();
     // The walker as it asks, which the outcomes read.
     let owner = o.owner;
-    let blocked_since = o
-        .path
-        .blocked_since
-        .filter(|_| o.path.blocked_for == o.dest);
-    let retry_at = o.path.retry_at;
     let (dx, dy) = STEPS[usize::from(d % 8)]; // spec: S-0212 Terms (step directions 0 to 7)
     let next = CellXY::new(here.x + dx, here.y + dy);
     let reference = occupancy::reference_level(w, id);
@@ -906,7 +901,7 @@ fn ask(w: &mut World, id: ObjectId, first: bool) {
     match outcome {
         Outcome::Clear => {
             // spec: S-0520 claim 6 (a walking mover collects the crate of the cell it commits to, before it arrives; a successful unit crate blocks the step and clears its movement target)
-            if crate::crates::pickup(w, id, next) {
+            if w.rules().quirks.crossing_tracks_unchecked && crate::crates::pickup(w, id, next) {
                 if let Some(ob) = w.obj_mut(id) {
                     ob.path.steps.clear();
                 }
@@ -971,37 +966,53 @@ fn ask(w: &mut World, id: ObjectId, first: bool) {
                 crate::process::gate_met(w, gate);
             }
         }
-        Outcome::MovingBlocker => {
-            // spec: S-0209 claim 10 (wait; start the blockage delay on the first such tick; r60: a new destination, by an order, a scatter or any other rule, starts it afresh at the first moving-blocker answer after it; r76: so does every assignment of the destination it already has, path::destination_changed)
-            let since = blocked_since.unwrap_or(t);
-            if let Some(ob) = w.obj_mut(id) {
-                ob.path.blocked_since = Some(since);
-                ob.path.blocked_for = ob.dest;
-            }
-            let waiting = path::delay_runs(w, id);
-            trace::record(w, id, || trace::What::Blocked {
-                since,
-                waiting_until: waiting.then_some(retry_at),
-            });
-            // spec: S-0212 claim 21 (r97: the re-path waits for a running delay, which a destination changed to a different one or cleared has ended for the walk locomotor)
-            if !path::waits(w, id) {
-                let delay = w.rules().general.blockage_delay;
-                // spec: S-0209 claim 10 (re-path when the retry timer allows; avoid blockers once the delay has run out)
-                let mode = if t.wrapping_sub(since) >= delay {
-                    Mode::Avoid
-                } else {
-                    Mode::Blocked
-                };
-                let res = path::compute(w, id, mode);
-                // spec: S-0212 claim 21 (walker: after a re-path for a moving blocker the delay R starts again, unless the failure clears the destination, path::failed)
-                let r = w.rules().general.retry_delay;
-                if let Some(ob) = w.obj_mut(id) {
-                    path::start_delay(ob, t, r);
-                }
-                if !matches!(res, Search::Found) {
-                    path::failed(w, id, res, true);
-                }
-            }
+        Outcome::MovingBlocker => blocked(w, id, false),
+    }
+}
+
+/// A walker can wait for a crossing to clear while keeping its route.
+/// A prolonged wait follows the same retry rules as a moving blocker.
+fn blocked(w: &mut World, id: ObjectId, crossing: bool) {
+    let t = w.tick;
+    let Some(o) = w.obj(id) else { return };
+    let blocked_since = o
+        .path
+        .blocked_since
+        .filter(|_| o.path.blocked_for == o.dest);
+    let retry_at = o.path.retry_at;
+    // spec: S-0209 claim 10 (wait; start the blockage delay on the first such tick; r60: a new destination, by an order, a scatter or any other rule, starts it afresh at the first moving-blocker answer after it; r76: so does every assignment of the destination it already has, path::destination_changed)
+    let since = blocked_since.unwrap_or(t);
+    if let Some(ob) = w.obj_mut(id) {
+        ob.path.blocked_since = Some(since);
+        ob.path.blocked_for = ob.dest;
+    }
+    // design: C7-P7, S-0209 claim 10. Let the committed step finish
+    // before searching again. A standing unit may require a detour.
+    if crossing && t.wrapping_sub(since) < w.rules().general.blockage_delay {
+        return;
+    }
+    let waiting = path::delay_runs(w, id);
+    trace::record(w, id, || trace::What::Blocked {
+        since,
+        waiting_until: waiting.then_some(retry_at),
+    });
+    // spec: S-0212 claim 21 (r97: the re-path waits for a running delay, which a destination changed to a different one or cleared has ended for the walk locomotor)
+    if !path::waits(w, id) {
+        let delay = w.rules().general.blockage_delay;
+        // spec: S-0209 claim 10 (re-path when the retry timer allows; avoid blockers once the delay has run out)
+        let mode = if t.wrapping_sub(since) >= delay {
+            Mode::Avoid
+        } else {
+            Mode::Blocked
+        };
+        let res = path::compute(w, id, mode);
+        // spec: S-0212 claim 21 (walker: after a re-path for a moving blocker the delay R starts again, unless the failure clears the destination, path::failed)
+        let r = w.rules().general.retry_delay;
+        if let Some(ob) = w.obj_mut(id) {
+            path::start_delay(ob, t, r);
+        }
+        if !matches!(res, Search::Found) {
+            path::failed(w, id, res, true);
         }
     }
 }
@@ -1106,6 +1117,82 @@ pub(crate) fn mission_target_in(w: &World, id: ObjectId, c: CellXY) -> bool {
     }
 }
 
+/// Special entries deliberately share their target's position.
+fn ignores_occupants(w: &World, id: ObjectId, next: CellXY) -> bool {
+    // spec: S-0208 claim 4 and S-0209 Terms (objects on the layer of the ask)
+    mission_target_in(w, id, next)
+        || crate::econ::slaves::master_of(w, id).is_some_and(|m| {
+            let reference = occupancy::reference_level(w, id);
+            let (objects, _) = occupancy::layers_for(w, next, reference);
+            crate::econ::slaves::unloading_cell(w, m) == Some(next)
+                && w.cells.list(next, objects).contains(&m)
+        })
+}
+
+fn point_in(cell: CellXY, slot: u8) -> Pos {
+    let (u, v) = standing_point(slot);
+    Pos::new(256 * cell.x + u, 256 * cell.y + v, 0) // spec: S-0208 table P
+}
+
+/// During a re-path, test all three approaches from the actual position
+/// without choosing a slot or drawing from the scenario stream.
+pub(crate) fn no_clear_approach(w: &World, id: ObjectId, next: CellXY, surface: Layer) -> bool {
+    let Some(o) = w.obj(id) else { return false };
+    if o.walk.is_none() || ignores_occupants(w, id, next) {
+        return false;
+    }
+    // design: C7-P7, S-0208 table O. An occupied slot off to the side
+    // can block the straight line to every free slot in the next cell.
+    let Some(rec) = w.cells.occ(next, surface) else {
+        return true;
+    };
+    position::SIDES.into_iter().all(|slot| {
+        rec.taken(slot) || clearance::walk_blocker(w, o, point_in(next, slot)).is_some()
+    })
+}
+
+/// Pick a reachable walking position without another random draw.
+/// Keep the requested side if possible, then try the usual alternatives.
+fn clear_position(
+    w: &World,
+    o: &Object,
+    next: CellXY,
+    layer: Layer,
+    p: u8,
+) -> Option<(CellXY, Layer, u8)> {
+    // design: C7-P7, S-0208 table O. A free position may still lie
+    // across another unit's step.
+    let Some(peer) = clearance::walk_blocker(w, o, point_in(next, p)) else {
+        return Some((next, layer, p));
+    };
+    let rec = w.cells.occ(next, layer)?;
+    for &slot in row_for(p, 0) {
+        if !rec.taken(slot) && clearance::walk_blocker(w, o, point_in(next, slot)).is_none() {
+            return Some((next, layer, slot));
+        }
+    }
+    // design: C7-P7, S-0208 table P. If a standing unit obstructs every
+    // approach, a short step within our cell can open a way around it.
+    // Check both legs before moving. Leave entry and docking alone.
+    if o.beh.seen() != Some(Behaviour::Move) || o.contact.is_some() || w.obj(peer)?.dest.is_some() {
+        return None;
+    }
+    let here = o.pos.cell();
+    let current = w.cells.occ(here, o.layer)?;
+    for slot in position::SIDES {
+        let via = point_in(here, slot);
+        if !current.taken(slot)
+            && clearance::walk_blocker(w, o, via).is_none()
+            && position::SIDES.into_iter().any(|to| {
+                !rec.taken(to) && clearance::foot_path(w, o, via, point_in(next, to)).is_none()
+            })
+        {
+            return Some((here, o.layer, slot));
+        }
+    }
+    None
+}
+
 /// Chooses the walking target in the next cell (S-0208 claims 3 and 4).
 /// Returns whether a target was chosen.
 fn choose_target(w: &mut World, id: ObjectId, d: u8, next: CellXY) -> bool {
@@ -1120,15 +1207,7 @@ fn choose_target(w: &mut World, id: ObjectId, d: u8, next: CellXY) -> bool {
     // spec: S-0208 claim 3 (the desired point: the current position moved by one cell step)
     let desired = (o_pos.x + 256 * dx, o_pos.y + 256 * dy);
     let class = position_class(desired.0.rem_euclid(256), desired.1.rem_euclid(256), true); // spec: S-0204 claim 2 (the position within the cell)
-    let mission = mission_target_in(w, id, next);
-    // spec: S-0209 Terms (cell layer that counts for a walker's ask: its own height level, plus 4 while on a bridge deck; deck objects past a difference of 1, the deck record at exactly 4 above)
-    let reference = occupancy::reference_level(w, id);
-    let (objects, _) = occupancy::layers_for(w, next, reference);
-    // spec: S-0208 claim 4 (an enslaved unit in its master's unloading cell while the master is there)
-    let at_master = crate::econ::slaves::master_of(w, id).is_some_and(|m| {
-        crate::econ::slaves::unloading_cell(w, m) == Some(next)
-            && w.cells.list(next, objects).contains(&m)
-    });
+    let ignore = ignores_occupants(w, id, next);
     // spec: S-0208 claim 3 and S-0209 claim 15 (the selected surface: deck exactly when the asked cell carries a high bridge and z > F + 312, F the terrain surface at the desired point; independent of the entry check's record and the walker's layer)
     let high = w.cells.idx(next).is_some_and(|i| w.cells.deck[i]);
     let surface = if high && o_pos.z > w.surface_at(desired.0, desired.1) + DECK_CHOICE {
@@ -1137,14 +1216,38 @@ fn choose_target(w: &mut World, id: ObjectId, d: u8, next: CellXY) -> bool {
         Layer::Ground
     };
     // spec: S-0208 claim 3 (the occupancy record of the selected surface) and claim 4 (the mission target's cell, or the master's unloading cell: occupants ignored, no draw)
-    let pos = choose_position(w, next, surface, class, mission || at_master);
+    let pos = choose_position(w, next, surface, class, ignore);
     let Some(p) = pos else { return false };
+    // design: C7-P7, S-0208 claims 3 and 4. Entry and unloading may
+    // deliberately share a position. A wait keeps the path and old mark.
+    let (next, surface, p) = if q.crossing_tracks_unchecked || ignore {
+        (next, surface, p)
+    } else {
+        let Some(o) = w.obj(id) else { return false };
+        let Some(position) = clear_position(w, o, next, surface, p) else {
+            blocked(w, id, true);
+            return false;
+        };
+        position
+    };
+    // design: C7-P7, S-0520 claim 6. A step within this cell leaves
+    // both the next path step and any crate in that cell untouched.
+    let advances = next != o_pos.cell();
+    if !q.crossing_tracks_unchecked && advances && crate::crates::pickup(w, id, next) {
+        if let Some(ob) = w.obj_mut(id) {
+            ob.path.steps.clear();
+        }
+        return false;
+    }
     let (u, v) = standing_point(p);
-    let (x, y) = (256 * next.x + u, 256 * next.y + v); // spec: S-0208 table P (a standing position within the cell)
+    let mut target = point_in(next, p);
     // spec: S-0208 claim 1 and S-0209 claim 15 (the walking target lies at H, H + 416 in deck mode)
-    let deck = surface == Layer::Deck;
-    let z = w.surface_at(x, y) + if deck { DECK_HEIGHT } else { 0 };
-    let target = Pos::new(x, y, z);
+    target.z = w.surface_at(target.x, target.y)
+        + if surface == Layer::Deck {
+            DECK_HEIGHT
+        } else {
+            0
+        };
     // spec: S-0208 claim 3 and S-0209 claim 15 (the old mark is cleared by the former walking target's position and height, or the walker's actual ones without a target; not by the new surface or layer)
     let oq = crate::objects::occ_quirks(w);
     let old = walk_target.unwrap_or(o_pos);
@@ -1156,7 +1259,9 @@ fn choose_target(w: &mut World, id: ObjectId, d: u8, next: CellXY) -> bool {
         w.cells.mark_infantry(next, surface, mark, id, h);
     }
     if let Some(ob) = w.obj_mut(id) {
-        ob.path.steps.remove(0);
+        if advances {
+            ob.path.steps.remove(0);
+        }
         if let Some(s) = ob.walk.as_mut() {
             s.target = Some(target);
             s.standing = p;

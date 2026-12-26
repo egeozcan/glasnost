@@ -275,6 +275,46 @@ fn centre_class_takes_the_first_free_of_its_row() {
     }
 }
 
+// spec: S-0208 claims 3 and 5, S-0209 claim 1.
+// design: C7-P7. A guard on the near corner blocks both direct lines.
+// Walk to the other side of the current cell before entering the next.
+#[test]
+fn a_short_side_step_keeps_the_path_and_reserves_only_its_own_position() {
+    use glasnost_rules::layers::Layers;
+    let mut s = scene();
+    s.ruleset.globals.quirks = Layers::PLAY_FIXES
+        .apply_quirks(s.ruleset.globals.quirks)
+        .unwrap();
+    let (here, goal) = (cell(0, 0), cell(1, -1));
+    s.place_infantry(0, "TESTMAN", here, i32::from(position::LEFT));
+    s.place_infantry(0, "TESTMAN", goal, i32::from(position::LEFT));
+    let mut w = s.build();
+    open_orders(&mut w);
+    let ids = men(&w);
+    let (mover, guard) = (ids[0], ids[1]);
+    let guard_pos = pos(&w, guard);
+    order_move(&mut w, mover, goal);
+    let mut stepped_aside = false;
+    for _ in 0..200 {
+        tick::step(&mut w);
+        assert_eq!(pos(&w, guard), guard_pos);
+        if walk_target(&w, mover).is_some_and(|p| p.cell() == here) {
+            stepped_aside = true;
+            let o = w.obj(mover).unwrap();
+            assert_eq!(o.path.steps.len(), 1);
+            let local = w.cells.occ(here, o.layer).unwrap();
+            assert!(local.taken(position::BOTTOM));
+            assert!(!local.taken(position::LEFT));
+            let next = w.cells.occ(goal, o.layer).unwrap();
+            assert!(next.taken(position::LEFT));
+            assert!(!next.taken(position::BOTTOM));
+        }
+    }
+    assert!(stepped_aside);
+    assert_eq!(pos(&w, mover).cell(), goal);
+    assert!(w.obj(mover).unwrap().dest.is_none());
+}
+
 // spec: S-0208 claim 5 (sub-cell values 0 to 4 name the table P positions; 1 counts as the centre)
 #[test]
 fn pre_placed_sub_cell_values() {
@@ -356,6 +396,40 @@ fn arrival_threshold_is_17_leptons() {
     assert_eq!(steps(&t).len(), 15);
     let arrive = t.iter().find(|k| k.had_target && !k.has_target).unwrap();
     assert_eq!(arrive.after.x - arrive.before.x, 1);
+}
+
+// spec: S-0208 claims 6 and 14, Edge cases. Both speeds can leave a
+// walker looping forever while the destination is one cell away.
+#[test]
+fn play_fixes_finish_both_a_rounded_step_and_an_overshoot() {
+    use glasnost_rules::layers::Layers;
+    for (speed, goal) in [(1, cell(1, 1)), (60, cell(1, 0))] {
+        for layer in [Layers::REFERENCE, Layers::PLAY_FIXES] {
+            let mut s = scene();
+            s.ruleset.globals.quirks = layer.apply_quirks(s.ruleset.globals.quirks).unwrap();
+            s.ruleset.sim.infantry.get_mut("TESTMAN").unwrap().speed = Some(speed);
+            s.place_infantry(0, "TESTMAN", cell(0, 0), 0);
+            let mut w = s.build();
+            let id = men(&w)[0];
+            if speed == 1 {
+                let mode = w.rules().mode;
+                w.obj_mut(id).unwrap().speed_bonus =
+                    F64::from_i64(1, mode).div(F64::from_i64(2, mode), mode);
+                assert_eq!(walk::walking_speed(&w, id), 1);
+            }
+            open_orders(&mut w);
+            order_move(&mut w, id, goal);
+            // From the centre to a far corner of an adjacent cell can
+            // take more than 300 steps at one lepton per axis.
+            for _ in 0..400 {
+                tick::step(&mut w);
+            }
+            let arrived = pos(&w, id).cell() == goal
+                && walk_target(&w, id).is_none()
+                && w.obj(id).unwrap().dest.is_none();
+            assert_eq!(arrived, layer == Layers::PLAY_FIXES, "speed {speed}");
+        }
+    }
 }
 
 // spec: S-0208 claim 7 (base speed times the country factor times the speed multiplier, read on every step)

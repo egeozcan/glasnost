@@ -596,6 +596,7 @@ fn counted_search(
         let passive = u.passive && o.kind == Kind::Vehicle;
         let from = req.from;
         let to = req.to;
+        let check_exit = crate::drive::clearance::check_exits(w, req.unit, from, req.mode);
         let (from_layer, start_level) = start_pair(w, req.unit, from);
         // spec: S-0212 claim 7 (the destination pair: a bridge cell's deck for every unit that is not an aircraft, else the ground)
         let to_layer = if is_bridge(w, to) && o.kind != Kind::Aircraft {
@@ -741,7 +742,21 @@ fn counted_search(
                 let v = sc.outcome(ni, d, || {
                     step_outcome_of(w, &mover, next.cell, c, here_level)
                 });
-                if v == Outcome::Blocked {
+                // design: C7-P7, S-0209 claim 10. After a prolonged wait
+                // route around an obstructed first step and corners
+                // a parked unit would block later on the detour.
+                if check_exit
+                    && ((next.cell == from && v == Outcome::MovingBlocker)
+                        || (v == Outcome::Clear
+                            && crate::drive::clearance::blocked_detour(
+                                w, req.unit, next.cell, d as u8, c, cl,
+                            )))
+                {
+                    continue;
+                }
+                // design: C7-P7. A detour cannot go through an idle
+                // guard. Approach from a neighbour for a blocked goal.
+                if v == Outcome::Blocked || (check_exit && v == Outcome::StationaryFriendly) {
                     // spec: S-0212 claim 15 (a blocked destination is approached from a neighbour whose search layer is within 1 level of the destination's; not for passive vehicles)
                     if c == to && !passive && (here_level - to_level).abs() <= 1 {
                         if next.cell == from {
@@ -774,8 +789,16 @@ fn counted_search(
                 if c == to && outside_corridor(w, corr, &mut sc, c, cl) {
                     continue;
                 }
-                // spec: S-0212 F1 (c = trunc₂₄(b × τ + ε(d)); τ = 4 on a congestion mark)
-                let tau = if req.congested.contains(&c) { 4 } else { 1 };
+                // design: C7-P7, S-0212 claim 19. A reachable standing
+                // position is usable even if another position in the
+                // cell is occupied. Prefer it to circling the group.
+                let open_exit = check_exit && next.cell == from && v == Outcome::Clear;
+                // spec: S-0212 F1 (c = trunc₂₄(b × τ + ε(d)), τ = 4 on a congestion mark)
+                let tau = if !open_exit && req.congested.contains(&c) {
+                    4
+                } else {
+                    1
+                };
                 let b = base_cost(w, req, v, c, cl, train) * tau;
                 let cost = if b == 1 {
                     unit_cost[d]
@@ -2823,7 +2846,6 @@ fn give_way(w: &mut World, id: ObjectId, ring: &BTreeMap<ObjectId, CellXY>) -> O
     let mut reserved: BTreeSet<CellXY> = BTreeSet::new();
     let mut gives = false;
     let mut any = false;
-    let t = w.tick;
     for &y in &yielders {
         let Some(refuge) = refuge(w, y, &lane, &walls, &reserved) else {
             continue;
@@ -2831,26 +2853,31 @@ fn give_way(w: &mut World, id: ObjectId, ring: &BTreeMap<ObjectId, CellXY>) -> O
         reserved.insert(refuge);
         let Some(o) = w.obj(y) else { continue };
         let Some(resume) = o.dest else { continue };
-        if let Some(ob) = w.obj_mut(y) {
-            ob.path.yielding = Some(Yield {
-                resume,
-                to: winners.clone(),
-                since: t,
-            });
-            // design: C7-P5 yield (a unit that gives way is no longer stalled and searches for its free cell at once)
-            ob.path.blocked_since = None;
-            ob.path.steps.clear();
-            ob.path.retry_at = t;
-        }
-        crate::econ::assign_destination(w, y, Some(Target::Cell(refuge)));
-        crate::trace::record(w, y, || crate::trace::What::GaveWay {
-            refuge,
-            to: winners.first().copied(),
-        });
+        start_yield(w, y, resume, refuge, &winners);
         gives |= y == id;
         any = true;
     }
     any.then_some(gives)
+}
+
+fn start_yield(w: &mut World, id: ObjectId, resume: Target, refuge: CellXY, to: &[ObjectId]) {
+    let t = w.tick;
+    if let Some(ob) = w.obj_mut(id) {
+        ob.path.yielding = Some(Yield {
+            resume,
+            to: to.to_vec(),
+            since: t,
+        });
+        // design: C7-P5 yield (a unit that gives way is no longer stalled and searches for its free cell at once)
+        ob.path.blocked_since = None;
+        ob.path.steps.clear();
+        ob.path.retry_at = t;
+    }
+    crate::econ::assign_destination(w, id, Some(Target::Cell(refuge)));
+    crate::trace::record(w, id, || crate::trace::What::GaveWay {
+        refuge,
+        to: to.first().copied(),
+    });
 }
 
 /// The free cell a unit `y` giving way goes to (our design, C7 part 5,
@@ -3264,6 +3291,7 @@ fn compute_once(w: &mut World, id: ObjectId, mode: Mode, start: Option<CellXY>) 
         Vec::new()
     };
     // The height level of the start pair (S-0212 claim 7).
+    let check_exit = crate::drive::clearance::check_exits(w, id, from, mode);
     let reference = start_pair(w, id, from).1;
     let mode = r.mode;
     // trunc₅₃(t × k) for the threat value t of cell `c` (S-0212 F7): the
@@ -3287,6 +3315,9 @@ fn compute_once(w: &mut World, id: ObjectId, mode: Mode, start: Option<CellXY>) 
             let n = CellXY::new(prev.x + sx, prev.y + sy);
             // spec: S-0212 claims 17 and 18 (every cell entered clear and without a congestion mark)
             if step_outcome(w, id, prev, n, lvl) != Outcome::Clear
+                // design: C7-P7. Shortening must keep the same clearance tests.
+                || (check_exit
+                    && crate::drive::clearance::blocked_detour(w, id, prev, d, n, candidate_layer(w, lvl, n)))
                 || congested.contains(&n)
                 || excluded.contains(&n)
                 || !threat_ok(n)
@@ -3522,6 +3553,77 @@ fn search_gives_up(w: &World, id: ObjectId) -> bool {
     !near || off_deck
 }
 
+enum CloseDrive {
+    Retry,
+    Settle,
+    Yield {
+        resume: Target,
+        cell: CellXY,
+        peer: ObjectId,
+    },
+}
+
+// design: C7-P7, S-0207 claims 15, 30 and 31, S-0212 claims 22 and 23.
+// Only an ordinary cell order can finish nearby. Keep the retry for
+// contacts, approaches, attack targets and units already giving way.
+fn close_drive(w: &World, o: &crate::world::Object) -> CloseDrive {
+    let plain = |p: &crate::world::Object| {
+        p.drive.is_some()
+            && p.path.yielding.is_none()
+            && p.contact.is_none()
+            && p.target.is_none()
+            && p.beh.queued.is_none()
+            && p.queued_dests.is_empty()
+    };
+    let Some(Target::Cell(goal)) = o.dest else {
+        return CloseDrive::Retry;
+    };
+    if !plain(o) || !crate::drive::give_up_test(w, o.id, true) {
+        return CloseDrive::Retry;
+    }
+    // A guard sent aside by scatter loses its point on failure. Guard
+    // never reinstalls the point, leaving a permanent moving blocker.
+    if o.beh.current == Some(Behaviour::Guard) {
+        return CloseDrive::Settle;
+    }
+    if o.beh.current != Some(Behaviour::Move) || !stalled(w, o) {
+        return CloseDrive::Retry;
+    }
+    // In a direct exchange the other unit is standing on the destination
+    // itself. No detour avoids it. Only one of the pair needs to give way.
+    let here = o.pos.cell();
+    for &id in w.cells.list(goal, o.layer) {
+        let Some(p) = w.obj(id) else { continue };
+        if id >= o.id
+            || !w.allied(o.owner, p.owner)
+            || !plain(p)
+            || !stalled(w, p)
+            || p.beh.current != Some(Behaviour::Move)
+            || p.dest != Some(Target::Cell(here))
+        {
+            continue;
+        }
+        let lane = BTreeSet::from([here, goal]);
+        if !w.rules().quirks.deadlock_no_yield
+            && let Some(cell) = refuge(w, o.id, &lane, &lane, &BTreeSet::new())
+        {
+            return CloseDrive::Yield {
+                resume: Target::Cell(goal),
+                cell,
+                peer: id,
+            };
+        }
+        // A pocket with no free exit can still settle close enough.
+        if o.path
+            .blocked_since
+            .is_some_and(|t| w.tick.wrapping_sub(t) >= HOLD_FIRST)
+        {
+            return CloseDrive::Settle;
+        }
+    }
+    CloseDrive::Retry
+}
+
 /// What follows a failed path computation (S-0212 claims 21 and 23).
 /// `repath`: the computation was a re-path for a blocked step.
 pub fn failed(w: &mut World, id: ObjectId, res: Search, repath: bool) {
@@ -3567,7 +3669,19 @@ pub fn failed(w: &mut World, id: ObjectId, res: Search, repath: bool) {
             };
             let gives_up = search_gives_up(w, id);
             // spec: S-0208 claim 25 (r68; r75: for every kind of destination, a cell, an object, or none with a kept locomotor destination; a walker's failed fresh search past the gate, not a re-path of S-0209 claim 10, clears the destination near its locomotor destination)
-            let near_clear = walker && !repath && crate::walk::cleared_near_point(w, id);
+            let mut near_clear = walker && !repath && crate::walk::cleared_near_point(w, id);
+            // design: C7-P7. Resolve a failed last step before losing its point.
+            if driving_fresh && !gives_up && !r.quirks.crossing_tracks_unchecked {
+                match close_drive(w, &o) {
+                    CloseDrive::Retry => {}
+                    CloseDrive::Settle => near_clear = true,
+                    CloseDrive::Yield { resume, cell, peer } => {
+                        crate::drive::clear_after_failure(w, id);
+                        start_yield(w, id, resume, cell, &[peer]);
+                        return;
+                    }
+                }
+            }
             // spec: S-0208 claim 25 (r68; r75 for every kind of destination: where S-0212 claim 23's third row keeps the destination after a fresh search, the walker has no locomotor destination from then on; the effect is the walk locomotor's)
             let point_lost = walker
                 && !repath

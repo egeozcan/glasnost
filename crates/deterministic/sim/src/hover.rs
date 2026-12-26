@@ -710,13 +710,6 @@ fn travel_turn(w: &mut World, id: ObjectId, u: &UnitRules) {
         Choice::Refused { gave_up } => gave_up,
     };
     if travels && d > 0 {
-        let s = state(w, id);
-        if s.as_ref().is_some_and(|s| s.between && s.point.is_some()) {
-            // spec: S-0503 claim 13 (the positive advance with a heading point ends the between-steps state: the flag at the actual position is cleared before the position moves, even if it stays in that cell)
-            let at = w.obj(id).map_or(pos, |x| x.pos);
-            unmark(w, id, at);
-            with(w, id, |s| s.between = false);
-        }
         travel(w, id, d);
     }
     aim_body(w, id, u);
@@ -984,10 +977,14 @@ fn step_check(w: &mut World, id: ObjectId, repeated: bool) -> Choice {
     let here = o.pos.cell();
     let cell = drive::neighbour(here, d);
     // spec: S-0503 claim 5 and S-0520 claim 6 (a crate in that cell is collected when the cell is chosen, before the check; a successful unit crate blocks the step and clears its movement target)
-    if collect_crate(w, id, cell) {
-        if let Some(ob) = w.obj_mut(id) {
-            ob.path.steps.clear();
+    let take_crate = |w: &mut World| {
+        if collect_crate(w, id, cell) {
+            drive::discard_path(w, id);
+            return true;
         }
+        false
+    };
+    if r.quirks.crossing_tracks_unchecked && take_crate(w) {
         return Choice::NoPoint;
     }
     let reference = occupancy::reference_level(w, id);
@@ -1008,6 +1005,19 @@ fn step_check(w: &mut World, id: ObjectId, repeated: bool) -> Choice {
     };
     match outcome {
         Outcome::Clear => {
+            // design: C7-P7, S-0503 claims 5 and 12. Keep the usual
+            // response to obstacles. Wait before taking a crate or
+            // replacing the heading point when the paths cross.
+            if !r.quirks.crossing_tracks_unchecked {
+                if drive::clearance::hover_blocker(w, &o, cell).is_some() {
+                    drive::clearance::wait_for_clearance(w, id);
+                    let gave_up = w.obj(id).is_none_or(|o| o.dest.is_none());
+                    return refused(w, gave_up);
+                }
+                if take_crate(w) {
+                    return Choice::NoPoint;
+                }
+            }
             let p = point_for(w, id, cell);
             // spec: S-0503 claim 15 (a clear choice gives a cell-arrival update at the actual position, before the reservation and the consumption of the stored step; Q-0693 answered)
             // spec: S-0516 claims 13 and 22 (that update moves a sensor disc to the actual position's cell, not the chosen heading cell, and tests adjacency)
@@ -1208,6 +1218,24 @@ fn travel(w: &mut World, id: ObjectId, d: i32) {
         r.mode,
         r.quirks.table_trig_negative_bias, // spec: S-0105 F1 (quirks.table_trig_negative_bias)
     );
+    // design: C7-P7, S-0503 claims 4, 6, 7 and 13. After an arrival
+    // the hover can coast even without a heading point. While turning it
+    // can drift off the line to the next point. Brake before releasing
+    // the current claim or crossing into another unit's reserved path.
+    if !r.quirks.crossing_tracks_unchecked
+        && drive::clearance::hover_step(w, &o, Pos::new(x, y, o.pos.z)).is_some()
+    {
+        with(w, id, |s| {
+            s.phi = F64::ZERO;
+            s.throttle = F64::ZERO;
+        });
+        return;
+    }
+    if h.between && h.point.is_some() {
+        // spec: S-0503 claim 13 (the positive advance with a heading point ends the between-steps state: the flag at the actual position is cleared before the position moves, even if it stays in that cell)
+        unmark(w, id, o.pos);
+        with(w, id, |s| s.between = false);
+    }
     let old = o.pos.cell();
     let new = Pos::new(x, y, 0).cell();
     let mut layer = o.layer;

@@ -368,6 +368,90 @@ fn claim_6_driving_in_waits_for_the_track() {
     assert!(until(&mut w, 60, |w| stage(w, b) == Stage::TurningSouth));
 }
 
+// design: C7-P7. A vehicle can reach the doorway after the last check
+// of the foundation but before the entering tank has finished its turn.
+// spec: S-0606 claim 6, S1 and T1, S-0209 claim 1.
+#[test]
+fn bunker_entry_yields_to_a_vehicle_already_passing_the_door() {
+    for unchecked in [true, false] {
+        let mut w = game_on(&quirked(|q| q.crossing_tracks_unchecked = unchecked));
+        let b = pit(&mut w, "PIT");
+        let u = tank(&mut w, -5, 4);
+        send(&mut w, u, b);
+        assert!(until(&mut w, 1500, |w| stage(w, b) == Stage::TurningIn));
+        let door = w.reference_point(b).cell();
+        assert_eq!(w.obj(u).unwrap().pos.cell(), at(0, 1));
+        // Schedule the next processing at the crossing, independently
+        // of the two test vehicles' speeds and rates of turn.
+        w.obj_mut(b).unwrap().beh.last = Some((w.tick, 500));
+        let passer = tank(&mut w, 1, -3);
+        orders::issue(
+            &mut w,
+            ALPHA,
+            Order::Behaviour {
+                actor: passer,
+                behaviour: Behaviour::Move,
+                attack_move: false,
+                target: None,
+                dest: Some(Target::Cell(at(1, 5))),
+            },
+        );
+        assert!(until(&mut w, 500, |w| {
+            track(w, passer).is_some_and(|t| t.target_cell == door)
+        }));
+        assert!(!w.obj(u).unwrap().body.turning(w.tick));
+        assert_eq!(stage(&w, b), Stage::TurningIn);
+        bunker::process_repair(&mut w, b);
+        assert_eq!(track(&w, u).is_some(), unchecked);
+        if !unchecked {
+            assert_eq!(stage(&w, b), Stage::TurningIn);
+            assert_eq!(
+                w.cells.occ(door, w.obj(u).unwrap().layer).unwrap().vehicles,
+                1
+            );
+            w.obj_mut(b).unwrap().beh.expired = true;
+            assert!(until(&mut w, 1500, |w| inside(w, u, b)
+                && w.obj(passer).unwrap().pos == Pos::centre(at(1, 5), 0)));
+        }
+    }
+}
+
+// design: C7-P7, S-0606 claim 6. The door became occupied *after*
+// the normal clearing pass. The entrant cannot pass through a parked
+// unit, and waiting for it forever would stall the entry order.
+#[test]
+fn bunker_entry_repeats_clearing_if_a_unit_stops_in_the_door() {
+    let mut w = game_on(&quirked(|q| q.crossing_tracks_unchecked = false));
+    let b = pit(&mut w, "PIT");
+    let u = tank(&mut w, -5, 4);
+    send(&mut w, u, b);
+    assert!(until(&mut w, 1500, |w| stage(w, b) == Stage::TurningIn));
+    // As in the foundation clearing test, a sleeping walker will
+    // only move away in response to the bunker's forced request.
+    let parked = put(&mut w, Kind::Infantry, "STAY", 0, 1, 1);
+    asleep(&mut w, parked);
+    assert!(until(&mut w, 100, |w| stage(w, b) == Stage::Clearing));
+    assert!(track(&w, u).is_none());
+    assert!(until(&mut w, 1500, |w| inside(w, u, b)));
+    assert!(!bunker::standing_on(&w, b, parked));
+}
+
+// design: C7-P7, S-0606 claims 4 and 6. The south-east docking
+// position and the arrival point fall in the same reservation cell.
+#[test]
+fn bunker_entry_can_use_its_own_reservation() {
+    let mut w = game_on(&quirked(|q| q.crossing_tracks_unchecked = false));
+    let b = pit(&mut w, "PIT");
+    let u = tank(&mut w, 5, 5);
+    send(&mut w, u, b);
+    assert!(until(&mut w, 1500, |w| stage(w, b) == Stage::TurningIn));
+    let o = w.obj(u).unwrap();
+    let cell = w.reference_point(b).cell();
+    assert_eq!(o.pos.cell(), cell);
+    assert_eq!(w.cells.occ(cell, o.layer).unwrap().vehicles, 1);
+    assert!(until(&mut w, 1500, |w| inside(w, u, b)));
+}
+
 // spec: S-0606 claim 4 and F1 (the docking point: the reference point plus the quadrant's ±128 displacement, from the vehicle's direction; a foundation cell centre on the vehicle's side)
 #[test]
 fn claim_4_docking_point_from_four_sides() {

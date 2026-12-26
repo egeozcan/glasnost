@@ -214,6 +214,51 @@ fn a_walker_collects_a_money_crate_before_arriving() {
     assert_eq!(crate_cells(&w).len(), 1, "the replacement");
 }
 
+// spec: S-0520 claim 6, S-0208 claim 3, S-0209 claim 1.
+// design: C7-P7. Two walkers cross the same diagonal gap. A wait for
+// the first one to pass must not collect the second one's crate early.
+#[test]
+fn waiting_for_a_crossing_does_not_collect_a_crate() {
+    let mut w = world_with(true, |r| {
+        r.globals.quirks = glasnost_rules::layers::Layers::PLAY_FIXES
+            .apply_quirks(r.globals.quirks)
+            .unwrap();
+    });
+    let first = spawn(&mut w, Kind::Infantry, "WALKER", 0, at(0, 0));
+    let second = spawn(&mut w, Kind::Infantry, "WALKER", 0, at(1, 0));
+    let goal = at(0, 1);
+    placed_crate_at(&mut w, goal, WOOD, 0);
+    run_to(&mut w, 6);
+    let before = credits(&w, 0);
+    for (actor, c) in [(first, at(1, 1)), (second, goal)] {
+        assert!(orders::issue(
+            &mut w,
+            HouseId(0),
+            Order::Behaviour {
+                actor,
+                behaviour: Behaviour::Move,
+                attack_move: false,
+                target: None,
+                dest: Some(Target::Cell(c)),
+            },
+        ));
+    }
+    let mut waited = false;
+    for _ in 0..200 {
+        testkit::run(&mut w, 1);
+        let o = w.obj(second).unwrap();
+        if o.path.blocked_since.is_some() && o.walk.as_ref().unwrap().target.is_none() {
+            waited = true;
+            assert!(crates::is_crate(&w, goal));
+            assert_eq!(credits(&w, 0), before);
+        }
+    }
+    assert!(waited);
+    assert_eq!(w.obj(second).unwrap().pos.cell(), goal);
+    assert!(credits(&w, 0) > before);
+    assert!(!crates::is_crate(&w, goal));
+}
+
 // spec: S-0520 claim 7 (a cell whose overlay lacks the crate flag: no pickup; a passive collecting country: no pickup, the crate stays)
 #[test]
 fn the_gates_refuse_a_pickup() {

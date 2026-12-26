@@ -713,7 +713,6 @@ pub fn process_repair(w: &mut World, k: ObjectId) -> i32 {
         Stage::TurningIn => {
             // spec: S-0606 S1 (turning in: the body is not turning)
             if !turning(w) {
-                set_stage(w, k, Stage::DrivingIn);
                 // spec: S-0606 F2 (the row from the body facing rounded to 1/256 turns: 32, 96 and 224 select E1, E2 and E4; every other value E3)
                 let row = match round_256(w.body_facing(v)) {
                     32 => 1,
@@ -722,6 +721,22 @@ pub fn process_repair(w: &mut World, k: ObjectId) -> i32 {
                     _ => 3,
                 };
                 let target = w.reference_point(k);
+                // design: C7-P7, S-0606 claim 6. Yield to traffic that
+                // reached the door during the turn. If it has parked,
+                // resume clearing so it gets the usual scatter request.
+                if !w.rules().quirks.crossing_tracks_unchecked
+                    && crate::drive::clearance::bunker_entry_blocked(w, v, row, target)
+                {
+                    if foundation(w, k).into_iter().any(|c| {
+                        examined(w, k, v, c)
+                            .into_iter()
+                            .any(|x| !crate::occupancy::in_progress(w, x))
+                    }) {
+                        set_stage(w, k, Stage::Clearing);
+                    }
+                    return ENTRY_DELAY;
+                }
+                set_stage(w, k, Stage::DrivingIn);
                 // spec: S-0606 claim 6 (the entry track toward the reference point as its track target, ρₜ = ρ = 1.0)
                 crate::drive::begin_bunker_track(w, v, BunkerTrack::Entry(row), target);
             }

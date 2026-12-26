@@ -18,6 +18,8 @@ use crate::trace;
 use crate::tracks::{self, Point};
 use crate::world::{Layer, ObjectId, Pos, Target, World};
 
+pub(crate) mod clearance;
+
 /// The track a vehicle is on.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Track {
@@ -977,12 +979,13 @@ fn step_check_with(
     let facing = o.body.value(t);
     let here = o.pos.cell();
     let first = neighbour(here, d);
+    let check_clearance = !r.quirks.crossing_tracks_unchecked && !u.train;
     let outcome = checked_outcome(w, id, u, here, first);
     trace::step(w, id, trace::Mover::Drive, here, first, outcome, repeated);
     match outcome {
         Outcome::Clear => {
             // spec: S-0520 claim 6 (a driving or ship mover collects the crate of the cell it commits to, before it arrives; a successful unit crate blocks the step and clears its movement target)
-            if crate::crates::pickup(w, id, first) {
+            if !check_clearance && crate::crates::pickup(w, id, first) {
                 discard_path(w, id);
                 return false;
             }
@@ -1113,7 +1116,7 @@ fn step_check_with(
     let crush = crush_mode(w, id, u, first, second);
     // spec: S-0207 claim 15 (after the search of T5's obstacle row the step check cannot begin a two-cell curve)
     let mut use_e = if crush || no_curve { None } else { e };
-    let (_, two) = tracks::track(d, use_e);
+    let (_, two) = tracks::shape(d, use_e);
     if two {
         // spec: S-0207 claim 15 table T5 (the second cell of a curve, checked after the first gave clear)
         let outcome = checked_outcome(w, id, u, first, second);
@@ -1171,6 +1174,16 @@ fn step_check_with(
                 }
                 return false;
             }
+            // design: C7-P7, S-0207 table T5. A re-path around a
+            // standing unit may start with a single safe step. A
+            // second-cell obstruction must not undo that detour.
+            Outcome::StationaryFriendly
+                if check_clearance
+                    && w.obj(id).is_some_and(|o| o.path.blocked_since.is_some())
+                    && clearance::check_exits(w, id, here, Mode::Avoid) =>
+            {
+                use_e = None;
+            }
             Outcome::StationaryFriendly => {
                 if !repeated {
                     // spec: S-0207 table T5 (stationary friendly, first check: as in T4)
@@ -1211,7 +1224,23 @@ fn step_check_with(
             }
         }
     }
-    let (_, two) = tracks::track(d, use_e);
+    // design: C7-P7, S-0207 claim 15. When a turn would cross a track
+    // already in use, take only its first step if that is safe. Otherwise
+    // wait without consuming the path or building up a burst of speed.
+    if check_clearance && clearance::blocker(w, id, d, use_e).is_some() {
+        if !two || clearance::blocker(w, id, d, None).is_some() {
+            clearance::wait_for_clearance(w, id);
+            return false;
+        }
+        use_e = None;
+    }
+    // design: C7-P7, S-0520 claim 6. Only a committed step takes the
+    // crate. A vehicle waiting for a crossing must leave it in place.
+    if check_clearance && crate::crates::pickup(w, id, first) {
+        discard_path(w, id);
+        return false;
+    }
+    let (_, two) = tracks::shape(d, use_e);
     let target_cell = if two { second } else { first };
     let target = (256 * target_cell.x + 128, 256 * target_cell.y + 128); // spec: S-0204 claim 3 (a cell centre: (256x + 128, 256y + 128))
     let cells = if two {

@@ -562,6 +562,49 @@ fn claim_7_arrival_without_snap() {
     assert_eq!((p.x, p.y), (q.x, q.y), "no further travel ticks");
 }
 
+// spec: S-0503 claims 4, 6, 7 and 13.
+// design: C7-P7. Even after the last heading point a hover can take
+// another step on its retained speed. A parked vehicle still has priority.
+#[test]
+fn a_hover_cannot_coast_into_an_occupied_cell() {
+    use glasnost_rules::layers::Layers;
+    for occupied in [false, true] {
+        let mut r = rules();
+        r.globals.quirks = Layers::PLAY_FIXES.apply_quirks(r.globals.quirks).unwrap();
+        let mut w = world_with(r);
+        let id = at(&mut w, "HOVER", 0, 0, 0, 16384);
+        if occupied {
+            at(&mut w, "DRIVER", 0, 1, 0, 0);
+        }
+        settle(&mut w);
+        let one = f(&w, 1);
+        let o = w.obj_mut(id).unwrap();
+        o.pos.x += 125;
+        let x = o.pos.x;
+        o.dest = Some(glasnost_sim::world::Target::Cell(cell(0, 0)));
+        let h = o.hover.as_mut().unwrap();
+        h.heading = glasnost_sim::turning::Turning::at(16384);
+        h.for_dest = o.dest;
+        h.throttle = one;
+        h.phi = one;
+        h.point = None;
+        hover::tick(&mut w, id);
+        let after = w.obj(id).unwrap().pos;
+        if occupied {
+            assert_eq!(after.x, x);
+            assert_eq!(vehicle_flags(&w, cell(1, 0)), 1);
+            // Inside the sampling allowance already. It can still
+            // reverse out of the tight spot without moving the driver.
+            order(&mut w, id, cell(-3, 0));
+            common::run(&mut w, 500);
+            assert_eq!(w.obj(id).unwrap().pos.cell(), cell(-3, 0));
+            assert_eq!(vehicle_flags(&w, cell(1, 0)), 1);
+        } else {
+            assert_eq!(after.cell(), cell(1, 0), "x={x} after={after:?}");
+        }
+    }
+}
+
 // spec: S-0503 claim 8 and F6 (lift, gravity, damping and bob: a resting hover rises from the surface and stays near its hover height, bobbing within a band)
 #[test]
 fn claim_8_lift_and_bob() {
