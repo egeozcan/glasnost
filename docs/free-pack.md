@@ -28,7 +28,7 @@ Every picture, model, sound, voice, tune, map, name and number is made by the co
 | Colours | `palette.rs` | palettes, their theater versions and the voxel lighting table |
 | Sounds and speech | `audio.rs`, `speech.rs`, `text.rs` | effects, three announcers and a voice for every unit, spoken by a small formant synthesiser |
 | Music | `audio.rs` | nine tunes |
-| Maps | `maps.rs` | eight maps for 2 to 8 players, with equal starts |
+| Maps | `maps.rs`, `maps/atlas.rs` | 28 maps for 2 to 8 players, including the 20 below |
 | Texts | `text.rs` | the string table |
 
 There is no campaign and there are no films. The film archive is an empty stand-in, because the importer wants it to exist.
@@ -51,8 +51,39 @@ Each side carries its materials through all it owns. The Compact has pale domes,
 
 **The icons** (`cameo.rs`, `portrait.rs`) sell the same models as film stars: a low camera in perspective, a tight frame, mirrored metal, a warm key light against a cold rim, and smoke, ruins or a burning sky behind. Soldiers are portraits, with faces or masks modelled for the purpose. A building is shown by one object that says what it does: a tank on the foundry's hook, an anchor for the harbour, a moth on its perch. Behind them lie places: quays, burning towns, snow peaks, searchlights. The subject stands above the strip with the name. The film is developed with bloom, grain and a palette of its own, which the pack writes as the icons' palette.
 
+## The twenty new battlefields
+
+Choose **Skirmish → Choose map** and search by name. The player count is the number of starting positions. For a smaller match the first two positions are on opposite sides where possible. With an odd number of positions the spacing is most even with every slot filled.
+
+Each player has the same amount of ore within 18 cells of home and a nearby lode that grows more. Purple gems run out. An engineer can capture an oil pump for income, an infirmary to heal infantry, or a workshop to repair vehicles.
+
+| Players | Battlefield | Theater | Opening choice |
+|---:|---|---|---|
+| 2 | The Weir | Temperate | Take the workshop on the spillway or race across a side ford for gems. |
+| 2 | Glassworks | New Urban | Garrison the factory strip between cooling canals or turn the corner to secure a pump. |
+| 2 | Moth Wings | Snow | Rush the pump along the narrow spine or go around the meltwater wings to raid a mine. |
+| 2 | Sun Dog | Desert | Split your force around the lake or hold one arc and use the dunes to reach a workshop. |
+| 3 | Kite String | Lunar | Follow the triangle to an infirmary or slip behind an impact basin for a second ore field. |
+| 3 | Heron Delta | Temperate | Take a pump on the inside bank or contest a crossing where two river channels meet. |
+| 4 | Night Tram | New Urban | Patrol the outer tram line for ore or fight through the shop fronts to the inner gem beds. |
+| 4 | Crab Pots | Temperate | Turn left or right around the lagoon to contest a fishing village. Watch the sea behind your base. |
+| 4 | Paper Mountains | Snow | Send a miner beyond the ridge for gems or escort it down a switchback to renewable ore. |
+| 4 | Tank Farm | Desert | Work through the grid of settling ponds for pumps or circle outside to hit a miner. |
+| 5 | Evening Star | Lunar | Hold a tip of the flooded star or race down a spoke for the gems in its folds. |
+| 5 | Silk Fans | Urban | Expand along the wide side of a curved canal or take the inner loop to the oil pump. |
+| 6 | Honeycomb | Desert | Capture the nearer pump, then choose which neighboring salt pan to contest for ore. |
+| 6 | Tuning Forks | Snow | Push down the strip between the twin inlets for gems or round the ends to secure ore. |
+| 6 | Closing Time | Urban | Fight for gems at a canal crossing or get inside the clock face to hold the ore district. |
+| 7 | Water Lilies | Temperate | Take gems between two pads or follow your own stem inward for ore and a pump. |
+| 7 | Escapement | New Urban | Hold the outer ore circuit or move through the staggered canals toward a workshop. |
+| 8 | Breakwater | Urban | Defend a shared wharf or take the customs ring and threaten another harbor. |
+| 8 | Redshift | Lunar | Race along the orbital road for workshops or send miners into the spiral between craters. |
+| 8 | Wind Rose | Snow | Capture an outer pump or race down a valley for the gem beds around the central infirmary. |
+
+The eight earlier maps keep their original tile indices. A free pack generated with the original eight can be upgraded by replacing just its `multimd.mix` with the newly generated one.
+
 ## Checks
 
-- `cargo test -p glasnost-freepack` writes the pack and imports it for all six theaters: no errors, no warnings, no missing picture. It also checks that every named sound can be heard, every spoken word is in the dictionary, every label has a text, the sides share no name, weapon or voice, and each start of a map has as much ore.
+- `cargo test -p glasnost-freepack` writes the pack and imports it for all six theaters: no errors, no warnings, no missing picture. It also opens a full skirmish lobby on every map. The twenty new layouts have checks for build space, overlapping objects, equal home ore, reachable resources and a three-cell-wide land route between starts. The suite checks that every named sound can be heard, every spoken word is in the dictionary, every label has a text, the sides share no name, weapon or voice, and each start of a map has as much ore.
 - `cargo run --release -p glasnost-freepack --example sheets -- DIR [sounds]` writes contact sheets of the art, and with `sounds` every sound as a WAV file.
 - The local-only tools in [development.md](development.md) take the pack's folder as `GLASNOST_GAME_DIR`, so AI games and the side audit run on it.

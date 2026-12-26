@@ -285,3 +285,55 @@ fn sides_are_distinct() {
         }
     }
 }
+
+/// Exercise the same archive search and decoder as the client. A map that
+/// only works as an in-memory Field is not playable.
+#[test]
+fn full_lobbies_load_from_the_map_archive() {
+    use glasnost_convert::{find::find_maps, game::load};
+    use glasnost_rules::layers::Layers;
+    use glasnost_sim::{econ::setup, load::new_game, rules::SimRules};
+    use std::sync::Arc;
+
+    let mut vfs = mount();
+    let mut expected: BTreeMap<_, _> = maps::MAPS.iter().map(|plan| (plan.name, plan)).collect();
+    assert_eq!(expected.len(), maps::MAPS.len());
+    pollster::block_on(async {
+        for entry in find_maps(&vfs).await {
+            let name = &entry.name;
+            let plan = expected
+                .remove(name.as_str())
+                .expect("unexpected or repeated map");
+            assert!(entry.multiplayer, "{name}");
+            let bytes = vfs.read(&entry.file).await.unwrap();
+            let game = load(&mut vfs, bytes, name.clone(), Layers::PLAY_FIXES).await;
+            assert!(game.problems.is_empty(), "{name}: {:?}", game.problems);
+            assert!(
+                game.map_warnings.is_empty(),
+                "{name}: {:?}",
+                game.map_warnings
+            );
+            assert!(game.map.preview.is_some(), "{name}: no preview");
+            let resolved = game.resolved.unwrap();
+            let rules = Arc::new(SimRules::new(&resolved.ruleset, &resolved.sim_rules_hash));
+            let starts = plan.field().starts;
+            let players: Vec<_> = (0..starts.len())
+                .map(|i| setup::Player {
+                    name: format!("P{i}"),
+                    country: glasnost_freepack::rules::SIDES[i % 3].3[0].into(),
+                    start: Some(i as u32),
+                    ..Default::default()
+                })
+                .collect();
+            let lobby = setup::skirmish(&rules, &players, Default::default(), 0, 0);
+            let world = new_game(rules, &game.map, Arc::new(game.tiles.unwrap()), &lobby)
+                .unwrap_or_else(|e| panic!("{name}: {e:?}"));
+            for (i, (x, y)) in starts.into_iter().enumerate() {
+                let c = world.houses[i].base.start.expect("missing base");
+                assert_eq!((c.x, c.y), (x, y), "{name} start {i}");
+                assert!(world.cells.usable(c), "{name} start {i}");
+            }
+        }
+    });
+    assert!(expected.is_empty(), "missing maps: {:?}", expected.keys());
+}
