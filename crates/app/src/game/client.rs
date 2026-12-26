@@ -1157,7 +1157,10 @@ impl Client {
     /// A press from a watch match does not belong to the screen that
     /// replaces it, even if a button appears at the same position.
     fn cancel_watch_gesture(&mut self) {
-        if self.session.as_ref().is_some_and(|s| s.play.watching()) {
+        if let Some(s) = self.session.as_mut()
+            && s.play.watching()
+        {
+            s.abandon_press();
             self.press = None;
             self.touches.discard_gesture();
         }
@@ -1229,6 +1232,11 @@ impl Client {
     /// A key went down or up.
     pub fn key(&mut self, k: Key, down: bool) {
         if down {
+            // design: watch mode. A late key event after a focus change
+            // must not open Options or activate its focused control.
+            if !self.focused && self.session.as_ref().is_some_and(|s| s.play.watching()) {
+                return;
+            }
             self.gesture();
         }
         // The type-select role ends when its key comes up, wherever the
@@ -1537,7 +1545,6 @@ impl Client {
             s.focused = on;
         }
         if !on {
-            self.cancel_watch_gesture();
             self.held = [false; 4];
             self.group_held = false;
             // The key-up of a held type-select key may not come back: the
@@ -1546,7 +1553,11 @@ impl Client {
             if let Some(s) = self.session.as_mut() {
                 s.type_select_cancel();
                 s.route_key(false);
-                s.abandon_press();
+                if s.play.watching() {
+                    self.cancel_watch_gesture();
+                } else {
+                    s.abandon_press();
+                }
             }
         }
     }

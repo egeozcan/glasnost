@@ -2141,6 +2141,11 @@ impl Session {
 
     /// A button went down.
     pub fn pointer_down(&mut self, b: Button, p: Point) {
+        // design: watch mode. A radar drag can move the camera on the
+        // press itself, before the release checks the original target.
+        if !self.focused && self.play.watching() {
+            return;
+        }
         self.pointer_at(p);
         // spec: S-0111 claim 20 (pressing the left or right mouse button hides the tip and stops the wait)
         self.name_tip.button();

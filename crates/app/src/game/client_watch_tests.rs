@@ -917,6 +917,8 @@ fn watch_shortcuts_ignore_unfocused_held_modified_and_network_input() {
     };
     c.focus(false);
     check(&mut c, "unfocused");
+    key(&mut c, Key::Escape);
+    assert!(!session(&c).paused);
     c.focus(true);
     // spec: S-0214 claim 35(e). A press refused in the opening block
     // does not begin a gesture. Start the drag once it can be accepted.
@@ -1033,6 +1035,66 @@ fn watch_pan_distance_does_not_depend_on_the_input_rate() {
     }
     c.touch(Phase::End, 1, at(100), 110, Modifiers::default());
     assert_eq!(session(&c).centre(), expected);
+}
+
+// design: watch mode. Entering Settings from Options ends a mouse press
+// even if the pointer later returns to exactly the same control.
+#[test]
+fn watch_a_press_cannot_survive_a_visit_to_settings() {
+    let mut c = client((800, 600), 100);
+    start_watch(&mut c);
+    key(&mut c, Key::Escape);
+    for _ in 0..session(&c).pause_targets().list.len() {
+        key(&mut c, Key::Tab);
+        if session(&c).pause_focus() == Some(PauseHit::Settings) {
+            break;
+        }
+    }
+    assert_eq!(session(&c).pause_focus(), Some(PauseHit::Settings));
+    let leave = session(&c)
+        .pause_targets()
+        .rect_of(&PauseHit::Leave)
+        .unwrap();
+    let p = c.ui_scale().rect(leave).centre();
+    c.pointer_down(Button::Left, p);
+    key(&mut c, Key::Enter);
+    assert_eq!(c.shell.screen, Screen::Settings);
+    key(&mut c, Key::Escape);
+    assert_eq!(c.shell.screen, Screen::Game);
+    c.pointer_up(Button::Left, p, Modifiers::default());
+    assert_eq!(c.shell.screen, Screen::Game);
+    assert!(session(&c).paused);
+    click(&mut c, leave);
+    assert_eq!(c.shell.screen, Screen::Menu);
+}
+
+// spec: S-0201 claim 9, S-0214 claim 34(f). Until focus returns,
+// neither a map press nor a radar drag should take over the camera.
+#[test]
+fn watch_unfocused_presses_cannot_steer_the_camera() {
+    let mut c = client((800, 600), 100);
+    start_watch(&mut c);
+    while glasnost_sim::orders::blocked(session(&c).play.world()) {
+        session_mut(&mut c).step();
+    }
+    key(&mut c, Key::Char('1'));
+    let at = session(&c).centre();
+    let radar = session(&c).hud_targets().rect_of(&HudHit::Radar).unwrap();
+    let p = c.ui_scale().rect(radar).centre();
+    c.focus(false);
+    c.pointer_down(Button::Left, p);
+    c.pointer_moved(Point::new(p.x + 18, p.y + 10));
+    c.pointer_up(Button::Left, p, Modifiers::default());
+    assert_eq!(session(&c).centre(), at);
+    assert!(profile(&c).following);
+    let map = Point::new(280, 250);
+    c.pointer_down(Button::Left, map);
+    c.focus(true);
+    c.pointer_up(Button::Left, map, Modifiers::default());
+    assert!(profile(&c).following);
+    assert!(session(&c).play.selection.is_empty());
+    click(&mut c, radar);
+    assert!(!profile(&c).following);
 }
 
 // design: watch mode. Pause can put Leave under a finger held over the
