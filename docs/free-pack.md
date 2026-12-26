@@ -29,11 +29,21 @@ Every picture, model, sound, voice, tune, map, name and number is made by the co
 | Interface | `panel.rs`, `font.rs` | cursors, buttons, health and load pips, the game font |
 | Colours | `palette.rs` | palettes, their theater versions and the voxel lighting table |
 | Sounds and speech | `audio.rs`, `speech.rs`, `text.rs` | effects, three announcers and a voice for every unit, spoken by a small formant synthesiser |
-| Music | `audio.rs` | nine tunes |
+| Music | `audio/music.rs`, `audio/music/` | three screen themes and six skirmish tracks in stereo |
 | Maps | `maps.rs`, `maps/atlas.rs` | 28 maps for 2 to 8 players, including the 20 below |
 | Texts | `text.rs` | the string table |
 
 There is no campaign and there are no films. The film archive is an empty stand-in, because the importer wants it to exist.
+
+## Soundtrack
+
+The menu's **Signal Corps** introduces a four-bar horn call. **Stand Down** slows it down for the results screen and **Spool Up** plays it on a sequencer during loading. In a skirmish, **Track Marks** opens with muted guitar and field drums. **Phase Relay**, **Graveyard Shift**, **Numbers Station**, **Overcrank** and **Copperhead** follow in the default play order.
+
+The parts in `audio/music/score.rs` use sixteenths of a bar for timing. The pack synthesises the instruments, mixes the performances in stereo and writes the loops as IMA ADPCM in `thememd.mix`. To hear the nine tracks as named WAV files without generating the rest of the pack, run
+
+```sh
+cargo run -p glasnost-freepack --example sheets -- target/soundtrack music
+```
 
 ## The three sides
 
@@ -88,7 +98,7 @@ The eight earlier maps keep their original tile indices. A free pack generated w
 
 ## Checks
 
-- `cargo test -p glasnost-freepack` writes the pack and imports it for all six theaters: no errors, no warnings, no missing picture. It also opens a full skirmish lobby on every map. The twenty new layouts have checks for build space, overlapping objects, equal home ore, reachable resources and a three-cell-wide land route between starts. The suite checks that every named sound can be heard, every spoken word is in the dictionary, every label has a text, the sides share no name, weapon or voice, and each start of a map has as much ore.
+- `cargo test -p glasnost-freepack` writes the pack and imports it for all six theaters without errors, warnings or missing pictures. It also opens a full skirmish lobby on every map and streams all nine tracks through the native music player. The twenty new layouts have checks for build space, overlapping objects, equal home ore, reachable resources and a three-cell-wide land route between starts. The suite checks that every named sound can be heard, every spoken word is in the dictionary, every label has a text, the sides share no name, weapon or voice, and each start of a map has as much ore.
 - `cargo run --release -p glasnost-freepack --example sheets -- DIR [sounds]` writes contact sheets of the art, and with `sounds` every sound as a WAV file.
 - `cargo run --release -p glasnost-freepack --example sheets -- DIR roster` writes `roster.png`. Read across a row to compare the same role in the Compact, Combine and Choir. Each cameo sits beside four views in different player colours. The tests check that vehicles fit above their captions and units have distinct sidebar pictures. They also check for visible player colour on each hull in 32 directions and each soldier in all eight ready poses.
 - The local-only tools in [development.md](development.md) take the pack's folder as `GLASNOST_GAME_DIR`, so AI games and the side audit run on it.

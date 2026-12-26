@@ -685,15 +685,15 @@ const WORDS: &[(&str, &str)] = &[
 
 /// The music: file, title, and whether it plays in battle.
 pub const TUNES: [(&str, &str, bool); 9] = [
-    ("fpintro", "Three Banners", false),
-    ("fpscore", "After the Field", false),
-    ("fpload", "Laying Tables", false),
-    ("fpmus1", "Glass and Light", true),
-    ("fpmus2", "Foundry Shift", true),
-    ("fpmus3", "Root Hymn", true),
-    ("fpmus4", "Long Convoy", true),
-    ("fpmus5", "Slag Parade", true),
-    ("fpmus6", "Night Bloom", true),
+    ("fpintro", "Signal Corps", false),
+    ("fpscore", "Stand Down", false),
+    ("fpload", "Spool Up", false),
+    ("fpmus1", "Track Marks", true),
+    ("fpmus2", "Phase Relay", true),
+    ("fpmus3", "Graveyard Shift", true),
+    ("fpmus4", "Numbers Station", true),
+    ("fpmus5", "Overcrank", true),
+    ("fpmus6", "Copperhead", true),
 ];
 
 /// The string table.

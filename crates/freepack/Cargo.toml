@@ -15,6 +15,7 @@ glasnost-convert.workspace = true
 glasnost-render.workspace = true
 
 [dev-dependencies]
+glasnost-audio.workspace = true
 glasnost-rules.workspace = true
 glasnost-sim.workspace = true
 pollster = "0.4"

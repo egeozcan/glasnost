@@ -1661,6 +1661,7 @@ dependencies = [
 name = "glasnost-freepack"
 version = "0.0.0"
 dependencies = [
+ "glasnost-audio",
  "glasnost-convert",
  "glasnost-fmt",
  "glasnost-render",

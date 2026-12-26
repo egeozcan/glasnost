@@ -221,6 +221,79 @@ fn every_named_sound_plays() {
     assert!(faults.is_empty(), "{faults:#?}");
 }
 
+/// Stream the actual compressed tracks, including their final partial
+/// blocks, through the same file-backed player as a native game.
+// spec: S-0703 claims 1a, 2, 4, 5, 8 and 10 to 13 (track files, list order and screen tracks)
+#[test]
+fn every_theme_plays_in_stereo() {
+    use glasnost_audio::{music::logical_ms, music_files::InstallMusic};
+    use glasnost_fmt::wav::WavInfo;
+    use glasnost_sim::rng::Rng;
+
+    let music = pollster::block_on(InstallMusic::read(&mount())).unwrap();
+    assert!(music.warnings.is_empty(), "{:?}", music.warnings);
+    assert_eq!(music.present_count(), text::TUNES.len());
+    let mut player = music.player();
+    let mut rng = Rng::new(1);
+    let mut at = 0;
+    for (i, (file, title, battle)) in text::TUNES.into_iter().enumerate() {
+        let entry = &music.db.entries[i];
+        let name = format!("{file}.wav");
+        assert_eq!(entry.file.as_ref(), Some(&name), "{title}");
+        assert_eq!(entry.normal, battle, "{title}");
+        assert_eq!(entry.repeat, !battle, "{title}");
+        let wav = &files()[&name];
+        let info = WavInfo::parse(wav).unwrap();
+        let frames = info.frames(wav.len());
+        let rate = info.sample_rate;
+        assert_eq!(info.channels, 2, "{title}");
+        let mut voice = match i {
+            0 => player.main_menu(rate),
+            1 => player.game_over(rate),
+            2 => player.loading_track(rate),
+            _ => {
+                if at == 0 {
+                    player.start_game(&[], None, None);
+                }
+                let picked = player.update(at, &mut rng, true, rate).unwrap();
+                at += logical_ms(frames, rate);
+                picked
+            }
+        }
+        .unwrap_or_else(|| panic!("{title} did not start"));
+        assert_eq!(player.playing(), Some(i), "{title}");
+
+        let mut stereo_frames = 0;
+        let mut out = [0; 8192];
+        let samples = 2 * frames as usize;
+        for start in (0..samples).step_by(out.len()) {
+            let end = (start + out.len()).min(samples);
+            let block = &mut out[..end - start];
+            block.fill(0);
+            voice.mix(block, 1 << 16);
+            assert_eq!(voice.finished(), end == samples, "{title} at {start}");
+            stereo_frames += block
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .filter(|[l, r]| l.abs() > 500 && r.abs() > 500 && (l - r).abs() > 500)
+                .count();
+            // A quiet join even after ADPCM encoding.
+            if start == 0 {
+                assert_eq!(&block[..2], &[0, 0], "{title}");
+            }
+            if end == samples {
+                assert!(
+                    block[block.len() - 2..].iter().all(|v| v.abs() < 128),
+                    "{title}"
+                );
+            }
+        }
+        // At least a second with audible, distinct signals on both sides.
+        assert!(stereo_frames >= rate as usize, "{title}");
+    }
+}
+
 /// Every word of every line is in the speech dictionary.
 #[test]
 fn every_line_can_be_spoken() {

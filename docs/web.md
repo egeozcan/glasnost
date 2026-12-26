@@ -75,7 +75,7 @@ The command always generates the pack itself and takes no folder, so that nobody
 | `pack/<hash>.bin` | the pack's archives, gzipped, each named after its contents |
 | `licenses.txt` | our licence and those of the font and the crates compiled in |
 
-The page downloads the archives, keeps them in the browser's cache (`glasnost-pack`) and hands them to the client through the same folder input that **Game folder** uses. A return visit downloads only archives that changed. The first visit takes about 47 MB, and GitHub Pages has a soft limit of 100 GB a month.
+The page downloads the archives, keeps them in the browser's cache (`glasnost-pack`) and hands them to the client through the same folder input that **Game folder** uses. A return visit downloads only archives that changed. The first visit takes about 55 MB, and GitHub Pages has a soft limit of 100 GB a month.
 
 The page names no other game. **Game folder** opens a notice first, which says which game's files the engine can read, that they stay on the computer, and that the project has no affiliation. The query parameters above work here too, except `mode`: the site is always the game. Network games need a `wss://` relay of your own (`?relay=`).
 

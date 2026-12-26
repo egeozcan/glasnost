@@ -12,7 +12,7 @@ You point Glasnost at your game folder, the one with the game's `.mix` archive f
 
 ## Play in your browser
 
-Open **<https://egeozcan.github.io/glasnost/>**. It plays our own [free pack](docs/free-pack.md) right away, with nothing to install or pick. The first visit downloads about 47 MB, and later visits only what changed. To play with your own copy of the game there, click **Game folder** on the main menu.
+Open **<https://egeozcan.github.io/glasnost/>**. It plays our own [free pack](docs/free-pack.md) right away, with nothing to install or pick. The first visit downloads about 55 MB, and later visits only what changed. To play with your own copy of the game there, click **Game folder** on the main menu.
 
 You can also build the web version yourself and run it on your own computer. You need the same tools as for the desktop version: install Rust as described in [Play on your desktop](#play-on-your-desktop) and get the source code. Then, in the source folder:
 

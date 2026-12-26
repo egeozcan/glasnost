@@ -1,5 +1,6 @@
-//! Contact sheets of the pack's art and samples of its sound, to look at and
-//! listen to: `cargo run --release -p glasnost-freepack --example sheets -- DIR`.
+//! `cargo run --release -p glasnost-freepack --example sheets -- DIR` writes
+//! contact sheets of the art. Append `sounds` to export all sounds as WAVs
+//! or `music` for just the soundtrack, numbered and titled in play order.
 
 use std::path::PathBuf;
 
@@ -127,10 +128,21 @@ fn vehicle(id: &str, facings: &[u16], shadows: bool) -> Vec<Picture> {
     out
 }
 
-fn sounds(dir: &std::path::Path) {
+fn sounds(dir: &std::path::Path, music_only: bool) {
     let save = |name: String, p: glasnost_fmt::pcm::Pcm| {
         std::fs::write(dir.join(format!("{name}.wav")), p.to_wav()).unwrap();
     };
+    for (i, (_, title, _)) in text::TUNES.iter().enumerate() {
+        let name = if music_only {
+            format!("{:02} {title}", i + 1)
+        } else {
+            format!("tune-{i}")
+        };
+        save(name, audio::tune(i));
+    }
+    if music_only {
+        return;
+    }
     for (id, lines) in text::LINES {
         for (i, l) in lines.iter().enumerate() {
             save(
@@ -149,9 +161,6 @@ fn sounds(dir: &std::path::Path) {
     }
     for s in audio::SOUNDS {
         save(format!("sound-{}", s.name), s.take(0));
-    }
-    for i in 0..text::TUNES.len() {
-        save(format!("tune-{i}"), audio::tune(i));
     }
 }
 
@@ -197,8 +206,8 @@ fn main() {
     if want("panel") {
         interface(&dir, &save);
     }
-    if only.as_deref() == Some("sounds") {
-        sounds(&dir);
+    if let Some(group @ ("sounds" | "music")) = only.as_deref() {
+        sounds(&dir, group == "music");
     }
 }
 
