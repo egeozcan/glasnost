@@ -701,27 +701,48 @@ fn fog_updates_picks_inspection_cover_and_radar_between_ticks() {
 // spec: S-0414 claim 11 (a surrendered house is defeated).
 #[test]
 fn a_defeated_subject_leaves_no_profile_even_during_a_gesture() {
-    let mut c = client((1024, 768), 100);
+    hold_map_over_defeat(Button::Left);
+    hold_map_over_defeat(Button::Right);
+}
+
+// design: watch mode. The automatic return to the overview cannot
+// complete a click on an object hidden when the press began.
+fn hold_map_over_defeat(button: Button) {
+    use glasnost_render::projection::project_lifted;
+    use glasnost_sim::{rules::Kind, testkit};
+    use glasnost_ui::watch::{Action, Vision};
+    let mut c = client((800, 600), 100);
     start_watch(&mut c);
-    for _ in 0..20 {
-        session_mut(&mut c).step();
-    }
-    key(&mut c, Key::Char('2'));
-    let h = profile(&c).house;
-    let p = Point::new(230, 320);
-    c.pointer_down(Button::Right, p);
     let s = session_mut(&mut c);
-    assert!(s.play.game.issue(h, Order::Surrender));
+    while glasnost_sim::orders::blocked(s.play.world()) {
+        s.step();
+    }
+    let ps = players(s);
+    let w = &mut s.play.game.world;
+    let at = fixture::at(0, 0);
+    let id = testkit::spawn(w, Kind::Building, "POWERPLANT", ps[0].0, at, 0);
+    let p = w.obj(id).unwrap().pos;
+    s.watch_number(2);
+    s.watch_action(Action::Vision(Vision::Fog), None);
+    s.watch_action(Action::Home, None);
+    s.set_centre(project_lifted(p.x, p.y, p.z));
+    let q = s.map_rect().centre();
+    assert_eq!(s.under(q).1, None);
+    c.pointer_down(button, q);
+    let s = session_mut(&mut c);
+    assert!(s.play.game.issue(ps[1], Order::Surrender));
     for _ in 0..100 {
         s.step();
-        if glasnost_sim::econ::victory::defeated(s.play.world(), h) {
+        if glasnost_sim::econ::victory::defeated(s.play.world(), ps[1]) {
             break;
         }
     }
     assert!(s.watch_model().houses[1].defeated);
     assert!(s.watch_model().profile.is_none());
     assert!(s.shroud_covers().is_empty());
-    c.pointer_up(Button::Right, p, Modifiers::default());
+    assert_eq!(s.under(q).1, Some(id));
+    c.pointer_up(button, q, Modifiers::default());
+    assert!(session(&c).play.selection.is_empty());
     key(&mut c, Key::Char('2'));
     assert!(session(&c).watch_model().profile.is_none());
 }
@@ -1035,6 +1056,40 @@ fn watch_pan_distance_does_not_depend_on_the_input_rate() {
     }
     c.touch(Phase::End, 1, at(100), 110, Modifiers::default());
     assert_eq!(session(&c).centre(), expected);
+}
+
+// spec: S-0213 claim 23. An arrow released in Settings cannot scroll
+// the camera on the first cycle after resuming.
+#[test]
+fn watch_settings_do_not_leave_an_arrow_panning() {
+    let mut c = client((800, 600), 100);
+    start_watch(&mut c);
+    while glasnost_sim::orders::blocked(session(&c).play.world()) {
+        session_mut(&mut c).step();
+    }
+    c.key(Key::Right, true);
+    key(&mut c, Key::Escape);
+    let settings = session(&c)
+        .pause_targets()
+        .rect_of(&PauseHit::Settings)
+        .unwrap();
+    click(&mut c, settings);
+    assert_eq!(c.shell.screen, Screen::Settings);
+    c.key(Key::Right, false);
+    key(&mut c, Key::Escape);
+    let resume = session(&c)
+        .pause_targets()
+        .rect_of(&PauseHit::Resume)
+        .unwrap();
+    click(&mut c, resume);
+    assert!(!session(&c).paused);
+    key(&mut c, Key::Char('1'));
+    assert!(profile(&c).following);
+    let tick = session(&c).play.world().tick;
+    c.update(1_000);
+    c.update(2_000);
+    assert!(session(&c).play.world().tick > tick);
+    assert!(profile(&c).following);
 }
 
 // design: watch mode. Entering Settings from Options ends a mouse press

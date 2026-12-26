@@ -1155,12 +1155,13 @@ impl Client {
     }
 
     /// A press from a watch match does not belong to the screen that
-    /// replaces it, even if a button appears at the same position.
+    /// replaces it. Settings can also consume a held arrow's release.
     fn cancel_watch_gesture(&mut self) {
         if let Some(s) = self.session.as_mut()
             && s.play.watching()
         {
             s.abandon_press();
+            self.held = [false; 4];
             self.press = None;
             self.touches.discard_gesture();
         }

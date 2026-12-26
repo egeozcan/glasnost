@@ -180,8 +180,9 @@ impl Session {
     }
 
     fn clear_inspection(&mut self) {
-        // Two players can have the same control at the same position.
-        self.observer.touched = None;
+        // A defeat can reveal an object or replace a control under a
+        // held button. Finish neither a click nor a tap across viewers.
+        self.abandon_press();
         self.play.clear_selection();
         self.hover = None;
         self.hover_mark = None;

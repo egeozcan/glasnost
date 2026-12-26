@@ -530,7 +530,7 @@ While watching, profile numbers take priority over custom player commands. Numbe
 
 ### Camera
 
-The wheel zooms about the pointer over the map. **−** and **+** (also **=**) and the sidebar buttons zoom about the centre. Clicking the percentage resets to 100%. The battlefield gets a larger source raster and keeps its display rectangle. Picking, overlays and both compositors use the same integer pixel centres. The radar outline, scrolling, edge clamps, audio and path reports use the actual world view. Watch inspection can reach objects beyond the 500-candidate selection-band cutoff of S-0214 claim 20.
+Each wheel event over the map zooms one step about the pointer, even when the browser combines multiple notches into one event. **−** and **+** (also **=**) and the sidebar buttons zoom about the centre. Clicking the percentage resets to 100%. The battlefield gets a larger source raster and keeps its display rectangle. Picking, overlays and both compositors use the same integer pixel centres. The radar outline, scrolling, edge clamps, audio and path reports use the actual world view. Watch inspection can reach objects beyond the 500-candidate selection-band cutoff of S-0214 claim 20.
 
 Zoom steps run from 100% to 25% and stop once the map fits. A final intermediate step can fit a large display within the device texture limit and our 12-million-pixel budget. **Limit** in the sidebar indicates that bound. The original 1:1 view remains available. The interface and the pointer keep their usual size. If the battlefield falls back to CPU rendering, zooming in reduces the work per frame and can make panning smoother.
 
