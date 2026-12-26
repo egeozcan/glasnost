@@ -523,6 +523,67 @@ fn starting_scene() -> Scene {
     s
 }
 
+// spec: S-0009 claims 45 and 46, S-0211 claims 6, 10 and 14.
+// design: C7-P7. The starting waypoint and the usual first ring of
+// purchases lie on rock for one player and water for the other.
+#[test]
+fn bases_tanks_and_infantry_start_on_passable_ground() {
+    use glasnost_map::terrain::land;
+    use glasnost_rules::layers::Layers;
+    for (layer, clear) in [(Layers::REFERENCE, false), (Layers::PLAY_FIXES, true)] {
+        let mut s = starting_scene();
+        s.ruleset.globals.quirks = layer.apply_quirks(s.ruleset.globals.quirks).unwrap();
+        for (start, terrain) in [(0, 7), (12, 9)] {
+            for dx in -4..=4 {
+                for dy in -4..=4 {
+                    s.set_cell(cell(start + dx, dy), common::code_tile(terrain), 0);
+                }
+            }
+        }
+        let w = load(&s).unwrap();
+        let units: Vec<_> = w.objects.values().filter(|o| o.on_map).collect();
+        assert_eq!(units.len(), 6);
+        for o in units {
+            let surface = w.cells.cell(o.pos.cell()).unwrap().land;
+            assert_eq!(
+                surface == land::CLEAR,
+                clear,
+                "{:?} on land {surface}",
+                o.kind
+            );
+        }
+    }
+}
+
+// spec: S-0009 claims 45 and 46. Design: C7-P7. Two numbered starts
+// can name the same cell. The later base must search around the first.
+#[test]
+fn coincident_starts_do_not_stack_the_base_vehicles() {
+    use glasnost_rules::layers::Layers;
+    for (layer, together) in [(Layers::REFERENCE, true), (Layers::PLAY_FIXES, false)] {
+        let mut s = starting_scene();
+        s.ruleset.globals.quirks = layer.apply_quirks(s.ruleset.globals.quirks).unwrap();
+        s.map.waypoints.insert(1, (40, 40));
+        s.setup.unit_count = 0;
+        let w = load(&s).unwrap();
+        let bases: Vec<_> = w
+            .objects
+            .values()
+            .filter(|o| o.on_map && o.kind == Kind::Vehicle)
+            .map(|o| o.pos.cell())
+            .collect();
+        assert_eq!(bases.len(), 2);
+        assert_eq!(bases[0], cell(0, 0));
+        assert_eq!(bases[0] == bases[1], together);
+        assert!(
+            (bases[0].x - bases[1].x)
+                .abs()
+                .max((bases[0].y - bases[1].y).abs())
+                <= 1
+        );
+    }
+}
+
 /// spec: S-0009 claim 45 (base unit, budget B = trunc((trunc(n / 2) + C) / n) × U, vehicles while R > trunc(B / 3), then infantry); claim 46 (the base unit at its base cell, the others by the placement search, facing 0, guard)
 #[test]
 fn claims_45_46_starting_units() {

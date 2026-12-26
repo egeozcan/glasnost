@@ -6,8 +6,8 @@ use glasnost_map::{CellXY, NO_OVERLAY};
 use glasnost_num::{F32, F64};
 use glasnost_rules::sim::{LocomotionClass, MovementZone};
 
-use crate::rules::{Kind, SimRules};
-use crate::world::World;
+use crate::rules::{Kind, SimRules, UnitRules};
+use crate::world::{Layer, ObjectId, World};
 
 /// Passability categories (S-0211 Terms).
 pub mod category {
@@ -210,6 +210,42 @@ pub fn enterable_by_class(
     }
     // spec: S-0211 claim 10 (ii) (no wall: on the cell's bridge deck, or M(ℓ, c) ≠ 0)
     deck || nonzero(r.multiplier(cell.land, class))
+}
+
+/// A ship needs actual water as well as a nonzero class multiplier.
+/// Test the layer it will occupy, including the channel below a bridge.
+pub(crate) fn suitable_surface(w: &World, u: &UnitRules, c: CellXY, layer: Layer) -> bool {
+    // design: C7-P7, S-0211 claims 10, 12 and 14.
+    let deck = layer == Layer::Deck;
+    if crate::naval::water_only(u)
+        && (deck
+            || !w.cells.cell(c).is_some_and(|cell| {
+                cell.land == land::WATER
+                    || (cell.land == land::BEACH && u.zone == MovementZone::WaterBeach)
+            }))
+    {
+        return false;
+    }
+    enterable_by_class(w.rules(), w, c, u.class, u.zone, deck)
+        && restricted_allows(w, c, u.restricted_to, deck)
+}
+
+/// Extra checks at game start and at a naval yard. A vehicle needs a
+/// free cell including incoming reservations. For infantry the starting
+/// search checks individual standing positions.
+pub(crate) fn ground_placement_ok(w: &World, id: ObjectId, c: CellXY) -> bool {
+    // design: C7-P7, S-0009 claim 46, S-0404 claim 13 and S-0209 claim 1.
+    if w.rules().quirks.unchecked_unit_placement {
+        return true;
+    }
+    let Some(o) = w.obj(id) else { return false };
+    let Some(u) = w.rules().unit(o.kind, o.type_index) else {
+        return false;
+    };
+    suitable_surface(w, u, c, Layer::Ground)
+        && (o.kind == Kind::Infantry
+            || (w.cells.list(c, Layer::Ground).is_empty()
+                && w.cells.occ(c, Layer::Ground).is_some_and(|occ| occ.empty())))
 }
 
 /// The restricted-land rule of S-0211 claim 14.

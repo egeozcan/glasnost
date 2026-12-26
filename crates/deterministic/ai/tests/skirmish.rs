@@ -7,6 +7,7 @@
 use std::collections::BTreeMap;
 
 use glasnost_ai::{fixture, skirmish};
+use glasnost_rules::layers::Layers;
 use glasnost_sim::econ::tech;
 use glasnost_sim::rules::Kind;
 use glasnost_sim::save;
@@ -294,7 +295,17 @@ fn climb_rules() -> std::sync::Arc<glasnost_sim::rules::SimRules> {
 #[test]
 #[ignore = "long in debug builds; run in release (`cargo test --release -p glasnost-ai -- --include-ignored`)"]
 fn builds_a_navy_on_a_water_map() {
-    navy_game(NAVAL_SEED).unwrap_or_else(|e| panic!("seed {NAVAL_SEED}: {e:?}"));
+    navy_game(NAVAL_SEED, Layers::REFERENCE).unwrap_or_else(|e| panic!("seed {NAVAL_SEED}: {e:?}"));
+}
+
+// spec: S-0404 claim 13, S-0211 claims 10 and 12, S-0504 claim 4.
+// design: C7-P7. Check the entire voyage under the client's default layer,
+// including production, movement, combat and the replay of the game.
+#[test]
+#[ignore = "long in debug builds; run in release with the naval skirmish"]
+fn ships_stay_on_water_and_fight_with_play_fixes() {
+    navy_game(NAVAL_SEED, Layers::PLAY_FIXES)
+        .unwrap_or_else(|e| panic!("seed {NAVAL_SEED}: {e:?}"));
 }
 
 /// The pass count of `navy_game` over a range of seeds
@@ -309,7 +320,7 @@ fn naval_seed_sweep() {
     let mut passed = 0;
     let mut failing: BTreeMap<String, u32> = BTreeMap::new();
     for seed in a..=b {
-        match navy_game(seed) {
+        match navy_game(seed, Layers::REFERENCE) {
             Ok(()) => passed += 1,
             Err(e) => {
                 println!("seed {seed}: {e:?}");
@@ -326,10 +337,15 @@ fn naval_seed_sweep() {
 }
 
 /// One seed's naval game, checked; the error names the first claim that fails.
-fn navy_game(seed: u32) -> Result<(), Vec<String>> {
+fn navy_game(seed: u32, layers: Layers) -> Result<(), Vec<String>> {
+    use glasnost_sim::rules::SimRules;
+    use std::sync::Arc;
+    let mut r = fixture::ruleset();
+    r.globals.quirks = layers.apply_quirks(r.globals.quirks).unwrap();
+    let rules = Arc::new(SimRules::new(&r, "synthetic-skirmish"));
     let map = fixture::map_islands();
     let run = skirmish::run(
-        fixture::rules(),
+        rules.clone(),
         &map,
         "synthetic-naval",
         fixture::catalogue(),
@@ -340,12 +356,13 @@ fn navy_game(seed: u32) -> Result<(), Vec<String>> {
     .expect("the naval skirmish loads");
     let mut most: [BTreeMap<String, usize>; 2] = Default::default();
     let mut yard_on_water = true;
+    let mut ships_on_water = true;
     let mut furthest = [0i32; 2];
     let mut ship_fired = false;
     let mut sunk = 0usize;
     let mut sinking_seen = std::collections::BTreeSet::new();
     run.replay
-        .run(fixture::rules(), &map, fixture::catalogue(), |w| {
+        .run(rules, &map, fixture::catalogue(), |w| {
             for h in 0..2u8 {
                 for (k, v) in counts(w, h) {
                     let e = most[usize::from(h)].entry(k).or_default();
@@ -376,6 +393,10 @@ fn navy_game(seed: u32) -> Result<(), Vec<String>> {
                         }
                     }
                     Some("BOAT") => {
+                        ships_on_water &= map
+                            .cells
+                            .get(o.pos.cell())
+                            .is_some_and(|x| x.tile == fixture::WATER_TILE);
                         let i = usize::from(h.0);
                         // How far east (house 0) or west (house 1) of its start the ship got.
                         let x = o.pos.cell().x - fixture::at(0, 0).x;
@@ -395,6 +416,9 @@ fn navy_game(seed: u32) -> Result<(), Vec<String>> {
     let mut failed: Vec<String> = Vec::new();
     if !yard_on_water {
         failed.push("every naval yard stands on water".into());
+    }
+    if !ships_on_water {
+        failed.push("every ship stays on water".into());
     }
     for name in ["NAVY", "BOAT"] {
         if !most.iter().any(|m| m.get(name).copied().unwrap_or(0) > 0) {

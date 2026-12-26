@@ -529,10 +529,6 @@ pub fn cell_test(w: &World, t: u32, top_left: CellXY, test: &Test) -> bool {
 
 /// [`cell_test`] with type `t`'s placement fields `p` already read.
 pub fn cell_test_with(w: &World, t: u32, p: &PlaceType, top_left: CellXY, test: &Test) -> bool {
-    if test.anywhere && p.anywhere {
-        // spec: S-0406 claim 3 (place-anywhere: none of (a) to (d) is asked; it takes precedence over a to-tile field)
-        return true;
-    }
     // The foundation cells of `cells_of`, in its order, without a list.
     let (fw, fh) = p.size;
     let mut cells = (0..fh.max(0)).flat_map(|dy| {
@@ -542,6 +538,23 @@ pub fn cell_test_with(w: &World, t: u32, p: &PlaceType, top_left: CellXY, test: 
             .filter(move |&dx| !lacks(dx))
             .map(move |dx| CellXY::new(top_left.x + dx, top_left.y + dy))
     });
+    // design: C7-P7, S-0406 claim 3 d. An unset water role can put
+    // clear tiles in the numeric range. Check the entire foundation
+    // before any single-cell or place-anywhere exceptions apply.
+    if p.naval
+        && !w.rules().quirks.unchecked_unit_placement
+        && !cells.clone().all(|c| {
+            w.cells
+                .cell(c)
+                .is_some_and(|s| s.land == glasnost_map::terrain::land::WATER)
+        })
+    {
+        return false;
+    }
+    if test.anywhere && p.anywhere {
+        // spec: S-0406 claim 3 (place-anywhere: none of (a) to (d) is asked; it takes precedence over a to-tile field)
+        return true;
+    }
     if p.to_tile {
         // spec: S-0406 claim 3 (to-tile rule: one foundation cell passing is enough; no cells passes)
         let mut any = false;

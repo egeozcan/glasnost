@@ -352,6 +352,45 @@ fn claim_9_no_destination_sets_down() {
     assert_eq!(health(&w, v), 100);
 }
 
+// design: C7-P7, S-0607 claims 15, 17 and 18, S-0209 claim 5.
+// Magnetic lift can take a ship inland. Only the landing cell must
+// support the ship, even with permissive terrain speed multipliers.
+#[test]
+fn a_ship_can_be_lifted_over_land_but_cannot_be_set_down_there() {
+    use glasnost_rules::sim::{LandType, LocomotionClass, Locomotor, MovementZone};
+    for wet in [false, true] {
+        let mut w = world(|r| {
+            r.globals.quirks.unchecked_unit_placement = false;
+            r.sim.land_types.entry(LandType::Water).or_default();
+            vehicle(r, "BOAT", |t| {
+                t.locomotor = Some(Locomotor::Ship);
+                t.locomotion_class = Some(LocomotionClass::Float);
+                t.movement_zone = Some(MovementZone::Water);
+            });
+        });
+        let start = at(6, 0);
+        let landing = at(3, 0);
+        if wet {
+            water(&mut w, &[start, landing]);
+        } else {
+            water(&mut w, &[start]);
+        }
+        let l = spawn(&mut w, Kind::Vehicle, "LIFTER", 0, at(0, 0));
+        let ship = spawn(&mut w, Kind::Vehicle, "BOAT", 1, start);
+        beam(&mut w, l, ship);
+        pull_over(&mut w, ship, 3);
+        order_lifter(&mut w, l);
+        assert!(lift::dropped(&w, ship));
+        if wet {
+            assert!(restored(&mut w, ship));
+            assert_eq!(w.obj(ship).unwrap().pos.cell(), landing);
+            assert_eq!(height(&w, ship), 0);
+        } else {
+            assert!(run_until(&mut w, 400, |w| w.obj(ship).is_none()));
+        }
+    }
+}
+
 // spec: S-0607 claim 17 and S-0504 claims 4 and 5: a drop onto blocked water sets the unit sinking; its death is credited to the dropper
 #[test]
 fn claim_17_blocked_water_sinks() {

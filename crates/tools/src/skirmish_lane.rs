@@ -4174,6 +4174,9 @@ fn sw_probe_line(w: &World) -> String {
     s
 }
 
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod placement_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;

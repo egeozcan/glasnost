@@ -104,10 +104,14 @@ fn accepts(w: &World, c: CellXY, infantry: bool) -> bool {
 /// rank order of claim 46 (rank 0 for b; with q = 17·(r − r₀), ρ(r) at
 /// q + 1, F(r, j) at q + 2 + j, G(r, j) at q + 10 + j): the draws taken are
 /// those of every rank up to the accepting candidate's.
-fn search(w: &mut World, b: CellXY, r0: i32, infantry: bool) -> Option<CellXY> {
+fn search(w: &mut World, b: CellXY, r0: i32, id: ObjectId) -> Option<CellXY> {
     let q = w.rules().quirks;
+    let infantry = w.obj(id)?.kind == Kind::Infantry;
+    // design: C7-P7. Keep the candidate order and draws of S-0009 claim 46.
+    let fits =
+        |w: &World, c| accepts(w, c, infantry) && crate::passability::ground_placement_ok(w, id, c);
     // spec: S-0009 claim 46 (the start element: b itself, no draw)
-    if accepts(w, b, infantry) {
+    if fits(w, b) {
         return Some(b);
     }
     let fp = *w.cells.footprint();
@@ -124,7 +128,7 @@ fn search(w: &mut World, b: CellXY, r0: i32, infantry: bool) -> Option<CellXY> {
         }
         for &c in &first {
             // spec: S-0009 claim 46 (a candidate equal to b other than the start element never takes the unit)
-            if c != b && accepts(w, c, infantry) {
+            if c != b && fits(w, c) {
                 return Some(c);
             }
         }
@@ -146,7 +150,7 @@ fn search(w: &mut World, b: CellXY, r0: i32, infantry: bool) -> Option<CellXY> {
                 f.y - ay
             });
             let c = CellXY::new(x, y);
-            if c != b && accepts(w, c, infantry) {
+            if c != b && fits(w, c) {
                 return Some(c);
             }
         }
@@ -277,10 +281,13 @@ pub fn give(w: &mut World, bases: &[Option<CellXY>], setup: &GameSetup) {
             };
             let id = objects::create(w, Kind::Vehicle, bt, Some(owner));
             // spec: S-0009 claim 46 (the base unit goes directly to its base cell's centre; a base cell that is not legal: the search with first radius 1, a departure)
-            let at = if w.cells.idx(b).is_some() {
+            // design: C7-P7. Two starts can share a cell. In play use
+            // the normal candidate checks even for the base unit. The
+            // search tries b first, with no draw on success.
+            let at = if q.unchecked_unit_placement && w.cells.idx(b).is_some() {
                 Some(b)
             } else {
-                search(w, b, BASE_RADIUS, false)
+                search(w, b, BASE_RADIUS, id)
             };
             let Some(c) = at else {
                 // spec: S-0009 claim 45 (early stop: the base unit cannot be placed; it is removed again) and S-0611 claim 14 (with its creation set: the newest creation, the search creates nothing)
@@ -332,7 +339,7 @@ pub fn give(w: &mut World, bases: &[Option<CellXY>], setup: &GameSetup) {
             let t = list[i as usize];
             let id = objects::create(w, kind, t, Some(owner));
             // spec: S-0009 claim 46 (every other starting unit: the placement search with first radius 4)
-            match search(w, b, UNIT_RADIUS, kind == Kind::Infantry) {
+            match search(w, b, UNIT_RADIUS, id) {
                 Some(c) => {
                     let p = standing_position(w, c, kind == Kind::Infantry);
                     put(w, id, c, p);

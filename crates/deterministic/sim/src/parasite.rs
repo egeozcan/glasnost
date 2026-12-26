@@ -663,6 +663,50 @@ pub fn leaving(w: &mut World, id: ObjectId) {
     }
 }
 
+/// When the host disappears, only its own place is becoming free.
+/// A vehicle already on its way there keeps its reservation.
+fn vehicle_release(w: &World, h: &Object, p: ObjectId) -> Option<(CellXY, Layer, u8)> {
+    use crate::cells::{Marker, position::CENTRE};
+    let o = w.obj(p)?;
+    let u = w.rules().unit(o.kind, o.type_index)?;
+    let here = h.pos.cell();
+    let claims = crate::drive::held_claims(w, h.id);
+    // design: C7-P7, S-0614 claims 15 and 23, S-0209 claim 1.
+    // The host has not been removed from the cell lists yet. Discount
+    // its claims, including ones it moved ahead to a neighbouring cell.
+    let free = |c: CellXY, layer: Layer| {
+        let Some(mut occ) = w.cells.occ(c, layer).copied() else {
+            return false;
+        };
+        if claims.contains(&(c, layer)) {
+            occ.vehicles = occ.vehicles.saturating_sub(1);
+        }
+        for mark in &mut occ.marks {
+            if mark.is_some_and(|m| matches!(m.by, Marker::Infantry(id, _) if id == h.id)) {
+                *mark = None;
+            }
+        }
+        // design: C7-P7, S-0211 claims 10 and 12. A water-only parasite
+        // cannot inherit a dry cell or a deck from the lost host.
+        w.cells.usable(c)
+            && occ.empty()
+            && !has_unit(w, c, layer, Some(h.id))
+            && crate::passability::suitable_surface(w, u, c, layer)
+    };
+    if host_cell_ok(w, h.id, p, here) && free(here, h.layer) {
+        return Some((here, h.layer, CENTRE));
+    }
+    // design: C7-P7, S-0614 claim 15 and S-0212 Terms. Try the usual
+    // forward neighbour first, then the rest clockwise. Stay adjacent.
+    let front = eight_direction(h.body.value(w.tick));
+    // spec: S-0212 Terms (eight step directions, clockwise from north)
+    (0..8).find_map(|offset| {
+        let c = neighbour(here, (front + offset) % 8);
+        let layer = surface_layer(w, h, c, CENTRE, false);
+        free(c, layer).then_some((c, layer, CENTRE))
+    })
+}
+
 fn host_lost(w: &mut World, host: ObjectId, p: ObjectId) {
     let Some(h) = w.obj(host).cloned() else {
         return;
@@ -678,7 +722,9 @@ fn host_lost(w: &mut World, host: ObjectId, p: ObjectId) {
     let hc = h.pos.cell();
     let f = h.body.value(w.tick);
     let infantry = w.obj(p).is_some_and(|o| o.kind == Kind::Infantry);
-    let at = if host_cell_ok(w, host, p, hc) {
+    let at = if !q.unchecked_unit_placement && !infantry {
+        vehicle_release(w, &h, p)
+    } else if host_cell_ok(w, host, p, hc) {
         // spec: S-0614 claim 15 (the host's position: a vehicle at the centre of its cell, at the deck's height on a bridge; an infantry parasite at the host's position class, S-0208 claim 2, with no regard to occupants and no draw)
         let class = if infantry {
             let (u, v) = (h.pos.x.rem_euclid(256), h.pos.y.rem_euclid(256)); // spec: S-0204 claim 2 (the point within its cell)

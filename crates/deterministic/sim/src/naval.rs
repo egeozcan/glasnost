@@ -26,11 +26,23 @@
 use glasnost_map::terrain::land;
 use glasnost_num::geom::{eight_direction, root_floor};
 use glasnost_num::{F32, F64, Rounding};
-use glasnost_rules::sim::{Locomotor as RsLocomotor, MovementZone};
+use glasnost_rules::sim::{LocomotionClass, Locomotor as RsLocomotor, MovementZone};
 use serde::{Deserialize, Serialize};
 
-use crate::rules::Kind;
+use crate::rules::{Kind, Locomotor, UnitRules};
 use crate::world::{ObjectId, Pos, World};
+
+/// A ship's movement requirements, independently of which production
+/// line builds it. A naval factory can also build amphibious transports.
+pub fn water_only(u: &UnitRules) -> bool {
+    // design: C7-P7, S-0504 claim 1, S-0211 claims 10 and 12.
+    u.locomotor == Locomotor::Ship
+        || matches!(u.zone, MovementZone::Water | MovementZone::WaterBeach)
+        || matches!(
+            u.class,
+            Some(LocomotionClass::Float | LocomotionClass::FloatBeach)
+        )
+}
 
 /// Ship wake period: tick numbers divisible by 8 (S-0504 claim 2, Constants).
 // spec: S-0504 Constants (ship wake period 8)

@@ -1342,8 +1342,8 @@ impl Brain {
         }
     }
 
-    /// Whether `o` is an armed ground vehicle of the plan's army that may
-    /// stand in an effect block of an iron curtain or a teleport.
+    /// An armed, non-organic vehicle of the plan's army. Ships can
+    /// receive an iron curtain but need a separate check for a teleport.
     fn army_vehicle(&self, w: &World, o: &glasnost_sim::world::Object) -> bool {
         o.kind == Kind::Vehicle
             && scripted::role_of(w, tech::type_of(o)) == Some(scripted::Role::Army)
@@ -1354,8 +1354,8 @@ impl Brain {
     /// neighbours) holding the most of the house's armed vehicles that a
     /// teleport would move (not protected: the warp leaves a protected
     /// object in place, claim 34), at least `min`, with none of its
-    /// infantry or organic units (the teleport kills organic units, claim
-    /// 35) and no ground unit of anyone else that the house sees (it would
+    /// infantry, organic units (claim 35), or ships that cannot land
+    /// there (claim 38) and no ground unit of anyone else the house sees (it would
     /// send them too); the first in cell order on equal counts. With
     /// `only`, that cell is the one block asked about.
     fn vehicle_block(&self, w: &World, min: usize, only: Option<CellXY>) -> Option<CellXY> {
@@ -1368,9 +1368,17 @@ impl Brain {
             .filter(|o| o.owner == Some(house))
             // design: own AI (#38) and S-0513 claim 34 (a protected object stays in place): a curtained vehicle is not counted
             .map(|o| {
+                // design: own AI, S-0513 claims 4, 34 and 38. The landing
+                // search chooses land. A ship anywhere in the source
+                // block would go with the group, so veto that block on
+                // both clicks, including when a ship has just joined it.
+                let can_land = self.army_vehicle(w, o)
+                    && w.rules()
+                        .unit(o.kind, o.type_index)
+                        .is_some_and(|u| !glasnost_sim::naval::water_only(u));
                 (
                     o.pos.cell(),
-                    self.army_vehicle(w, o),
+                    can_land,
                     !glasnost_sim::superweapons::protected(w, o.id),
                 )
             })

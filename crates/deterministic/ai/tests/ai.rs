@@ -33,6 +33,59 @@ fn start(seed: u32) -> Game {
     .expect("the synthetic skirmish loads")
 }
 
+// spec: S-0009 claims 45 and 46, S-0211 claims 10 and 12.
+// design: C7-P7. Isolate the starting purchases from the AI's later build
+// orders. Both seats can only buy boats, for the same budget on both maps.
+#[test]
+fn ai_starting_fleet_uses_open_water_or_refunds_the_budget() {
+    use glasnost_map::terrain::land;
+    use glasnost_rules::layers::Layers;
+    use glasnost_sim::rules::SimRules;
+    use std::sync::Arc;
+
+    let start_fleet = |map, layers: Layers| {
+        let mut r = fixture::ruleset();
+        r.globals.quirks = layers.apply_quirks(r.globals.quirks).unwrap();
+        for (name, u) in r.sim.vehicles.iter_mut().chain(&mut r.sim.infantry) {
+            u.allowed_to_start_in_multiplayer = Some(name == "BOAT");
+        }
+        let mut setup = fixture::setup(7);
+        setup.unit_count = 2;
+        Game::new(
+            Arc::new(SimRules::new(&r, "synthetic-fleet")),
+            &map,
+            "synthetic-fleet",
+            fixture::catalogue(),
+            setup,
+        )
+        .unwrap()
+        .world
+    };
+    let original = start_fleet(fixture::map(), Layers::REFERENCE);
+    let inland = start_fleet(fixture::map(), Layers::PLAY_FIXES);
+    let coast = start_fleet(fixture::map_naval(), Layers::PLAY_FIXES);
+    let mut occupied = std::collections::BTreeSet::new();
+    for h in [0, 1] {
+        assert_eq!(of(&original, h, "BOAT").len(), 2);
+        assert!(of(&inland, h, "BOAT").is_empty());
+        let boats = of(&coast, h, "BOAT");
+        assert_eq!(boats.len(), 2);
+        let mut refund = 0;
+        for id in boats {
+            let boat = coast.obj(id).unwrap();
+            let cell = boat.pos.cell();
+            assert!(occupied.insert(cell));
+            assert_eq!(coast.cells.cell(cell).unwrap().land, land::WATER);
+            refund += coast.rules().vehicles[boat.type_index as usize].cost;
+        }
+        let seat = usize::from(h);
+        assert_eq!(
+            inland.houses[seat].credits,
+            coast.houses[seat].credits + refund
+        );
+    }
+}
+
 fn name(w: &World, id: ObjectId) -> Option<String> {
     let o = w.obj(id)?;
     let r = w.rules();

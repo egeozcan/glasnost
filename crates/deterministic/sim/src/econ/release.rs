@@ -535,6 +535,16 @@ pub fn release(w: &mut World, k: ObjectId, unit: ObjectId) -> Outcome {
         Kind::Infantry => infantry(w, k, unit, true),
         // spec: S-0404 claim 13 (naval vehicle factory row)
         Kind::Vehicle if naval => naval_row(w, k, unit),
+        // design: C7-P7 (S-0404 claim 13). A water-only vehicle cannot
+        // travel along a ground factory's exit track.
+        Kind::Vehicle
+            if !w.rules().quirks.unchecked_unit_placement
+                && w.obj(unit)
+                    .and_then(|o| w.rules().unit(kind, o.type_index))
+                    .is_some_and(crate::naval::water_only) =>
+        {
+            Outcome::Failed
+        }
         // spec: S-0404 claim 13 (ground vehicle factory row)
         Kind::Vehicle => ground(w, k, unit),
         // spec: S-0404 claim 13 (aircraft factory row)
@@ -751,7 +761,11 @@ fn naval_row(w: &mut World, k: ObjectId, unit: ObjectId) -> Outcome {
             .cell(cell)
             .is_some_and(|x| x.land == glasnost_map::terrain::land::WATER);
         // spec: S-0404 claim 13 (that cell is the exit cell when it is water, holds no unit, infantry, aircraft or building, and is usable)
-        if water && !holds_object(w, cell) && w.cells.usable(cell) {
+        if water
+            && !holds_object(w, cell)
+            && w.cells.usable(cell)
+            && crate::passability::ground_placement_ok(w, unit, cell)
+        {
             exit = Some(cell);
         }
     }
@@ -762,10 +776,13 @@ fn naval_row(w: &mut World, k: ObjectId, unit: ObjectId) -> Outcome {
             .and_then(|u| u.class);
         crate::regions::ensure(w);
         // spec: S-0404 claim 13 (otherwise the nearby-cell search of S-0212 claim 25 around c's cell for the unit's movement kind)
-        exit = crate::path::nearby(
+        // design: C7-P7. Filter during the ring search so an unsuitable
+        // first result cannot hide a valid launch site farther out.
+        exit = crate::path::nearby_filtered(
             w,
             cc,
             crate::path::NearbyUse::Scatter { class, deck: false },
+            Some(&|w, c| crate::passability::ground_placement_ok(w, unit, c)),
         );
     }
     let Some(exit) = exit else {

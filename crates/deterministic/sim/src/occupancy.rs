@@ -713,6 +713,15 @@ pub fn vehicle_outcome_of(w: &World, mv: &Mover<'_>, c: CellXY, reference: i32) 
         return Outcome::Blocked;
     };
     let (obj_layer, rec_layer) = layers_for(w, c, reference);
+    // design: C7-P7 (S-0211 claims 10 and 12). A ship may use the
+    // channel under a bridge, never the deck. Apply this before any
+    // entry override, also for placement by a crate or a free unit.
+    if !r.quirks.unchecked_unit_placement
+        && crate::naval::water_only(u)
+        && !crate::passability::suitable_surface(w, u, c, obj_layer)
+    {
+        return Outcome::Blocked;
+    }
     let Some(cell) = w.cells.cell(c) else {
         return Outcome::Blocked;
     };

@@ -408,6 +408,36 @@ fn teleports_a_pair_of_vehicles() {
     );
 }
 
+// design: own AI, S-0513 claims 4, 34 and 38. The AI always chooses
+// land for its second stage. Do not select a fleet as the first stage.
+#[test]
+fn a_pair_of_ships_is_not_a_source_for_a_land_teleport() {
+    let (mut g, yard) = ready("CHRONOGATEB");
+    let w = &mut g.world;
+    let c = spot(yard, 10, 8);
+    for cell in [c, spot(c, 1, 0)] {
+        w.cells.grid.get_mut(cell).unwrap().land = glasnost_map::terrain::land::WATER;
+        testkit::spawn(w, Kind::Vehicle, "BOAT", 0, cell, 0);
+    }
+    glasnost_sim::tick::step(w);
+    let orders = think(w);
+    assert!(fires(&orders, "CHRONOGATE", w).is_empty());
+}
+
+// design: own AI, S-0512 claim 10 and S-0513 claims 4 and 34. A ship
+// can enter the selected block between the two clicks. It would travel
+// too, even though enough land vehicles still occupy the block.
+#[test]
+fn a_ship_entering_a_picked_block_prevents_a_land_teleport() {
+    let (mut w, c) = picked((10, 8));
+    let shore = spot(c, 1, 1);
+    w.cells.grid.get_mut(shore).unwrap().land = glasnost_map::terrain::land::WATER;
+    testkit::spawn(&mut w, Kind::Vehicle, "BOAT", 0, shore, 0);
+    let orders = think(&w);
+    assert!(fires(&orders, "CHRONOWARP", &w).is_empty());
+    assert!(fires(&orders, "CHRONOGATE", &w).is_empty());
+}
+
 // The teleport: the first stage on a group of armed vehicles, the second
 // stage (only once a source is held) on a free block next to the enemy base.
 #[test]

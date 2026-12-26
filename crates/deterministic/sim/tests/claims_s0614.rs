@@ -1131,6 +1131,70 @@ fn claim_15_host_lost_places_at_the_host() {
     assert!(!parasite::held(&w, p));
 }
 
+// spec: S-0614 claims 15 and 23, S-0209 claim 1.
+// design: C7-P7. The host can give up its own place on destruction,
+// but another vehicle may already be on the way to that same place.
+#[test]
+fn a_released_drone_respects_incoming_reservations() {
+    use glasnost_rules::layers::Layers;
+    for reserved in [false, true] {
+        let mut r = ruleset();
+        r.globals.quirks = Layers::PLAY_FIXES.apply_quirks(r.globals.quirks).unwrap();
+        let mut w = game_of(&r);
+        let here = cell(2, 0);
+        let host = spawn(&mut w, Kind::Vehicle, "BUGGY", 1, here, 0);
+        let p = spawn(&mut w, Kind::Vehicle, "DRONE", 0, cell(0, 0), 64);
+        shoot(&mut w, p, Target::Object(host));
+        assert_eq!(parasite::host_of(&w, p), Some(host));
+        if reserved {
+            w.cells.claim_vehicle(here, Layer::Ground, true);
+        }
+        glasnost_sim::objects::remove(&mut w, host);
+        let released = w.obj(p).unwrap();
+        assert!(released.on_map);
+        let c = released.pos.cell();
+        assert_eq!(
+            c.x.abs_diff(here.x).max(c.y.abs_diff(here.y)),
+            u32::from(reserved)
+        );
+        assert_eq!(w.cells.occ(here, Layer::Ground).unwrap().vehicles, 1);
+        assert_eq!(w.cells.occ(c, Layer::Ground).unwrap().vehicles, 1);
+    }
+}
+
+// spec: S-0614 claim 15, S-0211 claims 10 and 12.
+// design: C7-P7. A host lost on dry land cannot leave a water-only
+// parasite on the ground. Use adjacent water when available.
+#[test]
+fn a_released_naval_parasite_needs_water() {
+    let mut r = ruleset();
+    r.globals.quirks = glasnost_rules::layers::Layers::PLAY_FIXES
+        .apply_quirks(r.globals.quirks)
+        .unwrap();
+    for radius in [0, 1] {
+        let (mut w, squid, host, _) = grappled(&r);
+        let hc = w.obj(host).unwrap().pos.cell();
+        for dy in -radius..=radius {
+            for dx in -radius..=radius {
+                let c = CellXY::new(hc.x + dx, hc.y + dy);
+                w.cells.grid.get_mut(c).unwrap().tile = 0;
+                glasnost_sim::load::recalc_cells(&mut w, &[c]);
+                glasnost_sim::regions::cell_changed(&mut w, c);
+                assert_ne!(w.cells.cell(c).unwrap().land, land::WATER);
+            }
+        }
+        glasnost_sim::objects::remove(&mut w, host);
+        if radius == 0 {
+            let released = w.obj(squid).unwrap();
+            assert!(released.on_map);
+            assert_eq!(w.cells.cell(released.pos.cell()).unwrap().land, land::WATER);
+        } else {
+            // spec: S-0614 claim 15 (failed release, no position).
+            assert!(w.obj(squid).is_none());
+        }
+    }
+}
+
 // spec: S-0614 claim 15 and S-0302 (the host destroyed by deliveries: released at its removal)
 #[test]
 fn claim_15_host_destroyed_by_deliveries() {
