@@ -221,6 +221,41 @@ fn every_named_sound_plays() {
     assert!(faults.is_empty(), "{faults:#?}");
 }
 
+/// Check the takes after the bank's IMA compression. A report should
+/// start with the shot, ring down quietly and vary on repeat fire.
+// spec: S-0701 claims 14 and 21 (random sample selection and weapon reports)
+#[test]
+fn weapon_reports_have_distinct_takes_and_clean_edges() {
+    let idx = Idx::parse(&files()["audio.idx"]).unwrap();
+    let bag = &files()["audio.bag"];
+    let sounds = ini("soundmd.ini");
+    let mut heard = BTreeSet::new();
+    let reports = rules::weapon_reports();
+    let peak = |s: &[i16]| s.iter().map(|v| v.unsigned_abs()).max().unwrap_or(0);
+    assert!(!reports.is_empty());
+    for name in reports {
+        let keys = &sounds[name];
+        let value = |key| keys.iter().find(|(k, _)| k == key).unwrap().1.as_str();
+        assert!(
+            value("Control").split_whitespace().any(|c| c == "RANDOM"),
+            "{name}"
+        );
+        let takes: Vec<_> = value("Sounds").split_whitespace().collect();
+        assert!(takes.len() >= 2, "{name}");
+        for take in takes {
+            let pcm = idx.find(take).unwrap().decode(bag).unwrap();
+            assert_eq!(pcm.channels, 1, "{take}");
+            let samples = pcm.samples;
+            let ten_ms = pcm.sample_rate as usize / 100;
+            let tail = samples.len() - ten_ms / 2;
+            assert!(peak(&samples[..ten_ms]) > 8192, "late attack in {take}");
+            assert!(peak(&samples[tail..]) < 512, "cut tail in {take}");
+            assert!(peak(&samples) < 32767, "clipping in {take}");
+            assert!(heard.insert(samples), "duplicate take {take}");
+        }
+    }
+}
+
 /// Stream the actual compressed tracks, including their final partial
 /// blocks, through the same file-backed player as a native game.
 // spec: S-0703 claims 1a, 2, 4, 5, 8 and 10 to 13 (track files, list order and screen tracks)

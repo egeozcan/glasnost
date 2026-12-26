@@ -3,6 +3,7 @@
 use glasnost_fmt::pcm::Pcm;
 
 mod music;
+mod weapons;
 pub use music::tune;
 
 /// Samples per second.
@@ -195,7 +196,7 @@ fn boom(size: f32, seed: u32) -> Vec<f32> {
     b
 }
 
-/// A gun's report: brightness and weight from 0 to 1.
+/// A slam for doors and building placement.
 fn bang(bright: f32, weight: f32, seed: u32) -> Vec<f32> {
     let secs = 0.18 + 0.55 * weight;
     let crack = fade(
@@ -223,27 +224,6 @@ fn bang(bright: f32, weight: f32, seed: u32) -> Vec<f32> {
     crush(&mut b, 2.2);
     echo(&mut b, 0.055, 0.12 + 0.10 * weight, 0.35);
     b
-}
-
-/// A beam: a chord that slides, for the Compact.
-fn beam(secs: f32, from: f32, to: f32, seed: u32) -> Vec<f32> {
-    let f = move |t: f32| to + (from - to) * (-t * 7.0 / secs).exp();
-    let a = glide(secs, f, saw);
-    let b = glide(secs, move |t| f(t) * 1.503, sine);
-    let c = glide(secs, move |t| f(t) * 2.007 + 30.0 * (t * 160.0).sin(), sine);
-    let h = band(&hiss(secs, seed), 3000.0, 8000.0);
-    let mut o = fade(
-        mix(vec![
-            (0.45, 0.0, low(&a, 4200.0)),
-            (0.5, 0.0, b),
-            (0.4, 0.0, c),
-            (0.35, 0.0, h),
-        ]),
-        0.004,
-        secs * 0.32,
-    );
-    echo(&mut o, 0.06, 0.25, 0.4);
-    o
 }
 
 /// A wet spit, for the Choir.
@@ -354,7 +334,10 @@ const fn snd(
     }
 }
 
-const GUN: &str = "Control=RANDOM;Volume=72;FShift=-6 6;VShift=12";
+// Leave space for impacts and voices when a group fires together.
+const GUN: &str = "Control=RANDOM;Volume=70;FShift=-6 6;VShift=12;Limit=3";
+const HEAVY: &str = "Control=RANDOM;Volume=78;Priority=HIGH;FShift=-5 5;VShift=10;Limit=2;Range=18";
+const EFFECT: &str = "Control=RANDOM;Volume=72;FShift=-6 6;VShift=12";
 const BIG: &str = "Control=RANDOM;Volume=92;Priority=HIGH;FShift=-5 5;Range=18";
 const UI: &str = "Type=GLOBAL;Volume=70;Limit=2";
 const HUM: &str = "Control=LOOP;Volume=34;Priority=LOW;Limit=3;Range=8";
@@ -396,78 +379,33 @@ fn murmur(secs: f32, notes: &[f32], seed: u32) -> Vec<f32> {
 
 /// The sounds.
 pub const SOUNDS: &[Sound] = &[
-    snd("SndPulse", 3, GUN, |s| {
-        beam(0.16, 2100.0 + 90.0 * s as f32, 520.0, s)
-    }),
-    snd("SndArc", 2, GUN, |s| {
-        mix(vec![
-            (0.8, 0.0, beam(0.35, 420.0, 1500.0, s)),
-            (0.5, 0.0, arc(0.3, s + 5)),
-        ])
-    }),
-    snd("SndBeam", 2, GUN, |s| {
-        beam(0.55, 1250.0, 760.0 + 40.0 * s as f32, s)
-    }),
-    snd("SndSun", 2, GUN, |s| {
-        mix(vec![
-            (1.0, 0.0, beam(0.8, 1760.0, 880.0, s)),
-            (0.5, 0.0, bell(1760.0, 0.25)),
-        ])
-    }),
-    snd("SndBolt", 3, GUN, |s| {
-        mix(vec![
-            (1.0, 0.0, beam(0.30, 900.0, 190.0 + 14.0 * s as f32, s)),
-            (0.5, 0.0, bang(0.8, 0.2, s + 60)),
-        ])
-    }),
-    snd("SndLens", 2, BIG, |s| {
-        mix(vec![
-            (
-                0.5,
-                0.0,
-                fade(
-                    glide(0.35, |t| 200.0 + 2400.0 * t * t * 8.0, sine),
-                    0.3,
-                    0.05,
-                ),
-            ),
-            (1.0, 0.28, beam(1.1, 2300.0, 330.0, s)),
-        ])
-    }),
-    snd("SndStub", 3, GUN, |s| {
-        mix((0..3)
-            .map(|k| (1.0, k as f32 * 0.075, bang(0.9, 0.12, s * 7 + k)))
-            .collect())
-    }),
-    snd("SndRattle", 3, GUN, |s| {
-        mix((0..4)
-            .map(|k| (1.0, k as f32 * 0.052, bang(0.7, 0.25, s * 9 + k + 40)))
-            .collect())
-    }),
-    snd("SndShell", 3, GUN, |s| bang(0.5, 0.62, s + 100)),
-    snd("SndRivet", 2, GUN, |s| {
-        mix(vec![
-            (1.0, 0.0, bang(0.6, 0.5, s + 130)),
-            (0.35, 0.01, bell(620.0, 0.09)),
-        ])
-    }),
-    snd("SndHeavy", 2, BIG, |s| {
-        mix(vec![
-            (1.0, 0.0, bang(0.35, 1.0, s + 140)),
-            (0.8, 0.09, bang(0.3, 1.0, s + 150)),
-        ])
-    }),
-    snd("SndMortar", 2, BIG, |s| {
-        mix(vec![
-            (
-                1.0,
-                0.0,
-                fade(glide(0.35, |t| 210.0 - 330.0 * t, soft_square), 0.004, 0.06),
-            ),
-            (0.9, 0.0, bang(0.1, 0.9, s + 160)),
-        ])
-    }),
-    snd("SndRocket", 3, GUN, |s| {
+    snd("SndPulse", 3, GUN, weapons::pulse),
+    snd("SndArc", 2, GUN, weapons::arc),
+    snd("SndBeam", 2, GUN, weapons::beam),
+    snd("SndSun", 2, GUN, weapons::sun),
+    snd("SndBolt", 3, GUN, weapons::bolt),
+    snd("SndLens", 3, HEAVY, weapons::lens),
+    snd("SndStub", 3, GUN, weapons::stub),
+    snd("SndRattle", 3, GUN, weapons::rattle),
+    snd("SndShell", 3, GUN, weapons::shell),
+    snd("SndRivet", 2, GUN, weapons::rivet),
+    snd("SndHeavy", 4, HEAVY, weapons::heavy),
+    snd("SndMortar", 3, HEAVY, weapons::mortar),
+    snd("SndMissile", 3, GUN, weapons::missile),
+    snd("SndTorch", 2, GUN, weapons::torch),
+    snd("SndBomb", 2, GUN, weapons::bomb),
+    snd("SndFlak", 3, GUN, weapons::flak),
+    snd("SndThorn", 3, GUN, weapons::thorn),
+    snd("SndSpore", 2, GUN, weapons::spore),
+    snd("SndSpit", 3, GUN, weapons::spit),
+    snd("SndSpitBig", 3, HEAVY, weapons::bile),
+    snd("SndJolt", 3, GUN, weapons::jolt),
+    snd("SndBite", 3, GUN, weapons::bite),
+    snd("SndChant", 2, GUN, weapons::chant),
+    snd("SndShriek", 2, HEAVY, weapons::shriek),
+    // Liftoff, burning, electric shock, cloaking and parachutes have
+    // their own sounds, independent of the weapon reports.
+    snd("SndRocket", 3, EFFECT, |s| {
         fade(
             sweep(&hiss(1.0, s + 170), |t| {
                 700.0 + 4200.0 * (t * 7.0).min(1.0) * (-t * 2.2).exp()
@@ -476,92 +414,17 @@ pub const SOUNDS: &[Sound] = &[
             0.32,
         )
     }),
-    snd("SndFlame", 2, GUN, |s| {
+    snd("SndFlame", 2, EFFECT, |s| {
         let f = sweep(&hiss(0.9, s + 180), |t| {
             900.0 + 500.0 * (t * 31.0).sin() + 300.0 * (t * 47.0).sin()
         });
         fade(f, 0.05, 0.4)
     }),
-    snd("SndFlak", 3, GUN, |s| {
-        mix((0..2)
-            .map(|k| (1.0, k as f32 * 0.085, bang(0.45, 0.42, s * 5 + k + 190)))
-            .collect())
-    }),
-    snd("SndThorn", 3, GUN, |s| {
-        mix(vec![
-            (
-                1.0,
-                0.0,
-                fade(glide(0.09, |t| 1500.0 - 9000.0 * t, sine), 0.001, 0.02),
-            ),
-            (
-                0.8,
-                0.0,
-                fade(band(&hiss(0.18, s + 200), 2500.0, 7500.0), 0.004, 0.035),
-            ),
-        ])
-    }),
-    snd("SndSpore", 2, GUN, |s| {
-        mix(vec![
-            (1.0, 0.0, squelch(0.35, 1.0, s + 210)),
-            (
-                0.5,
-                0.05,
-                fade(band(&hiss(0.7, s + 211), 500.0, 1800.0), 0.05, 0.2),
-            ),
-        ])
-    }),
-    snd("SndSpit", 3, GUN, |s| squelch(0.32, 1.2, s + 220)),
-    snd("SndSpitBig", 2, BIG, |s| {
-        mix(vec![
-            (1.0, 0.0, squelch(0.7, 2.2, s + 230)),
-            (
-                0.8,
-                0.0,
-                fade(glide(0.5, |t| 70.0 + 60.0 * t, soft_square), 0.02, 0.12),
-            ),
-        ])
-    }),
-    snd("SndZap", 3, GUN, |s| arc(0.6, s + 240)),
-    snd("SndBite", 3, GUN, |s| {
-        mix(vec![
-            (
-                1.0,
-                0.0,
-                fade(
-                    low(&glide(0.28, |t| 150.0 - 180.0 * t, saw), 900.0),
-                    0.02,
-                    0.09,
-                ),
-            ),
-            (
-                0.9,
-                0.16,
-                fade(band(&hiss(0.06, s + 250), 800.0, 4000.0), 0.001, 0.015),
-            ),
-        ])
-    }),
+    snd("SndZap", 3, EFFECT, |s| arc(0.6, s + 240)),
     snd("SndHymn", 2, "Volume=80;Control=RANDOM", |s| {
         fade(murmur(1.5, &[220.0, 277.2, 329.6], s + 260), 0.25, 0.6)
     }),
-    snd("SndShriek", 2, BIG, |s| {
-        let a = glide(
-            0.9,
-            |t| 900.0 + 1500.0 * (t * 6.0).min(1.0) + 90.0 * (t * 190.0).sin(),
-            saw,
-        );
-        let mut o = fade(
-            mix(vec![
-                (0.6, 0.0, band(&a, 800.0, 5200.0)),
-                (0.5, 0.0, murmur(0.8, &[466.2, 493.9], s + 270)),
-            ]),
-            0.05,
-            0.3,
-        );
-        echo(&mut o, 0.09, 0.3, 0.5);
-        o
-    }),
-    snd("SndDrop", 2, GUN, |_| {
+    snd("SndDrop", 2, EFFECT, |_| {
         fade(glide(1.1, |t| 1300.0 - 800.0 * t, sine), 0.08, 0.5)
     }),
     snd(

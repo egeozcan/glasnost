@@ -1,6 +1,7 @@
 //! `cargo run --release -p glasnost-freepack --example sheets -- DIR` writes
-//! contact sheets of the art. Append `sounds` to export all sounds as WAVs
-//! or `music` for just the soundtrack, numbered and titled in play order.
+//! contact sheets of the art. Append `sounds` to export all sounds as WAVs,
+//! `weapons` for every take of the firing sounds, or `music` for just the
+//! soundtrack, numbered and titled in play order.
 
 use std::path::PathBuf;
 
@@ -128,10 +129,20 @@ fn vehicle(id: &str, facings: &[u16], shadows: bool) -> Vec<Picture> {
     out
 }
 
-fn sounds(dir: &std::path::Path, music_only: bool) {
+fn sounds(dir: &std::path::Path, group: &str) {
     let save = |name: String, p: glasnost_fmt::pcm::Pcm| {
         std::fs::write(dir.join(format!("{name}.wav")), p.to_wav()).unwrap();
     };
+    if group == "weapons" {
+        let reports = rules::weapon_reports();
+        for sound in audio::SOUNDS.iter().filter(|s| reports.contains(s.name)) {
+            for i in 0..sound.takes {
+                save(format!("{}-{}", sound.name, i + 1), sound.take(i));
+            }
+        }
+        return;
+    }
+    let music_only = group == "music";
     for (i, (_, title, _)) in text::TUNES.iter().enumerate() {
         let name = if music_only {
             format!("{:02} {title}", i + 1)
@@ -206,8 +217,8 @@ fn main() {
     if want("panel") {
         interface(&dir, &save);
     }
-    if let Some(group @ ("sounds" | "music")) = only.as_deref() {
-        sounds(&dir, group == "music");
+    if let Some(group @ ("sounds" | "music" | "weapons")) = only.as_deref() {
+        sounds(&dir, group);
     }
 }
 

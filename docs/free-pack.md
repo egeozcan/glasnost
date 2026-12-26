@@ -28,12 +28,24 @@ Every picture, model, sound, voice, tune, map, name and number is made by the co
 | Icons | `cameo.rs`, `portrait.rs` | ray-traced scenes of every type and superweapon |
 | Interface | `panel.rs`, `font.rs` | cursors, buttons, health and load pips, the game font |
 | Colours | `palette.rs` | palettes, their theater versions and the voxel lighting table |
-| Sounds and speech | `audio.rs`, `speech.rs`, `text.rs` | effects, three announcers and a voice for every unit, spoken by a small formant synthesiser |
+| Sounds and speech | `audio.rs`, `audio/weapons.rs`, `speech.rs`, `text.rs` | effects, three announcers and a voice for every unit, spoken by a small formant synthesiser |
 | Music | `audio/music.rs`, `audio/music/` | three screen themes and six skirmish tracks in stereo |
 | Maps | `maps.rs`, `maps/atlas.rs` | 28 maps for 2 to 8 players, including the 20 below |
 | Texts | `text.rs` | the string table |
 
 There is no campaign and there are no films. The film archive is an empty stand-in, because the importer wants it to exist.
+
+## Weapon sounds
+
+The Combine's rifles fire short bursts and its cannons have a heavy recoil clank. The Compact's beams ring as they change pitch. The Choir's acid guns cough and spit. Each weapon report has several takes, made from waves and filtered noise. The mixer varies the pitch and volume a little on each shot.
+
+To hear every take as a WAV without building the rest of the pack, run
+
+```sh
+cargo run -p glasnost-freepack --example sheets -- target/weapon-sounds weapons
+```
+
+The filenames use the weapon's `Report` name and a take number. For example, `SndHeavy-1.wav` is one discharge. The twin guns play a report for each round.
 
 ## Soundtrack
 

@@ -1257,7 +1257,7 @@ Range=6.75
 Speed=32
 Projectile=Rocket
 Warhead=Pierce
-Report=SndRocket
+Report=SndMissile
 Anim=FLASHO
 [TorchJet]
 Damage=36
@@ -1266,7 +1266,7 @@ Range=3.25
 Speed=30
 Projectile=FireGout
 Warhead=Torch
-Report=SndFlame
+Report=SndTorch
 [RivetCannon]
 Damage=98
 ROF=34
@@ -1302,7 +1302,7 @@ Range=7.5
 Speed=36
 Projectile=AirRocket
 Warhead=Blast
-Report=SndRocket
+Report=SndMissile
 Burst=2
 [RattleGun]
 Damage=14
@@ -1368,7 +1368,7 @@ Range=2.5
 Speed=20
 Projectile=Bomb
 Warhead=BigBlast
-Report=SndDrop
+Report=SndBomb
 [TowerShell]
 Damage=78
 ROF=52
@@ -1437,7 +1437,7 @@ Range=7
 Speed=100
 Projectile=Unseen
 Warhead=Hymn
-Report=SndHymn
+Report=SndChant
 [CantorShriek]
 Damage=85
 ROF=70
@@ -1513,7 +1513,7 @@ Range=6.75
 Speed=100
 Projectile=Unseen
 Warhead=Shock
-Report=SndZap
+Report=SndJolt
 IsElectricBolt=yes
 [KrakenGush]
 Damage=225
@@ -1556,7 +1556,7 @@ Range=9.25
 Speed=100
 Projectile=Unseen
 Warhead=Shock
-Report=SndZap
+Report=SndJolt
 IsElectricBolt=yes
 [FurnaceLift]
 Damage=100
@@ -1582,6 +1582,16 @@ Speed=100
 Projectile=Unseen
 Warhead=Torch
 ";
+
+/// The distinct sounds used when weapons fire, in sound-name order.
+// spec: S-0701 claim 21 (weapon reports)
+pub fn weapon_reports() -> std::collections::BTreeSet<&'static str> {
+    WEAPONS
+        .lines()
+        .filter_map(|line| line.strip_prefix("Report="))
+        .flat_map(|names| names.split(',').map(str::trim))
+        .collect()
+}
 
 /// Projectiles.
 const PROJECTILES: &str = "
