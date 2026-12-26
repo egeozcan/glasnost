@@ -243,3 +243,38 @@ fn image_views_draw_like_uploaded_images() {
         }
     }
 }
+
+/// design: watch mode. At 50% every pixel centre falls on a texel
+/// boundary. An inexact quotient could pick its neighbour instead.
+#[test]
+fn a_zoomed_battlefield_samples_the_same_texels_as_the_cpu() {
+    let Some((device, queue)) = device() else {
+        return;
+    };
+    let (w, h) = (1068, 810);
+    let rgba: Vec<u8> = (0..2 * h)
+        .flat_map(|y| {
+            (0..2 * w)
+                .flat_map(move |x| [((x % 2) * 255) as u8, ((y % 2) * 255) as u8, x as u8, 255])
+        })
+        .collect();
+    let mut batch = Batch2d::new(&device, OFFSCREEN_FORMAT);
+    batch.upload_atlas(&queue, &mut Atlas::default());
+    batch.set_palettes(&device, &queue, &[palette(0)]);
+    batch.set_image(&device, &queue, 1, 2 * w, 2 * h, &rgba);
+    let quads = [Quad::image(
+        1,
+        (2 * w as i32, 2 * h as i32),
+        [0, 0, w as i32, h as i32],
+    )];
+    batch.prepare(&device, &queue, (w, h), &quads);
+    let got = render_rgba(&device, &queue, w, h, |pass| batch.draw(pass));
+    let wrong = got
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .enumerate()
+        .filter(|(i, px)| px[0] != 255 || px[1] != 255 || px[2] != ((i % w as usize) * 2 + 1) as u8)
+        .count();
+    assert_eq!(wrong, 0);
+}

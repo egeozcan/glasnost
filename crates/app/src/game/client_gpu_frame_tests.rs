@@ -341,3 +341,45 @@ fn a_view_without_covers_keeps_an_unchanged_battlefield() {
     );
     drawn_anew_then_kept(&device, &queue, &mut kept, &mut c, "the covers gone");
 }
+
+// design: watch mode. Changes of viewpoint in one tick must invalidate
+// the kept battlefield and radar together. Exercise covered pans too.
+#[test]
+fn watch_zoom_and_vision_match_a_new_gpu_drawer_before_the_next_tick() {
+    use glasnost_ui::watch::{Action, Vision};
+    let Some((device, queue)) = device() else {
+        return;
+    };
+    let mut c = client((805, 605), 125);
+    super::watch_tests::start_watch(&mut c);
+    let houses: Vec<_> = glasnost_ui::watch::players(session(&c).play.world()).collect();
+    let mut kept = GpuDraw::new(&device, OFFSCREEN_FORMAT);
+    c.new_device();
+    frame(&device, &queue, &mut kept, &mut c);
+    for action in [
+        Action::ZoomOut,
+        Action::ZoomOut,
+        Action::ZoomOut,
+        Action::Profile(houses[0]),
+        Action::Vision(Vision::Fog),
+        Action::Home,
+        Action::Cycle(true),
+        Action::Vision(Vision::All),
+        Action::Vision(Vision::Player),
+        Action::Overview,
+        Action::ResetZoom,
+    ] {
+        let s = session_mut(&mut c);
+        s.watch_action(action, None);
+        if action == Action::Home {
+            s.scroll((17, 9));
+        }
+        let (got, _) = frame(&device, &queue, &mut kept, &mut c);
+        c.new_device();
+        let want = fresh(&device, &queue, &mut c);
+        assert!(got == want, "{action:?} left stale pixels");
+        let (again, stats) = frame(&device, &queue, &mut kept, &mut c);
+        assert_eq!(stats.map.passes, 0, "{action:?} didn't keep the frame");
+        assert!(again == got, "{action:?} not stable");
+    }
+}

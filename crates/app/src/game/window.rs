@@ -1053,6 +1053,9 @@ impl GpuDraw {
         }
         // design: render (#101): a new game tries the GPU again
         self.fallback.frame(&mut client.cpu_map, serial);
+        if let Some(s) = &mut client.session {
+            s.watch_texture_limit(device.limits().max_texture_dimension_2d);
+        }
         let (list, images) = client.frame();
         self.laps = DrawLaps {
             hud: self.lap() - start,

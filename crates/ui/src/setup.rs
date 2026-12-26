@@ -1019,6 +1019,13 @@ impl Setup {
             (Some((text, bad)), _) => Some((text.clone(), *bad)),
             _ if !matched => Some(("No map matches the search and filters".to_owned(), true)),
             (None, Some(p)) => Some((p.to_string(), true)),
+            (None, None) if room.is_none() && self.watching() => Some((
+                "Observer mode     Wheel to zoom, 1-8 to follow a player".into(),
+                false,
+            )),
+            (None, None) if room.is_none() => {
+                Some(("To watch a match, change You to AI.".into(), false))
+            }
             (None, None) => None,
         };
         if let Some((text, bad)) = note {
@@ -1029,6 +1036,7 @@ impl Setup {
         let back = Rect::new(outer.right() - 230, by, 100, 20);
         let go = Rect::new(outer.right() - 120, by, 110, 20);
         let (back_label, go_label, go_on) = match room {
+            None if self.watching() => ("Back", "Watch game", problem.is_none() && matched),
             None => ("Back", "Start game", problem.is_none() && matched),
             // The host starts a setup without a problem; the others say
             // ready or not.

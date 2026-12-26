@@ -600,7 +600,7 @@ pub struct Live {
     pieces_drawn: BTreeSet<ObjectId>,
     /// Each vehicle's target-line timer: the tick number *t*₀ of its latest
     /// starting shot (S-0301 claim 24 b).
-    target_lines: BTreeMap<ObjectId, i32>,
+    target_lines: BTreeMap<ObjectId, (i32, Option<HouseId>)>,
     /// The drawing's cosmetic stream, for the playback draws the
     /// simulation does not take (a seam: S-0109 claim 28 puts them on the
     /// scenario stream once playback is in the simulation).
@@ -638,6 +638,8 @@ pub struct Live {
     /// The house whose eyes the cloak drawing uses (S-0516 claims 28 and
     /// 29); `None` (the viewer) draws every object as its owner sees it.
     viewer: Option<HouseId>,
+    /// Additional culling in a restricted observer view only.
+    watch_sight: Option<super::watch::Sight>,
     /// The serial of the teleport source marker shown to the viewer
     /// (S-0513 claim 33), while it plays.
     source_marker: Option<u32>,
@@ -1604,6 +1606,7 @@ impl Live {
             debug_markers: true,
             move_flash,
             viewer: None,
+            watch_sight: None,
             source_marker: None,
             rings: BTreeMap::new(),
             ringed: BTreeMap::new(),
@@ -2559,6 +2562,13 @@ impl Live {
         // spec: S-0302 claim 12 (The building's light: a hit the building survives does not change its light source, so its health takes no part here)
         let mut sources = Vec::new();
         for id in lit {
+            if self
+                .watch_sight
+                .as_ref()
+                .is_some_and(|s| !s.visible(&self.world, id))
+            {
+                continue;
+            }
             let Some(o) = self.world.obj(id) else {
                 continue;
             };
@@ -2685,7 +2695,29 @@ impl Live {
     /// Sets the house whose eyes the cloak drawing uses (S-0516 claims 28
     /// and 29); `None` draws every object as its owner sees it.
     pub fn set_viewer(&mut self, viewer: Option<HouseId>) {
+        if self.viewer != viewer {
+            // spec: S-0513 claim 33 (a source marker belongs to its viewer)
+            self.drop_source_marker();
+        }
         self.viewer = viewer;
+    }
+
+    pub(crate) fn set_watch_sight(&mut self, sight: Option<super::watch::Sight>) {
+        self.set_viewer(sight.as_ref().map(|s| s.house));
+        self.watch_sight = sight;
+    }
+
+    fn watch_cell(&self, c: CellXY) -> bool {
+        self.watch_sight
+            .as_ref()
+            .is_none_or(|s| s.clear(&self.world, c))
+    }
+
+    fn watch_pixel(&self, x: i32, y: i32) -> bool {
+        self.watch_sight.as_ref().is_none_or(|s| {
+            let (x, y) = glasnost_render::projection::flat_cell(x, y);
+            s.clear(&self.world, CellXY::new(x, y))
+        })
     }
 
     /// Applies how the viewer sees an object's cloak to its drawn items
@@ -3499,8 +3531,8 @@ impl Live {
                 Effect::Anim { .. } | Effect::ShotAnim { .. } => continue,
                 Effect::TargetLine { firer, house } => {
                     // spec: S-0301 claim 24 a and b (started only for the local player who owns the vehicle at the shot; a new start restarts the 15 ticks; our viewer with no local player shows every line)
-                    if self.viewer.is_none_or(|v| house == Some(v)) {
-                        self.target_lines.insert(firer, now);
+                    if self.watch_sight.is_some() || self.viewer.is_none_or(|v| house == Some(v)) {
+                        self.target_lines.insert(firer, (now, house));
                     }
                     continue;
                 }
@@ -3939,7 +3971,10 @@ impl Live {
     /// The session can supply its canonical world without swapping it in.
     fn mobile_type(&self, w: &World, o: &Object) -> Option<(Kind, usize)> {
         use glasnost_sim::econ::inplace::{Form, deployed_image};
-        if !o.kind.is_mobile() || !o.on_map {
+        if !o.kind.is_mobile()
+            || !o.on_map
+            || self.watch_sight.as_ref().is_some_and(|s| !s.body(w, o))
+        {
             return None;
         }
         // spec: S-0517 claim 12 (the presentation stands in for the
@@ -4272,7 +4307,15 @@ impl Live {
         let mut gone: BTreeSet<u32> = self
             .building_ids
             .iter()
-            .filter(|(_, id)| self.world.obj(**id).is_none_or(|o| !o.on_map))
+            .filter(|(_, id)| {
+                self.world.obj(**id).is_none_or(|o| {
+                    !o.on_map
+                        || self
+                            .watch_sight
+                            .as_ref()
+                            .is_some_and(|s| !s.body(&self.world, o))
+                })
+            })
             .map(|(i, _)| *i)
             .collect();
         gone.extend(self.live_gates.iter().copied());
@@ -4499,6 +4542,11 @@ impl Live {
             .objects
             .values()
             .filter(|o| o.kind == SimKind::Building && o.on_map && !kept_map.contains(&o.id))
+            .filter(|o| {
+                self.watch_sight
+                    .as_ref()
+                    .is_none_or(|s| s.body(&self.world, o))
+            })
             .filter_map(|o| {
                 let idx = (*self.types.get(&(o.kind, o.type_index))?)?;
                 let owner = o
@@ -4581,6 +4629,15 @@ impl Live {
             .iter()
             .filter_map(|a| {
                 let e = a.entry.as_ref().filter(|e| e.sprite)?;
+                if let Some(s) = &self.watch_sight
+                    && (!s.clear(&self.world, a.pos.cell())
+                        || [a.owner, a.ring, a.drainer, a.shooter.map(|(id, _)| id)]
+                            .into_iter()
+                            .flatten()
+                            .any(|id| self.world.obj(id).is_some_and(|o| !s.body(&self.world, o))))
+                {
+                    return None;
+                }
                 if !self.warning_shown(a, &mut sensors) {
                     return None;
                 }
@@ -4685,6 +4742,14 @@ impl Live {
         self.laps.order += self.lap_end(&mut lap);
         self.draw_effects(scene);
         self.draw_lines(inputs, scene);
+        // design: watch mode. Cached beams, bolts and waves are world
+        // pixels. Clip the frame's copy so another viewer can reuse them.
+        if self.watch_sight.is_some() {
+            for group in &mut scene.spots {
+                Arc::make_mut(&mut group.spots).retain(|p| self.watch_pixel(p.x, p.y));
+            }
+            scene.spots.retain(|g| !g.spots.is_empty());
+        }
         self.draw_status(inputs, scene);
         // design: render (#104): the transient voxel images no redraw has used for a while are released
         self.painter.end_redraw(scene);
@@ -4788,6 +4853,7 @@ impl Live {
         // spec: S-0525 claim 13 (each field is a light source; every change of it relights the cells it reaches)
         glasnost_sim::radiation::lights(&self.world)
             .iter()
+            .filter(|l| self.watch_cell(l.centre))
             .map(|l| {
                 glasnost_render::light::LightSource::field(
                     (l.centre.x, l.centre.y),
@@ -4870,6 +4936,9 @@ impl Live {
         let mut ids = Vec::new();
         for s in self.world.gas.systems.values() {
             for p in &s.particles {
+                if !self.watch_cell(p.pos.cell()) {
+                    continue;
+                }
                 let Some(t) = self.rules.gas.particles.get(p.type_index as usize) else {
                     continue;
                 };
@@ -4934,7 +5003,7 @@ impl Live {
         let mut ids = Vec::new();
         for p in self.world.projectiles.values() {
             // spec: S-0306 claim 28 (nothing for a projectile waiting for its detonation animation)
-            if p.nuke_wait.is_some() {
+            if p.nuke_wait.is_some() || !self.watch_cell(p.pos.cell()) {
                 continue;
             }
             let Some((idx, l)) = self.projectile_look(p.weapon).cloned() else {
@@ -4996,6 +5065,9 @@ impl Live {
         let mut list = Vec::new();
         let mut ids = Vec::new();
         for (id, p) in &self.world.pieces {
+            if !self.watch_cell(p.pos.cell()) {
+                continue;
+            }
             let Some(idx) = self
                 .piece_table
                 .get(p.type_index as usize)
@@ -5070,9 +5142,13 @@ impl Live {
         let world = &self.world;
         // A timer past its 15 ticks, or of a vehicle no longer in the game, has nothing more to draw.
         self.target_lines
-            .retain(|id, t0| t - *t0 < TARGET_LINE_TICKS && world.obj(*id).is_some());
-        let lines: Vec<(ObjectId, i32)> = self.target_lines.iter().map(|(k, v)| (*k, *v)).collect();
-        for (id, t0) in lines {
+            .retain(|id, (t0, _)| t - *t0 < TARGET_LINE_TICKS && world.obj(*id).is_some());
+        for (&id, &(t0, owner)) in &self.target_lines {
+            // spec: S-0301 claim 24. A profile switch can happen while a
+            // line is live. Check the original firing house at draw time.
+            if self.viewer.is_some() && self.viewer != owner {
+                continue;
+            }
             // spec: S-0301 claim 24 b (drawn in every drawn frame with 0 ≤ t − t₀ < 15)
             if !(0..TARGET_LINE_TICKS).contains(&(t - t0)) {
                 continue;
@@ -5095,6 +5171,11 @@ impl Live {
             let a = glasnost_sim::combat::position::turret_pivot(&self.world, id);
             // spec: S-0301 claim 24 e (the led aim point of the current target, recomputed in every drawn frame)
             let b = glasnost_sim::combat::projectile::led_aim_point(&self.world, id, target);
+            if self.watch_sight.as_ref().is_some_and(|s| {
+                !s.target(world, target) || !s.clear(world, a.cell()) || !s.clear(world, b.cell())
+            }) {
+                continue;
+            }
             // spec: S-0301 claim 24 f (both projected as every object's position, height lift included)
             let start = project_lifted(a.x, a.y, a.z);
             let end = project_lifted(b.x, b.y, b.z);
@@ -5343,7 +5424,9 @@ impl Live {
         }
         let now = self.shown_tick();
         for t in &self.transients {
-            if let Some(m) = t.marker(now) {
+            if let Some(m) = t.marker(now)
+                && self.watch_pixel(t.at.0, t.at.1)
+            {
                 let item = self.cache.marker_item(scene, m, t.at);
                 scene.items.push(item);
             }
@@ -5705,7 +5788,13 @@ impl Live {
             let Some(o) = self.world.obj(id) else {
                 continue;
             };
-            if !o.on_map || o.kind == SimKind::Terrain {
+            if !o.on_map
+                || o.kind == SimKind::Terrain
+                || self
+                    .watch_sight
+                    .as_ref()
+                    .is_some_and(|s| !s.body(&self.world, o))
+            {
                 continue;
             }
             let infantry = o.kind == SimKind::Infantry;

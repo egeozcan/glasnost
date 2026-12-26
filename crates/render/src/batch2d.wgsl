@@ -66,10 +66,10 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     if (mode == 0u) {
         return unpack(in.rgba);
     }
-    // The texel of this pixel: pixel centres scaled from the destination to
-    // the source rectangle (exact for 1:1 and integer ratios).
-    let l = floor(in.local);
-    let t = vec2<i32>(floor((l + vec2<f32>(0.5, 0.5)) * vec2<f32>(in.src.zw) / vec2<f32>(in.dsize)));
+    // Same integer pixel centres as batch2d::texel. On a downscaled
+    // image, a float reciprocal can round a texel boundary one pixel low.
+    let l = vec2<i32>(floor(in.local));
+    let t = ((2 * l + vec2<i32>(1)) * in.src.zw) / (2 * in.dsize);
     let texel = in.src.xy + clamp(t, vec2<i32>(0, 0), in.src.zw - vec2<i32>(1, 1));
     if (mode == 3u) {
         return textureLoad(image, texel, 0);

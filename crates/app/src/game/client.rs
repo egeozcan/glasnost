@@ -920,6 +920,9 @@ impl Client {
         } else if self.shell.screen == Screen::Game
             && let Some(s) = self.session.as_mut()
         {
+            if s.play.watching() && self.mods != Modifiers::default() {
+                return;
+            }
             s.wheel(delta);
         }
     }
@@ -965,7 +968,7 @@ impl Client {
         if self.pointer.is_some_and(|p| s.on_map(p)) {
             // design: touch and touchpad scrolling (lead's request 2026-11-10): the content follows the fingers, so the centre moves against the delta
             s.pan((dx.saturating_neg(), dy.saturating_neg()));
-        } else {
+        } else if !s.play.watching() {
             let rows = self.wheel_strip.add(dy, s.strip_pitch());
             self.wheel_rows(rows);
         }
@@ -997,11 +1000,22 @@ impl Client {
     pub fn touch(&mut self, phase: touch::Phase, id: u64, p: Point, now_ms: i64, mods: Modifiers) {
         if phase == touch::Phase::Start {
             self.gesture();
+            if self.shell.screen == Screen::Game
+                && let Some(s) = self.session.as_mut()
+                && s.play.watching()
+                && self.touches.starts_gesture(id)
+            {
+                s.start_watch_touch(p, mods);
+            }
         }
         let (region, pitch) = match (&self.shell.screen, self.session.as_ref()) {
             (Screen::Game, Some(s)) if !s.paused => (
                 if s.on_map(p) {
                     touch::Region::Map
+                } else if s.play.watching() {
+                    // There is no icon strip. A swipe here must not turn
+                    // into wheel zoom at an unrelated mouse position.
+                    touch::Region::Other
                 } else {
                     touch::Region::Bar
                 },
@@ -1017,6 +1031,7 @@ impl Client {
             Some(Gesture::Pan(d)) => {
                 if self.shell.screen == Screen::Game
                     && let Some(s) = self.session.as_mut()
+                    && (!s.play.watching() || s.watch_drag_active())
                 {
                     s.pan(d);
                 }
@@ -1024,6 +1039,14 @@ impl Client {
             Some(Gesture::Rows(n)) if self.picker_scrolls() => self.picker_rows(n),
             Some(Gesture::Rows(n)) => self.wheel_rows(n),
             Some(Gesture::Click(b, at)) => {
+                if self.shell.screen == Screen::Game
+                    && let Some(s) = self.session.as_mut()
+                    && s.play.watching()
+                    && (!s.watch_tap_matches(at, mods) || (s.paused && b != Button::Left))
+                {
+                    self.pointer_left();
+                    return;
+                }
                 self.pointer_moved(at);
                 self.pointer_down(b, at);
                 self.pointer_up(b, at, mods);
@@ -1131,8 +1154,24 @@ impl Client {
         }
     }
 
+    /// A press from a watch match does not belong to the screen that
+    /// replaces it. Settings can also consume a held arrow's release.
+    fn cancel_watch_gesture(&mut self) {
+        if let Some(s) = self.session.as_mut()
+            && s.play.watching()
+        {
+            s.abandon_press();
+            self.held = [false; 4];
+            self.press = None;
+            self.touches.discard_gesture();
+        }
+    }
+
     /// What the client does after a gesture in the game.
     fn session_event(&mut self, e: SessionEvent) {
+        if !matches!(e, SessionEvent::None) {
+            self.cancel_watch_gesture();
+        }
         match e {
             SessionEvent::Leave => {
                 self.session = None;
@@ -1194,6 +1233,11 @@ impl Client {
     /// A key went down or up.
     pub fn key(&mut self, k: Key, down: bool) {
         if down {
+            // design: watch mode. A late key event after a focus change
+            // must not open Options or activate its focused control.
+            if !self.focused && self.session.as_ref().is_some_and(|s| s.play.watching()) {
+                return;
+            }
             self.gesture();
         }
         // The type-select role ends when its key comes up, wherever the
@@ -1284,7 +1328,14 @@ impl Client {
             s.delete_key();
             return;
         }
-        match bound_with(&self.settings.bindings, k) {
+        // A number assigned to a player command still opens its profile
+        // when there is no played house. Diagnostics work in both modes.
+        let binding = bound_with(&self.settings.bindings, k).filter(|b| {
+            !s.play.watching()
+                || !matches!(k, Key::Char('0'..='8'))
+                || matches!(b, Bound::PathReport | Bound::Mark | Bound::Trace)
+        });
+        match binding {
             Some(Bound::Options) => {
                 s.open_options();
             }
@@ -1300,6 +1351,28 @@ impl Client {
             Some(Bound::TypeSelect) => s.type_select_key(true),
             Some(Bound::RouteMode) => s.route_key(true),
             Some(Bound::MakeGroup) => self.group_held = self.group_fallback,
+            None if s.play.watching() => {
+                use glasnost_ui::watch::Action;
+                let m = self.mods;
+                if m.force_move
+                    || m.force_fire
+                    || m.attack_move_mode
+                    || self.group_held
+                    || (m.force_select && k != Key::Char('+'))
+                {
+                    return;
+                }
+                let action = match k {
+                    Key::Char(c @ '0'..='8') => {
+                        s.watch_number((c as u8 - b'0') as usize);
+                        return;
+                    }
+                    Key::Char('-') => Action::ZoomOut,
+                    Key::Char('+' | '=') => Action::ZoomIn,
+                    _ => return,
+                };
+                s.watch_action(action, None);
+            }
             None => {
                 // spec: S-0213 claim 22 (the control-group defaults: the digit alone selects the group, Shift with it adds the group to the selection, Ctrl with it makes the group, Alt with it selects the group and centres the view; digits 1 to 9 for groups 1 to 9 and 0 for group 10)
                 // design: a digit no other binding takes; with several modifiers Ctrl wins, then Alt, then Shift. On the web the held make-group key plays Ctrl's part (M8 A4 round 5 seams).
@@ -1465,6 +1538,13 @@ impl Client {
     /// The window lost or gained the focus (S-0201 claim 9).
     pub fn focus(&mut self, on: bool) {
         self.focused = on;
+        // A watch shortcut can arrive before the first update with the
+        // new focus state. Gate all camera controls immediately.
+        if let Some(s) = self.session.as_mut()
+            && s.play.watching()
+        {
+            s.focused = on;
+        }
         if !on {
             self.held = [false; 4];
             self.group_held = false;
@@ -1474,7 +1554,11 @@ impl Client {
             if let Some(s) = self.session.as_mut() {
                 s.type_select_cancel();
                 s.route_key(false);
-                s.abandon_press();
+                if s.play.watching() {
+                    self.cancel_watch_gesture();
+                } else {
+                    s.abandon_press();
+                }
             }
         }
     }
@@ -1591,6 +1675,7 @@ impl Client {
         }
         self.captions.update(now_ms);
         if let Some(end) = s.play.end() {
+            self.cancel_watch_gesture();
             self.shell.game_over(end);
             if let Some(a) = self.audio.as_mut() {
                 // spec: S-0703 claim 12 and S-0701 claim 30 (our engine: the end screen opens at the end of the cycle that runs the end delay's final tick, after that cycle's audio pass; no music update after it; the score track starts)
