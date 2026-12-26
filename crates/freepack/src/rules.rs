@@ -219,6 +219,7 @@ Primary=TorchJet
 Prerequisite=KIBARR,KIRADR
 Explodes=yes
 Owner=@KI
+DeathWeapon=BoilerBurst
 [KIFOREM]
 Cost=1550
 Strength=380
@@ -288,6 +289,9 @@ ImmuneToPsionics=yes
 BuildLimit=1
 Prerequisite=VCBARR,VCLABO
 Owner=@VC
+Deployer=yes
+DeployFire=yes
+UndeployDelay=8
 [CVMAN]
 Cost=45
 Strength=40
@@ -347,7 +351,6 @@ Strength=310
 Armor=medium
 Speed=8
 Sight=7
-Turret=yes
 Primary=SkiffBolt
 Prerequisite=MEFACT
 Weight=3
@@ -712,7 +715,7 @@ Cost=1150
 Strength=170
 Armor=light
 Speed=32
-ROT=4
+ROT=10
 Sight=8
 Ammo=2
 Primary=SwiftDart
@@ -725,10 +728,11 @@ Cost=1300
 Strength=290
 Armor=light
 Speed=22
-ROT=3
+ROT=8
 Sight=7
 Ammo=3
 Primary=DropBomb
+Fighter=yes
 Dock=KIPADS
 Prerequisite=KIPADS
 Owner=@KI
@@ -737,7 +741,7 @@ Cost=1100
 Strength=210
 Armor=light
 Speed=27
-ROT=5
+ROT=8
 Sight=8
 Ammo=2
 Primary=MothDust
@@ -804,12 +808,12 @@ const BUILDINGS: [(Role, [[i32; 3]; 3], &str); 16] = [
     (
         Role::Gun,
         [[620, 470, -18], [580, 620, -12], [600, 450, -12]],
-        "Armor=steel\nSight=7\nBuildCat=Combat\nTurret=yes\nTurretAnimIsVoxel=yes\nPowered=yes\nPrerequisite=BARRACKS\nGuardRange=9\nIsBaseDefense=yes\n",
+        "Armor=steel\nSight=7\nBuildCat=Combat\nTurret=yes\nTurretAnimIsVoxel=yes\nTurretAnimY=15\nTurretAnimZAdjust=-16\nPowered=yes\nPrerequisite=BARRACKS\nGuardRange=9\nIsBaseDefense=yes\n",
     ),
     (
         Role::Flak,
         [[760, 480, -28], [700, 640, -22], [720, 460, -20]],
-        "Armor=steel\nSight=9\nBuildCat=Combat\nTurret=yes\nTurretAnimIsVoxel=yes\nPowered=yes\nPrerequisite=BARRACKS\nGuardRange=11\nIsBaseDefense=yes\n",
+        "Armor=steel\nSight=9\nBuildCat=Combat\nTurret=yes\nTurretAnimIsVoxel=yes\nTurretAnimY=15\nTurretAnimZAdjust=-16\nPowered=yes\nPrerequisite=BARRACKS\nGuardRange=11\nIsBaseDefense=yes\nLandTargeting=1\nNavalTargeting=6\n",
     ),
     (
         Role::Heavy,
@@ -1038,17 +1042,19 @@ MaxNumberOccupants=8
 CanOccupyFire=yes
 ";
 
-/// Weapons. The first two letters of the comments give their side.
+/// The three arsenals, then weapons used by the silo and the Burner.
+// spec: S-0301 claims 20-22 (shot animations), S-0306 claims 1, 23,
+// S-0312 (DeathWeapon), S-0215 (DeployFire)
 const WEAPONS: &str = "
 [PulseRifle]
 Damage=17
 ROF=22
 Range=4.75
 Speed=100
-Projectile=Unseen
+Projectile=PulseShot
 Warhead=Pulse
 Report=SndPulse
-Anim=FLASHC
+Anim=IONJET
 [PulseNest]
 Damage=20
 ROF=20
@@ -1062,7 +1068,7 @@ OccupantAnim=FLASHC
 Damage=40
 ROF=62
 Range=7.5
-Speed=42
+Speed=80
 Projectile=ArcDart
 Warhead=Lance
 Report=SndArc
@@ -1099,10 +1105,11 @@ Anim=FLASHX
 Damage=70
 ROF=50
 Range=9
-Speed=60
+Speed=80
 Projectile=AirDart
-Warhead=Burst
+Warhead=IonBurst
 Report=SndArc
+Anim=FLASHC
 [SkiffBolt]
 Damage=44
 ROF=46
@@ -1111,7 +1118,7 @@ Speed=70
 Projectile=Bolt
 Warhead=Lance
 Report=SndBolt
-Anim=FLASHC
+Anim=IONJET
 [HaloBeam]
 Damage=84
 ROF=62
@@ -1131,19 +1138,19 @@ Damage=16
 ROF=18
 Range=5
 Speed=100
-Projectile=Unseen
+Projectile=PulseShot
 Warhead=Pulse
 Report=SndPulse
-Anim=FLASHC
+Anim=IONJET
 [VigilFlak]
 Damage=32
 ROF=22
 Range=9.5
-Speed=80
+Speed=92
 Projectile=AirBolt
-Warhead=Burst
+Warhead=IonBurst
 Report=SndArc
-Anim=FLASHC
+Anim=IONJET
 [LensBeam]
 Damage=135
 ROF=128
@@ -1164,19 +1171,20 @@ Damage=21
 ROF=15
 Range=5.5
 Speed=90
-Projectile=Bolt
+Projectile=KiteBolt
 Warhead=Lance
 Report=SndPulse
 Burst=2
+Anim=IONJET
 [KeelBolt]
 Damage=54
 ROF=42
 Range=7.5
-Speed=70
-Projectile=Bolt
+Speed=96
+Projectile=DeckBolt
 Warhead=Lance
 Report=SndBolt
-Anim=FLASHC
+Anim=IONJET
 [SpireBeam]
 Damage=205
 ROF=118
@@ -1196,11 +1204,12 @@ Anim=FLASHX
 Damage=110
 ROF=26
 Range=6
-Speed=70
-Projectile=ArcDart
+Speed=72
+Projectile=StrikeDart
 Warhead=Lance
 Report=SndArc
 Burst=2
+Anim=FLASHC
 [TowerBolt]
 Damage=62
 ROF=38
@@ -1209,14 +1218,14 @@ Speed=80
 Projectile=Bolt
 Warhead=Lance
 Report=SndBolt
-Anim=FLASHC
+Anim=IONJET
 [TowerDart]
 Damage=48
 ROF=30
 Range=10.5
-Speed=60
-Projectile=AirDart
-Warhead=Burst
+Speed=82
+Projectile=WatchDart
+Warhead=IonBurst
 Report=SndArc
 Anim=FLASHC
 [PrismLance]
@@ -1232,15 +1241,16 @@ LaserInnerColor=255,255,255
 LaserOuterColor=40,220,255
 LaserOuterSpread=30,30,0
 LaserDuration=20
+Anim=FLASHX
 [StubGun]
 Damage=15
 ROF=17
 Range=4.25
 Speed=100
-Projectile=Unseen
+Projectile=Tracer
 Warhead=Slug
 Report=SndStub
-Anim=FLASHO
+Anim=GUNJET
 [StubNest]
 Damage=18
 ROF=15
@@ -1254,7 +1264,7 @@ OccupantAnim=FLASHO
 Damage=46
 ROF=74
 Range=6.75
-Speed=32
+Speed=73
 Projectile=Rocket
 Warhead=Pierce
 Report=SndMissile
@@ -1267,61 +1277,63 @@ Speed=30
 Projectile=FireGout
 Warhead=Torch
 Report=SndTorch
+Anim=FLASHO
 [RivetCannon]
 Damage=98
 ROF=34
 Range=6.25
-Speed=90
+Speed=88
 Projectile=Shell
 Warhead=Pierce
 Report=SndRivet
-Anim=FLASHO
+Anim=BIGJET
 [RivetShell]
 Damage=52
 ROF=54
 Range=5.5
-Speed=60
+Speed=94
 Projectile=Shell
 Warhead=Pierce
 Report=SndShell
-Anim=FLASHB
+Anim=BIGJET
 [AnvilTwin]
 Damage=74
 ROF=88
 Range=6
-Speed=60
+Speed=90
 Projectile=Shell
 Warhead=Pierce
 Report=SndHeavy
-Anim=FLASHB
+Anim=BIGJET
 Burst=2
 [AnvilRack]
 Damage=40
 ROF=80
-Range=7.5
-Speed=36
+Range=8
+Speed=70
 Projectile=AirRocket
-Warhead=Blast
+Warhead=RackBurst
 Report=SndMissile
 Burst=2
+Anim=FLASHO
 [RattleGun]
 Damage=14
 ROF=11
 Range=5
 Speed=100
-Projectile=Unseen
+Projectile=Tracer
 Warhead=Slug
 Report=SndRattle
-Anim=FLASHO
+Anim=GUNJET
 [RattleFlak]
 Damage=30
 ROF=19
 Range=9
-Speed=70
+Speed=94
 Projectile=FlakShell
 Warhead=Burst
 Report=SndFlak
-Anim=FLASHO
+Anim=GUNJET
 [ThumperMortar]
 Damage=125
 ROF=136
@@ -1337,19 +1349,19 @@ Damage=25
 ROF=13
 Range=5
 Speed=100
-Projectile=Unseen
+Projectile=GunRun
 Warhead=Slug
 Report=SndRattle
-Anim=FLASHO
+Anim=GUNJET
 [TugShell]
 Damage=62
 ROF=56
 Range=7
-Speed=60
+Speed=92
 Projectile=Shell
 Warhead=Pierce
 Report=SndShell
-Anim=FLASHB
+Anim=BIGJET
 [DreadShell]
 Damage=130
 ROF=150
@@ -1359,34 +1371,35 @@ Speed=34
 Projectile=Mortar
 Warhead=BigBlast
 Report=SndHeavy
-Anim=FLASHB
+Anim=BIGJET
 Burst=2
 [DropBomb]
 Damage=155
 ROF=14
-Range=2.5
-Speed=20
+Range=4.75
+Speed=45
 Projectile=Bomb
 Warhead=BigBlast
 Report=SndBomb
+Anim=RELEASE
 [TowerShell]
 Damage=78
 ROF=52
 Range=7.25
 Speed=70
-Projectile=Shell
+Projectile=GuardShell
 Warhead=Pierce
 Report=SndShell
-Anim=FLASHB
+Anim=BIGJET
 [TowerFlak]
 Damage=44
 ROF=24
 Range=10
-Speed=70
-Projectile=FlakShell
+Speed=96
+Projectile=WatchFlak
 Warhead=Burst
 Report=SndFlak
-Anim=FLASHO
+Anim=GUNJET
 [SlagMortar]
 Damage=165
 ROF=104
@@ -1401,16 +1414,17 @@ Anim=FLASHB
 Damage=14
 ROF=16
 Range=4.5
-Speed=90
+Speed=80
 Projectile=Thorn
 Warhead=Barb
 Report=SndThorn
+Anim=SAPJET
 [ThornNest]
 Damage=17
 ROF=14
 Range=5.75
-Speed=90
-Projectile=Thorn
+Speed=100
+Projectile=Unseen
 Warhead=Barb
 Report=SndThorn
 OccupantAnim=FLASHG
@@ -1418,10 +1432,11 @@ OccupantAnim=FLASHG
 Damage=39
 ROF=64
 Range=7.25
-Speed=34
+Speed=61
 Projectile=Spore
 Warhead=Acid
 Report=SndSpore
+Anim=FLASHG
 [HoundBite]
 Damage=78
 ROF=24
@@ -1430,6 +1445,7 @@ Speed=100
 Projectile=Unseen
 Warhead=Bite
 Report=SndBite
+Anim=CHOMP
 [ChoirHymn]
 Damage=2
 ROF=95
@@ -1438,6 +1454,7 @@ Speed=100
 Projectile=Unseen
 Warhead=Hymn
 Report=SndChant
+Anim=CHIME
 [CantorShriek]
 Damage=85
 ROF=70
@@ -1447,47 +1464,53 @@ Projectile=Unseen
 Warhead=Shriek
 Report=SndShriek
 AreaFire=yes
+Anim=CHIME
 [BeetleSpit]
 Damage=47
 ROF=48
 Range=5.5
-Speed=44
+Speed=60
 Projectile=Spit
 Warhead=Acid
 Report=SndSpit
+Anim=SAPJET
 [BehemothBile]
 Damage=108
 ROF=74
 Range=5.75
-Speed=36
+Speed=50
 Projectile=BigSpit
 Warhead=Bile
 Report=SndSpitBig
+Anim=VENT
 [BehemothGore]
 Damage=52
 ROF=52
-Range=7.5
-Speed=40
+Range=8
+Speed=76
 Projectile=Quill
-Warhead=Burst
+Warhead=QuillBurst
 Report=SndThorn
 Burst=2
+Anim=SAPJET
 [ThornBurst]
 Damage=15
 ROF=13
 Range=5
 Speed=90
-Projectile=Thorn
+Projectile=ThornDart
 Warhead=Barb
 Report=SndThorn
+Anim=SAPJET
 [ThornQuills]
 Damage=31
 ROF=20
 Range=9.25
-Speed=60
+Speed=82
 Projectile=Quill
-Warhead=Burst
+Warhead=QuillBurst
 Report=SndThorn
+Anim=FLASHG
 [SnailLob]
 Damage=118
 ROF=132
@@ -1497,15 +1520,17 @@ Speed=26
 Projectile=BileLob
 Warhead=Bile
 Report=SndSpitBig
+Anim=VENT
 [WaspSting]
 Damage=34
 ROF=24
 Range=5
-Speed=60
+Speed=75
 Projectile=Sting
 Warhead=Barb
 Report=SndThorn
 Burst=2
+Anim=SAPJET
 [EelJolt]
 Damage=58
 ROF=46
@@ -1515,6 +1540,7 @@ Projectile=Unseen
 Warhead=Shock
 Report=SndJolt
 IsElectricBolt=yes
+Anim=COIL
 [KrakenGush]
 Damage=225
 ROF=134
@@ -1524,31 +1550,35 @@ Speed=30
 Projectile=BileLob
 Warhead=Bile
 Report=SndSpitBig
+Anim=VENT
 [MothDust]
 Damage=115
 ROF=22
 Range=5
-Speed=40
-Projectile=Spore
+Speed=63
+Projectile=StrikeSpore
 Warhead=Bile
 Report=SndSpore
 Burst=2
+Anim=FLASHG
 [TowerSpit]
 Damage=68
 ROF=44
 Range=7.5
-Speed=48
+Speed=58
 Projectile=Spit
 Warhead=Acid
 Report=SndSpit
+Anim=SAPJET
 [TowerQuills]
 Damage=46
 ROF=26
 Range=10.25
-Speed=64
-Projectile=Quill
-Warhead=Burst
+Speed=86
+Projectile=WatchQuill
+Warhead=QuillBurst
 Report=SndThorn
+Anim=FLASHG
 [Screamer]
 Damage=175
 ROF=98
@@ -1558,6 +1588,7 @@ Projectile=Unseen
 Warhead=Shock
 Report=SndJolt
 IsElectricBolt=yes
+Anim=COIL
 [FurnaceLift]
 Damage=100
 ROF=10
@@ -1593,99 +1624,199 @@ pub fn weapon_reports() -> std::collections::BTreeSet<&'static str> {
         .collect()
 }
 
-/// Projectiles.
+/// Projectiles. Use distinct ground, interceptor and fixed-wing profiles
+/// even where they share art. Strike aircraft release airborne targets,
+/// and an AG=no first slot blocks *all* manual building attacks. The
+/// three flak emplacements exclude land and sea on their own types.
+/// Allow room for the first pitch correction on a ramp. The Skiff and
+/// slow tower shells need a shorter first step than the long guns.
+/// The Acolyte needs a little lift to clear a ramp. The higher Thornback
+/// can fire flat out to the full extent of its range (VeryHigh).
+/// Ranged lobs burst as they pass the lead point. Only the high Slag
+/// Thrower needs reduced gravity to clear a drop at close range.
+// spec: S-0501 claim 32, S-0214 table B row B7, S-0306 claims 1, 3,
+// 12-15, 23 and T1 (arrival and passing the target)
 const PROJECTILES: &str = "
 [Unseen]
 Inviso=yes
 Image=none
+Shadow=no
+[PulseShot]
+Image=PRPULSE
+ROT=42
+Acceleration=116
+Shadow=no
+VeryHigh=yes
+[Tracer]
+Image=PRTRAC
+ROT=42
+Acceleration=104
+VeryHigh=yes
+Shadow=no
+[GunRun]
+Image=PRTRAC
+ROT=46
+Acceleration=90
 AA=yes
 Shadow=no
+VeryHigh=yes
 [Bolt]
 Image=PRBOLT
-ROT=0
-AA=yes
+Acceleration=60
+ROT=56
 Shadow=no
 SubjectToCliffs=yes
+[DeckBolt]
+Image=PRBOLT
+Acceleration=84
+ROT=56
+Shadow=no
+SubjectToCliffs=yes
+[KiteBolt]
+Image=PRBOLT
+ROT=42
+Acceleration=74
+AA=yes
+Shadow=no
+VeryHigh=yes
 [AirBolt]
 Image=PRBOLT
-ROT=60
+ROT=42
+Acceleration=72
 AA=yes
 AG=no
 Shadow=no
 [ArcDart]
 Image=PRDART
-ROT=14
+ROT=22
 AA=yes
-Acceleration=6
+Acceleration=22
+[StrikeDart]
+Image=PRDART
+ROT=36
+Acceleration=36
+Arm=5
 [AirDart]
 Image=PRDART
-ROT=20
+ROT=30
 AA=yes
 AG=no
-Acceleration=8
+Acceleration=39
+[WatchDart]
+Image=PRDART
+ROT=30
+AA=yes
+Acceleration=39
+[GuardShell]
+Image=PRSHELL
+Acceleration=60
+ROT=56
+SubjectToCliffs=yes
+SubjectToWalls=yes
+Shadow=no
 [Shell]
 Image=PRSHELL
+Acceleration=84
+ROT=56
 SubjectToCliffs=yes
 SubjectToWalls=yes
 Shadow=no
 [FlakShell]
 Image=PRFLAK
-ROT=60
+ROT=42
+Acceleration=85
 AA=yes
 AG=no
 Shadow=no
+[WatchFlak]
+Image=PRFLAK
+ROT=42
+Acceleration=85
+AA=yes
+Shadow=no
 [Rocket]
 Image=PRROCK
-ROT=11
+ROT=20
 AA=yes
-Acceleration=4
+Acceleration=16
 [AirRocket]
 Image=PRROCK
-ROT=16
+ROT=27
 AA=yes
 AG=no
-Acceleration=5
+Acceleration=36
 [Mortar]
 Image=PRBALL
+Ranged=yes
 Arcing=yes
 Shadow=yes
 [SlagGob]
 Image=PRSLAG
+Ranged=yes
+Floater=yes
 Arcing=yes
 [FireGout]
 Image=PRFIRE
-ROT=1
+ROT=16
+Acceleration=11
 Shadow=no
 [Bomb]
 Image=PRBOMB
-Arcing=yes
+ROT=16
+Acceleration=12
 [Thorn]
 Image=PRTHRN
+ROT=56
+Acceleration=58
+Shadow=no
+[ThornDart]
+Image=PRTHRN
+ROT=56
+Acceleration=58
+VeryHigh=yes
 Shadow=no
 [Quill]
-Image=PRTHRN
-ROT=60
+Image=PRQUIL
+ROT=38
+Acceleration=52
 AA=yes
 AG=no
 Shadow=no
-[Sting]
-Image=PRTHRN
-ROT=20
+[WatchQuill]
+Image=PRQUIL
+ROT=38
+Acceleration=52
 AA=yes
 Shadow=no
+[Sting]
+Image=PRQUIL
+ROT=32
+Acceleration=45
+AA=yes
+Shadow=no
+VeryHigh=yes
 [Spit]
 Image=PRSPIT
+ROT=25
+Acceleration=33
 Shadow=yes
 [BigSpit]
 Image=PRGLOB
+ROT=20
+Acceleration=20
 Shadow=yes
 [Spore]
 Image=PRSPOR
-ROT=12
+ROT=23
 AA=yes
-Acceleration=3
+Acceleration=20
+[StrikeSpore]
+Image=PRSPOR
+ROT=19
+Acceleration=15
 [BileLob]
 Image=PRGLOB
+Ranged=yes
 Arcing=yes
 [FurnaceUp]
 Image=PRFURN
@@ -1699,35 +1830,42 @@ DetonationAltitude=20000
 Shadow=no
 ";
 
-/// Warheads. The eleven values are for the armour classes none, flak,
+/// AnimList grades are 25 damage apart. Conventional hits splash on
+/// open water, keeping their own effect when they strike a ship.
+// spec: S-0303 claim 21 and F5
+/// The eleven values are for the armour classes none, flak,
 /// plate, light, medium, heavy, wood, steel, concrete and two special ones.
 const WARHEADS: &str = "
 [Pulse]
 Verses=100%,85%,75%,60%,38%,28%,50%,36%,24%,60%,50%
 InfDeath=1
 AnimList=PIFFC
+Conventional=yes
 [Slug]
 Verses=100%,90%,68%,58%,34%,24%,55%,34%,22%,60%,50%
 InfDeath=1
 AnimList=PIFF,PIFF2
+Conventional=yes
 [Barb]
 Verses=105%,88%,72%,58%,36%,24%,46%,32%,22%,60%,50%
 InfDeath=2
-AnimList=PIFFG
+AnimList=PIFFG,QUILLHIT
+Conventional=yes
 [Lance]
 Verses=38%,42%,50%,100%,94%,84%,62%,68%,50%,80%,70%
 InfDeath=2
 CellSpread=.3
 PercentAtMax=.5
 Wall=yes
-AnimList=ZAPS,ZAPM
+AnimList=ZAPS,ZAPS,ZAPM,ZAPM,ZAPL
+Conventional=yes
 [Beam]
 Verses=72%,70%,66%,88%,92%,94%,66%,72%,56%,80%,70%
 InfDeath=5
 CellSpread=.3
 PercentAtMax=.5
 Wall=yes
-AnimList=ZAPM
+AnimList=ZAPS,ZAPS,ZAPM,ZAPM,ZAPM,SUNHIT,ZAPL
 [SplitBeam]
 Verses=95%,90%,84%,80%,70%,62%,95%,90%,82%,80%,70%
 InfDeath=5
@@ -1743,6 +1881,18 @@ InfDeath=2
 CellSpread=1
 PercentAtMax=.4
 AnimList=BOOMAIR
+[IonBurst]
+Verses=95%,95%,80%,85%,62%,42%,30%,26%,20%,70%,60%
+InfDeath=2
+CellSpread=1
+PercentAtMax=.4
+AnimList=IONAIR
+[QuillBurst]
+Verses=95%,95%,80%,85%,62%,42%,30%,26%,20%,70%,60%
+InfDeath=2
+CellSpread=1
+PercentAtMax=.4
+AnimList=SAPAIR
 [Pierce]
 Verses=30%,36%,44%,100%,96%,92%,64%,66%,48%,80%,70%
 InfDeath=3
@@ -1751,7 +1901,18 @@ PercentAtMax=.5
 Wall=yes
 Wood=yes
 Rocker=yes
-AnimList=BOOMS,BOOMM
+AnimList=PIERCES,PIERCES,PIERCEM,PIERCEL
+Conventional=yes
+[RackBurst]
+Verses=105%,95%,84%,82%,66%,54%,96%,88%,74%,80%,70%
+InfDeath=3
+CellSpread=1.3
+PercentAtMax=.3
+Wall=yes
+Wood=yes
+Rocker=yes
+AnimList=BOOMAIR
+Bright=yes
 [Blast]
 Verses=105%,95%,84%,82%,66%,54%,96%,88%,74%,80%,70%
 InfDeath=3
@@ -1760,8 +1921,9 @@ PercentAtMax=.3
 Wall=yes
 Wood=yes
 Rocker=yes
-AnimList=BOOMM,BOOML
+AnimList=BOOMS,BOOMS,BOOMM,BOOMM,BOOMM,BOOML
 Bright=yes
+Conventional=yes
 [BigBlast]
 Verses=100%,95%,88%,85%,76%,68%,100%,94%,86%,80%,70%
 InfDeath=3
@@ -1772,14 +1934,16 @@ Wood=yes
 Rocker=yes
 AnimList=BOOML
 Bright=yes
+Conventional=yes
 [Torch]
 Verses=140%,120%,96%,72%,44%,34%,125%,66%,40%,70%,60%
 InfDeath=4
 CellSpread=.8
 PercentAtMax=.4
 Wood=yes
-AnimList=BLAZE
+AnimList=BLAZE,BLAZE,BURNPOP,BURNPOP,SLAGHIT
 Bright=yes
+Conventional=yes
 [Acid]
 Verses=62%,64%,62%,96%,92%,82%,72%,74%,58%,80%,70%
 InfDeath=8
@@ -1787,6 +1951,7 @@ CellSpread=.4
 PercentAtMax=.5
 Wall=yes
 AnimList=SPLATS
+Conventional=yes
 [Bile]
 Verses=110%,96%,86%,84%,74%,64%,98%,86%,74%,80%,70%
 InfDeath=8
@@ -1794,16 +1959,19 @@ CellSpread=1.4
 PercentAtMax=.35
 Wall=yes
 Wood=yes
-AnimList=SPLATL
+AnimList=SPLATL,SPLATL,SPLATL,SPLATL,SPLATL,GUSH
+Conventional=yes
 [Shock]
 Verses=110%,100%,96%,90%,88%,80%,64%,60%,52%,80%,70%
 InfDeath=5
 CellSpread=.3
 PercentAtMax=.5
-AnimList=ZAPG
+AnimList=ZAPG,ZAPG,ZAPG,COILHIT
+Conventional=yes
 [Bite]
 Verses=130%,110%,80%,0%,0%,0%,0%,0%,0%,0%,0%
 InfDeath=1
+AnimList=FANGS
 [Hymn]
 Verses=100%,100%,100%,100%,100%,100%,0%,0%,0%,0%,0%
 MindControl=yes
@@ -1815,7 +1983,7 @@ InfDeath=6
 CellSpread=2.5
 PercentAtMax=.5
 AffectsAllies=no
-AnimList=PSYRING
+AnimList=HOWL
 [Crush]
 Verses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%
 InfDeath=1
@@ -1876,16 +2044,9 @@ Verses=100%,100%,100%,0%,0%,0%,0%,0%,0%,0%,0%
 InfDeath=9
 ";
 
-/// Superweapons.
+/// Superweapons. The payload is registered by a weapon reference.
+// spec: S-0004 claim 13
 const SUPERS: &str = "
-[HaloStorm]
-Type=LightningStorm
-Action=LightningStorm
-RechargeTime=10
-SidebarImage=SWSTORMI
-ShowTimer=yes
-DisableableFromShell=yes
-Range=10
 [FurnaceRocket]
 Type=MultiMissile
 Action=Nuke
@@ -1895,6 +2056,14 @@ SidebarImage=SWFURNI
 ShowTimer=yes
 DisableableFromShell=yes
 Range=8
+[HaloStorm]
+Type=LightningStorm
+Action=LightningStorm
+RechargeTime=10
+SidebarImage=SWSTORMI
+ShowTimer=yes
+DisableableFromShell=yes
+Range=10
 [GrandChorus]
 Type=PsychicDominator
 Action=PsychicDominator
@@ -1926,6 +2095,23 @@ SidebarImage=SWWHISI
 ShowTimer=no
 Range=6
 ";
+
+/// The silo looks up its launcher by kind number. Radar offers and
+/// cursors use the same positions. Reserve the unused kinds without
+/// giving them types, actions, icons or a building that grants them.
+// spec: S-0410 claim 12 table C1, S-0512 claim 24, S-0513 claim 8 and Edge cases
+fn superweapon_types() -> Vec<String> {
+    use glasnost_rules::sim_econ::{SUPERWEAPON_KIND_WORDS, superweapon_kind_number};
+    let mut list: Vec<_> = (0..SUPERWEAPON_KIND_WORDS.len())
+        .map(|i| format!("ReservedSW{i}"))
+        .collect();
+    for name in sections(SUPERS) {
+        let kind = value(SUPERS, &name, "Type").unwrap();
+        let slot = superweapon_kind_number(&kind).unwrap();
+        list[slot] = name;
+    }
+    list
+}
 
 /// The game-wide settings.
 const GLOBAL: &str = "
@@ -2122,7 +2308,7 @@ UpgradeVeteranSound=SndPromote
 UpgradeEliteSound=SndPromote
 BaseUnderAttackSound=SndAlarm
 BuildingDamageSound=BoomS
-BuildingDieSound=BoomL
+BuildingDieSound=Collapse
 BuildingGarrisonedSound=SndPlace
 BuildingRepairedSound=SndRepair
 CreateUnitSound=SndDoor
@@ -2487,30 +2673,88 @@ pub const COLOURS: [(&str, [u8; 3]); 16] = [
 /// minute of 900 ticks.
 // spec: S-0109 claim 2 (rate)
 pub const ANIMATIONS: &[(&str, &str)] = &[
-    ("BOOMS", "Translucent=yes\nReport=BoomS\nScorch=yes"),
+    (
+        "BOOMS",
+        "Rate=900\nTranslucent=yes\nReport=BoomS\nScorch=yes",
+    ),
     // spec: S-0615 (the second animation of the list is the electric death)
     ("SHOCKED", "Report=SndZap"),
-    ("BOOMM", "Translucent=yes\nReport=BoomM\nCrater=yes"),
-    ("BOOML", "Translucent=yes\nReport=BoomL\nCrater=yes"),
+    (
+        "BOOMM",
+        "Rate=600\nTranslucent=yes\nReport=BoomM\nCrater=yes",
+    ),
+    (
+        "BOOML",
+        "Rate=600\nTranslucent=yes\nReport=BoomL\nCrater=yes",
+    ),
     ("BURSTME", "Translucent=yes\nReport=BoomM\nScorch=yes"),
     ("BURSTVC", "Translucent=yes\nReport=BoomM\nScorch=yes"),
-    ("BOOMAIR", "Translucent=yes\nReport=BoomS"),
-    ("BLAZE", "Report=SndFlame\nScorch=yes"),
-    ("PIFF", "Translucent=yes\nReport=HitPing"),
-    ("PIFF2", "Translucent=yes\nReport=HitPing"),
-    ("PIFFC", "Translucent=yes"),
-    ("PIFFG", "Translucent=yes"),
-    ("ZAPS", "Translucent=yes\nReport=HitZap"),
-    ("ZAPM", "Translucent=yes\nReport=HitZap\nScorch=yes"),
-    ("ZAPL", "Translucent=yes\nReport=HitZap\nScorch=yes"),
-    ("ZAPG", "Translucent=yes\nReport=HitZap"),
-    ("SPLATS", "Translucent=yes\nReport=HitAcid"),
-    ("SPLATL", "Translucent=yes\nReport=HitAcid\nScorch=yes"),
+    (
+        "BOOMAIR",
+        "Layer=top\nRate=900\nTranslucent=yes\nReport=AirCrack",
+    ),
+    (
+        "IONAIR",
+        "Layer=top\nRate=900\nTranslucent=yes\nReport=HitZap",
+    ),
+    (
+        "SAPAIR",
+        "Layer=top\nRate=900\nTranslucent=yes\nReport=HitQuill",
+    ),
+    ("PIERCES", "Rate=900\nTranslucent=yes\nReport=HitSteel"),
+    ("PIERCEM", "Rate=900\nTranslucent=yes\nReport=HitSteel"),
+    (
+        "PIERCEL",
+        "Rate=900\nTranslucent=yes\nReport=BoomS\nScorch=yes",
+    ),
+    (
+        "BURNPOP",
+        "Rate=900\nTranslucent=yes\nReport=BoomS\nScorch=yes",
+    ),
+    (
+        "SLAGHIT",
+        "Rate=600\nTranslucent=yes\nReport=HitSlag\nScorch=yes",
+    ),
+    ("COILHIT", "Rate=900\nTranslucent=yes\nReport=HitZap"),
+    ("SUNHIT", "Rate=900\nTranslucent=yes\nReport=HitZap"),
+    ("QUILLHIT", "Rate=900\nTranslucent=yes\nReport=HitQuill"),
+    ("FANGS", "Rate=900\nTranslucent=yes\nReport=HitBite"),
+    ("HOWL", "Rate=900\nTranslucent=yes\nReport=HitHowl"),
+    ("GUSH", "Rate=600\nTranslucent=yes\nReport=HitBile"),
+    ("BLAZE", "Rate=900\nReport=SndFlame\nScorch=yes"),
+    ("PIFF", "Rate=900\nTranslucent=yes\nReport=HitPing"),
+    ("PIFF2", "Rate=900\nTranslucent=yes\nReport=HitPing"),
+    ("PIFFC", "Rate=900\nTranslucent=yes\nReport=HitPulse"),
+    ("PIFFG", "Rate=900\nTranslucent=yes\nReport=HitQuill"),
+    ("ZAPS", "Rate=900\nTranslucent=yes\nReport=HitZap"),
+    (
+        "ZAPM",
+        "Rate=900\nTranslucent=yes\nReport=HitZap\nScorch=yes",
+    ),
+    (
+        "ZAPL",
+        "Rate=900\nTranslucent=yes\nReport=HitZap\nScorch=yes",
+    ),
+    ("ZAPG", "Rate=900\nTranslucent=yes\nReport=HitZap"),
+    ("SPLATS", "Rate=900\nTranslucent=yes\nReport=HitAcid"),
+    (
+        "SPLATL",
+        "Rate=600\nTranslucent=yes\nReport=HitBile\nScorch=yes",
+    ),
     ("FLASHO", "Rate=900"),
     ("FLASHB", "Rate=900"),
     ("FLASHC", "Rate=900"),
     ("FLASHX", "Rate=900"),
-    ("DRIP", "Rate=450"),
+    ("RELEASE", "Rate=900"),
+    ("CHOMP", "Rate=900"),
+    ("CHIME", "Rate=900"),
+    ("COIL", "Rate=900"),
+    ("VENT", "Rate=900"),
+    ("DRIP", "Rate=900"),
+    ("VAPOUR", "Rate=900\nTranslucent=yes"),
+    ("SPORES", "Rate=900\nTranslucent=yes"),
+    ("FUMES", "Rate=900\nTranslucent=yes"),
+    ("EMBERS", "Rate=900\nTranslucent=yes"),
     ("FLASHG", "Rate=900"),
     ("FIRE1", "LoopStart=0\nLoopCount=-1"),
     ("FIRE2", "LoopStart=0\nLoopCount=-1"),
@@ -2518,6 +2762,8 @@ pub const ANIMATIONS: &[(&str, &str)] = &[
     ("SMOKE1", "Translucent=yes\nRate=300"),
     ("SGRYSMK1", "Translucent=yes\nRate=450"),
     ("TRAIL", "Translucent=yes\nRate=450"),
+    ("PLUMEUP", "Translucent=yes\nRate=900"),
+    ("PLUMEDN", "Translucent=yes\nRate=900"),
     ("SPLASH1", "Translucent=yes\nReport=SndSplash"),
     ("SPLASH2", "Translucent=yes\nReport=SndSplash"),
     // spec: S-0102 claim 3 (surface draws before the hull), S-0109 claim 20 (fade)
@@ -2526,7 +2772,10 @@ pub const ANIMATIONS: &[(&str, &str)] = &[
     ("SPARKLE", "Rate=300"),
     ("PARACH", "LoopCount=-1"),
     ("PSYLINK", "LoopCount=-1"),
-    ("PSYRING", "Translucent=yes\nRate=450"),
+    (
+        "PSYRING",
+        "Layer=top\nTranslucent=yes\nRate=900\nReport=HitChime",
+    ),
     (
         "BURNMAN",
         "Rate=450\nReport=SndFlame\nIsFlamingGuy=yes\nRunningFrames=6",
@@ -2553,18 +2802,21 @@ pub const ANIMATIONS: &[(&str, &str)] = &[
     ("SLAGUP", "Translucency=50\nReport=SndPlace"),
     ("DOMEUP", "Translucency=50\nReport=SndDome"),
     ("LIFTOFF", "Report=SndRocket"),
-    ("NUKEBALL", ""),
+    // spec: S-0306 claim 25 (fixed name of the nuclear fireball)
+    ("NUKEBALL", "Rate=900\nReport=AirCrack"),
     (
         "NUKECLD",
-        "Rate=300\nReport=BoomNuke\nForceBigCraters=yes\nCrater=yes",
+        "Rate=450\nReport=BoomNuke\nForceBigCraters=yes\nCrater=yes",
     ),
     ("PSIWARN", "LoopCount=-1\nRate=3"),
     ("CLOUD1", "Translucency=25\nRate=300"),
     ("CLOUD2", "Translucency=25\nRate=300"),
     ("BOLT1", "Rate=900"),
     ("BOLT2", "Rate=900"),
-    ("BOLTHIT", "Report=SndThunder\nScorch=yes"),
-    ("CHORUS1", "Translucency=25\nRate=300\nReport=SndChorus"),
+    // spec: S-0701 claim 25 (the strike and activation already
+    // request their own sounds at the event point)
+    ("BOLTHIT", "Scorch=yes"),
+    ("CHORUS1", "Translucency=25\nRate=300"),
     ("CHORUS2", "Translucency=25\nRate=450\nReport=BoomL"),
     ("PWARMOR", "Rate=450"),
     ("PWPOWER", "Rate=450"),
@@ -2590,8 +2842,57 @@ fn working_parts() -> impl Iterator<Item = String> {
     ours.chain(pump)
 }
 
+/// Names expanded to the eight compass directions in both INI files
+/// and the sprite archive. A garrison uses its single OccupantAnim.
+// spec: S-0301 claim 20, F7
+const DIRECTED: [&str; 4] = ["IONJET", "GUNJET", "BIGJET", "SAPJET"];
+
+fn directions(name: &str) -> [String; 8] {
+    std::array::from_fn(|i| format!("{name}{i}"))
+}
+
+pub(crate) fn discharge(name: &str) -> Option<(&str, u8)> {
+    let (kind, facing) = name.split_at_checked(name.len().checked_sub(1)?)?;
+    let facing = facing.parse::<u8>().ok()?;
+    (DIRECTED.contains(&kind) && facing < 8).then_some((kind, facing))
+}
+
+/// The complete animation list in registration order.
+pub fn animations() -> impl Iterator<Item = (String, &'static str)> {
+    ANIMATIONS
+        .iter()
+        .map(|&(name, keys)| (name.to_owned(), keys))
+        .chain(
+            DIRECTED
+                .into_iter()
+                .flat_map(directions)
+                .map(|name| (name, "Rate=900")),
+        )
+}
+
+/// The impact sounds carried by the warheads' animation lists and by
+/// the two splashes used for misses on water.
+// spec: S-0303 F5, S-0109 Import mapping (Report)
+pub fn impact_reports() -> std::collections::BTreeSet<&'static str> {
+    let hits: std::collections::BTreeSet<_> = WARHEADS
+        .lines()
+        .filter_map(|line| line.strip_prefix("AnimList="))
+        .flat_map(|list| list.split(',').map(str::trim))
+        .chain(["SPLASH1", "SPLASH2"])
+        .collect();
+    ANIMATIONS
+        .iter()
+        .filter(|(name, _)| hits.contains(name))
+        .flat_map(|(_, text)| text.lines())
+        .filter_map(|line| line.strip_prefix("Report="))
+        .collect()
+}
+
 /// Projectile pictures, and whether they turn with their flight.
-pub const SHOTS: [(&str, bool); 13] = [
+pub const SHOTS: [(&str, bool); 16] = [
+    ("PRPULSE", true),
+    ("PRTRAC", true),
+    ("PRQUIL", true),
     ("PRBOLT", true),
     ("PRDART", true),
     ("PRSHELL", true),
@@ -2634,12 +2935,13 @@ fn special(side: usize, role: Role) -> &'static str {
 }
 
 /// The name an overlay has at each position of the engine's list.
-// spec: S-0112 (the fixed positions of ore, walls, crates and veins)
+// spec: S-0112 (ore, crates, veins and wall connections), S-0306 T1,
+// S-0307 claim 11 (wall-damaging weapons recognise these three positions)
 pub fn overlays() -> Vec<String> {
-    let mut v: Vec<String> = (0..241).map(|i| format!("BLANK{i:03}")).collect();
-    v[0] = "WALLME".into();
+    let mut v: Vec<String> = (0..=243).map(|i| format!("BLANK{i:03}")).collect();
     v[2] = "WALLVC".into();
     v[26] = "WALLKI".into();
+    v[243] = "WALLME".into();
     v[4] = "CRATE".into();
     v[5] = "CRATEW".into();
     v[6] = "CRATES".into();
@@ -2735,13 +3037,12 @@ pub fn rules_ini() -> String {
     list(&mut out, "WeaponTypes", &sections(WEAPONS));
     list(&mut out, "Projectiles", &sections(PROJECTILES));
     list(&mut out, "Warheads", &sections(WARHEADS));
-    list(&mut out, "SuperWeaponTypes", &sections(SUPERS));
+    list(&mut out, "SuperWeaponTypes", &superweapon_types());
     list(
         &mut out,
         "Animations",
-        &ANIMATIONS
-            .iter()
-            .map(|a| a.0.to_owned())
+        &animations()
+            .map(|a| a.0)
             .chain(working_parts())
             .collect::<Vec<_>>(),
     );
@@ -2839,7 +3140,7 @@ Lifetime=-1
             };
             let _ = write!(
                 out,
-                "\n[{id}]\nUIName=Name:{id}\nName={id}\nCost={cost}\nStrength={strength}\nPower={power}\n{level}{common}Owner={}\nAIBasePlanningSide={side}\nRepairable=yes\nCapturable=yes\nCrewed=yes\nExplosion={}\nDebrisAnims=DEBRIS1,DEBRIS2,DEBRIS3\nMinDebris=3\nMaxDebris=7\nLeaveRubble=no\nThreatPosed={}\nAdjacent=4\nBombable=yes\nWorkingSound={}\nDieSound=BoomL\n",
+                "\n[{id}]\nUIName=Name:{id}\nName={id}\nCost={cost}\nStrength={strength}\nPower={power}\n{level}{common}Owner={}\nAIBasePlanningSide={side}\nRepairable=yes\nCapturable=yes\nCrewed=yes\nExplosion={}\nDebrisAnims=DEBRIS1,DEBRIS2,DEBRIS3\nMinDebris=3\nMaxDebris=7\nLeaveRubble=no\nThreatPosed={}\nAdjacent=4\nBombable=yes\nWorkingSound={}\nDieSound=Collapse\n",
                 countries.join(","),
                 // What a side is driven by burns in its houses as well.
                 ["BOOML,BURSTME", "BOOML,BOOMM", "BOOML,BURSTVC"][side],
@@ -2874,7 +3175,7 @@ Lifetime=-1
     for id in sections(CIVIL) {
         let _ = writeln!(
             out,
-            "\n[{id}]\nUIName=Name:{id}\nName={id}\nCost=500\nTechLevel=-1\nPower=0\nRepairable=yes\nBaseNormal=no\nExplosion=BOOMM,BOOML\nDebrisAnims=DEBRIS1,DEBRIS2\nMinDebris=1\nMaxDebris=4\nLeaveRubble=no\nDieSound=BoomL\n{}",
+            "\n[{id}]\nUIName=Name:{id}\nName={id}\nCost=500\nTechLevel=-1\nPower=0\nRepairable=yes\nBaseNormal=no\nExplosion=BOOMM,BOOML\nDebrisAnims=DEBRIS1,DEBRIS2\nMinDebris=1\nMaxDebris=4\nLeaveRubble=no\nDieSound=Collapse\n{}",
             section_body(CIVIL, &id)
         );
     }
@@ -2933,13 +3234,21 @@ Lifetime=-1
         } else {
             "Locomotor=@drive\nSpeedType=Track\nMovementZone=Crusher\nCrusher=yes\n"
         };
-        let quick =
-            ["MESKIFF", "MEVIGIL", "VCBEETLE", "VCTHORN", "KIRATTLE"].contains(&id.as_str());
+        // The Anvil and Behemoth carry longer-range interceptors.
+        // Give them time to swing the turret on a rear crossing pass
+        // while keeping the pickets a little quicker to turn.
+        // spec: S-0206 claim 7 (ROT), S-0301 (firing alignment)
+        let rotation = match id.as_str() {
+            "MESKIFF" | "MEVIGIL" | "VCBEETLE" | "VCTHORN" | "KIRATTLE" | "MEKEEL" | "KITUG"
+            | "VCEEL" | "MEKITE" | "KIGYRO" | "VCWASP" => 8,
+            "KIANVIL" | "VCBEHEM" => 7,
+            _ => 5,
+        };
         let who = if id.starts_with("CV") { "" } else { &id };
         let _ = writeln!(
             out,
-            "\n[{id}]\nUIName=Name:{id}\nName={id}\n{level}{motion}ROT={}\nCategory=AFV\nSize=3\nThreatPosed=15\nCrewed=no\nExplosion={}\nDebrisAnims=DEBRIS1,DEBRIS2\nMinDebris=2\nMaxDebris=5\nBombable=yes\nVeteranAbilities=STRONGER,FIREPOWER,SIGHT\nEliteAbilities=SELF_HEAL,STRONGER,FIREPOWER,ROF\nMoveSound={}\nDieSound=BoomM\n{}{}",
-            if quick { 8 } else { 5 },
+            "\n[{id}]\nUIName=Name:{id}\nName={id}\n{level}{motion}ROT={}\nCategory=AFV\nSize=3\nThreatPosed=15\nCrewed=no\nExplosion={}\nDebrisAnims=DEBRIS1,DEBRIS2\nMinDebris=2\nMaxDebris=5\nBombable=yes\nVeteranAbilities=STRONGER,FIREPOWER,SIGHT\nEliteAbilities=SELF_HEAL,STRONGER,FIREPOWER,ROF\nMoveSound={}\nDieSound=Wreck\n{}{}",
+            rotation,
             burst(&id),
             move_sound(&id, body.contains("JumpjetSpeed")),
             voices(who),
@@ -2949,16 +3258,24 @@ Lifetime=-1
     for id in sections(AIRCRAFT) {
         let _ = writeln!(
             out,
-            "\n[{id}]\nUIName=Name:{id}\nName={id}\nTechLevel=1\nLocomotor=@fly\nMovementZone=Fly\nSpeedType=Winged\nLandable=yes\nAirportBound=yes\nCrashable=yes\nCategory=AirPower\nPipScale=Ammo\nThreatPosed=20\nConsideredAircraft=yes\nExplosion={}\nVeteranAbilities=STRONGER,FIREPOWER\nEliteAbilities=STRONGER,FIREPOWER,ROF\nMoveSound={}\nDieSound=BoomM\n{}{}",
+            "\n[{id}]\nUIName=Name:{id}\nName={id}\nTechLevel=1\nLocomotor=@fly\nMovementZone=Fly\nSpeedType=Winged\nLandable=yes\nAirportBound=yes\nCrashable=yes\nCategory=AirPower\nPipScale=Ammo\nThreatPosed=20\nConsideredAircraft=yes\nExplosion={}\nVeteranAbilities=STRONGER,FIREPOWER\nEliteAbilities=STRONGER,FIREPOWER,ROF\nMoveSound={}\nDieSound=Wreck\n{}{}",
             burst(&id),
             move_sound(&id, true),
             voices(&id),
             section_body(AIRCRAFT, &id)
         );
     }
-    for text in [WEAPONS, PROJECTILES, WARHEADS] {
-        out += text;
+    for line in WEAPONS.lines() {
+        if let Some(name) = line.strip_prefix("Anim=")
+            && DIRECTED.contains(&name)
+        {
+            let _ = writeln!(out, "Anim={}", directions(name).join(","));
+        } else {
+            let _ = writeln!(out, "{line}");
+        }
     }
+    out += PROJECTILES;
+    out += WARHEADS;
     for id in sections(SUPERS) {
         let _ = writeln!(
             out,
@@ -3074,12 +3391,24 @@ fn section_body(text: &str, section: &str) -> String {
     out
 }
 
-/// Where a soldier's shot leaves: forward, left and up.
+/// Muzzles measured at the discharge pose of each standing figure,
+/// in leptons along the gun, to the soldier's left and above the ground.
+// spec: S-0313 claims 1-3, S-0107 (FireUp)
 fn muzzle(id: &str) -> [i32; 3] {
     match id {
-        "MEARC" | "KIBOIL" | "VCSPIT" => [90, 0, 130],
-        "VCHOUND" => [80, 0, 60],
-        _ => [90, 0, 95],
+        "MEWARD" => [138, 1, 133],
+        "MEARC" => [128, -24, 174],
+        "MEAEGIS" => [70, -9, 132],
+        "MEAUREL" => [233, 12, 161],
+        "KISTOKE" => [155, 1, 133],
+        "KIBOIL" => [133, -27, 176],
+        "KIBURN" => [127, -3, 132],
+        "KIFOREM" => [141, -3, 198],
+        "VCACOLY" => [189, 9, 128],
+        "VCSPIT" => [137, -7, 183],
+        "VCHOUND" => [183, 0, 89],
+        "VCCANTOR" => [157, 2, 219],
+        _ => [0; 3],
     }
 }
 
@@ -3091,10 +3420,22 @@ pub fn art_ini() -> String {
         let (w, h) = role.size();
         let _ = writeln!(
             out,
-            "\n[{name}]\nImage={name}\nCameo={name}IC\nFoundation={w}x{h}\nHeight={}\nBuildup={name}MK\nActiveAnim={name}A\nActiveAnimDamaged={name}AD\nActiveAnimPowered=yes\nActiveAnimZAdjust=-12\nTheater=no\nNewTheater=no\nPrimaryFireFLH=0,0,{}",
+            "\n[{name}]\nImage={name}\nCameo={name}IC\nFoundation={w}x{h}\nHeight={}\nBuildup={name}MK\nActiveAnim={name}A\nActiveAnimDamaged={name}AD\nActiveAnimPowered=yes\nActiveAnimZAdjust=-12\nTheater=no\nNewTheater=no",
             height_of(role),
-            if role == Role::Heavy { 420 } else { 160 },
         );
+        // A building fires from the top of its foundation. TurretAnimY
+        // already centres the rotating guns. Centre the fixed emitters
+        // and the silo with the dual shift, keeping their actual height.
+        // spec: S-0313 claims 7-8, S-0105 Terms (turret anchor)
+        if matches!(role, Role::Gun | Role::Flak | Role::Heavy) || name == "KISTRK" {
+            let [f, l, u] = gun(&name);
+            let _ = writeln!(out, "PrimaryFireFLH={f},{l},{u}");
+            match role {
+                Role::Heavy => out += "PrimaryFirePixelOffset=0,15\nPrimaryFireDualOffset=yes\n",
+                Role::Strike => out += "PrimaryFirePixelOffset=0,31\nPrimaryFireDualOffset=yes\n",
+                _ => {}
+            }
+        }
         match role {
             Role::Refinery => out += "QueueingCell=3,1\nDockingOffset0=256,0,0\n",
             Role::Pad => out += "DockingOffset0=0,0,40\n",
@@ -3189,15 +3530,25 @@ pub fn art_ini() -> String {
             let _ = writeln!(out, "Cameo={id}IC");
         }
         if !turret {
+            let offset = units::turret_offset(id);
+            if offset != 0 {
+                let _ = writeln!(out, "TurretOffset={offset}");
+            }
             let [f, l, u] = gun(id);
+            let [f2, l2, u2] = match id {
+                "KIANVIL" => [34, 36, 179],
+                "KIRATTLE" => [70, 111, 298],
+                "VCBEHEM" => [198, 22, 158],
+                "VCTHORN" => [96, 0, 312],
+                _ => [f, l, u],
+            };
             let _ = writeln!(
                 out,
-                "PrimaryFireFLH={f},{l},{u}\nSecondaryFireFLH={f},{l},{}",
-                u + 30
+                "PrimaryFireFLH={f},{l},{u}\nSecondaryFireFLH={f2},{l2},{u2}",
             );
         }
     }
-    for (name, keys) in ANIMATIONS {
+    for (name, keys) in animations() {
         let _ = writeln!(
             out,
             "\n[{name}]\nImage={name}\n{keys}{}",
@@ -3217,17 +3568,21 @@ pub fn art_ini() -> String {
         if !turns {
             out += "AnimLow=0\nAnimHigh=3\nAnimRate=2\n";
         }
-        if name == "PRSPIT" || name == "PRGLOB" {
-            out += "Trailer=DRIP\nSpawnDelay=1\n";
-        }
-        if name == "PRROCK" || name == "PRSLAG" || name == "PRBALL" {
-            out += "Trailer=TRAIL\nSpawnDelay=1\n";
+        // spec: S-0306 claim 16 (the trail is left at the old position)
+        match name {
+            "PRSPIT" | "PRGLOB" => out += "Trailer=DRIP\nSpawnDelay=1\n",
+            "PRDART" => out += "Trailer=VAPOUR\nSpawnDelay=1\n",
+            "PRSPOR" => out += "Trailer=SPORES\nSpawnDelay=1\n",
+            "PRROCK" => out += "Trailer=FUMES\nSpawnDelay=1\n",
+            "PRFIRE" | "PRSLAG" => out += "Trailer=EMBERS\nSpawnDelay=1\n",
+            "PRBALL" => out += "Trailer=TRAIL\nSpawnDelay=2\n",
+            _ => {}
         }
     }
-    for name in ["PRFURN", "PRFURD"] {
+    for (name, trail) in [("PRFURN", "PLUMEUP"), ("PRFURD", "PLUMEDN")] {
         let _ = writeln!(
             out,
-            "\n[{name}]\nImage={name}\nAnimPalette=yes\nTrailer=TRAIL\nSpawnDelay=1"
+            "\n[{name}]\nImage={name}\nAnimPalette=yes\nTrailer={trail}\nSpawnDelay=1"
         );
     }
     for v in overlays() {
@@ -3261,18 +3616,46 @@ pub fn height_of(role: Role) -> i32 {
     }
 }
 
-/// Where a craft's shot leaves.
+/// Muzzle positions in the scaled models of `units`, relative to the
+/// pivot. On paired barrels the other round uses the opposite side.
+// spec: S-0313 claims 1-3 (lateral sign on successive rounds)
 fn gun(id: &str) -> [i32; 3] {
     match id {
-        "MEHALO" | "KIANVIL" | "VCBEHEM" => [170, 0, 130],
-        "MELENS" => [120, 0, 190],
-        "KITHUMP" | "VCSNAIL" => [60, 0, 230],
-        "MESPIRE" => [120, 0, 330],
-        "KIDREAD" | "VCKRAKEN" => [220, 0, 180],
-        "MEKITE" | "KIGYRO" | "VCWASP" => [140, 40, 20],
-        "MESWIFT" | "VCMOTH" => [120, 40, 0],
-        "KIBOMB" => [0, 0, -30],
-        _ => [140, 0, 110],
+        "MEGUNN" => [146, 0, 136],
+        "MEFLAK" => [55, 44, 203],
+        "MEHEVY" => [0, 0, 358],
+        "KIGUNN" => [180, 0, 131],
+        "KIFLAK" => [71, 20, 227],
+        "KIHEVY" => [0, 0, 374],
+        "KISTRK" => [0, 0, 444],
+        "VCGUNN" => [147, 0, 133],
+        "VCFLAK" => [47, 0, 238],
+        "VCHEVY" => [0, 0, 348],
+        "MESKIFF" => [177, 72, 131],
+        "MEHALO" => [275, 32, 126],
+        "MEVIGIL" => [119, 74, 282],
+        "MELENS" => [69, 0, 168],
+        "MEKEEL" => [144, 0, 142],
+        "MESPIRE" => [0, 0, 348],
+        "MEKITE" => [135, 31, 9],
+        "MESWIFT" => [42, 103, 29],
+        "KIRIVET" => [172, 0, 203],
+        "KIANVIL" => [285, 35, 165],
+        "KIRATTLE" => [70, 73, 272],
+        "KITHUMP" => [55, 0, 246],
+        "KITUG" => [161, 0, 145],
+        "KIDREAD" => [133, 28, 97],
+        "KIGYRO" => [178, 0, -5],
+        "KIBOMB" => [0, 0, -8],
+        "VCBEETLE" => [100, 0, 138],
+        "VCBEHEM" => [202, 0, 155],
+        "VCTHORN" => [139, 0, 307],
+        "VCSNAIL" => [129, 0, 327],
+        "VCEEL" => [0, 0, 167],
+        "VCKRAKEN" => [0, 0, 251],
+        "VCWASP" => [152, 38, 15],
+        "VCMOTH" => [185, 29, 33],
+        _ => [0; 3],
     }
 }
 

@@ -1,6 +1,7 @@
 //! `cargo run --release -p glasnost-freepack --example sheets -- DIR` writes
 //! contact sheets of the art. Append `sounds` to export all sounds as WAVs,
-//! `weapons` for every take of the firing sounds, or `music` for just the
+//! `weapons` for every take of the firing sounds, `impacts` for hits and splashes,
+//! or `music` for just the
 //! soundtrack, numbered and titled in play order.
 
 use std::path::PathBuf;
@@ -71,7 +72,7 @@ fn vehicle(id: &str, facings: &[u16], shadows: bool) -> Vec<Picture> {
         .collect();
     let mut out = Vec::new();
     for (n, &facing) in facings.iter().enumerate() {
-        let pose = voxel::vehicle_parts(facing, facing, 0, 16384, &quirks);
+        let pose = voxel::vehicle_parts(facing, facing, units::turret_offset(id), 16384, &quirks);
         let frame = n as u32 * 3;
         let mut p = Picture::new(FRAME, ROW);
         let mut paste = |i: voxel::PartImage, shadow: bool| {
@@ -133,8 +134,12 @@ fn sounds(dir: &std::path::Path, group: &str) {
     let save = |name: String, p: glasnost_fmt::pcm::Pcm| {
         std::fs::write(dir.join(format!("{name}.wav")), p.to_wav()).unwrap();
     };
-    if group == "weapons" {
-        let reports = rules::weapon_reports();
+    if matches!(group, "weapons" | "impacts") {
+        let reports = if group == "weapons" {
+            rules::weapon_reports()
+        } else {
+            rules::impact_reports()
+        };
         for sound in audio::SOUNDS.iter().filter(|s| reports.contains(s.name)) {
             for i in 0..sound.takes {
                 save(format!("{}-{}", sound.name, i + 1), sound.take(i));
@@ -211,13 +216,26 @@ fn main() {
     if want("effects") {
         effects(&dir);
     }
+    if want("projectiles") {
+        let (mut shots, mut rockets) = (Vec::new(), Vec::new());
+        for (_, file) in fx::projectiles() {
+            let frames = load(&file);
+            if frames.len() == 1 {
+                rockets.extend(frames);
+            } else {
+                shots.extend((0..8).map(|i| middle(&frames[i * frames.len() / 8], 48, 44)));
+            }
+        }
+        save("projectiles", &shots, 8);
+        save("rockets", &rockets, 2);
+    }
     if want("land") {
         land(&save);
     }
     if want("panel") {
         interface(&dir, &save);
     }
-    if let Some(group @ ("sounds" | "music" | "weapons")) = only.as_deref() {
+    if let Some(group @ ("sounds" | "music" | "weapons" | "impacts")) = only.as_deref() {
         sounds(&dir, group);
     }
 }
@@ -347,8 +365,8 @@ fn buildings(dir: &std::path::Path, save: Save) {
 fn effects(dir: &std::path::Path) {
     // The big ones on a sheet of their own, so that nothing is cut off.
     let (mut small, mut large) = (Vec::new(), Vec::new());
-    for (name, keys) in rules::ANIMATIONS {
-        let f = fx::frames(name);
+    for (name, keys) in rules::animations() {
+        let f = fx::frames(&name);
         // As the game shows them: some fade as they run, some are always
         // seen through.
         // spec: S-0109 claim 20
@@ -368,8 +386,15 @@ fn effects(dir: &std::path::Path) {
             .map(|i| (&f[i], code(i)));
         if f.iter().all(|p| p.w <= 100 && p.h <= 100) {
             small.extend(six.map(|(p, c)| vec![(middle(p, 100, 100), c)]));
-        } else {
+        } else if f.iter().all(|p| p.w <= 300 && p.h <= 400) {
             large.extend(six.map(|(p, c)| vec![(middle(p, 300, 400), c)]));
+        } else {
+            let frames: Vec<_> = six.map(|(p, c)| vec![(p.clone(), c)]).collect();
+            std::fs::write(
+                dir.join(format!("effect-{name}.png")),
+                sprite::layered(&frames, 3),
+            )
+            .unwrap();
         }
     }
     for (n, v, columns) in [("effects", small, 18), ("effects-large", large, 6)] {

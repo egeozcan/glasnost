@@ -11,12 +11,14 @@ publish.workspace = true
 glasnost-fmt.workspace = true
 glasnost-vfs.workspace = true
 glasnost-convert.workspace = true
+# The superweapon kind order for the radar and silo (S-0410, S-0513).
+glasnost-rules.workspace = true
 # The normal tables of the voxel models (S-0105).
 glasnost-render.workspace = true
 
 [dev-dependencies]
 glasnost-audio.workspace = true
-glasnost-rules.workspace = true
+glasnost-map.workspace = true
 glasnost-sim.workspace = true
 pollster = "0.4"
 

@@ -1664,6 +1664,7 @@ dependencies = [
  "glasnost-audio",
  "glasnost-convert",
  "glasnost-fmt",
+ "glasnost-map",
  "glasnost-render",
  "glasnost-rules",
  "glasnost-sim",

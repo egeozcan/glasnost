@@ -95,6 +95,7 @@ pub fn craft(id: &str) -> Craft {
         "VC" => choir(id),
         _ => stray(id),
     };
+    c.turret_offset = turret_offset(id);
     c.footprint = match id {
         "MEBARGE" | "KICRATE" | "VCLOUSE" => Footprint::Skirt,
         _ if crate::rules::naval(id) => Footprint::Waterline,
@@ -165,6 +166,28 @@ pub fn craft(id: &str) -> Craft {
         "VCKRAKEN" => 1.18,
         _ => 1.0,
     })
+}
+
+/// The pivot on the finished hull in leptons. For the stationary
+/// emitters this is the foot of the mast or the centre of the horns.
+/// The engine adds this displacement in the body's frame, before the
+/// turret turns, for both the voxel and the fire point.
+// spec: S-0313 claims 1, 11, S-0105 claim 3
+pub fn turret_offset(id: &str) -> i32 {
+    match id {
+        "MEVIGIL" => -31,
+        "MELENS" => 34,
+        "MEKEEL" => 84,
+        "MESPIRE" => -37,
+        "KIRIVET" => -87,
+        "KIRATTLE" => -61,
+        "KITUG" => 88,
+        "KIDREAD" => 212,
+        "VCBEETLE" => 16,
+        "VCEEL" => 193,
+        "VCKRAKEN" => -59,
+        _ => 0,
+    }
 }
 
 /// Every id [`craft`] knows.
@@ -689,8 +712,11 @@ fn meridian(id: &str) -> Craft {
                     let d = way.unit().times(0.014);
                     m.rod(c - d, c + d, r, GUNMETAL);
                 }
-                // The guns ride on the tips.
-                let tip = horn(s * 2.1, 0.39, 0.19);
+                // Raise the guns clear of the bow and the lip of a ramp.
+                let base = horn(s * 2.1, 0.39, 0.19);
+                let tip = base + Z.times(0.214);
+                m.cone(base, tip, 0.074, 0.046, SLATE);
+                m.rod(base + Z.times(0.07), base + Z.times(0.14), 0.066, HOUSE);
                 m.ball(tip, V(0.075, 0.075, 0.075), GREY);
                 gun(&mut m, tip, X, 0.21, 0.040);
                 m.rod(
@@ -1097,22 +1123,23 @@ fn meridian(id: &str) -> Craft {
                     m.rod(V(x, 0.15 * s, 0.39), V(x, 0.15 * s, 0.425), 0.038, CHROME);
                 }
             }
+            let mut t = Model::new();
             let d = V(0.94, 0.0, 0.342);
             let c = V(0.12, 0.0, 0.50);
             let up = V(-0.342, 0.0, 0.94);
             let p = |k: f32| c + d.times(k);
-            m.cone(p(-0.34), p(-0.10), 0.09, 0.20, GUNMETAL);
-            m.cone(p(-0.10), p(0.22), 0.20, 0.275, ENAMEL);
+            t.cone(p(-0.34), p(-0.10), 0.09, 0.20, GUNMETAL);
+            t.cone(p(-0.10), p(0.22), 0.20, 0.275, ENAMEL);
             for k in [-0.165, -0.082, 0.018] {
-                m.rod(p(k), p(k + 0.045), 0.243 + 0.29 * k, SLATE);
+                t.rod(p(k), p(k + 0.045), 0.243 + 0.29 * k, SLATE);
             }
-            ring(&mut m, p(0.22), (Y, up), 0.275, 0.045, HOUSE);
-            m.rod(p(0.20), p(0.235), 0.245, GLASS);
+            ring(&mut t, p(0.22), (Y, up), 0.275, 0.045, HOUSE);
+            t.rod(p(0.20), p(0.235), 0.245, GLASS);
             for (r, k) in [(0.19, 0.016), (0.12, 0.014)] {
-                ring(&mut m, p(0.235), (Y, up), r, k, CHROME);
+                ring(&mut t, p(0.235), (Y, up), r, k, CHROME);
             }
-            m.rod(p(0.23), p(0.255), 0.075, CYAN);
-            m.ball(p(0.255), V(0.044, 0.056, 0.056), glow(0.82, 1.0, 1.0));
+            t.rod(p(0.23), p(0.255), 0.075, CYAN);
+            t.ball(p(0.255), V(0.044, 0.056, 0.056), glow(0.82, 1.0, 1.0));
             limb(
                 &mut m,
                 &[p(-0.32), V(-0.32, 0.0, 0.44), V(-0.36, 0.0, 0.24)],
@@ -1126,6 +1153,7 @@ fn meridian(id: &str) -> Craft {
                 [0.0, 0.05, 0.02, 0.02],
                 GLASS,
             );
+            return armed(m, t, None);
         }
         "MEBARGE" => {
             // The troop ferry: an open well deck between two side houses,
@@ -1268,8 +1296,9 @@ fn meridian(id: &str) -> Craft {
             // The gun house, no higher than the bridge windows.
             m.rod(V(0.34, 0.0, 0.29), V(0.34, 0.0, 0.33), 0.130, SLATE);
             ring(&mut m, V(0.34, 0.0, 0.335), (X, Y), 0.165, 0.030, CHROME);
-            m.ball(V(0.33, 0.0, 0.37), V(0.166, 0.15, 0.152), HOUSE);
-            gun(&mut m, V(0.39, 0.0, 0.422), V(0.96, 0.0, 0.28), 0.56, 0.051);
+            let mut t = Model::new();
+            t.ball(V(0.33, 0.0, 0.37), V(0.166, 0.15, 0.152), HOUSE);
+            gun(&mut t, V(0.39, 0.0, 0.422), V(0.96, 0.0, 0.28), 0.56, 0.051);
             // The bridge: a drum with a ring of windows under a dome.
             m.slab(V(-0.46, -0.125, 0.20), V(0.54, 0.25, 0.13), GREY);
             m.rod(V(-0.06, 0.0, 0.30), V(-0.06, 0.0, 0.46), 0.155, ENAMEL);
@@ -1312,6 +1341,7 @@ fn meridian(id: &str) -> Craft {
                     CYAN,
                 );
             }
+            return armed(m, t, None);
         }
         "MESPIRE" => {
             // The cruiser: two knife-thin hulls that carry a deck between
@@ -2211,19 +2241,12 @@ fn kiln(id: &str) -> Craft {
             let mut b = Model::new();
             block(&mut b, V(0.24, 0.0, 0.39), V(0.14, 0.44, 0.14), PLATE);
             for s in SIDES {
-                gun(&mut b, V(0.24, 0.125 * s, 0.46), X, 0.78, 0.055);
-                b.rod(
-                    V(0.40, 0.125 * s, 0.46),
-                    V(0.525, 0.125 * s, 0.46),
-                    0.082,
-                    FORGED,
-                );
-                b.rod(
-                    V(0.72, 0.125 * s, 0.46),
-                    V(0.765, 0.125 * s, 0.46),
-                    0.060,
-                    IVORY,
-                );
+                let bearing = V(0.24, 0.125 * s, 0.46);
+                let bore = V(1.0, 0.0, 0.16).unit();
+                let at = |d| bearing + bore.times(d);
+                gun(&mut b, bearing, bore, 0.78, 0.055);
+                b.rod(at(0.16), at(0.285), 0.082, FORGED);
+                b.rod(at(0.48), at(0.525), 0.060, IVORY);
             }
             return armed(m, t, Some(b));
         }
@@ -2577,20 +2600,21 @@ fn kiln(id: &str) -> Craft {
             m.rod(V(-0.29, 0.0, 0.835), V(-0.29, 0.0, 0.851), 0.087, PIT);
             m.ball(V(-0.29, 0.0, 0.852), V(0.045, 0.045, 0.012), EMBER);
             m.rod(V(0.30, 0.0, 0.20), V(0.30, 0.0, 0.29), 0.12, BARREL);
-            m.taper(
+            let mut t = Model::new();
+            t.taper(
                 V(0.171, -0.154, 0.28),
                 V(0.294, 0.308, 0.169),
                 [0.03, 0.06, 0.03, 0.03],
                 HOUSE,
             );
             gun(
-                &mut m,
+                &mut t,
                 V(0.374, 0.0, 0.377),
                 V(0.97, 0.0, 0.24),
                 0.486,
                 0.051,
             );
-            hatch(&mut m, V(0.27, 0.042, 0.442), 0.068, FORGED);
+            hatch(&mut t, V(0.27, 0.042, 0.442), 0.068, FORGED);
             // Towing winch aft of the stack.
             m.rod(
                 V(-0.513, -0.101, 0.282),
@@ -2606,6 +2630,7 @@ fn kiln(id: &str) -> Craft {
                     BARREL,
                 );
             }
+            return armed(m, t, None);
         }
         "KIDREAD" => {
             // The battleship: a brick of iron, a tower of bridges, three
@@ -2701,19 +2726,22 @@ fn kiln(id: &str) -> Craft {
                 );
                 m.rod(V(x - 0.03, 0.0, 0.695), V(x - 0.03, 0.0, 0.708), 0.070, PIT);
             }
+            let mut bow = Model::new();
             for (x, d, z) in [(0.42, 1.0, 0.31), (0.74, 1.0, 0.22), (-0.76, -1.0, 0.22)] {
                 m.rod(V(x, 0.0, 0.20), V(x, 0.0, z), 0.15, BARREL);
+                // The two rounds leave the outer guns of the forward battery.
+                let mount = if x == 0.74 { &mut bow } else { &mut m };
                 let front = if d > 0.0 { [0.03, 0.09] } else { [0.09, 0.03] };
-                m.taper(
+                mount.taper(
                     V(x - 0.17, -0.16, z),
                     V(0.34, 0.32, 0.12),
                     [front[0], front[1], 0.04, 0.04],
                     if x == 0.42 { STEEL } else { HOUSE },
                 );
-                hatch(&mut m, V(x - 0.046 * d, 0.0, z + 0.118), 0.066, FORGED);
+                hatch(mount, V(x - 0.046 * d, 0.0, z + 0.118), 0.066, FORGED);
                 for y in [-0.096, 0.0, 0.096] {
                     gun(
-                        &mut m,
+                        mount,
                         V(x + 0.083 * d, y, z + 0.066),
                         V(0.99 * d, 0.0, 0.14),
                         0.382,
@@ -2721,6 +2749,7 @@ fn kiln(id: &str) -> Craft {
                     );
                 }
             }
+            return armed(m, bow, None);
         }
         "KIBOMB" => {
             // Twin propellers, a double tail and a furnace behind the pilot.
@@ -3379,12 +3408,13 @@ fn choir(id: &str) -> Craft {
                     COPPER,
                 );
             }
+            let mut t = Model::new();
             // The gun sits on its shoulders in a ball mount.
-            m.ball(V(0.065, 0.0, 0.37), V(0.159, 0.142, 0.117), PATINA);
-            m.rod(V(0.065, 0.0, 0.31), V(0.065, 0.0, 0.351), 0.146, GUNMETAL);
-            hatch(&mut m, V(0.032, 0.0, 0.469), 0.057, BRASS);
+            t.ball(V(0.065, 0.0, 0.37), V(0.159, 0.142, 0.117), PATINA);
+            t.rod(V(0.065, 0.0, 0.31), V(0.065, 0.0, 0.351), 0.146, GUNMETAL);
+            hatch(&mut t, V(0.032, 0.0, 0.469), 0.057, BRASS);
             gun(
-                &mut m,
+                &mut t,
                 V(0.117, 0.0, 0.403),
                 V(0.88, 0.0, 0.365),
                 0.388,
@@ -3400,13 +3430,14 @@ fn choir(id: &str) -> Craft {
                     0.046,
                     [PATINA, LIMB, PALE],
                 ),
-                None,
+                Some(t),
             );
             // Hardly higher than a man.
             for part in &mut small.body {
                 part.model = part.model.scale(0.86);
                 part.pivot = part.pivot.times(0.86);
             }
+            small.turret = small.turret.map(|t| t.scale(0.86));
             return small;
         }
         "VCBEHEM" => {

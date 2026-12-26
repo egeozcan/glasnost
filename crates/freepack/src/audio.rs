@@ -2,6 +2,7 @@
 
 use glasnost_fmt::pcm::Pcm;
 
+mod impacts;
 mod music;
 mod weapons;
 pub use music::tune;
@@ -114,6 +115,24 @@ fn saw(p: f32) -> f32 {
 }
 fn soft_square(p: f32) -> f32 {
     ((p * TAU).sin() * 3.0).tanh()
+}
+
+/// Band output of a state-variable filter. Sweep the centre frequency
+/// for a whistle or an opening valve. Higher Q gives a narrower ring.
+fn resonance(input: &[f32], q: f32, hz: impl Fn(f32) -> f32) -> Vec<f32> {
+    let (mut band, mut low) = (0.0, 0.0);
+    input
+        .iter()
+        .enumerate()
+        .map(|(i, x)| {
+            let g = (TAU * 0.5 * hz(i as f32 / RATE) / RATE).tan();
+            let v = (band + g * (x - low)) / (1.0 + g * (g + 1.0 / q));
+            let w = low + g * v;
+            band = 2.0 * v - band;
+            low = 2.0 * w - low;
+            v
+        })
+        .collect()
 }
 
 /// Multiplies by a rise and an exponential fall.
@@ -335,13 +354,25 @@ const fn snd(
 }
 
 // Leave space for impacts and voices when a group fires together.
-const GUN: &str = "Control=RANDOM;Volume=70;FShift=-6 6;VShift=12;Limit=3";
-const HEAVY: &str = "Control=RANDOM;Volume=78;Priority=HIGH;FShift=-5 5;VShift=10;Limit=2;Range=18";
+const GUN: &str = "Control=RANDOM;Volume=56;FShift=-6 6;VShift=12;Limit=3";
+const HEAVY: &str = "Control=RANDOM;Volume=63;Priority=HIGH;FShift=-5 5;VShift=10;Limit=2;Range=18";
+const CHIP: &str = "Control=RANDOM;Volume=34;Priority=LOW;FShift=-9 9;VShift=8;Limit=4";
+const HIT: &str = "Control=RANDOM;Volume=44;FShift=-7 7;VShift=10;Limit=3";
+const BURST: &str = "Control=RANDOM;Volume=58;FShift=-5 5;VShift=8;Limit=2;Range=14";
 const EFFECT: &str = "Control=RANDOM;Volume=72;FShift=-6 6;VShift=12";
+// A strike can set off several buildings on one tick. Keep one voice per
+// blast size. A later shell can restart the attack over the previous tail.
+// spec: S-0701 claim 8 (limit and interrupt)
+const BLAST_M: &str =
+    "Control=RANDOM INTERRUPT;Volume=46;Priority=HIGH;FShift=-5 5;Range=18;Limit=1";
+const BLAST_L: &str =
+    "Control=RANDOM INTERRUPT;Volume=50;Priority=HIGH;FShift=-5 5;Range=18;Limit=1";
+const LAUNCH: &str = "Control=RANDOM;Volume=69;Priority=HIGH;FShift=-5 5;Range=18;Limit=3";
 const BIG: &str = "Control=RANDOM;Volume=92;Priority=HIGH;FShift=-5 5;Range=18";
 const UI: &str = "Type=GLOBAL;Volume=70;Limit=2";
 const HUM: &str = "Control=LOOP;Volume=34;Priority=LOW;Limit=3;Range=8";
-const LOUD: &str = "Type=GLOBAL;Volume=95;Priority=CRITICAL;Limit=1";
+const WARNING: &str = "Type=GLOBAL;Volume=70;Priority=CRITICAL;Limit=1";
+const LOUD: &str = "Type=GLOBAL;Volume=78;Priority=CRITICAL;Limit=1";
 
 fn murmur(secs: f32, notes: &[f32], seed: u32) -> Vec<f32> {
     let mut parts = Vec::new();
@@ -405,21 +436,20 @@ pub const SOUNDS: &[Sound] = &[
     snd("SndShriek", 2, HEAVY, weapons::shriek),
     // Liftoff, burning, electric shock, cloaking and parachutes have
     // their own sounds, independent of the weapon reports.
-    snd("SndRocket", 3, EFFECT, |s| {
-        fade(
-            sweep(&hiss(1.0, s + 170), |t| {
-                700.0 + 4200.0 * (t * 7.0).min(1.0) * (-t * 2.2).exp()
-            }),
-            0.02,
-            0.32,
-        )
-    }),
-    snd("SndFlame", 2, EFFECT, |s| {
-        let f = sweep(&hiss(0.9, s + 180), |t| {
-            900.0 + 500.0 * (t * 31.0).sin() + 300.0 * (t * 47.0).sin()
+    snd("SndRocket", 3, LAUNCH, |s| {
+        let exhaust = sweep(&hiss(1.7, s + 170), |t| {
+            410.0 + 4200.0 * (t * 6.0).min(1.0) * (-t * 2.2).exp()
         });
-        fade(f, 0.05, 0.4)
+        let roar = resonance(&hiss(1.6, s + 190), 2.5, |t| {
+            89.0 + 142.0 * (-t * 3.0).exp()
+        });
+        mix(vec![
+            (0.75, 0.0, boom(0.27, s + 210)),
+            (1.3, 0.05, fade(exhaust, 0.17, 0.42)),
+            (3.4, 0.0, fade(roar, 0.25, 0.51)),
+        ])
     }),
+    snd("SndFlame", 3, HIT, impacts::flame),
     snd("SndZap", 3, EFFECT, |s| arc(0.6, s + 240)),
     snd("SndHymn", 2, "Volume=80;Control=RANDOM", |s| {
         fade(murmur(1.5, &[220.0, 277.2, 329.6], s + 260), 0.25, 0.6)
@@ -430,11 +460,18 @@ pub const SOUNDS: &[Sound] = &[
     snd(
         "BoomS",
         4,
-        "Control=RANDOM;Volume=66;FShift=-8 8;VShift=15",
+        "Control=RANDOM INTERRUPT;Volume=38;FShift=-8 8;VShift=15;Limit=1",
         |s| boom(0.05, s * 13 + 300),
     ),
-    snd("BoomM", 3, BIG, |s| boom(0.38, s * 13 + 340)),
-    snd("BoomL", 3, BIG, |s| boom(0.8, s * 13 + 380)),
+    snd("Wreck", 3, HIT, impacts::wreck),
+    snd(
+        "Collapse",
+        3,
+        "Control=RANDOM;Volume=38;FShift=-5 5;VShift=8;Limit=1;Range=14",
+        impacts::collapse,
+    ),
+    snd("BoomM", 3, BLAST_M, |s| boom(0.38, s * 13 + 340)),
+    snd("BoomL", 3, BLAST_L, |s| boom(0.8, s * 13 + 380)),
     snd("BoomNuke", 1, LOUD, |s| {
         mix(vec![
             (1.0, 0.0, boom(1.0, s + 420)),
@@ -446,34 +483,18 @@ pub const SOUNDS: &[Sound] = &[
             ),
         ])
     }),
-    snd(
-        "HitPing",
-        4,
-        "Control=RANDOM;Volume=36;Priority=LOW;FShift=-12 12",
-        |s| {
-            mix(vec![
-                (0.6, 0.0, bell(1900.0 + 400.0 * s as f32, 0.03)),
-                (
-                    0.6,
-                    0.0,
-                    fade(band(&hiss(0.07, s + 430), 1500.0, 7000.0), 0.001, 0.012),
-                ),
-            ])
-        },
-    ),
-    snd("HitZap", 3, "Control=RANDOM;Volume=50;FShift=-8 8", |s| {
-        arc(0.24, s + 440)
-    }),
-    snd("HitAcid", 3, "Control=RANDOM;Volume=55;FShift=-8 8", |s| {
-        mix(vec![
-            (1.0, 0.0, squelch(0.3, 1.0, s + 450)),
-            (
-                0.4,
-                0.05,
-                fade(band(&hiss(0.8, s + 451), 2500.0, 7000.0), 0.05, 0.25),
-            ),
-        ])
-    }),
+    snd("HitPing", 4, CHIP, impacts::ping),
+    snd("HitPulse", 3, CHIP, impacts::pulse),
+    snd("HitQuill", 4, CHIP, impacts::quill),
+    snd("HitSteel", 3, HIT, impacts::steel),
+    snd("HitZap", 3, HIT, impacts::zap),
+    snd("HitAcid", 3, HIT, impacts::acid),
+    snd("HitBite", 3, HIT, impacts::bite),
+    snd("HitChime", 2, HIT, impacts::chime),
+    snd("HitHowl", 2, BURST, impacts::howl),
+    snd("HitBile", 3, BURST, impacts::bile),
+    snd("HitSlag", 3, BURST, impacts::slag),
+    snd("AirCrack", 4, BURST, impacts::flak),
     snd("DieMan", 3, "Control=RANDOM;Volume=62", |s| {
         crate::speech::line(
             ["arr", "huff", "off"][s as usize % 3],
@@ -615,29 +636,34 @@ pub const SOUNDS: &[Sound] = &[
     snd("SndRadarOff", 1, UI, |_| {
         fade(glide(0.5, |t| 1000.0 - 1500.0 * t, sine), 0.02, 0.25)
     }),
-    snd("SndAlarm", 1, LOUD, |_| {
-        mix((0..3)
-            .map(|k| {
-                (
-                    0.7,
-                    k as f32 * 0.32,
-                    fade(
-                        low(&glide(0.26, |t| 520.0 + 700.0 * t, soft_square), 2400.0),
-                        0.01,
-                        0.2,
-                    ),
-                )
-            })
-            .collect())
-    }),
-    snd("SndSiren", 1, LOUD, |_| {
+    snd(
+        "SndAlarm",
+        1,
+        "Type=GLOBAL;Volume=48;Priority=CRITICAL;Limit=1",
+        |_| {
+            mix((0..3)
+                .map(|k| {
+                    (
+                        0.7,
+                        k as f32 * 0.32,
+                        fade(
+                            low(&glide(0.26, |t| 520.0 + 700.0 * t, soft_square), 2400.0),
+                            0.01,
+                            0.2,
+                        ),
+                    )
+                })
+                .collect())
+        },
+    ),
+    snd("SndSiren", 1, WARNING, |_| {
         fade(
             low(
-                &glide(3.0, |t| 420.0 + 260.0 * (t * 2.1).sin(), saw),
-                1800.0,
+                &glide(3.0, |t| 395.0 + 210.0 * (t * 2.1).sin(), saw),
+                1450.0,
             ),
-            0.2,
-            2.0,
+            0.25,
+            1.05,
         )
     }),
     snd("SndDoor", 1, "Volume=58", |s| {
@@ -665,26 +691,28 @@ pub const SOUNDS: &[Sound] = &[
             })
             .collect())
     }),
-    snd("SndSplash", 2, "Volume=52;Control=RANDOM", |s| {
-        fade(
-            sweep(&hiss(0.8, s + 590), |t| 700.0 + 3000.0 * (-t * 5.0).exp()),
-            0.03,
-            0.2,
-        )
-    }),
+    snd("SndSplash", 3, HIT, impacts::splash),
     snd("SndDome", 1, BIG, |_| {
         fade(murmur(1.6, &[261.6, 392.0, 523.3], 600), 0.5, 0.7)
     }),
-    snd("SndStorm", 1, LOUD, |s| {
+    snd("SndStorm", 1, WARNING, |s| {
         fade(low(&hiss(4.0, s + 610), 420.0), 1.2, 1.6)
     }),
-    snd("SndThunder", 3, BIG, |s| {
-        mix(vec![
-            (0.8, 0.0, arc(0.35, s + 620)),
-            (1.0, 0.03, boom(0.7, s + 625)),
-        ])
-    }),
-    snd("SndChorus", 1, LOUD, |s| {
+    // The storm is announced to all players. Hear its thunder near
+    // the camera even when it strikes beyond the edge of explored land.
+    // spec: S-0701 claims 2 and 6 (placement and shroud)
+    snd(
+        "SndThunder",
+        3,
+        "Type=LOCAL UNSHROUD;Control=RANDOM;Volume=76;Priority=HIGH;FShift=-6 6;Range=18;Limit=3",
+        |s| {
+            mix(vec![
+                (0.8, 0.0, arc(0.35, s + 620)),
+                (1.0, 0.03, boom(0.7, s + 625)),
+            ])
+        },
+    ),
+    snd("SndChorus", 1, WARNING, |s| {
         fade(
             murmur(3.6, &[110.0, 164.8, 220.0, 261.6, 329.6], s + 630),
             1.0,

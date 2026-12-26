@@ -75,6 +75,8 @@ pub struct Craft {
     pub turret: Option<Model>,
     /// The turret's barrel, if it is a part of its own.
     pub barrel: Option<Model>,
+    /// Forward displacement of the pivot in leptons, after scaling.
+    pub turret_offset: i32,
     /// The shape of its shadow.
     pub footprint: Footprint,
 }
@@ -858,7 +860,11 @@ impl Craft {
         out.push(("", v, h));
         for (suffix, m) in [("TUR", &self.turret), ("BARL", &self.barrel)] {
             if let Some(m) = m {
-                let (v, h) = files(&[Section::fixed(m.clone())], false);
+                // Keep the assembled model in hull coordinates for the icon.
+                // A separate voxel turns about its own origin instead.
+                // spec: S-0313 claim 11 (TurretOffset), S-0105 F2
+                let pivot = V(-self.turret_offset as f32 / 256.0, 0.0, 0.0);
+                let (v, h) = files(&[Section::fixed(m.at(pivot))], false);
                 out.push((suffix, v, h));
             }
         }
@@ -894,7 +900,7 @@ mod tests {
             body: vec![Section::fixed(m.clone())],
             turret: Some(m),
             barrel: None,
-            footprint: Footprint::Body,
+            ..Craft::default()
         };
         let files = craft.files();
         let body = Vxl::parse(&files[0].1).unwrap();

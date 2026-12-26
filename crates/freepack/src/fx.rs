@@ -8,10 +8,13 @@ use std::f32::consts::{PI, TAU};
 use crate::buildings::limb;
 use crate::infantry;
 use crate::palette::{self, LAMPS, Ramp};
-use crate::rules::{ANIMATIONS, SHOTS};
+use crate::rules::{self, SHOTS};
+
 use crate::solid::{HOUSE, Lens, Mat, Model, Pattern, Picture, V, glow, mat, noise, smooth, soft};
 use crate::sprite;
 use crate::volume::{Puff, look, pick};
+
+mod weapons;
 
 /// A painted point: ramp and brightness from 0 to 1, or a lamp.
 #[derive(Clone, Copy)]
@@ -88,6 +91,8 @@ fn wisps(x: f32, y: f32, wave: f32, k: i32) -> f32 {
 #[derive(Clone, Copy)]
 struct Heat(Ramp, Ramp, u8);
 const FLAME: Heat = Heat(Ramp::Fire, Ramp::Concrete, 1);
+const ION: Heat = Heat(Ramp::Water, Ramp::Steel, 8);
+const SAP: Heat = Heat(Ramp::Grass, Ramp::Grey, 6);
 
 /// A blast of a radius in pixels: balls of fire that roll outward, cool from
 /// the crown down and rise as smoke, with splinters ahead of them.
@@ -313,10 +318,10 @@ fn chips((ramp, base, lamp): (Ramp, f32, u8), n: i32, frames: usize, seed: i32) 
                     // Tall jets in the middle, a low skirt at the sides.
                     let up = a.sin() * far * (0.9 + 0.7 * q(5));
                     Puff {
-                        at: V(a.cos() * far, 9.0 - up + 5.0 * t * t, 6.0 * (q(6) - 0.5)),
+                        at: V(a.cos() * far, -1.0 - up + 5.0 * t * t, 6.0 * (q(6) - 0.5)),
                         r: (3.0 + 5.4 * out) * (0.62 + 0.62 * q(3)),
                         // Lit from within while the strike is fresh.
-                        heat: 1.15 - 3.4 * t - 0.5 * q(7),
+                        heat: 1.45 - 3.6 * t - 0.42 * q(7),
                     }
                 })
                 .collect();
@@ -331,7 +336,7 @@ fn chips((ramp, base, lamp): (Ramp, f32, u8), n: i32, frames: usize, seed: i32) 
             // and to one side, white only in its heart.
             let lean = noise(seed, 3, 8) - 0.5;
             let spark = paint(60, 60, |x, y| {
-                let up = (9.0 - y) / 17.0;
+                let up = (-5.0 - y) / 17.0;
                 let side = (x - lean * 12.0 * up) / (6.5 + 3.0 * up);
                 let curl = wisps(x + 50.0, y + 50.0 + 22.0 * t, 2.8, seed + 15);
                 let grain = noise(
@@ -339,24 +344,22 @@ fn chips((ramp, base, lamp): (Ramp, f32, u8), n: i32, frames: usize, seed: i32) 
                     y.floor() as i32 + 90,
                     seed + f as i32,
                 );
+                // Keep a hot centre for the first two frames. The same
+                // colour as the chips is easily lost against armour.
                 let v =
-                    1.05 - side * side - (1.5 * up - 0.45).powi(2) + 1.5 * (curl - 0.5) - 3.4 * t;
-                (v > 0.10 + 0.40 * grain).then_some(if v > 0.95 {
-                    Dot::Lamp(0)
-                } else {
-                    Dot::Tone(if lamp == 1 { Ramp::Fire } else { hot }, 0.42 + 0.58 * v)
-                })
+                    1.52 - side * side - (1.5 * up - 0.35).powi(2) + 1.35 * (curl - 0.5) - 3.0 * t;
+                (v > 0.18 + 0.42 * grain).then_some(Dot::Ray(hot, v))
             });
             p.paste(&spark, 0, 0);
             // Sparks fly off in streaks and cool.
-            for i in 0..if (0.12..0.45).contains(&t) { n / 2 } else { 0 } {
+            for i in 0..if t < 0.45 { n / 2 } else { 0 } {
                 let a = (0.12 + 0.76 * (i as f32 + noise(i, seed, 6)) / (n / 2) as f32) * PI;
-                let far = 36.0 * out * (0.55 + 0.45 * noise(i, seed, 7));
+                let far = 31.0 * out * (0.55 + 0.45 * noise(i, seed, 7));
                 for k in 0..5 {
                     let q = far - k as f32;
                     p.set(
                         (30.0 + a.cos() * q) as i32,
-                        (37.0 - a.sin() * q * 0.85 + 10.0 * t * t) as i32,
+                        (22.0 - a.sin() * q * 0.85 + 10.0 * t * t) as i32,
                         match k {
                             0 => LAMPS,
                             1 | 2 => LAMPS + lamp,
@@ -369,7 +372,7 @@ fn chips((ramp, base, lamp): (Ramp, f32, u8), n: i32, frames: usize, seed: i32) 
                 let (a, s) = (noise(i, seed, 1) * PI, 14.0 + 16.0 * noise(i, seed, 2));
                 let (x, y) = (
                     30.0 + a.cos() * s * t,
-                    37.0 - a.sin() * s * t * 1.7 + 20.0 * t * t,
+                    29.0 - a.sin() * s * t * 1.7 + 20.0 * t * t,
                 );
                 if t > 0.85 {
                     continue;
@@ -929,26 +932,6 @@ fn plasma(r: f32, frames: usize, (hot, cold, lamp): (Ramp, Ramp, u8), seed: i32)
         .collect()
 }
 
-/// An ellipse on the ground.
-fn ring(r: f32, frames: usize, ramp: Ramp, out: bool, thick: f32) -> Vec<Picture> {
-    let (w, h) = ((r * 2.0) as i32 / 2 * 2 + 6, r as i32 / 2 * 2 + 6);
-    (0..frames)
-        .map(|f| {
-            let t = (f as f32 + 0.5) / frames as f32;
-            let k = if out { t } else { 1.0 - 0.8 * t };
-            paint(w, h, |x, y| {
-                let d = (x * x + 4.0 * y * y).sqrt();
-                let e = 1.0 - (d - r * k).abs() / (thick * (1.5 - 0.6 * t));
-                // Dust and light, not a drawn line.
-                let grain = noise(x.floor() as i32 + 300, y.floor() as i32 + 300, f as i32 + 5);
-                let lump = smooth(x / 5.0 + 60.0, y / 3.0 + 60.0, 17);
-                (e > (0.2 + 0.7 * t) * (0.5 * grain + 0.8 * lump))
-                    .then_some(Dot::Tone(ramp, 1.0 - 0.55 * t - 0.4 * (1.0 - e)))
-            })
-        })
-        .collect()
-}
-
 /// A ship leaves one of these at each of a series of points along its
 /// course. The overlapping crests form a wake along either side. Each
 /// crest spreads out into quiet water as the froth at its centre sinks.
@@ -1261,15 +1244,16 @@ fn mushroom(frames: usize) -> Vec<Picture> {
         .map(|f| {
             let t = f as f32 / (frames - 1) as f32;
             let up = 1.0 - (1.0 - t).powf(2.2);
-            let foot = 44.0;
+            // Keep the foot at the actual point of detonation throughout
+            // the transition from the fireball to the rising cloud.
+            let (w, h) = (304, 512);
             let tall = 34.0 + 150.0 * up;
             let wide = 26.0 + 58.0 * up;
             let cool = (t * 1.55).min(1.0);
             let mut puffs = Vec::new();
             let mut add = |x: f32, y: f32, z: f32, r: f32, heat: f32| {
-                let p = stand(x, y, z);
                 puffs.push(Puff {
-                    at: V(p.0, p.1 + foot, p.2),
+                    at: stand(x, y, z),
                     r,
                     heat,
                 });
@@ -1330,15 +1314,15 @@ fn mushroom(frames: usize) -> Vec<Picture> {
                     0.80 - 1.6 * cool,
                 );
             }
-            let thin = 0.40 * ((t - 0.72) / 0.28).max(0.0);
-            let mut p = billow((296, 400), &puffs, (Ramp::Concrete, Ramp::Fire), thin, 71);
+            let thin = 1.1 * ((t - 0.61) / 0.39).max(0.0).powi(2);
+            let mut p = billow((w, h), &puffs, (Ramp::Concrete, Ramp::Fire), thin, 71);
             if t < 0.09 {
                 // The first light shines past everything.
-                let glare = paint(296, 400, |x, y| {
-                    let d = (x * x + 2.6 * (y - foot + 20.0).powi(2)).sqrt();
-                    let a = (y - foot + 20.0).atan2(x);
+                let glare = paint(w, h, |x, y| {
+                    let d = (x * x + 2.6 * (y + 6.0).powi(2)).sqrt();
+                    let a = (y + 6.0).atan2(x);
                     let ray = 0.35 * smooth(a * 5.0 + 40.0, 3.0, 5);
-                    let v = 1.0 - d / (70.0 + 60.0 * ray + 200.0 * t);
+                    let v = 1.0 - d / (97.0 + 66.0 * ray + 200.0 * t);
                     let (i, j) = (x.floor() as i32 + 400, y.floor() as i32 + 400);
                     let grain = 0.35 + 0.15 * screen(i, j);
                     if v > 0.62 - 1.5 * t {
@@ -1506,7 +1490,7 @@ fn bolt(seed: i32) -> Vec<Picture> {
         .collect()
 }
 
-/// The great chorus: braided strands of violet light and sap spores gather
+/// The great chorus: braided strands of light and sap spores gather
 /// into a pillar, then it bursts over the ground.
 fn chorus(second: bool) -> Vec<Picture> {
     let frames = if second { 16 } else { 24 };
@@ -1526,7 +1510,7 @@ fn chorus(second: bool) -> Vec<Picture> {
     (0..frames)
         .map(|f| {
             let t = f as f32 / frames as f32;
-            let foot = 40.0;
+            let (w, h) = (340, 420);
             let front = 128.0 * (1.0 - (1.0 - t).powi(2));
             // How strongly the pillar shines, and how wide.
             let (power, girth) = if second {
@@ -1535,7 +1519,6 @@ fn chorus(second: bool) -> Vec<Picture> {
                 ((t * 2.0).min(1.0), 3.0 + 23.0 * t * t)
             };
             let glow = |x: f32, y: f32| {
-                let y = y - foot;
                 // The pillar: a white core in a soft sheath, cut round at
                 // its foot, with rings of light climbing it.
                 let flat = (1.0 - (x / (girth * 3.2).max(0.5)).powi(2)).max(0.0).sqrt();
@@ -1610,7 +1593,7 @@ fn chorus(second: bool) -> Vec<Picture> {
                 }
                 v
             };
-            let shine = paint(300, 260, |x, y| {
+            let shine = paint(w, h, |x, y| {
                 // Sparks of sap hang in the light and climb.
                 let cell = ((x + 300.0) / 11.0, (y + 300.0 + 90.0 * t) / 11.0);
                 let own = (cell.0.floor() as i32, cell.1.floor() as i32);
@@ -1618,10 +1601,14 @@ fn chorus(second: bool) -> Vec<Picture> {
                 let speck = (cell.0.fract() - at(1)).abs() < 0.10
                     && (cell.1.fract() - at(2)).abs() < 0.10
                     && noise(own.0, own.1, 3) > 0.84;
-                if speck && y < foot && x.abs() < 64.0 * power {
+                if speck && y < 0.0 && y > -185.0 && x.abs() < 64.0 * power {
                     return Some(Dot::Lamp(6));
                 }
-                light(glow(x, y), x, y)
+                // Feather the crown into strands before the top of
+                // the canvas, even when the entire column is on screen.
+                let crown =
+                    ((y + 193.0 + 14.0 * (x * 0.34 + 4.0 * t).sin()) / 45.0).clamp(0.0, 1.0);
+                light(glow(x, y) * crown, x, y)
             });
             // Earth is torn loose about its foot and thrown outward.
             let mut puffs = Vec::new();
@@ -1643,16 +1630,15 @@ fn chorus(second: bool) -> Vec<Picture> {
                         0.80 - 0.7 * u,
                     )
                 };
-                let p = stand(a.cos() * out, a.sin() * out, high);
                 puffs.push(Puff {
-                    at: V(p.0, p.1 + foot, p.2),
+                    at: stand(a.cos() * out, a.sin() * out, high),
                     r,
                     heat,
                 });
             }
             let thin = if second { 0.18 + 0.95 * t } else { 0.30 };
-            let dust = billow((300, 260), &puffs, (Ramp::Earth, Ramp::Grass), thin, 73);
-            let mut p = Picture::new(300, 260);
+            let dust = billow((w, h), &puffs, (Ramp::Earth, Ramp::Grass), thin, 73);
+            let mut p = Picture::new(w, h);
             p.paste(&dust, 0, 0);
             p.paste(&shine, 0, 0);
             p
@@ -1664,6 +1650,16 @@ fn chorus(second: bool) -> Vec<Picture> {
 fn lump(m: &Model, w: i32, h: i32, zoom: f32) -> Picture {
     let mut l = Lens::centred(w, h);
     l.zoom = zoom;
+    // The lens clips a model at ground level. Lift a flying model
+    // clear of that plane and move the camera up by the same amount.
+    // Otherwise an ascending rocket loses its tail, a falling one its nose.
+    if let Some((V(_, _, bottom), _)) = m.bounds()
+        && bottom < 0.0
+    {
+        let lift = V(0.0, 0.0, 0.25 - bottom);
+        l.oy += l.oy - l.spot(lift).1;
+        return l.body(&m.at(lift));
+    }
     l.body(m)
 }
 
@@ -2005,10 +2001,13 @@ fn over(under: Vec<Picture>, top: &[Picture]) -> Vec<Picture> {
 
 /// The frames of an animation.
 pub fn frames(name: &str) -> Vec<Picture> {
-    match name {
-        "BOOMS" => blast(33.0, 15, 3, FLAME),
-        "BOOMM" => blast(45.0, 20, 12, FLAME),
-        "BOOML" => blast(68.0, 26, 25, FLAME),
+    if let Some((kind, direction)) = rules::discharge(name) {
+        return weapons::muzzle(kind, direction);
+    }
+    let mut frames = match name {
+        "BOOMS" => blast(23.0, 13, 3, FLAME),
+        "BOOMM" => blast(36.0, 18, 12, FLAME),
+        "BOOML" => over(blast(57.0, 24, 25, FLAME), &weapons::wave(82.0, 12, false)),
         // The Compact's craft go up in cold light, the Choir's in sap.
         "BURSTME" => {
             let heat = Heat(Ramp::Water, Ramp::Steel, 8);
@@ -2021,34 +2020,70 @@ pub fn frames(name: &str) -> Vec<Picture> {
             let heat = Heat(Ramp::Grass, Ramp::Grey, 6);
             over(acid(42.0, 21, 45), &blast(38.0, 21, 44, heat))
         }
-        "BOOMAIR" => blast(34.0, 15, 37, FLAME),
+        "BOOMAIR" => weapons::burst(37.0, 10, FLAME, 37, true),
+        "IONAIR" => weapons::burst(35.0, 10, ION, 68, true),
+        "SAPAIR" => weapons::burst(34.0, 10, SAP, 72, true),
+        "PIERCES" => weapons::burst(27.0, 10, FLAME, 17, false),
+        "PIERCEM" => weapons::burst(35.0, 11, FLAME, 29, false),
+        "PIERCEL" => over(
+            blast(25.0, 14, 53, FLAME),
+            &weapons::burst(40.0, 9, FLAME, 15, false),
+        ),
+        "BURNPOP" => over(blast(33.0, 18, 36, FLAME), &fire(21.0, 33.0, 12, 86)),
+        "SLAGHIT" => over(blast(46.0, 21, 33, FLAME), &weapons::wave(58.0, 10, false)),
+        "SUNHIT" => plasma(35.0, 14, (Ramp::Fire, Ramp::Sand, 1), 81),
+        "COILHIT" => plasma(42.0, 15, (Ramp::Grass, Ramp::Steel, 6), 13),
+        "QUILLHIT" => weapons::burst(18.0, 7, SAP, 93, false),
+        "FANGS" => weapons::bite(),
+        "HOWL" => over(
+            weapons::wave(106.0, 14, true),
+            &plasma(22.0, 9, (Ramp::Grass, Ramp::Steel, 6), 117),
+        ),
+        "GUSH" => over(
+            acid(55.0, 23, 28),
+            &weapons::burst(41.0, 10, SAP, 73, false),
+        ),
         "BLAZE" => {
             let mut v = fire(13.0, 24.0, 10, 4);
             v.extend(smoke(14.0, 6, Ramp::Grey, 0.28, 6));
             v
         }
-        "PIFF" => chips((Ramp::Sand, 0.54, 1), 10, 6, 1),
-        "PIFF2" => chips((Ramp::Concrete, 0.66, 1), 13, 6, 9),
-        "PIFFC" => chips((Ramp::Snow, 0.72, 8), 11, 6, 5),
-        "PIFFG" => chips((Ramp::Concrete, 0.50, 6), 11, 6, 6),
-        "ZAPS" => plasma(20.0, 11, (Ramp::Water, Ramp::Steel, 8), 41),
-        "ZAPM" => plasma(28.0, 13, (Ramp::Water, Ramp::Steel, 8), 47),
-        "ZAPL" => plasma(43.0, 17, (Ramp::Water, Ramp::Steel, 8), 53),
-        "ZAPG" => plasma(24.0, 10, (Ramp::Grass, Ramp::Concrete, 6), 8),
-        "SPLATS" => acid(25.0, 14, 3),
-        "SPLATL" => acid(38.0, 20, 14),
-        "FLASHO" => flash(30.0, 5, Ramp::Fire, 1, 1),
-        "FLASHB" => flash(36.0, 5, Ramp::Fire, 2, 2),
-        "FLASHC" => plasma(25.0, 5, (Ramp::Water, Ramp::Steel, 8), 1),
-        "FLASHX" => flash(32.0, 5, Ramp::Water, 8, 4),
-        "DRIP" => drip(7),
-        "FLASHG" => flash(30.0, 5, Ramp::Grass, 6, 1),
+        "PIFF" => chips((Ramp::Sand, 0.54, 1), 9, 5, 1),
+        "PIFF2" => chips((Ramp::Concrete, 0.66, 1), 12, 6, 9),
+        "PIFFC" => weapons::burst(16.0, 7, ION, 5, false),
+        "PIFFG" => chips((Ramp::Leaf, 0.60, 6), 9, 5, 6),
+        "ZAPS" => plasma(15.0, 9, (Ramp::Water, Ramp::Steel, 8), 41),
+        "ZAPM" => plasma(23.0, 12, (Ramp::Water, Ramp::Steel, 8), 47),
+        "ZAPL" => plasma(41.0, 17, (Ramp::Water, Ramp::Steel, 8), 53),
+        "ZAPG" => plasma(24.0, 11, (Ramp::Grass, Ramp::Concrete, 6), 8),
+        "SPLATS" => over(acid(23.0, 12, 3), &weapons::burst(14.0, 6, SAP, 53, false)),
+        "SPLATL" => over(
+            acid(38.0, 19, 14),
+            &weapons::burst(28.0, 9, SAP, 112, false),
+        ),
+        "FLASHO" => flash(13.0, 3, Ramp::Fire, 1, 1),
+        "FLASHB" => flash(23.0, 4, Ramp::Fire, 2, 2),
+        "FLASHC" => flash(12.0, 3, Ramp::Water, 8, 41),
+        "FLASHX" => plasma(14.0, 5, (Ramp::Water, Ramp::Steel, 8), 1),
+        "FLASHG" => flash(12.0, 3, Ramp::Grass, 6, 1),
+        "COIL" => plasma(13.0, 6, (Ramp::Grass, Ramp::Concrete, 6), 37),
+        "VENT" => over(flash(17.0, 4, Ramp::Grass, 6, 43), &drip(4)),
+        "CHOMP" => drip(4),
+        "CHIME" => weapons::chime(17.0, 5, 6.0),
+        "RELEASE" => smoke(7.0, 4, Ramp::Steel, 0.65, 20),
+        "DRIP" => drip(6),
+        "EMBERS" => weapons::trail(Ramp::Fire, false, 33),
+        "FUMES" => weapons::trail(Ramp::Fire, true, 11),
+        "VAPOUR" => weapons::trail(Ramp::Water, true, 17),
+        "SPORES" => weapons::trail(Ramp::Grass, false, 22),
         "FIRE1" => fire(7.0, 17.0, 12, 1),
         "FIRE2" => fire(12.0, 28.0, 14, 2),
         "FIRE3" => fire(18.0, 40.0, 16, 3),
         "SMOKE1" => smoke(17.0, 14, Ramp::Grey, 0.38, 2),
         "SGRYSMK1" => smoke(14.0, 12, Ramp::Grey, 0.50, 3),
         "TRAIL" => smoke(10.0, 9, Ramp::Concrete, 0.55, 4),
+        "PLUMEUP" => weapons::exhaust(1.0),
+        "PLUMEDN" => weapons::exhaust(-1.0),
         "SPLASH1" => splash(17.0, 11, 1),
         "SPLASH2" => splash(25.0, 14, 2),
         "WAKE" => foam(31.0, 13),
@@ -2131,7 +2166,7 @@ pub fn frames(name: &str) -> Vec<Picture> {
                 })
             })
             .collect(),
-        "PSYRING" => ring(38.0, 14, Ramp::Grass, true, 5.0),
+        "PSYRING" => weapons::chime(37.0, 15, 42.0),
         "BURNMAN" | "POPMAN" | "PSYMAN" | "ASHMAN" | "MELTMAN" | "SHOCKED" => death(name),
         "DEBRIS1" => debris(1),
         "DEBRIS2" => debris(2),
@@ -2178,7 +2213,8 @@ pub fn frames(name: &str) -> Vec<Picture> {
                 billow((260, 260), &puffs, (Ramp::Concrete, Ramp::Fire), 0.0, 58)
             })
             .collect(),
-        "NUKECLD" => mushroom(34),
+        // The dust front crosses the eight-cell damage radius.
+        "NUKECLD" => over(mushroom(34), &weapons::wave(338.0, 14, false)),
         "PSIWARN" => (0..16)
             .map(|f| {
                 let t = f as f32 / 16.0;
@@ -2200,14 +2236,25 @@ pub fn frames(name: &str) -> Vec<Picture> {
         "CHORUS1" => chorus(false),
         "CHORUS2" => chorus(true),
         _ => gift(name),
+    };
+    // Fire and its rising smoke can be painted at different sizes.
+    // SHP gives every frame a single canvas. Keep their centres fixed.
+    let w = frames.iter().map(|p| p.w).max().unwrap_or_default();
+    let h = frames.iter().map(|p| p.h).max().unwrap_or_default();
+    for frame in &mut frames {
+        if (w, h) != (frame.w, frame.h) {
+            let mut canvas = Picture::new(w, h);
+            canvas.paste(frame, (w - frame.w) / 2, (h - frame.h) / 2);
+            *frame = canvas;
+        }
     }
+    frames
 }
 
 /// Every animation's sprite.
 pub fn animations() -> Vec<(String, Vec<u8>)> {
-    ANIMATIONS
-        .iter()
-        .map(|(n, _)| (format!("{n}.SHP"), sprite::shp(&frames(n))))
+    rules::animations()
+        .map(|(n, _)| (format!("{n}.SHP"), sprite::shp(&frames(&n))))
         .collect()
 }
 
@@ -2216,14 +2263,41 @@ fn missile(name: &str) -> Model {
     let mut m = Model::new();
     let cyan = glow(0.35, 1.0, 0.95);
     match name {
-        "PRBOLT" => {
-            m.rod(V(-0.26, 0.0, 0.0), V(0.22, 0.0, 0.0), 0.045, cyan);
-            m.rod(
-                V(-0.10, 0.0, 0.0),
-                V(0.26, 0.0, 0.0),
-                0.025,
-                glow(1.0, 1.0, 1.0),
+        "PRSHELL" => {
+            // Heated copper jacket, bright nose and a short tracer.
+            let axis = |x| V(x, 0.0, 0.0);
+            m.cone(
+                axis(-0.31),
+                axis(-0.06),
+                0.012,
+                0.052,
+                glow(0.96, 0.24, 0.02),
             );
+            m.rod(
+                axis(-0.09),
+                axis(0.085),
+                0.067,
+                mat(0.78, 0.39, 0.1).metal(0.9),
+            );
+            m.rod(axis(-0.11), axis(-0.058), 0.066, glow(1.0, 0.66, 0.16));
+            m.cone(axis(0.06), axis(0.18), 0.067, 0.016, glow(1.0, 0.92, 0.52));
+        }
+        "PRPULSE" | "PRBOLT" | "PRTRAC" => {
+            // A pointed tail, bright nose and hotter pin of light. The
+            // rifle rounds stay narrow even when seen from the side.
+            let small = matches!(name, "PRPULSE" | "PRTRAC");
+            let cold = matches!(name, "PRPULSE" | "PRBOLT");
+            let r = if small { 0.038 } else { 0.058 };
+            let tail = if small { -0.28 } else { -0.35 };
+            let hot = if cold { cyan } else { glow(1.0, 0.55, 0.10) };
+            let end = if cold {
+                glow(0.06, 0.49, 0.94)
+            } else {
+                glow(0.90, 0.21, 0.04)
+            };
+            m.cone(V(tail, 0.0, 0.0), V(0.02, 0.0, 0.0), 0.010, r, end);
+            m.cone(V(tail * 0.52, 0.0, 0.0), V(0.115, 0.0, 0.0), 0.016, r, hot);
+            m.ball(V(0.115, 0.0, 0.0), V(1.42 * r, r, r), glow(1.0, 1.0, 0.95));
         }
         "PRDART" => {
             m.cone(
@@ -2261,49 +2335,74 @@ fn missile(name: &str) -> Model {
                 glow(1.0, 0.72, 0.18),
             );
         }
-        "PRSHELL" => {
-            // A tracer: a hot slug and the streak behind it.
+        "PRBOMB" => {
+            // spec: S-0306 claim 29 (only yaw selects a sprite frame).
+            // Give the deployed wings and fins the same nose-down trim
+            // as the fuselage, so the glide reads as a descent.
+            let forward = V(0.74, 0.0, -0.67).unit();
+            let span = V(0.0, 1.0, 0.0);
+            let up = forward.cross(span);
+            let at = |d| forward.times(d);
+            let iron = mat(0.29, 0.28, 0.27).metal(0.7);
+            let fin = mat(0.72, 0.29, 0.10);
+            m.block(
+                (at(-0.09), at(0.055)),
+                (span, up),
+                (0.25, 0.017),
+                (0.20, 0.012),
+                mat(0.64, 0.60, 0.51),
+            );
+            m.cone(at(-0.25), at(-0.095), 0.05, 0.11, iron);
+            m.rod(at(-0.096), at(0.09), 0.11, iron);
+            m.cone(at(0.088), at(0.227), 0.11, 0.042, iron);
+            m.rod(at(0.073), at(0.101), 0.114, mat(0.96, 0.72, 0.14));
+            m.ball(at(0.22), V(0.044, 0.044, 0.044), glow(1.0, 0.69, 0.17));
+            for axes in [(span, up), (up, span)] {
+                m.block(
+                    (at(-0.30), at(-0.16)),
+                    axes,
+                    (0.137, 0.018),
+                    (0.055, 0.015),
+                    fin,
+                );
+            }
+        }
+        "PRTHRN" | "PRQUIL" => {
+            let big = name == "PRQUIL";
+            let k = if big { 1.28 } else { 1.0 };
             m.cone(
-                V(-0.40, 0.0, 0.0),
-                V(0.10, 0.0, 0.0),
-                0.012,
-                0.050,
-                glow(1.0, 0.45, 0.10),
+                V(-0.15 * k, 0.0, 0.0),
+                V(0.24 * k, 0.0, 0.0),
+                0.054 * k,
+                0.010,
+                mat(0.94, 0.96, 0.72),
+            );
+            m.cone(
+                V(-0.29 * k, 0.0, 0.0),
+                V(-0.10 * k, 0.0, 0.0),
+                0.014,
+                0.053 * k,
+                mat(0.14, 0.28, 0.10),
             );
             m.rod(
-                V(0.06, 0.0, 0.0),
-                V(0.18, 0.0, 0.0),
-                0.050,
-                glow(1.0, 0.90, 0.55),
+                V(-0.16 * k, 0.0, 0.0),
+                V(-0.05 * k, 0.0, 0.0),
+                0.060 * k,
+                glow(0.59, 1.0, 0.12),
             );
+            if big {
+                for s in [-1.0, 1.0] {
+                    m.cone(
+                        V(-0.12, 0.0, 0.0),
+                        V(-0.30, 0.09 * s, 0.0),
+                        0.04,
+                        0.009,
+                        mat(0.46, 0.65, 0.23),
+                    );
+                }
+            }
         }
-        "PRBOMB" => {
-            m.ball(V(0.0, 0.0, 0.0), V(0.24, 0.12, 0.12), mat(0.28, 0.27, 0.26));
-            m.slab(
-                V(-0.30, -0.12, -0.02),
-                V(0.12, 0.24, 0.04),
-                mat(0.60, 0.30, 0.12),
-            );
-            m.slab(
-                V(-0.30, -0.02, -0.12),
-                V(0.12, 0.04, 0.24),
-                mat(0.60, 0.30, 0.12),
-            );
-        }
-        _ => {
-            m.cone(
-                V(-0.18, 0.0, 0.0),
-                V(0.22, 0.0, 0.0),
-                0.035,
-                0.004,
-                mat(0.80, 0.86, 0.52),
-            );
-            m.ball(
-                V(-0.18, 0.0, 0.0),
-                V(0.05, 0.04, 0.04),
-                mat(0.35, 0.55, 0.22),
-            );
-        }
+        _ => unreachable!("missing projectile {name}"),
     }
     m
 }
@@ -2348,7 +2447,7 @@ fn slime(r: f32, seed: i32) -> Vec<Picture> {
                 (d < 1.0).then_some(if shine < 0.16 {
                     Dot::Lamp(0)
                 } else {
-                    Dot::Juice(0.72 - 0.55 * d * d + 0.35 * glint)
+                    Dot::Juice(0.93 - 0.77 * d * d + 0.40 * glint)
                 })
             })
         })
@@ -2377,18 +2476,18 @@ pub fn projectiles() -> Vec<(String, Vec<u8>)> {
     let mut out = Vec::new();
     for (name, turns) in SHOTS {
         let v = if turns {
-            // spec: S-0306 (the 32 pictures of a turning projectile, stored counter-clockwise)
+            // spec: S-0306 claim 29 (frame 0 points up the screen,
+            // then counter-clockwise). The drawer already converts
+            // from the projectile's map facing to this frame index.
             (0..32)
                 .map(|f| {
-                    let facing = (28 - f + 32) % 32;
-                    // Facing 0 is up the screen, 8 to the right.
-                    let a = facing as f32 / 32.0 * TAU - 0.75 * PI;
-                    lump(&missile(name).yaw(a), 40, 40, 1.0)
+                    let a = -0.75 * PI - f as f32 * TAU / 32.0;
+                    lump(&missile(name).yaw(a), 44, 44, 1.0)
                 })
                 .collect()
         } else {
             match name {
-                "PRFLAK" => blob(2.2, Ramp::Fire, 2, 2),
+                "PRFLAK" => blob(3.2, Ramp::Fire, 2, 2),
                 "PRBALL" => (0..4)
                     .map(|f| {
                         // An iron bomb tumbles, its fuse alight.
@@ -2411,7 +2510,8 @@ pub fn projectiles() -> Vec<(String, Vec<u8>)> {
                 "PRFIRE" => blob(8.0, Ramp::Fire, 1, 5),
                 "PRSPIT" => slime(4.2, 6),
                 "PRGLOB" => slime(7.0, 7),
-                _ => blob(5.0, Ramp::Leaf, 6, 8),
+                "PRSPOR" => blob(5.4, Ramp::Grass, 6, 8),
+                _ => unreachable!("missing projectile {name}"),
             }
         };
         out.push((format!("{name}.SHP"), sprite::shp(&v)));

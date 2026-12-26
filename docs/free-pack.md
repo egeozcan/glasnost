@@ -24,25 +24,33 @@ Every picture, model, sound, voice, tune, map, name and number is made by the co
 | Vehicles and aircraft | `units.rs`, `voxels.rs` | voxel models with their motion files |
 | Infantry | `infantry.rs` | sprites in eight directions: standing, walking, firing, crawling, dying |
 | Terrain | `terrain.rs` | six theaters: tiles, slopes, shores, roads and their crumbling ends, trees, rocks, ore, gems, walls, marks |
-| Effects and shots | `fx.rs`, `volume.rs` | explosions, fires, deaths, superweapon effects, projectiles |
+| Effects and shots | `fx.rs`, `fx/weapons.rs`, `volume.rs` | muzzle flashes, projectiles, impacts, fires, deaths, superweapon effects |
 | Icons | `cameo.rs`, `portrait.rs` | ray-traced scenes of every type and superweapon |
 | Interface | `panel.rs`, `font.rs` | cursors, buttons, health and load pips, the game font |
 | Colours | `palette.rs` | palettes, their theater versions and the voxel lighting table |
-| Sounds and speech | `audio.rs`, `audio/weapons.rs`, `speech.rs`, `text.rs` | effects, three announcers and a voice for every unit, spoken by a small formant synthesiser |
+| Sounds and speech | `audio.rs`, `audio/weapons.rs`, `audio/impacts.rs`, `speech.rs`, `text.rs` | effects, three announcers and a voice for every unit, spoken by a small formant synthesiser |
 | Music | `audio/music.rs`, `audio/music/` | three screen themes and six skirmish tracks in stereo |
 | Maps | `maps.rs`, `maps/atlas.rs` | 28 maps for 2 to 8 players, including the 20 below |
 | Texts | `text.rs` | the string table |
 
 There is no campaign and there are no films. The film archive is an empty stand-in, because the importer wants it to exist.
 
-## Weapon sounds
+## Firing and hitting
+
+The three flak emplacements cover the air. A unit with separate ground and air weapons picks one for the target under the pointer. The attack cursor shows the range of that weapon. The Thumper, Ironbreaker, Bile Snail and Deep One can reach over a slope, but a fast vehicle can drive out of the way before the shot lands. The Dropforge releases a guided bomb on its attack run.
+
+Select the Cantor and click an enemy to take control of it. Click the Cantor itself to shriek at nearby enemies, sparing allies. The Burner's tank bursts when the Burner dies. The Furnace Rocket first lights the ground and forms a fireball. The blast and fallout follow when the fireball breaks.
+
+You can aim the Furnace Rocket, Halo Storm, Grand Chorus and Far Whisper on the radar. Aim Slag Plating and Aegis Field on the battlefield. Aegis Field needs a building belonging to you or an ally. Clicking an enemy leaves the shield ready.
 
 The Combine's rifles fire short bursts and its cannons have a heavy recoil clank. The Compact's beams ring as they change pitch. The Choir's acid guns cough and spit. Each weapon report has several takes, made from waves and filtered noise. The mixer varies the pitch and volume a little on each shot.
 
-To hear every take as a WAV without building the rest of the pack, run
+To inspect the projectiles and hear the firing and impact sounds without building the rest of the pack, run
 
 ```sh
+cargo run -p glasnost-freepack --example sheets -- target/weapon-art projectiles
 cargo run -p glasnost-freepack --example sheets -- target/weapon-sounds weapons
+cargo run -p glasnost-freepack --example sheets -- target/weapon-sounds impacts
 ```
 
 The filenames use the weapon's `Report` name and a take number. For example, `SndHeavy-1.wav` is one discharge. The twin guns play a report for each round.
@@ -110,6 +118,7 @@ The eight earlier maps keep their original tile indices. A free pack generated w
 
 ## Checks
 
+- `cargo test -p glasnost-freepack --test firing` imports the rules and art settings and exercises every weapon slot, including building occupants. It covers deliberate attacks, guard fire, crossing targets on land and in the air, slopes, splashes, the Cantor's shriek and the Burner's death. The full pack suite also fires the three strategic attacks using the animation lengths read from the archives.
 - `cargo test -p glasnost-freepack` writes the pack and imports it for all six theaters without errors, warnings or missing pictures. It also opens a full skirmish lobby on every map and streams all nine tracks through the native music player. The twenty new layouts have checks for build space, overlapping objects, equal home ore, reachable resources and a three-cell-wide land route between starts. The suite checks that every named sound can be heard, every spoken word is in the dictionary, every label has a text, the sides share no name, weapon or voice, and each start of a map has as much ore.
 - `cargo run --release -p glasnost-freepack --example sheets -- DIR [sounds]` writes contact sheets of the art, and with `sounds` every sound as a WAV file.
 - `cargo run --release -p glasnost-freepack --example sheets -- DIR roster` writes `roster.png`. Read across a row to compare the same role in the Compact, Combine and Choir. Each cameo sits beside four views in different player colours. The tests check that vehicles fit above their captions and units have distinct sidebar pictures. They also check for visible player colour on each hull in 32 directions and each soldier in all eight ready poses.

@@ -1,25 +1,9 @@
 //! Weapon reports. The first few milliseconds carry the shot, then the
 //! mechanism, exhaust or discharge tells you which weapon fired.
 
-use super::{Dice, RATE, TAU, band, crush, fade, glide, hiss, low, mix, murmur, sine, sweep, tone};
-
-/// Band output of a state-variable filter. Sweep the centre frequency
-/// for a whistle or an opening valve. Higher Q gives a narrower ring.
-fn resonance(input: &[f32], q: f32, hz: impl Fn(f32) -> f32) -> Vec<f32> {
-    let (mut band, mut low) = (0.0, 0.0);
-    input
-        .iter()
-        .enumerate()
-        .map(|(i, x)| {
-            let g = (TAU * 0.5 * hz(i as f32 / RATE) / RATE).tan();
-            let v = (band + g * (x - low)) / (1.0 + g * (g + 1.0 / q));
-            let w = low + g * v;
-            band = 2.0 * v - band;
-            low = 2.0 * w - low;
-            v
-        })
-        .collect()
-}
+use super::{
+    Dice, RATE, band, crush, fade, glide, hiss, low, mix, murmur, resonance, sine, sweep, tone,
+};
 
 fn reflect(out: &mut [f32], source: &[f32], time: f32, gain: f32) {
     let start = (time * RATE) as usize;

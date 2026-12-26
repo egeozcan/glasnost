@@ -14,6 +14,9 @@ use glasnost_vfs::source::FileSource;
 use glasnost_vfs::theater::Theater;
 use glasnost_vfs::{GameOptions, MountOptions, PickedFile, Vfs};
 
+mod strikes;
+mod support;
+
 /// The pack, made once for all tests: it takes minutes.
 fn made() -> &'static Archives {
     static MADE: OnceLock<Archives> = OnceLock::new();
@@ -157,7 +160,14 @@ fn imports_cleanly() {
 fn every_named_animation_is_listed() {
     let rules = ini("rulesmd.ini");
     let known: BTreeSet<&str> = rules["Animations"].iter().map(|k| k.1.as_str()).collect();
-    let keys = ["ActiveAnim", "Trailer", "Anim", "AnimList", "Explosion"];
+    let keys = [
+        "ActiveAnim",
+        "Trailer",
+        "Anim",
+        "OccupantAnim",
+        "AnimList",
+        "Explosion",
+    ];
     let art = ini("artmd.ini");
     let (mut named, mut lost) = (0, Vec::new());
     // The crates' section has a kind of crate called `Explosion`.
@@ -221,27 +231,34 @@ fn every_named_sound_plays() {
     assert!(faults.is_empty(), "{faults:#?}");
 }
 
-/// Check the takes after the bank's IMA compression. A report should
-/// start with the shot, ring down quietly and vary on repeat fire.
+/// Check the takes after the bank's IMA compression. The attack must
+/// line up with the shot or impact, with a quiet tail and variations on
+/// repeat fire. Only the single global nuclear strike has one take.
 // spec: S-0701 claims 14 and 21 (random sample selection and weapon reports)
 #[test]
-fn weapon_reports_have_distinct_takes_and_clean_edges() {
+fn weapon_reports_and_impacts_have_distinct_takes_and_clean_edges() {
     let idx = Idx::parse(&files()["audio.idx"]).unwrap();
     let bag = &files()["audio.bag"];
     let sounds = ini("soundmd.ini");
     let mut heard = BTreeSet::new();
     let reports = rules::weapon_reports();
+    let impacts = rules::impact_reports();
+    assert!(impacts.is_disjoint(&reports) && !impacts.is_empty());
     let peak = |s: &[i16]| s.iter().map(|v| v.unsigned_abs()).max().unwrap_or(0);
     assert!(!reports.is_empty());
-    for name in reports {
+    for name in reports.into_iter().chain(impacts) {
         let keys = &sounds[name];
         let value = |key| keys.iter().find(|(k, _)| k == key).unwrap().1.as_str();
-        assert!(
-            value("Control").split_whitespace().any(|c| c == "RANDOM"),
-            "{name}"
-        );
         let takes: Vec<_> = value("Sounds").split_whitespace().collect();
-        assert!(takes.len() >= 2, "{name}");
+        if name == "BoomNuke" {
+            assert_eq!(takes.len(), 1);
+        } else {
+            assert!(
+                value("Control").split_whitespace().any(|c| c == "RANDOM"),
+                "{name}"
+            );
+            assert!(takes.len() >= 2, "{name}");
+        }
         for take in takes {
             let pcm = idx.find(take).unwrap().decode(bag).unwrap();
             assert_eq!(pcm.channels, 1, "{take}");
@@ -530,4 +547,57 @@ fn full_lobbies_load_from_the_map_archive() {
         }
     });
     assert!(expected.is_empty(), "missing maps: {:?}", expected.keys());
+}
+
+/// Check the finished sprites, after trimming and decoding on the
+/// shared canvas. The tail of a tracer must trail the direction of
+/// flight. Sprite indices turn the opposite way to muzzle indices.
+// spec: S-0306 claims 28 and 29, S-0301 claim 20 and F7
+#[test]
+fn flying_sprites_keep_their_heads_and_tails() {
+    for (name, turns) in rules::SHOTS {
+        let file = &files()[&format!("{}.shp", name.to_lowercase())];
+        let shot = Shp::parse(file).unwrap();
+        assert_eq!(shot.frames.len(), if turns { 32 } else { 4 }, "{name}");
+        for i in 0..shot.frames.len() {
+            let picture = shot.decode_on_canvas(i).unwrap();
+            let pixels = picture.pixels();
+            let w = picture.width() as usize;
+            let h = picture.height() as usize;
+            let mut ink = 0;
+            let (mut x, mut y) = (0, 0);
+            for (p, &colour) in pixels.iter().enumerate().filter(|(_, c)| **c != 0) {
+                let (u, v) = (p % w, p / w);
+                assert!(
+                    u > 0 && u + 1 < w && v > 0 && v + 1 < h,
+                    "{name} {i} clipped at {u},{v} (index {colour})"
+                );
+                x += (2 * u + 1) as i32 - w as i32;
+                y += (2 * v + 1) as i32 - h as i32;
+                ink += 1;
+            }
+            assert!(ink >= 4, "{name} {i} disappeared");
+            if matches!(name, "PRPULSE" | "PRTRAC" | "PRBOLT") && i % 8 == 0 {
+                let tail = [y, x, -y, -x][i / 8];
+                assert!(tail > 0, "{name} frame {i} facing backwards");
+            }
+        }
+    }
+
+    for name in ["prfurn.shp", "prfurd.shp"] {
+        let rocket = Shp::parse(&files()[name])
+            .unwrap()
+            .decode_on_canvas(0)
+            .unwrap();
+        let pixels = rocket.pixels();
+        let quarter = pixels.len() / 4;
+        assert!(
+            pixels[..quarter].iter().any(|&p| p != 0),
+            "{name} top missing"
+        );
+        assert!(
+            pixels[3 * quarter..].iter().any(|&p| p != 0),
+            "{name} bottom missing"
+        );
+    }
 }
