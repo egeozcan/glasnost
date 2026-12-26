@@ -6,9 +6,10 @@ use std::rc::Rc;
 use std::sync::OnceLock;
 
 use glasnost_convert::{Import, ImportOptions, import, kinds::Kind};
-use glasnost_fmt::{csf::Csf, idx::Idx};
+use glasnost_fmt::{csf::Csf, hva::Hva, idx::Idx, shp::Shp, vpl::Vpl, vxl::Vxl};
 use glasnost_freepack::pack::{Archives, build, save};
-use glasnost_freepack::{maps, speech, text};
+use glasnost_freepack::{maps, palette, rules, speech, text, voxels};
+use glasnost_render::voxel::{self, VoxelModel, VoxelQuirks};
 use glasnost_vfs::source::FileSource;
 use glasnost_vfs::theater::Theater;
 use glasnost_vfs::{GameOptions, MountOptions, PickedFile, Vfs};
@@ -258,6 +259,91 @@ fn maps_are_fair() {
         // Slopes and shores lie a cell apart in mirrored corners.
         let (low, high) = (near.iter().min().unwrap(), near.iter().max().unwrap());
         assert!(low * 100 >= high * 95, "{}: {near:?}", plan.name);
+    }
+}
+
+/// Check the actual sidebar image named by each mobile unit, including
+/// aircraft. Compare the artwork above the captions, so changing only the
+/// name on a recycled picture cannot pass the test.
+#[test]
+fn unit_cameos() {
+    let art = ini("artmd.ini");
+    let mut seen = BTreeSet::new();
+    for id in rules::speakers() {
+        let (_, icon) = art[&id].iter().find(|(k, _)| k == "Cameo").unwrap();
+        let shp = Shp::parse(&files()[&format!("{}.shp", icon.to_lowercase())]).unwrap();
+        assert_eq!(
+            (shp.width, shp.height, shp.frames.len()),
+            (60, 48, 1),
+            "{id}"
+        );
+        let image = shp.decode_on_canvas(0).unwrap();
+        assert!(!image.pixels().contains(&0), "{id} has a hole in its icon");
+        let art = &image.pixels()[..60 * 34];
+        assert!(seen.insert(art.to_vec()), "{id} reuses an icon");
+    }
+}
+
+/// Check the visible paint, not just its presence somewhere inside the
+/// model. Each hull must show it even when its turret is turned away.
+// spec: S-0103 Constants (player colour), S-0105 (voxel drawing), S-0107 (ready sequence)
+#[test]
+fn unit_colours() {
+    let quirks = VoxelQuirks::default();
+    let lighting = Vpl::parse(&files()["voxels.vpl"]).unwrap();
+    let check = |pixels: &[u8], id: &str, facing: usize| {
+        let paint = palette::HOUSE..palette::HOUSE + 16;
+        let painted = pixels.iter().filter(|p| paint.contains(p)).count();
+        let area = pixels.iter().filter(|&&c| c > palette::SHADOW).count();
+        // A patch large enough to spot at playing size, even in profile.
+        assert!(
+            painted >= 8 && painted * 25 >= area,
+            "{id} facing {facing}: only {painted} of {area} pixels in player colour"
+        );
+    };
+    for id in rules::speakers() {
+        let file = id.to_lowercase();
+        if let Some(bytes) = files().get(&format!("{file}.vxl")) {
+            let hull = Vxl::parse(bytes).unwrap();
+            let motion = Hva::parse(&files()[&format!("{file}.hva")]).unwrap();
+            let model = VoxelModel::new(&hull, Some(&motion), &quirks);
+            for facing in 0..32 {
+                let angle = facing as u16 * 2048;
+                let pose = voxel::vehicle_parts(angle, angle, 0, 16384, &quirks);
+                let image = voxel::draw_model(
+                    &model,
+                    facing as u32,
+                    &pose.body,
+                    Some(&lighting),
+                    false,
+                    &quirks,
+                )
+                .unwrap();
+                check(&image.pixels, &id, facing);
+            }
+        } else {
+            let shp = Shp::parse(&files()[&format!("{file}.shp")]).unwrap();
+            for facing in 0..8 {
+                let pose = shp.decode_on_canvas(facing).unwrap();
+                check(pose.pixels(), &id, facing);
+            }
+        }
+    }
+}
+
+/// Keep the wake beneath the hull and the shadow on the water.
+// spec: S-0102 claim 3 (surface layer), S-0105 claim 30 (shadow footprint)
+#[test]
+fn ships_meet_the_waterline() {
+    let art = ini("artmd.ini");
+    let layer = art["WAKE"].iter().find(|(k, _)| k == "Layer").unwrap();
+    assert!(layer.1.eq_ignore_ascii_case("surface"));
+    for id in rules::speakers().into_iter().filter(|id| rules::naval(id)) {
+        let model = Vxl::parse(&files()[&format!("{}.vxl", id.to_lowercase())]).unwrap();
+        let shade = &model.limbs[voxels::SHADOW_SECTION];
+        assert!(shade.voxels.is_empty(), "{id}");
+        assert!(shade.columns.iter().any(Option::is_some), "{id}");
+        assert_eq!(shade.min[2].get(), 0.0, "{id}");
     }
 }
 

@@ -1418,14 +1418,24 @@ pub fn sit(id: &str) -> (Star, Look) {
                 0.058,
                 glow(0.9, 0.30, 0.06),
             );
-            m.rod(v(-0.55, -1.50, -1.8), v(-0.55, -1.42, 0.30), 0.12, GUNMETAL);
-            m.rod(v(-0.05, -1.70, 0.36), v(-1.05, -1.14, 0.36), 0.44, IRON);
-            m.rod(v(0.0, -1.73, 0.36), v(-0.08, -1.69, 0.36), 0.47, SOOT);
-            m.rod(v(-0.47, -1.47, 0.36), v(-0.63, -1.38, 0.36), 0.50, GUNMETAL);
-            look.roll = 0.09;
+            // Rest the steam hammer on the near shoulder. The leather
+            // grip, red housing and banded faces match the field model.
+            let hub = v(-0.11, 1.231, 0.066);
+            let head = |t| hub + v(0.61, -0.765, 0.208).times(t);
+            let heel = v(0.492, 1.25, -1.845);
+            m.rod(heel, hub, 0.108, GUNMETAL);
+            m.rod(heel, heel + (hub - heel).times(0.45), 0.132, HIDE);
+            m.rod(head(-0.58), head(0.58), 0.32, IRON);
+            m.rod(head(-0.132), head(0.132), 0.378, plates);
+            for s in [-1.0, 1.0] {
+                m.rod(head(0.32 * s), head(0.405 * s), 0.378, BRASS);
+                m.rod(head(0.39 * s), head(0.579 * s), 0.397, GUNMETAL);
+                m.rod(head(0.565 * s), head(0.628 * s), 0.312, STEEL);
+            }
+            look.roll = 0.021;
             look.mood = 0;
             look.bearing = 0.42;
-            look.height = -0.26;
+            look.height = -0.157;
 
             Some(Flesh {
                 skin: [0.76, 0.48, 0.35],
@@ -1553,29 +1563,45 @@ pub fn sit(id: &str) -> (Star, Look) {
                     BRASS,
                 );
                 m.rod(v(0.16, 1.01 * s, 0.10), v(0.17, 1.04 * s, 0.10), 0.22, SAP);
-                // The second pair of arms.
-                limb(
-                    &mut m,
-                    &[
-                        v(-0.7, 1.0 * s, -1.4),
-                        v(-0.55, 1.42 * s, 0.55),
-                        v(0.5, 1.25 * s, 0.80),
-                    ],
-                    0.12,
-                    0.10,
-                    GUNMETAL,
-                );
-                m.cone(
-                    v(0.5, 1.25 * s, 0.80),
-                    v(0.90, 1.08 * s, 0.30),
-                    0.12,
-                    0.02,
-                    CHROME,
-                );
+                // Frame the diver with the same two tools he wears in the
+                // field. The spanner is cocked high, the needle hangs low.
+                let raised = s > 0.0;
+                let lift = if raised { 0.19 } else { -0.15 };
+                let a = v(-0.67, 1.19 * s, -1.4);
+                let b = v(-0.23, 1.86 * s, 0.57 + lift);
+                let c = v(0.50, 1.48 * s, 0.824 + lift);
+                let d = v(0.97, 1.28 * s, 0.445 + lift);
+                limb(&mut m, &[a, b, c], 0.191, 0.142, BRASS);
+                m.rod(c, d, 0.117, CHROME);
+                for p in [b, c] {
+                    m.ball(p, V(0.24, 0.25, 0.25), PATINA);
+                    m.rod(p, p + v(0.237, 0.0, 0.0), 0.123, BRASS);
+                }
+                if raised {
+                    m.ball(d, V(0.204, 0.211, 0.2), PATINA);
+                    m.ball(d + v(0.14, 0.0, 0.0), V(0.105, 0.133, 0.13), SAP);
+                    for j in [-1.0, 1.0] {
+                        let knuckle = d + v(0.08, 0.202 * j, -0.16);
+                        m.rod(d, knuckle, 0.093, CHROME);
+                        m.cone(
+                            knuckle,
+                            d + v(0.23, 0.134 * j, -0.401),
+                            0.092,
+                            0.041,
+                            CHROME,
+                        );
+                    }
+                } else {
+                    let tip = d + v(0.18, 0.01, -0.462);
+                    m.rod(d, tip, 0.134, PATINA);
+                    m.rod(d, d + v(0.085, 0.005, -0.21), 0.142, SAP);
+                    m.cone(tip, tip + v(0.205, 0.124, -0.67), 0.096, 0.018, CHROME);
+                }
             }
-            look.roll = 0.10;
+            look.roll = 0.04;
             look.mood = 2;
-            look.bearing = 0.30;
+            look.bearing = 0.104;
+            look.height = -0.03;
             None
         }
         "VCHOUND" => {

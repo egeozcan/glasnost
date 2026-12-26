@@ -349,15 +349,17 @@ pub fn lighting_table() -> Vec<u8> {
             // colour, so the rows can fall into deep shade and rise to the
             // glint of bare metal.
             let q = q as f32;
-            let f = 0.46 + 0.040 * q.min(20.0) + 0.036 * (q - 20.0).max(0.0);
-            let glint = 0.024 * (q - 21.0).max(0.0);
+            // Sky reflected off a horizontal deck keeps the upper faces
+            // readable over dark ground. The sun picks out just the rims.
+            let f = 0.57 + 0.043 * q.min(15.0) + 0.020 * (q - 15.0).max(0.0);
+            let glint = 0.018 * (q - 21.0).max(0.0);
             let mut row = [0u8; 256];
             for (c, v) in row.iter_mut().enumerate().skip(1) {
                 *v = match c {
                     16..=31 => {
                         // Paint cannot be made brighter than the owner's
                         // colour, so a painted deck keeps more of its light.
-                        let f = f.max(0.98 - 0.09 * (q - 4.0).abs());
+                        let f = f.max(1.0 - 0.06 * (q - 4.0).abs());
                         let lit = (1.0 - (c as f32 - 16.0) / 14.0) * f;
                         (30.0 - lit * 14.0).round().clamp(16.0, 30.0) as u8
                     }
@@ -367,7 +369,7 @@ pub fn lighting_table() -> Vec<u8> {
                         let want = bright(m[c]) * f + glint * (0.35 + bright(m[c]));
                         // What is bright already rises less: only lamps are
                         // white, and paint is as calm as that of a house.
-                        let want = want.min(0.50 + 0.62 * (want - 0.50));
+                        let want = want.min(0.57 + 0.48 * (want - 0.57));
                         let start = RAMPS_START + ramp * RAMP_LEN;
                         let gap = |i: usize| (bright(m[i]) - want).abs();
                         (start..start + RAMP_LEN)

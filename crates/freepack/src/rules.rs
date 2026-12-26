@@ -2454,22 +2454,22 @@ const BEHAVIOURS: &[(&str, [bool; 4], f32, f32)] = &[
 /// The colour definitions, in the order the lobby's slots pick from: hue,
 /// saturation and brightness.
 // spec: S-0103 (the lobby colours stand at fixed positions of the list)
-const COLOURS: [(&str, [u8; 3]); 16] = [
+pub const COLOURS: [(&str, [u8; 3]); 16] = [
     ("LightGrey", [0, 0, 200]),
-    ("Amber", [36, 200, 240]),
+    ("Amber", [37, 235, 248]),
     ("Charcoal", [0, 0, 90]),
     ("Slate", [150, 60, 150]),
     ("Brick", [6, 170, 170]),
-    ("Scarlet", [0, 205, 222]),
-    ("Tangerine", [14, 195, 225]),
-    ("Rose", [240, 170, 180]),
-    ("Violet", [205, 165, 215]),
+    ("Scarlet", [0, 255, 232]),
+    ("Tangerine", [16, 246, 245]),
+    ("Rose", [237, 199, 205]),
+    ("Violet", [202, 205, 226]),
     ("Olive", [50, 160, 140]),
-    ("Cobalt", [156, 190, 222]),
+    ("Cobalt", [155, 248, 231]),
     ("Teal", [122, 170, 165]),
-    ("Sky", [134, 185, 215]),
+    ("Sky", [132, 218, 227]),
     ("Sand", [30, 135, 200]),
-    ("Leaf", [82, 175, 195]),
+    ("Leaf", [82, 237, 193]),
     ("White", [0, 0, 240]),
 ];
 
@@ -2510,7 +2510,8 @@ pub const ANIMATIONS: &[(&str, &str)] = &[
     ("TRAIL", "Translucent=yes\nRate=450"),
     ("SPLASH1", "Translucent=yes\nReport=SndSplash"),
     ("SPLASH2", "Translucent=yes\nReport=SndSplash"),
-    ("WAKE", "Translucent=yes\nRate=225\nFlat=yes"),
+    // spec: S-0102 claim 3 (surface draws before the hull), S-0109 claim 20 (fade)
+    ("WAKE", "Translucent=yes\nRate=225\nFlat=yes\nLayer=surface"),
     ("ORDER", "Rate=450\nFlat=yes"),
     ("SPARKLE", "Rate=300"),
     ("PARACH", "LoopCount=-1"),
