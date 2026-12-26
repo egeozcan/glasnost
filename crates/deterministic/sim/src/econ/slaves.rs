@@ -22,7 +22,7 @@ use crate::combat::damage::Hit;
 use crate::path::{NearbySettings, NearbyUse};
 use crate::regions::{self, Reach};
 use crate::rules::{Behaviour, FactoryKind, Kind};
-use crate::world::{HouseId, Layer, ObjectId, Pos, Target, World};
+use crate::world::{HouseId, Layer, Object, ObjectId, Pos, Target, World};
 
 /// The period of uninterrupted group updates, and the delay of the first
 /// one after creation.
@@ -1223,6 +1223,19 @@ fn emerge(w: &mut World, id: ObjectId) {
 /// The facing of an emerging slave (S-0402 claim 21).
 // spec: S-0402 claim 21 (facing 0, map north)
 const EMERGENCE_FACING: glasnost_num::geom::Facing = 0;
+
+/// Whether walking uses the carry sequence. Unlike the harvest stop
+/// test, the fill fraction must be exactly one.
+pub(crate) fn carrying(w: &World, o: &Object) -> bool {
+    let Some(s) = o.econ.slave.as_ref() else {
+        return false;
+    };
+    let cap = slave_rules(w, o.id).1;
+    // spec: S-0107 claim 7, S-0402 claims 14 and 26 (non-positive capacity has fill fraction zero)
+    s.master.is_some()
+        && cap > 0
+        && s.load.iter().copied().map(i64::from).sum::<i64>() == i64::from(cap)
+}
 
 /// Whether a slave's load is full (S-0402 claims 14 and 26): only a
 /// positive capacity fills; a capacity of 0 or less never makes an empty

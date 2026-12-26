@@ -241,7 +241,10 @@ pub(crate) fn substitute(w: &World, id: ObjectId, q: Seq) -> Seq {
         return q;
     };
     let fear = o.infantry.as_ref().map_or(0, |s| s.fear);
-    // spec: S-0107 claim 7 (carrying: enslaved units only; none in M3)
+    // spec: S-0107 claim 7 (carrying takes priority over water and panic)
+    if q == Seq::Walk && crate::econ::slaves::carrying(w, o) {
+        return Seq::Carry;
+    }
     // spec: S-0107 claim 7 (water: amphibious-destroyer types on a wet cell)
     if u.zone == MovementZone::AmphibiousDestroyer && on_wet(w, id) {
         let wet = match q {
@@ -639,14 +642,27 @@ pub fn sequence_turn(w: &mut World, id: ObjectId, moving_now: bool, in_progress:
     let tick = w.tick;
     let keeps = w.rules().quirks.set_facing_keeps_target;
     let Some(o) = w.obj(id) else { return };
-    if w.rules().unit(o.kind, o.type_index).is_none() || o.infantry.is_none() {
+    if w.rules().unit(o.kind, o.type_index).is_none() {
         return;
     }
+    let Some(s) = o.infantry.clone() else { return };
+    // design: C7-P7, S-0208 claims 6 and 18. An intermediate arrival
+    // with an empty path drops the speed fraction even when the next
+    // tick immediately chooses another target. Bridge just those two
+    // ticks for an existing stride. A blocked search, stop or initial
+    // target choice must not start or prolong the sequence.
+    let continuing = !w.rules().quirks.walk_cycle_restarts_on_repath
+        && in_progress
+        && matches!(
+            s.seq,
+            Some(Seq::Walk | Seq::Crawl | Seq::Swim | Seq::Panic | Seq::Carry)
+        )
+        && o.walk.as_ref().is_some_and(|walk| {
+            !walk.fraction
+                && (walk.arrived == Some(tick)
+                    || (walk.target.is_some() && walk.arrived == Some(tick - 1)))
+        });
     // Completion follow-up (S-0107 claim 8 and State and ordering).
-    let s = w
-        .obj(id)
-        .and_then(|o| o.infantry.clone())
-        .unwrap_or_default();
     let c = s.seq.map_or(0, |q| count(w, id, q));
     let complete = s.seq.is_none() || s.stage(tick) >= c;
     if complete {
@@ -676,7 +692,7 @@ pub fn sequence_turn(w: &mut World, id: ObjectId, moving_now: bool, in_progress:
             }),
             _ => {
                 // spec: S-0107 State and ordering ("not moving": no movement in progress, or a speed fraction of at most 0.1) and Constants (moving test at completion 0.1)
-                let moving = in_progress && fraction_above_tenth(w, id);
+                let moving = continuing || (in_progress && fraction_above_tenth(w, id));
                 Some(match (moving, s.prone, cur) {
                     (false, _, Some(Seq::Deployed | Seq::DeployedFire | Seq::DeployedIdle)) => {
                         Seq::Deployed
@@ -731,7 +747,7 @@ pub fn sequence_turn(w: &mut World, id: ObjectId, moving_now: bool, in_progress:
         .obj(id)
         .and_then(|o| o.infantry.clone())
         .unwrap_or_default();
-    if !moving_now {
+    if !moving_now && !continuing {
         let rep = match s.seq {
             Some(Seq::Walk | Seq::Fly | Seq::Hover) => Some(Seq::Stand),
             Some(Seq::Crawl) => Some(Seq::Prone),

@@ -127,6 +127,46 @@ fn claim_5_take_off() {
     assert_eq!(height(&w, u), 10);
 }
 
+// spec: S-0502 claims 5 and 20, S-0107 claims 7 and 10. A vertical
+// ascent counts as flight before the jumpjet starts to move horizontally.
+#[test]
+fn vertical_takeoff_and_an_airborne_rest_use_their_own_cycles() {
+    use glasnost_rules::{layers::Layers, sim::SequenceEntry};
+    use glasnost_sim::infantry::{self, Seq};
+    let mut r = ruleset();
+    r.globals.quirks = Layers::PLAY_FIXES.apply_quirks(r.globals.quirks).unwrap();
+    let entries = &mut r.sim.infantry.get_mut("ROCKETEER").unwrap().sequences;
+    for (q, start) in [
+        (Seq::Hover, 0),
+        (Seq::Stand, 8),
+        (Seq::Fly, 16),
+        (Seq::Walk, 24),
+    ] {
+        entries.insert(
+            q.key().into(),
+            SequenceEntry {
+                start,
+                count: 8,
+                multiplier: 0,
+                direction: None,
+            },
+        );
+    }
+    let mut w = testkit::game_with(&r, SIZE, 7);
+    testkit::run(&mut w, 4);
+    let u = put(&mut w, "ROCKETEER", Kind::Infantry, 0, -8, 0);
+    let origin = pos(&w, u);
+    go(&mut w, u, at(2, 0));
+    step(&mut w);
+    assert_eq!(phase(&w, u), Phase::Ascending);
+    assert_eq!(pos(&w, u), origin);
+    let seq = |w: &World| w.obj(u).unwrap().infantry.as_ref().unwrap().seq;
+    assert_eq!(seq(&w), Some(Seq::Fly));
+    assert!(until(&mut w, 120, |w| height(w, u) >= 208));
+    infantry::request(&mut w, u, Seq::Stand, true);
+    assert_eq!(seq(&w), Some(Seq::Hover), "hover begins at image zero");
+}
+
 // spec: S-0502 claim 6 and F1 (the current speed moves towards the maximum by a per tick, not beyond S, and down by 1.5 a, not below 0; braking also applies in the step in which acceleration overshoots the maximum; the speed fraction is v_c / S)
 #[test]
 fn claim_6_f1_speed() {

@@ -5024,7 +5024,10 @@ impl<'a> Builder<'a> {
         };
         let n = self.sprite_frames(&sprite).unwrap_or(0);
         let f = m.infantry.unwrap_or_default();
-        let Ok(frame) = usize::try_from(infantry_frame(&f, m.body)) else {
+        let skew = self
+            .rules
+            .is_none_or(|r| r.quirks.infantry_facing_sector_skew);
+        let Ok(frame) = usize::try_from(f.frame(m.body, skew)) else {
             return Vec::new();
         };
         let lz = height_lift(m.pos.2);
@@ -6379,19 +6382,23 @@ pub struct InfantryFrame {
     pub stage: i32,
 }
 
-/// The displayed body image frame of an infantry unit facing `facing`
-/// (S-0107 claim 2, F1, F2).
+/// The displayed body image frame with the reference facing sectors
+/// (S-0107 claims 2 and 3, F1, F2).
 pub fn infantry_frame(f: &InfantryFrame, facing: u16) -> i32 {
-    // spec: S-0107 F2 (g = (7 − ⌊(φ + 5120) / 8192⌋) mod 8)
-    let g = (7 - (i32::from(facing) + 5120) / 8192).rem_euclid(8);
-    // spec: S-0107 F1 (frame = S + (k mod max(C, 1)) + [M > 0]·M·g)
-    f.start
-        + f.stage.max(0).rem_euclid(f.count.max(1))
-        + if f.multiplier > 0 {
-            f.multiplier * g
-        } else {
-            0
-        }
+    f.frame(facing, true)
+}
+
+impl InfantryFrame {
+    /// A frame outside the signed index range cannot be drawn.
+    pub(super) fn frame(&self, facing: u16, skew: bool) -> i32 {
+        // spec: S-0107 F2 and its alternative (ties go clockwise).
+        let offset = if skew { 5120 } else { 4096 };
+        let g = (7 - (i64::from(facing) + offset) / 8192).rem_euclid(8);
+        // spec: S-0107 F1 (S + (k mod max(C, 1)) + [M > 0]·M·g).
+        let step = self.stage.max(0) % self.count.max(1);
+        let frame = i64::from(self.start) + i64::from(step) + i64::from(self.multiplier.max(0)) * g;
+        i32::try_from(frame).unwrap_or(-1)
+    }
 }
 
 /// The generic infantry-shadow sprite (S-0107 claim 19 d), a fixed file.

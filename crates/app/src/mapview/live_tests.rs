@@ -218,6 +218,39 @@ fn infantry_frames() {
     assert_eq!(infantry_frame(&g, 30000), 4);
 }
 
+// spec: S-0107 F1, F2 and T2. On each side of all eight boundaries,
+// check the complete cycle, including the wrap to the next stride.
+#[test]
+fn infantry_cycles_in_each_compass_sector() {
+    for (skew, first_boundary) in [(true, 3072u16), (false, 4096)] {
+        for sector in 0..8u16 {
+            let boundary = first_boundary + sector * 8192;
+            let before = 7 - i32::from(sector);
+            for stage in 0..=7 {
+                let f = InfantryFrame {
+                    start: 2,
+                    count: 7,
+                    multiplier: 9,
+                    stage,
+                };
+                let base = 2 + stage % 7;
+                assert_eq!(f.frame(boundary - 1, skew), base + before * 9);
+                assert_eq!(
+                    f.frame(boundary, skew),
+                    base + (before - 1).rem_euclid(8) * 9
+                );
+            }
+        }
+    }
+    let bad = InfantryFrame {
+        start: 5,
+        count: 2,
+        multiplier: i32::MAX,
+        stage: 1,
+    };
+    assert!(bad.frame(0, false).is_negative());
+}
+
 /// spec: S-0101 F1 and F2 (the drawn point is the projection of the
 /// position), S-0102 claim 5 (sort key X + Y), S-0107 claim 2 (frame) and claim 19
 /// (no body-sprite shadow above the surface)
@@ -324,6 +357,33 @@ fn dynamic_pass_places_mobiles_at_their_projected_point() {
     assert_eq!(shadows(0), 1);
     assert_eq!(shadows(104), 0);
     assert_eq!(shadows(-20), 0);
+
+    // spec: S-0107 claim 3, F2 and its alternative. A facing at 3500
+    // changes groups with the layer. The cached body must change too.
+    use glasnost_rules::layers::Layers;
+    for (layer, group) in [(Layers::REFERENCE, 6), (Layers::PLAY_FIXES, 7)] {
+        let mut r = testkit::ruleset();
+        r.globals.quirks = layer.apply_quirks(r.globals.quirks).unwrap();
+        let rules = glasnost_sim::rules::SimRules::new(&r, "synthetic-facings");
+        let view = Inputs {
+            rules: Some(&rules),
+            ..inputs
+        };
+        let m = Mobile {
+            body: 3500,
+            ..man(pos, 1)
+        };
+        let (entries, _) = painter.mobiles(&view, &mut scene, &[m]);
+        let body = entries[0]
+            .items
+            .iter()
+            .find(|i| i.paint != Paint::Shadow)
+            .unwrap();
+        assert_eq!(
+            scene.images[body.image as usize].pixels()[0],
+            3 + 2 * group + 1
+        );
+    }
 }
 
 /// spec: S-0102 claim 13 (an infantry body or a vehicle drawn as a sprite with h not 0:

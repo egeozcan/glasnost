@@ -638,9 +638,30 @@ fn note_38_ore_near_mines() {
     }
 }
 
-/// Note 39: every vehicle type with a walking frame count or a body motion
-/// file of more than one frame, placed and ordered to drive 8 cells; the
-/// picture is compared from tick to tick while it drives.
+/// A straight, unoccupied drive on the surface this vehicle uses. A ship
+/// placed next to the player's yard can animate at rest for the entire
+/// test without ever exercising its movement frames.
+fn motion_start(w: &World, near: CellXY, u: &glasnost_sim::rules::UnitRules) -> Option<CellXY> {
+    use glasnost_sim::{naval, passability, world::Layer};
+    // spec: S-0209 claim 1, S-0211 claims 10 and 12.
+    let clear = |c| {
+        w.cells.usable(c)
+            && w.cells.list(c, Layer::Ground).is_empty()
+            && w.cells.occ(c, Layer::Ground).is_some_and(|x| x.empty())
+            && (!naval::water_only(u) || w.cells.cell(c).is_some_and(|x| x.land == land::WATER))
+            && passability::enterable_by_class(w.rules(), w, c, u.class, u.zone, false)
+            && passability::restricted_allows(w, c, u.restricted_to, false)
+    };
+    w.cells
+        .grid
+        .iter()
+        .map(|(c, _)| c)
+        .filter(|c| (0..=8).all(|dx| clear(CellXY::new(c.x + dx, c.y))))
+        .min_by_key(|c| ((c.x - near.x).pow(2) + (c.y - near.y).pow(2), c.y, c.x))
+}
+
+/// Note 39. Order each sprite vehicle and each vehicle with a multi-frame
+/// voxel body to drive eight cells. Compare images while it moves.
 #[test]
 #[ignore = "local lane: needs GLASNOST_GAME_DIR"]
 fn note_39_walking_vehicles() {
@@ -651,53 +672,53 @@ fn note_39_walking_vehicles() {
     let mut clock = 0;
     let home = deploy(&mut c, &mut clock);
     let local = c.session.as_ref().unwrap().play.me();
-    // Candidates: vehicle types whose rules name the parasite weapon's
-    // walking locomotor or any type whose art is a voxel body with a
-    // motion file of several frames.
-    let w = world(&c);
+    let w = &mut c.session.as_mut().unwrap().play.game.world;
+    glasnost_sim::econ::shroud::defeat_reveal(w, local);
     let r = w.rules_arc();
-    let mut picked: Vec<u32> = Vec::new();
+    // spec: S-0102 claim 22, S-0105 claim 16. Sprite vehicles use the
+    // walk counter even with the default WalkFrames. For voxel bodies
+    // check the motion file loaded by this scene, independent of weapons.
+    let mut picked = Vec::new();
+    let loaded = &c.session.as_ref().unwrap().loaded;
+    let kind = glasnost_convert::kinds::Kind::Vehicles;
+    let registry = &loaded.import.outcome.registries[&kind];
     for (i, v) in r.vehicles.iter().enumerate() {
-        let loco = v.raw.locomotor;
-        let parasite = [v.raw.primary.as_ref(), v.raw.secondary.as_ref()]
-            .into_iter()
-            .flatten()
-            .any(|wname| {
-                r.weapons
-                    .get(wname)
-                    .and_then(|x| x.warhead.as_ref())
-                    .and_then(|h| r.warheads.get(h))
-                    .is_some_and(|h| h.parasite == Some(true))
-            });
-        if parasite || loco == Some(glasnost_rules::sim::Locomotor::Mech) {
+        let Some(art) = registry
+            .iter()
+            .position(|t| glasnost_ini::value::type_name_eq(&t.name, v.name.as_bytes()))
+            .and_then(|index| loaded.import.arts.get(&(kind, index)))
+        else {
+            continue;
+        };
+        let animated = if let Some(body) = art.voxels.get("body") {
+            loaded
+                .assets
+                .get(&glasnost_app::mapview::build::hva_name(body))
+                .and_then(|bytes| glasnost_fmt::hva::Hva::parse(bytes).ok())
+                .is_some_and(|motion| motion.frames() > 1)
+        } else {
+            art.sprite
+                .as_ref()
+                .is_some_and(|file| loaded.assets.get(file).is_some())
+        };
+        if animated {
             println!(
-                "vehicle type {i}: parasite weapon {parasite}, locomotor {loco:?}, sim locomotor {:?}",
+                "vehicle type {i}, sprite {}, locomotor {:?}",
+                art.sprite.is_some(),
                 v.locomotor
             );
-            picked.push(i as u32);
+            picked.push(i);
         }
     }
-    {
-        let s = c.session.as_ref().unwrap();
-        for &i in &picked {
-            let art = s
-                .loaded
-                .import
-                .arts
-                .get(&(glasnost_convert::kinds::Kind::Vehicles, i as usize));
-            println!(
-                "  vehicle type {i}: voxel body {}, sprite {}",
-                art.is_some_and(|a| a.voxels.contains_key("body")),
-                art.is_some_and(|a| a.sprite.is_some())
-            );
-        }
-    }
-    for (k, &ti) in picked.iter().enumerate().take(4) {
-        let at = CellXY::new(home.x + 4, home.y + 4 + 2 * k as i32);
+    let mut tested = 0;
+    for ti in picked {
+        let Some(at) = motion_start(world(&c), home, &r.vehicles[ti]) else {
+            println!("type {ti} skipped, no clear route on this map");
+            continue;
+        };
         let id = {
             let w = &mut c.session.as_mut().unwrap().play.game.world;
-            let name = w.rules().vehicles[ti as usize].name.clone();
-            glasnost_sim::testkit::spawn(w, Kind::Vehicle, &name, local.0, at, 0)
+            glasnost_sim::testkit::spawn(w, Kind::Vehicle, &r.vehicles[ti].name, local.0, at, 0)
         };
         let dest = CellXY::new(at.x + 8, at.y);
         let n =
@@ -713,8 +734,8 @@ fn note_39_walking_vehicles() {
                     dest: Some(Target::Cell(dest)),
                 }]);
         println!("type {ti}: move orders taken {n}");
-        // The body images the scene draws for the vehicle, tick by tick
-        // (its items other than shadows), and the ticks it moves.
+        // Count actual movement even when the unit cannot be picked
+        // under the cursor. Only the zoom captures need that hit test.
         let code = glasnost_app::mapview::live::sim_code(id);
         let mut images = std::collections::BTreeSet::new();
         let mut changes = 0;
@@ -725,10 +746,14 @@ fn note_39_walking_vehicles() {
             let (px, py) = (o.pos.x, o.pos.y);
             ticks(&mut c, &mut clock, 1);
             let Some(o) = world(&c).obj(id) else { break };
+            let moving = (o.pos.x, o.pos.y) != (px, py);
             let cell = o.pos.cell();
             look_at(&mut c, cell);
-            let Some(p) = centre_of(&mut c, id) else {
-                continue;
+            let focus = if t % 4 == 0 {
+                centre_of(&mut c, id)
+            } else {
+                let _ = c.frame();
+                None
             };
             let drawn: Vec<u32> = c
                 .session
@@ -738,21 +763,21 @@ fn note_39_walking_vehicles() {
                 .items
                 .iter()
                 .filter(|it| {
-                    it.object == Some(code) && it.group != glasnost_render::scene::Group::Shadows
+                    it.object == Some(code) && it.group == glasnost_render::scene::Group::Vehicles
                 })
                 .map(|it| it.image)
                 .collect();
-            images.extend(drawn.iter().copied());
-            if last.as_ref().is_some_and(|l| *l != drawn) {
-                changes += 1;
-            }
-            last = Some(drawn);
-            if t % 4 == 0 {
-                shots.zoom(&mut c, &format!("n39-{ti}-t{t:02}"), p, (80, 80, 4));
-            }
-            let o = world(&c).obj(id).unwrap();
-            if (o.pos.x, o.pos.y) != (px, py) {
+            if moving {
                 moved += 1;
+                assert!(!drawn.is_empty(), "the moving vehicle disappeared");
+                images.extend(drawn.iter().copied());
+                if last.as_ref().is_some_and(|l| *l != drawn) {
+                    changes += 1;
+                }
+                last = Some(drawn);
+            }
+            if let Some(p) = focus {
+                shots.zoom(&mut c, &format!("n39-{ti}-t{t:02}"), p, (80, 80, 4));
             }
         }
         let o = world(&c).obj(id);
@@ -761,7 +786,14 @@ fn note_39_walking_vehicles() {
             images.len(),
             o.map(|o| (o.pos.cell().x - at.x, o.pos.cell().y - at.y))
         );
+        assert!(moved > 0, "the vehicle never moved on its clear route");
+        assert!(
+            images.len() > 1 && changes > 0,
+            "the vehicle body stayed frozen"
+        );
+        tested += 1;
     }
+    assert!(tested > 0, "no animated vehicle on a clear route");
 }
 
 /// Render batch R27 (#476, S-0110 claim 11): the building types whose

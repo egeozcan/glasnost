@@ -571,6 +571,19 @@ fn object_turn<P: Probe>(w: &mut World, id: ObjectId, p: &mut P) {
     }
     if kind == Kind::Infantry && w.obj(id).is_some() {
         let in_progress = occupancy::in_progress(w, id);
+        // spec: S-0107 Terms and claims 8, 10 (M3), S-0208 claims 6 and 16.
+        // A walker choosing the next target takes no step on that tick.
+        // Keep the cycle running across it and the intermediate arrival,
+        // but not before the first step, for a blocked path or after
+        // the final arrival (S-0310 Terms, infantry speed fraction).
+        let moving_now = if crate::jump::is_jumpjet(w, id) {
+            // spec: S-0502 claim 20 (vertical flight counts too)
+            crate::jump::moving_now(w, id)
+        } else if let Some(walk) = w.obj(id).and_then(|o| o.walk.as_ref()) {
+            walk.fraction && (moved || walk.target.is_some())
+        } else {
+            moved
+        };
         let has_dest = w.obj(id).is_some_and(|o| o.dest.is_some());
         // spec: S-0107 State and ordering (the fear rules of a tick come before its firing rules: a sequence they start already holds for the firing rules)
         infantry::fear_turn(w, id, in_progress, has_dest);
@@ -579,7 +592,7 @@ fn object_turn<P: Probe>(w: &mut World, id: ObjectId, p: &mut P) {
         // spec: S-0107 claim 11 (firing); S-0107 State and ordering (judged against the sequence current before the tick's completion follow-up, so a fire frame equal to the count still releases the shot on the completion tick); S-0301 claim 9 rank 4 and S-0511 claim 10 (a unit still falling cannot fire, even with a firing sequence begun before the drop)
         crate::combat::behave::infantry_step(w, id);
         // spec: S-0107 State and ordering (the completion follow-up after the firing rules; the movement rule after the follow-up)
-        infantry::sequence_turn(w, id, moved, in_progress);
+        infantry::sequence_turn(w, id, moving_now, in_progress);
         // spec: S-0417 claim 17 (a resting unit on a cell that holds a building is sent a scatter request after the rest of its turn; turns that end early above make none: being erased, S-0514 claim 17, a warp's leaving stage and earlier update boundaries, S-0513 claim 51; no tunnel is built) and S-0208 claim 6 (r46: the request is acted on in the released walker's own update after that update's behaviour processing, with its draw, and its locomotion)
         // design: S-0417 claim 17 (its place after the late start, which the specs do not fix)
         crate::scatter::resting_turn(w, id);
