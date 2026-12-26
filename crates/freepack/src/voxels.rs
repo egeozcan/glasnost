@@ -54,6 +54,18 @@ impl Section {
     }
 }
 
+/// The part of a craft that casts its shadow.
+#[derive(Clone, Copy, Debug, Default)]
+pub enum Footprint {
+    /// Full silhouette with a small penumbra.
+    #[default]
+    Body,
+    /// The small patch below an amphibious carrier's skirt.
+    Skirt,
+    /// Only the hull at the waterline.
+    Waterline,
+}
+
 /// A vehicle, ship or aircraft.
 #[derive(Clone, Debug, Default)]
 pub struct Craft {
@@ -63,6 +75,8 @@ pub struct Craft {
     pub turret: Option<Model>,
     /// The turret's barrel, if it is a part of its own.
     pub barrel: Option<Model>,
+    /// The shape of its shadow.
+    pub footprint: Footprint,
 }
 
 /// Animation frames of a walking body.
@@ -146,15 +160,8 @@ fn limb(model: &Model, number: usize) -> Option<Limb> {
                 // specks at this size; only seams stay.
                 let flat = nn.0.abs().max(nn.1.abs()).max(nn.2.abs()) > 0.94;
                 let bands = matches!(m.pattern, Pattern::Hazard(_) | Pattern::Ribs(_));
-                let tone = if bands {
+                let tone = if bands || flat {
                     tone
-                } else if flat {
-                    // Broad planes stay calm: seams show, small marks hardly.
-                    if (0.60..1.15).contains(&tone) {
-                        1.0 + 0.12 * (tone - 1.0)
-                    } else {
-                        tone
-                    }
                 } else if tone > 0.60 {
                     1.0 + 0.30 * (tone - 1.0)
                 } else {
@@ -169,11 +176,11 @@ fn limb(model: &Model, number: usize) -> Option<Limb> {
                 // bring the light of the sky in their own colour, and faces
                 // that look down fall dark.
                 let lit = if nn.2 > 0.0 {
-                    0.80 + 0.78 * nn.2.powf(1.4)
+                    0.83 + 0.75 * nn.2.powf(1.4)
                 } else {
-                    0.76 + 0.50 * nn.2
+                    0.73 + 0.58 * nn.2
                 };
-                light[at(x, y, z)] = lit * (0.24 + 0.84 * open) * (0.78 + 0.22 * under(z, n[2]));
+                light[at(x, y, z)] = lit * (0.28 + 0.80 * open) * (0.82 + 0.18 * under(z, n[2]));
                 // Bare metal shows where edges are worn, and grime lies low.
                 let worn = worn(&solid, x, y, z) * (0.35 + 0.65 * nn.2.max(0.0));
                 facing[at(x, y, z)] = nn;
@@ -232,7 +239,6 @@ fn limb(model: &Model, number: usize) -> Option<Limb> {
         }
     }
     // Marks smaller than a pixel would only flicker: each voxel takes the
-
     // tone of its neighbours of the same stuff that lie the same way.
     let mut mark = vec![(f32::NAN, 0.0f32, [0.0f32; 3]); full.len()];
     for &(x, y, z, _, m, _, _, tone, _, worn, edge) in &skin {
@@ -282,11 +288,11 @@ fn limb(model: &Model, number: usize) -> Option<Limb> {
         } else {
             light[at(x, y, z)]
         };
-        // Polished plate mirrors the horizon as one clean band,
-        // with the dark line of the land under it.
+        // A soft reflection of the sky on the slope of a hull, a narrower
+        // strip of land below it. Only exposed metal carries a hard glint.
         let band = m.metal
-            * (1.55 * (-((nn.2 - 0.62) / 0.13).powi(2)).exp()
-                - 0.52 * (-((nn.2 - 0.20) / 0.22).powi(2)).exp());
+            * (0.66 * (-((nn.2 - 0.66) / 0.21).powi(2)).exp()
+                - 0.28 * (-((nn.2 - 0.18) / 0.22).powi(2)).exp());
         // Where it is brightest the light itself lies on it.
         let spot = m.metal * (-((nn.2 - 0.66) / 0.10).powi(2)).exp() * open;
         // And a sheen lies slantwise over its broad faces, dark beside it.
@@ -297,20 +303,20 @@ fn limb(model: &Model, number: usize) -> Option<Limb> {
         let band = band
             + if broad {
                 // Decks shine; upright plates have their light from above alone.
-                0.80 * m.metal * sheen * nn.2.max(0.0)
+                0.19 * m.metal * sheen * nn.2.max(0.0)
             } else {
                 0.0
             };
         // Upright metal runs from a dark foot to a bright shoulder.
         let high = (z as f32 + 0.5) / n[2] as f32;
-        let run = 1.0 + 1.10 * m.metal.max(0.45) * (1.0 - nn.2.abs()) * (high - 0.46);
+        let run = 1.0 + 0.82 * m.metal.max(0.45) * (1.0 - nn.2.abs()) * (high - 0.46);
         // Broad plates darken from one end to the other and in slow swells,
         // as an airbrush leaves them.
         let swell = smooth(p.0 * 2.3 + 60.0, (p.1 + 1.3 * p.2) * 2.3 + 60.0, 29) - 0.5;
         let along = (x as f32 + 0.5) / n[0] as f32 - 0.5;
-        let wash = 1.0 + 0.12 * swell + if broad { 0.30 * along } else { 0.0 };
+        let wash = 1.0 + 0.09 * swell + if broad { 0.22 * along } else { 0.0 };
         // Dirt clings to its foot.
-        let dirt = 1.0 - 0.36 * ((0.22 - high) / 0.08).clamp(0.0, 1.0);
+        let dirt = 1.0 - 0.27 * ((0.22 - high) / 0.15).clamp(0.0, 1.0);
         let tone = tone * even * run * (1.0 + band) * wash * dirt;
         // The upper edge of a plate, where it drops by more than a pixel.
         let drop = |dx: i32, dy: i32| {
@@ -327,31 +333,20 @@ fn limb(model: &Model, number: usize) -> Option<Limb> {
                 .iter()
                 .any(|d| drop(d.0, d.1));
         if rim && m.house {
-            // Paint is brightest along its edges, and chipped there to steel.
-            let chip = smooth(p.0 * 13.0 + 40.0, (p.1 + p.2) * 13.0 + 40.0, 31);
-            rims.insert(
-                (x, y, z),
-                if chip > 0.70 {
-                    palette::nearest([0.60, 0.61, 0.62])
-                } else {
-                    palette::house(1.0)
-                },
-            );
+            rims.insert((x, y, z), palette::house(1.0));
         }
         let color = if m.house {
             // Its shades run wider than those of bare plate.
             // Gloss lies along its shoulders and in a slanting streak over
             // its decks; its foot goes deep.
-            let gloss = 0.40 * (-((nn.2 - 0.64) / 0.17).powi(2)).exp()
+            let gloss = 0.27 * (-((nn.2 - 0.64) / 0.20).powi(2)).exp()
                 + if broad {
-                    0.26 * sheen * nn.2.max(0.0)
+                    0.13 * sheen * nn.2.max(0.0)
                 } else {
                     0.0
                 };
-            // Panels meet in dark joints across it.
-            let joint = (p.0 * 2.9 + 0.35).rem_euclid(1.0) < 0.13 && nn.0.abs() < 0.8;
-            let bare = if joint { 0.50 } else { 1.0 };
-            palette::house((0.24 + 0.40 * worn + 1.25 * gloss) * tone.powf(1.5) * bare)
+            // Keep recognition bands continuous across adjacent plates.
+            palette::house((0.46 + 0.24 * worn + gloss) * tone.powf(1.08))
         } else if m.glow {
             // White-hot above, cooler toward the rim and below.
             // Lift fire under a hull flickers from white to nearly out.
@@ -359,7 +354,7 @@ fn limb(model: &Model, number: usize) -> Option<Limb> {
             let wave = smooth(p.0 * 9.0 + 60.0, p.1 * 9.0 + 60.0, 23) - 0.55;
             palette::burning(
                 m.rgb,
-                0.36 + 0.44 * nn.2 + 0.20 * (open - 0.7) + 1.1 * low * wave,
+                0.48 + 0.43 * nn.2 + 0.20 * (open - 0.7) + 0.72 * low * wave,
             )
         } else {
             // Lamps tint what is close to them.
@@ -391,7 +386,7 @@ fn limb(model: &Model, number: usize) -> Option<Limb> {
                     // up into dots.
 
                     if rim {
-                        let shine = (1.8 * tone).clamp(1.25, 2.2);
+                        let shine = (1.46 * tone).clamp(1.12, 1.84);
                         rims.insert(
                             (x, y, z),
                             // However dark the plate, its edge is bare steel.
@@ -399,7 +394,7 @@ fn limb(model: &Model, number: usize) -> Option<Limb> {
                                 m.rgb
                                     .map(|c| c.max(0.44 * m.metal.max(0.7)) * 0.75 + c * 0.25),
                                 shine,
-                                0.66 * m.metal.max(0.6),
+                                0.48 * m.metal.max(0.6),
                             ),
                         );
                     }
@@ -413,7 +408,7 @@ fn limb(model: &Model, number: usize) -> Option<Limb> {
                             (0.60..0.985).contains(&k)
                         }
                     });
-                    if m.metal > 0.6
+                    if m.metal > 0.82
                         && round
                         && !broad
                         && open > 0.55
@@ -425,11 +420,11 @@ fn limb(model: &Model, number: usize) -> Option<Limb> {
                             palette::lit(m.rgb.map(|c| 0.5 * c + 0.30), 2.0, 0.75),
                         );
                     }
-                    let glint = 1.0 + 1.15 * m.metal * worn * nn.2.max(0.25);
+                    let glint = 1.0 + 0.74 * m.metal * worn * nn.2.max(0.0);
                     palette::lit(
                         m.rgb,
-                        (tone * glint).min(1.62 + 0.75 * m.metal * worn),
-                        (0.18 + 0.56 * m.metal) * worn + 0.30 * spot,
+                        (tone * glint).min(1.60 + 0.48 * m.metal * worn),
+                        (0.09 + 0.36 * m.metal) * worn + 0.19 * spot,
                     )
                 }
             }
@@ -442,11 +437,10 @@ fn limb(model: &Model, number: usize) -> Option<Limb> {
             normal: normal as u8,
         });
     }
-    // Two passes a pixel and a half wide, so that a plate has one tone in
-    // the middle and one on each side, not a scatter.
-    calm(&mut voxels, n, 5, 25);
-    calm(&mut voxels, n, 3, 10);
-    calm(&mut voxels, n, 2, 6);
+    // A wide median filter erases the hubs, grille slats and light piping.
+    // The second pass fits inside a single pixel either side of the sample.
+    calm(&mut voxels, n, 3, 11);
+    calm(&mut voxels, n, 2, 4);
     // Where two parts meet, a dark line runs between them.
     for v in &mut voxels {
         let (x, y, z) = (i32::from(v.x), i32::from(v.y), i32::from(v.z));
@@ -470,7 +464,7 @@ fn limb(model: &Model, number: usize) -> Option<Limb> {
                 .copied()
                 .filter(|d| rims.contains_key(&(x + d.0, y + d.1, z + d.2)))
                 .count();
-            if run >= 24 {
+            if run >= 29 {
                 v.color = c;
             }
         }
@@ -698,37 +692,60 @@ fn plain(l: &Limb) -> Option<Limb> {
 // spec: S-0105 Import mapping (`ShadowIndex`)
 pub const SHADOW_SECTION: usize = 1;
 
-/// A flat sheet on the ground under all of `limbs`, a little wider than they
-/// are. Its columns are present but hold no voxel: they mark the shadow and
-/// show nothing themselves.
+/// A flat sheet on the ground under all of `limbs`. Its columns are present
+/// but hold no voxel: they mark the shadow and show nothing themselves.
 // spec: S-0105 claim 30 (the shadow is the footprint of one section, by its present columns)
-fn shade(limbs: &[&Limb]) -> Option<Limb> {
-    const WIDER: i32 = 4;
+fn shade(limbs: &[&Limb], shape: Footprint) -> Option<Limb> {
+    // At sea, keep the contact line tight to the hull, even where a
+    // deck or gun overhangs it. A hovercraft rises clear of its shadow,
+    // so take just the low, load-bearing part inside the skirt.
+    let (margin, height) = match shape {
+        Footprint::Body => (3, f32::INFINITY),
+        Footprint::Skirt => (0, 4.0),
+        Footprint::Waterline => (0, 1.0),
+    };
     let first = limbs.first()?;
     // The columns that hold anything, in model units.
     let mut feet = std::collections::BTreeSet::new();
-    let mut floor = f32::MAX;
+    let floor = match shape {
+        Footprint::Waterline => 0.0,
+        _ => limbs
+            .iter()
+            .map(|l| l.min[2].get())
+            .fold(f32::MAX, f32::min),
+    };
     for l in limbs {
         let lo = l.min.map(|v| v.get());
-        floor = floor.min(lo[2]);
         for v in &l.voxels {
+            if (lo[2] + f32::from(v.z) / FINE).abs() > height {
+                continue;
+            }
             let at = |lo: f32, v: u8| (lo + f32::from(v) / FINE).floor() as i32;
             feet.insert((at(lo[0], v.x), at(lo[1], v.y)));
         }
     }
     let x = feet.iter().map(|p| p.0);
     let y = feet.iter().map(|p| p.1);
-    let lo = [x.clone().min()? - WIDER, y.clone().min()? - WIDER];
-    let hi = [x.max()? + WIDER + 1, y.max()? + WIDER + 1];
+    let lo = [x.clone().min()? - margin, y.clone().min()? - margin];
+    let hi = [x.max()? + margin + 1, y.max()? + margin + 1];
     let size = [0, 1].map(|a| (hi[a] - lo[a]).min(250) as u8);
     let mut columns = Vec::new();
     for y in 0..size[1] {
         for x in 0..size[0] {
             let (cx, cy) = (lo[0] + i32::from(x), lo[1] + i32::from(y));
-            let near = (-WIDER..=WIDER).any(|j| {
-                (-WIDER..=WIDER)
-                    .any(|i| i * i + j * j <= WIDER * WIDER && feet.contains(&(cx + i, cy + j)))
-            });
+            let near = if matches!(shape, Footprint::Skirt) {
+                // The cushion clears the surface. Keep a single patch of
+                // shade beneath it, feathered out before the boarding ramp.
+                let offset = |v, n| (2.0 * f32::from(v) + 1.0) / f32::from(n) - 1.0;
+                let d = offset(x, size[0]).powi(2) + offset(y, size[1]).powi(2);
+                d < 0.62 + 0.31 * crate::solid::noise(cx, cy, 60)
+            } else {
+                (-margin..=margin).any(|j| {
+                    (-margin..=margin).any(|i| {
+                        i * i + j * j <= margin * margin && feet.contains(&(cx + i, cy + j))
+                    })
+                })
+            };
             columns.push(near.then(|| vec![1, 0, 0]));
         }
     }
@@ -752,6 +769,10 @@ fn shade(limbs: &[&Limb]) -> Option<Limb> {
 /// The model file and its animation file. A `body` gets the two sections that
 /// set its rocking and its shadow.
 pub fn files(sections: &[Section], body: bool) -> (Vec<u8>, Vec<u8>) {
+    part_files(sections, body.then_some(Footprint::Body))
+}
+
+fn part_files(sections: &[Section], footprint: Option<Footprint>) -> (Vec<u8>, Vec<u8>) {
     let still = Section::fixed(Model::new());
     let mut limbs: Vec<(Limb, &Section)> = sections
         .iter()
@@ -761,11 +782,13 @@ pub fn files(sections: &[Section], body: bool) -> (Vec<u8>, Vec<u8>) {
     // A body rocks by the grid size of its first section, a voxel for a model
     // unit, so a section of that size leads the fine ones.
     // spec: S-0504 F5 (rocking size from the first section's grid)
-    let fine: Vec<&Limb> = limbs.iter().map(|(l, _)| l).collect();
-    let sheet = shade(&fine).map(|l| (l, &still));
-    let first = limbs.first().and_then(|(l, s)| Some((plain(l)?, *s)));
-    if let (true, Some(first), Some(sheet)) = (body, first, sheet) {
-        limbs.splice(0..0, [first, sheet]);
+    if let Some(shape) = footprint {
+        let fine: Vec<&Limb> = limbs.iter().map(|(l, _)| l).collect();
+        let sheet = shade(&fine, shape).map(|l| (l, &still));
+        let first = limbs.first().and_then(|(l, s)| Some((plain(l)?, *s)));
+        if let (Some(first), Some(sheet)) = (first, sheet) {
+            limbs.splice(0..0, [first, sheet]);
+        }
     }
     for (i, (l, _)) in limbs.iter_mut().enumerate() {
         l.number = i as u32;
@@ -831,7 +854,7 @@ impl Craft {
     /// Its files: suffix (`""`, `"TUR"`, `"BARL"`), model and animation.
     pub fn files(&self) -> Vec<(&'static str, Vec<u8>, Vec<u8>)> {
         let mut out = Vec::new();
-        let (v, h) = files(&self.body, true);
+        let (v, h) = part_files(&self.body, Some(self.footprint));
         out.push(("", v, h));
         for (suffix, m) in [("TUR", &self.turret), ("BARL", &self.barrel)] {
             if let Some(m) = m {
@@ -871,6 +894,7 @@ mod tests {
             body: vec![Section::fixed(m.clone())],
             turret: Some(m),
             barrel: None,
+            footprint: Footprint::Body,
         };
         let files = craft.files();
         let body = Vxl::parse(&files[0].1).unwrap();

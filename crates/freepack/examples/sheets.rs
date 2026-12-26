@@ -8,8 +8,9 @@ use glasnost_freepack::buildings::{Civil, Style};
 use glasnost_freepack::solid::{Lens, Model, Picture};
 use glasnost_freepack::{
     audio, cameo, fx, infantry, maps, pack, palette, panel, rules, speech, sprite, terrain, text,
-    units,
+    units, voxels,
 };
+use glasnost_render::palette::{SLOT_POSITIONS, ramp};
 use glasnost_render::voxel::{self, VoxelQuirks};
 
 const STYLES: [Style; 3] = [Style::Meridian, Style::Kiln, Style::Choir];
@@ -48,44 +49,78 @@ fn middle(p: &Picture, w: i32, h: i32) -> Picture {
     o
 }
 
-/// A vehicle drawn by the game's own voxel drawer, in three directions.
-fn vehicle(id: &str) -> Vec<Picture> {
+const FRAME: i32 = 128;
+const ROW: i32 = 108;
+const BASE: i32 = 70;
+
+/// A vehicle drawn by the game's own voxel drawer. Keep one set of decoded
+/// parts for all the views.
+fn vehicle(id: &str, facings: &[u16], shadows: bool) -> Vec<Picture> {
     let vpl = Vpl::parse(&palette::lighting_table()).unwrap();
     let quirks = VoxelQuirks::default();
-    let files = units::craft(id).files();
+    let files: Vec<_> = units::craft(id)
+        .files()
+        .into_iter()
+        .map(|(part, model, motion)| {
+            let model = Vxl::parse(&model).unwrap();
+            let motion = Hva::parse(&motion).unwrap();
+            (part, voxel::VoxelModel::new(&model, Some(&motion), &quirks))
+        })
+        .collect();
     let mut out = Vec::new();
-    for (n, facing) in [0x2000u16, 0x6000, 0xC000].into_iter().enumerate() {
+    for (n, &facing) in facings.iter().enumerate() {
         let pose = voxel::vehicle_parts(facing, facing, 0, 16384, &quirks);
-        let mut p = Picture::new(110, 100);
-        for (part, model, motion) in &files {
-            let at = match *part {
-                "" => &pose.body,
-                "TUR" => &pose.turret,
-                _ => &pose.barrel,
-            };
-            let (model, motion) = (Vxl::parse(model).unwrap(), Hva::parse(motion).unwrap());
-            let i = voxel::draw_part(
-                &model,
-                Some(&motion),
-                n as u32 * 3,
-                at,
-                Some(&vpl),
-                false,
-                &quirks,
-            )
-            .unwrap();
+        let frame = n as u32 * 3;
+        let mut p = Picture::new(FRAME, ROW);
+        let mut paste = |i: voxel::PartImage, shadow: bool| {
             for y in 0..i.height {
                 for x in 0..i.width {
                     let c = i.pixels[(y * i.width + x) as usize];
                     if c != 0 {
                         p.set(
-                            x as i32 + i.offset[0] as i32 + 55,
-                            y as i32 + i.offset[1] as i32 + 62,
-                            c,
+                            x as i32 + i.offset[0] as i32 + FRAME / 2,
+                            y as i32 + i.offset[1] as i32 + BASE,
+                            if shadow { palette::SHADOW } else { c },
                         );
                     }
                 }
             }
+        };
+        // spec: S-0105 claims 11, 29–31 (part order and shadow)
+        let order = if pose.turret_first {
+            ["", "TUR", "BARL"]
+        } else {
+            ["", "BARL", "TUR"]
+        };
+        for part in order {
+            let Some((_, model)) = files.iter().find(|f| f.0 == part) else {
+                continue;
+            };
+            let at = match part {
+                "" => &pose.body,
+                "TUR" => &pose.turret,
+                _ => &pose.barrel,
+            };
+            if shadows && part.is_empty() {
+                let air = matches!(
+                    id,
+                    "MESWIFT" | "KIBOMB" | "VCMOTH" | "MEKITE" | "KIGYRO" | "VCWASP"
+                );
+                if let Some(i) = voxel::draw_shadow(
+                    model,
+                    voxels::SHADOW_SECTION,
+                    &pose.shadow,
+                    frame,
+                    air,
+                    &quirks,
+                ) {
+                    paste(i, true);
+                }
+            }
+            paste(
+                voxel::draw_model(model, frame, at, Some(&vpl), false, &quirks).unwrap(),
+                false,
+            );
         }
         out.push(p);
     }
@@ -137,8 +172,14 @@ fn main() {
         buildings(&dir, &save);
     }
     if want("vehicles") {
-        let v: Vec<_> = units::IDS.iter().flat_map(|i| vehicle(i)).collect();
+        let v: Vec<_> = units::IDS
+            .iter()
+            .flat_map(|i| vehicle(i, &[0x2000, 0x6000, 0xC000], false))
+            .collect();
         save("vehicles", &v, 12);
+    }
+    if only.as_deref() == Some("roster") {
+        roster(&dir);
     }
     if want("infantry") {
         let v: Vec<_> = infantry::IDS
@@ -169,6 +210,93 @@ fn icons(dir: &std::path::Path) {
     std::fs::write(
         dir.join("icons.png"),
         sprite::sheet_in(&icons, 16, &g.colours),
+    )
+    .unwrap();
+}
+
+/// Keep the infantry at the same ground line as the vehicles.
+fn soldiers(id: &str) -> Vec<Picture> {
+    let poses = infantry::look(id);
+    [1, 3, 4, 5]
+        .into_iter()
+        .map(|n| {
+            let mut frame = Picture::new(FRAME, ROW);
+            let p = &poses[n];
+            frame.paste(p, (FRAME - p.w) / 2, BASE - p.h / 2);
+            frame
+        })
+        .collect()
+}
+
+/// One row per role. Compare the three sides in the same four player
+/// colours, with each production icon next to the unit it represents.
+fn roster(dir: &std::path::Path) {
+    const FACING: [u16; 4] = [0x4000, 0x2000, 0x8000, 0xC000];
+    const MARGIN: i32 = cameo::W + 8;
+    const COLUMN: i32 = MARGIN + FRAME * FACING.len() as i32;
+    let gallery = cameo::gallery();
+    let colours = [2, 1, 0, 3].map(|slot| {
+        let mut p = *palette::master();
+        let hsv = rules::COLOURS[SLOT_POSITIONS[slot]].1;
+        // spec: S-0103 claim 6 (the player's ramp)
+        let start = usize::from(palette::HOUSE);
+        let shades = ramp(hsv).map(|c| [c.r, c.g, c.b].map(|v| f32::from(v) / 255.0));
+        p[start..start + shades.len()].copy_from_slice(&shades);
+        p
+    });
+    let sides = std::thread::scope(|scope| {
+        let workers = rules::SIDES.map(|(prefix, ..)| {
+            scope.spawn(move || {
+                let fleet = units::fleet(prefix).map(|id| (id, vehicle(id, &FACING, true)));
+                let troops = infantry::IDS
+                    .into_iter()
+                    .filter(|id| id.starts_with(prefix))
+                    .map(|id| (id, soldiers(id)));
+                fleet.chain(troops).collect::<Vec<_>>()
+            })
+        });
+        workers.map(|w| w.join().unwrap())
+    });
+    let w = COLUMN * sides.len() as i32;
+    let h = ROW * sides.iter().map(Vec::len).max().unwrap() as i32;
+    let mut rgb = vec![0; (w * h * 3) as usize];
+    for (side, rows) in sides.iter().enumerate() {
+        for (row, (id, views)) in rows.iter().enumerate() {
+            let key = format!("{id}IC");
+            let icon = &gallery.icons.iter().find(|i| i.0 == key).unwrap().1;
+            let ground = if row % 2 == 0 {
+                [108, 108, 103]
+            } else {
+                [99, 99, 94]
+            };
+            for y in 0..ROW {
+                for x in 0..COLUMN {
+                    let bg = if x < MARGIN || y == 0 {
+                        [32, 36, 41]
+                    } else {
+                        ground
+                    };
+                    let (c, p) = if x < MARGIN {
+                        (icon.get(x - 4, y - (ROW - icon.h) / 2), &gallery.colours)
+                    } else {
+                        let slot = ((x - MARGIN) / FRAME) as usize;
+                        (views[slot].get((x - MARGIN) % FRAME, y), &colours[slot])
+                    };
+                    let px = match c {
+                        0 => bg,
+                        palette::SHADOW => bg.map(|v| v / 2),
+                        _ => p[usize::from(c)].map(|v| (v * 255.0) as u8),
+                    };
+                    let (x, y) = (side as i32 * COLUMN + x, row as i32 * ROW + y);
+                    let at = (3 * (y * w + x)) as usize;
+                    rgb[at..at + 3].copy_from_slice(&px);
+                }
+            }
+        }
+    }
+    std::fs::write(
+        dir.join("roster.png"),
+        sprite::png(w as u32, h as u32, &rgb),
     )
     .unwrap();
 }

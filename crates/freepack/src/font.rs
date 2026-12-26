@@ -202,60 +202,62 @@ pub fn file() -> Vec<u8> {
     font.write()
 }
 
-/// Narrow capitals, three by five, a bit per point from the top left.
-const TINY: &str = "A2bed B6bae C3923 D6b6e E79a7 F79a4 G396b H5bed I7497 J126a L4927 O2b6a P6ba4 Q2b7b R6bad S388e T7492 U5b6f V5b52 X5aad Y5a92 Z72a7";
-
-/// The letters that need more than three columns.
-const BROAD: [(char, [&str; 5]); 4] = [
-    ('K', ["#..#", "#.#.", "##..", "#.#.", "#..#"]),
-    ('M', ["#...#", "##.##", "#.#.#", "#...#", "#...#"]),
-    ('N', ["#..#", "##.#", "#.##", "#..#", "#..#"]),
-    ('W', ["#...#", "#...#", "#.#.#", "#.#.#", ".#.#."]),
+/// Six-pixel capitals. Wide bowls keep the counters open over a busy
+/// picture. Narrow and wide letters set their own widths.
+const CAPS: [[&str; 6]; 26] = [
+    [".##.", "#..#", "#..#", "####", "#..#", "#..#"], // A
+    ["###.", "#..#", "###.", "#..#", "#..#", "###."],
+    [".###", "#...", "#...", "#...", "#...", ".###"],
+    ["###.", "#..#", "#..#", "#..#", "#..#", "###."],
+    ["####", "#...", "###.", "#...", "#...", "####"],
+    ["####", "#...", "###.", "#...", "#...", "#..."],
+    [".###", "#...", "#...", "#.##", "#..#", ".###"],
+    ["#..#", "#..#", "####", "#..#", "#..#", "#..#"],
+    ["###", ".#.", ".#.", ".#.", ".#.", "###"], // I
+    ["..##", "...#", "...#", "...#", "#..#", ".##."],
+    ["#..#", "#.#.", "##..", "#.#.", "#..#", "#..#"],
+    ["#...", "#...", "#...", "#...", "#...", "####"],
+    ["#...#", "##.##", "#.#.#", "#.#.#", "#...#", "#...#"],
+    ["#..#", "##.#", "##.#", "#.##", "#.##", "#..#"],
+    [".##.", "#..#", "#..#", "#..#", "#..#", ".##."],
+    ["###.", "#..#", "#..#", "###.", "#...", "#..."],
+    [".##.", "#..#", "#..#", "#..#", "#.##", ".###"],
+    ["###.", "#..#", "#..#", "###.", "#.#.", "#..#"], // R
+    [".###", "#...", ".##.", "...#", "...#", "###."],
+    ["#####", "..#..", "..#..", "..#..", "..#..", "..#.."],
+    ["#..#", "#..#", "#..#", "#..#", "#..#", ".##."],
+    ["#...#", "#...#", "#...#", ".#.#.", ".#.#.", "..#.."],
+    ["#...#", "#...#", "#.#.#", "#.#.#", "#.#.#", ".#.#."],
+    ["#...#", ".#.#.", "..#..", "..#..", ".#.#.", "#...#"],
+    ["#...#", ".#.#.", "..#..", "..#..", "..#..", "..#.."],
+    ["####", "...#", "..#.", ".#..", "#...", "####"],
 ];
 
-fn broad(c: char) -> Option<[&'static str; 5]> {
-    BROAD.iter().find(|b| b.0 == c).map(|b| b.1)
+fn capitals(text: &str) -> impl Iterator<Item = [&'static str; 6]> + '_ {
+    text.bytes().map(|b| match b.to_ascii_uppercase() {
+        b @ b'A'..=b'Z' => CAPS[usize::from(b - b'A')],
+        _ => [".."; 6],
+    })
 }
 
-/// The columns that a letter and the gap after it take.
-fn advance(c: char) -> i32 {
-    match broad(c.to_ascii_uppercase()) {
-        Some(b) => b[0].len() as i32 + 1,
-        None if c == ' ' => 2,
-        None => 4,
-    }
-}
-
-/// Writes text in the narrow capitals; returns the column after it.
+/// Writes text in the sidebar capitals and returns the column after it.
 pub fn tiny(p: &mut Picture, x: i32, y: i32, text: &str, ink: u8) -> i32 {
     let mut x = x;
-    for c in text.to_uppercase().chars() {
-        if let Some(b) = broad(c) {
-            for (j, row) in (0..).zip(b) {
-                for (i, dot) in (0..).zip(row.chars()) {
-                    if dot == '#' {
-                        p.set(x + i, y + j, ink);
-                    }
+    for glyph in capitals(text) {
+        for (j, row) in glyph.iter().enumerate() {
+            for (i, dot) in row.bytes().enumerate() {
+                if dot == b'#' {
+                    p.set(x + i as i32, y + j as i32, ink);
                 }
             }
         }
-        let bits = TINY
-            .split(' ')
-            .find(|e| e.starts_with(c) && e.len() == 5)
-            .and_then(|e| u32::from_str_radix(&e[1..], 16).ok());
-        if let Some(b) = bits {
-            for k in 0..15 {
-                if b >> (14 - k) & 1 == 1 {
-                    p.set(x + k % 3, y + k / 3, ink);
-                }
-            }
-        }
-        x += advance(c);
+        x += glyph[0].len() as i32 + 1;
     }
     x
 }
 
-/// The width of text in the narrow capitals.
+/// The width of text in the sidebar capitals.
 pub fn tiny_width(text: &str) -> i32 {
-    text.chars().map(advance).sum::<i32>() - 1
+    let advance: usize = capitals(text).map(|g| g[0].len() + 1).sum();
+    advance.saturating_sub(1) as i32
 }

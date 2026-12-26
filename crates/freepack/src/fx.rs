@@ -949,24 +949,31 @@ fn ring(r: f32, frames: usize, ramp: Ramp, out: bool, thick: f32) -> Vec<Picture
         .collect()
 }
 
-/// Water churned white behind a hull: a patch of froth that spreads, breaks
-/// into rafts and sinks away.
+/// A ship leaves one of these at each of a series of points along its
+/// course. The overlapping crests form a wake along either side. Each
+/// crest spreads out into quiet water as the froth at its centre sinks.
 fn foam(r: f32, frames: usize) -> Vec<Picture> {
     let (w, h) = ((r * 2.6) as i32 / 2 * 2, (r * 1.4) as i32 / 2 * 2);
     (0..frames)
         .map(|f| {
             let t = (f as f32 + 0.5) / frames as f32;
-            let k = r * (0.45 + 0.75 * t.sqrt());
+            let k = r * (0.39 + 0.72 * t.sqrt());
             paint(w, h, |x, y| {
-                let d = (x * x + 4.0 * y * y).sqrt() / k;
-                let raft = 0.6 * smooth(x / 4.5 + 60.0, y / 2.4 + 60.0, 17)
-                    + 0.4 * smooth(x / 2.0 + 60.0, y / 1.3 + 60.0, 18);
-                let e = raft - 0.16 - 0.52 * t - 0.42 * d * d;
-                (d < 1.0 && e > 0.0).then_some(if e > 0.16 {
-                    Dot::Tone(Ramp::Snow, 0.80 + 0.5 * e - 0.25 * t)
-                } else {
-                    Dot::Tone(Ramp::Water, 0.72 - 0.2 * t)
-                })
+                // In the map projection a circle is twice as wide as high.
+                let d = (x * x + 4.0 * y * y).sqrt();
+                let swell = smooth(x / 7.5 + 60.0, y / 3.8 + 60.0, 17);
+                let chop = smooth(x / 3.1 + 20.0 + t, y / 1.6 + 30.0, 18);
+                let fold = d - k + 3.2 * (swell - 0.5) + 1.4 * (chop - 0.5);
+                // Only fragments of the ripple catch the sky. A full ring
+                // would leave a chain of circles behind a fast launch.
+                let crest = (1.0 - fold.abs() / 1.91).max(0.0);
+                let breaks = (5.0 * (0.67 * swell + 0.33 * chop - 0.36 - 0.08 * t)).clamp(0.0, 1.0);
+                let lip = crest * breaks * (0.64 + 0.32 * swell - 0.18 * t);
+                let froth = (0.48 * swell + 0.52 * chop - 0.27 - 0.29 * t - 0.35 * (d / k).powi(2))
+                    .max(0.0);
+                let light = lip.max(froth * 1.48);
+                (light > 0.10 + 0.10 * t)
+                    .then_some(Dot::Tone(Ramp::Water, 0.43 + 0.53 * light - 0.09 * t))
             })
         })
         .collect()
@@ -2044,7 +2051,7 @@ pub fn frames(name: &str) -> Vec<Picture> {
         "TRAIL" => smoke(10.0, 9, Ramp::Concrete, 0.55, 4),
         "SPLASH1" => splash(17.0, 11, 1),
         "SPLASH2" => splash(25.0, 14, 2),
-        "WAKE" => foam(20.0, 13),
+        "WAKE" => foam(31.0, 13),
         "ORDER" => {
             // A cross of four darts closing on the point.
             (0..8)

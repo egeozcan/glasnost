@@ -257,6 +257,15 @@ impl Sky {
 /// to 1 (black smoke).
 type Blast = (f32, f32, f32, f32);
 
+/// Scenes are framed around a point of interest, vehicles by silhouette,
+/// and portraits at a fixed distance from the eyes, even under a mask.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Framing {
+    Scene,
+    Vehicle,
+    Portrait,
+}
+
 /// How a picture is staged.
 #[derive(Clone, Debug)]
 struct Shot {
@@ -289,8 +298,7 @@ struct Shot {
     /// Lightning, by the number of the bolt; 0 is none.
     bolt: i32,
     seed: i32,
-    /// Whether the subject is riveted together from plates.
-    plated: bool,
+    framing: Framing,
     /// What fills the upper corners of the picture.
     place: Place,
 }
@@ -1163,7 +1171,13 @@ impl Stage<'_> {
         } else {
             m.rgb.map(|v| v.powf(1.95))
         };
-        let gloss = m.polish();
+        // Painted armour reflects the sky softly. Leave the hard
+        // highlights to the polished edges and machined fittings.
+        let gloss = if shot.framing == Framing::Vehicle {
+            m.polish() * if m.house { 0.35 } else { 0.59 }
+        } else {
+            m.polish()
+        };
         // Wear: grime gathers low down, and paint is chipped.
         let q = 5.0 / self.span;
         let a = fbm(
@@ -1184,7 +1198,17 @@ impl Stage<'_> {
             0.10
         };
         let n = (n + V(g(11), g(12), g(13)).times(k)).unit();
-        let (n, plate) = if (shot.plated || self.star.flesh.is_none() && gloss > 0.10)
+        let (n, plate) = if shot.framing == Framing::Vehicle {
+            // Rivets on every surface would break up a gun barrel or a
+            // pane of glass. Leave the shallow seams to broad hull panels.
+            if matches!(m.pattern, Pattern::Hull(_)) {
+                let (tilt, tone) = plates(p, n, 0.048 * self.span / shot.tight);
+                ((n + tilt).unit(), 0.35 + 0.65 * tone)
+            } else {
+                (n, 1.0)
+            }
+        } else if self.star.flesh.is_none()
+            && gloss > 0.10
             && !matches!(m.pattern, Pattern::Hazard(_))
         {
             plates(p, n, 0.028 * self.span / shot.tight.max(0.7))
@@ -1312,6 +1336,24 @@ impl Stage<'_> {
             let foam = (1.0 - near / (0.10 * s)).max(0.0) + step(0.36, 0.62, w(23) + 0.05);
             let k = foam * step(0.30, 0.62, fbm(x * 16.0 + 9.0, y * 16.0 + 9.0, 24));
             c = mix(c, scaled(plus(air.key, air.horizon, 1.0), 0.33), k * 0.85);
+            if self.shot.framing == Framing::Vehicle {
+                // A bright broken bow wave and longer, diverging streaks
+                // of churned water astern. The hull's shadow falls in the
+                // trough between the two runs of foam.
+                let trail = 0.48 - x;
+                let wake = (y.abs() - 0.164 - 0.315 * trail).abs();
+                let edge = (1.0 - step(0.012, 0.12, wake))
+                    * step(0.0, 0.31, trail)
+                    * (1.0 - step(0.75, 1.92, trail));
+                let swell = fbm(x * 14.0 + 62.0, y * 26.0 + 55.0, 28);
+                let froth = (edge + (1.0 - step(0.01, 0.147 * s, near)) * step(-0.15, 0.52, x))
+                    * step(0.27, 0.72, swell);
+                c = mix(c, [0.025, 0.146, 0.214], 0.30);
+                if self.blocked(from, self.key) {
+                    c = scaled(c, 0.51);
+                }
+                c = mix(c, [0.81, 0.92, 1.05], froth.clamp(0.0, 0.95));
+            }
         } else {
             let n = fbm(x * 5.0 + 40.0, y * 5.0 + 40.0, 25);
             let rut = fbm(x * 19.0 + 40.0, y * 19.0 + 40.0, 26);
@@ -1360,20 +1402,15 @@ impl Stage<'_> {
     }
 }
 
-/// The parts of the frame that a subject fills, as left, top, right, bottom.
-const ROOM: [f32; 4] = [2.0, 1.0, 58.0, 39.0];
-
-/// How much of the subject may lie beyond each edge, in thousandths.
-const CROP: u32 = 22;
-
 /// Traces a picture in linear light.
-fn film(star: &Star, shot: &Shot) -> (Vec<Rgb>, Vec<f32>) {
+fn film(star: &Star, shot: &Shot, caption_top: i32) -> (Vec<Rgb>, Vec<f32>) {
     let air = shot.sky.air();
     let (lo, hi) = star
         .model
         .bounds()
         .unwrap_or((V(-0.5, -0.5, 0.0), V(0.5, 0.5, 1.0)));
-    let face = star.flesh.is_some() || shot.tight == 0.0;
+    let face = shot.framing == Framing::Portrait;
+    let vehicle = shot.framing == Framing::Vehicle;
     let (span, mid) = if face {
         (2.6, V(0.05, 0.0, -0.30))
     } else {
@@ -1423,19 +1460,20 @@ fn film(star: &Star, shot: &Shot) -> (Vec<Rgb>, Vec<f32>) {
     // Fit the subject's outline into the frame by shifting the film.
     let (mut zoom, mut ox, mut oy) = (0.0245, 0.0, 0.0);
     if face {
-        zoom = if star.flesh.is_some() { 0.0086 } else { 0.0098 };
-        // Some are shown with what they carry.
-        if shot.tight > 0.0 {
-            zoom /= shot.tight;
-        }
+        zoom = if star.flesh.is_some() { 0.0086 } else { 0.0098 } / shot.tight;
     } else {
-        // Thin limbs and masts count for little: they may leave the frame.
+        // Discard the thinnest extremities by area. Keep more of a
+        // vehicle's silhouette so that even a narrow barrel reads.
+        let crop = if vehicle { 0 } else { 22 };
         let (mut across, mut down) = ([0u32; 120], [0u32; 120]);
         let grid = 0.030 / shot.off;
         for y in -60..60 {
             for x in -60..60 {
                 let (x, y) = (x as f32, y as f32);
-                let d = ahead + right.times(x * grid) + up.times(-y * grid);
+                // Each sample represents the square around it. Survey its
+                // centre so that a narrow tip keeps the same margin on
+                // the left and right of the finished icon.
+                let d = ahead + right.times((x + 0.5) * grid) - up.times((y + 0.5) * grid);
                 let d = d.unit();
                 if let Some((t, _, _)) = stage.meet(eye, d)
                     && shot.focus.is_none_or(|(a, b)| {
@@ -1457,7 +1495,7 @@ fn film(star: &Star, shot: &Shot) -> (Vec<Rgb>, Vec<f32>) {
                 let mut way = (0..120).map(|k| if back { 119 - k } else { k });
                 way.find(|&k| {
                     sum += n[k];
-                    sum * 1000 > all * CROP
+                    sum * 1000 > all * crop
                 })
                 .unwrap_or(60)
             };
@@ -1465,14 +1503,24 @@ fn film(star: &Star, shot: &Shot) -> (Vec<Rgb>, Vec<f32>) {
             (a as f32 - 60.0, b as f32 - 59.0)
         };
         let ((x0, x1), (y0, y1)) = (ends(&across), ends(&down));
-        let b = [x0, y0, x1, y1];
-        if b[2] > b[0] {
-            let k = ((b[2] - b[0]) / (ROOM[2] - ROOM[0])).max((b[3] - b[1]) / (ROOM[3] - ROOM[1]));
+        if x1 > x0 {
+            // Reserve both lines when the name wraps. The first and last
+            // columns of the picture belong to the bevel.
+            let room = (caption_top - 3) as f32;
+            let k = ((x1 - x0) / (W - 4) as f32).max((y1 - y0) / room);
             zoom = grid * k / shot.tight;
-            ox = (b[0] + b[2]) / 2.0 * grid - zoom * ((ROOM[0] + ROOM[2]) / 2.0 - 30.0);
-            oy = (b[1] + b[3]) / 2.0 * grid - zoom * ((ROOM[1] + ROOM[3]) / 2.0 - 24.0);
+            ox = (x0 + x1) / 2.0 * grid;
+            let centre = room / 2.0 + if vehicle { 2.0 } else { 1.0 };
+            oy = (y0 + y1) / 2.0 * grid - zoom * (centre - H as f32 / 2.0);
         }
     }
+    // A land vehicle crests a ridge. The ground falls away behind it,
+    // leaving a strip of sky even when we look down into a hopper.
+    let rise = if vehicle && shot.floor == Floor::Earth {
+        0.75 * shot.height.max(0.0)
+    } else {
+        0.0
+    };
     // The subject and what lies behind it, each with its share of the rays.
     let mut star = vec![([0.0f32; 3], 0.0f32); (W * H) as usize];
     let mut far = star.clone();
@@ -1504,7 +1552,7 @@ fn film(star: &Star, shot: &Shot) -> (Vec<Rgb>, Vec<f32>) {
                         star[i].0 = plus(star[i].0, c, 1.0);
                         star[i].1 += 1.0;
                     }
-                    _ if low < f32::MAX => {
+                    _ if low < f32::MAX && el + rise < -0.004 => {
                         far[i].0 = plus(far[i].0, stage.floor(d, low, spin), 1.0);
                         far[i].1 += 1.0;
                     }
@@ -1513,11 +1561,15 @@ fn film(star: &Star, shot: &Shot) -> (Vec<Rgb>, Vec<f32>) {
                     _ => {
                         let (k, lift) = if face {
                             (1.35, 0.22)
+                        } else if vehicle && shot.floor == Floor::None {
+                            (1.22, 0.28 + 1.22 * shot.height)
                         } else if shot.floor == Floor::None {
                             (
                                 1.0,
                                 0.16 - shot.height.min(0.0) + 0.35 * shot.height.max(0.0),
                             )
+                        } else if vehicle {
+                            (1.42, rise * 1.42)
                         } else {
                             (1.0, 0.0)
                         };
@@ -1534,13 +1586,15 @@ fn film(star: &Star, shot: &Shot) -> (Vec<Rgb>, Vec<f32>) {
         .zip(&far)
         .map(|(s, f)| s.1 / (s.1 + f.1))
         .collect();
-    (compose(&star, &far, face, shot.place != Place::Open), share)
+    (compose(&star, &far, shot), share)
 }
 
 /// Lays the subject over its background. A long lens leaves the background
 /// a little out of focus, and air between the two sets a dark subject off
 /// against light haze and a bright one against shade.
-fn compose(star: &[(Rgb, f32)], far: &[(Rgb, f32)], face: bool, place: bool) -> Vec<Rgb> {
+fn compose(star: &[(Rgb, f32)], far: &[(Rgb, f32)], shot: &Shot) -> Vec<Rgb> {
+    let face = shot.framing == Framing::Portrait;
+    let place = shot.place != Place::Open;
     let luma = |c: Rgb| 0.30 * c[0] + 0.59 * c[1] + 0.11 * c[2];
     let around = |v: &[(Rgb, f32)], x: i32, y: i32, r: i32, wide: f32| {
         let (mut sum, mut n, mut way) = ([0.0f32; 3], 0.0f32, 0.0f32);
@@ -1567,11 +1621,13 @@ fn compose(star: &[(Rgb, f32)], far: &[(Rgb, f32)], face: bool, place: bool) -> 
         dark / all.max(0.01)
     };
     let (own, field) = (sum(star), sum(far).max(0.02));
-    // The shapes of a place are plain already, and stay sharp.
-    let calm = match (face, place) {
-        (true, _) => 1.0,
-        (_, true) => 0.95,
-        _ => 0.62,
+    // Contrast and blur of the background. The aerials and barrels of
+    // vehicles read best against a wide, soft field.
+    let (calm, wide) = match shot.framing {
+        Framing::Vehicle => (0.68, 2.45),
+        Framing::Portrait => (1.0, if place { 0.30 } else { 1.8 }),
+        Framing::Scene if place => (0.95, 0.30),
+        Framing::Scene => (0.62, 0.75),
     };
     let aim = if own > 0.21 {
         0.30 * own
@@ -1582,11 +1638,6 @@ fn compose(star: &[(Rgb, f32)], far: &[(Rgb, f32)], face: bool, place: bool) -> 
         1.0
     } else {
         (aim / field).clamp(if place { 0.65 } else { 0.45 }, 1.9)
-    };
-    let wide = match (place, face) {
-        (true, _) => 0.30,
-        (_, true) => 1.8,
-        _ => 0.75,
     };
     let mut out = Vec::with_capacity(star.len());
     for y in 0..H {
@@ -1644,9 +1695,6 @@ fn shots(name: &str) -> &'static [(f32, f32, f32, Rgb)] {
         "Spit Gun" => &[(1.12, 0.28, 0.18, LIME)],
         "Screamer" => &[(0.64, 0.10, 0.20, LIME)],
         "Slag Thrower" => &[(0.63, 0.08, 0.18, FLAME)],
-        "Halo Tank" => &[(1.00, 0.13, 0.17, BLUE)],
-        "Keelboat" => &[(1.17, 0.11, 0.15, BLUE)],
-        "Ironbreaker" => &[(1.14, 0.48, 0.13, FLAME)],
         _ => &[],
     }
 }
@@ -1709,12 +1757,12 @@ fn develop(film: &[Rgb], share: &[f32], seed: i32) -> Vec<Rgb> {
                     all += k;
                 }
             }
-            c = plus(c, glare, 0.55 / all);
+            c = plus(c, glare, 0.365 / all);
             let (u, v) = ((x as f32 - 29.5) / 34.0, (y as f32 - 21.0) / 30.0);
             c = scaled(c, 1.0 - 0.42 * step(0.55, 1.25, (u * u + v * v).sqrt()));
-            // A filmic curve, with more colour than life.
+            // Compress bright highlights and hold back the saturation.
             let l = 0.30 * c[0] + 0.59 * c[1] + 0.11 * c[2];
-            let c = c.map(|v| (l + (v - l) * 1.10).max(0.0) * 0.86);
+            let c = c.map(|v| (l + (v - l) * 0.967).max(0.0) * 0.802);
             tones.push(c.map(|x| {
                 let y = x * (2.51 * x + 0.03) / (x * (2.43 * x + 0.59) + 0.14);
                 y.clamp(0.0, 1.0).powf(1.0 / 2.15)
@@ -1731,36 +1779,67 @@ fn develop(film: &[Rgb], share: &[f32], seed: i32) -> Vec<Rgb> {
             }
             // The subject is sharp and clean before a softer, grainy field.
             let own = share[(y * W + x) as usize];
-            let grain = (0.048 - 0.040 * own) * (noise(x, y, seed + 7) - 0.5);
-            let edge = 0.14 + 0.32 * own;
+            let grain = (0.029 - 0.023 * own) * (noise(x, y, seed + 7) - 0.5);
+            let edge = 0.08 + 0.27 * own;
             out.push([0, 1, 2].map(|k| (c[k] + edge * (c[k] - soft[k]) + grain).clamp(0.0, 1.0)));
         }
     }
     out
 }
 
-/// Lays the name over the foot of the picture and a bevel around it.
-fn caption(p: &mut [Rgb], name: &str) {
-    let mut name = name.trim_start_matches("The ").to_owned();
-    while tiny_width(&name) > 58 {
-        name.pop();
+/// The camera and the lettering must agree on the available height.
+struct Title<'a> {
+    upper: &'a str,
+    lower: &'a str,
+}
+
+impl<'a> Title<'a> {
+    fn new(name: &'a str) -> Self {
+        let name = name.trim_start_matches("The ");
+        if tiny_width(name) > W - 2
+            && let Some((upper, lower)) = name.split_once(' ')
+        {
+            Self { upper, lower }
+        } else {
+            Self {
+                upper: "",
+                lower: name,
+            }
+        }
     }
+
+    fn top(&self) -> i32 {
+        if self.upper.is_empty() { H - 7 } else { H - 14 }
+    }
+}
+
+/// Lays the name over the foot of the picture and a bevel around it.
+fn caption(p: &mut [Rgb], title: &Title<'_>) {
     let mut ink = Picture::new(W, H);
-    if !name.is_empty() {
-        for y in 38..H {
-            let k = 1.0 - 0.62 * step(38.0, 42.0, y as f32);
+    if !title.lower.is_empty() {
+        let top = title.top();
+        for y in top - 3..H {
+            let k = 1.0 - 0.69 * step(-3.0, 0.0, (y - top) as f32);
             for x in 0..W {
                 let i = (y * W + x) as usize;
                 p[i] = scaled(p[i], k);
             }
         }
-        tiny(&mut ink, (W - tiny_width(&name)) / 2, 41, &name, 1);
+        for (line, y) in [(title.upper, H - 14), (title.lower, H - 7)] {
+            let width = tiny_width(line);
+            assert!(width <= W - 2, "caption too wide: {line}");
+            tiny(&mut ink, (W - width) / 2, y, line, 1);
+        }
     }
     for y in 0..H {
         for x in 0..W {
             let i = (y * W + x) as usize;
             if ink.get(x, y) != 0 {
-                p[i] = mix([1.0, 0.97, 0.88], [0.94, 0.76, 0.42], (y - 41) as f32 / 5.0);
+                p[i] = mix(
+                    [1.0, 1.0, 1.0],
+                    [0.84, 0.865, 0.89],
+                    ((y - title.top()) % 7) as f32 / 5.0,
+                );
             } else if (-1..=1).any(|j| (-1..=1).any(|i| ink.get(x + i, y + j) != 0)) {
                 p[i] = [0.0; 3];
             }
@@ -1775,10 +1854,11 @@ fn caption(p: &mut [Rgb], name: &str) {
 
 /// Takes a picture of a star.
 fn take(star: &Star, shot: &Shot, name: &str) -> Vec<Rgb> {
-    let (mut f, share) = film(star, shot);
+    let title = Title::new(name);
+    let (mut f, share) = film(star, shot, title.top());
     veil(&mut f, shot, name);
     let mut p = develop(&f, &share, shot.seed);
-    caption(&mut p, name);
+    caption(&mut p, &title);
     p
 }
 
@@ -1829,7 +1909,7 @@ fn mood(style: Style, k: usize) -> Shot {
         dust: 0.0,
         bolt: 0,
         seed: 0,
-        plated: false,
+        framing: Framing::Scene,
         place: Place::Open,
     }
 }
@@ -1848,253 +1928,110 @@ fn far_works(style: Style, k: usize, right: bool) -> Option<(i32, f32, f32)> {
     Some((first + k as i32 % 3, x, 0.62))
 }
 
-/// The stage for a vehicle in its place `role` on its side's list.
+/// Frame the complete machine including its working end. Keep the camera
+/// low for armour, clear the decks of the ships, bank with the aircraft.
+/// Each row is bearing, elevation, roll, lens distance and magnification.
 fn vehicle_shot(id: &str, style: Style, role: usize) -> Shot {
     let mut s = mood(style, role);
     s.seed = seed_of(id);
-    s.dust = 0.30;
-    s.plated = true;
-    s.tight = 1.16;
-    // A wide lens close by: what is near looms, what is far falls away.
-    s.off = match id {
-        "VCMOTHER" | "MESKIFF" | "KIDREAD" => 1.50,
-        "MESPIRE" | "KIANVIL" => 1.15,
-        "MEHALO" => 1.6,
-        _ => 1.02,
+    s.framing = Framing::Vehicle;
+    s.paint = match style {
+        Style::Meridian => [0.063, 0.128, 0.236],
+        Style::Kiln => [0.261, 0.058, 0.035],
+        Style::Choir => [0.117, 0.191, 0.120],
     };
-    if role % 3 == 1 {
-        s.skyline = Skyline::Smoke;
-    } else if role % 5 == 3 {
-        s.skyline = Skyline::Hills;
-    }
-    // The camera leans, now to one side and now to the other.
-    s.roll = if role.is_multiple_of(2) {
-        0.085
-    } else {
-        -0.085
+    (s.bearing, s.height, s.roll, s.off, s.tight) = match id {
+        "MEFOUND" => (-0.63, 0.138, -0.035, 2.03, 0.978),
+        "MEGLEAN" => (0.766, 0.157, -0.035, 1.96, 0.995),
+        "MESKIFF" => (-0.80, 0.183, -0.088, 1.61, 0.986),
+        "MEHALO" => (0.419, 0.193, -0.026, 1.83, 0.987),
+        "MEVIGIL" => (0.758, 0.131, -0.068, 1.95, 0.981),
+        "MELENS" => (-0.594, 0.119, -0.024, 1.593, 1.01),
+        "MEBARGE" => (-0.805, 0.202, -0.066, 2.29, 1.006),
+        "MEKEEL" => (0.832, 0.143, 0.012, 1.66, 0.995),
+        "MESPIRE" => (-0.96, 0.204, -0.028, 1.775, 0.973),
+        "MESWIFT" => (0.702, 0.307, 0.36, 1.874, 0.988),
+        "MEKITE" => (-0.623, 0.451, -0.24, 1.67, 1.006),
+        "KIWORKS" => (1.162, 0.123, 0.065, 2.36, 0.973),
+        "KIHAUL" => (-0.857, 0.176, 0.038, 2.19, 0.985),
+        "KIRIVET" => (0.793, 0.062, 0.081, 1.83, 0.998),
+        "KIANVIL" => (0.687, 0.118, -0.067, 1.68, 0.981),
+        "KIRATTLE" => (-0.879, 0.169, 0.05, 1.621, 0.982),
+        "KITHUMP" => (0.655, 0.154, -0.027, 2.168, 1.006),
+        "KICRATE" => (0.736, 0.213, 0.04, 1.829, 0.991),
+        "KITUG" => (-0.79, 0.13, 0.03, 1.89, 0.985),
+        "KIDREAD" => (0.643, 0.183, 0.055, 1.864, 1.004),
+        "KIBOMB" => (-0.867, 0.464, -0.312, 1.85, 0.987),
+        "KIGYRO" => (0.806, 0.18, 0.129, 1.612, 0.983),
+        "VCMOTHER" => (0.89, 0.091, -0.037, 2.51, 1.004),
+        "VCGRAZE" => (0.786, 0.148, 0.066, 2.148, 0.995),
+        "VCBEETLE" => (0.585, 0.224, 0.098, 1.75, 1.006),
+        "VCBEHEM" => (-0.19, 0.33, -0.054, 1.738, 0.995),
+        "VCTHORN" => (0.652, 0.198, 0.063, 1.732, 0.981),
+        "VCSNAIL" => (0.935, 0.148, 0.096, 1.942, 1.012),
+        "VCLOUSE" => (0.843, 0.116, 0.024, 1.92, 0.995),
+        "VCEEL" => (-0.849, 0.164, -0.106, 1.689, 0.991),
+        "VCKRAKEN" => (0.723, 0.24, 0.041, 1.655, 1.008),
+        "VCMOTH" => (0.732, 0.528, 0.333, 2.08, 0.9987),
+        "VCWASP" => (-0.806, 0.402, -0.388, 1.627, 1.01),
+        _ => unreachable!("a camera for each unit"),
+    };
+    (s.sky, s.place) = match id {
+        "MEFOUND" => (Sky::Hangar, Place::Open),
+        "MEGLEAN" => (Sky::Dawn, Place::Open),
+        "MESKIFF" => (Sky::High, Place::Alps),
+        "KIDREAD" => (Sky::Storm, Place::Quay),
+        "MEHALO" => (Sky::High, Place::Open),
+        "KITHUMP" => (Sky::Dawn, Place::Burning),
+        "MEVIGIL" | "VCGRAZE" => (Sky::High, Place::Mesa),
+        "MELENS" => (Sky::Night, Place::Burning),
+        "MEBARGE" | "KIRIVET" => (Sky::High, Place::Alps),
+        "MEKEEL" | "MESWIFT" => (Sky::Dusk, Place::Open),
+        "MESPIRE" => (Sky::Storm, Place::Open),
+        "VCMOTH" | "MEKITE" | "KIBOMB" | "KIGYRO" | "VCKRAKEN" => (Sky::High, Place::Open),
+        "KIWORKS" | "KIHAUL" | "VCSNAIL" => (Sky::Dawn, Place::Open),
+        "KIANVIL" | "KITUG" => (Sky::High, Place::Balloons),
+        "KIRATTLE" => (Sky::High, Place::Raid),
+        "KICRATE" | "VCBEETLE" => (Sky::Dawn, Place::Alps),
+        "VCBEHEM" => (Sky::Dawn, Place::Open),
+        "VCTHORN" => (Sky::Dawn, Place::Balloons),
+        "VCMOTHER" => (Sky::Murk, Place::Open),
+        "VCLOUSE" => (Sky::Storm, Place::Open),
+        "VCEEL" => (Sky::Storm, Place::Open),
+        "VCWASP" => (Sky::Night, Place::Moon),
+        _ => unreachable!(),
     };
     match role {
-        // The base on wheels and the harvester at work.
-        0 => {
-            s.bearing = 0.50;
-            s.tight = 1.24;
-            s.height = 0.0;
+        0..=5 => {
+            s.floor = if id == "MEFOUND" {
+                Floor::Deck
+            } else {
+                Floor::Earth
+            };
+            s.dust = if role == 1 { 0.18 } else { 0.10 };
         }
-        1 => {
-            s.height = 0.05;
-            s.dust = 0.45;
-        }
-        2 => {
-            s.bearing = 0.72;
-            s.height = 0.0;
-            s.tight = 1.22;
-            s.dust = 0.40;
-        }
-        // The main tank meets the camera at the height of its tracks.
-        3 => {
-            s.bearing = 0.46;
-            s.height = -0.005;
-            s.tight = 1.22;
-            s.blasts = vec![(1.02, 0.26, 0.34, 0.25), (0.14, 0.40, 0.17, 0.5)];
-        }
-        4 => {
-            s.bearing = 0.52;
-            s.tight = 1.28;
-            s.height = 0.0;
-            s.blasts = vec![(0.24, 0.17, 0.12, 0.35), (1.06, 0.13, 0.09, 0.15)];
-        }
-        5 => {
-            s.bearing = 0.56;
-            s.height = 0.02;
-            s.tight = 1.18;
-            s.blasts = vec![(0.20, 0.36, 0.28, 0.55)];
-        }
-        6..=8 => {
-            s.floor = Floor::Water;
-            s.bearing = if role == 8 { 0.34 } else { 0.55 };
-            s.height = if role == 8 { -0.02 } else { 0.02 };
-            s.skyline = Skyline::None;
-            s.dust = 0.0;
-            if role == 8 {
-                s.blasts = vec![(1.05, 0.32, 0.26, 0.45)];
-            }
-        }
-        _ => {
-            s.floor = Floor::None;
-            s.skyline = Skyline::None;
-            s.dust = 0.0;
-            s.tight = 1.25;
-            // Seen from below and ahead, coming in.
-            s.height = if role == 9 { 0.42 } else { 0.24 };
-            s.bearing = if role == 9 { 0.42 } else { 0.55 };
-            s.roll = if role == 9 { 0.38 } else { 0.24 };
-            // Cold paint against a warm sky, and warm against a cold one.
-            if role == 9 && style != Style::Choir {
-                s.sky = if style == Style::Meridian {
-                    Sky::Dusk
-                } else {
-                    Sky::Storm
-                };
-            }
-            // Flak bursts hang in the clouds around it.
-            let q = |k: i32| noise(s.seed, k, 6);
-            s.blasts = vec![
-                (0.06 + 0.2 * q(1), 0.14 + 0.1 * q(2), 0.20, 1.25),
-                (1.08 + 0.1 * q(3), 0.10 + 0.5 * q(4), 0.17, 1.05),
-            ];
-            if style == Style::Kiln {
-                s.blasts.push((0.18, 0.62, 0.26, 0.40));
-            }
-        }
+        6..=8 => s.floor = Floor::Water,
+        _ => s.floor = Floor::None,
     }
-    // And its own place: a coast, a city, a works or a front at night.
-    if let Some((sky, skyline)) = match id {
-        "MEFOUND" => Some((Sky::Hangar, Skyline::None)),
-        "MEGLEAN" => Some((Sky::Dusk, Skyline::Hills)),
-        "MESKIFF" => Some((Sky::Dawn, Skyline::Towers)),
-        "MEVIGIL" => Some((Sky::Inferno, Skyline::None)),
-        "KIANVIL" => Some((Sky::Dawn, Skyline::Smoke)),
-        "VCMOTH" => Some((Sky::Dusk, Skyline::None)),
-        "MEHALO" => Some((Sky::Dusk, Skyline::Towers)),
-        "MELENS" => Some((Sky::Night, Skyline::Towers)),
-        "KIWORKS" => Some((Sky::Forge, Skyline::None)),
-        "KIHAUL" => Some((Sky::Dusk, Skyline::Works)),
-        "KIRIVET" => Some((Sky::Dawn, Skyline::Ruins)),
-        "KIRATTLE" => Some((Sky::Dawn, Skyline::Smoke)),
-        "KITHUMP" => Some((Sky::Inferno, Skyline::Smoke)),
-        "KICRATE" => Some((Sky::Storm, Skyline::Ruins)),
-        "VCMOTHER" => Some((Sky::Vault, Skyline::None)),
-        "VCBEETLE" => Some((Sky::Storm, Skyline::None)),
-        "VCBEHEM" => Some((Sky::Verdigris, Skyline::Ruins)),
-        "VCTHORN" => Some((Sky::Dusk, Skyline::Hills)),
-        "VCLOUSE" => Some((Sky::Dusk, Skyline::Hills)),
-        "MEKEEL" => Some((Sky::Storm, Skyline::None)),
-        "KIDREAD" => Some((Sky::Inferno, Skyline::None)),
-        _ => None,
-    } {
-        (s.sky, s.skyline) = (sky, skyline);
-    }
-    // Each has its own angle: what marks it in the field fills the frame.
-    let angle = match id {
-        "MEFOUND" => (-0.60, 0.04, 1.10),
-        "MEGLEAN" => (0.70, 0.06, 1.0),
-        "MESKIFF" => (0.62, 0.0, 1.0),
-        "MEHALO" => (0.52, 0.04, 1.06),
-        "MEVIGIL" => (0.62, 0.02, 1.0),
-        "MELENS" => (-0.44, 0.02, 1.0),
-        "MEBARGE" => (-0.50, -0.06, 1.06),
-        "MEKEEL" => (0.44, 0.0, 1.10),
-        "MESPIRE" => (0.40, -0.06, 1.06),
-        "KIWORKS" => (0.78, -0.04, 0.96),
-        "KIHAUL" => (0.62, 0.02, 1.04),
-        "KIRIVET" => (0.52, 0.0, 1.0),
-        "KIANVIL" => (0.46, -0.005, 1.14),
-        "KIRATTLE" => (-1.05, 0.0, 1.10),
-        "KITHUMP" => (0.36, 0.14, 1.0),
-        "KICRATE" => (0.72, 0.10, 1.0),
-        "KITUG" => (0.52, 0.02, 1.12),
-        "KIDREAD" => (0.46, -0.04, 1.02),
-        "VCMOTHER" => (0.52, 0.0, 0.98),
-        "VCGRAZE" => (0.45, -0.04, 1.0),
-        "VCBEETLE" => (0.45, 0.10, 1.0),
-        "VCBEHEM" => (0.40, 0.0, 1.0),
-        "VCTHORN" => (-0.42, -0.08, 1.0),
-        "VCSNAIL" => (0.70, 0.0, 1.0),
-        "VCLOUSE" => (-0.95, 0.10, 1.0),
-        "VCEEL" => (0.56, 0.04, 0.94),
-        "VCKRAKEN" => (0.52, 0.06, 1.06),
-        _ => (s.bearing, s.height, s.tight),
-    };
-    (s.bearing, s.height, s.tight) = angle;
-    // Low, but for what lies flat.
-    s.height = if s.height > 0.12 {
-        s.height
+    if s.place != Place::Open || role >= 6 || matches!(id, "MEFOUND" | "MEHALO" | "VCBEHEM") {
+        s.skyline = Skyline::None;
     } else {
-        s.height - 0.05
-    };
-    // Closer still where the shape is known by its middle.
-    s.tight *= match id {
-        "KIWORKS" | "VCSNAIL" => 1.16,
-        "VCMOTHER" => 1.30,
-        "VCTHORN" => 1.12,
-        "KIHAUL" | "VCLOUSE" | "VCBEETLE" => 1.10,
-        _ => 1.0,
-    };
-    match id {
-        // Red and brown stand out against cold cloud.
-        "KIDREAD" => {
-            s.sky = Sky::Storm;
-            s.skyline = Skyline::None;
-        }
-        "MEGLEAN" => s.sky = Sky::Hangar,
-        // Brown iron stands out against a cold front with fire below it.
-        "KIWORKS" | "KIANVIL" => {
-            s.sky = Sky::Dawn;
-            s.skyline = Skyline::Works;
-        }
-        "VCBEHEM" => {
-            (s.sky, s.skyline) = (Sky::Dusk, Skyline::None);
-            s.blasts.clear();
-        }
-        "KIRIVET" => {
-            s.sky = Sky::Storm;
-            s.skyline = Skyline::Works;
-        }
-        "KITHUMP" | "KIHAUL" | "VCEEL" => s.sky = Sky::Dawn,
-        // It swims as well as it drives.
-        "KICRATE" => {
-            (s.sky, s.skyline) = (Sky::Dawn, Skyline::Ruins);
-            s.floor = Floor::Water;
-        }
-        "KITUG" => s.sky = Sky::Storm,
-        "VCSNAIL" => (s.sky, s.skyline) = (Sky::Dawn, Skyline::Spires),
-        // Pale hulls stand against a burning evening.
-        "MEKEEL" => s.sky = Sky::Dusk,
-        "MEBARGE" => {
-            s.sky = Sky::Dusk;
-            s.skyline = Skyline::Hills;
-        }
-        // A plain sky for a crowded shape.
-        "VCKRAKEN" => {
-            s.blasts.clear();
-            s.sky = Sky::Dawn;
-        }
-        "VCMOTHER" => s.sky = Sky::Dusk,
-        "VCMOTH" => {
-            s.sky = Sky::Dawn;
-            (s.bearing, s.height, s.tight) = (0.50, 0.44, 1.06);
-        }
-        "KIBOMB" => (s.bearing, s.height, s.roll) = (0.22, 0.30, 0.20),
-        "MESWIFT" => (s.bearing, s.height, s.tight) = (0.62, 0.30, 1.08),
-        _ => {}
-    }
-    if s.floor != Floor::None && s.skyline != Skyline::Smoke {
         s.mark = far_works(style, role, s.bearing < 0.0);
     }
-    if matches!(id, "MEBARGE" | "VCKRAKEN") {
-        s.mark = None;
-    }
-    s.place = match id {
-        "MESKIFF" | "KIDREAD" => Place::Quay,
-        "MEVIGIL" => Place::Mesa,
-        "MEHALO" | "KITHUMP" | "VCBEHEM" => Place::Burning,
-        "MEBARGE" | "KIRIVET" | "VCBEETLE" => Place::Alps,
-        "VCLOUSE" | "VCGRAZE" => Place::Mesa,
-        "MELENS" => Place::Burning,
-        "KIANVIL" | "KITUG" => Place::Balloons,
-        "VCWASP" => Place::Moon,
-        _ => Place::Open,
+    // Leave the opposite corner quiet for a barrel, a mast or a rotor.
+    s.blasts = match id {
+        "KIANVIL" => vec![(0.11, 0.388, 0.184, 0.54)],
+        "KIRATTLE" => vec![(1.08, 0.29, 0.18, 0.62)],
+        "MEVIGIL" | "VCTHORN" => vec![(0.21, 0.142, 0.16, 0.58), (0.081, 0.29, 0.106, 0.96)],
+        "KITHUMP" | "MELENS" | "VCSNAIL" => vec![(0.15, 0.356, 0.224, 0.58)],
+        "MESPIRE" => vec![(1.123, 0.341, 0.21, 0.57)],
+        "KIDREAD" => vec![(0.089, 0.49, 0.218, 0.51)],
+        "KIGYRO" | "KIBOMB" => vec![(0.12, 0.567, 0.252, 0.54), (1.126, 0.195, 0.18, 1.05)],
+        "MEKITE" | "MESWIFT" | "VCMOTH" => {
+            vec![(0.106, 0.25, 0.178, 1.28), (1.12, 0.51, 0.106, 1.04)]
+        }
+        _ => Vec::new(),
     };
-    if s.place != Place::Open {
-        s.mark = None;
-        s.skyline = Skyline::None;
-    }
-    match s.place {
-        Place::Raid | Place::Moon => s.sky = Sky::Night,
-        Place::Alps => s.sky = Sky::High,
-        Place::Mesa => s.sky = Sky::High,
-        _ => {}
-    }
     s
 }
 
@@ -3909,14 +3846,21 @@ fn shoot(id: &str, job: &Job) -> Vec<Rgb> {
             shot.bearing = look.bearing;
             shot.height = look.height;
             shot.roll = look.roll;
-            shot.tight = 0.0;
+            shot.framing = Framing::Portrait;
+            shot.tight = match *who {
+                "VCGRAFT" => 0.574,
+                "MEAUREL" | "KISTOKE" | "KIFOREM" => 0.624,
+                "MEAEGIS" | "MEARC" | "KIBOIL" | "KIBURN" | "VCACOLY" => 0.665,
+                "KIFITTER" | "VCSPIT" | "VCCANTOR" => 0.718,
+                "VCHOUND" => 0.777,
+                _ => 0.742,
+            };
             shot.blasts = look.blasts.to_vec();
             shot.flares = look.flares.to_vec();
             shot.skyline = Skyline::None;
             match *who {
                 "MEWARD" => shot.skyline = Skyline::Towers,
                 "MEWRIGHT" => shot.sky = Sky::Hangar,
-                "MEAUREL" => shot.tight = 0.96,
                 "MEAEGIS" => shot.sky = Sky::Night,
                 "KISTOKE" | "KIFOREM" => shot.skyline = Skyline::Works,
                 "KIBOIL" => shot.sky = Sky::Storm,
@@ -3942,61 +3886,7 @@ fn shoot(id: &str, job: &Job) -> Vec<Rgb> {
         }
         Job::Vehicle(who, s, role) => {
             let model = units::craft(who).whole();
-            let mut shot = vehicle_shot(who, side(*s), *role);
-            // The part it is known by, as shares of its length, width and
-            // height, fills the frame; the rest may leave it.
-            let part = match *who {
-                "VCTHORN" => Some(([0.10, 0.18, 0.34], [1.0, 0.82, 1.0])),
-                "KIHAUL" => Some(([0.30, 0.0, 0.0], [1.0, 1.0, 1.0])),
-                "KIBOMB" => Some(([0.50, 0.30, 0.05], [1.0, 0.70, 0.95])),
-                "VCMOTH" => Some(([0.36, 0.14, 0.0], [1.0, 0.86, 1.0])),
-                "KIGYRO" => Some(([0.12, 0.10, 0.0], [1.0, 0.90, 1.0])),
-                "KICRATE" => Some(([0.14, 0.0, 0.0], [1.0, 1.0, 0.90])),
-                "VCMOTHER" => Some(([0.20, 0.22, 0.30], [1.0, 0.78, 1.0])),
-                "VCEEL" => Some(([0.62, 0.12, 0.20], [1.0, 0.88, 1.0])),
-                "VCBEETLE" => Some(([0.35, 0.18, 0.20], [1.0, 0.82, 1.0])),
-                "MELENS" => Some(([0.22, 0.05, 0.22], [1.0, 0.95, 1.0])),
-                "VCWASP" => Some(([0.30, 0.10, 0.0], [1.0, 0.90, 0.92])),
-                "VCSNAIL" => Some(([0.22, 0.08, 0.18], [1.0, 0.92, 1.0])),
-                "MEKITE" => Some(([0.36, 0.22, 0.0], [1.0, 1.0, 1.0])),
-                "VCLOUSE" => Some(([0.24, 0.0, 0.0], [1.0, 1.0, 1.0])),
-                "MEGLEAN" => Some(([0.12, 0.0, 0.0], [1.0, 1.0, 1.0])),
-                "MEBARGE" => Some(([0.10, 0.0, 0.0], [1.0, 1.0, 1.0])),
-                "VCGRAZE" => Some(([0.35, 0.15, 0.25], [1.0, 0.85, 1.0])),
-                "KITHUMP" => Some(([0.20, 0.12, 0.24], [0.96, 0.88, 1.16])),
-                "MESPIRE" => Some(([0.20, 0.0, 0.20], [1.0, 1.0, 1.0])),
-                "KIWORKS" => Some(([0.24, 0.10, 0.30], [1.0, 0.90, 1.0])),
-                "KIRATTLE" => Some(([0.12, 0.10, 0.22], [0.98, 0.90, 0.96])),
-                "KITUG" => Some(([0.20, 0.0, 0.10], [1.0, 1.0, 0.95])),
-                "KIDREAD" => Some(([0.52, 0.02, 0.18], [1.0, 0.98, 0.92])),
-                "MEKEEL" => Some(([0.30, 0.0, 0.0], [1.0, 1.0, 0.80])),
-                "MEFOUND" => Some(([0.0, 0.0, 0.10], [1.0, 1.0, 1.0])),
-                "MESKIFF" => Some(([0.16, 0.05, 0.10], [1.0, 0.95, 0.95])),
-                "MEVIGIL" => Some(([0.10, 0.06, 0.22], [1.0, 0.94, 1.14])),
-                "KIRIVET" => Some(([0.30, 0.10, 0.22], [1.0, 0.90, 1.0])),
-                "MEHALO" => Some(([0.02, 0.0, 0.0], [1.0, 1.0, 0.80])),
-                "KIANVIL" => Some(([0.30, 0.05, 0.10], [1.0, 0.95, 0.95])),
-                "VCBEHEM" => Some(([0.42, 0.22, 0.22], [0.98, 0.78, 1.0])),
-                _ => None,
-            };
-            if let (Some((a, b)), Some((lo, hi))) = (part, model.bounds()) {
-                let at = |k: [f32; 3]| {
-                    V(
-                        lo.0 + (hi.0 - lo.0) * k[0],
-                        lo.1 + (hi.1 - lo.1) * k[1],
-                        lo.2 + (hi.2 - lo.2) * k[2],
-                    )
-                };
-                shot.focus = Some((at(a), at(b)));
-                // Thin barrels and necks need room above them.
-                shot.tight = match *who {
-                    "KIRIVET" => 0.94,
-                    "KIRATTLE" => 1.06,
-                    "VCTHORN" => 0.98,
-                    "VCEEL" => 1.04,
-                    _ => 1.02,
-                };
-            }
+            let shot = vehicle_shot(who, side(*s), *role);
             take(&Star { model, flesh: None }, &shot, rules::name_of(who))
         }
         Job::Power(name) => {
@@ -4009,7 +3899,7 @@ fn shoot(id: &str, job: &Job) -> Vec<Rgb> {
                 let (x, y) = (i as i32 % W, i as i32 / W);
                 *c = scaled(*c, 0.7 + 0.5 * noise(0, y, 3) + 0.10 * noise(x, y, 4));
             }
-            caption(&mut p, "");
+            caption(&mut p, &Title::new(""));
             p
         }
     }
@@ -4040,11 +3930,8 @@ pub fn gallery() -> &'static Gallery {
             }
         }
         for (i, s) in SIDES.iter().enumerate() {
-            let mine = units::IDS
-                .iter()
-                .filter(|u| u.starts_with(s.0) && rules::name_of(u) != "?");
-            for (role, id) in mine.enumerate() {
-                jobs.push(((*id).to_owned(), Job::Vehicle(id, i, role)));
+            for (role, id) in units::fleet(s.0).enumerate() {
+                jobs.push((id.to_owned(), Job::Vehicle(id, i, role)));
             }
         }
         for j in &mut jobs {
@@ -4221,4 +4108,38 @@ pub fn palette_file() -> Vec<u8> {
         *o = Rgb8::new(v[0], v[1], v[2]);
     }
     Palette6::from_palette(&p).write()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// No aerial, claw or gun should run under the frame or the name.
+    /// Test the coverage before the sky and lettering hide any clipping.
+    #[test]
+    fn vehicles_fit_their_cameos() {
+        for (prefix, _, style, _) in SIDES {
+            for (role, id) in units::fleet(prefix).enumerate() {
+                let top = Title::new(rules::name_of(id)).top();
+                let shot = vehicle_shot(id, style, role);
+                let star = Star {
+                    model: units::craft(id).whole(),
+                    flesh: None,
+                };
+                let (_, coverage) = film(&star, &shot, top);
+                let mut visible = false;
+                for (i, &share) in coverage.iter().enumerate() {
+                    if share >= 0.5 {
+                        let (x, y) = (i as i32 % W, i as i32 / W);
+                        assert!(
+                            (1..W - 1).contains(&x) && (1..top).contains(&y),
+                            "{id} cropped at ({x}, {y})"
+                        );
+                        visible = true;
+                    }
+                }
+                assert!(visible, "{id} missing");
+            }
+        }
+    }
 }
