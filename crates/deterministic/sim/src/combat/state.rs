@@ -298,8 +298,8 @@ pub struct Projectile {
     pub prev_cell: CellXY,
     /// The fire point (line-of-fire in flight, X₁).
     pub fire_point: Pos,
-    /// Waiting for the nuclear fireball until this tick (S-0306 claim 25).
-    pub nuke_wait: Option<i32>,
+    /// The animation this projectile is waiting for (S-0306 claim 25).
+    pub nuke_wait: Option<ObjectId>,
     /// The damage multiplier *M* in 1/256 (S-0518 claim 9): 256 unless a
     /// supported prism shot made it larger.
     #[serde(default = "unscaled")]

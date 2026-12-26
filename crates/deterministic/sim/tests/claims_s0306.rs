@@ -4511,3 +4511,97 @@ fn exact_direction_steering_turn() {
     }
     assert!(apart > 0, "some turn tells the two scales apart");
 }
+
+// spec: S-0306 claim 25, P19 (the warhead's registered name, the arrival
+// tick and the first turn after this particular fireball ends), S-0109 F1.
+#[test]
+fn claim25_waits_for_its_fireball_and_survives_reload() {
+    use glasnost_rules::sim::AnimationType;
+    use glasnost_sim::combat::effects::Effect;
+    use glasnost_sim::superweapons::SwEvent;
+    use glasnost_sim::{anims, save};
+
+    for (warhead, animation) in [("nuke", true), ("Dud", true), ("NUKE", false)] {
+        let mut r = base();
+        weapon(&mut r).warhead = Some(warhead.into());
+        r.sim
+            .warheads
+            .insert(warhead.into(), WarheadType::default());
+        if animation {
+            r.registries
+                .insert("animations".into(), vec!["nukeball".into()]);
+            r.sim.animations.insert(
+                "nukeball".into(),
+                AnimationType {
+                    frame_count: Some(5),
+                    rate: Some(900),
+                    ..Default::default()
+                },
+            );
+        }
+        let mut s = setup(&r, 2, 0);
+        let at = pos(&s, s.t);
+        let shot = Target::Object(s.t);
+        let health = s.w.obj(s.t).unwrap().health;
+        let from = fp(&s, 100);
+        let id = fire(&mut s, shot, from).unwrap();
+        for _ in 0..50 {
+            s.w.tick += 1;
+            turn(&mut s.w, id);
+            if s.w
+                .projectiles
+                .get(&id)
+                .is_none_or(|p| p.nuke_wait.is_some())
+            {
+                break;
+            }
+        }
+        let nuclear = warhead != "Dud";
+        let radar = s.w.effects.iter().any(|e| {
+            matches!(e,
+                Effect::Superweapon { event: SwEvent::Radar, pos: Some(p), .. }
+                    if *p == at
+            )
+        });
+        assert_eq!(radar, nuclear);
+        // spec: S-0104 claim 5 (the flash starts on the arrival tick)
+        assert_eq!(s.w.lighting.nuke, nuclear.then_some(s.w.tick));
+        if nuclear && animation {
+            assert_eq!(s.w.obj(s.t).unwrap().health, health);
+            let fireball = *s.w.anims.anims.keys().next().unwrap();
+            let bytes = save::save(&s.w);
+            let mut loaded = save::load(&bytes, s.w.rules_arc(), testkit::catalogue()).unwrap();
+            assert_eq!(save::save(&loaded), bytes);
+            for w in [&mut s.w, &mut loaded] {
+                for _ in 0..10 {
+                    if !w.anims.anims.contains_key(&fireball) {
+                        break;
+                    }
+                    w.tick += 1;
+                    turn(w, id);
+                    assert_eq!(w.projectiles[&id].pos, at);
+                    assert_eq!(w.obj(s.t).unwrap().health, health);
+                    anims::turn(w, fireball);
+                }
+                assert!(!w.anims.anims.contains_key(&fireball));
+                // A second fireball at the same place must not prolong this wait.
+                glasnost_sim::combat::effects::anim(w, "NUKEBALL", at);
+                assert_eq!(w.anims.anims.len(), 1);
+                // spec: S-0306 claim 20 (c) (use the current target point if
+                // the target has moved less than the ground threshold of 42)
+                w.obj_mut(s.t).unwrap().pos.x += 23;
+                let now = w.obj(s.t).unwrap().pos;
+                w.tick += 1;
+                turn(w, id);
+                assert!(
+                    w.effects
+                        .iter()
+                        .any(|e| { matches!(e, Effect::Detonation { pos, .. } if *pos == now) })
+                );
+            }
+            assert_eq!(save::state_hash(&loaded), save::state_hash(&s.w));
+        }
+        assert!(!s.w.projectiles.contains_key(&id));
+        assert!(s.w.obj(s.t).unwrap().health < health);
+    }
+}

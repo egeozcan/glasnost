@@ -1079,15 +1079,12 @@ pub fn turn(w: &mut World, id: ObjectId) {
     let p = &rules.combat.projectiles[pid as usize];
     let g = ballistics::gravity(rules.combat.general.gravity, p.floater, mode);
     let tick = w.tick;
-    if let Some(until) = pr.nuke_wait {
+    if let Some(fireball) = pr.nuke_wait {
         // spec: S-0306 claim 25 (it does nothing while the fireball exists; in its first turn after, it detonates)
-        if tick < until {
+        if w.anims.anims.contains_key(&fireball) {
             return;
         }
-        let pos = pr.pos;
-        explode(w, &mut pr, p, pos, pos, true);
-        remove(w, id);
-        crate::parasite::carrier_ended(w, id, pr.weapon, true);
+        detonate_and_remove(w, id, pr, p);
         return;
     }
     // spec: S-0306 claim 17 (a lost target object: its cell if it was not airborne, else nothing)
@@ -1402,11 +1399,11 @@ pub fn turn(w: &mut World, id: ObjectId) {
                 .is_some_and(|u| u.jumpjet);
             let arrival = rows.arrival || (rows.passed && jumpjet);
             let reached = rows.reached;
-            let (burst, pt) = detonation_point(w, &pr, p, point, arrival, reached, speed_start);
+            pr.pos = burst_point(w, &pr, p, point, arrival, reached, speed_start);
             // spec: S-0514 claim 20 (nuke-making is the last row: a higher selected row replaces it)
             if special_of(w, pr.weapon, pr.target) == Some(Special::NukeMake) {
                 // spec: S-0513 claim 8 (a missile-maker warhead does no damage at its burst: it is replaced by the falling missile, claim 9)
-                pr.pos = pt;
+                pr.pos = detonation_point(w, &pr, p);
                 crate::superweapons::nuke::burst(w, &pr);
                 remove(w, id);
                 crate::parasite::carrier_ended(w, id, pr.weapon, false);
@@ -1415,17 +1412,24 @@ pub fn turn(w: &mut World, id: ObjectId) {
             if rules.combat.warhead_of(pr.weapon).is_some_and(|h| h.nuke) {
                 // spec: S-0104 claim 5 (a nuclear missile detonating starts the nuke flash's brightening phase with a lighting re-evaluation)
                 crate::lighting::nuke_detonated(w);
-                // spec: S-0306 claim 25 (the nuclear warhead waits for its fireball animation)
-                if rules.animation("NUKEBALL").is_some() {
-                    effects::anim(w, "NUKEBALL", pt);
-                    w.note("S-0306 claim 25: the fireball's length needs animation playback (S-0109), which is not implemented; the nuclear detonation follows at once");
+                // spec: S-0306 claim 25 (radar and fireball at the position
+                // left by 20 a-b; with no fireball, detonate this turn)
+                crate::superweapons::event(
+                    w,
+                    crate::superweapons::SwEvent::Radar,
+                    pr.house,
+                    None,
+                    Some(pr.pos),
+                );
+                if let Some(index) = rules.anim_index(b"NUKEBALL")
+                    && let Some(fireball) = effects::anim_made(w, "NUKEBALL", index, pr.pos)
+                {
+                    pr.nuke_wait = Some(fireball);
+                    w.projectiles.insert(id, pr);
+                    return;
                 }
             }
-            pr.pos = pt;
-            explode(w, &mut pr, p, pt, burst, false);
-            remove(w, id);
-            // spec: S-0614 claim 1 (when the projectile detonates, the parasite tries to latch on)
-            crate::parasite::carrier_ended(w, id, pr.weapon, true);
+            detonate_and_remove(w, id, pr, p);
         }
     }
 }
@@ -1507,9 +1511,8 @@ fn proximity(w: &World, pr: &Projectile, p: Pos) -> Option<Pos> {
     (d < 128 && !excluded).then_some(o.pos)
 }
 
-/// The burst point of S-0318 Terms (the point that S-0306 claim 20 (a)
-/// and (b) leave) and the detonation point of S-0306 claim 20 (a) to (c).
-fn detonation_point(
+/// The burst point of S-0318 Terms, after S-0306 claim 20 (a) and (b).
+fn burst_point(
     w: &World,
     pr: &Projectile,
     p: &ProjectileRules,
@@ -1517,7 +1520,7 @@ fn detonation_point(
     arrival: bool,
     reached: bool,
     speed_start: F64,
-) -> (Pos, Pos) {
+) -> Pos {
     let mode = w.rules().mode;
     let mut pt = point;
     // spec: S-0306 claim 20 (a) (a negative height above the surface is raised to 0)
@@ -1525,9 +1528,9 @@ fn detonation_point(
     if pt.z < surf {
         pt.z = surf;
     }
-    let Some(t) = pr.target else { return (pt, pt) };
+    let Some(t) = pr.target else { return pt };
     if p.inaccurate || p.airburst {
-        return (pt, pt);
+        return pt;
     }
     let rp = ref_point(w, t);
     // spec: S-0306 Terms (points of a cell target: P_R of F9 is a high-bridge cell's target point; claim 20 (b)'s snap, D_R and D_S take the reference point)
@@ -1545,11 +1548,18 @@ fn detonation_point(
     } else {
         false
     };
-    if snap {
-        pt = rp;
+    if snap { rp } else { pt }
+}
+
+/// S-0306 claims 20 (c) and 25. This reads the target at detonation,
+/// which can be several turns after the projectile stopped moving.
+fn detonation_point(w: &World, pr: &Projectile, p: &ProjectileRules) -> Pos {
+    let pt = pr.pos;
+    let Some(t) = pr.target else { return pt };
+    if p.inaccurate || p.airburst {
+        return pt;
     }
-    // spec: S-0318 Terms (the burst point is the point after S-0306 claim 20 (a) and (b); (c) moves only the detonation point)
-    let burst = pt;
+    let rp = ref_point(w, t);
     // spec: S-0306 claim 20 (c) (D_R and D_S from the point (a) and (b) leave)
     let dr = d3(w, pt, rp);
     let ds = match t {
@@ -1580,28 +1590,31 @@ fn detonation_point(
         _ => 42,
     };
     // spec: S-0306 claim 20 (c) (below the threshold and no electromagnetic flag: the target point; else D_R below 32: the reference point)
-    let det = if !em && ds < threshold {
+    if !em && ds < threshold {
         aim_target_point(w, t)
     } else if dr < 32 {
         rp
     } else {
         pt
-    };
-    (burst, det)
+    }
+}
+
+/// Immediate and delayed detonations both end the carrier on the damage tick.
+// spec: S-0306 claims 21 and 25, S-0614 claim 1 (try to latch on after detonation)
+fn detonate_and_remove(w: &mut World, id: ObjectId, mut pr: Projectile, p: &ProjectileRules) {
+    explode(w, &mut pr, p);
+    remove(w, id);
+    crate::parasite::carrier_ended(w, id, pr.weapon, true);
 }
 
 /// The detonations of a projectile (S-0306 claim 21) and their projectile
 /// effects (S-0303 claims 21 and 22).
-/// `burst` is the burst point of S-0318 Terms, from which every detonation
-/// launches its fragments.
-fn explode(
-    w: &mut World,
-    pr: &mut Projectile,
-    p: &ProjectileRules,
-    point: Pos,
-    burst: Pos,
-    _after_wait: bool,
-) {
+fn explode(w: &mut World, pr: &mut Projectile, p: &ProjectileRules) {
+    // spec: S-0318 Terms (fragments launch at the burst point even when
+    // S-0306 claim 20 (c) moves the detonation point)
+    let burst = pr.pos;
+    let point = detonation_point(w, pr, p);
+    pr.pos = point;
     let rules = w.rules_arc();
     let half = rules.quirks.ranged_draw_half_span;
     // spec: S-0303 claim 2, S-0306 claim 21 and S-0614 claim 1 (a parasite-flag warhead's projectile makes no area hits; its animation and debris stay)
