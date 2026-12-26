@@ -967,6 +967,74 @@ fn watch_pan_distance_does_not_depend_on_the_input_rate() {
     assert_eq!(session(&c).centre(), expected);
 }
 
+// design: watch mode. Pause can put Leave under a finger held over the
+// map. Only a fresh press on that control may end the match.
+#[test]
+fn watch_a_touch_cannot_cross_into_the_pause_menu() {
+    use super::super::touch::Phase;
+    let mut c = client((640, 480), 100);
+    start_watch(&mut c);
+    let touch = |c: &mut Client, phase, p, t| c.touch(phase, 1, p, t, Modifiers::default());
+    let button = |c: &Client, hit| {
+        let r = session(c).pause_targets().rect_of(&hit).unwrap();
+        c.ui_scale().rect(r).centre()
+    };
+    key(&mut c, Key::Escape);
+    let p = button(&c, PauseHit::Leave);
+    let resume = button(&c, PauseHit::Resume);
+    touch(&mut c, Phase::Start, resume, 0);
+    touch(&mut c, Phase::End, resume, 10);
+    assert!(!session(&c).paused);
+    let _ = c.frame();
+    assert!(session(&c).on_map(p));
+    touch(&mut c, Phase::Start, p, 15);
+    key(&mut c, Key::Escape);
+    assert_eq!(button(&c, PauseHit::Leave), p);
+    touch(&mut c, Phase::End, p, 20);
+    assert_eq!(c.shell.screen, Screen::Game);
+    assert!(session(&c).paused);
+    touch(&mut c, Phase::Start, p, 40);
+    c.focus(false);
+    c.focus(true);
+    touch(&mut c, Phase::End, p, 60);
+    assert_eq!(c.shell.screen, Screen::Game);
+    // Neither dragging from Resume nor a two-finger (right) tap
+    // should activate Leave.
+    c.pointer_down(Button::Left, resume);
+    c.pointer_up(Button::Left, p, Modifiers::default());
+    assert_eq!(c.shell.screen, Screen::Game);
+    touch(&mut c, Phase::Start, p, 80);
+    c.touch(Phase::Start, 2, p, 85, Modifiers::default());
+    c.touch(Phase::End, 2, p, 95, Modifiers::default());
+    touch(&mut c, Phase::End, p, 100);
+    assert_eq!(c.shell.screen, Screen::Game);
+    touch(&mut c, Phase::Start, p, 120);
+    touch(&mut c, Phase::End, p, 140);
+    assert_eq!(c.shell.screen, Screen::Menu);
+}
+
+// design: watch mode. The watch sidebar has no icon strip. A swipe on
+// it is independent of the last mouse position on a hybrid device.
+#[test]
+fn watch_a_sidebar_swipe_does_not_zoom_at_the_mouse() {
+    use super::super::touch::Phase;
+    let mut c = client((800, 600), 100);
+    start_watch(&mut c);
+    c.pointer_moved(Point::new(240, 280));
+    key(&mut c, Key::Char('-'));
+    let s = session(&c);
+    let at = s.centre();
+    let bar = Point::new(740, 410);
+    let to = Point::new(bar.x, bar.y - s.strip_pitch() * 2);
+    assert!(!s.on_map(bar));
+    assert_eq!(s.watch_model().zoom.percent, 80);
+    c.touch(Phase::Start, 1, bar, 0, Modifiers::default());
+    c.touch(Phase::Move, 1, to, 20, Modifiers::default());
+    c.touch(Phase::End, 1, to, 40, Modifiers::default());
+    assert_eq!(session(&c).watch_model().zoom.percent, 80);
+    assert_eq!(session(&c).centre(), at);
+}
+
 // design: watch mode. A tap and a one-finger pan pass through the same
 // client paths as ordinary touch play. The pan retains the profile.
 #[test]

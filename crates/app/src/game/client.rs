@@ -968,7 +968,7 @@ impl Client {
         if self.pointer.is_some_and(|p| s.on_map(p)) {
             // design: touch and touchpad scrolling (lead's request 2026-11-10): the content follows the fingers, so the centre moves against the delta
             s.pan((dx.saturating_neg(), dy.saturating_neg()));
-        } else {
+        } else if !s.play.watching() {
             let rows = self.wheel_strip.add(dy, s.strip_pitch());
             self.wheel_rows(rows);
         }
@@ -1011,6 +1011,10 @@ impl Client {
             (Screen::Game, Some(s)) if !s.paused => (
                 if s.on_map(p) {
                     touch::Region::Map
+                } else if s.play.watching() {
+                    // There is no icon strip. A swipe here must not turn
+                    // into wheel zoom at an unrelated mouse position.
+                    touch::Region::Other
                 } else {
                     touch::Region::Bar
                 },
@@ -1033,11 +1037,10 @@ impl Client {
             Some(Gesture::Rows(n)) if self.picker_scrolls() => self.picker_rows(n),
             Some(Gesture::Rows(n)) => self.wheel_rows(n),
             Some(Gesture::Click(b, at)) => {
-                if b == Button::Left
-                    && self.shell.screen == Screen::Game
+                if self.shell.screen == Screen::Game
                     && let Some(s) = self.session.as_mut()
                     && s.play.watching()
-                    && !s.watch_tap_matches(at)
+                    && (!s.watch_tap_matches(at, mods) || (s.paused && b != Button::Left))
                 {
                     self.pointer_left();
                     return;

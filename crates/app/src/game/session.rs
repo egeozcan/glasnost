@@ -2147,7 +2147,7 @@ impl Session {
         self.press = Some((p, b));
         let hit = self.hud_at(p);
         if self.play.watching() {
-            self.observer.pressed = self.watch_press_target(hit, self.mods);
+            self.observer.pressed = self.watch_press_target(p, self.mods);
         }
         // The pointer takes over from the keyboard.
         self.hud_focus.shown = false;
@@ -2336,6 +2336,17 @@ impl Session {
         if pb != b {
             return SessionEvent::None;
         }
+        if self.play.watching() {
+            // Options acts on the release position. Gameplay dispatches
+            // from the press position, including drags off the map.
+            let at = if self.paused { p } else { start };
+            let Some(target) = self.observer.pressed.take() else {
+                return SessionEvent::None;
+            };
+            if self.watch_press_target(at, mods) != Some(target) {
+                return SessionEvent::None;
+            }
+        }
         if self.paused {
             return match self.pause_targets.hit(self.ui.to_ui(p)) {
                 Some(hit) => self.pause_hit(hit),
@@ -2343,9 +2354,6 @@ impl Session {
             };
         }
         let hit = self.hud_at(start);
-        if self.play.watching() && self.observer.pressed.take() != hit {
-            return SessionEvent::None;
-        }
         let dragged = drag.is_some_and(|d| d.active) && b == Button::Left;
         let scrolled = right.is_some_and(|r| r.scrolling) && b == Button::Right;
         let pressed = self.route.pressed.take();
@@ -3231,6 +3239,9 @@ impl Session {
     /// Closes the options menu; a speed control set to an index other than
     /// the one in force sends the speed change (S-0201 claims 8 and 17).
     pub(super) fn close_options(&mut self) {
+        if self.play.watching() {
+            self.abandon_press();
+        }
         self.paused = false;
         // spec: S-0111 claim 20 (Options menu: when it closes nothing shows until the pointer moves and rests again; a tip hidden by the menu does not come back)
         self.name_tip.off();
