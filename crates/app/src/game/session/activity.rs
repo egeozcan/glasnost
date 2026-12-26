@@ -36,6 +36,17 @@ impl Cue {
             }
             Order::Place { cell: Some(c), .. } => (None, Some(Target::Cell(c)), "Build", 3),
             Order::Deploy { actor } => (Some(actor), None, "Deploy", 3),
+            // spec: S-0213 claims 12 and 13. Take the position before
+            // the building can disappear and read the pre-switch state.
+            Order::Sell { actor } => (Some(actor), None, "Sell", 1),
+            Order::Repair { actor } => {
+                let label = if w.obj(actor)?.econ.building.repairing {
+                    "Repair off"
+                } else {
+                    "Repair"
+                };
+                (Some(actor), None, label, 1)
+            }
             Order::GuardSpot { actor, spot } => (Some(actor), Some(spot), "Rally", 1),
             Order::Behaviour {
                 actor,
@@ -196,6 +207,32 @@ mod tests {
         assert_eq!(track.current.unwrap().priority, 4);
         track.update(1 + DWELL * 2, None);
         assert_eq!(track.current.unwrap().priority, 1);
+    }
+
+    // spec: S-0213 claims 12 and 13. A repair is a switch, and a sale
+    // refers to the building where it stood when the order was issued.
+    #[test]
+    fn watch_building_orders_point_at_the_owning_players_building() {
+        use glasnost_sim::{rules::Kind, testkit};
+        let mut w = testkit::game_with(&testkit::combat_ruleset(), 40, 3);
+        let h = HouseId(0);
+        let c = testkit::mid(40, 0, 0);
+        let actor = testkit::spawn(&mut w, Kind::Building, "TOWER", 0, c, 0);
+        let pos = w.reference_point(actor);
+        let repair = Order::Repair { actor };
+        let sell = Order::Sell { actor };
+        let cue = Cue::from_order(&w, h, &repair).unwrap();
+        assert_eq!((cue.label, cue.where_to), ("Repair", pos));
+        w.obj_mut(actor).unwrap().econ.building.repairing = true;
+        let cue = Cue::from_order(&w, h, &repair).unwrap();
+        assert_eq!(cue.label, "Repair off");
+        let cue = Cue::from_order(&w, h, &sell).unwrap();
+        assert_eq!((cue.label, cue.where_to), ("Sell", pos));
+        assert!(Cue::from_order(&w, HouseId(1), &sell).is_none());
+        w.houses[0].pending = vec![Order::FireSuperweapon { sw: 0, cell: c }, repair, sell];
+        let mut activity = Activity::default();
+        activity.observe(&w);
+        assert_eq!(activity.current(h).unwrap().label, "Superweapon");
     }
 
     // spec: S-0213 claims 1, 2 and 6. Only a visible object supplies
