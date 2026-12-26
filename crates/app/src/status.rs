@@ -19,8 +19,9 @@ pub enum Status {
     Error(String),
 }
 
-/// Mirrors the viewer's mount result into `data-glasnost-mount` on the page
-/// (`mounted:<archives>` or `error`), for the browser lane. No-op natively.
+/// Mirrors the viewer's or the game's mount result into `data-glasnost-mount`
+/// on the page (`mounted:<archives>` or `error`), for the hosted site's page
+/// and the browser lane. No-op natively.
 pub fn publish_mount(archives: Option<usize>) {
     #[cfg(target_arch = "wasm32")]
     if let Some(body) = web_sys::window()

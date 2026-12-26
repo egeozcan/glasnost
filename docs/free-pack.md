@@ -9,6 +9,8 @@ cargo run --release -p glasnost-platform-native -- --game --game-dir free-pack
 
 Writing the pack takes about three minutes on four cores. The generated folder holds files with the archives' usual extensions, so it is not committed: only its generator is.
 
+The hosted game ([web.md](web.md), "Hosted site") comes with the pack built in.
+
 ## Provenance
 
 Every picture, model, sound, voice, tune, map, name and number is made by the code in the crate. None is taken from, traced from or modelled on the game's data. The three sides, their units, their stories and all rules values are inventions of the pack; the values are ours and say nothing about the stock ones. Type names and keys that the engine needs by name come from the approved specs and are cited where they are written.

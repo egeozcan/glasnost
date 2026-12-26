@@ -1,0 +1,241 @@
+<!doctype html>
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<!-- The hosted game's page (docs/web.md, "Hosted site"). `cargo xtask site`
+     puts it beside the client and the free pack; site.json names both. -->
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Glasnost</title>
+  <meta name="description" content="A real-time strategy game that runs in your browser: three original sides, land, sea and air, and a computer opponent.">
+  <link rel="icon" href="data:,">
+  <style>
+    :root { color-scheme: dark; --ground: #121418; --panel: #23262e; --line: #575c66;
+            --ink: #d4d7de; --quiet: #9a9fab; --amber: #efab36; }
+    html, body { margin: 0; height: 100%; background: var(--ground); color: var(--ink);
+                 font: 14px/1.5 system-ui, sans-serif; overflow: hidden; overscroll-behavior: none; }
+    /* As in web/index.html: every touch goes to the game. */
+    canvas { display: block; width: 100vw; height: 100vh; outline: none;
+             touch-action: none; user-select: none; -webkit-user-select: none;
+             -webkit-touch-callout: none; -webkit-tap-highlight-color: transparent; }
+    a { color: inherit; }
+    :focus-visible { outline: 2px solid var(--amber); outline-offset: 2px; }
+    button { font: inherit; color: var(--ink); background: #343841; border: 1px solid var(--line);
+             padding: 6px 18px; cursor: pointer; }
+    button:hover { border-color: var(--amber); }
+
+    #loader { position: fixed; inset: 0; z-index: 1; background: var(--ground); text-align: center; }
+    #loader[hidden] { display: none; }
+    #loader h1 { margin: 16vh 0 0; padding: 12px; font: 600 15px/1.4 ui-monospace, monospace;
+                 letter-spacing: .35em; text-indent: .35em; color: var(--amber);
+                 border-bottom: 1px solid #a9a99c;
+                 background: repeating-linear-gradient(135deg, #1f2229 0 6px, var(--panel) 6px 12px); }
+    #loader p { margin: 10px 16px; color: var(--quiet); overflow-wrap: anywhere; }
+    #work { margin: 18vh auto 0; width: min(360px, 80vw); }
+    progress { appearance: none; width: 100%; height: 10px; border: 1px solid var(--line); background: var(--panel); }
+    progress::-webkit-progress-bar { background: var(--panel); }
+    progress::-webkit-progress-value { background: var(--amber); }
+    progress::-moz-progress-bar { background: var(--amber); }
+    #retry { margin-top: 8px; }
+
+    footer { position: fixed; left: 12px; top: 8px; z-index: 2; font-size: 12px; color: var(--quiet); }
+
+    dialog { max-width: 520px; box-sizing: border-box; padding: 0 22px 20px; color: var(--ink);
+             background: var(--panel); border: 1px solid var(--line); border-top: 2px solid var(--amber); }
+    dialog::backdrop { background: rgb(0 0 0 / .6); }
+    dialog h2 { font-size: 17px; margin: 18px 0 10px; }
+    dialog .small { font-size: 12.5px; color: var(--quiet); }
+    dialog form { display: flex; gap: 10px; margin-top: 18px; }
+    #choose { border-color: var(--amber); }
+  </style>
+</head>
+<body>
+  <main id="loader">
+    <h1>GLASNOST</h1>
+    <p>An independent engine. Not affiliated with or endorsed by any publisher.</p>
+    <div id="work">
+      <progress id="bar" max="1" value="0" aria-labelledby="message"></progress>
+      <p id="message" role="status">Loading…</p>
+      <button id="retry" type="button" hidden>Try again</button>
+      <noscript><p>The game needs JavaScript and WebGL2.</p></noscript>
+    </div>
+  </main>
+  <footer id="about">
+    <a id="source" href="https://github.com/egeozcan/glasnost" target="_blank" rel="noopener">Source code</a>
+    (GPL-3.0-or-later) · <a href="licenses.txt" target="_blank" rel="noopener">Licences</a>
+  </footer>
+
+  <!-- The game's folder input: its Game folder button clicks this. -->
+  <input type="file" id="glasnost-folder" webkitdirectory multiple hidden>
+  <dialog id="own-files" aria-labelledby="own-files-title">
+    <h2 id="own-files-title">Use your own game files</h2>
+    <p>Glasnost comes with its own factions, art and maps, and you don't need anything else to play.</p>
+    <p>If you own Command &amp; Conquer: Yuri's Revenge, the engine can also read your installed copy.
+      Your files stay on your computer and are never uploaded.</p>
+    <p class="small">Your browser may ask whether to "upload" the folder. That only lets this page read it.
+      Reload the page to get the built-in game back.</p>
+    <p class="small">Glasnost is an independent, non-commercial open-source project. It is not affiliated with,
+      endorsed by or supported by Electronic Arts, and it includes none of their files.
+      Command &amp; Conquer and Yuri's Revenge are trademarks of Electronic Arts.</p>
+    <form method="dialog">
+      <button id="choose" value="choose">Choose folder</button>
+      <button value="cancel">Cancel</button>
+    </form>
+  </dialog>
+
+  <script type="module">
+    const $ = (id) => document.getElementById(id);
+    const data = document.body.dataset;
+    const megabytes = (n) => Math.round(n / 1e6);
+
+    /// Resolves once the client's `data-glasnost-<key>` satisfies `ok`.
+    const when = (key, ok) => new Promise((resolve) => {
+      const look = () => {
+        if (!data[key] || !ok(data[key])) return;
+        observer.disconnect();
+        resolve(data[key]);
+      };
+      const observer = new MutationObserver(look);
+      observer.observe(document.body, { attributes: true });
+      look();
+    });
+
+    // The first failure stays on the page: what follows from it, or was
+    // still under way, does not replace it.
+    let failed = false;
+    const say = (text) => {
+      if (!failed && $("message").textContent !== text) $("message").textContent = text;
+    };
+    const fail = (text) => {
+      say(text);
+      failed = true;
+      $("loader").hidden = false;
+      $("bar").hidden = true;
+      $("retry").hidden = false;
+    };
+    $("retry").onclick = () => location.reload();
+
+    async function get(url, options) {
+      const response = await fetch(url, options);
+      if (!response.ok) {
+        console.error(`${url}: ${response.status}`);
+        throw new Error(`the server answered ${response.status}`);
+      }
+      return response;
+    }
+
+    /// One archive of the pack. Its gzipped bytes are kept in the browser's
+    /// cache under a name that changes with them, so a return visit
+    /// downloads only what is new.
+    async function archive(entry, cache, received) {
+      const url = new URL(entry.file, document.baseURI).href;
+      const unpack = async (packed) => {
+        const stream = packed.stream().pipeThrough(new DecompressionStream("gzip"));
+        const file = new File([await new Response(stream).blob()], entry.name);
+        if (file.size !== entry.size) throw new Error(`${entry.file} is incomplete`);
+        return file;
+      };
+      try {
+        const kept = await cache?.match(url);
+        if (kept) {
+          const file = await unpack(await kept.blob());
+          received(entry.packed);
+          return file;
+        }
+      } catch (e) {
+        console.warn(`downloading ${entry.file} again:`, e);
+      }
+      const response = await get(url);
+      const counted = response.body.pipeThrough(new TransformStream({
+        transform(chunk, controller) {
+          received(chunk.byteLength);
+          controller.enqueue(chunk);
+        },
+      }));
+      const packed = await new Response(counted).blob();
+      const file = await unpack(packed);
+      // A full or refused cache costs only the next visit's download.
+      await cache?.put(url, new Response(packed)).catch((e) => console.warn("not kept:", e));
+      return file;
+    }
+
+    async function pack(entries) {
+      const cache = await globalThis.caches?.open("glasnost-pack").catch(() => null);
+      const total = entries.reduce((sum, e) => sum + e.packed, 0);
+      let done = 0;
+      const received = (bytes) => {
+        done += bytes;
+        $("bar").value = done / total;
+        say(`Loading the game: ${megabytes(done)} of ${megabytes(total)} MB`);
+      };
+      const files = await Promise.all(entries.map((e) => archive(e, cache, received)));
+      // Archives of earlier versions.
+      const current = new Set(entries.map((e) => new URL(e.file, document.baseURI).href));
+      for (const old of await cache?.keys().catch(() => []) ?? []) {
+        if (!current.has(old.url)) await cache.delete(old);
+      }
+      return files;
+    }
+
+    /// Starts the client. It reads its options from the address, where the
+    /// site always means the game.
+    async function client(version) {
+      const { default: init } = await import(`./client/${version}/glasnost_platform_web.js`);
+      const address = location.href;
+      const game = new URL(address);
+      game.searchParams.set("mode", "game");
+      history.replaceState(null, "", game);
+      await init();
+      history.replaceState(null, "", address);
+      await when("glasnostStatus", (s) => s !== "error");
+    }
+
+    // The Game folder button: say what is meant before the browser asks.
+    const input = $("glasnost-folder");
+    let agreed = false;
+    input.addEventListener("click", (e) => {
+      if (agreed) return;
+      e.preventDefault();
+      $("own-files").returnValue = "";
+      $("own-files").showModal();
+    });
+    $("own-files").addEventListener("close", () => document.querySelector("canvas")?.focus());
+    $("choose").addEventListener("click", () => {
+      agreed = true;
+      input.click();
+      agreed = false;
+    });
+
+    // The links leave with the first click or key in the game.
+    for (const kind of ["pointerdown", "keydown"]) {
+      document.addEventListener(kind, (e) => {
+        if (e.target instanceof HTMLCanvasElement) $("about").hidden = true;
+      }, { capture: true });
+    }
+    // Safari's pinch gestures would zoom the page past touch-action.
+    for (const kind of ["gesturestart", "gesturechange", "gestureend"]) {
+      document.addEventListener(kind, (e) => e.preventDefault(), { passive: false });
+    }
+
+    when("glasnostStatus", (s) => s === "error")
+      .then(() => fail(`The game could not run in this browser. It needs WebGL2. Details: ${data.glasnostDetail}`));
+    try {
+      const site = await (await get("site.json", { cache: "no-cache" })).json();
+      $("source").href += `/tree/${site.commit}`;
+      const [files] = await Promise.all([pack(site.pack), client(site.client)]);
+      say("Reading the rules and maps…");
+      // The pack goes in as a folder the player picked.
+      const picked = new DataTransfer();
+      for (const file of files) picked.items.add(file);
+      input.files = picked.files;
+      input.dispatchEvent(new Event("change"));
+      if (await when("glasnostMount", () => true) === "error") throw new Error("its files could not be read");
+      $("loader").hidden = true;
+      document.querySelector("canvas").focus();
+    } catch (e) {
+      console.error(e);
+      fail(`The game could not be loaded: ${e.message ?? e}`);
+    }
+  </script>
+</body>
+</html>

@@ -564,8 +564,12 @@ impl Client {
                 self.busy = true;
                 self.job = Some(Job::Prepare(vfs));
             }
-            Done::Mounted(Err(e)) => self.status = e,
+            Done::Mounted(Err(e)) => {
+                crate::status::publish_mount(None);
+                self.status = e;
+            }
             Done::Prepared(vfs, r) => {
+                crate::status::publish_mount(r.is_ok().then(|| vfs.archives().len()));
                 // Keep an existing install and its file references together
                 // if loading a replacement fails.
                 if r.is_ok() || self.install.is_none() {

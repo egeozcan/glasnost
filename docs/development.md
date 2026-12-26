@@ -598,4 +598,6 @@ The browser lane is described in [web.md](web.md).
   - WebGL2 on Chromium, Firefox and WebKit (WebKit non-blocking until it has run green);
   - optional WebGPU on Chromium.
 
+`.github/workflows/site.yml` builds the hosted site with our own free pack, tests it in Chromium and publishes it from `main` ([web.md](web.md), "Hosted site").
+
 CI uses synthetic data only.

@@ -8,6 +8,7 @@ mod canary;
 mod cite;
 mod deps;
 mod gate;
+mod site;
 mod stock_guard;
 mod web;
 mod workspace;
@@ -31,6 +32,9 @@ web build:
   web [--release] [--serve] [--port N]
                  build the wasm demo into dist/web (needs wasm-bindgen-cli at the
                  version in Cargo.lock) and optionally serve it on 127.0.0.1
+  site [--reuse-pack] [--serve] [--port N]
+                 build the hosted game into dist/site: the release web client and a
+                 freshly generated free pack (--reuse-pack keeps the last one)
 ";
 
 fn main() -> ExitCode {
@@ -49,6 +53,7 @@ fn main() -> ExitCode {
         "canary" => run_check("canary", canary::run),
         "gate" => gate::run_gate(),
         "web" => web::run(rest),
+        "site" => site::run(rest),
         "help" | "-h" | "--help" => {
             print!("{HELP}");
             Ok(())

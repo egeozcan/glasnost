@@ -56,6 +56,31 @@ Natively:
 cargo run --release -p glasnost-platform-native -- --game --game-dir DIR
 ```
 
+## Hosted site
+
+The hosted game is the release web client with our own [free pack](free-pack.md), so a visitor can play without choosing anything. `.github/workflows/site.yml` builds it, tests it and publishes it from `main` to GitHub Pages. Publishing needs Pages switched on once: repository **Settings → Pages → Source: GitHub Actions**, then a run of the workflow (**Actions → Site → Run workflow**, or the next push). Until then the workflow builds and tests only.
+
+```sh
+cargo xtask site --serve                # build dist/site and serve it on http://127.0.0.1:8000/
+cargo xtask site --reuse-pack --serve   # the same, with the pack of the last run
+```
+
+The command always generates the pack itself and takes no folder, so that nobody's game files can be published by mistake.
+
+| In `dist/site` | |
+|---|---|
+| `index.html` | the page, from `site/` |
+| `site.json` | the commit, the client's folder and the pack's archives |
+| `client/<hash>/` | the script and wasm of one build |
+| `pack/<hash>.bin` | the pack's archives, gzipped, each named after its contents |
+| `licenses.txt` | our licence and those of the font and the crates compiled in |
+
+The page downloads the archives, keeps them in the browser's cache (`glasnost-pack`) and hands them to the client through the same folder input that **Game folder** uses. A return visit downloads only archives that changed. The first visit takes about 47 MB, and GitHub Pages has a soft limit of 100 GB a month.
+
+The page names no other game. **Game folder** opens a notice first, which says which game's files the engine can read, that they stay on the computer, and that the project has no affiliation. The query parameters above work here too, except `mode`: the site is always the game. Network games need a `wss://` relay of your own (`?relay=`).
+
+`node web-tests/site.mjs` checks all of this in Chromium after `cargo xtask site`.
+
 ## Native demo
 
 ```sh

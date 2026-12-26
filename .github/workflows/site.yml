@@ -1,0 +1,111 @@
+# The hosted game (docs/web.md, "Hosted site"): the web client and our own
+# free pack, on GitHub Pages. Everything published is built here from this
+# repository; no game files take part.
+#
+# A pull request that touches the site builds and tests it. A push to main
+# also publishes it, once Pages is on: repository Settings > Pages > Source:
+# "GitHub Actions". Until then the publishing job is skipped.
+name: Site
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    paths:
+      - site/**
+      - web-tests/**
+      - xtask/**
+      - crates/app/**
+      - crates/freepack/**
+      - crates/platform-web/**
+      - crates/vfs/**
+      - Cargo.lock
+      - .github/workflows/site.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: site-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -D warnings
+
+jobs:
+  build:
+    name: build and test the hosted site
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      pages: read
+    outputs:
+      pages: ${{ steps.pages.outputs.source }}
+    steps:
+      - uses: actions/checkout@v5
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - name: Read the wasm-bindgen version from Cargo.lock
+        id: wbg
+        run: echo "version=$(grep -A1 '^name = "wasm-bindgen"$' Cargo.lock | sed -n 's/^version = "\(.*\)"$/\1/p')" >> "$GITHUB_OUTPUT"
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: wasm-bindgen@${{ steps.wbg.outputs.version }}
+      - run: cargo xtask site
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: web-tests/package-lock.json
+      - working-directory: web-tests
+        run: npm ci
+      - working-directory: web-tests
+        timeout-minutes: 15
+        run: npx playwright install --with-deps chromium
+      - working-directory: web-tests
+        timeout-minutes: 15
+        run: node site.mjs
+      - if: always()
+        uses: actions/upload-artifact@v5
+        with:
+          name: screenshot-site
+          path: web-tests/out
+          if-no-files-found: ignore
+      - name: See whether Pages publishes from Actions
+        id: pages
+        if: github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if source=$(gh api "repos/$GITHUB_REPOSITORY/pages" --jq .build_type 2>error.txt); then
+            echo "source=$source" >> "$GITHUB_OUTPUT"
+          elif grep -q 'HTTP 404' error.txt; then
+            source=off
+          else
+            cat error.txt
+            exit 1
+          fi
+          if [ "$source" != workflow ]; then
+            echo "::notice::Not published. Set Settings > Pages > Source to \"GitHub Actions\", then run this workflow again."
+          fi
+      - if: steps.pages.outputs.source == 'workflow'
+        uses: actions/upload-pages-artifact@v5
+        with:
+          path: dist/site
+
+  publish:
+    name: publish to GitHub Pages
+    needs: build
+    if: github.ref == 'refs/heads/main' && needs.build.outputs.pages == 'workflow'
+    runs-on: ubuntu-24.04
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v5
