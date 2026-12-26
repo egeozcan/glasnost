@@ -17,6 +17,9 @@ pub(super) struct Observer {
     pub following: bool,
     pub activity: Activity,
     pub sight: Option<Sight>,
+    // A defeat, resize or production update can replace a control before
+    // the pointer comes up. A release must still be over the same action.
+    pub pressed: Option<HudHit>,
     // Pressing a number with the pointer resting on the edge should
     // actually follow the player. A fresh pointer movement takes over.
     pub parked: Option<Point>,

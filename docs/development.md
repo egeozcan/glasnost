@@ -520,7 +520,9 @@ The overview opens with the entire map revealed. Rows use the match colours, inc
 
 The bars compare fielded units with the largest surviving force. Count healthy infantry, vehicles (including ships) and aircraft on the map. This excludes units still in production, inside transports or in garrisons. When space permits, the overview also shows each player's country and recent order so you can spot an attack before choosing whom to follow.
 
-The individual profile shows standing buildings, credits available for production (S-0416), power output and drain (S-0405), and the game's own built, killed and lost totals and running points (S-0414 claims 20–23). The score on the end screen can differ. The clock measures game time. Production shows each current item, progress, any hold or wait for funds, readiness and how many items are queued behind it. Use the page control when the lines do not all fit. The space below production lists up to five of the most common fielded unit types with their counts.
+The individual profile shows standing buildings, credits available for production (S-0416), power output and drain (S-0405), and the game's own built, killed and lost totals and running points (S-0414 claims 20–23). The clock counts game minutes of 900 ticks (S-0201 F1). The end screen uses active play time and final scores, so both can differ.
+
+Production shows each current item, progress, any hold or wait for funds, readiness and how many items are queued behind it. Use the page control when the lines do not all fit. The space below production lists up to five of the most common fielded unit types with their counts.
 
 Click a row or press **1**–**8**. The first profile opens with **Player** vision and follows the selected computer. Use the arrows beside **All players** to switch, carrying the vision setting across. **0** or **All players** returns to the unrestricted overview without changing the zoom. Use **Tab**, **Shift+Tab** and **Space** for keyboard navigation.
 

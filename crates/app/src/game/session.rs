@@ -1645,7 +1645,7 @@ impl Session {
             .unwrap_or_default();
         watch::WatchModel {
             zoom: self.zoom_panel(),
-            // spec: S-0414 Formulas (game time)
+            // spec: S-0201 F1 (900 ticks per game minute, at any speed)
             seconds: ticks_run(w) / glasnost_sim::deathmatch::SECOND,
             profile: self.watch_profile(units),
             houses,
@@ -2133,6 +2133,13 @@ impl Session {
         // spec: S-0111 claim 20 (pressing the left or right mouse button hides the tip and stops the wait)
         self.name_tip.button();
         self.press = Some((p, b));
+        let hit = self.hud_at(p);
+        if self.play.watching() {
+            self.observer.pressed = hit.filter(|h| {
+                !self.paused
+                    && (!matches!(h, HudHit::Watch(_)) || self.mods == Modifiers::default())
+            });
+        }
         // The pointer takes over from the keyboard.
         self.hud_focus.shown = false;
         self.pause_focus.shown = false;
@@ -2140,14 +2147,14 @@ impl Session {
         self.radar_drag = false;
         if b == Button::Left
             && !self.paused
-            && self.hud_at(p) == Some(HudHit::Radar)
+            && hit == Some(HudHit::Radar)
             && self.play.radar_aims().is_none()
             && let Some(cell) = self.radar_cell(p, false)
         {
             self.radar_drag = true;
             self.centre_on_cell(cell);
         }
-        let on_map = self.hud_at(p) == Some(HudHit::Map);
+        let on_map = hit == Some(HudHit::Map);
         // spec: S-0111 claim 20 (Blocked: a left or right button pressed over the battlefield view is held; a held middle button does not block; r49: in the route mode a held right button blocks as outside it)
         self.view_button_held = on_map && matches!(b, Button::Left | Button::Right);
         if on_map {
@@ -2326,6 +2333,10 @@ impl Session {
                 None => SessionEvent::None,
             };
         }
+        let hit = self.hud_at(start);
+        if self.play.watching() && self.observer.pressed.take() != hit {
+            return SessionEvent::None;
+        }
         let dragged = drag.is_some_and(|d| d.active) && b == Button::Left;
         let scrolled = right.is_some_and(|r| r.scrolling) && b == Button::Right;
         let pressed = self.route.pressed.take();
@@ -2351,7 +2362,7 @@ impl Session {
         {
             self.route.point = None;
         }
-        match self.hud_at(start) {
+        match hit {
             // spec: S-0214 claim 27 (a scroll drag's release neither clears the selection, nor cancels a targeting mode, nor gives an order)
             // spec: S-0411 claim 10 (a classified right drag and release keep placement mode and the ready item: no cancellation, no refund)
             Some(HudHit::Map) if scrolled => {}
@@ -2430,7 +2441,9 @@ impl Session {
             Some(HudHit::Scroll(d)) if self.hud_at(p) == Some(HudHit::Scroll(d)) => {
                 self.hud_hit(HudHit::Scroll(d), b, false);
             }
-            Some(hit @ HudHit::Watch(_)) if !outside && self.hud_at(p) == Some(hit) => {
+            Some(hit @ HudHit::Watch(_))
+                if !outside && mods == Modifiers::default() && self.hud_at(p) == Some(hit) =>
+            {
                 self.hud_hit(hit, b, false)
             }
             Some(hit @ HudHit::Overdrive(_)) if self.hud_at(p) == Some(hit) => {
@@ -2516,6 +2529,8 @@ impl Session {
     fn hud_hit(&mut self, hit: HudHit, b: Button, shift: bool) {
         if self.play.watching() && hit != HudHit::Options {
             if b == Button::Left
+                && !shift
+                && self.mods == Modifiers::default()
                 && let HudHit::Watch(action) = hit
             {
                 self.watch_action(action, None);
@@ -3182,6 +3197,9 @@ impl Session {
         }
         if !self.menu_allowed() {
             return false;
+        }
+        if self.play.watching() {
+            self.abandon_press();
         }
         // spec: S-0213 claim 16h, End of route mode (in our engine route mode ends, with the commit, when the options menu is opened while it is on)
         self.route_key(false);

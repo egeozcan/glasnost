@@ -683,6 +683,81 @@ fn a_defeated_subject_leaves_no_profile_even_during_a_gesture() {
     assert!(session(&c).watch_model().profile.is_none());
 }
 
+// spec: S-0414 claim 11 (a surrendered house is defeated).
+// design: watch mode. A button can disappear with the player. Releasing
+// over the same pixel must not press the row which took its place.
+#[test]
+fn watch_a_held_control_does_not_follow_the_replacement_row() {
+    use glasnost_ui::watch::Action;
+    let mut c = client((640, 480), 100);
+    start_watch(&mut c);
+    let ps = players(session(&c));
+    key(&mut c, Key::Char('2'));
+    let _ = c.frame();
+    let p = session(&c)
+        .hud_targets()
+        .rect_of(&HudHit::Watch(Action::Follow))
+        .unwrap()
+        .centre();
+    c.pointer_down(Button::Left, p);
+    let s = session_mut(&mut c);
+    while glasnost_sim::orders::blocked(s.play.world()) {
+        s.step();
+    }
+    assert!(s.play.game.issue(ps[1], Order::Surrender));
+    for _ in 0..100 {
+        s.step();
+        if s.watch_model().profile.is_none() {
+            break;
+        }
+    }
+    let _ = c.frame();
+    assert_eq!(
+        session(&c).hud_targets().hit(p),
+        Some(HudHit::Watch(Action::Profile(ps[0])))
+    );
+    c.pointer_up(Button::Left, p, Modifiers::default());
+    assert!(session(&c).watch_model().profile.is_none());
+}
+
+#[test]
+fn watch_a_modifier_does_not_activate_a_sidebar_control() {
+    use glasnost_ui::watch::Action;
+    let mut c = client((640, 480), 100);
+    start_watch(&mut c);
+    let first = HudHit::Watch(Action::Profile(players(session(&c))[0]));
+    let ctrl = Modifiers {
+        force_fire: true,
+        ..Default::default()
+    };
+    let p = session(&c).hud_targets().rect_of(&first).unwrap().centre();
+    for (down, up) in [
+        (ctrl, ctrl),
+        (ctrl, Modifiers::default()),
+        (Modifiers::default(), ctrl),
+    ] {
+        c.modifiers(down);
+        c.pointer_down(Button::Left, p);
+        c.modifiers(up);
+        c.pointer_up(Button::Left, p, up);
+        assert!(session(&c).watch_model().profile.is_none());
+    }
+    c.modifiers(Modifiers::default());
+    for _ in 0..12 {
+        key(&mut c, Key::Tab);
+        if session(&c).sidebar_focus() == Some(first) {
+            break;
+        }
+    }
+    assert_eq!(session(&c).sidebar_focus(), Some(first));
+    c.modifiers(ctrl);
+    key(&mut c, Key::Space);
+    assert!(session(&c).watch_model().profile.is_none());
+    c.modifiers(Modifiers::default());
+    key(&mut c, Key::Space);
+    assert!(profile(&c).following);
+}
+
 // design: watch mode. Open a row, follow or release the camera, cycle
 // perspectives and leave the profile without a pointer or a shortcut.
 #[test]

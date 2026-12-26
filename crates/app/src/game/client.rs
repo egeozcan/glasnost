@@ -1308,6 +1308,7 @@ impl Client {
                 let m = self.mods;
                 if m.force_move
                     || m.force_fire
+                    || m.attack_move_mode
                     || self.group_held
                     || (m.force_select && k != Key::Char('+'))
                 {
