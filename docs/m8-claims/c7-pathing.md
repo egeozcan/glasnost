@@ -260,3 +260,253 @@ Base: origin/main 91e0a5b (with A6b), built in this worktree detached; branch: t
 - *Layer-on sweeps 1 to 16* (`GLASNOST_PLAY_FIXES=1`): all three pass and print the same lines on base and branch (smallest minimum 0 for M6c, 2 for M7a, drain minimum 3 for M7b; vehicles seized min 27 median 173, crates picked up min 10 median 20): the hold changes none of the sweeps' printed figures.
 - *Quick lane, layer on* (seeds 7 to 14, maps 0, 2 and 8, sides 0 and 2 and sides 1 and 2, `GLASNOST_AI_QUICK=1 GLASNOST_AI_TEMPO=1`, 48 games), branch against part 5's layer (be378c8; A6b does not reach the AI houses): 47 games are identical tick for tick and one ends 90 ticks sooner (seed 7, sides 1 and 2, map 0: 50 046 → 49 956), all 48 with the same winner. Median 47 533 and mean 53 129 against 47 533 and 53 130; army give-ups 11 582 against 11 611; yields 2 against 5. The hold leaves real games almost alone and clears the passages the scenarios build.
 - *Quick lane, layer off* (the same 48 games, branch against the rebased base): every game ends at the same tick with the same winner and prints the same tempo lines (income, unit-ticks, give-ups, searches); median 45 600 on both.
+
+## Part 7. Ship placement, walking and collisions
+
+The reports concerned ships on dry ground, uneven or missing walk cycles
+and harvesters overlapping on a field. No save or map accompanied the
+reports. These cases isolate ways to produce each symptom on synthetic
+data. The three new switches default to the reference behaviour. The
+client's *Pathing and other fixes* layer turns them off. The other
+switches used here are listed in [the layer ledger](c7-play-fixes.md).
+
+### Water and space at placement
+
+With `unchecked_unit_placement` off, a base vehicle uses the same
+candidate checks as a starting purchase. The base cell is still tried
+first without a random draw. Check the starting unit's movement class
+and terrain restriction at each candidate. Infantry can share different
+standing positions. Vehicles need a free cell, including reservations
+for units on their way there. Continue the search when a candidate
+fails. Failed purchases return their cost.
+
+A ship also needs suitable water. A naval yard needs water under its
+full foundation. A dry vehicle factory cannot release a ship. A yard
+checks its direct exit and any alternative it searches for. If no exit
+fits, the normal failed release cancels the item with a refund and
+advances the queue (S-0404 claim 7). A ship can use the water beneath
+a bridge, never the deck.
+A water-with-beach movement zone can use passable beach cells.
+
+Magnetic lift can still carry a ship over dry ground. On release the
+landing test uses the ship's movement requirements. A fall onto dry
+land therefore uses the normal blocked impact. A ship dropped back
+onto open water can recover (S-0607 claims 15, 17 and 18).
+
+Losing a host can also place a vehicle directly in an occupied cell.
+The host may have moved on from a position already reserved by another
+vehicle. Discount only the departing host's own marks and check the
+released vehicle's terrain. If necessary try the eight neighbouring
+cells, starting in the host's direction. With no safe exit the usual
+failed-release removal applies (S-0614 claims 15 and 23).
+
+The test uses the locomotor, movement zone and speed class. A naval
+production flag alone also covers amphibious transports. Normal movement
+still checks the surface even when another rule would allow entry.
+See S-0009 claim 46, S-0404 claim 13, S-0406 claim 3, S-0209 claims 1
+and 5 and S-0211 claims 10 and 12.
+
+The AI also has a separate route to dry land. Its teleport tactic chooses
+a land destination. An armed ship used to count toward the minimum group
+and travel with that group. The AI now excludes a source block containing
+a water-bound vehicle on both targeting decisions, even if the ship moved
+in between them. This applies to both rulesets. The superweapon itself,
+human orders, protection of ships and authored map objects keep their
+existing rules (S-0513 claims 4, 34 and 38).
+
+### Walks spanning multiple steps
+
+A walker can still be in stride while selecting its next step. The
+animation reads the walking target, movement and existing speed fraction.
+It can continue over the selection tick without starting a walk before
+the first step. Other gameplay that depends on displacement still uses
+displacement. A jumpjet's vertical flight counts as movement. A worker
+with a master and an exactly full positive capacity uses its carry cycle
+ahead of swimming or panic (S-0107 claims 7, 8 and 10, S-0208 claim 6,
+S-0402 claims 14 and 26, S-0502 claim 20).
+
+When the stored path runs out, the speed fraction can fall to zero on
+arrival. With `walk_cycle_restarts_on_repath` off, preserve an existing
+stride on that arrival and the immediate choice of a new target. This
+uses the arrival tick already in the walking state. A stop, failed search
+or longer wait ends the continuation. Neither the speed fraction nor
+the number of movement steps is changed.
+
+### Paths between reserved positions
+
+Two curves or diagonals can cross even when every reservation is
+different. With `crossing_tracks_unchecked` off, a unit checks its
+proposed step against the remaining motion of nearby units on its layer.
+A committed step has priority. The search uses the cell lists and the
+current positions, drive tracks, hover headings and walking targets.
+No extra reservations, saved fields or cleanup on death are needed.
+
+The clearance check allows 64 leptons per vehicle and 32 per walker.
+For an ordinary drive track we sample every third point, with the current
+position and endpoint included. The test visits every first direction
+and every possible following direction, including no following step.
+Every interval is shorter than 14 leptons and every point lies within
+one cell per axis of the first step. The check allows another 24 leptons
+per vehicle for the intervening arc. It samples hover headings at most
+28 leptons apart per axis and walking steps at most 10, with another
+8 leptons of allowance per walker. These are local movement checks.
+A sprite can extend beyond the space reserved by its unit, particularly
+in an isometric projection.
+
+A driver can take the first straight step of an obstructed turn. A
+walker can try the other free side positions without another draw.
+Stationary infantry matter because an occupied position can lie between
+a walker and a different free position. If the direct approaches are
+blocked by a standing unit, a walker on a move order can take a short
+step inside its own cell. Both legs must be clear. Only the local
+position is reserved. The next step stays on the path and the walker
+checks it again when it gets there. If two units already occupy the
+same point, one can leave first and the other waits for clearance.
+
+A hover can turn away from its planned line or coast after it has
+cleared its heading point. Check its actual displacement before
+releasing the current mark. A hover stopped off centre can start
+within the sampling allowance. It may back away while its distance
+from the stationary neighbour increases (S-0503 claims 4, 6, 7 and 13).
+
+A tank can spend several ticks turning into a bunker after the last
+foundation check. Another driver can reserve the door in that time.
+Before starting the special entry track, check the door and the path
+again, discounting the tank's own reservation. Wait for passing traffic.
+If a unit has stopped on the foundation, repeat the clearing stage to
+request that it move away (S-0606 claim 6, S1 and T1).
+
+After the normal blockage delay, a walker or a driver near infantry
+checks the first step of a detour, including any shortcut. Treat a
+stationary friendly obstacle along the detour as blocked. On later
+diagonals, a vehicle checks the two cells flanking the shared corner.
+Otherwise a tank can alternate between two open cells while trying to
+pass the same pair of soldiers. Existing scatter and close-enough rules
+still apply to direct obstructions. Entry, unloading and intentional crushing
+keep their exceptions. A waiting unit leaves crates in place until it
+commits to the step. See S-0207 claims 7 and 15, S-0208 claims 3 and
+4, S-0209 claims 1, 8 and 10, S-0212 claims 15, 19 and 22, S-0503
+claims 5 and 12 and S-0520 claim 6.
+
+Two last-step failures can leave a moving blocker in place indefinitely.
+Both require a failed fresh search within one cell, an ordinary cell
+order and the driving close-enough test. A guard sent aside by scatter
+loses its movement point and cannot reinstall it while on guard. Clear
+the stale order too. When two stalled friendly drivers want each
+other's cells, the higher-numbered one uses the existing yield and
+resumes the exchange once the other has passed. If there is no refuge,
+it can settle nearby after the first hold. Keep the usual retry for
+contacts, queued approaches, attack targets and units already giving
+way (S-0207 claims 15, 30 and 31, S-0212 claims 22 and 23).
+
+### Reproducing the checks
+
+- `cargo test --locked -p glasnost-sim --test naval_placement --test claims_s0009` covers the starting search, yard, occupied or reserved exits, bridge, shore and amphibious cases.
+- `cargo test --locked -p glasnost-sim --test claims_s0614 --test claims_s0503` covers release with incoming reservations, release onto a changed surface, coasting and reversing.
+- `cargo test --locked -p glasnost-sim --test claims_s0606 bunker_entry` checks passing traffic, a stopped unit and entry from the door's own cell.
+- `cargo test --locked -p glasnost-sim --test claims_s0607 a_ship_can_be_lifted` checks a ship dropped over land and over water.
+- `cargo test --locked -p glasnost-ai --test ai --test ai_sw` covers starting fleets, refunds and both stages of the AI teleport decision.
+- `cargo test --locked --release -p glasnost-ai --test skirmish -- --ignored builds_a_navy ships_stay` checks the yard foundation and ship positions throughout a naval replay. Movement, combat and sinking must all occur.
+- `cargo test --locked -p glasnost-sim --test claims_s0107 --test claims_s0208 --test claims_s0502` checks the sequence clocks and transitions, short and long marches, vertical takeoff and slow and fast walkers.
+- `cargo test --locked -p glasnost-sim --test pathing_c7p4 --test pathing_c7p7` checks the earlier pathing scenarios alongside actual separation, completion of orders, repeated deliveries and a save taken during a crossing.
+- `cargo test --locked -p glasnost-sim --test claims_s0520 waiting_for_a_crossing` checks that the waiting walker leaves a crate alone until it commits to entering that cell.
+- `cargo test --release --locked -p glasnost-sim --test pathing_c7p7 -- --ignored --nocapture` runs the full synthetic comparison, hover crossings and formation sweeps.
+- `ROUNDS=3 cargo test --release --locked -p glasnost-sim --test pathing_c7p4 cost -- --ignored --nocapture` measures tick times. The last column switches off just the additional clearance checks.
+- With `GLASNOST_GAME_DIR` set locally, `cargo test --release --locked -p glasnost-tools --test movement_lane -- --ignored --nocapture` decodes the available infantry sequences and checks walks, flights and teleports in eight directions on an empty test map. It prints aggregate counts only.
+- With the same local setup, `cargo test --release --locked -p glasnost-app --test r6_render_lane note_39 -- --ignored --nocapture` checks vehicles with sprites or multiframe voxel bodies in the live renderer. It looks for a clear eight-cell route on the right terrain for each vehicle. The captures stay in the local lane.
+- With the same local setup, select skirmish maps by index in the install's map list. The local sample used `GLASNOST_MOVEMENT_MAPS=87,0,9,30,3,8,7,18,4,5,84,201 cargo test --release --locked -p glasnost-tools --lib starting_terrain_and_ai_fleets -- --ignored --nocapture`. The test checks eight starts per map and follows each of three AI matchups for up to 40,000 ticks. Use a smaller selection for a quicker check.
+
+### Results, part 7
+
+Before adding the terrain check for land units, seven tracked vehicles
+and 30 infantry started on impassable rock in 96 starts across 12 maps.
+With the check, all 1,056 vehicles and 1,824 infantry started on terrain
+they could enter. The roster sizes were unchanged.
+
+The map survey found 207 ship placements written into 22 local maps.
+All their coordinates were on water. These are source placements.
+Skirmish setup can remove map objects before the first tick.
+
+In 36 local AI games across 12 maps and three faction pairings, the
+survey tracked 303 ships and 56 naval yards over 1,123,576 simulation
+ticks. No ship started or appeared from a factory on dry ground. Eight
+ships crossed dry cells in flight. All were under magnetic lift for
+all 2,022 such ticks and were removed on impact. Every cell under each
+yard's foundation was water at placement.
+
+In a separate trace of these matches, 13 vehicle pairs came within
+half a cell on the same layer. Four pairs involved a vehicle under
+magnetic lift near the surface. The other nine involved an enemy that
+could crush the other vehicle. Seven of those crushers had that vehicle
+as their destination. The trace excluded lifted or dropped vehicles
+more than half a cell above the ground.
+
+The vehicle sweep runs all 26 pathing scenarios on seeds 7 through 20
+with only `crossing_tracks_unchecked` changed. The other play fixes are
+enabled in both runs. Count two live vehicles on the same layer once
+per tick. A close approach means their centres are less than half a
+cell apart. A shared cell is counted separately.
+
+| Synthetic observation | Before | With clearance |
+|---|---:|---:|
+| Runs with a close approach, out of 364 | 251 | 0 |
+| Vehicle pairs sharing a cell, summed over ticks | 9,261 | 0 |
+| Harvesting runs with a close approach, out of 28 | 27 | 0 |
+| Harvester pairs sharing a cell, summed over ticks | 810 | 0 |
+
+Some deliveries take longer when a harvester waits its turn. For the
+two four-harvester scenes, six runs were one load behind at tick 3,000.
+All 28 had delivered the full field by tick 6,000. The last delivery
+took 98 ticks longer on average.
+
+Additional synthetic checks covered walkers alone through a one-cell gap
+and mixed groups through a two-cell gap. All 384 groups finished their
+orders without breaking separation. A unit can still settle nearby or
+scatter after arrival. All 224 groups of 16 finished inside the test
+radius. Four of 96 groups of 24 and seven of 64 groups of 32 finished
+with one unit a cell beyond that radius. All 684 hover crossings finished
+with clearance. Before the clearance check, 127 came too close.
+
+The additional work depends on congestion. Comparing the fastest of
+three local timing runs per scenario, both harvesting scenes were
+within 1% of their time per tick without clearance. The mixed and
+infantry gaps took about 7% and 11% longer. These are elapsed times
+on a shared machine and vary with the run.
+
+The sequence tests exercise the clocks and interruption rules for all
+42 sequence types. The local check covered 1,253 nonempty entries across
+41 sequence types. All 64 infantry sheets with walk data had changing
+walk frames in every direction. Of the 60 foot types, 59 had art
+and could be marched in all eight directions, including one on water.
+All 472 marches showed a complete cycle without a stand
+frame breaking the stride. The remaining foot type was unavailable to
+build or start with and had no art or sequences. Both jumpjet types
+reached the target and showed changing fly and hover frames on all 16
+flights. The three teleporting types arrived on all 24 jumps.
+
+In an 18-cell straight march over dry ground, 58 walkers with art used
+to return to standing at the 17 intermediate cells, for 986 interruptions.
+Five never showed their full cycle. The same test now records zero
+such interruptions and zero incomplete cycles. Both runs exclude the
+initial stationary tick before the first physical step.
+
+Other actions were checked separately. Seven firing, getting up,
+cheering and parachute entries referred outside the body half of a sheet.
+Five death entries included empty frames. Nine multiframe entries had
+fewer than two distinct body images in at least one direction, including
+one jumpjet's crawl. These counts can overlap. No game images or
+sequence entries were replaced.
+
+The local survey found art for 78 out of 82 vehicle types and 11 out of
+12 aircraft types. The five missing entries had no owning country in
+the resolved rules. It checked motion for 110 vehicle parts and 11
+aircraft parts. Two vehicle bodies, one turret and one aircraft body had
+changing transforms. A separate live render test checked the two vehicle bodies
+and three sprite vehicles on clear routes. It counted only ticks with
+horizontal movement. Both jumping vehicles showed two distinct body
+images. The ground vehicle showed six and the two ships showed 17 and
+six. The turret uses a separate action counter
+(S-0105 claim 16). The client currently keeps the aircraft body at
+frame zero while changing its flight attitude. The timing for an
+aircraft with animated body parts is an
+[open question](../../spec/requests/Q-3490-aircraft-body-animation.md).

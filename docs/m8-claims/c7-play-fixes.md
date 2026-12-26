@@ -912,3 +912,27 @@ What changed for the play-fixes position: only what changed for the reference ru
 given its own destination again, by a person repeating a move order, by the own AI, or by a
 scatter, no longer waits out a retry delay before it searches. Intake 122 leaves the layer file
 unchanged.
+
+## Part 7. Visible movement and placement problems
+
+A play report showed two ships on dry ground, overlapping harvesters and
+walk cycles that stuttered or stopped. The new synthetic cases exercise
+both positions of the relevant switches. The following additions are
+specific to the optional layer. Reference defaults stay on.
+
+| Switch turned off | Reason for admission | Check |
+|---|---|---|
+| `starting_infantry_share_centre` | S-0009 claim 46. Starting soldiers can occupy the same centre. Search for a free position. | `claims_s0009` |
+| `walker_overshoot`, `slow_walker_stall` | S-0208 claims 6 and 14. End a step on its target when it would overshoot and oscillate. Advance a walker whose entire step rounds away. | `claims_s0208::play_fixes_finish_both_a_rounded_step_and_an_overshoot` |
+| `unchecked_substitute` | S-0107 claim 7. A missing or empty substitute such as panic or swim can leave the unit displaying one frame. Keep the requested sequence. | `claims_s0107::an_empty_panic_or_swim_cycle_keeps_the_stride` |
+| `hover_needs_nonzero_start` | S-0107 claim 7. Hover may use frame zero when the sequence contains frames. | `claims_s0502` |
+| `infantry_facing_sector_skew`, `repeat_direction_snap` | S-0107 claims 3 and 9. Use the nearest of eight directions. A completed loop must allow later turns to stick. | App live-view boundary and frame tests, `claims_s0107::a_loop_can_turn_after_its_first_completion` |
+| `walk_cycle_restarts_on_repath` | C7 part 7. A walk longer than the stored path briefly returns to stand on refill. | `claims_s0107::march_across_a_path_refill` |
+| `unchecked_unit_placement` | C7 part 7. Two base vehicles can start at one point and units can start on impassable terrain. A ship or yard can use a dry cell. | `claims_s0009`, `naval_placement`, AI starting fleet and skirmish tests |
+| `crossing_tracks_unchecked` | C7 part 7. Paths can intersect between reservations. A bunker door can be claimed during the entry turn. Detours can circle a blocked corner or leave a pair waiting to exchange cells. | `pathing_c7p7`, `claims_s0606` |
+
+The [part 7 pathing notes](c7-pathing.md#part-7-ship-placement-walking-and-collisions)
+describe the three cases covered by our own pathing design, the AI's
+two teleport decisions and the animation fixes common to both rulesets.
+The layer adds no new persisted movement state. Its rules hash changes
+as usual. Replays and saves still require matching rules.
