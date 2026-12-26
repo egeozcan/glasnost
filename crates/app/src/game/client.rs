@@ -1000,6 +1000,12 @@ impl Client {
     pub fn touch(&mut self, phase: touch::Phase, id: u64, p: Point, now_ms: i64, mods: Modifiers) {
         if phase == touch::Phase::Start {
             self.gesture();
+            if self.shell.screen == Screen::Game
+                && let Some(s) = self.session.as_mut()
+                && s.play.watching()
+            {
+                s.start_watch_touch(p, mods);
+            }
         }
         let (region, pitch) = match (&self.shell.screen, self.session.as_ref()) {
             (Screen::Game, Some(s)) if !s.paused => (
@@ -1027,6 +1033,15 @@ impl Client {
             Some(Gesture::Rows(n)) if self.picker_scrolls() => self.picker_rows(n),
             Some(Gesture::Rows(n)) => self.wheel_rows(n),
             Some(Gesture::Click(b, at)) => {
+                if b == Button::Left
+                    && self.shell.screen == Screen::Game
+                    && let Some(s) = self.session.as_mut()
+                    && s.play.watching()
+                    && !s.watch_tap_matches(at)
+                {
+                    self.pointer_left();
+                    return;
+                }
                 self.pointer_moved(at);
                 self.pointer_down(b, at);
                 self.pointer_up(b, at, mods);

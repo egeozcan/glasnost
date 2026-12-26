@@ -1310,6 +1310,7 @@ impl Session {
     /// Sets the view centre, limited by S-0101 F5. The depth reference
     /// does not change (S-0102 F1: one C for the whole game).
     pub fn set_centre(&mut self, requested: (i32, i32)) {
+        self.zoom.carry = (0, 0);
         let f = self.loaded.map.footprint;
         let size = self.view_size();
         // spec: S-0101 claim 8 (every request is limited by F5; the stored centre is the limited one)
@@ -1325,13 +1326,22 @@ impl Session {
     pub fn scroll(&mut self, d: (i32, i32)) {
         if d != (0, 0) {
             self.release_camera();
-            let d = self.map_grid().pan(d);
+            let mut carry = self.zoom.carry;
+            let d = self.map_grid().pan(d, &mut carry);
             // design: render (#153) (a request beyond the 32-bit range is the nearest one; F5 limits it as any other)
             let c = (
                 self.centre.0.saturating_add(d.0),
                 self.centre.1.saturating_add(d.1),
             );
             self.set_centre(c);
+            // Discard any fraction pushing into a blocked edge, keeping
+            // motion along the other axis independent of that limit.
+            if self.centre.0 == c.0 {
+                self.zoom.carry.0 = carry.0;
+            }
+            if self.centre.1 == c.1 {
+                self.zoom.carry.1 = carry.1;
+            }
         }
     }
 
@@ -2067,6 +2077,8 @@ impl Session {
         // spec: S-0214 claim 34 (f) (with either host, the window losing the input focus while a press is held abandons it, as in (e); the next press starts afresh)
         if self.battlefield_press().is_some() || self.play.watching() {
             self.press = None;
+            self.observer.pressed = None;
+            self.observer.touched = None;
             self.drag = None;
             self.right = None;
             self.view_button_held = false;
@@ -2135,10 +2147,7 @@ impl Session {
         self.press = Some((p, b));
         let hit = self.hud_at(p);
         if self.play.watching() {
-            self.observer.pressed = hit.filter(|h| {
-                !self.paused
-                    && (!matches!(h, HudHit::Watch(_)) || self.mods == Modifiers::default())
-            });
+            self.observer.pressed = self.watch_press_target(hit, self.mods);
         }
         // The pointer takes over from the keyboard.
         self.hud_focus.shown = false;

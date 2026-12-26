@@ -688,6 +688,12 @@ fn a_defeated_subject_leaves_no_profile_even_during_a_gesture() {
 // over the same pixel must not press the row which took its place.
 #[test]
 fn watch_a_held_control_does_not_follow_the_replacement_row() {
+    hold_control_over_defeat(false);
+    hold_control_over_defeat(true);
+}
+
+fn hold_control_over_defeat(touch: bool) {
+    use super::super::touch::Phase;
     use glasnost_ui::watch::Action;
     let mut c = client((640, 480), 100);
     start_watch(&mut c);
@@ -699,7 +705,11 @@ fn watch_a_held_control_does_not_follow_the_replacement_row() {
         .rect_of(&HudHit::Watch(Action::Follow))
         .unwrap()
         .centre();
-    c.pointer_down(Button::Left, p);
+    if touch {
+        c.touch(Phase::Start, 1, p, 0, Modifiers::default());
+    } else {
+        c.pointer_down(Button::Left, p);
+    }
     let s = session_mut(&mut c);
     while glasnost_sim::orders::blocked(s.play.world()) {
         s.step();
@@ -716,12 +726,17 @@ fn watch_a_held_control_does_not_follow_the_replacement_row() {
         session(&c).hud_targets().hit(p),
         Some(HudHit::Watch(Action::Profile(ps[0])))
     );
-    c.pointer_up(Button::Left, p, Modifiers::default());
+    if touch {
+        c.touch(Phase::End, 1, p, 500, Modifiers::default());
+    } else {
+        c.pointer_up(Button::Left, p, Modifiers::default());
+    }
     assert!(session(&c).watch_model().profile.is_none());
 }
 
 #[test]
 fn watch_a_modifier_does_not_activate_a_sidebar_control() {
+    use super::super::touch::Phase;
     use glasnost_ui::watch::Action;
     let mut c = client((640, 480), 100);
     start_watch(&mut c);
@@ -743,6 +758,9 @@ fn watch_a_modifier_does_not_activate_a_sidebar_control() {
         assert!(session(&c).watch_model().profile.is_none());
     }
     c.modifiers(Modifiers::default());
+    c.touch(Phase::Start, 1, p, 0, ctrl);
+    c.touch(Phase::End, 1, p, 20, Modifiers::default());
+    assert!(session(&c).watch_model().profile.is_none());
     for _ in 0..12 {
         key(&mut c, Key::Tab);
         if session(&c).sidebar_focus() == Some(first) {
@@ -914,6 +932,41 @@ fn watch_losing_sight_clears_a_stationary_inspector() {
     c.pointer_up(Button::Right, q, Modifiers::default());
 }
 
+// design: watch mode. One-pixel steps must pan the same distance as
+// a coalesced swipe, including the first movement beyond touch slop.
+#[test]
+fn watch_pan_distance_does_not_depend_on_the_input_rate() {
+    use super::super::touch::Phase;
+    let mut c = client((968, 600), 100);
+    start_watch(&mut c);
+    while glasnost_sim::orders::blocked(session(&c).play.world()) {
+        session_mut(&mut c).step();
+    }
+    key(&mut c, Key::Char('-'));
+    let s = session_mut(&mut c);
+    let f = s.loaded.map.footprint;
+    let (x, y, w, h) = glasnost_render::projection::local_area_rect(f.width, f.local);
+    let start = (x + w / 2, y + h / 2);
+    s.set_centre(start);
+    c.pointer_moved(Point::new(340, 310));
+    c.pixel_wheel((-100.0, 100.0));
+    let expected = session(&c).centre();
+    assert_eq!(expected, (start.0 + 125, start.1 - 125));
+    session_mut(&mut c).set_centre(start);
+    for _ in 0..100 {
+        c.pixel_wheel((-1.0, 1.0));
+    }
+    assert_eq!(session(&c).centre(), expected);
+    session_mut(&mut c).set_centre(start);
+    let at = |i| Point::new(440 - i, 280 + i);
+    c.touch(Phase::Start, 1, at(0), 0, Modifiers::default());
+    for i in 1..=100 {
+        c.touch(Phase::Move, 1, at(i), i64::from(i), Modifiers::default());
+    }
+    c.touch(Phase::End, 1, at(100), 110, Modifiers::default());
+    assert_eq!(session(&c).centre(), expected);
+}
+
 // design: watch mode. A tap and a one-finger pan pass through the same
 // client paths as ordinary touch play. The pan retains the profile.
 #[test]
@@ -949,6 +1002,23 @@ fn watch_taps_switch_players_and_touch_pans_release_follow() {
     assert!(!profile(&c).following);
     assert_eq!(profile(&c).vision, Vision::Fog);
     tap(&mut c, Action::Follow, 1000);
+    assert!(profile(&c).following);
+    // A held tap belongs to the original player, even if the new
+    // profile also has Follow at that position.
+    let follow = session(&c)
+        .hud_targets()
+        .rect_of(&HudHit::Watch(Action::Follow))
+        .unwrap();
+    let p = c.ui_scale().rect(follow).centre();
+    c.touch(Phase::Start, 1, p, 1100, Modifiers::default());
+    key(&mut c, Key::Char('1'));
+    c.touch(Phase::End, 1, p, 1200, Modifiers::default());
+    assert_ne!(profile(&c).house, other);
+    assert!(profile(&c).following);
+    c.touch(Phase::Start, 1, p, 1300, Modifiers::default());
+    c.focus(false);
+    c.focus(true);
+    c.touch(Phase::End, 1, p, 1400, Modifiers::default());
     assert!(profile(&c).following);
     assert!(session(&c).play.game.replay().orders.is_empty());
 }

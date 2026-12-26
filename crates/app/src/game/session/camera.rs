@@ -10,6 +10,9 @@ const MAX_PIXELS: i64 = 12_000_000;
 pub(super) struct Zoom {
     percent: i32,
     side: i32,
+    /// Fractions of world pixels left after a scroll, in display-width
+    /// and display-height units respectively.
+    pub carry: (i32, i32),
 }
 
 impl Default for Zoom {
@@ -17,6 +20,7 @@ impl Default for Zoom {
         Self {
             percent: 100,
             side: 8192,
+            carry: (0, 0),
         }
     }
 }
@@ -92,14 +96,21 @@ impl Grid {
         (d.x + sample(x, r.w, d.w), d.y + sample(y, r.h, d.h))
     }
 
-    pub(super) fn pan(self, delta: (i32, i32)) -> (i32, i32) {
+    /// A hundred one-pixel events move as far as one hundred-pixel
+    /// event. Keep the rounding error until the camera is repositioned.
+    pub(super) fn pan(self, delta: (i32, i32), carry: &mut (i32, i32)) -> (i32, i32) {
         let (d, r) = (self.display, self.raster);
-        let axis = |px: i32, from: i32, to: i32| {
-            let n = i64::from(px) * i64::from(to);
-            ((n + n.signum() * i64::from(from / 2)) / i64::from(from.max(1)))
-                .clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
+        let axis = |px: i32, from: i32, to: i32, rest: &mut i32| {
+            let width = i64::from(from.max(1));
+            let n = i64::from(px) * i64::from(to) + i64::from(*rest);
+            let step = (n + width / 2).div_euclid(width);
+            *rest = (n - step * width) as i32;
+            step.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
         };
-        (axis(delta.0, d.w, r.w), axis(delta.1, d.h, r.h))
+        (
+            axis(delta.0, d.w, r.w, &mut carry.0),
+            axis(delta.1, d.h, r.h, &mut carry.1),
+        )
     }
 
     /// First display pixel whose centre samples at or after each edge.
@@ -185,11 +196,17 @@ mod tests {
         let r = Rect::new(0, 0, 3672, 2160);
         let large = (9000, 9000);
         for (side, expected) in [(8192, 82), (4096, 90), (3672, 100), (2048, 100)] {
-            let zoom = Zoom { percent: 100, side };
+            let zoom = Zoom {
+                side,
+                ..Zoom::default()
+            };
             let (min, why) = zoom.limit(r, large);
             assert_eq!((min, why), (expected, "Limit"));
             assert_eq!(zoom.next(watch::Action::ZoomOut, min), min);
-            let zoom = Zoom { percent: min, side };
+            let zoom = Zoom {
+                percent: min,
+                ..zoom
+            };
             assert_eq!(zoom.next(watch::Action::ZoomOut, min), min);
             assert_eq!(zoom.next(watch::Action::ZoomIn, min), 100);
         }
@@ -224,7 +241,20 @@ mod tests {
                 assert!(x == display.w || grid.at(Point::new(x, 0)).x >= i);
                 assert!(x == 0 || grid.at(Point::new(x - 1, 0)).x < i);
             }
-            assert_eq!(grid.pan((i32::MIN, i32::MAX)), (i32::MIN, i32::MAX));
+            assert_eq!(
+                grid.pan((i32::MIN, i32::MAX), &mut (0, 0)),
+                (i32::MIN, i32::MAX)
+            );
+            let mut carry = (0, 0);
+            let mut total = (0, 0);
+            for _ in 0..103 {
+                let d = grid.pan((-1, 1), &mut carry);
+                total.0 += d.0;
+                total.1 += d.1;
+            }
+            assert_eq!(total, grid.pan((-103, 103), &mut (0, 0)));
+            assert_eq!(grid.pan((103, -103), &mut carry), (-total.0, -total.1));
+            assert_eq!(carry, (0, 0));
         }
     }
 }

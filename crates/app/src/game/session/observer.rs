@@ -3,8 +3,8 @@
 
 use super::activity::{Activity, Cue};
 use super::{
-    DrawList, EdgeScroll, HouseId, HudHit, Point, Session, SimKind, TypeRef, colour, live,
-    project_lifted, victory,
+    DrawList, EdgeScroll, HouseId, HudHit, Modifiers, Point, Session, SimKind, TypeRef, colour,
+    live, project_lifted, victory,
 };
 use crate::mapview::watch::Sight;
 use glasnost_sim::world::{Pos, World};
@@ -20,6 +20,7 @@ pub(super) struct Observer {
     // A defeat, resize or production update can replace a control before
     // the pointer comes up. A release must still be over the same action.
     pub pressed: Option<HudHit>,
+    pub touched: Option<HudHit>,
     // Pressing a number with the pointer resting on the edge should
     // actually follow the player. A fresh pointer movement takes over.
     pub parked: Option<Point>,
@@ -49,6 +50,29 @@ fn active(w: &World, h: HouseId) -> bool {
 }
 
 impl Session {
+    pub(super) fn watch_press_target(
+        &self,
+        hit: Option<HudHit>,
+        mods: Modifiers,
+    ) -> Option<HudHit> {
+        hit.filter(|h| {
+            self.focused
+                && !self.paused
+                && (!matches!(h, HudHit::Watch(_))
+                    || (mods == Modifiers::default() && self.mods == Modifiers::default()))
+        })
+    }
+
+    /// The gesture recogniser synthesises both mouse events at finger-up.
+    /// Remember the actual contact so a replaced button cannot be tapped.
+    pub(crate) fn start_watch_touch(&mut self, p: Point, mods: Modifiers) {
+        self.observer.touched = self.watch_press_target(self.hud_at(p), mods);
+    }
+
+    pub(crate) fn watch_tap_matches(&mut self, p: Point) -> bool {
+        self.paused || self.observer.touched.take() == self.hud_at(p)
+    }
+
     pub(crate) fn watch_number(&mut self, n: usize) {
         if n == 0 {
             self.watch_action(Action::Overview, None);
@@ -138,6 +162,8 @@ impl Session {
     }
 
     fn clear_inspection(&mut self) {
+        // Two players can have the same control at the same position.
+        self.observer.touched = None;
         self.play.clear_selection();
         self.hover = None;
         self.hover_mark = None;
