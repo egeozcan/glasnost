@@ -30,6 +30,57 @@ pub struct CoverSprites {
 }
 
 impl CoverSprites {
+    /// design: watch mode. A partial art pack may lack either full-cover
+    /// frame. Use a hard-edged diamond for that frame in watch games.
+    pub(crate) fn for_watch(&mut self) {
+        use glasnost_fmt::image::IndexedImage;
+        let (w, h) = (CANVAS_WIDTH, CANVAS_HEIGHT);
+        let half = |y: i32| (2 * (y + 1).min(h - y) - 1).max(0);
+        // spec: S-0110 claims 1, 4 and F1 (the full piece and neutral indices)
+        for (sprite, inside, outside) in [
+            (&mut self.shroud, 0, shroud::SHROUD_TRANSPARENT),
+            (&mut self.fog, 76, shroud::FOG_NEUTRAL as u8),
+        ] {
+            let sprite = sprite.get_or_insert_default();
+            if sprite.frame(shroud::FULL_COVER).is_some() {
+                continue;
+            }
+            let mut pixels = vec![outside; (w * h) as usize];
+            for y in 0..h {
+                let half = half(y);
+                let middle = y * w + w / 2;
+                pixels[(middle - half) as usize..(middle + half) as usize].fill(inside);
+            }
+            let i = usize::from(shroud::FULL_COVER);
+            if sprite.frames.len() <= i {
+                sprite.frames.resize(i + 1, None);
+            }
+            sprite.frames[i] = Some(shroud::CoverFrame {
+                x: 0,
+                y: 0,
+                image: IndexedImage::new(w as u32, h as u32, pixels).expect("one cell"),
+            });
+        }
+        // Fog subtracts light. A sprite with a bleeding edge would dim
+        // the overlap twice, leaving dark seams across scouted terrain.
+        // Give every pixel to just one diamond, keeping the soft edge
+        // inside each of the original transition pieces.
+        if let Some(fog) = &mut self.fog {
+            for f in fog.frames.iter_mut().flatten() {
+                let (width, height) = (f.image.width(), f.image.height());
+                let mut pixels = f.image.pixels().to_vec();
+                for (i, pixel) in pixels.iter_mut().enumerate() {
+                    let x = f.x + (i % width as usize) as i32 - w / 2;
+                    let r = half(f.y + (i / width as usize) as i32);
+                    if !(-r..r).contains(&x) {
+                        *pixel = shroud::FOG_NEUTRAL as u8;
+                    }
+                }
+                f.image = IndexedImage::new(width, height, pixels).expect("unchanged dimensions");
+            }
+        }
+    }
+
     /// Reads both sprites from `assets`, with a warning for each that is
     /// missing or does not decode.
     pub fn load(assets: &Assets) -> (Self, Vec<String>) {
@@ -141,6 +192,21 @@ pub fn covers(world: &World, house: HouseId, view: &View, q: &ShroudQuirks) -> V
                 // spec: S-0110 claim 4, Import mapping (fog of war is always off in skirmish: no fog piece)
                 fog: None,
             });
+        }
+    }
+    out
+}
+
+/// The normal explored map with an optional, presentation-only live
+/// sight overlay. It cannot change any house's simulation sight.
+pub(crate) fn watch_covers(world: &World, sight: &super::watch::Sight, view: &View) -> Vec<Cover> {
+    let mut out = covers(world, sight.house, view, &ShroudQuirks::default());
+    if sight.fog() {
+        let dim = |x, y| !sight.clear(world, CellXY::new(x, y));
+        for c in &mut out {
+            // spec: S-0110 claim 4 (the same neighbour and piece tests)
+            let (x, y) = c.cell;
+            c.fog = Some(shroud::cell_piece(dim(x, y), Covered::of(x, y, dim)));
         }
     }
     out
@@ -531,6 +597,35 @@ mod tests {
 
     fn lit<'a>(covers: &'a [Cover], glows: &'a [Glow<'a>]) -> Light<'a> {
         Light { covers, glows }
+    }
+
+    // design: watch mode. Each pixel of uniform fog is darkened once,
+    // both with missing art and with a fog frame bleeding into neighbours.
+    // spec: S-0110 claims 4, 5 and 7 (full piece and light alpha)
+    #[test]
+    fn watch_fog_has_no_seams_or_holes() {
+        let w = game();
+        let q = ShroudQuirks::default();
+        let view = canvas_view(testkit::mid(40, 0, 0), &q);
+        let sight = crate::mapview::watch::Sight::new(&w, HouseId(0), true);
+        let covers = watch_covers(&w, &sight, &view);
+        let mut sprites = CoverSprites::default();
+        for art in [false, true] {
+            if art {
+                let f = sprites.fog.as_mut().unwrap().frames[usize::from(FULL_COVER)]
+                    .as_mut()
+                    .unwrap();
+                f.image = IndexedImage::new(60, 30, vec![76; 60 * 30]).unwrap();
+            }
+            sprites.for_watch();
+            let a = alpha_of(lit(&covers, &[]), &view, &sprites, &q);
+            assert!(
+                a.iter().all(|&v| v == 76),
+                "art present {art}, range {:?}..{:?}",
+                a.iter().min(),
+                a.iter().max()
+            );
+        }
     }
 
     /// A glow image of `w` × `h` whose pixels run 0, 127, 254, 255, 64 in

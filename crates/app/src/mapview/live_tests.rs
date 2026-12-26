@@ -2982,6 +2982,17 @@ fn source_marker_shows_for_the_launching_player_until_the_launch() {
     live.after_tick();
     live.redraw(&inputs, &mut scene);
     assert_eq!(live.counts.anims_drawn, 0, "the launch ends it");
+    // spec: S-0513 claim 33. A watch game can change its viewer between
+    // a source pick and a launch, even with a deferred frame.
+    live.world.effects.push(marker(SwEvent::SourceMarker, 0));
+    live.after_tick();
+    live.put_off_frame(&inputs, &mut scene);
+    live.set_viewer(Some(HouseId(1)));
+    live.redraw(&inputs, &mut scene);
+    assert_eq!(
+        live.counts.anims_drawn, 0,
+        "the previous viewer's marker left"
+    );
 }
 
 /// design: #442 (the trace under the pointer, our own diagnostics): an

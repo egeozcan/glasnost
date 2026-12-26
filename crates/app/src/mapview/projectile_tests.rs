@@ -483,6 +483,66 @@ fn line_pixels(scene: &Scene) -> Vec<(i32, i32)> {
         .collect()
 }
 
+// design: watch mode. A line already in flight must respect a new
+// viewpoint before another tick, even when only the target is under fog.
+// spec: S-0301 claim 24 (target line), S-0409 claim 17 (area reveal)
+#[test]
+fn watch_target_line_requires_its_owner_and_a_visible_target() {
+    use super::watch::Sight;
+    use glasnost_sim::econ::shroud;
+
+    let (mut live, mut scene, map, import, catalogue, assets, cart) =
+        shell_live(sprite_look(), true);
+    let palettes = PaletteState::at_program_start(None, None, PaletteQuirks::default());
+    let options = Options::default();
+    let inputs = Inputs {
+        map: &map,
+        import: &import,
+        catalogue: &catalogue,
+        palettes: &palettes,
+        assets: &assets,
+        options: &options,
+        rules: None,
+        cells: None,
+    };
+    for _ in 0..600 {
+        live.step();
+        live.redraw(&inputs, &mut scene);
+        if !line_pixels(&scene).is_empty() {
+            break;
+        }
+    }
+    assert!(!line_pixels(&scene).is_empty());
+    let me = HouseId(0);
+    let enemy = HouseId(1);
+    let pos = live.world.obj(cart).unwrap().pos;
+    for h in [me, enemy] {
+        shroud::area_reveal(&mut live.world, h, pos, 8);
+    }
+    for o in live.world.objects.values_mut() {
+        o.econ.sight.sight = None;
+    }
+    for (house, fog, shown) in [
+        (enemy, false, false),
+        (me, false, true),
+        (me, true, false),
+        (me, false, true),
+    ] {
+        let s = Sight::new(&live.world, house, fog);
+        assert!(s.visible(&live.world, cart));
+        if fog {
+            assert!(!s.target(&live.world, live.world.obj(cart).unwrap().target.unwrap()));
+        }
+        live.set_watch_sight(Some(s));
+        live.redraw(&inputs, &mut scene);
+        assert_eq!(
+            !line_pixels(&scene).is_empty(),
+            shown,
+            "house {house:?}, fog {fog}"
+        );
+    }
+}
+
 /// spec: S-0301 claim 24 b to h (the line is drawn in every drawn frame with 0 ≤ t − t₀ < 15 after each starting shot while the vehicle has a target, from its turret pivot to the aim point of its target, 3 × 3 squares at both ends; only for the owning local player; a type without the flag shows none)
 #[test]
 fn target_line_follows_its_timer() {

@@ -510,35 +510,47 @@ Tests: `game/client_access_tests.rs` (9: scales, keyboard over every screen, the
 
 Seams: placement and aiming move the keyboard cell with Ctrl+arrows, not plain arrows, because plain arrows keep S-0213 claim 23's scrolling; some diagonal neighbours of the keyboard cell take three presses; the colour-blind setting applies from the next game; the interface's glyphs are scaled pixel by pixel, so at 125 % and 150 % some glyph columns are a screen pixel wider than others; captions sit at a fixed place above the chat; Escape does not close the options menu (S-0213 claim 23 opens it; closing by Escape is unspecified); the focus is not remembered across screens; art-less placeholder cameos (tests only) draw their hatch slightly past the card (older).
 
-## Watch an AI-only game (M8 extra; S-0412, S-0414)
+## Watch an AI-only game (S-0412, S-0414)
 
-A skirmish whose rows are all computers' is started from the setup screen and watched until it ends. The game itself is the S-0412 Terms case with no human participant: every player house is an AI house, there is no observer's house (S-0009 claim 22), and the game ends by S-0414 claims 6 and 9 like any other. The simulation and AI are unchanged. Everything below is a design rule of the interface, cited in code as `// design: watch mode (lead request 2026-11-02, an extra not in the original)`.
+In local Skirmish, including Deathmatch, set every open row to **AI** and choose **Watch game**. There must be a hostile pair. Computers on one team could never trigger the end test (S-0412 claim 8, S-0414 claim 6). Each player house is an AI house. There is no observer's house (S-0009 claim 22). The following controls are our own interface design, marked `design: watch mode` in the code.
 
-**The model.** `Play.local` is an `Option<HouseId>`; `None` is a watch game. The setup derives it (no person-played house), so saves and replays carry nothing new and the formats are unchanged. `Play::watching()` tells the case apart; `Play::me()` is the local house and panics in a watch game, so code that only runs with a played house says so; `Play::eye(id)` is the house whose sight an object is drawn for (the local house, or in a watch game the object's owner). `Session::start` and `bare` keep their signatures: `None` with no person's house is a watch game. The bench (`watch: true`) still looks through the first player house.
+### Overview and profiles
 
-**Setup.** The first row's kind cycles Human and Computer like the others. With no Human row Start starts a watch game. A new problem, *Computers on one team cannot end the game*, refuses a watch game whose rows all share one team: such a game has no hostile pair, and the end test runs only after a defeat (S-0412 claim 8, S-0414 claim 6). Every other choice works as before.
+The overview opens with the entire map revealed. Rows use the match colours, including the colour-blind palette. Their numbers follow the player houses in house order, skipping removed, neutral, special and observer houses. A defeated player keeps their number and loses their button. Watching a player who is eliminated returns to the overview.
 
-**The view.**
+The bars compare fielded units with the largest surviving force. Count healthy infantry, vehicles (including ships) and aircraft on the map. This excludes units still in production, inside transports or in garrisons. When space permits, the overview also shows each player's country and recent order so you can spot an attack before choosing whom to follow.
 
-- No shroud and no fog anywhere: `Session::shroud_covers` is empty, so the map, the lighting and every object's visibility are the whole world's.
-- The radar is always on (no radar-building condition) and shows the whole map: `Radar::watch_pixels` paints the terrain, then every object the radar would list for its owner (S-0410's listing rules, the owner's sight left out) in its owner's colour, in object-id order, so where objects share a pixel the highest id shows.
-- The sidebar is the watch panel (`crates/ui/src/watch.rs`): the Options button, the radar, and each player house's swatch, name and credits, or *defeated*; below them the selected object's type, owner and health.
-- Mind-control links and rings are drawn everywhere; rally lines are drawn for the selected building's owner; psychic intent lines (an enemy's warning to the local house) are not drawn.
-- The audio starts with no local house, which `glasnost-audio` already allows: the world's sounds play, the sounds and announcements for the local house's own objects and economy do not, and the voice set is the one for no side (S-0701 claim 26).
+The individual profile shows standing buildings, credits available for production (S-0416), power output and drain (S-0405), and the game's own built, killed and lost totals and running points (S-0414 claims 20–23). The score on the end screen can differ. The clock measures game time. Production shows each current item, progress, any hold or wait for funds, readiness and how many items are queued behind it. Use the page control when the lines do not all fit. The space below production lists up to five of the most common fielded unit types with their counts.
 
-**No orders.** A left click on any house's selectable object selects that one object for looking; any other click clears the selection. Box selection, every key command, the cameos and build tabs, control groups, type selection, route mode, delete and the command buttons do nothing. The cursor is the select cursor over an object and the plain arrow elsewhere. The options menu offers the speed control, pause and *Leave* (no surrender, since no house is played). The speed change is an order in the first player house's name (S-0201 claim 17), so a replay plays at the same speeds.
+Click a row or press **1**–**8**. The first profile opens with **Player** vision and follows the selected computer. Use the arrows beside **All players** to switch, carrying the vision setting across. **0** or **All players** returns to the unrestricted overview without changing the zoom. Use **Tab**, **Shift+Tab** and **Space** for keyboard navigation.
 
-**The end.** The end screen's headline names the winners, *Winner: X*, *Winners: X, Y* or *No winner*, instead of VICTORY or DEFEAT, and the table is the same as any skirmish's (S-0414 claim 7). Leaving it returns to the menu.
+### Camera
 
-**Tests.** `crates/ui/src/setup.rs` (`the_first_row_can_be_a_computer_for_a_watch_game`, `a_watch_game_of_one_team_is_refused`, `with_no_person_the_house_order_is_the_computer_rows`), `crates/ui/src/watch.rs` (the panel lists each house and offers no order), `crates/ui/src/end.rs` (`with_no_local_row_the_winners_are_named`) and `crates/app/src/game/client_watch_tests.rs`: a watch game started from the setup screen on the synthetic fixture, with no shroud and the whole radar (a radar click moves the view), no order from any input, a pathing report whose view has no played house and whose snapshot loads, and a game that saves, loads and replays to the same states. The test ends the game with a surrender of the second house that it gives itself, to keep the debug-build test short; the AI houses are not left to play to the end.
+The wheel zooms about the pointer over the map. **−** and **+** (also **=**) and the sidebar buttons zoom about the centre. Clicking the percentage resets to 100%. The battlefield gets a larger source raster and keeps its display rectangle. Picking, overlays and both compositors use the same integer pixel centres. The radar outline, scrolling, edge clamps, audio and path reports use the actual world view. Watch inspection can reach objects beyond the 500-candidate selection-band cutoff of S-0214 claim 20.
 
-The app has no save-loading or replay-viewing screen; a save or replay of a watch game loads through `glasnost_ai::game::Game` like any skirmish's, and the pathing report (M8 A4) is the one app path that writes a snapshot.
+Zoom steps run from 100% to 25% and stop once the map fits. A final intermediate step can fit a large display within the device texture limit and our 12-million-pixel budget. **Limit** in the sidebar indicates that bound. The original 1:1 view remains available. The interface and the pointer keep their usual size. If the battlefield falls back to CPU rendering, zooming in reduces the work per frame and can make panning smoother.
 
-**Seams and limits.**
+A computer has no screen or cursor. **Following** shows where it directs play. A read-only callback between issuing AI orders and consuming the pending lists (S-0213 claims 1 and 2) samples spatial orders for every player. The client keeps at most one current and one waiting order per house. It prefers attacks and superweapons to routine activity, holds a shot for at least two game seconds and expires orders after eight. The map and radar mark the position at issue time. An explicit destination can be marked on unknown ground. If it is out of sight, follow the acting unit when possible. A hidden object does not supply a new location. With no recent order, opening the profile centres on the player's base or a surviving unit if available.
 
-- *The replay comparison stops at the end.* The final tick leaves the tick number where it was (S-0201 claim 1), and once play stops the interface writes the statistics into the world (S-0414 claim 19), which a replay does not; the test compares each tick's state while the game runs, as it would for a played skirmish.
-- *No view through one house* and no observer's house: switching the view to one house's sight, and network watch rooms, are out of scope.
-- *No defeat notice.* A house's defeat shows only as *defeated* in the panel.
+Pan with arrows, the screen edge, a right drag, a swipe or the radar to enter **Free**. Inspecting an object also releases the camera. **Home** jumps to the base or forces and leaves the camera free. **Follow** resumes tracking. Pixel scrolling still pans with touchpad scrolling enabled.
+
+### Vision
+
+The radar stays available in every mode. A change of viewpoint refreshes the map and radar immediately, clears inspection and cancels any teleport source marker specific to the last viewer.
+
+- **All** shows the unrestricted watch map, also used in the overview.
+- **Player** shows explored ground, including areas a unit visited earlier. Both restricted modes apply the selected house's exploration, cloak and detection rules. For a disguise whose substitute body art the engine cannot show, the viewer omits the real body and inspection data and uses the apparent radar colour where applicable (S-0516 claims 27–38).
+- **Fog** adds a viewing aid. The skirmish itself has no simulation fog (S-0409, S-0412). Bright cells have current sight from an applied object sight, including sight shared with the house, or an active spy satellite. Unexplored cells and gaps stay dark. Previously explored ground outside current sight is dim and enemy forces there disappear. Starting with an explored map does not give permanent live sight. The overlay uses S-0110 cover pieces, with a diamond fallback when full cover art is missing.
+
+The profile changes presentation only. Statistics, public timers and world audio remain available. No player-specific economic announcements are enabled (S-0701 claim 26). Network games have no observer seats.
+
+### Game and replay
+
+`Play::watching()` means `Play.local` is `None`. The chosen profile lives in the client session. It never becomes a local player, issues commands or enters a save, replay or hash. The benchmark still uses its first player house. A left click inspects one visible object. Control groups, orders and production controls stay unavailable. Options offers speed, pause and **Leave**. A speed change is still recorded under the first player house (S-0201 claim 17).
+
+The end screen names the winners and shows the normal results (S-0414 claim 7). The replay comparison stops at the final tick, where the application finalises the displayed scores and a replay does not. Saves and replays still load through `glasnost_ai::game::Game`. The pathing report remains the app's way to write a snapshot.
+
+The UI tests in `crates/ui/src/watch/tests.rs` cover layout, fielded forces and production. `crates/app/src/game/client_watch_tests.rs` drives the synthetic client from setup through zoom, profiles, inspection, vision, elimination, reports and replay. The camera, order activity, map visibility and GPU tests also exercise projection, shroud, sight loss, cached frames and repeated changes before a tick.
 
 ## M6c, M7a and M7b step ledgers
 

@@ -68,3 +68,4 @@ mod tree_depth_tests;
 mod turret_index_tests;
 pub mod unload;
 pub mod walk;
+pub(crate) mod watch;

@@ -411,27 +411,63 @@ impl Radar {
     /// objects meet at one pixel, the one with the highest object id is
     /// shown (our order: the radar's arrival order is kept per house).
     pub fn watch_pixels(&self, w: &World) -> Vec<minimap::RadarColour> {
+        self.watch_picture(w, None)
+    }
+
+    /// design: watch mode. A perspective still has a radar without a
+    /// radar building. No arrival or flash history crosses between players.
+    pub(crate) fn watch_rgba(&self, w: &World, sight: &super::watch::Sight) -> Vec<u8> {
+        let mut out = vec![0; (SIZE.0 * SIZE.1 * 4) as usize];
+        for pixel in out.as_chunks_mut::<4>().0 {
+            pixel[3] = 255;
+        }
+        self.blit(&self.watch_picture(w, Some(sight)), &mut out);
+        out
+    }
+
+    fn watch_picture(&self, w: &World, sight: Option<&super::watch::Sight>) -> Vec<RadarColour> {
         let mut out: Vec<minimap::RadarColour> = self
             .terrain
             .iter()
-            .map(|&t| minimap::radar_colour(t, DISPLAY_BITS))
+            .enumerate()
+            .map(|(i, &t)| {
+                if let Some(s) = sight {
+                    let Some(&c) = self.cells.get(i) else {
+                        return [0; 3];
+                    };
+                    if !s.explored(w, c) {
+                        return [0; 3];
+                    }
+                    if !s.clear(w, c) {
+                        return minimap::radar_colour(t.map(|v| v / 2), DISPLAY_BITS);
+                    }
+                }
+                minimap::radar_colour(t, DISPLAY_BITS)
+            })
             .collect();
         let size = (self.img.width.max(0) * self.img.height.max(0)) as usize;
         out.resize(size, [0, 0, 0]);
         // The objects in id order, a later one painting over an earlier.
         for o in w.objects.values() {
-            if !watch_listed(w, o) {
+            if !watch_listed(w, o) || sight.is_some_and(|s| !s.radar(w, o)) {
                 continue;
             }
             // spec: S-0410 claim 8 (a shown object in its owner's house colour; the neutral colour without an owner)
-            let c = o.owner.map_or(self.neutral, |h| {
+            // spec: S-0516 claim 38 (the apparent house for a disguise)
+            let owner = sight.map_or(o.owner, |s| {
+                glasnost_sim::cloak::view::radar_house(w, o.id, Some(s.house))
+            });
+            let c = owner.map_or(self.neutral, |h| {
                 self.colours
                     .get(usize::from(h.0))
                     .copied()
                     .unwrap_or(NO_HOUSE_COLOUR)
             });
             let rc = minimap::radar_colour(c, DISPLAY_BITS);
-            let pixels = if o.kind == Kind::Building {
+            let pixels = if let Some(s) = sight {
+                // spec: S-0410 claim 7 (discovery, cloak and radar-invisible types)
+                minimap::listed(w, s.house, o.id, &self.grid, &self.img)
+            } else if o.kind == Kind::Building {
                 // spec: S-0410 F8 (around the unclamped F4 pixel of its stored position)
                 let top = minimap::object_pixel(&self.grid, &self.img, o.pos.x, o.pos.y, false);
                 minimap::building_pixels(&self.img, top, o.foundation)
@@ -443,11 +479,27 @@ impl Radar {
             for (p, q) in pixels {
                 // spec: S-0410 F8 (pixels outside the radar image are omitted, never clamped)
                 if (0..self.img.width).contains(&p) && (0..self.img.height).contains(&q) {
-                    out[(q * self.img.width + p) as usize] = rc;
+                    let i = (q * self.img.width + p) as usize;
+                    if let Some(s) = sight
+                        && (!minimap::shown(w, s.house, o.id, (p, q), &self.grid, &self.img)
+                            || (o.owner != Some(s.house)
+                                && self.cells.get(i).is_none_or(|&c| !s.clear(w, c))))
+                    {
+                        continue;
+                    }
+                    out[i] = rc;
                 }
             }
         }
         out
+    }
+
+    /// An issued order's position in the watch radar, within the image.
+    pub(crate) fn watch_marker(&self, pos: Pos) -> Option<(i32, i32)> {
+        // spec: S-0410 F4 (the unclamped pixel)
+        let (x, y) = minimap::object_pixel(&self.grid, &self.img, pos.x, pos.y, false);
+        ((0..self.img.width).contains(&x) && (0..self.img.height).contains(&y))
+            .then_some((x + self.img.left, y + self.img.top))
     }
 
     /// The radar image's rectangle in the radar map: left, top, width,

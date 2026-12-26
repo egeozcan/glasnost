@@ -160,6 +160,17 @@ impl Game {
     /// the game is over (S-0414) a step does nothing, so the state stays the
     /// one its replay ends on.
     pub fn step_with<P: Probe>(&mut self, p: &mut P) {
+        self.step_inner(p, |_| {});
+    }
+
+    /// Like [`Game::step`], with a read-only look at the accepted orders
+    /// after all AI houses think, before the simulation consumes them.
+    /// The watch camera keeps its own observations outside the game.
+    pub fn step_observing(&mut self, observe: impl FnOnce(&World)) {
+        self.step_inner(&mut (), observe);
+    }
+
+    fn step_inner<P: Probe>(&mut self, p: &mut P, observe: impl FnOnce(&World)) {
         // design: own AI (#51): the simulation runs its final tick again when
         // stepped after it (the tick number stays), and the AI would think
         // again, while the replay's tick count stays put
@@ -204,6 +215,8 @@ impl Game {
                 orders::issue(&mut self.world, h, o);
             }
         }
+        // spec: S-0213 claims 1 and 2 (pending orders, including their limit)
+        observe(&self.world);
         tick::step_with(&mut self.world, p);
         self.replay.ticks = tick::ticks_run(&self.world);
     }

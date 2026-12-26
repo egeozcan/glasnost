@@ -57,6 +57,10 @@ use crate::mapview::radar::Radar;
 use glasnost_sim::econ::minimap::Arrivals;
 use glasnost_sim::tick::ticks_run;
 
+mod activity;
+mod camera;
+mod observer;
+
 /// Image id of the battlefield in the client's draw lists.
 pub const MAP_IMAGE: u32 = 1;
 /// Image id of the radar map.
@@ -244,6 +248,8 @@ pub struct Session {
     /// Whether the client has set the starting window size.
     sized: bool,
     centre: (i32, i32),
+    zoom: camera::Zoom,
+    observer: observer::Observer,
     filter: Filter,
     /// Decoded icon frames by type and superweapon (S-0007 claims 22, 25
     /// and 31).
@@ -670,6 +676,9 @@ impl Session {
             // design: watch mode (lead request 2026-11-02, an extra not in the original): with no viewer every object is drawn as its own house sees it, with no shroud
             l.set_viewer(local);
         }
+        if local.is_none() {
+            loaded.covers.for_watch();
+        }
         let house_colours = loaded.house_radar_colours(&game.world);
         if let Some(l) = loaded.live.as_mut() {
             // spec: S-0111 claim 17 (the digit and its border in the owner's house display RGB of S-0103 claim 15, at display precision)
@@ -728,6 +737,8 @@ impl Session {
             screen: (1024, 768),
             sized: false,
             centre: (0, 0),
+            zoom: camera::Zoom::default(),
+            observer: observer::Observer::default(),
             filter: Filter {
                 groups: Group::ALL.to_vec(),
                 provisional: true,
@@ -972,6 +983,18 @@ impl Session {
 
     /// Runs one tick and redraws the live objects.
     pub fn step(&mut self) {
+        if self.play.watching() && !self.network {
+            let mut activity = std::mem::take(&mut self.observer.activity);
+            let stepped = self.step_by(|g| {
+                g.step_observing(|w| activity.observe(w));
+                true
+            });
+            self.observer.activity = activity;
+            if stepped {
+                self.track_order(false);
+            }
+            return;
+        }
         self.step_by(|g| {
             g.step();
             true
@@ -1013,6 +1036,9 @@ impl Session {
             self.speed = self.play.game.world.game_speed;
         }
         self.route_after_tick();
+        if self.observer.house.is_some() {
+            self.refresh_sight();
+        }
         let played = lap();
         let effects = self.play.effects.clone();
         let put_off = self.put_off_frames;
@@ -1268,6 +1294,7 @@ impl Session {
         self.ui = scale;
         self.screen = size;
         if resized || self.map_rect() != before {
+            self.fit_watch_zoom();
             let c = self.centre;
             self.set_centre(c);
             let view_w = self.map_rect().w;
@@ -1277,8 +1304,7 @@ impl Session {
     }
 
     fn view_size(&self) -> (i32, i32) {
-        let r = self.map_rect();
-        (r.w.max(1), r.h.max(1))
+        self.zoom.size(self.map_rect())
     }
 
     /// Sets the view centre, limited by S-0101 F5. The depth reference
@@ -1298,6 +1324,8 @@ impl Session {
     /// Scrolls the view by `d` pixels.
     pub fn scroll(&mut self, d: (i32, i32)) {
         if d != (0, 0) {
+            self.release_camera();
+            let d = self.map_grid().pan(d);
             // design: render (#153) (a request beyond the 32-bit range is the nearest one; F5 limits it as any other)
             let c = (
                 self.centre.0.saturating_add(d.0),
@@ -1408,7 +1436,7 @@ impl Session {
     fn edge_pointer(&self, live: bool) -> Option<(i32, i32)> {
         // spec: S-0101 claim 12 (edge scrolling only without a mouse button held)
         self.pointer
-            .filter(|_| live && self.press.is_none())
+            .filter(|&p| live && self.press.is_none() && self.observer.parked != Some(p))
             .map(|p| (p.x, p.y))
     }
 
@@ -1446,10 +1474,15 @@ impl Session {
     /// rectangle meets the view, in the order their buildings entered play
     /// (S-0110 claims 6 and 11); in a watch game too.
     pub fn light_glows(&self) -> Vec<Placed> {
-        self.loaded
+        let mut glows = self
+            .loaded
             .live
             .as_ref()
-            .map_or_else(Vec::new, |l| l.glows_meeting(&self.view()))
+            .map_or_else(Vec::new, |l| l.glows_meeting(&self.view()));
+        if let Some(s) = &self.observer.sight {
+            glows.retain(|p| s.visible(&self.play.game.world, p.object));
+        }
+        glows
     }
 
     /// `placed` (some of [`Session::light_glows`]) as the light-alpha pass
@@ -1462,7 +1495,7 @@ impl Session {
     }
 
     /// The light-alpha values of the view after the local player's shroud
-    /// covers (S-0110; in a watch game after none) and then the light-glow
+    /// covers (S-0110; a watch profile can choose its own) and then the light-glow
     /// images.
     pub fn light_alpha(&self) -> Vec<u8> {
         self.light_alpha_of(&self.shroud_covers(), &self.light_glows())
@@ -1471,8 +1504,11 @@ impl Session {
     /// The local player's shroud covers of the view (S-0110), from which
     /// [`Session::light_alpha_of`] gives the light-alpha values.
     pub fn shroud_covers(&self) -> Vec<glasnost_render::shroud::Cover> {
+        if let Some(s) = &self.observer.sight {
+            return cover::watch_covers(&self.play.game.world, s, &self.view());
+        }
         let Some(house) = self.play.local else {
-            // design: watch mode (lead request 2026-11-02, an extra not in the original): no house is played, so no shroud and no fog is drawn anywhere
+            // design: watch mode. The comparison and All have no cover.
             return Vec::new();
         };
         cover::covers(
@@ -1553,9 +1589,12 @@ impl Session {
 
     /// The radar image (S-0410), RGBA of `hud::RADAR`.
     pub fn radar_rgba(&self) -> Option<Vec<u8>> {
-        self.radar
-            .as_ref()
-            .map(|r| r.rgba(&self.play.game.world, self.play.local))
+        let r = self.radar.as_ref()?;
+        let w = &self.play.game.world;
+        Some(match &self.observer.sight {
+            Some(s) => r.watch_rgba(w, s),
+            None => r.rgba(w, self.play.local),
+        })
     }
 
     /// The watch panel's model of a watch game ([`watch::view`]): each
@@ -1568,25 +1607,33 @@ impl Session {
     pub fn watch_model(&self) -> watch::WatchModel {
         let w = &self.play.game.world;
         let colours = &self.house_colours;
-        let houses = watch::house_rows(w, |h| {
-            colours
-                .get(usize::from(h.0))
-                .copied()
-                .unwrap_or([255, 255, 255])
-        });
+        let (houses, units) = watch::roster(
+            w,
+            self.observer.house,
+            |h| colours.get(usize::from(h.0)).copied().unwrap_or([255; 3]),
+            |h| self.observer.activity.current(h).map(|c| c.label),
+        );
         let selected = self
             .play
             .selection
             .first()
+            .filter(|&&id| {
+                self.observer
+                    .sight
+                    .as_ref()
+                    .is_none_or(|s| s.inspect(w, id))
+            })
             .and_then(|&id| w.obj(id).map(|o| (id, o)))
             .map(|(id, o)| {
-                let rules = w.rules();
                 let owner = o
                     .owner
                     .and_then(|h| w.houses.get(usize::from(h.0)))
                     .map_or_else(|| "No owner".to_string(), |h| h.name.clone());
                 vec![
-                    live::type_name(rules, o.kind, o.type_index),
+                    self.watch_name(TypeRef {
+                        kind: o.kind,
+                        index: o.type_index,
+                    }),
                     owner,
                     format!(
                         "Health {} / {}",
@@ -1597,6 +1644,10 @@ impl Session {
             })
             .unwrap_or_default();
         watch::WatchModel {
+            zoom: self.zoom_panel(),
+            // spec: S-0414 Formulas (game time)
+            seconds: ticks_run(w) / glasnost_sim::deathmatch::SECOND,
+            profile: self.watch_profile(units),
             houses,
             view_box: self.radar_view_box(),
             selected,
@@ -1660,8 +1711,8 @@ impl Session {
 
     fn world_point(&self, p: Point) -> (i32, i32) {
         let v = self.view();
-        let m = self.map_rect();
-        (v.origin.0 + p.x - m.x, v.origin.1 + p.y - m.y)
+        let q = self.map_grid().at(p);
+        (v.origin.0 + q.x, v.origin.1 + q.y)
     }
 
     /// Starts a drawn frame's pointer picks: from here to
@@ -1796,8 +1847,7 @@ impl Session {
         );
         let cell = CellXY::new(cell.0, cell.1);
         // spec: S-0214 claim 35 (the clicked object is found among the screen candidates of the frame on screen, each tested at one point; our engine does not use the pixel drawn at the pointer or S-0102's depth rules) and F7 (points relative to the battlefield view's top-left corner)
-        let (_, m, _) = view;
-        let pointer = Point::new(p.x - m.x, p.y - m.y);
+        let pointer = self.map_grid().at(p);
         // design: perf (#555). Only reuse the geometry. Each frame
         // checks the pointer against current occupancy, shroud and cloak.
         let w = &self.play.game.world;
@@ -1838,11 +1888,12 @@ impl Session {
         candidates: &[(ObjectId, Point)],
     ) -> Option<ObjectId> {
         let w = &self.play.game.world;
-        let viewer = self.play.local;
+        let sight = self.observer.sight.as_ref();
+        let viewer = self.play.local.or_else(|| sight.map(|s| s.house));
         // spec: S-0214 claim 35 (d) (before any candidate is tested: a pointer not over the map, or a shrouded cell under the cursor, gives no clicked object)
-        // design: render (#435) (no fog of war in our engine, so the fogged-cell part does not arise; in a watch game nothing is shrouded)
         if w.cells.cell(cell).is_none()
             || viewer.is_some_and(|h| !glasnost_sim::econ::shroud::explored(w, h, cell))
+            || sight.is_some_and(|s| !s.clear(w, cell))
         {
             return None;
         }
@@ -1854,6 +1905,7 @@ impl Session {
             None => true,
             Some(o) => {
                 !o.on_map
+                    || sight.is_some_and(|s| !s.inspect(w, id))
                     || (o.cloak.state == glasnost_sim::cloak::CloakState::Cloaked
                         && !owns(id)
                         && !glasnost_sim::cloak::senses(w, viewer, id))
@@ -1863,8 +1915,9 @@ impl Session {
         let found = pointing::nearest(candidates, pointer, skipped).or_else(|| {
             w.cells
                 .list(cell, glasnost_sim::world::Layer::Ground)
-                .first()
+                .iter()
                 .copied()
+                .find(|&id| sight.is_none_or(|s| s.inspect(w, id)))
         })?;
         // spec: S-0214 claim 35 (d) (after (a) or (c) has chosen an object the viewer does not own: none when it cannot be found, and no other is tried; none of this for the viewer's own objects)
         (owns(found) || pointing::findable(w, found, viewer)).then_some(found)
@@ -1910,6 +1963,7 @@ impl Session {
     /// build-icon slots shows the slot's tip at once (S-0411 claim 20).
     fn pointer_at(&mut self, p: Point) {
         if self.pointer != Some(p) {
+            self.observer.parked = None;
             // spec: S-0111 claim 20 (every pointer movement, of any distance, hides a showing tip and starts the wait again; the one exception over the build-icon slots) and S-0411 claim 20 (Over the slots, no wait)
             let on_slot = self.slot_at(p).is_some();
             self.name_tip.moved(self.clock_ms, on_slot);
@@ -1965,6 +2019,7 @@ impl Session {
     /// Centres the battlefield view on `cell`, as camera input on the
     /// radar map does (S-0410 claim 11, the view jump of S-0102).
     fn centre_on_cell(&mut self, cell: CellXY) {
+        self.release_camera();
         let (x, y) = glasnost_render::projection::cell_centre(cell.x, cell.y);
         self.set_centre(project_lifted(x, y, 0));
     }
@@ -2010,7 +2065,7 @@ impl Session {
             self.press = None;
         }
         // spec: S-0214 claim 34 (f) (with either host, the window losing the input focus while a press is held abandons it, as in (e); the next press starts afresh)
-        if self.battlefield_press().is_some() {
+        if self.battlefield_press().is_some() || self.play.watching() {
             self.press = None;
             self.drag = None;
             self.right = None;
@@ -2048,6 +2103,19 @@ impl Session {
     /// A mouse-wheel event, anywhere over the game (S-0411 claim 18).
     pub fn wheel(&mut self, delta: i32) {
         if self.paused {
+            return;
+        }
+        if self.play.watching() {
+            if delta != 0
+                && let Some(p) = self.pointer.filter(|p| self.on_map(*p))
+            {
+                let action = if delta > 0 {
+                    watch::Action::ZoomIn
+                } else {
+                    watch::Action::ZoomOut
+                };
+                self.watch_action(action, Some(p));
+            }
             return;
         }
         let rows = self.layout().rows();
@@ -2099,6 +2167,9 @@ impl Session {
             self.route.pressed = None;
             self.press_image = None;
             return;
+        }
+        if on_map && b == Button::Left && !self.paused {
+            self.release_camera();
         }
         // spec: S-0214 claim 18 (a left-button press in the battlefield can start a selection drag when sell, repair, power, building-placement and superweapon targeting modes are off)
         self.drag = (b == Button::Left && !self.paused && self.play.tool == Tool::Select && on_map)
@@ -2359,6 +2430,9 @@ impl Session {
             Some(HudHit::Scroll(d)) if self.hud_at(p) == Some(HudHit::Scroll(d)) => {
                 self.hud_hit(HudHit::Scroll(d), b, false);
             }
+            Some(hit @ HudHit::Watch(_)) if !outside && self.hud_at(p) == Some(hit) => {
+                self.hud_hit(hit, b, false)
+            }
             Some(hit @ HudHit::Overdrive(_)) if self.hud_at(p) == Some(hit) => {
                 self.hud_hit(hit, b, false)
             }
@@ -2441,7 +2515,11 @@ impl Session {
     /// keyboard's press of the focused control).
     fn hud_hit(&mut self, hit: HudHit, b: Button, shift: bool) {
         if self.play.watching() && hit != HudHit::Options {
-            // design: watch mode (lead request 2026-11-02, an extra not in the original): the watch panel has no tab, cameo or mode button; only the options button acts
+            if b == Button::Left
+                && let HudHit::Watch(action) = hit
+            {
+                self.watch_action(action, None);
+            }
             return;
         }
         match hit {
@@ -2461,7 +2539,7 @@ impl Session {
             HudHit::Options => {
                 self.open_options();
             }
-            HudHit::Map | HudHit::Radar => {}
+            HudHit::Map | HudHit::Radar | HudHit::Watch(_) => {}
         }
     }
 
@@ -2691,6 +2769,10 @@ impl Session {
     /// are the position projected with height lift, aircraft at their
     /// lifted origin.
     fn box_candidates(&mut self, press: Point, end: Point) -> Vec<ObjectId> {
+        if self.play.watching() {
+            // An observer inspects just the object at release.
+            return Vec::new();
+        }
         let m = self.map_rect();
         let (press, end) = (
             Point::new(press.x - m.x, press.y - m.y),
@@ -2709,7 +2791,7 @@ impl Session {
     fn screen_candidates(&self) -> Vec<(ObjectId, Point)> {
         let w = &self.play.game.world;
         let v = self.view();
-        let m = self.map_rect();
+        let m = self.map_grid().raster;
         // spec: S-0214 Terms (box point: the drawing origin, the position projected with world-height lift; S-0101 F1) and F7 (relative to the battlefield view's top-left corner)
         let point = |o: &glasnost_sim::world::Object| {
             let (qx, qy) = project_lifted(o.pos.x, o.pos.y, o.pos.z);
@@ -2737,8 +2819,13 @@ impl Session {
             .flat_map(|live| live.drawn_mobile_objects(w))
             .map(|o| (o.id, point(o)))
             .filter(|&(_, q)| band::mobile_point_in(q, m.w, m.h));
-        // spec: S-0214 claims 20 and 25 (500 screen candidates, buildings before mobile objects, places consumed whether eligible or not)
-        band::admit(buildings, mobile)
+        if self.play.watching() {
+            // design: watch mode. Inspect even a crowded, zoomed-out field.
+            buildings.chain(mobile).collect()
+        } else {
+            // spec: S-0214 claims 20 and 25 (500 screen candidates, buildings before mobile objects, places consumed whether eligible or not)
+            band::admit(buildings, mobile)
+        }
     }
 
     /// The objects a type selection draws from (S-0214 claims 12 and
@@ -3740,13 +3827,16 @@ impl Session {
     /// (S-0111 claims 21 to 23), in text units; empty for no tip.
     pub fn name_tip_text(&self, cell: CellXY, id: Option<ObjectId>) -> Vec<u16> {
         let w = &self.play.game.world;
-        // design: watch mode (lead request 2026-11-02): the watcher has no house, so no cell is unexplored to it and no object is its own
-        let local = self.play.local;
+        let sight = self.observer.sight.as_ref();
+        let local = self.play.local.or_else(|| sight.map(|s| s.house));
         if let Some(h) = local
             && !glasnost_sim::econ::shroud::explored(w, h, cell)
         {
             // spec: S-0111 claim 21 (the shroud label when the pointer cell is not explored by the local player's house, whatever the cell holds)
             return self.fixed_label(SHROUD_LABEL);
+        }
+        if sight.is_some_and(|s| !s.clear(w, cell) || id.is_some_and(|id| !s.inspect(w, id))) {
+            return Vec::new();
         }
         // spec: S-0111 claim 21 (nothing when there is no pointer object)
         let Some(o) = id.and_then(|id| w.obj(id)) else {
@@ -3784,7 +3874,10 @@ impl Session {
     /// player owns it.
     fn name_by_kind(&self, o: &glasnost_sim::world::Object, own: bool) -> Vec<u16> {
         let w = &self.play.game.world;
-        let local = self.play.local;
+        let local = self
+            .play
+            .local
+            .or_else(|| self.observer.sight.as_ref().map(|s| s.house));
         let own_name = || {
             let kind = live::import_kind(o.kind).expect("every unit kind has an import kind");
             self.display_name(kind, &live::type_name(w.rules(), o.kind, o.type_index))
@@ -3928,12 +4021,13 @@ impl Session {
         let mut d = DrawList::new();
         d.image(MAP_IMAGE, m);
         let view = self.view();
+        let grid = self.map_grid();
         let f = self.loaded.map.footprint;
         // spec: S-0101 claim 8 (black bands over the battlefield image, taking precedence over S-0110's cover and light; overlays, the cursor, messages and the sidebar drawn after may appear over them)
-        for r in outside_local_area(m, view.origin, local_area_rect(f.width, f.local)) {
-            d.fill(r, [0, 0, 0, 255]);
+        for r in outside_local_area(grid.raster, view.origin, local_area_rect(f.width, f.local)) {
+            d.fill(grid.crop(r), [0, 0, 0, 255]);
         }
-        let world_to_screen = |x: i32, y: i32| (x - view.origin.0 + m.x, y - view.origin.1 + m.y);
+        let world_to_screen = |x: i32, y: i32| grid.screen(x - view.origin.0, y - view.origin.1);
         // Placement preview (S-0411 claim 10, S-0406): green where the
         // building would be placed, red elsewhere; at the keyboard cell
         // while the keyboard aims.
@@ -4048,18 +4142,20 @@ impl Session {
                 ellipse(&mut d, (cx, cy), (a, b), RANGE_INK, m);
             }
         }
-        // Our markers for selected objects the S-0111 bracket does not mark.
+        self.draw_order(&mut d);
+        // At half scale or smaller even a drawn S-0111 bracket can lose
+        // its single-pixel strokes to sampling. Keep the inspector visible.
         let w = &self.play.game.world;
         let plain: Vec<ObjectId> = {
             let ids = self.play.selection.clone();
             let assets = &self.loaded.assets;
             // The canonical world, not the live drawing's copy outside `with_live` (#67).
             match self.loaded.live.as_ref() {
-                Some(_) => ids
+                Some(_) if grid.raster.w < 2 * m.w => ids
                     .into_iter()
                     .filter(|&id| !crate::mapview::live::bracket_drawn(w, assets, id))
                     .collect(),
-                None => ids,
+                _ => ids,
             }
         };
         for id in plain {
@@ -4075,12 +4171,18 @@ impl Session {
                 }
                 _ => (16, 14),
             };
-            brackets(&mut d, cx, cy, hw, hh);
+            let (hw, hh) = grid.screen(hw, hh);
+            brackets(&mut d, cx, cy, hw.max(8), hh.max(8));
         }
         // spec: S-0213 claim 20 (a factory's guard spot is its rally point); design: M8 A4 round 7 note 42 (no spec says what shows it: while one of our factories, cloning buildings or repair depots is selected, a dashed line from it to its rally point and a diamond on the point's cell)
         let rally_phase = (self.clock_ms / DASH_MS).rem_euclid(2 * DASH) as i32;
         for &id in &self.play.selection {
             let Some(o) = w.obj(id) else { continue };
+            if self.observer.sight.as_ref().is_some_and(|s| {
+                o.owner != Some(s.house) || o.guard_spot.is_some_and(|t| !s.target(w, t))
+            }) {
+                continue;
+            }
             // design: watch mode (lead request 2026-11-02, an extra not in the original): a selected object's rally point shows as its own house would see it
             if o.owner != self.play.eye(id) || !targeting::holds_rally_point(w, id) {
                 continue;
@@ -4096,14 +4198,15 @@ impl Session {
             let level = w.cells.cell(cell).map_or(0, |x| i32::from(x.level));
             let (tx, ty) = cell_top(cell.x, cell.y);
             let (sx, sy) = world_to_screen(tx, ty - TERRAIN_LIFT * level);
-            diamond(&mut d, sx, sy, RALLY_POINT_INK, m);
+            let (_, lift) = grid.screen(0, 15);
+            cell_diamond(&mut d, sx, sy, lift, RALLY_POINT_INK, m);
             let end = match to {
                 Some(p) => {
                     let (qx, qy) = project_lifted(p.x, p.y, p.z);
                     world_to_screen(qx, qy)
                 }
                 // The diamond's centre: 15 pixels below its top corner (S-0101 F1).
-                None => (sx, sy + 15),
+                None => (sx, sy + lift),
             };
             let p = w.reference_point(id);
             let (qx, qy) = project_lifted(p.x, p.y, p.z);
@@ -4147,6 +4250,14 @@ impl Session {
         let selected = |id: ObjectId| self.play.selection.contains(&id);
         for l in glasnost_sim::mind::link_lines(w) {
             let carrier = glasnost_sim::transport::riding(w, l.controller);
+            if self.observer.sight.as_ref().is_some_and(|s| {
+                !s.visible(w, carrier.unwrap_or(l.controller))
+                    || !s.visible(w, l.victim)
+                    || !s.clear(w, l.from.cell())
+                    || !s.clear(w, l.to.cell())
+            }) {
+                continue;
+            }
             if !(l.timer
                 || selected(l.controller)
                 || selected(l.victim)
@@ -4308,12 +4419,16 @@ fn aim_step(c: CellXY, dx: i32, dy: i32) -> CellXY {
 /// A filled cell diamond with its top corner at (x, y): 60 × 30 pixels
 /// (S-0101 F1), drawn as one-pixel rows, clipped to `clip`.
 fn diamond(d: &mut DrawList, x: i32, y: i32, rgba: [u8; 4], clip: Rect) {
+    cell_diamond(d, x, y, 15, rgba, clip);
+}
+
+fn cell_diamond(d: &mut DrawList, x: i32, y: i32, lift: i32, rgba: [u8; 4], clip: Rect) {
     // spec: S-0101 F1 (a cell's diamond: 60 × 30 pixels below its top corner)
-    for row in 0..30 {
-        let half = if row < 15 {
+    for row in 0..2 * lift {
+        let half = if row < lift {
             2 * row + 2
         } else {
-            2 * (29 - row) + 2
+            2 * (2 * lift - row)
         };
         let r = Rect::new(x - half, y + row, 2 * half, 1).intersect(&clip);
         if !r.is_empty() {

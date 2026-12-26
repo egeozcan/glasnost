@@ -1,0 +1,319 @@
+//! design: watch mode. The player being inspected is a camera subject,
+//! never a local player. This state belongs to this one client session.
+
+use super::activity::{Activity, Cue};
+use super::{
+    DrawList, EdgeScroll, HouseId, HudHit, Point, Session, SimKind, TypeRef, colour, live,
+    project_lifted, victory,
+};
+use crate::mapview::watch::Sight;
+use glasnost_sim::world::{Pos, World};
+use glasnost_ui::watch::{self, Action, Vision};
+
+#[derive(Default)]
+pub(super) struct Observer {
+    pub house: Option<HouseId>,
+    pub vision: Vision,
+    pub following: bool,
+    pub activity: Activity,
+    pub sight: Option<Sight>,
+    // Pressing a number with the pointer resting on the edge should
+    // actually follow the player. A fresh pointer movement takes over.
+    pub parked: Option<Point>,
+    page: usize,
+}
+
+fn home(w: &World, house: HouseId) -> Option<Pos> {
+    let own = w.objects.values().filter(|o| {
+        o.owner == Some(house) && o.on_map && o.health > 0 && o.kind != SimKind::Terrain
+    });
+    let at = own.min_by_key(|o| {
+        if glasnost_ai::scripted::is_yard(w, o) {
+            0
+        } else if o.kind == SimKind::Building {
+            1
+        } else if glasnost_ai::scripted::deploys_into_yard(w, o.kind, o.type_index) {
+            2
+        } else {
+            3
+        }
+    })?;
+    Some(w.reference_point(at.id))
+}
+
+fn active(w: &World, h: HouseId) -> bool {
+    watch::players(w).any(|p| p == h) && !victory::defeated(w, h)
+}
+
+impl Session {
+    pub(crate) fn watch_number(&mut self, n: usize) {
+        if n == 0 {
+            self.watch_action(Action::Overview, None);
+        } else {
+            let h = watch::players(&self.play.game.world).nth(n - 1);
+            if let Some(h) = h {
+                self.watch_action(Action::Profile(h), None);
+            }
+        }
+    }
+
+    pub(crate) fn watch_action(&mut self, action: Action, anchor: Option<Point>) {
+        if !self.play.watching()
+            || self.network
+            || !self.focused
+            || self.paused
+            || self.press.is_some()
+        {
+            return;
+        }
+        let current = self.observer.house;
+        let w = &self.play.game.world;
+        match action {
+            Action::ZoomIn | Action::ZoomOut | Action::ResetZoom => {
+                self.change_zoom(action, anchor)
+            }
+            Action::Profile(h) if active(w, h) => self.open_profile(h),
+            Action::Overview if current.is_some() => {
+                self.close_profile();
+                self.change_viewer();
+            }
+            Action::Cycle(forward) => {
+                let live: Vec<_> = watch::players(w)
+                    .filter(|&h| !victory::defeated(w, h))
+                    .collect();
+                if let Some(i) = live.iter().position(|&p| Some(p) == current) {
+                    let offset = if forward { 1 } else { live.len() - 1 };
+                    self.open_profile(live[(i + offset) % live.len()]);
+                }
+            }
+            Action::Vision(v) if current.is_some() && self.observer.vision != v => {
+                self.observer.vision = v;
+                self.change_viewer();
+                self.track_order(false);
+            }
+            Action::Follow if current.is_some() => {
+                if self.observer.following {
+                    self.release_camera();
+                } else {
+                    self.follow_orders();
+                }
+            }
+            Action::Home => {
+                if let Some(h) = current {
+                    let at = home(w, h);
+                    self.release_camera();
+                    if let Some(p) = at {
+                        self.set_centre(project_lifted(p.x, p.y, p.z));
+                    }
+                }
+            }
+            Action::NextPage(pages) if current.is_some() && pages > 1 => {
+                self.observer.page = (self.observer.page.min(pages - 1) + 1) % pages;
+            }
+            _ => {}
+        }
+    }
+
+    fn open_profile(&mut self, h: HouseId) {
+        if self.observer.house.is_none() {
+            self.hud_focus.at = Some(HudHit::Watch(Action::Overview));
+        }
+        self.observer.house = Some(h);
+        self.observer.page = 0;
+        self.change_viewer();
+        self.follow_orders();
+    }
+
+    fn close_profile(&mut self) {
+        self.hud_focus.at = self
+            .observer
+            .house
+            .map(|h| HudHit::Watch(Action::Profile(h)));
+        self.observer.house = None;
+        self.observer.vision = Vision::Player;
+        self.release_camera();
+    }
+
+    fn clear_inspection(&mut self) {
+        self.play.clear_selection();
+        self.hover = None;
+        self.hover_mark = None;
+        self.lookup_image = None;
+        self.press_image = None;
+        self.name_tip.off();
+        self.forget_picks();
+    }
+
+    fn change_viewer(&mut self) {
+        self.draw_owed_frame();
+        self.clear_inspection();
+        self.refresh_sight();
+        self.with_live(|live, inputs, scene| live.redraw(inputs, scene));
+        self.radar_changes += 1;
+    }
+
+    /// Before another frame is drawn, including a tick with a deferred
+    /// draw. Losing sight invalidates even a stationary pointer's marks.
+    pub(super) fn refresh_sight(&mut self) {
+        if self
+            .observer
+            .house
+            .is_some_and(|h| !active(&self.play.game.world, h))
+        {
+            self.close_profile();
+            self.clear_inspection();
+        }
+        let w = &self.play.game.world;
+        let mode = self.observer.vision;
+        let sight = self
+            .observer
+            .house
+            .filter(|_| mode != Vision::All)
+            .map(|h| Sight::new(w, h, mode == Vision::Fog));
+        if let Some(s) = &sight {
+            self.play.selection.retain(|&id| s.inspect(w, id));
+            if self
+                .hover
+                .and_then(|(_, id)| id)
+                .is_some_and(|id| !s.inspect(w, id))
+            {
+                self.hover = None;
+                self.hover_mark = None;
+                self.name_tip.off();
+                self.lookup_image = None;
+                self.press_image = None;
+            }
+        }
+        if let Some(live) = &mut self.loaded.live {
+            live.set_watch_sight(sight.clone());
+            live.set_marks(&self.play.selection, self.hover_mark);
+        }
+        self.observer.sight = sight;
+    }
+
+    fn follow_orders(&mut self) {
+        self.edge = EdgeScroll::default();
+        self.observer.following = true;
+        self.observer.parked = self.pointer;
+        self.track_order(true);
+    }
+
+    pub(super) fn release_camera(&mut self) {
+        self.observer.following = false;
+        self.observer.parked = None;
+    }
+
+    fn cue(&self) -> Option<Cue> {
+        self.observer.activity.current(self.observer.house?)
+    }
+
+    fn marker_position(&self) -> Option<Pos> {
+        let c = self.cue()?;
+        (c.cell_order
+            || self
+                .observer
+                .sight
+                .as_ref()
+                .is_none_or(|s| s.clear(self.play.world(), c.where_to.cell())))
+        .then_some(c.where_to)
+    }
+
+    pub(super) fn track_order(&mut self, jump: bool) {
+        if !self.observer.following {
+            return;
+        }
+        let Some(h) = self.observer.house else { return };
+        let w = &self.play.game.world;
+        let p = if let Some(c) = self.cue() {
+            if self
+                .observer
+                .sight
+                .as_ref()
+                .is_none_or(|s| s.clear(w, c.where_to.cell()))
+            {
+                Some(c.where_to)
+            } else {
+                c.actor
+                    .and_then(|id| w.obj(id))
+                    .filter(|o| o.on_map && o.owner == Some(h))
+                    .map(|o| w.reference_point(o.id))
+            }
+        } else {
+            None
+        };
+        let Some(p) = p.or_else(|| jump.then(|| home(w, h)).flatten()) else {
+            return;
+        };
+        let at = project_lifted(p.x, p.y, p.z);
+        let size = self.view_size();
+        // Keep a shot while the destination is in its middle half.
+        if jump
+            || (at.0 - self.centre.0).abs() > size.0 / 4
+            || (at.1 - self.centre.1).abs() > size.1 / 4
+        {
+            self.set_centre(at);
+        }
+    }
+
+    pub(super) fn watch_name(&self, t: TypeRef) -> String {
+        let raw = live::type_name(self.play.game.world.rules(), t.kind, t.index);
+        // spec: S-0004 claim 17 (resolved type name where present)
+        let display = live::import_kind(t.kind)
+            .map(|k| self.display_name(k, &raw))
+            .unwrap_or_default();
+        if display.is_empty() {
+            raw
+        } else {
+            String::from_utf16_lossy(&display)
+        }
+    }
+
+    pub(super) fn watch_profile(&self, units: Vec<(TypeRef, i32)>) -> Option<watch::Profile> {
+        let house = self.observer.house?;
+        let marker = self
+            .marker_position()
+            .and_then(|pos| self.radar.as_ref()?.watch_marker(pos))
+            .map(|(x, y)| Point::new(x, y));
+        Some(watch::Profile {
+            house,
+            following: self.observer.following,
+            vision: self.observer.vision,
+            marker,
+            units: units
+                .into_iter()
+                .map(|(t, n)| (self.watch_name(t), n))
+                .collect(),
+            page: self.observer.page,
+            lines: watch::production_lines(&self.play.game.world, house, |t| self.watch_name(t)),
+        })
+    }
+
+    /// Short corners around the issued position, clear of the object
+    /// itself. The marker stays legible at every map zoom.
+    pub(super) fn draw_order(&self, d: &mut DrawList) {
+        let Some(p) = self.marker_position() else {
+            return;
+        };
+        let Some(h) = self.observer.house else { return };
+        let (x, y) = project_lifted(p.x, p.y, p.z);
+        let v = self.view();
+        let (x, y) = self.map_grid().screen(x - v.origin.0, y - v.origin.1);
+        let m = self.map_rect();
+        if !m.contains(Point::new(x, y)) {
+            return;
+        }
+        let [r, g, b] = self
+            .house_colours
+            .get(usize::from(h.0))
+            .copied()
+            .unwrap_or([255; 3]);
+        for (dx, dy) in [(0, 1), (0, -1), (1, 0), (-1, 0)] {
+            let at = |i, j| (x + dx * i + dy * j, y + dy * i + dx * j);
+            for k in -1..=1 {
+                d.line(at(9, k), at(17, k), colour::OUTLINE);
+            }
+            d.line(at(10, 0), at(15, 0), [r, g, b, 255]);
+            d.line(at(10, 0), at(11, 0), colour::TEXT);
+        }
+    }
+}

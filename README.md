@@ -86,7 +86,13 @@ Sound starts with your first click or key press, since browsers only allow sound
 
 **The computer opponent** is our own. It plays Allied, Soviet and Yuri. It gives only the orders a person could give and sees only what its own units see. There are no difficulty levels.
 
-**Watch the computers play.** Set the first row to **AI** too, and you watch an all-computer game with the whole map revealed.
+**Watch the computers play.** In **Skirmish**, change **You** to **AI**, leave at least two opposing computers in play and choose **Watch game**. This works in Deathmatch too. You start with the whole map revealed. Compare credits, units on the field, kills and losses in the sidebar. The coloured bars compare each army's unit count with the largest.
+
+- Use the **wheel** over the map or **−** and **+** to zoom. Click the percentage to reset. Zooming out stops when the map fits, at 25%, or at the display's rendering limit. With touchpad scrolling enabled, a swipe still pans.
+- Click a row or press **1**–**8** for a player's forces, power output and use, live points and production. **‹** and **›** cycle through active players. **0** returns to the overview at the current zoom.
+- **Following** tracks where that computer is giving orders. Look for its marker on the map and radar. Pan, click the radar or inspect a unit to move freely. **Home** jumps to the player's base. **Follow** resumes tracking.
+- **Player** shows the player's explored map. **Fog** dims explored ground outside current sight and hides enemies there. **All** reveals the whole map and keeps the profile open.
+- **Tab** and **Shift+Tab** move between controls. **Space** activates one. Watching leaves every army under computer control.
 
 **During a game,** **Escape** opens the options menu. There you can change the speed, open Settings, surrender or leave. A skirmish pauses while that menu is open or the game window is not in focus.
 
@@ -193,7 +199,7 @@ When you report a bug, say what you did and what you expected. Also give the **b
 - You cannot save and load a game, and there is no replay viewer.
 - Windows and macOS desktop builds are untested.
 - The browser asks for your game folder on every visit.
-- There is no zoom.
+- Zoom is available while watching a local all-computer game.
 - Big late-game battles can stutter, especially in the browser.
 - Some things look or play differently from the original. The sidebar has our own layout, and some fights don't yet end the way they do in the original. We are still working on these.
 - On the desktop, the window does not respond for a few seconds while a map loads.

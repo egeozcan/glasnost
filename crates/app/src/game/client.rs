@@ -920,6 +920,9 @@ impl Client {
         } else if self.shell.screen == Screen::Game
             && let Some(s) = self.session.as_mut()
         {
+            if s.play.watching() && self.mods != Modifiers::default() {
+                return;
+            }
             s.wheel(delta);
         }
     }
@@ -1300,6 +1303,27 @@ impl Client {
             Some(Bound::TypeSelect) => s.type_select_key(true),
             Some(Bound::RouteMode) => s.route_key(true),
             Some(Bound::MakeGroup) => self.group_held = self.group_fallback,
+            None if s.play.watching() => {
+                use glasnost_ui::watch::Action;
+                let m = self.mods;
+                if m.force_move
+                    || m.force_fire
+                    || self.group_held
+                    || (m.force_select && k != Key::Char('+'))
+                {
+                    return;
+                }
+                let action = match k {
+                    Key::Char(c @ '0'..='8') => {
+                        s.watch_number((c as u8 - b'0') as usize);
+                        return;
+                    }
+                    Key::Char('-') => Action::ZoomOut,
+                    Key::Char('+' | '=') => Action::ZoomIn,
+                    _ => return,
+                };
+                s.watch_action(action, None);
+            }
             None => {
                 // spec: S-0213 claim 22 (the control-group defaults: the digit alone selects the group, Shift with it adds the group to the selection, Ctrl with it makes the group, Alt with it selects the group and centres the view; digits 1 to 9 for groups 1 to 9 and 0 for group 10)
                 // design: a digit no other binding takes; with several modifiers Ctrl wins, then Alt, then Shift. On the web the held make-group key plays Ctrl's part (M8 A4 round 5 seams).
@@ -1465,6 +1489,13 @@ impl Client {
     /// The window lost or gained the focus (S-0201 claim 9).
     pub fn focus(&mut self, on: bool) {
         self.focused = on;
+        // A watch shortcut can arrive before the first update with the
+        // new focus state. Gate all camera controls immediately.
+        if let Some(s) = self.session.as_mut()
+            && s.play.watching()
+        {
+            s.focused = on;
+        }
         if !on {
             self.held = [false; 4];
             self.group_held = false;
