@@ -13,9 +13,9 @@
 // (3) it is not a balance change (D14). Each entry cites its claim and what it answers. The list
 // is kept short; docs/m8-claims/c7-play-fixes.md gives the entries considered and rejected.
 //
-// Our own pathing improvements (the lead's decision of 2026-10-29, M8 step C7 parts 4 and 5)
+// Our own pathing improvements (the lead's decision of 2026-10-29, M8 step C7 parts 4 to 7)
 // are admitted without condition (1): their off position is our design, marked
-// `// design: C7-P4 <name>` or `// design: C7-P5 <name>` in the code and described in
+// with the respective C7 part number in the code and described in
 // docs/m8-claims/c7-pathing.md, which also gives the synthetic scenario that shows the bug in
 // the on position. Conditions (2) and (3) still hold.
 {
@@ -124,6 +124,41 @@
       // cells, block each other one step short of them and give up the move.
       // Answers: the scenario "harvesters" of docs/m8-claims/c7-pathing.md.
       "harvest_cell_shared": false,
+      // Our design, C7-P7 (S-0207 claims 7 and 15, S-0208 claim 3,
+      // S-0209 claims 1 and 10, S-0212 claim 22, S-0503 claim 5).
+      // Vehicles and walkers can pass through each other even when their
+      // reserved cells or positions differ. Check the actual steps too.
+      "crossing_tracks_unchecked": false,
+      // Our design, C7-P7 (S-0009 claim 46, S-0404 claim 13, S-0406
+      // claim 3, S-0211 claims 10 and 12). An open starting cell, a tile
+      // number in the yard range or a clear bridge deck can hide dry land
+      // underneath. Check the water and the space a ship will actually use.
+      // Check every starting unit's terrain and search around occupied
+      // base starts. An empty cell can still be impassable rock.
+      "unchecked_unit_placement": false,
+      // S-0009 claim 46 and Edge cases. With no side position left, keep
+      // searching instead of stacking starting infantry at the centre.
+      "starting_infantry_share_centre": false,
+      // S-0208 claims 6 and 14 and Edge cases. A fast walker can oscillate
+      // across the target indefinitely and a slow one can run in place
+      // when both components of its step round to zero.
+      "walker_overshoot": false,
+      "slow_walker_stall": false,
+      // Our design, C7-P7 (S-0107 claims 8 and 10, S-0208 claims 6 and
+      // 18). Keep the stride when the next step requires a new path.
+      // The speed fraction for gameplay still falls to zero.
+      "walk_cycle_restarts_on_repath": false,
+      // S-0107 claim 7 and Edge cases. Keep the requested sequence when a
+      // substitute, e.g. panic, has no frames and would freeze the sprite.
+      "unchecked_substitute": false,
+      // S-0107 claims 3 and 9 and Edge cases. Show the closest compass
+      // direction and keep a completed looping sequence from turning
+      // the body back to its declared direction on every tick.
+      "infantry_facing_sector_skew": false,
+      "repeat_direction_snap": false,
+      // S-0107 claim 7 and Edge cases. Allow a hover cycle whose first
+      // frame is at index zero, provided it actually has frames.
+      "hover_needs_nonzero_start": false,
       // S-0108 claims 11 and 18 and Edge cases (quirks.ungranted_super_reads_clock off): a
       // superweapon building's slots count a record that is not granted as not charged, so its
       // grand opening starts super-1 and the charge check waits for the grant. On (the

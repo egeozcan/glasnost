@@ -9174,6 +9174,11 @@
           "type": "boolean",
           "default": true
         },
+        "crossing_tracks_unchecked": {
+          "description": "Ground movement checks reserved cells and standing positions only.\nOff (our design, C7 part 7), also check the space between them\non drive tracks, hover headings and walking steps, including\nturns and diagonal crossings.",
+          "type": "boolean",
+          "default": true
+        },
         "crush_slowdown_counts_self": {
           "description": "The driving vehicle counts itself as a vehicle in the cell it drives into.",
           "type": "boolean",
@@ -9885,7 +9890,7 @@
           "default": true
         },
         "infantry_facing_sector_skew": {
-          "description": "Infantry facing groups are skewed 1024 facing units counter-clockwise. Not consulted by the\nsimulation: the facing group picks a drawn frame only, and the map view applies the skew\n(`infantry_frame`) with no off position yet (#327).",
+          "description": "Infantry facing groups are skewed 1024 facing units counter-clockwise.\nOff, the renderer centres the eight sectors on the compass points.",
           "type": "boolean",
           "default": true
         },
@@ -11154,6 +11159,11 @@
           "type": "boolean",
           "default": true
         },
+        "unchecked_unit_placement": {
+          "description": "Units can start on impassable terrain, base vehicles can overlap\nand ships can launch on dry ground. Off (our design, C7 part 7),\nrequire passable starting cells and suitable water for yards and ships.",
+          "type": "boolean",
+          "default": true
+        },
         "uncloak_from_cloaking_full_duration": {
           "description": "An uncloak started while cloaking takes the full duration; off: it starts from the current stage.",
           "type": "boolean",
@@ -11301,6 +11311,11 @@
         },
         "voxel_turret_exact_aim": {
           "description": "A building with a voxel turret must point exactly at its target.",
+          "type": "boolean",
+          "default": true
+        },
+        "walk_cycle_restarts_on_repath": {
+          "description": "Running out of stored path steps interrupts an infantry sequence.\nOff (our design, C7 part 7), retain the stride through an intermediate\narrival and the immediate choice of a new walking target.",
           "type": "boolean",
           "default": true
         },

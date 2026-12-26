@@ -204,9 +204,8 @@ pub struct Quirks {
     // spec: S-0107 claim 14; S-0208
     #[serde(default = "on")]
     pub cow_idle: bool,
-    /// Infantry facing groups are skewed 1024 facing units counter-clockwise. Not consulted by the
-    /// simulation: the facing group picks a drawn frame only, and the map view applies the skew
-    /// (`infantry_frame`) with no off position yet (#327).
+    /// Infantry facing groups are skewed 1024 facing units counter-clockwise.
+    /// Off, the renderer centres the eight sectors on the compass points.
     // spec: S-0107 claim 3
     #[serde(default = "on")]
     pub infantry_facing_sector_skew: bool,
@@ -587,6 +586,25 @@ pub struct Quirks {
     // spec: S-0402 claim 4 (the ring search's acceptable cell; the off position is our design, the lead's decision of 2026-10-29)
     #[serde(default = "on")]
     pub harvest_cell_shared: bool,
+    /// Ground movement checks reserved cells and standing positions only.
+    /// Off (our design, C7 part 7), also check the space between them
+    /// on drive tracks, hover headings and walking steps, including
+    /// turns and diagonal crossings.
+    // spec: S-0207 claims 7 and 15, S-0208 claim 3, S-0209 claim 1, S-0503 claim 5 (the off position is our design)
+    #[serde(default = "on")]
+    pub crossing_tracks_unchecked: bool,
+    /// Units can start on impassable terrain, base vehicles can overlap
+    /// and ships can launch on dry ground. Off (our design, C7 part 7),
+    /// require passable starting cells and suitable water for yards and ships.
+    // spec: S-0009 claim 46, S-0404 claim 13, S-0406 claim 3, S-0211 claims 10 and 12 (the off position is our design)
+    #[serde(default = "on")]
+    pub unchecked_unit_placement: bool,
+    /// Running out of stored path steps interrupts an infantry sequence.
+    /// Off (our design, C7 part 7), retain the stride through an intermediate
+    /// arrival and the immediate choice of a new walking target.
+    // spec: S-0107 claims 8 and 10, S-0208 claims 6 and 18 (the off position is our design)
+    #[serde(default = "on")]
+    pub walk_cycle_restarts_on_repath: bool,
     /// The harvester-truce exception of row I15 never applies.
     // spec: S-0214 Edge cases
     #[serde(default = "on")]
@@ -2551,6 +2569,9 @@ impl Default for Quirks {
             group_spread_no_detour: true,
             rally_point_shared: true,
             harvest_cell_shared: true,
+            crossing_tracks_unchecked: true,
+            unchecked_unit_placement: true,
+            walk_cycle_restarts_on_repath: true,
             hijack_truce_harvester_check: true,
             permadisguise_attack_cursor: true,
             empty_box_release_click: true,
@@ -3307,6 +3328,12 @@ impl Quirks {
             ("group_spread_no_detour", self.group_spread_no_detour),
             ("rally_point_shared", self.rally_point_shared),
             ("harvest_cell_shared", self.harvest_cell_shared),
+            ("crossing_tracks_unchecked", self.crossing_tracks_unchecked),
+            ("unchecked_unit_placement", self.unchecked_unit_placement),
+            (
+                "walk_cycle_restarts_on_repath",
+                self.walk_cycle_restarts_on_repath,
+            ),
             (
                 "hijack_truce_harvester_check",
                 self.hijack_truce_harvester_check,

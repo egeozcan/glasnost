@@ -19,8 +19,8 @@ mod pathing_common;
 
 use pathing_common::*;
 
-/// Our switches (C7 parts 4 to 6), each defaulting to the original.
-const DESIGN: [&str; 7] = [
+/// Our switches (C7 parts 4 to 7), each defaulting to the original.
+const DESIGN: [&str; 10] = [
     "path_through_stalled_blockers",
     "deadlock_no_yield",
     "jammed_move_dropped",
@@ -28,6 +28,9 @@ const DESIGN: [&str; 7] = [
     "group_spread_no_detour",
     "rally_point_shared",
     "harvest_cell_shared",
+    "crossing_tracks_unchecked",
+    "unchecked_unit_placement",
+    "walk_cycle_restarts_on_repath",
 ];
 
 /// The seeds the table is measured over.
@@ -51,6 +54,11 @@ fn cost() {
         ),
         // design: C7-P6 hold (the layer without the hold, for its tick cost)
         ("layer, no hold", layer_without(&["jammed_move_dropped"])),
+        // design: C7-P7. Isolate the per-step clearance checks.
+        (
+            "layer, no clearance",
+            layer_without(&["crossing_tracks_unchecked"]),
+        ),
     ];
     println!(
         "| Scenario | {} ns/tick |",
@@ -58,7 +66,7 @@ fn cost() {
     );
     let names: Vec<&str> = all(Rules::Reference, 7).iter().map(|s| s.name).collect();
     for (i, name) in names.iter().enumerate() {
-        let mut best = [u128::MAX; 5];
+        let mut best = sets.map(|_| u128::MAX);
         for _ in 0..rounds {
             for (k, (_, r)) in sets.iter().enumerate() {
                 let s = all(*r, 7).swap_remove(i);
@@ -68,10 +76,7 @@ fn cost() {
                 best[k] = best[k].min(t0.elapsed().as_nanos() / bound);
             }
         }
-        println!(
-            "| {name} | {} | {} | {} | {} | {} |",
-            best[0], best[1], best[2], best[3], best[4]
-        );
+        println!("| {name} | {} |", best.map(|v| v.to_string()).join(" | "));
     }
 }
 
