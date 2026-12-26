@@ -1152,8 +1152,20 @@ impl Client {
         }
     }
 
+    /// A press from a watch match does not belong to the screen that
+    /// replaces it, even if a button appears at the same position.
+    fn cancel_watch_gesture(&mut self) {
+        if self.session.as_ref().is_some_and(|s| s.play.watching()) {
+            self.press = None;
+            self.touches.discard_gesture();
+        }
+    }
+
     /// What the client does after a gesture in the game.
     fn session_event(&mut self, e: SessionEvent) {
+        if !matches!(e, SessionEvent::None) {
+            self.cancel_watch_gesture();
+        }
         match e {
             SessionEvent::Leave => {
                 self.session = None;
@@ -1305,7 +1317,14 @@ impl Client {
             s.delete_key();
             return;
         }
-        match bound_with(&self.settings.bindings, k) {
+        // A number assigned to a player command still opens its profile
+        // when there is no played house. Diagnostics work in both modes.
+        let binding = bound_with(&self.settings.bindings, k).filter(|b| {
+            !s.play.watching()
+                || !matches!(k, Key::Char('0'..='8'))
+                || matches!(b, Bound::PathReport | Bound::Mark | Bound::Trace)
+        });
+        match binding {
             Some(Bound::Options) => {
                 s.open_options();
             }
@@ -1516,6 +1535,7 @@ impl Client {
             s.focused = on;
         }
         if !on {
+            self.cancel_watch_gesture();
             self.held = [false; 4];
             self.group_held = false;
             // The key-up of a held type-select key may not come back: the
@@ -1641,6 +1661,7 @@ impl Client {
         }
         self.captions.update(now_ms);
         if let Some(end) = s.play.end() {
+            self.cancel_watch_gesture();
             self.shell.game_over(end);
             if let Some(a) = self.audio.as_mut() {
                 // spec: S-0703 claim 12 and S-0701 claim 30 (our engine: the end screen opens at the end of the cycle that runs the end delay's final tick, after that cycle's audio pass; no music update after it; the score track starts)

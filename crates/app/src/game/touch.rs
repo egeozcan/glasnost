@@ -187,6 +187,14 @@ impl Touches {
         self.contacts.iter().any(|c| c.down)
     }
 
+    /// Ignore the rest of a gesture while keeping emulated mouse events
+    /// quiet until the fingers have actually lifted.
+    pub(super) fn discard_gesture(&mut self) {
+        if self.active() {
+            self.mode = Mode::Spent;
+        }
+    }
+
     /// Whether mouse events at host time `now_ms` are dropped: a finger is
     /// down, or the last touch event was less than [`MOUSE_QUIET_MS`] ago.
     pub fn mouse_quiet(&self, now_ms: i64) -> bool {

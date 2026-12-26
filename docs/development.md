@@ -526,6 +526,8 @@ Production shows each current item, progress, any hold or wait for funds, readin
 
 Click a row or press **1**–**8**. The first profile opens with **Player** vision and follows the selected computer. Use the arrows beside **All players** to switch, carrying the vision setting across. **0** or **All players** returns to the unrestricted overview without changing the zoom. Use **Tab**, **Shift+Tab** and **Space** for keyboard navigation.
 
+While watching, profile numbers take priority over custom player commands. Numbers bound to a pathing report, mark or trace still run that diagnostic. The saved bindings stay the same.
+
 ### Camera
 
 The wheel zooms about the pointer over the map. **−** and **+** (also **=**) and the sidebar buttons zoom about the centre. Clicking the percentage resets to 100%. The battlefield gets a larger source raster and keeps its display rectangle. Picking, overlays and both compositors use the same integer pixel centres. The radar outline, scrolling, edge clamps, audio and path reports use the actual world view. Watch inspection can reach objects beyond the 500-candidate selection-band cutoff of S-0214 claim 20.

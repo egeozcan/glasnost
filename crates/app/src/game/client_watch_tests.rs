@@ -338,6 +338,49 @@ fn a_watch_game_ends_with_the_winner_named_and_replays() {
     }
 }
 
+// spec: S-0414 claims 7 and 11. The result remains on screen when the
+// last gesture of a watch game happens to end over Main menu.
+#[test]
+fn watch_results_require_a_new_press() {
+    use super::super::touch::Phase;
+    for touch in [true, false] {
+        let size = (800, 600);
+        let mut c = client(size, 100);
+        start_watch(&mut c);
+        let s = session_mut(&mut c);
+        while glasnost_sim::orders::blocked(s.play.world()) {
+            s.step();
+        }
+        let loser = players(s)[1];
+        assert!(s.play.game.issue(loser, Order::Surrender));
+        while s.play.running() {
+            s.step();
+            assert!(s.play.world().tick < 2_000);
+        }
+        let (_, targets) = s.play.end().unwrap().view(size, None);
+        let p = targets.rect_of(&()).unwrap().centre();
+        assert!(s.on_map(p));
+        if touch {
+            c.touch(Phase::Start, 1, p, 0, Modifiers::default());
+        } else {
+            c.pointer_down(Button::Left, p);
+        }
+        c.update(100_000);
+        let _ = c.frame();
+        assert!(c.end().is_some());
+        if touch {
+            c.touch(Phase::End, 1, p, 20, Modifiers::default());
+            assert!(c.mouse_quiet(30));
+        } else {
+            c.pointer_up(Button::Left, p, Modifiers::default());
+        }
+        assert!(c.end().is_some(), "a held press dismissed the result");
+        c.touch(Phase::Start, 1, p, 50, Modifiers::default());
+        c.touch(Phase::End, 1, p, 70, Modifiers::default());
+        assert_eq!(c.shell.screen, Screen::Menu);
+    }
+}
+
 fn watch_click(c: &mut Client, action: glasnost_ui::watch::Action) {
     let _ = c.frame();
     let r = session(c)
@@ -831,6 +874,31 @@ fn watch_controls_work_from_the_keyboard_alone() {
         Some(HudHit::Watch(Action::Profile(ps[1])))
     );
     assert!(session(&c).play.game.replay().orders.is_empty());
+}
+
+// design: watch mode. A binding for a command that needs a played
+// house does not take a profile number away. Diagnostics still work.
+#[test]
+fn watch_numbers_survive_custom_gameplay_bindings() {
+    let mut c = client((800, 600), 100);
+    c.settings.bindings.rebind(Action::Stop, '1').unwrap();
+    c.settings.bindings.rebind(Action::RouteMode, '0').unwrap();
+    c.settings.bindings.rebind(Action::Mark, '2').unwrap();
+    start_watch(&mut c);
+    let first = players(session(&c))[0];
+    key(&mut c, Key::Char('1'));
+    assert_eq!(profile(&c).house, first);
+    key(&mut c, Key::Char('2'));
+    assert_eq!(profile(&c).house, first);
+    let s = session_mut(&mut c);
+    let look = s.look();
+    let report = s.play.capture.bundle(&s.play.game, false, look).unwrap();
+    assert_eq!(report.marks, vec![s.play.world().tick]);
+    key(&mut c, Key::Char('0'));
+    assert!(session(&c).watch_model().profile.is_none());
+    assert!(session(&c).play.game.replay().orders.is_empty());
+    assert_eq!(c.settings.bindings.action('1'), Some(Action::Stop));
+    assert_eq!(c.settings.bindings.action('0'), Some(Action::RouteMode));
 }
 
 #[test]
