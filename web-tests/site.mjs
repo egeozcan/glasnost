@@ -75,7 +75,22 @@ try {
     if (m.type() === "error" || m.type() === "warning") console.log(`[console.${m.type()}] ${m.text().split("\n")[0]}`);
   });
   page.on("pageerror", (e) => check(false, `page error: ${e.message}`));
-  const shot = (name) => page.screenshot({ path: path.join(outDir, `site-${name}.png`) });
+  // Until the page draws steadily: with software rendering on a slow machine
+  // the first frame after a mount takes seconds, and a screenshot asked for
+  // during it never comes back.
+  const steady = () => page.evaluate(async () => {
+    const frame = () => new Promise((r) => requestAnimationFrame(r));
+    let last = await frame();
+    for (let quick = 0; quick < 5;) {
+      const now = await frame();
+      quick = now - last < 1_000 ? quick + 1 : 0;
+      last = now;
+    }
+  });
+  const shot = async (name) => {
+    await steady();
+    await page.screenshot({ path: path.join(outDir, `site-${name}.png`) });
+  };
   const mounted = () => page.evaluate(() => document.body.dataset.glasnostMount);
   const packRequests = () => requests.filter((r) => r.startsWith(`${base}pack/`)).length;
   // The loader leaves when the pack is mounted; its message says what went wrong.
@@ -86,6 +101,7 @@ try {
       { timeout: 180_000 },
     );
     if (!(await page.locator("#loader").isHidden())) throw new Error(await page.locator("#message").innerText());
+    await steady();
   };
 
   await page.goto(url);
@@ -97,7 +113,6 @@ try {
   check(!/electronic arts|command & conquer|red alert|yuri/i.test(visible), "the page names no other game");
   check(page.url() === url, "the address stays as it was");
   check((await page.locator("#source").getAttribute("href")).endsWith(`/tree/${site.commit}`), "the source link names the commit");
-  await page.waitForTimeout(500);
   await shot("menu");
 
   // Game folder, the third entry of the main menu, by keyboard.
@@ -126,7 +141,6 @@ try {
   await page.waitForFunction(() => document.body.dataset.glasnostMount, null, { timeout: 60_000 });
   const own = await mounted();
   check(/^mounted:\d+$/.test(own) && own !== pack, `a picked folder takes the pack's place (${pack} -> ${own})`);
-  await page.waitForTimeout(500);
   await shot("folder");
 
   const before = packRequests();
@@ -137,13 +151,12 @@ try {
   // Skirmish, then Start (as in touch.mjs).
   await page.keyboard.press("Enter");
   await page.keyboard.press("Enter");
-  await page.waitForTimeout(1_500);
+  await steady();
   await page.keyboard.press("Shift+Tab");
   await page.keyboard.press("Space");
   const started = await page
     .waitForFunction(() => (document.body.dataset.glasnostView ?? "") !== "", null, { timeout: 240_000 })
     .then(() => true, () => false);
-  await page.waitForTimeout(1_000);
   await shot("game");
   check(started, "a skirmish starts");
   check(await page.locator("#about").isHidden(), "the links leave with the first key in the game");
