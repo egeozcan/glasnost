@@ -2652,7 +2652,14 @@ impl Client {
     }
 
     fn pump_network(&mut self, now_ms: i64) {
+        let screen = std::mem::discriminant(&self.shell.screen);
         self.net_pump(now_ms);
+        if screen != std::mem::discriminant(&self.shell.screen) {
+            // A disconnect can replace the game or room before layout.
+            // No release belongs to the new screen, even on old targets.
+            self.held = [false; 4];
+            self.cancel_game_gesture();
+        }
         self.last_net_pump = Some(now_ms);
     }
 
@@ -5640,10 +5647,7 @@ pub(super) mod idle_loop_tests {
         assert_eq!(c.next_wake_ms(now), c.net_wait_ms(now));
     }
 
-    // nocite: the relay's room and chat can change at an unchanged length
-    // while no user events or simulation ticks are driving a redraw.
-    #[test]
-    fn background_updates_notice_room_and_chat_edits_and_chat_expiry() {
+    fn room_with_chat() -> Client {
         use glasnost_net::lobby::{MapChoice, MemberView, Offered, RoomView};
         use glasnost_ui::chat::Line;
 
@@ -5683,6 +5687,14 @@ pub(super) mod idle_loop_tests {
                 notice: false,
             },
         ));
+        c
+    }
+
+    // nocite: the relay's room and chat can change at an unchanged length
+    // while no user events or simulation ticks are driving a redraw.
+    #[test]
+    fn background_updates_notice_room_and_chat_edits_and_chat_expiry() {
+        let mut c = room_with_chat();
         c.update(1000);
         let _ = c.frame();
         assert!(!c.background_pump(1050));
@@ -5702,6 +5714,71 @@ pub(super) mod idle_loop_tests {
         assert!(c.background_pump(11000), "a visible line expired");
         let _ = c.frame();
         assert!(!c.redraw_due(11001), "the expiry has been drawn");
+    }
+
+    // Both the previous Multiplayer targets and a new Reconnect button
+    // can be live at release time. Only a fresh press may use them.
+    fn disconnect_during_press(mut c: Client, action: NetHit, drawn: bool, touch: bool) {
+        use crate::game::link::LinkState;
+        use glasnost_net::lobby::{ToRelay, wire};
+        let mods = Modifiers::default();
+        c.net_targets = c.netform.view(c.ui_size(), "", false, false, None).1;
+        let _ = c.frame();
+        let target = if drawn { action } else { NetHit::Host };
+        let at = if target == NetHit::Reconnect {
+            Point::new(437, 416)
+        } else {
+            c.net_targets.rect_of(&NetHit::Host).unwrap().centre()
+        };
+        if touch {
+            c.touch(touch::Phase::Start, 1, at, 0, mods);
+            assert!(c.touches.active());
+        } else {
+            c.pointer_down(Button::Left, at);
+        }
+        TEST_LINK_STATE.set(LinkState::Closed("test".into()));
+        assert!(c.background_pump(10));
+        assert_eq!(c.shell.screen, Screen::Multiplayer);
+        TEST_LINK_STATE.set(LinkState::Open);
+        TEST_LINK_SENT.set(None);
+        if drawn {
+            let _ = c.frame();
+        }
+        assert_eq!(c.net_targets.hit(at), Some(target));
+        if touch {
+            c.touch(touch::Phase::End, 1, at, 20, mods);
+        } else {
+            c.pointer_up(Button::Left, at, mods);
+        }
+        assert!(
+            TEST_LINK_SENT.take().is_none(),
+            "{action:?} drawn={drawn} touch={touch}"
+        );
+        assert!(c.net.is_none());
+        let _ = c.frame();
+        let new = c.net_targets.rect_of(&action).unwrap().centre();
+        if touch {
+            c.touch(touch::Phase::Start, 2, new, 30, mods);
+            c.touch(touch::Phase::End, 2, new, 40, mods);
+        } else {
+            access_tests::click_at(&mut c, new);
+        }
+        let sent = wire::decode(&TEST_LINK_SENT.take().unwrap()).unwrap();
+        assert!(matches!(
+            (action, sent),
+            (NetHit::Reconnect, ToRelay::Rejoin { .. }) | (NetHit::Host, ToRelay::Create { .. })
+        ));
+    }
+
+    // nocite: network menu transitions.
+    #[test]
+    fn disconnect_cancels_game_and_room_presses_before_the_next_layout() {
+        for drawn in [true, false] {
+            for touch in [false, true] {
+                disconnect_during_press(network_game(), NetHit::Reconnect, drawn, touch);
+                disconnect_during_press(room_with_chat(), NetHit::Host, drawn, touch);
+            }
+        }
     }
 
     // nocite: our own multiplayer relay connection status and background network pump
