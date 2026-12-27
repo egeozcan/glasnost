@@ -11,6 +11,7 @@ use glasnost_map::{CellXY, NO_OVERLAY};
 use glasnost_rules::sim::MovementZone;
 
 use crate::cells::position;
+use crate::combat::data::WeaponId;
 use crate::passability;
 use crate::rules::UnitRules;
 use crate::rules::{Behaviour, Kind};
@@ -144,39 +145,33 @@ pub fn counts_as_moving(w: &World, id: ObjectId) -> bool {
     o.dest.is_some() || o.body.turning(w.tick) || in_progress(w, id)
 }
 
-/// The weapon name in a mobile unit's primary slot (`secondary` false) or
-/// secondary slot at its current veterancy rank (S-0209 Terms, *armed* and
-/// *has a primary weapon*): an elite unit has the elite weapon of a slot
-/// when its type gives one, otherwise the ordinary one. A multi-turret
-/// type's selected weapon is not read (a seam): its slots are read as any
-/// other type's.
-fn slot_name(w: &World, id: ObjectId, secondary: bool) -> Option<&String> {
-    let o = w.obj(id)?;
-    let u = w.rules().unit(o.kind, o.type_index)?;
-    let (ordinary, elite) = if secondary {
-        (&u.secondary, &u.raw.elite_secondary)
-    } else {
-        (&u.primary, &u.raw.elite_primary)
-    };
-    // spec: S-0209 Terms (Armed: the weapons at the current veterancy rank; an elite unit has the elite weapon of a slot when its type gives one, otherwise the ordinary one)
-    if crate::combat::veterancy::rank(w, id) == crate::combat::veterancy::Rank::Elite
-        && let Some(e) = elite.as_ref()
+/// The two named weapons at the current rank (S-0209 Terms), independent
+/// of the selected turret. An absent name is `None`, an unresolved name
+/// is `Some(None)` and still counts in the armed test and the primary rows.
+// spec: S-0209 Terms (primary and secondary)
+fn named_weapons(o: &Object, unit: Option<&UnitRules>) -> [Option<Option<WeaponId>>; 2] {
+    let Some(u) = unit else { return [None, None] };
+    let [primary, secondary, elite_primary, elite_secondary] = u.combat.named_slots;
+    // spec: S-0209 Terms (even an unknown elite name overrides its ordinary slot)
+    if (elite_primary.is_some() || elite_secondary.is_some())
+        && crate::combat::veterancy::rank_of(o.combat.experience)
+            == crate::combat::veterancy::Rank::Elite
     {
-        return Some(e);
+        [elite_primary.or(primary), elite_secondary.or(secondary)]
+    } else {
+        [primary, secondary]
     }
-    ordinary.as_ref()
 }
 
 /// The mean damage armed test of a walker (S-0209 Terms, *armed*).
-fn walker_armed(w: &World, id: ObjectId) -> bool {
+fn walker_armed(w: &World, o: &Object, unit: Option<&UnitRules>) -> bool {
+    let combat = &w.rules().combat;
     let (mut sum, mut n) = (0i64, 0i64);
-    for name in [slot_name(w, id, false), slot_name(w, id, true)]
-        .into_iter()
-        .flatten()
-    {
-        let wt = w.rules().weapons.get(name);
-        sum += i64::from(wt.and_then(|x| x.damage).unwrap_or(0))
-            + i64::from(wt.and_then(|x| x.ambient_damage).unwrap_or(0));
+    for entry in named_weapons(o, unit).into_iter().flatten() {
+        if let Some(wid) = entry {
+            let wr = combat.weapon(wid);
+            sum += i64::from(wr.damage) + i64::from(wr.ambient);
+        }
         n += 1;
     }
     if n == 0 {
@@ -184,45 +179,6 @@ fn walker_armed(w: &World, id: ObjectId) -> bool {
     }
     // spec: S-0209 Terms (mean damage = trunc(Σ (d + a) / n); armed when positive)
     sum / n > 0
-}
-
-/// Whether a unit has a primary weapon (S-0209 Terms).
-fn has_primary(w: &World, id: ObjectId) -> bool {
-    let Some(o) = w.obj(id) else { return false };
-    match o.kind {
-        Kind::Building => w.rules().buildings[o.type_index as usize]
-            .raw
-            .primary
-            .is_some(),
-        // spec: S-0209 Terms (has a primary weapon: a weapon in its primary slot at its current veterancy rank)
-        _ => slot_name(w, id, false).is_some(),
-    }
-}
-
-fn primary_warhead_flag(w: &World, id: ObjectId, wall: bool) -> bool {
-    // spec: S-0209 Terms (the wall and wood rows ask it of the primary weapon at the current veterancy rank)
-    let Some(p) = slot_name(w, id, false) else {
-        return false;
-    };
-    let wh = w.rules().weapons.get(p).and_then(|x| x.warhead.as_ref());
-    wh.and_then(|h| w.rules().warheads.get(h)).is_some_and(|h| {
-        if wall {
-            h.wall.unwrap_or(false)
-        } else {
-            h.wood.unwrap_or(false)
-        }
-    })
-}
-
-fn primary_hits_ground(w: &World, id: ObjectId) -> bool {
-    // spec: S-0209 Terms (row VR10 asks it of the primary weapon at the current veterancy rank)
-    let Some(p) = slot_name(w, id, false) else {
-        return false;
-    };
-    let pj = w.rules().weapons.get(p).and_then(|x| x.projectile.as_ref());
-    // spec: S-0214 Import mapping (projectile AG absent: yes)
-    pj.and_then(|n| w.rules().projectiles.get(n))
-        .is_none_or(|x| x.ag.unwrap_or(true))
 }
 
 /// Whether `mover` is a crusher (S-0210 claim 1).
@@ -362,9 +318,9 @@ pub struct Mover<'a> {
 }
 
 /// What the entry outcomes read of a mover's primary weapon (S-0209
-/// claims 4 and 5): [`has_primary`], [`primary_warhead_flag`] for walls and
-/// for wood, and [`primary_hits_ground`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// claims 4 and 5): whether it has a primary weapon, its warhead's wall
+/// and wood flags, and whether its projectile hits the ground.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Primary {
     has: bool,
     wall: bool,
@@ -373,12 +329,33 @@ struct Primary {
 }
 
 impl Primary {
-    fn of(w: &World, id: ObjectId) -> Self {
+    fn of(w: &World, mv: &Mover<'_>) -> Self {
+        if mv.o.kind == Kind::Building {
+            return Self {
+                has: w.rules().buildings[mv.o.type_index as usize]
+                    .raw
+                    .primary
+                    .is_some(),
+                ..Self::default()
+            };
+        }
+        // spec: S-0209 Terms (wall, wood and VR10 use the primary weapon at the current rank)
+        let Some(entry) = named_weapons(mv.o, mv.unit)[0] else {
+            return Self::default();
+        };
+        let combat = &w.rules().combat;
+        let (wall, wood) = entry
+            .and_then(|wid| combat.warhead_of(wid))
+            .map_or((false, false), |h| (h.wall, h.wood));
+        // spec: S-0214 Import mapping (projectile AG absent: yes)
+        let ground = entry
+            .and_then(|wid| combat.projectile_of(wid))
+            .is_none_or(|p| p.ag);
         Self {
-            has: has_primary(w, id),
-            wall: primary_warhead_flag(w, id, true),
-            wood: primary_warhead_flag(w, id, false),
-            ground: primary_hits_ground(w, id),
+            has: true,
+            wall,
+            wood,
+            ground,
         }
     }
 }
@@ -387,14 +364,15 @@ impl<'a> Mover<'a> {
     /// The mover `id` of `w`; none when it does not exist.
     pub fn of(w: &'a World, id: ObjectId) -> Option<Self> {
         let o = w.obj(id)?;
+        let unit = w.rules().unit(o.kind, o.type_index);
         Some(Self {
             id,
             o,
-            unit: w.rules().unit(o.kind, o.type_index),
+            unit,
             crusher: is_crusher(w, id),
             walker: (o.kind == Kind::Infantry).then(|| {
                 (
-                    walker_armed(w, id),
+                    walker_armed(w, o, unit),
                     mission_target(w, id),
                     crate::econ::slaves::master_of(w, id),
                 )
@@ -405,7 +383,7 @@ impl<'a> Mover<'a> {
 
     /// The mover's [`Primary`] in `w` (the world it was read from).
     fn primary(&self, w: &World) -> Primary {
-        *self.primary.get_or_init(|| Primary::of(w, self.id))
+        *self.primary.get_or_init(|| Primary::of(w, self))
     }
 }
 
@@ -466,14 +444,12 @@ pub fn infantry_outcome_of(w: &World, mv: &Mover<'_>, c: CellXY, reference: i32)
     };
     let (armed, mission, master) = mv.walker.unwrap_or_else(|| {
         (
-            walker_armed(w, mover),
+            walker_armed(w, m, mv.unit),
             mission_target(w, mover),
             crate::econ::slaves::master_of(w, mover),
         )
     });
-    // 4c: occupants, listing order; overrides.
-    let mut values: Vec<(bool, Option<Outcome>)> = Vec::new();
-    // 4b: overlays (index 0, ahead of every occupant).
+    // 4b: overlays (ahead of every occupant).
     let mut overlay_value = None;
     let not_human = m.owner.is_some_and(|h| !w.houses[usize::from(h.0)].human);
     if cell.overlay != NO_OVERLAY
@@ -498,6 +474,7 @@ pub fn infantry_outcome_of(w: &World, mv: &Mover<'_>, c: CellXY, reference: i32)
             Outcome::EnemyObstacle
         });
     }
+    // 4c: occupants, listing order; overrides.
     // spec: S-0209 claim 4 (row WP4: a building in the cell that is the walker's mission target, or has its reference point, S-0204 claim 4, in the mission-target cell)
     let wp4 = w.cells.list(c, obj_layer).iter().copied().find(|&b| {
         w.obj(b).is_some_and(|o| o.kind == Kind::Building)
@@ -507,7 +484,10 @@ pub fn infantry_outcome_of(w: &World, mv: &Mover<'_>, c: CellXY, reference: i32)
                 None => false,
             }
     });
-    let mut override_value: Option<(usize, Outcome)> = None;
+    let mut override_value: Option<Outcome> = None;
+    let mut earlier_blocked = false;
+    let mut later_blocked = false;
+    let mut cval = overlay_value.unwrap_or(Outcome::Clear);
     let mut excused = false;
     for &oid in w.cells.list(c, obj_layer) {
         if oid == mover {
@@ -609,43 +589,40 @@ pub fn infantry_outcome_of(w: &World, mv: &Mover<'_>, c: CellXY, reference: i32)
             // spec: S-0209 claim 4 (row WP28: other enemy objects, armed)
             (false, Some(enemy_obstacle(w, mover, oid)))
         };
-        if v.0 && override_value.is_none() {
-            override_value = Some((values.len(), v.1.unwrap_or(Outcome::Clear)));
+        if v.0 {
+            if override_value.is_none() {
+                override_value = Some(v.1.unwrap_or(Outcome::Clear));
+            }
+        } else if let Some(out) = v.1 {
+            if out == Outcome::Blocked {
+                if override_value.is_none() {
+                    earlier_blocked = true;
+                } else {
+                    later_blocked = true;
+                }
+            }
+            cval = cval.max(out);
         }
-        values.push(v);
     }
     // spec: S-0209 claim 4 (4a: the zero walker speed check applies outside the listed cases, also when the mission-target override WP3 decides)
-    if let Some(u) = w.rules().unit(m.kind, m.type_index)
+    if let Some(u) = mv.unit
         && let Some(class) = u.class
         && !passability::enterable_by_class(r, w, c, Some(class), u.zone, false)
         && obj_layer == Layer::Ground
     {
         return Outcome::Blocked;
     }
-    if let Some((k, value)) = override_value {
+    if let Some(value) = override_value {
         // spec: S-0209 claim 4 (an override: blocked when an earlier value is blocked, else the override's value)
-        let earlier_blocked = overlay_value == Some(Outcome::Blocked)
-            || values[..k]
-                .iter()
-                .any(|v| !v.0 && v.1 == Some(Outcome::Blocked));
+        let earlier = overlay_value == Some(Outcome::Blocked) || earlier_blocked;
         // spec: S-0209 Edge cases (`quirks.occupancy_override_hides_later_blockers` off: any blocked occupant decides)
-        let later_blocked = !r.quirks.occupancy_override_hides_later_blockers
-            && values[k + 1..]
-                .iter()
-                .any(|v| !v.0 && v.1 == Some(Outcome::Blocked));
-        return if earlier_blocked || later_blocked {
+        let later = !r.quirks.occupancy_override_hides_later_blockers && later_blocked;
+        return if earlier || later {
             Outcome::Blocked
         } else {
             value
         };
     }
-    let cval = values
-        .iter()
-        .filter(|v| !v.0)
-        .filter_map(|v| v.1)
-        .chain(overlay_value)
-        .max()
-        .unwrap_or(Outcome::Clear);
     let Some(rec) = w.cells.occ(c, rec_layer) else {
         return Outcome::Blocked;
     };
@@ -759,10 +736,12 @@ pub fn vehicle_outcome_of(w: &World, mv: &Mover<'_>, c: CellXY, reference: i32) 
             Some(Outcome::Blocked)
         };
     }
-    let mut values: Vec<Option<Outcome>> = Vec::new();
     let mut crushable_occupant = false;
     let mut self_listed = false;
-    let mut override_value = None;
+    let mut override_value: Option<Outcome> = None;
+    let mut earlier_blocked = false;
+    let mut later_blocked = false;
+    let mut cval = overlay_value.unwrap_or(Outcome::Clear);
     for &oid in w.cells.list(c, obj_layer) {
         let Some(o) = w.obj(oid) else { continue };
         if oid == mover {
@@ -904,32 +883,31 @@ pub fn vehicle_outcome_of(w: &World, mv: &Mover<'_>, c: CellXY, reference: i32) 
             v = Some(Outcome::EnemyObstacle);
         }
         if over && override_value.is_none() {
-            override_value = Some((values.len(), v.unwrap_or(Outcome::Clear)));
-            values.push(None);
+            override_value = Some(v.unwrap_or(Outcome::Clear));
             continue;
         }
-        values.push(v);
+        if let Some(out) = v {
+            if out == Outcome::Blocked {
+                if override_value.is_none() {
+                    earlier_blocked = true;
+                } else {
+                    later_blocked = true;
+                }
+            }
+            cval = cval.max(out);
+        }
     }
-    if let Some((k, value)) = override_value {
+    if let Some(value) = override_value {
         // spec: S-0209 claim 5 (the override rule as in claim 4)
-        let earlier_blocked = overlay_value == Some(Outcome::Blocked)
-            || values[..k].contains(&Some(Outcome::Blocked));
+        let earlier = overlay_value == Some(Outcome::Blocked) || earlier_blocked;
         // spec: S-0209 Edge cases (`quirks.occupancy_override_hides_later_blockers` off)
-        let later_blocked = !r.quirks.occupancy_override_hides_later_blockers
-            && values[k + 1..].contains(&Some(Outcome::Blocked));
-        return if earlier_blocked || later_blocked {
+        let later = !r.quirks.occupancy_override_hides_later_blockers && later_blocked;
+        return if earlier || later {
             Outcome::Blocked
         } else {
             value
         };
     }
-    let cval = values
-        .iter()
-        .flatten()
-        .copied()
-        .chain(overlay_value)
-        .max()
-        .unwrap_or(Outcome::Clear);
     // spec: S-0209 claim 5 (5a: the zero speed check applies outside the listed cases)
     if obj_layer == Layer::Ground
         && !passability::enterable_by_class(r, w, c, u.class, u.zone, false)
@@ -1082,3 +1060,211 @@ pub fn no_position_by_flags(w: &World, c: CellXY, walker_layer: Layer) -> bool {
 
 /// The side positions (used by tests).
 pub const SIDES: [u8; 3] = position::SIDES; // spec: S-0208 table P (the three side positions)
+
+#[cfg(test)]
+mod override_tests {
+    use super::*;
+    use crate::testkit;
+
+    // spec: S-0209 claims 4, 5 and 13, scenario C18 and Edge cases (WP3 and VP17)
+    #[test]
+    fn enter_override_can_hide_only_a_later_blocker() {
+        let mut r = testkit::combat_ruleset();
+        r.sim.infantry.get_mut("WALKER").unwrap().primary = None;
+        // nocite: synthetic map, seed, positions, houses and facings
+        let cell = CellXY::new(16, 16);
+        for hide_later in [false, true] {
+            r.globals.quirks.occupancy_override_hides_later_blockers = hide_later;
+            for blocker_first in [false, true] {
+                let mut w = testkit::game_with(&r, 16, 7);
+                let target = testkit::spawn(&mut w, Kind::Vehicle, "CART", 0, cell, 0);
+                let expected = if blocker_first {
+                    // spec: S-0209 WP22 and VP26 (both movers are unarmed)
+                    let enemy = testkit::spawn(&mut w, Kind::Vehicle, "CART", 1, cell, 0);
+                    assert_eq!(w.cells.list(cell, Layer::Ground), &[enemy, target]);
+                    Outcome::Blocked
+                } else {
+                    // spec: S-0209 WP19 and VP19 (ordinary allied building)
+                    let building = testkit::spawn(&mut w, Kind::Building, "TOWER", 0, cell, 0);
+                    assert_eq!(w.cells.list(cell, Layer::Ground), &[target, building]);
+                    if hide_later {
+                        Outcome::Clear
+                    } else {
+                        Outcome::Blocked
+                    }
+                };
+                let walker =
+                    testkit::spawn(&mut w, Kind::Infantry, "WALKER", 0, CellXY::new(15, 16), 0);
+                let vehicle =
+                    testkit::spawn(&mut w, Kind::Vehicle, "BUGGY", 0, CellXY::new(16, 15), 0);
+                for id in [walker, vehicle] {
+                    let mover = w.obj_mut(id).unwrap();
+                    mover.beh.current = Some(Behaviour::Enter);
+                    mover.dest = Some(Target::Object(target));
+                }
+                assert_eq!(
+                    infantry_outcome(&w, walker, cell, reference_level(&w, walker)),
+                    expected,
+                    "WP3 blocker_first={blocker_first}, hide_later={hide_later}"
+                );
+                assert_eq!(
+                    vehicle_outcome(&w, vehicle, cell, reference_level(&w, vehicle)),
+                    expected,
+                    "VP17 blocker_first={blocker_first}, hide_later={hide_later}"
+                );
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod weapon_tests {
+    use super::*;
+    use crate::testkit;
+
+    fn walker(r: &glasnost_rules::schema::Ruleset, elite: bool) -> (World, ObjectId) {
+        let mut w = testkit::game_with(r, 16, 7);
+        let id = testkit::spawn(&mut w, Kind::Infantry, "WALKER", 0, CellXY::new(16, 16), 0);
+        if elite {
+            // spec: S-0311 claim 1 (elite at experience 2)
+            let mode = w.rules().mode;
+            w.obj_mut(id).unwrap().combat.experience =
+                glasnost_num::F64::from_i64(2, mode).to_f32(mode);
+        }
+        (w, id)
+    }
+
+    // spec: S-0209 Terms (primary presence), S-0214 Import mapping (AG defaults to yes)
+    #[test]
+    fn unknown_primary_counts_as_named_but_an_absent_primary_does_not() {
+        let mut r = testkit::combat_ruleset();
+        for name in [None, Some(""), Some("Unknown")] {
+            r.sim.infantry.get_mut("WALKER").unwrap().primary = name.map(String::from);
+            let (w, id) = walker(&r, false);
+            let mv = Mover::of(&w, id).unwrap();
+            assert_eq!(named_weapons(mv.o, mv.unit)[0], name.map(|_| None));
+            let primary = mv.primary(&w);
+            assert_eq!(primary.has, name.is_some());
+            assert_eq!(primary.ground, name.is_some());
+            assert!(!primary.wall && !primary.wood && !mv.walker.unwrap().0);
+        }
+    }
+
+    // spec: S-0209 Terms (mean damage truncates after counting all named slots)
+    #[test]
+    fn unknown_secondary_counts_in_the_walker_mean() {
+        let mut r = testkit::combat_ruleset();
+        r.sim.weapons.get_mut("Rifle").unwrap().damage = Some(1);
+        for name in [None, Some(""), Some("Unknown")] {
+            r.sim.infantry.get_mut("WALKER").unwrap().secondary = name.map(String::from);
+            let (w, id) = walker(&r, false);
+            let mv = Mover::of(&w, id).unwrap();
+            assert_eq!(mv.walker.unwrap().0, name.is_none());
+        }
+    }
+
+    // spec: S-0209 Terms and S-0311 claim 6 (an omitted elite slot falls back independently)
+    #[test]
+    fn an_unknown_elite_name_overrides_the_ordinary_slot() {
+        let mut r = testkit::combat_ruleset();
+        for name in [None, Some(""), Some("Unknown")] {
+            r.sim.infantry.get_mut("WALKER").unwrap().elite_primary = name.map(String::from);
+            let (w, id) = walker(&r, true);
+            let mv = Mover::of(&w, id).unwrap();
+            assert!(mv.primary(&w).has);
+            assert_eq!(mv.walker.unwrap().0, name.is_none());
+        }
+    }
+
+    // spec: S-0209 Terms (existing named-slot seam), S-0308 claim 1 (numbered combat slots)
+    #[test]
+    fn occupancy_still_reads_named_slots_on_a_numbered_type() {
+        let mut r = testkit::combat_ruleset();
+        let unit = r.sim.infantry.get_mut("WALKER").unwrap();
+        unit.turret_count = Some(1);
+        unit.weapon_count = Some(1);
+        unit.combat.weapon_slots = Some(vec!["Gun".into()]);
+        unit.combat.elite_weapon_slots = Some(vec!["Rifle".into()]);
+        unit.elite_primary = Some("Gun".into());
+        for elite in [false, true] {
+            let (w, id) = walker(&r, elite);
+            let mv = Mover::of(&w, id).unwrap();
+            let ids = &w.rules().combat.weapon_index;
+            let tc = crate::combat::veterancy::type_combat(&w, id).unwrap();
+            let numbered = if elite {
+                tc.elite_slots[0]
+            } else {
+                tc.slots[0]
+            };
+            assert_eq!(numbered, Some(ids[if elite { "Rifle" } else { "Gun" }]));
+            assert_eq!(
+                named_weapons(mv.o, mv.unit)[0],
+                Some(Some(ids[if elite { "Gun" } else { "Rifle" }]))
+            );
+            assert_eq!(mv.primary(&w).wall, elite);
+        }
+    }
+
+    // spec: S-0209 Terms and VR9/VR10, S-0308 claim 1 (numbered slots
+    // ignore empty strings, named slots use the exact weapon name)
+    #[test]
+    fn numbered_vehicle_uses_independent_named_weapons_even_for_empty_names() {
+        let mut r = testkit::combat_ruleset();
+        let gun = r.sim.weapons["Gun"].clone();
+        r.sim.weapons.insert(String::new(), gun);
+        r.sim.projectiles.get_mut("Bullet").unwrap().ag = Some(false);
+        for (primary, elite, expected) in [
+            (None, None, None),
+            (Some("Rifle"), None, Some("Rifle")),
+            (Some("Gun"), Some("Unknown"), Some("Unknown")),
+            (Some("Rifle"), Some(""), Some("")),
+            (Some(""), None, Some("")),
+        ] {
+            let unit = r.sim.vehicles.get_mut("BUGGY").unwrap();
+            unit.turret_count = Some(1);
+            unit.weapon_count = Some(1);
+            unit.combat.weapon_slots = Some(vec![primary.unwrap_or_default().into()]);
+            unit.combat.elite_weapon_slots = Some(Vec::new());
+            unit.primary = primary.map(String::from);
+            unit.elite_primary = elite.map(String::from);
+            let mut w = testkit::game_with(&r, 16, 7);
+            let id = testkit::spawn(&mut w, Kind::Vehicle, "BUGGY", 0, CellXY::new(16, 16), 0);
+            let mode = w.rules().mode;
+            // spec: S-0311 claim 1 (elite at experience 2)
+            w.obj_mut(id).unwrap().combat.experience =
+                glasnost_num::F64::from_i64(2, mode).to_f32(mode);
+            let mv = Mover::of(&w, id).unwrap();
+            let entry = expected.map(|n| w.rules().combat.weapon_index.get(n).copied());
+            assert_eq!(named_weapons(mv.o, mv.unit)[0], entry);
+            let p = mv.primary(&w);
+            assert_eq!(p.has, expected.is_some());
+            assert_eq!(p.wall, expected == Some(""));
+            assert_eq!(p.ground, expected.is_some_and(|name| name != "Rifle"));
+        }
+    }
+
+    // spec: S-0209 claims 4 and 5, S-0214 Import mapping (AG absent: yes)
+    #[test]
+    fn missing_projectile_and_warhead_keep_independent_defaults() {
+        let mut r = testkit::combat_ruleset();
+        r.sim.projectiles.get_mut("Bullet").unwrap().ag = Some(false);
+        for missing_projectile in [false, true] {
+            let weapon = r.sim.weapons.get_mut("Rifle").unwrap();
+            weapon.projectile = Some(
+                if missing_projectile {
+                    "Unknown"
+                } else {
+                    "Bullet"
+                }
+                .into(),
+            );
+            weapon.warhead = Some(if missing_projectile { "HE" } else { "Unknown" }.into());
+            let (w, id) = walker(&r, false);
+            let mv = Mover::of(&w, id).unwrap();
+            let p = mv.primary(&w);
+            assert!(p.has && !p.wood);
+            assert_eq!(p.wall, missing_projectile);
+            assert_eq!(p.ground, missing_projectile);
+        }
+    }
+}

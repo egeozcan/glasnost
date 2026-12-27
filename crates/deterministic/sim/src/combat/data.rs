@@ -153,6 +153,8 @@ pub struct WeaponRules {
     /// The effect weapon's emitter type, a particle-system name (S-0616
     /// claim 1).
     pub attached_system: Option<String>,
+    /// Reveal-on-fire flag (S-0409 claim 16).
+    pub reveal_on_fire: bool,
 }
 
 impl WeaponRules {
@@ -531,6 +533,12 @@ pub struct TypeCombat {
     pub slots: [Option<WeaponId>; SLOTS],
     /// Elite slots.
     pub elite_slots: [Option<WeaponId>; SLOTS],
+    /// Resolved named weapon slots `[primary, secondary, elite_primary,
+    /// elite_secondary]` (S-0209 Terms, independent of `WeaponCount`):
+    /// `None` when absent, `Some(None)` when named but unknown,
+    /// `Some(Some(id))` when resolved.
+    // nocite: four named slots (primary, secondary and their elite forms), our shape
+    pub named_slots: [Option<Option<WeaponId>>; 4],
     /// Turret count above 0: a multi-weapon type (S-0308 Terms).
     pub multi_weapon: bool,
     /// Turret count N.
@@ -1411,6 +1419,8 @@ pub fn tables(
                 infinite_mind_control: b(w.infinite_mind_control),
                 // spec: S-0616 Import mapping (AttachedParticleSystem absent: none)
                 attached_system: w.attached_particle_system.clone(),
+                // spec: S-0409 Import mapping (revision 16: RevealOnFire absent: yes)
+                reveal_on_fire: w.reveal_on_fire.unwrap_or(true),
             }
         })
         .collect();
@@ -1434,6 +1444,9 @@ pub fn type_combat(
     let b = |x: Option<bool>| x.unwrap_or(false);
     let one = one(mode);
     let w = |n: Option<&String>| n.and_then(|n| weapons.get(n).copied());
+    // spec: S-0209 Terms (occupancy reads the named slots independently
+    // of S-0308's numbered tables, including unresolved and empty names).
+    let named_slots = primary.map(|name| name.map(|n| weapons.get(n).copied()));
     let mut slots = [None; SLOTS];
     let mut elite_slots = [None; SLOTS];
     match &c.weapon_slots {
@@ -1443,8 +1456,8 @@ pub fn type_combat(
             }
         }
         None => {
-            slots[0] = w(primary[0]);
-            slots[1] = w(primary[1]);
+            slots[0] = named_slots[0].flatten();
+            slots[1] = named_slots[1].flatten();
         }
     }
     match &c.elite_weapon_slots {
@@ -1454,8 +1467,8 @@ pub fn type_combat(
             }
         }
         None => {
-            elite_slots[0] = w(primary[2]); // nocite: index into the four names above
-            elite_slots[1] = w(primary[3]); // nocite: index into the four names above
+            elite_slots[0] = named_slots[2].flatten(); // nocite: index into the four names above
+            elite_slots[1] = named_slots[3].flatten(); // nocite: index into the four names above
         }
     }
     // spec: S-0313 claim 1a and Import mapping (revision 37: an absent non-elite muzzle position is 0, 0, 0)
@@ -1500,6 +1513,7 @@ pub fn type_combat(
         armour: c.armor.unwrap_or(ArmourClass::None).index(),
         slots,
         elite_slots,
+        named_slots,
         multi_weapon: turret_count > 0,
         turret_count,
         gattling: b(c.is_gattling),
