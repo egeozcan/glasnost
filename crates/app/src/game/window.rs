@@ -99,6 +99,41 @@ pub struct GameOptions {
     pub dummy: bool,
 }
 
+impl GameOptions {
+    /// A browser can change its pixel ratio without resizing the canvas.
+    /// Refresh the view before converting CSS insets on a viewport event.
+    #[cfg(any(target_arch = "wasm32", test))]
+    fn sync_web_scale(&self, client: &mut Client, pointer: &mut MousePointer, scale: f64) {
+        let current = client.display();
+        if self.bench.is_none() && scale != current.host_scale {
+            client.set_window(current.physical, scale);
+        }
+        pointer.refit(client, self);
+    }
+
+    /// Input and asynchronous completions can arrive after a long idle wait.
+    /// Only the benchmark advances its own virtual clock (`Bench::before_frame`).
+    fn sync_event_clock(&self, client: &mut Client, now: i64) {
+        if self.bench.is_none() {
+            client.sync_clock(now);
+        }
+    }
+
+    fn focus_client(&self, client: &mut Client, on: bool, now: i64) {
+        if self.bench.is_some() {
+            // The benchmark owns both focus and pacing, even between frames.
+            return;
+        }
+        client.sync_clock(now);
+        client.focus(on);
+        if !on {
+            // spec: S-0701 claim 30 (apply Stand::Unfocused immediately,
+            // even if the hidden window draws no further frames).
+            let _ = client.background_pump(now);
+        }
+    }
+}
+
 /// Events delivered to the game's loop.
 enum GameEvent {
     Graphics(Box<Result<Gfx, String>>),
@@ -178,7 +213,7 @@ pub fn run_game(options: GameOptions) -> Result<(), winit::error::EventLoopError
         gfx: None,
         started: false,
         mods: ModifiersState::empty(),
-        pointer: Point::new(0, 0),
+        pointer: MousePointer::default(),
         cursor_hidden: false,
         pump: Pump::default(),
         probed: None,
@@ -186,6 +221,7 @@ pub fn run_game(options: GameOptions) -> Result<(), winit::error::EventLoopError
         insets_probed: String::new(),
         text_probed: String::new(),
         hidden: Hidden::default(),
+        redraw_requested: false,
         recovery: Recovery::default(),
         #[cfg(target_arch = "wasm32")]
         touch_input: false,
@@ -233,7 +269,7 @@ struct GameApp {
     gfx: Option<Gfx>,
     started: bool,
     mods: ModifiersState,
-    pointer: Point,
+    pointer: MousePointer,
     /// The system pointer is hidden for the game's own cursor.
     cursor_hidden: bool,
     /// Keeps a network game going while no frames are drawn (the M9 exit
@@ -249,6 +285,8 @@ struct GameApp {
     text_probed: String,
     /// Whether the window is hidden, so that it asks for no redraw (#99).
     hidden: Hidden,
+    /// Whether a redraw has already been requested and has not yet started.
+    redraw_requested: bool,
     /// Rebuilds of a lost device or surface (design: render (#100)).
     recovery: Recovery,
     /// Whether the most recent pointer/key interaction was touch (opens the
@@ -258,6 +296,87 @@ struct GameApp {
     /// Shared state for the live mobile IME composition bridge (`#glasnost-text`).
     #[cfg(target_arch = "wasm32")]
     mobile_bridge: std::rc::Rc<MobileBridgeState>,
+}
+
+/// A mouse button carries no position. Keep the physical window pixel so
+/// both the surface clamp and the display factor can change between events.
+#[derive(Default)]
+struct MousePointer {
+    physical: (f64, f64),
+    window_size: (u32, u32),
+    /// The span of incoming positions when CSS pixels times the new
+    /// device ratio and the canvas's device-pixel box disagree.
+    #[cfg(any(target_arch = "wasm32", test))]
+    event_size: Option<(u32, u32)>,
+    /// Only a live hover follows a display change. A captured release
+    /// still needs the last position after CursorLeft (S-0214 claim 34).
+    hover: Option<Point>,
+}
+
+impl MousePointer {
+    /// The browser supplies pointer positions in CSS pixels and winit
+    /// scales them by the current ratio. The backing store can keep its
+    /// old size across a ratio change. Only read layout on viewport events.
+    #[cfg(any(target_arch = "wasm32", test))]
+    fn web_viewport(&mut self, css: (i32, i32), scale: f64) {
+        let span = |n: i32| (f64::from(n) * scale).round() as u32;
+        let size = (span(css.0), span(css.1));
+        self.event_size = (size.0 > 0 && size.1 > 0 && size != self.window_size).then_some(size);
+    }
+
+    fn window_point(&self, event: (f64, f64)) -> (f64, f64) {
+        #[cfg(any(target_arch = "wasm32", test))]
+        if let Some(size) = self.event_size {
+            return surface_point(event, size, self.window_size);
+        }
+        event
+    }
+
+    /// Our hosts capture the pointer while a button is held. Preserve the
+    /// raw release pixel even outside the window (S-0214 claim 34 (c), (f)).
+    fn position(&self, client: &Client) -> Point {
+        let display = client.display();
+        let surface = (display.physical.0 as u32, display.physical.1 as u32);
+        let (x, y) = surface_point(self.physical, self.window_size, surface);
+        display.pointer(x, y)
+    }
+
+    fn moved(&mut self, client: &mut Client, event: (f64, f64)) {
+        self.physical = self.window_point(event);
+        let p = self.position(client);
+        self.update(client, p);
+    }
+
+    fn update(&mut self, client: &mut Client, p: Point) {
+        self.hover = (!super::band::outside(p, client.size)).then_some(p);
+        client.pointer_moved(p);
+    }
+
+    fn left(&mut self, client: &mut Client) {
+        self.hover = None;
+        client.pointer_left();
+    }
+
+    fn refit(&mut self, client: &mut Client, options: &GameOptions) {
+        let Some(old) = self.hover else { return };
+        let p = self.position(client);
+        if p != old {
+            // spec: S-0111 claim 20 (a new view pixel starts its wait now).
+            options.sync_event_clock(client, now_ms());
+            self.update(client, p);
+        }
+    }
+
+    fn button(&self, client: &mut Client, b: Button, state: ElementState, mods: Modifiers) {
+        let p = self.position(client);
+        match state {
+            ElementState::Pressed => client.pointer_down(b, p),
+            ElementState::Released => {
+                client.next_seed = host_seed();
+                client.pointer_up(b, p, mods);
+            }
+        }
+    }
 }
 
 impl GameApp {
@@ -292,33 +411,47 @@ impl GameApp {
         }
     }
 
+    /// Requests a redraw immediately if graphics are ready.
+    fn request_redraw_now(&mut self) {
+        if let Some(g) = &self.gfx {
+            self.redraw_requested = true;
+            g.window.request_redraw();
+        }
+    }
+
+    /// Requests a redraw if graphics are ready and the window is not hidden
+    /// (#99).
+    fn request_redraw_if_shown(&mut self) {
+        if self.hidden.wait_ms(now_ms()).is_none() {
+            self.request_redraw_now();
+        }
+    }
+
     /// Asks a hidden window for a redraw once it is shown, resized or
     /// focused (#99).
     fn wake(&mut self) {
-        if self.hidden.wake()
-            && let Some(g) = &self.gfx
-        {
-            g.window.request_redraw();
+        if self.hidden.wake() {
+            self.request_redraw_now();
         }
     }
 
     /// Hands the client's pending job to the runner: on the web at once,
     /// natively when `now` (after a presented frame, so the status shows).
-    fn run_jobs(&mut self, now: bool) {
+    /// Returns `true` when native dispatch synchronously completed or failed
+    /// a job and mutated visible client state without waiting for a worker
+    /// event.
+    fn run_jobs(&mut self, now: bool) -> bool {
         #[cfg(target_arch = "wasm32")]
         {
             let _ = now;
-            if let Some(job) = self.client.job.take() {
-                let proxy = self.proxy.clone();
-                wasm_bindgen_futures::spawn_local(async move {
-                    let done = run_job(job).await;
-                    let _ = proxy.send_event(GameEvent::Done(Box::new(done)));
-                });
-            }
+            spawn_web_job(&self.proxy, &mut self.client);
+            false
         }
         #[cfg(not(target_arch = "wasm32"))]
         if now {
-            self.loader.dispatch(&mut self.client);
+            dispatch_native_job(&mut self.loader, &mut self.client)
+        } else {
+            false
         }
     }
 
@@ -326,77 +459,74 @@ impl GameApp {
     /// the start, a resize or a change of the scale factor (a window moved
     /// to another monitor, a browser zoom). The benchmark draws at its size
     /// in physical pixels, one view pixel each, whatever the display.
-    fn fit_window(&mut self) {
+    fn fit_window(&mut self, size: Option<winit::dpi::PhysicalSize<u32>>, new_scale: Option<f64>) {
         let (Some(g), Some(w)) = (&self.gfx, &self.window) else {
             return;
         };
+        // #150: two window sizes may share one device-clamped surface.
+        let inner = size.unwrap_or_else(|| w.inner_size());
+        self.pointer.window_size = (inner.width, inner.height);
         let physical = (g.config.width as i32, g.config.height as i32);
         if self.bench.is_some() {
             self.client.resize(physical);
         } else {
-            self.client.set_window(physical, w.scale_factor());
+            self.client
+                .set_window(physical, new_scale.unwrap_or_else(|| w.scale_factor()));
         }
         #[cfg(target_arch = "wasm32")]
         self.sync_web_insets();
+        #[cfg(not(target_arch = "wasm32"))]
+        self.pointer.refit(&mut self.client, &self.options);
     }
 
     #[cfg(target_arch = "wasm32")]
     fn sync_web_insets(&mut self) {
-        let (safe, kb) = read_web_insets(&self.client);
+        let Some(win) = web_sys::window() else {
+            return;
+        };
+        if self.gfx.is_some() {
+            use winit::platform::web::WindowExtWebSys;
+            let scale = win.device_pixel_ratio();
+            if let Some(canvas) = self.window.as_ref().and_then(|w| w.canvas()) {
+                self.pointer
+                    .web_viewport((canvas.client_width(), canvas.client_height()), scale);
+            }
+            self.options
+                .sync_web_scale(&mut self.client, &mut self.pointer, scale);
+        }
+        let (safe, kb) = read_web_insets(&win, &self.client);
         self.client.set_insets(safe, kb);
     }
 
-    /// The view pixel under a host position in physical pixels: the one
-    /// place mouse and touch positions are converted
-    /// (`super::display::Display::point`).
+    /// The view pixel under a touch in physical pixels.
     fn view_point(&self, p: winit::dpi::PhysicalPosition<f64>) -> Point {
-        let (x, y) = self.surface_position(p);
-        self.client.display().point(x, y)
-    }
-
-    /// The view pixel of the mouse pointer at a host position in physical
-    /// pixels, outside the view when the position is outside the window
-    /// (`super::display::Display::pointer`). Every host here keeps
-    /// reporting the pointer and the release while a button is held and
-    /// the pointer is outside the window (pointer capture in the browser,
-    /// the window system's grab on the desktop), as S-0214 claim 34 (f)
-    /// asks of a host that applies claim 34 (a) to (e).
-    fn pointer_point(&self, p: winit::dpi::PhysicalPosition<f64>) -> Point {
-        let (x, y) = self.surface_position(p);
-        self.client.display().pointer(x, y)
-    }
-
-    /// A host position in physical window pixels, in surface pixels.
-    fn surface_position(&self, p: winit::dpi::PhysicalPosition<f64>) -> (f64, f64) {
-        match (&self.gfx, &self.window) {
-            (Some(g), Some(w)) => {
-                let inner = w.inner_size();
-                surface_point(
-                    (p.x, p.y),
-                    (inner.width, inner.height),
-                    (g.config.width, g.config.height),
-                )
-            }
-            _ => (p.x, p.y),
-        }
+        let display = self.client.display();
+        let surface = (display.physical.0 as u32, display.physical.1 as u32);
+        let physical = self.pointer.window_point((p.x, p.y));
+        let (x, y) = surface_point(physical, self.pointer.window_size, surface);
+        display.point(x, y)
     }
 
     /// Gives the client the surface's new size after the surface was
-    /// configured again at another size during a frame.
-    fn after_reconfigure(&mut self) {
+    /// configured again at another size during a frame. Returns whether the
+    /// surface was refit and needs another frame.
+    fn after_reconfigure(&mut self) -> bool {
         let Some(g) = self.gfx.as_mut() else {
-            return;
+            return false;
         };
         if !std::mem::take(&mut g.refit) {
-            return;
+            return false;
         }
         if let Some(b) = self.bench.as_mut() {
             b.set_size((g.config.width, g.config.height));
         }
-        self.fit_window();
+        self.fit_window(None, None);
+        true
     }
 
     fn after_input(&mut self) {
+        // A settings change can refit the display without a window event.
+        self.pointer.refit(&mut self.client, &self.options);
         if std::mem::take(&mut self.client.pick_install) {
             #[cfg(target_arch = "wasm32")]
             crate::viewer::web::open_folder_picker();
@@ -417,7 +547,8 @@ impl GameApp {
                 web_vibrate(25);
             }
         }
-        self.run_jobs(false);
+        let _ = self.run_jobs(false);
+        self.request_redraw_if_shown();
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -510,8 +641,9 @@ impl ApplicationHandler<GameEvent> for GameApp {
                         b.set_size((gfx.config.width, gfx.config.height));
                     }
                     gfx.window.request_redraw();
+                    self.redraw_requested = true;
                     self.gfx = Some(gfx);
-                    self.fit_window();
+                    self.fit_window(None, None);
                     if !self.started {
                         self.started = true;
                         #[cfg(not(target_arch = "wasm32"))]
@@ -526,11 +658,22 @@ impl ApplicationHandler<GameEvent> for GameApp {
                 }
             },
             #[cfg(not(target_arch = "wasm32"))]
-            GameEvent::Done(f) => self.loader.finish(&mut self.client, f),
+            GameEvent::Done(f) => {
+                self.options.sync_event_clock(&mut self.client, now_ms());
+                self.loader.finish(&mut self.client, f);
+                self.request_redraw_if_shown();
+            }
             #[cfg(target_arch = "wasm32")]
-            GameEvent::Done(d) => self.client.done(*d),
+            GameEvent::Done(d) => {
+                self.options.sync_event_clock(&mut self.client, now_ms());
+                self.client.done(*d);
+                self.request_redraw_if_shown();
+            }
             #[cfg(target_arch = "wasm32")]
-            GameEvent::Picked(files) => self.client.mount(files),
+            GameEvent::Picked(files) => {
+                self.client.mount(files);
+                self.request_redraw_if_shown();
+            }
             #[cfg(target_arch = "wasm32")]
             GameEvent::MobileSync(text) => {
                 if self.options.probe
@@ -540,11 +683,13 @@ impl ApplicationHandler<GameEvent> for GameApp {
                 {
                     let _ = body.dataset().set("glasnostIme", &text);
                 }
+                self.options.sync_event_clock(&mut self.client, now_ms());
                 self.client.set_mobile_text(&text);
                 self.after_input();
             }
             #[cfg(target_arch = "wasm32")]
             GameEvent::MobileKey(k) => {
+                self.options.sync_event_clock(&mut self.client, now_ms());
                 self.client.key(k, true);
                 self.client.key(k, false);
                 self.after_input();
@@ -552,12 +697,10 @@ impl ApplicationHandler<GameEvent> for GameApp {
             #[cfg(target_arch = "wasm32")]
             GameEvent::InsetsChanged => {
                 self.sync_web_insets();
-                if let Some(g) = &self.gfx {
-                    g.window.request_redraw();
-                }
+                self.request_redraw_if_shown();
             }
         }
-        self.run_jobs(false);
+        let _ = self.run_jobs(false);
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
@@ -570,43 +713,56 @@ impl ApplicationHandler<GameEvent> for GameApp {
                         b.set_size((g.config.width, g.config.height));
                     }
                 }
-                self.fit_window();
+                self.fit_window(Some(size), None);
                 self.wake();
+                self.request_redraw_if_shown();
             }
-            WindowEvent::Occluded(false) => self.wake(),
+            WindowEvent::Occluded(false) => {
+                self.wake();
+                self.request_redraw_if_shown();
+            }
             // design: readable text and display scale (lead's request 2026-11-10): a new scale factor (another monitor, a browser zoom) picks the factor again at once; the resize that follows sets the new size
-            WindowEvent::ScaleFactorChanged { .. } => {
+            WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
                 if let (Some(g), Some(w)) = (&mut self.gfx, &self.window) {
                     let size = w.inner_size();
                     g.resize(size.width, size.height);
+                    self.fit_window(Some(size), Some(scale_factor));
                 }
-                self.fit_window();
+                self.request_redraw_if_shown();
             }
             WindowEvent::Focused(on) => {
                 #[cfg(target_arch = "wasm32")]
                 if !on && mobile_text_focused() {
                     return;
                 }
-                self.client.focus(on);
+                self.options.focus_client(&mut self.client, on, now_ms());
                 if on {
                     self.wake();
                 }
+                self.request_redraw_if_shown();
             }
             WindowEvent::ModifiersChanged(m) => {
                 self.mods = m.state();
                 let mods = self.modifiers();
                 self.client.modifiers(mods);
+                self.request_redraw_if_shown();
             }
             // design: touch and touchpad scrolling (lead's request 2026-11-10): mouse events made of touches are dropped while touches are handled
             WindowEvent::CursorMoved { .. } | WindowEvent::MouseInput { .. }
                 if self.client.mouse_quiet(now_ms()) => {}
             WindowEvent::CursorMoved { position, .. } => {
                 // spec: S-0214 claim 34 (a) and (c) (a pointer outside the window reaches the game as it is, for the release click's pixel)
-                self.pointer = self.pointer_point(position);
-                self.client.pointer_moved(self.pointer);
+                self.options.sync_event_clock(&mut self.client, now_ms());
+                self.pointer
+                    .moved(&mut self.client, (position.x, position.y));
+                self.request_redraw_if_shown();
             }
-            WindowEvent::CursorLeft { .. } => self.client.pointer_left(),
+            WindowEvent::CursorLeft { .. } => {
+                self.pointer.left(&mut self.client);
+                self.request_redraw_if_shown();
+            }
             WindowEvent::MouseWheel { delta, .. } => {
+                self.options.sync_event_clock(&mut self.client, now_ms());
                 // The client picks line steps or a swipe (S-0411 claim 18; touch scrolling).
                 let d = match delta {
                     winit::event::MouseScrollDelta::LineDelta(_, y) => {
@@ -627,10 +783,13 @@ impl ApplicationHandler<GameEvent> for GameApp {
             }
             // design: touch and touchpad scrolling (lead's request 2026-11-10): touches work whatever the touchpad setting
             WindowEvent::Touch(t) => {
+                self.pointer.hover = None;
                 #[cfg(target_arch = "wasm32")]
                 {
                     self.touch_input = true;
                 }
+                let now = now_ms();
+                self.options.sync_event_clock(&mut self.client, now);
                 use winit::event::TouchPhase as T;
                 let phase = match t.phase {
                     T::Started => touch::Phase::Start,
@@ -642,7 +801,7 @@ impl ApplicationHandler<GameEvent> for GameApp {
                 // A tap's click is a release, as the mouse's (S-0202 claim 8: the client picks the next game's seed).
                 self.client.next_seed = host_seed();
                 let mods = self.modifiers();
-                self.client.touch(phase, t.id, p, now_ms(), mods);
+                self.client.touch(phase, t.id, p, now, mods);
                 self.after_input();
             }
             WindowEvent::MouseInput { state, button, .. } => {
@@ -650,24 +809,20 @@ impl ApplicationHandler<GameEvent> for GameApp {
                 {
                     self.touch_input = false;
                 }
+                self.options.sync_event_clock(&mut self.client, now_ms());
                 let b = match button {
                     MouseButton::Left => Button::Left,
                     MouseButton::Right => Button::Right,
                     MouseButton::Middle => {
-                        self.client.middle_button(self.pointer);
+                        self.client
+                            .middle_button(self.pointer.position(&self.client));
                         self.after_input();
                         return;
                     }
                     _ => return,
                 };
-                match state {
-                    ElementState::Pressed => self.client.pointer_down(b, self.pointer),
-                    ElementState::Released => {
-                        self.client.next_seed = host_seed();
-                        let mods = self.modifiers();
-                        self.client.pointer_up(b, self.pointer, mods);
-                    }
-                }
+                let mods = self.modifiers();
+                self.pointer.button(&mut self.client, b, state, mods);
                 self.after_input();
             }
             WindowEvent::KeyboardInput { event, .. } => {
@@ -675,6 +830,7 @@ impl ApplicationHandler<GameEvent> for GameApp {
                 {
                     self.touch_input = false;
                 }
+                self.options.sync_event_clock(&mut self.client, now_ms());
                 let down = event.state == ElementState::Pressed;
                 // Auto-repeated key-downs are not new presses: holding an arrow
                 // first pressed during an order block must not become an
@@ -717,9 +873,11 @@ impl ApplicationHandler<GameEvent> for GameApp {
                 // and the chat.
                 if down && let Some(text) = event.text.as_ref() {
                     self.client.typed(text);
+                    self.request_redraw_if_shown();
                 }
             }
             WindowEvent::RedrawRequested => {
+                self.redraw_requested = false;
                 let mut updated = None;
                 let timing = match self.bench.as_mut() {
                     Some(b) if !b.finished() => {
@@ -792,14 +950,18 @@ impl ApplicationHandler<GameEvent> for GameApp {
                     if self.client.take_haptic_pulse() {
                         web_vibrate(25);
                     }
-                    sync_mobile_text(
-                        &self.mobile_bridge,
-                        self.touch_input
-                            .then(|| self.client.active_text())
-                            .flatten(),
-                        self.client.active_text_max_len(),
-                        self.client.enter_key_hint(),
-                    );
+                    let active = self
+                        .touch_input
+                        .then(|| self.client.active_text())
+                        .flatten();
+                    if active.is_some() || self.mobile_bridge.field_tag.get() != 0 {
+                        sync_mobile_text(
+                            &self.mobile_bridge,
+                            active,
+                            self.client.active_text_max_len(),
+                            self.client.enter_key_hint(),
+                        );
+                    }
                 }
                 let hide = self.client.draws_cursor();
                 if hide != self.cursor_hidden
@@ -824,12 +986,23 @@ impl ApplicationHandler<GameEvent> for GameApp {
                     event_loop.exit();
                     return;
                 }
-                // A hidden window asks for no redraw; it waits (#99).
-                if self.hidden.after(drawn, now_ms()) {
-                    g.window.request_redraw();
+                let shown = self.hidden.after(drawn, now_ms());
+                let refit = self.after_reconfigure();
+                let sync_job = self.run_jobs(true);
+                // Demand-driven redraws: bypass idle-gating for benchmark and
+                // smoke-test modes, surface retry/refit, synchronous native
+                // job failure/completion, or active animations; a hidden window
+                // still asks for no redraw and waits (#99).
+                if shown
+                    && (self.bench.is_some()
+                        || self.options.exit_after_frames.is_some()
+                        || drawn == Drawn::Again
+                        || refit
+                        || sync_job
+                        || self.client.needs_redraw())
+                {
+                    self.request_redraw_now();
                 }
-                self.after_reconfigure();
-                self.run_jobs(true);
             }
             _ => {}
         }
@@ -838,42 +1011,199 @@ impl ApplicationHandler<GameEvent> for GameApp {
         }
     }
 
-    /// Between events: while a network link is open, the client is
-    /// updated even when the window draws no frames (covered, minimised, a
-    /// background tab), and the loop wakes on a timer for it; otherwise the
-    /// loop waits for events as before. While the window is hidden, it also
-    /// wakes every `redraw::RETRY_MS` to try to draw again (#99). The
-    /// benchmark's frames are otherwise left alone.
+    /// Between events: drives demand-driven redraw deadlines, network lockstep
+    /// pumping (independently of outstanding redraw requests, S-0201 claims 15
+    /// and 16), and lightweight background audio/network work without
+    /// submitting redundant GPU frames. While the window is hidden, it wakes
+    /// every `redraw::RETRY_MS` to try to draw again (#99) and ignores overdue
+    /// visual deadlines. Benchmark and `exit_after_frames` runs are never
+    /// idle-gated.
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         let now = now_ms();
-        if self.hidden.due(now)
-            && let Some(g) = &self.gfx
-        {
-            g.window.request_redraw();
-        }
-        let hidden_wait = self.hidden.wait_ms(now);
         if self.bench.is_some() {
+            if self.hidden.due(now) {
+                self.request_redraw_now();
+            }
+            let hidden_wait = self.hidden.wait_ms(now);
             event_loop.set_control_flow(match hidden_wait {
-                Some(ms) => ControlFlow::wait_duration(std::time::Duration::from_millis(ms)),
+                Some(ms) => ControlFlow::wait_duration(std::time::Duration::from_millis(ms.max(1))),
                 None => ControlFlow::Wait,
             });
             return;
         }
-        if self.pump.between_frames(&mut self.client, now) {
-            self.run_jobs(true);
-            if self.client.quit {
-                event_loop.exit();
-                return;
-            }
-        }
-        let wait = match (self.pump.wait_ms(&self.client, now), hidden_wait) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
+        let state = WaitState {
+            redraw_requested: self.redraw_requested,
+            can_draw: self.gfx.is_some(),
+            force_frames: self.options.exit_after_frames.is_some(),
         };
-        event_loop.set_control_flow(match wait {
+        #[cfg(not(target_arch = "wasm32"))]
+        let loader = &mut self.loader;
+        #[cfg(target_arch = "wasm32")]
+        let proxy = &self.proxy;
+        let step = about_to_wait_step(
+            &mut self.hidden,
+            &mut self.pump,
+            &mut self.client,
+            state,
+            now,
+            |client| {
+                #[cfg(target_arch = "wasm32")]
+                {
+                    spawn_web_job(proxy, client);
+                    false
+                }
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    dispatch_native_job(loader, client)
+                }
+            },
+        );
+        if step.request_redraw {
+            self.request_redraw_now();
+        }
+        if step.exit {
+            event_loop.exit();
+            return;
+        }
+        event_loop.set_control_flow(match step.wait_ms {
             Some(ms) => ControlFlow::wait_duration(std::time::Duration::from_millis(ms)),
             None => ControlFlow::Wait,
         });
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn spawn_web_job(proxy: &EventLoopProxy<GameEvent>, client: &mut Client) {
+    if let Some(job) = client.job.take() {
+        let proxy = proxy.clone();
+        wasm_bindgen_futures::spawn_local(async move {
+            let done = run_job(job).await;
+            let _ = proxy.send_event(GameEvent::Done(Box::new(done)));
+        });
+    }
+}
+
+/// Dispatches `client.job` onto the native loader and returns `true` if
+/// dispatch synchronously completed or failed (calling `client.done(...)`
+/// inline and mutating visible state without producing a `GameEvent::Done`).
+#[cfg(not(target_arch = "wasm32"))]
+fn dispatch_native_job(loader: &mut Loader, client: &mut Client) -> bool {
+    if client.job.is_none() {
+        return false;
+    }
+    let busy_before = client.busy();
+    let screen_before = std::mem::discriminant(&client.shell.screen);
+    let status_before = client.status.clone();
+    let (net_text_before, net_bad_before) = client.net_status();
+    let net_text_before = net_text_before.to_owned();
+    loader.dispatch(client);
+    let (net_text_after, net_bad_after) = client.net_status();
+    client.busy() != busy_before
+        || std::mem::discriminant(&client.shell.screen) != screen_before
+        || client.status != status_before
+        || net_text_after != net_text_before
+        || net_bad_after != net_bad_before
+        || client.job.is_some()
+}
+
+fn min_wait(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(x.min(y)),
+        (x, y) => x.or(y),
+    }
+}
+
+/// Window draw-readiness snapshot passed into [`about_to_wait_step`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct WaitState {
+    redraw_requested: bool,
+    can_draw: bool,
+    force_frames: bool,
+}
+
+/// Decision returned by [`about_to_wait_step`] for `GameApp::about_to_wait`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct WaitStep {
+    request_redraw: bool,
+    exit: bool,
+    wait_ms: Option<u64>,
+}
+
+/// Scheduling and pumping step for `GameApp::about_to_wait` outside benchmarks.
+fn about_to_wait_step(
+    hidden: &mut Hidden,
+    pump: &mut Pump,
+    client: &mut Client,
+    state: WaitState,
+    now: i64,
+    mut run_jobs: impl FnMut(&mut Client) -> bool,
+) -> WaitStep {
+    let retry = hidden.due(now);
+    let hidden_wait = hidden.wait_ms(now);
+    // `--frames` keeps requesting presentations while shown. A withheld
+    // presentation still needs the ordinary network pump (#499).
+    let mut request_redraw = state.can_draw
+        && (retry || (state.force_frames && !state.redraw_requested && hidden_wait.is_none()));
+    let mut pending_redraw = state.redraw_requested || request_redraw;
+    if pending_redraw && client.networked() {
+        // spec: S-0201 claims 15 and 16 (network lockstep and relay servicing
+        // run even when a covered window or background tab withholds
+        // RedrawRequested). While frames arrive within STALE_MS,
+        // `between_frames` is a no-op.
+        if pump.between_frames(client, now) {
+            let _ = run_jobs(client);
+            if client.quit {
+                return WaitStep {
+                    request_redraw,
+                    exit: true,
+                    wait_ms: None,
+                };
+            }
+        }
+    } else if !pending_redraw && state.can_draw && hidden_wait.is_none() && client.redraw_due(now) {
+        request_redraw = true;
+        pending_redraw = true;
+    } else if client.background_due(now) {
+        let need_draw = client.background_pump(now);
+        let sync_job = run_jobs(client);
+        if client.quit {
+            return WaitStep {
+                request_redraw,
+                exit: true,
+                wait_ms: None,
+            };
+        }
+        if !pending_redraw && (need_draw || sync_job) && hidden_wait.is_none() && state.can_draw {
+            request_redraw = true;
+            pending_redraw = true;
+        }
+    }
+
+    client.schedule_tick_wait(now, state.can_draw && hidden_wait.is_none(), pending_redraw);
+    let pump_wait = pump.wait_ms(client, now);
+    let wait = if pending_redraw && client.networked() {
+        // A newly requested redraw can coincide with a feed, and the output
+        // queue can drain well before STALE_MS. Leave the link to the pump.
+        let mut audio_wait = client.next_audio_wake_ms(now);
+        if audio_wait == Some(0) {
+            client.background_audio(now);
+            audio_wait = client.next_audio_wake_ms(now);
+        }
+        min_wait(min_wait(pump_wait, hidden_wait), audio_wait)
+    } else if pending_redraw || hidden_wait.is_some() || !state.can_draw {
+        // A withheld redraw can still have music to service. Only a
+        // networked client has the separate between-frames pump above.
+        // design: render (#99): while hidden (or rebuilding graphics), exclude
+        // visual deadlines so overdue ticks or animations cannot spin at 1 ms.
+        let bg_wait = client.next_background_wake_ms(now);
+        min_wait(min_wait(hidden_wait, pump_wait), bg_wait)
+    } else {
+        min_wait(client.next_wake_ms(now), pump_wait)
+    };
+    WaitStep {
+        request_redraw,
+        exit: false,
+        wait_ms: wait.map(|ms| ms.max(1)),
     }
 }
 
@@ -1519,13 +1849,23 @@ impl Gfx {
             surface_lost: false,
             refit: false,
         };
-        gfx.resize(size.width, size.height);
+        gfx.configure(size.width, size.height);
         Ok(gfx)
+    }
+
+    fn configure(&mut self, width: u32, height: u32) {
+        let max = self.device.limits().max_texture_dimension_2d;
+        (self.config.width, self.config.height) = surface_size((width, height), max);
+        self.surface.configure(&self.device, &self.config);
     }
 
     fn resize(&mut self, width: u32, height: u32) {
         let max = self.device.limits().max_texture_dimension_2d;
-        (self.config.width, self.config.height) = surface_size((width, height), max);
+        let next = surface_size((width, height), max);
+        if next == (self.config.width, self.config.height) {
+            return;
+        }
+        (self.config.width, self.config.height) = next;
         self.surface.configure(&self.device, &self.config);
     }
 
@@ -1539,7 +1879,7 @@ impl Gfx {
             max,
         );
         let before = (self.config.width, self.config.height);
-        self.resize(w, h);
+        self.configure(w, h);
         self.refit |= (self.config.width, self.config.height) != before;
     }
 
@@ -1753,11 +2093,8 @@ fn parse_css_px(s: &str) -> f64 {
 }
 
 #[cfg(target_arch = "wasm32")]
-fn read_web_insets(client: &Client) -> (glasnost_ui::geom::SafeArea, i32) {
+fn read_web_insets(win: &web_sys::Window, client: &Client) -> (glasnost_ui::geom::SafeArea, i32) {
     use glasnost_ui::geom::SafeArea;
-    let Some(win) = web_sys::window() else {
-        return (SafeArea::ZERO, 0);
-    };
     let d = client.display();
     let ui_pct = client.ui_scale().percent;
     let to_ui = |css: f64| css_to_ui(css, d.host_scale, d.factor, ui_pct);
@@ -1784,7 +2121,7 @@ fn read_web_insets(client: &Client) -> (glasnost_ui::geom::SafeArea, i32) {
 
     let mut kb_css = 0.0;
     if let Ok(inner_h) = win.inner_height().map(|v| v.as_f64().unwrap_or(0.0))
-        && let Ok(vv) = js_sys::Reflect::get(&win, &"visualViewport".into())
+        && let Ok(vv) = js_sys::Reflect::get(win, &"visualViewport".into())
         && !vv.is_null()
         && !vv.is_undefined()
     {
@@ -1885,12 +2222,49 @@ fn publish_text(client: &Client, last: &mut String) {
     }
 }
 
+/// The DOM keeps its raw text during composition. Rust may filter it or
+/// shorten it to the field's limit before the keyboard commits the edit.
+#[cfg(any(target_arch = "wasm32", test))]
+#[derive(Default)]
+struct MobileValue {
+    composing: bool,
+    prev: String,
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+impl MobileValue {
+    /// Whether to forward this value to the client. A final event also
+    /// wakes an idle window to apply a deferred correction to the DOM.
+    fn input(&mut self, value: &str, composition_end: bool) -> bool {
+        if composition_end {
+            self.composing = false;
+        } else if self.prev == value {
+            return false;
+        }
+        value.clone_into(&mut self.prev);
+        true
+    }
+
+    /// Whether the field should be written back from the canvas. A newly
+    /// focused field always gets its own text.
+    fn write_back(&mut self, value: &str, new_field: bool) -> bool {
+        if !new_field && (self.composing || self.prev == value) {
+            return false;
+        }
+        self.composing = false;
+        value.clone_into(&mut self.prev);
+        true
+    }
+}
+
 #[cfg(target_arch = "wasm32")]
 #[derive(Default)]
 struct MobileBridgeState {
-    composing: std::cell::Cell<bool>,
-    prev: std::cell::RefCell<String>,
+    value: std::cell::RefCell<MobileValue>,
     field_tag: std::cell::Cell<u8>,
+    input: std::cell::RefCell<Option<web_sys::HtmlInputElement>>,
+    last_hint: std::cell::RefCell<Option<String>>,
+    last_max_len: std::cell::Cell<Option<Option<usize>>>,
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -1901,39 +2275,47 @@ fn sync_mobile_text(
     hint: &str,
 ) {
     use wasm_bindgen::JsCast;
-    let Some(input) = mobile_text_input() else {
-        return;
+    let input = {
+        let cached = bridge.input.borrow().clone();
+        match cached.filter(|el| el.is_connected()) {
+            Some(el) => el,
+            None => {
+                let Some(el) = mobile_text_input() else {
+                    return;
+                };
+                *bridge.input.borrow_mut() = Some(el.clone());
+                *bridge.last_hint.borrow_mut() = None;
+                bridge.last_max_len.set(None);
+                el
+            }
+        }
     };
     let focused = mobile_text_focused();
     if let Some((tag, rust_text)) = active {
-        let _ = input.set_attribute("enterkeyhint", hint);
-        if let Some(limit) = max_len {
-            let _ = input.set_attribute("maxlength", &limit.to_string());
-        } else {
-            let _ = input.remove_attribute("maxlength");
+        if bridge.last_hint.borrow().as_deref() != Some(hint) {
+            let _ = input.set_attribute("enterkeyhint", hint);
+            *bridge.last_hint.borrow_mut() = Some(hint.to_owned());
         }
-        if !focused {
-            bridge.composing.set(false);
+        if bridge.last_max_len.get() != Some(max_len) {
+            if let Some(limit) = max_len {
+                let _ = input.set_attribute("maxlength", &limit.to_string());
+            } else {
+                let _ = input.remove_attribute("maxlength");
+            }
+            bridge.last_max_len.set(Some(max_len));
+        }
+        let new_field = !focused || bridge.field_tag.get() != tag;
+        if bridge.value.borrow_mut().write_back(&rust_text, new_field) {
             bridge.field_tag.set(tag);
-            *bridge.prev.borrow_mut() = rust_text.clone();
             input.set_value(&rust_text);
             let len = rust_text.encode_utf16().count() as u32;
             let _ = input.set_selection_range(len, len);
-            let _ = input.focus();
-        } else if bridge.field_tag.get() != tag
-            || (!bridge.composing.get() && *bridge.prev.borrow() != rust_text)
-        {
-            // Sync field switches immediately, and external edits (e.g. Clear
-            // button) when not mid-composition so IME state is never disrupted.
-            bridge.composing.set(false);
-            bridge.field_tag.set(tag);
-            *bridge.prev.borrow_mut() = rust_text.clone();
-            input.set_value(&rust_text);
-            let len = rust_text.encode_utf16().count() as u32;
-            let _ = input.set_selection_range(len, len);
+            if !focused {
+                let _ = input.focus();
+            }
         }
     } else {
-        bridge.composing.set(false);
+        bridge.value.borrow_mut().composing = false;
         bridge.field_tag.set(0);
         if focused {
             let _ = input.blur();
@@ -1955,14 +2337,14 @@ fn install_mobile_text(proxy: EventLoopProxy<GameEvent>, bridge: std::rc::Rc<Mob
     let Some(input) = mobile_text_input() else {
         return;
     };
+    *bridge.input.borrow_mut() = Some(input.clone());
 
     let sync_value = |target: &web_sys::HtmlInputElement,
                       b: &MobileBridgeState,
-                      p: &EventLoopProxy<GameEvent>| {
+                      p: &EventLoopProxy<GameEvent>,
+                      composition_end: bool| {
         let cur = target.value();
-        let mut prev = b.prev.borrow_mut();
-        if *prev != cur {
-            *prev = cur.clone();
+        if b.value.borrow_mut().input(&cur, composition_end) {
             let _ = p.send_event(GameEvent::MobileSync(cur));
         }
     };
@@ -1973,7 +2355,7 @@ fn install_mobile_text(proxy: EventLoopProxy<GameEvent>, bridge: std::rc::Rc<Mob
     // field length limits or during autocorrect / mid-string edits.
     {
         let b = bridge.clone();
-        let on_start = Closure::<dyn FnMut()>::new(move || b.composing.set(true));
+        let on_start = Closure::<dyn FnMut()>::new(move || b.value.borrow_mut().composing = true);
         let _ = input.add_event_listener_with_callback(
             "compositionstart",
             on_start.as_ref().unchecked_ref(),
@@ -1985,8 +2367,7 @@ fn install_mobile_text(proxy: EventLoopProxy<GameEvent>, bridge: std::rc::Rc<Mob
         let target = input.clone();
         let p = proxy.clone();
         let on_end = Closure::<dyn FnMut()>::new(move || {
-            b.composing.set(false);
-            sync_value(&target, &b, &p);
+            sync_value(&target, &b, &p, true);
         });
         let _ = input
             .add_event_listener_with_callback("compositionend", on_end.as_ref().unchecked_ref());
@@ -1997,7 +2378,7 @@ fn install_mobile_text(proxy: EventLoopProxy<GameEvent>, bridge: std::rc::Rc<Mob
     let p_in = proxy.clone();
     let b_in = bridge.clone();
     let on_input = Closure::<dyn FnMut(wasm_bindgen::JsValue)>::new(move |_ev| {
-        sync_value(&target, &b_in, &p_in);
+        sync_value(&target, &b_in, &p_in, false);
     });
     input.set_oninput(Some(on_input.as_ref().unchecked_ref()));
     on_input.forget();
@@ -2206,6 +2587,7 @@ fn surface_formats(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::game::client::Done;
 
     /// #130. design: render (#130): a frame reads the clock only when the
     /// benchmark times it.
@@ -2369,5 +2751,895 @@ mod tests {
             surface_formats(&[], F::Rgba8Unorm),
             (F::Rgba8Unorm, F::Rgba8Unorm)
         );
+    }
+
+    fn minimal_install() -> super::super::install::Install {
+        let file = glasnost_vfs::FileRef {
+            archive: glasnost_vfs::ArchiveId(0),
+            entry: glasnost_fmt::mix::MixEntry {
+                id: 1,
+                offset: 0,
+                size: 0,
+            },
+        };
+        super::super::install::Install {
+            setup: glasnost_ui::setup::SetupRules {
+                money: 2000,
+                money_range: (1000, 5000, 100),
+                units: 3,
+                units_range: (1, 9),
+                bases: true,
+                flags: [false, true, true, true, true],
+                game_speed: 3,
+                countries: vec!["Alphaland".into(), "Betaland".into()],
+                colours: vec![[200, 0, 0, 255]; 8],
+            },
+            maps: vec![(
+                glasnost_convert::find::Listing {
+                    file,
+                    archive: "synthetic".into(),
+                    name: "synthetic".into(),
+                    theater: "x".into(),
+                    multiplayer: true,
+                },
+                glasnost_ui::setup::MapEntry {
+                    label: "synthetic".into(),
+                    starts: 2,
+                },
+            )],
+            map_hashes: vec!["map-synthetic".into()],
+            map_info: Vec::new(),
+            rules_hash: glasnost_ai::fixture::rules().hash.clone(),
+            names: Default::default(),
+            sounds: None,
+            speech: None,
+            bank: Default::default(),
+            cursor_palette: Default::default(),
+            strings: None,
+            music: None,
+            summary: "synthetic".into(),
+        }
+    }
+
+    fn test_session(speed: u8) -> Session {
+        let rules = glasnost_ai::fixture::rules();
+        let map = glasnost_ai::fixture::map();
+        let cat = glasnost_ai::fixture::catalogue();
+        let mut setup = glasnost_ai::fixture::setup(7);
+        setup.houses[0].ai = false;
+        let loaded = crate::mapview::load::Loaded::bare(map, rules, cat, &setup).unwrap();
+        let mut s = Session::bare(loaded, "window-test".into(), None).unwrap();
+        s.speed = speed;
+        s
+    }
+
+    fn started_client(speed: u8) -> Client {
+        let mut c = Client::new();
+        c.session = Some(test_session(speed));
+        c.shell.screen = Screen::Game;
+        c
+    }
+
+    /// design: readable text and display scale (lead's request 2026-11-10).
+    /// A viewport notification need not come with a new backing store.
+    /// spec: S-0214 claims 34 and 35, S-0111 claim 20.
+    #[test]
+    fn a_ratio_change_at_the_same_surface_size_refits_the_view_and_pointer() {
+        let physical = (2560, 1600);
+        let mut client = started_client(2);
+        client.cpu_map = false;
+        client.set_window(physical, 2.0);
+        assert_eq!(client.size, (1280, 800));
+        // #150: a device-clamped surface, with both coordinates between
+        // whole 2x view pixels. There is no second CursorMoved.
+        let mut pointer = MousePointer {
+            window_size: (5120, 3200),
+            ..Default::default()
+        };
+        pointer.moved(&mut client, (163.0, 123.0));
+        assert_eq!(pointer.position(&client), Point::new(40, 30));
+        GameOptions::default().sync_web_scale(&mut client, &mut pointer, 1.0);
+        assert_eq!(client.display().physical, physical);
+        assert_eq!(client.size, physical);
+        let at = Point::new(81, 61);
+        assert_eq!(pointer.position(&client), at);
+        let s = client.session.as_mut().unwrap();
+        let cell = s.under(at).0;
+        assert_ne!(cell, s.under(Point::new(40, 30)).0);
+        assert_eq!(s.look().cursor, Some(cell));
+        // spec: S-0201 claim 14 (the game's opening order block).
+        while s.play.game.world.tick <= s.play.game.world.orders_blocked_through {
+            s.step();
+        }
+        let _ = client.frame();
+        for state in [ElementState::Pressed, ElementState::Released] {
+            pointer.button(&mut client, Button::Left, state, Modifiers::default());
+        }
+        let mut clicks = client.session.as_ref().unwrap().play.capture.clicks();
+        assert_eq!(clicks.next().map(|c| c.cell), Some(cell));
+        assert!(clicks.next().is_none());
+    }
+
+    /// #150: changing the clamp alone moves the menu hit under a still
+    /// pointer, even at the same surface size and display factor.
+    #[test]
+    fn a_clamp_change_refits_the_stationary_mouse_before_the_next_click() {
+        use glasnost_ui::menu::MenuHit;
+
+        let mut client = Client::new();
+        client.set_window((2560, 1600), 1.0);
+        let _ = client.frame();
+        let rect = client.menu_targets.rect_of(&MenuHit::Install).unwrap();
+        let at = client.ui_scale().rect(rect).centre();
+        let mut pointer = MousePointer {
+            window_size: (5120, 1600),
+            ..Default::default()
+        };
+        pointer.moved(&mut client, (f64::from(at.x), f64::from(at.y)));
+        assert_eq!(pointer.hover, Some(Point::new(at.x / 2, at.y)));
+        pointer.window_size = (2560, 1600);
+        pointer.refit(&mut client, &GameOptions::default());
+        assert_eq!(pointer.hover, Some(at));
+        for state in [ElementState::Pressed, ElementState::Released] {
+            pointer.button(&mut client, Button::Left, state, Modifiers::default());
+        }
+        assert!(client.pick_install);
+    }
+
+    /// design: browser zoom can change the input ratio independently of
+    /// the device-pixel box. A button can also report a fresh position.
+    #[test]
+    fn a_browser_button_position_agrees_with_the_hover_after_zoom() {
+        let mut client = Client::new();
+        client.set_window((2560, 1600), 2.0);
+        let mut pointer = MousePointer {
+            window_size: (2560, 1600),
+            ..Default::default()
+        };
+        pointer.web_viewport((1280, 800), 2.0);
+        pointer.moved(&mut client, (1280.0, 836.0));
+        pointer.web_viewport((1280, 800), 1.0);
+        GameOptions::default().sync_web_scale(&mut client, &mut pointer, 1.0);
+        let _ = client.frame();
+        let at = Point::new(1280, 836);
+        assert_eq!(pointer.hover, Some(at));
+        pointer.moved(&mut client, (640.0, 418.0));
+        assert_eq!(pointer.hover, Some(at));
+        for state in [ElementState::Pressed, ElementState::Released] {
+            pointer.button(&mut client, Button::Left, state, Modifiers::default());
+        }
+        assert!(client.pick_install);
+        pointer.web_viewport((2560, 1600), 1.0);
+        assert_eq!(pointer.event_size, None);
+    }
+
+    /// design: a manual display change from the settings screen refits
+    /// the mouse without another host scale notification.
+    #[test]
+    fn a_settings_click_refits_the_stationary_mouse() {
+        use glasnost_ui::settings::{Row, SettingsHit};
+
+        let mut client = Client::new();
+        client.set_window((2560, 1600), 2.0);
+        client.shell.screen = Screen::Settings;
+        let _ = client.frame();
+        let rect = client
+            .settings_targets
+            .rect_of(&SettingsHit::Step(Row::Display, 1))
+            .unwrap();
+        let p = client.ui_scale().rect(rect).centre();
+        let mut pointer = MousePointer::default();
+        let at = Point::new(p.x * 2 + 1, p.y * 2 + 1);
+        pointer.moved(&mut client, (f64::from(at.x), f64::from(at.y)));
+        assert_eq!(pointer.position(&client), p);
+        for state in [ElementState::Pressed, ElementState::Released] {
+            pointer.button(&mut client, Button::Left, state, Modifiers::default());
+            pointer.refit(&mut client, &GameOptions::default());
+        }
+        assert_eq!(client.settings.display_scale, 1);
+        assert_eq!(pointer.position(&client), at);
+        assert_eq!(pointer.hover, Some(at));
+    }
+
+    /// spec: S-0214 claims 34 (a), (c), (f) and 35. A scale change
+    /// never restores a departed pointer. A captured button still gets
+    /// the outside pixel, without clamping it to the edge of the view.
+    #[test]
+    fn a_ratio_change_after_cursor_left_keeps_only_the_release_position() {
+        let mut client = started_client(2);
+        client.set_window((2560, 1600), 2.0);
+        let mut pointer = MousePointer::default();
+        pointer.moved(&mut client, (81.0, 61.0));
+        pointer.left(&mut client);
+        GameOptions::default().sync_web_scale(&mut client, &mut pointer, 1.0);
+        assert_eq!(client.session.as_mut().unwrap().look().cursor, None);
+        pointer.moved(&mut client, (-7.0, 61.0));
+        pointer.left(&mut client);
+        GameOptions::default().sync_web_scale(&mut client, &mut pointer, 2.0);
+        assert_eq!(pointer.position(&client), Point::new(-4, 30));
+        assert_eq!(client.session.as_mut().unwrap().look().cursor, None);
+    }
+
+    /// design: the benchmark keeps its scripted 1:1 view and clock.
+    #[test]
+    fn a_ratio_change_does_not_move_the_benchmark_pointer() {
+        let physical = (2560, 1600);
+        let mut client = started_client(2);
+        client.resize(physical);
+        let mut pointer = MousePointer::default();
+        pointer.moved(&mut client, (81.0, 61.0));
+        client.sync_clock(1234);
+        let options = GameOptions {
+            bench: Some(Default::default()),
+            ..Default::default()
+        };
+        options.sync_web_scale(&mut client, &mut pointer, 2.0);
+        assert_eq!(client.display().factor, 1);
+        assert_eq!(client.size, physical);
+        assert_eq!(pointer.position(&client), Point::new(81, 61));
+        assert_eq!(client.session.as_ref().unwrap().clock_ms, 1234);
+    }
+
+    fn game_loaded() -> Done {
+        Done::Started(
+            glasnost_vfs::Vfs::default(),
+            Box::new(Ok(test_session(2))),
+            Default::default(),
+        )
+    }
+
+    /// design: benchmark (#112). The scripted 60 Hz clock owns the frames
+    /// that tick, even across a focus loss (S-0201 claims 2 to 4).
+    #[test]
+    fn host_events_leave_paced_benchmark_ticks_unchanged() {
+        let run = |interrupt: bool| {
+            let opts = bench::BenchOptions {
+                map: 0,
+                late: 0,
+                speed: Some(2),
+                ..Default::default()
+            };
+            let options = GameOptions {
+                bench: Some(opts.clone()),
+                ..Default::default()
+            };
+            let mut bench = Bench::new(opts, "native-window");
+            let mut c = Client::new();
+            c.done(Done::Prepared(
+                glasnost_vfs::Vfs::default(),
+                Ok(Box::new(minimal_install())),
+            ));
+            bench.before_frame(&mut c);
+            assert!(c.job.take().is_some());
+            options.sync_event_clock(&mut c, 5_000);
+            c.done(game_loaded());
+            assert_eq!(c.session.as_ref().unwrap().clock_ms, 0);
+            bench.before_frame(&mut c); // Loading
+            bench.before_frame(&mut c); // Forward
+            assert!(bench.running());
+
+            let mut frames = Vec::new();
+            for frame in 0..6 {
+                let before = c.session.as_ref().unwrap().play.game.world.tick;
+                bench.before_frame(&mut c);
+                let tick = c.session.as_ref().unwrap().play.game.world.tick;
+                frames.push((tick != before, tick));
+                bench.after_frame(&c, FrameEnd::default(), true);
+                if interrupt && frame == 0 {
+                    options.focus_client(&mut c, false, 6_000);
+                    options.sync_event_clock(&mut c, 7_000);
+                    c.pointer_moved(Point::new(90, 90));
+                    options.focus_client(&mut c, true, 8_000);
+                    assert_eq!(c.session.as_ref().unwrap().clock_ms, 0);
+                }
+            }
+            frames
+        };
+        let uninterrupted = run(false);
+        assert!(uninterrupted[0].0 && !uninterrupted[1].0 && uninterrupted[2].0);
+        assert_eq!(run(true), uninterrupted);
+    }
+
+    /// spec: S-0111 claim 20, S-0214 claim 35 (e), S-0201 claim 14.
+    /// A long load must not spend the restored pointer's one choice while
+    /// the first frame still has the opening order block.
+    #[test]
+    fn game_completion_starts_a_fresh_wait_for_the_stationary_pointer() {
+        use crate::game::name_tip::WAIT_MS;
+
+        let mut c = Client::new();
+        let point = Point::new(200, 200);
+        c.pointer_moved(point);
+        let loaded = 2 * WAIT_MS;
+        GameOptions::default().sync_event_clock(&mut c, loaded);
+        c.done(game_loaded());
+        c.update(loaded);
+        let _ = c.frame();
+        let s = c.session.as_ref().unwrap();
+        assert!(s.map_rect().contains(point));
+        assert!(s.play.game.world.tick <= s.play.game.world.orders_blocked_through);
+        assert_eq!(s.next_visual_deadline_ms(loaded), Some(loaded + WAIT_MS));
+    }
+
+    /// nocite: mobile text bridge. The last composing input has already
+    /// reached the canvas before an unchanged compositionend arrives.
+    #[test]
+    fn composition_end_writes_filtered_text_back_after_an_idle_frame() {
+        let mut c = Client::new();
+        c.shell.screen = Screen::Multiplayer;
+        c.netform.focus = Some(glasnost_ui::netmenu::NetField::Name);
+        let mut field = MobileValue {
+            composing: true,
+            ..Default::default()
+        };
+        let mut dom = String::from("AB\tCD");
+        assert!(field.input(&dom, false));
+        c.set_mobile_text(&dom);
+        let _ = c.frame();
+        let (_, text) = c.active_text().unwrap();
+        assert_eq!(text, "ABCD");
+        assert!(!field.write_back(&text, false));
+        assert!(!field.input(&dom, false));
+        assert!(field.input(&dom, true));
+        c.set_mobile_text(&dom);
+        let (_, text) = c.active_text().unwrap();
+        if field.write_back(&text, false) {
+            dom.clone_from(&text);
+        }
+        assert_eq!(dom, "ABCD");
+        assert_eq!(text, dom);
+        assert!(!field.input(&dom, false));
+    }
+
+    /// spec: S-0201 claims 2 to 4. A timer wake followed by a slightly
+    /// late redraw preserves the next slow skirmish tick's phase.
+    #[test]
+    fn a_timer_redraw_keeps_the_next_tick_on_schedule() {
+        let mut c = started_client(2);
+        let mut hidden = Hidden::default();
+        let mut pump = Pump::default();
+        let state = WaitState {
+            redraw_requested: false,
+            can_draw: true,
+            force_frames: false,
+        };
+        let period = crate::mapview::live::period_ms(2);
+        c.update(0);
+        let _ = c.frame();
+        for (now, at) in [(0, period), (period + 1, 2 * period)] {
+            let wait = about_to_wait_step(&mut hidden, &mut pump, &mut c, state, now, |_| false);
+            assert!(!wait.request_redraw);
+            assert_eq!(wait.wait_ms, Some((at - now) as u64));
+            let step = about_to_wait_step(&mut hidden, &mut pump, &mut c, state, at, |_| false);
+            assert!(step.request_redraw);
+            c.update(at + 1);
+            let _ = c.frame();
+            assert_eq!(c.next_wake_ms(at + 1), Some((period - 1) as u64));
+        }
+    }
+
+    /// spec: S-0201 claims 2 to 4. A slow render already used up the
+    /// period before the first opportunity to wait. No tick is owed at 64.
+    #[test]
+    fn a_slow_first_render_does_not_count_as_a_timer_wait() {
+        let mut c = started_client(2);
+        c.update(0);
+        let _ = c.frame();
+        let mut hidden = Hidden::default();
+        let mut pump = Pump::default();
+        let state = WaitState {
+            redraw_requested: false,
+            can_draw: true,
+            force_frames: false,
+        };
+        let step = about_to_wait_step(&mut hidden, &mut pump, &mut c, state, 60, |_| false);
+        assert!(step.request_redraw);
+        c.update(61);
+        let _ = c.frame();
+        assert_eq!(c.session.as_ref().unwrap().play.world().tick, 2);
+        let wait = about_to_wait_step(&mut hidden, &mut pump, &mut c, state, 64, |_| false);
+        assert!(!wait.request_redraw);
+        assert_eq!(wait.wait_ms, Some(93 - 64));
+    }
+
+    /// spec: S-0201 claims 2 to 4, 8 and 9. A mouse move requests a
+    /// frame just before the deadline. The original wait survives until
+    /// delivery unless the game has stopped or the window has hidden.
+    #[test]
+    fn a_pending_input_redraw_preserves_only_a_live_tick_wait() {
+        for stop in ["none", "paused", "unfocused", "hidden"] {
+            let mut c = started_client(2);
+            c.update(0);
+            let _ = c.frame();
+            let mut hidden = Hidden::default();
+            let mut pump = Pump::default();
+            let mut state = WaitState {
+                redraw_requested: false,
+                can_draw: true,
+                force_frames: false,
+            };
+            let wait = about_to_wait_step(&mut hidden, &mut pump, &mut c, state, 0, |_| false);
+            assert_eq!(wait.wait_ms, Some(32));
+            c.sync_clock(31);
+            c.pointer_moved(Point::new(200, 200));
+            state.redraw_requested = true;
+            match stop {
+                "paused" => c.session.as_mut().unwrap().paused = true,
+                "unfocused" => c.focus(false),
+                "hidden" => assert!(!hidden.after(Drawn::Hidden, 31)),
+                _ => {}
+            }
+            for now in [31, 32] {
+                let step =
+                    about_to_wait_step(&mut hidden, &mut pump, &mut c, state, now, |_| false);
+                assert!(!step.request_redraw);
+            }
+            c.session.as_mut().unwrap().paused = false;
+            c.focus(true);
+            hidden.wake();
+            c.update(33);
+            let _ = c.frame();
+            assert_eq!(c.session.as_ref().unwrap().play.world().tick, 2);
+            assert_eq!(
+                c.next_wake_ms(33),
+                Some(if stop == "none" { 31 } else { 32 }),
+                "{stop}"
+            );
+        }
+    }
+
+    /// nocite: window scheduling. Count the redraw requests that the
+    /// previous continuous loop would have issued at each presentation.
+    #[test]
+    fn idle_presentations_do_not_request_more_frames() {
+        let mut menu = Client::new();
+        let mut paused = started_client(4);
+        paused.session.as_mut().unwrap().paused = true;
+        let mut unfocused = started_client(4);
+        unfocused.focused = false;
+        for (label, client) in [
+            ("menu", &mut menu),
+            ("paused", &mut paused),
+            ("unfocused", &mut unfocused),
+        ] {
+            let mut hidden = Hidden::default();
+            let mut pump = Pump::default();
+            let state = WaitState {
+                redraw_requested: false,
+                can_draw: true,
+                force_frames: false,
+            };
+            client.update(1000);
+            let _ = client.frame();
+            pump.frame(1000, Drawn::Yes);
+            let mut requests = 0;
+            for i in 1..=120 {
+                let now = 1000 + i * 1000 / 60;
+                let step =
+                    about_to_wait_step(&mut hidden, &mut pump, client, state, now, |_| false);
+                requests += usize::from(step.request_redraw);
+                assert_eq!(step.wait_ms, None, "{label}");
+            }
+            assert_eq!(requests, 0, "{label}");
+        }
+    }
+
+    /// spec: S-0701 claim 30 and S-0703 claim 12 (music keeps running
+    /// without drawing, even when the OS withholds a requested redraw).
+    #[test]
+    fn an_outstanding_redraw_does_not_suspend_menu_music() {
+        let mut client = Client::new();
+        client.audio = Some(super::super::client::idle_loop_tests::menu_music_audio());
+        client.update(1000);
+        let _ = client.frame();
+        let mut hidden = Hidden::default();
+        let mut pump = Pump::default();
+        let state = WaitState {
+            redraw_requested: true,
+            can_draw: true,
+            force_frames: false,
+        };
+        for now in [1000, 1020, 1040] {
+            let step =
+                about_to_wait_step(&mut hidden, &mut pump, &mut client, state, now, |_| false);
+            assert!(!step.request_redraw);
+            assert_eq!(step.wait_ms, Some(20));
+            assert!(!client.background_due(now));
+        }
+    }
+
+    thread_local! {
+        static PUMP_RECV_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    struct CountingLink;
+
+    impl super::super::link::Link for CountingLink {
+        fn send(&mut self, _bytes: Vec<u8>) {}
+
+        fn recv(&mut self) -> Option<Vec<u8>> {
+            PUMP_RECV_CALLS.with(|n| n.set(n.get() + 1));
+            None
+        }
+
+        fn state(&self) -> super::super::link::LinkState {
+            super::super::link::LinkState::Open
+        }
+
+        fn close(&mut self) {}
+    }
+
+    fn connect_counting(_url: &str) -> Box<dyn super::super::link::Link> {
+        Box::new(CountingLink)
+    }
+
+    /// spec: S-0201 claims 15 and 16 (network lockstep and relay servicing
+    /// continue even when a covered Wayland window or background browser tab
+    /// withholds a requested `RedrawRequested`).
+    /// nocite: our own network pump and event-loop scheduling.
+    #[test]
+    fn withheld_redraw_still_pumps_network_and_never_sleeps_forever() {
+        check_withheld_redraw(false);
+        check_withheld_redraw(true);
+    }
+
+    fn counting_client() -> Client {
+        PUMP_RECV_CALLS.with(|n| n.set(0));
+        let mut client = Client::new();
+        client.direct = None;
+        client.connect = Some(connect_counting);
+        client.done(super::super::client::Done::Prepared(
+            glasnost_vfs::Vfs::default(),
+            Ok(Box::new(minimal_install())),
+        ));
+        client.shell.screen = Screen::Multiplayer;
+        let _ = client.frame();
+        let host = client
+            .net_targets
+            .rect_of(&glasnost_ui::netmenu::NetHit::Host)
+            .expect("host button");
+        let p = host.centre();
+        client.pointer_down(Button::Left, p);
+        client.pointer_up(Button::Left, p, Modifiers::default());
+        assert!(client.networked());
+        client
+    }
+
+    /// spec: S-0201 claims 15 and 16, S-0703 claim 12. A redraw that first
+    /// becomes due at the audio deadline must not postpone that feed.
+    #[test]
+    fn a_new_redraw_and_an_audio_feed_can_share_a_wake() {
+        let mut client = counting_client();
+        let (audio, samples) = super::super::client::idle_loop_tests::recorded_intro();
+        client.audio = Some(audio);
+        client.update(0);
+        let _ = client.frame();
+        let mut pump = Pump::default();
+        pump.frame(0, Drawn::Yes);
+        client.pending_typing_scroll = true;
+        let state = WaitState {
+            redraw_requested: false,
+            can_draw: true,
+            force_frames: false,
+        };
+        let step = about_to_wait_step(
+            &mut Hidden::default(),
+            &mut pump,
+            &mut client,
+            state,
+            20,
+            |_| false,
+        );
+        assert!(step.request_redraw);
+        assert_eq!(step.wait_ms, Some(20));
+        assert_eq!(samples.borrow().len(), 2 * 400 * 2);
+    }
+
+    /// spec: S-0201 claims 15 to 17, S-0701 claim 30, S-0703 claim 12.
+    /// A withheld network redraw feeds the output on its own schedule,
+    /// including when a slow lockstep tick is farther away than the feed.
+    #[test]
+    fn withheld_network_redraw_feeds_audio_before_and_after_the_stale_frame() {
+        use super::super::{client::idle_loop_tests, pump::STALE_MS};
+
+        for force_frames in [false, true] {
+            for game in [false, true] {
+                let mut client = if game {
+                    idle_loop_tests::network_game()
+                } else {
+                    counting_client()
+                };
+                let samples = if game {
+                    idle_loop_tests::recorded_loop(&mut client).1
+                } else {
+                    let (audio, samples) = idle_loop_tests::recorded_intro();
+                    client.audio = Some(audio);
+                    samples
+                };
+                client.update(0);
+                let _ = client.frame();
+                assert!(client.networked());
+                assert!(samples.borrow().iter().any(|&v| v != 0));
+                PUMP_RECV_CALLS.with(|n| n.set(0));
+                let mut hidden = Hidden::default();
+                let mut pump = Pump::default();
+                pump.frame(0, Drawn::Yes);
+                let mut state = WaitState {
+                    redraw_requested: !force_frames,
+                    can_draw: true,
+                    force_frames,
+                };
+                for now in (0..=STALE_MS + 40).step_by(20) {
+                    let step =
+                        about_to_wait_step(&mut hidden, &mut pump, &mut client, state, now, |_| {
+                            false
+                        });
+                    assert_eq!(step.request_redraw, force_frames && now == 0);
+                    state.redraw_requested = true;
+                    assert_eq!(step.wait_ms, Some(20));
+                    // Exactly one 400-frame stereo block per feed, including
+                    // the feed already made by update_unseen at STALE_MS.
+                    assert_eq!(samples.borrow().len(), (now as usize / 20 + 1) * 400 * 2);
+                    if let Some(s) = &client.session {
+                        assert_eq!(s.play.world().tick, if now < STALE_MS { 1 } else { 2 });
+                    } else {
+                        assert_eq!(PUMP_RECV_CALLS.with(|n| n.get()) > 0, now >= STALE_MS);
+                    }
+                }
+            }
+        }
+    }
+
+    fn check_withheld_redraw(force_frames: bool) {
+        let mut client = counting_client();
+
+        let mut hidden = Hidden::default();
+        let mut pump = Pump::default();
+        pump.frame(0, Drawn::Yes);
+        let state = WaitState {
+            redraw_requested: true,
+            can_draw: true,
+            force_frames,
+        };
+        let idle = WaitState {
+            redraw_requested: false,
+            ..state
+        };
+        if force_frames {
+            let first = about_to_wait_step(&mut hidden, &mut pump, &mut client, idle, 0, |_| false);
+            assert!(first.request_redraw);
+            assert_eq!(first.wait_ms, Some(super::super::pump::STALE_MS as u64));
+        }
+        let mut jobs = 0usize;
+
+        // While frames are still fresh (< STALE_MS), do not duplicate updates,
+        // but still schedule a wake at STALE_MS instead of ControlFlow::Wait.
+        let s1 = about_to_wait_step(&mut hidden, &mut pump, &mut client, state, 50, |_| {
+            jobs += 1;
+            false
+        });
+        assert_eq!(PUMP_RECV_CALLS.with(|n| n.get()), 0);
+        assert_eq!(jobs, 0);
+        assert_eq!(s1.wait_ms, Some((super::super::pump::STALE_MS - 50) as u64));
+        assert!(!s1.exit);
+
+        let s2 = about_to_wait_step(
+            &mut hidden,
+            &mut pump,
+            &mut client,
+            state,
+            super::super::pump::STALE_MS - 1,
+            |_| {
+                jobs += 1;
+                false
+            },
+        );
+        assert_eq!(PUMP_RECV_CALLS.with(|n| n.get()), 0);
+        assert_eq!(s2.wait_ms, Some(1));
+
+        // RedrawRequested withheld past STALE_MS: pump runs update_unseen and
+        // dispatches jobs, and keeps returning a bounded wait duration.
+        let s3 = about_to_wait_step(
+            &mut hidden,
+            &mut pump,
+            &mut client,
+            state,
+            super::super::pump::STALE_MS,
+            |_| {
+                jobs += 1;
+                false
+            },
+        );
+        assert_eq!(PUMP_RECV_CALLS.with(|n| n.get()), 1);
+        assert_eq!(jobs, 1);
+        assert!(s3.wait_ms.is_some());
+        assert!(!s3.exit);
+
+        let s4 = about_to_wait_step(
+            &mut hidden,
+            &mut pump,
+            &mut client,
+            state,
+            super::super::pump::STALE_MS + 50,
+            |_| {
+                jobs += 1;
+                false
+            },
+        );
+        assert_eq!(PUMP_RECV_CALLS.with(|n| n.get()), 2);
+        assert_eq!(jobs, 2);
+        assert!(s4.wait_ms.is_some());
+
+        // A hidden probe is due only at RETRY_MS (#99). It must keep the
+        // link alive even under --frames, without counting as drawn (#499).
+        let hidden_at = super::super::pump::STALE_MS + 100;
+        pump.frame(hidden_at, Drawn::Hidden);
+        assert!(!hidden.after(Drawn::Hidden, hidden_at));
+        let waiting =
+            about_to_wait_step(&mut hidden, &mut pump, &mut client, idle, hidden_at, |_| {
+                false
+            });
+        assert!(!waiting.request_redraw);
+        assert!(waiting.wait_ms.unwrap() <= crate::redraw::RETRY_MS as u64);
+        let before = PUMP_RECV_CALLS.with(|n| n.get());
+        let retry = hidden_at + crate::redraw::RETRY_MS;
+        let probe = about_to_wait_step(&mut hidden, &mut pump, &mut client, idle, retry, |_| false);
+        assert!(probe.request_redraw);
+        assert!(probe.wait_ms.unwrap() <= crate::redraw::RETRY_MS as u64);
+        assert!(PUMP_RECV_CALLS.with(|n| n.get()) > before);
+
+        // Quit requested during withheld pumping exits the loop.
+        client.quit = true;
+        let s5 = about_to_wait_step(
+            &mut hidden,
+            &mut pump,
+            &mut client,
+            state,
+            retry + 50,
+            |_| false,
+        );
+        assert!(s5.exit);
+    }
+
+    /// design: render (#99): while hidden, the window waits `RETRY_MS` between
+    /// probes and never consults visual deadlines (which may be overdue or 0 ms
+    /// on an active game); showing the window restores normal visual wakeups.
+    #[test]
+    fn hidden_window_excludes_visual_deadlines_and_obeys_retry_ms() {
+        // Active fast-speed skirmish (needs_redraw() == true -> next_wake_ms == Some(0)).
+        let mut client = started_client(1);
+        client.update(1_000);
+        let _ = client.frame();
+        assert!(client.needs_redraw());
+        assert_eq!(client.next_wake_ms(1_000), Some(0));
+        assert_eq!(client.next_background_wake_ms(1_000), None);
+
+        let mut hidden = Hidden::default();
+        let mut pump = Pump::default();
+        assert!(!hidden.after(Drawn::Hidden, 1_000));
+        let idle = WaitState {
+            redraw_requested: false,
+            can_draw: true,
+            force_frames: false,
+        };
+
+        let s1 = about_to_wait_step(&mut hidden, &mut pump, &mut client, idle, 1_000, |_| false);
+        assert!(!s1.request_redraw);
+        assert_eq!(s1.wait_ms, Some(crate::redraw::RETRY_MS as u64));
+
+        // Even with an overdue visual deadline at 1_040 ms, wait obeys RETRY_MS (60 ms left, not 1 ms).
+        let s2 = about_to_wait_step(&mut hidden, &mut pump, &mut client, idle, 1_040, |_| false);
+        assert!(!s2.request_redraw);
+        assert_eq!(s2.wait_ms, Some((crate::redraw::RETRY_MS - 40) as u64));
+
+        // Also check slow-speed skirmish with an overdue tick deadline while hidden.
+        let mut slow = started_client(4); // 64 ms period
+        slow.update(1_000);
+        let _ = slow.frame();
+        assert_eq!(slow.next_wake_ms(1_090), Some(0));
+        assert_eq!(slow.next_background_wake_ms(1_090), None);
+        let s3 = about_to_wait_step(&mut hidden, &mut pump, &mut slow, idle, 1_090, |_| false);
+        assert!(!s3.request_redraw);
+        assert_eq!(s3.wait_ms, Some((crate::redraw::RETRY_MS - 90) as u64));
+
+        // Once RETRY_MS elapses, a single probe redraw is requested and the retry timer resets.
+        let s4 = about_to_wait_step(
+            &mut hidden,
+            &mut pump,
+            &mut slow,
+            idle,
+            1_000 + crate::redraw::RETRY_MS,
+            |_| false,
+        );
+        assert!(s4.request_redraw);
+        assert_eq!(s4.wait_ms, Some(crate::redraw::RETRY_MS as u64));
+
+        // Once shown again, full visual wakeups resume immediately.
+        assert!(hidden.wake());
+        let s5 = about_to_wait_step(&mut hidden, &mut pump, &mut slow, idle, 1_110, |_| false);
+        assert!(s5.request_redraw);
+        assert_eq!(s5.wait_ms, None);
+    }
+
+    /// nocite: our own native loader dispatch; synchronous `work(job)` failure
+    /// clears `busy` and updates `status` inline without posting a worker
+    /// event, so the window must request a redraw to dismiss the working veil.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn synchronous_native_job_failure_requests_redraw() {
+        struct LocalOnlySource;
+        impl glasnost_vfs::ByteSource for LocalOnlySource {
+            fn len(&self) -> u64 {
+                0
+            }
+
+            fn read_at(&self, _offset: u64, _len: usize) -> glasnost_vfs::ReadFuture<'_> {
+                Box::pin(std::future::ready(Ok(Vec::new())))
+            }
+        }
+
+        let mut loader = Loader::new(|_| {});
+        let mut client = Client::new();
+        assert!(!dispatch_native_job(&mut loader, &mut client));
+
+        client.mount(vec![glasnost_vfs::PickedFile {
+            path: "local.mix".into(),
+            source: std::rc::Rc::new(LocalOnlySource),
+        }]);
+        assert!(client.busy());
+        assert!(client.job.is_some());
+
+        // Dispatch fails synchronously inside Loader::dispatch -> must report mutation.
+        assert!(dispatch_native_job(&mut loader, &mut client));
+        assert!(!client.busy());
+        assert!(client.job.is_none());
+        assert!(client.status.contains("cannot be read on the loader"));
+
+        // Inside about_to_wait_step, a synchronous job completion during
+        // background_pump triggers a redraw when shown, and suppresses it when hidden.
+        let mut hidden = Hidden::default();
+        let mut pump = Pump::default();
+        let mut net_client = Client::new();
+        net_client.direct = None;
+        net_client.connect = Some(connect_counting);
+        net_client.done(super::super::client::Done::Prepared(
+            glasnost_vfs::Vfs::default(),
+            Ok(Box::new(minimal_install())),
+        ));
+        net_client.shell.screen = Screen::Multiplayer;
+        let _ = net_client.frame();
+        let host = net_client
+            .net_targets
+            .rect_of(&glasnost_ui::netmenu::NetHit::Host)
+            .expect("host button");
+        net_client.pointer_down(Button::Left, host.centre());
+        net_client.pointer_up(Button::Left, host.centre(), Modifiers::default());
+        net_client.update(1_000);
+        let _ = net_client.frame();
+        let state = WaitState {
+            redraw_requested: false,
+            can_draw: true,
+            force_frames: false,
+        };
+        let step = about_to_wait_step(
+            &mut hidden,
+            &mut pump,
+            &mut net_client,
+            state,
+            1_100,
+            |_| true,
+        );
+        assert!(step.request_redraw);
+
+        assert!(!hidden.after(Drawn::Hidden, 1_100));
+        let hidden_step = about_to_wait_step(
+            &mut hidden,
+            &mut pump,
+            &mut net_client,
+            state,
+            1_150,
+            |_| true,
+        );
+        assert!(!hidden_step.request_redraw);
     }
 }

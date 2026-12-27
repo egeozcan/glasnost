@@ -19,6 +19,7 @@ use glasnost_audio::catalog::SoundCatalog;
 use glasnost_audio::events::{Audio, local_voice_set};
 use glasnost_audio::mixer::View as SoundView;
 use glasnost_audio::music::{Music, Phase as MusicPhase};
+use glasnost_audio::output::OutputState;
 use glasnost_audio::speech::SpeechCatalog;
 use glasnost_audio::stand::Stand;
 use glasnost_render::batch2d::CpuImage;
@@ -298,6 +299,8 @@ pub struct Client {
     /// Distinguish a failed mount without a VFS from awaiting a folder.
     pub(super) mount_failed: bool,
     pacer: Pacer,
+    /// The skirmish deadline for which the visible window armed a timer.
+    tick_wait: Option<i64>,
     unsync: Rng,
     pointer: Option<Point>,
     press: Option<Point>,
@@ -385,6 +388,20 @@ pub struct Client {
     last_screen: Option<std::mem::Discriminant<Screen>>,
     /// The announcements' captions (M8 step C3).
     pub captions: Captions,
+    /// Host expiry timestamps mirroring `self.captions`, for demand-driven
+    /// wakeups without polling.
+    caption_deadlines: std::collections::VecDeque<i64>,
+    /// Host time when audio was last serviced (`update` or `background_pump`).
+    last_audio_pump: Option<i64>,
+    /// Clock reading of the last gameplay cycle, held between ticks while
+    /// the device continues to receive samples.
+    play_audio_ms: Option<i64>,
+    /// Host time when `net_pump` was last run (`update` or `background_pump`).
+    last_net_pump: Option<i64>,
+    /// Last visible network state, including asynchronous link transitions.
+    network_view: Option<Box<NetworkView>>,
+    /// Changes to the visible announcements, even at full caption capacity.
+    caption_rev: u64,
     /// The touch screen's gestures (`touch`; our own addition).
     touches: Touches,
     /// Whether this client has observed touch input (enables touch action
@@ -465,6 +482,7 @@ impl Client {
             busy: false,
             mount_failed: false,
             pacer: Pacer::default(),
+            tick_wait: None,
             unsync: Rng::new(1),
             pointer: None,
             press: None,
@@ -512,6 +530,12 @@ impl Client {
             end_focus: Focus::new(),
             last_screen: None,
             captions: Captions::new(),
+            caption_deadlines: std::collections::VecDeque::new(),
+            last_audio_pump: None,
+            play_audio_ms: None,
+            last_net_pump: None,
+            network_view: None,
+            caption_rev: 0,
             touches: Touches::new(),
             touch_seen: false,
             touch_box_id: None,
@@ -563,14 +587,16 @@ impl Client {
     }
 
     /// Sets device safe-area insets and soft keyboard bottom inset (in logical
-    /// UI pixels). When the on-screen keyboard rises while a text field is
-    /// focused, schedules a post-layout scroll so the field is revealed inside
-    /// the post-keyboard viewport.
+    /// UI pixels). When the on-screen keyboard rises while a text field on a
+    /// scrollable network screen is focused, schedules a post-layout scroll so
+    /// the field is revealed inside the post-keyboard viewport.
     pub fn set_insets(&mut self, safe: SafeArea, keyboard_inset: i32) {
         let prev_kb = self.keyboard_inset;
         self.safe_insets = safe;
         self.keyboard_inset = keyboard_inset.max(0);
-        if self.keyboard_inset > prev_kb && self.typing_text() {
+        if !self.typing_text() || !matches!(self.shell.screen, Screen::Multiplayer | Screen::Room) {
+            self.pending_typing_scroll = false;
+        } else if self.keyboard_inset > prev_kb {
             self.pending_typing_scroll = true;
         }
     }
@@ -770,6 +796,7 @@ impl Client {
             n.input.clear();
             n.typing = false;
         }
+        self.pending_typing_scroll = false;
     }
 
     fn active_typing_rect(&self) -> Option<Rect> {
@@ -843,6 +870,9 @@ impl Client {
             }
             _ => {}
         }
+        if !self.typing_text() {
+            self.pending_typing_scroll = false;
+        }
     }
 
     /// Reads the settings from `store` and keeps every later change there.
@@ -882,7 +912,7 @@ impl Client {
         }
         let scale = self.ui_scale();
         if !self.settings.captions {
-            self.captions.clear();
+            self.clear_captions();
         }
         if let Some(s) = self.session.as_mut() {
             s.scroll_index = self.settings.scroll_index;
@@ -994,13 +1024,15 @@ impl Client {
                         if let Some(p) = self.pointer {
                             s.pointer_moved(p);
                         }
-                        self.captions.clear();
+                        self.clear_captions();
                         // A fresh atlas per game: the icons of the last one go.
                         self.painter = Painter::with_side(self.atlas_side);
                         s.register_art(&mut self.painter);
                         // spec: S-0202 claim 8 (the unsynchronised stream takes the game's seed)
                         self.unsync = Rng::new(s.play.game.replay().setup.seed);
                         self.pacer.reset();
+                        self.tick_wait = None;
+                        self.play_audio_ms = None;
                         self.radar_key = None;
                         self.game_serial += 1;
                         self.session = Some(s);
@@ -1100,44 +1132,43 @@ impl Client {
     /// music left over from a game is stopped on a screen it does not belong
     /// to.
     fn screen_music(&mut self, now_ms: i64) {
+        if self.shell.screen == Screen::Settings && self.settings_from_game {
+            // spec: S-0703 claim 13 and S-0701 claim 30 (our engine's own settings screen opened from a game counts as the options menu: the music plays on with music-only passes, sound stands still, and lost focus stops both; runs even without a music database so sound playback still transitions stands)
+            // design: a network game's settings screen does not stand still for lost focus, as its game does not (S-0201 claim 16)
+            let stand = self.desired_game_stand();
+            if let (Some(stand), Some(a)) = (stand, self.audio.as_mut()) {
+                a.frame_in(now_ms, stand, &mut self.unsync);
+            }
+            return;
+        }
         let Some(a) = self.audio.as_mut() else {
             return;
         };
         let Some(phase) = a.music().map(Music::phase) else {
             return;
         };
-        let loading = self.session.is_none();
-        let networked = self.net.as_ref().is_some_and(|n| n.begin.is_some());
-        match &self.shell.screen {
-            // spec: S-0703 claim 13 and S-0701 claim 30 (our engine's own settings screen opened from a game counts as the options menu: the music plays on with music-only passes, sound stands still, and lost focus stops both)
-            Screen::Settings if self.settings_from_game => {
-                // design: a network game's settings screen does not stand still for lost focus, as its game does not (S-0201 claim 16)
-                let stand = if self.focused || networked {
-                    Stand::Menu
-                } else {
-                    Stand::Unfocused
-                };
-                a.frame_in(now_ms, stand, &mut self.unsync);
-            }
-            // A game loading: its loading track, with no audio pass.
-            Screen::Game if loading => a.menu_frame(),
-            Screen::Game => {}
-            // spec: S-0703 claim 12 (our engine: the end screen's score track, timed by the output, with no audio pass)
-            Screen::End(_) => a.menu_frame(),
-            // The menus: the menu track, if one started; music of a game
-            // left by a way that starts no menu track stops at once.
-            _ => {
-                if !matches!(phase, MusicPhase::Menu | MusicPhase::Off) {
-                    a.stop_music();
-                    if phase == MusicPhase::Loading {
-                        // A cancelled start can have an unpolled loading
-                        // voice. Drop its receiver and release its worker.
-                        a.set_music(None);
-                    }
-                }
-                a.menu_frame();
-            }
+        if self.shell.screen == Screen::Game && self.session.is_some() {
+            return;
         }
+        // spec: S-0703 claims 11 to 13. Off-game tracks are timed by the
+        // output. A permanently silent output can never finish a track.
+        // A browser waiting for a gesture can still play it later.
+        let leftover = !matches!(self.shell.screen, Screen::Game | Screen::End(_))
+            && !matches!(phase, MusicPhase::Menu | MusicPhase::Off);
+        if leftover || matches!(a.state(), OutputState::Silent(_)) {
+            if self.shell.screen == Screen::Game && self.busy && phase == MusicPhase::Loading {
+                // The in-flight job owns this screen. Its completion will
+                // replace the player and drop the reader without polling.
+                return;
+            }
+            a.stop_music();
+            if phase == MusicPhase::Loading {
+                // Drop an unpolled loading receiver and release its worker.
+                a.set_music(None);
+            }
+            return;
+        }
+        a.menu_frame();
     }
 
     /// A user gesture happened: the browser lets sound start now.
@@ -1898,7 +1929,7 @@ impl Client {
         match e {
             SessionEvent::Leave => {
                 self.session = None;
-                self.captions.clear();
+                self.clear_captions();
                 if self.net.is_some() {
                     // Left on purpose: no rejoin (M9 N5).
                     self.keep_rejoin(None);
@@ -1944,7 +1975,7 @@ impl Client {
     /// The end screen's control pressed.
     fn end_press(&mut self) {
         self.session = None;
-        self.captions.clear();
+        self.clear_captions();
         self.net_leave();
         self.shell.end_done();
         if let Some(a) = self.audio.as_mut() {
@@ -2285,6 +2316,7 @@ impl Client {
             s.focused = on;
         }
         if !on {
+            self.tick_wait = None;
             self.held = [false; 4];
             self.group_held = false;
             // The key-up of a held type-select key may not come back: the
@@ -2308,6 +2340,20 @@ impl Client {
     /// 15); then sound and the end of the game.
     pub fn update(&mut self, now_ms: i64) {
         self.clock = now_ms;
+        // spec: S-0201 claims 2 to 4, S-0701 claim 30. A timer or an
+        // input redraw can deliver the awaited tick. Use its deadline
+        // for both pacing and audio during ordinary delivery latency.
+        // A delay of a full period starts a new cycle at host time.
+        let mut cycle_ms = now_ms;
+        if let Some(deadline) = self.tick_wait.take()
+            && deadline <= now_ms
+            && self.sp_tick_deadline_ms() == Some(deadline)
+            && let Some(s) = &self.session
+            && now_ms - deadline < ui_setup::period_ms(s.speed)
+        {
+            self.pacer.waited(deadline - 1);
+            cycle_ms = deadline;
+        }
         // Integrate smooth fling-scroll momentum on compact scrollable menus, MapPicker, and Watch player list.
         if self.scroll_velocity.abs() >= 15.0 {
             let dt_ms = self
@@ -2348,8 +2394,11 @@ impl Client {
             }
         }
         self.scroll_last_ms = Some(now_ms);
-        self.net_pump(now_ms);
+        self.pump_network(now_ms);
         self.screen_music(now_ms);
+        if self.shell.screen != Screen::Game || self.session.is_none() {
+            self.last_audio_pump = Some(now_ms);
+        }
         // design: map picker (lead's request 2026-11-13): the chosen map's preview is decoded here, not while a frame is drawn
         self.decode_preview();
         if self.shell.screen != Screen::Game {
@@ -2474,36 +2523,18 @@ impl Client {
                 a.key(k);
             }
         }
+        let v = s.view();
+        let end = s.play.end();
         if let Some(a) = self.audio.as_mut() {
-            let v = s.view();
             a.set_view(SoundView {
                 origin: v.origin,
                 size: (v.size.0 as i32, v.size.1 as i32),
                 // spec: S-0701 F2 (the position's place on screen: S-0101's projection with its height)
                 project: glasnost_render::projection::project_lifted,
             });
-            let stand = if networked {
-                // design: a network game stands still neither for its options menu nor for lost focus (S-0201 claims 15 and 16: the ticks go on), so its audio stays play; S-0701 claim 30 covers a skirmish
-                Stand::Play
-            } else if !self.focused {
-                // spec: S-0701 claim 30 (lost focus is a full stand-still, for music as for sound, also while the options menu is open)
-                Stand::Unfocused
-            } else if s.paused {
-                // spec: S-0701 claim 30 and S-0703 claim 13 (the options menu of a skirmish is a stand-still for sound, while the music plays on with music-only passes)
-                Stand::Menu
-            } else {
-                Stand::Play
-            };
-            a.frame_in(now_ms, stand, &mut self.unsync);
-            // spec: S-0701 claim 26 (each started announcement's caption: its text key when nonempty, otherwise its entry's name)
-            for name in a.take_started() {
-                if self.settings.captions {
-                    self.captions.push(&name, now_ms);
-                }
-            }
         }
-        self.captions.update(now_ms);
-        if let Some(end) = s.play.end() {
+        self.pump_game_audio(now_ms, ticked.then_some(cycle_ms));
+        if let Some(end) = end {
             self.cancel_watch_gesture();
             self.shell.game_over(end);
             if let Some(a) = self.audio.as_mut() {
@@ -2524,6 +2555,430 @@ impl Client {
         self.unseen = true;
         self.update(now_ms);
         self.unseen = false;
+    }
+
+    fn pump_network(&mut self, now_ms: i64) {
+        self.net_pump(now_ms);
+        self.last_net_pump = Some(now_ms);
+        // A lost match drops its session and captions inside net_pump.
+        // Its expiry timers must not follow the player into a rejoin.
+        if self.session.is_none() && !self.caption_deadlines.is_empty() {
+            self.clear_captions();
+        }
+    }
+
+    fn pump_game_audio(&mut self, now_ms: i64, cycle_ms: Option<i64>) {
+        if let Some(stand) = self.desired_game_stand()
+            && let Some(a) = self.audio.as_mut()
+        {
+            // spec: S-0701 claim 30, S-0703 claims 10 and 13. Between
+            // fixed cycle timestamps, redraws and device feeds repeat the
+            // last reading, including while lockstep waits for peers. The
+            // mixer still passes on its first reading, and untimed ticks
+            // use host time. Sample completion still depends on rendering.
+            // Keep menu and focus transitions on the host clock so the
+            // audio clocks can exclude the corresponding stand-stills.
+            if stand != Stand::Play || a.stand() != Stand::Play {
+                self.play_audio_ms = Some(now_ms);
+            } else if cycle_ms.is_some() {
+                self.play_audio_ms = cycle_ms;
+            }
+            if let Some(at) = self.play_audio_ms {
+                a.frame_in(at, stand, &mut self.unsync);
+            }
+            // spec: S-0701 claim 26 (caption each started announcement)
+            for name in a.take_started() {
+                if self.settings.captions {
+                    self.push_caption(&name, now_ms);
+                }
+            }
+        }
+        self.last_audio_pump = Some(now_ms);
+        self.update_captions(now_ms);
+    }
+
+    fn clear_captions(&mut self) {
+        self.captions.clear();
+        self.caption_deadlines.clear();
+        self.caption_rev = self.caption_rev.wrapping_add(1);
+    }
+
+    fn push_caption(&mut self, name: &str, now_ms: i64) {
+        self.captions.push(name, now_ms);
+        self.caption_rev = self.caption_rev.wrapping_add(1);
+        self.caption_deadlines
+            .push_back(now_ms + super::captions::CAPTION_MS);
+        while self.caption_deadlines.len() > super::captions::CAPTION_LINES {
+            self.caption_deadlines.pop_front();
+        }
+    }
+
+    fn update_captions(&mut self, now_ms: i64) {
+        self.captions.update(now_ms);
+        let before = self.caption_deadlines.len();
+        self.caption_deadlines.retain(|&until| now_ms < until);
+        if self.caption_deadlines.len() != before {
+            self.caption_rev = self.caption_rev.wrapping_add(1);
+        }
+    }
+
+    /// Refreshes the client's and active session's host clock before an input
+    /// event arrives after an idle sleep (keeps tooltip waits, status-message
+    /// deadlines, type-select tap windows, and control-group double-tap
+    /// windows accurate).
+    pub fn sync_clock(&mut self, now_ms: i64) {
+        self.clock = now_ms;
+        if let Some(s) = self.session.as_mut() {
+            s.clock_ms = now_ms;
+            s.play.sync_status_clock(now_ms);
+        }
+    }
+
+    fn sp_tick_deadline_ms(&self) -> Option<i64> {
+        if self.shell.screen != Screen::Game {
+            return None;
+        }
+        if self.net.as_ref().is_some_and(|n| n.begin.is_some()) {
+            return None;
+        }
+        let s = self.session.as_ref()?;
+        if !s.ticking() || !self.focused {
+            return None;
+        }
+        // Host time starts at zero. Measuring from there preserves the
+        // absolute deadline even if the timer woke a little late.
+        Some(self.pacer.remaining(0, s.speed))
+    }
+
+    /// Record a visible wait before the tick falls due. An intervening
+    /// redraw request can keep that wait, but cannot create one after a
+    /// slow frame. Hiding or pausing the game cancels the wait.
+    pub(super) fn schedule_tick_wait(&mut self, now_ms: i64, visible: bool, pending: bool) {
+        self.tick_wait = self.sp_tick_deadline_ms().filter(|&deadline| {
+            visible && (self.tick_wait == Some(deadline) || (!pending && now_ms < deadline))
+        });
+    }
+
+    fn desired_game_stand(&self) -> Option<Stand> {
+        // spec: S-0201 claims 15 and 16. Network play continues through
+        // lost focus or an open options menu. A skirmish stands still
+        // for either (S-0701 claim 30 and S-0703 claim 13).
+        let networked = self.net.as_ref().is_some_and(|n| n.begin.is_some());
+        match &self.shell.screen {
+            Screen::Game => {
+                let s = self.session.as_ref()?;
+                Some(if networked {
+                    Stand::Play
+                } else if !self.focused {
+                    Stand::Unfocused
+                } else if s.paused {
+                    Stand::Menu
+                } else {
+                    Stand::Play
+                })
+            }
+            Screen::Settings if self.settings_from_game => Some(if self.focused || networked {
+                Stand::Menu
+            } else {
+                Stand::Unfocused
+            }),
+            _ => None,
+        }
+    }
+
+    fn audio_stand_dirty(&self) -> bool {
+        let (Some(a), Some(want)) = (self.audio.as_ref(), self.desired_game_stand()) else {
+            return false;
+        };
+        a.stand() != want
+    }
+
+    fn audio_needs_pump(&self) -> bool {
+        let Some(a) = self.audio.as_ref() else {
+            return false;
+        };
+        if let Some(want) = self.desired_game_stand() {
+            if a.stand() != want {
+                return true;
+            }
+            // spec: S-0703 claim 9. An empty database can stay Armed
+            // forever, but no music update can start a track.
+            let music = a.mixer().has_music()
+                || a.music()
+                    .is_some_and(|m| m.phase() != MusicPhase::Off && !m.database().is_empty());
+            return match want {
+                Stand::Unfocused => false,
+                // spec: S-0703 claims 10 and 13. Music-only passes continue
+                // in the in-game options and settings screens.
+                Stand::Menu => music,
+                Stand::Play => music || a.mixer().alive() > 0 || a.mixer().speaking(),
+            };
+        }
+        let Some(m) = a.music() else {
+            return a.mixer().has_music();
+        };
+        // Non-game/non-end screens need one pass of `screen_music` to stop any
+        // leftover game, loading, or score music (S-0703 claims 11 to 13).
+        if !matches!(self.shell.screen, Screen::Game | Screen::End(_))
+            && !matches!(m.phase(), MusicPhase::Menu | MusicPhase::Off)
+        {
+            return true;
+        }
+        if self.shell.screen == Screen::Game
+            && self.busy
+            && m.phase() == MusicPhase::Loading
+            && matches!(a.state(), OutputState::Silent(_))
+        {
+            return false;
+        }
+        a.mixer().has_music() || m.playing().is_some()
+    }
+
+    /// Whether the client needs another GPU frame immediately without waiting
+    /// for a timer or external event (pending job, active touch fling or
+    /// long-press, deferred tick frame, or fast-speed active skirmish).
+    pub fn needs_redraw(&self) -> bool {
+        if self.job.is_some()
+            || self.pending_typing_scroll
+            || self.scroll_velocity.abs() >= 15.0
+            || self.cameo_hold.is_some_and(|h| !h.fired)
+        {
+            return true;
+        }
+        if self.shell.screen == Screen::Game
+            && let Some(s) = self.session.as_ref()
+        {
+            if s.needs_immediate_redraw() {
+                return true;
+            }
+            // At Fastest (8 ms) or speed 1 (16 ms), keep the vsync pipeline fed
+            // so ticks never miss a vblank on 60 Hz displays.
+            let networked = self.net.as_ref().is_some_and(|n| n.begin.is_some());
+            if !networked
+                && s.ticking()
+                && self.focused
+                && crate::mapview::live::period_ms(s.speed) <= 16
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn next_visual_deadline_ms(&self, now_ms: i64) -> Option<i64> {
+        if self.needs_redraw() {
+            return Some(now_ms);
+        }
+        let mut best: Option<i64> = None;
+        let mut push = |t: i64| {
+            best = Some(match best {
+                Some(b) => b.min(t),
+                None => t,
+            });
+        };
+        if self.shell.screen == Screen::Game
+            && let Some(s) = self.session.as_ref()
+        {
+            if let Some((_, until)) = self.hold_toast {
+                push(until);
+            }
+            if let Some(&until) = self.caption_deadlines.front() {
+                push(until);
+            } else if self.captions != Captions::default() {
+                // A caller can add a caption directly via the public caption
+                // list. Its private expiry is not known to the scheduler.
+                push(self.last_audio_pump.unwrap_or(now_ms).saturating_add(20));
+            }
+            if let Some(until) = self.network_view.as_ref().and_then(|n| n.chat_expiry) {
+                push(until);
+            }
+            if let Some(deadline) = self.sp_tick_deadline_ms() {
+                push(deadline);
+            }
+            if let Some(t) = s.next_visual_deadline_ms(now_ms) {
+                push(t);
+            }
+        }
+        best
+    }
+
+    fn next_audio_deadline_ms(&self, now_ms: i64) -> Option<i64> {
+        const AUDIO_PUMP_MS: i64 = 20;
+        if self.audio_stand_dirty() {
+            return Some(now_ms);
+        }
+        self.audio_needs_pump().then(|| {
+            self.last_audio_pump
+                .map_or(now_ms, |t| t.saturating_add(AUDIO_PUMP_MS))
+        })
+    }
+
+    /// A pending network redraw uses its own link timer. Audio must still
+    /// reach the device while the link waits for that frame.
+    pub(super) fn next_audio_wake_ms(&self, now_ms: i64) -> Option<u64> {
+        let next = self.next_audio_deadline_ms(now_ms)?;
+        Some(next.saturating_sub(now_ms).max(0) as u64)
+    }
+
+    fn next_background_deadline_ms(&self, now_ms: i64) -> Option<i64> {
+        let mut best = self.next_audio_deadline_ms(now_ms);
+        let mut push = |t: i64| {
+            best = Some(match best {
+                Some(b) => b.min(t),
+                None => t,
+            });
+        };
+        if let Some(wait) = self.net_wait_ms(now_ms) {
+            let net_session = self.session.as_ref().filter(|_| {
+                self.shell.screen == Screen::Game
+                    && self.net.as_ref().is_some_and(|n| n.begin.is_some())
+            });
+            if let Some(s) = net_session {
+                let period = crate::mapview::live::net_period_ms(s.speed).max(1);
+                let rem = self.pacer.remaining_for(now_ms, period).max(0);
+                let min_poll = self.last_net_pump.map_or(now_ms, |t| t.saturating_add(4));
+                let tick_due = (now_ms + rem).max(min_poll);
+                let keepalive = self.last_net_pump.map_or(now_ms, |t| t.saturating_add(50));
+                push(tick_due.min(keepalive));
+            } else {
+                let next = self
+                    .last_net_pump
+                    .map_or(now_ms, |t| t.saturating_add(wait as i64));
+                push(next);
+            }
+        }
+        best
+    }
+
+    /// Whether a visual update (tick, animation, tooltip, toast, status or
+    /// caption expiry) is already due at host time `now_ms`.
+    pub fn redraw_due(&self, now_ms: i64) -> bool {
+        self.next_visual_deadline_ms(now_ms)
+            .is_some_and(|t| t <= now_ms)
+    }
+
+    /// Whether lightweight background audio or network pumping is due at host
+    /// time `now_ms` without needing a GPU redraw first.
+    pub fn background_due(&self, now_ms: i64) -> bool {
+        self.next_background_deadline_ms(now_ms)
+            .is_some_and(|t| t <= now_ms)
+    }
+
+    /// Milliseconds until the client next needs either a GPU redraw or a
+    /// background audio/network pump; `None` when completely idle and silent
+    /// (allowing the event loop to sleep in `ControlFlow::Wait`).
+    pub fn next_wake_ms(&self, now_ms: i64) -> Option<u64> {
+        let visual = self.next_visual_deadline_ms(now_ms);
+        let bg = self.next_background_deadline_ms(now_ms);
+        let next = match (visual, bg) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }?;
+        Some(next.saturating_sub(now_ms).max(0) as u64)
+    }
+
+    /// Milliseconds until the client next needs lightweight background audio
+    /// or network pumping, excluding all visual redraw deadlines; `None` when
+    /// no background service is scheduled (used while the window is hidden so
+    /// overdue visual deadlines cannot wake the event loop every millisecond).
+    pub fn next_background_wake_ms(&self, now_ms: i64) -> Option<u64> {
+        let bg = self.next_background_deadline_ms(now_ms)?;
+        Some(bg.saturating_sub(now_ms).max(0) as u64)
+    }
+
+    /// Compare the link with what was shown, including an asynchronous
+    /// connecting/open transition between two wakes. Retain a copy only
+    /// when a displayed field changes. Music-only clients have no copy.
+    fn network_changed(&mut self) -> bool {
+        let Some(n) = self.net.as_ref() else {
+            return self.network_view.take().is_some();
+        };
+        // Detailed transfer progress is private to the rejoin assembler.
+        // Only a rejoin still waiting for its game needs the formatted text.
+        let rejoin = if matches!(n.intent, net::Intent::Rejoin(_))
+            && n.begin.is_some()
+            && n.lockstep.is_none()
+        {
+            self.net_banner()
+        } else {
+            None
+        };
+        let mut changed = self.network_view.is_none();
+        let seen = self.network_view.get_or_insert_with(Default::default);
+        changed |= remember(&mut seen.connecting, &n.connecting());
+        changed |= remember(&mut seen.status, &self.net_status);
+        changed |= remember(&mut seen.started, &n.begin.is_some());
+        if self.shell.screen == Screen::Room {
+            changed |= remember(&mut seen.room, &n.room);
+            changed |= remember(&mut seen.note, &n.note);
+        }
+        changed |= remember(&mut seen.chat, &n.chat);
+        changed |= remember(&mut seen.waiting, &n.waiting);
+        changed |= remember(&mut seen.refused, &n.refused);
+        changed |= remember(&mut seen.rejoin, &rejoin);
+        let lockstep = n
+            .lockstep
+            .as_ref()
+            .map(|ls| (ls.phase(), ls.catching_up().then(|| ls.ran())));
+        changed |= remember(&mut seen.lockstep, &lockstep);
+        changed
+    }
+
+    /// The inexpensive non-network inputs a background update can change.
+    fn background_view(&self) -> BackgroundView {
+        BackgroundView {
+            screen: std::mem::discriminant(&self.shell.screen),
+            busy: self.busy,
+            caption_rev: self.caption_rev,
+            game: self.session.as_ref().map(|s| {
+                (
+                    s.play.world().tick,
+                    s.radar_changes(),
+                    s.play.messages.len(),
+                )
+            }),
+        }
+    }
+
+    /// Feed the output without polling the link or advancing lockstep.
+    pub(super) fn background_audio(&mut self, now_ms: i64) {
+        if self.shell.screen == Screen::Game && self.session.is_some() {
+            self.pump_game_audio(now_ms, None);
+        } else {
+            self.screen_music(now_ms);
+            self.last_audio_pump = Some(now_ms);
+        }
+    }
+
+    /// Runs lightweight background audio and network work at host time
+    /// `now_ms` without submitting a GPU frame. Returns `true` if visible
+    /// state changed and a GPU redraw is now warranted.
+    pub fn background_pump(&mut self, now_ms: i64) -> bool {
+        let before = self.background_view();
+
+        self.clock = now_ms;
+        let networked_game = self.shell.screen == Screen::Game
+            && self.session.is_some()
+            && self.net.as_ref().is_some_and(|n| n.begin.is_some());
+        if networked_game {
+            self.update_unseen(now_ms);
+        } else {
+            if self.net.is_some() {
+                self.pump_network(now_ms);
+            }
+            if self.shell.screen == Screen::Game
+                && let Some(s) = self.session.as_mut()
+                && (!self.focused || s.paused)
+            {
+                s.focused = self.focused;
+                self.pacer.reset();
+                self.tick_wait = None;
+                s.view_still();
+            }
+            self.background_audio(now_ms);
+        }
+
+        self.network_changed() || self.background_view() != before || self.redraw_due(now_ms)
     }
 
     /// The frame's draw list, and the images that changed (the battlefield
@@ -2550,6 +3005,20 @@ impl Client {
         let size = scale.ui;
         let hover = self.pointer.map(|p| scale.to_ui(p));
         let mut changed = Vec::new();
+        self.network_changed();
+        if let Some(seen) = self.network_view.as_mut() {
+            // Same lifetime as client_net's CHAT_SHOWN_MS. Anchor to what
+            // was actually drawn, even if a background pump advances the
+            // host clock beyond a visible message's expiry.
+            seen.chat_expiry = (self.shell.screen == Screen::Game)
+                .then(|| {
+                    seen.chat
+                        .iter()
+                        .map(|(at, _)| at + 10_000)
+                        .find(|&until| until > self.clock)
+                })
+                .flatten();
+        }
         let here = std::mem::discriminant(&self.shell.screen);
         if self.last_screen != Some(here) {
             // A new screen starts without keyboard focus or leftover scroll.
@@ -2565,6 +3034,7 @@ impl Client {
             self.touch_radar_id = None;
             self.cameo_hold = None;
             self.hold_toast = None;
+            self.pending_typing_scroll = false;
         }
         self.keyboard_done_rect = None;
         self.keyboard_cancel_rect = None;
@@ -2706,6 +3176,7 @@ impl Client {
                         // The session scales its own interface layer.
                         let list = s.draw(overlay);
                         s.end_frame();
+                        self.pending_typing_scroll = false;
                         return (list, FrameImages { changed }, radar_changed);
                     }
                     None => {
@@ -2771,6 +3242,7 @@ impl Client {
         }
         let mut out = DrawList::new();
         out.scaled(scale, list);
+        self.pending_typing_scroll = false;
         (out, FrameImages { changed }, false)
     }
 
@@ -2857,6 +3329,39 @@ fn busy_veil(d: &mut DrawList, size: (i32, i32), status: &str) {
         status,
         colour::TEXT,
     );
+}
+
+/// Compare complete values to keep room edits, bounded chat history and
+/// handshake changes visible without cloning them on each pump.
+fn remember<T: Clone + Eq>(previous: &mut T, current: &T) -> bool {
+    if previous == current {
+        return false;
+    }
+    previous.clone_from(current);
+    true
+}
+
+#[derive(Default)]
+struct NetworkView {
+    connecting: bool,
+    status: (String, bool),
+    started: bool,
+    room: Option<glasnost_net::lobby::RoomView>,
+    note: Option<(String, bool)>,
+    chat: Vec<(i64, glasnost_ui::chat::Line)>,
+    chat_expiry: Option<i64>,
+    waiting: Option<String>,
+    refused: Option<String>,
+    rejoin: Option<String>,
+    lockstep: Option<(glasnost_net::Phase, Option<u32>)>,
+}
+
+#[derive(PartialEq, Eq)]
+struct BackgroundView {
+    screen: std::mem::Discriminant<Screen>,
+    busy: bool,
+    caption_rev: u64,
+    game: Option<(i32, u64, usize)>,
 }
 
 /// What a pressed key does in a running game.
@@ -3002,3 +3507,1146 @@ mod glow_tests;
 #[cfg(test)]
 #[path = "client_radar_tests.rs"]
 mod radar_tests;
+
+#[cfg(test)]
+pub(super) mod idle_loop_tests {
+    use super::*;
+    use crate::game::play::{CLOCK_MS, MESSAGE_CLOCKS};
+    use crate::game::status_font::StatusFont;
+    use glasnost_audio::events::Audio;
+    use glasnost_audio::mixer::{InstanceId, Mixer, Where};
+    use glasnost_audio::music::{
+        Load, MENU_TRACK, MemoryTracks, Music, MusicDatabase, MusicSettings, TrackSource,
+    };
+    use glasnost_audio::output::{NullOutput, Output, OutputState};
+    use glasnost_audio::stand::Stand;
+    use glasnost_fmt::pcm::Pcm;
+    use std::{cell::RefCell, rc::Rc};
+
+    struct PendingSource;
+    impl TrackSource for PendingSource {
+        fn open(&mut self, _k: usize) -> Load {
+            Load::Pending
+        }
+        fn poll(&mut self) -> Load {
+            Load::Pending
+        }
+    }
+
+    type Samples = Rc<RefCell<Vec<i16>>>;
+
+    #[derive(Default)]
+    struct RunningOutput {
+        waiting: bool,
+        samples: Samples,
+    }
+
+    impl Output for RunningOutput {
+        fn rate(&self) -> u32 {
+            8_000
+        }
+        fn pump(&mut self, mixer: &mut Mixer) {
+            if !self.waiting {
+                let mut block = [0; 400 * 2];
+                mixer.render(&mut block);
+                self.samples.borrow_mut().extend_from_slice(&block);
+            }
+        }
+        fn resume(&mut self) {
+            self.waiting = false;
+        }
+        fn state(&self) -> OutputState {
+            if self.waiting {
+                OutputState::WaitingForGesture
+            } else {
+                OutputState::Running
+            }
+        }
+    }
+
+    fn menu_db(entry: &str) -> MusicDatabase {
+        let mut warnings = Vec::new();
+        let ini = format!("[Themes]\n1={entry}\n[{entry}]\nNormal=no\n");
+        let doc = glasnost_ini::Document::parse(
+            ini.as_bytes(),
+            glasnost_ini::Quirks::default(),
+            &mut warnings,
+        );
+        MusicDatabase::from_ini(&doc)
+    }
+
+    fn running_audio() -> Audio {
+        Audio::new(Box::new(RunningOutput::default()))
+    }
+
+    fn recording_audio() -> (Audio, Samples) {
+        let output = RunningOutput::default();
+        let samples = Rc::clone(&output.samples);
+        (Audio::new(Box::new(output)), samples)
+    }
+
+    pub(in crate::game) fn menu_music_audio() -> Audio {
+        let db = menu_db(MENU_TRACK);
+        let avail = vec![true; db.len()];
+        let music = Music::new(db, avail, MusicSettings::default(), Box::new(PendingSource));
+        let mut audio = running_audio();
+        audio.set_music(Some(music));
+        audio.main_menu_music();
+        audio
+    }
+
+    fn ready_intro(audio: Audio) -> Audio {
+        intro(audio, 600)
+    }
+
+    pub(in crate::game) fn recorded_intro() -> (Audio, Samples) {
+        let (audio, samples) = recording_audio();
+        (intro(audio, 8_000), samples)
+    }
+
+    fn intro(mut audio: Audio, frames: usize) -> Audio {
+        let db = menu_db(MENU_TRACK);
+        let mut tracks = MemoryTracks::new();
+        tracks.insert(
+            0,
+            Pcm::synthetic_tone(8_000, 1, frames, 40, 8_000, 1).to_wav(),
+        );
+        let avail = tracks.present(db.len());
+        audio.set_music(Some(Music::new(
+            db,
+            avail,
+            MusicSettings::default(),
+            Box::new(tracks),
+        )));
+        audio.main_menu_music();
+        assert!(audio.mixer().has_music());
+        audio
+    }
+
+    fn minimal_install() -> Install {
+        let file = FileRef {
+            archive: glasnost_vfs::ArchiveId(0),
+            entry: glasnost_fmt::mix::MixEntry {
+                id: 1,
+                offset: 0,
+                size: 0,
+            },
+        };
+        Install {
+            setup: ui_setup::SetupRules {
+                money: 2000,
+                money_range: (1000, 5000, 100),
+                units: 3,
+                units_range: (1, 9),
+                bases: true,
+                flags: [false, true, true, true, true],
+                game_speed: 3,
+                countries: vec!["Alphaland".into(), "Betaland".into()],
+                colours: vec![[200, 0, 0, 255]; 8],
+            },
+            maps: vec![(
+                glasnost_convert::find::Listing {
+                    file,
+                    archive: "synthetic".into(),
+                    name: "synthetic".into(),
+                    theater: "x".into(),
+                    multiplayer: true,
+                },
+                ui_setup::MapEntry {
+                    label: "synthetic".into(),
+                    starts: 2,
+                },
+            )],
+            map_hashes: vec!["map-synthetic".into()],
+            map_info: Vec::new(),
+            rules_hash: glasnost_ai::fixture::rules().hash.clone(),
+            names: Default::default(),
+            sounds: None,
+            speech: None,
+            bank: Default::default(),
+            cursor_palette: Default::default(),
+            strings: None,
+            music: None,
+            summary: "synthetic".into(),
+        }
+    }
+
+    fn test_status_font() -> StatusFont {
+        let mut f = glasnost_fmt::fnt::Font::empty(2, 7, 9);
+        for c in 32u16..=126 {
+            let j = f.push_glyph(4, &["#########", "#", "#"]);
+            f.map_unit(c, Some(j));
+        }
+        StatusFont::new(f).expect("capital X is mapped")
+    }
+
+    fn started_client(speed: u8) -> Client {
+        let mut c = Client::new();
+        let rules = glasnost_ai::fixture::rules();
+        let map = glasnost_ai::fixture::map();
+        let cat = glasnost_ai::fixture::catalogue();
+        let mut setup = glasnost_ai::fixture::setup(7);
+        setup.houses[0].ai = false;
+        let loaded = crate::mapview::load::Loaded::bare(map, rules, cat, &setup).unwrap();
+        let mut s = Session::bare(loaded, "idle-test".into(), None).unwrap();
+        s.speed = speed;
+        c.session = Some(s);
+        c.shell.screen = Screen::Game;
+        c
+    }
+
+    thread_local! {
+        static TEST_LINK_STATE: std::cell::RefCell<crate::game::link::LinkState> =
+            const { std::cell::RefCell::new(crate::game::link::LinkState::Connecting) };
+        static TEST_LINK_SENT: std::cell::RefCell<Option<Vec<u8>>> = const { std::cell::RefCell::new(None) };
+        static TEST_LINK_REPLY: std::cell::RefCell<Option<Vec<u8>>> = const { std::cell::RefCell::new(None) };
+    }
+
+    struct MockLink;
+
+    impl crate::game::link::Link for MockLink {
+        fn send(&mut self, bytes: Vec<u8>) {
+            TEST_LINK_SENT.set(Some(bytes));
+        }
+
+        fn recv(&mut self) -> Option<Vec<u8>> {
+            TEST_LINK_REPLY.take()
+        }
+
+        fn state(&self) -> crate::game::link::LinkState {
+            TEST_LINK_STATE.with(|s| s.borrow().clone())
+        }
+
+        fn close(&mut self) {}
+    }
+
+    fn connect_mock(_url: &str) -> Box<dyn crate::game::link::Link> {
+        Box::new(MockLink)
+    }
+
+    // spec: S-0410 claim 1. Switching from an unpowered local radar to
+    // the observer overview changes the picture without a world edit.
+    #[test]
+    fn radar_uploads_the_new_local_view_once_without_a_tick() {
+        let mut c = super::access_tests::client((800, 600), 100);
+        super::access_tests::start_by_keyboard(&mut c);
+        assert!(c.session.as_ref().unwrap().play.local.is_some());
+        assert!(!c.prepare_frame().2);
+        assert!(
+            c.radar_sent
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|p| *p == [0, 0, 0, 255])
+        );
+        let s = c.session.as_mut().unwrap();
+        s.play.local = None;
+        let expected = s.radar_rgba().unwrap();
+        assert!(expected != c.radar_sent);
+        assert!(c.prepare_frame().2);
+        assert!(c.radar_sent == expected);
+        assert!(!c.prepare_frame().2);
+    }
+
+    // spec: S-0410 claims 1, 10 and 16. Direct radar edits bypass the
+    // session's group-press counter and can change a picture twice in one tick.
+    #[test]
+    fn ending_flashes_directly_uploads_the_restored_radar_once() {
+        use super::access_tests::{client, own, session_mut, start_by_keyboard};
+        use crate::mapview::radar::FlashTimes;
+        use glasnost_sim::rules::Kind;
+        let mut c = client((800, 600), 100);
+        start_by_keyboard(&mut c);
+        let vehicle = own(&c, Kind::Vehicle)[0];
+        let s = session_mut(&mut c);
+        let me = s.play.me();
+        let power = &mut s.play.game.world.houses[usize::from(me.0)].econ.radar;
+        power.free = true;
+        power.available = true;
+        s.radar.as_mut().unwrap().set_flash_times(FlashTimes {
+            frame: 1,
+            combat: 4,
+        });
+        s.step();
+        let normal = s.radar_rgba().unwrap();
+        let tick = s.play.world().tick;
+        let changes = s.radar_changes();
+        assert!(c.prepare_frame().2);
+        assert!(c.radar_sent == normal);
+
+        let s = session_mut(&mut c);
+        s.radar
+            .as_mut()
+            .unwrap()
+            .start_flashes(&[vehicle], s.play.world());
+        let inverted = s.radar_rgba().unwrap();
+        assert!(inverted != normal);
+        assert!(c.prepare_frame().2);
+        assert!(c.radar_sent == inverted);
+        assert!(!c.prepare_frame().2);
+
+        let s = session_mut(&mut c);
+        s.radar.as_mut().unwrap().end_flashes();
+        assert_eq!(s.play.world().tick, tick);
+        assert_eq!(s.radar_changes(), changes);
+        assert!(s.radar_rgba().unwrap() == normal);
+        assert!(c.prepare_frame().2);
+        assert!(c.radar_sent == normal);
+        assert!(!c.prepare_frame().2);
+    }
+
+    // spec: S-0410 claim 7. A watched player's radar still shows the
+    // new location when the world changes between two frames of one tick.
+    #[test]
+    fn watch_radar_uploads_a_same_tick_move_once() {
+        use glasnost_ai::fixture;
+        use glasnost_sim::{econ::shroud, rules::Kind, testkit, world::Pos};
+        let mut c = super::access_tests::client((800, 600), 100);
+        super::watch_tests::start_watch(&mut c);
+        let s = c.session.as_mut().unwrap();
+        let w = &mut s.play.game.world;
+        let id = testkit::spawn(w, Kind::Vehicle, "TRUCK", 1, fixture::at(-3, 0), 0);
+        shroud::area_reveal(w, HouseId(0), Pos::centre(fixture::at(0, 0), 0), 12);
+        s.watch_number(1);
+        assert!(s.watch_radar_revision().is_some());
+        let sent = |c: &mut Client| {
+            c.frame()
+                .1
+                .changed
+                .into_iter()
+                .find(|img| img.0 == RADAR_IMAGE)
+                .map(|img| img.3)
+        };
+        c.new_device();
+        let before = sent(&mut c).unwrap();
+        let s = c.session.as_mut().unwrap();
+        let changes = s.radar_changes();
+        s.play.game.world.obj_mut(id).unwrap().pos = Pos::centre(fixture::at(3, 0), 0);
+        assert_eq!(s.radar_changes(), changes);
+        let expected = s.radar_rgba().unwrap();
+        assert!(expected != before);
+        assert!(sent(&mut c).unwrap() == expected);
+        assert!(sent(&mut c).is_none());
+    }
+
+    // design: render (#137, #523). The GPU sees a changed picture by
+    // reference, including the forced upload after a device replacement.
+    #[test]
+    fn gpu_radar_reuses_both_pixel_buffers_across_uploads() {
+        let mut c = started_client(4);
+        c.cpu_map = false;
+        c.update(1_000);
+        let (_, images, send) = c.prepare_frame();
+        assert!(send);
+        assert!(images.changed.is_empty());
+        let first = c.radar_sent.as_ptr();
+        assert!(!c.prepare_frame().2);
+        c.new_device();
+        assert!(c.prepare_frame().2);
+        let second = c.radar_sent.as_ptr();
+        assert_ne!(first, second);
+        for expected in [first, second, first] {
+            c.new_device();
+            assert!(c.prepare_frame().2);
+            assert_eq!(expected, c.radar_sent.as_ptr());
+        }
+        c.new_device();
+        let (_, owned) = c.frame();
+        let (_, _, _, rgba) = owned
+            .changed
+            .iter()
+            .find(|img| img.0 == RADAR_IMAGE)
+            .unwrap();
+        assert_eq!(rgba, &c.radar_sent);
+    }
+
+    // nocite: our own demand-driven event-loop idle gating
+    #[test]
+    fn static_silent_menu_sleeps_indefinitely() {
+        let mut c = Client::new();
+        c.update(1_000);
+        let _ = c.frame();
+        assert!(!c.needs_redraw());
+        assert!(!c.redraw_due(1_000));
+        assert!(!c.background_due(1_000));
+        assert_eq!(c.next_wake_ms(1_000), None);
+        assert_eq!(c.next_background_wake_ms(1_000), None);
+    }
+
+    // spec: S-0703 claim 12 (menu track INTRO)
+    // nocite: our own background audio pump for off-game screens
+    #[test]
+    fn static_menu_with_music_pumps_without_gpu_redraws() {
+        let mut c = Client::new();
+        c.audio = Some(menu_music_audio());
+        assert_eq!(
+            c.audio.as_ref().unwrap().music().unwrap().playing(),
+            Some(0)
+        );
+        c.update(1_000);
+        let _ = c.frame();
+        assert!(!c.needs_redraw());
+        assert!(!c.redraw_due(1_000));
+        assert_eq!(c.next_wake_ms(1_000), Some(20));
+        assert!(!c.background_due(1_019));
+        assert!(c.background_due(1_020));
+        // Background pump services pending menu music and asks for zero GPU frames.
+        assert!(!c.background_pump(1_020));
+        assert_eq!(c.next_wake_ms(1_020), Some(20));
+    }
+
+    // spec: S-0703 claims 9, 11 and 12. Screen tracks depend on output
+    // completion and an empty in-game database can never make a pick.
+    #[test]
+    fn silent_menu_and_empty_game_music_do_not_schedule_wakes() {
+        let mut c = Client::new();
+        c.audio = Some(ready_intro(Audio::new(Box::new(NullOutput::new(
+            8_000, "test",
+        )))));
+        c.update(1_000);
+        assert_eq!(c.audio.as_ref().unwrap().music().unwrap().playing(), None);
+        assert_eq!(c.next_wake_ms(1_000), None);
+
+        let mut c = started_client(4);
+        let mut a = running_audio();
+        a.set_music(Some(Music::new(
+            menu_db(""),
+            vec![],
+            MusicSettings::default(),
+            Box::new(MemoryTracks::new()),
+        )));
+        let s = c.session.as_ref().unwrap();
+        a.start(s.play.world(), s.play.local);
+        c.audio = Some(a);
+        c.update(1_000);
+        c.session.as_mut().unwrap().paused = true;
+        c.shell.screen = Screen::Settings;
+        c.settings_from_game = true;
+        c.update(1_010);
+        let a = c.audio.as_ref().unwrap();
+        assert_eq!(a.stand(), Stand::Menu);
+        assert_eq!(a.music().unwrap().phase(), MusicPhase::Armed);
+        assert_eq!(c.next_wake_ms(1_010), None);
+    }
+
+    // spec: S-0703 claim 12. A browser can still play the menu track
+    // after an input gesture resumes the output.
+    #[test]
+    fn menu_music_waits_for_a_gesture_and_plays_to_completion() {
+        let mut c = Client::new();
+        c.audio = Some(ready_intro(Audio::new(Box::new(RunningOutput {
+            waiting: true,
+            ..Default::default()
+        }))));
+        c.update(1_000);
+        assert!(!c.background_pump(1_020));
+        assert!(c.audio.as_ref().unwrap().mixer().has_music());
+        c.gesture();
+        for t in [1_040, 1_060, 1_080] {
+            assert!(c.background_due(t));
+            assert!(!c.background_pump(t));
+        }
+        assert_eq!(c.next_wake_ms(1_080), None);
+    }
+
+    // spec: S-0703 claim 11. The load itself will replace this player.
+    // Cancelling the load drops the reader, even if its file never arrived.
+    #[test]
+    fn silent_loading_track_waits_for_the_map_and_releases_a_cancelled_reader() {
+        let mut c = Client::new();
+        let mut a = Audio::new(Box::new(NullOutput::new(8_000, "test")));
+        a.set_music(Some(Music::new(
+            menu_db(glasnost_audio::music::LOADING_TRACK),
+            vec![true],
+            MusicSettings::default(),
+            Box::new(PendingSource),
+        )));
+        a.loading_music();
+        c.audio = Some(a);
+        c.shell.screen = Screen::Game;
+        c.busy = true;
+        c.update(1_000);
+        assert_eq!(c.next_wake_ms(1_000), None);
+        c.shell.screen = Screen::Setup;
+        c.busy = false;
+        assert!(!c.background_pump(1_020));
+        assert!(c.audio.as_ref().unwrap().music().is_none());
+        assert_eq!(c.next_wake_ms(1_020), None);
+    }
+
+    // spec: S-0703 claims 8, 11, 12, 13 (menu/loading/score tracks: pending, playing, finished, failed, absent, and stopping leftover game music)
+    // nocite: our own background audio pump wake gating
+    #[test]
+    fn off_game_menu_music_pending_playing_finished_failed_and_absent() {
+        // 1. Playing track via MemoryTracks + RunningOutput pumps until finished, then sleeps.
+        let audio = ready_intro(running_audio());
+        assert_eq!(audio.music().unwrap().playing(), Some(0));
+
+        let mut c = Client::new();
+        c.audio = Some(audio);
+        c.update(1_000);
+        let _ = c.frame();
+        assert!(c.audio.as_ref().unwrap().mixer().has_music());
+        assert_eq!(c.next_wake_ms(1_000), Some(20));
+        // Second chunk finishes the 600-frame track in the mixer.
+        assert!(!c.background_pump(1_020));
+        assert!(!c.audio.as_ref().unwrap().mixer().has_music());
+        // Next pump runs screen_update(false), transitioning Music to State::Idle.
+        assert!(!c.background_pump(1_040));
+        assert_eq!(c.audio.as_ref().unwrap().music().unwrap().playing(), None);
+        assert_eq!(c.next_wake_ms(1_040), None);
+        assert_eq!(c.next_background_wake_ms(1_040), None);
+
+        // 2. Failed track (Load::Failed): Music::phase is Menu, playing() is None -> sleeps.
+        let db_fail = menu_db(MENU_TRACK);
+        let avail_fail = vec![false; db_fail.len()];
+        let mut audio_fail = Audio::new(Box::new(NullOutput::new(8_000, "test")));
+        audio_fail.set_music(Some(Music::new(
+            db_fail,
+            avail_fail,
+            MusicSettings::default(),
+            Box::new(MemoryTracks::new()),
+        )));
+        audio_fail.main_menu_music();
+        assert_eq!(audio_fail.music().unwrap().phase(), MusicPhase::Menu);
+        assert_eq!(audio_fail.music().unwrap().playing(), None);
+        let mut cf = Client::new();
+        cf.audio = Some(audio_fail);
+        cf.update(2_000);
+        assert_eq!(cf.next_wake_ms(2_000), None);
+
+        // 3. Absent INTRO entry: Music::phase is Menu, playing() is None -> sleeps.
+        let db_absent = menu_db("OTHER");
+        let mut audio_absent = Audio::new(Box::new(NullOutput::new(8_000, "test")));
+        audio_absent.set_music(Some(Music::new(
+            db_absent,
+            vec![true],
+            MusicSettings::default(),
+            Box::new(PendingSource),
+        )));
+        audio_absent.main_menu_music();
+        assert_eq!(audio_absent.music().unwrap().phase(), MusicPhase::Menu);
+        assert_eq!(audio_absent.music().unwrap().playing(), None);
+        let mut ca = Client::new();
+        ca.audio = Some(audio_absent);
+        ca.update(3_000);
+        assert_eq!(ca.next_wake_ms(3_000), None);
+
+        // 4. Leftover non-Menu music on Menu screen runs a one-shot stop, then sleeps.
+        let db_left = menu_db("LOADING");
+        let mut audio_left = Audio::new(Box::new(NullOutput::new(8_000, "test")));
+        audio_left.set_music(Some(Music::new(
+            db_left,
+            vec![false],
+            MusicSettings::default(),
+            Box::new(MemoryTracks::new()),
+        )));
+        audio_left.loading_music();
+        assert_eq!(audio_left.music().unwrap().phase(), MusicPhase::Loading);
+        assert_eq!(audio_left.music().unwrap().playing(), None);
+        let mut cl = Client::new();
+        cl.audio = Some(audio_left);
+        cl.last_audio_pump = Some(4_000);
+        assert_eq!(cl.next_wake_ms(4_000), Some(20));
+        assert!(!cl.background_pump(4_020));
+        assert!(cl.audio.as_ref().unwrap().music().is_none());
+        assert_eq!(cl.next_wake_ms(4_020), None);
+    }
+
+    // spec: S-0701 claim 30 (lost focus stops sound and music), S-0703 claim 13 (settings from game counts as options menu)
+    // nocite: our own idle-loop stand-transition pump
+    #[test]
+    fn settings_without_music_db_transitions_stand_and_sleeps_on_focus_loss() {
+        let mut c = started_client(4);
+        // Audio exists, but install had no music database (music() == None).
+        c.audio = Some(Audio::new(Box::new(NullOutput::new(48_000, "test"))));
+        assert!(c.audio.as_ref().unwrap().music().is_none());
+        c.update(1_000);
+        assert_eq!(c.audio.as_ref().unwrap().stand(), Stand::Play);
+
+        c.shell.screen = Screen::Settings;
+        c.settings_from_game = true;
+        // Losing focus on in-game Settings without a music DB must still transition
+        // audio to Stand::Unfocused rather than spinning on audio_stand_dirty().
+        c.focus(false);
+        assert!(c.background_due(1_010));
+        let _ = c.background_pump(1_010);
+        assert_eq!(c.audio.as_ref().unwrap().stand(), Stand::Unfocused);
+        assert!(!c.background_due(1_010));
+        assert_eq!(c.next_wake_ms(1_010), None);
+        assert_eq!(c.next_background_wake_ms(1_010), None);
+
+        // Regaining focus transitions cleanly to Stand::Menu and sleeps again.
+        c.focus(true);
+        assert!(c.background_due(1_020));
+        let _ = c.background_pump(1_020);
+        assert_eq!(c.audio.as_ref().unwrap().stand(), Stand::Menu);
+        assert_eq!(c.next_wake_ms(1_020), None);
+    }
+
+    // spec: S-0201 claims 8 and 9 (options menu and lost focus stop skirmish ticks), S-0701 claim 30 (Stand::Menu and Stand::Unfocused), S-0703 claim 13 (music plays on in options menu)
+    #[test]
+    fn paused_and_unfocused_skirmish_gate_redraws_and_preserve_music_stand() {
+        let mut c = started_client(4);
+        c.audio = Some(menu_music_audio());
+        c.update(1_000);
+        let _ = c.frame();
+
+        // Pause skirmish (options menu open): music plays on Stand::Menu without GPU redraws.
+        c.session.as_mut().unwrap().paused = true;
+        c.update(1_010);
+        let _ = c.frame();
+        assert_eq!(c.audio.as_ref().unwrap().stand(), Stand::Menu);
+        assert!(!c.needs_redraw());
+        assert!(!c.redraw_due(1_010));
+        assert_eq!(c.next_wake_ms(1_010), Some(20));
+        assert!(!c.background_pump(1_030));
+        assert_eq!(c.audio.as_ref().unwrap().stand(), Stand::Menu);
+
+        // Lose focus: background_pump applies Stand::Unfocused immediately, then sleeps.
+        c.focus(false);
+        assert!(c.background_due(1_035));
+        let _ = c.background_pump(1_035);
+        assert_eq!(c.audio.as_ref().unwrap().stand(), Stand::Unfocused);
+        assert!(!c.needs_redraw());
+        assert_eq!(c.next_wake_ms(1_035), None);
+
+        // Silent paused skirmish sleeps in ControlFlow::Wait with zero wakeups.
+        c.focus(true);
+        c.audio = None;
+        c.update(1_050);
+        let _ = c.frame();
+        assert!(!c.needs_redraw());
+        assert_eq!(c.next_wake_ms(1_050), None);
+    }
+
+    // spec: S-0201 claims 2 to 4. A timer and its redraw can each arrive
+    // late. Small delays must not accumulate, with or without audio feeds.
+    #[test]
+    fn late_timer_redraws_keep_tick_phase_but_never_catch_up_after_a_stall() {
+        for audio in [false, true] {
+            let mut c = started_client(2);
+            c.cpu_map = false;
+            c.audio = audio.then(menu_music_audio);
+            let period = ui_setup::period_ms(2);
+            let mut now = 0;
+            c.update(now);
+            let _ = c.frame();
+            for cycle in 1..=12 {
+                let deadline = cycle * period;
+                if audio {
+                    now += 20;
+                    assert!(c.background_due(now));
+                    assert!(!c.background_pump(now));
+                }
+                assert_eq!(c.next_wake_ms(now), Some((deadline - now) as u64));
+                assert!(!c.redraw_due(deadline - 1));
+                assert!(c.redraw_due(deadline));
+                c.schedule_tick_wait(now, true, false);
+                c.schedule_tick_wait(deadline, true, true);
+                now = deadline + 1;
+                c.update(now);
+                let _ = c.frame();
+                assert_eq!(
+                    i64::from(c.session.as_ref().unwrap().play.world().tick),
+                    cycle + 1
+                );
+            }
+            // The timer fired, but the window withheld that frame.
+            c.schedule_tick_wait(now, true, false);
+            c.schedule_tick_wait(13 * period, true, true);
+            c.update(5_000);
+            assert_eq!(c.session.as_ref().unwrap().play.world().tick, 14);
+            assert_eq!(c.sp_tick_deadline_ms(), Some(5_000 + period));
+            c.update(5_001);
+            assert_eq!(c.session.as_ref().unwrap().play.world().tick, 14);
+        }
+    }
+
+    // spec: S-0201 claims 2 to 4 (tick pacing), S-0701 claim 26 (announcement captions)
+    // nocite: our own demand-driven wakeup deadlines and background-only wake API
+    #[test]
+    fn active_animations_deadlines_and_ticks_wake_promptly() {
+        let mut c = Client::new();
+        c.update(500);
+        assert_eq!(c.next_wake_ms(500), None);
+
+        // Fling velocity wakes immediately, but next_background_wake_ms ignores visual work.
+        c.scroll_velocity = 120.0;
+        assert!(c.needs_redraw());
+        assert_eq!(c.next_wake_ms(500), Some(0));
+        assert_eq!(c.next_background_wake_ms(500), None);
+        c.scroll_velocity = 0.0;
+
+        // Pending job wakes immediately.
+        c.job = Some(Job::Prepare(glasnost_vfs::Vfs::default()));
+        assert!(c.needs_redraw());
+        c.job = None;
+
+        // Slow-speed active skirmish sleeps until next tick deadline, fast speed stays hot.
+        let mut g = started_client(4); // 64 ms period
+        g.update(2_000);
+        let _ = g.frame();
+        assert!(!g.needs_redraw());
+        assert_eq!(g.next_wake_ms(2_000), Some(64));
+        assert_eq!(g.next_background_wake_ms(2_000), None);
+        assert!(!g.redraw_due(2_063));
+        assert!(g.redraw_due(2_064));
+
+        // Hold toast & caption deadlines wake on expiry.
+        g.session.as_mut().unwrap().paused = true;
+        g.update(2_070);
+        g.hold_toast = Some(("On hold".into(), 3_020));
+        assert_eq!(g.next_wake_ms(2_070), Some(950));
+        assert_eq!(g.next_background_wake_ms(2_070), None);
+        assert!(g.redraw_due(3_020));
+        g.hold_toast = None;
+
+        g.push_caption("UNIT READY", 2_070);
+        assert_eq!(
+            g.next_wake_ms(2_070),
+            Some(super::super::captions::CAPTION_MS as u64)
+        );
+        assert!(g.redraw_due(2_070 + super::super::captions::CAPTION_MS));
+
+        // Speed 1 (16 ms) stays hot to keep vsync fed, while background wake stays None.
+        g.session.as_mut().unwrap().paused = false;
+        g.session.as_mut().unwrap().speed = 1;
+        assert!(g.needs_redraw());
+        assert_eq!(g.next_background_wake_ms(2_070), None);
+    }
+
+    // spec: S-0213 claim 25 (status lines expire at clock count + 480 on the 16 ms clock across pauses)
+    // nocite: our own idle-sleep clock synchronization before input
+    #[test]
+    fn paused_long_idle_status_message_does_not_expire_immediately() {
+        let mut c = started_client(4);
+        c.session.as_mut().unwrap().play.status_font = Some(test_status_font());
+        c.session.as_mut().unwrap().paused = true;
+        c.update(1_000);
+        let _ = c.frame();
+        assert_eq!(c.next_wake_ms(1_000), None);
+
+        // Sleep paused for > 10 s (longer than MESSAGE_CLOCKS * CLOCK_MS = 7,680 ms),
+        // then sync_clock before input creates a status message.
+        let woken = 15_000;
+        c.sync_clock(woken);
+        c.session.as_mut().unwrap().play.say("Marked.");
+        c.update(woken);
+        let msgs = &c.session.as_ref().unwrap().play.messages;
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].text(), "Marked.");
+        assert_eq!(msgs[0].until, woken.div_euclid(CLOCK_MS) + MESSAGE_CLOCKS);
+    }
+
+    // nocite: our own mobile keyboard inset scroll handling and demand-driven idle gating
+    #[test]
+    fn mobile_keyboard_insets_do_not_spin_on_setup_game_or_multiplayer() {
+        // 1. Setup map search: keyboard rise never sets pending_typing_scroll; sleeps after frame and dismissal.
+        let mut setup = Client::new();
+        setup.done(Done::Prepared(
+            Vfs::default(),
+            Ok(Box::new(minimal_install())),
+        ));
+        setup.menu_press(MenuHit::Skirmish);
+        assert_eq!(setup.shell.screen, Screen::Setup);
+        setup.shell.picker.open = true;
+        setup.shell.picker.typing = true;
+        assert!(setup.typing_text());
+        setup.set_insets(SafeArea::ZERO, 260);
+        assert!(!setup.pending_typing_scroll);
+        assert!(!setup.needs_redraw());
+        setup.update(1_000);
+        let _ = setup.frame();
+        assert!(!setup.needs_redraw());
+        assert_eq!(setup.next_wake_ms(1_000), None);
+        setup.shell.picker.typing = false;
+        setup.set_insets(SafeArea::ZERO, 0);
+        assert!(!setup.needs_redraw());
+        assert_eq!(setup.next_wake_ms(1_000), None);
+
+        // 2. Game chat: keyboard rise never sets pending_typing_scroll; defensive clear on frame.
+        TEST_LINK_STATE.with(|s| *s.borrow_mut() = crate::game::link::LinkState::Open);
+        let mut game = started_client(4);
+        game.direct = None;
+        game.connect = Some(connect_mock);
+        game.done(Done::Prepared(
+            Vfs::default(),
+            Ok(Box::new(minimal_install())),
+        ));
+        game.net_menu(NetHit::Host);
+        game.shell.screen = Screen::Game;
+        game.session.as_mut().unwrap().paused = true;
+        game.net.as_mut().unwrap().typing = true;
+        assert!(game.typing_text());
+        game.set_insets(SafeArea::ZERO, 240);
+        assert!(!game.pending_typing_scroll);
+        assert!(!game.needs_redraw());
+        game.update(1_000);
+        let _ = game.frame();
+        assert!(!game.pending_typing_scroll);
+        assert!(!game.needs_redraw());
+        game.net.as_mut().unwrap().typing = false;
+        game.set_insets(SafeArea::ZERO, 0);
+        game.net_leave();
+        assert_eq!(game.next_wake_ms(1_000), None);
+
+        // 3. Multiplayer field: keyboard rise schedules one scroll pass, frame consumes it, then sleeps.
+        let mut mp = Client::new();
+        mp.shell.screen = Screen::Multiplayer;
+        mp.netform.focus = Some(NetField::Code);
+        assert!(mp.typing_text());
+        mp.set_insets(SafeArea::ZERO, 240);
+        assert!(mp.pending_typing_scroll);
+        assert!(mp.needs_redraw());
+        mp.update(1_000);
+        let _ = mp.frame();
+        assert!(!mp.pending_typing_scroll);
+        assert!(!mp.needs_redraw());
+        assert_eq!(mp.next_wake_ms(1_000), None);
+        mp.netform.focus = None;
+        mp.set_insets(SafeArea::ZERO, 0);
+        assert!(!mp.pending_typing_scroll);
+        assert_eq!(mp.next_wake_ms(1_000), None);
+    }
+
+    fn hosting_client() -> Client {
+        let mut c = Client::new();
+        c.direct = None;
+        c.connect = Some(connect_mock);
+        c.done(Done::Prepared(
+            Vfs::default(),
+            Ok(Box::new(minimal_install())),
+        ));
+        c.shell.screen = Screen::Multiplayer;
+        c.net_menu(NetHit::Host);
+        c
+    }
+
+    // One human and one computer in a real lockstep session on the mock link.
+    pub(in crate::game) fn network_game() -> Client {
+        use glasnost_net::lobby::{FromRelay, Room, wire};
+        TEST_LINK_STATE.set(crate::game::link::LinkState::Open);
+        let mut c = hosting_client();
+        c.cpu_map = false;
+        let create = wire::decode(&TEST_LINK_SENT.take().unwrap()).unwrap();
+        let mut room = Room::create("SYNTH001".into(), 1, &create).unwrap();
+        c.net.as_mut().unwrap().room = Some(room.view(1));
+        let mut begin = room
+            .start(1, 7, Default::default())
+            .unwrap()
+            .begin_for(1)
+            .unwrap();
+        // spec: S-0201 claim 7. Position zero gives speed index six.
+        begin.setup.speed = 0;
+        TEST_LINK_REPLY.set(Some(wire::encode(&FromRelay::Begin(begin))));
+        c.update(0);
+        super::access_tests::run_start(&mut c);
+        assert!(c.net.as_ref().unwrap().lockstep.is_some());
+        c
+    }
+
+    // A short shuffled track exposes an extra pass in the log and stream.
+    fn short_shuffled_music(c: &mut Client) -> Samples {
+        let (mut a, samples) = recording_audio();
+        let doc = glasnost_ini::Document::parse(
+            b"[Themes]\n0=FIRST\n1=SECOND\n",
+            Default::default(),
+            &mut Vec::new(),
+        );
+        let db = MusicDatabase::from_ini(&doc);
+        let mut tracks = MemoryTracks::new();
+        for i in 0..2 {
+            tracks.insert(i, Pcm::synthetic_tone(8_000, 1, 40, 40, 8_000, 1).to_wav());
+        }
+        a.set_music(Some(Music::new(
+            db,
+            vec![true; 2],
+            MusicSettings {
+                shuffle: true,
+                ..Default::default()
+            },
+            Box::new(tracks),
+        )));
+        let s = c.session.as_ref().unwrap();
+        a.start(s.play.world(), s.play.local);
+        c.audio = Some(a);
+        samples
+    }
+
+    // spec: S-0201 claims 2 to 4, S-0701 claim 30, S-0703 claims 6 and 10.
+    // At speed 2 a two-millisecond redraw delay crosses the mixer's strict
+    // 33 ms threshold. The same armed tick must still make the same picks.
+    #[test]
+    fn late_tick_redraw_preserves_shuffled_music_at_equal_feed_counts() {
+        let period = ui_setup::period_ms(2);
+        let run = |delivery| {
+            let mut c = started_client(2);
+            let samples = short_shuffled_music(&mut c);
+            c.update(0);
+            c.schedule_tick_wait(0, true, false);
+            c.background_pump(20);
+            c.update(delivery);
+            assert_eq!(c.session.as_ref().unwrap().play.world().tick, 2);
+            assert_eq!(c.last_audio_pump, Some(delivery));
+            assert_eq!(c.play_audio_ms, Some(period));
+            let log = c.audio.as_mut().unwrap().music_mut().unwrap().take_log();
+            assert_eq!(log.len(), 1);
+            let pcm = samples.take();
+            assert_eq!(pcm.len(), 3 * 400 * 2);
+            (log, c.unsync, pcm)
+        };
+        assert_eq!(run(period), run(period + 2));
+    }
+
+    // spec: S-0201 claims 2 to 4, S-0701 claim 30. Early redraws feed the
+    // device without advancing play. Stalls and unarmed updates (including
+    // benchmark frames) keep the timestamp supplied by the caller.
+    #[test]
+    fn gameplay_audio_uses_a_deadline_only_for_a_live_tick_wait() {
+        let period = ui_setup::period_ms(2);
+        for (now, arm, expected) in [
+            (period - 1, true, 0),
+            (2 * period, true, 2 * period),
+            (period + 2, false, period + 2),
+        ] {
+            let mut c = started_client(2);
+            c.audio = Some(running_audio());
+            c.update(0);
+            if arm {
+                c.schedule_tick_wait(0, true, false);
+            }
+            c.update(now);
+            assert_eq!(c.last_audio_pump, Some(now));
+            assert_eq!(c.play_audio_ms, Some(expected));
+        }
+    }
+
+    // spec: S-0701 claim 30, S-0703 claims 6 and 10. Compare feeds
+    // between fixed tick timestamps in both skirmish and lockstep.
+    #[test]
+    fn intermediate_audio_feeds_do_not_add_gameplay_music_picks() {
+        let run = |network, pump| {
+            let mut c = if network {
+                network_game()
+            } else {
+                started_client(6)
+            };
+            short_shuffled_music(&mut c);
+            c.update(0);
+            let after_tick = c.unsync.clone();
+            if pump {
+                for t in [20, 40, 60, 80] {
+                    c.background_pump(t);
+                }
+                assert_eq!(c.unsync, after_tick);
+            }
+            let period = if network {
+                ui_setup::net_period_ms(6)
+            } else {
+                ui_setup::period_ms(6)
+            };
+            c.update(period);
+            assert_eq!(c.session.as_ref().unwrap().play.world().tick, 2);
+            let log = c.audio.as_mut().unwrap().music_mut().unwrap().take_log();
+            assert_eq!(log.len(), 2);
+            assert_ne!(c.unsync, after_tick);
+            (log, c.unsync)
+        };
+        for network in [false, true] {
+            assert_eq!(run(network, false), run(network, true));
+        }
+    }
+
+    // spec: S-0701 claims 13 and 14. Two different 300-frame samples at
+    // pitch 100, both played in random order on every indefinite loop.
+    pub(in crate::game) fn recorded_loop(c: &mut Client) -> (InstanceId, Samples) {
+        let (mut audio, samples) = recording_audio();
+        let mut entry = glasnost_audio::catalog::SoundEntry::new("Pair", &["first", "second"]);
+        entry.control.all = true;
+        entry.control.random = true;
+        entry.control.looped = true;
+        let mut catalog = SoundCatalog::new();
+        catalog.insert(entry);
+        audio.set_catalog(catalog);
+        for (name, period) in [("first", 40), ("second", 20)] {
+            let pcm = Pcm::synthetic_tone(8_000, 1, 300, period, 8_000, 1);
+            assert!(audio.bank_mut().add_pcm(name, pcm));
+        }
+        let s = c.session.as_ref().unwrap();
+        audio.start(s.play.world(), s.play.local);
+        let id = audio.play_named(Some("Pair"), Where::Screen).unwrap();
+        c.audio = Some(audio);
+        (id, samples)
+    }
+
+    // spec: S-0701 claims 14 and 30. The second 400-frame feed crosses
+    // the 600-frame body boundary. Compare against continuous frames at
+    // equal sample counts. The current mixer advances loops in render(),
+    // so this does not establish claim 30's output-independent completion.
+    #[test]
+    fn interleaved_feeds_match_continuous_frames_for_a_random_loop() {
+        let run = |network, interleaved| {
+            let mut c = if network {
+                network_game()
+            } else {
+                started_client(6)
+            };
+            let (id, samples) = recorded_loop(&mut c);
+            c.update(0);
+            let mut streams = vec![c.unsync.clone()];
+            for t in [20, 40, 60, 80] {
+                if interleaved {
+                    if network {
+                        c.background_audio(t);
+                    } else {
+                        c.background_pump(t);
+                    }
+                } else {
+                    c.update(t);
+                }
+                streams.push(c.unsync.clone());
+            }
+            c.update(if network {
+                ui_setup::net_period_ms(6)
+            } else {
+                ui_setup::period_ms(6)
+            });
+            assert_eq!(c.session.as_ref().unwrap().play.world().tick, 2);
+            let mixer = c.audio.as_ref().unwrap().mixer();
+            assert!(mixer.is_playing(id));
+            assert_eq!(mixer.draws(id).unwrap().0, 100);
+            let pcm = samples.take();
+            assert_eq!(pcm.len(), 6 * 400 * 2);
+            assert!(pcm.iter().any(|&v| v != 0));
+            (streams, c.unsync, pcm)
+        };
+        for network in [false, true] {
+            assert_eq!(run(network, true), run(network, false));
+        }
+    }
+
+    // spec: S-0701 claim 26. The old match's caption cannot wake the
+    // loading screen while the client waits for a new copy of the map.
+    #[test]
+    fn disconnect_discards_caption_deadlines_before_rejoin_load() {
+        use glasnost_net::lobby::{FromRelay, wire};
+        let mut c = network_game();
+        let begin = c.net.as_ref().unwrap().begin.clone().unwrap();
+        c.push_caption("READY", 0);
+        TEST_LINK_STATE.set(crate::game::link::LinkState::Closed("test".into()));
+        assert!(c.background_pump(10));
+        assert_eq!(c.shell.screen, Screen::Multiplayer);
+        assert!(c.session.is_none());
+        assert!(c.caption_deadlines.is_empty());
+        TEST_LINK_STATE.set(crate::game::link::LinkState::Open);
+        c.net_menu(NetHit::Reconnect);
+        TEST_LINK_REPLY.set(Some(wire::encode(&FromRelay::Rejoined(begin))));
+        c.update(20);
+        assert!(c.job.take().is_some(), "the map load is in flight");
+        assert_eq!(c.shell.screen, Screen::Game);
+        let now = super::super::captions::CAPTION_MS + 1;
+        c.update(now);
+        let _ = c.frame();
+        assert!(!c.redraw_due(now));
+        assert_eq!(c.next_wake_ms(now), c.net_wait_ms(now));
+    }
+
+    // nocite: the relay's room and chat can change at an unchanged length
+    // while no user events or simulation ticks are driving a redraw.
+    #[test]
+    fn background_updates_notice_room_and_chat_edits_and_chat_expiry() {
+        use glasnost_net::lobby::{MapChoice, MemberView, Offered, RoomView};
+        use glasnost_ui::chat::Line;
+
+        TEST_LINK_STATE.with(|s| *s.borrow_mut() = crate::game::link::LinkState::Open);
+        let mut c = hosting_client();
+        c.shell.screen = Screen::Room;
+        let net = c.net.as_mut().unwrap();
+        net.room = Some(RoomView {
+            code: "SYNTH".into(),
+            you: 1,
+            host: 1,
+            build: "test".into(),
+            rules_hash: "test".into(),
+            offered: Offered {
+                countries: 2,
+                credits: (1000, 5000),
+                units: (1, 9),
+            },
+            map: MapChoice {
+                hash: "map-synthetic".into(),
+                label: "synthetic".into(),
+                starts: 2,
+            },
+            setup: ui_setup::Setup::new(&minimal_install().setup),
+            members: vec![MemberView {
+                id: 1,
+                row: 0,
+                name: "One".into(),
+                ready: false,
+            }],
+        });
+        net.chat.push((
+            1000,
+            Line {
+                who: "One".into(),
+                text: "hi".into(),
+                notice: false,
+            },
+        ));
+        c.update(1000);
+        let _ = c.frame();
+        assert!(!c.background_pump(1050));
+        c.net.as_mut().unwrap().room.as_mut().unwrap().members[0].ready = true;
+        assert!(c.background_pump(1100));
+        let _ = c.frame();
+        assert!(!c.background_pump(1150));
+        c.net.as_mut().unwrap().chat[0].1.text = "ok".into();
+        assert!(c.background_pump(1200));
+
+        c.session = started_client(4).session;
+        c.session.as_mut().unwrap().paused = true;
+        c.shell.screen = Screen::Game;
+        c.update(1250);
+        let _ = c.frame();
+        assert!(!c.redraw_due(10999));
+        assert!(c.background_pump(11000), "a visible line expired");
+        let _ = c.frame();
+        assert!(!c.redraw_due(11001), "the expiry has been drawn");
+    }
+
+    // nocite: our own multiplayer relay connection status and background network pump
+    #[test]
+    fn connecting_to_open_link_triggers_redraw_without_room_response() {
+        TEST_LINK_STATE.with(|s| *s.borrow_mut() = crate::game::link::LinkState::Connecting);
+        let mut c = hosting_client();
+        c.update(1_000);
+        let (list_connecting, _) = c.frame();
+        assert!(
+            list_connecting
+                .texts()
+                .iter()
+                .any(|t| t.contains("Connecting to the relay")),
+            "expected connecting status on frame"
+        );
+
+        // Still connecting: background_pump requests no redundant redraw.
+        assert!(!c.background_pump(1_050));
+
+        // Link completes handshake without a room response yet: must request redraw.
+        TEST_LINK_STATE.with(|s| *s.borrow_mut() = crate::game::link::LinkState::Open);
+        assert!(c.background_pump(1_100));
+        let (list_waiting, _) = c.frame();
+        assert!(
+            list_waiting
+                .texts()
+                .iter()
+                .any(|t| t.contains("Waiting for the relay")),
+            "expected waiting status after link opens"
+        );
+
+        // Once drawn, staying open with no messages requests no redundant redraw.
+        assert!(!c.background_pump(1_150));
+    }
+}
