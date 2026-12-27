@@ -1410,6 +1410,20 @@ fn lost_under_us(reason: wgpu::DeviceLostReason) -> bool {
     !matches!(reason, wgpu::DeviceLostReason::Destroyed)
 }
 
+/// A silent window can be asleep indefinitely. Publish the loss before
+/// waking it once, so that the requested frame sees the rebuild request.
+fn report_device_loss(
+    flag: &AtomicBool,
+    reason: wgpu::DeviceLostReason,
+    message: &str,
+    redraw: impl FnOnce(),
+) {
+    if lost_under_us(reason) && !flag.swap(true, Ordering::Release) {
+        log::warn!("the graphics device was lost ({reason:?}): {message}");
+        redraw();
+    }
+}
+
 /// Light-alpha values kept between frames, with what they came from.
 #[derive(Default)]
 struct LightKept {
@@ -1878,7 +1892,7 @@ impl Gfx {
 
     /// Whether the device or the surface was lost (design: render (#100)).
     fn lost(&self) -> bool {
-        self.surface_lost || self.device_lost.load(Ordering::Relaxed)
+        self.surface_lost || self.device_lost.load(Ordering::Acquire)
     }
 
     /// The surface, device and drawer for `window` from `instance`.
@@ -1906,11 +1920,13 @@ impl Gfx {
         // design: render (#100): a loss under us is rebuilt before the next frame; our own drop is none
         let device_lost = Arc::new(AtomicBool::new(false));
         let flag = device_lost.clone();
+        let wake = Arc::downgrade(&window);
         device.set_device_lost_callback(move |reason, message| {
-            if lost_under_us(reason) {
-                log::warn!("the graphics device was lost ({reason:?}): {message}");
-                flag.store(true, Ordering::Relaxed);
-            }
+            report_device_loss(&flag, reason, &message, || {
+                if let Some(window) = wake.upgrade() {
+                    window.request_redraw();
+                }
+            });
         });
         let size = window.inner_size();
         let mut config = surface
@@ -3756,6 +3772,54 @@ mod tests {
             }
             assert_eq!(requests, 0, "{label}");
         }
+    }
+
+    // design: render (#100). A silent, shown menu has no timer which
+    // could notice asynchronous device loss on its own.
+    #[test]
+    fn idle_device_loss_wakes_recovery_once() {
+        use wgpu::DeviceLostReason::{Destroyed, Unknown};
+        let mut menu = Client::new();
+        let mut hidden = Hidden::default();
+        let mut pump = Pump::default();
+        let mut recovery = Recovery::default();
+        let mut present = |now| {
+            menu.update(now);
+            let _ = menu.frame();
+            pump.frame(now, Drawn::Yes);
+            let state = WaitState {
+                redraw_requested: false,
+                can_draw: true,
+                force_frames: false,
+            };
+            let step = about_to_wait_step(&mut hidden, &mut pump, &mut menu, state, now, |_| false);
+            assert!(!step.request_redraw);
+            assert_eq!(step.wait_ms, None);
+        };
+        present(0);
+        let lost = AtomicBool::new(false);
+        let mut requests = 0;
+        for reason in [Unknown, Unknown] {
+            report_device_loss(&lost, reason, "", || {
+                assert!(lost.load(Ordering::Acquire));
+                requests += 1;
+            });
+        }
+        assert_eq!(requests, 1);
+        assert_eq!(
+            recovery.before_frame(lost.load(Ordering::Acquire)),
+            Lost::Rebuild
+        );
+        let replacement = AtomicBool::new(false);
+        assert_eq!(
+            recovery.before_frame(replacement.load(Ordering::Acquire)),
+            Lost::Draw
+        );
+        present(1);
+        recovery.presented();
+        assert_eq!(recovery, Recovery::default());
+        report_device_loss(&replacement, Destroyed, "", || panic!("intentional drop"));
+        assert!(!replacement.load(Ordering::Acquire));
     }
 
     /// spec: S-0701 claim 30 and S-0703 claim 12 (music keeps running
