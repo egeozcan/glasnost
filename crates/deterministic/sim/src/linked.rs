@@ -105,11 +105,7 @@ fn eligible(w: &World, master: ObjectId, b: ObjectId, reach: i32) -> bool {
 /// supporter, returning true (no shot in this processing), or false when the
 /// master's own delayed shot starts.
 pub fn recruit(w: &mut World, master: ObjectId) -> bool {
-    let Some(m) = w.obj(master) else {
-        return false;
-    };
-    let n = m.combat.support;
-    let owner = m.owner;
+    let n = w.obj(master).map_or(0, |o| o.combat.support);
     let g = &w.rules().combat.general.prism;
     // spec: S-0518 claim 2 (only while the support count is below the cap)
     if n >= g.max {
@@ -117,38 +113,21 @@ pub fn recruit(w: &mut World, master: ObjectId) -> bool {
     }
     // spec: S-0518 Terms (support reach: the master's slot-1 weapon range, 0 without one)
     let reach = crate::combat::range::firer_weapon_range(w, master, 1);
-    let key = |b: ObjectId| {
-        (
-            distance(w, master, b),
-            w.obj(b).map_or(0, |o| o.combat.acquired),
-            b,
-        )
-    };
+    // spec: S-0518 claim 2 (all live buildings, including unplaced ones
+    // created directly and therefore in neither acquisitions nor production)
     // spec: S-0518 claim 3 (the nearest by F2; a tie goes to the one the house acquired first, S-0404 claim 7, Q-0985 answered by revision 3: the acquisition rank, not the object number; the number only completes the ordering, no two buildings share a rank)
-    let best = match owner.and_then(|h| w.houses.get(usize::from(h.0)).map(|house| (h, house))) {
-        Some((h, house)) => house
-            .econ
-            .acquired
-            .iter()
-            .copied()
-            // spec: S-0518 claim 2 (eligibility does not require placement; include live unplaced buildings in production before they join `acquired` at placement)
-            .chain(
-                w.econ
-                    .lines
-                    .lines
-                    .iter()
-                    .filter(|l| l.house == h)
-                    .filter_map(|l| l.item.as_ref().map(|i| i.object)),
+    let best = w
+        .objects
+        .keys()
+        .copied()
+        .filter(|&b| eligible(w, master, b, reach))
+        .min_by_key(|&b| {
+            (
+                distance(w, master, b),
+                w.obj(b).map_or(0, |o| o.combat.acquired),
+                b,
             )
-            .filter(|&b| eligible(w, master, b, reach))
-            .min_by_key(|&b| key(b)),
-        None => w
-            .objects
-            .keys()
-            .copied()
-            .filter(|&b| eligible(w, master, b, reach))
-            .min_by_key(|&b| key(b)),
-    };
+        });
     let Some(s) = best else { return false };
     let to = crate::combat::position::fire_point(w, master, 0, 0);
     let before = match (w.update.position(s), w.update.position(master)) {
@@ -539,6 +518,51 @@ mod tests {
             .copied()
             .filter(|&b| eligible(w, master, b, reach))
             .min_by_key(|&b| key(b))
+    }
+
+    // spec: S-0518 claims 2, 3 and 6 (an unplaced supporter need not belong to a production line)
+    #[test]
+    fn directly_created_prism_supporter_matches_scan_across_save_load() {
+        for with_farther in [false, true] {
+            let mut w = prism_production_world();
+            let master = testkit::spawn(
+                &mut w,
+                Kind::Building,
+                "PRISM",
+                0,
+                testkit::mid(20, -9, -9),
+                0,
+            );
+            let farther = with_farther.then(|| {
+                testkit::spawn(
+                    &mut w,
+                    Kind::Building,
+                    "PRISM",
+                    0,
+                    testkit::mid(20, 4, 4),
+                    0,
+                )
+            });
+            let ty = w.rules().index_of(Kind::Building, "PRISM").unwrap();
+            let direct = crate::objects::create(&mut w, Kind::Building, ty, Some(HouseId(0)));
+            assert!(!w.obj(direct).unwrap().on_map);
+            assert!(!w.houses[0].econ.acquired.contains(&direct));
+            assert!(!crate::econ::production::is_item_object(&w, direct));
+            let mut loaded =
+                crate::save::load(&crate::save::save(&w), w.rules_arc(), testkit::catalogue())
+                    .unwrap();
+            for world in [&mut w, &mut loaded] {
+                let reach = crate::combat::range::firer_weapon_range(world, master, 1);
+                assert_eq!(scan_best(world, master, reach), Some(direct));
+                assert!(recruit(world, master));
+                assert!(world.obj(direct).unwrap().combat.support_beam.is_some());
+                assert_eq!(scan_best(world, master, reach), farther);
+            }
+            assert_eq!(
+                crate::save::state_hash(&w),
+                crate::save::state_hash(&loaded)
+            );
+        }
     }
 
     // spec: S-0518 claims 2 and 3 (eligibility does not require placement; an unplaced prism building in production within support reach is recruited identically to a full-world scan)

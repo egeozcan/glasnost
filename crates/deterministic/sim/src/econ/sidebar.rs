@@ -7,12 +7,14 @@
 //! claim 13), which `crate::orders::issue` applies. The drawing is the
 //! interface's.
 
+use std::collections::BTreeSet;
+
 use super::TypeRef;
 use super::production::{self, Hold, Item, LineKind};
 use super::tech::{self, Answer};
 use crate::orders::Order;
 use crate::rules::Kind;
-use crate::world::{HouseId, ObjectId, World};
+use crate::world::{HouseId, Object, World};
 
 /// A mouse button on a build icon.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -54,30 +56,34 @@ fn line_has_item(w: &World, house: HouseId, t: TypeRef) -> bool {
     production::line_of(w, house, t).is_some_and(|l| l.item.is_some())
 }
 
+/// Try acquisitions first for a quick positive answer. A miss still needs
+/// the complete object list. Cheap checks may run twice per building, but
+/// never search the acquisition list from inside the world walk.
+fn any_house_building(w: &World, house: HouseId, mut matches: impl FnMut(&Object) -> bool) -> bool {
+    let acquired = w
+        .houses
+        .get(usize::from(house.0))
+        .into_iter()
+        .flat_map(|h| &h.econ.acquired)
+        .filter_map(|&id| w.obj(id));
+    acquired
+        .chain(w.objects.values())
+        .any(|b| b.kind == Kind::Building && b.owner == Some(house) && matches(b))
+}
+
 /// Whether some factory building of the house could make the type without
 /// the tech-tree rule, switched on or not (claim 4, rows 1 and 3); for an
 /// aircraft with `quirks.done_aircraft_click_cancels`, only buildings with
 /// a free dock count.
 fn any_factory(w: &World, house: HouseId, t: TypeRef) -> bool {
     let docks = t.kind == Kind::Aircraft && w.rules().quirks.done_aircraft_click_cancels;
-    let matches = |b: &crate::world::Object| {
-        b.owner == Some(house)
-            && tech::could_make(w, b, t)
+    // Only a dock check walks the entire world. Avoid repeating it for a
+    // factory seen in both walks, or twice in a damaged acquisition list.
+    let mut checked = BTreeSet::new();
+    any_house_building(w, house, |b| {
+        tech::could_make(w, b, t)
             // spec: S-0411 Edge cases (quirks.done_aircraft_click_cancels: an aircraft counts only buildings with a free dock)
-            && (!docks || production::dock_free(w, b.id))
-    };
-    let acquired: &[ObjectId] = w
-        .houses
-        .get(usize::from(house.0))
-        .map_or(&[], |h| h.econ.acquired.as_slice());
-    if acquired.iter().any(|&id| w.obj(id).is_some_and(matches)) {
-        return true;
-    }
-    w.objects.values().any(|b| {
-        b.kind == Kind::Building
-            && b.owner == Some(house)
-            && !acquired.contains(&b.id)
-            && matches(b)
+            && (!docks || (checked.insert(b.id) && production::dock_free(w, b.id)))
     })
 }
 
@@ -287,25 +293,9 @@ pub fn darkened(w: &World, house: HouseId, t: TypeRef) -> bool {
     if tech::limit_answer(w, house, t, true) != Answer::Allowed {
         return true;
     }
-    let switched_on = |b: &crate::world::Object| {
-        b.owner == Some(house) && !b.econ.building.switched_off && tech::could_make(w, b, t)
-    };
-    let acquired: &[ObjectId] = w
-        .houses
-        .get(usize::from(house.0))
-        .map_or(&[], |h| h.econ.acquired.as_slice());
-    if acquired
-        .iter()
-        .any(|&id| w.obj(id).is_some_and(switched_on))
-    {
-        return false;
-    }
     // spec: S-0411 claim 3 (no switched-on factory building could make the type with the full tech-tree condition left out, the build-limit test already checked above)
-    !w.objects.values().any(|b| {
-        b.kind == Kind::Building
-            && b.owner == Some(house)
-            && !acquired.contains(&b.id)
-            && switched_on(b)
+    !any_house_building(w, house, |b| {
+        !b.econ.building.switched_off && tech::could_make(w, b, t)
     })
 }
 
@@ -317,4 +307,46 @@ pub fn icons(w: &World, house: HouseId) -> Vec<TypeRef> {
         .get(usize::from(house.0))
         .map(|h| h.econ.tech.icons.iter().flatten().map(|i| i.t).collect())
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testkit;
+
+    // spec: S-0411 claims 3 and 4 (an off factory still counts for clicks,
+    // and a factory outside the acquisition list can keep an icon lit)
+    #[test]
+    fn negative_factory_search_visits_each_list_once() {
+        let mut r = testkit::combat_ruleset();
+        let tower = r.sim.buildings.get_mut("TOWER").unwrap();
+        tower.factory = Some("building".into());
+        tower.owner = Some(vec!["Alphaland".into()]);
+        let mut w = testkit::game_with(&r, testkit::SIZE, 1);
+        let house = HouseId(0);
+        let t = TypeRef {
+            kind: Kind::Building,
+            index: w.rules().index_of(Kind::Building, "TOWER").unwrap(),
+        };
+        for n in [8, 64, 512] {
+            while w.houses[0].econ.acquired.len() < n {
+                let id = crate::objects::create(&mut w, Kind::Building, t.index, Some(house));
+                let b = w.obj_mut(id).unwrap();
+                b.on_map = true;
+                b.econ.building.switched_off = true;
+                w.houses[0].econ.acquired.push(id);
+            }
+            let mut visits = 0;
+            assert!(!any_house_building(&w, house, |b| {
+                visits += 1;
+                !b.econ.building.switched_off && tech::could_make(&w, b, t)
+            }));
+            assert_eq!(visits, 2 * n);
+            assert!(darkened(&w, house, t));
+            assert!(any_factory(&w, house, t));
+        }
+        let missing = w.houses[0].econ.acquired.pop().unwrap();
+        w.obj_mut(missing).unwrap().econ.building.switched_off = false;
+        assert!(!darkened(&w, house, t));
+    }
 }

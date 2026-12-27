@@ -27,6 +27,8 @@ const GEN_SHIFT: u32 = 32;
 #[derive(Clone, Debug, Default)]
 pub struct UpdateOrder {
     /// Objects in play, in the order of entering play (S-0203 claim 3).
+    /// Edit this vector directly only between passes. During a pass use
+    /// `enter` and `leave` so the cursor, pending skips and index stay in sync.
     pub order: Vec<ObjectId>,
     /// Index of the current object during a turn pass.
     cur: Option<u32>,
@@ -39,14 +41,15 @@ pub struct UpdateOrder {
     /// Derived O(1) index: `pos_by_id[id.0]` packs `((gen as u64) << 32) | (pos as u64)`.
     /// A tag of `0` or any tag `!= index_gen` means absent.
     pos_by_id: Vec<u64>,
-    /// Derived overflow index for IDs `>= DENSE_LIMIT`. Empty in normal play.
+    /// Derived O(log n) overflow index for IDs `>= DENSE_LIMIT`.
     pos_overflow: BTreeMap<ObjectId, u32>,
     /// Active generation tag for `pos_by_id` (`0` = invalid/never activated).
     index_gen: u32,
     /// Whether `pos_by_id`/`pos_overflow` is populated and synced with `order`.
     indexed: bool,
-    /// Length of `order` when the index was last updated.
-    indexed_len: usize,
+    /// Exact sequence indexed by the position tables. Compare contiguous
+    /// slices at pass start instead of looking up each ID in the overflow tree.
+    indexed_order: Vec<ObjectId>,
     /// Number of [`TOMBSTONE`] slots currently in `order` during a turn pass.
     dead_count: usize,
     /// Whether `order` contains duplicate IDs (only possible if external code
@@ -196,7 +199,7 @@ impl UpdateOrder {
         }
     }
 
-    /// Activates a clean empty derived index in O(1) by advancing the
+    /// Resets the dense index in O(1) by advancing the
     /// generation tag (wrapping safely with a full clear only once every 2^32
     /// resets) and clearing any overflow entries.
     #[inline]
@@ -208,7 +211,7 @@ impl UpdateOrder {
         }
         self.pos_overflow.clear();
         self.indexed = true;
-        self.indexed_len = 0;
+        self.indexed_order.clear();
         self.has_dups = false;
         self.has_max_id = false;
     }
@@ -228,7 +231,7 @@ impl UpdateOrder {
         let slot = self.order.len() as u32;
         self.append_raw(id);
         self.set_pos(id, slot);
-        self.indexed_len = self.order.len();
+        self.indexed_order.push(id);
     }
 
     /// Appends `id` during a running turn pass, switching to immediate mode and
@@ -245,22 +248,12 @@ impl UpdateOrder {
         self.append_indexed(id);
     }
 
-    /// Checks whether the derived index still matches `self.order` element-for-element.
-    /// Catches both deserialization (`!self.indexed`) and direct edits to `pub order`
-    /// between ticks.
+    /// Linear even for a pass consisting entirely of overflow IDs.
     fn index_matches_order(&self) -> bool {
-        if !self.indexed || self.has_dups || self.indexed_len != self.order.len() {
-            return false;
-        }
-        for (i, &id) in self.order.iter().enumerate() {
-            if self.raw_pos(id) != Some(i as u32) {
-                return false;
-            }
-        }
-        true
+        self.indexed && self.indexed_order == self.order
     }
 
-    /// Rebuilds the derived O(1) index from `self.order` in O(live `order.len()`).
+    /// Rebuilds the index in one walk, with logarithmic work per overflow ID.
     fn rebuild_index(&mut self) {
         self.reset_index();
         for i in 0..self.order.len() {
@@ -274,12 +267,11 @@ impl UpdateOrder {
                 self.set_pos(id, i as u32);
             }
         }
-        self.indexed_len = self.order.len();
+        self.indexed_order.clone_from(&self.order);
     }
 
     /// Compacts deferred tombstones in `self.order` during a pass, updating
-    /// `self.cur` and the derived index. Only called if the pathological
-    /// `ObjectId(u32::MAX)` collides with [`TOMBSTONE`] mid-pass.
+    /// `self.cur` and the derived index before immediate removal or recovery.
     fn compact_in_pass(&mut self) {
         if self.dead_count == 0 {
             return;
@@ -332,13 +324,41 @@ impl UpdateOrder {
         self.rebuild_index();
     }
 
-    /// Returns the position of `id` in the update order in O(1) during a turn
-    /// pass (preserving exact relative ordering between any two live objects).
+    /// Check the slot before trusting it, even if an unsupported direct edit
+    /// occurred mid-pass. An arbitrary replacement on a cache miss cannot be
+    /// detected in constant time, hence the restriction on edits to `order`.
+    fn stale_slot(&self, id: ObjectId, pos: Option<u32>) -> bool {
+        self.indexed_order.len() != self.order.len()
+            || pos.is_some_and(|p| self.order.get(p as usize) != Some(&id))
+    }
+
+    fn pass_position(&mut self, id: ObjectId) -> Option<u32> {
+        let pos = self.raw_pos(id);
+        if !self.stale_slot(id, pos) {
+            return pos;
+        }
+        if self.dead_count > 0 {
+            self.compact_in_pass();
+        } else {
+            self.rebuild_index();
+        }
+        self.immediate_mode = self.has_dups || self.has_max_id;
+        self.raw_pos(id)
+    }
+
+    /// Relative position during a pass costs O(1) for dense IDs and O(log n)
+    /// for overflow IDs. Outside a pass, direct edits require a linear scan.
     #[inline]
     pub fn position(&self, id: ObjectId) -> Option<usize> {
         if self.in_pass {
             debug_assert!(self.indexed);
-            return self.raw_pos(id).map(|p| p as usize);
+            let pos = self.raw_pos(id);
+            if !self.stale_slot(id, pos) {
+                return pos.map(|p| p as usize);
+            }
+            if id == TOMBSTONE && self.dead_count > 0 {
+                return None;
+            }
         }
         self.order.iter().position(|&o| o == id)
     }
@@ -347,12 +367,11 @@ impl UpdateOrder {
     #[inline]
     pub fn contains(&self, id: ObjectId) -> bool {
         if self.in_pass {
-            debug_assert!(self.indexed);
-            return self.raw_pos(id).is_some();
+            return self.position(id).is_some();
         }
         if self.indexed
             && !self.has_dups
-            && self.indexed_len == self.order.len()
+            && self.indexed_order.len() == self.order.len()
             && let Some(p) = self.raw_pos(id)
             && self.order.get(p as usize) == Some(&id)
         {
@@ -367,7 +386,7 @@ impl UpdateOrder {
         // spec: S-0203 claim 3 (appending; an object that enters again goes to the end)
         if self.in_pass {
             debug_assert!(self.indexed);
-            if self.raw_pos(id).is_some() {
+            if self.pass_position(id).is_some() {
                 return;
             }
             self.append_in_pass(id);
@@ -378,7 +397,7 @@ impl UpdateOrder {
             self.append_indexed(id);
             return;
         }
-        if self.indexed && self.indexed_len == self.order.len() {
+        if self.indexed && self.indexed_order.len() == self.order.len() {
             if let Some(p) = self.raw_pos(id) {
                 if self.order.get(p as usize) == Some(&id) {
                     return;
@@ -415,7 +434,7 @@ impl UpdateOrder {
             self.append_indexed(id);
             return;
         }
-        if self.indexed && self.indexed_len == self.order.len() {
+        if self.indexed && self.indexed_order.len() == self.order.len() {
             self.append_indexed(id);
         } else {
             self.indexed = false;
@@ -442,18 +461,20 @@ impl UpdateOrder {
             return;
         }
         debug_assert!(self.indexed);
+        let pos = self.pass_position(id);
         if self.immediate_mode || id == TOMBSTONE {
             self.immediate_mode = true;
             self.leave_fallback_in_pass(id, removal_skip);
             return;
         }
         // The current object leaving in its own turn is the common case
-        // (an ended animation): O(1) lookup via pos_by_id either way.
-        let Some(p_u32) = self.raw_pos(id) else {
+        // (an ended animation): O(1) lookup for dense IDs.
+        let Some(p_u32) = pos else {
             return;
         };
         let p = p_u32 as usize;
         self.order[p] = TOMBSTONE;
+        self.indexed_order[p] = TOMBSTONE;
         self.dead_count += 1;
         self.clear_pos(id);
         if let Some(cur) = self.cur {
@@ -473,6 +494,10 @@ impl UpdateOrder {
 
     /// Starts a turn pass.
     pub fn begin_pass(&mut self) {
+        // A restart discards the old cursor, but its removals still stand.
+        if self.dead_count > 0 {
+            self.end_pass();
+        }
         if !self.index_matches_order() {
             self.rebuild_index();
         }
@@ -499,7 +524,7 @@ impl UpdateOrder {
         self.cur_gone = false;
         while i < self.order.len() {
             let id = self.order[i];
-            if !self.immediate_mode && id == TOMBSTONE {
+            if self.dead_count > 0 && id == TOMBSTONE {
                 i += 1;
                 continue;
             }
@@ -517,6 +542,10 @@ impl UpdateOrder {
 
     /// Ends a turn pass, compacting any deferred tombstones once.
     pub fn end_pass(&mut self) {
+        if self.dead_count > 0 && !self.index_matches_order() {
+            // A direct edit also makes the compaction destinations stale.
+            self.compact_in_pass();
+        }
         if self.dead_count > 0 {
             let mut write: usize = 0;
             for read in 0..self.order.len() {
@@ -526,13 +555,14 @@ impl UpdateOrder {
                 }
                 if write != read {
                     self.order[write] = id;
+                    self.indexed_order[write] = id;
                     self.set_pos(id, write as u32);
                 }
                 write += 1;
             }
             self.order.truncate(write);
             self.dead_count = 0;
-            self.indexed_len = self.order.len();
+            self.indexed_order.truncate(write);
         }
         self.in_pass = false;
         self.cur = None;
@@ -982,6 +1012,128 @@ mod tests {
                 assert!(fast.is_consistent());
             }
         }
+    }
+
+    // spec: S-0203 claim 3 (a real maximum ID is live even before begin_pass)
+    #[test]
+    fn maximum_id_before_pass_matches_reference() {
+        let mut fast = UpdateOrder::default();
+        let mut slow = RefOrder::default();
+        for id in [ObjectId(u32::MAX), ObjectId(1)] {
+            fast.enter(id);
+            slow.enter(id);
+        }
+        for _ in 0..=slow.order.len() {
+            assert_eq!(fast.next_turn(), slow.next_turn());
+        }
+        assert_eq!(
+            postcard::to_allocvec(&fast).unwrap(),
+            postcard::to_allocvec(&slow).unwrap()
+        );
+    }
+
+    // spec: S-0203 claims 3, 4 and 10 (starting a pass only considers objects still in play)
+    #[test]
+    fn restart_pass_after_removal_matches_postcard_and_reference() {
+        let mut fast = UpdateOrder::default();
+        let mut slow = RefOrder::default();
+        for id in [ObjectId(1), ObjectId(2), ObjectId(DENSE_LIMIT)] {
+            fast.enter(id);
+            slow.enter(id);
+        }
+        fast.begin_pass();
+        slow.begin_pass();
+        assert_eq!(fast.next_turn(), slow.next_turn());
+        fast.leave(ObjectId(1), true);
+        slow.leave(ObjectId(1), true);
+        let bytes = postcard::to_allocvec(&fast).unwrap();
+        assert_eq!(bytes, postcard::to_allocvec(&slow).unwrap());
+        let mut loaded: UpdateOrder = postcard::from_bytes(&bytes).unwrap();
+        fast.begin_pass();
+        loaded.begin_pass();
+        slow.begin_pass();
+        loop {
+            let expected = slow.next_turn();
+            assert_eq!(fast.next_turn(), expected);
+            assert_eq!(loaded.next_turn(), expected);
+            if expected.is_none() {
+                break;
+            }
+        }
+        fast.end_pass();
+        loaded.end_pass();
+        slow.end_pass();
+        assert_eq!(fast, loaded);
+        assert_eq!(fast.order, slow.order);
+    }
+
+    // spec: S-0203 claims 3 and 10 (even an invalid active-pass edit must not delete an unrelated object)
+    #[test]
+    fn active_pass_stale_slot_recovers_after_swap_or_truncation() {
+        for b in [ObjectId(2), ObjectId(DENSE_LIMIT)] {
+            let a = ObjectId(1);
+            let mut u = UpdateOrder {
+                order: vec![a, b],
+                ..UpdateOrder::default()
+            };
+            u.begin_pass();
+            u.order.swap(0, 1);
+            assert_eq!(u.position(a), Some(1));
+            u.leave(a, false);
+            assert_eq!(u.next_turn(), Some(b));
+            assert_eq!(u.next_turn(), None);
+            u.end_pass();
+            assert_eq!(u.order, [b]);
+            u.enter(a);
+            u.begin_pass();
+            u.order.truncate(1);
+            assert!(!u.contains(a));
+            u.leave(a, false);
+            u.enter(a);
+            assert_eq!(u.next_turn(), Some(b));
+            assert_eq!(u.next_turn(), Some(a));
+            u.end_pass();
+            assert_eq!(u.order, [b, a]);
+            assert!(u.index_matches_order());
+            u.begin_pass();
+            u.leave(b, false);
+            u.order.extend([ObjectId(3), ObjectId(4)]);
+            u.end_pass();
+            assert_eq!(u.order, [a, ObjectId(3), ObjectId(4)]);
+            assert!(u.index_matches_order());
+        }
+    }
+
+    // spec: S-0203 claims 3 and 10 (unchanged overflow passes reuse an exact snapshot,
+    // while external edits and deferred removals still update the order)
+    #[test]
+    fn overflow_passes_validate_in_order_without_rebuilding() {
+        let mut u = UpdateOrder::default();
+        u.order
+            .extend((DENSE_LIMIT..DENSE_LIMIT + 4096).map(ObjectId));
+        u.begin_pass();
+        u.end_pass();
+        let initial = u.index_gen;
+        for _ in 0..256 {
+            u.begin_pass();
+            assert_eq!(u.index_gen, initial);
+            assert_eq!(u.next_turn(), Some(ObjectId(DENSE_LIMIT)));
+            u.end_pass();
+        }
+        u.order.swap(0, 100);
+        u.begin_pass();
+        assert_ne!(u.index_gen, initial);
+        assert_eq!(u.position(ObjectId(DENSE_LIMIT)), Some(100));
+        u.leave(ObjectId(DENSE_LIMIT + 100), false);
+        u.enter(ObjectId(1));
+        u.end_pass();
+        assert!(u.index_matches_order());
+        let after = u.index_gen;
+        u.begin_pass();
+        assert_eq!(u.index_gen, after);
+        assert_eq!(u.position(ObjectId(DENSE_LIMIT)), Some(99));
+        assert_eq!(u.position(ObjectId(1)), Some(u.order.len() - 1));
+        u.end_pass();
     }
 
     // spec: S-0203 claims 3, 4 and 10 (emptying the order must clear stale index positions for dense and overflow IDs)

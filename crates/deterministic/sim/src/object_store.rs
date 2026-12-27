@@ -1,4 +1,6 @@
-//! Deterministic O(1) object table keyed by [`ObjectId`].
+//! Deterministic object table with O(1) dense lookup by [`ObjectId`].
+//! Overflow IDs and out-of-order inserts without a vacant slot use an
+//! ordered map with O(log n) lookup until dense keys can be merged in bulk.
 //!
 //! Replaces `BTreeMap<ObjectId, Object>` in [`crate::world::World`] while
 //! preserving exact ascending [`ObjectId`] iteration order, a
@@ -18,6 +20,10 @@ use crate::world::{Object, ObjectId};
 /// Sentinel slot index in `index_of` marking an absent object ID.
 // nocite: design: perf (ObjectStore absent-slot sentinel)
 const ABSENT: u32 = u32::MAX;
+
+/// A dense ID temporarily kept in the ordered map until a bulk merge.
+// nocite: design: perf (distinct from ABSENT and all valid dense slot numbers)
+const STAGED: u32 = ABSENT - 1;
 
 /// Maximum `ObjectId` stored in the O(1) dense index table; larger IDs
 /// (for instance from synthetic tests or hostile saves) fall back to the
@@ -52,10 +58,10 @@ const WORD_SHIFT: usize = 6;
 // nocite: design: perf (64-bit word mask for live_bits)
 const WORD_MASK: usize = 63;
 
-/// Deterministic O(1) object map keyed by [`ObjectId`] in ascending key order.
+/// Deterministic object map keyed by [`ObjectId`] in ascending key order.
 #[derive(Clone, Default)]
 pub struct ObjectStore {
-    /// Dense lookup: `index_of[id.0]` is the slot index in `slots`/`keys`, or [`ABSENT`].
+    /// Dense lookup: a slot index in `slots`/`keys`, [`STAGED`] or [`ABSENT`].
     index_of: Vec<u32>,
     /// Keys of dense slots in strictly ascending [`ObjectId`] order (`keys.len() == slots.len()`).
     keys: Vec<ObjectId>,
@@ -65,7 +71,8 @@ pub struct ObjectStore {
     live_bits: Vec<u64>,
     /// Number of live objects in `slots`.
     dense_len: usize,
-    /// Ordered fallback for IDs `>= DENSE_LIMIT`. Empty in normal play.
+    /// Overflow IDs and older keys with no available dense slot. A temporary
+    /// restoration (S-0203 claim 13) can come and go without moving survivors.
     overflow: BTreeMap<ObjectId, Object>,
 }
 
@@ -122,12 +129,15 @@ impl ObjectStore {
         false
     }
 
-    /// Looks up an object by ID in O(1).
+    /// Looks up an object by ID in O(1) for dense slots.
     #[inline]
     pub fn get(&self, id: &ObjectId) -> Option<&Object> {
         if let Some(&slot) = self.index_of.get(id.0 as usize) {
             if slot == ABSENT {
                 return None;
+            }
+            if slot == STAGED {
+                return self.overflow.get(id);
             }
             return self.slots[slot as usize].as_ref();
         }
@@ -137,12 +147,15 @@ impl ObjectStore {
         None
     }
 
-    /// Looks up a mutable reference to an object by ID in O(1).
+    /// Looks up a mutable reference to an object by ID in O(1) for dense slots.
     #[inline]
     pub fn get_mut(&mut self, id: &ObjectId) -> Option<&mut Object> {
         if let Some(&slot) = self.index_of.get(id.0 as usize) {
             if slot == ABSENT {
                 return None;
+            }
+            if slot == STAGED {
+                return self.overflow.get_mut(id);
             }
             return self.slots[slot as usize].as_mut();
         }
@@ -158,60 +171,34 @@ impl ObjectStore {
             return self.overflow.insert(id, value);
         }
         let idx = id.0 as usize;
-        if let Some(&slot) = self.index_of.get(idx)
-            && slot != ABSENT
-        {
-            return self.slots[slot as usize].replace(value);
+        if let Some(&slot) = self.index_of.get(idx) {
+            match slot {
+                ABSENT => {}
+                STAGED => return self.overflow.insert(id, value),
+                _ => return self.slots[slot as usize].replace(value),
+            }
         }
-        if idx >= self.index_of.len() {
-            self.index_of.resize(idx + 1, ABSENT);
-        }
-        // Fast path: strictly increasing ObjectId (monotonic append).
+        // The usual case: IDs are allocated in increasing order.
         if self.keys.last().is_none_or(|&last| last < id) {
-            let slot = self.slots.len();
-            self.keys.push(id);
-            self.slots.push(Some(value));
-            self.set_live_bit(slot);
-            self.index_of[idx] = slot as u32;
-            self.dense_len += 1;
+            self.push_dense_monotonic(id, value);
             return None;
         }
-        // Out-of-order re-insert: preserve strictly ascending key order.
-        match self.keys.binary_search(&id) {
-            Ok(slot) => {
-                debug_assert!(self.slots[slot].is_none());
-                self.slots[slot] = Some(value);
-                self.set_live_bit(slot);
-                self.index_of[idx] = slot as u32;
-                self.dense_len += 1;
+        // Reuse a matching or neighbouring hole without moving live objects.
+        let slot = match self.keys.binary_search(&id) {
+            Ok(slot) => slot,
+            Err(pos) if pos > 0 && self.slots[pos - 1].is_none() => pos - 1,
+            Err(pos) if self.slots[pos].is_none() => pos,
+            Err(_) => {
+                self.index_of[idx] = STAGED;
+                return self.overflow.insert(id, value);
             }
-            Err(pos) => {
-                if pos > 0 && self.slots[pos - 1].is_none() {
-                    let slot = pos - 1;
-                    self.keys[slot] = id;
-                    self.slots[slot] = Some(value);
-                    self.set_live_bit(slot);
-                    self.index_of[idx] = slot as u32;
-                    self.dense_len += 1;
-                } else if pos < self.slots.len() && self.slots[pos].is_none() {
-                    self.keys[pos] = id;
-                    self.slots[pos] = Some(value);
-                    self.set_live_bit(pos);
-                    self.index_of[idx] = pos as u32;
-                    self.dense_len += 1;
-                } else {
-                    self.keys.insert(pos, id);
-                    self.slots.insert(pos, Some(value));
-                    self.dense_len += 1;
-                    for j in pos..self.slots.len() {
-                        if self.slots[j].is_some() {
-                            self.index_of[self.keys[j].0 as usize] = j as u32;
-                        }
-                    }
-                    self.rebuild_live_bits();
-                }
-            }
-        }
+        };
+        debug_assert!(self.slots[slot].is_none());
+        self.keys[slot] = id;
+        self.slots[slot] = Some(value);
+        self.set_live_bit(slot);
+        self.index_of[idx] = slot as u32;
+        self.dense_len += 1;
         None
     }
 
@@ -225,8 +212,11 @@ impl ObjectStore {
         if slot == ABSENT {
             return None;
         }
-        let slot = slot as usize;
         self.index_of[idx] = ABSENT;
+        if slot == STAGED {
+            return self.overflow.remove(id);
+        }
+        let slot = slot as usize;
         self.live_bits[slot >> WORD_SHIFT] &= !(1u64 << (slot & WORD_MASK));
         let val = self.slots[slot].take();
         self.dense_len -= 1;
@@ -250,6 +240,7 @@ impl ObjectStore {
     where
         F: FnMut(&ObjectId, &mut Object) -> bool,
     {
+        self.merge_staged();
         for word_idx in 0..self.live_bits.len() {
             let mut word = self.live_bits[word_idx];
             while word != 0 {
@@ -275,16 +266,14 @@ impl ObjectStore {
     /// Iterates `(&ObjectId, &Object)` pairs in ascending [`ObjectId`] order.
     pub fn iter(&self) -> Iter<'_> {
         Iter {
-            keys: &self.keys,
-            slots: &self.slots,
-            bits: BitIter::new(&self.live_bits, 0, self.slots.len()),
+            inner: self.range(..),
             remaining: self.len(),
-            overflow: self.overflow.iter(),
         }
     }
 
     /// Iterates `(&ObjectId, &mut Object)` pairs in ascending [`ObjectId`] order.
     pub fn iter_mut(&mut self) -> IterMut<'_> {
+        self.merge_staged();
         let remaining = self.len();
         let end = self.slots.len();
         IterMut {
@@ -299,22 +288,12 @@ impl ObjectStore {
 
     /// Iterates live `&ObjectId` keys in ascending order.
     pub fn keys(&self) -> Keys<'_> {
-        Keys {
-            keys: &self.keys,
-            bits: BitIter::new(&self.live_bits, 0, self.slots.len()),
-            remaining: self.len(),
-            overflow: self.overflow.keys(),
-        }
+        Keys { inner: self.iter() }
     }
 
     /// Iterates live `&Object` values in ascending [`ObjectId`] order.
     pub fn values(&self) -> Values<'_> {
-        Values {
-            slots: &self.slots,
-            bits: BitIter::new(&self.live_bits, 0, self.slots.len()),
-            remaining: self.len(),
-            overflow: self.overflow.values(),
-        }
+        Values { inner: self.iter() }
     }
 
     /// Iterates live `&mut Object` values in ascending [`ObjectId`] order.
@@ -364,6 +343,7 @@ impl ObjectStore {
             keys: &self.keys,
             slots: &self.slots,
             bits: BitIter::new(&self.live_bits, start_slot, end_slot),
+            interleaved: self.has_staged(),
             overflow,
         }
     }
@@ -375,17 +355,6 @@ impl ObjectStore {
             self.live_bits.resize(word + 1, 0);
         }
         self.live_bits[word] |= 1u64 << (slot & WORD_MASK);
-    }
-
-    fn rebuild_live_bits(&mut self) {
-        let words = (self.slots.len() + WORD_MASK) >> WORD_SHIFT;
-        self.live_bits.clear();
-        self.live_bits.resize(words, 0);
-        for (i, slot) in self.slots.iter().enumerate() {
-            if slot.is_some() {
-                self.live_bits[i >> WORD_SHIFT] |= 1u64 << (i & WORD_MASK);
-            }
-        }
     }
 
     #[inline]
@@ -447,55 +416,64 @@ impl ObjectStore {
         self.dense_len += 1;
     }
 
-    fn drain_dense_to_entries(&mut self) -> Vec<(ObjectId, usize, Object)> {
-        let mut entries = Vec::with_capacity(self.keys.len() + 1);
-        let mut seq: usize = 0;
-        for (ek, ev) in self.keys.drain(..).zip(self.slots.drain(..)) {
-            if let Some(obj) = ev {
-                entries.push((ek, seq, obj));
-                seq += 1;
-            }
-        }
-        self.index_of.clear();
-        self.live_bits.clear();
-        self.dense_len = 0;
-        entries
+    fn has_staged(&self) -> bool {
+        self.overflow
+            .first_key_value()
+            .is_some_and(|(id, _)| id.0 < DENSE_LIMIT)
     }
 
-    fn finish_dense_from_entries(&mut self, mut entries: Vec<(ObjectId, usize, Object)>) {
-        if entries.is_empty() {
+    /// Merge all staged IDs in one backwards walk. Compact first so every
+    /// source is live and every moved object has an empty destination.
+    fn merge_staged(&mut self) {
+        if !self.has_staged() {
             return;
         }
-        entries.sort_unstable_by_key(|&(id, seq, _)| (id, seq));
-        let max_id = entries.last().expect("checked non-empty").0.0 as usize;
-        let mut unique_count: usize = 0;
-        let mut prev: Option<ObjectId> = None;
-        for &(id, _, _) in &entries {
-            if prev != Some(id) {
-                unique_count += 1;
-                prev = Some(id);
-            }
+        let high = self.overflow.split_off(&ObjectId(DENSE_LIMIT));
+        let staged = std::mem::replace(&mut self.overflow, high);
+        if self.dense_len != self.slots.len() {
+            self.compact();
         }
-        self.index_of.clear();
-        self.index_of.resize(max_id + 1, ABSENT);
-        self.keys.clear();
-        self.slots.clear();
-        self.keys.reserve(unique_count);
-        self.slots.reserve(unique_count);
-        let mut iter = entries.into_iter().peekable();
-        while let Some((id, _seq, obj)) = iter.next() {
-            // Keep only the last arrival (highest seq) for duplicate keys.
-            if iter.peek().is_some_and(|&(next_id, _, _)| next_id == id) {
-                continue;
+        let mut read = self.dense_len;
+        self.dense_len += staged.len();
+        self.keys.resize(self.dense_len, ObjectId(0));
+        self.slots.resize_with(self.dense_len, || None);
+        let mut write = self.dense_len;
+        for (id, value) in staged.into_iter().rev() {
+            while read > 0 && self.keys[read - 1] > id {
+                read -= 1;
+                write -= 1;
+                let key = self.keys[read];
+                self.keys[write] = key;
+                self.slots[write] = self.slots[read].take();
+                self.index_of[key.0 as usize] = write as u32;
             }
-            let slot = self.slots.len();
-            self.keys.push(id);
-            self.slots.push(Some(obj));
-            self.index_of[id.0 as usize] = slot as u32;
+            write -= 1;
+            self.keys[write] = id;
+            self.slots[write] = Some(value);
+            self.index_of[id.0 as usize] = write as u32;
         }
-        self.dense_len = self.slots.len();
-        debug_assert_eq!(self.dense_len, unique_count);
+        debug_assert_eq!(write, read);
         self.fill_live_bits(self.dense_len);
+    }
+
+    /// Ordered sources append directly. Unsorted entries use the same
+    /// distinct-key staging as individual inserts, with one merge at the end.
+    fn extend_results<E>(
+        &mut self,
+        entries: impl Iterator<Item = Result<(ObjectId, Object), E>>,
+        hint: usize,
+    ) -> Result<(), E> {
+        let mut reserve = hint.min(MAX_PREALLOC);
+        for entry in entries {
+            let (id, value) = entry?;
+            if reserve > 0 && id.0 < DENSE_LIMIT {
+                self.reserve_dense(reserve);
+                reserve = 0;
+            }
+            self.insert(id, value);
+        }
+        self.merge_staged();
+        Ok(())
     }
 }
 
@@ -553,37 +531,10 @@ impl<'de> Deserialize<'de> for ObjectStore {
             where
                 A: MapAccess<'de>,
             {
-                let prealloc = access.size_hint().unwrap_or(0).min(MAX_PREALLOC);
                 let mut store = ObjectStore::new();
-                let mut reserved_dense = false;
-                while let Some((k, v)) = access.next_entry::<ObjectId, Object>()? {
-                    if k.0 >= DENSE_LIMIT {
-                        store.overflow.insert(k, v);
-                    } else if store.keys.last().is_none_or(|&last| last < k) {
-                        if !reserved_dense {
-                            if prealloc > 0 {
-                                store.reserve_dense(prealloc);
-                            }
-                            reserved_dense = true;
-                        }
-                        store.push_dense_monotonic(k, v);
-                    } else {
-                        let mut entries = store.drain_dense_to_entries();
-                        let mut seq = entries.len();
-                        entries.push((k, seq, v));
-                        seq += 1;
-                        while let Some((rk, rv)) = access.next_entry::<ObjectId, Object>()? {
-                            if rk.0 >= DENSE_LIMIT {
-                                store.overflow.insert(rk, rv);
-                            } else {
-                                entries.push((rk, seq, rv));
-                                seq += 1;
-                            }
-                        }
-                        store.finish_dense_from_entries(entries);
-                        return Ok(store);
-                    }
-                }
+                let hint = access.size_hint().unwrap_or(0);
+                let entries = std::iter::from_fn(|| access.next_entry().transpose());
+                store.extend_results(entries, hint)?;
                 Ok(store)
             }
         }
@@ -594,52 +545,18 @@ impl<'de> Deserialize<'de> for ObjectStore {
 
 impl FromIterator<(ObjectId, Object)> for ObjectStore {
     fn from_iter<T: IntoIterator<Item = (ObjectId, Object)>>(iter: T) -> Self {
-        let mut iter = iter.into_iter();
-        let (lower, _) = iter.size_hint();
-        let prealloc = lower.min(MAX_PREALLOC);
         let mut store = Self::new();
-        let mut reserved_dense = false;
-        let mut out_of_order = None;
-        for (k, v) in iter.by_ref() {
-            if k.0 >= DENSE_LIMIT {
-                store.overflow.insert(k, v);
-            } else if store.keys.last().is_none_or(|&last| last < k) {
-                if !reserved_dense {
-                    if prealloc > 0 {
-                        store.reserve_dense(prealloc);
-                    }
-                    reserved_dense = true;
-                }
-                store.push_dense_monotonic(k, v);
-            } else {
-                out_of_order = Some((k, v));
-                break;
-            }
-        }
-        if let Some((k, v)) = out_of_order {
-            let mut entries = store.drain_dense_to_entries();
-            let mut seq = entries.len();
-            entries.push((k, seq, v));
-            seq += 1;
-            for (rk, rv) in iter {
-                if rk.0 >= DENSE_LIMIT {
-                    store.overflow.insert(rk, rv);
-                } else {
-                    entries.push((rk, seq, rv));
-                    seq += 1;
-                }
-            }
-            store.finish_dense_from_entries(entries);
-        }
+        store.extend(iter);
         store
     }
 }
 
 impl Extend<(ObjectId, Object)> for ObjectStore {
     fn extend<T: IntoIterator<Item = (ObjectId, Object)>>(&mut self, iter: T) {
-        for (k, v) in iter {
-            self.insert(k, v);
-        }
+        let iter = iter.into_iter();
+        let hint = iter.size_hint().0;
+        self.extend_results(iter.map(Ok::<_, std::convert::Infallible>), hint)
+            .expect("an infallible iterator");
     }
 }
 
@@ -665,7 +582,8 @@ impl IntoIterator for ObjectStore {
     type Item = (ObjectId, Object);
     type IntoIter = IntoIter;
 
-    fn into_iter(self) -> Self::IntoIter {
+    fn into_iter(mut self) -> Self::IntoIter {
+        self.merge_staged();
         let remaining = self.len();
         IntoIter {
             dense: self.keys.into_iter().zip(self.slots),
@@ -722,7 +640,7 @@ impl<'a> BitIter<'a> {
     }
 
     #[inline]
-    fn next_front(&mut self) -> Option<usize> {
+    fn peek_front(&mut self) -> Option<usize> {
         if self.lo_word > self.hi_word {
             return None;
         }
@@ -738,41 +656,49 @@ impl<'a> BitIter<'a> {
                 self.live_bits[self.lo_word]
             };
         }
-        let tz = self.front_word.trailing_zeros() as usize;
+        Some((self.lo_word << WORD_SHIFT) | self.front_word.trailing_zeros() as usize)
+    }
+
+    #[inline]
+    fn next_front(&mut self) -> Option<usize> {
+        let idx = self.peek_front()?;
         self.front_word &= self.front_word - 1;
-        Some((self.lo_word << WORD_SHIFT) | tz)
+        Some(idx)
+    }
+
+    #[inline]
+    fn peek_back(&mut self) -> Option<usize> {
+        if self.lo_word > self.hi_word {
+            return None;
+        }
+        while self.lo_word < self.hi_word && self.back_word == 0 {
+            self.hi_word -= 1;
+            if self.hi_word > self.lo_word {
+                self.back_word = self.live_bits[self.hi_word];
+            }
+        }
+        let word = if self.lo_word == self.hi_word {
+            self.front_word
+        } else {
+            self.back_word
+        };
+        if word == 0 {
+            self.lo_word = self.hi_word + 1;
+            return None;
+        }
+        Some((self.hi_word << WORD_SHIFT) | (WORD_MASK - word.leading_zeros() as usize))
     }
 
     #[inline]
     fn next_back(&mut self) -> Option<usize> {
-        if self.lo_word > self.hi_word {
-            return None;
-        }
-        if self.lo_word == self.hi_word {
-            if self.front_word == 0 {
-                self.lo_word = self.hi_word + 1;
-                return None;
-            }
-            let bit = WORD_MASK - self.front_word.leading_zeros() as usize;
-            self.front_word &= !(1u64 << bit);
-            return Some((self.lo_word << WORD_SHIFT) | bit);
-        }
-        while self.back_word == 0 {
-            self.hi_word -= 1;
-            if self.lo_word == self.hi_word {
-                if self.front_word == 0 {
-                    self.lo_word = self.hi_word + 1;
-                    return None;
-                }
-                let bit = WORD_MASK - self.front_word.leading_zeros() as usize;
-                self.front_word &= !(1u64 << bit);
-                return Some((self.lo_word << WORD_SHIFT) | bit);
-            }
-            self.back_word = self.live_bits[self.hi_word];
-        }
-        let bit = WORD_MASK - self.back_word.leading_zeros() as usize;
-        self.back_word &= !(1u64 << bit);
-        Some((self.hi_word << WORD_SHIFT) | bit)
+        let idx = self.peek_back()?;
+        let word = if self.lo_word == self.hi_word {
+            &mut self.front_word
+        } else {
+            &mut self.back_word
+        };
+        *word &= !(1u64 << (idx & WORD_MASK));
+        Some(idx)
     }
 }
 
@@ -780,11 +706,8 @@ impl<'a> BitIter<'a> {
 /// ascending [`ObjectId`] order.
 #[derive(Clone)]
 pub struct Iter<'a> {
-    keys: &'a [ObjectId],
-    slots: &'a [Option<Object>],
-    bits: BitIter<'a>,
+    inner: Range<'a>,
     remaining: usize,
-    overflow: std::collections::btree_map::Iter<'a, ObjectId, Object>,
 }
 
 impl<'a> Iterator for Iter<'a> {
@@ -792,11 +715,7 @@ impl<'a> Iterator for Iter<'a> {
 
     #[inline]
     fn next(&mut self) -> Option<Self::Item> {
-        if let Some(idx) = self.bits.next_front() {
-            self.remaining -= 1;
-            return Some((&self.keys[idx], self.slots[idx].as_ref()?));
-        }
-        let item = self.overflow.next()?;
+        let item = self.inner.next()?;
         self.remaining -= 1;
         Some(item)
     }
@@ -810,13 +729,9 @@ impl<'a> Iterator for Iter<'a> {
 impl DoubleEndedIterator for Iter<'_> {
     #[inline]
     fn next_back(&mut self) -> Option<Self::Item> {
-        if let Some(item) = self.overflow.next_back() {
-            self.remaining -= 1;
-            return Some(item);
-        }
-        let idx = self.bits.next_back()?;
+        let item = self.inner.next_back()?;
         self.remaining -= 1;
-        Some((&self.keys[idx], self.slots[idx].as_ref()?))
+        Some(item)
     }
 }
 
@@ -884,10 +799,7 @@ impl FusedIterator for IterMut<'_> {}
 /// Iterator over `&ObjectId` keys of an [`ObjectStore`] in ascending order.
 #[derive(Clone)]
 pub struct Keys<'a> {
-    keys: &'a [ObjectId],
-    bits: BitIter<'a>,
-    remaining: usize,
-    overflow: std::collections::btree_map::Keys<'a, ObjectId, Object>,
+    inner: Iter<'a>,
 }
 
 impl<'a> Iterator for Keys<'a> {
@@ -895,31 +807,19 @@ impl<'a> Iterator for Keys<'a> {
 
     #[inline]
     fn next(&mut self) -> Option<Self::Item> {
-        if let Some(idx) = self.bits.next_front() {
-            self.remaining -= 1;
-            return Some(&self.keys[idx]);
-        }
-        let item = self.overflow.next()?;
-        self.remaining -= 1;
-        Some(item)
+        self.inner.next().map(|(k, _)| k)
     }
 
     #[inline]
     fn size_hint(&self) -> (usize, Option<usize>) {
-        (self.remaining, Some(self.remaining))
+        self.inner.size_hint()
     }
 }
 
 impl DoubleEndedIterator for Keys<'_> {
     #[inline]
     fn next_back(&mut self) -> Option<Self::Item> {
-        if let Some(item) = self.overflow.next_back() {
-            self.remaining -= 1;
-            return Some(item);
-        }
-        let idx = self.bits.next_back()?;
-        self.remaining -= 1;
-        Some(&self.keys[idx])
+        self.inner.next_back().map(|(k, _)| k)
     }
 }
 
@@ -930,10 +830,7 @@ impl FusedIterator for Keys<'_> {}
 /// [`ObjectId`] order.
 #[derive(Clone)]
 pub struct Values<'a> {
-    slots: &'a [Option<Object>],
-    bits: BitIter<'a>,
-    remaining: usize,
-    overflow: std::collections::btree_map::Values<'a, ObjectId, Object>,
+    inner: Iter<'a>,
 }
 
 impl<'a> Iterator for Values<'a> {
@@ -941,31 +838,19 @@ impl<'a> Iterator for Values<'a> {
 
     #[inline]
     fn next(&mut self) -> Option<Self::Item> {
-        if let Some(idx) = self.bits.next_front() {
-            self.remaining -= 1;
-            return self.slots[idx].as_ref();
-        }
-        let item = self.overflow.next()?;
-        self.remaining -= 1;
-        Some(item)
+        self.inner.next().map(|(_, v)| v)
     }
 
     #[inline]
     fn size_hint(&self) -> (usize, Option<usize>) {
-        (self.remaining, Some(self.remaining))
+        self.inner.size_hint()
     }
 }
 
 impl DoubleEndedIterator for Values<'_> {
     #[inline]
     fn next_back(&mut self) -> Option<Self::Item> {
-        if let Some(item) = self.overflow.next_back() {
-            self.remaining -= 1;
-            return Some(item);
-        }
-        let idx = self.bits.next_back()?;
-        self.remaining -= 1;
-        self.slots[idx].as_ref()
+        self.inner.next_back().map(|(_, v)| v)
     }
 }
 
@@ -1009,6 +894,7 @@ pub struct Range<'a> {
     keys: &'a [ObjectId],
     slots: &'a [Option<Object>],
     bits: BitIter<'a>,
+    interleaved: bool,
     overflow: std::collections::btree_map::Range<'a, ObjectId, Object>,
 }
 
@@ -1017,6 +903,17 @@ impl<'a> Iterator for Range<'a> {
 
     #[inline]
     fn next(&mut self) -> Option<Self::Item> {
+        // The usual case is a pure concatenation. For staged IDs peek at
+        // the map cursor (cloning a Range never clones an object).
+        if self.interleaved
+            && let Some((id, _)) = self.overflow.clone().next()
+            && self
+                .bits
+                .peek_front()
+                .is_none_or(|idx| *id < self.keys[idx])
+        {
+            return self.overflow.next();
+        }
         if let Some(idx) = self.bits.next_front() {
             return Some((&self.keys[idx], self.slots[idx].as_ref()?));
         }
@@ -1027,7 +924,12 @@ impl<'a> Iterator for Range<'a> {
 impl DoubleEndedIterator for Range<'_> {
     #[inline]
     fn next_back(&mut self) -> Option<Self::Item> {
-        if let Some(item) = self.overflow.next_back() {
+        if (!self.interleaved
+            || self.overflow.clone().next_back().is_some_and(|(id, _)| {
+                self.bits.peek_back().is_none_or(|idx| *id > self.keys[idx])
+            }))
+            && let Some(item) = self.overflow.next_back()
+        {
             return Some(item);
         }
         let idx = self.bits.next_back()?;
@@ -1106,6 +1008,20 @@ mod tests {
         o
     }
 
+    fn assert_lookups(
+        store: &mut ObjectStore,
+        map: &BTreeMap<ObjectId, Object>,
+        ids: impl IntoIterator<Item = u32>,
+    ) {
+        assert_eq!(store.len(), map.len());
+        for id in ids.into_iter().map(ObjectId) {
+            assert_eq!(store.contains_key(&id), map.contains_key(&id), "{id:?}");
+            assert_eq!(store.get(&id), map.get(&id), "{id:?}");
+            assert_eq!(store.get_mut(&id).as_deref(), map.get(&id), "{id:?}");
+        }
+        assert!(store.iter().eq(map.iter()));
+    }
+
     #[test]
     fn btreemap_parity_across_inserts_removes_compaction_and_overflow() {
         let template = sample_object(ObjectId(0));
@@ -1142,7 +1058,12 @@ mod tests {
         for i in (1..=350u32).filter(|x| !x.is_multiple_of(3)) {
             assert_eq!(store.remove(&ObjectId(i)), map.remove(&ObjectId(i)));
         }
-        assert_eq!(store.len(), map.len());
+        assert!(store.slots.len() < 400);
+        assert_lookups(&mut store, &map, 1..=400);
+        let moved = ObjectId(399);
+        assert_ne!(store.index_of[moved.0 as usize], 398);
+        store.get_mut(&moved).unwrap().health += 1;
+        map.get_mut(&moved).unwrap().health += 1;
         assert!(store.iter().eq(map.iter()));
         assert!(store.keys().eq(map.keys()));
         assert!(store.values().eq(map.values()));
@@ -1153,20 +1074,24 @@ mod tests {
                 store.insert(ObjectId(i), make(i)),
                 map.insert(ObjectId(i), make(i))
             );
+            assert_lookups(&mut store, &map, 1..=400);
         }
         // Remove and immediately re-insert (lift.rs / leftover.rs pattern).
         let removed = store.remove(&ObjectId(200)).unwrap();
         map.remove(&ObjectId(200));
         assert!(store.insert(ObjectId(200), removed.clone()).is_none());
         map.insert(ObjectId(200), removed);
+        assert_lookups(&mut store, &map, 1..=400);
 
         // Overflow IDs (>= DENSE_LIMIT).
-        for i in [DENSE_LIMIT, DENSE_LIMIT + 7, u32::MAX - 1] {
+        let overflow = [DENSE_LIMIT, DENSE_LIMIT + 7, u32::MAX - 1];
+        for i in overflow {
             assert_eq!(
                 store.insert(ObjectId(i), make(i)),
                 map.insert(ObjectId(i), make(i))
             );
         }
+        assert_lookups(&mut store, &map, (1..=400).chain(overflow));
 
         // Exact parity on all iterators (forward, reverse, interleaved double-ended), range queries, values_mut, iter_mut, and serde bytes!
         assert_eq!(store.len(), map.len());
@@ -1285,8 +1210,7 @@ mod tests {
         // retain parity.
         store.retain(|k, _| k.0.is_multiple_of(2));
         map.retain(|k, _| k.0.is_multiple_of(2));
-        assert_eq!(store.len(), map.len());
-        assert!(store.iter().eq(map.iter()));
+        assert_lookups(&mut store, &map, (1..=400).chain(overflow));
 
         // IntoIterator parity.
         let store_vec: Vec<_> = store.into_iter().collect();
@@ -1775,6 +1699,93 @@ mod tests {
         .collect();
         assert_eq!(from_ov.len(), 2);
         assert_eq!(from_ov.slots.capacity(), 0);
+    }
+
+    #[test]
+    fn duplicate_heavy_inputs_stage_one_object_per_distinct_key() {
+        let template = sample_object(ObjectId(0));
+        let entries = (0..4096).map(|health| {
+            let mut object = template.clone();
+            object.id = ObjectId([10, 4, DENSE_LIMIT][health as usize % 3]);
+            object.health = health;
+            (object.id, object)
+        });
+        let mut staged = ObjectStore::new();
+        for (id, object) in entries.clone() {
+            staged.insert(id, object);
+            assert_eq!(staged.slots.len(), 1);
+            assert!(staged.overflow.len() <= 2);
+        }
+        let entries: Vec<_> = entries.collect();
+        let bytes = postcard::to_allocvec(&RawMap(&entries)).unwrap();
+        let decoded: ObjectStore = postcard::from_bytes(&bytes).unwrap();
+        let collected: ObjectStore = entries.iter().cloned().collect();
+        let map: BTreeMap<_, _> = entries.into_iter().collect();
+        for store in [decoded, collected] {
+            assert!(store.iter().eq(map.iter()));
+            assert_eq!(store.slots.len(), 2);
+            assert!(store.slots.capacity() <= MAX_PREALLOC);
+            assert_eq!(store.overflow.len(), 1);
+        }
+    }
+
+    // spec: S-0203 claim 13 (temporary restoration of older keys in creation order)
+    #[test]
+    fn post_compaction_restorations_do_not_shift_survivors_and_extend_merges_once() {
+        let template = sample_object(ObjectId(0));
+        let make = |n: u32| {
+            let mut o = template.clone();
+            o.id = ObjectId(n);
+            (o.id, o)
+        };
+        let mut store: ObjectStore = (0..1024).map(make).collect();
+        let mut map: BTreeMap<_, _> = (0..1024).map(make).collect();
+        store.retain(|id, _| id.0 % 4 == 3);
+        map.retain(|id, _| id.0 % 4 == 3);
+        assert_lookups(&mut store, &map, 0..1024);
+        assert_eq!(store.slots.len(), 256);
+        let survivors = store.keys.clone();
+        for n in (0..1024).filter(|n| n % 4 != 3) {
+            let (id, object) = make(n);
+            assert!(store.insert(id, object).is_none());
+            assert_eq!(store.index_of[n as usize], STAGED);
+            assert_eq!(store.get(&id).unwrap().id, id);
+            assert_eq!(store.remove(&id).unwrap().id, id);
+            assert!(store.overflow.is_empty());
+        }
+        assert_eq!(store.keys, survivors);
+        assert_lookups(&mut store, &map, 0..1024);
+
+        // A mixture of holes, staged and overflow IDs exercises both ends
+        // of a range before mutation or bulk insertion folds the keys in.
+        for n in [0, 10, 318, 1000, DENSE_LIMIT, u32::MAX] {
+            let (k, v) = make(n);
+            store.insert(k, v.clone());
+            map.insert(k, v);
+        }
+        store.remove(&ObjectId(499));
+        map.remove(&ObjectId(499));
+        let all_ids = || (0..1024).chain([DENSE_LIMIT, u32::MAX]);
+        assert_lookups(&mut store, &map, all_ids());
+        let pattern = &[false, true, true, false];
+        assert_interleaved_exact_eq(store.iter(), map.iter(), pattern);
+        assert_interleaved_exact_eq(store.keys(), map.keys(), pattern);
+        assert_interleaved_exact_eq(store.values(), map.values(), pattern);
+        let bounds = ObjectId(10)..=ObjectId(1000);
+        assert_interleaved_eq(store.range(bounds.clone()), map.range(bounds), pattern);
+        assert_eq!(
+            postcard::to_allocvec(&store).unwrap(),
+            postcard::to_allocvec(&map).unwrap()
+        );
+        assert_interleaved_exact_eq(store.clone().into_iter(), map.clone().into_iter(), pattern);
+        let mut retained = store.clone();
+        retained.retain(|_, _| true);
+        assert_lookups(&mut retained, &map, all_ids());
+        store.extend((0..1024).rev().map(make));
+        map.extend((0..1024).rev().map(make));
+        assert!(!store.has_staged());
+        assert_eq!(store.slots.len(), 1024);
+        assert_lookups(&mut store, &map, all_ids());
     }
 
     #[test]

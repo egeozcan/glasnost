@@ -563,7 +563,6 @@ impl Presence {
         let mut secrets = BTreeSet::new();
         let mut factories = Vec::new();
         let mut qualifies_kind = [false; KIND_COUNT];
-        let buildings = &w.rules().buildings;
         for o in w.objects.values() {
             if o.owner != Some(house) {
                 continue;
@@ -578,14 +577,9 @@ impl Presence {
                 if let Some(s) = o.econ.secret {
                     secrets.insert(s);
                 }
-                if !being_sold(o)
-                    && !queued_to_be_sold(o)
-                    && let Some(fk) = buildings.get(o.type_index as usize).and_then(|x| x.factory)
-                {
+                if let Some((kind, qualifies)) = factory_status(w, o) {
                     factories.push(o.id);
-                    if o.health > 0 && !o.econ.building.switched_off {
-                        qualifies_kind[kind_index(fk.kind())] = true;
-                    }
+                    qualifies_kind[kind_index(kind)] |= qualifies;
                 }
             }
         }
@@ -998,23 +992,21 @@ fn factory_condition_in(w: &World, house: HouseId, t: TypeRef, p: Option<&Presen
 // nocite: design: perf (four FactoryKind variants)
 const FACTORY_KIND_COUNT: usize = 4;
 
-/// The kind building `b` qualifies as a factory for (S-0407 Terms), if any,
-/// whoever owns it.
-fn qualifies_any_kind(w: &World, b: &Object) -> Option<Kind> {
-    if b.kind != Kind::Building
-        || !b.on_map
-        || b.health <= 0
-        || b.econ.building.switched_off
-        || being_sold(b)
-        || queued_to_be_sold(b)
-    {
+/// The factory kind to consider for `could_make`, and whether this building
+/// also qualifies for admission of new types of that kind.
+fn factory_status(w: &World, b: &Object) -> Option<(Kind, bool)> {
+    // spec: S-0407 Terms and claim 1 (b) (on the map, neither selling nor queued to sell)
+    if b.kind != Kind::Building || !b.on_map || being_sold(b) || queued_to_be_sold(b) {
         return None;
     }
-    w.rules()
+    let kind = w
+        .rules()
         .buildings
-        .get(b.type_index as usize)
-        .and_then(|x| x.factory)
-        .map(|f| f.kind())
+        .get(b.type_index as usize)?
+        .factory?
+        .kind();
+    // spec: S-0407 Terms and claim 1 (c) (a qualifying factory must also be alive and switched on)
+    Some((kind, b.health > 0 && !b.econ.building.switched_off))
 }
 
 /// The admission ranks of all kinds at a recheck (S-0407 claim 17): for
@@ -1031,7 +1023,7 @@ fn admission_ranks(w: &World, house: HouseId) -> [usize; KIND_COUNT] {
         if b.owner != Some(house) {
             continue;
         }
-        if let Some(kind) = qualifies_any_kind(w, b) {
+        if let Some((kind, true)) = factory_status(w, b) {
             let slot = &mut ranks[kind_index(kind)];
             if *slot == usize::MAX {
                 *slot = pos;
@@ -1043,6 +1035,47 @@ fn admission_ranks(w: &World, house: HouseId) -> [usize; KIND_COUNT] {
         }
     }
     ranks
+}
+
+// spec: S-0407 Terms and claims 1 and 17 (presence and admission order use
+// the same qualifying factories, distinct from those considered for could make)
+#[test]
+fn factory_presence_and_rank_agree_on_eligibility() {
+    use crate::testkit;
+    let mut r = testkit::combat_ruleset();
+    r.sim.buildings.get_mut("TOWER").unwrap().factory = Some("infantry".into());
+    let mut w = testkit::game_with(&r, testkit::SIZE, 1);
+    let house = HouseId(0);
+    let id = testkit::spawn(
+        &mut w,
+        Kind::Building,
+        "TOWER",
+        0,
+        testkit::mid(testkit::SIZE, 0, 0),
+        0,
+    );
+    let check = |w: &World, candidate: bool, qualifies: bool| {
+        let p = Presence::of(w, house);
+        let i = kind_index(Kind::Infantry);
+        assert_eq!(p.factories.contains(&id), candidate);
+        assert_eq!(p.qualifies_kind[i], qualifies);
+        assert_eq!(
+            admission_ranks(w, house)[i],
+            if qualifies { 0 } else { usize::MAX }
+        );
+    };
+    check(&w, true, true);
+    w.obj_mut(id).unwrap().econ.building.switched_off = true;
+    check(&w, true, false);
+    w.obj_mut(id).unwrap().econ.building.switched_off = false;
+    w.obj_mut(id).unwrap().health = 0;
+    check(&w, true, false);
+    w.obj_mut(id).unwrap().health = 1;
+    w.obj_mut(id).unwrap().beh.queued = Some(Behaviour::Selling);
+    check(&w, false, false);
+    w.obj_mut(id).unwrap().beh.queued = None;
+    w.obj_mut(id).unwrap().on_map = false;
+    check(&w, false, false);
 }
 
 /// Items per sidebar tab (S-0004 claim 11 and Constants). The simulation
