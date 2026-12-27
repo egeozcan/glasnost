@@ -135,8 +135,47 @@ pub(crate) fn none(w: &World, h: Held) -> bool {
 mod tests {
     use super::*;
     use crate::air::AirState;
+    use crate::structures::grinder;
     use crate::testkit;
     use crate::world::Target;
+
+    // spec: S-0601 claim 8 and S-0603 claims 14 and 15 (a newly queued
+    // entrant loses its destination when the recycler leaves the game)
+    #[test]
+    fn grinder_fate_forgets_active_census_before_recycler_removal() {
+        let mut rules = testkit::combat_ruleset();
+        rules.sim.buildings.get_mut("TOWER").unwrap().grinding = Some(true);
+        let mut w = testkit::game_with_non_players(&rules, testkit::SIZE, 1);
+        // nocite: the neutral house in this synthetic game
+        let owner = 2;
+        let unit = testkit::spawn(
+            &mut w,
+            Kind::Infantry,
+            "WALKER",
+            owner,
+            testkit::cell(0, 0),
+            0,
+        );
+        let building = testkit::spawn(
+            &mut w,
+            Kind::Building,
+            "TOWER",
+            owner,
+            testkit::cell(1, 1),
+            0,
+        );
+
+        w.census = Some(Census::default());
+        assert!(none(&w, Held::Eaten));
+        assert!(grinder::grinder_fate(&mut w, unit));
+        assert!(w.census.is_none());
+        let entrant = w.obj(unit).unwrap();
+        assert_eq!(entrant.beh.queued, Some(Behaviour::Eaten));
+        assert_eq!(entrant.dest, Some(Target::Object(building)));
+
+        grinder::removing(&mut w, building);
+        assert_eq!(w.obj(unit).unwrap().dest, None);
+    }
 
     // spec: S-0215 claim 10 (revert restores a suspended behaviour), S-0309 claim 27 (dropping a held target reverts an override), S-0603 claim 15 (a recycling building leaving the game clears its entrants' destination)
     #[test]

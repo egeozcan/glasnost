@@ -1604,3 +1604,55 @@ pub fn assign_secret_labs(w: &mut World) {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testkit;
+
+    // spec: S-0407 claim 16, F3 and S-0205 claim 1 (the signed sum wraps
+    // past the default BuildLimit, and a production item can count only once)
+    #[test]
+    fn maximum_queue_limit_wraps_and_respects_single_counted_item() {
+        let mut rules = testkit::combat_ruleset();
+        rules.globals.quirks.queue_limit_counts_item_twice = false;
+        let factory = rules.sim.buildings.get_mut("TOWER").unwrap();
+        factory.factory = Some("infantry".into());
+        factory.owner = Some(vec!["Alphaland".into()]);
+        rules.sim.infantry.get_mut("WALKER").unwrap().owner = factory.owner.clone();
+        let mut w = testkit::game_with(&rules, testkit::SIZE, 1);
+        let house = HouseId(0);
+        let unit = testkit::spawn(
+            &mut w,
+            Kind::Infantry,
+            "WALKER",
+            house.0,
+            testkit::cell(0, 0),
+            0,
+        );
+        let t = type_of(w.obj(unit).unwrap());
+        assert_eq!(tt(&w, t).unwrap().limit, i32::MAX);
+        let check_boundary = |w: &World| {
+            assert!(!queue_refused(w, house, t, i32::MAX - 2));
+            assert!(queue_refused(w, house, t, i32::MAX - 1));
+            assert!(!queue_refused(w, house, t, i32::MAX));
+        };
+        assert_eq!(owned_count(&w, house, t), 1);
+        assert!(!in_production(&w, house, t));
+        check_boundary(&w);
+
+        testkit::spawn(
+            &mut w,
+            Kind::Building,
+            "TOWER",
+            house.0,
+            testkit::cell(1, 1),
+            0,
+        );
+        crate::econ::production::build(&mut w, house, t);
+        assert!(in_production(&w, house, t));
+        assert_eq!(owned_count(&w, house, t), 2);
+        // The new object is already included in the line's copies.
+        check_boundary(&w);
+    }
+}

@@ -689,9 +689,9 @@ fn destroy_all(w: &mut World, h: HouseId) {
     let skip_quirk = w.rules().quirks.defeat_cancellation_skip;
     let mut place: Option<ObjectId> = None;
     let mut skip: usize = 0;
-    loop {
-        let from = place.map_or(ObjectId(0), |p| ObjectId(p.0 + 1));
-        let (left, next) = sweep_candidates(w, from);
+    // spec: S-0414 claim 15 (creation order ends at the last representable ID)
+    while let Some(from) = place.map_or(Some(0), |p| p.0.checked_add(1)) {
+        let (left, next) = sweep_candidates(w, ObjectId(from));
         if let Some(l) = left
             && next.is_none()
         {
@@ -895,6 +895,30 @@ fn drop_allied_targets(w: &mut World, house: HouseId) {
 mod tests {
     use super::*;
     use crate::testkit;
+
+    // spec: S-0414 claims 5 and 15 and S-0203 claim 13 (c), (g) and (h)
+    // (the last place can hold another house's survivor or a leftover vehicle)
+    #[test]
+    fn sweep_ends_after_maximum_live_or_leftover_id() {
+        let mut w = testkit::game_with(&testkit::ruleset(), testkit::SIZE, 1);
+        let owner = HouseId(1);
+        let cart = w.rules().index_of(Kind::Vehicle, "CART").unwrap();
+        let id = crate::objects::create(&mut w, Kind::Vehicle, cart, Some(owner));
+        let mut vehicle = w.objects.remove(&id).unwrap();
+        let last = ObjectId(u32::MAX);
+        vehicle.id = last;
+        let health = vehicle.health;
+        assert!(health > 0);
+        w.objects.insert(last, vehicle);
+
+        destroy_all(&mut w, HouseId(0));
+        assert_eq!(w.obj(last).unwrap().health, health);
+
+        let vehicle = w.objects.remove(&last).unwrap();
+        crate::leftover::keep(&mut w, vehicle);
+        destroy_all(&mut w, owner);
+        assert_eq!(crate::leftover::object(&w, last).unwrap().health, 0);
+    }
 
     // spec: S-0203 claim 13 (h) and S-0414 claim 15 (each leftover holds
     // its place in creation order, including a consecutive removed prefix)
