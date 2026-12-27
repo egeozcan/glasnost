@@ -556,8 +556,8 @@ fn factory_slot(kind: Kind, naval: bool) -> Option<usize> {
     }
 }
 
-/// Per-house production & factory summary computed in one pass over
-/// `w.objects` and `w.econ.lines` so [`model`] evaluates S-0411 claim 3
+/// Per-house production & factory summary computed in at most one pass
+/// over `w.objects` and `w.econ.lines` so [`model`] evaluates S-0411 claim 3
 /// darkening, S-0411 claim 8 icon states, and S-0411 claim 7 queue counts
 /// without scanning all world objects for every cameo.
 struct HouseSidebarSummary<'a> {
@@ -570,8 +570,8 @@ struct HouseSidebarSummary<'a> {
     /// `house`, bucketed by [`factory_slot`], sorted & deduped
     /// (S-0404 Terms, S-0407 claim 11).
     factory_owners: [Vec<u32>; 5], // spec: S-0404 Terms (five factory-kind/naval buckets)
-    /// Owned counts (on-map or off-map) for finite positive-limit types
-    /// shown on the active tab, sorted by `TypeRef` (S-0407 Terms, claim 9).
+    /// Owned counts for finite positive-limit types whose lines do not
+    /// decide darkening, sorted by `TypeRef` (S-0407 Terms, claim 9).
     owned_counts: Vec<(TypeRef, i32)>,
     /// All types currently in production on any line of `house`
     /// (S-0407 claim 9, F2).
@@ -595,76 +595,109 @@ impl<'a> HouseSidebarSummary<'a> {
             }
         }
 
-        let r = w.rules();
-        let mut owned_counts = Vec::new();
-        let mut any_type = false;
-        for &e in shown {
-            if let Entry::Type(t) = e {
-                any_type = true;
-                // spec: S-0407 Terms, claim 9 & F2 (owned count applies to finite L > 0; dont_score and insignificant types are never counted)
-                if let Some(f) = r.econ.tech.of(t)
-                    && f.limit > 0
-                    && f.limit < i32::MAX
-                    && !f.dont_score
-                    && !f.insignificant
-                {
-                    owned_counts.push((t, 0));
-                }
-            }
-        }
-        owned_counts.sort_unstable_by_key(|&(t, _)| t);
-        owned_counts.dedup_by_key(|x| x.0);
-
-        let mut factory_owners: [Vec<u32>; 5] = Default::default();
-        if any_type {
-            let need_counts = !owned_counts.is_empty();
-            for o in w.objects.values() {
-                if o.owner != Some(house) {
-                    continue;
-                }
-                // spec: S-0407 Terms (owned count: objects of the house, on the map or not)
-                if need_counts {
-                    let t = TypeRef {
-                        kind: o.kind,
-                        index: o.type_index,
-                    };
-                    if let Ok(idx) = owned_counts.binary_search_by_key(&t, |&(k, _)| k) {
-                        owned_counts[idx].1 += 1;
-                    }
-                }
-                // spec: S-0411 claim 3, S-0404 Terms, S-0407 Terms (switched-on factory on the map, neither being sold nor queued to be sold)
-                if o.kind == Kind::Building
-                    && o.on_map
-                    && !o.econ.building.switched_off
-                    && !tech::being_sold(o)
-                    && !tech::queued_to_be_sold(o)
-                    && let Some(br) = r.buildings.get(o.type_index as usize)
-                    && let Some(fk) = br.factory
-                    && let Some(slot) = factory_slot(fk.kind(), br.naval)
-                    && let Some(bt) = r.econ.tech.buildings.get(o.type_index as usize)
-                {
-                    factory_owners[slot].extend_from_slice(&bt.owners);
-                }
-            }
-            for owners in &mut factory_owners {
-                owners.sort_unstable();
-                owners.dedup();
-            }
-        }
-
-        Self {
+        let mut summary = Self {
             w,
             house,
             lines,
-            factory_owners,
-            owned_counts,
+            factory_owners: Default::default(),
+            owned_counts: Vec::new(),
             in_production,
+        };
+        // A busy building or defence line settles the entire strip.
+        // A mixed strip needs only the unresolved types' factory kinds.
+        let mut needed = [false; 5];
+        for &e in shown {
+            let Entry::Type(t) = e else { continue };
+            if summary.line_darkened(t).is_some() {
+                continue;
+            }
+            let Some(slot) = summary.item_factory_slot(t) else {
+                continue;
+            };
+            needed[slot] = true;
+            // spec: S-0407 Terms, claim 9 & F2 (owned count applies to finite L > 0; dont_score and insignificant types are never counted)
+            if let Some(f) = w.rules().econ.tech.of(t)
+                && f.limit > 0
+                && f.limit < i32::MAX
+                && !f.dont_score
+                && !f.insignificant
+            {
+                summary.owned_counts.push((t, 0));
+            }
+        }
+        if needed.contains(&true) {
+            summary.collect_objects(needed);
+        }
+        summary
+    }
+
+    fn collect_objects(&mut self, needed: [bool; 5]) {
+        let owned_counts = &mut self.owned_counts;
+        owned_counts.sort_unstable_by_key(|&(t, _)| t);
+        owned_counts.dedup_by_key(|x| x.0);
+
+        let r = self.w.rules();
+        let need_counts = !owned_counts.is_empty();
+        for o in self.w.objects.values() {
+            if o.owner != Some(self.house) {
+                continue;
+            }
+            // spec: S-0407 Terms (owned count: objects of the house, on the map or not)
+            if need_counts {
+                let t = TypeRef {
+                    kind: o.kind,
+                    index: o.type_index,
+                };
+                if let Ok(idx) = owned_counts.binary_search_by_key(&t, |&(k, _)| k) {
+                    owned_counts[idx].1 += 1;
+                }
+            }
+            // spec: S-0411 claim 3, S-0404 Terms, S-0407 Terms (switched-on factory on the map, neither being sold nor queued to be sold)
+            if o.kind == Kind::Building
+                && o.on_map
+                && !o.econ.building.switched_off
+                && !tech::being_sold(o)
+                && !tech::queued_to_be_sold(o)
+                && let Some(br) = r.buildings.get(o.type_index as usize)
+                && let Some(fk) = br.factory
+                && let Some(slot) = factory_slot(fk.kind(), br.naval)
+                && needed[slot]
+                && let Some(bt) = r.econ.tech.buildings.get(o.type_index as usize)
+            {
+                self.factory_owners[slot].extend_from_slice(&bt.owners);
+            }
+        }
+        for owners in &mut self.factory_owners {
+            owners.sort_unstable();
+            owners.dedup();
         }
     }
 
     fn line_of(&self, t: TypeRef) -> Option<&'a Line> {
         let k = production::line_kind(self.w, t)?;
         self.lines[line_slot(k)]
+    }
+
+    // spec: S-0404 Terms (naval factory for a naval vehicle, non-naval for every other item)
+    fn item_factory_slot(&self, t: TypeRef) -> Option<usize> {
+        factory_slot(
+            t.kind,
+            t.kind == Kind::Vehicle && production::naval(self.w, t),
+        )
+    }
+
+    // spec: S-0411 claim 3. An item's own icon stays lit. A busy building
+    // or defence line darkens its other icons. The remaining icons need
+    // factory and build-limit checks.
+    fn line_darkened(&self, t: TypeRef) -> Option<bool> {
+        let line = self.line_of(t)?;
+        if line.item.as_ref()?.t == t {
+            Some(false)
+        } else if matches!(line.kind, LineKind::Building | LineKind::Defence) {
+            Some(true)
+        } else {
+            None
+        }
     }
 
     /// Single-pass equivalent of [`sidebar::icon_state`] (S-0411 claim 8).
@@ -689,17 +722,9 @@ impl<'a> HouseSidebarSummary<'a> {
     }
 
     /// Single-pass equivalent of [`sidebar::darkened`] (S-0411 claim 3).
-    fn darkened(&self, t: TypeRef, has_icon_item: bool) -> bool {
-        // spec: S-0411 claim 3 (the icon holding its own line's item is never darkened)
-        if has_icon_item {
-            return false;
-        }
-        let lk = production::line_kind(self.w, t);
-        // spec: S-0411 claim 3 (a building or defence whose line has an item)
-        if matches!(lk, Some(LineKind::Building | LineKind::Defence))
-            && lk.is_some_and(|k| self.lines[line_slot(k)].is_some_and(|l| l.item.is_some()))
-        {
-            return true;
+    fn darkened(&self, t: TypeRef) -> bool {
+        if let Some(darkened) = self.line_darkened(t) {
+            return darkened;
         }
         let r = self.w.rules();
         let Some(f) = r.econ.tech.of(t) else {
@@ -734,9 +759,7 @@ impl<'a> HouseSidebarSummary<'a> {
         if !allowed {
             return true;
         }
-        // spec: S-0404 Terms (naval factory for a naval vehicle, non-naval for every other item)
-        let naval_item = t.kind == Kind::Vehicle && production::naval(self.w, t);
-        let Some(slot) = factory_slot(t.kind, naval_item) else {
+        let Some(slot) = self.item_factory_slot(t) else {
             return true;
         };
         let owners = &self.factory_owners[slot];
@@ -787,7 +810,7 @@ pub fn model(
                     entry: e,
                     name: name(t),
                     price: production::price(w, house, t),
-                    darkened: summary.darkened(t, state.is_some()),
+                    darkened: summary.darkened(t),
                     stage: state.map(|s| s.stage),
                     ready: state.is_some_and(|s| s.ready),
                     on_hold: state.is_some_and(|s| s.on_hold),
@@ -3651,15 +3674,8 @@ mod tests {
         }
     }
 
-    // spec: S-0411 claims 3, 7 and 8 (darkening, queue counts, icon state), S-0404 Terms and
-    // claim 1 (production lines and factory could-make rules), S-0407 Terms, claims 9 and 11
-    // and F2 (build limits, production exception, dont_score/insignificant exclusion, owner
-    // countries)
-    #[test]
-    fn single_pass_darkened_matches_sidebar_darkened() {
+    fn sidebar_rules() -> glasnost_rules::schema::Ruleset {
         use glasnost_rules::sim::{BuildingType, UnitType};
-        use glasnost_sim::econ::production::{Item, Line};
-        use glasnost_sim::rules::Behaviour;
         use glasnost_sim::testkit;
 
         let mut rs = testkit::ruleset();
@@ -3768,7 +3784,95 @@ mod tests {
             "INF2".into(),
             mk_u(false, &["Betaland"], None, false, false),
         );
+        rs
+    }
 
+    // spec: S-0411 claims 3 and 8. The busy line determines every
+    // building or defence icon, even when the item is on hold.
+    #[test]
+    fn busy_sidebar_strip_skips_factory_owners_and_counts() {
+        use glasnost_sim::testkit;
+
+        for defence in [false, true] {
+            let mut rs = sidebar_rules();
+            for name in ["BLD1", "BLD2"] {
+                let b = rs.sim.buildings.get_mut(name).unwrap();
+                b.defense = Some(defence);
+                b.owner = Some(vec!["Alphaland".into()]);
+                b.econ.build_limit = Some(1);
+            }
+            let mut w = testkit::game_with(&rs, 24, 2);
+            let h = HouseId(0);
+            testkit::spawn(&mut w, Kind::Building, "YARD", 0, testkit::mid(24, 0, 0), 0);
+            let [item, other] = ["BLD1", "BLD2"].map(|name| TypeRef {
+                kind: Kind::Building,
+                index: w.rules().index_of(Kind::Building, name).unwrap(),
+            });
+            assert!(!sidebar::darkened(&w, h, other));
+            production::build(&mut w, h, item);
+            production::hold(&mut w, h, item);
+            let s = HouseSidebarSummary::new(&w, h, &[Entry::Type(item), Entry::Type(other)]);
+            assert!(s.icon_state(item).unwrap().on_hold);
+            assert!(!s.darkened(item));
+            assert!(s.darkened(other));
+            assert!(s.owned_counts.is_empty());
+            assert!(s.factory_owners.iter().all(Vec::is_empty));
+        }
+    }
+
+    // spec: S-0411 claims 1, 3, 7 and 8, S-0407 claims 9 and 11.
+    // A ground item keeps its stage and queue while the naval icon
+    // still depends on both a factory and a finite limit.
+    #[test]
+    fn mixed_sidebar_strip_checks_only_unresolved_types() {
+        use glasnost_sim::testkit;
+
+        let mut rs = sidebar_rules();
+        rs.sim.vehicles.get_mut("TANK").unwrap().econ.build_limit = Some(3);
+        rs.sim.vehicles.get_mut("SHIP").unwrap().econ.build_limit = Some(1);
+        let mut w = testkit::game_with(&rs, 24, 2);
+        let h = HouseId(0);
+        testkit::spawn(&mut w, Kind::Building, "WFAC", 0, testkit::mid(24, 0, 0), 0);
+        let [tank, ship] = ["TANK", "SHIP"].map(|name| TypeRef {
+            kind: Kind::Vehicle,
+            index: w.rules().index_of(Kind::Vehicle, name).unwrap(),
+        });
+        production::build(&mut w, h, tank);
+        production::build(&mut w, h, tank);
+        let check = |w: &World, count, darkened| {
+            let s = HouseSidebarSummary::new(w, h, &[Entry::Type(tank), Entry::Type(ship)]);
+            assert_eq!(s.icon_state(tank).unwrap().stage, 1);
+            assert_eq!(s.queue_count(tank), Some(2));
+            assert!(!s.darkened(tank));
+            assert_eq!(s.darkened(ship), darkened);
+            assert_eq!(s.owned_counts, [(ship, count)]);
+            assert!(s.factory_owners[factory_slot(Kind::Vehicle, false).unwrap()].is_empty());
+        };
+        check(&w, 0, true);
+        testkit::spawn(&mut w, Kind::Building, "NAVY", 0, testkit::mid(24, 2, 0), 0);
+        check(&w, 0, false);
+        testkit::spawn(&mut w, Kind::Vehicle, "SHIP", 0, testkit::mid(24, 4, 0), 0);
+        check(&w, 1, true);
+
+        // Even with a synthetic duplicate, use the same first matching
+        // line as production::line_of for the item, queue and darkening.
+        let mut later = production::line_of(&w, h, tank).unwrap().clone();
+        later.item = None;
+        w.econ.lines.lines.push(later);
+        check(&w, 1, true);
+    }
+
+    // spec: S-0411 claims 3, 7 and 8 (darkening, queue counts, icon state), S-0404 Terms and
+    // claim 1 (production lines and factory could-make rules), S-0407 Terms, claims 9 and 11
+    // and F2 (build limits, production exception, dont_score/insignificant exclusion, owner
+    // countries)
+    #[test]
+    fn single_pass_darkened_matches_sidebar_darkened() {
+        use glasnost_sim::econ::production::{Item, Line};
+        use glasnost_sim::rules::Behaviour;
+        use glasnost_sim::testkit;
+
+        let mut rs = sidebar_rules();
         // spec: S-0407 claim 9 & F2 (quirks.infantry_limit_exception_exact)
         for exact in [true, false] {
             rs.globals.quirks.infantry_limit_exception_exact = exact;
@@ -3802,7 +3906,7 @@ mod tests {
                     );
                     // spec: S-0411 claim 3 (darkening matches sidebar::darkened)
                     assert_eq!(
-                        s.darkened(t, st.is_some()),
+                        s.darkened(t),
                         sidebar::darkened(w, h, t),
                         "{label} darkened {t:?}"
                     );
