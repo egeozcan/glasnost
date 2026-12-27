@@ -84,6 +84,10 @@ fn claim_18_no_stand_in_marker_is_drawn_for_a_ring() {
 /// An invented shroud sprite: piece 15 (full cover) dark, every other
 /// piece clear, over the whole canvas.
 fn shroud_sprite() -> crate::mapview::cover::CoverSprites {
+    shroud_sprite_with_full(0)
+}
+
+fn shroud_sprite_with_full(value: u8) -> crate::mapview::cover::CoverSprites {
     use glasnost_fmt::image::IndexedImage;
     use glasnost_render::shroud::{
         CANVAS_HEIGHT, CANVAS_WIDTH, CoverFrame, CoverSprite, FULL_COVER, PIECES,
@@ -91,17 +95,35 @@ fn shroud_sprite() -> crate::mapview::cover::CoverSprites {
     let (w, h) = (CANVAS_WIDTH as u32, CANVAS_HEIGHT as u32);
     let frames = (0..PIECES)
         .map(|i| {
-            let v = if i == usize::from(FULL_COVER) { 0 } else { 254 };
-            Some(CoverFrame {
-                image: IndexedImage::new(w, h, vec![v; (w * h) as usize]).unwrap(),
-                x: 0,
-                y: 0,
-            })
+            let v = if i == usize::from(FULL_COVER) {
+                value
+            } else {
+                254
+            };
+            Some(CoverFrame::new(
+                IndexedImage::new(w, h, vec![v; (w * h) as usize]).unwrap(),
+                0,
+                0,
+            ))
         })
         .collect();
     crate::mapview::cover::CoverSprites {
         shroud: Some(CoverSprite { frames }),
         fog: None,
+    }
+}
+
+fn gpu_device() -> Option<glasnost_render::gpu::SharedDevice> {
+    use glasnost_render::gpu::{SharedGpuError, shared_device};
+    match shared_device() {
+        Ok(device) => Some(device),
+        Err(SharedGpuError::NoAdapter(e))
+            if std::env::var("GLASNOST_REQUIRE_GPU").as_deref() != Ok("1") =>
+        {
+            eprintln!("skipping: {e} (set GLASNOST_REQUIRE_GPU=1 to make this fatal)");
+            None
+        }
+        Err(e) => panic!("GPU device unavailable: {e}"),
     }
 }
 
@@ -119,6 +141,19 @@ pub(super) fn gpu_frame(
     draw.prepare(device, queue, c, (w, h), &mut encoder);
     queue.submit([encoder.finish()]);
     glasnost_render::offscreen::render_rgba(device, queue, w, h, |pass| draw.draw(pass))
+}
+
+/// The client hands changed radar images to one draw alone. Compare
+/// all the pixels of the battlefield, which both draws fully receive.
+fn battlefield(w: i32, m: Rect) -> impl Fn(&[u8]) -> Vec<u8> {
+    move |rgba| {
+        let mut pixels = Vec::with_capacity((m.w * m.h * 4) as usize);
+        for y in m.y..m.y + m.h {
+            let at = ((y * w + m.x) * 4) as usize;
+            pixels.extend_from_slice(&rgba[at..at + (m.w * 4) as usize]);
+        }
+        pixels
+    }
 }
 
 /// A lit item (S-0110 claims 5 and 6: its row follows the light alpha)
@@ -160,10 +195,7 @@ pub(super) fn draw_lit_ground(s: &mut Session) {
 #[test]
 fn render_perf_119_a_kept_light_alpha_follows_the_shroud_and_the_view() {
     use glasnost_render::offscreen::OFFSCREEN_FORMAT;
-    let Ok(g) = glasnost_render::gpu::shared_device() else {
-        eprintln!("skipping: no GPU adapter");
-        return;
-    };
+    let Some(g) = gpu_device() else { return };
     let (device, queue) = (g.device, g.queue);
     let size = (800, 600);
     let mut c = client(size, 100);
@@ -173,18 +205,7 @@ fn render_perf_119_a_kept_light_alpha_follows_the_shroud_and_the_view() {
     s.loaded.covers = shroud_sprite();
     draw_lit_ground(s);
     let mut kept = crate::game::GpuDraw::new(&device, OFFSCREEN_FORMAT);
-    // The battlefield's pixels only: the client hands its changed images
-    // (the radar's) to one draw alone.
-    let m = session(&c).map_rect();
-    let field = move |rgba: &[u8]| -> Vec<u8> {
-        let w = size.0;
-        (m.y..m.y + m.h)
-            .flat_map(|y| {
-                let at = ((y * w + m.x) * 4) as usize;
-                rgba[at..at + (m.w * 4) as usize].to_vec()
-            })
-            .collect()
-    };
+    let field = battlefield(size.0, session(&c).map_rect());
     let mut check = |c: &mut Client, what: &str| {
         let k = field(&gpu_frame(&device, &queue, &mut kept, c));
         let mut fresh = crate::game::GpuDraw::new(&device, OFFSCREEN_FORMAT);
@@ -223,10 +244,7 @@ fn render_perf_119_a_kept_light_alpha_follows_the_shroud_and_the_view() {
 #[test]
 fn render_perf_118_b_scrolled_light_alpha_follows_the_shroud_and_the_view() {
     use glasnost_render::offscreen::OFFSCREEN_FORMAT;
-    let Ok(g) = glasnost_render::gpu::shared_device() else {
-        eprintln!("skipping: no GPU adapter");
-        return;
-    };
+    let Some(g) = gpu_device() else { return };
     let (device, queue) = (g.device, g.queue);
     let size = (800, 600);
     let mut c = client(size, 100);
@@ -241,16 +259,7 @@ fn render_perf_118_b_scrolled_light_alpha_follows_the_shroud_and_the_view() {
     glasnost_sim::econ::shroud::area_reveal(&mut s.play.game.world, me, at, 3);
     draw_lit_ground(s);
     let mut kept = crate::game::GpuDraw::new(&device, OFFSCREEN_FORMAT);
-    let m = session(&c).map_rect();
-    let field = move |rgba: &[u8]| -> Vec<u8> {
-        let w = size.0;
-        (m.y..m.y + m.h)
-            .flat_map(|y| {
-                let at = ((y * w + m.x) * 4) as usize;
-                rgba[at..at + (m.w * 4) as usize].to_vec()
-            })
-            .collect()
-    };
+    let field = battlefield(size.0, session(&c).map_rect());
     let mut check = |c: &mut Client, what: &str| {
         let k = field(&gpu_frame(&device, &queue, &mut kept, c));
         let mut fresh = crate::game::GpuDraw::new(&device, OFFSCREEN_FORMAT);
@@ -325,10 +334,7 @@ fn render_perf_118_b_scrolled_light_alpha_follows_the_shroud_and_the_view() {
 #[test]
 fn render_perf_138_a_frame_after_put_off_ticks_shows_them() {
     use glasnost_render::offscreen::OFFSCREEN_FORMAT;
-    let Ok(g) = glasnost_render::gpu::shared_device() else {
-        eprintln!("skipping: no GPU adapter");
-        return;
-    };
+    let Some(g) = gpu_device() else { return };
     let (device, queue) = (g.device, g.queue);
     let size = (800, 600);
     let mut c = client(size, 100);
@@ -337,15 +343,7 @@ fn render_perf_138_a_frame_after_put_off_ticks_shows_them() {
     draw_lit_ground(session_mut(&mut c));
     let mut kept = crate::game::GpuDraw::new(&device, OFFSCREEN_FORMAT);
     let m = session(&c).map_rect();
-    let field = move |rgba: &[u8]| -> Vec<u8> {
-        let w = size.0;
-        (m.y..m.y + m.h)
-            .flat_map(|y| {
-                let at = ((y * w + m.x) * 4) as usize;
-                rgba[at..at + (m.w * 4) as usize].to_vec()
-            })
-            .collect()
-    };
+    let field = battlefield(size.0, m);
     let first = field(&gpu_frame(&device, &queue, &mut kept, &mut c));
     let s = session_mut(&mut c);
     s.put_off_frames = true;
@@ -422,4 +420,260 @@ fn render_perf_149_the_live_drawing_keeps_no_start_world() {
         "the game's world comes back"
     );
     assert_eq!(held(&c), (0, 0, 0), "and the drawing keeps none");
+}
+
+/// spec: S-0110 claims 3, 5, 7 and 9. A reload with the same pixels
+/// and offsets keeps the light and shares the newly loaded images.
+#[test]
+fn kept_light_adopts_equal_cover_images_after_reload() {
+    use crate::mapview::cover::ShroudKey;
+    use glasnost_render::shroud::FULL_COVER;
+    let mut c = client((800, 600), 100);
+    start_by_keyboard_with(&mut c, fixture::rules());
+    let s = session_mut(&mut c);
+    s.loaded.covers = shroud_sprite();
+    let mut key = ShroudKey::default();
+    let state = s.shroud_state(&s.view());
+    assert!(!s.refresh_light_art(&mut key));
+    s.update_shroud_inputs(&mut key, state, s.light_glows());
+    s.loaded.covers = shroud_sprite();
+    let shares_images = |key: &ShroudKey| {
+        let kept = &key.cover_art.shroud.as_ref().unwrap().frames;
+        let loaded = &s.loaded.covers.shroud.as_ref().unwrap().frames;
+        kept.iter()
+            .zip(loaded)
+            .all(|(a, b)| std::ptr::eq(a.as_ref().unwrap().image(), b.as_ref().unwrap().image()))
+    };
+    assert!(!shares_images(&key));
+    assert!(s.refresh_light_art(&mut key) && s.shroud_inputs_match(&mut key, &state));
+    assert!(shares_images(&key));
+    assert!(s.refresh_light_art(&mut key));
+
+    // The image is still shared, but moving it changes the light.
+    s.loaded.covers.shroud.as_mut().unwrap().frames[usize::from(FULL_COVER)]
+        .as_mut()
+        .unwrap()
+        .x += 1;
+    assert!(!s.refresh_light_art(&mut key));
+}
+
+/// spec: S-0110 claims 3, 5 and 9. Identical cover indices can name
+/// different art, both in place and after replacing the sprite during a pan.
+#[test]
+fn kept_light_follows_changed_cover_images_even_when_the_indices_match() {
+    use glasnost_fmt::image::IndexedImage;
+    use glasnost_render::offscreen::OFFSCREEN_FORMAT;
+    use glasnost_render::shroud::FULL_COVER;
+    let Some(g) = gpu_device() else { return };
+    let (device, queue) = (g.device, g.queue);
+    let mut c = client((800, 600), 100);
+    start_by_keyboard_with(&mut c, fixture::rules());
+    let s = session_mut(&mut c);
+    s.loaded.covers = shroud_sprite();
+    draw_lit_ground(s);
+    let covers = s.shroud_covers();
+    assert!(covers.iter().any(|c| c.shroud == FULL_COVER));
+    let mut kept = crate::game::GpuDraw::new(&device, OFFSCREEN_FORMAT);
+    let field = battlefield(c.size.0, session(&c).map_rect());
+    let first = field(&gpu_frame(&device, &queue, &mut kept, &mut c));
+    kept.take_stats();
+    let s = session_mut(&mut c);
+    s.loaded.covers.shroud.as_mut().unwrap().frames[usize::from(FULL_COVER)]
+        .as_mut()
+        .unwrap()
+        .set_image(IndexedImage::new(60, 30, vec![220; 1800]).unwrap());
+    assert_eq!(covers, s.shroud_covers());
+    let changed = field(&gpu_frame(&device, &queue, &mut kept, &mut c));
+    assert_eq!(kept.take_stats().map.light_uploads, 1);
+    assert!(first != changed);
+    let mut fresh = crate::game::GpuDraw::new(&device, OFFSCREEN_FORMAT);
+    assert!(changed == field(&gpu_frame(&device, &queue, &mut fresh, &mut c)));
+
+    let s = session_mut(&mut c);
+    let origin = s.view().origin;
+    s.loaded.covers = shroud_sprite();
+    s.scroll((19, 9));
+    assert_ne!(origin, s.view().origin);
+    // A scroll may rebuild the scene. Put the lit test surface back.
+    let _ = c.frame();
+    draw_lit_ground(session_mut(&mut c));
+    let moved = field(&gpu_frame(&device, &queue, &mut kept, &mut c));
+    assert_ne!(kept.take_stats().map.light_uploads, 0);
+    assert!(moved != changed);
+    let mut fresh = crate::game::GpuDraw::new(&device, OFFSCREEN_FORMAT);
+    assert!(moved == field(&gpu_frame(&device, &queue, &mut fresh, &mut c)));
+    assert!(!c.cpu_map);
+}
+
+/// spec: S-0110 claims 3, 5 and 7, Import mapping. A pan through an
+/// explored area or missing cover art still draws the map, but the
+/// default light texture stays as it is.
+#[test]
+fn scrolling_default_light_needs_no_more_alpha_uploads() {
+    use glasnost_render::offscreen::OFFSCREEN_FORMAT;
+    let Some(g) = gpu_device() else { return };
+    let (device, queue) = (g.device, g.queue);
+    let mut c = client((800, 600), 100);
+    start_by_keyboard_with(&mut c, fixture::rules());
+    let s = session_mut(&mut c);
+    let me = s.play.me();
+    s.play.game.world.houses[usize::from(me.0)].econ.setup.dummy = true;
+    s.loaded.covers = shroud_sprite();
+    let mut kept = crate::game::GpuDraw::new(&device, OFFSCREEN_FORMAT);
+    gpu_frame(&device, &queue, &mut kept, &mut c);
+    kept.take_stats();
+    for (dx, explored, piece) in [
+        (31, true, Some(0)),
+        (-23, false, None),
+        (17, false, Some(127)),
+    ] {
+        let s = session_mut(&mut c);
+        s.play.game.world.houses[usize::from(me.0)].econ.setup.dummy = explored;
+        if !explored {
+            s.loaded.covers = piece.map_or_else(Default::default, shroud_sprite_with_full);
+        }
+        let origin = s.view().origin;
+        s.scroll((dx, 0));
+        assert_ne!(origin, s.view().origin);
+        assert!(!s.shroud_covers().is_empty());
+        assert!(s.light_alpha().iter().all(|&a| a == 127));
+        gpu_frame(&device, &queue, &mut kept, &mut c);
+        let stats = kept.take_stats();
+        assert!(stats.map.passes > 0);
+        assert_eq!(
+            stats.map.light_uploads, 0,
+            "explored {explored}, full piece {piece:?}"
+        );
+    }
+    assert!(!c.cpu_map);
+}
+
+/// design: watch mode. A refresh with exactly the same applied sight
+/// can keep the covers. A change to one sight bit must invalidate them.
+#[test]
+fn stationary_fog_watch_compares_sight_across_refreshes() {
+    use crate::mapview::cover::ShroudKey;
+    use glasnost_sim::econ::shroud::Applied;
+    use glasnost_ui::watch::{Action, Vision};
+    let mut c = client((800, 600), 100);
+    super::watch_tests::start_watch(&mut c);
+    let s = session_mut(&mut c);
+    let house = glasnost_ui::watch::players(s.play.world()).next().unwrap();
+    s.watch_action(Action::Profile(house), None);
+    s.watch_action(Action::Vision(Vision::Fog), None);
+    let mut key = ShroudKey::default();
+    let view = s.view();
+    s.update_shroud_inputs(&mut key, s.shroud_state(&view), s.light_glows());
+    let previous = key.sight_active.clone().unwrap();
+    assert!(s.shroud_inputs_match(&mut key, &s.shroud_state(&view)));
+    // Refresh through a tick in which no object changes its coverage.
+    assert!(s.step_by(|game| {
+        game.world.tick += 1;
+        true
+    }));
+    assert_eq!(s.view(), view);
+    let mut current = ShroudKey::default();
+    s.update_shroud_inputs(&mut current, s.shroud_state(&view), s.light_glows());
+    let refreshed = current.sight_active.as_ref().unwrap();
+    assert!(!Arc::ptr_eq(&previous, refreshed));
+    assert!(s.shroud_inputs_match(&mut key, &s.shroud_state(&view)));
+    assert!(Arc::ptr_eq(key.sight_active.as_ref().unwrap(), refreshed));
+    let w = &mut s.play.game.world;
+    let at = w
+        .cells
+        .grid
+        .iter()
+        .map(|(c, _)| w.cells.idx(c).unwrap())
+        .find(|&i| (key.sight_active.as_ref().unwrap()[i / 64] >> (i % 64)) & 1 == 0)
+        .expect("an unseen cell");
+    let obj = w
+        .objects
+        .values_mut()
+        .find(|o| o.owner == Some(house))
+        .unwrap();
+    obj.econ.sight.sight = Some(Applied {
+        owner: Some(house),
+        houses: vec![house],
+        cells: vec![at as u32],
+    });
+    assert!(s.step_by(|game| {
+        game.world.tick += 1;
+        true
+    }));
+    assert!(!s.shroud_inputs_match(&mut key, &s.shroud_state(&view)));
+}
+
+/// design: render (#118, #119). Time just the light lap of offscreen
+/// frames. Swap two S-0409 exploration states without advancing a tick, so
+/// the only GPU map upload after warmup is the S-0110 light change.
+#[test]
+#[ignore = "timing probe, run in release with --ignored --nocapture"]
+fn probe_frame_light() {
+    use glasnost_render::offscreen::OFFSCREEN_FORMAT;
+    use glasnost_ui::watch::{Action, Vision};
+
+    let g = glasnost_render::gpu::shared_device().expect("a GPU for the timing probe");
+    for mode in ["still", "reveal", "watch"] {
+        let mut c = client((800, 600), 100);
+        if mode == "watch" {
+            super::watch_tests::start_watch(&mut c);
+            let s = session_mut(&mut c);
+            let h = glasnost_ui::watch::players(s.play.world()).next().unwrap();
+            s.watch_action(Action::Profile(h), None);
+            s.watch_action(Action::Vision(Vision::Fog), None);
+            assert!(s.shroud_covers().iter().any(|c| c.fog.is_some()));
+        } else {
+            start_by_keyboard_with(&mut c, fixture::rules());
+        }
+        let s = session_mut(&mut c);
+        s.loaded.covers = shroud_sprite();
+        draw_lit_ground(s);
+        let mut patch = if mode == "reveal" {
+            let h = s.play.me();
+            let w = &mut s.play.game.world;
+            let pos = w
+                .objects
+                .values()
+                .find(|o| o.kind == Kind::Vehicle && o.owner == Some(h) && o.on_map)
+                .unwrap()
+                .pos;
+            let i = usize::from(h.0);
+            let old = w.econ.shroud.houses[i].as_ref().unwrap().marks.clone();
+            glasnost_sim::econ::shroud::area_reveal(w, h, pos, 2);
+            Some((i, old))
+        } else {
+            None
+        };
+        let size = s.view().size;
+        let mut draw = crate::game::GpuDraw::new(&g.device, OFFSCREEN_FORMAT);
+        draw.lap_clock = Some(crate::game::bench::now);
+        let mut times = Vec::new();
+        let mut bytes = 0u64;
+        let mut writes = 0;
+        for i in 0..68 {
+            if let Some((index, marks)) = &mut patch {
+                let w = &mut session_mut(&mut c).play.game.world;
+                std::mem::swap(
+                    &mut w.econ.shroud.houses[*index].as_mut().unwrap().marks,
+                    marks,
+                );
+            }
+            gpu_frame(&g.device, &g.queue, &mut draw, &mut c);
+            let stats = draw.take_stats().map;
+            if i >= 4 {
+                times.push(draw.laps.light * 1000.0);
+                bytes += stats.upload_bytes;
+                writes += stats.light_uploads;
+            }
+        }
+        assert!(!c.cpu_map);
+        assert_eq!(writes > 0, mode == "reveal");
+        times.sort_by(f64::total_cmp);
+        println!(
+            "light {mode} {size:?}: {:.3} us median, {} writes, {} map bytes/frame",
+            times[times.len() / 2],
+            writes,
+            bytes / times.len() as u64
+        );
+    }
 }

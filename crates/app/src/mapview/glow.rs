@@ -4,6 +4,7 @@
 //! they entered play.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use glasnost_convert::Import;
 use glasnost_convert::kinds::Kind;
@@ -20,7 +21,7 @@ use super::live::name_bytes;
 
 /// Frame 0 of a light-glow image, as claim 11 places it.
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct GlowSprite {
+pub(crate) struct GlowSprite {
     /// Frame 0's rectangle; every pixel takes part (claim 6).
     image: IndexedImage,
     /// The rectangle's top-left corner from the object's world pixel: its
@@ -69,8 +70,8 @@ pub struct Placed {
 /// buildings in play.
 #[derive(Clone, Debug, Default)]
 pub struct Glows {
-    /// The images read, each once.
-    sprites: Vec<GlowSprite>,
+    /// The immutable images can be shared with a lighting snapshot.
+    sprites: Arc<[GlowSprite]>,
     /// The image of each simulation building type, by type index.
     by_type: Vec<Option<usize>>,
     /// The glows in play, in the order their buildings entered play.
@@ -106,7 +107,7 @@ impl Glows {
             })
             .collect();
         Self {
-            sprites,
+            sprites: sprites.into(),
             by_type,
             placed: Vec::new(),
         }
@@ -186,22 +187,33 @@ impl Glows {
         &self.placed
     }
 
+    pub(crate) fn art(&self) -> &Arc<[GlowSprite]> {
+        &self.sprites
+    }
+
     /// The glows in play whose rectangle meets `view`, in the order their
     /// buildings entered play.
     pub fn meeting(&self, view: &View) -> Vec<Placed> {
-        let (w, h) = (view.size.0 as i32, view.size.1 as i32);
-        let (ox, oy) = view.origin;
+        self.meeting_iter(view).collect()
+    }
+
+    /// As `meeting`, without allocating a list on a cache hit.
+    pub(crate) fn meeting_iter(&self, view: &View) -> impl Iterator<Item = Placed> + '_ {
+        let (w, h) = (i64::from(view.size.0), i64::from(view.size.1));
+        let (ox, oy) = (i64::from(view.origin.0), i64::from(view.origin.1));
         // spec: S-0110 claim 11 (its part inside the battlefield view acts, also when the object lies outside the view)
         self.placed
             .iter()
-            .filter(|p| {
+            .filter(move |p| {
                 self.sprites.get(p.sprite).is_some_and(|s| {
-                    let (gw, gh) = (s.image.width() as i32, s.image.height() as i32);
-                    p.x < ox + w && p.x + gw > ox && p.y < oy + h && p.y + gh > oy
+                    let (x, y) = (i64::from(p.x), i64::from(p.y));
+                    x < ox + w
+                        && x + i64::from(s.image.width()) > ox
+                        && y < oy + h
+                        && y + i64::from(s.image.height()) > oy
                 })
             })
             .copied()
-            .collect()
     }
 
     /// `placed` (glows of these images) as the light-alpha pass takes them.
