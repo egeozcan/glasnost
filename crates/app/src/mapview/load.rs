@@ -5,10 +5,10 @@
 //! sandbox game of the simulation and the scene.
 
 use glasnost_convert::Import;
-use glasnost_convert::game::GameInputs;
+use glasnost_convert::game::{GameInputs, LoadOptions, LoadedGame};
 use glasnost_convert::map::to_vfs_theater;
 use glasnost_convert::theater::Catalogue;
-use glasnost_fmt::pal::Palette6;
+use glasnost_fmt::pal::{PAL_LEN, Palette6};
 use glasnost_rules::layers::Layers;
 use std::sync::Arc;
 
@@ -226,11 +226,6 @@ impl Loaded {
     }
 }
 
-async fn read_named(vfs: &Vfs, name: &str) -> Option<Vec<u8>> {
-    let r = vfs.resolve(name)?;
-    vfs.read_resolved(&r).await.ok()
-}
-
 /// Loads `bytes` (a map file found at `origin`) from the install mounted in
 /// `vfs`, whose search order is built. With `play`, the sandbox game starts
 /// too; when it does, the scene shows every owner's objects (the sandbox
@@ -260,6 +255,23 @@ pub async fn load(
     .await
 }
 
+/// Reject invalid lengths before requesting any palette bytes.
+async fn read_palettes(vfs: &Vfs, names: [&str; 3]) -> [Option<Palette6>; 3] {
+    let mut palettes = [const { None }; 3];
+    let files = palettes.iter_mut().zip(names).filter_map(|(slot, name)| {
+        let file = vfs.resolve(name)?;
+        // spec: S-0103 Constants (palette file size)
+        (file.len() == PAL_LEN as u64).then_some((slot, file))
+    });
+    vfs.visit_resolved(files, |slot, result| {
+        if let Ok(bytes) = result {
+            *slot = Palette6::parse(&bytes).ok();
+        }
+    })
+    .await;
+    palettes
+}
+
 /// The palettes of a game in `theater` (S-0103 claims 2 and 3), read from
 /// the install mounted in `vfs`. `kept` is the session's palette state as
 /// its previous game left it ([`Loaded::palettes`]), `None` for the
@@ -269,22 +281,23 @@ pub async fn game_palettes(
     theater: Theater,
     kept: Option<PaletteState>,
 ) -> PaletteState {
-    let pal = |b: Option<Vec<u8>>| b.and_then(|b| Palette6::parse(&b).ok());
     let mut palettes = match kept {
         // spec: S-0103 claim 3 (one palette state for the session: a later game continues from the previous game's)
         Some(p) => p,
         None => {
             // spec: S-0103 State and ordering (program start: the snow unit palette and the anim palette)
-            let mut p = PaletteState::at_program_start(
-                pal(read_named(vfs, &Theater::Snow.unit_palette()).await).as_ref(),
-                pal(read_named(vfs, ANIM_PALETTE_FILE).await).as_ref(),
-                PaletteQuirks::default(),
-            );
             // spec: S-0112 claim 2 (the start-up resource table: the temperate theater palette, read at program start);
             // S-0103 Terms and claim 8 (ore and gem overlays use it; later theater loads leave it)
-            p.set_startup_resource(
-                pal(read_named(vfs, &Theater::Temperate.theater_palette()).await).as_ref(),
+            let snow_unit = Theater::Snow.unit_palette();
+            let temp_theater = Theater::Temperate.theater_palette();
+            let [snow, anim, resource] =
+                read_palettes(vfs, [&snow_unit, ANIM_PALETTE_FILE, &temp_theater]).await;
+            let mut p = PaletteState::at_program_start(
+                snow.as_ref(),
+                anim.as_ref(),
+                PaletteQuirks::default(),
             );
+            p.set_startup_resource(resource.as_ref());
             p
         }
     };
@@ -292,16 +305,17 @@ pub async fn game_palettes(
     if palettes.loaded_theater() == Some(theater) {
         return palettes;
     }
-    let mut files = std::collections::BTreeMap::new();
-    for name in [
+    let names = [
         theater.unit_palette(),
         theater.tile_palette(),
         theater.theater_palette(),
-    ] {
-        files.insert(name.clone(), pal(read_named(vfs, &name).await));
-    }
+    ];
+    let files = read_palettes(vfs, names.each_ref().map(String::as_str)).await;
     // spec: S-0103 claim 3 (a game in a new theater loads its palettes)
-    palettes.start_game(theater, |n| files.get(n).cloned().flatten());
+    palettes.start_game(theater, |n| {
+        let i = names.iter().position(|name| name == n)?;
+        files[i].clone()
+    });
     palettes
 }
 
@@ -334,18 +348,37 @@ pub async fn load_with(
     make: Option<live::MakeSetup<'_>>,
     layers: Layers,
 ) -> Loaded {
-    let map_ini = glasnost_ini::Document::parse(&bytes, Default::default(), &mut Vec::new());
+    let diagnostics = make.is_none();
+    let LoadedGame {
+        inputs:
+            GameInputs {
+                map,
+                mut map_warnings,
+                mut import,
+                resolved,
+                catalogue,
+                tiles,
+                mut problems,
+            },
+        map_doc: map_ini,
+        mut retained_tiles,
+    } = glasnost_convert::game::load_with(
+        vfs,
+        bytes,
+        origin,
+        layers,
+        if diagnostics {
+            LoadOptions {
+                diagnostics: true,
+                retain_tile_files: true,
+            }
+        } else {
+            LoadOptions::for_play()
+        },
+    )
+    .await;
     // spec: S-0703 Import mapping ([Basic] Theme, the map theme; the music player cuts and matches it); S-0009 Import mapping ([Basic] Theme: read and kept as map data, absent: no map theme)
     let theme = map_ini.value(b"Basic", b"Theme").map(<[u8]>::to_vec);
-    let GameInputs {
-        map,
-        mut map_warnings,
-        import,
-        resolved,
-        catalogue,
-        tiles,
-        mut problems,
-    } = glasnost_convert::game::load(vfs, bytes, origin, layers).await;
     let theater: Theater = to_vfs_theater(map.theater);
     let palettes = game_palettes(vfs, theater, kept).await;
     let started = if play {
@@ -361,31 +394,48 @@ pub async fn load_with(
     let cells = started.as_ref().ok().map(|(w, ..)| w.cells.grid.clone());
     let mut assets = Assets::default();
     let exists = |n: &[u8]| vfs.resolve_bytes(n).is_some();
-    let mut wanted = build::wanted_files(
+    let art = import.art_document();
+    let mut wanted = build::wanted_files_with_art(
         &map,
         cells.as_ref().unwrap_or(&map.cells),
         &import,
         &catalogue,
         &exists,
+        &art,
     );
     if started.is_ok() {
         // The animations a game creates in play (S-0109).
         wanted.extend(build::anim_files(&import));
     }
     // spec: S-0103 claim 17 (each named palette file for the current theater is read with the game's palettes)
-    wanted.extend(build::named_palette_files(&import, theater));
+    wanted.extend(build::named_palette_files_with_art(&import, theater, &art));
     let skirmish = started.is_ok() && options.game == build::GameMode::Skirmish;
     if skirmish {
-        wanted.extend(build::game_files(&import));
+        wanted.extend(build::game_files_with_art(&import, &art));
         wanted.insert(cover::SHROUD_FILE.to_vec());
         wanted.insert(cover::FOG_FILE.to_vec());
     }
+    let mut names = Vec::new();
+    let mut files = Vec::new();
     for name in wanted {
         let Ok(text) = std::str::from_utf8(&name) else {
             continue;
         };
-        if let Some(b) = read_named(vfs, text).await {
+        if let Some(b) = retained_tiles.remove(&name) {
             assets.insert(&name, b);
+            continue;
+        }
+        if let Some(r) = vfs.resolve(text) {
+            names.push(name);
+            files.push(r);
+        }
+    }
+    drop(retained_tiles);
+    // All these bytes are kept in Assets. Move each read result directly
+    // into the scene, without cloning resolved paths or asset data.
+    for (name, result) in names.into_iter().zip(vfs.read_resolved_batch(&files).await) {
+        if let Ok(bytes) = result {
+            assets.insert(&name, bytes);
         }
     }
     let rules = resolved
@@ -405,6 +455,12 @@ pub async fn load_with(
     let flash_times = resolved.as_ref().ok().map_or_else(Default::default, |r| {
         super::radar::FlashTimes::of(&r.ruleset.sim.general.economy)
     });
+    // In `LoadOptions::for_play()`, `import.tree` was moved into `resolved.tree`
+    // without cloning. Restore it before `Live::new` reads building keys such as
+    // `ChargedAnimTime` (S-0108 claim 18).
+    if !diagnostics && let Ok(r) = resolved {
+        import.tree = r.tree;
+    }
     let mut options = options.clone();
     if started.is_ok() && options.game == build::GameMode::Sandbox {
         // The sandbox game places every owner's objects (S-0009 claim 27 in
@@ -451,7 +507,7 @@ pub async fn load_with(
         rules: rules.as_deref(),
         cells: cells.as_ref(),
     };
-    let (mut built, painter) = build::build_parts_with(&inputs, started.is_ok(), canvas);
+    let (mut built, painter) = build::build_parts_with_art(&inputs, started.is_ok(), canvas, art);
     let mut canvas = VoxelCanvas::new();
     let live = match started {
         Ok(s) => Some(Live::new(&inputs, &mut built, painter, s)),
@@ -497,13 +553,60 @@ pub async fn load_with(
 
 #[cfg(test)]
 mod session_palette_tests {
+    use std::cell::RefCell;
+    use std::io;
+    use std::ops::Range;
     use std::rc::Rc;
 
     use glasnost_fmt::image::Palette;
-    use glasnost_fmt::mix::{MixWriter, WriteLayout, id_hash};
+    use glasnost_fmt::mix::{ENTRY_LEN, MixWriter, WriteLayout, id_hash};
+    use glasnost_vfs::source::{ByteSource, ReadFuture};
     use glasnost_vfs::{GameOptions, MemSource, PickedFile};
 
     use super::*;
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum Read {
+        Loaded(Range<u64>),
+        Failed(Range<u64>),
+    }
+
+    #[derive(Default)]
+    struct TestSource {
+        inner: MemSource,
+        reads: RefCell<Vec<Read>>,
+        refuse: RefCell<Option<Range<u64>>>,
+    }
+
+    fn source(bytes: Vec<u8>) -> Rc<TestSource> {
+        Rc::new(TestSource {
+            inner: MemSource(bytes),
+            ..Default::default()
+        })
+    }
+
+    impl ByteSource for TestSource {
+        fn len(&self) -> u64 {
+            self.inner.len()
+        }
+
+        fn read_at(&self, offset: u64, len: usize) -> ReadFuture<'_> {
+            Box::pin(async move {
+                let range = offset..offset + len as u64;
+                let result = if self.refuse.borrow().as_ref() == Some(&range) {
+                    Err(io::Error::other("refused shared window"))
+                } else {
+                    self.inner.read_at(offset, len).await
+                };
+                self.reads.borrow_mut().push(if result.is_ok() {
+                    Read::Loaded(range)
+                } else {
+                    Read::Failed(range)
+                });
+                result
+            })
+        }
+    }
 
     /// A mounted install whose main archive holds each named palette file,
     /// every component of it `value`. The bytes are invented.
@@ -532,6 +635,37 @@ mod session_palette_tests {
             (t.tile_palette(), value),
             (t.theater_palette(), value),
         ]
+    }
+
+    /// spec: S-0103 Constants, claims 2 and 3. Bad lengths at startup and
+    /// in a new theater act like missing palettes without reading their bodies.
+    #[test]
+    fn wrong_size_palettes_are_skipped_before_reading() {
+        let short = source(vec![1; PAL_LEN - 1]);
+        let long = source(vec![2; PAL_LEN + 1]);
+        let theater = Theater::Urban;
+        let mut vfs = Vfs::default();
+        pollster::block_on(vfs.mount_install(vec![
+            PickedFile {
+                path: ANIM_PALETTE_FILE.into(),
+                source: short.clone(),
+            },
+            PickedFile {
+                path: theater.tile_palette(),
+                source: long.clone(),
+            },
+        ]));
+        pollster::block_on(vfs.mount_startup(GameOptions {
+            mod_layer: true,
+            ..Default::default()
+        }));
+        let palettes = pollster::block_on(game_palettes(&vfs, theater, None));
+        assert!(short.reads.borrow().is_empty());
+        assert!(long.reads.borrow().is_empty());
+        assert_eq!(
+            palettes,
+            pollster::block_on(game_palettes(&Vfs::default(), theater, None))
+        );
     }
 
     /// The session's second game in the same theater reads no palette
@@ -567,5 +701,432 @@ mod session_palette_tests {
             game3.unit, game1.unit,
             "a new theater loads its unit palette"
         );
+    }
+
+    // Seventeen overlapping 256 KiB WAVs exceed one 4 MiB group even
+    // though the MIX holds just one body of invalid audio.
+    const BAD_VOICES: usize = 17;
+
+    fn overlapping_voices() -> Rc<TestSource> {
+        const SIZE: usize = 256 * 1024;
+        let mut writer = MixWriter {
+            layout: WriteLayout::Plain,
+            files: (0..BAD_VOICES)
+                .map(|i| (id_hash(&format!("bad{i}.wav")), Vec::new()))
+                .collect(),
+        };
+        writer.files.last_mut().unwrap().1.resize(SIZE, 0);
+        let mut bytes = writer.write();
+        // All offsets are zero. Give all entries the last file's length.
+        let index = &mut bytes[10..10 + BAD_VOICES * ENTRY_LEN];
+        for entry in index.as_chunks_mut::<ENTRY_LEN>().0 {
+            entry[8..].copy_from_slice(&(SIZE as u32).to_le_bytes());
+        }
+        source(bytes)
+    }
+
+    /// spec: S-0108 claim 18 (`ChargedAnimTime` survives live play load without
+    /// diagnostics), S-0005 claim 1 (loose/archive precedence), S-0010 claim 3
+    /// (retained multi-cell tiles match VFS bytes), S-0701 claim 34 (speech
+    /// voice batch ordering and missing-file isolation).
+    #[test]
+    fn load_with_preserves_charged_anim_time_assets_explain_and_voices() {
+        use glasnost_convert::map::synth::{MapText, Record, record_bytes};
+        use glasnost_fmt::image::IndexedImage;
+        use glasnost_fmt::shp::{ShpWriter, WriteFrame};
+        use glasnost_fmt::tmp::{TmpTile, TmpWriter, WriteTile};
+
+        let make_tmp = |w: u32, h: u32, terrain: u8| {
+            let hdr = TmpTile {
+                offset: 0,
+                x: 0,
+                y: 0,
+                extra_offset: 0,
+                depth_offset: 0,
+                extra_depth_offset: 0,
+                extra_x: 0,
+                extra_y: 0,
+                extra_width: 0,
+                extra_height: 0,
+                flags: 0,
+                height: 0,
+                terrain_type: terrain,
+                ramp_type: 0,
+                radar_left: [10, 20, 30],
+                radar_right: [40, 50, 60],
+            };
+            TmpWriter {
+                cells_x: w,
+                cells_y: h,
+                tile_width: 16,
+                tile_height: 8,
+                tiles: (0..(w * h))
+                    .map(|_| {
+                        Some(WriteTile {
+                            header: hdr,
+                            diamond: vec![terrain + 1; 64],
+                            depth: None,
+                            extra: None,
+                        })
+                    })
+                    .collect(),
+            }
+            .write()
+        };
+        let shp_bytes = ShpWriter {
+            width: 4,
+            height: 4,
+            frames: vec![WriteFrame {
+                x: 0,
+                y: 0,
+                image: IndexedImage::new(4, 4, vec![5; 16]).unwrap(),
+                compression: 1,
+            }],
+        }
+        .write();
+        let rules = b"[Countries]\n0=Red\n1=Blue\n[Red]\nSide=Left\nMultiplay=yes\n\
+            [Blue]\nSide=Right\nMultiplay=yes\n\
+            [Sides]\nLeft=Red\nRight=Blue\n\
+            [Colors]\nGold=40,255,255\nRed=0,255,255\n\
+            [BuildingTypes]\n0=Silo\n\
+            [Silo]\nImage=SILO\nFoundation=2x2\nStrength=100\nTechLevel=1\nOwner=Red,Blue\nChargedAnimTime=0.1\n";
+        let art = b"[SILO]\nFoundation=2x2\n";
+        let theater_ini = b"[General]\nClearTile=0\n\
+            [TileSet0000]\nTilesInSet=3\nFileName=tile\n";
+        let map_text = MapText {
+            ini: "[Basic]\nName=TestMap\nTheme=MainTheme\nNewINIFormat=4\nMultiplayerOnly=1\n\
+                  [Map]\nTheater=TEMPERATE\nSize=0,0,10,10\nLocalSize=0,0,10,10\n\
+                  [Waypoints]\n0=10006\n1=12008\n\
+                  [Structures]\n0=Red,Silo,256,6,10,0\n"
+                .into(),
+            terrain: Some(record_bytes(&[
+                Record {
+                    x: 7,
+                    y: 9,
+                    tile: 1,
+                    sub_tile: 0,
+                    level: 0,
+                    ice: 0,
+                },
+                Record {
+                    x: 6,
+                    y: 10,
+                    tile: 0,
+                    sub_tile: 0,
+                    level: 0,
+                    ice: 0,
+                },
+                Record {
+                    x: 10,
+                    y: 10,
+                    tile: 2,
+                    sub_tile: 0,
+                    level: 0,
+                    ice: 0,
+                },
+            ])),
+            ..Default::default()
+        }
+        .text()
+        .into_bytes();
+
+        let voice_a = glasnost_fmt::pcm::Pcm {
+            sample_rate: 22_050,
+            channels: 1,
+            samples: vec![1000, -1000, 1000, -1000],
+        };
+        let voice_c = glasnost_fmt::pcm::Pcm {
+            sample_rate: 22_050,
+            channels: 1,
+            samples: vec![2000, 2000, -2000, -2000],
+        };
+        let eva_ini = b"[DialogList]\n0=LineA\n1=LineMissing\n2=LineC\n\
+            [LineA]\nAllied=ev_a\nRussian=ev_a\nYuri=ev_a\n\
+            [LineMissing]\nAllied=missing\nRussian=missing\nYuri=missing\n\
+            [LineC]\nAllied=ev_c\nRussian=ev_c\nYuri=ev_c\n";
+
+        let lang_mix = MixWriter {
+            layout: WriteLayout::Plain,
+            files: vec![(
+                id_hash("ra2md.csf"),
+                glasnost_fmt::csf::Csf {
+                    version: 3,
+                    language: 0,
+                    unused: 0,
+                    labels: vec![glasnost_fmt::csf::CsfLabel {
+                        name: b"SYN:TEST".to_vec(),
+                        strings: vec![glasnost_fmt::csf::CsfString {
+                            units: "Test".encode_utf16().collect(),
+                            extra: None,
+                        }],
+                    }],
+                }
+                .write(),
+            )],
+        }
+        .write();
+
+        let multi_tile = make_tmp(2, 1, 7);
+        let clear_tile = make_tmp(1, 1, 2);
+        let other_tile = make_tmp(1, 1, 3);
+        let loose_silo = shp_bytes.clone();
+        let archive_silo = vec![0xEE; 12];
+        let main = MixWriter {
+            layout: WriteLayout::Plain,
+            files: vec![
+                (id_hash("rulesmd.ini"), rules.to_vec()),
+                (id_hash("artmd.ini"), art.to_vec()),
+                (id_hash("soundmd.ini"), b"[SoundList]\n0=S\n".to_vec()),
+                (id_hash("evamd.ini"), eva_ini.to_vec()),
+                (id_hash("thememd.ini"), b"[Themes]\n0=T\n".to_vec()),
+                (id_hash("temperatmd.ini"), theater_ini.to_vec()),
+                (id_hash("tile01.tem"), clear_tile.clone()),
+                (id_hash("tile03.tem"), other_tile.clone()),
+                (id_hash("tile02.tem"), multi_tile.clone()),
+                (id_hash("silo.shp"), archive_silo),
+                (id_hash("ev_a.wav"), voice_a.to_wav()),
+                (id_hash("ev_c.wav"), voice_c.to_wav()),
+                (id_hash("map01.yrm"), map_text.clone()),
+            ],
+        }
+        .write();
+
+        let invalid = overlapping_voices();
+        let mount = || {
+            let src = source(main.clone());
+            let mut vfs = Vfs::default();
+            pollster::block_on(vfs.mount_install(vec![
+                PickedFile {
+                    path: "langmd.mix".into(),
+                    source: Rc::new(MemSource(lang_mix.clone())),
+                },
+                PickedFile {
+                    path: "ra2md.mix".into(),
+                    source: src.clone(),
+                },
+                PickedFile {
+                    path: "ra2.mix".into(),
+                    source: invalid.clone(),
+                },
+                // Loose file overrides archive copy when mod_layer is on.
+                PickedFile {
+                    path: "SILO.SHP".into(),
+                    source: Rc::new(MemSource(loose_silo.clone())),
+                },
+            ]));
+            pollster::block_on(vfs.mount_startup(GameOptions {
+                mod_layer: true,
+                ..Default::default()
+            }));
+            (vfs, src)
+        };
+
+        // 1. Live play load (`make: Some(...)`, diagnostics off): preserves
+        // `ChargedAnimTime`, theme, loose precedence, and retained multi-cell tile.
+        let (mut vfs_live, src_live) = mount();
+        src_live.reads.borrow_mut().clear();
+        let parsed_map = glasnost_convert::map::decode(
+            &glasnost_ini::Document::parse(
+                &map_text,
+                glasnost_ini::Quirks::default(),
+                &mut Vec::new(),
+            ),
+            &Default::default(),
+        )
+        .map;
+        let make = |r: &SimRules| Ok(glasnost_sim::load::sandbox_setup(&parsed_map, r, 1).0);
+        let opts = Options {
+            skirmish: true,
+            game: build::GameMode::Skirmish,
+            ..Options::default()
+        };
+        let live_loaded = pollster::block_on(load_with(
+            &mut vfs_live,
+            map_text.clone(),
+            "synthetic".into(),
+            &opts,
+            true,
+            VoxelCanvas::new(),
+            None,
+            Some(&make),
+            Layers::REFERENCE,
+        ));
+        // spec: S-0009 Import mapping, S-0703 claim 11 and Import mapping ([Basic] Theme)
+        assert_eq!(live_loaded.theme.as_deref(), Some(&b"MainTheme"[..]));
+        // `ChargedAnimTime=0.1` is still readable from `loaded.import.tree`
+        // (regression check for R1-1 / S-0108 claim 18).
+        let tc = live::charged_anim_time(
+            &live_loaded.import,
+            "Silo",
+            glasnost_num::Rounding::TowardZero,
+        );
+        assert!(tc.is_some(), "live load must preserve ChargedAnimTime");
+        assert_eq!(
+            live_loaded.assets.get(b"SILO.SHP"),
+            Some(loose_silo.as_slice()),
+            "loose file wins over archive copy under mod_layer"
+        );
+        assert_eq!(
+            live_loaded.assets.get(b"TILE01.TEM"),
+            Some(clear_tile.as_slice())
+        );
+        assert_eq!(
+            live_loaded.assets.get(b"TILE03.TEM"),
+            Some(other_tile.as_slice())
+        );
+        assert_eq!(
+            live_loaded.assets.get(b"TILE02.TEM"),
+            Some(multi_tile.as_slice()),
+            "retained multi-cell tile matches VFS bytes"
+        );
+
+        // 2. Viewer load (`make: None`, diagnostics on) with shared-window
+        // refusal fallback: preserves `rules explain` provenance AND matches
+        // every loaded asset byte-for-byte.
+        let (mut vfs_view, src_view) = mount();
+        // The catalogue needs only the one-cell tiles' headers but reads
+        // TILE02 in full. Refuse just the scene's adjacent one-cell pair.
+        let tile_range = |name| {
+            let loc = vfs_view
+                .locate_resolved(&vfs_view.resolve(name).unwrap())
+                .unwrap();
+            loc.offset..loc.offset + loc.len
+        };
+        let tile01 = tile_range("TILE01.TEM");
+        let tile03 = tile_range("TILE03.TEM");
+        let tile02 = tile_range("TILE02.TEM");
+        assert_eq!(tile01.end, tile03.start);
+        let scene_window = tile01.start..tile03.end;
+        src_view.reads.borrow_mut().clear();
+        *src_view.refuse.borrow_mut() = Some(scene_window.clone());
+        let view_loaded = pollster::block_on(load(
+            &mut vfs_view,
+            map_text,
+            "synthetic".into(),
+            &Options::default(),
+            true,
+            VoxelCanvas::new(),
+        ));
+        let reads = src_view.reads.take();
+        let fallback = [
+            Read::Failed(scene_window),
+            Read::Loaded(tile01),
+            Read::Loaded(tile03),
+        ];
+        assert!(
+            reads
+                .windows(fallback.len())
+                .any(|window| window == fallback),
+            "expected the failed scene window and both individual retries in {reads:?}"
+        );
+        // Both loads use the same MIX layout. Count wider reads too, so a
+        // second full copy in a successful shared window cannot go unnoticed.
+        for (mode, reads) in [("live", src_live.reads.take()), ("viewer", reads)] {
+            let full_reads = reads.iter().filter(|read| {
+                matches!(read, Read::Loaded(range)
+                    if range.start <= tile02.start && range.end >= tile02.end)
+            });
+            assert_eq!(
+                full_reads.count(),
+                1,
+                "{mode} must reuse TILE02.TEM from the catalogue: {reads:?}"
+            );
+        }
+        let path = glasnost_rules::explain::find_path(
+            &view_loaded.import.tree,
+            "Silo.ini.ChargedAnimTime",
+        )
+        .expect("path exists in viewer tree");
+        let explained = glasnost_rules::explain::explain(
+            &view_loaded.import.tree,
+            &view_loaded.import.provenance,
+            &path,
+        );
+        assert!(
+            explained.contains("base rules | rulesmd.ini (ra2md.mix) line 24 | set \"0.1\""),
+            "{explained}"
+        );
+        assert!(!explained.contains("(no recorded history)"), "{explained}");
+        assert_eq!(
+            live::charged_anim_time(
+                &view_loaded.import,
+                "Silo",
+                glasnost_num::Rounding::TowardZero
+            ),
+            tc
+        );
+        for name in [
+            b"SILO.SHP".as_slice(),
+            b"TILE01.TEM",
+            b"TILE02.TEM",
+            b"TILE03.TEM",
+        ] {
+            let text = std::str::from_utf8(name).unwrap();
+            let direct =
+                pollster::block_on(vfs_view.read_resolved(&vfs_view.resolve(text).unwrap()))
+                    .unwrap();
+            assert_eq!(view_loaded.assets.get(name), Some(direct.as_slice()));
+            assert_eq!(live_loaded.assets.get(name), Some(direct.as_slice()));
+        }
+
+        // 3. `install::prepare` + `Job::Start` end-to-end (S-0701 claim 34):
+        // verifies speech voice batch loading ordering and missing-file isolation.
+        let (mut vfs_start, _) = mount();
+        let prepared = pollster::block_on(crate::game::install::prepare(&mut vfs_start))
+            .expect("install prepare succeeds");
+        assert_eq!(prepared.maps.len(), 1);
+        let mut speech = glasnost_audio::speech::SpeechCatalog::from_ini(
+            prepared.speech.as_ref().expect("evamd.ini loaded"),
+        );
+        for i in 0..BAD_VOICES {
+            speech.insert(glasnost_audio::speech::Line {
+                name: format!("BadLine{i}"),
+                samples: std::array::from_fn(|_| format!("bad{i}")),
+                ..Default::default()
+            });
+        }
+        let map_entries: Vec<_> = prepared.maps.iter().map(|(_, e)| e.clone()).collect();
+        let lobby = glasnost_ui::setup::Setup::new(&prepared.setup)
+            .lobby(&prepared.setup, &map_entries)
+            .expect("setup produces a valid lobby");
+        let offered = prepared.setup.countries.clone();
+        let file = prepared.maps[0].0.file;
+        invalid.reads.borrow_mut().clear();
+        let done = pollster::block_on(crate::game::client::run_job(
+            crate::game::client::Job::Start {
+                vfs: vfs_start,
+                file,
+                lobby,
+                offered,
+                seed: 7,
+                speech,
+                local: None,
+                cursor: Default::default(),
+                palettes: None,
+                colour_blind: false,
+                watch: false,
+            },
+        ));
+        let crate::game::client::Done::Started(_, session_res, mut voices) = done else {
+            panic!("expected Done::Started");
+        };
+        assert!(
+            session_res.is_ok(),
+            "Job::Start failed: {:?}",
+            session_res.err()
+        );
+        assert!(voices.contains("ev_a.wav"));
+        assert!(!voices.contains("missing.wav"));
+        assert!(voices.contains("ev_c.wav"));
+        assert_eq!(voices.len(), 2);
+        assert_eq!(
+            invalid.reads.borrow().len(),
+            2,
+            "one shared read per voice group"
+        );
+        let clip_a = voices.clip("ev_a.wav").expect("ev_a decoded");
+        let clip_c = voices.clip("ev_c.wav").expect("ev_c decoded");
+        assert_eq!(clip_a.samples, voice_a.samples);
+        assert_eq!(clip_c.samples, voice_c.samples);
     }
 }

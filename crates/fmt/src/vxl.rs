@@ -101,6 +101,18 @@ pub struct Vxl {
 impl Vxl {
     /// Parses a VXL file, decoding every limb's voxels.
     pub fn parse(data: &[u8]) -> Result<Self> {
+        Self::read::<true>(data).map(|(model, _)| model)
+    }
+
+    /// Checks the entire model as in [`Self::parse`] and returns its limb
+    /// count without allocating limbs, stored columns or voxels.
+    pub fn validate_limb_count(data: &[u8]) -> Result<usize> {
+        Self::read::<false>(data).map(|(_, count)| count)
+    }
+
+    // Both paths make the same checked reads, even on a truncated palette
+    // or span. Only a full decode reserves space or materializes the output.
+    fn read<const DECODE: bool>(data: &[u8]) -> Result<(Self, usize)> {
         let mut r = Reader::new(data);
         if &r.array::<16>()? != MAGIC {
             return Err(Error::Invalid("VXL magic"));
@@ -134,7 +146,7 @@ impl Vxl {
             limb_count.saturating_mul(LIMB_TAILER_LEN),
         )?;
         let body = slice(data, body_start, body_size)?;
-        let mut limbs = Vec::with_capacity(limb_count);
+        let mut limbs = Vec::with_capacity(if DECODE { limb_count } else { 0 });
         for i in 0..limb_count {
             let mut h = Reader::at(data, HEADER_LEN + i * LIMB_HEADER_LEN);
             let name_raw = h.array::<16>()?;
@@ -156,7 +168,11 @@ impl Vxl {
             let max = [t.f32_bits()?, t.f32_bits()?, t.f32_bits()?];
             let size: [u8; 3] = t.array()?;
             let normals_mode = t.u8()?;
-            let (voxels, columns) = decode_columns(body, start_ofs, end_ofs, data_ofs, size)?;
+            let (voxels, columns) =
+                read_columns::<DECODE>(body, start_ofs, end_ofs, data_ofs, size)?;
+            if !DECODE {
+                continue;
+            }
             limbs.push(Limb {
                 name: name_raw[..name_len].to_vec(),
                 number,
@@ -171,12 +187,15 @@ impl Vxl {
                 columns,
             });
         }
-        Ok(Self {
-            palette_count,
-            header_raw,
-            palette,
-            limbs,
-        })
+        Ok((
+            Self {
+                palette_count,
+                header_raw,
+                palette,
+                limbs,
+            },
+            limb_count,
+        ))
     }
 }
 
@@ -332,7 +351,7 @@ type StoredColumns = Vec<Option<Vec<u8>>>;
 
 /// A limb's voxels, and each column's stored data, from one walk over its
 /// column tables (#577).
-fn decode_columns(
+fn read_columns<const DECODE: bool>(
     body: &[u8],
     start_ofs: usize,
     end_ofs: usize,
@@ -354,11 +373,13 @@ fn decode_columns(
         i32::from_le_bytes([b[0], b[1], b[2], b[3]])
     };
     let mut voxels = Vec::new();
-    let mut stored = Vec::with_capacity(columns);
+    let mut stored = Vec::with_capacity(if DECODE { columns } else { 0 });
     for col in 0..columns {
         let (start, end) = (i32_at(starts, col), i32_at(ends, col));
         if start == -1 {
-            stored.push(None);
+            if DECODE {
+                stored.push(None);
+            }
             continue;
         }
         let start = usize::try_from(start).map_err(|_| Error::Invalid("VXL column offset"))?;
@@ -367,7 +388,9 @@ fn decode_columns(
             return Err(Error::Invalid("VXL column ends before it starts"));
         }
         let column = slice(span_data, start, end - start + 1)?;
-        stored.push(Some(column.to_vec()));
+        if DECODE {
+            stored.push(Some(column.to_vec()));
+        }
         let (x, y) = ((col % sx) as u8, (col / sx) as u8);
         let mut r = Reader::new(column);
         let mut z = 0usize;
@@ -380,13 +403,15 @@ fn decode_columns(
                     return Err(Error::Invalid("VXL voxel above the limb's height"));
                 }
                 let [color, normal] = r.array()?;
-                voxels.push(Voxel {
-                    x,
-                    y,
-                    z: z as u8,
-                    color,
-                    normal,
-                });
+                if DECODE {
+                    voxels.push(Voxel {
+                        x,
+                        y,
+                        z: z as u8,
+                        color,
+                        normal,
+                    });
+                }
                 z += 1;
             }
             if r.u8()? != count {
@@ -667,7 +692,7 @@ mod tests {
         body.extend_from_slice(&0i32.to_le_bytes()); // start
         body.extend_from_slice(&9i32.to_le_bytes()); // inclusive end
         body.extend_from_slice(&[1, 2, 9, 3, 8, 2, 2, 2, 0, 0]);
-        let (v, stored) = decode_columns(&body, 0, 4, 8, [1, 1, 5]).unwrap();
+        let (v, stored) = read_columns::<true>(&body, 0, 4, 8, [1, 1, 5]).unwrap();
         assert_eq!(stored, [Some(body[8..].to_vec())]);
         assert_eq!(
             v.iter().map(|v| (v.z, v.color)).collect::<Vec<_>>(),
@@ -675,7 +700,92 @@ mod tests {
         );
         // Mismatched trailing count (data byte 6 of the column).
         body[8 + 6] = 1;
-        assert!(decode_columns(&body, 0, 4, 8, [1, 1, 5]).is_err());
+        assert!(read_columns::<true>(&body, 0, 4, 8, [1, 1, 5]).is_err());
+    }
+
+    #[test]
+    fn validate_limb_count_matches_parse_on_valid_and_malformed_inputs() {
+        let valid = VxlWriter {
+            model: &synthetic_model(),
+        }
+        .write();
+        assert_eq!(Vxl::validate_limb_count(&valid), Ok(2));
+
+        // Every truncation produces the exact same Result (including `needed`).
+        for cut in 0..=valid.len() {
+            assert_eq!(
+                Vxl::validate_limb_count(&valid[..cut]),
+                Vxl::parse(&valid[..cut]).map(|v| v.limbs.len()),
+                "cut {cut}"
+            );
+        }
+
+        // Bad magic.
+        let mut bad_magic = valid.clone();
+        bad_magic[0] = b'X';
+        assert_eq!(
+            Vxl::validate_limb_count(&bad_magic),
+            Vxl::parse(&bad_magic).map(|v| v.limbs.len())
+        );
+
+        // Mismatched limb and tailer counts.
+        let mut bad_counts = valid.clone();
+        bad_counts[24..28].copy_from_slice(&3u32.to_le_bytes());
+        assert_eq!(
+            Vxl::validate_limb_count(&bad_counts),
+            Vxl::parse(&bad_counts).map(|v| v.limbs.len())
+        );
+
+        // A maximum-sized grid needs much larger offset tables.
+        let mut huge_grid = valid.clone();
+        let size_at = huge_grid.len() - LIMB_TAILER_LEN + 88;
+        huge_grid[size_at..size_at + 3].fill(255);
+        assert!(Vxl::parse(&huge_grid).is_err());
+        assert_eq!(
+            Vxl::validate_limb_count(&huge_grid),
+            Vxl::parse(&huge_grid).map(|v| v.limbs.len())
+        );
+    }
+
+    #[test]
+    fn column_validation_checks_offsets_heights_and_exact_span_errors() {
+        let check = |start: i32, end: i32, data: &[u8], expected: Result<()>| {
+            let mut body = start.to_le_bytes().to_vec();
+            body.extend_from_slice(&end.to_le_bytes());
+            body.extend_from_slice(data);
+            let size = [1, 1, 5];
+            assert_eq!(
+                read_columns::<true>(&body, 0, 4, 8, size).map(|_| ()),
+                expected
+            );
+            assert_eq!(
+                read_columns::<false>(&body, 0, 4, 8, size).map(|_| ()),
+                expected
+            );
+        };
+        check(-2, 0, &[], Err(Error::Invalid("VXL column offset")));
+        check(0, -2, &[], Err(Error::Invalid("VXL column end")));
+        check(
+            2,
+            1,
+            &[0; 8],
+            Err(Error::Invalid("VXL column ends before it starts")),
+        );
+        check(
+            0,
+            6,
+            &[4, 2, 1, 2, 3, 4, 2],
+            Err(Error::Invalid("VXL voxel above the limb's height")),
+        );
+        check(0, 2, &[5, 0, 0], Ok(())); // hollow closing span
+        // Truncation occurs before the first out-of-bounds voxel.
+        check(0, 3, &[3, 4, 9, 1], Err(Error::Truncated { needed: 6 }));
+        check(
+            0,
+            9,
+            &[1, 2, 9, 3, 8, 2, 1, 2, 0, 0],
+            Err(Error::Invalid("VXL span counts differ")),
+        );
     }
 
     #[test]

@@ -7,6 +7,33 @@ use crate::lex::{self, FinalLine, RawSection};
 use crate::table::{Table, name_hash};
 use crate::{Quirks, Warning, WarningKind};
 
+// spec: S-0001 claim 3 (line length limit)
+const LINE_LIMIT: usize = 511;
+// spec: S-0001 claim 2 (CR is deleted wherever it appears)
+const CR: u8 = 13;
+// spec: S-0001 Terms (a line ends at a line feed)
+const LF: u8 = 10;
+
+/// Kept bytes of one physical line (S-0001 claims 2 to 4), matching `lex::lex`.
+fn kept_line_bytes<'a>(segment: &'a [u8], scratch: &'a mut [u8; LINE_LIMIT]) -> &'a [u8] {
+    // spec: S-0001 claim 4 (a NUL ends the line's content)
+    let content = segment
+        .iter()
+        .position(|&b| b == 0)
+        .map_or(segment, |nul| &segment[..nul]);
+    // spec: S-0001 claims 2 and 3 (CR deleted; CR bytes do not count towards the limit)
+    let content = content.strip_suffix(&[CR]).unwrap_or(content);
+    if !content.contains(&CR) {
+        return &content[..content.len().min(LINE_LIMIT)];
+    }
+    let mut len = 0;
+    for &b in content.iter().filter(|&&b| b != CR).take(LINE_LIMIT) {
+        scratch[len] = b;
+        len += 1;
+    }
+    &scratch[..len]
+}
+
 /// One entry: a key and its stored value (S-0003 Terms), with its line.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Entry {
@@ -151,6 +178,34 @@ impl Document {
         };
         doc.duplicate_warnings(warnings);
         doc
+    }
+
+    /// Whether a fresh load of `bytes` holds at least one non-empty section
+    /// (S-0001 claims 5 and 12), without building sections or lookup tables.
+    /// Agrees with `!Document::parse(bytes, quirks, &mut Vec::new()).is_empty()`.
+    pub fn has_section(bytes: &[u8], quirks: Quirks) -> bool {
+        let mut seen_header = false;
+        let mut scratch = [0u8; LINE_LIMIT];
+        let mut segments = bytes.split(|&b| b == LF).peekable();
+        while let Some(segment) = segments.next() {
+            // spec: S-0001 claim 5 (the final line, with no line feed after it, is ignored)
+            if segments.peek().is_none() && quirks.ini_final_line_needs_newline {
+                break;
+            }
+            let kept = kept_line_bytes(segment, &mut scratch);
+            match lex::classify(kept, quirks.ini_trim_defect) {
+                lex::Line::Header(_) => seen_header = true,
+                lex::Line::Entry { .. } => {
+                    // spec: S-0001 claim 7 (lines before the first header are ignored)
+                    // spec: S-0001 claim 12 (a section with no entries does not exist)
+                    if seen_header {
+                        return true;
+                    }
+                }
+                lex::Line::Ignored => {}
+            }
+        }
+        false
     }
 
     /// An empty document.
@@ -993,5 +1048,50 @@ mod tests {
         // No warning about repeated hashes when the earlier file has none.
         let (_, w) = layered("[T]\nCost=A\n", "[T]\nCost=B\n", q);
         assert!(w.is_empty());
+    }
+
+    /// spec: S-0001 claims 1, 2, 3, 4, 5, 7, 11 and 12
+    #[test]
+    fn has_section_matches_parse_is_empty() {
+        let long_pad = " ".repeat(509);
+        let cases: Vec<Vec<u8>> = vec![
+            b"".to_vec(),
+            b"; comment only\n".to_vec(),
+            b"Key=1\n".to_vec(),
+            b"Key=1\n[Empty]\n".to_vec(),
+            b"[Empty]\nKey=\nKey=   ; comment\n=val\n".to_vec(),
+            b"[T]\nKey=1".to_vec(),
+            b"[T]\nKey=1\n".to_vec(),
+            b"[T]\r\nKey=1\r\n".to_vec(),
+            b"[T]\rKey=1\n".to_vec(),
+            b"[T]\rKey=1\r".to_vec(),
+            b"[T]\nKey=1\r2\n".to_vec(),
+            b"[T]\nKey\x00=1\n".to_vec(),
+            b"\xef\xbb\xbf[T]\nKey=1\n".to_vec(),
+            b"\xef\xbb\xbf\n[T]\nKey=1\n".to_vec(),
+            format!("{long_pad}[T]\nKey=1\n").into_bytes(),
+            format!("{}[T]\nKey=1\n", " ".repeat(508)).into_bytes(),
+            b"[A]\n[B]\n     Key =val\n".to_vec(),
+            b"[A]\n   =   \n".to_vec(),
+            b"[]\nk=v\n".to_vec(),
+        ];
+        for needs_newline in [true, false] {
+            for trim_defect in [true, false] {
+                let q = Quirks {
+                    ini_final_line_needs_newline: needs_newline,
+                    ini_trim_defect: trim_defect,
+                    ..Quirks::default()
+                };
+                for c in &cases {
+                    let parsed = !Document::parse(c, q, &mut Vec::new()).is_empty();
+                    assert_eq!(
+                        Document::has_section(c, q),
+                        parsed,
+                        "needs_newline={needs_newline} trim_defect={trim_defect} input={:?}",
+                        String::from_utf8_lossy(c)
+                    );
+                }
+            }
+        }
     }
 }

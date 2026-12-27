@@ -3,8 +3,6 @@
 //! multiplayer maps with their start positions, the sound and speech
 //! databases, and the sound bank.
 
-use std::sync::Arc;
-
 use glasnost_audio::bank::{self, SoundBank};
 use glasnost_audio::music_files::InstallMusic;
 use glasnost_audio::names::SoundNames;
@@ -258,14 +256,20 @@ pub fn start_count_of(doc: &Document) -> u32 {
         .count() as u32
 }
 
-/// A database file read through the game's search order and parsed.
-async fn database(vfs: &Vfs, name: &str) -> Option<Document> {
-    let f = glasnost_convert::inputs::read(vfs, name).await?;
-    Some(Document::parse(
-        &f.bytes,
-        Default::default(),
-        &mut Vec::new(),
-    ))
+/// Parse each database as its batch arrives so only the documents persist.
+async fn databases<const N: usize>(vfs: &Vfs, names: [&str; N]) -> [Option<Document>; N] {
+    let mut docs = [const { None }; N];
+    let files = docs
+        .iter_mut()
+        .zip(names)
+        .filter_map(|(slot, name)| Some((slot, vfs.resolve(name)?)));
+    vfs.visit_resolved(files, |slot, result| {
+        if let Ok(bytes) = result {
+            *slot = Some(Document::parse(&bytes, Default::default(), &mut Vec::new()));
+        }
+    })
+    .await;
+    docs
 }
 
 /// Reads the install's menus data: the base rules resolved, the
@@ -279,14 +283,29 @@ pub async fn prepare(vfs: &mut Vfs) -> Result<Install, String> {
     for w in std::mem::take(&mut table.warnings) {
         log::warn!("{w}");
     }
-    let import = glasnost_convert::import(vfs, &glasnost_convert::ImportOptions::default()).await;
-    let resolved = glasnost_rules::resolve_ruleset(
-        Some((import.tree.clone(), import.provenance.clone())),
+    let options = glasnost_convert::ImportOptions {
+        diagnostics: false,
+        ..Default::default()
+    };
+    // Drop the input files, documents and registries before resolving, and
+    // the resolved tree before scanning maps. Only the typed rules and hash
+    // are used to prepare the menus.
+    let glasnost_convert::Import {
+        tree, provenance, ..
+    } = glasnost_convert::import(vfs, &options).await;
+    let glasnost_rules::Resolved {
+        ruleset,
+        sim_rules_hash,
+        ..
+    } = glasnost_rules::resolve_ruleset_with(
+        Some((tree, provenance)),
         &[],
+        glasnost_rules::ResolveOptions {
+            render_rules_hash: false,
+        },
     )
     .map_err(|e| format!("the rules did not resolve: {e}"))?;
-    let sim = Arc::new(SimRules::new(&resolved.ruleset, &resolved.sim_rules_hash));
-    let setup = setup_rules(&resolved.ruleset, &sim);
+    let setup = setup_rules(&ruleset, &SimRules::new(&ruleset, &sim_rules_hash));
     if setup.countries.len() < 2 {
         return Err("the rules offer fewer than two countries".into());
     }
@@ -312,21 +331,15 @@ pub async fn prepare(vfs: &mut Vfs) -> Result<Install, String> {
     if maps.is_empty() {
         return Err("no multiplayer map with two start positions was found".into());
     }
-    let names = SoundNames::from_ruleset(&resolved.ruleset);
+    let names = SoundNames::from_ruleset(&ruleset);
     // spec: S-0005 Import mapping (`soundmd.ini`, the sound database; `evamd.ini`, the speech database)
-    let sounds = database(vfs, "soundmd.ini").await;
-    let speech = database(vfs, "evamd.ini").await;
+    let [sounds, speech] = databases(vfs, ["soundmd.ini", "evamd.ini"]).await;
     let (bank, report) = bank::discover(vfs).await;
     // spec: S-0703 claim 8 (the track files are found once, when the program starts, through the mounted archives and loose files)
     let music = InstallMusic::read(vfs).await;
     if let Some(m) = music.as_ref() {
         // spec: S-0703 Edge cases (outside a game the side restrictions are checked against the sides of the rules data)
-        let sides: Vec<String> = resolved
-            .ruleset
-            .sides
-            .iter()
-            .map(|s| s.name.clone())
-            .collect();
+        let sides: Vec<String> = ruleset.sides.iter().map(|s| s.name.clone()).collect();
         for w in m.db.side_warnings(&sides) {
             log::warn!("{w}");
         }
@@ -349,7 +362,7 @@ pub async fn prepare(vfs: &mut Vfs) -> Result<Install, String> {
         maps,
         map_hashes,
         map_info,
-        rules_hash: resolved.sim_rules_hash.clone(),
+        rules_hash: sim_rules_hash,
         names,
         sounds,
         speech,
@@ -364,6 +377,71 @@ pub async fn prepare(vfs: &mut Vfs) -> Result<Install, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// spec: S-0005 claim 16, S-0001 claims 3 and 12. Both databases need
+    /// the full read to find a section and together exceed the 4 MiB budget.
+    #[test]
+    fn large_database_fallback_and_parsing_use_separate_groups() {
+        use glasnost_vfs::source::{ByteSource, MemSource, ReadFuture};
+        use glasnost_vfs::{GameOptions, PickedFile};
+        use pollster::block_on;
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        struct Database {
+            name: &'static str,
+            bytes: MemSource,
+            reads: Rc<RefCell<Vec<&'static str>>>,
+        }
+        impl ByteSource for Database {
+            fn len(&self) -> u64 {
+                self.bytes.len()
+            }
+            fn read_at(&self, offset: u64, len: usize) -> ReadFuture<'_> {
+                if len as u64 == self.len() {
+                    self.reads.borrow_mut().push(self.name);
+                }
+                self.bytes.read_at(offset, len)
+            }
+        }
+
+        // A single batch sorts reads by source ID, so mount in reverse.
+        let names = ["soundmd.ini", "evamd.ini"];
+        let reads = Rc::new(RefCell::new(Vec::new()));
+        let files = names
+            .into_iter()
+            .rev()
+            .map(|name| {
+                let mut bytes = vec![b';'; 2 * 1024 * 1024];
+                bytes.extend_from_slice(format!("\n[Db]\nFile={name}\n").as_bytes());
+                PickedFile {
+                    path: name.into(),
+                    source: Rc::new(Database {
+                        name,
+                        bytes: MemSource(bytes),
+                        reads: reads.clone(),
+                    }),
+                }
+            })
+            .collect();
+        let mut vfs = Vfs::default();
+        block_on(vfs.mount_install(files));
+        block_on(vfs.mount_startup(GameOptions {
+            mod_layer: true,
+            ..Default::default()
+        }));
+        let inputs = block_on(glasnost_convert::inputs::read_inputs(
+            &vfs,
+            None,
+            None,
+            Default::default(),
+        ));
+        assert_eq!(inputs.missing_databases, ["artmd.ini", "thememd.ini"]);
+        for (doc, name) in block_on(databases(&vfs, names)).into_iter().zip(names) {
+            assert_eq!(doc.unwrap().value(b"Db", b"File"), Some(name.as_bytes()));
+        }
+        assert_eq!(*reads.borrow(), names.repeat(2));
+    }
 
     /// spec: S-0009 claim 23 (start waypoints among 0 … 7; −1 does not count)
     #[test]

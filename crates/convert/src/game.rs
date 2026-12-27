@@ -3,11 +3,13 @@
 //! theater's tile catalogue (S-0010 claims 1 to 5) and the decoded map
 //! (S-0009). Shared by the map viewer and the headless runner.
 
+use std::collections::BTreeMap;
+
 use glasnost_ini::Document;
 use glasnost_map::Map;
 use glasnost_map::terrain::TileCatalogue;
-use glasnost_rules::Resolved;
 use glasnost_rules::layers::Layers;
+use glasnost_rules::{ResolveOptions, Resolved};
 use glasnost_vfs::Vfs;
 use glasnost_vfs::theater::Theater;
 
@@ -15,6 +17,56 @@ use crate::inputs::{InputFile, Parsed};
 use crate::map::{DecodeContext, Decoded, decode, theater_of, to_vfs_theater};
 use crate::theater::{Catalogue, data_file_names};
 use crate::{Import, ImportOptions};
+
+/// Options controlling optional work during [`load_with`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LoadOptions {
+    /// Build value provenance, coverage rows, keep `import.tree` intact and
+    /// compute `render_rules_hash` (needed for `rules explain`, viewer
+    /// inspection and digest verification; off for live play where the
+    /// resolved tree is reused directly). Defaults to `true`.
+    pub diagnostics: bool,
+    /// Cache up to 8 MiB of complete plain tile files with readable headers
+    /// while building the catalogue. The viewer fetches uncached files on demand.
+    pub retain_tile_files: bool,
+}
+
+impl Default for LoadOptions {
+    fn default() -> Self {
+        Self {
+            diagnostics: true,
+            retain_tile_files: false,
+        }
+    }
+}
+
+impl LoadOptions {
+    /// Fast options for starting a live match: skips diagnostic-only
+    /// provenance, coverage rows and `render_rules_hash`, avoids cloning
+    /// `import.tree` into `resolve_ruleset_with` (moving it into
+    /// `GameInputs::resolved.tree`), and enables the bounded tile cache
+    /// for scene asset loading.
+    pub const fn for_play() -> Self {
+        Self {
+            diagnostics: false,
+            retain_tile_files: true,
+        }
+    }
+}
+
+/// Output of [`load_with`]: [`GameInputs`] plus the already-parsed map
+/// document and any retained tile file bytes.
+pub struct LoadedGame {
+    /// The game inputs.
+    pub inputs: GameInputs,
+    /// The map file's parsed INI document, reused so callers do not parse the
+    /// map a second time.
+    pub map_doc: Document,
+    /// Complete plain tile files cached during catalogue construction, keyed
+    /// by upper-case file name. This may contain a subset of the files read
+    /// and is empty unless [`LoadOptions::retain_tile_files`] is set.
+    pub retained_tiles: BTreeMap<Vec<u8>, Vec<u8>>,
+}
 
 /// A map's game inputs.
 pub struct GameInputs {
@@ -45,7 +97,25 @@ async fn read_named(vfs: &Vfs, name: &str) -> Option<Vec<u8>> {
 /// install mounted in `vfs`, whose search order is built, with our own patch
 /// layers `layers` after the converted tree ([`Layers::REFERENCE`]: none,
 /// the reference ruleset; M8 step C7).
+///
+/// Preserves full diagnostic outputs (`provenance`, `coverage`, `import.tree`
+/// and `render_rules_hash`); callers that skip diagnostics or want the parsed
+/// map document and retained tile bytes use [`load_with`].
 pub async fn load(vfs: &mut Vfs, bytes: Vec<u8>, origin: String, layers: Layers) -> GameInputs {
+    load_with(vfs, bytes, origin, layers, LoadOptions::default())
+        .await
+        .inputs
+}
+
+/// [`load`] with explicit [`LoadOptions`], also returning the parsed map
+/// document and any cached tile files.
+pub async fn load_with(
+    vfs: &mut Vfs,
+    bytes: Vec<u8>,
+    origin: String,
+    layers: Layers,
+    load_options: LoadOptions,
+) -> LoadedGame {
     let mut problems = Vec::new();
     // design: perf (#570): the theater, last rules layer and decoder use
     // the same document. Only the final decode needs to expand the packs.
@@ -54,29 +124,53 @@ pub async fn load(vfs: &mut Vfs, bytes: Vec<u8>, origin: String, layers: Layers)
         origin,
         bytes,
     };
-    let mut options = ImportOptions::default();
+    let mut options = ImportOptions {
+        diagnostics: load_options.diagnostics,
+        ..Default::default()
+    };
     let parsed = Parsed::new(&file, options.ini);
     let theater: Theater = to_vfs_theater(theater_of(&parsed.doc));
     options.theater = Some(theater);
-    let (import, doc) = crate::import_with_map(vfs, &options, Some(parsed)).await;
+    let (mut import, doc) = crate::import_with_map(vfs, &options, Some(parsed)).await;
     drop(file);
     problems.extend(import.errors.iter().cloned());
-    let resolved = glasnost_rules::resolve_ruleset(
-        Some((import.tree.clone(), import.provenance.clone())),
+    let (tree, provenance) = if load_options.diagnostics {
+        (import.tree.clone(), import.provenance.clone())
+    } else {
+        (
+            std::mem::replace(
+                &mut import.tree,
+                glasnost_rules::jsonc::object(std::iter::empty()),
+            ),
+            std::mem::take(&mut import.provenance),
+        )
+    };
+    let resolved = glasnost_rules::resolve_ruleset_with(
+        Some((tree, provenance)),
         &layers.sources(),
+        ResolveOptions {
+            render_rules_hash: load_options.diagnostics,
+        },
     )
     .map_err(|e| e.to_string());
     let mut catalogue = Catalogue::default();
     let mut tiles = None;
+    let mut retained_tiles = BTreeMap::new();
     // spec: S-0010 claim 1 (the theater data file, by table T)
     for name in data_file_names(theater) {
         if let Some(b) = read_named(vfs, &name).await {
             let tdoc = Document::parse(&b, Default::default(), &mut Vec::new());
             catalogue = Catalogue::read(&tdoc, theater);
             problems.extend(catalogue.warnings.iter().cloned());
-            let (t, warnings) = catalogue.tile_catalogue_from(vfs).await;
+            let (t, warnings, retained) = if load_options.retain_tile_files {
+                catalogue.tile_catalogue_from_retaining(vfs).await
+            } else {
+                let (t, w) = catalogue.tile_catalogue_from(vfs).await;
+                (t, w, BTreeMap::new())
+            };
             problems.extend(warnings);
             tiles = Some(t);
+            retained_tiles = retained;
             break;
         }
     }
@@ -97,14 +191,18 @@ pub async fn load(vfs: &mut Vfs, bytes: Vec<u8>, origin: String, layers: Layers)
             None => w.text.clone(),
         })
         .collect();
-    GameInputs {
-        map,
-        map_warnings,
-        import,
-        resolved,
-        catalogue,
-        tiles,
-        problems,
+    LoadedGame {
+        inputs: GameInputs {
+            map,
+            map_warnings,
+            import,
+            resolved,
+            catalogue,
+            tiles,
+            problems,
+        },
+        map_doc: doc,
+        retained_tiles,
     }
 }
 

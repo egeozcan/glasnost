@@ -82,17 +82,20 @@ pub struct Inputs {
     pub mode_warnings: Vec<crate::layers::Warning>,
 }
 
+fn origin_of(vfs: &Vfs, r: &Resolved) -> String {
+    match r {
+        Resolved::Loose { name, .. } => format!("loose file {name}"),
+        Resolved::Member(_) => vfs.describe(r),
+    }
+}
+
 /// Reads one file through the game's search order.
 pub async fn read(vfs: &Vfs, name: &str) -> Option<InputFile> {
     let r = vfs.resolve(name)?;
     let bytes = vfs.read_resolved(&r).await.ok()?;
-    let origin = match &r {
-        Resolved::Loose { name, .. } => format!("loose file {name}"),
-        Resolved::Member(_) => vfs.describe(&r),
-    };
     Some(InputFile {
         name: name.to_owned(),
-        origin,
+        origin: origin_of(vfs, &r),
         bytes,
     })
 }
@@ -139,28 +142,93 @@ pub(crate) async fn read_with_art(
     mode: Option<&str>,
     quirks: Quirks,
 ) -> (Inputs, Option<Parsed<InputFile>>) {
+    // Prefix length tried first when checking whether required INI databases
+    // hold at least one section without reading and parsing the whole file.
+    const REQUIRED_PROBE_LEN: u64 = 4096;
+
     let mut inputs = Inputs {
-        base: read(vfs, BASE_RULES).await,
-        language: read(vfs, LANGUAGE_RULES).await,
         case_clashes: vfs.case_clashes().to_vec(),
         ..Inputs::default()
     };
-    let art = read(vfs, ART).await.map(|f| Parsed::new(f, quirks));
-    if let Some(m) = mode {
-        inputs.mode = read(vfs, m).await;
+    let mut art = None;
+    let main = [
+        (Some(BASE_RULES), &mut inputs.base),
+        (Some(LANGUAGE_RULES), &mut inputs.language),
+        (Some(ART), &mut art),
+        (mode, &mut inputs.mode),
+    ]
+    .into_iter()
+    .filter_map(|(name, slot)| {
+        let name = name?;
+        let file = vfs.resolve(name)?;
+        Some(((slot, name, origin_of(vfs, &file)), file))
+    });
+    vfs.visit_resolved(main, |(slot, name, origin), result| {
+        *slot = result.ok().map(|bytes| InputFile {
+            name: name.to_owned(),
+            origin,
+            bytes,
+        });
+    })
+    .await;
+    let art = art.map(|f| Parsed::new(f, quirks));
+
+    // Check required databases (S-0005 claim 16) using `Document::has_section`
+    // over a coalesced prefix read first, falling back to full reads only when
+    // the prefix does not yet contain a complete non-empty section.
+    let mut db_ok = [false; REQUIRED_DATABASES.len()];
+    let mut probe_reqs: Vec<(usize, Resolved)> = Vec::new();
+    for (i, &name) in REQUIRED_DATABASES.iter().enumerate() {
+        if name == ART {
+            db_ok[i] = art.as_ref().is_some_and(|a| !a.doc.is_empty());
+        } else if let Some(r) = vfs.resolve(name) {
+            probe_reqs.push((i, r));
+        }
     }
-    for name in REQUIRED_DATABASES {
-        let ok = if name == ART {
-            art.as_ref().is_some_and(|a| !a.doc.is_empty())
-        } else {
-            read(vfs, name)
-                .await
-                .is_some_and(|f| !Document::parse(&f.bytes, quirks, &mut Vec::new()).is_empty())
+    if !probe_reqs.is_empty() {
+        let probe_items: Vec<Resolved> = probe_reqs.iter().map(|(_, r)| r.clone()).collect();
+        let probes = vfs
+            .read_resolved_prefixes(&probe_items, REQUIRED_PROBE_LEN)
+            .await;
+        let mut need_full: Vec<(usize, Resolved)> = Vec::new();
+        // On a proper prefix, treat the cut final line as unterminated so only
+        // complete newline-terminated lines can confirm a section early.
+        let prefix_quirks = Quirks {
+            ini_final_line_needs_newline: true,
+            ..quirks
         };
-        if !ok {
+        for ((i, r), res) in probe_reqs.into_iter().zip(probes) {
+            let file_len = r.len();
+            match res {
+                Ok(prefix) => {
+                    if (prefix.len() as u64) == file_len {
+                        db_ok[i] = Document::has_section(&prefix, quirks);
+                    } else if Document::has_section(&prefix, prefix_quirks) {
+                        db_ok[i] = true;
+                    } else {
+                        need_full.push((i, r));
+                    }
+                }
+                // Retry full-file read if a source rejected the shorter prefix.
+                Err(glasnost_vfs::MountError::Io(_)) if REQUIRED_PROBE_LEN < file_len => {
+                    need_full.push((i, r));
+                }
+                Err(_) => {}
+            }
+        }
+        vfs.visit_resolved(need_full, |i, result| {
+            if let Ok(bytes) = result {
+                db_ok[i] = Document::has_section(&bytes, quirks);
+            }
+        })
+        .await;
+    }
+    for (i, &name) in REQUIRED_DATABASES.iter().enumerate() {
+        if !db_ok[i] {
             inputs.missing_databases.push(name.to_owned());
         }
     }
+
     let mut names = vec![BASE_RULES, LANGUAGE_RULES];
     names.extend(REQUIRED_DATABASES);
     names.extend(mode);

@@ -904,6 +904,18 @@ pub fn wanted_files(
     catalogue: &Catalogue,
     exists: &dyn Fn(&[u8]) -> bool,
 ) -> BTreeSet<Vec<u8>> {
+    let art = art_document(import);
+    wanted_files_with_art(map, cells, import, catalogue, exists, &art)
+}
+
+pub(crate) fn wanted_files_with_art(
+    map: &Map,
+    cells: &CellGrid,
+    import: &Import,
+    catalogue: &Catalogue,
+    exists: &dyn Fn(&[u8]) -> bool,
+    art: &Document,
+) -> BTreeSet<Vec<u8>> {
     let mut out = BTreeSet::new();
     let mut tiles = BTreeSet::new();
     for (_, cell) in cells.iter() {
@@ -927,11 +939,10 @@ pub fn wanted_files(
         );
     }
 
-    let art = art_document(import);
     let mut add_art = |kind: Kind, idx: usize| {
         art_files(import, kind, idx, &mut out);
         if kind == Kind::Buildings {
-            slot_files(import, &art, idx, &mut out);
+            slot_files(import, art, idx, &mut out);
         }
     };
     let used_overlays: BTreeSet<u8> = map.cells.iter().map(|(_, c)| c.overlay).collect();
@@ -1070,8 +1081,12 @@ fn art_files(import: &Import, kind: Kind, idx: usize, out: &mut BTreeSet<Vec<u8>
 /// live game can create types the map does not hold (deploys, production,
 /// spawned aircraft and missiles).
 pub fn game_files(import: &Import) -> BTreeSet<Vec<u8>> {
-    let mut out = BTreeSet::new();
     let art = art_document(import);
+    game_files_with_art(import, &art)
+}
+
+pub(crate) fn game_files_with_art(import: &Import, art: &Document) -> BTreeSet<Vec<u8>> {
+    let mut out = BTreeSet::new();
     for &(kind, idx) in import.arts.keys() {
         // spec: S-0306 claim 28 and S-0007 claim 27 (a projectile's sprite or voxel body)
         if matches!(
@@ -1087,7 +1102,7 @@ pub fn game_files(import: &Import) -> BTreeSet<Vec<u8>> {
             out.extend(a.voxels.values().map(|v| upper(v)));
         }
         if kind == Kind::Buildings {
-            slot_files(import, &art, idx, &mut out);
+            slot_files(import, art, idx, &mut out);
         }
         // spec: S-0520 claim 3 (a crate placed during play is an overlay of its cell and is drawn:
         // the crate types' sprites, which a skirmish map's own crates never bring, S-0009 claim 12)
@@ -1121,6 +1136,14 @@ pub fn named_palette_files(
     theater: glasnost_vfs::theater::Theater,
 ) -> BTreeSet<Vec<u8>> {
     let art = art_document(import);
+    named_palette_files_with_art(import, theater, &art)
+}
+
+pub(crate) fn named_palette_files_with_art(
+    import: &Import,
+    theater: glasnost_vfs::theater::Theater,
+    art: &Document,
+) -> BTreeSet<Vec<u8>> {
     import
         .arts
         .iter()
@@ -1137,12 +1160,9 @@ pub fn named_palette_files(
         .collect()
 }
 
-/// The import's art file as a document (empty without one).
-fn art_document(import: &Import) -> Document {
-    match &import.art_file {
-        Some(f) => Document::parse(&f.bytes, Default::default(), &mut Vec::new()),
-        None => Document::empty(Default::default()),
-    }
+/// The import's art file as a shared document (empty without one).
+fn art_document(import: &Import) -> Arc<Document> {
+    import.art_document()
 }
 
 /// The sprites of the animations a building of type `idx` starts when it
@@ -1360,7 +1380,7 @@ fn read_companion(bytes: Option<&[u8]>) -> Result<(SignedImage, (i32, i32)), Str
 /// What a scene's builder keeps for drawing more items later: the art file,
 /// cell lights, palette rows and the images already added to the scene.
 pub struct Painter {
-    art: Document,
+    art: Arc<Document>,
     lights: Lights,
     rows: Rows,
     /// The shared 1 × 1 images of the target lines and of the pixel
@@ -1849,8 +1869,17 @@ pub fn build_parts_with(
     live: bool,
     canvas: voxel::VoxelCanvas,
 ) -> (Built, Painter) {
+    let art = art_document(inputs.import);
+    build_parts_with_art(inputs, live, canvas, art)
+}
+
+pub(crate) fn build_parts_with_art(
+    inputs: &Inputs,
+    live: bool,
+    canvas: voxel::VoxelCanvas,
+    art: Arc<Document>,
+) -> (Built, Painter) {
     let import = inputs.import;
-    let art = art_document(import);
     let mut b = Builder {
         map: inputs.map,
         rules: inputs.rules,
@@ -6772,9 +6801,9 @@ impl Painter {
         with_upper(file, |k| self.shps.get_mut(k))?.as_mut()
     }
 
-    fn new(art: Document, canvas: voxel::VoxelCanvas) -> Self {
+    fn new(art: impl Into<Arc<Document>>, canvas: voxel::VoxelCanvas) -> Self {
         Self {
-            art,
+            art: art.into(),
             lights: Lights {
                 side: 0,
                 cells: Vec::new(),
