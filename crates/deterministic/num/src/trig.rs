@@ -45,7 +45,7 @@ pub fn table_index(x: F64, mode: Rounding) -> u32 {
 // spec: S-0105 F1 and Quirks (quirks.table_trig_negative_bias; fixed: exact rounding)
 pub fn table_index_b(x: F64, mode: Rounding, bias: bool) -> u32 {
     // spec: S-0105 F1 (I = trunc(x × 2607.594482421875), half table steps), S-0205 claim 7 (a conversion to an integer: common form, wrapped modulo 2^32, 0 from 2^63)
-    let i = i64::from(x.mul(half_steps_per_radian(), mode).to_i32_common());
+    let i = i64::from(x.mul(HALF_STEPS_PER_RADIAN, mode).to_i32_common());
     let s = if i >= 0 || bias {
         // spec: S-0105 F1 (σ = min((trunc(I / 2) mod 8192) + (|I| mod 2), 8191))
         let half = i / 2;
@@ -59,11 +59,10 @@ pub fn table_index_b(x: F64, mode: Rounding, bias: bool) -> u32 {
 }
 
 /// 2607.594482421875 = 16384/2π rounded to single precision (S-0105 F1),
-/// an exact binary value: 10680707 / 4096.
-fn half_steps_per_radian() -> F64 {
-    // spec: S-0105 F1 (the factor 2607.594482421875, exactly 10680707 / 4096)
-    F64::from_parts(false, 10680707, -12, Rounding::TowardZero)
-}
+/// an exact binary value: 10680707 / 4096, precomputed as a binary64 bit
+/// pattern (verified bit-for-bit against [`F64::from_parts`] in unit tests).
+// spec: S-0105 F1 (the factor 2607.594482421875, exactly 10680707 / 4096)
+const HALF_STEPS_PER_RADIAN: F64 = F64(0x40a4_5f30_6000_0000);
 
 /// sinT x (S-0105 F1).
 pub fn sin_t(x: F64, mode: Rounding) -> F64 {
@@ -106,11 +105,16 @@ pub fn acos_t(x: F64, mode: Rounding) -> F64 {
 mod tests {
     use super::*;
 
+    // spec: S-0105 F1 (the factor 2607.594482421875, exactly 10680707 / 4096)
     #[allow(clippy::disallowed_types)]
     #[test]
     fn factor_is_exact() {
         assert_eq!(
-            f64::from_bits(half_steps_per_radian().0).to_bits(),
+            HALF_STEPS_PER_RADIAN,
+            F64::from_parts(false, 10680707, -12, Rounding::TowardZero)
+        );
+        assert_eq!(
+            f64::from_bits(HALF_STEPS_PER_RADIAN.0).to_bits(),
             2607.594482421875f64.to_bits()
         );
     }
@@ -123,7 +127,7 @@ mod tests {
         let step = |k: i64| {
             // k half steps: k / 2607.594482421875 radians (slightly over, so I = k).
             F64::from_i64(k, rz)
-                .div(half_steps_per_radian(), Rounding::Nearest)
+                .div(HALF_STEPS_PER_RADIAN, Rounding::Nearest)
                 .add(F64::from_parts(false, 1, -40, rz), rz)
         };
         assert_eq!(table_index(step(0), rz), 0);
@@ -144,7 +148,7 @@ mod tests {
         let rz = Rounding::TowardZero;
         let step = |k: i64| {
             F64::from_i64(k, rz)
-                .div(half_steps_per_radian(), Rounding::Nearest)
+                .div(HALF_STEPS_PER_RADIAN, Rounding::Nearest)
                 .add(F64::from_parts(false, 1, -40, rz), rz)
         };
         for k in [0, 1, 4, 5, 16383] {

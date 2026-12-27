@@ -49,47 +49,56 @@ pub fn table_root_parts(n: u64, mode: Rounding) -> Option<(u32, u32)> {
     if n == 0 {
         return None;
     }
-    // spec: S-0204 F1 (n is converted to single precision: 24 significant bits; to nearest, n may round up to 2^64)
-    let n = single_of_integer(n, mode);
-    let len = 128 - n.leading_zeros();
-    let z = (len - 1) / 2;
-    // spec: S-0204 F1 (n / 4^z truncated toward zero to 14 significant binary digits)
-    let r = if len > 14 {
-        let top = n >> (len - 14);
-        isqrt(top << (len - 14 + 46 - 2 * z))
-    } else {
-        // spec: S-0204 F1 (root truncated to 24 significant digits: 2^46 scale for 2^23 ≤ R < 2^24)
-        isqrt(n << (46 - 2 * z))
+    // spec: S-0204 F1 (n is converted to single precision: 24 significant bits;
+    // toward zero, truncating to 24 bits preserves the bit length and top 14 bits
+    // so it is a no-op before 14-bit truncation; to nearest, n may round up into
+    // a higher 14-bit bucket or carry to 2^64)
+    let (len, top) = match mode {
+        Rounding::TowardZero => {
+            let len = 64 - n.leading_zeros();
+            let top = if len > 14 { n >> (len - 14) } else { n };
+            (len, top)
+        }
+        Rounding::Nearest => single_top14_nearest(n),
     };
+    let z = (len - 1) / 2;
+    // spec: S-0204 F1 (n / 4^z truncated toward zero to 14 significant binary digits;
+    // root truncated to 24 significant digits: 2^46 scale for 2^23 ≤ R < 2^24; radicand < 2^48)
+    let shift = if len > 14 {
+        len - 14 + 46 - 2 * z
+    } else {
+        46 - 2 * z
+    };
+    let r = (top << shift).isqrt();
     Some((r as u32, z))
 }
 
-/// `n` (non-negative integer) as the integer value of the single nearest to
-/// it by `mode`; 128 bits wide, since rounding to nearest carries the top of
-/// the 64-bit range to 2^64 (#295).
-// spec: S-0205 claim 4 (single precision keeps 24 significant bits)
-fn single_of_integer(n: u64, mode: Rounding) -> u128 {
-    let n = u128::from(n);
-    let len = 128 - n.leading_zeros();
+/// Returns `(len, top)` for `n > 0` after rounding to single precision (24
+/// significant bits, ties to even) and truncating to at most 14 significant
+/// bits: `len` is the bit length of the rounded integer (`1..=65`, reaching
+/// `65` when the top of `u64` carries to `2^64`, #295), and `top` is its top
+/// 14 bits (or `n` unchanged when `len <= 14`).
+// spec: S-0205 claim 4 (single precision keeps 24 significant bits), S-0204 F1 (14-bit truncation)
+fn single_top14_nearest(n: u64) -> (u32, u64) {
+    let len = 64 - n.leading_zeros();
     // spec: S-0205 claim 4 (single precision has a 24-bit significand)
     if len <= 24 {
-        return n;
+        // spec: S-0204 F1 (14 significant binary digits)
+        let top = if len > 14 { n >> (len - 14) } else { n };
+        return (len, top);
     }
     let sh = len - 24;
     let t = n >> sh;
-    let rem = n & ((1u128 << sh) - 1);
-    let t = match mode {
-        Rounding::TowardZero => t,
-        Rounding::Nearest => {
-            let half = 1u128 << (sh - 1);
-            if rem > half || (rem == half && t & 1 == 1) {
-                t + 1
-            } else {
-                t
-            }
-        }
-    };
-    t << sh
+    let rem = n & ((1u64 << sh) - 1);
+    let half = 1u64 << (sh - 1);
+    let t = t + u64::from(rem + (t & 1) > half);
+    if t == (1u64 << 24) {
+        // spec: S-0204 F1 (carry into next power of two, including 2^64 at len = 64: top 14 bits are 2^13)
+        (len + 1, 1u64 << 13)
+    } else {
+        // spec: S-0204 F1 (top 14 of the 24 significant bits)
+        (len, t >> 10)
+    }
 }
 
 /// r(n) as a single-precision value (S-0204 F1).
@@ -97,9 +106,9 @@ pub fn table_root(n: u64, mode: Rounding) -> F32 {
     match table_root_parts(n, mode) {
         None => F32::ZERO,
         Some((r, z)) => {
-            // spec: S-0204 F1 (r = R × 2^(z − 23))
-            F64::from_parts(false, u128::from(r), z as i32 - 23, Rounding::TowardZero)
-                .to_f32(Rounding::TowardZero)
+            // spec: S-0204 F1 (r = R × 2^(z − 23), 2^23 ≤ R < 2^24, 0 ≤ z ≤ 32)
+            // nocite: binary32 field layout (exponent bias 127, 23-bit fraction mask)
+            F32(((z + 127) << 23) | (r & 0x7f_ffff))
         }
     }
 }
@@ -148,9 +157,8 @@ pub fn table_root_real(x: F64, table: bool, mode: Rounding) -> F64 {
     };
     // spec: S-0105 F1 (the exact root, truncated to 24 significant digits)
     let r = isqrt(radicand);
-    F64::from_parts(false, r, zeta - 23, Rounding::TowardZero)
-        .to_f32(Rounding::TowardZero)
-        .to_f64()
+    // nocite: binary64 field layout (normal exponent bias 1023; 2^23 ≤ r < 2^24, −75 ≤ ζ ≤ 63, widened from binary32)
+    F64((((zeta + 1023) as u64) << 52) | ((r as u64 & 0x7f_ffff) << 29))
 }
 
 /// ⌊r(n)⌋, the distance term of S-0204 claim 5; with `table` false
@@ -200,7 +208,29 @@ pub const ATAN_EXCEPTIONS: [u16; 50] = [
     4069,
 ];
 
+/// Compile-time bitset of [`ATAN_EXCEPTIONS`] over the 4097 table indices
+/// `0..=4096` for O(1) membership checks.
+// nocite: compile-time bitset indexing ATAN_EXCEPTIONS (4097 table indices, 64 bits per word)
+const ATAN_EXCEPTION_BITS: [u64; 65] = {
+    let mut bits = [0u64; 65];
+    let mut j = 0;
+    while j < ATAN_EXCEPTIONS.len() {
+        let idx = ATAN_EXCEPTIONS[j] as usize;
+        bits[idx >> 6] |= 1u64 << (idx & 63);
+        j += 1;
+    }
+    bits
+};
+
+/// Whether table index `i` is in [`ATAN_EXCEPTIONS`] (`0..=4096`).
+// nocite: O(1) bitset lookup over ATAN_EXCEPTIONS (indices 0..=4096, 64 bits per word)
+#[inline]
+fn is_atan_exception(i: u32) -> bool {
+    i <= 4096 && ((ATAN_EXCEPTION_BITS[(i >> 6) as usize] >> (i & 63)) & 1) != 0
+}
+
 /// The direction constants of S-0204 F3.
+#[derive(Clone, Copy)]
 struct DirConst {
     h: F64,
     c1: F64,
@@ -208,19 +238,24 @@ struct DirConst {
     c2: F64,
 }
 
-fn dir_const() -> DirConst {
-    let rz = Rounding::TowardZero;
-    DirConst {
-        // spec: S-0204 F3 (h = 13176795 / 2^23, single-precision π/2)
-        h: F64::from_parts(false, 13176795, -23, rz),
-        // spec: S-0204 F3 (c₁ = 884279719003555 / 2^49, double-precision π/2)
-        c1: F64::from_parts(false, 884279719003555, -49, rz),
-        // spec: S-0204 F3 (π_d = 884279719003555 / 2^48)
-        pi_d: F64::from_parts(false, 884279719003555, -48, rz),
-        // spec: S-0204 F3 (c₂ = −5733986146512111 / 2^39)
-        c2: F64::from_parts(true, 5733986146512111, -39, rz),
-    }
-}
+/// Precomputed IEEE 754 binary64 bit patterns of the direction constants of
+/// S-0204 F3; unit tests verify bit-for-bit equality with [`F64::from_parts`].
+// spec: S-0204 F3 (h = 13176795 / 2^23, c₁ = 884279719003555 / 2^49, π_d = 884279719003555 / 2^48, c₂ = −5733986146512111 / 2^39)
+const DIR_CONST: DirConst = DirConst {
+    // spec: S-0204 F3 (h = 13176795 / 2^23, single-precision π/2)
+    h: F64(0x3ff9_21fb_6000_0000),
+    // spec: S-0204 F3 (c₁ = 884279719003555 / 2^49, double-precision π/2)
+    c1: F64(0x3ff9_21fb_5444_2d18),
+    // spec: S-0204 F3 (π_d = 884279719003555 / 2^48)
+    pi_d: F64(0x4009_21fb_5444_2d18),
+    // spec: S-0204 F3 (c₂ = −5733986146512111 / 2^39)
+    c2: F64(0xc0c4_5f07_af68_ecef),
+};
+
+/// Precomputed IEEE 754 binary64 bit pattern of σ = 3276705 / 2^27 (S-0204 F3);
+/// unit tests verify bit-for-bit equality with [`F64::from_parts`].
+// spec: S-0204 F3 (σ = 3276705 / 2^27)
+const DIR_SIGMA: F64 = F64(0x3f98_ffd0_8000_0000);
 
 /// The direction of point Q from point P (S-0204 claim 8, F3), from the
 /// map-axis differences dx = x_Q − x_P and dy = y_Q − y_P in leptons. With
@@ -235,9 +270,9 @@ pub fn direction(dx: i64, dy: i64, table: bool) -> Facing {
         return exact_direction(x, y);
     }
     let rz = Rounding::TowardZero;
-    let k = dir_const();
-    let ax = u128::from(x.unsigned_abs());
-    let ay = u128::from(y.unsigned_abs());
+    let k = DIR_CONST;
+    let ax = x.unsigned_abs();
+    let ay = y.unsigned_abs();
     let (theta, index) = if x == 0 {
         let t = if y > 0 {
             k.h
@@ -249,24 +284,28 @@ pub fn direction(dx: i64, dy: i64, table: bool) -> Facing {
         (t, None)
     } else {
         // spec: S-0204 F3 (i = ⌊2^27 |Y| / (3276705 |X|)⌋)
-        let i = (ay << 27) / (3276705 * ax);
-        // spec: S-0204 F3 (A = T(i) for i ≤ 4096, h beyond)
-        let a = if i <= 4096 {
-            F32(ATAN[i as usize]).to_f64()
+        // nocite: u64 fast path when |X|, |Y| < 2^37 so |Y| << 27 and 3276705 * |X| fit in u64
+        let i = if (ax | ay) < (1u64 << 37) {
+            u128::from((ay << 27) / (3276705 * ax))
         } else {
-            k.h
+            (u128::from(ay) << 27) / (3276705 * u128::from(ax))
+        };
+        // spec: S-0204 F3 (A = T(i) for i ≤ 4096, h beyond)
+        let (a, idx) = if i <= 4096 {
+            (F32(ATAN[i as usize]).to_f64(), Some(i as u32))
+        } else {
+            (k.h, None)
         };
         let base = if x > 0 { a } else { k.pi_d.sub(a, rz) };
         let t = if y < 0 { base.negated() } else { base };
-        (t, Some(i))
+        (t, idx)
     };
     // spec: S-0204 F3 (φ = trunc(trunc53(trunc53(θ − c₁) × c₂)) mod 65536)
     let v = theta.sub(k.c1, rz).mul(k.c2, rz);
     let t = v.trunc_i128().unwrap_or(0);
     let mut phi = t.rem_euclid(65536) as i32;
     if let Some(i) = index
-        && i <= 4096
-        && ATAN_EXCEPTIONS.contains(&(i as u16))
+        && is_atan_exception(i)
     {
         // spec: S-0204 F3 (one facing unit nearer to map east, or map west when X < 0)
         let axis = if x > 0 { 16383 } else { 49153 };
@@ -285,7 +324,7 @@ pub fn direction(dx: i64, dy: i64, table: bool) -> Facing {
 /// (`None` when X is 0).
 // spec: S-0204 F3 (the table index, 4097 entries; an index beyond the table gives h)
 pub fn table_angle_real(x: F64, y: F64, mode: Rounding) -> (F64, Option<u32>) {
-    let k = dir_const();
+    let k = DIR_CONST;
     let x = x.to_f32(mode).to_f64();
     let y = y.to_f32(mode).to_f64();
     let zero = F64::ZERO;
@@ -301,8 +340,7 @@ pub fn table_angle_real(x: F64, y: F64, mode: Rounding) -> (F64, Option<u32>) {
         return (t, None);
     }
     // spec: S-0204 F3 (σ = 3276705 / 2^27; the quotient Y / X and its quotient by σ are doubles, truncated to the index)
-    let sigma = F64::from_parts(false, 3276705, -27, Rounding::TowardZero);
-    let q = y.abs().div(x.abs(), mode).div(sigma, mode);
+    let q = y.abs().div(x.abs(), mode).div(DIR_SIGMA, mode);
     let i = q.trunc_i128().unwrap_or(i128::MAX).clamp(0, 1 << 20) as u32;
     // spec: S-0204 F3 (A = T(i) for i ≤ 4096, h beyond)
     let a = if i <= 4096 {
@@ -320,13 +358,12 @@ pub fn table_angle_real(x: F64, y: F64, mode: Rounding) -> (F64, Option<u32>) {
 /// applied for the index (towards 16383 for X > 0, 49153 for X < 0).
 // spec: S-0204 F3 (facings modulo 65536; the table exceptions up to index 4096)
 pub fn facing_of_angle(theta: F64, index: Option<u32>, x_positive: bool, mode: Rounding) -> i64 {
-    let k = dir_const();
+    let k = DIR_CONST;
     // spec: S-0204 F3 (φ = trunc(trunc₅₃(trunc₅₃(θ − c₁) × c₂)))
     let v = theta.sub(k.c1, mode).mul(k.c2, mode);
     let mut phi = v.trunc_i128().unwrap_or(0) as i64;
     if let Some(i) = index
-        && i <= 4096
-        && ATAN_EXCEPTIONS.contains(&(i as u16))
+        && is_atan_exception(i)
     {
         // spec: S-0204 F3 (one facing unit nearer to map east, or map west when X < 0)
         let axis = if x_positive { 16383 } else { 49153 };
@@ -348,14 +385,14 @@ pub fn facing_of_angle(theta: F64, index: Option<u32>, x_positive: bool, mode: R
 /// The result is not reduced modulo 65536 (the caller narrows it).
 // spec: S-0204 F6 (the correction follows the sign of the angle supplied, not of the table argument)
 pub fn pitch_of_angle(alpha: F64, index: Option<u32>, mode: Rounding) -> i64 {
-    let k = dir_const();
+    let k = DIR_CONST;
     // spec: S-0204 F6 (p_s = trunc(trunc₅₃(trunc₅₃(α_s − c₁) × c₂)))
     let ps = alpha
         .sub(k.c1, mode)
         .mul(k.c2, mode)
         .trunc_i128()
         .unwrap_or(0) as i64;
-    let exception = index.is_some_and(|i| i <= 4096 && ATAN_EXCEPTIONS.contains(&(i as u16)));
+    let exception = index.is_some_and(is_atan_exception);
     // spec: S-0204 F6 (e = 1 for a positive angle, −1 for a negative one, 0 for zero, at an exception index)
     let e = if !exception {
         0
@@ -449,8 +486,7 @@ fn single_parts(s: F32) -> Option<(bool, u64, i32)> {
 
 /// The constants c₁ (π/2) and c₂ (−32767/π) of S-0204 F3, as doubles.
 pub fn direction_constants() -> (F64, F64) {
-    let k = dir_const();
-    (k.c1, k.c2)
+    (DIR_CONST.c1, DIR_CONST.c2)
 }
 
 /// The exact direction (S-0204 Edge cases, `quirks.table_direction` off):
@@ -899,5 +935,50 @@ mod tests {
             pitch_of_angle(F64::ZERO, Some(1024), RZ),
             pitch_of_angle(F64::ZERO, None, RZ)
         );
+    }
+
+    // spec: S-0204 F3 (precomputed direction constants match F64::from_parts bit-for-bit)
+    #[test]
+    fn dir_const_matches_from_parts() {
+        assert_eq!(
+            DIR_CONST.h,
+            F64::from_parts(false, 13176795, -23, RZ),
+            "h bit pattern"
+        );
+        assert_eq!(
+            DIR_CONST.c1,
+            F64::from_parts(false, 884279719003555, -49, RZ),
+            "c1 bit pattern"
+        );
+        assert_eq!(
+            DIR_CONST.pi_d,
+            F64::from_parts(false, 884279719003555, -48, RZ),
+            "pi_d bit pattern"
+        );
+        assert_eq!(
+            DIR_CONST.c2,
+            F64::from_parts(true, 5733986146512111, -39, RZ),
+            "c2 bit pattern"
+        );
+        assert_eq!(
+            DIR_SIGMA,
+            F64::from_parts(false, 3276705, -27, RZ),
+            "sigma bit pattern"
+        );
+    }
+
+    // spec: S-0204 F3 (O(1) bitset agrees with ATAN_EXCEPTIONS on every index)
+    #[test]
+    fn atan_exception_bitset_matches_slice() {
+        let mut count = 0usize;
+        for i in 0..=5000u32 {
+            let want = i <= 4096 && ATAN_EXCEPTIONS.contains(&(i as u16));
+            assert_eq!(is_atan_exception(i), want, "index {i}");
+            if want {
+                count += 1;
+            }
+        }
+        assert_eq!(count, ATAN_EXCEPTIONS.len());
+        assert!(!is_atan_exception(u32::MAX));
     }
 }
