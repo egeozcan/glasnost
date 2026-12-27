@@ -2616,12 +2616,9 @@ impl Client {
                 s.route_key(false);
             }
             // spec: S-0201 claim 16. A network pump can run immediately.
-            if self.shell.screen == Screen::Game
-                || self.session.is_some()
-                || self.keyboard.is_some()
-            {
-                self.cancel_game_gesture();
-            }
+            // Any screen can lose releases, including contacts still held
+            // after a disconnect has already removed the game.
+            self.cancel_game_gesture();
         }
     }
 
@@ -3946,6 +3943,13 @@ pub(super) mod idle_loop_tests {
             const { std::cell::RefCell::new(crate::game::link::LinkState::Connecting) };
         static TEST_LINK_SENT: std::cell::RefCell<Option<Vec<u8>>> = const { std::cell::RefCell::new(None) };
         static TEST_LINK_REPLY: std::cell::RefCell<Option<Vec<u8>>> = const { std::cell::RefCell::new(None) };
+    }
+
+    pub(in crate::game) fn take_relay_packet() -> Option<glasnost_net::lobby::ToRelay> {
+        use glasnost_net::lobby::wire;
+        TEST_LINK_SENT
+            .take()
+            .map(|bytes| wire::decode(&bytes).unwrap())
     }
 
     struct MockLink;
@@ -5366,7 +5370,7 @@ pub(super) mod idle_loop_tests {
         unchanged_production(&mut c, orders);
     }
 
-    fn chat_over_direct_capture(radar: bool) -> Client {
+    pub(in crate::game) fn chat_over_direct_capture(radar: bool) -> Client {
         let mut c = chat_over_game(240, true);
         let s = access_tests::session_mut(&mut c);
         let me = usize::from(s.play.me().0);
@@ -5404,13 +5408,7 @@ pub(super) mod idle_loop_tests {
     // Releasing either one cannot let the next finger send the draft.
     fn check_interrupted_send(mut c: Client, game: Point, key_first: bool, key_up_first: bool) {
         use super::access_tests::session;
-        use glasnost_net::lobby::{ToRelay, wire};
         use touch::Phase;
-        let sent = || {
-            TEST_LINK_SENT
-                .take()
-                .map(|bytes| wire::decode::<ToRelay>(&bytes).unwrap())
-        };
         let send = c.keyboard_done_rect().unwrap().centre();
         let orders = session(&c).play.game.replay().orders.len();
         let mods = Modifiers::default();
@@ -5434,7 +5432,7 @@ pub(super) mod idle_loop_tests {
         let before = c.probe();
         let (lift, at) = finger(key_up_first);
         c.touch(Phase::End, lift, at, start + 20, mods);
-        assert_eq!(sent(), None);
+        assert_eq!(take_relay_packet(), None);
         assert_eq!(c.active_text(), Some((6, "draft".into())));
         // A pointer leave, cancellation or duplicate release of a retry
         // must not lose the other finger, even across ID reuse.
@@ -5447,7 +5445,7 @@ pub(super) mod idle_loop_tests {
             c.touch(Phase::Start, id, send, start + delay, mods);
             c.touch(up, id, send, start + delay + 10, mods);
             c.touch(Phase::End, id, send, start + delay + 11, mods);
-            assert_eq!(sent(), None, "retry at {delay}");
+            assert_eq!(take_relay_packet(), None, "retry at {delay}");
             assert_eq!(c.active_text(), Some((6, "draft".into())));
             assert!(c.mouse_quiet(start + delay + 11 + touch::MOUSE_QUIET_MS));
         }
@@ -6522,6 +6520,153 @@ pub(super) mod idle_loop_tests {
                 disconnect_during_press(room_with_chat(), NetHit::Host, drawn, touch);
             }
         }
+    }
+
+    // spec: S-0201 claim 16, S-0410 claim 11, S-0214 claim 18.
+    // A disconnect spends the drag. Only blur permits a new tap without
+    // receiving the old finger's release, even after the game is gone.
+    #[test]
+    fn blur_after_disconnect_frees_reconnect_for_a_new_finger() {
+        use crate::game::link::LinkState;
+        use glasnost_net::lobby::ToRelay;
+        use touch::Phase;
+        let mods = Modifiers::default();
+        for radar in [true, false] {
+            for release_focused in [None, Some(false), Some(true)] {
+                let mut c = chat_over_direct_capture(radar);
+                let game = Point::new(if radar { 760 } else { 650 }, 80);
+                let start = c.clock;
+                c.touch(Phase::Start, 1, game, start, mods);
+                assert_eq!(c.touch_radar_id, radar.then_some(1));
+                assert_eq!(c.touch_box_id, (!radar).then_some(1));
+
+                TEST_LINK_STATE.set(LinkState::Closed("test".into()));
+                assert!(c.background_pump(start + 10));
+                assert_eq!(c.shell.screen, Screen::Multiplayer);
+                TEST_LINK_STATE.set(LinkState::Open);
+                c.set_insets(SafeArea::ZERO, 0);
+                let _ = c.frame();
+                c.scroll_screen(c.scroll_metrics.max_scroll());
+                let _ = c.frame();
+                assert!(c.session.is_none() && c.keyboard.is_none());
+                let button = c.net_targets.rect_of(&NetHit::Reconnect).unwrap();
+                let at = c.ui_scale().rect(button).centre();
+                c.touch(Phase::Start, 3, at, start + 20, mods);
+                c.touch(Phase::End, 3, at, start + 30, mods);
+                assert_eq!(take_relay_packet(), None);
+                let blur = start + 30 + touch::MOUSE_QUIET_MS;
+                assert!(c.mouse_quiet(blur));
+
+                let mut last_touch = blur;
+                for (focused, now) in [(false, blur), (true, blur + 10)] {
+                    c.sync_clock(now);
+                    c.focus(focused);
+                    if release_focused == Some(focused) {
+                        last_touch = now + 5;
+                        c.touch(Phase::End, 1, at, last_touch, mods);
+                    }
+                    assert_eq!(take_relay_packet(), None);
+                }
+                let ready = last_touch + touch::MOUSE_QUIET_MS;
+                assert!(c.mouse_quiet(ready - 1));
+                c.sync_clock(ready);
+                assert!(!c.mouse_quiet(ready));
+                c.touch(Phase::Start, 2, at, ready, mods);
+                assert_eq!(take_relay_packet(), None);
+                c.touch(Phase::End, 2, at, ready + 10, mods);
+                assert!(matches!(take_relay_packet(), Some(ToRelay::Rejoin { .. })));
+                c.touch(Phase::End, 2, at, ready + 11, mods);
+                assert_eq!(take_relay_packet(), None);
+            }
+        }
+    }
+
+    fn menu_settings_button() -> (Client, Point) {
+        let c = access_tests::client((393, 852), 100);
+        let settings = c.menu_targets.rect_of(&MenuHit::Settings).unwrap();
+        let at = c.ui_scale().rect(settings).centre();
+        (c, at)
+    }
+
+    // nocite: a captured release may arrive on either side of refocus.
+    #[test]
+    fn menu_blur_drops_late_touch_and_mouse_releases() {
+        use touch::Phase;
+        let mods = Modifiers::default();
+        for touch in [true, false] {
+            for release_focused in [false, true] {
+                let (mut c, at) = menu_settings_button();
+                if touch {
+                    c.touch(Phase::Start, 1, at, 0, mods);
+                } else {
+                    c.pointer_down(Button::Left, at);
+                }
+                c.sync_clock(100);
+                c.focus(false);
+                if release_focused {
+                    c.focus(true);
+                }
+                if touch {
+                    c.touch(Phase::End, 1, at, 150, mods);
+                } else {
+                    c.pointer_up(Button::Left, at, mods);
+                }
+                c.focus(true);
+                assert_eq!(
+                    c.shell.screen,
+                    Screen::Menu,
+                    "touch={touch} release_focused={release_focused}"
+                );
+            }
+        }
+    }
+
+    // nocite: an application blur can cost the menu its touch release.
+    #[test]
+    fn menu_blur_without_release_allows_a_fresh_touch_or_mouse_click() {
+        use touch::Phase;
+        let mods = Modifiers::default();
+        for touch in [true, false] {
+            let (mut c, at) = menu_settings_button();
+            c.touch(Phase::Start, 1, at, 0, mods);
+            c.sync_clock(100);
+            c.focus(false);
+            c.sync_clock(200);
+            c.focus(true);
+            assert_eq!(c.shell.screen, Screen::Menu);
+            if touch {
+                c.touch(Phase::Start, 2, at, 210, mods);
+                c.touch(Phase::End, 2, at, 220, mods);
+            } else {
+                let ready = 100 + touch::MOUSE_QUIET_MS;
+                assert!(c.mouse_quiet(ready - 1));
+                c.sync_clock(ready);
+                assert!(!c.mouse_quiet(ready));
+                access_tests::click_at(&mut c, at);
+            }
+            assert_eq!(c.shell.screen, Screen::Settings);
+        }
+    }
+
+    // nocite: room controls must not consume delayed button releases.
+    #[test]
+    fn room_blur_cancels_pending_click_without_silencing_the_mouse() {
+        use glasnost_net::lobby::ToRelay;
+        let mut c = room_with_chat();
+        let _ = c.frame();
+        let back = c.setup_targets.rect_of(&SetupHit::Back).unwrap();
+        let at = c.ui_scale().rect(back).centre();
+        assert!(matches!(take_relay_packet(), Some(ToRelay::Create { .. })));
+        c.pointer_down(Button::Left, at);
+        c.focus(false);
+        c.focus(true);
+        c.pointer_up(Button::Left, at, Modifiers::default());
+        assert_eq!(c.shell.screen, Screen::Room);
+        assert_eq!(take_relay_packet(), None);
+        assert!(!c.mouse_quiet(c.clock));
+        access_tests::click_at(&mut c, at);
+        assert_eq!(c.shell.screen, Screen::Multiplayer);
+        assert_eq!(take_relay_packet(), Some(ToRelay::Leave));
     }
 
     // nocite: a game chat line expires on the device's displayed clock.
