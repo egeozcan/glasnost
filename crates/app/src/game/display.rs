@@ -16,7 +16,7 @@
 //! coordinates to view pixels; the window layer (`super::window`) converts
 //! nothing else. Nothing here reaches the simulation.
 
-use glasnost_ui::geom::{MIN_UI, Point};
+use glasnost_ui::geom::{MIN_COMPACT_UI, MIN_UI, Point};
 
 use super::touch::WheelDelta;
 
@@ -30,9 +30,16 @@ pub const AUTO: u8 = 0;
 // design: readable text and display scale (lead's request 2026-11-10): Auto, 1x, 2x, 3x
 pub const CHOICES: [u8; 4] = [AUTO, 1, 2, 3];
 
-/// The largest factor (the last of [`CHOICES`]); Auto never goes past it.
+/// The largest factor on desktop displays (the last of [`CHOICES`]); Auto
+/// never goes past it on desktop viewports.
 // design: readable text and display scale (lead's request 2026-11-10): at most 3x
 pub const MAX_FACTOR: i32 = 3;
+
+/// The largest Auto factor on ultra-high-density compact mobile phones
+/// (e.g. 1440px WQHD+ displays at 3.5×–4× DPR), so touch targets keep their
+/// full physical tap size.
+// nocite: our own mobile display scaling cap
+pub const MAX_COMPACT_FACTOR: i32 = 4;
 
 /// The factor a setting asks for on a display with the host's
 /// `host_scale` (device pixels per logical pixel), before the window's
@@ -50,13 +57,40 @@ pub fn wanted(setting: u8, host_scale: f64) -> i32 {
     (host_scale.round() as i32).clamp(1, MAX_FACTOR)
 }
 
+/// The smallest logical view size [`factor`] preserves on a window of
+/// `physical` pixels at `host_scale`: desktop windows (`>= MIN_UI` in CSS
+/// pixels) keep at least [`MIN_UI`] (640 × 480); genuinely compact (mobile
+/// portrait or landscape) viewports use [`MIN_COMPACT_UI`] (320 × 280) so
+/// high-DPR phones keep crisp scaling instead of dropping to 1× microscopic
+/// pixels.
+fn min_view_for(host_scale: f64, physical: (i32, i32)) -> (i32, i32) {
+    if host_scale.is_finite() && host_scale > 0.0 {
+        let css_w = f64::from(physical.0) / host_scale;
+        let css_h = f64::from(physical.1) / host_scale;
+        if css_w < f64::from(MIN_UI.0) || css_h < f64::from(MIN_UI.1) {
+            return MIN_COMPACT_UI;
+        }
+    }
+    MIN_UI
+}
+
 /// The factor used on a window of `physical` pixels: [`wanted`], lowered
 /// (never below 1) until the view keeps at least the smallest interface
-/// size the screens are laid out for, `glasnost_ui::geom::MIN_UI`.
+/// size for that viewport ([`MIN_UI`] on desktop, [`MIN_COMPACT_UI`] on
+/// mobile/compact viewports).
 pub fn factor(setting: u8, host_scale: f64, physical: (i32, i32)) -> i32 {
-    let mut f = wanted(setting, host_scale);
-    // design: readable text and display scale (lead's request 2026-11-10): a factor is lowered until the view keeps at least the smallest interface (640 x 480)
-    while f > 1 && (physical.0 / f < MIN_UI.0 || physical.1 / f < MIN_UI.1) {
+    let min_ui = min_view_for(host_scale, physical);
+    let mut f = if setting == AUTO
+        && min_ui == MIN_COMPACT_UI
+        && host_scale.is_finite()
+        && host_scale > 0.0
+    {
+        (host_scale.round() as i32).clamp(1, MAX_COMPACT_FACTOR)
+    } else {
+        wanted(setting, host_scale)
+    };
+    // design: readable text and display scale (lead's request 2026-11-10): a factor is lowered until the view keeps at least the smallest interface
+    while f > 1 && (physical.0 / f < min_ui.0 || physical.1 / f < min_ui.1) {
         f -= 1;
     }
     f

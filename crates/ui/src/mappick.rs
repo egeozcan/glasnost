@@ -16,9 +16,9 @@ use std::borrow::Cow;
 
 use crate::draw::{DrawList, Rgba, colour};
 use crate::font;
-use crate::geom::{Point, Rect};
+use crate::geom::{self, Point, Rect, SafeArea};
 use crate::setup::{MapEntry, Setup, SetupHit};
-use crate::widget::{self, Targets};
+use crate::widget::{self, ScrollMetrics, Targets};
 
 /// What the picker knows of a map besides its entry.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -607,6 +607,10 @@ pub struct MapPicker {
     pub scroll: usize,
     /// Whether typing goes to the search.
     pub typing: bool,
+    /// Rows visible at the current viewport size (0 uses desktop [`ROWS`]).
+    pub visible_rows: usize,
+    /// Smooth pixel scroll offset for compact mobile map lists.
+    pub scroll_px: i32,
 }
 
 /// The filters' row: kind, label, left offset and width.
@@ -621,20 +625,69 @@ const FILTERS: [(FilterKind, &str, i32, i32); 4] = [
 const SORT_AT: (&str, i32, i32) = ("Sort", 420, 180);
 
 impl MapPicker {
+    /// Visible list row count and row height in logical pixels for a window of
+    /// `size` (`(ROWS, ROW_H)` on desktop, responsive touch-sized rows on
+    /// compact screens).
+    pub fn list_metrics(size: (i32, i32)) -> (usize, i32) {
+        if !geom::is_compact(size) {
+            return (ROWS, ROW_H);
+        }
+        let (_w, h) = size;
+        if geom::is_portrait(size) {
+            let row_h = 40;
+            let list_h = (h - 350).max(row_h);
+            let rows = (list_h / row_h).max(1) as usize;
+            (rows, row_h)
+        } else {
+            let row_h = 36;
+            let list_h = (h - 156).max(row_h);
+            let rows = (list_h / row_h).max(1) as usize;
+            (rows, row_h)
+        }
+    }
+
     /// The scroll that keeps list position `at` of `len` rows in view.
     pub fn reveal(&mut self, at: usize, len: usize) {
+        let visible = if self.visible_rows == 0 {
+            ROWS
+        } else {
+            self.visible_rows
+        };
+        self.reveal_rows(at, len, visible);
+    }
+
+    /// The scroll that keeps list position `at` of `len` rows in view with
+    /// `visible` rows shown at once.
+    pub fn reveal_rows(&mut self, at: usize, len: usize, visible: usize) {
+        let visible = visible.max(1);
+        let old = self.scroll;
         if at < self.scroll {
             self.scroll = at;
-        } else if at >= self.scroll + ROWS {
-            self.scroll = at + 1 - ROWS;
+        } else if at >= self.scroll + visible {
+            self.scroll = at + 1 - visible;
         }
-        self.scroll = self.scroll.min(len.saturating_sub(ROWS));
+        self.scroll = self.scroll.min(len.saturating_sub(visible));
+        if self.scroll != old {
+            self.scroll_px = (self.scroll as i32) * 40;
+        }
     }
 
     /// Scrolls the list by `d` rows within `len` rows.
     pub fn scroll_by(&mut self, d: i32, len: usize) {
+        let visible = if self.visible_rows == 0 {
+            ROWS
+        } else {
+            self.visible_rows
+        };
+        self.scroll_by_rows(d, len, visible);
+    }
+
+    /// Scrolls the list by `d` rows within `len` rows for `visible` rows shown.
+    pub fn scroll_by_rows(&mut self, d: i32, len: usize, visible: usize) {
+        let visible = visible.max(1);
         let s = (self.scroll as i64 + i64::from(d)).max(0) as usize;
-        self.scroll = s.min(len.saturating_sub(ROWS));
+        self.scroll = s.min(len.saturating_sub(visible));
+        self.scroll_px = (self.scroll as i32) * 40;
     }
 
     /// Draws the picker over a window of `size` and lays out its targets.
@@ -651,6 +704,67 @@ impl MapPicker {
         preview: &Shown<'_>,
         hover: Option<Point>,
     ) -> (DrawList, Targets<SetupHit>) {
+        let (d, t, _) = self.view_safe(
+            size,
+            SafeArea::ZERO,
+            maps,
+            facts,
+            selected,
+            shown,
+            preview,
+            hover,
+        );
+        (d, t)
+    }
+
+    /// Draws the picker with device `safe` insets and returns pixel scroll
+    /// metrics for smooth touch scrolling on compact screens.
+    #[allow(clippy::too_many_arguments)]
+    pub fn view_safe(
+        &self,
+        size: (i32, i32),
+        safe: SafeArea,
+        maps: &[MapEntry],
+        facts: &[MapFacts],
+        selected: usize,
+        shown: &[usize],
+        preview: &Shown<'_>,
+        hover: Option<Point>,
+    ) -> (DrawList, Targets<SetupHit>, ScrollMetrics) {
+        self.view_mobile(
+            size, safe, maps, facts, selected, shown, preview, hover, false,
+        )
+    }
+
+    /// [`Self::view_safe`] with `keyboard_mode` to collapse filters, preview,
+    /// and duplicate footer on compact screens while the touch keyboard search
+    /// toolbar is active.
+    #[allow(clippy::too_many_arguments)]
+    pub fn view_mobile(
+        &self,
+        size: (i32, i32),
+        safe: SafeArea,
+        maps: &[MapEntry],
+        facts: &[MapFacts],
+        selected: usize,
+        shown: &[usize],
+        preview: &Shown<'_>,
+        hover: Option<Point>,
+        keyboard_mode: bool,
+    ) -> (DrawList, Targets<SetupHit>, ScrollMetrics) {
+        if geom::is_compact(size) {
+            return self.view_compact(
+                size,
+                safe.clamp_to(size),
+                maps,
+                facts,
+                selected,
+                shown,
+                preview,
+                hover,
+                keyboard_mode,
+            );
+        }
         let mut d = DrawList::new();
         let mut t = Targets::new();
         let (w, h) = size;
@@ -819,7 +933,412 @@ impl MapPicker {
         let done = Rect::new(outer.right() - 120, by, 110, 20);
         widget::button(&mut d, done, "Done", hot(done), true);
         t.push(done, SetupHit::MapsDone);
-        (d, t)
+        (d, t, ScrollMetrics::default())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn view_compact(
+        &self,
+        size: (i32, i32),
+        safe: SafeArea,
+        maps: &[MapEntry],
+        facts: &[MapFacts],
+        selected: usize,
+        shown: &[usize],
+        preview: &Shown<'_>,
+        hover: Option<Point>,
+        keyboard_mode: bool,
+    ) -> (DrawList, Targets<SetupHit>, ScrollMetrics) {
+        let (w, h) = size;
+        let mut d = DrawList::new();
+        let mut t = Targets::new();
+        d.fill(Rect::new(0, 0, w, h), colour::BACKDROP);
+        let outer = Rect::new(0, 0, w, h);
+        let portrait = geom::is_portrait(size);
+        let header_bottom = widget::panel_safe(&mut d, outer, safe, Some("CHOOSE A MAP"), 2);
+        let hot = |r: Rect| hover.is_some_and(|p| r.contains(p));
+        let q = &self.query;
+        let pad = 8;
+        let x0 = safe.left + pad;
+        let inner_w = (w - safe.left - safe.right - pad * 2).max(120);
+        let gap = 6;
+        let footer_h = if keyboard_mode {
+            safe.bottom
+        } else {
+            (if portrait { 56 } else { 48 }) + safe.bottom
+        };
+        let footer_y = (h - footer_h).max(header_bottom + 44);
+        let (_, row_h) = Self::list_metrics(size);
+
+        let list_rect = if keyboard_mode {
+            // Keyboard search mode: keep Search + Clear + full-height live map
+            // list visible above the soft keyboard (no stacked Done or cramping).
+            let mut y = header_bottom + 6;
+            let clear_w = 64;
+            let search_h = 38;
+            let field = Rect::new(x0, y, (inner_w - clear_w - gap).max(80), search_h);
+            let b = widget::search_field_scaled(
+                &mut d,
+                field,
+                &q.search,
+                "Search maps...",
+                self.typing,
+                hot(field),
+                1,
+            );
+            t.push(b, SetupHit::SearchField);
+            let clear = Rect::new(field.right() + gap, y, clear_w, search_h);
+            let can_clear = !q.search.is_empty();
+            widget::button_quiet(&mut d, clear, "Clear", hot(clear), can_clear);
+            if can_clear {
+                t.push(clear, SetupHit::ClearSearch);
+            }
+            y += search_h + 6;
+            Rect::new(x0, y, inner_w, (footer_y - y - 4).max(row_h))
+        } else if portrait {
+            let mut y = header_bottom + 6;
+            // Search + Clear (38px tall touch controls with 150% medium text)
+            let clear_w = 64;
+            let search_h = 38;
+            let field = Rect::new(x0, y, (inner_w - clear_w - gap).max(80), search_h);
+            let b = widget::search_field_scaled(
+                &mut d,
+                field,
+                &q.search,
+                "Search maps...",
+                self.typing,
+                hot(field),
+                1,
+            );
+            t.push(b, SetupHit::SearchField);
+            let clear = Rect::new(field.right() + gap, y, clear_w, search_h);
+            let can_clear = !q.search.is_empty();
+            widget::button_quiet(&mut d, clear, "Clear", hot(clear), can_clear);
+            if can_clear {
+                t.push(clear, SetupHit::ClearSearch);
+            }
+            y += search_h + 6;
+
+            // 2-column filters + Sort row (36px touch-sized steppers)
+            let fh = 36;
+            let fw = (inner_w - gap) / 2;
+            let filters = [
+                (FilterKind::Players, "Players"),
+                (FilterKind::Size, "Size"),
+                (FilterKind::Theater, "Theater"),
+                (FilterKind::Preview, "Preview"),
+            ];
+            for (idx, (k, label)) in filters.into_iter().enumerate() {
+                let col = (idx % 2) as i32;
+                let row = (idx / 2) as i32;
+                let fx = x0 + col * (fw + gap);
+                let rw = if col == 1 { inner_w - fw - gap } else { fw };
+                let r = Rect::new(fx, y + row * (fh + 5), rw, fh);
+                let (a, bb) = widget::choice_touch(&mut d, r, label, &q.value_label(k), true, 1);
+                t.push_choice(a, SetupHit::Filter(k, -1), bb, SetupHit::Filter(k, 1));
+            }
+            y += 2 * (fh + 5);
+            let sort_r = Rect::new(x0, y, inner_w, fh);
+            let (a, bb) = widget::choice_touch(
+                &mut d,
+                sort_r,
+                "Sort",
+                &q.value_label(FilterKind::Sort),
+                true,
+                1,
+            );
+            t.push_choice(
+                a,
+                SetupHit::Filter(FilterKind::Sort, -1),
+                bb,
+                SetupHit::Filter(FilterKind::Sort, 1),
+            );
+            y += fh + 6;
+
+            // Compact horizontal preview strip (hidden only when vertical space is tight, e.g. soft keyboard open)
+            let avail_for_list = footer_y - y - 6;
+            if avail_for_list >= 164 {
+                let prev_h = 78;
+                let pbox_w = (inner_w * 38 / 100).clamp(108, 148);
+                let pbox = Rect::new(x0, y, pbox_w, prev_h);
+                let chosen = shown
+                    .contains(&selected)
+                    .then(|| maps.get(selected))
+                    .flatten();
+                let blank = Shown::NONE;
+                let empty = if chosen.is_some() {
+                    "No preview"
+                } else {
+                    "No map chosen"
+                };
+                draw_preview(
+                    &mut d,
+                    pbox,
+                    if chosen.is_some() { preview } else { &blank },
+                    empty,
+                );
+                let ix = pbox.right() + 8;
+                let iw = (x0 + inner_w - ix).max(40);
+                let mut iy = y + 2;
+                if let Some(m) = chosen {
+                    let f = facts.get(selected).unwrap_or(&NO_FACTS);
+                    let mut line = |d: &mut DrawList, text: &str, ink: Rgba| {
+                        if iy + 13 <= y + prev_h {
+                            d.text_left(Rect::new(ix, iy, iw, 13), &font::fit(text, iw - 4), ink);
+                            iy += 15;
+                        }
+                    };
+                    line(&mut d, &m.label, colour::ACCENT);
+                    line(
+                        &mut d,
+                        &format!("{} start positions", m.starts),
+                        colour::TEXT,
+                    );
+                    if f.size != (0, 0) {
+                        line(
+                            &mut d,
+                            &format!("Size {} x {}", f.size.0, f.size.1),
+                            colour::TEXT,
+                        );
+                    }
+                    if !f.theater.is_empty() {
+                        line(&mut d, &format!("Theater: {}", f.theater), colour::TEXT);
+                    }
+                    if !f.preview {
+                        line(&mut d, "No embedded preview", colour::DIM);
+                    }
+                }
+                y += prev_h + 6;
+            }
+            Rect::new(x0, y, inner_w, (footer_y - y - 6).max(row_h))
+        } else {
+            // Landscape compact (touch-sized 34-36px controls)
+            let mut y = header_bottom + 4;
+            let ch = 34;
+            let sort_w = 180.min(inner_w / 3);
+            let clear_w = 56;
+            let field_w = (inner_w - sort_w - clear_w - 2 * gap).max(80);
+            let field = Rect::new(x0, y, field_w, ch);
+            let b = widget::search_field_scaled(
+                &mut d,
+                field,
+                &q.search,
+                "Search maps...",
+                self.typing,
+                hot(field),
+                1,
+            );
+            t.push(b, SetupHit::SearchField);
+            let clear = Rect::new(field.right() + gap, y, clear_w, ch);
+            let can_clear = !q.search.is_empty();
+            widget::button_quiet(&mut d, clear, "Clear", hot(clear), can_clear);
+            if can_clear {
+                t.push(clear, SetupHit::ClearSearch);
+            }
+            let sort_r = Rect::new(
+                clear.right() + gap,
+                y,
+                x0 + inner_w - clear.right() - gap,
+                ch,
+            );
+            let (a, bb) = widget::choice_touch(
+                &mut d,
+                sort_r,
+                "Sort",
+                &q.value_label(FilterKind::Sort),
+                true,
+                1,
+            );
+            t.push_choice(
+                a,
+                SetupHit::Filter(FilterKind::Sort, -1),
+                bb,
+                SetupHit::Filter(FilterKind::Sort, 1),
+            );
+            y += ch + 5;
+
+            let fw = (inner_w - 3 * gap) / 4;
+            for (idx, (k, label)) in [
+                (FilterKind::Players, "Players"),
+                (FilterKind::Size, "Size"),
+                (FilterKind::Theater, "Theater"),
+                (FilterKind::Preview, "Preview"),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let fx = x0 + idx as i32 * (fw + gap);
+                let rw = if idx == 3 { x0 + inner_w - fx } else { fw };
+                let r = Rect::new(fx, y, rw, ch);
+                let (a, bb) = widget::choice_touch(&mut d, r, label, &q.value_label(k), true, 1);
+                t.push_choice(a, SetupHit::Filter(k, -1), bb, SetupHit::Filter(k, 1));
+            }
+            y += ch + 5;
+
+            let body_h = (footer_y - y - 6).max(row_h);
+            let list_w = (inner_w * 56 / 100).max(160);
+            let px = x0 + list_w + 8;
+            let pw = (x0 + inner_w - px).max(80);
+            let pbox_h = (body_h - 44).clamp(52, 150);
+            let pbox = Rect::new(px, y, pw, pbox_h);
+            let chosen = shown
+                .contains(&selected)
+                .then(|| maps.get(selected))
+                .flatten();
+            let blank = Shown::NONE;
+            let empty = if chosen.is_some() {
+                "No preview"
+            } else {
+                "No map chosen"
+            };
+            draw_preview(
+                &mut d,
+                pbox,
+                if chosen.is_some() { preview } else { &blank },
+                empty,
+            );
+            let mut iy = pbox.bottom() + 4;
+            if let Some(m) = chosen {
+                let f = facts.get(selected).unwrap_or(&NO_FACTS);
+                let info = if f.size != (0, 0) && !f.theater.is_empty() {
+                    format!(
+                        "{} starts | {}x{} | {}",
+                        m.starts, f.size.0, f.size.1, f.theater
+                    )
+                } else {
+                    format!("{} start positions", m.starts)
+                };
+                d.text_left(
+                    Rect::new(px, iy, pw, 13),
+                    &font::fit(&m.label, pw - 4),
+                    colour::ACCENT,
+                );
+                iy += 14;
+                if iy + 13 <= y + body_h {
+                    d.text_left(
+                        Rect::new(px, iy, pw, 13),
+                        &font::fit(&info, pw - 4),
+                        colour::TEXT,
+                    );
+                }
+                iy += 14;
+                if !f.preview && iy + 13 <= y + body_h {
+                    d.text_left(
+                        Rect::new(px, iy, pw, 13),
+                        "No embedded preview",
+                        colour::DIM,
+                    );
+                }
+            }
+            Rect::new(x0, y, list_w, body_h)
+        };
+
+        // Pixel-smooth clipped map list
+        d.fill(list_rect, colour::BACKDROP);
+        d.frame(list_rect, colour::EDGE);
+        let bar_w = 10;
+        let rows_r = Rect::new(
+            list_rect.x + 1,
+            list_rect.y + 1,
+            (list_rect.w - bar_w - 2).max(40),
+            (list_rect.h - 2).max(1),
+        );
+        let content_h = (shown.len() as i32) * row_h;
+        let list_metrics = ScrollMetrics {
+            viewport: rows_r,
+            content_h,
+        };
+        let scroll_px = list_metrics.clamp(self.scroll_px);
+        let mut list_body = DrawList::new();
+        let hot_in = |r: Rect| hover.is_some_and(|p| rows_r.contains(p) && r.contains(p));
+        for (row, &i) in shown.iter().enumerate() {
+            let Some(m) = maps.get(i) else {
+                continue;
+            };
+            let ry = rows_r.y + row as i32 * row_h - scroll_px;
+            if ry + row_h <= rows_r.y || ry >= rows_r.bottom() {
+                continue;
+            }
+            let r = Rect::new(rows_r.x, ry, rows_r.w, row_h);
+            let chosen = i == selected;
+            if chosen {
+                list_body.fill(r, colour::HOT);
+                list_body.frame(r, colour::ACCENT);
+            } else if hot_in(r) {
+                list_body.fill(r, colour::RAISED);
+            } else if row % 2 == 1 {
+                list_body.fill(r, colour::PANEL);
+            }
+            let count = format!("{}p", m.starts);
+            let cw = font::text_width(&count) * 3 / 2 + 12;
+            let ink = if chosen { colour::ACCENT } else { colour::TEXT };
+            list_body.text_left_med(
+                Rect::new(r.x + 6, r.y, (r.w - cw - 8).max(0), r.h),
+                &m.label,
+                ink,
+            );
+            list_body.text_centred_med(
+                Rect::new(r.right() - cw, r.y, cw, r.h),
+                &count,
+                colour::DIM,
+            );
+            t.push_hit_clipped(r, rows_r, SetupHit::PickMap(i));
+        }
+        if shown.is_empty() {
+            list_body.text_centred_med(
+                Rect::new(rows_r.x, rows_r.y + 6, rows_r.w, row_h),
+                "No map matches",
+                colour::DIM,
+            );
+        }
+        d.clipped(rows_r, list_body);
+        widget::scroll_fades(&mut d, list_metrics, scroll_px);
+        let bar = Rect::new(
+            list_rect.right() - bar_w - 1,
+            list_rect.y + 1,
+            bar_w,
+            (list_rect.h - 2).max(0),
+        );
+        widget::scrollbar(&mut d, bar, scroll_px, rows_r.h, content_h);
+
+        // Sticky footer (hidden while keyboard search toolbar provides the single Done button)
+        if !keyboard_mode {
+            let footer = Rect::new(1, footer_y, (w - 2).max(0), (h - footer_y - 1).max(0));
+            d.fill(footer, colour::PANEL);
+            d.fill(Rect::new(footer.x, footer.y, footer.w, 1), colour::ACCENT);
+            let (status, ink) = if shown.is_empty() {
+                ("No map matches".to_owned(), colour::BAD)
+            } else {
+                (
+                    format!("{} of {} maps", shown.len(), maps.len()),
+                    colour::TEXT,
+                )
+            };
+            let foot_h = (footer.h - safe.bottom).max(38);
+            let done_w = 120;
+            let done_h = (foot_h - 10).clamp(36, 44);
+            let done = Rect::new(
+                w - safe.right - pad - done_w,
+                footer.y + (foot_h - done_h) / 2,
+                done_w,
+                done_h,
+            );
+            d.text_left_med(
+                Rect::new(x0, done.y, (done.x - x0 - 8).max(0), done.h),
+                &status,
+                ink,
+            );
+            widget::button_primary(
+                &mut d,
+                done,
+                "Done",
+                hot(done),
+                true,
+                if done_h >= 38 { 2 } else { 1 },
+            );
+            t.push(done, SetupHit::MapsDone);
+        }
+        (d, t, list_metrics)
     }
 }
 

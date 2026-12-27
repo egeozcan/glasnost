@@ -4,8 +4,9 @@
 //! three fields and reports the buttons.
 
 use crate::draw::{DrawList, colour};
-use crate::geom::{Point, Rect};
-use crate::widget::{self, Targets};
+use crate::font;
+use crate::geom::{self, Point, Rect, SafeArea};
+use crate::widget::{self, ScrollMetrics, Targets};
 
 /// A text field of the screen.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -115,6 +116,66 @@ impl NetForm {
         busy: bool,
         hover: Option<Point>,
     ) -> (DrawList, Targets<NetHit>) {
+        let (d, t, _) = self.view_scrolled(size, status, bad, busy, hover, 0);
+        (d, t)
+    }
+
+    /// Draws the screen with vertical `scroll` (used on compact viewports),
+    /// returning scroll bounds alongside the draw list and targets.
+    pub fn view_scrolled(
+        &self,
+        size: (i32, i32),
+        status: &str,
+        bad: bool,
+        busy: bool,
+        hover: Option<Point>,
+        scroll: i32,
+    ) -> (DrawList, Targets<NetHit>, ScrollMetrics) {
+        self.view_safe(size, SafeArea::ZERO, status, bad, busy, hover, scroll)
+    }
+
+    /// Draws the screen with vertical `scroll` and device `safe` insets (also
+    /// accounting for any active on-screen keyboard bottom inset).
+    #[allow(clippy::too_many_arguments)]
+    pub fn view_safe(
+        &self,
+        size: (i32, i32),
+        safe: SafeArea,
+        status: &str,
+        bad: bool,
+        busy: bool,
+        hover: Option<Point>,
+        scroll: i32,
+    ) -> (DrawList, Targets<NetHit>, ScrollMetrics) {
+        self.view_mobile(size, safe, status, bad, busy, hover, scroll, false)
+    }
+
+    /// [`Self::view_safe`] with `hide_footer` to reclaim vertical space on
+    /// compact screens while the touch keyboard toolbar (`Done`) is active.
+    #[allow(clippy::too_many_arguments)]
+    pub fn view_mobile(
+        &self,
+        size: (i32, i32),
+        safe: SafeArea,
+        status: &str,
+        bad: bool,
+        busy: bool,
+        hover: Option<Point>,
+        scroll: i32,
+        hide_footer: bool,
+    ) -> (DrawList, Targets<NetHit>, ScrollMetrics) {
+        if geom::is_compact(size) {
+            return self.view_compact(
+                size,
+                safe.clamp_to(size),
+                status,
+                bad,
+                busy,
+                hover,
+                scroll,
+                hide_footer,
+            );
+        }
         let mut d = DrawList::new();
         let mut t = Targets::new();
         let (w, h) = size;
@@ -185,7 +246,183 @@ impl NetForm {
                 colour::DIM,
             );
         }
-        (d, t)
+        (d, t, ScrollMetrics::default())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn view_compact(
+        &self,
+        size: (i32, i32),
+        safe: SafeArea,
+        status: &str,
+        bad: bool,
+        busy: bool,
+        hover: Option<Point>,
+        scroll: i32,
+        hide_footer: bool,
+    ) -> (DrawList, Targets<NetHit>, ScrollMetrics) {
+        let (w, h) = size;
+        let mut d = DrawList::new();
+        let mut t = Targets::new();
+        d.fill(Rect::new(0, 0, w, h), colour::BACKDROP);
+        let outer = Rect::new(0, 0, w, h);
+        let header_bottom = widget::panel_safe(&mut d, outer, safe, Some("MULTIPLAYER"), 2);
+        let footer_h = if hide_footer {
+            safe.bottom
+        } else {
+            54 + safe.bottom
+        };
+        let vp_x = 1 + safe.left;
+        let vp_w = (w - 2 - safe.left - safe.right).max(120);
+        let viewport = Rect::new(
+            vp_x,
+            header_bottom,
+            vp_w,
+            (h - header_bottom - footer_h).max(40),
+        );
+        let bar_w = 6;
+        let pad = 12;
+        let inner_w = (viewport.w - pad * 2 - bar_w).max(120);
+        let x0 = viewport.x + pad;
+        let hot_in = |r: Rect| hover.is_some_and(|p| viewport.contains(p) && r.contains(p));
+        let hot = |r: Rect| hover.is_some_and(|p| r.contains(p));
+
+        let hint = "Host a room and give its code to the others, or type a code and join.";
+        let hint_lines = font::wrap(hint, inner_w);
+        let status_lines = if status.is_empty() {
+            Vec::new()
+        } else {
+            font::wrap(status, inner_w)
+        };
+        let field_h = 58;
+        let field_gap = 10;
+        let btn_h = 44;
+        let mut content_h =
+            10 + 3 * (field_h + field_gap) + (hint_lines.len() as i32) * 13 + 12 + btn_h + 12;
+        if self.rejoin.is_some() {
+            content_h += btn_h + 10;
+        }
+        if !status_lines.is_empty() {
+            content_h += (status_lines.len() as i32) * 13 + 8;
+        }
+        if !self.build.is_empty() {
+            content_h += 18;
+        }
+        let metrics = ScrollMetrics {
+            viewport,
+            content_h,
+        };
+        let scroll = metrics.clamp(scroll);
+
+        let mut body = DrawList::new();
+        let mut y = viewport.y + 10 - scroll;
+        for (f, label, value) in [
+            (NetField::Name, "Your name", &self.name),
+            (NetField::Relay, "Relay address", &self.relay),
+            (NetField::Code, "Room code", &self.code),
+        ] {
+            let r = Rect::new(x0, y, inner_w, field_h);
+            let b = widget::text_field_stacked(
+                &mut body,
+                r,
+                label,
+                value,
+                self.focus == Some(f),
+                hot_in(r),
+                1,
+            );
+            t.push_scrolled(b, viewport, NetHit::Field(f));
+            y += field_h + field_gap;
+        }
+        for line in &hint_lines {
+            body.text_left(Rect::new(x0, y, inner_w, 12), line, colour::DIM);
+            y += 13;
+        }
+        y += 8;
+        let named = !self.name.trim().is_empty() && !self.relay.trim().is_empty();
+        let can_host = named && !busy;
+        let can_join = can_host && !self.code.trim().is_empty();
+        let half = (inner_w - 10) / 2;
+        let host = Rect::new(x0, y, half, btn_h);
+        let join = Rect::new(x0 + half + 10, y, inner_w - half - 10, btn_h);
+        let host_scale = if half >= 140 { 2 } else { 1 };
+        widget::button_primary(
+            &mut body,
+            host,
+            "Host a room",
+            hot_in(host),
+            can_host,
+            host_scale,
+        );
+        widget::button_scaled(&mut body, join, "Join", hot_in(join), can_join, host_scale);
+        if can_host {
+            t.push_scrolled(host, viewport, NetHit::Host);
+        }
+        if can_join {
+            t.push_scrolled(join, viewport, NetHit::Join);
+        }
+        y += btn_h + 10;
+        if let Some(code) = &self.rejoin {
+            let r = Rect::new(x0, y, inner_w, btn_h);
+            let can = !busy;
+            widget::button_primary(
+                &mut body,
+                r,
+                &format!("Reconnect to game {code}"),
+                hot_in(r),
+                can,
+                1,
+            );
+            if can {
+                t.push_scrolled(r, viewport, NetHit::Reconnect);
+            }
+            y += btn_h + 10;
+        }
+        let status_ink = if bad { colour::BAD } else { colour::TEXT };
+        for line in &status_lines {
+            body.text_left(Rect::new(x0, y, inner_w, 12), line, status_ink);
+            y += 13;
+        }
+        if !status_lines.is_empty() {
+            y += 6;
+        }
+        if !self.build.is_empty() {
+            body.text_left(
+                Rect::new(x0, y, inner_w, 14),
+                &format!("Build {}", self.build),
+                colour::DIM,
+            );
+        }
+        d.clipped(viewport, body);
+        widget::scroll_fades(&mut d, metrics, scroll);
+        widget::scrollbar(
+            &mut d,
+            Rect::new(
+                viewport.right() - bar_w,
+                viewport.y + 2,
+                bar_w,
+                (viewport.h - 4).max(0),
+            ),
+            scroll,
+            viewport.h,
+            content_h,
+        );
+
+        if !hide_footer {
+            let footer = Rect::new(
+                1,
+                viewport.bottom(),
+                (w - 2).max(0),
+                (h - viewport.bottom() - 1).max(0),
+            );
+            d.fill(footer, colour::PANEL);
+            d.fill(Rect::new(footer.x, footer.y, footer.w, 1), colour::EDGE);
+            let back = Rect::new(x0, footer.y + 6, inner_w + bar_w, 42);
+            widget::button_quiet(&mut d, back, "Back", hot(back), true);
+            t.push(back, NetHit::Back);
+        }
+
+        (d, t, metrics)
     }
 }
 
@@ -257,5 +494,30 @@ mod tests {
         f.rejoin = Some("ABCD2345".into());
         let (_, t) = f.view((800, 600), "", false, false, None);
         assert!(t.rect_of(&NetHit::Reconnect).is_some());
+    }
+
+    #[test]
+    fn compact_multiplayer_keeps_all_fields_and_buttons_in_bounds() {
+        let mut f = NetForm::new("wss://relay.example/");
+        f.code = "ABCD2345".into();
+        f.rejoin = Some("EFGH6789".into());
+        for size in [(360, 700), (393, 733), (852, 333)] {
+            let (_, t, m) = f.view_scrolled(size, "Connected", false, false, None, 0);
+            for (r, _) in &t.list {
+                assert!(
+                    r.x >= 0 && r.y >= 0 && r.right() <= size.0 && r.bottom() <= size.1,
+                    "{size:?} {r:?}"
+                );
+            }
+            assert!(t.rect_of(&NetHit::Back).is_some());
+            assert!(t.rect_of(&NetHit::Field(NetField::Name)).is_some());
+            if m.max_scroll() > 0 {
+                let (_, t2, _) =
+                    f.view_scrolled(size, "Connected", false, false, None, m.max_scroll());
+                assert!(t2.rect_of(&NetHit::Reconnect).is_some());
+            } else {
+                assert!(t.rect_of(&NetHit::Reconnect).is_some());
+            }
+        }
     }
 }

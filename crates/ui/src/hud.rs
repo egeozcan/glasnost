@@ -9,7 +9,7 @@ use glasnost_sim::world::{HouseId, World};
 
 use crate::draw::{DrawList, colour};
 use crate::font;
-use crate::geom::{Point, Rect};
+use crate::geom::{self, Point, Rect, SafeArea};
 use crate::modes::Mode;
 use crate::widget::{self, Targets};
 
@@ -177,6 +177,117 @@ pub fn power_meter(w: &World, house: HouseId) -> [i32; 3] {
     ext.map(|e| e.to_i32_common())
 }
 
+/// Compact/touch HUD state (our own client design; presentation only,
+/// never reaches the simulation).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CompactHud {
+    /// Whether the portrait bottom build drawer is currently expanded.
+    pub drawer_open: bool,
+    /// Whether the landscape collapsible right sidebar is collapsed to its
+    /// floating top-right pill (false = sidebar visible by default).
+    pub landscape_collapsed: bool,
+    /// Whether the compact radar overlay is currently open.
+    pub radar_open: bool,
+    /// Whether one-finger box-select mode is armed on the battlefield.
+    pub box_select: bool,
+    /// Whether one or more objects are currently selected.
+    pub has_selection: bool,
+    /// Whether a placement, sell/repair/power or superweapon tool is active.
+    pub tool_active: bool,
+    /// Whether touch controls are shown (enabled automatically on portrait
+    /// screens, HiDPI landscape phone screens, or after touch input).
+    pub touch_ui: bool,
+    /// Safe-area insets in logical UI pixels (notch, rounded corners, home
+    /// bar); backgrounds bleed to the viewport edges while interactive
+    /// controls stay inside.
+    pub safe: SafeArea,
+    /// Whether the secondary touch command row (Scatter + control groups 1–4)
+    /// is currently expanded.
+    pub more_open: bool,
+    /// Whether tapping a control group pill assigns (`true`) or selects
+    /// (`false`) that group.
+    pub group_assign: bool,
+    /// Whether the running match is a network game (surfaces the Chat button).
+    pub networked: bool,
+    /// Active touch long-press on cameo `index`, with progress `0..=100`
+    /// toward the hold/cancel threshold.
+    pub hold_progress: Option<(usize, u8)>,
+    /// Bitmask of populated control groups 1..=4 (bit `g - 1` set when group
+    /// `g` holds live own units) so groups stay pinned and double-tappable.
+    pub populated_groups: u8,
+    /// Which populated control group `1..=4` (if any) matches the current
+    /// selection, highlighted on the persistent quick-recall strip.
+    pub active_group: Option<u8>,
+}
+
+impl CompactHud {
+    /// Whether the game HUD should use the compact mobile layout at `size`.
+    /// Portrait viewports (`w < 640`) always use it; short landscape viewports
+    /// (`h < 480`) use it when touch/mobile UI is active so desktop mouse
+    /// windows keep the classic sidebar.
+    pub fn use_compact(self, size: (i32, i32)) -> bool {
+        size.0 < geom::MIN_UI.0 || (size.1 < geom::MIN_UI.1 && self.touch_ui)
+    }
+
+    /// Whether the compact build drawer (portrait) or collapsible right
+    /// sidebar (landscape) is currently expanded at `size`.
+    pub fn is_drawer_open(self, size: (i32, i32)) -> bool {
+        if geom::is_portrait(size) {
+            self.drawer_open
+        } else {
+            !self.landscape_collapsed
+        }
+    }
+
+    /// Toggles the portrait drawer or landscape sidebar for `size`.
+    pub fn toggle_drawer(&mut self, size: (i32, i32)) {
+        if geom::is_portrait(size) {
+            self.drawer_open = !self.drawer_open;
+        } else {
+            self.landscape_collapsed = !self.landscape_collapsed;
+        }
+    }
+}
+
+/// Touch and compact-layout HUD actions (our own client design; routed to the
+/// existing command keys and HUD toggles).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TouchAction {
+    /// Toggle the compact build drawer / collapsible sidebar.
+    ToggleDrawer,
+    /// Toggle the compact radar overlay.
+    ToggleRadar,
+    /// Arm or disarm one-finger box-select mode.
+    ToggleBoxSelect,
+    /// Confirm the current touch building placement or superweapon target.
+    Confirm,
+    /// Cancel active placement/mode or clear the selection (right-click).
+    Cancel,
+    /// Issue Deploy (`D`) to the selected units.
+    Deploy,
+    /// Issue Stop (`S`) to the selected units.
+    Stop,
+    /// Issue Guard (`G`) to the selected units.
+    Guard,
+    /// Issue Scatter (`X`) to the selected units.
+    Scatter,
+    /// Select all own units of the same type on screen (`T` tap).
+    SelectType,
+    /// Toggle the secondary touch commands row (Scatter + control groups).
+    ToggleMore,
+    /// Select or assign control group `1..=4` depending on `group_assign`.
+    Group(u8),
+    /// Toggle control-group assignment mode (`Set`).
+    ToggleGroupSet,
+    /// Open in-game network chat input.
+    OpenChat,
+    /// Open the compact Watch player sheet and scroll directly to hidden
+    /// overflow players (players 5–8) rather than closing the sheet.
+    WatchOverflow,
+    /// Absorbs taps and drags on compact HUD chrome so they do not reach the map.
+    Panel,
+}
+
 /// What the sidebar shows.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct HudModel {
@@ -212,6 +323,15 @@ pub struct HudModel {
     /// The scroll button (0 up, 1 down) whose press is in progress with the
     /// pointer over it (S-0411 claim 19).
     pub scroll_pressed: Option<usize>,
+    /// Compact and touch HUD chrome state.
+    pub compact: CompactHud,
+    /// Touch placement / superweapon aiming status: `(item_name, valid_opt)`.
+    /// `Some(true)` = valid building placement, `Some(false)` = blocked,
+    /// `None` = superweapon targeting.
+    pub aim_banner: Option<(String, Option<bool>)>,
+    /// Brief confirmation label shown after a cameo long-press triggers
+    /// (`"On hold"` or `"Cancelled"`).
+    pub hold_toast: Option<String>,
 }
 
 /// One button's image as the client registered it (S-0411 claim 19).
@@ -579,6 +699,8 @@ pub enum HudHit {
     Watch(crate::watch::Action),
     /// The options menu (pause).
     Options,
+    /// A compact or touch interface action (our own client design).
+    Touch(TouchAction),
 }
 
 /// Our cell of a mode button without an image (our layout).
@@ -630,7 +752,11 @@ fn row(bar: Rect, y: i32, sizes: &[(i32, i32)]) -> (Vec<Rect>, i32) {
 pub struct Layout {
     /// The battlefield view.
     pub map: Rect,
-    /// The sidebar.
+    /// The unobstructed battlefield rectangle for overlays (notices,
+    /// countdowns, Deathmatch banner, captions). Equal to `map` on desktop;
+    /// inset past the compact top/bottom HUD bars on mobile.
+    pub overlay_map: Rect,
+    /// The sidebar (or compact build drawer / collapsible sidebar).
     pub bar: Rect,
     /// The radar.
     pub radar: Rect,
@@ -648,12 +774,235 @@ pub struct Layout {
     pub scroll: [Rect; 2],
     /// The options button.
     pub options: Rect,
+    /// Cameo columns per row (2 on desktop and compact landscape, wider on
+    /// compact portrait drawers).
+    pub cols: usize,
 }
 
 impl Layout {
     /// The layout for a window of `size`, every button in our own cell.
     pub fn new(size: (i32, i32)) -> Self {
         Self::with_buttons(size, &ButtonArt::default())
+    }
+
+    /// The layout for a window of `size` with button images `art` and compact
+    /// HUD state `compact`. On desktop viewports (`>= MIN_UI`) this returns
+    /// the exact desktop sidebar layout.
+    pub fn for_view(size: (i32, i32), art: &ButtonArt, compact: CompactHud) -> Self {
+        if !compact.use_compact(size) {
+            return Self::with_buttons(size, art);
+        }
+        let (w, h) = size;
+        let safe = compact.safe.clamp_to(size);
+        let full_map = Rect::new(0, 0, w, h);
+        let inner_x = safe.left;
+        let inner_r = (w - safe.right).max(inner_x + 1);
+        let inner_w = inner_r - inner_x;
+
+        if geom::is_portrait(size) {
+            let top_content_h = 42;
+            let top_bottom = (safe.top + top_content_h).min(h);
+            let dock_content_h = 50;
+            let dock_y = (h - safe.bottom - dock_content_h).max(top_bottom);
+            let opts_w = 56;
+            let radar_btn_w = 56;
+            let chat_w = if compact.networked { 50 } else { 0 };
+            let options = Rect::new(inner_r - 6 - opts_w, safe.top + 3, opts_w, 36);
+            let right_cluster =
+                opts_w + 4 + radar_btn_w + if chat_w > 0 { chat_w + 4 } else { 0 } + 14;
+            let left_w = (inner_w - right_cluster - 8).max(76);
+            // Stacked 2× credits over a wide power meter in the top-left slot.
+            let credits = Rect::new(inner_x + 8, safe.top + 4, left_w, 18);
+            let power = Rect::new(inner_x + 8, safe.top + 26, left_w.min(RADAR.0 + 24), 10);
+            let radar = if compact.radar_open {
+                Rect::new(
+                    (inner_r - RADAR.0 - 8).max(inner_x + 4),
+                    top_bottom + 6,
+                    RADAR.0,
+                    RADAR.1,
+                )
+            } else {
+                Rect::new(
+                    (inner_r - RADAR.0 - 8).max(inner_x + 4),
+                    top_bottom + 6,
+                    0,
+                    0,
+                )
+            };
+            // Bottom dock: [Select 58×42] [T0] [T1] [T2] [T3] [^/v 44×42]
+            let box_w = 58;
+            let toggle_w = 44;
+            let tab_gap = 5;
+            let tab_area_x = inner_x + 6 + box_w + 5;
+            let tab_area_w = (inner_r - 6 - toggle_w - 5 - tab_area_x).max(144);
+            let tab_w = ((tab_area_w - tab_gap * 3) / 4).max(36);
+            let tabs = std::array::from_fn(|i| {
+                Rect::new(
+                    tab_area_x + i as i32 * (tab_w + tab_gap),
+                    dock_y + 4,
+                    tab_w,
+                    42,
+                )
+            });
+            let cols = (((inner_w - 16) + 4) / (CAMEO.0 + 4)).clamp(2, 6) as usize;
+            let usable_h = h - safe.top - safe.bottom;
+            let drawer_rows = if usable_h >= 520 { 2 } else { 1 };
+            let grid_w = cols as i32 * CAMEO.0 + (cols as i32 - 1) * 4;
+            let grid_h = drawer_rows * (CAMEO.1 + 4);
+            let header_h = 44;
+            let drawer_h = header_h + grid_h + 8;
+            let drawer_y = (dock_y - drawer_h).max(top_bottom);
+            let bar = if compact.drawer_open {
+                Rect::new(0, drawer_y, w, (dock_y - drawer_y).max(0))
+            } else {
+                Rect::new(0, dock_y, w, (h - dock_y).max(0))
+            };
+            let gx = inner_x + (inner_w - grid_w) / 2;
+            let gy = bar.y + header_h + 2;
+            let grid = if compact.drawer_open {
+                Rect::new(gx, gy, grid_w, grid_h)
+            } else {
+                Rect::new(gx, gy, 0, 0)
+            };
+            let modes = [
+                Rect::new(inner_x + 8, bar.y + 4, 44, 36),
+                Rect::new(inner_x + 58, bar.y + 4, 44, 36),
+                Rect::new(inner_x + 108, bar.y + 4, 44, 36),
+            ];
+            let scroll = [
+                Rect::new(inner_r - 110, bar.y + 4, 48, 36),
+                Rect::new(inner_r - 56, bar.y + 4, 48, 36),
+            ];
+            let bottom_clear = if compact.drawer_open {
+                drawer_y
+            } else {
+                dock_y
+            };
+            let overlay_map = Rect::new(
+                inner_x,
+                top_bottom + 2,
+                inner_w,
+                (bottom_clear - top_bottom - 2).max(0),
+            );
+            return Self {
+                map: full_map,
+                overlay_map,
+                bar,
+                radar,
+                credits,
+                power,
+                modes,
+                tabs,
+                grid,
+                scroll,
+                options,
+                cols,
+            };
+        }
+
+        // Compact landscape: full-screen battlefield with a collapsible right
+        // sidebar inset inside the horizontal and vertical safe areas.
+        if compact.is_drawer_open(size) {
+            let bar_x = (inner_r - SIDEBAR_W).max(inner_x);
+            let bar = Rect::new(bar_x, 0, (w - bar_x).max(0), h);
+            let bx = bar_x + 6;
+            let x = bar_x + (SIDEBAR_W - RADAR.0) / 2;
+            let top = safe.top + 4;
+            let options = Rect::new(bx + 78, top, 78, 36);
+            let credits = Rect::new(bx, options.bottom() + 2, 156, 17);
+            let power = Rect::new(bx, credits.bottom() + 2, 156, 7);
+            let my = power.bottom() + 4;
+            let btn = 36;
+            let modes = [
+                Rect::new(bx, my, btn, btn),
+                Rect::new(bx + btn + 4, my, btn, btn),
+                Rect::new(bx + 2 * (btn + 4), my, btn, btn),
+            ];
+            let ty = my + btn + 4;
+            let tabs = std::array::from_fn(|i| Rect::new(bx + i as i32 * (btn + 4), ty, btn, btn));
+            let gy = ty + btn + 5;
+            let avail_h = (h - safe.bottom - gy - 4).max(CAMEO.1 + 4);
+            let rows = (avail_h / (CAMEO.1 + 4)).max(1);
+            let grid = Rect::new(x, gy, RADAR.0, rows * (CAMEO.1 + 4));
+            let zero = Rect::new(0, 0, 0, 0);
+            let radar = if compact.radar_open {
+                Rect::new(
+                    (bar.x - RADAR.0 - 8).max(inner_x + 4),
+                    top,
+                    RADAR.0,
+                    RADAR.1,
+                )
+            } else {
+                Rect::new((bar.x - RADAR.0 - 8).max(inner_x + 4), top, 0, 0)
+            };
+            let overlay_map = Rect::new(
+                inner_x,
+                safe.top,
+                (bar.x - inner_x).max(0),
+                (h - safe.top - safe.bottom).max(0),
+            );
+            Self {
+                map: full_map,
+                overlay_map,
+                bar,
+                radar,
+                credits,
+                power,
+                modes,
+                tabs,
+                grid,
+                // Swipe scrolls cameos in compact landscape (no cramped Up/Down buttons).
+                scroll: [zero; 2],
+                options,
+                cols: 2,
+            }
+        } else {
+            // Collapsed landscape pill in top-right safe corner
+            let pill_h = 44;
+            let chat_extra = if compact.networked { 54 } else { 0 };
+            let pill_w = (318 + chat_extra).min((inner_w - 12).max(200));
+            let bar = Rect::new(inner_r - pill_w - 6, safe.top + 4, pill_w, pill_h);
+            let options = Rect::new(bar.right() - 60, bar.y + 4, 56, 36);
+            let left_w = (bar.w - 196 - chat_extra).max(60);
+            let credits = Rect::new(bar.x + 8, bar.y + 6, left_w, 15);
+            let power = Rect::new(bar.x + 8, bar.y + 26, left_w.min(100), 10);
+            let radar = if compact.radar_open {
+                Rect::new(
+                    (inner_r - RADAR.0 - 8).max(inner_x + 4),
+                    bar.bottom() + 6,
+                    RADAR.0,
+                    RADAR.1,
+                )
+            } else {
+                Rect::new(
+                    (inner_r - RADAR.0 - 8).max(inner_x + 4),
+                    bar.bottom() + 6,
+                    0,
+                    0,
+                )
+            };
+            let zero = Rect::new(0, 0, 0, 0);
+            let overlay_map = Rect::new(
+                inner_x,
+                bar.bottom() + 4,
+                inner_w,
+                (h - safe.bottom - bar.bottom() - 4).max(0),
+            );
+            Self {
+                map: full_map,
+                overlay_map,
+                bar,
+                radar,
+                credits,
+                power,
+                modes: [zero; 3],
+                tabs: [zero; TABS],
+                grid: zero,
+                scroll: [zero; 2],
+                options,
+                cols: 2,
+            }
+        }
     }
 
     /// The layout for a window of `size` with the button images `art`.
@@ -706,8 +1055,10 @@ impl Layout {
         let sy = grid.bottom() + 2;
         let (s, _) = row(bar, sy, &scroll_cells);
         let scroll = [s[0], s[1]];
+        let map = Rect::new(0, 0, w - SIDEBAR_W, h);
         Self {
-            map: Rect::new(0, 0, w - SIDEBAR_W, h),
+            map,
+            overlay_map: map,
             bar,
             radar,
             credits,
@@ -717,6 +1068,7 @@ impl Layout {
             grid,
             scroll,
             options,
+            cols: 2,
         }
     }
 
@@ -741,10 +1093,11 @@ impl Layout {
         if !self.grid.contains(p) {
             return None;
         }
-        let col = ((p.x - self.grid.x) / (CAMEO.0 + 4)).min(1);
+        let cols = self.cols.max(1);
+        let col = ((p.x - self.grid.x) / (CAMEO.0 + 4)).min(cols as i32 - 1);
         let row = ((p.y - self.grid.y) / (CAMEO.1 + 4)) as usize;
         // spec: S-0411 Terms (Slot: only the places that are shown count)
-        (row < self.rows()).then_some(row * 2 + col as usize)
+        (row < self.rows()).then_some(row * cols + col as usize)
     }
 
     /// The tip area (S-0411 Terms): the sidebar's whole width, from below
@@ -754,14 +1107,24 @@ impl Layout {
     /// below our radar's 1-pixel frame, so it holds the credits, the power
     /// meter, the mode buttons, the tabs, the strip and its buttons.
     pub fn tip_area(&self) -> Rect {
-        let top = self.radar.bottom() + 1;
-        Rect::new(self.bar.x, top, self.bar.w, self.bar.bottom() - top)
+        let top = if self.radar.is_empty() {
+            self.bar.y
+        } else {
+            self.radar.bottom() + 1
+        };
+        Rect::new(
+            self.bar.x,
+            top,
+            self.bar.w,
+            (self.bar.bottom() - top).max(0),
+        )
     }
 
     /// The cell of the n-th shown icon (after scrolling).
     pub fn cameo(&self, n: usize) -> Rect {
-        let col = (n % 2) as i32;
-        let row = (n / 2) as i32;
+        let cols = self.cols.max(1);
+        let col = (n % cols) as i32;
+        let row = (n / cols) as i32;
         Rect::new(
             self.grid.x + col * (CAMEO.0 + 4),
             self.grid.y + row * (CAMEO.1 + 4),
@@ -869,6 +1232,50 @@ const VEHICLES_SYMBOL: Symbol = [
     ".##########.",
     "............",
 ];
+/// Dashed marquee icon for one-finger touch box-select.
+const SELECT_SYMBOL: Symbol = [
+    "###..##..###",
+    "#..........#",
+    "#..........#",
+    "............",
+    "#..........#",
+    "#..........#",
+    "............",
+    "#..........#",
+    "#..........#",
+    "#..........#",
+    "###..##..###",
+];
+/// Crisp upward chevron icon for expanding a mobile bottom drawer.
+const CHEVRON_UP_SYMBOL: Symbol = [
+    "............",
+    ".....##.....",
+    "....####....",
+    "...######...",
+    "..###..###..",
+    ".###....###.",
+    "###......###",
+    "##........##",
+    "............",
+    "............",
+    "............",
+];
+/// Crisp downward chevron icon for collapsing a mobile bottom drawer.
+const CHEVRON_DOWN_SYMBOL: Symbol = [
+    "............",
+    "............",
+    "............",
+    "##........##",
+    "###......###",
+    ".###....###.",
+    "..###..###..",
+    "...######...",
+    "....####....",
+    ".....##.....",
+    "............",
+];
+/// Short tab labels shown beneath the 4 build tab icons on the portrait dock.
+const TAB_LABELS: [&str; TABS] = ["Bldg", "Def", "Inf", "Veh"];
 
 /// Each tab's symbol (its tip is the client's, S-0411 claim 22).
 const TAB_BUTTONS: [Symbol; TABS] = [
@@ -938,39 +1345,58 @@ fn image(d: &mut DrawList, r: Rect, a: Option<ButtonImage>, frame: u32) -> bool 
     }
 }
 
+/// The largest scroll position for `n` icons in `rows` rows of `cols` icons.
+pub fn max_scroll_cols(n: usize, rows: usize, cols: usize) -> usize {
+    let cols = cols.max(1);
+    n.div_ceil(cols).saturating_sub(rows)
+}
+
+/// Whether `n` icons overflow `rows` rows of `cols` icons.
+pub fn overflows_cols(n: usize, rows: usize, cols: usize) -> bool {
+    n > rows * cols.max(1)
+}
+
+/// Whether a page request in direction `d` is at its requested end for `cols`
+/// icons per row.
+pub fn at_end_cols(d: i32, top: usize, rows: usize, n: usize, cols: usize) -> bool {
+    if d < 0 {
+        top == 0
+    } else {
+        cols.max(1) * (top + rows) >= n
+    }
+}
+
 /// The largest scroll position for `n` icons in `rows` rows.
 pub fn max_scroll(n: usize, rows: usize) -> usize {
     // spec: S-0411 Formulas, settled scroll end (E = max(0, ⌈N/2⌉ − R), two icons per row)
-    n.div_ceil(2).saturating_sub(rows)
+    max_scroll_cols(n, rows, 2)
 }
 
 /// Whether a tab of `n` icons has more than fit in `rows` rows, so that
 /// its page buttons are enabled (S-0411 claim 18).
 pub fn overflows(n: usize, rows: usize) -> bool {
     // spec: S-0411 claim 18 (both buttons enabled whenever the tab has more icons than fit, two per row)
-    n > rows * 2
+    overflows_cols(n, rows, 2)
 }
 
 /// Whether a page request in direction `d` is at its requested end
 /// (S-0411 claim 18): the top end at *T* = 0, the bottom end when
 /// 2 × (*T* + *R*) ≥ *N*.
 pub fn at_end(d: i32, top: usize, rows: usize, n: usize) -> bool {
-    if d < 0 {
-        // spec: S-0411 claim 18 (the top end is T = 0)
-        top == 0
-    } else {
-        // spec: S-0411 claim 18 (the bottom end when 2 × (T + R) ≥ N)
-        2 * (top + rows) >= n
-    }
+    at_end_cols(d, top, rows, n, 2)
 }
 
-/// Draws the sidebar. `radar_image`: the client's image id of the radar.
+/// Draws the sidebar (or compact mobile HUD when `size` is below [`geom::MIN_UI`]).
+/// `radar_image`: the client's image id of the radar.
 pub fn view(
     m: &HudModel,
     size: (i32, i32),
     radar_image: Option<u32>,
     hover: Option<Point>,
 ) -> (DrawList, Targets<HudHit>) {
+    if m.compact.use_compact(size) {
+        return view_compact(m, size, radar_image, hover);
+    }
     let l = Layout::with_buttons(size, &m.buttons);
     let mut d = DrawList::new();
     let mut t = Targets::new();
@@ -1001,29 +1427,7 @@ pub fn view(
     }
 
     d.text_centred(l.credits, &format!("$ {}", m.credits), colour::ACCENT);
-    // Power: S-0405 claim 19's three parts from the left, supplied, near
-    // shortage and further shortage (the colours are our look).
-    d.fill(l.power, colour::BACKDROP);
-    let mut x = l.power.x + 1;
-    for (ext, ink) in m
-        .meter
-        .iter()
-        .zip([colour::GOOD, colour::ACCENT, colour::BAD])
-    {
-        d.fill(Rect::new(x, l.power.y + 1, *ext, l.power.h - 2), ink);
-        x += ext;
-    }
-    // design: M8 A4 round 7 note 43 (with output above drain the supplied part fills the
-    // occupied extent, S-0405 claim 19; our mark inside it shows how much of it the drain uses)
-    if let Some(at) = drain_mark(m.power, m.meter[0]) {
-        d.fill(
-            Rect::new(l.power.x + 1 + at, l.power.y, 1, l.power.h),
-            colour::TEXT,
-        );
-    }
-    d.frame(l.power, colour::EDGE);
-    // The sidebar's tips are the client's (S-0411 claims 20 to 22): drawn
-    // in the game font over the sidebar, after it.
+    draw_power_bar(&mut d, l.power, m.power, m.meter);
 
     for (r, (mode, sym)) in l.modes.iter().zip(MODE_BUTTONS) {
         if !mode.available(m.deathmatch, m.tick) {
@@ -1064,7 +1468,11 @@ pub fn view(
     let first = m.scroll.min(max_scroll(m.cameos.len(), rows)) * 2;
     for (n, c) in m.cameos.iter().enumerate().skip(first).take(rows * 2) {
         let r = l.cameo(n - first);
-        cameo(&mut d, r, c, hot(r));
+        let pct = m
+            .compact
+            .hold_progress
+            .and_then(|(idx, p)| (idx == n).then_some(p));
+        cameo(&mut d, r, c, hot(r), pct);
         t.push(r, HudHit::Cameo(n));
     }
     // spec: S-0411 claim 18 (both page buttons disabled when all icons fit)
@@ -1079,6 +1487,871 @@ pub fn view(
             t.push(*r, HudHit::Scroll(if k == 0 { -1 } else { 1 }));
         }
     }
+    if m.compact.touch_ui {
+        draw_touch_overlays(&mut d, &mut t, l.map, Rect::new(0, 0, 0, 0), m, hover);
+        draw_touch_pills(
+            &mut d,
+            &mut t,
+            l.map,
+            l.map.bottom() - 48,
+            m,
+            true,
+            false,
+            hover,
+        );
+    }
+    (d, t)
+}
+
+/// Draws the S-0405 power meter bar scaled into `r` (exact 1:1 bands when
+/// `r.w - 2 == METER_BANDS`, proportionally scaled on narrower compact bars).
+fn draw_power_bar(d: &mut DrawList, r: Rect, power: (i32, i32), meter: [i32; 3]) {
+    if r.w < 4 || r.h < 4 {
+        return;
+    }
+    let inner = r.w - 2;
+    let scale = |v: i32| -> i32 {
+        if inner == METER_BANDS {
+            v
+        } else {
+            (i64::from(v) * i64::from(inner) / i64::from(METER_BANDS.max(1))) as i32
+        }
+    };
+    d.fill(r, colour::BACKDROP);
+    let mut x = r.x + 1;
+    let max_x = r.right() - 1;
+    for (ext, ink) in meter
+        .iter()
+        .zip([colour::GOOD, colour::ACCENT, colour::BAD])
+    {
+        let w = scale(*ext).min(max_x - x).max(0);
+        d.fill(Rect::new(x, r.y + 1, w, r.h - 2), ink);
+        x += w;
+    }
+    if let Some(at) = drain_mark(power, meter[0]) {
+        let dx = scale(at).clamp(0, (inner - 1).max(0));
+        d.fill(Rect::new(r.x + 1 + dx, r.y, 1, r.h), colour::TEXT);
+    }
+    d.frame(r, colour::EDGE);
+}
+
+/// Draws the Select button with a dashed marquee icon and `"Select"` label.
+fn draw_select_button(d: &mut DrawList, r: Rect, armed: bool, hot: bool) {
+    let active = armed || hot;
+    d.fill(
+        r,
+        if armed {
+            [78, 68, 36, 240]
+        } else if hot {
+            colour::HOT
+        } else {
+            colour::RAISED
+        },
+    );
+    d.frame(r, if active { colour::ACCENT } else { colour::EDGE });
+    if armed {
+        d.frame(r.inset(1), colour::ACCENT);
+    }
+    let ink = if armed { colour::ACCENT } else { colour::TEXT };
+    if r.h >= 38 {
+        let icon_r = Rect::new(r.x, r.y + 4, r.w, 15);
+        symbol(d, icon_r, &SELECT_SYMBOL, ink);
+        let text_r = Rect::new(r.x, r.y + 21, r.w, r.h - 23);
+        d.text_centred(text_r, "Select", ink);
+    } else {
+        let icon_r = Rect::new(r.x + 6, r.y, 14, r.h);
+        symbol(d, icon_r, &SELECT_SYMBOL, ink);
+        let text_r = Rect::new(r.x + 22, r.y, r.w - 24, r.h);
+        d.text_left(text_r, "Select", ink);
+    }
+}
+
+/// Draws a labelled icon button in the portrait bottom dock (symbol on top,
+/// crisp short label underneath).
+fn draw_dock_icon_button(
+    d: &mut DrawList,
+    r: Rect,
+    sym: &Symbol,
+    label: &str,
+    active: bool,
+    hot: bool,
+    enabled: bool,
+) {
+    widget::button_scaled(d, r, "", active || hot, enabled, 1);
+    let ink = if !enabled {
+        colour::DIM
+    } else if active {
+        colour::ACCENT
+    } else {
+        colour::TEXT
+    };
+    let icon_r = Rect::new(r.x, r.y + 3, r.w, 15);
+    symbol(d, icon_r, sym, ink);
+    let text_r = Rect::new(r.x, r.y + 19, r.w, (r.h - 22).max(10));
+    d.text_centred(text_r, label, ink);
+    if active && enabled {
+        d.fill(Rect::new(r.x, r.bottom() - 3, r.w, 3), colour::ACCENT);
+    }
+}
+
+/// Draws touch status overlays inside `area`: armed box-select amber frame +
+/// banner, active placement/superweapon/mode banner, and cameo long-press
+/// confirmation toast. Keeps banners clear of `radar` when open (beside it on
+/// wide landscape, cleanly below it on portrait) so the radar never occludes
+/// text or Cancel buttons.
+fn draw_touch_overlays(
+    d: &mut DrawList,
+    t: &mut Targets<HudHit>,
+    area: Rect,
+    radar: Rect,
+    m: &HudModel,
+    hover: Option<Point>,
+) {
+    if area.w < 120 || area.h < 60 {
+        return;
+    }
+    let c = m.compact;
+    let hot = |r: Rect| hover.is_some_and(|p| r.contains(p));
+    let (banner_x, banner_w, mut top_y) = if !radar.is_empty() {
+        let left_room = radar.x - area.x - 10;
+        if left_room >= 240 {
+            (area.x, left_room, area.y + 6)
+        } else {
+            (area.x, area.w, (radar.bottom() + 8).max(area.y + 6))
+        }
+    } else {
+        (area.x, area.w, area.y + 6)
+    };
+
+    // 1. Armed box-select mode: unmistakable amber battlefield frame + banner
+    if c.box_select && !c.tool_active {
+        d.frame(area, colour::ACCENT);
+        d.frame(area.inset(1), colour::ACCENT);
+        let max_bw = (banner_w - 8).max(120);
+        let bw = (banner_w - 16).clamp(120, 344).min(max_bw);
+        let bh = 46;
+        let bx = banner_x + (banner_w - bw) / 2;
+        let br = Rect::new(bx, top_y, bw, bh);
+        d.fill(br, [22, 25, 31, 242]);
+        d.frame(br, colour::ACCENT);
+        t.push_hit(br, HudHit::Touch(TouchAction::Panel));
+        let cancel_w = 72;
+        let cancel = Rect::new(br.right() - cancel_w - 4, br.y + 4, cancel_w, bh - 8);
+        widget::button_quiet(d, cancel, "Cancel", hot(cancel), true);
+        t.push_hit(cancel, HudHit::Touch(TouchAction::ToggleBoxSelect));
+        let text_r = Rect::new(br.x + 8, br.y + 4, (cancel.x - br.x - 12).max(60), 22);
+        d.text_left_med(text_r, "Drag to select units", colour::ACCENT);
+        let sub_r = Rect::new(br.x + 8, br.y + 27, text_r.w, 14);
+        d.text_left(sub_r, "2 fingers to pan map", colour::DIM);
+        top_y = br.bottom() + 6;
+    }
+
+    // 2. Placement / superweapon / mode aiming banner
+    if let Some((ref name, valid)) = m.aim_banner {
+        let (headline, hint, edge, ink) = match valid {
+            Some(true) => (
+                format!("Place {name} - Ready"),
+                "Tap map to adjust, tap Place to build",
+                colour::GOOD,
+                colour::GOOD,
+            ),
+            Some(false) => (
+                format!("Place {name} - Blocked"),
+                "Move closer to base or open ground",
+                colour::BAD,
+                colour::BAD,
+            ),
+            None => (
+                format!("Aim {name}"),
+                "Tap target on map, then tap Fire",
+                colour::ACCENT,
+                colour::ACCENT,
+            ),
+        };
+        let max_bw = (banner_w - 8).max(120);
+        let bw = (banner_w - 16).clamp(120, 348).min(max_bw);
+        let bh = 44;
+        let bx = banner_x + (banner_w - bw) / 2;
+        let br = Rect::new(bx, top_y, bw, bh);
+        d.fill(br, [20, 23, 29, 244]);
+        d.frame(br, edge);
+        t.push_hit(br, HudHit::Touch(TouchAction::Panel));
+        d.text_centred_med(Rect::new(br.x + 6, br.y + 3, br.w - 12, 22), &headline, ink);
+        d.text_centred(
+            Rect::new(br.x + 6, br.y + 26, br.w - 12, 14),
+            hint,
+            colour::DIM,
+        );
+        top_y = br.bottom() + 6;
+    } else if c.tool_active
+        && let Some(mode) = m.mode
+    {
+        let label = match mode {
+            Mode::Sell => "Sell mode - tap a structure",
+            Mode::Repair => "Repair mode - tap a structure",
+            Mode::Power => "Power mode - tap a structure",
+        };
+        let bw = (font::text_width(label) * 3 / 2 + 28).clamp(200, (banner_w - 16).max(200));
+        let bh = 34;
+        let bx = banner_x + (banner_w - bw) / 2;
+        let br = Rect::new(bx, top_y, bw, bh);
+        d.fill(br, [22, 25, 31, 242]);
+        d.frame(br, colour::ACCENT);
+        t.push_hit(br, HudHit::Touch(TouchAction::Panel));
+        d.text_centred_med(br, label, colour::ACCENT);
+        top_y = br.bottom() + 6;
+    }
+
+    // 3. Brief long-press confirmation toast ("On hold" / "Cancelled")
+    if let Some(ref toast) = m.hold_toast {
+        let bw = (font::text_width(toast) * 3 / 2 + 32).clamp(112, (banner_w - 16).max(112));
+        let bh = 32;
+        let bx = banner_x + (banner_w - bw) / 2;
+        let br = Rect::new(bx, top_y, bw, bh);
+        d.fill(br, [34, 30, 22, 242]);
+        d.frame(br, colour::ACCENT);
+        d.text_centred_med(br, toast, colour::ACCENT);
+    }
+}
+
+/// Draws a floating touch action pill bar (Select, Place/Fire/Cancel, quick
+/// control-group recall when groups are populated, or unit commands
+/// Deploy/Stop/Guard/More/Clear + secondary Scatter & Control Groups 1–4 row).
+#[allow(clippy::too_many_arguments)]
+fn draw_touch_pills(
+    d: &mut DrawList,
+    t: &mut Targets<HudHit>,
+    area: Rect,
+    y: i32,
+    m: &HudModel,
+    include_box: bool,
+    include_chat: bool,
+    hover: Option<Point>,
+) {
+    let c = m.compact;
+    let hot = |r: Rect| hover.is_some_and(|p| r.contains(p));
+    let gap = 6;
+
+    // 1. Touch placement / superweapon confirmation bar (42px primary pills)
+    if let Some((_, valid)) = m.aim_banner {
+        let h = 42;
+        let confirm_label = match valid {
+            Some(true) => "Place",
+            Some(false) => "Blocked",
+            None => "Fire",
+        };
+        let confirm_w = 108;
+        let cancel_w = 92;
+        let total = confirm_w + gap + cancel_w;
+        let x0 = area.x + ((area.w - total) / 2).max(8);
+        let confirm_r = Rect::new(x0, y - 4, confirm_w, h);
+        let cancel_r = Rect::new(confirm_r.right() + gap, y - 4, cancel_w, h);
+        match valid {
+            Some(true) => {
+                let bg = if hot(confirm_r) {
+                    [44, 118, 58, 244]
+                } else {
+                    [32, 92, 44, 240]
+                };
+                d.fill(confirm_r, bg);
+                d.frame(confirm_r, colour::GOOD);
+                d.text_centred_scaled(confirm_r, confirm_label, colour::TEXT, 2);
+            }
+            Some(false) => {
+                d.fill(confirm_r, [64, 28, 28, 232]);
+                d.frame(confirm_r, colour::BAD);
+                d.text_centred_med(confirm_r, confirm_label, colour::DIM);
+            }
+            None => {
+                widget::button_primary(d, confirm_r, confirm_label, hot(confirm_r), true, 2);
+            }
+        }
+        t.push_hit(confirm_r, HudHit::Touch(TouchAction::Confirm));
+        widget::button_quiet(d, cancel_r, "Cancel", hot(cancel_r), true);
+        t.push_hit(cancel_r, HudHit::Touch(TouchAction::Cancel));
+        return;
+    }
+
+    // 2. Active mode without aim_banner (Sell / Repair / Power)
+    if c.tool_active {
+        let h = 42;
+        let w = 100;
+        let r = Rect::new(area.x + 8, y - 4, w, h);
+        widget::button_primary(d, r, "Cancel", hot(r), true, 1);
+        t.push_hit(r, HudHit::Touch(TouchAction::Cancel));
+        return;
+    }
+
+    // 3. Persistent base row + command row + optional `More` row.
+    //    When any control group 1..=4 is populated, `G1..G4` stay pinned at
+    //    fixed coordinates on the base row whether units are selected or not
+    //    (so a quick double-tap on `G1` centres on the squad and can never
+    //    land on `Deploy` or `Stop`), while unit commands sit cleanly one row
+    //    above. When no groups exist yet, commands occupy the single base row.
+    let has_groups = c.populated_groups != 0;
+    let base_h = if has_groups || !c.has_selection {
+        42
+    } else {
+        38
+    };
+    let base_y = if base_h > 38 { y - 4 } else { y };
+    let cmd_y = if has_groups {
+        (base_y - 38 - 6).max(area.y + 4)
+    } else {
+        base_y
+    };
+
+    // Secondary `More` row sits above the command row.
+    if c.has_selection && c.more_open {
+        let h = 38;
+        let mgap = 4;
+        let my = (cmd_y - h - 6).max(area.y + 4);
+        let mut x = area.x + 8;
+        let mut more_items: Vec<(&str, TouchAction, bool, bool, i32)> = vec![
+            ("Scatter", TouchAction::Scatter, false, false, 60),
+            ("Type", TouchAction::SelectType, false, false, 46),
+            (
+                "Set",
+                TouchAction::ToggleGroupSet,
+                c.group_assign,
+                false,
+                40,
+            ),
+            (
+                if c.group_assign { "+1" } else { "1" },
+                TouchAction::Group(1),
+                c.group_assign,
+                c.populated_groups & (1 << 0) != 0,
+                36,
+            ),
+            (
+                if c.group_assign { "+2" } else { "2" },
+                TouchAction::Group(2),
+                c.group_assign,
+                c.populated_groups & (1 << 1) != 0,
+                36,
+            ),
+            (
+                if c.group_assign { "+3" } else { "3" },
+                TouchAction::Group(3),
+                c.group_assign,
+                c.populated_groups & (1 << 2) != 0,
+                36,
+            ),
+            (
+                if c.group_assign { "+4" } else { "4" },
+                TouchAction::Group(4),
+                c.group_assign,
+                c.populated_groups & (1 << 3) != 0,
+                36,
+            ),
+        ];
+        if include_chat {
+            more_items.push(("Chat", TouchAction::OpenChat, false, false, 48));
+        }
+        for (label, act, lit, filled, min_w) in more_items {
+            let pw = (font::text_width_med(label) + 12).max(min_w);
+            if x + pw > area.right() - 6 {
+                break;
+            }
+            let r = Rect::new(x, my, pw, h);
+            let is_hot = lit || hot(r);
+            d.fill(
+                r,
+                if is_hot {
+                    [78, 70, 44, 240]
+                } else {
+                    [30, 33, 39, 236]
+                },
+            );
+            d.frame(
+                r,
+                if is_hot || filled {
+                    colour::ACCENT
+                } else {
+                    colour::EDGE
+                },
+            );
+            d.text_centred_med(r, label, if lit { colour::ACCENT } else { colour::TEXT });
+            if filled {
+                d.fill(
+                    Rect::new(r.x + 6, r.bottom() - 4, r.w - 12, 2),
+                    colour::ACCENT,
+                );
+            }
+            t.push_hit(r, HudHit::Touch(act));
+            x += pw + mgap;
+        }
+    }
+
+    // Base row: [Select] (landscape/tablet) + fixed-position [G1..G4] + [Chat]
+    let mut base_x = area.x + 8;
+    let tight = include_box && c.has_selection && !has_groups && area.w < 420;
+    let pgap = if tight { 4 } else { gap };
+    if include_box {
+        let sel_w = if has_groups {
+            68
+        } else if tight {
+            54
+        } else if c.has_selection {
+            68
+        } else {
+            76
+        };
+        let r = Rect::new(base_x, base_y, sel_w, base_h);
+        draw_select_button(d, r, c.box_select, hot(r));
+        t.push_hit(r, HudHit::Touch(TouchAction::ToggleBoxSelect));
+        base_x += sel_w + pgap;
+    }
+    if has_groups {
+        for g in 1..=4u8 {
+            if c.populated_groups & (1 << (g - 1)) == 0 {
+                continue;
+            }
+            let gw = 44;
+            if base_x + gw > area.right() - 6 {
+                break;
+            }
+            let r = Rect::new(base_x, base_y, gw, base_h);
+            let lbl = format!("G{g}");
+            let active = c.active_group == Some(g);
+            let bg = if active {
+                [78, 70, 44, 244]
+            } else if hot(r) {
+                colour::HOT
+            } else {
+                [30, 33, 39, 236]
+            };
+            d.fill(r, bg);
+            d.frame(r, colour::ACCENT);
+            d.text_centred_med(r, &lbl, colour::ACCENT);
+            d.fill(
+                Rect::new(r.x + 6, r.bottom() - 4, r.w - 12, 2),
+                colour::ACCENT,
+            );
+            t.push_hit(r, HudHit::Touch(TouchAction::Group(g)));
+            base_x += gw + gap;
+        }
+    }
+    if include_chat && !c.has_selection {
+        let cw = 60;
+        if base_x + cw <= area.right() - 6 {
+            let r = Rect::new(base_x, base_y, cw, base_h);
+            d.fill(
+                r,
+                if hot(r) {
+                    colour::HOT
+                } else {
+                    [30, 33, 39, 236]
+                },
+            );
+            d.frame(r, if hot(r) { colour::ACCENT } else { colour::EDGE });
+            d.text_centred_med(r, "Chat", colour::TEXT);
+            t.push_hit(r, HudHit::Touch(TouchAction::OpenChat));
+            base_x += cw + pgap;
+        }
+    }
+    // Primary unit command row (Deploy / Stop / Guard / More / Clear)
+    if c.has_selection {
+        let mut cx = if has_groups { area.x + 8 } else { base_x };
+        let pills: [(&str, TouchAction, bool); 5] = [
+            ("Deploy", TouchAction::Deploy, false),
+            ("Stop", TouchAction::Stop, false),
+            ("Guard", TouchAction::Guard, false),
+            ("More", TouchAction::ToggleMore, c.more_open),
+            ("Clear", TouchAction::Cancel, false),
+        ];
+        let pad = if tight { 10 } else { 14 };
+        let min_w = if tight { 44 } else { 50 };
+        for (label, act, lit) in pills {
+            let pw = (font::text_width_med(label) + pad).max(min_w);
+            if cx + pw > area.right() - 6 {
+                break;
+            }
+            let r = Rect::new(cx, cmd_y, pw, 38);
+            let is_hot = lit || hot(r);
+            d.fill(
+                r,
+                if is_hot {
+                    [78, 70, 44, 240]
+                } else {
+                    [30, 33, 39, 236]
+                },
+            );
+            d.frame(r, if is_hot { colour::ACCENT } else { colour::EDGE });
+            d.text_centred_med(r, label, if lit { colour::ACCENT } else { colour::TEXT });
+            t.push_hit(r, HudHit::Touch(act));
+            cx += pw + pgap;
+        }
+    }
+}
+
+/// Draws a thin vertical scrollbar along the right side of a cameo grid when
+/// the tab holds more rows than fit.
+fn draw_grid_scrollbar(
+    d: &mut DrawList,
+    grid: Rect,
+    scroll: usize,
+    rows: usize,
+    total_rows: usize,
+) {
+    if total_rows <= rows || grid.h < 24 {
+        return;
+    }
+    let track = Rect::new(grid.right() + 2, grid.y + 2, 4, grid.h - 4);
+    d.fill(track, colour::BACKDROP);
+    let thumb_h = ((track.h as usize * rows) / total_rows.max(1)).max(16) as i32;
+    let max_s = total_rows.saturating_sub(rows).max(1);
+    let thumb_y = track.y + ((track.h - thumb_h) * scroll.min(max_s) as i32) / max_s as i32;
+    d.fill(
+        Rect::new(track.x, thumb_y, track.w, thumb_h),
+        colour::ACCENT,
+    );
+}
+
+fn draw_radar_overlay(
+    d: &mut DrawList,
+    t: &mut Targets<HudHit>,
+    r: Rect,
+    m: &HudModel,
+    radar_image: Option<u32>,
+) {
+    if r.is_empty() {
+        return;
+    }
+    let frame = Rect::new(r.x - 2, r.y - 2, r.w + 4, r.h + 4);
+    d.fill(frame, [18, 20, 24, 235]);
+    d.frame(frame, colour::ACCENT);
+    d.fill(r, colour::BACKDROP);
+    match radar_image {
+        Some(id) if m.radar => {
+            d.image(id, r);
+            if let Some(b) = m.view_box {
+                for (a, c) in view_box_lines(b, Point::new(r.x, r.y)) {
+                    d.line(a, c, VIEW_BOX_INK);
+                }
+            }
+            t.push_hit(r, HudHit::Radar);
+        }
+        _ => {
+            d.text_centred(r, "No radar", colour::DIM);
+            // Swallow taps on the open radar box so they do not click the map behind it.
+            t.push_hit(r, HudHit::Touch(TouchAction::ToggleRadar));
+        }
+    }
+}
+
+fn view_compact(
+    m: &HudModel,
+    size: (i32, i32),
+    radar_image: Option<u32>,
+    hover: Option<Point>,
+) -> (DrawList, Targets<HudHit>) {
+    let l = Layout::for_view(size, &m.buttons, m.compact);
+    let (w, h) = size;
+    let safe = m.compact.safe.clamp_to(size);
+    let inner_x = safe.left;
+    let inner_r = (w - safe.right).max(inner_x + 1);
+    let mut d = DrawList::new();
+    let mut t = Targets::new();
+    let hot = |r: Rect| hover.is_some_and(|p| r.contains(p));
+    t.push_hit(l.map, HudHit::Map);
+
+    let any_flash = m.tabs.iter().any(|tv| {
+        tv.flashes()
+            && tv
+                .flash_start
+                .is_some_and(|st| tab_lit(st, m.tick, m.flash_extra))
+    });
+
+    if geom::is_portrait(size) {
+        let top_bottom = (safe.top + 42).min(h);
+        // 1. Full-bleed translucent top status bar (safe-area inset controls)
+        let top_bar = Rect::new(0, 0, w, top_bottom);
+        d.fill(top_bar, [26, 29, 35, 240]);
+        d.fill(Rect::new(0, top_bar.bottom() - 1, w, 1), colour::ACCENT);
+        t.push_hit(top_bar, HudHit::Touch(TouchAction::Panel));
+
+        let credit_str = format!("$ {}", m.credits);
+        let credit_scale = if font::text_width(&credit_str) * 2 <= l.credits.w {
+            2
+        } else {
+            1
+        };
+        d.text_left_scaled(l.credits, &credit_str, colour::ACCENT, credit_scale);
+        draw_power_bar(&mut d, l.power, m.power, m.meter);
+
+        let radar_btn = Rect::new(l.options.x - 60, safe.top + 3, 56, 36);
+        widget::button(
+            &mut d,
+            radar_btn,
+            "Radar",
+            hot(radar_btn) || m.compact.radar_open,
+            true,
+        );
+        t.push_hit(radar_btn, HudHit::Touch(TouchAction::ToggleRadar));
+
+        if m.compact.networked {
+            let chat_btn = Rect::new(radar_btn.x - 54, safe.top + 3, 50, 36);
+            widget::button(&mut d, chat_btn, "Chat", hot(chat_btn), true);
+            t.push_hit(chat_btn, HudHit::Touch(TouchAction::OpenChat));
+        }
+
+        widget::button(&mut d, l.options, "Menu", hot(l.options), true);
+        t.push(l.options, HudHit::Options);
+
+        // 2. Optional floating radar overlay, then touch status overlays (kept clear of radar)
+        if m.compact.radar_open {
+            draw_radar_overlay(&mut d, &mut t, l.radar, m, radar_image);
+        }
+        draw_touch_overlays(&mut d, &mut t, l.overlay_map, l.radar, m, hover);
+
+        // 4. Expandable bottom build drawer
+        let dock_y = (h - safe.bottom - 50).max(top_bar.bottom());
+        if m.compact.drawer_open {
+            d.fill(l.bar, [30, 33, 39, 246]);
+            d.fill(Rect::new(l.bar.x, l.bar.y, l.bar.w, 1), colour::ACCENT);
+            t.push_hit(l.bar, HudHit::Touch(TouchAction::Panel));
+            for (r, (mode, sym)) in l.modes.iter().zip(MODE_BUTTONS) {
+                if !mode.available(m.deathmatch, m.tick) {
+                    symbol_button(&mut d, *r, &sym, false, false);
+                    continue;
+                }
+                let active = m.mode == Some(mode);
+                symbol_button(&mut d, *r, &sym, hot(*r) || active, true);
+                t.push(*r, HudHit::Mode(mode));
+            }
+            let rows = l.rows();
+            let cols = l.cols;
+            let enabled = overflows_cols(m.cameos.len(), rows, cols);
+            for (k, (r, label)) in l.scroll.iter().zip(["Up", "Down"]).enumerate() {
+                widget::button(&mut d, *r, label, enabled && hot(*r), enabled);
+                if enabled {
+                    t.push(*r, HudHit::Scroll(if k == 0 { -1 } else { 1 }));
+                }
+            }
+            d.fill(l.grid, colour::BACKDROP);
+            let max_s = max_scroll_cols(m.cameos.len(), rows, cols);
+            let scroll = m.scroll.min(max_s);
+            let first = scroll * cols;
+            for (n, c) in m.cameos.iter().enumerate().skip(first).take(rows * cols) {
+                let r = l.cameo(n - first);
+                let pct = m
+                    .compact
+                    .hold_progress
+                    .and_then(|(idx, p)| (idx == n).then_some(p));
+                cameo(&mut d, r, c, hot(r), pct);
+                t.push(r, HudHit::Cameo(n));
+            }
+            let total_rows = m.cameos.len().div_ceil(cols.max(1));
+            draw_grid_scrollbar(&mut d, l.grid, scroll, rows, total_rows);
+        }
+
+        // 5. Context-sensitive touch action pills right above dock/drawer
+        let pills_y = if m.compact.drawer_open {
+            (l.bar.y - 44).max(top_bar.bottom() + 4)
+        } else {
+            (dock_y - 44).max(top_bar.bottom() + 4)
+        };
+        draw_touch_pills(
+            &mut d,
+            &mut t,
+            l.overlay_map,
+            pills_y,
+            m,
+            false,
+            false,
+            hover,
+        );
+
+        // 6. Persistent full-bleed bottom command dock: [Select] [4 Tabs] [^/v]
+        let dock = Rect::new(0, dock_y, w, (h - dock_y).max(0));
+        d.fill(dock, [26, 29, 35, 246]);
+        d.fill(Rect::new(0, dock.y, w, 1), colour::ACCENT);
+        t.push_hit(dock, HudHit::Touch(TouchAction::Panel));
+        let box_btn = Rect::new(inner_x + 6, dock_y + 4, 58, 42);
+        draw_select_button(&mut d, box_btn, m.compact.box_select, hot(box_btn));
+        t.push_hit(box_btn, HudHit::Touch(TouchAction::ToggleBoxSelect));
+
+        for (i, r) in l.tabs.iter().enumerate() {
+            let tv = m.tabs[i];
+            let lit = tv.flashes()
+                && tv
+                    .flash_start
+                    .is_some_and(|st| tab_lit(st, m.tick, m.flash_extra));
+            let active = m.compact.drawer_open && i == m.shown;
+            draw_dock_icon_button(
+                &mut d,
+                *r,
+                &TAB_BUTTONS[i],
+                TAB_LABELS[i],
+                active || lit,
+                hot(*r),
+                tv.count > 0,
+            );
+            if tv.count > 0 {
+                t.push(*r, HudHit::Tab(i));
+            }
+        }
+        let toggle_btn = Rect::new(inner_r - 50, dock_y + 4, 44, 42);
+        let (chev, chev_lbl) = if m.compact.drawer_open {
+            (&CHEVRON_DOWN_SYMBOL, "Hide")
+        } else {
+            (&CHEVRON_UP_SYMBOL, "Build")
+        };
+        draw_dock_icon_button(
+            &mut d,
+            toggle_btn,
+            chev,
+            chev_lbl,
+            !m.compact.drawer_open && any_flash,
+            hot(toggle_btn),
+            true,
+        );
+        t.push_hit(toggle_btn, HudHit::Touch(TouchAction::ToggleDrawer));
+        return (d, t);
+    }
+
+    // Compact landscape: collapsible right sidebar or floating top-right HUD pill
+    if m.compact.is_drawer_open(size) {
+        d.fill(l.bar, [30, 33, 39, 244]);
+        d.fill(Rect::new(l.bar.x, 0, 1, l.bar.h), colour::ACCENT);
+        t.push_hit(l.bar, HudHit::Touch(TouchAction::Panel));
+
+        let hide = Rect::new(l.bar.x + 6, safe.top + 4, 74, 36);
+        widget::button(&mut d, hide, "Hide >", hot(hide), true);
+        t.push_hit(hide, HudHit::Touch(TouchAction::ToggleDrawer));
+
+        widget::button(&mut d, l.options, "Menu", hot(l.options), true);
+        t.push(l.options, HudHit::Options);
+
+        d.text_centred_med(l.credits, &format!("$ {}", m.credits), colour::ACCENT);
+        draw_power_bar(&mut d, l.power, m.power, m.meter);
+
+        for (r, (mode, sym)) in l.modes.iter().zip(MODE_BUTTONS) {
+            if !mode.available(m.deathmatch, m.tick) {
+                symbol_button(&mut d, *r, &sym, false, false);
+                continue;
+            }
+            let active = m.mode == Some(mode);
+            symbol_button(&mut d, *r, &sym, hot(*r) || active, true);
+            t.push(*r, HudHit::Mode(mode));
+        }
+        // 36×36 Radar toggle sits beside the 3 mode buttons (consistent "Radar" label).
+        let rbtn = Rect::new(l.modes[2].right() + 4, l.modes[0].y, 36, 36);
+        widget::button(
+            &mut d,
+            rbtn,
+            "Radar",
+            hot(rbtn) || m.compact.radar_open,
+            true,
+        );
+        t.push_hit(rbtn, HudHit::Touch(TouchAction::ToggleRadar));
+
+        for (i, r) in l.tabs.iter().enumerate() {
+            let tv = m.tabs[i];
+            let lit = tv.flashes()
+                && tv
+                    .flash_start
+                    .is_some_and(|st| tab_lit(st, m.tick, m.flash_extra));
+            let active = i == m.shown;
+            let sym = TAB_BUTTONS[i];
+            draw_dock_icon_button(
+                &mut d,
+                *r,
+                &sym,
+                TAB_LABELS[i],
+                active || lit,
+                hot(*r),
+                tv.count > 0,
+            );
+            if tv.count > 0 {
+                t.push(*r, HudHit::Tab(i));
+            }
+        }
+        d.fill(l.grid, colour::BACKDROP);
+        let rows = l.rows();
+        let max_s = max_scroll(m.cameos.len(), rows);
+        let scroll = m.scroll.min(max_s);
+        let first = scroll * 2;
+        for (n, c) in m.cameos.iter().enumerate().skip(first).take(rows * 2) {
+            let r = l.cameo(n - first);
+            let pct = m
+                .compact
+                .hold_progress
+                .and_then(|(idx, p)| (idx == n).then_some(p));
+            cameo(&mut d, r, c, hot(r), pct);
+            t.push(r, HudHit::Cameo(n));
+        }
+        let total_rows = m.cameos.len().div_ceil(2);
+        draw_grid_scrollbar(&mut d, l.grid, scroll, rows, total_rows);
+
+        if m.compact.radar_open {
+            draw_radar_overlay(&mut d, &mut t, l.radar, m, radar_image);
+        }
+        draw_touch_overlays(&mut d, &mut t, l.overlay_map, l.radar, m, hover);
+        draw_touch_pills(
+            &mut d,
+            &mut t,
+            l.overlay_map,
+            (l.overlay_map.bottom() - 44).max(l.overlay_map.y + 4),
+            m,
+            true,
+            m.compact.networked,
+            hover,
+        );
+    } else {
+        // Collapsed top-right HUD pill (44px tall, 36px buttons, safe-area inset)
+        d.fill(l.bar, [26, 29, 35, 238]);
+        d.frame(l.bar, colour::ACCENT);
+        t.push_hit(l.bar, HudHit::Touch(TouchAction::Panel));
+        d.text_left(l.credits, &format!("$ {}", m.credits), colour::ACCENT);
+        draw_power_bar(&mut d, l.power, m.power, m.meter);
+
+        let build_btn = Rect::new(l.options.x - 60, l.bar.y + 4, 56, 36);
+        widget::button(
+            &mut d,
+            build_btn,
+            "Build",
+            hot(build_btn) || any_flash,
+            true,
+        );
+        t.push_hit(build_btn, HudHit::Touch(TouchAction::ToggleDrawer));
+
+        let radar_btn = Rect::new(build_btn.x - 60, l.bar.y + 4, 56, 36);
+        widget::button(
+            &mut d,
+            radar_btn,
+            "Radar",
+            hot(radar_btn) || m.compact.radar_open,
+            true,
+        );
+        t.push_hit(radar_btn, HudHit::Touch(TouchAction::ToggleRadar));
+
+        if m.compact.networked {
+            let chat_btn = Rect::new(radar_btn.x - 54, l.bar.y + 4, 50, 36);
+            widget::button(&mut d, chat_btn, "Chat", hot(chat_btn), true);
+            t.push_hit(chat_btn, HudHit::Touch(TouchAction::OpenChat));
+        }
+
+        widget::button(&mut d, l.options, "Menu", hot(l.options), true);
+        t.push(l.options, HudHit::Options);
+
+        if m.compact.radar_open {
+            draw_radar_overlay(&mut d, &mut t, l.radar, m, radar_image);
+        }
+        draw_touch_overlays(&mut d, &mut t, l.overlay_map, l.radar, m, hover);
+        draw_touch_pills(
+            &mut d,
+            &mut t,
+            l.overlay_map,
+            (l.overlay_map.bottom() - 44).max(l.overlay_map.y + 4),
+            m,
+            true,
+            false,
+            hover,
+        );
+    }
     (d, t)
 }
 
@@ -1091,7 +2364,7 @@ pub fn drain_mark((o, d): (i32, i32), supplied: i32) -> Option<i32> {
     (d > 0 && d < o).then(|| (i64::from(supplied) * i64::from(d) / i64::from(o)) as i32)
 }
 
-fn cameo(d: &mut DrawList, r: Rect, c: &CameoView, hot: bool) {
+fn cameo(d: &mut DrawList, r: Rect, c: &CameoView, hot: bool, hold_pct: Option<u8>) {
     d.fill(r, colour::RAISED);
     match c.art {
         Some((id, frame, w, h)) => d.sprite(id, frame, r.x + (r.w - w) / 2, r.y + (r.h - h) / 2, r),
@@ -1158,6 +2431,27 @@ fn cameo(d: &mut DrawList, r: Rect, c: &CameoView, hot: bool) {
         d.fill(b, [0, 0, 0, 170]);
         d.text(b.x + 2, b.y + 2, s, colour::TEXT, b);
     }
+    // Live touch long-press feedback while holding to pause/cancel a build.
+    if let Some(pct) = hold_pct.filter(|&p| p >= 20) {
+        let pct = i32::from(pct.min(100));
+        let fill_w = (r.w - 4) * pct / 100;
+        let bar = Rect::new(r.x + 2, r.bottom() - 7, r.w - 4, 5);
+        d.fill(bar, [16, 18, 22, 220]);
+        d.fill(Rect::new(bar.x, bar.y, fill_w, bar.h), colour::ACCENT);
+        if pct >= 30 {
+            let hint = if c.on_hold || c.ready {
+                "Cancel..."
+            } else {
+                "Hold..."
+            };
+            let badge = Rect::new(r.x + 2, r.y + (r.h - 15) / 2, r.w - 4, 15);
+            d.fill(badge, [20, 18, 14, 218]);
+            d.text_centred(badge, hint, colour::ACCENT);
+        }
+        d.frame(r, colour::ACCENT);
+        d.frame(r.inset(1), colour::ACCENT);
+        return;
+    }
     d.frame(r, if hot { colour::ACCENT } else { colour::EDGE });
 }
 
@@ -1205,18 +2499,93 @@ pub fn pause_view(
     leaves: &[PauseHit],
     hover: Option<Point>,
 ) -> (DrawList, Targets<PauseHit>) {
+    pause_view_safe(size, SafeArea::ZERO, speed, network, leaves, hover)
+}
+
+/// [`pause_view`] with safe-area insets for notches and home indicators on
+/// mobile viewports.
+pub fn pause_view_safe(
+    size: (i32, i32),
+    safe: SafeArea,
+    speed: Option<u8>,
+    network: bool,
+    leaves: &[PauseHit],
+    hover: Option<Point>,
+) -> (DrawList, Targets<PauseHit>) {
     let (w, h) = size;
     let mut d = DrawList::new();
     let mut t = Targets::new();
-    d.fill(Rect::new(0, 0, w, h), [0, 0, 0, 120]);
-    let r = Rect::new((w - 240) / 2, (h - 186) / 2, 240, 186);
+    d.fill(Rect::new(0, 0, w, h), [0, 0, 0, 140]);
     let title = if network {
         "OPTIONS"
     } else {
         "OPTIONS (PAUSED)"
     };
-    widget::panel(&mut d, r, Some(title));
     let hot = |x: Rect| hover.is_some_and(|p| x.contains(p));
+    let mut items = vec![(PauseHit::Resume, "Resume")];
+    if !network {
+        items.push((PauseHit::Settings, "Settings"));
+    }
+    items.extend(leaves.iter().map(|&l| (l, l.leave_label())));
+    if geom::is_compact(size) {
+        let inner = safe.clamp_to(size).inset_rect(Rect::new(0, 0, w, h));
+        let pw = (inner.w - 20).clamp(240, 324);
+        let compact_h = inner.h < 340;
+        let btn_h = if compact_h { 36 } else { 42 };
+        let gap = if compact_h { 6 } else { 8 };
+        let speed_h = if speed.is_some() {
+            if compact_h { 36 } else { 40 }
+        } else {
+            0
+        };
+        let header_h = if compact_h { 24 } else { 32 };
+        let ph = (header_h
+            + 12
+            + if speed_h > 0 { speed_h + gap } else { 0 }
+            + items.len() as i32 * (btn_h + gap)
+            + 6)
+        .min((inner.h - 10).max(160));
+        let r = Rect::new(
+            inner.x + (inner.w - pw) / 2,
+            inner.y + (inner.h - ph) / 2,
+            pw,
+            ph,
+        );
+        let mut y = widget::panel_scaled(&mut d, r, Some(title), if compact_h { 1 } else { 2 }) + 8;
+        if let Some(speed) = speed {
+            let pos = 6 - speed.min(6);
+            let (a, b) = widget::choice_touch(
+                &mut d,
+                Rect::new(r.x + 12, y, r.w - 24, speed_h),
+                "Speed",
+                &format!("{} of 7", pos + 1),
+                true,
+                1,
+            );
+            t.push_choice(a, PauseHit::Speed(-1), b, PauseHit::Speed(1));
+            y += speed_h + gap;
+        }
+        for (hit, label) in items {
+            let br = Rect::new(r.x + 12, y, r.w - 24, btn_h);
+            match hit {
+                PauseHit::Resume => {
+                    let sc = if btn_h >= 40 && pw >= 260 { 2 } else { 1 };
+                    widget::button_primary(&mut d, br, label, hot(br), true, sc);
+                }
+                PauseHit::Leave | PauseHit::Surrender | PauseHit::SurrenderLeave => {
+                    widget::button_quiet(&mut d, br, label, hot(br), true);
+                }
+                _ => {
+                    widget::button_scaled(&mut d, br, label, hot(br), true, 1);
+                }
+            }
+            t.push(br, hit);
+            y += btn_h + gap;
+        }
+        return (d, t);
+    }
+    let r = Rect::new((w - 240) / 2, (h - 186) / 2, 240, 186);
+    widget::panel(&mut d, r, Some(title));
     if let Some(speed) = speed {
         // spec: S-0201 claim 8 (control position p sets index 6 − p)
         let pos = 6 - speed.min(6);
@@ -1230,11 +2599,6 @@ pub fn pause_view(
         t.push_choice(a, PauseHit::Speed(-1), b, PauseHit::Speed(1));
     }
     let mut y = r.y + 50;
-    let mut items = vec![(PauseHit::Resume, "Resume")];
-    if !network {
-        items.push((PauseHit::Settings, "Settings"));
-    }
-    items.extend(leaves.iter().map(|&l| (l, l.leave_label())));
     for (hit, label) in items {
         let br = Rect::new(r.x + 30, y, 180, 20);
         widget::button(&mut d, br, label, hot(br), true);
@@ -2051,7 +3415,7 @@ mod tests {
             Rect::new(5, 7, 20, 9),
         ] {
             let mut d = DrawList::new();
-            cameo(&mut d, r, &cameo_view(1), false);
+            cameo(&mut d, r, &cameo_view(1), false, None);
             let mut drawn = std::collections::BTreeSet::new();
             for p in &d.prims {
                 let Prim::Line { from, to, .. } = *p else {
@@ -2071,6 +3435,228 @@ mod tests {
                 .filter(|&(x, y)| (x - r.x + y - r.y) % 6 == 0)
                 .collect();
             assert_eq!(drawn, want, "{r:?}: the hatching inside");
+        }
+    }
+
+    #[test]
+    fn compact_portrait_and_landscape_hud_fit_full_map_and_collapsible_drawer() {
+        let mut tabs = [TabView::default(); TABS];
+        tabs[0].count = 12;
+        tabs[2].count = 4;
+        let m = HudModel {
+            credits: 5000,
+            radar: true,
+            tabs,
+            cameos: (0..12).map(cameo_view).collect(),
+            compact: CompactHud {
+                drawer_open: true,
+                landscape_collapsed: false,
+                radar_open: true,
+                box_select: false,
+                has_selection: true,
+                tool_active: false,
+                touch_ui: true,
+                safe: SafeArea::ZERO,
+                more_open: true,
+                group_assign: false,
+                networked: true,
+                hold_progress: Some((0, 60)),
+                populated_groups: 0b0011,
+                active_group: None,
+            },
+            hold_toast: Some("On hold".into()),
+            ..HudModel::default()
+        };
+        for size in [(360, 700), (393, 733), (480, 933), (667, 320), (852, 333)] {
+            let l = Layout::for_view(size, &m.buttons, m.compact);
+            assert_eq!(l.map, Rect::new(0, 0, size.0, size.1), "{size:?} full map");
+            let (_, t) = view(&m, size, Some(1), None);
+            for (r, hit) in &t.list {
+                assert!(
+                    r.x >= 0 && r.y >= 0 && r.right() <= size.0 && r.bottom() <= size.1,
+                    "{size:?} {hit:?} out of bounds: {r:?}"
+                );
+                if !matches!(
+                    hit,
+                    HudHit::Map | HudHit::Radar | HudHit::Touch(TouchAction::Panel)
+                ) {
+                    assert!(
+                        r.h >= 36,
+                        "{size:?} interactive target {hit:?} too short: {r:?}"
+                    );
+                }
+            }
+            assert!(t.rect_of(&HudHit::Options).is_some());
+            assert!(t.rect_of(&HudHit::Radar).is_some());
+            assert!(t.rect_of(&HudHit::Cameo(0)).is_some());
+            assert!(
+                t.rect_of(&HudHit::Touch(TouchAction::ToggleBoxSelect))
+                    .is_some()
+            );
+            assert!(t.rect_of(&HudHit::Touch(TouchAction::Deploy)).is_some());
+            assert!(t.rect_of(&HudHit::Touch(TouchAction::Scatter)).is_some());
+            assert!(t.rect_of(&HudHit::Touch(TouchAction::Group(1))).is_some());
+            assert!(t.rect_of(&HudHit::Touch(TouchAction::Group(4))).is_some());
+            assert!(
+                t.rect_of(&HudHit::Touch(TouchAction::ToggleDrawer))
+                    .is_some()
+            );
+
+            // Control-group quick recall stays pinned at fixed coordinates whether
+            // units are selected or not (so a double-tap centres instead of hitting Deploy/Stop).
+            let mut recall = m.clone();
+            recall.compact.has_selection = false;
+            recall.compact.more_open = false;
+            recall.compact.drawer_open = false;
+            recall.compact.populated_groups = (1 << 0) | (1 << 2);
+            let (dr, tr) = view(&recall, size, Some(1), None);
+            let g1_unselected = tr.rect_of(&HudHit::Touch(TouchAction::Group(1))).unwrap();
+            let g3_unselected = tr.rect_of(&HudHit::Touch(TouchAction::Group(3))).unwrap();
+            assert!(tr.rect_of(&HudHit::Touch(TouchAction::Group(2))).is_none());
+            assert!(dr.texts().contains(&"G1"));
+            assert!(dr.texts().contains(&"G3"));
+            let mut recall_sel = recall.clone();
+            recall_sel.compact.has_selection = true;
+            recall_sel.compact.active_group = Some(1);
+            let (_, tr_sel) = view(&recall_sel, size, Some(1), None);
+            let g1_selected = tr_sel
+                .rect_of(&HudHit::Touch(TouchAction::Group(1)))
+                .unwrap();
+            let g3_selected = tr_sel
+                .rect_of(&HudHit::Touch(TouchAction::Group(3)))
+                .unwrap();
+            assert_eq!(
+                g1_unselected, g1_selected,
+                "{size:?} G1 rect must not move when selecting units"
+            );
+            assert_eq!(
+                g3_unselected, g3_selected,
+                "{size:?} G3 rect must not move when selecting units"
+            );
+            assert_eq!(
+                tr_sel.hit(g1_unselected.centre()),
+                Some(HudHit::Touch(TouchAction::Group(1))),
+                "{size:?} second tap at G1 coordinates must still hit Group(1), not Deploy/Stop"
+            );
+
+            // Radar + Box-select armed banner: zero overlap; tapping Cancel hits ToggleBoxSelect (not Radar).
+            let mut radar_box = m.clone();
+            radar_box.compact.has_selection = false;
+            radar_box.compact.drawer_open = false;
+            radar_box.compact.radar_open = true;
+            radar_box.compact.box_select = true;
+            let (_, trb) = view(&radar_box, size, Some(1), None);
+            let radar_r = trb.rect_of(&HudHit::Radar).expect("radar open");
+            let banner_cancel = trb
+                .list
+                .iter()
+                .find(|(r, h)| {
+                    *h == HudHit::Touch(TouchAction::ToggleBoxSelect) && r.y < size.1 / 2
+                })
+                .map(|(r, _)| *r)
+                .expect("box-select banner Cancel");
+            assert!(
+                banner_cancel.intersect(&radar_r).is_empty(),
+                "{size:?} box-select Cancel {banner_cancel:?} overlaps radar {radar_r:?}"
+            );
+            assert_eq!(
+                trb.hit(banner_cancel.centre()),
+                Some(HudHit::Touch(TouchAction::ToggleBoxSelect)),
+                "{size:?} tapping box-select Cancel must not hit Radar"
+            );
+
+            // Touch placement aiming + open radar: Place + Cancel pills and banner clear of radar.
+            let mut aiming = m.clone();
+            aiming.compact.tool_active = true;
+            aiming.compact.drawer_open = false;
+            aiming.compact.radar_open = true;
+            aiming.aim_banner = Some(("Power Plant".into(), Some(true)));
+            let (da, ta) = view(&aiming, size, Some(1), None);
+            assert!(da.texts().iter().any(|s| s.contains("Power Plant")));
+            assert!(ta.rect_of(&HudHit::Touch(TouchAction::Confirm)).is_some());
+            assert!(ta.rect_of(&HudHit::Touch(TouchAction::Cancel)).is_some());
+            assert!(ta.rect_of(&HudHit::Touch(TouchAction::Confirm)).unwrap().h >= 40);
+            let aim_radar = ta.rect_of(&HudHit::Radar).expect("radar open in aiming");
+            let aim_panel = ta
+                .list
+                .iter()
+                .find(|(r, h)| *h == HudHit::Touch(TouchAction::Panel) && r.h == 44 && r.w >= 120)
+                .map(|(r, _)| *r)
+                .expect("aim banner panel");
+            assert!(
+                aim_panel.intersect(&aim_radar).is_empty(),
+                "{size:?} aim banner {aim_panel:?} overlaps radar {aim_radar:?}"
+            );
+
+            // Safe area insets keep interactive targets clear of notches and home bars.
+            let mut inset = m.clone();
+            inset.compact.safe = if geom::is_portrait(size) {
+                SafeArea {
+                    top: 44,
+                    right: 0,
+                    bottom: 28,
+                    left: 0,
+                }
+            } else {
+                SafeArea {
+                    top: 0,
+                    right: 48,
+                    bottom: 18,
+                    left: 48,
+                }
+            };
+            let (_, ts) = view(&inset, size, Some(1), None);
+            for (r, hit) in &ts.list {
+                if !matches!(hit, HudHit::Map | HudHit::Touch(TouchAction::Panel)) {
+                    assert!(
+                        r.x >= inset.compact.safe.left
+                            && r.right() <= size.0 - inset.compact.safe.right
+                            && r.y >= inset.compact.safe.top
+                            && r.bottom() <= size.1 - inset.compact.safe.bottom,
+                        "{size:?} safe-area violated by {hit:?}: {r:?} safe={:?}",
+                        inset.compact.safe
+                    );
+                }
+            }
+
+            // Collapsed drawer still exposes Options, Radar toggle, Drawer toggle, and Select.
+            let mut closed = m.clone();
+            closed.compact.drawer_open = false;
+            closed.compact.landscape_collapsed = true;
+            closed.compact.radar_open = false;
+            let (_, tc) = view(&closed, size, Some(1), None);
+            assert!(tc.rect_of(&HudHit::Options).is_some());
+            assert!(tc.rect_of(&HudHit::Cameo(0)).is_none());
+            assert!(tc.rect_of(&HudHit::Radar).is_none());
+            assert!(
+                tc.rect_of(&HudHit::Touch(TouchAction::ToggleDrawer))
+                    .is_some()
+            );
+            assert!(
+                tc.rect_of(&HudHit::Touch(TouchAction::ToggleRadar))
+                    .is_some()
+            );
+            assert!(tc.rect_of(&HudHit::Touch(TouchAction::OpenChat)).is_some());
+
+            // Compact pause menu fits all targets inside safe viewport at >= 36px.
+            let (_, tp) = pause_view_safe(
+                size,
+                inset.compact.safe,
+                Some(3),
+                false,
+                &[PauseHit::Surrender, PauseHit::Leave],
+                None,
+            );
+            for (r, hit) in &tp.list {
+                assert!(
+                    r.x >= inset.compact.safe.left
+                        && r.y >= inset.compact.safe.top
+                        && r.right() <= size.0 - inset.compact.safe.right
+                        && r.bottom() <= size.1 - inset.compact.safe.bottom,
+                    "{size:?} pause {hit:?} {r:?}"
+                );
+                assert!(r.h >= 36, "{size:?} pause {hit:?} too short: {r:?}");
+            }
         }
     }
 }

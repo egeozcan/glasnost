@@ -138,11 +138,286 @@ impl Glyph {
     }
 }
 
-fn parse(ch: char, s: &str) -> Glyph {
+/// Rows in a medium glyph mask (cap height 10 plus 3 descender rows).
+pub const MED_GLYPH_ROWS: i32 = 13;
+/// Cap height of the medium bitmap face in logical pixels.
+pub const MED_CAP_HEIGHT: i32 = 10;
+/// Advance of a space in the medium bitmap face.
+pub const MED_SPACE_ADVANCE: i32 = 4;
+/// Columns between glyphs in the medium bitmap face.
+pub const MED_SPACING: i32 = 1;
+
+/// Hand-crafted 7×10 uniform 1 px-stroke medium bitmap face (cap height 10,
+/// x-height 7, 3 descender rows; our own original work matching Glasnost's
+/// geometric stencil look). Renders at exact 1:1 logical pixels with zero
+/// non-integer scaling distortion.
+const MED_GLYPHS: &[(char, &str)] = &[
+    (
+        'A',
+        ".#####./#.....#/#.....#/#.....#/#######/#.....#/#.....#/#.....#/#.....#/#.....#",
+    ),
+    (
+        'B',
+        "######./#.....#/#.....#/#.....#/#####../#.....#/#.....#/#.....#/#.....#/######.",
+    ),
+    (
+        'C',
+        ".#####./#.....#/#....../#....../#....../#....../#....../#....../#.....#/.#####.",
+    ),
+    (
+        'D',
+        "#####../#....#./#.....#/#.....#/#.....#/#.....#/#.....#/#.....#/#....#./#####..",
+    ),
+    (
+        'E',
+        "#######/#....../#....../#....../######./#....../#....../#....../#....../#######",
+    ),
+    (
+        'F',
+        "#######/#....../#....../#....../######./#....../#....../#....../#....../#......",
+    ),
+    (
+        'G',
+        ".#####./#.....#/#....../#....../#..####/#.....#/#.....#/#.....#/#.....#/.#####.",
+    ),
+    (
+        'H',
+        "#.....#/#.....#/#.....#/#.....#/#######/#.....#/#.....#/#.....#/#.....#/#.....#",
+    ),
+    (
+        'I',
+        "#####/..#../..#../..#../..#../..#../..#../..#../..#../#####",
+    ),
+    (
+        'J',
+        "...####/.....#./.....#./.....#./.....#./.....#./.....#./#....#./#....#./.####..",
+    ),
+    (
+        'K',
+        "#.....#/#....#./#...#../#..#.../###..../#..#.../#...#../#....#./#.....#/#.....#",
+    ),
+    (
+        'L',
+        "#....../#....../#....../#....../#....../#....../#....../#....../#....../#######",
+    ),
+    (
+        'M',
+        "#.....#/##...##/#.#.#.#/#.#.#.#/#..#..#/#.....#/#.....#/#.....#/#.....#/#.....#",
+    ),
+    (
+        'N',
+        "#.....#/##....#/#.#...#/#..#..#/#..#..#/#...#.#/#...#.#/#....##/#.....#/#.....#",
+    ),
+    (
+        'O',
+        ".#####./#.....#/#.....#/#.....#/#.....#/#.....#/#.....#/#.....#/#.....#/.#####.",
+    ),
+    (
+        'P',
+        "######./#.....#/#.....#/#.....#/#.....#/######./#....../#....../#....../#......",
+    ),
+    (
+        'Q',
+        ".#####./#.....#/#.....#/#.....#/#.....#/#.....#/#..#..#/#...#.#/#....#./.####.#",
+    ),
+    (
+        'R',
+        "######./#.....#/#.....#/#.....#/######./#..#.../#...#../#....#./#.....#/#.....#",
+    ),
+    (
+        'S',
+        ".#####./#.....#/#....../#....../.#####./......#/......#/......#/#.....#/.#####.",
+    ),
+    (
+        'T',
+        "#######/...#.../...#.../...#.../...#.../...#.../...#.../...#.../...#.../...#...",
+    ),
+    (
+        'U',
+        "#.....#/#.....#/#.....#/#.....#/#.....#/#.....#/#.....#/#.....#/#.....#/.#####.",
+    ),
+    (
+        'V',
+        "#.....#/#.....#/#.....#/#.....#/#.....#/.#...#./.#...#./..#.#../..#.#../...#...",
+    ),
+    (
+        'W',
+        "#.....#/#.....#/#.....#/#.....#/#..#..#/#.#.#.#/#.#.#.#/##...##/#.....#/#.....#",
+    ),
+    (
+        'X',
+        "#.....#/#.....#/.#...#./..#.#../...#.../..#.#../.#...#./#.....#/#.....#/#.....#",
+    ),
+    (
+        'Y',
+        "#.....#/#.....#/.#...#./..#.#../...#.../...#.../...#.../...#.../...#.../...#...",
+    ),
+    (
+        'Z',
+        "#######/......#/.....#./....#../...#.../...#.../..#..../.#...../#....../#######",
+    ),
+    (
+        '0',
+        "#######/#.....#/#....##/#...#.#/#..#..#/#.#...#/##....#/#.....#/#.....#/#######",
+    ),
+    (
+        '1',
+        "..#../.##../..#../..#../..#../..#../..#../..#../..#../#####",
+    ),
+    (
+        '2',
+        "#######/......#/......#/......#/#######/#....../#....../#....../#....../#######",
+    ),
+    (
+        '3',
+        "#######/......#/......#/......#/.######/......#/......#/......#/......#/#######",
+    ),
+    (
+        '4',
+        "#.....#/#.....#/#.....#/#.....#/#######/......#/......#/......#/......#/......#",
+    ),
+    (
+        '5',
+        "#######/#....../#....../#....../#######/......#/......#/......#/......#/#######",
+    ),
+    (
+        '6',
+        "#######/#....../#....../#....../#######/#.....#/#.....#/#.....#/#.....#/#######",
+    ),
+    (
+        '7',
+        "#######/......#/.....#./....#../...#.../...#.../..#..../..#..../..#..../..#....",
+    ),
+    (
+        '8',
+        "#######/#.....#/#.....#/#.....#/#######/#.....#/#.....#/#.....#/#.....#/#######",
+    ),
+    (
+        '9',
+        "#######/#.....#/#.....#/#.....#/#######/......#/......#/......#/......#/#######",
+    ),
+    ('a', "///.####./.....#/.#####/#....#/#....#/#...##/.###.#"),
+    (
+        'b',
+        "#...../#...../#...../#####./#....#/#....#/#....#/#....#/#....#/#####.",
+    ),
+    ('c', "///.####./#....#/#...../#...../#...../#....#/.####."),
+    (
+        'd',
+        ".....#/.....#/.....#/.#####/#....#/#....#/#....#/#....#/#....#/.#####",
+    ),
+    ('e', "///.####./#....#/#....#/######/#...../#....#/.####."),
+    (
+        'f',
+        "..###./.#...#/.#..../#####./.#..../.#..../.#..../.#..../.#..../.#....",
+    ),
+    (
+        'g',
+        "///.#####/#....#/#....#/#....#/#....#/#....#/.#####/.....#/.....#/.####.",
+    ),
+    (
+        'h',
+        "#...../#...../#...../#####./#....#/#....#/#....#/#....#/#....#/#....#",
+    ),
+    ('i', ".#./.../##./.#./.#./.#./.#./.#./.#./###"),
+    ('j', "..#/..../..#/..#/..#/..#/..#/..#/..#/..#/#.#/#.#/.#."),
+    (
+        'k',
+        "#..../#..../#..../#...#/#..#./#.#../##.../#.#../#..#./#...#",
+    ),
+    ('l', "##./.#./.#./.#./.#./.#./.#./.#./.#./###"),
+    (
+        'm',
+        "///######./#..#..#/#..#..#/#..#..#/#..#..#/#..#..#/#..#..#",
+    ),
+    ('n', "///#####./#....#/#....#/#....#/#....#/#....#/#....#"),
+    ('o', "///.####./#....#/#....#/#....#/#....#/#....#/.####."),
+    (
+        'p',
+        "///#####./#....#/#....#/#....#/#....#/#....#/#####./#...../#...../#.....",
+    ),
+    (
+        'q',
+        "///.#####/#....#/#....#/#....#/#....#/#....#/.#####/.....#/.....#/.....#",
+    ),
+    ('r', "///#.###/##.../#..../#..../#..../#..../#...."),
+    ('s', "///.#####/#...../#...../.####./.....#/.....#/#####."),
+    (
+        't',
+        "..#../..#../..#../#####/..#../..#../..#../..#../..#../...##",
+    ),
+    ('u', "///#....#/#....#/#....#/#....#/#....#/#....#/.####."),
+    ('v', "///#...#/#...#/#...#/#...#/.#.#./.#.#./..#.."),
+    (
+        'w',
+        "///#.....#/#.....#/#.....#/#..#..#/#.#.#.#/#.#.#.#/.#...#.",
+    ),
+    ('x', "///#...#/#...#/.#.#./..#../.#.#./#...#/#...#"),
+    (
+        'y',
+        "///#....#/#....#/#....#/#....#/#....#/#....#/.#####/.....#/.....#/.####.",
+    ),
+    ('z', "///######/.....#/....#./...#../..#.../.#..../######"),
+    ('!', "#/#/#/#/#/#/#///#"),
+    ('"', "#.#/#.#/#.#"),
+    ('#', "//.#.#./.#.#./#####/.#.#./#####/.#.#./.#.#."),
+    (
+        '$',
+        "...#.../..####./.#.#.../#..#.../.#####./...#..#/....#.#/..####./...#.../...#...",
+    ),
+    (
+        '%',
+        "##....#/##...#./....#../...#.../...#.../../..#..../.#...##/#....##",
+    ),
+    (
+        '&',
+        ".###../#...#./#...#./.###../#...#./#..#.#/#...#./#...#./.###.#",
+    ),
+    ('\'', "#/#/#"),
+    ('(', "..#/.#./#../#../#../#../#../#../.#./..#"),
+    (')', "#../.#./..#/..#/..#/..#/..#/..#/.#./#.."),
+    ('*', "///#...#/.#.#./#####/.#.#./#...#"),
+    ('+', "//..#../..#../#####/..#../..#.."),
+    (',', "////////.#/.#/#."),
+    ('-', "/////#####"),
+    ('.', "/////////#"),
+    (
+        '/',
+        ".....#/....#./....#./...#../..#.../..#.../.#..../.#..../#...../#.....",
+    ),
+    (':', "///#/////#"),
+    (';', "///.#/////.#/.#/#."),
+    ('<', "....#/...#./..#../.#.../#..../.#.../..#../...#./....#"),
+    ('=', "////#####///#####"),
+    ('>', "#..../.#.../..#../...#./....#/...#./..#../.#.../#...."),
+    (
+        '?',
+        ".####./#....#/.....#/....#./...#../..#.../../..#.../../..#...",
+    ),
+    (
+        '@',
+        ".#####./#.....#/#..###./#.#...#/#.#.#.#/#.#.###/#......//#.....#/.#####.",
+    ),
+    ('[', "###/#../#../#../#../#../#../#../#../###"),
+    (
+        '\\',
+        "#...../.#..../.#..../..#.../..#.../...#../....#./....#./.....#/.....#",
+    ),
+    (']', "###/..#/..#/..#/..#/..#/..#/..#/..#/###"),
+    ('^', "..#../.#.#./#...#"),
+    ('_', "//////////######"),
+    ('`', "#../.#./..#"),
+    ('{', "..#/.#./.#./.#./#../.#./.#./.#./.#./..#"),
+    ('|', "#/#/#/#/#/#/#/#/#/#/#"),
+    ('}', "#../.#./.#./.#./..#/.#./.#./.#./.#./#.."),
+    ('~', "////.##..#/#..##."),
+];
+
+fn parse_rows(ch: char, s: &str, rows_total: i32) -> Glyph {
     let rows: Vec<&str> = s.split('/').collect();
     let width = rows.iter().map(|r| r.len()).max().unwrap_or(0) as i32;
-    let mut mask = vec![false; (width * GLYPH_ROWS) as usize];
-    for (y, r) in rows.iter().enumerate().take(GLYPH_ROWS as usize) {
+    let mut mask = vec![false; (width * rows_total) as usize];
+    for (y, r) in rows.iter().enumerate().take(rows_total as usize) {
         for (x, c) in r.bytes().enumerate() {
             if c == b'#' {
                 mask[y * width as usize + x] = true;
@@ -150,6 +425,121 @@ fn parse(ch: char, s: &str) -> Glyph {
         }
     }
     Glyph { ch, width, mask }
+}
+
+fn parse(ch: char, s: &str) -> Glyph {
+    parse_rows(ch, s, GLYPH_ROWS)
+}
+
+/// Every glyph of the medium bitmap face, in table order.
+pub fn med_glyphs() -> Vec<Glyph> {
+    MED_GLYPHS
+        .iter()
+        .map(|&(c, s)| parse_rows(c, s, MED_GLYPH_ROWS))
+        .collect()
+}
+
+/// The medium glyph of `c`, or `?` for an unknown character; `None` for space.
+pub fn med_glyph(c: char) -> Option<Glyph> {
+    if c == ' ' {
+        return None;
+    }
+    let s = MED_GLYPHS
+        .iter()
+        .find(|(g, _)| *g == c)
+        .or_else(|| MED_GLYPHS.iter().find(|(g, _)| *g == '?'))?;
+    Some(parse_rows(s.0, s.1, MED_GLYPH_ROWS))
+}
+
+const fn med_table_advance(c: char) -> i32 {
+    let mut fallback = None;
+    let mut i = 0;
+    while i < MED_GLYPHS.len() {
+        let (g, m) = MED_GLYPHS[i];
+        if g == c {
+            return mask_width(m) + MED_SPACING;
+        }
+        if g == '?' && fallback.is_none() {
+            fallback = Some(mask_width(m) + MED_SPACING);
+        }
+        i += 1;
+    }
+    match fallback {
+        Some(a) => a,
+        None => MED_SPACE_ADVANCE,
+    }
+}
+
+const MED_ADVANCES: [i32; 129] = {
+    let mut g = 0;
+    while g < MED_GLYPHS.len() {
+        assert!(MED_GLYPHS[g].0.is_ascii(), "a medium glyph past ASCII");
+        g += 1;
+    }
+    let mut t = [0; 129];
+    let mut i = 0;
+    while i < 128 {
+        t[i] = if i == b' ' as usize {
+            MED_SPACE_ADVANCE
+        } else {
+            med_table_advance(i as u8 as char)
+        };
+        i += 1;
+    }
+    t[128] = med_table_advance('\u{fffd}');
+    t
+};
+
+/// The advance of one character in the medium bitmap face.
+pub fn advance_med(c: char) -> i32 {
+    MED_ADVANCES[(c as usize).min(128)]
+}
+
+/// The width of a line of text in the medium bitmap face (no trailing spacing).
+pub fn text_width_med(s: &str) -> i32 {
+    let w: i32 = s.chars().map(advance_med).sum();
+    if w > 0 { w - MED_SPACING } else { 0 }
+}
+
+/// Cuts `s` to fit in `width` logical pixels in the medium bitmap face,
+/// ending with `".."` when cut.
+pub fn fit_med(s: &str, width: i32) -> String {
+    if text_width_med(s) <= width {
+        return s.to_owned();
+    }
+    let dots = 2 * advance_med('.');
+    let mut out = String::new();
+    let mut w = 0;
+    for c in s.chars() {
+        w += advance_med(c);
+        if w + dots - MED_SPACING > width {
+            break;
+        }
+        out.push(c);
+    }
+    out.push_str("..");
+    out
+}
+
+/// The end of `s` (with an optional `"_"` caret) that fits in `width` pixels
+/// in the medium bitmap face.
+pub fn tail_fit_med(s: &str, width: i32, caret: bool) -> String {
+    let suffix = if caret { "_" } else { "" };
+    let suffix_w = if caret { advance_med('_') } else { 0 };
+    let mut chars: Vec<char> = Vec::new();
+    let mut w = suffix_w;
+    for c in s.chars().rev() {
+        let next = w + advance_med(c);
+        if next - MED_SPACING > width {
+            break;
+        }
+        w = next;
+        chars.push(c);
+    }
+    chars.reverse();
+    let mut out: String = chars.into_iter().collect();
+    out.push_str(suffix);
+    out
 }
 
 /// Every glyph of the font, in table order.
@@ -267,6 +657,40 @@ pub fn fit(s: &str, width: i32) -> String {
     }
     out.push_str("..");
     out
+}
+
+/// Word-wraps `s` into lines that each fit within `width` pixels. A single
+/// word wider than `width` is cut with [`fit`]; an empty string returns an
+/// empty list.
+pub fn wrap(s: &str, width: i32) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut cur = String::new();
+    for word in s.split_whitespace() {
+        if cur.is_empty() {
+            if text_width(word) <= width {
+                cur.push_str(word);
+            } else {
+                lines.push(fit(word, width));
+            }
+        } else {
+            let candidate_w = text_width(&cur) + SPACING + SPACE_ADVANCE + text_width(word);
+            if candidate_w <= width {
+                cur.push(' ');
+                cur.push_str(word);
+            } else {
+                lines.push(std::mem::take(&mut cur));
+                if text_width(word) <= width {
+                    cur.push_str(word);
+                } else {
+                    lines.push(fit(word, width));
+                }
+            }
+        }
+    }
+    if !cur.is_empty() {
+        lines.push(cur);
+    }
+    lines
 }
 
 #[cfg(test)]
@@ -417,5 +841,64 @@ mod tests {
         let a = glyph('A').unwrap();
         let row_a = |y: i32| (0..a.width).any(|x| a.mask[(y * a.width + x) as usize]);
         assert!(!row_a(7) && !row_a(8));
+    }
+
+    #[test]
+    fn medium_font_covers_ascii_is_distinct_and_measures_accurately() {
+        let gs = med_glyphs();
+        for c in '!'..='~' {
+            assert!(gs.iter().any(|g| g.ch == c), "medium {c:?} missing");
+        }
+        for g in &gs {
+            assert!(
+                g.width > 0 && g.width <= 7,
+                "medium {:?} width {}",
+                g.ch,
+                g.width
+            );
+            assert!(g.mask.iter().any(|&b| b), "medium {:?} empty", g.ch);
+            assert_eq!(g.mask.len() as i32, g.width * MED_GLYPH_ROWS);
+        }
+        for (i, a) in gs.iter().enumerate() {
+            for b in &gs[i + 1..] {
+                assert!(
+                    a.width != b.width || a.mask != b.mask,
+                    "medium {:?} and {:?} look identical",
+                    a.ch,
+                    b.ch
+                );
+            }
+        }
+        for (l, d) in [('S', '5'), ('O', '0'), ('B', '8'), ('G', '6'), ('O', 'D')] {
+            let (l, d) = (med_glyph(l).unwrap(), med_glyph(d).unwrap());
+            let differ = l.mask.iter().zip(&d.mask).filter(|(a, b)| a != b).count();
+            assert!(differ >= 2, "medium {:?} vs {:?} too similar", l.ch, d.ch);
+        }
+        let g = med_glyph('g').unwrap();
+        let row = |y: i32| (0..g.width).any(|x| g.mask[(y * g.width + x) as usize]);
+        assert!(row(10) && row(11) && row(12), "medium g needs descenders");
+        let a = med_glyph('A').unwrap();
+        let row_a = |y: i32| (0..a.width).any(|x| a.mask[(y * a.width + x) as usize]);
+        assert!(
+            row_a(0) && row_a(9) && !row_a(10),
+            "medium A should be 10px tall"
+        );
+        let f = fit_med("Frostline Basin (4)", 80);
+        assert!(f.ends_with(".."));
+        assert!(text_width_med(&f) <= 80);
+    }
+
+    #[test]
+    fn wrap_breaks_lines_at_word_boundaries() {
+        let lines = wrap("An independent engine for everyone", 80);
+        assert!(lines.len() >= 2, "{lines:?}");
+        for l in &lines {
+            assert!(text_width(l) <= 80, "{l:?} width {}", text_width(l));
+        }
+        assert_eq!(lines.join(" "), "An independent engine for everyone");
+        assert!(wrap("", 80).is_empty());
+        let long = wrap("Superlongsinglewordwithoutspaces", 40);
+        assert_eq!(long.len(), 1);
+        assert!(text_width(&long[0]) <= 40);
     }
 }

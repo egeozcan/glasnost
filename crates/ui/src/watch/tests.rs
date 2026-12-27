@@ -394,3 +394,233 @@ fn text_fits(d: &crate::draw::DrawList, size: (i32, i32)) {
         lines.push((r, text));
     }
 }
+
+#[test]
+fn compact_watch_view_uses_full_map_safe_areas_and_touch_targets() {
+    use crate::geom::SafeArea;
+    use crate::hud::{CompactHud, HudHit, TouchAction};
+    let mut m = WatchModel {
+        zoom: Zoom {
+            percent: 67,
+            stop: None,
+        },
+        seconds: 125,
+        houses: vec![
+            HouseRow {
+                house: HouseId(0),
+                name: "Red".into(),
+                country: "Soviet".into(),
+                team: None,
+                colour: [210, 48, 48],
+                credits: 4500,
+                defeated: false,
+                forces: Forces {
+                    infantry: 6,
+                    vehicles: 4,
+                    aircraft: 0,
+                    buildings: 5,
+                },
+                stats: stats::Stats {
+                    kills: 3,
+                    losses: 1,
+                    score: 1200,
+                    ..stats::Stats::default()
+                },
+                built: 10,
+                power: (200, 140),
+                low_power: false,
+                activity: Some("Attacking"),
+            },
+            HouseRow {
+                house: HouseId(1),
+                name: "Blue".into(),
+                country: "Allied".into(),
+                team: None,
+                colour: [48, 110, 220],
+                credits: 3200,
+                defeated: false,
+                forces: Forces {
+                    infantry: 4,
+                    vehicles: 3,
+                    aircraft: 0,
+                    buildings: 4,
+                },
+                stats: stats::Stats {
+                    kills: 1,
+                    losses: 3,
+                    score: 900,
+                    ..stats::Stats::default()
+                },
+                built: 8,
+                power: (150, 120),
+                low_power: false,
+                activity: Some("Building"),
+            },
+        ],
+        selected: vec!["Heavy Tank".into(), "Red".into(), "400 / 400".into()],
+        ..WatchModel::default()
+    };
+    for size in [(360, 700), (393, 733), (667, 320), (852, 333)] {
+        let safe = if crate::geom::is_portrait(size) {
+            SafeArea {
+                top: 44,
+                right: 0,
+                bottom: 24,
+                left: 0,
+            }
+        } else {
+            SafeArea {
+                top: 0,
+                right: 48,
+                bottom: 16,
+                left: 48,
+            }
+        };
+        let compact = CompactHud {
+            drawer_open: true,
+            landscape_collapsed: false,
+            radar_open: true,
+            touch_ui: true,
+            safe,
+            ..CompactHud::default()
+        };
+        // Overview mode
+        m.profile = None;
+        let (d, t, metrics) = view_compact(&m, size, Some(1), None, compact, 0);
+        assert!(d.texts().iter().any(|s| s.contains("Tap a player")));
+        assert!(!d.texts().iter().any(|s| s.contains("Click a unit")));
+        assert!(!metrics.viewport.is_empty());
+        for (r, hit) in &t.list {
+            if !matches!(hit, HudHit::Map | HudHit::Touch(TouchAction::Panel)) {
+                assert!(
+                    r.x >= safe.left
+                        && r.right() <= size.0 - safe.right
+                        && r.y >= safe.top
+                        && r.bottom() <= size.1 - safe.bottom,
+                    "{size:?} {hit:?} violates safe area {safe:?}: {r:?}"
+                );
+                if !matches!(hit, HudHit::Radar) {
+                    assert!(r.h >= 36, "{size:?} {hit:?} too short: {r:?}");
+                }
+            }
+        }
+        assert!(t.rect_of(&HudHit::Watch(Action::ZoomOut)).is_some());
+        assert!(t.rect_of(&HudHit::Watch(Action::ZoomIn)).is_some());
+        assert!(
+            t.rect_of(&HudHit::Watch(Action::Profile(HouseId(0))))
+                .is_some()
+        );
+        assert!(t.rect_of(&HudHit::Options).is_some());
+
+        // Profile mode
+        m.profile = Some(Profile {
+            house: HouseId(0),
+            following: true,
+            vision: Vision::Player,
+            marker: None,
+            units: vec![("Heavy Tank".into(), 4)],
+            lines: Vec::new(),
+            page: 0,
+        });
+        let (_, tp, _) = view_compact(&m, size, Some(1), None, compact, 0);
+        assert!(tp.rect_of(&HudHit::Watch(Action::Follow)).is_some());
+        assert!(tp.rect_of(&HudHit::Watch(Action::Home)).is_some());
+        assert!(
+            tp.rect_of(&HudHit::Watch(Action::Vision(Vision::Fog)))
+                .is_some()
+        );
+        for (r, hit) in &tp.list {
+            if !matches!(
+                hit,
+                HudHit::Map | HudHit::Radar | HudHit::Touch(TouchAction::Panel)
+            ) {
+                assert!(r.h >= 36, "{size:?} profile {hit:?} too short: {r:?}");
+            }
+        }
+    }
+
+    // 8-player Watch match scrolls smoothly so players 5–8 are fully reachable.
+    m.profile = None;
+    m.houses = (1..=8u8)
+        .map(|i| {
+            let mut h = player(i);
+            h.defeated = false;
+            h
+        })
+        .collect();
+    let compact = CompactHud {
+        drawer_open: true,
+        touch_ui: true,
+        safe: SafeArea {
+            top: 44,
+            right: 0,
+            bottom: 24,
+            left: 0,
+        },
+        ..CompactHud::default()
+    };
+    let (d0, t0, m0) = view_compact(&m, (393, 733), Some(1), None, compact, 0);
+    assert!(
+        m0.overflows(),
+        "8-player watch sheet must overflow and scroll"
+    );
+    assert!(
+        d0.texts().contains(&"+4"),
+        "dock should show +4 overflow chip"
+    );
+    assert!(
+        t0.rect_of(&HudHit::Touch(TouchAction::WatchOverflow))
+            .is_some(),
+        "+4 chip must emit WatchOverflow instead of ToggleDrawer"
+    );
+    assert!(
+        t0.rect_of(&HudHit::Watch(Action::Profile(HouseId(2))))
+            .is_some()
+    );
+    let (d_bot, t_bot, _) = view_compact(&m, (393, 733), Some(1), None, compact, m0.max_scroll());
+    assert!(
+        t_bot
+            .rect_of(&HudHit::Watch(Action::Profile(HouseId(16))))
+            .is_some(),
+        "scrolling Watch player list must expose player 8"
+    );
+    assert!(
+        d_bot.texts().iter().any(|s| s.contains("Computer 8")),
+        "player 8 card must render after scrolling"
+    );
+
+    // Verify scrollbar thumb tracks scroll position accurately (top at scroll=0, bottom at max_scroll).
+    let track = Rect::new(
+        m0.viewport.right() - 6,
+        m0.viewport.y + 2,
+        6,
+        m0.viewport.h - 4,
+    );
+    let find_thumb = |d: &crate::draw::DrawList| -> Rect {
+        d.prims
+            .iter()
+            .find_map(|p| match p {
+                crate::draw::Prim::Fill { rect, rgba }
+                    if *rgba == crate::draw::colour::EDGE
+                        && rect.x == track.x + 1
+                        && rect.w == track.w - 2 =>
+                {
+                    Some(*rect)
+                }
+                _ => None,
+            })
+            .expect("scrollbar thumb must be drawn")
+    };
+    let thumb_top = find_thumb(&d0);
+    let thumb_bot = find_thumb(&d_bot);
+    assert_eq!(
+        thumb_top.y, track.y,
+        "thumb sits at top of track when scroll=0"
+    );
+    assert_eq!(
+        thumb_bot.bottom(),
+        track.bottom(),
+        "thumb sits at bottom of track when scroll=max_scroll"
+    );
+    assert!(thumb_top.h >= 16 && thumb_top.h < track.h);
+}

@@ -1382,18 +1382,23 @@ impl Play {
 
     /// Scrolls the icon grid by `d` rows, `rows` being shown.
     pub fn scroll_icons(&mut self, d: i32, rows: usize) {
+        self.scroll_icons_cols(d, rows, 2);
+    }
+
+    /// [`Play::scroll_icons`] for a compact icon strip with `cols` columns.
+    pub fn scroll_icons_cols(&mut self, d: i32, rows: usize, cols: usize) {
         let n = self.shown_icon_count();
         // spec: S-0411 claim 18 (all icons fit: the buttons are disabled; no request and no sound)
-        if d == 0 || !hud::overflows(n, rows) {
+        if d == 0 || !hud::overflows_cols(n, rows, cols) {
             return;
         }
-        if hud::at_end(d, self.scroll, rows, n) {
+        if hud::at_end_cols(d, self.scroll, rows, n, cols) {
             // spec: S-0411 claim 18 and S-0701 claim 24 (a request already at its requested end: the game-wide refusal sound)
             self.cues.push(UiCue::StripEnd);
             return;
         }
         // spec: S-0411 claim 18 (one page, the complete visible rows, in its direction; movement stops at the end with no further sound)
-        let max = hud::max_scroll(n, rows) as i64;
+        let max = hud::max_scroll_cols(n, rows, cols) as i64;
         let page = rows as i64 * i64::from(d.signum());
         self.scroll = (self.scroll as i64 + page).clamp(0, max) as usize;
         // spec: S-0411 claim 18 and S-0701 claim 24 (an accepted request, even for less than a full page: the tab-scroll sound)
@@ -1404,8 +1409,13 @@ impl Play {
     /// shown tab, upward for a positive `delta`, with the same ends and no
     /// sound.
     pub fn wheel_icons(&mut self, delta: i32, rows: usize) {
+        self.wheel_icons_cols(delta, rows, 2);
+    }
+
+    /// [`Play::wheel_icons`] for a compact icon strip with `cols` columns.
+    pub fn wheel_icons_cols(&mut self, delta: i32, rows: usize, cols: usize) {
         let n = self.shown_icon_count();
-        let max = hud::max_scroll(n, rows) as i64;
+        let max = hud::max_scroll_cols(n, rows, cols) as i64;
         // spec: S-0411 claim 18 (one row per wheel event whatever the delta's magnitude; upward for a positive delta; no tab-scroll or refusal sound)
         let step = -i64::from(delta.signum());
         self.scroll = (self.scroll as i64 + step).clamp(0, max) as usize;

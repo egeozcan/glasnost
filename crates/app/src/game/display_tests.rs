@@ -101,3 +101,30 @@ fn upscaling_repeats_each_pixel_as_a_square() {
     }
     assert_eq!(upscale(&px, (2, 1), 1), px);
 }
+
+#[test]
+fn mobile_portrait_and_landscape_viewports_keep_readable_display_factors() {
+    // iPhone SE portrait (375 x 600 CSS at 2x)
+    let se = Display::new((750, 1200), 2.0, AUTO);
+    assert_eq!(se.factor, 2);
+    assert_eq!(se.view(), (375, 600));
+    // iPhone 15 portrait (393 x 733 CSS at 3x)
+    let iphone = Display::new((1179, 2200), 3.0, AUTO);
+    assert_eq!(iphone.factor, 3);
+    assert_eq!(iphone.view(), (393, 733));
+    // Android FHD+ portrait (1080 x 2100 at 2.625x)
+    let android = Display::new((1080, 2100), 2.625, AUTO);
+    assert_eq!(android.factor, 3);
+    assert_eq!(android.view(), (360, 700));
+    // Android WQHD+ portrait (1440 x 2800 at 3.5x -> 4x keeps touch targets large)
+    let ultra = Display::new((1440, 2800), 3.5, AUTO);
+    assert_eq!(ultra.factor, 4);
+    assert_eq!(ultra.view(), (360, 700));
+    // Landscape phones (e.g. iPhone 15 landscape 2556 x 1000 at 3x, Android 2400 x 920 at 2.625x)
+    let land_i = Display::new((2556, 1000), 3.0, AUTO);
+    assert_eq!(land_i.factor, 3);
+    assert_eq!(land_i.view(), (852, 333));
+    let land_a = Display::new((2400, 920), 2.625, AUTO);
+    assert_eq!(land_a.factor, 3);
+    assert_eq!(land_a.view(), (800, 306));
+}

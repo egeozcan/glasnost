@@ -6,8 +6,8 @@ use glasnost_sim::econ::victory::{Outcome, Verdict};
 use glasnost_sim::world::{HouseId, World};
 
 use crate::draw::{DrawList, colour};
-use crate::geom::{Point, Rect};
-use crate::widget::{self, Targets};
+use crate::geom::{self, Point, Rect, SafeArea};
+use crate::widget::{self, ScrollMetrics, Targets};
 
 /// One player's row.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -121,6 +121,32 @@ impl End {
 
     /// Draws the screen.
     pub fn view(&self, size: (i32, i32), hover: Option<Point>) -> (DrawList, Targets<()>) {
+        let (d, t, _) = self.view_scrolled(size, hover, 0);
+        (d, t)
+    }
+
+    /// Draws the screen with vertical `scroll` (used on compact viewports),
+    /// returning scroll bounds alongside the draw list and targets.
+    pub fn view_scrolled(
+        &self,
+        size: (i32, i32),
+        hover: Option<Point>,
+        scroll: i32,
+    ) -> (DrawList, Targets<()>, ScrollMetrics) {
+        self.view_safe(size, SafeArea::ZERO, hover, scroll)
+    }
+
+    /// Draws the screen with vertical `scroll` and device `safe` insets.
+    pub fn view_safe(
+        &self,
+        size: (i32, i32),
+        safe: SafeArea,
+        hover: Option<Point>,
+        scroll: i32,
+    ) -> (DrawList, Targets<()>, ScrollMetrics) {
+        if geom::is_compact(size) {
+            return self.view_compact(size, safe.clamp_to(size), hover, scroll);
+        }
         let (w, h) = size;
         let mut d = DrawList::new();
         let mut t = Targets::new();
@@ -200,7 +226,152 @@ impl End {
             true,
         );
         t.push(go, ());
-        (d, t)
+        (d, t, ScrollMetrics::default())
+    }
+
+    fn view_compact(
+        &self,
+        size: (i32, i32),
+        safe: SafeArea,
+        hover: Option<Point>,
+        scroll: i32,
+    ) -> (DrawList, Targets<()>, ScrollMetrics) {
+        let (w, h) = size;
+        let mut d = DrawList::new();
+        let mut t = Targets::new();
+        d.fill(Rect::new(0, 0, w, h), colour::BACKDROP);
+        let outer = Rect::new(0, 0, w, h);
+        let header_bottom = widget::panel_safe(&mut d, outer, safe, Some("GAME OVER"), 2);
+        let inner_x = 1 + safe.left;
+        let inner_span = (w - 2 - safe.left - safe.right).max(120);
+        let head = self.result_line();
+        let ink = match head.as_str() {
+            "VICTORY" => colour::GOOD,
+            "DEFEAT" | "GAME OVER" => colour::BAD,
+            _ => colour::ACCENT,
+        };
+        let head_r = Rect::new(
+            inner_x + 10,
+            header_bottom + 6,
+            (inner_span - 20).max(0),
+            24,
+        );
+        d.text_centred_scaled(head_r, &head, ink, 2);
+        let (hh, mm, ss) = self.duration();
+        let time = format!("Game time {hh}:{mm:02}:{ss:02} ({} ticks)", self.ticks);
+        let time_r = Rect::new(
+            inner_x + 10,
+            head_r.bottom() + 2,
+            (inner_span - 20).max(0),
+            18,
+        );
+        d.text_centred_med(time_r, &time, colour::DIM);
+
+        let footer_h = 56 + safe.bottom;
+        let vp_y = time_r.bottom() + 8;
+        let viewport = Rect::new(inner_x, vp_y, inner_span, (h - vp_y - footer_h).max(40));
+        let bar_w = 6;
+        let pad = 10;
+        let inner_w = (viewport.w - pad * 2 - bar_w).max(120);
+        let x0 = viewport.x + pad;
+        let card_h = 62;
+        let gap = 10;
+        let content_h = 4 + (self.rows.len() as i32) * (card_h + gap);
+        let metrics = ScrollMetrics {
+            viewport,
+            content_h,
+        };
+        let scroll = metrics.clamp(scroll);
+
+        let mut body = DrawList::new();
+        let mut y = viewport.y + 4 - scroll;
+        for r in &self.rows {
+            let card = Rect::new(x0, y, inner_w, card_h);
+            body.fill(card, colour::RAISED);
+            body.frame(
+                card,
+                if r.local {
+                    colour::ACCENT
+                } else {
+                    colour::EDGE
+                },
+            );
+            let name_ink = if r.local {
+                colour::ACCENT
+            } else {
+                colour::TEXT
+            };
+            let (result, res_ink) = if self.draw {
+                ("Draw", colour::ACCENT)
+            } else if r.won {
+                ("Won", colour::GOOD)
+            } else {
+                ("Lost", colour::BAD)
+            };
+            body.text_left_med(
+                Rect::new(card.x + 8, card.y + 6, (inner_w - 76).max(60), 20),
+                &r.name,
+                name_ink,
+            );
+            body.text_right_med(
+                Rect::new(card.right() - 68, card.y + 6, 62, 20),
+                result,
+                res_ink,
+            );
+            let col_w = (inner_w - 16) / 4;
+            for (k, (lbl, val)) in [
+                ("Built", r.built),
+                ("Kills", r.kills),
+                ("Lost", r.losses),
+                ("Score", r.score),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let cx = card.x + 8 + k as i32 * col_w;
+                body.text_left(Rect::new(cx, card.y + 30, col_w, 12), lbl, colour::DIM);
+                body.text_left_med(
+                    Rect::new(cx, card.y + 42, col_w, 16),
+                    &val.to_string(),
+                    colour::TEXT,
+                );
+            }
+            y += card_h + gap;
+        }
+        d.clipped(viewport, body);
+        widget::scroll_fades(&mut d, metrics, scroll);
+        widget::scrollbar_metrics(
+            &mut d,
+            Rect::new(
+                viewport.right() - bar_w,
+                viewport.y + 2,
+                bar_w,
+                (viewport.h - 4).max(0),
+            ),
+            metrics,
+            scroll,
+        );
+
+        let footer = Rect::new(
+            1,
+            viewport.bottom(),
+            (w - 2).max(0),
+            (h - viewport.bottom() - 1).max(0),
+        );
+        d.fill(footer, colour::PANEL);
+        d.fill(Rect::new(footer.x, footer.y, footer.w, 1), colour::EDGE);
+        let go_w = (inner_span - 20).min(340);
+        let go = Rect::new(inner_x + (inner_span - go_w) / 2, footer.y + 6, go_w, 44);
+        widget::button_primary(
+            &mut d,
+            go,
+            "Main menu",
+            hover.is_some_and(|p| go.contains(p)),
+            true,
+            2,
+        );
+        t.push(go, ());
+        (d, t, metrics)
     }
 }
 
@@ -297,5 +468,19 @@ mod tests {
         assert!(texts.contains(&"Game time 0:00:00 (900 ticks)"));
         let r = t.list[0].0;
         assert_eq!(t.hit(r.centre()), Some(()));
+    }
+
+    #[test]
+    fn compact_end_screen_fits_cards_and_main_menu_button() {
+        for size in [(360, 700), (393, 733), (852, 333)] {
+            let (d, t, _) = end(true).view_scrolled(size, None, 0);
+            let texts = d.texts();
+            assert!(texts.contains(&"VICTORY"));
+            assert!(texts.contains(&"Computer"));
+            let r = t.list[0].0;
+            assert!(r.x >= 0 && r.y >= 0 && r.right() <= size.0 && r.bottom() <= size.1);
+            assert!(r.h >= 34);
+            assert_eq!(t.hit(r.centre()), Some(()));
+        }
     }
 }

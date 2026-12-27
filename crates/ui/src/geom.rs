@@ -90,10 +90,102 @@ impl Rect {
     }
 }
 
-/// The smallest logical interface size a scale may leave: a larger scale is
-/// lowered until the interface still fits.
+/// The smallest logical interface size a scale may leave on a desktop window:
+/// a larger scale is lowered until the interface still fits.
 // nocite: our own client setting (the smallest scaled interface, the size the screens are laid out for)
 pub const MIN_UI: (i32, i32) = (640, 480);
+
+/// The smallest logical interface size on a compact (mobile) viewport, where
+/// the screens switch to their touch-friendly responsive layouts.
+// nocite: our own client setting (mobile responsive layout floor)
+pub const MIN_COMPACT_UI: (i32, i32) = (320, 280);
+
+/// Whether a screen of logical `size` uses the compact, touch-friendly layout
+/// (mobile phones in portrait or landscape, or narrow/short windows below
+/// [`MIN_UI`]).
+pub const fn is_compact(size: (i32, i32)) -> bool {
+    size.0 < MIN_UI.0 || size.1 < MIN_UI.1
+}
+
+/// Whether a compact screen is taller than it is wide (portrait phone).
+pub const fn is_portrait(size: (i32, i32)) -> bool {
+    size.0 < MIN_UI.0 && size.1 >= size.0
+}
+
+/// Device display-cutout / notch / home-indicator insets in logical UI pixels
+/// (from CSS `env(safe-area-inset-*)` on the web; zero on desktop).
+/// Backgrounds bleed to the full screen edges while interactive controls stay
+/// inside [`SafeArea::inset_rect`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SafeArea {
+    /// Top inset (status bar / notch / Dynamic Island).
+    pub top: i32,
+    /// Right inset (landscape cutout / rounded edge).
+    pub right: i32,
+    /// Bottom inset (home indicator / gesture bar / soft keyboard).
+    pub bottom: i32,
+    /// Left inset (landscape cutout / rounded edge).
+    pub left: i32,
+}
+
+impl SafeArea {
+    /// Zero insets on every edge.
+    pub const ZERO: Self = Self {
+        top: 0,
+        right: 0,
+        bottom: 0,
+        left: 0,
+    };
+
+    /// Clamps each inset to non-negative values and ensures at least a usable
+    /// core rectangle remains inside `size`.
+    pub fn clamp_to(self, size: (i32, i32)) -> Self {
+        let max_x = (size.0 - 240).max(0);
+        // Leave at least 96 logical px vertically (32 px header + 54 px field)
+        // so landscape soft keyboards (e.g. 200 px + 44 px bar on a 393 px
+        // screen) are never clamped into overlapping the keyboard toolbar.
+        let max_y = (size.1 - 96).max(0);
+        let mut left = self.left.max(0).min(max_x);
+        let mut right = self.right.max(0).min(max_x);
+        if left + right > max_x && left + right > 0 {
+            let total = left + right;
+            left = left * max_x / total;
+            right = max_x - left;
+        }
+        let mut top = self.top.max(0).min(max_y);
+        let mut bottom = self.bottom.max(0).min(max_y);
+        if top + bottom > max_y && top + bottom > 0 {
+            let total = top + bottom;
+            top = top * max_y / total;
+            bottom = max_y - top;
+        }
+        Self {
+            top,
+            right,
+            bottom,
+            left,
+        }
+    }
+
+    /// Shrinks `r` by the four safe insets.
+    pub fn inset_rect(self, r: Rect) -> Rect {
+        Rect::new(
+            r.x + self.left,
+            r.y + self.top,
+            (r.w - self.left - self.right).max(0),
+            (r.h - self.top - self.bottom).max(0),
+        )
+    }
+
+    /// Returns a copy whose bottom inset is at least `bottom` (for the
+    /// on-screen virtual keyboard).
+    pub fn with_bottom(self, bottom: i32) -> Self {
+        Self {
+            bottom: self.bottom.max(bottom.max(0)),
+            ..self
+        }
+    }
+}
 
 /// The interface's scale: the screens lay themselves out in logical
 /// pixels, drawn at `percent` / 100 screen pixels each, with the logical
