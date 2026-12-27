@@ -221,6 +221,15 @@ struct CameoHold {
     fired: bool,
 }
 
+/// Inertia starts when the finger lifts. Its clock only advances while
+/// the fling is active, regardless of earlier idle or background updates.
+#[derive(Clone, Copy, Debug)]
+struct Fling {
+    /// Logical UI pixels per second.
+    velocity: f32,
+    last_ms: i64,
+}
+
 /// Active two-finger map pan while one-finger box-select mode is armed.
 #[derive(Clone, Copy, Debug)]
 struct TwoFingerPan {
@@ -447,10 +456,8 @@ pub struct Client {
     screen_scroll: i32,
     /// Scroll bounds of the last drawn compact scrollable screen.
     scroll_metrics: ScrollMetrics,
-    /// Decaying fling inertia velocity (logical UI px/sec) after a touch scroll.
-    scroll_velocity: f32,
-    /// Host timestamp of the previous `update()` for fling integration.
-    scroll_last_ms: Option<i64>,
+    /// Momentum of the current menu, picker or Watch list.
+    fling: Option<Fling>,
     /// A touchpad's pixel fractions between swipe events.
     wheel_carry: Carry,
     /// A touchpad swipe's pixels toward the next icon-strip row.
@@ -562,8 +569,7 @@ impl Client {
             settings_show_keys: false,
             screen_scroll: 0,
             scroll_metrics: ScrollMetrics::default(),
-            scroll_velocity: 0.0,
-            scroll_last_ms: None,
+            fling: None,
             wheel_carry: Carry::default(),
             wheel_strip: Strip::default(),
             previews: maps::Previews::default(),
@@ -1326,7 +1332,7 @@ impl Client {
     pub(super) fn reset_scroll(&mut self) {
         self.screen_scroll = 0;
         self.scroll_metrics = ScrollMetrics::default();
-        self.scroll_velocity = 0.0;
+        self.fling = None;
     }
 
     /// Updates compact screen scroll bounds and clamps the offset.
@@ -1342,6 +1348,47 @@ impl Client {
                 .scroll_metrics
                 .clamp(self.screen_scroll.saturating_add(dy));
         }
+    }
+
+    fn advance_fling(&mut self, now_ms: i64) {
+        let Some(mut fling) = self.fling else {
+            return;
+        };
+        let elapsed = now_ms.saturating_sub(fling.last_ms);
+        if elapsed <= 0 {
+            return;
+        }
+        let dt = elapsed.min(64) as f32 / 1000.0;
+        let step = (fling.velocity * dt).round() as i32;
+        let (position, max) = if self.shell.screen == Screen::Game {
+            let Some(s) = self
+                .session
+                .as_mut()
+                .filter(|s| s.play.watching() && !s.paused)
+            else {
+                self.fling = None;
+                return;
+            };
+            s.scroll_watch(step);
+            (s.watch_scroll, s.watch_scroll_metrics.max_scroll())
+        } else if self.picker_scrolls() && glasnost_ui::geom::is_compact(self.ui_size()) {
+            self.scroll_picker_px(step);
+            (
+                self.shell.picker.scroll_px,
+                self.scroll_metrics.max_scroll(),
+            )
+        } else {
+            self.scroll_screen(step);
+            (self.screen_scroll, self.scroll_metrics.max_scroll())
+        };
+        fling.velocity *= 0.88_f32.powf(dt * 60.0);
+        fling.last_ms = now_ms;
+        let can_scroll = if fling.velocity > 0.0 {
+            position < max
+        } else {
+            position > 0
+        };
+        self.fling = (max > 0 && can_scroll && fling.velocity.abs() >= 15.0).then_some(fling);
     }
 
     /// Adjusts `screen_scroll` so that a focused control rect is visible inside
@@ -1452,6 +1499,14 @@ impl Client {
         self.touches.mouse_quiet(now_ms)
     }
 
+    fn clear_cameo_hold(&mut self) {
+        if self.cameo_hold.take().is_some()
+            && let Some(s) = self.session.as_mut()
+        {
+            s.set_hold_progress(None);
+        }
+    }
+
     /// A touch screen's event for contact `id` at screen pixel `p` at host
     /// time `now_ms` (design: touch and touchpad scrolling (lead's request
     /// 2026-11-10)), whatever the touchpad setting. A drag on the
@@ -1460,11 +1515,17 @@ impl Client {
     /// click, delivered as the mouse's are, on every screen. A touch never
     /// leaves the pointer anywhere, so no edge scrolling starts from it.
     pub fn touch(&mut self, phase: touch::Phase, id: u64, p: Point, now_ms: i64, mods: Modifiers) {
+        if self.shell.screen == Screen::Game && !self.focused {
+            // spec: S-0201 claim 16. Suppress any emulated mouse events
+            // without starting a contact that might never get a release.
+            self.touches.keep_mouse_quiet(now_ms);
+            return;
+        }
         if phase == touch::Phase::Start {
             self.gesture();
             self.touch_seen = true;
             // Any new touch immediately stops an ongoing fling inertia scroll.
-            self.scroll_velocity = 0.0;
+            self.fling = None;
             if let Some(s) = self.session.as_mut() {
                 s.set_touch_ui(true);
             }
@@ -1583,10 +1644,10 @@ impl Client {
             }
             return;
         }
-        // Live cameo long-press tracking (cancels if moved past slop; suppresses
-        // tap click if it already fired while held).
+        // A live hold belongs to one contact. A repeated start after a
+        // missed release, another finger or a cancellation ends it.
         if let Some(hold) = self.cameo_hold
-            && hold.id == id
+            && (hold.id == id || matches!(phase, touch::Phase::Start | touch::Phase::Cancel))
         {
             match phase {
                 touch::Phase::Move => {
@@ -1594,17 +1655,11 @@ impl Client {
                     let dy = i64::from(p.y) - i64::from(hold.start.y);
                     let slop = i64::from(touch::SLOP);
                     if dx * dx + dy * dy > slop * slop {
-                        self.cameo_hold = None;
-                        if let Some(s) = self.session.as_mut() {
-                            s.set_hold_progress(None);
-                        }
+                        self.clear_cameo_hold();
                     }
                 }
-                touch::Phase::End | touch::Phase::Cancel => {
-                    self.cameo_hold = None;
-                    if let Some(s) = self.session.as_mut() {
-                        s.set_hold_progress(None);
-                    }
+                touch::Phase::End => {
+                    self.clear_cameo_hold();
                     if hold.fired {
                         let _ = self
                             .touches
@@ -1612,7 +1667,7 @@ impl Client {
                         return;
                     }
                 }
-                touch::Phase::Start => {}
+                touch::Phase::Start | touch::Phase::Cancel => self.clear_cameo_hold(),
             }
         }
         if phase == touch::Phase::Start
@@ -1685,7 +1740,10 @@ impl Client {
         let gesture = self.touches.event(phase, id, p, now_ms, region, pitch);
         if let Some(vel) = self.touches.take_fling_velocity() {
             let pct = self.ui_scale().percent.max(1) as f32;
-            self.scroll_velocity = vel * 100.0 / pct;
+            self.fling = Some(Fling {
+                velocity: vel * 100.0 / pct,
+                last_ms: now_ms,
+            });
         }
         match gesture {
             Some(Gesture::Pan(d)) => {
@@ -2329,6 +2387,25 @@ impl Client {
             self.tick_wait = None;
             self.held = [false; 4];
             self.group_held = false;
+            // spec: S-0201 claim 16. A network pump can run immediately.
+            // Cancel both the live hold and its fallback click on release.
+            if self.shell.screen == Screen::Game || self.cameo_hold.is_some() {
+                self.fling = None;
+                // The host can omit releases after a blur. Drop the
+                // contacts now, with the usual quiet period for the mouse.
+                if self.touches.active()
+                    || self.touch_box_id.is_some()
+                    || self.two_finger_pan.is_some()
+                    || self.touch_radar_id.is_some()
+                {
+                    self.touches = Touches::new();
+                    self.touches.keep_mouse_quiet(self.clock);
+                }
+                self.clear_cameo_hold();
+                self.touch_box_id = None;
+                self.two_finger_pan = None;
+                self.touch_radar_id = None;
+            }
             // The key-up of a held type-select key may not come back: the
             // role ends without a tap (our design). A held route-mode key
             // is released, which commits (our design).
@@ -2351,59 +2428,23 @@ impl Client {
     pub fn update(&mut self, now_ms: i64) {
         self.clock = now_ms;
         // spec: S-0201 claims 2 to 4, S-0701 claim 30. A timer or an
-        // input redraw can deliver the awaited tick. Use its deadline
-        // for both pacing and audio during ordinary delivery latency.
+        // input redraw can deliver the awaited tick. An earlier frame
+        // keeps the wait, even if rendering it passes the deadline.
+        // Use the deadline for pacing and audio during ordinary latency.
         // A delay of a full period starts a new cycle at host time.
         let mut cycle_ms = now_ms;
         if let Some(deadline) = self.tick_wait.take()
-            && deadline <= now_ms
             && self.sp_tick_deadline_ms() == Some(deadline)
             && let Some(s) = &self.session
-            && now_ms - deadline < ui_setup::period_ms(s.speed)
         {
-            self.pacer.waited(deadline - 1);
-            cycle_ms = deadline;
-        }
-        // Integrate smooth fling-scroll momentum on compact scrollable menus, MapPicker, and Watch player list.
-        if self.scroll_velocity.abs() >= 15.0 {
-            let dt_ms = self
-                .scroll_last_ms
-                .map_or(16, |t| now_ms.saturating_sub(t))
-                .clamp(1, 64);
-            let dt = dt_ms as f32 / 1000.0;
-            let step = (self.scroll_velocity * dt).round() as i32;
-            let watch_scroll = self.shell.screen == Screen::Game
-                && self
-                    .session
-                    .as_ref()
-                    .is_some_and(|s| s.play.watching() && s.watch_scroll_metrics.max_scroll() > 0);
-            let compact_picker =
-                self.picker_scrolls() && glasnost_ui::geom::is_compact(self.ui_size());
-            if step != 0 {
-                let (before, after) = if watch_scroll {
-                    let s = self.session.as_mut().unwrap();
-                    let b = s.watch_scroll;
-                    s.scroll_watch(step);
-                    (b, s.watch_scroll)
-                } else if compact_picker {
-                    let b = self.shell.picker.scroll_px;
-                    self.scroll_picker_px(step);
-                    (b, self.shell.picker.scroll_px)
-                } else {
-                    let b = self.screen_scroll;
-                    self.scroll_screen(step);
-                    (b, self.screen_scroll)
-                };
-                if after == before {
-                    self.scroll_velocity = 0.0;
-                }
-            }
-            self.scroll_velocity *= 0.88_f32.powf(dt * 60.0);
-            if self.scroll_velocity.abs() < 15.0 {
-                self.scroll_velocity = 0.0;
+            if now_ms < deadline {
+                self.tick_wait = Some(deadline);
+            } else if now_ms - deadline < ui_setup::period_ms(s.speed) {
+                self.pacer.waited(deadline - 1);
+                cycle_ms = deadline;
             }
         }
-        self.scroll_last_ms = Some(now_ms);
+        self.advance_fling(now_ms);
         self.pump_network(now_ms);
         self.screen_music(now_ms);
         if self.shell.screen != Screen::Game || self.session.is_none() {
@@ -2412,7 +2453,7 @@ impl Client {
         // design: map picker (lead's request 2026-11-13): the chosen map's preview is decoded here, not while a frame is drawn
         self.decode_preview();
         if self.shell.screen != Screen::Game {
-            self.cameo_hold = None;
+            self.clear_cameo_hold();
             return;
         }
         // Expire brief long-press confirmation toast and advance live cameo hold.
@@ -2429,8 +2470,7 @@ impl Client {
         {
             let before = s.cameo_hold_state(hold.idx);
             if !before.is_some_and(|(_, _, active)| active) {
-                self.cameo_hold = None;
-                s.set_hold_progress(None);
+                self.clear_cameo_hold();
             } else {
                 let elapsed = now_ms.saturating_sub(hold.start_ms);
                 if elapsed >= 450 {
@@ -2753,7 +2793,7 @@ impl Client {
     pub fn needs_redraw(&self) -> bool {
         if self.job.is_some()
             || self.pending_typing_scroll
-            || self.scroll_velocity.abs() >= 15.0
+            || self.fling.is_some()
             || self.cameo_hold.is_some_and(|h| !h.fired)
         {
             return true;
@@ -3049,7 +3089,7 @@ impl Client {
             self.touch_box_id = None;
             self.two_finger_pan = None;
             self.touch_radar_id = None;
-            self.cameo_hold = None;
+            self.clear_cameo_hold();
             self.hold_toast = None;
             self.pending_typing_scroll = false;
         }
@@ -3096,7 +3136,8 @@ impl Client {
             }
             Screen::Setup => self.setup_frame(size, hover, &mut changed),
             Screen::Game => {
-                self.reset_scroll();
+                // Menu scroll was reset on entry. A Watch list fling
+                // belongs to this screen and survives drawing its frames.
                 let touch_ui = self.touch_seen
                     || size.0 < glasnost_ui::geom::MIN_UI.0
                     || (size.1 < glasnost_ui::geom::MIN_UI.1 && self.display().host_scale > 1.0);
@@ -3333,10 +3374,15 @@ impl Client {
 
     /// The whole frame drawn on the CPU (tests and local snapshots).
     pub fn frame_rgba(&mut self) -> Vec<u8> {
-        // The CPU images are this path's own: the shown preview is sent
-        // again, whatever a GPU frame got before.
-        self.previews.forget_upload();
+        // A setup snapshot needs its own preview and cannot count as
+        // having uploaded that image to the device.
+        if self.shell.screen == Screen::Setup {
+            self.previews.forget_upload();
+        }
         let (list, images, _) = self.prepare_frame_for(RadarTarget::Snapshot);
+        if self.shell.screen == Screen::Setup {
+            self.previews.forget_upload();
+        }
         for (id, w, h, rgba) in images.changed {
             self.cpu_images.insert(
                 id,
@@ -3725,13 +3771,17 @@ pub(super) mod idle_loop_tests {
     }
 
     fn started_client(speed: u8) -> Client {
+        let mut setup = glasnost_ai::fixture::setup(7);
+        setup.houses[0].ai = false;
+        started_client_with(speed, &setup)
+    }
+
+    fn started_client_with(speed: u8, setup: &glasnost_sim::world::GameSetup) -> Client {
         let mut c = Client::new();
         let rules = glasnost_ai::fixture::rules();
         let map = glasnost_ai::fixture::map();
         let cat = glasnost_ai::fixture::catalogue();
-        let mut setup = glasnost_ai::fixture::setup(7);
-        setup.houses[0].ai = false;
-        let loaded = crate::mapview::load::Loaded::bare(map, rules, cat, &setup).unwrap();
+        let loaded = crate::mapview::load::Loaded::bare(map, rules, cat, setup).unwrap();
         let mut s = Session::bare(loaded, "idle-test".into(), None).unwrap();
         s.speed = speed;
         c.session = Some(s);
@@ -3766,6 +3816,116 @@ pub(super) mod idle_loop_tests {
 
     fn connect_mock(_url: &str) -> Box<dyn crate::game::link::Link> {
         Box::new(MockLink)
+    }
+
+    // spec: S-0009 claim 24. A snapshot only receives pixels for the CPU.
+    #[test]
+    fn setup_snapshot_does_not_consume_a_new_devices_preview_upload() {
+        let mut install = access_tests::install();
+        let map = glasnost_convert::map::synth::MapText {
+            ini: "[Preview]\nSize=0,0,1,1\n".into(),
+            preview: Some(vec![1, 2, 3]),
+            ..Default::default()
+        };
+        install
+            .map_info
+            .push(install::map_info_of(&glasnost_ini::Document::parse(
+                map.text().as_bytes(),
+                Default::default(),
+                &mut Vec::new(),
+            )));
+        let mut c = Client::new();
+        c.resize((800, 600));
+        c.done(Done::Prepared(Vfs::default(), Ok(Box::new(install))));
+        c.menu_press(MenuHit::Skirmish);
+        c.update(0);
+        let first = c.frame().1.changed;
+        assert_eq!(first, [(maps::PREVIEW_IMAGE, 1, 1, vec![1, 2, 3, 255])]);
+        c.new_device();
+        let _ = c.frame_rgba();
+        assert_eq!(c.cpu_images[&maps::PREVIEW_IMAGE].rgba, first[0].3);
+        assert_eq!(c.frame().1.changed, first);
+        assert!(c.frame().1.changed.is_empty());
+    }
+
+    // nocite: compact touch scrolling. The finger moves by 20 px in 10 ms,
+    // then rests for 80 ms, short enough for the release to start a fling.
+    fn release_scroll(c: &mut Client, start: Point, redraw_while_held: bool) {
+        let end = Point::new(start.x, start.y - 20);
+        c.touch(touch::Phase::Start, 1, start, 0, Modifiers::default());
+        c.touch(touch::Phase::Move, 1, end, 10, Modifiers::default());
+        c.update(10);
+        let _ = c.frame();
+        if redraw_while_held {
+            c.update(88);
+            let _ = c.frame();
+        }
+        c.touch(touch::Phase::End, 1, end, 90, Modifiers::default());
+        assert!(c.needs_redraw());
+    }
+
+    #[test]
+    fn compact_fling_counts_only_elapsed_time_since_release() {
+        for redraw_while_held in [false, true] {
+            let mut c = access_tests::client((360, 700), 100);
+            c.open_settings(false);
+            c.settings_show_keys = true;
+            let _ = c.frame();
+            assert!(c.scroll_metrics.max_scroll() > 200);
+            let start = c.scroll_metrics.viewport.centre();
+            release_scroll(&mut c, start, redraw_while_held);
+            assert_eq!(c.screen_scroll, 20);
+            c.update(92);
+            assert_eq!(c.screen_scroll, 24);
+            c.update(92);
+            assert_eq!(c.screen_scroll, 24, "no time passed");
+            let max = c.scroll_metrics.max_scroll();
+            c.screen_scroll = max - 1;
+            c.update(96);
+            assert_eq!(c.screen_scroll, max);
+            assert!(!c.needs_redraw(), "the edge stops the fling");
+        }
+    }
+
+    #[test]
+    fn watch_fling_keeps_moving_across_rendered_frames() {
+        use super::access_tests::{session, session_mut};
+        let mut setup = glasnost_ai::fixture::setup(7);
+        setup.houses.resize(8, setup.houses[0].clone());
+        for (i, h) in setup.houses.iter_mut().enumerate() {
+            h.ai = true;
+            h.start = Some((i % 4) as u32);
+        }
+        let mut c = started_client_with(4, &setup);
+        c.cpu_map = false;
+        c.resize((393, 852));
+        session_mut(&mut c).compact.drawer_open = true;
+        let _ = c.frame();
+        let metrics = session(&c).watch_scroll_metrics;
+        assert!(metrics.max_scroll() > 40);
+        release_scroll(&mut c, metrics.viewport.centre(), false);
+        let mut before = session(&c).watch_scroll;
+        for now in [92, 96] {
+            c.update(now);
+            let _ = c.frame();
+            let after = session(&c).watch_scroll;
+            assert!(before < after && after < metrics.max_scroll());
+            assert!(c.needs_redraw());
+            before = after;
+        }
+        let p = metrics.viewport.centre();
+        let mods = Modifiers::default();
+        c.touch(touch::Phase::Start, 2, p, 97, mods);
+        assert!(!c.needs_redraw(), "the next contact stops the fling");
+        let end = Point::new(p.x, p.y - 20);
+        c.touch(touch::Phase::Move, 2, end, 107, mods);
+        c.touch(touch::Phase::End, 2, end, 110, mods);
+        assert!(c.needs_redraw());
+        let at_blur = session(&c).watch_scroll;
+        c.focus(false);
+        c.update_unseen(120);
+        assert_eq!(session(&c).watch_scroll, at_blur);
+        assert!(!c.needs_redraw());
     }
 
     // spec: S-0410 claim 1. Switching from an unpowered local radar to
@@ -4338,11 +4498,14 @@ pub(super) mod idle_loop_tests {
         assert_eq!(c.next_wake_ms(500), None);
 
         // Fling velocity wakes immediately, but next_background_wake_ms ignores visual work.
-        c.scroll_velocity = 120.0;
+        c.fling = Some(Fling {
+            velocity: 120.0,
+            last_ms: 500,
+        });
         assert!(c.needs_redraw());
         assert_eq!(c.next_wake_ms(500), Some(0));
         assert_eq!(c.next_background_wake_ms(500), None);
-        c.scroll_velocity = 0.0;
+        c.fling = None;
 
         // Pending job wakes immediately.
         c.job = Some(Job::Prepare(glasnost_vfs::Vfs::default()));
@@ -4512,6 +4675,118 @@ pub(super) mod idle_loop_tests {
         c
     }
 
+    // spec: S-0201 claim 16. Network ticks continue after focus loss, but
+    // neither the hold timer nor a later release can issue another order.
+    #[test]
+    fn focus_loss_cancels_the_build_icon_hold_and_its_release() {
+        use super::access_tests::{own, session, session_mut};
+        use glasnost_sim::rules::Kind;
+        use glasnost_ui::hud::HudHit;
+
+        fn play_until(c: &mut Client, done: impl Fn(&Client) -> bool) {
+            for _ in 0..400 {
+                if done(c) {
+                    return;
+                }
+                c.update(c.clock + ui_setup::net_period_ms(session(c).speed));
+            }
+            panic!("network setup did not finish");
+        }
+
+        // Move, deploy and start construction through the live lockstep.
+        let mut c = network_game();
+        play_until(&mut c, |c| {
+            !glasnost_sim::orders::blocked(session(c).play.world())
+        });
+        let unit = own(&c, Kind::Vehicle)[0];
+        let mut cell = session(&c).play.world().obj(unit).unwrap().pos.cell();
+        let mods = Modifiers::default();
+        session_mut(&mut c)
+            .play
+            .click_map(Button::Left, Some(unit), cell, mods);
+        cell.y += 2;
+        session_mut(&mut c)
+            .play
+            .click_map(Button::Left, None, cell, mods);
+        play_until(&mut c, |c| {
+            session(c).play.world().obj(unit).unwrap().pos.cell() == cell
+        });
+        access_tests::key(&mut c, Key::Char('d'));
+        play_until(&mut c, |c| session(c).cameo_hold_state(0).is_some());
+        session_mut(&mut c).play.cameo_click(0, Button::Left, false);
+        play_until(&mut c, |c| {
+            session(c)
+                .cameo_hold_state(0)
+                .is_some_and(|(_, _, active)| active)
+        });
+        let _ = c.frame();
+        let icon = session(&c)
+            .hud_targets()
+            .rect_of(&HudHit::Cameo(0))
+            .unwrap();
+        let at = c.ui_scale().rect(icon).centre();
+        let start = c.clock;
+        let orders = session(&c).play.game.replay().orders.len();
+        c.touch(touch::Phase::Start, 1, at, start, mods);
+        c.update(start + 250);
+        assert!(session(&c).compact.hold_progress.is_some());
+        let tick = session(&c).play.world().tick;
+        c.sync_clock(start + 300);
+        c.focus(false);
+        assert_eq!(session(&c).compact.hold_progress, None);
+        c.background_pump(start + 300);
+        c.background_pump(start + 460);
+        assert!(session(&c).play.world().tick > tick);
+        assert_eq!(session(&c).compact.hold_progress, None);
+        assert_eq!(session(&c).hold_toast, None);
+        assert!(!c.take_haptic_pulse());
+        assert!(c.mouse_quiet(start + 500));
+        c.focus(true);
+        c.touch(touch::Phase::End, 1, at, start + 510, mods);
+        assert_eq!(c.hold_toast, None);
+        assert!(!c.take_haptic_pulse());
+        assert!(session(&c).play.outbox.as_ref().unwrap().is_empty());
+        assert!(!c.mouse_quiet(start + 510 + touch::MOUSE_QUIET_MS));
+        let delay = c.net.as_ref().unwrap().lockstep.as_ref().unwrap().delay();
+        for _ in 0..=delay {
+            c.update(c.clock + ui_setup::net_period_ms(session(&c).speed));
+        }
+        assert_eq!(session(&c).play.game.replay().orders.len(), orders);
+
+        // A reused ID after a missing end also starts a fresh gesture.
+        let map = session(&c).map_rect().centre();
+        c.touch(touch::Phase::Start, 2, at, c.clock, mods);
+        assert!(c.cameo_hold.is_some());
+        c.touch(touch::Phase::Start, 2, map, c.clock + 10, mods);
+        assert!(c.cameo_hold.is_none());
+        c.touch(touch::Phase::Cancel, 2, map, c.clock + 20, mods);
+    }
+
+    // spec: S-0201 claim 16. The host can omit a release after focus
+    // loss. Only the ordinary mouse quiet period should survive it.
+    #[test]
+    fn focus_loss_cancels_contacts_even_when_their_releases_are_missing() {
+        let mut c = started_client(4);
+        let at = Point::new(100, 100);
+        let mods = Modifiers::default();
+        c.touch(touch::Phase::Start, 1, at, 0, mods);
+        c.sync_clock(100);
+        c.focus(false);
+        c.focus(true);
+        let resume = 100 + touch::MOUSE_QUIET_MS;
+        assert!(c.mouse_quiet(resume - 1));
+        assert!(!c.mouse_quiet(resume));
+        c.touch(touch::Phase::Start, 2, at, resume, mods);
+        c.touch(touch::Phase::End, 1, at, resume + 5, mods);
+        assert_eq!(c.touches.last_click_duration_ms(), None);
+        c.touch(touch::Phase::End, 2, at, resume + 10, mods);
+        assert_eq!(c.touches.last_click_duration_ms(), Some(10));
+        c.focus(false);
+        c.touch(touch::Phase::Start, 3, at, resume + 20, mods);
+        c.focus(true);
+        assert!(!c.mouse_quiet(resume + 20 + touch::MOUSE_QUIET_MS));
+    }
+
     // A short shuffled track exposes an extra pass in the log and stream.
     fn short_shuffled_music(c: &mut Client) -> Samples {
         let (mut a, samples) = recording_audio();
@@ -4563,6 +4838,85 @@ pub(super) mod idle_loop_tests {
             (log, c.unsync, pcm)
         };
         assert_eq!(run(period), run(period + 2));
+    }
+
+    // spec: S-0201 claims 2 to 4, S-0701 claim 30, S-0703 claims 6 and 10.
+    // An input redraw before a tick can finish on either side of its
+    // deadline. Both paths deliver the same armed tick at the same time.
+    #[test]
+    fn early_input_frame_keeps_the_armed_tick_for_late_delivery() {
+        let period = ui_setup::period_ms(2);
+        let run = |finished| {
+            let mut c = started_client(2);
+            c.cpu_map = false;
+            let samples = short_shuffled_music(&mut c);
+            c.update(0);
+            c.schedule_tick_wait(0, true, false);
+            c.background_pump(20);
+            c.update(30);
+            let _ = c.frame();
+            assert_eq!(c.session.as_ref().unwrap().play.world().tick, 1);
+            c.schedule_tick_wait(finished, true, c.redraw_due(finished));
+            c.update(34);
+            assert_eq!(c.session.as_ref().unwrap().play.world().tick, 2);
+            assert_eq!(c.sp_tick_deadline_ms(), Some(2 * period));
+            assert_eq!(c.last_audio_pump, Some(34));
+            assert_eq!(c.play_audio_ms, Some(period));
+            assert_eq!(c.tick_wait, None);
+            let log = c.audio.as_mut().unwrap().music_mut().unwrap().take_log();
+            let pcm = samples.take();
+            assert_eq!(log.len(), 1);
+            assert_eq!(pcm.len(), 4 * 400 * 2);
+            (log, c.unsync, pcm)
+        };
+        assert_eq!(run(period - 1), run(period));
+    }
+
+    // spec: S-0201 claims 2 to 4, 8 and 9, S-0701 claim 30.
+    #[test]
+    fn early_input_does_not_restore_cancelled_stale_or_unarmed_waits() {
+        for stop in [
+            "pause",
+            "focus",
+            "hide",
+            "speed",
+            "pending speed change",
+            "unarmed",
+        ] {
+            let mut c = started_client(if stop == "pending speed change" { 4 } else { 2 });
+            c.audio = Some(running_audio());
+            c.update(0);
+            c.schedule_tick_wait(0, true, stop == "unarmed");
+            c.update(20);
+            match stop {
+                "pause" => {
+                    c.session.as_mut().unwrap().paused = true;
+                    c.schedule_tick_wait(21, true, true);
+                    c.session.as_mut().unwrap().paused = false;
+                }
+                "focus" => {
+                    c.focus(false);
+                    c.focus(true);
+                }
+                "hide" => c.schedule_tick_wait(21, false, false),
+                "speed" => {
+                    c.session.as_mut().unwrap().speed = 4;
+                    c.update(22);
+                    c.session.as_mut().unwrap().speed = 2;
+                }
+                "pending speed change" => {
+                    // The slower cycle had an armed wait. An outstanding
+                    // redraw prevents arming the new, shorter cycle.
+                    c.session.as_mut().unwrap().speed = 2;
+                    c.schedule_tick_wait(22, true, true);
+                }
+                _ => {}
+            }
+            c.schedule_tick_wait(32, true, true);
+            c.update(34);
+            assert_eq!(c.play_audio_ms, Some(34), "{stop}");
+            assert_eq!(c.tick_wait, None);
+        }
     }
 
     // spec: S-0201 claims 2 to 4, S-0701 claim 30. Early redraws feed the
