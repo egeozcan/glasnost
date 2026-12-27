@@ -98,6 +98,17 @@ pub struct FileRef {
     pub entry: MixEntry,
 }
 
+/// A byte sub-range within a [`Resolved`] file, for [`Vfs::read_resolved_ranges`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResolvedRange {
+    /// The resolved file.
+    pub file: Resolved,
+    /// Byte offset from the start of `file`.
+    pub offset: u64,
+    /// Maximum bytes to read (clamped to the remaining bytes of `file`).
+    pub len: u64,
+}
+
 /// A file in the picked folder that is not mounted as an archive.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LooseFile {
@@ -285,9 +296,84 @@ const PROBE_WINDOW: u64 = 64 * 1024;
 /// the read saved.
 // design: perf (#567)
 const PROBE_GAP: u64 = 16 * 1024;
+/// Most bytes one coalesced small-prefix read spans across neighbouring entries.
+const SMALL_PREFIX_WINDOW: u64 = 128 * 1024;
+/// Most bytes one coalesced larger-prefix read spans across neighbouring entries.
+const PREFIX_WINDOW: u64 = 256 * 1024;
+/// Largest file eligible for speculative reads between adjacent adaptive probes.
+const ADAPTIVE_FILE_LIMIT: u64 = 16 * 1024;
+/// Most bytes one coalesced full-asset batch read spans across neighbouring entries.
+const BATCH_WINDOW: u64 = 1024 * 1024;
+/// Largest gap bridged between two full-asset reads in the same source.
+const BATCH_GAP: u64 = 32 * 1024;
+/// Minimum slack in bytes allowed before enforcing the aggregate waste ratio.
+const WASTE_SLACK: u64 = 4096;
+
+/// Bounds governing how neighbouring reads are coalesced into one window.
+#[derive(Clone, Copy, Debug)]
+struct CoalescePolicy {
+    window: u64,
+    max_gap: u64,
+    /// Before bridging an ordinary gap, limit total gap bytes in the proposed
+    /// window to `covered.max(WASTE_SLACK)`. Adjacent adaptive probes can
+    /// bypass this check, but their gaps still count toward later checks.
+    bound_waste_to_covered: bool,
+}
+
+impl CoalescePolicy {
+    const PROBE: Self = Self {
+        window: PROBE_WINDOW,
+        max_gap: PROBE_GAP,
+        bound_waste_to_covered: false,
+    };
+
+    const BATCH: Self = Self {
+        window: BATCH_WINDOW,
+        max_gap: BATCH_GAP,
+        bound_waste_to_covered: true,
+    };
+
+    // Ranges commonly fill holes left by earlier prefix reads. Bridging
+    // their gaps would transfer the same bytes twice.
+    const RANGES: Self = Self {
+        window: BATCH_WINDOW,
+        max_gap: 0,
+        bound_waste_to_covered: false,
+    };
+
+    fn prefix(max: u64) -> Self {
+        if max == 0 {
+            Self {
+                window: SMALL_PREFIX_WINDOW,
+                max_gap: 0,
+                bound_waste_to_covered: false,
+            }
+        } else if max < 1024 {
+            // A probe plus its gap costs at most the 1 KiB sniff that map
+            // discovery used to request. Nearby small entries share a read
+            // without pulling in the bodies of larger images.
+            Self {
+                window: SMALL_PREFIX_WINDOW,
+                max_gap: 1024 - max,
+                bound_waste_to_covered: false,
+            }
+        } else {
+            // Larger prefixes normally bound both individual and total gaps.
+            // See read_resolved_prefixes_adaptive for the adjacency exception.
+            Self {
+                window: PREFIX_WINDOW,
+                max_gap: max.saturating_mul(2).min(8 * 1024),
+                bound_waste_to_covered: true,
+            }
+        }
+    }
+}
 
 /// The first bytes of an entry, as the nested scan reads them.
 type Probe = ([u8; PROBE_LEN as usize], usize);
+
+/// Requests a longer prefix when a shared read already contains more bytes.
+type PrefixLength<'a> = dyn FnMut(usize, &[u8], u64) -> Option<u64> + 'a;
 
 impl Vfs {
     /// An empty file system.
@@ -430,6 +516,35 @@ impl Vfs {
         })
     }
 
+    /// Where a resolved file's bytes lie. Fails if an archive entry lies
+    /// outside its archive's body.
+    pub fn locate_resolved(&self, r: &Resolved) -> Result<Location, MountError> {
+        match r {
+            Resolved::Member(f) => self.locate(f),
+            Resolved::Loose { source, len, .. } => Ok(Location {
+                source: *source,
+                offset: 0,
+                len: *len,
+            }),
+        }
+    }
+
+    /// Where a sub-range of a resolved file lies, clamped to the file's length.
+    fn locate_resolved_range(&self, r: &ResolvedRange) -> Result<Location, MountError> {
+        let loc = self.locate_resolved(&r.file)?;
+        let rel = r.offset.min(loc.len);
+        let offset = loc
+            .offset
+            .checked_add(rel)
+            .ok_or(MountError::Limit("read offset overflow"))?;
+        let len = (loc.len - rel).min(r.len);
+        Ok(Location {
+            source: loc.source,
+            offset,
+            len,
+        })
+    }
+
     /// Reads a whole file.
     pub async fn read(&self, file: &FileRef) -> Result<Vec<u8>, MountError> {
         let loc = self.locate(file)?;
@@ -442,12 +557,167 @@ impl Vfs {
         self.read_location(loc, loc.len.min(max)).await
     }
 
-    async fn read_location(&self, loc: Location, len: u64) -> Result<Vec<u8>, MountError> {
+    /// Reads up to `max` bytes from the start of a resolved file.
+    pub async fn read_resolved_prefix(
+        &self,
+        r: &Resolved,
+        max: u64,
+    ) -> Result<Vec<u8>, MountError> {
+        let loc = self.locate_resolved(r)?;
+        self.read_location(loc, loc.len.min(max)).await
+    }
+
+    /// Reads up to `max` bytes from the start of each file in `files`,
+    /// coalescing neighbouring reads that share a source into bounded
+    /// windows and returning results in exact input order. If a shared
+    /// window fails, its entries fall back to individual reads so errors
+    /// match calling [`Vfs::read_prefix`] on each entry alone.
+    pub async fn read_prefixes(
+        &self,
+        files: &[FileRef],
+        max: u64,
+    ) -> Vec<Result<Vec<u8>, MountError>> {
+        let locs = files.iter().map(|f| self.locate(f)).collect();
+        self.read_coalesced(locs, Some(max), CoalescePolicy::prefix(max), |b| {
+            b.into_owned()
+        })
+        .await
+    }
+
+    /// Reads every file in `files`, coalescing neighbouring reads that share
+    /// a source into bounded windows and returning results in exact input
+    /// order with per-entry fallback if a shared window fails.
+    pub async fn read_batch(&self, files: &[FileRef]) -> Vec<Result<Vec<u8>, MountError>> {
+        let locs = files.iter().map(|f| self.locate(f)).collect();
+        self.read_coalesced(locs, None, CoalescePolicy::BATCH, |b| b.into_owned())
+            .await
+    }
+
+    /// Reads up to `max` bytes from the start of each resolved item in
+    /// `items`, coalescing neighbouring reads that share a source into
+    /// bounded windows and returning results in exact input order with
+    /// per-entry fallback if a shared window fails.
+    pub async fn read_resolved_prefixes(
+        &self,
+        items: &[Resolved],
+        max: u64,
+    ) -> Vec<Result<Vec<u8>, MountError>> {
+        let locs = items.iter().map(|r| self.locate_resolved(r)).collect();
+        self.read_coalesced(locs, Some(max), CoalescePolicy::prefix(max), |b| {
+            b.into_owned()
+        })
+        .await
+    }
+
+    /// Reads at least `initial` bytes (clamped to each file's length) from
+    /// each item in `items` using coalesced windows. When a shared window
+    /// already holds more of an item than `initial`, `needed_len(index,
+    /// initial_bytes, file_len)` may request a longer prefix (clamped to
+    /// `file_len`), returning as many bytes as are already present in that
+    /// window without issuing a second read.
+    ///
+    /// To avoid separate reads for long frame tables, a probe of at least
+    /// 1 KiB can bridge to the next file when the two files are adjacent
+    /// and each is at most 16 KiB. This bypasses both gap limits within the
+    /// 256 KiB window. For short tables this can transfer up to 15 KiB of
+    /// unused pixels per gap even if the callback needs only the probe.
+    pub async fn read_resolved_prefixes_adaptive(
+        &self,
+        items: &[Resolved],
+        initial: u64,
+        mut needed_len: impl FnMut(usize, &[u8], u64) -> Option<u64>,
+    ) -> Vec<Result<Vec<u8>, MountError>> {
+        let locs = items.iter().map(|r| self.locate_resolved(r)).collect();
+        self.read_coalesced_inner(
+            locs,
+            Some(initial),
+            CoalescePolicy::prefix(initial),
+            |b| b.into_owned(),
+            Some(&mut needed_len),
+        )
+        .await
+    }
+
+    /// Reads every resolved item in `items`, coalescing neighbouring reads
+    /// that share a source into bounded windows and returning results in
+    /// exact input order with per-entry fallback if a shared window fails.
+    pub async fn read_resolved_batch(
+        &self,
+        items: &[Resolved],
+    ) -> Vec<Result<Vec<u8>, MountError>> {
+        let locs = items.iter().map(|r| self.locate_resolved(r)).collect();
+        self.read_coalesced(locs, None, CoalescePolicy::BATCH, |b| b.into_owned())
+            .await
+    }
+
+    /// Reads files in bounded groups, passing each result and its caller's
+    /// key to `visit` in input order. Unlike [`Self::read_resolved_batch`],
+    /// this bounds the total buffered output as well as each source read.
+    /// A file larger than the group budget is always read on its own.
+    pub async fn visit_resolved<K>(
+        &self,
+        items: impl IntoIterator<Item = (K, Resolved)>,
+        mut visit: impl FnMut(K, Result<Vec<u8>, MountError>),
+    ) {
+        // Count overlapping entries independently, since each returns owned
+        // bytes. Also cap the metadata for batches of tiny or empty files.
+        const MAX_BYTES: u64 = 4 * 1024 * 1024;
+        const MAX_FILES: usize = 512;
+        let mut items = items.into_iter().peekable();
+        let mut keys = Vec::new();
+        let mut files = Vec::new();
+        while items.peek().is_some() {
+            let mut remaining = MAX_BYTES;
+            while files.len() < MAX_FILES
+                && let Some((key, file)) =
+                    items.next_if(|(_, f)| files.is_empty() || f.len() <= remaining)
+            {
+                remaining = remaining.saturating_sub(file.len());
+                keys.push(key);
+                files.push(file);
+                if remaining == 0 {
+                    break;
+                }
+            }
+            let results = self.read_resolved_batch(&files).await;
+            for (key, result) in keys.drain(..).zip(results) {
+                visit(key, result);
+            }
+            files.clear();
+        }
+    }
+
+    /// Reads arbitrary byte sub-ranges of resolved files, coalescing
+    /// contiguous or overlapping ranges in a source into bounded windows and
+    /// returning results in exact input order with per-entry fallback if a
+    /// shared window fails.
+    pub async fn read_resolved_ranges(
+        &self,
+        ranges: &[ResolvedRange],
+    ) -> Vec<Result<Vec<u8>, MountError>> {
+        let locs = ranges
+            .iter()
+            .map(|r| self.locate_resolved_range(r))
+            .collect();
+        self.read_coalesced(locs, None, CoalescePolicy::RANGES, |b| b.into_owned())
+            .await
+    }
+
+    pub(crate) async fn read_location(
+        &self,
+        loc: Location,
+        len: u64,
+    ) -> Result<Vec<u8>, MountError> {
         let (_, source) = self
             .sources
             .get(loc.source.0 as usize)
             .ok_or(MountError::Limit("unknown source"))?;
-        let len = usize::try_from(len).map_err(|_| MountError::Limit("read too large"))?;
+        // Reject lengths above `isize::MAX` before calling the source so
+        // 32-bit wasm32 builds never attempt an impossible `Vec<u8>` allocation.
+        let len = usize::try_from(len)
+            .ok()
+            .filter(|&n| n <= isize::MAX as usize)
+            .ok_or(MountError::Limit("read too large"))?;
         Ok(source.read_at(loc.offset, len).await?)
     }
 
@@ -662,64 +932,149 @@ impl Vfs {
     /// entries are read one by one, as before, so every answer is the one
     /// a read of that entry alone gives.
     async fn read_probes(&self, locs: &[Option<Location>]) -> Vec<Option<Probe>> {
-        let mut out: Vec<Option<Probe>> = vec![None; locs.len()];
-        // Entries in archive order (ties in index order); one archive's
-        // entries all lie in its source.
-        let mut order: Vec<(Location, usize)> = locs
+        let inputs: Vec<Result<Location, MountError>> = locs
             .iter()
-            .enumerate()
-            .filter_map(|(i, l)| l.map(|l| (l, i)))
+            .map(|l| l.ok_or(MountError::Limit("unlocated")))
             .collect();
-        order.sort_by_key(|&(l, i)| (l.offset, i));
-        let probe_end = |l: &Location| l.offset + l.len.min(PROBE_LEN);
+        self.read_coalesced(inputs, Some(PROBE_LEN), CoalescePolicy::PROBE, |bytes| {
+            if bytes.len() > PROBE_LEN as usize {
+                return None;
+            }
+            let mut probe = [0u8; PROBE_LEN as usize];
+            probe[..bytes.len()].copy_from_slice(&bytes);
+            Some((probe, bytes.len()))
+        })
+        .await
+        .into_iter()
+        .enumerate()
+        .map(|(i, r)| {
+            let want = locs[i]?.len.min(PROBE_LEN) as usize;
+            r.ok().flatten().filter(|&(_, n)| n == want)
+        })
+        .collect()
+    }
+
+    async fn read_coalesced<T>(
+        &self,
+        locs: Vec<Result<Location, MountError>>,
+        max: Option<u64>,
+        policy: CoalescePolicy,
+        take: impl FnMut(std::borrow::Cow<'_, [u8]>) -> T,
+    ) -> Vec<Result<T, MountError>> {
+        self.read_coalesced_inner(locs, max, policy, take, None)
+            .await
+    }
+
+    /// Coalesces neighbouring reads that share a [`SourceId`] into bounded
+    /// windows, returning one result per input location in the exact input
+    /// order. If a shared window fails, every entry in that window falls
+    /// back to an individual read so errors stay isolated per entry.
+    async fn read_coalesced_inner<T>(
+        &self,
+        locs: Vec<Result<Location, MountError>>,
+        max: Option<u64>,
+        policy: CoalescePolicy,
+        mut take: impl FnMut(std::borrow::Cow<'_, [u8]>) -> T,
+        mut adaptive: Option<&mut PrefixLength<'_>>,
+    ) -> Vec<Result<T, MountError>> {
+        let mut out: Vec<Option<Result<T, MountError>>> = (0..locs.len()).map(|_| None).collect();
+        let mut order: Vec<(Location, u64, usize)> = Vec::with_capacity(locs.len());
+        for (i, loc) in locs.into_iter().enumerate() {
+            match loc {
+                Ok(l) => {
+                    let want = max.map_or(l.len, |m| l.len.min(m));
+                    order.push((l, want, i));
+                }
+                Err(e) => out[i] = Some(Err(e)),
+            }
+        }
+        order.sort_unstable_by_key(|&(l, _, i)| (l.source, l.offset, i));
         let mut k = 0;
         while k < order.len() {
-            let (first, _) = order[k];
+            let (first, first_want, _) = order[k];
             let start = first.offset;
-            let mut end = probe_end(&first);
+            let mut end = start.checked_add(first_want);
+            let mut covered = first_want;
             let mut j = k + 1;
-            while let Some((l, _)) = order.get(j) {
-                let e = probe_end(l).max(end);
-                if l.offset > end + PROBE_GAP || e - start > PROBE_WINDOW {
-                    break;
+            if let Some(mut span_end) = end {
+                while let Some(&(l, want, _)) = order.get(j) {
+                    if l.source != first.source {
+                        break;
+                    }
+                    let Some(item_end) = l.offset.checked_add(want) else {
+                        break;
+                    };
+                    let next_end = item_end.max(span_end);
+                    let next_span = next_end - start;
+                    if next_span > policy.window {
+                        break;
+                    }
+                    let added_covered = item_end.saturating_sub(span_end.max(l.offset));
+                    let next_covered = covered + added_covered;
+                    // Only a new gap can add waste. Rechecking speculative
+                    // bytes here for an alias or contiguous range would split
+                    // the window and could force a second read of those bytes.
+                    if l.offset > span_end {
+                        let (prev, prev_want, _) = order[j - 1];
+                        let dense = adaptive.is_some()
+                            && prev_want >= 1024
+                            && prev.len <= ADAPTIVE_FILE_LIMIT
+                            && l.len <= ADAPTIVE_FILE_LIMIT
+                            && prev.offset.checked_add(prev.len) == Some(l.offset);
+                        let excess_waste = policy.bound_waste_to_covered
+                            && next_span - next_covered > next_covered.max(WASTE_SLACK);
+                        if !dense && (l.offset - span_end > policy.max_gap || excess_waste) {
+                            break;
+                        }
+                    }
+                    span_end = next_end;
+                    covered = next_covered;
+                    j += 1;
                 }
-                end = e;
-                j += 1;
+                end = Some(span_end);
             }
-            let shared = if j - k > 1 {
+            let has_bytes = order[k..j].iter().any(|&(_, w, _)| w > 0);
+            let shared = if j - k > 1
+                && let Some(span_end) = end
+                && (span_end == start || has_bytes)
+            {
                 let span = Location {
                     source: first.source,
                     offset: start,
-                    len: end - start,
+                    len: span_end - start,
                 };
-                self.read_location(span, span.len).await.ok()
+                self.read_location(span, span.len)
+                    .await
+                    .ok()
+                    .filter(|w| w.len() as u64 == span.len)
             } else {
                 None
             };
-            for &(l, i) in &order[k..j] {
-                let n = l.len.min(PROBE_LEN) as usize;
-                let mut probe = [0u8; PROBE_LEN as usize];
-                // A read gives exactly the bytes asked for or fails
-                // (`ByteSource::read_at`).
-                let alone;
-                let bytes = match &shared {
-                    Some(w) => {
-                        let at = (l.offset - start) as usize;
-                        w.get(at..at + n)
-                    }
-                    None => {
-                        alone = self.read_location(l, n as u64).await.ok();
-                        alone.as_deref()
-                    }
+            for &(l, want, i) in &order[k..j] {
+                let result = if let Some(window) = &shared {
+                    // The checked window covers every requested interval.
+                    // Only shared windows get here, so all relative offsets
+                    // fit usize even on wasm32.
+                    let available = &window[(l.offset - start) as usize..];
+                    let requested = adaptive
+                        .as_deref_mut()
+                        .and_then(|ask| ask(i, &available[..want as usize], l.len))
+                        .unwrap_or(want)
+                        .clamp(want, l.len);
+                    let count = requested.min(available.len() as u64) as usize;
+                    Ok(take(std::borrow::Cow::Borrowed(&available[..count])))
+                } else {
+                    self.read_location(l, want)
+                        .await
+                        .map(|b| take(std::borrow::Cow::Owned(b)))
                 };
-                if let Some(b) = bytes.filter(|b| b.len() == n) {
-                    probe[..n].copy_from_slice(b);
-                    out[i] = Some((probe, n));
-                }
+                out[i] = Some(result);
             }
             k = j;
         }
-        out
+        out.into_iter()
+            .map(|r| r.expect("every input slot filled"))
+            .collect()
     }
 
     fn refresh_paths(&mut self) {
