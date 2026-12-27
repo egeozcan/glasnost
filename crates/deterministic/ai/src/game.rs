@@ -486,6 +486,11 @@ impl Game {
         out[..actual_hdr_len].copy_from_slice(hdr);
 
         out = postcard::to_extend(&(&self.seats, &self.replay), out).expect("the game serializes");
+        // Evidence retains this allocation. A small underestimate can double
+        // it on the final append. Leave normally sized buffers untouched.
+        if out.capacity() - out.len() > SAVE_ROOM {
+            out.shrink_to_fit();
+        }
 
         let world_hash = hex(&world_sha.finalize());
         (out, self.hash_with(&world_hash))
@@ -670,13 +675,17 @@ mod tests {
                 let (bytes, hash) = g.save_and_state_hash();
                 assert_eq!(bytes, g.save());
                 assert_eq!(hash, g.state_hash());
+                // Trimming must not hide growth on these ordinary saves.
+                let hint = g.world_save_hint();
+                let header = postcard::to_allocvec(&(GAME_FORMAT_VERSION, hint as u64)).unwrap();
+                let reserved = header.len() + hint + SAVE_ROOM;
                 assert!(
-                    bytes.capacity() - bytes.len() <= SAVE_ROOM,
-                    "tick {} retained {} bytes for a {} byte save",
+                    (bytes.len()..=bytes.len() + SAVE_ROOM).contains(&reserved),
+                    "tick {} reserved {reserved} bytes for a {} byte save",
                     g.world.tick,
-                    bytes.capacity(),
                     bytes.len()
                 );
+                assert_eq!(bytes.capacity(), reserved);
             }
         }
     }
@@ -703,6 +712,14 @@ mod tests {
         let (bytes, hash) = g.save_and_state_hash();
         assert_eq!(bytes, g.save());
         assert_eq!(hash, g.state_hash());
+        // Force a reservation just short of the final length, even after
+        // allowing for the largest header. Growing it can double capacity.
+        let hint = bytes.len() - SAVE_ROOM - 16; // nocite: maximum save header
+        let (grown, grown_hash) = g.save_and_state_hash_with_hint(hint);
+        assert_eq!(grown, bytes);
+        assert_eq!(grown_hash, hash);
+        assert!(grown.capacity() - grown.len() <= SAVE_ROOM);
+        assert!(bytes.capacity() - bytes.len() <= SAVE_ROOM);
         let back = Game::load(&bytes, fixture::rules(), fixture::catalogue()).unwrap();
         assert_eq!(back.state_hash(), hash);
         assert_eq!(back.save(), bytes);
