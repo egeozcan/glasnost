@@ -165,10 +165,9 @@
           received(entry.packed);
           return file;
         } catch (e) {
+          // Leave the corrupt entry in place until a validated cache.put()
+          // replaces it, so a stale rejection cannot evict a fresh entry.
           console.warn(`downloading ${entry.file} again:`, e);
-          try {
-            await cache?.delete(url);
-          } catch {}
         }
       }
       const abort = new AbortController();
@@ -249,12 +248,14 @@
       const bar = $("bar");
       let done = 0;
       let raf = 0;
+      let active = true;
       const flush = () => {
         raf = 0;
         bar.value = total > 0 ? Math.min(1, done / total) : 1;
         say(`Loading the game: ${megabytes(done)} of ${megabytes(total)} MB`);
       };
       const received = (bytes) => {
+        if (!active) return;
         done += bytes;
         if (!raf) raf = requestAnimationFrame(flush);
       };
@@ -262,6 +263,7 @@
       try {
         files = await Promise.all(entries.map((e) => archive(e, cache, received)));
       } finally {
+        active = false;
         if (raf) {
           cancelAnimationFrame(raf);
           raf = 0;

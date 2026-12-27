@@ -57,20 +57,25 @@ struct Archive {
 
 fn build(reuse_pack: bool) -> Result<PathBuf, String> {
     let root = workspace::root();
-    let client = web::target_dir(&root).join("site-client");
-    web::build_client(true, false, &client)?;
-    let pack = free_pack(&root, reuse_pack)?;
+    let target_dir = web::target_dir(&root)?;
+    let client_stage = web::StagingDir::new(&target_dir, "glasnost-site-client")?;
+    web::build_client(&root, &target_dir, true, false, client_stage.path())?;
 
-    let out = root.join("dist/site");
-    let _ = std::fs::remove_dir_all(&out);
-    let client_version = client_version(&client)?;
-    let client_out = out.join("client").join(&client_version);
+    let dist = root.join("dist");
+    let site_stage = web::StagingDir::new(&dist, "site-stage")?;
+
+    let js = read(&client_stage.path().join(web::JS_NAME))?;
+    let wasm = read(&client_stage.path().join(web::BOUND_WASM_NAME))?;
+    drop(client_stage);
+    let client_version = client_version(&js, &wasm);
+    let client_out = site_stage.path().join("client").join(&client_version);
     create(&client_out)?;
-    for name in [web::JS_NAME, web::BOUND_WASM_NAME] {
-        write(&client_out.join(name), &read(&client.join(name))?)?;
-    }
+    write(&client_out.join(web::JS_NAME), &js)?;
+    write(&client_out.join(web::BOUND_WASM_NAME), &wasm)?;
 
-    create(&out.join("pack"))?;
+    let pack_lock = web::ArtifactLock::acquire(&target_dir.join(".free-pack.lock"))?;
+    let pack = free_pack(&root, &target_dir, reuse_pack)?;
+    create(&site_stage.path().join("pack"))?;
     let mut archives = Vec::new();
     for path in workspace::files_with_extension(&pack, "mix") {
         let bytes = read(&path)?;
@@ -81,20 +86,27 @@ fn build(reuse_pack: bool) -> Result<PathBuf, String> {
             packed: packed.len(),
             size: bytes.len(),
         };
-        write(&out.join(&archive.file), &packed)?;
+        write(&site_stage.path().join(&archive.file), &packed)?;
         archives.push(archive);
     }
+    drop(pack_lock);
     if archives.is_empty() {
         return Err(format!("{}: no archives", workspace::rel(&pack)));
     }
 
     let manifest = manifest(&commit(&root)?, &client_version, &archives);
-    write(&out.join("site.json"), manifest.as_bytes())?;
-    write(&out.join("licenses.txt"), licences(&root)?.as_bytes())?;
+    write(&site_stage.path().join("site.json"), manifest.as_bytes())?;
     write(
-        &out.join("index.html"),
+        &site_stage.path().join("licenses.txt"),
+        licences(&root)?.as_bytes(),
+    )?;
+    write(
+        &site_stage.path().join("index.html"),
         &read(&root.join("site/index.html"))?,
     )?;
+
+    let out = dist.join("site");
+    site_stage.publish(&out, &dist.join(".site.lock"))?;
     println!(
         "built {} (pack: {} MB to download)",
         workspace::rel(&out),
@@ -104,28 +116,24 @@ fn build(reuse_pack: bool) -> Result<PathBuf, String> {
 }
 
 /// The free pack in the target directory, generated unless `reuse` finds an
-/// earlier one.
-fn free_pack(root: &Path, reuse: bool) -> Result<PathBuf, String> {
-    let dir = web::target_dir(root).join("free-pack");
+/// earlier one. Callers must hold `target_dir/.free-pack.lock`.
+fn free_pack(root: &Path, target_dir: &Path, reuse: bool) -> Result<PathBuf, String> {
+    let dir = target_dir.join("free-pack");
     if reuse && dir.join("README.txt").exists() {
         println!("reusing {}", dir.display());
         return Ok(dir);
     }
-    let _ = std::fs::remove_dir_all(&dir);
-    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
+    let stage = web::StagingDir::new(target_dir, "free-pack-stage")?;
+    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
     web::run_cmd(
         Command::new(cargo)
             .current_dir(root)
-            .args([
-                "run",
-                "--release",
-                "--locked",
-                "--package",
-                "glasnost-freepack",
-                "--",
-            ])
-            .arg(&dir),
+            .args(["run", "--release", "--locked", "--target-dir"])
+            .arg(target_dir)
+            .args(["--package", "glasnost-freepack", "--"])
+            .arg(stage.path()),
     )?;
+    stage.publish_unlocked(&dir)?;
     Ok(dir)
 }
 
@@ -164,11 +172,8 @@ fn short_hash(parts: &[&[u8]]) -> String {
 
 /// The folder name of the client: one for the script and its wasm, so that
 /// a cached script never meets another build's wasm.
-fn client_version(client: &Path) -> Result<String, String> {
-    Ok(short_hash(&[
-        &read(&client.join(web::JS_NAME))?,
-        &read(&client.join(web::BOUND_WASM_NAME))?,
-    ]))
+fn client_version(js: &[u8], wasm: &[u8]) -> String {
+    short_hash(&[js, wasm])
 }
 
 /// The commit the site is built from, for its link to the source.
@@ -267,8 +272,8 @@ fn parse_tree_packages(stdout: &str) -> Result<BTreeSet<(String, String)>, Strin
 /// native-only features) into `licenses.txt`, and excludes host-only
 /// proc-macro dependencies (`--edges normal,no-proc-macro`).
 fn compiled_in(root: &Path) -> Result<Vec<(String, PathBuf)>, String> {
-    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
-    let tree = Command::new(cargo)
+    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let tree = Command::new(&cargo)
         .current_dir(root)
         .arg("tree")
         .arg("--manifest-path")
@@ -292,13 +297,17 @@ fn compiled_in(root: &Path) -> Result<Vec<(String, PathBuf)>, String> {
         ));
     }
     let tree_pkgs = parse_tree_packages(&String::from_utf8_lossy(&tree.stdout))?;
-    let md = MetadataCommand::new()
+    let mut md_cmd = MetadataCommand::new();
+    md_cmd
+        .cargo_path(cargo)
+        .current_dir(root)
         .manifest_path(root.join("Cargo.toml"))
         .other_options([
             "--filter-platform".to_owned(),
             web::TARGET.to_owned(),
             "--locked".to_owned(),
-        ])
+        ]);
+    let md = md_cmd
         .exec()
         .map_err(|e| format!("cargo metadata failed: {e}"))?;
     let by_key: BTreeMap<_, _> = md

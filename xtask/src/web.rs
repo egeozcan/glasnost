@@ -1,11 +1,15 @@
 //! `cargo xtask web`: builds the wasm demo into `dist/web` and optionally
 //! serves it on 127.0.0.1 (see docs/web.md).
 
+use std::ffi::{OsStr, OsString};
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use cargo_metadata::MetadataCommand;
 
 use crate::workspace;
 
@@ -59,10 +63,36 @@ pub fn run_cmd(cmd: &mut Command) -> Result<(), String> {
     }
 }
 
-/// Cargo's own target directory: `CARGO_TARGET_DIR` when set (relative to
-/// the workspace root, or absolute), else `target`.
-pub fn target_dir(root: &Path) -> PathBuf {
-    std::env::var_os("CARGO_TARGET_DIR").map_or_else(|| root.join("target"), |d| root.join(d))
+static NEXT_UNIQUE_ID: AtomicU64 = AtomicU64::new(0);
+
+fn next_unique_id() -> u64 {
+    NEXT_UNIQUE_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+fn target_dir_command(root: &Path) -> MetadataCommand {
+    let mut cmd = MetadataCommand::new();
+    if let Some(cargo) = std::env::var_os("CARGO") {
+        cmd.cargo_path(cargo);
+    }
+    cmd.current_dir(root)
+        .manifest_path(root.join("Cargo.toml"))
+        .no_deps()
+        .other_options(["--locked".to_owned()]);
+    cmd
+}
+
+fn target_dir_from_cmd(cmd: &MetadataCommand) -> Result<PathBuf, String> {
+    let md = cmd
+        .exec()
+        .map_err(|e| format!("cargo metadata failed: {e}"))?;
+    Ok(md.target_directory.into_std_path_buf())
+}
+
+/// Cargo's effective target directory, resolved via `cargo metadata --no-deps
+/// --locked` so `CARGO_TARGET_DIR`, `CARGO_BUILD_TARGET_DIR` and configured
+/// `build.target-dir` are all honoured identically to `cargo build`.
+pub fn target_dir(root: &Path) -> Result<PathBuf, String> {
+    target_dir_from_cmd(&target_dir_command(root))
 }
 
 /// Arguments passed to `wasm-bindgen` for a debug or release build.
@@ -80,7 +110,13 @@ fn wasm_bindgen_args(release: bool) -> Vec<&'static str> {
 /// Skips silently when `wasm-opt` is not installed so CI and local setups
 /// without Binaryen still succeed.
 fn maybe_wasm_opt(wasm: &Path) -> Result<(), String> {
-    let opt = wasm.with_extension("wasm.opt");
+    let mut opt_name = OsString::from(".");
+    opt_name.push(
+        wasm.file_name()
+            .unwrap_or_else(|| OsStr::new("module.wasm")),
+    );
+    opt_name.push(format!(".{}-{}.opt", std::process::id(), next_unique_id()));
+    let opt = wasm.with_file_name(opt_name);
     let _ = std::fs::remove_file(&opt);
     let mut cmd = Command::new("wasm-opt");
     cmd.args([
@@ -98,7 +134,10 @@ fn maybe_wasm_opt(wasm: &Path) -> Result<(), String> {
     let status = match cmd.status() {
         Ok(s) => s,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(format!("{cmd:?}: {e}")),
+        Err(e) => {
+            let _ = std::fs::remove_file(&opt);
+            return Err(format!("{cmd:?}: {e}"));
+        }
     };
     if !status.success() {
         let _ = std::fs::remove_file(&opt);
@@ -132,13 +171,14 @@ pub fn client_cargo_args(viewer: bool) -> Vec<&'static str> {
     args
 }
 
-/// Exclusive advisory lock guarding `target/<target>/<profile>/glasnost_platform_web.wasm`
-/// across `cargo build` and `wasm-bindgen` so concurrent viewer and hosted-site
-/// builds cannot overwrite each other's intermediate `.wasm` binary.
-struct ArtifactLock(File);
+/// Exclusive advisory file lock serializing access to shared build outputs,
+/// pack caches and final publication destinations across concurrent processes.
+pub(crate) struct ArtifactLock(File);
 
 impl ArtifactLock {
-    fn acquire(path: &Path) -> Result<Self, String> {
+    /// Acquires an exclusive advisory lock on `path`, creating parent
+    /// directories and the lock file as needed.
+    pub(crate) fn acquire(path: &Path) -> Result<Self, String> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
         }
@@ -161,26 +201,156 @@ impl Drop for ArtifactLock {
     }
 }
 
-/// Builds the wasm client (`glasnost-platform-web`) into `out`, returning the
-/// Cargo profile name used (`wasm-release` or `debug`).
+/// Invocation-private staging directory created atomically inside a parent
+/// directory and removed on drop unless published to its final destination.
+pub(crate) struct StagingDir {
+    path: PathBuf,
+    keep: bool,
+}
+
+impl StagingDir {
+    /// Creates a unique empty directory inside `parent` so it sits on the same
+    /// filesystem as sibling destinations.
+    pub(crate) fn new(parent: &Path, prefix: &str) -> Result<Self, String> {
+        std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+        let pid = std::process::id();
+        for _ in 0..10_000 {
+            let n = next_unique_id();
+            let path = parent.join(format!(".{prefix}-{pid}-{n}"));
+            match std::fs::create_dir(&path) {
+                Ok(()) => return Ok(Self { path, keep: false }),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(format!("{}: {e}", path.display())),
+            }
+        }
+        Err(format!(
+            "{}: could not allocate unique staging directory",
+            parent.display()
+        ))
+    }
+
+    /// The path of this staging directory.
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Serializes publication to `dest` under `lock_path`, replacing any
+    /// previous entry at `dest` atomically on the same filesystem.
+    pub(crate) fn publish(self, dest: &Path, lock_path: &Path) -> Result<(), String> {
+        let _lock = ArtifactLock::acquire(lock_path)?;
+        self.publish_unlocked(dest)
+    }
+
+    /// Replaces `dest` with this staging directory. Callers must already hold
+    /// an exclusive [`ArtifactLock`] guarding `dest`.
+    pub(crate) fn publish_unlocked(mut self, dest: &Path) -> Result<(), String> {
+        let parent = dest
+            .parent()
+            .ok_or_else(|| format!("{}: destination has no parent", dest.display()))?;
+        let name = dest
+            .file_name()
+            .ok_or_else(|| format!("{}: invalid destination name", dest.display()))?;
+        let pid = std::process::id();
+        let mut backup = None;
+        for _ in 0..10_000 {
+            let mut backup_name = OsString::from(".");
+            backup_name.push(name);
+            backup_name.push(format!(".old-{pid}-{}", next_unique_id()));
+            let candidate = parent.join(backup_name);
+            match std::fs::symlink_metadata(&candidate) {
+                Ok(_) => continue,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    backup = Some(candidate);
+                    break;
+                }
+                Err(e) => return Err(format!("{}: {e}", candidate.display())),
+            }
+        }
+        let backup = backup
+            .ok_or_else(|| format!("{}: could not allocate backup path", parent.display()))?;
+
+        let had_backup = match std::fs::rename(dest, &backup) {
+            Ok(()) => true,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(e) => {
+                return Err(format!(
+                    "stage backup {} -> {}: {e}",
+                    dest.display(),
+                    backup.display()
+                ));
+            }
+        };
+        if let Err(e) = std::fs::rename(&self.path, dest) {
+            if had_backup {
+                let _ = std::fs::rename(&backup, dest);
+            }
+            return Err(format!(
+                "publish {} -> {}: {e}",
+                self.path.display(),
+                dest.display()
+            ));
+        }
+        self.keep = true;
+        if had_backup {
+            remove_path(&backup);
+        }
+        Ok(())
+    }
+}
+
+fn remove_path(path: &Path) {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_dir() => {
+            let _ = std::fs::remove_dir_all(path);
+        }
+        Ok(_) => {
+            let _ = std::fs::remove_file(path);
+        }
+        Err(_) => {}
+    }
+}
+
+impl Drop for StagingDir {
+    fn drop(&mut self) {
+        if !self.keep {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+}
+
+/// Builds the wasm client (`glasnost-platform-web`) into an invocation-private
+/// staging directory `out`, returning the Cargo profile name used
+/// (`wasm-release` or `debug`).
+///
+/// `target_dir` must be the Cargo target directory resolved via [`target_dir`];
+/// `cargo build` is invoked with `--target-dir` set to the same path so the
+/// built binary, lock file and `wasm-bindgen` input cannot diverge. `out` must
+/// be an invocation-private directory (such as a [`StagingDir`]).
 ///
 /// With `viewer == false` (the hosted site), `glasnost-platform-web` is built
 /// with `--no-default-features --features start` so `egui`, `egui-wgpu` and
 /// the viewer's font stay out of the bundle.
-pub fn build_client(release: bool, viewer: bool, out: &Path) -> Result<&'static str, String> {
-    let root = workspace::root();
-    let version = locked_wasm_bindgen(&root)?;
+pub fn build_client(
+    root: &Path,
+    target_dir: &Path,
+    release: bool,
+    viewer: bool,
+    out: &Path,
+) -> Result<&'static str, String> {
+    let version = locked_wasm_bindgen(root)?;
     check_cli(&version)?;
 
     let profile = if release { RELEASE_PROFILE } else { "debug" };
-    let profile_dir = target_dir(&root).join(TARGET).join(profile);
+    let profile_dir = target_dir.join(TARGET).join(profile);
     let artifact_lock = ArtifactLock::acquire(&profile_dir.join(BUILD_LOCK_NAME))?;
 
-    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
+    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
     let mut build = Command::new(cargo);
     build
-        .current_dir(&root)
+        .current_dir(root)
         .arg("build")
+        .arg("--target-dir")
+        .arg(target_dir)
         .args(client_cargo_args(viewer));
     if release {
         build.args(["--profile", RELEASE_PROFILE]);
@@ -188,8 +358,7 @@ pub fn build_client(release: bool, viewer: bool, out: &Path) -> Result<&'static 
     run_cmd(&mut build)?;
 
     let wasm = profile_dir.join(WASM_NAME);
-    let _ = std::fs::remove_dir_all(out);
-    std::fs::create_dir_all(out).map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(out).map_err(|e| format!("{}: {e}", out.display()))?;
     run_cmd(
         Command::new("wasm-bindgen")
             .args(wasm_bindgen_args(release))
@@ -208,14 +377,19 @@ pub fn build_client(release: bool, viewer: bool, out: &Path) -> Result<&'static 
 /// Builds the demo and viewer into `dist/web`. Returns the output directory.
 pub fn build(release: bool) -> Result<PathBuf, String> {
     let root = workspace::root();
-    let out = root.join("dist/web");
-    let profile = build_client(release, true, &out)?;
+    let target = target_dir(&root)?;
+    let dist = root.join("dist");
+    let stage = StagingDir::new(&dist, "web-stage")?;
+    let profile = build_client(&root, &target, release, true, stage.path())?;
     for entry in std::fs::read_dir(root.join("web")).map_err(|e| format!("web/: {e}"))? {
         let path = entry.map_err(|e| e.to_string())?.path();
         if path.is_file() {
-            std::fs::copy(&path, out.join(path.file_name().unwrap())).map_err(|e| e.to_string())?;
+            std::fs::copy(&path, stage.path().join(path.file_name().unwrap()))
+                .map_err(|e| e.to_string())?;
         }
     }
+    let out = dist.join("web");
+    stage.publish(&out, &dist.join(".web.lock"))?;
     println!("built {} ({profile})", workspace::rel(&out));
     Ok(out)
 }
@@ -382,5 +556,146 @@ mod tests {
 
         let reacquired = ArtifactLock::acquire(&lock_path).expect("reacquire lock after drop");
         drop(reacquired);
+    }
+
+    #[test]
+    fn target_dir_honours_cargo_build_target_dir_and_config() {
+        let root = workspace::root();
+        let resolved = target_dir(&root).expect("resolve workspace target_dir");
+        assert!(resolved.is_absolute());
+
+        let custom = std::env::temp_dir().join(format!(
+            "glasnost-xtask-build-target-{}-{}",
+            std::process::id(),
+            next_unique_id()
+        ));
+        let mut cmd = target_dir_command(&root);
+        cmd.env_remove("CARGO_TARGET_DIR")
+            .env("CARGO_BUILD_TARGET_DIR", &custom);
+        let got = target_dir_from_cmd(&cmd).expect("resolve CARGO_BUILD_TARGET_DIR");
+        assert_eq!(got, custom);
+
+        let temp = StagingDir::new(&std::env::temp_dir(), "glasnost-xtask-config-target")
+            .expect("create synthetic workspace");
+        std::fs::create_dir_all(temp.path().join("src")).expect("create src");
+        std::fs::create_dir_all(temp.path().join(".cargo")).expect("create .cargo");
+        std::fs::write(
+            temp.path().join("Cargo.toml"),
+            "[package]\nname = \"dummy\"\nversion = \"0.0.0\"\nedition = \"2024\"\n",
+        )
+        .expect("write Cargo.toml");
+        std::fs::write(temp.path().join("src/lib.rs"), "").expect("write lib.rs");
+        std::fs::write(
+            temp.path().join("Cargo.lock"),
+            "version = 4\n\n[[package]]\nname = \"dummy\"\nversion = \"0.0.0\"\n",
+        )
+        .expect("write Cargo.lock");
+        std::fs::write(
+            temp.path().join(".cargo/config.toml"),
+            "[build]\ntarget-dir = \"configured-target\"\n",
+        )
+        .expect("write .cargo/config.toml");
+
+        let mut cfg_cmd = target_dir_command(temp.path());
+        cfg_cmd
+            .env_remove("CARGO_TARGET_DIR")
+            .env_remove("CARGO_BUILD_TARGET_DIR");
+        let cfg_got = target_dir_from_cmd(&cfg_cmd).expect("resolve build.target-dir");
+        let expected = std::fs::canonicalize(temp.path())
+            .expect("canonicalize temp workspace")
+            .join("configured-target");
+        assert_eq!(cfg_got, expected);
+    }
+
+    #[test]
+    fn staging_dir_is_unique_cleans_up_on_drop_and_publishes_atomically() {
+        let root = StagingDir::new(&std::env::temp_dir(), "glasnost-xtask-stage-test")
+            .expect("create test root");
+
+        let a = StagingDir::new(root.path(), "web-stage").expect("stage a");
+        let b = StagingDir::new(root.path(), "web-stage").expect("stage b");
+        assert_ne!(a.path(), b.path());
+        assert!(a.path().is_dir());
+        assert!(b.path().is_dir());
+
+        let a_path = a.path().to_path_buf();
+        drop(a);
+        assert!(
+            !a_path.exists(),
+            "unpublished StagingDir should clean up on drop"
+        );
+
+        let lock = root.path().join(".web.lock");
+        let dest = root.path().join("web");
+        let b_path = b.path().to_path_buf();
+        std::fs::write(b_path.join("old.txt"), b"v1").expect("write v1");
+        b.publish(&dest, &lock).expect("publish first build");
+        assert!(!b_path.exists(), "staging dir should be moved into dest");
+        assert_eq!(std::fs::read(dest.join("old.txt")).unwrap(), b"v1");
+
+        let c = StagingDir::new(root.path(), "web-stage").expect("stage c");
+        let c_path = c.path().to_path_buf();
+        std::fs::write(c_path.join("new.txt"), b"v2").expect("write v2");
+        c.publish(&dest, &lock).expect("replace existing dest");
+        assert!(!c_path.exists());
+        assert!(
+            !dest.join("old.txt").exists(),
+            "old files should be replaced"
+        );
+        assert_eq!(std::fs::read(dest.join("new.txt")).unwrap(), b"v2");
+        let leftovers: Vec<_> = std::fs::read_dir(root.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .filter(|n| n.to_string_lossy().contains(".old-"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "backup dir should be cleaned up: {leftovers:?}"
+        );
+
+        // Publish failure cleans up the staging dir and leaves an existing dest untouched.
+        let not_a_dir = root.path().join("blocker");
+        std::fs::write(&not_a_dir, b"file").expect("write blocker file");
+        let d = StagingDir::new(root.path(), "web-stage").expect("stage d");
+        let d_path = d.path().to_path_buf();
+        std::fs::write(d_path.join("broken.txt"), b"nope").expect("write broken");
+        assert!(d.publish(&not_a_dir.join("child"), &lock).is_err());
+        assert!(!d_path.exists(), "failed publish should remove staging dir");
+
+        // Rollback preserves dest if moving the new staging directory into place fails.
+        let e = StagingDir::new(root.path(), "web-stage").expect("stage e");
+        std::fs::remove_dir_all(e.path()).expect("simulate missing stage");
+        assert!(e.publish(&dest, &lock).is_err());
+        assert_eq!(
+            std::fs::read(dest.join("new.txt")).unwrap(),
+            b"v2",
+            "existing dest must be restored when publish rename fails"
+        );
+
+        // Publication blocks while another holder owns the destination lock.
+        let held = ArtifactLock::acquire(&lock).expect("hold destination lock");
+        let f = StagingDir::new(root.path(), "web-stage").expect("stage f");
+        std::fs::write(f.path().join("latest.txt"), b"v3").expect("write v3");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let dest_clone = dest.clone();
+        let lock_clone = lock.clone();
+        let publisher = std::thread::spawn(move || {
+            let res = f.publish(&dest_clone, &lock_clone);
+            let _ = tx.send(res);
+        });
+        assert!(
+            matches!(
+                rx.recv_timeout(std::time::Duration::from_millis(50)),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            ),
+            "publish should wait while destination lock is held"
+        );
+        drop(held);
+        let published = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("publish should complete after lock release");
+        published.expect("publish succeeds once lock is released");
+        publisher.join().expect("publisher thread joins cleanly");
+        assert_eq!(std::fs::read(dest.join("latest.txt")).unwrap(), b"v3");
     }
 }
