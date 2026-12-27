@@ -6905,7 +6905,7 @@ fn place_screen(
 }
 
 #[cfg(test)]
-mod cache_and_deadline_tests {
+pub(super) mod cache_and_deadline_tests {
     use std::sync::Arc;
 
     use glasnost_ai::fixture;
@@ -7097,11 +7097,8 @@ mod cache_and_deadline_tests {
         );
     }
 
-    /// spec: S-0512 claim 18 (countdown time at s = 0 blinks once per real second; the
-    /// visual deadline is anchored to the last drawn second so exact-boundary and late
-    /// wakeups become due without an intervening simulation tick).
-    #[test]
-    fn countdown_blink_deadline_anchored_to_last_draw() {
+    // spec: S-0512 claim 18. Shared with the client's snapshot tests.
+    pub(in crate::game) fn blinking_countdown() -> Session {
         let mut rs = fixture::ruleset();
         for t in rs.sim.superweapons.values_mut() {
             t.show_timer = Some(true);
@@ -7115,6 +7112,15 @@ mod cache_and_deadline_tests {
         rec.ready = true;
         rec.running = false;
         rec.remain = 0;
+        s
+    }
+
+    /// spec: S-0512 claim 18 (countdown time at s = 0 blinks once per real second; the
+    /// visual deadline is anchored to the last drawn second so exact-boundary and late
+    /// wakeups become due without an intervening simulation tick).
+    #[test]
+    fn countdown_blink_deadline_anchored_to_last_draw() {
+        let mut s = blinking_countdown();
 
         // Before drawing the blinking row, a redraw is due immediately.
         assert_eq!(s.next_visual_deadline_ms(500), Some(500));
@@ -7133,13 +7139,8 @@ mod cache_and_deadline_tests {
         assert_eq!(s.next_visual_deadline_ms(1000), Some(2000));
     }
 
-    /// spec: S-0610 claim 11 (animated dashed lines advance every DASH_MS; the deadline is
-    /// anchored to the last drawn step so exact-boundary and late wakeups become due without
-    /// an intervening simulation tick).
-    #[test]
-    fn dash_deadline_anchored_to_last_draw() {
-        let mut s = bare_session(fixture::rules(), false);
-        s.play.messages.clear();
+    // spec: S-0610 claim 11. Shared with the client's peer wait.
+    pub(in crate::game) fn select_rally(s: &mut Session) {
         let me = s.play.me();
         let at = fixture::at(0, 0);
         let rally_cell = fixture::at(3, 0);
@@ -7153,6 +7154,16 @@ mod cache_and_deadline_tests {
         );
         s.play.game.world.obj_mut(factory).unwrap().guard_spot = Some(Target::Cell(rally_cell));
         s.play.selection = vec![factory];
+    }
+
+    /// spec: S-0610 claim 11 (animated dashed lines advance every DASH_MS; the deadline is
+    /// anchored to the last drawn step so exact-boundary and late wakeups become due without
+    /// an intervening simulation tick).
+    #[test]
+    fn dash_deadline_anchored_to_last_draw() {
+        let mut s = bare_session(fixture::rules(), false);
+        s.play.messages.clear();
+        select_rally(&mut s);
         assert!(s.has_active_dashes());
 
         // Before drawing the dashed line, a redraw is due immediately.

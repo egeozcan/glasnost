@@ -407,6 +407,8 @@ pub struct Client {
     pub captions: Captions,
     /// Captions in the last frame sent to the device.
     drawn_captions: Captions,
+    /// A snapshot drew visual work still due on the device.
+    snapshot_redraw_pending: bool,
     /// Host time when audio was last serviced (`update` or `background_pump`).
     last_audio_pump: Option<i64>,
     /// Clock reading of the last gameplay cycle, held between ticks while
@@ -544,6 +546,7 @@ impl Client {
             last_screen: None,
             captions: Captions::new(),
             drawn_captions: Captions::new(),
+            snapshot_redraw_pending: false,
             last_audio_pump: None,
             play_audio_ms: None,
             last_net_pump: None,
@@ -2813,7 +2816,8 @@ impl Client {
     /// long-press, changed captions, deferred tick frame, or fast-speed
     /// active skirmish).
     pub fn needs_redraw(&self) -> bool {
-        if self.job.is_some()
+        if self.snapshot_redraw_pending
+            || self.job.is_some()
             || self.pending_typing_scroll
             || self.fling.is_some()
             || self.cameo_press.is_some_and(|p| p.hold_since.is_some())
@@ -3071,21 +3075,7 @@ impl Client {
     /// Like [`Self::frame`], but the GPU can upload a changed radar
     /// directly from `radar_sent`. The last return value tells it when.
     pub(super) fn prepare_frame(&mut self) -> (DrawList, FrameImages, bool) {
-        let frame = self.prepare_frame_for(RadarTarget::Device);
-        // A CPU snapshot must leave any change due for the device.
-        if self.shell.screen == Screen::Game && self.session.is_some() {
-            remember(&mut self.drawn_captions, &self.captions);
-        } else {
-            self.drawn_captions.clear();
-        }
-        frame
-    }
-
-    fn prepare_frame_for(&mut self, radar: RadarTarget) -> (DrawList, FrameImages, bool) {
-        let scale = self.ui_scale();
-        let size = scale.ui;
-        let hover = self.pointer.map(|p| scale.to_ui(p));
-        let mut changed = Vec::new();
+        // Only a device frame acknowledges the network view and overlays.
         self.network_changed();
         if let Some(seen) = self.network_view.as_mut() {
             // Same lifetime as client_net's CHAT_SHOWN_MS. Anchor to what
@@ -3100,6 +3090,21 @@ impl Client {
                 })
                 .flatten();
         }
+        let frame = self.prepare_frame_for(RadarTarget::Device);
+        self.snapshot_redraw_pending = false;
+        if self.shell.screen == Screen::Game && self.session.is_some() {
+            remember(&mut self.drawn_captions, &self.captions);
+        } else {
+            self.drawn_captions.clear();
+        }
+        frame
+    }
+
+    fn prepare_frame_for(&mut self, radar: RadarTarget) -> (DrawList, FrameImages, bool) {
+        let scale = self.ui_scale();
+        let size = scale.ui;
+        let hover = self.pointer.map(|p| scale.to_ui(p));
+        let mut changed = Vec::new();
         let here = std::mem::discriminant(&self.shell.screen);
         if self.last_screen != Some(here) {
             // A new screen starts without keyboard focus or leftover scroll.
@@ -3398,6 +3403,10 @@ impl Client {
 
     /// The whole frame drawn on the CPU (tests and local snapshots).
     pub fn frame_rgba(&mut self) -> Vec<u8> {
+        // Drawing can advance animation deadlines, settle a deferred
+        // scene or reveal a field. Preserve a due device frame across
+        // any number of snapshots without waking an idle window.
+        self.snapshot_redraw_pending |= self.redraw_due(self.clock);
         // A setup snapshot needs its own preview and cannot count as
         // having uploaded that image to the device.
         if self.shell.screen == Screen::Setup {
@@ -3626,6 +3635,7 @@ pub(super) mod idle_loop_tests {
     use super::*;
     use crate::game::captions::CAPTION_MS;
     use crate::game::play::{CLOCK_MS, MESSAGE_CLOCKS};
+    use crate::game::session::cache_and_deadline_tests::{blinking_countdown, select_rally};
     use crate::game::status_font::StatusFont;
     use glasnost_audio::events::Audio;
     use glasnost_audio::mixer::{InstanceId, Mixer, Where};
@@ -4723,6 +4733,19 @@ pub(super) mod idle_loop_tests {
         mp.set_insets(SafeArea::ZERO, 0);
         assert!(!mp.pending_typing_scroll);
         assert_eq!(mp.next_wake_ms(1_000), None);
+
+        // A snapshot can scroll a field into view before the device redraw.
+        mp.resize((852, 393));
+        mp.touch_seen = true;
+        mp.netform.focus = Some(NetField::Code);
+        mp.set_insets(SafeArea::ZERO, 200);
+        assert!(mp.pending_typing_scroll);
+        snapshot_repaint(&mut mp, 1_100);
+        let field = NetHit::Field(NetField::Code);
+        let rect = mp.net_targets.rect_of(&field).unwrap();
+        let vp = mp.scroll_metrics.viewport;
+        assert!(rect.y >= vp.y && rect.bottom() <= vp.bottom());
+        assert_eq!(mp.next_wake_ms(1_100), None);
     }
 
     fn hosting_client() -> Client {
@@ -4788,6 +4811,132 @@ pub(super) mod idle_loop_tests {
         assert_eq!(local.phase(), Phase::Running);
         assert_eq!(local.waiting_for(), [1]);
         (c, peer)
+    }
+
+    // Taking multiple snapshots can settle shared drawing state. The device
+    // still needs exactly one frame, then it can wait again.
+    fn snapshot_repaint(c: &mut Client, now: i64) -> DrawList {
+        c.sync_clock(now);
+        assert!(c.redraw_due(now));
+        for _ in 0..2 {
+            let _ = c.frame_rgba();
+            assert!(c.redraw_due(now), "snapshot consumed the wake at {now}");
+            assert_eq!(c.next_wake_ms(now), Some(0));
+        }
+        let list = c.frame().0;
+        assert!(!c.redraw_due(now));
+        list
+    }
+
+    // design: render (#138). A deferred tick is due even when its scene
+    // was composed for a CPU snapshot. An unchanged snapshot stays quiet.
+    #[test]
+    fn snapshots_keep_a_deferred_tick_due_but_do_not_wake_an_idle_game() {
+        use super::access_tests::{session, session_mut};
+        let mut c = started_client(4);
+        c.resize((640, 480));
+        c.update(0);
+        let _ = c.frame();
+        c.update_unseen(64);
+        assert!(session(&c).frame_owed());
+        snapshot_repaint(&mut c, 64);
+        assert_eq!(c.next_wake_ms(64), Some(64));
+        session_mut(&mut c).paused = true;
+        c.update(65);
+        let _ = c.frame();
+        for now in [65, 66, 20_000] {
+            c.sync_clock(now);
+            let _ = c.frame_rgba();
+            assert_eq!(c.next_wake_ms(now), None);
+        }
+    }
+
+    // spec: S-0512 claim 18. Check an exact blink and a late one.
+    #[test]
+    fn snapshots_keep_the_countdown_blink_due() {
+        let mut c = Client::new();
+        let mut s = blinking_countdown();
+        s.paused = true;
+        c.session = Some(s);
+        c.shell.screen = Screen::Game;
+        c.resize((640, 480));
+        c.sync_clock(500);
+        assert!(c.frame().0.texts().contains(&"0:00"));
+        c.sync_clock(999);
+        let _ = c.frame_rgba();
+        assert_eq!(c.next_wake_ms(999), Some(1));
+        assert!(!snapshot_repaint(&mut c, 1_000).texts().contains(&"0:00"));
+        assert_eq!(c.next_wake_ms(1_000), Some(1_000));
+        assert!(snapshot_repaint(&mut c, 2_035).texts().contains(&"0:00"));
+        assert_eq!(c.next_wake_ms(2_035), Some(965));
+    }
+
+    // spec: S-0610 claim 11, S-0201 claims 15 and 16. The normal
+    // four-millisecond link poll continues through the visual deadline.
+    #[test]
+    fn snapshots_keep_rally_dashes_due_during_a_peer_wait() {
+        let (mut c, _peer) = waiting_for_peer();
+        select_rally(access_tests::session_mut(&mut c));
+        c.update(20);
+        let _ = c.frame();
+        assert_eq!(c.next_visual_deadline_ms(20), Some(60));
+        for (now, next) in [(60, 120), (155, 180)] {
+            snapshot_repaint(&mut c, now);
+            assert_eq!(c.next_visual_deadline_ms(now), Some(next));
+            assert!(!c.background_pump(now));
+            assert_eq!(c.next_wake_ms(now), Some(4));
+        }
+    }
+
+    // spec: S-0214 claim 22, table C. A select cursor advances one
+    // frame, including on a later wake, while lockstep awaits a peer.
+    #[test]
+    fn snapshots_keep_an_animated_cursor_due() {
+        use super::access_tests::{own, session, session_mut};
+        let (mut c, _peer) = waiting_for_peer();
+        c.update(0);
+        let id = own(&c, glasnost_sim::rules::Kind::Vehicle)[0];
+        let s = session_mut(&mut c);
+        s.play.game.world.orders_blocked_through = s.play.world().tick - 1;
+        s.set_test_cursor(504, (8, 8));
+        let p = s.play.world().obj(id).unwrap().pos;
+        let me = s.play.me();
+        glasnost_sim::econ::shroud::area_reveal(&mut s.play.game.world, me, p, 8);
+        let (x, y) = glasnost_render::projection::project_lifted(p.x, p.y, p.z);
+        let (ox, oy) = s.view().origin;
+        let map = s.map_rect();
+        c.pointer_moved(Point::new(x - ox + map.x, y - oy + map.y));
+        let _ = c.frame();
+        let first = session(&c).cursor_frame().unwrap();
+        assert_eq!(c.next_visual_deadline_ms(0), Some(64));
+        snapshot_repaint(&mut c, 64);
+        assert_eq!(session(&c).cursor_frame(), Some(first + 1));
+        assert_eq!(c.next_visual_deadline_ms(64), Some(128));
+        snapshot_repaint(&mut c, 145);
+        assert_eq!(session(&c).cursor_frame(), Some(first + 2));
+        assert_eq!(c.next_visual_deadline_ms(145), Some(208));
+    }
+
+    // spec: S-0111 claim 20 and S-0411 claims 20 and 22.
+    #[test]
+    fn snapshots_keep_both_tooltip_deadlines_due() {
+        use super::access_tests::{session, session_mut};
+        use crate::game::name_tip::{LIFETIME_MS, WAIT_MS};
+        let (mut c, _peer) = waiting_for_peer();
+        let s = session_mut(&mut c);
+        s.play.game.world.orders_blocked_through = s.play.world().tick - 1;
+        s.play.status_font = Some(test_status_font());
+        let options = s.layout().options.centre();
+        c.pointer_moved(options);
+        let _ = c.frame();
+        assert_eq!(c.next_visual_deadline_ms(0), Some(WAIT_MS));
+        snapshot_repaint(&mut c, WAIT_MS);
+        let expiry = WAIT_MS + LIFETIME_MS;
+        assert_eq!(session(&c).name_tip_shown().unwrap().until, expiry);
+        assert_eq!(c.next_visual_deadline_ms(WAIT_MS), Some(expiry));
+        snapshot_repaint(&mut c, expiry + 1);
+        assert!(session(&c).name_tip_shown().is_none());
+        assert_eq!(c.next_visual_deadline_ms(expiry + 1), None);
     }
 
     // spec: S-0701 claim 26, S-0201 claims 15 and 16. Polling a stalled
@@ -5697,8 +5846,10 @@ pub(super) mod idle_loop_tests {
         let mut c = room_with_chat();
         c.update(1000);
         let _ = c.frame();
+        let _ = c.frame_rgba();
         assert!(!c.background_pump(1050));
         c.net.as_mut().unwrap().room.as_mut().unwrap().members[0].ready = true;
+        let _ = c.frame_rgba();
         assert!(c.background_pump(1100));
         let _ = c.frame();
         assert!(!c.background_pump(1150));
@@ -5781,6 +5932,33 @@ pub(super) mod idle_loop_tests {
         }
     }
 
+    // nocite: a game chat line expires on the device's displayed clock.
+    #[test]
+    fn snapshots_leave_chat_expiry_due_until_a_device_frame() {
+        for now in [11_000, 11_250] {
+            let mut c = room_with_chat();
+            c.session = started_client(4).session;
+            c.session.as_mut().unwrap().paused = true;
+            c.shell.screen = Screen::Game;
+            c.update(1_250);
+            assert!(c.frame().0.texts().contains(&"One: hi"));
+            c.sync_clock(10_999);
+            let _ = c.frame_rgba();
+            assert!(!c.redraw_due(10_999));
+            assert!(!c.background_pump(10_999));
+            c.sync_clock(now);
+            assert!(c.redraw_due(now));
+            let _ = c.frame_rgba();
+            let _ = c.frame_rgba();
+            assert_eq!(c.network_view.as_ref().unwrap().chat_expiry, Some(11_000));
+            assert!(c.redraw_due(now));
+            assert!(c.background_pump(now));
+            assert!(!c.frame().0.texts().contains(&"One: hi"));
+            assert!(!c.redraw_due(now));
+            assert!(!c.background_pump(now + 50));
+        }
+    }
+
     // nocite: our own multiplayer relay connection status and background network pump
     #[test]
     fn connecting_to_open_link_triggers_redraw_without_room_response() {
@@ -5801,6 +5979,7 @@ pub(super) mod idle_loop_tests {
 
         // Link completes handshake without a room response yet: must request redraw.
         TEST_LINK_STATE.with(|s| *s.borrow_mut() = crate::game::link::LinkState::Open);
+        let _ = c.frame_rgba();
         assert!(c.background_pump(1_100));
         let (list_waiting, _) = c.frame();
         assert!(
