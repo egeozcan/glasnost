@@ -140,6 +140,7 @@ impl Reach {
 
 /// Combined `approach::in_range(w, id, Target::Object(e)) && scripted::can_attack(w, id, e)`
 /// running `weapon::would_use` once instead of twice.
+// spec: S-0308 claims 3 and 14 (same weapon), S-0307 claims 2–9 and 14 (range), S-0301 claim 9 (lasting firing check)
 pub(crate) fn in_range_and_can_attack(w: &World, id: ObjectId, e: ObjectId) -> bool {
     let t = Some(Target::Object(e));
     let (slot, wp) = weapon::would_use(w, id, t);
@@ -170,6 +171,7 @@ struct TargetEntry {
 pub(crate) struct TargetReach {
     entries: Vec<TargetEntry>,
     unbounded: Vec<(usize, ObjectId, CellXY)>,
+    max_coord: i64,
     max_beta: i64,
     min_level: i32,
 }
@@ -180,6 +182,7 @@ impl TargetReach {
     pub(crate) fn new(w: &World, targets: &[(ObjectId, CellXY)]) -> Self {
         let mut entries = Vec::with_capacity(targets.len());
         let mut unbounded = Vec::new();
+        let mut max_coord = 0i64;
         let mut max_beta = 0i64;
         let mut min_level = i32::MAX;
         for (idx, &(id, cell)) in targets.iter().enumerate() {
@@ -190,10 +193,7 @@ impl TargetReach {
             };
             let m = w.reference_point(id);
             let (mx, my) = (i64::from(m.x), i64::from(m.y));
-            if mx.abs() > BIG || my.abs() > BIG {
-                unbounded.push((idx, id, cell));
-                continue;
-            }
+            max_coord = max_coord.max(mx.abs()).max(my.abs());
             let beta = if o.kind == Kind::Building {
                 let (fw, fh) = (i64::from(o.foundation.0), i64::from(o.foundation.1));
                 if fw.abs() > CELLS || fh.abs() > CELLS {
@@ -222,6 +222,7 @@ impl TargetReach {
         Self {
             entries,
             unbounded,
+            max_coord,
             max_beta,
             min_level,
         }
@@ -237,7 +238,10 @@ impl TargetReach {
         }
         let bx = i64::from(b.at.x);
         let by = i64::from(b.at.y);
-        if bx.abs() > BIG || by.abs() > BIG {
+        // `may_entry` accepts a large difference on *either* axis, even
+        // outside the x window. If any span could be that large, evaluate
+        // it for every entry, including nearby pairs at large coordinates.
+        if self.max_coord + bx.abs().max(by.abs()) > BIG {
             return &self.entries;
         }
         let Some(e_max) = elevation_bound(b, self.min_level) else {
@@ -301,7 +305,9 @@ fn bound(w: &World, id: ObjectId) -> Option<Bound> {
         if let Some(wp) = weapon::slot_weapon(w, id, i) {
             let x = r.combat.weapon(wp).range;
             // spec: S-0307 claim 2 (R₀ = −512 passes for every target)
-            if x == range::UNLIMITED {
+            // spec: S-0307 F1 (a negative range in any slot can wrap
+            // positive on addition of a negative airborne bonus)
+            if x == range::UNLIMITED || i64::from(x).abs() > BIG {
                 return None;
             }
             longest = Some(longest.map_or(i64::from(x), |m| m.max(i64::from(x))));
@@ -309,7 +315,7 @@ fn bound(w: &World, id: ObjectId) -> Option<Bound> {
     }
     let longest = longest?;
     let air = i64::from(tc.air_range_bonus);
-    if longest.abs() > BIG || air.abs() > BIG {
+    if air.abs() > BIG {
         return None;
     }
     // spec: S-0307 F1 (R_b = R₀ + a · [target airborne])
@@ -492,8 +498,40 @@ mod tests {
         );
     }
 
+    // spec: S-0307 claims 7–9 (reference points and range comparison)
+    #[test]
+    fn index_uses_coordinate_differences_even_outside_the_window() {
+        let mut w = testkit::game_with(&ruleset("2", false, (0, "0", "0")), 32, 1);
+        let mid = testkit::mid(32, 0, 0);
+        let a = spawn(&mut w, Kind::Vehicle, "CART", 0, mid, 0);
+        let t = spawn(&mut w, Kind::Vehicle, "BUGGY", 1, mid, 0);
+        let big = BIG as i32;
+        for sign in [-1, 1] {
+            for (ax, ay, tx, ty, want) in [
+                (-big, 0, big, 0, true),
+                (0, -big, big, big, true),
+                (0, 0, big + 256, 0, false),
+                (0, 0, big + 257, 0, true),
+                (big + 1, 0, big + 2, 0, true),
+                (big + 1, 0, big + 4096, 0, false),
+            ] {
+                w.obj_mut(a).unwrap().pos = Pos::new(sign * ax, sign * ay, 0);
+                w.obj_mut(t).unwrap().pos = Pos::new(sign * tx, sign * ty, 0);
+                let c = w.obj(t).unwrap().pos.cell();
+                let reach = Reach::of(&w, a);
+                let index = TargetReach::new(&w, &[(t, c)]);
+                let mut got = Vec::new();
+                index.for_each_candidate(&reach, |idx, id, cell| got.push((idx, id, cell)));
+                assert_eq!(reach.may(&w, t), want);
+                assert_eq!(got, if want { vec![(0, t, c)] } else { vec![] });
+                assert_eq!(index.any_candidate(&reach, |_, _, _| true), want);
+            }
+        }
+    }
+
     /// `TargetReach` yields the exact same candidate set as `Reach::may`, and
     /// `in_range_and_can_attack` matches `approach::in_range && scripted::can_attack`.
+    // spec: S-0308 claims 3 and 14, S-0307 claims 2–9 and 14, S-0301 claim 9
     #[test]
     fn target_reach_index_matches_linear_may_and_combined_attack() {
         let r = ruleset("5", false, (1, "0.5", "2.0"));

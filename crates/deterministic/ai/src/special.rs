@@ -1293,6 +1293,85 @@ mod en_route_tests {
     use super::*;
     use crate::{fixture, game::Game};
 
+    // spec: S-0508 claims 1–2 (garrison), S-0605 claims 3–7 (absorber),
+    // spec: S-0603 claims 1–5 (recycling)
+    #[test]
+    fn garrison_absorber_and_grinder_share_actors_and_initial_capacity() {
+        use glasnost_sim::rules::Behaviour;
+        use glasnost_sim::testkit::{self, spawn};
+        let mut r = crate::fixture_m7a::base_ruleset();
+        r.sim.general.economy.shroud = Some(false);
+        r.sim.infantry.get_mut("WALKER").unwrap().occupier = Some(true);
+        r.sim.buildings.get_mut("ABSORBER").unwrap().passengers = Some(1);
+        let hut = r.sim.buildings.get_mut("TOWER").unwrap();
+        hut.can_be_occupied = Some(true);
+        hut.can_occupy_fire = Some(true);
+        hut.max_number_occupants = Some(1);
+        hut.tech_level = Some(-1);
+        let mut w = testkit::game_with(&r, 32, 1);
+        let house = HouseId(0);
+        let script = Script::new(house, fixture::plan());
+        let hut = spawn(&mut w, Kind::Building, "TOWER", 0, CellXY::new(32, 32), 0);
+        let absorber = spawn(
+            &mut w,
+            Kind::Building,
+            "ABSORBER",
+            0,
+            CellXY::new(29, 32),
+            0,
+        );
+        let grinder = spawn(&mut w, Kind::Building, "GRINDER", 0, CellXY::new(35, 32), 0);
+        let men: Vec<_> = (0..9)
+            .map(|i| {
+                spawn(
+                    &mut w,
+                    Kind::Infantry,
+                    "WALKER",
+                    0,
+                    CellXY::new(28 + i, 36),
+                    0,
+                )
+            })
+            .collect();
+        w.houses[0].credits = 0;
+        for full in [false, true] {
+            if full {
+                let bound = w.obj_mut(men[8]).unwrap();
+                bound.beh.current = Some(Behaviour::Enter);
+                bound.dest = Some(Target::Object(absorber));
+            }
+            let mut s = Special::default();
+            let mut orders = Vec::new();
+            script.begin_think_with_roster(crate::scripted::TickRoster::new(&w));
+            s.think(&script, &w, &mut orders);
+            script.end_think();
+
+            // Ordered results from 738bf3feb. Capture has already claimed
+            // the first man. Recycling checks room at the start of this
+            // think, before the second man is offered to the absorber.
+            let send = |actor, behaviour, dest| Order::Behaviour {
+                actor,
+                behaviour,
+                attack_move: false,
+                target: None,
+                dest: Some(Target::Object(dest)),
+            };
+            let mut expected = vec![send(men[0], Behaviour::Capture, hut)];
+            if full {
+                expected.push(send(men[1], Behaviour::Eaten, grinder));
+                expected.push(send(men[2], Behaviour::Eaten, grinder));
+            } else {
+                expected.push(send(men[1], Behaviour::Enter, absorber));
+            }
+            assert_eq!(orders, expected);
+            let uses = s.uses();
+            assert_eq!(
+                (uses.garrisons, uses.absorbs, uses.grinds),
+                if full { (1, 0, 2) } else { (1, 1, 0) }
+            );
+        }
+    }
+
     /// The infantry en route to enter building `b`, as before #62: one pass
     /// over the objects for each building asked.
     fn en_route_as_before(w: &World, house: HouseId, b: ObjectId) -> i32 {

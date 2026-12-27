@@ -130,7 +130,7 @@ pub(crate) fn blast_value(
     )
 }
 
-/// The value object `o` loses to area hit damage `dmg` ([`blast_value`]'s term).
+/// The value object `o` loses to area hit damage `dmg`.
 pub(crate) fn object_loss(w: &World, o: &Object, dmg: i32) -> i64 {
     if dmg >= o.health {
         // Destroyed: its whole value.
@@ -165,6 +165,15 @@ const BLAST_BIG: i64 = 1 << 24;
 const BLAST_MAX_FOUNDATION: i32 = 1024;
 // nocite: design: perf (building cell coordinate bound for spatial-index pruning)
 const BLAST_MAX_CELL: i32 = 1 << 16;
+
+/// With both points bounded, each difference fits in i32, their squared
+/// sum in i64 and the spatial root in i32. Foundation centres use the
+/// bounded terrain height at the cell (S-0303 claim 7).
+fn bounded_point(p: glasnost_sim::world::Pos) -> bool {
+    [p.x, p.y, p.z]
+        .into_iter()
+        .all(|v| i64::from(v).abs() <= BLAST_BIG)
+}
 
 /// One spatially indexed object for repeated area-damage queries at different
 /// candidate blast points.
@@ -208,11 +217,11 @@ impl<'w> BlastIndex<'w> {
                     unbounded.push(o);
                     continue;
                 }
-                // spec: S-0303 claim 1 (cell centre in leptons: 256*c + 128)
-                let min_x = i64::from(tl.x) * 256 + 128; // spec: S-0303 claim 1
-                let max_x = i64::from(tl.x + fw - 1) * 256 + 128; // spec: S-0303 claim 1
-                let min_y = i64::from(tl.y) * 256 + 128; // spec: S-0303 claim 1
-                let max_y = i64::from(tl.y + fh - 1) * 256 + 128; // spec: S-0303 claim 1
+                // spec: S-0303 claim 7 (distance to each foundation cell centre)
+                let min_x = i64::from(tl.x) * 256 + 128; // spec: S-0204 claim 3
+                let max_x = i64::from(tl.x + fw - 1) * 256 + 128; // spec: S-0204 claim 3
+                let min_y = i64::from(tl.y) * 256 + 128; // spec: S-0204 claim 3
+                let max_y = i64::from(tl.y + fh - 1) * 256 + 128; // spec: S-0204 claim 3
                 max_width = max_width.max(max_x - min_x);
                 entries.push(BlastEntry {
                     min_x,
@@ -223,7 +232,9 @@ impl<'w> BlastIndex<'w> {
                 });
             } else {
                 let q = w.reference_point(o.id);
-                if i64::from(q.x).abs() > BLAST_BIG || i64::from(q.y).abs() > BLAST_BIG {
+                // spec: S-0303 claim 7 (the spatial root narrows to i32).
+                // Bound all three axes before excluding a hit by x or y.
+                if !bounded_point(q) {
                     unbounded.push(o);
                     continue;
                 }
@@ -251,7 +262,7 @@ impl<'w> BlastIndex<'w> {
         let bx = i64::from(blast.at.x);
         let by = i64::from(blast.at.y);
         let r64 = i64::from(r);
-        if !(0..=BLAST_BIG).contains(&r64) || bx.abs() > BLAST_BIG || by.abs() > BLAST_BIG {
+        if !(0..=BLAST_BIG).contains(&r64) || !bounded_point(blast.at) {
             for e in &self.entries {
                 if e.obj.layer == blast.layer {
                     f(e.obj);
@@ -331,7 +342,7 @@ impl Hit {
 /// The damage an area hit of a positive `amount` with warhead `h`, whose
 /// spread radius is `r`, at `blast` is expected to deal to `o` (S-0303 F1,
 /// S-0302 F3), or `None` when `o` is outside the radius or not in the
-/// blast's layer. An estimate a person makes (see [`blast_loss`]).
+/// blast's layer. [`object_loss`] converts the damage to a loss of value.
 fn hit_within(
     w: &World,
     blast: Blast,
@@ -860,6 +871,50 @@ mod aim_tests {
             seen.contains(&o.id) && (!takeable.contains(&o.id) || destroyed.contains(&o.id))
         });
         (gain, loss, n)
+    }
+
+    // spec: S-0303 claim 7, S-0204 claim 5, S-0612 claims 9 and 10
+    #[test]
+    fn dominator_counts_a_hit_whose_spatial_root_narrows_negative() {
+        use glasnost_sim::testkit::{self, spawn};
+        use glasnost_sim::world::{Pos, Target};
+
+        let mut r = crate::fixture_m7b::ruleset();
+        r.globals.quirks.table_root_distance = false;
+        r.sim.general.economy.shroud = Some(false);
+        r.sim.general.superweapons.dominator_damage = Some(10000);
+        r.sim.warheads.get_mut("PSIONIC").unwrap().percent_at_max =
+            Some(glasnost_rules::sim::Decimal("1".into()));
+        let mut w = testkit::game_with(&r, 32, 1);
+        let c = CellXY::new(32, 32);
+        let house = HouseId(0);
+        let script = Script::new(house, fixture::plan());
+        let target = spawn(&mut w, Kind::Vehicle, "GUNNER", 1, c, 0);
+        w.obj_mut(target).unwrap().dest = Some(Target::Cell(CellXY::new(32, 33)));
+        assert_eq!(dominate_cell(&script, &w, 0, &[]), Some(c));
+        let friend = spawn(&mut w, Kind::Vehicle, "GUNNER", 0, CellXY::new(24, 24), 0);
+        w.obj_mut(friend).unwrap().pos = Pos::new(1 << 24, 1 << 24, -i32::MAX);
+        let blast = Blast::ground(&w, c);
+        assert!(glasnost_sim::combat::area::object_distance(&w, blast.at, friend) < 0);
+        let seen = seen(&script, &w, &[]);
+        let takeable = takeable_from(&w, &seen);
+        let want = worth_as_before(&w, house, c, &takeable, &seen);
+        assert!(want.1 > 0 && want.1 >= want.0);
+        assert_eq!(
+            worth(&w, &Aim::new(&w, house, &seen), c, &takeable, &seen),
+            want
+        );
+        assert_eq!(dominate_cell(&script, &w, 0, &[]), None);
+
+        // A blast point itself can be outside the safe height domain too.
+        let high = Blast {
+            at: Pos::new(1 << 24, 1 << 24, i32::MAX),
+            layer: Layer::Ground,
+        };
+        let index = BlastIndex::new(&w, w.obj(target).into_iter());
+        let mut found = false;
+        index.query(high, 0, |o| found |= o.id == target);
+        assert!(found);
     }
 
     /// Our tooling for speed (design: own AI, #55): what a launch is worth,

@@ -368,6 +368,9 @@ const BACK_LEAST: i64 = 16;
 /// half of it goes back.
 fn together(w: &World, script: &Script, held: Option<(CellXY, i64)>) -> Vec<Order> {
     let ours = army(w, script);
+    if ours.is_empty() {
+        return Vec::new();
+    }
     let targets = script.seen_enemies_where(w, |o| dm::fighter(w, o));
     together_with(w, script, ours, targets, held)
 }
@@ -390,11 +393,7 @@ fn together_with(
             .collect(),
         None => targets,
     };
-    // Pre-sort once by idle priority `(dist2(from, p), p.x, p.y, id)` so each
-    // idle unit stops at the first target it can attack and reach (`id` order
-    // matches `targets` order, preserving exact `min_by_key` tie-breaking).
-    let mut idle_targets = in_zone.clone();
-    idle_targets.sort_unstable_by_key(|&(id, p)| (dist2(from, p), p.x, p.y, id));
+    let mut idle_targets = None;
     let mut out = Vec::new();
     let mut near = BTreeMap::new();
     let go = |actor, c| Order::Behaviour {
@@ -440,7 +439,14 @@ fn together_with(
             }
             continue;
         }
-        if let Some(&(_, c)) = idle_targets.iter().find(|&&(id, c)| {
+        // Preserve the original order for moving units. Only idle units
+        // need the centre-distance ordering, with object ID breaking ties.
+        let sorted = idle_targets.get_or_insert_with(|| {
+            let mut targets = in_zone.clone();
+            targets.sort_unstable_by_key(|&(id, p)| (dist2(from, p), p.x, p.y, id));
+            targets
+        });
+        if let Some(&(_, c)) = sorted.iter().find(|&&(id, c)| {
             scripted::can_attack(w, actor, id) && script.reaches(w, actor, region, id, c)
         }) {
             let c = script.reachable(w, actor, c, near.entry(c).or_default());
@@ -473,6 +479,9 @@ fn worth(w: &World, o: &Object) -> i64 {
 
 fn patient(w: &World, h: HouseId, script: &Script, p: Patience) -> Vec<Order> {
     let ours = army(w, script);
+    if ours.is_empty() {
+        return Vec::new();
+    }
     let mine: i64 = ours
         .iter()
         .filter_map(|&id| w.obj(id))

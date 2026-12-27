@@ -592,6 +592,205 @@ mod tests {
         assert_eq!(back.state_hash(), g.state_hash());
     }
 
+    /// Ordered pending orders at every tick and across a save/load midway.
+    /// Expected digests come from running these synthetic pairs on 738bf3feb.
+    // spec: S-0213 claims 1 and 2 (pending order and limit)
+    #[test]
+    fn every_script_and_difficulty_preserves_tick_orders_across_a_checkpoint() {
+        use crate::fixture_m7b as kit;
+        use glasnost_sim::world::{AiDifficulty, AiSeat};
+
+        let map = kit::map();
+        let rules = kit::rules();
+        let pairs = [
+            (AiSeat::DEFAULT_SCRIPT, crate::siege::ID),
+            (crate::vanguard::ID, crate::raptor::ID),
+        ];
+        let expected = [
+            [
+                "e0aa1db18a673e3b8a323d9f95ffb00d2903d1373c250bb9245a59b1b7598866",
+                "ae0b9488bedaead9df8fca09130e7edaeaba5383e5558d81d2433b27f55f806b",
+                "ae0b9488bedaead9df8fca09130e7edaeaba5383e5558d81d2433b27f55f806b",
+            ],
+            [
+                "624bdc59d8bc1a7ea69ac3237edff0449fe21da477e7350d201809c2124e0016",
+                "5fac6998f70136e5bd09cd3ed3074a189853004c3f50f9030ac3be4bb1b1818a",
+                "5fac6998f70136e5bd09cd3ed3074a189853004c3f50f9030ac3be4bb1b1818a",
+            ],
+        ];
+        for (pair, (a, b)) in pairs.into_iter().enumerate() {
+            for (level, difficulty) in AiDifficulty::ALL.into_iter().enumerate() {
+                let mut setup = kit::setup(11);
+                setup.ai = vec![
+                    AiSeat {
+                        script: a,
+                        difficulty,
+                    },
+                    AiSeat {
+                        script: b,
+                        difficulty,
+                    },
+                ];
+                let mut g = Game::new(
+                    Arc::clone(&rules),
+                    &map,
+                    kit::MAP_NAME,
+                    fixture::catalogue(),
+                    setup,
+                )
+                .unwrap();
+                let mut trace = Sha256::new();
+                let mut count = 0;
+                for t in 0..96 {
+                    if t == 47 {
+                        let previous = g.state_hash();
+                        g = Game::load(&g.save(), Arc::clone(&rules), fixture::catalogue())
+                            .unwrap();
+                        assert_eq!(g.state_hash(), previous);
+                    }
+                    g.step_observing(|w| {
+                        assert_eq!(w.tick, t);
+                        for (i, h) in w.houses.iter().enumerate() {
+                            count += h.pending.len();
+                            trace.update(postcard::to_allocvec(&(w.tick, i, &h.pending)).unwrap());
+                        }
+                    });
+                }
+                assert!(count > 0);
+                let replay = Game::run_replay(
+                    g.replay(),
+                    Arc::clone(&rules),
+                    &map,
+                    fixture::catalogue(),
+                    |_| {},
+                )
+                .unwrap();
+                assert_eq!(g.state_hash(), replay.state_hash());
+                assert_eq!(
+                    hex(&trace.finalize()),
+                    expected[pair][level],
+                    "{a} / {b} {difficulty:?}"
+                );
+            }
+        }
+    }
+
+    // design: own AI (Deathmatch). The order for idle fighters is by
+    // distance to the centre, with a separate moving-unit turn test.
+    #[test]
+    fn deathmatch_tactics_match_the_baseline_on_mixed_armies() {
+        use crate::deathmatch::{self, Knobs, Patience, Strategy, Tactic};
+        use glasnost_map::CellXY;
+        use glasnost_sim::rules::{Behaviour, Kind};
+        use glasnost_sim::world::Target;
+        use glasnost_sim::{deathmatch as dm, testkit};
+        let mut setup = fixture::setup(5);
+        for h in &mut setup.houses {
+            h.ai = false;
+        }
+        dm::configure(&mut setup);
+        let mut g = Game::new(
+            fixture::rules(),
+            &fixture::map(),
+            "league",
+            fixture::catalogue(),
+            setup,
+        )
+        .unwrap();
+        let h = HouseId(0);
+        let home = dm::commander(&g.world, h).unwrap().home.unwrap();
+        let at = |dx, dy| CellXY::new(home.x + dx, home.y + dy);
+        let mut own = Vec::new();
+        for (dx, dy) in [(0, 0), (6, 0), (3, 0), (1, 0)] {
+            own.push(testkit::spawn(
+                &mut g.world,
+                Kind::Infantry,
+                "WALKER",
+                0,
+                at(dx, dy),
+                0,
+            ));
+        }
+        for (dx, dy) in [(4, 2), (4, -2), (7, 0), (11, 0), (10, 4)] {
+            testkit::spawn(&mut g.world, Kind::Infantry, "WALKER", 1, at(dx, dy), 0);
+        }
+        g.world.tick = dm::BELL - 1;
+        g.step();
+        while !crate::scripted::thinks_at(h, g.world.tick) {
+            g.step();
+        }
+        let w = &mut g.world;
+        for (i, &id) in own.iter().enumerate() {
+            let o = w.obj_mut(id).unwrap();
+            o.target = None;
+            if i < 2 {
+                o.beh.current = Some(Behaviour::Move);
+                o.dest = Some(Target::Cell(at(if i == 0 { 20 } else { 9 }, 0)));
+            } else {
+                o.beh.current = Some(Behaviour::Guard);
+                o.dest = None;
+            }
+        }
+        let tuned = |tactic| {
+            Strategy::Tuned(Knobs {
+                tactic,
+                ..Knobs::DEFAULT
+            })
+        };
+        // Frozen ordered destinations from 738bf3feb. Two equal-distance
+        // targets distinguish the Hunt and Together tie breaks. Only the
+        // moving fighter near the main group can turn in the held zone.
+        let go = |i: usize, dx, dy| Order::Behaviour {
+            actor: own[i],
+            behaviour: Behaviour::Move,
+            attack_move: true,
+            target: None,
+            dest: Some(Target::Cell(at(dx, dy))),
+        };
+        let hunt = vec![go(2, 4, 2), go(3, 4, 2)];
+        let together = vec![go(0, 4, -2), go(1, 7, 0), go(2, 4, -2), go(3, 4, -2)];
+        let held = vec![go(0, 4, -2), go(2, 4, -2), go(3, 4, -2)];
+        for (strategy, expected) in [
+            (Strategy::Baseline, &hunt),
+            (tuned(Tactic::Hunt), &hunt),
+            (tuned(Tactic::Together), &together),
+            (
+                tuned(Tactic::Patient(Patience {
+                    ratio: 20,
+                    hold: 60,
+                    radius: 5,
+                })),
+                &held,
+            ),
+        ] {
+            assert_eq!(
+                deathmatch::think_as(w, h, 5, strategy),
+                *expected,
+                "{strategy:?}"
+            );
+        }
+    }
+
+    /// Saves may carry house records beyond the representable owner IDs.
+    #[test]
+    fn extra_house_records_survive_load_and_the_first_ai_tick() {
+        let mut g = Game::new(
+            fixture::rules(),
+            &fixture::map(),
+            "synthetic",
+            fixture::catalogue(),
+            fixture::setup(5),
+        )
+        .unwrap();
+        g.world
+            .houses
+            .resize(usize::from(u8::MAX) + 2, g.world.houses[0].clone());
+        let mut loaded = Game::load(&g.save(), fixture::rules(), fixture::catalogue()).unwrap();
+        assert_eq!(loaded.state_hash(), g.state_hash());
+        loaded.step();
+        assert_eq!(loaded.world.tick, 1);
+    }
+
     #[test]
     fn load_rejects_ai_seat_with_invalid_house() {
         let g = Game::new(

@@ -102,11 +102,9 @@ pub(crate) fn reveal_cell(script: &Script, w: &World) -> Option<CellXY> {
     {
         return Some(c);
     }
-    if w.dummy_house(Some(script.house))
-        || (shroud::whole_map_revealed(w, script.house)
-            && !w.rules().econ.shroud.regrowth
-            && !w.rules().quirks.recover_keeps_pending)
-    {
+    // A fire reveal can expire on a re-cover sweep even while the
+    // whole-map mark remains set (S-0409 claims 13 and 15).
+    if w.dummy_house(Some(script.house)) {
         return None;
     }
     let near = |c: CellXY| {
@@ -218,6 +216,54 @@ impl Special {
 mod tests {
     use super::*;
     use crate::{fixture, game::Game};
+
+    // spec: S-0409 claims 3, 13, 15 and 16, S-0512 claim 12, S-0610 claim 13
+    #[test]
+    fn expired_fire_reveal_is_targeted_between_thinks_despite_whole_map_mark() {
+        use glasnost_sim::superweapons::{SwKind, charge};
+        use glasnost_sim::testkit::{self, spawn};
+        use glasnost_sim::world::HouseId;
+
+        let mut r = crate::fixture_m7a::base_ruleset();
+        r.sim.general.economy.shroud = Some(false);
+        r.sim.general.economy.shroud_grow = Some(false);
+        r.globals.quirks.fire_reveal_expires = true;
+        r.globals.quirks.recover_keeps_pending = false;
+        let mut w = testkit::game_with(&r, 32, 1);
+        let house = HouseId(0);
+        let c = CellXY::new(20, 20);
+        let ours = spawn(&mut w, Kind::Vehicle, "GUNNER", 0, CellXY::new(32, 32), 0);
+        // spec: S-0409 claim 20 (placed outside the usable area, the
+        // firer is undiscovered), S-0524 claim 8 (expand that area).
+        w.cells.grid.set_local([12, 12, 8, 8]);
+        let enemy = spawn(&mut w, Kind::Vehicle, "GUNNER", 1, c, 0);
+        w.cells.grid.set_local([0, 0, 32, 32]);
+        glasnost_sim::regions::rebuild(&mut w);
+        assert!(!shroud::discovered(&w, house, enemy));
+        let mut brain = crate::brain::Brain::with_starts(&w, &[], house, fixture::plan());
+        let sw = w
+            .rules()
+            .superweapons
+            .types
+            .iter()
+            .position(|t| t.kind == Some(SwKind::PsychicReveal))
+            .unwrap() as u32;
+        charge::one_time_grant(&mut w, house, sw);
+        shroud::fired(&mut w, enemy, "Gun", Target::Object(ours));
+        assert!(shroud::pending(&w, house, c));
+        let fire = Order::FireSuperweapon { sw, cell: c };
+        assert_eq!(reveal_cell(brain.script(), &w), None);
+        // Full orders at ticks 0 and 1 from 738bf3feb.
+        assert_eq!(w.tick, 0);
+        assert!(brain.think(&w).is_empty());
+        shroud::sweep(&mut w);
+        assert!(shroud::whole_map_revealed(&w, house));
+        assert!(!shroud::explored(&w, house, c));
+        w.tick += 1;
+        assert!(!brain.thinks_at(w.tick));
+        assert_eq!(reveal_cell(brain.script(), &w), Some(c));
+        assert_eq!(brain.think(&w), [fire]);
+    }
 
     /// [`build_sensor`] as before #64: the placement searched before the
     /// line is asked.

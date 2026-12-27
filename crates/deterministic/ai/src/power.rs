@@ -127,14 +127,7 @@ pub fn plant_first(
     out: &mut Vec<Order>,
 ) -> usize {
     let Some(plant) = plant else { return 0 };
-    plant_first_with(
-        w,
-        house,
-        plant_output(w, house),
-        Some(plant),
-        before_power,
-        out,
-    )
+    plant_first_with(w, house, plant_output(w, house), plant, before_power, out)
 }
 
 /// [`plant_first`] with a precomputed [`plant_output`] for `house`.
@@ -142,11 +135,10 @@ pub(crate) fn plant_first_with(
     w: &World,
     house: HouseId,
     output: i32,
-    plant: Option<TypeRef>,
+    plant: TypeRef,
     before_power: Option<TypeRef>,
     out: &mut Vec<Order>,
 ) -> usize {
-    let Some(plant) = plant else { return 0 };
     // A build order for a type already on a line resumes or queues it; its
     // drain is already in `coming_drain`.
     let on_line = |t: TypeRef| {

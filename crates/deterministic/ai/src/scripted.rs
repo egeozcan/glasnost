@@ -597,6 +597,10 @@ impl PartialEq for OwnList {
 
 impl Eq for OwnList {}
 
+/// Object owners have one slot per representable `HouseId`, even when a
+/// loaded world has additional house records.
+const HOUSE_SLOTS: usize = u8::MAX as usize + 1; // nocite: HouseId wraps a u8
+
 /// Per-tick snapshot built in one pass over `w.objects` in [`crate::game::Game`]:
 /// every player house's living on-map objects in a flat buffer, each player
 /// house's building cells + bounding box + yard flag, and all live
@@ -616,6 +620,7 @@ impl TickRoster {
         let mut slots: Vec<HouseSlot> = w
             .houses
             .iter()
+            .take(HOUSE_SLOTS)
             .map(|h| HouseSlot {
                 tracked: h.role == glasnost_sim::world::HouseRole::Player,
                 ..HouseSlot::default()
@@ -672,8 +677,8 @@ impl TickRoster {
         }
         let mut own_ids = vec![ObjectId(0); own_cursor];
         let mut bldg_cells = vec![CellXY::new(0, 0); bldg_cursor];
-        let mut own_pos: [usize; 256] = [0; 256]; // nocite: HouseId is a u8 index
-        let mut bldg_pos: [usize; 256] = [0; 256]; // nocite: HouseId is a u8 index
+        let mut own_pos: [usize; HOUSE_SLOTS] = [0; HOUSE_SLOTS];
+        let mut bldg_pos: [usize; HOUSE_SLOTS] = [0; HOUSE_SLOTS];
         for (i, slot) in slots.iter().enumerate() {
             own_pos[i] = slot.own_start;
             bldg_pos[i] = slot.bldg_start;
@@ -953,16 +958,20 @@ fn nearest_in_region(w: &World, c: CellXY, zone: MovementZone, r: u32) -> CellXY
     if side <= 0 {
         return c;
     }
-    let clamp_x = c.x.clamp(0, side - 1);
-    let clamp_y = c.y.clamp(0, side - 1);
-    let min_ring = (c.x - clamp_x).abs().max((c.y - clamp_y).abs());
-    let max_ring =
-        c.x.abs()
-            .max((side - 1 - c.x).abs())
-            .max(c.y.abs())
-            .max((side - 1 - c.y).abs());
-    // nocite: design: perf (guard against far out-of-bounds query cells)
-    if max_ring > side * 2 {
+    // A start supplied by the lobby can lie anywhere in the i32 domain.
+    // Widen before either subtraction, including the distance to the far edge.
+    let last = i64::from(side - 1);
+    let (x, y) = (i64::from(c.x), i64::from(c.y));
+    let min_ring = (x - x.clamp(0, last))
+        .abs()
+        .max((y - y.clamp(0, last)).abs());
+    let max_ring = x
+        .abs()
+        .max((last - x).abs())
+        .max(y.abs())
+        .max((last - y).abs());
+    // nocite: design: perf (far out-of-bounds query cells use the map scan)
+    if max_ring > i64::from(side) * 2 {
         return full_scan();
     }
     let mut best: Option<(i64, i32, i32, CellXY)> = None;
@@ -974,8 +983,8 @@ fn nearest_in_region(w: &World, c: CellXY, zone: MovementZone, r: u32) -> CellXY
             }
         }
     };
-    for ring in min_ring..=max_ring {
-        let r64 = i64::from(ring);
+    for r64 in min_ring..=max_ring {
+        let ring = r64 as i32;
         if let Some((best_d2, _, _, _)) = best
             && r64 * r64 > best_d2
         {
@@ -1645,6 +1654,18 @@ impl Script {
             .and_then(|m| m.roster.clone())
     }
 
+    /// Roster for visiting each friendly object exactly once. An accepted
+    /// save can contain duplicate or out-of-order allies. In that case use
+    /// the world scan with its original house membership test instead.
+    pub(crate) fn allied_roster(&self, w: &World) -> Option<Arc<TickRoster>> {
+        let roster = self.tick_roster()?;
+        let allies = &w.houses[usize::from(self.house.0)].allies;
+        (roster.tracks(self.house)
+            && allies.is_sorted_by(|a, b| a < b)
+            && allies.iter().all(|&h| roster.tracks(h)))
+        .then_some(roster)
+    }
+
     /// The kept [`Script::seen_enemies`] list, if already computed in this think.
     pub(crate) fn kept_seen(&self) -> Option<Arc<[(ObjectId, CellXY)]>> {
         self.placed.0.borrow().as_ref().and_then(|m| m.seen.clone())
@@ -1726,17 +1747,14 @@ impl Script {
         };
         let same_names = giver.plan.names == self.plan.names;
         let same_targets = giver.targets == self.targets;
-        let same_home = k.home.is_some()
-            && (self.home_cell == giver.home_cell
-                || k.home
-                    == Some(
-                        self.find_home_in(
-                            w,
-                            own.as_deref()
-                                .map_or_else(|| self.scan_own(w), |s| s.to_vec())
-                                .as_slice(),
-                        ),
-                    ));
+        let same_home = k.home.is_some_and(|home| {
+            self.home_cell == giver.home_cell
+                || home
+                    == match own.as_deref() {
+                        Some(ids) => self.find_home_in(w, ids),
+                        None => self.find_home_in(w, &self.scan_own(w)),
+                    }
+        });
         let same_wanted = same_home
             && same_names
             && giver.plan.harvesters == self.plan.harvesters
@@ -4143,6 +4161,22 @@ impl Script {
         self.scan_seen_where(w, |_| true)
     }
 
+    /// The enemy test shared by sight and the between-think defence pass.
+    pub(crate) fn enemy_flags(&self, w: &World) -> [bool; HOUSE_SLOTS] {
+        let me = &w.houses[usize::from(self.house.0)];
+        let mut is_enemy = [false; HOUSE_SLOTS];
+        for (i, h) in w.houses.iter().take(HOUSE_SLOTS).enumerate() {
+            let owner = HouseId(i as u8);
+            // The house's view of the alliance, as the sim's targeting reads it (S-0309 claim 18).
+            // design: #439 (dummy mode: a dummy-mode house's objects are no enemy the AI sees)
+            is_enemy[i] = owner != self.house
+                && !me.allied_with(owner)
+                && h.role == glasnost_sim::world::HouseRole::Player
+                && !w.dummy_spares(Some(self.house), Some(owner));
+        }
+        is_enemy
+    }
+
     /// The seen enemies whose object passes `pick`, in object order. The
     /// cloak is asked only of an enemy that `pick` takes (it and `pick`
     /// only read the world, so the answer is the same as asking it of
@@ -4152,17 +4186,7 @@ impl Script {
         w: &World,
         pick: impl Fn(&Object) -> bool,
     ) -> Vec<(ObjectId, CellXY)> {
-        let me = &w.houses[usize::from(self.house.0)];
-        let mut is_enemy = [false; 256]; // nocite: HouseId is a u8 index
-        for (i, h) in w.houses.iter().enumerate() {
-            let owner = HouseId(i as u8);
-            // The house's view of the alliance, as the sim's targeting reads it (S-0309 claim 18).
-            // design: #439 (dummy mode: a dummy-mode house's objects are no enemy the AI sees)
-            is_enemy[i] = owner != self.house
-                && !me.allied_with(owner)
-                && h.role == glasnost_sim::world::HouseRole::Player
-                && !w.dummy_spares(Some(self.house), Some(owner));
-        }
+        let is_enemy = self.enemy_flags(w);
         if let Some(roster) = self.tick_roster() {
             return roster
                 .player_live
@@ -6147,12 +6171,35 @@ mod perf_equivalence_tests {
                 }
             }
         }
+        // A far start whose distance to every usable cell still fits in
+        // i32, but whose distance to the coordinate square's far edge does not.
+        let mut w = glasnost_sim::testkit::game_with(&fixture::ruleset(), 32, 5);
+        w.cells.grid.set_local([12, 12, 8, 8]);
+        let zone = MovementZone::Normal;
+        let Reach::Region(r) = regions::reach_in(&w, CellXY::new(32, 32), zone) else {
+            panic!("the middle of the sandbox must be reachable");
+        };
+        for q in [
+            CellXY::new(i32::MIN + 50, 32),
+            CellXY::new(32, i32::MIN + 50),
+        ] {
+            let want = w
+                .cells
+                .grid
+                .iter()
+                .map(|(k, _)| k)
+                .filter(|&k| {
+                    w.cells.usable(k) && regions::reach_in(&w, k, zone) == Reach::Region(r)
+                })
+                .min_by_key(|&k| (dist2(k, q), k.y, k.x))
+                .unwrap();
+            assert_eq!(nearest_in_region(&w, q, zone, r), want);
+        }
         assert!(checked > 0);
     }
 
     /// Allocation-free `Blocked::free_footprint` and `free_among_footprint`
-    /// match `Blocked::free` and `free_among` for all building types (including
-    /// 8-cell refinery footprints) and gaps.
+    /// match `Blocked::free` and `free_among` for all fixture buildings and gaps.
     #[test]
     fn free_footprint_matches_foundation_slice_checks() {
         let mut g = Game::new(
@@ -6198,6 +6245,176 @@ mod perf_equivalence_tests {
             }
         }
         assert!(checked > 0);
+    }
+
+    // spec: S-0406 claim 2 (eight-cell foundation, missing offset (2, 1))
+    #[test]
+    fn refinery_footprint_skips_the_open_cell_and_respects_the_gap() {
+        let mut rules = fixture::ruleset();
+        let refinery = rules.sim.buildings.get_mut("REFINERY").unwrap();
+        refinery.foundation = Some([3, 3]);
+        refinery.foundation_refinery = Some(true);
+        let w = glasnost_sim::testkit::game_with(&rules, 32, 5);
+        let index = w.rules().index_of(Kind::Building, "REFINERY").unwrap();
+        let p = placement::place_type(&w, index);
+        let tl = CellXY::new(4, 4);
+        let omitted = CellXY::new(6, 5);
+        let cells = placement::foundation_cells_of(&p, tl);
+        assert_eq!(cells.len(), 8);
+        assert!(!cells.contains(&omitted));
+        let check = |p: &placement::PlaceType, at, obstacle, foundation| {
+            let known = [Known {
+                id: ObjectId(1),
+                top_left: obstacle,
+                foundation,
+            }];
+            let blocked = Blocked::new(&known, 12 * 12);
+            let cells = placement::foundation_cells_of(p, at);
+            assert_eq!(footprint_cells(p, at).collect::<Vec<_>>(), cells);
+            for gap in 0..=GAP {
+                let want = free_among(&known, &cells, gap, None);
+                let direct = free_among_footprint(&known, p, at, gap, None);
+                assert_eq!(direct, want);
+                let fast = blocked.free_footprint(p, at, gap);
+                assert_eq!(fast.unwrap_or(direct), want);
+                assert_eq!(fast, blocked.free(&cells, gap));
+            }
+        };
+        for obstacle in cells
+            .into_iter()
+            .chain([omitted, CellXY::new(7, 5), CellXY::new(2, 3)])
+        {
+            check(&p, tl, obstacle, None);
+            check(&p, tl, obstacle, Some((1, 1)));
+        }
+        check(&placement::PlaceType::default(), tl, tl, None);
+        check(&p, CellXY::new(-1, 4), tl, None);
+    }
+
+    #[test]
+    fn roster_handoffs_match_fresh_answers_for_each_script_dependency() {
+        use glasnost_sim::testkit::{self, spawn};
+        let mut w = testkit::game_with(&fixture::ruleset(), 32, 1);
+        let h = HouseId(0);
+        let west = CellXY::new(25, 32);
+        let east = CellXY::new(39, 32);
+        for at in [west, east] {
+            spawn(&mut w, Kind::Building, "YARD", 0, at, 0);
+        }
+        spawn(&mut w, Kind::Vehicle, "GUNNER", 0, CellXY::new(30, 32), 0);
+        let roster = TickRoster::new(&w);
+        let refinery = TypeRef {
+            kind: Kind::Building,
+            index: w.rules().index_of(Kind::Building, "REFINERY").unwrap(),
+        };
+        let ask = |s: &Script| {
+            (
+                s.home(&w),
+                s.enemy_starts(&w),
+                s.of_role(&w, Role::Army),
+                s.candidates(&w, Role::Refinery),
+                s.harvesters_wanted(&w),
+                s.knows_field(&w),
+                s.field_spent(&w),
+                s.ore_goal(&w),
+                s.water_goal(&w),
+                s.place_cell(&w, refinery),
+                s.place_refinery(&w, refinery),
+            )
+        };
+        let mut giver = Script::new(h, fixture::plan());
+        giver.targets = vec![CellXY::new(48, 32)];
+        for change in [
+            "same",
+            "resolved",
+            "home",
+            "targets",
+            "names",
+            "plan",
+            "knowledge",
+        ] {
+            giver.begin_think_with_roster(Arc::clone(&roster));
+            let original = ask(&giver);
+            let mut receiver = Script::new(h, fixture::plan());
+            receiver.targets.clone_from(&giver.targets);
+            match change {
+                "resolved" => receiver.home_cell = Some(west),
+                "home" => receiver.home_cell = Some(east),
+                "targets" => receiver.targets = vec![CellXY::new(21, 33)],
+                "names" => receiver.plan.names.army = vec!["WALKER".into()],
+                "plan" => receiver.plan.harvesters += 1,
+                "knowledge" => receiver.watch.knew_field = true,
+                _ => {}
+            }
+            let fresh = ask(&receiver);
+            assert_eq!(
+                fresh == original,
+                matches!(change, "same" | "resolved"),
+                "{change}"
+            );
+            receiver.begin_think_handed(
+                &w,
+                &giver,
+                giver.end_think_handing(),
+                ThinkInput::Roster(Arc::clone(&roster)),
+            );
+            assert_eq!(ask(&receiver), fresh, "{change}");
+            receiver.end_think();
+        }
+    }
+
+    // spec: S-0212 claim 4 (reach regions), S-0307 claim 13 (weapon range),
+    // spec: S-0204 claim 2 (leptons per cell)
+    #[test]
+    fn cross_region_disk_is_keyed_by_range_and_target_cell() {
+        use glasnost_sim::testkit::spawn;
+        let mut r = fixture::ruleset();
+        let cannon = r.sim.weapons.get_mut("Cannon").unwrap();
+        cannon.range = Some(glasnost_rules::sim::Decimal("12".into()));
+        r.sim.vehicles.get_mut("CART").unwrap().primary = Some("Cannon".into());
+        r.sim.weapons.get_mut("Gun").unwrap().range =
+            Some(glasnost_rules::sim::Decimal("3".into()));
+        let mut w = Game::new(
+            Arc::new(glasnost_sim::rules::SimRules::new(&r, "strait")),
+            &fixture::map_strait(),
+            "strait",
+            fixture::catalogue(),
+            fixture::setup(5),
+        )
+        .unwrap()
+        .world;
+        let short = spawn(&mut w, Kind::Vehicle, "GUNNER", 0, fixture::at(-7, 0), 0);
+        let long = spawn(&mut w, Kind::Vehicle, "CART", 0, fixture::at(-8, 0), 0);
+        let near = spawn(&mut w, Kind::Vehicle, "GUNNER", 1, fixture::at(5, 0), 0);
+        let far = spawn(&mut w, Kind::Vehicle, "GUNNER", 1, fixture::at(12, 0), 0);
+        let s = Script::new(HouseId(0), fixture::plan());
+        let region = s.reach_region(&w, short).unwrap();
+        assert_eq!(s.reach_region(&w, long), Some(region));
+        assert_ne!(s.reach_region(&w, near), Some(region));
+        s.begin_think();
+        for (actor, target, expected) in [
+            (short, near, false),
+            (long, near, true),
+            (long, far, false),
+            (long, near, true),
+        ] {
+            let c = w.obj(target).unwrap().pos.cell();
+            let (slot, _) = weapon::would_use(&w, actor, Some(Target::Object(target)));
+            let range = i64::from(range::firer_weapon_range(&w, actor, slot));
+            let zone = w
+                .rules()
+                .unit(Kind::Vehicle, w.obj(actor).unwrap().type_index)
+                .unwrap()
+                .zone;
+            let full_scan = w.cells.grid.iter().any(|(k, _)| {
+                w.cells.usable(k)
+                    && regions::reach_in(&w, k, zone) == Reach::Region(region)
+                    && dist2(k, c) * 256 * 256 <= range * range
+            });
+            assert_eq!(full_scan, expected);
+            assert_eq!(s.reaches(&w, actor, Some(region), target, c), full_scan);
+        }
+        s.end_think();
     }
 
     /// `TickRoster` and `OwnSummary` match direct world scans across houses.

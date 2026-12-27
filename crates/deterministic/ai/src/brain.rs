@@ -551,80 +551,44 @@ impl Brain {
                 );
             }
             mark(p, "ai:plant_first");
-            if !self.script.selling() {
-                // Fast check: `plant_first` only modifies `out` if a building
-                // build order in `out` is not already on a line and makes power
-                // short, or if `out` has duplicate building build orders (which
-                // could deduplicate two copies of `plant`). Skipping when
-                // neither holds avoids `plant_type` and `field_refinery_type`
-                // placement searches on ticks with no qualifying building order.
-                let house = self.house();
-                let mut building_builds: Vec<TypeRef> = Vec::new();
-                for o in &out {
-                    if let Order::Build { what } = *o
-                        && what.kind == Kind::Building
-                    {
-                        building_builds.push(what);
-                    }
-                }
-                if !building_builds.is_empty() {
-                    let output = self.script.plant_output(w);
-                    let on_line =
-                        |t: TypeRef| {
-                            w.econ.lines.lines.iter().any(|l| {
-                                l.house == house && l.item.as_ref().is_some_and(|i| i.t == t)
-                            })
-                        };
-                    let mut short_refinery = false;
-                    let mut any_short = false;
-                    for &what in &building_builds {
-                        if !on_line(what) && crate::power::short_after_with(w, house, output, what)
-                        {
-                            any_short = true;
-                            if scripted::role_of(w, what) == Some(Role::Refinery) {
-                                short_refinery = true;
-                            }
-                        }
-                    }
-                    let has_dup = building_builds.len() > 1
-                        && building_builds
-                            .iter()
-                            .enumerate()
-                            .any(|(i, a)| building_builds[i + 1..].contains(a));
-                    if any_short || has_dup {
-                        let plant = self.script.plant_type(w);
-                        // design: a lost refinery is not put behind a power plant
-                        // (M8 step B8: in the quick lane the plant that replaced it
-                        // was cancelled for it at the next think, over and over).
-                        // design: nor is a refinery by a new field while the house
-                        // cannot pay for both (M8 step B10): with no money the plant
-                        // would take what the refinery needs for its income.
-                        let lost = if short_refinery {
-                            let credits = i64::from(w.houses[usize::from(house.0)].credits);
-                            let both = |t: TypeRef| {
-                                plant.map_or(0, |p| i64::from(production::price(w, house, p)))
-                                    + i64::from(production::price(w, house, t))
-                            };
-                            self.script.refinery_lost(w).or_else(|| {
-                                self.script
-                                    .field_refinery_type(w)
-                                    .filter(|&t| credits < both(t))
-                            })
-                        } else {
-                            None
-                        };
-                        let had = plant.is_some_and(|t| out.contains(&Order::Build { what: t }));
-                        let n =
-                            crate::power::plant_first_with(w, house, output, plant, lost, &mut out);
-                        // design: own AI (#19): `plant_first` leaves one plant order however many orders it turned, so that order is the use, offered only when no earlier part of the think had ordered the plant
-                        if n > 0
-                            && !had
-                            && let Some(t) = plant
-                        {
-                            self.special
-                                .offer_use_of(Use::PlantFirst, Order::Build { what: t });
-                        }
-                    }
+            // Only building orders can be changed or deduplicated. Resolve
+            // exemptions before projecting drain, including for a refinery
+            // that also plays an earlier role (e.g. a yard).
+            if !self.script.selling()
+                && out
+                    .iter()
+                    .any(|o| matches!(o, Order::Build { what } if what.kind == Kind::Building))
+                && let Some(plant) = self.script.plant_type(w)
+            {
+                // design: a lost refinery is not put behind a power plant
+                // (M8 step B8: in the quick lane the plant that replaced it
+                // was cancelled for it at the next think, over and over).
+                // design: nor is a refinery by a new field while the house
+                // cannot pay for both (M8 step B10): with no money the plant
+                // would take what the refinery needs for its income.
+                let credits = i64::from(w.houses[usize::from(self.house().0)].credits);
+                let both = |t: TypeRef| {
+                    i64::from(production::price(w, self.house(), plant))
+                        + i64::from(production::price(w, self.house(), t))
+                };
+                let lost = self.script.refinery_lost(w).or_else(|| {
+                    self.script
+                        .field_refinery_type(w)
+                        .filter(|&t| credits < both(t))
+                });
+                let had = out.contains(&Order::Build { what: plant });
+                let n = crate::power::plant_first_with(
+                    w,
+                    self.house(),
+                    self.script.plant_output(w),
+                    plant,
+                    lost,
+                    &mut out,
+                );
+                // design: own AI (#19): `plant_first` leaves one plant order however many orders it turned, so that order is the use, offered only when no earlier part of the think had ordered the plant
+                if n > 0 && !had {
+                    self.special
+                        .offer_use_of(Use::PlantFirst, Order::Build { what: plant });
                 }
             }
         }
@@ -1699,12 +1663,9 @@ impl Brain {
         }
         cands.sort_by_key(|c| (c.y, c.x));
         cands.dedup();
-        let allies: Vec<HouseId> = me.allies.iter().copied().filter(|&h| h != house).collect();
-        if !allies.is_empty() {
-            if let Some(roster) = self.script.tick_roster()
-                && allies.iter().all(|&h| roster.tracks(h))
-            {
-                for h in allies {
+        if me.allies.iter().any(|&h| h != house) {
+            if let Some(roster) = self.script.allied_roster(w) {
+                for h in me.allies.iter().copied().filter(|&h| h != house) {
                     if let Some(ids) = roster.own_slice(h) {
                         for &id in ids {
                             if let Some(o) = w.obj(id)
@@ -2752,8 +2713,8 @@ impl Brain {
         BaseArea::Owned { buildings, bounds }
     }
 
-    /// The seen enemies of [`Brain::intruders`] and the raiders (those
-    /// [`Brain::raids`] takes), from one pass over the seen enemies (or over
+    /// The intruders near the base and the raiders draining a power plant
+    /// or attacking workers, from one pass over the seen enemies (or over
     /// [`TickRoster::player_live`] between thinks) that asks the view only of
     /// enemies near the base or raiding it (design: own AI, #56).
     fn intruders_and_raiders(&self, w: &World) -> (Sightings, Sightings) {
@@ -2793,15 +2754,7 @@ impl Brain {
             return (intruders, raiders);
         }
         if let Some(roster) = self.script.tick_roster() {
-            let me = &w.houses[usize::from(house.0)];
-            let mut is_enemy = [false; 256]; // nocite: HouseId is a u8 index
-            for (i, h) in w.houses.iter().enumerate() {
-                let owner = HouseId(i as u8);
-                is_enemy[i] = owner != house
-                    && !me.allied_with(owner)
-                    && h.role == glasnost_sim::world::HouseRole::Player
-                    && !w.dummy_spares(Some(house), Some(owner));
-            }
+            let is_enemy = self.script.enemy_flags(w);
             let mut intruders = Vec::new();
             let mut raiders = Vec::new();
             for entry in &roster.player_live {
@@ -2893,7 +2846,7 @@ impl Brain {
 
     /// Defends the base: every army unit near home that is not already
     /// fighting an intruder attacks the intruder nearest to it. A raider
-    /// ([`Brain::raids`]) comes first, for every army unit that can
+    /// (see [`Brain::intruders_and_raiders`]) comes first, for every army unit that can
     /// attack it and is near home or idle, within [`RECALL`] cells of it.
     fn defend(&mut self, w: &World, out: &mut Vec<Order>) {
         let (intruders, raiders) = self.intruders_and_raiders(w);
@@ -3834,6 +3787,170 @@ mod defend_tests {
                     b.special.offer_use(Use::EconomyDefence, out);
                 }
             }
+        }
+    }
+
+    // spec: S-0513 claim 31 and F3 (shield counts buildings in its radius)
+    #[test]
+    fn shield_counts_each_allied_building_once_even_with_duplicate_allies() {
+        use glasnost_sim::testkit::{self, spawn};
+        let mut r = fixture::ruleset();
+        r.sim.general.economy.shroud = Some(false);
+        r.sim.general.superweapons.force_shield_radius = Some(5);
+        let mut w = testkit::game_with(&r, 32, 1);
+        let house = HouseId(0);
+        let ally = HouseId(2);
+        w.houses.push(w.houses[0].clone());
+        // Both sites cover two buildings. Counting the ally twice would
+        // displace the earlier cell in favour of the second site.
+        let first = spawn(&mut w, Kind::Building, "YARD", 0, CellXY::new(24, 30), 0);
+        spawn(&mut w, Kind::Building, "YARD", 0, CellXY::new(27, 30), 0);
+        spawn(&mut w, Kind::Building, "YARD", 0, CellXY::new(36, 34), 0);
+        let other = spawn(&mut w, Kind::Building, "YARD", 0, CellXY::new(39, 34), 0);
+        w.obj_mut(other).unwrap().owner = Some(ally);
+        spawn(&mut w, Kind::Vehicle, "GUNNER", 1, CellXY::new(32, 32), 0);
+        w.houses[0].allies = vec![house, ally, ally];
+        let b = Brain::with_starts(&w, &[], house, fixture::plan());
+        let expected = Some(w.reference_point(first).cell());
+        assert_eq!(b.shield_cell(&w), expected);
+        b.script.begin_think_with_roster(TickRoster::new(&w));
+        assert_eq!(b.shield_cell(&w), expected);
+        b.script.end_think();
+    }
+
+    // spec: S-0309 claim 18 (one-sided alliances), S-0409 claim 19
+    // spec: S-0516 claims 28, 35 and 37 (cloak and disguise)
+    #[test]
+    fn roster_sight_threats_and_defence_match_independent_house_scans() {
+        use glasnost_sim::cloak::{CloakState, Disguise, DisguiseAs};
+        use glasnost_sim::testkit::{self, spawn};
+
+        let mut r = fixture::ruleset();
+        r.sim.general.economy.shroud = Some(false);
+        let mut setup = testkit::setup(3);
+        setup.houses.resize(4, setup.houses[0].clone());
+        for (i, h) in setup.houses.iter_mut().enumerate() {
+            h.name = format!("AI {i}");
+            h.human = false;
+            h.ai = true;
+        }
+        let map = testkit::empty_map(40);
+        let mut w = glasnost_sim::load::new_game(
+            Arc::new(glasnost_sim::rules::SimRules::new(&r, "synthetic-roster")),
+            &map,
+            testkit::catalogue(),
+            &setup,
+        )
+        .unwrap();
+        w.houses[0].allies = vec![HouseId(1)];
+        w.houses[3].econ.setup.dummy = true;
+        let mut workers = Vec::new();
+        let mut fighters = Vec::new();
+        for i in 0..4 {
+            let x = 30 + 6 * i32::from(i);
+            spawn(&mut w, Kind::Building, "YARD", i, CellXY::new(x, 40), 0);
+            workers.push(spawn(
+                &mut w,
+                Kind::Vehicle,
+                "MINER",
+                i,
+                CellXY::new(x, 44),
+                0,
+            ));
+            spawn(
+                &mut w,
+                Kind::Vehicle,
+                "GUNNER",
+                i,
+                CellXY::new(x + 1, 38),
+                0,
+            );
+            fighters.push(spawn(
+                &mut w,
+                Kind::Vehicle,
+                "GUNNER",
+                i,
+                CellXY::new(x, 38),
+                0,
+            ));
+        }
+        for (i, &fighter) in fighters[..3].iter().enumerate() {
+            w.obj_mut(fighter).unwrap().target = Some(Target::Object(workers[(i + 1) % 3]));
+        }
+        let selling = spawn(
+            &mut w,
+            Kind::Building,
+            "POWERPLANT",
+            2,
+            CellXY::new(34, 34),
+            0,
+        );
+        w.obj_mut(selling).unwrap().beh.queued = Some(Behaviour::Selling);
+        let mut enemy = |x| spawn(&mut w, Kind::Vehicle, "GUNNER", 2, CellXY::new(x, 36), 0);
+        let (cloaked, disguised, dead, off) = (enemy(30), enemy(31), enemy(32), enemy(33));
+        w.obj_mut(cloaked).unwrap().cloak.state = CloakState::Cloaked;
+        let spy = w.obj_mut(disguised).unwrap();
+        spy.cloak.disguise = Some(Disguise {
+            what: Some(DisguiseAs::Vehicle(spy.type_index)),
+            house: Some(HouseId(0)),
+            since: 0,
+        });
+        w.obj_mut(dead).unwrap().health = 0;
+        w.obj_mut(off).unwrap().on_map = false;
+        let roster = TickRoster::new(&w);
+        for i in 0..3 {
+            let h = HouseId(i);
+            let mut reference = Brain::new(&w, &map, h);
+            let mut now = reference.clone();
+            let seen: Sightings = w
+                .objects
+                .values()
+                .filter_map(|o| {
+                    let owner = o.owner?;
+                    (o.on_map
+                        && o.health > 0
+                        && owner != h
+                        && !w.houses[usize::from(i)].allied_with(owner)
+                        && !w.dummy_spares(Some(h), Some(owner))
+                        && crate::in_view(&w, h, o.id)
+                        && !crate::shown_as_disguise(&w, h, o.id))
+                    .then_some((o.id, o.pos.cell()))
+                })
+                .collect();
+            let sees = |id| seen.iter().any(|&(e, _)| id == e);
+            if i == 0 {
+                assert!(sees(selling) && sees(fighters[2]));
+                assert!(
+                    [cloaked, disguised, dead, off, fighters[1], fighters[3]]
+                        .into_iter()
+                        .all(|id| !sees(id))
+                );
+            } else if i == 1 {
+                assert!(sees(fighters[0]));
+            }
+            reference.script.begin_think();
+            now.script.begin_think_with_roster(Arc::clone(&roster));
+            let threats = (
+                intruders_as_before(&reference, &w),
+                raiders_as_before(&reference, &w),
+            );
+            assert_eq!(reference.script.seen_enemies(&w).as_ref(), seen);
+            assert_eq!(now.intruders_and_raiders(&w), threats);
+            let (mut original, mut actual) = (Vec::new(), Vec::new());
+            defend_as_before(&mut reference, &w, &mut original);
+            now.defend(&w, &mut actual);
+            assert_eq!(now.script.seen_enemies(&w).as_ref(), seen);
+            assert_eq!(now.intruders_and_raiders(&w), threats);
+            assert!(!original.is_empty(), "house {i} issues a defence order");
+            assert_eq!(actual, original);
+            reference.special.note_given(&w, &original, usize::MAX);
+            now.special.note_given(&w, &actual, usize::MAX);
+            reference.script.end_think();
+            now.script.end_think();
+            assert_eq!(
+                postcard::to_allocvec(&now).unwrap(),
+                postcard::to_allocvec(&reference).unwrap()
+            );
         }
     }
 

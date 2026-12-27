@@ -341,18 +341,12 @@ fn local_target(
         if best.is_some_and(|b| rank > b.0) {
             continue;
         }
-        let may_range = reach.may(w, e.id);
-        if !engage && !may_range {
+        if !engage && !reach.may(w, e.id) {
             continue;
         }
-        // Lower bound on `(rank, !in_range, if in_range { e.health } else { 0 }, d, e.id)`:
-        // `false < true`, so if `may_range` the best possible key has `in_range = true`;
-        // if `!may_range` then `in_range` is guaranteed `false`.
-        let lb = if may_range {
-            (rank, false, e.health, d, e.id)
-        } else {
-            (rank, true, 0, d, e.id)
-        };
+        // Every remaining contact might be in range. An engaged contact
+        // is scored by its exact range even when it could be chased.
+        let lb = (rank, false, e.health, d, e.id);
         if best.is_some_and(|b| lb >= b) {
             continue;
         }
@@ -361,7 +355,7 @@ fn local_target(
         if weapon.is_none() {
             continue;
         }
-        let in_range = may_range && range::in_range(w, id, weapon, target, None);
+        let in_range = range::in_range(w, id, weapon, target, None);
         if !(in_range || engage) {
             continue;
         }
@@ -795,5 +789,68 @@ impl AiScript for Raptor {
     ) -> Vec<Order> {
         let input = own.map_or(scripted::ThinkInput::None, scripted::ThinkInput::Own);
         self.think_input(view, schedule, level, input, p)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use glasnost_rules::sim::{Decimal, ProjectileType, WeaponType};
+    use glasnost_sim::testkit::{self, spawn};
+
+    // spec: S-0307 claims 1–3 and F1, S-0308 claims 3 and 14, S-0301 claim 9
+    #[test]
+    fn engaged_air_target_with_wrapped_secondary_range_wins_in_either_order() {
+        let mut rules = crate::fixture::ruleset();
+        rules.globals.quirks.negative_range_fields = true;
+        rules.sim.general.economy.shroud = Some(false);
+        let gun = rules.sim.weapons.get_mut("Gun").unwrap();
+        gun.range = Some(Decimal("2".into()));
+        let secondary = WeaponType {
+            range: Some(Decimal("-8388607".into())),
+            projectile: Some("Sky".into()),
+            ..gun.clone()
+        };
+        rules.sim.weapons.insert("Secondary".into(), secondary);
+        rules.sim.projectiles.insert(
+            "Sky".into(),
+            ProjectileType {
+                aa: Some(true),
+                ag: Some(false),
+                ..Default::default()
+            },
+        );
+        let unit = rules.sim.vehicles.get_mut("GUNNER").unwrap();
+        unit.secondary = Some("Secondary".into());
+        unit.combat.air_range_bonus = Some(Decimal("-2".into()));
+        let mut w = testkit::game_with(&rules, 32, 1);
+        let home = CellXY::new(32, 32);
+        let a = spawn(&mut w, Kind::Vehicle, "GUNNER", 0, home, 0);
+        let air = spawn(&mut w, Kind::Vehicle, "GUNNER", 1, CellXY::new(40, 32), 0);
+        let ground = spawn(&mut w, Kind::Vehicle, "GUNNER", 1, CellXY::new(33, 32), 0);
+        let o = w.obj_mut(air).unwrap();
+        o.pos.z = 300;
+        o.health = 1;
+        let mut targets = contacts(&Script::new(HouseId(0), crate::fixture::plan()), &w);
+        assert_eq!(targets.len(), 2);
+        for id in [air, ground] {
+            assert!(crate::reach::Reach::of(&w, a).may(&w, id));
+            assert!(glasnost_sim::approach::in_range(&w, a, Target::Object(id)));
+            assert!(can_attack(&w, a, id));
+        }
+        for _ in 0..2 {
+            assert_eq!(
+                local_target(
+                    &w,
+                    a,
+                    &targets,
+                    AiDifficulty::Normal,
+                    Opening::Infantry,
+                    home
+                ),
+                Some(air)
+            );
+            targets.reverse();
+        }
     }
 }

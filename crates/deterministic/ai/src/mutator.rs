@@ -145,19 +145,20 @@ fn made_value(w: &World) -> i64 {
 // nocite: design: perf (conservative spatial-filter bound)
 const BLAST_BIG: i64 = 1 << 24;
 
-/// Collects friendly live on-map objects matching `keep` across `owners`,
-/// reading from `TickRoster` when every owner is tracked there.
+/// Collects friendly live objects, using the original membership predicate
+/// when the roster cannot provide one disjoint slice per friendly house.
 fn friendly_objects<'w>(
     script: &Script,
     w: &'w World,
-    owners: &[HouseId],
+    friendly: impl Fn(HouseId) -> bool,
     mut keep: impl FnMut(&Object) -> bool,
 ) -> Vec<&'w Object> {
-    if let Some(roster) = script.tick_roster()
-        && owners.iter().all(|&h| roster.tracks(h))
-    {
+    if let Some(roster) = script.allied_roster(w) {
+        let house = script.house;
+        let me = &w.houses[usize::from(house.0)];
+        let allies = me.allies.iter().copied().filter(|&h| h != house);
         let mut out = Vec::new();
-        for &h in owners {
+        for h in std::iter::once(house).chain(allies) {
             if let Some(ids) = roster.own_slice(h) {
                 for &id in ids {
                     if let Some(o) = w.obj(id)
@@ -172,9 +173,7 @@ fn friendly_objects<'w>(
     }
     w.objects
         .values()
-        .filter(|o| {
-            o.on_map && o.health > 0 && o.owner.is_some_and(|h| owners.contains(&h)) && keep(o)
-        })
+        .filter(|o| o.on_map && o.health > 0 && o.owner.is_some_and(&friendly) && keep(o))
         .collect()
 }
 
@@ -196,9 +195,12 @@ fn best(script: &Script, w: &World) -> Option<(CellXY, i64, i64, usize)> {
     let m = &w.rules().superweapons.mutation;
     let explosion = m.explosion;
     let made = made_value(w);
-    let mut owners = vec![house];
-    owners.extend(me.allies.iter().copied().filter(|&h| h != house));
-    let friends = friendly_objects(script, w, &owners, |o| o.kind == Kind::Infantry);
+    let friends = friendly_objects(
+        script,
+        w,
+        |h| h == house || me.allied_with(h),
+        |o| o.kind == Kind::Infantry,
+    );
     let mut cands: Vec<CellXY> = enemies.iter().map(|o| o.pos.cell()).collect();
     cands.sort_by_key(|c| (c.y, c.x));
     cands.dedup();
@@ -249,8 +251,13 @@ fn best(script: &Script, w: &World) -> Option<(CellXY, i64, i64, usize)> {
         m.explosion_warhead
             .map_or(0, |h| glasnost_sim::combat::area::radii(w, h).0),
     );
-    let r2 = r.saturating_mul(r);
-    let can_prune = (0..=BLAST_BIG).contains(&r);
+    let r2 = r * r;
+    // The original squared-distance sum can wrap on extreme positions.
+    // In that case keep every point for the original predicate on both sides.
+    let can_prune = (0..=BLAST_BIG).contains(&r)
+        && enemies.iter().chain(&friends).all(|o| {
+            i64::from(o.pos.x).abs() <= BLAST_BIG && i64::from(o.pos.y).abs() <= BLAST_BIG
+        });
     let mut enemy_pts: Vec<(i64, i64, Layer, i64)> = enemies
         .iter()
         .map(|o| {
@@ -278,11 +285,18 @@ fn best(script: &Script, w: &World) -> Option<(CellXY, i64, i64, usize)> {
     friend_pts.sort_unstable_by_key(|&(x, y, _, _)| (x, y));
     let hit = crate::dominator::Hit::of(w, BLAST, m.explosion_warhead);
     let friendly_blast = hit.map(|_| {
-        let non_inf = friendly_objects(script, w, &owners, |o| {
-            o.kind != Kind::Terrain
-                && o.kind != Kind::Infantry
-                && !glasnost_sim::combat::weapon::in_air(w, o.id)
-        });
+        // The original blast-loss scan used list membership, even when
+        // a saved alliance list was not sorted for House::allied_with.
+        let non_inf = friendly_objects(
+            script,
+            w,
+            |h| h == house || me.allies.contains(&h),
+            |o| {
+                o.kind != Kind::Terrain
+                    && o.kind != Kind::Infantry
+                    && !glasnost_sim::combat::weapon::in_air(w, o.id)
+            },
+        );
         crate::dominator::BlastIndex::new(w, non_inf.into_iter())
     });
 
@@ -401,4 +415,84 @@ pub fn probe(
         any,
         best(&script, w).map(|(_, g, l, n)| (g, l, n)),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use glasnost_sim::testkit::{self, spawn};
+    use glasnost_sim::world::Pos;
+
+    fn explosion() -> (World, Script, CellXY) {
+        let mut r = crate::fixture_m7b::ruleset();
+        r.globals.quirks.table_root_distance = false;
+        r.sim.general.economy.shroud = Some(false);
+        let sw = &mut r.sim.general.superweapons;
+        sw.mutate_explosion = Some(true);
+        sw.mutate_explosion_warhead = Some("PSIONIC".into());
+        sw.anim_to_infantry = Some(Vec::new());
+        r.sim.warheads.get_mut("PSIONIC").unwrap().percent_at_max =
+            Some(glasnost_rules::sim::Decimal("1".into()));
+        let mut w = testkit::game_with(&r, 32, 1);
+        let c = CellXY::new(32, 32);
+        let s = Script::new(HouseId(0), crate::fixture::plan());
+        spawn(&mut w, Kind::Infantry, "MADMAN", 1, c, 0);
+        assert_eq!(made_value(&w), 0);
+        assert_eq!(mutate_cell(&s, &w), Some(c));
+        (w, s, c)
+    }
+
+    // spec: S-0611 claims 3–4 (infantry within reach), S-0209 Terms (allies)
+    #[test]
+    fn saved_allies_use_house_membership_and_count_each_infantry_once() {
+        let (mut w, s, c) = explosion();
+        spawn(&mut w, Kind::Infantry, "MADMAN", 1, c, 0);
+        let friend = spawn(&mut w, Kind::Infantry, "MADMAN", 0, c, 0);
+        let ally = HouseId(2);
+        w.houses.push(w.houses[0].clone());
+        w.obj_mut(friend).unwrap().owner = Some(ally);
+        let value = crate::dominator::value(&w, w.obj(friend).unwrap());
+        for allies in [
+            vec![s.house, ally],
+            vec![s.house, ally, ally],
+            vec![ally, s.house],
+        ] {
+            w.houses[0].allies = allies;
+            let expected = if w.houses[0].allied_with(ally) {
+                Some((c, 2 * value, value, 2))
+            } else {
+                Some((c, 3 * value, 0, 3))
+            };
+            assert_eq!(best(&s, &w), expected);
+            s.begin_think_with_roster(crate::scripted::TickRoster::new(&w));
+            assert_eq!(best(&s, &w), expected);
+            s.end_think();
+        }
+    }
+
+    // spec: S-0611 claim 3, S-0303 claim 7, S-0204 claim 5
+    #[test]
+    fn mutator_counts_friendly_damage_after_spatial_root_narrowing() {
+        let (mut w, s, c) = explosion();
+        let friend = spawn(&mut w, Kind::Vehicle, "GUNNER", 0, CellXY::new(24, 24), 0);
+        w.obj_mut(friend).unwrap().pos = Pos::new(1 << 24, 1 << 24, -i32::MAX);
+        let blast = crate::dominator::Blast::ground(&w, c);
+        let warhead = w.rules().superweapons.mutation.explosion_warhead;
+        assert!(glasnost_sim::combat::area::object_distance(&w, blast.at, friend) < 0);
+        let loss = crate::dominator::blast_value(&w, blast, BLAST, warhead, |o| o.id == friend);
+        assert!(loss > 0);
+        assert_eq!(mutate_cell(&s, &w), None);
+    }
+
+    // spec: S-0611 claim 3 and F1 (the explosion's reach).
+    // Only unchecked builds evaluate the original overflowing squared sum.
+    #[cfg(not(debug_assertions))]
+    #[test]
+    fn mutator_keeps_wrapping_infantry_distances() {
+        let (mut w, s, c) = explosion();
+        let friend = spawn(&mut w, Kind::Infantry, "MADMAN", 0, CellXY::new(24, 24), 0);
+        w.obj_mut(friend).unwrap().pos = Pos::new(i32::MIN, i32::MIN, 0);
+        assert!(Reach::of(&w, c).holds(w.obj(friend).unwrap()));
+        assert_eq!(mutate_cell(&s, &w), None);
+    }
 }
