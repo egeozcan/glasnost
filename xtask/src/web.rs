@@ -11,6 +11,8 @@ use crate::workspace;
 pub const PACKAGE: &str = "glasnost-platform-web";
 const WASM_NAME: &str = "glasnost_platform_web.wasm";
 pub const TARGET: &str = "wasm32-unknown-unknown";
+/// Cargo profile used for release wasm builds (`Cargo.toml`).
+pub const RELEASE_PROFILE: &str = "wasm-release";
 /// What `wasm-bindgen` makes of [`WASM_NAME`].
 pub const JS_NAME: &str = "glasnost_platform_web.js";
 pub const BOUND_WASM_NAME: &str = "glasnost_platform_web_bg.wasm";
@@ -61,8 +63,58 @@ pub fn target_dir(root: &Path) -> PathBuf {
     std::env::var_os("CARGO_TARGET_DIR").map_or_else(|| root.join("target"), |d| root.join(d))
 }
 
-/// Builds the demo. Returns the output directory.
-pub fn build(release: bool) -> Result<PathBuf, String> {
+/// Arguments passed to `wasm-bindgen` for a debug or release build.
+/// Release builds strip the debug `name` and telemetry `producers` custom
+/// sections; debug builds keep them for stack traces.
+fn wasm_bindgen_args(release: bool) -> Vec<&'static str> {
+    let mut args = vec!["--target", "web", "--no-typescript"];
+    if release {
+        args.extend(["--remove-name-section", "--remove-producers-section"]);
+    }
+    args
+}
+
+/// Runs `wasm-opt -Os` on `wasm` when `wasm-opt` is installed on `PATH`.
+/// Skips silently when `wasm-opt` is not installed so CI and local setups
+/// without Binaryen still succeed.
+fn maybe_wasm_opt(wasm: &Path) -> Result<(), String> {
+    let opt = wasm.with_extension("wasm.opt");
+    let _ = std::fs::remove_file(&opt);
+    let mut cmd = Command::new("wasm-opt");
+    cmd.args([
+        "-Os",
+        "--enable-bulk-memory",
+        "--enable-mutable-globals",
+        "--enable-nontrapping-float-to-int",
+        "--enable-sign-ext",
+        "--enable-reference-types",
+        "--enable-multivalue",
+    ])
+    .arg(wasm)
+    .arg("-o")
+    .arg(&opt);
+    let status = match cmd.status() {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(format!("{cmd:?}: {e}")),
+    };
+    if !status.success() {
+        let _ = std::fs::remove_file(&opt);
+        return Err(format!("{cmd:?} failed with {status}"));
+    }
+    std::fs::rename(&opt, wasm).map_err(|e| {
+        let _ = std::fs::remove_file(&opt);
+        format!("replace {}: {e}", wasm.display())
+    })
+}
+
+/// Builds the wasm client (`glasnost-platform-web`) into `out`, returning the
+/// Cargo profile name used (`wasm-release` or `debug`).
+///
+/// With `viewer == false` (the hosted site), `glasnost-platform-web` is built
+/// with `--no-default-features --features start` so `egui`, `egui-wgpu` and
+/// the viewer's font stay out of the bundle.
+pub fn build_client(release: bool, viewer: bool, out: &Path) -> Result<&'static str, String> {
     let root = workspace::root();
     let version = locked_wasm_bindgen(&root)?;
     check_cli(&version)?;
@@ -73,21 +125,35 @@ pub fn build(release: bool) -> Result<PathBuf, String> {
         .current_dir(&root)
         .args(["build", "--package", PACKAGE, "--target", TARGET]);
     if release {
-        build.arg("--release");
+        build.args(["--profile", RELEASE_PROFILE]);
+    }
+    if !viewer {
+        build.args(["--no-default-features", "--features", "start"]);
     }
     run_cmd(&mut build)?;
 
-    let profile = if release { "release" } else { "debug" };
+    let profile = if release { RELEASE_PROFILE } else { "debug" };
     let wasm = target_dir(&root).join(TARGET).join(profile).join(WASM_NAME);
-    let out = root.join("dist/web");
-    let _ = std::fs::remove_dir_all(&out);
-    std::fs::create_dir_all(&out).map_err(|e| e.to_string())?;
+    let _ = std::fs::remove_dir_all(out);
+    std::fs::create_dir_all(out).map_err(|e| e.to_string())?;
     run_cmd(
         Command::new("wasm-bindgen")
-            .args(["--target", "web", "--no-typescript", "--out-dir"])
-            .arg(&out)
+            .args(wasm_bindgen_args(release))
+            .arg("--out-dir")
+            .arg(out)
             .arg(&wasm),
     )?;
+    if release {
+        maybe_wasm_opt(&out.join(BOUND_WASM_NAME))?;
+    }
+    Ok(profile)
+}
+
+/// Builds the demo and viewer into `dist/web`. Returns the output directory.
+pub fn build(release: bool) -> Result<PathBuf, String> {
+    let root = workspace::root();
+    let out = root.join("dist/web");
+    let profile = build_client(release, true, &out)?;
     for entry in std::fs::read_dir(root.join("web")).map_err(|e| format!("web/: {e}"))? {
         let path = entry.map_err(|e| e.to_string())?.path();
         if path.is_file() {
@@ -192,4 +258,20 @@ fn respond(dir: &Path, mut stream: TcpStream) -> std::io::Result<()> {
         stream.write_all(&body)?;
     }
     stream.flush()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn release_strips_name_and_producers_sections_while_debug_keeps_them() {
+        let release = wasm_bindgen_args(true);
+        assert!(release.contains(&"--remove-name-section"));
+        assert!(release.contains(&"--remove-producers-section"));
+
+        let debug = wasm_bindgen_args(false);
+        assert!(!debug.contains(&"--remove-name-section"));
+        assert!(!debug.contains(&"--remove-producers-section"));
+    }
 }
