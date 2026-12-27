@@ -994,37 +994,55 @@ fn factory_condition_in(w: &World, house: HouseId, t: TypeRef, p: Option<&Presen
         .any(|b| b.owner == Some(house) && could_make(w, b, t))
 }
 
-/// Whether building `b` is a qualifying factory for types of `kind`
-/// (S-0407 Terms), whoever owns it.
-fn qualifies(w: &World, b: &Object, kind: Kind) -> bool {
-    b.kind == Kind::Building
-        && b.on_map
-        && b.health > 0
-        && !b.econ.building.switched_off
-        && !being_sold(b)
-        && !queued_to_be_sold(b)
-        && w.rules()
-            .buildings
-            .get(b.type_index as usize)
-            .and_then(|x| x.factory)
-            .is_some_and(|f| f.kind() == kind)
+/// Number of factory kinds (`FactoryKind`: infantry, vehicle, aircraft, building).
+// nocite: design: perf (four FactoryKind variants)
+const FACTORY_KIND_COUNT: usize = 4;
+
+/// The kind building `b` qualifies as a factory for (S-0407 Terms), if any,
+/// whoever owns it.
+fn qualifies_any_kind(w: &World, b: &Object) -> Option<Kind> {
+    if b.kind != Kind::Building
+        || !b.on_map
+        || b.health <= 0
+        || b.econ.building.switched_off
+        || being_sold(b)
+        || queued_to_be_sold(b)
+    {
+        return None;
+    }
+    w.rules()
+        .buildings
+        .get(b.type_index as usize)
+        .and_then(|x| x.factory)
+        .map(|f| f.kind())
 }
 
-/// The admission rank of a kind at a recheck (S-0407 claim 17): the place
-/// in the house's acquisition order of its earliest still-owned qualifying
-/// factory of that kind; none gives the last rank.
-fn admission_rank(w: &World, house: HouseId, kind: Kind) -> usize {
+/// The admission ranks of all kinds at a recheck (S-0407 claim 17): for
+/// each kind, the place in the house's acquisition order of its earliest
+/// still-owned qualifying factory of that kind; none gives [`usize::MAX`].
+fn admission_ranks(w: &World, house: HouseId) -> [usize; KIND_COUNT] {
+    let mut ranks = [usize::MAX; KIND_COUNT];
     let Some(h) = w.houses.get(usize::from(house.0)) else {
-        return usize::MAX;
+        return ranks;
     };
-    h.econ
-        .acquired
-        .iter()
-        .position(|&id| {
-            w.obj(id)
-                .is_some_and(|b| b.owner == Some(house) && qualifies(w, b, kind))
-        })
-        .unwrap_or(usize::MAX)
+    let mut found: usize = 0;
+    for (pos, &id) in h.econ.acquired.iter().enumerate() {
+        let Some(b) = w.obj(id) else { continue };
+        if b.owner != Some(house) {
+            continue;
+        }
+        if let Some(kind) = qualifies_any_kind(w, b) {
+            let slot = &mut ranks[kind_index(kind)];
+            if *slot == usize::MAX {
+                *slot = pos;
+                found += 1;
+                if found == FACTORY_KIND_COUNT {
+                    break;
+                }
+            }
+        }
+    }
+    ranks
 }
 
 /// Items per sidebar tab (S-0004 claim 11 and Constants). The simulation
@@ -1061,13 +1079,6 @@ pub fn recheck(w: &mut World, house: HouseId) -> Vec<TypeRef> {
     // Nothing below changes the world before the admissions: one walk
     // serves every type's present/owned counts, lab test and factories.
     let presence = Presence::of(w, house);
-    let ranks = [
-        admission_rank(w, house, Kind::Infantry),
-        admission_rank(w, house, Kind::Vehicle),
-        admission_rank(w, house, Kind::Aircraft),
-        admission_rank(w, house, Kind::Building),
-        admission_rank(w, house, Kind::Terrain),
-    ];
     for t in w.rules().econ.tech.all_types() {
         // spec: S-0407 claim 1 (a) (answer allowed or at limit)
         if answer_in(w, house, t, true, Some(&presence)) == Answer::Refused {
@@ -1083,8 +1094,11 @@ pub fn recheck(w: &mut World, house: HouseId) -> Vec<TypeRef> {
             candidates.push(t);
         }
     }
-    // spec: S-0407 claim 17 and S-0411 claim 15 (admission order: kinds in the acquisition order of their earliest still-owned qualifying factory, then increasing registration index)
-    candidates.sort_by_key(|t| (ranks[kind_index(t.kind)], t.kind, t.index));
+    let ranks = (!candidates.is_empty()).then(|| admission_ranks(w, house));
+    if let Some(ranks) = ranks {
+        // spec: S-0407 claim 17 and S-0411 claim 15 (admission order: kinds in the acquisition order of their earliest still-owned qualifying factory, then increasing registration index)
+        candidates.sort_by_key(|t| (ranks[kind_index(t.kind)], t.kind, t.index));
+    }
     // spec: S-0411 claim 15 (capacity is judged before the removals of the recheck: every icon present at its start occupies a place; each tab of each player house separately)
     let mut used: Vec<usize> = h.econ.tech.icons.iter().map(Vec::len).collect();
     for t in candidates {
@@ -1133,7 +1147,9 @@ pub fn recheck(w: &mut World, house: HouseId) -> Vec<TypeRef> {
         .flatten();
     // spec: S-0407 claim 17 (new offers of one recheck: kinds in the acquisition order of their earliest still-owned qualifying factory, then increasing registration index)
     let mut fresh: Vec<TypeRef> = after.difference(&before).copied().collect();
-    fresh.sort_by_key(|t| (ranks[kind_index(t.kind)], t.kind, t.index));
+    if let Some(ranks) = ranks {
+        fresh.sort_by_key(|t| (ranks[kind_index(t.kind)], t.kind, t.index));
+    }
     let added: Vec<(Icon, IconKey)> = fresh
         .iter()
         .map(|&t| {

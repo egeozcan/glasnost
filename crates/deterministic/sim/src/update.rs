@@ -2,13 +2,10 @@
 
 use std::collections::BTreeMap;
 
-use serde::{Deserialize, Serialize};
+use serde::ser::SerializeStruct;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::world::ObjectId;
-
-/// Sentinel slot index in `pos_by_id` marking an object not in the update order.
-// nocite: design: perf (UpdateOrder absent-slot sentinel)
-const ABSENT: u32 = u32::MAX;
 
 /// Sentinel written into `order` for deferred removal during a turn pass,
 /// compacted away in [`UpdateOrder::end_pass`].
@@ -16,13 +13,18 @@ const ABSENT: u32 = u32::MAX;
 const TOMBSTONE: ObjectId = ObjectId(u32::MAX);
 
 /// Maximum `ObjectId` stored in the O(1) dense `pos_by_id` table; larger IDs
-/// fall back to `pos_overflow` so the derived index stays bounded (~4 MiB max).
-// nocite: design: perf (UpdateOrder dense index bound, 1 << 20 entries)
-const DENSE_LIMIT: u32 = 1 << 20;
+/// fall back to `pos_overflow` so the derived index stays bounded (4 MiB max).
+// nocite: design: perf (UpdateOrder dense index bound, 1 << 19 u64 entries = 4 MiB)
+const DENSE_LIMIT: u32 = 1 << 19;
+
+/// Bit shift placing the 32-bit generation tag in the upper half of each
+/// `pos_by_id` entry (`(gen << 32) | pos`).
+// nocite: design: perf (u64 bit layout: high 32 bits = generation, low 32 bits = slot index)
+const GEN_SHIFT: u32 = 32;
 
 /// The sequence in which objects take their turns, and the state of a turn
 /// pass in progress.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default)]
 pub struct UpdateOrder {
     /// Objects in play, in the order of entering play (S-0203 claim 3).
     pub order: Vec<ObjectId>,
@@ -34,37 +36,99 @@ pub struct UpdateOrder {
     skips: u32,
     /// A turn pass is running.
     in_pass: bool,
-    /// Derived O(1) index: `pos_by_id[id.0]` is the slot index in `order`, or [`ABSENT`].
-    #[serde(skip)]
-    pos_by_id: Vec<u32>,
+    /// Derived O(1) index: `pos_by_id[id.0]` packs `((gen as u64) << 32) | (pos as u64)`.
+    /// A tag of `0` or any tag `!= index_gen` means absent.
+    pos_by_id: Vec<u64>,
     /// Derived overflow index for IDs `>= DENSE_LIMIT`. Empty in normal play.
-    #[serde(skip)]
     pos_overflow: BTreeMap<ObjectId, u32>,
+    /// Active generation tag for `pos_by_id` (`0` = invalid/never activated).
+    index_gen: u32,
     /// Whether `pos_by_id`/`pos_overflow` is populated and synced with `order`.
-    #[serde(skip)]
     indexed: bool,
     /// Length of `order` when the index was last updated.
-    #[serde(skip)]
     indexed_len: usize,
     /// Number of [`TOMBSTONE`] slots currently in `order` during a turn pass.
-    #[serde(skip)]
     dead_count: usize,
     /// Whether `order` contains duplicate IDs (only possible if external code
     /// pushed duplicates into `pub order` between passes).
-    #[serde(skip)]
     has_dups: bool,
     /// Whether `order` holds a live entry equal to [`TOMBSTONE`] (`ObjectId(u32::MAX)`).
-    #[serde(skip)]
     has_max_id: bool,
+    /// Whether the active pass uses immediate `Vec::remove` instead of deferred
+    /// tombstones (active only when `has_dups || has_max_id` or `TOMBSTONE` is
+    /// touched mid-pass; never active in normal play).
+    immediate_mode: bool,
+}
+
+/// Wire representation matching the five serialized fields of [`UpdateOrder`].
+#[derive(Deserialize)]
+#[serde(rename = "UpdateOrder")]
+struct UpdateOrderRepr {
+    order: Vec<ObjectId>,
+    cur: Option<u32>,
+    cur_gone: bool,
+    skips: u32,
+    in_pass: bool,
+}
+
+impl Serialize for UpdateOrder {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        // nocite: design: serde wire format (UpdateOrder has 5 serialized fields)
+        let mut state = serializer.serialize_struct("UpdateOrder", 5)?;
+        if self.dead_count == 0 {
+            state.serialize_field("order", &self.order)?;
+            state.serialize_field("cur", &self.cur)?;
+        } else {
+            let mut live = Vec::with_capacity(self.order.len().saturating_sub(self.dead_count));
+            live.extend(self.live_iter());
+            let logical_cur = self.logical_cur();
+            state.serialize_field("order", &live)?;
+            state.serialize_field("cur", &logical_cur)?;
+        }
+        state.serialize_field("cur_gone", &self.cur_gone)?;
+        state.serialize_field("skips", &self.skips)?;
+        state.serialize_field("in_pass", &self.in_pass)?;
+        state.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for UpdateOrder {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let repr = UpdateOrderRepr::deserialize(deserializer)?;
+        let mut u = Self {
+            order: repr.order,
+            cur: repr.cur,
+            cur_gone: repr.cur_gone,
+            skips: repr.skips,
+            in_pass: repr.in_pass,
+            ..Self::default()
+        };
+        if u.in_pass {
+            u.rebuild_index();
+            u.immediate_mode = u.has_dups || u.has_max_id;
+        }
+        Ok(u)
+    }
 }
 
 impl PartialEq for UpdateOrder {
     fn eq(&self, other: &Self) -> bool {
-        self.order == other.order
-            && self.cur == other.cur
-            && self.cur_gone == other.cur_gone
-            && self.skips == other.skips
-            && self.in_pass == other.in_pass
+        if self.cur_gone != other.cur_gone
+            || self.skips != other.skips
+            || self.in_pass != other.in_pass
+        {
+            return false;
+        }
+        if self.dead_count == 0 && other.dead_count == 0 {
+            return self.cur == other.cur && self.order == other.order;
+        }
+        self.logical_cur() == other.logical_cur() && self.live_iter().eq(other.live_iter())
     }
 }
 
@@ -72,9 +136,34 @@ impl Eq for UpdateOrder {}
 
 impl UpdateOrder {
     #[inline]
+    fn live_iter(&self) -> impl Iterator<Item = ObjectId> + '_ {
+        let has_tombstones = self.dead_count > 0;
+        self.order
+            .iter()
+            .copied()
+            .filter(move |&id| !has_tombstones || id != TOMBSTONE)
+    }
+
+    #[inline]
+    fn logical_cur(&self) -> Option<u32> {
+        if self.dead_count == 0 {
+            return self.cur;
+        }
+        self.cur.map(|c| {
+            let end = (c as usize).min(self.order.len());
+            self.order[..end]
+                .iter()
+                .filter(|&&id| id != TOMBSTONE)
+                .count() as u32
+        })
+    }
+
+    #[inline]
     fn raw_pos(&self, id: ObjectId) -> Option<u32> {
-        if let Some(&p) = self.pos_by_id.get(id.0 as usize) {
-            return (p != ABSENT).then_some(p);
+        if id.0 < DENSE_LIMIT {
+            let entry = *self.pos_by_id.get(id.0 as usize)?;
+            let tag = (entry >> GEN_SHIFT) as u32;
+            return (tag == self.index_gen && tag != 0).then_some(entry as u32);
         }
         if !self.pos_overflow.is_empty() {
             return self.pos_overflow.get(&id).copied();
@@ -84,12 +173,13 @@ impl UpdateOrder {
 
     #[inline]
     fn set_pos(&mut self, id: ObjectId, pos: u32) {
+        debug_assert!(self.index_gen != 0);
         if id.0 < DENSE_LIMIT {
             let idx = id.0 as usize;
             if idx >= self.pos_by_id.len() {
-                self.pos_by_id.resize(idx + 1, ABSENT);
+                self.pos_by_id.resize(idx + 1, 0);
             }
-            self.pos_by_id[idx] = pos;
+            self.pos_by_id[idx] = (u64::from(self.index_gen) << GEN_SHIFT) | u64::from(pos);
         } else {
             self.pos_overflow.insert(id, pos);
         }
@@ -99,11 +189,60 @@ impl UpdateOrder {
     fn clear_pos(&mut self, id: ObjectId) {
         if id.0 < DENSE_LIMIT {
             if let Some(slot) = self.pos_by_id.get_mut(id.0 as usize) {
-                *slot = ABSENT;
+                *slot = 0;
             }
         } else {
             self.pos_overflow.remove(&id);
         }
+    }
+
+    /// Activates a clean empty derived index in O(1) by advancing the
+    /// generation tag (wrapping safely with a full clear only once every 2^32
+    /// resets) and clearing any overflow entries.
+    #[inline]
+    fn reset_index(&mut self) {
+        self.index_gen = self.index_gen.wrapping_add(1);
+        if self.index_gen == 0 {
+            self.pos_by_id.fill(0);
+            self.index_gen = 1;
+        }
+        self.pos_overflow.clear();
+        self.indexed = true;
+        self.indexed_len = 0;
+        self.has_dups = false;
+        self.has_max_id = false;
+    }
+
+    /// Appends `id` to `order` without updating the derived index.
+    #[inline]
+    fn append_raw(&mut self, id: ObjectId) {
+        self.order.push(id);
+        if id == TOMBSTONE {
+            self.has_max_id = true;
+        }
+    }
+
+    /// Appends `id` to `order` and records its slot in the active derived index.
+    #[inline]
+    fn append_indexed(&mut self, id: ObjectId) {
+        let slot = self.order.len() as u32;
+        self.append_raw(id);
+        self.set_pos(id, slot);
+        self.indexed_len = self.order.len();
+    }
+
+    /// Appends `id` during a running turn pass, switching to immediate mode and
+    /// compacting tombstones first if `id` collides with [`TOMBSTONE`].
+    #[inline]
+    fn append_in_pass(&mut self, id: ObjectId) {
+        debug_assert!(self.indexed);
+        if id == TOMBSTONE {
+            self.immediate_mode = true;
+            if self.dead_count > 0 {
+                self.compact_in_pass();
+            }
+        }
+        self.append_indexed(id);
     }
 
     /// Checks whether the derived index still matches `self.order` element-for-element.
@@ -121,14 +260,9 @@ impl UpdateOrder {
         true
     }
 
-    /// Rebuilds the derived O(1) index from `self.order`.
+    /// Rebuilds the derived O(1) index from `self.order` in O(live `order.len()`).
     fn rebuild_index(&mut self) {
-        self.pos_by_id.fill(ABSENT);
-        self.pos_overflow.clear();
-        self.has_dups = false;
-        if !self.in_pass {
-            self.has_max_id = false;
-        }
+        self.reset_index();
         for i in 0..self.order.len() {
             let id = self.order[i];
             if id == TOMBSTONE {
@@ -140,7 +274,6 @@ impl UpdateOrder {
                 self.set_pos(id, i as u32);
             }
         }
-        self.indexed = true;
         self.indexed_len = self.order.len();
     }
 
@@ -151,12 +284,9 @@ impl UpdateOrder {
         if self.dead_count == 0 {
             return;
         }
-        let mut new_cur = self.cur;
+        let new_cur = self.logical_cur();
         let mut write: usize = 0;
         for read in 0..self.order.len() {
-            if self.cur == Some(read as u32) {
-                new_cur = Some(write as u32);
-            }
             let id = self.order[read];
             if id == TOMBSTONE {
                 continue;
@@ -164,17 +294,15 @@ impl UpdateOrder {
             self.order[write] = id;
             write += 1;
         }
-        if self.cur == Some(self.order.len() as u32) {
-            new_cur = Some(write as u32);
-        }
         self.order.truncate(write);
         self.dead_count = 0;
         self.cur = new_cur;
         self.rebuild_index();
     }
 
-    /// Immediate `Vec::remove` fallback during a pass when [`TOMBSTONE`]
-    /// (`ObjectId(u32::MAX)`) is present as a real object ID.
+    /// Immediate `Vec::remove` fallback during a pass when `immediate_mode` is
+    /// active (duplicates or [`TOMBSTONE`] present as a real object ID).
+    // spec: S-0203 claims 3, 4 and 10
     fn leave_fallback_in_pass(&mut self, id: ObjectId, removal_skip: bool) {
         self.compact_in_pass();
         let p = match self.cur {
@@ -212,21 +340,25 @@ impl UpdateOrder {
             debug_assert!(self.indexed);
             return self.raw_pos(id).map(|p| p as usize);
         }
-        if self.indexed
-            && !self.has_dups
-            && self.indexed_len == self.order.len()
-            && let Some(p) = self.raw_pos(id)
-            && self.order.get(p as usize) == Some(&id)
-        {
-            return Some(p as usize);
-        }
         self.order.iter().position(|&o| o == id)
     }
 
     /// Whether an object is in play.
     #[inline]
     pub fn contains(&self, id: ObjectId) -> bool {
-        self.position(id).is_some()
+        if self.in_pass {
+            debug_assert!(self.indexed);
+            return self.raw_pos(id).is_some();
+        }
+        if self.indexed
+            && !self.has_dups
+            && self.indexed_len == self.order.len()
+            && let Some(p) = self.raw_pos(id)
+            && self.order.get(p as usize) == Some(&id)
+        {
+            return true;
+        }
+        self.order.contains(&id)
     }
 
     /// An object enters play: it goes to the end of the order (S-0203
@@ -238,44 +370,35 @@ impl UpdateOrder {
             if self.raw_pos(id).is_some() {
                 return;
             }
-            if id == TOMBSTONE && self.dead_count > 0 {
-                self.compact_in_pass();
-            }
-            let slot = self.order.len() as u32;
-            self.order.push(id);
-            if id == TOMBSTONE {
-                self.has_max_id = true;
-            }
-            self.set_pos(id, slot);
-            self.indexed_len = self.order.len();
+            self.append_in_pass(id);
             return;
         }
-        if !self.indexed {
-            if self.order.is_empty() {
-                self.indexed = true;
-                self.indexed_len = 0;
+        if self.order.is_empty() {
+            self.reset_index();
+            self.append_indexed(id);
+            return;
+        }
+        if self.indexed && self.indexed_len == self.order.len() {
+            if let Some(p) = self.raw_pos(id) {
+                if self.order.get(p as usize) == Some(&id) {
+                    return;
+                }
+                self.indexed = false;
             } else {
-                self.rebuild_index();
-            }
-        } else if self.indexed_len != self.order.len() {
-            self.rebuild_index();
-        }
-        if let Some(p) = self.raw_pos(id) {
-            if self.order.get(p as usize) == Some(&id) {
+                if self.order.contains(&id) {
+                    self.indexed = false;
+                    return;
+                }
+                self.append_indexed(id);
                 return;
             }
-            self.rebuild_index();
-            if self.raw_pos(id).is_some() {
-                return;
-            }
+        } else {
+            self.indexed = false;
         }
-        let slot = self.order.len() as u32;
-        self.order.push(id);
-        if id == TOMBSTONE {
-            self.has_max_id = true;
+        if self.order.contains(&id) {
+            return;
         }
-        self.set_pos(id, slot);
-        self.indexed_len = self.order.len();
+        self.append_raw(id);
     }
 
     /// An object with a number never used before enters play: as
@@ -284,33 +407,19 @@ impl UpdateOrder {
         debug_assert!(!self.contains(id));
         // spec: S-0203 claim 3 (appending)
         if self.in_pass {
-            debug_assert!(self.indexed);
-            if id == TOMBSTONE && self.dead_count > 0 {
-                self.compact_in_pass();
-            }
-            let slot = self.order.len() as u32;
-            self.order.push(id);
-            if id == TOMBSTONE {
-                self.has_max_id = true;
-            }
-            self.set_pos(id, slot);
-            self.indexed_len = self.order.len();
+            self.append_in_pass(id);
             return;
         }
-        let slot = self.order.len() as u32;
-        self.order.push(id);
-        if id == TOMBSTONE {
-            self.has_max_id = true;
+        if self.order.is_empty() {
+            self.reset_index();
+            self.append_indexed(id);
+            return;
         }
-        if self.indexed && self.indexed_len == slot as usize {
-            self.set_pos(id, slot);
-            self.indexed_len = self.order.len();
-        } else if !self.indexed && slot == 0 {
-            self.set_pos(id, 0);
-            self.indexed = true;
-            self.indexed_len = 1;
+        if self.indexed && self.indexed_len == self.order.len() {
+            self.append_indexed(id);
         } else {
             self.indexed = false;
+            self.append_raw(id);
         }
     }
 
@@ -325,26 +434,16 @@ impl UpdateOrder {
     pub fn leave(&mut self, id: ObjectId, removal_skip: bool) {
         if !self.in_pass {
             // spec: S-0203 claim 10 (a removal while the turn pass is not running costs nobody a turn)
-            let p = if self.indexed
-                && !self.has_dups
-                && self.indexed_len == self.order.len()
-                && let Some(pos) = self.raw_pos(id)
-                && self.order.get(pos as usize) == Some(&id)
-            {
-                pos as usize
-            } else {
-                let Some(pos) = self.order.iter().position(|&o| o == id) else {
-                    return;
-                };
-                pos
+            let Some(p) = self.order.iter().position(|&o| o == id) else {
+                return;
             };
             self.order.remove(p);
             self.indexed = false;
             return;
         }
         debug_assert!(self.indexed);
-        if self.has_max_id || id == TOMBSTONE {
-            self.has_max_id = true;
+        if self.immediate_mode || id == TOMBSTONE {
+            self.immediate_mode = true;
             self.leave_fallback_in_pass(id, removal_skip);
             return;
         }
@@ -356,26 +455,16 @@ impl UpdateOrder {
         let p = p_u32 as usize;
         self.order[p] = TOMBSTONE;
         self.dead_count += 1;
-        if self.has_dups {
-            let next = self.order[p + 1..]
-                .iter()
-                .position(|&x| x == id)
-                .map(|off| (p + 1 + off) as u32);
-            match next {
-                Some(np) => self.set_pos(id, np),
-                None => self.clear_pos(id),
-            }
-        } else {
-            self.clear_pos(id);
-        }
+        self.clear_pos(id);
         if let Some(cur) = self.cur {
             let cur_idx = cur as usize;
-            // spec: S-0203 claim 10 (a removal counts when the object is the current one or stands before it; once the current one has left, its slot is tombstoned so every object that stood after it has raw index > cur_idx and costs nobody a turn)
-            if p <= cur_idx {
+            // spec: S-0203 claim 10 (a removal counts when the object is the current one or stands before it; once the current one has left, any object that stood after it costs nobody a turn)
+            let current = p == cur_idx && !self.cur_gone;
+            if p < cur_idx || current {
                 if removal_skip {
                     self.skips += 1;
                 }
-                if p == cur_idx {
+                if current {
                     self.cur_gone = true;
                 }
             }
@@ -392,6 +481,7 @@ impl UpdateOrder {
         self.cur_gone = false;
         self.skips = 0;
         self.dead_count = 0;
+        self.immediate_mode = self.has_dups || self.has_max_id;
     }
 
     /// The next object to take its turn, applying the skips that the last
@@ -400,7 +490,7 @@ impl UpdateOrder {
     pub fn next_turn(&mut self) -> Option<ObjectId> {
         let mut i = match self.cur {
             None => 0,
-            Some(c) if self.has_max_id && self.cur_gone => c as usize,
+            Some(c) if self.cur_gone => c as usize,
             Some(c) => (c as usize) + 1,
         };
         // spec: S-0203 claim 10 (k counting removals make the k live objects directly after miss their turns)
@@ -409,7 +499,7 @@ impl UpdateOrder {
         self.cur_gone = false;
         while i < self.order.len() {
             let id = self.order[i];
-            if !self.has_max_id && id == TOMBSTONE {
+            if !self.immediate_mode && id == TOMBSTONE {
                 i += 1;
                 continue;
             }
@@ -436,26 +526,19 @@ impl UpdateOrder {
                 }
                 if write != read {
                     self.order[write] = id;
-                    if !self.has_dups || self.raw_pos(id) == Some(read as u32) {
-                        self.set_pos(id, write as u32);
-                    }
+                    self.set_pos(id, write as u32);
                 }
                 write += 1;
             }
             self.order.truncate(write);
             self.dead_count = 0;
             self.indexed_len = self.order.len();
-            if self.has_dups {
-                self.rebuild_index();
-            }
         }
         self.in_pass = false;
         self.cur = None;
         self.cur_gone = false;
         self.skips = 0;
-        if self.has_max_id {
-            self.has_max_id = self.order.contains(&TOMBSTONE);
-        }
+        self.immediate_mode = false;
     }
 
     /// Whether a turn pass is running.
@@ -470,6 +553,7 @@ impl UpdateOrder {
             && !self.cur_gone
             && self.skips == 0
             && self.dead_count == 0
+            && !self.immediate_mode
     }
 }
 
@@ -686,7 +770,9 @@ mod tests {
     }
 
     /// Reference implementation using immediate `Vec::remove` (the pre-tombstone semantics).
-    #[derive(Clone, Default)]
+    // spec: S-0203 claims 3, 4 and 10
+    #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename = "UpdateOrder")]
     struct RefOrder {
         order: Vec<ObjectId>,
         cur: Option<u32>,
@@ -790,8 +876,16 @@ mod tests {
                     let dup = fast.order[0];
                     fast.order.push(dup);
                     slow.order.push(dup);
+                } else if round % 11 == 2 && !fast.order.is_empty() {
+                    // Same-length in-place replacement in `pub order`.
+                    let idx = (next_u32() as usize) % fast.order.len();
+                    let replacement = pool[(next_u32() as usize) % pool.len()];
+                    fast.order[idx] = replacement;
+                    slow.order[idx] = replacement;
                 } else if round % 13 == 7 {
                     let bytes = postcard::to_allocvec(&fast).unwrap();
+                    let slow_bytes = postcard::to_allocvec(&slow).unwrap();
+                    assert_eq!(bytes, slow_bytes, "off-pass wire round {round} skip={skip}");
                     let decoded: UpdateOrder = postcard::from_bytes(&bytes).unwrap();
                     assert_eq!(decoded, fast);
                     assert_eq!(postcard::to_allocvec(&decoded).unwrap(), bytes);
@@ -813,11 +907,13 @@ mod tests {
 
                 fast.begin_pass();
                 slow.begin_pass();
+                let mut turn_idx: u32 = 0;
                 loop {
                     let f = fast.next_turn();
                     let s = slow.next_turn();
                     assert_eq!(f, s, "round {round} skip={skip}");
                     let Some(cur_id) = f else { break };
+                    turn_idx += 1;
 
                     // Verify relative position ordering matches slow model for live objects.
                     for &a in &pool {
@@ -851,15 +947,402 @@ mod tests {
                             slow.enter(target);
                         }
                     }
+
+                    // Verify mid-pass postcard serialization parity with RefOrder, and
+                    // occasionally continue the pass from a deserialized mid-pass copy.
+                    let fast_bytes = postcard::to_allocvec(&fast).unwrap();
+                    let slow_bytes = postcard::to_allocvec(&slow).unwrap();
+                    assert_eq!(
+                        fast_bytes, slow_bytes,
+                        "mid-pass wire round {round} turn {turn_idx} skip={skip}"
+                    );
+                    if (round + turn_idx).is_multiple_of(7) {
+                        let decoded: UpdateOrder = postcard::from_bytes(&fast_bytes).unwrap();
+                        assert_eq!(decoded, fast);
+                        assert_eq!(postcard::to_allocvec(&decoded).unwrap(), fast_bytes);
+                        fast = decoded;
+                    }
                 }
+                assert_eq!(
+                    postcard::to_allocvec(&fast).unwrap(),
+                    postcard::to_allocvec(&slow).unwrap(),
+                    "end-of-turns wire round {round} skip={skip}"
+                );
                 fast.end_pass();
                 slow.end_pass();
                 assert_eq!(
                     fast.order, slow.order,
                     "post-pass round {round} skip={skip}"
                 );
+                assert_eq!(
+                    postcard::to_allocvec(&fast).unwrap(),
+                    postcard::to_allocvec(&slow).unwrap(),
+                    "post-pass wire round {round} skip={skip}"
+                );
                 assert!(fast.is_consistent());
             }
         }
+    }
+
+    // spec: S-0203 claims 3, 4 and 10 (emptying the order must clear stale index positions for dense and overflow IDs)
+    #[test]
+    fn stale_positions_cleared_after_emptying_order() {
+        // Exact R1-1 repro with `enter`.
+        let mut u = UpdateOrder::default();
+        u.enter(ObjectId(1));
+        u.leave(ObjectId(1), false);
+        u.enter(ObjectId(2));
+        u.begin_pass();
+        assert_eq!(u.next_turn(), Some(ObjectId(2)));
+        u.enter(ObjectId(1));
+        assert_eq!(u.next_turn(), Some(ObjectId(1)));
+        assert_eq!(u.next_turn(), None);
+        u.end_pass();
+        assert_eq!(u.order, vec![ObjectId(2), ObjectId(1)]);
+
+        // Exact R1-1 repro with `enter_new`.
+        let mut u = UpdateOrder::default();
+        u.enter_new(ObjectId(1));
+        u.leave(ObjectId(1), false);
+        u.enter_new(ObjectId(2));
+        u.begin_pass();
+        assert_eq!(u.next_turn(), Some(ObjectId(2)));
+        u.enter_new(ObjectId(1));
+        assert_eq!(u.next_turn(), Some(ObjectId(1)));
+        assert_eq!(u.next_turn(), None);
+        u.end_pass();
+        assert_eq!(u.order, vec![ObjectId(2), ObjectId(1)]);
+
+        // Overflow IDs (>= DENSE_LIMIT) for both `enter` and `enter_new`.
+        let hi_a = ObjectId(DENSE_LIMIT + 10);
+        let hi_b = ObjectId(DENSE_LIMIT + 20);
+        for use_new in [false, true] {
+            let mut u = UpdateOrder::default();
+            if use_new {
+                u.enter_new(hi_a);
+                u.leave(hi_a, false);
+                u.enter_new(hi_b);
+            } else {
+                u.enter(hi_a);
+                u.leave(hi_a, false);
+                u.enter(hi_b);
+            }
+            u.begin_pass();
+            assert_eq!(u.next_turn(), Some(hi_b));
+            if use_new {
+                u.enter_new(hi_a);
+            } else {
+                u.enter(hi_a);
+            }
+            assert_eq!(u.next_turn(), Some(hi_a));
+            assert_eq!(u.next_turn(), None);
+            u.end_pass();
+            assert_eq!(u.order, vec![hi_b, hi_a]);
+        }
+
+        // Stale removal must not panic OOB (both dense and overflow IDs).
+        for ids in [
+            [
+                ObjectId(1),
+                ObjectId(2),
+                ObjectId(3),
+                ObjectId(4),
+                ObjectId(5),
+            ],
+            [
+                ObjectId(DENSE_LIMIT + 1),
+                ObjectId(DENSE_LIMIT + 2),
+                ObjectId(DENSE_LIMIT + 3),
+                ObjectId(DENSE_LIMIT + 4),
+                ObjectId(DENSE_LIMIT + 5),
+            ],
+        ] {
+            let mut u = UpdateOrder::default();
+            for &id in &ids[..4] {
+                u.enter(id);
+            }
+            for &id in &ids[..4] {
+                u.leave(id, false);
+            }
+            u.enter(ids[4]);
+            u.begin_pass();
+            assert_eq!(u.next_turn(), Some(ids[4]));
+            // Stale ID previously at slot 3 (> order.len() == 1): must be a no-op.
+            u.leave(ids[3], true);
+            assert!(!u.contains(ids[3]));
+            assert!(u.contains(ids[4]));
+            assert_eq!(u.next_turn(), None);
+            u.end_pass();
+            assert_eq!(u.order, vec![ids[4]]);
+        }
+
+        // Postcard round-trip continuation after emptying and starting a pass.
+        let mut u = UpdateOrder::default();
+        u.enter(ObjectId(1));
+        u.leave(ObjectId(1), false);
+        u.enter(ObjectId(2));
+        u.begin_pass();
+        assert_eq!(u.next_turn(), Some(ObjectId(2)));
+        let bytes = postcard::to_allocvec(&u).unwrap();
+        let mut decoded: UpdateOrder = postcard::from_bytes(&bytes).unwrap();
+        assert_eq!(decoded, u);
+        decoded.enter(ObjectId(1));
+        assert_eq!(decoded.next_turn(), Some(ObjectId(1)));
+        assert_eq!(decoded.next_turn(), None);
+        decoded.end_pass();
+        assert_eq!(decoded.order, vec![ObjectId(2), ObjectId(1)]);
+        assert!(decoded.is_consistent());
+    }
+
+    // spec: S-0203 claim 3 (same-length edits to `pub order` off-pass must not duplicate or misplace entries)
+    #[test]
+    fn same_length_pub_order_edits_off_pass() {
+        // Cached miss after same-length replacement must not duplicate.
+        let mut u = UpdateOrder::default();
+        u.enter(ObjectId(1));
+        u.order[0] = ObjectId(2);
+        u.enter(ObjectId(2));
+        assert_eq!(u.order, vec![ObjectId(2)]);
+
+        // Cached hit pointing to replaced slot must still append the displaced ID.
+        let mut u = UpdateOrder::default();
+        u.enter(ObjectId(1));
+        u.order[0] = ObjectId(2);
+        u.enter(ObjectId(1));
+        assert_eq!(u.order, vec![ObjectId(2), ObjectId(1)]);
+
+        // Swapped entries must not duplicate on re-enter.
+        let mut u = UpdateOrder::default();
+        u.enter(ObjectId(1));
+        u.enter(ObjectId(2));
+        u.order.swap(0, 1);
+        u.enter(ObjectId(1));
+        u.enter(ObjectId(2));
+        assert_eq!(u.order, vec![ObjectId(2), ObjectId(1)]);
+
+        // Same-length edit introducing a duplicate, followed by off-pass leave removes first occurrence.
+        let mut u = UpdateOrder::default();
+        u.enter(ObjectId(1));
+        u.enter(ObjectId(3));
+        u.enter(ObjectId(2));
+        u.order[0] = ObjectId(2);
+        u.leave(ObjectId(2), false);
+        assert_eq!(u.order, vec![ObjectId(3), ObjectId(2)]);
+    }
+
+    // spec: S-0203 claims 3, 4 and 10 (duplicate current-occurrence removal matches immediate Vec::remove)
+    #[test]
+    fn duplicate_current_occurrence_removal() {
+        for skip in [true, false] {
+            // [1, 2, 1] removing 1 on the second 1 -> [1, 2].
+            let mut fast = UpdateOrder::default();
+            let mut slow = RefOrder::default();
+            for id in [1, 2, 1] {
+                fast.order.push(ObjectId(id));
+                slow.order.push(ObjectId(id));
+            }
+            fast.begin_pass();
+            slow.begin_pass();
+            let mut seen = Vec::new();
+            while let Some(id) = fast.next_turn() {
+                assert_eq!(Some(id), slow.next_turn());
+                seen.push(id);
+                if seen.len() == 3 {
+                    fast.leave(ObjectId(1), skip);
+                    slow.leave(ObjectId(1), skip);
+                }
+            }
+            assert_eq!(slow.next_turn(), None);
+            fast.end_pass();
+            slow.end_pass();
+            assert_eq!(seen, vec![ObjectId(1), ObjectId(2), ObjectId(1)]);
+            assert_eq!(fast.order, vec![ObjectId(1), ObjectId(2)]);
+            assert_eq!(fast.order, slow.order);
+
+            // [1, 2, 1, 3, 4] removing 1 on the second 1 -> [1, 2, 3, 4] and skips 3 iff skip == true.
+            let mut fast = UpdateOrder::default();
+            let mut slow = RefOrder::default();
+            for id in [1, 2, 1, 3, 4] {
+                fast.order.push(ObjectId(id));
+                slow.order.push(ObjectId(id));
+            }
+            fast.begin_pass();
+            slow.begin_pass();
+            let mut seen = Vec::new();
+            while let Some(id) = fast.next_turn() {
+                assert_eq!(Some(id), slow.next_turn());
+                seen.push(id);
+                if seen.len() == 3 {
+                    fast.leave(ObjectId(1), skip);
+                    slow.leave(ObjectId(1), skip);
+                }
+            }
+            assert_eq!(slow.next_turn(), None);
+            fast.end_pass();
+            slow.end_pass();
+            assert_eq!(
+                fast.order,
+                vec![ObjectId(1), ObjectId(2), ObjectId(3), ObjectId(4)]
+            );
+            assert_eq!(fast.order, slow.order);
+            let expected_seen = if skip {
+                vec![ObjectId(1), ObjectId(2), ObjectId(1), ObjectId(4)]
+            } else {
+                vec![
+                    ObjectId(1),
+                    ObjectId(2),
+                    ObjectId(1),
+                    ObjectId(3),
+                    ObjectId(4),
+                ]
+            };
+            assert_eq!(seen, expected_seen);
+        }
+    }
+
+    // spec: S-0203 claim 10 (mid-pass serialization matches canonical live order and logical cursor)
+    #[test]
+    fn mid_pass_postcard_matches_reference_order() {
+        let scenarios: &[(&str, ObjectId, &[ObjectId])] = &[
+            ("before_cur", ObjectId(4), &[ObjectId(1), ObjectId(2)]),
+            ("at_cur", ObjectId(3), &[ObjectId(3)]),
+            ("after_cur", ObjectId(2), &[ObjectId(4), ObjectId(5)]),
+            (
+                "at_cur_then_before",
+                ObjectId(3),
+                &[ObjectId(3), ObjectId(1)],
+            ),
+            (
+                "at_cur_then_after",
+                ObjectId(2),
+                &[ObjectId(2), ObjectId(3)],
+            ),
+            (
+                "before_and_after_and_at_cur",
+                ObjectId(3),
+                &[ObjectId(1), ObjectId(5), ObjectId(3)],
+            ),
+        ];
+
+        for skip in [true, false] {
+            for &(label, trigger, removals) in scenarios {
+                let mut fast = UpdateOrder::default();
+                let mut slow = RefOrder::default();
+                for id in 1..=6 {
+                    fast.enter(ObjectId(id));
+                    slow.enter(ObjectId(id));
+                }
+                fast.begin_pass();
+                slow.begin_pass();
+
+                let mut slow_turns = Vec::new();
+                let mut snapshots: Vec<(UpdateOrder, Vec<ObjectId>, &[ObjectId])> = Vec::new();
+
+                while let Some(id) = fast.next_turn() {
+                    let sid = slow.next_turn();
+                    assert_eq!(Some(id), sid, "{label} skip={skip}");
+                    slow_turns.push(id);
+
+                    if id == trigger {
+                        for (idx, &rem) in removals.iter().enumerate() {
+                            fast.leave(rem, skip);
+                            slow.leave(rem, skip);
+                            let fast_bytes = postcard::to_allocvec(&fast).unwrap();
+                            let slow_bytes = postcard::to_allocvec(&slow).unwrap();
+                            assert_eq!(
+                                fast_bytes, slow_bytes,
+                                "{label} skip={skip} after leave {rem:?}"
+                            );
+                            let decoded: UpdateOrder = postcard::from_bytes(&fast_bytes).unwrap();
+                            assert_eq!(decoded, fast, "{label} skip={skip} decoded eq");
+                            assert_eq!(postcard::to_allocvec(&decoded).unwrap(), fast_bytes);
+                            snapshots.push((decoded, slow_turns.clone(), &removals[idx + 1..]));
+                        }
+                    }
+                }
+                assert_eq!(slow.next_turn(), None, "{label} skip={skip}");
+                assert_eq!(
+                    postcard::to_allocvec(&fast).unwrap(),
+                    postcard::to_allocvec(&slow).unwrap(),
+                    "{label} skip={skip} end-of-turns"
+                );
+                fast.end_pass();
+                slow.end_pass();
+                assert_eq!(fast.order, slow.order, "{label} skip={skip}");
+                assert_eq!(
+                    postcard::to_allocvec(&fast).unwrap(),
+                    postcard::to_allocvec(&slow).unwrap(),
+                    "{label} skip={skip} post-pass"
+                );
+
+                // Resume from every mid-pass snapshot (including applying remaining same-turn removals).
+                for (mut resumed, mut resumed_turns, rest_removals) in snapshots {
+                    for &rem in rest_removals {
+                        resumed.leave(rem, skip);
+                    }
+                    while let Some(id) = resumed.next_turn() {
+                        resumed_turns.push(id);
+                    }
+                    resumed.end_pass();
+                    assert_eq!(
+                        resumed_turns, slow_turns,
+                        "{label} skip={skip} resumed turns"
+                    );
+                    assert_eq!(
+                        resumed.order, slow.order,
+                        "{label} skip={skip} resumed order"
+                    );
+                    assert!(resumed.is_consistent());
+                }
+            }
+        }
+    }
+
+    // spec: S-0203 claims 3 and 10 (generation-stamped rebuild stays O(live len) after high-watermark IDs and wraps safely)
+    #[test]
+    fn sparse_high_watermark_off_pass_churn() {
+        let high = ObjectId(1 << 18);
+        assert!(high.0 < DENSE_LIMIT);
+        let mut u = UpdateOrder::default();
+        u.enter(high);
+        assert!(u.pos_by_id.len() > high.0 as usize);
+        u.leave(high, false);
+
+        let gen_before = u.index_gen;
+        for round in 0..2_000u32 {
+            let a = ObjectId(1 + (round % 4));
+            let b = ObjectId(10 + (round % 4));
+            u.enter(a);
+            u.enter(b);
+            u.leave(a, false);
+            u.begin_pass();
+            assert_eq!(u.next_turn(), Some(b));
+            assert!(!u.contains(high));
+            assert!(!u.contains(a));
+            assert!(u.contains(b));
+            assert_eq!(u.next_turn(), None);
+            u.end_pass();
+            u.leave(b, false);
+        }
+        assert!(u.index_gen > gen_before);
+        assert!(u.order.is_empty());
+        assert!(u.is_consistent());
+
+        // Generation wrap-around clears stale dense entries so tag 1 cannot collide with earlier tag 1.
+        let mut u = UpdateOrder::default();
+        u.enter(ObjectId(1));
+        assert_eq!(u.index_gen, 1);
+        u.index_gen = u32::MAX;
+        u.leave(ObjectId(1), false);
+        u.enter(ObjectId(2));
+        assert_eq!(u.index_gen, 1);
+        u.begin_pass();
+        assert_eq!(u.next_turn(), Some(ObjectId(2)));
+        assert!(!u.contains(ObjectId(1)));
+        u.enter(ObjectId(1));
+        assert_eq!(u.next_turn(), Some(ObjectId(1)));
+        assert_eq!(u.next_turn(), None);
+        u.end_pass();
+        assert_eq!(u.order, vec![ObjectId(2), ObjectId(1)]);
     }
 }

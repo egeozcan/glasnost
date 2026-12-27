@@ -3492,6 +3492,10 @@ pub fn pad_search(w: &mut World, id: ObjectId) -> Option<ObjectId> {
 pub(crate) fn record_heading(w: &mut World, id: ObjectId, k: Option<ObjectId>) {
     if let Some(a) = st_mut(w, id) {
         a.heading_pad = k;
+        if k.is_some() {
+            // A heading-pad reference now exists (#402, `crate::census`).
+            crate::census::forget(w);
+        }
     }
 }
 
@@ -3499,9 +3503,8 @@ pub(crate) fn record_heading(w: &mut World, id: ObjectId, k: Option<ObjectId>) {
 /// aircraft that recorded it as the pad it was last heading for is left
 /// with no pad recorded.
 pub(crate) fn heading_pad_gone(w: &mut World, k: ObjectId) {
-    // No object of the aircraft kind anywhere: only aircraft record a
-    // heading pad (#402).
-    if crate::census::none(w, crate::census::Held::Aircraft) {
+    // No object records a heading pad anywhere (#402).
+    if crate::census::none(w, crate::census::Held::HeadingPad) {
         return;
     }
     for o in w.objects.values_mut() {

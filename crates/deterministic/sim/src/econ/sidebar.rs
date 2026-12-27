@@ -12,7 +12,7 @@ use super::production::{self, Hold, Item, LineKind};
 use super::tech::{self, Answer};
 use crate::orders::Order;
 use crate::rules::Kind;
-use crate::world::{HouseId, World};
+use crate::world::{HouseId, ObjectId, World};
 
 /// A mouse button on a build icon.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -66,15 +66,19 @@ fn any_factory(w: &World, house: HouseId, t: TypeRef) -> bool {
             // spec: S-0411 Edge cases (quirks.done_aircraft_click_cancels: an aircraft counts only buildings with a free dock)
             && (!docks || production::dock_free(w, b.id))
     };
-    if w.houses.get(usize::from(house.0)).is_some_and(|h| {
-        h.econ
-            .acquired
-            .iter()
-            .any(|&id| w.obj(id).is_some_and(matches))
-    }) {
+    let acquired: &[ObjectId] = w
+        .houses
+        .get(usize::from(house.0))
+        .map_or(&[], |h| h.econ.acquired.as_slice());
+    if acquired.iter().any(|&id| w.obj(id).is_some_and(matches)) {
         return true;
     }
-    w.objects.values().any(matches)
+    w.objects.values().any(|b| {
+        b.kind == Kind::Building
+            && b.owner == Some(house)
+            && !acquired.contains(&b.id)
+            && matches(b)
+    })
 }
 
 /// The order a click on the icon of type `t` gives (claims 4 and 5). The
@@ -286,16 +290,23 @@ pub fn darkened(w: &World, house: HouseId, t: TypeRef) -> bool {
     let switched_on = |b: &crate::world::Object| {
         b.owner == Some(house) && !b.econ.building.switched_off && tech::could_make(w, b, t)
     };
-    if w.houses.get(usize::from(house.0)).is_some_and(|h| {
-        h.econ
-            .acquired
-            .iter()
-            .any(|&id| w.obj(id).is_some_and(switched_on))
-    }) {
+    let acquired: &[ObjectId] = w
+        .houses
+        .get(usize::from(house.0))
+        .map_or(&[], |h| h.econ.acquired.as_slice());
+    if acquired
+        .iter()
+        .any(|&id| w.obj(id).is_some_and(switched_on))
+    {
         return false;
     }
     // spec: S-0411 claim 3 (no switched-on factory building could make the type with the full tech-tree condition left out, the build-limit test already checked above)
-    !w.objects.values().any(switched_on)
+    !w.objects.values().any(|b| {
+        b.kind == Kind::Building
+            && b.owner == Some(house)
+            && !acquired.contains(&b.id)
+            && switched_on(b)
+    })
 }
 
 /// The house's icons (claim 2): its taken-up set, the types offered at the

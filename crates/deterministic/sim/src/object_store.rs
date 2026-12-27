@@ -33,9 +33,16 @@ const COMPACT_MIN_SLOTS: usize = 256;
 // nocite: design: perf (ObjectStore compaction load factor)
 const COMPACT_RATIO: usize = 2;
 
-/// Maximum entries pre-allocated from an untrusted `Deserialize` size hint.
-// nocite: design: input validation (caps pre-allocation from untrusted save headers)
-const MAX_PREALLOC: usize = 1 << 16;
+/// Maximum bytes speculatively pre-allocated from an untrusted size hint
+/// (1 MiB).
+// nocite: design: input validation (caps speculative pre-allocation from untrusted save headers)
+const MAX_PREALLOC_BYTES: usize = 1 << 20;
+
+/// Maximum dense entries speculatively pre-allocated from a size hint,
+/// bounded so dense storage stays within [`MAX_PREALLOC_BYTES`].
+// nocite: design: input validation (derives entry cap from byte budget)
+const MAX_PREALLOC: usize = MAX_PREALLOC_BYTES
+    / (std::mem::size_of::<Option<Object>>() + std::mem::size_of::<ObjectId>() + 1);
 
 /// Bit-shift for `live_bits` `u64` word addressing (`1 << 6 == 64`).
 // nocite: design: perf (64-bit word shift for live_bits)
@@ -70,7 +77,7 @@ impl ObjectStore {
 
     /// Creates an empty object store with dense slot capacity for `cap` objects.
     pub fn with_capacity(cap: usize) -> Self {
-        let words = (cap + WORD_MASK) >> WORD_SHIFT;
+        let words = cap.div_ceil(u64::BITS as usize);
         Self {
             index_of: Vec::new(),
             keys: Vec::with_capacity(cap),
@@ -78,6 +85,16 @@ impl ObjectStore {
             live_bits: Vec::with_capacity(words),
             dense_len: 0,
             overflow: BTreeMap::new(),
+        }
+    }
+
+    fn reserve_dense(&mut self, additional: usize) {
+        let target = self.slots.len().saturating_add(additional);
+        self.keys.reserve(additional);
+        self.slots.reserve(additional);
+        let words = target.div_ceil(u64::BITS as usize);
+        if words > self.live_bits.capacity() {
+            self.live_bits.reserve(words - self.live_bits.len());
         }
     }
 
@@ -302,27 +319,35 @@ impl ObjectStore {
 
     /// Iterates live `&mut Object` values in ascending [`ObjectId`] order.
     pub fn values_mut(&mut self) -> ValuesMut<'_> {
-        let remaining = self.len();
-        let end = self.slots.len();
         ValuesMut {
-            slots: &mut self.slots,
-            base: 0,
-            bits: BitIter::new(&self.live_bits, 0, end),
-            remaining,
-            overflow: self.overflow.values_mut(),
+            inner: self.iter_mut(),
         }
     }
 
     /// Iterates `(&ObjectId, &Object)` pairs whose keys fall within `range`,
     /// in ascending [`ObjectId`] order.
+    ///
+    /// # Panics
+    ///
+    /// Panics if range `start > end`, or if `start == end` and both bounds are
+    /// [`Bound::Excluded`].
     pub fn range<R>(&self, range: R) -> Range<'_>
     where
         R: RangeBounds<ObjectId>,
     {
         let start_bound = range.start_bound().cloned();
         let end_bound = range.end_bound().cloned();
-        // Delegates bound validation (matching BTreeMap::range panics on inverted
-        // bounds) and prepares the overflow tail in one step.
+        match (start_bound, end_bound) {
+            (Bound::Excluded(s), Bound::Excluded(e)) if s == e => {
+                panic!("range start and end are equal and excluded in ObjectStore");
+            }
+            (Bound::Included(s) | Bound::Excluded(s), Bound::Included(e) | Bound::Excluded(e))
+                if s > e =>
+            {
+                panic!("range start is greater than range end in ObjectStore");
+            }
+            _ => {}
+        }
         let overflow = self.overflow.range((start_bound, end_bound));
         let start_slot = match start_bound {
             Bound::Unbounded => 0,
@@ -393,14 +418,84 @@ impl ObjectStore {
         debug_assert_eq!(write, self.dense_len);
         self.keys.truncate(write);
         self.slots.truncate(write);
-        let full_words = write >> WORD_SHIFT;
-        let rem_bits = write & WORD_MASK;
+        self.fill_live_bits(write);
+    }
+
+    fn fill_live_bits(&mut self, count: usize) {
+        let full_words = count >> WORD_SHIFT;
+        let rem_bits = count & WORD_MASK;
         let words = full_words + usize::from(rem_bits > 0);
         self.live_bits.clear();
         self.live_bits.resize(words, !0u64);
         if rem_bits > 0 {
             self.live_bits[full_words] = (1u64 << rem_bits) - 1;
         }
+    }
+
+    fn push_dense_monotonic(&mut self, id: ObjectId, value: Object) {
+        debug_assert!(id.0 < DENSE_LIMIT);
+        debug_assert!(self.keys.last().is_none_or(|&last| last < id));
+        let idx = id.0 as usize;
+        if idx >= self.index_of.len() {
+            self.index_of.resize(idx + 1, ABSENT);
+        }
+        let slot = self.slots.len();
+        self.keys.push(id);
+        self.slots.push(Some(value));
+        self.set_live_bit(slot);
+        self.index_of[idx] = slot as u32;
+        self.dense_len += 1;
+    }
+
+    fn drain_dense_to_entries(&mut self) -> Vec<(ObjectId, usize, Object)> {
+        let mut entries = Vec::with_capacity(self.keys.len() + 1);
+        let mut seq: usize = 0;
+        for (ek, ev) in self.keys.drain(..).zip(self.slots.drain(..)) {
+            if let Some(obj) = ev {
+                entries.push((ek, seq, obj));
+                seq += 1;
+            }
+        }
+        self.index_of.clear();
+        self.live_bits.clear();
+        self.dense_len = 0;
+        entries
+    }
+
+    fn finish_dense_from_entries(&mut self, mut entries: Vec<(ObjectId, usize, Object)>) {
+        if entries.is_empty() {
+            return;
+        }
+        entries.sort_unstable_by_key(|&(id, seq, _)| (id, seq));
+        let max_id = entries.last().expect("checked non-empty").0.0 as usize;
+        let mut unique_count: usize = 0;
+        let mut prev: Option<ObjectId> = None;
+        for &(id, _, _) in &entries {
+            if prev != Some(id) {
+                unique_count += 1;
+                prev = Some(id);
+            }
+        }
+        self.index_of.clear();
+        self.index_of.resize(max_id + 1, ABSENT);
+        self.keys.clear();
+        self.slots.clear();
+        self.keys.reserve(unique_count);
+        self.slots.reserve(unique_count);
+        let mut iter = entries.into_iter().peekable();
+        while let Some((id, _seq, obj)) = iter.next() {
+            // Keep only the last arrival (highest seq) for duplicate keys.
+            if iter.peek().is_some_and(|&(next_id, _, _)| next_id == id) {
+                continue;
+            }
+            let slot = self.slots.len();
+            self.keys.push(id);
+            self.slots.push(Some(obj));
+            self.index_of[id.0 as usize] = slot as u32;
+        }
+        self.dense_len = self.slots.len();
+        debug_assert_eq!(self.dense_len, unique_count);
+        self.fill_live_bits(self.dense_len);
     }
 }
 
@@ -458,10 +553,36 @@ impl<'de> Deserialize<'de> for ObjectStore {
             where
                 A: MapAccess<'de>,
             {
-                let cap = access.size_hint().unwrap_or(0).min(MAX_PREALLOC);
-                let mut store = ObjectStore::with_capacity(cap);
+                let prealloc = access.size_hint().unwrap_or(0).min(MAX_PREALLOC);
+                let mut store = ObjectStore::new();
+                let mut reserved_dense = false;
                 while let Some((k, v)) = access.next_entry::<ObjectId, Object>()? {
-                    store.insert(k, v);
+                    if k.0 >= DENSE_LIMIT {
+                        store.overflow.insert(k, v);
+                    } else if store.keys.last().is_none_or(|&last| last < k) {
+                        if !reserved_dense {
+                            if prealloc > 0 {
+                                store.reserve_dense(prealloc);
+                            }
+                            reserved_dense = true;
+                        }
+                        store.push_dense_monotonic(k, v);
+                    } else {
+                        let mut entries = store.drain_dense_to_entries();
+                        let mut seq = entries.len();
+                        entries.push((k, seq, v));
+                        seq += 1;
+                        while let Some((rk, rv)) = access.next_entry::<ObjectId, Object>()? {
+                            if rk.0 >= DENSE_LIMIT {
+                                store.overflow.insert(rk, rv);
+                            } else {
+                                entries.push((rk, seq, rv));
+                                seq += 1;
+                            }
+                        }
+                        store.finish_dense_from_entries(entries);
+                        return Ok(store);
+                    }
                 }
                 Ok(store)
             }
@@ -473,11 +594,42 @@ impl<'de> Deserialize<'de> for ObjectStore {
 
 impl FromIterator<(ObjectId, Object)> for ObjectStore {
     fn from_iter<T: IntoIterator<Item = (ObjectId, Object)>>(iter: T) -> Self {
-        let iter = iter.into_iter();
+        let mut iter = iter.into_iter();
         let (lower, _) = iter.size_hint();
-        let mut store = Self::with_capacity(lower.min(MAX_PREALLOC));
-        for (k, v) in iter {
-            store.insert(k, v);
+        let prealloc = lower.min(MAX_PREALLOC);
+        let mut store = Self::new();
+        let mut reserved_dense = false;
+        let mut out_of_order = None;
+        for (k, v) in iter.by_ref() {
+            if k.0 >= DENSE_LIMIT {
+                store.overflow.insert(k, v);
+            } else if store.keys.last().is_none_or(|&last| last < k) {
+                if !reserved_dense {
+                    if prealloc > 0 {
+                        store.reserve_dense(prealloc);
+                    }
+                    reserved_dense = true;
+                }
+                store.push_dense_monotonic(k, v);
+            } else {
+                out_of_order = Some((k, v));
+                break;
+            }
+        }
+        if let Some((k, v)) = out_of_order {
+            let mut entries = store.drain_dense_to_entries();
+            let mut seq = entries.len();
+            entries.push((k, seq, v));
+            seq += 1;
+            for (rk, rv) in iter {
+                if rk.0 >= DENSE_LIMIT {
+                    store.overflow.insert(rk, rv);
+                } else {
+                    entries.push((rk, seq, rv));
+                    seq += 1;
+                }
+            }
+            store.finish_dense_from_entries(entries);
         }
         store
     }
@@ -823,11 +975,7 @@ impl FusedIterator for Values<'_> {}
 /// Mutable iterator over `&mut Object` values of an [`ObjectStore`] in
 /// ascending [`ObjectId`] order.
 pub struct ValuesMut<'a> {
-    slots: &'a mut [Option<Object>],
-    base: usize,
-    bits: BitIter<'a>,
-    remaining: usize,
-    overflow: std::collections::btree_map::ValuesMut<'a, ObjectId, Object>,
+    inner: IterMut<'a>,
 }
 
 impl<'a> Iterator for ValuesMut<'a> {
@@ -835,42 +983,19 @@ impl<'a> Iterator for ValuesMut<'a> {
 
     #[inline]
     fn next(&mut self) -> Option<Self::Item> {
-        if let Some(idx) = self.bits.next_front() {
-            self.remaining -= 1;
-            let rel = idx - self.base;
-            let rest = std::mem::take(&mut self.slots);
-            let (_, tail) = rest.split_at_mut(rel);
-            let (slot, after) = tail.split_first_mut()?;
-            self.slots = after;
-            self.base = idx + 1;
-            return slot.as_mut();
-        }
-        let item = self.overflow.next()?;
-        self.remaining -= 1;
-        Some(item)
+        self.inner.next().map(|(_, v)| v)
     }
 
     #[inline]
     fn size_hint(&self) -> (usize, Option<usize>) {
-        (self.remaining, Some(self.remaining))
+        self.inner.size_hint()
     }
 }
 
 impl DoubleEndedIterator for ValuesMut<'_> {
     #[inline]
     fn next_back(&mut self) -> Option<Self::Item> {
-        if let Some(item) = self.overflow.next_back() {
-            self.remaining -= 1;
-            return Some(item);
-        }
-        let idx = self.bits.next_back()?;
-        self.remaining -= 1;
-        let rel = idx - self.base;
-        let rest = std::mem::take(&mut self.slots);
-        let (before, tail) = rest.split_at_mut(rel);
-        let (slot, _) = tail.split_first_mut()?;
-        self.slots = before;
-        slot.as_mut()
+        self.inner.next_back().map(|(_, v)| v)
     }
 }
 
@@ -1167,5 +1292,561 @@ mod tests {
         let store_vec: Vec<_> = store.into_iter().collect();
         let map_vec: Vec<_> = map.into_iter().collect();
         assert_eq!(store_vec, map_vec);
+    }
+
+    fn assert_interleaved_eq<I, J, T>(mut a: I, mut b: J, pattern: &[bool])
+    where
+        I: DoubleEndedIterator<Item = T>,
+        J: DoubleEndedIterator<Item = T>,
+        T: PartialEq + fmt::Debug,
+    {
+        let mut step: usize = 0;
+        loop {
+            let front = pattern[step % pattern.len()];
+            let (x, y) = if front {
+                (a.next(), b.next())
+            } else {
+                (a.next_back(), b.next_back())
+            };
+            assert_eq!(x, y, "mismatch at step {step} (front={front})");
+            if x.is_none() {
+                break;
+            }
+            step += 1;
+        }
+        assert_eq!(a.next(), None);
+        assert_eq!(a.next_back(), None);
+    }
+
+    fn assert_interleaved_exact_eq<I, J, T>(mut a: I, mut b: J, pattern: &[bool])
+    where
+        I: DoubleEndedIterator<Item = T> + ExactSizeIterator,
+        J: DoubleEndedIterator<Item = T> + ExactSizeIterator,
+        T: PartialEq + fmt::Debug,
+    {
+        let mut step: usize = 0;
+        loop {
+            assert_eq!(a.len(), b.len(), "len mismatch at step {step}");
+            let front = pattern[step % pattern.len()];
+            let (x, y) = if front {
+                (a.next(), b.next())
+            } else {
+                (a.next_back(), b.next_back())
+            };
+            assert_eq!(x, y, "mismatch at step {step} (front={front})");
+            if x.is_none() {
+                break;
+            }
+            step += 1;
+        }
+        assert_eq!(a.len(), 0);
+        assert_eq!(a.next(), None);
+        assert_eq!(a.next_back(), None);
+    }
+
+    #[test]
+    fn interleaved_double_ended_parity_word_and_overflow_boundaries() {
+        let template = sample_object(ObjectId(0));
+        let make = |n: u32| {
+            let mut o = template.clone();
+            o.id = ObjectId(n);
+            o.health = (n % 997) as i32;
+            o
+        };
+
+        let mut store = ObjectStore::new();
+        let mut map = BTreeMap::new();
+
+        // Populate 500 dense slots plus DENSE_LIMIT - 1, then overflow entries
+        // starting right at DENSE_LIMIT.
+        for i in 0..500u32 {
+            store.insert(ObjectId(i), make(i));
+            map.insert(ObjectId(i), make(i));
+        }
+        for i in [DENSE_LIMIT - 1, DENSE_LIMIT, DENSE_LIMIT + 1, u32::MAX] {
+            store.insert(ObjectId(i), make(i));
+            map.insert(ObjectId(i), make(i));
+        }
+
+        // Punch a >128-slot dead gap (covering two completely empty u64 words:
+        // word 3 = slots 192..256 and word 4 = slots 256..320) plus scattered
+        // neighbors around word boundaries 63/64 and 127/128, while keeping
+        // dense_len * 2 >= slots.len() so compaction does not collapse the gap.
+        for i in 129..=319u32 {
+            assert_eq!(store.remove(&ObjectId(i)), map.remove(&ObjectId(i)));
+        }
+        for i in [62u32, 65, 126] {
+            assert_eq!(store.remove(&ObjectId(i)), map.remove(&ObjectId(i)));
+        }
+
+        // Verify the internal bitset layout actually exercises the target edges.
+        assert_eq!(store.slots.len(), 501);
+        assert_eq!(store.live_bits[3], 0);
+        assert_eq!(store.live_bits[4], 0);
+        assert!(store.slots[63].is_some());
+        assert!(store.slots[64].is_some());
+        assert!(store.slots[127].is_some());
+        assert!(store.slots[128].is_some());
+        assert!(store.slots[320].is_some());
+        assert_eq!(store.keys[500], ObjectId(DENSE_LIMIT - 1));
+        assert!(store.overflow.contains_key(&ObjectId(DENSE_LIMIT)));
+
+        let patterns: &[&[bool]] = &[
+            &[true, false],
+            &[true, true, true, false],
+            &[false, false, false, true],
+            &[true, false, false, true, true],
+        ];
+
+        for &pattern in patterns {
+            assert_interleaved_exact_eq(store.iter(), map.iter(), pattern);
+            assert_interleaved_exact_eq(store.keys(), map.keys(), pattern);
+            assert_interleaved_exact_eq(store.values(), map.values(), pattern);
+
+            // Range across full span, single word, word boundary, empty gap,
+            // across-empty-gap, dense/overflow boundary, excluded bounds, and empty ranges.
+            assert_interleaved_eq(store.range(..), map.range(..), pattern);
+            assert_interleaved_eq(
+                store.range(ObjectId(64)..=ObjectId(127)),
+                map.range(ObjectId(64)..=ObjectId(127)),
+                pattern,
+            );
+            assert_interleaved_eq(
+                store.range(ObjectId(63)..=ObjectId(128)),
+                map.range(ObjectId(63)..=ObjectId(128)),
+                pattern,
+            );
+            assert_interleaved_eq(
+                store.range(ObjectId(130)..ObjectId(315)),
+                map.range(ObjectId(130)..ObjectId(315)),
+                pattern,
+            );
+            assert_interleaved_eq(
+                store.range(ObjectId(127)..=ObjectId(321)),
+                map.range(ObjectId(127)..=ObjectId(321)),
+                pattern,
+            );
+            assert_interleaved_eq(
+                store.range(ObjectId(495)..=ObjectId(DENSE_LIMIT + 1)),
+                map.range(ObjectId(495)..=ObjectId(DENSE_LIMIT + 1)),
+                pattern,
+            );
+            assert_interleaved_eq(
+                store.range((
+                    Bound::Excluded(ObjectId(63)),
+                    Bound::Excluded(ObjectId(DENSE_LIMIT)),
+                )),
+                map.range((
+                    Bound::Excluded(ObjectId(63)),
+                    Bound::Excluded(ObjectId(DENSE_LIMIT)),
+                )),
+                pattern,
+            );
+            assert_interleaved_eq(
+                store.range(ObjectId(DENSE_LIMIT)..),
+                map.range(ObjectId(DENSE_LIMIT)..),
+                pattern,
+            );
+            assert_interleaved_eq(
+                store.range(ObjectId(64)..ObjectId(64)),
+                map.range(ObjectId(64)..ObjectId(64)),
+                pattern,
+            );
+            assert_interleaved_eq(
+                store.range((Bound::Excluded(ObjectId(64)), Bound::Included(ObjectId(64)))),
+                map.range((Bound::Excluded(ObjectId(64)), Bound::Included(ObjectId(64)))),
+                pattern,
+            );
+            assert_interleaved_eq(
+                store.range((Bound::Excluded(ObjectId(63)), Bound::Excluded(ObjectId(64)))),
+                map.range((Bound::Excluded(ObjectId(63)), Bound::Excluded(ObjectId(64)))),
+                pattern,
+            );
+
+            // Genuine interleaved next / next_back on IterMut with mutations.
+            {
+                let mut si = store.iter_mut();
+                let mut mi = map.iter_mut();
+                let mut step: usize = 0;
+                loop {
+                    assert_eq!(si.len(), mi.len());
+                    let front = pattern[step % pattern.len()];
+                    let (a, b) = if front {
+                        (si.next(), mi.next())
+                    } else {
+                        (si.next_back(), mi.next_back())
+                    };
+                    match (a, b) {
+                        (Some((sk, sv)), Some((mk, mv))) => {
+                            assert_eq!(sk, mk);
+                            assert_eq!(sv, mv);
+                            let delta = ((step % 13) as i32) + 1;
+                            sv.health += delta;
+                            mv.health += delta;
+                        }
+                        (None, None) => break,
+                        _ => panic!("IterMut length mismatch at step {step}"),
+                    }
+                    step += 1;
+                }
+                assert_eq!(si.len(), 0);
+                assert!(si.next().is_none());
+                assert!(si.next_back().is_none());
+            }
+            assert!(store.iter().eq(map.iter()));
+
+            // Genuine interleaved next / next_back on ValuesMut with mutations.
+            {
+                let mut si = store.values_mut();
+                let mut mi = map.values_mut();
+                let mut step: usize = 0;
+                loop {
+                    assert_eq!(si.len(), mi.len());
+                    let front = pattern[step % pattern.len()];
+                    let (a, b) = if front {
+                        (si.next(), mi.next())
+                    } else {
+                        (si.next_back(), mi.next_back())
+                    };
+                    match (a, b) {
+                        (Some(sv), Some(mv)) => {
+                            assert_eq!(sv, mv);
+                            let delta = ((step % 11) as i32) + 1;
+                            sv.health += delta;
+                            mv.health += delta;
+                        }
+                        (None, None) => break,
+                        _ => panic!("ValuesMut length mismatch at step {step}"),
+                    }
+                    step += 1;
+                }
+                assert_eq!(si.len(), 0);
+                assert!(si.next().is_none());
+                assert!(si.next_back().is_none());
+            }
+            assert!(store.iter().eq(map.iter()));
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "range start is greater than range end")]
+    fn range_inverted_bounds_panics_empty() {
+        let store = ObjectStore::new();
+        let _ = store.range(ObjectId(5)..ObjectId(2));
+    }
+
+    #[test]
+    #[should_panic(expected = "range start and end are equal and excluded")]
+    fn range_double_excluded_equal_panics_empty() {
+        let store = ObjectStore::new();
+        let _ = store.range((Bound::Excluded(ObjectId(5)), Bound::Excluded(ObjectId(5))));
+    }
+
+    #[test]
+    #[should_panic(expected = "range start is greater than range end")]
+    fn range_inverted_bounds_panics_dense_only() {
+        let mut store = ObjectStore::new();
+        store.insert(ObjectId(3), sample_object(ObjectId(3)));
+        let _ = store.range(ObjectId(5)..ObjectId(2));
+    }
+
+    #[test]
+    #[should_panic(expected = "range start and end are equal and excluded")]
+    fn range_double_excluded_equal_panics_dense_only() {
+        let mut store = ObjectStore::new();
+        store.insert(ObjectId(5), sample_object(ObjectId(5)));
+        let _ = store.range((Bound::Excluded(ObjectId(5)), Bound::Excluded(ObjectId(5))));
+    }
+
+    #[test]
+    #[should_panic(expected = "range start is greater than range end")]
+    fn range_inverted_bounds_panics_overflow_only() {
+        let mut store = ObjectStore::new();
+        store.insert(ObjectId(DENSE_LIMIT), sample_object(ObjectId(DENSE_LIMIT)));
+        let _ = store.range(ObjectId(5)..ObjectId(2));
+    }
+
+    #[test]
+    #[should_panic(expected = "range start and end are equal and excluded")]
+    fn range_double_excluded_equal_panics_overflow_only() {
+        let mut store = ObjectStore::new();
+        store.insert(ObjectId(DENSE_LIMIT), sample_object(ObjectId(DENSE_LIMIT)));
+        let _ = store.range((Bound::Excluded(ObjectId(5)), Bound::Excluded(ObjectId(5))));
+    }
+
+    #[test]
+    #[should_panic(expected = "range start is greater than range end")]
+    fn range_inverted_bounds_panics_mixed() {
+        let mut store = ObjectStore::new();
+        store.insert(ObjectId(3), sample_object(ObjectId(3)));
+        store.insert(ObjectId(DENSE_LIMIT), sample_object(ObjectId(DENSE_LIMIT)));
+        let _ = store.range(ObjectId(5)..ObjectId(2));
+    }
+
+    #[test]
+    #[should_panic(expected = "range start and end are equal and excluded")]
+    fn range_double_excluded_equal_panics_mixed() {
+        let mut store = ObjectStore::new();
+        store.insert(ObjectId(5), sample_object(ObjectId(5)));
+        store.insert(ObjectId(DENSE_LIMIT), sample_object(ObjectId(DENSE_LIMIT)));
+        let _ = store.range((Bound::Excluded(ObjectId(5)), Bound::Excluded(ObjectId(5))));
+    }
+
+    struct RawMap<'a>(&'a [(ObjectId, Object)]);
+
+    impl Serialize for RawMap<'_> {
+        fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+        where
+            S: Serializer,
+        {
+            let mut map = serializer.serialize_map(Some(self.0.len()))?;
+            for (k, v) in self.0 {
+                map.serialize_entry(k, v)?;
+            }
+            map.end()
+        }
+    }
+
+    struct HintedMapDeserializer<'de> {
+        entries: &'de [(Vec<u8>, Vec<u8>)],
+        hint: Option<usize>,
+    }
+
+    struct HintedMapAccess<'de> {
+        entries: &'de [(Vec<u8>, Vec<u8>)],
+        index: usize,
+        hint: Option<usize>,
+    }
+
+    impl<'de> MapAccess<'de> for HintedMapAccess<'de> {
+        type Error = postcard::Error;
+
+        fn next_key_seed<K>(&mut self, seed: K) -> Result<Option<K::Value>, Self::Error>
+        where
+            K: serde::de::DeserializeSeed<'de>,
+        {
+            let Some((k_bytes, _)) = self.entries.get(self.index) else {
+                return Ok(None);
+            };
+            let mut de = postcard::Deserializer::from_bytes(k_bytes);
+            seed.deserialize(&mut de).map(Some)
+        }
+
+        fn next_value_seed<V>(&mut self, seed: V) -> Result<V::Value, Self::Error>
+        where
+            V: serde::de::DeserializeSeed<'de>,
+        {
+            let (_, v_bytes) = &self.entries[self.index];
+            self.index += 1;
+            let mut de = postcard::Deserializer::from_bytes(v_bytes);
+            seed.deserialize(&mut de)
+        }
+
+        fn size_hint(&self) -> Option<usize> {
+            self.hint
+        }
+    }
+
+    impl<'de> Deserializer<'de> for HintedMapDeserializer<'de> {
+        type Error = postcard::Error;
+
+        fn deserialize_any<V>(self, visitor: V) -> Result<V::Value, Self::Error>
+        where
+            V: Visitor<'de>,
+        {
+            self.deserialize_map(visitor)
+        }
+
+        fn deserialize_map<V>(self, visitor: V) -> Result<V::Value, Self::Error>
+        where
+            V: Visitor<'de>,
+        {
+            visitor.visit_map(HintedMapAccess {
+                entries: self.entries,
+                index: 0,
+                hint: self.hint,
+            })
+        }
+
+        serde::forward_to_deserialize_any! {
+            bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
+            bytes byte_buf option unit unit_struct newtype_struct seq tuple
+            tuple_struct struct enum identifier ignored_any
+        }
+    }
+
+    fn encode_entries(entries: &[(ObjectId, Object)]) -> Vec<(Vec<u8>, Vec<u8>)> {
+        entries
+            .iter()
+            .map(|(k, v)| {
+                (
+                    postcard::to_allocvec(k).unwrap(),
+                    postcard::to_allocvec(v).unwrap(),
+                )
+            })
+            .collect()
+    }
+
+    struct InflatedHintIter<I> {
+        inner: I,
+        fake_lower: usize,
+    }
+
+    impl<I: Iterator> Iterator for InflatedHintIter<I> {
+        type Item = I::Item;
+
+        fn next(&mut self) -> Option<Self::Item> {
+            self.inner.next()
+        }
+
+        fn size_hint(&self) -> (usize, Option<usize>) {
+            (self.fake_lower, None)
+        }
+    }
+
+    #[test]
+    fn deserialize_prealloc_is_bounded_and_lazy() {
+        const {
+            assert!(MAX_PREALLOC_BYTES == 1 << 20);
+            assert!(MAX_PREALLOC > 0);
+        }
+        let max_bytes = MAX_PREALLOC
+            * (std::mem::size_of::<Option<Object>>() + std::mem::size_of::<ObjectId>())
+            + MAX_PREALLOC.div_ceil(u64::BITS as usize) * std::mem::size_of::<u64>();
+        assert!(max_bytes <= MAX_PREALLOC_BYTES);
+
+        // Huge untrusted size_hint with 0 entries allocates zero dense capacity.
+        let empty = ObjectStore::deserialize(HintedMapDeserializer {
+            entries: &[],
+            hint: Some(usize::MAX),
+        })
+        .unwrap();
+        assert!(empty.is_empty());
+        assert_eq!(empty.slots.capacity(), 0);
+        assert_eq!(empty.keys.capacity(), 0);
+        assert_eq!(empty.live_bits.capacity(), 0);
+
+        // Huge untrusted size_hint with overflow-only entries allocates zero dense capacity.
+        let template = sample_object(ObjectId(0));
+        let make = |n: u32| {
+            let mut o = template.clone();
+            o.id = ObjectId(n);
+            o
+        };
+        let overflow_only = [
+            (ObjectId(DENSE_LIMIT), make(DENSE_LIMIT)),
+            (ObjectId(DENSE_LIMIT + 1), make(DENSE_LIMIT + 1)),
+        ];
+        let encoded_ov = encode_entries(&overflow_only);
+        let ov_store = ObjectStore::deserialize(HintedMapDeserializer {
+            entries: &encoded_ov,
+            hint: Some(usize::MAX),
+        })
+        .unwrap();
+        assert_eq!(ov_store.len(), 2);
+        assert_eq!(ov_store.slots.capacity(), 0);
+        assert_eq!(ov_store.keys.capacity(), 0);
+        assert_eq!(ov_store.live_bits.capacity(), 0);
+
+        // Huge untrusted size_hint with one dense entry caps capacity to <= MAX_PREALLOC_BYTES.
+        let one_dense = [(ObjectId(7), make(7))];
+        let encoded_dense = encode_entries(&one_dense);
+        let dense_store = ObjectStore::deserialize(HintedMapDeserializer {
+            entries: &encoded_dense,
+            hint: Some(usize::MAX),
+        })
+        .unwrap();
+        assert_eq!(dense_store.len(), 1);
+        assert!(dense_store.slots.capacity() <= MAX_PREALLOC);
+        assert!(
+            dense_store.slots.capacity() * std::mem::size_of::<Option<Object>>()
+                <= MAX_PREALLOC_BYTES
+        );
+
+        // Hostile truncated postcard map header claiming u32::MAX entries fails cleanly.
+        let hostile_header: [u8; 5] = [0xff, 0xff, 0xff, 0xff, 0x0f];
+        assert!(postcard::from_bytes::<ObjectStore>(&hostile_header).is_err());
+
+        // FromIterator also defers and caps dense pre-allocation.
+        let from_ov: ObjectStore = InflatedHintIter {
+            inner: overflow_only.into_iter(),
+            fake_lower: usize::MAX,
+        }
+        .collect();
+        assert_eq!(from_ov.len(), 2);
+        assert_eq!(from_ov.slots.capacity(), 0);
+    }
+
+    #[test]
+    fn deserialize_descending_and_duplicate_keys_matches_btreemap() {
+        let template = sample_object(ObjectId(0));
+        let make = |n: u32, health: i32| {
+            let mut o = template.clone();
+            o.id = ObjectId(n);
+            o.health = health;
+            o
+        };
+
+        // Case 1: Strictly descending dense IDs + duplicate dense & overflow keys
+        // interleaved before and after the fallback transition.
+        let mut pairs = vec![
+            (ObjectId(DENSE_LIMIT + 5), make(DENSE_LIMIT + 5, 10)),
+            (ObjectId(10), make(10, 100)),
+            (ObjectId(20), make(20, 200)),
+            // Triggers out-of-order fallback here (10 <= 20, also duplicates key 10).
+            (ObjectId(10), make(10, 101)),
+            (ObjectId(DENSE_LIMIT), make(DENSE_LIMIT, 300)),
+        ];
+        for i in (1..=200u32).rev() {
+            pairs.push((ObjectId(i), make(i, (i as i32) * 3)));
+        }
+        // Later duplicate wins over earlier entries for both dense and overflow keys.
+        pairs.push((ObjectId(10), make(10, 999)));
+        pairs.push((ObjectId(200), make(200, 888)));
+        pairs.push((ObjectId(1), make(1, 777)));
+        pairs.push((ObjectId(DENSE_LIMIT - 1), make(DENSE_LIMIT - 1, 555)));
+        pairs.push((ObjectId(DENSE_LIMIT + 5), make(DENSE_LIMIT + 5, 444)));
+        pairs.push((ObjectId(DENSE_LIMIT - 1), make(DENSE_LIMIT - 1, 556)));
+
+        let bytes = postcard::to_allocvec(&RawMap(&pairs)).unwrap();
+        let store: ObjectStore = postcard::from_bytes(&bytes).unwrap();
+        let map: BTreeMap<ObjectId, Object> = postcard::from_bytes(&bytes).unwrap();
+
+        assert_eq!(store.len(), map.len());
+        assert_eq!(store.dense_len, store.slots.len());
+        assert!(store.keys.windows(2).all(|w| w[0] < w[1]));
+        assert!(store.iter().eq(map.iter()));
+        assert_eq!(store.get(&ObjectId(10)).unwrap().health, 999);
+        assert_eq!(store.get(&ObjectId(200)).unwrap().health, 888);
+        assert_eq!(store.get(&ObjectId(1)).unwrap().health, 777);
+        assert_eq!(store.get(&ObjectId(DENSE_LIMIT - 1)).unwrap().health, 556);
+        assert_eq!(store.get(&ObjectId(DENSE_LIMIT + 5)).unwrap().health, 444);
+        assert_eq!(
+            postcard::to_allocvec(&store).unwrap(),
+            postcard::to_allocvec(&map).unwrap()
+        );
+
+        // Case 2: Immediate duplicate on the very first dense key.
+        let dup_first = vec![
+            (ObjectId(42), make(42, 1)),
+            (ObjectId(42), make(42, 2)),
+            (ObjectId(42), make(42, 3)),
+        ];
+        let dup_bytes = postcard::to_allocvec(&RawMap(&dup_first)).unwrap();
+        let dup_store: ObjectStore = postcard::from_bytes(&dup_bytes).unwrap();
+        let dup_map: BTreeMap<ObjectId, Object> = postcard::from_bytes(&dup_bytes).unwrap();
+        assert_eq!(dup_store.len(), 1);
+        assert!(dup_store.iter().eq(dup_map.iter()));
+        assert_eq!(dup_store.get(&ObjectId(42)).unwrap().health, 3);
+
+        // Case 3: FromIterator parity on the same unsorted/duplicate mixed input.
+        let collected_store: ObjectStore = pairs.iter().cloned().collect();
+        let collected_map: BTreeMap<ObjectId, Object> = pairs.into_iter().collect();
+        assert_eq!(collected_store.len(), collected_map.len());
+        assert!(collected_store.iter().eq(collected_map.iter()));
+        assert_eq!(
+            postcard::to_allocvec(&collected_store).unwrap(),
+            postcard::to_allocvec(&collected_map).unwrap()
+        );
     }
 }
