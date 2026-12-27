@@ -301,6 +301,15 @@ struct WebViewport {
     keyboard: f64,
 }
 
+/// Winit reports CSS positions multiplied by the DPR at the time of input.
+/// Keep the original value so repeated resizes never round-trip a projection.
+#[derive(Clone, Copy, Default)]
+struct PointerEvent {
+    raw: (f64, f64),
+    #[cfg(any(target_arch = "wasm32", test))]
+    dpr: Option<f64>,
+}
+
 /// Mouse, touch, wheel and CSS distances all pass through the same window
 /// and device-clamped surface before the display and UI scales apply.
 #[derive(Default)]
@@ -308,9 +317,9 @@ struct Viewport {
     window_size: (u32, u32),
     #[cfg(any(target_arch = "wasm32", test))]
     web: Option<WebViewport>,
-    /// A mouse button carries no position. Keep the last window pixel so
-    /// the device clamp and display factor can both change before a click.
-    physical: (f64, f64),
+    /// A mouse button carries no position. Project the last event through
+    /// the current canvas, device clamp and display factor at click time.
+    mouse: PointerEvent,
     /// Only a live hover follows a display change. A captured release
     /// still needs the last position after CursorLeft (S-0214 claim 34).
     hover: Option<Point>,
@@ -328,35 +337,49 @@ impl Viewport {
         self.refit(client, options);
     }
 
-    /// Winit scales CSS input by the current ratio. The backing store can
-    /// keep its old size across a ratio change. Leave ordinary fractional
-    /// DPR input alone when the rounded extent already matches that axis.
-    fn window_point(&self, event: (f64, f64)) -> (f64, f64) {
+    fn event(&self, raw: (f64, f64)) -> PointerEvent {
+        PointerEvent {
+            raw,
+            #[cfg(any(target_arch = "wasm32", test))]
+            dpr: self.web.as_ref().map(|web| web.dpr),
+        }
+    }
+
+    /// The backing store can change before or after the ratio. Replay the
+    /// event at the current ratio, preserving ordinary fractional DPR input
+    /// exactly when the rounded extent already matches that axis.
+    fn window_point(&self, event: PointerEvent) -> (f64, f64) {
         #[cfg(any(target_arch = "wasm32", test))]
-        if let Some(web) = &self.web {
+        if let (Some(web), Some(dpr)) = (&self.web, event.dpr) {
             let axis = |v: f64, css: i32, pixels: u32| {
                 let span = f64::from(css) * web.dpr;
-                if pixels > 0 && span > 0.0 && span.round() != f64::from(pixels) {
+                if pixels == 0 || span <= 0.0 || dpr <= 0.0 {
+                    return v;
+                }
+                let v = if dpr == web.dpr { v } else { v / dpr * web.dpr };
+                if span.round() != f64::from(pixels) {
                     v * f64::from(pixels) / span
                 } else {
                     v
                 }
             };
             return (
-                axis(event.0, web.css_size.0, self.window_size.0),
-                axis(event.1, web.css_size.1, self.window_size.1),
+                axis(event.raw.0, web.css_size.0, self.window_size.0),
+                axis(event.raw.1, web.css_size.1, self.window_size.1),
             );
         }
-        event
+        // Native events and input before the first web layout are physical.
+        event.raw
     }
 
-    fn surface(&self, client: &Client, physical: (f64, f64)) -> (f64, f64) {
+    fn surface(&self, client: &Client, event: PointerEvent) -> (f64, f64) {
+        let physical = self.window_point(event);
         let (w, h) = client.display().physical;
         surface_point(physical, self.window_size, (w as u32, h as u32))
     }
 
     fn event_to_surface(&self, client: &Client, event: (f64, f64)) -> (f64, f64) {
-        self.surface(client, self.window_point(event))
+        self.surface(client, self.event(event))
     }
 
     fn touch(&self, client: &Client, event: (f64, f64)) -> Point {
@@ -386,12 +409,12 @@ impl Viewport {
     /// Our hosts capture the pointer while a button is held. Preserve the
     /// raw release pixel even outside the window (S-0214 claim 34 (c), (f)).
     fn position(&self, client: &Client) -> Point {
-        let (x, y) = self.surface(client, self.physical);
+        let (x, y) = self.surface(client, self.mouse);
         client.display().pointer(x, y)
     }
 
     fn moved(&mut self, client: &mut Client, event: (f64, f64)) {
-        self.physical = self.window_point(event);
+        self.mouse = self.event(event);
         let p = self.position(client);
         self.update(client, p);
     }
@@ -2949,8 +2972,8 @@ mod tests {
         assert!(client.pick_install);
     }
 
-    /// design: browser zoom can change the input ratio independently of
-    /// the device-pixel box. A button can also report a fresh position.
+    /// design: browser zoom can change the input ratio and CSS dimensions
+    /// independently of the device-pixel box.
     #[test]
     fn a_browser_button_position_agrees_with_the_hover_after_zoom() {
         let mut client = Client::new();
@@ -2966,8 +2989,7 @@ mod tests {
         let _ = client.frame();
         let at = Point::new(1280, 836);
         assert_eq!(pointer.hover, Some(at));
-        pointer.moved(&mut client, (640.0, 418.0));
-        assert_eq!(pointer.hover, Some(at));
+        assert_eq!(pointer.touch(&client, (640.0, 418.0)), at);
         for state in [ElementState::Pressed, ElementState::Released] {
             pointer.button(&mut client, Button::Left, state, Modifiers::default());
         }
@@ -2980,7 +3002,58 @@ mod tests {
                 ..web(1.0)
             },
         );
-        assert_eq!(pointer.window_point((640.0, 418.0)), (640.0, 418.0));
+        assert_eq!(pointer.position(&client), Point::new(640, 418));
+        assert_eq!(pointer.hover, Some(Point::new(640, 418)));
+    }
+
+    /// design: zoom and backing-store resizes arrive in either order. The
+    /// still mouse must hit Game folder just like a fresh event or a touch.
+    #[test]
+    fn a_stationary_browser_pointer_follows_the_backing_store_in_either_order() {
+        let options = GameOptions::default();
+        let fit = |pointer: &mut Viewport, client: &mut Client, scale: u32, dpr: u32| {
+            pointer.window_size = (1280 * scale, 800 * scale);
+            client.set_window(
+                ((1280 * scale) as i32, (800 * scale) as i32),
+                f64::from(dpr),
+            );
+            pointer.sync_web(client, &options, web(f64::from(dpr)));
+        };
+        let event = |dpr: u32| (640.0 * f64::from(dpr), 436.0 * f64::from(dpr));
+        for (old, new) in [(2, 1), (1, 2)] {
+            for first in [(old, new), (new, old)] {
+                let mut client = Client::new();
+                let mut pointer = Viewport::default();
+                fit(&mut pointer, &mut client, old, old);
+                pointer.moved(&mut client, event(old));
+
+                let mut fresh_client = Client::new();
+                let mut fresh = Viewport::default();
+                for (scale, dpr) in [first, (new, new)] {
+                    fit(&mut pointer, &mut client, scale, dpr);
+                    fit(&mut fresh, &mut fresh_client, scale, dpr);
+                    fresh.moved(&mut fresh_client, event(dpr));
+                    let at = pointer.touch(&client, event(dpr));
+                    assert_eq!(pointer.position(&client), at);
+                    assert_eq!(pointer.hover, Some(at));
+                    assert_eq!(pointer.hover, fresh.hover);
+                }
+                assert_eq!(pointer.hover, Some(Point::new(640, 436)));
+                for (p, c) in [(&pointer, &mut client), (&fresh, &mut fresh_client)] {
+                    let _ = c.frame();
+                    for state in [ElementState::Pressed, ElementState::Released] {
+                        p.button(c, Button::Left, state, Modifiers::default());
+                    }
+                    assert!(c.pick_install);
+                }
+                client.pick_install = false;
+                let tap = pointer.touch(&client, event(new));
+                for phase in [touch::Phase::Start, touch::Phase::End] {
+                    client.touch(phase, 1, tap, 100, Modifiers::default());
+                }
+                assert!(client.pick_install);
+            }
+        }
     }
 
     /// The touch keyboard bar stays above the keyboard even when zoom
@@ -3052,23 +3125,50 @@ mod tests {
     /// backing width. Keep the pointer on its original pixel.
     #[test]
     fn rounded_backing_dimensions_preserve_fractional_dpr_input() {
+        let options = GameOptions::default();
         let mut client = Client::new();
         client.set_window((1601, 1000), 1.25);
         let mut viewport = Viewport {
             window_size: (1601, 1000),
             ..Default::default()
         };
+        // The ratio may be known before layout reports a CSS box.
         viewport.sync_web(
             &mut client,
-            &GameOptions::default(),
+            &options,
+            WebViewport {
+                css_size: (0, 0),
+                ..web(1.25)
+            },
+        );
+        let at = (1600.0, 999.875);
+        viewport.moved(&mut client, at);
+        viewport.sync_web(
+            &mut client,
+            &options,
             WebViewport {
                 css_size: (1281, 800),
                 ..web(1.25)
             },
         );
-        let at = (1600.0, 999.875);
         assert_eq!(viewport.event_to_surface(&client, at), at);
         assert_eq!(viewport.touch(&client, at), Point::new(1600, 999));
+        assert_eq!(viewport.hover, Some(Point::new(1600, 999)));
+
+        // #150: CSS size, backing, DPR and a width clamp change together.
+        viewport.window_size = (2600, 1800);
+        client.set_window((1950, 1800), 2.0);
+        viewport.sync_web(
+            &mut client,
+            &options,
+            WebViewport {
+                css_size: (1300, 900),
+                ..web(2.0)
+            },
+        );
+        let fresh = viewport.touch(&client, (2560.0, 1599.8));
+        assert_eq!(fresh, Point::new(960, 799));
+        assert_eq!(viewport.hover, Some(fresh));
     }
 
     /// design: a manual display change from the settings screen refits
@@ -3137,6 +3237,11 @@ mod tests {
         pointer.left(&mut client);
         pointer.sync_web(&mut client, &GameOptions::default(), web(2.0));
         assert_eq!(pointer.position(&client), Point::new(-4, 30));
+        assert_eq!(client.session.as_mut().unwrap().look().cursor, None);
+        pointer.window_size = (2560, 1600);
+        pointer.refit(&mut client, &GameOptions::default());
+        assert_eq!(pointer.position(&client), Point::new(-7, 61));
+        assert_eq!(pointer.hover, None);
         assert_eq!(client.session.as_mut().unwrap().look().cursor, None);
     }
 
