@@ -2,7 +2,9 @@
 
 use glasnost_fmt::pcm::Pcm;
 
+pub(crate) mod commands;
 mod impacts;
+mod movement;
 mod music;
 mod weapons;
 pub use music::tune;
@@ -327,6 +329,13 @@ fn motor(rate: f32, bright: f32, rough: f32, seed: u32) -> Vec<f32> {
     ))
 }
 
+#[derive(Clone, Copy, Debug)]
+enum Group {
+    Effect,
+    Movement,
+    Command,
+}
+
 /// A sound of the pack.
 #[derive(Clone, Copy, Debug)]
 pub struct Sound {
@@ -337,6 +346,7 @@ pub struct Sound {
     /// Its settings, separated by semicolons.
     pub keys: &'static str,
     make: fn(u32) -> Vec<f32>,
+    group: Group,
 }
 
 const fn snd(
@@ -350,6 +360,28 @@ const fn snd(
         takes,
         keys,
         make,
+        group: Group::Effect,
+    }
+}
+
+// spec: S-0701 claims 6, 8, 13, 14 and 23 (the attached sound keeps
+// its chosen take and speed for the whole movement episode)
+// The limit applies per sound. Leave room for several kinds of engine,
+// footsteps and the selected unit's reply to start together.
+const FEET: &str = "Control=LOOP RANDOM;Volume=28;Priority=LOW;Limit=2;Range=10;FShift=-5 5";
+const DRIVE: &str = "Control=LOOP RANDOM;Volume=33;Priority=LOW;Limit=2;Range=14;FShift=-4 4";
+
+const fn moving(name: &'static str, keys: &'static str, make: fn(u32) -> Vec<f32>) -> Sound {
+    Sound {
+        group: Group::Movement,
+        ..snd(name, 2, keys, make)
+    }
+}
+
+const fn command(name: &'static str, keys: &'static str, make: fn(u32) -> Vec<f32>) -> Sound {
+    Sound {
+        group: Group::Command,
+        ..snd(name, 1, keys, make)
     }
 }
 
@@ -370,6 +402,12 @@ const BLAST_L: &str =
 const LAUNCH: &str = "Control=RANDOM;Volume=69;Priority=HIGH;FShift=-5 5;Range=18;Limit=3";
 const BIG: &str = "Control=RANDOM;Volume=92;Priority=HIGH;FShift=-5 5;Range=18";
 const UI: &str = "Type=GLOBAL;Volume=70;Limit=2";
+// spec: S-0701 claims 8 and 19 (restart the cue on another press)
+const COMMAND: &str = "Type=GLOBAL;Control=INTERRUPT;Volume=68;Priority=HIGH;Limit=1";
+// Limit the moving parts audible around a group of vehicles.
+// spec: S-0701 claims 8 and 23 (short loop for a rotating turret)
+const TURN: &str = "Control=LOOP RANDOM;Volume=27;Priority=LOW;Limit=1;Range=8;FShift=-6 6";
+const YARD: &str = "Volume=59;Limit=2;Range=12";
 const HUM: &str = "Control=LOOP;Volume=34;Priority=LOW;Limit=3;Range=8";
 const WARNING: &str = "Type=GLOBAL;Volume=70;Priority=CRITICAL;Limit=1";
 const LOUD: &str = "Type=GLOBAL;Volume=78;Priority=CRITICAL;Limit=1";
@@ -519,61 +557,24 @@ pub const SOUNDS: &[Sound] = &[
             s,
         )
     }),
-    snd("MovHover", 1, HUM, |s| {
-        seamless(mix(vec![
-            (
-                0.5,
-                0.0,
-                glide(2.0, |t| 110.0 + 3.0 * (t * TAU).sin(), sine),
-            ),
-            (0.3, 0.0, glide(2.0, |_| 165.5, soft_square)),
-            (0.3, 0.0, band(&hiss(2.0, s + 460), 500.0, 1800.0)),
-        ]))
-    }),
-    snd("MovTrack", 1, HUM, |s| {
-        let m = motor(26.0, 0.25, 0.9, s + 470);
-        let n = m.len() as f32 / RATE;
-        let clank = mix((0..12)
-            .map(|k| {
-                (
-                    0.25,
-                    k as f32 * n / 12.5,
-                    fade(band(&hiss(0.05, k + 471), 900.0, 3500.0), 0.001, 0.012),
-                )
-            })
-            .collect());
-        mix(vec![(1.0, 0.0, m), (0.8, 0.0, clank)])
-    }),
-    snd("MovLegs", 1, HUM, |s| {
-        mix((0..10)
-            .map(|k| {
-                (
-                    1.0,
-                    k as f32 * 0.13,
-                    fade(
-                        low(&hiss(0.09, s + k + 480), 1300.0 - 400.0 * (k % 2) as f32),
-                        0.004,
-                        0.022,
-                    ),
-                )
-            })
-            .collect())
-    }),
-    snd("MovCar", 1, HUM, |s| motor(42.0, 0.3, 0.4, s + 490)),
-    snd("MovShip", 1, HUM, |s| {
-        mix(vec![
-            (1.0, 0.0, motor(14.0, 0.1, 0.5, s + 500)),
-            (0.6, 0.0, seamless(low(&hiss(1.6, s + 501), 700.0))),
-        ])
-    }),
-    snd("MovJet", 1, HUM, |s| {
-        seamless(mix(vec![
-            (1.0, 0.0, band(&hiss(2.0, s + 510), 500.0, 3500.0)),
-            (0.2, 0.0, glide(2.0, |_| 1420.0, sine)),
-        ]))
-    }),
-    snd("MovRotor", 1, HUM, |s| motor(17.0, 0.35, 1.6, s + 520)),
-    snd("MovWing", 1, HUM, |s| motor(58.0, 0.6, 0.8, s + 530)),
+    moving("MovBoot", FEET, movement::boots),
+    moving("MovMarch", FEET, movement::march),
+    moving("MovBrush", FEET, movement::brush),
+    moving("MovPaws", FEET, movement::paws),
+    moving("MovTurn", TURN, movement::turret),
+    moving("MovHover", DRIVE, movement::hover),
+    moving("MovFan", DRIVE, movement::fans),
+    moving("MovTrack", DRIVE, movement::tracks),
+    moving("MovTrike", DRIVE, movement::trike),
+    moving("MovLegs", DRIVE, movement::legs),
+    moving("MovCar", DRIVE, movement::car),
+    moving("MovShip", DRIVE, movement::ship),
+    moving("MovWake", DRIVE, movement::wake),
+    moving("MovSwim", DRIVE, movement::swim),
+    moving("MovJet", DRIVE, movement::jet),
+    moving("MovRotor", DRIVE, movement::rotor),
+    moving("MovProp", DRIVE, movement::propellers),
+    moving("MovWing", DRIVE, movement::wings),
     snd("AmbHum", 1, HUM, |_| {
         seamless(mix(vec![
             (0.6, 0.0, glide(2.5, |_| 100.0, sine)),
@@ -594,13 +595,12 @@ pub const SOUNDS: &[Sound] = &[
             (0.7, 0.05, bell(1350.0, 0.03)),
         ])
     }),
-    snd("SndScold", 1, UI, |_| {
-        fade(
-            low(&glide(0.24, |_| 130.0, soft_square), 900.0),
-            0.004,
-            0.12,
-        )
-    }),
+    command("SndGuard", COMMAND, commands::guard),
+    command("SndStop", COMMAND, commands::stop),
+    command("SndScatter", COMMAND, commands::scatter),
+    command("SndScold", COMMAND, commands::refused),
+    command("SndDeploy", YARD, commands::deploy),
+    command("SndPackUp", YARD, commands::pack_up),
     snd("SndMoneyUp", 1, "Type=GLOBAL;Volume=26;Limit=1", |_| {
         bell(2100.0, 0.010)
     }),
@@ -729,6 +729,24 @@ pub fn file(name: &str, take: usize) -> String {
 /// Whole-number samples of a sound, after scaling it to a peak.
 pub fn pcm(mut b: Vec<f32>, peak: f32) -> Pcm {
     level(&mut b, peak);
+    samples(&b)
+}
+
+/// Keep sustained sounds at a common average level. Round off isolated
+/// peaks before setting the gain so one clack cannot bury a whole loop.
+pub(crate) fn balanced(mut b: Vec<f32>, target: f32, ceiling: f32) -> Pcm {
+    let rms = |b: &[f32]| {
+        let power = b.iter().map(|&x| f64::from(x).powi(2)).sum::<f64>();
+        (power / b.len().max(1) as f64).sqrt().max(1e-6) as f32
+    };
+    let drive = 0.29 / rms(&b);
+    crush(&mut b, drive);
+    let gain = (target / rms(&b)).min(ceiling);
+    b.iter_mut().for_each(|x| *x *= gain);
+    samples(&b)
+}
+
+fn samples(b: &[f32]) -> Pcm {
     Pcm {
         sample_rate: RATE as u32,
         channels: 1,
@@ -737,8 +755,18 @@ pub fn pcm(mut b: Vec<f32>, peak: f32) -> Pcm {
 }
 
 impl Sound {
-    /// The sound's take.
+    /// Movement and order sounds to audition with the unit voices.
+    pub fn unit_feedback(&self) -> bool {
+        matches!(self.group, Group::Movement | Group::Command)
+    }
+
+    /// The sound's take, mixed for its role.
     pub fn take(&self, i: usize) -> Pcm {
-        pcm((self.make)(i as u32), 0.9)
+        let b = (self.make)(i as u32);
+        match self.group {
+            Group::Effect => pcm(b, 0.9),
+            Group::Movement => movement::finish(b),
+            Group::Command => balanced(b, 0.15, 0.78),
+        }
     }
 }

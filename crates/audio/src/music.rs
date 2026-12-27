@@ -25,6 +25,9 @@ use glasnost_sim::rng::Rng;
 
 use crate::catalog::FULL;
 
+/// Background music level before the player sets a volume.
+pub const DEFAULT_VOLUME_PERCENT: u8 = 30; // nocite: our own mix
+
 /// Ranged draws a shuffle pick makes before it gives up (S-0703
 /// Constants).
 pub const SHUFFLE_DRAWS: u32 = 1000; // spec: S-0703 claim 6 and Constants (1000 ranged draws)

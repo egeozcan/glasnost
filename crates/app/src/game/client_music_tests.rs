@@ -192,6 +192,10 @@ fn the_loading_track_and_the_first_start() {
     assert_eq!(phase(&c), Phase::Off, "no music at program start");
     start(&mut c, None);
     assert_eq!(phase(&c), Phase::Armed);
+    assert_eq!(
+        c.audio.as_ref().unwrap().mixer().music_volume(),
+        Settings::mixer_level(30)
+    );
     assert_eq!(playing(&c), None, "the loading track stopped");
     c.update(1_000);
     assert_eq!(phase(&c), Phase::Started);

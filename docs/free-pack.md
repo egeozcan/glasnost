@@ -7,13 +7,13 @@ cargo run --release -p glasnost-freepack -- free-pack
 cargo run --release -p glasnost-platform-native -- --game --game-dir free-pack
 ```
 
-Writing the pack takes about three minutes on four cores. The generated folder holds files with the archives' usual extensions, so it is not committed: only its generator is.
+Writing the pack takes about three minutes on four cores. The repository holds the generator and its voice recordings. The generated game archives stay out of version control.
 
 The hosted game ([web.md](web.md), "Hosted site") comes with the pack built in.
 
 ## Provenance
 
-Every picture, model, sound, voice, tune, map, name and number is made by the code in the crate. None is taken from, traced from or modelled on the game's data. The three sides, their units, their stories and all rules values are inventions of the pack; the values are ours and say nothing about the stock ones. Type names and keys that the engine needs by name come from the approved specs and are cited where they are written.
+The crate generates the pictures, models, sound effects, music and maps. The spoken unit replies use our own script and the built-in voices of [Inworld TTS-1.5 Max on fal.ai](https://fal.ai/models/fal-ai/inworld-tts/api). The three sides, their units, their stories and all rules values are inventions of the pack. Nothing comes from the game's data. Type names and keys that the engine needs by name come from the approved specs and are cited where they are written.
 
 ## What it holds
 
@@ -28,7 +28,7 @@ Every picture, model, sound, voice, tune, map, name and number is made by the co
 | Icons | `cameo.rs`, `portrait.rs` | ray-traced scenes of every type and superweapon |
 | Interface | `panel.rs`, `font.rs` | cursors, buttons, health and load pips, the game font |
 | Colours | `palette.rs` | palettes, their theater versions and the voxel lighting table |
-| Sounds and speech | `audio.rs`, `audio/weapons.rs`, `audio/impacts.rs`, `speech.rs`, `text.rs` | effects, three announcers and a voice for every unit, spoken by a small formant synthesiser |
+| Sounds and speech | `audio.rs`, `audio/`, `speech.rs`, `speech/recordings.rs`, `text.rs`, `voices/` | effects, recorded unit replies and three synthesised announcers |
 | Music | `audio/music.rs`, `audio/music/` | three screen themes and six skirmish tracks in stereo |
 | Maps | `maps.rs`, `maps/atlas.rs` | 28 maps for 2 to 8 players, including the 20 below |
 | Texts | `text.rs` | the string table |
@@ -55,7 +55,23 @@ cargo run -p glasnost-freepack --example sheets -- target/weapon-sounds impacts
 
 The filenames use the weapon's `Report` name and a take number. For example, `SndHeavy-1.wav` is one discharge. The twin guns play a report for each round.
 
+## Unit sounds
+
+All 48 playable unit types have three selection replies, three movement replies and three attack replies. The 47 speaking types each have a distinct voice. The Hound growls and huffs. Engineers, harvesters, transports and construction vehicles also answer orders specific to their jobs. Guard clicks twice, Stop once and Scatter three times.
+
+The [source recordings](../crates/freepack/voices/README.md) are local. Building the pack and playing the game need no fal account, key or network connection. The generator adds a radio click and mixes each side's signal. The Compact sounds clear, the Combine has a narrow-band radio and the Choir layers two quieter voices behind the lead.
+
+Footsteps, engines and turning turrets follow their units. Their short loops end after the current pass, and only a few of each sound can play together. Unit replies and movement use the sound-effects volume. The three announcers use the voice volume and their own WAV files in `local.mix`.
+
+To hear each take without building the rest of the pack, run
+
+```sh
+cargo run -p glasnost-freepack --example sheets -- target/unit-sounds units
+```
+
 ## Soundtrack
+
+Background music starts at 30% unless the player has a saved volume setting.
 
 The menu's **Signal Corps** introduces a four-bar horn call. **Stand Down** slows it down for the results screen and **Spool Up** plays it on a sequencer during loading. In a skirmish, **Track Marks** opens with muted guitar and field drums. **Phase Relay**, **Graveyard Shift**, **Numbers Station**, **Overcrank** and **Copperhead** follow in the default play order.
 
@@ -118,6 +134,7 @@ The eight earlier maps keep their original tile indices. A free pack generated w
 
 ## Checks
 
+- `cargo test -p glasnost-freepack --test pack feedback::` plays the compressed sounds through the game mixer. It checks rapid orders, group movement, specialist commands, deployment and the three announcers. It also checks reply timing, volume and the joins in movement loops.
 - `cargo test -p glasnost-freepack --test firing` imports the rules and art settings and exercises every weapon slot, including building occupants. It covers deliberate attacks, guard fire, crossing targets on land and in the air, slopes, splashes, the Cantor's shriek and the Burner's death. The full pack suite also fires the three strategic attacks using the animation lengths read from the archives.
 - `cargo test -p glasnost-freepack` writes the pack and imports it for all six theaters without errors, warnings or missing pictures. It also opens a full skirmish lobby on every map and streams all nine tracks through the native music player. The twenty new layouts have checks for build space, overlapping objects, equal home ore, reachable resources and a three-cell-wide land route between starts. The suite checks that every named sound can be heard, every spoken word is in the dictionary, every label has a text, the sides share no name, weapon or voice, and each start of a map has as much ore.
 - `cargo run --release -p glasnost-freepack --example sheets -- DIR [sounds]` writes contact sheets of the art, and with `sounds` every sound as a WAV file.

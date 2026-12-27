@@ -8,6 +8,8 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+# Decode the original voice recordings while building the pack.
+claxon = "0.4.3"
 glasnost-fmt.workspace = true
 glasnost-vfs.workspace = true
 glasnost-convert.workspace = true
@@ -18,6 +20,7 @@ glasnost-render.workspace = true
 
 [dev-dependencies]
 glasnost-audio.workspace = true
+glasnost-ini.workspace = true
 glasnost-map.workspace = true
 glasnost-sim.workspace = true
 pollster = "0.4"

@@ -9,7 +9,7 @@
 use std::fmt::Write as _;
 
 use crate::buildings::{Civil, Role, Style};
-use crate::{infantry, terrain, units};
+use crate::{infantry, terrain, text, units};
 
 /// The sides: letters of their types, name, style and countries.
 pub const SIDES: [(&str, &str, Style, &[&str]); 3] = [
@@ -756,9 +756,10 @@ Owner=@VC
 /// for the side's letters.
 const BUILDINGS: [(Role, [[i32; 3]; 3], &str); 16] = [
     (
+        // spec: S-0415 claim 9 (the pack-up sound belongs to the building)
         Role::Yard,
         [[2900, 1300, 0], [2900, 1600, 0], [2900, 1200, 0]],
-        "TechLevel=-1\nFactory=BuildingType\nUndeploysInto=%\nConstructionYard=yes\nArmor=concrete\nSight=8\nBaseNormal=yes\nPrerequisite=\n",
+        "TechLevel=-1\nFactory=BuildingType\nUndeploysInto=%\nPackupSound=SndPackUp\nConstructionYard=yes\nArmor=concrete\nSight=8\nBaseNormal=yes\nPrerequisite=\n",
     ),
     (
         Role::Power,
@@ -2114,6 +2115,7 @@ fn superweapon_types() -> Vec<String> {
 }
 
 /// The game-wide settings.
+// spec: S-0701 claims 19 and 24 (command and refusal sounds)
 const GLOBAL: &str = "
 [General]
 Name=Glasnost free pack
@@ -2300,6 +2302,9 @@ GUIMainButtonSound=SndClick
 GUICheckboxSound=SndClick
 GUIComboOpenSound=SndTab
 GUIComboCloseSound=SndTab
+GuardSound=SndGuard
+StopSound=SndStop
+ScatterSound=SndScatter
 ScoldSound=SndScold
 CreditTicks=SndMoneyUp,SndMoneyDown
 RadarOn=SndRadarOn
@@ -2314,8 +2319,7 @@ BuildingRepairedSound=SndRepair
 CreateUnitSound=SndDoor
 CreateInfantrySound=SndDoor
 CreateAircraftSound=SndDoor
-PackupSound=SndDoor
-DeploySound=SndDoor
+DeploySound=SndDeploy
 CrushSound=SndCrush
 StormSound=SndStorm
 LightningSounds=SndThunder
@@ -3188,9 +3192,16 @@ Lifetime=-1
         };
         let who = if id.starts_with("CV") { "" } else { &id };
         let voice = voices(who);
+        // spec: S-0701 claim 23 (infantry get the same movement lifecycle)
+        let steps = match id.as_str() {
+            "VCHOUND" => "MovPaws",
+            _ if id.starts_with("VC") => "MovBrush",
+            _ if id.starts_with("KI") => "MovMarch",
+            _ => "MovBoot",
+        };
         let _ = writeln!(
             out,
-            "\n[{id}]\nUIName=Name:{id}\nName={id}\n{level}Locomotor=@walk\nMovementZone=Infantry\nSpeedType=Foot\nCategory=Soldier\nPip={}\nSize=1\nThreatPosed=10\nSuppressionThreshold=60\n{}VeteranAbilities=STRONGER,FIREPOWER,SIGHT\nEliteAbilities=SELF_HEAL,STRONGER,FIREPOWER,ROF\nDieSound={}\n{voice}{body}",
+            "\n[{id}]\nUIName=Name:{id}\nName={id}\n{level}Locomotor=@walk\nMovementZone=Infantry\nSpeedType=Foot\nCategory=Soldier\nPip={}\nSize=1\nThreatPosed=10\nSuppressionThreshold=60\n{}VeteranAbilities=STRONGER,FIREPOWER,SIGHT\nEliteAbilities=SELF_HEAL,STRONGER,FIREPOWER,ROF\nMoveSound={steps}\nDieSound={}\n{voice}{body}",
             if body.contains("Engineer") {
                 "yellow"
             } else if body.contains("BuildLimit") {
@@ -3216,7 +3227,12 @@ Lifetime=-1
             .replace("Turret=yes\n", "")
             .replace("Turret=no\n", "");
         if units::craft(&id).turret.is_some() {
-            body += "Turret=yes\n";
+            // spec: S-0701 claim 23 (the attached sound while turning)
+            body += "Turret=yes\nTurretRotateSound=MovTurn\n";
+        }
+        // spec: S-0415 claim 6 (the deploy sound belongs to the vehicle)
+        if body.contains("DeploysInto=") {
+            body += "DeploySound=SndDeploy\n";
         }
         let level = if body.contains("TechLevel=") {
             ""
@@ -3250,7 +3266,7 @@ Lifetime=-1
             "\n[{id}]\nUIName=Name:{id}\nName={id}\n{level}{motion}ROT={}\nCategory=AFV\nSize=3\nThreatPosed=15\nCrewed=no\nExplosion={}\nDebrisAnims=DEBRIS1,DEBRIS2\nMinDebris=2\nMaxDebris=5\nBombable=yes\nVeteranAbilities=STRONGER,FIREPOWER,SIGHT\nEliteAbilities=SELF_HEAL,STRONGER,FIREPOWER,ROF\nMoveSound={}\nDieSound=Wreck\n{}{}",
             rotation,
             burst(&id),
-            move_sound(&id, body.contains("JumpjetSpeed")),
+            move_sound(&id),
             voices(who),
             body,
         );
@@ -3260,7 +3276,7 @@ Lifetime=-1
             out,
             "\n[{id}]\nUIName=Name:{id}\nName={id}\nTechLevel=1\nLocomotor=@fly\nMovementZone=Fly\nSpeedType=Winged\nLandable=yes\nAirportBound=yes\nCrashable=yes\nCategory=AirPower\nPipScale=Ammo\nThreatPosed=20\nConsideredAircraft=yes\nExplosion={}\nVeteranAbilities=STRONGER,FIREPOWER\nEliteAbilities=STRONGER,FIREPOWER,ROF\nMoveSound={}\nDieSound=Wreck\n{}{}",
             burst(&id),
-            move_sound(&id, true),
+            move_sound(&id),
             voices(&id),
             section_body(AIRCRAFT, &id)
         );
@@ -3355,25 +3371,38 @@ fn burst(id: &str) -> &'static str {
     }
 }
 
-fn move_sound(id: &str, air: bool) -> &'static str {
-    match (&id[..2], air, naval(id)) {
-        ("ME", true, _) => "MovJet",
-        ("KI", true, _) => "MovRotor",
-        ("VC", true, _) => "MovWing",
-        (_, _, true) => "MovShip",
-        ("ME", ..) => "MovHover",
-        ("VC", ..) => "MovLegs",
-        ("KI", ..) => "MovTrack",
+// spec: S-0701 claim 23 (MoveSound)
+fn move_sound(id: &str) -> &'static str {
+    match id {
+        "MESWIFT" => "MovJet",
+        "MEKITE" | "MEBARGE" => "MovFan",
+        "KIRIVET" => "MovTrike",
+        "KIBOMB" => "MovProp",
+        "KIGYRO" => "MovRotor",
+        "VCMOTH" | "VCWASP" => "MovWing",
+        _ if naval(id) => match &id[..2] {
+            "ME" => "MovWake",
+            "VC" => "MovSwim",
+            _ => "MovShip",
+        },
+        _ if id.starts_with("ME") => "MovHover",
+        _ if id.starts_with("VC") => "MovLegs",
+        _ if id.starts_with("KI") => "MovTrack",
         _ => "MovCar",
     }
 }
 
 /// The voice settings of a unit that has a voice.
+// spec: S-0701 claims 16 to 18 and F6 (the elite secondary has its own key)
 fn voices(id: &str) -> String {
-    if id.is_empty() {
-        return String::new();
+    let mut out = String::new();
+    for r in text::responses().filter(|r| r.unit == id) {
+        let _ = writeln!(out, "Voice{}={}", r.action, r.name());
+        if r.action == "SecondaryWeaponAttack" {
+            let _ = writeln!(out, "VoiceSecondaryEliteWeaponAttack={}", r.name());
+        }
     }
-    format!("VoiceSelect={id}Sel\nVoiceMove={id}Mov\nVoiceAttack={id}Att\nVoiceFeedback=\n")
+    out
 }
 
 /// The settings a text gives in a section.

@@ -2,10 +2,10 @@
 //! game's own file formats, so that Glasnost can be played without an
 //! install of the game.
 //!
-//! Everything here is made by this crate: the settings, models, sprites,
-//! terrain, effects, fonts, sounds, speech, music and maps. None of it is
-//! taken from, traced from or modelled on the original game's data; the
-//! three sides, their units and all numbers are inventions of the pack.
+//! The crate generates the settings, models, sprites, terrain, effects,
+//! fonts, sounds, music and maps. It mixes the unit replies from our own
+//! recorded scripts in `voices/`. The three sides, their units and all
+//! numbers are inventions of the pack. Nothing comes from the game's data.
 //! [`pack::write`] puts the result into a folder of archives that the
 //! ordinary importer reads like an install.
 //!

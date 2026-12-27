@@ -1,8 +1,8 @@
 //! `cargo run --release -p glasnost-freepack --example sheets -- DIR` writes
 //! contact sheets of the art. Append `sounds` to export all sounds as WAVs,
 //! `weapons` for every take of the firing sounds, `impacts` for hits and splashes,
-//! or `music` for just the
-//! soundtrack, numbered and titled in play order.
+//! `units` for unit responses, commands and movement, or `music` for just
+//! the soundtrack, numbered and titled in play order.
 
 use std::path::PathBuf;
 
@@ -134,11 +134,25 @@ fn sounds(dir: &std::path::Path, group: &str) {
     let save = |name: String, p: glasnost_fmt::pcm::Pcm| {
         std::fs::write(dir.join(format!("{name}.wav")), p.to_wav()).unwrap();
     };
-    if matches!(group, "weapons" | "impacts") {
-        let reports = if group == "weapons" {
-            rules::weapon_reports()
-        } else {
-            rules::impact_reports()
+    if matches!(group, "sounds" | "units") {
+        for r in text::responses() {
+            for i in 0..r.lines.len() {
+                save(
+                    format!("voice-{}-{}-{}", r.unit, r.action, i + 1),
+                    r.take(i),
+                );
+            }
+        }
+    }
+    if matches!(group, "weapons" | "impacts" | "units") {
+        let reports = match group {
+            "weapons" => rules::weapon_reports(),
+            "impacts" => rules::impact_reports(),
+            _ => audio::SOUNDS
+                .iter()
+                .filter(|s| s.unit_feedback())
+                .map(|s| s.name)
+                .collect(),
         };
         for sound in audio::SOUNDS.iter().filter(|s| reports.contains(s.name)) {
             for i in 0..sound.takes {
@@ -159,20 +173,9 @@ fn sounds(dir: &std::path::Path, group: &str) {
     if music_only {
         return;
     }
-    for (id, lines) in text::LINES {
-        for (i, l) in lines.iter().enumerate() {
-            save(
-                format!("voice-{id}-{i}"),
-                audio::pcm(speech::line(l, speech::voice_of(id), 3), 0.9),
-            );
-        }
-    }
-    for id in ["NME", "NKI", "NVC"] {
-        for n in text::NEWS {
-            save(
-                format!("news-{id}-{}", n.0),
-                audio::pcm(speech::line(n.1, speech::voice_of(id), 3), 0.9),
-            );
+    for (_, _, id) in text::ANNOUNCERS {
+        for (i, n) in text::NEWS.iter().enumerate() {
+            save(format!("news-{id}-{}", n.0), speech::announcement(id, i));
         }
     }
     for s in audio::SOUNDS {
@@ -235,7 +238,7 @@ fn main() {
     if want("panel") {
         interface(&dir, &save);
     }
-    if let Some(group @ ("sounds" | "music" | "weapons" | "impacts")) = only.as_deref() {
+    if let Some(group @ ("sounds" | "music" | "weapons" | "impacts" | "units")) = only.as_deref() {
         sounds(&dir, group);
     }
 }

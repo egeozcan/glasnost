@@ -468,7 +468,7 @@ What is stored (all fields optional on load):
 |---|---|---|---|
 | Sound-effects volume | `sound` | 0 to 100 percent, 100 (S-0701 F3, option at full) | `Mixer::set_volume`, level = percent x 16384 / 100 |
 | Voice volume | `voices` | 0 to 100, 100 (S-0701 claim 35) | `Mixer::set_voice_volume`, scales the announcement voice (new) |
-| Music volume | `music` | 0 to 100, 100 | `Mixer::set_music_volume`, scales the music voice linearly (step C1, "Music (M8 step C1 part 1)") |
+| Music volume | `music` | 0 to 100, 30 | `Mixer::set_music_volume`, scales the music voice linearly (step C1, "Music (M8 step C1 part 1)") |
 | Scroll speed | `scroll` | index 0 fastest to 6 slowest, 3 (S-0101 Terms and Import mapping) | `Session::scroll_index`, replacing the fixed default in the edge, drag and arrow scroll |
 | Display scale | `display` | `auto`, 1, 2, 3, `auto` (our own; lead's request 2026-11-10) | screen pixels per view pixel for the whole picture (see "Display scale and readable text" in [client.md](dev/client.md)); a file without the key loads as `auto` |
 | Interface size | `scale` | 100, 125, 150, 200, 300 percent, 100 (our own) | the interface scale of step C3 (see "Accessibility (M8 step C3)"), in view pixels; named *Display scale* on the screen until the display scale came |

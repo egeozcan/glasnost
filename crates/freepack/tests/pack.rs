@@ -14,6 +14,7 @@ use glasnost_vfs::source::FileSource;
 use glasnost_vfs::theater::Theater;
 use glasnost_vfs::{GameOptions, MountOptions, PickedFile, Vfs};
 
+mod feedback;
 mod strikes;
 mod support;
 
@@ -207,13 +208,6 @@ fn every_named_sound_plays() {
             }
         }
     }
-    for (name, keys) in ini("evamd.ini") {
-        for (k, v) in keys {
-            if ["Allied", "Russian", "Yuri"].contains(&k.as_str()) && !heard(&v) {
-                faults.insert(format!("{name}: no sample {v}"));
-            }
-        }
-    }
     let is_sound = |k: &str| {
         k == "Report" || k.ends_with("Sound") || k.starts_with("Voice") || k == "StartSound"
     };
@@ -346,11 +340,17 @@ fn every_theme_plays_in_stereo() {
     }
 }
 
-/// Every word of every line is in the speech dictionary.
+/// A unit has distinct lines for its actions, all in the speech dictionary.
 #[test]
 fn every_line_can_be_spoken() {
-    let lines = text::LINES.iter().flat_map(|l| l.1);
-    for line in lines.chain(text::NEWS.iter().map(|n| n.1)) {
+    let mut heard = BTreeSet::new();
+    for r in text::responses() {
+        for &line in r.lines {
+            assert!(heard.insert((r.unit, line)), "{} repeats {line}", r.unit);
+            assert!(speech::sounds(line).is_ok(), "{line}");
+        }
+    }
+    for &(_, line, _) in text::NEWS {
         assert!(speech::sounds(line).is_ok(), "{line}");
     }
 }
