@@ -4,7 +4,7 @@
 use glasnost_vfs::{GameOptions, PickedFile, Vfs};
 
 /// Mounts the picked files into a [`Vfs`] and returns a human-readable summary.
-pub async fn mount(files: Vec<PickedFile>) -> Result<(Vfs, String), String> {
+pub(crate) async fn mount(files: Vec<PickedFile>) -> Result<(Vfs, String), String> {
     let mut vfs = Vfs::default();
     let report = vfs.mount_install(files).await;
     // The game's search order (S-0005), loose data files off (PLAN.md 4.3).
@@ -75,7 +75,7 @@ pub fn native_files(dir: &std::path::Path) -> Result<Vec<PickedFile>, String> {
 
 /// Id of the folder input element in `web/index.html` and `site/index.html`.
 #[cfg(target_arch = "wasm32")]
-pub const PICKER_ID: &str = "glasnost-folder";
+pub(crate) const PICKER_ID: &str = "glasnost-folder";
 
 #[cfg(target_arch = "wasm32")]
 fn picker() -> Option<web_sys::HtmlInputElement> {
@@ -90,7 +90,7 @@ fn picker() -> Option<web_sys::HtmlInputElement> {
 
 /// Opens the browser's folder dialog.
 #[cfg(target_arch = "wasm32")]
-pub fn open_folder_picker() {
+pub(crate) fn open_folder_picker() {
     if let Some(input) = picker() {
         input.click();
     }

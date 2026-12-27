@@ -116,7 +116,14 @@ fn free_pack(root: &Path, reuse: bool) -> Result<PathBuf, String> {
     web::run_cmd(
         Command::new(cargo)
             .current_dir(root)
-            .args(["run", "--release", "--package", "glasnost-freepack", "--"])
+            .args([
+                "run",
+                "--release",
+                "--locked",
+                "--package",
+                "glasnost-freepack",
+                "--",
+            ])
             .arg(&dir),
     )?;
     Ok(dir)
@@ -255,9 +262,10 @@ fn parse_tree_packages(stdout: &str) -> Result<BTreeSet<(String, String)>, Strin
 /// `name version (licence)`, with their folders.
 ///
 /// Uses `cargo tree` on `glasnost-platform-web` with the site's exact target
-/// and feature flags (`--no-default-features --features start`) so feature
-/// unification from other workspace members cannot pull unused crates (such
-/// as `egui` or native-only features) into `licenses.txt`.
+/// and feature flags (`web::client_cargo_args(false)`) so feature unification
+/// from other workspace members cannot pull unused crates (such as `egui` or
+/// native-only features) into `licenses.txt`, and excludes host-only
+/// proc-macro dependencies (`--edges normal,no-proc-macro`).
 fn compiled_in(root: &Path) -> Result<Vec<(String, PathBuf)>, String> {
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
     let tree = Command::new(cargo)
@@ -265,16 +273,10 @@ fn compiled_in(root: &Path) -> Result<Vec<(String, PathBuf)>, String> {
         .arg("tree")
         .arg("--manifest-path")
         .arg(root.join("Cargo.toml"))
+        .args(web::client_cargo_args(false))
         .args([
-            "--package",
-            web::PACKAGE,
-            "--target",
-            web::TARGET,
-            "--no-default-features",
-            "--features",
-            "start",
             "--edges",
-            "normal",
+            "normal,no-proc-macro",
             "--prefix",
             "none",
             "--format",
@@ -292,6 +294,11 @@ fn compiled_in(root: &Path) -> Result<Vec<(String, PathBuf)>, String> {
     let tree_pkgs = parse_tree_packages(&String::from_utf8_lossy(&tree.stdout))?;
     let md = MetadataCommand::new()
         .manifest_path(root.join("Cargo.toml"))
+        .other_options([
+            "--filter-platform".to_owned(),
+            web::TARGET.to_owned(),
+            "--locked".to_owned(),
+        ])
         .exec()
         .map_err(|e| format!("cargo metadata failed: {e}"))?;
     let by_key: BTreeMap<_, _> = md
@@ -406,8 +413,8 @@ proc-macro2 v1.0.107 (*)
     }
 
     /// The hosted site's compiled-in crate list and licence notice exclude the
-    /// viewer's `egui` stack and bundled Droid Sans font while keeping core web
-    /// dependencies.
+    /// viewer's `egui` stack, bundled Droid Sans font and host-only proc-macro
+    /// crates while keeping core web dependencies.
     #[test]
     fn site_licences_omit_viewer_crates_and_font() {
         let root = workspace::root();
@@ -419,7 +426,17 @@ proc-macro2 v1.0.107 (*)
         assert!(names.contains(&"wasm-bindgen"));
         assert!(names.contains(&"wgpu"));
         assert!(names.contains(&"winit"));
-        for excluded in ["egui", "egui-wgpu", "epaint", "emath", "ecolor"] {
+        for excluded in [
+            "egui",
+            "egui-wgpu",
+            "epaint",
+            "emath",
+            "ecolor",
+            "syn",
+            "quote",
+            "proc-macro2",
+            "wasm-bindgen-macro",
+        ] {
             assert!(
                 !names.contains(&excluded),
                 "{excluded} should not be in site client dependencies"
@@ -429,5 +446,6 @@ proc-macro2 v1.0.107 (*)
         assert!(!notice.contains("Droid Sans"));
         assert!(!notice.contains("with the font above"));
         assert!(!notice.contains("egui "));
+        assert!(!notice.contains("wasm-bindgen-macro "));
     }
 }

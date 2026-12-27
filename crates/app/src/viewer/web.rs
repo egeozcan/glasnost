@@ -9,11 +9,11 @@ use winit::event_loop::EventLoopProxy;
 
 use super::ViewerEvent;
 use super::tasks;
-pub use crate::files::open_folder_picker;
+pub(crate) use crate::files::{on_folder_picked, open_folder_picker};
 
 /// Mounts whatever folder the user picks.
 pub(super) fn install_folder_picker(proxy: EventLoopProxy<ViewerEvent>) {
-    crate::files::on_folder_picked(move |files| {
+    on_folder_picked(move |files| {
         let proxy = proxy.clone();
         wasm_bindgen_futures::spawn_local(async move {
             let result = tasks::mount(files).await;

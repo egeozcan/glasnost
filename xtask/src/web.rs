@@ -1,6 +1,7 @@
 //! `cargo xtask web`: builds the wasm demo into `dist/web` and optionally
 //! serves it on 127.0.0.1 (see docs/web.md).
 
+use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
@@ -10,6 +11,7 @@ use crate::workspace;
 
 pub const PACKAGE: &str = "glasnost-platform-web";
 const WASM_NAME: &str = "glasnost_platform_web.wasm";
+const BUILD_LOCK_NAME: &str = ".glasnost-web-build.lock";
 pub const TARGET: &str = "wasm32-unknown-unknown";
 /// Cargo profile used for release wasm builds (`Cargo.toml`).
 pub const RELEASE_PROFILE: &str = "wasm-release";
@@ -108,6 +110,57 @@ fn maybe_wasm_opt(wasm: &Path) -> Result<(), String> {
     })
 }
 
+/// Cargo feature selection arguments for the web client.
+///
+/// With `viewer == false` (the hosted site), disables default features and
+/// enables only `start` so `egui`, `egui-wgpu` and the viewer's font stay out
+/// of both the bundle and the licence inventory.
+pub fn client_feature_args(viewer: bool) -> &'static [&'static str] {
+    if viewer {
+        &[]
+    } else {
+        &["--no-default-features", "--features", "start"]
+    }
+}
+
+/// Shared Cargo arguments selecting the web client package, target, lockfile
+/// enforcement and feature set. Used by both `cargo build` and `cargo tree`
+/// so the built binary and generated `licenses.txt` cannot diverge.
+pub fn client_cargo_args(viewer: bool) -> Vec<&'static str> {
+    let mut args = vec!["--locked", "--package", PACKAGE, "--target", TARGET];
+    args.extend_from_slice(client_feature_args(viewer));
+    args
+}
+
+/// Exclusive advisory lock guarding `target/<target>/<profile>/glasnost_platform_web.wasm`
+/// across `cargo build` and `wasm-bindgen` so concurrent viewer and hosted-site
+/// builds cannot overwrite each other's intermediate `.wasm` binary.
+struct ArtifactLock(File);
+
+impl ArtifactLock {
+    fn acquire(path: &Path) -> Result<Self, String> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+        }
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        file.lock()
+            .map_err(|e| format!("lock {}: {e}", path.display()))?;
+        Ok(Self(file))
+    }
+}
+
+impl Drop for ArtifactLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 /// Builds the wasm client (`glasnost-platform-web`) into `out`, returning the
 /// Cargo profile name used (`wasm-release` or `debug`).
 ///
@@ -119,21 +172,22 @@ pub fn build_client(release: bool, viewer: bool, out: &Path) -> Result<&'static 
     let version = locked_wasm_bindgen(&root)?;
     check_cli(&version)?;
 
+    let profile = if release { RELEASE_PROFILE } else { "debug" };
+    let profile_dir = target_dir(&root).join(TARGET).join(profile);
+    let artifact_lock = ArtifactLock::acquire(&profile_dir.join(BUILD_LOCK_NAME))?;
+
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
     let mut build = Command::new(cargo);
     build
         .current_dir(&root)
-        .args(["build", "--package", PACKAGE, "--target", TARGET]);
+        .arg("build")
+        .args(client_cargo_args(viewer));
     if release {
         build.args(["--profile", RELEASE_PROFILE]);
     }
-    if !viewer {
-        build.args(["--no-default-features", "--features", "start"]);
-    }
     run_cmd(&mut build)?;
 
-    let profile = if release { RELEASE_PROFILE } else { "debug" };
-    let wasm = target_dir(&root).join(TARGET).join(profile).join(WASM_NAME);
+    let wasm = profile_dir.join(WASM_NAME);
     let _ = std::fs::remove_dir_all(out);
     std::fs::create_dir_all(out).map_err(|e| e.to_string())?;
     run_cmd(
@@ -143,6 +197,8 @@ pub fn build_client(release: bool, viewer: bool, out: &Path) -> Result<&'static 
             .arg(out)
             .arg(&wasm),
     )?;
+    drop(artifact_lock);
+
     if release {
         maybe_wasm_opt(&out.join(BOUND_WASM_NAME))?;
     }
@@ -273,5 +329,58 @@ mod tests {
         let debug = wasm_bindgen_args(false);
         assert!(!debug.contains(&"--remove-name-section"));
         assert!(!debug.contains(&"--remove-producers-section"));
+    }
+
+    #[test]
+    fn client_feature_and_cargo_args_match_variant() {
+        assert!(client_feature_args(true).is_empty());
+        assert_eq!(
+            client_feature_args(false),
+            &["--no-default-features", "--features", "start"]
+        );
+
+        let viewer_args = client_cargo_args(true);
+        assert!(viewer_args.contains(&"--locked"));
+        assert!(viewer_args.contains(&PACKAGE));
+        assert!(viewer_args.contains(&TARGET));
+        assert!(!viewer_args.contains(&"--no-default-features"));
+
+        let site_args = client_cargo_args(false);
+        assert!(site_args.contains(&"--locked"));
+        assert!(site_args.contains(&PACKAGE));
+        assert!(site_args.contains(&TARGET));
+        assert!(site_args.ends_with(client_feature_args(false)));
+    }
+
+    #[test]
+    fn artifact_lock_excludes_concurrent_handle_until_dropped() {
+        struct TempDirGuard(PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let dir = TempDirGuard(
+            std::env::temp_dir().join(format!("glasnost-xtask-lock-test-{}", std::process::id())),
+        );
+        let _ = std::fs::remove_dir_all(&dir.0);
+        let lock_path = dir.0.join("nested").join(BUILD_LOCK_NAME);
+
+        let guard = ArtifactLock::acquire(&lock_path).expect("acquire lock");
+        let contender = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .expect("open lock file");
+        assert!(
+            matches!(contender.try_lock(), Err(std::fs::TryLockError::WouldBlock)),
+            "second handle should see WouldBlock while ArtifactLock is held"
+        );
+        drop(contender);
+        drop(guard);
+
+        let reacquired = ArtifactLock::acquire(&lock_path).expect("reacquire lock after drop");
+        drop(reacquired);
     }
 }

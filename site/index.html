@@ -152,17 +152,24 @@
         if (file.size !== entry.size) throw new Error(`${entry.file} is incomplete`);
         return file;
       };
+      let kept;
       try {
-        const kept = await cache?.match(url);
-        if (kept) {
+        kept = await cache?.match(url);
+      } catch (e) {
+        console.warn(`cache lookup for ${entry.file} failed:`, e);
+      }
+      if (kept) {
+        try {
           const stream = kept.body ?? (await kept.blob()).stream();
           const file = await unpack(stream);
           received(entry.packed);
           return file;
+        } catch (e) {
+          console.warn(`downloading ${entry.file} again:`, e);
+          try {
+            await cache?.delete(url);
+          } catch {}
         }
-      } catch (e) {
-        console.warn(`downloading ${entry.file} again:`, e);
-        await cache?.delete(url).catch(() => {});
       }
       const abort = new AbortController();
       const response = await get(url, { signal: abort.signal });
@@ -174,32 +181,70 @@
         },
       }));
       if (!cache) {
-        return await unpack(counted);
+        try {
+          return await unpack(counted);
+        } catch (e) {
+          abort.abort();
+          throw e;
+        }
       }
       const [forCache, forUnpack] = counted.tee();
+      // Gate the cache stream's EOF on unpack and size validation so
+      // cache.put() never commits unverified bytes or deletes a shared entry.
+      let resolveVerified, rejectVerified;
+      const verified = new Promise((resolve, reject) => {
+        resolveVerified = resolve;
+        rejectVerified = reject;
+      });
+      verified.catch(() => {});
+      let gateController;
+      const gatedCache = forCache.pipeThrough(new TransformStream({
+        start(controller) {
+          gateController = controller;
+        },
+        transform(chunk, controller) {
+          controller.enqueue(chunk);
+        },
+        async flush() {
+          await verified;
+        },
+      }));
       // A full or refused cache costs only the next visit's download.
-      const caching = cache
-        .put(url, new Response(forCache))
-        .catch((e) => {
-          console.warn("not kept:", e);
-          return forCache.cancel().catch(() => {});
+      let unpackFailed = false;
+      let caching;
+      try {
+        caching = Promise.resolve(cache.put(url, new Response(gatedCache)));
+      } catch (e) {
+        caching = Promise.reject(e);
+      }
+      caching = caching.catch((e) => {
+        if (!unpackFailed) console.warn("not kept:", e);
+        return gatedCache.cancel().catch(() => {
+          gateController.error(e);
         });
+      });
       let file;
       try {
         file = await unpack(forUnpack);
       } catch (e) {
+        unpackFailed = true;
         abort.abort();
+        rejectVerified(e);
+        gateController.error(e);
         await forUnpack.cancel().catch(() => {});
         await caching;
-        await cache.delete(url).catch(() => {});
         throw e;
       }
+      resolveVerified();
       await caching;
       return file;
     }
 
     async function pack(entries) {
-      const cache = await globalThis.caches?.open("glasnost-pack").catch(() => null);
+      let cache = null;
+      try {
+        cache = await globalThis.caches?.open("glasnost-pack") ?? null;
+      } catch {}
       const total = entries.reduce((sum, e) => sum + e.packed, 0);
       const bar = $("bar");
       let done = 0;
@@ -224,9 +269,19 @@
       }
       flush();
       // Archives of earlier versions.
-      const current = new Set(entries.map((e) => new URL(e.file, document.baseURI).href));
-      for (const old of await cache?.keys().catch(() => []) ?? []) {
-        if (!current.has(old.url)) await cache.delete(old);
+      if (cache) {
+        const current = new Set(entries.map((e) => new URL(e.file, document.baseURI).href));
+        let keys = [];
+        try {
+          keys = await cache.keys() ?? [];
+        } catch {}
+        for (const old of keys) {
+          if (!current.has(old.url)) {
+            try {
+              await cache.delete(old);
+            } catch {}
+          }
+        }
       }
       return files;
     }
