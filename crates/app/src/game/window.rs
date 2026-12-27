@@ -315,6 +315,9 @@ struct Viewport {
     /// Keep a suppressed sample separate until a button can use it. A
     /// refit must still follow the old hover if a late touch arrived on blur.
     quiet_mouse: Option<PointerEvent>,
+    /// A touch hides hover but leaves the mouse in place. CursorLeft
+    /// retires the sample for hover, keeping it only for captured buttons.
+    mouse_present: bool,
     /// Only a live hover follows a display change. A captured release
     /// still needs the last position after CursorLeft (S-0214 claim 34).
     hover: Option<Point>,
@@ -432,6 +435,7 @@ impl Viewport {
     ) -> bool {
         if client.mouse_quiet(now) {
             self.quiet_mouse = Some(self.event(raw));
+            self.mouse_present = true;
             return false;
         }
         // spec: S-0214 claim 34 (a) and (c). Keep the outside release pixel.
@@ -443,8 +447,9 @@ impl Viewport {
     fn moved(&mut self, client: &mut Client, event: (f64, f64)) {
         self.quiet_mouse = None;
         self.mouse = self.event(event);
-        let p = self.position(client);
-        self.update(client, p);
+        self.mouse_present = true;
+        let p = self.track_mouse(client);
+        client.pointer_moved(p);
     }
 
     /// A delayed event cannot switch the keyboard or erase a mouse hover
@@ -462,12 +467,16 @@ impl Viewport {
         }
     }
 
-    fn update(&mut self, client: &mut Client, p: Point) {
+    /// A move and a press both establish a live mouse position. Only a
+    /// move dispatches motion, which can steer a drag (S-0214 claim 34).
+    fn track_mouse(&mut self, client: &Client) -> Point {
+        let p = self.position(client);
         self.hover = (!super::band::outside(p, client.size)).then_some(p);
-        client.pointer_moved(p);
+        p
     }
 
     fn left(&mut self, client: &mut Client) {
+        self.mouse_present = false;
         self.hover = None;
         client.pointer_left();
     }
@@ -491,11 +500,11 @@ impl Viewport {
             }
         }
         let Some(old) = self.hover else { return };
-        let p = self.position(client);
+        let p = self.track_mouse(client);
         if p != old {
             // spec: S-0111 claim 20 (a new view pixel starts its wait now).
             options.sync_event_clock(client, now_ms());
-            self.update(client, p);
+            client.pointer_moved(p);
         }
     }
 
@@ -512,6 +521,12 @@ impl Viewport {
         if client.mouse_quiet(now) {
             return false;
         }
+        let button = match button {
+            MouseButton::Left => Some(Button::Left),
+            MouseButton::Right => Some(Button::Right),
+            MouseButton::Middle => None,
+            _ => return false,
+        };
         if !client.game_input_blocked()
             && let Some(event) = self.quiet_mouse.take()
         {
@@ -519,24 +534,31 @@ impl Viewport {
         }
         self.record_input_source(client, false);
         options.sync_event_clock(client, now);
-        match button {
-            MouseButton::Left => self.button(client, Button::Left, state, mods),
-            MouseButton::Right => self.button(client, Button::Right, state, mods),
-            MouseButton::Middle => client.middle_button(self.position(client)),
-            _ => return false,
-        }
-        true
-    }
-
-    fn button(&self, client: &mut Client, b: Button, state: ElementState, mods: Modifiers) {
-        let p = self.position(client);
-        match state {
-            ElementState::Pressed => client.pointer_down(b, p),
-            ElementState::Released => {
+        // Track the pre-dispatch pixel so a settings change can refit it.
+        let p = if state.is_pressed() && client.focused && self.mouse_present {
+            self.track_mouse(client)
+        } else {
+            self.position(client)
+        };
+        match (button, state) {
+            (None, _) => client.middle_button(p),
+            (Some(b), ElementState::Pressed) => client.pointer_down(b, p),
+            (Some(b), ElementState::Released) => {
                 client.next_seed = host_seed();
                 client.pointer_up(b, p, mods);
             }
         }
+        // The game samples the raw release pixel even after CursorLeft.
+        // Retire that pointer again when the last sample was still inside
+        // (S-0214 claim 34 (a), (c), (f)).
+        if state == ElementState::Released
+            && client.focused
+            && self.hover.is_none()
+            && client.shell.screen == Screen::Game
+        {
+            client.pointer_left();
+        }
+        true
     }
 }
 
@@ -3089,12 +3111,129 @@ mod tests {
             s.step();
         }
         let _ = client.frame();
-        for state in [ElementState::Pressed, ElementState::Released] {
-            pointer.button(&mut client, Button::Left, state, Modifiers::default());
-        }
+        stationary_click(&mut pointer, &mut client, MouseButton::Left, 0);
         let mut clicks = client.session.as_ref().unwrap().play.capture.clicks();
         assert_eq!(clicks.next().map(|c| c.cell), Some(cell));
         assert!(clicks.next().is_none());
+    }
+
+    /// A native window with a live battlefield past the opening order
+    /// block (S-0201 claim 14).
+    fn native_pointer_game(scale: f64) -> (Client, Viewport) {
+        let mut c = started_client(2);
+        c.cpu_map = false;
+        c.set_window((2560, 1600), scale);
+        let s = c.session.as_mut().unwrap();
+        while s.play.game.world.tick <= s.play.game.world.orders_blocked_through {
+            s.step();
+        }
+        let _ = c.frame();
+        let pointer = Viewport {
+            window_size: (2560, 1600),
+            ..Default::default()
+        };
+        (c, pointer)
+    }
+
+    fn stationary_click(pointer: &mut Viewport, c: &mut Client, button: MouseButton, now: i64) {
+        let options = GameOptions::default();
+        for state in [ElementState::Pressed, ElementState::Released] {
+            assert!(pointer.mouse_input(c, &options, button, state, Modifiers::default(), now));
+            pointer.refit(c, &options);
+        }
+    }
+
+    /// spec: S-0111 claim 20, S-0214 claim 35. Middle sets the cursor
+    /// without clicking. A later refit must keep it over the next click.
+    #[test]
+    fn a_middle_click_after_touch_restores_the_stationary_cursor_across_a_scale_change() {
+        let options = GameOptions::default();
+        let raw = (81.0, 61.0);
+        for during_touch in [false, true] {
+            let (mut c, mut pointer) = native_pointer_game(2.0);
+            if !during_touch {
+                assert!(pointer.cursor_moved(&mut c, &options, raw, 0));
+            }
+            for (phase, now) in [(touch::Phase::Start, 1), (touch::Phase::Cancel, 3)] {
+                pointer.record_input_source(&c, true);
+                c.touch(phase, 1, Point::new(500, 300), now, Modifiers::default());
+                pointer.refit(&mut c, &options);
+                if during_touch && phase == touch::Phase::Start {
+                    assert!(!pointer.cursor_moved(&mut c, &options, raw, 2));
+                }
+                assert_eq!(pointer.hover, None);
+            }
+            let ready = 3 + touch::MOUSE_QUIET_MS;
+            assert!(!pointer.mouse_input(
+                &mut c,
+                &options,
+                MouseButton::Back,
+                ElementState::Pressed,
+                Modifiers::default(),
+                ready,
+            ));
+            assert!(pointer.touch_input);
+            assert_eq!(pointer.hover, None);
+            stationary_click(&mut pointer, &mut c, MouseButton::Middle, ready);
+            let old = Point::new(40, 30);
+            let s = c.session.as_mut().unwrap();
+            assert_eq!(s.look().cursor, Some(s.under(old).0));
+
+            c.set_window((2560, 1600), 1.0);
+            pointer.refit(&mut c, &options);
+            let _ = c.frame();
+            let at = Point::new(81, 61);
+            assert_eq!(pointer.position(&c), at);
+            let s = c.session.as_mut().unwrap();
+            let cursor = s.look().cursor;
+            let cell = s.under(at).0;
+            assert_ne!(cell, s.under(old).0);
+            stationary_click(&mut pointer, &mut c, MouseButton::Left, ready + 1);
+            let mut clicks = c.session.as_ref().unwrap().play.capture.clicks();
+            let clicked = clicks.next().map(|click| click.cell);
+            assert_eq!(clicked, Some(cell));
+            assert_eq!(cursor, clicked, "mouse moved during touch: {during_touch}");
+            assert!(clicks.next().is_none());
+        }
+    }
+
+    /// design: touchpad scrolling. A quiet sample promoted by a left
+    /// click must still route a swipe to the map after a 1x to 2x refit.
+    /// spec: S-0101 claim 8, S-0411 claim 18.
+    #[test]
+    fn a_stationary_click_after_touch_keeps_pixel_scrolling_over_the_map() {
+        let (mut c, mut pointer) = native_pointer_game(1.0);
+        let options = GameOptions::default();
+        for phase in [touch::Phase::Start, touch::Phase::Cancel] {
+            pointer.record_input_source(&c, true);
+            c.touch(phase, 1, Point::new(500, 300), 0, Modifiers::default());
+        }
+        assert!(!pointer.cursor_moved(&mut c, &options, (1600.0, 800.0), 1));
+        assert_eq!(pointer.hover, None);
+        stationary_click(
+            &mut pointer,
+            &mut c,
+            MouseButton::Left,
+            touch::MOUSE_QUIET_MS,
+        );
+        c.set_window((2560, 1600), 2.0);
+        pointer.refit(&mut c, &options);
+        let _ = c.frame();
+        let at = Point::new(800, 400);
+        assert_eq!(pointer.position(&c), at);
+        let s = c.session.as_mut().unwrap();
+        assert!(s.on_map(at));
+        assert_eq!(s.look().cursor, Some(s.under(at).0));
+        let before = s.centre();
+        let pitch = s.strip_pitch();
+        let swipe = winit::event::MouseScrollDelta::PixelDelta(winit::dpi::PhysicalPosition::new(
+            0.0,
+            -2.0 * f64::from(pitch),
+        ));
+        c.wheel_event(pointer.wheel(&c, swipe));
+        let s = c.session.as_ref().unwrap();
+        assert_eq!(s.centre(), (before.0, before.1 + pitch));
+        assert_eq!(s.play.capture.clicks().count(), 1);
     }
 
     /// A native mouse button has no coordinates. A quiet move from Send
@@ -3243,9 +3382,7 @@ mod tests {
         pointer.window_size = (2560, 1600);
         pointer.refit(&mut client, &GameOptions::default());
         assert_eq!(pointer.hover, Some(at));
-        for state in [ElementState::Pressed, ElementState::Released] {
-            pointer.button(&mut client, Button::Left, state, Modifiers::default());
-        }
+        stationary_click(&mut pointer, &mut client, MouseButton::Left, 0);
         assert!(client.pick_install);
     }
 
@@ -3267,9 +3404,7 @@ mod tests {
         let at = Point::new(1280, 836);
         assert_eq!(pointer.hover, Some(at));
         assert_eq!(pointer.touch(&client, (640.0, 418.0)), at);
-        for state in [ElementState::Pressed, ElementState::Released] {
-            pointer.button(&mut client, Button::Left, state, Modifiers::default());
-        }
+        stationary_click(&mut pointer, &mut client, MouseButton::Left, 0);
         assert!(client.pick_install);
         pointer.sync_web(
             &mut client,
@@ -3329,11 +3464,9 @@ mod tests {
                     assert_eq!(pointer.hover, fresh.hover);
                 }
                 assert_eq!(pointer.hover, Some(Point::new(x.floor() as i32, 436)));
-                for (p, c) in [(&pointer, &mut client), (&fresh, &mut fresh_client)] {
+                for (p, c) in [(&mut pointer, &mut client), (&mut fresh, &mut fresh_client)] {
                     let _ = c.frame();
-                    for state in [ElementState::Pressed, ElementState::Released] {
-                        p.button(c, Button::Left, state, Modifiers::default());
-                    }
+                    stationary_click(p, c, MouseButton::Left, 0);
                     assert_eq!(c.pick_install, hit);
                 }
                 client.pick_install = false;
@@ -3372,9 +3505,7 @@ mod tests {
                 if fresh {
                     pointer.moved(&mut client, raw);
                 }
-                for state in [ElementState::Pressed, ElementState::Released] {
-                    pointer.button(&mut client, Button::Left, state, Modifiers::default());
-                }
+                stationary_click(&mut pointer, &mut client, MouseButton::Left, 0);
                 assert_eq!(std::mem::take(&mut client.pick_install), hit);
                 assert_eq!(pointer.hover, Some(expected));
             }
@@ -3554,10 +3685,7 @@ mod tests {
         let at = Point::new(p.x * 2 + 1, p.y * 2 + 1);
         pointer.moved(&mut client, (f64::from(at.x), f64::from(at.y)));
         assert_eq!(pointer.position(&client), p);
-        for state in [ElementState::Pressed, ElementState::Released] {
-            pointer.button(&mut client, Button::Left, state, Modifiers::default());
-            pointer.refit(&mut client, &options);
-        }
+        stationary_click(&mut pointer, &mut client, MouseButton::Left, 0);
         assert_eq!(client.settings.display_scale, 1);
         assert_eq!(pointer.position(&client), at);
         assert_eq!(pointer.hover, Some(at));
@@ -3601,6 +3729,47 @@ mod tests {
         assert_eq!(pointer.position(&client), Point::new(-7, 61));
         assert_eq!(pointer.hover, None);
         assert_eq!(client.session.as_mut().unwrap().look().cursor, None);
+    }
+
+    /// spec: S-0214 claim 34 (a), (c), (f). Leaving ends hover even
+    /// when the host only reports the last in-window pixel on release.
+    #[test]
+    fn a_captured_release_after_cursor_left_does_not_restore_hover() {
+        let options = GameOptions::default();
+        for outside in [false, true] {
+            let (mut c, mut pointer) = native_pointer_game(2.0);
+            pointer.moved(&mut c, (5.0, 600.0));
+            let button = |pointer: &mut Viewport, c: &mut Client, state| {
+                pointer.mouse_input(
+                    c,
+                    &options,
+                    MouseButton::Left,
+                    state,
+                    Modifiers::default(),
+                    0,
+                )
+            };
+            assert!(button(&mut pointer, &mut c, ElementState::Pressed));
+            if outside {
+                pointer.moved(&mut c, (-7.0, 600.0));
+            }
+            pointer.left(&mut c);
+            assert!(button(&mut pointer, &mut c, ElementState::Released));
+            pointer.refit(&mut c, &options);
+            assert_eq!(pointer.hover, None);
+            let s = c.session.as_mut().unwrap();
+            assert_eq!(s.look().cursor, None);
+            let inside = s.under(Point::new(2, 300)).0;
+            let mut clicks = s.play.capture.clicks();
+            let click = clicks.next().unwrap();
+            if outside {
+                assert_eq!(pointer.mouse.raw, (-7.0, 600.0));
+                assert_eq!((click.cell.x, click.cell.y), (0, 0));
+            } else {
+                assert_eq!(click.cell, inside);
+            }
+            assert!(clicks.next().is_none());
+        }
     }
 
     /// design: the benchmark keeps its scripted 1:1 view and clock.
@@ -3793,7 +3962,8 @@ mod tests {
         assert_eq!(pointer.hover, None);
         assert!(pointer.touch_input);
         c.focus(false);
-        pointer.record_input_source(&c, false);
+        stationary_click(&mut pointer, &mut c, MouseButton::Middle, 0);
+        assert_eq!(pointer.hover, None);
         assert!(pointer.touch_input);
         c.focus(true);
         pointer.record_input_source(&c, false);
