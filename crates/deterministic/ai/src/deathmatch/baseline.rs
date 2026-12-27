@@ -16,7 +16,7 @@ pub(crate) fn think_input(w: &World, h: HouseId, seed: u32, input: ThinkInput) -
         return Vec::new();
     }
     let script = Script::new(h, Plan::default());
-    script.begin_think_input(input);
+    script.begin_standalone_think(input);
     let out = think_body(w, h, seed, &script);
     script.end_think();
     out

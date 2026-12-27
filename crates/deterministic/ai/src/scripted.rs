@@ -1059,6 +1059,8 @@ struct Known {
 /// cell it stands on.
 #[derive(Clone, Debug)]
 struct Blocked {
+    /// A widened bound wrapped, so a smaller gap may block more cells.
+    wrapped_gap: bool,
     /// The coordinate square's side.
     side: i32,
     /// Per cell (row-major), the smallest such distance to a known
@@ -1074,6 +1076,7 @@ impl Blocked {
         let side = len.isqrt();
         let cap = u8::try_from(GAP + 1).unwrap_or(u8::MAX);
         let mut b = Self {
+            wrapped_gap: false,
             side: i32::try_from(side).unwrap_or(0),
             near: vec![cap; side * side],
             occupied: vec![false; side * side],
@@ -1084,11 +1087,12 @@ impl Blocked {
                 Some((fw, fh)) => {
                     // nocite: design. Preserve release-mode rectangle bounds for
                     // extreme saved dimensions, visiting only cells in the square.
-                    let bounds = |start: i32, size: i32| {
+                    let mut bounds = |start: i32, size: i32| {
                         let end = start.wrapping_add(size).wrapping_sub(1);
-                        let lo = start.wrapping_sub(GAP).max(0);
-                        let hi = end.wrapping_add(GAP).min(b.side - 1);
-                        (end, lo..=hi)
+                        let (lo, underflow) = start.overflowing_sub(GAP);
+                        let (hi, overflow) = end.overflowing_add(GAP);
+                        b.wrapped_gap |= underflow || overflow;
+                        (end, lo.max(0)..=hi.min(b.side - 1))
                     };
                     let (x1, xs) = bounds(tl.x, fw);
                     let (y1, ys) = bounds(tl.y, fh);
@@ -1193,12 +1197,16 @@ fn free_among_footprint(
     known.iter().filter(|o| Some(o.id) != but).all(|o| {
         let tl = o.top_left;
         match o.foundation {
-            Some((fw, fh)) => footprint_cells(p, top_left).all(|k| {
-                k.x < tl.x - gap
-                    || k.x > tl.x + fw - 1 + gap
-                    || k.y < tl.y - gap
-                    || k.y > tl.y + fh - 1 + gap
-            }),
+            Some((fw, fh)) => {
+                // nocite: design. Match the direct release-mode test for saved
+                // dimensions whose widened bounds wrap at this particular gap.
+                let outside = |v: i32, start: i32, size: i32| {
+                    v < start.wrapping_sub(gap)
+                        || v > start.wrapping_add(size).wrapping_sub(1).wrapping_add(gap)
+                };
+                footprint_cells(p, top_left)
+                    .all(|k| outside(k.x, tl.x, fw) || outside(k.y, tl.y, fh))
+            }
             None => !footprint_cells(p, top_left).any(|k| k == tl),
         }
     })
@@ -1401,6 +1409,8 @@ pub(crate) struct Handed(Option<Kept>);
 /// The answers [`PlaceMemo`] keeps.
 #[derive(Clone, Debug, Default)]
 struct Kept {
+    /// Standalone scripts and Deathmatch originally checked each gap directly.
+    direct_gaps: bool,
     /// [`Script::place_cell`] by type.
     cells: BTreeMap<TypeRef, Option<CellXY>>,
     /// [`Script::unblocker`] by type and depth.
@@ -1643,8 +1653,16 @@ impl Script {
         if self.placed.thinking() {
             return false;
         }
-        self.begin_think();
+        self.begin_standalone_think(ThinkInput::None);
         true
+    }
+
+    /// Start a memo for a caller that previously ran without a placement map.
+    pub(crate) fn begin_standalone_think(&self, input: ThinkInput) {
+        self.begin_think_input(input);
+        if let Some(m) = self.placed.0.borrow_mut().as_mut() {
+            m.direct_gaps = true;
+        }
     }
 
     /// [`Script::begin_think`] with the house's own list already made: the
@@ -4503,6 +4521,14 @@ impl Script {
         near.sort_by_key(|&c| (dist2(c, goal), c.y, c.x));
         let search = placement::PlaceSearch::new(w, self.house, t, &near);
         let p = search.place_type();
+        // nocite: original Deathmatch staging. Both corners must be within
+        // RADIUS of home. Reject impossible spans before adding them to a cell.
+        if glasnost_sim::deathmatch::preparing(w) {
+            let diameter = 2 * glasnost_sim::deathmatch::RADIUS as u32;
+            if p.size.0.abs_diff(1) > diameter || p.size.1.abs_diff(1) > diameter {
+                return None;
+            }
+        }
         let free = self.free_footprint_test(w);
         near.into_iter().find(|&c| {
             search.place_legal(w, c)
@@ -4671,8 +4697,10 @@ impl Script {
         (0..=GAP).rev().find_map(|gap| {
             cells.iter().zip(legal.iter_mut()).find_map(|(&c, l)| {
                 let ok = *l.get_or_insert_with(|| {
-                    search.place_legal(w, c)
-                        && search.cell_test(w, c)
+                    // spec: S-0406 claim 3. Reject an invalid foundation before
+                    // Deathmatch staging computes its opposite corner.
+                    search.cell_test(w, c)
+                        && search.place_legal(w, c)
                         && footprint_cells(p, c).all(|f| resource::resource_at(w, f).is_none())
                 });
                 (ok && free(p, c, gap)).then_some(c)
@@ -4696,8 +4724,8 @@ impl Script {
     fn free_gap(&self, w: &World, t: TypeRef, c: CellXY, but: Option<ObjectId>, gap: i32) -> bool {
         let p = placement::place_type(w, t.index);
         if but.is_none()
-            && self.placed.thinking()
-            && let Some(free) = self.blocked(w).free_footprint(&p, c, gap)
+            && let Some(blocked) = self.gap_map(w)
+            && let Some(free) = blocked.free_footprint(&p, c, gap)
         {
             return free;
         }
@@ -4712,7 +4740,7 @@ impl Script {
         &self,
         w: &World,
     ) -> impl Fn(&placement::PlaceType, CellXY, i32) -> bool {
-        let blocked = self.placed.thinking().then(|| self.blocked(w));
+        let blocked = self.gap_map(w);
         let known = self.known_objects(w);
         move |p, c, gap| {
             blocked
@@ -4720,6 +4748,14 @@ impl Script {
                 .and_then(|b| b.free_footprint(p, c, gap))
                 .unwrap_or_else(|| free_among_footprint(&known, p, c, gap, None))
         }
+    }
+
+    /// nocite: design. The existing Game path uses the widest gap's bounds
+    /// even when they wrap. Previously direct callers need per-gap checks then.
+    fn gap_map(&self, w: &World) -> Option<Arc<Blocked>> {
+        let direct = self.placed.0.borrow().as_ref()?.direct_gaps;
+        let blocked = self.blocked(w);
+        (!(direct && blocked.wrapped_gap)).then_some(blocked)
     }
 
     /// The think's [`Blocked`] map of the objects the house knows.
@@ -6640,6 +6676,64 @@ mod perf_equivalence_tests {
             );
             receiver.end_think();
         }
+    }
+
+    // spec: S-0406 claim 3. A foundation extending beyond the map fails
+    // before Deathmatch staging can overflow its far corner.
+    #[test]
+    fn oversized_foundations_fail_during_deathmatch_preparation() {
+        use glasnost_sim::{deathmatch as dm, testkit};
+        let mut rules = fixture::ruleset();
+        rules.sim.buildings.get_mut("REFINERY").unwrap().foundation = Some([i32::MAX, 1]);
+        let mut w = testkit::game_with(&rules, 32, 1);
+        let home = CellXY::new(25, 32);
+        testkit::spawn(&mut w, Kind::Building, "YARD", 0, home, 0);
+        w.econ.settings.mode = dm::Mode::Deathmatch(vec![dm::Commander {
+            home: Some(home),
+            ..Default::default()
+        }]);
+        let s = Script::new(HouseId(0), Plan::default());
+        let t = TypeRef {
+            kind: Kind::Building,
+            index: w.rules().index_of(Kind::Building, "REFINERY").unwrap(),
+        };
+        let goal = CellXY::new(31, 32);
+        assert!(dm::staging_cell(&w, s.house, goal));
+        assert_eq!(s.refinery_site(&w, t, goal, None), None);
+        assert_eq!(s.place_toward(&w, t, goal), None);
+    }
+
+    // nocite: design. The widest gap wraps past MAX, but narrower gaps
+    // still block this cell in standalone and Deathmatch placement searches.
+    #[test]
+    fn standalone_memo_preserves_direct_gaps_for_wrapping_foundations() {
+        use glasnost_sim::testkit::{self, spawn};
+        let mut w = testkit::game_with(&fixture::ruleset(), 32, 1);
+        let yard = spawn(&mut w, Kind::Building, "YARD", 0, CellXY::new(0, 0), 0);
+        w.obj_mut(yard).unwrap().foundation = (i32::MAX, i32::MAX);
+        let s = Script::new(HouseId(0), Plan::default());
+        let t = tech::type_of(w.obj(yard).unwrap());
+        let p = placement::place_type(&w, t.index);
+        let at = CellXY::new(25, 32);
+        let check = |direct: bool| {
+            let free = s.free_footprint_test(&w);
+            for gap in 0..=GAP {
+                let expected = !direct || gap == GAP;
+                assert_eq!(free(&p, at, gap), expected);
+                assert_eq!(s.free_gap(&w, t, at, None, gap), expected);
+            }
+        };
+        check(true);
+        assert!(s.begin_think_if_idle());
+        check(true);
+        s.end_think();
+        s.begin_standalone_think(ThinkInput::Roster(TickRoster::new(&w)));
+        check(true);
+        s.end_think();
+        s.begin_think();
+        assert!(!s.begin_think_if_idle());
+        check(false);
+        s.end_think();
     }
 
     // nocite: design. Clip after applying release-mode wrapping to the gap.

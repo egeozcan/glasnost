@@ -90,24 +90,22 @@ impl Special {
         let mut taken: Option<Vec<(Role, ObjectId)>> = None;
         let init_taken = |own: &[ObjectId]| -> Vec<(Role, ObjectId)> {
             own.iter()
-                .filter_map(|&id| {
-                    let target = match w.obj(id)?.target {
-                        Some(Target::Object(t)) => t,
-                        _ => return None,
-                    };
-                    let r = role(w, id)?;
-                    (matches!(r, Role::Plant | Role::Disarm) && !scripted::idle(w, id))
-                        .then_some((r, target))
+                .filter_map(|&id| match w.obj(id)?.target {
+                    Some(Target::Object(t)) if !scripted::idle(w, id) => {
+                        let r = role(w, id)?;
+                        matches!(r, Role::Plant | Role::Disarm).then_some((r, t))
+                    }
+                    _ => None,
                 })
                 .collect()
         };
         for &id in own {
-            // Check cheap unit role BEFORE `idle` / `selectable`: ~98% of units
-            // have no special-attack role and skip both checks.
-            let Some(r) = role(w, id) else { continue };
+            // Check eligibility before resolving weapons, which may follow
+            // garrison occupants (spec: S-0308 claim 13).
             if !scripted::idle(w, id) || !targeting::selectable(w, id) {
                 continue;
             }
+            let Some(r) = role(w, id) else { continue };
             let Some(at) = w.obj(id).map(|o| o.pos.cell()) else {
                 continue;
             };
@@ -238,5 +236,36 @@ impl Special {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use glasnost_map::CellXY;
+    use glasnost_sim::testkit::{self, spawn};
+    use glasnost_sim::world::HouseId;
+
+    // spec: S-0519, S-0308 claim 13. A malformed save can list the
+    // building itself as its occupant. Looking up its weapon would recurse.
+    #[test]
+    fn busy_garrison_skips_weapon_lookup() {
+        let mut rules = crate::fixture_m7a::base_ruleset();
+        let tower = rules.sim.buildings.get_mut("TOWER").unwrap();
+        tower.can_be_occupied = Some(true);
+        tower.can_occupy_fire = Some(true);
+        let mut w = testkit::game_with(&rules, 32, 1);
+        let id = spawn(&mut w, Kind::Building, "TOWER", 0, CellXY::new(32, 32), 0);
+        let building = w.obj_mut(id).unwrap();
+        building.structure.occupants.push(id);
+        building.beh.current = Some(Behaviour::Attack);
+        building.target = None;
+        assert!(glasnost_sim::structures::garrison::fires(&w, id));
+        assert!(!scripted::idle(&w, id));
+
+        let script = Script::new(HouseId(0), crate::fixture::plan());
+        let mut orders = Vec::new();
+        Special::default().terror(&script, &[id], &w, &mut orders);
+        assert!(orders.is_empty());
     }
 }
