@@ -395,6 +395,8 @@ pub struct Session {
     /// Rows change with the world and with the install's names and colours.
     /// Both drawing and the timer read the same grant-ordered rows.
     countdown_cache: RefCell<Option<CountdownCache>>,
+    #[cfg(test)]
+    pub(super) countdown_builds: std::cell::Cell<usize>,
     /// Real-time second (`clock_ms.div_euclid(1000)`) of the last drawn frame
     /// that rendered a blinking `s == 0` superweapon countdown (S-0512 claim 18).
     last_countdown_sec: Option<i64>,
@@ -414,6 +416,8 @@ pub struct Session {
     /// Cached psychic sensor `intent_lines` between ticks (live dash `phase`
     /// is always evaluated per frame).
     intent_cache: RefCell<Option<IntentCache>>,
+    #[cfg(test)]
+    pub(super) intent_builds: std::cell::Cell<usize>,
     /// Key of the last `group_digits` map handed to `Live::set_group_digits`.
     last_digits_key: Option<GroupDigitsKey>,
     /// Whether this frame hides the cursor, the system pointer included
@@ -1091,6 +1095,8 @@ impl Session {
             cursor_shown: None,
             cursor_anim: None,
             countdown_cache: RefCell::new(None),
+            #[cfg(test)]
+            countdown_builds: std::cell::Cell::new(0),
             last_countdown_sec: None,
             last_dash_step: None,
             tip_wait_until: None,
@@ -1098,6 +1104,8 @@ impl Session {
             name_cache: RefCell::new(NameCache::default()),
             hud_cache: RefCell::new(None),
             intent_cache: RefCell::new(None),
+            #[cfg(test)]
+            intent_builds: std::cell::Cell::new(0),
             last_digits_key: None,
             cursor_hidden: false,
             mods: Modifiers::default(),
@@ -1639,10 +1647,30 @@ impl Session {
         self.countdowns().rows.clone()
     }
 
+    /// An unchanged lockstep poll took a mutable game reference. Keep
+    /// only deadline inputs that were current just before that borrow.
+    /// A direct edit before the poll must still force a fresh lookup.
+    pub(super) fn reuse_wait_deadlines(&mut self, before: u64) {
+        let revision = self.play.game.revision();
+        if let Some(c) = self.countdown_cache.get_mut()
+            && c.world_rev == before
+        {
+            c.world_rev = revision;
+        }
+        if let Some(c) = self.intent_cache.get_mut()
+            && c.world_rev == before
+            && c.viewer == self.play.local
+        {
+            c.world_rev = revision;
+        }
+    }
+
     fn countdowns(&self) -> std::cell::Ref<'_, CountdownCache> {
         let world_rev = self.play.game.revision();
         let mut slot = self.countdown_cache.borrow_mut();
         if slot.as_ref().is_none_or(|c| c.world_rev != world_rev) {
+            #[cfg(test)]
+            self.countdown_builds.set(self.countdown_builds.get() + 1);
             let raw = glasnost_sim::superweapons::charge::countdown_rows(self.play.world());
             let blinks = raw.iter().any(|r| r.seconds <= 0);
             let rows = if raw.is_empty() {
@@ -5213,6 +5241,8 @@ impl Session {
             .as_ref()
             .is_none_or(|c| c.world_rev != world_rev || c.viewer != viewer)
         {
+            #[cfg(test)]
+            self.intent_builds.set(self.intent_builds.get() + 1);
             let lines = viewer.map_or_else(Vec::new, |h| {
                 glasnost_sim::psychic::intent_lines(self.play.world(), h)
             });

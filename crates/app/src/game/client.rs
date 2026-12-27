@@ -2549,8 +2549,26 @@ impl Client {
         let active = networked || !s.paused;
         s.play.clock(now_ms, active);
         let ticked = if networked {
+            // A live lockstep wait returns before step_with_save touches
+            // the game. Catch-up also returns false after running ticks,
+            // and before_tick can apply a desync test edit on any try.
+            let revision = s.play.game.revision();
+            let tick = s.play.world().tick;
+            let catching_up = self.lockstep().is_some_and(|ls| ls.catching_up());
+            let applied = |c: &Client| c.net.as_ref()?.evidence.as_ref()?.applied();
+            let before = applied(self);
             // spec: S-0201 claims 15 and 16 (in a network game neither the options menu nor lost focus stops the ticks; the lockstep paces them, and lost focus slows no one, our engine's departure)
-            self.net_tick(now_ms)
+            let ran = self.net_tick(now_ms);
+            if !ran
+                && !catching_up
+                && applied(self) == before
+                && let Some(s) = self.session.as_mut()
+                && s.play.running()
+                && s.play.world().tick == tick
+            {
+                s.reuse_wait_deadlines(revision);
+            }
+            ran
         } else if !s.ticking() || !self.focused {
             // spec: S-0201 claims 8 and 9 (no cycle runs while the options menu is open or without focus)
             self.pacer.reset();
@@ -4685,6 +4703,10 @@ pub(super) mod idle_loop_tests {
 
     // One human and one computer in a real lockstep session on the mock link.
     pub(in crate::game) fn network_game() -> Client {
+        network_game_with_peer(false)
+    }
+
+    fn network_game_with_peer(human: bool) -> Client {
         use glasnost_net::lobby::{FromRelay, Room, wire};
         TEST_LINK_STATE.set(crate::game::link::LinkState::Open);
         let mut c = hosting_client();
@@ -4699,11 +4721,94 @@ pub(super) mod idle_loop_tests {
             .unwrap();
         // spec: S-0201 claim 7. Position zero gives speed index six.
         begin.setup.speed = 0;
+        if human {
+            begin.setup.slots[1].kind = ui_setup::SlotKind::Human;
+            begin.slots[1].kind = glasnost_net::SlotKind::Human;
+        }
         TEST_LINK_REPLY.set(Some(wire::encode(&FromRelay::Begin(begin))));
         c.update(0);
         super::access_tests::run_start(&mut c);
         assert!(c.net.as_ref().unwrap().lockstep.is_some());
         c
+    }
+
+    // spec: S-0201 claims 15 and 16, S-0512 claim 18, S-0610 claim 11.
+    // Exchange both starts, then withhold the other human's first frame.
+    #[test]
+    fn client_peer_wait_reuses_only_current_deadline_inputs() {
+        use super::access_tests::{session, session_mut};
+        use glasnost_net::{Config, Phase, desync::Perturb};
+        let mut c = network_game_with_peer(true);
+        let local = c.net.as_mut().unwrap().lockstep.as_mut().unwrap();
+        let mut peer =
+            glasnost_net::Session::new(Config::new(local.tick_ms()), local.info().clone(), 1, 0)
+                .unwrap();
+        for bytes in peer.poll(0) {
+            local.receive(0, &bytes);
+        }
+        for bytes in local.poll(0) {
+            peer.receive(0, &bytes);
+        }
+        assert_eq!(peer.phase(), Phase::Running);
+        assert_eq!(local.phase(), Phase::Running);
+        assert_eq!(local.waiting_for(), [1]);
+        c.update(0);
+        let _ = c.frame();
+        let counts = |c: &Client| {
+            let s = session(c);
+            (s.countdown_builds.get(), s.intent_builds.get())
+        };
+        let (timers, lines) = counts(&c);
+        assert!(timers > 0 && lines > 0);
+        let tick = session(&c).play.world().tick;
+        let stamp = session(&c).scene_stamp();
+        for now in (4..=100).step_by(4) {
+            assert!(c.background_due(now));
+            assert!(!c.background_pump(now));
+            assert_eq!(c.next_wake_ms(now), Some(4));
+            assert_eq!(session(&c).play.world().tick, tick);
+            assert_eq!(session(&c).scene_stamp(), stamp);
+        }
+        assert_eq!(counts(&c), (timers, lines));
+
+        // A public write before a wait still invalidates both caches.
+        session_mut(&mut c).play.game.world.houses[0].credits += 1;
+        c.background_pump(104);
+        assert_eq!(counts(&c), (timers + 1, lines + 1));
+        assert!(!session_mut(&mut c).step_by(|g| {
+            g.world.houses[0].credits += 1;
+            false
+        }));
+        c.background_pump(108);
+        assert_eq!(counts(&c), (timers + 2, lines + 2));
+
+        // Even a failed lockstep try can apply a desync test edit once.
+        let evidence = &mut c.net.as_mut().unwrap().evidence;
+        let edit = Perturb::Credits {
+            tick: 0,
+            house: 0,
+            by: 1,
+        };
+        *evidence = Some(evidence.take().unwrap().with_perturb(Some(edit)));
+        let credits = session(&c).play.world().houses[0].credits;
+        for now in [112, 116] {
+            c.background_pump(now);
+            assert_eq!(session(&c).play.world().houses[0].credits, credits + 1);
+            assert_eq!(counts(&c), (timers + 3, lines + 3));
+        }
+        for bytes in peer.poll(120) {
+            c.net
+                .as_mut()
+                .unwrap()
+                .lockstep
+                .as_mut()
+                .unwrap()
+                .receive(120, &bytes);
+        }
+        assert!(c.background_pump(120));
+        let _ = c.frame();
+        assert_eq!(c.lockstep().unwrap().ran(), 1);
+        assert_eq!(counts(&c), (timers + 4, lines + 4));
     }
 
     fn network_building() -> (Client, Point) {
