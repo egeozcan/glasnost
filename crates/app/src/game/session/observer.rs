@@ -269,14 +269,21 @@ impl Session {
         self.radar_changes += 1;
     }
 
+    /// A public game edit can remove the subject before the next frame
+    /// closes its profile and clears the held controls.
+    pub(super) fn active_watch_house(&self) -> Option<HouseId> {
+        self.observer
+            .house
+            .filter(|&h| self.play.watching() && active(self.play.world(), h))
+    }
+
     /// spec: S-0409 claims 2, 8 and 15. Active coverage is a bitmap of
     /// applied sight and satellite coverage. Even within a tick, a world
     /// edit can change it. Sight clones share the bitmap with Live.
     pub(super) fn watch_sight(&self) -> (u64, Option<Sight>) {
         let Some(house) = self
-            .observer
-            .house
-            .filter(|_| self.play.watching() && self.observer.vision != Vision::All)
+            .active_watch_house()
+            .filter(|_| self.observer.vision != Vision::All)
         else {
             return (0, None);
         };
@@ -296,15 +303,6 @@ impl Session {
         (current.rev, Some(current.sight.clone()))
     }
 
-    /// A donor Live can carry another profile's sight. Edits to unrelated
-    /// resources leave the body stamp alone and need no scene redraw.
-    fn take_live_replacement(&mut self) -> bool {
-        let Some(before) = self.observer.live_before_edit.take() else {
-            return false;
-        };
-        before != self.loaded.live.as_ref().map(super::Live::body_stamp)
-    }
-
     /// A frame or pick must use the same filtering for drawn bodies and
     /// pointer candidates. A full redraw also settles a deferred frame.
     pub(super) fn sync_watch_sight(&mut self) {
@@ -316,22 +314,26 @@ impl Session {
     /// Ticks and catch-up already redraw the scene. Install any changed
     /// viewpoint first, without another draw or a second sight lookup.
     pub(super) fn refresh_viewer(&mut self) -> bool {
-        let replaced = self.take_live_replacement();
-        if !replaced && self.observer.live_local == self.play.local {
-            let Some(house) = self.observer.house.filter(|_| self.play.watching()) else {
-                return false;
-            };
-            let rev = self.play.game.revision();
-            if self.observer.profile_world_rev == rev {
-                return false;
-            }
-            if self.observer.vision == Vision::All && active(self.play.world(), house) {
-                self.observer.profile_world_rev = rev;
-                return false;
-            }
+        let edit = self.observer.live_before_edit.take();
+        let replaced = edit
+            .is_some_and(|before| before != self.loaded.live.as_ref().map(super::Live::body_stamp));
+        let rev = self.play.game.revision();
+        let profile_changed = self.play.watching()
+            && self.observer.house.is_some()
+            && self.observer.profile_world_rev != rev
+            && (self.observer.vision != Vision::All || self.active_watch_house().is_none());
+        if replaced || self.observer.live_local != self.play.local || profile_changed {
+            self.refresh_sight();
+            return true;
         }
-        self.refresh_sight();
-        true
+        self.observer.profile_world_rev = rev;
+        if edit.is_some() {
+            // set_viewer alone leaves the bodies and their stamp intact.
+            // Restore the viewer for future drawing without rebuilding
+            // the scene for unrelated edits such as a new string table.
+            self.install_viewer();
+        }
+        false
     }
 
     fn redraw_watch(&mut self) {
@@ -345,12 +347,7 @@ impl Session {
         // A profile action can also force this installation before the
         // next frame checks for a replacement.
         self.observer.live_before_edit = None;
-        if self.play.watching()
-            && self
-                .observer
-                .house
-                .is_some_and(|h| !active(&self.play.game.world, h))
-        {
+        if self.play.watching() && self.observer.house != self.active_watch_house() {
             self.close_profile();
             self.clear_inspection();
         }
@@ -370,20 +367,26 @@ impl Session {
                 self.press_image = None;
             }
         }
+        self.observer.live_local = self.play.local;
+        self.observer.profile_world_rev = self.play.game.revision();
+        self.observer.sight = sight;
+        self.observer.sight_rev = sight_rev;
+        self.install_viewer();
+        if let Some(live) = &mut self.resources.loaded.live {
+            live.set_marks(&self.play.selection, self.hover_mark);
+        }
+    }
+
+    fn install_viewer(&mut self) {
         if let Some(live) = &mut self.resources.loaded.live {
             if let Some(local) = self.play.local {
                 // spec: S-0513 claim 33. A public redraw can renew the
                 // body stamp without changing the source marker's viewer.
                 live.set_local_viewer(local);
             } else {
-                live.set_watch_sight(sight.clone());
+                live.set_watch_sight(self.observer.sight.clone());
             }
-            live.set_marks(&self.play.selection, self.hover_mark);
         }
-        self.observer.live_local = self.play.local;
-        self.observer.profile_world_rev = self.play.game.revision();
-        self.observer.sight = sight;
-        self.observer.sight_rev = sight_rev;
     }
 
     fn follow_orders(&mut self) {
@@ -399,10 +402,7 @@ impl Session {
     }
 
     fn cue(&self) -> Option<Cue> {
-        if !self.play.watching() {
-            return None;
-        }
-        self.observer.activity.current(self.observer.house?)
+        self.observer.activity.current(self.active_watch_house()?)
     }
 
     fn marker_position(&self) -> Option<Pos> {
@@ -420,7 +420,9 @@ impl Session {
         if !self.observer.following {
             return;
         }
-        let Some(h) = self.observer.house else { return };
+        let Some(h) = self.active_watch_house() else {
+            return;
+        };
         let w = &self.play.game.world;
         let p = if let Some(c) = self.cue() {
             if self
@@ -459,7 +461,6 @@ impl Session {
     }
 
     pub(super) fn watch_marker(&self) -> Option<Point> {
-        self.observer.house?;
         self.marker_position()
             .and_then(|pos| self.radar.as_ref()?.watch_marker(pos))
             .map(|(x, y)| Point::new(x, y))
@@ -467,11 +468,11 @@ impl Session {
 
     pub(super) fn watch_profile(
         &self,
+        house: HouseId,
         units: Vec<(TypeRef, i32)>,
         marker: Option<Point>,
-    ) -> Option<watch::Profile> {
-        let house = self.observer.house?;
-        Some(watch::Profile {
+    ) -> watch::Profile {
+        watch::Profile {
             house,
             following: self.observer.following,
             vision: self.observer.vision,
@@ -482,7 +483,7 @@ impl Session {
                 .collect(),
             page: self.observer.page,
             lines: watch::production_lines(&self.play.game.world, house, |t| self.watch_name(t)),
-        })
+        }
     }
 
     /// Short corners around the issued position, clear of the object

@@ -2612,7 +2612,7 @@ impl Session {
         let key = observer::WatchCacheKey {
             tick: w.tick,
             ticks_run: ticks_run(w),
-            house: self.observer.house,
+            house: self.active_watch_house(),
             vision: self.observer.vision,
             sight_rev,
             world_rev: self.play.game.revision(),
@@ -2620,7 +2620,13 @@ impl Session {
             radar_present: self.radar.is_some(),
             marker,
         };
-        let selected_key = self.watch_selected_key(strings_rev, sight.as_ref());
+        // A genuine overview can inspect objects. When a profile has
+        // just expired its selection belongs to the old perspective.
+        let selected_key = if key.house == self.observer.house {
+            self.watch_selected_key(strings_rev, sight.as_ref())
+        } else {
+            None
+        };
         let zoom = self.zoom_panel();
         let view_box = self.radar_view_box();
 
@@ -2645,7 +2651,7 @@ impl Session {
         let colours = &self.house_colours;
         let (houses, units) = watch::roster(
             w,
-            self.observer.house,
+            key.house,
             |h| colours.get(usize::from(h.0)).copied().unwrap_or([255; 3]),
             |h| self.observer.activity.current(h).map(|c| c.label),
         );
@@ -2653,7 +2659,7 @@ impl Session {
             zoom,
             // spec: S-0201 F1 (900 ticks per game minute, at any speed)
             seconds: key.ticks_run / glasnost_sim::deathmatch::SECOND,
-            profile: self.watch_profile(units, marker),
+            profile: key.house.map(|h| self.watch_profile(h, units, marker)),
             houses,
             view_box,
             selected: self.build_watch_selected(selected_key),
@@ -7489,10 +7495,26 @@ mod cache_and_deadline_tests {
                 .map(|i| (i.x, i.y, i.paint))
         };
         let (mut local, id) = setup(false);
-        let (overview, enemy) = setup(true);
+        let (mut overview, enemy) = setup(true);
         let hidden = drawn(&local, id);
         let visible = drawn(&overview, enemy);
         assert!(hidden.is_none() && visible.is_some());
+        // A setter by itself leaves the body stamp alone. Neither public
+        // route may leave the wrong viewer installed for the next tick.
+        for (s, unit, wrong, expected) in [
+            (&mut local, id, None, hidden),
+            (&mut overview, enemy, Some(HouseId(0)), visible),
+        ] {
+            for callback in [true, false] {
+                if callback {
+                    s.with_live(|live, _, _| live.set_viewer(wrong)).unwrap();
+                } else {
+                    s.loaded.live.as_mut().unwrap().set_viewer(wrong);
+                }
+                tick(s, unit);
+                assert_eq!(drawn(s, unit), expected, "callback = {callback}");
+            }
+        }
         for gate in ["frame", "tick", "catch up"] {
             for (house, expected) in [(None, visible), (Some(HouseId(0)), hidden)] {
                 local.play.local = house;
@@ -7682,6 +7704,79 @@ mod cache_and_deadline_tests {
             s.pointer_up(Button::Left, p, Modifiers::default());
             assert!(s.watch_model().profile.is_none());
             s.end_frame();
+        }
+    }
+
+    // spec: S-0414 claims 5 and 7, S-0409 claim 2, S-0410 claim 7.
+    // Reads before the next frame already see the overview. The frame
+    // then clears the old inspection and held controls.
+    #[test]
+    fn watch_expired_subject_is_absent_before_and_after_a_frame() {
+        use glasnost_sim::orders::Order;
+        use watch::Vision;
+
+        for vision in [Vision::All, Vision::Player, Vision::Fog] {
+            for change in ["defeated", "removed", "missing"] {
+                let mut s = bare_session(fixture::rules(), true);
+                let w = &mut s.play.game.world;
+                let at = fixture::at(0, 0);
+                let unit = testkit::spawn(w, SKind::Vehicle, "GUNNER", 1, at, 0);
+                w.houses[1].pending.push(Order::GuardSpot {
+                    actor: unit,
+                    spot: Target::Cell(at),
+                });
+                s.observer.activity.observe(w);
+                s.watch_number(2);
+                s.watch_action(watch::Action::Vision(vision), None);
+                s.play.selection = vec![unit];
+                let model = s.watch_model();
+                assert!(model.profile.unwrap().marker.is_some());
+                assert!(!model.selected.is_empty());
+                assert_eq!(s.watch_sight().1.is_some(), vision != Vision::All);
+                let _ = s.radar_rgba().unwrap();
+                match change {
+                    "defeated" => s.play.game.world.houses[1].econ.result.defeated = true,
+                    "removed" => s.play.game.world.houses[1].removed = true,
+                    _ => {
+                        let mut setup = fixture::setup(7);
+                        setup.houses.truncate(1);
+                        let loaded = Loaded::bare(
+                            fixture::map(),
+                            fixture::rules(),
+                            fixture::catalogue(),
+                            &setup,
+                        )
+                        .unwrap();
+                        let game = Session::bare(loaded, "short".into(), None)
+                            .unwrap()
+                            .play
+                            .game;
+                        assert_eq!(game.world.houses.len(), 1);
+                        assert!(
+                            game.world
+                                .objects
+                                .values()
+                                .any(|o| o.owner == Some(HouseId(0)))
+                        );
+                        s.play.game = game;
+                    }
+                }
+                let check = |s: &Session| {
+                    let model = s.watch_model();
+                    assert!(model.profile.is_none(), "{vision:?} {change}");
+                    assert!(model.selected.is_empty());
+                    assert!(s.watch_marker().is_none());
+                    assert!(s.watch_sight().1.is_none());
+                    let expected = s.radar.as_ref().unwrap().rgba(s.play.world(), None);
+                    assert!(s.radar_rgba().unwrap() == expected);
+                };
+                check(&s);
+                assert_eq!(s.play.selection, [unit]);
+                s.begin_frame();
+                check(&s);
+                assert!(s.play.selection.is_empty() && !s.observer.following);
+                s.end_frame();
+            }
         }
     }
 
