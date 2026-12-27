@@ -3795,6 +3795,63 @@ pub(super) mod idle_loop_tests {
         assert!(!c.prepare_frame().2);
     }
 
+    // spec: S-0410 claims 1 and 6. Design #439 changes the shroud for a
+    // dummy house. Only new pixels or a new device need another upload.
+    #[test]
+    fn player_radar_uploads_after_same_tick_removal_and_dummy_changes() {
+        use super::access_tests::{client, session, session_mut, start_by_keyboard};
+
+        let mut c = client((800, 600), 100);
+        start_by_keyboard(&mut c);
+        let s = session_mut(&mut c);
+        let me = s.play.me();
+        let house = usize::from(me.0);
+        let power = &mut s.play.game.world.houses[house].econ.radar;
+        power.free = true;
+        power.available = true;
+        s.step();
+        let tick = s.play.world().tick;
+        let check_upload = |c: &mut Client| {
+            let s = session(c);
+            assert_eq!(s.play.world().tick, tick);
+            let expected = s
+                .radar
+                .as_ref()
+                .unwrap()
+                .rgba_composed(s.play.world(), Some(me));
+            assert!(c.prepare_frame().2);
+            assert!(c.radar_sent == expected);
+            assert!(!c.prepare_frame().2);
+        };
+        check_upload(&mut c);
+        let normal = c.radar_sent.clone();
+
+        let radar = session_mut(&mut c).radar.take();
+        assert!(!c.prepare_frame().2);
+        session_mut(&mut c).radar = radar;
+        assert!(!c.prepare_frame().2);
+        assert!(c.radar_sent == normal);
+
+        let s = session_mut(&mut c);
+        let radar = s.radar.take();
+        s.play.game.world.houses[house].econ.setup.dummy = true;
+        assert!(!c.prepare_frame().2);
+        session_mut(&mut c).radar = radar;
+        check_upload(&mut c);
+        assert!(c.radar_sent != normal);
+        let s = session_mut(&mut c);
+        s.play.game.world.houses[house].econ.setup.dummy = false;
+        check_upload(&mut c);
+        assert!(c.radar_sent == normal);
+
+        // A device lost while the radar was absent has no retained image.
+        let radar = session_mut(&mut c).radar.take();
+        c.new_device();
+        assert!(!c.prepare_frame().2);
+        session_mut(&mut c).radar = radar;
+        check_upload(&mut c);
+    }
+
     // spec: S-0410 claim 7. A watched player's radar still shows the
     // new location when the world changes between two frames of one tick.
     #[test]

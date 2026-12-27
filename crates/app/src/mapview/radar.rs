@@ -966,12 +966,13 @@ fn frame_radar_colour(frames: &[glasnost_fmt::shp::ShpFrame], k: usize) -> Rgb {
 /// design: render (#137). Below the objects, a pixel's colour (S-0410
 /// claim 6: halved terrain in a friendly gap field, black when shrouded,
 /// else terrain) and its shroud test (which claim 7's draw-time test reads
-/// too) depend on: the house, the rules (their quirks), the renderer's
-/// `quirks.shroud_on_flat_grid`, the map's footprint (usable area), the
-/// level and slope of the pixel's cell (its usability and its ground point,
-/// S-0106), the house's shroud marks at the point test's candidate cells,
-/// and the friendly gap cells. The first four are the key: any change
-/// composes every pixel again. The pixel's cell is checked every picture,
+/// too) depend on the house and its dummy mode, the rules (their quirks),
+/// the renderer's `quirks.shroud_on_flat_grid` and the map's footprint
+/// (usable area). Any change to those inputs composes every pixel again.
+/// The remaining inputs are the level and slope of the pixel's cell (its
+/// usability and its ground point, S-0106), the house's shroud marks at
+/// the point test's candidate cells and the friendly gap cells.
+/// The pixel's cell is checked every picture,
 /// and the marks and gap cells are compared whole; a pixel is composed
 /// again when its cell's ground changed, when a mark or gap cell its
 /// candidates read changed, or always when a candidate lies outside
@@ -979,6 +980,7 @@ fn frame_radar_colour(frames: &[glasnost_fmt::shp::ShpFrame], k: usize) -> Rgb {
 /// placed on top afresh every picture.
 struct Layers {
     house: HouseId,
+    dummy: bool,
     rules: Arc<SimRules>,
     on_flat_grid: bool,
     footprint: Footprint,
@@ -1005,6 +1007,7 @@ impl Layers {
         let h = view.house;
         let mut l = Self {
             house: h,
+            dummy: w.dummy_house(Some(h)),
             rules: w.rules_arc(),
             on_flat_grid: view.on_flat_grid,
             footprint: *w.cells.grid.footprint(),
@@ -1025,6 +1028,7 @@ impl Layers {
     /// Whether the key of the layers is still the world's and the view's.
     fn fits(&self, r: &Radar, w: &World, view: &View) -> bool {
         self.house == view.house
+            && self.dummy == w.dummy_house(Some(view.house))
             && std::ptr::eq(Arc::as_ptr(&self.rules), w.rules())
             && self.on_flat_grid == view.on_flat_grid
             && self.footprint == *w.cells.grid.footprint()
@@ -1567,6 +1571,35 @@ mod watch_unit_tests {
             [160; 3],
         )
         .unwrap()
+    }
+
+    // spec: S-0410 claim 6, S-0110 claim 8. Design #439 makes every cell
+    // explored for a dummy house without changing its stored shroud marks.
+    #[test]
+    fn player_radar_tracks_dummy_mode_in_both_directions_without_a_tick() {
+        let house = HouseId(0);
+        for shift in [false, true] {
+            let mut w = testkit::game_with(&test_rules(shift), 40, 2);
+            w.houses[0].econ.radar.available = true;
+            let r = coloured_radar(&w);
+            let (x, y) = (SIZE.0 / 2, SIZE.1 / 2);
+            let cell = r.cell_at(&w, x, y).unwrap();
+            assert!(w.cells.usable(cell));
+            assert!(!shroud::explored(&w, house, cell));
+            let at = ((y * SIZE.0 + x) * 4) as usize;
+            for dummy in [false, true, false] {
+                w.houses[0].econ.setup.dummy = dummy;
+                let picture = r.rgba(&w, Some(house));
+                // spec: S-0410 claim 9, F7 (tile channels halved).
+                let expected = if dummy { [64, 80, 96] } else { [0; 3] };
+                assert_eq!(
+                    &picture[at..at + 3],
+                    &expected,
+                    "shift {shift}, dummy {dummy}"
+                );
+                assert_eq!(picture, r.rgba_composed(&w, Some(house)));
+            }
+        }
     }
 
     // spec: S-0410 claims 6, 7 and 8, F3 and F4 (the world decides which

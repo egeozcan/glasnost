@@ -5476,9 +5476,9 @@ impl Session {
         let world = &self.play.game.world;
         let pointer = self.pointer;
         let hover = pointer.map(|p| self.ui.to_ui(p));
+        let radar = self.radar.is_some().then_some(RADAR_IMAGE);
         let (hud_list, mut targets) = if self.play.watching() {
             // design: watch mode (lead request 2026-11-02, an extra not in the original): the watch panel in the sidebar's place (or compact mobile watch overlay on phones)
-            let radar = self.radar.is_some().then_some(RADAR_IMAGE);
             let strings_rev = *ensured_names.get_or_insert_with(|| self.ensure_name_cache());
             if self.compact.use_compact(self.ui.ui) {
                 let (hl, ht, wm) = self.with_watch_model_ensured(strings_rev, |model| {
@@ -5564,7 +5564,7 @@ impl Session {
             model.aim_banner = aim_banner;
             model.hold_toast = hold_toast;
             model.compact = compact;
-            hud::view(model, self.ui.ui, Some(RADAR_IMAGE), hover)
+            hud::view(model, self.ui.ui, radar, hover)
         };
         ui.extend(hud_list);
         if glasnost_sim::deathmatch::active(world) {
@@ -6888,6 +6888,46 @@ mod cache_and_deadline_tests {
         s.clock_ms = DASH_MS;
         let _ = s.draw(DrawList::new());
         assert_eq!(s.next_visual_deadline_ms(DASH_MS), Some(2 * DASH_MS));
+    }
+
+    // spec: S-0410 claims 1 and 11. A powered player's HUD needs a radar
+    // image to draw or accept radar clicks, even with a warm HUD model.
+    #[test]
+    fn player_hud_tracks_same_tick_radar_removal_and_restoration() {
+        use glasnost_ui::draw::Prim;
+
+        for size in [(800, 600), (390, 844)] {
+            let mut s = bare_session(fixture::rules(), false);
+            s.compact.radar_open = true;
+            s.resize(size, Scale::one(size));
+            let me = s.play.me();
+            s.play.game.world.houses[usize::from(me.0)]
+                .econ
+                .radar
+                .available = true;
+            let rect = s.layout().radar;
+            let tick = s.play.world().tick;
+            let check = |s: &mut Session, present: bool| {
+                let list = s.draw(DrawList::new());
+                let image = list.prims.iter().find_map(|p| match p {
+                    Prim::Image {
+                        id: RADAR_IMAGE,
+                        rect,
+                    } => Some(*rect),
+                    _ => None,
+                });
+                assert_eq!(image, present.then_some(rect));
+                assert_eq!(s.hud_targets().rect_of(&HudHit::Radar), image);
+                assert_eq!(s.on_radar(rect.centre()), present);
+                assert!(!s.on_map(rect.centre()));
+                assert_eq!(s.play.world().tick, tick);
+            };
+            check(&mut s, true);
+            let radar = s.radar.take();
+            check(&mut s, false);
+            s.radar = radar;
+            check(&mut s, true);
+        }
     }
 
     /// spec: S-0411 claims 3 and 7 (same-tick changes to queued types at equal queue length,
