@@ -1,8 +1,107 @@
-//! A small formant speech synthesiser of our own: a pronouncing list for
-//! the words the pack says, a table of sounds, and a voice source run
-//! through moving resonators.
+//! The three sides' radio sound, recorded unit replies and a small formant
+//! synthesiser for the announcers, combat cries and the Hound.
 
-use crate::audio::{Dice, RATE, band, crush, echo, level, low};
+use crate::audio::{Dice, RATE, balanced, band, commands, crush, echo, level, low};
+use glasnost_fmt::pcm::Pcm;
+
+mod recordings;
+
+/// One side's announcement. Its own channel skips the effects volume
+/// and master level, so leave space for the unit responding underneath.
+// spec: S-0701 claim 35
+pub fn announcement(who: &str, i: usize) -> Pcm {
+    let words = crate::text::NEWS[i].1;
+    balanced(line(words, voice_of(who), i as u32 + 1), 0.14, 0.60)
+}
+
+/// The formant synthesiser varies its inflection by order. Recorded
+/// replies keep the delivery of the original performance.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Delivery {
+    Select,
+    Move,
+    Attack,
+    Order,
+    Statement,
+}
+
+pub(crate) fn response(unit: &str, action: &str, words: &str, take: usize) -> Pcm {
+    let (delivery, hz, bend) = match action {
+        "Select" => (Delivery::Select, 1040.0, -0.46),
+        "Move" => (Delivery::Move, 730.0, -0.16),
+        "Attack" | "SecondaryWeaponAttack" => (Delivery::Attack, 490.0, 0.95),
+        _ => (Delivery::Order, 870.0, 0.24),
+    };
+    let mut v = voice_of(unit);
+    let seed = unit
+        .bytes()
+        .chain(action.bytes())
+        .fold(take as u32 + 1, |a, b| {
+            a.wrapping_mul(31).wrapping_add(u32::from(b))
+        });
+    let receiver = match v.path {
+        Path::Clear => 1.0,
+        Path::Radio => 0.73,
+        Path::Many => 1.21,
+    };
+    let mut out = if let Some(samples) = recordings::take(unit, words) {
+        transmit(samples, v.path, seed)
+    } else {
+        let mut dice = Dice::new(seed);
+        v.pitch *= 0.965 + dice.roll() * 0.07;
+        v.pace = 0.82 + v.pace * 0.36 + dice.roll() * 0.09;
+        render(words, v, seed, delivery)
+    };
+    // Overlap the receiver click with the first word to answer immediately.
+    let click = commands::contact(hz * receiver, bend, seed);
+    for (sample, mark) in out.iter_mut().zip(click) {
+        *sample += 0.26 * mark;
+    }
+    balanced(out, 0.17, 0.72)
+}
+
+/// Keep the principal voice clear, with the faction's equipment around it.
+fn transmit(samples: &[i16], path: Path, seed: u32) -> Vec<f32> {
+    let signal: Vec<_> = samples.iter().map(|&s| f32::from(s) / 32768.0).collect();
+    let out = match path {
+        Path::Clear => band(&signal, 105.0, 7700.0),
+        Path::Radio => radio(signal, seed),
+        Path::Many => {
+            // Two quieter voices drift in and out of tune behind the lead.
+            // Vary their delay smoothly to keep consonants in step.
+            let mut lead = band(&signal, 85.0, 6800.0);
+            let voices = low(&lead, 3000.0);
+            lead.resize(lead.len() + (0.030 * RATE) as usize, 0.0);
+            for (lag, depth, hz, gain) in [(0.011, 0.003, 1.65, 0.35), (0.023, 0.004, -1.32, 0.28)]
+            {
+                for (i, sample) in lead.iter_mut().enumerate() {
+                    let phase = std::f32::consts::TAU * hz * i as f32 / RATE;
+                    let src = i as f32 - RATE * (lag + depth * phase.sin());
+                    if src >= 0.0 && src < (voices.len() - 1) as f32 {
+                        let k = src as usize;
+                        *sample += gain * (voices[k] + (voices[k + 1] - voices[k]) * src.fract());
+                    }
+                }
+            }
+            lead
+        }
+    };
+    finish(out)
+}
+
+/// A compressed, narrow-band radio and a little carrier noise gated by speech.
+fn radio(mut out: Vec<f32>, seed: u32) -> Vec<f32> {
+    level(&mut out, 0.9);
+    crush(&mut out, 1.85);
+    out = band(&out, 240.0, 3900.0);
+    let mut d = Dice::new(seed ^ 77);
+    let mut gate = 0.0f32;
+    for x in &mut out {
+        gate = (gate * 0.997).max(x.abs());
+        *x += (d.roll() - 0.5) * 0.061 * gate;
+    }
+    out
+}
 
 /// How each word is said.
 const SAY: &str = "\
@@ -48,7 +147,17 @@ tracks T R AE K S|training T R EY N IH NG|troops T R UW P S|try T R AY|tube T UW
 us AH S|use Y UW S|vigil V IH JH IH L|wagon W AE G AH N|wakes W EY K S|walking W AO K IH NG|wall W AO L|war W AO R|warden W AO R D AH N|warm W AO R M|\
 warning W AO R N IH NG|watch W AA CH|watching W AA CH IH NG|water W AO T ER|way W EY|we W IY|wet W EH T|what W AH T|wheel W IY L|wheels W IY L Z|\
 where W EH R|whisper W IH S P ER|who HH UW|will W IH L|wind W IH N D|winding W AY N D IH NG|wings W IH NG Z|with W IH DH|work W ER K|works W ER K S|\
-wrong R AO NG|yard Y AA R D|you Y UW|your Y AO R";
+wrong R AO NG|yard Y AA R D|you Y UW|your Y AO R|\
+aboard AH B AO R D|afloat AH F L OW T|ahead AH HH EH D|am AE M|approach AH P R OW CH|around AH R AW N D|ashore AH SH AO R|\
+at AE T|breeze B R IY Z|bumps B AH M P S|burns B ER N Z|by B AY|can K AE N|clip K L IH P|comes K AH M Z|\
+contact K AA N T AE K T|copy K AA P IY|creep K R IY P|dig D IH G|dive D AY V|doors D AO R Z|drag D R AE G|draw D R AO|\
+drift D R IH F T|enter EH N T ER|filling F IH L IH NG|flak F L AE K|flare F L EH R|fly F L AY|fold F OW L D|gather G AE DH ER|\
+glide G L AY D|her HH ER|home HH OW M|hush HH AH SH|into IH N T UW|just JH AH S T|life L AY F|lights L AY T S|locked L AA K T|\
+next N EH K S T|patrol P AH T R OW L|pierce P IH R S|pods P AA D Z|ramp R AE M P|return R IH T ER N|right R AY T|rip R IH P|\
+rise R AY Z|rockets R AA K EH T S|roll R OW L|sight S AY T|slide S L AY D|soft S AO F T|speed S P IY D|spin S P IH N|\
+standing S T AE N D IH NG|step S T EH P|still S T IH L|strike S T R AY K|sweeping S W IY P IH NG|take T EY K|turn T ER N|\
+upward AH P W ER D|view V Y UW|voices V OY S IH Z|wagons W AE G AH N Z|wait W EY T|waits W EY T S|wake W EY K|walls W AO L Z|\
+trike T R AY K|whole HH OW L|wide W AY D";
 
 /// The sounds of a line, or the first word the list lacks.
 pub fn sounds(line: &str) -> Result<Vec<Vec<&'static str>>, String> {
@@ -312,9 +421,10 @@ impl Bell {
 }
 
 /// One throat saying a line.
-fn throat(line: &str, v: Voice, seed: u32) -> Vec<f32> {
-    let words = sounds(line).unwrap_or_default();
-    // The targets with their lengths in samples.
+fn throat(line: &str, v: Voice, seed: u32, delivery: Delivery) -> Vec<f32> {
+    let words = sounds(line).expect("every word in the pack has a pronunciation");
+    let reply = delivery != Delivery::Statement;
+    // The targets with their lengths in seconds.
     let mut steps: Vec<(Shape, f32)> = Vec::new();
     let n = words.len();
     let rest = Shape {
@@ -325,14 +435,14 @@ fn throat(line: &str, v: Voice, seed: u32) -> Vec<f32> {
         at: 3000.0,
         ms: 0.0,
     };
-    steps.push((rest, 0.03));
-    for (i, w) in words.iter().enumerate() {
-        let small = ["the", "a", "to", "of", "and", "is", "are"]
-            .contains(&line.split_whitespace().nth(i).unwrap_or(""));
+    steps.push((rest, if reply { 0.015 } else { 0.03 }));
+    let stretch = if reply { 1.10 } else { 1.35 };
+    for (i, (w, word)) in words.iter().zip(line.split_whitespace()).enumerate() {
+        let small = ["the", "a", "to", "of", "and", "is", "are"].contains(&word);
         for (j, p) in w.iter().enumerate() {
             for s in shapes(p) {
                 let last = i + 1 == n && j + 2 >= w.len();
-                let k = if small { 0.72 } else { 1.0 } * if last { 1.35 } else { 1.0 };
+                let k = if small { 0.72 } else { 1.0 } * if last { stretch } else { 1.0 };
                 let mut s = s;
                 if s.hiss > 0.0 && j == 0 {
                     s.hiss *= 1.1;
@@ -341,7 +451,22 @@ fn throat(line: &str, v: Voice, seed: u32) -> Vec<f32> {
             }
         }
     }
-    steps.push((rest, 0.06));
+    // A unit has only one response slot. Fit long answers to it by
+    // shortening the phonemes together, retaining the final consonant.
+    // spec: S-0701 claim 16
+    if reply {
+        let span: f32 = steps.iter().map(|s| s.1).sum();
+        let limit = if delivery == Delivery::Select {
+            0.67
+        } else {
+            0.78
+        };
+        let scale = (limit / span).min(1.0);
+        for (_, duration) in &mut steps {
+            *duration *= scale;
+        }
+    }
+    steps.push((rest, 0.045));
     let total: f32 = steps.iter().map(|s| s.1).sum();
     let mut dice = Dice::new(seed);
     let (mut out, mut t0) = (Vec::new(), 0.0f32);
@@ -365,8 +490,15 @@ fn throat(line: &str, v: Voice, seed: u32) -> Vec<f32> {
             now.hiss += (s.hiss - now.hiss) * quick.max(0.007);
             now.at += (s.at - now.at) * 0.02;
             let t = (t0 + i as f32 / RATE) / total;
-            // The pitch rises at the start and falls to the end.
-            let tune = 1.0 + v.swing * ((t * 5.2).sin() * 0.45 + 0.42 - 0.95 * t);
+            let arc = (t * 5.2).sin();
+            let contour = match delivery {
+                Delivery::Select => 0.38 * arc - 0.12 + 1.25 * t * t,
+                Delivery::Move => 0.52 * arc + 0.19 - 0.53 * t,
+                Delivery::Attack => 0.55 * arc + 0.83 - 1.44 * t,
+                Delivery::Order => 0.31 * arc + 0.52 - t,
+                Delivery::Statement => 0.45 * arc + 0.42 - 0.95 * t,
+            };
+            let tune = 1.0 + v.swing * contour;
             let f0 = v.pitch * tune * (1.0 + jitter);
             phase += f0 / RATE;
             if phase >= 1.0 {
@@ -392,7 +524,12 @@ fn throat(line: &str, v: Voice, seed: u32) -> Vec<f32> {
             y += bells[3].run(x, 3500.0 * v.size, 260.0) * 0.30;
             let h = hisses[0].run(white * now.hiss, now.at, 1300.0)
                 + hisses[1].run(white * now.hiss, now.at * 1.35, 1800.0) * 0.5;
-            out.push(y * 1.6 + h * 1.1);
+            let stress = if delivery == Delivery::Attack {
+                1.30 - 0.52 * t
+            } else {
+                1.0
+            };
+            out.push((y * 1.6 + h * 1.1) * stress);
         }
         t0 += secs;
     }
@@ -401,26 +538,19 @@ fn throat(line: &str, v: Voice, seed: u32) -> Vec<f32> {
 
 /// A line in a voice.
 pub fn line(text: &str, v: Voice, seed: u32) -> Vec<f32> {
-    let mut out = throat(text, v, seed);
+    render(text, v, seed, Delivery::Statement)
+}
+
+fn render(text: &str, v: Voice, seed: u32, delivery: Delivery) -> Vec<f32> {
+    let mut out = throat(text, v, seed, delivery);
     match v.path {
         Path::Clear => {
             out = band(&out, 130.0, 7200.0);
-            echo(&mut out, 0.045, 0.16, 0.28);
+            echo(&mut out, 0.012, 0.13, 0.19);
         }
-        Path::Radio => {
-            level(&mut out, 0.9);
-            crush(&mut out, 2.6);
-            out = band(&out, 320.0, 3300.0);
-            let mut d = Dice::new(seed ^ 77);
-            let n = out.len();
-            // A click at each end and a little crackle between.
-            for (i, s) in out.iter_mut().enumerate() {
-                let edge = i.min(n - i) as f32 / RATE;
-                *s += (d.roll() - 0.5) * if edge < 0.035 { 0.35 } else { 0.022 };
-            }
-        }
+        Path::Radio => out = radio(out, seed),
         Path::Many => {
-            for (k, (p, z, late)) in [(0.5, 0.98, 0.018), (1.51, 1.06, 0.031), (1.02, 1.02, 0.012)]
+            for (k, (p, z, late)) in [(0.5, 0.98, 0.013), (1.51, 1.06, 0.022), (1.02, 1.02, 0.009)]
                 .into_iter()
                 .enumerate()
             {
@@ -430,18 +560,35 @@ pub fn line(text: &str, v: Voice, seed: u32) -> Vec<f32> {
                     breath: (v.breath + 0.2).min(1.0),
                     ..v
                 };
-                let o = throat(text, w, seed.wrapping_add(k as u32 * 7 + 1));
+                // Keep the ensemble below the lead consonants.
+                let o = low(
+                    &throat(text, w, seed.wrapping_add(k as u32 * 7 + 1), delivery),
+                    2500.0,
+                );
                 let d = (late * RATE) as usize;
                 if out.len() < o.len() + d {
                     out.resize(o.len() + d, 0.0);
                 }
                 for (i, s) in o.iter().enumerate() {
-                    out[i + d] += s * [0.55, 0.32, 0.5][k];
+                    out[i + d] += s * [0.44, 0.23, 0.37][k];
                 }
             }
-            out = low(&out, 5200.0);
-            echo(&mut out, 0.083, 0.38, 0.55);
+            // Remove the combined voices' DC bias before measuring their level.
+            out = band(&out, 95.0, 5200.0);
+            echo(&mut out, 0.021, 0.26, 0.28);
         }
+    }
+    finish(out)
+}
+
+fn finish(mut out: Vec<f32>) -> Vec<f32> {
+    for (i, sample) in out
+        .iter_mut()
+        .rev()
+        .take((RATE * 0.03) as usize)
+        .enumerate()
+    {
+        *sample *= (i as f32 / (RATE * 0.03)).powi(2);
     }
     level(&mut out, 0.92);
     out

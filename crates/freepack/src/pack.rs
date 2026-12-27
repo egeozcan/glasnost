@@ -876,6 +876,20 @@ fn jobs() -> Vec<Job> {
         }));
     }
 
+    // spec: S-0701 claims 26 and 34 (announcements are individual WAVs,
+    // looked up by the client's voice set, outside the effects bank)
+    for (_, prefix, who) in text::ANNOUNCERS {
+        for i in 0..text::NEWS.len() {
+            add(Box::new(move || {
+                vec![(
+                    "local.mix".into(),
+                    format!("{prefix}{i:02}.wav"),
+                    ima_wav(&speech::announcement(who, i), 512).0,
+                )]
+            }));
+        }
+    }
+
     // Music.
     for (i, t) in text::TUNES.iter().enumerate() {
         add(Box::new(move || {
@@ -909,7 +923,7 @@ const THEATERS_INI: [&str; 6] = [
     "LUNARMD.INI",
 ];
 
-/// Every spoken line and sound: the bank's two files.
+/// Unit responses and sound effects in the bank's two files.
 fn bank() -> (Vec<u8>, Vec<u8>) {
     type Clip = Box<dyn Fn() -> glasnost_fmt::pcm::Pcm + Send + Sync>;
     let mut all: Vec<(String, Clip)> = Vec::new();
@@ -918,24 +932,9 @@ fn bank() -> (Vec<u8>, Vec<u8>) {
             all.push((audio::file(s.name, i), Box::new(move || s.take(i))));
         }
     }
-    for (id, lines) in text::LINES {
-        for (i, l) in lines.iter().enumerate() {
-            all.push((
-                text::voice_file(id, i),
-                Box::new(move || {
-                    audio::pcm(speech::line(l, speech::voice_of(id), i as u32 + 1), 0.9)
-                }),
-            ));
-        }
-    }
-    for (letter, who) in [("nm", "NME"), ("nk", "NKI"), ("nv", "NVC")] {
-        for (i, n) in text::NEWS.iter().enumerate() {
-            all.push((
-                format!("{letter}{i:02}"),
-                Box::new(move || {
-                    audio::pcm(speech::line(n.1, speech::voice_of(who), i as u32 + 1), 0.9)
-                }),
-            ));
+    for r in text::responses() {
+        for i in 0..r.lines.len() {
+            all.push((r.file(i), Box::new(move || r.take(i))));
         }
     }
     let mut sounds = spread(all.len(), |i| IdxSound {
