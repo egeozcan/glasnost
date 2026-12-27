@@ -312,6 +312,9 @@ struct Viewport {
     /// A mouse button carries no position. Project the last event through
     /// the current canvas, device clamp and display factor at click time.
     mouse: PointerEvent,
+    /// Keep a suppressed sample separate until a button can use it. A
+    /// refit must still follow the old hover if a late touch arrived on blur.
+    quiet_mouse: Option<PointerEvent>,
     /// Only a live hover follows a display change. A captured release
     /// still needs the last position after CursorLeft (S-0214 claim 34).
     hover: Option<Point>,
@@ -418,7 +421,27 @@ impl Viewport {
         client.display().pointer(x, y)
     }
 
+    /// Only a dispatched move needs a redraw. Touch can generate mouse
+    /// events of its own, including while a direct drag owns the camera.
+    fn cursor_moved(
+        &mut self,
+        client: &mut Client,
+        options: &GameOptions,
+        raw: (f64, f64),
+        now: i64,
+    ) -> bool {
+        if client.mouse_quiet(now) {
+            self.quiet_mouse = Some(self.event(raw));
+            return false;
+        }
+        // spec: S-0214 claim 34 (a) and (c). Keep the outside release pixel.
+        options.sync_event_clock(client, now);
+        self.moved(client, raw);
+        true
+    }
+
     fn moved(&mut self, client: &mut Client, event: (f64, f64)) {
+        self.quiet_mouse = None;
         self.mouse = self.event(event);
         let p = self.position(client);
         self.update(client, p);
@@ -474,6 +497,35 @@ impl Viewport {
             options.sync_event_clock(client, now_ms());
             self.update(client, p);
         }
+    }
+
+    /// Return whether the window needs to run its post-input work.
+    fn mouse_input(
+        &mut self,
+        client: &mut Client,
+        options: &GameOptions,
+        button: MouseButton,
+        state: ElementState,
+        mods: Modifiers,
+        now: i64,
+    ) -> bool {
+        if client.mouse_quiet(now) {
+            return false;
+        }
+        if !client.game_input_blocked()
+            && let Some(event) = self.quiet_mouse.take()
+        {
+            self.mouse = event;
+        }
+        self.record_input_source(client, false);
+        options.sync_event_clock(client, now);
+        match button {
+            MouseButton::Left => self.button(client, Button::Left, state, mods),
+            MouseButton::Right => self.button(client, Button::Right, state, mods),
+            MouseButton::Middle => client.middle_button(self.position(client)),
+            _ => return false,
+        }
+        true
     }
 
     fn button(&self, client: &mut Client, b: Button, state: ElementState, mods: Modifiers) {
@@ -838,15 +890,15 @@ impl ApplicationHandler<GameEvent> for GameApp {
                 self.client.modifiers(mods);
                 self.request_redraw_if_shown();
             }
-            // design: touch and touchpad scrolling (lead's request 2026-11-10): mouse events made of touches are dropped while touches are handled
-            WindowEvent::CursorMoved { .. } | WindowEvent::MouseInput { .. }
-                if self.client.mouse_quiet(now_ms()) => {}
             WindowEvent::CursorMoved { position, .. } => {
-                // spec: S-0214 claim 34 (a) and (c) (a pointer outside the window reaches the game as it is, for the release click's pixel)
-                self.options.sync_event_clock(&mut self.client, now_ms());
-                self.viewport
-                    .moved(&mut self.client, (position.x, position.y));
-                self.request_redraw_if_shown();
+                if self.viewport.cursor_moved(
+                    &mut self.client,
+                    &self.options,
+                    (position.x, position.y),
+                    now_ms(),
+                ) {
+                    self.request_redraw_if_shown();
+                }
             }
             WindowEvent::CursorLeft { .. } => {
                 self.viewport.left(&mut self.client);
@@ -880,22 +932,17 @@ impl ApplicationHandler<GameEvent> for GameApp {
                 self.after_input();
             }
             WindowEvent::MouseInput { state, button, .. } => {
-                self.viewport.record_input_source(&self.client, false);
-                self.options.sync_event_clock(&mut self.client, now_ms());
-                let b = match button {
-                    MouseButton::Left => Button::Left,
-                    MouseButton::Right => Button::Right,
-                    MouseButton::Middle => {
-                        self.client
-                            .middle_button(self.viewport.position(&self.client));
-                        self.after_input();
-                        return;
-                    }
-                    _ => return,
-                };
                 let mods = self.modifiers();
-                self.viewport.button(&mut self.client, b, state, mods);
-                self.after_input();
+                if self.viewport.mouse_input(
+                    &mut self.client,
+                    &self.options,
+                    button,
+                    state,
+                    mods,
+                    now_ms(),
+                ) {
+                    self.after_input();
+                }
             }
             WindowEvent::KeyboardInput { event, .. } => {
                 self.viewport.record_input_source(&self.client, false);
@@ -3048,6 +3095,132 @@ mod tests {
         let mut clicks = client.session.as_ref().unwrap().play.capture.clicks();
         assert_eq!(clicks.next().map(|c| c.cell), Some(cell));
         assert!(clicks.next().is_none());
+    }
+
+    /// A native mouse button has no coordinates. A quiet move from Send
+    /// to Cancel must not steer a held radar drag or send the draft later.
+    #[test]
+    fn a_stationary_click_after_a_radar_drag_uses_the_quiet_move() {
+        use crate::game::client::idle_loop_tests::{chat_over_direct_capture, take_relay_packet};
+        use ElementState::{Pressed, Released};
+        use touch::Phase;
+
+        let mut c = chat_over_direct_capture(true);
+        let options = GameOptions::default();
+        let mods = Modifiers::default();
+        let mut pointer = Viewport::default();
+        let start = c.session.as_ref().unwrap().clock_ms;
+        let raw = |p: Point| (f64::from(p.x), f64::from(p.y));
+        let send = c.keyboard_done_rect().unwrap().centre();
+        let cancel = c.keyboard_cancel_rect().unwrap().centre();
+        assert!(pointer.cursor_moved(&mut c, &options, raw(send), start));
+        assert_eq!(pointer.hover, Some(send));
+        let radar = Point::new(760, 80);
+        assert!(c.session.as_ref().unwrap().on_radar(radar));
+        pointer.record_input_source(&c, true);
+        c.touch(Phase::Start, 1, radar, start, mods);
+        let camera = c.probe();
+        assert!(!pointer.cursor_moved(&mut c, &options, raw(cancel), start + 600));
+        assert_eq!(pointer.hover, None);
+        assert_eq!(c.probe(), camera);
+        let button = |pointer: &mut Viewport, c: &mut Client, state, now| {
+            pointer.mouse_input(c, &options, MouseButton::Left, state, mods, now)
+        };
+        let up = start + 650;
+        let ready = up + touch::MOUSE_QUIET_MS;
+        assert!(!button(&mut pointer, &mut c, Pressed, up - 1));
+        c.touch(Phase::End, 1, radar, up, mods);
+        assert!(!button(&mut pointer, &mut c, Released, ready - 1));
+        assert!(pointer.touch_input);
+        assert_eq!(c.active_text(), Some((6, "draft".into())));
+        assert_eq!(take_relay_packet(), None);
+
+        // No further CursorMoved between the quiet move and either button.
+        assert!(button(&mut pointer, &mut c, Pressed, ready));
+        assert!(!pointer.touch_input);
+        assert!(button(&mut pointer, &mut c, Released, ready + 1));
+        assert_eq!(take_relay_packet(), None);
+        assert!(!c.typing_text());
+        assert_eq!(pointer.position(&c), cancel);
+    }
+
+    /// spec: S-0201 claim 16. A late touch after blur leaves a live
+    /// hover. A refit follows that hover, while the first button after
+    /// refocus uses the latest quiet sample with its original DPR.
+    #[test]
+    fn a_quiet_move_during_blur_survives_a_scale_and_clamp_change() {
+        use crate::game::client::idle_loop_tests::{chat_over_direct_capture, take_relay_packet};
+
+        let mut c = chat_over_direct_capture(true);
+        let options = GameOptions::default();
+        let mods = Modifiers::default();
+        let mut pointer = Viewport {
+            window_size: (3408, 1572),
+            ..Default::default()
+        };
+        let layout = |css_size, dpr| WebViewport {
+            css_size,
+            dpr,
+            keyboard: 240.0,
+            ..Default::default()
+        };
+        pointer.sync_web(&mut c, &options, layout((1704, 786), 2.0));
+        let start = c.session.as_ref().unwrap().clock_ms;
+        assert!(pointer.cursor_moved(&mut c, &options, (160.0, 160.0), start));
+        assert_eq!(pointer.hover, Some(Point::new(40, 40)));
+        c.focus(false);
+        pointer.record_input_source(&c, true);
+        c.touch(touch::Phase::End, 1, Point::new(10, 10), start, mods);
+        assert!(!pointer.cursor_moved(&mut c, &options, (1616.0, 262.0), start + 1));
+        assert!(!pointer.cursor_moved(&mut c, &options, (1464.0, 262.0), start + 2));
+        pointer.refit(&mut c, &options);
+        assert_eq!(pointer.hover, Some(Point::new(40, 40)));
+        assert!(!pointer.touch_input);
+
+        pointer.window_size = (852, 393);
+        pointer.sync_web(&mut c, &options, layout((852, 393), 1.0));
+        assert_eq!(pointer.hover, Some(Point::new(80, 80)));
+        c.focus(true);
+        let _ = c.frame();
+        let cancel = c.keyboard_cancel_rect().unwrap().centre();
+        assert_eq!(cancel, Point::new(732, 131));
+        for state in [ElementState::Pressed, ElementState::Released] {
+            assert!(pointer.mouse_input(
+                &mut c,
+                &options,
+                MouseButton::Left,
+                state,
+                mods,
+                start + touch::MOUSE_QUIET_MS,
+            ));
+            pointer.refit(&mut c, &options);
+        }
+        assert_eq!(pointer.position(&c), cancel);
+        assert!(!c.typing_text());
+        assert_eq!(take_relay_packet(), None);
+    }
+
+    #[test]
+    fn a_fresh_move_supersedes_the_quiet_sample_before_a_click() {
+        use glasnost_ui::menu::MenuHit;
+
+        let mut c = Client::new();
+        let options = GameOptions::default();
+        let mods = Modifiers::default();
+        let mut pointer = Viewport::default();
+        pointer.record_input_source(&c, true);
+        c.touch(touch::Phase::Cancel, 1, Point::new(0, 0), 0, mods);
+        assert!(!pointer.cursor_moved(&mut c, &options, (0.0, 0.0), 1));
+        let _ = c.frame();
+        let install = c.menu_targets.rect_of(&MenuHit::Install).unwrap();
+        let at = c.ui_scale().rect(install).centre();
+        let raw = (f64::from(at.x), f64::from(at.y));
+        let ready = touch::MOUSE_QUIET_MS;
+        assert!(pointer.cursor_moved(&mut c, &options, raw, ready));
+        for state in [ElementState::Pressed, ElementState::Released] {
+            assert!(pointer.mouse_input(&mut c, &options, MouseButton::Left, state, mods, ready));
+        }
+        assert!(c.pick_install);
     }
 
     /// #150: changing the clamp alone moves the menu hit under a still
