@@ -146,8 +146,8 @@
     /// downloads only what is new.
     async function archive(entry, cache, received) {
       const url = new URL(entry.file, document.baseURI).href;
-      const unpack = async (packed) => {
-        const stream = packed.stream().pipeThrough(new DecompressionStream("gzip"));
+      const unpack = async (compressed) => {
+        const stream = compressed.pipeThrough(new DecompressionStream("gzip"));
         const file = new File([await new Response(stream).blob()], entry.name);
         if (file.size !== entry.size) throw new Error(`${entry.file} is incomplete`);
         return file;
@@ -155,37 +155,74 @@
       try {
         const kept = await cache?.match(url);
         if (kept) {
-          const file = await unpack(await kept.blob());
+          const stream = kept.body ?? (await kept.blob()).stream();
+          const file = await unpack(stream);
           received(entry.packed);
           return file;
         }
       } catch (e) {
         console.warn(`downloading ${entry.file} again:`, e);
+        await cache?.delete(url).catch(() => {});
       }
-      const response = await get(url);
-      const counted = response.body.pipeThrough(new TransformStream({
+      const abort = new AbortController();
+      const response = await get(url, { signal: abort.signal });
+      const body = response.body ?? (await response.blob()).stream();
+      const counted = body.pipeThrough(new TransformStream({
         transform(chunk, controller) {
           received(chunk.byteLength);
           controller.enqueue(chunk);
         },
       }));
-      const packed = await new Response(counted).blob();
-      const file = await unpack(packed);
+      if (!cache) {
+        return await unpack(counted);
+      }
+      const [forCache, forUnpack] = counted.tee();
       // A full or refused cache costs only the next visit's download.
-      await cache?.put(url, new Response(packed)).catch((e) => console.warn("not kept:", e));
+      const caching = cache
+        .put(url, new Response(forCache))
+        .catch((e) => {
+          console.warn("not kept:", e);
+          return forCache.cancel().catch(() => {});
+        });
+      let file;
+      try {
+        file = await unpack(forUnpack);
+      } catch (e) {
+        abort.abort();
+        await forUnpack.cancel().catch(() => {});
+        await caching;
+        await cache.delete(url).catch(() => {});
+        throw e;
+      }
+      await caching;
       return file;
     }
 
     async function pack(entries) {
       const cache = await globalThis.caches?.open("glasnost-pack").catch(() => null);
       const total = entries.reduce((sum, e) => sum + e.packed, 0);
+      const bar = $("bar");
       let done = 0;
-      const received = (bytes) => {
-        done += bytes;
-        $("bar").value = done / total;
+      let raf = 0;
+      const flush = () => {
+        raf = 0;
+        bar.value = total > 0 ? Math.min(1, done / total) : 1;
         say(`Loading the game: ${megabytes(done)} of ${megabytes(total)} MB`);
       };
-      const files = await Promise.all(entries.map((e) => archive(e, cache, received)));
+      const received = (bytes) => {
+        done += bytes;
+        if (!raf) raf = requestAnimationFrame(flush);
+      };
+      let files;
+      try {
+        files = await Promise.all(entries.map((e) => archive(e, cache, received)));
+      } finally {
+        if (raf) {
+          cancelAnimationFrame(raf);
+          raf = 0;
+        }
+      }
+      flush();
       // Archives of earlier versions.
       const current = new Set(entries.map((e) => new URL(e.file, document.baseURI).href));
       for (const old of await cache?.keys().catch(() => []) ?? []) {
