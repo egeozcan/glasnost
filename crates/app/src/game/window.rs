@@ -100,17 +100,6 @@ pub struct GameOptions {
 }
 
 impl GameOptions {
-    /// A browser can change its pixel ratio without resizing the canvas.
-    /// Refresh the view before converting CSS insets on a viewport event.
-    #[cfg(any(target_arch = "wasm32", test))]
-    fn sync_web_scale(&self, client: &mut Client, pointer: &mut MousePointer, scale: f64) {
-        let current = client.display();
-        if self.bench.is_none() && scale != current.host_scale {
-            client.set_window(current.physical, scale);
-        }
-        pointer.refit(client, self);
-    }
-
     /// Input and asynchronous completions can arrive after a long idle wait.
     /// Only the benchmark advances its own virtual clock (`Bench::before_frame`).
     fn sync_event_clock(&self, client: &mut Client, now: i64) {
@@ -213,7 +202,7 @@ pub fn run_game(options: GameOptions) -> Result<(), winit::error::EventLoopError
         gfx: None,
         started: false,
         mods: ModifiersState::empty(),
-        pointer: MousePointer::default(),
+        viewport: Viewport::default(),
         cursor_hidden: false,
         pump: Pump::default(),
         probed: None,
@@ -269,7 +258,7 @@ struct GameApp {
     gfx: Option<Gfx>,
     started: bool,
     mods: ModifiersState,
-    pointer: MousePointer,
+    viewport: Viewport,
     /// The system pointer is hidden for the game's own cursor.
     cursor_hidden: bool,
     /// Keeps a network game going while no frames are drawn (the M9 exit
@@ -298,47 +287,107 @@ struct GameApp {
     mobile_bridge: std::rc::Rc<MobileBridgeState>,
 }
 
-/// A mouse button carries no position. Keep the physical window pixel so
-/// both the surface clamp and the display factor can change between events.
+/// Layout is sampled only on browser viewport events. Keep the CSS distances
+/// unrounded so a settings change can refit the UI without another DOM read.
+#[cfg(any(target_arch = "wasm32", test))]
 #[derive(Default)]
-struct MousePointer {
-    physical: (f64, f64),
+struct WebViewport {
+    css_size: (i32, i32),
+    dpr: f64,
+    top: f64,
+    right: f64,
+    bottom: f64,
+    left: f64,
+    keyboard: f64,
+}
+
+/// Mouse, touch, wheel and CSS distances all pass through the same window
+/// and device-clamped surface before the display and UI scales apply.
+#[derive(Default)]
+struct Viewport {
     window_size: (u32, u32),
-    /// The span of incoming positions when CSS pixels times the new
-    /// device ratio and the canvas's device-pixel box disagree.
     #[cfg(any(target_arch = "wasm32", test))]
-    event_size: Option<(u32, u32)>,
+    web: Option<WebViewport>,
+    /// A mouse button carries no position. Keep the last window pixel so
+    /// the device clamp and display factor can both change before a click.
+    physical: (f64, f64),
     /// Only a live hover follows a display change. A captured release
     /// still needs the last position after CursorLeft (S-0214 claim 34).
     hover: Option<Point>,
 }
 
-impl MousePointer {
-    /// The browser supplies pointer positions in CSS pixels and winit
-    /// scales them by the current ratio. The backing store can keep its
-    /// old size across a ratio change. Only read layout on viewport events.
+impl Viewport {
+    /// A browser can change its pixel ratio without resizing the canvas.
     #[cfg(any(target_arch = "wasm32", test))]
-    fn web_viewport(&mut self, css: (i32, i32), scale: f64) {
-        let span = |n: i32| (f64::from(n) * scale).round() as u32;
-        let size = (span(css.0), span(css.1));
-        self.event_size = (size.0 > 0 && size.1 > 0 && size != self.window_size).then_some(size);
+    fn sync_web(&mut self, client: &mut Client, options: &GameOptions, web: WebViewport) {
+        let current = client.display();
+        if options.bench.is_none() && web.dpr != current.host_scale {
+            client.set_window(current.physical, web.dpr);
+        }
+        self.web = Some(web);
+        self.refit(client, options);
     }
 
+    /// Winit scales CSS input by the current ratio. The backing store can
+    /// keep its old size across a ratio change. Leave ordinary fractional
+    /// DPR input alone when the rounded extent already matches that axis.
     fn window_point(&self, event: (f64, f64)) -> (f64, f64) {
         #[cfg(any(target_arch = "wasm32", test))]
-        if let Some(size) = self.event_size {
-            return surface_point(event, size, self.window_size);
+        if let Some(web) = &self.web {
+            let axis = |v: f64, css: i32, pixels: u32| {
+                let span = f64::from(css) * web.dpr;
+                if pixels > 0 && span > 0.0 && span.round() != f64::from(pixels) {
+                    v * f64::from(pixels) / span
+                } else {
+                    v
+                }
+            };
+            return (
+                axis(event.0, web.css_size.0, self.window_size.0),
+                axis(event.1, web.css_size.1, self.window_size.1),
+            );
         }
         event
+    }
+
+    fn surface(&self, client: &Client, physical: (f64, f64)) -> (f64, f64) {
+        let (w, h) = client.display().physical;
+        surface_point(physical, self.window_size, (w as u32, h as u32))
+    }
+
+    fn event_to_surface(&self, client: &Client, event: (f64, f64)) -> (f64, f64) {
+        self.surface(client, self.window_point(event))
+    }
+
+    fn touch(&self, client: &Client, event: (f64, f64)) -> Point {
+        let (x, y) = self.event_to_surface(client, event);
+        client.display().point(x, y)
+    }
+
+    /// Classify a browser notch in CSS pixels before projecting swipes.
+    /// Line steps bypass both the surface and display scales (S-0411 claim 18).
+    fn wheel(&self, client: &Client, delta: winit::event::MouseScrollDelta) -> touch::WheelDelta {
+        use winit::event::MouseScrollDelta;
+        let p = match delta {
+            MouseScrollDelta::LineDelta(_, y) => return touch::WheelDelta::Lines(f64::from(y)),
+            MouseScrollDelta::PixelDelta(p) => (p.x, p.y),
+        };
+        #[cfg(any(target_arch = "wasm32", test))]
+        if let Some(web) = &self.web
+            && let lines @ touch::WheelDelta::Lines(_) =
+                touch::WheelDelta::from_pixels(p, web.dpr, true)
+        {
+            return lines;
+        }
+        let (x, y) = self.event_to_surface(client, p);
+        client.display().wheel(touch::WheelDelta::Pixels(x, y))
     }
 
     /// Our hosts capture the pointer while a button is held. Preserve the
     /// raw release pixel even outside the window (S-0214 claim 34 (c), (f)).
     fn position(&self, client: &Client) -> Point {
-        let display = client.display();
-        let surface = (display.physical.0 as u32, display.physical.1 as u32);
-        let (x, y) = surface_point(self.physical, self.window_size, surface);
-        display.pointer(x, y)
+        let (x, y) = self.surface(client, self.physical);
+        client.display().pointer(x, y)
     }
 
     fn moved(&mut self, client: &mut Client, event: (f64, f64)) {
@@ -358,6 +407,23 @@ impl MousePointer {
     }
 
     fn refit(&mut self, client: &mut Client, options: &GameOptions) {
+        #[cfg(any(target_arch = "wasm32", test))]
+        if let Some(web) = &self.web {
+            // One CSS pixel in each axis, through the same path as a touch.
+            let (sx, sy) = self.event_to_surface(client, (web.dpr, web.dpr));
+            let factor = client.display().factor;
+            let percent = client.ui_scale().percent;
+            let safe = glasnost_ui::geom::SafeArea {
+                top: css_to_ui(web.top, sy, factor, percent),
+                right: css_to_ui(web.right, sx, factor, percent),
+                bottom: css_to_ui(web.bottom, sy, factor, percent),
+                left: css_to_ui(web.left, sx, factor, percent),
+            };
+            let keyboard = css_to_ui(web.keyboard, sy, factor, percent);
+            if client.insets() != (safe, keyboard) {
+                client.set_insets(safe, keyboard);
+            }
+        }
         let Some(old) = self.hover else { return };
         let p = self.position(client);
         if p != old {
@@ -465,7 +531,7 @@ impl GameApp {
         };
         // #150: two window sizes may share one device-clamped surface.
         let inner = size.unwrap_or_else(|| w.inner_size());
-        self.pointer.window_size = (inner.width, inner.height);
+        self.viewport.window_size = (inner.width, inner.height);
         let physical = (g.config.width as i32, g.config.height as i32);
         if self.bench.is_some() {
             self.client.resize(physical);
@@ -474,37 +540,25 @@ impl GameApp {
                 .set_window(physical, new_scale.unwrap_or_else(|| w.scale_factor()));
         }
         #[cfg(target_arch = "wasm32")]
-        self.sync_web_insets();
+        self.sync_web_viewport();
         #[cfg(not(target_arch = "wasm32"))]
-        self.pointer.refit(&mut self.client, &self.options);
+        self.viewport.refit(&mut self.client, &self.options);
     }
 
     #[cfg(target_arch = "wasm32")]
-    fn sync_web_insets(&mut self) {
-        let Some(win) = web_sys::window() else {
+    fn sync_web_viewport(&mut self) {
+        use winit::platform::web::WindowExtWebSys;
+        let (Some(win), Some(gfx)) = (web_sys::window(), &self.gfx) else {
             return;
         };
-        if self.gfx.is_some() {
-            use winit::platform::web::WindowExtWebSys;
-            let scale = win.device_pixel_ratio();
-            if let Some(canvas) = self.window.as_ref().and_then(|w| w.canvas()) {
-                self.pointer
-                    .web_viewport((canvas.client_width(), canvas.client_height()), scale);
-            }
-            self.options
-                .sync_web_scale(&mut self.client, &mut self.pointer, scale);
-        }
-        let (safe, kb) = read_web_insets(&win, &self.client);
-        self.client.set_insets(safe, kb);
-    }
-
-    /// The view pixel under a touch in physical pixels.
-    fn view_point(&self, p: winit::dpi::PhysicalPosition<f64>) -> Point {
-        let display = self.client.display();
-        let surface = (display.physical.0 as u32, display.physical.1 as u32);
-        let physical = self.pointer.window_point((p.x, p.y));
-        let (x, y) = surface_point(physical, self.pointer.window_size, surface);
-        display.point(x, y)
+        let css_size = gfx.window.canvas().map_or((0, 0), |canvas| {
+            (canvas.client_width(), canvas.client_height())
+        });
+        self.viewport.sync_web(
+            &mut self.client,
+            &self.options,
+            read_web_viewport(&win, css_size),
+        );
     }
 
     /// Gives the client the surface's new size after the surface was
@@ -526,7 +580,7 @@ impl GameApp {
 
     fn after_input(&mut self) {
         // A settings change can refit the display without a window event.
-        self.pointer.refit(&mut self.client, &self.options);
+        self.viewport.refit(&mut self.client, &self.options);
         if std::mem::take(&mut self.client.pick_install) {
             #[cfg(target_arch = "wasm32")]
             crate::viewer::web::open_folder_picker();
@@ -696,7 +750,7 @@ impl ApplicationHandler<GameEvent> for GameApp {
             }
             #[cfg(target_arch = "wasm32")]
             GameEvent::InsetsChanged => {
-                self.sync_web_insets();
+                self.sync_web_viewport();
                 self.request_redraw_if_shown();
             }
         }
@@ -753,37 +807,23 @@ impl ApplicationHandler<GameEvent> for GameApp {
             WindowEvent::CursorMoved { position, .. } => {
                 // spec: S-0214 claim 34 (a) and (c) (a pointer outside the window reaches the game as it is, for the release click's pixel)
                 self.options.sync_event_clock(&mut self.client, now_ms());
-                self.pointer
+                self.viewport
                     .moved(&mut self.client, (position.x, position.y));
                 self.request_redraw_if_shown();
             }
             WindowEvent::CursorLeft { .. } => {
-                self.pointer.left(&mut self.client);
+                self.viewport.left(&mut self.client);
                 self.request_redraw_if_shown();
             }
             WindowEvent::MouseWheel { delta, .. } => {
                 self.options.sync_event_clock(&mut self.client, now_ms());
-                // The client picks line steps or a swipe (S-0411 claim 18; touch scrolling).
-                let d = match delta {
-                    winit::event::MouseScrollDelta::LineDelta(_, y) => {
-                        touch::WheelDelta::Lines(f64::from(y))
-                    }
-                    winit::event::MouseScrollDelta::PixelDelta(p) => {
-                        touch::WheelDelta::from_pixels(
-                            (p.x, p.y),
-                            self.window.as_ref().map_or(1.0, |w| w.scale_factor()),
-                            cfg!(target_arch = "wasm32"),
-                        )
-                    }
-                };
-                // A swipe's pixels in view pixels (`super::display`).
-                let d = self.client.display().wheel(d);
+                let d = self.viewport.wheel(&self.client, delta);
                 self.client.wheel_event(d);
                 self.after_input();
             }
             // design: touch and touchpad scrolling (lead's request 2026-11-10): touches work whatever the touchpad setting
             WindowEvent::Touch(t) => {
-                self.pointer.hover = None;
+                self.viewport.hover = None;
                 #[cfg(target_arch = "wasm32")]
                 {
                     self.touch_input = true;
@@ -797,7 +837,9 @@ impl ApplicationHandler<GameEvent> for GameApp {
                     T::Ended => touch::Phase::End,
                     T::Cancelled => touch::Phase::Cancel,
                 };
-                let p = self.view_point(t.location);
+                let p = self
+                    .viewport
+                    .touch(&self.client, (t.location.x, t.location.y));
                 // A tap's click is a release, as the mouse's (S-0202 claim 8: the client picks the next game's seed).
                 self.client.next_seed = host_seed();
                 let mods = self.modifiers();
@@ -815,14 +857,14 @@ impl ApplicationHandler<GameEvent> for GameApp {
                     MouseButton::Right => Button::Right,
                     MouseButton::Middle => {
                         self.client
-                            .middle_button(self.pointer.position(&self.client));
+                            .middle_button(self.viewport.position(&self.client));
                         self.after_input();
                         return;
                     }
                     _ => return,
                 };
                 let mods = self.modifiers();
-                self.pointer.button(&mut self.client, b, state, mods);
+                self.viewport.button(&mut self.client, b, state, mods);
                 self.after_input();
             }
             WindowEvent::KeyboardInput { event, .. } => {
@@ -2040,20 +2082,21 @@ fn publish_probe(client: &Client, last: &mut Option<((i32, i32), usize)>) {
 }
 
 /// Converts CSS pixels (from `env(safe-area-inset-*)` or `visualViewport`)
-/// into logical UI pixels for the client's current display factor and UI scale.
+/// into logical UI pixels. The scale is surface pixels per CSS pixel on
+/// the relevant axis, normally the browser's device pixel ratio.
 #[cfg(any(target_arch = "wasm32", test))]
-pub(crate) fn css_to_ui(css: f64, host_scale: f64, factor: i32, ui_percent: i32) -> i32 {
+pub(crate) fn css_to_ui(css: f64, surface_scale: f64, factor: i32, ui_percent: i32) -> i32 {
     if !css.is_finite() || css <= 0.0 {
         return 0;
     }
-    let dpr = if host_scale.is_finite() && host_scale > 0.0 {
-        host_scale
+    let scale = if surface_scale.is_finite() && surface_scale > 0.0 {
+        surface_scale
     } else {
         1.0
     };
     let fac = f64::from(factor.max(1));
     let pct = f64::from(ui_percent.max(1));
-    ((css * dpr / fac) * 100.0 / pct).round().max(0.0) as i32
+    ((css * scale / fac) * 100.0 / pct).round().max(0.0) as i32
 }
 
 /// Mirrors the client's safe-area and keyboard insets into the page when
@@ -2093,13 +2136,12 @@ fn parse_css_px(s: &str) -> f64 {
 }
 
 #[cfg(target_arch = "wasm32")]
-fn read_web_insets(win: &web_sys::Window, client: &Client) -> (glasnost_ui::geom::SafeArea, i32) {
-    use glasnost_ui::geom::SafeArea;
-    let d = client.display();
-    let ui_pct = client.ui_scale().percent;
-    let to_ui = |css: f64| css_to_ui(css, d.host_scale, d.factor, ui_pct);
-
-    let mut safe = SafeArea::ZERO;
+fn read_web_viewport(win: &web_sys::Window, css_size: (i32, i32)) -> WebViewport {
+    let mut web = WebViewport {
+        css_size,
+        dpr: win.device_pixel_ratio(),
+        ..Default::default()
+    };
     if let Some(el) = win
         .document()
         .and_then(|doc| doc.get_element_by_id(SAFE_PROBE_ID))
@@ -2111,15 +2153,12 @@ fn read_web_insets(win: &web_sys::Window, client: &Client) -> (glasnost_ui::geom
                 .ok()
                 .map_or(0.0, |v| parse_css_px(&v))
         };
-        safe = SafeArea {
-            top: to_ui(prop("padding-top")),
-            right: to_ui(prop("padding-right")),
-            bottom: to_ui(prop("padding-bottom")),
-            left: to_ui(prop("padding-left")),
-        };
+        web.top = prop("padding-top");
+        web.right = prop("padding-right");
+        web.bottom = prop("padding-bottom");
+        web.left = prop("padding-left");
     }
 
-    let mut kb_css = 0.0;
     if let Ok(inner_h) = win.inner_height().map(|v| v.as_f64().unwrap_or(0.0))
         && let Ok(vv) = js_sys::Reflect::get(win, &"visualViewport".into())
         && !vv.is_null()
@@ -2137,10 +2176,10 @@ fn read_web_insets(win: &web_sys::Window, client: &Client) -> (glasnost_ui::geom
         // Ignore tiny address-bar chrome shifts (< 60 CSS px); treat larger
         // shrinkages as an active soft keyboard.
         if diff >= 60.0 {
-            kb_css = diff;
+            web.keyboard = diff;
         }
     }
-    (safe, to_ui(kb_css))
+    web
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -2820,6 +2859,30 @@ mod tests {
         c
     }
 
+    fn web(dpr: f64) -> WebViewport {
+        WebViewport {
+            dpr,
+            css_size: (1280, 800),
+            ..Default::default()
+        }
+    }
+
+    fn with_keyboard(dpr: f64) -> WebViewport {
+        WebViewport {
+            top: 44.0,
+            right: 12.0,
+            bottom: 28.0,
+            left: 16.0,
+            keyboard: 240.0,
+            ..web(dpr)
+        }
+    }
+
+    fn insets(client: &Client) -> [i32; 5] {
+        let (s, kb) = client.insets();
+        [s.top, s.right, s.bottom, s.left, kb]
+    }
+
     /// design: readable text and display scale (lead's request 2026-11-10).
     /// A viewport notification need not come with a new backing store.
     /// spec: S-0214 claims 34 and 35, S-0111 claim 20.
@@ -2832,13 +2895,13 @@ mod tests {
         assert_eq!(client.size, (1280, 800));
         // #150: a device-clamped surface, with both coordinates between
         // whole 2x view pixels. There is no second CursorMoved.
-        let mut pointer = MousePointer {
+        let mut pointer = Viewport {
             window_size: (5120, 3200),
             ..Default::default()
         };
         pointer.moved(&mut client, (163.0, 123.0));
         assert_eq!(pointer.position(&client), Point::new(40, 30));
-        GameOptions::default().sync_web_scale(&mut client, &mut pointer, 1.0);
+        pointer.sync_web(&mut client, &GameOptions::default(), web(1.0));
         assert_eq!(client.display().physical, physical);
         assert_eq!(client.size, physical);
         let at = Point::new(81, 61);
@@ -2871,7 +2934,7 @@ mod tests {
         let _ = client.frame();
         let rect = client.menu_targets.rect_of(&MenuHit::Install).unwrap();
         let at = client.ui_scale().rect(rect).centre();
-        let mut pointer = MousePointer {
+        let mut pointer = Viewport {
             window_size: (5120, 1600),
             ..Default::default()
         };
@@ -2892,14 +2955,14 @@ mod tests {
     fn a_browser_button_position_agrees_with_the_hover_after_zoom() {
         let mut client = Client::new();
         client.set_window((2560, 1600), 2.0);
-        let mut pointer = MousePointer {
+        let mut pointer = Viewport {
             window_size: (2560, 1600),
             ..Default::default()
         };
-        pointer.web_viewport((1280, 800), 2.0);
+        let options = GameOptions::default();
+        pointer.sync_web(&mut client, &options, web(2.0));
         pointer.moved(&mut client, (1280.0, 836.0));
-        pointer.web_viewport((1280, 800), 1.0);
-        GameOptions::default().sync_web_scale(&mut client, &mut pointer, 1.0);
+        pointer.sync_web(&mut client, &options, web(1.0));
         let _ = client.frame();
         let at = Point::new(1280, 836);
         assert_eq!(pointer.hover, Some(at));
@@ -2909,8 +2972,103 @@ mod tests {
             pointer.button(&mut client, Button::Left, state, Modifiers::default());
         }
         assert!(client.pick_install);
-        pointer.web_viewport((2560, 1600), 1.0);
-        assert_eq!(pointer.event_size, None);
+        pointer.sync_web(
+            &mut client,
+            &options,
+            WebViewport {
+                css_size: (2560, 1600),
+                ..web(1.0)
+            },
+        );
+        assert_eq!(pointer.window_point((640.0, 418.0)), (640.0, 418.0));
+    }
+
+    /// The touch keyboard bar stays above the keyboard even when zoom
+    /// leaves the backing store at twice the CSS size.
+    #[test]
+    fn a_ratio_change_refits_the_keyboard_and_its_touch_target() {
+        let options = GameOptions::default();
+        let mut client = Client::new();
+        client.set_window((2560, 1600), 2.0);
+        let mut viewport = Viewport {
+            window_size: (2560, 1600),
+            ..Default::default()
+        };
+        viewport.sync_web(&mut client, &options, with_keyboard(2.0));
+        assert_eq!(insets(&client), [44, 12, 28, 16, 240]);
+        client.shell.screen = Screen::Multiplayer;
+        for phase in [touch::Phase::Start, touch::Phase::Cancel] {
+            client.touch(phase, 1, Point::new(0, 0), 100, Modifiers::default());
+        }
+        client.netform.focus = Some(glasnost_ui::netmenu::NetField::Code);
+        viewport.sync_web(&mut client, &options, with_keyboard(1.0));
+        assert_eq!(insets(&client), [88, 24, 56, 32, 480]);
+        let _ = client.frame();
+        let done = client.keyboard_done_rect().unwrap();
+        assert!(done.bottom() <= (800 - 240) * 2);
+        let at = done.centre();
+        let event = (f64::from(at.x) / 2.0, f64::from(at.y) / 2.0);
+        assert_eq!(viewport.touch(&client, event), at);
+    }
+
+    /// #150: a device clamp can affect only one axis. A browser notch
+    /// stays a line step (S-0411 claim 18), and swipes keep their fractions.
+    #[test]
+    fn a_clamp_projects_mouse_touch_wheel_and_insets_per_axis() {
+        use touch::WheelDelta::{Lines, Pixels};
+        use winit::event::MouseScrollDelta::{LineDelta, PixelDelta};
+        let pixels = |x, y| PixelDelta(winit::dpi::PhysicalPosition::new(x, y));
+        let options = GameOptions::default();
+        let mut client = Client::new();
+        client.set_window((1920, 1600), 1.0);
+        let mut viewport = Viewport {
+            window_size: (2560, 1600),
+            ..Default::default()
+        };
+        viewport.sync_web(&mut client, &options, with_keyboard(1.0));
+        assert_eq!(insets(&client), [88, 18, 56, 24, 480]);
+        viewport.moved(&mut client, (16.0, 44.0));
+        assert_eq!(viewport.hover, Some(Point::new(24, 88)));
+        assert_eq!(viewport.touch(&client, (16.0, 44.0)), Point::new(24, 88));
+        assert_eq!(
+            viewport.wheel(&client, pixels(3.25, -2.125)),
+            Pixels(4.875, -4.25)
+        );
+        assert_eq!(viewport.wheel(&client, pixels(0.0, 100.0)), Lines(100.0));
+        assert_eq!(
+            viewport.wheel(&client, pixels(0.0, 50.0)),
+            Pixels(0.0, 100.0)
+        );
+        assert_eq!(viewport.wheel(&client, LineDelta(0.0, -1.0)), Lines(-1.0));
+        viewport.sync_web(&mut client, &options, with_keyboard(2.0));
+        assert_eq!(viewport.wheel(&client, pixels(0.0, -240.0)), Lines(-240.0));
+        assert_eq!(
+            viewport.wheel(&client, pixels(4.0, -2.5)),
+            Pixels(1.5, -1.25)
+        );
+    }
+
+    /// An ordinary CSS extent times a fractional DPR can round to the
+    /// backing width. Keep the pointer on its original pixel.
+    #[test]
+    fn rounded_backing_dimensions_preserve_fractional_dpr_input() {
+        let mut client = Client::new();
+        client.set_window((1601, 1000), 1.25);
+        let mut viewport = Viewport {
+            window_size: (1601, 1000),
+            ..Default::default()
+        };
+        viewport.sync_web(
+            &mut client,
+            &GameOptions::default(),
+            WebViewport {
+                css_size: (1281, 800),
+                ..web(1.25)
+            },
+        );
+        let at = (1600.0, 999.875);
+        assert_eq!(viewport.event_to_surface(&client, at), at);
+        assert_eq!(viewport.touch(&client, at), Point::new(1600, 999));
     }
 
     /// design: a manual display change from the settings screen refits
@@ -2922,23 +3080,45 @@ mod tests {
         let mut client = Client::new();
         client.set_window((2560, 1600), 2.0);
         client.shell.screen = Screen::Settings;
+        let mut pointer = Viewport {
+            window_size: (2560, 1600),
+            ..Default::default()
+        };
+        let options = GameOptions::default();
+        pointer.sync_web(&mut client, &options, with_keyboard(2.0));
+        assert_eq!(insets(&client), [44, 12, 28, 16, 240]);
         let _ = client.frame();
         let rect = client
             .settings_targets
             .rect_of(&SettingsHit::Step(Row::Display, 1))
             .unwrap();
         let p = client.ui_scale().rect(rect).centre();
-        let mut pointer = MousePointer::default();
         let at = Point::new(p.x * 2 + 1, p.y * 2 + 1);
         pointer.moved(&mut client, (f64::from(at.x), f64::from(at.y)));
         assert_eq!(pointer.position(&client), p);
         for state in [ElementState::Pressed, ElementState::Released] {
             pointer.button(&mut client, Button::Left, state, Modifiers::default());
-            pointer.refit(&mut client, &GameOptions::default());
+            pointer.refit(&mut client, &options);
         }
         assert_eq!(client.settings.display_scale, 1);
         assert_eq!(pointer.position(&client), at);
         assert_eq!(pointer.hover, Some(at));
+        assert_eq!(insets(&client), [88, 24, 56, 32, 480]);
+
+        // No viewport event, and a touch leaves no live mouse hover.
+        pointer.left(&mut client);
+        let _ = client.frame();
+        let rect = client
+            .settings_targets
+            .rect_of(&SettingsHit::Step(Row::Scale, 1))
+            .unwrap();
+        let p = client.ui_scale().rect(rect).centre();
+        for phase in [touch::Phase::Start, touch::Phase::End] {
+            client.touch(phase, 1, p, 100, Modifiers::default());
+            pointer.refit(&mut client, &options);
+        }
+        assert_eq!(client.ui_scale().percent, 125);
+        assert_eq!(insets(&client), [70, 19, 45, 26, 384]);
     }
 
     /// spec: S-0214 claims 34 (a), (c), (f) and 35. A scale change
@@ -2948,14 +3128,14 @@ mod tests {
     fn a_ratio_change_after_cursor_left_keeps_only_the_release_position() {
         let mut client = started_client(2);
         client.set_window((2560, 1600), 2.0);
-        let mut pointer = MousePointer::default();
+        let mut pointer = Viewport::default();
         pointer.moved(&mut client, (81.0, 61.0));
         pointer.left(&mut client);
-        GameOptions::default().sync_web_scale(&mut client, &mut pointer, 1.0);
+        pointer.sync_web(&mut client, &GameOptions::default(), web(1.0));
         assert_eq!(client.session.as_mut().unwrap().look().cursor, None);
         pointer.moved(&mut client, (-7.0, 61.0));
         pointer.left(&mut client);
-        GameOptions::default().sync_web_scale(&mut client, &mut pointer, 2.0);
+        pointer.sync_web(&mut client, &GameOptions::default(), web(2.0));
         assert_eq!(pointer.position(&client), Point::new(-4, 30));
         assert_eq!(client.session.as_mut().unwrap().look().cursor, None);
     }
@@ -2966,14 +3146,14 @@ mod tests {
         let physical = (2560, 1600);
         let mut client = started_client(2);
         client.resize(physical);
-        let mut pointer = MousePointer::default();
+        let mut pointer = Viewport::default();
         pointer.moved(&mut client, (81.0, 61.0));
         client.sync_clock(1234);
         let options = GameOptions {
             bench: Some(Default::default()),
             ..Default::default()
         };
-        options.sync_web_scale(&mut client, &mut pointer, 2.0);
+        pointer.sync_web(&mut client, &options, web(2.0));
         assert_eq!(client.display().factor, 1);
         assert_eq!(client.size, physical);
         assert_eq!(pointer.position(&client), Point::new(81, 61));
