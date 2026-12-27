@@ -1,8 +1,9 @@
 //! The GPU map path against the CPU reference compositor (#531) on
-//! synthetic scenes: an sRGB target, tile-depth items with shadow and
-//! translucent paints under every depth test, and a tile whose depth image
-//! is empty. Needs a GPU adapter (software is fine); skipped without one
-//! unless `GLASNOST_REQUIRE_GPU=1`.
+//! synthetic scenes. These cover linear targets, sRGB targets with
+//! `VIEW_FORMATS`, tile-depth items with shadow and translucent paints
+//! under every depth test, and a tile whose depth image is empty.
+//! Needs a GPU adapter (software is fine). Skipped without one unless
+//! `GLASNOST_REQUIRE_GPU=1`.
 
 #![cfg(not(target_arch = "wasm32"))]
 
@@ -15,10 +16,10 @@ use glasnost_render::map_gpu::{COLOR_FORMAT, MapRenderer, targets};
 use glasnost_render::offscreen::read_texture;
 use glasnost_render::scene::{Filter, Group, Item, ItemDepth, Scene, View};
 
-fn device() -> Option<(wgpu::Device, wgpu::Queue)> {
+fn device() -> Option<gpu::SharedDevice> {
     let required = std::env::var("GLASNOST_REQUIRE_GPU").is_ok_and(|v| v == "1");
     match gpu::shared_device() {
-        Ok(g) => Some((g.device, g.queue)),
+        Ok(g) => Some(g),
         Err(gpu::SharedGpuError::NoAdapter(e)) if !required => {
             eprintln!("skipping: {e} (set GLASNOST_REQUIRE_GPU=1 to make this fatal)");
             None
@@ -168,7 +169,13 @@ fn assert_agree(cpu: &[u8], gpu: &[u8], what: &str) {
 /// that compute on the stored bytes.
 #[test]
 fn an_srgb_target_holds_the_bytes_of_the_reference() {
-    let Some((device, queue)) = device() else {
+    let Some(gpu::SharedDevice {
+        device,
+        queue,
+        downlevel_flags,
+        ..
+    }) = device()
+    else {
         return;
     };
     let mut s = with_rows();
@@ -211,6 +218,12 @@ fn an_srgb_target_holds_the_bytes_of_the_reference() {
     let cpu = cpu_picture(&s, &q);
     let plain = gpu_picture(&device, &queue, &s, COLOR_FORMAT, &q);
     assert_agree(&cpu, &plain, "a COLOR_FORMAT target");
+    // The map pass uses a linear view of an sRGB texture (design: #531).
+    // Some downlevel adapters support only the texture's own format.
+    if !downlevel_flags.contains(wgpu::DownlevelFlags::VIEW_FORMATS) {
+        eprintln!("linear target verified, sRGB view unsupported (missing VIEW_FORMATS)");
+        return;
+    }
     let srgb = gpu_picture(&device, &queue, &s, COLOR_FORMAT.add_srgb_suffix(), &q);
     assert_agree(&cpu, &srgb, "an sRGB target");
     assert!(srgb == plain, "the sRGB target holds the same bytes");
@@ -224,7 +237,7 @@ fn an_srgb_target_holds_the_bytes_of_the_reference() {
 /// last over all of them show the depth each stored.
 #[test]
 fn tile_depth_items_paint_as_the_reference_under_every_test() {
-    let Some((device, queue)) = device() else {
+    let Some(gpu::SharedDevice { device, queue, .. }) = device() else {
         return;
     };
     let mut s = with_rows();
@@ -297,7 +310,7 @@ fn tile_depth_items_paint_as_the_reference_under_every_test() {
 /// with e = 0 on the GPU as on the CPU reference (#531), and stores that depth.
 #[test]
 fn a_tile_with_an_empty_depth_image_is_drawn_with_e_0() {
-    let Some((device, queue)) = device() else {
+    let Some(gpu::SharedDevice { device, queue, .. }) = device() else {
         return;
     };
     let mut s = with_rows();

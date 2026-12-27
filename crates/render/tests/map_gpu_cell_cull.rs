@@ -182,6 +182,15 @@ fn the_cell_pass_cull_follows_every_change() {
     );
     check(&s, (230, 110), &all, "the view moved");
     check(&s, (-40, -20), &all, "the view at the corner");
+    // The grid has exactly the same dimensions, but two buckets must
+    // forget their old indices. Neither dropped nor extra visits are OK.
+    s.items.swap(1, cell - 1);
+    s.cell_pass_rev += 1;
+    s.cell_pass_paint_rev += 1;
+    assert_eq!(
+        check(&s, (0, 0), &all, "the same grid with two items exchanged"),
+        visited,
+    );
     // The cell pass rebuilt with its pieces moved far: the view now shows
     // pieces that were far from it.
     for it in &mut s.items[..cell] {
@@ -246,6 +255,7 @@ fn a_repainted_cell_pass_keeps_its_cull() {
             other => other,
         };
     }
+    s.cell_pass_paint_rev += 1;
     let after = s.compose(
         &View {
             origin: (0, 0),
@@ -260,6 +270,176 @@ fn a_repainted_cell_pass_keeps_its_cull() {
     assert_eq!(differing, 0, "the repainted cell pass");
     let (differing, _) = draw(&device, &queue, &mut r, &s, (200, 100), &all);
     assert_eq!(differing, 0, "the repainted cell pass, the view moved");
+}
+
+/// Non-geometric cell-pass attribute mutations (`Item::test`, `Item::depth`,
+/// `Item::group`, `Item::provisional`) made via `Scene::cell_pass_items_mut`
+/// (or bumping `Scene::cell_pass_paint_rev`) invalidate the cached cell-pass
+/// prefix and match the CPU reference with 0 differing pixels.
+#[test]
+fn cell_pass_attribute_mutations_invalidate_prefix_and_match_cpu() {
+    let Some((device, queue)) = device() else {
+        return;
+    };
+    let mut s = Scene::default();
+    for k in 0..3u16 {
+        s.add_row(std::array::from_fn(|i| {
+            (i as u16).wrapping_mul(113).wrapping_add(k * 7000 + 5)
+        }));
+    }
+    let wall = s.add_image(image(48, 36, 1));
+    let target = s.add_image(image(40, 28, 7));
+    // Foreground writer at bias -20, followed by a cell-pass item initially
+    // behind it (Reader, Flat, bias +20, Group::Tiles, provisional = false).
+    s.items.push(Item {
+        image: wall,
+        x: 16,
+        y: 12,
+        test: DepthTest::Writer,
+        depth: ItemDepth::Profile {
+            profile: Profile::Flat,
+            bias: -20,
+            companion: None,
+        },
+        paint: Paint::Row(0),
+        group: Group::Buildings,
+        provisional: false,
+        object: None,
+        stack: None,
+    });
+    s.items.push(Item {
+        image: target,
+        x: 20,
+        y: 16,
+        test: DepthTest::Reader,
+        depth: ItemDepth::Profile {
+            profile: Profile::Flat,
+            bias: 20,
+            companion: None,
+        },
+        paint: Paint::Row(1),
+        group: Group::Tiles,
+        provisional: false,
+        object: None,
+        stack: None,
+    });
+    s.cell_pass_len = s.items.len();
+    let mut r = MapRenderer::new(&device, &queue, &s, COLOR_FORMAT).expect("scene uploads");
+    let view = View {
+        origin: (0, 0),
+        size: SIZE,
+        reference: DEPTH_REFERENCE,
+    };
+    let all = Filter::default();
+    let q = ComposeQuirks::default();
+
+    // Prime the cull and cell-pass prefix cache.
+    let cpu0 = s.compose(&view, &all, &q).to_rgba();
+    let (diff, _) = draw(&device, &queue, &mut r, &s, (0, 0), &all);
+    assert_eq!(diff, 0, "initial frame");
+
+    // 1. Mutate `Item::test` (Reader -> Ignore) via `cell_pass_items_mut()`.
+    s.cell_pass_items_mut()[1].test = DepthTest::Ignore;
+    let cpu1 = s.compose(&view, &all, &q).to_rgba();
+    assert_ne!(cpu1, cpu0, "Reader -> Ignore must change visible pixels");
+    let (diff, _) = draw(&device, &queue, &mut r, &s, (0, 0), &all);
+    assert_eq!(diff, 0, "after Item::test mutation");
+
+    // 2. Mutate `Item::depth` (back to Reader, profile Flat -> Upright, bias +20 -> -80).
+    {
+        let items = s.cell_pass_items_mut();
+        items[1].test = DepthTest::Reader;
+        items[1].depth = ItemDepth::Profile {
+            profile: Profile::Upright,
+            bias: -80,
+            companion: None,
+        };
+    }
+    let cpu2 = s.compose(&view, &all, &q).to_rgba();
+    assert_ne!(cpu2, cpu0, "depth bias/profile change must draw in front");
+    let (diff, _) = draw(&device, &queue, &mut r, &s, (0, 0), &all);
+    assert_eq!(diff, 0, "after Item::depth mutation (in front)");
+
+    // Also test bumping `cell_pass_paint_rev` manually when changing depth bias back behind.
+    s.items[1].depth = ItemDepth::Profile {
+        profile: Profile::Slope,
+        bias: 80,
+        companion: None,
+    };
+    s.cell_pass_paint_rev = s.cell_pass_paint_rev.wrapping_add(1);
+    let cpu2b = s.compose(&view, &all, &q).to_rgba();
+    assert_ne!(cpu2b, cpu2, "depth bias change must hide item again");
+    let (diff, _) = draw(&device, &queue, &mut r, &s, (0, 0), &all);
+    assert_eq!(diff, 0, "after manual cell_pass_paint_rev depth mutation");
+
+    // Bring item to front for visibility-attribute tests (`group` and `provisional`).
+    s.cell_pass_items_mut()[1].test = DepthTest::Ignore;
+    let no_smudges = Filter {
+        groups: Group::ALL
+            .into_iter()
+            .filter(|&g| g != Group::Smudges)
+            .collect(),
+        provisional: true,
+    };
+    let cpu3_before = s.compose(&view, &no_smudges, &q).to_rgba();
+    let (diff, _) = draw(&device, &queue, &mut r, &s, (0, 0), &no_smudges);
+    assert_eq!(diff, 0, "before Item::group mutation");
+
+    // 3. Mutate `Item::group` (Tiles -> Smudges, hidden by `no_smudges`).
+    s.cell_pass_items_mut()[1].group = Group::Smudges;
+    let cpu3_after = s.compose(&view, &no_smudges, &q).to_rgba();
+    assert_ne!(cpu3_after, cpu3_before, "Item::group change must hide item");
+    let (diff, _) = draw(&device, &queue, &mut r, &s, (0, 0), &no_smudges);
+    assert_eq!(diff, 0, "after Item::group mutation");
+
+    // 4. Mutate `Item::provisional` (false -> true, hidden when filter.provisional = false).
+    s.cell_pass_items_mut()[1].group = Group::Tiles;
+    let non_provisional = Filter {
+        groups: Group::ALL.to_vec(),
+        provisional: false,
+    };
+    let cpu4_before = s.compose(&view, &non_provisional, &q).to_rgba();
+    let (diff, _) = draw(&device, &queue, &mut r, &s, (0, 0), &non_provisional);
+    assert_eq!(diff, 0, "before Item::provisional mutation");
+
+    s.cell_pass_items_mut()[1].provisional = true;
+    let cpu4_after = s.compose(&view, &non_provisional, &q).to_rgba();
+    assert_ne!(
+        cpu4_after, cpu4_before,
+        "Item::provisional change must hide item"
+    );
+    let (diff, _) = draw(&device, &queue, &mut r, &s, (0, 0), &non_provisional);
+    assert_eq!(diff, 0, "after Item::provisional mutation");
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn debug_check_catches_unrevisioned_cell_pass_attribute_mutation() {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    let Some((device, queue)) = device() else {
+        return;
+    };
+    let mut s = scene();
+    let mut r = MapRenderer::new(&device, &queue, &s, COLOR_FORMAT).expect("scene uploads");
+    let all = Filter::default();
+    let (diff, _) = draw(&device, &queue, &mut r, &s, (0, 0), &all);
+    assert_eq!(diff, 0);
+    // Mutate `test` directly WITHOUT calling `cell_pass_items_mut` or bumping `cell_pass_paint_rev`.
+    s.items[0].test = DepthTest::Ignore;
+    let panic = catch_unwind(AssertUnwindSafe(|| {
+        draw(&device, &queue, &mut r, &s, (0, 0), &all)
+    }))
+    .expect_err("the cached prefix must reject an unrevisioned attribute change");
+    let message = panic
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| panic.downcast_ref::<&str>().copied())
+        .expect("expected a panic message");
+    assert!(
+        message.contains("cell-pass item 0 attributes changed while Scene::cell_pass_paint_rev"),
+        "unexpected panic: {message}"
+    );
 }
 
 /// design: perf (#548): a timing probe of a frame of a 200 × 200 cell pass

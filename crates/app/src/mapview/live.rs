@@ -4503,7 +4503,9 @@ impl Live {
                 }
                 same && now.next().is_none()
             };
-        if !repainted && (gone != self.gone || relit || retinted) {
+        if repainted {
+            scene.cell_pass_paint_rev = scene.cell_pass_paint_rev.wrapping_add(1);
+        } else if gone != self.gone || relit || retinted {
             scene.items.clear();
             scene.items.extend(
                 self.cell_pass
@@ -4514,6 +4516,7 @@ impl Live {
             scene.cell_pass_len = self.cell_pass_len;
             // design: render (#113): the cell pass is new
             scene.cell_pass_rev += 1;
+            scene.cell_pass_paint_rev = scene.cell_pass_paint_rev.wrapping_add(1);
             self.gone = gone;
         }
         scene.items.truncate(self.cell_pass_len);
