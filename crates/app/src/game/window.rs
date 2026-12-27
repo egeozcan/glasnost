@@ -356,7 +356,17 @@ impl Viewport {
                 if pixels == 0 || span <= 0.0 || dpr <= 0.0 {
                     return v;
                 }
-                let v = if dpr == web.dpr { v } else { v / dpr * web.dpr };
+                let v = if dpr == web.dpr {
+                    v
+                } else {
+                    // Division can put an integer CSS position just below
+                    // its pixel. Restore it only if it reproduces the exact
+                    // input at the old ratio, leaving subpixel input alone.
+                    let pos = v / dpr;
+                    let whole = pos.round();
+                    let pos = if whole * dpr == v { whole } else { pos };
+                    pos * web.dpr
+                };
                 if span.round() != f64::from(pixels) {
                     v * f64::from(pixels) / span
                 } else {
@@ -3007,20 +3017,33 @@ mod tests {
     }
 
     /// design: zoom and backing-store resizes arrive in either order. The
-    /// still mouse must hit Game folder just like a fresh event or a touch.
+    /// still mouse must agree with a fresh event or a touch at Game folder.
     #[test]
     fn a_stationary_browser_pointer_follows_the_backing_store_in_either_order() {
         let options = GameOptions::default();
-        let fit = |pointer: &mut Viewport, client: &mut Client, scale: u32, dpr: u32| {
-            pointer.window_size = (1280 * scale, 800 * scale);
-            client.set_window(
-                ((1280 * scale) as i32, (800 * scale) as i32),
-                f64::from(dpr),
-            );
-            pointer.sync_web(client, &options, web(f64::from(dpr)));
-        };
-        let event = |dpr: u32| (640.0 * f64::from(dpr), 436.0 * f64::from(dpr));
-        for (old, new) in [(2, 1), (1, 2)] {
+        for (width, old, new, x, hit) in [
+            (1280, 2.0, 1.0, 640.0, true),
+            (1280, 1.0, 2.0, 640.0, true),
+            // At width 1140 the button starts at CSS x = 480. The old
+            // physical x = 528 divides back to just below that edge.
+            (1140, 1.1, 1.0, 480.0, true),
+            (1140, 1.1, 1.0, 528.0_f64.next_down() / 1.1, false),
+        ] {
+            let fit = |pointer: &mut Viewport, client: &mut Client, scale: f64, dpr: f64| {
+                let w = (f64::from(width) * scale).round() as u32;
+                let h = (800.0 * scale).round() as u32;
+                pointer.window_size = (w, h);
+                client.set_window((w as i32, h as i32), dpr);
+                pointer.sync_web(
+                    client,
+                    &options,
+                    WebViewport {
+                        css_size: (width, 800),
+                        ..web(dpr)
+                    },
+                );
+            };
+            let event = |dpr: f64| (x * dpr, 436.0 * dpr);
             for first in [(old, new), (new, old)] {
                 let mut client = Client::new();
                 let mut pointer = Viewport::default();
@@ -3038,22 +3061,45 @@ mod tests {
                     assert_eq!(pointer.hover, Some(at));
                     assert_eq!(pointer.hover, fresh.hover);
                 }
-                assert_eq!(pointer.hover, Some(Point::new(640, 436)));
+                assert_eq!(pointer.hover, Some(Point::new(x.floor() as i32, 436)));
                 for (p, c) in [(&pointer, &mut client), (&fresh, &mut fresh_client)] {
                     let _ = c.frame();
                     for state in [ElementState::Pressed, ElementState::Released] {
                         p.button(c, Button::Left, state, Modifiers::default());
                     }
-                    assert!(c.pick_install);
+                    assert_eq!(c.pick_install, hit);
                 }
                 client.pick_install = false;
                 let tap = pointer.touch(&client, event(new));
                 for phase in [touch::Phase::Start, touch::Phase::End] {
                     client.touch(phase, 1, tap, 100, Modifiers::default());
                 }
-                assert!(client.pick_install);
+                assert_eq!(client.pick_install, hit);
             }
         }
+    }
+
+    /// spec: S-0214 claim 34 (c), (f). Replaying a captured release after
+    /// zoom preserves both an outside pixel and a genuine subpixel offset.
+    #[test]
+    fn a_fractional_ratio_change_preserves_the_outside_release_pixel() {
+        let mut client = Client::new();
+        client.set_window((1408, 880), 1.1);
+        let mut pointer = Viewport {
+            window_size: (1408, 880),
+            web: Some(web(1.1)),
+            ..Default::default()
+        };
+        let raw = (-63.0 * 1.1, 528.0_f64.next_up());
+        pointer.moved(&mut client, raw);
+        pointer.left(&mut client);
+        assert_eq!(pointer.window_point(pointer.mouse), raw);
+        pointer.window_size = (1280, 800);
+        client.set_window((1280, 800), 1.0);
+        pointer.sync_web(&mut client, &GameOptions::default(), web(1.0));
+        assert_eq!(pointer.position(&client), Point::new(-63, 480));
+        assert_eq!(pointer.window_point(pointer.mouse).1, 480.0_f64.next_up());
+        assert_eq!(pointer.hover, None);
     }
 
     /// The touch keyboard bar stays above the keyboard even when zoom
