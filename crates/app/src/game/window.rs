@@ -133,9 +133,7 @@ enum GameEvent {
     #[cfg(target_arch = "wasm32")]
     Picked(Vec<PickedFile>),
     #[cfg(target_arch = "wasm32")]
-    MobileSync(String),
-    #[cfg(target_arch = "wasm32")]
-    MobileKey(Key),
+    Mobile(u8, MobileInput),
     #[cfg(target_arch = "wasm32")]
     InsetsChanged,
 }
@@ -771,24 +769,21 @@ impl ApplicationHandler<GameEvent> for GameApp {
                 self.request_redraw_if_shown();
             }
             #[cfg(target_arch = "wasm32")]
-            GameEvent::MobileSync(text) => {
+            GameEvent::Mobile(field_tag, input) => {
                 if self.options.probe
+                    && let MobileInput::Text(text) = &input
                     && let Some(body) = web_sys::window()
                         .and_then(|w| w.document())
                         .and_then(|d| d.body())
                 {
-                    let _ = body.dataset().set("glasnostIme", &text);
+                    let _ = body.dataset().set("glasnostIme", text);
                 }
                 self.options.sync_event_clock(&mut self.client, now_ms());
-                self.client.set_mobile_text(&text);
-                self.after_input();
-            }
-            #[cfg(target_arch = "wasm32")]
-            GameEvent::MobileKey(k) => {
-                self.options.sync_event_clock(&mut self.client, now_ms());
-                self.client.key(k, true);
-                self.client.key(k, false);
-                self.after_input();
+                if self.mobile_bridge.field_tag.get() == field_tag
+                    && input.apply(&mut self.client, field_tag)
+                {
+                    self.after_input();
+                }
             }
             #[cfg(target_arch = "wasm32")]
             GameEvent::InsetsChanged => {
@@ -2342,6 +2337,31 @@ fn publish_text(client: &Client, last: &mut String) {
     }
 }
 
+#[cfg(any(target_arch = "wasm32", test))]
+enum MobileInput {
+    Text(String),
+    Key(Key),
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+impl MobileInput {
+    /// The shared DOM input may have advanced to another field while
+    /// an edit or key was queued. Never retarget it to the new field.
+    fn apply(self, client: &mut Client, field_tag: u8) -> bool {
+        if !matches!(client.active_text(), Some((tag, _)) if tag == field_tag) {
+            return false;
+        }
+        match self {
+            Self::Text(text) => client.set_mobile_text(&text),
+            Self::Key(key) => {
+                client.key(key, true);
+                client.key(key, false);
+            }
+        }
+        true
+    }
+}
+
 /// The DOM keeps its raw text during composition. Rust may filter it or
 /// shorten it to the field's limit before the keyboard commits the edit.
 #[cfg(any(target_arch = "wasm32", test))]
@@ -2353,6 +2373,19 @@ struct MobileValue {
 
 #[cfg(any(target_arch = "wasm32", test))]
 impl MobileValue {
+    fn key(&self, key: &str, is_composing: bool, empty: impl FnOnce() -> bool) -> Option<Key> {
+        // Check at keydown, before compositionend can clear the live flag.
+        if self.composing || is_composing {
+            return None;
+        }
+        match key {
+            "Enter" => Some(Key::Enter),
+            "Escape" => Some(Key::Escape),
+            "Backspace" if empty() => Some(Key::Backspace),
+            _ => None,
+        }
+    }
+
     /// Whether to forward this value to the client. A final event also
     /// wakes an idle window to apply a deferred correction to the DOM.
     fn input(&mut self, value: &str, composition_end: bool) -> bool {
@@ -2471,7 +2504,7 @@ fn install_mobile_text(proxy: EventLoopProxy<GameEvent>, bridge: std::rc::Rc<Mob
                       composition_end: bool| {
         let cur = target.value();
         if b.value.borrow_mut().input(&cur, composition_end) {
-            let _ = p.send_event(GameEvent::MobileSync(cur));
+            let _ = p.send_event(GameEvent::Mobile(b.field_tag.get(), MobileInput::Text(cur)));
         }
     };
 
@@ -2511,20 +2544,24 @@ fn install_mobile_text(proxy: EventLoopProxy<GameEvent>, bridge: std::rc::Rc<Mob
 
     let target_k = input.clone();
     let on_key = Closure::<dyn FnMut(wasm_bindgen::JsValue)>::new(move |ev| {
+        let is_composing = js_sys::Reflect::get(&ev, &"isComposing".into())
+            .ok()
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
         let key = js_sys::Reflect::get(&ev, &"key".into())
             .ok()
-            .and_then(|v| v.as_string());
-        match key.as_deref() {
-            Some("Enter") => {
-                let _ = proxy.send_event(GameEvent::MobileKey(Key::Enter));
-            }
-            Some("Escape") => {
-                let _ = proxy.send_event(GameEvent::MobileKey(Key::Escape));
-            }
-            Some("Backspace") if target_k.value().is_empty() => {
-                let _ = proxy.send_event(GameEvent::MobileKey(Key::Backspace));
-            }
-            _ => {}
+            .and_then(|v| v.as_string())
+            .and_then(|key| {
+                bridge
+                    .value
+                    .borrow()
+                    .key(&key, is_composing, || target_k.value().is_empty())
+            });
+        if let Some(key) = key {
+            let _ = proxy.send_event(GameEvent::Mobile(
+                bridge.field_tag.get(),
+                MobileInput::Key(key),
+            ));
         }
     });
     input.set_onkeydown(Some(on_key.as_ref().unchecked_ref()));
@@ -3611,6 +3648,44 @@ mod tests {
         assert_eq!(c.active_text(), Some(draft));
     }
 
+    /// nocite: the mobile IME owns candidate selection and editing keys.
+    #[test]
+    fn mobile_composition_keeps_keys_until_the_candidate_is_committed() {
+        let mut field = MobileValue::default();
+        for key in ["Enter", "Escape", "Backspace"] {
+            assert_eq!(field.key(key, true, || true), None);
+            field.composing = true;
+            assert_eq!(field.key(key, false, || true), None);
+            assert_eq!(field.key(key, true, || true), None);
+            assert!(field.input("Jin", true));
+        }
+        assert_eq!(field.key("Enter", false, || false), Some(Key::Enter));
+        assert_eq!(field.key("Escape", false, || false), Some(Key::Escape));
+        assert_eq!(field.key("Backspace", false, || false), None);
+        assert_eq!(field.key("Backspace", false, || true), Some(Key::Backspace));
+    }
+
+    /// nocite: the browser can queue a compositionend or another key
+    /// before a previous Enter has moved focus in the client.
+    #[test]
+    fn mobile_queued_name_edits_cannot_change_relay() {
+        use glasnost_ui::netmenu::NetField;
+        let mut c = Client::new();
+        c.shell.screen = Screen::Multiplayer;
+        c.netform.focus = Some(NetField::Name);
+        let (name, _) = c.active_text().unwrap();
+        let relay = c.netform.relay.clone();
+        assert!(MobileInput::Text("Jin".into()).apply(&mut c, name));
+        assert!(MobileInput::Key(Key::Enter).apply(&mut c, name));
+        assert_eq!(c.netform.focus, Some(NetField::Relay));
+        assert_eq!(c.netform.name, "Jin");
+        assert!(!MobileInput::Text("Jin".into()).apply(&mut c, name));
+        assert!(!MobileInput::Key(Key::Escape).apply(&mut c, name));
+        assert!(!MobileInput::Text("probe".into()).apply(&mut c, 0));
+        assert_eq!(c.netform.relay, relay);
+        assert_eq!(c.netform.focus, Some(NetField::Relay));
+    }
+
     /// nocite: mobile text bridge. The last composing input has already
     /// reached the canvas before an unchanged compositionend arrives.
     #[test]
@@ -3623,15 +3698,16 @@ mod tests {
             ..Default::default()
         };
         let mut dom = String::from("AB\tCD");
+        let (tag, _) = c.active_text().unwrap();
         assert!(field.input(&dom, false));
-        c.set_mobile_text(&dom);
+        assert!(MobileInput::Text(dom.clone()).apply(&mut c, tag));
         let _ = c.frame();
         let (_, text) = c.active_text().unwrap();
         assert_eq!(text, "ABCD");
         assert!(!field.write_back(&text, false));
         assert!(!field.input(&dom, false));
         assert!(field.input(&dom, true));
-        c.set_mobile_text(&dom);
+        assert!(MobileInput::Text(dom.clone()).apply(&mut c, tag));
         let (_, text) = c.active_text().unwrap();
         if field.write_back(&text, false) {
             dom.clone_from(&text);
