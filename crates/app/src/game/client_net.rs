@@ -1293,12 +1293,13 @@ impl Client {
                     if let Some(ev) = ev.as_mut() {
                         ev.before_tick(ls.ran(), g);
                     }
-                    let Some(t) = ls.step(now, g) else {
+                    let want_save = ev.as_ref().is_some_and(|e| !e.done());
+                    let Some(mut t) = ls.step_with_save(now, g, want_save) else {
                         return false;
                     };
                     Net::checkpoint(kept, &t);
                     if let Some(ev) = ev.as_mut() {
-                        ev.after_tick(&t, g, ls.agreed());
+                        ev.after_tick_mut(&mut t, g, ls.agreed());
                     }
                     true
                 });
@@ -1353,12 +1354,13 @@ impl Client {
             if let Some(ev) = ev.as_mut() {
                 ev.before_tick(ls.ran(), g);
             }
-            let Some(t) = ls.step(now, g) else {
+            let want_save = ev.as_ref().is_some_and(|e| !e.done());
+            let Some(mut t) = ls.step_with_save(now, g, want_save) else {
                 return false;
             };
             Net::checkpoint(kept, &t);
             if let Some(ev) = ev.as_mut() {
-                ev.after_tick(&t, g, ls.agreed());
+                ev.after_tick_mut(&mut t, g, ls.agreed());
             }
             // spec: S-0201 claim 17 (every machine but the sender's shows a message naming the house whose player changed the speed, in the tick the order is carried out)
             changed_by.extend(

@@ -95,10 +95,54 @@ pub enum State {
     Closed(String),
 }
 
+/// A reference-counted packet payload that can be cloned cheaply and sent to
+/// multiple peers without copying the bytes or allocating per recipient.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Packet(Bytes);
+
+impl Packet {
+    /// Copies `bytes` once into a shared packet buffer.
+    pub fn from_slice(bytes: &[u8]) -> Self {
+        Self(Bytes::copy_from_slice(bytes))
+    }
+
+    /// Takes the payload, reusing its allocation when uniquely owned.
+    pub fn into_vec(self) -> Vec<u8> {
+        self.0.into()
+    }
+
+    /// The packet's bytes.
+    pub fn as_slice(&self) -> &[u8] {
+        &self.0
+    }
+
+    /// The packet's length in bytes.
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    /// Whether the packet has no bytes.
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+impl From<Vec<u8>> for Packet {
+    fn from(bytes: Vec<u8>) -> Self {
+        Self(bytes.into())
+    }
+}
+
+impl AsRef<[u8]> for Packet {
+    fn as_ref(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+
 /// What the pair asks of its task.
 enum Cmd {
     Signal(Signal),
-    Send(Vec<u8>),
+    Send(Bytes),
 }
 
 /// What the task and webrtc-rs's callbacks leave for the pair.
@@ -234,6 +278,28 @@ impl Pair {
         if self.state != State::Open || bytes.len() > MAX_PACKET {
             return;
         }
+        self.send_bytes(Bytes::from(bytes));
+    }
+
+    /// Sends one packet from a borrowed slice, allocating only if the channel
+    /// is open and within [`MAX_PACKET`].
+    pub fn send_slice(&mut self, bytes: &[u8]) {
+        if self.state != State::Open || bytes.len() > MAX_PACKET {
+            return;
+        }
+        self.send_bytes(Bytes::copy_from_slice(bytes));
+    }
+
+    /// Sends a shared [`Packet`] without copying the payload or allocating per
+    /// recipient, if the channel is open and within [`MAX_PACKET`].
+    pub fn send_packet(&mut self, packet: Packet) {
+        if self.state != State::Open || packet.len() > MAX_PACKET {
+            return;
+        }
+        self.send_bytes(packet.0);
+    }
+
+    fn send_bytes(&mut self, bytes: Bytes) {
         let sent = self
             .to_task
             .as_ref()
@@ -355,7 +421,7 @@ async fn drive(
         match cmd {
             Cmd::Send(b) => {
                 // An unreliable channel: a packet it cannot take is lost.
-                let _ = dc.send(&Bytes::from(b)).await;
+                let _ = dc.send(&b).await;
             }
             Cmd::Signal(Signal::Offer(sdp)) if !offerer && !described => {
                 pc.set_remote_description(RTCSessionDescription::offer(sdp)?)
@@ -446,4 +512,65 @@ async fn channel(
         Box::pin(async {})
     }));
     Ok(dc)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn native_task_queues_share_one_packet_owner_and_obey_the_limit() {
+        let packet = Packet::from_slice(&vec![42; MAX_PACKET]);
+        let oversized = Packet::from(vec![0; MAX_PACKET + 1]);
+        let mut queued = Vec::new();
+        for _ in 0..7 {
+            let (to_task, mut commands) = unbounded_channel();
+            let mut pair = Pair {
+                to_task: Some(to_task),
+                shared: Arc::default(),
+                state: State::Connecting,
+                inbox: VecDeque::new(),
+            };
+            pair.send_packet(packet.clone());
+            assert!(commands.try_recv().is_err());
+            pair.state = State::Open;
+            pair.send_packet(oversized.clone());
+            pair.send_packet(packet.clone());
+            let Cmd::Send(bytes) = commands.try_recv().unwrap() else {
+                panic!("expected a packet");
+            };
+            assert!(commands.try_recv().is_err());
+            assert_eq!(bytes.as_ptr(), packet.as_slice().as_ptr());
+            assert_eq!(bytes.len(), MAX_PACKET);
+            queued.push(bytes);
+        }
+        // Every queue holds a clone of the same Bytes. After all other
+        // handles go away the last one can reclaim the buffer in place.
+        drop(packet);
+        let last = queued.pop().unwrap();
+        assert!(!last.is_unique());
+        drop(queued);
+        assert!(last.is_unique());
+    }
+
+    #[test]
+    fn packet_clone_shares_payload_storage() {
+        let p = Packet::from_slice(b"glasnost-frame-payload");
+        assert_eq!(p.as_slice(), b"glasnost-frame-payload");
+        assert_eq!(p.as_ref(), b"glasnost-frame-payload");
+        assert_eq!(p.len(), 22);
+        assert!(!p.is_empty());
+
+        let q = p.clone();
+        let r = p.clone();
+        assert_eq!(q, p);
+        assert_eq!(r, p);
+        assert_eq!(q.as_slice().as_ptr(), p.as_slice().as_ptr());
+        assert_eq!(r.as_slice().as_ptr(), p.as_slice().as_ptr());
+
+        let empty = Packet::from_slice(&[]);
+        assert!(empty.is_empty());
+        assert_eq!(empty.len(), 0);
+        assert_eq!(empty.as_slice(), b"");
+    }
 }

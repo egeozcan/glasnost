@@ -313,6 +313,10 @@ impl PairLink for WebPair {
     }
 
     fn send(&mut self, bytes: Vec<u8>) {
+        self.send_slice(&bytes);
+    }
+
+    fn send_slice(&mut self, bytes: &[u8]) {
         if self.shared.borrow().state != PairState::Open {
             return;
         }
@@ -320,7 +324,7 @@ impl PairLink for WebPair {
             && dc.ready_state() == RtcDataChannelState::Open
             && dc.buffered_amount() <= MAX_BUFFERED
         {
-            let _ = dc.send_with_u8_array(&bytes);
+            let _ = dc.send_with_u8_array(bytes);
         }
     }
 
@@ -460,8 +464,8 @@ pub async fn rtc_probe(timeout_ms: u32) -> String {
         if a.state() == PairState::Open && b.state() == PairState::Open {
             if !sent {
                 words.push(format!("open={}", (js_sys::Date::now() - start) as u64));
-                a.send(b"ab".to_vec());
-                b.send(b"ba".to_vec());
+                a.send_slice(b"ab");
+                b.send_slice(b"ba");
                 sent = true;
             }
             at_b |= b.recv().is_some_and(|p| p == b"ab");
