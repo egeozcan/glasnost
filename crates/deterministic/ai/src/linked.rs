@@ -18,7 +18,7 @@ use glasnost_sim::linked;
 use glasnost_sim::orders::Order;
 use glasnost_sim::rules::{Behaviour, Kind};
 use glasnost_sim::targeting;
-use glasnost_sim::world::{HouseId, ObjectId, Target, World};
+use glasnost_sim::world::{ObjectId, Target, World};
 
 use crate::scripted::{self, Script, dist2};
 use crate::special::Special;
@@ -68,14 +68,16 @@ fn overpowerable_type(w: &World, script: &Script) -> Option<TypeRef> {
         .min_by_key(|&t| (production::cost_field(w, t), t.index))
 }
 
-/// How many buildings of the type the house has or has queued.
-fn count(w: &World, house: HouseId, t: TypeRef) -> usize {
-    let on_map = w
-        .objects
-        .values()
-        .filter(|o| o.owner == Some(house) && o.kind == t.kind && o.type_index == t.index)
-        .count();
-    let queued = production::line_of(w, house, t).map_or(0, |l| {
+/// How many buildings of the type the house has or has queued, read from
+/// [`Script::own_summary`].
+fn count(script: &Script, w: &World, t: TypeRef) -> usize {
+    let on_map = script
+        .own_summary(w)
+        .owned_counts
+        .get(&t)
+        .copied()
+        .unwrap_or(0);
+    let queued = production::line_of(w, script.house, t).map_or(0, |l| {
         usize::from(l.item.as_ref().is_some_and(|i| i.t == t))
             + l.queue.iter().filter(|&&q| q == t).count()
     });
@@ -126,7 +128,7 @@ impl Special {
         };
         let mut ordered = false;
         if let Some(t) = prism_type(w, script)
-            && count(w, house, t) < PRISMS_WANTED
+            && count(script, w, t) < PRISMS_WANTED
             && affords(t)
         {
             out.push(Order::Build { what: t });
@@ -147,8 +149,8 @@ impl Special {
                 .filter(|&i| w.rules().buildings[i as usize].building.overpowerable)
                 .map(|index| {
                     count(
+                        script,
                         w,
-                        house,
                         TypeRef {
                             kind: Kind::Building,
                             index,

@@ -88,15 +88,30 @@ pub fn coming_drain(w: &World, house: HouseId) -> i32 {
 /// reads the bar without a blackout: the plants' output ([`plant_output`])
 /// is at most the drain to come ([`coming_drain`]).
 pub fn short(w: &World, house: HouseId) -> bool {
-    plant_output(w, house) <= coming_drain(w, house)
+    short_with(w, house, plant_output(w, house))
+}
+
+/// [`short`] with a precomputed [`plant_output`] for `house`.
+pub(crate) fn short_with(w: &World, house: HouseId, output: i32) -> bool {
+    output <= coming_drain(w, house)
 }
 
 /// Whether building `t` now would leave the house short of power: its
 /// drain (less its own output) added to the drain to come is at least the
 /// plants' output.
 pub fn short_after(w: &World, house: HouseId, t: TypeRef) -> bool {
+    short_after_lazy(w, house, || plant_output(w, house), t)
+}
+
+/// [`short_after`] with a precomputed [`plant_output`] for `house`.
+pub(crate) fn short_after_with(w: &World, house: HouseId, output: i32, t: TypeRef) -> bool {
+    short_after_lazy(w, house, || output, t)
+}
+
+// nocite: design: only positive net drain needs a plant scan.
+fn short_after_lazy(w: &World, house: HouseId, output: impl FnOnce() -> i32, t: TypeRef) -> bool {
     let d = type_drain(w, t) - type_output(w, t);
-    d > 0 && plant_output(w, house) <= coming_drain(w, house) + d
+    d > 0 && output() <= coming_drain(w, house) + d
 }
 
 /// Power before a building (M7b AI round 2): for every build order for a
@@ -117,6 +132,37 @@ pub fn plant_first(
     out: &mut Vec<Order>,
 ) -> usize {
     let Some(plant) = plant else { return 0 };
+    let mut output = None;
+    plant_first_lazy(
+        w,
+        house,
+        || *output.get_or_insert_with(|| plant_output(w, house)),
+        plant,
+        before_power,
+        out,
+    )
+}
+
+/// [`plant_first`] with a precomputed [`plant_output`] for `house`.
+pub(crate) fn plant_first_with(
+    w: &World,
+    house: HouseId,
+    output: i32,
+    plant: TypeRef,
+    before_power: Option<TypeRef>,
+    out: &mut Vec<Order>,
+) -> usize {
+    plant_first_lazy(w, house, || output, plant, before_power, out)
+}
+
+fn plant_first_lazy(
+    w: &World,
+    house: HouseId,
+    mut output: impl FnMut() -> i32,
+    plant: TypeRef,
+    before_power: Option<TypeRef>,
+    out: &mut Vec<Order>,
+) -> usize {
     // A build order for a type already on a line resumes or queues it; its
     // drain is already in `coming_drain`.
     let on_line = |t: TypeRef| {
@@ -136,7 +182,7 @@ pub fn plant_first(
             && *what != plant
             && Some(*what) != before_power
             && !on_line(*what)
-            && short_after(w, house, *what)
+            && short_after_lazy(w, house, &mut output, *what)
         {
             if production::line_kind(w, *what) == plant_line {
                 *what = plant;

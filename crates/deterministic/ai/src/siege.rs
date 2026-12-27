@@ -442,12 +442,16 @@ impl Siege {
             if n == 0 || n >= MOST_FACTORIES {
                 continue;
             }
-            let pick = eyes.candidates(w, Role::Factory(k)).into_iter().find(|&t| {
-                production::price(w, house, t) <= credits && eyes.place_cell(w, t).is_some()
-            });
+            let pick = eyes
+                .candidates(w, Role::Factory(k))
+                .iter()
+                .copied()
+                .find(|&t| {
+                    production::price(w, house, t) <= credits && eyes.place_cell(w, t).is_some()
+                });
             let Some(t) = pick else { continue };
             // A plant first when the factory would leave the house short.
-            let t = if crate::power::short_after(w, house, t) {
+            let t = if eyes.power_short_after(w, t) {
                 match eyes.plant_type(w) {
                     Some(p) => p,
                     None => return,
@@ -480,7 +484,6 @@ impl Siege {
     /// which are their slaves' own refinery (S-0402 claim 14).
     fn more_refineries(&self, w: &World, most: usize, out: &mut Vec<Order>) {
         let eyes = self.eyes();
-        let house = eyes.house;
         if eyes.selling() || eyes.slave_miners(w) || !eyes.harvesters_kept(w) {
             return;
         }
@@ -496,7 +499,8 @@ impl Siege {
         }
         let types: Vec<TypeRef> = eyes
             .candidates(w, Role::Refinery)
-            .into_iter()
+            .iter()
+            .copied()
             .filter(|&t| !scripted::keeps_slaves(w, t))
             .collect();
         if types.iter().any(|&t| eyes.busy(w, t)) {
@@ -509,7 +513,7 @@ impl Siege {
             return;
         };
         // A plant first when the refinery would leave the house short.
-        let t = if crate::power::short_after(w, house, t) {
+        let t = if eyes.power_short_after(w, t) {
             match eyes.plant_type(w) {
                 Some(p) => p,
                 None => return,
@@ -578,15 +582,12 @@ impl Siege {
             })
             .sum();
         let spare = i64::from(w.houses[usize::from(house.0)].credits) - owed - ordered;
-        let own = eyes.own(w);
-        let living = |t: TypeRef| {
-            own.iter()
-                .filter(|&&id| w.obj(id).is_some_and(|o| tech::type_of(o) == t))
-                .count()
-        };
+        let summary = eyes.own_summary(w);
+        let living = |t: TypeRef| summary.on_map_live_counts.get(&t).copied().unwrap_or(0);
         let pick = eyes
             .candidates(w, Role::Army)
-            .into_iter()
+            .iter()
+            .copied()
             .filter(|&t| {
                 t.kind == Kind::Infantry
                     && !scripted::spent_alone(w, t)
@@ -623,7 +624,8 @@ impl Siege {
         // design: own AI (#468, #434, #445): a unit the base reserves (kept back from an air attacker, or a stalled jumpjet kept to its job) is no unit of the army while it is: it is not counted, not sent and not kept out
         let army: Vec<ObjectId> = eyes
             .of_role(w, Role::Army)
-            .into_iter()
+            .iter()
+            .copied()
             .filter(|&id| free(w, id) && !brain.reserved(w, id))
             .collect();
         let alive: BTreeSet<ObjectId> = army.iter().copied().collect();
@@ -844,7 +846,8 @@ impl<'a> Goals<'a> {
         let house = eyes.house;
         let open_starts = eyes
             .enemy_starts(w)
-            .into_iter()
+            .iter()
+            .copied()
             .filter(|&s| {
                 !shroud::explored(w, house, s)
                     || enemies.iter().any(|&(e, c)| {
@@ -968,24 +971,20 @@ pub fn worth(w: &World, id: ObjectId) -> i64 {
     })
 }
 
-impl AiScript for Siege {
-    fn house(&self) -> HouseId {
-        self.brain.house()
-    }
-
-    fn think<P: Probe>(
+impl Siege {
+    pub(crate) fn think_input<P: Probe>(
         &mut self,
         view: &View<'_>,
         schedule: Schedule,
         level: AiDifficulty,
-        own: Option<Arc<[ObjectId]>>,
+        input: scripted::ThinkInput,
         p: &mut P,
     ) -> Vec<Order> {
         let w = view.world();
         // design: perf (#543): the brain's think, as `AiScript::think` runs it, handing on the answers it kept
         let (mut out, handed) =
             self.brain
-                .think_scheduled_handing(w, p, own.clone(), schedule.thinks, level);
+                .think_scheduled_handing(w, p, input.clone(), schedule.thinks, level);
         if !schedule.thinks {
             return out;
         }
@@ -998,7 +997,7 @@ impl AiScript for Siege {
             == 0;
         let busy: BTreeSet<ObjectId> = out.iter().filter_map(Order::actor).collect();
         self.eyes()
-            .begin_think_handed(self.brain.script(), handed, own);
+            .begin_think_handed(w, self.brain.script(), handed, input);
         if !t.superweapons {
             self.no_superweapons(w, &mut out);
         }
@@ -1021,6 +1020,24 @@ impl AiScript for Siege {
         // design: own AI (#468, #434, #445): the siege's own orders pass the base's filters for units kept back from an air attacker or kept to a stalled jumpjet's job, as the base's orders do
         out.retain(|o| self.brain.keeps_order(w, o));
         out
+    }
+}
+
+impl AiScript for Siege {
+    fn house(&self) -> HouseId {
+        self.brain.house()
+    }
+
+    fn think<P: Probe>(
+        &mut self,
+        view: &View<'_>,
+        schedule: Schedule,
+        level: AiDifficulty,
+        own: Option<Arc<[ObjectId]>>,
+        p: &mut P,
+    ) -> Vec<Order> {
+        let input = own.map_or(scripted::ThinkInput::None, scripted::ThinkInput::Own);
+        self.think_input(view, schedule, level, input, p)
     }
 }
 

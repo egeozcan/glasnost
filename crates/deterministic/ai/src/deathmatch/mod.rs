@@ -12,8 +12,12 @@
 mod baseline;
 pub mod plan;
 
+use std::sync::Arc;
+
 use glasnost_sim::orders::Order;
 use glasnost_sim::world::{HouseId, World};
+
+use crate::scripted::{ThinkInput, TickRoster};
 
 pub use plan::{Knobs, Patience, Tactic};
 
@@ -88,16 +92,26 @@ impl Strategy {
     }
 }
 
-/// The orders of house `h` this tick under the default plan.
-pub(crate) fn think(w: &World, h: HouseId, seed: u32) -> Vec<Order> {
-    think_as(w, h, seed, DEFAULT)
+/// The orders of house `h` this tick under the default plan, using a shared
+/// per-tick [`TickRoster`].
+pub(crate) fn think_with_roster(
+    w: &World,
+    h: HouseId,
+    seed: u32,
+    roster: Arc<TickRoster>,
+) -> Vec<Order> {
+    think_as_input(w, h, seed, DEFAULT, ThinkInput::Roster(roster))
 }
 
 /// The orders of house `h` this tick under plan `s`.
 pub fn think_as(w: &World, h: HouseId, seed: u32, s: Strategy) -> Vec<Order> {
+    think_as_input(w, h, seed, s, ThinkInput::None)
+}
+
+fn think_as_input(w: &World, h: HouseId, seed: u32, s: Strategy, input: ThinkInput) -> Vec<Order> {
     match s {
-        Strategy::Baseline => baseline::think(w, h, seed),
-        Strategy::Tuned(k) => plan::think(w, h, seed, &k),
+        Strategy::Baseline => baseline::think_input(w, h, seed, input),
+        Strategy::Tuned(k) => plan::think_input(w, h, seed, &k, input),
     }
 }
 

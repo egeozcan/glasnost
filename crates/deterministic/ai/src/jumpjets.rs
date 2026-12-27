@@ -57,7 +57,6 @@ impl Special {
         w: &World,
         out: &mut Vec<Order>,
     ) {
-        let house = script.house;
         let enemies = script.seen_enemies(w);
         let fliers: Vec<ObjectId> = own.iter().copied().filter(|&id| flies(w, id)).collect();
         let idle: Vec<ObjectId> = fliers
@@ -97,7 +96,7 @@ impl Special {
         }
         if fliers.is_empty()
             && let Some(t) = cheapest_armed_jumpjet(w, script)
-            && !has_or_makes(w, house, t)
+            && !has_or_makes(script, w, t)
             && sees_unreachable_enemy(w, script, &enemies)
         {
             self.order_jumpjet(script, w, t, out);
@@ -142,13 +141,16 @@ fn cheapest_armed_jumpjet(w: &World, script: &Script) -> Option<TypeRef> {
 }
 
 /// Whether the house has a unit of type `t`, or one in its production
-/// line.
-fn has_or_makes(w: &World, house: glasnost_sim::world::HouseId, t: TypeRef) -> bool {
-    let on_map = w
-        .objects
-        .values()
-        .any(|o| o.owner == Some(house) && o.kind == t.kind && o.type_index == t.index);
-    let queued = production::line_of(w, house, t)
+/// line, read from [`Script::own_summary`].
+fn has_or_makes(script: &Script, w: &World, t: TypeRef) -> bool {
+    let on_map = script
+        .own_summary(w)
+        .owned_counts
+        .get(&t)
+        .copied()
+        .unwrap_or(0)
+        > 0;
+    let queued = production::line_of(w, script.house, t)
         .is_some_and(|l| l.item.as_ref().is_some_and(|i| i.t == t) || l.queue.contains(&t));
     on_map || queued
 }

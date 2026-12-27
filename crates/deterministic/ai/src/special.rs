@@ -472,89 +472,96 @@ impl Special {
         out: &mut Vec<Order>,
         p: &mut P,
     ) {
+        let standalone = script.begin_think_if_idle();
         let on = p.on();
         let mut mark = |part: &'static str| {
             if on {
                 p.mark(Phase::Part(part));
             }
         };
-        let house = script.house;
-        let mut own = script.own(w);
+        let mut own = script.own(w).to_vec();
         let home = script.home(w);
         self.memory.review(w);
         let mut start = out.len();
+        let mut checked = start;
         // design: own AI (#47): each module sees only the house's units no earlier module of this think gave an order, so a unit gets one job (the later order would win, and the earlier module's counters and bookkeeping would be wrong)
-        let free = |own: &mut Vec<ObjectId>, out: &[Order]| {
-            let given: std::collections::BTreeSet<ObjectId> = out
-                .get(start..)
-                .unwrap_or_default()
-                .iter()
-                .filter_map(Order::actor)
-                .collect();
-            own.retain(|id| !given.contains(id));
+        let free = |own: &mut Vec<ObjectId>, out: &[Order], checked: &mut usize| {
+            let new = out.get(*checked..).unwrap_or_default();
+            if new.is_empty() {
+                return;
+            }
+            *checked = out.len();
+            let given: std::collections::BTreeSet<ObjectId> =
+                new.iter().filter_map(Order::actor).collect();
+            if !given.is_empty() {
+                own.retain(|id| !given.contains(id));
+            }
         };
         // design: own AI (#434): units under air attack first, so a unit shot from the air is moved before another part gives it a job
         mark("ai:special:air_attack");
         self.air_attack(script, &own, w, out);
-        free(&mut own, out);
+        free(&mut own, out, &mut checked);
         // design: own AI (#445): a jumpjet that holds over its target without firing is moved on before another part gives it a job
         mark("ai:special:bombers");
         self.bombers(script, &own, w, out);
-        free(&mut own, out);
+        free(&mut own, out, &mut checked);
         mark("ai:special:garrison");
-        self.garrison(house, &own, home, w, out);
-        free(&mut own, out);
+        self.garrison(script, &own, home, w, out);
+        free(&mut own, out, &mut checked);
         mark("ai:special:engineers");
         self.engineers(script, &own, w, out);
-        free(&mut own, out);
+        free(&mut own, out, &mut checked);
         mark("ai:special:spies");
         self.spies(script, &own, w, out);
-        free(&mut own, out);
+        free(&mut own, out, &mut checked);
         mark("ai:special:jumpjets");
         self.jumpjets(script, &own, w, out);
-        free(&mut own, out);
+        free(&mut own, out, &mut checked);
         mark("ai:special:deployers");
         self.deployers(script, &own, w, out);
-        free(&mut own, out);
+        free(&mut own, out, &mut checked);
         mark("ai:special:radiation");
         self.radiation(script, &own, w, out);
-        free(&mut own, out);
+        free(&mut own, out, &mut checked);
         mark("ai:special:chrono");
         self.chrono(script, &own, w, out);
-        free(&mut own, out);
+        free(&mut own, out, &mut checked);
         mark("ai:special:linked");
         self.linked(script, &own, w, out);
-        free(&mut own, out);
+        free(&mut own, out, &mut checked);
         mark("ai:special:terror");
         self.terror(script, &own, w, out);
-        free(&mut own, out);
+        free(&mut own, out, &mut checked);
         mark("ai:special:crates");
         self.crates(script, &own, w, out);
-        free(&mut own, out);
+        free(&mut own, out, &mut checked);
         mark("ai:special:berserk");
         self.berserk(script, &own, w, out);
-        free(&mut own, out);
+        free(&mut own, out, &mut checked);
         mark("ai:special:mind_control");
         self.mind_control(script, &own, w, out);
-        free(&mut own, out);
+        free(&mut own, out, &mut checked);
         mark("ai:special:absorbers");
-        self.absorbers(script, &own, w, out);
-        free(&mut own, out);
+        let absorber_room = self.absorbers(script, &own, w, out);
+        free(&mut own, out, &mut checked);
         mark("ai:special:grinders");
-        self.grinders(script, &own, w, out);
-        free(&mut own, out);
+        self.grinders(script, &own, w, absorber_room, out);
+        free(&mut own, out, &mut checked);
         mark("ai:special:bunkers");
         self.bunkers(script, &own, w, out);
-        free(&mut own, out);
+        free(&mut own, out, &mut checked);
         mark("ai:special:lifters");
         self.lifters(script, &own, w, out);
-        free(&mut own, out);
+        free(&mut own, out, &mut checked);
         mark("ai:special:drainers");
         self.drainers(script, &own, w, out);
-        free(&mut own, out);
+        free(&mut own, out, &mut checked);
         mark("ai:special:gunners");
         self.gunners(script, &own, w, out, &mut start);
         self.memory.offer(out.get(start..).unwrap_or_default());
+        if standalone {
+            script.end_think();
+        }
     }
 
     /// How many (unit, goal) pairs the brain has given up for now (an order
@@ -620,13 +627,30 @@ impl Special {
     /// [`GARRISON_LIMIT`] occupants in all.
     fn garrison(
         &mut self,
-        house: HouseId,
+        script: &Script,
         own: &[ObjectId],
         home: Option<CellXY>,
         w: &World,
         out: &mut Vec<Order>,
     ) {
         let Some(home) = home else { return };
+        let house = script.house;
+        // The house's occupants so far, from the think's `OwnSummary`.
+        let inside = script.own_summary(w).inside_count;
+        if inside >= GARRISON_LIMIT {
+            return;
+        }
+        // spec: S-0508 claim 1. Check occupier type first. Idle checks
+        // can inspect distant saved targets or destinations, so keep them
+        // after the building and house capacity checks.
+        let mut occupiers = own
+            .iter()
+            .filter_map(|&id| w.obj(id).map(|o| (id, o)))
+            .filter(|&(id, o)| o.kind == Kind::Infantry && garrison::occupier(w, id))
+            .peekable();
+        if occupiers.peek().is_none() {
+            return;
+        }
         let buildings: Vec<ObjectId> = w
             .objects
             .values()
@@ -643,29 +667,16 @@ impl Special {
         if buildings.is_empty() {
             return;
         }
-        // The house's occupants so far, and the places the orders of this think already filled.
-        let inside: i32 = w
-            .objects
-            .values()
-            .filter(|o| o.owner == Some(house) && o.structure.inside.is_some())
-            .count()
-            .try_into()
-            .unwrap_or(i32::MAX);
         let en_route = Self::en_route(w, house);
         // The occupants bound for the buildings do not change during the think.
         let bound: i32 = buildings.iter().map(|&b| en_route.get(b)).sum();
         let mut sent: Vec<(ObjectId, i32)> = Vec::new();
-        for &id in own {
-            let Some(o) = w.obj(id) else { continue };
+        for (id, o) in occupiers {
             let total = inside + i32::try_from(sent.len()).unwrap_or(i32::MAX) + bound;
             if total >= GARRISON_LIMIT {
                 break;
             }
-            if o.kind != Kind::Infantry
-                || !garrison::occupier(w, id)
-                || !scripted::idle(w, id)
-                || !targeting::selectable(w, id)
-            {
+            if !scripted::idle(w, id) || !targeting::selectable(w, id) {
                 continue;
             }
             let at: CellXY = o.pos.cell();
@@ -720,12 +731,17 @@ impl Special {
             .min_by_key(|&t| (production::cost_field(w, t), t.index))
     }
 
-    /// Whether the house has, or is already making, an object that
-    /// satisfies `f`: on the map, off it, in a line.
-    fn has_or_makes(w: &World, house: HouseId, f: impl Fn(ObjectId) -> bool) -> bool {
-        w.objects
-            .values()
-            .any(|o| o.owner == Some(house) && o.kind == Kind::Infantry && f(o.id))
+    /// Whether the house has, or is already making, an infantry unit whose
+    /// unit rules satisfy `f` (on the map, off it, or in a line), read from
+    /// [`Script::own_summary`].
+    fn has_or_makes_infantry(
+        script: &Script,
+        w: &World,
+        f: impl Fn(&glasnost_sim::rules::UnitRules) -> bool,
+    ) -> bool {
+        script.own_summary(w).owned_counts.iter().any(|(&t, &n)| {
+            n > 0 && t.kind == Kind::Infantry && w.rules().unit(t.kind, t.index).is_some_and(&f)
+        })
     }
 
     /// Orders one unit of type `t` without the credit reserve of
@@ -893,7 +909,16 @@ impl Special {
             .into_iter()
             .filter(|&b| en_route.get(b) == 0)
             .count();
-        let have = Self::count_of(w, house, |id| engineer::is_engineer(w, id));
+        let have: usize = script
+            .own_summary(w)
+            .owned_counts
+            .iter()
+            .filter(|&(t, _)| {
+                t.kind == Kind::Infantry
+                    && w.rules().unit(t.kind, t.index).is_some_and(|u| u.engineer)
+            })
+            .map(|(_, &n)| n)
+            .sum();
         if open > 0 && have < open.min(TECH_ENGINEERS) {
             self.queue_unit(script, w, t, out);
         } else if !any
@@ -906,6 +931,7 @@ impl Special {
 
     /// The house's infantry, on the map, off it or in a line, that
     /// satisfies `f`.
+    #[cfg(test)]
     fn count_of(w: &World, house: HouseId, f: impl Fn(ObjectId) -> bool) -> usize {
         w.objects
             .values()
@@ -930,7 +956,8 @@ impl Special {
         let ordered = |id: ObjectId| out.iter().any(|o| o.actor() == Some(id));
         let unit = script
             .of_role(w, scripted::Role::Army)
-            .into_iter()
+            .iter()
+            .copied()
             .filter(|&id| {
                 w.obj(id)
                     .is_some_and(|o| o.kind == Kind::Vehicle || o.kind == Kind::Infantry)
@@ -1122,7 +1149,7 @@ impl Special {
         if !any
             && let Some(t) =
                 Self::buildable_infantry(script, w, |u| u.raw.agent.unwrap_or(false) && !u.engineer)
-            && !Self::has_or_makes(w, house, |id| spy::is_spy(w, id))
+            && !Self::has_or_makes_infantry(script, w, |u| u.raw.agent.unwrap_or(false))
             && Self::infiltratable_in_sight(w, house)
         {
             self.order_unit(script, w, t, out);
@@ -1267,6 +1294,127 @@ impl Special {
 mod en_route_tests {
     use super::*;
     use crate::{fixture, game::Game};
+
+    // nocite: design. Without buildings, garrison never needs the move distance.
+    #[test]
+    fn garrison_skips_extreme_move_destination_without_buildings() {
+        use glasnost_sim::rules::Behaviour;
+        use glasnost_sim::testkit::{self, spawn};
+        let mut r = crate::fixture_m7a::base_ruleset();
+        r.sim.infantry.get_mut("WALKER").unwrap().occupier = Some(true);
+        let mut w = testkit::game_with(&r, 32, 1);
+        let home = CellXY::new(30, 32);
+        let id = spawn(&mut w, Kind::Infantry, "WALKER", 0, home, 0);
+        let walker = w.obj_mut(id).unwrap();
+        walker.beh.current = Some(Behaviour::Move);
+        walker.dest = Some(Target::Cell(CellXY::new(i32::MIN, 32)));
+        assert!(garrison::occupier(&w, id));
+
+        let script = Script::new(HouseId(0), fixture::plan());
+        let mut orders = Vec::new();
+        Special::default().garrison(&script, &[id], Some(home), &w, &mut orders);
+        assert!(orders.is_empty());
+    }
+
+    // spec: S-0508 claim 1. Without buildings, skip guard target checks.
+    #[test]
+    fn garrison_skips_extreme_guard_target_without_buildings() {
+        use glasnost_sim::rules::Behaviour;
+        use glasnost_sim::testkit::{self, spawn};
+        let mut r = crate::fixture_m7a::base_ruleset();
+        r.sim.infantry.get_mut("WALKER").unwrap().occupier = Some(true);
+        let mut w = testkit::game_with(&r, 32, 1);
+        let home = CellXY::new(30, 32);
+        let id = spawn(&mut w, Kind::Infantry, "WALKER", 0, home, 0);
+        let walker = w.obj_mut(id).unwrap();
+        walker.beh.current = Some(Behaviour::Guard);
+        walker.target = Some(Target::Cell(CellXY::new(i32::MAX, 32)));
+        assert!(garrison::occupier(&w, id));
+
+        let script = Script::new(HouseId(0), fixture::plan());
+        let mut orders = Vec::new();
+        Special::default().garrison(&script, &[id], Some(home), &w, &mut orders);
+        assert!(orders.is_empty());
+    }
+
+    // spec: S-0508 claims 1–2 (garrison), S-0605 claims 3–7 (absorber),
+    // spec: S-0603 claims 1–5 (recycling)
+    #[test]
+    fn garrison_absorber_and_grinder_share_actors_and_initial_capacity() {
+        use glasnost_sim::rules::Behaviour;
+        use glasnost_sim::testkit::{self, spawn};
+        let mut r = crate::fixture_m7a::base_ruleset();
+        r.sim.general.economy.shroud = Some(false);
+        r.sim.infantry.get_mut("WALKER").unwrap().occupier = Some(true);
+        r.sim.buildings.get_mut("ABSORBER").unwrap().passengers = Some(1);
+        let hut = r.sim.buildings.get_mut("TOWER").unwrap();
+        hut.can_be_occupied = Some(true);
+        hut.can_occupy_fire = Some(true);
+        hut.max_number_occupants = Some(1);
+        hut.tech_level = Some(-1);
+        let mut w = testkit::game_with(&r, 32, 1);
+        let house = HouseId(0);
+        let script = Script::new(house, fixture::plan());
+        let hut = spawn(&mut w, Kind::Building, "TOWER", 0, CellXY::new(32, 32), 0);
+        let absorber = spawn(
+            &mut w,
+            Kind::Building,
+            "ABSORBER",
+            0,
+            CellXY::new(29, 32),
+            0,
+        );
+        let grinder = spawn(&mut w, Kind::Building, "GRINDER", 0, CellXY::new(35, 32), 0);
+        let men: Vec<_> = (0..9)
+            .map(|i| {
+                spawn(
+                    &mut w,
+                    Kind::Infantry,
+                    "WALKER",
+                    0,
+                    CellXY::new(28 + i, 36),
+                    0,
+                )
+            })
+            .collect();
+        w.houses[0].credits = 0;
+        for full in [false, true] {
+            if full {
+                let bound = w.obj_mut(men[8]).unwrap();
+                bound.beh.current = Some(Behaviour::Enter);
+                bound.dest = Some(Target::Object(absorber));
+            }
+            let mut s = Special::default();
+            let mut orders = Vec::new();
+            script.begin_think_with_roster(crate::scripted::TickRoster::new(&w));
+            s.think(&script, &w, &mut orders);
+            script.end_think();
+
+            // Ordered results from 738bf3feb. Capture has already claimed
+            // the first man. Recycling checks room at the start of this
+            // think, before the second man is offered to the absorber.
+            let send = |actor, behaviour, dest| Order::Behaviour {
+                actor,
+                behaviour,
+                attack_move: false,
+                target: None,
+                dest: Some(Target::Object(dest)),
+            };
+            let mut expected = vec![send(men[0], Behaviour::Capture, hut)];
+            if full {
+                expected.push(send(men[1], Behaviour::Eaten, grinder));
+                expected.push(send(men[2], Behaviour::Eaten, grinder));
+            } else {
+                expected.push(send(men[1], Behaviour::Enter, absorber));
+            }
+            assert_eq!(orders, expected);
+            let uses = s.uses();
+            assert_eq!(
+                (uses.garrisons, uses.absorbs, uses.grinds),
+                if full { (1, 0, 2) } else { (1, 1, 0) }
+            );
+        }
+    }
 
     /// The infantry en route to enter building `b`, as before #62: one pass
     /// over the objects for each building asked.
