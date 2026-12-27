@@ -494,8 +494,9 @@ pub struct MusicVoice {
     file: TrackData,
     chunks: usize,
     next_chunk: usize,
-    /// Decoded samples from frame `base` on.
+    /// Decoded samples; `buf[read_head..]` starts at frame `base`.
     buf: Vec<i16>,
+    read_head: usize,
     base: u64,
     /// Position in track frames, 32.32.
     pos: u64,
@@ -517,6 +518,7 @@ impl MusicVoice {
             file,
             next_chunk: 0,
             buf: Vec::new(),
+            read_head: 0,
             base: 0,
             pos: 0,
             step,
@@ -528,18 +530,29 @@ impl MusicVoice {
     }
 
     fn end(&self) -> u64 {
-        self.base + (self.buf.len() / self.channels()) as u64
+        self.base + ((self.buf.len() - self.read_head) / self.channels()) as u64
     }
 
     /// Decodes until frame `i` is held (or the file ends); drops frames
-    /// before `keep`.
+    /// before `keep`, compacting `buf` only once `read_head` passes half the
+    /// buffer.
     fn fill(&mut self, i: u64, keep: u64) -> bool {
+        let ch = self.channels();
         while i >= self.end() && self.next_chunk < self.chunks {
             if keep > self.base {
                 let base = keep.min(self.end());
-                let drop = ((base - self.base) as usize) * self.channels();
-                self.buf.drain(..drop);
+                let drop = ((base - self.base) as usize) * ch;
+                self.read_head += drop;
                 self.base = base;
+            }
+            if self.read_head >= self.buf.len() {
+                self.buf.clear();
+                self.read_head = 0;
+            } else if self.read_head > 0 && self.read_head >= self.buf.len() / 2 {
+                let remain = self.buf.len() - self.read_head;
+                self.buf.copy_within(self.read_head.., 0);
+                self.buf.truncate(remain);
+                self.read_head = 0;
             }
             match self.file.decode(&self.info, self.next_chunk, &mut self.buf) {
                 Poll::Pending => return false,
@@ -549,12 +562,6 @@ impl MusicVoice {
             }
         }
         true
-    }
-
-    fn sample(&self, f: u64, c: usize) -> i64 {
-        let ch = self.channels();
-        let at = (f - self.base) as usize * ch + c.min(ch - 1);
-        i64::from(self.buf.get(at).copied().unwrap_or(0))
     }
 
     /// Whether the decoded audio has ended.
@@ -571,28 +578,118 @@ impl MusicVoice {
     /// Mixes the next `acc.len() / 2` stereo frames into `acc` at gain `g`
     /// (16.16), advancing the voice.
     pub fn mix(&mut self, acc: &mut [i64], g: i64) {
-        let frames = acc.len() / 2;
-        for f in 0..frames {
+        let total_frames = acc.len() / 2;
+        let ch = self.channels();
+        let step = self.step;
+        let mut f = 0;
+        while f < total_frames {
             let i = self.pos >> 32;
-            if !self.fill(i + 1, i) || i >= self.end() {
-                break;
+            let mut end = self.end();
+            if i + 1 >= end {
+                if self.next_chunk < self.chunks {
+                    if !self.fill(i + 1, i) {
+                        break;
+                    }
+                    end = self.end();
+                }
+                if i >= end {
+                    break;
+                }
+                if i + 1 >= end {
+                    // On the final frame of the track (`i == end - 1`), `j == i`
+                    // so interpolation reduces to the held sample `i`.
+                    let rel = (i - self.base) as usize;
+                    let idx = self.read_head + rel * ch;
+                    let l = i64::from(self.buf[idx]);
+                    let r = if ch == 1 {
+                        l
+                    } else {
+                        i64::from(self.buf[idx + 1])
+                    };
+                    let vl = (l * g) >> 16;
+                    let vr = (r * g) >> 16;
+                    let mut pos = self.pos;
+                    while f < total_frames && (pos >> 32) == i {
+                        acc[2 * f] += vl;
+                        acc[2 * f + 1] += vr;
+                        pos += step;
+                        f += 1;
+                    }
+                    self.pos = pos;
+                    continue;
+                }
             }
-            let j = (i + 1).min(self.end() - 1);
-            let frac = (self.pos & 0xFFFF_FFFF) as i64;
-            let lerp = |c: usize| {
-                let a = self.sample(i, c);
-                let b = self.sample(j, c);
-                a + (((b - a) * frac) >> 32)
-            };
-            let (l, r) = if self.channels() == 1 {
-                let s = lerp(0);
-                (s, s)
+            // Both `i` and `i + 1` are buffered; mix the entire contiguous span
+            // while `(pos >> 32) + 1 < end` without refilling or clamping.
+            let delta = u128::from((end - 1) - i);
+            let frac = u128::from(self.pos & 0xFFFF_FFFF);
+            let dist_minus_1 = (delta << 32) - frac - 1;
+            let safe = 1 + (dist_minus_1 / u128::from(step));
+            let run = (total_frames - f).min(usize::try_from(safe).unwrap_or(usize::MAX));
+            if g == 0 {
+                self.pos += (run as u64) * step;
+                f += run;
+                continue;
+            }
+            let base = self.base;
+            let base_fp = base << 32;
+            let mut rel_pos = self.pos - base_fp;
+            let dst = acc[2 * f..2 * (f + run)].as_chunks_mut::<2>().0;
+            let avail_frames = (end - base) as usize;
+            if ch == 1 {
+                let samples = &self.buf[self.read_head..self.read_head + avail_frames];
+                for out in dst {
+                    let rel = (rel_pos >> 32) as usize;
+                    let frac = (rel_pos & 0xFFFF_FFFF) as i64;
+                    let b = i64::from(samples[rel + 1]);
+                    let a = i64::from(samples[rel]);
+                    let s = a + (((b - a) * frac) >> 32);
+                    let v = (s * g) >> 16;
+                    out[0] += v;
+                    out[1] += v;
+                    rel_pos += step;
+                }
+            } else if ch == 2 {
+                let pairs = self.buf[self.read_head..self.read_head + avail_frames * 2]
+                    .as_chunks::<2>()
+                    .0;
+                for out in dst {
+                    let rel = (rel_pos >> 32) as usize;
+                    let frac = (rel_pos & 0xFFFF_FFFF) as i64;
+                    let p1 = pairs[rel + 1];
+                    let p0 = pairs[rel];
+                    let al = i64::from(p0[0]);
+                    let bl = i64::from(p1[0]);
+                    let l = al + (((bl - al) * frac) >> 32);
+                    let ar = i64::from(p0[1]);
+                    let br = i64::from(p1[1]);
+                    let r = ar + (((br - ar) * frac) >> 32);
+                    out[0] += (l * g) >> 16;
+                    out[1] += (r * g) >> 16;
+                    rel_pos += step;
+                }
             } else {
-                (lerp(0), lerp(1))
-            };
-            acc[2 * f] += (l * g) >> 16;
-            acc[2 * f + 1] += (r * g) >> 16;
-            self.pos += self.step;
+                // Defensive-only fallback for hand-constructed `WavInfo` values
+                // with more than 2 channels (`WavInfo::parse` restricts to 1..=2).
+                let samples = &self.buf[self.read_head..self.read_head + avail_frames * ch];
+                for out in dst {
+                    let rel = (rel_pos >> 32) as usize;
+                    let frac = (rel_pos & 0xFFFF_FFFF) as i64;
+                    let idx0 = rel * ch;
+                    let idx1 = idx0 + ch;
+                    let al = i64::from(samples[idx0]);
+                    let bl = i64::from(samples[idx1]);
+                    let l = al + (((bl - al) * frac) >> 32);
+                    let ar = i64::from(samples[idx0 + 1]);
+                    let br = i64::from(samples[idx1 + 1]);
+                    let r = ar + (((br - ar) * frac) >> 32);
+                    out[0] += (l * g) >> 16;
+                    out[1] += (r * g) >> 16;
+                    rel_pos += step;
+                }
+            }
+            self.pos = rel_pos + base_fp;
+            f += run;
         }
     }
 }

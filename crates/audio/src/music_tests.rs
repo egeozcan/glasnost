@@ -1689,3 +1689,139 @@ fn lost_focus_holds_the_music() {
         }
     }
 }
+
+/// Benchmarks `MusicVoice::mix` throughput on stereo IMA and mono PCM tracks
+/// resampled to 48 kHz; prints timing and PCM digests for before/after checks.
+#[test]
+#[ignore]
+fn bench_music_voice_mix() {
+    use std::time::Instant;
+
+    let out_rate = 48_000u32;
+    let total_frames = 48_000 * 10; // 10 seconds of output
+    let chunk_frames = 2048usize;
+    let gain = music_gain(FULL);
+
+    // Stereo 22050 Hz IMA ADPCM (enough frames for 10 s at 48 kHz = ~220,500 src frames)
+    let stereo_pcm = Pcm::synthetic_tone(22_050, 2, 230_000, 44, 12_000, 101);
+    let (stereo_wav, _) = glasnost_fmt::wav::ima_wav(&stereo_pcm, 512);
+    let stereo_info = WavInfo::parse(&stereo_wav).unwrap();
+    let stereo_arc = Arc::new(stereo_wav);
+
+    // Mono 22050 Hz PCM
+    let mono_pcm = Pcm::synthetic_tone(22_050, 1, 230_000, 44, 12_000, 102);
+    let mono_wav = Arc::new(mono_pcm.to_wav());
+    let mono_info = WavInfo::parse(&mono_wav).unwrap();
+
+    for (label, info, data, golden) in [
+        (
+            "stereo-ima",
+            stereo_info,
+            stereo_arc,
+            0xee54_a480_827d_9fe1u64,
+        ),
+        ("mono-pcm", mono_info, mono_wav, 0xdd02_83b3_8285_077fu64),
+    ] {
+        let mut voice = MusicVoice::new(info, data, out_rate);
+        let mut acc = vec![0i64; chunk_frames * 2];
+        let mut digest: u64 = 0xcbf2_9ce4_8422_2325;
+        let start = Instant::now();
+        let mut mixed = 0;
+        while mixed < total_frames {
+            let n = (total_frames - mixed).min(chunk_frames);
+            let slice = &mut acc[..n * 2];
+            slice.fill(0);
+            voice.mix(slice, gain);
+            for &s in slice.iter() {
+                digest ^= s as u64;
+                digest = digest.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+            mixed += n;
+        }
+        let elapsed = start.elapsed();
+        assert_eq!(digest, golden, "PCM digest mismatch for {label}");
+        println!(
+            "bench_music_voice_mix ({label}): 10s @ 48kHz in {:.3} ms, digest {digest:016x}",
+            elapsed.as_secs_f64() * 1000.0
+        );
+    }
+}
+
+#[test]
+fn music_voice_mix_matches_reference_across_rates_channels_and_zero_gain() {
+    for channels in [1u16, 2] {
+        for src_frames in [1usize, 2, 500, 9000] {
+            let pcm = Pcm::synthetic_tone(
+                22_050,
+                channels,
+                src_frames,
+                20,
+                12_000,
+                src_frames as u64 * 7 + u64::from(channels),
+            );
+            let (wav, expected_samples) = if src_frames >= 100 {
+                glasnost_fmt::wav::ima_wav(&pcm, 256)
+            } else {
+                let s = pcm.samples.clone();
+                (pcm.to_wav(), s)
+            };
+            let info = WavInfo::parse(&wav).unwrap();
+            let total_src = expected_samples.len() / usize::from(channels);
+            let arc = Arc::new(wav);
+            for out_rate in [8_000u32, 22_050, 48_000] {
+                let step = ((u64::from(info.sample_rate) << 32) / u64::from(out_rate)).max(1);
+                for g in [music_gain(FULL), music_gain(FULL / 3), 0] {
+                    let mut voice = MusicVoice::new(info, Arc::clone(&arc), out_rate);
+                    let mut got = Vec::new();
+                    let mut chunk = vec![0i64; 137 * 2];
+                    let mut guard = 0;
+                    while !voice.finished() && guard < 1000 {
+                        chunk.fill(0);
+                        voice.mix(&mut chunk, g);
+                        got.extend_from_slice(&chunk);
+                        guard += 1;
+                    }
+                    assert!(
+                        voice.finished(),
+                        "ch={channels} frames={src_frames} rate={out_rate}"
+                    );
+                    assert!(voice.played_out());
+
+                    // Reference scalar mix over the whole decoded track.
+                    let mut pos = 0u64;
+                    let mut want = vec![0i64; got.len()];
+                    for f in 0..(want.len() / 2) {
+                        let i = (pos >> 32) as usize;
+                        if i >= total_src {
+                            break;
+                        }
+                        let j = (i + 1).min(total_src - 1);
+                        let frac = (pos & 0xFFFF_FFFF) as i64;
+                        let sample = |fr: usize, c: usize| -> i64 {
+                            let ch = usize::from(channels);
+                            i64::from(expected_samples[fr * ch + c.min(ch - 1)])
+                        };
+                        let lerp = |c: usize| {
+                            let a = sample(i, c);
+                            let b = sample(j, c);
+                            a + (((b - a) * frac) >> 32)
+                        };
+                        let (l, r) = if channels == 1 {
+                            let s = lerp(0);
+                            (s, s)
+                        } else {
+                            (lerp(0), lerp(1))
+                        };
+                        want[2 * f] = (l * g) >> 16;
+                        want[2 * f + 1] = (r * g) >> 16;
+                        pos += step;
+                    }
+                    assert_eq!(
+                        got, want,
+                        "mismatch ch={channels} src_frames={src_frames} out_rate={out_rate} g={g}"
+                    );
+                }
+            }
+        }
+    }
+}

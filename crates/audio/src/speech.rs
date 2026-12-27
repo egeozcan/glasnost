@@ -166,7 +166,7 @@ impl SpeechCatalog {
 
     /// An announcement by name, any case.
     pub fn resolve(&self, name: &str) -> Option<LineId> {
-        self.by_name.get(&name.to_ascii_uppercase()).copied()
+        crate::with_ascii_upper(name, |k| self.by_name.get(k).copied())
     }
 
     /// An announcement.

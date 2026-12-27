@@ -27,7 +27,9 @@ use glasnost_sim::world::{HouseId, ObjectId, Pos, World};
 
 use crate::bank::SoundBank;
 use crate::catalog::{EntryId, FULL, SoundCatalog, SoundEntry};
-use crate::mixer::{self, InstanceId, MixQuirks, Mixer, PASS_MS, Prepared, View, Where};
+use crate::mixer::{
+    self, InstanceId, MixQuirks, Mixer, PASS_MS, Prepared, SharedPrepared, View, Where,
+};
 use crate::music::Music;
 use crate::names::{Announcement, SoundNames, TypeSounds};
 use crate::output::{Output, OutputState};
@@ -63,6 +65,9 @@ const PIECE_ANCHOR: u64 = 1 << 42;
 /// Anchors of bouncing animations' start sounds (S-0319 claim 5), offset
 /// from the others.
 const BOUNCE_ANCHOR: u64 = 1 << 43;
+/// Stack capacity for `choose`: covers common sound/report lists without heap
+/// allocation and overflows to `Vec` when larger.
+const CHOOSE_STACK_CAP: usize = 32;
 
 /// Interface cues the client reports.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -189,6 +194,12 @@ pub struct Audio {
     // design: perf (#559) shared, so a type's sounds are borrowed, not cloned
     names: Arc<SoundNames>,
     quirks: Quirks,
+    /// Per-`EntryId` cache of resolved complete [`SharedPrepared`] entries,
+    /// invalidated whenever catalog, bank, or quirks change or bank evicts.
+    prepared: Vec<Option<SharedPrepared>>,
+    prepared_gen: u64,
+    /// Scratch buffer reused across `serve_slots` and `scan`.
+    scratch_ids: Vec<ObjectId>,
     /// Tests only: look up an entry's samples before the shroud and range
     /// checks, as before #560.
     #[cfg(test)]
@@ -294,6 +305,9 @@ impl Audio {
             speech: SpeechCatalog::default(),
             names: Arc::default(),
             quirks,
+            prepared: Vec::new(),
+            prepared_gen: 0,
+            scratch_ids: Vec::new(),
             #[cfg(test)]
             prepare_first: false,
             announcer: Announcer::default(),
@@ -330,11 +344,14 @@ impl Audio {
 
     /// Sets the sample bank.
     pub fn set_bank(&mut self, bank: SoundBank) {
+        self.prepared.clear();
+        self.prepared_gen = bank.generation();
         self.bank = bank;
     }
 
     /// The sample bank.
     pub fn bank_mut(&mut self) -> &mut SoundBank {
+        self.prepared.clear();
         &mut self.bank
     }
 
@@ -352,6 +369,7 @@ impl Audio {
 
     /// Sets the sound entries (S-0701 claims 1 to 4).
     pub fn set_catalog(&mut self, catalog: SoundCatalog) {
+        self.prepared.clear();
         self.catalog = catalog;
     }
 
@@ -378,6 +396,7 @@ impl Audio {
 
     /// Sets the quirk switches (the game's rules).
     pub fn set_quirks(&mut self, q: Quirks) {
+        self.prepared.clear();
         self.quirks = q;
         self.mixer = Mixer::new(self.output.rate(), 1, mix_quirks(&q));
     }
@@ -701,8 +720,22 @@ impl Audio {
     /// A sound entry with its loaded samples, or `None` when it never
     /// plays (S-0701 claim 4 and Edge cases).
     pub fn prepare(&mut self, id: EntryId) -> Option<Prepared> {
+        self.prepare_shared(id).map(|p| p.to_prepared())
+    }
+
+    /// Cached shared form of [`Self::prepare`] used on the hot request path.
+    fn prepare_shared(&mut self, id: EntryId) -> Option<SharedPrepared> {
+        let bank_gen = self.bank.generation();
+        if self.prepared_gen != bank_gen {
+            self.prepared.clear();
+            self.prepared_gen = bank_gen;
+        }
+        let idx = id.0 as usize;
+        if let Some(Some(cached)) = self.prepared.get(idx) {
+            return Some(cached.clone());
+        }
         let entry = self.catalog.entry_arc(id);
-        let mut clips = Vec::new();
+        let mut clips = Vec::with_capacity(entry.samples.len());
         for s in &entry.samples {
             match self.bank.clip(s).filter(|c| c.frames() > 0) {
                 Some(c) => clips.push(c),
@@ -724,7 +757,27 @@ impl Audio {
         {
             return None;
         }
-        Some(Prepared { id, entry, clips })
+        let all_resolved = clips.len() == entry.samples.len();
+        let prep = SharedPrepared {
+            id,
+            entry,
+            clips: clips.into(),
+        };
+        // Only cache when every sample resolved so missing/failing clip counts
+        // (`SoundBank::misses` / `failures`) stay exact. Also invalidate if
+        // decoding pushed the bank cache over budget and triggered eviction.
+        if all_resolved {
+            let new_gen = self.bank.generation();
+            if self.prepared_gen != new_gen {
+                self.prepared.clear();
+                self.prepared_gen = new_gen;
+            }
+            if idx >= self.prepared.len() {
+                self.prepared.resize(self.catalog.len().max(idx + 1), None);
+            }
+            self.prepared[idx] = Some(prep.clone());
+        }
+        Some(prep)
     }
 
     /// Requests an entry at a placement; `w` gives the shroud for *shroud*
@@ -739,27 +792,27 @@ impl Audio {
         #[cfg(test)]
         if self.prepare_first {
             // The order before #560, kept for the test that compares the two.
-            let prep = self.prepare(id)?;
+            let prep = self.prepare_shared(id)?;
             if !self.unshrouded(w, &prep.entry, at) {
                 return None;
             }
-            return self.mixer.request(prep, at, scale).ok();
+            return self.mixer.request_shared(prep, at, scale).ok();
         }
         // design: perf (#560) the shroud and range checks need only the
         // entry, so they run before its samples are looked up; each refusal
         // plays nothing and draws nothing in either order
-        let entry = self.catalog.entry_arc(id);
-        if !self.unshrouded(w, &entry, at) {
+        let entry = self.catalog.entry(id);
+        if !self.unshrouded(w, entry, at) {
             return None;
         }
         if let Some(p) = at.pos()
-            && mixer::place(&entry, self.mixer.view(), p).is_none()
+            && mixer::place(entry, self.mixer.view(), p).is_none()
         {
             // spec: S-0701 claim 6 (below 0.05: not started, no draws)
             return None;
         }
-        let prep = self.prepare(id)?;
-        self.mixer.request(prep, at, scale).ok()
+        let prep = self.prepare_shared(id)?;
+        self.mixer.request_shared(prep, at, scale).ok()
     }
 
     /// Whether a *shroud* entry may be heard at a placement (claim 6);
@@ -799,10 +852,29 @@ impl Audio {
     /// list with unknown names dropped; no value when it is empty.
     fn choose(&self, list: &[String], unsync: &mut Rng) -> Option<EntryId> {
         // spec: S-0701 Import mapping (lists drop unknown names)
-        let ids: Vec<EntryId> = list
-            .iter()
-            .filter_map(|n| self.catalog.resolve(n))
-            .collect();
+        let mut stack = [EntryId(0); CHOOSE_STACK_CAP];
+        let mut count = 0usize;
+        let mut overflow: Option<Vec<EntryId>> = None;
+        for n in list {
+            let Some(id) = self.catalog.resolve(n) else {
+                continue;
+            };
+            if let Some(vec) = overflow.as_mut() {
+                vec.push(id);
+            } else if count < stack.len() {
+                stack[count] = id;
+                count += 1;
+            } else {
+                let mut vec = Vec::with_capacity(list.len());
+                vec.extend_from_slice(&stack);
+                vec.push(id);
+                overflow = Some(vec);
+            }
+        }
+        let ids = match overflow.as_deref() {
+            Some(v) => v,
+            None => &stack[..count],
+        };
         if ids.is_empty() {
             // spec: S-0701 F5 (no raw value when n = 0)
             return None;
@@ -937,12 +1009,11 @@ impl Audio {
                     // spec: S-0609 claim 13 (a spin-up update that raises no stage while the mark is set starts nothing and takes no draw)
                     return;
                 }
-                let name = weapon.map(|x| w.rules().combat.weapon(x).name.clone());
-                let list = name
-                    .map(|n| self.names.report(&n).to_vec())
-                    .unwrap_or_default();
+                let list = weapon
+                    .map(|x| self.names.report(&w.rules().combat.weapon(x).name))
+                    .unwrap_or(&[]);
                 // spec: S-0609 claim 13 (one raw value of the unsynchronised stream picks the entry, S-0701 claim 21 and F5, which takes none for an empty list)
-                let Some(entry) = self.choose(&list, unsync) else {
+                let Some(entry) = self.choose(list, unsync) else {
                     // spec: S-0609 claim 13 and Edge cases (an empty report list, or an empty slot 2s: nothing started, no draw, the mark stays clear)
                     self.spins.insert(id, (false, last));
                     return;
@@ -977,7 +1048,8 @@ impl Audio {
         pos: Option<glasnost_sim::world::Pos>,
     ) {
         use glasnost_sim::mind::MindSound;
-        let m = &w.rules().combat.general.mind;
+        let r = w.rules();
+        let m = &r.combat.general.mind;
         let at = pos.map_or(Where::Screen, Where::Fixed);
         let name = match sound {
             // spec: S-0601 claim 5 (the take-over sound at the target, when the local player owns the controller or owned the target before)
@@ -985,34 +1057,34 @@ impl Audio {
                 if self.local.is_none() || !houses.contains(&self.local) {
                     return;
                 }
-                m.takeover_sound.clone()
+                m.takeover_sound.as_deref()
             }
             // spec: S-0601 claim 9 (the release sound at the victim: its type's when set, otherwise the rules-wide one)
             MindSound::Cleared => of
-                .and_then(|t| {
-                    let r = w.rules();
-                    match t.kind {
-                        glasnost_sim::rules::Kind::Building => r
-                            .buildings
-                            .get(t.index as usize)
-                            .and_then(|b| b.combat.mind_cleared_sound.clone()),
-                        k => r
-                            .unit(k, t.index)
-                            .and_then(|u| u.combat.mind_cleared_sound.clone()),
-                    }
+                .and_then(|t| match t.kind {
+                    glasnost_sim::rules::Kind::Building => r
+                        .buildings
+                        .get(t.index as usize)
+                        .and_then(|b| b.combat.mind_cleared_sound.as_deref()),
+                    k => r
+                        .unit(k, t.index)
+                        .and_then(|u| u.combat.mind_cleared_sound.as_deref()),
                 })
-                .or_else(|| m.cleared_sound.clone()),
+                .or(m.cleared_sound.as_deref()),
             // spec: S-0601 claim 16 (the overload sound at the controller)
-            MindSound::Overload => m.overload_sound.clone(),
+            MindSound::Overload => m.overload_sound.as_deref(),
         };
-        self.play_in(w, name.as_deref(), at);
+        self.play_in(w, name, at);
     }
 
     fn effect(&mut self, w: &World, e: &Effect, unsync: &mut Rng) {
         match e {
             // spec: S-0701 claim 22, S-0109 claim 13 (an animation's start sound, positional, any owner)
             Effect::Anim { name, pos, id, .. } => {
-                let s = self.names.anim_report(name).map(str::to_owned);
+                let entry = self
+                    .names
+                    .anim_report(name)
+                    .and_then(|s| self.catalog.resolve(s));
                 // spec: S-0319 claim 5 (a bouncing animation's start sound follows its position in play while it plays: from where it was placed, a meteor's start position)
                 let flying = id.and_then(|id| {
                     let a = w.anims.anims.get(&id)?;
@@ -1022,18 +1094,27 @@ impl Audio {
                 match flying {
                     Some((id, at)) => {
                         let anchor = BOUNCE_ANCHOR | u64::from(id.0);
-                        self.play_in(w, s.as_deref(), Where::Attached { anchor, pos: at });
+                        if let Some(entry) = entry {
+                            self.request(Some(w), entry, Where::Attached { anchor, pos: at }, FULL);
+                        }
                         self.bouncing.insert(id);
                     }
                     None => {
-                        self.play_in(w, s.as_deref(), Where::Fixed(*pos));
+                        if let Some(entry) = entry {
+                            self.request(Some(w), entry, Where::Fixed(*pos), FULL);
+                        }
                     }
                 }
             }
             // spec: S-0301 claim 22 and S-0109 claim 13 (a shot animation's start sound, at its launch point, as any animation's)
             Effect::ShotAnim { name, pos, .. } => {
-                let s = self.names.anim_report(name).map(str::to_owned);
-                self.play_in(w, s.as_deref(), Where::Fixed(*pos));
+                if let Some(entry) = self
+                    .names
+                    .anim_report(name)
+                    .and_then(|s| self.catalog.resolve(s))
+                {
+                    self.request(Some(w), entry, Where::Fixed(*pos), FULL);
+                }
             }
             // spec: S-0609 claim 13 (a gattling-flagged firer never plays the ordinary per-shot report)
             Effect::Shot { gattling: true, .. } => {}
@@ -1043,9 +1124,8 @@ impl Audio {
                 report,
                 ..
             } => {
-                let name = w.rules().combat.weapon(*weapon).name.clone();
+                let list = self.names.report(&w.rules().combat.weapon(*weapon).name);
                 // spec: S-0701 claim 21 (the report at the firing position, positional, any owner; no draw: entry r mod n of the list, r the firer's creation-derived report value)
-                let list = self.names.report(&name);
                 let entry = (!list.is_empty())
                     .then(|| &list[usize::from(*report) % list.len()])
                     .and_then(|n| self.catalog.resolve(n));
@@ -1158,8 +1238,13 @@ impl Audio {
                 made: true,
                 ..
             } => {
-                let s = self.names.anim_report(name).map(str::to_owned);
-                self.play_in(w, s.as_deref(), Where::Fixed(*pos));
+                if let Some(entry) = self
+                    .names
+                    .anim_report(name)
+                    .and_then(|s| self.catalog.resolve(s))
+                {
+                    self.request(Some(w), entry, Where::Fixed(*pos), FULL);
+                }
             }
             Effect::Walker { .. } => {}
             // spec: S-0611 claim 8 and S-0109 claim 13 (an infantry-making animation plays as any animation, its start sound included, positional; a follow-up type's start event too)
@@ -1171,8 +1256,13 @@ impl Audio {
                     | glasnost_sim::mutation::MakerEvent::Switched,
                 ..
             } => {
-                let s = self.names.anim_report(name).map(str::to_owned);
-                self.play_in(w, s.as_deref(), Where::Fixed(*pos));
+                if let Some(entry) = self
+                    .names
+                    .anim_report(name)
+                    .and_then(|s| self.catalog.resolve(s))
+                {
+                    self.request(Some(w), entry, Where::Fixed(*pos), FULL);
+                }
             }
             Effect::Maker { .. } => {}
             // The domination's animations play their start sounds as Effect::Anim; its other events are silent (S-0612 claims 1 and 8).
@@ -1186,9 +1276,13 @@ impl Audio {
                     },
                 ..
             } => {
-                let s = self.names.anim_report(name).map(str::to_owned);
-                if let Some(o) = w.obj(*drainer) {
-                    self.play_in(w, s.as_deref(), Where::Fixed(o.pos));
+                if let Some(o) = w.obj(*drainer)
+                    && let Some(entry) = self
+                        .names
+                        .anim_report(name)
+                        .and_then(|s| self.catalog.resolve(s))
+                {
+                    self.request(Some(w), entry, Where::Fixed(o.pos), FULL);
                 }
             }
             // spec: S-0608 claim 7 (a payout has no message and no sound; the link's end has none either)
@@ -1207,11 +1301,13 @@ impl Audio {
                 self.pieces.insert(*id);
             }
             Effect::OverlayCrushed { overlay, pos } => {
-                let s = self
+                if let Some(entry) = self
                     .names
                     .overlay_crush(u32::from(*overlay))
-                    .map(str::to_owned);
-                self.play_in(w, s.as_deref(), Where::Fixed(*pos));
+                    .and_then(|s| self.catalog.resolve(s))
+                {
+                    self.request(Some(w), entry, Where::Fixed(*pos), FULL);
+                }
             }
         }
     }
@@ -1236,8 +1332,7 @@ impl Audio {
             }
             // spec: S-0615 claim 16 and S-0701 claim 21 (the report with the damage: entry r mod n of the weapon's list, at the firer)
             DiscEvent::Hit { report } => {
-                let name = w.rules().combat.weapon(weapon).name.clone();
-                let list = self.names.report(&name);
+                let list = self.names.report(&w.rules().combat.weapon(weapon).name);
                 let entry = (!list.is_empty())
                     .then(|| &list[usize::from(*report) % list.len()])
                     .and_then(|n| self.catalog.resolve(n));
@@ -1380,27 +1475,27 @@ impl Audio {
         let ty = sw.and_then(|i| s.types.get(i as usize));
         let name = match event {
             // spec: S-0513 claim 5 (the nuclear siren at the target point)
-            SwEvent::Siren => s.dig_sound.clone(),
+            SwEvent::Siren => s.dig_sound.as_deref(),
             // spec: S-0513 claim 15 (the storm sound at the storm's start)
-            SwEvent::StormStart => s.storm.sound.clone(),
+            SwEvent::StormStart => s.storm.sound.as_deref(),
             // spec: S-0701 claim 25 (the lightning sound the simulation chose, at the strike point)
-            SwEvent::Lightning(k) => s.storm.sounds.get(k as usize).cloned(),
+            SwEvent::Lightning(k) => s.storm.sounds.get(k as usize).map(String::as_str),
             // spec: S-0513 claim 32 (the type's start and special sounds at the target)
-            SwEvent::ShieldStart => ty.and_then(|t| t.start_sound.clone()),
-            SwEvent::ShieldFade => ty.and_then(|t| t.special_sound.clone()),
+            SwEvent::ShieldStart => ty.and_then(|t| t.start_sound.as_deref()),
+            SwEvent::ShieldFade => ty.and_then(|t| t.special_sound.as_deref()),
             // spec: S-0513 claim 44 (the camera sound at the plane)
-            SwEvent::Camera => s.camera_sound.clone(),
+            SwEvent::Camera => s.camera_sound.as_deref(),
             // spec: S-0610 claim 13 (the psychic reveal's activation sound at the target cell's centre, positionally, for every player)
-            SwEvent::RevealSound => s.reveal_sound.clone(),
+            SwEvent::RevealSound => s.reveal_sound.as_deref(),
             // spec: S-0611 claim 2 (the genetic mutation's activation sound, positional at the mutation point)
-            SwEvent::GeneticSound => s.mutation.sound.clone(),
+            SwEvent::GeneticSound => s.mutation.sound.as_deref(),
             // spec: S-0612 claim 1 (the psychic domination's activation sound at the centre of the target cell, heard by players near it)
-            SwEvent::DominatorSound => s.domination.sound.clone(),
+            SwEvent::DominatorSound => s.domination.sound.as_deref(),
             // Announcements, messages, markers and radar events are the
             // interface's (S-0701 claim 28; S-0410).
             _ => None,
         };
-        self.play_in(w, name.as_deref(), at);
+        self.play_in(w, name, at);
     }
 
     fn sound(
@@ -1439,8 +1534,7 @@ impl Audio {
             }
             // spec: S-0408 claims 6 and 12; S-0701 claim 23 (positional at the building; a wall sale's as a screen sound)
             Sound::Sell if mine => {
-                let s = self.names.sell.clone();
-                self.play_in(w, s.as_deref(), at);
+                self.play_in(w, names.sell.as_deref(), at);
             }
             // spec: S-0415 claim 4 (the refusal announcement)
             Sound::CannotDeploy if mine => self.announce(Announcement::CannotDeploy),
@@ -1448,20 +1542,19 @@ impl Audio {
             Sound::UnitSold if mine => self.announce(Announcement::UnitSold),
             // spec: S-0701 claim 24; S-0404 claim 3 (a request refused at application: the game-wide refusal sound, the local player's house only)
             Sound::QueueRefused if house.is_some() && house == self.local => {
-                let s = self.names.scold.clone();
-                self.play_in(w, s.as_deref(), Where::Screen);
+                self.play_in(w, names.scold.as_deref(), Where::Screen);
             }
             Sound::UnitReady => {
                 let Some(t) = of else { return };
                 // spec: S-0701 claim 23 (the type's creation sound, else the game-wide one of its kind; any owner)
                 let kind_wide = match t.kind {
-                    Kind::Infantry => self.names.create_infantry.clone(),
-                    Kind::Aircraft => self.names.create_aircraft.clone(),
-                    _ => self.names.create_unit.clone(),
+                    Kind::Infantry => names.create_infantry.as_ref(),
+                    Kind::Aircraft => names.create_aircraft.as_ref(),
+                    _ => names.create_unit.as_ref(),
                 };
                 let id = self
                     .single(ts.create.as_ref())
-                    .or_else(|| self.single(kind_wide.as_ref()));
+                    .or_else(|| self.single(kind_wide));
                 if let Some(id) = id {
                     self.request(Some(w), id, at, FULL);
                 }
@@ -1507,19 +1600,16 @@ impl Audio {
             }
             // spec: S-0516 claim 15 (the game-wide cloak sound at the object; no type-specific sound)
             Sound::Cloak => {
-                let s = w.rules().cloak.sound.clone();
-                self.play_in(w, s.as_deref(), at);
+                self.play_in(w, w.rules().cloak.sound.as_deref(), at);
             }
             // spec: S-0508 claim 6 and S-0701 claim 28 (structure garrisoned: the local player's entering unit, regardless of the building's owner; the garrisoned sound at the entering unit's last position)
             Sound::Garrisoned if house.is_some() && house == self.local => {
-                let s = self.names.building_garrisoned.clone();
-                self.play_in(w, s.as_deref(), at);
+                self.play_in(w, names.building_garrisoned.as_deref(), at);
                 self.announce(Announcement::StructureGarrisoned);
             }
             // spec: S-0508 claim 8 and S-0701 claim 28 (structure abandoned: the owner that lost the building, when it is the local player; the abandoned sound on the screen, unthrottled; the announcement only when F7 creates a garrison abandoned event at the top-left cell)
             Sound::Abandoned if house.is_some() && house == self.local => {
-                let s = self.names.building_abandoned.clone();
-                self.play_in(w, s.as_deref(), Where::Screen);
+                self.play_in(w, names.building_abandoned.as_deref(), Where::Screen);
                 if let Some(p) = pos
                     && self.radar_event(RadarKind::GarrisonAbandoned, cell_of(p), w.tick)
                 {
@@ -1528,28 +1618,23 @@ impl Audio {
             }
             // spec: S-0509 claim 5 (the game-wide building-repaired sound at the building's centre, for every player)
             Sound::BuildingRepaired => {
-                let s = self.names.building_repaired.clone();
-                self.play_in(w, s.as_deref(), at);
+                self.play_in(w, names.building_repaired.as_deref(), at);
             }
             // spec: S-0605 claim 7 (the rules-wide entry sound at the entrant's position)
             Sound::EnterBioReactor => {
-                let s = self.names.enter_bio_reactor.clone();
-                self.play_in(w, s.as_deref(), at);
+                self.play_in(w, names.enter_bio_reactor.as_deref(), at);
             }
             // spec: S-0605 claim 13 (the rules-wide exit sound at the building)
             Sound::LeaveBioReactor => {
-                let s = self.names.leave_bio_reactor.clone();
-                self.play_in(w, s.as_deref(), at);
+                self.play_in(w, names.leave_bio_reactor.as_deref(), at);
             }
             // spec: S-0606 claim 7 (the imported walls-up sound at the bunker's position, if one is set)
             Sound::BunkerWallsUp => {
-                let s = self.names.bunker_walls_up.clone();
-                self.play_in(w, s.as_deref(), at);
+                self.play_in(w, names.bunker_walls_up.as_deref(), at);
             }
             // spec: S-0606 claims 12 and 14 (the imported walls-down sound at the bunker's position, if one is set)
             Sound::BunkerWallsDown => {
-                let s = self.names.bunker_walls_down.clone();
-                self.play_in(w, s.as_deref(), at);
+                self.play_in(w, names.bunker_walls_down.as_deref(), at);
             }
             // spec: S-0314 claim 6 (the depot's low-funds announcement, the local player's only, with no suppression)
             Sound::LowFunds if house.is_some() && house == self.local => {
@@ -1584,8 +1669,7 @@ impl Audio {
         }
         if grinding {
             // spec: S-0603 claims 7 and 13 (the rules-wide enter-grinder sound at the entrant's centre, if set; not at a building without the grinding flag)
-            let s = self.names.enter_grinder.clone();
-            self.play_in(w, s.as_deref(), Where::Fixed(pos));
+            self.play_in(w, names.enter_grinder.as_deref(), Where::Fixed(pos));
         }
     }
 
@@ -1660,12 +1744,12 @@ impl Audio {
         pos: Pos,
         result: HitResult,
     ) {
-        let name = match result {
+        let e = match result {
             // spec: S-0701 claim 37 (now yellow or now red, and the type names no damage sound of its own)
             HitResult::NowYellow | HitResult::NowRed
                 if self.single(ts.damage_sound.as_ref()).is_none() =>
             {
-                self.names.building_damage.clone()
+                self.single(self.names.building_damage.as_ref())
             }
             // spec: S-0701 claim 37 (destroyed, and the type's death-sound list is empty; lists drop unknown names)
             HitResult::NowDead
@@ -1674,11 +1758,11 @@ impl Audio {
                     .iter()
                     .all(|n| self.catalog.resolve(n).is_none()) =>
             {
-                self.names.building_die.clone()
+                self.single(self.names.building_die.as_ref())
             }
             _ => None,
         };
-        let Some(e) = name.as_deref().and_then(|n| self.catalog.resolve(n)) else {
+        let Some(e) = e else {
             return;
         };
         // spec: S-0701 claim 37 (at the building's centre); S-0204 claim 4 (its reference point: position plus 128 × (W − 1, H − 1))
@@ -1734,8 +1818,9 @@ impl Audio {
                 // spec: S-0701 claim 28 (base under attack: F7 kind base attacked; also the game-wide base under attack sound, a screen sound)
                 if self.radar_event(RadarKind::BaseAttacked, cell, tick) {
                     self.announce(Announcement::BaseUnderAttack);
-                    let s = self.names.base_under_attack.clone();
-                    self.play_named(s.as_deref(), Where::Screen);
+                    if let Some(id) = self.single(self.names.base_under_attack.as_ref()) {
+                        self.request(None, id, Where::Screen, FULL);
+                    }
                 }
             } else {
                 let passive = w
@@ -1749,8 +1834,9 @@ impl Audio {
                     && self.radar_event(RadarKind::AllyAttacked, cell, tick)
                 {
                     self.announce(Announcement::AllyUnderAttack);
-                    let s = self.names.base_under_attack.clone();
-                    self.play_named(s.as_deref(), Where::Screen);
+                    if let Some(id) = self.single(self.names.base_under_attack.as_ref()) {
+                        self.request(None, id, Where::Screen, FULL);
+                    }
                 }
             }
         }
@@ -1774,8 +1860,13 @@ impl Audio {
     /// spoken if the object is not speaking, dropped if it is the entry being
     /// spoken, and kept otherwise.
     fn serve_slots(&mut self, w: &World) {
-        let ids: Vec<ObjectId> = self.slots.keys().copied().collect();
-        for id in ids {
+        if self.slots.is_empty() {
+            return;
+        }
+        let mut ids = std::mem::take(&mut self.scratch_ids);
+        ids.clear();
+        ids.extend(self.slots.keys().copied());
+        for &id in &ids {
             if w.obj(id).is_none() {
                 self.slots.remove(&id);
                 continue;
@@ -1801,59 +1892,77 @@ impl Audio {
                 }
             }
         }
+        ids.clear();
+        self.scratch_ids = ids;
     }
 
     /// Movement, turret and promotion sounds from the world (claim 23).
     fn scan(&mut self, w: &World, unsync: &mut Rng) {
-        let gone: Vec<ObjectId> = self
-            .motion
-            .keys()
-            .chain(self.turrets.keys())
-            .copied()
-            .filter(|id| w.obj(*id).is_none())
-            .collect();
-        for id in gone {
-            self.mixer.finish_anchor(u64::from(id.0));
-            self.mixer.finish_anchor(TURRET_ANCHOR | u64::from(id.0));
-            self.motion.remove(&id);
-            self.turrets.remove(&id);
-        }
-        let spun: Vec<ObjectId> = self.spins.keys().copied().collect();
-        for id in spun {
-            match w.obj(id) {
-                // spec: S-0609 claim 13 (the spin sound follows the object as it moves)
-                Some(o) => self.mixer.move_anchor(SPIN_ANCHOR | u64::from(id.0), o.pos),
-                None => {
-                    self.mixer.finish_anchor(SPIN_ANCHOR | u64::from(id.0));
-                    self.spins.remove(&id);
-                }
+        if !self.motion.is_empty() || !self.turrets.is_empty() {
+            self.scratch_ids.clear();
+            self.scratch_ids.extend(
+                self.motion
+                    .keys()
+                    .chain(self.turrets.keys())
+                    .copied()
+                    .filter(|id| w.obj(*id).is_none()),
+            );
+            for id in self.scratch_ids.drain(..) {
+                self.mixer.finish_anchor(u64::from(id.0));
+                self.mixer.finish_anchor(TURRET_ANCHOR | u64::from(id.0));
+                self.motion.remove(&id);
+                self.turrets.remove(&id);
             }
         }
-        let pieces: Vec<ObjectId> = self.pieces.iter().copied().collect();
-        for id in pieces {
-            match w.pieces.get(&id) {
-                // spec: S-0317 claim 14 (the start sound moves with the piece in each of its turns)
-                Some(p) => self
-                    .mixer
-                    .move_anchor(PIECE_ANCHOR | u64::from(id.0), p.pos),
-                // The piece plays no sound when it ends (S-0317 claim 14): its start sound plays on where it was.
-                None => {
-                    self.pieces.remove(&id);
+        if !self.spins.is_empty() {
+            self.scratch_ids.clear();
+            for &id in self.spins.keys() {
+                match w.obj(id) {
+                    // spec: S-0609 claim 13 (the spin sound follows the object as it moves)
+                    Some(o) => self.mixer.move_anchor(SPIN_ANCHOR | u64::from(id.0), o.pos),
+                    None => {
+                        self.mixer.finish_anchor(SPIN_ANCHOR | u64::from(id.0));
+                        self.scratch_ids.push(id);
+                    }
                 }
             }
-        }
-        let bouncing: Vec<ObjectId> = self.bouncing.iter().copied().collect();
-        for id in bouncing {
-            match w.anims.anims.get(&id).and_then(|a| a.pos) {
-                // spec: S-0319 claim 5 (the start sound, while it plays, follows the animation's position in play)
-                Some(p) => self.mixer.move_anchor(BOUNCE_ANCHOR | u64::from(id.0), p),
-                // design: an animation that has left play stops moving its sound, which plays on where it was, as a debris piece's (S-0317 claim 14).
-                None => {
-                    self.bouncing.remove(&id);
-                }
+            for id in self.scratch_ids.drain(..) {
+                self.spins.remove(&id);
             }
         }
-        self.ranks.retain(|id, _| w.obj(*id).is_some());
+        if !self.pieces.is_empty() {
+            self.scratch_ids.clear();
+            for &id in &self.pieces {
+                match w.pieces.get(&id) {
+                    // spec: S-0317 claim 14 (the start sound moves with the piece in each of its turns)
+                    Some(p) => self
+                        .mixer
+                        .move_anchor(PIECE_ANCHOR | u64::from(id.0), p.pos),
+                    // The piece plays no sound when it ends (S-0317 claim 14): its start sound plays on where it was.
+                    None => self.scratch_ids.push(id),
+                }
+            }
+            for id in self.scratch_ids.drain(..) {
+                self.pieces.remove(&id);
+            }
+        }
+        if !self.bouncing.is_empty() {
+            self.scratch_ids.clear();
+            for &id in &self.bouncing {
+                match w.anims.anims.get(&id).and_then(|a| a.pos) {
+                    // spec: S-0319 claim 5 (the start sound, while it plays, follows the animation's position in play)
+                    Some(p) => self.mixer.move_anchor(BOUNCE_ANCHOR | u64::from(id.0), p),
+                    // design: an animation that has left play stops moving its sound, which plays on where it was, as a debris piece's (S-0317 claim 14).
+                    None => self.scratch_ids.push(id),
+                }
+            }
+            for id in self.scratch_ids.drain(..) {
+                self.bouncing.remove(&id);
+            }
+        }
+        if !self.ranks.is_empty() {
+            self.ranks.retain(|id, _| w.obj(*id).is_some());
+        }
         let names = self.shared_names();
         for (&id, o) in &w.objects {
             if !o.kind.is_mobile() && o.kind != Kind::Building {
@@ -1875,17 +1984,15 @@ impl Audio {
                 });
                 let moved = m.last != o.pos;
                 m.last = o.pos;
-                let mut m = *m;
                 if moved {
-                    if !m.begun {
-                        // spec: S-0701 claim 23 (an episode start chooses one movement-list entry (F5), requested as an attached sound; marked begun even if inaudible)
-                        m.begun = true;
-                        if let Some(e) = self.choose(&ts.move_sound, unsync) {
-                            self.request(Some(w), e, Where::Attached { anchor, pos: o.pos }, FULL);
-                        }
-                    }
+                    let start = !m.begun;
+                    // spec: S-0701 claim 23 (an episode start chooses one movement-list entry (F5), requested as an attached sound; marked begun even if inaudible)
+                    m.begun = true;
                     // spec: S-0701 claim 23 (movement resets a grace counter to 3)
                     m.grace = MOVE_GRACE;
+                    if start && let Some(e) = self.choose(&ts.move_sound, unsync) {
+                        self.request(Some(w), e, Where::Attached { anchor, pos: o.pos }, FULL);
+                    }
                     self.mixer.move_anchor(anchor, o.pos);
                 } else if m.begun {
                     if m.grace > 0 {
@@ -1896,7 +2003,6 @@ impl Audio {
                         m.begun = false;
                     }
                 }
-                self.motion.insert(id, m);
             }
             // design: perf (#559) a turret neither turning nor sounding has
             // nothing to do (the (false, None) arm), so its name is not
@@ -1943,10 +2049,10 @@ impl Audio {
                 {
                     // spec: S-0701 claim 23 (the veteran or elite promotion sound, for the local player's objects, positional)
                     let s = match rank {
-                        Rank::Elite => self.names.upgrade_elite.clone(),
-                        _ => self.names.upgrade_veteran.clone(),
+                        Rank::Elite => names.upgrade_elite.as_deref(),
+                        _ => names.upgrade_veteran.as_deref(),
                     };
-                    self.play_in(w, s.as_deref(), Where::Fixed(o.pos));
+                    self.play_in(w, s, Where::Fixed(o.pos));
                     // spec: S-0701 claim 36 (a promotion to either rank requests the one unit-promoted entry)
                     self.announce(Announcement::Promoted);
                 }
@@ -2000,8 +2106,7 @@ impl Audio {
         // spec: S-0701 claim 28 (low power: output below a positive drain, one of the first three construction-building types owned; once per episode)
         let lp = power::low_power(w, local);
         if lp && !self.low_power {
-            let bc = self.names.build_const.clone();
-            if owns(&|i| bc.contains(&i)) {
+            if owns(&|i| self.names.build_const.contains(&i)) {
                 self.low_power = true;
                 self.announce(Announcement::LowPower);
             }
@@ -2162,39 +2267,40 @@ impl Audio {
 
     /// A key command of the local player that issued orders (claim 19).
     pub fn key(&mut self, cmd: KeyCommand) {
+        let names = self.shared_names();
         let s = match cmd {
             // spec: S-0701 claim 19 (guard, stop and scatter: their game-wide interface sounds, screen sounds)
-            KeyCommand::Guard => self.names.guard.clone(),
-            KeyCommand::Stop => self.names.stop.clone(),
-            KeyCommand::Scatter => self.names.scatter.clone(),
+            KeyCommand::Guard => names.guard.as_deref(),
+            KeyCommand::Stop => names.stop.as_deref(),
+            KeyCommand::Scatter => names.scatter.as_deref(),
             // spec: S-0701 claim 19 and Edge cases (quirks.deploy_command_silent: the deploy command is silent; off: `DeploySound`)
             KeyCommand::Deploy if !self.quirks.deploy_command_silent => {
-                self.names.deploy_command.clone()
+                names.deploy_command.as_deref()
             }
             _ => None,
         };
-        self.play_named(s.as_deref(), Where::Screen);
+        self.play_named(s, Where::Screen);
     }
 
     /// Plays an interface cue for the local player (claims 23, 24 and 28).
     pub fn cue(&mut self, cue: UiCue) -> Option<InstanceId> {
-        let screen = |a: &mut Self, s: Option<String>| a.play_named(s.as_deref(), Where::Screen);
+        let names = self.shared_names();
+        let screen = |a: &mut Self, s: Option<&str>| a.play_named(s, Where::Screen);
         match cue {
             UiCue::CreditTick { rising } => {
-                let t = &self.names.credit_ticks;
+                let t = &names.credit_ticks;
                 // spec: S-0416 claim 4 (fewer than two entries: no tick sound at all)
                 if t.len() < 2 {
                     return None;
                 }
                 // spec: S-0416 claim 4 (first entry rising, second falling)
-                let name = t[usize::from(!rising)].clone();
-                let id = self.catalog.resolve(&name)?;
+                let id = self.catalog.resolve(&t[usize::from(!rising)])?;
                 // spec: S-0416 claim 4 (volume one half: the request level of a screen sound, F3)
                 self.request(None, id, Where::Screen, CREDIT_TICK_LEVEL)
             }
             // spec: S-0410 claim 3 (the radar-on and radar-off sounds)
-            UiCue::RadarOn => screen(self, self.names.radar_on.clone()),
-            UiCue::RadarOff => screen(self, self.names.radar_off.clone()),
+            UiCue::RadarOn => screen(self, names.radar_on.as_deref()),
+            UiCue::RadarOff => screen(self, names.radar_off.as_deref()),
             // spec: S-0701 claim 28 (construction complete; no throttle)
             UiCue::ConstructionComplete => {
                 self.announce(Announcement::ConstructionComplete);
@@ -2208,17 +2314,17 @@ impl Audio {
                 } else {
                     Announcement::Building
                 });
-                screen(self, self.names.gui_build.clone())
+                screen(self, names.gui_build.as_deref())
             }
             // spec: S-0701 claim 24 (all five production clicks: the build click; adding a queued copy to an active line requests no new start announcement), claim 28 and S-0411 claim 12
-            UiCue::BuildQueued => screen(self, self.names.gui_build.clone()),
+            UiCue::BuildQueued => screen(self, names.gui_build.as_deref()),
             UiCue::BuildHeld => {
                 self.announce(Announcement::OnHold);
-                screen(self, self.names.gui_build.clone())
+                screen(self, names.gui_build.as_deref())
             }
             UiCue::BuildCancelled => {
                 self.announce(Announcement::Cancelled);
-                screen(self, self.names.gui_build.clone())
+                screen(self, names.gui_build.as_deref())
             }
             // spec: S-0701 claim 24 (a busy production line: only the unable-to-comply announcement, no interface sound)
             UiCue::BuildRefused => {
@@ -2231,18 +2337,18 @@ impl Audio {
                 None
             }
             // spec: S-0701 claim 24 (the sidebar strip scrolled past its end: the game-wide refusal sound)
-            UiCue::StripEnd => screen(self, self.names.scold.clone()),
+            UiCue::StripEnd => screen(self, names.scold.as_deref()),
             // spec: S-0701 claim 24 and S-0411 claim 18 (an accepted page request: the tab-scroll sound)
-            UiCue::StripScroll => screen(self, self.names.gui_tab.clone()),
+            UiCue::StripScroll => screen(self, names.gui_tab.as_deref()),
             // spec: S-0701 claim 23 (the game-wide building placement sound, a screen sound)
-            UiCue::BuildingPlaced => screen(self, self.names.building_slam.clone()),
+            UiCue::BuildingPlaced => screen(self, names.building_slam.as_deref()),
             // spec: S-0701 claim 28 (rally point set: the local player's matching action; no throttle)
             UiCue::RallySet => {
                 self.announce(Announcement::RallySet);
                 None
             }
             // spec: S-0512 claim 25 and Import mapping (the game-wide build click entry of S-0701's Import mapping, the one S-0701 claim 24 gives for production clicks)
-            UiCue::SuperweaponClick => screen(self, self.names.gui_build.clone()),
+            UiCue::SuperweaponClick => screen(self, names.gui_build.as_deref()),
             // spec: S-0512 claim 25 and Import mapping (the select-target announcement, under S-0701's announcement rules)
             UiCue::SelectTarget => {
                 self.announce(Announcement::SelectTarget);
