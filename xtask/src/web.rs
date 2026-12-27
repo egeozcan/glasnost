@@ -110,6 +110,10 @@ fn wasm_bindgen_args(release: bool) -> Vec<&'static str> {
 /// Skips silently when `wasm-opt` is not installed so CI and local setups
 /// without Binaryen still succeed.
 fn maybe_wasm_opt(wasm: &Path) -> Result<(), String> {
+    run_wasm_opt(wasm, Command::new("wasm-opt"))
+}
+
+fn run_wasm_opt(wasm: &Path, mut cmd: Command) -> Result<(), String> {
     let mut opt_name = OsString::from(".");
     opt_name.push(
         wasm.file_name()
@@ -118,7 +122,6 @@ fn maybe_wasm_opt(wasm: &Path) -> Result<(), String> {
     opt_name.push(format!(".{}-{}.opt", std::process::id(), next_unique_id()));
     let opt = wasm.with_file_name(opt_name);
     let _ = std::fs::remove_file(&opt);
-    let mut cmd = Command::new("wasm-opt");
     cmd.args([
         "-Os",
         "--enable-bulk-memory",
@@ -201,6 +204,13 @@ impl Drop for ArtifactLock {
     }
 }
 
+fn destination_lock_path(dest: &Path) -> PathBuf {
+    let mut name = OsString::from(".");
+    name.push(dest.file_name().expect("publication directory has a name"));
+    name.push(".lock");
+    dest.with_file_name(name)
+}
+
 /// Invocation-private staging directory created atomically inside a parent
 /// directory and removed on drop unless published to its final destination.
 pub(crate) struct StagingDir {
@@ -234,10 +244,11 @@ impl StagingDir {
         &self.path
     }
 
-    /// Serializes publication to `dest` under `lock_path`, replacing any
-    /// previous entry at `dest` atomically on the same filesystem.
-    pub(crate) fn publish(self, dest: &Path, lock_path: &Path) -> Result<(), String> {
-        let _lock = ArtifactLock::acquire(lock_path)?;
+    /// Serializes replacement with other publishers and the built-in server.
+    /// Between renames `dest` is absent. An interruption can leave the old
+    /// build in its sibling backup directory.
+    pub(crate) fn publish(self, dest: &Path) -> Result<(), String> {
+        let _lock = ArtifactLock::acquire(&destination_lock_path(dest))?;
         self.publish_unlocked(dest)
     }
 
@@ -281,14 +292,16 @@ impl StagingDir {
             }
         };
         if let Err(e) = std::fs::rename(&self.path, dest) {
+            let error = format!("publish {} -> {}: {e}", self.path.display(), dest.display());
             if had_backup {
-                let _ = std::fs::rename(&backup, dest);
+                std::fs::rename(&backup, dest).map_err(|rollback| {
+                    format!(
+                        "{error}, failed to restore backup {}: {rollback}",
+                        backup.display()
+                    )
+                })?;
             }
-            return Err(format!(
-                "publish {} -> {}: {e}",
-                self.path.display(),
-                dest.display()
-            ));
+            return Err(error);
         }
         self.keep = true;
         if had_backup {
@@ -389,7 +402,7 @@ pub fn build(release: bool) -> Result<PathBuf, String> {
         }
     }
     let out = dist.join("web");
-    stage.publish(&out, &dist.join(".web.lock"))?;
+    stage.publish(&out)?;
     println!("built {} ({profile})", workspace::rel(&out));
     Ok(out)
 }
@@ -450,6 +463,12 @@ pub fn serve(dir: &Path, port: u16) -> Result<(), String> {
     Ok(())
 }
 
+fn read_published(dir: &Path, file: &Path) -> std::io::Result<Vec<u8>> {
+    let lock = File::open(destination_lock_path(dir))?;
+    lock.lock_shared()?;
+    std::fs::read(file)
+}
+
 fn respond(dir: &Path, mut stream: TcpStream) -> std::io::Result<()> {
     let mut request_line = String::new();
     let mut reader = BufReader::new(stream.try_clone()?);
@@ -470,9 +489,11 @@ fn respond(dir: &Path, mut stream: TcpStream) -> std::io::Result<()> {
     };
     let file = dir.join(rel);
     let safe = !rel.split('/').any(|seg| seg == ".." || seg.is_empty());
-    let (status, body, ctype) = match (method, safe, std::fs::read(&file)) {
-        ("GET" | "HEAD", true, Ok(body)) => ("200 OK", body, content_type(&file)),
-        ("GET" | "HEAD", _, _) => ("404 Not Found", b"not found\n".to_vec(), "text/plain"),
+    let (status, body, ctype) = match method {
+        "GET" | "HEAD" => match safe.then(|| read_published(dir, &file)) {
+            Some(Ok(body)) => ("200 OK", body, content_type(&file)),
+            _ => ("404 Not Found", b"not found\n".to_vec(), "text/plain"),
+        },
         _ => (
             "405 Method Not Allowed",
             b"GET only\n".to_vec(),
@@ -527,19 +548,75 @@ mod tests {
     }
 
     #[test]
-    fn artifact_lock_excludes_concurrent_handle_until_dropped() {
-        struct TempDirGuard(PathBuf);
-        impl Drop for TempDirGuard {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_dir_all(&self.0);
-            }
-        }
+    fn missing_optimizer_leaves_input_unchanged() {
+        let root = StagingDir::new(&std::env::temp_dir(), "glasnost-opt-test").unwrap();
+        let wasm = root.path().join("module.wasm");
+        std::fs::write(&wasm, b"original").unwrap();
+        run_wasm_opt(&wasm, Command::new(root.path().join("missing"))).unwrap();
+        assert_eq!(std::fs::read(wasm).unwrap(), b"original");
+        assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 1);
+    }
 
-        let dir = TempDirGuard(
-            std::env::temp_dir().join(format!("glasnost-xtask-lock-test-{}", std::process::id())),
-        );
-        let _ = std::fs::remove_dir_all(&dir.0);
-        let lock_path = dir.0.join("nested").join(BUILD_LOCK_NAME);
+    #[cfg(unix)]
+    #[test]
+    fn optimizer_replaces_input_only_with_successful_output_and_cleans_up() {
+        let root = StagingDir::new(&std::env::temp_dir(), "glasnost-opt-test").unwrap();
+        let wasm = root.path().join("module.wasm");
+        for (script, success) in [
+            (r#"printf optimized > "$out""#, true),
+            (r#"printf partial > "$out"; exit 1"#, false),
+            ("exit 0", false),
+        ] {
+            std::fs::write(&wasm, "original").unwrap();
+            let mut cmd = Command::new("sh");
+            // wasm-opt receives the output path as its final argument.
+            cmd.arg("-c")
+                .arg(format!("for out do :; done; {script}"))
+                .arg("wasm-opt");
+            assert_eq!(run_wasm_opt(&wasm, cmd).is_ok(), success, "{script}");
+            assert_eq!(
+                std::fs::read_to_string(&wasm).unwrap(),
+                if success { "optimized" } else { "original" }
+            );
+            assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 1);
+        }
+    }
+
+    #[test]
+    fn server_read_waits_for_replacement_between_renames() {
+        let root = StagingDir::new(&std::env::temp_dir(), "glasnost-read-test").unwrap();
+        let dest = root.path().join("site");
+        let stage = StagingDir::new(root.path(), "site-stage").unwrap();
+        std::fs::write(stage.path().join("index.html"), b"new").unwrap();
+        std::fs::create_dir(&dest).unwrap();
+        let held = ArtifactLock::acquire(&root.path().join(".site.lock")).unwrap();
+        std::fs::rename(&dest, root.path().join("backup")).unwrap();
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let dir = dest.clone();
+        let reader = std::thread::spawn(move || {
+            tx.send(read_published(&dir, &dir.join("index.html")))
+                .unwrap();
+        });
+        assert!(matches!(
+            rx.recv_timeout(std::time::Duration::from_millis(50)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        ));
+        std::fs::rename(stage.path(), &dest).unwrap();
+        drop(held);
+        let body = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap()
+            .unwrap();
+        assert_eq!(body, b"new");
+        reader.join().unwrap();
+    }
+
+    #[test]
+    fn artifact_lock_excludes_concurrent_handle_until_dropped() {
+        let dir = StagingDir::new(&std::env::temp_dir(), "glasnost-xtask-lock-test")
+            .expect("create lock test root");
+        let lock_path = dir.path().join("nested").join(BUILD_LOCK_NAME);
 
         let guard = ArtifactLock::acquire(&lock_path).expect("acquire lock");
         let contender = OpenOptions::new()
@@ -608,7 +685,7 @@ mod tests {
     }
 
     #[test]
-    fn staging_dir_is_unique_cleans_up_on_drop_and_publishes_atomically() {
+    fn staging_dir_is_unique_cleans_up_on_drop_and_serializes_replacement() {
         let root = StagingDir::new(&std::env::temp_dir(), "glasnost-xtask-stage-test")
             .expect("create test root");
 
@@ -629,14 +706,14 @@ mod tests {
         let dest = root.path().join("web");
         let b_path = b.path().to_path_buf();
         std::fs::write(b_path.join("old.txt"), b"v1").expect("write v1");
-        b.publish(&dest, &lock).expect("publish first build");
+        b.publish(&dest).expect("publish first build");
         assert!(!b_path.exists(), "staging dir should be moved into dest");
         assert_eq!(std::fs::read(dest.join("old.txt")).unwrap(), b"v1");
 
         let c = StagingDir::new(root.path(), "web-stage").expect("stage c");
         let c_path = c.path().to_path_buf();
         std::fs::write(c_path.join("new.txt"), b"v2").expect("write v2");
-        c.publish(&dest, &lock).expect("replace existing dest");
+        c.publish(&dest).expect("replace existing dest");
         assert!(!c_path.exists());
         assert!(
             !dest.join("old.txt").exists(),
@@ -659,13 +736,13 @@ mod tests {
         let d = StagingDir::new(root.path(), "web-stage").expect("stage d");
         let d_path = d.path().to_path_buf();
         std::fs::write(d_path.join("broken.txt"), b"nope").expect("write broken");
-        assert!(d.publish(&not_a_dir.join("child"), &lock).is_err());
+        assert!(d.publish(&not_a_dir.join("child")).is_err());
         assert!(!d_path.exists(), "failed publish should remove staging dir");
 
         // Rollback preserves dest if moving the new staging directory into place fails.
         let e = StagingDir::new(root.path(), "web-stage").expect("stage e");
         std::fs::remove_dir_all(e.path()).expect("simulate missing stage");
-        assert!(e.publish(&dest, &lock).is_err());
+        assert!(e.publish(&dest).is_err());
         assert_eq!(
             std::fs::read(dest.join("new.txt")).unwrap(),
             b"v2",
@@ -678,9 +755,8 @@ mod tests {
         std::fs::write(f.path().join("latest.txt"), b"v3").expect("write v3");
         let (tx, rx) = std::sync::mpsc::channel();
         let dest_clone = dest.clone();
-        let lock_clone = lock.clone();
         let publisher = std::thread::spawn(move || {
-            let res = f.publish(&dest_clone, &lock_clone);
+            let res = f.publish(&dest_clone);
             let _ = tx.send(res);
         });
         assert!(

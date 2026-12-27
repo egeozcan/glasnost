@@ -106,7 +106,7 @@ fn build(reuse_pack: bool) -> Result<PathBuf, String> {
     )?;
 
     let out = dist.join("site");
-    site_stage.publish(&out, &dist.join(".site.lock"))?;
+    site_stage.publish(&out)?;
     println!(
         "built {} (pack: {} MB to download)",
         workspace::rel(&out),
