@@ -471,23 +471,31 @@ impl Radar {
         self.blit(&buf, out);
     }
 
-    /// Copies the radar image's pixels into the RGBA map of [`SIZE`].
+    /// Copies the centred radar image into the opaque map of [`SIZE`].
     fn blit(&self, pixels: &[minimap::RadarColour], out: &mut [u8]) {
-        let (mw, mh) = SIZE;
-        for q in 0..self.img.height {
-            for p in 0..self.img.width {
-                let (x, y) = (self.img.left + p, self.img.top + q);
-                if !(0..mw).contains(&x) || !(0..mh).contains(&y) {
-                    continue;
-                }
-                let Some(c) = pixels.get((q * self.img.width + p) as usize) else {
-                    continue;
-                };
-                let at = ((y * mw + x) * 4) as usize;
-                for ch in 0..3 {
-                    // Back to 8 bits for the screen: the channel's high bits.
-                    out[at + ch] = (c[ch] << (8 - DISPLAY_BITS.0[ch])) as u8;
-                }
+        // spec: S-0410 F2. The image fits the map on both axes. Clip the
+        // destination once per row so the inner loop only converts colour.
+        let width = self.img.width as usize;
+        if width == 0 {
+            return;
+        }
+        let left = self.img.left as usize;
+        let (rgba, _) = out.as_chunks_mut::<4>();
+        let (rows, _) = rgba.as_chunks_mut::<{ SIZE.0 as usize }>();
+        let rows = rows
+            .iter_mut()
+            .skip(self.img.top as usize)
+            .take(self.img.height as usize);
+        let [red, green, blue] = DISPLAY_BITS.0;
+        for (src, row) in pixels.chunks(width).zip(rows) {
+            for (&[r, g, b], pixel) in src.iter().zip(&mut row[left..]) {
+                // spec: S-0410 Terms. Restore the channel's high bits.
+                *pixel = [
+                    (r << (8 - red)) as u8,
+                    (g << (8 - green)) as u8,
+                    (b << (8 - blue)) as u8,
+                    255,
+                ];
             }
         }
     }
@@ -1383,14 +1391,64 @@ mod watch_unit_tests {
     };
     use glasnost_sim::testkit;
 
+    // spec: S-0410 F2 and Terms. Keep an independent scalar conversion
+    // for the centred image, including its opaque black margins.
+    fn reference_blit(img: &Image, pixels: &[RadarColour]) -> Vec<u8> {
+        let mut out = [0, 0, 0, 255].repeat((SIZE.0 * SIZE.1) as usize);
+        for q in 0..img.height {
+            for p in 0..img.width {
+                let Some(c) = pixels.get((q * img.width + p) as usize) else {
+                    continue;
+                };
+                let at = (((img.top + q) * SIZE.0 + img.left + p) * 4) as usize;
+                for ch in 0..3 {
+                    out[at + ch] = (c[ch] << (8 - DISPLAY_BITS.0[ch])) as u8;
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn radar_blit_preserves_the_centred_image_and_black_margins() {
+        let w = testkit::game_with(&test_rules(false), 40, 2);
+        let mut r = coloured_radar(&w);
+        let (mw, mh) = SIZE;
+        let pixels: Vec<_> = (0..mw * mh)
+            .map(|i| minimap::radar_colour([i as u8, (i / 9) as u8, 173], DISPLAY_BITS))
+            .collect();
+        let mut out = Vec::new();
+        // spec: S-0410 F2. The shorter side can truncate to zero, or
+        // leave unequal margins when the difference is odd.
+        for (width, height) in [
+            (0, mh),
+            (1, mh),
+            (55, mh),
+            (mw, mh),
+            (mw, 71),
+            (mw, 1),
+            (mw, 0),
+        ] {
+            r.img.width = width;
+            r.img.height = height;
+            r.img.left = (mw - width) / 2;
+            r.img.top = (mh - height) / 2;
+            let n = (width * height) as usize;
+            for len in [n, n.saturating_sub(1), n / 3, 0, pixels.len()] {
+                Radar::reset_rgba(&mut out);
+                r.blit(&pixels[..len], &mut out);
+                assert!(
+                    out == reference_blit(&r.img, &pixels[..len]),
+                    "{width} × {height}, {len} pixels"
+                );
+            }
+        }
+    }
+
     /// Direct uncached reference implementation of watch radar composition
     /// using `minimap::listed` + `minimap::shown` + per-pixel `s.explored`/`s.clear`.
     fn reference_watch_rgba(r: &Radar, w: &World, sight: Option<&Sight>) -> Vec<u8> {
         let cells = minimap::pixel_cells(&r.grid, &r.img, w.rules().quirks.radar_pixel_cell_shift);
-        let mut out = vec![0u8; (SIZE.0 * SIZE.1 * 4) as usize];
-        for px in out.as_chunks_mut::<4>().0 {
-            px[3] = 255;
-        }
         let size = (r.img.width.max(0) * r.img.height.max(0)) as usize;
         let mut buf: Vec<RadarColour> = (0..size)
             .map(|i| {
@@ -1455,8 +1513,7 @@ mod watch_unit_tests {
                 buf[i] = rc;
             }
         }
-        r.blit(&buf, &mut out);
-        out
+        reference_blit(&r.img, &buf)
     }
 
     fn test_rules(shift: bool) -> glasnost_rules::schema::Ruleset {
