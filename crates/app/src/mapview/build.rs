@@ -380,7 +380,8 @@ fn with_upper<R>(name: &[u8], f: impl FnOnce(&[u8]) -> R) -> R {
 #[derive(Clone, Debug)]
 struct ShpHeads {
     canvas: (i32, i32),
-    frames: Vec<(i32, i32)>,
+    /// x, y, width and height in the sprite canvas.
+    frames: Vec<[u16; 4]>,
     images: Vec<Option<Option<u32>>>,
 }
 
@@ -1390,6 +1391,9 @@ pub struct Painter {
     // design: render (#148)
     target_line_image: Option<u32>,
     pixel_image: Option<u32>,
+    /// Padded world-pixel bounds for this live object pass only. A map
+    /// build or unbounded viewer always draws the full artwork.
+    pub(super) object_view: Option<[i64; 4]>,
     /// Sprite files' headers and decoded frames, by upper-case name (`None`
     /// for a missing or unreadable file). A file's bytes do not change
     /// during a game ([`Assets`] changes only when it is loaded, and for the
@@ -1528,7 +1532,10 @@ pub struct Painter {
     /// drawn from (design: render (#145)): a building drawn again from the
     /// same [`BuildingKey`] in the same [`BuildingContext`] takes it as it
     /// is.
-    buildings: BTreeMap<u32, (BuildingKey, LiveDrawn)>,
+    buildings: BTreeMap<u32, CachedBuilding>,
+    /// Monotonic stamp used to retain only buildings present in the latest
+    /// [`Painter::buildings_drawn_shared`] call without rebuilding the map.
+    building_stamp: u64,
     /// The painter's state the kept building drawings were made in.
     building_context: Option<BuildingContext>,
     /// The relights so far ([`Painter::relight`]): a relight changes the
@@ -1549,6 +1556,12 @@ pub struct Painter {
     owner_options: Option<Options>,
 }
 
+/// Whether a square of inclusive radius `r` misses the half-open view.
+fn outside([left, top, right, bottom]: [i64; 4], (x, y): (i32, i32), r: i32) -> bool {
+    let (x, y, r) = (i64::from(x), i64::from(y), i64::from(r));
+    x + r < left || x - r >= right || y + r < top || y - r >= bottom
+}
+
 /// What a voxel vehicle or aircraft type is drawn with whatever the object
 /// (design: render (#133)): each field is what [`Builder::vehicle_voxels`]
 /// read for every drawing before, read once.
@@ -1559,6 +1572,9 @@ struct VoxelType {
     /// The main body's frame count, `None` without a model (S-0105 claim
     /// 16).
     main_frames: Option<u32>,
+    /// Bounds of the settled main body in frame zero, indexed by its
+    /// 32-step heading. Avoid posing cached vehicles just to reject them.
+    settled_radius: [std::sync::OnceLock<Option<i32>>; 32],
     /// The alternative body's file and frame count, only for a vehicle type
     /// with the option and an alternative body file (S-0105 claim 12).
     alt: Option<(Vec<u8>, Option<u32>)>,
@@ -1602,6 +1618,13 @@ struct TurretParts {
 struct BuildingKey {
     building: LiveBuilding,
     level: i8,
+}
+
+/// One cached building entry in [`Painter::buildings`].
+struct CachedBuilding {
+    key: BuildingKey,
+    drawn: Arc<LiveDrawn>,
+    stamp: u64,
 }
 
 /// The painter's state a live building's drawing reads (design: render
@@ -1719,7 +1742,7 @@ pub struct AnimDraw {
     /// ground light of that object's cell sampled at creation: a
     /// paratrooper's parachute is drawn with its carrier's house-colour unit
     /// palette (S-0522 claim 18, S-0103 claim 8 row 3).
-    pub carrier: Option<(Vec<u8>, i32)>,
+    pub carrier: Option<(Arc<[u8]>, i32)>,
     /// The import type whose named palette it takes with its carrier's
     /// colour, when it is that object's own animation: a vehicle's deploy
     /// or undeploy animation, a parachute's carried object (S-0103 claim
@@ -1763,7 +1786,7 @@ pub enum ProjectilePalette {
     Anim,
     /// The 53-shade house-colour palette of the house of this name (the
     /// firer's-palette flag).
-    House(Vec<u8>),
+    House(Arc<[u8]>),
     /// The general palette.
     General,
 }
@@ -1803,7 +1826,7 @@ pub struct PieceDraw {
     /// The net count of its flying turns (S-0317 claim 22, F10).
     pub turns: i32,
     /// The name of the piece's house; empty without one.
-    pub owner: Vec<u8>,
+    pub owner: Arc<[u8]>,
     /// The ground height *f* at its position (S-0317 claim 27; 0 off the
     /// legal map, claim 20).
     pub ground: i32,
@@ -2072,12 +2095,28 @@ impl<'a> Builder<'a> {
 
     /// An image of a sprite file's frame, decoded once, with its frame
     /// rectangle's offset on the canvas and the canvas size.
-    fn sprite_frame(&mut self, file: &[u8], frame: usize) -> Option<SpriteFrame> {
+    fn sprite_frame(
+        &mut self,
+        file: &[u8],
+        frame: usize,
+        point: Option<(i32, i32)>,
+    ) -> Option<SpriteFrame> {
         let assets = self.assets;
         let scene = &mut self.built.scene;
+        let view = self.p.object_view;
         let heads = self.p.shp_heads(assets, file)?;
-        let offset = *heads.frames.get(frame)?;
+        let &[x, y, w, h] = heads.frames.get(frame)?;
+        let offset = (i32::from(x), i32::from(y));
         let canvas = heads.canvas;
+        // spec: S-0102 F6. Test the actual frame at its draw point.
+        // Parts of a composite have no independent placement here.
+        if let (Some([left, top, right, bottom]), Some((px, py))) = (view, point) {
+            let x = i64::from(px) + i64::from(offset.0 - canvas.0 / 2);
+            let y = i64::from(py) + i64::from(offset.1 - canvas.1 / 2);
+            if x >= right || y >= bottom || x + i64::from(w) <= left || y + i64::from(h) <= top {
+                return None;
+            }
+        }
         let id = match heads.images[frame] {
             Some(id) => id,
             None => {
@@ -2114,7 +2153,7 @@ impl<'a> Builder<'a> {
         provisional: bool,
         object: Option<u32>,
     ) -> Option<Item> {
-        let (image, (fx, fy), (cw, ch)) = self.sprite_frame(file, frame)?;
+        let (image, (fx, fy), (cw, ch)) = self.sprite_frame(file, frame, Some(p))?;
         Some(Item {
             image,
             // spec: S-0102 F6 (⌊W/2⌋ and ⌊H/2⌋: W and H are positive, so truncation is the floor)
@@ -3553,10 +3592,10 @@ impl<'a> Builder<'a> {
         let running = self.live_slots.take();
         let still = running.is_none();
         #[allow(clippy::type_complexity)]
-        let entries: Vec<(slots::SlotDef, usize, Option<(i32, i32, i32)>)> =
-            if let Some(list) = running {
-                list.into_iter()
-                    .map(|s| (s.def, s.idx, Some((s.frame, s.stage, s.end))))
+        let entries: Vec<(Arc<slots::SlotDef>, usize, Option<(i32, i32, i32)>)> =
+            if let Some(ref list) = running {
+                list.iter()
+                    .map(|s| (Arc::clone(&s.def), s.idx, Some((s.frame, s.stage, s.end))))
                     .collect()
             } else {
                 // spec: S-0108 claim 11 (placed during the set-up: idle and active-1 … active-4,
@@ -3572,10 +3611,11 @@ impl<'a> Builder<'a> {
                         }
                         // Unknown names start nothing here (S-0108 claim 11 leaves them unmeasured).
                         let a = find_type(self.import, Kind::Animations, &name)?;
-                        Some((def, a, None))
+                        Some((Arc::new(def), a, None))
                     })
                     .collect()
             };
+        self.live_slots = running;
         let mut any = false;
         for (def, a, at) in entries {
             let Some(art) = self.type_art((Kind::Animations, a)) else {
@@ -3944,6 +3984,19 @@ impl<'a> Builder<'a> {
             heading: psi,
             pitch: e,
         };
+        // spec: S-0306 claim 30. A projectile has no other voxel parts
+        // or shadow. Do not populate the image cache for a rejected pose.
+        if let Some(view) = self.p.object_view
+            && outside(view, point, 0)
+            && self
+                .image_cache(Kind::Projectiles, d.idx, None)
+                .is_none_or(|c| c.get(&key).is_none())
+            && let Some(model) = self.voxel_model(&file)
+            && let Some(r) = model.draw_radius(0, &voxel::projectile_body(psi, e, &q))
+            && outside(view, point, r)
+        {
+            return Vec::new();
+        }
         let part = self.cached_part(Kind::Projectiles, d.idx, key, |b| {
             let model = b.voxel_model(&file)?;
             let mode = model.sections.first()?.normal_mode;
@@ -4027,6 +4080,17 @@ impl<'a> Builder<'a> {
         else {
             return Vec::new();
         };
+        let (x, y, z) = d.pos;
+        let f = d.ground;
+        // spec: S-0317 claim 27 (in a high-bridge cell with the piece at least f + 416 high, lifted by L(f + 417), the depth from f + 416)
+        let (lift, hs) = if d.bridge && z >= f + 416 {
+            (f + 417, f + 416)
+        } else {
+            (f, f)
+        };
+        // spec: S-0317 claim 27 (the ground projection of (x, y) lifted once by L(f))
+        let shadow_point = project_lifted(x, y, lift);
+        let body_point = project_lifted(x, y, z);
         let key: PieceKey = (d.idx, d.axis, d.spin, d.turns);
         let images = match self.p.pieces.current(d.id, &key) {
             Some(i) => i.clone(),
@@ -4034,14 +4098,6 @@ impl<'a> Builder<'a> {
                 // spec: S-0317 claim 22 and F10 (the turn about the axis by the spin rate times the net turn count; no view transform; a zero axis: no spin, F5)
                 let angle = f64::from_bits(d.spin) * f64::from(d.turns);
                 let r = voxel::piece_rotation(d.axis, angle).unwrap_or(voxel::Mat34::IDENTITY);
-                // spec: S-0317 claim 24 (the normal table of the first section's normal mode, S-0105 claim 18's quirks.voxel_light_first_section_mode; off, the drawn section's)
-                let mode = if q.voxel_light_first_section_mode {
-                    model.sections.first().map_or(0, |s| s.normal_mode)
-                } else {
-                    section.normal_mode
-                };
-                // spec: S-0317 claim 24 (S-0306 F16's one diffuse term with L′ = Rᵀ L, no specular term)
-                let shades = voxel::projectile_shade_table(&r, mode, &q);
                 // spec: S-0317 claim 23 (the section drawn with claim 22's transform only, no motion-file transform)
                 // design: render (#140) (the one-section model made once per type and shared)
                 let one = match self.p.piece_models.get(&d.idx) {
@@ -4056,6 +4112,25 @@ impl<'a> Builder<'a> {
                         m
                     }
                 };
+                // spec: S-0317 claims 23 and 27. The same rotation
+                // bounds the body and its z = 0 footprint.
+                if let Some(view) = self.p.object_view
+                    && outside(view, body_point, 0)
+                    && outside(view, shadow_point, 0)
+                    && let Some(radius) = one.draw_radius(0, &r)
+                    && outside(view, body_point, radius)
+                    && outside(view, shadow_point, radius)
+                {
+                    return Vec::new();
+                }
+                // spec: S-0317 claim 24 (the normal table of the first section's normal mode, S-0105 claim 18's quirks.voxel_light_first_section_mode; off, the drawn section's)
+                let mode = if q.voxel_light_first_section_mode {
+                    model.sections.first().map_or(0, |s| s.normal_mode)
+                } else {
+                    section.normal_mode
+                };
+                // spec: S-0317 claim 24 (S-0306 F16's one diffuse term with L′ = Rᵀ L, no specular term)
+                let shades = voxel::projectile_shade_table(&r, mode, &q);
                 let vpl = self.vpl();
                 let body = voxel::draw_model_shaded(&one, 0, &r, vpl.as_deref(), &shades, &q);
                 let body = self.limit_checked(file, "piece", "its orientation", body);
@@ -4073,21 +4148,12 @@ impl<'a> Builder<'a> {
                     .clone()
             }
         };
-        let (x, y, z) = d.pos;
         // spec: S-0317 Terms (the cell of a position: (trunc(x / 256), trunc(y / 256)))
         let cell = CellXY::new(x / 256, y / 256);
         let mut items = Vec::new();
         // spec: S-0317 claim 27 (the shadow before the body)
         if let Some(part) = images.shadow.placed {
-            let f = d.ground;
-            // spec: S-0317 claim 27 (in a high-bridge cell with the piece at least f + 416 high, lifted by L(f + 417), the depth from f + 416)
-            let (lift, hs) = if d.bridge && z >= f + 416 {
-                (f + 417, f + 416)
-            } else {
-                (f, f)
-            };
-            // spec: S-0317 claim 27 (the ground projection of (x, y) lifted once by L(f))
-            let point = project_lifted(x, y, lift);
+            let point = shadow_point;
             items.push(Item {
                 image: part.0,
                 x: point.0 + part.1[0],
@@ -4147,7 +4213,7 @@ impl<'a> Builder<'a> {
                 Paint::Lit(row)
             };
             // spec: S-0317 claim 26 (around the ground projection of the position lifted once by L(z))
-            let point = project_lifted(x, y, z);
+            let point = body_point;
             items.push(Item {
                 image: part.0,
                 x: point.0 + part.1[0],
@@ -4337,6 +4403,11 @@ impl<'a> Builder<'a> {
     /// colour at the screen pixel of its position, a flat depth reader with
     /// bias −50 − L(z).
     fn pixel_particle(&mut self, rgb: [u8; 3], pos: (i32, i32, i32)) -> Vec<Item> {
+        // spec: S-0616 claim 28, S-0101 F1 (the screen pixel of its position with its height lift)
+        let (x, y) = project_lifted(pos.0, pos.1, pos.2);
+        if self.p.object_view.is_some_and(|v| outside(v, (x, y), 0)) {
+            return Vec::new();
+        }
         let image = match self.p.pixel_image {
             Some(i) => i,
             None => {
@@ -4347,8 +4418,6 @@ impl<'a> Builder<'a> {
                 i
             }
         };
-        // spec: S-0616 claim 28, S-0101 F1 (the screen pixel of its position with its height lift)
-        let (x, y) = project_lifted(pos.0, pos.1, pos.2);
         let lz = height_lift(pos.2);
         vec![Item {
             image,
@@ -4746,7 +4815,7 @@ impl<'a> Builder<'a> {
         let m = Mobile {
             kind,
             idx: i,
-            owner: p.owner.clone(),
+            owner: Arc::from(p.owner.as_slice()),
             pos: (x, y, z),
             body: facing,
             // spec: S-0009 claim 39 (a vehicle's or aircraft's turret starts at its body facing)
@@ -5265,7 +5334,7 @@ impl<'a> Builder<'a> {
             }
             // A sprite frame as a part placed relative to the draw point (S-0102 F6).
             let sprite_part = |b: &mut Self, f: usize| {
-                b.sprite_frame(sprite, f)
+                b.sprite_frame(sprite, f, None)
                     .map(|(id, (fx, fy), (cw, ch))| (id, [-cw / 2 + fx, -ch / 2 + fy]))
             };
             let body_part = sprite_part(self, frame);
@@ -5834,6 +5903,7 @@ impl<'a> Builder<'a> {
             main_file,
             main_model,
             main_frames,
+            settled_radius: Default::default(),
             alt,
             offset,
             depth_buffered,
@@ -5900,7 +5970,7 @@ impl<'a> Builder<'a> {
         };
         // spec: S-0504 claim 16 (a sinking vehicle drawn as a voxel model draws no shadow, from the first drawn frame after sinking begins)
         let sinking = matches!(tilt, Tilt::Rocked { sinking: true, .. });
-        let pose = move || match tilt {
+        let make_pose = move || match tilt {
             Tilt::Plain => voxel::vehicle_parts(body_raw, turret_raw, offset, elevation, &q),
             // spec: S-0504 claim 16 and F5 (D for any rocking; T and B are built on it, S-0105 claim 8, so the turret and barrel lean with the body); a body that does not rock is drawn settled
             // design: F5 for the hovering and jumpjet locomotors too (S-0504 Open questions leave their order and lift open; theirs is drawn in the driving order, which matters now that rocking rolls a body); no clipping below a fixed row (also open)
@@ -5917,6 +5987,8 @@ impl<'a> Builder<'a> {
             // spec: S-0113 claim 20 (a crashing flying body at strictly positive signed height: V · Rz(θ_flight) · Rx(φ) · Ry(ψ′), whatever the size of its angles; the shadow on the heading alone); S-0105 claim 45
             Tilt::Tumbling { pitch, roll } => voxel::crashing_body_pose(heading, roll, pitch, &q),
         };
+        let drawing = std::cell::OnceCell::new();
+        let pose = || drawing.get_or_init(make_pose);
         // spec: S-0105 claim 26 and S-0106 claim 13 (a rocking body, turret and barrel are drawn fresh: kept apart under their exact angles)
         let list = match tilt {
             // spec: S-0113 claim 20 (a crashing body at positive height is drawn fresh, never reused, with the rotations of S-0105 F1): the drawn transform depends on ψ′ and φ only through their F1 table steps, so the images are kept apart under those steps, as a rocket's fresh pitch is (S-0105 claim 41); the pixels are a fresh draw's
@@ -5931,10 +6003,6 @@ impl<'a> Builder<'a> {
             } => Some(Pose::Rocket(step)),
             _ => rocking.map(|r| Pose::Rocked(r.pitch.to_bits(), r.roll.to_bits())),
         };
-        if list.is_some() {
-            // design: render (#104): the pose's images are used in this redraw
-            self.image_cache_mut(kind, idx, list);
-        }
         let object = m.object;
         // spec: S-0105 claim 40 (an aircraft's shadow draw point is the projection of its horizontal
         // position at the terrain surface height there, 60 pixels higher over a qualifying high
@@ -5954,6 +6022,48 @@ impl<'a> Builder<'a> {
         let mut items = Vec::new();
         // spec: S-0105 claims 29 to 31 (the main body's shadow section in frame 0; skipped with the no-shadow option); S-0504 claim 16 (none while sinking)
         let shadow = t.shadow.filter(|_| !sinking);
+        // spec: S-0105 claim 16 (f_b = ν mod F_body, ν the walk-animation counter: the view's walk
+        // counter of S-0102 claim 22, design Q-2176; a body without a motion file has one frame)
+        let body_frame = body_frames.map_or(0, |n| voxel::body_frame(m.walk.counter, n));
+        // spec: S-0105 claims 12, 26, 29 and 40. Reject only a complete
+        // main-body drawing. Turrets and alternative bodies may have
+        // independent geometry. The shadow has its own point and frame.
+        // Do this before the caches so an invisible pose never becomes a
+        // cached missing image.
+        let settled = body_frame == 0
+            && rocking.is_none()
+            && matches!(tilt, Tilt::Plain | Tilt::Rocked { .. });
+        if let Some(view) = self.p.object_view
+            && t.turret.is_none()
+            && !alt_drawn
+            && outside(view, point, 0)
+            && (shadow.is_none() || outside(view, shadow_point, 0))
+            && let Some(model) = &t.main_model
+            && let Some(radius) = (if settled {
+                // spec: S-0105 claims 3, 26, 29 and 30. The heading
+                // determines both transforms on flat ground.
+                *t.settled_radius[usize::from(voxel::facing32(body_raw))]
+                    .get_or_init(|| model.draw_radius(0, &pose().body))
+            } else {
+                model.draw_radius(body_frame, &pose().body)
+            })
+            && outside(view, point, radius)
+            && shadow.is_none_or(|_| {
+                if settled || (body_frame == 0 && pose().body == pose().shadow) {
+                    outside(view, shadow_point, radius)
+                } else {
+                    model
+                        .draw_radius(0, &pose().shadow)
+                        .is_some_and(|r| outside(view, shadow_point, r))
+                }
+            })
+        {
+            return items;
+        }
+        if list.is_some() {
+            // design: render (#104): the pose's images are used in this redraw
+            self.image_cache_mut(kind, idx, list);
+        }
         // spec: S-0105 claim 31 (shadow key: ramp, 32-step body facing; bodies stand on flat ground), claims 41 and 42 (the 32-step flight drawing heading for a flying-locomotor aircraft, no pitch or bank class)
         let shadow_key = voxel::shadow_key(voxel::RAMP_FLAT, heading);
         let shadow_model = &t.main_model;
@@ -5994,9 +6104,6 @@ impl<'a> Builder<'a> {
             ));
         }
         let mut placed = Vec::new();
-        // spec: S-0105 claim 16 (f_b = ν mod F_body, ν the walk-animation counter: the view's walk
-        // counter of S-0102 claim 22, design Q-2176; a body without a motion file has one frame)
-        let body_frame = body_frames.map_or(0, |n| voxel::body_frame(m.walk.counter, n));
         // spec: S-0105 claim 26 (body key; flat ground, the alternative-model state as drawn:
         // claim 12's alternative body while no spawned aircraft is docked)
         // spec: S-0105 claims 26, 41, 42 (a rocket body's key: heading, frame and pitch class; a flying body's: flight drawing heading, frame, pitch presence and bank state; neither has a ramp state)
@@ -6250,18 +6357,6 @@ fn add_part_image(scene: &mut Scene, img: &voxel::PartImage) -> Option<PlacedPar
     Some((id, [img.offset[0] as i32, img.offset[1] as i32]))
 }
 
-/// A scene image placed as a voxel part, back as a part image.
-fn placed_image(scene: &Scene, (id, offset): PlacedPart) -> voxel::PartImage {
-    let image = &scene.images[id as usize];
-    voxel::PartImage {
-        width: image.width(),
-        height: image.height(),
-        pixels: image.pixels().to_vec(),
-        offset: [i64::from(offset[0]), i64::from(offset[1])],
-        copy_size: [i64::from(image.width()), i64::from(image.height())],
-    }
-}
-
 /// A voxel vehicle's shadow draw point (S-0105 claim 44): the body's draw
 /// point *B* (`point`, with any locomotor draw shift) moved down by the
 /// lift of `above`, its signed height above the surface in leptons (the
@@ -6351,19 +6446,26 @@ fn vehicle_shadow(
     }
     let mut img = unmasked.clone();
     // spec: S-0105 claim 39 (at the same screen position: the parts placed relative to the shadow's draw point)
-    let images: Vec<voxel::PartImage> = parts
-        .iter()
-        .map(|&p| {
-            let mut i = placed_image(scene, p);
-            i.offset = [
-                i.offset[0] + i64::from(shift.0),
-                i.offset[1] + i64::from(shift.1),
-            ];
-            i
-        })
-        .collect();
-    let refs: Vec<&voxel::PartImage> = images.iter().collect();
-    voxel::exclude_own_image(&mut img, &refs);
+    let mut slices = [voxel::PartImageSlice {
+        width: 0,
+        height: 0,
+        pixels: &[],
+        offset: [0, 0],
+    }; MAX_PARTS];
+    let n_parts = parts.len();
+    for (slot, &(id, offset)) in slices[..n_parts].iter_mut().zip(parts) {
+        let image = &scene.images[id as usize];
+        *slot = voxel::PartImageSlice {
+            width: image.width(),
+            height: image.height(),
+            pixels: image.pixels(),
+            offset: [
+                i64::from(offset[0]) + i64::from(shift.0),
+                i64::from(offset[1]) + i64::from(shift.1),
+            ],
+        };
+    }
+    voxel::exclude_own_image_slices(&mut img, &slices[..n_parts]);
     // design: render (#106): an exclusion that changes no pixel is the footprint as it is
     if img.pixels == unmasked.pixels {
         cutouts.insert(ids, (Cut::AsIs, now));
@@ -6445,7 +6547,7 @@ pub struct Mobile {
     /// Registration index in the import.
     pub idx: usize,
     /// Owner's house name (for the house colour, S-0103 claim 10).
-    pub owner: Vec<u8>,
+    pub owner: Arc<[u8]>,
     /// Position in leptons (x, y, z; S-0204 claim 1).
     pub pos: (i32, i32, i32),
     /// Body facing (S-0206).
@@ -6792,7 +6894,7 @@ impl Painter {
                     frames: shp
                         .frames
                         .iter()
-                        .map(|f| (i32::from(f.x), i32::from(f.y)))
+                        .map(|f| [f.x, f.y, f.width, f.height])
                         .collect(),
                     images: vec![None; shp.frames.len()],
                 });
@@ -6811,6 +6913,7 @@ impl Painter {
             rows: Rows::default(),
             target_line_image: None,
             pixel_image: None,
+            object_view: None,
             shps: BTreeMap::new(),
             anim_types: BTreeMap::new(),
             voxels: BTreeMap::new(),
@@ -6846,6 +6949,7 @@ impl Painter {
             named_files: BTreeMap::new(),
             named: Vec::new(),
             buildings: BTreeMap::new(),
+            building_stamp: 0,
             building_context: None,
             relights: 0,
             voxel_types: BTreeMap::new(),
@@ -7398,6 +7502,18 @@ impl Painter {
         scene: &mut Scene,
         mobiles: &[Mobile],
     ) -> (Vec<GroundEntry>, BTreeSet<String>) {
+        let view = self.object_view;
+        self.mobiles_in_view(inputs, scene, mobiles.iter().map(|m| (m, view)))
+    }
+
+    /// Like [`Painter::mobiles`], with individual bounds so a line
+    /// crossing the view can keep its own firer's drawing (S-0301 claim 24).
+    pub(super) fn mobiles_in_view<'a>(
+        &mut self,
+        inputs: &Inputs,
+        scene: &mut Scene,
+        mobiles: impl Iterator<Item = (&'a Mobile, Option<[i64; 4]>)>,
+    ) -> (Vec<GroundEntry>, BTreeSet<String>) {
         let mut b = Builder {
             map: inputs.map,
             rules: inputs.rules,
@@ -7421,7 +7537,14 @@ impl Painter {
             live_slots: None,
             owners_checked: false,
         };
-        let entries = mobiles.iter().map(|m| b.mobile(m)).collect();
+        let previous = b.p.object_view;
+        let entries = mobiles
+            .map(|(m, view)| {
+                b.p.object_view = view;
+                b.mobile(m)
+            })
+            .collect();
+        b.p.object_view = previous;
         *self = b.p;
         *scene = b.built.scene;
         (entries, b.built.notes)
@@ -7632,6 +7755,7 @@ impl Painter {
     /// of the redraw just ended name only images it used, none released
     /// here.
     pub fn end_redraw(&mut self, scene: &mut Scene) {
+        self.object_view = None;
         let Painter {
             rocked,
             footprints,
@@ -7822,6 +7946,20 @@ impl Painter {
         scene: &mut Scene,
         list: &[LiveBuilding],
     ) -> (Vec<LiveDrawn>, BTreeSet<String>) {
+        let (shared, notes) = self.buildings_drawn_shared(inputs, scene, list.to_vec());
+        let out = shared.into_iter().map(|d| (*d).clone()).collect();
+        (out, notes)
+    }
+
+    /// Zero-clone shared variant of [`Painter::buildings_drawn`]: takes
+    /// owned [`LiveBuilding`] values and returns `Arc<LiveDrawn>` handles so
+    /// cache hits avoid cloning both `LiveBuilding` and `LiveDrawn`.
+    pub fn buildings_drawn_shared(
+        &mut self,
+        inputs: &Inputs,
+        scene: &mut Scene,
+        list: Vec<LiveBuilding>,
+    ) -> (Vec<Arc<LiveDrawn>>, BTreeSet<String>) {
         let unchanged = self.building_context.as_ref().is_some_and(|c| {
             c.effect_tint == self.effect_tint
                 && c.view_quirks == self.view_quirks
@@ -7839,8 +7977,9 @@ impl Painter {
                 relights: self.relights,
             });
         }
+        self.building_stamp = self.building_stamp.wrapping_add(1);
+        let stamp = self.building_stamp;
         let mut cache = std::mem::take(&mut self.buildings);
-        let mut kept = BTreeMap::new();
         let mut b = Builder {
             map: inputs.map,
             rules: inputs.rules,
@@ -7864,8 +8003,8 @@ impl Painter {
             live_slots: None,
             owners_checked: false,
         };
-        let mut out = Vec::new();
-        for d in list {
+        let mut out = Vec::with_capacity(list.len());
+        for mut d in list {
             let level = inputs
                 .cells
                 .and_then(|g| g.get(d.cell))
@@ -7873,21 +8012,26 @@ impl Painter {
                 .map_or(0, |c| c.level);
             // design: render (#145): the same building in the same state draws as last time
             // (its condition follows from its health and the game's rules, fixed for the game)
-            if let Some((key, drawn)) = cache.remove(&d.object)
-                && key.building == *d
-                && key.level == level
+            if let Some(entry) = cache.get_mut(&d.object)
+                && entry.key.building == d
+                && entry.key.level == level
             {
-                out.push(drawn.clone());
-                kept.insert(d.object, (key, drawn));
+                entry.stamp = stamp;
+                out.push(Arc::clone(&entry.drawn));
                 continue;
             }
-            let key = BuildingKey {
-                building: d.clone(),
-                level,
-            };
+            let object = d.object;
             let Some(art) = b.type_art((Kind::Buildings, d.idx)) else {
-                out.push(LiveDrawn::default());
-                kept.insert(d.object, (key, LiveDrawn::default()));
+                let drawn = Arc::new(LiveDrawn::default());
+                out.push(Arc::clone(&drawn));
+                cache.insert(
+                    object,
+                    CachedBuilding {
+                        key: BuildingKey { building: d, level },
+                        drawn,
+                        stamp,
+                    },
+                );
                 continue;
             };
             let condition = match inputs.rules {
@@ -7895,7 +8039,8 @@ impl Painter {
                 None => (false, false),
             };
             let mut ground = Vec::new();
-            b.live_slots = Some(d.slots.clone());
+            // Lend `d.slots` to `Builder` without cloning the `Vec<LiveSlot>`.
+            b.live_slots = Some(std::mem::take(&mut d.slots));
             let items = b.building_items(
                 d.idx,
                 art,
@@ -7906,7 +8051,7 @@ impl Painter {
                 d.occupied,
                 d.facing,
                 d.anim,
-                d.object,
+                object,
                 d.unloading,
                 d.gate_door,
                 super::protection::BuildingLook {
@@ -7916,18 +8061,27 @@ impl Painter {
                 d.buildup,
                 &mut ground,
             );
+            d.slots = b.live_slots.take().unwrap_or_default();
             // spec: S-0102 claims 5, 6 and 17 (the parts and slot animations keep their own sort keys and layers)
-            let drawn = LiveDrawn {
+            let drawn = Arc::new(LiveDrawn {
                 items,
                 ground,
                 layered: std::mem::take(&mut b.built.layered),
-            };
-            out.push(drawn.clone());
-            kept.insert(d.object, (key, drawn));
+            });
+            out.push(Arc::clone(&drawn));
+            cache.insert(
+                object,
+                CachedBuilding {
+                    key: BuildingKey { building: d, level },
+                    drawn,
+                    stamp,
+                },
+            );
         }
+        cache.retain(|_, v| v.stamp == stamp);
         *self = b.p;
         *scene = b.built.scene;
-        self.buildings = kept;
+        self.buildings = cache;
         (out, b.built.notes)
     }
 }
@@ -7971,7 +8125,7 @@ pub struct LiveBuilding {
     /// Top-left foundation cell.
     pub cell: CellXY,
     /// Owner house name.
-    pub owner: Vec<u8>,
+    pub owner: Arc<[u8]>,
     /// Health and strength.
     pub health: (i32, i32),
     /// Turret facing.
@@ -8032,7 +8186,7 @@ pub struct LiveDrawn {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LiveSlot {
     /// Its slot's definition (displacement, depth adjustment, y-sort).
-    pub def: slots::SlotDef,
+    pub def: Arc<slots::SlotDef>,
     /// Its current type's import registration index.
     pub idx: usize,
     /// Image frame *a* + *k*.

@@ -399,6 +399,7 @@ fn a_full_atlas_grows_in_sync() {
         64,
     )
     .expect("scene uploads");
+    let _ = r.take_stats();
     let layers = r.atlas_use().layers;
     let mut added = Vec::new();
     for k in 0..48u32 {
@@ -415,6 +416,21 @@ fn a_full_atlas_grows_in_sync() {
         r.atlas_use().layers > layers,
         "the atlas grew from {layers} layers"
     );
+    let stats = r.take_stats();
+    println!(
+        "atlas growth {} writes, {} bytes",
+        stats.uploads, stats.upload_bytes
+    );
+    // Only the 48 new images cross the CPU/GPU boundary on copy-capable backends.
+    if matches!(
+        device.adapter_info().backend,
+        wgpu::Backend::Vulkan
+            | wgpu::Backend::Metal
+            | wgpu::Backend::Dx12
+            | wgpu::Backend::BrowserWebGpu
+    ) {
+        assert_eq!((stats.uploads, stats.upload_bytes), (48, 48 * 30 * 20));
+    }
     // The first and the last images added, and one between.
     for (n, &id) in [added[0], added[23], added[47]].iter().enumerate() {
         s.items.push(flat_item(id, 10 + 40 * n as i32, 45));
@@ -1804,4 +1820,609 @@ fn gpu_a_missing_shade_row_past_the_first_matches_cpu() {
         .filter(|(a, b)| a[..3] != b[..3])
         .count();
     assert_eq!(differing, 0);
+}
+
+#[test]
+fn set_alpha_rect_uploads_only_dirty_subrect_and_matches_cpu() {
+    use glasnost_render::compose::Shade;
+    let Some((device, queue)) = device() else {
+        return;
+    };
+    let mut s = scene();
+    for item in &mut s.items {
+        item.paint = match item.paint {
+            Paint::Diamond(_) => Paint::LitDiamond(Shade::new(0, 3, 1000)),
+            Paint::Row(_) => Paint::Lit(Shade::new(0, 3, 1000)),
+            p => p,
+        };
+    }
+    let mut r = MapRenderer::new(&device, &queue, &s, glasnost_render::map_gpu::COLOR_FORMAT)
+        .expect("scene uploads");
+    let size = (128u32, 72u32);
+    let view = View {
+        origin: (-7, 13),
+        size,
+        reference: DEPTH_REFERENCE,
+    };
+    let filter = Filter::default();
+    let q = ComposeQuirks::default();
+    let mut alpha = vec![127u8; (size.0 * size.1) as usize];
+    let (color, depth) = targets(&device, size, glasnost_render::map_gpu::COLOR_FORMAT);
+    let mut encoder = device.create_command_encoder(&Default::default());
+    r.render_lit_tagged(
+        &device,
+        &queue,
+        &mut encoder,
+        &color,
+        &depth.create_view(&Default::default()),
+        &s,
+        &view,
+        &filter,
+        &q,
+        Some((&alpha, Some(1))),
+    );
+    queue.submit([encoder.finish()]);
+    let _ = r.take_stats();
+
+    // Mutate a 24x16 sub-rectangle of alpha and upload only that sub-rect.
+    let rect = [17u32, 11u32, 24u32, 16u32];
+    for y in rect[1]..rect[1] + rect[3] {
+        for x in rect[0]..rect[0] + rect[2] {
+            alpha[(y * size.0 + x) as usize] = ((x * 7 + y * 13) % 256) as u8;
+        }
+    }
+    // Mismatched tag must be rejected without touching GPU state.
+    assert!(!r.set_alpha_rect(&queue, size, &alpha, rect, 999, 2));
+    assert!(r.set_alpha_rect(&queue, size, &alpha, rect, 1, 2));
+    let mut encoder = device.create_command_encoder(&Default::default());
+    r.render_lit_tagged(
+        &device,
+        &queue,
+        &mut encoder,
+        &color,
+        &depth.create_view(&Default::default()),
+        &s,
+        &view,
+        &filter,
+        &q,
+        Some((&alpha, Some(2))),
+    );
+    queue.submit([encoder.finish()]);
+    let st = r.take_stats();
+    assert_eq!(st.light_uploads, 1);
+    assert_eq!(st.upload_bytes, u64::from(rect[2] * rect[3]));
+    let cpu = s
+        .compose_lit(&view, &filter, &q, Some(alpha.clone()))
+        .to_rgba();
+    let gpu = read_texture(&device, &queue, &color, size.0, size.1);
+    let differing = cpu
+        .chunks(4)
+        .zip(gpu.chunks(4))
+        .filter(|(a, b)| a[..3] != b[..3])
+        .count();
+    assert_eq!(differing, 0);
+}
+
+#[test]
+fn translucent_same_role_coalesces_draws_and_copies_and_matches_cpu() {
+    use glasnost_render::compose::{Shade, Translucency};
+    let Some((device, queue)) = device() else {
+        return;
+    };
+    let mut s = Scene::default();
+    s.add_row(std::array::from_fn(|i| (i as u16).wrapping_mul(131) | 1));
+    s.add_row(std::array::from_fn(|i| (i as u16).wrapping_mul(257) | 3));
+    s.add_row(std::array::from_fn(|i| (i as u16).wrapping_mul(521) | 5));
+    let bg = s.add_image(image(128, 72, 1));
+    let puff = s.add_image(image(12, 12, 7));
+    s.items.push(flat_item(bg, 0, 0));
+    s.cell_pass_len = 1;
+    // Six non-overlapping nearby translucent items with the same role.
+    for k in 0..6i32 {
+        s.items.push(Item {
+            image: puff,
+            x: 8 + k * 14,
+            y: 20,
+            test: DepthTest::Reader,
+            depth: ItemDepth::Profile {
+                profile: Profile::Flat,
+                bias: -20,
+                companion: None,
+            },
+            paint: Paint::Translucent(Shade::new(1, 1, 1000), Translucency::Half),
+            group: Group::Effects,
+            provisional: false,
+            object: None,
+            stack: None,
+        });
+    }
+    let mut r = MapRenderer::new(&device, &queue, &s, glasnost_render::map_gpu::COLOR_FORMAT)
+        .expect("scene uploads");
+    let size = (128u32, 72u32);
+    let view = View {
+        origin: (0, 0),
+        size,
+        reference: DEPTH_REFERENCE,
+    };
+    let filter = Filter::default();
+    let q = ComposeQuirks::default();
+    let (color, depth) = targets(&device, size, glasnost_render::map_gpu::COLOR_FORMAT);
+    let _ = r.take_stats();
+    let mut encoder = device.create_command_encoder(&Default::default());
+    r.render_lit(
+        &device,
+        &queue,
+        &mut encoder,
+        &color,
+        &depth.create_view(&Default::default()),
+        &s,
+        &view,
+        &filter,
+        &q,
+        None,
+    );
+    queue.submit([encoder.finish()]);
+    let st = r.take_stats();
+    println!(
+        "translucent {} draws, {} copies, {} passes",
+        st.draws, st.copies, st.passes
+    );
+    assert_eq!(st.passes, 2, "one clear pass + one shared translucent pass");
+    assert_eq!(st.draws, 2, "bg draw + one coalesced translucent draw");
+    assert_eq!(st.copies, 1, "nearby copies coalesced within waste cap");
+    let cpu = s.compose_lit(&view, &filter, &q, None).to_rgba();
+    let gpu = read_texture(&device, &queue, &color, size.0, size.1);
+    let differing = cpu
+        .chunks(4)
+        .zip(gpu.chunks(4))
+        .filter(|(a, b)| a[..3] != b[..3])
+        .count();
+    assert_eq!(differing, 0);
+}
+
+#[test]
+fn cell_pass_prefix_cache_reuses_prefix_and_invalidates_on_paint_rev() {
+    let Some((device, queue)) = device() else {
+        return;
+    };
+    let mut s = Scene::default();
+    s.add_row(std::array::from_fn(|i| (i as u16).wrapping_mul(97) | 1));
+    s.add_row(std::array::from_fn(|i| (i as u16).wrapping_mul(311) | 7));
+    s.add_row(std::array::from_fn(|i| (i as u16).wrapping_mul(419) | 5));
+    let tile = s.add_image(image(16, 16, 3));
+    let unit = s.add_image(image(10, 10, 19));
+    for y in 0..4i32 {
+        for x in 0..4i32 {
+            s.items.push(flat_item(tile, x * 16, y * 16));
+        }
+    }
+    s.cell_pass_len = s.items.len();
+    let obj_idx = s.items.len();
+    s.items.push(Item {
+        image: unit,
+        x: 10,
+        y: 10,
+        test: DepthTest::Writer,
+        depth: ItemDepth::Profile {
+            profile: Profile::Flat,
+            bias: -10,
+            companion: None,
+        },
+        paint: Paint::Row(1),
+        group: Group::Vehicles,
+        provisional: false,
+        object: None,
+        stack: None,
+    });
+    let mut r = MapRenderer::new(&device, &queue, &s, glasnost_render::map_gpu::COLOR_FORMAT)
+        .expect("scene uploads");
+    let size = (64u32, 64u32);
+    let view = View {
+        origin: (0, 0),
+        size,
+        reference: DEPTH_REFERENCE,
+    };
+    let filter = Filter::default();
+    let q = ComposeQuirks::default();
+    let (color, depth) = targets(&device, size, glasnost_render::map_gpu::COLOR_FORMAT);
+
+    let run = |r: &mut MapRenderer, s: &Scene, what: &str| {
+        let _ = r.take_stats();
+        let mut encoder = device.create_command_encoder(&Default::default());
+        r.render_lit(
+            &device,
+            &queue,
+            &mut encoder,
+            &color,
+            &depth.create_view(&Default::default()),
+            s,
+            &view,
+            &filter,
+            &q,
+            None,
+        );
+        queue.submit([encoder.finish()]);
+        let st = r.take_stats();
+        let cpu = s.compose_lit(&view, &filter, &q, None).to_rgba();
+        let gpu = read_texture(&device, &queue, &color, size.0, size.1);
+        let differing = cpu
+            .chunks(4)
+            .zip(gpu.chunks(4))
+            .filter(|(a, b)| a[..3] != b[..3])
+            .count();
+        assert_eq!(differing, 0, "{what}");
+        st
+    };
+
+    let st1 = run(&mut r, &s, "first frame");
+    assert_eq!(st1.items, 17);
+    assert_eq!(st1.instances, 17);
+
+    // Move only the object-pass item: prefix cache hit preserves `items == 17`
+    // and uploads only the single moved object-pass instance (80 bytes).
+    s.items[obj_idx].x = 22;
+    let st2 = run(&mut r, &s, "prefix hit with moved object");
+    assert_eq!(r.cell_prefix_hits(), 1);
+    assert_eq!(st2.items, 17);
+    assert_eq!(st2.instances, 17);
+    assert_eq!(st2.uploads, 1);
+    assert_eq!(st2.upload_bytes, 80);
+
+    // Repaint cell pass in place and bump `cell_pass_paint_rev`.
+    s.items[0].paint = Paint::Row(1);
+    s.cell_pass_paint_rev += 1;
+    let st3 = run(&mut r, &s, "invalidated by cell_pass_paint_rev");
+    assert_eq!(r.cell_prefix_hits(), 1);
+    assert_eq!(st3.items, 17);
+    assert_eq!(st3.instances, 17);
+    assert_eq!(st3.uploads, 1);
+    assert_eq!(st3.upload_bytes, 17 * 80);
+
+    // Grow the object pass beyond the initial 1,024-instance capacity.
+    // The new buffer needs the terrain too, even on a prefix hit (S-0102 claim 1).
+    let extra = Item {
+        x: 42,
+        y: 42,
+        ..s.items[obj_idx]
+    };
+    s.items.resize(obj_idx + 1_025, extra);
+    let grown = run(&mut r, &s, "prefix hit with a new instance buffer");
+    assert_eq!(r.cell_prefix_hits(), 2);
+    assert_eq!(grown.items, s.items.len());
+    assert_eq!(grown.instances, s.items.len());
+    assert_eq!(grown.uploads, 1);
+    assert_eq!(grown.upload_bytes, 80 * grown.instances as u64);
+
+    // The new buffer now holds the prefix. Only the moved object needs a write.
+    s.items.truncate(obj_idx + 1);
+    s.items[obj_idx].x = 34;
+    let shrunk = run(&mut r, &s, "prefix hit after shrinking the object pass");
+    assert_eq!(r.cell_prefix_hits(), 3);
+    assert_eq!(shrunk.items, 17);
+    assert_eq!(shrunk.instances, 17);
+    assert_eq!(shrunk.uploads, 1);
+    assert_eq!(shrunk.upload_bytes, 80);
+}
+
+#[test]
+fn object_only_atlas_updates_keep_cell_pass_prefix_cache_hit() {
+    use glasnost_render::compose::SignedImage;
+    let Some((device, queue)) = device() else {
+        return;
+    };
+    let mut s = Scene::default();
+    s.add_row(std::array::from_fn(|i| (i as u16).wrapping_mul(97) | 1));
+    s.add_row(std::array::from_fn(|i| (i as u16).wrapping_mul(311) | 7));
+    s.add_row(std::array::from_fn(|i| (i as u16).wrapping_mul(419) | 5));
+    let tile = s.add_image(image(16, 16, 3));
+    let tile_depth = s.add_image(depth_image(16, 16));
+    let unit = s.add_image(image(10, 10, 19));
+    for y in 0..4i32 {
+        for x in 0..4i32 {
+            s.items.push(Item {
+                image: tile,
+                x: x * 16,
+                y: y * 16,
+                test: DepthTest::Tile,
+                depth: ItemDepth::Tile {
+                    depth: Some(tile_depth),
+                    reference_row: y * 16,
+                },
+                paint: Paint::Row(0),
+                group: Group::Tiles,
+                provisional: false,
+                object: None,
+                stack: None,
+            });
+        }
+    }
+    s.cell_pass_len = s.items.len();
+    s.items.push(Item {
+        image: unit,
+        x: 6,
+        y: 6,
+        test: DepthTest::Writer,
+        depth: ItemDepth::Profile {
+            profile: Profile::Flat,
+            bias: -10,
+            companion: None,
+        },
+        paint: Paint::Row(1),
+        group: Group::Vehicles,
+        provisional: false,
+        object: None,
+        stack: None,
+    });
+    let mut r = MapRenderer::new(&device, &queue, &s, glasnost_render::map_gpu::COLOR_FORMAT)
+        .expect("scene uploads");
+    let size = (64u32, 64u32);
+    let view = View {
+        origin: (0, 0),
+        size,
+        reference: DEPTH_REFERENCE,
+    };
+    let filter = Filter::default();
+    let q = ComposeQuirks::default();
+    let (color, depth) = targets(&device, size, glasnost_render::map_gpu::COLOR_FORMAT);
+
+    let render_and_check = |r: &mut MapRenderer, s: &Scene, what: &str| {
+        let _ = r.take_stats();
+        let mut encoder = device.create_command_encoder(&Default::default());
+        r.render_lit(
+            &device,
+            &queue,
+            &mut encoder,
+            &color,
+            &depth.create_view(&Default::default()),
+            s,
+            &view,
+            &filter,
+            &q,
+            None,
+        );
+        queue.submit([encoder.finish()]);
+        let st = r.take_stats();
+        let cpu = s.compose_lit(&view, &filter, &q, None).to_rgba();
+        let gpu = read_texture(&device, &queue, &color, size.0, size.1);
+        let differing = cpu
+            .chunks(4)
+            .zip(gpu.chunks(4))
+            .filter(|(a, b)| a[..3] != b[..3])
+            .count();
+        assert_eq!(differing, 0, "{what}");
+        st
+    };
+
+    // Frame 1: builds CellCull and CellPrefix.
+    let _ = render_and_check(&mut r, &s, "initial frame");
+    assert_eq!(r.cell_prefix_hits(), 0);
+
+    // Append a brand-new object-pass image, sync, and draw the new object.
+    let new_unit = s.add_image(image(12, 12, 55));
+    s.items.push(Item {
+        image: new_unit,
+        x: 34,
+        y: 24,
+        test: DepthTest::Writer,
+        depth: ItemDepth::Profile {
+            profile: Profile::Flat,
+            bias: -15,
+            companion: None,
+        },
+        paint: Paint::Row(2),
+        group: Group::Vehicles,
+        provisional: false,
+        object: None,
+        stack: None,
+    });
+    r.sync(&device, &queue, &s).expect("new object image fits");
+    let st_new = render_and_check(&mut r, &s, "after appending object-pass image");
+    assert_eq!(
+        r.cell_prefix_hits(),
+        1,
+        "appending an object-only image must keep the cell-pass prefix cache hit"
+    );
+    assert_eq!(st_new.items, 18);
+    assert_eq!(st_new.instances, 18);
+    assert_eq!(st_new.uploads, 1);
+    assert_eq!(st_new.upload_bytes, 80);
+
+    // Append a brand-new object-pass signed companion image and sync.
+    s.signed
+        .push(SignedImage::from_companion_bytes(12, 12, &[68; 144]));
+    s.items.push(Item {
+        image: new_unit,
+        x: 18,
+        y: 36,
+        test: DepthTest::Reader,
+        depth: ItemDepth::Profile {
+            profile: Profile::Upright,
+            bias: -25,
+            companion: Some((0, 18, 36)),
+        },
+        paint: Paint::Row(1),
+        group: Group::Buildings,
+        provisional: false,
+        object: None,
+        stack: None,
+    });
+    r.sync(&device, &queue, &s)
+        .expect("new signed companion fits");
+    let st_signed = render_and_check(&mut r, &s, "after appending object-pass signed companion");
+    assert_eq!(
+        r.cell_prefix_hits(),
+        2,
+        "appending an object-only signed companion must keep the cell-pass prefix cache hit"
+    );
+    assert_eq!(st_signed.uploads, 1);
+    assert_eq!(st_signed.upload_bytes, 80);
+
+    // Resize an object-pass image: cell-pass prefix stays hot.
+    assert!(s.resize_image(unit, image(14, 8, 91)));
+    r.sync(&device, &queue, &s)
+        .expect("resized object image fits");
+    let _ = render_and_check(&mut r, &s, "after resizing object-pass image");
+    assert_eq!(
+        r.cell_prefix_hits(),
+        3,
+        "resizing an object-only image must keep the cell-pass prefix cache hit"
+    );
+
+    // Resize the cell-pass tile depth image: MUST invalidate the cell-pass prefix.
+    assert!(s.resize_image(tile_depth, depth_image(12, 12)));
+    r.sync(&device, &queue, &s)
+        .expect("resized tile depth image fits");
+    let _ = render_and_check(&mut r, &s, "after resizing cell-pass tile depth image");
+    assert_eq!(
+        r.cell_prefix_hits(),
+        3,
+        "resizing a cell-pass tile depth image must invalidate the prefix"
+    );
+}
+
+#[test]
+fn set_alpha_rects_multi_rect_atomicity_and_untagged_fallback_match_cpu() {
+    use glasnost_render::compose::Shade;
+    let Some((device, queue)) = device() else {
+        return;
+    };
+    let mut s = scene();
+    for item in &mut s.items {
+        item.paint = match item.paint {
+            Paint::Diamond(_) => Paint::LitDiamond(Shade::new(0, 3, 1000)),
+            Paint::Row(_) => Paint::Lit(Shade::new(0, 3, 1000)),
+            p => p,
+        };
+    }
+    let mut r = MapRenderer::new(&device, &queue, &s, glasnost_render::map_gpu::COLOR_FORMAT)
+        .expect("scene uploads");
+    let size = (128u32, 72u32);
+    let view = View {
+        origin: (-7, 13),
+        size,
+        reference: DEPTH_REFERENCE,
+    };
+    let filter = Filter::default();
+    let q = ComposeQuirks::default();
+    let (color, depth) = targets(&device, size, glasnost_render::map_gpu::COLOR_FORMAT);
+
+    let render_tagged = |r: &mut MapRenderer, alpha: &[u8], tag: Option<u64>, what: &str| {
+        let mut encoder = device.create_command_encoder(&Default::default());
+        r.render_lit_tagged(
+            &device,
+            &queue,
+            &mut encoder,
+            &color,
+            &depth.create_view(&Default::default()),
+            &s,
+            &view,
+            &filter,
+            &q,
+            Some((alpha, tag)),
+        );
+        queue.submit([encoder.finish()]);
+        let st = r.take_stats();
+        let cpu = s
+            .compose_lit(&view, &filter, &q, Some(alpha.to_vec()))
+            .to_rgba();
+        let gpu = read_texture(&device, &queue, &color, size.0, size.1);
+        let differing = cpu
+            .chunks(4)
+            .zip(gpu.chunks(4))
+            .filter(|(a, b)| a[..3] != b[..3])
+            .count();
+        assert_eq!(differing, 0, "{what}");
+        st
+    };
+
+    // Initial full upload under tag 10.
+    let mut alpha = vec![127u8; (size.0 * size.1) as usize];
+    let _ = render_tagged(&mut r, &alpha, Some(10), "initial uniform alpha");
+
+    // Mutate three separated odd-width rectangles at non-zero origins.
+    let rects = [
+        [3u32, 5u32, 13u32, 9u32],
+        [41u32, 23u32, 19u32, 11u32],
+        [97u32, 51u32, 27u32, 15u32],
+    ];
+    for (idx, &[x0, y0, rw, rh]) in rects.iter().enumerate() {
+        for y in y0..y0 + rh {
+            for x in x0..x0 + rw {
+                alpha[(y * size.0 + x) as usize] =
+                    ((x * 11 + y * 17 + (idx as u32 + 1) * 53) % 256) as u8;
+            }
+        }
+    }
+    let with_empty = [rects[0], [5, 5, 0, 10], rects[1], rects[2]];
+    assert!(r.set_alpha_rects(&queue, size, &alpha, &with_empty, 10, 11));
+    let st = render_tagged(&mut r, &alpha, Some(11), "three odd-width dirty rects");
+    assert_eq!(st.light_uploads, 3);
+    assert_eq!(
+        st.upload_bytes,
+        13 * 9 + 19 * 11 + 27 * 15,
+        "only the three dirty sub-rectangles are uploaded"
+    );
+
+    // Atomicity check: two valid odd-width rects followed by one out-of-bounds rect
+    // must return false, perform 0 uploads, and leave texture & old tag 11 untouched.
+    let alpha_good = alpha.clone();
+    let mut alpha_next = alpha.clone();
+    let retry_rects = [[7u32, 40u32, 11u32, 7u32], [63u32, 7u32, 15u32, 13u32]];
+    for &[x0, y0, rw, rh] in &retry_rects {
+        for y in y0..y0 + rh {
+            for x in x0..x0 + rw {
+                alpha_next[(y * size.0 + x) as usize] = ((x * 23 + y * 29 + 7) % 256) as u8;
+            }
+        }
+    }
+    let invalid_batch = [retry_rects[0], retry_rects[1], [120, 60, 15, 5]];
+    assert!(
+        !r.set_alpha_rects(&queue, size, &alpha_next, &invalid_batch, 11, 12),
+        "out-of-bounds final rect must fail atomically"
+    );
+    let failed_st = r.take_stats();
+    assert_eq!(
+        (
+            failed_st.uploads,
+            failed_st.light_uploads,
+            failed_st.upload_bytes
+        ),
+        (0, 0, 0),
+        "failed set_alpha_rects must perform 0 uploads"
+    );
+    // Rendering with old tag 11 must still hit the cached tag and match alpha_good.
+    let st_old = render_tagged(
+        &mut r,
+        &alpha_good,
+        Some(11),
+        "old tag and texture untouched",
+    );
+    assert_eq!(st_old.light_uploads, 0);
+
+    // Retry with only the valid rectangles under the old tag 11.
+    assert!(r.set_alpha_rects(&queue, size, &alpha_next, &retry_rects, 11, 12));
+    let st_retry = render_tagged(&mut r, &alpha_next, Some(12), "valid retry under old tag");
+    assert_eq!(st_retry.light_uploads, 2);
+    assert_eq!(st_retry.upload_bytes, 11 * 7 + 15 * 13);
+
+    // Subsequent untagged render (tag = None) must upload cleanly (alpha_held was cleared)
+    // and match CPU, both for the same buffer and a new buffer.
+    let st_untagged_same = render_tagged(
+        &mut r,
+        &alpha_next,
+        None,
+        "untagged render after set_alpha_rects",
+    );
+    assert_eq!(st_untagged_same.light_uploads, 1);
+
+    let alpha_other: Vec<u8> = (0..(size.0 * size.1) as usize)
+        .map(|i| ((i * 19 + 43) % 256) as u8)
+        .collect();
+    let st_untagged_other =
+        render_tagged(&mut r, &alpha_other, None, "untagged render with new alpha");
+    assert_eq!(st_untagged_other.light_uploads, 1);
+
+    // Adopting a tag on matching untagged held alpha skips upload and matches CPU.
+    let st_retagged = render_tagged(&mut r, &alpha_other, Some(20), "re-tagged matching alpha");
+    assert_eq!(st_retagged.light_uploads, 0);
 }

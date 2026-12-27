@@ -1008,16 +1008,82 @@ fn lost_under_us(reason: wgpu::DeviceLostReason) -> bool {
 }
 
 /// Light-alpha values kept between frames, with what they came from.
+#[derive(Default)]
 struct LightKept {
+    input: crate::mapview::cover::ShroudKey,
     covers: Vec<glasnost_render::shroud::Cover>,
-    /// The light-glow images that met the view (S-0110 claim 11).
-    glows: Vec<crate::mapview::glow::Placed>,
-    origin: (i32, i32),
-    size: (u32, u32),
-    alpha: Vec<u8>,
-    /// The renderer's tag of these values: the same values while it holds
-    /// ([`MapRenderer::render_lit_tagged`], design: render (#119)).
-    tag: u64,
+    /// `None` if no piece or glow affects the starting value (S-0110 claim 5).
+    alpha: Option<Vec<u8>>,
+}
+
+impl LightKept {
+    /// Returns whether the previous frame's light still applies. A tag
+    /// identifies a single set of non-default values for this renderer.
+    fn update(
+        &mut self,
+        s: &Session,
+        view: &glasnost_render::scene::View,
+        tag: &mut u64,
+        renderer: &mut MapRenderer,
+        queue: &wgpu::Queue,
+    ) -> bool {
+        let state = s.shroud_state(view);
+        let same_art = s.refresh_light_art(&mut self.input);
+        if same_art && s.shroud_inputs_match(&mut self.input, &state) {
+            return true;
+        }
+
+        let covers = s.shroud_covers();
+        let glows = s.light_glows();
+        let old = self.input.state;
+        // The indices in the two lists have meaning only for the same
+        // artwork. New pixels invalidate even the overlap of a scrolled view.
+        let reusable = old.size == state.size && same_art;
+        let kept = if reusable
+            && old.origin == state.origin
+            && self.covers == covers
+            && self.input.glows == glows
+        {
+            true
+        } else if glows.is_empty() && s.loaded.covers.is_default_alpha(&covers) {
+            // spec: S-0110 claim 5. Panning over transparent or missing
+            // pieces needs neither a CPU buffer nor a new GPU upload.
+            let was_default = self.alpha.take().is_none();
+            // A change to or from the uncovered watch view still redraws
+            // the battlefield once (design: render #478).
+            was_default && self.covers.is_empty() == covers.is_empty()
+        } else {
+            let previous = (self.covers.as_slice(), self.input.glows.as_slice());
+            let next = (covers.as_slice(), glows.as_slice());
+            match self.alpha.take().filter(|_| reusable) {
+                Some(mut alpha) if old.origin == state.origin => {
+                    let dirty = s.light_alpha_updated(&mut alpha, previous, next);
+                    if !dirty.is_empty() {
+                        let prev_tag = *tag;
+                        *tag += 1;
+                        // If the renderer has lost the old tag, the full
+                        // tagged render below supplies the whole buffer.
+                        renderer.set_alpha_rects(queue, state.size, &alpha, &dirty, prev_tag, *tag);
+                    }
+                    self.alpha = Some(alpha);
+                    dirty.is_empty()
+                }
+                Some(alpha) => {
+                    self.alpha = Some(s.light_alpha_moved(alpha, old.origin, previous, next));
+                    *tag += 1;
+                    false
+                }
+                None => {
+                    self.alpha = Some(s.light_alpha_of(&covers, &glows));
+                    *tag += 1;
+                    false
+                }
+            }
+        };
+        s.update_shroud_inputs(&mut self.input, state, glows);
+        self.covers = covers;
+        kept
+    }
 }
 
 /// The client's frames on a device: the 2D batch, and the battlefield on
@@ -1282,41 +1348,9 @@ impl GpuDraw {
         let lap = || clock.map_or(0.0, |c| c());
         let lit = lap();
         self.laps.sync = lit - start;
-        let covers = s.shroud_covers();
-        let glows = s.light_glows();
-        let unlit = covers.is_empty() && glows.is_empty();
-        // design: render (#478): a view without covers or glows keeps its light (none) when the
-        // last drawn frame had none too, so an unchanged watched frame keeps its battlefield
-        let kept = if unlit {
-            m.light.is_none()
-        } else {
-            m.light.as_ref().is_some_and(|l| {
-                l.origin == v.origin && l.size == v.size && l.covers == covers && l.glows == glows
-            })
-        };
-        if unlit {
-            // spec: S-0110 claim 5 (the value is 127 before any cover or glow acts: with neither, 127 everywhere, which `None` draws)
-            // design: render (#118) (no view-sized buffer, compare or upload for a view without covers or glows, as in a watch game)
-            m.light = None;
-        } else if !kept {
-            // design: render (#118) (a view of the kept size moved: the kept values move with it and only the strips it uncovers are made)
-            let alpha = match m.light.take() {
-                Some(l) if l.size == v.size && l.origin != v.origin => {
-                    s.light_alpha_moved(l.alpha, l.origin, (&l.covers, &l.glows), (&covers, &glows))
-                }
-                _ => s.light_alpha_of(&covers, &glows),
-            };
-            m.light_tags += 1;
-            m.light = Some(LightKept {
-                covers,
-                glows,
-                origin: v.origin,
-                size: v.size,
-                alpha,
-                tag: m.light_tags,
-            });
-        }
-        let alpha = m.light.as_ref().map(|l| (l.alpha.as_slice(), Some(l.tag)));
+        let light = m.light.get_or_insert_with(LightKept::default);
+        let kept = light.update(s, &v, &mut m.light_tags, &mut m.renderer, queue);
+        let alpha = light.alpha.as_deref().map(|a| (a, Some(m.light_tags)));
         let drawn = lap();
         self.laps.light = drawn - lit;
         let stamp = s.scene_stamp();

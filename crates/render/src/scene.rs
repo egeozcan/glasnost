@@ -84,6 +84,25 @@ impl Group {
             Group::Status => "status extras",
         }
     }
+
+    /// Single-bit mask identifying this group (for O(1) [`Filter`] checks).
+    #[inline]
+    pub const fn bit(self) -> u16 {
+        match self {
+            Group::Tiles => 1 << 0,
+            Group::Overlays => 1 << 1,
+            Group::Smudges => 1 << 2,
+            Group::TerrainObjects => 1 << 3,
+            Group::Buildings => 1 << 4,
+            Group::Bibs => 1 << 5,
+            Group::Vehicles => 1 << 6,
+            Group::Infantry => 1 << 7,
+            Group::Aircraft => 1 << 8,
+            Group::Shadows => 1 << 9,
+            Group::Effects => 1 << 10,
+            Group::Status => 1 << 11,
+        }
+    }
 }
 
 /// An item's depth, in world rows.
@@ -203,6 +222,23 @@ pub struct View {
     pub reference: i32,
 }
 
+/// The bounding box of two view rectangles `[x, y, width, height]` and
+/// the number of pixels inside that box covered by neither rectangle.
+/// Backdrop copies and light uploads use the same merge cost. An edge
+/// outside the coordinate range cannot be merged.
+pub fn bounding_rect_with_waste(a: [u32; 4], b: [u32; 4]) -> Option<([u32; 4], u64)> {
+    let (ax, ay) = (a[0].checked_add(a[2])?, a[1].checked_add(a[3])?);
+    let (bx, by) = (b[0].checked_add(b[2])?, b[1].checked_add(b[3])?);
+    let (x, y) = (a[0].min(b[0]), a[1].min(b[1]));
+    let bounds = [x, y, ax.max(bx) - x, ay.max(by) - y];
+    let overlap = u64::from(ax.min(bx).saturating_sub(a[0].max(b[0])))
+        * u64::from(ay.min(by).saturating_sub(a[1].max(b[1])));
+    let area = |r: [u32; 4]| u64::from(r[2]) * u64::from(r[3]);
+    // Subtract the intersection first so even two full-size rectangles fit.
+    let covered = area(a) - overlap + area(b);
+    Some((bounds, area(bounds) - covered))
+}
+
 /// Which items to draw.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Filter {
@@ -222,6 +258,31 @@ impl Default for Filter {
 }
 
 impl Filter {
+    /// Bitmask of [`Self::groups`], computed once per frame so per-item
+    /// visibility checks are O(1) bit tests instead of `Vec::contains`.
+    #[inline]
+    pub fn group_mask(&self) -> u16 {
+        let mut mask = 0u16;
+        for &g in &self.groups {
+            mask |= g.bit();
+        }
+        mask
+    }
+
+    /// Whether `item` passes the filter using precomputed `mask`
+    /// ([`Self::group_mask`]).
+    #[inline]
+    pub fn shows_with_mask(&self, item: &Item, mask: u16) -> bool {
+        (self.provisional || !item.provisional) && (mask & item.group.bit()) != 0
+    }
+
+    /// Whether the spot group `g` passes the filter using precomputed `mask`
+    /// ([`Self::group_mask`]).
+    #[inline]
+    pub fn shows_spots_with_mask(&self, g: &SpotGroup, mask: u16) -> bool {
+        (self.provisional || !g.provisional) && (mask & g.group.bit()) != 0
+    }
+
     /// Whether `item` passes the filter.
     pub fn shows(&self, item: &Item) -> bool {
         (self.provisional || !item.provisional) && self.groups.contains(&item.group)
@@ -246,13 +307,23 @@ pub struct Scene {
     pub items: Vec<Item>,
     /// Number of leading items that belong to the cell pass.
     pub cell_pass_len: usize,
-    /// Changed by whoever moves, adds, removes or regroups a cell-pass
-    /// item, or gives one another image, so that a renderer can keep what it
-    /// found out about the cell pass while this, [`Scene::cell_pass_len`]
-    /// and the sizes of the cell pass's images stay as they are (design:
-    /// render (#113)). A rewrite of an image or of an item's paint needs no
-    /// change.
+    /// Changed by whoever moves, adds, removes, or changes the image or
+    /// stack of a cell-pass item, so that a renderer can keep its spatial
+    /// cull of the cell pass while this, [`Scene::cell_pass_len`] and the
+    /// sizes of the cell pass's images stay as they are (design: render
+    /// (#113)). In-place same-size image pixel rewrites need no change here;
+    /// in-place non-geometric attribute mutations (`paint`, `test`, `depth`,
+    /// `group`, `provisional`) keep the cull and instead increment
+    /// [`Scene::cell_pass_paint_rev`] (see [`Scene::cell_pass_items_mut`]).
     pub cell_pass_rev: u64,
+    /// MUST be incremented on any non-geometric cell-pass attribute mutation
+    /// (`paint`, `test`, `depth`, `group`, `provisional`) that keeps
+    /// geometry and spatial buckets unchanged (or alongside
+    /// [`Scene::cell_pass_rev`] when rebuilding the cell pass), so that a
+    /// renderer can keep its built cell-pass instance prefix while this,
+    /// [`Scene::cell_pass_rev`] and [`Scene::cell_pass_len`] stay unchanged.
+    /// Prefer [`Scene::cell_pass_items_mut`] to update this automatically.
+    pub cell_pass_paint_rev: u64,
     /// Single-pixel drawings placed between items ([`spots`]), sorted by
     /// [`SpotGroup::at`]; groups at the same place are drawn in list order.
     pub spots: Vec<SpotGroup>,
@@ -279,6 +350,18 @@ pub struct Scene {
 }
 
 impl Scene {
+    /// Mutable slice of the cell-pass items, incrementing
+    /// [`Self::cell_pass_paint_rev`] automatically so any non-geometric
+    /// attribute mutation (`paint`, `test`, `depth`, `group`, `provisional`)
+    /// invalidates cached cell-pass prefixes. Callers that change geometry,
+    /// item count, images, or stacks must also increment
+    /// [`Self::cell_pass_rev`].
+    pub fn cell_pass_items_mut(&mut self) -> &mut [Item] {
+        self.cell_pass_paint_rev = self.cell_pass_paint_rev.wrapping_add(1);
+        let len = self.cell_pass_len.min(self.items.len());
+        &mut self.items[..len]
+    }
+
     /// Adds an image and returns its index.
     pub fn add_image(&mut self, image: IndexedImage) -> u32 {
         self.images.push(image);
@@ -467,14 +550,15 @@ impl Scene {
         if let Some(a) = alpha {
             frame.set_light_alpha(a);
         }
+        let mask = filter.group_mask();
         let mut spots = self.spots.iter().peekable();
         for (n, item) in self.items.iter().enumerate() {
             while let Some(g) = spots.next_if(|g| g.at <= n) {
-                if filter.shows_spots(g) {
+                if filter.shows_spots_with_mask(g, mask) {
                     spots::apply(&mut frame, g, (ox, oy));
                 }
             }
-            if !filter.shows(item) {
+            if !filter.shows_with_mask(item, mask) {
                 continue;
             }
             // design: render (#127): only the copies that may meet the view
@@ -482,7 +566,7 @@ impl Scene {
                 let _ = self.draw_item(&mut frame, &item.copy(j), (ox, oy), quirks);
             }
         }
-        for g in spots.filter(|g| filter.shows_spots(g)) {
+        for g in spots.filter(|g| filter.shows_spots_with_mask(g, mask)) {
             spots::apply(&mut frame, g, (ox, oy));
         }
         frame
@@ -621,6 +705,18 @@ pub use compose::Profile as DepthProfile;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rectangle_waste_counts_an_intersection_once_even_at_maximum_size() {
+        let full = [0, 0, u32::MAX, u32::MAX];
+        assert_eq!(bounding_rect_with_waste(full, full), Some((full, 0)));
+        assert_eq!(
+            bounding_rect_with_waste([0, 0, 200, 200], [50, 50, 200, 200]),
+            Some(([0, 0, 250, 250], 5000))
+        );
+        assert_eq!(bounding_rect_with_waste(full, [u32::MAX, 0, 1, 1]), None);
+        assert_eq!(bounding_rect_with_waste([0, u32::MAX, 1, 1], full), None);
+    }
 
     /// design: perf (#549): the images and rows read by revision are those
     /// the per-index maps give as rewritten since, in index order, at every

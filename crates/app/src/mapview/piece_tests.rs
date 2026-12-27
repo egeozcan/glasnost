@@ -106,7 +106,7 @@ fn piece(id: u32, idx: usize, turns: i32) -> PieceDraw {
         axis: [3, -2, 5],
         spin: 0.25f64.to_bits(),
         turns,
-        owner: Vec::new(),
+        owner: std::sync::Arc::from(&[][..]),
         ground: 40,
         bridge: false,
         on_map: true,
@@ -117,6 +117,46 @@ fn bias(i: &Item) -> (DepthTest, Profile, i32) {
     match i.depth {
         ItemDepth::Profile { profile, bias, .. } => (i.test, profile, bias),
         _ => panic!("a profile item"),
+    }
+}
+
+/// spec: S-0317 claims 23 and 27. The shadow of a high spinning
+/// piece can enter the view long before the body.
+#[test]
+fn a_culled_piece_returns_when_only_its_shadow_is_visible() {
+    let (import, catalogue, assets, idx) = chunk_context();
+    let inputs = Inputs {
+        map: &testkit::empty_map(24),
+        import: &import,
+        catalogue: &catalogue,
+        palettes: &PaletteState::at_program_start(None, None, PaletteQuirks::default()),
+        assets: &assets,
+        options: &Options::default(),
+        rules: None,
+        cells: None,
+    };
+    let mut chunk = piece(5, idx, 9);
+    chunk.pos.2 = 7500;
+    chunk.bridge = true;
+    let list = std::slice::from_ref(&chunk);
+    let (reference, expected) = draw(&import, &catalogue, &assets, list);
+    let shadow = expected[0][0];
+    assert_eq!(shadow.paint, Paint::Shadow);
+    let (mut built, mut painter) = build_parts(&inputs, true);
+    painter.object_view = Some([4000, 4000, 4100, 4100]);
+    let before = built.scene.images.len();
+    assert!(painter.pieces(&inputs, &mut built.scene, list).0[0].is_empty());
+    assert_eq!(before, built.scene.images.len());
+    painter.end_redraw(&mut built.scene);
+    let (x, y) = (i64::from(shadow.x), i64::from(shadow.y));
+    painter.object_view = Some([x, y, x + 1, y + 1]);
+    let (shown, _) = painter.pieces(&inputs, &mut built.scene, list);
+    assert_eq!(shown, expected);
+    for item in &shown[0] {
+        assert_eq!(
+            built.scene.images[item.image as usize],
+            reference.images[item.image as usize]
+        );
     }
 }
 
@@ -185,7 +225,7 @@ fn a_piece_draws_its_section_in_its_colours() {
             .unwrap()
     };
     let mut housed = piece(5, idx, 0);
-    housed.owner = b"Neutral".to_vec();
+    housed.owner = std::sync::Arc::from(b"Neutral".as_slice());
     let list = [
         piece(1, idx, 0),
         piece(2, at(b"Orb"), 0),
@@ -305,10 +345,19 @@ fn live_pieces_are_drawn_in_the_air_layer_until_they_end() {
         (world, rules, testkit::setup(3), Vec::new()),
     );
     let mut scene = built.scene;
+    // spec: S-0317 claims 22 and 27. The initial unbounded redraw
+    // cached this pose. Neither it nor the next (cold) pose intersects
+    // a distant view. The piece stays in the full-map air list.
+    live.battlefield = Some(((4000, 4000), (1, 1)));
+    live.redraw(&inputs, &mut scene);
+    assert_eq!(live.piece_counts(), (1, 0), "warm pose off screen");
     live.step();
     live.redraw(&inputs, &mut scene);
+    assert_eq!(live.piece_counts(), (1, 0), "fresh pose off screen");
     let air = live.layer_list(super::slots::Layer::Air);
     assert!(air.contains(&Entrant::Piece(id)), "in the air layer");
+    live.battlefield = None;
+    live.redraw(&inputs, &mut scene);
     assert_eq!(live.piece_counts(), (1, 1), "drawn");
     for _ in 0..20 {
         live.step();

@@ -17,7 +17,8 @@
 //! state the simulation never reads.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
+use std::ops::{Deref, DerefMut};
+use std::sync::{Arc, OnceLock};
 
 use glasnost_convert::kinds::Kind;
 use glasnost_map::CellXY;
@@ -36,7 +37,7 @@ use super::anims::{self, AnimQuirks, Playback, Player};
 use super::beams;
 use super::build::{
     AnimDraw, Attitude, Buildup, Built, GameMode, GroundEntry, InfantryFrame, Inputs, LiveBuilding,
-    Mobile, Options, Painter, ShadowAnchor, find_type, rule_int,
+    LiveDrawn, Mobile, Options, Painter, ShadowAnchor, find_type, rule_int,
 };
 use super::combat::{self, Cache, Counts, Marker, Ratios, Transient, TransientKind};
 use super::pip_scale;
@@ -424,6 +425,75 @@ struct KeptOverlay {
 /// value now ([`Live::scan_cells`]).
 type OverlayJoins = Vec<(CellXY, (u8, u8))>;
 
+/// Extra pixels around the battlefield for pans between ticks. This is
+/// only a scroll cushion. The drawings supply their own extents (S-0101 F4b).
+const OBJECT_SCROLL_MARGIN: i64 = 384;
+
+/// A building type's slot definitions paired with `Arc`-shared copies for
+/// zero-clone [`super::build::LiveSlot`] construction.
+struct SlotDefCache {
+    raw: slot_play::Defs,
+    shared: BTreeMap<slot_play::Slot, Arc<super::slots::SlotDef>>,
+}
+
+/// Items belonging to a live building's ground or upper-layer entry, borrowing
+/// directly from a cached `Arc<LiveDrawn>` when uncloaked to avoid cloning.
+enum OwnItems {
+    SharedGround(Arc<LiveDrawn>, usize),
+    SharedLayered(Arc<LiveDrawn>, usize),
+    Owned(Vec<Item>),
+}
+
+impl OwnItems {
+    fn as_slice(&self) -> &[Item] {
+        match self {
+            OwnItems::SharedGround(d, i) => &d.ground[*i].items,
+            OwnItems::SharedLayered(d, i) => &d.layered[*i].1.items,
+            OwnItems::Owned(items) => items,
+        }
+    }
+}
+
+/// Static building indices and their simulation object IDs. Lighting
+/// and slot playback also need membership by ID. Share that set until
+/// the mapping is mutably borrowed, including edits through `get_mut`.
+#[derive(Clone, Debug, Default)]
+pub struct BuildingIds {
+    by_code: BTreeMap<u32, ObjectId>,
+    members: OnceLock<BTreeSet<ObjectId>>,
+}
+
+impl BuildingIds {
+    fn members(&self) -> &BTreeSet<ObjectId> {
+        self.members
+            .get_or_init(|| self.by_code.values().copied().collect())
+    }
+}
+
+impl Deref for BuildingIds {
+    type Target = BTreeMap<u32, ObjectId>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.by_code
+    }
+}
+
+impl DerefMut for BuildingIds {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.members.take();
+        &mut self.by_code
+    }
+}
+
+impl<'a> IntoIterator for &'a BuildingIds {
+    type Item = (&'a u32, &'a ObjectId);
+    type IntoIter = std::collections::btree_map::Iter<'a, u32, ObjectId>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.by_code.iter()
+    }
+}
+
 /// A live sandbox game on a loaded map.
 pub struct Live {
     /// The game state.
@@ -440,7 +510,11 @@ pub struct Live {
     body_stamp: u64,
     /// Static object index (buildings of the built scene) → simulation
     /// object.
-    pub building_ids: BTreeMap<u32, ObjectId>,
+    pub building_ids: BuildingIds,
+    /// Pre-allocated house name byte slices indexed by `HouseId`.
+    house_names: Vec<Arc<[u8]>>,
+    /// Shared empty owner byte slice.
+    empty_owner: Arc<[u8]>,
     painter: Painter,
     static_ground: Vec<GroundEntry>,
     /// The static objects' entries of the other layers, in entering order
@@ -590,14 +664,16 @@ pub struct Live {
     /// import registration index and drawing fields (S-0306 Terms), `None`
     /// for a name the import does not list.
     projectile_table: Vec<Option<(usize, glasnost_convert::art::ProjectileLook)>>,
-    /// The projectiles that drew items in the last redraw.
-    projectiles_drawn: BTreeSet<ObjectId>,
+    /// Projectiles with art before clipping, for the viewer's stand-ins.
+    projectiles_with_art: BTreeSet<ObjectId>,
+    /// Projectiles whose drawings survived clipping in the last redraw.
+    projectiles_drawn: usize,
     /// Every debris-piece type of the simulation's rules, by its index:
     /// its import registration index as a voxel animation, `None` for a
     /// name the import does not list.
     piece_table: Vec<Option<usize>>,
-    /// The debris pieces that drew items in the last redraw.
-    pieces_drawn: BTreeSet<ObjectId>,
+    /// Debris pieces whose drawings survived clipping in the last redraw.
+    pieces_drawn: usize,
     /// Each vehicle's target-line timer: the tick number *t*₀ of its latest
     /// starting shot (S-0301 claim 24 b).
     target_lines: BTreeMap<ObjectId, (i32, Option<HouseId>)>,
@@ -623,6 +699,10 @@ pub struct Live {
     /// electric bolts' view test (S-0316 claim 5); `None` (no view known):
     /// every bolt counts as in view.
     pub battlefield: Option<((i32, i32), (u32, u32))>,
+    /// Network frames can be resized while the next body redraw is
+    /// suppressed (S-0201 claims 15 and 16). Keep all object drawings
+    /// while still tracking the real view for status, bolts and resume.
+    pub(crate) keep_all_objects: bool,
     /// Whether the local player is in route mode, holding the route-mode
     /// key (S-0213 claim 16): no strike line is drawn then (S-0519 claim
     /// 27). The game session sets it; the viewer has no route mode.
@@ -630,6 +710,9 @@ pub struct Live {
     /// The battlefield view the status extras were last culled against
     /// (S-0111 claim 1).
     status_view: Option<((i32, i32), (u32, u32))>,
+    /// Padded world-pixel bounds `[x0, y0, x1, y1]` covered by the last
+    /// [`Live::redraw`] when `battlefield` was `Some`; `None` when unbounded.
+    drawn_view: Option<[i64; 4]>,
     /// Whether our own debug markers are drawn for what has no art (the
     /// viewer); the game client draws only art.
     debug_markers: bool,
@@ -661,7 +744,7 @@ pub struct Live {
     anim_keys: Vec<(u32, i32, i32, u32)>,
     /// Each building type's slot definitions, by import registration
     /// index, read when the type is first drawn.
-    slot_defs: BTreeMap<usize, slot_play::Defs>,
+    slot_defs: BTreeMap<usize, SlotDefCache>,
     /// The set-up superweapon buildings' charge readings at the end of the
     /// set-up (S-0108 claim 11), used at their grand opening.
     setup_charges: BTreeMap<ObjectId, Option<i32>>,
@@ -792,7 +875,7 @@ struct LiveAnim {
     owner: Option<ObjectId>,
     /// Its carrier's house name and the cell light sampled when it was
     /// attached (S-0522 claim 18).
-    carrier: Option<(Vec<u8>, i32)>,
+    carrier: Option<(Arc<[u8]>, i32)>,
     /// The simulation type whose named palette it takes, when it is that
     /// object's own animation: a vehicle's deploy or undeploy animation, a
     /// parachute's carried object (S-0103 claim 16).
@@ -1343,7 +1426,7 @@ impl Live {
         }
         // Static buildings and their simulation objects: same type name and
         // top-left cell.
-        let mut building_ids = BTreeMap::new();
+        let mut building_ids = BuildingIds::default();
         for (i, info) in built.objects.iter().enumerate() {
             if info.kind != "building" {
                 continue;
@@ -1525,6 +1608,12 @@ impl Live {
         // spec: S-0110 claims 11 and 12 (the buildings in play at the start, or in a loaded game, place their glows in the game's order)
         let mut glows = super::glow::Glows::load(&rules, inputs.import, inputs.assets);
         glows.update(&world);
+        let house_names: Vec<Arc<[u8]>> = world
+            .houses
+            .iter()
+            .map(|h| Arc::from(h.name.as_bytes()))
+            .collect();
+        let empty_owner: Arc<[u8]> = Arc::from(&[][..]);
         let mut live = Self {
             world,
             rules,
@@ -1533,6 +1622,8 @@ impl Live {
             types,
             body_stamp: 0, // the initial redraw gives it its first stamp
             building_ids,
+            house_names,
+            empty_owner,
             painter,
             static_ground,
             static_layered,
@@ -1591,9 +1682,10 @@ impl Live {
             anim_table,
             particle_table,
             projectile_table,
-            projectiles_drawn: BTreeSet::new(),
+            projectiles_with_art: BTreeSet::new(),
+            projectiles_drawn: 0,
             piece_table,
-            pieces_drawn: BTreeSet::new(),
+            pieces_drawn: 0,
             target_lines: BTreeMap::new(),
             cosmetic,
             drawn_lines: None,
@@ -1601,8 +1693,10 @@ impl Live {
             relight_owed: false,
             joined_overlays: BTreeSet::new(),
             battlefield: None,
+            keep_all_objects: false,
             route_mode: false,
             status_view: None,
+            drawn_view: None,
             debug_markers: true,
             move_flash,
             viewer: None,
@@ -1744,6 +1838,12 @@ impl Live {
         self.painter.canvas()
     }
 
+    /// Whether a pose reached the image cache (S-0105 claim 26, tests).
+    #[cfg(test)]
+    pub(super) fn voxel_cached(&self, kind: Kind, idx: usize, key: &voxel::ImageKey) -> bool {
+        self.painter.voxel_cached(kind, idx, key)
+    }
+
     /// The bodies that rock (S-0113; the view's copy until claim 19 is built).
     pub fn rocking(&self) -> &super::rocking::Rocking {
         &self.rocking
@@ -1869,6 +1969,12 @@ impl Live {
     /// name is a tile's or an overlay's cell animation is not drawn, as a
     /// tile or cell animation is not (a seam of the view).
     pub fn resume(&mut self) {
+        self.house_names = self
+            .world
+            .houses
+            .iter()
+            .map(|h| Arc::from(h.name.as_bytes()))
+            .collect();
         // design: render (#98) the presentation events of the ticks the drawing did not see are not shown late
         self.world.effects.clear();
         self.drawn_lines = None;
@@ -2222,7 +2328,7 @@ impl Live {
         let w = &self.world;
         let mode = self.rules.mode;
         // design: render (#136): the map's buildings as a set, looked up once per building
-        let set_up: BTreeSet<ObjectId> = self.building_ids.values().copied().collect();
+        let set_up = self.building_ids.members();
         let present: Vec<(ObjectId, usize, slot_play::TypeKind, slot_play::State, bool)> = w
             .objects
             .values()
@@ -2337,7 +2443,7 @@ impl Live {
         };
         let q = AnimQuirks::from(&env.rules.quirks); // spec: S-0109 Edge cases
         for (id, idx, kind, st, erased) in present {
-            let Some(defs) = self.slot_defs.get(&idx) else {
+            let Some(defs) = self.slot_defs.get(&idx).map(|c| &c.raw) else {
                 continue;
             };
             let slots = self.slot_anims.entry(id).or_default();
@@ -2420,7 +2526,7 @@ impl Live {
                 Some((
                     *slot,
                     super::build::LiveSlot {
-                        def: defs.get(slot)?.clone(),
+                        def: Arc::clone(defs.shared.get(slot)?),
                         idx: r.anim.entry.idx,
                         frame: r.anim.player.frame(),
                         stage: r.anim.player.stage(),
@@ -2441,14 +2547,16 @@ impl Live {
             let Some(entry) = self.anim_table.get(&d.name.as_bytes().to_ascii_uppercase()) else {
                 continue;
             };
-            let Some(def) = defs.get(&slot) else { continue };
+            let Some(def) = defs.shared.get(&slot) else {
+                continue;
+            };
             if !entry.sprite {
                 continue;
             }
             out.push((
                 slot,
                 super::build::LiveSlot {
-                    def: def.clone(),
+                    def: Arc::clone(def),
                     idx: entry.idx,
                     frame: d.frame,
                     stage: d.stage,
@@ -2540,7 +2648,7 @@ impl Live {
         &mut self,
         inputs: &Inputs,
     ) -> Vec<glasnost_render::light::LightSource> {
-        let map_placed: BTreeSet<ObjectId> = self.building_ids.values().copied().collect();
+        let map_placed = self.building_ids.members();
         let power = &self.rules.econ.power.buildings;
         let on_map: Vec<super::building_lights::Building> = self
             .world
@@ -2634,7 +2742,10 @@ impl Live {
     /// Every playing animation's carrier house name and brightness (tests).
     #[cfg(test)]
     pub(super) fn anim_colours(&self) -> Vec<Option<(Vec<u8>, i32)>> {
-        self.anims.iter().map(|a| a.carrier.clone()).collect()
+        self.anims
+            .iter()
+            .map(|a| a.carrier.as_ref().map(|(h, l)| (h.to_vec(), *l)))
+            .collect()
     }
 
     /// Gives the bolts colours, as the general palette would (tests).
@@ -2648,7 +2759,7 @@ impl Live {
     pub(super) fn carriers(&self) -> Vec<(ObjectId, Vec<u8>)> {
         self.anims
             .iter()
-            .filter_map(|a| Some((a.owner?, a.carrier.as_ref()?.0.clone())))
+            .filter_map(|a| Some((a.owner?, a.carrier.as_ref()?.0.to_vec())))
             .collect()
     }
 
@@ -2718,6 +2829,33 @@ impl Live {
             let (x, y) = glasnost_render::projection::flat_cell(x, y);
             s.clear(&self.world, CellXY::new(x, y))
         })
+    }
+
+    /// Whether `apply_cloak` would modify any item for object `id`.
+    fn cloak_active(&self, id: ObjectId) -> bool {
+        use glasnost_sim::cloak::view;
+        let w = &self.world;
+        let v = self.viewer.or_else(|| w.obj(id).and_then(|o| o.owner));
+        view::look(w, id, v) != view::Look::Normal
+            || !view::shadow(w, id)
+            || self.erased_code(id).is_some()
+    }
+
+    /// Pre-allocated house name byte slice for `house` (empty when `None`).
+    fn house_name(&self, house: Option<HouseId>) -> Arc<[u8]> {
+        let Some(h) = house else {
+            return Arc::clone(&self.empty_owner);
+        };
+        let i = usize::from(h.0);
+        let Some(world_house) = self.world.houses.get(i) else {
+            return Arc::clone(&self.empty_owner);
+        };
+        if let Some(cached) = self.house_names.get(i)
+            && cached.as_ref() == world_house.name.as_bytes()
+        {
+            return Arc::clone(cached);
+        }
+        Arc::from(world_house.name.as_bytes())
     }
 
     /// Applies how the viewer sees an object's cloak to its drawn items
@@ -2868,11 +3006,12 @@ impl Live {
     /// `name`, if one is there: the animation is that unit's own deploy or
     /// undeploy animation (S-0103 claim 8 row 3), drawn with its type's
     /// named palette (claim 16).
+    #[allow(clippy::type_complexity)]
     fn deploying_owner(
         &self,
         name: &str,
         pos: glasnost_sim::world::Pos,
-    ) -> Option<(Vec<u8>, (SimKind, u32))> {
+    ) -> Option<(Arc<[u8]>, (SimKind, u32))> {
         // design: render (#142) (no vehicle type has `name` as its deploying animation: no vehicle can be found below, so the game's objects are not walked; read from the rules now, as below)
         if !self.rules.vehicles.iter().any(|u| {
             u.deploying_anim
@@ -2892,8 +3031,9 @@ impl Live {
                     .and_then(|u| u.deploying_anim.as_deref())
                     .is_some_and(|d| d.eq_ignore_ascii_case(name))
             })?;
-        let house = w.houses.get(usize::from(o.owner?.0))?;
-        Some((house.name.as_bytes().to_vec(), (o.kind, o.type_index)))
+        let owner = o.owner?;
+        w.houses.get(usize::from(owner.0))?;
+        Some((self.house_name(Some(owner)), (o.kind, o.type_index)))
     }
 
     /// A paratrooper's parachute (S-0522 claim 13): the parachute type
@@ -2925,19 +3065,20 @@ impl Live {
         self.counts.anims += 1;
         let serial = self.anim_serial;
         self.create_anim(name, pos, now, drawn, false);
+        let carried = self.world.obj(trooper);
+        let owner = carried.and_then(|o| o.owner);
+        let house = owner
+            .filter(|h| self.world.houses.get(usize::from(h.0)).is_some())
+            .map(|h| self.house_name(Some(h)));
+        let named = carried.map(|o| (o.kind, o.type_index));
+        let light = self.painter.ground_light(pos.cell());
         if let Some(a) = anim_mut(&mut self.anims, serial) {
             a.owner = Some(trooper);
             // spec: S-0109 claim 22 (an attached animation is in the ground render layer, S-0102)
             a.layer = super::slots::Layer::Ground;
             // spec: S-0522 claim 18 (the parachute is in the ground render layer and orders against the unit by S-0102 claims 5 and 6 with its sort adjustment; its palette is the carrier's house-colour unit palette, its brightness the unscaled ground light of the carrier's cell sampled now, at creation)
-            let carried = self.world.obj(trooper);
-            let house = carried
-                .and_then(|o| o.owner)
-                .and_then(|h| self.world.houses.get(usize::from(h.0)))
-                .map(|h| h.name.as_bytes().to_vec());
             // spec: S-0103 claim 16 (the parachute of a carried object takes that object's named palette)
-            a.named = carried.map(|o| (o.kind, o.type_index));
-            let light = self.painter.ground_light(pos.cell());
+            a.named = named;
             a.carrier = house.map(|h| (h, light));
         }
     }
@@ -3154,9 +3295,9 @@ impl Live {
             let house = m
                 .owner
                 .and_then(|h| world.houses.get(usize::from(h.0)))
-                .map(|h| h.name.as_bytes().to_vec());
-            if a.carrier.as_ref().map(|c| &c.0) != house.as_ref() {
-                colours.push((a.serial, house, m.pos.cell()));
+                .map(|h| h.name.as_bytes());
+            if a.carrier.as_ref().map(|c| c.0.as_ref()) != house {
+                colours.push((a.serial, house.map(Arc::<[u8]>::from), m.pos.cell()));
             }
             true
         });
@@ -3262,7 +3403,7 @@ impl Live {
                     .map(|h| {
                         // design: no cell given yet (never in play: the host is on the map through the hold, claim 15) draws at 1000
                         let light = cell.map_or(NEUTRAL_LIGHT, |c| painter.ground_light(c));
-                        (h.name.as_bytes().to_vec(), light)
+                        (Arc::from(h.name.as_bytes()), light)
                     });
             }
             true
@@ -3793,6 +3934,17 @@ impl Live {
         }
     }
 
+    /// Fast check for whether [`Self::building_look`] is active on `o`.
+    fn building_look_active(&self, o: &Object) -> bool {
+        if o.sw.protection.is_none()
+            && o.combat.look.flash == 0
+            && self.world.strike.strikes.is_empty()
+        {
+            return false;
+        }
+        self.building_look(o).active()
+    }
+
     /// The look of the building occupying each cell and the cell's own
     /// shroud answer for the local player, for the slot animations' mask
     /// (S-0102 claim 34, animation rule; S-0519 claim 26; S-0513 claim
@@ -3800,8 +3952,12 @@ impl Live {
     /// are listed: an animation over any other cell takes no mask.
     pub(super) fn protected_cells(&self) -> BTreeMap<CellXY, super::protection::SlotCell> {
         let mut cells = BTreeMap::new();
+        let has_strikes = !self.world.strike.strikes.is_empty();
         for o in self.world.objects.values() {
             if o.kind != SimKind::Building || !o.on_map {
+                continue;
+            }
+            if o.sw.protection.is_none() && o.combat.look.flash == 0 && !has_strikes {
                 continue;
             }
             let look = self.building_look(o);
@@ -3993,11 +4149,7 @@ impl Live {
         let w = &self.world;
         let o = w.obj(id)?;
         let (kind, idx) = self.mobile_type(w, o)?;
-        let owner = o
-            .owner
-            .and_then(|h| w.houses.get(usize::from(h.0)))
-            .map(|h| h.name.as_bytes().to_vec())
-            .unwrap_or_default();
+        let owner = self.house_name(o.owner);
         let unit = self.rules.unit(o.kind, o.type_index);
         let infantry = o.infantry.as_ref().map(|s| {
             let wet = || {
@@ -4176,8 +4328,35 @@ impl Live {
 
     /// The drawing's cosmetic stream as it stands (tests).
     #[cfg(test)]
-    pub(super) fn cosmetic(&self) -> &glasnost_sim::rng::Rng {
+    pub(crate) fn cosmetic(&self) -> &glasnost_sim::rng::Rng {
         &self.cosmetic
+    }
+
+    fn object_view(&self) -> Option<[i64; 4]> {
+        self.drawn_view.filter(|_| !self.keep_all_objects)
+    }
+
+    /// spec: S-0101 claim 6 and F4b. Only reject a complete drawing when
+    /// every placed part, shadow and target-line dot misses the padded view.
+    /// No bound on a sprite's canvas, offsets or voxel pose is assumed.
+    fn meets_drawn_view(&self, scene: &Scene, items: &[Item]) -> bool {
+        let Some([left, top, right, bottom]) = self.object_view() else {
+            return true;
+        };
+        items.iter().any(|item| {
+            // A stack's upper copies depend on the view (S-0109 claim 27).
+            if item.stack.is_some() {
+                return true;
+            }
+            let Some(image) = scene.images.get(item.image as usize) else {
+                return true;
+            };
+            let (x, y) = (i64::from(item.x), i64::from(item.y));
+            x < right
+                && y < bottom
+                && x + i64::from(image.width()) > left
+                && y + i64::from(image.height()) > top
+        })
     }
 
     /// Rebuilds the object pass of `scene`: the cell pass stays, the static
@@ -4190,6 +4369,14 @@ impl Live {
         let mut lap = self.lap_start();
         // design: render (#139) (the redraw finds the status order afresh)
         self.kept_status_order = None;
+        self.drawn_view = self.battlefield.map(|((ox, oy), (vw, vh))| {
+            [
+                i64::from(ox) - OBJECT_SCROLL_MARGIN,
+                i64::from(oy) - OBJECT_SCROLL_MARGIN,
+                i64::from(ox) + i64::from(vw) + OBJECT_SCROLL_MARGIN,
+                i64::from(oy) + i64::from(vh) + OBJECT_SCROLL_MARGIN,
+            ]
+        });
         self.learn_types(inputs);
         // design: render (#146) (the mobile objects the tick's sync placed are not evaluated again for the game at that tick: objects enter and leave the map only in a tick, and orders wait for the next)
         if self.synced.take() == Some(self.world.tick) {
@@ -4199,10 +4386,9 @@ impl Live {
         }
         self.sort_upper_layers();
         self.laps.layers += self.lap_end(&mut lap);
-        let ids: Vec<ObjectId> = self.mobile_order().collect();
-        let mobiles: Vec<Mobile> = ids
-            .iter()
-            .filter_map(|&id| self.mobile(inputs, id))
+        let mobiles: Vec<_> = self
+            .mobile_order()
+            .filter_map(|id| self.mobile(inputs, id).map(|m| (id, m)))
             .collect();
         let (lambda, lambda_air) = object_levels(&self.world);
         self.painter.set_object_levels(lambda, lambda_air);
@@ -4213,7 +4399,7 @@ impl Live {
             // spec: S-0204 claim 2 (the cell holding a position)
             mobiles
                 .iter()
-                .map(|m| CellXY::new(m.pos.0 / 256, m.pos.1 / 256)),
+                .map(|(_, m)| CellXY::new(m.pos.0 / 256, m.pos.1 / 256)),
         );
         self.painter.set_shadowed_cells(shadowed);
         // spec: S-0104 claims 3 and 5 (the tintable tables show the tint of the last global choice)
@@ -4288,96 +4474,77 @@ impl Live {
                     .chain(self.live_overlays.iter()),
             );
         }
-        let (entries, notes) = self.painter.mobiles(inputs, scene, &mobiles);
+        // spec: S-0301 claim 24 b and c. A target line can cross the
+        // view from an offscreen vehicle and requires its own drawn body.
+        let t = self.shown_tick();
+        self.target_lines
+            .retain(|id, (t0, _)| t - *t0 < TARGET_LINE_TICKS && self.world.obj(*id).is_some());
+        let view = self.object_view();
+        let drawings = mobiles
+            .iter()
+            .map(|(id, m)| (m, view.filter(|_| !self.target_lines.contains_key(id))));
+        let (entries, notes) = self.painter.mobiles_in_view(inputs, scene, drawings);
         self.notes.extend(notes);
         let mut by_code: BTreeMap<u32, GroundEntry> = mobiles
             .iter()
             .zip(entries)
-            .map(|(m, e)| (m.object, e))
+            .filter(|(_, entry)| !entry.items.is_empty())
+            .map(|((id, m), mut e)| {
+                self.apply_cloak(*id, &mut e.items);
+                (m.object, e)
+            })
             .collect();
-        for &id in &ids {
-            if let Some(e) = by_code.get_mut(&sim_code(id)) {
-                self.apply_cloak(id, &mut e.items);
+        self.draw_target_lines(inputs, scene, &mut by_code);
+        if view.is_some() {
+            by_code.retain(|_, entry| self.meets_drawn_view(scene, &entry.items));
+        }
+        self.laps.mobiles += self.lap_end(&mut lap);
+        // Single-pass classification of map-placed buildings:
+        // - `gone`: buildings removed/hidden, gates, protected/marked/flashing/erased,
+        //   or changed/posed/cloaked/occupied/animated (all leave the cell pass).
+        // - `kept_map`: buildings that stay in the cell pass (neither gate, protected,
+        //   nor changed).
+        self.note_posed();
+        // spec: S-0108 claims 2 and 4. Gates and occupiable buildings
+        // keep their static art hidden even if their mapping is removed.
+        let mut gone = self.live_gates.clone();
+        let mut kept_map = BTreeSet::new();
+        for (&code, &id) in &self.building_ids {
+            if self.live_gates.contains(&code) {
+                continue;
+            }
+            let obj = self.world.obj(id);
+            let removed_or_hidden = obj.is_none_or(|o| {
+                !o.on_map
+                    || self
+                        .watch_sight
+                        .as_ref()
+                        .is_some_and(|s| !s.body(&self.world, o))
+            });
+            let (is_protected, is_changed) = match obj {
+                Some(o) if o.on_map => {
+                    let prot = self.building_look_active(o) || self.erased_code(o.id).is_some();
+                    let chg = self.map_start.get(&code) != Some(&(o.owner, o.health))
+                        || self.map_posed.contains(&code)
+                        // spec: S-0516 claims 28 and 29 (a cloak state other than uncloaked: drawn by its look, and no shadow); design: render (#527)
+                        || o.cloak.state != glasnost_sim::cloak::CloakState::Uncloaked
+                        // spec: S-0108 Terms and claim 2 (occupied: at least one occupant; the occupiable frame); design: render (#527)
+                        || !o.structure.occupants.is_empty()
+                        || self
+                            .slot_anims
+                            .get(&id)
+                            .is_some_and(|s| !s.running.is_empty());
+                    (prot, chg)
+                }
+                _ => (false, false),
+            };
+            if removed_or_hidden || is_protected || is_changed {
+                gone.insert(code);
+            }
+            if !is_protected && !is_changed {
+                kept_map.insert(id);
             }
         }
-        self.draw_target_lines(inputs, scene, &mut by_code);
-        self.laps.mobiles += self.lap_end(&mut lap);
-        // Buildings the game removed leave the cell pass and the ground
-        // layer; so do the map's gates, which are drawn live.
-        let mut gone: BTreeSet<u32> = self
-            .building_ids
-            .iter()
-            .filter(|(_, id)| {
-                self.world.obj(**id).is_none_or(|o| {
-                    !o.on_map
-                        || self
-                            .watch_sight
-                            .as_ref()
-                            .is_some_and(|s| !s.body(&self.world, o))
-                })
-            })
-            .map(|(i, _)| *i)
-            .collect();
-        gone.extend(self.live_gates.iter().copied());
-        // The map's buildings while protected, flashing or marked are drawn
-        // live too, so that their bodies show the protection appearance
-        // (S-0102 claim 34), the charge flash (S-0519 claim 25: each on/off
-        // change repaints the body) and the mark (claim 26: every frame);
-        // our placeholder order, as for the gates. So are those being
-        // erased, so that their bodies show half see-through (S-0514 claim
-        // 27).
-        let protected_map: BTreeSet<u32> = self
-            .building_ids
-            .iter()
-            .filter(|(_, id)| {
-                self.world.obj(**id).is_some_and(|o| {
-                    o.on_map && (self.building_look(o).active() || self.erased_code(o.id).is_some())
-                })
-            })
-            .map(|(code, _)| *code)
-            .collect();
-        gone.extend(protected_map.iter().copied());
-        // The map's buildings that no longer look as the cell pass drew
-        // them are drawn live too (our placeholder order, as for the
-        // gates): one whose owner changed, so that it shows its owner's
-        // house colour (S-0103 claim 8; an engineer capture's ownership
-        // change, S-0509 claim 8), one whose health changed, so that its
-        // body frame follows its damage (S-0108 claim 2), and one with a
-        // running slot animation, so that the animation plays (S-0108
-        // claim 11, S-0109 claims 1 and 5) instead of standing at its
-        // first image frame. That includes a building that needs an
-        // engineer and is not manned: its *freeze-unpowered* slots are held
-        // at the image frame they were created with (S-0108 claim 26) by
-        // the slot player, and its other slots play. So is one that is not
-        // uncloaked, so that it is drawn by its cloak look (S-0516 claims 28
-        // and 29), and one with an occupant, so that it shows its occupied
-        // frame (S-0108 claim 2) even when its own house garrisons it (#527).
-        // One whose turret
-        // facing (S-0105 claim 16) or animation-frame counter (S-0609 claim
-        // 14) left its start value, or that unloads (S-0108 claims 22 and
-        // 23), is drawn live from then on (#97).
-        self.note_posed();
-        let changed_map: BTreeSet<u32> = self
-            .building_ids
-            .iter()
-            .filter(|(code, id)| {
-                self.world.obj(**id).is_some_and(|o| {
-                    o.on_map
-                        && (self.map_start.get(code) != Some(&(o.owner, o.health))
-                            || self.map_posed.contains(code)
-                            // spec: S-0516 claims 28 and 29 (a cloak state other than uncloaked: drawn by its look, and no shadow); design: render (#527)
-                            || o.cloak.state != glasnost_sim::cloak::CloakState::Uncloaked
-                            // spec: S-0108 Terms and claim 2 (occupied: at least one occupant; the occupiable frame); design: render (#527)
-                            || !o.structure.occupants.is_empty()
-                            || self
-                                .slot_anims
-                                .get(id)
-                                .is_some_and(|s| !s.running.is_empty()))
-                })
-            })
-            .map(|(code, _)| *code)
-            .collect();
-        gone.extend(changed_map.iter().copied());
         self.laps.buildings += self.lap_end(&mut lap);
         // Overlays that changed during play are drawn again from the game's
         // cells (S-0112 claims 1 to 9); their static items leave the cell pass.
@@ -4503,7 +4670,9 @@ impl Live {
                 }
                 same && now.next().is_none()
             };
-        if !repainted && (gone != self.gone || relit || retinted) {
+        if repainted {
+            scene.cell_pass_paint_rev = scene.cell_pass_paint_rev.wrapping_add(1);
+        } else if gone != self.gone || relit || retinted {
             scene.items.clear();
             scene.items.extend(
                 self.cell_pass
@@ -4514,6 +4683,7 @@ impl Live {
             scene.cell_pass_len = self.cell_pass_len;
             // design: render (#113): the cell pass is new
             scene.cell_pass_rev += 1;
+            scene.cell_pass_paint_rev = scene.cell_pass_paint_rev.wrapping_add(1);
             self.gone = gone;
         }
         scene.items.truncate(self.cell_pass_len);
@@ -4526,17 +4696,6 @@ impl Live {
         // follow, in object ID order (our placeholder order; the map's
         // other buildings keep their place in the cell pass).
         self.load_slot_defs(inputs);
-        // The map's buildings that keep their cell-pass drawing.
-        let kept_map: BTreeSet<ObjectId> = self
-            .building_ids
-            .iter()
-            .filter(|(code, _)| {
-                !self.live_gates.contains(code)
-                    && !protected_map.contains(code)
-                    && !changed_map.contains(code)
-            })
-            .map(|(_, id)| *id)
-            .collect();
         let own: Vec<(ObjectId, LiveBuilding)> = self
             .world
             .objects
@@ -4549,11 +4708,7 @@ impl Live {
             })
             .filter_map(|o| {
                 let idx = (*self.types.get(&(o.kind, o.type_index))?)?;
-                let owner = o
-                    .owner
-                    .and_then(|h| self.world.houses.get(usize::from(h.0)))
-                    .map(|h| h.name.as_bytes().to_vec())
-                    .unwrap_or_default();
+                let owner = self.house_name(o.owner);
                 let strength = self
                     .rules
                     .buildings
@@ -4593,26 +4748,38 @@ impl Live {
             .collect();
         // The own buildings' ground-layer entries (object-pass parts and slot animations) by sort
         // key, and their slot animations of the other layers.
-        let mut own_ground: Vec<(i64, Vec<Item>)> = Vec::new();
-        let mut own_layered: Vec<(super::slots::Layer, Vec<Item>)> = Vec::new();
+        let mut own_ground: Vec<(i64, OwnItems)> = Vec::new();
+        let mut own_layered: Vec<(super::slots::Layer, OwnItems)> = Vec::new();
         if !own.is_empty() {
             let (ids, own): (Vec<ObjectId>, Vec<LiveBuilding>) = own.into_iter().unzip();
             let cells = self.protected_cells();
             self.painter.set_protected_cells(cells);
-            let (drawn, notes) = self.painter.buildings_drawn(inputs, scene, &own);
+            let (drawn, notes) = self.painter.buildings_drawn_shared(inputs, scene, own);
             self.painter.set_protected_cells(BTreeMap::new());
             self.notes.extend(notes);
             for (id, d) in ids.into_iter().zip(drawn) {
-                let mut items = d.items;
-                self.apply_cloak(id, &mut items);
-                scene.items.extend(items);
-                for mut g in d.ground {
-                    self.apply_cloak(id, &mut g.items);
-                    own_ground.push((g.key, g.items));
-                }
-                for (layer, mut g) in d.layered {
-                    self.apply_cloak(id, &mut g.items);
-                    own_layered.push((layer, g.items));
+                if !self.cloak_active(id) {
+                    scene.items.extend_from_slice(&d.items);
+                    for (gi, g) in d.ground.iter().enumerate() {
+                        own_ground.push((g.key, OwnItems::SharedGround(Arc::clone(&d), gi)));
+                    }
+                    for (li, (layer, _)) in d.layered.iter().enumerate() {
+                        own_layered.push((*layer, OwnItems::SharedLayered(Arc::clone(&d), li)));
+                    }
+                } else {
+                    let mut items = d.items.clone();
+                    self.apply_cloak(id, &mut items);
+                    scene.items.extend(items);
+                    for g in &d.ground {
+                        let mut items = g.items.clone();
+                        self.apply_cloak(id, &mut items);
+                        own_ground.push((g.key, OwnItems::Owned(items)));
+                    }
+                    for (layer, g) in &d.layered {
+                        let mut items = g.items.clone();
+                        self.apply_cloak(id, &mut items);
+                        own_layered.push((*layer, OwnItems::Owned(items)));
+                    }
                 }
             }
         }
@@ -4624,65 +4791,72 @@ impl Live {
         self.laps.buildings += self.lap_end(&mut lap);
         // The playing animations with a sprite (S-0109), by serial number.
         let mut sensors = None;
-        let playing: Vec<(u32, super::slots::Layer, AnimDraw)> = self
-            .anims
-            .iter()
-            .filter_map(|a| {
-                let e = a.entry.as_ref().filter(|e| e.sprite)?;
-                if let Some(s) = &self.watch_sight
-                    && (!s.clear(&self.world, a.pos.cell())
-                        || [a.owner, a.ring, a.drainer, a.shooter.map(|(id, _)| id)]
-                            .into_iter()
-                            .flatten()
-                            .any(|id| self.world.obj(id).is_some_and(|o| !s.body(&self.world, o))))
-                {
-                    return None;
-                }
-                if !self.warning_shown(a, &mut sensors) {
-                    return None;
-                }
-                Some((
-                    a.serial,
-                    a.layer,
-                    AnimDraw {
-                        idx: e.idx,
-                        frame: a.frame.unwrap_or_else(|| a.player.frame()),
-                        stage: a.player.stage(),
-                        end: a.player.play.end,
-                        pos: (a.pos.x, a.pos.y, a.pos.z),
-                        carrier: a.carrier.clone(),
-                        named: a.named.and_then(|k| {
-                            let idx = self.types.get(&k).copied().flatten()?;
-                            Some((import_kind(k.0)?, idx))
-                        }),
-                        // spec: S-0109 r49 claim 15 (after a follow-up switch the depth adjustment is the value set at creation: the creator's replacement, else the created type's own; the follow-up type's own is not read, Q-3362) and S-0102 claim 13
-                        z_adjust: a.z_adjust.or(a.created_z),
-                    },
-                ))
-            })
-            .collect();
-        let list: Vec<AnimDraw> = playing.iter().map(|(_, _, d)| d.clone()).collect();
-        let (drawn, notes) = self.painter.anims(inputs, scene, &list);
+        let mut anim_meta: Vec<(u32, super::slots::Layer)> = Vec::new();
+        let mut anim_draws: Vec<AnimDraw> = Vec::new();
+        for a in &self.anims {
+            let Some(e) = a.entry.as_ref().filter(|e| e.sprite) else {
+                continue;
+            };
+            // spec: S-0101 claim 6, S-0109 claims 26 and 27. An animation's
+            // shifted image or tiled stack may reach far beyond its anchor.
+            if let Some(s) = &self.watch_sight
+                && (!s.clear(&self.world, a.pos.cell())
+                    || [a.owner, a.ring, a.drainer, a.shooter.map(|(id, _)| id)]
+                        .into_iter()
+                        .flatten()
+                        .any(|id| self.world.obj(id).is_some_and(|o| !s.body(&self.world, o))))
+            {
+                continue;
+            }
+            if !self.warning_shown(a, &mut sensors) {
+                continue;
+            }
+            anim_meta.push((a.serial, a.layer));
+            anim_draws.push(AnimDraw {
+                idx: e.idx,
+                frame: a.frame.unwrap_or_else(|| a.player.frame()),
+                stage: a.player.stage(),
+                end: a.player.play.end,
+                pos: (a.pos.x, a.pos.y, a.pos.z),
+                carrier: a.carrier.clone(),
+                named: a.named.and_then(|k| {
+                    let idx = self.types.get(&k).copied().flatten()?;
+                    Some((import_kind(k.0)?, idx))
+                }),
+                // spec: S-0109 r49 claim 15 (after a follow-up switch the depth adjustment is the value set at creation: the creator's replacement, else the created type's own; the follow-up type's own is not read, Q-3362) and S-0102 claim 13
+                z_adjust: a.z_adjust.or(a.created_z),
+            });
+        }
+        let (drawn, notes) = self.painter.anims(inputs, scene, &anim_draws);
         self.notes.extend(notes);
         let mut anim_items: BTreeMap<u32, (super::slots::Layer, Vec<Item>)> = BTreeMap::new();
-        for ((serial, layer, _), d) in playing.iter().zip(drawn) {
+        for ((serial, layer), d) in anim_meta.into_iter().zip(drawn) {
             if let Some((_, _, items)) = d
                 && !items.is_empty()
             {
-                anim_items.insert(*serial, (*layer, items));
+                anim_items.insert(serial, (layer, items));
             }
         }
         self.counts.anims_drawn = anim_items.len();
         self.counts.most_anims_drawn = self.counts.most_anims_drawn.max(anim_items.len());
+        // Keep the full-map playback counts, then cull using the shifted
+        // rectangles. A tiled stack can extend to the top of any view.
+        anim_items.retain(|_, (_, items)| self.meets_drawn_view(scene, items));
         // design: #442 (the trace under the pointer names each animation item by its animation)
         self.anim_keys.clear();
         for (serial, (_, items)) in &anim_items {
             self.anim_keys
                 .extend(items.iter().map(|i| (i.image, i.x, i.y, *serial)));
         }
+        self.painter.object_view = view;
         let mut particle_items = self.particle_items(inputs, scene);
+        // A debug marker belongs at the origin only when the projectile
+        // has no drawable art, even if the frame itself is far off centre.
+        self.painter.object_view = view.filter(|_| !self.debug_markers);
         particle_items.extend(self.projectile_items(inputs, scene));
+        self.painter.object_view = view;
         particle_items.extend(self.piece_items(inputs, scene));
+        self.painter.object_view = None;
         self.laps.anims += self.lap_end(&mut lap);
         scene.spots.clear();
         let mut waves = self.lines.wave_spots(self.shown_tick(), self.rules.mode);
@@ -4700,7 +4874,7 @@ impl Live {
         let mut own_ground = own_ground.into_iter().peekable();
         for &(e, key) in &self.ground.list {
             while let Some((_, items)) = own_ground.next_if(|(k, _)| *k <= key) {
-                scene.items.extend(items);
+                scene.items.extend_from_slice(items.as_slice());
             }
             match e {
                 Entrant::Anim(serial) => {
@@ -4727,7 +4901,7 @@ impl Live {
             }
         }
         for (_, items) in own_ground {
-            scene.items.extend(items);
+            scene.items.extend_from_slice(items.as_slice());
         }
         self.draw_layers(
             scene,
@@ -4911,18 +5085,35 @@ impl Live {
             .collect();
         for idx in drawn_types {
             if !self.slot_defs.contains_key(&idx) {
-                let defs = self.painter.slot_defs(inputs, idx);
-                self.slot_defs.insert(idx, defs);
+                let raw = self.painter.slot_defs(inputs, idx);
+                let shared = raw
+                    .iter()
+                    .map(|(&slot, def)| (slot, Arc::new(def.clone())))
+                    .collect();
+                self.slot_defs.insert(idx, SlotDefCache { raw, shared });
             }
         }
     }
 
+    /// Keep a drawing when any placed part meets the view. Cache hits
+    /// can skip the early bounds test, so the projectile and debris
+    /// counts use the same placed rectangles as the scene.
+    fn placed_items(
+        &self,
+        scene: &Scene,
+        ids: Vec<ObjectId>,
+        drawn: Vec<Vec<Item>>,
+    ) -> BTreeMap<ObjectId, Vec<Item>> {
+        ids.into_iter()
+            .zip(drawn)
+            .filter(|(_, items)| !items.is_empty() && self.meets_drawn_view(scene, items))
+            .collect()
+    }
+
     /// The items of every particle drawn this frame (S-0616 claims 23 to
     /// 29), sprite kinds and pixel kinds alike, by object number. A particle
-    /// the detail level hides or whose type has no sprite has no entry; one
-    /// whose frame draws nothing has an empty one. The order they are drawn
-    /// in is the air layer's (S-0616 claim 30), not this map's or a
-    /// system's.
+    /// the detail level hides or whose frame draws nothing has no entry.
+    /// The air layer determines their draw order (S-0616 claim 30).
     fn particle_items(
         &mut self,
         inputs: &Inputs,
@@ -4982,11 +5173,11 @@ impl Live {
         let (drawn, notes) = self.painter.particles(inputs, scene, &list);
         self.notes.extend(notes);
         self.counts.particles_drawn = drawn.iter().filter(|i| !i.is_empty()).count();
-        ids.into_iter().zip(drawn).collect()
+        self.placed_items(scene, ids, drawn)
     }
 
-    /// The items of every projectile in flight (S-0306 claims 28 to 32), by
-    /// object number; empty for one that draws nothing.
+    /// The placed items of projectiles in flight (S-0306 claims 28 to 32),
+    /// by object number.
     fn projectile_items(
         &mut self,
         inputs: &Inputs,
@@ -4994,11 +5185,6 @@ impl Live {
     ) -> BTreeMap<ObjectId, Vec<Item>> {
         use super::build::{ProjectileDraw, ProjectilePalette};
         use super::projectiles as look;
-        let house_name = |w: &World, h: Option<HouseId>| {
-            h.and_then(|h| w.houses.get(usize::from(h.0)))
-                .map(|h| h.name.as_bytes().to_vec())
-                .unwrap_or_default()
-        };
         let mut list = Vec::new();
         let mut ids = Vec::new();
         for p in self.world.projectiles.values() {
@@ -5027,7 +5213,7 @@ impl Live {
                 } else {
                     self.viewer.or(p.house)
                 };
-                ProjectilePalette::House(house_name(&self.world, house))
+                ProjectilePalette::House(self.house_name(house))
             } else {
                 // spec: S-0306 claim 31 case 3 (the general palette)
                 ProjectilePalette::General
@@ -5049,17 +5235,22 @@ impl Live {
         }
         let (drawn, notes) = self.painter.projectiles(inputs, scene, &list);
         self.notes.extend(notes);
-        self.projectiles_drawn = ids
-            .iter()
-            .zip(&drawn)
-            .filter(|(_, i)| !i.is_empty())
-            .map(|(id, _)| *id)
-            .collect();
-        ids.into_iter().zip(drawn).collect()
+        self.projectiles_with_art.clear();
+        if self.debug_markers {
+            self.projectiles_with_art.extend(
+                ids.iter()
+                    .zip(&drawn)
+                    .filter(|(_, i)| !i.is_empty())
+                    .map(|(&id, _)| id),
+            );
+        }
+        let items = self.placed_items(scene, ids, drawn);
+        self.projectiles_drawn = items.len();
+        items
     }
 
-    /// The items of every debris piece in play (S-0317 claims 15 and 22 to
-    /// 28), by object number; empty for one that draws nothing.
+    /// The placed items of debris pieces in play (S-0317 claims 15 and 22
+    /// to 28), by object number.
     fn piece_items(&mut self, inputs: &Inputs, scene: &mut Scene) -> BTreeMap<ObjectId, Vec<Item>> {
         use super::build::PieceDraw;
         let mut list = Vec::new();
@@ -5076,11 +5267,7 @@ impl Live {
             else {
                 continue;
             };
-            let owner = p
-                .house
-                .and_then(|h| self.world.houses.get(usize::from(h.0)))
-                .map(|h| h.name.as_bytes().to_vec())
-                .unwrap_or_default();
+            let owner = self.house_name(p.house);
             // spec: S-0317 Terms (the cell of a position: (trunc(x / 256), trunc(y / 256)))
             let cell = p.pos.cell();
             list.push(PieceDraw {
@@ -5100,19 +5287,15 @@ impl Live {
         }
         let (drawn, notes) = self.painter.pieces(inputs, scene, &list);
         self.notes.extend(notes);
-        self.pieces_drawn = ids
-            .iter()
-            .zip(&drawn)
-            .filter(|(_, i)| !i.is_empty())
-            .map(|(id, _)| *id)
-            .collect();
-        ids.into_iter().zip(drawn).collect()
+        let items = self.placed_items(scene, ids, drawn);
+        self.pieces_drawn = items.len();
+        items
     }
 
     /// For the lanes: the debris pieces in play and those that drew a
     /// model in the last frame.
     pub fn piece_counts(&self) -> (usize, usize) {
-        (self.world.pieces.len(), self.pieces_drawn.len())
+        (self.world.pieces.len(), self.pieces_drawn)
     }
 
     /// For the lanes: the electric bolts still shown and how many of them
@@ -5125,7 +5308,7 @@ impl Live {
     /// For the lanes: the projectiles that drew a body in the last frame and
     /// the vehicles whose target-line timer runs.
     pub fn projectile_counts(&self) -> (usize, usize) {
-        (self.projectiles_drawn.len(), self.target_lines.len())
+        (self.projectiles_drawn, self.target_lines.len())
     }
 
     /// Appends each vehicle's target line to its picture (S-0301 claim 24 b
@@ -5140,9 +5323,6 @@ impl Live {
     ) {
         let t = self.shown_tick();
         let world = &self.world;
-        // A timer past its 15 ticks, or of a vehicle no longer in the game, has nothing more to draw.
-        self.target_lines
-            .retain(|id, (t0, _)| t - *t0 < TARGET_LINE_TICKS && world.obj(*id).is_some());
         for (&id, &(t0, owner)) in &self.target_lines {
             // spec: S-0301 claim 24. A profile switch can happen while a
             // line is live. Check the original firing house at draw time.
@@ -5245,7 +5425,7 @@ impl Live {
         particles: &BTreeMap<ObjectId, Vec<Item>>,
         mobiles: &mut BTreeMap<u32, GroundEntry>,
         waves: &mut [(u32, Vec<Spot>)],
-        own: &[(super::slots::Layer, Vec<Item>)],
+        own: &[(super::slots::Layer, OwnItems)],
         which: impl Fn(super::slots::Layer) -> bool,
     ) {
         use super::slots::Layer;
@@ -5279,7 +5459,7 @@ impl Live {
             // entering order for them; with quirks.unsorted_upper_layers off they are not merged
             // by key either)
             for (_, items) in own.iter().filter(|(l, _)| *l == layer) {
-                scene.items.extend_from_slice(items);
+                scene.items.extend_from_slice(items.as_slice());
             }
             let list = self.layers.list(layer);
             let slots = if wave_layer == Some(layer) {
@@ -5339,7 +5519,7 @@ impl Live {
             let kind = rules.combat.projectile_of(p.weapon);
             if kind.is_some_and(|k| k.inviso)
                 || !self.debug_markers
-                || self.projectiles_drawn.contains(&p.id)
+                || self.projectiles_with_art.contains(&p.id)
             {
                 continue;
             }
@@ -5744,6 +5924,21 @@ impl Live {
     /// between ticks needs [`Live::redraw_status`].
     pub fn status_view_stale(&self) -> bool {
         self.status_view != self.battlefield
+    }
+
+    /// Whether the battlefield extends outside the region the last
+    /// redraw covered, requiring another object pass before it is shown.
+    pub fn objects_view_stale(&self) -> bool {
+        match (self.drawn_view, self.battlefield) {
+            (None, _) => false,
+            (Some(_), None) => true,
+            (Some([left, top, right, bottom]), Some(((x, y), (w, h)))) => {
+                i64::from(x) < left
+                    || i64::from(y) < top
+                    || i64::from(x) + i64::from(w) > right
+                    || i64::from(y) + i64::from(h) > bottom
+            }
+        }
     }
 
     /// S-0111's status extras after the effects: every object's bomb icon

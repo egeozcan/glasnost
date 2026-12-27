@@ -77,7 +77,7 @@ fn vehicle(n: u32, attitude: Attitude) -> Mobile {
     Mobile {
         kind: Kind::Vehicles,
         idx: 0,
-        owner: b"Neutral".to_vec(),
+        owner: std::sync::Arc::from(b"Neutral".as_slice()),
         pos: (3 * 256 + 128, 3 * 256 + 128, 0),
         body: 8192,
         turret: 24576,

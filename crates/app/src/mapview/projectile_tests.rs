@@ -236,7 +236,12 @@ fn sprite_palettes() {
         &assets,
         &[
             at(idx, 0, ProjectilePalette::Anim, None),
-            at(idx, 0, ProjectilePalette::House(b"Neutral".to_vec()), None),
+            at(
+                idx,
+                0,
+                ProjectilePalette::House(std::sync::Arc::from(b"Neutral".as_slice())),
+                None,
+            ),
             at(idx, 0, ProjectilePalette::General, None),
         ],
     );
@@ -254,6 +259,42 @@ fn sprite_palettes() {
     );
     // All three at brightness 1000.
     assert!(rows.iter().all(|r| r.rho == rows[0].rho));
+}
+
+/// spec: S-0306 claim 30. A skipped projectile cannot mark that facing
+/// as missing for another projectile entering the view in the same frame.
+#[test]
+fn a_skipped_voxel_projectile_does_not_hide_the_next_one() {
+    let look = ProjectileLook {
+        voxel: true,
+        ..Default::default()
+    };
+    let (import, catalogue, assets, idx) = shell_context(look, 0);
+    let inputs = Inputs {
+        map: &testkit::empty_map(24),
+        import: &import,
+        catalogue: &catalogue,
+        palettes: &PaletteState::at_program_start(None, None, PaletteQuirks::default()),
+        assets: &assets,
+        options: &Options::default(),
+        rules: None,
+        cells: None,
+    };
+    let near = at(idx, 0, ProjectilePalette::General, None);
+    let (reference, expected) = draw(&import, &catalogue, &assets, std::slice::from_ref(&near));
+    let body = expected[0][0];
+    let (x, y) = (i64::from(body.x), i64::from(body.y));
+    let mut far = near.clone();
+    far.pos.0 += 30 * 256;
+    let (mut built, mut painter) = build_parts(&inputs, true);
+    painter.object_view = Some([x, y, x + 1, y + 1]);
+    let (items, _) = painter.projectiles(&inputs, &mut built.scene, &[far, near]);
+    assert!(items[0].is_empty());
+    assert_eq!(items[1], expected[0]);
+    assert_eq!(
+        built.scene.images[body.image as usize],
+        reference.images[body.image as usize]
+    );
 }
 
 /// spec: S-0306 claim 30, S-0102 claims 10 and 13 (a voxel body: one image around the draw point, no shadow; non-flat neither tests nor writes depth, flat reads with bias −65 and no −L(z); in the colour definition's palette)
@@ -406,6 +447,109 @@ pub(super) fn shell_live(
     (live, built.scene, map, import, catalogue, assets, cart)
 }
 
+fn first_shell(live: &mut Live) -> glasnost_sim::combat::state::Projectile {
+    for _ in 0..600 {
+        live.step();
+        if let Some(p) = live.world.projectiles.values().next() {
+            return p.clone();
+        }
+    }
+    panic!("the cart never fired");
+}
+
+/// spec: S-0306 claim 30, S-0102 claims 3 and 7. A voxel projectile
+/// outside the view may reuse the visible one's pose. Its place in the
+/// air list must not affect the count of drawings.
+#[test]
+fn voxel_projectile_count_is_independent_of_cache_order() {
+    use glasnost_sim::world::Pos;
+
+    for near_first in [true, false] {
+        let look = ProjectileLook {
+            voxel: true,
+            ..Default::default()
+        };
+        let (mut live, mut scene, map, import, catalogue, assets, _) = shell_live(look, false);
+        let inputs = Inputs {
+            map: &map,
+            import: &import,
+            catalogue: &catalogue,
+            palettes: &PaletteState::at_program_start(None, None, PaletteQuirks::default()),
+            assets: &assets,
+            options: &Options::default(),
+            rules: None,
+            cells: None,
+        };
+        live.set_debug_markers(false);
+        let mut a = first_shell(&mut live);
+        let mut b = a.clone();
+        b.id = live.world.new_id();
+        let near = Pos::centre(testkit::mid(24, -8, 8), 0);
+        let far = Pos::centre(testkit::mid(24, 8, -8), 0);
+        (a.pos, b.pos) = if near_first { (near, far) } else { (far, near) };
+        live.world.projectiles = [(a.id, a), (b.id, b)].into();
+        live.battlefield = Some((project_lifted(near.x, near.y, near.z), (1, 1)));
+        for _ in 0..2 {
+            live.redraw(&inputs, &mut scene);
+            assert_eq!(live.projectile_counts().0, 1, "near first: {near_first}");
+            assert_eq!(
+                scene
+                    .items
+                    .iter()
+                    .filter(|i| i.group == Group::Effects)
+                    .count(),
+                1
+            );
+        }
+        live.battlefield = None;
+        live.redraw(&inputs, &mut scene);
+        assert_eq!(live.projectile_counts().0, 2);
+    }
+}
+
+/// spec: S-0306 claim 28, S-0102 claim 19. A visible projectile origin
+/// can have valid art wholly outside the view. Only genuinely missing
+/// art gets the viewer's stand-in.
+#[test]
+fn shifted_projectile_art_does_not_create_a_debug_marker() {
+    for missing in [false, true] {
+        let (mut live, mut scene, map, import, catalogue, mut assets, _) =
+            shell_live(ProjectileLook::default(), false);
+        assets.set(
+            b"shellx.shp",
+            (!missing).then(|| shp((1024, 1), 1, (1, 1), (1000, 0))),
+        );
+        let inputs = Inputs {
+            map: &map,
+            import: &import,
+            catalogue: &catalogue,
+            palettes: &PaletteState::at_program_start(None, None, PaletteQuirks::default()),
+            assets: &assets,
+            options: &Options::default(),
+            rules: None,
+            cells: None,
+        };
+        live.set_debug_markers(false);
+        let p = first_shell(&mut live).pos;
+        live.set_debug_markers(true);
+        let at = project_lifted(p.x, p.y, p.z);
+        for view in [Some((at, (1, 1))), None] {
+            live.battlefield = view;
+            live.redraw(&inputs, &mut scene);
+            let marker = scene.items.iter().any(|i| {
+                i.provisional
+                    && (i.x + 3, i.y + 3) == at
+                    && scene.images[i.image as usize].width() == 7
+            });
+            assert_eq!(marker, missing, "view: {view:?}");
+            assert_eq!(
+                live.projectile_counts().0,
+                usize::from(!missing && view.is_none())
+            );
+        }
+    }
+}
+
 /// spec: S-0306 claims 28 and 29, S-0102 claims 3 and 7 (a projectile in flight is an entrant of the air layer drawn with its art at its draw point, the rotating sprite's frame (28 − ψ) mod 32; the debug view's stand-in marker only for one that drew nothing)
 #[test]
 fn live_projectiles_are_drawn_in_the_air_layer() {
@@ -481,6 +625,85 @@ fn line_pixels(scene: &Scene) -> Vec<(i32, i32)> {
         })
         .map(|i| (i.x, i.y))
         .collect()
+}
+
+/// spec: S-0301 claim 24. A dot at the target remains visible even
+/// when the firing voxel vehicle is beyond the padded view.
+#[test]
+fn target_line_reaches_the_view_from_an_offscreen_voxel() {
+    use glasnost_render::voxel;
+    use glasnost_sim::turning::Turning;
+
+    let look = ProjectileLook {
+        voxel: true,
+        ..Default::default()
+    };
+    let (mut live, mut scene, map, mut import, catalogue, assets, cart) = shell_live(look, true);
+    let idx = super::build::find_type(&import, Kind::Vehicles, b"CART").unwrap();
+    import
+        .arts
+        .get_mut(&(Kind::Vehicles, idx))
+        .unwrap()
+        .voxels
+        .insert("body".into(), b"shellx.vxl".to_vec());
+    let palettes = PaletteState::at_program_start(None, None, PaletteQuirks::default());
+    let options = Options::default();
+    let inputs = Inputs {
+        map: &map,
+        import: &import,
+        catalogue: &catalogue,
+        palettes: &palettes,
+        assets: &assets,
+        options: &options,
+        rules: None,
+        cells: None,
+    };
+    let other = testkit::spawn(
+        &mut live.world,
+        SimKind::Vehicle,
+        "CART",
+        0,
+        testkit::mid(24, -8, 8),
+        0,
+    );
+    for _ in 0..600 {
+        live.step();
+        if live.counts.shots > 0 {
+            break;
+        }
+    }
+    let target = glasnost_sim::world::Target::Cell(testkit::mid(24, 10, -10));
+    live.world.obj_mut(cart).unwrap().target = Some(target);
+    let b = glasnost_sim::combat::projectile::led_aim_point(&live.world, cart, target);
+    let end = project_lifted(b.x, b.y, b.z);
+    live.redraw(&inputs, &mut scene);
+    let full = line_pixels(&scene);
+    assert!(full.contains(&end));
+    // spec: S-0105 claim 26. The other vehicle's fresh pose can be
+    // rejected before rasterisation even while the firer's line runs.
+    let cached = |live: &Live, facing| {
+        live.voxel_cached(
+            Kind::Vehicles,
+            idx,
+            &voxel::body_key(voxel::RAMP_FLAT, facing, false, 0),
+        )
+    };
+    live.world.obj_mut(other).unwrap().body = Turning::at(32768);
+    assert!(!cached(&live, 32768));
+    live.battlefield = Some((end, (1, 1)));
+    live.redraw(&inputs, &mut scene);
+    assert_eq!(line_pixels(&scene), full);
+    assert!(!cached(&live, 32768));
+    // spec: S-0301 claim 24 b. Once the timer expires the firing
+    // vehicle itself can be culled on that first redraw.
+    live.world.tick += 15;
+    live.world.obj_mut(cart).unwrap().body = Turning::at(49152);
+    live.redraw(&inputs, &mut scene);
+    assert!(line_pixels(&scene).is_empty());
+    assert!(!cached(&live, 49152));
+    live.battlefield = None;
+    live.redraw(&inputs, &mut scene);
+    assert!(cached(&live, 32768) && cached(&live, 49152));
 }
 
 // design: watch mode. A line already in flight must respect a new

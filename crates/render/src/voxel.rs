@@ -1982,6 +1982,46 @@ impl VoxelModel {
         }
         out
     }
+
+    /// A conservative radius in screen pixels around the draw point,
+    /// including the copy margin, for this pose and HVA frame. Also bounds
+    /// a shadow drawn with *this* transform and frame around its own point.
+    /// Use the ordinary drawing path for `None` (including oversized art
+    /// that must still issue a diagnostic).
+    pub fn draw_radius(&self, frame: u32, draw: &Mat34) -> Option<i32> {
+        let mut limit = 0.0f32;
+        for (i, section) in self.sections.iter().enumerate() {
+            // spec: S-0105 claim 13, F0 and F5. The same transform and
+            // directed rounding as the rasterizer. Absolute coefficients
+            // at the largest absolute input on each axis bound every
+            // corner, including the bottom face and a piece's z = 0.
+            let g = if self.hva.is_some() {
+                draw.then(&self.section_transform(frame, i))
+            } else {
+                *draw
+            };
+            if !g.is_finite()
+                || !section
+                    .min
+                    .iter()
+                    .chain(&section.max)
+                    .all(|x| x.is_finite())
+            {
+                return None;
+            }
+            let p = std::array::from_fn(|j| section.min[j].abs().max(section.max[j].abs()));
+            let [x, y, _] = Mat34(g.0.map(|row| row.map(f32::abs))).apply(p);
+            limit = limit.max(x).max(y);
+        }
+        // spec: S-0105 F6 and F10. A shadow scales by at most one and
+        // shifts right. Both the centre and half the span are bounded by
+        // that shifted extent. Allow one more pixel for an odd copy size.
+        let extent = limit.ceil() + SHADOW_SHIFT.ceil();
+        if extent > (IMAGE_LIMIT / 2 - COPY_MARGIN) as f32 {
+            return None;
+        }
+        Some(2 * extent as i32 + COPY_MARGIN as i32 + 1)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2966,6 +3006,98 @@ fn footprint(sec: &Section, g: &Mat34, mu: f64, z: f32, quirks: &VoxelQuirks) ->
     Some(img.finish(centre))
 }
 
+/// Borrowed view of a placed voxel part image (`pixels` slice, dimensions and
+/// screen-space top-left offset relative to the draw point), avoiding a pixel
+/// buffer copy when excluding a vehicle's own parts from its shadow
+/// ([`exclude_own_image_slices`]).
+#[derive(Clone, Copy, Debug)]
+pub struct PartImageSlice<'a> {
+    /// Width of `pixels`.
+    pub width: u32,
+    /// Height of `pixels`.
+    pub height: u32,
+    /// Palette indices, row-major; 0 is transparent.
+    pub pixels: &'a [u8],
+    /// Screen position of `pixels`' top-left corner relative to the draw point.
+    pub offset: [i64; 2],
+}
+
+/// Zero-copy variant of [`exclude_own_image`] accepting borrowed
+/// [`PartImageSlice`] views directly (e.g. from `Scene::images`).
+///
+/// Walks only the overlap rectangle between `shadow` and each part slice,
+/// clearing every shadow pixel where any part pixel is non-transparent
+/// (S-0105 claim 39).
+pub fn exclude_own_image_slices(shadow: &mut PartImage, parts: &[PartImageSlice<'_>]) {
+    exclude_parts(shadow, parts.iter().copied());
+}
+
+fn exclude_parts<'a>(shadow: &mut PartImage, parts: impl Iterator<Item = PartImageSlice<'a>>) {
+    let (Ok(sw_u), Ok(sh_u)) = (
+        usize::try_from(shadow.width),
+        usize::try_from(shadow.height),
+    ) else {
+        return;
+    };
+    let Some(s_len) = sw_u.checked_mul(sh_u) else {
+        return;
+    };
+    if s_len == 0 || shadow.pixels.len() < s_len {
+        return;
+    }
+    let sx0 = shadow.offset[0];
+    let sy0 = shadow.offset[1];
+    let (Some(sx1), Some(sy1)) = (
+        sx0.checked_add(i64::from(shadow.width)),
+        sy0.checked_add(i64::from(shadow.height)),
+    ) else {
+        return;
+    };
+    for part in parts {
+        let (Ok(pw_u), Ok(ph_u)) = (usize::try_from(part.width), usize::try_from(part.height))
+        else {
+            continue;
+        };
+        let Some(p_len) = pw_u.checked_mul(ph_u) else {
+            continue;
+        };
+        if p_len == 0 || part.pixels.len() < p_len {
+            continue;
+        }
+        let px0 = part.offset[0];
+        let py0 = part.offset[1];
+        let (Some(px1), Some(py1)) = (
+            px0.checked_add(i64::from(part.width)),
+            py0.checked_add(i64::from(part.height)),
+        ) else {
+            continue;
+        };
+        let x0 = sx0.max(px0);
+        let y0 = sy0.max(py0);
+        let x1 = sx1.min(px1);
+        let y1 = sy1.min(py1);
+        if x0 >= x1 || y0 >= y1 {
+            continue;
+        }
+        let n = (x1 - x0) as usize;
+        let s_col = (x0 - sx0) as usize;
+        let p_col = (x0 - px0) as usize;
+        for y in y0..y1 {
+            let s_off = (y - sy0) as usize * sw_u + s_col;
+            let p_off = (y - py0) as usize * pw_u + p_col;
+            // spec: S-0105 claim 39 (a non-transparent part pixel at the same screen position excludes the shadow pixel)
+            for (spx, &ppx) in shadow.pixels[s_off..s_off + n]
+                .iter_mut()
+                .zip(&part.pixels[p_off..p_off + n])
+            {
+                if ppx != 0 {
+                    *spx = 0;
+                }
+            }
+        }
+    }
+}
+
 /// Excludes a vehicle's own image from its shadow (S-0105 claim 39): every
 /// shadow pixel at a screen position (relative to the shared draw point)
 /// where any of `parts`, the completed body, turret and barrel images, is
@@ -2973,21 +3105,13 @@ fn footprint(sec: &Section, g: &Mat34, mu: f64, z: f32, quirks: &VoxelQuirks) ->
 /// tested on its own; the scene's depth test plays no part. Applied on
 /// every appearance to the unmasked footprint, fresh or reused.
 pub fn exclude_own_image(shadow: &mut PartImage, parts: &[&PartImage]) {
-    let w = shadow.width as usize;
-    for (i, px) in shadow.pixels.iter_mut().enumerate() {
-        if *px == 0 {
-            continue;
-        }
-        let x = shadow.offset[0] + (i % w) as i64;
-        let y = shadow.offset[1] + (i / w) as i64;
-        // spec: S-0105 claim 39 (a non-transparent part pixel at the same screen position excludes the shadow pixel)
-        if parts
-            .iter()
-            .any(|p| p.at_screen(x, y).is_some_and(|v| v != 0))
-        {
-            *px = 0;
-        }
-    }
+    let slices = parts.iter().map(|p| PartImageSlice {
+        width: p.width,
+        height: p.height,
+        pixels: &p.pixels,
+        offset: p.offset,
+    });
+    exclude_parts(shadow, slices);
 }
 
 // ---------------------------------------------------------------------------
@@ -3578,6 +3702,53 @@ mod tests {
             }
         }
         t
+    }
+
+    /// spec: S-0105 claims 13, 25 and 31, F6 and F10. Compare the early
+    /// bound with the actual retained rectangles, including a translated
+    /// HVA, asymmetric coordinates and the shadow's independent frame.
+    #[test]
+    fn draw_radius_contains_every_posed_copy_and_shadow() {
+        let limb = filled([4, 3, 5], [-2.5, 1.0, -6.0], [3.0, 7.5, 3.5], 2, 4, 0);
+        let hva = hva_of(&[
+            vec![Mat34::IDENTITY],
+            vec![Mat34::IDENTITY.translate([735.25, -101.5, 49.0])],
+        ]);
+        let model = VoxelModel::from_sections(vec![limb], Some(&hva), &q());
+        let check = |r: i32, img: PartImage| {
+            let r = i64::from(r);
+            for (p, n) in img.offset.into_iter().zip([img.width, img.height]) {
+                assert!(p >= -r && p + i64::from(n) - 1 <= r);
+            }
+        };
+        for heading in 0..32 {
+            let pose = vehicle_parts_rocking(
+                raw32(heading),
+                0,
+                0,
+                0,
+                &Rocking::new(0.13, -0.21, [4, 3, 5]),
+                &q(),
+            );
+            for f in 0..2 {
+                let r = model.draw_radius(f, &pose.body).unwrap();
+                check(
+                    r,
+                    draw_model(&model, f, &pose.body, None, false, &q()).unwrap(),
+                );
+            }
+            let r = model.draw_radius(0, &pose.shadow).unwrap();
+            for aircraft in [false, true] {
+                check(
+                    r,
+                    draw_shadow(&model, 0, &pose.shadow, 1, aircraft, &q()).unwrap(),
+                );
+            }
+        }
+        let huge = Mat34::IDENTITY.translate([IMAGE_LIMIT as f32, 0.0, 0.0]);
+        assert_eq!(model.draw_radius(0, &huge), None);
+        let invalid = Mat34::IDENTITY.translate([f32::NAN, 1.0, 1.0]);
+        assert_eq!(model.draw_radius(0, &invalid), None);
     }
 
     // --- Terms ---
@@ -6245,5 +6416,170 @@ mod tests {
         // and the farther voxel then fails the test.
         let img = draw_model(&m, 0, &id, Some(&vpl), true, &q()).unwrap();
         assert!(img.opaque().is_empty());
+    }
+
+    /// Independent per-pixel reference for S-0105 claim 39 using `PartImage::at_screen`.
+    fn reference_exclude_own_image(shadow: &PartImage, parts: &[&PartImage]) -> PartImage {
+        let mut out = shadow.clone();
+        let w = out.width as usize;
+        if w == 0 || out.height == 0 {
+            return out;
+        }
+        for (i, px) in out.pixels.iter_mut().enumerate() {
+            if *px == 0 {
+                continue;
+            }
+            let x = out.offset[0] + (i % w) as i64;
+            let y = out.offset[1] + (i / w) as i64;
+            if parts
+                .iter()
+                .any(|p| p.at_screen(x, y).is_some_and(|v| v != 0))
+            {
+                *px = 0;
+            }
+        }
+        out
+    }
+
+    /// spec: S-0105 claim 39 (every shadow pixel at a screen position where any
+    /// own part pixel is non-transparent becomes transparent; checked against
+    /// an independent per-pixel `at_screen` reference and extreme bounds).
+    #[test]
+    fn exclude_own_image_slices_matches_independent_at_screen_reference() {
+        let shadow_base = PartImage {
+            width: 10,
+            height: 8,
+            pixels: (0..80).map(|i| if i % 3 == 0 { 0 } else { 1 }).collect(),
+            offset: [-4, -3],
+            copy_size: [10, 8],
+        };
+        // Partial overlap on top-left with transparent holes.
+        let p_tl = PartImage {
+            width: 6,
+            height: 5,
+            pixels: (0..30).map(|i| if i % 2 == 0 { 7 } else { 0 }).collect(),
+            offset: [-6, -5],
+            copy_size: [6, 5],
+        };
+        // Partial overlap on bottom-right overlapping p_tl's neighbourhood.
+        let p_br = PartImage {
+            width: 5,
+            height: 6,
+            pixels: (0..30).map(|i| if i % 4 == 1 { 9 } else { 0 }).collect(),
+            offset: [3, 1],
+            copy_size: [5, 6],
+        };
+        // Interior overlapping part sharing pixels with both p_tl and p_br.
+        let p_mid = PartImage {
+            width: 8,
+            height: 4,
+            pixels: (0..32).map(|i| if i % 5 == 0 { 11 } else { 0 }).collect(),
+            offset: [-2, -1],
+            copy_size: [8, 4],
+        };
+        // Completely transparent overlapping part (must leave shadow untouched).
+        let p_trans = PartImage {
+            width: 10,
+            height: 8,
+            pixels: vec![0; 80],
+            offset: [-4, -3],
+            copy_size: [10, 8],
+        };
+        // Disjoint part far outside the shadow.
+        let p_outside = PartImage {
+            width: 3,
+            height: 3,
+            pixels: vec![5; 9],
+            offset: [50, 50],
+            copy_size: [3, 3],
+        };
+        // Empty parts (zero width, zero height, both zero).
+        let p_empty_w = PartImage {
+            width: 0,
+            height: 5,
+            pixels: Vec::new(),
+            offset: [-2, -2],
+            copy_size: [0, 5],
+        };
+        let p_empty_h = PartImage {
+            width: 5,
+            height: 0,
+            pixels: Vec::new(),
+            offset: [-2, -2],
+            copy_size: [5, 0],
+        };
+
+        let owned_parts = [
+            &p_tl, &p_br, &p_mid, &p_trans, &p_outside, &p_empty_w, &p_empty_h,
+        ];
+        let expected = reference_exclude_own_image(&shadow_base, &owned_parts);
+        assert_ne!(
+            expected.pixels, shadow_base.pixels,
+            "parts must actually exclude shadow pixels"
+        );
+
+        let mut via_owned = shadow_base.clone();
+        exclude_own_image(&mut via_owned, &owned_parts);
+        assert_eq!(via_owned, expected);
+
+        let mut via_slices = shadow_base.clone();
+        let slices: Vec<PartImageSlice<'_>> = owned_parts
+            .iter()
+            .map(|p| PartImageSlice {
+                width: p.width,
+                height: p.height,
+                pixels: &p.pixels,
+                offset: p.offset,
+            })
+            .collect();
+        exclude_own_image_slices(&mut via_slices, &slices);
+        assert_eq!(via_slices, expected);
+
+        // Extreme i64::MAX offsets and huge 65536x65536 dimensions with empty
+        // slices must never panic or corrupt valid shadow pixels.
+        let mut safe_shadow = shadow_base.clone();
+        let extreme_parts = [
+            PartImageSlice {
+                width: 4,
+                height: 4,
+                pixels: &[1; 16],
+                offset: [i64::MAX, i64::MAX],
+            },
+            PartImageSlice {
+                width: 4,
+                height: 4,
+                pixels: &[1; 16],
+                offset: [i64::MAX - 1, 0],
+            },
+            PartImageSlice {
+                width: 65536,
+                height: 65536,
+                pixels: &[],
+                offset: [-4, -3],
+            },
+        ];
+        exclude_own_image_slices(&mut safe_shadow, &extreme_parts);
+        assert_eq!(safe_shadow, shadow_base);
+
+        // Extreme shadow offset and 65536x65536 empty shadow must not panic.
+        let mut max_offset_shadow = PartImage {
+            width: 4,
+            height: 4,
+            pixels: vec![1; 16],
+            offset: [i64::MAX, i64::MAX],
+            copy_size: [4, 4],
+        };
+        exclude_own_image_slices(&mut max_offset_shadow, &extreme_parts);
+        assert_eq!(max_offset_shadow.pixels, vec![1; 16]);
+
+        let mut huge_empty_shadow = PartImage {
+            width: 65536,
+            height: 65536,
+            pixels: Vec::new(),
+            offset: [0, 0],
+            copy_size: [0, 0],
+        };
+        exclude_own_image_slices(&mut huge_empty_shadow, &slices);
+        assert!(huge_empty_shadow.pixels.is_empty());
     }
 }

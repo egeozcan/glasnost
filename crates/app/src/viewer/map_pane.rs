@@ -1685,11 +1685,11 @@ mod tests {
         let frames = (0..PIECES)
             .map(|i| {
                 let v = if i == usize::from(FULL_COVER) { 0 } else { 254 };
-                Some(CoverFrame {
-                    image: IndexedImage::new(60, 30, vec![v; 60 * 30]).unwrap(),
-                    x: 0,
-                    y: 0,
-                })
+                Some(CoverFrame::new(
+                    IndexedImage::new(60, 30, vec![v; 60 * 30]).unwrap(),
+                    0,
+                    0,
+                ))
             })
             .collect();
         cover::CoverSprites {

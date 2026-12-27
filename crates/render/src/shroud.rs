@@ -15,6 +15,8 @@
 //! skirmish (S-0409 claim 19, S-0412 claim 1), so the fog rules here are
 //! the deferred ones of claims 3 and 4; no skirmish reaches them.
 
+use std::sync::Arc;
+
 use glasnost_fmt::image::IndexedImage;
 use glasnost_fmt::shp::Shp;
 
@@ -160,35 +162,66 @@ const T1: [(u8, u8); 31] = [
     (NW | NE | SE | SW, 46),
 ];
 
+/// Precomputed lookup table mapping any 8-bit raw neighbour mask
+/// (`N | E<<1 | S<<2 | W<<3 | NW<<4 | NE<<5 | SE<<6 | SW<<7`) directly to
+/// its S-0110 claim 2 cover piece (0 … 46), replacing the runtime linear
+/// search over [`T1`].
+// spec: S-0110 claim 2, T1
+const PIECE_LUT: [u8; 256] = {
+    let mut lut = [0u8; 256];
+    let mut raw = 0usize;
+    while raw < 256 {
+        let m = raw as u8;
+        let n = m & N != 0;
+        let e = m & E != 0;
+        let s = m & S != 0;
+        let w = m & W != 0;
+        let mut set = m & 0x0F;
+        if (m & NW != 0) && !n && !w {
+            set |= NW;
+        }
+        if (m & NE != 0) && !n && !e {
+            set |= NE;
+        }
+        if (m & SE != 0) && !s && !e {
+            set |= SE;
+        }
+        if (m & SW != 0) && !s && !w {
+            set |= SW;
+        }
+        if set & 0xF0 == 0 {
+            lut[raw] = set;
+        } else {
+            let mut k = 0;
+            let mut found = 0;
+            while k < T1.len() {
+                if T1[k].0 == set {
+                    found = T1[k].1;
+                    break;
+                }
+                k += 1;
+            }
+            lut[raw] = found;
+        }
+        raw += 1;
+    }
+    lut
+};
+
 /// The piece for a set of covered neighbours (S-0110 claim 2).
+#[inline]
 pub fn piece(c: Covered) -> u8 {
     // spec: S-0110 claim 2 (the reduced set: the covered sides, and each covered corner neither of
-    // whose two adjacent sides is covered)
-    let corner = |on: bool, a: bool, b: bool| on && !a && !b;
-    let mut set = 0u8;
-    for (on, bit) in [
-        (c.n, N),
-        (c.e, E),
-        (c.s, S),
-        (c.w, W),
-        (corner(c.nw, c.n, c.w), NW),
-        (corner(c.ne, c.n, c.e), NE),
-        (corner(c.se, c.s, c.e), SE),
-        (corner(c.sw, c.s, c.w), SW),
-    ] {
-        if on {
-            set |= bit;
-        }
-    }
-    if set & 0xF0 == 0 {
-        // spec: S-0110 claim 2 (sides only: 1·[N] + 2·[E] + 4·[S] + 8·[W])
-        return set;
-    }
-    // spec: S-0110 claim 2 (otherwise the entry of table T1)
-    T1.iter()
-        .find(|(s, _)| *s == set)
-        .map(|(_, p)| *p)
-        .expect("every reduced set with a corner is in T1")
+    // whose two adjacent sides is covered; sides-only sum 1·[N] + 2·[E] + 4·[S] + 8·[W], else T1)
+    let raw = u8::from(c.n)
+        | (u8::from(c.e) << 1)
+        | (u8::from(c.s) << 2)
+        | (u8::from(c.w) << 3)
+        | (u8::from(c.nw) << 4)
+        | (u8::from(c.ne) << 5)
+        | (u8::from(c.se) << 6)
+        | (u8::from(c.sw) << 7);
+    PIECE_LUT[usize::from(raw)]
 }
 
 /// The piece of a cell (S-0110 claims 1 and 4): 15 when the cell itself is
@@ -229,13 +262,76 @@ pub fn glow_pixel(a: u8, g: u8) -> u8 {
 /// the rectangle's position on the sprite's canvas.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CoverFrame {
+    // Shared by the drawing and its snapshot. Replacing a frame leaves
+    // the previous pixels available for an exact comparison.
     /// The frame's rectangle (palette indices, all of them meaningful:
     /// index 0 is a value, not transparency).
-    pub image: IndexedImage,
+    image: Arc<IndexedImage>,
     /// Left edge of the rectangle inside the cell's canvas.
     pub x: i32,
     /// Top edge of the rectangle inside the cell's canvas.
     pub y: i32,
+    /// Precomputed: every pixel in the frame is [`SHROUD_TRANSPARENT`], so
+    /// applying it as a shroud piece changes no pixel.
+    shroud_noop: bool,
+    /// Applying the frame to the starting light leaves every pixel at 127.
+    /// An actual write of 127 may still replace an earlier cover's value.
+    shroud_default: bool,
+    /// Precomputed: every pixel in the frame is ≥ [`FOG_NEUTRAL`], so
+    /// applying it as a fog piece changes no pixel.
+    fog_noop: bool,
+}
+
+impl CoverFrame {
+    /// Creates a cover frame and precomputes which cover operations it leaves unchanged.
+    pub fn new(image: IndexedImage, x: i32, y: i32) -> Self {
+        // spec: S-0110 claim 5. Only index 254 preserves every incoming
+        // shroud value. Fog indices at or above 127 leave it unchanged.
+        let pixels = image.pixels();
+        let shroud_noop = pixels.iter().all(|&v| v == SHROUD_TRANSPARENT);
+        let shroud_default = shroud_noop
+            || pixels
+                .iter()
+                .all(|&v| v == SHROUD_TRANSPARENT || i32::from(v) == DEFAULT_LIGHT_ALPHA);
+        let fog_noop = pixels.iter().all(|&v| i32::from(v) >= FOG_NEUTRAL);
+        Self {
+            image: Arc::new(image),
+            x,
+            y,
+            shroud_noop,
+            shroud_default,
+            fog_noop,
+        }
+    }
+
+    /// The frame's decoded indexed image.
+    #[inline]
+    pub fn image(&self) -> &IndexedImage {
+        &self.image
+    }
+
+    /// Replaces the frame's image and recomputes its precomputed flags.
+    pub fn set_image(&mut self, image: IndexedImage) {
+        *self = Self::new(image, self.x, self.y);
+    }
+
+    /// Whether applying this frame as a shroud piece changes no pixel.
+    #[inline]
+    pub fn is_shroud_noop(&self) -> bool {
+        self.shroud_noop
+    }
+
+    /// Whether a shroud piece preserves an initially uniform default
+    /// light buffer. This permits writing 127 as well as transparency.
+    pub fn preserves_default_shroud(&self) -> bool {
+        self.shroud_default
+    }
+
+    /// Whether applying this frame as a fog piece changes no pixel.
+    #[inline]
+    pub fn is_fog_noop(&self) -> bool {
+        self.fog_noop
+    }
 }
 
 /// The shroud sprite or the fog sprite (S-0110 claim 3).
@@ -252,11 +348,8 @@ impl CoverSprite {
             .map(|i| {
                 let f = shp.frames[i];
                 let image = shp.decode_frame(i).ok()?;
-                (image.width() > 0 && image.height() > 0).then(|| CoverFrame {
-                    image,
-                    x: i32::from(f.x),
-                    y: i32::from(f.y),
-                })
+                (image.width() > 0 && image.height() > 0)
+                    .then(|| CoverFrame::new(image, i32::from(f.x), i32::from(f.y)))
             })
             .collect();
         Self { frames }
@@ -335,36 +428,41 @@ pub struct Glow<'a> {
     pub y: i32,
 }
 
-/// A view's light-alpha rows: world pixel of the top-left corner and size.
+/// The view and the part being updated, both in widened world coordinates.
+/// The right and bottom edges are exclusive.
 struct AlphaView {
-    origin: (i32, i32),
-    w: i32,
-    h: i32,
+    origin: (i64, i64),
+    stride: usize,
+    left: i64,
+    top: i64,
+    right: i64,
+    bottom: i64,
 }
 
 /// Applies one cover frame of a cell whose canvas has its top-left corner
-/// at world pixel `canvas`, with the pixel rule `f`.
+/// at world pixel `canvas`, clipped to `view`'s sub-rectangle, with the
+/// pixel rule `f`.
 fn apply_frame(
     a: &mut [u8],
     view: &AlphaView,
-    canvas: (i32, i32),
+    canvas: (i64, i64),
     frame: &CoverFrame,
     f: impl Fn(u8, u8) -> u8,
 ) {
     let (cl, ct) = canvas;
-    let (fw, fh) = (frame.image.width() as i32, frame.image.height() as i32);
-    // spec: S-0110 claim 7 (pixels outside the 60 × 30 canvas are not applied); claim 5
-    // (pixels outside the frame's own rectangle are not touched)
-    let x0 = frame.x.max(0);
-    let y0 = frame.y.max(0);
-    let x1 = (frame.x + fw).min(CANVAS_WIDTH);
-    let y1 = (frame.y + fh).min(CANVAS_HEIGHT);
-    // Pixels outside the view are not stored: clip the canvas columns and
-    // rows to it once.
-    let x0 = x0.max(view.origin.0 - cl);
-    let x1 = x1.min(view.origin.0 - cl + view.w);
-    let y0 = y0.max(view.origin.1 - ct);
-    let y1 = y1.min(view.origin.1 - ct + view.h);
+    let (fw, fh) = (
+        i64::from(frame.image.width()),
+        i64::from(frame.image.height()),
+    );
+    let (fx, fy) = (i64::from(frame.x), i64::from(frame.y));
+    // spec: S-0110 claims 5 and 7. A pixel must be in the frame, its
+    // 60 × 30 canvas and the part of the view being recomputed.
+    let x0 = fx.max(0).max(view.left - cl);
+    let y0 = fy.max(0).max(view.top - ct);
+    let x1 = (fx + fw).min(i64::from(CANVAS_WIDTH)).min(view.right - cl);
+    let y1 = (fy + fh)
+        .min(i64::from(CANVAS_HEIGHT))
+        .min(view.bottom - ct);
     if x0 >= x1 || y0 >= y1 {
         return;
     }
@@ -372,20 +470,175 @@ fn apply_frame(
     let px = frame.image.pixels();
     for cy in y0..y1 {
         let vy = ct + cy - view.origin.1;
-        let src = ((cy - frame.y) * fw + (x0 - frame.x)) as usize;
-        let dst = (vy * view.w + cl + x0 - view.origin.0) as usize;
+        let src = (cy - fy) as usize * fw as usize + (x0 - fx) as usize;
+        let dst = vy as usize * view.stride + (cl + x0 - view.origin.0) as usize;
         for (d, &v) in a[dst..dst + n].iter_mut().zip(&px[src..src + n]) {
             *d = f(*d, v);
         }
     }
 }
 
+/// Recomputes the light-alpha values of the view sub-rectangle `rect`
+/// (`[x, y, width, height]` in view pixels) in place inside `a` (which holds
+/// the full view of `size` at world pixel `origin`, row by row).
+/// Supply `covers` and `glows` in the order required by [`light_alpha`].
+#[allow(clippy::too_many_arguments)]
+pub fn light_alpha_rect_into(
+    a: &mut [u8],
+    origin: (i32, i32),
+    size: (u32, u32),
+    rect: [u32; 4],
+    covers: &[Cover],
+    sprites: Sprites<'_>,
+    glows: &[Glow<'_>],
+    q: &ShroudQuirks,
+) {
+    light_alpha_rect_inner(a, origin, size, rect, true, covers, sprites, glows, q);
+}
+
+/// Recomputes the full view's light-alpha values in place inside `a` (which
+/// must have length `size.0 * size.1`), reusing the allocation.
+/// Supply `covers` and `glows` in the order required by [`light_alpha`].
+pub fn light_alpha_into(
+    a: &mut [u8],
+    origin: (i32, i32),
+    size: (u32, u32),
+    covers: &[Cover],
+    sprites: Sprites<'_>,
+    glows: &[Glow<'_>],
+    q: &ShroudQuirks,
+) {
+    light_alpha_rect_inner(
+        a,
+        origin,
+        size,
+        [0, 0, size.0, size.1],
+        true,
+        covers,
+        sprites,
+        glows,
+        q,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn light_alpha_rect_inner(
+    a: &mut [u8],
+    origin: (i32, i32),
+    size: (u32, u32),
+    rect: [u32; 4],
+    reset: bool,
+    covers: &[Cover],
+    sprites: Sprites<'_>,
+    glows: &[Glow<'_>],
+    q: &ShroudQuirks,
+) {
+    let (w, h) = (i64::from(size.0), i64::from(size.1));
+    if (size.0 as usize).checked_mul(size.1 as usize) != Some(a.len()) {
+        return;
+    }
+    let vx0 = i64::from(rect[0]).min(w);
+    let vy0 = i64::from(rect[1]).min(h);
+    let vx1 = (vx0 + i64::from(rect[2])).min(w);
+    let vy1 = (vy0 + i64::from(rect[3])).min(h);
+    if vx0 >= vx1 || vy0 >= vy1 {
+        return;
+    }
+    if reset {
+        // spec: S-0110 claim 5 (the value is 127 before any cover or glow acts in a drawn frame)
+        if vx0 == 0 && vy0 == 0 && vx1 == w && vy1 == h {
+            a.fill(DEFAULT_LIGHT_ALPHA as u8);
+        } else {
+            let rw = (vx1 - vx0) as usize;
+            for vy in vy0..vy1 {
+                let dst = vy as usize * w as usize + vx0 as usize;
+                a[dst..dst + rw].fill(DEFAULT_LIGHT_ALPHA as u8);
+            }
+        }
+    }
+    // spec: S-0110 claim 3 (fog off: shroud pieces from the shroud sprite; fog on: both covers from
+    // the fog sprite)
+    let shroud_sprite = if sprites.fog_of_war {
+        sprites.fog
+    } else {
+        sprites.shroud
+    };
+    let origin = (i64::from(origin.0), i64::from(origin.1));
+    let view = AlphaView {
+        origin,
+        stride: w as usize,
+        left: origin.0 + vx0,
+        top: origin.1 + vy0,
+        right: origin.0 + vx1,
+        bottom: origin.1 + vy1,
+    };
+    for c in covers {
+        let (cl, ct) = canvas_origin(c.cell, c.level, q);
+        let (cl, ct) = (i64::from(cl), i64::from(ct));
+        if q.shroud_on_flat_grid && ct >= view.bottom {
+            // Covers are ordered by increasing x + y, so the top never decreases.
+            break;
+        }
+        if cl + i64::from(CANVAS_WIDTH) <= view.left
+            || cl >= view.right
+            || ct + i64::from(CANVAS_HEIGHT) <= view.top
+            || ct >= view.bottom
+        {
+            continue;
+        }
+        // spec: S-0110 State and ordering (S_i then F_i per cell, cells by increasing x + y)
+        if let Some(frame) = shroud_sprite.and_then(|s| s.frame(c.shroud))
+            && !frame.shroud_noop
+        {
+            apply_frame(a, &view, (cl, ct), frame, shroud_pixel);
+        }
+        if let Some(fog) = c.fog
+            && let Some(frame) = sprites.fog.and_then(|s| s.frame(fog))
+            && !frame.fog_noop
+        {
+            apply_frame(a, &view, (cl, ct), frame, fog_pixel);
+        }
+    }
+    for g in glows {
+        let (gw, gh) = (i64::from(g.image.width()), i64::from(g.image.height()));
+        let px = g.image.pixels();
+        // design: perf (#550): only the glow's rows and columns in the sub-rect are walked, in order
+        let dx = i64::from(g.x) - origin.0;
+        let dy = i64::from(g.y) - origin.1;
+        let gx0 = (vx0 - dx).clamp(0, gw);
+        let gx1 = (vx1 - dx).clamp(0, gw);
+        let gy0 = (vy0 - dy).clamp(0, gh);
+        let gy1 = (vy1 - dy).clamp(0, gh);
+        if gx0 >= gx1 || gy0 >= gy1 {
+            continue;
+        }
+        let n = (gx1 - gx0) as usize;
+        let vx_start = (dx + gx0) as usize;
+        let src_x = gx0 as usize;
+        let w_usize = w as usize;
+        let gw_usize = gw as usize;
+        for gy in gy0..gy1 {
+            let vy = (gy + dy) as usize;
+            let dst = vy * w_usize + vx_start;
+            let src = (gy as usize) * gw_usize + src_x;
+            // spec: S-0110 claim 6 (every pixel of the glow's rectangle in the view takes part;
+            // no index is skipped)
+            for (d, &v) in a[dst..dst + n].iter_mut().zip(&px[src..src + n]) {
+                *d = glow_pixel(*d, v);
+            }
+        }
+    }
+}
+
 /// The light-alpha values of a view at world pixel `origin` of `size`,
-/// row by row, after the covers and glows of one drawn frame (S-0110
-/// claims 5 to 7 and 10, *Observable order*). `covers` must be ordered by
-/// increasing *x* + *y* of their cells (cells with equal sums have canvases
-/// that do not overlap). Glows act after every cover, in the order given
-/// (their order is an open question of S-0110).
+/// row by row, after the covers and glows of one drawn frame.
+///
+/// Supply `covers` by increasing cell *x* + *y*. Each pixel starts at 127
+/// and receives shroud then fog for each cell (S-0110 claims 5, 7 and 10).
+/// Supply `glows` in the order their objects entered play, earliest first,
+/// preserving the saved order after a load. They act in that order after
+/// all covers (S-0110 claims 6, 11 and 12). The same order applies to
+/// [`light_alpha_into`] and [`light_alpha_rect_into`].
 pub fn light_alpha(
     origin: (i32, i32),
     size: (u32, u32),
@@ -394,72 +647,25 @@ pub fn light_alpha(
     glows: &[Glow<'_>],
     q: &ShroudQuirks,
 ) -> Vec<u8> {
-    let (w, h) = (size.0 as i32, size.1 as i32);
-    // spec: S-0110 claim 5 (the value is 127 before any cover or glow acts in a drawn frame)
-    let mut a = vec![DEFAULT_LIGHT_ALPHA as u8; (w.max(0) * h.max(0)) as usize];
-    // spec: S-0110 claim 3 (fog off: shroud pieces from the shroud sprite; fog on: both covers from
-    // the fog sprite)
-    let shroud_sprite = if sprites.fog_of_war {
-        sprites.fog
-    } else {
-        sprites.shroud
+    let Some(n) = (size.0 as usize)
+        .checked_mul(size.1 as usize)
+        .filter(|&n| n <= i32::MAX as usize)
+    else {
+        return Vec::new();
     };
-    // Whether a piece's frame changes no value (every pixel the transparent
-    // index for shroud, the neutral value or above for fog), found once a
-    // call per piece: such a frame is skipped (M8 step C4; the result is
-    // the same).
-    let mut shroud_noop = [None::<bool>; 256];
-    let mut fog_noop = [None::<bool>; 256];
-    let view = AlphaView { origin, w, h };
-    for c in covers {
-        let (cl, ct) = canvas_origin(c.cell, c.level, q);
-        // spec: S-0110 State and ordering (S_i then F_i per cell, cells by increasing x + y)
-        if let Some(frame) = shroud_sprite.and_then(|s| s.frame(c.shroud)) {
-            let noop = shroud_noop[usize::from(c.shroud)].get_or_insert_with(|| {
-                frame
-                    .image
-                    .pixels()
-                    .iter()
-                    .all(|&v| v == SHROUD_TRANSPARENT)
-            });
-            if !*noop {
-                apply_frame(&mut a, &view, (cl, ct), frame, shroud_pixel);
-            }
-        }
-        if let Some(fog) = c.fog
-            && let Some(frame) = sprites.fog.and_then(|s| s.frame(fog))
-        {
-            let noop = fog_noop[usize::from(fog)].get_or_insert_with(|| {
-                frame
-                    .image
-                    .pixels()
-                    .iter()
-                    .all(|&v| i32::from(v) >= FOG_NEUTRAL)
-            });
-            if !*noop {
-                apply_frame(&mut a, &view, (cl, ct), frame, fog_pixel);
-            }
-        }
-    }
-    for g in glows {
-        let (gw, gh) = (g.image.width() as i32, g.image.height() as i32);
-        let px = g.image.pixels();
-        // design: perf (#550): only the glow's rows and columns in the view are walked, in the
-        // same order
-        let (dx, dy) = (g.x - origin.0, g.y - origin.1);
-        let (gx0, gx1) = ((-dx).clamp(0, gw), (w - dx).clamp(0, gw));
-        let (gy0, gy1) = ((-dy).clamp(0, gh), (h - dy).clamp(0, gh));
-        for gy in gy0..gy1 {
-            let vy = gy + dy;
-            for gx in gx0..gx1 {
-                let vx = gx + dx;
-                // spec: S-0110 claim 6 (every pixel of the glow's rectangle in the view takes part;
-                // no index is skipped)
-                let i = (vy * w + vx) as usize;
-                a[i] = glow_pixel(a[i], px[(gy * gw + gx) as usize]);
-            }
-        }
-    }
+    // spec: S-0110 claim 5 (the value is 127 before any cover or glow acts in a drawn frame)
+    let mut a = vec![DEFAULT_LIGHT_ALPHA as u8; n];
+    light_alpha_rect_inner(
+        &mut a,
+        origin,
+        size,
+        [0, 0, size.0, size.1],
+        false,
+        covers,
+        sprites,
+        glows,
+        q,
+    );
     a
 }
 
@@ -589,11 +795,11 @@ mod tests {
         CoverSprite {
             frames: (0..PIECES)
                 .map(|_| {
-                    Some(CoverFrame {
-                        image: IndexedImage::new(w, h, vec![v; (w * h) as usize]).unwrap(),
+                    Some(CoverFrame::new(
+                        IndexedImage::new(w, h, vec![v; (w * h) as usize]).unwrap(),
                         x,
                         y,
-                    })
+                    ))
                 })
                 .collect(),
         }
@@ -899,11 +1105,11 @@ mod tests {
                         1 => (0..w * h).map(|_| values[next(8) as usize]).collect(),
                         _ => (0..w * h).map(|_| 127 + next(129) as u8).collect(),
                     };
-                    Some(CoverFrame {
-                        image: IndexedImage::new(w, h, pixels).unwrap(),
-                        x: next(30) as i32 - 10,
-                        y: next(20) as i32 - 6,
-                    })
+                    Some(CoverFrame::new(
+                        IndexedImage::new(w, h, pixels).unwrap(),
+                        next(30) as i32 - 10,
+                        next(20) as i32 - 6,
+                    ))
                 })
                 .collect(),
         };
@@ -942,8 +1148,134 @@ mod tests {
                 plain,
                 "round {round}"
             );
+            // Sub-rectangle updates match the full buffer pixel-for-pixel.
+            let mut tiled = vec![0u8; (size.0 * size.1) as usize];
+            let mx = size.0 / 2;
+            let my = size.1 / 2;
+            for r in [
+                [0, 0, mx, my],
+                [mx, 0, size.0 - mx, my],
+                [0, my, mx, size.1 - my],
+                [mx, my, size.0 - mx, size.1 - my],
+            ] {
+                light_alpha_rect_into(&mut tiled, origin, size, r, &covers, sprites, &[], &q);
+            }
+            assert_eq!(tiled, plain, "round {round} sub-rects");
         }
         // Most rounds change some values, so the comparison means something.
         assert!(changed >= 12, "{changed} rounds changed values");
+    }
+
+    /// spec: S-0110 claim 2, T1: the 256-entry LUT matches the direct
+    /// corner-reduction + T1 search for every neighbour bitmask.
+    #[test]
+    fn piece_lut_matches_t1_for_all_256_masks() {
+        for m in 0..=255u8 {
+            let b = |i: u8| m & (1 << i) != 0;
+            let c = Covered {
+                n: b(0),
+                e: b(1),
+                s: b(2),
+                w: b(3),
+                nw: b(4),
+                ne: b(5),
+                se: b(6),
+                sw: b(7),
+            };
+            let corner = |on: bool, x: bool, y: bool| on && !x && !y;
+            let mut set = 0u8;
+            for (on, bit) in [
+                (c.n, N),
+                (c.e, E),
+                (c.s, S),
+                (c.w, W),
+                (corner(c.nw, c.n, c.w), NW),
+                (corner(c.ne, c.n, c.e), NE),
+                (corner(c.se, c.s, c.e), SE),
+                (corner(c.sw, c.s, c.w), SW),
+            ] {
+                if on {
+                    set |= bit;
+                }
+            }
+            let expected = if set & 0xF0 == 0 {
+                set
+            } else {
+                T1.iter().find(|(s, _)| *s == set).unwrap().1
+            };
+            assert_eq!(piece(c), expected, "mask {m:#010b}");
+        }
+    }
+
+    /// spec: S-0110 claim 5. An index of 127 preserves the initial light
+    /// but writes it over a previous cover. It cannot be skipped in general.
+    #[test]
+    fn neutral_shroud_writes_are_distinct_from_transparency() {
+        let mut f = CoverFrame::new(IndexedImage::new(2, 1, vec![127, 254]).unwrap(), 0, 0);
+        assert!(f.preserves_default_shroud());
+        assert!(!f.is_shroud_noop());
+        assert_eq!(shroud_pixel(50, f.image().pixels()[0]), 127);
+        f.set_image(IndexedImage::new(2, 1, vec![126, 254]).unwrap());
+        assert!(!f.preserves_default_shroud());
+        assert!(!f.is_fog_noop());
+        f.set_image(IndexedImage::new(2, 1, vec![254; 2]).unwrap());
+        assert!(f.preserves_default_shroud() && f.is_shroud_noop() && f.is_fog_noop());
+    }
+
+    /// spec: S-0110 claim 5. Only the part intersecting the view resets.
+    #[test]
+    fn oversized_light_rect_clips_without_wrapping_its_far_edge() {
+        let mut a = [0; 6];
+        let q = ShroudQuirks::default();
+        light_alpha_rect_into(
+            &mut a,
+            (0, 0),
+            (3, 2),
+            [1, 0, u32::MAX, u32::MAX],
+            &[],
+            sprites_none(),
+            &[],
+            &q,
+        );
+        assert_eq!(a, [0, 127, 127, 0, 127, 127]);
+        light_alpha_rect_into(
+            &mut a,
+            (0, 0),
+            (3, 2),
+            [u32::MAX, 0, 2, 2],
+            &[],
+            sprites_none(),
+            &[],
+            &q,
+        );
+        assert_eq!(a, [0, 127, 127, 0, 127, 127]);
+    }
+
+    /// spec: S-0110 claims 3 and 5. The same index may later have a
+    /// different rectangle or different pixels.
+    #[test]
+    fn cover_snapshots_share_pixels_and_detect_edits() {
+        let image = IndexedImage::new(4, 4, vec![1; 16]).unwrap();
+        let mut sprite = CoverSprite {
+            frames: vec![Some(CoverFrame::new(image.clone(), 3, 5)), None],
+        };
+        let held = sprite.clone();
+        assert!(Arc::ptr_eq(
+            &held.frame(0).unwrap().image,
+            &sprite.frame(0).unwrap().image
+        ));
+        let frame = sprite.frames[0].as_mut().unwrap();
+        frame.set_image(IndexedImage::new(4, 4, vec![2; 16]).unwrap());
+        assert_ne!(sprite, held);
+        sprite.frames[0].as_mut().unwrap().set_image(image);
+        assert_eq!(sprite, held);
+        sprite.frames[0].as_mut().unwrap().x += 1;
+        assert_ne!(sprite, held);
+        sprite.frames[0].as_mut().unwrap().x -= 1;
+        sprite.frames[0].as_mut().unwrap().y -= 1;
+        assert_ne!(sprite, held);
+        sprite.frames[0].as_mut().unwrap().y += 1;
+        sprite.frames.swap(0, 1);
+        assert_ne!(sprite, held);
     }
 }

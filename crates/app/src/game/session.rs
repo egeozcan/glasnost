@@ -874,6 +874,9 @@ impl Session {
         &mut self,
         f: impl FnOnce(&mut Live, &Inputs, &mut Scene) -> R,
     ) -> Option<R> {
+        // spec: S-0201 claims 15 and 16. A resize can expose any part
+        // of a network frame while a new body drawing is suppressed.
+        self.loaded.live.as_mut()?.keep_all_objects = self.network;
         let view = self.view();
         let scene = &mut self.scene;
         let stamp = &mut self.scene_stamp;
@@ -1811,15 +1814,22 @@ impl Session {
     /// rectangle meets the view, in the order their buildings entered play
     /// (S-0110 claims 6 and 11); in a watch game too.
     pub fn light_glows(&self) -> Vec<Placed> {
-        let mut glows = self
-            .loaded
+        self.visible_glows(&self.view()).collect()
+    }
+
+    /// Intersect the actual glow rectangle first (S-0110 claim 11). Only
+    /// buildings whose glow can contribute need the watch visibility test.
+    fn visible_glows<'a>(&'a self, view: &'a View) -> impl Iterator<Item = Placed> + 'a {
+        self.loaded
             .live
-            .as_ref()
-            .map_or_else(Vec::new, |l| l.glows_meeting(&self.view()));
-        if let Some(s) = &self.observer.sight {
-            glows.retain(|p| s.visible(&self.play.game.world, p.object));
-        }
-        glows
+            .iter()
+            .flat_map(move |l| l.light_glows().meeting_iter(view))
+            .filter(|p| {
+                self.observer
+                    .sight
+                    .as_ref()
+                    .is_none_or(|s| s.visible(&self.play.game.world, p.object))
+            })
     }
 
     /// `placed` (some of [`Session::light_glows`]) as the light-alpha pass
@@ -1876,6 +1886,118 @@ impl Session {
         )
     }
 
+    /// Updates `kept` (the light-alpha values of a stationary view matching
+    /// `kept_light`) in place for `light` and returns the dirty view-relative
+    /// rectangles `[x, y, width, height]` that were recomputed.
+    pub fn light_alpha_updated(
+        &self,
+        kept: &mut [u8],
+        kept_light: (&[glasnost_render::shroud::Cover], &[Placed]),
+        light: (&[glasnost_render::shroud::Cover], &[Placed]),
+    ) -> Vec<[u32; 4]> {
+        cover::alpha_updated(
+            kept,
+            cover::Light {
+                covers: kept_light.0,
+                glows: &self.glows_of(kept_light.1),
+            },
+            cover::Light {
+                covers: light.0,
+                glows: &self.glows_of(light.1),
+            },
+            &self.view(),
+            &self.loaded.covers,
+            &ShroudQuirks::default(),
+        )
+    }
+
+    /// spec: S-0409 claim 14 and S-0110 claims 7 and 9. Legal cells
+    /// depend on both map dimensions. Height does not move the default
+    /// cover grid. Dummy houses and those without marks see every cell.
+    pub(crate) fn shroud_state(&self, view: &View) -> cover::ShroudState {
+        let w = &self.play.game.world;
+        let house = self
+            .observer
+            .sight
+            .as_ref()
+            .map(|s| s.house)
+            .or(self.play.local);
+        let grid = w.cells.grid.footprint();
+        cover::ShroudState {
+            origin: view.origin,
+            size: view.size,
+            house,
+            grid_size: (grid.width, grid.height),
+            offmap_shared: w.rules().quirks.offmap_cells_shared,
+            has_shroud: self.shroud_marks(house).is_some(),
+        }
+    }
+
+    fn shroud_marks(&self, house: Option<HouseId>) -> Option<&[u8]> {
+        let w = &self.play.game.world;
+        let h = house.filter(|&h| !w.dummy_house(Some(h)))?;
+        Some(&w.econ.shroud.houses.get(usize::from(h.0))?.as_ref()?.marks)
+    }
+
+    /// Refresh the artwork once, including on a pan. The same indices may
+    /// name different images after a reload. Equal replacements can reuse
+    /// the light, and sharing their handles makes the next check cheap.
+    pub(crate) fn refresh_light_art(&self, key: &mut cover::ShroudKey) -> bool {
+        let same_covers = key.cover_art.refresh(&self.loaded.covers);
+        let current = self.loaded.live.as_ref().map(|l| l.light_glows().art());
+        match (key.glow_art.as_ref(), current) {
+            (None, None) => same_covers,
+            (Some(a), Some(b)) if std::sync::Arc::ptr_eq(a, b) => same_covers,
+            (old, new) => {
+                let same = same_covers && old == new;
+                key.glow_art = new.cloned();
+                same
+            }
+        }
+    }
+
+    /// A refresh can allocate an identical packed bitmap on a new tick.
+    /// Compare its contents once and keep the new handle on a hit.
+    pub(crate) fn shroud_inputs_match(
+        &self,
+        key: &mut cover::ShroudKey,
+        state: &cover::ShroudState,
+    ) -> bool {
+        if key.state != *state {
+            return false;
+        }
+        let active = self.observer.sight.as_ref().and_then(|s| s.active_arc());
+        match (&mut key.sight_active, active) {
+            (None, None) => {}
+            (Some(a), Some(b)) if std::sync::Arc::ptr_eq(a, b) => {}
+            (Some(a), Some(b)) if a.as_ref() == b.as_ref() => a.clone_from(b),
+            _ => return false,
+        }
+        key.marks == self.shroud_marks(state.house).unwrap_or_default()
+            && self
+                .visible_glows(&self.view())
+                .eq(key.glows.iter().copied())
+    }
+
+    /// Keep the already filtered glows and reuse the storage for the marks.
+    pub(crate) fn update_shroud_inputs(
+        &self,
+        key: &mut cover::ShroudKey,
+        state: cover::ShroudState,
+        glows: Vec<Placed>,
+    ) {
+        key.state = state;
+        key.sight_active = self
+            .observer
+            .sight
+            .as_ref()
+            .and_then(|s| s.active_arc().cloned());
+        key.marks.clear();
+        key.marks
+            .extend_from_slice(self.shroud_marks(state.house).unwrap_or_default());
+        key.glows = glows;
+    }
+
     /// [`Session::light_alpha_of`], given `kept`, the values of a view of
     /// this view's size at world pixel `kept_origin` after `kept_covers`
     /// and `kept_glows` (design: render (#118), [`cover::alpha_moved`]).
@@ -1907,10 +2029,9 @@ impl Session {
     pub fn map_rgba(&self) -> Vec<u8> {
         let covers = self.shroud_covers();
         let glows = self.light_glows();
-        // spec: S-0110 claim 5 (127 before any cover or glow acts: with neither, 127 everywhere, which `None` composes)
-        // design: render (#118) (no view-sized buffer for a view without covers or glows)
-        let alpha =
-            (!covers.is_empty() || !glows.is_empty()).then(|| self.light_alpha_of(&covers, &glows));
+        // spec: S-0110 claim 5 (127 before any cover or glow acts).
+        let alpha = (!glows.is_empty() || !self.loaded.covers.is_default_alpha(&covers))
+            .then(|| self.light_alpha_of(&covers, &glows));
         self.scene
             .compose_lit(&self.view(), &self.filter, &ComposeQuirks::default(), alpha)
             .to_rgba()
@@ -4017,6 +4138,20 @@ impl Session {
     /// The selection and hover marks of the live drawing (S-0111 claim 3),
     /// updated before a frame is drawn.
     pub fn update_marks(&mut self) {
+        // spec: S-0201 claims 15 and 16. A network tick can advance the
+        // world without drawing it. Leave an out-of-date view pending too.
+        // spec: S-0214 claim 35 (e). A body redraw renews the pick inputs,
+        // so finish it before the frame's hover and cursor lookups.
+        let view = self.view();
+        if !(self.network && (self.paused || !self.focused))
+            && self.loaded.live.as_mut().is_some_and(|live| {
+                // Checking the bounds needs no world swap or scene mutation.
+                live.battlefield = Some((view.origin, view.size));
+                live.objects_view_stale()
+            })
+        {
+            self.with_live(|live, inputs, scene| live.redraw(inputs, scene));
+        }
         // spec: S-0214 r96 claim 35 (e) (a lookup is made while the pointer is over the battlefield view, outside a hold)
         let looked_up =
             !self.hover_held() && self.pointer.is_some_and(|p| self.map_rect().contains(p));
