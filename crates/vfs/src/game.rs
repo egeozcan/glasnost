@@ -227,6 +227,21 @@ pub enum Resolved {
     Member(FileRef),
 }
 
+impl Resolved {
+    /// Length of the resolved file in bytes.
+    pub fn len(&self) -> u64 {
+        match self {
+            Self::Loose { len, .. } => *len,
+            Self::Member(f) => u64::from(f.entry.size),
+        }
+    }
+
+    /// Whether the resolved file is empty.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
 /// The bisection of S-0005 Formulas (*Index search*) over the index in
 /// stored order, comparing signed ids; with the switch off, the first
 /// entry with the id in stored order.
@@ -668,16 +683,8 @@ impl Vfs {
 
     /// Reads a resolved file.
     pub async fn read_resolved(&self, r: &Resolved) -> Result<Vec<u8>, MountError> {
-        match r {
-            Resolved::Member(f) => self.read(f).await,
-            Resolved::Loose { source, len, .. } => {
-                let src = self
-                    .source(*source)
-                    .ok_or(MountError::Limit("unknown source"))?;
-                let n = usize::try_from(*len).map_err(|_| MountError::Limit("read too large"))?;
-                Ok(src.read_at(0, n).await?)
-            }
-        }
+        let loc = self.locate_resolved(r)?;
+        self.read_location(loc, loc.len).await
     }
 
     /// A short description of where a resolved file came from: the loose

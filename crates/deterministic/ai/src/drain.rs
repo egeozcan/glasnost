@@ -73,13 +73,17 @@ pub fn is_drainer(w: &World, id: ObjectId) -> bool {
     w.obj(id).is_some_and(|o| drainer_type(w, tech::type_of(o)))
 }
 
-/// How many drainers the house has or has queued.
-fn count(w: &World, house: HouseId) -> usize {
-    let on_map = w
-        .objects
-        .values()
-        .filter(|o| o.owner == Some(house) && o.health > 0 && drainer_type(w, tech::type_of(o)))
-        .count();
+/// How many drainers the house has or has queued, read from
+/// [`Script::own_summary`].
+fn count(script: &Script, w: &World) -> usize {
+    let house = script.house;
+    let on_map: usize = script
+        .own_summary(w)
+        .live_counts
+        .iter()
+        .filter(|&(t, _)| drainer_type(w, *t))
+        .map(|(_, &n)| n)
+        .sum();
     let queued: usize = all_types(w)
         .into_iter()
         .filter(|&t| drainer_type(w, t))
@@ -99,7 +103,7 @@ fn count(w: &World, house: HouseId) -> usize {
 /// waits for a free line and the reserve.
 pub(crate) fn build_type(script: &Script, w: &World) -> Option<TypeRef> {
     let house = script.house;
-    let have = count(w, house);
+    let have = count(script, w);
     if have >= WANTED {
         return None;
     }

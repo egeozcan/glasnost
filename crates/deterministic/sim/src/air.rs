@@ -3492,6 +3492,10 @@ pub fn pad_search(w: &mut World, id: ObjectId) -> Option<ObjectId> {
 pub(crate) fn record_heading(w: &mut World, id: ObjectId, k: Option<ObjectId>) {
     if let Some(a) = st_mut(w, id) {
         a.heading_pad = k;
+        if k.is_some() {
+            // A heading-pad reference now exists (#402, `crate::census`).
+            crate::census::forget(w);
+        }
     }
 }
 
@@ -3499,6 +3503,10 @@ pub(crate) fn record_heading(w: &mut World, id: ObjectId, k: Option<ObjectId>) {
 /// aircraft that recorded it as the pad it was last heading for is left
 /// with no pad recorded.
 pub(crate) fn heading_pad_gone(w: &mut World, k: ObjectId) {
+    // No object records a heading pad anywhere (#402).
+    if crate::census::none(w, crate::census::Held::HeadingPad) {
+        return;
+    }
     for o in w.objects.values_mut() {
         if let Some(a) = o.air.as_mut()
             && a.heading_pad == Some(k)
@@ -4824,10 +4832,8 @@ fn bound_away(w: &mut World, id: ObjectId) -> bool {
         o.contact = None;
         o.econ.exit = None;
     }
-    if let Some(a) = st_mut(w, id) {
-        // spec: S-0501 claim 24 (r103: it records that destination as the pad it was last heading for, the pad claim 21 asks first, when it is a building, of its dock types or not; r110, Q-2436: any other destination, such as a cell, is recorded as no pad, and the earlier record is lost)
-        a.heading_pad = pad;
-    }
+    // spec: S-0501 claim 24 (r103: it records that destination as the pad it was last heading for, the pad claim 21 asks first, when it is a building, of its dock types or not; r110, Q-2436: any other destination, such as a cell, is recorded as no pad, and the earlier record is lost)
+    record_heading(w, id, pad);
     // spec: S-0501 claim 24 (r103: it queues move with an immediate start, S-0215 claim 7, which replaces any queued behaviour) and claim 34 (a request that claim ignores is ignored entirely)
     if !queue_ignored(w, id, Behaviour::Move) {
         let (r, tick, s) = (ready(w, id), w.tick, stale(w));
@@ -5650,6 +5656,36 @@ mod reserved_tests {
             .push("LIFT".into());
         r.sim.aircraft.insert("LIFT".into(), u);
         r
+    }
+
+    // spec: S-0501 claims 21 and 24 (a new heading must be cleared if the destination disappears)
+    #[test]
+    fn bound_away_invalidates_empty_heading_census() {
+        let mut r = rules();
+        r.sim.aircraft.get_mut("LIFT").unwrap().econ.airport_bound = Some(true);
+        let mut w = testkit::game_with(&r, SIZE, 5);
+        let aircraft = testkit::spawn(
+            &mut w,
+            Kind::Aircraft,
+            "LIFT",
+            0,
+            testkit::mid(SIZE, 0, 0),
+            0,
+        );
+        let building = testkit::spawn(
+            &mut w,
+            Kind::Building,
+            "TOWER",
+            0,
+            testkit::mid(SIZE, 2, 0),
+            0,
+        );
+        w.obj_mut(aircraft).unwrap().dest = Some(Target::Object(building));
+        w.census = Some(crate::census::Census::default());
+        assert!(bound_away(&mut w, aircraft));
+        assert_eq!(st(&w, aircraft).heading_pad, Some(building));
+        heading_pad_gone(&mut w, building);
+        assert_eq!(st(&w, aircraft).heading_pad, None);
     }
 
     // spec: S-0501 claim 39 (the reservation test) and F7 (the competing-aircraft test): the tests read from the collected cells answer as the tests that walk the objects

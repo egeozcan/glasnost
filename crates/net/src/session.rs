@@ -82,7 +82,7 @@ use serde::{Deserialize, Serialize};
 use crate::delay::{Control, MAX_RTT_MS, Rtt};
 use crate::sim::Simulation;
 use crate::start::{Field, Params, SlotKind, StartInfo};
-use crate::wire::{self, Body, Echo, Envelope, Frame, Frames, Hash, Report, WireError};
+use crate::wire::{self, Body, Echo, Envelope, Frame, Frames, FramesRef, Hash, Report, WireError};
 
 /// A wait counts as a late frame only while this peer is at most this many
 /// ticks ahead of the slowest other peer (estimates are off by a tick).
@@ -274,7 +274,7 @@ pub struct Tick {
     /// The state hash, when this tick ends a checkpoint.
     pub hash: Option<Hash>,
     /// The saved game the hash was taken from, when this tick ends a
-    /// checkpoint and the simulation keeps one
+    /// checkpoint and the caller asked for a checkpoint save
     /// ([`crate::Simulation::checkpoint`]): the desync evidence's snapshot,
     /// so the state is not serialized twice (#565).
     pub saved: Option<std::sync::Arc<Vec<u8>>>,
@@ -465,6 +465,24 @@ pub const FRAME_BYTES: usize = 48 * 1024;
 // design: net (#492)
 pub const MESSAGE_HASHES: usize = 256;
 
+/// One of our own immutable frames together with its cached postcard encoded
+/// byte length, so [`Session::frames_messages`] partitions without
+/// re-serializing or cloning frames.
+#[derive(Clone, Debug)]
+struct OwnFrame {
+    frame: Frame,
+    encoded_len: usize,
+}
+
+impl OwnFrame {
+    fn new(frame: Frame) -> Self {
+        let encoded_len =
+            postcard::serialize_with_flavor(&frame, postcard::ser_flavors::Size::default())
+                .unwrap_or(0);
+        Self { frame, encoded_len }
+    }
+}
+
 /// `frames` in consecutive parts of at most `most` frames and
 /// [`FRAME_BYTES`] encoded bytes, a frame larger than that alone; one empty
 /// part when there are none (#492).
@@ -472,7 +490,8 @@ fn frame_parts(frames: Vec<Frame>, most: usize) -> Vec<Vec<Frame>> {
     let mut out = vec![Vec::new()];
     let mut bytes = 0;
     for fr in frames {
-        let n = postcard::to_allocvec(&fr).map_or(0, |b| b.len());
+        let n = postcard::serialize_with_flavor(&fr, postcard::ser_flavors::Size::default())
+            .unwrap_or(0);
         let part = out.last_mut().expect("at least one part");
         if !part.is_empty() && (part.len() >= most || bytes + n > FRAME_BYTES) {
             out.push(Vec::new());
@@ -545,7 +564,7 @@ pub struct Session {
     /// The delay in effect.
     delay: u8,
     /// Our frames still needed (to run or to resend), by number.
-    mine: BTreeMap<u32, Frame>,
+    mine: BTreeMap<u32, OwnFrame>,
     /// How many frames we have made.
     next_frame: u32,
     /// The person's orders for the next frame we make.
@@ -681,7 +700,7 @@ impl Session {
                     return Err(Field::Slot);
                 };
                 s.my_life = sc.life.clone();
-                s.mine = held.collect();
+                s.mine = held.map(|(t, f)| (t, OwnFrame::new(f))).collect();
                 s.next_frame = until;
             } else {
                 let r = s.remotes.get_mut(&sc.slot).ok_or(Field::Slots)?;
@@ -731,20 +750,31 @@ impl Session {
                 (
                     self.my_life.clone(),
                     self.next_frame,
-                    &self.mine,
+                    self.mine
+                        .range(ran..)
+                        .map(|(&t, f)| (t, f.frame.clone()))
+                        .collect(),
                     self.sent_top,
                 )
             } else {
                 let Some(r) = self.remotes.get(&s) else {
                     continue;
                 };
-                (r.life.clone(), r.have, &r.frames, r.relay_top)
+                (
+                    r.life.clone(),
+                    r.have,
+                    r.frames
+                        .range(ran..)
+                        .map(|(&t, f)| (t, f.clone()))
+                        .collect(),
+                    r.relay_top,
+                )
             };
             slots.push(SlotCatchup {
                 slot: s,
                 life,
                 have,
-                frames: frames.range(ran..).map(|(&t, f)| (t, f.clone())).collect(),
+                frames,
                 relayed,
             });
         }
@@ -1439,17 +1469,21 @@ impl Session {
     /// (#488).
     fn markers_ahead(&self, slot: u8) -> usize {
         let ran = self.ran;
+        let mine = self
+            .mine
+            .range(ran..)
+            .filter(|(_, f)| f.frame.resume == Some(slot))
+            .count();
         let marks = |m: &BTreeMap<u32, Frame>| {
             m.range(ran..)
                 .filter(|(_, f)| f.resume == Some(slot))
                 .count()
         };
-        marks(&self.mine)
-            + self
-                .remotes
-                .values()
-                .map(|r| marks(&r.frames) + marks(&r.early))
-                .sum::<usize>()
+        mine + self
+            .remotes
+            .values()
+            .map(|r| marks(&r.frames) + marks(&r.early))
+            .sum::<usize>()
     }
 
     /// Marks `slot` as gone: its frames from number `kept` on are empty and
@@ -1591,10 +1625,23 @@ impl Session {
 
     /// Runs the next tick on `sim` if its frames are all in: issues the
     /// merged orders in slot order, steps, agrees the delay, takes the
-    /// checkpoint hash when one is due and makes our next frames. Returns
-    /// `None` when a frame is missing, and notes the wait as a late frame
-    /// unless this peer is ahead of the others (see [`Session::ahead`]).
+    /// checkpoint hash (and save) when one is due and makes our next frames.
+    /// Returns `None` when a frame is missing, and notes the wait as a late
+    /// frame unless this peer is ahead of the others (see [`Session::ahead`]).
     pub fn step<S: Simulation + ?Sized>(&mut self, now_ms: u64, sim: &mut S) -> Option<Tick> {
+        self.step_with_save(now_ms, sim, true)
+    }
+
+    /// Like [`Session::step`]. When `save_checkpoint` is `false`, a checkpoint
+    /// calls [`Simulation::state_hash`] and leaves [`Tick::saved`] as `None`.
+    /// This avoids allocating a full save when no desync [`crate::desync::Evidence`]
+    /// is active. The hash implementation may still allocate temporary storage.
+    pub fn step_with_save<S: Simulation + ?Sized>(
+        &mut self,
+        now_ms: u64,
+        sim: &mut S,
+        save_checkpoint: bool,
+    ) -> Option<Tick> {
         if self.phase != Phase::Running {
             return None;
         }
@@ -1646,7 +1693,7 @@ impl Session {
             }
             let frame = if s == self.me {
                 if self.my_life.needs(tick) {
-                    self.mine.get(&tick).cloned()
+                    self.mine.get(&tick).map(|f| f.frame.clone())
                 } else {
                     None
                 }
@@ -1710,8 +1757,12 @@ impl Session {
             self.delay = agreed;
         }
         let (hash, saved) = if self.ran.is_multiple_of(self.params.hash_every) {
-            // design: perf (#565) the hash and the evidence's save from one serialization of the state
-            let (h, saved) = sim.checkpoint();
+            let (h, saved) = if save_checkpoint {
+                // design: perf (#565) the hash and the evidence's save from one serialization of the state
+                sim.checkpoint()
+            } else {
+                (sim.state_hash(), None)
+            };
             self.my_hashes.insert(self.hashes_made, h);
             self.hashes_made += 1;
             let slots: Vec<u8> = self.remotes.keys().copied().collect();
@@ -1765,11 +1816,11 @@ impl Session {
             let n = self.queued.len().min(wire::MAX_FRAME_ORDERS);
             self.mine.insert(
                 self.next_frame,
-                Frame {
+                OwnFrame::new(Frame {
                     delay: proposal,
                     orders: self.queued.drain(..n).collect(),
                     resume: self.pending_resume.take(),
-                },
+                }),
             );
             self.next_frame += 1;
         }
@@ -1874,15 +1925,34 @@ impl Session {
                     .unwrap_or(self.hashes_made),
             );
         let slots = self.info.slots.len();
-        let mut acks = vec![0; slots];
-        let mut hash_acks = vec![0; slots];
+        // Stack storage for the common <= 8 slot game (zero heap allocation
+        // for acks, hash_acks, and echoes); spills to Vec for larger tables.
+        // nocite: our own netcode (normal game has at most 8 slots)
+        const INLINE_SLOTS: usize = 8;
+        let mut acks_inline = [0u32; INLINE_SLOTS];
+        let mut hash_acks_inline = [0u32; INLINE_SLOTS];
+        let mut acks_heap = Vec::new();
+        let mut hash_acks_heap = Vec::new();
+        let (acks, hash_acks): (&mut [u32], &mut [u32]) = if slots <= INLINE_SLOTS {
+            (&mut acks_inline[..slots], &mut hash_acks_inline[..slots])
+        } else {
+            acks_heap.resize(slots, 0);
+            hash_acks_heap.resize(slots, 0);
+            (&mut acks_heap, &mut hash_acks_heap)
+        };
         if let Some(a) = acks.get_mut(usize::from(self.me)) {
             *a = self.next_frame;
         }
         if let Some(a) = hash_acks.get_mut(usize::from(self.me)) {
             *a = self.hashes_made;
         }
-        let mut echoes = Vec::new();
+        let mut echoes_inline = [Echo {
+            slot: 0,
+            stamp: 0,
+            hold: 0,
+        }; INLINE_SLOTS];
+        let mut echoes_len = 0usize;
+        let mut echoes_heap = Vec::new();
         for (&s, r) in &self.remotes {
             if let Some(a) = acks.get_mut(usize::from(s)) {
                 *a = r.have;
@@ -1894,38 +1964,87 @@ impl Session {
             // that dropped belong to a process that may be gone, and its
             // rejoining successor would take them for its own.
             if let Some((stamp, at)) = r.echo.filter(|_| r.live()) {
-                echoes.push(Echo {
+                let echo = Echo {
                     slot: s,
                     stamp,
                     hold: now_ms.saturating_sub(at).min(u64::from(u32::MAX)) as u32,
-                });
+                };
+                if echoes_heap.is_empty() && echoes_len < INLINE_SLOTS {
+                    echoes_inline[echoes_len] = echo;
+                    echoes_len += 1;
+                } else {
+                    if echoes_heap.is_empty() {
+                        echoes_heap.reserve_exact(self.remotes.len());
+                        echoes_heap.extend_from_slice(&echoes_inline[..echoes_len]);
+                    }
+                    echoes_heap.push(echo);
+                }
             }
         }
-        let frames = (first..self.next_frame)
-            .map_while(|t| self.mine.get(&t).cloned())
-            .collect();
-        let mut hashes: Vec<Hash> = (first_hash..self.hashes_made)
-            .map_while(|c| self.my_hashes.get(&c).copied())
-            .take(MESSAGE_HASHES)
-            .collect();
+        let echoes: &[Echo] = if echoes_heap.is_empty() {
+            &echoes_inline[..echoes_len]
+        } else {
+            &echoes_heap
+        };
+        let hashes: Vec<Hash> = if first_hash < self.hashes_made {
+            (first_hash..self.hashes_made)
+                .map_while(|c| self.my_hashes.get(&c).copied())
+                .take(MESSAGE_HASHES)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let mut out = Vec::with_capacity(1);
+        let mut part: Vec<&Frame> = Vec::with_capacity(
+            self.next_frame.saturating_sub(first).min(64) as usize, // nocite: our own netcode (initial part slice capacity)
+        );
+        let mut part_bytes = 0usize;
         let mut at = first;
-        let mut out = Vec::new();
-        for part in frame_parts(frames, usize::MAX) {
-            let n = part.len() as u32;
-            out.push(self.envelope(Body::Frames(Frames {
-                stamp: now_ms as u32,
-                ran: self.ran,
-                echoes: echoes.clone(),
-                acks: acks.clone(),
-                hash_acks: hash_acks.clone(),
-                first: at,
-                frames: part,
-                first_hash,
-                hashes: std::mem::take(&mut hashes),
-                report: self.report,
-            })));
-            at = at.saturating_add(n);
+        let mut hashes_slice = hashes.as_slice();
+        let stamp = now_ms as u32;
+        for own in (first..self.next_frame).map_while(|t| self.mine.get(&t)) {
+            if !part.is_empty() && part_bytes + own.encoded_len > FRAME_BYTES {
+                let n = part.len() as u32;
+                out.push(wire::encode_frames(
+                    self.me,
+                    &FramesRef {
+                        stamp,
+                        ran: self.ran,
+                        echoes,
+                        acks,
+                        hash_acks,
+                        first: at,
+                        frames: &part,
+                        first_hash,
+                        hashes: hashes_slice,
+                        report: self.report,
+                    },
+                    part_bytes,
+                ));
+                hashes_slice = &[];
+                at = at.saturating_add(n);
+                part.clear();
+                part_bytes = 0;
+            }
+            part_bytes += own.encoded_len;
+            part.push(&own.frame);
         }
+        out.push(wire::encode_frames(
+            self.me,
+            &FramesRef {
+                stamp,
+                ran: self.ran,
+                echoes,
+                acks,
+                hash_acks,
+                first: at,
+                frames: &part,
+                first_hash,
+                hashes: hashes_slice,
+                report: self.report,
+            },
+            part_bytes,
+        ));
         out
     }
 
@@ -2001,5 +2120,419 @@ impl Session {
             }
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::start::Slot;
+    use glasnost_sim::rules::Behaviour;
+    use glasnost_sim::world::{ObjectId, Target};
+
+    /// Measures `Session::frames_messages` throughput over a 15-frame unacked
+    /// window with orders, echoes, acks, and checkpoint hashes.
+    #[test]
+    #[ignore = "a bench: run it by hand in release"]
+    #[allow(clippy::disallowed_types, clippy::disallowed_methods)]
+    fn bench_frames_messages() {
+        let params = Params {
+            initial_delay: 15,
+            min_delay: 1,
+            max_delay: 30,
+            hash_every: 30,
+            grace_ticks: 1800,
+        };
+        let info = StartInfo {
+            build: "bench".into(),
+            rules_hash: "rules".into(),
+            map_hash: "map".into(),
+            setup_hash: "setup".into(),
+            seed: 1,
+            slots: (0..4)
+                .map(|i| Slot {
+                    house: i,
+                    kind: SlotKind::Human,
+                })
+                .collect(),
+            params,
+        };
+        let mut s = Session::new(Config::new(33), info.clone(), 0, 0).expect("session");
+        for from in 1..4u8 {
+            let msg = wire::encode(&Envelope {
+                from,
+                body: Body::Start(info.clone()),
+            });
+            s.receive(0, &msg);
+        }
+        assert_eq!(s.phase(), Phase::Running);
+        // Populate 15 frames with realistic orders and echoes.
+        for t in 0..15u32 {
+            let orders = vec![
+                Order::Behaviour {
+                    actor: ObjectId(t + 1),
+                    behaviour: Behaviour::Move,
+                    attack_move: false,
+                    target: None,
+                    dest: Some(Target::Object(ObjectId(100 + t))),
+                };
+                4
+            ];
+            s.mine.insert(
+                t,
+                OwnFrame::new(Frame {
+                    delay: 15,
+                    orders,
+                    resume: None,
+                }),
+            );
+        }
+        s.next_frame = 15;
+        for c in 0..4u32 {
+            s.my_hashes.insert(c, [c as u8; 32]);
+        }
+        s.hashes_made = 4;
+        for (&_, r) in s.remotes.iter_mut() {
+            r.echo = Some((1234, 900));
+        }
+
+        const ITERS: u32 = 50_000;
+        let start = std::time::Instant::now();
+        let mut total_bytes = 0usize;
+        for i in 0..ITERS {
+            let msgs = s.frames_messages(1000 + u64::from(i));
+            total_bytes += msgs.iter().map(Vec::len).sum::<usize>();
+            std::hint::black_box(msgs);
+        }
+        let elapsed = start.elapsed();
+        println!(
+            "frames_messages: {ITERS} calls, {total_bytes} bytes, {:.1} ns/call",
+            elapsed.as_nanos() as f64 / f64::from(ITERS)
+        );
+    }
+
+    fn reference_frames_messages(s: &Session, now_ms: u64) -> Vec<Vec<u8>> {
+        let first = s
+            .window_start()
+            .max(s.mine.keys().next().copied().unwrap_or(s.next_frame));
+        let first_hash = s
+            .remotes
+            .values()
+            .filter(|r| r.live())
+            .map(|r| r.hash_acked)
+            .min()
+            .unwrap_or(s.hashes_made)
+            .max(s.my_hashes.keys().next().copied().unwrap_or(s.hashes_made));
+        let slots = s.info.slots.len();
+        let mut acks = vec![0; slots];
+        let mut hash_acks = vec![0; slots];
+        if let Some(a) = acks.get_mut(usize::from(s.me)) {
+            *a = s.next_frame;
+        }
+        if let Some(a) = hash_acks.get_mut(usize::from(s.me)) {
+            *a = s.hashes_made;
+        }
+        let mut echoes = Vec::new();
+        for (&slot, r) in &s.remotes {
+            if let Some(a) = acks.get_mut(usize::from(slot)) {
+                *a = r.have;
+            }
+            if let Some(a) = hash_acks.get_mut(usize::from(slot)) {
+                *a = r.hash_have;
+            }
+            if let Some((stamp, at)) = r.echo.filter(|_| r.live()) {
+                echoes.push(Echo {
+                    slot,
+                    stamp,
+                    hold: now_ms.saturating_sub(at).min(u64::from(u32::MAX)) as u32,
+                });
+            }
+        }
+        let frames: Vec<Frame> = (first..s.next_frame)
+            .map_while(|t| s.mine.get(&t).map(|o| o.frame.clone()))
+            .collect();
+        let mut hashes: Vec<Hash> = (first_hash..s.hashes_made)
+            .map_while(|c| s.my_hashes.get(&c).copied())
+            .take(MESSAGE_HASHES)
+            .collect();
+        let mut at = first;
+        let mut out = Vec::new();
+        for part in frame_parts(frames, usize::MAX) {
+            let n = part.len() as u32;
+            out.push(wire::encode(&Envelope {
+                from: s.me,
+                body: Body::Frames(Frames {
+                    stamp: now_ms as u32,
+                    ran: s.ran,
+                    echoes: echoes.clone(),
+                    acks: acks.clone(),
+                    hash_acks: hash_acks.clone(),
+                    first: at,
+                    frames: part,
+                    first_hash,
+                    hashes: std::mem::take(&mut hashes),
+                    report: s.report,
+                }),
+            }));
+            at = at.saturating_add(n);
+        }
+        out
+    }
+
+    #[test]
+    fn own_frame_cached_len_matches_postcard() {
+        let cases = [
+            Frame::default(),
+            Frame {
+                delay: 7,
+                orders: vec![Order::Surrender; 12],
+                resume: Some(3),
+            },
+            Frame {
+                delay: 30,
+                orders: vec![
+                    Order::Behaviour {
+                        actor: ObjectId(99_999),
+                        behaviour: Behaviour::AttackMove,
+                        attack_move: true,
+                        target: Some(Target::Object(ObjectId(12_345))),
+                        dest: Some(Target::Object(ObjectId(54_321))),
+                    };
+                    wire::MAX_FRAME_ORDERS
+                ],
+                resume: None,
+            },
+        ];
+        for fr in cases {
+            let expected = postcard::to_allocvec(&fr).unwrap().len();
+            assert_eq!(OwnFrame::new(fr).encoded_len, expected);
+        }
+    }
+
+    #[test]
+    fn frames_reservation_covers_eight_slots_and_larger_tables() {
+        // Eight slots use stack tables. More than eight echoes and both
+        // acknowledgement tables spill to the heap in the larger games.
+        for slots in [8, 12, 130] {
+            let info = StartInfo {
+                build: "test".into(),
+                rules_hash: "rules".into(),
+                map_hash: "map".into(),
+                setup_hash: "setup".into(),
+                seed: 1,
+                slots: (0..slots)
+                    .map(|house| Slot {
+                        house,
+                        kind: SlotKind::Human,
+                    })
+                    .collect(),
+                params: Params {
+                    initial_delay: 3,
+                    ..Params::default()
+                },
+            };
+            let mut s = Session::new(Config::new(33), info.clone(), 0, 0).unwrap();
+            for from in 1..slots {
+                s.receive(
+                    0,
+                    &wire::encode(&Envelope {
+                        from,
+                        body: Body::Start(info.clone()),
+                    }),
+                );
+            }
+            assert_eq!(s.phase(), Phase::Running);
+            let now = 3_600_000;
+            s.ran = 100_000;
+            s.mine.clear();
+            for t in s.ran..s.ran + 3 {
+                s.mine.insert(t, OwnFrame::new(Frame::default()));
+            }
+            s.next_frame = s.ran + 3;
+            s.hashes_made = s.ran / 30;
+            for (&slot, r) in &mut s.remotes {
+                r.have = s.ran + u32::from(slot);
+                r.hash_have = s.hashes_made;
+                r.echo = Some((now as u32 - u32::from(slot), now - 20));
+            }
+            for report in [
+                None,
+                Some(Report {
+                    tick: s.ran,
+                    digest: [0x55; 32],
+                }),
+            ] {
+                s.report = report;
+                let got = s.frames_messages(now);
+                assert_eq!(got, reference_frames_messages(&s, now));
+                assert_eq!(got.len(), 1);
+                let bytes = &got[0];
+                assert_eq!(
+                    bytes.capacity(),
+                    bytes.len(),
+                    "{slots} slots, report {report:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn frames_messages_matches_reference_encoding_and_split_boundaries() {
+        let info = StartInfo {
+            build: "test".into(),
+            rules_hash: "rules".into(),
+            map_hash: "map".into(),
+            setup_hash: "setup".into(),
+            seed: 9,
+            slots: (0..2)
+                .map(|i| Slot {
+                    house: i,
+                    kind: SlotKind::Human,
+                })
+                .collect(),
+            params: Params::default(),
+        };
+        let mut s = Session::new(Config::new(33), info.clone(), 0, 0).expect("session");
+        let start_msg = wire::encode(&Envelope {
+            from: 1,
+            body: Body::Start(info),
+        });
+        s.receive(0, &start_msg);
+        assert_eq!(s.phase(), Phase::Running);
+        s.my_hashes.insert(0, [0x11; 32]);
+        s.my_hashes.insert(1, [0x22; 32]);
+        s.hashes_made = 2;
+        s.report = Some(Report {
+            tick: 29,
+            digest: [0x33; 32],
+        });
+        s.remotes.get_mut(&1).unwrap().echo = Some((77, 10));
+
+        // 1. Empty unacked window.
+        s.mine.clear();
+        s.next_frame = 0;
+        assert_eq!(s.frames_messages(100), reference_frames_messages(&s, 100));
+
+        // 2. Large multi-part window crossing the 48 KiB FRAME_BYTES boundary multiple times.
+        let big_order = Order::Behaviour {
+            actor: ObjectId(1_000_000),
+            behaviour: Behaviour::AttackMove,
+            attack_move: true,
+            target: Some(Target::Object(ObjectId(2_000_000))),
+            dest: Some(Target::Object(ObjectId(3_000_000))),
+        };
+        let big_frame = Frame {
+            delay: 5,
+            orders: vec![big_order; wire::MAX_FRAME_ORDERS],
+            resume: None,
+        };
+        let per_frame_len = OwnFrame::new(big_frame.clone()).encoded_len;
+        let frames_needed = (FRAME_BYTES * 2) / per_frame_len + 4;
+        for t in 0..frames_needed as u32 {
+            let mut fr = big_frame.clone();
+            if t == 2 {
+                fr.resume = Some(1);
+            }
+            s.mine.insert(t, OwnFrame::new(fr));
+        }
+        s.next_frame = frames_needed as u32;
+        let got = s.frames_messages(500);
+        let expected = reference_frames_messages(&s, 500);
+        assert!(got.len() >= 3, "expected >=3 splits, got {}", got.len());
+        assert_eq!(got, expected);
+
+        // 3. Verify exact FRAME_BYTES boundary (sum == FRAME_BYTES stays in one part, +1 splits).
+        let exact_frame = Frame {
+            delay: 1,
+            orders: vec![Order::Surrender; 100],
+            resume: None,
+        };
+        let unit = OwnFrame::new(exact_frame.clone()).encoded_len;
+        let count_fit = FRAME_BYTES / unit;
+        let remainder = FRAME_BYTES - count_fit * unit;
+        s.mine.clear();
+        for t in 0..count_fit as u32 {
+            s.mine.insert(t, OwnFrame::new(exact_frame.clone()));
+        }
+        let mut pad = Frame {
+            delay: 1,
+            ..Frame::default()
+        };
+        let overhead = postcard::to_allocvec(&pad).unwrap().len();
+        pad.orders.resize(remainder - overhead, Order::Surrender);
+        let idx = count_fit as u32;
+        s.next_frame = idx + 1;
+        let check = |s: &Session, bytes: usize, parts: usize| {
+            let total: usize = s
+                .mine
+                .values()
+                .map(|own| postcard::to_allocvec(&own.frame).unwrap().len())
+                .sum();
+            assert_eq!(total, bytes);
+            let got = s.frames_messages(900);
+            assert_eq!(got.len(), parts);
+            assert_eq!(got, reference_frames_messages(s, 900));
+        };
+        s.mine.insert(idx, OwnFrame::new(pad.clone()));
+        check(&s, FRAME_BYTES, 1);
+        pad.orders.push(Order::Surrender);
+        s.mine.insert(idx, OwnFrame::new(pad));
+        check(&s, FRAME_BYTES + 1, 2);
+    }
+
+    #[test]
+    fn step_with_save_false_skips_checkpoint_save() {
+        struct CellSim {
+            hash_calls: std::cell::Cell<u32>,
+            checkpoint_calls: std::cell::Cell<u32>,
+        }
+        impl Simulation for CellSim {
+            fn issue(&mut self, _house: HouseId, _order: Order) -> bool {
+                true
+            }
+            fn step(&mut self) {}
+            fn state_hash(&self) -> Hash {
+                self.hash_calls.set(self.hash_calls.get() + 1);
+                [0x42; 32]
+            }
+            fn checkpoint(&self) -> (Hash, Option<Vec<u8>>) {
+                self.checkpoint_calls.set(self.checkpoint_calls.get() + 1);
+                ([0x42; 32], Some(vec![9, 8, 7]))
+            }
+        }
+        let info = StartInfo {
+            build: "test".into(),
+            rules_hash: "rules".into(),
+            map_hash: "map".into(),
+            setup_hash: "setup".into(),
+            seed: 1,
+            slots: vec![Slot {
+                house: 0,
+                kind: SlotKind::Human,
+            }],
+            params: Params {
+                hash_every: 2,
+                ..Params::default()
+            },
+        };
+        let mut s = Session::new(Config::new(33), info, 0, 0).expect("session");
+        let mut sim = CellSim {
+            hash_calls: std::cell::Cell::new(0),
+            checkpoint_calls: std::cell::Cell::new(0),
+        };
+        let t0 = s.step_with_save(0, &mut sim, false).expect("tick 0");
+        assert!(t0.hash.is_none() && t0.saved.is_none());
+        let t1 = s.step_with_save(33, &mut sim, false).expect("tick 1");
+        assert_eq!(t1.hash, Some([0x42; 32]));
+        assert!(t1.saved.is_none());
+        assert_eq!(sim.hash_calls.get(), 1);
+        assert_eq!(sim.checkpoint_calls.get(), 0);
+
+        let _ = s.step_with_save(66, &mut sim, true).expect("tick 2");
+        let t3 = s.step_with_save(99, &mut sim, true).expect("tick 3");
+        assert_eq!(t3.hash, Some([0x42; 32]));
+        assert_eq!(t3.saved.as_deref(), Some(&vec![9, 8, 7]));
+        assert_eq!(sim.hash_calls.get(), 1);
+        assert_eq!(sim.checkpoint_calls.get(), 1);
     }
 }

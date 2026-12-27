@@ -1,12 +1,13 @@
 //! The whole pack: every file, sorted into the archives of a game folder.
 
 use std::collections::BTreeMap;
+use std::io::{BufWriter, Write};
 use std::path::Path;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use glasnost_fmt::idx::{IdxSound, IdxWriter};
-use glasnost_fmt::mix::{MixWriter, WriteLayout, id_hash};
+use glasnost_fmt::mix::{IndexOrder, MixWriter, WriteLayout, id_hash};
 use glasnost_fmt::wav::ima_wav;
 
 use crate::buildings::{Civil, limb};
@@ -354,31 +355,77 @@ fn rough(lens: &Lens) -> Lens {
 
 /// A building with the share `k` of it broken away.
 fn broken(lens: &Lens, model: &Model, post: bool, k: f32, seed: i32) -> Model {
+    let small = rough(lens);
+    let whole = small.body(model);
+    broken_with(&small, model, &whole, None, post, k, seed).0
+}
+
+/// Core of [`broken`]: takes the already-roughened `small` lens and its
+/// pre-rendered `whole` (plus optional `quarter_whole` at `rough(small)`), and
+/// returns both the broken model and its `small.body` picture so callers do not
+/// re-render the same model.
+fn broken_with(
+    small: &Lens,
+    model: &Model,
+    whole: &Picture,
+    quarter_whole: Option<&Picture>,
+    post: bool,
+    k: f32,
+    seed: i32,
+) -> (Model, Picture) {
     // The first breaks are the same however much is lost. Hits are added
     // or left out until the loss shows and yet the building is still known.
-    let lens = &rough(lens);
     let area = |p: &Picture| p.px.iter().filter(|c| **c != 0).count() as f32;
-    let whole = lens.body(model);
     let peak = |p: &Picture| p.px.iter().position(|c| *c != 0).unwrap_or(0) as i32 / p.w;
-    let mid = lens.h / 2;
+    let whole_area = area(whole);
+    let whole_peak = peak(whole);
+    let mid = small.h / 2;
     let mut n = if k > 0.6 { 2 * HURT } else { HURT };
     let least = if k > 0.6 { HURT + 1 } else { 1 };
-    let mut m = model.clone();
     let mut more = true;
     // Nearly gone must not be mistaken for merely hurt.
-    let before = (k > 0.6).then(|| lens.body(&broken(lens, model, post, 0.54, seed)));
+    let before = (k > 0.6).then(|| {
+        let q_lens = rough(small);
+        let owned;
+        let q_whole = match quarter_whole {
+            Some(p) => p,
+            None => {
+                owned = q_lens.body(model);
+                &owned
+            }
+        };
+        let (before_m, _) = broken_with(&q_lens, model, q_whole, None, post, 0.54, seed);
+        let pic = small.body(&before_m);
+        let pic_area = area(&pic);
+        (pic, pic_area)
+    });
+    let eval = |n: usize| {
+        let mut m = model.clone();
+        small.wound(&mut m, n, seed);
+        let left = small.body(&m);
+        (n, m, left)
+    };
+    let mut prev: Option<(usize, Model, Picture)> = None;
+    let mut curr = eval(n);
     for _ in 0..20 {
-        m = model.clone();
-        lens.wound(&mut m, n, seed);
-        let left = lens.body(&m);
-        let low = (mid - peak(&left)) as f32 / (mid - peak(&whole)).max(1) as f32;
+        if curr.0 != n {
+            if let Some(hit) = prev.as_mut().filter(|e| e.0 == n) {
+                std::mem::swap(&mut curr, hit);
+            } else {
+                drop(prev.take());
+                let next = eval(n);
+                prev = Some(std::mem::replace(&mut curr, next));
+            }
+        }
+        let left = &curr.2;
+        let low = (mid - peak(left)) as f32 / (mid - whole_peak).max(1) as f32;
         // The share of the picture that no longer looks as it did.
         let lost = left.px.iter().zip(&whole.px).filter(|(a, b)| a != b);
-        let lost = lost.count() as f32 / area(&whole);
-        let kept = area(&left) / area(&whole);
-        let same = before.as_ref().is_some_and(|b| {
+        let lost = lost.count() as f32 / whole_area;
+        let kept = area(left) / whole_area;
+        let same = before.as_ref().is_some_and(|(b, b_area)| {
             let new = left.px.iter().zip(&b.px).filter(|(a, b)| a != b).count();
-            (new as f32) < 0.29 * area(b)
+            (new as f32) < 0.29 * *b_area
         });
         let (over, under) = if k > 0.6 {
             (
@@ -391,12 +438,10 @@ fn broken(lens: &Lens, model: &Model, post: bool, k: f32, seed: i32) -> Model {
                     || lost < if post { 0.46 } else { 0.32 }
                     || (post && kept > 0.84),
             )
+        } else if post {
+            (lost > 0.44, lost < 0.26)
         } else {
-            if post {
-                (lost > 0.44, lost < 0.26)
-            } else {
-                (lost > 0.36, lost < 0.17)
-            }
+            (lost > 0.36, lost < 0.17)
         };
         if over && n > least {
             n -= 1;
@@ -408,51 +453,79 @@ fn broken(lens: &Lens, model: &Model, post: bool, k: f32, seed: i32) -> Model {
             break;
         }
     }
-    m
+    (curr.1, curr.2)
 }
 
-/// The breaks that suit a building best: hurt it keeps the most of itself,
-/// and nearly gone it looks the least like that.
-fn breaks(lens: &Lens, model: &Model, size: (i32, i32), name: &str) -> i32 {
+/// The seed and both broken models that suit a building best. Hurt it keeps
+/// the most of itself, and nearly gone it looks the least like that.
+fn breaks(lens: &Lens, model: &Model, size: (i32, i32), name: &str) -> (i32, [Model; 2]) {
     let post = size.0 * size.1 == 1;
     let count = |p: &Picture| p.px.iter().filter(|c| **c != 0).count() as f32;
-    let small = &rough(lens);
-    let whole = count(&small.body(model));
+    let small = rough(lens);
+    let whole_pic = small.body(model);
+    let quarter_whole = rough(&small).body(model);
+    let whole = count(&whole_pic);
     let worth = |seed: i32| {
-        let hurt = small.body(&broken(lens, model, post, 0.54, seed));
-        let gone = small.body(&broken(lens, model, post, 0.68, seed));
+        let (hurt_model, hurt) = broken_with(&small, model, &whole_pic, None, post, 0.54, seed);
+        let (gone_model, gone) = broken_with(
+            &small,
+            model,
+            &whole_pic,
+            Some(&quarter_whole),
+            post,
+            0.68,
+            seed,
+        );
         let new = hurt.px.iter().zip(&gone.px).filter(|(a, b)| a != b).count();
         let kept = (count(&hurt) / whole).min(0.94);
-        kept + 1.2 * (new as f32 / whole).min(0.35)
+        let score = kept + 1.2 * (new as f32 / whole).min(0.35);
+        (score, seed, [hurt_model, gone_model])
     };
-    let mut best = (f32::MIN, 0);
-    for seed in (0..4).map(|i| seed_of(name) + 31 * i) {
-        let w = worth(seed);
-        if w > best.0 {
-            best = (w, seed);
+    let first = seed_of(name);
+    let mut best = worth(first);
+    for i in 1..4 {
+        let candidate = worth(first + 31 * i);
+        if candidate.0 > best.0 {
+            best = candidate;
         }
     }
-    best.1
+    (best.1, best.2)
+}
+
+/// Draw the two degrees of damage, reusing the winning models unless a
+/// lighting change could alter the picture used to choose the breaks.
+fn damage(lens: &Lens, model: &Model, size: (i32, i32), name: &str) -> (i32, [[Picture; 2]; 2]) {
+    let (seed, [hurt, gone]) = breaks(lens, model, size, name);
+    let leak = match &name[..2] {
+        "ME" => Some([0.35, 1.0, 0.95]),
+        "VC" => Some([0.45, 1.0, 0.30]),
+        _ => None,
+    };
+    let pictures = [(0.54, hurt), (0.68, gone)].map(|(k, selected)| {
+        // Its windows go dark, most of them once it is nearly gone.
+        let dark = model.doused_if_changed(if k > 0.6 { 0.85 } else { 0.55 }, seed);
+        let m = if dark.is_none() && model.leak == leak {
+            selected
+        } else {
+            drop(selected);
+            let mut dark = dark.unwrap_or_else(|| model.clone());
+            dark.leak = leak;
+            broken(lens, &dark, size.0 * size.1 == 1, k, seed)
+        };
+        wreck(lens, m, size, k, seed, name)
+    });
+    (seed, pictures)
 }
 
 /// A building of which the share `k` is lost, among its own rubble.
 fn wreck(
     lens: &Lens,
-    model: &Model,
+    mut m: Model,
     size: (i32, i32),
     k: f32,
     seed: i32,
     name: &str,
 ) -> [Picture; 2] {
-    // A small post must lose more of itself for the loss to be seen.
-    // Its windows go dark, most of them once it is nearly gone.
-    let mut dark = model.doused(if k > 0.6 { 0.85 } else { 0.55 }, seed);
-    dark.leak = match &name[..2] {
-        "ME" => Some([0.35, 1.0, 0.95]),
-        "VC" => Some([0.45, 1.0, 0.30]),
-        _ => None,
-    };
-    let mut m = broken(lens, &dark, size.0 * size.1 == 1, k, seed);
     let mut shadow = lens.shadow(&m);
     let bare = lens.body(&m);
     // No shadow of what no longer hangs there.
@@ -521,9 +594,8 @@ pub fn wrecks(side: usize) -> Vec<Picture> {
                 scope.spawn(move || {
                     let model = r.model(st, 0.0);
                     let name = format!("{code}{suffix}");
-                    let seed = breaks(lens, &model, r.size(), &name);
-                    [0.54, 0.68].map(|k| {
-                        let [body, mut p] = wreck(lens, &model, r.size(), k, seed, &name);
+                    let (_, views) = damage(lens, &model, r.size(), &name);
+                    views.map(|[body, mut p]| {
                         p.paste(&body, 0, 0);
                         p
                     })
@@ -548,16 +620,14 @@ fn building(
     let lens = building_lens(size);
     let at_rest = model(0.0);
     let whole = lens.body(&at_rest);
-    let seed = breaks(&lens, &at_rest, size, name);
-    let [hurt, hurt_shadow] = wreck(&lens, &at_rest, size, 0.54, seed, name);
-    let [gone, gone_shadow] = wreck(&lens, &at_rest, size, 0.68, seed, name);
+    let (seed, [[hurt, hurt_shadow], [gone, gone_shadow]]) = damage(&lens, &at_rest, size, name);
     let shadow = lens.shadow(&at_rest);
     let ar = |n: String, b: Vec<u8>| ("conquer.mix".to_owned(), n, b);
-    let views: Vec<Picture> = (0..PHASES)
-        .map(|i| lens.body(&model(i as f32 / PHASES as f32)))
-        .collect();
+    let mut views = Vec::with_capacity(PHASES);
+    views.push(whole);
+    views.extend((1..PHASES).map(|i| lens.body(&model(i as f32 / PHASES as f32))));
     let parts = moving(&views);
-    let whole = still(&whole, &parts, &views);
+    let whole = still(&views[0], &parts, &views);
     let sprite = sprite::shp_shadowed(
         vec![whole.clone(), hurt, whole, gone],
         vec![shadow.clone(), hurt_shadow, shadow, gone_shadow],
@@ -816,7 +886,7 @@ fn jobs() -> Vec<Job> {
         let archive = format!("{}.mix", c.to_lowercase());
         let a = archive.clone();
         add(Box::new(move || {
-            let mut out: Vec<Item> = terrain::tiles(th, &maps::banks(th))
+            let mut out: Vec<Item> = terrain::tiles(th, maps::banks_ref(th))
                 .into_iter()
                 .map(|(n, b)| (a.clone(), n, b))
                 .collect();
@@ -848,7 +918,7 @@ fn jobs() -> Vec<Job> {
             .iter()
             .zip(THEATER_NAMES)
             .map(|(n, (th, _, _))| {
-                let banks = maps::banks(th);
+                let banks = maps::banks_ref(th);
                 let slopes = banks.iter().filter(|b| b.0 != [0; 4]).count();
                 (
                     "local.mix".to_owned(),
@@ -994,16 +1064,50 @@ pub fn build() -> Archives {
     out
 }
 
+/// Keep both the index and body in signed ID order, preserving ties.
+fn mix_entries<N: AsRef<str>, T>(files: impl IntoIterator<Item = (N, T)>) -> Vec<(u32, T)> {
+    let mut entries: Vec<_> = files
+        .into_iter()
+        .map(|(name, data)| (id_hash(name.as_ref()), data))
+        .collect();
+    entries.sort_by_key(|f| f.0 as i32);
+    entries
+}
+
+fn mix_slices(files: &[(String, Vec<u8>)]) -> Vec<(u32, &[u8])> {
+    mix_entries(files.iter().map(|(name, data)| (name, data.as_slice())))
+}
+
 /// The bytes of an archive.
 pub fn mix(files: &[(String, Vec<u8>)]) -> Vec<u8> {
-    let mut files: Vec<(u32, Vec<u8>)> =
-        files.iter().map(|(n, b)| (id_hash(n), b.clone())).collect();
-    files.sort_by_key(|f| f.0 as i32);
-    MixWriter {
-        layout: WriteLayout::Plain,
-        files,
-    }
-    .write()
+    let slices = mix_slices(files);
+    MixWriter::write_slices_ordered(&WriteLayout::Plain, &slices, IndexOrder::AsGiven)
+}
+
+fn mix_len_usize(len: u64) -> std::io::Result<usize> {
+    usize::try_from(len).map_err(|_| {
+        std::io::Error::new(std::io::ErrorKind::InvalidData, "MIX archive exceeds usize")
+    })
+}
+
+/// Streams an archive straight to `path` without allocating an extra full copy,
+/// validating the header before opening or truncating `path` (matching
+/// `std::fs::write` semantics for permissions, ownership, ACLs, and symlinks).
+fn write_mix_file(path: &Path, files: &[(String, Vec<u8>)]) -> std::io::Result<usize> {
+    write_mix_file_with(files, || std::fs::File::create(path).map(BufWriter::new))
+}
+
+fn write_mix_file_with<W: Write>(
+    files: &[(String, Vec<u8>)],
+    open: impl FnOnce() -> std::io::Result<W>,
+) -> std::io::Result<usize> {
+    let slices = mix_slices(files);
+    let mut len = 0usize;
+    MixWriter::write_slices_with(&WriteLayout::Plain, &slices, IndexOrder::AsGiven, |total| {
+        len = mix_len_usize(total)?;
+        open()
+    })?;
+    Ok(len)
 }
 
 /// The archives that lie loose in the folder; the rest go inside the main
@@ -1020,9 +1124,14 @@ fn loose(name: &str) -> bool {
     .contains(&name)
 }
 
+const README_BYTES: &[u8] =
+    b"This folder was made by the Glasnost free pack generator (crates/freepack).\r\n\
+      Everything in it is original work under GPL-3.0-or-later; it holds no file\r\n\
+      of any commercial game.\r\n";
+
 /// Writes the pack into a folder. Gives each file's name and size.
 pub fn write(dir: &Path) -> std::io::Result<Vec<(String, usize)>> {
-    save(&build(), dir)
+    save_owned(build(), dir)
 }
 
 /// Writes what [`build`] made into a folder.
@@ -1030,29 +1139,1021 @@ pub fn save(all: &Archives, dir: &Path) -> std::io::Result<Vec<(String, usize)>>
     std::fs::create_dir_all(dir)?;
     let mut inner: Vec<(String, Vec<u8>)> = Vec::new();
     let mut out = Vec::new();
-    let mut save = |name: &str, bytes: Vec<u8>| {
-        out.push((name.to_owned(), bytes.len()));
-        std::fs::write(dir.join(name), bytes)
-    };
     for (name, files) in all {
-        let bytes = mix(files);
         if loose(name) {
-            save(name, bytes)?;
+            let len = write_mix_file(&dir.join(name), files)?;
+            out.push((name.clone(), len));
         } else {
-            inner.push((name.clone(), bytes));
+            inner.push((name.clone(), mix(files)));
         }
     }
-    save("ra2md.mix", mix(&inner))?;
-    save(
-        "ra2.mix",
-        mix(&[("filler.ini".to_owned(), b"; Nothing here.\n".to_vec())]),
-    )?;
-    save(
-        "README.txt",
-        b"This folder was made by the Glasnost free pack generator (crates/freepack).\r\n\
-          Everything in it is original work under GPL-3.0-or-later; it holds no file\r\n\
-          of any commercial game.\r\n"
-            .to_vec(),
-    )?;
+    finish_save(&mut out, &inner, dir)?;
     Ok(out)
+}
+
+/// Consumes what [`build`] made and writes it into a folder, dropping each
+/// nested file's buffer as it is copied into its archive.
+pub fn save_owned(all: Archives, dir: &Path) -> std::io::Result<Vec<(String, usize)>> {
+    std::fs::create_dir_all(dir)?;
+    let mut inner: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut out = Vec::new();
+    for (name, files) in all {
+        if loose(&name) {
+            let len = write_mix_file(&dir.join(&name), &files)?;
+            out.push((name, len));
+        } else {
+            let writer = MixWriter {
+                layout: WriteLayout::Plain,
+                files: mix_entries(files),
+            };
+            inner.push((name, writer.into_bytes_ordered(IndexOrder::AsGiven)));
+        }
+    }
+    finish_save(&mut out, &inner, dir)?;
+    Ok(out)
+}
+
+fn finish_save(
+    out: &mut Vec<(String, usize)>,
+    inner: &[(String, Vec<u8>)],
+    dir: &Path,
+) -> std::io::Result<()> {
+    let ra2md_len = write_mix_file(&dir.join("ra2md.mix"), inner)?;
+    out.push(("ra2md.mix".to_owned(), ra2md_len));
+    let filler = [("filler.ini".to_owned(), b"; Nothing here.\n".to_vec())];
+    let ra2_len = write_mix_file(&dir.join("ra2.mix"), &filler)?;
+    out.push(("ra2.mix".to_owned(), ra2_len));
+    std::fs::write(dir.join("README.txt"), README_BYTES)?;
+    out.push(("README.txt".to_owned(), README_BYTES.len()));
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+    use std::sync::atomic::AtomicU64;
+
+    use super::*;
+    use glasnost_fmt::image::IndexedImage;
+    use glasnost_fmt::mix::{MixArchive, MixKeys};
+    use glasnost_fmt::shp::{FRAME_HEADER_LEN, HEADER_LEN, Shp, ShpWriter, WriteFrame};
+    use glasnost_fmt::vxl::Vxl;
+
+    struct TempDirGuard(PathBuf);
+
+    impl TempDirGuard {
+        fn new(label: &str) -> Self {
+            static NEXT_DIR: AtomicU64 = AtomicU64::new(0);
+            let pid = std::process::id();
+            loop {
+                let n = NEXT_DIR.fetch_add(1, Ordering::Relaxed);
+                let path = std::env::temp_dir().join(format!("glasnost-pack-{label}-{pid}-{n}"));
+                match std::fs::create_dir(&path) {
+                    Ok(()) => return Self(path),
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => panic!("create temp dir {}: {e}", path.display()),
+                }
+            }
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn dir_entries(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn write_mix_file_preserves_existing_file_on_validation_panic_and_open_error() {
+        let dir = TempDirGuard::new("preserve");
+        let path = dir.path().join("language.mix");
+
+        // 10-byte Plain header + 12-byte entry + 5-byte payload = 27 bytes.
+        let initial = [("ra2md.csf".to_owned(), b"hello".to_vec())];
+        let initial_len = write_mix_file(&path, &initial).unwrap();
+        assert_eq!(initial_len, 27);
+        let original_bytes = std::fs::read(&path).unwrap();
+        assert_eq!(original_bytes.len(), 27);
+
+        // Exceeding 65,535 entries panics during header validation before
+        // opening any file, leaving the existing archive untouched.
+        let too_many = vec![("x".to_owned(), Vec::new()); 65_536];
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = write_mix_file(&path, &too_many);
+        }));
+        assert!(panicked.is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), original_bytes);
+        assert_eq!(dir_entries(dir.path()), vec!["language.mix"]);
+
+        let mut opened = false;
+        let helper_panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = write_mix_file_with(&too_many, || {
+                opened = true;
+                Ok(std::io::sink())
+            });
+        }));
+        assert!(helper_panicked.is_err());
+        assert!(!opened);
+
+        // Deterministic open-error (`PermissionDenied`) check that passes
+        // unconditionally even when tests run as a privileged user (e.g. root).
+        let replacement = [("ra2md.csf".to_owned(), b"replacement-payload".to_vec())];
+        let err = write_mix_file_with(&replacement, || -> std::io::Result<std::io::Sink> {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "simulated permission denied",
+            ))
+        })
+        .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+        assert_eq!(std::fs::read(&path).unwrap(), original_bytes);
+        assert_eq!(dir_entries(dir.path()), vec!["language.mix"]);
+
+        // A subsequent valid write replaces the existing file cleanly.
+        let replaced_len = write_mix_file(&path, &replacement).unwrap();
+        assert_eq!(replaced_len, 10 + 12 + b"replacement-payload".len());
+        assert_eq!(std::fs::read(&path).unwrap(), mix(&replacement));
+        assert_eq!(dir_entries(dir.path()), vec!["language.mix"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_mix_file_rejects_readonly_existing_file() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = TempDirGuard::new("readonly");
+        let path = dir.path().join("language.mix");
+        let initial = [("ra2md.csf".to_owned(), b"original".to_vec())];
+        let replacement = [("ra2md.csf".to_owned(), b"replacement".to_vec())];
+
+        write_mix_file(&path, &initial).unwrap();
+        let original_bytes = std::fs::read(&path).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444)).unwrap();
+
+        // Privileged Unix users (e.g. root / CAP_DAC_OVERRIDE) can open 0444
+        // files for writing. Probe without truncating so unprivileged runs
+        // verify real OS PermissionDenied while root runs do not spuriously
+        // fail; deterministic PermissionDenied propagation is always covered by
+        // `write_mix_file_preserves_existing_file_on_validation_panic_and_open_error`.
+        match std::fs::OpenOptions::new().write(true).open(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                let err = write_mix_file(&path, &replacement).unwrap_err();
+                assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+                assert_eq!(std::fs::read(&path).unwrap(), original_bytes);
+                assert_eq!(
+                    std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                    0o444
+                );
+                assert_eq!(dir_entries(dir.path()), vec!["language.mix"]);
+            }
+            Ok(file) => {
+                drop(file);
+                let len = write_mix_file(&path, &replacement).unwrap();
+                assert_eq!(len, mix(&replacement).len());
+                assert_eq!(std::fs::read(&path).unwrap(), mix(&replacement));
+                assert_eq!(
+                    std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                    0o444
+                );
+                assert_eq!(dir_entries(dir.path()), vec!["language.mix"]);
+            }
+            Err(other) => panic!("unexpected error probing readonly file: {other}"),
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_mix_file_preserves_existing_file_inode_and_mode() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        let dir = TempDirGuard::new("mode");
+        let initial = [("ra2md.csf".to_owned(), b"original".to_vec())];
+        let replacement = [("ra2md.csf".to_owned(), b"replacement-payload".to_vec())];
+
+        for (name, mode) in [
+            ("private.mix", 0o600),
+            ("group-read.mix", 0o640),
+            ("group-write.mix", 0o660),
+        ] {
+            let path = dir.path().join(name);
+            write_mix_file(&path, &initial).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+            let before = std::fs::metadata(&path).unwrap();
+
+            let len = write_mix_file(&path, &replacement).unwrap();
+            assert_eq!(len, mix(&replacement).len());
+            assert_eq!(std::fs::read(&path).unwrap(), mix(&replacement));
+            let after = std::fs::metadata(&path).unwrap();
+            assert_eq!(
+                (after.dev(), after.ino()),
+                (before.dev(), before.ino()),
+                "inode changed for {name}; in-place write is required to preserve UID/GID/ACLs"
+            );
+            assert_eq!(
+                after.permissions().mode() & 0o777,
+                mode,
+                "mode mismatch for {name}"
+            );
+        }
+        assert_eq!(
+            dir_entries(dir.path()),
+            vec!["group-read.mix", "group-write.mix", "private.mix"]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_mix_file_follows_symlinks() {
+        use std::os::unix::fs::{MetadataExt, symlink};
+
+        let dir = TempDirGuard::new("symlink");
+        let initial = [("ra2md.csf".to_owned(), b"original".to_vec())];
+        let replacement = [("ra2md.csf".to_owned(), b"through-symlink".to_vec())];
+        let expected_bytes = mix(&replacement);
+
+        // Valid symlink `ra2md.mix -> back`: writes through to `back` in place
+        // while keeping `ra2md.mix` as a symlink.
+        let back = dir.path().join("back");
+        let link = dir.path().join("ra2md.mix");
+        write_mix_file(&back, &initial).unwrap();
+        let back_before = std::fs::metadata(&back).unwrap();
+        symlink("back", &link).unwrap();
+
+        let len = write_mix_file(&link, &replacement).unwrap();
+        assert_eq!(len, expected_bytes.len());
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(std::fs::read_link(&link).unwrap(), Path::new("back"));
+        assert_eq!(std::fs::read(&back).unwrap(), expected_bytes);
+        assert_eq!(std::fs::read(&link).unwrap(), expected_bytes);
+        let back_after = std::fs::metadata(&back).unwrap();
+        assert_eq!(
+            (back_after.dev(), back_after.ino()),
+            (back_before.dev(), back_before.ino())
+        );
+        assert_eq!(dir_entries(dir.path()), vec!["back", "ra2md.mix"]);
+
+        // Dangling symlink `ra2md.mix -> missing`: creates `missing` with the
+        // new MIX bytes while `ra2md.mix` remains a symlink.
+        let dangling_dir = TempDirGuard::new("dangling-symlink");
+        let missing = dangling_dir.path().join("missing");
+        let dangling_link = dangling_dir.path().join("ra2md.mix");
+        symlink("missing", &dangling_link).unwrap();
+        assert!(!missing.exists());
+
+        let dangling_len = write_mix_file(&dangling_link, &replacement).unwrap();
+        assert_eq!(dangling_len, expected_bytes.len());
+        assert!(
+            std::fs::symlink_metadata(&dangling_link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(
+            std::fs::read_link(&dangling_link).unwrap(),
+            Path::new("missing")
+        );
+        assert!(missing.exists());
+        assert_eq!(std::fs::read(&missing).unwrap(), expected_bytes);
+        assert_eq!(std::fs::read(&dangling_link).unwrap(), expected_bytes);
+        assert_eq!(
+            dir_entries(dangling_dir.path()),
+            vec!["missing", "ra2md.mix"]
+        );
+    }
+
+    #[test]
+    fn save_and_save_owned_produce_identical_archives() {
+        let mut archives: Archives = BTreeMap::new();
+        // Loose archives, including duplicate IDs, zero-length entries, and an
+        // empty archive.
+        archives.insert(
+            "language.mix".to_owned(),
+            vec![
+                ("ra2md.csf".to_owned(), b"strings-a".to_vec()),
+                ("empty.bin".to_owned(), Vec::new()),
+                ("RA2MD.CSF".to_owned(), b"strings-b".to_vec()),
+                ("z.txt".to_owned(), b"tail".to_vec()),
+            ],
+        );
+        archives.insert("langmd.mix".to_owned(), Vec::new());
+        archives.insert(
+            "thememd.mix".to_owned(),
+            vec![
+                ("tune01.wav".to_owned(), b"RIFF-synth-1".to_vec()),
+                ("tune02.wav".to_owned(), b"RIFF-synth-2".to_vec()),
+            ],
+        );
+        // Nested inner archives packed into ra2md.mix.
+        archives.insert(
+            "local.mix".to_owned(),
+            vec![
+                ("rulesmd.ini".to_owned(), b"[General]\n".to_vec()),
+                ("artmd.ini".to_owned(), b"[Art]\n".to_vec()),
+            ],
+        );
+        archives.insert(
+            "conquer.mix".to_owned(),
+            vec![
+                ("bldg.shp".to_owned(), vec![1, 2, 3, 4, 5]),
+                ("unit.shp".to_owned(), Vec::new()),
+            ],
+        );
+        archives.insert(
+            "cache.mix".to_owned(),
+            vec![("palette.pal".to_owned(), vec![0x2A; 768])],
+        );
+        archives.insert(
+            "ties.mix".to_owned(),
+            vec![
+                ("same.bin".to_owned(), b"first".to_vec()),
+                ("other.bin".to_owned(), b"abc".to_vec()),
+                ("SAME.BIN".to_owned(), Vec::new()),
+                ("same.bin".to_owned(), b"last".to_vec()),
+                ("alpha.bin".to_owned(), b"12345".to_vec()),
+            ],
+        );
+
+        let dir_borrowed = TempDirGuard::new("save-borrowed");
+        let dir_owned = TempDirGuard::new("save-owned");
+
+        let list_borrowed = save(&archives, dir_borrowed.path()).unwrap();
+        let list_owned = save_owned(archives.clone(), dir_owned.path()).unwrap();
+        assert_eq!(list_borrowed, list_owned);
+
+        let expected_files = vec![
+            "README.txt".to_owned(),
+            "langmd.mix".to_owned(),
+            "language.mix".to_owned(),
+            "ra2.mix".to_owned(),
+            "ra2md.mix".to_owned(),
+            "thememd.mix".to_owned(),
+        ];
+        assert_eq!(dir_entries(dir_borrowed.path()), expected_files);
+        assert_eq!(dir_entries(dir_owned.path()), expected_files);
+
+        for (name, reported_size) in &list_borrowed {
+            let bytes_a = std::fs::read(dir_borrowed.path().join(name)).unwrap();
+            let bytes_b = std::fs::read(dir_owned.path().join(name)).unwrap();
+            assert_eq!(bytes_a, bytes_b, "mismatch for {name}");
+            assert_eq!(bytes_a.len(), *reported_size, "size mismatch for {name}");
+        }
+
+        // Verify loose and nested archives parse cleanly with expected contents.
+        let keys = MixKeys::default();
+        let ra2md_bytes = std::fs::read(dir_owned.path().join("ra2md.mix")).unwrap();
+        let ra2md = MixArchive::new(&ra2md_bytes, &keys).unwrap();
+        for inner_name in ["local.mix", "conquer.mix", "cache.mix"] {
+            let inner_bytes = ra2md.get(id_hash(inner_name)).unwrap().unwrap();
+            assert_eq!(inner_bytes, mix(&archives[inner_name]).as_slice());
+            let inner_arc = MixArchive::new(inner_bytes, &keys).unwrap();
+            for (file_name, content) in &archives[inner_name] {
+                assert_eq!(
+                    inner_arc.get(id_hash(file_name)).unwrap().unwrap(),
+                    content.as_slice()
+                );
+            }
+        }
+
+        let ties = checked_mix(ra2md.get(id_hash("ties.mix")).unwrap().unwrap(), &keys).unwrap();
+        let id = id_hash("same.bin");
+        let matches: Vec<_> = ties
+            .index
+            .entries
+            .iter()
+            .filter(|entry| entry.id == id)
+            .map(|entry| ties.read(entry).unwrap())
+            .collect();
+        assert_eq!(ties.index.entries.len(), 5);
+        assert_eq!(matches, [b"first".as_slice(), b"", b"last"]);
+        assert_eq!(ties.get(id).unwrap().unwrap(), b"first");
+
+        let ra2_bytes = std::fs::read(dir_owned.path().join("ra2.mix")).unwrap();
+        let ra2 = MixArchive::new(&ra2_bytes, &keys).unwrap();
+        assert_eq!(
+            ra2.get(id_hash("filler.ini")).unwrap().unwrap(),
+            b"; Nothing here.\n"
+        );
+        assert_eq!(
+            std::fs::read(dir_owned.path().join("README.txt")).unwrap(),
+            README_BYTES
+        );
+
+        // Passing IndexOrder::AsGiven after mix_slices must stay bit-identical
+        // to MixWriter::write_slices (SignedAscending), even with duplicate IDs
+        // and zero-length entries.
+        let dup_files = &archives["ties.mix"];
+        let slices = mix_slices(dup_files);
+        assert_eq!(
+            mix(dup_files),
+            MixWriter::write_slices(&WriteLayout::Plain, &slices)
+        );
+    }
+
+    fn reference_broken(lens: &Lens, model: &Model, post: bool, k: f32, seed: i32) -> Model {
+        let lens = &rough(lens);
+        let area = |p: &Picture| p.px.iter().filter(|c| **c != 0).count() as f32;
+        let whole = lens.body(model);
+        let peak = |p: &Picture| p.px.iter().position(|c| *c != 0).unwrap_or(0) as i32 / p.w;
+        let mid = lens.h / 2;
+        let mut n = if k > 0.6 { 2 * HURT } else { HURT };
+        let least = if k > 0.6 { HURT + 1 } else { 1 };
+        let mut m = model.clone();
+        let mut more = true;
+        let before = (k > 0.6).then(|| lens.body(&reference_broken(lens, model, post, 0.54, seed)));
+        for _ in 0..20 {
+            m = model.clone();
+            lens.wound(&mut m, n, seed);
+            let left = lens.body(&m);
+            let low = (mid - peak(&left)) as f32 / (mid - peak(&whole)).max(1) as f32;
+            let lost = left.px.iter().zip(&whole.px).filter(|(a, b)| a != b);
+            let lost = lost.count() as f32 / area(&whole);
+            let kept = area(&left) / area(&whole);
+            let same = before.as_ref().is_some_and(|b| {
+                let new = left.px.iter().zip(&b.px).filter(|(a, b)| a != b).count();
+                (new as f32) < 0.29 * area(b)
+            });
+            let (over, under) = if k > 0.6 {
+                (
+                    kept < 0.66
+                        || !same
+                            && (low < if post { 0.40 } else { 0.55 }
+                                || kept < if post { 0.60 } else { 0.72 }
+                                || lost > if post { 0.66 } else { 0.58 }),
+                    (same && kept > 0.70)
+                        || lost < if post { 0.46 } else { 0.32 }
+                        || (post && kept > 0.84),
+                )
+            } else if post {
+                (lost > 0.44, lost < 0.26)
+            } else {
+                (lost > 0.36, lost < 0.17)
+            };
+            if over && n > least {
+                n -= 1;
+                more = false;
+            } else if more && under {
+                n += 1;
+            } else {
+                break;
+            }
+        }
+        m
+    }
+
+    fn reference_breaks(lens: &Lens, model: &Model, size: (i32, i32), name: &str) -> i32 {
+        let post = size.0 * size.1 == 1;
+        let count = |p: &Picture| p.px.iter().filter(|c| **c != 0).count() as f32;
+        let small = &rough(lens);
+        let whole = count(&small.body(model));
+        let worth = |seed: i32| {
+            let hurt = small.body(&reference_broken(lens, model, post, 0.54, seed));
+            let gone = small.body(&reference_broken(lens, model, post, 0.68, seed));
+            let new = hurt.px.iter().zip(&gone.px).filter(|(a, b)| a != b).count();
+            let kept = (count(&hurt) / whole).min(0.94);
+            kept + 1.2 * (new as f32 / whole).min(0.35)
+        };
+        let mut best = (f32::MIN, 0);
+        for seed in (0..4).map(|i| seed_of(name) + 31 * i) {
+            let w = worth(seed);
+            if w > best.0 {
+                best = (w, seed);
+            }
+        }
+        best.1
+    }
+
+    fn synthetic_building(size: (i32, i32)) -> Model {
+        let mut m = Model::new();
+        let (w, h) = (size.0 as f32, size.1 as f32);
+        m.slab(
+            V(0.1, 0.1, 0.0),
+            V(w - 0.2, h - 0.2, 0.95),
+            mat(0.55, 0.58, 0.62),
+        );
+        m.taper(
+            V(0.18, 0.18, 0.95),
+            V(w - 0.36, h - 0.36, 0.45),
+            [0.14; 4],
+            mat(0.35, 0.42, 0.52),
+        );
+        m.cone(
+            V(w * 0.65, h * 0.35, 0.95),
+            V(w * 0.65, h * 0.35, 1.75),
+            0.18,
+            0.10,
+            mat(0.65, 0.60, 0.54),
+        );
+        m.ball(
+            V(w * 0.35, h * 0.65, 1.35),
+            V(0.24, 0.24, 0.22),
+            mat(0.40, 0.52, 0.64),
+        );
+        m
+    }
+
+    #[test]
+    fn damage_selection_matches_uncached_reference() {
+        for (name, size) in [("MESYNTH", (2, 2)), ("MEPOST", (1, 1))] {
+            let post = size.0 * size.1 == 1;
+            let model = synthetic_building(size);
+            let lens = Lens::centred(160, 140);
+            let small = rough(&lens);
+            let whole = small.body(&model);
+            let quarter_whole = rough(&small).body(&model);
+
+            let (opt_seed, selected) = breaks(&lens, &model, size, name);
+            let ref_seed = reference_breaks(&lens, &model, size, name);
+            assert_eq!(opt_seed, ref_seed, "seed mismatch for {name}");
+
+            for seed in [opt_seed, opt_seed + 7, opt_seed + 31] {
+                for (i, k) in [0.54, 0.68].into_iter().enumerate() {
+                    let opt_m = broken(&lens, &model, post, k, seed);
+                    let ref_m = reference_broken(&lens, &model, post, k, seed);
+                    if seed == opt_seed {
+                        assert_eq!(selected[i].breaks(), ref_m.breaks());
+                        assert_eq!(lens.body(&selected[i]), lens.body(&ref_m));
+                    }
+                    assert_eq!(
+                        opt_m.breaks(),
+                        ref_m.breaks(),
+                        "breaks mismatch for {name} k={k} seed={seed}"
+                    );
+
+                    let opt_small = small.body(&opt_m);
+                    let ref_small = small.body(&ref_m);
+                    assert_eq!(
+                        opt_small.px, ref_small.px,
+                        "rough picture mismatch for {name} k={k} seed={seed}"
+                    );
+
+                    let (with_m, with_pic) = broken_with(
+                        &small,
+                        &model,
+                        &whole,
+                        (k > 0.6).then_some(&quarter_whole),
+                        post,
+                        k,
+                        seed,
+                    );
+                    assert_eq!(with_m.breaks(), ref_m.breaks());
+                    assert_eq!(with_pic.px, ref_small.px);
+
+                    let opt_full = lens.body(&opt_m);
+                    let ref_full = lens.body(&ref_m);
+                    assert_eq!(
+                        opt_full.px, ref_full.px,
+                        "full picture mismatch for {name} k={k} seed={seed}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn wrecks_match_fresh_search_with_and_without_lighting_changes() {
+        let size = (1, 1);
+        let lens = Lens::centred(120, 110);
+        let mut model = synthetic_building(size);
+        for name in ["CIVIL", "MEPOST", "KILAMP"] {
+            if name == "KILAMP" {
+                for i in 0..8 {
+                    model.ball(
+                        V(0.15 + i as f32 * 0.1, 0.61, 1.21),
+                        V(0.05, 0.05, 0.05),
+                        glow(1.0, 0.8, 0.45),
+                    );
+                }
+            }
+            let (seed, pictures) = damage(&lens, &model, size, name);
+            for (k, actual) in [0.54, 0.68].into_iter().zip(pictures) {
+                let mut dark = model.doused(if k > 0.6 { 0.85 } else { 0.55 }, seed);
+                assert_eq!(model.lamps() != dark.lamps(), name == "KILAMP");
+                dark.leak = (name == "MEPOST").then_some([0.35, 1.0, 0.95]);
+                let fresh = reference_broken(&lens, &dark, true, k, seed);
+                assert_eq!(actual, wreck(&lens, fresh, size, k, seed, name));
+            }
+        }
+    }
+
+    // Keep every decoded field, including whether a shadow column is present.
+    // Only well-formed spans in non-zero modes can be regrouped freely.
+    // spec: S-0105 claims 30, 35, 36
+    fn same_vxl(before: &[u8], after: &[u8]) -> bool {
+        let mut a = Vxl::parse(before).unwrap();
+        let mut b = Vxl::parse(after).unwrap();
+        for limb in a.limbs.iter_mut().chain(&mut b.limbs) {
+            if limb.normals_mode == 0 {
+                continue;
+            }
+            let nz = usize::from(limb.size[2]);
+            for column in limb.columns.iter_mut().flatten() {
+                // The parser validates spans up to the first one reaching Nz.
+                // Top-down traversal starts at the other end of the bytes.
+                let (mut z, mut pos) = (0, 0);
+                while z < nz {
+                    let count = usize::from(column[pos + 1]);
+                    z += usize::from(column[pos]) + count;
+                    pos += 3 + 2 * count;
+                }
+                if z != nz || pos != column.len() {
+                    return false;
+                }
+                column.clear();
+            }
+        }
+        a == b
+    }
+
+    // The synthetic writer packs frame data directly after the headers,
+    // without gaps. Shared frames point back to an earlier payload.
+    fn sprite_offsets(sprite: &Shp<'_>, len: usize) -> Option<Vec<usize>> {
+        let mut offsets = vec![len];
+        for frame in &sprite.frames {
+            let start = frame.offset as usize;
+            if start >= len || (start == 0) != (frame.width == 0 || frame.height == 0) {
+                return None;
+            }
+            if start != 0 {
+                offsets.push(start);
+            }
+        }
+        offsets.sort_unstable();
+        (offsets[0] == HEADER_LEN + sprite.frames.len() * FRAME_HEADER_LEN).then_some(offsets)
+    }
+
+    fn same_sprite(before: &[u8], after: &[u8]) -> bool {
+        let a = Shp::parse(before).unwrap();
+        let b = Shp::parse(after).unwrap();
+        if (a.width, a.height, a.frames.len()) != (b.width, b.height, b.frames.len()) {
+            return false;
+        }
+        let (Some(a_offsets), Some(b_offsets)) = (
+            sprite_offsets(&a, before.len()),
+            sprite_offsets(&b, after.len()),
+        ) else {
+            return false;
+        };
+        let payload = |offset: u32, offsets: &[usize]| {
+            let start = offset as usize;
+            if start == 0 {
+                return 0..0;
+            }
+            let next = offsets.partition_point(|&pos| pos <= start);
+            start..offsets[next]
+        };
+        for (i, (mut left, mut right)) in a
+            .frames
+            .iter()
+            .copied()
+            .zip(b.frames.iter().copied())
+            .enumerate()
+        {
+            if before[payload(left.offset, &a_offsets)] != after[payload(right.offset, &b_offsets)]
+            {
+                return false;
+            }
+            // Preserve the empty-frame marker but allow a shared payload.
+            left.offset = u32::from(left.offset != 0);
+            right.offset = u32::from(right.offset != 0);
+            if left != right || a.decode_frame_stats(i).unwrap() != b.decode_frame_stats(i).unwrap()
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn shares_frame_data(bytes: &[u8]) -> bool {
+        let mut offsets = std::collections::BTreeSet::new();
+        Shp::parse(bytes)
+            .unwrap()
+            .frames
+            .iter()
+            .any(|frame| !frame.is_empty() && !offsets.insert(frame.offset))
+    }
+
+    fn sprite_frame(w: u32, h: u32, pixels: Vec<u8>) -> WriteFrame {
+        WriteFrame {
+            x: 0,
+            y: 0,
+            image: IndexedImage::new(w, h, pixels).unwrap(),
+            compression: 3,
+        }
+    }
+
+    #[test]
+    fn comparison_ignores_only_span_grouping_and_frame_offsets() {
+        use glasnost_fmt::vxl::{VxlWriter, synthetic_model};
+
+        let mut model = synthetic_model();
+        model.limbs.truncate(1);
+        let limb = &mut model.limbs[0];
+        let col = usize::from(limb.size[0]) + 2;
+        limb.voxels.retain(|v| (v.x, v.y) != (2, 1));
+        limb.columns[col] = Some(vec![limb.size[2], 0, 0]);
+        let writer = VxlWriter { model: &model };
+        let plain = writer.write();
+        let packed = writer.write_packed();
+        assert_ne!(plain, packed);
+        assert!(same_vxl(&plain, &packed));
+        model.limbs[0].voxels[0].color ^= 1;
+        assert!(!same_vxl(&plain, &VxlWriter { model: &model }.write()));
+        model.limbs[0].voxels[0].color ^= 1;
+        model.limbs[0].columns[col] = None;
+        assert!(!same_vxl(&plain, &VxlWriter { model: &model }.write()));
+
+        // Mode 0 reads the actual span bytes. Change just the last tailer
+        // byte (normals mode) in these otherwise equivalent encodings.
+        let (mut plain, mut packed) = (plain, packed);
+        *plain.last_mut().unwrap() = 0;
+        *packed.last_mut().unwrap() = 0;
+        assert!(!same_vxl(&plain, &packed));
+
+        let frame = WriteFrame {
+            x: 1,
+            y: 2,
+            ..sprite_frame(4, 2, vec![0, 5, 6, 0, 7, 0, 0, 8])
+        };
+        let mut sprite = ShpWriter {
+            width: 12,
+            height: 10,
+            frames: vec![frame.clone(), sprite_frame(0, 0, vec![]), frame],
+        };
+        let shared = sprite.write();
+        let payload = HEADER_LEN + sprite.frames.len() * FRAME_HEADER_LEN;
+        let mut split = shared.clone();
+        let offset = split.len() as u32;
+        split.extend_from_slice(&shared[payload..]);
+        split[payload - 4..payload].copy_from_slice(&offset.to_le_bytes());
+        assert!(shares_frame_data(&shared));
+        assert!(!shares_frame_data(&split));
+        assert!(same_sprite(&shared, &split));
+        *split.last_mut().unwrap() ^= 1;
+        assert!(!same_sprite(&shared, &split));
+        sprite.frames[2].x += 1;
+        assert!(!same_sprite(&shared, &sprite.write()));
+    }
+
+    // spec: S-0105 claim 36
+    #[test]
+    fn comparison_rejects_vxl_spans_past_the_column_height() {
+        use glasnost_fmt::vxl::{LIMB_TAILER_LEN, VxlWriter, synthetic_model};
+
+        let mut model = synthetic_model();
+        model.limbs.truncate(1);
+        let limb = &mut model.limbs[0];
+        limb.size = [1, 1, 3];
+        limb.voxels.truncate(1);
+        limb.voxels[0].color = 7;
+        let valid = VxlWriter { model: &model }.write();
+        let end = valid.len() - LIMB_TAILER_LEN;
+        assert_eq!(&valid[end - 8..end], &[0, 1, 7, 0, 1, 2, 0, 0]);
+
+        // The last skip alone now fills the grid when read top-down.
+        let mut overshoot = valid.clone();
+        overshoot[end - 3] = 3;
+        // At height one the parser stops before the last span altogether.
+        let mut trailing = valid.clone();
+        let height = trailing.len() - 2;
+        trailing[height] = 1;
+        model.limbs[0].size[2] = 1;
+        let short = VxlWriter { model: &model }.write();
+        for (good, bad) in [(valid, overshoot), (short, trailing)] {
+            assert_eq!(
+                Vxl::parse(&good).unwrap().limbs[0].voxels,
+                Vxl::parse(&bad).unwrap().limbs[0].voxels
+            );
+            assert!(!same_vxl(&good, &bad));
+            assert!(!same_vxl(&bad, &good));
+        }
+    }
+
+    #[test]
+    fn comparison_rejects_sprite_data_inside_the_header() {
+        let valid = ShpWriter {
+            width: 3,
+            height: 1,
+            frames: vec![sprite_frame(1, 1, vec![1])],
+        }
+        .write();
+        let mut invalid = valid.clone();
+        let payload = HEADER_LEN + FRAME_HEADER_LEN;
+        invalid[payload - 4..payload].copy_from_slice(&2u32.to_le_bytes());
+        assert_eq!(
+            Shp::parse(&valid).unwrap().decode_frame(0).unwrap(),
+            Shp::parse(&invalid).unwrap().decode_frame(0).unwrap()
+        );
+        assert!(!same_sprite(&valid, &invalid));
+        assert!(!same_sprite(&invalid, &valid));
+    }
+
+    #[test]
+    fn comparison_rejects_changed_sprite_payloads_with_identical_pixels() {
+        let mut row = vec![0; 18];
+        row[0] = 3;
+        row[8] = 4;
+        row[17] = 9;
+        let valid = ShpWriter {
+            width: 18,
+            height: 2,
+            frames: vec![
+                sprite_frame(18, 1, row),
+                sprite_frame(2, 2, vec![7, 0, 8, 9]),
+            ],
+        }
+        .write();
+        let payload = HEADER_LEN + 2 * FRAME_HEADER_LEN;
+        let second = Shp::parse(&valid).unwrap().frames[1].offset as usize;
+        let decode = |bytes: &[u8]| Shp::parse(bytes).unwrap().decode_frame_stats(1).unwrap();
+        let (image, stats) = decode(&valid);
+
+        let mut clamped = valid.clone();
+        clamped[second + 4] = 3;
+        assert_eq!(decode(&clamped).1.clamped_runs_unusual, 1);
+        // The first row's pixel bytes also form two rows [7] and [8, 9].
+        let mut shifted = valid.clone();
+        shifted[payload - 4..payload].copy_from_slice(&((payload + 2) as u32).to_le_bytes());
+        assert_eq!(decode(&shifted).1.short_rows, 1);
+        let mut trailing = valid.clone();
+        trailing.push(0);
+        assert_eq!(decode(&trailing).1, stats);
+        for bad in [clamped, shifted, trailing] {
+            assert_eq!(decode(&bad).0, image);
+            assert!(!same_sprite(&valid, &bad));
+            assert!(!same_sprite(&bad, &valid));
+        }
+    }
+
+    fn checked_mix<'a>(bytes: &'a [u8], keys: &MixKeys) -> glasnost_fmt::Result<MixArchive<'a>> {
+        use glasnost_fmt::Error::Invalid;
+
+        if !bytes.starts_with(&[0; 4]) {
+            return Err(Invalid("expected plain MIX flags"));
+        }
+        let archive = MixArchive::new(bytes, keys)?;
+        archive.index.check_consistent(bytes.len() as u64)?;
+        let mut offset = 0;
+        for entry in &archive.index.entries {
+            if entry.offset != offset {
+                return Err(Invalid("MIX entries must be contiguous in index order"));
+            }
+            offset += entry.size;
+        }
+        if offset != archive.index.body_size {
+            return Err(Invalid("unindexed bytes at the end of the MIX body"));
+        }
+        Ok(archive)
+    }
+
+    #[test]
+    fn comparison_rejects_incorrect_mix_body_size() {
+        let keys = MixKeys::default();
+        let valid = mix(&[("a.bin".to_owned(), vec![7])]);
+        let mut invalid = valid.clone();
+        // Plain MIX has four bytes of flags and a two-byte entry count.
+        invalid[6..10].copy_from_slice(&2u32.to_le_bytes());
+        let id = id_hash("a.bin");
+        assert_eq!(
+            checked_mix(&valid, &keys)
+                .unwrap()
+                .get(id)
+                .unwrap()
+                .unwrap(),
+            MixArchive::new(&invalid, &keys)
+                .unwrap()
+                .get(id)
+                .unwrap()
+                .unwrap()
+        );
+        assert!(checked_mix(&invalid, &keys).is_err());
+        // The declared size now matches, but the extra byte has no entry.
+        invalid.push(0);
+        assert!(checked_mix(&invalid, &keys).is_err());
+    }
+
+    fn check_index(a: &MixArchive<'_>, b: &MixArchive<'_>, name: &str, count: usize) {
+        assert_eq!(a.index.entries.len(), count, "entry count in {name}");
+        assert!(!a.index.has_duplicate_ids(), "duplicate IDs in {name}");
+        assert!(
+            a.index
+                .entries
+                .iter()
+                .map(|e| e.id)
+                .eq(b.index.entries.iter().map(|e| e.id)),
+            "MIX IDs or entry order changed in {name}"
+        );
+    }
+
+    /// Set `GLASNOST_TMP_BASELINE` to a clean output directory from the base
+    /// revision's release freepack binary. Run this test in release with
+    /// `-- --ignored --nocapture` to compare both serialized packs.
+    #[test]
+    #[ignore = "requires GLASNOST_TMP_BASELINE and builds the full free pack"]
+    fn full_pack_decoded_parity_matches_base() {
+        let base = PathBuf::from(
+            std::env::var_os("GLASNOST_TMP_BASELINE")
+                .expect("set GLASNOST_TMP_BASELINE to the base revision's freepack output"),
+        );
+        assert_eq!(
+            std::fs::read(base.join("README.txt")).unwrap(),
+            README_BYTES
+        );
+        let current = TempDirGuard::new("parity");
+        let archives = build();
+        // MIX stores only IDs. Keep the names to select the decoder, then
+        // exercise the same consuming save path as the release binary.
+        let names: Vec<_> = archives
+            .iter()
+            .map(|(name, files)| {
+                (
+                    name.clone(),
+                    files.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>(),
+                )
+            })
+            .collect();
+        save_owned(archives, current.path()).unwrap();
+        let files = dir_entries(current.path());
+        assert_eq!(files, dir_entries(&base));
+        let keys = MixKeys::default();
+        for file in ["README.txt", "ra2.mix"] {
+            let old = std::fs::read(base.join(file)).unwrap();
+            let new = std::fs::read(current.path().join(file)).unwrap();
+            if file == "ra2.mix" {
+                checked_mix(&old, &keys).unwrap();
+                checked_mix(&new, &keys).unwrap();
+            }
+            assert!(old == new, "{file} changed");
+        }
+
+        let old = std::fs::read(base.join("ra2md.mix")).unwrap();
+        let new = std::fs::read(current.path().join("ra2md.mix")).unwrap();
+        let a = checked_mix(&old, &keys).unwrap();
+        let b = checked_mix(&new, &keys).unwrap();
+        let inner = names.iter().filter(|(n, _)| !loose(n)).count();
+        check_index(&a, &b, "ra2md.mix", inner);
+        let (mut models, mut sprites, mut other) = (0, 0, 0);
+        let (mut packed_voxels, mut shared_frames) = (false, false);
+        for (archive, entries) in &names {
+            let (loose_a, loose_b);
+            let (before, after) = if loose(archive) {
+                loose_a = std::fs::read(base.join(archive)).unwrap();
+                loose_b = std::fs::read(current.path().join(archive)).unwrap();
+                (loose_a.as_slice(), loose_b.as_slice())
+            } else {
+                let id = id_hash(archive);
+                (a.get(id).unwrap().unwrap(), b.get(id).unwrap().unwrap())
+            };
+            let old = checked_mix(before, &keys).unwrap();
+            let new = checked_mix(after, &keys).unwrap();
+            check_index(&old, &new, archive, entries.len());
+            for name in entries {
+                let id = id_hash(name);
+                let before = old.get(id).unwrap().unwrap();
+                let after = new.get(id).unwrap().unwrap();
+                let lower = name.to_ascii_lowercase();
+                let same = if lower.ends_with(".vxl") {
+                    models += 1;
+                    packed_voxels |= after.len() < before.len();
+                    same_vxl(before, after)
+                } else if lower.ends_with(".shp") || lower.ends_with(".sha") {
+                    sprites += 1;
+                    if !shared_frames && after.len() < before.len() {
+                        shared_frames = !shares_frame_data(before) && shares_frame_data(after);
+                    }
+                    same_sprite(before, after)
+                } else {
+                    other += 1;
+                    before == after
+                };
+                assert!(same, "mismatch in {archive}/{name}");
+            }
+        }
+        assert!(models > 0 && sprites > 0 && other > 0);
+        assert!(
+            packed_voxels && shared_frames,
+            "expected smaller VXL data and newly shared sprite frames relative to the base revision. Check GLASNOST_TMP_BASELINE"
+        );
+        eprintln!(
+            "{} archives, {models} VXL, {sprites} sprites, {other} byte-identical entries",
+            names.len()
+        );
+    }
 }

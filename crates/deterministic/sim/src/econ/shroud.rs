@@ -288,14 +288,17 @@ fn shape_len(r: i32) -> usize {
         .sum()
 }
 
-/// The step towards the centre of table T2 (claim 7).
-pub fn step_towards_centre(dx: i32, dy: i32, quirk: bool) -> (i32, i32) {
+// nocite: lookup table side for displacements in -MAX_RADIUS..=MAX_RADIUS (-10..=10)
+const STEP_SIDE: usize = (2 * MAX_RADIUS + 1) as usize;
+
+/// Computes the step towards the centre of table T2 (claim 7).
+const fn compute_step(dx: i32, dy: i32, quirk: bool) -> (i8, i8) {
     if dx == 0 && dy == 0 {
         return (0, 0);
     }
     if quirk {
         // spec: S-0409 T2 (nine displacements take another step, quirks.height_block_cell)
-        const EXCEPTIONS: [((i32, i32), (i32, i32)); 9] = [
+        const EXCEPTIONS: [((i32, i32), (i8, i8)); 9] = [
             ((5, -2), (1, 0)),
             ((-3, -7), (0, 1)),
             ((3, -7), (0, 1)),
@@ -306,15 +309,24 @@ pub fn step_towards_centre(dx: i32, dy: i32, quirk: bool) -> (i32, i32) {
             ((-3, 7), (0, -1)),
             ((3, 7), (0, -1)),
         ];
-        if let Some(&(_, s)) = EXCEPTIONS.iter().find(|(d, _)| *d == (dx, dy)) {
-            return s;
+        let mut i = 0;
+        while i < EXCEPTIONS.len() {
+            let ((ex, ey), s) = EXCEPTIONS[i];
+            if ex == dx && ey == dy {
+                return s;
+            }
+            i += 1;
         }
     }
     // spec: S-0409 T2 (the step direction nearest in angle to (−dx, −dy): diagonal when minor/major > tan 22.5°)
-    let (ax, ay) = (dx.abs(), dy.abs());
-    let (minor, major) = (ax.min(ay), ax.max(ay));
+    // The public helper also accepts displacements outside the sight
+    // tables. Even the sum of two i32::MIN magnitudes squares to 2^64.
+    let ax = dx.unsigned_abs() as u128;
+    let ay = dy.unsigned_abs() as u128;
+    let (minor, major) = if ax < ay { (ax, ay) } else { (ay, ax) };
     let diagonal = (minor + major) * (minor + major) > 2 * major * major; // spec: S-0409 T2 (diagonal when (minor + major)² > 2·major², tan 22.5° = √2 − 1)
-    let (sx, sy) = (-dx.signum(), -dy.signum());
+    let sx = -dx.signum() as i8;
+    let sy = -dy.signum() as i8;
     if diagonal {
         (sx, sy)
     } else if ax >= ay {
@@ -322,6 +334,41 @@ pub fn step_towards_centre(dx: i32, dy: i32, quirk: bool) -> (i32, i32) {
     } else {
         (0, sy)
     }
+}
+
+const fn build_step_table(quirk: bool) -> [[(i8, i8); STEP_SIDE]; STEP_SIDE] {
+    let mut table = [[(0, 0); STEP_SIDE]; STEP_SIDE];
+    let mut y = 0;
+    while y < STEP_SIDE {
+        let mut x = 0;
+        while x < STEP_SIDE {
+            table[y][x] = compute_step(x as i32 - MAX_RADIUS, y as i32 - MAX_RADIUS, quirk);
+            x += 1;
+        }
+        y += 1;
+    }
+    table
+}
+
+// spec: S-0409 T2 (precomputed step-towards-centre table with quirks.height_block_cell on)
+const STEP_TABLE_QUIRK: [[(i8, i8); STEP_SIDE]; STEP_SIDE] = build_step_table(true);
+// spec: S-0409 T2 (precomputed step-towards-centre table with quirks.height_block_cell off)
+const STEP_TABLE_CLEAN: [[(i8, i8); STEP_SIDE]; STEP_SIDE] = build_step_table(false);
+
+/// The step towards the centre of table T2 (claim 7).
+pub fn step_towards_centre(dx: i32, dy: i32, quirk: bool) -> (i32, i32) {
+    let (sx, sy) =
+        if (-MAX_RADIUS..=MAX_RADIUS).contains(&dx) && (-MAX_RADIUS..=MAX_RADIUS).contains(&dy) {
+            let table = if quirk {
+                &STEP_TABLE_QUIRK
+            } else {
+                &STEP_TABLE_CLEAN
+            };
+            table[(dy + MAX_RADIUS) as usize][(dx + MAX_RADIUS) as usize]
+        } else {
+            compute_step(dx, dy, quirk)
+        };
+    (i32::from(sx), i32::from(sy))
 }
 
 /// The sight radius of an object (claim 4, F1), before the cap; `None`
@@ -407,32 +454,44 @@ pub fn sight_cells(w: &World, p: Pos, r: i32) -> Vec<u32> {
 /// 14).
 fn sight_cells_with(w: &World, p: Pos, r: i32, height_test: bool) -> Vec<u32> {
     let mut out = Vec::new();
+    sight_cells_into(w, p, r, height_test, &mut out);
+    out
+}
+
+/// Replaces the contents of `out` with [`sight_cells_with`], retaining its capacity.
+fn sight_cells_into(w: &World, p: Pos, r: i32, height_test: bool, out: &mut Vec<u32>) {
+    out.clear();
     if r <= 0 {
-        return out;
+        return;
     }
     let q = w.rules().quirks;
     let (c, unmoved) = centre(w, p);
     // spec: S-0409 claim 5 (a centre that is not a legal cell reveals nothing, quirks.sight_centre_off_map)
     if q.sight_centre_off_map && idx(w, c).is_none() {
-        return out;
+        return;
     }
     let observer = p.z / LEVEL; // spec: S-0409 Terms (observer level = trunc(Z / 104))
     let block = height_test && w.rules().econ.shroud.reveal_by_height;
-    out.reserve(shape_len(r.min(MAX_RADIUS)));
-    for (dx, dy) in shape_iter(r.min(MAX_RADIUS)) {
+    let step_table = if q.height_block_cell {
+        &STEP_TABLE_QUIRK
+    } else {
+        &STEP_TABLE_CLEAN
+    };
+    let shift_x = 2 + unmoved.x - c.x; // spec: S-0409 F3 (2 + cₓ − cx)
+    let shift_y = 2 + unmoved.y - c.y; // spec: S-0409 F3 (2 + c_y − cy)
+    let rad = r.min(MAX_RADIUS);
+    out.reserve(shape_len(rad));
+    for (dx, dy) in shape_iter(rad) {
         let t = CellXY::new(c.x + dx, c.y + dy);
         // spec: S-0409 claim 6 (only legal cells are covered; no sight wraps)
         let Some(i) = idx(w, t) else { continue };
         if block {
-            let (sx, sy) = step_towards_centre(dx, dy, q.height_block_cell);
+            let (sx, sy) = step_table[(dy + MAX_RADIUS) as usize][(dx + MAX_RADIUS) as usize];
             // spec: S-0409 F3 (blocking cell = T + s + (2 + cₓ − cx, 2 + c_y − cy); quirks.height_block_cell off: T + s)
             let b = if q.height_block_cell {
-                CellXY::new(
-                    t.x + sx + 2 + unmoved.x - c.x,
-                    t.y + sy + 2 + unmoved.y - c.y,
-                )
+                CellXY::new(t.x + i32::from(sx) + shift_x, t.y + i32::from(sy) + shift_y)
             } else {
-                CellXY::new(t.x + sx, t.y + sy)
+                CellXY::new(t.x + i32::from(sx), t.y + i32::from(sy))
             };
             // spec: S-0409 claim 7 (hidden when the blocking cell's level is above the observer level + 3)
             if level(w, b) > observer + 3 {
@@ -441,7 +500,6 @@ fn sight_cells_with(w: &World, p: Pos, r: i32, height_test: bool) -> Vec<u32> {
         }
         out.push(i);
     }
-    out
 }
 
 /// The point of an object for its sight, area reveal and gap field
@@ -520,12 +578,12 @@ fn hs_mut(w: &mut World, h: HouseId) -> Option<&mut HouseShroud> {
     w.econ.shroud.houses.get_mut(usize::from(h.0))?.as_mut()
 }
 
-/// The player houses (claim 1).
-fn player_houses(w: &World) -> Vec<HouseId> {
-    (0..w.houses.len())
-        .filter(|&i| w.econ.shroud.houses.get(i).is_some_and(Option::is_some))
+/// Iterates the player houses (claim 1) without allocating.
+fn player_houses_iter(w: &World) -> impl Iterator<Item = HouseId> + '_ {
+    let n = w.houses.len().min(w.econ.shroud.houses.len());
+    (0..n)
+        .filter(|&i| w.econ.shroud.houses[i].is_some())
         .map(|i| HouseId(i as u8))
-        .collect()
 }
 
 impl HouseShroud {
@@ -942,28 +1000,33 @@ fn placed(w: &mut World, id: ObjectId) {
 // ---------------------------------------------------------------------------
 // Applying sights, reveals and gap fields
 
-/// The houses an object's sight counts for (claim 2, claim 8's
-/// reveal-to-all).
-fn sight_houses(w: &World, id: ObjectId) -> Vec<HouseId> {
-    let Some(o) = w.obj(id) else {
-        return Vec::new();
-    };
-    let Some(owner) = o.owner else {
-        return Vec::new();
-    };
+/// Fills `out` with the houses an object's sight counts for (claim 2,
+/// claim 8's reveal-to-all), reusing its allocation.
+fn sight_houses_into(w: &World, id: ObjectId, out: &mut Vec<HouseId>) {
+    out.clear();
+    let Some(o) = w.obj(id) else { return };
+    let Some(owner) = o.owner else { return };
     let r = w.rules();
     let country = w.houses.get(usize::from(owner.0)).map(|h| h.country);
     // spec: S-0409 claim 2 (an object whose owner's country is passive reveals nothing, before reveal-to-all)
     if country.is_some_and(|c| r.countries.get(c as usize).is_some_and(|x| x.passive)) {
-        return Vec::new();
+        return;
     }
     let all = o.kind == Kind::Building && reveal_to_all(w, id);
     let ally = r.econ.shroud.ally_reveal;
-    player_houses(w)
-        .into_iter()
-        // spec: S-0409 claims 2 and 8 (the owner, its allies with ally reveal on (the owner's side), or every house for reveal-to-all)
-        .filter(|&h| all || h == owner || (ally && w.allied(Some(owner), Some(h))))
-        .collect()
+    // spec: S-0409 claims 2 and 8 (the owner, its allies with ally reveal on (the owner's side), or every house for reveal-to-all)
+    out.extend(
+        player_houses_iter(w)
+            .filter(|&h| all || h == owner || (ally && w.allied(Some(owner), Some(h)))),
+    );
+}
+
+/// The houses an object's sight counts for (claim 2, claim 8's
+/// reveal-to-all).
+fn sight_houses(w: &World, id: ObjectId) -> Vec<HouseId> {
+    let mut out = Vec::new();
+    sight_houses_into(w, id, &mut out);
+    out
 }
 
 /// Applies S1 row 1 to cells for one house and marks discoveries.
@@ -989,28 +1052,42 @@ fn remove_cells(w: &mut World, h: HouseId, cells: &[u32]) {
 
 /// Adds an object's sight (claim 8).
 fn add_sight(w: &mut World, id: ObjectId) {
-    add_sight_with(w, id, None);
+    add_sight_with(w, id, None, Applied::default());
 }
 
-/// Adds an object's sight, with the radius `radius` in cells instead of
-/// the computed one when given (a camera, S-0513 claim 44).
-fn add_sight_with(w: &mut World, id: ObjectId, radius: Option<i32>) {
+/// Applies a sight using the old sight's storage when available. A camera
+/// can override the computed radius (S-0513 claim 44).
+fn add_sight_with(w: &mut World, id: ObjectId, radius: Option<i32>, mut applied: Applied) {
     let Some(o) = w.obj(id) else { return };
-    let (owner, cell) = (o.owner, o.pos.cell());
-    let houses = sight_houses(w, id);
-    let cells = radius
-        .or_else(|| sight_radius(w, id))
-        .map_or_else(Vec::new, |r| sight_cells(w, sight_point(w, id), r));
-    for &h in &houses {
-        add_cells(w, h, &cells);
+    let cell = o.pos.cell();
+    applied.owner = o.owner;
+    sight_houses_into(w, id, &mut applied.houses);
+    if let Some(r) = radius.or_else(|| sight_radius(w, id)) {
+        sight_cells_into(w, sight_point(w, id), r, true, &mut applied.cells);
+    } else {
+        applied.cells.clear();
+    }
+    for &h in &applied.houses {
+        add_cells(w, h, &applied.cells);
     }
     if let Some(ob) = w.obj_mut(id) {
-        ob.econ.sight.sight = Some(Applied {
-            owner,
-            houses,
-            cells,
-        });
+        ob.econ.sight.sight = Some(applied);
         ob.econ.sight.cell = Some(cell);
+    }
+}
+
+/// Removes an object's sight (claim 8), returning both buffers for reuse.
+fn remove_sight(w: &mut World, id: ObjectId) -> Option<Applied> {
+    let applied = w.obj_mut(id)?.econ.sight.sight.take()?;
+    for &h in &applied.houses {
+        remove_cells(w, h, &applied.cells);
+    }
+    Some(applied)
+}
+
+fn reapply_sight(w: &mut World, id: ObjectId) {
+    if let Some(applied) = remove_sight(w, id) {
+        add_sight_with(w, id, None, applied);
     }
 }
 
@@ -1019,22 +1096,8 @@ fn add_sight_with(w: &mut World, id: ObjectId, radius: Option<i32>) {
 /// arrival update), a jumpjet that has touched down (S-0502 claim 15). An
 /// object that holds no sight yet adds it in its own turn.
 pub fn refresh_sight(w: &mut World, id: ObjectId) {
-    if !may_hold(w, id) {
-        return;
-    }
-    if w.obj(id).is_some_and(|o| o.econ.sight.sight.is_some()) {
-        remove_sight(w, id);
-        add_sight(w, id);
-    }
-}
-
-/// Removes an object's sight (claim 8).
-fn remove_sight(w: &mut World, id: ObjectId) {
-    let Some(a) = w.obj_mut(id).and_then(|o| o.econ.sight.sight.take()) else {
-        return;
-    };
-    for &h in &a.houses {
-        remove_cells(w, h, &a.cells);
+    if may_hold(w, id) {
+        reapply_sight(w, id);
     }
 }
 
@@ -1050,9 +1113,9 @@ pub fn camera(w: &mut World, id: ObjectId, radius: i32) {
         return;
     }
     // spec: S-0513 claim 44 (a camera replaces the plane's sight)
-    remove_sight(w, id);
+    let applied = remove_sight(w, id).unwrap_or_default();
     // spec: S-0513 claim 44 (the radius is the primary weapon's damage; a damage of 0 gives the ordinary radius; the cap of 10 is S-0409 claim 6's, in sight_cells)
-    add_sight_with(w, id, (radius > 0).then_some(radius));
+    add_sight_with(w, id, (radius > 0).then_some(radius), applied);
 }
 
 /// Whether an object may hold a sight now (claims 8 and 10): on the map
@@ -1139,8 +1202,7 @@ pub fn object_turn(w: &mut World, id: ObjectId, moved: bool) {
         ob.econ.sight.refreshed = Some(t);
     }
     if refresh || owner {
-        remove_sight(w, id);
-        add_sight(w, id);
+        reapply_sight(w, id);
     }
 }
 
@@ -1181,7 +1243,12 @@ pub fn psychic_reveal(w: &mut World, made_for: HouseId, p: Pos, r: i32) {
 pub fn waypoint_reveal(w: &mut World, made_for: HouseId, p: Pos, r: i32) {
     let cells = sight_cells(w, p, r.min(MAX_RADIUS));
     let ally = w.rules().econ.shroud.ally_reveal;
-    for h in player_houses(w) {
+    let n = w.houses.len().min(w.econ.shroud.houses.len());
+    for i in 0..n {
+        if w.econ.shroud.houses[i].is_none() {
+            continue;
+        }
+        let h = HouseId(i as u8);
         // spec: S-0409 claims 2 and 17 (revision 17, Q-3149: a waypoint reveal made for a house whose mark is clear does not count for an allied house whose mark is set, even with ally reveal on)
         let shared = ally && w.allied(Some(made_for), Some(h)) && !whole_map_revealed(w, h);
         if h == made_for || shared {
@@ -1194,7 +1261,12 @@ pub fn waypoint_reveal(w: &mut World, made_for: HouseId, p: Pos, r: i32) {
 /// houses that claim 2 lets share it.
 fn reveal_for(w: &mut World, made_for: HouseId, cells: &[u32]) {
     let ally = w.rules().econ.shroud.ally_reveal;
-    for h in player_houses(w) {
+    let n = w.houses.len().min(w.econ.shroud.houses.len());
+    for i in 0..n {
+        if w.econ.shroud.houses[i].is_none() {
+            continue;
+        }
+        let h = HouseId(i as u8);
         // spec: S-0409 claim 2 (an area reveal counts for the house it is made for and, with ally reveal, its allies)
         if h == made_for || (ally && w.allied(Some(made_for), Some(h))) {
             area_cells(w, h, cells);
@@ -1206,13 +1278,22 @@ fn reveal_for(w: &mut World, made_for: HouseId, cells: &[u32]) {
 /// `weapon` at `target`.
 pub fn fired(w: &mut World, firer: ObjectId, weapon: &str, target: crate::world::Target) {
     // spec: S-0409 Import mapping (revision 16: RevealOnFire absent: yes)
-    let flag = w
-        .rules()
-        .weapons
+    let combat = &w.rules().combat;
+    let reveal = combat
+        .weapon_index
         .get(weapon)
-        .and_then(|x| x.reveal_on_fire)
-        .unwrap_or(true);
-    if !flag {
+        .is_none_or(|&id| combat.weapon(id).reveal_on_fire);
+    fired_reveal(w, firer, reveal, target);
+}
+
+/// Applies claim 16 with the flag already resolved by the shot.
+pub(crate) fn fired_reveal(
+    w: &mut World,
+    firer: ObjectId,
+    reveal: bool,
+    target: crate::world::Target,
+) {
+    if !reveal {
         return;
     }
     let crate::world::Target::Object(t) = target else {
@@ -1294,11 +1375,9 @@ fn start_gap(w: &mut World, id: ObjectId) {
     let (c, _) = centre(w, sight_point(w, id));
     // spec: S-0409 claim 14 (a gap field is applied even when its centre is not a legal cell)
     let cells = gap_cells(w, c, field);
-    for h in player_houses(w) {
+    for s in w.econ.shroud.houses.iter_mut().flatten() {
         // spec: S-0409 claim 11 (every gap field that starts clears H's whole-map-revealed mark)
-        if let Some(s) = hs_mut(w, h) {
-            s.revealed = false;
-        }
+        s.revealed = false;
     }
     let houses = hostile_houses(w, owner);
     let mut at_start = Vec::new();
@@ -1320,8 +1399,7 @@ fn start_gap(w: &mut World, id: ObjectId) {
 /// The player houses a gap field of `owner` is hostile to (claim 11), in
 /// house order.
 fn hostile_houses(w: &World, owner: Option<HouseId>) -> Vec<HouseId> {
-    player_houses(w)
-        .into_iter()
+    player_houses_iter(w)
         // spec: S-0409 claim 11 (hostile when the owner is not allied with H, the owner's side, and H is not defeated)
         .filter(|&h| !w.allied(owner, Some(h)) && !defeated(w, h))
         .collect()
@@ -1381,11 +1459,9 @@ fn stop_gap(w: &mut World, id: ObjectId) {
     let Some(gap) = w.obj_mut(id).and_then(|o| o.econ.sight.gap.take()) else {
         return;
     };
-    for h in player_houses(w) {
+    for s in w.econ.shroud.houses.iter_mut().flatten() {
         // spec: S-0409 claim 11 (every gap field that stops clears H's whole-map-revealed mark)
-        if let Some(s) = hs_mut(w, h) {
-            s.revealed = false;
-        }
+        s.revealed = false;
     }
     for &h in &gap.houses {
         gap_take_back(w, h, &gap.cells, explored_at_start(&gap, h));
@@ -1491,7 +1567,12 @@ pub fn start(w: &mut World) {
         .collect();
     // spec: S-0409 claim 3 (with the lobby shroud setting off the whole map is revealed for every player house, its mark set)
     if !w.rules().econ.shroud.lobby_shroud {
-        for h in player_houses(w) {
+        let nh = w.houses.len().min(w.econ.shroud.houses.len());
+        for i in 0..nh {
+            if w.econ.shroud.houses[i].is_none() {
+                continue;
+            }
+            let h = HouseId(i as u8);
             explored_only_reveal(w, h, false);
             if let Some(s) = hs_mut(w, h) {
                 s.revealed = true;
@@ -1830,7 +1911,12 @@ pub fn regrowth(w: &mut World) {
         return;
     }
     let cells = legal(w);
-    for h in player_houses(w) {
+    let nh = w.houses.len().min(w.econ.shroud.houses.len());
+    for hi in 0..nh {
+        if w.econ.shroud.houses[hi].is_none() {
+            continue;
+        }
+        let h = HouseId(hi as u8);
         let mut taken = Vec::new();
         if let Some(s) = hs(w, h) {
             for &i in &cells {
@@ -1893,8 +1979,7 @@ pub fn regrowth(w: &mut World) {
                 uncounted_sight(w, h, &c);
             } else {
                 // spec: S-0409 Edge cases (quirks.uncounted_sight off: regrowth re-applies the sights as counted sights)
-                remove_sight(w, id);
-                add_sight(w, id);
+                reapply_sight(w, id);
             }
         }
     }
@@ -2035,6 +2120,93 @@ mod discover_tests {
 #[cfg(test)]
 mod shape_tests {
     use super::*;
+    use crate::{testkit, world::Target};
+
+    // spec: S-0409 T2 (the diagonal inequality applies beyond the sight table too)
+    #[test]
+    fn step_handles_displacements_outside_the_sight_table() {
+        for quirk in [false, true] {
+            for dx in -MAX_RADIUS..=MAX_RADIUS {
+                for dy in -MAX_RADIUS..=MAX_RADIUS {
+                    let (x, y) = compute_step(dx, dy, quirk);
+                    assert_eq!(
+                        step_towards_centre(dx, dy, quirk),
+                        (i32::from(x), i32::from(y))
+                    );
+                }
+            }
+            assert_eq!(step_towards_centre(MAX_RADIUS + 1, 0, quirk), (-1, 0));
+            assert_eq!(step_towards_centre(32768, 1, quirk), (-1, 0));
+            assert_eq!(step_towards_centre(i32::MIN, i32::MIN, quirk), (1, 1));
+            assert_eq!(step_towards_centre(1, i32::MIN, quirk), (0, 1));
+        }
+    }
+
+    // spec: S-0409 claim 16 and Import mapping (RevealOnFire defaults to yes)
+    #[test]
+    fn actual_shots_use_the_same_reveal_flag_as_named_weapons() {
+        let here = CellXY::new(20, 20);
+        for flag in [None, Some(false), Some(true)] {
+            let mut r = testkit::combat_ruleset();
+            r.sim.weapons.get_mut("Gun").unwrap().reveal_on_fire = flag;
+            let mut w = testkit::game_with(&r, 20, 7);
+            let firer = testkit::spawn(&mut w, Kind::Vehicle, "CART", 1, here, 0);
+            let victim = testkit::spawn(&mut w, Kind::Vehicle, "CART", 0, CellXY::new(24, 20), 0);
+            let target = Target::Object(victim);
+            // spec: S-0306 claim 3 (an arcing shot aims at the firer's held target)
+            w.obj_mut(firer).unwrap().target = Some(target);
+            assert!(!explored(&w, HouseId(0), here));
+            let mut named = w.clone();
+            fired(&mut named, firer, "Gun", target);
+            assert!(crate::combat::fire::shot(&mut w, firer, 0, target));
+            assert_eq!(explored(&w, HouseId(0), here), flag.unwrap_or(true));
+            assert_eq!(w.econ.shroud, named.econ.shroud);
+            fired(&mut named, firer, "Unknown", target);
+            assert!(explored(&named, HouseId(0), here));
+        }
+    }
+
+    // spec: S-0409 claim 8 (a move refreshes only an existing sight),
+    // S-0513 claim 44 (a camera replaces it until ordinary sight returns)
+    #[test]
+    fn camera_and_movement_reuse_the_applied_sight() {
+        let mut w = testkit::game_with(&testkit::ruleset(), 20, 7);
+        let id = testkit::spawn(&mut w, Kind::Vehicle, "CART", 0, CellXY::new(20, 20), 0);
+        refresh_sight(&mut w, id);
+        assert!(w.obj(id).unwrap().econ.sight.sight.is_none());
+        camera(&mut w, id, MAX_RADIUS);
+        let sight = w.obj_mut(id).unwrap().econ.sight.sight.as_mut().unwrap();
+        assert!(!sight.cells.is_empty());
+        sight.houses.reserve(sight.houses.capacity() + 1);
+        let capacities = (sight.houses.capacity(), sight.cells.capacity());
+        camera(&mut w, id, 1);
+        refresh_sight(&mut w, id);
+        let sight = w.obj(id).unwrap().econ.sight.sight.as_ref().unwrap();
+        assert_eq!(
+            (sight.houses.capacity(), sight.cells.capacity()),
+            capacities
+        );
+        assert_eq!(sight.houses, vec![HouseId(0)]);
+        assert_eq!(
+            sight.cells,
+            sight_cells(&w, sight_point(&w, id), sight_radius(&w, id).unwrap_or(0))
+        );
+    }
+
+    // spec: S-0409 claims 5 and 6 (each sight replaces all cells of the previous sight)
+    #[test]
+    fn reused_sight_buffer_clears_even_for_an_empty_sight() {
+        let w = crate::testkit::game_with(&crate::testkit::ruleset(), 20, 7);
+        let p = Pos::centre(CellXY::new(20, 20), 0);
+        let mut cells = sight_cells_with(&w, p, 5, true);
+        let capacity = cells.capacity();
+        assert!(!cells.is_empty());
+        for r in [0, 3, 1, -1] {
+            sight_cells_into(&w, p, r, true, &mut cells);
+            assert_eq!(cells, sight_cells_with(&w, p, r, true));
+            assert_eq!(cells.capacity(), capacity);
+        }
+    }
 
     /// The shape as it was built before it was read without collecting.
     fn collected(r: i32) -> Vec<(i32, i32)> {

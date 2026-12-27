@@ -18,13 +18,14 @@
 //! tick ([`commit`]).
 
 use std::collections::BTreeMap;
+use std::ops::Bound::{Included, Unbounded};
 
 use glasnost_num::{F64, Rounding};
 use glasnost_rules::schema::Ruleset;
 use serde::{Deserialize, Serialize};
 
 use crate::rules::Kind;
-use crate::world::{HouseId, HouseRole, ObjectId, Target, World};
+use crate::world::{HouseId, HouseRole, Object, ObjectId, Target, World};
 
 /// A house's result (S-0414 claim 7).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -490,12 +491,29 @@ pub fn normal_sum(w: &World, h: HouseId) -> i32 {
     counted_buildings(w, h).wrapping_add(on_map_sum(w, h))
 }
 
+/// Fast path (#392): whether the house's acquired buildings include a counted
+/// building. Falls back to `w.objects` in [`passes`] when false so off-map
+/// buildings (in production) and synthetic setups are still covered.
+fn has_acquired_counted_building(w: &World, h: HouseId) -> bool {
+    w.houses.get(usize::from(h.0)).is_some_and(|house| {
+        house
+            .econ
+            .acquired
+            .iter()
+            .any(|&id| w.obj(id).is_some_and(|o| counted_building(w, h, o)))
+    })
+}
+
 /// Whether the house passes its test (claims 2 and 3).
 pub fn passes(w: &World, h: HouseId) -> bool {
     if crate::econ::setup::short_game(w) {
         // spec: S-0414 claim 2 (a counted building or a vehicle of the first base-unit types)
-        w.objects.values().any(|o| counted_building(w, h, o))
-            || w.objects.values().any(|o| short_vehicle(w, h, o))
+        if has_acquired_counted_building(w, h) {
+            return true;
+        }
+        w.objects
+            .values()
+            .any(|o| counted_building(w, h, o) || short_vehicle(w, h, o))
     } else {
         // spec: S-0414 claim 3 (S ≠ 0; a negative S passes)
         // S = B + m with B ≥ 0 counted buildings (fewer than 2³¹) and m the
@@ -505,7 +523,10 @@ pub fn passes(w: &World, h: HouseId) -> bool {
         let m = on_map_sum(w, h);
         match m.cmp(&0) {
             std::cmp::Ordering::Greater => true,
-            std::cmp::Ordering::Equal => w.objects.values().any(|o| counted_building(w, h, o)),
+            std::cmp::Ordering::Equal => {
+                has_acquired_counted_building(w, h)
+                    || w.objects.values().any(|o| counted_building(w, h, o))
+            }
             std::cmp::Ordering::Less => normal_sum(w, h) != 0,
         }
     }
@@ -636,6 +657,20 @@ fn swept_kind(k: Kind) -> bool {
     )
 }
 
+/// Stop the live search at the next leftover so a run of empty slots is
+/// crossed only once. Include that ID so a live object still wins a tie.
+fn sweep_candidates(w: &World, from: ObjectId) -> (Option<ObjectId>, Option<&Object>) {
+    // spec: S-0203 claim 13 (a), (c) and (f) (include leftovers from earlier hits and sweeps in this tick)
+    let left = crate::leftover::next(w, from);
+    // spec: S-0414 claim 15 (creation order across all four kinds)
+    let live = w
+        .objects
+        .range((Included(from), left.map_or(Unbounded, Included)))
+        .map(|(_, o)| o)
+        .find(|o| swept_kind(o.kind));
+    (left, live)
+}
+
 /// Destroys every infantry unit, vehicle, aircraft and building of the
 /// house (claims 5 and 15): one hit each of its current health with the
 /// demolition warhead, ignoring defences, with the no-escape marker and no
@@ -654,19 +689,11 @@ fn destroy_all(w: &mut World, h: HouseId) {
     let skip_quirk = w.rules().quirks.defeat_cancellation_skip;
     let mut place: Option<ObjectId> = None;
     let mut skip: usize = 0;
-    loop {
-        let from = place.map_or(ObjectId(0), |p| ObjectId(p.0 + 1));
-        // spec: S-0414 claim 15 (creation order across all four kinds; object numbers are given in creation order)
-        let next = w
-            .objects
-            .range(from..)
-            .map(|(_, o)| o)
-            .find(|o| swept_kind(o.kind))
-            .map(|o| (o.id, o.owner, o.health));
-        // spec: S-0203 claim 13 (a), (c) and (f) (the sweep finds the tick's leftovers of the four kinds at their places in creation order, whatever removed them: those of objects removed earlier in the sweep itself, by its death effects, or by an earlier sweep of the same house update included)
-        let left = crate::leftover::next(w, from);
+    // spec: S-0414 claim 15 (creation order ends at the last representable ID)
+    while let Some(from) = place.map_or(Some(0), |p| p.0.checked_add(1)) {
+        let (left, next) = sweep_candidates(w, ObjectId(from));
         if let Some(l) = left
-            && next.is_none_or(|(id, _, _)| l < id)
+            && next.is_none()
         {
             place = Some(l);
             if skip > 0 {
@@ -691,7 +718,7 @@ fn destroy_all(w: &mut World, h: HouseId) {
             }
             continue;
         }
-        let Some((id, owner, health)) = next else {
+        let Some((id, owner, health)) = next.map(|o| (o.id, o.owner, o.health)) else {
             break;
         };
         place = Some(id);
@@ -861,5 +888,65 @@ fn drop_allied_targets(w: &mut World, house: HouseId) {
             // spec: S-0301 claim 4 (when the firer's target is cleared, its burst counter is set to 0)
             o.combat.burst = 0;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testkit;
+
+    // spec: S-0414 claims 5 and 15 and S-0203 claim 13 (c), (g) and (h)
+    // (the last place can hold another house's survivor or a leftover vehicle)
+    #[test]
+    fn sweep_ends_after_maximum_live_or_leftover_id() {
+        let mut w = testkit::game_with(&testkit::ruleset(), testkit::SIZE, 1);
+        let owner = HouseId(1);
+        let cart = w.rules().index_of(Kind::Vehicle, "CART").unwrap();
+        let id = crate::objects::create(&mut w, Kind::Vehicle, cart, Some(owner));
+        let mut vehicle = w.objects.remove(&id).unwrap();
+        let last = ObjectId(u32::MAX);
+        vehicle.id = last;
+        let health = vehicle.health;
+        assert!(health > 0);
+        w.objects.insert(last, vehicle);
+
+        destroy_all(&mut w, HouseId(0));
+        assert_eq!(w.obj(last).unwrap().health, health);
+
+        let vehicle = w.objects.remove(&last).unwrap();
+        crate::leftover::keep(&mut w, vehicle);
+        destroy_all(&mut w, owner);
+        assert_eq!(crate::leftover::object(&w, last).unwrap().health, 0);
+    }
+
+    // spec: S-0203 claim 13 (h) and S-0414 claim 15 (each leftover holds
+    // its place in creation order, including a consecutive removed prefix)
+    #[test]
+    fn sweep_stops_live_search_at_each_leftover_including_a_tie() {
+        let mut w = testkit::game_with(&testkit::ruleset(), testkit::SIZE, 1);
+        let infantry = w.rules().index_of(Kind::Infantry, "WALKER").unwrap();
+        let ids: Vec<_> = (0..512)
+            .map(|_| crate::objects::create(&mut w, Kind::Infantry, infantry, Some(HouseId(0))))
+            .collect();
+        let (removed, survivors) = ids.split_at(ids.len() / 2);
+        for &id in removed {
+            let o = w.objects.remove(&id).unwrap();
+            crate::leftover::keep(&mut w, o);
+        }
+        for &id in removed {
+            let (left, live) = sweep_candidates(&w, id);
+            assert_eq!(left, Some(id));
+            assert!(live.is_none());
+        }
+        let first = survivors[0];
+        let (left, live) = sweep_candidates(&w, first);
+        assert_eq!(left, None);
+        assert_eq!(live.unwrap().id, first);
+        let same = w.obj(first).unwrap().clone();
+        crate::leftover::keep(&mut w, same);
+        let (left, live) = sweep_candidates(&w, first);
+        assert_eq!(left, Some(first));
+        assert_eq!(live.unwrap().id, first);
     }
 }

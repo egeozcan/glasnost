@@ -58,6 +58,7 @@ pub fn type_keys(reg: &[crate::layers::TypeRec]) -> Vec<String> {
 struct Emitter<'a> {
     outcome: &'a Outcome,
     provenance: Provenance,
+    track_provenance: bool,
 }
 
 impl Emitter<'_> {
@@ -93,6 +94,9 @@ impl Emitter<'_> {
     }
 
     fn record_key(&mut self, path: &Path, state: &KeyState) {
+        if !self.track_provenance {
+            return;
+        }
         for e in &state.history {
             let o = self.origin(e);
             self.provenance.record(path.clone(), o);
@@ -100,6 +104,9 @@ impl Emitter<'_> {
     }
 
     fn note(&mut self, path: Path, layer: usize, line: u32, detail: String) {
+        if !self.track_provenance {
+            return;
+        }
         let (l, file) = self.file(layer);
         self.provenance.record(
             path,
@@ -120,9 +127,21 @@ pub fn emit(
     record: &ImportRecord,
     art_sections: &glasnost_ini::Document,
 ) -> (Node, Provenance) {
+    emit_with(outcome, record, art_sections, true)
+}
+
+/// Builds the converted tree, recording per-value provenance only when
+/// `track_provenance` is true.
+pub fn emit_with(
+    outcome: &Outcome,
+    record: &ImportRecord,
+    art_sections: &glasnost_ini::Document,
+    track_provenance: bool,
+) -> (Node, Provenance) {
     let mut em = Emitter {
         outcome,
         provenance: Provenance::default(),
+        track_provenance,
     };
     let mut root: Vec<(String, Node)> = vec![("schema".into(), int(i128::from(SCHEMA_VERSION)))];
 
@@ -186,7 +205,11 @@ pub fn emit(
         ));
         let mut entries = Vec::new();
         for (i, (t, key)) in reg.iter().zip(&keys).enumerate() {
-            let base: Path = vec!["types".into(), kind.key().into(), key.clone()];
+            let base: Path = if em.track_provenance {
+                vec!["types".into(), kind.key().into(), key.clone()]
+            } else {
+                Vec::new()
+            };
             let created = match &t.how {
                 crate::layers::How::List => "list".to_owned(),
                 crate::layers::How::Reference { kind, name, key } => {
@@ -204,23 +227,27 @@ pub fn emit(
                     "game start: the fixed particle system (S-0004 claim 3)".to_owned()
                 }
             };
-            let mut p = base.clone();
-            p.push("created".into());
-            em.note(
-                p,
-                t.created_in,
-                0,
-                format!("created ({created}) at registration index {i} (S-0004)"),
-            );
+            if em.track_provenance {
+                let mut p = base.clone();
+                p.push("created".into());
+                em.note(
+                    p,
+                    t.created_in,
+                    0,
+                    format!("created ({created}) at registration index {i} (S-0004)"),
+                );
+            }
             let mut ini = Vec::new();
             let mut reset = Vec::new();
             let mut derived = Vec::new();
             for (k, state) in &t.keys {
                 let ek = encode(k);
-                let mut p = base.clone();
-                p.push("ini".into());
-                p.push(ek.clone());
-                em.record_key(&p, state);
+                if em.track_provenance {
+                    let mut p = base.clone();
+                    p.push("ini".into());
+                    p.push(ek.clone());
+                    em.record_key(&p, state);
+                }
                 // A computed value is the value in force (S-0104 claim 12); the
                 // stored text it came from stays in the history only.
                 if let Some(v) = state.value.as_ref().filter(|_| state.derived.is_none()) {
@@ -230,10 +257,12 @@ pub fn emit(
                     reset.push(s(&ek));
                 }
                 if let Some(d) = state.derived {
-                    let mut dp = base.clone();
-                    dp.push("derived".into());
-                    dp.push(ek.clone());
-                    em.record_key(&dp, state);
+                    if em.track_provenance {
+                        let mut dp = base.clone();
+                        dp.push("derived".into());
+                        dp.push(ek.clone());
+                        em.record_key(&dp, state);
+                    }
                     derived.push((ek.clone(), int(i128::from(d))));
                 }
             }
@@ -279,12 +308,14 @@ pub fn emit(
             }
             let w = section.get(&e.key).unwrap_or(e);
             let k = encode(&e.key);
-            em.note(
-                vec!["art_sections".into(), name.clone(), k.clone()],
-                art_layer,
-                w.line,
-                format!("set {:?}", show(&w.value)),
-            );
+            if em.track_provenance {
+                em.note(
+                    vec!["art_sections".into(), name.clone(), k.clone()],
+                    art_layer,
+                    w.line,
+                    format!("set {:?}", show(&w.value)),
+                );
+            }
             keys.push((k, s(&encode(&w.value))));
         }
         art.push((name, jsonc::object(keys)));
@@ -300,16 +331,20 @@ pub fn emit(
         let mut derived = Vec::new();
         for (k, state) in keys {
             let ek = encode(k);
-            em.record_key(
-                &vec!["ini_globals".into(), sname.clone(), ek.clone()],
-                state,
-            );
+            if em.track_provenance {
+                em.record_key(
+                    &vec!["ini_globals".into(), sname.clone(), ek.clone()],
+                    state,
+                );
+            }
             match state.derived {
                 Some(d) => {
-                    em.record_key(
-                        &vec!["ini_globals_derived".into(), sname.clone(), ek.clone()],
-                        state,
-                    );
+                    if em.track_provenance {
+                        em.record_key(
+                            &vec!["ini_globals_derived".into(), sname.clone(), ek.clone()],
+                            state,
+                        );
+                    }
                     derived.push((ek, int(i128::from(d))));
                 }
                 None => {
@@ -356,15 +391,17 @@ pub fn emit(
         .iter()
         .enumerate()
         .map(|(i, c)| {
-            em.note(
-                vec!["colours".into(), i.to_string()],
-                c.layer,
-                c.line,
-                format!(
-                    "definition position {i}: {} (S-0103 claims 4 and 5)",
-                    show(&c.name)
-                ),
-            );
+            if em.track_provenance {
+                em.note(
+                    vec!["colours".into(), i.to_string()],
+                    c.layer,
+                    c.line,
+                    format!(
+                        "definition position {i}: {} (S-0103 claims 4 and 5)",
+                        show(&c.name)
+                    ),
+                );
+            }
             jsonc::object([
                 ("name".to_owned(), s(&encode(&c.name))),
                 (
@@ -381,7 +418,9 @@ pub fn emit(
         .iter()
         .enumerate()
         .map(|(i, (rgb, from))| {
-            if let Some((layer, line)) = from {
+            if em.track_provenance
+                && let Some((layer, line)) = from
+            {
                 em.note(
                     vec!["colour_add".into(), i.to_string()],
                     *layer,
@@ -422,6 +461,18 @@ pub fn attach_art(
     outcome: &Outcome,
     arts: &std::collections::BTreeMap<(Kind, usize), crate::art::TypeArt>,
     theater: glasnost_vfs::theater::Theater,
+) {
+    attach_art_with(tree, provenance, outcome, arts, theater, true);
+}
+
+/// Like [`attach_art`], recording provenance only when `track_provenance` is true.
+pub fn attach_art_with(
+    tree: &mut Node,
+    provenance: &mut Provenance,
+    outcome: &Outcome,
+    arts: &std::collections::BTreeMap<(Kind, usize), crate::art::TypeArt>,
+    theater: glasnost_vfs::theater::Theater,
+    track_provenance: bool,
 ) {
     let jsonc::Value::Object(root) = &mut tree.value else {
         return;
@@ -503,19 +554,21 @@ pub fn attach_art(
                 jsonc::array(a.notes.iter().map(|n| s(n)).collect()),
             ));
         }
-        provenance.record(
-            vec!["types".into(), kind.key().into(), key.clone(), "art".into()],
-            Origin {
-                layer: "art lookup".into(),
-                file: "artmd.ini".into(),
-                line: 0,
-                event: RulesEvent::Imported,
-                detail: format!(
-                    "looked up for the {} theater (S-0007)",
-                    theater.identifier()
-                ),
-            },
-        );
+        if track_provenance {
+            provenance.record(
+                vec!["types".into(), kind.key().into(), key.clone(), "art".into()],
+                Origin {
+                    layer: "art lookup".into(),
+                    file: "artmd.ini".into(),
+                    line: 0,
+                    event: RulesEvent::Imported,
+                    detail: format!(
+                        "looked up for the {} theater (S-0007)",
+                        theater.identifier()
+                    ),
+                },
+            );
+        }
         members.retain(|m| m.key != "art");
         members.push(glasnost_rules::jsonc::Member {
             key: "art".into(),

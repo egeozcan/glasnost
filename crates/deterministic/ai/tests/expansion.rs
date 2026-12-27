@@ -693,3 +693,85 @@ fn a_broke_house_orders_the_far_field_refinery_before_power() {
         "{orders:?}"
     );
 }
+
+/// A refinery can be a yard too. Both lost and unaffordable field
+/// refineries have priority, even when adding their drain would overflow.
+// spec: S-0402 claim 13, S-0405 claims 2–4, S-0407 Import mapping (PROC)
+#[test]
+fn a_dual_role_refinery_is_exempt_before_projecting_drain() {
+    for (field, power) in [(false, -40), (false, -i32::MAX), (true, -40)] {
+        let map = far_field_map();
+        let mut r = fixture::ruleset();
+        let refinery = r.sim.buildings.get_mut("REFINERY").unwrap();
+        refinery.factory = Some("building".into());
+        refinery.econ.power = Some(power);
+        r.sim.general.economy.shroud = Some(false);
+        let mut w = Game::new(
+            Arc::new(SimRules::new(&r, "synthetic-hybrid")),
+            &map,
+            "synthetic-hybrid",
+            fixture::catalogue(),
+            fixture::setup(5),
+        )
+        .unwrap()
+        .world;
+        testkit::spawn(&mut w, Kind::Building, "YARD", 0, fixture::at(-9, -15), 0);
+        testkit::spawn(&mut w, Kind::Vehicle, "MINER", 0, fixture::at(-14, -12), 0);
+        if field {
+            for (name, c) in [
+                ("REFINERY", fixture::at(-20, 1)),
+                ("POWERPLANT", fixture::at(-10, -8)),
+                ("PARADEGROUND", fixture::at(-13, -7)),
+                ("FOUNDRY", fixture::at(-8, -9)),
+            ] {
+                testkit::spawn(&mut w, Kind::Building, name, 0, c, 0);
+            }
+            let ore: Vec<_> = w
+                .cells
+                .grid
+                .iter()
+                .map(|(c, _)| c)
+                .filter(|&c| {
+                    glasnost_sim::econ::resource::resource_at(&w, c).is_some()
+                        && dist2(c, far()) > 8
+                })
+                .collect();
+            for c in ore {
+                glasnost_sim::crush::remove_overlay(&mut w, c);
+            }
+        }
+        testkit::run(&mut w, glasnost_ai::scripted::THINK_PERIOD);
+        let hybrid = building(&w, "REFINERY");
+        let plant = building(&w, "POWERPLANT");
+        assert_eq!(
+            glasnost_ai::scripted::role_of(&w, hybrid),
+            Some(glasnost_ai::scripted::Role::Yard)
+        );
+        if !field {
+            w.houses[0].econ.power.drain = 1;
+        }
+        let both = glasnost_sim::econ::production::price(&w, H, hybrid)
+            + glasnost_sim::econ::production::price(&w, H, plant);
+        w.houses[0].credits = both - 1;
+        let mut brain = Brain::with_plan(&w, &map, H, fixture::plan());
+        assert_eq!(brain.wants_field_refinery(&w), field);
+        let orders = brain.think(&w);
+        assert!(
+            orders.contains(&Order::Build { what: hybrid }),
+            "{field} {power} {orders:?}"
+        );
+        assert!(
+            !orders.contains(&Order::Build { what: plant }),
+            "{orders:?}"
+        );
+        if field {
+            w.houses[0].credits = both;
+            let orders = Brain::with_plan(&w, &map, H, fixture::plan()).think(&w);
+            assert!(orders.contains(&Order::Build { what: plant }), "{orders:?}");
+            assert!(
+                !orders.contains(&Order::Build { what: hybrid }),
+                "{orders:?}"
+            );
+        }
+    }
+}

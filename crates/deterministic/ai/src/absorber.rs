@@ -164,17 +164,11 @@ fn rooms(w: &World, buildings: &[ObjectId]) -> Vec<(ObjectId, usize)> {
 
 /// Whether one of the house's infantry absorbers has room left (the
 /// grinder step sends controlled infantry there first, `grinder`).
+#[cfg(test)]
 pub(crate) fn room_left(w: &World, house: HouseId) -> bool {
     let buildings = absorbers(w, house);
     // No absorber, no pass over the objects.
     !buildings.is_empty() && rooms(w, &buildings).iter().any(|&(_, r)| r > 0)
-}
-
-/// Whether the house is short of power, read as a person reads the power
-/// bar without a blackout ([`crate::power::short`]).
-// design: own AI (#15): the house total read here before is 0 during a timed or drain blackout whatever plants stand (S-0405 claims 5 and 6), so every blackout sent all spare infantry in, the KEEP reserve too
-fn short_of_power(w: &World, house: HouseId) -> bool {
-    crate::power::short(w, house)
 }
 
 /// Whether infantry unit `id` is free to be sent: idle, selectable, not
@@ -206,21 +200,25 @@ fn free_infantry(w: &World, id: ObjectId) -> bool {
 impl Special {
     /// Absorbing buildings: idle controlled enemy infantry, then spare own
     /// infantry at home (cheapest first), each to the nearest own infantry
-    /// absorber with room, by the *enter* click.
+    /// absorber with room, by the *enter* click. Returns whether any own
+    /// infantry absorber had room at the start of the think (for `grinders`,
+    /// avoiding a second pass over `w.objects`).
     pub(crate) fn absorbers(
         &mut self,
         script: &Script,
         own: &[ObjectId],
         w: &World,
         out: &mut Vec<Order>,
-    ) {
+    ) -> bool {
         let house = script.house;
-        let buildings = absorbers(w, house);
+        let summary = script.own_summary(w);
+        let buildings = &summary.absorbers;
         if buildings.is_empty() {
-            return;
+            return false;
         }
         let mut sent = 0;
-        let mut rooms: Vec<(ObjectId, usize)> = rooms(w, &buildings);
+        let mut rooms: Vec<(ObjectId, usize)> = rooms(w, buildings);
+        let initial_room = rooms.iter().any(|&(_, r)| r > 0);
         // Stalled entrants first: the enter click on their building again.
         for &id in own {
             if sent >= PER_THINK {
@@ -249,7 +247,7 @@ impl Special {
             }
         }
         if rooms.iter().all(|&(_, r)| r == 0) {
-            return;
+            return initial_room;
         }
         let free: Vec<ObjectId> = own
             .iter()
@@ -279,7 +277,8 @@ impl Special {
                 .map_or(0, |o| production::cost_field(w, tech::type_of(o)))
         };
         spare.sort_by_key(|&id| (cost(id), id));
-        let surplus = if short_of_power(w, house) {
+        // design: own AI (#15): the house total read here before is 0 during a timed or drain blackout whatever plants stand (S-0405 claims 5 and 6), so every blackout sent all spare infantry in, the KEEP reserve too
+        let surplus = if script.power_short(w) {
             spare.len()
         } else {
             spare.len().saturating_sub(KEEP)
@@ -312,6 +311,7 @@ impl Special {
             sent += 1;
             self.offer_use(crate::special::Use::Absorb, out);
         }
+        initial_room
     }
 }
 

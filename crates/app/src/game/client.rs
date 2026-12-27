@@ -105,19 +105,14 @@ pub enum Done {
 }
 
 async fn mount(files: Vec<PickedFile>) -> Done {
-    let result = match crate::viewer::tasks::mount(files).await {
-        crate::viewer::tasks::TaskResult::Mounted(Ok(b)) => Ok(b.0),
-        crate::viewer::tasks::TaskResult::Mounted(Err(e)) => Err(e),
-        _ => Err("mounting gave no file system".into()),
-    };
-    Done::Mounted(result)
+    Done::Mounted(crate::files::mount(files).await.map(|(vfs, _)| vfs))
 }
 
 /// Runs a job.
 pub async fn run_job(job: Job) -> Done {
     match job {
         #[cfg(not(target_arch = "wasm32"))]
-        Job::Folder(dir) => match crate::viewer::tasks::native_files(&dir) {
+        Job::Folder(dir) => match crate::files::native_files(&dir) {
             Ok(files) => mount(files).await,
             Err(e) => Done::Mounted(Err(e)),
         },
@@ -160,11 +155,16 @@ pub async fn run_job(job: Job) -> Done {
             if let Ok(s) = &r {
                 let set = local_voice_set(&s.play.game.world, s.play.local);
                 // spec: S-0701 claim 34 (each announcement a separate file, opened through the file lookup, never from the bank)
-                for name in speech.files(set) {
-                    if let Some(f) = glasnost_convert::inputs::read(&vfs, &name).await {
-                        voices.add_file_bytes(&name, &f.bytes);
+                let files = speech.files(set).into_iter().filter_map(|name| {
+                    let file = vfs.resolve(&name)?;
+                    Some((name, file))
+                });
+                vfs.visit_resolved(files, |name, result| {
+                    if let Ok(bytes) = result {
+                        voices.add_file_bytes(&name, &bytes);
                     }
-                }
+                })
+                .await;
             }
             Done::Started(vfs, Box::new(r), voices)
         }

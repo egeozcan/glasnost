@@ -7,39 +7,134 @@ use super::{DrainState, Record, house_mut, record, record_mut};
 use crate::rules::Kind;
 use crate::world::{HouseId, ObjectId, World};
 
+/// Bitmask flags per superweapon type in [`HouseSwSummary`].
+// nocite: design: perf (bit 0: building's own superweapon field names this type)
+const SW_OWN: u8 = 1;
+// nocite: design: perf (bit 1: switched-on building's own superweapon field names this type)
+const SW_OWN_ON: u8 = 2;
+// nocite: design: perf (bit 2: building holds an upgrade naming this type)
+const SW_UPG: u8 = 4;
+// nocite: design: perf (bit 3: switched-on building holds an upgrade naming this type)
+const SW_UPG_ON: u8 = 8;
+
+/// Single-pass summary of a house's live on-map buildings for superweapon
+/// availability and grant checks, leaving out `except`.
+struct HouseSwSummary {
+    /// Building type indices present on-map for this house (for `aux` tests).
+    present_types: Vec<bool>,
+    /// Per superweapon type bitmask of [`SW_OWN`], [`SW_OWN_ON`], [`SW_UPG`], [`SW_UPG_ON`].
+    flags: Vec<u8>,
+}
+
+impl HouseSwSummary {
+    fn of(w: &World, h: HouseId, except: Option<ObjectId>) -> Self {
+        let sw = &w.rules().superweapons;
+        let mut present_types = vec![false; w.rules().buildings.len()];
+        let mut flags = vec![0; sw.types.len()];
+        for o in w.objects.values() {
+            if o.kind != Kind::Building
+                || o.owner != Some(h)
+                || !o.on_map
+                || o.health <= 0
+                || Some(o.id) == except
+            {
+                continue;
+            }
+            if let Some(p) = present_types.get_mut(o.type_index as usize) {
+                *p = true;
+            }
+            let on = !o.econ.building.switched_off;
+            if let Some(fields) = sw.building_sw.get(o.type_index as usize) {
+                let bits = SW_OWN | if on { SW_OWN_ON } else { 0 };
+                for &i in fields.iter().flatten() {
+                    if let Some(f) = flags.get_mut(i as usize) {
+                        *f |= bits;
+                    }
+                }
+            }
+            let upg_bits = SW_UPG | if on { SW_UPG_ON } else { 0 };
+            for u in o.econ.building.held() {
+                if let Some(fields) = sw.building_sw.get(u as usize) {
+                    for &i in fields.iter().flatten() {
+                        if let Some(f) = flags.get_mut(i as usize) {
+                            *f |= upg_bits;
+                        }
+                    }
+                }
+            }
+        }
+        Self {
+            present_types,
+            flags,
+        }
+    }
+
+    fn aux_ok(&self, w: &World, i: u32) -> bool {
+        // spec: S-0512 Terms (giving building: the type has no auxiliary building, or the house owns at least one building of it)
+        w.rules()
+            .superweapons
+            .types
+            .get(i as usize)
+            .is_some_and(|t| {
+                t.aux
+                    .is_none_or(|a| self.present_types.get(a as usize).copied().unwrap_or(false))
+            })
+    }
+
+    fn has_giving(&self, w: &World, i: u32) -> bool {
+        let f = self.flags.get(i as usize).copied().unwrap_or(0);
+        // spec: S-0512 Terms (an upgrade does not require the auxiliary building; a building's own field does)
+        (f & SW_UPG) != 0 || ((f & SW_OWN) != 0 && self.aux_ok(w, i))
+    }
+
+    fn has_powered_giving(&self, w: &World, i: u32) -> bool {
+        let f = self.flags.get(i as usize).copied().unwrap_or(0);
+        // spec: S-0512 claim 6 (at least one giving building switched on)
+        (f & SW_UPG_ON) != 0 || ((f & SW_OWN_ON) != 0 && self.aux_ok(w, i))
+    }
+}
+
 /// The giving buildings of a house for type `i` (S-0512 Terms), leaving out
 /// `except` (a building being removed at this moment).
 pub fn giving(w: &World, h: HouseId, i: u32, except: Option<ObjectId>) -> Vec<ObjectId> {
-    let r = w.rules();
-    let sw = &r.superweapons;
+    let sw = &w.rules().superweapons;
     let Some(t) = sw.types.get(i as usize) else {
         return Vec::new();
     };
-    let ours = |o: &crate::world::Object| {
-        o.kind == Kind::Building && o.owner == Some(h) && o.on_map && o.health > 0
-    };
-    // spec: S-0512 Terms (giving building: the type has no auxiliary building, or the house owns at least one building of it)
-    let aux_ok = t.aux.is_none_or(|a| {
-        w.objects
-            .values()
-            .any(|o| ours(o) && o.type_index == a && Some(o.id) != except)
-    });
-    w.objects
-        .values()
-        .filter(|o| ours(o) && Some(o.id) != except)
-        .filter(|o| {
-            let fields = sw.building_sw.get(o.type_index as usize);
-            // spec: S-0512 Terms (its type's first or second superweapon field names the type, with the auxiliary condition)
-            let own = aux_ok && fields.is_some_and(|f| f.contains(&Some(i)));
-            // spec: S-0512 Terms (an upgrade it carries names the type in either field; the auxiliary condition does not apply)
-            let upgrade = o.econ.building.held().any(|u| {
-                sw.building_sw
-                    .get(u as usize)
-                    .is_some_and(|f| f.contains(&Some(i)))
-            });
-            own || upgrade
-        })
-        .map(|o| o.id)
+    let mut aux_ok = t.aux.is_none();
+    let mut cands: Vec<(ObjectId, bool, bool)> = Vec::new();
+    for o in w.objects.values() {
+        if o.kind != Kind::Building
+            || o.owner != Some(h)
+            || !o.on_map
+            || o.health <= 0
+            || Some(o.id) == except
+        {
+            continue;
+        }
+        // spec: S-0512 Terms (giving building: the type has no auxiliary building, or the house owns at least one building of it)
+        if t.aux == Some(o.type_index) {
+            aux_ok = true;
+        }
+        // spec: S-0512 Terms (its type's first or second superweapon field names the type, with the auxiliary condition)
+        let own = sw
+            .building_sw
+            .get(o.type_index as usize)
+            .is_some_and(|f| f.contains(&Some(i)));
+        // spec: S-0512 Terms (an upgrade it carries names the type in either field; the auxiliary condition does not apply)
+        let upgrade = o.econ.building.held().any(|u| {
+            sw.building_sw
+                .get(u as usize)
+                .is_some_and(|f| f.contains(&Some(i)))
+        });
+        if own || upgrade {
+            cands.push((o.id, own, upgrade));
+        }
+    }
+    cands
+        .into_iter()
+        .filter(|&(_, own, upgrade)| upgrade || (aux_ok && own))
+        .map(|(id, _, _)| id)
         .collect()
 }
 
@@ -73,39 +168,60 @@ fn next_seq(w: &mut World) -> u64 {
 /// the moments of claim 2 (a), (b) and (d). `except` is a building being
 /// removed at this moment.
 pub fn availability(w: &mut World, h: HouseId, except: Option<ObjectId>) {
+    let mut cache = None;
+    availability_with(w, h, except, &mut cache);
+}
+
+fn availability_with(
+    w: &mut World,
+    h: HouseId,
+    except: Option<ObjectId>,
+    cache: &mut Option<HouseSwSummary>,
+) {
     let t = w.tick;
     let gone = defeated(w, h);
-    let low = crate::econ::power::low_power(w, h);
+    let count = type_count(w);
     let mut due = false;
-    for i in 0..type_count(w) {
+    if gone {
+        for i in 0..count {
+            if record(w, h, i).is_some_and(|rec| rec.granted) {
+                // spec: S-0512 claim 22 (a defeated house loses every granted record, one-time and permanent ones included, at its next availability check)
+                lose(w, h, i);
+                due = true;
+            }
+        }
+        if due {
+            // spec: S-0512 claims 6 and 7 (a suspension, resumption or loss makes a recheck due, S-0407 claim 12 (k))
+            crate::econ::tech::recheck_due(w, h);
+        }
+        return;
+    }
+    let needs_summary = (0..count)
+        .any(|i| record(w, h, i).is_some_and(|rec| rec.granted && !rec.one_time && !rec.permanent));
+    if !needs_summary {
+        return;
+    }
+    let low = crate::econ::power::low_power(w, h);
+    let summary = cache.get_or_insert_with(|| HouseSwSummary::of(w, h, except));
+    for i in 0..count {
         let Some(rec) = record(w, h, i).cloned() else {
             continue;
         };
         if !rec.granted {
             continue;
         }
-        if gone {
-            // spec: S-0512 claim 22 (a defeated house loses every granted record, one-time and permanent ones included, at its next availability check)
-            lose(w, h, i);
-            due = true;
-            continue;
-        }
         // spec: S-0512 claims 6 and 7 (one-time records and permanent trigger grants are not judged)
         if rec.one_time || rec.permanent {
             continue;
         }
-        let giving = giving(w, h, i, except);
-        if giving.is_empty() || barred(w, i) {
+        if !summary.has_giving(w, i) || barred(w, i) {
             // spec: S-0512 claim 7 (no giving building, or a disableable type with the setting off: lost)
             lose(w, h, i);
             due = true;
             continue;
         }
         // spec: S-0512 claim 6 (powered: at least one giving building switched on and the house without low power)
-        let powered = !low
-            && giving
-                .iter()
-                .any(|&b| w.obj(b).is_some_and(|o| !o.econ.building.switched_off));
+        let powered = !low && summary.has_powered_giving(w, i);
         let (ty_powered, ty_manual) = {
             let ty = &w.rules().superweapons.types[i as usize];
             (ty.powered, ty.manual)
@@ -151,41 +267,50 @@ fn lose(w: &mut World, h: HouseId, i: u32) {
 
 /// The grant check (claims 3 and 4) at the moments of claim 2 (a) and (c).
 pub fn grants(w: &mut World, h: HouseId) {
+    let mut cache = None;
+    grants_with(w, h, &mut cache);
+}
+
+/// Grant check reusing a cached summary for `(h, None)` if already built.
+fn grants_with(w: &mut World, h: HouseId, cache: &mut Option<HouseSwSummary>) {
     // spec: S-0512 claim 3 (a defeated house is granted nothing)
     if defeated(w, h) {
         return;
     }
-    for i in 0..type_count(w) {
+    let count = type_count(w);
+    let any_candidate =
+        (0..count).any(|i| !record(w, h, i).is_some_and(|r| r.granted) && !barred(w, i));
+    if !any_candidate {
+        return;
+    }
+    let summary = cache.get_or_insert_with(|| HouseSwSummary::of(w, h, None));
+    for i in 0..count {
         let granted = record(w, h, i).is_some_and(|r| r.granted);
         // spec: S-0512 claim 3 (a not-granted record with a giving building; a one-time record is already granted)
-        if granted || barred(w, i) || giving(w, h, i, None).is_empty() {
+        if granted || barred(w, i) || !summary.has_giving(w, i) {
             continue;
         }
-        grant_by_building(w, h, i, false);
+        let suspended = if w.rules().quirks.superweapon_grant_suspends_by_house_power {
+            // spec: S-0512 claim 4 (quirks.superweapon_grant_suspends_by_house_power: a grant while the house has low power starts suspended, power-dependent or not)
+            crate::econ::power::low_power(w, h)
+        } else {
+            // spec: S-0512 claim 4 (quirk off: suspended exactly when claim 6 would suspend it)
+            let ty_powered = w.rules().superweapons.types[i as usize].powered;
+            let low = crate::econ::power::low_power(w, h);
+            let on = summary.has_powered_giving(w, i);
+            ty_powered && (low || !on)
+        };
+        grant_record(w, h, i, suspended);
     }
 }
 
-/// A grant as by buildings (claims 3, 4 and 20); `never_suspended` for a
-/// permanent trigger grant (claim 13).
-fn grant_by_building(w: &mut World, h: HouseId, i: u32, never_suspended: bool) {
+/// Grants record `i` to house `h` with the given initial `suspended` state
+/// (claims 3, 4, 13 and 20).
+fn grant_record(w: &mut World, h: HouseId, i: u32, suspended: bool) {
     let t = w.tick;
-    let (ty_powered, ty_charge, ty_manual) = {
+    let (ty_charge, ty_manual) = {
         let ty = &w.rules().superweapons.types[i as usize];
-        (ty.powered, ty.charge, ty.manual)
-    };
-    let suspended = if never_suspended {
-        // spec: S-0512 claim 13 (never suspended at the grant)
-        false
-    } else if w.rules().quirks.superweapon_grant_suspends_by_house_power {
-        // spec: S-0512 claim 4 (quirks.superweapon_grant_suspends_by_house_power: a grant while the house has low power starts suspended, power-dependent or not)
-        crate::econ::power::low_power(w, h)
-    } else {
-        // spec: S-0512 claim 4 (quirk off: suspended exactly when claim 6 would suspend it)
-        let low = crate::econ::power::low_power(w, h);
-        let on = giving(w, h, i, None)
-            .iter()
-            .any(|&b| w.obj(b).is_some_and(|o| !o.econ.building.switched_off));
-        ty_powered && (low || !on)
+        (ty.charge, ty.manual)
     };
     let seq = next_seq(w);
     let Some(r) = record_mut(w, h, i) else { return };
@@ -277,9 +402,10 @@ pub fn after_recheck(w: &mut World, h: HouseId, recheck: bool) {
     if !recheck || w.rules().superweapons.types.is_empty() {
         return;
     }
+    let mut cache = None;
     // spec: S-0512 claim 2 (a) (suspension, resumption and loss, then new grants; a record lost there can be granted again there)
-    availability(w, h, None);
-    grants(w, h);
+    availability_with(w, h, None, &mut cache);
+    grants_with(w, h, &mut cache);
 }
 
 /// Claim 2 (c): a building gained an upgrade.
@@ -421,7 +547,7 @@ pub fn permanent_grant(w: &mut World, h: HouseId, i: u32) {
         return;
     }
     // spec: S-0512 claim 13 (granted as a building would, never suspended at the grant)
-    grant_by_building(w, h, i, true);
+    grant_record(w, h, i, false);
     if let Some(r) = record_mut(w, h, i) {
         r.permanent = true;
     }
@@ -704,4 +830,81 @@ pub fn countdown_rows(w: &World) -> Vec<Row> {
 /// A record, cloned, for readers outside the module.
 pub fn get(w: &World, h: HouseId, i: u32) -> Option<Record> {
     record(w, h, i).cloned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testkit;
+
+    // spec: S-0512 Terms and claims 3, 4 and 6 (an upgrade bypasses the
+    // auxiliary condition, and power comes only from qualifying suppliers)
+    #[test]
+    fn summary_matches_ordered_giving_with_auxiliary_and_upgrade() {
+        let mut r = testkit::combat_ruleset();
+        r.globals.quirks.superweapon_grant_suspends_by_house_power = false;
+        r.registries
+            .insert("superweapons".into(), vec!["PULSE".into()]);
+        r.sim.superweapons.insert(
+            "PULSE".into(),
+            glasnost_rules::sim_econ::SuperweaponType {
+                aux_building: Some("AUX".into()),
+                is_powered: Some(true),
+                ..Default::default()
+            },
+        );
+        for name in ["HOST", "MODULE", "AUX"] {
+            let b = r.sim.buildings["TOWER"].clone();
+            r.sim.buildings.insert(name.into(), b);
+            r.registries.get_mut("buildings").unwrap().push(name.into());
+        }
+        r.sim.buildings.get_mut("TOWER").unwrap().econ.super_weapon = Some("PULSE".into());
+        r.sim.buildings.get_mut("HOST").unwrap().econ.upgrades = Some(1);
+        let module = &mut r.sim.buildings.get_mut("MODULE").unwrap().econ;
+        module.powers_up_building = Some("HOST".into());
+        module.super_weapon2 = Some("PULSE".into());
+
+        let mut w = testkit::game_with(&r, testkit::SIZE, 1);
+        let h = HouseId(0);
+        let add = |w: &mut World, name: &str| {
+            let t = w.rules().index_of(Kind::Building, name).unwrap();
+            let id = crate::objects::create(w, Kind::Building, t, Some(h));
+            w.obj_mut(id).unwrap().on_map = true;
+            id
+        };
+        let check = |w: &World, except, expected: &[ObjectId]| {
+            let ids = giving(w, h, 0, except);
+            assert_eq!(ids, expected);
+            let summary = HouseSwSummary::of(w, h, except);
+            assert_eq!(summary.has_giving(w, 0), !ids.is_empty());
+            assert_eq!(
+                summary.has_powered_giving(w, 0),
+                ids.iter()
+                    .any(|&id| !w.obj(id).unwrap().econ.building.switched_off)
+            );
+        };
+        let own = add(&mut w, "TOWER");
+        check(&w, None, &[]);
+        let host = add(&mut w, "HOST");
+        let upgrade = w.rules().index_of(Kind::Building, "MODULE").unwrap();
+        let switches = &mut w.obj_mut(host).unwrap().econ.building;
+        switches.upgrades[0] = Some(upgrade);
+        switches.switched_off = true;
+        check(&w, None, &[host]);
+        check(&w, Some(host), &[]);
+        assert!(!crate::econ::power::low_power(&w, h));
+        grants(&mut w, h);
+        let rec = record(&w, h, 0).unwrap();
+        assert!(rec.granted && rec.suspended && !rec.running);
+
+        let aux = add(&mut w, "AUX");
+        check(&w, None, &[own, host]);
+        check(&w, Some(host), &[own]);
+        check(&w, Some(own), &[host]);
+        check(&w, Some(aux), &[host]);
+        availability(&mut w, h, None);
+        assert!(record(&w, h, 0).unwrap().running);
+        availability(&mut w, h, Some(aux));
+        assert!(record(&w, h, 0).unwrap().suspended);
+    }
 }

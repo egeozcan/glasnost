@@ -73,10 +73,81 @@ pub mod native {
 
     use super::{Link, LinkState};
 
-    /// How long the socket thread waits for a message before it looks at
-    /// what the client queued.
+    /// How long the socket thread waits for a message while active before it
+    /// looks at what the client queued.
     // nocite: our own netcode (short against the 16 ms frame, long enough not to spin)
     const POLL: Duration = Duration::from_millis(2);
+
+    /// Idle thresholds for stepping down the read-timeout polling rate when
+    /// the link is quiet (such as waiting in a lobby).
+    // nocite: our own netcode (well past any active lockstep tick period)
+    const IDLE_BACKOFF_1: Duration = Duration::from_millis(250);
+    // nocite: our own netcode
+    const IDLE_BACKOFF_2: Duration = Duration::from_millis(500);
+    // nocite: our own netcode
+    const IDLE_BACKOFF_3: Duration = Duration::from_millis(1_000);
+
+    /// Backed-off read timeouts while idle (~31 Hz at maximum backoff vs
+    /// 500 Hz active; inbound packets still wake `read()` immediately).
+    // nocite: our own netcode
+    const POLL_IDLE_1: Duration = Duration::from_millis(8);
+    // nocite: our own netcode
+    const POLL_IDLE_2: Duration = Duration::from_millis(16);
+    // nocite: our own netcode
+    const POLL_IDLE_MAX: Duration = Duration::from_millis(32);
+
+    /// Adaptive read timeout given how long the link has seen no traffic.
+    pub(super) fn poll_timeout(idle: Duration) -> Duration {
+        if idle >= IDLE_BACKOFF_3 {
+            POLL_IDLE_MAX
+        } else if idle >= IDLE_BACKOFF_2 {
+            POLL_IDLE_2
+        } else if idle >= IDLE_BACKOFF_1 {
+            POLL_IDLE_1
+        } else {
+            POLL
+        }
+    }
+
+    /// I/O seam for an open WebSocket so [`run_open`] can be tested
+    /// deterministically without real sockets or wall-clock sleeps.
+    pub(super) trait LinkIo {
+        fn set_read_timeout(&mut self, timeout: Duration) -> std::io::Result<()>;
+        fn read(&mut self) -> Result<Message, Error>;
+        fn send(&mut self, msg: Message) -> Result<(), Error>;
+        fn flush(&mut self) -> Result<(), Error>;
+        fn close(&mut self, frame: Option<CloseFrame>) -> Result<(), Error>;
+    }
+
+    impl LinkIo for Socket {
+        fn set_read_timeout(&mut self, timeout: Duration) -> std::io::Result<()> {
+            let tcp = match self.get_mut() {
+                MaybeTlsStream::Plain(s) => Some(s),
+                MaybeTlsStream::Rustls(s) => Some(&mut s.sock),
+                _ => None,
+            };
+            if let Some(s) = tcp {
+                s.set_read_timeout(Some(timeout))?;
+            }
+            Ok(())
+        }
+
+        fn read(&mut self) -> Result<Message, Error> {
+            WebSocket::read(self)
+        }
+
+        fn send(&mut self, msg: Message) -> Result<(), Error> {
+            WebSocket::send(self, msg)
+        }
+
+        fn flush(&mut self) -> Result<(), Error> {
+            WebSocket::flush(self)
+        }
+
+        fn close(&mut self, frame: Option<CloseFrame>) -> Result<(), Error> {
+            WebSocket::close(self, frame)
+        }
+    }
 
     /// The largest message the client accepts (the relay's own limit).
     // nocite: our own netcode (the relay's 64 KiB limit)
@@ -95,7 +166,8 @@ pub mod native {
 
     type Socket = WebSocket<MaybeTlsStream<TcpStream>>;
 
-    enum Command {
+    /// Commands sent from [`NativeLink`] to the socket thread.
+    pub(super) enum Command {
         Send(Vec<u8>),
         Close,
     }
@@ -185,29 +257,73 @@ pub mod native {
             return format!("the socket refused a timeout: {e}");
         }
         set(state, LinkState::Open);
+        run_open(&mut socket, queued, commands, deliver, &mut Instant::now)
+    }
+
+    /// Runs the open-socket loop until either end closes or an error occurs.
+    /// Extracted over [`LinkIo`] and an injected clock for deterministic tests.
+    pub(super) fn run_open<S: LinkIo>(
+        socket: &mut S,
+        queued: Vec<Vec<u8>>,
+        commands: &Receiver<Command>,
+        deliver: &Sender<Vec<u8>>,
+        now: &mut impl FnMut() -> Instant,
+    ) -> String {
+        let mut current_timeout = POLL;
+        let mut last_activity = now();
+        let mut needs_flush = false;
         for bytes in queued {
-            if let Err(why) = send(&mut socket, bytes) {
-                return why;
+            match send(socket, bytes) {
+                Ok(pending) => {
+                    needs_flush = pending;
+                    last_activity = now();
+                }
+                Err(why) => return why,
             }
         }
         loop {
             loop {
                 match commands.try_recv() {
-                    Ok(Command::Send(bytes)) => {
-                        if let Err(why) = send(&mut socket, bytes) {
-                            return why;
+                    Ok(Command::Send(bytes)) => match send(socket, bytes) {
+                        Ok(pending) => {
+                            needs_flush = pending;
+                            last_activity = now();
                         }
-                    }
+                        Err(why) => return why,
+                    },
                     Ok(Command::Close) | Err(TryRecvError::Disconnected) => {
-                        return close(&mut socket);
+                        return close(socket);
                     }
                     Err(TryRecvError::Empty) => break,
                 }
             }
+            if needs_flush {
+                match flush(socket) {
+                    Ok(pending) => {
+                        needs_flush = pending;
+                        if !pending {
+                            last_activity = now();
+                        }
+                    }
+                    Err(why) => return why,
+                }
+            }
+            let want_timeout = if needs_flush {
+                POLL
+            } else {
+                poll_timeout(now().saturating_duration_since(last_activity))
+            };
+            if want_timeout != current_timeout {
+                if let Err(e) = socket.set_read_timeout(want_timeout) {
+                    return format!("the socket refused a timeout: {e}");
+                }
+                current_timeout = want_timeout;
+            }
             match socket.read() {
                 Ok(Message::Binary(b)) if b.len() <= MAX_MESSAGE => {
+                    last_activity = now();
                     if deliver.send(b.to_vec()).is_err() {
-                        return close(&mut socket);
+                        return close(socket);
                     }
                 }
                 Ok(Message::Close(frame)) => {
@@ -217,25 +333,37 @@ pub mod native {
                 // Pings are answered by tungstenite on the next flush; text
                 // and oversized messages are not ours.
                 Ok(_) => {
-                    let _ = socket.flush();
+                    last_activity = now();
+                    match flush(socket) {
+                        Ok(pending) => needs_flush = pending,
+                        Err(why) => return why,
+                    }
                 }
-                Err(Error::Io(e)) if retryable(e.kind()) => match socket.flush() {
-                    Ok(()) => {}
-                    Err(Error::Io(e)) if e.kind() == ErrorKind::Interrupted => {}
-                    Err(e) => return ended(&e),
-                },
+                // The next iteration retries pending writes before any
+                // read, even when the previous read delivered a message.
+                Err(Error::Io(e)) if retryable(e.kind()) => {}
                 Err(e) => return ended(&e),
             }
         }
     }
 
-    /// Sends one message. A signal that interrupts the write leaves the
-    /// message queued in tungstenite for the next flush; a write that
-    /// blocks past [`WRITE_TIMEOUT`] ends the link.
-    fn send(socket: &mut Socket, bytes: Vec<u8>) -> Result<(), String> {
+    /// Sends one message; returns `Ok(true)` if an `EINTR` interrupted the
+    /// write and left bytes queued in tungstenite for a later flush. A write
+    /// that blocks past [`WRITE_TIMEOUT`] ends the link.
+    fn send<S: LinkIo>(socket: &mut S, bytes: Vec<u8>) -> Result<bool, String> {
         match socket.send(Message::Binary(bytes.into())) {
-            Ok(()) => Ok(()),
-            Err(Error::Io(e)) if e.kind() == ErrorKind::Interrupted => Ok(()),
+            Ok(()) => Ok(false),
+            Err(Error::Io(e)) if e.kind() == ErrorKind::Interrupted => Ok(true),
+            Err(e) => Err(ended(&e)),
+        }
+    }
+
+    /// Flushes queued writes; returns `Ok(true)` if an `EINTR` interrupted the
+    /// flush and left bytes pending for a later retry.
+    fn flush<S: LinkIo>(socket: &mut S) -> Result<bool, String> {
+        match socket.flush() {
+            Ok(()) => Ok(false),
+            Err(Error::Io(e)) if e.kind() == ErrorKind::Interrupted => Ok(true),
             Err(e) => Err(ended(&e)),
         }
     }
@@ -371,7 +499,10 @@ pub mod native {
         }
     }
 
-    fn close(socket: &mut Socket) -> String {
+    fn close<S: LinkIo>(socket: &mut S) -> String {
+        // Restore the short read timeout so draining the peer's close answer
+        // never waits for a backed-off idle interval.
+        let _ = socket.set_read_timeout(POLL);
         let _ = socket.close(Some(CloseFrame {
             code: CloseCode::Normal,
             reason: "left".into(),

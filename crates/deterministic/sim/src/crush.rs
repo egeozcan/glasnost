@@ -117,14 +117,17 @@ pub fn at_cell_centre(w: &mut World, id: ObjectId) {
     if crate::deathmatch::preparing(w) {
         return;
     }
-    let Some(o) = w.obj(id).cloned() else { return };
+    let Some((pos, layer, crush_slowdown)) = w.obj(id).map(|o| (o.pos, o.layer, o.crush_slowdown))
+    else {
+        return;
+    };
     let q = w.rules().quirks;
-    let c = o.pos.cell();
-    if !q.crush_slowdown_persists && o.crush_slowdown {
+    let c = pos.cell();
+    if !q.crush_slowdown_persists && crush_slowdown {
         // spec: S-0210 Edge cases (quirks.crush_slowdown_persists off: ends at a centre whose layer holds no other vehicle)
         let other = w
             .cells
-            .list(c, o.layer)
+            .list(c, layer)
             .iter()
             .any(|&x| x != id && w.obj(x).is_some_and(|ob| ob.kind == Kind::Vehicle));
         if !other && let Some(ob) = w.obj_mut(id) {
@@ -136,15 +139,24 @@ pub fn at_cell_centre(w: &mut World, id: ObjectId) {
     }
     crush_overlay(w, id, c);
     // spec: S-0210 claim 3 (every crushable object of the cell layer less than 128 leptons from the crusher)
-    let listed: Vec<ObjectId> = w.cells.list(c, o.layer).to_vec();
+    let cell_list = w.cells.list(c, layer);
+    if cell_list.is_empty() || (cell_list.len() == 1 && cell_list[0] == id) {
+        return;
+    }
+    let listed: Vec<ObjectId> = cell_list.to_vec();
     for x in listed {
         if x == id || w.obj(x).is_none() {
             continue;
         }
-        let Some(cr) = w.obj(id).cloned() else { return };
+        let Some((cr_pos, cr_kind, cr_type_index, cr_owner)) = w
+            .obj(id)
+            .map(|cr| (cr.pos, cr.kind, cr.type_index, cr.owner))
+        else {
+            return;
+        };
         let rp = w.reference_point(x);
-        let dx = i64::from(rp.x - cr.pos.x);
-        let dy = i64::from(rp.y - cr.pos.y);
+        let dx = i64::from(rp.x - cr_pos.x);
+        let dy = i64::from(rp.y - cr_pos.y);
         // spec: S-0210 F1 (Δx² + Δy² < 16384, exact integers)
         if dx * dx + dy * dy >= 16384 {
             continue;
@@ -152,43 +164,53 @@ pub fn at_cell_centre(w: &mut World, id: ObjectId) {
         if !occupancy::crushable_by(w, id, x) {
             continue;
         }
-        let r = w.rules_arc();
-        let ob = w.obj(x).cloned();
-        let Some(ob) = ob else { continue };
-        let thief = r
-            .unit(ob.kind, ob.type_index)
-            .is_some_and(|u| u.vehicle_thief);
-        let train = r.unit(cr.kind, cr.type_index).is_some_and(|u| u.train);
-        if thief && ob.dest == Some(Target::Object(id)) && !train {
+        let r = w.rules();
+        let Some((ob_kind, ob_type_index, ob_dest, ob_owner)) = w
+            .obj(x)
+            .map(|ob| (ob.kind, ob.type_index, ob.dest, ob.owner))
+        else {
+            continue;
+        };
+        let victim = r.unit(ob_kind, ob_type_index);
+        let thief = victim.is_some_and(|u| u.vehicle_thief);
+        let train = r.unit(cr_kind, cr_type_index).is_some_and(|u| u.train);
+        if thief && ob_dest == Some(Target::Object(id)) && !train {
             // spec: S-0210 claim 5 (the crusher is taken over instead: the thief disappears, the owner changes at once)
             crate::objects::remove(w, x);
             // spec: S-0309 r149 claim 32 (*A stolen vehicle*: first dropped as at the start of cloaking, claim 28, with claim 27's timer reset, S-0215 claim 10's revert and claim 27a's put-aside loss, unless the holder's house senses the vehicle's cell or the holder has the vehicle's owner before the change; the owner change follows in the same action)
             crate::cloak::machine::drop_attackers(w, id);
             // spec: S-0210 claim 5 and S-0414 claim 4 (a change of owner with every change-of-owner consumer, whatever its cause)
-            crate::mind::set_owner(w, id, ob.owner);
+            crate::mind::set_owner(w, id, ob_owner);
             // spec: S-0109 claim 22 (End with the owner: a vehicle taken over by a vehicle thief)
             crate::anims::owner_ended(w, id);
             continue;
         }
-        if ob.kind == Kind::Vehicle {
+        // A vehicle with neither list has no animation or list pick.
+        // Only a real pick needs a snapshot across the mutable effects call.
+        if ob_kind == Kind::Vehicle
+            && victim.is_some_and(|u| {
+                !u.combat.explosion.is_empty() || !u.combat.destroy_anim.is_empty()
+            })
+            && let Some(ob) = w.obj(x).cloned()
+        {
             // spec: S-0210 claim 4 (a crushed vehicle shows a killed vehicle's explosion and destruction animations, S-0312 claim 9's picks, whatever its sinking or death-frame properties; an infantry unit, building or aircraft shows none)
             // spec: S-0309 claim 27 and S-0210 claim 4 (its picks come before its holders' timer draws, which its removal takes)
             crate::combat::death::vehicle_animations(w, x, &ob);
         }
         // spec: S-0210 claim 4 (the kill is credited to the crusher, as for any kill: S-0414 claims 21 and 22 for the result screen's counts, S-0311 claims 7 to 10 for score and veterancy)
         crate::econ::stats::destruction(w, x, crate::econ::stats::Credit::Object(id));
-        crate::combat::veterancy::destruction_credited(w, x, Some(id), cr.owner);
+        crate::combat::veterancy::destruction_credited(w, x, Some(id), cr_owner);
         // spec: S-0210 claim 4 (removed on the same tick, no damage)
         crate::objects::remove(w, x);
         // spec: S-0210 claim 4 (the crushed type's crush sound plays at the crusher's position)
         w.effects.push(Effect::Sound {
             sound: Sound::Crush,
             of: Some(crate::econ::TypeRef {
-                kind: ob.kind,
-                index: ob.type_index,
+                kind: ob_kind,
+                index: ob_type_index,
             }),
             house: None,
-            pos: Some(cr.pos),
+            pos: Some(cr_pos),
         });
         // spec: S-0516 claim 11 (c) and S-0210 claim 4 (actually crushing an object, infantry or vehicle, starts the crusher's uncloak; a repeated cause while uncloaking plays no second sound)
         crate::cloak::machine::crushed(w, id);
@@ -197,14 +219,18 @@ pub fn at_cell_centre(w: &mut World, id: ObjectId) {
 
 /// Crushes a cell's overlay (S-0210 claim 8).
 fn crush_overlay(w: &mut World, id: ObjectId, c: CellXY) {
-    let r = w.rules_arc();
-    let Some(cell) = w.cells.cell(c).cloned() else {
+    let Some((overlay, overlay_data)) = w
+        .cells
+        .cell(c)
+        .map(|cell| (cell.overlay, cell.overlay_data))
+    else {
         return;
     };
-    if cell.overlay == NO_OVERLAY {
+    if overlay == NO_OVERLAY {
         return;
     }
-    let Some(ov) = r.overlays.get(usize::from(cell.overlay)).cloned() else {
+    let r = w.rules_arc();
+    let Some(ov) = r.overlays.get(usize::from(overlay)) else {
         return;
     };
     let all = w
@@ -221,10 +247,7 @@ fn crush_overlay(w: &mut World, id: ObjectId, c: CellXY) {
     }
     if let Some(pos) = w.obj(id).map(|o| o.pos) {
         // spec: S-0210 claim 8 (every crushed overlay plays its crush sound at the crusher)
-        w.effects.push(Effect::OverlayCrushed {
-            overlay: cell.overlay,
-            pos,
-        });
+        w.effects.push(Effect::OverlayCrushed { overlay, pos });
     }
     // spec: S-0516 claim 11 (c) and S-0210 claim 8 (crushing only an overlay or wall does not uncloak the crusher)
     if !ov.wall && r.quirks.crushable_overlay_stays {
@@ -232,7 +255,7 @@ fn crush_overlay(w: &mut World, id: ObjectId, c: CellXY) {
         return;
     }
     // spec: S-0210 claim 8 (stage s = ⌊v / 16⌋)
-    let stage = i32::from(cell.overlay_data) / 16;
+    let stage = i32::from(overlay_data) / 16;
     let d = ov.damage_levels;
     let hits = ov.wall && d > 2 && stage == d - 2; // spec: S-0210 claim 8 (a type with D > 2 at damage stage D − 2)
     remove_overlay(w, c);
@@ -242,7 +265,7 @@ fn crush_overlay(w: &mut World, id: ObjectId, c: CellXY) {
             let n = CellXY::new(c.x + dx, c.y + dy);
             let Some(nc) = w.cells.cell(n) else { continue };
             // spec: S-0210 claim 8 (an undamaged wall of the same type takes the hit)
-            if nc.overlay != cell.overlay || nc.overlay_data / 16 != 0 {
+            if nc.overlay != overlay || nc.overlay_data / 16 != 0 {
                 continue;
             }
             // spec: S-0210 F3 (S > 200: a ranged draw over 0 … S succeeds below 200; otherwise no draw)

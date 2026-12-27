@@ -9,8 +9,9 @@
 //! files into the simulation's [`TileCatalogue`] (the terrain code and slope
 //! code of every tile cell).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
+use glasnost_fmt::tmp::Tmp;
 use glasnost_ini::Document;
 use glasnost_ini::value;
 use glasnost_map::terrain::{
@@ -655,22 +656,135 @@ impl Catalogue {
     /// [`Catalogue::images`] and [`Catalogue::tile_catalogue`] through the
     /// game's search order (S-0005).
     pub async fn tile_catalogue_from(&self, vfs: &Vfs) -> (TileCatalogue, Vec<String>) {
+        let (cat, warnings, _) = self.tile_catalogue_from_inner(vfs, false).await;
+        (cat, warnings)
+    }
+
+    /// Like [`Catalogue::tile_catalogue_from`], also caching up to 8 MiB of
+    /// complete plain tile files with readable headers, keyed by upper-case
+    /// file name. The viewer reads uncached files from the VFS as needed.
+    pub async fn tile_catalogue_from_retaining(
+        &self,
+        vfs: &Vfs,
+    ) -> (TileCatalogue, Vec<String>, BTreeMap<Vec<u8>, Vec<u8>>) {
+        self.tile_catalogue_from_inner(vfs, true).await
+    }
+
+    async fn tile_catalogue_from_inner(
+        &self,
+        vfs: &Vfs,
+        retain: bool,
+    ) -> (TileCatalogue, Vec<String>, BTreeMap<Vec<u8>, Vec<u8>>) {
+        const MAX_RETAINED_TILE_BYTES: usize = 8 * 1024 * 1024;
         let images = self.images(&|n| vfs.resolve_bytes(n).is_some());
-        // design: perf (#578): each tile file is parsed as it is read and only
-        // its facts are kept, not every file's bytes until the end (and a
-        // copy of them per tile)
-        let mut infos: BTreeMap<Vec<u8>, Result<TileInfo, String>> = BTreeMap::new();
-        for name in images.iter().filter_map(|i| i.plain.as_ref()) {
-            if infos.contains_key(name) {
-                continue;
-            }
-            if let Some(r) = vfs.resolve_bytes(name)
-                && let Ok(b) = vfs.read_resolved(&r).await
+        let mut infos = BTreeMap::new();
+        let mut retained = BTreeMap::new();
+        let mut remaining = MAX_RETAINED_TILE_BYTES;
+        visit_tile_files(vfs, &images, |name, info, full| {
+            if retain
+                && info.is_ok()
+                && let Some(bytes) = full
+                && bytes.len() <= remaining
+                && let std::collections::btree_map::Entry::Vacant(slot) =
+                    retained.entry(name.to_ascii_uppercase())
             {
-                infos.insert(name.clone(), tile_info(&b));
+                remaining -= bytes.len();
+                slot.insert(bytes);
+            }
+            infos.insert(name, info);
+        })
+        .await;
+        let (catalogue, warnings) = self.tile_catalogue_of(&images, &|n| infos.get(n).cloned());
+        (catalogue, warnings, retained)
+    }
+}
+
+/// Parse only TMP headers, offering the caller complete files when available.
+/// A 72-byte probe covers a conventional one-cell file with its tile header
+/// immediately after the offset. Shared reads may span pixels between probes.
+/// Later headers and larger offset tables can require a full read.
+async fn visit_tile_files<'a>(
+    vfs: &Vfs,
+    images: &'a [TileImages],
+    mut visit: impl FnMut(&'a [u8], Result<TileInfo, String>, Option<Vec<u8>>),
+) {
+    const TMP_PREFIX_LEN: u64 =
+        (glasnost_fmt::tmp::FILE_HEADER_LEN + 4 + glasnost_fmt::tmp::TILE_HEADER_LEN) as u64;
+    const PREFIX_BATCH_COUNT: usize = 512;
+
+    let plain = images.iter().filter_map(|i| i.plain.as_deref());
+    let mut seen = BTreeSet::new();
+    let mut failed = BTreeSet::new();
+    let mut unique = plain
+        .clone()
+        .filter(|&name| seen.insert(name))
+        .filter_map(|name| Some((name, vfs.resolve_bytes(name)?)));
+    let mut need_full = Vec::new();
+    loop {
+        let (names, files): (Vec<_>, Vec<_>) = unique.by_ref().take(PREFIX_BATCH_COUNT).unzip();
+        if files.is_empty() {
+            break;
+        }
+        let prefixes = vfs.read_resolved_prefixes(&files, TMP_PREFIX_LEN).await;
+        for ((name, file), result) in names.into_iter().zip(files).zip(prefixes) {
+            match result {
+                Ok(bytes) => {
+                    let parsed = Tmp::parse(&bytes);
+                    // Only fetch more if the parser can make progress. In
+                    // particular, keep the exact truncation error for offsets
+                    // that already point beyond EOF.
+                    if let Err(glasnost_fmt::Error::Truncated { needed }) = parsed
+                        && needed <= file.len()
+                    {
+                        need_full.push((name, file));
+                        continue;
+                    }
+                    let info = parsed.map_err(|e| e.to_string()).and_then(tile_cells);
+                    visit(
+                        name,
+                        info,
+                        (bytes.len() as u64 == file.len()).then_some(bytes),
+                    );
+                }
+                // Retry a failed partial read against sources that require a full read.
+                Err(glasnost_vfs::MountError::Io(_)) if TMP_PREFIX_LEN < file.len() => {
+                    need_full.push((name, file));
+                }
+                Err(_) => {
+                    failed.insert(name);
+                }
             }
         }
-        self.tile_catalogue_of(&images, &|n| infos.get(n).cloned())
+        vfs.visit_resolved(need_full.drain(..), |name, result| {
+            if let Ok(bytes) = result {
+                visit(name, tile_info(&bytes), Some(bytes));
+            } else {
+                failed.insert(name);
+            }
+        })
+        .await;
+    }
+
+    if failed.is_empty() {
+        return;
+    }
+
+    // spec: S-0010 claims 2, 3, 6 and 7. Different tilesets may share a
+    // plain image. The first occurrence already had its read above. Retry
+    // later occurrences in declaration order, one file at a time, until a
+    // read succeeds. Even a parse error then applies to every occurrence.
+    for name in plain {
+        if failed.contains(name)
+            && !seen.remove(name)
+            && let Some(file) = vfs.resolve_bytes(name)
+            && let Ok(bytes) = vfs.read_resolved(&file).await
+        {
+            failed.remove(name);
+            visit(name, tile_info(&bytes), Some(bytes));
+            if failed.is_empty() {
+                break;
+            }
+        }
     }
 }
 
@@ -719,7 +833,10 @@ fn tile_anims(doc: &Document, set_name: &[u8], count: i32) -> Vec<Option<TileAni
 
 /// A tile's size and cells from its tile file.
 fn tile_info(bytes: &[u8]) -> Result<TileInfo, String> {
-    let tmp = glasnost_fmt::tmp::Tmp::parse(bytes).map_err(|e| e.to_string())?;
+    tile_cells(Tmp::parse(bytes).map_err(|e| e.to_string())?)
+}
+
+fn tile_cells(tmp: Tmp<'_>) -> Result<TileInfo, String> {
     let size = |v: u32| {
         u8::try_from(v).map_err(|_| format!("a template of {v} cells across is too large"))
     };
@@ -745,9 +862,16 @@ fn tile_info(bytes: &[u8]) -> Result<TileInfo, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use std::rc::Rc;
+
+    use glasnost_fmt::mix::{MixWriter, WriteLayout, id_hash};
     use glasnost_fmt::tmp::{TmpTile, TmpWriter, WriteTile};
     use glasnost_ini::Quirks;
+    use glasnost_vfs::source::MemSource;
+    use glasnost_vfs::{GameOptions, MountOptions, PickedFile};
+
+    use super::*;
+    use crate::test_support::{CountingSource, overlapping_mix};
 
     fn doc(text: &str) -> Document {
         Document::parse(text.as_bytes(), Quirks::default(), &mut Vec::new())
@@ -1203,5 +1327,217 @@ mod tests {
         assert_eq!(slope.len(), 1, "{warnings:?}");
         assert!(slope[0].starts_with("tile 0:"), "{}", slope[0]);
         assert!(slope[0].contains("21"), "{}", slope[0]);
+    }
+
+    fn tracked_mix(archive: Vec<u8>, reject_len: Option<usize>) -> (Vfs, Rc<CountingSource>) {
+        let src = Rc::new(CountingSource {
+            inner: MemSource(archive),
+            reject_len,
+            ..Default::default()
+        });
+        let mut vfs = Vfs::new(Default::default(), MountOptions::default());
+        pollster::block_on(vfs.mount_install(vec![PickedFile {
+            path: "ra2md.mix".into(),
+            source: src.clone(),
+        }]));
+        pollster::block_on(vfs.mount_startup(GameOptions::default()));
+        src.reset();
+        (vfs, src)
+    }
+
+    /// spec: S-0010 claims 2, 3, 6 and 7. Both tile numbers get the same
+    /// plain image's facts when the second occurrence recovers a failed read.
+    #[test]
+    fn duplicate_tile_retries_a_failed_full_read_in_both_catalogues() {
+        let cat = Catalogue::read(
+            &doc("[TileSet0000]\nTilesInSet=1\nFileName=t\n\
+                  [TileSet0001]\nTilesInSet=1\nFileName=t\n"),
+            Theater::Temperate,
+        );
+        let body = tmp(2, 1, &[Some((4, 1)), Some((5, 2))]);
+        let archive = overlapping_mix(&[id_hash("t01.tem")], &body);
+        let (vfs, src) = tracked_mix(archive, None);
+        let expected = vec![tile_info(&body).unwrap(); 2];
+
+        src.reject_once_len.set(Some(body.len()));
+        let (tiles, warnings) = pollster::block_on(cat.tile_catalogue_from(&vfs));
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(tiles.tiles, expected);
+        assert_eq!(src.rejected.get(), 1);
+        assert_eq!(*src.reads.borrow(), [72, body.len(), body.len()]);
+
+        src.reset();
+        src.reject_once_len.set(Some(body.len()));
+        let (retaining, warnings, retained) =
+            pollster::block_on(cat.tile_catalogue_from_retaining(&vfs));
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(retaining, tiles);
+        assert_eq!(src.rejected.get(), 1);
+        assert_eq!(*src.reads.borrow(), [72, body.len(), body.len()]);
+        assert_eq!(retained, BTreeMap::from([(b"T01.TEM".to_vec(), body)]));
+    }
+
+    /// spec: S-0010 claims 2, 3 and 7. A short file's probe is already
+    /// a full read. Only I/O failures warrant another occurrence's read.
+    #[test]
+    fn duplicate_tile_retries_are_bounded_and_stop_on_parse_error() {
+        let cat = Catalogue::read(
+            &doc("[TileSet0000]\nTilesInSet=1\nFileName=t\n\
+                  [TileSet0001]\nTilesInSet=1\nFileName=t\n\
+                  [TileSet0002]\nTilesInSet=1\nFileName=t\n"),
+            Theater::Temperate,
+        );
+        let body = b"bad tile";
+        let archive = overlapping_mix(&[id_hash("t01.tem")], body);
+        let (vfs, src) = tracked_mix(archive.clone(), None);
+        src.reject_once_len.set(Some(body.len()));
+        let (_, warnings) = pollster::block_on(cat.tile_catalogue_from(&vfs));
+        assert_eq!(warnings.len(), 3);
+        assert!(warnings.iter().all(|w| w.contains("cannot be read (")));
+        assert_eq!(*src.reads.borrow(), [body.len(); 2]);
+
+        let (vfs, src) = tracked_mix(archive, Some(body.len()));
+        let (_, warnings) = pollster::block_on(cat.tile_catalogue_from(&vfs));
+        assert_eq!(warnings.len(), 3);
+        assert!(warnings.iter().all(|w| w.contains("cannot be read;")));
+        assert_eq!(src.rejected.get(), 3);
+    }
+
+    /// spec: S-0005 claims 6 to 8, S-0010 claims 3 and 6. Each name has its
+    /// own tile even when one MIX range supplies all of the files.
+    #[test]
+    fn overlapping_tiles_bound_full_reads_and_retention() {
+        const MIB: usize = 1024 * 1024;
+        let cat = Catalogue::read(
+            &doc("[TileSet0000]\nTilesInSet=11\nFileName=t\n"),
+            Theater::Temperate,
+        );
+        let mut body = tmp(2, 1, &[Some((4, 1)), Some((5, 2))]);
+        body.resize(MIB, 0);
+        let ids: Vec<_> = (1..=11).map(|i| id_hash(&format!("t{i:02}.tem"))).collect();
+        let archive = overlapping_mix(&ids, &body);
+        let (vfs, src) = tracked_mix(archive, None);
+        let images = cat.images(&|n| vfs.resolve_bytes(n).is_some());
+
+        // Each group shares one source read. Count owned bytes consumed
+        // before the next read, including every copy of the shared range.
+        let mut consumed = BTreeMap::new();
+        pollster::block_on(visit_tile_files(&vfs, &images, |_, info, full| {
+            assert!(info.is_ok());
+            *consumed.entry(src.reads.borrow().len()).or_insert(0) += full.unwrap().len();
+        }));
+        assert_eq!(
+            consumed.into_values().collect::<Vec<_>>(),
+            [4 * MIB, 4 * MIB, 3 * MIB]
+        );
+
+        let (tiles, warnings, retained) =
+            pollster::block_on(cat.tile_catalogue_from_retaining(&vfs));
+        assert!(warnings.is_empty());
+        let expected = tile_info(&body).unwrap();
+        assert_eq!(tiles.tiles, vec![expected; 11]);
+        assert_eq!(retained.values().map(Vec::len).sum::<usize>(), 8 * MIB);
+        assert!(retained.values().all(|bytes| bytes == &body));
+        assert!(retained.contains_key(&b"T08.TEM"[..]));
+        assert!(!retained.contains_key(&b"T09.TEM"[..]));
+    }
+
+    /// spec: S-0010 claims 3, 6 and 7 (plain tile lookup, tile-cell terrain
+    /// and slope codes, unreadable tiles have no image and warn).
+    /// Probe conventional one-cell headers and retry incomplete headers
+    /// and I/O faults, preserving the full parser's cells and warnings.
+    #[test]
+    fn tile_catalogue_from_coalesces_prefixes_and_falls_back_for_multi_cell() {
+        // Large 60 x 30 diamond (900 B diamond + 900 B depth = 1,872 B for 1x1)
+        // so reading only 72 B for 1x1 tiles saves >95% of tile bytes.
+        let big_tile = |w: u32, h: u32, cells: &[Option<(u8, u8)>]| {
+            TmpWriter {
+                cells_x: w,
+                cells_y: h,
+                tile_width: 60,
+                tile_height: 30,
+                tiles: cells
+                    .iter()
+                    .map(|c| {
+                        c.map(|(t, r)| WriteTile {
+                            header: header(t, r),
+                            diamond: vec![7; 60 * 30 / 2],
+                            depth: Some(vec![1; 60 * 30 / 2]),
+                            extra: None,
+                        })
+                    })
+                    .collect(),
+            }
+            .write()
+        };
+
+        let d = doc("[General]\nClearTile=0\n\
+             [TileSet0000]\nTilesInSet=26\nFileName=t\n");
+        let cat = Catalogue::read(&d, Theater::Temperate);
+        let mut raw_files: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
+        // Twenty conventional one-cell files (37,440 B total).
+        for i in 1..=20u8 {
+            raw_files.insert(
+                format!("t{i:02}.tem").into_bytes(),
+                big_tile(1, 1, &[Some((i % 10, i % 5))]),
+            );
+        }
+        let multi = big_tile(2, 1, &[Some((4, 1)), Some((5, 2))]);
+        let multi_len = multi.len();
+        raw_files.insert(b"t21.tem".to_vec(), multi);
+        let short = b"corrupt-tile-header";
+        raw_files.insert(b"t22.tem".to_vec(), short.to_vec());
+        raw_files.insert(b"t23.tem".to_vec(), vec![0xFF; 8192]);
+
+        // The first cell can start later than byte 20, even for one cell.
+        let mut late = big_tile(1, 1, &[Some((11, 3))]);
+        late.splice(20..20, [0; 100]);
+        late[16..20].copy_from_slice(&120u32.to_le_bytes());
+        let late_len = late.len();
+        raw_files.insert(b"t24.tem".to_vec(), late);
+
+        // A pointer past EOF cannot progress. A partially present cell can,
+        // and must report the same final truncation as a full parse.
+        let mut past_eof = tmp(1, 1, &[Some((2, 1))]);
+        past_eof.resize(8192, 0);
+        past_eof[16..20].copy_from_slice(&9000u32.to_le_bytes());
+        raw_files.insert(b"t25.tem".to_vec(), past_eof);
+        let mut partial = tmp(1, 1, &[Some((3, 2))]);
+        partial[16..20].copy_from_slice(&64u32.to_le_bytes());
+        let partial_len = partial.len();
+        raw_files.insert(b"t26.tem".to_vec(), partial);
+
+        let archive = MixWriter {
+            layout: WriteLayout::Plain,
+            files: raw_files
+                .iter()
+                .map(|(n, b)| (id_hash(std::str::from_utf8(n).unwrap()), b.clone()))
+                .collect(),
+        }
+        .write();
+        let (vfs, src) = tracked_mix(archive.clone(), None);
+        let (got, got_warnings, retained) =
+            pollster::block_on(cat.tile_catalogue_from_retaining(&vfs));
+        // Neither the invalid size nor the impossible offset needs a reread.
+        assert_eq!(
+            src.bytes(),
+            25 * 72 + short.len() + multi_len + late_len + partial_len
+        );
+        assert_eq!(retained.len(), 2);
+        assert!(retained.contains_key(&b"T21.TEM"[..]));
+        assert_eq!(retained[&b"T24.TEM"[..]], raw_files[&b"t24.tem"[..]]);
+
+        let images = cat.images(&|n| raw_files.contains_key(&n.to_ascii_lowercase()));
+        let (want, want_warnings) = cat.tile_catalogue(&images, &|n| {
+            raw_files.get(&n.to_ascii_lowercase()).cloned()
+        });
+        assert_eq!(got, want);
+        assert_eq!(got_warnings, want_warnings);
+
+        // Fault injection: rejecting 72-byte reads still succeeds via full-file fallback.
+        let (vfs_fault, _) = tracked_mix(archive, Some(72));
+        let (fault_cat, fault_warnings) = pollster::block_on(cat.tile_catalogue_from(&vfs_fault));
+        assert_eq!(fault_cat, want);
+        assert_eq!(fault_warnings, want_warnings);
     }
 }

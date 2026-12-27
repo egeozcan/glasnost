@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use glasnost_map::CellXY;
 use glasnost_sim::cloak::view;
-use glasnost_sim::econ::{placement, shroud};
+use glasnost_sim::econ::shroud;
 use glasnost_sim::rules::Kind;
 use glasnost_sim::world::{HouseId, Object, ObjectId, Target, World};
 
@@ -13,8 +13,8 @@ use glasnost_sim::world::{HouseId, Object, ObjectId, Target, World};
 pub(crate) struct Sight {
     pub house: HouseId,
     // None for the ordinary skirmish view (exploration is enough).
-    // The session and live drawing share a single bitmap.
-    active: Option<Arc<[bool]>>,
+    // The session and live drawing share a single bitpacked bitmap.
+    active: Option<Arc<[u64]>>,
 }
 
 impl Sight {
@@ -24,8 +24,16 @@ impl Sight {
         // Our overlay uses only the sight actually held by objects (all
         // houses sharing it included), plus a live satellite.
         let active = fog.then(|| {
+            let n = w.cells.grid.len();
+            let words = n.div_ceil(64);
             let all = shroud::spy_satellite_active(w, house) || w.dummy_house(Some(house));
-            let mut cells = vec![all; w.cells.grid.len()];
+            let mut bits = vec![if all { u64::MAX } else { 0 }; words];
+            if all
+                && (n & 63) != 0
+                && let Some(last) = bits.last_mut()
+            {
+                *last = (1u64 << (n & 63)) - 1;
+            }
             if !all {
                 for sight in w
                     .objects
@@ -34,13 +42,14 @@ impl Sight {
                     .filter(|s| s.houses.contains(&house))
                 {
                     for &index in &sight.cells {
-                        if let Some(bit) = cells.get_mut(index as usize) {
-                            *bit = true;
+                        let idx = index as usize;
+                        if idx < n {
+                            bits[idx >> 6] |= 1u64 << (idx & 63);
                         }
                     }
                 }
             }
-            Arc::from(cells)
+            Arc::<[u64]>::from(bits)
         });
         Self { house, active }
     }
@@ -49,42 +58,69 @@ impl Sight {
         self.active.is_some()
     }
 
+    /// Shared handle to the bitpacked active-sight bitmap, for pointer-equality
+    /// caching across stationary frames.
+    pub fn active_arc(&self) -> Option<&Arc<[u64]>> {
+        self.active.as_ref()
+    }
+
     pub fn explored(&self, w: &World, c: CellXY) -> bool {
         shroud::explored(w, self.house, c)
     }
 
-    pub fn clear(&self, w: &World, c: CellXY) -> bool {
-        self.explored(w, c)
-            && self.active.as_ref().is_none_or(|a| {
-                w.cells
-                    .idx(c)
-                    .and_then(|i| a.get(i))
-                    .copied()
-                    .unwrap_or(false)
+    /// Whether `c` is currently under live sight (ignoring exploration).
+    /// Always `true` when fog is off.
+    pub fn active_cell(&self, w: &World, c: CellXY) -> bool {
+        self.active.as_ref().is_none_or(|bits| {
+            w.cells.idx(c).is_some_and(|i| {
+                bits.get(i >> 6)
+                    .is_some_and(|&word| (word >> (i & 63)) & 1 != 0)
             })
+        })
     }
 
-    /// Keep a player's friendly forces and use the AI's own exploration,
-    /// footprint and detection checks. Under live fog an enemy also needs
-    /// active coverage of at least one of its cells.
+    pub fn clear(&self, w: &World, c: CellXY) -> bool {
+        self.explored(w, c) && self.active_cell(w, c)
+    }
+
+    /// Like `glasnost_ai::in_view`, with active sight required under fog.
+    /// Walk a building's foundation once without allocating a cell list
+    /// for exploration and then another for live sight.
     fn known(&self, w: &World, o: &Object) -> bool {
-        if !glasnost_ai::in_view(w, self.house, o.id) {
+        if !o.on_map {
             return false;
         }
-        if !self.fog()
-            || o.owner.is_some_and(|h| {
-                h == self.house || w.houses[usize::from(self.house.0)].allied_with(h)
-            })
+        if o.owner
+            .is_some_and(|h| h == self.house || w.houses[usize::from(self.house.0)].allied_with(h))
         {
             return true;
         }
+        // spec: S-0516 Terms and claim 28 (hidden unless sensed)
+        self.any_cell_clear(w, o) && !glasnost_sim::cloak::hidden_from(w, o.id, Some(self.house))
+    }
+
+    fn any_cell_clear(&self, w: &World, o: &Object) -> bool {
         let c = o.pos.cell();
-        // spec: S-0406 claim 2 (building foundations)
-        self.clear(w, c)
-            || (o.kind == Kind::Building
-                && placement::foundation_cells(w, o.type_index, c)
-                    .into_iter()
-                    .any(|at| self.clear(w, at)))
+        // The AI also checks the position itself for a zero-size foundation.
+        if self.clear(w, c) {
+            return true;
+        }
+        if o.kind != Kind::Building {
+            return false;
+        }
+        let Some(b) = w.rules().buildings.get(o.type_index as usize) else {
+            return false;
+        };
+        // spec: S-0406 claim 2 (the 8-cell foundation omits (2, 1))
+        let (width, height) = b.foundation;
+        let refinery = b.raw.foundation_refinery.unwrap_or(false);
+        (0..height).any(|dy| {
+            (0..width).any(|dx| {
+                (dx, dy) != (0, 0)
+                    && !(refinery && (dx, dy) == (2, 1))
+                    && self.clear(w, CellXY::new(c.x + dx, c.y + dy))
+            })
+        })
     }
 
     pub fn body(&self, w: &World, o: &Object) -> bool {
@@ -212,5 +248,87 @@ mod tests {
         assert!(!s.inspect(&w, id));
         assert!(!s.visible(&w, id));
         assert_eq!(view::radar_house(&w, id, Some(h)), Some(HouseId(2)));
+    }
+
+    // spec: S-0406 claim 2, S-0409 claims 2 and 19, S-0516 claim 28.
+    // Compare the allocation-free walk with the original AI and placement
+    // queries for every offset, including the missing refinery cell.
+    #[test]
+    fn building_sight_matches_the_placement_footprint() {
+        use glasnost_sim::econ::placement;
+        let house = HouseId(0);
+        let origin = testkit::mid(24, 0, 0);
+        for (size, refinery) in [([3, 3], false), ([3, 3], true), ([0, 0], false)] {
+            let mut rules = testkit::combat_ruleset();
+            let b = rules.sim.buildings.get_mut("TOWER").unwrap();
+            b.foundation = Some(size);
+            b.foundation_refinery = Some(refinery);
+            let mut w = testkit::game_with(&rules, 24, 3);
+            let id = testkit::spawn(&mut w, Kind::Building, "TOWER", 1, origin, 0);
+            let ty = w.obj(id).unwrap().type_index;
+            let cells = placement::foundation_cells(&w, ty, origin);
+            shroud::area_reveal(&mut w, house, Pos::centre(origin, 0), 5);
+            for dy in 0..3 {
+                for dx in 0..3 {
+                    let at = CellXY::new(origin.x + dx, origin.y + dy);
+                    let i = w.cells.idx(at).unwrap();
+                    w.obj_mut(id).unwrap().econ.sight.sight = Some(shroud::Applied {
+                        owner: Some(house),
+                        houses: vec![house],
+                        cells: vec![i as u32],
+                    });
+                    let sight = Sight::new(&w, house, true);
+                    let expected = glasnost_ai::in_view(&w, house, id)
+                        && (sight.clear(&w, origin) || cells.iter().any(|&c| sight.clear(&w, c)));
+                    assert_eq!(
+                        sight.visible(&w, id),
+                        expected,
+                        "{size:?} {refinery} {at:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    // spec: S-0409 claims 2 and 15. Shared sight crosses a packed
+    // word boundary. Satellite and dummy sight fill only the grid bits.
+    #[test]
+    fn bitpacked_active_tracks_word_boundaries_and_satellite() {
+        let mut w = testkit::game_with(&testkit::ruleset(), 41, 3);
+        let h = HouseId(0);
+        let c0 = CellXY::new(29, 41);
+        let c1 = CellXY::new(30, 41);
+        let c2 = CellXY::new(31, 41);
+        let i0 = w.cells.idx(c0).unwrap();
+        let i1 = w.cells.idx(c1).unwrap();
+        assert_eq!(i0 % 64, 63);
+        assert_eq!(i1, i0 + 1);
+        assert_eq!(i1 % 64, 0);
+        let id = testkit::spawn(&mut w, Kind::Vehicle, "CART", 1, c0, 0);
+        w.obj_mut(id).unwrap().econ.sight.sight = Some(shroud::Applied {
+            owner: Some(HouseId(1)),
+            houses: vec![h],
+            cells: vec![i0 as u32, i1 as u32],
+        });
+        let sight = Sight::new(&w, h, true);
+        assert!(sight.active_cell(&w, c0));
+        assert!(sight.active_cell(&w, c1));
+        assert!(!sight.active_cell(&w, c2));
+        let bits = sight.active_arc().unwrap();
+        assert_eq!(bits[i0 / 64], 1 << 63);
+        assert_eq!(bits[i1 / 64], 1);
+        let n = w.cells.grid.len();
+        assert_eq!(bits.len(), n.div_ceil(64));
+        assert_ne!(n % 64, 0);
+        for satellite in [true, false] {
+            w.econ.shroud.houses[0].as_mut().unwrap().spy_sat = satellite;
+            w.houses[0].econ.setup.dummy = !satellite;
+            let sight = Sight::new(&w, h, true);
+            assert!(sight.active_cell(&w, c2));
+            let (last, rest) = sight.active_arc().unwrap().split_last().unwrap();
+            assert_eq!(rest.len(), n / 64);
+            assert!(rest.iter().all(|&word| word == u64::MAX));
+            assert_eq!(*last, (1 << (n % 64)) - 1);
+        }
     }
 }

@@ -68,6 +68,21 @@ opt-level = 3
 lto = "thin"
 codegen-units = 1
 
+[profile.wasm-release]
+# Release profile for the web and hosted-site wasm bundles: optimise for size
+# overall with full LTO and stripped symbols, while keeping hot simulation and
+# rendering loops at opt-level 3.
+inherits = "release"
+opt-level = "s"
+lto = "fat"
+strip = "symbols"
+
+[profile.wasm-release.package.glasnost-sim]
+opt-level = 3
+
+[profile.wasm-release.package.glasnost-render]
+opt-level = 3
+
 [profile.dev]
 # Line tables keep backtraces and panics readable; full debug info made every test binary about
 # 470 MB, and the link writes of a workspace build stalled the disk.

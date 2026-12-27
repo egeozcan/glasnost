@@ -164,6 +164,55 @@ fn streamed_members_play_every_sample_and_change_on_the_end_pass() {
     assert_eq!(rng.taken(), 0);
 }
 
+// spec: S-0703 claims 8 and 10 (a mono file streamed through `TrackStream`
+// mixes bit-for-bit identically to a whole-file `MusicVoice::new` across chunk
+// refills, `read_head` compactions and resampling).
+#[test]
+fn streamed_mono_track_compaction_and_resampling_matches_whole_file_mix() {
+    let src_rate = 22_050;
+    let out_rate = 48_000;
+    let wav = Pcm::synthetic_tone(src_rate, 1, 45_007, 40, 14_000, 17).to_wav();
+    assert!(wav.len() > HEAD_LEN as usize);
+    let fixture = Fixture::new("mono-stream-compact", &wav);
+    let install = fixture.install(false);
+    assert!(matches!(install.files.clone().open(0), Load::Stream(..)));
+
+    let mut m = install.player();
+    m.start_game(&[], None, None);
+    let mut rng = Rng::new(1);
+    let mut streamed = m.update(0, &mut rng, true, out_rate).unwrap().unwrap();
+
+    let info = crate::music::playable(&wav, wav.len()).unwrap();
+    let mut whole = crate::music::MusicVoice::new(info, Arc::new(wav), out_rate);
+
+    let gain = crate::music::music_gain(crate::catalog::FULL * 3 / 4);
+    let chunk_frames = [337usize, 521, 919, 137];
+    let mut step_idx = 0;
+    let mut total_out_frames = 0usize;
+    let mut non_zero = false;
+    while !streamed.finished() || !whole.finished() {
+        let n = chunk_frames[step_idx % chunk_frames.len()];
+        step_idx += 1;
+        let mut got = vec![0i64; n * 2];
+        let mut want = vec![0i64; n * 2];
+        streamed.mix(&mut got, gain);
+        whole.mix(&mut want, gain);
+        assert_eq!(got, want, "mismatch on chunk {step_idx} (frames={n})");
+        non_zero |= got.iter().any(|&s| s != 0);
+        total_out_frames += n;
+        assert!(
+            total_out_frames < 200_000,
+            "voice did not finish in expected output frame bound"
+        );
+    }
+    assert!(non_zero);
+    assert!(streamed.finished());
+    assert!(streamed.played_out());
+    assert!(whole.finished());
+    assert!(whole.played_out());
+    assert!(total_out_frames >= 97_900);
+}
+
 // spec: S-0703 claims 4, 8, 8a and 10 (a missing tail fails the start
 // even if the header is readable. A later pick can succeed again).
 #[test]

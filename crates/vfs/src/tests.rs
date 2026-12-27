@@ -604,3 +604,437 @@ fn probe_matches_writer_output() {
     assert!(!may_be_mix(&[0, 0, 0, 0x40], 100));
     assert!(!may_be_mix(&[], 0));
 }
+
+#[test]
+fn coalesced_batch_and_prefix_reads_preserve_order_and_isolate_errors() {
+    let mut entries_a: Vec<(String, Vec<u8>)> = (0..80)
+        .map(|i| {
+            let len = if i == 5 { 0 } else { 32 + (i * 37) % 200 };
+            (format!("a{i:02}.dat"), vec![(i as u8).wrapping_add(1); len])
+        })
+        .collect();
+    // Large file that exceeds BATCH_WINDOW so it must be read individually.
+    entries_a.push(("huge.dat".into(), vec![0xAB; (BATCH_WINDOW as usize) + 64]));
+    let a_refs: Vec<(&str, Vec<u8>)> = entries_a
+        .iter()
+        .map(|(n, d)| (n.as_str(), d.clone()))
+        .collect();
+    let archive_a = mix(WriteLayout::Plain, &a_refs);
+    let archive_b = mix(
+        WriteLayout::Plain,
+        &[
+            ("b0.dat", b"hello-from-b0".to_vec()),
+            ("b1.dat", b"hello-from-b1-longer".to_vec()),
+        ],
+    );
+
+    let src_a = Rc::new(Counting {
+        inner: MemSource(archive_a.clone()),
+        reads: RefCell::default(),
+    });
+    let src_b = Rc::new(Counting {
+        inner: MemSource(archive_b),
+        reads: RefCell::default(),
+    });
+    let mut vfs = Vfs::new(synthetic_keys(), MountOptions::default());
+    pollster::block_on(vfs.mount_install(vec![
+        PickedFile {
+            path: "ra2md.mix".into(),
+            source: src_a.clone(),
+        },
+        PickedFile {
+            path: "conquer.mix".into(),
+            source: src_b.clone(),
+        },
+        PickedFile {
+            path: "loose.dat".into(),
+            source: Rc::new(MemSource(b"loose-payload".to_vec())),
+        },
+    ]));
+    pollster::block_on(vfs.mount_startup(GameOptions {
+        mod_layer: true,
+        ..Default::default()
+    }));
+
+    // Build an unsorted request list mixing both archives, duplicates, an
+    // empty entry, the oversized entry, and an invalid FileRef.
+    let mut file_refs = Vec::new();
+    for i in (0..80).rev() {
+        file_refs.push(vfs.find(&format!("a{i:02}.dat")).unwrap());
+    }
+    file_refs.push(vfs.find("a00.dat").unwrap());
+    file_refs.push(vfs.find("b1.dat").unwrap());
+    file_refs.push(vfs.find("b0.dat").unwrap());
+    file_refs.push(vfs.find("huge.dat").unwrap());
+    let bad_ref = FileRef {
+        archive: ArchiveId(999),
+        entry: file_refs[0].entry,
+    };
+    file_refs.push(bad_ref);
+
+    src_a.reads.borrow_mut().clear();
+    src_b.reads.borrow_mut().clear();
+    let prefixes = pollster::block_on(vfs.read_prefixes(&file_refs, 16));
+    let prefix_reads = src_a.reads.borrow().len() + src_b.reads.borrow().len();
+    assert!(
+        prefix_reads < 10,
+        "expected coalesced prefix reads, got {prefix_reads}"
+    );
+    assert_eq!(prefixes.len(), file_refs.len());
+    for (f, got) in file_refs.iter().zip(&prefixes) {
+        let want = pollster::block_on(vfs.read_prefix(f, 16));
+        assert_eq!(got.as_ref().ok(), want.as_ref().ok());
+    }
+    assert!(prefixes.last().unwrap().is_err());
+
+    src_a.reads.borrow_mut().clear();
+    src_b.reads.borrow_mut().clear();
+    let full = pollster::block_on(vfs.read_batch(&file_refs));
+    let full_reads = src_a.reads.borrow().len() + src_b.reads.borrow().len();
+    assert!(
+        full_reads < 10,
+        "expected coalesced batch reads, got {full_reads}"
+    );
+    for (f, got) in file_refs.iter().zip(&full) {
+        let want = pollster::block_on(vfs.read(f));
+        assert_eq!(got.as_ref().ok(), want.as_ref().ok());
+    }
+
+    // Resolved batch mixing archive members and loose files.
+    let resolved = vec![
+        vfs.resolve("loose.dat").unwrap(),
+        vfs.resolve("a10.dat").unwrap(),
+        vfs.resolve("a02.dat").unwrap(),
+        vfs.resolve("b0.dat").unwrap(),
+        vfs.resolve("a05.dat").unwrap(),
+        Resolved::Member(bad_ref),
+    ];
+    src_a.reads.borrow_mut().clear();
+    let got_res = pollster::block_on(vfs.read_resolved_batch(&resolved));
+    assert_eq!(
+        src_a.reads.borrow().len(),
+        1,
+        "three members in ra2md.mix coalesce into one read"
+    );
+    for (r, got) in resolved.iter().zip(&got_res) {
+        let want = pollster::block_on(vfs.read_resolved(r));
+        assert_eq!(got.as_ref().ok(), want.as_ref().ok());
+    }
+
+    let got_res_prefix = pollster::block_on(vfs.read_resolved_prefixes(&resolved, 5));
+    for (r, got) in resolved.iter().zip(&got_res_prefix) {
+        let want = pollster::block_on(vfs.read_resolved_prefix(r, 5));
+        assert_eq!(got.as_ref().ok(), want.as_ref().ok());
+    }
+
+    // Shared window failure falls back cleanly to per-entry reads.
+    let refusing = Rc::new(ProbeReads {
+        inner: MemSource(archive_a),
+        reads: Cell::new(0),
+        refused: Cell::new(0),
+        allowed: Some(4096),
+    });
+    let mut vfs2 = Vfs::new(synthetic_keys(), MountOptions::default());
+    pollster::block_on(vfs2.mount_top("ra2md.mix", refusing.clone())).unwrap();
+    let aid = ArchiveId(0);
+    let small_refs: Vec<FileRef> = vfs2.archive(aid).unwrap().index.entries[..20]
+        .iter()
+        .map(|&entry| FileRef {
+            archive: aid,
+            entry,
+        })
+        .collect();
+    refusing.refused.set(0);
+    let fallback = pollster::block_on(vfs2.read_prefixes(&small_refs, PROBE_LEN));
+    assert!(
+        refusing.refused.get() > 0,
+        "shared window should be refused"
+    );
+    for (f, got) in small_refs.iter().zip(&fallback) {
+        assert_eq!(
+            got.as_ref().unwrap(),
+            &pollster::block_on(vfs2.read_prefix(f, PROBE_LEN)).unwrap()
+        );
+    }
+}
+
+#[test]
+fn prefix_and_batch_policies_bound_transferred_bytes_across_layouts() {
+    let measure = |files: Vec<(String, Vec<u8>)>, max: u64| -> (usize, usize) {
+        let refs: Vec<(&str, Vec<u8>)> =
+            files.iter().map(|(n, d)| (n.as_str(), d.clone())).collect();
+        let archive = mix(WriteLayout::Plain, &refs);
+        let src = Rc::new(Counting {
+            inner: MemSource(archive),
+            reads: RefCell::default(),
+        });
+        let mut vfs = Vfs::new(synthetic_keys(), MountOptions::default());
+        pollster::block_on(vfs.mount_top("top.mix", src.clone())).unwrap();
+        let aid = ArchiveId(0);
+        let file_refs: Vec<FileRef> = vfs
+            .archive(aid)
+            .unwrap()
+            .index
+            .entries
+            .iter()
+            .map(|&entry| FileRef {
+                archive: aid,
+                entry,
+            })
+            .collect();
+        src.reads.borrow_mut().clear();
+        let got = pollster::block_on(vfs.read_prefixes(&file_refs, max));
+        assert_eq!(got.len(), file_refs.len());
+        for (f, r) in file_refs.iter().zip(&got) {
+            assert_eq!(
+                r.as_ref().unwrap().len(),
+                (f.entry.size as u64).min(max) as usize
+            );
+        }
+        let reads = src.reads.borrow();
+        (reads.len(), reads.iter().map(|&(_, l)| l).sum())
+    };
+
+    // Sparse large entries (16 x 16 KiB) with 16-byte probes: must NOT bridge
+    // the 16 KiB payloads (256 B transferred, not 245 KiB).
+    let sparse_bin: Vec<_> = (0..16)
+        .map(|i| (format!("big{i:02}.bin"), vec![0u8; 16 * 1024]))
+        .collect();
+    let (reads, bytes) = measure(sparse_bin, 16);
+    assert_eq!(reads, 16);
+    assert_eq!(bytes, 16 * 16);
+
+    // Medium entries (100 x 1,872 B tiles) with 72-byte probes: must NOT read
+    // the 1,800 B pixel bodies between headers (>95% byte savings).
+    let tiles: Vec<_> = (0..100)
+        .map(|i| (format!("t{i:03}.tem"), vec![7u8; 1872]))
+        .collect();
+    let (reads, bytes) = measure(tiles, 72);
+    assert_eq!(reads, 100);
+    assert_eq!(bytes, 100 * 72);
+
+    // Both tiny files and the free pack's common 972-byte entries fit
+    // within the per-entry cost of the old 1 KiB sniff.
+    for len in [128, 972] {
+        let dense: Vec<_> = (0..100)
+            .map(|i| (format!("s{i:03}.dat"), vec![i as u8; len]))
+            .collect();
+        let (reads, bytes) = measure(dense, 16);
+        assert_eq!(reads, 1);
+        assert_eq!(bytes, 99 * len + 16);
+    }
+
+    // Mixed layout: dense cluster of small entries + large entries.
+    let mut mixed: Vec<_> = (0..40)
+        .map(|i| (format!("m_small{i:02}.dat"), vec![1u8; 96]))
+        .collect();
+    for i in 0..8 {
+        mixed.push((format!("m_big{i:02}.bin"), vec![2u8; 20 * 1024]));
+    }
+    let (reads, bytes) = measure(mixed, 16);
+    assert!(reads < 25, "small entries should coalesce, got {reads}");
+    assert!(
+        bytes < 12 * 1024,
+        "large payloads must not be read, got {bytes}"
+    );
+}
+
+#[test]
+fn large_prefixes_and_whole_files_limit_gap_bytes_and_window_sizes() {
+    let src = Rc::new(Counting {
+        inner: MemSource(plain(&[("body", vec![7; 2 << 20])])),
+        reads: RefCell::default(),
+    });
+    let mut vfs = Vfs::default();
+    let (archive, _) = pollster::block_on(vfs.mount_top("a.mix", src.clone())).unwrap();
+    let member = |offset, size| {
+        Resolved::Member(FileRef {
+            archive,
+            entry: MixEntry {
+                id: 1,
+                offset,
+                size,
+            },
+        })
+    };
+    let measure = |items: &[Resolved], max: Option<u64>| {
+        src.reads.borrow_mut().clear();
+        let results = match max {
+            Some(bytes) => pollster::block_on(vfs.read_resolved_prefixes(items, bytes)),
+            None => pollster::block_on(vfs.read_resolved_batch(items)),
+        };
+        for (r, item) in results.into_iter().zip(items) {
+            assert_eq!(
+                r.unwrap().len() as u64,
+                item.len().min(max.unwrap_or(u64::MAX))
+            );
+        }
+        let reads = src.reads.borrow();
+        let limit = if max.is_some() {
+            PREFIX_WINDOW
+        } else {
+            BATCH_WINDOW
+        };
+        assert!(reads.iter().all(|&(_, len)| len as u64 <= limit));
+        (
+            reads.len(),
+            reads.iter().map(|&(_, len)| len).sum::<usize>(),
+        )
+    };
+
+    // The full batch splits at 1 MiB. The same files' 4 KiB probes
+    // skip all 60 KiB gaps. A mixed layout joins just the two clusters.
+    let adjacent: Vec<_> = (0..32).map(|i| member(i << 16, 1 << 16)).collect();
+    assert_eq!(measure(&adjacent, None), (2, 2 << 20));
+    assert_eq!(measure(&adjacent, Some(4096)), (32, 32 * 4096));
+    let mixed = [0, 8, 16, 160, 168].map(|i| member(i * 1024, 4096));
+    assert_eq!(measure(&mixed, None), (2, 32 * 1024));
+    assert_eq!(measure(&mixed, Some(4096)), (2, 32 * 1024));
+    let sparse = [0, 32, 64].map(|i| member(i * 1024, 1024));
+    assert_eq!(measure(&sparse, None), (3, 3072));
+}
+
+#[test]
+fn visitor_charges_each_owned_result_even_when_ranges_overlap() {
+    let src = Rc::new(Counting {
+        inner: MemSource(vec![1; 5 << 20]),
+        reads: RefCell::default(),
+    });
+    let mut vfs = Vfs::default();
+    let source = vfs.push_source("shared", src.clone());
+    let sizes = [1, 1, 1, 1, 1, 5, 1, 1];
+    let items = sizes.into_iter().enumerate().map(|(i, mib)| {
+        (
+            i,
+            Resolved::Loose {
+                name: i.to_string(),
+                source,
+                len: mib << 20,
+            },
+        )
+    });
+    let mut visited = Vec::new();
+    pollster::block_on(vfs.visit_resolved(items, |i, result| {
+        assert_eq!(result.unwrap().len() as u64, sizes[i] << 20);
+        visited.push((i, src.reads.borrow().len()));
+    }));
+    // The five-MiB item exceeds the budget. It is read and consumed alone.
+    assert_eq!(
+        visited,
+        [
+            (0, 1),
+            (1, 1),
+            (2, 1),
+            (3, 1),
+            (4, 2),
+            (5, 3),
+            (6, 4),
+            (7, 4)
+        ]
+    );
+}
+
+#[test]
+fn resolved_ranges_adaptive_prefixes_and_isize_max_guard() {
+    // 1. Adaptive prefix + sub-range reads on contiguous 4,808 B entries.
+    let entries: Vec<(String, Vec<u8>)> = (0..20)
+        .map(|i| {
+            let mut b = vec![i as u8; 4808];
+            b[0] = 0xAA;
+            b[4807] = 0x55;
+            (format!("s{i:02}.shp"), b)
+        })
+        .collect();
+    let refs: Vec<(&str, Vec<u8>)> = entries
+        .iter()
+        .map(|(n, d)| (n.as_str(), d.clone()))
+        .collect();
+    let archive = mix(WriteLayout::Plain, &refs);
+    let src = Rc::new(Counting {
+        inner: MemSource(archive),
+        reads: RefCell::default(),
+    });
+    let mut vfs = Vfs::new(synthetic_keys(), MountOptions::default());
+    pollster::block_on(vfs.mount_install(vec![PickedFile {
+        path: "ra2md.mix".into(),
+        source: src.clone(),
+    }]));
+    pollster::block_on(vfs.mount_startup(GameOptions::default()));
+
+    let items: Vec<Resolved> = (0..20)
+        .map(|i| vfs.resolve(&format!("s{i:02}.shp")).unwrap())
+        .collect();
+    src.reads.borrow_mut().clear();
+    let adapted =
+        pollster::block_on(vfs.read_resolved_prefixes_adaptive(&items, 4096, |_, _, _| Some(4808)));
+    // All 20 contiguous 4,808 B entries fit in one 256 KiB window; 19 get all
+    // 4,808 B directly from that window, and only the last entry at the window
+    // end needs its 712 B tail.
+    assert_eq!(src.reads.borrow().len(), 1);
+    let mut tails = Vec::new();
+    for (idx, got) in adapted.iter().enumerate() {
+        let bytes = got.as_ref().unwrap();
+        if bytes.len() < 4808 {
+            tails.push((
+                idx,
+                ResolvedRange {
+                    file: items[idx].clone(),
+                    offset: bytes.len() as u64,
+                    len: (4808 - bytes.len()) as u64,
+                },
+            ));
+        }
+    }
+    assert!(tails.len() <= 1, "at most the final entry needs a tail");
+    let ranges: Vec<ResolvedRange> = tails.iter().map(|(_, r)| r.clone()).collect();
+    let tail_bytes = pollster::block_on(vfs.read_resolved_ranges(&ranges));
+    for ((idx, _), tail) in tails.into_iter().zip(tail_bytes) {
+        let mut full = adapted[idx].as_ref().unwrap().clone();
+        full.extend_from_slice(&tail.unwrap());
+        assert_eq!(full.len(), 4808);
+        assert_eq!(full[0], 0xAA);
+        assert_eq!(full[4807], 0x55);
+    }
+
+    // 2. Oversized length > isize::MAX is rejected before touching the source.
+    struct GiantSource {
+        len: u64,
+        called: Cell<bool>,
+    }
+    impl ByteSource for GiantSource {
+        fn len(&self) -> u64 {
+            self.len
+        }
+        fn read_at(&self, _offset: u64, _len: usize) -> ReadFuture<'_> {
+            self.called.set(true);
+            Box::pin(std::future::ready(Err(io::Error::other(
+                "must not be called",
+            ))))
+        }
+    }
+    let giant = Rc::new(GiantSource {
+        len: (isize::MAX as u64).saturating_add(1),
+        called: Cell::new(false),
+    });
+    let mut vfs_giant = Vfs::new(synthetic_keys(), MountOptions::default());
+    pollster::block_on(vfs_giant.mount_install(vec![PickedFile {
+        path: "giant.bin".into(),
+        source: giant.clone(),
+    }]));
+    pollster::block_on(vfs_giant.mount_startup(GameOptions {
+        mod_layer: true,
+        ..Default::default()
+    }));
+    let r = vfs_giant.resolve("giant.bin").unwrap();
+    assert_eq!(r.len(), (isize::MAX as u64).saturating_add(1));
+    assert!(matches!(
+        pollster::block_on(vfs_giant.read_resolved(&r)),
+        Err(MountError::Limit("read too large"))
+    ));
+    let batch = pollster::block_on(vfs_giant.read_resolved_batch(&[r]));
+    assert!(matches!(batch[0], Err(MountError::Limit("read too large"))));
+    assert!(
+        !giant.called.get(),
+        "read_at must not be invoked past isize::MAX"
+    );
+}

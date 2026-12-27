@@ -338,35 +338,36 @@ fn row_side(device: &wgpu::Device) -> u32 {
 }
 
 /// Pipelines by role.
+#[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Role {
-    Tile,
+    Tile = 0,
     /// Writer, reader and a drawing that ignores depth (neither reads nor
     /// writes it, S-0102 claim 25): opaque drawings and shadows alike, a
     /// shadow darkening what is under it by the blend (design: render
     /// (#114)); a shadow that stores its depth where it darkens (S-0102
     /// claim 27) is a writer.
-    Writer,
-    Reader,
-    Ignore,
+    Writer = 1,
+    Reader = 2,
+    Ignore = 3,
     /// Shadows with a tile's depth test (S-0102 claim 9: drawn where depth
     /// ≤ stored), blended as a writer's: one that stores its depth where it
     /// darkens (claim 27) and one that does not (design: render (#531)).
-    TileShadow,
-    TileShadowReader,
+    TileShadow = 4,
+    TileShadowReader = 5,
     /// Translucent drawings (S-0102 claim 32, F8) with the depth tests of
     /// a tile, a writer, a reader and a drawing that ignores depth: the
     /// shader blends with a copy of the target.
-    BlendTile,
-    BlendWriter,
-    BlendReader,
-    BlendIgnore,
+    BlendTile = 6,
+    BlendWriter = 7,
+    BlendReader = 8,
+    BlendIgnore = 9,
     /// Single-pixel drawings ([`crate::spots`]): depth readers that compute
     /// their pixel from the copy of the target.
-    Spot,
+    Spot = 10,
     /// Single-pixel drawings with no depth test: the strike line's end
     /// marker (S-0519 claim 27).
-    SpotIgnore,
+    SpotIgnore = 11,
 }
 
 /// Every role, in pipeline order.
@@ -415,8 +416,9 @@ impl Role {
     }
 
     /// The role's pipeline.
+    #[inline]
     fn index(self) -> usize {
-        ROLES.iter().position(|&r| r == self).unwrap_or(0)
+        self as usize
     }
 
     /// Whether the role draws spots from the spot buffer.
@@ -444,8 +446,9 @@ impl Role {
 /// starts counting again.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct MapStats {
-    /// Scene items (stack copies counted) looked at by the last render: the
-    /// cell pass's items near the view and every item of the object pass
+    /// Logical scene items accumulated since the last stats read. Each
+    /// render counts nearby cell-pass items (including a reused prefix)
+    /// and object-pass items, with stack copies counted individually
     /// (design: render (#113)).
     pub items: usize,
     /// Instances drawn (each a six-vertex quad).
@@ -454,7 +457,8 @@ pub struct MapStats {
     pub draws: usize,
     /// Render passes begun.
     pub passes: usize,
-    /// Copies of the target into the backdrop (one per translucent run).
+    /// Copies of the target into the backdrop before translucent runs (after
+    /// bounded per-pass copy coalescing).
     pub copies: usize,
     /// Pixels those copies moved.
     pub copied_px: u64,
@@ -501,6 +505,10 @@ pub struct MapRenderer {
     rows_per_column: u32,
     atlas: wgpu::Texture,
     atlas_layers: u32,
+    /// Whether atlas growth can copy layers on the GPU (`Vulkan`, `Metal`,
+    /// `Dx12`, `BrowserWebGpu`); GL/WebGL2 backends re-upload from the scene
+    /// instead.
+    gpu_atlas_copy: bool,
     /// The device's limit on the atlas's layers.
     max_layers: u32,
     shelves: Shelves,
@@ -515,13 +523,15 @@ pub struct MapRenderer {
     alpha: (wgpu::Texture, (u32, u32)),
     /// Whether the light-alpha texture holds 127 everywhere.
     alpha_default: bool,
-    /// The values the light-alpha texture holds when not `alpha_default`:
-    /// a frame whose values are the same is not uploaded again (M8 step
-    /// C4).
+    /// The most recent untagged light-alpha values, if held for a byte
+    /// comparison. Tagged writes avoid keeping a second view-sized copy.
     alpha_held: Vec<u8>,
-    /// The caller's tag of `alpha_held` ([`Self::render_lit_tagged`]):
+    /// The caller's tag of the texture ([`Self::render_lit_tagged`]):
     /// values given again under the same tag are not compared (#119).
     alpha_tag: Option<u64>,
+    /// Reusable tightly packed scratch buffer for sub-rectangle light-alpha
+    /// uploads ([`Self::set_alpha_rects`]).
+    alpha_scratch: Vec<u8>,
     /// The copy of the target's pixels that a translucent drawing blends
     /// with (S-0102 claim 32), of the light-alpha texture's size.
     backdrop: wgpu::Texture,
@@ -535,9 +545,21 @@ pub struct MapRenderer {
     spare: Vec<Instance>,
     /// Whether the instance buffer holds `list` (false for a new buffer).
     list_held: bool,
+    /// Invalidates [`Self::cell_prefix`] when a cell-pass primary image,
+    /// tile depth image or signed companion gains or changes its atlas slot,
+    /// including when a missing reference is filled. Object-only slot
+    /// changes leave the cached prefix valid.
+    atlas_slot_rev: u64,
+    /// Monotonic identifier assigned to each newly built [`CellCull`].
+    next_cull_id: u64,
     /// The cell pass's items by place, kept while the cell pass stays
     /// (design: render (#113)).
     cull: Option<CellCull>,
+    /// Cached built cell-pass instance prefix, reused on stationary frames
+    /// when only object-pass items change.
+    cell_prefix: Option<CellPrefix>,
+    /// Cumulative number of frames that reused [`Self::cell_prefix`].
+    cell_prefix_hits: u64,
     /// Images rewritten at another size since the last render.
     resized: Vec<u32>,
     /// A frame's cell-pass items near the view, kept for its room.
@@ -545,6 +567,35 @@ pub struct MapRenderer {
     /// The scene's spot groups laid out in world pixels, as the spot buffer
     /// holds them, kept while their spots stay (design: render (#117)).
     spot_layout: Option<SpotLayout>,
+}
+
+/// Inputs that uniquely determine the built cell-pass instance prefix.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CellPrefixKey {
+    cull_id: u64,
+    cell_pass_rev: u64,
+    cell_pass_paint_rev: u64,
+    cell_pass_len: usize,
+    atlas_slot_rev: u64,
+    origin: (i32, i32),
+    size: (u32, u32),
+    filter_mask: u16,
+    filter_provisional: bool,
+    cell_pass_shadows_write_depth: bool,
+    rows_len: usize,
+}
+
+/// Cached cell-pass prefix held at `self.list[..instances]` and
+/// `self.rects[..instances]`.
+struct CellPrefix {
+    key: CellPrefixKey,
+    instances: usize,
+    items: usize,
+    batches: Vec<Batch>,
+    /// Snapshot of each near cell-pass item's attributes when the prefix was
+    /// built, verified in debug builds to catch unrevisioned mutations.
+    #[cfg(debug_assertions)]
+    near_attrs: Vec<(u32, Paint, DepthTest, ItemDepth, crate::scene::Group, bool)>,
 }
 
 /// The side of a [`CellCull`] bucket in world pixels (design: render
@@ -562,10 +613,22 @@ const CULL_SPAN: i64 = 256; // design: render (#113)
 /// [`Scene::cell_pass_len`] are those it was made for and none of the
 /// images its items draw changed size.
 struct CellCull {
+    id: u64,
     rev: u64,
     len: usize,
-    /// Whether the cell pass draws image `i`.
+    /// [`Scene::cell_pass_paint_rev`] when `images`/`signed` reference sets
+    /// were last scanned.
+    refs_paint_rev: u64,
+    /// Whether the cell pass references image `i` (primary `item.image` or
+    /// tile depth image `ItemDepth::Tile { depth: Some(i), .. }`).
     images: Vec<bool>,
+    /// Cell-pass image indices that were out of bounds of `images` when scanned.
+    missing_images: std::collections::BTreeSet<u32>,
+    /// Whether the cell pass references signed companion image `i`.
+    signed: Vec<bool>,
+    /// Cell-pass signed companion indices that were out of bounds of `signed`
+    /// when scanned.
+    missing_signed: std::collections::BTreeSet<u32>,
     /// The bucket of the grid's first column and row.
     origin: (i32, i32),
     /// The grid's columns and rows.
@@ -575,18 +638,49 @@ struct CellCull {
     /// Items looked at in every frame: a stack (its copies depend on the
     /// view) or an item larger than [`CULL_SPAN`] buckets.
     always: Vec<u32>,
+    /// Last clamped bucket range `(x0, y0, x1, y1)` written into the caller's
+    /// `near` buffer; repeated queries for the same bucket range reuse it.
+    near_key: Option<(i32, i32, i32, i32)>,
+    /// Per-item generation table for O(1) deduplication before sorting.
+    seen: Vec<u32>,
+    /// Current deduplication stamp.
+    stamp: u32,
 }
 
 impl CellCull {
-    /// Files the cell pass of `scene`.
-    fn new(scene: &Scene) -> Self {
+    fn record_ref(table: &mut [bool], missing: &mut std::collections::BTreeSet<u32>, id: u32) {
+        if let Some(slot) = table.get_mut(id as usize) {
+            *slot = true;
+        } else {
+            missing.insert(id);
+        }
+    }
+
+    /// Files the cell pass of `scene`, reusing the previous bucket storage.
+    fn new(scene: &Scene, id: u64, previous: Option<Self>) -> Self {
         let len = scene.cell_pass_len.min(scene.items.len());
         let mut images = vec![false; scene.images.len()];
+        let mut missing_images = std::collections::BTreeSet::new();
+        let mut signed = vec![false; scene.signed.len()];
+        let mut missing_signed = std::collections::BTreeSet::new();
         let mut always = Vec::new();
-        let mut filed: Vec<(u32, (i32, i32, i32, i32))> = Vec::new();
+        let mut filed = Vec::with_capacity(len);
         let (mut lo, mut hi) = ((i32::MAX, i32::MAX), (i32::MIN, i32::MIN));
         for (n, item) in scene.items[..len].iter().enumerate() {
+            match item.depth {
+                ItemDepth::Tile { depth: Some(d), .. } => {
+                    Self::record_ref(&mut images, &mut missing_images, d);
+                }
+                ItemDepth::Profile {
+                    companion: Some((ci, ..)),
+                    ..
+                } => {
+                    Self::record_ref(&mut signed, &mut missing_signed, ci);
+                }
+                _ => {}
+            }
             let Some(seen) = images.get_mut(item.image as usize) else {
+                missing_images.insert(item.image);
                 always.push(n as u32);
                 continue;
             };
@@ -618,7 +712,16 @@ impl CellCull {
         } else {
             (hi.0 - lo.0 + 1, hi.1 - lo.1 + 1)
         };
-        let mut buckets = vec![Vec::new(); (dims.0 as usize) * (dims.1 as usize)];
+        // A map edit typically changes just a few cells. Keep the space
+        // in each bucket when rebuilding the same grid, never its indices.
+        let mut buckets = if let Some(mut old) = previous.filter(|old| old.dims == dims) {
+            for bucket in &mut old.buckets {
+                bucket.clear();
+            }
+            old.buckets
+        } else {
+            vec![Vec::new(); (dims.0 as usize) * (dims.1 as usize)]
+        };
         for (n, (x0, y0, x1, y1)) in filed {
             for by in y0..=y1 {
                 for bx in x0..=x1 {
@@ -628,14 +731,74 @@ impl CellCull {
             }
         }
         Self {
+            id,
             rev: scene.cell_pass_rev,
             len: scene.cell_pass_len,
+            refs_paint_rev: scene.cell_pass_paint_rev,
             images,
+            missing_images,
+            signed,
+            missing_signed,
             origin: lo,
             dims,
             buckets,
             always,
+            near_key: None,
+            seen: vec![0; len],
+            stamp: 0,
         }
+    }
+
+    /// Refreshes the cell-pass image/signed reference sets if
+    /// [`Scene::cell_pass_paint_rev`] changed since they were last scanned
+    /// (e.g., an in-place [`Item::depth`] mutation changed a tile depth or
+    /// companion image index).
+    fn refresh_refs(&mut self, scene: &Scene) {
+        if self.refs_paint_rev == scene.cell_pass_paint_rev
+            || self.rev != scene.cell_pass_rev
+            || self.len != scene.cell_pass_len
+            || scene.items.len() < self.len
+        {
+            return;
+        }
+        self.images.clear();
+        self.images.resize(scene.images.len(), false);
+        self.missing_images.clear();
+        self.signed.clear();
+        self.signed.resize(scene.signed.len(), false);
+        self.missing_signed.clear();
+        for item in &scene.items[..self.len] {
+            Self::record_ref(&mut self.images, &mut self.missing_images, item.image);
+            match item.depth {
+                ItemDepth::Tile { depth: Some(d), .. } => {
+                    Self::record_ref(&mut self.images, &mut self.missing_images, d);
+                }
+                ItemDepth::Profile {
+                    companion: Some((ci, ..)),
+                    ..
+                } => {
+                    Self::record_ref(&mut self.signed, &mut self.missing_signed, ci);
+                }
+                _ => {}
+            }
+        }
+        self.refs_paint_rev = scene.cell_pass_paint_rev;
+    }
+
+    /// Whether the cell pass references image `id` (primary or tile depth).
+    fn uses_image(&self, id: u32) -> bool {
+        self.images
+            .get(id as usize)
+            .copied()
+            .unwrap_or_else(|| self.missing_images.contains(&id))
+    }
+
+    /// Whether the cell pass references signed companion image `id`.
+    fn uses_signed(&self, id: u32) -> bool {
+        self.signed
+            .get(id as usize)
+            .copied()
+            .unwrap_or_else(|| self.missing_signed.contains(&id))
     }
 
     /// Whether the cull holds for `scene`, whose images `resized` changed
@@ -644,31 +807,61 @@ impl CellCull {
         self.rev == scene.cell_pass_rev
             && self.len == scene.cell_pass_len
             && scene.items.len() >= self.len
-            && !resized
-                .iter()
-                .any(|&i| self.images.get(i as usize).copied().unwrap_or(false))
+            && !resized.iter().any(|&i| self.uses_image(i))
     }
 
     /// Puts into `out`, in scene order, the cell-pass items whose rectangle
     /// may meet the view of `origin` and `size`: every one that does.
-    fn near(&self, origin: (i32, i32), size: (i32, i32), out: &mut Vec<u32>) {
-        out.clear();
-        out.extend_from_slice(&self.always);
-        if size.0 > 0 && size.1 > 0 && self.dims.0 > 0 {
+    fn near(&mut self, origin: (i32, i32), size: (i32, i32), out: &mut Vec<u32>) {
+        let range = if size.0 > 0 && size.1 > 0 && self.dims.0 > 0 {
             let x0 = (origin.0.div_euclid(CULL_BUCKET) - self.origin.0).max(0);
             let y0 = (origin.1.div_euclid(CULL_BUCKET) - self.origin.1).max(0);
             let x1 = ((origin.0 + size.0 - 1).div_euclid(CULL_BUCKET) - self.origin.0)
                 .min(self.dims.0 - 1);
             let y1 = ((origin.1 + size.1 - 1).div_euclid(CULL_BUCKET) - self.origin.1)
                 .min(self.dims.1 - 1);
-            for by in y0..=y1 {
-                for bx in x0..=x1 {
-                    out.extend_from_slice(&self.buckets[(by * self.dims.0 + bx) as usize]);
+            if x0 <= x1 && y0 <= y1 {
+                (x0, y0, x1, y1)
+            } else {
+                (1, 0, 0, 0)
+            }
+        } else {
+            (1, 0, 0, 0)
+        };
+        if self.near_key == Some(range) {
+            return;
+        }
+        out.clear();
+        self.stamp = self.stamp.wrapping_add(1);
+        if self.stamp == 0 {
+            self.seen.fill(0);
+            self.stamp = 1;
+        }
+        let g = self.stamp;
+        for &n in &self.always {
+            let idx = n as usize;
+            if self.seen[idx] != g {
+                self.seen[idx] = g;
+                out.push(n);
+            }
+        }
+        if range.0 <= range.2 && range.1 <= range.3 {
+            let stride = self.dims.0 as usize;
+            for by in range.1..=range.3 {
+                let row = (by as usize) * stride;
+                for bx in range.0..=range.2 {
+                    for &n in &self.buckets[row + bx as usize] {
+                        let idx = n as usize;
+                        if self.seen[idx] != g {
+                            self.seen[idx] = g;
+                            out.push(n);
+                        }
+                    }
                 }
             }
         }
         out.sort_unstable();
-        out.dedup();
+        self.near_key = Some(range);
     }
 }
 
@@ -696,6 +889,29 @@ fn check_near(scene: &Scene, view: &View, near: &[u32]) {
     }
 }
 
+/// Checks that every near cell-pass item still has the non-geometric
+/// attributes (`paint`, `test`, `depth`, `group`, `provisional`) that
+/// `prefix` was built from (debug builds: a cell-pass attribute mutation
+/// without bumping [`Scene::cell_pass_paint_rev`] shows here).
+#[cfg(debug_assertions)]
+fn check_cell_prefix(scene: &Scene, prefix: &CellPrefix) {
+    for &(n, paint, test, depth, group, provisional) in &prefix.near_attrs {
+        let item = &scene.items[n as usize];
+        assert!(
+            (
+                item.paint,
+                item.test,
+                item.depth,
+                item.group,
+                item.provisional
+            ) == (paint, test, depth, group, provisional),
+            "cell-pass item {n} attributes changed while Scene::cell_pass_paint_rev stayed at {}: \
+             mutate cell-pass items via Scene::cell_pass_items_mut() or bump Scene::cell_pass_paint_rev",
+            scene.cell_pass_paint_rev
+        );
+    }
+}
+
 /// Why the scene could not be uploaded.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UploadError(pub String);
@@ -716,7 +932,8 @@ impl MapRenderer {
     /// on the bytes the target stores and an sRGB target holds the bytes a
     /// [`COLOR_FORMAT`] one does (design: render (#531)). An sRGB target
     /// therefore lists [`COLOR_FORMAT`] among its view formats, as
-    /// [`targets`] makes it. Another format is refused.
+    /// [`targets`] makes it. That view requires [`wgpu::DownlevelFlags::VIEW_FORMATS`].
+    /// Another format is refused.
     pub fn new(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
@@ -777,7 +994,14 @@ impl MapRenderer {
             .min(max_layers)
             .max(2);
         shelves.set_layers(layers);
-        let atlas_texture = atlas_texture(device, side, layers);
+        let gpu_atlas_copy = matches!(
+            device.adapter_info().backend,
+            wgpu::Backend::Vulkan
+                | wgpu::Backend::Metal
+                | wgpu::Backend::Dx12
+                | wgpu::Backend::BrowserWebGpu
+        );
+        let atlas_texture = atlas_texture(device, side, layers, gpu_atlas_copy);
         // design: render (#105): each image written on its own, with no staging copy of the whole atlas
         let images = scene
             .images
@@ -988,6 +1212,7 @@ impl MapRenderer {
             rows_per_column,
             atlas: atlas_texture,
             atlas_layers: layers,
+            gpu_atlas_copy,
             max_layers,
             shelves,
             row_count: scene.rows.len(),
@@ -998,13 +1223,18 @@ impl MapRenderer {
             alpha_default: true,
             alpha_held: Vec::new(),
             alpha_tag: None,
+            alpha_scratch: Vec::new(),
             backdrop,
             stats: MapStats::default(),
             list: Vec::new(),
             rects: Vec::new(),
             spare: Vec::new(),
             list_held: false,
+            atlas_slot_rev: 0,
+            next_cull_id: 0,
             cull: None,
+            cell_prefix: None,
+            cell_prefix_hits: 0,
             resized: Vec::new(),
             near: Vec::new(),
             spot_layout: None,
@@ -1024,6 +1254,12 @@ impl MapRenderer {
     /// The counters since the last call (or the upload), and a fresh start.
     pub fn take_stats(&mut self) -> MapStats {
         std::mem::take(&mut self.stats)
+    }
+
+    /// Cumulative number of frames rendered using the cached cell-pass
+    /// instance prefix.
+    pub fn cell_prefix_hits(&self) -> u64 {
+        self.cell_prefix_hits
     }
 
     /// How full the atlas and the row texture are now.
@@ -1078,11 +1314,22 @@ impl MapRenderer {
                 self.sizes[i] = size;
                 // design: render (#113): the items that draw it may cover other buckets now
                 self.resized.push(id);
+                if let Some(c) = &mut self.cull {
+                    c.refresh_refs(scene);
+                }
+                if self.cull.as_ref().is_none_or(|c| c.uses_image(id)) {
+                    self.atlas_slot_rev = self.atlas_slot_rev.wrapping_add(1);
+                }
                 let slot = self.place(device, queue, scene, size)?;
                 self.slots[i] = slot;
                 self.write(queue, slot, size.0, size.1, img.pixels());
             }
             self.rewrites_seen = scene.rewrites;
+        }
+        if self.slots.len() < scene.images.len()
+            && let Some(c) = &mut self.cull
+        {
+            c.refresh_refs(scene);
         }
         for i in self.slots.len()..scene.images.len() {
             let img = &scene.images[i];
@@ -1090,13 +1337,24 @@ impl MapRenderer {
             // Unplaced while it finds a place, so a growth leaves it out.
             self.slots.push(Slot::ABSENT);
             self.sizes.push(size);
+            if self.cull.as_ref().is_some_and(|c| c.uses_image(i as u32)) {
+                self.atlas_slot_rev = self.atlas_slot_rev.wrapping_add(1);
+            }
             let slot = self.place(device, queue, scene, size)?;
             self.slots[i] = slot;
             self.write(queue, slot, size.0, size.1, img.pixels());
         }
+        if self.signed_slots.len() < scene.signed.len()
+            && let Some(c) = &mut self.cull
+        {
+            c.refresh_refs(scene);
+        }
         for i in self.signed_slots.len()..scene.signed.len() {
             let img = &scene.signed[i];
             self.signed_slots.push(Slot::ABSENT);
+            if self.cull.as_ref().is_some_and(|c| c.uses_signed(i as u32)) {
+                self.atlas_slot_rev = self.atlas_slot_rev.wrapping_add(1);
+            }
             let slot = self.place(device, queue, scene, (img.width, img.height))?;
             self.signed_slots[i] = slot;
             let bytes = bytemuck::cast_slice::<i8, u8>(&img.values);
@@ -1221,10 +1479,14 @@ impl MapRenderer {
         }
     }
 
-    /// Grows the atlas by [`grown_layers`]: a new texture into which every
-    /// placed image is written again from `scene`, into its own slot. The
-    /// slots, pipelines, row texture and targets stay (design: render
-    /// (#105)). Fails at the device's layer limit.
+    /// Grows the atlas by [`grown_layers`]: copies existing layers on the GPU
+    /// on backends that support 2D-array texture copies (`Vulkan`, `Metal`,
+    /// `Dx12`, `BrowserWebGpu`) via an immediate copy-only command submission
+    /// so strict queue ordering is preserved (`write_texture` -> GPU copy ->
+    /// subsequent `write_texture`), and re-uploads from `scene` on GL/WebGL2
+    /// backends where array-layer GPU copies are unreliable. The slots,
+    /// pipelines, row texture and targets stay (design: render (#105)). Fails
+    /// at the device's layer limit.
     fn grow(
         &mut self,
         device: &wgpu::Device,
@@ -1239,22 +1501,67 @@ impl MapRenderer {
             )));
         }
         let side = self.shelves.side;
-        let atlas = atlas_texture(device, side, layers);
-        for (i, &slot) in self.slots.iter().enumerate() {
-            let img = &scene.images[i];
-            // An image rewritten at another size and not yet moved is written
-            // when it is.
-            if (img.width(), img.height()) == self.sizes[i] {
-                self.stats.uploads += 1;
-                self.stats.upload_bytes += u64::from(img.width()) * u64::from(img.height());
-                write_image(queue, &atlas, slot, img.width(), img.height(), img.pixels());
+        let atlas = atlas_texture(device, side, layers, self.gpu_atlas_copy);
+        if self.gpu_atlas_copy {
+            let copy_layers = self.shelves.used_layers().min(self.atlas_layers);
+            if copy_layers > 0 {
+                let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("map atlas grow"),
+                });
+                for layer in 0..copy_layers {
+                    encoder.copy_texture_to_texture(
+                        wgpu::TexelCopyTextureInfo {
+                            texture: &self.atlas,
+                            mip_level: 0,
+                            origin: wgpu::Origin3d {
+                                x: 0,
+                                y: 0,
+                                z: layer,
+                            },
+                            aspect: wgpu::TextureAspect::All,
+                        },
+                        wgpu::TexelCopyTextureInfo {
+                            texture: &atlas,
+                            mip_level: 0,
+                            origin: wgpu::Origin3d {
+                                x: 0,
+                                y: 0,
+                                z: layer,
+                            },
+                            aspect: wgpu::TextureAspect::All,
+                        },
+                        wgpu::Extent3d {
+                            width: side,
+                            height: side,
+                            depth_or_array_layers: 1,
+                        },
+                    );
+                }
+                queue.submit([encoder.finish()]);
             }
-        }
-        for (img, &slot) in scene.signed.iter().zip(&self.signed_slots) {
-            self.stats.uploads += 1;
-            self.stats.upload_bytes += u64::from(img.width) * u64::from(img.height);
-            let bytes = bytemuck::cast_slice::<i8, u8>(&img.values);
-            write_image(queue, &atlas, slot, img.width, img.height, bytes);
+        } else {
+            for (i, &slot) in self.slots.iter().enumerate() {
+                let img = &scene.images[i];
+                // An image rewritten at another size and not yet moved is written
+                // when it is.
+                if (img.width(), img.height()) == self.sizes[i]
+                    && img.width() > 0
+                    && img.height() > 0
+                    && slot.present()
+                {
+                    self.stats.uploads += 1;
+                    self.stats.upload_bytes += u64::from(img.width()) * u64::from(img.height());
+                    write_image(queue, &atlas, slot, img.width(), img.height(), img.pixels());
+                }
+            }
+            for (img, &slot) in scene.signed.iter().zip(&self.signed_slots) {
+                if img.width > 0 && img.height > 0 && slot.present() {
+                    self.stats.uploads += 1;
+                    self.stats.upload_bytes += u64::from(img.width) * u64::from(img.height);
+                    let bytes = bytemuck::cast_slice::<i8, u8>(&img.values);
+                    write_image(queue, &atlas, slot, img.width, img.height, bytes);
+                }
+            }
         }
         self.shelves.set_layers(layers);
         self.atlas = atlas;
@@ -1414,20 +1721,13 @@ impl MapRenderer {
         queue.write_buffer(&self.view_buffer, 0, bytemuck::bytes_of(&uniform));
         let (ox, oy) = view.origin;
         let (w, h) = (view.size.0 as i32, view.size.1 as i32);
-        // The buffers of the frame before the last, emptied, so that a frame
-        // does not grow them again; the last frame's list stays, to compare.
-        let mut list: Vec<Instance> = std::mem::take(&mut self.spare);
-        list.clear();
-        // The view rectangle each instance draws into, for placing the
-        // backdrop copies (`passes`).
-        let mut rects: Vec<[u32; 4]> = std::mem::take(&mut self.rects);
-        rects.clear();
+        let filter_mask = filter.group_mask();
         // design: render (#117): the spot groups' instances, built and uploaded only when their
         // spots change; a frame picks the batches that meet its view
-        let spots = self.sync_spots(device, queue, scene, view, filter);
+        let spots = self.sync_spots(device, queue, scene, view, filter, filter_mask);
         let mut spots_drawn = 0;
         let mut push_spots = |gi: usize, g: &SpotGroup, batches: &mut Vec<Batch>| {
-            if filter.shows_spots(g) {
+            if filter.shows_spots_with_mask(g, filter_mask) {
                 spots_drawn += spots.push_group(gi, view, batches);
             }
         };
@@ -1445,37 +1745,56 @@ impl MapRenderer {
             .as_ref()
             .is_some_and(|c| c.holds(scene, &self.resized))
         {
-            self.cull = (cell_len > 0).then(|| CellCull::new(scene));
+            self.cull = (cell_len > 0).then(|| {
+                self.next_cull_id = self.next_cull_id.wrapping_add(1);
+                CellCull::new(scene, self.next_cull_id, self.cull.take())
+            });
+            if self.cull.is_none() {
+                self.near.clear();
+            }
+            self.cell_prefix = None;
         }
         self.resized.clear();
-        let mut near = std::mem::take(&mut self.near);
-        match &self.cull {
-            Some(c) => c.near(view.origin, (w, h), &mut near),
-            None => near.clear(),
+        let no_spots_before_cell_len = scene.spots.iter().all(|g| g.at >= cell_len);
+        let prefix_key = (cell_len > 0 && no_spots_before_cell_len).then(|| CellPrefixKey {
+            cull_id: self.cull.as_ref().map_or(0, |c| c.id),
+            cell_pass_rev: scene.cell_pass_rev,
+            cell_pass_paint_rev: scene.cell_pass_paint_rev,
+            cell_pass_len: cell_len,
+            atlas_slot_rev: self.atlas_slot_rev,
+            origin: view.origin,
+            size: view.size,
+            filter_mask,
+            filter_provisional: filter.provisional,
+            cell_pass_shadows_write_depth: q.cell_pass_shadows_write_depth,
+            rows_len: scene.rows.len(),
+        });
+        let prefix_hit = self.list_held
+            && prefix_key.is_some()
+            && self.cell_prefix.as_ref().map(|p| p.key) == prefix_key;
+
+        if !prefix_hit {
+            let mut near = std::mem::take(&mut self.near);
+            match &mut self.cull {
+                Some(c) => c.near(view.origin, (w, h), &mut near),
+                None => near.clear(),
+            }
+            self.near = near;
         }
         #[cfg(debug_assertions)]
-        check_near(scene, view, &near);
-        let order = near
-            .iter()
-            .map(|&n| n as usize)
-            .chain(cell_len..scene.items.len());
-        // spec: S-0109 claim 27 (a stack's copies, lowest first, as many as the view's top row allows)
-        // design: render (#127): of those, the copies that may meet the view, found directly;
-        // the others draw no pixel (S-0101 F4b)
-        let copies = order.flat_map(|n| {
-            let i = &scene.items[n];
-            let range = scene.copies_in(i, view.origin, view.size);
-            // A spot group placed before item n comes first even when no copy of it is drawn.
-            std::iter::once((n, i, None)).chain(range.map(move |j| (n, i, Some(j))))
-        });
-        for (n, base, j) in copies {
-            let Some(j) = j else {
-                while let Some((gi, g)) = spot_groups.next_if(|(_, g)| g.at <= n) {
-                    push_spots(gi, g, &mut batches);
-                }
-                continue;
-            };
-            self.stats.items += 1;
+        check_near(scene, view, &self.near);
+
+        let slots = &self.slots;
+        let signed_slots = &self.signed_slots;
+        let mut items_seen = 0usize;
+        let emit_item = |base: &crate::scene::Item,
+                         j: i32,
+                         base_index: usize,
+                         items_seen: &mut usize,
+                         out_list: &mut Vec<Instance>,
+                         rects: &mut Vec<[u32; 4]>,
+                         batches: &mut Vec<Batch>| {
+            *items_seen += 1;
             // Copy 0 is the item itself; a higher copy moves only its row and bias.
             let moved;
             let item = if j == 0 {
@@ -1484,19 +1803,19 @@ impl MapRenderer {
                 moved = base.copy(j);
                 &moved
             };
-            if !filter.shows(item) {
-                continue;
+            if !filter.shows_with_mask(item, filter_mask) {
+                return;
             }
             let (l, t, r, b) = scene.bounds(item);
             // spec: S-0101 F4b (an image is drawn iff its drawn extent meets the view; a bounds miss draws no pixel)
             if r <= ox || b <= oy || l >= ox + w || t >= oy + h {
-                continue;
+                return;
             }
             let img = &scene.images[item.image as usize];
-            let slot = self.slots[item.image as usize];
+            let slot = slots[item.image as usize];
             if !slot.present() {
                 // design: render (#108): an image larger than the atlas is not drawn
-                continue;
+                return;
             }
             let mut companion_rect = [0; 4];
             if let ItemDepth::Tile { depth: Some(d), .. } = item.depth
@@ -1534,7 +1853,7 @@ impl MapRenderer {
                                 .get(d as usize)
                                 .is_some_and(|i| i.width() > 0 && i.height() > 0)
                         })
-                        .map(|d| self.slots[d as usize]),
+                        .map(|d| slots[d as usize]),
                 ),
                 ItemDepth::Profile {
                     profile,
@@ -1552,7 +1871,7 @@ impl MapRenderer {
                         let img = &scene.signed[i as usize];
                         kind |= 4;
                         companion_rect = [cx, cy, img.width as i32, img.height as i32];
-                        self.signed_slots[i as usize]
+                        signed_slots[i as usize]
                     });
                     (
                         Role::of(item.paint, item.test, q),
@@ -1600,21 +1919,21 @@ impl MapRenderer {
             };
             if depth_slot.is_some_and(|s| !s.present()) {
                 // design: render (#108): nor is an item whose depth image is larger than the atlas
-                continue;
+                return;
             }
             if !matches!(item.paint, Paint::Shadow | Paint::Pixel(_))
                 && row as usize >= scene.rows.len()
             {
                 // As the CPU reference (compose::Frame::draw): a drawing
                 // whose first palette row is missing is not drawn.
-                continue;
+                return;
             }
             let ds = depth_slot.unwrap_or(Slot {
                 x: 0,
                 y: 0,
                 layer: NO_IMAGE,
             });
-            list.push(Instance {
+            out_list.push(Instance {
                 image: [
                     slot.x,
                     slot.y,
@@ -1626,7 +1945,8 @@ impl MapRenderer {
                 paint: [row, diamond, shade_rows, rho],
                 companion: companion_rect,
             });
-            let n = list.len() as u32;
+            let idx = (base_index + out_list.len() - 1) as u32;
+            let n = idx + 1;
             // The view pixels the item covers (a translucent item blends
             // with them).
             let x0 = (l - ox).max(0) as u32;
@@ -1635,21 +1955,103 @@ impl MapRenderer {
             let y1 = (b - oy).min(h) as u32;
             let rect = [x0, y0, x1 - x0, y1 - y0];
             rects.push(rect);
+            let aabb = [x0, y0, x1, y1];
             if role.translucent() {
-                batches.push((role, n - 1..n, Some(rect)));
-                continue;
+                batches.push(Batch::item(role, idx..n, Some(rect), aabb));
+                return;
             }
             match batches.last_mut() {
-                Some((r, range, None)) if *r == role => range.end = n,
-                _ => batches.push((role, n - 1..n, None)),
+                Some(last)
+                    if last.copy.is_none()
+                        && !last.role.spot()
+                        && last.role == role
+                        && last.range.end == idx =>
+                {
+                    last.range.end = n;
+                    last.aabb[0] = last.aabb[0].min(x0);
+                    last.aabb[1] = last.aabb[1].min(y0);
+                    last.aabb[2] = last.aabb[2].max(x1);
+                    last.aabb[3] = last.aabb[3].max(y1);
+                }
+                _ => batches.push(Batch::item(role, idx..n, None, aabb)),
+            }
+        };
+
+        let mut rects: Vec<[u32; 4]> = std::mem::take(&mut self.rects);
+        let mut work: Vec<Instance> = std::mem::take(&mut self.spare);
+        work.clear();
+        let prefix_instances = if prefix_hit {
+            let prefix = self.cell_prefix.as_ref().expect("prefix hit");
+            #[cfg(debug_assertions)]
+            check_cell_prefix(scene, prefix);
+            self.cell_prefix_hits = self.cell_prefix_hits.wrapping_add(1);
+            items_seen += prefix.items;
+            batches.extend_from_slice(&prefix.batches);
+            rects.truncate(prefix.instances);
+            prefix.instances
+        } else {
+            rects.clear();
+            // spec: S-0109 claim 27 (a stack's copies, lowest first, as many as the view's top row allows)
+            // design: render (#127): of those, the copies that may meet the view, found directly;
+            // the others draw no pixel (S-0101 F4b)
+            for &n in &self.near {
+                let n = n as usize;
+                while let Some((gi, g)) = spot_groups.next_if(|(_, g)| g.at <= n) {
+                    push_spots(gi, g, &mut batches);
+                }
+                let base = &scene.items[n];
+                for j in scene.copies_in(base, view.origin, view.size) {
+                    emit_item(
+                        base,
+                        j,
+                        0,
+                        &mut items_seen,
+                        &mut work,
+                        &mut rects,
+                        &mut batches,
+                    );
+                }
+            }
+            self.cell_prefix = prefix_key.map(|key| CellPrefix {
+                key,
+                instances: work.len(),
+                items: items_seen,
+                batches: batches.clone(),
+                #[cfg(debug_assertions)]
+                near_attrs: self
+                    .near
+                    .iter()
+                    .map(|&n| {
+                        let it = &scene.items[n as usize];
+                        (n, it.paint, it.test, it.depth, it.group, it.provisional)
+                    })
+                    .collect(),
+            });
+            0
+        };
+        for n in cell_len..scene.items.len() {
+            while let Some((gi, g)) = spot_groups.next_if(|(_, g)| g.at <= n) {
+                push_spots(gi, g, &mut batches);
+            }
+            let base = &scene.items[n];
+            for j in scene.copies_in(base, view.origin, view.size) {
+                emit_item(
+                    base,
+                    j,
+                    prefix_instances,
+                    &mut items_seen,
+                    &mut work,
+                    &mut rects,
+                    &mut batches,
+                );
             }
         }
         for (gi, g) in spot_groups {
             push_spots(gi, g, &mut batches);
         }
-        self.near = near;
-        if list.len() > self.instance_capacity {
-            self.instance_capacity = list.len().next_power_of_two();
+        let total = prefix_instances + work.len();
+        if total > self.instance_capacity {
+            self.instance_capacity = total.next_power_of_two();
             self.instances = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("map instances"),
                 size: (self.instance_capacity * std::mem::size_of::<Instance>()) as u64,
@@ -1661,21 +2063,35 @@ impl MapRenderer {
         // design: render (#113): the instances the buffer already holds at their places (the
         // last frame's, up to the first that differs) are not written again
         let same = if self.list_held {
-            list.iter()
-                .zip(&self.list)
-                .take_while(|(a, b)| bytemuck::bytes_of(*a) == bytemuck::bytes_of(*b))
-                .count()
+            prefix_instances
+                + work
+                    .iter()
+                    .zip(&self.list[prefix_instances..])
+                    .take_while(|(a, b)| bytemuck::bytes_of(*a) == bytemuck::bytes_of(*b))
+                    .count()
         } else {
             0
         };
-        if same < list.len() {
+        if prefix_instances > 0 {
+            self.list.truncate(prefix_instances);
+            self.list.extend_from_slice(&work);
+            self.spare = work;
+        } else {
+            self.spare = std::mem::replace(&mut self.list, work);
+        }
+        if same < self.list.len() {
             let at = (same * std::mem::size_of::<Instance>()) as u64;
-            queue.write_buffer(&self.instances, at, bytemuck::cast_slice(&list[same..]));
+            queue.write_buffer(
+                &self.instances,
+                at,
+                bytemuck::cast_slice(&self.list[same..]),
+            );
             self.stats.uploads += 1;
-            self.stats.upload_bytes += std::mem::size_of_val(&list[same..]) as u64;
+            self.stats.upload_bytes += std::mem::size_of_val(&self.list[same..]) as u64;
         }
         self.list_held = true;
-        self.stats.instances += list.len() + spots_drawn;
+        self.stats.items += items_seen;
+        self.stats.instances += self.list.len() + spots_drawn;
         let begin = |encoder: &mut wgpu::CommandEncoder, first: bool| {
             let mut pass = encoder
                 .begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -1715,18 +2131,26 @@ impl MapRenderer {
             pass.set_vertex_buffer(0, self.instances.slice(..));
             pass
         };
-        self.stats.draws += batches.len();
         let mut first = true;
         let drawn_meets = |b: &Batch, c: &[u32; 4]| {
-            if b.0.spot() {
-                spots.meets(b.1.start, c, view)
+            if b.role.spot() {
+                spots.meets_batch(b.spot_batch as usize, c, view)
             } else {
-                rects[b.1.start as usize..b.1.end as usize]
+                let cx1 = c[0] + c[2];
+                let cy1 = c[1] + c[3];
+                if b.aabb[2] <= c[0] || cx1 <= b.aabb[0] || b.aabb[3] <= c[1] || cy1 <= b.aabb[1] {
+                    return false;
+                }
+                if b.range.end - b.range.start == 1 {
+                    return true;
+                }
+                rects[b.range.start as usize..b.range.end as usize]
                     .iter()
                     .any(|d| meets(d, c))
             }
         };
-        for (copies, run) in passes_by(batches, drawn_meets) {
+        for (mut copies, run) in passes_by(batches, drawn_meets) {
+            coalesce_copies(&mut copies);
             for [x, y, cw, ch] in copies {
                 // spec: S-0102 claim 32 (a translucent pixel blends with the already-painted
                 // destination: the pixels drawn so far are copied before the item is drawn)
@@ -1757,7 +2181,19 @@ impl MapRenderer {
             self.stats.passes += 1;
             // `begin` binds the instance buffer.
             let mut on_spots = false;
-            for (role, range, _) in run {
+            let mut cur_role: Option<Role> = None;
+            let mut iter = run.into_iter().peekable();
+            while let Some(b) = iter.next() {
+                let role = b.role;
+                let mut range = b.range;
+                while let Some(next) = iter.peek() {
+                    if next.role == role && next.range.start == range.end {
+                        range.end = next.range.end;
+                        iter.next();
+                    } else {
+                        break;
+                    }
+                }
                 let spot = role.spot();
                 if spot != on_spots {
                     let buffer = if spot {
@@ -1768,13 +2204,16 @@ impl MapRenderer {
                     pass.set_vertex_buffer(0, buffer.slice(..));
                     on_spots = spot;
                 }
-                pass.set_pipeline(&self.pipelines[role.index()]);
+                if cur_role != Some(role) {
+                    pass.set_pipeline(&self.pipelines[role.index()]);
+                    cur_role = Some(role);
+                }
                 pass.draw(0..6, range);
+                self.stats.draws += 1;
             }
         }
-        let drawn = list.len() + spots_drawn;
+        let drawn = self.list.len() + spots_drawn;
         self.spot_layout = Some(spots);
-        self.spare = std::mem::replace(&mut self.list, list);
         self.rects = rects;
         drawn
     }
@@ -1789,10 +2228,11 @@ impl MapRenderer {
         scene: &Scene,
         view: &View,
         filter: &Filter,
+        filter_mask: u16,
     ) -> SpotLayout {
         let mut layout = self.spot_layout.take().unwrap_or_default();
         layout.sync(scene);
-        layout.lay_out_view(scene, view, filter);
+        layout.lay_out_view(scene, view, filter, filter_mask);
         let n = layout.instances.len();
         if n > self.spot_capacity {
             self.spot_capacity = n.next_power_of_two();
@@ -1816,7 +2256,114 @@ impl MapRenderer {
 
 /// A run of instances sharing a pipeline, with the view rectangle a
 /// blending run covers. A [`Role::Spot`] run's range is in the spot buffer.
-type Batch = (Role, std::ops::Range<u32>, Option<[u32; 4]>);
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Batch {
+    role: Role,
+    range: std::ops::Range<u32>,
+    copy: Option<[u32; 4]>,
+    /// Union AABB `[x0, y0, x1, y1]` in view pixels for non-spot batches.
+    aabb: [u32; 4],
+    /// Direct index into `SpotLayout::batches` for spot batches.
+    spot_batch: u32,
+}
+
+impl Batch {
+    #[inline]
+    fn item(
+        role: Role,
+        range: std::ops::Range<u32>,
+        copy: Option<[u32; 4]>,
+        aabb: [u32; 4],
+    ) -> Self {
+        Self {
+            role,
+            range,
+            copy,
+            aabb,
+            spot_batch: 0,
+        }
+    }
+
+    #[inline]
+    fn spot(
+        role: Role,
+        range: std::ops::Range<u32>,
+        copy: Option<[u32; 4]>,
+        spot_batch: u32,
+    ) -> Self {
+        Self {
+            role,
+            range,
+            copy,
+            aabb: [0; 4],
+            spot_batch,
+        }
+    }
+}
+
+/// Maximum extra copied pixels allowed when coalescing nearby backdrop copy
+/// rectangles within one render pass.
+const COPY_MERGE_WASTE: u64 = 4096;
+
+/// Maximum active merged candidates scanned while coalescing backdrop copies.
+const COPY_MERGE_MAX_CANDIDATES: usize = 128;
+
+/// Maximum candidate comparisons performed per [`coalesce_copies`] call.
+const COPY_MERGE_MAX_STEPS: usize = 2048;
+
+/// Deduplicates contained backdrop copy rectangles and coalesces overlapping
+/// or nearby small rectangles within [`COPY_MERGE_WASTE`] pixels per merged
+/// rectangle, subject to a strict candidate and step budget. Every original
+/// pixel remains covered by the resulting copies.
+fn coalesce_copies(copies: &mut Vec<[u32; 4]>) {
+    copies.retain(|r| r[2] > 0 && r[3] > 0);
+    if copies.len() <= 1 {
+        return;
+    }
+    let mut merged: Vec<([u32; 4], u64)> = Vec::with_capacity(copies.len());
+    let mut steps_left = COPY_MERGE_MAX_STEPS;
+    for &r in copies.iter() {
+        let mut cur = (r, 0u64);
+        loop {
+            if merged.len() >= COPY_MERGE_MAX_CANDIDATES || merged.len() > steps_left {
+                merged.push(cur);
+                break;
+            }
+            let mut contained = false;
+            let mut best: Option<(usize, [u32; 4], u64)> = None;
+            for (idx, &(m, mw)) in merged.iter().enumerate() {
+                steps_left -= 1;
+                let Some((u, added)) = crate::scene::bounding_rect_with_waste(m, cur.0) else {
+                    continue;
+                };
+                if u == m {
+                    contained = true;
+                    break;
+                }
+                if u == cur.0 {
+                    best = Some((idx, cur.0, cur.1));
+                    break;
+                }
+                let new_waste = mw.saturating_add(cur.1).saturating_add(added);
+                if new_waste <= COPY_MERGE_WASTE && best.is_none_or(|(_, _, bw)| new_waste < bw) {
+                    best = Some((idx, u, new_waste));
+                }
+            }
+            if contained {
+                break;
+            }
+            if let Some((idx, u, nw)) = best {
+                merged.swap_remove(idx);
+                cur = (u, nw);
+            } else {
+                merged.push(cur);
+                break;
+            }
+        }
+    }
+    copies.clear();
+    copies.extend(merged.into_iter().map(|(r, _)| r));
+}
 
 /// Whether two view rectangles (x, y, width, height) meet.
 fn meets(a: &[u32; 4], b: &[u32; 4]) -> bool {
@@ -1827,7 +2374,7 @@ fn meets(a: &[u32; 4], b: &[u32; 4]) -> bool {
 #[cfg(test)]
 fn passes(batches: Vec<Batch>, rects: &[[u32; 4]]) -> Vec<(Vec<[u32; 4]>, Vec<Batch>)> {
     passes_by(batches, |b, c| {
-        rects[b.1.start as usize..b.1.end as usize]
+        rects[b.range.start as usize..b.range.end as usize]
             .iter()
             .any(|d| meets(d, c))
     })
@@ -1850,7 +2397,7 @@ fn passes_by(
 ) -> Vec<(Vec<[u32; 4]>, Vec<Batch>)> {
     let mut out: Vec<(Vec<[u32; 4]>, Vec<Batch>)> = vec![(Vec::new(), Vec::new())];
     for b in batches {
-        if let Some(c) = b.2 {
+        if let Some(c) = b.copy {
             // The runs drawn since the last pass began are the last pass's.
             let last = out.len() - 1;
             if last > 0 && !out[last].1.iter().any(|d| drawn_meets(d, &c)) {
@@ -2151,14 +2698,17 @@ impl SpotLayout {
 
     /// Lays out the groups `filter` shows whose pixels meet `view` and that
     /// are not laid out yet.
-    fn lay_out_view(&mut self, scene: &Scene, view: &View, filter: &Filter) {
+    fn lay_out_view(&mut self, scene: &Scene, view: &View, filter: &Filter, filter_mask: u16) {
         let v = world_view(view);
         for (gi, g) in scene.spots.iter().enumerate() {
             let e = &self.entries[gi];
             let Some(cover) = e.cover else {
                 continue;
             };
-            if e.laid.is_some() || !world_meets(&cover, &v) || !filter.shows_spots(g) {
+            if e.laid.is_some()
+                || !world_meets(&cover, &v)
+                || !filter.shows_spots_with_mask(g, filter_mask)
+            {
                 continue;
             }
             let first = self.batches.len();
@@ -2348,14 +2898,15 @@ impl SpotLayout {
             return 0;
         }
         let mut drawn = 0;
-        for b in &self.batches[range.clone()] {
+        for bi in range.clone() {
+            let b = &self.batches[bi];
             if let Some(copy) = self.frame_reads(b, &v) {
                 let role = if b.ignore {
                     Role::SpotIgnore
                 } else {
                     Role::Spot
                 };
-                batches.push((role, b.range.clone(), copy));
+                batches.push(Batch::spot(role, b.range.clone(), copy, bi as u32));
                 drawn += b.range.len();
             }
         }
@@ -2410,13 +2961,11 @@ impl SpotLayout {
         any.then(|| reads.map(to_view))
     }
 
-    /// Whether the run whose instances start at `start` draws a pixel of
-    /// view rectangle `c` in `view`.
-    fn meets(&self, start: u32, c: &[u32; 4], view: &View) -> bool {
-        let Ok(i) = self.batches.binary_search_by_key(&start, |b| b.range.start) else {
+    /// Whether spot batch `idx` draws a pixel of view rectangle `c` in `view`.
+    fn meets_batch(&self, idx: usize, c: &[u32; 4], view: &View) -> bool {
+        let Some(b) = self.batches.get(idx) else {
             return false;
         };
-        let b = &self.batches[i];
         let (ox, oy) = view.origin;
         let cw = [
             ox + c[0] as i32,
@@ -2507,7 +3056,11 @@ impl MapRenderer {
             Some(a) => {
                 self.alpha_default = false;
                 self.alpha_held.clear();
-                self.alpha_held.extend_from_slice(a);
+                // Tagged callers track identity via `tag`, so skip duplicating
+                // the full view-sized buffer on the CPU.
+                if tag.is_none() {
+                    self.alpha_held.extend_from_slice(a);
+                }
                 self.alpha_tag = tag;
                 std::borrow::Cow::Borrowed(a)
             }
@@ -2544,6 +3097,102 @@ impl MapRenderer {
                 depth_or_array_layers: 1,
             },
         );
+    }
+
+    /// Updates a single dirty sub-rectangle `rect` (`[x, y, width, height]`
+    /// in view pixels) of the light-alpha texture when it currently holds
+    /// `prev_tag` at `size`, advancing its tag to `new_tag`.
+    pub fn set_alpha_rect(
+        &mut self,
+        queue: &wgpu::Queue,
+        size: (u32, u32),
+        alpha: &[u8],
+        rect: [u32; 4],
+        prev_tag: u64,
+        new_tag: u64,
+    ) -> bool {
+        self.set_alpha_rects(queue, size, alpha, &[rect], prev_tag, new_tag)
+    }
+
+    /// Updates dirty sub-rectangles `rects` (`[x, y, width, height]` in view
+    /// pixels) of the light-alpha texture from the view-sized `alpha` buffer
+    /// when the texture already holds `prev_tag` at `size`, advancing its tag
+    /// to `new_tag`. Returns `false` (leaving the texture and tag unchanged)
+    /// when a full upload is required instead.
+    pub fn set_alpha_rects(
+        &mut self,
+        queue: &wgpu::Queue,
+        size: (u32, u32),
+        alpha: &[u8],
+        rects: &[[u32; 4]],
+        prev_tag: u64,
+        new_tag: u64,
+    ) -> bool {
+        let size = (size.0.max(1), size.1.max(1));
+        if (size.0 as usize).checked_mul(size.1 as usize) != Some(alpha.len())
+            || self.alpha.1 != size
+            || self.alpha_default
+            || self.alpha_tag != Some(prev_tag)
+        {
+            return false;
+        }
+        for &[x, y, dw, dh] in rects {
+            if dw == 0 || dh == 0 {
+                continue;
+            }
+            if x.checked_add(dw).is_none_or(|end| end > size.0)
+                || y.checked_add(dh).is_none_or(|end| end > size.1)
+            {
+                return false;
+            }
+        }
+        let stride = size.0 as usize;
+        for &[x, y, dw, dh] in rects {
+            if dw == 0 || dh == 0 {
+                continue;
+            }
+            let bytes: &[u8] = if x == 0 && y == 0 && dw == size.0 && dh == size.1 {
+                alpha
+            } else {
+                let packed_len = dw as usize * dh as usize;
+                self.alpha_scratch.clear();
+                self.alpha_scratch.reserve(packed_len);
+                let x0 = x as usize;
+                let w = dw as usize;
+                for row in y as usize..(y + dh) as usize {
+                    let start = row * stride + x0;
+                    self.alpha_scratch
+                        .extend_from_slice(&alpha[start..start + w]);
+                }
+                &self.alpha_scratch
+            };
+            self.stats.uploads += 1;
+            self.stats.upload_bytes += bytes.len() as u64;
+            self.stats.light_uploads += 1;
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &self.alpha.0,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d { x, y, z: 0 },
+                    aspect: wgpu::TextureAspect::All,
+                },
+                bytes,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    // Tightly packed sub-rect (`dw` bytes per row) for WebGL2 safety.
+                    bytes_per_row: Some(dw),
+                    rows_per_image: Some(dh),
+                },
+                wgpu::Extent3d {
+                    width: dw,
+                    height: dh,
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
+        self.alpha_held.clear();
+        self.alpha_tag = Some(new_tag);
+        true
     }
 }
 
@@ -2601,7 +3250,11 @@ fn backdrop_texture(device: &wgpu::Device, size: (u32, u32)) -> wgpu::Texture {
 }
 
 /// An empty atlas texture of `layers` layers of `side` × `side`.
-fn atlas_texture(device: &wgpu::Device, side: u32, layers: u32) -> wgpu::Texture {
+fn atlas_texture(device: &wgpu::Device, side: u32, layers: u32, copy_src: bool) -> wgpu::Texture {
+    let mut usage = wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST;
+    if copy_src {
+        usage |= wgpu::TextureUsages::COPY_SRC;
+    }
     device.create_texture(&wgpu::TextureDescriptor {
         label: Some("map atlas"),
         size: wgpu::Extent3d {
@@ -2613,7 +3266,7 @@ fn atlas_texture(device: &wgpu::Device, side: u32, layers: u32) -> wgpu::Texture
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
         format: wgpu::TextureFormat::R8Uint,
-        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        usage,
         view_formats: &[],
     })
 }
@@ -2773,7 +3426,8 @@ fn bind_group(
 /// Creates a colour target of `format` and a depth buffer for a view of
 /// `size`. A target of [`COLOR_FORMAT`]'s sRGB form lists [`COLOR_FORMAT`]
 /// among its view formats, for the pass to draw through (design: render
-/// (#531)).
+/// (#531)). The sRGB form requires [`wgpu::DownlevelFlags::VIEW_FORMATS`].
+/// On adapters without it, request [`COLOR_FORMAT`] directly.
 pub fn targets(
     device: &wgpu::Device,
     size: (u32, u32),
@@ -2831,6 +3485,7 @@ mod tests {
     #[test]
     fn backdrop_copies_share_breaks_only_where_nothing_changed() {
         let r = |x, y, w, h| [x, y, w, h];
+        let aabb = |rc: [u32; 4]| [rc[0], rc[1], rc[0] + rc[2], rc[1] + rc[3]];
         // Instances: 0 opaque over the left, 1 blending on the right, 2
         // blending further right, 3 blending over 0, 4 opaque over 1.
         let rects = [
@@ -2841,11 +3496,11 @@ mod tests {
             r(20, 0, 2, 2),
         ];
         let batches: Vec<Batch> = vec![
-            (Role::Writer, 0..1, None),
-            (Role::BlendReader, 1..2, Some(rects[1])),
-            (Role::BlendReader, 2..3, Some(rects[2])),
-            (Role::BlendReader, 3..4, Some(rects[3])),
-            (Role::Reader, 4..5, None),
+            Batch::item(Role::Writer, 0..1, None, aabb(rects[0])),
+            Batch::item(Role::BlendReader, 1..2, Some(rects[1]), aabb(rects[1])),
+            Batch::item(Role::BlendReader, 2..3, Some(rects[2]), aabb(rects[2])),
+            Batch::item(Role::BlendReader, 3..4, Some(rects[3]), aabb(rects[3])),
+            Batch::item(Role::Reader, 4..5, None, aabb(rects[4])),
         ];
         let p = passes(batches, &rects);
         // The first pass (it clears) has no copy; 1 begins a pass; 2 shares
@@ -2861,10 +3516,10 @@ mod tests {
         // a new pass with its own copy.
         let rects = [r(0, 0, 4, 4), r(10, 0, 4, 4), r(12, 2, 4, 4), r(0, 0, 1, 1)];
         let batches: Vec<Batch> = vec![
-            (Role::Tile, 0..1, None),
-            (Role::BlendWriter, 1..2, Some(rects[1])),
-            (Role::BlendIgnore, 2..3, Some(rects[2])),
-            (Role::Spot, 3..4, Some(rects[3])),
+            Batch::item(Role::Tile, 0..1, None, aabb(rects[0])),
+            Batch::item(Role::BlendWriter, 1..2, Some(rects[1]), aabb(rects[1])),
+            Batch::item(Role::BlendIgnore, 2..3, Some(rects[2]), aabb(rects[2])),
+            Batch::spot(Role::Spot, 3..4, Some(rects[3]), 0),
         ];
         let p = passes(batches, &rects);
         assert_eq!(
@@ -2875,17 +3530,152 @@ mod tests {
         // Every run is kept, in order.
         let order: Vec<u32> = p
             .iter()
-            .flat_map(|(_, b)| b.iter().map(|b| b.1.start))
+            .flat_map(|(_, b)| b.iter().map(|b| b.range.start))
             .collect();
         assert_eq!(order, vec![0, 1, 2, 3]);
 
         // A frame that starts with a blending run, and one with no runs.
         let rects = [r(0, 0, 1, 1)];
-        let p = passes(vec![(Role::Spot, 0..1, Some(rects[0]))], &rects);
+        let p = passes(
+            vec![Batch::spot(Role::Spot, 0..1, Some(rects[0]), 0)],
+            &rects,
+        );
         assert_eq!(p.len(), 2);
         assert!(p[0].0.is_empty() && p[0].1.is_empty());
         assert_eq!(p[1].0, vec![rects[0]]);
         assert_eq!(passes(Vec::new(), &[]).len(), 1);
+    }
+
+    #[test]
+    fn role_index_matches_roles_table() {
+        for (i, &role) in ROLES.iter().enumerate() {
+            assert_eq!(role.index(), i, "{role:?}");
+        }
+    }
+
+    #[test]
+    fn coalesce_copies_stops_before_a_scan_exceeding_the_budget() {
+        // The first 64 disjoint copies use 2016 of 2048 comparisons.
+        // Even a duplicate of the first must pass through unchanged once
+        // the next scan cannot fit. No containment pass runs at the end.
+        let mut copies: Vec<_> = (0..64).map(|i| [100 * i, 100 * i, 10, 10]).collect();
+        copies.push(copies[0]);
+        let expected = copies.clone();
+        coalesce_copies(&mut copies);
+        assert_eq!(copies, expected);
+    }
+
+    #[test]
+    fn coalesce_copies_dedups_and_respects_waste_cap() {
+        // Contained and small-waste overlapping rects merge cleanly.
+        let mut copies = vec![[10, 10, 40, 40], [20, 20, 10, 10], [35, 20, 30, 30]];
+        coalesce_copies(&mut copies);
+        assert_eq!(copies, vec![[10, 10, 55, 40]]);
+
+        // Overlapping 200x200 rects offset by (10, 10) add 200 px waste <= 4096 and merge.
+        let mut small_overlap = vec![[0, 0, 200, 200], [10, 10, 200, 200]];
+        coalesce_copies(&mut small_overlap);
+        assert_eq!(small_overlap, vec![[0, 0, 210, 210]]);
+
+        // Overlapping 200x200 rects offset by (50, 50) cover 57,500 px inside a
+        // 62,500 px union (5,000 px true waste > 4,096) and must NOT merge.
+        let mut big_overlap = vec![[0, 0, 200, 200], [50, 50, 200, 200]];
+        coalesce_copies(&mut big_overlap);
+        assert_eq!(big_overlap, vec![[0, 0, 200, 200], [50, 50, 200, 200]]);
+
+        // Two far-apart small rects exceed COPY_MERGE_WASTE and stay separate.
+        let mut far = vec![[0, 0, 10, 10], [400, 400, 10, 10]];
+        coalesce_copies(&mut far);
+        assert_eq!(far.len(), 2);
+
+        // Two crossing thin strips have huge union waste and stay separate.
+        let mut cross = vec![[0, 250, 500, 2], [250, 0, 2, 500]];
+        coalesce_copies(&mut cross);
+        assert_eq!(cross.len(), 2);
+
+        // 200 disjoint rects hit the bounded work budget and preserve all rects.
+        let expected: Vec<[u32; 4]> = (0..200u32).map(|i| [i * 100, i * 100, 10, 10]).collect();
+        let mut many = expected.clone();
+        coalesce_copies(&mut many);
+        assert_eq!(many, expected);
+    }
+
+    #[test]
+    fn cell_cull_tracks_primary_tile_depth_and_signed_companion_refs() {
+        use crate::compose::SignedImage;
+        use crate::scene::{Group, Item};
+        use glasnost_fmt::image::IndexedImage;
+
+        let mut s = Scene::default();
+        let tile_img = s.add_image(IndexedImage::new(8, 8, vec![1; 64]).unwrap());
+        let tile_depth = s.add_image(IndexedImage::new(8, 8, vec![2; 64]).unwrap());
+        let unused_img = s.add_image(IndexedImage::new(8, 8, vec![3; 64]).unwrap());
+        s.signed
+            .push(SignedImage::from_companion_bytes(4, 4, &[1; 16]));
+        s.signed
+            .push(SignedImage::from_companion_bytes(4, 4, &[2; 16]));
+        // Tile using primary image 0 + depth image 1.
+        s.items.push(Item {
+            image: tile_img,
+            x: 0,
+            y: 0,
+            test: DepthTest::Tile,
+            depth: ItemDepth::Tile {
+                depth: Some(tile_depth),
+                reference_row: 0,
+            },
+            paint: Paint::Row(0),
+            group: Group::Tiles,
+            provisional: false,
+            object: None,
+            stack: None,
+        });
+        // Profile item using signed companion 0 and an out-of-bounds missing image 99.
+        s.items.push(Item {
+            image: 99,
+            x: 0,
+            y: 0,
+            test: DepthTest::Writer,
+            depth: ItemDepth::Profile {
+                profile: Profile::Flat,
+                bias: 0,
+                companion: Some((0, 0, 0)),
+            },
+            paint: Paint::Row(0),
+            group: Group::Buildings,
+            provisional: false,
+            object: None,
+            stack: None,
+        });
+        // Profile item referencing out-of-bounds missing signed companion 7.
+        s.items.push(Item {
+            image: tile_img,
+            x: 8,
+            y: 0,
+            test: DepthTest::Reader,
+            depth: ItemDepth::Profile {
+                profile: Profile::Flat,
+                bias: 0,
+                companion: Some((7, 0, 0)),
+            },
+            paint: Paint::Row(0),
+            group: Group::Buildings,
+            provisional: false,
+            object: None,
+            stack: None,
+        });
+        s.cell_pass_len = s.items.len();
+
+        let cull = CellCull::new(&s, 1, None);
+        assert!(cull.uses_image(tile_img));
+        assert!(cull.uses_image(tile_depth));
+        assert!(!cull.uses_image(unused_img));
+        assert!(!cull.uses_image(50), "unreferenced newly appended image");
+        assert!(cull.uses_image(99), "previously missing referenced image");
+        assert!(cull.uses_signed(0));
+        assert!(!cull.uses_signed(1));
+        assert!(!cull.uses_signed(2), "unreferenced newly appended signed");
+        assert!(cull.uses_signed(7), "previously missing referenced signed");
     }
 
     /// Whether no two of `placed` (slot and size) overlap.

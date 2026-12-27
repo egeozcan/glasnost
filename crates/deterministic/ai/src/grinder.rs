@@ -197,10 +197,12 @@ impl Special {
         script: &Script,
         own: &[ObjectId],
         w: &World,
+        absorber_room: bool,
         out: &mut Vec<Order>,
     ) {
         let house = script.house;
-        let buildings = grinders(w, house);
+        let summary = script.own_summary(w);
+        let buildings = &summary.grinders;
         if buildings.is_empty() {
             return;
         }
@@ -213,7 +215,6 @@ impl Special {
             .copied()
             .filter(|&id| (!ordered.contains(&id) || held_by_controller(w, id)) && free(w, id))
             .collect();
-        let absorber_room = crate::absorber::room_left(w, house);
         let controlled: Vec<ObjectId> = free
             .iter()
             .copied()

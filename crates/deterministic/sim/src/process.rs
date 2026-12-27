@@ -434,17 +434,20 @@ fn fall_back_infantry(w: &mut World, id: ObjectId, placement: bool) {
 /// Claim 15 (vehicles).
 fn fall_back_vehicle(w: &mut World, id: ObjectId, placement: bool) {
     let r = w.rules_arc();
-    let Some(o) = w.obj(id).cloned() else { return };
-    let Some(u) = r.unit(o.kind, o.type_index) else {
+    let Some(o) = w.obj(id) else { return };
+    let (kind, type_index, pos, owner, contact) = (o.kind, o.type_index, o.pos, o.owner, o.contact);
+    let (cur, queued) = (o.beh.current, o.beh.queued);
+    let (has_attack_move, mut dest, has_queued_dests) =
+        (o.attack_move.is_some(), o.dest, !o.queued_dests.is_empty());
+    let Some(u) = r.unit(kind, type_index) else {
         return;
     };
-    let cur = o.beh.current;
     // spec: S-0215 claim 15 (nothing is queued while patrol, area guard, unload or eaten is current, or while enter towards a bunker it is in contact with and not yet standing on that bunker's cell)
     let blocked = matches!(
         cur,
         Some(Behaviour::Patrol | Behaviour::AreaGuard | Behaviour::Unload | Behaviour::Eaten)
     ) || (cur == Some(Behaviour::Enter)
-        && o.contact.is_some_and(|k| {
+        && contact.is_some_and(|k| {
             crate::structures::bunker::is_bunker(w, k)
                 && !crate::structures::bunker::standing_on(w, k, id)
         }));
@@ -465,11 +468,10 @@ fn fall_back_vehicle(w: &mut World, id: ObjectId, placement: bool) {
         }
     };
     // spec: S-0215 claim 15 row 1 (attack-move memory, or wait: nothing changes)
-    if o.attack_move.is_some() || cur == Some(Behaviour::Wait) {
+    if has_attack_move || cur == Some(Behaviour::Wait) {
         return;
     }
-    let mut dest = o.dest;
-    if dest.is_none() && !o.queued_dests.is_empty() {
+    if dest.is_none() && has_queued_dests {
         // spec: S-0215 claim 15 row 2 (the first queued destination becomes the destination)
         if let Some(ob) = w.obj_mut(id) {
             let first = ob.queued_dests.remove(0);
@@ -484,19 +486,19 @@ fn fall_back_vehicle(w: &mut World, id: ObjectId, placement: bool) {
     }
     if u.harvester {
         // spec: S-0215 claim 15 row 4 (harvesters; the resource land test is skipped in the placement fall-back)
-        if o.contact.is_some()
+        if contact.is_some()
             || cur == Some(Behaviour::Harvest)
-            || o.beh.queued == Some(Behaviour::Harvest)
+            || queued == Some(Behaviour::Harvest)
         {
             return;
         }
         clear(w);
         let on_ore = w
             .cells
-            .cell(o.pos.cell())
+            .cell(pos.cell())
             .is_some_and(|c| c.land == glasnost_map::terrain::land::TIBERIUM);
         // spec: S-0215 claim 15 row 4 and Terms (the exception off the resource land type is for human-controlled harvesters; the neutral and special houses' harvesters queue harvest wherever they stand)
-        let human = o.owner.is_none_or(|h| w.houses[usize::from(h.0)].human);
+        let human = owner.is_none_or(|h| w.houses[usize::from(h.0)].human);
         queue(
             w,
             if placement || on_ore || !human {
@@ -515,7 +517,7 @@ fn fall_back_vehicle(w: &mut World, id: ObjectId, placement: bool) {
             crate::econ::inplace::Form::Deploying { .. }
         );
         let unloading_into = cur == Some(Behaviour::Unload)
-            && crate::econ::deploy::deploys_into(w, o.kind, o.type_index).is_some();
+            && crate::econ::deploy::deploys_into(w, kind, type_index).is_some();
         if deploying || unloading_into || cur == Some(Behaviour::AreaGuard) {
             return;
         }
@@ -531,7 +533,7 @@ fn fall_back_vehicle(w: &mut World, id: ObjectId, placement: bool) {
     if cur.is_some_and(|b| r.behaviour(b).zombie || r.behaviour(b).paralysed) {
         return;
     }
-    let skill = o.owner.map_or(0, |h| w.houses[usize::from(h.0)].skill);
+    let skill = owner.map_or(0, |h| w.houses[usize::from(h.0)].skill);
     let area = guard_area_ability(w, id) || u.default_to_guard_area;
     // spec: S-0215 claim 15 row 10 (skill below the area-guard threshold, without the ability or the type default)
     if skill < r.general.iq_guard_area && !area {
@@ -789,12 +791,11 @@ fn second_start(w: &mut World, id: ObjectId) {
 
 /// One processing; returns the delay chosen.
 fn process(w: &mut World, id: ObjectId) -> i32 {
-    let Some(o) = w.obj(id).cloned() else {
+    let Some((cur, kind)) = w.obj(id).map(|o| (o.beh.current, o.kind)) else {
         return NO_RULE_DELAY;
     };
-    let cur = o.beh.current;
     // spec: S-0215 claim 31 (deploying infantry: its rules take precedence in guard and area guard)
-    if o.kind == Kind::Infantry
+    if kind == Kind::Infantry
         && matches!(
             cur,
             Some(Behaviour::Guard | Behaviour::Sticky | Behaviour::AreaGuard)
@@ -803,7 +804,7 @@ fn process(w: &mut World, id: ObjectId) -> i32 {
     {
         return d;
     }
-    match (cur, o.kind) {
+    match (cur, kind) {
         // spec: S-0215 claim 4 and table T1 (move has no processing rule for buildings: nothing, 450 ticks, no draw); S-0402 claim 27a (a field-seeking building's move does not move it, request packing or clear its guard spot)
         (Some(Behaviour::Move), Kind::Building) => NO_RULE_DELAY,
         (Some(Behaviour::Move), _) => process_move(w, id),
@@ -1140,11 +1141,20 @@ fn deployed_firing(w: &mut World, id: ObjectId) {
 /// not apply (claim 31, a documented departure).
 fn auto_deploy(w: &mut World, id: ObjectId) -> Option<i32> {
     let t = w.tick;
-    let o = w.obj(id)?.clone();
+    let o = w.obj(id)?;
+    let (kind, type_index, owner_id, guard_spot, pos, start_tick, no_dest) = (
+        o.kind,
+        o.type_index,
+        o.owner,
+        o.guard_spot,
+        o.pos,
+        o.beh.start_tick,
+        o.dest.is_none(),
+    );
     let r = w.rules_arc();
-    let u = r.unit(o.kind, o.type_index)?;
+    let u = r.unit(kind, type_index)?;
     // spec: S-0215 claim 31 (the last row: an owner that is not human-controlled; Terms, houses in our engine: the neutral and special houses, and a test-only computer-controlled player house)
-    let owner = o.owner.map(|h| &w.houses[usize::from(h.0)]);
+    let owner = owner_id.map(|h| &w.houses[usize::from(h.0)]);
     if owner.is_none_or(|h| h.human) {
         return None;
     }
@@ -1155,14 +1165,14 @@ fn auto_deploy(w: &mut World, id: ObjectId) -> Option<i32> {
         .and_then(|i| r.general.auto_deploy_delays.get(i).copied().flatten())?;
     let fires = u.raw.deploy_fire.unwrap_or(false);
     let immune = u.raw.immune_to_radiation.unwrap_or(false);
-    let on_spot = match o.guard_spot {
+    let on_spot = match guard_spot {
         None => true,
-        Some(Target::Cell(c)) => c == o.pos.cell(),
-        Some(Target::Object(x)) => w.obj(x).is_some_and(|g| g.pos.cell() == o.pos.cell()),
+        Some(Target::Cell(c)) => c == pos.cell(),
+        Some(Target::Object(x)) => w.obj(x).is_some_and(|g| g.pos.cell() == pos.cell()),
     };
     // spec: S-0215 claim 31 (deploys to fire, not immune, undeploy delay negative, no destination, no guard spot or on its cell, and t > t_s + A with the sum wrapping)
-    let due = t > o.beh.start_tick.wrapping_add(a);
-    if !(fires && !immune && undeploy_delay(w, id) < 0 && o.dest.is_none() && on_spot && due) {
+    let due = t > start_tick.wrapping_add(a);
+    if !(fires && !immune && undeploy_delay(w, id) < 0 && no_dest && on_spot && due) {
         return None;
     }
     if moving(w, id) {
@@ -1181,22 +1191,20 @@ fn auto_deploy(w: &mut World, id: ObjectId) -> Option<i32> {
 fn process_unload_infantry(w: &mut World, id: ObjectId) -> i32 {
     let stale = w.rules().quirks.stale_suspended_revert; // spec: S-0215 Edge cases (quirks.stale_suspended_revert)
     let t = w.tick;
-    let Some(o) = w.obj(id).cloned() else {
+    let Some(o) = w.obj(id) else {
         return NO_RULE_DELAY;
     };
-    let deployer = w
-        .rules()
-        .unit(o.kind, o.type_index)
-        .is_some_and(|u| u.deployer);
-    if !deployer {
-        // spec: S-0215 claim 30 (any other infantry unit does nothing in unload: 450 ticks, no draw)
-        return NO_RULE_DELAY;
-    }
+    let (kind, type_index, pos) = (o.kind, o.type_index, o.pos);
     let deployed = o
         .infantry
         .as_ref()
         .and_then(|s| s.seq)
         .is_some_and(Seq::is_deploy);
+    let deployer = w.rules().unit(kind, type_index).is_some_and(|u| u.deployer);
+    if !deployer {
+        // spec: S-0215 claim 30 (any other infantry unit does nothing in unload: 450 ticks, no draw)
+        return NO_RULE_DELAY;
+    }
     let delay = undeploy_delay(w, id);
     let d = if deployed {
         if delay < 0 {
@@ -1211,7 +1219,7 @@ fn process_unload_infantry(w: &mut World, id: ObjectId) -> i32 {
         // spec: S-0215 claim 30 and Terms (the deploy weapon: the secondary, or the primary for a type with the spray-attack flag)
         let spray = w
             .rules()
-            .unit(o.kind, o.type_index)
+            .unit(kind, type_index)
             .is_some_and(|u| u.raw.spray_attack.unwrap_or(false));
         let slot = if spray { 0 } else { 1 };
         let area = crate::combat::weapon::slot_weapon(w, id, slot)
@@ -1219,14 +1227,14 @@ fn process_unload_infantry(w: &mut World, id: ObjectId) -> i32 {
         // spec: S-0215 r139 claim 30, Terms and Import mapping (the type singled out by name carries the named area-fire deployer flag; quirks.named_deploy_area_fire off ignores it, Edge cases and quirks; Q-3100) (#232)
         let named = w.rules().quirks.named_deploy_area_fire
             && w.rules()
-                .unit(o.kind, o.type_index)
+                .unit(kind, type_index)
                 .is_some_and(|u| u.raw.named_area_fire_deployer.unwrap_or(false));
         if area
             && !named
             && let Some(ob) = w.obj_mut(id)
         {
             // spec: S-0215 claim 30 (a deploy weapon with the area-fire flag: a unit of the type singled out by name aims at nothing new, a unit of any other type takes its own cell as its target)
-            crate::spawn::set_own_target(ob, Some(Target::Cell(o.pos.cell())));
+            crate::spawn::set_own_target(ob, Some(Target::Cell(pos.cell())));
             // spec: S-0301 claim 5, Moment of a retarget's let-go (at the change of the firer's target)
             crate::emitters::retarget_let_go(w, id);
         }
@@ -1668,11 +1676,11 @@ fn building_taker(w: &World, id: ObjectId, eaten: bool) -> bool {
 /// and target the actor has when the processing begins, and only that row
 /// applies. Returns the delay.
 pub(crate) fn process_capture(w: &mut World, id: ObjectId, eaten: bool) -> i32 {
-    let Some(o) = w.obj(id).cloned() else {
+    let Some((dest, target)) = w.obj(id).map(|o| (o.dest, o.target)) else {
         return NO_RULE_DELAY;
     };
-    if o.dest.is_none() {
-        let target_building = match o.target {
+    if dest.is_none() {
+        let target_building = match target {
             Some(Target::Object(t)) => w
                 .obj(t)
                 .is_some_and(|x| x.kind == Kind::Building && x.on_map),
@@ -1680,7 +1688,7 @@ pub(crate) fn process_capture(w: &mut World, id: ObjectId, eaten: bool) -> i32 {
         };
         if target_building && building_taker(w, id, eaten) {
             // spec: S-0215 claim 28 row 1 (no destination; the target a building and the actor a building taker: the target becomes its destination)
-            crate::econ::assign_destination(w, id, o.target);
+            crate::econ::assign_destination(w, id, target);
         } else {
             // spec: S-0215 claim 28 row 2 (no destination, any other case: it falls back to rest, claims 14 and 15, S-0501 claim 18 for an aircraft)
             fall_back(w, id, false);
@@ -1709,7 +1717,7 @@ pub(crate) fn process_capture(w: &mut World, id: ObjectId, eaten: bool) -> i32 {
                 capture_hunt_rule(w, id, eaten);
             }
         }
-    } else if o.target.is_none() {
+    } else if target.is_none() {
         // spec: S-0215 claim 28 row 4 (a destination and no target: the hunt rule applies)
         capture_hunt_rule(w, id, eaten);
     }
@@ -2026,10 +2034,9 @@ fn process_open(w: &mut World, id: ObjectId) -> i32 {
     }
     let (td, tc) = gate_times(w, id);
     let snaps = w.rules().quirks.gate_reverse_snaps;
-    let Some(o) = w.obj(id).cloned() else {
+    let Some((gate, progress)) = w.obj(id).map(|o| (o.beh.gate, o.beh.progress)) else {
         return NO_RULE_DELAY;
     };
-    let gate = o.beh.gate;
     let set = |w: &mut World, next: i32, door: Door, restart: bool| {
         if let Some(ob) = w.obj_mut(id) {
             ob.beh.progress = next;
@@ -2047,7 +2054,7 @@ fn process_open(w: &mut World, id: ObjectId) -> i32 {
     // spec: S-0215 Constants (the delay of a gate's open stages other than Std: 0 ticks, no draw)
     const NOW: i32 = 0;
     // spec: S-0215 claim 35 (c) (the stage table; Std is the standard delay with the rate of open, one draw)
-    match o.beh.progress {
+    match progress {
         stage::START => match gate.door {
             Door::Open => {
                 // spec: S-0215 claim 35 (c) (start, at rest open: countdown restarted, waiting, Std)

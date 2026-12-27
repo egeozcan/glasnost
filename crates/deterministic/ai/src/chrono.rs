@@ -48,7 +48,7 @@ impl Special {
         w: &World,
         out: &mut Vec<Order>,
     ) {
-        let enemies = script.seen_enemies(w);
+        let mut erasable_enemies: Option<Vec<(i64, ObjectId, glasnost_map::CellXY)>> = None;
         for &id in own {
             if !temporal::type_beam(w, id)
                 || !temporal::has_beam(w, id)
@@ -61,15 +61,35 @@ impl Special {
             let Some(at) = w.obj(id).map(|o| o.pos.cell()) else {
                 continue;
             };
-            let best = enemies
-                .iter()
-                .filter(|&&(e, _)| {
-                    erasable(w, e)
-                        && scripted::can_attack(w, id, e)
-                        && self.memory.ok(w, id, Target::Object(e))
-                })
-                .min_by_key(|&&(e, c)| (-i64::from(actual_cost(w, e)), dist2(c, at), e));
-            let Some(&(e, _)) = best else { continue };
+            let candidates = erasable_enemies.get_or_insert_with(|| {
+                let mut v: Vec<(i64, ObjectId, glasnost_map::CellXY)> = script
+                    .seen_enemies(w)
+                    .iter()
+                    .copied()
+                    .filter(|&(e, _)| erasable(w, e))
+                    .map(|(e, c)| (-i64::from(actual_cost(w, e)), e, c))
+                    .collect();
+                v.sort_unstable_by_key(|&(neg_cost, e, _)| (neg_cost, e));
+                v
+            });
+            let mut best: Option<(i64, i64, ObjectId)> = None;
+            for &(neg_cost, e, c) in candidates.iter() {
+                // `candidates` is sorted by `neg_cost` ascending, so once
+                // `neg_cost > best.0` no remaining enemy can improve `best`.
+                if let Some((best_cost, _, _)) = best
+                    && neg_cost > best_cost
+                {
+                    break;
+                }
+                let key = (neg_cost, dist2(c, at), e);
+                if best.is_some_and(|b| key >= b) {
+                    continue;
+                }
+                if scripted::can_attack(w, id, e) && self.memory.ok(w, id, Target::Object(e)) {
+                    best = Some(key);
+                }
+            }
+            let Some((_, _, e)) = best else { continue };
             out.push(Order::Behaviour {
                 actor: id,
                 behaviour: Behaviour::Attack,

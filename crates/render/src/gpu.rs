@@ -242,6 +242,9 @@ pub struct SharedDevice {
     pub queue: wgpu::Queue,
     /// The adapter it was opened on.
     pub info: wgpu::AdapterInfo,
+    /// Optional capabilities of this adapter, including support for
+    /// alternative texture view formats.
+    pub downlevel_flags: wgpu::DownlevelFlags,
 }
 
 /// Why [`shared_device`] has no device; the original errors as text, so
@@ -296,6 +299,7 @@ pub fn shared_device() -> Result<SharedDevice, SharedGpuError> {
                     device,
                     queue,
                     info,
+                    downlevel_flags: adapter.get_downlevel_capabilities().flags,
                 })
             })
         })

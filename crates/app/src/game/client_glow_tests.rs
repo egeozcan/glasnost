@@ -75,11 +75,11 @@ fn shroud_200() -> CoverSprites {
             } else {
                 254
             };
-            Some(CoverFrame {
-                image: IndexedImage::new(w, h, vec![v; (w * h) as usize]).unwrap(),
-                x: 0,
-                y: 0,
-            })
+            Some(CoverFrame::new(
+                IndexedImage::new(w, h, vec![v; (w * h) as usize]).unwrap(),
+                0,
+                0,
+            ))
         })
         .collect();
     CoverSprites {
@@ -105,6 +105,10 @@ struct GlowGame {
 /// object number is lower, and is left off the map, for [`place_b`]: one
 /// cell down and right of A, on a cell at height level 1.
 fn glow_client() -> GlowGame {
+    glow_client_with_value(254)
+}
+
+fn glow_client_with_value(value: u8) -> GlowGame {
     let mut c = client((800, 600), 100);
     // As `start_by_keyboard`, up to the start job.
     key(&mut c, Key::Enter);
@@ -165,7 +169,7 @@ fn glow_client() -> GlowGame {
         );
     }
     let mut assets = std::mem::take(&mut loaded.assets);
-    assets.insert(b"GLOWA.SHP", glow_sprite(RECT_A, 254));
+    assets.insert(b"GLOWA.SHP", glow_sprite(RECT_A, value));
     assets.insert(b"GLOWB.SHP", glow_sprite(RECT_B, 64));
     // The live drawing state again, on the new import and assets.
     let old = loaded.live.take().expect("a live game");
@@ -413,6 +417,45 @@ fn glows_act_in_the_order_the_game_gives_by_claim_12() {
         alpha_with(s, &[gb, gc]) == s.light_alpha(),
         "a game put in place: B acts first, then C, as that game's order gives"
     );
+}
+
+/// spec: S-0110 claims 6 and 11. Only glows meeting the view enter its
+/// cache key. The same index in a new live drawing may hold new pixels.
+#[test]
+fn kept_light_tracks_the_visible_glow_images() {
+    use std::sync::Arc;
+    let mut game = glow_client();
+    let mut reloaded = glow_client();
+    let mut replacement = glow_client_with_value(64);
+    let s = session_mut(&mut game.c);
+    let mut key = cover::ShroudKey::default();
+    let view = s.view();
+    assert!(!s.refresh_light_art(&mut key));
+    s.update_shroud_inputs(&mut key, s.shroud_state(&view), s.light_glows());
+    assert_eq!(key.glows.len(), 1);
+    assert!(s.shroud_inputs_match(&mut key, &s.shroud_state(&view)));
+    let original = s.light_alpha();
+    s.loaded.live = session_mut(&mut reloaded.c).loaded.live.take();
+    let art = s.loaded.live.as_ref().unwrap().light_glows().art();
+    assert!(!Arc::ptr_eq(key.glow_art.as_ref().unwrap(), art));
+    assert!(s.refresh_light_art(&mut key));
+    assert!(s.shroud_inputs_match(&mut key, &s.shroud_state(&view)));
+    assert!(Arc::ptr_eq(key.glow_art.as_ref().unwrap(), art));
+
+    s.loaded.live = session_mut(&mut replacement.c).loaded.live.take();
+    assert_eq!(key.glows, s.light_glows());
+    assert!(original != s.light_alpha());
+    assert!(!s.refresh_light_art(&mut key));
+
+    s.scroll((5000, 5000));
+    let view = s.view();
+    assert_eq!(
+        s.loaded.live.as_ref().unwrap().light_glows().placed().len(),
+        1
+    );
+    s.update_shroud_inputs(&mut key, s.shroud_state(&view), s.light_glows());
+    assert!(key.glows.is_empty());
+    assert!(s.shroud_inputs_match(&mut key, &s.shroud_state(&view)));
 }
 
 /// #476 with design: render (#118, #112): a window draw that keeps its

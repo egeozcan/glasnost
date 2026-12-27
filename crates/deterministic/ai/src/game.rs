@@ -178,11 +178,14 @@ impl Game {
             return;
         }
         let on = p.on();
-        // design: own AI (AP1's seam): every house's own list from one pass
-        // over the objects, made when the first brain thinks; the brains'
-        // orders do not change the objects (`scripted::own_by_house`). The
+        // design: own AI (AP1's seam): one pass over the objects builds a
+        // shared per-tick roster when the first seat thinks; the seats'
+        // orders do not change the objects (`scripted::TickRoster`). The
         // bench counts the pass in that first brain's AI time.
-        let mut own: Option<Vec<Vec<glasnost_sim::world::ObjectId>>> = None;
+        let mut roster: Option<Arc<crate::scripted::TickRoster>> = None;
+        // The former per-house list was consumed by its first seat,
+        // even on a skipped Raptor tick. Loaded saves can repeat a seat.
+        let mut consumed = [false; u8::MAX as usize + 1];
         for b in &mut self.seats {
             let h = b.house();
             if victory::defeated(&self.world, h) || self.world.houses[usize::from(h.0)].removed {
@@ -192,22 +195,40 @@ impl Game {
                 p.mark(Phase::Think(h.0));
             }
             if glasnost_sim::deathmatch::active(&self.world) {
-                for order in crate::deathmatch::think(&self.world, h, self.replay.setup.seed) {
+                if !crate::scripted::thinks_at(h, self.world.tick) {
+                    continue;
+                }
+                let roster = roster.get_or_insert_with(|| {
+                    if on {
+                        p.mark(Phase::Part("ai:own_by_house"));
+                    }
+                    crate::scripted::TickRoster::new(&self.world)
+                });
+                for order in crate::deathmatch::think_with_roster(
+                    &self.world,
+                    h,
+                    self.replay.setup.seed,
+                    Arc::clone(roster),
+                ) {
                     orders::issue(&mut self.world, h, order);
                 }
                 continue;
             }
-            let lists = own.get_or_insert_with(|| {
+            let repeated = std::mem::replace(&mut consumed[usize::from(h.0)], true);
+            if !b.needs_tick(&self.world) {
+                continue;
+            }
+            let roster = roster.get_or_insert_with(|| {
                 if on {
                     p.mark(Phase::Part("ai:own_by_house"));
                 }
-                crate::scripted::own_by_house(&self.world)
+                crate::scripted::TickRoster::new(&self.world)
             });
-            let list = lists
-                .get_mut(usize::from(h.0))
-                .map(std::mem::take)
-                .unwrap_or_default();
-            let orders = b.think(&self.world, Some(list.into()), p);
+            let orders = if repeated {
+                b.think(&self.world, Some(Arc::from([])), p)
+            } else {
+                b.think_with_roster(&self.world, Arc::clone(roster), p)
+            };
             if on {
                 p.mark(Phase::Issue);
             }
@@ -351,18 +372,149 @@ impl Game {
 
     /// [`Game::save`] and [`Game::state_hash`] together, the world
     /// serialized once for both: the same bytes and the same hash as the
-    /// two calls give (#565). The world's saved bytes are its state bytes
-    /// after a head of the format version and the rules hash; were they
-    /// ever not, the hash is taken apart, as [`Game::state_hash`] takes it.
+    /// two calls give (#565). Writes the world straight into a capacity-hinted
+    /// save buffer while feeding the exact same state bytes to SHA-256 in the
+    /// same pass.
     pub fn save_and_state_hash(&self) -> (Vec<u8>, String) {
-        let world = save::save(&self.world);
-        let head = postcard::to_allocvec(&(save::FORMAT_VERSION, self.world.rules().hash.as_str()))
-            .expect("the save head serializes");
-        let world_hash = match world.strip_prefix(head.as_slice()) {
-            Some(state) => hex(&Sha256::digest(state)),
-            None => save::state_hash(&self.world),
-        };
-        (self.save_from(&world), self.hash_with(&world_hash))
+        self.save_and_state_hash_with_hint(self.world_save_hint())
+    }
+
+    /// Capacity estimate for the serialized world save bytes, avoiding
+    /// repeated `Vec` doublings during checkpoint serialization.
+    fn world_save_hint(&self) -> usize {
+        // The two synthetic skirmishes use about 45 bytes per cell
+        // with two shrouds. Each shroud adds three dense tables whose
+        // entries usually fit in one postcard byte. The fixed allowance
+        // for the replay and seats is added only by the outer writer.
+        // nocite: estimates for our own save buffer
+        const CELL_BYTES: usize = 39;
+        const SHROUD_BYTES: usize = 3; // nocite: our own save buffer
+        const OBJECT_BYTES: usize = 320; // nocite: our own save buffer
+        let cells = self.world.cells.grid.len();
+        let shroud_houses = self
+            .world
+            .econ
+            .shroud
+            .houses
+            .iter()
+            .filter(|h| h.is_some())
+            .count();
+        cells
+            .saturating_mul(CELL_BYTES + shroud_houses * SHROUD_BYTES)
+            .saturating_add(self.world.objects.len().saturating_mul(OBJECT_BYTES))
+    }
+
+    fn save_and_state_hash_with_hint(&self, world_hint: usize) -> (Vec<u8>, String) {
+        // nocite: postcard varint bound (5 bytes for u32 + 10 bytes for u64)
+        const MAX_HEADER: usize = 16;
+        // nocite: buffer size of our own save writer (chunk fed to SHA-256 while cache-hot)
+        const HASH_CHUNK: usize = 16 * 1024;
+
+        /// Postcard flavor that writes world bytes directly into the pre-sized
+        /// output buffer while teeing completed [`HASH_CHUNK`]-byte runs into
+        /// `Sha256` in the same pass.
+        struct TeeHash {
+            buf: Vec<u8>,
+            hashed: usize,
+            next_flush: usize,
+            hash: Sha256,
+        }
+
+        impl TeeHash {
+            fn new(buf: Vec<u8>) -> Self {
+                let hashed = buf.len();
+                Self {
+                    buf,
+                    hashed,
+                    next_flush: hashed.saturating_add(HASH_CHUNK),
+                    hash: Sha256::new(),
+                }
+            }
+
+            #[cold]
+            #[inline(never)]
+            fn flush(&mut self) {
+                if self.hashed < self.buf.len() {
+                    self.hash.update(&self.buf[self.hashed..]);
+                    self.hashed = self.buf.len();
+                }
+                self.next_flush = self.hashed.saturating_add(HASH_CHUNK);
+            }
+        }
+
+        impl postcard::ser_flavors::Flavor for TeeHash {
+            type Output = (Vec<u8>, Sha256);
+
+            #[inline(always)]
+            fn try_push(&mut self, data: u8) -> postcard::Result<()> {
+                self.buf.push(data);
+                if self.buf.len() >= self.next_flush {
+                    self.flush();
+                }
+                Ok(())
+            }
+
+            #[inline(always)]
+            fn try_extend(&mut self, data: &[u8]) -> postcard::Result<()> {
+                self.buf.extend_from_slice(data);
+                if self.buf.len() >= self.next_flush {
+                    self.flush();
+                }
+                Ok(())
+            }
+
+            fn finalize(mut self) -> postcard::Result<Self::Output> {
+                self.flush();
+                Ok((self.buf, self.hash))
+            }
+        }
+
+        let mut hdr_buf = [0u8; MAX_HEADER];
+        let est_hdr_len =
+            postcard::to_slice(&(GAME_FORMAT_VERSION, world_hint as u64), &mut hdr_buf)
+                .expect("the game header serializes")
+                .len();
+
+        let mut out = Vec::with_capacity(
+            est_hdr_len
+                .saturating_add(world_hint)
+                .saturating_add(SAVE_ROOM),
+        );
+        // Reserve space for `(GAME_FORMAT_VERSION, world_len)` so `world` is
+        // written straight into the final buffer without a second full copy
+        // whenever the predicted varint length matches.
+        out.resize(est_hdr_len, 0);
+        out = postcard::to_extend(
+            &(save::FORMAT_VERSION, self.world.rules().hash.as_str()),
+            out,
+        )
+        .expect("the save head serializes");
+
+        let (mut out, world_sha) = postcard::serialize_with_flavor(&self.world, TeeHash::new(out))
+            .expect("the game state serializes");
+
+        let world_len = out.len() - est_hdr_len;
+        let hdr = postcard::to_slice(&(GAME_FORMAT_VERSION, world_len as u64), &mut hdr_buf)
+            .expect("the game header serializes");
+        let actual_hdr_len = hdr.len();
+        if actual_hdr_len < est_hdr_len {
+            out.copy_within(est_hdr_len.., actual_hdr_len);
+            out.truncate(actual_hdr_len + world_len);
+        } else if actual_hdr_len > est_hdr_len {
+            out.resize(actual_hdr_len + world_len, 0);
+            out.copy_within(est_hdr_len..est_hdr_len + world_len, actual_hdr_len);
+        }
+        out[..actual_hdr_len].copy_from_slice(hdr);
+
+        out = postcard::to_extend(&(&self.seats, &self.replay), out).expect("the game serializes");
+        // Evidence retains this allocation. A small underestimate can double
+        // it on the final append. Leave normally sized buffers untouched.
+        if out.capacity() - out.len() > SAVE_ROOM {
+            out.shrink_to_fit();
+        }
+
+        let world_hash = hex(&world_sha.finalize());
+        (out, self.hash_with(&world_hash))
     }
 
     /// Saves the game.
@@ -506,15 +658,97 @@ mod tests {
             one = one.min(t.elapsed());
             assert_eq!(a, b);
         }
+        let (bytes, _) = g.save_and_state_hash();
         println!(
-            "pa2_cost checkpoint: save {} bytes: two calls {two:?}, one {one:?} (best of 9)",
-            g.save().len()
+            "pa2_cost checkpoint: save {} bytes, capacity {}: two calls {two:?}, one {one:?} (best of 9)",
+            bytes.len(),
+            bytes.capacity()
         );
     }
 
+    #[test]
+    fn checkpoint_reservation_fits_synthetic_saves() {
+        use crate::fixture_m7b;
+        let mut games = [
+            Game::new(
+                fixture::rules(),
+                &fixture::map(),
+                "synthetic",
+                fixture::catalogue(),
+                fixture::setup(5),
+            )
+            .unwrap(),
+            Game::new(
+                fixture_m7b::rules(),
+                &fixture_m7b::map(),
+                fixture_m7b::MAP_NAME,
+                fixture::catalogue(),
+                fixture_m7b::setup(11),
+            )
+            .unwrap(),
+        ];
+        for g in &mut games {
+            // nocite: synthetic checkpoints with sparse and populated maps
+            for steps in [0, 150, 750, 2100] {
+                for _ in 0..steps {
+                    g.step();
+                }
+                let (bytes, hash) = g.save_and_state_hash();
+                assert_eq!(bytes, g.save());
+                assert_eq!(hash, g.state_hash());
+                // Trimming must not hide growth on these ordinary saves.
+                let hint = g.world_save_hint();
+                let header = postcard::to_allocvec(&(GAME_FORMAT_VERSION, hint as u64)).unwrap();
+                let reserved = header.len() + hint + SAVE_ROOM;
+                assert!(
+                    (bytes.len()..=bytes.len() + SAVE_ROOM).contains(&reserved),
+                    "tick {} reserved {reserved} bytes for a {} byte save",
+                    g.world.tick,
+                    bytes.len()
+                );
+                assert_eq!(bytes.capacity(), reserved);
+            }
+        }
+    }
+
+    #[test]
+    fn checkpoint_with_non_default_seats_and_large_replay_loads_identically() {
+        use glasnost_sim::world::{AiDifficulty, AiSeat};
+        let mut setup = fixture::setup(5);
+        setup.ai = vec![AiSeat {
+            difficulty: AiDifficulty::Easy,
+            ..AiSeat::DEFAULT
+        }];
+        // Make the replay's map label alone exceed the writer's allowance.
+        let name = "synthetic".repeat(SAVE_ROOM / 4); // nocite: synthetic save data
+        let g = Game::new(
+            fixture::rules(),
+            &fixture::map(),
+            &name,
+            fixture::catalogue(),
+            setup,
+        )
+        .unwrap();
+        assert!(g.seats().iter().any(|s| !s.choice().is_default()));
+        let (bytes, hash) = g.save_and_state_hash();
+        assert_eq!(bytes, g.save());
+        assert_eq!(hash, g.state_hash());
+        // Force a reservation just short of the final length, even after
+        // allowing for the largest header. Growing it can double capacity.
+        let hint = bytes.len() - SAVE_ROOM - 16; // nocite: maximum save header
+        let (grown, grown_hash) = g.save_and_state_hash_with_hint(hint);
+        assert_eq!(grown, bytes);
+        assert_eq!(grown_hash, hash);
+        assert!(grown.capacity() - grown.len() <= SAVE_ROOM);
+        assert!(bytes.capacity() - bytes.len() <= SAVE_ROOM);
+        let back = Game::load(&bytes, fixture::rules(), fixture::catalogue()).unwrap();
+        assert_eq!(back.state_hash(), hash);
+        assert_eq!(back.save(), bytes);
+    }
+
     /// #565: one serialization gives the bytes and the hash the two calls
-    /// give, through a game, and the world's state bytes are found after
-    /// the save's head (not the fallback).
+    /// give, through a game. Only the world state after the save header
+    /// contributes to the world's hash.
     #[test]
     fn save_and_state_hash_match_the_two_calls() {
         let map = fixture::map();
@@ -540,6 +774,15 @@ mod tests {
                     .unwrap();
             let state = world.strip_prefix(head.as_slice()).expect("the head");
             assert_eq!(hex(&Sha256::digest(state)), save::state_hash(&g.world));
+        }
+        // Exercise all three predicted outer-header length branches (<, ==, >).
+        let expected = (g.save(), g.state_hash());
+        for hint in [0usize, 10, 100_000, 10_000_000] {
+            assert_eq!(
+                g.save_and_state_hash_with_hint(hint),
+                expected,
+                "hint {hint}"
+            );
         }
     }
 
@@ -577,6 +820,231 @@ mod tests {
         assert!(old == new, "the save's bytes changed");
         let back = Game::load(&new, fixture::rules(), fixture::catalogue()).expect("it loads");
         assert_eq!(back.state_hash(), g.state_hash());
+    }
+
+    /// Ordered pending orders at every tick and across a save/load midway.
+    /// Expected digests come from running these synthetic pairs on 738bf3feb.
+    // spec: S-0213 claims 1 and 2 (pending order and limit)
+    #[test]
+    fn every_script_and_difficulty_preserves_tick_orders_across_a_checkpoint() {
+        use crate::fixture_m7b as kit;
+        use glasnost_sim::world::{AiDifficulty, AiSeat};
+
+        let map = kit::map();
+        let rules = kit::rules();
+        let pairs = [
+            (AiSeat::DEFAULT_SCRIPT, crate::siege::ID),
+            (crate::vanguard::ID, crate::raptor::ID),
+        ];
+        let expected = [
+            [
+                "e0aa1db18a673e3b8a323d9f95ffb00d2903d1373c250bb9245a59b1b7598866",
+                "ae0b9488bedaead9df8fca09130e7edaeaba5383e5558d81d2433b27f55f806b",
+                "ae0b9488bedaead9df8fca09130e7edaeaba5383e5558d81d2433b27f55f806b",
+            ],
+            [
+                "624bdc59d8bc1a7ea69ac3237edff0449fe21da477e7350d201809c2124e0016",
+                "5fac6998f70136e5bd09cd3ed3074a189853004c3f50f9030ac3be4bb1b1818a",
+                "5fac6998f70136e5bd09cd3ed3074a189853004c3f50f9030ac3be4bb1b1818a",
+            ],
+        ];
+        for (pair, (a, b)) in pairs.into_iter().enumerate() {
+            for (level, difficulty) in AiDifficulty::ALL.into_iter().enumerate() {
+                let mut setup = kit::setup(11);
+                setup.ai = vec![
+                    AiSeat {
+                        script: a,
+                        difficulty,
+                    },
+                    AiSeat {
+                        script: b,
+                        difficulty,
+                    },
+                ];
+                let mut g = Game::new(
+                    Arc::clone(&rules),
+                    &map,
+                    kit::MAP_NAME,
+                    fixture::catalogue(),
+                    setup,
+                )
+                .unwrap();
+                let mut trace = Sha256::new();
+                let mut count = 0;
+                for t in 0..96 {
+                    if t == 47 {
+                        let previous = g.state_hash();
+                        g = Game::load(&g.save(), Arc::clone(&rules), fixture::catalogue())
+                            .unwrap();
+                        assert_eq!(g.state_hash(), previous);
+                    }
+                    g.step_observing(|w| {
+                        assert_eq!(w.tick, t);
+                        for (i, h) in w.houses.iter().enumerate() {
+                            count += h.pending.len();
+                            trace.update(postcard::to_allocvec(&(w.tick, i, &h.pending)).unwrap());
+                        }
+                    });
+                }
+                assert!(count > 0);
+                let replay = Game::run_replay(
+                    g.replay(),
+                    Arc::clone(&rules),
+                    &map,
+                    fixture::catalogue(),
+                    |_| {},
+                )
+                .unwrap();
+                assert_eq!(g.state_hash(), replay.state_hash());
+                assert_eq!(
+                    hex(&trace.finalize()),
+                    expected[pair][level],
+                    "{a} / {b} {difficulty:?}"
+                );
+            }
+        }
+    }
+
+    // design: own AI (Deathmatch). The order for idle fighters is by
+    // distance to the centre, with a separate moving-unit turn test.
+    #[test]
+    fn deathmatch_tactics_match_the_baseline_on_mixed_armies() {
+        use crate::deathmatch::{self, Knobs, Patience, Strategy, Tactic};
+        use glasnost_map::CellXY;
+        use glasnost_sim::rules::{Behaviour, Kind};
+        use glasnost_sim::world::Target;
+        use glasnost_sim::{deathmatch as dm, testkit};
+        let mut setup = fixture::setup(5);
+        for h in &mut setup.houses {
+            h.ai = false;
+        }
+        dm::configure(&mut setup);
+        let mut g = Game::new(
+            fixture::rules(),
+            &fixture::map(),
+            "league",
+            fixture::catalogue(),
+            setup,
+        )
+        .unwrap();
+        let h = HouseId(0);
+        let home = dm::commander(&g.world, h).unwrap().home.unwrap();
+        let at = |dx, dy| CellXY::new(home.x + dx, home.y + dy);
+        let mut own = Vec::new();
+        for (dx, dy) in [(0, 0), (6, 0), (3, 0), (1, 0)] {
+            own.push(testkit::spawn(
+                &mut g.world,
+                Kind::Infantry,
+                "WALKER",
+                0,
+                at(dx, dy),
+                0,
+            ));
+        }
+        for (dx, dy) in [(4, 2), (4, -2), (7, 0), (11, 0), (10, 4)] {
+            testkit::spawn(&mut g.world, Kind::Infantry, "WALKER", 1, at(dx, dy), 0);
+        }
+        g.world.tick = dm::BELL - 1;
+        g.step();
+        while !crate::scripted::thinks_at(h, g.world.tick) {
+            g.step();
+        }
+        let w = &mut g.world;
+        for (i, &id) in own.iter().enumerate() {
+            let o = w.obj_mut(id).unwrap();
+            o.target = None;
+            if i < 2 {
+                o.beh.current = Some(Behaviour::Move);
+                o.dest = Some(Target::Cell(at(if i == 0 { 20 } else { 9 }, 0)));
+            } else {
+                o.beh.current = Some(Behaviour::Guard);
+                o.dest = None;
+            }
+        }
+        let tuned = |tactic| {
+            Strategy::Tuned(Knobs {
+                tactic,
+                ..Knobs::DEFAULT
+            })
+        };
+        // Frozen ordered destinations from 738bf3feb. Two equal-distance
+        // targets distinguish the Hunt and Together tie breaks. Only the
+        // moving fighter near the main group can turn in the held zone.
+        let go = |i: usize, dx, dy| Order::Behaviour {
+            actor: own[i],
+            behaviour: Behaviour::Move,
+            attack_move: true,
+            target: None,
+            dest: Some(Target::Cell(at(dx, dy))),
+        };
+        let hunt = vec![go(2, 4, 2), go(3, 4, 2)];
+        let together = vec![go(0, 4, -2), go(1, 7, 0), go(2, 4, -2), go(3, 4, -2)];
+        let held = vec![go(0, 4, -2), go(2, 4, -2), go(3, 4, -2)];
+        for (strategy, expected) in [
+            (Strategy::Baseline, &hunt),
+            (tuned(Tactic::Hunt), &hunt),
+            (tuned(Tactic::Together), &together),
+            (
+                tuned(Tactic::Patient(Patience {
+                    ratio: 20,
+                    hold: 60,
+                    radius: 5,
+                })),
+                &held,
+            ),
+        ] {
+            assert_eq!(
+                deathmatch::think_as(w, h, 5, strategy),
+                *expected,
+                "{strategy:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn duplicate_saved_seat_receives_the_consumed_list() {
+        let mut g = Game::new(
+            fixture::rules(),
+            &fixture::map(),
+            "synthetic",
+            fixture::catalogue(),
+            fixture::setup(5),
+        )
+        .unwrap();
+        g.seats.truncate(1);
+        g.seats.push(g.seats[0].clone());
+        let mut g = Game::load(&g.save(), fixture::rules(), fixture::catalogue()).unwrap();
+        let h = g.seats[0].house();
+        while !crate::scripted::thinks_at(h, g.world.tick) {
+            g.step();
+        }
+        let mut expected = g.seats[1].clone();
+        expected.think(&g.world, Some(Arc::from([])), &mut ());
+        g.step();
+        assert_eq!(
+            postcard::to_allocvec(&g.seats[1]).unwrap(),
+            postcard::to_allocvec(&expected).unwrap()
+        );
+    }
+
+    /// Saves may carry house records beyond the representable owner IDs.
+    #[test]
+    fn extra_house_records_survive_load_and_the_first_ai_tick() {
+        let mut g = Game::new(
+            fixture::rules(),
+            &fixture::map(),
+            "synthetic",
+            fixture::catalogue(),
+            fixture::setup(5),
+        )
+        .unwrap();
+        g.world
+            .houses
+            .resize(usize::from(u8::MAX) + 2, g.world.houses[0].clone());
+        let mut loaded = Game::load(&g.save(), fixture::rules(), fixture::catalogue()).unwrap();
+        assert_eq!(loaded.state_hash(), g.state_hash());
+        loaded.step();
+        assert_eq!(loaded.world.tick, 1);
     }
 
     #[test]

@@ -159,7 +159,7 @@ pub fn cell_at_pixel(g: &Grid, img: &Image, p: i32, q: i32, shift: bool) -> Cell
     // spec: S-0410 F3 (u′ = p / s − a, v′ = q / s + b; cell = (trunc((u′ + v′) × 0.5 + 0.5), trunc((v′ − u′) × 0.5 + 0.5)))
     let u1 = pu.sub(d(i64::from(g.a)), RZ);
     let v1 = qv.add(d(i64::from(g.b)), RZ);
-    let half = nearest_double("0.5");
+    let half = crate::consts::HALF;
     let x = u1.add(v1, RZ).mul(half, RZ).add(half, RZ).to_i32_common();
     let y = v1.sub(u1, RZ).mul(half, RZ).add(half, RZ).to_i32_common();
     CellXY::new(x, y)
@@ -332,7 +332,7 @@ pub fn terrain_picture(g: &Grid, img: &Image, points: &[Rgb]) -> Vec<Rgb> {
                     }
                 }
             }
-            let half = nearest_double("0.5");
+            let half = crate::consts::HALF;
             // spec: S-0410 F6 (channel = min(255, trunc(mean + 0.5)))
             out.push(
                 sum.map(|sk| sk.div(area, RZ).add(half, RZ).to_i32_common().clamp(0, 255) as u8),
@@ -567,7 +567,7 @@ pub fn listed_on(
 /// the image are left out.
 pub fn building_pixels(img: &Image, top: (i32, i32), foundation: (i32, i32)) -> Vec<(i32, i32)> {
     let s = img.s.to_f64();
-    let half = nearest_double("0.5");
+    let half = crate::consts::HALF;
     let extent = |dim: i32| -> i32 {
         // spec: S-0410 F8 (E(d) = trunc(max(d·s + 0.5, 1)) when d = 1, else trunc(max(d·s + 0.5, 2)), double precision, round toward zero)
         let floor = if dim == 1 { 1 } else { 2 };

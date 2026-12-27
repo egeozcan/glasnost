@@ -51,6 +51,7 @@
 //! (`// nocite: our own netcode`).
 
 use std::collections::VecDeque;
+use std::sync::Arc;
 
 use glasnost_ai::game::Game;
 use glasnost_sim::orders::Order;
@@ -475,11 +476,16 @@ impl Evidence {
         self.ticks.len()
     }
 
-    /// The bytes it holds (snapshots and ticks, roughly).
+    /// Storage reserved for snapshots and ticks, including spare capacity
+    /// in their queues, moved save buffers and order lists. Excludes allocator
+    /// overhead and fixed session metadata.
     pub fn bytes_held(&self) -> usize {
-        let snaps: usize = self.snaps.iter().map(|s| s.bytes.len() + 40).sum(); // nocite: our own netcode (a snapshot's tick and hash)
-        let ticks: usize = self.ticks.iter().map(|t| 40 + 16 * t.orders.len()).sum(); // nocite: our own netcode (a rough size of a tick record)
-        snaps + ticks
+        let saves: usize = self.snaps.iter().map(|s| s.bytes.capacity()).sum();
+        let orders: usize = self.ticks.iter().map(|t| t.orders.capacity()).sum();
+        saves
+            + self.snaps.capacity() * size_of::<Snapshot>()
+            + self.ticks.capacity() * size_of::<TickRecord>()
+            + orders * size_of::<Issued>()
     }
 
     /// Whether a report is made or no longer can be.
@@ -507,11 +513,27 @@ impl Evidence {
     }
 
     /// Call after every tick the session ran, with the game after it and
-    /// the session's [`crate::Session::agreed`].
+    /// the session's [`crate::Session::agreed`]. Prefer
+    /// [`Evidence::after_tick_mut`] to move `t.saved` without copying.
     pub fn after_tick(&mut self, t: &Tick, g: &Game, agreed: u32) {
         if self.done {
             return;
         }
+        let saved = t.hash.and_then(|_| t.saved.as_deref().cloned());
+        self.after_tick_with_saved(t, saved, g, agreed);
+    }
+
+    /// Like [`Evidence::after_tick`], taking ownership of [`Tick::saved`].
+    /// The buffer moves into evidence unless a cloned tick still shares it.
+    pub fn after_tick_mut(&mut self, t: &mut Tick, g: &Game, agreed: u32) {
+        if self.done {
+            return;
+        }
+        let saved = t.saved.take().map(Arc::unwrap_or_clone);
+        self.after_tick_with_saved(t, saved, g, agreed);
+    }
+
+    fn after_tick_with_saved(&mut self, t: &Tick, saved: Option<Vec<u8>>, g: &Game, agreed: u32) {
         let hash = t.hash.or_else(|| self.tick_hashes.then(|| hash_of(g)));
         self.ticks.push_back(TickRecord {
             tick: t.tick,
@@ -531,11 +553,11 @@ impl Evidence {
         let ran = t.tick + 1;
         if let Some(h) = t.hash {
             // design: perf (#565) the save the session took with the hash, the same bytes as `g.save()` now
-            let snap = match &t.saved {
+            let snap = match saved {
                 Some(bytes) => Snapshot {
                     ran,
                     hash: h,
-                    bytes: bytes.to_vec(),
+                    bytes,
                 },
                 None => snapshot(ran, h, g),
             };
@@ -604,8 +626,9 @@ impl Evidence {
         let after = self.snaps.iter().find(|s| s.ran == at).cloned();
         let b = self.bundle(Some(m), base, after, g);
         self.done = true;
-        self.snaps.clear();
-        self.ticks.clear();
+        // No more evidence is collected after this report.
+        self.snaps = VecDeque::new();
+        self.ticks = VecDeque::new();
         Some(b)
     }
 
@@ -716,5 +739,142 @@ mod tests {
             }
             let _ = Bundle::from_bytes(&b);
         }
+    }
+
+    /// Measures `Evidence::after_tick` (copy) vs `Evidence::after_tick_mut`
+    /// (move) overhead on a realistic 325 KiB checkpoint save.
+    #[test]
+    #[ignore = "a bench: run it by hand in release"]
+    #[allow(clippy::disallowed_types, clippy::disallowed_methods)]
+    fn bench_evidence_after_tick() {
+        use crate::start::{Params, Slot, SlotKind};
+        let map = glasnost_ai::fixture::map();
+        let g = Game::new(
+            glasnost_ai::fixture::rules(),
+            &map,
+            "synthetic",
+            glasnost_ai::fixture::catalogue(),
+            glasnost_ai::fixture::setup(5),
+        )
+        .expect("game");
+        let info = StartInfo {
+            build: "bench".into(),
+            rules_hash: g.world.rules().hash.clone(),
+            map_hash: "map".into(),
+            setup_hash: "setup".into(),
+            seed: 5,
+            slots: vec![
+                Slot {
+                    house: 0,
+                    kind: SlotKind::Human,
+                },
+                Slot {
+                    house: 1,
+                    kind: SlotKind::Human,
+                },
+            ],
+            params: Params::default(),
+        };
+        const ITERS: u32 = 1_000;
+        const SAVE_LEN: usize = 325_700;
+
+        let mut ev_copy = Evidence::new("bench", &info, 0, &g);
+        let mut ticks_copy: Vec<Tick> = (0..ITERS)
+            .map(|i| Tick {
+                tick: (i + 1) * 30 - 1,
+                delay: 3,
+                orders: Vec::new(),
+                hash: Some([i as u8; 32]),
+                saved: Some(Arc::new(vec![0x5Au8; SAVE_LEN])),
+            })
+            .collect();
+        let start = std::time::Instant::now();
+        for (i, t) in ticks_copy.drain(..).enumerate() {
+            ev_copy.after_tick(&t, &g, i as u32);
+        }
+        let copy_elapsed = start.elapsed();
+
+        let mut ev_move = Evidence::new("bench", &info, 0, &g);
+        let mut ticks_move: Vec<Tick> = (0..ITERS)
+            .map(|i| Tick {
+                tick: (i + 1) * 30 - 1,
+                delay: 3,
+                orders: Vec::new(),
+                hash: Some([i as u8; 32]),
+                saved: Some(Arc::new(vec![0x5Au8; SAVE_LEN])),
+            })
+            .collect();
+        let start = std::time::Instant::now();
+        for (i, mut t) in ticks_move.drain(..).enumerate() {
+            ev_move.after_tick_mut(&mut t, &g, i as u32);
+        }
+        let move_elapsed = start.elapsed();
+        println!(
+            "evidence_after_tick ({SAVE_LEN} B save): copy {:.1} us/checkpoint, move {:.1} us/checkpoint ({ITERS} checkpoints)",
+            copy_elapsed.as_nanos() as f64 / f64::from(ITERS) / 1000.0,
+            move_elapsed.as_nanos() as f64 / f64::from(ITERS) / 1000.0,
+        );
+        assert!(ev_copy.snapshots().count() >= 1);
+        assert!(ev_move.snapshots().count() >= 1);
+    }
+
+    #[test]
+    fn after_tick_mut_moves_saved_bytes_without_copying() {
+        use crate::start::{Params, Slot, SlotKind};
+        let map = glasnost_ai::fixture::map();
+        let g = Game::new(
+            glasnost_ai::fixture::rules(),
+            &map,
+            "synthetic",
+            glasnost_ai::fixture::catalogue(),
+            glasnost_ai::fixture::setup(5),
+        )
+        .expect("game");
+        let info = StartInfo {
+            build: "test".into(),
+            rules_hash: g.world.rules().hash.clone(),
+            map_hash: "map".into(),
+            setup_hash: "setup".into(),
+            seed: 5,
+            slots: vec![Slot {
+                house: 0,
+                kind: SlotKind::Human,
+            }],
+            params: Params::default(),
+        };
+        let mut ev = Evidence::new("test", &info, 0, &g);
+        let before = ev.bytes_held();
+        let mut payload = Vec::with_capacity(64 * 1024);
+        payload.resize(4096, 0xAB);
+        let capacity = payload.capacity();
+        let ptr = payload.as_ptr();
+        let mut t = Tick {
+            tick: 29,
+            delay: 3,
+            orders: Vec::new(),
+            hash: Some([0x12; 32]),
+            saved: Some(Arc::new(payload)),
+        };
+        ev.after_tick_mut(&mut t, &g, 0);
+        assert!(t.saved.is_none());
+        let stored = ev.snapshots().last().expect("checkpoint snapshot");
+        assert_eq!(stored.bytes.as_ptr(), ptr);
+        assert_eq!(stored.bytes.len(), 4096);
+        assert_eq!(stored.bytes.capacity(), capacity);
+        assert!(
+            ev.bytes_held() - before >= capacity,
+            "the entire allocation stays live"
+        );
+
+        // A caller retaining a cloned tick keeps its own intact handle.
+        t.tick += 30;
+        t.saved = Some(Arc::new(vec![7, 8, 9]));
+        let retained = t.clone();
+        ev.after_tick_mut(&mut t, &g, 0);
+        assert!(t.saved.is_none());
+        let other = retained.saved.unwrap();
+        let copy = &ev.snapshots().last().unwrap().bytes;
+        assert_eq!(copy, other.as_ref());
+        assert_ne!(copy.as_ptr(), other.as_ptr());
     }
 }

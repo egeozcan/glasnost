@@ -68,8 +68,8 @@ use glasnost_sim::world::{AiDifficulty, HouseId, Layer, ObjectId, Target, World}
 use serde::{Deserialize, Serialize};
 
 use crate::scripted::{
-    self, CLIMB_DEPTH, Plan, Role, SPIRAL_RINGS, Script, all_types, can_attack, deploys_into_yard,
-    dist2, idle, is_yard,
+    self, CLIMB_DEPTH, Plan, Role, SPIRAL_RINGS, Script, ThinkInput, TickRoster, all_types,
+    can_attack, deploys_into_yard, dist2, idle, is_yard,
 };
 use crate::skirmish::start_cells;
 use crate::special::Use;
@@ -237,8 +237,8 @@ impl Brain {
         let owned: std::collections::BTreeSet<_> = self
             .script
             .own(w)
-            .into_iter()
-            .filter_map(|id| w.obj(id).filter(|o| o.kind == Kind::Building))
+            .iter()
+            .filter_map(|&id| w.obj(id).filter(|o| o.kind == Kind::Building))
             .flat_map(|o| Self::giving_kinds(w, o.type_index))
             .collect();
         let giving: Vec<TypeRef> = all_types(w)
@@ -279,7 +279,8 @@ impl Brain {
             let infantry: Vec<ObjectId> = self
                 .script
                 .of_role(w, Role::Army)
-                .into_iter()
+                .iter()
+                .copied()
                 .filter(|&id| {
                     w.obj(id).is_some_and(|o| {
                         o.kind == Kind::Infantry
@@ -320,7 +321,8 @@ impl Brain {
     /// changes nothing.
     pub fn think_with<P: Probe>(&mut self, w: &World, p: &mut P) -> Vec<Order> {
         let thinks = self.thinks_at(w.tick);
-        self.think_from(w, p, None, thinks, AiDifficulty::Normal).0
+        self.think_from(w, p, ThinkInput::None, thinks, AiDifficulty::Normal)
+            .0
     }
 
     /// Applies the brain's unit-safety filters to `out` (design: own AI,
@@ -430,7 +432,20 @@ impl Brain {
         thinks: bool,
         level: AiDifficulty,
     ) -> Vec<Order> {
-        self.think_from(w, p, own, thinks, level).0
+        let input = own.map_or(ThinkInput::None, ThinkInput::Own);
+        self.think_from(w, p, input, thinks, level).0
+    }
+
+    /// [`Brain::think_scheduled`] with a [`ThinkInput`].
+    pub(crate) fn think_scheduled_input<P: Probe>(
+        &mut self,
+        w: &World,
+        p: &mut P,
+        input: ThinkInput,
+        thinks: bool,
+        level: AiDifficulty,
+    ) -> Vec<Order> {
+        self.think_from(w, p, input, thinks, level).0
     }
 
     /// [`Brain::think_scheduled`], handing on the answers the think kept
@@ -441,20 +456,20 @@ impl Brain {
         &mut self,
         w: &World,
         p: &mut P,
-        own: Option<Arc<[ObjectId]>>,
+        input: ThinkInput,
         thinks: bool,
         level: AiDifficulty,
     ) -> (Vec<Order>, crate::scripted::Handed) {
-        self.think_from(w, p, own, thinks, level)
+        self.think_from(w, p, input, thinks, level)
     }
 
-    /// The think, from the house's own list when given one; with the
-    /// answers its script kept, handed on.
+    /// The think, from the house's own list or tick roster when given one;
+    /// with the answers its script kept, handed on.
     fn think_from<P: Probe>(
         &mut self,
         w: &World,
         p: &mut P,
-        own: Option<Arc<[ObjectId]>>,
+        input: ThinkInput,
         thinks: bool,
         level: AiDifficulty,
     ) -> (Vec<Order>, crate::scripted::Handed) {
@@ -472,10 +487,7 @@ impl Brain {
             }
         };
         // The world does not change during the think: placement answers are kept for it.
-        match own {
-            Some(own) => self.script.begin_think_with_own(own),
-            None => self.script.begin_think(),
-        }
+        self.script.begin_think_input(input);
         // design: own AI (#449, B11): at easy the house builds no refinery by a new field once its home field runs dry, so its one planned harvester is its income: in the B11 level round easy ended with as many refineries and harvesters as normal (each refinery brings one), and normal could not out-earn it
         if level == AiDifficulty::Easy {
             self.script.stay_on_home_field();
@@ -539,8 +551,15 @@ impl Brain {
                 );
             }
             mark(p, "ai:plant_first");
-            if !self.script.selling() {
-                let plant = self.script.plant_type(w);
+            // Only building orders can be changed or deduplicated. Resolve
+            // exemptions before projecting drain, including for a refinery
+            // that also plays an earlier role (e.g. a yard).
+            if !self.script.selling()
+                && out
+                    .iter()
+                    .any(|o| matches!(o, Order::Build { what } if what.kind == Kind::Building))
+                && let Some(plant) = self.script.plant_type(w)
+            {
                 // design: a lost refinery is not put behind a power plant
                 // (M8 step B8: in the quick lane the plant that replaced it
                 // was cancelled for it at the next think, over and over).
@@ -549,7 +568,7 @@ impl Brain {
                 // would take what the refinery needs for its income.
                 let credits = i64::from(w.houses[usize::from(self.house().0)].credits);
                 let both = |t: TypeRef| {
-                    plant.map_or(0, |p| i64::from(production::price(w, self.house(), p)))
+                    i64::from(production::price(w, self.house(), plant))
                         + i64::from(production::price(w, self.house(), t))
                 };
                 let lost = self.script.refinery_lost(w).or_else(|| {
@@ -557,15 +576,19 @@ impl Brain {
                         .field_refinery_type(w)
                         .filter(|&t| credits < both(t))
                 });
-                let had = plant.is_some_and(|t| out.contains(&Order::Build { what: t }));
-                let n = crate::power::plant_first(w, self.house(), plant, lost, &mut out);
+                let had = out.contains(&Order::Build { what: plant });
+                let n = crate::power::plant_first_with(
+                    w,
+                    self.house(),
+                    self.script.plant_output(w),
+                    plant,
+                    lost,
+                    &mut out,
+                );
                 // design: own AI (#19): `plant_first` leaves one plant order however many orders it turned, so that order is the use, offered only when no earlier part of the think had ordered the plant
-                if n > 0
-                    && !had
-                    && let Some(t) = plant
-                {
+                if n > 0 && !had {
                     self.special
-                        .offer_use_of(Use::PlantFirst, Order::Build { what: t });
+                        .offer_use_of(Use::PlantFirst, Order::Build { what: plant });
                 }
             }
         }
@@ -627,7 +650,7 @@ impl Brain {
         let h = self.house();
         let economy = |t: TypeRef| is_economy(w, t);
         let paying = self.paying(w);
-        let low_power = crate::power::short(w, h);
+        let low_power = self.script.power_short(w);
         // Saving for a superweapon (M7b AI round 3, narrowed in M8 step
         // B2): while a building that gives a superweapon the house fires
         // runs on its line owing more than the money in hand, and the house
@@ -775,10 +798,7 @@ impl Brain {
 
     /// Whether the house owns a construction yard.
     fn has_yard(&self, w: &World) -> bool {
-        self.script
-            .own(w)
-            .iter()
-            .any(|&id| w.obj(id).is_some_and(|o| is_yard(w, o)))
+        self.script.has_yard(w)
     }
 
     /// Whether the house is safe enough to save for a superweapon
@@ -1211,8 +1231,8 @@ impl Brain {
         let owned: std::collections::BTreeSet<_> = self
             .script
             .own(w)
-            .into_iter()
-            .filter_map(|id| w.obj(id).filter(|o| o.kind == Kind::Building))
+            .iter()
+            .filter_map(|&id| w.obj(id).filter(|o| o.kind == Kind::Building))
             .flat_map(|o| Self::giving_kinds(w, o.type_index))
             .collect();
         let giving: Vec<TypeRef> = all_types(w)
@@ -1360,60 +1380,108 @@ impl Brain {
     /// `only`, that cell is the one block asked about.
     fn vehicle_block(&self, w: &World, min: usize, only: Option<CellXY>) -> Option<CellXY> {
         let house = self.house();
-        // The house's units: cell, army vehicle, and whether a teleport would move it.
-        let mine: Vec<(CellXY, bool, bool)> = w
-            .objects
-            .values()
-            .filter(|o| o.on_map && o.health > 0 && o.kind != Kind::Building)
-            .filter(|o| o.owner == Some(house))
-            // design: own AI (#38) and S-0513 claim 34 (a protected object stays in place): a curtained vehicle is not counted
-            .map(|o| {
-                // design: own AI, S-0513 claims 4, 34 and 38. The landing
-                // search chooses land. A ship anywhere in the source
-                // block would go with the group, so veto that block on
-                // both clicks, including when a ship has just joined it.
-                let can_land = self.army_vehicle(w, o)
-                    && w.rules()
-                        .unit(o.kind, o.type_index)
-                        .is_some_and(|u| !glasnost_sim::naval::water_only(u));
-                (
-                    o.pos.cell(),
-                    can_land,
-                    !glasnost_sim::superweapons::protected(w, o.id),
-                )
-            })
-            .collect();
-        // design: own AI (#38): another house's infantry or vehicle the house sees; not a building or an aircraft, which the block does not hold back
-        let others: Vec<CellXY> = w
-            .objects
-            .values()
-            .filter(|o| o.on_map && o.health > 0 && o.owner != Some(house))
-            .filter(|o| matches!(o.kind, Kind::Infantry | Kind::Vehicle))
-            .filter(|o| crate::in_view(w, house, o.id))
-            .map(|o| o.pos.cell())
-            .collect();
-        let near = |a: CellXY, b: CellXY| (a.x - b.x).abs() <= 1 && (a.y - b.y).abs() <= 1;
-        let cells: Vec<CellXY> = match only {
-            Some(c) => vec![c],
-            None => mine
-                .iter()
-                .filter(|&&(_, army, moved)| army && moved)
-                .map(|&(c, _, _)| c)
-                .collect(),
+        // spec: S-0513 claims 4, 34. For a saved source, preserve the
+        // original release-mode distance test even at i32::MIN displacement.
+        let in_block = |a: CellXY, c: CellXY| {
+            a.x.wrapping_sub(c.x).wrapping_abs() <= 1 && a.y.wrapping_sub(c.y).wrapping_abs() <= 1
         };
-        cells
+        let mut source_count = 0;
+        // Bucket own living on-map units by cell: `(movable_army_count, has_non_army)`.
+        let mut by_cell: std::collections::BTreeMap<CellXY, (usize, bool)> =
+            std::collections::BTreeMap::new();
+        for &id in self.script.world_own(w).iter() {
+            let Some(o) = w.obj(id) else { continue };
+            if o.kind == Kind::Building || only.is_some_and(|c| !in_block(o.pos.cell(), c)) {
+                continue;
+            }
+            // design: own AI, S-0513 claims 4, 34 and 38. The landing
+            // search chooses land. A ship anywhere in the source
+            // block would go with the group, so veto that block on
+            // both clicks, including when a ship has just joined it.
+            let can_land = self.army_vehicle(w, o)
+                && w.rules()
+                    .unit(o.kind, o.type_index)
+                    .is_some_and(|u| !glasnost_sim::naval::water_only(u));
+            let moved = if only.is_some() {
+                if !can_land {
+                    return None;
+                }
+                &mut source_count
+            } else {
+                let (count, veto) = by_cell.entry(o.pos.cell()).or_default();
+                if !can_land {
+                    *veto = true;
+                    continue;
+                }
+                count
+            };
+            // spec: S-0513 claim 34. Protected vehicles stay in place.
+            if !glasnost_sim::superweapons::protected(w, o.id) {
+                *moved += 1;
+            }
+        }
+        // design: own AI (#38). Other houses' visible ground units veto a block.
+        let mut others = w.objects.values().filter(|o| {
+            o.on_map
+                && o.health > 0
+                && o.owner != Some(house)
+                && matches!(o.kind, Kind::Infantry | Kind::Vehicle)
+        });
+        if let Some(c) = only {
+            return (source_count >= min
+                && !others.any(|o| in_block(o.pos.cell(), c) && crate::in_view(w, house, o.id)))
+            .then_some(c);
+        }
+        let cells = by_cell
+            .iter()
+            .filter(|&(_, &(moved, _))| moved > 0)
+            .map(|(&c, _)| c);
+        let mut passing: Vec<(usize, CellXY)> = Vec::new();
+        let mut bounds: Option<(i32, i32, i32, i32)> = None;
+        for c in cells {
+            let mut count: usize = 0;
+            let mut veto = false;
+            'block: for dy in -1..=1 {
+                for dx in -1..=1 {
+                    if let Some(&(moved, non_army)) = by_cell.get(&CellXY::new(c.x + dx, c.y + dy))
+                    {
+                        if non_army {
+                            veto = true;
+                            break 'block;
+                        }
+                        count += moved;
+                    }
+                }
+            }
+            if !veto && count >= min {
+                passing.push((count, c));
+                bounds = Some(match bounds {
+                    None => (c.x, c.x, c.y, c.y),
+                    Some((x0, x1, y0, y1)) => (c.x.min(x0), c.x.max(x1), c.y.min(y0), c.y.max(y1)),
+                });
+            }
+        }
+        let (x0, x1, y0, y1) = bounds?;
+        // design: own AI (#38): another house's infantry or vehicle the house sees; not a building or an aircraft, which the block does not hold back
+        let mut other_cells: std::collections::BTreeSet<CellXY> = std::collections::BTreeSet::new();
+        for o in others {
+            let oc = o.pos.cell();
+            if oc.x >= x0 - 1
+                && oc.x <= x1 + 1
+                && oc.y >= y0 - 1
+                && oc.y <= y1 + 1
+                && crate::in_view(w, house, o.id)
+            {
+                other_cells.insert(oc);
+            }
+        }
+        passing
             .into_iter()
-            .filter(|&c| !mine.iter().any(|&(m, army, _)| !army && near(m, c)))
-            .filter(|&c| !others.iter().any(|&o| near(o, c)))
-            .map(|c| {
-                (
-                    mine.iter()
-                        .filter(|&&(m, army, moved)| army && moved && near(m, c))
-                        .count(),
-                    c,
-                )
+            .filter(|&(_, c)| {
+                !(-1..=1).any(|dy| {
+                    (-1..=1).any(|dx| other_cells.contains(&CellXY::new(c.x + dx, c.y + dy)))
+                })
             })
-            .filter(|&(n, _)| n >= min)
             .max_by_key(|&(n, c)| (n, std::cmp::Reverse((c.y, c.x))))
             .map(|(_, c)| c)
     }
@@ -1443,9 +1511,12 @@ impl Brain {
     /// house-ticks and fired once in 7 games.
     fn curtain_cell(&self, w: &World) -> Option<(CellXY, bool)> {
         let house = self.house();
+        let enemies = self.script.seen_enemies(w);
+        if enemies.is_empty() {
+            return None;
+        }
         let me = &w.houses[usize::from(house.0)];
         let friend = |h: Option<HouseId>| h.is_some_and(|h| h == house || me.allied_with(h));
-        let enemies = self.script.seen_enemies(w);
         // The objects a block reaches, as a person sees them standing in
         // its cells (claim 4: listed in a swept layer of a block cell, so
         // not in flight and not inside); a building once.
@@ -1480,12 +1551,12 @@ impl Brain {
                 _ => None,
             })
             .collect();
-        let mut cands: Vec<(CellXY, bool)> = w
-            .objects
-            .values()
-            .filter(|o| {
-                o.on_map && o.health > 0 && o.owner == Some(house) && self.army_vehicle(w, o)
-            })
+        let mut cands: Vec<(CellXY, bool)> = self
+            .script
+            .world_own(w)
+            .iter()
+            .filter_map(|&id| w.obj(id))
+            .filter(|o| self.army_vehicle(w, o))
             .map(|o| (o.pos.cell(), false))
             .chain(
                 attacked
@@ -1494,13 +1565,27 @@ impl Brain {
                     .map(|b| (w.reference_point(b.id).cell(), true)),
             )
             .collect();
+        if cands.is_empty() {
+            return None;
+        }
         cands.sort_by_key(|&(c, b)| (c.y, c.x, b));
         cands.dedup();
+        let mut enemy_cells: Vec<CellXY> = enemies.iter().map(|&(_, c)| c).collect();
+        enemy_cells.sort_unstable_by_key(|c| (c.x, c.y));
+        enemy_cells.dedup();
+        let fight_r = FIGHT as i32;
+        let fight_r2 = FIGHT * FIGHT;
         cands
             .into_iter()
             .filter_map(|(c, building)| {
                 // A block of vehicles with no seen enemy near is never worth it, whatever it reaches: asked before the block is read (design: own AI, #54).
-                let fighting = enemies.iter().any(|&(_, e)| dist2(e, c) <= FIGHT * FIGHT);
+                let fighting = if building {
+                    false
+                } else {
+                    let lo = enemy_cells.partition_point(|e| e.x < c.x - fight_r);
+                    let hi = enemy_cells.partition_point(|e| e.x <= c.x + fight_r);
+                    enemy_cells[lo..hi].iter().any(|&e| dist2(e, c) <= fight_r2)
+                };
                 if !building && !fighting {
                     return None;
                 }
@@ -1558,38 +1643,77 @@ impl Brain {
     fn shield_cell(&self, w: &World) -> Option<CellXY> {
         let house = self.house();
         let me = &w.houses[usize::from(house.0)];
-        let enemies = self.script.seen_enemies(w);
         let r = 256 * i64::from(w.rules().superweapons.shield_radius); // spec: S-0513 F3 (256 leptons per cell of the radius R)
-        let points: Vec<(bool, CellXY, i64, i64)> = w
-            .objects
-            .values()
-            .filter(|o| o.on_map && o.health > 0 && o.kind == Kind::Building)
-            .filter(|o| o.owner.is_some_and(|h| h == house || me.allied_with(h)))
-            .map(|o| {
-                let p = w.reference_point(o.id);
-                (
-                    o.owner == Some(house),
-                    p.cell(),
-                    i64::from(p.x),
-                    i64::from(p.y),
-                )
-            })
-            .collect();
-        let mut cands: Vec<CellXY> = points
-            .iter()
-            .filter(|&&(own, _, _, _)| own)
-            .map(|&(_, c, _, _)| c)
+        let mut own_cells: Vec<CellXY> = Vec::new();
+        let mut points: Vec<(i64, i64)> = Vec::new();
+        let mut bounds: Option<(i64, i64, i64, i64)> = None;
+        for &id in self.script.world_own(w).iter() {
+            let Some(o) = w.obj(id) else { continue };
+            if o.kind != Kind::Building {
+                continue;
+            }
+            let p = w.reference_point(o.id);
+            let c = p.cell();
+            own_cells.push(c);
+            points.push((i64::from(p.x), i64::from(p.y)));
+            let (x, y) = (i64::from(c.x), i64::from(c.y));
+            bounds = Some(match bounds {
+                None => (x, x, y, y),
+                Some((x0, x1, y0, y1)) => (x.min(x0), x.max(x1), y.min(y0), y.max(y1)),
+            });
+        }
+        let (x0, x1, y0, y1) = bounds?;
+        let enemies = self.script.seen_enemies_where(w, |o| {
+            let c = o.pos.cell();
+            let (x, y) = (i64::from(c.x), i64::from(c.y));
+            x >= x0 - DEFEND && x <= x1 + DEFEND && y >= y0 - DEFEND && y <= y1 + DEFEND
+        });
+        if enemies.is_empty() {
+            return None;
+        }
+        let mut cands: Vec<CellXY> = own_cells
+            .into_iter()
             .filter(|&c| enemies.iter().any(|&(_, e)| dist2(e, c) <= DEFEND * DEFEND))
             .collect();
+        if cands.is_empty() {
+            return None;
+        }
         cands.sort_by_key(|c| (c.y, c.x));
         cands.dedup();
+        if me.allies.iter().any(|&h| h != house) {
+            if let Some(roster) = self.script.allied_roster(w) {
+                for h in me.allies.iter().copied().filter(|&h| h != house) {
+                    if let Some(ids) = roster.own_slice(h) {
+                        for &id in ids {
+                            if let Some(o) = w.obj(id)
+                                && o.kind == Kind::Building
+                            {
+                                let p = w.reference_point(o.id);
+                                points.push((i64::from(p.x), i64::from(p.y)));
+                            }
+                        }
+                    }
+                }
+            } else {
+                for o in w.objects.values() {
+                    if o.on_map
+                        && o.health > 0
+                        && o.kind == Kind::Building
+                        && o.owner.is_some_and(|h| h != house && me.allied_with(h))
+                    {
+                        let p = w.reference_point(o.id);
+                        points.push((i64::from(p.x), i64::from(p.y)));
+                    }
+                }
+            }
+        }
         cands
             .into_iter()
             .map(|c| {
                 let (cx, cy) = (i64::from(c.x) * 256 + 128, i64::from(c.y) * 256 + 128); // spec: S-0513 F3 (the target cell centre)
                 let n = points
                     .iter()
-                    .filter(|&&(_, _, x, y)| (x - cx) * (x - cx) + (y - cy) * (y - cy) < r * r)
+                    .filter(|&&(x, y)| (x - cx) * (x - cx) + (y - cy) * (y - cy) < r * r)
                     .count();
                 (n, c)
             })
@@ -1661,31 +1785,71 @@ impl Brain {
     /// the first in cell order on equal counts.
     fn strike_cell(&self, w: &World) -> Option<CellXY> {
         let house = self.house();
-        let me = &w.houses[usize::from(house.0)];
         let enemies = self.script.seen_enemies(w);
-        let own: Vec<CellXY> = w
-            .objects
-            .values()
-            .filter(|o| o.on_map && o.health > 0)
+        if enemies.is_empty() {
+            return None;
+        }
+        let me = &w.houses[usize::from(house.0)];
+        let mut enemy_counts: std::collections::BTreeMap<CellXY, usize> =
+            std::collections::BTreeMap::new();
+        for &(_, c) in enemies.iter() {
+            *enemy_counts.entry(c).or_default() += 1;
+        }
+        let mut spared_houses: Vec<HouseId> = Vec::new();
+        // nocite: design: each representable HouseId appears at most once.
+        for i in (0..=u8::MAX).take(w.houses.len()) {
+            let h = HouseId(i);
             // design: own AI (#32): the allies' objects too, which the house sees wherever they stand (`crate::in_view`)
             // design: #439 (dummy mode: a dummy-mode house's objects are kept out of a strike as the house's own are)
-            .filter(|o| {
-                o.owner.is_some_and(|h| {
-                    h == house || me.allied_with(h) || w.dummy_spares(Some(house), Some(h))
-                })
-            })
-            // design: own AI (#30): every cell a building stands on
-            .flat_map(|o| crate::cells_of(w, o))
-            .collect();
+            if h == house || me.allied_with(h) || w.dummy_spares(Some(house), Some(h)) {
+                spared_houses.push(h);
+            }
+        }
+        let mut own_cells: std::collections::BTreeSet<CellXY> = std::collections::BTreeSet::new();
+        if let Some(roster) = self.script.tick_roster()
+            && spared_houses.iter().all(|&h| roster.tracks(h))
+        {
+            for h in spared_houses {
+                if let Some(ids) = roster.own_slice(h) {
+                    for &id in ids {
+                        if let Some(o) = w.obj(id) {
+                            // design: own AI (#30): every cell a building stands on
+                            own_cells.extend(crate::cells_of(w, o));
+                        }
+                    }
+                }
+            }
+        } else {
+            for o in w.objects.values() {
+                if o.on_map && o.health > 0 && o.owner.is_some_and(|h| spared_houses.contains(&h)) {
+                    own_cells.extend(crate::cells_of(w, o));
+                }
+            }
+        }
+        let r = STRIKE_RADIUS as i32;
         let r2 = STRIKE_RADIUS * STRIKE_RADIUS;
-        enemies
-            .iter()
-            .map(|&(_, c)| c)
-            .filter(|&c| !own.iter().any(|&o| dist2(o, c) <= r2))
-            .max_by_key(|&c| {
-                let n = enemies.iter().filter(|&&(_, e)| dist2(e, c) <= r2).count();
-                (n, std::cmp::Reverse((c.y, c.x)))
+        enemy_counts
+            .keys()
+            .copied()
+            .filter_map(|c| {
+                let mut n: usize = 0;
+                for dy in -r..=r {
+                    for dx in -r..=r {
+                        if i64::from(dx) * i64::from(dx) + i64::from(dy) * i64::from(dy) <= r2 {
+                            let k = CellXY::new(c.x + dx, c.y + dy);
+                            if own_cells.contains(&k) {
+                                return None;
+                            }
+                            if let Some(&cnt) = enemy_counts.get(&k) {
+                                n += cnt;
+                            }
+                        }
+                    }
+                }
+                Some((n, c))
             })
+            .max_by_key(|&(n, c)| (n, std::cmp::Reverse((c.y, c.x))))
+            .map(|(_, c)| c)
     }
 
     /// Places a finished building of the house: an anti-air defence near
@@ -1712,14 +1876,16 @@ impl Brain {
     /// yard nor a unit that deploys into one, it builds such a unit, queued
     /// behind what its line holds (the plan deploys it).
     pub(crate) fn rebuild_yard(&self, w: &World, out: &mut Vec<Order>) {
+        if self.script.has_yard(w) || self.script.selling() {
+            return;
+        }
         let own = self.script.own(w);
-        let has_yard_or_unit = own.iter().any(|&id| {
+        let has_unit = own.iter().any(|&id| {
             w.obj(id).is_some_and(|o| {
-                is_yard(w, o)
-                    || (o.kind == Kind::Vehicle && deploys_into_yard(w, o.kind, o.type_index))
+                o.kind == Kind::Vehicle && deploys_into_yard(w, o.kind, o.type_index)
             })
         });
-        if has_yard_or_unit || self.script.selling() {
+        if has_unit {
             return;
         }
         // Queued behind what the line holds, once.
@@ -2034,14 +2200,11 @@ impl Brain {
     /// nearest cell of a square spiral around it where it could; the plan
     /// deploys it there.
     pub(crate) fn find_deploy_spot(&self, w: &World, out: &mut Vec<Order>) {
-        let own = self.script.own(w);
-        if own
-            .iter()
-            .any(|&id| w.obj(id).is_some_and(|o| is_yard(w, o)))
-        {
+        if self.script.has_yard(w) {
             return;
         }
-        for &id in &own {
+        let own = self.script.own(w);
+        for &id in own.iter() {
             let Some(o) = w.obj(id) else { continue };
             if o.kind != Kind::Vehicle || !idle(w, id) {
                 continue;
@@ -2095,7 +2258,7 @@ impl Brain {
         if depots.is_empty() {
             return;
         }
-        for id in self.script.of_role(w, Role::Army) {
+        for &id in self.script.of_role(w, Role::Army).iter() {
             let Some(o) = w.obj(id) else { continue };
             if o.kind != Kind::Vehicle || !idle(w, id) || o.contact.is_some() {
                 continue;
@@ -2125,7 +2288,8 @@ impl Brain {
     fn ferries(&self, w: &World) -> Vec<ObjectId> {
         self.script
             .own(w)
-            .into_iter()
+            .iter()
+            .copied()
             .filter(|&id| {
                 w.obj(id).is_some_and(|o| {
                     transport::vehicle_transport(w, id)
@@ -2268,7 +2432,8 @@ impl Brain {
         let infantry: Vec<ObjectId> = self
             .script
             .of_role(w, Role::Army)
-            .into_iter()
+            .iter()
+            .copied()
             .filter(|&id| {
                 w.obj(id).is_some_and(|o| {
                     o.kind == Kind::Infantry
@@ -2405,7 +2570,8 @@ impl Brain {
             let entering: Vec<ObjectId> = self
                 .script
                 .own(w)
-                .into_iter()
+                .iter()
+                .copied()
                 .filter(|&id| w.obj(id).is_some_and(|p| p.dest == Some(Target::Object(f))))
                 .collect();
             // design: own AI (#21): the ferry's room is reckoned as the transport reckons it, in sizes (S-0507 claim 1 and F1: a candidate fits while the load with its size is at most the capacity and its size at most the size limit), and only infantry the enter cursor shows on the ferry are counted free (S-0214; S-0507 claim 4); FERRY_LOAD stays a head count. The head count was set against the capacity, and the first candidates were taken before the cursor test, so a refused rider held the ferry at home
@@ -2528,19 +2694,25 @@ impl Brain {
 
     /// Seen enemies near the house's buildings.
     fn intruders(&self, w: &World) -> Vec<(ObjectId, CellXY)> {
-        let near = self.near_base(w);
+        let base = self.base_area(w);
         self.script
             .seen_enemies(w)
-            .into_iter()
-            .filter(|&(_, c)| near(c))
+            .iter()
+            .copied()
+            .filter(|&(_, c)| base.contains(c))
             .collect()
     }
 
-    /// Whether a cell lies within [`DEFEND`] cells of one of the house's
-    /// buildings ([`Brain::intruders`]). A cell outside the buildings'
-    /// bounding box grown by [`DEFEND`] is farther than that from each of
-    /// them, so it is not measured against each (design: own AI, #56).
-    fn near_base<'w>(&self, w: &'w World) -> impl Fn(CellXY) -> bool + 'w {
+    /// Precomputed building cells and bounding box for [`Brain::intruders`],
+    /// backed by the tick's shared [`TickRoster`] when available (zero
+    /// allocation per tick) or built from [`Script::own`] otherwise.
+    fn base_area(&self, w: &World) -> BaseArea {
+        let house = self.house();
+        if let Some(roster) = self.script.tick_roster()
+            && roster.tracks(house)
+        {
+            return BaseArea::Roster { roster, house };
+        }
         let buildings: Vec<CellXY> = self
             .script
             .own(w)
@@ -2549,35 +2721,100 @@ impl Brain {
             .filter(|o| o.kind == Kind::Building)
             .map(|o| o.pos.cell())
             .collect();
-        let xy = |c: CellXY| (i64::from(c.x), i64::from(c.y));
-        let bounds = buildings.iter().map(|&c| xy(c)).fold(None, |b, (x, y)| {
+        let bounds = buildings.iter().fold(None, |b, &c| {
+            let (x, y) = (i64::from(c.x), i64::from(c.y));
             Some(match b {
                 None => (x, x, y, y),
                 Some((x0, x1, y0, y1)) => (x.min(x0), x.max(x1), y.min(y0), y.max(y1)),
             })
         });
-        move |c| {
-            let (x, y) = xy(c);
-            bounds.is_some_and(|(x0, x1, y0, y1)| {
-                x >= x0 - DEFEND && x <= x1 + DEFEND && y >= y0 - DEFEND && y <= y1 + DEFEND
-            }) && buildings.iter().any(|&b| dist2(b, c) <= DEFEND * DEFEND)
-        }
+        BaseArea::Owned { buildings, bounds }
     }
 
-    /// The seen enemies of [`Brain::intruders`] and the raiders (those
-    /// [`Brain::raids`] takes), from one pass over the seen enemies that
-    /// asks the view only of enemies near the base or raiding it (design:
-    /// own AI, #56).
+    /// The intruders near the base and the raiders draining a power plant
+    /// or attacking workers, from one pass over the seen enemies (or over
+    /// [`TickRoster::player_live`] between thinks) that asks the view only of
+    /// enemies near the base or raiding it (design: own AI, #56).
     fn intruders_and_raiders(&self, w: &World) -> (Sightings, Sightings) {
-        let near = self.near_base(w);
-        let raids = self.raids(w);
+        let base = self.base_area(w);
+        let house = self.house();
+        let drainers: Vec<ObjectId> = crate::power::drained_plants(w, house)
+            .into_iter()
+            .map(|(_, d)| d)
+            .collect();
+        let worker = |id: ObjectId| {
+            w.obj(id).is_some_and(|o| {
+                o.owner == Some(house)
+                    && (o.econ.harvest.is_some()
+                        || scripted::role_of(w, tech::type_of(o)) == Some(Role::Harvester)
+                        || o.econ.slave.is_some()
+                        || glasnost_sim::econ::slaves::is_master(w, id))
+            })
+        };
+        let is_raider = |id: ObjectId, target: Option<ObjectId>| {
+            (!drainers.is_empty() && drainers.contains(&id)) || target.is_some_and(worker)
+        };
+        if let Some(seen) = self.script.kept_seen() {
+            let mut intruders = Vec::new();
+            let mut raiders = Vec::new();
+            for &(e, c) in seen.iter() {
+                if base.contains(c) {
+                    intruders.push((e, c));
+                }
+                let target = w.obj(e).and_then(|o| match o.target {
+                    Some(Target::Object(t)) => Some(t),
+                    _ => None,
+                });
+                if is_raider(e, target) {
+                    raiders.push((e, c));
+                }
+            }
+            return (intruders, raiders);
+        }
+        if let Some(roster) = self.script.tick_roster() {
+            let is_enemy = self.script.enemy_flags(w);
+            let mut intruders = Vec::new();
+            let mut raiders = Vec::new();
+            for entry in &roster.player_live {
+                if !is_enemy[usize::from(entry.owner.0)] {
+                    continue;
+                }
+                let near = base.contains(entry.cell);
+                let raid = is_raider(entry.id, entry.target);
+                if !near && !raid {
+                    continue;
+                }
+                if crate::in_view(w, house, entry.id)
+                    && !crate::shown_as_disguise(w, house, entry.id)
+                {
+                    if near {
+                        intruders.push((entry.id, entry.cell));
+                    }
+                    if raid {
+                        raiders.push((entry.id, entry.cell));
+                    }
+                }
+            }
+            return (intruders, raiders);
+        }
+        let raids = |o: &glasnost_sim::world::Object| {
+            let target = match o.target {
+                Some(Target::Object(t)) => Some(t),
+                _ => None,
+            };
+            is_raider(o.id, target)
+        };
         let seen = self
             .script
-            .seen_enemies_where(w, |o| near(o.pos.cell()) || raids(o));
-        let intruders = seen.iter().copied().filter(|&(_, c)| near(c)).collect();
+            .seen_enemies_where(w, |o| base.contains(o.pos.cell()) || raids(o));
+        let intruders = seen
+            .iter()
+            .copied()
+            .filter(|&(_, c)| base.contains(c))
+            .collect();
         let raiders = seen
             .into_iter()
-            .filter(|&(e, _)| w.obj(e).is_some_and(&raids))
+            .filter(|&(e, _)| w.obj(e).is_some_and(raids))
             .collect();
         (intruders, raiders)
     }
@@ -2590,7 +2827,8 @@ impl Brain {
         let raids = self.raids(w);
         self.script
             .seen_enemies(w)
-            .into_iter()
+            .iter()
+            .copied()
             .filter(|&(e, _)| w.obj(e).is_some_and(&raids))
             .collect()
     }
@@ -2603,6 +2841,7 @@ impl Brain {
     /// worker: a person sees the shots). In the lane the Allied side's
     /// waves killed up to 165 slaves of a Yuri house in one game, mostly
     /// with infantry, while the Yuri army stood near by.
+    #[cfg(test)]
     fn raids<'w>(&self, w: &'w World) -> impl Fn(&glasnost_sim::world::Object) -> bool + 'w {
         let house = self.house();
         let drainers: Vec<ObjectId> = crate::power::drained_plants(w, house)
@@ -2625,7 +2864,7 @@ impl Brain {
 
     /// Defends the base: every army unit near home that is not already
     /// fighting an intruder attacks the intruder nearest to it. A raider
-    /// ([`Brain::raids`]) comes first, for every army unit that can
+    /// (see [`Brain::intruders_and_raiders`]) comes first, for every army unit that can
     /// attack it and is near home or idle, within [`RECALL`] cells of it.
     fn defend(&mut self, w: &World, out: &mut Vec<Order>) {
         let (intruders, raiders) = self.intruders_and_raiders(w);
@@ -2636,11 +2875,14 @@ impl Brain {
             return;
         };
         let house = self.house();
-        // design: own AI (#56): the intruders and raiders as a set, asked
-        // once per order a unit holds instead of read through each time.
-        let threats: std::collections::BTreeSet<ObjectId> =
-            intruders.iter().chain(&raiders).map(|&(e, _)| e).collect();
-        for id in self.script.of_role(w, Role::Army) {
+        // design: own AI (#56): the intruders and raiders as a sorted slice,
+        // binary-searched per order a unit holds instead of allocating a tree.
+        let mut threats: Vec<ObjectId> = Vec::with_capacity(intruders.len() + raiders.len());
+        threats.extend(intruders.iter().chain(&raiders).map(|&(e, _)| e));
+        threats.sort_unstable();
+        threats.dedup();
+        let mut scratch: Vec<(i64, ObjectId, CellXY)> = Vec::new();
+        for &id in self.script.of_role(w, Role::Army).iter() {
             let Some(o) = w.obj(id) else { continue };
             let at = o.pos.cell();
             let near_home = dist2(at, home) <= RECALL * RECALL;
@@ -2649,7 +2891,7 @@ impl Brain {
             // on the unit and is no raider any more; the fight goes on).
             let threat = |t: Option<Target>| {
                 matches!(t, Some(Target::Object(t))
-                if threats.contains(&t)
+                if threats.binary_search(&t).is_ok()
                     || w.obj(t).is_some_and(|x| {
                         x.owner.is_some_and(|h| h != house)
                             && matches!(x.target, Some(Target::Object(v))
@@ -2689,30 +2931,44 @@ impl Brain {
             // design: own AI (#56): the enemies are tried nearest first and
             // the first that passes is the nearest that passes, so the
             // weapon and reach tests run for the enemies up to it only.
-            let raider = (near_home || idle(w, id))
+            let raider = (!raiders.is_empty() && (near_home || idle(w, id)))
                 .then(|| {
-                    nearest_first(&raiders, at)
-                        .into_iter()
-                        .take_while(|&(_, c)| dist2(c, at) <= RECALL * RECALL)
-                        .find(|&(e, _)| {
+                    scratch.clear();
+                    scratch.extend(raiders.iter().filter_map(|&(e, c)| {
+                        let d = dist2(c, at);
+                        (d <= RECALL * RECALL).then_some((d, e, c))
+                    }));
+                    scratch.sort_unstable_by_key(|&(d, e, _)| (d, e));
+                    scratch
+                        .iter()
+                        .copied()
+                        .find(|&(_, e, _)| {
                             can_attack(w, id, e)
                                 && memory.ok(w, id, Target::Object(e))
                                 && !memory.pending(w, id, Target::Object(e))
                         })
+                        .map(|(_, e, c)| (e, c))
                 })
                 .flatten();
             // design: own AI (#4): an intruder the unit cannot go for (out of its reach region and of its weapon's range from there, S-0212 claim 4) is not attacked, and one it was sent at is judged like a raider (`memory`): an attack the sim drops for want of an approach (S-0307 claim 17) was given again on every tick
             let pick = raider.or_else(|| {
-                near_home
+                (!intruders.is_empty() && near_home)
                     .then(|| {
                         // design: own AI (#56): the region only for a unit that looks for an intruder
                         let region = self.script.reach_region(w, id);
-                        nearest_first(&intruders, at).into_iter().find(|&(e, c)| {
-                            can_attack(w, id, e)
-                                && self.script.reaches(w, id, region, e, c)
-                                && memory.ok(w, id, Target::Object(e))
-                                && !memory.pending(w, id, Target::Object(e))
-                        })
+                        scratch.clear();
+                        scratch.extend(intruders.iter().map(|&(e, c)| (dist2(c, at), e, c)));
+                        scratch.sort_unstable_by_key(|&(d, e, _)| (d, e));
+                        scratch
+                            .iter()
+                            .copied()
+                            .find(|&(_, e, c)| {
+                                can_attack(w, id, e)
+                                    && self.script.reaches(w, id, region, e, c)
+                                    && memory.ok(w, id, Target::Object(e))
+                                    && !memory.pending(w, id, Target::Object(e))
+                            })
+                            .map(|(_, e, c)| (e, c))
                     })
                     .flatten()
             });
@@ -2737,14 +2993,29 @@ impl Brain {
 /// Seen enemies, each with its cell.
 type Sightings = Vec<(ObjectId, CellXY)>;
 
-/// The enemies `of`, nearest `at` first and on equal distance by object:
-/// the order in which `min_by_key` on `(distance, object)` ranks them, so
-/// the first that passes a test is the one that `min_by_key` over the
-/// passing ones picks (design: own AI, #56).
-fn nearest_first(of: &[(ObjectId, CellXY)], at: CellXY) -> Vec<(ObjectId, CellXY)> {
-    let mut v = of.to_vec();
-    v.sort_unstable_by_key(|&(e, c)| (dist2(c, at), e));
-    v
+/// Building positions + bounding box for `Brain::intruders` / `intruders_and_raiders`.
+enum BaseArea {
+    Roster {
+        roster: Arc<TickRoster>,
+        house: HouseId,
+    },
+    Owned {
+        buildings: Vec<CellXY>,
+        bounds: Option<(i64, i64, i64, i64)>,
+    },
+}
+
+impl BaseArea {
+    fn contains(&self, c: CellXY) -> bool {
+        let (cells, bounds) = match self {
+            Self::Roster { roster, house } => roster.buildings(*house),
+            Self::Owned { buildings, bounds } => (buildings.as_slice(), *bounds),
+        };
+        let (x, y) = (i64::from(c.x), i64::from(c.y));
+        bounds.is_some_and(|(x0, x1, y0, y1)| {
+            x >= x0 - DEFEND && x <= x1 + DEFEND && y >= y0 - DEFEND && y <= y1 + DEFEND
+        }) && cells.iter().any(|&b| dist2(b, c) <= DEFEND * DEFEND)
+    }
 }
 
 /// Whether unit `id` can drive to a cell: it lies in the reach region the
@@ -3054,7 +3325,8 @@ impl Brain {
         };
         let price = |role: Role| {
             s.candidates(w, role)
-                .into_iter()
+                .iter()
+                .copied()
                 .filter(|&t| !scripted::keeps_slaves(w, t))
                 .map(|t| i64::from(production::price(w, h, t)))
                 .min()
@@ -3175,7 +3447,7 @@ impl Brain {
             s.economy_target(w),
             s.harvesters_wanted(w)
         );
-        for &id in &harvesters {
+        for &id in harvesters.iter() {
             let Some(o) = w.obj(id) else { continue };
             let c = o.pos.cell();
             let (phase, load) = o
@@ -3461,7 +3733,7 @@ mod defend_tests {
             return;
         };
         let house = b.house();
-        for id in b.script.of_role(w, Role::Army) {
+        for &id in b.script.of_role(w, Role::Army).iter() {
             let Some(o) = w.obj(id) else { continue };
             let at = o.pos.cell();
             let near_home = dist2(at, home) <= RECALL * RECALL;
@@ -3533,6 +3805,170 @@ mod defend_tests {
                     b.special.offer_use(Use::EconomyDefence, out);
                 }
             }
+        }
+    }
+
+    // spec: S-0513 claim 31 and F3 (shield counts buildings in its radius)
+    #[test]
+    fn shield_counts_each_allied_building_once_even_with_duplicate_allies() {
+        use glasnost_sim::testkit::{self, spawn};
+        let mut r = fixture::ruleset();
+        r.sim.general.economy.shroud = Some(false);
+        r.sim.general.superweapons.force_shield_radius = Some(5);
+        let mut w = testkit::game_with(&r, 32, 1);
+        let house = HouseId(0);
+        let ally = HouseId(2);
+        w.houses.push(w.houses[0].clone());
+        // Both sites cover two buildings. Counting the ally twice would
+        // displace the earlier cell in favour of the second site.
+        let first = spawn(&mut w, Kind::Building, "YARD", 0, CellXY::new(24, 30), 0);
+        spawn(&mut w, Kind::Building, "YARD", 0, CellXY::new(27, 30), 0);
+        spawn(&mut w, Kind::Building, "YARD", 0, CellXY::new(36, 34), 0);
+        let other = spawn(&mut w, Kind::Building, "YARD", 0, CellXY::new(39, 34), 0);
+        w.obj_mut(other).unwrap().owner = Some(ally);
+        spawn(&mut w, Kind::Vehicle, "GUNNER", 1, CellXY::new(32, 32), 0);
+        w.houses[0].allies = vec![house, ally, ally];
+        let b = Brain::with_starts(&w, &[], house, fixture::plan());
+        let expected = Some(w.reference_point(first).cell());
+        assert_eq!(b.shield_cell(&w), expected);
+        b.script.begin_think_with_roster(TickRoster::new(&w));
+        assert_eq!(b.shield_cell(&w), expected);
+        b.script.end_think();
+    }
+
+    // spec: S-0309 claim 18 (one-sided alliances), S-0409 claim 19
+    // spec: S-0516 claims 28, 35 and 37 (cloak and disguise)
+    #[test]
+    fn roster_sight_threats_and_defence_match_independent_house_scans() {
+        use glasnost_sim::cloak::{CloakState, Disguise, DisguiseAs};
+        use glasnost_sim::testkit::{self, spawn};
+
+        let mut r = fixture::ruleset();
+        r.sim.general.economy.shroud = Some(false);
+        let mut setup = testkit::setup(3);
+        setup.houses.resize(4, setup.houses[0].clone());
+        for (i, h) in setup.houses.iter_mut().enumerate() {
+            h.name = format!("AI {i}");
+            h.human = false;
+            h.ai = true;
+        }
+        let map = testkit::empty_map(40);
+        let mut w = glasnost_sim::load::new_game(
+            Arc::new(glasnost_sim::rules::SimRules::new(&r, "synthetic-roster")),
+            &map,
+            testkit::catalogue(),
+            &setup,
+        )
+        .unwrap();
+        w.houses[0].allies = vec![HouseId(1)];
+        w.houses[3].econ.setup.dummy = true;
+        let mut workers = Vec::new();
+        let mut fighters = Vec::new();
+        for i in 0..4 {
+            let x = 30 + 6 * i32::from(i);
+            spawn(&mut w, Kind::Building, "YARD", i, CellXY::new(x, 40), 0);
+            workers.push(spawn(
+                &mut w,
+                Kind::Vehicle,
+                "MINER",
+                i,
+                CellXY::new(x, 44),
+                0,
+            ));
+            spawn(
+                &mut w,
+                Kind::Vehicle,
+                "GUNNER",
+                i,
+                CellXY::new(x + 1, 38),
+                0,
+            );
+            fighters.push(spawn(
+                &mut w,
+                Kind::Vehicle,
+                "GUNNER",
+                i,
+                CellXY::new(x, 38),
+                0,
+            ));
+        }
+        for (i, &fighter) in fighters[..3].iter().enumerate() {
+            w.obj_mut(fighter).unwrap().target = Some(Target::Object(workers[(i + 1) % 3]));
+        }
+        let selling = spawn(
+            &mut w,
+            Kind::Building,
+            "POWERPLANT",
+            2,
+            CellXY::new(34, 34),
+            0,
+        );
+        w.obj_mut(selling).unwrap().beh.queued = Some(Behaviour::Selling);
+        let mut enemy = |x| spawn(&mut w, Kind::Vehicle, "GUNNER", 2, CellXY::new(x, 36), 0);
+        let (cloaked, disguised, dead, off) = (enemy(30), enemy(31), enemy(32), enemy(33));
+        w.obj_mut(cloaked).unwrap().cloak.state = CloakState::Cloaked;
+        let spy = w.obj_mut(disguised).unwrap();
+        spy.cloak.disguise = Some(Disguise {
+            what: Some(DisguiseAs::Vehicle(spy.type_index)),
+            house: Some(HouseId(0)),
+            since: 0,
+        });
+        w.obj_mut(dead).unwrap().health = 0;
+        w.obj_mut(off).unwrap().on_map = false;
+        let roster = TickRoster::new(&w);
+        for i in 0..3 {
+            let h = HouseId(i);
+            let mut reference = Brain::new(&w, &map, h);
+            let mut now = reference.clone();
+            let seen: Sightings = w
+                .objects
+                .values()
+                .filter_map(|o| {
+                    let owner = o.owner?;
+                    (o.on_map
+                        && o.health > 0
+                        && owner != h
+                        && !w.houses[usize::from(i)].allied_with(owner)
+                        && !w.dummy_spares(Some(h), Some(owner))
+                        && crate::in_view(&w, h, o.id)
+                        && !crate::shown_as_disguise(&w, h, o.id))
+                    .then_some((o.id, o.pos.cell()))
+                })
+                .collect();
+            let sees = |id| seen.iter().any(|&(e, _)| id == e);
+            if i == 0 {
+                assert!(sees(selling) && sees(fighters[2]));
+                assert!(
+                    [cloaked, disguised, dead, off, fighters[1], fighters[3]]
+                        .into_iter()
+                        .all(|id| !sees(id))
+                );
+            } else if i == 1 {
+                assert!(sees(fighters[0]));
+            }
+            reference.script.begin_think();
+            now.script.begin_think_with_roster(Arc::clone(&roster));
+            let threats = (
+                intruders_as_before(&reference, &w),
+                raiders_as_before(&reference, &w),
+            );
+            assert_eq!(reference.script.seen_enemies(&w).as_ref(), seen);
+            assert_eq!(now.intruders_and_raiders(&w), threats);
+            let (mut original, mut actual) = (Vec::new(), Vec::new());
+            defend_as_before(&mut reference, &w, &mut original);
+            now.defend(&w, &mut actual);
+            assert_eq!(now.script.seen_enemies(&w).as_ref(), seen);
+            assert_eq!(now.intruders_and_raiders(&w), threats);
+            assert!(!original.is_empty(), "house {i} issues a defence order");
+            assert_eq!(actual, original);
+            reference.special.note_given(&w, &original, usize::MAX);
+            now.special.note_given(&w, &actual, usize::MAX);
+            reference.script.end_think();
+            now.script.end_think();
+            assert_eq!(
+                postcard::to_allocvec(&now).unwrap(),
+                postcard::to_allocvec(&reference).unwrap()
+            );
         }
     }
 
@@ -3615,7 +4051,8 @@ mod defend_tests {
             .collect();
         b.script
             .seen_enemies(w)
-            .into_iter()
+            .iter()
+            .copied()
             .filter(|&(_, c)| buildings.iter().any(|&x| dist2(x, c) <= DEFEND * DEFEND))
             .collect()
     }
@@ -3638,7 +4075,8 @@ mod defend_tests {
         };
         b.script
             .seen_enemies(w)
-            .into_iter()
+            .iter()
+            .copied()
             .filter(|&(e, _)| {
                 drainers.contains(&e)
                     || w.obj(e)
@@ -3704,6 +4142,51 @@ mod defend_tests {
             intruded > 0 && raided > 0,
             "{intruded} intruded, {raided} raided"
         );
+    }
+}
+
+#[cfg(test)]
+mod chrono_tests {
+    use super::*;
+
+    // spec: S-0513 claims 4, 34, 38
+    #[test]
+    fn vehicle_block_still_sees_vehicles_with_empty_script_own_list() {
+        let mut w = glasnost_sim::testkit::game_with(&crate::fixture_m7b::ruleset(), 32, 1);
+        let source = CellXY::new(32, 32);
+        glasnost_sim::testkit::spawn(&mut w, Kind::Vehicle, "GUNNER", 0, source, 0);
+        let b = Brain::new(&w, &crate::fixture_m7b::map(), HouseId(0));
+        b.script.begin_think_with_own(std::sync::Arc::from([]));
+        assert!(b.script.own(&w).is_empty());
+        assert_eq!(b.vehicle_block(&w, 1, Some(source)), Some(source));
+        b.script.end_think();
+    }
+
+    // spec: S-0513 claims 4, 34. The saved source uses wrapping distance.
+    #[test]
+    fn stored_source_preserves_min_displacement() {
+        let mut w = glasnost_sim::testkit::game_with(&crate::fixture_m7b::ruleset(), 32, 1);
+        for y in [32, 33] {
+            glasnost_sim::testkit::spawn(&mut w, Kind::Vehicle, "GUNNER", 0, CellXY::new(32, y), 0);
+        }
+        let b = Brain::new(&w, &crate::fixture_m7b::map(), HouseId(0));
+        let source = CellXY::new(i32::MIN + 32, 32);
+        assert_eq!(
+            b.vehicle_block(&w, TELEPORT_MIN, Some(source)),
+            Some(source)
+        );
+    }
+
+    // spec: S-0204 claim 2, S-0513 claim 4
+    #[test]
+    fn stored_source_at_coordinate_limits_holds_no_vehicles() {
+        let w = glasnost_sim::testkit::game_with(&crate::fixture_m7b::ruleset(), 32, 1);
+        let b = Brain::new(&w, &crate::fixture_m7b::map(), HouseId(0));
+        for edge in [i32::MIN, i32::MAX] {
+            for source in [CellXY::new(edge, 32), CellXY::new(32, edge)] {
+                assert_eq!(b.vehicle_block(&w, TELEPORT_MIN, Some(source)), None);
+            }
+        }
     }
 }
 

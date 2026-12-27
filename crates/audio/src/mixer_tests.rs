@@ -774,6 +774,180 @@ fn attenuation_law() {
     assert_eq!(amplitude(-1000), 20724);
 }
 
+// spec: S-0701 F4 (precomputed ATTENUATION[0..=100] matches round(1000 × log₂(k / 100)) bit-for-bit)
+#[test]
+fn attenuation_table_matches_formula_for_every_percent() {
+    assert_eq!(attenuation(-10), -10000);
+    assert_eq!(attenuation(0), -10000);
+    for k in 1..=100 {
+        let exact = (1000.0 * (f64::from(k) / 100.0).log2()).round() as i32;
+        assert_eq!(attenuation(k), exact, "mismatch at k={k}");
+    }
+    assert_eq!(attenuation(101), 0);
+    assert_eq!(attenuation(500), 0);
+}
+
+// spec: S-0701 claim 30, S-0703 claim 3 (idle only when nothing advances; active unheld music at volume 0 is NOT idle)
+#[test]
+fn mixer_is_idle_respects_active_held_and_zero_volume_music() {
+    let mut m = mixer();
+    assert!(m.is_idle());
+
+    // A requested (not yet serviced) or pre-delayed (waiting) channel does not advance in render.
+    let mut delayed = entry();
+    delayed.control.predelay = true;
+    delayed.delay = (100, 100);
+    m.request(prep(0, delayed, 1), Where::Screen, FULL).unwrap();
+    assert!(m.is_idle(), "requested instance is not playing yet");
+    m.service(0);
+    assert!(m.is_idle(), "pre-delayed waiting instance is not playing");
+
+    // Once playing, the mixer is not idle unless sounds are held.
+    m.service(100);
+    assert!(!m.is_idle(), "playing channel is not idle");
+    m.hold_sounds(true);
+    assert!(m.is_idle(), "held sounds with no music are idle");
+    m.hold_sounds(false);
+    assert!(!m.is_idle());
+    render(&mut m, RATE as usize + 10);
+    assert!(m.is_idle(), "idle once channel finishes");
+
+    // Speech voice makes mixer non-idle even at voice volume 0, unless sounds are held.
+    m.set_voice_volume(0);
+    m.speak(clip(10, 1000));
+    assert!(!m.is_idle(), "speech at volume 0 still advances");
+    m.hold_sounds(true);
+    assert!(m.is_idle());
+    m.hold_sounds(false);
+    render(&mut m, 20);
+    assert!(m.is_idle());
+
+    // Critical S-0703 claim 3 invariant: active unheld music at volume 0 is NEVER idle.
+    let wav = glasnost_fmt::pcm::Pcm::synthetic_tone(RATE, 1, 20, 8, 8000, 1).to_wav();
+    let info = glasnost_fmt::wav::WavInfo::parse(&wav).unwrap();
+    m.set_music_volume(0);
+    m.set_music(Some(crate::music::MusicVoice::new(
+        info,
+        Arc::new(wav),
+        RATE,
+    )));
+    assert!(!m.is_idle(), "unheld music at volume 0 must not be idle");
+    m.hold_music(true);
+    assert!(m.is_idle(), "held music with no playing sounds is idle");
+    m.hold_music(false);
+    assert!(!m.is_idle());
+    render(&mut m, 30);
+    assert!(m.is_idle(), "idle once music finishes");
+}
+
+// spec: S-0701 claim 15 and F3/F4 (cached gains track level, pan, master, and volume option changes)
+#[test]
+fn cached_gains_update_when_pan_or_volume_changes() {
+    let mut m = mixer();
+    m.set_view(view((0, 0)));
+    let mut e = entry();
+    e.level = FULL;
+    e.control.looped = true;
+    m.request(
+        prep_with(0, e, vec![clip(1000, 10000)]),
+        Where::Attached {
+            anchor: 1,
+            pos: at(400, 300),
+        },
+        FULL,
+    )
+    .unwrap();
+    m.service(0);
+    let b0 = render(&mut m, 4);
+    assert_eq!((b0[0], b0[1]), (10000, 10000));
+
+    // Move anchor to right edge: pan changes to 12288, left drops by 10 dB.
+    m.move_anchor(1, at(800, 300));
+    let b1 = render(&mut m, 4);
+    assert_eq!((b1[0], b1[1]), (3162, 10000));
+
+    // Lower sound volume option to half: both channels drop.
+    m.set_volume(FULL / 2);
+    let b2 = render(&mut m, 4);
+    let (gl, gr) = gains(heard(FULL, FULL, 0, FULL, FULL / 2), 12288);
+    assert_eq!(
+        (b2[0], b2[1]),
+        (((10000 * gl) >> 16) as i16, ((10000 * gr) >> 16) as i16)
+    );
+}
+
+#[test]
+fn mix_matches_scalar_reference_across_shapes_and_rates() {
+    fn ref_mix(
+        v: &mut Voice,
+        acc: &mut [i64],
+        from: usize,
+        frames: usize,
+        gl: i64,
+        gr: i64,
+    ) -> usize {
+        let clip = &v.clip;
+        let n = clip.frames();
+        let mut f = from;
+        while f < frames {
+            let i = (v.pos >> 32) as usize;
+            if i >= n {
+                break;
+            }
+            let frac = (v.pos & 0xFFFF_FFFF) as i64;
+            let j = (i + 1).min(n - 1);
+            let lerp = |c: usize| {
+                let a = clip.at(i, c);
+                let b = clip.at(j, c);
+                a + (((b - a) * frac) >> 32)
+            };
+            let (sl, sr) = if clip.channels == 1 {
+                let s = lerp(0);
+                (s, s)
+            } else {
+                (lerp(0), lerp(1))
+            };
+            acc[2 * f] += (sl * gl) >> 16;
+            acc[2 * f + 1] += (sr * gr) >> 16;
+            v.pos += v.step;
+            f += 1;
+        }
+        f
+    }
+
+    for channels in [1u16, 2] {
+        for clip_frames in [1usize, 2, 7, 137] {
+            let pcm = glasnost_fmt::pcm::Pcm::synthetic_tone(
+                22_050,
+                channels,
+                clip_frames,
+                8,
+                14_000,
+                clip_frames as u64 + u64::from(channels),
+            );
+            let c = Arc::new(Clip::from_pcm(pcm).unwrap());
+            for out_rate in [8_000u32, 22_050, 48_000] {
+                let step = ((u64::from(c.sample_rate) << 32) / u64::from(out_rate)).max(1);
+                for (gl, gr) in [(65536i64, 65536), (20724, 65536), (0, 0)] {
+                    let mut v_opt = Voice {
+                        clip: Arc::clone(&c),
+                        pos: 0,
+                        step,
+                    };
+                    let mut v_ref = v_opt.clone();
+                    let mut acc_opt = vec![17i64; 600];
+                    let mut acc_ref = acc_opt.clone();
+                    let f_opt = mix(&mut v_opt, &mut acc_opt, 3, 300, gl, gr);
+                    let f_ref = ref_mix(&mut v_ref, &mut acc_ref, 3, 300, gl, gr);
+                    assert_eq!(f_opt, f_ref);
+                    assert_eq!(v_opt.pos, v_ref.pos);
+                    assert_eq!(acc_opt, acc_ref);
+                }
+            }
+        }
+    }
+}
+
 // spec: S-0701 claim 15 and F4 (the far side attenuated on the same law: pan 12288 is 10 dB quieter on the left)
 #[test]
 fn balance_law() {
@@ -923,4 +1097,82 @@ fn clear_sounds_drops_instances_and_speech_but_keeps_music() {
 
     m.clear();
     assert!(m.music.is_none(), "full clear drops music");
+}
+
+/// Benchmarks `Mixer::render` with 16 active channels (mono + stereo, resampled,
+/// panned, looping), announcement speech, and stereo music at 48 kHz.
+#[test]
+#[ignore]
+fn bench_mixer_render() {
+    use std::time::Instant;
+
+    let out_rate = 48_000u32;
+    let mut m = Mixer::new(out_rate, 42, MixQuirks::default());
+    m.set_view(view((0, 0)));
+    for ch in 0..CHANNELS {
+        let mut e = entry();
+        e.control.looped = true;
+        e.limit = 0;
+        e.fshift = (-5, 5);
+        e.vshift = 10;
+        let src_rate = match ch % 3 {
+            0 => 22_050,
+            1 => 11_025,
+            _ => 44_100,
+        };
+        let channels = if ch % 2 == 0 { 1 } else { 2 };
+        let pcm = glasnost_fmt::pcm::Pcm::synthetic_tone(
+            src_rate,
+            channels,
+            4096,
+            32 + ch as u32 * 2,
+            3000,
+            ch as u64 + 1,
+        );
+        let c = Arc::new(Clip::from_pcm(pcm).unwrap());
+        let x = 100 + (ch as i32) * 60;
+        m.request(
+            prep_with(ch as u32, e, vec![c]),
+            Where::Fixed(at(x, 300)),
+            FULL,
+        )
+        .unwrap();
+    }
+    assert!(m.service(0));
+    assert_eq!(m.busy_channels(), CHANNELS);
+
+    let speech_pcm = glasnost_fmt::pcm::Pcm::synthetic_tone(22_050, 1, 220_500, 40, 4000, 99);
+    m.speak(Arc::new(Clip::from_pcm(speech_pcm).unwrap()));
+
+    let music_pcm = glasnost_fmt::pcm::Pcm::synthetic_tone(22_050, 2, 230_000, 44, 6000, 77);
+    let music_wav = Arc::new(music_pcm.to_wav());
+    let music_info = glasnost_fmt::wav::WavInfo::parse(&music_wav).unwrap();
+    m.set_music(Some(crate::music::MusicVoice::new(
+        music_info, music_wav, out_rate,
+    )));
+
+    let chunk_frames = 1024usize;
+    let total_frames = 48_000 * 10;
+    let mut buf = vec![0i16; chunk_frames * 2];
+    let mut digest: u64 = 0xcbf2_9ce4_8422_2325;
+    let start = Instant::now();
+    let mut mixed = 0;
+    while mixed < total_frames {
+        let n = (total_frames - mixed).min(chunk_frames);
+        let slice = &mut buf[..n * 2];
+        m.render(slice);
+        for &s in slice.iter() {
+            digest ^= s as u16 as u64;
+            digest = digest.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        mixed += n;
+    }
+    let elapsed = start.elapsed();
+    assert_eq!(digest, 0x60f3_1606_1f38_646c);
+    let bufs = total_frames / chunk_frames;
+    println!(
+        "bench_mixer_render: 10s (16ch+speech+music) @ 48kHz in {:.3} ms ({:.2} us/1024f), digest {digest:016x}",
+        elapsed.as_secs_f64() * 1000.0,
+        elapsed.as_secs_f64() * 1e6 / bufs as f64
+    );
 }

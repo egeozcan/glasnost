@@ -112,13 +112,17 @@ pub fn holding(w: &World, id: ObjectId) -> bool {
     lift::gripped_unit(w, id).is_some()
 }
 
-/// How many lifters the house has or has queued.
-fn count(w: &World, house: HouseId) -> usize {
-    let on_map = w
-        .objects
-        .values()
-        .filter(|o| o.owner == Some(house) && o.health > 0 && lifter_type(w, tech::type_of(o)))
-        .count();
+/// How many lifters the house has or has queued, read from
+/// [`Script::own_summary`].
+fn count(script: &Script, w: &World) -> usize {
+    let house = script.house;
+    let on_map: usize = script
+        .own_summary(w)
+        .live_counts
+        .iter()
+        .filter(|&(t, _)| lifter_type(w, *t))
+        .map(|(_, &n)| n)
+        .sum();
     let queued: usize = all_types(w)
         .into_iter()
         .filter(|&t| lifter_type(w, t))
@@ -136,7 +140,7 @@ fn count(w: &World, house: HouseId) -> usize {
 /// than [`WANTED`] and can pay [`RESERVE`] times the price.
 pub(crate) fn build_type(script: &Script, w: &World) -> Option<TypeRef> {
     let house = script.house;
-    let have = count(w, house);
+    let have = count(script, w);
     if have >= WANTED {
         return None;
     }

@@ -116,7 +116,20 @@ pub fn shot(w: &mut World, firer: ObjectId, slot: usize, target: Target) -> bool
     let Some(weapon) = crate::combat::weapon::slot_weapon(w, firer, slot) else {
         return false;
     };
-    let Some(o) = w.obj(firer).cloned() else {
+    let Some((kind, type_index, owner, pos, k, spray_shift, berserk, ammo_before)) =
+        w.obj(firer).map(|o| {
+            (
+                o.kind,
+                o.type_index,
+                o.owner,
+                o.pos,
+                o.combat.burst,
+                o.combat.spray_shift,
+                o.combat.berserk.is_some(),
+                o.combat.ammo,
+            )
+        })
+    else {
         return false;
     };
     // spec: S-0608 claim 16 (Q-1442: a weapon that is both suicide and draining makes the suicide hit instead of the drain attempt: no attachment, no drain-specific target clearing, no ordinary shot)
@@ -143,17 +156,11 @@ pub fn shot(w: &mut World, firer: ObjectId, slot: usize, target: Target) -> bool
         // A firing pass that reaches the attempt still makes a round pending (S-0501 claim 15), even if the drop was refused: the shot counts as made.
         return true;
     }
-    let no_type = crate::combat::data::TypeCombat::default();
-    let tc = w
-        .obj(firer)
-        .and_then(|x| crate::combat::veterancy::type_combat_in(&rules, x.kind, x.type_index))
-        .unwrap_or(&no_type);
     let wr = rules.combat.weapon(weapon);
-    let k = o.combat.burst;
     let b = wr.burst;
-    let spray = o.kind != Kind::Building
+    let spray = kind != Kind::Building
         && rules
-            .unit(o.kind, o.type_index)
+            .unit(kind, type_index)
             .is_some_and(|u| u.raw.spray_attack.unwrap_or(false));
     // spec: S-0306 claim 3 a (an area-fire weapon: the firer's cell; a spray-attack firer: the cell of S-0313 claim 9)
     let mut shot_target = target;
@@ -163,16 +170,15 @@ pub fn shot(w: &mut World, firer: ObjectId, slot: usize, target: Target) -> bool
             w.rng.ranged(0, 7, half)
         } else {
             // spec: S-0313 claim 9 (later shots advance by trunc(8 / B) mod 8)
-            (o.combat.spray_shift + 8 / b).rem_euclid(8)
+            (spray_shift + 8 / b).rem_euclid(8)
         };
         if let Some(ob) = w.obj_mut(firer) {
             ob.combat.spray_shift = s;
         }
         let (dx, dy) = crate::combat::position::SPRAY[s as usize];
-        shot_target =
-            Target::Cell(crate::world::Pos::new(o.pos.x + dx, o.pos.y + dy, o.pos.z).cell());
+        shot_target = Target::Cell(crate::world::Pos::new(pos.x + dx, pos.y + dy, pos.z).cell());
     } else if wr.area_fire {
-        shot_target = Target::Cell(o.pos.cell());
+        shot_target = Target::Cell(pos.cell());
     }
     // spec: S-0302 claim 2 (the shot damage is fixed at the moment of firing)
     let damage = crate::combat::damage::shot_damage(w, firer, weapon);
@@ -210,21 +216,20 @@ pub fn shot(w: &mut World, firer: ObjectId, slot: usize, target: Target) -> bool
     // spec: S-0616 claim 1 (an effect weapon's emitter is made at the shot, after the projectile) and S-0301 claim 18
     crate::emitters::effect_weapon_emitter(w, firer, slot, weapon, shot_target, fp);
     // spec: S-0409 claim 16 (a shot from a reveal-on-fire weapon reveals the firer to the target's owner)
-    crate::econ::shroud::fired(w, firer, &wr.name, target);
+    crate::econ::shroud::fired_reveal(w, firer, wr.reveal_on_fire, target);
     let t = w.tick;
     let j = k + 1;
-    let berserk = o.combat.berserk.is_some();
     // spec: S-0301 claim 2 (the order of the delay kinds: 1-tick building, bare rate, in-burst, full)
-    let d = if o.kind == Kind::Building && o.combat.ammo > 1 && q.building_ammo_fast_rearm {
+    let d = if kind == Kind::Building && ammo_before > 1 && q.building_ammo_fast_rearm {
         1 // spec: S-0301 claim 10 (a building holding more than 1 round: 1 tick, no draw)
     } else if wr.effect() {
         // spec: S-0301 claim 5 (an effect weapon: its bare rate, no draw)
         wr.rof
     } else if j < b {
         // spec: S-0301 claim 4 (the in-burst delay: a vehicle's burst delay j for j ≤ 4 and not −1, else R(3, 5))
-        let field = if o.kind == Kind::Vehicle && (1..=4).contains(&j) {
+        let field = if kind == Kind::Vehicle && (1..=4).contains(&j) {
             rules
-                .unit(o.kind, o.type_index)
+                .unit(kind, type_index)
                 .map_or(-1, |u| u.vehicle.burst_delay[(j - 1) as usize])
         } else {
             -1
@@ -247,7 +252,7 @@ pub fn shot(w: &mut World, firer: ObjectId, slot: usize, target: Target) -> bool
             .projectile_of(weapon)
             .is_some_and(|p| p.dropping)
         {
-            o.pos
+            pos
         } else {
             fp
         };
@@ -255,23 +260,23 @@ pub fn shot(w: &mut World, firer: ObjectId, slot: usize, target: Target) -> bool
         crate::combat::shotanim::create(w, firer, weapon, launch);
         // spec: S-0301 claim 24 a (every shot that reaches the shot-animation choice starts the
         // target line of a vehicle whose type has the target-laser flag; only vehicles draw it)
-        if o.kind == Kind::Vehicle
+        if kind == Kind::Vehicle
             && rules
-                .unit(o.kind, o.type_index)
+                .unit(kind, type_index)
                 .is_some_and(|u| u.vehicle.target_laser)
         {
             w.effects.push(crate::combat::effects::Effect::TargetLine {
                 firer,
-                house: o.owner,
+                house: owner,
             });
         }
     }
-    let sync_frames = o.kind == Kind::Vehicle
+    let sync_frames = kind == Kind::Vehicle
         && rules
-            .unit(o.kind, o.type_index)
+            .unit(kind, type_index)
             .is_some_and(|u| u.vehicle.firing_frames > 0);
     let firing_frames = rules
-        .unit(o.kind, o.type_index)
+        .unit(kind, type_index)
         .map_or(0, |u| u.vehicle.firing_frames);
     let expected = match target {
         Target::Object(x)
@@ -307,6 +312,7 @@ pub fn shot(w: &mut World, firer: ObjectId, slot: usize, target: Target) -> bool
     if ob.kind == Kind::Vehicle
         && launched.is_some()
         && !wr.disk_laser
+        && let Some(tc) = crate::combat::veterancy::type_combat_in(&rules, kind, type_index)
         && tc.ammo > 0
         && !tc.manual_reload
         && ob.combat.ammo < tc.ammo
@@ -334,7 +340,7 @@ pub fn shot(w: &mut World, firer: ObjectId, slot: usize, target: Target) -> bool
         tob.combat.expected_health = tob.combat.expected_health.wrapping_sub(e);
     }
     after_shot(w, firer, weapon);
-    if o.kind == Kind::Building {
+    if kind == Kind::Building {
         // spec: S-0313 claim 6 and S-0308 claim 13 (after every shot a garrisoned building makes, the shared index becomes (k + 1) mod n; a disc laser shot leaves it)
         crate::structures::garrison::shot_launched(w, firer, wr.disk_laser);
     }
@@ -371,9 +377,9 @@ pub fn arrival_delay(w: &mut World, walker: ObjectId) -> i32 {
     let rules = w.rules_arc();
     let half = rules.quirks.ranged_draw_half_span;
     let k = w.obj(walker).map_or(0, |o| o.combat.burst);
-    let wr = rules.combat.weapon(weapon).clone();
+    let wr = rules.combat.weapon(weapon);
     // spec: S-0301 claim 5 (revision 24: the effect flags are independent; any held effect of a kind whose flag the weapon has counts)
-    let live = crate::emitters::any_held(w, walker, &wr);
+    let live = crate::emitters::any_held(w, walker, wr);
     if wr.sonic || live {
         // spec: S-0519 claim 13 (a sonic second weapon, or a spark-particle, fire-particle or railgun one with an effect of its kind alive on the walker: its rate-of-fire field unchanged, no draw)
         wr.rof
@@ -382,7 +388,7 @@ pub fn arrival_delay(w: &mut World, walker: ObjectId) -> i32 {
         w.rng.ranged(3, 5, half)
     } else {
         // spec: S-0519 claim 13 (otherwise the full delay of S-0301 claim 2, with the factors of claims 3, 6 and 7 and the draw R(0, 2); no berserk halving)
-        full_delay(w, walker, &wr)
+        full_delay(w, walker, wr)
     }
 }
 
