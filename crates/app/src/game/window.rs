@@ -213,8 +213,6 @@ pub fn run_game(options: GameOptions) -> Result<(), winit::error::EventLoopError
         redraw_requested: false,
         recovery: Recovery::default(),
         #[cfg(target_arch = "wasm32")]
-        touch_input: false,
-        #[cfg(target_arch = "wasm32")]
         mobile_bridge: std::rc::Rc::new(MobileBridgeState::default()),
     };
     #[cfg(not(target_arch = "wasm32"))]
@@ -278,10 +276,6 @@ struct GameApp {
     redraw_requested: bool,
     /// Rebuilds of a lost device or surface (design: render (#100)).
     recovery: Recovery,
-    /// Whether the most recent pointer/key interaction was touch (opens the
-    /// mobile virtual keyboard bridge when focusing canvas text fields).
-    #[cfg(target_arch = "wasm32")]
-    touch_input: bool,
     /// Shared state for the live mobile IME composition bridge (`#glasnost-text`).
     #[cfg(target_arch = "wasm32")]
     mobile_bridge: std::rc::Rc<MobileBridgeState>,
@@ -323,6 +317,9 @@ struct Viewport {
     /// Only a live hover follows a display change. A captured release
     /// still needs the last position after CursorLeft (S-0214 claim 34).
     hover: Option<Point>,
+    /// Touch opens the mobile keyboard when a canvas text field is focused.
+    #[cfg(any(target_arch = "wasm32", test))]
+    touch_input: bool,
 }
 
 impl Viewport {
@@ -427,6 +424,21 @@ impl Viewport {
         self.mouse = self.event(event);
         let p = self.position(client);
         self.update(client, p);
+    }
+
+    /// A delayed event cannot switch the keyboard or erase a mouse hover
+    /// on blur. Cursor movement and key releases still reach the client.
+    fn record_input_source(&mut self, client: &Client, touch: bool) {
+        if client.game_input_blocked() {
+            return;
+        }
+        if touch {
+            self.hover = None;
+        }
+        #[cfg(any(target_arch = "wasm32", test))]
+        {
+            self.touch_input = touch;
+        }
     }
 
     fn update(&mut self, client: &mut Client, p: Point) {
@@ -622,14 +634,11 @@ impl GameApp {
         }
         #[cfg(target_arch = "wasm32")]
         {
-            sync_mobile_text(
-                &self.mobile_bridge,
-                self.touch_input
-                    .then(|| self.client.active_text())
-                    .flatten(),
-                self.client.active_text_max_len(),
-                self.client.enter_key_hint(),
-            );
+            // Input can move browser focus independently of the last field
+            // we drew. Reconcile it now unless the game really lost focus.
+            if !self.client.game_input_blocked() {
+                sync_mobile_text(&self.mobile_bridge, &self.client, self.viewport.touch_input);
+            }
             if self.client.take_haptic_pulse() {
                 web_vibrate(25);
             }
@@ -856,11 +865,7 @@ impl ApplicationHandler<GameEvent> for GameApp {
             }
             // design: touch and touchpad scrolling (lead's request 2026-11-10): touches work whatever the touchpad setting
             WindowEvent::Touch(t) => {
-                self.viewport.hover = None;
-                #[cfg(target_arch = "wasm32")]
-                {
-                    self.touch_input = true;
-                }
+                self.viewport.record_input_source(&self.client, true);
                 let now = now_ms();
                 self.options.sync_event_clock(&mut self.client, now);
                 use winit::event::TouchPhase as T;
@@ -880,10 +885,7 @@ impl ApplicationHandler<GameEvent> for GameApp {
                 self.after_input();
             }
             WindowEvent::MouseInput { state, button, .. } => {
-                #[cfg(target_arch = "wasm32")]
-                {
-                    self.touch_input = false;
-                }
+                self.viewport.record_input_source(&self.client, false);
                 self.options.sync_event_clock(&mut self.client, now_ms());
                 let b = match button {
                     MouseButton::Left => Button::Left,
@@ -901,10 +903,7 @@ impl ApplicationHandler<GameEvent> for GameApp {
                 self.after_input();
             }
             WindowEvent::KeyboardInput { event, .. } => {
-                #[cfg(target_arch = "wasm32")]
-                {
-                    self.touch_input = false;
-                }
+                self.viewport.record_input_source(&self.client, false);
                 self.options.sync_event_clock(&mut self.client, now_ms());
                 let down = event.state == ElementState::Pressed;
                 // Auto-repeated key-downs are not new presses: holding an arrow
@@ -947,7 +946,7 @@ impl ApplicationHandler<GameEvent> for GameApp {
                 // The text a press types, for the network screens' fields
                 // and the chat.
                 if down && let Some(text) = event.text.as_ref() {
-                    self.client.typed(text);
+                    self.client.keyboard_text(text);
                     self.request_redraw_if_shown();
                 }
             }
@@ -1025,16 +1024,15 @@ impl ApplicationHandler<GameEvent> for GameApp {
                     if self.client.take_haptic_pulse() {
                         web_vibrate(25);
                     }
-                    let active = self
-                        .touch_input
-                        .then(|| self.client.active_text())
-                        .flatten();
-                    if active.is_some() || self.mobile_bridge.field_tag.get() != 0 {
+                    if needs_mobile_text_sync(
+                        &self.client,
+                        self.viewport.touch_input,
+                        self.mobile_bridge.field_tag.get(),
+                    ) {
                         sync_mobile_text(
                             &self.mobile_bridge,
-                            active,
-                            self.client.active_text_max_len(),
-                            self.client.enter_key_hint(),
+                            &self.client,
+                            self.viewport.touch_input,
                         );
                     }
                 }
@@ -2373,13 +2371,17 @@ struct MobileBridgeState {
     last_max_len: std::cell::Cell<Option<Option<usize>>>,
 }
 
+/// An idle redraw with no active or previously displayed mobile field
+/// needs no DOM calls. Input always reconciles focus while the game is active.
+#[cfg(any(target_arch = "wasm32", test))]
+fn needs_mobile_text_sync(client: &Client, touch_input: bool, field_tag: u8) -> bool {
+    // spec: S-0201 claim 16. Opening the field focuses the input, and
+    // dismissing it can focus the canvas. Neither may undo a real blur.
+    !client.game_input_blocked() && (field_tag != 0 || (touch_input && client.typing_text()))
+}
+
 #[cfg(target_arch = "wasm32")]
-fn sync_mobile_text(
-    bridge: &MobileBridgeState,
-    active: Option<(u8, String)>,
-    max_len: Option<usize>,
-    hint: &str,
-) {
+fn sync_mobile_text(bridge: &MobileBridgeState, client: &Client, touch_input: bool) {
     use wasm_bindgen::JsCast;
     let input = {
         let cached = bridge.input.borrow().clone();
@@ -2397,7 +2399,9 @@ fn sync_mobile_text(
         }
     };
     let focused = mobile_text_focused();
-    if let Some((tag, rust_text)) = active {
+    if touch_input && let Some((tag, rust_text)) = client.active_text() {
+        let hint = client.enter_key_hint();
+        let max_len = client.active_text_max_len();
         if bridge.last_hint.borrow().as_deref() != Some(hint) {
             let _ = input.set_attribute("enterkeyhint", hint);
             *bridge.last_hint.borrow_mut() = Some(hint.to_owned());
@@ -3545,6 +3549,50 @@ mod tests {
         assert!(s.map_rect().contains(point));
         assert!(s.play.game.world.tick <= s.play.game.world.orders_blocked_through);
         assert_eq!(s.next_visual_deadline_ms(loaded), Some(loaded + WAIT_MS));
+    }
+
+    /// spec: S-0201 claims 9 and 16, S-0214 claim 34. Late contacts,
+    /// mouse buttons and keys cannot change the active input device.
+    #[test]
+    fn delayed_input_keeps_the_last_active_device_and_mouse_hover() {
+        let mut c = started_client(2);
+        let mut pointer = Viewport::default();
+        pointer.moved(&mut c, (40.0, 60.0));
+        c.focus(false);
+        pointer.record_input_source(&c, true);
+        assert_eq!(pointer.hover, Some(Point::new(40, 60)));
+        assert!(!pointer.touch_input);
+        c.focus(true);
+        pointer.record_input_source(&c, true);
+        assert_eq!(pointer.hover, None);
+        assert!(pointer.touch_input);
+        c.focus(false);
+        pointer.record_input_source(&c, false);
+        assert!(pointer.touch_input);
+        c.focus(true);
+        pointer.record_input_source(&c, false);
+        assert!(!pointer.touch_input);
+    }
+
+    /// spec: S-0201 claim 16. A late input or redraw must not pull the
+    /// browser's focus back to an open game chat after a real blur.
+    #[test]
+    fn a_blurred_game_chat_is_not_a_mobile_focus_target() {
+        let mut c = super::super::client::idle_loop_tests::network_game();
+        c.key(Key::Enter, true);
+        c.key(Key::Enter, false);
+        c.set_mobile_text("draft");
+        let draft = c.active_text().unwrap();
+        assert_eq!(draft.1, "draft");
+        assert!(!needs_mobile_text_sync(&c, false, 0));
+        assert!(needs_mobile_text_sync(&c, true, 0));
+        assert!(needs_mobile_text_sync(&c, false, draft.0));
+        c.focus(false);
+        assert!(!needs_mobile_text_sync(&c, true, 0));
+        assert!(!needs_mobile_text_sync(&c, false, draft.0));
+        c.focus(true);
+        assert!(needs_mobile_text_sync(&c, true, 0));
+        assert_eq!(c.active_text(), Some(draft));
     }
 
     /// nocite: mobile text bridge. The last composing input has already

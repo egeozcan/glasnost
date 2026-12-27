@@ -1964,6 +1964,47 @@ impl Session {
         }
     }
 
+    /// A touch must still hit the entry drawn under the finger. A tab,
+    /// scroll, resize or production change can precede the next HUD draw.
+    pub(super) fn cameo_entry_at(&self, p: Point) -> Option<(usize, usize, hud::Entry)> {
+        let idx = self.cameo_index_at(p)?;
+        let local = self.play.local?;
+        let slot = self.hud_cache.borrow();
+        let drawn = slot.as_ref()?;
+        if drawn.key.local != Some(local)
+            || drawn.key.tab != self.play.tab
+            || drawn.key.scroll != self.play.scroll
+            || (self.compact.use_compact(self.ui.ui) && !self.compact.is_drawer_open(self.ui.ui))
+        {
+            return None;
+        }
+        let entry = drawn.model.cameos.get(idx)?.entry;
+        let count = if drawn.key.world_rev == self.play.game.revision() {
+            drawn.model.cameos.len()
+        } else {
+            // spec: S-0411 claim 2. A newly empty tab can switch the shown strip.
+            let tab = self.play.shown_tab();
+            let current = hud::entries(self.play.world(), local, tab);
+            if tab != drawn.model.shown || current.get(idx) != Some(&entry) {
+                return None;
+            }
+            current.len()
+        };
+        let layout = self.layout();
+        let rows = layout.rows();
+        let first = self
+            .play
+            .scroll
+            .min(hud::max_scroll_cols(count, rows, layout.cols))
+            * layout.cols;
+        let n = idx.checked_sub(first)?;
+        (n < rows * layout.cols && layout.cameo(n).contains(self.ui.to_ui(p))).then_some((
+            drawn.model.shown,
+            idx,
+            entry,
+        ))
+    }
+
     /// Returns `(on_hold, ready, active)` for cameo `idx` on the shown tab,
     /// used to distinguish `"On hold"` vs `"Cancelled"` after a touch long-press.
     pub fn cameo_hold_state(&self, idx: usize) -> Option<(bool, bool, bool)> {
@@ -1972,6 +2013,13 @@ impl Session {
         let entry = hud::entries(w, local, self.play.shown_tab())
             .into_iter()
             .nth(idx)?;
+        self.cameo_entry_hold_state(entry)
+    }
+
+    /// The production state of an entry already resolved by `cameo_entry_at`.
+    pub(super) fn cameo_entry_hold_state(&self, entry: hud::Entry) -> Option<(bool, bool, bool)> {
+        let local = self.play.local?;
+        let w = &self.play.game.world;
         match entry {
             hud::Entry::Type(t) => {
                 let st = glasnost_sim::econ::sidebar::icon_state(w, local, t);
@@ -3042,24 +3090,21 @@ impl Session {
         })
     }
 
-    /// The game's window lost the input focus: a held battlefield press is
-    /// abandoned, so nothing is applied, an active band box disappears, a
-    /// scroll drag stops and the later release does nothing.
+    /// Losing focus or switching between the game and Options ends every
+    /// held press. A release must never activate the replacing control.
     pub fn abandon_press(&mut self) {
         // design: #438 (the focus going ends a radar drag, and its later release does nothing)
-        if std::mem::take(&mut self.radar_drag) {
-            self.press = None;
-        }
+        self.radar_drag = false;
         // spec: S-0214 claim 34 (f) (with either host, the window losing the input focus while a press is held abandons it, as in (e); the next press starts afresh)
-        if self.battlefield_press().is_some() || self.play.watching() {
-            self.press = None;
-            self.observer.pressed = None;
-            self.observer.touched = None;
-            self.drag = None;
-            self.right = None;
-            self.view_button_held = false;
-            self.route.pressed = None;
-        }
+        self.press = None;
+        self.observer.pressed = None;
+        self.observer.touched = None;
+        self.drag = None;
+        self.right = None;
+        self.view_button_held = false;
+        self.route.pressed = None;
+        self.press_image = None;
+        self.compact.hold_progress = None;
     }
 
     /// An order block began in the last tick (S-0201 Terms): a held
@@ -4302,14 +4347,10 @@ impl Session {
         if !self.menu_allowed() {
             return false;
         }
-        if self.play.watching() {
-            self.abandon_press();
-        }
+        self.abandon_press();
         // spec: S-0213 claim 16h, End of route mode (in our engine route mode ends, with the commit, when the options menu is opened while it is on)
         self.route_key(false);
         self.paused = true;
-        // design: #438 (opening the menu ends a radar drag)
-        self.radar_drag = false;
         // spec: S-0111 claim 20 (Options menu: opening it hides a tip that shows and stops the wait)
         self.name_tip.off();
         self.menu_speed = None;
@@ -4326,15 +4367,13 @@ impl Session {
     /// Closes the options menu; a speed control set to an index other than
     /// the one in force sends the speed change (S-0201 claims 8 and 17).
     pub(super) fn close_options(&mut self) {
-        if self.play.watching() {
-            self.abandon_press();
-        }
+        self.abandon_press();
         self.paused = false;
         // spec: S-0111 claim 20 (Options menu: when it closes nothing shows until the pointer moves and rests again; a tip hidden by the menu does not come back)
         self.name_tip.off();
         if self.network {
             // spec: S-0201 claim 15 (closing the menu brings back drawing: the battlefield as the ticks left it, nothing to catch up)
-            self.with_live(|live, inputs, scene| live.redraw(inputs, scene));
+            self.with_live_redraw(|live, inputs, scene| live.redraw(inputs, scene));
         }
         // design: net (#513): S-0201 claim 17 sends a change made by setting the control; a control the person never set sends nothing, so it cannot undo another player's change carried out while the menu was open
         let Some(want) = self.menu_speed.take() else {

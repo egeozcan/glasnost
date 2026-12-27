@@ -210,15 +210,15 @@ pub struct FrameImages {
     pub changed: Vec<(u32, u32, u32, Vec<u8>)>,
 }
 
-/// Active touch long-press on a build icon (triggers hold/cancel at 450 ms
-/// while the finger is still down, with live visual progress and haptics).
+/// A touch belongs to the build entry under the finger when it went down.
+/// Only an active entry arms a long press. Idle icons stay ordinary taps.
 #[derive(Clone, Copy, Debug)]
-struct CameoHold {
+struct CameoPress {
     id: u64,
-    idx: usize,
-    start_ms: i64,
+    /// Shown tab, icon index and entry under the original contact.
+    target: (usize, usize, glasnost_ui::hud::Entry),
     start: Point,
-    fired: bool,
+    hold_since: Option<i64>,
 }
 
 /// Inertia starts when the finger lifts. Its clock only advances while
@@ -433,8 +433,8 @@ pub struct Client {
     two_finger_pan: Option<TwoFingerPan>,
     /// Active touch contact id for direct touch radar drag.
     touch_radar_id: Option<u64>,
-    /// Active touch long-press on a sidebar cameo.
-    cameo_hold: Option<CameoHold>,
+    /// Active touch on a sidebar cameo.
+    cameo_press: Option<CameoPress>,
     /// Brief toast shown after a cameo long-press fires (`(label, until_ms)`).
     hold_toast: Option<(String, i64)>,
     /// One-shot haptic pulse consumed by the host window (web `navigator.vibrate`).
@@ -558,7 +558,7 @@ impl Client {
             touch_box_pos: Point::new(0, 0),
             two_finger_pan: None,
             touch_radar_id: None,
-            cameo_hold: None,
+            cameo_press: None,
             hold_toast: None,
             haptic_pulse: false,
             safe_insets: SafeArea::ZERO,
@@ -601,12 +601,29 @@ impl Client {
         self.typing()
     }
 
+    /// A blurred game still receives some captured and delayed events.
+    /// Keep processing genuine pointer positions and key releases.
+    pub(super) fn game_input_blocked(&self) -> bool {
+        // spec: S-0201 claims 9 and 16.
+        !self.focused && self.shell.screen == Screen::Game
+    }
+
+    /// Text delivered by the window's keyboard event.
+    pub(super) fn keyboard_text(&mut self, text: &str) {
+        if !self.game_input_blocked() {
+            self.typed(text);
+        }
+    }
+
     /// Sets device safe-area insets and soft keyboard bottom inset (in logical
     /// UI pixels). When the on-screen keyboard rises while a text field on a
     /// scrollable network screen is focused, schedules a post-layout scroll so
     /// the field is revealed inside the post-keyboard viewport.
     pub fn set_insets(&mut self, safe: SafeArea, keyboard_inset: i32) {
         let prev_kb = self.keyboard_inset;
+        if self.cameo_press.is_some() && self.insets() != (safe, keyboard_inset.max(0)) {
+            self.cancel_game_gesture();
+        }
         self.safe_insets = safe;
         self.keyboard_inset = keyboard_inset.max(0);
         if !self.typing_text() || !matches!(self.shell.screen, Screen::Multiplayer | Screen::Room) {
@@ -666,7 +683,7 @@ impl Client {
     /// IME composition bridge so typing past a field's limit, mid-word
     /// autocorrect, or cursor edits can never drift against Rust state.
     pub fn set_mobile_text(&mut self, text: &str) {
-        if !self.typing_text() {
+        if self.game_input_blocked() || !self.typing_text() {
             return;
         }
         let clean: String = text.chars().filter(|c| !c.is_control()).collect();
@@ -705,7 +722,7 @@ impl Client {
     /// Applies an incremental mobile IME edit (`backspaces` removed from the
     /// end, then `text` appended) to the currently focused text input.
     pub fn apply_mobile_edit(&mut self, backspaces: usize, text: &str) {
-        if !self.typing_text() {
+        if self.game_input_blocked() || !self.typing_text() {
             return;
         }
         for _ in 0..backspaces {
@@ -1276,7 +1293,11 @@ impl Client {
     }
 
     fn resize_view(&mut self, size: (i32, i32)) {
-        self.size = (size.0.max(64), size.1.max(64));
+        let size = (size.0.max(64), size.1.max(64));
+        if self.cameo_press.is_some() && self.size != size {
+            self.cancel_game_gesture();
+        }
+        self.size = size;
         let scale = self.ui_scale();
         if let Some(s) = self.session.as_mut() {
             s.resize(self.size, scale);
@@ -1319,6 +1340,9 @@ impl Client {
     /// The middle button went down or up (S-0111 claim 20: it only hides
     /// the name tip).
     pub fn middle_button(&mut self, p: Point) {
+        if self.game_input_blocked() {
+            return;
+        }
         let p = super::band::limited(p, self.size);
         self.pointer = Some(p);
         if self.shell.screen == Screen::Game
@@ -1411,6 +1435,9 @@ impl Client {
     /// A mouse-wheel event with the sign of its vertical delta (S-0411
     /// claim 18).
     pub fn wheel(&mut self, delta: i32) {
+        if self.game_input_blocked() {
+            return;
+        }
         if self.picker_scrolls() {
             self.picker_wheel(delta);
         } else if self.shell.screen == Screen::Game
@@ -1428,6 +1455,7 @@ impl Client {
                 return;
             }
             s.wheel(delta);
+            self.check_cameo_press();
         } else if self.scroll_metrics.max_scroll() > 0 && delta != 0 {
             self.scroll_screen(-delta.signum() * 36);
         }
@@ -1459,6 +1487,9 @@ impl Client {
     /// (lead's request 2026-11-10)). [`Client::wheel_event`] sends it only
     /// with the setting on.
     pub fn pixel_wheel(&mut self, d: (f64, f64)) {
+        if self.game_input_blocked() {
+            return;
+        }
         let (dx, dy) = self.wheel_carry.take(d);
         if self.picker_scrolls() {
             let rows = self.wheel_strip.add(dy, self.picker_pitch());
@@ -1499,12 +1530,69 @@ impl Client {
         self.touches.mouse_quiet(now_ms)
     }
 
-    fn clear_cameo_hold(&mut self) {
-        if self.cameo_hold.take().is_some()
+    fn clear_cameo_press(&mut self) {
+        if self.cameo_press.take().is_some()
             && let Some(s) = self.session.as_mut()
         {
             s.set_hold_progress(None);
         }
+    }
+
+    /// Check at the time of a strip change too. Switching away and back
+    /// before the next update must not revive the original touch.
+    fn check_cameo_press(&mut self) {
+        let Some(press) = self.cameo_press else {
+            return;
+        };
+        if !self.focused
+            || self.shell.screen != Screen::Game
+            || self
+                .session
+                .as_ref()
+                .and_then(|s| s.cameo_entry_at(press.start))
+                != Some(press.target)
+        {
+            self.touches.discard_gesture();
+            self.clear_cameo_press();
+        }
+    }
+
+    /// A frame and a release without an intervening frame use the same
+    /// target check and the same threshold. A fired or invalidated press
+    /// consumes the recogniser's tap too.
+    fn advance_cameo_press(&mut self, now_ms: i64, mods: Modifiers) {
+        const HOLD_MS: i64 = 450;
+        self.check_cameo_press();
+        let Some(press) = self.cameo_press else {
+            return;
+        };
+        let Some(since) = press.hold_since else {
+            return;
+        };
+        let (_, idx, entry) = press.target;
+        if let Some(s) = self.session.as_mut()
+            && let Some((on_hold, ready, true)) = s.cameo_entry_hold_state(entry)
+        {
+            let elapsed = now_ms.saturating_sub(since).max(0);
+            if elapsed < HOLD_MS {
+                let pct = (elapsed * 100 / HOLD_MS) as u8;
+                s.set_hold_progress(Some((idx, pct)));
+                return;
+            }
+            s.pointer_moved(press.start);
+            s.pointer_down(Button::Right, press.start);
+            let _ = s.pointer_up(Button::Right, press.start, mods);
+            s.pointer_left();
+            let toast = if on_hold || ready {
+                "Cancelled"
+            } else {
+                "On hold"
+            };
+            self.hold_toast = Some((toast.to_owned(), now_ms + 950));
+            self.haptic_pulse = true;
+        }
+        self.touches.discard_gesture();
+        self.clear_cameo_press();
     }
 
     /// A touch screen's event for contact `id` at screen pixel `p` at host
@@ -1515,7 +1603,7 @@ impl Client {
     /// click, delivered as the mouse's are, on every screen. A touch never
     /// leaves the pointer anywhere, so no edge scrolling starts from it.
     pub fn touch(&mut self, phase: touch::Phase, id: u64, p: Point, now_ms: i64, mods: Modifiers) {
-        if self.shell.screen == Screen::Game && !self.focused {
+        if self.game_input_blocked() {
             // spec: S-0201 claim 16. Suppress any emulated mouse events
             // without starting a contact that might never get a release.
             self.touches.keep_mouse_quiet(now_ms);
@@ -1581,13 +1669,7 @@ impl Client {
                             self.session_event(e);
                         }
                     }
-                    touch::Phase::Cancel => {
-                        self.touch_radar_id = None;
-                        if let Some(s) = self.session.as_mut() {
-                            s.abandon_press();
-                            s.pointer_left();
-                        }
-                    }
+                    touch::Phase::Cancel => self.cancel_game_gesture(),
                     touch::Phase::Start => {}
                 }
             }
@@ -1631,43 +1713,30 @@ impl Client {
                             self.session_event(e);
                         }
                     }
-                    touch::Phase::Cancel => {
-                        self.touch_box_id = None;
-                        if let Some(s) = self.session.as_mut() {
-                            s.abandon_press();
-                            s.disarm_box_select();
-                            s.pointer_left();
-                        }
-                    }
+                    touch::Phase::Cancel => self.cancel_game_gesture(),
                     touch::Phase::Start => {}
                 }
             }
             return;
         }
-        // A live hold belongs to one contact. A repeated start after a
+        // A cameo press belongs to one contact. A repeated start after a
         // missed release, another finger or a cancellation ends it.
-        if let Some(hold) = self.cameo_hold
-            && (hold.id == id || matches!(phase, touch::Phase::Start | touch::Phase::Cancel))
+        if let Some(press) = self.cameo_press
+            && (press.id == id || matches!(phase, touch::Phase::Start | touch::Phase::Cancel))
         {
             match phase {
-                touch::Phase::Move => {
-                    let dx = i64::from(p.x) - i64::from(hold.start.x);
-                    let dy = i64::from(p.y) - i64::from(hold.start.y);
-                    let slop = i64::from(touch::SLOP);
+                touch::Phase::Move | touch::Phase::End => {
+                    let dx = i128::from(p.x) - i128::from(press.start.x);
+                    let dy = i128::from(p.y) - i128::from(press.start.y);
+                    let slop = i128::from(touch::SLOP);
                     if dx * dx + dy * dy > slop * slop {
-                        self.clear_cameo_hold();
+                        self.clear_cameo_press();
+                    } else if phase == touch::Phase::End {
+                        self.advance_cameo_press(now_ms, mods);
+                        self.clear_cameo_press();
                     }
                 }
-                touch::Phase::End => {
-                    self.clear_cameo_hold();
-                    if hold.fired {
-                        let _ = self
-                            .touches
-                            .event(phase, id, p, now_ms, touch::Region::Other, 1);
-                        return;
-                    }
-                }
-                touch::Phase::Start | touch::Phase::Cancel => self.clear_cameo_hold(),
+                touch::Phase::Start | touch::Phase::Cancel => self.clear_cameo_press(),
             }
         }
         if phase == touch::Phase::Start
@@ -1690,16 +1759,20 @@ impl Client {
                 s.pointer_moved(p);
                 s.pointer_down(Button::Left, p);
                 return;
-            } else if let Some(idx) = s.cameo_index_at(p)
-                && s.cameo_hold_state(idx).is_some_and(|(_, _, active)| active)
-            {
-                self.cameo_hold = Some(CameoHold {
+            } else if let Some(target @ (_, _, entry)) = s.cameo_entry_at(p) {
+                let active = s
+                    .cameo_entry_hold_state(entry)
+                    .is_some_and(|(_, _, active)| active);
+                self.cameo_press = Some(CameoPress {
                     id,
-                    idx,
-                    start_ms: now_ms,
+                    target,
                     start: p,
-                    fired: false,
+                    hold_since: active.then_some(now_ms),
                 });
+            } else if s.on_cameo(p) {
+                // A stale slot between a strip change and its next draw.
+                self.touches.keep_mouse_quiet(now_ms);
+                return;
             }
         }
         let compact_picker = self.shell.screen == Screen::Setup
@@ -1811,43 +1884,9 @@ impl Client {
                     self.pointer_left();
                     return;
                 }
-                // Fallback if a synthetic touch held >= 450 ms without an intervening update().
-                // Only active/queued/ready build icons interpret a hold as pause/cancel;
-                // a slow press on an idle build icon starts construction normally.
-                let long_cameo = b == Button::Left
-                    && self.shell.screen == Screen::Game
-                    && self
-                        .touches
-                        .last_click_duration_ms()
-                        .is_some_and(|ms| ms >= 450)
-                    && self.session.as_ref().is_some_and(|s| {
-                        s.cameo_index_at(at)
-                            .and_then(|i| s.cameo_hold_state(i))
-                            .is_some_and(|(_, _, active)| active)
-                    });
-                let before_hold = if long_cameo {
-                    self.session
-                        .as_ref()
-                        .and_then(|s| s.cameo_index_at(at).and_then(|i| s.cameo_hold_state(i)))
-                } else {
-                    None
-                };
-                let b = if long_cameo { Button::Right } else { b };
                 self.pointer_moved(at);
                 self.pointer_down(b, at);
                 self.pointer_up(b, at, mods);
-                if long_cameo
-                    && let Some((on_hold, ready, active)) = before_hold
-                    && active
-                {
-                    let toast = if on_hold || ready {
-                        "Cancelled"
-                    } else {
-                        "On hold"
-                    };
-                    self.hold_toast = Some((toast.to_owned(), now_ms + 950));
-                    self.haptic_pulse = true;
-                }
                 // Check if compact HUD's Chat button was tapped.
                 if self.shell.screen == Screen::Game
                     && self.session.as_mut().is_some_and(Session::take_open_chat)
@@ -1877,6 +1916,9 @@ impl Client {
     /// press of another button while one is held may come with the pointer
     /// outside it).
     pub fn pointer_down(&mut self, b: Button, p: Point) {
+        if self.game_input_blocked() {
+            return;
+        }
         self.gesture();
         let p = super::band::limited(p, self.size);
         self.pointer = Some(p);
@@ -1897,6 +1939,9 @@ impl Client {
     /// A button went up at screen pixel `p`, which may lie outside the
     /// window as in [`Client::pointer_moved`].
     pub fn pointer_up(&mut self, b: Button, p: Point, mods: Modifiers) {
+        if self.game_input_blocked() {
+            return;
+        }
         let at = super::band::limited(p, self.size);
         self.pointer = Some(at);
         let pressed = self.press.take();
@@ -1922,9 +1967,15 @@ impl Client {
                 let Some(s) = self.session.as_mut() else {
                     return;
                 };
+                let was_paused = s.paused;
                 let e = s.pointer_up(b, p, mods);
                 let menu = s.paused;
                 let open_chat = s.take_open_chat();
+                if menu != was_paused {
+                    self.cancel_game_gesture();
+                } else {
+                    self.check_cameo_press();
+                }
                 self.session_event(e);
                 // design: net (#515): the options menu opened by a click closes the game's chat line, so that the menu's keys reach the menu
                 if menu && let Some(n) = self.net.as_mut() {
@@ -1976,23 +2027,42 @@ impl Client {
         }
     }
 
-    /// A press from a watch match does not belong to the screen that
-    /// replaces it. Settings can also consume a held arrow's release.
-    fn cancel_watch_gesture(&mut self) {
-        if let Some(s) = self.session.as_mut()
-            && s.play.watching()
-        {
-            s.abandon_press();
-            self.held = [false; 4];
-            self.press = None;
+    /// A press belongs to the game or menu where it started. Drop both
+    /// the held action and any click the recogniser could emit on release.
+    fn cancel_game_gesture(&mut self) {
+        self.press = None;
+        self.fling = None;
+        self.clear_cameo_press();
+        let selecting = self.touch_box_id.take().is_some();
+        let radar = self.touch_radar_id.take().is_some();
+        let panning = self.two_finger_pan.take().is_some();
+        if !self.focused && (self.touches.active() || selecting || radar || panning) {
+            // The host can omit releases after a blur. Keep only the
+            // usual quiet period for emulated mouse events.
+            self.touches = Touches::new();
+            self.touches.keep_mouse_quiet(self.clock);
+        } else {
             self.touches.discard_gesture();
+        }
+        if let Some(s) = self.session.as_mut() {
+            s.abandon_press();
+            if selecting {
+                s.disarm_box_select();
+            }
+            if selecting || radar {
+                // Only these captures put a finger in the session's mouse
+                // position. A real mouse can still be resting at the edge.
+                s.pointer_left();
+            }
         }
     }
 
     /// What the client does after a gesture in the game.
     fn session_event(&mut self, e: SessionEvent) {
         if !matches!(e, SessionEvent::None) {
-            self.cancel_watch_gesture();
+            // Settings can consume a held arrow's release.
+            self.held = [false; 4];
+            self.cancel_game_gesture();
         }
         match e {
             SessionEvent::Leave => {
@@ -2055,9 +2125,7 @@ impl Client {
     /// A key went down or up.
     pub fn key(&mut self, k: Key, down: bool) {
         if down {
-            // design: watch mode. A late key event after a focus change
-            // must not open Options or activate its focused control.
-            if !self.focused && self.session.as_ref().is_some_and(|s| s.play.watching()) {
+            if self.game_input_blocked() {
                 return;
             }
             self.gesture();
@@ -2159,7 +2227,9 @@ impl Client {
         });
         match binding {
             Some(Bound::Options) => {
-                s.open_options();
+                if !s.paused && s.open_options() {
+                    self.cancel_game_gesture();
+                }
             }
             Some(Bound::Command(c)) => s.key(c),
             Some(Bound::Cheer) if !s.paused => s.play.cheer(),
@@ -2247,6 +2317,9 @@ impl Client {
             };
             if down {
                 let e = s.pause_key(nav);
+                if !s.paused {
+                    self.cancel_game_gesture();
+                }
                 self.session_event(e);
             }
             return !arrow;
@@ -2267,6 +2340,11 @@ impl Client {
         };
         if down {
             s.sidebar_key(side);
+            if s.paused {
+                self.cancel_game_gesture();
+            } else {
+                self.check_cameo_press();
+            }
         }
         true
     }
@@ -2376,47 +2454,24 @@ impl Client {
     /// The window lost or gained the focus (S-0201 claim 9).
     pub fn focus(&mut self, on: bool) {
         self.focused = on;
-        // A watch shortcut can arrive before the first update with the
-        // new focus state. Gate all camera controls immediately.
-        if let Some(s) = self.session.as_mut()
-            && s.play.watching()
-        {
+        // A camera control can arrive before the next update.
+        if let Some(s) = self.session.as_mut() {
             s.focused = on;
         }
         if !on {
             self.tick_wait = None;
             self.held = [false; 4];
             self.group_held = false;
-            // spec: S-0201 claim 16. A network pump can run immediately.
-            // Cancel both the live hold and its fallback click on release.
-            if self.shell.screen == Screen::Game || self.cameo_hold.is_some() {
-                self.fling = None;
-                // The host can omit releases after a blur. Drop the
-                // contacts now, with the usual quiet period for the mouse.
-                if self.touches.active()
-                    || self.touch_box_id.is_some()
-                    || self.two_finger_pan.is_some()
-                    || self.touch_radar_id.is_some()
-                {
-                    self.touches = Touches::new();
-                    self.touches.keep_mouse_quiet(self.clock);
-                }
-                self.clear_cameo_hold();
-                self.touch_box_id = None;
-                self.two_finger_pan = None;
-                self.touch_radar_id = None;
-            }
             // The key-up of a held type-select key may not come back: the
             // role ends without a tap (our design). A held route-mode key
             // is released, which commits (our design).
             if let Some(s) = self.session.as_mut() {
                 s.type_select_cancel();
                 s.route_key(false);
-                if s.play.watching() {
-                    self.cancel_watch_gesture();
-                } else {
-                    s.abandon_press();
-                }
+            }
+            // spec: S-0201 claim 16. A network pump can run immediately.
+            if self.shell.screen == Screen::Game || self.session.is_some() {
+                self.cancel_game_gesture();
             }
         }
     }
@@ -2453,7 +2508,7 @@ impl Client {
         // design: map picker (lead's request 2026-11-13): the chosen map's preview is decoded here, not while a frame is drawn
         self.decode_preview();
         if self.shell.screen != Screen::Game {
-            self.clear_cameo_hold();
+            self.check_cameo_press();
             return;
         }
         // Expire brief long-press confirmation toast and advance live cameo hold.
@@ -2464,38 +2519,7 @@ impl Client {
         {
             self.hold_toast = None;
         }
-        if let Some(mut hold) = self.cameo_hold
-            && !hold.fired
-            && let Some(s) = self.session.as_mut()
-        {
-            let before = s.cameo_hold_state(hold.idx);
-            if !before.is_some_and(|(_, _, active)| active) {
-                self.clear_cameo_hold();
-            } else {
-                let elapsed = now_ms.saturating_sub(hold.start_ms);
-                if elapsed >= 450 {
-                    s.pointer_moved(hold.start);
-                    s.pointer_down(Button::Right, hold.start);
-                    let _ = s.pointer_up(Button::Right, hold.start, self.mods);
-                    s.pointer_left();
-                    if let Some((on_hold, ready, true)) = before {
-                        let toast = if on_hold || ready {
-                            "Cancelled"
-                        } else {
-                            "On hold"
-                        };
-                        self.hold_toast = Some((toast.to_owned(), now_ms + 950));
-                        self.haptic_pulse = true;
-                    }
-                    hold.fired = true;
-                    s.set_hold_progress(None);
-                } else {
-                    let pct = ((elapsed * 100) / 450).clamp(0, 100) as u8;
-                    s.set_hold_progress(Some((hold.idx, pct)));
-                }
-                self.cameo_hold = Some(hold);
-            }
-        }
+        self.advance_cameo_press(now_ms, self.mods);
         if let Some(s) = self.session.as_mut() {
             s.hold_toast = self.hold_toast.as_ref().map(|(t, _)| t.clone());
             if s.take_open_chat()
@@ -2585,7 +2609,8 @@ impl Client {
         }
         self.pump_game_audio(now_ms, ticked.then_some(cycle_ms));
         if let Some(end) = end {
-            self.cancel_watch_gesture();
+            self.held = [false; 4];
+            self.cancel_game_gesture();
             self.shell.game_over(end);
             if let Some(a) = self.audio.as_mut() {
                 // spec: S-0703 claim 12 and S-0701 claim 30 (our engine: the end screen opens at the end of the cycle that runs the end delay's final tick, after that cycle's audio pass; no music update after it; the score track starts)
@@ -2794,7 +2819,7 @@ impl Client {
         if self.job.is_some()
             || self.pending_typing_scroll
             || self.fling.is_some()
-            || self.cameo_hold.is_some_and(|h| !h.fired)
+            || self.cameo_press.is_some_and(|p| p.hold_since.is_some())
         {
             return true;
         }
@@ -3089,7 +3114,7 @@ impl Client {
             self.touch_box_id = None;
             self.two_finger_pan = None;
             self.touch_radar_id = None;
-            self.clear_cameo_hold();
+            self.clear_cameo_press();
             self.hold_toast = None;
             self.pending_typing_scroll = false;
         }
@@ -3926,6 +3951,12 @@ pub(super) mod idle_loop_tests {
         c.update_unseen(120);
         assert_eq!(session(&c).watch_scroll, at_blur);
         assert!(!c.needs_redraw());
+        c.pointer_moved(p);
+        c.wheel_event(WheelDelta::Lines(-1.0));
+        assert_eq!(session(&c).watch_scroll, at_blur);
+        c.focus(true);
+        c.wheel_event(WheelDelta::Lines(-1.0));
+        assert!(session(&c).watch_scroll > at_blur);
     }
 
     // spec: S-0410 claim 1. Switching from an unpowered local radar to
@@ -4675,10 +4706,7 @@ pub(super) mod idle_loop_tests {
         c
     }
 
-    // spec: S-0201 claim 16. Network ticks continue after focus loss, but
-    // neither the hold timer nor a later release can issue another order.
-    #[test]
-    fn focus_loss_cancels_the_build_icon_hold_and_its_release() {
+    fn network_building() -> (Client, Point) {
         use super::access_tests::{own, session, session_mut};
         use glasnost_sim::rules::Kind;
         use glasnost_ui::hud::HudHit;
@@ -4725,6 +4753,16 @@ pub(super) mod idle_loop_tests {
             .rect_of(&HudHit::Cameo(0))
             .unwrap();
         let at = c.ui_scale().rect(icon).centre();
+        (c, at)
+    }
+
+    // spec: S-0201 claim 16. Network ticks continue after focus loss, but
+    // neither the hold timer nor a later release can issue another order.
+    #[test]
+    fn focus_loss_cancels_the_build_icon_hold_and_its_release() {
+        use super::access_tests::session;
+        let (mut c, at) = network_building();
+        let mods = Modifiers::default();
         let start = c.clock;
         let orders = session(&c).play.game.replay().orders.len();
         c.touch(touch::Phase::Start, 1, at, start, mods);
@@ -4756,10 +4794,298 @@ pub(super) mod idle_loop_tests {
         // A reused ID after a missing end also starts a fresh gesture.
         let map = session(&c).map_rect().centre();
         c.touch(touch::Phase::Start, 2, at, c.clock, mods);
-        assert!(c.cameo_hold.is_some());
+        assert!(c.cameo_press.is_some());
         c.touch(touch::Phase::Start, 2, map, c.clock + 10, mods);
-        assert!(c.cameo_hold.is_none());
+        assert!(c.cameo_press.is_none());
         c.touch(touch::Phase::Cancel, 2, map, c.clock + 20, mods);
+    }
+
+    // spec: S-0201 claim 16, S-0411 claims 4 and 5. Neither half of a
+    // right click may cross a focus loss, even without a CursorLeft.
+    #[test]
+    fn focus_loss_cancels_player_presses_and_blocks_sidebar_input() {
+        use super::access_tests::{key, session, session_mut};
+        use glasnost_ui::hud::HudHit;
+        let (mut c, at) = network_building();
+        let mods = Modifiers::default();
+        for refocus in [false, true] {
+            c.pointer_down(Button::Right, at);
+            c.focus(false);
+            if refocus {
+                c.focus(true);
+            }
+            c.pointer_up(Button::Right, at, mods);
+            c.focus(true);
+            assert!(session(&c).play.outbox.as_ref().unwrap().is_empty());
+        }
+        c.focus(false);
+        c.pointer_down(Button::Right, at);
+        c.focus(true);
+        c.pointer_up(Button::Right, at, mods);
+        assert!(session(&c).play.outbox.as_ref().unwrap().is_empty());
+
+        key(&mut c, Key::PageDown);
+        assert_eq!(session(&c).sidebar_focus(), Some(HudHit::Cameo(0)));
+        assert!(session(&c).cameo_hold_state(0).unwrap().2);
+        let play = &mut session_mut(&mut c).play;
+        let me = usize::from(play.me().0);
+        let icons = &mut play.game.world.houses[me].econ.tech.icons[0];
+        icons.resize(60, icons[0]);
+        c.focus(false);
+        c.key(Key::Backspace, true);
+        c.key(Key::Escape, true);
+        c.wheel_event(WheelDelta::Lines(-1.0));
+        c.pixel_wheel((0.0, -100.0));
+        assert!(session(&c).play.outbox.as_ref().unwrap().is_empty());
+        assert!(!session(&c).paused);
+        assert_eq!(session(&c).play.scroll, 0);
+        c.focus(true);
+        c.key(Key::Backspace, true);
+        assert_eq!(session(&c).play.outbox.as_ref().unwrap().len(), 1);
+        c.wheel(-1);
+        assert_eq!(session(&c).play.scroll, 1);
+    }
+
+    // spec: S-0201 claims 9, 15 and 16. The menu takes only fresh input.
+    #[test]
+    fn focus_loss_cancels_options_presses_and_blocks_game_chat() {
+        use super::access_tests::{key, session};
+        use glasnost_net::lobby::{ToRelay, wire};
+        use glasnost_ui::hud::PauseHit;
+        let mut c = network_game();
+        key(&mut c, Key::Escape);
+        let target = |c: &Client, hit| {
+            c.ui_scale()
+                .rect(session(c).pause_targets().rect_of(&hit).unwrap())
+                .centre()
+        };
+        let leave = target(&c, PauseHit::Leave);
+        for refocus in [false, true] {
+            c.pointer_down(Button::Left, leave);
+            c.focus(false);
+            if refocus {
+                c.focus(true);
+            }
+            c.pointer_up(Button::Left, leave, Modifiers::default());
+            c.focus(true);
+            assert_eq!(c.shell.screen, Screen::Game);
+            assert!(session(&c).paused);
+        }
+        let resume = target(&c, PauseHit::Resume);
+        access_tests::click_at(&mut c, resume);
+        assert!(!session(&c).paused);
+        key(&mut c, Key::Enter);
+        c.keyboard_text("draft");
+        TEST_LINK_SENT.set(None);
+        c.focus(false);
+        c.keyboard_text("late");
+        c.set_mobile_text("changed");
+        c.apply_mobile_edit(1, "!");
+        c.key(Key::Backspace, true);
+        c.key(Key::Enter, true);
+        c.key(Key::Enter, false);
+        assert_eq!(c.active_text(), Some((6, "draft".into())));
+        assert_eq!(TEST_LINK_SENT.take(), None);
+        c.focus(true);
+        c.keyboard_text("!");
+        c.key(Key::Enter, true);
+        assert_eq!(
+            wire::decode::<ToRelay>(&TEST_LINK_SENT.take().unwrap()).unwrap(),
+            ToRelay::Chat {
+                text: "draft!".into()
+            }
+        );
+    }
+
+    // spec: S-0101 claims 12 and 13, S-0201 claims 9 and 16, S-0214
+    // claim 34(f). A direct touch borrows the session pointer only while
+    // captured. An ordinary mouse hover must survive the same focus change.
+    #[test]
+    fn focus_loss_clears_the_direct_touch_pointer_but_keeps_mouse_hover() {
+        use super::access_tests::{session, session_mut, steps};
+        use glasnost_ui::hud::HudHit;
+        for radar in [false, true] {
+            let mut c = started_client(4);
+            c.cpu_map = false;
+            c.resize((393, 852));
+            steps(&mut c, 400, |c| {
+                !glasnost_sim::orders::blocked(session(c).play.world())
+            });
+            let s = session_mut(&mut c);
+            let me = usize::from(s.play.me().0);
+            s.play.game.world.houses[me].econ.radar.free = true;
+            s.play.game.world.houses[me].econ.radar.available = true;
+            s.compact.radar_open = radar;
+            s.compact.box_select = !radar;
+            let _ = c.frame();
+            let s = session(&c);
+            let start = if radar {
+                s.hud_targets().rect_of(&HudHit::Radar).unwrap().centre()
+            } else {
+                s.map_rect().centre()
+            };
+            let edge = Point::new(0, c.size.1 / 2);
+            let mods = Modifiers::default();
+            c.touch(touch::Phase::Start, 1, start, 0, mods);
+            assert_eq!(c.touch_radar_id, radar.then_some(1));
+            assert_eq!(c.touch_box_id, (!radar).then_some(1));
+            c.touch(touch::Phase::Move, 1, edge, 20, mods);
+            c.focus(false);
+            c.focus(true);
+            // Give even a radar drag at its left limit room to scroll.
+            session_mut(&mut c).scroll((300, 0));
+            let before = session(&c).centre();
+            let tick = session(&c).play.world().tick;
+            for now in [100, 200, 300, 400, 500] {
+                if now == 300 {
+                    c.touch(touch::Phase::End, 1, edge, now, mods);
+                }
+                c.update(now);
+                assert_eq!(session(&c).centre(), before, "radar={radar} at {now}");
+            }
+            assert!(session(&c).play.world().tick >= tick + 4);
+            assert!(!session(&c).box_select_armed());
+            c.pointer_moved(edge);
+            c.focus(false);
+            c.focus(true);
+            c.update(600);
+            assert!(session(&c).centre().0 < before.0);
+        }
+    }
+
+    // At 100% in this portrait layout, the same pixel hits both the
+    // active first build icon and Surrender when Options opens.
+    fn compact_building() -> (Client, Point) {
+        use super::access_tests::{deploy_base, session, session_mut, steps};
+        let mut c = access_tests::client((1024, 768), 100);
+        access_tests::start_by_keyboard(&mut c);
+        deploy_base(&mut c);
+        session_mut(&mut c).play.cameo_click(0, Button::Left, false);
+        steps(&mut c, 5, |c| session(c).cameo_hold_state(0).unwrap().2);
+        c.resize((320, 360));
+        session_mut(&mut c).compact.drawer_open = true;
+        let _ = c.frame();
+        let at = Point::new(52, 254);
+        assert_eq!(session(&c).cameo_index_at(at), Some(0));
+        (c, at)
+    }
+
+    // spec: S-0201 claims 8 and 15, S-0414 claim 11. Opening Options
+    // cannot turn a build action into a click on Surrender.
+    fn open_options_during_build_hold(release: i64) {
+        use super::access_tests::{key, session};
+        use glasnost_ui::hud::PauseHit;
+        let mods = Modifiers::default();
+        let (mut c, at) = compact_building();
+        let orders = session(&c).play.game.replay().orders.len();
+        c.touch(touch::Phase::Start, 1, at, 0, mods);
+        c.update(250);
+        assert!(session(&c).compact.hold_progress.is_some());
+        key(&mut c, Key::Escape);
+        assert_eq!(
+            session(&c).pause_targets().hit(at),
+            Some(PauseHit::Surrender)
+        );
+        assert_eq!(session(&c).compact.hold_progress, None);
+        assert!(!c.needs_redraw(), "the cancelled hold has no live timer");
+        if release > 450 {
+            c.update(450);
+            assert!(session(&c).paused);
+            assert_eq!(c.hold_toast, None);
+            assert!(!c.take_haptic_pulse());
+        }
+        c.touch(touch::Phase::End, 1, at, release, mods);
+        c.update(550);
+        assert!(session(&c).paused);
+        assert!(session(&c).leave_choices().contains(&PauseHit::Surrender));
+        assert_eq!(session(&c).play.game.replay().orders.len(), orders);
+        assert_eq!(session(&c).compact.hold_progress, None);
+        assert_eq!(session(&c).hold_toast, None);
+        assert!(!c.take_haptic_pulse());
+
+        let resume = session(&c)
+            .pause_targets()
+            .rect_of(&PauseHit::Resume)
+            .unwrap()
+            .centre();
+        c.touch(touch::Phase::Start, 2, resume, 600, mods);
+        c.touch(touch::Phase::End, 2, resume, 610, mods);
+        assert!(!session(&c).paused);
+        let _ = c.frame();
+        c.touch(touch::Phase::Start, 3, at, 700, mods);
+        c.update(1149);
+        assert!(!c.take_haptic_pulse());
+        if release != 450 {
+            c.update(1150);
+            assert!(c.take_haptic_pulse());
+        }
+        c.touch(touch::Phase::End, 3, at, 1150, mods);
+        assert_eq!(c.take_haptic_pulse(), release == 450);
+        assert_eq!(c.hold_toast.as_ref().unwrap().0, "On hold");
+        assert_eq!(session(&c).play.game.replay().orders.len(), orders + 1);
+    }
+
+    #[test]
+    fn options_cancels_the_build_hold_before_the_timer() {
+        open_options_during_build_hold(510);
+    }
+
+    #[test]
+    fn options_cancels_the_build_hold_before_release() {
+        open_options_during_build_hold(449);
+        open_options_during_build_hold(450);
+    }
+
+    // spec: S-0411 claims 2, 4, 5 and 18. The first slot on another
+    // tab or row is a different target, even before a redraw.
+    #[test]
+    fn a_build_hold_cannot_follow_a_tab_scroll_or_layout_change() {
+        use super::access_tests::{session, session_mut};
+        let mods = Modifiers::default();
+        for change in ["tab", "scroll", "resize", "replace"] {
+            let (mut c, at) = compact_building();
+            let orders = session(&c).play.game.replay().orders.len();
+            c.touch(touch::Phase::Start, 1, at, 0, mods);
+            c.update(250);
+            assert!(session(&c).compact.hold_progress.is_some());
+            let play = &mut session_mut(&mut c).play;
+            let me = usize::from(play.me().0);
+            let icons = &mut play.game.world.houses[me].econ.tech.icons;
+            let first = icons[0][0];
+            match change {
+                "tab" => {
+                    icons[1].insert(0, first);
+                    c.key(Key::PageDown, true);
+                    assert_eq!(session(&c).play.shown_tab(), 1);
+                    c.key(Key::PageUp, true);
+                    assert_eq!(session(&c).play.shown_tab(), 0);
+                    c.update(450);
+                }
+                "scroll" => {
+                    icons[0].resize(60, first);
+                    c.wheel(-1);
+                    assert_eq!(session(&c).play.scroll, 1);
+                }
+                "resize" => {
+                    c.resize((1024, 768));
+                    let _ = c.frame();
+                    c.update(450);
+                }
+                _ => {
+                    icons[0][0].t.index ^= 1;
+                    let _ = c.frame();
+                }
+            }
+            c.touch(touch::Phase::End, 1, at, 500, mods);
+            assert_eq!(
+                session(&c).play.game.replay().orders.len(),
+                orders,
+                "{change}"
+            );
+            assert_eq!(session(&c).compact.hold_progress, None, "{change}");
+            assert_eq!(c.hold_toast, None, "{change}");
+            assert!(!c.take_haptic_pulse(), "{change}");
+        }
     }
 
     // spec: S-0201 claim 16. The host can omit a release after focus
