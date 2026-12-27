@@ -245,13 +245,19 @@ impl Radar {
         }
     }
 
+    // spec: S-0410 F2, F4. Scaling a narrow map can truncate one axis
+    // to zero. There is then no edge pixel to clamp an own unit to.
+    fn has_pixels(&self) -> bool {
+        self.img.width > 0 && self.img.height > 0
+    }
+
     /// Observes the arrivals after a tick (S-0410 claim 8); a watch game
     /// (`None`) keeps none, as [`Radar::watch_pixels`] reads no arrival.
     pub fn observe(&mut self, w: &World, house: Option<HouseId>) {
         self.picture_revision = next_picture_revision();
         match house {
-            Some(h) => self.arrivals.observe(w, h, &self.grid, &self.img),
-            None => self.arrivals = Arrivals::default(),
+            Some(h) if self.has_pixels() => self.arrivals.observe(w, h, &self.grid, &self.img),
+            _ => self.arrivals.at.clear(),
         }
     }
 
@@ -264,7 +270,11 @@ impl Radar {
     /// tick of another copy of the game (design: render (#482): a rejoined
     /// game's history replayed beside it).
     pub fn observe_into(&self, arrivals: &mut Arrivals, w: &World, house: HouseId) {
-        arrivals.observe(w, house, &self.grid, &self.img);
+        if self.has_pixels() {
+            arrivals.observe(w, house, &self.grid, &self.img);
+        } else {
+            arrivals.at.clear();
+        }
     }
 
     /// Puts `arrivals` in place of the radar's own (design: render (#482):
@@ -437,6 +447,10 @@ impl Radar {
         compose: impl FnOnce(&View, &mut Vec<RadarColour>),
     ) {
         Self::reset_rgba(out);
+        if !self.has_pixels() {
+            self.scratch_pixels.borrow_mut().clear();
+            return;
+        }
         let Some(house) = house else {
             let mut buf = self.scratch_pixels.borrow_mut();
             self.watch_picture_into(w, None, &mut buf);
@@ -475,10 +489,10 @@ impl Radar {
     fn blit(&self, pixels: &[minimap::RadarColour], out: &mut [u8]) {
         // spec: S-0410 F2. The image fits the map on both axes. Clip the
         // destination once per row so the inner loop only converts colour.
-        let width = self.img.width as usize;
-        if width == 0 {
+        if !self.has_pixels() {
             return;
         }
+        let width = self.img.width as usize;
         let left = self.img.left as usize;
         let (rgba, _) = out.as_chunks_mut::<4>();
         let (rows, _) = rgba.as_chunks_mut::<{ SIZE.0 as usize }>();
@@ -550,6 +564,10 @@ impl Radar {
         sight: Option<(&super::watch::Sight, Option<WatchRevisions>)>,
         out: &mut Vec<RadarColour>,
     ) {
+        out.clear();
+        if !self.has_pixels() {
+            return;
+        }
         let mut watch_guard = self.watch_kept.borrow_mut();
         if let Some((s, revisions)) = sight {
             match watch_guard.as_mut() {
@@ -557,10 +575,8 @@ impl Radar {
                 _ => *watch_guard = Some(WatchLayers::new(self, w, s, revisions)),
             }
             let wl = watch_guard.as_ref().expect("just initialized");
-            out.clear();
             out.extend_from_slice(&wl.base);
         } else {
-            out.clear();
             out.extend_from_slice(&self.plain);
         }
         let wl = watch_guard.as_ref();
@@ -1442,6 +1458,79 @@ mod watch_unit_tests {
                     "{width} × {height}, {len} pixels"
                 );
             }
+        }
+    }
+
+    // spec: S-0410 claims 5, 7 and 8, F2 to F4. The shorter side can
+    // truncate to zero even with a discovered vehicle on a usable cell.
+    #[test]
+    fn empty_radar_image_has_no_arrivals_pixels_or_hits() {
+        use glasnost_map::{Cell, CellGrid};
+
+        let house = HouseId(0);
+        let black = [0, 0, 0, 255].repeat((SIZE.0 * SIZE.1) as usize);
+        for (fp, size) in [
+            (Footprint::new(40, 150, [20, 0, 1, 150]), (0, SIZE.1)),
+            (Footprint::new(320, 40, [0, 20, 320, 1]), (SIZE.0, 0)),
+        ] {
+            let mut map = testkit::empty_map(40);
+            map.footprint = fp;
+            map.cells = CellGrid::new(fp);
+            for c in fp.visiting_order(false) {
+                *map.cells.get_mut(c).unwrap() = Cell {
+                    tile: 0,
+                    stream: true,
+                    ..Cell::BLANK
+                };
+            }
+            let mut w = glasnost_sim::load::new_game(
+                testkit::rules(),
+                &map,
+                testkit::catalogue(),
+                &testkit::setup(2),
+            )
+            .unwrap();
+            let c = w
+                .cells
+                .grid
+                .iter()
+                .map(|(c, _)| c)
+                .filter(|&c| w.cells.usable(c))
+                .nth(12)
+                .unwrap();
+            shroud::area_reveal(&mut w, house, Pos::centre(c, 0), 3);
+            let id = testkit::spawn(&mut w, Kind::Vehicle, "CART", 0, c, 0);
+            w.houses[0].econ.radar.available = true;
+            assert!(w.obj(id).unwrap().on_map && shroud::discovered(&w, house, id));
+
+            let mut r = coloured_radar(&w);
+            assert_eq!((r.img.width, r.img.height), size);
+            let mut replay = Arrivals::default();
+            replay.at.insert((id, (0, 0)), (0, 0));
+            r.adopt_arrivals(replay.clone());
+            r.observe(&w, Some(house));
+            assert!(r.arrivals().at.is_empty());
+            r.observe_into(&mut replay, &w, house);
+            assert!(replay.at.is_empty());
+
+            let mut out = black.clone();
+            let mut check = |draw: &dyn Fn(&mut Vec<u8>)| {
+                out.fill(127);
+                r.scratch_pixels.borrow_mut().push([1; 3]);
+                draw(&mut out);
+                assert!(out == black, "{fp:?}");
+                assert!(r.scratch_pixels.borrow().is_empty());
+            };
+            check(&|out| r.rgba_into(&w, Some(house), out));
+            check(&|out| r.rgba_into(&w, None, out));
+            for fog in [false, true] {
+                let sight = Sight::new(&w, house, fog);
+                assert!(sight.radar(&w, w.obj(id).unwrap()));
+                check(&|out| r.watch_rgba_into(&w, &sight, Some((1, 1)), out));
+            }
+            assert!(r.watch_pixels(&w).is_empty());
+            assert!(r.watch_marker(w.obj(id).unwrap().pos).is_none());
+            assert!((0..SIZE.1).all(|y| (0..SIZE.0).all(|x| r.cell_at(&w, x, y).is_none())));
         }
     }
 
