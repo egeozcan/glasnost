@@ -2689,3 +2689,61 @@ fn bench_audio_battle() {
         spent.as_secs_f64() * 1000.0 / f64::from(ticks)
     );
 }
+
+#[test]
+fn prepared_cache_invalidates_and_preserves_miss_counts() {
+    let w = world();
+    let mut a = audio(&w, &[]);
+    let mut bank = SoundBank::new();
+    let pcm_a = Pcm::synthetic_tone(RATE, 1, 200, 20, 4000, 1);
+    let pcm_b = Pcm::synthetic_tone(RATE, 1, 200, 20, 4000, 2);
+    bank.add_file_bytes("s_a.wav", &pcm_a.to_wav());
+    bank.add_file_bytes("s_b.wav", &pcm_b.to_wav());
+    // Budget fits only one 400-byte clip, so decoding `s_b.wav` evicts `s_a.wav`.
+    bank.set_cache_budget(400);
+    a.set_bank(bank);
+
+    let mut cat = SoundCatalog::new();
+    let id_a = cat.insert(SoundEntry::new("A", &["s_a.wav"]));
+    let id_b = cat.insert(SoundEntry::new("B", &["s_b.wav"]));
+    let id_partial = cat.insert(SoundEntry::new("Partial", &["s_a.wav", "missing"]));
+    a.set_catalog(cat);
+
+    let p1 = a.prepare(id_a).unwrap();
+    let p2 = a.prepare(id_a).unwrap();
+    assert!(Arc::ptr_eq(&p1.clips[0], &p2.clips[0]));
+
+    // Preparing `id_b` evicts `s_a.wav` from `SoundBank`, which invalidates `Audio`'s cache.
+    let _ = a.prepare(id_b).unwrap();
+    let p3 = a.prepare(id_a).unwrap();
+    assert!(!Arc::ptr_eq(&p1.clips[0], &p3.clips[0]));
+    assert_eq!(p1.clips[0].samples, p3.clips[0].samples);
+
+    // Partial entry (missing sample) with quirk off is not cached so `misses()` still counts.
+    a.set_quirks(Quirks {
+        missing_sample_silences_entry: false,
+        ..Quirks::default()
+    });
+    let m0 = a.bank_mut().misses();
+    assert_eq!(a.prepare(id_partial).unwrap().clips.len(), 1);
+    assert_eq!(a.prepare(id_partial).unwrap().clips.len(), 1);
+    assert_eq!(a.bank_mut().misses(), m0 + 2);
+
+    // Mutation through `bank_mut()` invalidates cache.
+    let long_name = "x".repeat(80);
+    let non_ascii = "über_søund";
+    a.bank_mut().add_pcm(&long_name, pcm_a.clone());
+    a.bank_mut().add_pcm(non_ascii, pcm_b.clone());
+    let mut cat2 = SoundCatalog::new();
+    let id_long = cat2.insert(SoundEntry::new(&long_name, &[&long_name]));
+    let id_utf8 = cat2.insert(SoundEntry::new(non_ascii, &[non_ascii]));
+    a.set_catalog(cat2);
+    assert_eq!(
+        a.catalog().resolve(&long_name.to_uppercase()),
+        Some(id_long)
+    );
+    assert_eq!(a.catalog().resolve("ÜBER_SØUND"), None);
+    assert_eq!(a.catalog().resolve("üBER_SøUND"), Some(id_utf8));
+    assert!(a.prepare(id_long).is_some());
+    assert!(a.prepare(id_utf8).is_some());
+}

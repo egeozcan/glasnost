@@ -426,7 +426,7 @@ impl SoundCatalog {
     /// name resolves to no entry (S-0701 claim 1).
     pub fn resolve(&self, name: &str) -> Option<EntryId> {
         // spec: S-0701 claim 1 (matched without regard to case; unknown: no entry)
-        self.by_name.get(&name.to_ascii_uppercase()).copied()
+        crate::with_ascii_upper(name, |k| self.by_name.get(k).copied())
     }
 
     /// An entry.

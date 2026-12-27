@@ -629,16 +629,12 @@ impl SoundNames {
     /// An animation type's start sound (S-0109 claim 13, S-0701 claim 22),
     /// by type name (ASCII case folded, S-0003 claim 14).
     pub fn anim_report(&self, anim: &str) -> Option<&str> {
-        self.anim_start
-            .get(&anim.to_ascii_uppercase())
-            .map(String::as_str)
+        crate::with_ascii_upper(anim, |k| self.anim_start.get(k).map(String::as_str))
     }
 
     /// An animation type's stop sound (S-0701 claim 22).
     pub fn anim_stop(&self, anim: &str) -> Option<&str> {
-        self.anim_stop
-            .get(&anim.to_ascii_uppercase())
-            .map(String::as_str)
+        crate::with_ascii_upper(anim, |k| self.anim_stop.get(k).map(String::as_str))
     }
 
     /// Sets an animation type's start sound (tests and tools).
@@ -649,9 +645,9 @@ impl SoundNames {
 
     /// A weapon's report list (S-0701 claim 21), by weapon name.
     pub fn report(&self, weapon: &str) -> &[String] {
-        self.reports
-            .get(&weapon.to_ascii_uppercase())
-            .map_or(&[], Vec::as_slice)
+        crate::with_ascii_upper(weapon, |k| {
+            self.reports.get(k).map(Vec::as_slice).unwrap_or(&[])
+        })
     }
 
     /// Sets a weapon's report list (tests and tools).

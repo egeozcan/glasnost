@@ -53,3 +53,27 @@ pub use mixer::{View, Where};
 pub use names::{Announcement, SoundNames};
 pub use preview::{Player, wav_bytes};
 pub use stand::Stand;
+
+/// Stack buffer capacity for ASCII uppercasing; longer or non-ASCII names fall
+/// back to heap allocation.
+const ASCII_UPPER_STACK_LEN: usize = 64;
+
+/// Calls `f` with the ASCII-uppercased form of `s`, avoiding heap allocation
+/// when `s` contains no ASCII lowercase letters or fits in the
+/// `ASCII_UPPER_STACK_LEN`-byte ASCII stack buffer.
+pub(crate) fn with_ascii_upper<R>(s: &str, f: impl FnOnce(&str) -> R) -> R {
+    let bytes = s.as_bytes();
+    if !bytes.iter().any(u8::is_ascii_lowercase) {
+        return f(s);
+    }
+    if bytes.len() <= ASCII_UPPER_STACK_LEN && bytes.is_ascii() {
+        let mut buf = [0u8; ASCII_UPPER_STACK_LEN];
+        for (dst, &b) in buf.iter_mut().zip(bytes) {
+            *dst = b.to_ascii_uppercase();
+        }
+        let upper = std::str::from_utf8(&buf[..bytes.len()]).expect("ASCII is valid UTF-8");
+        f(upper)
+    } else {
+        f(&s.to_ascii_uppercase())
+    }
+}

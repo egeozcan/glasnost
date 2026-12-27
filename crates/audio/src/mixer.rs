@@ -13,7 +13,7 @@
 //! the stream it holds, which [`crate::Audio`] makes the client's
 //! unsynchronised stream (claim 30), never the scenario random stream.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
 use glasnost_fmt::pcm::Pcm;
@@ -205,14 +205,22 @@ fn ratio_rz(n: i64, d: i64) -> f32 {
     (m as f64 / 2f64.powi(k as i32)) as f32
 }
 
+/// Precomputed F4 attenuation `T(k)` in hundredths of a decibel for `k = 0..=100`.
+// spec: S-0701 F4 (T(0) = −10000; T(k) = round-nearest(1000 × log₂(k / 100)))
+const ATTENUATION: [i32; 101] = [
+    -10000, -6644, -5644, -5059, -4644, -4322, -4059, -3837, -3644, -3474, -3322, -3184, -3059,
+    -2943, -2837, -2737, -2644, -2556, -2474, -2396, -2322, -2252, -2184, -2120, -2059, -2000,
+    -1943, -1889, -1837, -1786, -1737, -1690, -1644, -1599, -1556, -1515, -1474, -1434, -1396,
+    -1358, -1322, -1286, -1252, -1218, -1184, -1152, -1120, -1089, -1059, -1029, -1000, -971, -943,
+    -916, -889, -862, -837, -811, -786, -761, -737, -713, -690, -667, -644, -621, -599, -578, -556,
+    -535, -515, -494, -474, -454, -434, -415, -396, -377, -358, -340, -322, -304, -286, -269, -252,
+    -234, -218, -201, -184, -168, -152, -136, -120, -105, -89, -74, -59, -44, -29, -14, 0,
+];
+
 /// F4's attenuation T(k) in hundredths of a decibel, for k = 0 … 100.
 pub fn attenuation(k: i32) -> i32 {
-    // spec: S-0701 F4 (T(0) = −10000, silence)
-    if k <= 0 {
-        return -10000;
-    }
-    // spec: S-0701 F4 (T(k) = round-nearest(1000 × log₂(k / 100)); no argument is a tie)
-    (1000.0 * (f64::from(k.min(100)) / 100.0).log2()).round() as i32
+    // spec: S-0701 F4 (T(0) = −10000, silence; T(k) = round-nearest(1000 × log₂(k / 100)))
+    ATTENUATION[k.clamp(0, 100) as usize]
 }
 
 /// The amplitude of an attenuation in hundredths of a decibel, 65536 =
@@ -269,6 +277,35 @@ pub struct Prepared {
     pub entry: Arc<SoundEntry>,
     /// Its loaded samples.
     pub clips: Vec<Arc<Clip>>,
+}
+
+/// Internal shared form of [`Prepared`] backed by `Arc<[Arc<Clip>]>` so
+/// cached requests clone without heap allocation.
+#[derive(Clone, Debug)]
+pub(crate) struct SharedPrepared {
+    pub(crate) id: EntryId,
+    pub(crate) entry: Arc<SoundEntry>,
+    pub(crate) clips: Arc<[Arc<Clip>]>,
+}
+
+impl From<Prepared> for SharedPrepared {
+    fn from(p: Prepared) -> Self {
+        Self {
+            id: p.id,
+            entry: p.entry,
+            clips: p.clips.into(),
+        }
+    }
+}
+
+impl SharedPrepared {
+    pub(crate) fn to_prepared(&self) -> Prepared {
+        Prepared {
+            id: self.id,
+            entry: Arc::clone(&self.entry),
+            clips: self.clips.to_vec(),
+        }
+    }
 }
 
 /// An instance, by number.
@@ -334,13 +371,16 @@ struct Voice {
 #[derive(Clone, Debug)]
 struct Instance {
     id: u64,
-    prep: Prepared,
+    prep: SharedPrepared,
     at: Where,
     /// Next instance on this anchor, in request order.
     next_attached: Option<usize>,
     /// Request level ℓ.
     level: i32,
     pan: i32,
+    /// Last `(h, pan)` passed to [`gains`] and its cached `(gl, gr)`.
+    gain_key: Option<(i32, i32)>,
+    cached_gains: (i64, i64),
     phase: Phase,
     channel: Option<usize>,
     pitch: i32,
@@ -400,7 +440,9 @@ pub struct Mixer {
     /// First and last slots for each attachment chain. Lookup only, so
     /// hashing cannot affect placement, channel order or draws.
     anchors: HashMap<u64, (usize, usize)>,
-    channels: [Option<u64>; CHANNELS],
+    /// Slot index in `instances` currently occupying each mixing channel;
+    /// kept in sync with `instances` by `compact()`.
+    channels: [Option<usize>; CHANNELS],
     next: u64,
     rng: Rng,
     now: i64,
@@ -426,6 +468,10 @@ pub struct Mixer {
     /// claim 30).
     sounds_held: bool,
     acc: Vec<i64>,
+    /// Scratch buffers reused by `limit()` across audio passes.
+    limit_pairs: Vec<(EntryId, usize)>,
+    limit_of: Vec<usize>,
+    limit_lowest: Vec<usize>,
 }
 
 impl Mixer {
@@ -459,6 +505,9 @@ impl Mixer {
             // nocite: use the client's default until saved settings are applied
             music_option: i32::from(crate::music::DEFAULT_VOLUME_PERCENT) * FULL / 100,
             acc: Vec::new(),
+            limit_pairs: Vec::new(),
+            limit_of: Vec::new(),
+            limit_lowest: Vec::new(),
         }
     }
 
@@ -557,6 +606,22 @@ impl Mixer {
         self.sounds_held
     }
 
+    /// Whether [`Self::render`] would output pure silence with no voice
+    /// advancing (no playing channel, no announcement, and no unheld music).
+    ///
+    /// An active unheld music voice is never considered idle even when the
+    /// music volume is 0, so rendering still advances it (S-0703 claim 3).
+    pub fn is_idle(&self) -> bool {
+        let sounds_idle = self.sounds_held
+            || (self.speech.is_none()
+                && !self
+                    .channels
+                    .iter()
+                    .any(|c| c.is_some_and(|i| self.instances[i].phase == Phase::Playing)));
+        let music_idle = self.music.is_none() || self.music_held;
+        sounds_idle && music_idle
+    }
+
     /// The master level g of F3.
     pub fn master(&self) -> i32 {
         self.master
@@ -569,14 +634,12 @@ impl Mixer {
 
     /// Whether an instance still exists.
     pub fn is_alive(&self, id: InstanceId) -> bool {
-        self.instances.iter().any(|i| i.id == id.0 && i.alive())
+        self.get(id.0).is_some()
     }
 
     /// Whether an instance is on a channel and audible now.
     pub fn is_playing(&self, id: InstanceId) -> bool {
-        self.instances
-            .iter()
-            .any(|i| i.id == id.0 && i.phase == Phase::Playing)
+        self.get(id.0).is_some_and(|i| i.phase == Phase::Playing)
     }
 
     /// Channels in use.
@@ -588,7 +651,12 @@ impl Mixer {
     pub fn channel_entries(&self) -> Vec<Option<EntryId>> {
         self.channels
             .iter()
-            .map(|c| c.and_then(|id| self.get(id).map(|i| i.prep.id)))
+            .map(|c| {
+                c.and_then(|i| {
+                    let inst = &self.instances[i];
+                    inst.alive().then_some(inst.prep.id)
+                })
+            })
             .collect()
     }
 
@@ -620,8 +688,15 @@ impl Mixer {
         Some(v)
     }
 
+    fn slot_of(&self, id: u64) -> Option<usize> {
+        // `instances` is strictly ordered by ascending `id` (monotonic push + retain).
+        self.instances.binary_search_by_key(&id, |i| i.id).ok()
+    }
+
     fn get(&self, id: u64) -> Option<&Instance> {
-        self.instances.iter().find(|i| i.id == id && i.alive())
+        let i = self.slot_of(id)?;
+        let inst = &self.instances[i];
+        inst.alive().then_some(inst)
     }
 
     /// Requests an instance (S-0701 claims 5, 6 and 10). `scale` is the
@@ -630,6 +705,15 @@ impl Mixer {
     pub fn request(
         &mut self,
         prep: Prepared,
+        at: Where,
+        scale: i32,
+    ) -> Result<InstanceId, Refused> {
+        self.request_shared(SharedPrepared::from(prep), at, scale)
+    }
+
+    pub(crate) fn request_shared(
+        &mut self,
+        prep: SharedPrepared,
         at: Where,
         scale: i32,
     ) -> Result<InstanceId, Refused> {
@@ -670,6 +754,8 @@ impl Mixer {
             next_attached: None,
             level,
             pan,
+            gain_key: None,
+            cached_gains: (0, 0),
             phase: Phase::Requested,
             channel: None,
             pitch: 100,
@@ -699,10 +785,19 @@ impl Mixer {
     fn compact(&mut self) {
         let before = self.instances.len();
         self.instances.retain(Instance::alive);
-        if before != self.instances.len() && !self.anchors.is_empty() {
-            self.anchors.clear();
+        if before != self.instances.len() {
+            self.channels = [None; CHANNELS];
+            let rebuild_anchors = !self.anchors.is_empty();
+            if rebuild_anchors {
+                self.anchors.clear();
+            }
             for i in 0..self.instances.len() {
-                self.index_attachment(i);
+                if let Some(c) = self.instances[i].channel {
+                    self.channels[c] = Some(i);
+                }
+                if rebuild_anchors {
+                    self.index_attachment(i);
+                }
             }
         }
     }
@@ -737,7 +832,7 @@ impl Mixer {
 
     /// Stops an instance at once.
     pub fn stop(&mut self, id: InstanceId) {
-        if let Some(i) = self.instances.iter().position(|i| i.id == id.0) {
+        if let Some(i) = self.slot_of(id.0) {
             self.kill(i);
         }
     }
@@ -843,11 +938,10 @@ impl Mixer {
         }
         // spec: S-0701 Ordering (the per-entry limit is applied before channels are given out)
         self.limit();
-        let pending: Vec<usize> = (0..self.instances.len())
-            .filter(|&i| self.instances[i].phase == Phase::Requested)
-            .collect();
-        for i in pending {
-            self.allocate(i);
+        for i in 0..self.instances.len() {
+            if self.instances[i].phase == Phase::Requested {
+                self.allocate(i);
+            }
         }
         self.compact();
         // spec: S-0701 F3 (C = Σ ⌊20 × e / 16384⌋ over surviving instances; target 16384 when C ≤ 100, else ⌊1638400 / C⌋)
@@ -867,43 +961,72 @@ impl Mixer {
 
     /// The per-entry limit (claim 8).
     fn limit(&mut self) {
-        // design: perf (#561) each entry's live instances are collected once,
-        // in list order, and a cut one is taken out of its list, rather than
-        // the whole list being searched again after every cut
-        let mut entries: BTreeMap<EntryId, Vec<usize>> = BTreeMap::new();
+        if self.instances.len() <= 1 {
+            return;
+        }
+        // design: perf (#561) group live limited instances in a reusable
+        // scratch buffer so passes with no limited entries allocate nothing.
+        let mut pairs = std::mem::take(&mut self.limit_pairs);
+        pairs.clear();
         for (i, inst) in self.instances.iter().enumerate() {
-            if inst.alive() {
-                entries.entry(inst.prep.id).or_default().push(i);
+            // spec: S-0701 claim 8 (limit 0: no limit); negative limits are not established (Open questions), and are treated as none
+            if inst.alive() && inst.prep.entry.limit > 0 {
+                pairs.push((inst.prep.id, i));
             }
         }
-        // A cut only changes the scan from that slot on. Keep the lowest
-        // of each unchanged prefix, including the original order of ties
-        // (the loudness band is not transitive, so we cannot sort).
-        let mut lowest = [0; POOL];
-        for mut of in entries.into_values() {
-            let mut scanned = 0usize;
-            while let Some(&first) = of.first() {
-                let entry = &self.instances[first].prep.entry;
-                // spec: S-0701 claim 8 (limit 0: no limit); negative limits are not established (Open questions), and are treated as none
-                if entry.limit <= 0 || of.len() <= entry.limit as usize {
-                    break;
+        if pairs.len() > 1 {
+            pairs.sort_unstable_by_key(|&(id, i)| (id, i));
+            let mut of = std::mem::take(&mut self.limit_of);
+            let mut lowest = std::mem::take(&mut self.limit_lowest);
+            let mut start = 0;
+            while start < pairs.len() {
+                let id = pairs[start].0;
+                let mut end = start + 1;
+                while end < pairs.len() && pairs[end].0 == id {
+                    end += 1;
                 }
-                // spec: S-0701 claim 8 (levels within ⌊e / 10⌋ count as equally loud)
-                let band = entry.level / 10;
-                let interrupt = entry.control.interrupt;
-                let mut low = lowest[scanned.saturating_sub(1)];
-                for k in scanned.max(1)..of.len() {
-                    if self.ranks_below(of[k], of[low], band, interrupt) {
-                        low = k;
+                let first = pairs[start].1;
+                let limit = self.instances[first].prep.entry.limit as usize;
+                if end - start > limit {
+                    of.clear();
+                    of.extend(pairs[start..end].iter().map(|&(_, i)| i));
+                    // A cut only changes the scan from that slot on. Keep the
+                    // lowest of each unchanged prefix, including the original
+                    // order of ties (the loudness band is not transitive, so
+                    // we cannot sort).
+                    lowest.resize(of.len(), 0);
+                    lowest[0] = 0;
+                    let mut scanned = 0usize;
+                    while let Some(&head) = of.first() {
+                        let entry = &self.instances[head].prep.entry;
+                        if entry.limit <= 0 || of.len() <= entry.limit as usize {
+                            break;
+                        }
+                        // spec: S-0701 claim 8 (levels within ⌊e / 10⌋ count as equally loud)
+                        let band = entry.level / 10;
+                        let interrupt = entry.control.interrupt;
+                        let mut low = lowest[scanned.saturating_sub(1)];
+                        for k in scanned.max(1)..of.len() {
+                            if self.ranks_below(of[k], of[low], band, interrupt) {
+                                low = k;
+                            }
+                            lowest[k] = low;
+                        }
+                        // spec: S-0701 claim 8 (the lowest-ranked is cut, stopped at once if playing)
+                        self.kill(of[low]);
+                        of.remove(low);
+                        scanned = low;
                     }
-                    lowest[k] = low;
                 }
-                // spec: S-0701 claim 8 (the lowest-ranked is cut, stopped at once if playing)
-                self.kill(of[low]);
-                of.remove(low);
-                scanned = low;
+                start = end;
             }
+            of.clear();
+            lowest.clear();
+            self.limit_of = of;
+            self.limit_lowest = lowest;
         }
+        pairs.clear();
+        self.limit_pairs = pairs;
     }
 
     /// Whether instance `a` ranks below `b` (claim 8).
@@ -941,13 +1064,11 @@ impl Mixer {
             self.kill(i);
             return;
         };
-        if let Some(old) = self.channels[c]
-            && let Some(j) = self.instances.iter().position(|x| x.id == old)
-        {
+        if let Some(j) = self.channels[c] {
             // spec: S-0701 claim 9 (the chosen candidate is cut and replaced)
             self.kill(j);
         }
-        self.channels[c] = Some(self.instances[i].id);
+        self.channels[c] = Some(i);
         self.instances[i].channel = Some(c);
         self.acquire(i);
     }
@@ -955,12 +1076,13 @@ impl Mixer {
     /// The channel a new instance of priority `p` takes when all are busy,
     /// or `None` when it is discarded (claim 9).
     fn victim(&self, p: Priority) -> Option<usize> {
-        let inst =
-            |c: usize| self.channels[c].and_then(|id| self.instances.iter().find(|i| i.id == id));
         let mut playing: Option<(usize, Priority, i32)> = None;
         let mut waiting: Option<(usize, Priority)> = None;
         for c in 0..CHANNELS {
-            let Some(i) = inst(c) else { continue };
+            let Some(idx) = self.channels[c] else {
+                continue;
+            };
+            let i = &self.instances[idx];
             let pr = i.prep.entry.priority;
             if i.phase == Phase::Playing {
                 let lv = heard(
@@ -1181,23 +1303,29 @@ impl Mixer {
         // spec: S-0701 claim 30 (during a stand-still sound playback does not advance)
         let sounds = if self.sounds_held { 0 } else { CHANNELS };
         for c in 0..sounds {
-            let Some(id) = self.channels[c] else { continue };
-            let Some(i) = self.instances.iter().position(|x| x.id == id) else {
-                self.channels[c] = None;
-                continue;
-            };
+            let Some(i) = self.channels[c] else { continue };
             if self.instances[i].phase != Phase::Playing {
                 continue;
             }
-            let inst = &self.instances[i];
-            let h = heard(
-                inst.prep.entry.level,
-                inst.level,
-                inst.shift,
-                self.master,
-                self.option,
-            );
-            let (gl, gr) = gains(h, inst.pan);
+            let (gl, gr) = {
+                let inst = &mut self.instances[i];
+                let h = heard(
+                    inst.prep.entry.level,
+                    inst.level,
+                    inst.shift,
+                    self.master,
+                    self.option,
+                );
+                let pan = inst.pan;
+                if inst.gain_key == Some((h, pan)) {
+                    inst.cached_gains
+                } else {
+                    let g = gains(h, pan);
+                    inst.gain_key = Some((h, pan));
+                    inst.cached_gains = g;
+                    g
+                }
+            };
             let mut f = 0;
             while f < frames {
                 let Some(v) = self.instances[i].voice.as_mut() else {
@@ -1250,29 +1378,108 @@ fn mix(v: &mut Voice, acc: &mut [i64], from: usize, frames: usize, gl: i64, gr: 
     let clip = &v.clip;
     let n = clip.frames();
     let mut f = from;
-    while f < frames {
-        let i = (v.pos >> 32) as usize;
-        if i >= n {
-            break;
-        }
-        let frac = (v.pos & 0xFFFF_FFFF) as i64;
-        let j = (i + 1).min(n - 1);
-        let lerp = |c: usize| {
-            let a = clip.at(i, c);
-            let b = clip.at(j, c);
-            a + (((b - a) * frac) >> 32)
-        };
-        let (sl, sr) = if clip.channels == 1 {
-            let s = lerp(0);
-            (s, s)
-        } else {
-            (lerp(0), lerp(1))
-        };
-        acc[2 * f] += (sl * gl) >> 16;
-        acc[2 * f + 1] += (sr * gr) >> 16;
-        v.pos += v.step;
-        f += 1;
+    if n == 0 || f >= frames {
+        return f;
     }
+    let mut pos = v.pos;
+    let step = v.step;
+    let i = (pos >> 32) as usize;
+    if i >= n {
+        return f;
+    }
+    // Interior span where both `idx` and `idx + 1` are in bounds (`idx + 1 < n`).
+    if i + 1 < n {
+        let delta = u128::from((n - 1 - i) as u64);
+        let frac = u128::from(pos & 0xFFFF_FFFF);
+        let dist_minus_1 = (delta << 32) - frac - 1;
+        let safe = 1 + (dist_minus_1 / u128::from(step));
+        let run = (frames - f).min(usize::try_from(safe).unwrap_or(usize::MAX));
+        if gl == 0 && gr == 0 {
+            pos += (run as u64) * step;
+        } else {
+            let dst = acc[2 * f..2 * (f + run)].as_chunks_mut::<2>().0;
+            if clip.channels == 1 {
+                let samples = &clip.samples[..n];
+                if gl == gr {
+                    for out in dst {
+                        let idx = (pos >> 32) as usize;
+                        let frac = (pos & 0xFFFF_FFFF) as i64;
+                        let b = i64::from(samples[idx + 1]);
+                        let a = i64::from(samples[idx]);
+                        let s = a + (((b - a) * frac) >> 32);
+                        let val = (s * gl) >> 16;
+                        out[0] += val;
+                        out[1] += val;
+                        pos += step;
+                    }
+                } else {
+                    for out in dst {
+                        let idx = (pos >> 32) as usize;
+                        let frac = (pos & 0xFFFF_FFFF) as i64;
+                        let b = i64::from(samples[idx + 1]);
+                        let a = i64::from(samples[idx]);
+                        let s = a + (((b - a) * frac) >> 32);
+                        out[0] += (s * gl) >> 16;
+                        out[1] += (s * gr) >> 16;
+                        pos += step;
+                    }
+                }
+            } else if clip.channels == 2 {
+                let pairs = clip.samples[..n * 2].as_chunks::<2>().0;
+                for out in dst {
+                    let idx = (pos >> 32) as usize;
+                    let frac = (pos & 0xFFFF_FFFF) as i64;
+                    let p1 = pairs[idx + 1];
+                    let p0 = pairs[idx];
+                    let al = i64::from(p0[0]);
+                    let bl = i64::from(p1[0]);
+                    let sl = al + (((bl - al) * frac) >> 32);
+                    let ar = i64::from(p0[1]);
+                    let br = i64::from(p1[1]);
+                    let sr = ar + (((br - ar) * frac) >> 32);
+                    out[0] += (sl * gl) >> 16;
+                    out[1] += (sr * gr) >> 16;
+                    pos += step;
+                }
+            } else {
+                // Defensive-only fallback for hand-constructed `Clip` values
+                // with more than 2 channels (`Clip::from_pcm` restricts to 1..=2).
+                for out in dst {
+                    let idx = (pos >> 32) as usize;
+                    let frac = (pos & 0xFFFF_FFFF) as i64;
+                    let al = clip.at(idx, 0);
+                    let bl = clip.at(idx + 1, 0);
+                    let sl = al + (((bl - al) * frac) >> 32);
+                    let ar = clip.at(idx, 1);
+                    let br = clip.at(idx + 1, 1);
+                    let sr = ar + (((br - ar) * frac) >> 32);
+                    out[0] += (sl * gl) >> 16;
+                    out[1] += (sr * gr) >> 16;
+                    pos += step;
+                }
+            }
+        }
+        f += run;
+    }
+    // Tail frame(s) where `(pos >> 32) == n - 1`: `j == i`, so interpolation
+    // collapses to the constant last sample.
+    if f < frames && (pos >> 32) as usize == n - 1 {
+        let sl = clip.at(n - 1, 0);
+        let sr = if clip.channels == 1 {
+            sl
+        } else {
+            clip.at(n - 1, 1)
+        };
+        let vl = (sl * gl) >> 16;
+        let vr = (sr * gr) >> 16;
+        while f < frames && (pos >> 32) as usize == n - 1 {
+            acc[2 * f] += vl;
+            acc[2 * f + 1] += vr;
+            pos += step;
+            f += 1;
+        }
+    }
+    v.pos = pos;
     f
 }
 

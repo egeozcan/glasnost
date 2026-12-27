@@ -17,8 +17,10 @@ use web_sys::{AudioContext, AudioContextState};
 use crate::mixer::Mixer;
 use crate::output::{Output, OutputState};
 
-/// Frames per scheduled chunk (our design).
-const CHUNK: usize = 1024;
+/// Frames per scheduled chunk (our design: 42.7 ms at 48 kHz, inside `LEAD` at
+/// typical WebAudio rates ≥ ~21 kHz; below that a single chunk may exceed
+/// `LEAD`).
+const CHUNK: usize = 2048;
 /// How far ahead of the playback position to keep scheduled, seconds (our
 /// design).
 const LEAD: f64 = 0.1;
@@ -127,15 +129,22 @@ impl Output for WebOutput {
             }
         }
         let now = self.ctx.current_time();
-        if self.until < now {
-            // Underrun (a stalled frame) or the first pump: restart a
-            // little ahead of now.
+        if mixer.is_idle() {
+            self.until = now;
+            return;
+        }
+        if self.until <= now {
+            // Underrun (a stalled frame), resuming from idle, or the first
+            // pump: restart a little ahead of now.
             self.until = now + 0.01;
         }
         while self.until < now + LEAD {
             if self.schedule_chunk(mixer).is_err() {
                 mixer.clear();
                 return;
+            }
+            if mixer.is_idle() {
+                break;
             }
         }
     }
