@@ -1146,9 +1146,24 @@ pub(crate) fn no_clear_approach(w: &World, id: ObjectId, next: CellXY, surface: 
     let Some(rec) = w.cells.occ(next, surface) else {
         return true;
     };
-    position::SIDES.into_iter().all(|slot| {
-        rec.taken(slot) || clearance::walk_blocker(w, o, point_in(next, slot)).is_some()
-    })
+    let mut free = [0u8; 3]; // spec: S-0208 Terms (three side positions)
+    let mut n = 0;
+    for slot in position::SIDES {
+        if !rec.taken(slot) {
+            free[n] = slot;
+            n += 1;
+        }
+    }
+    if n == 0 {
+        return true;
+    }
+    if n == 1 {
+        return clearance::walk_blocker(w, o, point_in(next, free[0])).is_some();
+    }
+    let mut blocker = clearance::walk_blockers(w, o, next);
+    free[..n]
+        .iter()
+        .all(|&slot| blocker(o.pos, point_in(next, slot)).is_some())
 }
 
 /// Pick a reachable walking position without another random draw.
@@ -1162,12 +1177,13 @@ fn clear_position(
 ) -> Option<(CellXY, Layer, u8)> {
     // design: C7-P7, S-0208 table O. A free position may still lie
     // across another unit's step.
-    let Some(peer) = clearance::walk_blocker(w, o, point_in(next, p)) else {
+    let mut next_blocker = clearance::walk_blockers(w, o, next);
+    let Some(peer) = next_blocker(o.pos, point_in(next, p)) else {
         return Some((next, layer, p));
     };
     let rec = w.cells.occ(next, layer)?;
     for &slot in row_for(p, 0) {
-        if !rec.taken(slot) && clearance::walk_blocker(w, o, point_in(next, slot)).is_none() {
+        if !rec.taken(slot) && next_blocker(o.pos, point_in(next, slot)).is_none() {
             return Some((next, layer, slot));
         }
     }
@@ -1179,13 +1195,14 @@ fn clear_position(
     }
     let here = o.pos.cell();
     let current = w.cells.occ(here, o.layer)?;
+    let mut here_blocker = clearance::walk_blockers(w, o, here);
     for slot in position::SIDES {
         let via = point_in(here, slot);
         if !current.taken(slot)
-            && clearance::walk_blocker(w, o, via).is_none()
-            && position::SIDES.into_iter().any(|to| {
-                !rec.taken(to) && clearance::foot_path(w, o, via, point_in(next, to)).is_none()
-            })
+            && here_blocker(o.pos, via).is_none()
+            && position::SIDES
+                .into_iter()
+                .any(|to| !rec.taken(to) && next_blocker(via, point_in(next, to)).is_none())
         {
             return Some((here, o.layer, slot));
         }
