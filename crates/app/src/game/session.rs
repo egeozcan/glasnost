@@ -176,7 +176,8 @@ impl Shadow {
 }
 
 /// Inputs supplied at load time. Mutable access through [`Session`]
-/// invalidates cached names, countdowns and control-group digits.
+/// invalidates cached names, countdowns and control-group digits, and
+/// schedules a check for replacement of the live drawing.
 pub struct SessionResources {
     /// The map, its scene inputs and the live drawing state.
     pub loaded: Loaded,
@@ -201,6 +202,11 @@ impl std::ops::DerefMut for Session {
         *self.countdown_cache.get_mut() = None;
         // Live::set_group_digits can change the digits without changing the bodies.
         self.last_digits_key = None;
+        // Retain the stamp from before the first edit. Another borrow
+        // before the next pick must not hide a replacement.
+        self.observer
+            .live_before_edit
+            .get_or_insert_with(|| self.resources.loaded.live.as_ref().map(Live::body_stamp));
         &mut self.resources
     }
 }
@@ -1171,6 +1177,9 @@ impl Session {
         &mut self,
         f: impl FnOnce(&mut Live, &Inputs, &mut Scene) -> R,
     ) -> Option<R> {
+        if self.observer.live_before_edit.is_some() {
+            self.sync_watch_sight();
+        }
         // The public callback may also edit the canonical world through Live.
         self.play.game.invalidate();
         self.with_live_redraw(f)
@@ -1314,7 +1323,7 @@ impl Session {
         let layers = self.play.capture.layers;
         self.play.capture = super::capture::Ring::new(&self.play.game);
         self.play.capture.layers = layers;
-        if self.observer.house.is_some() {
+        if self.observer.house.is_some() || self.observer.live_before_edit.is_some() {
             self.refresh_sight();
         }
         self.with_live_redraw(|live, inputs, scene| {
@@ -1389,7 +1398,7 @@ impl Session {
             self.speed = self.play.game.world.game_speed;
         }
         self.route_after_tick();
-        if self.observer.house.is_some() {
+        if self.observer.house.is_some() || self.observer.live_before_edit.is_some() {
             self.refresh_sight();
         }
         let played = lap();
@@ -7133,6 +7142,13 @@ mod cache_and_deadline_tests {
         s.observer.vision = watch::Vision::Player;
         s.refresh_sight();
         assert_eq!(s.under(p), fresh);
+
+        // A replacement Live can still be filtering bodies through its
+        // own Fog even when the recipient's Player sight hasn't changed.
+        let rev = s.observer.sight_rev;
+        s.loaded.live = fog_target().0.into_resources().loaded.live;
+        assert_eq!(s.under(p), fresh);
+        assert_eq!(s.observer.sight_rev, rev);
         s.end_frame();
     }
 
@@ -7157,6 +7173,77 @@ mod cache_and_deadline_tests {
         s.set_centre(project_lifted(pos.x, pos.y, pos.z));
         let p = s.map_rect().centre();
         (s, unit, p)
+    }
+
+    // design: known setup and string-table edits keep the same Live.
+    #[test]
+    fn setting_strings_keeps_the_local_scene_and_pick_candidates() {
+        let mut s = bare_session(fixture::rules(), false);
+        let p = s.map_rect().centre();
+        let stamp = s.scene_stamp();
+        s.begin_frame();
+        s.under(p);
+        s.end_frame();
+        assert_eq!(s.scene_stamp(), stamp);
+        let projections = s.pick_work.1;
+        s.set_strings(Some(strings::StringTable::new(Vec::new())));
+        s.begin_frame();
+        s.under(p);
+        s.end_frame();
+        assert_eq!(s.scene_stamp(), stamp);
+        assert_eq!(s.pick_work.1, projections);
+    }
+
+    // spec: S-0409 claims 2 and 17, S-0214 claims 24 and 35. Check the
+    // body list directly too, since the ground occupant can win a pick.
+    #[test]
+    fn watch_reinstalls_sight_after_resource_replacement() {
+        let (mut s, unit, p) = fog_target();
+        let fog_rev = s.observer.sight_rev;
+        let has_point = |s: &Session| s.screen_candidates().iter().any(|&(id, _)| id == unit);
+        assert!(!has_point(&s));
+        let stamp = s.scene_stamp();
+        s.strings = None;
+        s.begin_frame();
+        assert_eq!(s.scene_stamp(), stamp);
+        s.end_frame();
+
+        s.play.local = Some(HouseId(0));
+        assert_eq!(s.under(p).1, Some(unit));
+        assert!(has_point(&s));
+        *s = fog_target().0.into_resources();
+        s.strings = None;
+        s.begin_frame();
+        assert!(has_point(&s));
+        s.play.local = None;
+        assert_eq!(s.under(p).1, None);
+        assert!(!has_point(&s));
+        assert_eq!(s.observer.sight_rev, fog_rev);
+        s.end_frame();
+
+        s.watch_action(watch::Action::Vision(watch::Vision::All), None);
+        assert!(has_point(&s));
+        s.loaded.live = None;
+        s.begin_frame();
+        assert!(!has_point(&s));
+        s.under(p);
+        let work = s.pick_work;
+        s.under(p);
+        assert_eq!(s.pick_work, work);
+        s.end_frame();
+
+        s.loaded.live = fog_target().0.into_resources().loaded.live;
+        s.begin_frame();
+        assert!(has_point(&s));
+        assert_eq!(s.under(p).1, Some(unit));
+        let stamp = s.scene_stamp();
+        let projections = s.pick_work.1;
+        s.end_frame();
+        s.begin_frame();
+        assert_eq!(s.under(p).1, Some(unit));
+        assert_eq!(s.scene_stamp(), stamp);
+        assert_eq!(s.pick_work.1, projections);
+        s.end_frame();
     }
 
     // spec: S-0409 claims 15, 17 and 19, S-0410 claim 7, S-0214 claims 24 and 35.

@@ -14,10 +14,11 @@
 //! (M8 step C4 part 3: worked out afresh for every pixel of every tick it was
 //! most of a late frame's interface time).
 //!
-//! The picture of a house is kept between compositions in [`Layers`] (render
-//! perf batch RP11, #137): each pixel's shroud test and its terrain, halved
-//! or black, are worked out again only for the pixels whose inputs changed
-//! since the last picture; the objects are placed afresh every time.
+//! `Layers` keeps a player's terrain and shroud between compositions
+//! (render perf batch RP11, #137). Only pixels with changed inputs need
+//! another shroud test. A watched house has separate `WatchLayers` so
+//! its explored terrain can also reflect active sight (S-0409). Each
+//! composition places the current objects over the retained terrain.
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};

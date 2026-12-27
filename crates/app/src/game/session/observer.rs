@@ -69,6 +69,9 @@ pub(super) struct Observer {
     pub sight_rev: u64,
     /// A local player can temporarily take over an open watch profile.
     live_local: Option<HouseId>,
+    /// Outer None means no pending resource edit. Inner None means the
+    /// session had no Live before the edit.
+    pub(super) live_before_edit: Option<Option<u64>>,
     sight_cache: RefCell<Option<CachedSight>>,
     // A defeat, resize or production update can replace a control before
     // the pointer comes up. A release must still be over the same action.
@@ -275,14 +278,25 @@ impl Session {
         (current.rev, Some(current.sight.clone()))
     }
 
+    /// A donor Live can carry another profile's sight. Edits to unrelated
+    /// resources leave the body stamp alone and need no scene redraw.
+    fn take_live_replacement(&mut self) -> bool {
+        let Some(before) = self.observer.live_before_edit.take() else {
+            return false;
+        };
+        before != self.loaded.live.as_ref().map(super::Live::body_stamp)
+    }
+
     /// A frame or pick must use the same filtering for drawn bodies and
     /// pointer candidates. A full redraw also settles a deferred frame.
     pub(super) fn sync_watch_sight(&mut self) {
-        if self.observer.house.is_some()
-            && (self.observer.live_local != self.play.local
-                || self.watch_sight().0 != self.observer.sight_rev)
+        let replaced = self.take_live_replacement();
+        if replaced
+            || self.observer.house.is_some()
+                && (self.observer.live_local != self.play.local
+                    || self.watch_sight().0 != self.observer.sight_rev)
         {
-            self.refresh_sight();
+            self.install_sight(replaced);
             self.redraw_watch();
         }
     }
@@ -295,6 +309,11 @@ impl Session {
     /// Before another frame is drawn, including a tick with a deferred
     /// draw. Losing sight invalidates even a stationary pointer's marks.
     pub(super) fn refresh_sight(&mut self) {
+        let replaced = self.take_live_replacement();
+        self.install_sight(replaced);
+    }
+
+    fn install_sight(&mut self, replaced: bool) {
         if self.play.watching()
             && self
                 .observer
@@ -321,7 +340,7 @@ impl Session {
             }
         }
         if let Some(live) = &mut self.resources.loaded.live {
-            if self.play.watching() || self.observer.sight.is_some() {
+            if replaced || self.play.watching() || self.observer.sight.is_some() {
                 live.set_watch_sight(sight.clone());
             }
             if self.play.local.is_some() {
