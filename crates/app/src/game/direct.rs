@@ -158,6 +158,57 @@ pub enum PairState {
     Closed(String),
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+type SharedPacketInner = glasnost_rtc::Packet;
+#[cfg(target_arch = "wasm32")]
+type SharedPacketInner = Rc<[u8]>;
+
+/// A reference-counted packet payload that can be cloned cheaply and shared
+/// across direct links without copying the bytes per peer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SharedPacket(SharedPacketInner);
+
+impl SharedPacket {
+    /// Copies `bytes` once into a shared packet buffer.
+    pub fn from_slice(bytes: &[u8]) -> Self {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            Self(glasnost_rtc::Packet::from_slice(bytes))
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            Self(Rc::from(bytes))
+        }
+    }
+
+    /// The packet's bytes.
+    pub fn as_slice(&self) -> &[u8] {
+        self.0.as_ref()
+    }
+
+    /// The packet's length in bytes.
+    pub fn len(&self) -> usize {
+        self.as_slice().len()
+    }
+
+    /// Whether the packet has no bytes.
+    pub fn is_empty(&self) -> bool {
+        self.as_slice().is_empty()
+    }
+}
+
+impl From<Vec<u8>> for SharedPacket {
+    fn from(bytes: Vec<u8>) -> Self {
+        Self(bytes.into())
+    }
+}
+
+impl AsRef<[u8]> for SharedPacket {
+    fn as_ref(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+
 /// One attempt at a direct link to one peer. Never blocks; packets may be
 /// lost or reordered.
 pub trait PairLink {
@@ -167,6 +218,16 @@ pub trait PairLink {
     fn state(&self) -> PairState;
     /// Sends one packet if the link is open.
     fn send(&mut self, bytes: Vec<u8>);
+    /// Sends borrowed bytes. Synchronous transports can use them directly.
+    fn send_slice(&mut self, bytes: &[u8]) {
+        self.send(bytes.to_vec());
+    }
+    /// Sends a shared packet buffer if the link is open; implementations
+    /// that forward packets to another thread can clone the handle instead
+    /// of copying per peer.
+    fn send_shared(&mut self, packet: &SharedPacket) {
+        self.send_slice(packet.as_slice());
+    }
     /// The next packet that arrived.
     fn recv(&mut self) -> Option<Vec<u8>>;
     /// Takes a signal the peer sent through the relay.
@@ -217,7 +278,7 @@ pub mod native {
     use glasnost_net::lobby::Signal;
     use glasnost_rtc::{Ice, Pair, State};
 
-    use super::{PairInfo, PairLink, PairState};
+    use super::{PairInfo, PairLink, PairState, SharedPacket};
 
     /// Opens an attempt.
     pub fn open(info: &PairInfo) -> Box<dyn PairLink> {
@@ -244,6 +305,12 @@ pub mod native {
         }
         fn send(&mut self, bytes: Vec<u8>) {
             self.0.send(bytes);
+        }
+        fn send_slice(&mut self, bytes: &[u8]) {
+            self.0.send_slice(bytes);
+        }
+        fn send_shared(&mut self, packet: &SharedPacket) {
+            self.0.send_packet(packet.0.clone());
         }
         fn recv(&mut self) -> Option<Vec<u8>> {
             self.0.recv()
@@ -460,14 +527,14 @@ impl Draw {
 
 /// One direction of a shaped link.
 #[derive(Debug)]
-struct Lane {
-    queue: VecDeque<(u64, Vec<u8>)>,
+struct Lane<T> {
+    queue: VecDeque<(u64, T)>,
     /// The current or next stall: (start, end).
     stall: Option<(u64, u64)>,
     lost: u64,
 }
 
-impl Lane {
+impl<T> Lane<T> {
     fn new() -> Self {
         Self {
             queue: VecDeque::new(),
@@ -476,8 +543,9 @@ impl Lane {
         }
     }
 
-    /// Takes a packet at `now`: queued for later, or lost.
-    fn push(&mut self, s: &Shape, d: &mut Draw, now: u64, bytes: Vec<u8>) {
+    /// Takes a packet at `now`: queued for later, or lost. `make` is called
+    /// only when the packet survives stalls and loss.
+    fn push(&mut self, s: &Shape, d: &mut Draw, now: u64, make: impl FnOnce() -> T) {
         if s.stall_every_ms.1 > 0 {
             let (start, end) = *self.stall.get_or_insert_with(|| {
                 let start = now + d.range(s.stall_every_ms.0, s.stall_every_ms.1);
@@ -498,10 +566,10 @@ impl Lane {
         let due = now + s.latency_ms + d.range(0, s.jitter_ms);
         // Kept by due time; a later draw may pass an earlier packet.
         let at = self.queue.partition_point(|(t, _)| *t <= due);
-        self.queue.insert(at, (due, bytes));
+        self.queue.insert(at, (due, make()));
     }
 
-    fn due(&mut self, now: u64) -> Option<Vec<u8>> {
+    fn due(&mut self, now: u64) -> Option<T> {
         if self.queue.front().is_some_and(|(t, _)| *t <= now) {
             return self.queue.pop_front().map(|(_, b)| b);
         }
@@ -514,8 +582,8 @@ struct Shaped {
     inner: Box<dyn PairLink>,
     shape: Shape,
     draw: Draw,
-    up: Lane,
-    down: Lane,
+    up: Lane<SharedPacket>,
+    down: Lane<Vec<u8>>,
     now: u64,
 }
 
@@ -523,18 +591,28 @@ impl PairLink for Shaped {
     fn poll(&mut self, now_ms: u64) {
         self.now = now_ms;
         self.inner.poll(now_ms);
-        while let Some(b) = self.up.due(now_ms) {
-            self.inner.send(b);
+        while let Some(p) = self.up.due(now_ms) {
+            self.inner.send_shared(&p);
         }
         while let Some(b) = self.inner.recv() {
-            self.down.push(&self.shape, &mut self.draw, now_ms, b);
+            self.down.push(&self.shape, &mut self.draw, now_ms, || b);
         }
     }
     fn state(&self) -> PairState {
         self.inner.state()
     }
     fn send(&mut self, bytes: Vec<u8>) {
-        self.up.push(&self.shape, &mut self.draw, self.now, bytes);
+        self.up
+            .push(&self.shape, &mut self.draw, self.now, || bytes.into());
+    }
+    fn send_slice(&mut self, bytes: &[u8]) {
+        self.up.push(&self.shape, &mut self.draw, self.now, || {
+            SharedPacket::from_slice(bytes)
+        });
+    }
+    fn send_shared(&mut self, packet: &SharedPacket) {
+        self.up
+            .push(&self.shape, &mut self.draw, self.now, || packet.clone());
     }
     fn recv(&mut self) -> Option<Vec<u8>> {
         self.down.due(self.now)
@@ -576,13 +654,18 @@ impl Direct {
 }
 
 /// A control packet: magic, version, kind, the stamp.
-fn control(kind: u8, stamp: u32) -> Vec<u8> {
-    let mut p = Vec::with_capacity(8); // nocite: our own netcode (the packet's size)
-    p.extend_from_slice(&PING_MAGIC);
-    p.push(PING_VERSION);
-    p.push(kind);
-    p.extend_from_slice(&stamp.to_le_bytes());
-    p
+fn control(kind: u8, stamp: u32) -> [u8; 8] {
+    let s = stamp.to_le_bytes();
+    [
+        PING_MAGIC[0],
+        PING_MAGIC[1],
+        PING_VERSION,
+        kind,
+        s[0],
+        s[1],
+        s[2],
+        s[3],
+    ]
 }
 
 /// A control packet's kind and stamp, if `bytes` is one.
@@ -744,7 +827,7 @@ impl Mesh {
                 p.heard = now;
                 match read_control(&bytes) {
                     Some((PING, stamp)) => {
-                        link.send(control(PONG, stamp));
+                        link.send_slice(&control(PONG, stamp));
                         p.stats.packets.0 += 1;
                     }
                     Some((PONG, stamp)) => {
@@ -770,7 +853,7 @@ impl Mesh {
                 continue;
             }
             if now >= p.next_ping {
-                link.send(control(PING, now as u32));
+                link.send_slice(&control(PING, now as u32));
                 p.stats.packets.0 += 1;
                 p.next_ping = now + t.ping_ms;
             }
@@ -784,12 +867,21 @@ impl Mesh {
         if !wire::is_frames_from(bytes, self.me) {
             return;
         }
+        // Browser data channels consume a slice synchronously. A shaped
+        // link or native RTC thread needs the packet after this call.
+        let queue_packet = cfg!(not(target_arch = "wasm32")) || self.direct.shape.is_some();
+        let mut shared = None;
         for (&slot, p) in &mut self.peers {
             if p.open()
                 && ls.direct_ok(slot)
                 && let Some(link) = p.link.as_mut()
             {
-                link.send(bytes.to_vec());
+                if queue_packet {
+                    let packet = shared.get_or_insert_with(|| SharedPacket::from_slice(bytes));
+                    link.send_shared(packet);
+                } else {
+                    link.send_slice(bytes);
+                }
                 p.stats.packets.0 += 1;
             }
         }
@@ -870,7 +962,13 @@ pub mod fake {
 
     use glasnost_net::lobby::Signal;
 
-    use super::{OpenPair, PairInfo, PairLink, PairState};
+    use super::{OpenPair, PairInfo, PairLink, PairState, SharedPacket};
+
+    #[derive(Debug)]
+    enum Incoming {
+        Owned(Vec<u8>),
+        Shared(SharedPacket),
+    }
 
     #[derive(Debug, Default)]
     struct End {
@@ -881,7 +979,7 @@ pub mod fake {
         answered: bool,
         open_at: Option<u64>,
         closed: bool,
-        inbox: VecDeque<Vec<u8>>,
+        inbox: VecDeque<Incoming>,
         signals: VecDeque<Signal>,
     }
 
@@ -952,7 +1050,7 @@ pub mod fake {
                 .find(|e| e.me == to && e.pair == pair && e.peer.is_some() && !e.closed)
             {
                 Some(e) => {
-                    e.inbox.push_back(bytes);
+                    e.inbox.push_back(Incoming::Owned(bytes));
                     true
                 }
                 None => false,
@@ -996,6 +1094,25 @@ pub mod fake {
         now: u64,
     }
 
+    impl FakeLink {
+        fn deliver(&mut self, packet: Incoming) {
+            if self.state() != PairState::Open {
+                return;
+            }
+            let mut s = self.net.0.borrow_mut();
+            let (pair, peer) = (s.ends[self.id].pair, s.ends[self.id].peer);
+            let Some(peer) = peer else {
+                return;
+            };
+            if s.dark.contains(&pair) {
+                s.lost += 1;
+                return;
+            }
+            s.passed += 1;
+            s.ends[peer].inbox.push_back(packet);
+        }
+    }
+
     impl PairLink for FakeLink {
         fn poll(&mut self, now_ms: u64) {
             self.now = now_ms;
@@ -1020,24 +1137,22 @@ pub mod fake {
         }
 
         fn send(&mut self, bytes: Vec<u8>) {
-            if self.state() != PairState::Open {
-                return;
-            }
-            let mut s = self.net.0.borrow_mut();
-            let (pair, peer) = (s.ends[self.id].pair, s.ends[self.id].peer);
-            let Some(peer) = peer else {
-                return;
-            };
-            if s.dark.contains(&pair) {
-                s.lost += 1;
-                return;
-            }
-            s.passed += 1;
-            s.ends[peer].inbox.push_back(bytes);
+            self.deliver(Incoming::Owned(bytes));
+        }
+
+        fn send_shared(&mut self, packet: &SharedPacket) {
+            self.deliver(Incoming::Shared(packet.clone()));
         }
 
         fn recv(&mut self) -> Option<Vec<u8>> {
-            self.net.0.borrow_mut().ends[self.id].inbox.pop_front()
+            let packet = self.net.0.borrow_mut().ends[self.id].inbox.pop_front()?;
+            Some(match packet {
+                Incoming::Owned(bytes) => bytes,
+                #[cfg(not(target_arch = "wasm32"))]
+                Incoming::Shared(packet) => packet.0.into_vec(),
+                #[cfg(target_arch = "wasm32")]
+                Incoming::Shared(packet) => packet.as_slice().to_vec(),
+            })
         }
 
         fn signal(&mut self, sig: Signal) {
@@ -1210,6 +1325,38 @@ mod tests {
         (end, sent)
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn fake_link_reuses_shared_buffer_on_last_receive() {
+        let net = fake::FakeNet::new(0);
+        let (mut sender, signals) = offerer_end(&net);
+        let mut receiver = (net.opener())(&PairInfo {
+            me: 1,
+            peer: 0,
+            offerer: false,
+            attempt: 1,
+            ice: Ice::default(),
+        });
+        for signal in signals {
+            receiver.signal(signal);
+        }
+        sender.signal(receiver.take_signal().unwrap());
+        sender.poll(0);
+        receiver.poll(0);
+
+        let packet = SharedPacket::from_slice(b"frames");
+        let buffer = packet.as_slice().as_ptr();
+        sender.send_shared(&packet);
+        sender.send_shared(&packet);
+        drop(packet);
+        let first = receiver.recv().unwrap();
+        let last = receiver.recv().unwrap();
+        assert_eq!(first, b"frames");
+        assert_eq!(last, first);
+        assert_ne!(first.as_ptr(), buffer);
+        assert_eq!(last.as_ptr(), buffer);
+    }
+
     /// The answering end (slot 1) after the early signals, once slot 0
     /// plays on its side: whether its link to slot 0 is open.
     fn answered(net: &fake::FakeNet, early: Vec<Signal>) -> (bool, PairStats) {
@@ -1273,7 +1420,7 @@ mod tests {
         let p = control(PING, 0xDEAD_BEEF);
         assert_eq!(read_control(&p), Some((PING, 0xDEAD_BEEF)));
         assert_eq!(read_control(&p[..7]), None);
-        let mut q = p.clone();
+        let mut q = p;
         q[2] = PING_VERSION + 1;
         assert_eq!(read_control(&q), None);
         assert_eq!(read_control(b"GN\x06\x00\x01\x00\x00\x00"), None);
@@ -1294,7 +1441,7 @@ mod tests {
             let mut lane = Lane::new();
             let mut got = Vec::new();
             for t in 0..10_000u64 {
-                lane.push(&shape, &mut d, t, vec![(t % 251) as u8]);
+                lane.push(&shape, &mut d, t, || vec![(t % 251) as u8]);
                 while let Some(b) = lane.due(t) {
                     got.push((t, b[0]));
                 }
@@ -1315,5 +1462,191 @@ mod tests {
         assert!(a.iter().all(|&(t, b)| {
             (t.saturating_sub(70)..=t.saturating_sub(40)).any(|s| (s % 251) as u8 == b)
         }));
+    }
+
+    #[derive(Default)]
+    struct Recorded {
+        shared: Vec<SharedPacket>,
+        slices: Vec<Vec<u8>>,
+        incoming: VecDeque<Vec<u8>>,
+    }
+
+    struct RecordingLink(Rc<std::cell::RefCell<Recorded>>);
+
+    impl PairLink for RecordingLink {
+        fn poll(&mut self, _now_ms: u64) {}
+        fn state(&self) -> PairState {
+            PairState::Open
+        }
+        fn send(&mut self, bytes: Vec<u8>) {
+            self.0.borrow_mut().slices.push(bytes);
+        }
+        fn send_shared(&mut self, packet: &SharedPacket) {
+            self.0.borrow_mut().shared.push(packet.clone());
+        }
+        fn recv(&mut self) -> Option<Vec<u8>> {
+            self.0.borrow_mut().incoming.pop_front()
+        }
+        fn signal(&mut self, _s: Signal) {}
+        fn take_signal(&mut self) -> Option<Signal> {
+            None
+        }
+        fn close(&mut self) {}
+    }
+
+    #[test]
+    fn shaped_preserves_shared_outgoing_and_owned_incoming_buffers() {
+        let log = Rc::new(std::cell::RefCell::new(Recorded::default()));
+        let shape = Shape {
+            latency_ms: 25,
+            jitter_ms: 0,
+            loss_permille: 0,
+            stall_every_ms: (0, 0),
+            stall_ms: (0, 0),
+            seed: 1,
+        };
+        let mut shaped = Shaped {
+            inner: Box::new(RecordingLink(Rc::clone(&log))),
+            shape,
+            draw: Draw(shape.seed),
+            up: Lane::new(),
+            down: Lane::new(),
+            now: 0,
+        };
+
+        // Outgoing shared packet: forwarded to inner.send_shared without copying.
+        let pkt = SharedPacket::from_slice(b"shared-frames-payload");
+        let pkt_ptr = pkt.as_slice().as_ptr();
+        shaped.poll(10);
+        shaped.send_shared(&pkt);
+        shaped.poll(34);
+        assert!(log.borrow().shared.is_empty());
+        shaped.poll(35);
+        {
+            let r = log.borrow();
+            assert!(r.slices.is_empty(), "must not fall back to copying send");
+            assert_eq!(r.shared.len(), 1);
+            assert_eq!(r.shared[0].as_slice(), b"shared-frames-payload");
+            assert_eq!(r.shared[0].as_slice().as_ptr(), pkt_ptr);
+        }
+
+        // Outgoing slice packet: copied once into SharedPacket, flushed via send_shared.
+        shaped.send_slice(b"ping-bytes");
+        shaped.poll(60);
+        {
+            let r = log.borrow();
+            assert!(r.slices.is_empty());
+            assert_eq!(r.shared.len(), 2);
+            assert_eq!(r.shared[1].as_slice(), b"ping-bytes");
+        }
+
+        // The original owned send API also feeds the shared lane.
+        let owned = b"owned-packet".to_vec();
+        #[cfg(not(target_arch = "wasm32"))]
+        let owned_ptr = owned.as_ptr();
+        shaped.send(owned);
+        shaped.poll(85);
+        assert_eq!(log.borrow().shared[2].as_slice(), b"owned-packet");
+        #[cfg(not(target_arch = "wasm32"))]
+        assert_eq!(log.borrow().shared[2].as_slice().as_ptr(), owned_ptr);
+
+        // Incoming owned Vec<u8>: moved into down lane and out of recv without copying.
+        let incoming = b"incoming-direct-packet".to_vec();
+        let incoming_ptr = incoming.as_ptr();
+        log.borrow_mut().incoming.push_back(incoming);
+        shaped.poll(100);
+        assert!(shaped.recv().is_none());
+        shaped.poll(124);
+        assert!(shaped.recv().is_none());
+        shaped.poll(125);
+        let got = shaped.recv().expect("delayed incoming packet");
+        assert_eq!(got, b"incoming-direct-packet");
+        assert_eq!(got.as_ptr(), incoming_ptr);
+
+        // Dropped packets never invoke the producer closure.
+        let lossy = Shape {
+            loss_permille: 1_000,
+            ..Shape::default()
+        };
+        let mut lane: Lane<Vec<u8>> = Lane::new();
+        let mut draw = Draw(9);
+        let mut built = 0usize;
+        lane.push(&lossy, &mut draw, 0, || {
+            built += 1;
+            vec![1, 2, 3]
+        });
+        assert_eq!(built, 0);
+        assert_eq!(lane.lost, 1);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn mesh_send_frames_shares_one_packet_through_shaped_links() {
+        let info = StartInfo {
+            build: "test-build".into(),
+            rules_hash: "rules".into(),
+            map_hash: "map-0".into(),
+            setup_hash: "setup".into(),
+            seed: 7,
+            slots: (0..3)
+                .map(|i| Slot {
+                    house: i,
+                    kind: SlotKind::Human,
+                })
+                .collect(),
+            params: Params::default().sane(),
+        };
+        let mut ls = Session::new(Config::new(33), info.clone(), 0, 0).expect("slot"); // nocite: our own netcode (a test game)
+        for other in [1u8, 2] {
+            let start = wire::encode(&Envelope {
+                from: other,
+                body: Body::Start(info.clone()),
+            });
+            ls.receive(0, &start);
+        }
+        assert_eq!(ls.phase(), Phase::Running);
+        ls.take_events();
+
+        let logs = Rc::new(std::cell::RefCell::new(BTreeMap::new()));
+        let logs_open = Rc::clone(&logs);
+        let open: OpenPair = Rc::new(move |info: &PairInfo| {
+            let entry = Rc::new(std::cell::RefCell::new(Recorded::default()));
+            logs_open.borrow_mut().insert(info.peer, Rc::clone(&entry));
+            Box::new(RecordingLink(entry)) as Box<dyn PairLink>
+        });
+        let direct = Direct {
+            open: Some(open),
+            shape: Some(Shape {
+                latency_ms: 10,
+                ..Shape::default()
+            }),
+            ..Direct::off()
+        };
+        let mut mesh = Mesh::new(0, &[0, 1, 2], direct);
+        mesh.update(0, &ls);
+
+        let frame_bytes = wire::encode(&Envelope {
+            from: 0,
+            body: Body::Frames(wire::Frames::default()),
+        });
+        mesh.send_frames(&ls, &frame_bytes);
+        mesh.update(10, &ls);
+
+        let map = logs.borrow();
+        let peer1 = map[&1].borrow();
+        let peer2 = map[&2].borrow();
+        let p1 = peer1
+            .shared
+            .iter()
+            .find(|p| p.as_slice() == frame_bytes)
+            .expect("peer 1 got frames");
+        let p2 = peer2
+            .shared
+            .iter()
+            .find(|p| p.as_slice() == frame_bytes)
+            .expect("peer 2 got frames");
+        assert_eq!(p1.as_slice().as_ptr(), p2.as_slice().as_ptr());
+        assert!(peer1.slices.is_empty());
+        assert!(peer2.slices.is_empty());
     }
 }

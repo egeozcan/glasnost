@@ -86,10 +86,10 @@ use glasnost_net::lobby::{
     ToRelay, Value, normalise_code,
 };
 use glasnost_net::wire::{
-    self, Body, Envelope, Frame, Frames, MAGIC as GAME_MAGIC, RELAY, WireError,
+    self, Body, Envelope, Frame, MAGIC as GAME_MAGIC, RELAY, RelayBody, RelayResumes, WireError,
 };
 use glasnost_net::{Field, Params};
-use glasnost_ui::setup::net_period_ms;
+use glasnost_ui::setup::{MAX_SLOTS, net_period_ms};
 use tokio_tungstenite::tungstenite::Bytes;
 
 /// A connection, by the hub's number (also its member id in a room).
@@ -330,6 +330,42 @@ pub fn stats_line(hub: &Hub, delta: &Stats, seconds: u64) -> String {
     )
 }
 
+/// An inline copy of the canonical ASCII code. This keeps connection
+/// lookups allocation-free and preserves the room-code ordering of
+/// simultaneous drop rounds and rejoin timeouts in [`Hub::tick`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct RoomId([u8; CODE_LEN]);
+
+impl RoomId {
+    fn from_code(code: &str) -> Option<Self> {
+        code.as_bytes().try_into().ok().map(Self)
+    }
+}
+
+/// Incoming message bytes for [`Hub::receive_inner`]: borrowed from
+/// [`Hub::receive`] (copied only if actually forwarded) or owned zero-copy
+/// [`Bytes`] from [`Hub::receive_bytes`].
+enum Incoming<'a> {
+    Slice(&'a [u8]),
+    Owned(Bytes),
+}
+
+impl Incoming<'_> {
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Incoming::Slice(b) => b,
+            Incoming::Owned(b) => b.as_ref(),
+        }
+    }
+
+    fn into_bytes(self) -> Bytes {
+        match self {
+            Incoming::Slice(b) => Bytes::copy_from_slice(b),
+            Incoming::Owned(b) => b,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 struct Conn {
     last_heard: u64,
@@ -339,7 +375,7 @@ struct Conn {
     /// The rate bucket, in thousandths of a message.
     tokens: u64,
     refilled: u64,
-    room: Option<String>,
+    room: Option<RoomId>,
     refusals: u32,
     /// The chat bucket, in milliseconds.
     chat_tokens: u64,
@@ -347,6 +383,23 @@ struct Conn {
     /// The signal bucket, in milliseconds (N7).
     signal_tokens: u64,
     signal_refilled: u64,
+}
+
+impl Conn {
+    /// Updates `last_heard` and takes one message's worth from the rate
+    /// bucket in a single connection lookup; returns false when empty.
+    fn mark_heard_and_spend(&mut self, now_ms: u64, rate: u64, cap: u64) -> bool {
+        self.last_heard = self.last_heard.max(now_ms);
+        let ms = now_ms.saturating_sub(self.refilled);
+        self.refilled = self.refilled.max(now_ms);
+        // `rate` a second is `rate` thousandths a millisecond.
+        self.tokens = self.tokens.saturating_add(ms.saturating_mul(rate)).min(cap);
+        if self.tokens < ONE {
+            return false;
+        }
+        self.tokens -= ONE;
+        true
+    }
 }
 
 /// A drop that waits for the peers' answers (N7).
@@ -480,7 +533,7 @@ pub struct Hub {
     limits: Limits,
     entropy: Box<dyn Entropy>,
     conns: BTreeMap<ConnId, Conn>,
-    rooms: BTreeMap<String, Entry>,
+    rooms: BTreeMap<RoomId, Entry>,
     next: ConnId,
     /// The number of the latest ask to serve a rejoin (#490).
     serves: u32,
@@ -510,12 +563,9 @@ fn relay_message(body: Body) -> Vec<u8> {
 /// Whether every readmission marker in `slot`'s frames is one the hub
 /// asked that peer for, in one frame (N5); a new one is recorded as the
 /// rejoin's.
-fn markers_allowed(g: &mut Game, slot: u8, f: &Frames) -> bool {
-    for (i, fr) in f.frames.iter().enumerate() {
-        let Some(target) = fr.resume else {
-            continue;
-        };
-        let n = f.first.saturating_add(i as u32);
+fn markers_allowed(g: &mut Game, slot: u8, first: u32, resumes: &RelayResumes) -> bool {
+    for (i, target) in resumes.iter() {
+        let n = first.saturating_add(i);
         if g.markers
             .iter()
             .any(|m| m.from == slot && m.frame == n && m.slot == target)
@@ -560,6 +610,12 @@ impl Hub {
         }
     }
 
+    /// A room for a loosely typed lobby code, if it exists.
+    fn typed_room(&self, typed: &str) -> Option<RoomId> {
+        let id = RoomId::from_code(&normalise_code(typed)?)?;
+        self.rooms.contains_key(&id).then_some(id)
+    }
+
     /// The limits.
     pub fn limits(&self) -> &Limits {
         &self.limits
@@ -587,24 +643,38 @@ impl Hub {
 
     /// The codes of the rooms, in order.
     pub fn codes(&self) -> Vec<String> {
-        self.rooms.keys().cloned().collect()
+        self.rooms
+            .values()
+            .map(|e| e.room.code().to_owned())
+            .collect()
     }
 
     /// The room `code`.
     pub fn room(&self, code: &str) -> Option<&Room> {
-        self.rooms.get(code).map(|e| &e.room)
+        self.rooms.get(&RoomId::from_code(code)?).map(|e| &e.room)
     }
 
     /// The number of `slot`'s frames forwarded to everyone in room `code`'s
     /// game (what a drop of that slot reports as `kept`).
     pub fn kept(&self, code: &str, slot: u8) -> Option<u32> {
-        let g = self.rooms.get(code)?.game.as_ref()?;
+        let g = self.rooms.get(&RoomId::from_code(code)?)?.game.as_ref()?;
         g.kept.get(usize::from(slot)).copied()
     }
 
     /// Takes what the server should do, oldest first.
     pub fn take_out(&mut self) -> Vec<Out> {
         std::mem::take(&mut self.out)
+    }
+
+    /// Swaps the next batch into an empty dispatch buffer. A kick while
+    /// dispatching can queue more work. The final empty poll leaves the
+    /// larger allocation here for the next event, even after an idle tick.
+    pub(crate) fn drain_out(&mut self, into: &mut Vec<Out>) -> bool {
+        debug_assert!(into.is_empty());
+        if !self.out.is_empty() || into.capacity() > self.out.capacity() {
+            std::mem::swap(&mut self.out, into);
+        }
+        !into.is_empty()
     }
 
     /// A new connection at `now_ms`; `None` at the connection limit (the
@@ -639,19 +709,14 @@ impl Hub {
     /// answer, or a ping of its own). It costs what a message costs, so
     /// a flood of them is closed like one (#495). design: net (#495)
     pub fn heard(&mut self, now_ms: u64, conn: ConnId) {
-        if !self.conns.contains_key(&conn) {
+        let rate = u64::from(self.limits.rate);
+        let cap = u64::from(self.limits.burst) * ONE;
+        let Some(c) = self.conns.get_mut(&conn) else {
             return;
-        }
-        self.mark_heard(now_ms, conn);
-        if !self.spend(now_ms, conn) {
+        };
+        if !c.mark_heard_and_spend(now_ms, rate, cap) {
             self.stats.closed_rate += 1;
             self.close(now_ms, conn, "too many messages");
-        }
-    }
-
-    fn mark_heard(&mut self, now_ms: u64, conn: ConnId) {
-        if let Some(c) = self.conns.get_mut(&conn) {
-            c.last_heard = c.last_heard.max(now_ms);
         }
     }
 
@@ -717,14 +782,14 @@ impl Hub {
         let Some(c) = self.conns.remove(&conn) else {
             return;
         };
-        if let Some(code) = c.room {
-            self.leave_room(now_ms, conn, &code);
+        if let Some(room) = c.room {
+            self.leave_room(now_ms, conn, room);
         }
     }
 
-    /// `conn` leaves room `code`: a drop when its game has begun.
-    fn leave_room(&mut self, now_ms: u64, conn: ConnId, code: &str) {
-        let Some(e) = self.rooms.get_mut(code) else {
+    /// `conn` leaves `room`: a drop when its game has begun.
+    fn leave_room(&mut self, now_ms: u64, conn: ConnId, room: RoomId) {
+        let Some(e) = self.rooms.get_mut(&room) else {
             return;
         };
         if let Some(g) = e.game.as_mut() {
@@ -808,7 +873,7 @@ impl Hub {
             let empty = g.live().next().is_none();
             if empty {
                 closes.extend(g.catching().map(|c| (c, "everyone else left the game")));
-                self.rooms.remove(code);
+                self.rooms.remove(&room);
             }
             for (t, b) in sends {
                 self.send(now_ms, t, b);
@@ -817,21 +882,21 @@ impl Hub {
                 self.close(now_ms, c, why);
             }
             if !empty {
-                self.finish_rounds(now_ms, code, false);
+                self.finish_rounds(now_ms, room, false);
             }
             return;
         }
         e.room.leave(conn);
         if e.room.is_empty() {
-            self.rooms.remove(code);
+            self.rooms.remove(&room);
         } else {
-            self.broadcast(now_ms, code);
+            self.broadcast(now_ms, room);
         }
     }
 
-    /// Sends every member of room `code` its view.
-    fn broadcast(&mut self, now_ms: u64, code: &str) {
-        let Some(e) = self.rooms.get(code) else {
+    /// Sends every member of `room` its view.
+    fn broadcast(&mut self, now_ms: u64, room: RoomId) {
+        let Some(e) = self.rooms.get(&room) else {
             return;
         };
         let views: Vec<(ConnId, FromRelay)> = e
@@ -856,25 +921,6 @@ impl Hub {
         }
     }
 
-    /// Takes one message's worth from `conn`'s rate bucket; false when it
-    /// is empty.
-    fn spend(&mut self, now_ms: u64, conn: ConnId) -> bool {
-        let rate = u64::from(self.limits.rate);
-        let cap = u64::from(self.limits.burst) * ONE;
-        let Some(c) = self.conns.get_mut(&conn) else {
-            return false;
-        };
-        let ms = now_ms.saturating_sub(c.refilled);
-        c.refilled = c.refilled.max(now_ms);
-        // `rate` a second is `rate` thousandths a millisecond.
-        c.tokens = c.tokens.saturating_add(ms.saturating_mul(rate)).min(cap);
-        if c.tokens < ONE {
-            return false;
-        }
-        c.tokens -= ONE;
-        true
-    }
-
     /// Takes one chat line's worth from `conn`'s chat bucket; false when it
     /// is too low.
     fn spend_chat(&mut self, now_ms: u64, conn: ConnId) -> bool {
@@ -896,8 +942,8 @@ impl Hub {
     /// A chat line from `conn`: to every member of its room, the sender
     /// too, before or during the game. Lines too fast are refused without
     /// counting against the refusal limit.
-    fn on_chat(&mut self, now_ms: u64, conn: ConnId, text: &str) {
-        let Some(code) = self.room_of(conn) else {
+    fn on_chat(&mut self, now_ms: u64, conn: ConnId, room: Option<RoomId>, text: &str) {
+        let Some(room) = room else {
             return self.refuse(now_ms, conn, Refusal::NotInRoom);
         };
         let Some(text) = lobby::clean_chat(text) else {
@@ -907,7 +953,7 @@ impl Hub {
             self.stats.chats_too_fast += 1;
             return self.send_lobby(now_ms, conn, &FromRelay::Refused(Refusal::ChatTooFast));
         }
-        let Some(e) = self.rooms.get(&code) else {
+        let Some(e) = self.rooms.get(&room) else {
             return;
         };
         let line = FromRelay::Chat(ChatLine {
@@ -917,7 +963,7 @@ impl Hub {
             text,
         });
         let to: Vec<ConnId> = e.room.members().collect();
-        let bytes = lobby::wire::encode(&line);
+        let bytes = Bytes::from(lobby::wire::encode(&line));
         self.stats.chats += 1;
         for t in to {
             self.send(now_ms, t, bytes.clone());
@@ -926,25 +972,45 @@ impl Hub {
 
     /// Bytes from `conn` at `now_ms`: one WebSocket message.
     pub fn receive(&mut self, now_ms: u64, conn: ConnId, bytes: &[u8]) {
-        if !self.conns.contains_key(&conn) {
-            return;
-        }
-        self.stats.messages_in += 1;
-        self.stats.bytes_in += bytes.len() as u64;
-        self.mark_heard(now_ms, conn);
-        if !self.spend(now_ms, conn) {
+        self.receive_inner(now_ms, conn, Incoming::Slice(bytes));
+    }
+
+    /// Owned WebSocket message bytes from `conn` at `now_ms`, forwarded
+    /// zero-copy to every recipient.
+    pub fn receive_bytes(&mut self, now_ms: u64, conn: ConnId, bytes: Bytes) {
+        self.receive_inner(now_ms, conn, Incoming::Owned(bytes));
+    }
+
+    fn receive_inner(&mut self, now_ms: u64, conn: ConnId, bytes: Incoming<'_>) {
+        let rate = u64::from(self.limits.rate);
+        let cap = u64::from(self.limits.burst) * ONE;
+        let len = bytes.as_slice().len();
+        let (spent, room) = {
+            let Some(c) = self.conns.get_mut(&conn) else {
+                return;
+            };
+            self.stats.messages_in += 1;
+            self.stats.bytes_in += len as u64;
+            if c.mark_heard_and_spend(now_ms, rate, cap) {
+                (true, c.room)
+            } else {
+                (false, None)
+            }
+        };
+        if !spent {
             self.stats.closed_rate += 1;
             self.close(now_ms, conn, "too many messages");
             return;
         }
-        if bytes.len() > self.limits.max_message {
+        if len > self.limits.max_message {
             self.stats.closed_size += 1;
             self.close(now_ms, conn, "message too large");
             return;
         }
-        if lobby::wire::is_lobby(bytes) {
-            match lobby::wire::decode::<ToRelay>(bytes) {
-                Ok(msg) => self.on_lobby(now_ms, conn, msg),
+        let raw = bytes.as_slice();
+        if lobby::wire::is_lobby(raw) {
+            match lobby::wire::decode::<ToRelay>(raw) {
+                Ok(msg) => self.on_lobby(now_ms, conn, room, msg),
                 Err(lobby::wire::Error::Version(_)) => {
                     self.send_lobby(
                         now_ms,
@@ -959,17 +1025,17 @@ impl Hub {
                     self.close(now_ms, conn, &format!("unreadable lobby message: {e}"));
                 }
             }
-        } else if bytes.get(..2) == Some(&GAME_MAGIC[..]) {
-            self.on_game(now_ms, conn, bytes);
+        } else if raw.get(..2) == Some(&GAME_MAGIC[..]) {
+            self.on_game(now_ms, conn, room, bytes);
         } else {
             self.stats.closed_unreadable += 1;
             self.close(now_ms, conn, "not a Glasnost message");
         }
     }
 
-    fn on_game(&mut self, now_ms: u64, conn: ConnId, bytes: &[u8]) {
-        let env = match wire::decode(bytes) {
-            Ok(env) => env,
+    fn on_game(&mut self, now_ms: u64, conn: ConnId, room: Option<RoomId>, bytes: Incoming<'_>) {
+        let msg = match wire::inspect_for_relay(bytes.as_slice()) {
+            Ok(msg) => msg,
             Err(WireError::Version { .. }) => {
                 self.stats.closed_unreadable += 1;
                 self.close(now_ms, conn, "another protocol version");
@@ -981,105 +1047,100 @@ impl Hub {
                 return;
             }
         };
-        let code = self.room_of(conn);
-        let Some(game) = code
-            .as_deref()
-            .and_then(|code| self.rooms.get_mut(code)?.game.as_mut())
-        else {
+        let Some(room) = room else {
+            self.stats.outside_game += 1;
+            return;
+        };
+        let Some(game) = self.rooms.get_mut(&room).and_then(|e| e.game.as_mut()) else {
             self.stats.outside_game += 1;
             return;
         };
         if let Some(r) = game.rejoin.as_ref().filter(|r| r.conn == Some(conn)) {
             // The rejoining peer's acknowledgements, for the serving peer
             // only; it makes no frame before it is readmitted.
-            if env.from != r.slot {
+            if msg.from != r.slot {
                 self.stats.forged_senders += 1;
                 return;
             }
             // Frames from it would be kept by the serving peer for after the
             // readmission, unseen by every other peer (#485): only its
             // acknowledgements go. design: net (#485)
-            if !matches!(&env.body, Body::Frames(f) if f.frames.is_empty()) {
+            if !matches!(msg.body, RelayBody::Frames { frame_count: 0, .. }) {
                 self.stats.forged_rejoins += 1;
                 return;
             }
             let to = r.donor_conn;
             self.stats.forwarded += 1;
-            self.send(now_ms, to, bytes.to_vec());
+            self.send(now_ms, to, bytes.into_bytes());
             return;
         }
         let Some(slot) = game.slot_of(conn) else {
             self.stats.outside_game += 1;
             return;
         };
-        if env.from != slot {
+        if msg.from != slot {
             self.stats.forged_senders += 1;
             return;
         }
-        match &env.body {
-            Body::Dropped { .. } => {
+        match msg.body {
+            RelayBody::Dropped | RelayBody::Closing => {
                 self.stats.forged_drops += 1;
                 return;
             }
-            Body::Serve { .. } | Body::Resume { .. } => {
+            RelayBody::Serve | RelayBody::Resume => {
                 self.stats.forged_rejoins += 1;
                 return;
             }
-            Body::Closing { .. } => {
-                self.stats.forged_drops += 1;
-                return;
-            }
-            Body::Held {
+            RelayBody::Held {
                 slot: of,
                 first,
                 frames,
                 last,
             } => {
                 let cap = glasnost_net::session::lead(&game.started.begin.params);
-                let taken = game
-                    .rounds
-                    .iter_mut()
-                    .find(|r| r.slot == *of)
-                    .and_then(|r| {
-                        let n = r.waiting.get_mut(&slot)?;
-                        let at = r.forwarded.saturating_add(*n);
-                        let ok = *first == at
-                            && n.saturating_add(frames.len() as u32) <= cap
-                            && frames.iter().all(|f| f.resume.is_none());
-                        if !ok {
-                            // That answer ends here.
-                            r.waiting.remove(&slot);
-                            return Some(false);
+                let taken = game.rounds.iter_mut().find(|r| r.slot == of).and_then(|r| {
+                    let n = r.waiting.get_mut(&slot)?;
+                    let at = r.forwarded.saturating_add(*n);
+                    let len = frames.len() as u32;
+                    let ok = first == at
+                        && n.saturating_add(len) <= cap
+                        && frames.iter().all(|f| f.resume.is_none());
+                    if !ok {
+                        // That answer ends here.
+                        r.waiting.remove(&slot);
+                        return Some(false);
+                    }
+                    for (i, f) in frames.into_iter().enumerate() {
+                        let k = (*n as usize) + i;
+                        if k == r.merged.len() {
+                            r.merged.push(f);
                         }
-                        for (i, f) in frames.iter().enumerate() {
-                            let k = (*n as usize) + i;
-                            if k == r.merged.len() {
-                                r.merged.push(f.clone());
-                            }
-                        }
-                        *n = n.saturating_add(frames.len() as u32);
-                        if *last {
-                            r.waiting.remove(&slot);
-                        }
-                        Some(true)
-                    });
+                    }
+                    *n = n.saturating_add(len);
+                    if last {
+                        r.waiting.remove(&slot);
+                    }
+                    Some(true)
+                });
                 match taken {
                     Some(true) => self.stats.held_parts += 1,
                     _ => self.stats.held_refused += 1,
                 }
-                if let Some(code) = code {
-                    self.finish_rounds(now_ms, &code, false);
-                }
+                self.finish_rounds(now_ms, room, false);
                 return;
             }
-            Body::Frames(f) => {
-                if !markers_allowed(game, slot, f) {
+            RelayBody::Frames {
+                ran,
+                first,
+                frame_count,
+                resumes,
+            } => {
+                if !markers_allowed(game, slot, first, &resumes) {
                     self.stats.forged_rejoins += 1;
                     self.close(now_ms, conn, "a readmission marker nobody asked for");
                     return;
                 }
-                game.markers
-                    .retain(|m| m.from != slot || m.frame >= f.first);
+                game.markers.retain(|m| m.from != slot || m.frame >= first);
                 // With no other live person, every frame of the slot is
                 // held by everyone, so a gap counts too: a lone peer sends
                 // none of the frames nobody needs (its first is its next
@@ -1094,8 +1155,8 @@ impl Hub {
                 // (#459).
                 let alone = game.live().all(|(s, _)| s == slot);
                 let k = &mut game.kept[usize::from(slot)];
-                if f.first <= *k || alone {
-                    *k = (*k).max(f.first.saturating_add(f.frames.len() as u32));
+                if first <= *k || alone {
+                    *k = (*k).max(first.saturating_add(frame_count as u32));
                 }
                 // A forged `ran` must not mark dropped slots surrendered
                 // early (#459). A peer has run no tick it lacks its own
@@ -1112,39 +1173,49 @@ impl Hub {
                     .filter(|&(s, _)| s != slot)
                     .map(|(s, _)| game.kept[usize::from(s)].saturating_add(slack))
                     .fold(game.kept[usize::from(slot)], u32::min);
-                game.max_ran = game.max_ran.max(f.ran.min(ran_cap));
+                game.max_ran = game.max_ran.max(ran.min(ran_cap));
                 // design: net (#487)
                 if let Some(r) = game.rejoin.as_mut().filter(|r| r.donor == slot) {
-                    r.donor_ran = r.donor_ran.max(f.ran);
+                    r.donor_ran = r.donor_ran.max(ran);
                 }
             }
-            Body::Start(_) => {}
+            RelayBody::Start => {}
         }
-        let to: Vec<ConnId> = game
+        // A live sender occupies one of the lobby's MAX_SLOTS rows.
+        // At most MAX_SLOTS - 1 other live peers and one rejoining
+        // connection receive the packet, in that order.
+        let mut recipients = [0; MAX_SLOTS];
+        let mut count = 0;
+        for to in game
             .live()
-            .filter(|&(s, _)| s != slot)
-            .map(|(_, c)| c)
+            .filter_map(|(s, c)| (s != slot).then_some(c))
             .chain(game.catching())
-            .collect();
+        {
+            recipients[count] = to;
+            count += 1;
+        }
         // With no rejoin under way a forward changes nothing after it.
         // design: perf (#566)
         let rejoining = game.rejoin.is_some();
         self.stats.forwarded += 1;
-        // One copy, shared by every recipient. design: perf (#566)
-        let shared = Bytes::copy_from_slice(bytes);
-        for t in to {
-            self.send(now_ms, t, shared.clone());
+        if let Some((&last, rest)) = recipients[..count].split_last() {
+            // Zero-copy on receive_bytes, one shared copy on receive.
+            let shared = bytes.into_bytes();
+            for &to in rest {
+                self.send(now_ms, to, shared.clone());
+            }
+            self.send(now_ms, last, shared);
         }
-        if rejoining && let Some(code) = code {
-            self.after_forward(now_ms, &code);
+        if rejoining {
+            self.after_forward(now_ms, room);
         }
     }
 
-    /// After a forward in room `code`'s game: a readmission marker now
-    /// held by everyone takes effect, and a rejoin whose house has
-    /// surrendered meanwhile ends.
-    fn after_forward(&mut self, now_ms: u64, code: &str) {
-        let Some(g) = self.rooms.get_mut(code).and_then(|e| e.game.as_mut()) else {
+    /// After a forward in `room`'s game: a readmission marker now held by
+    /// everyone takes effect, and a rejoin whose house has surrendered
+    /// meanwhile ends.
+    fn after_forward(&mut self, now_ms: u64, room: RoomId) {
+        let Some(g) = self.rooms.get_mut(&room).and_then(|e| e.game.as_mut()) else {
             return;
         };
         let Some(r) = g.rejoin.clone() else {
@@ -1214,12 +1285,7 @@ impl Hub {
         }
     }
 
-    fn room_of(&self, conn: ConnId) -> Option<String> {
-        self.conns.get(&conn).and_then(|c| c.room.clone())
-    }
-
-    fn on_lobby(&mut self, now_ms: u64, conn: ConnId, msg: ToRelay) {
-        let in_room = self.room_of(conn);
+    fn on_lobby(&mut self, now_ms: u64, conn: ConnId, in_room: Option<RoomId>, msg: ToRelay) {
         match &msg {
             ToRelay::Create { .. } => {
                 if in_room.is_some() {
@@ -1228,21 +1294,21 @@ impl Hub {
                 if self.rooms.len() >= self.limits.max_rooms {
                     return self.refuse(now_ms, conn, Refusal::TooManyRooms);
                 }
-                let Some(code) = self.fresh_code() else {
+                let Some((id, code)) = self.fresh_code() else {
                     return self.refuse(now_ms, conn, Refusal::TooManyRooms);
                 };
-                match Room::create(code.clone(), conn, &msg) {
+                match Room::create(code, conn, &msg) {
                     Ok(room) => {
-                        self.rooms.insert(code.clone(), Entry { room, game: None });
-                        self.enter(conn, &code);
-                        self.broadcast(now_ms, &code);
+                        self.rooms.insert(id, Entry { room, game: None });
+                        self.enter(conn, id);
+                        self.broadcast(now_ms, id);
                     }
                     Err(r) => self.refuse(now_ms, conn, r),
                 }
             }
-            ToRelay::Peek { code } => match normalise_code(code).and_then(|c| self.rooms.get(&c)) {
-                Some(e) => {
-                    let info = FromRelay::Info(e.room.info());
+            ToRelay::Peek { code } => match normalise_code(code).and_then(|c| self.room(&c)) {
+                Some(room) => {
+                    let info = FromRelay::Info(room.info());
                     self.send_lobby(now_ms, conn, &info);
                 }
                 None => self.refuse(now_ms, conn, Refusal::NoRoom),
@@ -1251,62 +1317,62 @@ impl Hub {
                 if in_room.is_some() {
                     return self.refuse(now_ms, conn, Refusal::InRoom);
                 }
-                let Some(code) = normalise_code(code).filter(|c| self.rooms.contains_key(c)) else {
+                let Some(id) = self.typed_room(code) else {
                     return self.refuse(now_ms, conn, Refusal::NoRoom);
                 };
-                let e = self.rooms.get_mut(&code).expect("the room exists");
+                let e = self.rooms.get_mut(&id).expect("the room exists");
                 match e.room.join(conn, &msg) {
                     Ok(_) => {
-                        self.enter(conn, &code);
-                        self.broadcast(now_ms, &code);
+                        self.enter(conn, id);
+                        self.broadcast(now_ms, id);
                     }
                     Err(r) => self.refuse(now_ms, conn, r),
                 }
             }
             ToRelay::Leave => {
-                let Some(code) = in_room else {
+                let Some(id) = in_room else {
                     return self.refuse(now_ms, conn, Refusal::NotInRoom);
                 };
                 if let Some(c) = self.conns.get_mut(&conn) {
                     c.room = None;
                     c.idle_since = Some(now_ms);
                 }
-                self.leave_room(now_ms, conn, &code);
+                self.leave_room(now_ms, conn, id);
             }
             ToRelay::Edit(edit) => {
-                let Some(code) = in_room else {
+                let Some(id) = in_room else {
                     return self.refuse(now_ms, conn, Refusal::NotInRoom);
                 };
-                let e = self.rooms.get_mut(&code).expect("the room exists");
+                let e = self.rooms.get_mut(&id).expect("the room exists");
                 match e.room.edit(conn, edit) {
-                    Ok(()) => self.broadcast(now_ms, &code),
+                    Ok(()) => self.broadcast(now_ms, id),
                     Err(r) => self.refuse(now_ms, conn, r),
                 }
             }
             ToRelay::Ready { ready, map_hash } => {
-                let Some(code) = in_room else {
+                let Some(id) = in_room else {
                     return self.refuse(now_ms, conn, Refusal::NotInRoom);
                 };
-                let e = self.rooms.get_mut(&code).expect("the room exists");
+                let e = self.rooms.get_mut(&id).expect("the room exists");
                 match e.room.set_ready(conn, *ready, map_hash) {
-                    Ok(()) => self.broadcast(now_ms, &code),
+                    Ok(()) => self.broadcast(now_ms, id),
                     Err(r) => self.refuse(now_ms, conn, r),
                 }
             }
-            ToRelay::Chat { text } => self.on_chat(now_ms, conn, text),
+            ToRelay::Chat { text } => self.on_chat(now_ms, conn, in_room, text),
             ToRelay::Start => {
-                let Some(code) = in_room else {
+                let Some(id) = in_room else {
                     return self.refuse(now_ms, conn, Refusal::NotInRoom);
                 };
                 let mut seed = [0u8; 4];
                 self.entropy.fill(&mut seed);
                 let mut params = self.limits.params;
-                let e = self.rooms.get_mut(&code).expect("the room exists");
+                let e = self.rooms.get_mut(&id).expect("the room exists");
                 let period = net_period_ms(e.room.setup().game_speed()).max(1) as u64;
                 params.grace_ticks =
                     (self.limits.grace_ms / period).min(u64::from(u32::MAX)) as u32;
                 match e.room.start(conn, u32::from_le_bytes(seed), params) {
-                    Ok(started) => self.begin(now_ms, &code, started),
+                    Ok(started) => self.begin(now_ms, id, started),
                     Err(r) => self.refuse(now_ms, conn, r),
                 }
             }
@@ -1320,15 +1386,15 @@ impl Hub {
                 if in_room.is_some() {
                     return self.refuse(now_ms, conn, Refusal::InRoom);
                 }
-                let Some(code) = normalise_code(code).filter(|c| self.rooms.contains_key(c)) else {
+                let Some(id) = self.typed_room(code) else {
                     return self.refuse(now_ms, conn, Refusal::NoRoom);
                 };
-                self.rejoin(now_ms, conn, &code, *slot, ticket, build, rules_hash);
+                self.rejoin(now_ms, conn, id, *slot, ticket, build, rules_hash);
             }
             ToRelay::Snapshot(part) => self.on_snapshot(now_ms, conn, in_room, part),
             ToRelay::CaughtUp => {
                 let Some(g) = in_room
-                    .and_then(|c| self.rooms.get_mut(&c))
+                    .and_then(|id| self.rooms.get_mut(&id))
                     .and_then(|e| e.game.as_mut())
                 else {
                     return;
@@ -1348,26 +1414,26 @@ impl Hub {
                 to,
                 attempt,
                 signal,
-            } => self.on_signal(now_ms, conn, *to, *attempt, signal),
+            } => self.on_signal(now_ms, conn, in_room, *to, *attempt, signal),
             ToRelay::Ping { stamp } => {
                 self.send_lobby(now_ms, conn, &FromRelay::Pong { stamp: *stamp })
             }
         }
     }
 
-    /// A rejoin of `slot` in room `code` by `conn` with `ticket`.
+    /// A rejoin of `slot` in `room` by `conn` with `ticket`.
     #[allow(clippy::too_many_arguments)]
     fn rejoin(
         &mut self,
         now_ms: u64,
         conn: ConnId,
-        code: &str,
+        room: RoomId,
         slot: u8,
         ticket: &Ticket,
         build: &str,
         rules_hash: &str,
     ) {
-        let Some(g) = self.rooms.get(code).and_then(|e| e.game.as_ref()) else {
+        let Some(g) = self.rooms.get(&room).and_then(|e| e.game.as_ref()) else {
             return self.refuse(now_ms, conn, Refusal::NoGame);
         };
         if !g.human(slot) || g.tickets[usize::from(slot)] != *ticket {
@@ -1401,7 +1467,7 @@ impl Hub {
         }
         // The room may be gone (nobody else was left) or a readmission may
         // still be on its way for the connection just replaced.
-        let Some(e) = self.rooms.get_mut(code) else {
+        let Some(e) = self.rooms.get_mut(&room) else {
             return self.refuse(now_ms, conn, Refusal::NoGame);
         };
         let Some(g) = e.game.as_mut() else {
@@ -1439,7 +1505,7 @@ impl Hub {
         });
         let _ = e.room.rejoin(conn, row, &name);
         self.stats.rejoins += 1;
-        self.enter(conn, code);
+        self.enter(conn, room);
         self.send_lobby(now_ms, conn, &FromRelay::Rejoined(begin));
         // The ask's number goes just before the ask, on the same queue.
         self.send_lobby(now_ms, donor_conn, &FromRelay::Serving { slot, serve });
@@ -1453,10 +1519,10 @@ impl Hub {
     /// A part of the game from the serving peer of its room's rejoin: on to
     /// the rejoining connection. A part from anyone else, or after the
     /// rejoin ended, is dropped.
-    fn on_snapshot(&mut self, now_ms: u64, conn: ConnId, code: Option<String>, part: &Part) {
+    fn on_snapshot(&mut self, now_ms: u64, conn: ConnId, room: Option<RoomId>, part: &Part) {
         let max = self.limits.max_snapshot;
-        let Some(g) = code
-            .and_then(|c| self.rooms.get_mut(&c))
+        let Some(g) = room
+            .and_then(|id| self.rooms.get_mut(&id))
             .and_then(|e| e.game.as_mut())
         else {
             return;
@@ -1496,10 +1562,17 @@ impl Hub {
 
     /// A WebRTC signal from `conn` for slot `to` of its game (N7): passed
     /// on between live persons only, at the signal rate.
-    fn on_signal(&mut self, now_ms: u64, conn: ConnId, to: u8, attempt: u32, signal: &Signal) {
-        let target = self
-            .room_of(conn)
-            .and_then(|c| self.rooms.get(&c))
+    fn on_signal(
+        &mut self,
+        now_ms: u64,
+        conn: ConnId,
+        room: Option<RoomId>,
+        to: u8,
+        attempt: u32,
+        signal: &Signal,
+    ) {
+        let target = room
+            .and_then(|id| self.rooms.get(&id))
             .and_then(|e| e.game.as_ref())
             .and_then(|g| {
                 let from = g.slot_of(conn)?;
@@ -1514,9 +1587,8 @@ impl Hub {
             self.stats.signals_dropped += 1;
             return;
         }
-        if let Some(g) = self
-            .room_of(conn)
-            .and_then(|c| self.rooms.get_mut(&c))
+        if let Some(g) = room
+            .and_then(|id| self.rooms.get_mut(&id))
             .and_then(|e| e.game.as_mut())
         {
             g.signalled.insert((from.min(to), from.max(to)));
@@ -1551,12 +1623,12 @@ impl Hub {
         true
     }
 
-    /// Ends the rounds of room `code`'s game that every asked peer has
+    /// Ends the rounds of `room`'s game that every asked peer has
     /// answered, and with `late` those past their deadline (N7): the frames
     /// put together go to every live peer and the rejoining one, then the
     /// drop counting them; a peer that did not answer in time is closed.
-    fn finish_rounds(&mut self, now_ms: u64, code: &str, late: bool) {
-        let Some(g) = self.rooms.get_mut(code).and_then(|e| e.game.as_mut()) else {
+    fn finish_rounds(&mut self, now_ms: u64, room: RoomId, late: bool) {
+        let Some(g) = self.rooms.get_mut(&room).and_then(|e| e.game.as_mut()) else {
             return;
         };
         let mut sends = Vec::new();
@@ -1599,14 +1671,14 @@ impl Hub {
         }
     }
 
-    fn enter(&mut self, conn: ConnId, code: &str) {
+    fn enter(&mut self, conn: ConnId, room: RoomId) {
         if let Some(c) = self.conns.get_mut(&conn) {
-            c.room = Some(code.to_owned());
+            c.room = Some(room);
             c.idle_since = None;
         }
     }
 
-    fn begin(&mut self, now_ms: u64, code: &str, started: Started) {
+    fn begin(&mut self, now_ms: u64, room: RoomId, started: Started) {
         let slots = started.begin.slots.len();
         let mut tickets = vec![[0u8; 16]; slots];
         for &(_, slot) in &started.persons {
@@ -1636,7 +1708,7 @@ impl Hub {
                 Some((m, b))
             })
             .collect();
-        if let Some(e) = self.rooms.get_mut(code) {
+        if let Some(e) = self.rooms.get_mut(&room) {
             e.game = Some(game);
         }
         for (m, b) in begins {
@@ -1646,17 +1718,18 @@ impl Hub {
 
     /// The slot whose rejoin room `code`'s game is serving, if any.
     pub fn rejoining(&self, code: &str) -> Option<u8> {
-        let g = self.rooms.get(code)?.game.as_ref()?;
+        let g = self.rooms.get(&RoomId::from_code(code)?)?.game.as_ref()?;
         g.rejoin.as_ref().map(|r| r.slot)
     }
 
-    fn fresh_code(&mut self) -> Option<String> {
+    fn fresh_code(&mut self) -> Option<(RoomId, String)> {
         for _ in 0..CODE_TRIES {
             let mut b = [0u8; CODE_LEN];
             self.entropy.fill(&mut b);
             let code = lobby::code_from_bytes(&b);
-            if !self.rooms.contains_key(&code) {
-                return Some(code);
+            let id = RoomId::from_code(&code).expect("a fixed-length ASCII room code");
+            if !self.rooms.contains_key(&id) {
+                return Some((id, code));
             }
         }
         None
@@ -1694,7 +1767,7 @@ impl Hub {
                 self.out.push(Out::Keepalive { to: id });
             }
         }
-        let late: Vec<String> = self
+        let late: Vec<RoomId> = self
             .rooms
             .iter()
             .filter(|(_, e)| {
@@ -1702,10 +1775,10 @@ impl Hub {
                     .as_ref()
                     .is_some_and(|g| g.rounds.iter().any(|r| now_ms >= r.deadline))
             })
-            .map(|(c, _)| c.clone())
+            .map(|(&id, _)| id)
             .collect();
-        for code in late {
-            self.finish_rounds(now_ms, &code, true);
+        for room in late {
+            self.finish_rounds(now_ms, room, true);
         }
         // A rejoin not caught up by its deadline is cancelled, but only
         // while another person's slot is away and could rejoin in its
@@ -1729,6 +1802,374 @@ impl Hub {
             .collect();
         for c in stalled {
             self.close(now_ms, c, "rejoin timed out");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use glasnost_net::lobby::{MapChoice, Offered};
+    use glasnost_net::wire::Frames;
+    use glasnost_ui::setup::{Setup, Slot, SlotKind};
+
+    struct Seed(u64);
+    impl Entropy for Seed {
+        fn fill(&mut self, buf: &mut [u8]) {
+            for b in buf {
+                self.0 ^= self.0 << 13;
+                self.0 ^= self.0 >> 7;
+                self.0 ^= self.0 << 17;
+                *b = (self.0 >> 24) as u8;
+            }
+        }
+    }
+
+    fn start_game(h: &mut Hub, persons: usize) -> Vec<ConnId> {
+        let mut slots = [Slot::closed(); MAX_SLOTS];
+        for (i, s) in slots.iter_mut().take(persons).enumerate() {
+            s.kind = SlotKind::Human;
+            s.colour = Some(i as u8);
+        }
+        let create = lobby::wire::encode(&ToRelay::Create {
+            name: "Host".into(),
+            build: "b1".into(),
+            rules_hash: "r1".into(),
+            offered: Offered {
+                countries: 2,
+                credits: (1000, 5000),
+                units: (1, 9),
+            },
+            map: MapChoice {
+                hash: "m4".into(),
+                label: "m4".into(),
+                starts: persons as u32,
+            },
+            setup: Setup {
+                map: 0,
+                slots,
+                credits: 2000,
+                units: 3,
+                flags: [false, true, true, true, true],
+                speed: 2,
+                fixes: false,
+            },
+        });
+        let host = h.connect(0).unwrap();
+        let before = h.codes();
+        h.receive(0, host, &create);
+        let code = h
+            .codes()
+            .into_iter()
+            .find(|c| !before.contains(c))
+            .expect("room");
+        let mut conns = vec![host];
+        for i in 1..persons {
+            let c = h.connect(0).unwrap();
+            let j = lobby::wire::encode(&ToRelay::Join {
+                code: code.clone(),
+                name: format!("P{i}"),
+                build: "b1".into(),
+                rules_hash: "r1".into(),
+                map_hash: "m4".into(),
+            });
+            h.receive(0, c, &j);
+            conns.push(c);
+        }
+        let rdy = lobby::wire::encode(&ToRelay::Ready {
+            ready: true,
+            map_hash: "m4".into(),
+        });
+        for &c in &conns[1..] {
+            h.receive(0, c, &rdy);
+        }
+        h.receive(0, host, &lobby::wire::encode(&ToRelay::Start));
+        let outs = h.take_out();
+        let mut by_slot = vec![0; persons];
+        for o in outs {
+            if let Out::Send { to, bytes } = o
+                && lobby::wire::is_lobby(&bytes)
+                && let Ok(FromRelay::Begin(b)) = lobby::wire::decode(&bytes)
+            {
+                by_slot[usize::from(b.you)] = to;
+            }
+        }
+        assert!(by_slot.iter().all(|&id| id != 0), "every slot has begun");
+        by_slot
+    }
+
+    #[test]
+    fn simultaneous_drop_rounds_finish_in_code_order() {
+        // Create room 22222222 first, then 11111111. The original code
+        // index processed simultaneous deadlines in ascending code order.
+        struct Descending(u8);
+        impl Entropy for Descending {
+            fn fill(&mut self, buf: &mut [u8]) {
+                buf.fill(self.0);
+                if buf.len() == CODE_LEN {
+                    self.0 -= 1;
+                }
+            }
+        }
+        let limits = Limits {
+            answer_ms: 10,
+            ..Limits::default()
+        };
+        let mut h = Hub::new(limits, Box::new(Descending(2)));
+        let first = start_game(&mut h, 3);
+        let second = start_game(&mut h, 3);
+        assert_eq!(h.codes(), ["11111111", "22222222"]);
+        for room in [&first, &second] {
+            h.receive(
+                1,
+                room[0],
+                &lobby::wire::encode(&ToRelay::Signal {
+                    to: 1,
+                    attempt: 1,
+                    signal: Signal::Offer("v=0".into()),
+                }),
+            );
+            h.closed(2, room[0]);
+        }
+        assert_eq!(h.stats().rounds, 2);
+        h.take_out();
+        h.tick(2 + limits.answer_ms);
+        let closed: Vec<_> = h
+            .take_out()
+            .into_iter()
+            .filter_map(|out| match out {
+                Out::Close { to, .. } => Some(to),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(closed, [second[1], first[1]]);
+    }
+
+    #[test]
+    fn dispatch_reuses_storage_and_drains_drops_after_the_forward() {
+        let mut h = Hub::new(Limits::default(), Box::new(Seed(1)));
+        let conns = start_game(&mut h, MAX_SLOTS);
+        let payload = Bytes::from(wire::encode(&Envelope {
+            from: 0,
+            body: Body::Frames(populated_frames(0, 1000, MAX_SLOTS as u8)),
+        }));
+        let mut outs = Vec::new();
+        h.receive_bytes(1, conns[0], payload.clone());
+        let storage = h.out.as_ptr();
+        assert!(h.drain_out(&mut outs));
+        assert_eq!(outs.len(), MAX_SLOTS - 1);
+        for (out, &peer) in outs.drain(..).zip(&conns[1..]) {
+            assert_eq!(
+                out,
+                Out::Send {
+                    to: peer,
+                    bytes: payload.clone()
+                }
+            );
+        }
+        assert!(!h.drain_out(&mut outs));
+        assert_eq!(h.out.as_ptr(), storage);
+        assert!(!h.drain_out(&mut outs), "an idle event");
+        h.receive_bytes(2, conns[0], payload.clone());
+        assert_eq!(h.out.as_ptr(), storage);
+        assert!(h.drain_out(&mut outs));
+        assert_eq!(outs.len(), MAX_SLOTS - 1);
+        for (out, &peer) in outs.drain(..).zip(&conns[1..]) {
+            if peer == conns[1] {
+                h.kick(2, peer, "too slow");
+            }
+            assert_eq!(
+                out,
+                Out::Send {
+                    to: peer,
+                    bytes: payload.clone()
+                }
+            );
+        }
+        assert!(h.drain_out(&mut outs));
+        // Closing notice to the kicked peer, then one drop per survivor
+        // in slot order, then its socket close.
+        let mut follow_up = outs.drain(..);
+        assert!(matches!(follow_up.next(), Some(Out::Send {to, ..}) if to == conns[1]));
+        let dropped = Bytes::from(relay_message(Body::Dropped { slot: 1, kept: 0 }));
+        for &peer in conns.iter().filter(|&&c| c != conns[1]) {
+            assert_eq!(
+                follow_up.next(),
+                Some(Out::Send {
+                    to: peer,
+                    bytes: dropped.clone()
+                })
+            );
+        }
+        assert!(matches!(follow_up.next(), Some(Out::Close {to, ..}) if to == conns[1]));
+        assert_eq!(follow_up.next(), None);
+        drop(follow_up);
+        assert!(!h.drain_out(&mut outs));
+        assert!(h.out.capacity() > MAX_SLOTS);
+    }
+
+    /// Verifies that `receive_bytes` forwards the exact same underlying buffer
+    /// pointer (zero-copy) to every recipient.
+    #[test]
+    fn receive_bytes_forwards_zero_copy() {
+        let mut h = Hub::new(Limits::default(), Box::new(Seed(1)));
+        let conns = start_game(&mut h, 4);
+        let payload = Bytes::from(wire::encode(&Envelope {
+            from: 0,
+            body: Body::Frames(Frames {
+                ran: 0,
+                first: 0,
+                frames: vec![Frame::default()],
+                ..Frames::default()
+            }),
+        }));
+        let ptr = payload.as_ptr();
+        let len = payload.len();
+        h.receive_bytes(100, conns[0], payload);
+        let outs = h.take_out();
+        assert_eq!(outs.len(), 3);
+        for o in outs {
+            match o {
+                Out::Send { bytes, .. } => {
+                    assert_eq!(bytes.as_ptr(), ptr);
+                    assert_eq!(bytes.len(), len);
+                }
+                other => panic!("expected Send, got {other:?}"),
+            }
+        }
+    }
+
+    fn populated_frames(from: u8, tick: u32, persons: u8) -> Frames {
+        use glasnost_net::wire::Echo;
+        use glasnost_sim::orders::Order;
+        use glasnost_sim::rules::Behaviour;
+        use glasnost_sim::world::{ObjectId, Target};
+
+        let stamp = 1000 + tick * 33;
+        let checkpoints = tick / 30;
+        let mut frames = vec![
+            Frame {
+                delay: 3,
+                ..Frame::default()
+            };
+            3
+        ];
+        frames[0].orders = (0..4)
+            .map(|i| Order::Behaviour {
+                actor: ObjectId(1000 + u32::from(from) * 4 + i),
+                behaviour: Behaviour::Move,
+                attack_move: false,
+                target: None,
+                dest: Some(Target::Object(ObjectId(2000 + tick))),
+            })
+            .collect();
+        Frames {
+            stamp,
+            ran: tick,
+            echoes: (0..persons)
+                .filter(|&s| s != from)
+                .map(|slot| Echo {
+                    slot,
+                    stamp: stamp - 33,
+                    hold: 10 + u32::from(slot),
+                })
+                .collect(),
+            acks: vec![tick + 3; usize::from(persons)],
+            hash_acks: vec![checkpoints; usize::from(persons)],
+            first: tick,
+            frames,
+            first_hash: checkpoints.saturating_sub(1),
+            hashes: if checkpoints == 0 {
+                Vec::new()
+            } else {
+                vec![[checkpoints as u8; 32]]
+            },
+            report: None,
+        }
+    }
+
+    /// The empty-frame case mirrors tests/hub.rs::bench_relay_forward.
+    /// The populated case also exercises order, echo, ack and hash validation.
+    #[test]
+    #[ignore = "a bench: run it by hand in release"]
+    fn bench_relay_forward_bytes() {
+        const ROOMS: usize = 2;
+        const PERSONS: usize = 4;
+        const TICKS: u32 = 60_000;
+        for populated in [false, true] {
+            let mut h = Hub::new(Limits::default(), Box::new(Seed(0x9e37_79b9_7f4a_7c15)));
+            let rooms: Vec<_> = (0..ROOMS).map(|_| start_game(&mut h, PERSONS)).collect();
+            let mut sent = 0u64;
+            let mut spent = std::time::Duration::ZERO;
+            let mut digest = 0xcbf2_9ce4_8422_2325u64;
+            let mut out_bytes = 0u64;
+            let mut outs = Vec::new();
+            for t in 0..TICKS {
+                let now = 1000 + u64::from(t) * 33;
+                // Construct each input outside the timed interval and retain
+                // one independent reference for the output and order checks.
+                let inputs: [Bytes; PERSONS] = std::array::from_fn(|slot| {
+                    let from = slot as u8;
+                    let frames = if populated {
+                        populated_frames(from, t, PERSONS as u8)
+                    } else {
+                        Frames {
+                            ran: t,
+                            first: t,
+                            frames: vec![Frame::default()],
+                            ..Frames::default()
+                        }
+                    };
+                    Bytes::from(wire::encode(&Envelope {
+                        from,
+                        body: Body::Frames(frames),
+                    }))
+                });
+                let messages: [_; ROOMS] = std::array::from_fn(|_| inputs.clone());
+                let start = std::time::Instant::now();
+                for (conns, room_msgs) in rooms.iter().zip(messages) {
+                    for (&c, msg) in conns.iter().zip(room_msgs) {
+                        h.receive_bytes(now, c, msg);
+                        sent += 1;
+                    }
+                }
+                let pending = h.drain_out(&mut outs);
+                spent += start.elapsed();
+                assert!(pending);
+                let mut forwarded = outs.drain(..);
+                for conns in &rooms {
+                    for (&from, input) in conns.iter().zip(&inputs) {
+                        for &recipient in conns.iter().filter(|&&id| id != from) {
+                            let Some(Out::Send { to, bytes }) = forwarded.next() else {
+                                panic!("missing forward at tick {t}");
+                            };
+                            assert_eq!(to, recipient);
+                            assert_eq!(&bytes, input);
+                            out_bytes += bytes.len() as u64;
+                            // Same FNV-1a digest as the borrowed-input benchmark.
+                            for b in to.to_le_bytes().into_iter().chain(bytes.iter().copied()) {
+                                digest ^= u64::from(b);
+                                digest = digest.wrapping_mul(0x0000_0100_0000_01b3);
+                            }
+                        }
+                    }
+                }
+                assert_eq!(forwarded.next(), None);
+                drop(forwarded);
+                assert!(!h.drain_out(&mut outs));
+            }
+            println!(
+                "relay forward (receive_bytes, populated={populated}): {ROOMS} rooms of {PERSONS}, {TICKS} ticks, {sent} messages in, {out_bytes} bytes out, {:.1} ns a message, digest {digest:016x}",
+                spent.as_nanos() as f64 / sent as f64
+            );
+            assert_eq!(h.stats().forwarded, sent);
+            assert_eq!(sent, u64::from(TICKS) * (ROOMS * PERSONS) as u64);
+            let expected = if populated {
+                0xf0aa_c37d_cf7d_09b5
+            } else {
+                0xf778_b5ba_13a8_0625
+            };
+            assert_eq!(digest, expected);
         }
     }
 }

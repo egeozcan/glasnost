@@ -351,18 +351,144 @@ impl Game {
 
     /// [`Game::save`] and [`Game::state_hash`] together, the world
     /// serialized once for both: the same bytes and the same hash as the
-    /// two calls give (#565). The world's saved bytes are its state bytes
-    /// after a head of the format version and the rules hash; were they
-    /// ever not, the hash is taken apart, as [`Game::state_hash`] takes it.
+    /// two calls give (#565). Writes the world straight into a capacity-hinted
+    /// save buffer while feeding the exact same state bytes to SHA-256 in the
+    /// same pass.
     pub fn save_and_state_hash(&self) -> (Vec<u8>, String) {
-        let world = save::save(&self.world);
-        let head = postcard::to_allocvec(&(save::FORMAT_VERSION, self.world.rules().hash.as_str()))
-            .expect("the save head serializes");
-        let world_hash = match world.strip_prefix(head.as_slice()) {
-            Some(state) => hex(&Sha256::digest(state)),
-            None => save::state_hash(&self.world),
-        };
-        (self.save_from(&world), self.hash_with(&world_hash))
+        self.save_and_state_hash_with_hint(self.world_save_hint())
+    }
+
+    /// Capacity estimate for the serialized world save bytes, avoiding
+    /// repeated `Vec` doublings during checkpoint serialization.
+    fn world_save_hint(&self) -> usize {
+        // The two synthetic skirmishes use about 45 bytes per cell
+        // with two shrouds. Each shroud adds three dense tables whose
+        // entries usually fit in one postcard byte. The fixed allowance
+        // for the replay and seats is added only by the outer writer.
+        // nocite: estimates for our own save buffer
+        const CELL_BYTES: usize = 39;
+        const SHROUD_BYTES: usize = 3; // nocite: our own save buffer
+        const OBJECT_BYTES: usize = 320; // nocite: our own save buffer
+        let cells = self.world.cells.grid.len();
+        let shroud_houses = self
+            .world
+            .econ
+            .shroud
+            .houses
+            .iter()
+            .filter(|h| h.is_some())
+            .count();
+        cells
+            .saturating_mul(CELL_BYTES + shroud_houses * SHROUD_BYTES)
+            .saturating_add(self.world.objects.len().saturating_mul(OBJECT_BYTES))
+    }
+
+    fn save_and_state_hash_with_hint(&self, world_hint: usize) -> (Vec<u8>, String) {
+        // nocite: postcard varint bound (5 bytes for u32 + 10 bytes for u64)
+        const MAX_HEADER: usize = 16;
+        // nocite: buffer size of our own save writer (chunk fed to SHA-256 while cache-hot)
+        const HASH_CHUNK: usize = 16 * 1024;
+
+        /// Postcard flavor that writes world bytes directly into the pre-sized
+        /// output buffer while teeing completed [`HASH_CHUNK`]-byte runs into
+        /// `Sha256` in the same pass.
+        struct TeeHash {
+            buf: Vec<u8>,
+            hashed: usize,
+            next_flush: usize,
+            hash: Sha256,
+        }
+
+        impl TeeHash {
+            fn new(buf: Vec<u8>) -> Self {
+                let hashed = buf.len();
+                Self {
+                    buf,
+                    hashed,
+                    next_flush: hashed.saturating_add(HASH_CHUNK),
+                    hash: Sha256::new(),
+                }
+            }
+
+            #[cold]
+            #[inline(never)]
+            fn flush(&mut self) {
+                if self.hashed < self.buf.len() {
+                    self.hash.update(&self.buf[self.hashed..]);
+                    self.hashed = self.buf.len();
+                }
+                self.next_flush = self.hashed.saturating_add(HASH_CHUNK);
+            }
+        }
+
+        impl postcard::ser_flavors::Flavor for TeeHash {
+            type Output = (Vec<u8>, Sha256);
+
+            #[inline(always)]
+            fn try_push(&mut self, data: u8) -> postcard::Result<()> {
+                self.buf.push(data);
+                if self.buf.len() >= self.next_flush {
+                    self.flush();
+                }
+                Ok(())
+            }
+
+            #[inline(always)]
+            fn try_extend(&mut self, data: &[u8]) -> postcard::Result<()> {
+                self.buf.extend_from_slice(data);
+                if self.buf.len() >= self.next_flush {
+                    self.flush();
+                }
+                Ok(())
+            }
+
+            fn finalize(mut self) -> postcard::Result<Self::Output> {
+                self.flush();
+                Ok((self.buf, self.hash))
+            }
+        }
+
+        let mut hdr_buf = [0u8; MAX_HEADER];
+        let est_hdr_len =
+            postcard::to_slice(&(GAME_FORMAT_VERSION, world_hint as u64), &mut hdr_buf)
+                .expect("the game header serializes")
+                .len();
+
+        let mut out = Vec::with_capacity(
+            est_hdr_len
+                .saturating_add(world_hint)
+                .saturating_add(SAVE_ROOM),
+        );
+        // Reserve space for `(GAME_FORMAT_VERSION, world_len)` so `world` is
+        // written straight into the final buffer without a second full copy
+        // whenever the predicted varint length matches.
+        out.resize(est_hdr_len, 0);
+        out = postcard::to_extend(
+            &(save::FORMAT_VERSION, self.world.rules().hash.as_str()),
+            out,
+        )
+        .expect("the save head serializes");
+
+        let (mut out, world_sha) = postcard::serialize_with_flavor(&self.world, TeeHash::new(out))
+            .expect("the game state serializes");
+
+        let world_len = out.len() - est_hdr_len;
+        let hdr = postcard::to_slice(&(GAME_FORMAT_VERSION, world_len as u64), &mut hdr_buf)
+            .expect("the game header serializes");
+        let actual_hdr_len = hdr.len();
+        if actual_hdr_len < est_hdr_len {
+            out.copy_within(est_hdr_len.., actual_hdr_len);
+            out.truncate(actual_hdr_len + world_len);
+        } else if actual_hdr_len > est_hdr_len {
+            out.resize(actual_hdr_len + world_len, 0);
+            out.copy_within(est_hdr_len..est_hdr_len + world_len, actual_hdr_len);
+        }
+        out[..actual_hdr_len].copy_from_slice(hdr);
+
+        out = postcard::to_extend(&(&self.seats, &self.replay), out).expect("the game serializes");
+
+        let world_hash = hex(&world_sha.finalize());
+        (out, self.hash_with(&world_hash))
     }
 
     /// Saves the game.
@@ -506,15 +632,85 @@ mod tests {
             one = one.min(t.elapsed());
             assert_eq!(a, b);
         }
+        let (bytes, _) = g.save_and_state_hash();
         println!(
-            "pa2_cost checkpoint: save {} bytes: two calls {two:?}, one {one:?} (best of 9)",
-            g.save().len()
+            "pa2_cost checkpoint: save {} bytes, capacity {}: two calls {two:?}, one {one:?} (best of 9)",
+            bytes.len(),
+            bytes.capacity()
         );
     }
 
+    #[test]
+    fn checkpoint_reservation_fits_synthetic_saves() {
+        use crate::fixture_m7b;
+        let mut games = [
+            Game::new(
+                fixture::rules(),
+                &fixture::map(),
+                "synthetic",
+                fixture::catalogue(),
+                fixture::setup(5),
+            )
+            .unwrap(),
+            Game::new(
+                fixture_m7b::rules(),
+                &fixture_m7b::map(),
+                fixture_m7b::MAP_NAME,
+                fixture::catalogue(),
+                fixture_m7b::setup(11),
+            )
+            .unwrap(),
+        ];
+        for g in &mut games {
+            // nocite: synthetic checkpoints with sparse and populated maps
+            for steps in [0, 150, 750, 2100] {
+                for _ in 0..steps {
+                    g.step();
+                }
+                let (bytes, hash) = g.save_and_state_hash();
+                assert_eq!(bytes, g.save());
+                assert_eq!(hash, g.state_hash());
+                assert!(
+                    bytes.capacity() - bytes.len() <= SAVE_ROOM,
+                    "tick {} retained {} bytes for a {} byte save",
+                    g.world.tick,
+                    bytes.capacity(),
+                    bytes.len()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn checkpoint_with_non_default_seats_and_large_replay_loads_identically() {
+        use glasnost_sim::world::{AiDifficulty, AiSeat};
+        let mut setup = fixture::setup(5);
+        setup.ai = vec![AiSeat {
+            difficulty: AiDifficulty::Easy,
+            ..AiSeat::DEFAULT
+        }];
+        // Make the replay's map label alone exceed the writer's allowance.
+        let name = "synthetic".repeat(SAVE_ROOM / 4); // nocite: synthetic save data
+        let g = Game::new(
+            fixture::rules(),
+            &fixture::map(),
+            &name,
+            fixture::catalogue(),
+            setup,
+        )
+        .unwrap();
+        assert!(g.seats().iter().any(|s| !s.choice().is_default()));
+        let (bytes, hash) = g.save_and_state_hash();
+        assert_eq!(bytes, g.save());
+        assert_eq!(hash, g.state_hash());
+        let back = Game::load(&bytes, fixture::rules(), fixture::catalogue()).unwrap();
+        assert_eq!(back.state_hash(), hash);
+        assert_eq!(back.save(), bytes);
+    }
+
     /// #565: one serialization gives the bytes and the hash the two calls
-    /// give, through a game, and the world's state bytes are found after
-    /// the save's head (not the fallback).
+    /// give, through a game. Only the world state after the save header
+    /// contributes to the world's hash.
     #[test]
     fn save_and_state_hash_match_the_two_calls() {
         let map = fixture::map();
@@ -540,6 +736,15 @@ mod tests {
                     .unwrap();
             let state = world.strip_prefix(head.as_slice()).expect("the head");
             assert_eq!(hex(&Sha256::digest(state)), save::state_hash(&g.world));
+        }
+        // Exercise all three predicted outer-header length branches (<, ==, >).
+        let expected = (g.save(), g.state_hash());
+        for hint in [0usize, 10, 100_000, 10_000_000] {
+            assert_eq!(
+                g.save_and_state_hash_with_hint(hint),
+                expected,
+                "hint {hint}"
+            );
         }
     }
 
