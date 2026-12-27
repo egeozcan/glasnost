@@ -427,7 +427,7 @@ pub struct Model {
     /// above it.
     bites: Vec<(V, f32)>,
     /// The first of the parts that no break touches: the bared frame.
-    firm: Option<u16>,
+    firm: Option<usize>,
     /// What fell because nothing holds it any longer.
     fallen: Option<std::sync::Arc<Cells>>,
     /// What leaks out of the breaks beside fire: a side's own glow.
@@ -644,7 +644,7 @@ impl Model {
     /// Adds a frame that stands where the walls around it broke away. Add
     /// nothing else after it.
     pub fn bare(&mut self, o: &Model) -> &mut Self {
-        self.firm.get_or_insert(self.parts.len() as u16);
+        self.firm.get_or_insert(self.parts.len());
         self.add(o)
     }
 
@@ -699,18 +699,26 @@ impl Model {
 
     /// With about the share `k` of its lamps gone out.
     pub fn doused(&self, k: f32, seed: i32) -> Model {
-        let mut out = self.clone();
-        for (i, (_, m)) in out.parts.iter_mut().enumerate() {
+        self.doused_if_changed(k, seed)
+            .unwrap_or_else(|| self.clone())
+    }
+
+    /// Only copy the model if at least one lamp goes out. Otherwise a
+    /// previously drawn view is still valid.
+    pub(crate) fn doused_if_changed(&self, k: f32, seed: i32) -> Option<Model> {
+        let mut out = None;
+        for (i, (_, m)) in self.parts.iter().enumerate() {
             if m.glow && noise(i as i32, 7, seed) < k {
-                *m = mat(0.055, 0.055, 0.065).metal(0.5);
+                let dark = out.get_or_insert_with(|| self.clone());
+                dark.parts[i].1 = mat(0.055, 0.055, 0.065).metal(0.5);
             }
         }
         out
     }
 
     /// Lets go what the breaks left without a hold.
-    fn settle(&mut self) {
-        let Some((lo, hi)) = self.bounds() else {
+    fn settle(&mut self, pbounds: &[(V, V)]) {
+        let Some((lo, hi)) = Self::aggregate_bounds(pbounds) else {
             return;
         };
         let lo = lo - V(CELL, CELL, CELL);
@@ -723,8 +731,7 @@ impl Model {
         };
         let (mut whole, mut left) = (vec![false; size], vec![false; size]);
         let step = CELL / FINE as f32;
-        for (shape, _) in &self.parts {
-            let (a, b) = shape.bounds();
+        for ((shape, _), &(a, b)) in self.parts.iter().zip(pbounds) {
             let from = [a.0 - lo.0, a.1 - lo.1, a.2 - lo.2].map(|v| (v / step) as i32);
             let to = [b.0 - lo.0, b.1 - lo.1, b.2 - lo.2].map(|v| (v / step) as i32 + 1);
             for z in from[2]..=to[2] {
@@ -831,7 +838,7 @@ impl Model {
     }
 
     /// The first surface that a ray meets, looking into what is broken open.
-    fn struck(&self, balls: &[(V, f32)], among: &[u16], o: V, d: V) -> Option<(f32, V, Mat)> {
+    fn struck(&self, balls: &[(V, f32)], among: &[usize], o: V, d: V) -> Option<(f32, V, Mat)> {
         let Some(firm) = self.firm else {
             return self.torn(balls, among, o, d);
         };
@@ -845,7 +852,7 @@ impl Model {
     }
 
     /// The same for the parts that breaks go through.
-    fn torn(&self, balls: &[(V, f32)], among: &[u16], o: V, d: V) -> Option<(f32, V, Mat)> {
+    fn torn(&self, balls: &[(V, f32)], among: &[usize], o: V, d: V) -> Option<(f32, V, Mat)> {
         const STEP: f32 = 0.012;
         let mut gone = 0.0;
         for _ in 0..12 {
@@ -992,16 +999,16 @@ impl Model {
     /// The first surface of any part that a ray meets: how far off it is, its
     /// normal and its material.
     pub fn meet(&self, o: V, d: V) -> Option<(f32, V, Mat)> {
-        let all: Vec<u16> = (0..self.parts.len() as u16).collect();
+        let all: Vec<usize> = (0..self.parts.len()).collect();
         self.first(&self.balls(), &all, o, d)
     }
 
     /// The nearest of the parts in `among` that a ray meets.
-    fn first(&self, balls: &[(V, f32)], among: &[u16], o: V, d: V) -> Option<(f32, V, Mat)> {
+    fn first(&self, balls: &[(V, f32)], among: &[usize], o: V, d: V) -> Option<(f32, V, Mat)> {
         let mut best: Option<(f32, V, Mat)> = None;
         for &i in among {
-            let (s, m) = &self.parts[usize::from(i)];
-            let (c, r) = balls[usize::from(i)];
+            let (s, m) = &self.parts[i];
+            let (c, r) = balls[i];
             let w = c - o;
             let t = w.dot(d);
             if w.dot(w) - t * t <= r + 1e-3
@@ -1014,22 +1021,57 @@ impl Model {
         best
     }
 
+    /// The bounding box of each part.
+    pub(crate) fn part_bounds(&self) -> Vec<(V, V)> {
+        self.parts.iter().map(|(s, _)| s.bounds()).collect()
+    }
+
+    pub(crate) fn ball_of((lo, hi): (V, V)) -> (V, f32) {
+        let r = (hi - lo).times(0.5);
+        ((lo + hi).times(0.5), r.dot(r) + 1e-4)
+    }
+
+    fn balls_from_bounds(bounds: &[(V, V)]) -> Vec<(V, f32)> {
+        bounds.iter().copied().map(Self::ball_of).collect()
+    }
+
+    fn join_bounds(a: (V, V), b: (V, V)) -> (V, V) {
+        (
+            V(a.0.0.min(b.0.0), a.0.1.min(b.0.1), a.0.2.min(b.0.2)),
+            V(a.1.0.max(b.1.0), a.1.1.max(b.1.1), a.1.2.max(b.1.2)),
+        )
+    }
+
+    pub(crate) fn aggregate_bounds(bounds: &[(V, V)]) -> Option<(V, V)> {
+        bounds.iter().copied().reduce(Self::join_bounds)
+    }
+
+    fn lamps_from_bounds(&self, bounds: &[(V, V)]) -> Vec<(V, V, Rgb)> {
+        self.parts
+            .iter()
+            .zip(bounds)
+            .filter(|((_, m), _)| m.glow)
+            .map(|((_, m), &(lo, hi))| (lo, hi, m.rgb))
+            .collect()
+    }
+
     /// The middle and squared radius of a ball around each part.
     pub fn balls(&self) -> Vec<(V, f32)> {
         self.parts
             .iter()
-            .map(|(s, _)| {
-                let (lo, hi) = s.bounds();
-                let r = (hi - lo).times(0.5);
-                ((lo + hi).times(0.5), r.dot(r) + 1e-4)
-            })
+            .map(|(s, _)| Self::ball_of(s.bounds()))
             .collect()
     }
 
     /// The boxes of its lamps with their colours.
     pub fn lamps(&self) -> Vec<(V, V, Rgb)> {
-        let lit = self.parts.iter().filter(|p| p.1.glow);
-        lit.map(|(s, m)| (s.bounds().0, s.bounds().1, m.rgb))
+        self.parts
+            .iter()
+            .filter(|(_, m)| m.glow)
+            .map(|(s, m)| {
+                let (lo, hi) = s.bounds();
+                (lo, hi, m.rgb)
+            })
             .collect()
     }
 
@@ -1038,8 +1080,9 @@ impl Model {
     /// brightens. The middle of the canvas is the point `mid`.
     // spec: S-0110 claim 6 (a pixel g turns a light value a into a * g / 127), claim 11 (placed by its middle)
     pub fn pool(&self, mid: V) -> Picture {
+        let pbounds = self.part_bounds();
         let lamps: Vec<(V, f32)> = self
-            .lamps()
+            .lamps_from_bounds(&pbounds)
             .iter()
             .map(|(a, b, c)| {
                 let d = *b - *a;
@@ -1048,9 +1091,8 @@ impl Model {
                 ((*a + *b).times(0.5), size.min(0.5) * (0.4 + bright))
             })
             .collect();
-        let reach = self
-            .bounds()
-            .map_or(1.0, |(a, b)| (b.0 - a.0).max(b.1 - a.1));
+        let reach =
+            Self::aggregate_bounds(&pbounds).map_or(1.0, |(a, b)| (b.0 - a.0).max(b.1 - a.1));
         let w = ((60.0 * (reach + 2.6)) as i32) / 2 * 2;
         let mut p = Picture::new(w, w / 2);
         for y in 0..p.h {
@@ -1087,62 +1129,95 @@ impl Model {
         })
     }
 
+    /// Whether any part in `among` blocks the ray toward `d`.
+    fn blocked_among(&self, balls: &[(V, f32)], among: &[usize], o: V, d: V) -> bool {
+        among.iter().any(|&i| {
+            let (s, _) = &self.parts[i];
+            let (c, r) = balls[i];
+            let w = c - o;
+            let t = w.dot(d);
+            w.dot(w) - t * t <= r && s.hit(o, d).is_some()
+        })
+    }
+
+    /// Precomputes per-part distance limits for repeated [`Model::open_with`]
+    /// queries, avoiding per-pixel `sqrt` calls.
+    pub(crate) fn open_bounds(balls: impl Iterator<Item = (V, f32)>) -> OpenBounds {
+        OpenBounds {
+            parts: balls
+                .map(|(c, r)| {
+                    let lim = r.sqrt() + OPEN_REACH;
+                    let lim_hi = lim * 1.0001 + 1e-6;
+                    (c, lim, lim_hi * lim_hi)
+                })
+                .collect(),
+        }
+    }
+
     /// How open the space above a surface point is, from 0 to 1: the share of
     /// a few short feelers that meet nothing.
     pub fn open(&self, balls: &[(V, f32)], p: V, n: V) -> f32 {
-        const REACH: f32 = 0.34;
-        let side = if n.2.abs() < 0.9 {
-            V(0.0, 0.0, 1.0)
-        } else {
-            V(1.0, 0.0, 0.0)
-        };
-        let a = side.cross(n).unit();
-        let b = n.cross(a);
-        let from = p + n.times(0.012);
-        let near: Vec<&Shape> = self
-            .parts
-            .iter()
-            .zip(balls)
-            .filter(|(_, (c, r))| (*c - from).len() < r.sqrt() + REACH)
-            .map(|((s, _), _)| s)
-            .collect();
+        let trig = feeler_trig();
+        let (from, dirs, mut ways) = open_feelers(&trig, p, n);
+        for ((s, _), &(c, r)) in self.parts.iter().zip(balls) {
+            let w = c - from;
+            let d2 = w.dot(w);
+            if d2.sqrt() < r.sqrt() + OPEN_REACH {
+                for k in 0..7 {
+                    if let Some(h) = s.hit(from, dirs[k]) {
+                        ways[k] = ways[k].min(h.0);
+                    }
+                }
+            }
+        }
         let mut free = 0.0;
-        for k in 0..7 {
-            let t = k as f32 * std::f32::consts::TAU / 6.0;
-            let d = if k == 6 {
-                n
-            } else {
-                (n.times(0.62) + a.times(t.cos()) + b.times(t.sin())).unit()
-            };
-            // The ground closes the space below.
-            let floor = if d.2 < 0.0 { -from.2 / d.2 } else { REACH };
-            let way = near
-                .iter()
-                .filter_map(|s| s.hit(from, d))
-                .map(|h| h.0)
-                .fold(floor.min(REACH), f32::min);
-            free += (way / REACH).clamp(0.0, 1.0);
+        for way in ways {
+            free += (way / OPEN_REACH).clamp(0.0, 1.0);
+        }
+        free / 7.0
+    }
+
+    /// Like [`Model::open`], reusing precomputed [`OpenBounds`] and feeler
+    /// directions with no heap allocation.
+    pub(crate) fn open_with(&self, bounds: &OpenBounds, trig: &[(f32, f32); 6], p: V, n: V) -> f32 {
+        let (from, dirs, mut ways) = open_feelers(trig, p, n);
+        for ((s, _), &(c, lim, lim_hi_sq)) in self.parts.iter().zip(&bounds.parts) {
+            let w = c - from;
+            let d2 = w.dot(w);
+            if d2 < lim_hi_sq && d2.sqrt() < lim {
+                for k in 0..7 {
+                    if let Some(h) = s.hit(from, dirs[k]) {
+                        ways[k] = ways[k].min(h.0);
+                    }
+                }
+            }
+        }
+        let mut free = 0.0;
+        for way in ways {
+            free += (way / OPEN_REACH).clamp(0.0, 1.0);
         }
         free / 7.0
     }
 
     /// The smallest box around the model, if it has parts.
     pub fn bounds(&self) -> Option<(V, V)> {
-        let all = self.parts.iter().map(|(s, _)| s.bounds());
-        all.reduce(|a, b| {
-            (
-                V(a.0.0.min(b.0.0), a.0.1.min(b.0.1), a.0.2.min(b.0.2)),
-                V(a.1.0.max(b.1.0), a.1.1.max(b.1.1), a.1.2.max(b.1.2)),
-            )
-        })
+        self.parts
+            .iter()
+            .map(|(s, _)| s.bounds())
+            .reduce(Self::join_bounds)
     }
 
-    /// The part that owns each point of a grid, counted from 1, or 0 for
-    /// none. Point (0, 0, 0) is at `from` and the points are `cell` apart.
-    pub fn owners(&self, from: V, cell: f32, n: [i32; 3]) -> Vec<u16> {
-        let mut out = vec![0u16; (n[0] * n[1] * n[2]) as usize];
-        for (i, (s, _)) in self.parts.iter().enumerate() {
-            let (lo, hi) = s.bounds();
+    /// Fills a flattened `n[0] × n[1] × n[2]` voxel grid with 0-based part
+    /// indices via `set(cell_index, part_index)`.
+    fn fill_owners(
+        &self,
+        bounds: impl Iterator<Item = (V, V)>,
+        from: V,
+        cell: f32,
+        n: [i32; 3],
+        mut set: impl FnMut(usize, usize),
+    ) {
+        for (i, ((s, _), (lo, hi))) in self.parts.iter().zip(bounds).enumerate() {
             let range = |lo: f32, hi: f32, from: f32, n: i32| {
                 let k = |v: f32| ((v - from) / cell).floor() as i32;
                 (k(lo) - 1).max(0)..(k(hi) + 2).min(n)
@@ -1152,18 +1227,61 @@ impl Model {
                     for x in range(lo.0, hi.0, from.0, n[0]) {
                         let p = from + V(x as f32, y as f32, z as f32).times(cell);
                         if s.holds(p) {
-                            out[((z * n[1] + y) * n[0] + x) as usize] = i as u16 + 1;
+                            set(((z * n[1] + y) * n[0] + x) as usize, i);
                         }
                     }
                 }
             }
         }
+    }
+
+    /// The part that owns each point of a grid, counted from 1, or 0 for
+    /// none. Point (0, 0, 0) is at `from` and the points are `cell` apart.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the model has more than `u16::MAX` (65,535) parts, because
+    /// 1-based part indices cannot be represented in `u16` without wrapping.
+    pub fn owners(&self, from: V, cell: f32, n: [i32; 3]) -> Vec<u16> {
+        assert!(
+            self.parts.len() <= usize::from(u16::MAX),
+            "Model::owners supports at most {} parts, got {}",
+            u16::MAX,
+            self.parts.len(),
+        );
+        let mut out = vec![0u16; (n[0] * n[1] * n[2]) as usize];
+        let bounds = self.parts.iter().map(|(s, _)| s.bounds());
+        self.fill_owners(bounds, from, cell, n, |idx, i| out[idx] = (i + 1) as u16);
         out
+    }
+
+    /// Adaptive-width version of [`Model::owners`] that keeps compact `u16`
+    /// storage for models up to `u16::MAX` parts and widens to `usize` above
+    /// that so part indices never overflow or wrap to `0`.
+    pub(crate) fn owners_grid(&self, bounds: &[(V, V)], from: V, cell: f32, n: [i32; 3]) -> Owners {
+        debug_assert_eq!(bounds.len(), self.parts.len());
+        let bounds = bounds.iter().copied();
+        let len = (n[0] * n[1] * n[2]) as usize;
+        if self.parts.len() <= usize::from(u16::MAX) {
+            let mut out = vec![0u16; len];
+            self.fill_owners(bounds, from, cell, n, |idx, i| out[idx] = (i + 1) as u16);
+            Owners::Narrow(out)
+        } else {
+            let mut out = vec![0usize; len];
+            self.fill_owners(bounds, from, cell, n, |idx, i| out[idx] = i + 1);
+            Owners::Wide(out)
+        }
     }
 
     /// The material of part `owner` of [`Model::owners`] and its normal at `p`.
     pub fn owned(&self, owner: u16, p: V) -> (Mat, V) {
-        let (s, m) = &self.parts[usize::from(owner) - 1];
+        self.owned_part(usize::from(owner), p)
+    }
+
+    /// The material of 1-based part `owner` of [`Model::owners_grid`] and its
+    /// normal at `p`.
+    pub(crate) fn owned_part(&self, owner: usize, p: V) -> (Mat, V) {
+        let (s, m) = &self.parts[owner - 1];
         (*m, s.normal(p))
     }
 
@@ -1177,6 +1295,95 @@ impl Model {
             .find(|((s, _), (c, r))| (*c - p).dot(*c - p) <= r + 1e-3 && s.holds(p))
             .map(|((s, m), _)| (*m, s.normal(p)))
     }
+
+    /// Like [`Model::sample`], restricting the scan to the ascending part
+    /// indices in `among`.
+    fn sample_among(&self, balls: &[(V, f32)], among: &[usize], p: V) -> Option<(Mat, V)> {
+        among.iter().rev().find_map(|&i| {
+            let (s, m) = &self.parts[i];
+            let (c, r) = balls[i];
+            ((c - p).dot(c - p) <= r + 1e-3 && s.holds(p)).then(|| (*m, s.normal(p)))
+        })
+    }
+}
+
+/// Adaptive voxel-grid part ownership storing 1-based part indices, or `0` for
+/// empty cells.
+///
+/// Uses compact `u16` storage when a model has at most `u16::MAX` parts and
+/// widens to `usize` for larger models so part indices never overflow or wrap.
+pub(crate) enum Owners {
+    Narrow(Vec<u16>),
+    Wide(Vec<usize>),
+}
+
+impl Owners {
+    /// Number of cells in the flattened grid.
+    pub(crate) fn len(&self) -> usize {
+        match self {
+            Self::Narrow(v) => v.len(),
+            Self::Wide(v) => v.len(),
+        }
+    }
+
+    /// Whether flattened cell `idx` is owned by any part (`owner > 0`).
+    pub(crate) fn is_full(&self, idx: usize) -> bool {
+        match self {
+            Self::Narrow(v) => v[idx] > 0,
+            Self::Wide(v) => v[idx] > 0,
+        }
+    }
+
+    /// 1-based part index owning flattened cell `idx`, or `0` for none.
+    pub(crate) fn get(&self, idx: usize) -> usize {
+        match self {
+            Self::Narrow(v) => usize::from(v[idx]),
+            Self::Wide(v) => v[idx],
+        }
+    }
+}
+
+/// Reach of the ambient-occlusion feelers in [`Model::open`].
+const OPEN_REACH: f32 = 0.34;
+
+/// Precomputed per-part radius data for [`Model::open_with`].
+pub(crate) struct OpenBounds {
+    parts: Vec<(V, f32, f32)>,
+}
+
+/// Precomputes `(cos, sin)` for the six slanted feelers of [`Model::open`].
+pub(crate) fn feeler_trig() -> [(f32, f32); 6] {
+    std::array::from_fn(|k| {
+        let t = k as f32 * std::f32::consts::TAU / 6.0;
+        (t.cos(), t.sin())
+    })
+}
+
+fn open_feelers(trig: &[(f32, f32); 6], p: V, n: V) -> (V, [V; 7], [f32; 7]) {
+    let side = if n.2.abs() < 0.9 {
+        V(0.0, 0.0, 1.0)
+    } else {
+        V(1.0, 0.0, 0.0)
+    };
+    let a = side.cross(n).unit();
+    let b = n.cross(a);
+    let from = p + n.times(0.012);
+    let mut dirs = [V(0.0, 0.0, 0.0); 7];
+    let mut ways = [OPEN_REACH; 7];
+    for k in 0..7 {
+        let d = if k == 6 {
+            n
+        } else {
+            let (ct, st) = trig[k];
+            (n.times(0.62) + a.times(ct) + b.times(st)).unit()
+        };
+        dirs[k] = d;
+        // The ground closes the space below.
+        if d.2 < 0.0 {
+            ways[k] = (-from.2 / d.2).min(OPEN_REACH);
+        }
+    }
+    (from, dirs, ways)
 }
 
 /// How bright the acid in a glass vat glows at `p`, at height `h` of it.
@@ -1564,6 +1771,169 @@ impl Picture {
 /// The side of the squares in which a picture sorts a model's parts.
 const BLOCK: i32 = 8;
 
+/// Maximum number of grid cells built by [`Lens::wound`] before falling back to
+/// an unaccelerated all-parts scan (covers canvases up to 2040×2040 pixels).
+const MAX_WOUND_GRID_CELLS: usize = 65_536;
+
+/// Maximum cumulative candidate-part indices stored across all cells of a
+/// CSR screen-space block grid before falling back to a bounded-memory path
+/// (524,288 `usize` entries: 4 MiB on 64-bit, 2 MiB on 32-bit).
+const MAX_CANDIDATE_GRID_ENTRIES: usize = 512 * 1024;
+
+/// Block-grid dimensions `(bw, bh, cells)` for a `w × h` canvas, or `None` when
+/// either dimension is negative or `bw * bh` overflows `usize`.
+fn grid_dims(w: i32, h: i32) -> Option<(usize, usize, usize)> {
+    let w = usize::try_from(w).ok()?;
+    let h = usize::try_from(h).ok()?;
+    let block = BLOCK as usize;
+    let bw = (w / block).checked_add(1)?;
+    let bh = (h / block).checked_add(1)?;
+    let cells = bw.checked_mul(bh)?;
+    Some((bw, bh, cells))
+}
+
+/// Compact flat CSR screen-space grid of [`BLOCK`]×[`BLOCK`] cells holding
+/// candidate part indices in ascending part-index order per cell.
+struct BlockGrid {
+    offsets: Vec<usize>,
+    entries: Vec<usize>,
+    bw: usize,
+    bh: usize,
+}
+
+impl BlockGrid {
+    /// Candidate parts stored in row-major cell `index`.
+    fn cell(&self, index: usize) -> &[usize] {
+        &self.entries[self.offsets[index]..self.offsets[index + 1]]
+    }
+
+    /// Candidate parts in the block covering pixel `(x, y)` (requires `x >= 0`,
+    /// `y >= 0`, within the lens dimensions used to build this grid).
+    fn at_pixel(&self, x: i32, y: i32) -> &[usize] {
+        let block = BLOCK as usize;
+        let bx = x as usize / block;
+        let by = y as usize / block;
+        self.cell(by * self.bw + bx)
+    }
+
+    /// Builds a CSR grid for `count` parts whose covered `(xs, ys)` block
+    /// ranges are produced deterministically by `part_range(i)`.
+    ///
+    /// Runs a zero-allocation pre-pass first to verify that `cells + 1`, the
+    /// cumulative entry count, and the `offsets` / `entries` byte sizes (both
+    /// individually and combined) do not overflow `isize::MAX` or exceed
+    /// `max_entries`, then populates the flat CSR buffers in two linear passes
+    /// (per-cell counts and prefix sums, then ascending-index scatter so every
+    /// cell slice stays strictly sorted).
+    fn build(
+        bw: usize,
+        bh: usize,
+        cells: usize,
+        count: usize,
+        max_entries: Option<usize>,
+        mut part_range: impl FnMut(
+            usize,
+        ) -> (
+            std::ops::RangeInclusive<usize>,
+            std::ops::RangeInclusive<usize>,
+        ),
+    ) -> Option<Self> {
+        if bw.checked_mul(bh) != Some(cells) {
+            return None;
+        }
+        let max_bytes = isize::MAX as usize;
+        let elem_size = std::mem::size_of::<usize>();
+        let offsets_len = cells.checked_add(1)?;
+        let offsets_bytes = offsets_len.checked_mul(elem_size)?;
+        if offsets_bytes > max_bytes {
+            return None;
+        }
+        let mut total_entries = 0usize;
+        for i in 0..count {
+            let (xs, ys) = part_range(i);
+            if xs.is_empty() || ys.is_empty() {
+                continue;
+            }
+            let span_x = (*xs.end() - *xs.start()).checked_add(1)?;
+            let span_y = (*ys.end() - *ys.start()).checked_add(1)?;
+            let area = span_x.checked_mul(span_y)?;
+            total_entries = total_entries.checked_add(area)?;
+            if max_entries.is_some_and(|limit| total_entries > limit) {
+                return None;
+            }
+        }
+        let entries_bytes = total_entries.checked_mul(elem_size)?;
+        if entries_bytes > max_bytes || offsets_bytes.checked_add(entries_bytes)? > max_bytes {
+            return None;
+        }
+
+        let mut offsets = vec![0usize; offsets_len];
+        if total_entries == 0 {
+            return Some(Self {
+                offsets,
+                entries: Vec::new(),
+                bw,
+                bh,
+            });
+        }
+
+        for i in 0..count {
+            let (xs, ys) = part_range(i);
+            for y in ys {
+                let row = y * bw;
+                for x in xs.clone() {
+                    offsets[row + x + 1] += 1;
+                }
+            }
+        }
+        for c in 0..cells {
+            offsets[c + 1] += offsets[c];
+        }
+        debug_assert_eq!(offsets[cells], total_entries);
+
+        let mut entries = vec![0usize; total_entries];
+        for i in 0..count {
+            let (xs, ys) = part_range(i);
+            for y in ys {
+                let row = y * bw;
+                for x in xs.clone() {
+                    let pos = &mut offsets[row + x];
+                    entries[*pos] = i;
+                    *pos += 1;
+                }
+            }
+        }
+        if cells > 0 {
+            debug_assert_eq!(offsets[cells - 1], total_entries);
+            offsets.copy_within(0..cells, 1);
+            offsets[0] = 0;
+        }
+        Some(Self {
+            offsets,
+            entries,
+            bw,
+            bh,
+        })
+    }
+}
+
+/// Screen-space grid of [`BLOCK`]×[`BLOCK`] occupancy flags matching
+/// `!BlockGrid::cell(i).is_empty()`.
+struct BlockMask {
+    occupied: Vec<bool>,
+    bw: usize,
+}
+
+impl BlockMask {
+    /// Whether no part AABB projects into the block covering pixel `(x, y)`.
+    fn is_empty_at_pixel(&self, x: i32, y: i32) -> bool {
+        let block = BLOCK as usize;
+        let bx = x as usize / block;
+        let by = y as usize / block;
+        !self.occupied[by * self.bw + bx]
+    }
+}
+
 /// Where a picture looks at sprite space: its size, the pixel showing the
 /// origin, and a magnification.
 #[derive(Clone, Copy, Debug)]
@@ -1620,34 +1990,168 @@ impl Lens {
         )
     }
 
+    /// Block index ranges `(xs, ys)` covered by the axis-aligned box `[lo, hi]`
+    /// projected along `along` onto a `bw × bh` block grid.
+    fn projected_cells(
+        &self,
+        lo: V,
+        hi: V,
+        along: V,
+        bw: usize,
+        bh: usize,
+    ) -> (
+        std::ops::RangeInclusive<usize>,
+        std::ops::RangeInclusive<usize>,
+    ) {
+        let (mut a, mut b) = ((f32::MAX, f32::MAX), (f32::MIN, f32::MIN));
+        for k in 0..8 {
+            let p = V(
+                if k & 1 == 0 { lo.0 } else { hi.0 },
+                if k & 2 == 0 { lo.1 } else { hi.1 },
+                if k & 4 == 0 { lo.2 } else { hi.2 },
+            );
+            let q = p - along.times(p.2 / along.2);
+            let x = self.ox + (q.0 - q.1) * 30.0 * self.zoom;
+            let y = self.oy + (q.0 + q.1) * 15.0 * self.zoom;
+            a = (a.0.min(x), a.1.min(y));
+            b = (b.0.max(x), b.1.max(y));
+        }
+        let cell = |v: f32, n: usize| ((v / BLOCK as f32).floor() as usize).min(n - 1);
+        (
+            cell(a.0 - 1.0, bw)..=cell(b.0 + 1.0, bw),
+            cell(a.1 - 1.0, bh)..=cell(b.1 + 1.0, bh),
+        )
+    }
+
     /// The parts that may show in each block of [`BLOCK`] pixels, row by
     /// row, seen along `eye`, or cast down along `sun` for a shadow.
-    fn blocks(&self, model: &Model, along: V) -> Vec<Vec<u16>> {
-        let (bw, bh) = (self.w / BLOCK + 1, self.h / BLOCK + 1);
-        let mut out = vec![Vec::new(); (bw * bh) as usize];
-        for (i, (s, _)) in model.parts.iter().enumerate() {
-            let (lo, hi) = s.bounds();
-            let (mut a, mut b) = ((f32::MAX, f32::MAX), (f32::MIN, f32::MIN));
-            for k in 0..8 {
-                let p = V(
-                    if k & 1 == 0 { lo.0 } else { hi.0 },
-                    if k & 2 == 0 { lo.1 } else { hi.1 },
-                    if k & 4 == 0 { lo.2 } else { hi.2 },
-                );
-                let q = p - along.times(p.2 / along.2);
-                let x = self.ox + (q.0 - q.1) * 30.0 * self.zoom;
-                let y = self.oy + (q.0 + q.1) * 15.0 * self.zoom;
-                a = (a.0.min(x), a.1.min(y));
-                b = (b.0.max(x), b.1.max(y));
-            }
-            let cell = |v: f32, n: i32| ((v / BLOCK as f32).floor() as i32).clamp(0, n - 1);
-            for y in cell(a.1 - 1.0, bh)..=cell(b.1 + 1.0, bh) {
-                for x in cell(a.0 - 1.0, bw)..=cell(b.0 + 1.0, bw) {
-                    out[(y * bw + x) as usize].push(i as u16);
+    ///
+    /// Enforces [`MAX_CANDIDATE_GRID_ENTRIES`] and checked allocation limits;
+    /// returns `None` with zero grid allocation when the budget is exceeded.
+    fn blocks_from_bounds(&self, bounds: &[(V, V)], along: V) -> Option<BlockGrid> {
+        let (bw, bh, cells) = grid_dims(self.w, self.h)?;
+        BlockGrid::build(
+            bw,
+            bh,
+            cells,
+            bounds.len(),
+            Some(MAX_CANDIDATE_GRID_ENTRIES),
+            |i| {
+                let (lo, hi) = bounds[i];
+                self.projected_cells(lo, hi, along, bw, bh)
+            },
+        )
+    }
+
+    /// Which [`BLOCK`]-pixel cells have at least one part AABB projected along
+    /// `along`. Matches `!blocks_from_bounds(bounds, along)[cell].is_empty()`.
+    fn occupied_from_bounds(&self, bounds: &[(V, V)], along: V) -> Option<BlockMask> {
+        let (bw, bh, cells) = grid_dims(self.w, self.h)?;
+        let mut occupied = vec![false; cells];
+        for &(lo, hi) in bounds {
+            let (xs, ys) = self.projected_cells(lo, hi, along, bw, bh);
+            for y in ys {
+                for x in xs.clone() {
+                    occupied[y * bw + x] = true;
                 }
             }
         }
-        out
+        Some(BlockMask { occupied, bw })
+    }
+
+    /// Conservative candidate grid projecting bounding-sphere cubes derived
+    /// from `balls` along `along`, covering every ray accepted by the legacy
+    /// bounding-sphere predicates (`w.dot(w) - t * t <= r` / `<= r + 1e-3`)
+    /// including floating-point cancellation.
+    ///
+    /// Returns `None` with zero grid allocation when grid dimensions are
+    /// invalid or exceed `max_cells`, when lens or geometry values are
+    /// non-finite or extreme, or when cumulative candidate entries exceed
+    /// [`MAX_CANDIDATE_GRID_ENTRIES`]; callers fall back to an unaccelerated
+    /// all-parts scan.
+    fn sphere_blocks_from_balls(
+        &self,
+        balls: &[(V, f32)],
+        along: V,
+        has_bites: bool,
+        max_cells: Option<usize>,
+    ) -> Option<BlockGrid> {
+        let (bw, bh, cells) = grid_dims(self.w, self.h)?;
+        if max_cells.is_some_and(|limit| cells > limit) {
+            return None;
+        }
+        if !self.ox.is_finite()
+            || !self.oy.is_finite()
+            || !self.zoom.is_finite()
+            || self.zoom <= 0.0
+            || self.zoom > 64.0
+            || self.ox.abs() > 1e5
+            || self.oy.abs() > 1e5
+        {
+            return None;
+        }
+        let mut max_c2 = 0.0f32;
+        let mut max_r = 0.0f32;
+        for &(c, r) in balls {
+            let c2 = c.dot(c);
+            if !c.0.is_finite()
+                || !c.1.is_finite()
+                || !c.2.is_finite()
+                || !r.is_finite()
+                || r < 0.0
+                || c2 > 1e4
+                || r > 1e4
+            {
+                return None;
+            }
+            max_c2 = max_c2.max(c2);
+            max_r = max_r.max(r);
+        }
+        let extent = max_c2.sqrt() + max_r.sqrt();
+        // Upper bound on |c - o| for near-parallel rays along `eye` or `sun`
+        // (including up to `gone <= 60` marching in `Model::torn` when bitten).
+        let w_max = 2.0 * extent / 0.7 + if has_bites { 60.0 } else { 0.0 } + 25.0;
+        let r_margin = 1e-2f32.max(1e-3 + 2e-6 * w_max * w_max);
+
+        BlockGrid::build(
+            bw,
+            bh,
+            cells,
+            balls.len(),
+            Some(MAX_CANDIDATE_GRID_ENTRIES),
+            |i| {
+                let (c, r) = balls[i];
+                let rad = (r + r_margin).sqrt();
+                let half = V(rad, rad, rad);
+                self.projected_cells(c - half, c + half, along, bw, bh)
+            },
+        )
+    }
+
+    /// Looks up the block in `grid` (projected along `along`) containing `o`,
+    /// or `None` when `o`'s projection lies outside the screen block grid.
+    fn block_at<'a>(&self, grid: &'a BlockGrid, along: V, o: V) -> Option<&'a [usize]> {
+        let q = o - along.times(o.2 / along.2);
+        let sx = self.ox + (q.0 - q.1) * 30.0 * self.zoom;
+        let sy = self.oy + (q.0 + q.1) * 15.0 * self.zoom;
+        if !sx.is_finite() || !sy.is_finite() {
+            return None;
+        }
+        let fx = (sx / BLOCK as f32).floor();
+        let fy = (sy / BLOCK as f32).floor();
+        if fx < 0.0 || fy < 0.0 || !fx.is_finite() || !fy.is_finite() {
+            return None;
+        }
+        if fx >= grid.bw as f32 || fy >= grid.bh as f32 {
+            return None;
+        }
+        let bx = fx as usize;
+        let by = fy as usize;
+        if bx < grid.bw && by < grid.bh {
+            Some(grid.cell(by * grid.bw + bx))
+        } else {
+            None
+        }
     }
 
     /// The model's picture.
@@ -1657,149 +2161,238 @@ impl Lens {
 
     /// The model's picture with its light scaled by `light`.
     pub fn lit(&self, model: &Model, light: f32) -> Picture {
+        self.lit_with_eye_grid(model, light, true)
+    }
+
+    /// Renders `model` like [`Lens::lit`], using [`Lens::blocks_from_bounds`]
+    /// when `use_eye_grid` is `true` and falling back to per-block candidate
+    /// streaming whenever the primary-eye CSR grid is disabled or exceeds its
+    /// entry or byte-size budget.
+    fn lit_with_eye_grid(&self, model: &Model, light: f32, use_eye_grid: bool) -> Picture {
         let (eye, sun) = (eye(), sun());
         let half = (eye + sun).unit();
         let mut out = Picture::new(self.w, self.h);
+        if self.w <= 0 || self.h <= 0 {
+            return out;
+        }
+        let Some((bw, bh, _)) = grid_dims(self.w, self.h) else {
+            return out;
+        };
         let area = (self.w * self.h) as usize;
         let mut depth = vec![f32::MAX; area];
         let mut flat: Vec<Option<(Rgb, bool, Option<Lit>)>> = vec![None; area];
         let n = self.samples;
-        let (blocks, balls) = (self.blocks(model, eye), model.balls());
-        let lamps = model.lamps();
-        let every: Vec<u16> = (0..model.parts.len() as u16).collect();
-        for y in 0..self.h {
-            for x in 0..self.w {
-                let among = &blocks[(y / BLOCK * (self.w / BLOCK + 1) + x / BLOCK) as usize];
-                if among.is_empty() {
-                    continue;
-                }
-                let (mut sum, mut hits, mut house) = ([0.0f32; 3], 0, 0);
-                let mut lamp: Option<Lit> = None;
-                let mut open: Option<f32> = None;
-                let mut deep = 0.0;
-                for j in 0..n {
-                    for i in 0..n {
-                        let at = |p: i32, k: i32| p as f32 + (k as f32 + 0.5) / n as f32;
-                        let from = self.ground(at(x, i), at(y, j)) + eye.times(24.0);
-                        let Some((t, nn, m)) = model.struck(&balls, among, from, eye.times(-1.0))
-                        else {
-                            continue;
+        let pbounds = model.part_bounds();
+        let balls = Model::balls_from_bounds(&pbounds);
+        let sun_blocks = self.sphere_blocks_from_balls(&balls, sun, !model.bites.is_empty(), None);
+        let sun_candidates = |o| {
+            sun_blocks
+                .as_ref()
+                .and_then(|grid| self.block_at(grid, sun, o))
+        };
+        let open_bounds = Model::open_bounds(balls.iter().copied());
+        let trig = feeler_trig();
+        let lamps = model.lamps_from_bounds(&pbounds);
+        let mut every: Option<Vec<usize>> = None;
+        let mut shade_pixel = |x: i32, y: i32, among: &[usize]| {
+            let (mut sum, mut hits, mut house) = ([0.0f32; 3], 0, 0);
+            let mut lamp: Option<Lit> = None;
+            let mut open: Option<f32> = None;
+            let mut deep = 0.0;
+            for j in 0..n {
+                for i in 0..n {
+                    let at = |p: i32, k: i32| p as f32 + (k as f32 + 0.5) / n as f32;
+                    let from = self.ground(at(x, i), at(y, j)) + eye.times(24.0);
+                    let Some((t, nn, m)) = model.struck(&balls, among, from, eye.times(-1.0))
+                    else {
+                        continue;
+                    };
+                    let p = from - eye.times(t);
+                    if p.2 < -0.01 {
+                        continue;
+                    }
+                    hits += 1;
+                    deep += t;
+                    if m.glow {
+                        // Hot in the middle and cooler toward the rim, like
+                        // light through thick glass.
+                        let t = match m.pane(p, nn) {
+                            Some(1.0) => {
+                                // It seethes: brighter and duller drifts.
+                                let drift = smooth(
+                                    (p.0 - 0.5 * p.2) / 0.085 + 60.0,
+                                    (p.1 - 0.5 * p.2) / 0.085 + 60.0,
+                                    93,
+                                ) - 0.5;
+                                let seen = nn.dot(eye).max(0.0).powf(2.0);
+                                (0.25 + 0.58 * seen + 0.46 * drift).clamp(0.05, 0.95)
+                            }
+                            Some(k) if k > 0.0 => 0.9 * k,
+                            _ => {
+                                sum = [sum[0] + 0.09, sum[1] + 0.08, sum[2] + 0.08];
+                                continue;
+                            }
                         };
-                        let p = from - eye.times(t);
-                        if p.2 < -0.01 {
-                            continue;
-                        }
-                        hits += 1;
-                        deep += t;
-                        if m.glow {
-                            // Hot in the middle and cooler toward the rim, like
-                            // light through thick glass.
-                            let t = match m.pane(p, nn) {
-                                Some(1.0) => {
-                                    // It seethes: brighter and duller drifts.
-                                    let drift = smooth(
-                                        (p.0 - 0.5 * p.2) / 0.085 + 60.0,
-                                        (p.1 - 0.5 * p.2) / 0.085 + 60.0,
-                                        93,
-                                    ) - 0.5;
-                                    let seen = nn.dot(eye).max(0.0).powf(2.0);
-                                    (0.25 + 0.58 * seen + 0.46 * drift).clamp(0.05, 0.95)
+                        let (_, all, n) = lamp.unwrap_or((m.rgb, 0.0, 0.0));
+                        lamp = Some((m.rgb, all + t, n + 1.0));
+                        sum = [0, 1, 2].map(|k| sum[k] + m.rgb[k]);
+                        continue;
+                    }
+                    let (tone, window) = m.detail(p, nn);
+                    if window {
+                        sum = [sum[0] + 0.98, sum[1] + 0.85, sum[2] + 0.45];
+                        continue;
+                    }
+                    let facing = nn.dot(sun).max(0.0);
+                    // Inside a break only what still stands is in the way.
+                    let hollow_ray = if model.bites.is_empty() {
+                        None
+                    } else {
+                        let o = p + nn.times(0.02);
+                        let candidates = sun_candidates(o);
+                        let inside = match candidates {
+                            Some(among) => model.sample_among(&balls, among, o),
+                            None => model.sample(&balls, o),
+                        };
+                        inside.map(|_| (o, candidates))
+                    };
+                    let clear = facing > 0.0
+                        && if let Some((o, candidates)) = hollow_ray {
+                            let sun_among = match candidates {
+                                Some(among) => among,
+                                None => {
+                                    every.get_or_insert_with(|| (0..model.parts.len()).collect())
                                 }
-                                Some(k) if k > 0.0 => 0.9 * k,
-                                _ => {
-                                    sum = [sum[0] + 0.09, sum[1] + 0.08, sum[2] + 0.08];
-                                    continue;
-                                }
                             };
-                            let (_, all, n) = lamp.unwrap_or((m.rgb, 0.0, 0.0));
-                            lamp = Some((m.rgb, all + t, n + 1.0));
-                            sum = [0, 1, 2].map(|k| sum[k] + m.rgb[k]);
-                            continue;
-                        }
-                        let (tone, window) = m.detail(p, nn);
-                        if window {
-                            sum = [sum[0] + 0.98, sum[1] + 0.85, sum[2] + 0.45];
-                            continue;
-                        }
-                        let facing = nn.dot(sun).max(0.0);
-                        // Inside a break only what still stands is in the way.
-                        let hollow = !model.bites.is_empty()
-                            && model.sample(&balls, p + nn.times(0.02)).is_some();
-                        let clear = facing > 0.0
-                            && if hollow {
-                                model
-                                    .struck(&balls, &every, p + nn.times(0.02), sun)
-                                    .is_none()
-                            } else {
-                                !model.blocked(&balls, p + nn.times(0.004), sun)
-                            };
-                        let direct = if clear { facing } else { 0.0 };
-                        let sky = 0.5 + 0.5 * nn.2;
-                        let ground = 1.0 - 0.22 * (-p.2 * 7.0).exp();
-                        let tone = if hollow {
-                            // Soot, in broad drifts.
-                            let q = p.times(1.0 / 0.17) + V(50.0, 50.0, 50.0);
-                            let soot = smooth(q.0 + 0.6 * q.2, q.1 - 0.6 * q.2, 61);
-                            tone * (1.12 - 0.36 * soot)
+                            model.struck(&balls, sun_among, o, sun).is_none()
                         } else {
-                            tone
+                            let o = p + nn.times(0.004);
+                            match sun_candidates(o) {
+                                Some(sun_among) => !model.blocked_among(&balls, sun_among, o, sun),
+                                None => !model.blocked(&balls, o, sun),
+                            }
                         };
-                        let open = if hollow {
-                            0.50
-                        } else {
-                            *open.get_or_insert_with(|| model.open(&balls, p, nn))
-                        };
-                        // Weather: broad stains and streaks down the walls.
-                        let along = p.0 * -nn.1 + p.1 * nn.0;
-                        let stain = if nn.2 > 0.7 {
-                            smooth(p.0 / 0.23 + 40.0, p.1 / 0.23 + 40.0, 51)
-                        } else {
-                            smooth(along / 0.07 + 40.0, p.2 / 0.5 + 40.0, 52)
-                        };
-                        let tone = tone * (0.93 + 0.14 * stain);
-                        // Metal mirrors a dark ground, a bright horizon and a
-                        // dimmer sky; the sun is a hard glint in it.
-                        let metal = m.polish();
-                        let away = nn.times(2.0 * nn.dot(eye)) - eye;
-                        let gloss = if metal > 0.0 {
-                            let mirror = mirrored(away.2) * (0.25 + 0.75 * open) * light;
-                            let glint = if clear {
-                                nn.dot(half).max(0.0).powi(48) * 0.95
-                                    + nn.dot(half).max(0.0).powi(10) * 0.10
-                            } else {
-                                0.0
-                            };
-                            metal * (0.20 * mirror + glint)
+                    let hollow = hollow_ray.is_some();
+                    let direct = if clear { facing } else { 0.0 };
+                    let sky = 0.5 + 0.5 * nn.2;
+                    let ground = 1.0 - 0.22 * (-p.2 * 7.0).exp();
+                    let tone = if hollow {
+                        // Soot, in broad drifts.
+                        let q = p.times(1.0 / 0.17) + V(50.0, 50.0, 50.0);
+                        let soot = smooth(q.0 + 0.6 * q.2, q.1 - 0.6 * q.2, 61);
+                        tone * (1.12 - 0.36 * soot)
+                    } else {
+                        tone
+                    };
+                    let open = if hollow {
+                        0.50
+                    } else {
+                        *open.get_or_insert_with(|| model.open_with(&open_bounds, &trig, p, nn))
+                    };
+                    // Weather: broad stains and streaks down the walls.
+                    let along = p.0 * -nn.1 + p.1 * nn.0;
+                    let stain = if nn.2 > 0.7 {
+                        smooth(p.0 / 0.23 + 40.0, p.1 / 0.23 + 40.0, 51)
+                    } else {
+                        smooth(along / 0.07 + 40.0, p.2 / 0.5 + 40.0, 52)
+                    };
+                    let tone = tone * (0.93 + 0.14 * stain);
+                    // Metal mirrors a dark ground, a bright horizon and a
+                    // dimmer sky; the sun is a hard glint in it.
+                    let metal = m.polish();
+                    let away = nn.times(2.0 * nn.dot(eye)) - eye;
+                    let gloss = if metal > 0.0 {
+                        let mirror = mirrored(away.2) * (0.25 + 0.75 * open) * light;
+                        let glint = if clear {
+                            nn.dot(half).max(0.0).powi(48) * 0.95
+                                + nn.dot(half).max(0.0).powi(10) * 0.10
                         } else {
                             0.0
                         };
-                        let round = (0.21 + 0.21 * sky) * (0.28 + 0.72 * open);
-                        let (round, direct) = if self.figure {
-                            (1.22 * round, 1.26 * direct)
-                        } else {
-                            (round, direct)
-                        };
-                        let gloss = if self.figure { 1.5 * gloss } else { gloss };
-                        let l = (round + (1.0 - 0.22 * metal) * direct * (0.80 + 0.20 * open))
-                            * ground
-                            * tone
-                            * light;
-                        house += i32::from(m.house);
-                        // Shadows lean blue and lit faces warm.
-                        let warm = [l * 1.03, l, l * 0.94 + 0.03];
-                        let near = shine(&lamps, p, nn);
-                        sum = [0, 1, 2].map(|k| {
-                            sum[k] + m.rgb[k] * (warm[k] + near[k]) + 0.10 * near[k] + gloss
-                        });
+                        metal * (0.20 * mirror + glint)
+                    } else {
+                        0.0
+                    };
+                    let round = (0.21 + 0.21 * sky) * (0.28 + 0.72 * open);
+                    let (round, direct) = if self.figure {
+                        (1.22 * round, 1.26 * direct)
+                    } else {
+                        (round, direct)
+                    };
+                    let gloss = if self.figure { 1.5 * gloss } else { gloss };
+                    let l = (round + (1.0 - 0.22 * metal) * direct * (0.80 + 0.20 * open))
+                        * ground
+                        * tone
+                        * light;
+                    house += i32::from(m.house);
+                    // Shadows lean blue and lit faces warm.
+                    let warm = [l * 1.03, l, l * 0.94 + 0.03];
+                    let near = shine(&lamps, p, nn);
+                    sum = [0, 1, 2]
+                        .map(|k| sum[k] + m.rgb[k] * (warm[k] + near[k]) + 0.10 * near[k] + gloss);
+                }
+            }
+            if hits * 2 < n * n {
+                return;
+            }
+            let c = sum.map(|v| v / hits as f32);
+            let at = (y * self.w + x) as usize;
+            depth[at] = deep / hits as f32;
+            flat[at] = Some((c, house * 2 > hits, lamp));
+        };
+        let eye_blocks = if use_eye_grid {
+            self.blocks_from_bounds(&pbounds, eye)
+        } else {
+            None
+        };
+        if let Some(blocks) = eye_blocks {
+            for y in 0..self.h {
+                for x in 0..self.w {
+                    let among = blocks.at_pixel(x, y);
+                    if !among.is_empty() {
+                        shade_pixel(x, y, among);
                     }
                 }
-                if hits * 2 < n * n {
-                    continue;
+            }
+        } else {
+            let part_rects: Vec<(usize, usize, usize, usize)> = pbounds
+                .iter()
+                .map(|&(lo, hi)| {
+                    let (xs, ys) = self.projected_cells(lo, hi, eye, bw, bh);
+                    (*xs.start(), *xs.end(), *ys.start(), *ys.end())
+                })
+                .collect();
+            let mut block_scratch = Vec::new();
+            let block = BLOCK as usize;
+            let w_usize = self.w as usize;
+            let h_usize = self.h as usize;
+            for by in 0..bh {
+                let y_start = by * block;
+                if y_start >= h_usize {
+                    break;
                 }
-                let c = sum.map(|v| v / hits as f32);
-                let at = (y * self.w + x) as usize;
-                depth[at] = deep / hits as f32;
-                flat[at] = Some((c, house * 2 > hits, lamp));
+                let y_end = (y_start + block).min(h_usize);
+                for bx in 0..bw {
+                    let x_start = bx * block;
+                    if x_start >= w_usize {
+                        break;
+                    }
+                    let x_end = (x_start + block).min(w_usize);
+                    block_scratch.clear();
+                    for (i, &(x0, x1, y0, y1)) in part_rects.iter().enumerate() {
+                        if (x0..=x1).contains(&bx) && (y0..=y1).contains(&by) {
+                            block_scratch.push(i);
+                        }
+                    }
+                    if block_scratch.is_empty() {
+                        continue;
+                    }
+                    for y in y_start..y_end {
+                        for x in x_start..x_end {
+                            shade_pixel(x as i32, y as i32, &block_scratch);
+                        }
+                    }
+                }
             }
         }
         // Edges as a painter would touch them up: light along the tops, a dark
@@ -1865,14 +2458,19 @@ impl Lens {
     /// highest first. Gives the pixels where it broke.
     pub fn wound(&self, model: &mut Model, n: usize, seed: i32) -> Vec<(f32, f32)> {
         let eye = eye();
-        let top = model.bounds().map_or(1.0, |b| b.1.2);
-        let balls = model.balls();
-        let all: Vec<u16> = (0..model.parts.len() as u16).collect();
+        let pbounds = model.part_bounds();
+        let model_bounds = Model::aggregate_bounds(&pbounds);
+        let top = model_bounds.map_or(1.0, |b| b.1.2);
+        let balls = Model::balls_from_bounds(&pbounds);
+        let blocks = if n > 0 && !model.parts.is_empty() {
+            self.sphere_blocks_from_balls(&balls, eye, false, Some(MAX_WOUND_GRID_CELLS))
+        } else {
+            None
+        };
+        let mut all: Option<Vec<usize>> = None;
         let mut hurt: Vec<V> = Vec::new();
         // Small things take their hits closer together.
-        let wide = model
-            .bounds()
-            .map_or(1.0, |(a, b)| (b.0 - a.0).max(b.1 - a.1));
+        let wide = model_bounds.map_or(1.0, |(a, b)| (b.0 - a.0).max(b.1 - a.1));
         let post = wide < 1.25;
         let mut apart = if post {
             0.17
@@ -1898,7 +2496,14 @@ impl Lens {
                 self.ground(q(1) * self.w as f32, q(2) * self.h as f32)
             };
             let from = at + eye.times(24.0);
-            let Some((t, _, _)) = model.first(&balls, &all, from, eye.times(-1.0)) else {
+            let among = match blocks
+                .as_ref()
+                .and_then(|grid| self.block_at(grid, eye, from))
+            {
+                Some(among) => among,
+                None => all.get_or_insert_with(|| (0..model.parts.len()).collect()),
+            };
+            let Some((t, _, _)) = model.first(&balls, among, from, eye.times(-1.0)) else {
                 continue;
             };
             let p = from - eye.times(t);
@@ -1930,7 +2535,7 @@ impl Lens {
                 model.bites.push((c + side, r * (0.45 + 0.35 * q(8 + j))));
             }
         }
-        model.settle();
+        model.settle(&pbounds);
         hurt.into_iter().map(|p| self.spot(p)).collect()
     }
 
@@ -1938,27 +2543,1572 @@ impl Lens {
     pub fn shadow(&self, model: &Model) -> Picture {
         let sun = sun();
         let mut out = Picture::new(self.w, self.h);
+        if self.w <= 0 || self.h <= 0 {
+            return out;
+        }
         // Light throws no shadow.
         let mut model = model.clone();
         model.parts.retain(|(_, m)| !m.glow);
         let model = &model;
-        let (blocks, balls) = (self.blocks(model, sun), model.balls());
-        let all: Vec<u16> = (0..model.parts.len() as u16).collect();
+        let pbounds = model.part_bounds();
+        let Some(gate_blocks) = self.occupied_from_bounds(&pbounds, sun) else {
+            return out;
+        };
+        let balls = Model::balls_from_bounds(&pbounds);
+        let sun_candidates =
+            self.sphere_blocks_from_balls(&balls, sun, !model.bites.is_empty(), None);
+        let mut all: Option<Vec<usize>> = None;
         for y in 0..self.h {
             for x in 0..self.w {
-                if blocks[(y / BLOCK * (self.w / BLOCK + 1) + x / BLOCK) as usize].is_empty() {
+                if gate_blocks.is_empty_at_pixel(x, y) {
                     continue;
                 }
                 let p = self.ground(x as f32 + 0.5, y as f32 + 0.5);
                 let from = p + V(0.0, 0.0, 0.01);
+                let shadowed = match sun_candidates
+                    .as_ref()
+                    .and_then(|grid| self.block_at(grid, sun, from))
+                {
+                    Some(sun_among) => {
+                        (model.blocked_among(&balls, sun_among, from, sun)
+                            && (model.bites.is_empty()
+                                || model.struck(&balls, sun_among, from, sun).is_some()))
+                            || model.sample_among(&balls, sun_among, from).is_some()
+                    }
+                    None => {
+                        (model.blocked(&balls, from, sun)
+                            && (model.bites.is_empty() || {
+                                let all =
+                                    all.get_or_insert_with(|| (0..model.parts.len()).collect());
+                                model.struck(&balls, all, from, sun).is_some()
+                            }))
+                            || model.sample(&balls, from).is_some()
+                    }
+                };
+                if shadowed {
+                    out.set(x, y, palette::SHADOW);
+                }
+            }
+        }
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Independent unaccelerated AO oracle matching the original per-part scan.
+    fn ref_open(model: &Model, balls: &[(V, f32)], p: V, n: V) -> f32 {
+        const REACH: f32 = 0.34;
+        let side = if n.2.abs() < 0.9 {
+            V(0.0, 0.0, 1.0)
+        } else {
+            V(1.0, 0.0, 0.0)
+        };
+        let a = side.cross(n).unit();
+        let b = n.cross(a);
+        let from = p + n.times(0.012);
+        let near: Vec<&Shape> = model
+            .parts
+            .iter()
+            .zip(balls)
+            .filter(|(_, (c, r))| (*c - from).len() < r.sqrt() + REACH)
+            .map(|((s, _), _)| s)
+            .collect();
+        let mut free = 0.0;
+        for k in 0..7 {
+            let t = k as f32 * std::f32::consts::TAU / 6.0;
+            let d = if k == 6 {
+                n
+            } else {
+                (n.times(0.62) + a.times(t.cos()) + b.times(t.sin())).unit()
+            };
+            let floor = if d.2 < 0.0 { -from.2 / d.2 } else { REACH };
+            let way = near
+                .iter()
+                .filter_map(|s| s.hit(from, d))
+                .map(|h| h.0)
+                .fold(floor.min(REACH), f32::min);
+            free += (way / REACH).clamp(0.0, 1.0);
+        }
+        free / 7.0
+    }
+
+    /// Faithful base `Lens::blocks` oracle projecting each part's geometric AABB.
+    fn ref_blocks(lens: &Lens, model: &Model, along: V) -> (Vec<Vec<usize>>, usize) {
+        let (bw, bh, cells) = grid_dims(lens.w, lens.h).expect("valid test lens dims");
+        let mut out = vec![Vec::new(); cells];
+        for (i, (s, _)) in model.parts.iter().enumerate() {
+            let (lo, hi) = s.bounds();
+            let (mut a, mut b) = ((f32::MAX, f32::MAX), (f32::MIN, f32::MIN));
+            for k in 0..8 {
+                let p = V(
+                    if k & 1 == 0 { lo.0 } else { hi.0 },
+                    if k & 2 == 0 { lo.1 } else { hi.1 },
+                    if k & 4 == 0 { lo.2 } else { hi.2 },
+                );
+                let q = p - along.times(p.2 / along.2);
+                let x = lens.ox + (q.0 - q.1) * 30.0 * lens.zoom;
+                let y = lens.oy + (q.0 + q.1) * 15.0 * lens.zoom;
+                a = (a.0.min(x), a.1.min(y));
+                b = (b.0.max(x), b.1.max(y));
+            }
+            let cell = |v: f32, n: usize| ((v / BLOCK as f32).floor() as usize).min(n - 1);
+            for y in cell(a.1 - 1.0, bh)..=cell(b.1 + 1.0, bh) {
+                for x in cell(a.0 - 1.0, bw)..=cell(b.0 + 1.0, bw) {
+                    out[y * bw + x].push(i);
+                }
+            }
+        }
+        (out, bw)
+    }
+
+    /// Faithful base `Lens::shadow` oracle (base AABB empty-block gate,
+    /// unaccelerated shadow-ray and `sample` scans).
+    fn ref_shadow(lens: &Lens, model: &Model) -> Picture {
+        let sun = sun();
+        let mut out = Picture::new(lens.w, lens.h);
+        if lens.w <= 0 || lens.h <= 0 {
+            return out;
+        }
+        let mut model = model.clone();
+        model.parts.retain(|(_, m)| !m.glow);
+        let (base_blocks, bw) = ref_blocks(lens, &model, sun);
+        let balls = model.balls();
+        let all: Vec<usize> = (0..model.parts.len()).collect();
+        let block = BLOCK as usize;
+        for y in 0..lens.h {
+            for x in 0..lens.w {
+                if base_blocks[y as usize / block * bw + x as usize / block].is_empty() {
+                    continue;
+                }
+                let p = lens.ground(x as f32 + 0.5, y as f32 + 0.5);
+                let from = p + V(0.0, 0.0, 0.01);
                 if model.blocked(&balls, from, sun)
                     && (model.bites.is_empty() || model.struck(&balls, &all, from, sun).is_some())
-                    || model.sample(&balls, p + V(0.0, 0.0, 0.01)).is_some()
+                    || model.sample(&balls, from).is_some()
                 {
                     out.set(x, y, palette::SHADOW);
                 }
             }
         }
         out
+    }
+
+    /// Faithful base `Lens::lit` oracle (base AABB primary-eye blocks,
+    /// unaccelerated shadow rays and `ref_open`).
+    fn ref_lit(lens: &Lens, model: &Model, light: f32) -> Picture {
+        let (eye, sun) = (eye(), sun());
+        let half = (eye + sun).unit();
+        let mut out = Picture::new(lens.w, lens.h);
+        if lens.w <= 0 || lens.h <= 0 {
+            return out;
+        }
+        let area = (lens.w * lens.h) as usize;
+        let mut depth = vec![f32::MAX; area];
+        let mut flat: Vec<Option<(Rgb, bool, Option<Lit>)>> = vec![None; area];
+        let n = lens.samples;
+        let (base_eye_blocks, bw) = ref_blocks(lens, model, eye);
+        let balls = model.balls();
+        let lamps = model.lamps();
+        let every: Vec<usize> = (0..model.parts.len()).collect();
+        let block = BLOCK as usize;
+        for y in 0..lens.h {
+            for x in 0..lens.w {
+                let among = &base_eye_blocks[y as usize / block * bw + x as usize / block];
+                if among.is_empty() {
+                    continue;
+                }
+                let (mut sum, mut hits, mut house) = ([0.0f32; 3], 0, 0);
+                let mut lamp: Option<Lit> = None;
+                let mut open: Option<f32> = None;
+                let mut deep = 0.0;
+                for j in 0..n {
+                    for i in 0..n {
+                        let at = |p: i32, k: i32| p as f32 + (k as f32 + 0.5) / n as f32;
+                        let from = lens.ground(at(x, i), at(y, j)) + eye.times(24.0);
+                        let Some((t, nn, m)) = model.struck(&balls, among, from, eye.times(-1.0))
+                        else {
+                            continue;
+                        };
+                        let p = from - eye.times(t);
+                        if p.2 < -0.01 {
+                            continue;
+                        }
+                        hits += 1;
+                        deep += t;
+                        if m.glow {
+                            let t = match m.pane(p, nn) {
+                                Some(1.0) => {
+                                    let drift = smooth(
+                                        (p.0 - 0.5 * p.2) / 0.085 + 60.0,
+                                        (p.1 - 0.5 * p.2) / 0.085 + 60.0,
+                                        93,
+                                    ) - 0.5;
+                                    let seen = nn.dot(eye).max(0.0).powf(2.0);
+                                    (0.25 + 0.58 * seen + 0.46 * drift).clamp(0.05, 0.95)
+                                }
+                                Some(k) if k > 0.0 => 0.9 * k,
+                                _ => {
+                                    sum = [sum[0] + 0.09, sum[1] + 0.08, sum[2] + 0.08];
+                                    continue;
+                                }
+                            };
+                            let (_, all, count) = lamp.unwrap_or((m.rgb, 0.0, 0.0));
+                            lamp = Some((m.rgb, all + t, count + 1.0));
+                            sum = [0, 1, 2].map(|k| sum[k] + m.rgb[k]);
+                            continue;
+                        }
+                        let (tone, window) = m.detail(p, nn);
+                        if window {
+                            sum = [sum[0] + 0.98, sum[1] + 0.85, sum[2] + 0.45];
+                            continue;
+                        }
+                        let facing = nn.dot(sun).max(0.0);
+                        let hollow = !model.bites.is_empty()
+                            && model.sample(&balls, p + nn.times(0.02)).is_some();
+                        let clear = facing > 0.0
+                            && if hollow {
+                                model
+                                    .struck(&balls, &every, p + nn.times(0.02), sun)
+                                    .is_none()
+                            } else {
+                                !model.blocked(&balls, p + nn.times(0.004), sun)
+                            };
+                        let direct = if clear { facing } else { 0.0 };
+                        let sky = 0.5 + 0.5 * nn.2;
+                        let ground = 1.0 - 0.22 * (-p.2 * 7.0).exp();
+                        let tone = if hollow {
+                            let q = p.times(1.0 / 0.17) + V(50.0, 50.0, 50.0);
+                            let soot = smooth(q.0 + 0.6 * q.2, q.1 - 0.6 * q.2, 61);
+                            tone * (1.12 - 0.36 * soot)
+                        } else {
+                            tone
+                        };
+                        let open = if hollow {
+                            0.50
+                        } else {
+                            *open.get_or_insert_with(|| ref_open(model, &balls, p, nn))
+                        };
+                        let along = p.0 * -nn.1 + p.1 * nn.0;
+                        let stain = if nn.2 > 0.7 {
+                            smooth(p.0 / 0.23 + 40.0, p.1 / 0.23 + 40.0, 51)
+                        } else {
+                            smooth(along / 0.07 + 40.0, p.2 / 0.5 + 40.0, 52)
+                        };
+                        let tone = tone * (0.93 + 0.14 * stain);
+                        let metal = m.polish();
+                        let away = nn.times(2.0 * nn.dot(eye)) - eye;
+                        let gloss = if metal > 0.0 {
+                            let mirror = mirrored(away.2) * (0.25 + 0.75 * open) * light;
+                            let glint = if clear {
+                                nn.dot(half).max(0.0).powi(48) * 0.95
+                                    + nn.dot(half).max(0.0).powi(10) * 0.10
+                            } else {
+                                0.0
+                            };
+                            metal * (0.20 * mirror + glint)
+                        } else {
+                            0.0
+                        };
+                        let round = (0.21 + 0.21 * sky) * (0.28 + 0.72 * open);
+                        let (round, direct) = if lens.figure {
+                            (1.22 * round, 1.26 * direct)
+                        } else {
+                            (round, direct)
+                        };
+                        let gloss = if lens.figure { 1.5 * gloss } else { gloss };
+                        let l = (round + (1.0 - 0.22 * metal) * direct * (0.80 + 0.20 * open))
+                            * ground
+                            * tone
+                            * light;
+                        house += i32::from(m.house);
+                        let warm = [l * 1.03, l, l * 0.94 + 0.03];
+                        let near = shine(&lamps, p, nn);
+                        sum = [0, 1, 2].map(|k| {
+                            sum[k] + m.rgb[k] * (warm[k] + near[k]) + 0.10 * near[k] + gloss
+                        });
+                    }
+                }
+                if hits * 2 < n * n {
+                    continue;
+                }
+                let c = sum.map(|v| v / hits as f32);
+                let at = (y * lens.w + x) as usize;
+                depth[at] = deep / hits as f32;
+                flat[at] = Some((c, house * 2 > hits, lamp));
+            }
+        }
+        let see = |x: i32, y: i32| {
+            if (0..lens.w).contains(&x) && (0..lens.h).contains(&y) {
+                depth[(y * lens.w + x) as usize]
+            } else {
+                f32::MAX
+            }
+        };
+        for y in 0..lens.h {
+            for x in 0..lens.w {
+                let Some((c, house, lamp)) = flat[(y * lens.w + x) as usize] else {
+                    continue;
+                };
+                let d = see(x, y);
+                let gap = if lens.figure {
+                    0.055
+                } else {
+                    0.16 / lens.zoom.max(0.4)
+                };
+                let ink = if lens.figure { 1.7 } else { 1.45 };
+                let up = see(x, y - 1) - d > gap;
+                let left = see(x - 1, y) - d > gap;
+                let under = d - see(x, y + 1) > gap || d - see(x + 1, y) > gap;
+                let foot = see(x, y + 1) == f32::MAX;
+                let k = if under {
+                    0.70
+                } else if up {
+                    1.16
+                } else if left {
+                    1.07
+                } else if foot {
+                    0.80
+                } else {
+                    1.0
+                };
+                let k = 1.0 + ink * (k - 1.0);
+                let k = k * (0.955 + 0.09 * noise(x, y, 37));
+                let mut c = c.map(|v| v * k);
+                let top = c[0].max(c[1]).max(c[2]);
+                if lens.figure && top > 0.62 && lamp.is_none() {
+                    let soft = 0.62 + 0.30 * ((top - 0.62) / 0.42).tanh();
+                    c = c.map(|v| v * soft / top);
+                }
+                let i = if house {
+                    palette::house((c[0] * 0.3 + c[1] * 0.6 + c[2] * 0.1) * 1.05)
+                } else if let Some(l) = lamp {
+                    palette::burning(l.0, l.1 / l.2)
+                } else {
+                    palette::nearest(c)
+                };
+                out.set(x, y, i);
+            }
+        }
+        out
+    }
+
+    /// Independent unaccelerated `Lens::wound` oracle (no block grid).
+    fn ref_wound(lens: &Lens, model: &mut Model, n: usize, seed: i32) -> Vec<(f32, f32)> {
+        let eye = eye();
+        let top = model.bounds().map_or(1.0, |b| b.1.2);
+        let balls = model.balls();
+        let all: Vec<usize> = (0..model.parts.len()).collect();
+        let mut hurt: Vec<V> = Vec::new();
+        let wide = model
+            .bounds()
+            .map_or(1.0, |(a, b)| (b.0 - a.0).max(b.1 - a.1));
+        let post = wide < 1.25;
+        let mut apart = if post {
+            0.17
+        } else {
+            0.62 * (wide / 1.8).clamp(0.45, 1.0)
+        };
+        const TRIES: i32 = 900;
+        for i in 0..4 * TRIES {
+            if hurt.len() == n {
+                break;
+            }
+            if i > 0 && i % TRIES == 0 {
+                apart *= 0.62;
+            }
+            let q = |k: i32| noise(i, k, seed + 71);
+            let at = if hurt.is_empty() && i < 400 {
+                let row = (i % 80) as f32 / 100.0;
+                lens.ground(q(1) * lens.w as f32, row * lens.h as f32)
+            } else {
+                lens.ground(q(1) * lens.w as f32, q(2) * lens.h as f32)
+            };
+            let from = at + eye.times(24.0);
+            let Some((t, _, _)) = model.first(&balls, &all, from, eye.times(-1.0)) else {
+                continue;
+            };
+            let p = from - eye.times(t);
+            let low = top * (0.80 - 0.55 * i as f32 / TRIES as f32).max(0.26);
+            if !post && top > 0.75 && hurt.len() < 2 && p.2 > 0.72 * top {
+                continue;
+            }
+            let low = if hurt.len() < 2 {
+                low.min(0.40 * top)
+            } else {
+                low
+            };
+            if p.2 < low.max(0.13) || hurt.iter().any(|h| (*h - p).len() < apart) {
+                continue;
+            }
+            hurt.push(p);
+            let snug = (wide / 1.6).clamp(0.55, 1.0);
+            let big = snug * if hurt.len() > 2 { 1.12 * snug } else { 1.0 };
+            let r = big * (0.23 + 0.12 * q(3)) * if post { 1.35 } else { 0.6 + 0.4 * top.min(1.2) };
+            let c = p - eye.times(0.05);
+            model.bites.push((c, r));
+            for j in 0..3 {
+                let a = (j as f32 + q(4)) * 2.1;
+                let side = V(a.cos(), a.sin(), 0.35 - 0.5 * q(5 + j)).times(r * 0.85);
+                model.bites.push((c + side, r * (0.45 + 0.35 * q(8 + j))));
+            }
+        }
+        let pbounds = model.part_bounds();
+        model.settle(&pbounds);
+        hurt.into_iter().map(|p| lens.spot(p)).collect()
+    }
+
+    fn assert_wound_eq(
+        got_spots: &[(f32, f32)],
+        ref_spots: &[(f32, f32)],
+        got_model: &Model,
+        ref_model: &Model,
+    ) {
+        assert_eq!(got_spots.len(), ref_spots.len());
+        for (idx, (&(gx, gy), &(rx, ry))) in got_spots.iter().zip(ref_spots).enumerate() {
+            assert_eq!(
+                (gx.to_bits(), gy.to_bits()),
+                (rx.to_bits(), ry.to_bits()),
+                "wound spot {idx} mismatch: got=({gx}, {gy}) ref=({rx}, {ry})"
+            );
+        }
+        assert_eq!(got_model.breaks().len(), ref_model.breaks().len());
+        for (idx, (&(gp, gr), &(rp, rr))) in got_model
+            .breaks()
+            .iter()
+            .zip(ref_model.breaks())
+            .enumerate()
+        {
+            assert_eq!(
+                (gp.0.to_bits(), gp.1.to_bits(), gp.2.to_bits(), gr.to_bits()),
+                (rp.0.to_bits(), rp.1.to_bits(), rp.2.to_bits(), rr.to_bits()),
+                "wound bite {idx} mismatch"
+            );
+        }
+    }
+
+    #[test]
+    fn thin_ellipsoid_ao_and_1px_render_match_oracle() {
+        let mut model = Model::new();
+        model.ball(
+            V(0.11, 0.0, 0.2),
+            V(0.01, 0.01, 1e-7),
+            mat(0.75, 0.75, 0.75),
+        );
+        let balls = model.balls();
+        let open_bounds = Model::open_bounds(balls.iter().copied());
+        let trig = feeler_trig();
+        let p = V(0.0, 0.0, 0.0);
+        let n = V(0.0, 0.0, 1.0);
+
+        let expected = ref_open(&model, &balls, p, n);
+        let got_open = model.open(&balls, p, n);
+        let got_open_with = model.open_with(&open_bounds, &trig, p, n);
+
+        assert!(
+            (expected - 0.936_134_46).abs() < 1e-5,
+            "thin ellipsoid reproducer should give ~0.93613446, got {expected}"
+        );
+        assert_eq!(got_open.to_bits(), expected.to_bits());
+        assert_eq!(got_open_with.to_bits(), expected.to_bits());
+
+        // Adding a horizontal gray slab beneath the thin ellipsoid must render
+        // bit-identically to the unaccelerated oracle on a 1x1 pixel lens.
+        model.slab(V(-0.5, -0.5, -0.1), V(1.0, 1.0, 0.1), mat(0.75, 0.75, 0.75));
+        for samples in [1, 2] {
+            let mut lens = Lens::centred(1, 1);
+            lens.samples = samples;
+            let got = lens.lit(&model, 1.0);
+            let expected_pic = ref_lit(&lens, &model, 1.0);
+            assert_ne!(got.get(0, 0), 0);
+            assert_eq!(
+                got, expected_pic,
+                "1x1 render mismatch for samples={samples}"
+            );
+        }
+        let lens17 = Lens::centred(17, 17);
+        assert_eq!(lens17.lit(&model, 1.0), ref_lit(&lens17, &model, 1.0));
+    }
+
+    #[test]
+    fn open_with_is_bit_identical_to_open_and_oracle() {
+        let mut model = Model::new();
+        model
+            .slab(V(-0.4, -0.4, 0.0), V(0.8, 0.8, 0.25), mat(0.5, 0.5, 0.5))
+            .wedge(
+                V(-0.2, -0.2, 0.25),
+                V(0.4, 0.4, 0.35),
+                0.1,
+                0.08,
+                mat(0.6, 0.4, 0.3),
+            )
+            .cone(
+                V(0.28, 0.15, 0.0),
+                V(0.28, 0.15, 0.55),
+                0.12,
+                0.04,
+                mat(0.3, 0.6, 0.7),
+            )
+            .ball(
+                V(-0.25, 0.25, 0.35),
+                V(0.12, 0.08, 0.15),
+                mat(0.7, 0.7, 0.2),
+            )
+            .ball(
+                V(0.11, 0.0, 0.2),
+                V(0.01, 0.01, 1e-7),
+                mat(0.75, 0.75, 0.75),
+            )
+            .boulder(
+                V(0.55, -0.35, 0.18),
+                V(0.18, 0.14, 0.16),
+                7,
+                soft(0.4, 0.4, 0.35),
+            );
+
+        let balls = model.balls();
+        let open_bounds = Model::open_bounds(balls.iter().copied());
+        let trig = feeler_trig();
+        let normals = [
+            V(0.0, 0.0, 1.0),
+            V(0.0, 0.0, -1.0),
+            V(1.0, 0.0, 0.0),
+            V(0.0, -1.0, 0.0),
+            V(0.3, -0.4, 0.866_025_4).unit(),
+            V(0.435_889_9, 0.0, 0.9).unit(),
+            V(-0.5, 0.6, -0.2).unit(),
+        ];
+        for ix in -2..=2 {
+            for iy in -2..=2 {
+                for iz in 0..=2 {
+                    let p = V(ix as f32 * 0.22, iy as f32 * 0.22, iz as f32 * 0.22);
+                    for &n in &normals {
+                        let expected = ref_open(&model, &balls, p, n);
+                        let got_open = model.open(&balls, p, n);
+                        let got_with = model.open_with(&open_bounds, &trig, p, n);
+                        assert_eq!(got_open.to_bits(), expected.to_bits());
+                        assert_eq!(got_with.to_bits(), expected.to_bits());
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn shallow_wedge_shadow_matches_oracle() {
+        let mut model = Model::new();
+        model
+            .slab(
+                V(-0.02, -0.02, 0.0),
+                V(0.04, 0.04, 0.001),
+                mat(0.5, 0.5, 0.5),
+            )
+            .wedge(
+                V(-0.3, -0.06, 0.01),
+                V(0.15, 1.0, 0.000_04),
+                0.07,
+                0.0,
+                mat(0.5, 0.5, 0.5),
+            );
+        let lens = Lens::centred(17, 17);
+        let from = lens.ground(8.5, 8.5) + V(0.0, 0.0, 0.01);
+        let balls = model.balls();
+        assert!(
+            !model.blocked(&balls, from, sun()),
+            "this case must not be ray-blocked; shadow comes from holds()"
+        );
+        assert!(
+            model.sample(&balls, from).is_some(),
+            "this case must be accepted by sample()/holds()"
+        );
+        let got = lens.shadow(&model);
+        let expected = ref_shadow(&lens, &model);
+        assert_eq!(got.get(8, 8), palette::SHADOW);
+        assert_eq!(got, expected);
+    }
+
+    #[test]
+    fn part_indices_above_u16_max_do_not_wrap() {
+        let mut model = Model::new();
+        let off_mat = mat(0.3, 0.3, 0.3);
+        let off_pos = V(10.0, 10.0, 0.5);
+        let off_rad = V(0.05, 0.05, 0.05);
+        for _ in 0..65_536 {
+            model.ball(off_pos, off_rad, off_mat);
+        }
+        // Place part 65_536 as a centered ball above the origin (not containing
+        // `from`) so only ray blocking (not `sample`) casts the shadow at (0, 0).
+        let hi_mat = mat(0.9, 0.2, 0.2);
+        model.ball(V(0.0, 0.0, 0.5), V(0.35, 0.35, 0.35), hi_mat);
+        assert_eq!(model.parts.len(), 65_537);
+
+        let lens = Lens::centred(1, 1);
+        let balls_pre = model.balls();
+        let from_ground = lens.ground(0.5, 0.5) + V(0.0, 0.0, 0.01);
+        assert!(
+            model.sample(&balls_pre, from_ground).is_none(),
+            "this case must rely on ray blocking, not sample()"
+        );
+        let got = lens.shadow(&model);
+        assert_eq!(got.get(0, 0), palette::SHADOW);
+        assert_eq!(got, ref_shadow(&lens, &model));
+
+        // Verify `Model::meet` also reaches part index 65_536 without wrapping.
+        let hit = model
+            .meet(V(0.0, 0.0, 0.01), sun())
+            .expect("sun ray must hit part 65_536");
+        assert_eq!(hit.2, hi_mat);
+
+        // Verify `Model::bare` (`firm`) does not wrap at >65_536 parts.
+        let mut frame = Model::new();
+        let frame_mat = mat(0.2, 0.8, 0.4);
+        frame.slab(V(-0.2, -0.2, 0.0), V(0.4, 0.4, 0.4), frame_mat);
+        model.bare(&frame);
+        assert_eq!(model.firm, Some(65_537));
+        // Bite covers the bare frame; `struck` must keep it intact because 65_537 >= firm.
+        model.bites.push((V(0.0, 0.0, 0.1), 1.0));
+        let balls = model.balls();
+        let all: Vec<usize> = (0..model.parts.len()).collect();
+        let eye = eye();
+        let from = V(0.0, 0.0, 0.2) + eye.times(24.0);
+        let (_, _, m) = model
+            .struck(&balls, &all, from, eye.times(-1.0))
+            .expect("bare frame at index 65_537 must survive bite");
+        assert_eq!(m, frame_mat);
+    }
+
+    #[test]
+    fn grid_boundaries_match_oracles() {
+        let mut model = Model::new();
+        model
+            .slab(V(-0.35, -0.35, 0.0), V(0.7, 0.7, 0.35), mat(0.6, 0.55, 0.5))
+            .slab(
+                V(0.15, -0.15, 0.35),
+                V(0.25, 0.25, 0.45),
+                mat(0.45, 0.5, 0.6).metal(0.8),
+            )
+            .ball(
+                V(-0.18, 0.22, 0.48),
+                V(0.14, 0.14, 0.14),
+                glow(0.9, 0.7, 0.2),
+            )
+            .cone(V(-0.25, -0.2, 0.0), V(-0.25, -0.2, 0.6), 0.09, 0.03, HOUSE);
+
+        for (w, h) in [
+            (1, 1),
+            (7, 7),
+            (8, 8),
+            (9, 9),
+            (15, 17),
+            (16, 16),
+            (17, 17),
+            (24, 16),
+        ] {
+            let lens = Lens::centred(w, h);
+            assert_eq!(
+                lens.lit(&model, 1.0),
+                ref_lit(&lens, &model, 1.0),
+                "lit mismatch at {w}x{h}"
+            );
+            assert_eq!(
+                lens.shadow(&model),
+                ref_shadow(&lens, &model),
+                "shadow mismatch at {w}x{h}"
+            );
+            let mut m_accel = model.clone();
+            let mut m_ref = model.clone();
+            let s_accel = lens.wound(&mut m_accel, 2, 13);
+            let s_ref = ref_wound(&lens, &mut m_ref, 2, 13);
+            assert_wound_eq(&s_accel, &s_ref, &m_accel, &m_ref);
+        }
+    }
+
+    #[test]
+    fn off_grid_ray_projection_fallback_matches_oracles() {
+        let sun = sun();
+        let mut model = Model::new();
+        // Tall pillar visible inside a tight 16x16 viewport whose upper points
+        // project far outside `[0..bw, 0..bh]` along `sun`.
+        model.slab(
+            V(-0.12, -0.12, 0.0),
+            V(0.24, 0.24, 2.2),
+            mat(0.65, 0.6, 0.55),
+        );
+        // Distant sun blocker placed off-screen along `sun` from the pillar top.
+        let high = V(0.0, 0.0, 1.6);
+        let blocker_at = high + sun.times(2.5) - V(0.2, 0.2, 0.2);
+        model.slab(blocker_at, V(0.4, 0.4, 0.4), mat(0.3, 0.3, 0.35));
+
+        let mut shadow_lens = Lens::centred(16, 16);
+        shadow_lens.oy = 14.0;
+        let lens = Lens {
+            oy: 61.0,
+            samples: 1,
+            ..shadow_lens
+        };
+        let balls = model.balls();
+        let sun_blocks = lens
+            .sphere_blocks_from_balls(&balls, sun, false, None)
+            .expect("normal lens/model must build sphere grid");
+        assert!(
+            lens.block_at(&sun_blocks, sun, high).is_none(),
+            "test must exercise off-grid block_at == None fallback"
+        );
+
+        assert_eq!(lens.lit(&model, 1.0), ref_lit(&lens, &model, 1.0));
+        assert_eq!(shadow_lens.shadow(&model), ref_shadow(&shadow_lens, &model));
+
+        // Bite into the pillar at the sole sample of pixel (7, 5). Its torn
+        // edge faces the sun, with the off-screen blocker in the way.
+        let eye = eye();
+        let from = lens.ground(7.5, 5.5) + eye.times(24.0);
+        let blocks = lens.blocks_from_bounds(&model.part_bounds(), eye).unwrap();
+        let among = blocks.at_pixel(7, 5);
+        let (first, _, _) = model.first(&balls, among, from, eye.times(-1.0)).unwrap();
+        model.bites.push((from - eye.times(first), 0.04));
+        let (t, n, m) = model.struck(&balls, among, from, eye.times(-1.0)).unwrap();
+        let p = from - eye.times(t);
+        assert!(t > first && p.2 > 0.0 && !m.glow && !m.detail(p, n).1);
+        let o = p + n.times(0.02);
+        assert!(!model.bites.is_empty() && model.sample(&balls, o).is_some());
+        let sun_blocks = lens
+            .sphere_blocks_from_balls(&balls, sun, true, None)
+            .unwrap();
+        assert!(lens.block_at(&sun_blocks, sun, o).is_none());
+        assert!(n.dot(sun) > 0.0 && model.struck(&balls, &[1], o, sun).is_some());
+        assert_eq!(lens.lit(&model, 1.0), ref_lit(&lens, &model, 1.0));
+        assert_eq!(shadow_lens.shadow(&model), ref_shadow(&shadow_lens, &model));
+
+        // Exercise off-grid `block_at == None` in `Lens::shadow` (high zoom lifts
+        // `from = p + (0, 0, 0.01)` above `y = 0` so `by < 0`).
+        let mut zoomed = Lens::centred(16, 16);
+        zoomed.zoom = 8.0;
+        let mut flat = Model::new();
+        flat.slab(V(-0.4, -0.4, 0.0), V(0.8, 0.8, 0.2), mat(0.5, 0.5, 0.5));
+        let zp = zoomed.ground(8.5, 0.5) + V(0.0, 0.0, 0.01);
+        let zb = zoomed
+            .sphere_blocks_from_balls(&flat.balls(), sun, false, None)
+            .expect("zoom=8 lens must build sphere grid");
+        assert!(
+            zoomed.block_at(&zb, sun, zp).is_none(),
+            "zoomed shadow test must exercise off-grid block_at == None fallback"
+        );
+        assert_eq!(zoomed.shadow(&flat), ref_shadow(&zoomed, &flat));
+    }
+
+    #[test]
+    fn overlapping_parts_and_materials_match_oracles() {
+        let mut model = Model::new();
+        model
+            .slab(
+                V(-0.6, -0.6, 0.0),
+                V(1.2, 1.2, 0.12),
+                soft(0.45, 0.44, 0.42).with(Pattern::Panels(0.25)),
+            )
+            .taper(
+                V(-0.4, -0.4, 0.10),
+                V(0.8, 0.8, 0.5),
+                [0.05, 0.12, 0.08, 0.04],
+                mat(0.58, 0.52, 0.48).with(Pattern::Bricks(0.14)),
+            )
+            .slab(
+                V(-0.25, -0.35, 0.25),
+                V(0.55, 0.45, 0.45),
+                HOUSE.with(Pattern::Hull(0.2)),
+            )
+            .wedge(
+                V(-0.3, -0.2, 0.55),
+                V(0.6, 0.5, 0.28),
+                0.05,
+                0.22,
+                mat(0.7, 0.68, 0.35).with(Pattern::Hazard(0.16)).metal(0.9),
+            )
+            .rod(
+                V(0.22, 0.18, 0.1),
+                V(0.32, -0.15, 0.95),
+                0.08,
+                mat(0.7, 0.72, 0.76).with(Pattern::Ribs(0.1)).metal(0.95),
+            )
+            .cone(
+                V(-0.32, 0.28, 0.1),
+                V(-0.32, 0.28, 0.8),
+                0.15,
+                0.07,
+                glow(0.3, 0.95, 0.4).with(Pattern::Vat(0.1, 0.8)),
+            )
+            .ball(
+                V(0.05, 0.32, 0.45),
+                V(0.18, 0.14, 0.20),
+                mat(0.55, 0.42, 0.38).with(Pattern::Flesh(0.15)),
+            )
+            .boulder(
+                V(-0.42, -0.25, 0.24),
+                V(0.22, 0.20, 0.22),
+                11,
+                soft(0.35, 0.5, 0.3).with(Pattern::Leaves(0.18)),
+            )
+            .drift(
+                (V(-0.42, -0.25, 0.24), V(0.22, 0.20, 0.22), 11),
+                0.30,
+                0.04,
+                soft(0.82, 0.84, 0.88).with(Pattern::Mottle(0.12)),
+            )
+            .block(
+                (V(0.0, 0.0, 0.65), V(0.25, 0.2, 0.95)),
+                (V(1.0, 0.0, 0.0), V(0.0, 1.0, 0.0)),
+                (0.12, 0.08),
+                (0.06, 0.05),
+                mat(0.5, 0.55, 0.65).with(Pattern::Windows(0.15)),
+            )
+            .slab(
+                V(-0.15, -0.15, 0.72),
+                V(0.3, 0.3, 0.12),
+                glow(0.95, 0.82, 0.35).with(Pattern::Panels(0.1)),
+            );
+
+        for figure in [false, true] {
+            for samples in [1, 2] {
+                let mut lens = Lens::centred(40, 36);
+                lens.oy = 26.0;
+                lens.figure = figure;
+                lens.samples = samples;
+                let light = if figure { 0.8 } else { 1.0 };
+                assert_eq!(
+                    lens.lit(&model, light),
+                    ref_lit(&lens, &model, light),
+                    "lit mismatch for figure={figure} samples={samples}"
+                );
+            }
+        }
+        let mut lens = Lens::centred(40, 36);
+        lens.oy = 26.0;
+        assert_eq!(lens.shadow(&model), ref_shadow(&lens, &model));
+    }
+
+    #[test]
+    fn hollow_bitten_models_wound_lit_shadow_match_oracles() {
+        // Wide, tall building with bare steel frame and leak glow.
+        let mut building = Model::new();
+        building
+            .slab(V(-0.8, -0.8, 0.0), V(1.6, 1.6, 0.08), soft(0.4, 0.4, 0.4))
+            .slab(
+                V(-0.65, -0.65, 0.08),
+                V(1.3, 1.3, 0.95),
+                mat(0.62, 0.58, 0.54).with(Pattern::Panels(0.3)),
+            )
+            .wedge(V(-0.7, -0.7, 1.03), V(1.4, 1.4, 0.35), 0.2, 0.2, HOUSE)
+            .slab(V(-0.15, -0.15, 1.1), V(0.3, 0.3, 0.35), glow(0.9, 0.3, 0.1));
+        let mut frame = Model::new();
+        frame
+            .rod(
+                V(-0.5, -0.5, 0.0),
+                V(-0.5, -0.5, 0.9),
+                0.06,
+                mat(0.3, 0.32, 0.35),
+            )
+            .rod(
+                V(0.5, 0.5, 0.0),
+                V(0.5, 0.5, 0.9),
+                0.06,
+                mat(0.3, 0.32, 0.35),
+            );
+        building.bare(&frame);
+        building.leak = Some([0.2, 0.95, 0.35]);
+
+        let mut lens = Lens::centred(48, 44);
+        lens.oy = 32.0;
+        let mut b_accel = building.clone();
+        let mut b_ref = building.clone();
+        let spots_accel = lens.wound(&mut b_accel, 4, 17);
+        let spots_ref = ref_wound(&lens, &mut b_ref, 4, 17);
+        assert!(!spots_accel.is_empty());
+        assert_wound_eq(&spots_accel, &spots_ref, &b_accel, &b_ref);
+        assert_eq!(lens.lit(&b_accel, 1.0), ref_lit(&lens, &b_ref, 1.0));
+        assert_eq!(lens.shadow(&b_accel), ref_shadow(&lens, &b_ref));
+
+        // Narrow post (`wide < 1.25`) exercising the `post` branch in `wound`.
+        let mut post = Model::new();
+        post.slab(V(-0.2, -0.2, 0.0), V(0.4, 0.4, 0.8), mat(0.5, 0.55, 0.6));
+        let lens_small = Lens::centred(24, 24);
+        let mut p_accel = post.clone();
+        let mut p_ref = post.clone();
+        let sp_accel = lens_small.wound(&mut p_accel, 3, 5);
+        let sp_ref = ref_wound(&lens_small, &mut p_ref, 3, 5);
+        assert_wound_eq(&sp_accel, &sp_ref, &p_accel, &p_ref);
+        assert_eq!(
+            lens_small.lit(&p_accel, 1.0),
+            ref_lit(&lens_small, &p_ref, 1.0)
+        );
+        assert_eq!(lens_small.shadow(&p_accel), ref_shadow(&lens_small, &p_ref));
+    }
+
+    #[test]
+    fn grazing_rays_match_oracles() {
+        let eye = eye();
+        let sun = sun();
+        let mut model = Model::new();
+        // Thin vertical fin, razor-thin horizontal plate, tangent spheres, and
+        // cones aligned nearly along `eye` and `sun`.
+        model
+            .slab(V(-0.4, -0.002, 0.0), V(0.8, 0.004, 0.6), mat(0.6, 0.6, 0.6))
+            .slab(V(-0.4, -0.4, 0.35), V(0.8, 0.8, 0.003), mat(0.5, 0.55, 0.6))
+            .ball(V(0.0, 0.0, 0.2), V(0.2, 0.2, 0.2), mat(0.7, 0.4, 0.4))
+            .ball(V(0.4, 0.0, 0.2), V(0.2, 0.2, 0.2), mat(0.4, 0.7, 0.4))
+            .cone(
+                V(-0.2, 0.2, 0.05),
+                V(-0.2, 0.2, 0.05) + eye.times(0.5),
+                0.08,
+                0.02,
+                mat(0.4, 0.4, 0.75),
+            )
+            .cone(
+                V(0.2, -0.2, 0.05),
+                V(0.2, -0.2, 0.05) + sun.times(0.5),
+                0.08,
+                0.02,
+                mat(0.75, 0.65, 0.3),
+            );
+
+        let mut lens = Lens::centred(32, 32);
+        lens.oy = 22.0;
+        assert_eq!(lens.lit(&model, 1.0), ref_lit(&lens, &model, 1.0));
+        assert_eq!(lens.shadow(&model), ref_shadow(&lens, &model));
+
+        let balls = model.balls();
+        let open_bounds = Model::open_bounds(balls.iter().copied());
+        let trig = feeler_trig();
+        for p in [
+            V(0.2, 0.0, 0.2),
+            V(0.0, 0.002, 0.35),
+            V(-0.2, 0.2, 0.05),
+            V(0.2, -0.2, 0.05),
+        ] {
+            for n in [V(0.0, 0.0, 1.0), V(0.0, 1.0, 0.0), eye, sun] {
+                assert_eq!(
+                    model.open_with(&open_bounds, &trig, p, n).to_bits(),
+                    ref_open(&model, &balls, p, n).to_bits()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn bounds_helpers_match_public_methods() {
+        let empty = Model::new();
+        let eb = empty.part_bounds();
+        assert_eq!(Model::aggregate_bounds(&eb), empty.bounds());
+        assert_eq!(Model::balls_from_bounds(&eb), empty.balls());
+        assert_eq!(empty.lamps_from_bounds(&eb), empty.lamps());
+
+        let mut model = Model::new();
+        model
+            .slab(V(-0.5, -0.2, 0.0), V(1.0, 0.6, 0.4), mat(0.5, 0.5, 0.5))
+            .cone(
+                V(0.1, 0.2, 0.0),
+                V(0.3, 0.4, 0.9),
+                0.2,
+                0.05,
+                glow(1.0, 0.5, 0.2),
+            )
+            .ball(V(-0.3, 0.5, 0.7), V(0.15, 0.25, 0.1), mat(0.3, 0.6, 0.8));
+
+        let pb = model.part_bounds();
+        assert_eq!(Model::aggregate_bounds(&pb), model.bounds());
+        assert_eq!(Model::balls_from_bounds(&pb), model.balls());
+        assert_eq!(model.lamps_from_bounds(&pb), model.lamps());
+    }
+
+    #[test]
+    fn wound_large_canvas_does_not_overflow_or_allocate_grid() {
+        // Checked grid dimensions handle negative and huge inputs gracefully.
+        assert_eq!(grid_dims(-1, 16), None);
+        assert_eq!(grid_dims(16, -1), None);
+        assert_eq!(grid_dims(0, 0), Some((1, 1, 1)));
+        #[cfg(target_pointer_width = "64")]
+        assert_eq!(grid_dims(524_280, 524_280), Some((65_536, 65_536, 1 << 32)));
+        #[cfg(target_pointer_width = "32")]
+        assert_eq!(grid_dims(524_280, 524_280), None);
+
+        // 524280x524280 canvas overflows i32 `bw * bh`
+        // (`65536 * 65536`) and exceeds `MAX_WOUND_GRID_CELLS`.
+        let lens = Lens::centred(524_280, 524_280);
+        let mut model = Model::new();
+        model.slab(V(-0.5, -0.5, 0.0), V(1.0, 1.0, 0.5), mat(0.75, 0.75, 0.75));
+        assert!(
+            lens.sphere_blocks_from_balls(&model.balls(), eye(), false, Some(MAX_WOUND_GRID_CELLS))
+                .is_none(),
+            "giant canvas must skip wound grid allocation"
+        );
+        let mut ref_model = model.clone();
+        let got = lens.wound(&mut model, 1, 1);
+        let expected = ref_wound(&lens, &mut ref_model, 1, 1);
+        assert!(got.is_empty(), "the empty model must have no wounds");
+        assert_wound_eq(&got, &expected, &model, &ref_model);
+
+        // `wound` with `n == 0` skips grid building but still runs `settle`.
+        let normal = Lens::centred(32, 32);
+        let mut zero_model = Model::new();
+        zero_model.slab(V(-0.4, -0.4, 0.0), V(0.8, 0.8, 0.5), mat(0.6, 0.6, 0.6));
+        assert!(zero_model.fallen.is_none());
+        let mut zero_ref = zero_model.clone();
+        let zero_got = normal.wound(&mut zero_model, 0, 7);
+        let zero_expected = ref_wound(&normal, &mut zero_ref, 0, 7);
+        assert!(zero_got.is_empty());
+        assert!(
+            zero_model.fallen.is_some(),
+            "wound(n=0) must still call model.settle()"
+        );
+        assert_wound_eq(&zero_got, &zero_expected, &zero_model, &zero_ref);
+    }
+
+    #[test]
+    fn thin_ellipsoid_shadow_lit_wound_match_base_oracles() {
+        let gray = mat(0.75, 0.75, 0.75);
+
+        // Reproducer 1: `shadow`, pixel (7, 2) -> base 1.
+        let mut shadow_lens = Lens::centred(17, 17);
+        shadow_lens.samples = 1;
+        let mut shadow_model = Model::new();
+        shadow_model
+            .slab(V(-0.5, -0.5, -0.1), V(1.0, 1.0, 0.1), gray)
+            .ball(V(-0.2, -0.125, 0.2), V(0.01, 0.1, 1e-5), gray);
+        assert!(
+            shadow_lens
+                .sphere_blocks_from_balls(&shadow_model.balls(), sun(), false, None)
+                .is_some(),
+            "shadow reproducer must exercise the sphere candidate grid"
+        );
+        let got_shadow = shadow_lens.shadow(&shadow_model);
+        let ref_sh = ref_shadow(&shadow_lens, &shadow_model);
+        assert_eq!(got_shadow.get(7, 2), 1);
+        assert_eq!(got_shadow, ref_sh);
+
+        // Reproducer 2: `lit`, pixel (8, 4) -> base 38.
+        let mut lit_lens = Lens::centred(17, 17);
+        lit_lens.samples = 1;
+        let mut lit_model = Model::new();
+        lit_model
+            .slab(V(-0.5, -0.5, -0.1), V(1.0, 1.0, 0.1), gray)
+            .ball(V(-0.25, 0.125, 0.2), V(0.01, 0.1, 1e-7), gray);
+        assert!(
+            lit_lens
+                .sphere_blocks_from_balls(&lit_model.balls(), sun(), false, None)
+                .is_some(),
+            "lit reproducer must exercise the sphere candidate grid"
+        );
+        let got_lit = lit_lens.lit(&lit_model, 1.0);
+        let ref_l = ref_lit(&lit_lens, &lit_model, 1.0);
+        assert_eq!(got_lit.get(8, 4), 38);
+        assert_eq!(got_lit, ref_l);
+
+        // Reproducer 3: `wound(1, 0)`, zoom 2.0 -> base (10.752026, 0.84999657).
+        let mut wound_lens = Lens::centred(17, 17);
+        wound_lens.samples = 1;
+        wound_lens.zoom = 2.0;
+        let mut wound_model = Model::new();
+        wound_model
+            .slab(V(-0.5, -0.5, -0.1), V(1.0, 1.0, 0.1), gray)
+            .ball(V(0.05, 0.35, 0.2), V(0.25, 0.01, 1e-5), gray);
+        assert!(
+            wound_lens
+                .sphere_blocks_from_balls(
+                    &wound_model.balls(),
+                    eye(),
+                    false,
+                    Some(MAX_WOUND_GRID_CELLS),
+                )
+                .is_some(),
+            "wound reproducer must exercise the sphere candidate grid"
+        );
+        let mut wound_ref_model = wound_model.clone();
+        let got_spots = wound_lens.wound(&mut wound_model, 1, 0);
+        let ref_spots = ref_wound(&wound_lens, &mut wound_ref_model, 1, 0);
+        assert_eq!(got_spots.len(), 1);
+        assert!(
+            (got_spots[0].0 - 10.752_026).abs() < 1e-4
+                && (got_spots[0].1 - 0.849_996_57).abs() < 1e-4,
+            "unexpected wound spot: {:?}",
+            got_spots[0]
+        );
+        assert_wound_eq(&got_spots, &ref_spots, &wound_model, &wound_ref_model);
+
+        // Extreme coordinates fall back cleanly from sphere grid to all-parts scan.
+        let mut far = Model::new();
+        far.ball(V(200.0, 0.0, 0.0), V(0.5, 0.5, 0.5), gray);
+        assert!(
+            lit_lens
+                .sphere_blocks_from_balls(&far.balls(), sun(), false, None)
+                .is_none(),
+            "extreme part coordinates must fall back cleanly"
+        );
+        assert_eq!(lit_lens.lit(&far, 1.0), ref_lit(&lit_lens, &far, 1.0));
+        assert_eq!(lit_lens.shadow(&far), ref_shadow(&lit_lens, &far));
+    }
+
+    #[test]
+    fn shallow_wedge_alone_respects_base_empty_block_gate() {
+        let lens = Lens::centred(17, 17);
+        let from = lens.ground(8.5, 8.5) + V(0.0, 0.0, 0.01);
+
+        // Shallow wedge ALONE (without slab): `sample` accepts `from`, but
+        // base's AABB empty-block gate skips (8, 8) -> both return 0.
+        let mut wedge_only = Model::new();
+        wedge_only.wedge(
+            V(-0.3, -0.06, 0.01),
+            V(0.15, 1.0, 0.000_04),
+            0.07,
+            0.0,
+            mat(0.5, 0.5, 0.5),
+        );
+        let balls = wedge_only.balls();
+        assert!(
+            wedge_only.sample(&balls, from).is_some(),
+            "this case must still be accepted by sample()/holds()"
+        );
+        let got_alone = lens.shadow(&wedge_only);
+        let ref_alone = ref_shadow(&lens, &wedge_only);
+        assert_eq!(got_alone.get(8, 8), 0);
+        assert_eq!(ref_alone.get(8, 8), 0);
+        assert_eq!(got_alone, ref_alone);
+
+        // Adding the slab occupies block (1, 1) -> both return SHADOW (1).
+        let mut slab_and_wedge = Model::new();
+        slab_and_wedge
+            .slab(
+                V(-0.02, -0.02, 0.0),
+                V(0.04, 0.04, 0.001),
+                mat(0.5, 0.5, 0.5),
+            )
+            .wedge(
+                V(-0.3, -0.06, 0.01),
+                V(0.15, 1.0, 0.000_04),
+                0.07,
+                0.0,
+                mat(0.5, 0.5, 0.5),
+            );
+        let got_both = lens.shadow(&slab_and_wedge);
+        let ref_both = ref_shadow(&lens, &slab_and_wedge);
+        assert_eq!(got_both.get(8, 8), palette::SHADOW);
+        assert_eq!(ref_both.get(8, 8), palette::SHADOW);
+        assert_eq!(got_both, ref_both);
+
+        // Verify `ref_lit` matches `Lens::lit`'s base AABB primary-eye block gate
+        // on a thin ellipsoid without a slab underneath.
+        let mut thin_only = Model::new();
+        thin_only.ball(
+            V(0.05, 0.35, 0.2),
+            V(0.25, 0.01, 1e-5),
+            mat(0.75, 0.75, 0.75),
+        );
+        let mut thin_lens = Lens::centred(17, 17);
+        thin_lens.samples = 1;
+        thin_lens.zoom = 2.0;
+        assert_eq!(
+            thin_lens.lit(&thin_only, 1.0),
+            ref_lit(&thin_lens, &thin_only, 1.0)
+        );
+    }
+
+    #[test]
+    fn candidate_grid_entry_budget_bounds_storage_and_matches_oracle() {
+        // cell count (65,536) is within
+        // `MAX_WOUND_GRID_CELLS`, but 256 overlapping spheres at zoom 64 would
+        // require 16,777,216 candidate entries (~133 MiB) without an entry cap.
+        let mut lens = Lens::centred(2040, 2040);
+        lens.zoom = 64.0;
+        assert_eq!(
+            grid_dims(lens.w, lens.h),
+            Some((256, 256, MAX_WOUND_GRID_CELLS))
+        );
+
+        let mut model = Model::new();
+        let gray = mat(0.7, 0.7, 0.7);
+        for _ in 0..256 {
+            model.ball(V(0.0, 0.0, 0.0), V(0.6, 0.001, 0.001), gray);
+        }
+        let balls = model.balls();
+        assert!(
+            lens.sphere_blocks_from_balls(&balls, eye(), false, Some(MAX_WOUND_GRID_CELLS))
+                .is_none(),
+            "wound candidate grid must reject entry counts above MAX_CANDIDATE_GRID_ENTRIES"
+        );
+        assert!(
+            lens.sphere_blocks_from_balls(&balls, sun(), false, None)
+                .is_none(),
+            "lit/shadow candidate grid must also enforce MAX_CANDIDATE_GRID_ENTRIES"
+        );
+
+        let mut ref_model = model.clone();
+        let got = lens.wound(&mut model, 3, 11);
+        let expected = ref_wound(&lens, &mut ref_model, 3, 11);
+        assert_wound_eq(&got, &expected, &model, &ref_model);
+
+        // A typical building-sized model stays well below the entry budget,
+        // builds a compact CSR grid with strictly ascending part indices per
+        // cell, and matches `ref_blocks` for AABB projection.
+        let mut building = Model::new();
+        for ix in 0..4 {
+            for iy in 0..4 {
+                let x = -1.2 + ix as f32 * 0.6;
+                let y = -1.2 + iy as f32 * 0.6;
+                building
+                    .slab(V(x, y, 0.0), V(0.55, 0.55, 0.45), mat(0.6, 0.58, 0.55))
+                    .slab(V(x + 0.1, y + 0.1, 0.45), V(0.35, 0.35, 0.35), HOUSE)
+                    .rod(
+                        V(x + 0.25, y + 0.25, 0.8),
+                        V(x + 0.25, y + 0.25, 1.25),
+                        0.05,
+                        mat(0.4, 0.45, 0.5),
+                    );
+            }
+        }
+        let b_lens = Lens::centred(380, 340);
+        let b_bounds = building.part_bounds();
+        let b_balls = Model::balls_from_bounds(&b_bounds);
+        let eye_grid = b_lens
+            .sphere_blocks_from_balls(&b_balls, eye(), false, Some(MAX_WOUND_GRID_CELLS))
+            .expect("normal building must stay well within candidate entry budget");
+        let sun_grid = b_lens
+            .sphere_blocks_from_balls(&b_balls, sun(), false, None)
+            .expect("normal building sun grid must stay well within candidate entry budget");
+        assert!(
+            eye_grid.entries.len() < MAX_CANDIDATE_GRID_ENTRIES / 10,
+            "unexpectedly large building eye grid: {} entries",
+            eye_grid.entries.len()
+        );
+        assert!(
+            sun_grid.entries.len() < MAX_CANDIDATE_GRID_ENTRIES / 10,
+            "unexpectedly large building sun grid: {} entries",
+            sun_grid.entries.len()
+        );
+        for grid in [&eye_grid, &sun_grid] {
+            for c in 0..grid.bw * grid.bh {
+                let slice = grid.cell(c);
+                assert!(
+                    slice.windows(2).all(|w| w[0] < w[1]),
+                    "CSR cell {c} indices must be strictly ascending"
+                );
+            }
+        }
+
+        let csr_aabb = b_lens
+            .blocks_from_bounds(&b_bounds, eye())
+            .expect("building AABB CSR grid");
+        let (ref_aabb, ref_bw) = ref_blocks(&b_lens, &building, eye());
+        assert_eq!(csr_aabb.bw, ref_bw);
+        assert_eq!(csr_aabb.bw * csr_aabb.bh, ref_aabb.len());
+        for (c, expected_cell) in ref_aabb.iter().enumerate() {
+            assert_eq!(csr_aabb.cell(c), expected_cell.as_slice());
+        }
+    }
+
+    #[test]
+    fn owners_grid_widens_past_u16_max() {
+        let mut model = Model::new();
+        let lo_mat = mat(0.2, 0.3, 0.8);
+        let hi_mat = HOUSE;
+        for _ in 0..usize::from(u16::MAX) {
+            model.slab(V(0.0, 0.0, 0.0), V(0.01, 0.01, 0.01), lo_mat);
+        }
+        let origin = V(0.005, 0.005, 0.005);
+        let narrow = model.owners_grid(&model.part_bounds(), origin, 0.01, [1, 1, 1]);
+        assert!(matches!(narrow, Owners::Narrow(_)));
+        assert_eq!(narrow.len(), 1);
+        assert!(narrow.is_full(0));
+        assert_eq!(narrow.get(0), usize::from(u16::MAX));
+        assert_eq!(model.owned_part(narrow.get(0), origin).0, lo_mat);
+
+        // Adding part index 65_535 (1-based owner 65_536) must widen to `Wide`.
+        model.slab(V(0.0, 0.0, 0.0), V(0.01, 0.01, 0.01), hi_mat);
+        let wide = model.owners_grid(&model.part_bounds(), origin, 0.01, [1, 1, 1]);
+        assert!(matches!(wide, Owners::Wide(_)));
+        assert_eq!(wide.len(), 1);
+        assert!(wide.is_full(0));
+        assert_eq!(wide.get(0), usize::from(u16::MAX) + 1);
+        assert_eq!(model.owned_part(wide.get(0), origin).0, hi_mat);
+    }
+
+    #[test]
+    fn primary_eye_grid_budget_and_byte_overflow_guards() {
+        // 2040x2040 zoom-64 lens with 8,192 overlapping
+        // unit spheres would require 536,870,912 CSR entries (4 GiB native /
+        // 2 GiB wasm32) without an entry cap. `blocks_from_bounds` must reject
+        // it in the zero-allocation pre-pass.
+        let mut lens = Lens::centred(2040, 2040);
+        lens.zoom = 64.0;
+        let gray = mat(0.7, 0.7, 0.7);
+        let mut model = Model::new();
+        for _ in 0..8_192 {
+            model.ball(V(0.0, 0.0, 0.0), V(1.0, 1.0, 1.0), gray);
+        }
+        let pbounds = model.part_bounds();
+        assert!(
+            lens.blocks_from_bounds(&pbounds, eye()).is_none(),
+            "2040x2040 zoom-64 lens with 8,192 overlapping unit spheres must exceed entry budget"
+        );
+        assert!(
+            lens.blocks_from_bounds(&pbounds[..512], eye()).is_none(),
+            "2040x2040 zoom-64 lens with 512 overlapping unit spheres must also exceed entry budget"
+        );
+
+        // Synthetic byte-size and arithmetic overflow guards in `BlockGrid::build`
+        // (all rejected before any allocation on both 32-bit and 64-bit targets).
+        let elem_size = std::mem::size_of::<usize>();
+        let max_elems = (isize::MAX as usize) / elem_size;
+        assert!(
+            BlockGrid::build(usize::MAX, 1, usize::MAX, 0, None, |_| (0..=0, 0..=0)).is_none(),
+            "cells + 1 overflow must return None"
+        );
+        assert!(
+            BlockGrid::build(max_elems, 1, max_elems, 0, None, |_| (0..=0, 0..=0)).is_none(),
+            "offsets byte size > isize::MAX must return None"
+        );
+        assert!(
+            BlockGrid::build(1, 1, 1, 1, None, |_| (0..=max_elems, 0..=0)).is_none(),
+            "entries byte size > isize::MAX must return None"
+        );
+        assert!(
+            BlockGrid::build(1, 1, 1, 1, None, |_| (0..=usize::MAX, 0..=0)).is_none(),
+            "span_x + 1 overflow must return None"
+        );
+        let half_elems = max_elems / 2 + 1;
+        assert!(
+            BlockGrid::build(half_elems, 1, half_elems, 1, None, |_| {
+                (0..=(half_elems - 1), 0..=0)
+            })
+            .is_none(),
+            "combined offsets + entries byte size > isize::MAX must return None"
+        );
+        assert!(
+            BlockGrid::build(2, 2, 3, 0, None, |_| (0..=0, 0..=0)).is_none(),
+            "mismatched bw * bh != cells must return None"
+        );
+    }
+
+    #[test]
+    fn lit_streaming_fallback_matches_oracle_bit_identically() {
+        let mut model = Model::new();
+        model
+            .slab(
+                V(-0.45, -0.45, 0.0),
+                V(0.9, 0.9, 0.2),
+                mat(0.55, 0.52, 0.48).with(Pattern::Panels(0.2)),
+            )
+            .wedge(
+                V(-0.3, -0.25, 0.2),
+                V(0.6, 0.5, 0.3),
+                0.08,
+                0.15,
+                HOUSE.with(Pattern::Hull(0.18)),
+            )
+            .slab(
+                V(0.12, -0.18, 0.3),
+                V(0.22, 0.22, 0.35),
+                mat(0.65, 0.68, 0.72).metal(0.9),
+            )
+            .ball(
+                V(-0.18, 0.18, 0.45),
+                V(0.14, 0.14, 0.14),
+                glow(0.95, 0.72, 0.22),
+            )
+            .cone(
+                V(-0.28, -0.22, 0.0),
+                V(-0.28, -0.22, 0.65),
+                0.09,
+                0.03,
+                mat(0.35, 0.5, 0.6),
+            );
+
+        for (w, h) in [(1, 1), (7, 9), (8, 8), (17, 17), (25, 19)] {
+            for figure in [false, true] {
+                for samples in [1, 2] {
+                    let mut lens = Lens::centred(w, h);
+                    lens.figure = figure;
+                    lens.samples = samples;
+                    let light = if figure { 0.85 } else { 1.0 };
+                    let streamed = lens.lit_with_eye_grid(&model, light, false);
+                    let expected = ref_lit(&lens, &model, light);
+                    let csr = lens.lit(&model, light);
+                    assert!(
+                        streamed.px.iter().any(|&px| px != 0),
+                        "streamed fallback must produce non-empty image at {w}x{h}"
+                    );
+                    assert_eq!(
+                        streamed, expected,
+                        "streamed fallback must match ref_lit at {w}x{h} figure={figure} samples={samples}"
+                    );
+                    assert_eq!(
+                        streamed, csr,
+                        "streamed fallback must match CSR lit at {w}x{h} figure={figure} samples={samples}"
+                    );
+                }
+            }
+        }
+
+        // Also exercise the streaming fallback on a bitten/hollow model.
+        let mut bitten = model.clone();
+        let lens = Lens::centred(25, 21);
+        lens.wound(&mut bitten, 2, 23);
+        let streamed_bitten = lens.lit_with_eye_grid(&bitten, 1.0, false);
+        assert!(streamed_bitten.px.iter().any(|&px| px != 0));
+        assert_eq!(streamed_bitten, ref_lit(&lens, &bitten, 1.0));
+
+        // End-to-end default `Lens::lit` exceeding `MAX_CANDIDATE_GRID_ENTRIES`:
+        // a 4096x1 strip has `bw = 513, bh = 1` (513 cells), so 1,025 wide
+        // overlapping parts need 525,825 > 524,288 CSR entries and route
+        // through the streaming fallback automatically.
+        let mut strip_lens = Lens::centred(4096, 1);
+        strip_lens.zoom = 64.0;
+        strip_lens.samples = 1;
+        let mut over_budget = Model::new();
+        let thin_mat = mat(0.65, 0.6, 0.55);
+        for _ in 0..1_024 {
+            over_budget.ball(V(0.0, 0.0, 0.05), V(1.3, 0.001, 0.001), thin_mat);
+        }
+        over_budget.ball(V(0.0, 0.0, 0.15), V(0.12, 0.12, 0.12), mat(0.8, 0.3, 0.3));
+        assert!(
+            strip_lens
+                .blocks_from_bounds(&over_budget.part_bounds(), eye())
+                .is_none(),
+            "real strip scene must exceed MAX_CANDIDATE_GRID_ENTRIES"
+        );
+        let got_strip = strip_lens.lit(&over_budget, 1.0);
+        let ref_strip = ref_lit(&strip_lens, &over_budget, 1.0);
+        assert!(
+            got_strip.px.iter().any(|&px| px != 0),
+            "over-budget Lens::lit must still render visible pixels"
+        );
+        assert_eq!(got_strip, ref_strip);
+    }
+
+    #[test]
+    fn owners_succeeds_up_to_u16_max() {
+        let mut small = Model::new();
+        small
+            .slab(V(0.0, 0.0, 0.0), V(0.2, 0.2, 0.2), mat(0.4, 0.4, 0.4))
+            .slab(V(0.1, 0.0, 0.0), V(0.2, 0.2, 0.2), mat(0.8, 0.2, 0.2));
+        let owners = small.owners(V(0.05, 0.05, 0.05), 0.1, [4, 1, 1]);
+        assert_eq!(owners, vec![1, 2, 2, 0]);
+
+        let mut max_model = Model::new();
+        let m = mat(0.3, 0.5, 0.7);
+        for _ in 0..usize::from(u16::MAX) {
+            max_model.slab(V(0.0, 0.0, 0.0), V(0.01, 0.01, 0.01), m);
+        }
+        assert_eq!(
+            max_model.owners(V(0.005, 0.005, 0.005), 0.01, [1, 1, 1]),
+            vec![u16::MAX]
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "Model::owners supports at most 65535 parts, got 65536")]
+    fn owners_panics_above_u16_max() {
+        let mut model = Model::new();
+        let m = mat(0.3, 0.5, 0.7);
+        for _ in 0..=usize::from(u16::MAX) {
+            model.slab(V(0.0, 0.0, 0.0), V(0.01, 0.01, 0.01), m);
+        }
+        let _ = model.owners(V(0.005, 0.005, 0.005), 0.01, [1, 1, 1]);
+    }
+
+    #[test]
+    fn shadow_uses_sun_candidates_for_sample_and_matches_oracle() {
+        // Direct check that `sample_among` matches `sample` in reverse-index
+        // precedence order on overlapping parts.
+        let mut overlap = Model::new();
+        let m1 = mat(0.2, 0.3, 0.4);
+        let m2 = mat(0.9, 0.4, 0.2);
+        overlap.ball(V(0.0, 0.0, 0.1), V(0.2, 0.2, 0.2), m1).ball(
+            V(0.0, 0.0, 0.1),
+            V(0.2, 0.2, 0.2),
+            m2,
+        );
+        let oballs = overlap.balls();
+        let p = V(0.05, 0.0, 0.1);
+        let got_sample = overlap.sample_among(&oballs, &[0, 1], p);
+        let ref_sample = overlap.sample(&oballs, p);
+        assert_eq!(got_sample.map(|x| x.0), Some(m2));
+        assert_eq!(got_sample.map(|x| x.0), ref_sample.map(|x| x.0));
+        assert_eq!(
+            got_sample.map(|x| (x.1.0.to_bits(), x.1.1.to_bits(), x.1.2.to_bits())),
+            ref_sample.map(|x| (x.1.0.to_bits(), x.1.1.to_bits(), x.1.2.to_bits()))
+        );
+
+        // 16x16 arrangement of separated small spheres: half sit right across
+        // the ground shadow plane (`z = 0.01`) so `sample_among` is exercised,
+        // and half sit elevated so sun-ray blocking is exercised, with open
+        // unshadowed gaps between them.
+        let mut model = Model::new();
+        let gray = mat(0.6, 0.6, 0.6);
+        for iy in 0..16 {
+            for ix in 0..16 {
+                let x = -2.25 + ix as f32 * 0.3;
+                let y = -2.25 + iy as f32 * 0.3;
+                if (ix + iy) % 2 == 0 {
+                    model.ball(V(x, y, 0.01), V(0.045, 0.045, 0.008), gray);
+                } else {
+                    model.ball(V(x, y, 0.28), V(0.045, 0.045, 0.045), gray);
+                }
+            }
+        }
+        assert_eq!(model.parts.len(), 256);
+
+        let lens = Lens::centred(240, 140);
+        let sun = sun();
+        let pbounds = model.part_bounds();
+        let balls = Model::balls_from_bounds(&pbounds);
+        let sun_candidates = lens
+            .sphere_blocks_from_balls(&balls, sun, false, None)
+            .expect("16x16 sphere grid must build sun_candidates");
+        let max_cell_candidates = (0..sun_candidates.bw * sun_candidates.bh)
+            .map(|c| sun_candidates.cell(c).len())
+            .max()
+            .unwrap_or(0);
+        assert!(
+            max_cell_candidates > 0 && max_cell_candidates < model.parts.len() / 8,
+            "sun_candidates must narrow per-block work far below all 256 parts, got max {max_cell_candidates}"
+        );
+
+        // Verify the test scene exercises both positive `sample_among`-only
+        // pixels and unshadowed pixels inside occupied blocks via `sun_candidates`.
+        let gate_blocks = lens
+            .occupied_from_bounds(&pbounds, sun)
+            .expect("occupied gate blocks");
+        let mut sample_only_hits = 0usize;
+        let mut unshadowed_in_gate = 0usize;
+        for y in 0..lens.h {
+            for x in 0..lens.w {
+                if gate_blocks.is_empty_at_pixel(x, y) {
+                    continue;
+                }
+                let from = lens.ground(x as f32 + 0.5, y as f32 + 0.5) + V(0.0, 0.0, 0.01);
+                if let Some(among) = lens.block_at(&sun_candidates, sun, from) {
+                    let ray_hit = model.blocked_among(&balls, among, from, sun);
+                    let sample_hit = model.sample_among(&balls, among, from).is_some();
+                    if !ray_hit && sample_hit {
+                        sample_only_hits += 1;
+                    } else if !ray_hit && !sample_hit {
+                        unshadowed_in_gate += 1;
+                    }
+                }
+            }
+        }
+        assert!(
+            sample_only_hits > 0 && unshadowed_in_gate > 0,
+            "16x16 sphere test must exercise both sample_among hits ({sample_only_hits}) and misses ({unshadowed_in_gate})"
+        );
+
+        let got = lens.shadow(&model);
+        let expected = ref_shadow(&lens, &model);
+        assert!(got.px.contains(&palette::SHADOW));
+        assert_eq!(got, expected);
+
+        // Also check a bitten version of the 16x16 sphere arrangement.
+        let mut bitten = model.clone();
+        bitten.bites.push((V(0.0, 0.0, 0.2), 0.6));
+        assert_eq!(lens.shadow(&bitten), ref_shadow(&lens, &bitten));
     }
 }
