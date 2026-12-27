@@ -2372,6 +2372,71 @@ impl Script {
             .find(|&t| self.placeable(w, t))
     }
 
+    /// Deploy idle construction vehicles while the house has no yard.
+    /// Leave a vehicle sent to a better deployment spot on its way.
+    pub(crate) fn deploy_base(&self, w: &World, own: &[ObjectId], out: &mut Vec<Order>) {
+        if own
+            .iter()
+            .any(|&id| w.obj(id).is_some_and(|o| is_yard(w, o)))
+        {
+            return;
+        }
+        for &id in own {
+            let Some(o) = w.obj(id) else { continue };
+            if o.kind == Kind::Vehicle
+                && deploys_into_yard(w, o.kind, o.type_index)
+                && idle(w, id)
+                && !out.iter().any(|order| order.actor() == Some(id))
+            {
+                out.push(Order::Deploy { actor: id });
+            }
+        }
+    }
+
+    /// Keep existing harvesters working, independently of the build plan.
+    pub(crate) fn send_harvesters(
+        &self,
+        w: &World,
+        harvesters: &[ObjectId],
+        has_refinery: bool,
+        out: &mut Vec<Order>,
+    ) {
+        for &h in harvesters {
+            let Some(o) = w.obj(h) else { continue };
+            let resting = matches!(
+                o.beh.current,
+                None | Some(Behaviour::Guard) | Some(Behaviour::AreaGuard) | Some(Behaviour::Stop)
+            );
+            if is_slave_miner(w, tech::type_of(o)) {
+                // A resting slave miner whose slaves are home is sent to
+                // harvest at a field cell; it finds its site and deploys
+                // there itself (S-0402 claim 22).
+                if resting
+                    && slaves::at_rest(w, h)
+                    && let Some(c) = self.field_cell(w, o.pos.cell())
+                {
+                    out.push(Order::Behaviour {
+                        actor: h,
+                        behaviour: Behaviour::Harvest,
+                        attack_move: false,
+                        target: None,
+                        dest: Some(Target::Cell(c)),
+                    });
+                }
+            } else if has_refinery && (resting || idle(w, h) || stalled_unload(w, h)) {
+                // A harvester that rests (whatever destination it kept), is
+                // idle or stands stalled in *unload* is sent to harvest.
+                out.push(Order::Behaviour {
+                    actor: h,
+                    behaviour: Behaviour::Harvest,
+                    attack_move: false,
+                    target: None,
+                    dest: None,
+                });
+            }
+        }
+    }
+
     /// Rally-point clicks for the house's infantry factories that have
     /// none: on the cell `RALLY_AHEAD` cells beyond the foundation toward
     /// the attack goal (the click's own search picks the cell, S-0212
@@ -2452,19 +2517,7 @@ impl Script {
 
         mark("ai:script:deploy");
         // 1. Deploy the base unit.
-        let has_yard = own
-            .iter()
-            .any(|&id| w.obj(id).is_some_and(|o| is_yard(w, o)));
-        for &id in &own {
-            let Some(o) = w.obj(id) else { continue };
-            if o.kind == Kind::Vehicle
-                && deploys_into_yard(w, o.kind, o.type_index)
-                && !has_yard
-                && idle(w, id)
-            {
-                out.push(Order::Deploy { actor: id });
-            }
-        }
+        self.deploy_base(w, &own, &mut out);
 
         // 1b. A barracks without a rally point gets one, by a click on a
         // cell beyond it like a person's (S-0213 claim 20 (a)), so that its
@@ -2515,40 +2568,7 @@ impl Script {
         let refineries = self.of_role(w, Role::Refinery);
         // Deployed slave miners count towards the harvesters kept.
         let economy = harvesters.len() + self.slave_buildings(w).len();
-        for &h in &harvesters {
-            let Some(o) = w.obj(h) else { continue };
-            let resting = matches!(
-                o.beh.current,
-                None | Some(Behaviour::Guard) | Some(Behaviour::AreaGuard) | Some(Behaviour::Stop)
-            );
-            if is_slave_miner(w, tech::type_of(o)) {
-                // A resting slave miner whose slaves are home is sent to
-                // harvest at a field cell; it finds its site and deploys
-                // there itself (S-0402 claim 22).
-                if resting
-                    && slaves::at_rest(w, h)
-                    && let Some(c) = self.field_cell(w, o.pos.cell())
-                {
-                    out.push(Order::Behaviour {
-                        actor: h,
-                        behaviour: Behaviour::Harvest,
-                        attack_move: false,
-                        target: None,
-                        dest: Some(Target::Cell(c)),
-                    });
-                }
-            } else if !refineries.is_empty() && (resting || idle(w, h) || stalled_unload(w, h)) {
-                // A harvester that rests (whatever destination it kept), is
-                // idle or stands stalled in *unload* is sent to harvest.
-                out.push(Order::Behaviour {
-                    actor: h,
-                    behaviour: Behaviour::Harvest,
-                    attack_move: false,
-                    target: None,
-                    dest: None,
-                });
-            }
-        }
+        self.send_harvesters(w, &harvesters, !refineries.is_empty(), &mut out);
         // A harvester is built once a refinery stands; a slave miner needs
         // none.
         let can_harvest = !refineries.is_empty()

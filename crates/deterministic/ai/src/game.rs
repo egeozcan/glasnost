@@ -303,8 +303,7 @@ impl Game {
     }
 
     /// The brain that runs each AI house's base, one per seat in house
-    /// order: the default script's brain, or the siege's base brain (read
-    /// only: the per-house diagnostics).
+    /// order (read only, for the per-house diagnostics).
     pub fn base_brains(&self) -> Vec<&Brain> {
         // design: own AI (#465): every seat's row, so that a siege house is
         // not missing from the lane's diagnostics; a new script decides here
@@ -315,6 +314,7 @@ impl Game {
                 ScriptState::Default(b) => b,
                 ScriptState::Siege(s) => s.base(),
                 ScriptState::Vanguard(v) => v.base(),
+                ScriptState::Raptor(r) => r.base(),
             })
             .collect()
     }

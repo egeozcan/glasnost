@@ -656,6 +656,47 @@ fn tech_scene(g: &Game) -> (World, ObjectId, ObjectId, ObjectId) {
     (w, lab, derr, unit)
 }
 
+// nocite: synthetic test data for Raptor's opening with escorts
+#[test]
+fn raptor_sends_one_engineer_only_to_a_visible_source_of_income() {
+    use glasnost_ai::{raptor, scripts::Seat};
+    use glasnost_sim::world::AiSeat;
+    let mut g = game_with_neutral(5);
+    ready(&mut g);
+    let (mut w, lab, pump, unit) = tech_scene(&g);
+    let think = |w: &World| {
+        let choice = AiSeat {
+            script: raptor::ID,
+            ..AiSeat::DEFAULT
+        };
+        Seat::start(choice, w, &fixture::map(), HouseId(0)).think(w, None, &mut ())
+    };
+    let orders = think(&w);
+    assert!(garrison_orders(&orders, unit, pump));
+    assert!(!garrison_orders(&orders, unit, lab));
+    assert!(!orders_engineer(&w, &orders));
+    glasnost_sim::objects::remove(&mut w, pump);
+    let site = fixture::at(0, 0);
+    let hidden = testkit::spawn(&mut w, Kind::Building, "CASHWELL", 2, site, 0);
+    assert!(!glasnost_ai::in_view(&w, HouseId(0), hidden));
+    assert!(!garrison_orders(&think(&w), unit, hidden));
+    reveal(&mut w, 0, site);
+    assert!(garrison_orders(&think(&w), unit, hidden));
+    let (mut ready_to_train, _) = derrick_scene(&g, 1);
+    ready_to_train.houses[0].credits = 2000;
+    assert!(orders_engineer(&ready_to_train, &think(&ready_to_train)));
+    let home = home_of(&ready_to_train);
+    testkit::spawn(
+        &mut ready_to_train,
+        Kind::Infantry,
+        "ENGINEER",
+        0,
+        glasnost_map::CellXY::new(home.x + 3, home.y + 3),
+        0,
+    );
+    assert!(!orders_engineer(&ready_to_train, &think(&ready_to_train)));
+}
+
 // S-0515, PLAN §4.7: an idle engineer is sent to the tech building that pays (its acquisition bonus and income) before a nearer one that only serves, and the capture pays the bonus.
 #[test]
 fn sends_an_engineer_to_a_paying_tech_building_first() {

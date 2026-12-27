@@ -20,6 +20,7 @@ fn options(threads: usize, out: &std::path::Path) -> Options {
         seeds: vec![3],
         maps: vec![0],
         sides: None,
+        units: 0,
         ticks: 600,
         threads,
         out: out.to_string_lossy().into_owned(),
@@ -296,8 +297,22 @@ fn the_options_parse() {
     assert_eq!(o.entrants[1], AiSeat::DEFAULT);
     assert_eq!(o.seeds, vec![2, 3, 4]);
     assert_eq!(o.maps, vec![0, 1]);
+    assert_eq!(o.units, 0);
+    assert!(Options::parse(&["units=-1".to_owned()]).is_err());
     assert!(Options::parse(&["entrants=default".to_owned()]).is_err());
     assert!(Options::parse(&["entrants=nobody:easy,default".to_owned()]).is_err());
+}
+
+#[test]
+fn starting_units_reach_the_game_and_its_replay() {
+    let o = Options::parse(&["units=4".into(), "ticks=90".into()]).unwrap();
+    let grounds = ai_tournament::fixture_grounds();
+    let job = ai_tournament::jobs(&o, 1)[0];
+    let played = ai_tournament::play(&o, &grounds[0], job).unwrap();
+    let replay = Replay::from_bytes(&played.replay).unwrap();
+    assert_eq!(replay.setup.unit_count, 4);
+    let report = ai_tournament::report(&o, &grounds, &[Ok(played)]);
+    assert!(report.contains("Starting units setting for both houses: 4"));
 }
 
 /// A game of house 0's entrant `a` against house 1's `b` on seed `seed`.

@@ -1283,26 +1283,33 @@ mod tests {
         assert_eq!(lobby.ai, vec![AiSeat::DEFAULT; 2]);
         let g = game_setup(&lobby, &rules_sim, &offered, 1, 2).unwrap();
         assert!(g.ai.is_empty(), "the default writes no choice");
+        let person = lobby.players.iter().position(|p| !p.ai).unwrap();
+        let computer = lobby.players.iter().position(|p| p.ai).unwrap();
+        // Every registered script can reach the game at Normal without
+        // touching the difficulty selector or changing the person's seat.
+        for entry in REGISTRY.iter().skip(1) {
+            s.apply(&SetupHit::Script(1, 1), &r, &maps());
+            let choice = AiSeat {
+                script: entry.id,
+                difficulty: AiDifficulty::Normal,
+            };
+            assert_eq!(s.slots[1].ai, choice, "{}", entry.name);
+            let lobby = s.lobby(&r, &maps()).unwrap();
+            let g = game_setup(&lobby, &rules_sim, &offered, 1, 2).unwrap();
+            assert_eq!(g.ai_seat(computer), choice, "{}", entry.name);
+            assert_eq!(g.ai_seat(person), AiSeat::DEFAULT);
+        }
+        s.apply(&SetupHit::Script(1, 1), &r, &maps());
+        assert_eq!(s.slots[1].ai, AiSeat::DEFAULT, "round");
         s.apply(&SetupHit::Difficulty(1, 1), &r, &maps());
         assert_eq!(s.slots[1].ai.difficulty, AiDifficulty::Hard);
         s.apply(&SetupHit::Difficulty(1, 1), &r, &maps());
         assert_eq!(s.slots[1].ai.difficulty, AiDifficulty::Easy, "round");
-        // The registry's scripts in its order, round: one step goes to the
-        // next entry, a full turn comes back to the default.
-        s.apply(&SetupHit::Script(1, 1), &r, &maps());
-        let next = REGISTRY[1 % REGISTRY.len()].id;
-        assert_eq!(s.slots[1].ai.script, next, "the next script");
-        for _ in 1..REGISTRY.len() {
-            s.apply(&SetupHit::Script(1, 1), &r, &maps());
-        }
-        assert_eq!(s.slots[1].ai.script, AiSeat::DEFAULT_SCRIPT, "round");
         let lobby = s.lobby(&r, &maps()).unwrap();
         let easy = AiSeat {
             script: AiSeat::DEFAULT_SCRIPT,
             difficulty: AiDifficulty::Easy,
         };
-        let person = lobby.players.iter().position(|p| !p.ai).unwrap();
-        let computer = lobby.players.iter().position(|p| p.ai).unwrap();
         assert_eq!(lobby.ai[computer], easy);
         assert_eq!(lobby.ai[person], AiSeat::DEFAULT);
         let g = game_setup(&lobby, &rules_sim, &offered, 1, 2).unwrap();

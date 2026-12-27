@@ -1711,7 +1711,7 @@ impl Brain {
     /// Rebuilds a lost construction yard: while the house has neither a
     /// yard nor a unit that deploys into one, it builds such a unit, queued
     /// behind what its line holds (the plan deploys it).
-    fn rebuild_yard(&self, w: &World, out: &mut Vec<Order>) {
+    pub(crate) fn rebuild_yard(&self, w: &World, out: &mut Vec<Order>) {
         let own = self.script.own(w);
         let has_yard_or_unit = own.iter().any(|&id| {
             w.obj(id).is_some_and(|o| {
@@ -2033,7 +2033,7 @@ impl Brain {
     /// deploys into one, which could not deploy where it stands, to the
     /// nearest cell of a square spiral around it where it could; the plan
     /// deploys it there.
-    fn find_deploy_spot(&self, w: &World, out: &mut Vec<Order>) {
+    pub(crate) fn find_deploy_spot(&self, w: &World, out: &mut Vec<Order>) {
         let own = self.script.own(w);
         if own
             .iter()

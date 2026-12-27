@@ -35,6 +35,8 @@ name for the setup screen and a line about it.
 |---|---|---|---|
 | 1 | `default` | Default | the M5b–M8 brain (`brain::Brain`), unchanged at normal |
 | 2 | `siege` | Siege | the default's base without superweapons and one army sent as a strike (`siege::Siege`; see [Siege](#siege-script-as1)) |
+| 3 | `vanguard` | Vanguard | adapts the economy and unit mix to the rules, coordinates fire and pulls back wounded vehicles |
+| 4 | `raptor` | Raptor | [combined arms or an infantry rush](#raptor) for all three free-pack sides |
 
 An unknown id (a setup from a later build) plays the default script (`scripts::known`).
 
@@ -844,6 +846,98 @@ left it: no code of AS9's is kept, and cert-0 (1914.9) stands. What the rounds s
   normal's first strike of tanks. Training more of them through the refinery's wait made those
   losses worse (8 to 12), so what that army is made of matters more than its size.
 
+## Raptor
+
+In a regular skirmish, select **Raptor** under **Script** on an AI row.
+It plays the Meridian Compact, Kiln Combine and Verdant Choir. The AI picks an
+opening from its own starting force and saves that choice with the game. It
+chooses units by role, cost, production time and range. It has no country,
+map, opponent or seed table.
+
+- **With escorts**, build a refinery first. Use the escorts to cover an
+  expansion to four harvesters, send engineers to nearby oil pumps the house
+  can see, and build radar to unlock artillery. Give the first three
+  long-range guns priority over extra infantry when money runs low.
+  Keep the main force near home while it grows, then attack together.
+- **With a lone construction vehicle**, build a barracks before the first
+  refinery when funds allow. Train infantry while the yard works. Add an
+  early second barracks when it speeds up the basic soldier. Reserve the
+  money still owed on the refinery. With little cash, get income first.
+- Send one scout to each unexplored public start, longest trip first. Keep
+  valuable escorts out of the scouting party. The map supplies the waypoints.
+  The scouts have to find out who is there.
+- Concentrate fire on nearby defenders, finishing wounded units in range. Break
+  the enemy's barracks and construction yard early. Sweep the shroud around the
+  last building seen before searching elsewhere.
+
+Easy plans once every three think ticks and skips extra factories and active
+repairs. Normal intercepts raids during the combined-arms plan. Hard does
+so during both openings. All three use the usual house rules, sight,
+production queues and order limits. Raptor gets enemy contacts through
+`Script::seen_enemies`, checks neutral income sources with
+`tech_buildings::paying_in_sight` and submits orders through the same
+`Game::step` path as the other scripts.
+
+### Measuring outright wins
+
+On the 28 free-pack maps at `6aeabef8c`, Raptor Normal won **632 of 672
+games (94.05%)** against Default Normal. The tournament used the lobby
+defaults, seed 91 and the first available country on each side. Each
+pairing played four games per map, balancing house, start and country.
+All 21 losses and 19 games still in progress at 27,000 ticks count against
+the rate. These are averages across opponents and maps.
+
+| Raptor faction | Wins | Win rate |
+|---|---:|---:|
+| Meridian Compact | 209/224 | 93.30% |
+| Kiln Combine | 209/224 | 93.30% |
+| Verdant Choir | 214/224 | 95.54% |
+
+The earlier eight-map pack and rules at `c3ab418be` gave 1,447/1,536
+(94.21%) on seeds 111–118. Twin Dunes was the hardest map at 159/192
+(82.81%). With starting units set to zero, Raptor won all 1,536 games
+on seeds 41–48. These runs are separate from the 28-map result.
+
+The separate opt-in test covers all ten countries on every generated map.
+It uses the free pack's starting-unit setting of four, four games per
+country pair including mirrors, and seed 101. That makes 6,160 games on
+28 maps. Each country must win at least 90% of its games outright. A draw
+or a game still running at 27,000 ticks counts against the rate, even if
+the tournament awards a win on worth. On the earlier eight-map pack,
+Raptor won 1,657/1,760 (94.15%). Every country won at least 163/176 (92.61%).
+
+```sh
+cargo run --locked --release -p glasnost-freepack -- local-lane/raptor/pack
+export GLASNOST_FREEPACK_DIR="$PWD/local-lane/raptor/pack"
+GLASNOST_PLAY_FIXES=1 cargo test --locked --release -p glasnost-tools --test raptor -- --ignored --nocapture
+```
+
+For reports and individual replays, run the tournament with the first open
+country on each side. The side indices are 0 for Meridian, 1 for Kiln and 2
+for Verdant. In each report use the `won: end` count divided by games.
+The commands reproduce the 28-map tournament with the lobby defaults
+for starting units and **Pathing and other fixes**. Use `units=0` and a
+separate output directory to measure the infantry opening.
+
+```sh
+cargo build --locked --release -p glasnost-tools --bin glasnost-headless
+export GLASNOST_GAME_DIR="$GLASNOST_FREEPACK_DIR"
+export GLASNOST_PLAY_FIXES=1
+(
+  set -e
+  maps=$(seq 0 27 | paste -sd, -)
+  for pair in 0,0 0,1 0,2 1,1 1,2 2,2; do
+    target/release/glasnost-headless ai-tournament game=install \
+      entrants=raptor:normal,default:normal sides="$pair" maps="$maps" \
+      units=4 seeds=91 ticks=27000 threads=8 out="local-lane/raptor/results/$pair" \
+      > /dev/null
+  done
+  awk '$1 == "raptor:normal" { games += $3; wins += $(NF-1) }
+       END { printf "%d/%d outright (%.2f%%)\n", wins, games, 100*wins/games }' \
+    local-lane/raptor/results/[012],[012]/report.txt
+)
+```
+
 ## The tournament
 
 `glasnost-headless ai-tournament [key=value …]` (`glasnost_tools::ai_tournament`):
@@ -857,6 +951,8 @@ left it: no code of AS9's is kept, and cert-0 (1914.9) stands. What the rounds s
   of the three come in all four combinations once. Four games cannot also separate house order
   from the start-by-country interaction. On the install the
   two sides are the first open country of each of `sides=a,b` (default the first two sides).
+- **Starting units** use the same `units=` value for both houses. The tournament
+  defaults to zero. The free pack's skirmish screen starts at four.
 - **The cap:** `ticks=` (default 27 000). A game the victory rules end (S-0414) is won by its
   winner. At the cap, each house's worth is the cost field (S-0403 claim 2) summed over its live
   buildings and units on the map; a house worth at least 3/2 of the other wins, any other game is

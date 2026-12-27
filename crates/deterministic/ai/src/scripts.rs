@@ -44,6 +44,7 @@ use glasnost_sim::world::{AiDifficulty, AiSeat, HouseId, ObjectId, World};
 use serde::{Deserialize, Serialize};
 
 use crate::brain::{self, Brain};
+use crate::raptor::{self, Raptor};
 use crate::siege::{self, Siege};
 use crate::vanguard::{self, Vanguard};
 
@@ -187,6 +188,12 @@ pub const REGISTRY: &[Entry] = &[
         name: "Vanguard",
         about: "glasnost_ai::vanguard: rules-adaptive economy and vehicle scoring, smart air sniping, and sim-safe focus-fire, pullback and standoff micro",
     },
+    Entry {
+        id: raptor::ID,
+        key: "raptor",
+        name: "Raptor",
+        about: "glasnost_ai::raptor: scouts, oil income and combined arms with starting troops, an infantry rush without them",
+    },
 ];
 
 /// The registry entry of id `id`.
@@ -220,6 +227,8 @@ pub enum ScriptState {
     Siege(Box<Siege>),
     /// Script 3, the vanguard: [`Vanguard`].
     Vanguard(Box<Vanguard>),
+    /// Script 4, combined arms or an infantry rush with [`Raptor`].
+    Raptor(Box<Raptor>),
 }
 
 impl ScriptState {
@@ -234,6 +243,7 @@ impl ScriptState {
             vanguard::ID => {
                 Self::Vanguard(Box::new(Vanguard::start(w, map, house, seat.difficulty)))
             }
+            raptor::ID => Self::Raptor(Box::new(Raptor::start(w, map, house))),
             _ => Self::Default(Brain::with_plan(
                 w,
                 map,
@@ -249,6 +259,7 @@ impl ScriptState {
             Self::Default(_) => AiSeat::DEFAULT_SCRIPT,
             Self::Siege(_) => siege::ID,
             Self::Vanguard(_) => vanguard::ID,
+            Self::Raptor(_) => raptor::ID,
         }
     }
 
@@ -256,7 +267,7 @@ impl ScriptState {
     pub fn brain(&self) -> Option<&Brain> {
         match self {
             Self::Default(b) => Some(b),
-            Self::Siege(_) | Self::Vanguard(_) => None,
+            _ => None,
         }
     }
 
@@ -264,7 +275,7 @@ impl ScriptState {
     pub fn siege(&self) -> Option<&Siege> {
         match self {
             Self::Siege(s) => Some(s),
-            Self::Default(_) | Self::Vanguard(_) => None,
+            _ => None,
         }
     }
 
@@ -272,7 +283,15 @@ impl ScriptState {
     pub fn vanguard(&self) -> Option<&Vanguard> {
         match self {
             Self::Vanguard(v) => Some(v),
-            Self::Default(_) | Self::Siege(_) => None,
+            _ => None,
+        }
+    }
+
+    /// Raptor's state, when this is it.
+    pub fn raptor(&self) -> Option<&Raptor> {
+        match self {
+            Self::Raptor(r) => Some(r),
+            _ => None,
         }
     }
 }
@@ -283,6 +302,7 @@ impl AiScript for ScriptState {
             Self::Default(b) => AiScript::house(b),
             Self::Siege(s) => AiScript::house(&**s),
             Self::Vanguard(v) => AiScript::house(&**v),
+            Self::Raptor(r) => r.house(),
         }
     }
 
@@ -298,6 +318,7 @@ impl AiScript for ScriptState {
             Self::Default(b) => AiScript::think(b, view, schedule, level, own, p),
             Self::Siege(s) => AiScript::think(&mut **s, view, schedule, level, own, p),
             Self::Vanguard(v) => AiScript::think(&mut **v, view, schedule, level, own, p),
+            Self::Raptor(r) => r.think(view, schedule, level, own, p),
         }
     }
 }

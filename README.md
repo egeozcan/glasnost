@@ -84,7 +84,9 @@ Sound starts with your first click or key press, since browsers only allow sound
 - At **01:00** you see a one-time count of each opponent’s infantry and vehicles. Choose **Double infantry** or **Double vehicles** once. That line runs twice as fast for the rest of the minute at the same prices. Keep exits clear. The queue estimate assumes enough funds and room to deploy.
 - At **00:00** all buildings, unused construction vehicles and unfinished queues disappear. The map opens up. Command your surviving units to eliminate the other armies. After five minutes of combat, overtime takes an increasing share of every unit’s maximum health every ten game seconds. The last army wins. If none survive, the match is a draw.
 
-**The computer opponent** is our own. It plays Allied, Soviet and Yuri. It gives only the orders a person could give and sees only what its own units see. There are no difficulty levels.
+**The computer opponent** plays Allied, Soviet and Yuri with an installed game. It uses the same orders and visibility rules as a human player. In a regular skirmish, each AI row has a **Script** and a **Difficulty**. The starting choice is **Default** on **Normal**.
+
+For the [free pack](docs/free-pack.md), choose **[Raptor](docs/dev/ai-scripts.md#raptor)** under **Script**. It plays the Meridian Compact, Kiln Combine and Verdant Choir. With starting units it guards its miners, captures nearby oil pumps and attacks with infantry and artillery. With a lone construction vehicle it goes for an early infantry rush.
 
 **Watch the computers play.** In **Skirmish**, change **You** to **AI**, leave at least two opposing computers in play and choose **Watch game**. This works in Deathmatch too. You start with the whole map revealed. Compare credits, units on the field, kills and losses in the sidebar. The coloured bars compare each army's unit count with the largest.
 

@@ -53,7 +53,7 @@ use glasnost_sim::rules::{Kind, SimRules};
 use glasnost_sim::world::{AiDifficulty, AiSeat, HouseId, World};
 
 /// The usage line.
-pub const USAGE: &str = "ai-tournament [game=fixture|install] [entrants=default:easy,default:normal,default:hard] [seeds=1-2] [maps=0] [sides=A,B] [ticks=30000] [threads=2] [out=DIR]";
+pub const USAGE: &str = "ai-tournament [game=fixture|install] [entrants=default:easy,default:normal,default:hard] [seeds=1-2] [maps=0] [sides=A,B] [units=0] [ticks=27000] [threads=2] [out=DIR]";
 
 /// The command that plays a tournament replay again ([`replay`]).
 pub const REPLAY_COMMAND: &str = "glasnost-headless ai-replay";
@@ -89,6 +89,8 @@ pub struct Options {
     /// The install's pair of sides (their first open countries); none: the
     /// first two sides.
     pub sides: Option<(i32, i32)>,
+    /// The skirmish lobby's starting-unit setting for both houses.
+    pub units: u8,
     /// The tick cap.
     pub ticks: i32,
     /// Worker threads.
@@ -111,6 +113,7 @@ impl Default for Options {
             seeds: vec![1],
             maps: vec![0],
             sides: None,
+            units: 0,
             // nocite: our own tooling (a cap long enough for most AI duels to end)
             ticks: 27_000,
             threads: 2,
@@ -175,6 +178,7 @@ impl Options {
                     };
                     o.sides = Some((a, b));
                 }
+                "units" => o.units = v.parse().map_err(bad)?,
                 "ticks" => o.ticks = v.parse().map_err(bad)?,
                 "threads" => o.threads = v.parse().map_err(bad)?,
                 "out" => o.out = v.into(),
@@ -362,7 +366,7 @@ pub fn play(o: &Options, g: &Ground, job: Job) -> Result<Played, String> {
         &g.rules,
         &[player("A", side_a, start_a), player("B", side_b, start_b)],
         Settings::default(),
-        0,
+        i32::from(o.units),
         job.seed,
     );
     s.ai = vec![o.entrants[job.a], o.entrants[job.b]];
@@ -642,6 +646,9 @@ pub fn report(o: &Options, grounds: &[Ground], results: &[Result<Played, String>
         results.len(),
         results.len() - games.len()
     );
+    if o.units != 0 {
+        let _ = writeln!(s, "Starting units setting for both houses: {}", o.units);
+    }
     let _ = writeln!(
         s,
         "Elo: start {START_RATING}, K {K}, games in their listed order; a game at the cap is won at {}/{} of the other's worth, else drawn",
