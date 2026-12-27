@@ -23,7 +23,7 @@ use crate::corridor;
 use crate::occupancy::{self, Outcome};
 use crate::regions::{self, Reach, STEPS};
 use crate::rules::{Behaviour, Kind, Locomotor};
-use crate::world::{Layer, ObjectId, Pos, Target, World};
+use crate::world::{Layer, Object, ObjectId, Pos, Target, World};
 
 /// A unit's stored path and its timers (S-0212 claims 20 to 22).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -178,15 +178,24 @@ fn base_cost(w: &World, req: &Request, v: Outcome, cell: CellXY, layer: Layer, t
     }
 }
 
+/// Current speed for the heading cell and remaining stored steps.
+fn has_speed(o: &Object) -> bool {
+    // spec: S-0212 claims 8 and 19
+    o.drive.as_ref().is_some_and(|d| d.track.is_some())
+        || o.walk.as_ref().is_some_and(|s| s.target.is_some())
+        // spec: S-0503 claim 14 (a hovering vehicle's current speed is not zero while ρ ≠ 0; Q-0691 answered)
+        || o.hover.as_ref().is_some_and(|h| !h.rho.eq_num(F64::ZERO))
+}
+
 /// Where a unit is heading (S-0212 claim 8).
 fn heading_cell(w: &World, id: ObjectId) -> Option<CellXY> {
     let o = w.obj(id)?;
+    heading_from(w, o, has_speed(o))
+}
+
+fn heading_from(w: &World, o: &Object, moving: bool) -> Option<CellXY> {
     let here = o.pos.cell();
-    let speed = o.drive.as_ref().is_some_and(|d| d.track.is_some())
-        || o.walk.as_ref().is_some_and(|s| s.target.is_some())
-        // spec: S-0503 claim 14 (a hovering vehicle's current speed is not zero while ρ ≠ 0; Q-0691 answered)
-        || crate::hover::has_speed(w, id);
-    if speed {
+    if moving {
         // spec: S-0212 claim 8 (speed not zero: one step in the 8-direction of its body facing)
         let d = glasnost_num::geom::eight_direction(o.body.value(w.tick));
         let (dx, dy) = STEPS[usize::from(d)];
@@ -364,6 +373,12 @@ pub struct SearchScratch {
     g: Vec<F32>,
     /// The predecessor pair and the step direction from it.
     pred: Vec<(CellXY, Layer, u8)>,
+    /// Reusable priority queue for cell search.
+    heap: BinaryHeap<Pending>,
+    /// Membership of the level-0 corridor in this search.
+    corridor_on: corridor::SectorMarks,
+    /// Reusable coarse-search working memory ([`corridor::coarse_why`]).
+    pub(crate) coarse: corridor::CoarseScratch,
     /// The current path computation's stamp; 0 before the first.
     computation: u32,
     /// Whether a path computation is running (its memory may be kept).
@@ -524,7 +539,11 @@ impl Pathfinder for S0212 {
     }
 }
 
-/// A corridor confining a cell search (S-0212 claim 13).
+/// An owned membership table for a level-0 corridor (S-0212 claim 13).
+///
+/// Kept for callers of the public constructor and fields. The simulation's
+/// searches instead borrow a corridor and reuse [`SearchScratch`] for its
+/// membership table.
 pub struct CorridorFilter<'a> {
     /// The level-0 sectors.
     pub level0: &'a corridor::SectorLevel,
@@ -547,13 +566,19 @@ impl<'a> CorridorFilter<'a> {
     }
 }
 
+/// A level-0 corridor reference backed by [`SearchScratch::corridor_on`].
+struct CorridorView<'a> {
+    level0: &'a corridor::SectorLevel,
+    chain: &'a [u32],
+}
+
 /// The cell search of S-0212 claims 7 to 12 and 15, inside a corridor when
 /// `corr` is given (claim 13). `progress` receives the search's progress
 /// cell (claim 13). With the movement trace on, its size is noted.
 fn search(
     w: &World,
     req: &Request,
-    corr: Option<&CorridorFilter<'_>>,
+    corr: Option<&CorridorView<'_>>,
     progress: &mut CellXY,
 ) -> Option<Vec<u8>> {
     let mut size = SearchSize::default();
@@ -580,7 +605,7 @@ struct SearchSize {
 fn counted_search(
     w: &World,
     req: &Request,
-    corr: Option<&CorridorFilter<'_>>,
+    corr: Option<&CorridorView<'_>>,
     progress: &mut CellXY,
     size: &mut SearchSize,
 ) -> Option<Vec<u8>> {
@@ -617,6 +642,9 @@ fn counted_search(
         let mut sc = w.scratch.borrow_mut();
         // spec: S-0212 Terms (a bridge cell is two places for the search: its ground and its deck)
         sc.begin(2 * w.cells.grid.len());
+        if let Some(cf) = corr {
+            sc.corridor_on.set_chain(cf.level0.category.len(), cf.chain);
+        }
         // spec: S-0212 Terms (two search layers per cell: ground and deck)
         let ix = |c: CellXY, l: Layer| {
             w.cells
@@ -625,7 +653,7 @@ fn counted_search(
         };
         let to_level = pair_level(w, to, to_layer);
         let fi = ix(from, from_layer)?;
-        let mut heap: BinaryHeap<Pending> = BinaryHeap::new();
+        sc.heap.clear();
         let mut seq = 0u32;
         let stamp = sc.stamp;
         sc.seen[fi] = stamp;
@@ -640,7 +668,7 @@ fn counted_search(
             std::array::from_fn(|d| t24(F64::from_i64(1, mode).add(epsilon(d), mode), mode));
         // spec: S-0212 claim 12a (the start pair is recorded first)
         let h_from = est(from);
-        heap.push(Pending {
+        sc.heap.push(Pending {
             f: t24(h_from.to_f64(), mode).0,
             seq,
             cell: from,
@@ -670,7 +698,7 @@ fn counted_search(
         };
         loop {
             // spec: S-0212 claims 12 and 12a (the smallest f; among equal f the pair recorded first)
-            let next = heap.pop()?;
+            let next = sc.heap.pop()?;
             let Some(ni) = ix(next.cell, next.layer) else {
                 continue;
             };
@@ -833,7 +861,7 @@ fn counted_search(
                 let h = sc.estimate(w, c, || est(c));
                 let f = t24(gn.to_f64().add(h.to_f64(), mode), mode).0;
                 // spec: S-0212 claim 12a (pairs recorded in expansion order, an expansion's candidates in generation order)
-                heap.push(Pending {
+                sc.heap.push(Pending {
                     f,
                     seq,
                     cell: c,
@@ -857,7 +885,7 @@ fn counted_search(
 /// `corr` (S-0212 claims 7 and 13). Without a corridor nothing is outside.
 fn outside_corridor(
     w: &World,
-    corr: Option<&CorridorFilter<'_>>,
+    corr: Option<&CorridorView<'_>>,
     sc: &mut SearchScratch,
     c: CellXY,
     cl: Layer,
@@ -868,8 +896,7 @@ fn outside_corridor(
         return false;
     }
     let sec = cf.level0.sector(w, c);
-    let on = cf.on.get(sec as usize).copied().unwrap_or(false);
-    !on && !sc.exempt(w, c)
+    !sc.corridor_on.contains(sec) && !sc.exempt(w, c)
 }
 
 /// The start pair of a search from `from` (S-0212 claim 7): its search layer
@@ -1487,19 +1514,12 @@ pub fn nearby_filtered(
     extra: Option<CellTest<'_>>,
 ) -> Option<CellXY> {
     let q = w.rules().quirks;
-    let fp = *w.cells.footprint();
-    // spec: S-0212 claim 25 (largest radius 31, or w + h − 1 when w + h < 32)
-    let max_r = if fp.width + fp.height < 32 {
-        fp.width + fp.height - 1
-    } else {
-        31
-    };
     let is_deck = |c: CellXY| w.cells.idx(c).is_some_and(|i| w.cells.deck[i]);
     let (class, zone, reach_ref, deck_mode, height_cond, further, reference, centre_deck) =
         match use_ {
             NearbyUse::Substitution { unit } => {
                 let o = w.obj(unit)?;
-                let u = w.rules().unit(o.kind, o.type_index)?.clone();
+                let u = w.rules().unit(o.kind, o.type_index)?;
                 let z = simplified(u.zone);
                 // spec: S-0212 table T5 (substitution: in deck mode when the unit is on a bridge deck)
                 let deck = o.layer == Layer::Deck;
@@ -1540,7 +1560,7 @@ pub fn nearby_filtered(
                 free_no_move,
             } => {
                 let o = w.obj(unit)?;
-                let u = w.rules().unit(o.kind, o.type_index)?.clone();
+                let u = w.rules().unit(o.kind, o.type_index)?;
                 // spec: S-0212 table T5 (orders: own zone, subterranean as normal; fly as infantry for a click on an object, and for a click on a cell only under an ion storm, which no topic of M3 starts)
                 let z = match u.zone {
                     MovementZone::Subterranean => MovementZone::Normal,
@@ -1560,7 +1580,7 @@ pub fn nearby_filtered(
             }
             NearbyUse::Approach { unit } => {
                 let o = w.obj(unit)?;
-                let u = w.rules().unit(o.kind, o.type_index)?.clone();
+                let u = w.rules().unit(o.kind, o.type_index)?;
                 // spec: S-0307 claim 17 (its locomotion class, its own movement zone, its current ground reach region, deck mode off, the height condition on, no further test, no reference cell)
                 let rr = regions::reach_read(w, o.pos.cell(), u.zone, false);
                 (u.class, u.zone, Some(rr), false, true, false, None, false)
@@ -1589,65 +1609,82 @@ pub fn nearby_filtered(
         _ => false,
     };
     let overlay_test = matches!(use_, NearbyUse::Settings(_));
-    let mut collected: Vec<CellXY> = Vec::new();
-    let mut stop_after_ring = false;
+    choose_nearby(w, centre, deck_mode, reference, |c| {
+        if no_bridges && is_bridge(w, c) {
+            return false;
+        }
+        // spec: S-0212 claim 25 (the further test, when the user asks for it)
+        qualifies(
+            w,
+            c,
+            class,
+            zone,
+            reach_ref,
+            deck_mode,
+            height_cond,
+            centre_level,
+        ) && (!further
+            || if overlay_test {
+                no_overlay(w, c)
+            } else {
+                burrow_ok(w, c)
+            })
+            && extra.is_none_or(|f| f(w, c))
+    })
+}
+
+/// The collection and choice shared by nearby-cell and start-area searches.
+fn choose_nearby(
+    w: &World,
+    centre: CellXY,
+    deck_mode: bool,
+    reference: Option<CellXY>,
+    accepts: impl Fn(CellXY) -> bool,
+) -> Option<CellXY> {
+    let fp = w.cells.footprint();
+    // spec: S-0212 claim 25 (largest radius 31, or w + h − 1 for smaller maps)
+    let max_r = (fp.width + fp.height - 1).min(31);
+    // spec: S-0212 claim 25 (the first 24 qualifying cells count toward the
+    // cut-off, including cells hidden by screen cover)
+    let mut preferred = [centre; 24];
+    let (mut collected, mut len) = (0, 0);
+    let mut visible = false;
     'rings: for r in 0..=max_r {
-        let ring = ring_cells(centre, r, q.nearby_centre_twice);
-        for c in ring {
-            if no_bridges && is_bridge(w, c) {
+        for c in ring_cells(centre, r, w.rules().quirks.nearby_centre_twice) {
+            if !accepts(c) {
                 continue;
             }
-            // spec: S-0212 claim 25 (the further test, when the user asks for it)
-            if qualifies(
-                w,
-                c,
-                class,
-                zone,
-                reach_ref,
-                deck_mode,
-                height_cond,
-                centre_level,
-            ) && (!further
-                || (if overlay_test {
-                    no_overlay(w, c)
-                } else {
-                    burrow_ok(w, c)
-                }))
-                && extra.is_none_or(|f| f(w, c))
-            {
-                collected.push(c);
-                // spec: S-0212 claim 25 (cut off at the 24th collected cell)
-                if collected.len() >= 24 {
-                    break 'rings;
-                }
-                // spec: S-0212 claim 25 (a ring with a visible cell, or in deck mode any cell, ends the collection)
-                if deck_mode || crate::scatter::screen_cover_passes(w, c) {
-                    stop_after_ring = true;
-                }
+            // spec: S-0212 claim 25 (prefer visible cells, retaining scan
+            // order). The first visible one displaces all earlier hidden ones.
+            let passes = crate::scatter::screen_cover_passes(w, c);
+            if passes && !visible {
+                visible = true;
+                len = 0;
+            }
+            if passes || !visible {
+                preferred[len] = c;
+                len += 1;
+            }
+            collected += 1;
+            if collected == preferred.len() {
+                break 'rings;
             }
         }
-        if stop_after_ring {
+        // spec: S-0212 claim 25 (a ring with a visible cell, or in deck
+        // mode any collected cell, ends the collection)
+        if visible || (deck_mode && collected != 0) {
             break;
         }
     }
-    if collected.is_empty() {
+    let preferred = &preferred[..len];
+    if preferred.is_empty() {
         return None;
     }
-    let visible: Vec<CellXY> = collected
-        .iter()
-        .copied()
-        .filter(|&c| crate::scatter::screen_cover_passes(w, c))
-        .collect();
-    let preferred = if visible.is_empty() {
-        collected
-    } else {
-        visible
-    };
     match reference {
         Some(rc) => {
             // spec: S-0212 claim 25 (the preferred cell nearest the reference cell; the first collected on ties)
             let mut best: Option<(u64, CellXY)> = None;
-            for c in preferred {
+            for &c in preferred {
                 let dx = i64::from(c.x - rc.x);
                 let dy = i64::from(c.y - rc.y);
                 let v = u64::from(table_root((dx * dx + dy * dy) as u64, w.rules().mode).0);
@@ -1742,9 +1779,8 @@ pub(crate) fn qualifies(
     {
         return false;
     }
-    let r = w.rules_arc();
     // spec: S-0212 claim 25 (enterable by class, a bridge cell judged as entered on its deck, in deck mode or not: its land type is not consulted)
-    if !crate::passability::enterable_by_class(&r, w, c, class, zone, deck) {
+    if !crate::passability::enterable_by_class(w.rules(), w, c, class, zone, deck) {
         return false;
     }
     // spec: S-0212 claim 25 (the occupancy record is empty as a whole)
@@ -1752,33 +1788,27 @@ pub(crate) fn qualifies(
     w.cells.occ(c, layer).is_some_and(|o| o.empty())
 }
 
-/// The cells of ring r in scan order (S-0212 claim 25).
-fn ring_cells(centre: CellXY, r: i32, centre_twice: bool) -> Vec<CellXY> {
-    if r == 0 {
-        // spec: S-0212 claim 25 (ring 0 is the centre, which appears twice with quirks.nearby_centre_twice)
-        return if centre_twice {
-            vec![centre, centre]
-        } else {
-            vec![centre]
-        };
-    }
-    let mut rows = Vec::new();
-    let mut cols = Vec::new();
-    for x in centre.x - r..=centre.x + r {
-        for y in [centre.y - r, centre.y + r] {
-            rows.push(CellXY::new(x, y));
-        }
-    }
-    for y in centre.y - r + 1..=centre.y + r - 1 {
-        for x in [centre.x - r, centre.x + r] {
-            cols.push(CellXY::new(x, y));
-        }
-    }
-    // spec: S-0212 claim 25 (row cells by x then y, before column cells by y then x)
-    rows.sort_by_key(|c| (c.x, c.y));
-    cols.sort_by_key(|c| (c.y, c.x));
-    rows.extend(cols);
-    rows
+/// Square rings in the shared scan order of S-0212 claim 25 and S-0309 F2.
+pub(crate) fn ring_cells(
+    centre: CellXY,
+    r: i32,
+    centre_twice: bool,
+) -> impl Iterator<Item = CellXY> {
+    // spec: S-0212 claim 25 (rows by x then y, then columns by y then x,
+    // excluding their corners). The row pair for radius zero is the centre twice.
+    let rows = (-r..=r).flat_map(move |dx| {
+        let x = centre.x + dx;
+        [CellXY::new(x, centre.y - r), CellXY::new(x, centre.y + r)]
+    });
+    let columns = (1 - r..r).flat_map(move |dy| {
+        let y = centre.y + dy;
+        [CellXY::new(centre.x - r, y), CellXY::new(centre.x + r, y)]
+    });
+    rows.chain(columns).take(if r == 0 && !centre_twice {
+        1
+    } else {
+        usize::MAX
+    })
 }
 
 /// The start area's side (S-0009 claim 18: 8 × 8 cells).
@@ -1858,51 +1888,10 @@ impl StartAreas {
 /// and its start area is clear. The result is the preferred cell at
 /// position (t mod n), t the tick number. No draw is taken.
 pub fn start_cell(w: &World, areas: &StartAreas, centre: CellXY) -> Option<CellXY> {
-    let q = w.rules().quirks;
-    let fp = *w.cells.footprint();
-    // spec: S-0212 claim 25 (largest radius 31, or w + h − 1 when w + h < 32)
-    let max_r = if fp.width + fp.height < 32 {
-        fp.width + fp.height - 1
-    } else {
-        31
-    };
-    let mut collected: Vec<CellXY> = Vec::new();
-    let mut stop_after_ring = false;
-    'rings: for r in 0..=max_r {
-        for c in ring_cells(centre, r, q.nearby_centre_twice) {
-            // spec: S-0009 claim 18 (qualifies: a usable corner, height-aware, and a clear start area)
-            if w.cells.usable(c) && areas.clear(c) {
-                collected.push(c);
-                // spec: S-0212 claim 25 (cut off at the 24th collected cell)
-                if collected.len() >= 24 {
-                    break 'rings;
-                }
-                // spec: S-0212 claim 25 (the ring with a collected cell passing the visibility test ends the collection; no deck mode)
-                if crate::scatter::screen_cover_passes(w, c) {
-                    stop_after_ring = true;
-                }
-            }
-        }
-        if stop_after_ring {
-            break;
-        }
-    }
-    if collected.is_empty() {
-        return None;
-    }
-    let visible: Vec<CellXY> = collected
-        .iter()
-        .copied()
-        .filter(|&c| crate::scatter::screen_cover_passes(w, c))
-        .collect();
-    let preferred = if visible.is_empty() {
-        collected
-    } else {
-        visible
-    };
-    // spec: S-0212 claim 25 (no reference cell: the preferred cell at position t mod n); S-0009 claim 18 (t is 0 during loading)
-    let n = preferred.len() as i32;
-    preferred.get(w.tick.rem_euclid(n) as usize).copied()
+    // spec: S-0009 claim 18 (a usable corner, height-aware, and a clear start area)
+    choose_nearby(w, centre, false, None, |c| {
+        w.cells.usable(c) && areas.clear(c)
+    })
 }
 
 /// The units considered for claim 19's (i), in listing order: those listed
@@ -1983,13 +1972,11 @@ fn congestion(w: &World, id: ObjectId, mode: Mode) -> Option<BTreeSet<CellXY>> {
             continue;
         }
         // spec: S-0212 claim 19 (i: the cells its remaining stored steps lead through, after the cell it moves into)
-        let mut c = heading_cell(w, oid).unwrap_or(u.pos.cell());
+        let moving = has_speed(u);
+        let mut c = heading_from(w, u, moving).unwrap_or(u.pos.cell());
         // A unit at rest moves into the cell of its first stored step, so its
         // remaining steps are the ones after that step (claim 8's heading cell).
-        let at_rest = !(u.drive.as_ref().is_some_and(|d| d.track.is_some())
-            || u.walk.as_ref().is_some_and(|s| s.target.is_some())
-            || crate::hover::has_speed(w, oid));
-        let skip = usize::from(at_rest);
+        let skip = usize::from(!moving);
         for &s in u.path.steps.iter().skip(skip).take(STORED) {
             let (sx, sy) = STEPS[usize::from(s % 8)]; // spec: S-0212 Terms (step directions 0 to 7)
             c = CellXY::new(c.x + sx, c.y + sy);
@@ -2318,7 +2305,10 @@ fn corridor_searches(
         first = false;
         searches += 1;
         let level0 = secs.levels.first()?;
-        let filter = CorridorFilter::new(level0, &chains[0]);
+        let filter = CorridorView {
+            level0,
+            chain: &chains[0],
+        };
         // spec: S-0212 claim 13 (a cell search inside the corridor; a found path is the result)
         if let Some(p) = search(w, req, Some(&filter), &mut progress) {
             return Some(p);
@@ -2469,6 +2459,7 @@ pub fn reachable_near(w: &World, id: ObjectId) -> Option<CellXY> {
         dx * dx + dy * dy
     };
     let reference = occupancy::reference_level(w, id);
+    let mover = occupancy::Mover::of(w, id)?;
     let taken: BTreeSet<CellXY> = w
         .objects
         .iter()
@@ -2493,8 +2484,8 @@ pub fn reachable_near(w: &World, id: ObjectId) -> Option<CellXY> {
                     continue;
                 }
                 let out = match o.kind {
-                    Kind::Infantry => occupancy::infantry_outcome(w, id, c, reference),
-                    _ => occupancy::vehicle_outcome(w, id, c, reference),
+                    Kind::Infantry => occupancy::infantry_outcome_of(w, &mover, c, reference),
+                    _ => occupancy::vehicle_outcome_of(w, &mover, c, reference),
                 };
                 if !matches!(out, Outcome::Clear | Outcome::MovingBlocker) {
                     continue;
@@ -2554,23 +2545,42 @@ fn stalled_ring(w: &World, id: ObjectId) -> BTreeMap<ObjectId, CellXY> {
     };
     let here = me.pos.cell();
     // The cells `id` waits for, as below.
-    let mine: Vec<CellXY> = match heading_cell(w, id) {
-        Some(h) => vec![h],
-        None => STEPS
-            .iter()
-            .map(|&(dx, dy)| CellXY::new(here.x + dx, here.y + dy))
-            .collect(),
+    let mut mine_buf = [here; 8]; // spec: S-0212 Terms (eight neighbouring step directions)
+    let mine: &[CellXY] = match heading_cell(w, id) {
+        Some(h) => {
+            mine_buf[0] = h;
+            &mine_buf[..1]
+        }
+        None => {
+            for (slot, &(dx, dy)) in mine_buf.iter_mut().zip(STEPS.iter()) {
+                *slot = CellXY::new(here.x + dx, here.y + dy);
+            }
+            &mine_buf[..]
+        }
     };
-    let units: BTreeMap<ObjectId, CellXY> = w
+    // A listed peer can confirm a hit cheaply. A miss still needs the
+    // position scan: a seized hover can retain its heading while unlisted
+    // (S-0607 claim 7, S-0502 claim 4, S-0503 claim 14).
+    let listed = mine.iter().any(|&cell| {
+        let at = |layer| {
+            w.cells.list(cell, layer).iter().any(|&u| {
+                u != id
+                    && w.obj(u)
+                        .is_some_and(|x| x.pos.cell() == cell && stalled(w, x))
+            })
+        };
+        at(Layer::Ground) || (is_bridge(w, cell) && at(Layer::Deck))
+    });
+    let units = w
         .objects
         .iter()
         .filter(|(oid, x)| **oid == id || stalled(w, x))
-        .map(|(oid, x)| (*oid, x.pos.cell()))
-        .collect();
+        .map(|(oid, x)| (*oid, x.pos.cell()));
     // design: C7-P5 tick cost (a unit that waits on no stalled unit is in no deadlock: the graph is not built)
-    if !units.iter().any(|(&u, c)| u != id && mine.contains(c)) {
+    if !listed && !units.clone().any(|(u, c)| u != id && mine.contains(&c)) {
         return BTreeMap::new();
     }
+    let units: BTreeMap<ObjectId, CellXY> = units.collect();
     let mut by_cell: BTreeMap<CellXY, Vec<ObjectId>> = BTreeMap::new();
     for (&u, &c) in &units {
         by_cell.entry(c).or_default().push(u);
@@ -2901,6 +2911,7 @@ fn refuge(
         return None;
     }
     let reference = occupancy::reference_level(w, y);
+    let mover = occupancy::Mover::of(w, y)?;
     let taken: BTreeSet<CellXY> = w
         .objects
         .iter()
@@ -2928,8 +2939,8 @@ fn refuge(
                     continue;
                 }
                 let out = match o.kind {
-                    Kind::Infantry => occupancy::infantry_outcome(w, y, n, reference),
-                    _ => occupancy::vehicle_outcome(w, y, n, reference),
+                    Kind::Infantry => occupancy::infantry_outcome_of(w, &mover, n, reference),
+                    _ => occupancy::vehicle_outcome_of(w, &mover, n, reference),
                 };
                 match out {
                     Outcome::Clear => {
@@ -3303,18 +3314,22 @@ fn compute_once(w: &mut World, id: ObjectId, mode: Mode, start: Option<CellXY>) 
     // Whether the steps `shape` from cell `s`, whose search pair has height
     // level `lvl`, enter only clear cells without a congestion mark, each
     // passing `threat_ok` (S-0212 claims 17 and 18).
+    let mover = std::cell::OnceCell::new();
     let enters_clear = |s: CellXY,
                         lvl: i32,
                         shape: &mut dyn Iterator<Item = u8>,
                         threat_ok: &mut dyn FnMut(CellXY) -> bool|
      -> bool {
+        let Some(mv) = mover.get_or_init(|| occupancy::Mover::of(w, id)) else {
+            return false;
+        };
         let mut prev = s;
         let mut lvl = lvl;
         for d in shape {
             let (sx, sy) = STEPS[usize::from(d % 8)]; // spec: S-0212 Terms (step directions 0 to 7)
             let n = CellXY::new(prev.x + sx, prev.y + sy);
             // spec: S-0212 claims 17 and 18 (every cell entered clear and without a congestion mark)
-            if step_outcome(w, id, prev, n, lvl) != Outcome::Clear
+            if step_outcome_of(w, mv, prev, n, lvl) != Outcome::Clear
                 // design: C7-P7. Shortening must keep the same clearance tests.
                 || (check_exit
                     && crate::drive::clearance::blocked_detour(w, id, prev, d, n, candidate_layer(w, lvl, n)))
@@ -3628,8 +3643,9 @@ fn close_drive(w: &World, o: &crate::world::Object) -> CloseDrive {
 /// `repath`: the computation was a re-path for a blocked step.
 pub fn failed(w: &mut World, id: ObjectId, res: Search, repath: bool) {
     let t = w.tick;
-    let Some(o) = w.obj(id).cloned() else { return };
-    let r = w.rules_arc();
+    let Some(o) = w.obj(id) else { return };
+    let (old_dest, kind) = (o.dest, o.kind);
+    let retry_delay = w.rules().general.retry_delay;
     let walker = o.walk.is_some();
     // spec: S-0212 claim 23 (the same clearing ends every failed search of a unit with the driving, ship or hovering locomotor)
     let drive = o.drive.is_some() || o.hover.is_some();
@@ -3648,7 +3664,7 @@ pub fn failed(w: &mut World, id: ObjectId, res: Search, repath: bool) {
                 ob.path.steps.clear();
                 // spec: S-0212 claim 21 (the delay runs after a fresh search, and after a walker's re-path; for the driving and walk locomotors the clearing below ends it again in the same update, so none remains)
                 if !repath || walker {
-                    start_delay(ob, t, r.general.retry_delay);
+                    start_delay(ob, t, retry_delay);
                 }
                 if drive || walker {
                     ob.dest = None;
@@ -3671,8 +3687,8 @@ pub fn failed(w: &mut World, id: ObjectId, res: Search, repath: bool) {
             // spec: S-0208 claim 25 (r68; r75: for every kind of destination, a cell, an object, or none with a kept locomotor destination; a walker's failed fresh search past the gate, not a re-path of S-0209 claim 10, clears the destination near its locomotor destination)
             let mut near_clear = walker && !repath && crate::walk::cleared_near_point(w, id);
             // design: C7-P7. Resolve a failed last step before losing its point.
-            if driving_fresh && !gives_up && !r.quirks.crossing_tracks_unchecked {
-                match close_drive(w, &o) {
+            if driving_fresh && !gives_up && !w.rules().quirks.crossing_tracks_unchecked {
+                match close_drive(w, o) {
                     CloseDrive::Retry => {}
                     CloseDrive::Settle => near_clear = true,
                     CloseDrive::Yield { resume, cell, peer } => {
@@ -3698,7 +3714,7 @@ pub fn failed(w: &mut World, id: ObjectId, res: Search, repath: bool) {
                 }
                 if let Some(ob) = w.obj_mut(id) {
                     ob.path.steps.clear();
-                    start_delay(ob, t, r.general.retry_delay);
+                    start_delay(ob, t, retry_delay);
                     ob.path.blocked_since = Some(ob.path.blocked_since.unwrap_or(t));
                     if walker {
                         // design: C7-P6 hold (a held walker ends its movement in progress as one that keeps its destination after a failed search does)
@@ -3722,7 +3738,7 @@ pub fn failed(w: &mut World, id: ObjectId, res: Search, repath: bool) {
             if let Some(ob) = w.obj_mut(id) {
                 ob.path.steps.clear();
                 // spec: S-0212 claim 23 (the unit stops and the retry delay R starts, which the clearing of its destination below ends again for the driving and walk locomotors, claim 21)
-                start_delay(ob, t, r.general.retry_delay);
+                start_delay(ob, t, retry_delay);
                 // spec: S-0207 claim 31 (r103, Q-3373: in S-0212 claim 23's third row, within 1 cell, a driving vehicle keeps its order-level destination after a fresh search and R keeps running; a pending cross-spec change to S-0212 claim 23 named by S-0207 r103) and S-0212 claim 23 (the ship and hovering locomotors and a driving re-path have it cleared)
                 if drive && !driving_fresh {
                     ob.dest = None;
@@ -3766,11 +3782,11 @@ pub fn failed(w: &mut World, id: ObjectId, res: Search, repath: bool) {
     }
     // spec: S-0212 claims 21 and 23 (for the driving and walk locomotors the failure's clearing, or the new destination of claim 23a, ends the delay it started: no delay remains after a failed gate or a failure that clears the destination; a walker that keeps its destination, row 3, waits for R)
     // spec: S-0209 claim 10 (r76: only claim 23a's destination is an assignment here; a walker that keeps its destination, row 3, is given none, so its blockage delay runs on) and S-0212 claim 21 (r98: and its retry delay runs on too, unless a later assignment ends it)
-    destination_changed(w, id, o.dest, house_given);
+    destination_changed(w, id, old_dest, house_given);
     // spec: S-0309 claim 22 (a route failure of a vehicle with the driving locomotor that does not give the move up, the vehicle standing still after it, S-0212 claim 23: a held target not within reach, claim 23, is dropped and the limited-scan mark set; the hovering and ship locomotors' conditions were not examined, Open questions, so they set none here)
     if res != Search::Found
         && !gave_up
-        && o.kind == Kind::Vehicle
+        && kind == Kind::Vehicle
         && crate::lift::current_locomotor(w, id) == Some(Locomotor::Drive)
     {
         let held = w.obj(id).and_then(|x| x.target);
@@ -3800,6 +3816,98 @@ pub fn failed(w: &mut World, id: ObjectId, res: Search, repath: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{jump, lift, save, testkit};
+
+    // spec: S-0503 claim 14, S-0212 claims 8 and 19 (body facing or first stored step)
+    #[test]
+    fn hover_heading_and_remaining_steps_use_numeric_speed_with_claims() {
+        let mut r = testkit::ruleset();
+        let hover = r.sim.vehicles.get_mut("BUGGY").unwrap();
+        hover.locomotor = Some(glasnost_rules::sim::Locomotor::Hover);
+        hover.locomotion_class = Some(LocomotionClass::Hover);
+        let mut w = testkit::game_with(&r, 20, 7);
+        let id = testkit::spawn(&mut w, Kind::Vehicle, "CART", 0, CellXY::new(20, 21), 0);
+        let peer = testkit::spawn(&mut w, Kind::Vehicle, "BUGGY", 0, CellXY::new(20, 20), 0);
+        let north = CellXY::new(20, 19);
+        let east = CellXY::new(21, 20);
+        let o = w.obj_mut(peer).unwrap();
+        o.hover
+            .as_mut()
+            .unwrap()
+            .claims
+            .push((north, Layer::Ground));
+        o.path.steps = vec![2, 2]; // spec: S-0204 claim 9 (east)
+        for rho in [F64::ZERO, F64::ZERO.negated()] {
+            w.obj_mut(peer).unwrap().hover.as_mut().unwrap().rho = rho;
+            assert_eq!(heading_cell(&w, peer), Some(east));
+            let marks = congestion(&w, id, Mode::Avoid).unwrap();
+            assert!(marks.contains(&CellXY::new(22, 20)));
+            assert!(!marks.contains(&CellXY::new(23, 20)));
+        }
+        let speed = F64::from_i64(1, w.rules().mode);
+        w.obj_mut(peer).unwrap().hover.as_mut().unwrap().rho = speed;
+        assert_eq!(heading_cell(&w, peer), Some(north));
+        let marks = congestion(&w, id, Mode::Avoid).unwrap();
+        assert!(marks.contains(&CellXY::new(21, 19)));
+        assert!(marks.contains(&CellXY::new(22, 19)));
+    }
+
+    // spec: S-0607 claims 5, 7, S-0502 claim 4, S-0503 claim 14, S-0212 claims 8, 22
+    // C7-P4 uses positions, even when a seized hover no longer has a cell listing.
+    #[test]
+    fn stalled_ring_avoids_an_unlisted_reciprocal_blocker() {
+        let mut r = testkit::combat_ruleset();
+        r.globals.quirks.path_through_stalled_blockers = false;
+        let hover = r.sim.vehicles.get_mut("BUGGY").unwrap();
+        hover.locomotor = Some(glasnost_rules::sim::Locomotor::Hover);
+        hover.locomotion_class = Some(LocomotionClass::Hover);
+        let wh = r.sim.warheads.get_mut("HE").unwrap();
+        wh.is_locomotor = Some(true);
+        wh.locomotor = Some("jumpjet".into());
+        let mut w = testkit::game_with(&r, 40, 7);
+        let here = CellXY::new(45, 39);
+        let ahead = CellXY::new(45, 40);
+        let lifter = testkit::spawn(&mut w, Kind::Vehicle, "CART", 1, CellXY::new(39, 40), 0);
+        let blocker = testkit::spawn(&mut w, Kind::Vehicle, "BUGGY", 0, ahead, 0);
+        let since = w.tick - w.rules().general.blockage_delay;
+        let speed = F64::from_i64(1, w.rules().mode);
+        let o = w.obj_mut(blocker).unwrap();
+        o.path.blocked_since = Some(since);
+        o.hover.as_mut().unwrap().rho = speed;
+        let combat = &w.rules().combat;
+        let gun = combat.weapon(combat.weapon_index["Gun"]);
+        let warhead = gun.warhead.unwrap();
+        lift::seize_hit(
+            &mut w,
+            Some(lifter),
+            Some(Target::Object(blocker)),
+            10,
+            warhead,
+        );
+        assert!(lift::seized(&w, blocker));
+        for _ in 0..100 {
+            jump::tick(&mut w, blocker);
+            if w.cells.list(ahead, Layer::Ground).is_empty() {
+                break;
+            }
+        }
+        assert!(w.cells.list(ahead, Layer::Ground).is_empty());
+        assert_eq!(w.obj(blocker).unwrap().pos.cell(), ahead);
+        assert_eq!(heading_cell(&w, blocker), Some(here));
+        let id = testkit::spawn(&mut w, Kind::Vehicle, "CART", 0, here, 0);
+        let o = w.obj_mut(id).unwrap();
+        o.dest = Some(Target::Cell(CellXY::new(46, 42)));
+        o.path.steps.push(4);
+        o.path.blocked_since = Some(since);
+        assert_eq!(stalled_cells(&w, id), BTreeSet::from([ahead]));
+        let mut loaded = save::load(&save::save(&w), w.rules_arc(), testkit::catalogue()).unwrap();
+        assert_eq!(save::state_hash(&w), save::state_hash(&loaded));
+        for game in [&mut w, &mut loaded] {
+            assert_eq!(compute(game, id, Mode::Avoid), Search::Found);
+            assert_eq!(game.obj(id).unwrap().path.steps, [3, 4, 4]);
+        }
+        assert_eq!(save::state_hash(&w), save::state_hash(&loaded));
+    }
 
     fn flat(steps: &[u8], sv: bool) -> Vec<u8> {
         flatten(steps, sv, &|_, _, _, _| true)
@@ -3837,8 +3945,9 @@ mod tests {
     #[test]
     fn ring_order() {
         let c = CellXY::new(10, 10);
-        assert_eq!(ring_cells(c, 0, true), vec![c, c]);
-        let r1 = ring_cells(c, 1, true);
+        assert!(ring_cells(c, 0, true).eq([c, c]));
+        assert!(ring_cells(c, 0, false).eq([c]));
+        let r1: Vec<_> = ring_cells(c, 1, true).collect();
         let want = [
             (9, 9),
             (9, 11),
@@ -3854,6 +3963,34 @@ mod tests {
             want.iter()
                 .map(|&(x, y)| CellXY::new(x, y))
                 .collect::<Vec<_>>()
+        );
+    }
+
+    // spec: S-0212 claim 25 (screen cover preferences, deck cut-off,
+    // first-on-tie and the limit of 24 qualifying cells).
+    #[test]
+    fn nearby_counts_hidden_cells_but_prefers_visible_ones() {
+        let mut w = testkit::game_with(&testkit::ruleset(), 40, 7);
+        let c = CellXY::new(40, 40);
+        let first = CellXY::new(39, 39);
+        let second = CellXY::new(41, 41);
+        w.cells.grid.get_mut(second).unwrap().level = 1;
+        let accepts = |p| [c, first, second].contains(&p);
+        w.tick = 1;
+        // The centre fails the cover test. In deck mode that ring still
+        // ends the search. Otherwise the next ring has two visible ties.
+        assert_eq!(choose_nearby(&w, c, true, None, accepts), Some(c));
+        assert_eq!(choose_nearby(&w, c, false, None, accepts), Some(second));
+        assert_eq!(choose_nearby(&w, c, false, Some(c), accepts), Some(first));
+
+        // Hide the first of a ring of 32. The 24th qualifying cell still
+        // ends the search, leaving 23 visible ones, so tick 23 picks the first.
+        w.cells.grid.get_mut(CellXY::new(37, 37)).unwrap().level = 1;
+        w.tick = 23;
+        let ring = |p: CellXY| (p.x - c.x).abs().max((p.y - c.y).abs()) == 4;
+        assert_eq!(
+            choose_nearby(&w, c, false, None, ring),
+            Some(CellXY::new(36, 44))
         );
     }
 
