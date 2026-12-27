@@ -28,6 +28,15 @@ pub mod settings;
 mod status;
 #[cfg(feature = "viewer")]
 pub mod viewer;
+// Preserve the game window and benchmark's internal picker and folder paths
+// when the public viewer UI is compiled out.
+#[cfg(not(feature = "viewer"))]
+mod viewer {
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) use crate::files as tasks;
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) use crate::files as web;
+}
 pub use game::{GameOptions, Perturb, run_game};
 pub use status::Status;
 #[cfg(feature = "viewer")]
