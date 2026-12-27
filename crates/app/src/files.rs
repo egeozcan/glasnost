@@ -1,0 +1,138 @@
+//! Shared install-mounting and folder-picker helpers used by both the game
+//! client and the asset viewer, with no `egui` dependency.
+
+use glasnost_vfs::{GameOptions, PickedFile, Vfs};
+
+/// Mounts the picked files into a [`Vfs`] and returns a human-readable summary.
+pub async fn mount(files: Vec<PickedFile>) -> Result<(Vfs, String), String> {
+    let mut vfs = Vfs::default();
+    let report = vfs.mount_install(files).await;
+    // The game's search order (S-0005), loose data files off (PLAN.md 4.3).
+    let startup = vfs.mount_startup(GameOptions::default()).await;
+    let mut summary = format!(
+        "{} archives mounted ({} nested), {} failed, {} loose files not opened; \
+         {} in the game's search order",
+        report.top_level.len() + report.nested.len(),
+        report.nested.len(),
+        report.failed.len(),
+        vfs.loose_files().len(),
+        vfs.search_order().len(),
+    );
+    if !startup.starts() {
+        summary += &format!(
+            "; the game would not start without {}",
+            startup.missing_required.join(", ")
+        );
+    }
+    for (a, b) in &report.case_clashes {
+        summary += &format!("; {a} and {b} differ only in letter case (import error)");
+    }
+    if report.top_level.is_empty() {
+        Err(format!("no archives could be mounted: {summary}"))
+    } else {
+        Ok((vfs, summary))
+    }
+}
+
+/// The picked files of a native folder: top-level files only, archives
+/// opened for reading, everything else listed by size and never opened.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn native_files(dir: &std::path::Path) -> Result<Vec<PickedFile>, String> {
+    use std::rc::Rc;
+
+    use glasnost_vfs::source::{FileSource, Unopened};
+    use glasnost_vfs::{ByteSource, MountOptions};
+
+    let archive_ext = MountOptions::default().archive_extensions;
+    let entries =
+        std::fs::read_dir(dir).map_err(|e| format!("cannot list the folder ({:?})", e.kind()))?;
+    let mut files = Vec::new();
+    for e in entries.flatten() {
+        let Ok(meta) = e.metadata() else { continue };
+        if !meta.is_file() {
+            continue;
+        }
+        let name = e.file_name().to_string_lossy().into_owned();
+        let ext = name
+            .rsplit_once('.')
+            .map(|(_, x)| x.to_ascii_lowercase())
+            .unwrap_or_default();
+        // The settings file is opened too: it is read only as a loose file
+        // (S-0005 claim 5), for the music's shuffle and repeat (S-0703).
+        let settings = name.eq_ignore_ascii_case(glasnost_audio::music_files::SETTINGS_FILE);
+        let source: Rc<dyn ByteSource> = if archive_ext.contains(&ext) || settings {
+            match FileSource::open(&e.path()) {
+                Ok(f) => Rc::new(f),
+                Err(_) => continue,
+            }
+        } else {
+            Rc::new(Unopened(meta.len()))
+        };
+        files.push(PickedFile { path: name, source });
+    }
+    Ok(files)
+}
+
+/// Id of the folder input element in `web/index.html` and `site/index.html`.
+#[cfg(target_arch = "wasm32")]
+pub const PICKER_ID: &str = "glasnost-folder";
+
+#[cfg(target_arch = "wasm32")]
+fn picker() -> Option<web_sys::HtmlInputElement> {
+    use wasm_bindgen::JsCast;
+
+    web_sys::window()?
+        .document()?
+        .get_element_by_id(PICKER_ID)?
+        .dyn_into()
+        .ok()
+}
+
+/// Opens the browser's folder dialog.
+#[cfg(target_arch = "wasm32")]
+pub fn open_folder_picker() {
+    if let Some(input) = picker() {
+        input.click();
+    }
+}
+
+/// Calls `f` with the files of each folder the user picks.
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn on_folder_picked(mut f: impl FnMut(Vec<PickedFile>) + 'static) {
+    use std::rc::Rc;
+
+    use glasnost_vfs::source::WebFileSource;
+    use wasm_bindgen::JsCast;
+    use wasm_bindgen::closure::Closure;
+
+    let Some(input) = picker() else {
+        log::warn!("the page has no #{PICKER_ID} input; folder picking is unavailable");
+        return;
+    };
+    let target = input.clone();
+    let on_change = Closure::<dyn FnMut()>::new(move || {
+        let Some(list) = target.files() else { return };
+        let mut files = Vec::new();
+        for i in 0..list.length() {
+            let Some(file) = list.get(i) else { continue };
+            // `webkitRelativePath` is "Folder/sub/name"; drop the picked
+            // folder's own name so top-level files have no '/'.
+            let rel = js_sys::Reflect::get(&file, &"webkitRelativePath".into())
+                .ok()
+                .and_then(|v| v.as_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| file.name());
+            let path = rel
+                .split_once('/')
+                .map_or(rel.as_str(), |(_, p)| p)
+                .to_owned();
+            files.push(PickedFile {
+                path,
+                source: Rc::new(WebFileSource::new(file)),
+            });
+        }
+        f(files);
+    });
+    input.set_onchange(Some(on_change.as_ref().unchecked_ref()));
+    on_change.forget();
+}

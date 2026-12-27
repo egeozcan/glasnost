@@ -104,19 +104,14 @@ pub enum Done {
 }
 
 async fn mount(files: Vec<PickedFile>) -> Done {
-    let result = match crate::viewer::tasks::mount(files).await {
-        crate::viewer::tasks::TaskResult::Mounted(Ok(b)) => Ok(b.0),
-        crate::viewer::tasks::TaskResult::Mounted(Err(e)) => Err(e),
-        _ => Err("mounting gave no file system".into()),
-    };
-    Done::Mounted(result)
+    Done::Mounted(crate::files::mount(files).await.map(|(vfs, _)| vfs))
 }
 
 /// Runs a job.
 pub async fn run_job(job: Job) -> Done {
     match job {
         #[cfg(not(target_arch = "wasm32"))]
-        Job::Folder(dir) => match crate::viewer::tasks::native_files(&dir) {
+        Job::Folder(dir) => match crate::files::native_files(&dir) {
             Ok(files) => mount(files).await,
             Err(e) => Done::Mounted(Err(e)),
         },

@@ -399,7 +399,7 @@ impl GameApp {
     fn after_input(&mut self) {
         if std::mem::take(&mut self.client.pick_install) {
             #[cfg(target_arch = "wasm32")]
-            crate::viewer::web::open_folder_picker();
+            crate::files::open_folder_picker();
             #[cfg(not(target_arch = "wasm32"))]
             self.native_mount();
         }
@@ -470,7 +470,7 @@ impl ApplicationHandler<GameEvent> for GameApp {
         #[cfg(target_arch = "wasm32")]
         {
             let picked = proxy.clone();
-            crate::viewer::web::on_folder_picked(move |files| {
+            crate::files::on_folder_picked(move |files| {
                 let _ = picked.send_event(GameEvent::Picked(files));
             });
             install_mobile_text(proxy.clone(), self.mobile_bridge.clone());

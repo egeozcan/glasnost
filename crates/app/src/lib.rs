@@ -2,7 +2,8 @@
 //! winit event loop, the same rendering code on both targets.
 //!
 //! **Milestone M0**: the palette-indexed quad demo ([`run_demo`]).
-//! **M1**: the asset viewer ([`run_viewer`], module [`viewer`]).
+//! **M1**: the asset viewer (`run_viewer`, module `viewer`, behind the
+//! default `viewer` feature).
 //! **M5b**: the game client ([`run_game`], module [`game`]): menu, skirmish
 //! setup, the game against the AI and the end screen.
 
@@ -19,14 +20,17 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy}
 use winit::keyboard::{Key, NamedKey};
 use winit::window::{Window, WindowId};
 
+pub mod files;
 pub mod game;
 pub mod mapview;
 mod redraw;
 pub mod settings;
 mod status;
+#[cfg(feature = "viewer")]
 pub mod viewer;
 pub use game::{GameOptions, Perturb, run_game};
 pub use status::Status;
+#[cfg(feature = "viewer")]
 pub use viewer::{ViewerOptions, run_viewer};
 
 /// Options for [`run_demo`].

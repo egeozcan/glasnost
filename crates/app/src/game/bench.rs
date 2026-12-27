@@ -1493,9 +1493,7 @@ pub fn run_offscreen(
     let mut client = Client::new();
     client.cpu_map = false;
     client.resize((w as i32, h as i32));
-    client.mount(crate::viewer::tasks::native_files(std::path::Path::new(
-        game_dir,
-    ))?);
+    client.mount(crate::files::native_files(std::path::Path::new(game_dir))?);
     let mut draw = super::GpuDraw::new(&device, OFFSCREEN_FORMAT);
     draw.lap_clock = Some(now);
     let target = device.create_texture(&wgpu::TextureDescriptor {
@@ -1630,9 +1628,7 @@ pub fn start_headless(opts: BenchOptions, game_dir: &str) -> Result<(Client, Str
     let mut bench = Bench::new(opts, "ticks");
     let mut client = Client::new();
     client.cpu_map = false;
-    client.mount(crate::viewer::tasks::native_files(std::path::Path::new(
-        game_dir,
-    ))?);
+    client.mount(crate::files::native_files(std::path::Path::new(game_dir))?);
     while !bench.finished() && bench.stage != Stage::Forward {
         while let Some(job) = client.job.take() {
             let done = pollster::block_on(super::client::run_job(job));
