@@ -13,7 +13,7 @@ use std::rc::Rc;
 use glasnost_fmt::sniff::{Kind, SNIFF_LEN, sniff};
 use glasnost_vfs::names::harvest_tokens;
 use glasnost_vfs::theater::Theater;
-use glasnost_vfs::{ArchiveId, ByteSource, FileRef, GameOptions, Location, PickedFile, Vfs};
+use glasnost_vfs::{ArchiveId, ByteSource, FileRef, Location, PickedFile, Vfs};
 
 /// A boxed task.
 pub type Task = Pin<Box<dyn Future<Output = TaskResult>>>;
@@ -96,35 +96,7 @@ pub fn for_mount(mount: u64, task: Task) -> Task {
 
 /// Mounts the picked files.
 pub fn mount(files: Vec<PickedFile>) -> Task {
-    Box::pin(async move {
-        let mut vfs = Vfs::default();
-        let report = vfs.mount_install(files).await;
-        // The game's search order (S-0005), loose data files off (PLAN.md 4.3).
-        let startup = vfs.mount_startup(GameOptions::default()).await;
-        let mut summary = format!(
-            "{} archives mounted ({} nested), {} failed, {} loose files not opened; \
-             {} in the game's search order",
-            report.top_level.len() + report.nested.len(),
-            report.nested.len(),
-            report.failed.len(),
-            vfs.loose_files().len(),
-            vfs.search_order().len(),
-        );
-        if !startup.starts() {
-            summary += &format!(
-                "; the game would not start without {}",
-                startup.missing_required.join(", ")
-            );
-        }
-        for (a, b) in &report.case_clashes {
-            summary += &format!("; {a} and {b} differ only in letter case (import error)");
-        }
-        if report.top_level.is_empty() {
-            TaskResult::Mounted(Err(format!("no archives could be mounted: {summary}")))
-        } else {
-            TaskResult::Mounted(Ok(Box::new((vfs, summary))))
-        }
-    })
+    Box::pin(async move { TaskResult::Mounted(crate::files::mount(files).await.map(Box::new)) })
 }
 
 /// Imports the rules and art of a mounted install for one theater
@@ -285,38 +257,5 @@ pub fn read(
     })
 }
 
-/// The picked files of a native folder: top-level files only, archives
-/// opened for reading, everything else listed by size and never opened.
 #[cfg(not(target_arch = "wasm32"))]
-pub fn native_files(dir: &std::path::Path) -> Result<Vec<PickedFile>, String> {
-    use glasnost_vfs::MountOptions;
-    use glasnost_vfs::source::{FileSource, Unopened};
-    let archive_ext = MountOptions::default().archive_extensions;
-    let entries =
-        std::fs::read_dir(dir).map_err(|e| format!("cannot list the folder ({:?})", e.kind()))?;
-    let mut files = Vec::new();
-    for e in entries.flatten() {
-        let Ok(meta) = e.metadata() else { continue };
-        if !meta.is_file() {
-            continue;
-        }
-        let name = e.file_name().to_string_lossy().into_owned();
-        let ext = name
-            .rsplit_once('.')
-            .map(|(_, x)| x.to_ascii_lowercase())
-            .unwrap_or_default();
-        // The settings file is opened too: it is read only as a loose file
-        // (S-0005 claim 5), for the music's shuffle and repeat (S-0703).
-        let settings = name.eq_ignore_ascii_case(glasnost_audio::music_files::SETTINGS_FILE);
-        let source: Rc<dyn ByteSource> = if archive_ext.contains(&ext) || settings {
-            match FileSource::open(&e.path()) {
-                Ok(f) => Rc::new(f),
-                Err(_) => continue,
-            }
-        } else {
-            Rc::new(Unopened(meta.len()))
-        };
-        files.push(PickedFile { path: name, source });
-    }
-    Ok(files)
-}
+pub use crate::files::native_files;

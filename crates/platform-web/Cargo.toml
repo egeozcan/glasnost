@@ -13,12 +13,15 @@ crate-type = ["cdylib", "rlib"]
 # `start`: the page's entry point (the demo, the viewer, the game). The
 # soak's wasm client (glasnost-headless-web, M9 N6) uses this crate's
 # WebSocket link without it.
+# `viewer`: the egui asset viewer (`?mode=viewer`). Default on for
+# `cargo xtask web`; off for the hosted site (`cargo xtask site`).
 [features]
-default = ["start"]
+default = ["start", "viewer"]
 start = []
+viewer = ["glasnost-app/viewer"]
 
 [dependencies]
-glasnost-app.workspace = true
+glasnost-app = { workspace = true, default-features = false }
 glasnost-net.workspace = true
 glasnost-render.workspace = true
 

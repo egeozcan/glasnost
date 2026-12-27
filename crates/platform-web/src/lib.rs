@@ -56,7 +56,9 @@ mod tests {
 
 #[cfg(all(target_arch = "wasm32", feature = "start"))]
 mod web {
-    use glasnost_app::{DemoOptions, GameOptions, Status, ViewerOptions};
+    #[cfg(feature = "viewer")]
+    use glasnost_app::ViewerOptions;
+    use glasnost_app::{DemoOptions, GameOptions, Status};
     use wasm_bindgen::prelude::*;
 
     #[wasm_bindgen(start)]
@@ -120,13 +122,21 @@ mod web {
                 dummy: false,
             })
         } else if mode == "viewer" {
-            glasnost_app::run_viewer(ViewerOptions {
-                backend,
-                game_dir: None,
-                exit_after_frames: None,
-                // `?mode=viewer&map=NAME` opens the map viewer once an install is picked.
-                open_map: Some(param("map")).filter(|m| !m.is_empty()),
-            })
+            #[cfg(feature = "viewer")]
+            {
+                glasnost_app::run_viewer(ViewerOptions {
+                    backend,
+                    game_dir: None,
+                    exit_after_frames: None,
+                    // `?mode=viewer&map=NAME` opens the map viewer once an install is picked.
+                    open_map: Some(param("map")).filter(|m| !m.is_empty()),
+                })
+            }
+            #[cfg(not(feature = "viewer"))]
+            {
+                Status::Error("the asset viewer is not included in this build".into()).publish();
+                return;
+            }
         } else {
             glasnost_app::run_demo(DemoOptions {
                 backend,
