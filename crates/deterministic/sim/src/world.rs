@@ -17,6 +17,7 @@ use crate::behaviour::Behaviours;
 use crate::cells::Cells;
 use crate::drive::DriveState;
 use crate::infantry::InfantryState;
+use crate::object_store::ObjectStore;
 use crate::orders::Order;
 use crate::path::{PathState, PathfinderChoice};
 use crate::regions::Regions;
@@ -489,7 +490,7 @@ pub struct World {
     /// Houses in house order.
     pub houses: Vec<House>,
     /// Objects by ID.
-    pub objects: BTreeMap<ObjectId, Object>,
+    pub objects: ObjectStore,
     /// Next object ID.
     pub next_id: u32,
     /// The update order (S-0203 claim 3).
@@ -670,11 +671,13 @@ impl World {
     }
 
     /// An object.
+    #[inline]
     pub fn obj(&self, id: ObjectId) -> Option<&Object> {
         self.objects.get(&id)
     }
 
     /// An object, for writing.
+    #[inline]
     pub fn obj_mut(&mut self, id: ObjectId) -> Option<&mut Object> {
         self.objects.get_mut(&id)
     }

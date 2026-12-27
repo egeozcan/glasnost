@@ -524,32 +524,72 @@ fn present_count_in(w: &World, house: HouseId, t: TypeRef, p: Option<&Presence>)
         .count() as i32
 }
 
-/// A house's objects on the map counted by type, and the secret types of
-/// its buildings on the map, from one walk of the objects (#395). A
-/// recheck answers every type from one of these instead of walking the
-/// objects once or more per type. Derived for one recheck and dropped:
-/// never saved, never hashed.
+/// Number of [`Kind`] variants, for fixed-size per-kind arrays in [`Presence`].
+// nocite: design: perf (five Kind variants)
+const KIND_COUNT: usize = 5;
+
+#[inline]
+fn kind_index(k: Kind) -> usize {
+    match k {
+        Kind::Infantry => 0,
+        Kind::Vehicle => 1,
+        // nocite: design: perf (dense Kind discriminant index)
+        Kind::Aircraft => 2,
+        // nocite: design: perf (dense Kind discriminant index)
+        Kind::Building => 3,
+        // nocite: design: perf (dense Kind discriminant index)
+        Kind::Terrain => 4,
+    }
+}
+
+/// A house's objects counted by type (both on-map and owned), the secret
+/// types of its buildings on the map, its on-map non-selling factory
+/// buildings and which kinds have a qualifying factory, all from one walk
+/// of the objects (#395). A recheck answers every type from one of these
+/// instead of walking the objects once or more per type. Derived for one
+/// recheck and dropped: never saved, never hashed.
 struct Presence {
     on_map: BTreeMap<TypeRef, i32>,
+    owned: BTreeMap<TypeRef, i32>,
     secrets: BTreeSet<TypeRef>,
+    factories: Vec<ObjectId>,
+    qualifies_kind: [bool; KIND_COUNT],
 }
 
 impl Presence {
     fn of(w: &World, house: HouseId) -> Self {
         let mut on_map = BTreeMap::new();
+        let mut owned = BTreeMap::new();
         let mut secrets = BTreeSet::new();
+        let mut factories = Vec::new();
+        let mut qualifies_kind = [false; KIND_COUNT];
         for o in w.objects.values() {
-            if !o.on_map || o.owner != Some(house) {
+            if o.owner != Some(house) {
                 continue;
             }
-            *on_map.entry(type_of(o)).or_insert(0) += 1;
-            if o.kind == Kind::Building
-                && let Some(s) = o.econ.secret
-            {
-                secrets.insert(s);
+            let ty = type_of(o);
+            *owned.entry(ty).or_insert(0) += 1;
+            if !o.on_map {
+                continue;
+            }
+            *on_map.entry(ty).or_insert(0) += 1;
+            if o.kind == Kind::Building {
+                if let Some(s) = o.econ.secret {
+                    secrets.insert(s);
+                }
+                if let Some((kind, qualifies)) = factory_status(w, o) {
+                    factories.push(o.id);
+                    qualifies_kind[kind_index(kind)] |= qualifies;
+                }
             }
         }
-        Presence { on_map, secrets }
+        Presence {
+            on_map,
+            owned,
+            secrets,
+            factories,
+            qualifies_kind,
+        }
     }
 }
 
@@ -559,16 +599,25 @@ impl Presence {
 /// type, the vehicles holding such a thief count too (claim 9): a seam
 /// until the special-abilities specs give take-overs.
 pub fn owned_count(w: &World, house: HouseId, t: TypeRef) -> i32 {
+    owned_count_in(w, house, t, None)
+}
+
+/// [`owned_count`], read from a [`Presence`] of the same house and state
+/// when one is given instead of walking the objects.
+fn owned_count_in(w: &World, house: HouseId, t: TypeRef, p: Option<&Presence>) -> i32 {
     let Some(f) = tt(w, t) else { return 0 };
     // spec: S-0407 Terms (don't-score and insignificant types are never counted in the owned count)
     if f.dont_score || f.insignificant {
         return 0;
     }
-    let n = w
-        .objects
-        .values()
-        .filter(|o| o.owner == Some(house) && type_of(o) == t)
-        .count() as i32;
+    let n = if let Some(p) = p {
+        p.owned.get(&t).copied().unwrap_or(0)
+    } else {
+        w.objects
+            .values()
+            .filter(|o| o.owner == Some(house) && type_of(o) == t)
+            .count() as i32
+    };
     // spec: S-0407 claim 9 (a vehicle thief's type also counts the vehicles it took over: a seam, no take-overs yet)
     n + thief_vehicles(w, house, t)
 }
@@ -623,6 +672,16 @@ fn in_list(w: &World, country: u32, list: &[u32]) -> bool {
 
 /// The build-limit answer (S-0407 claim 9, F2).
 pub fn limit_answer(w: &World, house: HouseId, t: TypeRef, production_exception: bool) -> Answer {
+    limit_answer_in(w, house, t, production_exception, None)
+}
+
+fn limit_answer_in(
+    w: &World,
+    house: HouseId,
+    t: TypeRef,
+    production_exception: bool,
+    p: Option<&Presence>,
+) -> Answer {
     let Some(f) = tt(w, t) else {
         return Answer::Refused;
     };
@@ -634,7 +693,7 @@ pub fn limit_answer(w: &World, house: HouseId, t: TypeRef, production_exception:
         return Answer::Allowed;
     }
     if l > 0 {
-        let o = owned_count(w, house, t);
+        let o = owned_count_in(w, house, t, p);
         if o < l {
             return Answer::Allowed;
         }
@@ -862,7 +921,7 @@ fn answer_in(
     }
     // spec: S-0407 claim 2 (lifted: the build-limit answer; else refused when a condition refuses)
     if lifted_in(w, house, t, p) || !conditions_refuse_in(w, house, t, p) {
-        limit_answer(w, house, t, production_exception)
+        limit_answer_in(w, house, t, production_exception, p)
     } else {
         Answer::Refused
     }
@@ -913,52 +972,110 @@ pub fn could_make(w: &World, b: &Object, t: TypeRef) -> bool {
 /// (b): tech-tree condition, power and docks left out; not being sold or
 /// queued to be sold).
 fn factory_condition(w: &World, house: HouseId, t: TypeRef) -> bool {
+    factory_condition_in(w, house, t, None)
+}
+
+fn factory_condition_in(w: &World, house: HouseId, t: TypeRef, p: Option<&Presence>) -> bool {
+    if let Some(p) = p {
+        return p
+            .factories
+            .iter()
+            .any(|&id| w.obj(id).is_some_and(|b| could_make(w, b, t)));
+    }
     // spec: S-0407 claim 1 (b) (a factory not being sold or queued to be sold: S-0404's could make)
     w.objects
         .values()
         .any(|b| b.owner == Some(house) && could_make(w, b, t))
 }
 
-/// A qualifying factory for a type (S-0407 Terms): a factory building of
-/// the type's kind, on the map, switched on, alive, not being sold and not
-/// queued to be sold.
-fn qualifying_factory(w: &World, house: HouseId, t: TypeRef) -> bool {
-    w.objects
-        .values()
-        .any(|b| b.owner == Some(house) && qualifies(w, b, t.kind))
+/// Number of factory kinds (`FactoryKind`: infantry, vehicle, aircraft, building).
+// nocite: design: perf (four FactoryKind variants)
+const FACTORY_KIND_COUNT: usize = 4;
+
+/// The factory kind to consider for `could_make`, and whether this building
+/// also qualifies for admission of new types of that kind.
+fn factory_status(w: &World, b: &Object) -> Option<(Kind, bool)> {
+    // spec: S-0407 Terms and claim 1 (b) (on the map, neither selling nor queued to sell)
+    if b.kind != Kind::Building || !b.on_map || being_sold(b) || queued_to_be_sold(b) {
+        return None;
+    }
+    let kind = w
+        .rules()
+        .buildings
+        .get(b.type_index as usize)?
+        .factory?
+        .kind();
+    // spec: S-0407 Terms and claim 1 (c) (a qualifying factory must also be alive and switched on)
+    Some((kind, b.health > 0 && !b.econ.building.switched_off))
 }
 
-/// Whether building `b` is a qualifying factory for types of `kind`
-/// (S-0407 Terms), whoever owns it.
-fn qualifies(w: &World, b: &Object, kind: Kind) -> bool {
-    b.kind == Kind::Building
-        && b.on_map
-        && b.health > 0
-        && !b.econ.building.switched_off
-        && !being_sold(b)
-        && !queued_to_be_sold(b)
-        && w.rules()
-            .buildings
-            .get(b.type_index as usize)
-            .and_then(|x| x.factory)
-            .is_some_and(|f| f.kind() == kind)
-}
-
-/// The admission rank of a kind at a recheck (S-0407 claim 17): the place
-/// in the house's acquisition order of its earliest still-owned qualifying
-/// factory of that kind; none gives the last rank.
-fn admission_rank(w: &World, house: HouseId, kind: Kind) -> usize {
+/// The admission ranks of all kinds at a recheck (S-0407 claim 17): for
+/// each kind, the place in the house's acquisition order of its earliest
+/// still-owned qualifying factory of that kind; none gives [`usize::MAX`].
+fn admission_ranks(w: &World, house: HouseId) -> [usize; KIND_COUNT] {
+    let mut ranks = [usize::MAX; KIND_COUNT];
     let Some(h) = w.houses.get(usize::from(house.0)) else {
-        return usize::MAX;
+        return ranks;
     };
-    h.econ
-        .acquired
-        .iter()
-        .position(|&id| {
-            w.obj(id)
-                .is_some_and(|b| b.owner == Some(house) && qualifies(w, b, kind))
-        })
-        .unwrap_or(usize::MAX)
+    let mut found: usize = 0;
+    for (pos, &id) in h.econ.acquired.iter().enumerate() {
+        let Some(b) = w.obj(id) else { continue };
+        if b.owner != Some(house) {
+            continue;
+        }
+        if let Some((kind, true)) = factory_status(w, b) {
+            let slot = &mut ranks[kind_index(kind)];
+            if *slot == usize::MAX {
+                *slot = pos;
+                found += 1;
+                if found == FACTORY_KIND_COUNT {
+                    break;
+                }
+            }
+        }
+    }
+    ranks
+}
+
+// spec: S-0407 Terms and claims 1 and 17 (presence and admission order use
+// the same qualifying factories, distinct from those considered for could make)
+#[test]
+fn factory_presence_and_rank_agree_on_eligibility() {
+    use crate::testkit;
+    let mut r = testkit::combat_ruleset();
+    r.sim.buildings.get_mut("TOWER").unwrap().factory = Some("infantry".into());
+    let mut w = testkit::game_with(&r, testkit::SIZE, 1);
+    let house = HouseId(0);
+    let id = testkit::spawn(
+        &mut w,
+        Kind::Building,
+        "TOWER",
+        0,
+        testkit::mid(testkit::SIZE, 0, 0),
+        0,
+    );
+    let check = |w: &World, candidate: bool, qualifies: bool| {
+        let p = Presence::of(w, house);
+        let i = kind_index(Kind::Infantry);
+        assert_eq!(p.factories.contains(&id), candidate);
+        assert_eq!(p.qualifies_kind[i], qualifies);
+        assert_eq!(
+            admission_ranks(w, house)[i],
+            if qualifies { 0 } else { usize::MAX }
+        );
+    };
+    check(&w, true, true);
+    w.obj_mut(id).unwrap().econ.building.switched_off = true;
+    check(&w, true, false);
+    w.obj_mut(id).unwrap().econ.building.switched_off = false;
+    w.obj_mut(id).unwrap().health = 0;
+    check(&w, true, false);
+    w.obj_mut(id).unwrap().health = 1;
+    w.obj_mut(id).unwrap().beh.queued = Some(Behaviour::Selling);
+    check(&w, false, false);
+    w.obj_mut(id).unwrap().beh.queued = None;
+    w.obj_mut(id).unwrap().on_map = false;
+    check(&w, false, false);
 }
 
 /// Items per sidebar tab (S-0004 claim 11 and Constants). The simulation
@@ -993,7 +1110,7 @@ pub fn recheck(w: &mut World, house: HouseId) -> Vec<TypeRef> {
     let mut after = BTreeSet::new();
     let mut candidates = Vec::new();
     // Nothing below changes the world before the admissions: one walk
-    // serves every type's present counts and lab test.
+    // serves every type's present/owned counts, lab test and factories.
     let presence = Presence::of(w, house);
     for t in w.rules().econ.tech.all_types() {
         // spec: S-0407 claim 1 (a) (answer allowed or at limit)
@@ -1002,16 +1119,19 @@ pub fn recheck(w: &mut World, house: HouseId) -> Vec<TypeRef> {
         }
         if before.contains(&t) {
             // spec: S-0407 claim 1 (b) and (c) (in the set before; a factory could make it)
-            if factory_condition(w, house, t) {
+            if factory_condition_in(w, house, t, Some(&presence)) {
                 after.insert(t);
             }
-        } else if qualifying_factory(w, house, t) {
+        } else if presence.qualifies_kind[kind_index(t.kind)] {
             // spec: S-0411 claim 15 (the candidates for admission: an allowed or at-limit answer presented by a qualifying factory, S-0407 claim 1 (c))
             candidates.push(t);
         }
     }
-    // spec: S-0407 claim 17 and S-0411 claim 15 (admission order: kinds in the acquisition order of their earliest still-owned qualifying factory, then increasing registration index)
-    candidates.sort_by_cached_key(|t| (admission_rank(w, house, t.kind), t.kind, t.index));
+    let ranks = (!candidates.is_empty()).then(|| admission_ranks(w, house));
+    if let Some(ranks) = ranks {
+        // spec: S-0407 claim 17 and S-0411 claim 15 (admission order: kinds in the acquisition order of their earliest still-owned qualifying factory, then increasing registration index)
+        candidates.sort_by_key(|t| (ranks[kind_index(t.kind)], t.kind, t.index));
+    }
     // spec: S-0411 claim 15 (capacity is judged before the removals of the recheck: every icon present at its start occupies a place; each tab of each player house separately)
     let mut used: Vec<usize> = h.econ.tech.icons.iter().map(Vec::len).collect();
     for t in candidates {
@@ -1026,7 +1146,7 @@ pub fn recheck(w: &mut World, house: HouseId) -> Vec<TypeRef> {
         // spec: S-0411 claim 15 (an admitted candidate occupies a place against later candidates even when claim 1 (b) removes it in the same recheck)
         *slot += 1;
         // spec: S-0407 claim 1 (b) (a factory could make it)
-        if factory_condition(w, house, t) {
+        if factory_condition_in(w, house, t, Some(&presence)) {
             after.insert(t);
         }
     }
@@ -1060,7 +1180,9 @@ pub fn recheck(w: &mut World, house: HouseId) -> Vec<TypeRef> {
         .flatten();
     // spec: S-0407 claim 17 (new offers of one recheck: kinds in the acquisition order of their earliest still-owned qualifying factory, then increasing registration index)
     let mut fresh: Vec<TypeRef> = after.difference(&before).copied().collect();
-    fresh.sort_by_cached_key(|t| (admission_rank(w, house, t.kind), t.kind, t.index));
+    if let Some(ranks) = ranks {
+        fresh.sort_by_key(|t| (ranks[kind_index(t.kind)], t.kind, t.index));
+    }
     let added: Vec<(Icon, IconKey)> = fresh
         .iter()
         .map(|&t| {
@@ -1327,6 +1449,13 @@ pub fn queue_refused(w: &World, house: HouseId, t: TypeRef, copies: i32) -> bool
     let q = w.rules().quirks;
     let l = f.limit;
     let limit_test = || {
+        // spec: S-0407 Import mapping (BuildLimit absent: 2³¹ − 1) and F3 (L > 0: refused when O + Q ≥ L)
+        if l == i32::MAX
+            && copies >= 0
+            && (w.objects.len() as i64) + i64::from(copies) < i64::from(i32::MAX)
+        {
+            return false;
+        }
         if l > 0 {
             // spec: S-0407 claim 16 (the item in production counted in the owned count and in the line; quirks.queue_limit_counts_item_twice)
             let item = !q.queue_limit_counts_item_twice && in_production(w, house, t);
@@ -1473,5 +1602,57 @@ pub fn assign_secret_labs(w: &mut World) {
         if let Some(o) = w.obj_mut(id) {
             o.econ.secret = secret;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testkit;
+
+    // spec: S-0407 claim 16, F3 and S-0205 claim 1 (the signed sum wraps
+    // past the default BuildLimit, and a production item can count only once)
+    #[test]
+    fn maximum_queue_limit_wraps_and_respects_single_counted_item() {
+        let mut rules = testkit::combat_ruleset();
+        rules.globals.quirks.queue_limit_counts_item_twice = false;
+        let factory = rules.sim.buildings.get_mut("TOWER").unwrap();
+        factory.factory = Some("infantry".into());
+        factory.owner = Some(vec!["Alphaland".into()]);
+        rules.sim.infantry.get_mut("WALKER").unwrap().owner = factory.owner.clone();
+        let mut w = testkit::game_with(&rules, testkit::SIZE, 1);
+        let house = HouseId(0);
+        let unit = testkit::spawn(
+            &mut w,
+            Kind::Infantry,
+            "WALKER",
+            house.0,
+            testkit::cell(0, 0),
+            0,
+        );
+        let t = type_of(w.obj(unit).unwrap());
+        assert_eq!(tt(&w, t).unwrap().limit, i32::MAX);
+        let check_boundary = |w: &World| {
+            assert!(!queue_refused(w, house, t, i32::MAX - 2));
+            assert!(queue_refused(w, house, t, i32::MAX - 1));
+            assert!(!queue_refused(w, house, t, i32::MAX));
+        };
+        assert_eq!(owned_count(&w, house, t), 1);
+        assert!(!in_production(&w, house, t));
+        check_boundary(&w);
+
+        testkit::spawn(
+            &mut w,
+            Kind::Building,
+            "TOWER",
+            house.0,
+            testkit::cell(1, 1),
+            0,
+        );
+        crate::econ::production::build(&mut w, house, t);
+        assert!(in_production(&w, house, t));
+        assert_eq!(owned_count(&w, house, t), 2);
+        // The new object is already included in the line's copies.
+        check_boundary(&w);
     }
 }

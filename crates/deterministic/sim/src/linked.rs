@@ -113,11 +113,13 @@ pub fn recruit(w: &mut World, master: ObjectId) -> bool {
     }
     // spec: S-0518 Terms (support reach: the master's slot-1 weapon range, 0 without one)
     let reach = crate::combat::range::firer_weapon_range(w, master, 1);
+    // spec: S-0518 claim 2 (all live buildings, including unplaced ones
+    // created directly and therefore in neither acquisitions nor production)
     // spec: S-0518 claim 3 (the nearest by F2; a tie goes to the one the house acquired first, S-0404 claim 7, Q-0985 answered by revision 3: the acquisition rank, not the object number; the number only completes the ordering, no two buildings share a rank)
     let best = w
         .objects
-        .keys()
-        .copied()
+        .iter()
+        .filter_map(|(&id, o)| (o.kind == Kind::Building).then_some(id))
         .filter(|&b| eligible(w, master, b, reach))
         .min_by_key(|&b| {
             (
@@ -128,11 +130,7 @@ pub fn recruit(w: &mut World, master: ObjectId) -> bool {
         });
     let Some(s) = best else { return false };
     let to = crate::combat::position::fire_point(w, master, 0, 0);
-    let order = &w.update.order;
-    let before = match (
-        order.iter().position(|&x| x == s),
-        order.iter().position(|&x| x == master),
-    ) {
+    let before = match (w.update.position(s), w.update.position(master)) {
         (Some(ps), Some(pm)) => ps < pm,
         // design: #339 (a supporter or master not in the update order: no extra tick, as before)
         _ => false,
@@ -423,5 +421,246 @@ pub fn break_off(w: &mut World, id: ObjectId) {
     {
         // spec: S-0518 claim 15 (a nonempty result becomes the target and clears the mark, even when it equals the held building; nothing found: the held target and the mark stay unchanged)
         ob.combat.charging = false;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use glasnost_rules::sim::{BuildingType, Decimal, WarheadType, WeaponType};
+
+    use super::*;
+    use crate::econ::TypeRef;
+    use crate::testkit;
+    use crate::world::HouseId;
+
+    fn prism_production_world() -> World {
+        let mut r = testkit::combat_ruleset();
+        let owners = Some(vec!["Alphaland".into(), "Betaland".into()]);
+        r.sim.warheads.insert(
+            "PW".into(),
+            WarheadType {
+                verses: Some(vec![Decimal("1".into()); 11]),
+                ..Default::default()
+            },
+        );
+        r.sim.weapons.insert(
+            "PrismGun".into(),
+            WeaponType {
+                damage: Some(100),
+                rof: Some(60),
+                range: Some(Decimal("20".into())),
+                speed: Some(100),
+                projectile: Some("Bullet".into()),
+                warhead: Some("PW".into()),
+                ..Default::default()
+            },
+        );
+        r.sim.weapons.insert(
+            "PrismReach".into(),
+            WeaponType {
+                damage: Some(1),
+                rof: Some(60),
+                range: Some(Decimal("20".into())),
+                speed: Some(100),
+                projectile: Some("Bullet".into()),
+                warhead: Some("PW".into()),
+                ..Default::default()
+            },
+        );
+        let buildings = r.registries.entry("buildings".into()).or_default();
+        buildings.push("YARD".into());
+        buildings.push("PRISM".into());
+        r.sim.buildings.insert(
+            "YARD".into(),
+            BuildingType {
+                strength: Some(500),
+                foundation: Some([2, 2]),
+                factory: Some("building".into()),
+                tech_level: Some(1),
+                owner: owners.clone(),
+                cost: Some(1000),
+                ..Default::default()
+            },
+        );
+        r.sim.buildings.insert(
+            "PRISM".into(),
+            BuildingType {
+                strength: Some(800),
+                foundation: Some([1, 1]),
+                primary: Some("PrismGun".into()),
+                secondary: Some("PrismReach".into()),
+                delayed_fire_delay: Some(5),
+                defense: Some(true),
+                tech_level: Some(1),
+                owner: owners,
+                cost: Some(1000),
+                ..Default::default()
+            },
+        );
+        r.sim.general.prism_type = Some("PRISM".into());
+        r.sim.general.prism_support_modifier = Some(50);
+        r.sim.general.prism_support_max = Some(3);
+        r.sim.general.prism_support_delay = Some(100);
+        r.sim.general.prism_support_duration = Some(15);
+        testkit::game_with(&r, 20, 1)
+    }
+
+    fn scan_best(w: &World, master: ObjectId, reach: i32) -> Option<ObjectId> {
+        let key = |b: ObjectId| {
+            (
+                distance(w, master, b),
+                w.obj(b).map_or(0, |o| o.combat.acquired),
+                b,
+            )
+        };
+        w.objects
+            .keys()
+            .copied()
+            .filter(|&b| eligible(w, master, b, reach))
+            .min_by_key(|&b| key(b))
+    }
+
+    // spec: S-0518 claims 2, 3 and 6 (an unplaced supporter need not belong to a production line)
+    #[test]
+    fn directly_created_prism_supporter_matches_scan_across_save_load() {
+        for with_farther in [false, true] {
+            let mut w = prism_production_world();
+            let master = testkit::spawn(
+                &mut w,
+                Kind::Building,
+                "PRISM",
+                0,
+                testkit::mid(20, -9, -9),
+                0,
+            );
+            let farther = with_farther.then(|| {
+                testkit::spawn(
+                    &mut w,
+                    Kind::Building,
+                    "PRISM",
+                    0,
+                    testkit::mid(20, 4, 4),
+                    0,
+                )
+            });
+            let ty = w.rules().index_of(Kind::Building, "PRISM").unwrap();
+            let direct = crate::objects::create(&mut w, Kind::Building, ty, Some(HouseId(0)));
+            assert!(!w.obj(direct).unwrap().on_map);
+            assert!(!w.houses[0].econ.acquired.contains(&direct));
+            assert!(!crate::econ::production::is_item_object(&w, direct));
+            let mut loaded =
+                crate::save::load(&crate::save::save(&w), w.rules_arc(), testkit::catalogue())
+                    .unwrap();
+            for world in [&mut w, &mut loaded] {
+                let reach = crate::combat::range::firer_weapon_range(world, master, 1);
+                assert_eq!(scan_best(world, master, reach), Some(direct));
+                assert!(recruit(world, master));
+                assert!(world.obj(direct).unwrap().combat.support_beam.is_some());
+                assert_eq!(scan_best(world, master, reach), farther);
+            }
+            assert_eq!(
+                crate::save::state_hash(&w),
+                crate::save::state_hash(&loaded)
+            );
+        }
+    }
+
+    // spec: S-0518 claims 2 and 3 (eligibility does not require placement; an unplaced prism building in production within support reach is recruited identically to a full-world scan)
+    #[test]
+    fn recruit_includes_in_production_prism_building() {
+        let mut w = prism_production_world();
+        let house = HouseId(0);
+        testkit::spawn(&mut w, Kind::Building, "YARD", 0, testkit::mid(20, 0, 0), 0);
+        // Master at (11, 11): ~16.26 cells from the unplaced building at (0, 0, 0),
+        // inside the 20-cell support reach and closer than the acquired supporter at (24, 24).
+        let master = testkit::spawn(
+            &mut w,
+            Kind::Building,
+            "PRISM",
+            0,
+            testkit::mid(20, -9, -9),
+            0,
+        );
+        let acquired_sup = testkit::spawn(
+            &mut w,
+            Kind::Building,
+            "PRISM",
+            0,
+            testkit::mid(20, 4, 4),
+            0,
+        );
+        let prism_ti = w.rules().index_of(Kind::Building, "PRISM").unwrap();
+        let prism_ref = TypeRef {
+            kind: Kind::Building,
+            index: prism_ti,
+        };
+        crate::econ::production::build(&mut w, house, prism_ref);
+        let in_prod = w
+            .econ
+            .lines
+            .lines
+            .iter()
+            .find(|l| l.house == house)
+            .and_then(|l| l.item.as_ref())
+            .expect("prism building item in production")
+            .object;
+        assert!(!w.obj(in_prod).unwrap().on_map);
+        assert!(!w.houses[0].econ.acquired.contains(&in_prod));
+
+        let reach = crate::combat::range::firer_weapon_range(&w, master, 1);
+        assert!(distance(&w, master, in_prod) < distance(&w, master, acquired_sup));
+        assert!(distance(&w, master, acquired_sup) <= i64::from(reach));
+        assert_eq!(scan_best(&w, master, reach), Some(in_prod));
+
+        assert!(recruit(&mut w, master));
+        assert_eq!(w.obj(master).unwrap().combat.support, 1);
+        assert!(w.obj(in_prod).unwrap().combat.support_beam.is_some());
+        assert!(w.obj(acquired_sup).unwrap().combat.support_beam.is_none());
+
+        // Second recruitment selects the farther acquired supporter, matching the full-world scan.
+        assert_eq!(scan_best(&w, master, reach), Some(acquired_sup));
+        assert!(recruit(&mut w, master));
+        assert_eq!(w.obj(master).unwrap().combat.support, 2);
+        assert!(w.obj(acquired_sup).unwrap().combat.support_beam.is_some());
+    }
+
+    // spec: S-0518 claim 2 (with no acquired supporters, an unplaced in-production prism building within reach is still recruited)
+    #[test]
+    fn recruit_in_production_prism_without_acquired_supporters() {
+        let mut w = prism_production_world();
+        let house = HouseId(0);
+        testkit::spawn(&mut w, Kind::Building, "YARD", 0, testkit::mid(20, 0, 0), 0);
+        let master = testkit::spawn(
+            &mut w,
+            Kind::Building,
+            "PRISM",
+            0,
+            testkit::mid(20, -9, -9),
+            0,
+        );
+        let prism_ti = w.rules().index_of(Kind::Building, "PRISM").unwrap();
+        let prism_ref = TypeRef {
+            kind: Kind::Building,
+            index: prism_ti,
+        };
+        crate::econ::production::build(&mut w, house, prism_ref);
+        let in_prod = w
+            .econ
+            .lines
+            .lines
+            .iter()
+            .find(|l| l.house == house)
+            .and_then(|l| l.item.as_ref())
+            .expect("prism building item in production")
+            .object;
+        assert!(!w.obj(in_prod).unwrap().on_map);
+        assert!(!w.houses[0].econ.acquired.contains(&in_prod));
+
+        let reach = crate::combat::range::firer_weapon_range(&w, master, 1);
+        assert_eq!(scan_best(&w, master, reach), Some(in_prod));
+
+        assert!(recruit(&mut w, master));
+        assert_eq!(w.obj(master).unwrap().combat.support, 1);
+        assert!(w.obj(in_prod).unwrap().combat.support_beam.is_some());
     }
 }

@@ -57,6 +57,7 @@ pub mod mind;
 pub mod mp_triggers;
 pub mod mutation;
 pub mod naval;
+pub mod object_store;
 pub mod objects;
 pub mod occupancy;
 pub mod orders;

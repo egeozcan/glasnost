@@ -139,30 +139,37 @@ pub(crate) fn holders_drop(w: &mut World, gone: ObjectId, how: Leaving) {
     // One pass makes the changes that follow (#402), and for an object that
     // goes inside the loss of S-0507 claim 6a too: each changes only the
     // object it visits and reads nothing another writes, so the result is
-    // that of separate walks one after the other.
-    let it = Some(Target::Object(gone));
-    // spec: S-0309 claim 23 (d) and claim 27a (r140, Q-3061: the loss of a remembered target, at the killing hit, going off the map or removal, turns the memory in the same action into a remembered destination at the cell of the target's position then; the engaged mark is kept)
-    let memory = w.obj(gone).map(|o| {
-        (
-            crate::world::AttackMoveMemory::Target(Target::Object(gone)),
-            crate::world::AttackMoveMemory::Dest(Target::Cell(o.pos.cell())),
-        )
-    });
-    for ob in w.objects.values_mut() {
-        // spec: S-0309 claim 27a (r140, Q-3061: then every holder whose override goes on loses the object from its put-aside target and destination; no exception)
-        if let Some((t, d)) = ob.beh.aside
-            && (t == it || d == it)
-        {
-            ob.beh.aside = Some((t.filter(|_| t != it), d.filter(|_| d != it)));
-        }
-        if let Some((remembered, at)) = memory
-            && ob.attack_move == Some(remembered)
-        {
-            ob.attack_move = Some(at);
-        }
-        if inside {
-            // spec: S-0507 claim 6a (r11, Q-3207: at the moment it goes inside, after a revert in the same moment, every vehicle and infantry holder loses it as its destination and from its queued and approach destinations; its locomotion is not told)
-            crate::transport::destination_went_inside(ob, gone);
+    // that of separate walks one after the other. Skip the whole walk when
+    // the object is not going inside and the census says no object holds
+    // put-aside slots or an attack-move memory.
+    if inside
+        || !crate::census::none(w, crate::census::Held::Aside)
+        || !crate::census::none(w, crate::census::Held::AttackMove)
+    {
+        let it = Some(Target::Object(gone));
+        // spec: S-0309 claim 23 (d) and claim 27a (r140, Q-3061: the loss of a remembered target, at the killing hit, going off the map or removal, turns the memory in the same action into a remembered destination at the cell of the target's position then; the engaged mark is kept)
+        let memory = w.obj(gone).map(|o| {
+            (
+                crate::world::AttackMoveMemory::Target(Target::Object(gone)),
+                crate::world::AttackMoveMemory::Dest(Target::Cell(o.pos.cell())),
+            )
+        });
+        for ob in w.objects.values_mut() {
+            // spec: S-0309 claim 27a (r140, Q-3061: then every holder whose override goes on loses the object from its put-aside target and destination; no exception)
+            if let Some((t, d)) = ob.beh.aside
+                && (t == it || d == it)
+            {
+                ob.beh.aside = Some((t.filter(|_| t != it), d.filter(|_| d != it)));
+            }
+            if let Some((remembered, at)) = memory
+                && ob.attack_move == Some(remembered)
+            {
+                ob.attack_move = Some(at);
+            }
+            if inside {
+                // spec: S-0507 claim 6a (r11, Q-3207: at the moment it goes inside, after a revert in the same moment, every vehicle and infantry holder loses it as its destination and from its queued and approach destinations; its locomotion is not told)
+                crate::transport::destination_went_inside(ob, gone);
+            }
         }
     }
     for x in holders {
