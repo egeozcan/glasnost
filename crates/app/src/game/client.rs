@@ -2625,12 +2625,15 @@ impl Client {
     /// Refreshes the client's and active session's host clock before an input
     /// event arrives after an idle sleep (keeps tooltip waits, status-message
     /// deadlines, type-select tap windows, and control-group double-tap
-    /// windows accurate).
+    /// windows accurate). A skirmish can pause or resume between redraws.
     pub fn sync_clock(&mut self, now_ms: i64) {
         self.clock = now_ms;
         if let Some(s) = self.session.as_mut() {
             s.clock_ms = now_ms;
             s.play.sync_status_clock(now_ms);
+            if self.shell.screen == Screen::Game && !s.network {
+                s.play.sync_skirmish_clock(now_ms, s.paused);
+            }
         }
     }
 

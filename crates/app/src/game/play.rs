@@ -286,7 +286,7 @@ pub struct Play {
     /// The tick that started each tab's flash (S-0411 claim 11).
     flash: [Option<i32>; hud::TABS],
     /// Active play time in 16-ms clock units, *E* of S-0414's result
-    /// duration, and the host time of the active interval's last frame.
+    /// duration, and the host time from which the next active interval counts.
     pub clock_units: i64,
     clock_last: Option<i64>,
     /// In a network game, the person's orders not yet handed to the
@@ -391,6 +391,20 @@ impl Play {
             self.clock_units += now_ms.div_euclid(16) - u.div_euclid(16);
         }
         self.clock_last = Some(now_ms);
+    }
+
+    /// spec: S-0414 claim 23, S-0201 claim 18. Count through the event that
+    /// may open Options. While paused, move only the starting point in case
+    /// this event resumes play before another input or redraw.
+    pub(super) fn sync_skirmish_clock(&mut self, now_ms: i64, paused: bool) {
+        if !self.clock_started {
+            return;
+        }
+        if paused {
+            self.clock_last = self.running().then_some(now_ms);
+        } else {
+            self.clock(now_ms, true);
+        }
     }
 
     /// The world.

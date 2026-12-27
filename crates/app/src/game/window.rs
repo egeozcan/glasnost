@@ -3220,6 +3220,79 @@ mod tests {
         assert_eq!(run(true), uninterrupted);
     }
 
+    /// spec: S-0414 claim 23, S-0201 claims 8, 9 and 18, S-0213 claim 23.
+    /// Focus returns and Escape opens Options before the OS delivers a redraw.
+    #[test]
+    fn escape_before_the_first_redraw_counts_the_unfocused_interval() {
+        let options = GameOptions::default();
+        let mut c = started_client(4);
+        c.update(1_000);
+        let _ = c.frame();
+        let tick = c.session.as_ref().unwrap().play.world().tick;
+        options.focus_client(&mut c, false, 1_000);
+        assert_eq!(c.next_wake_ms(1_000), None);
+
+        options.focus_client(&mut c, true, 61_000);
+        options.sync_event_clock(&mut c, 61_000);
+        c.key(Key::Escape, true);
+        c.update(61_500);
+        let s = c.session.as_ref().unwrap();
+        assert!(s.paused);
+        assert_eq!(s.play.world().tick, tick);
+        assert_eq!(s.play.clock_units, 3_750);
+    }
+
+    /// spec: S-0414 claim 23 and Formulas, S-0201 claim 18, S-0213 claim 23.
+    /// The one millisecond after Resume crosses a 16 ms clock boundary.
+    #[test]
+    fn resume_starts_the_clock_before_the_next_redraw() {
+        use glasnost_ui::hud::PauseHit;
+
+        let options = GameOptions::default();
+        for pause_again in [false, true] {
+            let mut c = started_client(4);
+            c.update(1_000);
+            c.key(Key::Escape, true);
+            c.key(Key::Escape, false);
+            c.update(2_000);
+            let _ = c.frame();
+            let targets = c.session.as_ref().unwrap().pause_targets();
+            let p = c
+                .ui_scale()
+                .rect(targets.rect_of(&PauseHit::Resume).unwrap())
+                .centre();
+            options.sync_event_clock(&mut c, 63_800);
+            c.pointer_down(Button::Left, p);
+            options.sync_event_clock(&mut c, 63_999);
+            c.pointer_up(Button::Left, p, Modifiers::default());
+            assert!(!c.session.as_ref().unwrap().paused);
+            if pause_again {
+                options.sync_event_clock(&mut c, 64_000);
+                c.key(Key::Escape, true);
+            }
+            c.update(if pause_again { 65_000 } else { 64_000 });
+            let s = c.session.as_ref().unwrap();
+            assert_eq!(s.paused, pause_again);
+            assert_eq!(s.play.clock_units, 1);
+        }
+    }
+
+    /// spec: S-0201 claim 18, S-0414 claim 23. Network play counts
+    /// the whole interval even with Options open and the window unfocused.
+    #[test]
+    fn network_clock_runs_through_options_and_focus_events() {
+        let options = GameOptions::default();
+        let mut c = super::super::client::idle_loop_tests::network_game();
+        c.update(1_000);
+        options.sync_event_clock(&mut c, 1_016);
+        c.key(Key::Escape, true);
+        assert!(c.session.as_ref().unwrap().paused);
+        options.focus_client(&mut c, false, 1_080);
+        options.focus_client(&mut c, true, 1_144);
+        c.update(1_160);
+        assert_eq!(c.session.as_ref().unwrap().play.clock_units, 10);
+    }
+
     /// spec: S-0111 claim 20, S-0214 claim 35 (e), S-0201 claim 14.
     /// A long load must not spend the restored pointer's one choice while
     /// the first frame still has the opening order block.
