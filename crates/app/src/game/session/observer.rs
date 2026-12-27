@@ -9,7 +9,7 @@ use super::{
     TypeRef, colour, project_lifted, victory,
 };
 use crate::mapview::watch::Sight;
-use glasnost_sim::world::{Pos, World};
+use glasnost_sim::world::{HouseRole, Pos, World};
 use glasnost_ui::watch::{self, Action, Vision};
 
 /// Opening Options can put Leave directly beneath a held finger.
@@ -67,8 +67,11 @@ pub(super) struct Observer {
     /// The snapshot installed in the live drawing.
     pub sight: Option<Sight>,
     pub sight_rev: u64,
-    /// A local player can temporarily take over an open watch profile.
+    /// The local viewer installed in Live, including outside a profile.
     live_local: Option<HouseId>,
+    /// Last world checked for a profile's eligibility. All vision has
+    /// no sight bitmap, but the watched player can still be defeated.
+    profile_world_rev: u64,
     /// Outer None means no pending resource edit. Inner None means the
     /// session had no Live before the edit.
     pub(super) live_before_edit: Option<Option<u64>>,
@@ -84,6 +87,15 @@ pub(super) struct Observer {
     /// Cached simulation-derived watch model; cheap view fields (`zoom`,
     /// `view_box`, `following`, `page`) refresh in O(1) between ticks.
     pub(super) watch_cache: RefCell<Option<WatchCache>>,
+}
+
+impl Observer {
+    pub(super) fn new(live_local: Option<HouseId>) -> Self {
+        Self {
+            live_local,
+            ..Self::default()
+        }
+    }
 }
 
 fn home(w: &World, house: HouseId) -> Option<Pos> {
@@ -105,7 +117,14 @@ fn home(w: &World, house: HouseId) -> Option<Pos> {
 }
 
 fn active(w: &World, h: HouseId) -> bool {
-    watch::players(w).any(|p| p == h) && !victory::defeated(w, h)
+    // spec: S-0414 claims 5 and 7. Check the same player slot as
+    // watch::players without scanning the roster on each world edit.
+    w.houses.get(usize::from(h.0)).is_some_and(|p| {
+        p.role == HouseRole::Player
+            && !p.removed
+            && !p.econ.setup.observer
+            && !p.econ.result.defeated
+    })
 }
 
 impl Session {
@@ -239,7 +258,6 @@ impl Session {
         self.hover = None;
         self.hover_mark = None;
         self.lookup_image = None;
-        self.press_image = None;
         self.name_tip.off();
         self.forget_picks();
     }
@@ -290,15 +308,30 @@ impl Session {
     /// A frame or pick must use the same filtering for drawn bodies and
     /// pointer candidates. A full redraw also settles a deferred frame.
     pub(super) fn sync_watch_sight(&mut self) {
-        let replaced = self.take_live_replacement();
-        if replaced
-            || self.observer.house.is_some()
-                && (self.observer.live_local != self.play.local
-                    || self.watch_sight().0 != self.observer.sight_rev)
-        {
-            self.install_sight(replaced);
+        if self.refresh_viewer() {
             self.redraw_watch();
         }
+    }
+
+    /// Ticks and catch-up already redraw the scene. Install any changed
+    /// viewpoint first, without another draw or a second sight lookup.
+    pub(super) fn refresh_viewer(&mut self) -> bool {
+        let replaced = self.take_live_replacement();
+        if !replaced && self.observer.live_local == self.play.local {
+            let Some(house) = self.observer.house.filter(|_| self.play.watching()) else {
+                return false;
+            };
+            let rev = self.play.game.revision();
+            if self.observer.profile_world_rev == rev {
+                return false;
+            }
+            if self.observer.vision == Vision::All && active(self.play.world(), house) {
+                self.observer.profile_world_rev = rev;
+                return false;
+            }
+        }
+        self.refresh_sight();
+        true
     }
 
     fn redraw_watch(&mut self) {
@@ -309,11 +342,9 @@ impl Session {
     /// Before another frame is drawn, including a tick with a deferred
     /// draw. Losing sight invalidates even a stationary pointer's marks.
     pub(super) fn refresh_sight(&mut self) {
-        let replaced = self.take_live_replacement();
-        self.install_sight(replaced);
-    }
-
-    fn install_sight(&mut self, replaced: bool) {
+        // A profile action can also force this installation before the
+        // next frame checks for a replacement.
+        self.observer.live_before_edit = None;
         if self.play.watching()
             && self
                 .observer
@@ -340,15 +371,17 @@ impl Session {
             }
         }
         if let Some(live) = &mut self.resources.loaded.live {
-            if replaced || self.play.watching() || self.observer.sight.is_some() {
+            if let Some(local) = self.play.local {
+                // spec: S-0513 claim 33. A public redraw can renew the
+                // body stamp without changing the source marker's viewer.
+                live.set_local_viewer(local);
+            } else {
                 live.set_watch_sight(sight.clone());
-            }
-            if self.play.local.is_some() {
-                live.set_viewer(self.play.local);
             }
             live.set_marks(&self.play.selection, self.hover_mark);
         }
         self.observer.live_local = self.play.local;
+        self.observer.profile_world_rev = self.play.game.revision();
         self.observer.sight = sight;
         self.observer.sight_rev = sight_rev;
     }

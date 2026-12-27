@@ -1047,7 +1047,7 @@ impl Session {
             sized: false,
             centre: (0, 0),
             zoom: camera::Zoom::default(),
-            observer: observer::Observer::default(),
+            observer: observer::Observer::new(local),
             filter: Filter {
                 groups: Group::ALL.to_vec(),
                 provisional: true,
@@ -1177,12 +1177,13 @@ impl Session {
         &mut self,
         f: impl FnOnce(&mut Live, &Inputs, &mut Scene) -> R,
     ) -> Option<R> {
-        if self.observer.live_before_edit.is_some() {
-            self.sync_watch_sight();
-        }
-        // The public callback may also edit the canonical world through Live.
+        self.sync_watch_sight();
+        // The callback can swap Live itself, carrying a different viewer
+        // and Fog even when it leaves the canonical world in place.
+        self.observer.live_before_edit = Some(self.loaded.live.as_ref().map(Live::body_stamp));
         self.play.game.invalidate();
-        self.with_live_redraw(f)
+        self.forget_picks();
+        self.with_live_kept(f)
     }
 
     /// Internal drawing can change bodies and picks, but leaves the
@@ -1191,6 +1192,9 @@ impl Session {
         &mut self,
         f: impl FnOnce(&mut Live, &Inputs, &mut Scene) -> R,
     ) -> Option<R> {
+        // Check for a changed viewer or a replacement before the redraw
+        // itself changes the body stamp, including on ticks and catch-up.
+        self.refresh_viewer();
         // design: render (#120)
         self.forget_picks();
         self.with_live_kept(f)
@@ -1264,7 +1268,7 @@ impl Session {
         if markers.is_empty() {
             return;
         }
-        self.with_live(|live, inputs, scene| {
+        self.with_live_redraw(|live, inputs, scene| {
             for at in markers {
                 live.move_marker(at);
             }
@@ -1326,9 +1330,6 @@ impl Session {
         let layers = self.play.capture.layers;
         self.play.capture = super::capture::Ring::new(&self.play.game);
         self.play.capture.layers = layers;
-        if self.observer.house.is_some() || self.observer.live_before_edit.is_some() {
-            self.refresh_sight();
-        }
         self.with_live_redraw(|live, inputs, scene| {
             live.resume();
             live.redraw(inputs, scene);
@@ -1401,9 +1402,6 @@ impl Session {
             self.speed = self.play.game.world.game_speed;
         }
         self.route_after_tick();
-        if self.observer.house.is_some() || self.observer.live_before_edit.is_some() {
-            self.refresh_sight();
-        }
         let played = lap();
         let effects = self.play.effects.clone();
         let put_off = self.put_off_frames;
@@ -4118,7 +4116,7 @@ impl Session {
                 self.route.held = true;
                 self.play.route_held = true;
                 // spec: S-0519 claim 27 (no strike line in a frame drawn in route mode): the next frame is drawn without it, with no tick between (#481)
-                self.with_live(|live, inputs, scene| live.redraw(inputs, scene));
+                self.with_live_redraw(|live, inputs, scene| live.redraw(inputs, scene));
             }
             return;
         }
@@ -4128,7 +4126,7 @@ impl Session {
         self.route.held = false;
         self.play.route_held = false;
         // spec: S-0519 claim 27 (a strike line in every drawn frame outside route mode): the next frame shows it, with no tick between (#481)
-        self.with_live(|live, inputs, scene| live.redraw(inputs, scene));
+        self.with_live_redraw(|live, inputs, scene| live.redraw(inputs, scene));
         self.route.pressed = None;
         // spec: S-0213 claim 16e, The delete key (releasing the key clears the point selection)
         self.route.point = None;
@@ -6870,6 +6868,58 @@ mod cache_and_deadline_tests {
         Session::bare(loaded, "test".into(), None).expect("bare session")
     }
 
+    /// spec: S-0004 claim 17. Ordinary frames and ticks use the same
+    /// resolved names until a real change to the string table.
+    #[test]
+    fn name_cache_survives_ticks_marks_and_hud_draws() {
+        let table = |name: &str| {
+            strings::StringTable::new(vec![(
+                b"Name:Gunner".to_vec(),
+                name.encode_utf16().collect(),
+            )])
+        };
+        for watch in [false, true] {
+            let mut s = bare_session(fixture::rules(), watch);
+            s.loaded.import =
+                make_import("[VehicleTypes]\n0=GUNNER\n[GUNNER]\nUIName=Name:Gunner\n");
+            let index = s
+                .play
+                .world()
+                .rules()
+                .index_of(SKind::Vehicle, "GUNNER")
+                .unwrap();
+            s.set_strings(Some(table("Tank")));
+            let check = |s: &Session, name: &str| {
+                let cache = s.name_cache.borrow();
+                let entry = cache.sim_entry(SKind::Vehicle, index).unwrap();
+                assert!(Arc::ptr_eq(
+                    cache.rules.as_ref().unwrap(),
+                    &s.play.world().rules_arc()
+                ));
+                assert_eq!(entry.display_utf8, name);
+                (cache.strings_rev, entry.display_utf8.as_ptr())
+            };
+            let original = check(&s, "Tank");
+            for _ in 0..3 {
+                let tick = s.play.world().tick;
+                s.step();
+                assert_ne!(s.play.world().tick, tick);
+                for _ in 0..2 {
+                    let rev = s.play.game.revision();
+                    s.begin_frame();
+                    s.update_marks();
+                    s.draw(DrawList::new());
+                    s.end_frame();
+                    assert_eq!(s.play.game.revision(), rev);
+                    assert_eq!(check(&s, "Tank"), original);
+                }
+            }
+            s.strings = Some(table("Renamed Tank"));
+            assert_ne!(s.ensure_name_cache(), original.0);
+            check(&s, "Renamed Tank");
+        }
+    }
+
     /// spec: S-0004 claim 17, S-0111 claims 21 and 22, S-0512 claim 18 (replacing the import
     /// metadata or string table while keeping the same SimRules updates cached display names,
     /// countdown labels, and tooltip visibility flags).
@@ -7231,6 +7281,169 @@ mod cache_and_deadline_tests {
         assert!(m6.cameos[1].darkened);
     }
 
+    fn test_sprite(loaded: &mut Loaded, kind: Kind, name: &[u8]) {
+        use glasnost_convert::art::TypeArt;
+        use glasnost_fmt::shp::{ShpWriter, WriteFrame};
+
+        let index = build::find_type(&loaded.import, kind, name).unwrap();
+        loaded.import.arts.insert(
+            (kind, index),
+            TypeArt {
+                image: b"TEST".to_vec(),
+                sprite: Some(b"test.shp".to_vec()),
+                ..Default::default()
+            },
+        );
+        let sprite = ShpWriter {
+            width: 2,
+            height: 2,
+            frames: (0..4)
+                .map(|_| WriteFrame {
+                    x: 0,
+                    y: 0,
+                    image: IndexedImage::new(2, 2, vec![1; 4]).unwrap(),
+                    compression: 1,
+                })
+                .collect(),
+        }
+        .write();
+        loaded.assets.insert(b"test.shp", sprite);
+    }
+
+    /// spec: S-0513 claims 33 and 34. A redraw is still the launching
+    /// viewer's frame. Only switching viewers should remove its marker.
+    #[test]
+    fn public_live_redraw_keeps_the_local_source_marker() {
+        use glasnost_sim::{combat::effects::Effect, superweapons::SwEvent, world::Pos};
+
+        let mut rules = fixture::rules();
+        Arc::make_mut(&mut rules).superweapons.chrono_placement = Some("MARKER".into());
+        let mut setup = fixture::setup(7);
+        setup.houses[0].ai = false;
+        let mut loaded = Loaded::bare(fixture::map(), rules, fixture::catalogue(), &setup).unwrap();
+        loaded.import = make_import("[Animations]\n0=MARKER\n[MARKER]\n");
+        test_sprite(&mut loaded, Kind::Animations, b"MARKER");
+        // Live registers the animation table at construction.
+        let old = loaded.live.take().unwrap();
+        let (inputs, _) = loaded.split();
+        let (mut built, painter) = build::build_parts(&inputs, true);
+        loaded.live = Some(Live::new(
+            &inputs,
+            &mut built,
+            painter,
+            (old.world, old.rules, old.setup, old.substituted),
+        ));
+        loaded.built = built;
+        let mut s = Session::bare(loaded, "test".into(), None).unwrap();
+        let house = Some(s.play.me());
+        let pos = Pos::centre(fixture::at(0, 0), 0);
+        s.set_centre(project_lifted(pos.x, pos.y, pos.z));
+        let marker = |s: &Session| {
+            s.loaded
+                .live
+                .as_ref()
+                .unwrap()
+                .playing_anims()
+                .iter()
+                .any(|(name, _)| name == "MARKER")
+        };
+        for returning in [false, true] {
+            if returning {
+                s.watch_number(2);
+                assert!(s.observer.sight.is_some());
+                s.play.local = house;
+            }
+            assert!(s.step_by(|game| {
+                game.step();
+                game.world.effects.push(Effect::Superweapon {
+                    event: SwEvent::SourceMarker,
+                    house,
+                    sw: None,
+                    pos: Some(pos),
+                });
+                true
+            }));
+            assert!(s.observer.sight.is_none());
+            assert!(
+                marker(&s),
+                "local viewer, returning from Watch = {returning}"
+            );
+            s.with_live(|live, inputs, scene| live.redraw(inputs, scene))
+                .unwrap();
+            s.begin_frame();
+            assert!(marker(&s), "same viewer after a public redraw");
+            s.end_frame();
+            s.play.local = None;
+            s.begin_frame();
+            assert!(!marker(&s), "another viewer has no local source marker");
+            s.end_frame();
+        }
+    }
+
+    /// spec: S-0516 claims 28 and 29. An unsensed cloaked enemy is
+    /// hidden locally and drawn as its owner sees it in the overview.
+    #[test]
+    fn watch_overview_switches_the_live_viewer_without_a_profile() {
+        use glasnost_sim::cloak::CloakState;
+
+        let tick = |s: &mut Session, unit| {
+            assert!(s.step_by(|game| {
+                game.step();
+                game.world.obj_mut(unit).unwrap().cloak.state = CloakState::Cloaked;
+                true
+            }));
+        };
+        let setup = |watch| {
+            let mut s = bare_session(fixture::rules(), watch);
+            s.loaded.import = make_import("[VehicleTypes]\n0=GUNNER\n[GUNNER]\n");
+            test_sprite(&mut s.loaded, Kind::Vehicles, b"GUNNER");
+            let unit = testkit::spawn(
+                &mut s.play.game.world,
+                SKind::Vehicle,
+                "GUNNER",
+                1,
+                fixture::at(0, 0),
+                0,
+            );
+            let pos = s.play.world().obj(unit).unwrap().pos;
+            s.set_centre(project_lifted(pos.x, pos.y, pos.z));
+            tick(&mut s, unit);
+            s.begin_frame();
+            s.end_frame();
+            (s, unit)
+        };
+        let drawn = |s: &Session, unit| {
+            s.scene()
+                .items
+                .iter()
+                .find(|i| i.group == Group::Vehicles && i.object == Some(live::sim_code(unit)))
+                .map(|i| (i.x, i.y, i.paint))
+        };
+        let (mut local, id) = setup(false);
+        let (overview, enemy) = setup(true);
+        let hidden = drawn(&local, id);
+        let visible = drawn(&overview, enemy);
+        assert!(hidden.is_none() && visible.is_some());
+        for gate in ["frame", "tick", "catch up"] {
+            for (house, expected) in [(None, visible), (Some(HouseId(0)), hidden)] {
+                local.play.local = house;
+                match gate {
+                    "frame" => {
+                        local.begin_frame();
+                        local.end_frame();
+                    }
+                    "tick" => tick(&mut local, id),
+                    _ => local.catch_up(),
+                }
+                assert_eq!(drawn(&local, id), expected, "{gate}, viewer {house:?}");
+                let stamp = local.scene_stamp();
+                local.begin_frame();
+                local.end_frame();
+                assert_eq!(local.scene_stamp(), stamp, "already installed at {gate}");
+            }
+        }
+    }
+
     /// spec: S-0214 claims 24 and 35, S-0516 claims 26 and 28.
     /// A watched mobile hidden from body drawing has no candidate point.
     #[test]
@@ -7310,6 +7523,99 @@ mod cache_and_deadline_tests {
         (s, unit, p)
     }
 
+    // spec: S-0409 claim 17, S-0214 claims 24 and 35. A replacement
+    // drawing cannot bring along another session's Fog.
+    #[test]
+    fn watch_restores_unfiltered_picks_after_a_public_live_swap() {
+        use glasnost_sim::world::Layer;
+        for mode in ["all", "overview", "local"] {
+            let (mut s, unit, _) = fog_target();
+            let o = s.play.game.world.obj_mut(unit).unwrap();
+            o.pos.z = 1000;
+            let (x, y) = project_lifted(o.pos.x, o.pos.y, o.pos.z);
+            if mode == "all" {
+                s.watch_action(watch::Action::Vision(watch::Vision::All), None);
+            } else {
+                s.watch_number(0);
+                if mode == "local" {
+                    s.play.local = Some(HouseId(0));
+                }
+            }
+            s.set_centre((x, y));
+            let origin = s.view().origin;
+            let (px, py) = s.map_grid().screen(x - origin.0, y - origin.1);
+            let p = Point::new(px, py);
+            let has_point = |s: &Session| s.screen_candidates().iter().any(|&(id, _)| id == unit);
+            s.loaded.live = fog_target().0.into_resources().loaded.live;
+            s.begin_frame();
+            let expected = s.under(p);
+            assert!(has_point(&s));
+            assert!(
+                s.play
+                    .world()
+                    .cells
+                    .list(expected.0, Layer::Ground)
+                    .is_empty()
+            );
+            assert_eq!(expected.1, Some(unit), "{mode}");
+
+            let mut donor = fog_target().0.into_resources().loaded.live.unwrap();
+            s.with_live(|live, _, _| {
+                std::mem::swap(&mut live.world, &mut donor.world);
+                *live = donor;
+            })
+            .unwrap();
+            assert_eq!(s.under(p), expected, "{mode}");
+            assert!(has_point(&s), "{mode}");
+            let stamp = s.scene_stamp();
+            s.end_frame();
+            s.begin_frame();
+            assert_eq!(s.under(p), expected);
+            assert_eq!(s.scene_stamp(), stamp);
+            s.end_frame();
+        }
+    }
+
+    // spec: S-0414 claims 7 and 11. All has no sight bitmap, but the
+    // subject and its held gestures still expire with the player.
+    #[test]
+    fn watch_all_drops_a_same_tick_defeated_or_removed_profile() {
+        for removed in [false, true] {
+            let (mut s, unit, _) = fog_target();
+            s.watch_action(watch::Action::Vision(watch::Vision::All), None);
+            s.play.selection = vec![unit];
+            s.begin_frame();
+            s.draw(DrawList::new());
+            let p = s
+                .hud_targets()
+                .rect_of(&HudHit::Watch(watch::Action::Follow))
+                .unwrap()
+                .centre();
+            s.pointer_down(Button::Left, p);
+            s.start_watch_touch(p, Modifiers::default());
+            assert!(s.observer.pressed.is_some() && s.observer.touched.is_some());
+            s.end_frame();
+            let tick = s.play.world().tick;
+            let house = &mut s.play.game.world.houses[0];
+            if removed {
+                house.removed = true;
+            } else {
+                house.econ.result.defeated = true;
+            }
+            s.begin_frame();
+            s.draw(DrawList::new());
+            assert_eq!(s.play.world().tick, tick);
+            assert!(s.watch_model().profile.is_none());
+            assert!(s.play.selection.is_empty() && !s.observer.following);
+            assert!(s.press.is_none() && s.observer.pressed.is_none());
+            assert!(s.observer.touched.is_none());
+            assert!(!s.watch_tap_matches(p, Modifiers::default()));
+            s.pointer_up(Button::Left, p, Modifiers::default());
+            assert!(s.watch_model().profile.is_none());
+            s.end_frame();
+        }
+    }
+
     // design: known setup and string-table edits keep the same Live.
     #[test]
     fn setting_strings_keeps_the_local_scene_and_pick_candidates() {
@@ -7327,6 +7633,18 @@ mod cache_and_deadline_tests {
         s.end_frame();
         assert_eq!(s.scene_stamp(), stamp);
         assert_eq!(s.pick_work.1, projections);
+
+        // A subsequent internal redraw consumes the pending resource check
+        // before it changes the body stamp. It cannot replace Live.
+        s.strings = None;
+        let rev = s.play.game.revision();
+        s.route_key(true);
+        let redrawn = s.scene_stamp();
+        assert_ne!(redrawn, stamp);
+        s.begin_frame();
+        assert_eq!(s.scene_stamp(), redrawn);
+        assert_eq!(s.play.game.revision(), rev);
+        s.end_frame();
     }
 
     // spec: S-0409 claims 2 and 17, S-0214 claims 24 and 35. Check the
