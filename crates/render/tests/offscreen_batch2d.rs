@@ -278,3 +278,199 @@ fn a_zoomed_battlefield_samples_the_same_texels_as_the_cpu() {
         .count();
     assert_eq!(wrong, 0);
 }
+
+#[test]
+fn batch2d_prepare_uploads_only_changed_suffix_and_resets_on_realloc() {
+    let Some((device, queue)) = device() else {
+        return;
+    };
+    let (w, h) = (32u32, 32u32);
+    let mut batch = Batch2d::new(&device, OFFSCREEN_FORMAT);
+    let atlas = Atlas::default();
+    let rows = [palette(0)];
+    let images = BTreeMap::new();
+
+    let mut quads = vec![
+        Quad::solid([0, 0, 10, 10], [200, 10, 10, 255]),
+        Quad::solid([10, 0, 10, 10], [10, 200, 10, 255]),
+        Quad::solid([0, 10, 10, 10], [10, 10, 200, 255]),
+        Quad::solid([10, 10, 10, 10], [200, 200, 10, 255]),
+    ];
+    let quad_bytes = std::mem::size_of::<Quad>() as u64;
+    batch.prepare(&device, &queue, (w, h), &quads);
+    let st = batch.take_stats();
+    assert_eq!(st.uploads, 1);
+    assert_eq!(st.upload_bytes, 4 * quad_bytes);
+
+    // Mutate only the last quad: upload only 1 quad at offset 3 * sizeof(Quad).
+    quads[3] = Quad::solid([12, 12, 8, 8], [240, 80, 160, 255]);
+    batch.prepare(&device, &queue, (w, h), &quads);
+    let st = batch.take_stats();
+    assert_eq!(st.uploads, 1);
+    assert_eq!(st.upload_bytes, quad_bytes);
+    let got = render_rgba(&device, &queue, w, h, |pass| batch.draw(pass));
+    let want = batch2d::reference(&quads, &atlas, &rows, &images, w as i32, h as i32);
+    assert_eq!(got, want);
+
+    // Truncating to a matching prefix requires 0 GPU writes.
+    quads.truncate(2);
+    batch.prepare(&device, &queue, (w, h), &quads);
+    let st = batch.take_stats();
+    assert_eq!((st.uploads, st.upload_bytes), (0, 0));
+    let got = render_rgba(&device, &queue, w, h, |pass| batch.draw(pass));
+    let want = batch2d::reference(&quads, &atlas, &rows, &images, w as i32, h as i32);
+    assert_eq!(got, want);
+
+    // Growing past the initial 1024-quad capacity forces a full upload (`same = 0`).
+    let mut big: Vec<Quad> = (0..1100i32)
+        .map(|i| {
+            let x = i % 32;
+            let y = (i / 32) % 32;
+            Quad::solid([x, y, 1, 1], [(i % 251) as u8, 40, 180, 255])
+        })
+        .collect();
+    big[0] = quads[0];
+    big[1] = quads[1];
+    batch.prepare(&device, &queue, (w, h), &big);
+    let st = batch.take_stats();
+    assert_eq!(st.uploads, 1);
+    assert_eq!(st.upload_bytes, 1100 * quad_bytes);
+    let got = render_rgba(&device, &queue, w, h, |pass| batch.draw(pass));
+    let want = batch2d::reference(&big, &atlas, &rows, &images, w as i32, h as i32);
+    assert_eq!(got, want);
+}
+
+#[test]
+fn batch2d_prepare_filters_non_drawable_quads_with_suffix_upload() {
+    let Some((device, queue)) = device() else {
+        return;
+    };
+    let (w, h) = (32u32, 32u32);
+    let mut batch = Batch2d::new(&device, OFFSCREEN_FORMAT);
+    let atlas = Atlas::default();
+    let rows = [palette(0)];
+    let images = BTreeMap::new();
+    let quad_bytes = std::mem::size_of::<Quad>() as u64;
+
+    let q0 = Quad::solid([0, 0, 12, 12], [220, 40, 40, 255]);
+    let q1 = Quad::solid([12, 4, 10, 10], [40, 220, 40, 255]);
+    let q2 = Quad::solid([6, 14, 14, 12], [40, 80, 220, 255]);
+    let zero_w = Quad::solid([2, 2, 0, 8], [255, 255, 255, 255]);
+    let neg_h = Quad::solid([2, 2, 8, -4], [255, 255, 255, 255]);
+    let zero_src = Quad::sprite(4, 4, [0, 0, 0, 6], 0);
+
+    // All-drawable initial prepare (direct slice path, no scratch copy).
+    batch.prepare(&device, &queue, (w, h), &[q0, q1, q2]);
+    let st = batch.take_stats();
+    assert_eq!(
+        (st.quads, st.uploads, st.upload_bytes),
+        (3, 1, 3 * quad_bytes)
+    );
+
+    // Same drawable quads interleaved with non-drawable quads -> 0 uploads.
+    let mixed_same = [zero_w, q0, neg_h, q1, zero_src, q2];
+    batch.prepare(&device, &queue, (w, h), &mixed_same);
+    let st = batch.take_stats();
+    assert_eq!((st.quads, st.uploads, st.upload_bytes), (3, 0, 0));
+
+    // Mutate only the trailing drawable quad while non-drawable quads are present
+    // -> filters non-drawable quads and uploads only the 1 changed suffix quad.
+    let q2_next = Quad::solid([8, 16, 12, 10], [240, 200, 30, 255]);
+    let mixed_changed = [zero_w, q0, neg_h, q1, zero_src, q2_next];
+    batch.prepare(&device, &queue, (w, h), &mixed_changed);
+    let st = batch.take_stats();
+    assert_eq!((st.quads, st.uploads, st.upload_bytes), (3, 1, quad_bytes));
+    let got = render_rgba(&device, &queue, w, h, |pass| batch.draw(pass));
+    let want = batch2d::reference(&mixed_changed, &atlas, &rows, &images, w as i32, h as i32);
+    assert_eq!(got, want);
+
+    // Back to all-drawable matching the held filtered quads -> 0 uploads.
+    batch.prepare(&device, &queue, (w, h), &[q0, q1, q2_next]);
+    let st = batch.take_stats();
+    assert_eq!((st.quads, st.uploads, st.upload_bytes), (3, 0, 0));
+    let got = render_rgba(&device, &queue, w, h, |pass| batch.draw(pass));
+    assert_eq!(got, want);
+}
+
+/// design: render (#124). The first changed quad can split an existing
+/// run or join two runs that now use the same texture.
+#[test]
+fn a_changed_suffix_splits_joins_and_shortens_image_runs() {
+    let Some((device, queue)) = device() else {
+        return;
+    };
+    let mut batch = Batch2d::new(&device, OFFSCREEN_FORMAT);
+    let mut images = BTreeMap::new();
+    for (id, rgba) in [(7, vec![28, 90, 62, 255]), (8, vec![211, 20, 200, 255])] {
+        batch.set_image(&device, &queue, id, 1, 1, &rgba);
+        images.insert(id, CpuImage { w: 1, h: 1, rgba });
+    }
+    let atlas = Atlas::default();
+    for (ids, runs) in [
+        (&[7, 7, 7, 7][..], 1),
+        (&[7, 7, 8, 7], 3),
+        (&[7, 7, 8, 8], 2),
+        (&[7, 7, 7, 7], 1),
+        (&[7], 1),
+        (&[], 0),
+    ] {
+        let quads: Vec<_> = ids
+            .iter()
+            .enumerate()
+            .map(|(i, &id)| Quad::image(id, (1, 1), [i as i32, 0, 1, 1]))
+            .collect();
+        batch.prepare(&device, &queue, (4, 1), &quads);
+        assert_eq!(batch.take_stats().draws, runs);
+        let got = render_rgba(&device, &queue, 4, 1, |pass| batch.draw(pass));
+        let want = batch2d::reference(&quads, &atlas, &[], &images, 4, 1);
+        assert_eq!(got, want, "textures {ids:?}");
+    }
+}
+
+/// design: render (#124). Compare suffix-only and unchanged frames. Record
+/// CPU preparation time separately from the GPU's consumption of the writes.
+#[test]
+#[ignore = "timing probe, run in release with --ignored --nocapture"]
+fn probe_batch_updates() {
+    use std::hint::black_box;
+    use std::time::Instant;
+
+    let (device, queue) = device().expect("a GPU for the timing probe");
+    println!("adapter {:?}", device.adapter_info().name);
+    let mut batch = Batch2d::new(&device, OFFSCREEN_FORMAT);
+    let mut quads: Vec<_> = (0..4096)
+        .map(|n| Quad::solid([n % 64, n / 64, 1, 1], [70, 130, 200, 255]))
+        .collect();
+    for mode in ["same", "last", "filtered"] {
+        if mode == "filtered" {
+            for q in quads.iter_mut().step_by(8) {
+                q.dst[2] = 0;
+            }
+        }
+        let mut elapsed = std::time::Duration::ZERO;
+        let mut bytes = 0;
+        const FRAMES: u64 = 512;
+        for i in 0..FRAMES + 16 {
+            if mode != "same" {
+                quads.last_mut().unwrap().rgba ^= 1;
+            }
+            let start = Instant::now();
+            batch.prepare(&device, &queue, (64, 64), black_box(&quads));
+            let took = start.elapsed();
+            let stats = batch.take_stats();
+            if i >= 16 {
+                elapsed += took;
+                bytes += stats.upload_bytes;
+            }
+            if i % 16 == 15 {
+                queue.submit([]);
+                device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+            }
+        }
+        println!(
+            "batch {mode}: {:.3} us, {} bytes/frame",
+            elapsed.as_secs_f64() * 1e6 / FRAMES as f64,
+            bytes / FRAMES
+        );
+    }
+}

@@ -404,6 +404,8 @@ pub struct Batch2d {
     /// The quads in `instances` and the target size in `screen`, as last
     /// written: a prepare of the same skips the writes (#124).
     held: Vec<Quad>,
+    /// Reusable buffer for filtering drawable quads without per-frame allocation.
+    scratch: Vec<Quad>,
     held_size: Option<(u32, u32)>,
     stats: BatchStats,
 }
@@ -616,6 +618,7 @@ impl Batch2d {
             capacity,
             runs: Vec::new(),
             held: Vec::new(),
+            scratch: Vec::new(),
             held_size: None,
             stats: BatchStats::default(),
         }
@@ -825,24 +828,53 @@ impl Batch2d {
         }
         // As `reference`: a quad without size draws nothing (the shader
         // would mirror a negative size and clamp a zero source wrongly).
-        let quads = drawable(quads);
-        let quads: &[Quad] = &quads;
-        self.stats.quads += quads.len();
-        if quads != self.held.as_slice() {
-            let n = quads.len() as u64;
-            if n > self.capacity {
+        let all_drawable = quads.iter().all(Quad::drawable);
+        let mut scratch = std::mem::take(&mut self.scratch);
+        let active: &[Quad] = if all_drawable {
+            quads
+        } else {
+            scratch.clear();
+            scratch.extend(quads.iter().copied().filter(Quad::drawable));
+            &scratch
+        };
+        self.stats.quads += active.len();
+        let same = active
+            .iter()
+            .zip(&self.held)
+            .take_while(|(a, b)| a == b)
+            .count();
+        if same != active.len() || same != self.held.len() {
+            let n = active.len() as u64;
+            let upload_from = if n > self.capacity {
                 self.capacity = n.next_power_of_two();
                 self.instances = Self::instance_buffer(device, self.capacity);
-            }
-            if n > 0 {
-                queue.write_buffer(&self.instances, 0, bytemuck::cast_slice(quads));
+                0
+            } else {
+                same
+            };
+            if upload_from < active.len() {
+                let offset = (upload_from * std::mem::size_of::<Quad>()) as u64;
+                let tail = &active[upload_from..];
+                queue.write_buffer(&self.instances, offset, bytemuck::cast_slice(tail));
                 self.stats.uploads += 1;
-                self.stats.upload_bytes += std::mem::size_of_val(quads) as u64;
+                self.stats.upload_bytes += std::mem::size_of_val(tail) as u64;
             }
-            self.held.clear();
-            self.held.extend_from_slice(quads);
-            self.runs.clear();
-            for (i, q) in quads.iter().enumerate() {
+            if all_drawable {
+                self.held.truncate(same);
+                self.held.extend_from_slice(&active[same..]);
+            } else {
+                std::mem::swap(&mut self.held, &mut scratch);
+            }
+            // Reuse the draw runs of the common prefix too. The first
+            // changed quad may split a run or extend the preceding one.
+            let kept = self
+                .runs
+                .partition_point(|&(_, first, _)| (first as usize) < same);
+            self.runs.truncate(kept);
+            if let Some((_, first, len)) = self.runs.last_mut() {
+                *len = same as u32 - *first;
+            }
+            for (i, q) in self.held.iter().enumerate().skip(same) {
                 let img = (q.mode() == MODE_IMAGE).then_some(q.image);
                 match self.runs.last_mut() {
                     Some((last, _, len)) if *last == img => *len += 1,
@@ -850,6 +882,7 @@ impl Batch2d {
                 }
             }
         }
+        self.scratch = scratch;
         self.stats.draws += self.runs.len();
     }
 
