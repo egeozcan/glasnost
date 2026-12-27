@@ -640,19 +640,19 @@ impl Special {
         if inside >= GARRISON_LIMIT {
             return;
         }
-        // Check for at least one idle selectable occupier in `own` BEFORE
-        // scanning `w.objects` for garrisonable buildings and `en_route`.
-        let occupiers: Vec<ObjectId> = own
+        // Skip the building scan without an idle occupier. A saved move
+        // can point far outside the map, so defer its distance test until
+        // a building has room, as in the original assignment loop.
+        let mut occupiers = own
             .iter()
-            .copied()
-            .filter(|&id| {
-                w.obj(id).is_some_and(|o| o.kind == Kind::Infantry)
-                    && garrison::occupier(w, id)
-                    && scripted::idle(w, id)
-                    && targeting::selectable(w, id)
+            .filter_map(|&id| w.obj(id).map(|o| (id, o)))
+            .filter(|&(id, o)| o.kind == Kind::Infantry && garrison::occupier(w, id))
+            .filter_map(|(id, o)| {
+                let deferred = matches!(o.dest, Some(Target::Cell(c)) if !w.cells.grid.footprint().is_legal(c));
+                (deferred || scripted::idle(w, id)).then_some((id, o, deferred))
             })
-            .collect();
-        if occupiers.is_empty() {
+            .peekable();
+        if occupiers.peek().is_none() {
             return;
         }
         let buildings: Vec<ObjectId> = w
@@ -675,11 +675,13 @@ impl Special {
         // The occupants bound for the buildings do not change during the think.
         let bound: i32 = buildings.iter().map(|&b| en_route.get(b)).sum();
         let mut sent: Vec<(ObjectId, i32)> = Vec::new();
-        for id in occupiers {
-            let Some(o) = w.obj(id) else { continue };
+        for (id, o, deferred) in occupiers {
             let total = inside + i32::try_from(sent.len()).unwrap_or(i32::MAX) + bound;
             if total >= GARRISON_LIMIT {
                 break;
+            }
+            if (deferred && !scripted::idle(w, id)) || !targeting::selectable(w, id) {
+                continue;
             }
             let at: CellXY = o.pos.cell();
             let free = |b: ObjectId, sent: &[(ObjectId, i32)]| {
@@ -1296,6 +1298,27 @@ impl Special {
 mod en_route_tests {
     use super::*;
     use crate::{fixture, game::Game};
+
+    // nocite: design. Without buildings, garrison never needs the move distance.
+    #[test]
+    fn garrison_skips_extreme_move_destination_without_buildings() {
+        use glasnost_sim::rules::Behaviour;
+        use glasnost_sim::testkit::{self, spawn};
+        let mut r = crate::fixture_m7a::base_ruleset();
+        r.sim.infantry.get_mut("WALKER").unwrap().occupier = Some(true);
+        let mut w = testkit::game_with(&r, 32, 1);
+        let home = CellXY::new(30, 32);
+        let id = spawn(&mut w, Kind::Infantry, "WALKER", 0, home, 0);
+        let walker = w.obj_mut(id).unwrap();
+        walker.beh.current = Some(Behaviour::Move);
+        walker.dest = Some(Target::Cell(CellXY::new(i32::MIN, 32)));
+        assert!(garrison::occupier(&w, id));
+
+        let script = Script::new(HouseId(0), fixture::plan());
+        let mut orders = Vec::new();
+        Special::default().garrison(&script, &[id], Some(home), &w, &mut orders);
+        assert!(orders.is_empty());
+    }
 
     // spec: S-0508 claims 1–2 (garrison), S-0605 claims 3–7 (absorber),
     // spec: S-0603 claims 1–5 (recycling)

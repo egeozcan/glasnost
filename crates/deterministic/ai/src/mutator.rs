@@ -291,11 +291,8 @@ fn best(script: &Script, w: &World) -> Option<(CellXY, i64, i64, usize)> {
             script,
             w,
             |h| h == house || me.allies.contains(&h),
-            |o| {
-                o.kind != Kind::Terrain
-                    && o.kind != Kind::Infantry
-                    && !glasnost_sim::combat::weapon::in_air(w, o.id)
-            },
+            // spec: S-0303 claim 4. Hit::on checks the layer before airborne status.
+            |o| o.kind != Kind::Terrain && o.kind != Kind::Infantry,
         );
         crate::dominator::BlastIndex::new(w, non_inf.into_iter())
     });
@@ -468,6 +465,17 @@ mod tests {
             assert_eq!(best(&s, &w), expected);
             s.end_think();
         }
+    }
+
+    // spec: S-0611 claim 3, S-0303 claim 4
+    #[test]
+    fn ground_blast_skips_deck_aircraft_before_height_check() {
+        let (mut w, s, c) = explosion();
+        let jet = spawn(&mut w, Kind::Aircraft, "JET", 0, c, 0);
+        let o = w.obj_mut(jet).unwrap();
+        o.layer = Layer::Deck;
+        o.pos.z = i32::MIN;
+        assert_eq!(mutate_cell(&s, &w), Some(c));
     }
 
     // spec: S-0611 claim 3, S-0303 claim 7

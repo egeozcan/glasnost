@@ -1391,7 +1391,7 @@ impl Brain {
         // Bucket own living on-map units by cell: `(movable_army_count, has_non_army)`.
         let mut by_cell: std::collections::BTreeMap<CellXY, (usize, bool)> =
             std::collections::BTreeMap::new();
-        for &id in self.script.own(w).iter() {
+        for &id in self.script.world_own(w).iter() {
             let Some(o) = w.obj(id) else { continue };
             if o.kind == Kind::Building {
                 continue;
@@ -1544,7 +1544,7 @@ impl Brain {
             .collect();
         let mut cands: Vec<(CellXY, bool)> = self
             .script
-            .own(w)
+            .world_own(w)
             .iter()
             .filter_map(|&id| w.obj(id))
             .filter(|o| self.army_vehicle(w, o))
@@ -1638,7 +1638,7 @@ impl Brain {
         let mut own_cells: Vec<CellXY> = Vec::new();
         let mut points: Vec<(i64, i64)> = Vec::new();
         let mut bounds: Option<(i64, i64, i64, i64)> = None;
-        for &id in self.script.own(w).iter() {
+        for &id in self.script.world_own(w).iter() {
             let Some(o) = w.obj(id) else { continue };
             if o.kind != Kind::Building {
                 continue;
@@ -1787,8 +1787,9 @@ impl Brain {
             *enemy_counts.entry(c).or_default() += 1;
         }
         let mut spared_houses: Vec<HouseId> = Vec::new();
-        for i in 0..w.houses.len() {
-            let h = HouseId(i as u8);
+        // nocite: design: each representable HouseId appears at most once.
+        for i in (0..=u8::MAX).take(w.houses.len()) {
+            let h = HouseId(i);
             // design: own AI (#32): the allies' objects too, which the house sees wherever they stand (`crate::in_view`)
             // design: #439 (dummy mode: a dummy-mode house's objects are kept out of a strike as the house's own are)
             if h == house || me.allied_with(h) || w.dummy_spares(Some(house), Some(h)) {
@@ -4138,6 +4139,19 @@ mod defend_tests {
 #[cfg(test)]
 mod chrono_tests {
     use super::*;
+
+    // spec: S-0513 claims 4, 34, 38
+    #[test]
+    fn vehicle_block_still_sees_vehicles_with_empty_script_own_list() {
+        let mut w = glasnost_sim::testkit::game_with(&crate::fixture_m7b::ruleset(), 32, 1);
+        let source = CellXY::new(32, 32);
+        glasnost_sim::testkit::spawn(&mut w, Kind::Vehicle, "GUNNER", 0, source, 0);
+        let b = Brain::new(&w, &crate::fixture_m7b::map(), HouseId(0));
+        b.script.begin_think_with_own(std::sync::Arc::from([]));
+        assert!(b.script.own(&w).is_empty());
+        assert_eq!(b.vehicle_block(&w, 1, Some(source)), Some(source));
+        b.script.end_think();
+    }
 
     // spec: S-0204 claim 2, S-0513 claim 4
     #[test]

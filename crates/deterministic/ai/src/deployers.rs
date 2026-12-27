@@ -103,11 +103,16 @@ fn standing(w: &World, id: ObjectId) -> bool {
 /// Whether a seen enemy that `id` can attack stands in the range of the
 /// weapon it would use against it from where it stands (S-0307's range
 /// test, as the approach step asks it, S-0215 claim 37 b).
-fn enemy_in_range(w: &World, id: ObjectId, targets: &crate::reach::TargetReach) -> bool {
+fn enemy_in_range(
+    w: &World,
+    id: ObjectId,
+    targets: &crate::reach::TargetReach,
+    scratch: &mut Vec<(usize, ObjectId)>,
+) -> bool {
     // design: perf (#544) x-indexed spatial sift over enemies that may be in range
     let reach = crate::reach::Reach::of(w, id);
     // spec: S-0215 claim 37 (b) (the range test of S-0307 with the weapon chosen for the target)
-    targets.any_candidate(&reach, |_, e, _| {
+    targets.any_candidate(&reach, scratch, |e| {
         crate::reach::in_range_and_can_attack(w, id, e)
     })
 }
@@ -155,6 +160,7 @@ impl Special {
     ) {
         let enemies = script.seen_enemies(w);
         let mut target_reach: Option<crate::reach::TargetReach> = None;
+        let mut scratch = Vec::new();
         for &id in own {
             let in_place = in_place_vehicle(w, id);
             let deploy_fire = !in_place && deploy_fire_vehicle(w, id);
@@ -211,11 +217,11 @@ impl Special {
             } else if infantry_deployed(w, id) {
                 let targets =
                     target_reach.get_or_insert_with(|| crate::reach::TargetReach::new(w, &enemies));
-                !enemy_in_range(w, id, targets)
+                !enemy_in_range(w, id, targets, &mut scratch)
             } else if standing(w, id) {
                 let targets =
                     target_reach.get_or_insert_with(|| crate::reach::TargetReach::new(w, &enemies));
-                enemy_in_range(w, id, targets)
+                enemy_in_range(w, id, targets, &mut scratch)
             } else {
                 false
             };

@@ -276,20 +276,19 @@ impl TargetReach {
         }
     }
 
-    /// Returns whether any target passing `reach.may` satisfies `pred`.
+    /// Short-circuit the exact test in the original target slice order.
     pub(crate) fn any_candidate(
         &self,
         reach: &Reach,
-        mut pred: impl FnMut(usize, ObjectId, CellXY) -> bool,
+        scratch: &mut Vec<(usize, ObjectId)>,
+        mut pred: impl FnMut(ObjectId) -> bool,
     ) -> bool {
-        for e in self.x_slice(reach) {
-            if reach.may_entry(e) && pred(e.idx, e.id, e.cell) {
-                return true;
-            }
-        }
-        self.unbounded
-            .iter()
-            .any(|&(idx, id, cell)| pred(idx, id, cell))
+        // nocite: design: spatial order must not expose later targets to
+        // exact tests (including height arithmetic) after the first match.
+        scratch.clear();
+        self.for_each_candidate(reach, |idx, id, _| scratch.push((idx, id)));
+        scratch.sort_unstable_by_key(|&(idx, _)| idx);
+        scratch.iter().any(|&(_, id)| pred(id))
     }
 }
 
@@ -536,9 +535,26 @@ mod tests {
                 index.for_each_candidate(&reach, |idx, id, cell| got.push((idx, id, cell)));
                 assert_eq!(reach.may(&w, t), want);
                 assert_eq!(got, if want { vec![(0, t, c)] } else { vec![] });
-                assert_eq!(index.any_candidate(&reach, |_, _, _| true), want);
+                assert_eq!(index.any_candidate(&reach, &mut Vec::new(), |_| true), want);
             }
         }
+    }
+
+    // nocite: design: deployers test the seen list in its original order.
+    #[test]
+    fn any_candidate_stops_at_first_match_in_input_order() {
+        let r = ruleset("5", false, (1, "0.5", "2.0"));
+        let mut w = testkit::game_with(&r, 32, 1);
+        let east = testkit::mid(32, 1, 0);
+        let west = testkit::mid(32, -1, 0);
+        let first = spawn(&mut w, Kind::Vehicle, "BUGGY", 1, east, 0);
+        let second = spawn(&mut w, Kind::Vehicle, "BUGGY", 1, west, 0);
+        let index = TargetReach::new(&w, &[(first, east), (second, west)]);
+        let mut scratch = Vec::new();
+        assert!(index.any_candidate(&Reach(None), &mut scratch, |id| {
+            assert_eq!(id, first);
+            true
+        }));
     }
 
     /// `TargetReach` yields the exact same candidate set as `Reach::may`, and

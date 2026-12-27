@@ -1082,13 +1082,26 @@ impl Blocked {
             let tl = o.top_left;
             match o.foundation {
                 Some((fw, fh)) => {
-                    let (x0, x1, y0, y1) = (tl.x, tl.x + fw - 1, tl.y, tl.y + fh - 1);
-                    for y in (y0 - GAP)..=(y1 + GAP) {
-                        for x in (x0 - GAP)..=(x1 + GAP) {
-                            let Some(i) = b.index(CellXY::new(x, y)) else {
-                                continue;
-                            };
-                            let d = (x0 - x).max(x - x1).max(y0 - y).max(y - y1).max(0);
+                    // nocite: design. Preserve release-mode rectangle bounds for
+                    // extreme saved dimensions, visiting only cells in the square.
+                    let bounds = |start: i32, size: i32| {
+                        let end = start.wrapping_add(size).wrapping_sub(1);
+                        let lo = start.wrapping_sub(GAP).max(0);
+                        let hi = end.wrapping_add(GAP).min(b.side - 1);
+                        (end, lo..=hi)
+                    };
+                    let (x1, xs) = bounds(tl.x, fw);
+                    let (y1, ys) = bounds(tl.y, fh);
+                    let distance = |v: i32, start: i32, end: i32| {
+                        (i64::from(start) - i64::from(v))
+                            .max(i64::from(v) - i64::from(end))
+                            .max(0)
+                    };
+                    for y in ys {
+                        let dy = distance(y, tl.y, y1);
+                        for x in xs.clone() {
+                            let i = y as usize * side + x as usize;
+                            let d = distance(x, tl.x, x1).max(dy);
                             let d = u8::try_from(d).unwrap_or(cap).min(cap);
                             b.near[i] = b.near[i].min(d);
                         }
@@ -1220,7 +1233,7 @@ pub(crate) struct OwnSummary {
     pub(crate) owned_counts: BTreeMap<TypeRef, usize>,
     /// Owned objects with `health > 0` (any `on_map`), by type.
     pub(crate) live_counts: BTreeMap<TypeRef, usize>,
-    /// Living on-map objects (`on_map && health > 0`), by type.
+    /// Living on-map objects by type, using the supplied seat list when present.
     pub(crate) on_map_live_counts: BTreeMap<TypeRef, usize>,
     /// Owned on-map switched-on factory buildings not being sold or queued to
     /// be sold (matching `tech::could_make` / `crate::could_start`, with no
@@ -1243,7 +1256,7 @@ pub(crate) struct OwnSummary {
 
 impl OwnSummary {
     /// Builds the summary for `house` in one pass over `w.objects`.
-    fn build(w: &World, house: HouseId) -> Self {
+    fn build(w: &World, house: HouseId, supplied: Option<&[ObjectId]>) -> Self {
         let mut s = Self::default();
         let mut inside: usize = 0;
         let buildings = &w.rules().buildings;
@@ -1255,7 +1268,7 @@ impl OwnSummary {
             *s.owned_counts.entry(t).or_default() += 1;
             if o.health > 0 {
                 *s.live_counts.entry(t).or_default() += 1;
-                if o.on_map {
+                if o.on_map && supplied.is_none() {
                     *s.on_map_live_counts.entry(t).or_default() += 1;
                 }
             }
@@ -1267,9 +1280,11 @@ impl OwnSummary {
                     s.selling_buildings.push(o.id);
                 }
                 if o.on_map {
+                    // spec: S-0405 claim 3 (all on-map buildings, regardless of state)
                     s.plant_output = s
                         .plant_output
                         .saturating_add(glasnost_sim::econ::power::building_output(w, o.id));
+                    // spec: S-0404 Terms and claim 3 (eligible switched-on factories)
                     if !o.econ.building.switched_off
                         && !tech::being_sold(o)
                         && !tech::queued_to_be_sold(o)
@@ -1291,6 +1306,13 @@ impl OwnSummary {
                         }
                     }
                 }
+            }
+        }
+        // nocite: design. Only army ranking counted the supplied list, which
+        // can be empty for a second seat or belong to a different script.
+        if let Some(ids) = supplied {
+            for o in ids.iter().filter_map(|&id| w.obj(id)) {
+                *s.on_map_live_counts.entry(tech::type_of(o)).or_default() += 1;
             }
         }
         s.inside_count = i32::try_from(inside).unwrap_or(i32::MAX);
@@ -1744,8 +1766,26 @@ impl Script {
         input: ThinkInput,
     ) {
         let Some(k) = handed.0.filter(|_| giver.house == self.house) else {
-            self.begin_think_input(input);
+            // nocite: design. A loaded script can have eyes for another
+            // house. The seat supplied the brain's list to both scripts.
+            if let ThinkInput::Roster(roster) = input {
+                let ids: Arc<[ObjectId]> = match roster.own_slice(giver.house) {
+                    Some(ids) => Arc::from(ids),
+                    None if usize::from(giver.house.0) < w.houses.len() => giver.scan_own(w).into(),
+                    None => Arc::default(),
+                };
+                self.begin_think_with_own(ids);
+            } else {
+                self.begin_think_input(input);
+            }
             return;
+        };
+        let same_list = match &input {
+            ThinkInput::None => true,
+            ThinkInput::Own(ids) => {
+                matches!(&k.own, Some(OwnList::Owned(old)) if Arc::ptr_eq(ids, old))
+            }
+            ThinkInput::Roster(_) => !matches!(&k.own, Some(OwnList::Owned(_))),
         };
         let (roster, own) = match input {
             ThinkInput::None => (k.roster, k.own),
@@ -1757,14 +1797,25 @@ impl Script {
         };
         let same_names = giver.plan.names == self.plan.names;
         let same_targets = giver.targets == self.targets;
-        let same_home = k.home.is_some_and(|home| {
-            self.home_cell == giver.home_cell
-                || home
-                    == match own.as_deref() {
-                        Some(ids) => self.find_home_in(w, ids),
-                        None => self.find_home_in(w, &self.scan_own(w)),
-                    }
-        });
+        let same_home = same_list
+            && k.home.is_some_and(|home| {
+                if self.home_cell == giver.home_cell {
+                    return true;
+                }
+                // nocite: design. Never eagerly resolve an out-of-square saved
+                // home. The receiver may never ask for distances to its yards.
+                let side = i32::from(w.cells.grid.footprint().coordinate_side());
+                if self
+                    .home_cell
+                    .is_some_and(|c| !(0..side).contains(&c.x) || !(0..side).contains(&c.y))
+                {
+                    return false;
+                }
+                home == match own.as_deref() {
+                    Some(ids) => self.find_home_in(w, ids),
+                    None => self.find_home_in(w, &self.scan_own(w)),
+                }
+            });
         let same_wanted = same_home
             && same_names
             && giver.plan.harvesters == self.plan.harvesters
@@ -1775,7 +1826,7 @@ impl Script {
             buildable: k.buildable,
             limited: k.limited,
             own,
-            own_summary: k.own_summary,
+            own_summary: if same_list { k.own_summary } else { None },
             seen: k.seen,
             known: k.known,
             blocked: k.blocked,
@@ -1958,7 +2009,14 @@ impl Script {
     pub(crate) fn own_summary(&self, w: &World) -> Arc<OwnSummary> {
         self.placed.keep(
             |m| &mut m.own_summary,
-            || Arc::new(OwnSummary::build(w, self.house)),
+            || {
+                let memo = self.placed.0.borrow();
+                let supplied = match memo.as_ref().and_then(|k| k.own.as_ref()) {
+                    Some(OwnList::Owned(ids)) => Some(ids.as_ref()),
+                    _ => None,
+                };
+                Arc::new(OwnSummary::build(w, self.house, supplied))
+            },
         )
     }
 
@@ -1983,6 +2041,13 @@ impl Script {
     pub(crate) fn own(&self, w: &World) -> OwnList {
         self.placed
             .keep(|m| &mut m.own, || OwnList::Owned(self.scan_own(w).into()))
+    }
+
+    /// Living on-map objects from the world, independent of any seat override.
+    pub(crate) fn world_own(&self, w: &World) -> OwnList {
+        self.tick_roster()
+            .and_then(|roster| roster.own_list(self.house))
+            .unwrap_or_else(|| OwnList::Owned(self.scan_own(w).into()))
     }
 
     /// [`Script::own`]'s scan.
@@ -2382,6 +2447,7 @@ impl Script {
                 if !resuming && self.at_limit(w, t) {
                     return false;
                 }
+                // spec: S-0404 Terms and claim 3 (type eligibility and available dock)
                 self.own_summary(w)
                     .switched_on_factories
                     .iter()
@@ -6521,5 +6587,76 @@ mod perf_equivalence_tests {
             assert_eq!(sum.bunkers, crate::bunker::bunkers(w, house));
             s.end_think();
         }
+    }
+    // nocite: design. An unused saved home must not trigger distance arithmetic.
+    #[test]
+    fn handoff_leaves_extreme_saved_home_unresolved() {
+        use glasnost_sim::testkit::{self, spawn};
+        let mut w = testkit::game_with(&fixture::ruleset(), 32, 1);
+        let at = CellXY::new(25, 32);
+        spawn(&mut w, Kind::Building, "YARD", 0, at, 0);
+        let giver = Script::new(HouseId(0), fixture::plan());
+        giver.begin_think();
+        assert_eq!(giver.home(&w), Some(at));
+        let mut receiver = Script::new(HouseId(0), fixture::plan());
+        receiver.home_cell = Some(CellXY::new(i32::MIN, 0));
+        receiver.begin_think_handed(&w, &giver, giver.end_think_handing(), ThinkInput::None);
+        assert!(receiver.placed.0.borrow().as_ref().unwrap().home.is_none());
+    }
+
+    // nocite: design. Seat lists and world ownership can differ after load.
+    #[test]
+    fn supplied_lists_only_override_army_counts_in_the_summary() {
+        use glasnost_sim::testkit::{self, spawn};
+        let mut w = testkit::game_with_non_players(&fixture::ruleset(), 32, 1);
+        let yard = spawn(&mut w, Kind::Building, "YARD", 0, CellXY::new(25, 32), 0);
+        let player = spawn(&mut w, Kind::Vehicle, "GUNNER", 1, CellXY::new(30, 32), 0);
+        let neutral = spawn(&mut w, Kind::Vehicle, "GUNNER", 2, CellXY::new(31, 32), 0);
+        let receiver = Script::new(HouseId(0), fixture::plan());
+        receiver.begin_think_with_own(Arc::default());
+        let empty = receiver.own_summary(&w);
+        assert!(empty.on_map_live_counts.is_empty());
+        assert_eq!(&*receiver.world_own(&w), &[yard]);
+        assert_eq!(empty.live_counts[&tech::type_of(w.obj(yard).unwrap())], 1);
+        receiver.end_think();
+
+        for (house, unit) in [(HouseId(1), player), (HouseId(2), neutral)] {
+            let giver = Script::new(house, fixture::plan());
+            let roster = TickRoster::new(&w);
+            giver.begin_think_with_roster(Arc::clone(&roster));
+            receiver.begin_think_handed(
+                &w,
+                &giver,
+                giver.end_think_handing(),
+                ThinkInput::Roster(roster),
+            );
+            assert_eq!(&*receiver.own(&w), &[unit]);
+            assert_eq!(&*receiver.world_own(&w), &[yard]);
+            let summary = receiver.own_summary(&w);
+            assert_eq!(summary.live_counts, empty.live_counts);
+            assert_eq!(
+                summary.on_map_live_counts[&tech::type_of(w.obj(unit).unwrap())],
+                1
+            );
+            receiver.end_think();
+        }
+    }
+
+    // nocite: design. Clip after applying release-mode wrapping to the gap.
+    #[test]
+    fn blocked_clips_extreme_saved_foundations() {
+        let blocked = |size| {
+            Blocked::new(
+                &[Known {
+                    id: ObjectId(1),
+                    top_left: CellXY::new(0, 0),
+                    foundation: Some((size, size)),
+                }],
+                4 * 4,
+            )
+        };
+        let corner = [CellXY::new(3, 3)];
+        assert_eq!(blocked(i32::MAX).free(&corner, GAP), Some(true));
+        assert_eq!(blocked(i32::MAX - GAP).free(&corner, 0), Some(false));
     }
 }
