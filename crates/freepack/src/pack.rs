@@ -354,31 +354,77 @@ fn rough(lens: &Lens) -> Lens {
 
 /// A building with the share `k` of it broken away.
 fn broken(lens: &Lens, model: &Model, post: bool, k: f32, seed: i32) -> Model {
+    let small = rough(lens);
+    let whole = small.body(model);
+    broken_with(&small, model, &whole, None, post, k, seed).0
+}
+
+/// Core of [`broken`]: takes the already-roughened `small` lens and its
+/// pre-rendered `whole` (plus optional `quarter_whole` at `rough(small)`), and
+/// returns both the broken model and its `small.body` picture so callers do not
+/// re-render the same model.
+fn broken_with(
+    small: &Lens,
+    model: &Model,
+    whole: &Picture,
+    quarter_whole: Option<&Picture>,
+    post: bool,
+    k: f32,
+    seed: i32,
+) -> (Model, Picture) {
     // The first breaks are the same however much is lost. Hits are added
     // or left out until the loss shows and yet the building is still known.
-    let lens = &rough(lens);
     let area = |p: &Picture| p.px.iter().filter(|c| **c != 0).count() as f32;
-    let whole = lens.body(model);
     let peak = |p: &Picture| p.px.iter().position(|c| *c != 0).unwrap_or(0) as i32 / p.w;
-    let mid = lens.h / 2;
+    let whole_area = area(whole);
+    let whole_peak = peak(whole);
+    let mid = small.h / 2;
     let mut n = if k > 0.6 { 2 * HURT } else { HURT };
     let least = if k > 0.6 { HURT + 1 } else { 1 };
-    let mut m = model.clone();
     let mut more = true;
     // Nearly gone must not be mistaken for merely hurt.
-    let before = (k > 0.6).then(|| lens.body(&broken(lens, model, post, 0.54, seed)));
+    let before = (k > 0.6).then(|| {
+        let q_lens = rough(small);
+        let owned;
+        let q_whole = match quarter_whole {
+            Some(p) => p,
+            None => {
+                owned = q_lens.body(model);
+                &owned
+            }
+        };
+        let (before_m, _) = broken_with(&q_lens, model, q_whole, None, post, 0.54, seed);
+        let pic = small.body(&before_m);
+        let pic_area = area(&pic);
+        (pic, pic_area)
+    });
+    let eval = |n: usize| {
+        let mut m = model.clone();
+        small.wound(&mut m, n, seed);
+        let left = small.body(&m);
+        (n, m, left)
+    };
+    let mut prev: Option<(usize, Model, Picture)> = None;
+    let mut curr = eval(n);
     for _ in 0..20 {
-        m = model.clone();
-        lens.wound(&mut m, n, seed);
-        let left = lens.body(&m);
-        let low = (mid - peak(&left)) as f32 / (mid - peak(&whole)).max(1) as f32;
+        if curr.0 != n {
+            if let Some(hit) = prev.as_mut().filter(|e| e.0 == n) {
+                std::mem::swap(&mut curr, hit);
+            } else {
+                drop(prev.take());
+                let next = eval(n);
+                prev = Some(std::mem::replace(&mut curr, next));
+            }
+        }
+        let left = &curr.2;
+        let low = (mid - peak(left)) as f32 / (mid - whole_peak).max(1) as f32;
         // The share of the picture that no longer looks as it did.
         let lost = left.px.iter().zip(&whole.px).filter(|(a, b)| a != b);
-        let lost = lost.count() as f32 / area(&whole);
-        let kept = area(&left) / area(&whole);
-        let same = before.as_ref().is_some_and(|b| {
+        let lost = lost.count() as f32 / whole_area;
+        let kept = area(left) / whole_area;
+        let same = before.as_ref().is_some_and(|(b, b_area)| {
             let new = left.px.iter().zip(&b.px).filter(|(a, b)| a != b).count();
-            (new as f32) < 0.29 * area(b)
+            (new as f32) < 0.29 * *b_area
         });
         let (over, under) = if k > 0.6 {
             (
@@ -391,12 +437,10 @@ fn broken(lens: &Lens, model: &Model, post: bool, k: f32, seed: i32) -> Model {
                     || lost < if post { 0.46 } else { 0.32 }
                     || (post && kept > 0.84),
             )
+        } else if post {
+            (lost > 0.44, lost < 0.26)
         } else {
-            if post {
-                (lost > 0.44, lost < 0.26)
-            } else {
-                (lost > 0.36, lost < 0.17)
-            }
+            (lost > 0.36, lost < 0.17)
         };
         if over && n > least {
             n -= 1;
@@ -408,51 +452,79 @@ fn broken(lens: &Lens, model: &Model, post: bool, k: f32, seed: i32) -> Model {
             break;
         }
     }
-    m
+    (curr.1, curr.2)
 }
 
-/// The breaks that suit a building best: hurt it keeps the most of itself,
-/// and nearly gone it looks the least like that.
-fn breaks(lens: &Lens, model: &Model, size: (i32, i32), name: &str) -> i32 {
+/// The seed and both broken models that suit a building best. Hurt it keeps
+/// the most of itself, and nearly gone it looks the least like that.
+fn breaks(lens: &Lens, model: &Model, size: (i32, i32), name: &str) -> (i32, [Model; 2]) {
     let post = size.0 * size.1 == 1;
     let count = |p: &Picture| p.px.iter().filter(|c| **c != 0).count() as f32;
-    let small = &rough(lens);
-    let whole = count(&small.body(model));
+    let small = rough(lens);
+    let whole_pic = small.body(model);
+    let quarter_whole = rough(&small).body(model);
+    let whole = count(&whole_pic);
     let worth = |seed: i32| {
-        let hurt = small.body(&broken(lens, model, post, 0.54, seed));
-        let gone = small.body(&broken(lens, model, post, 0.68, seed));
+        let (hurt_model, hurt) = broken_with(&small, model, &whole_pic, None, post, 0.54, seed);
+        let (gone_model, gone) = broken_with(
+            &small,
+            model,
+            &whole_pic,
+            Some(&quarter_whole),
+            post,
+            0.68,
+            seed,
+        );
         let new = hurt.px.iter().zip(&gone.px).filter(|(a, b)| a != b).count();
         let kept = (count(&hurt) / whole).min(0.94);
-        kept + 1.2 * (new as f32 / whole).min(0.35)
+        let score = kept + 1.2 * (new as f32 / whole).min(0.35);
+        (score, seed, [hurt_model, gone_model])
     };
-    let mut best = (f32::MIN, 0);
-    for seed in (0..4).map(|i| seed_of(name) + 31 * i) {
-        let w = worth(seed);
-        if w > best.0 {
-            best = (w, seed);
+    let first = seed_of(name);
+    let mut best = worth(first);
+    for i in 1..4 {
+        let candidate = worth(first + 31 * i);
+        if candidate.0 > best.0 {
+            best = candidate;
         }
     }
-    best.1
+    (best.1, best.2)
+}
+
+/// Draw the two degrees of damage, reusing the winning models unless a
+/// lighting change could alter the picture used to choose the breaks.
+fn damage(lens: &Lens, model: &Model, size: (i32, i32), name: &str) -> (i32, [[Picture; 2]; 2]) {
+    let (seed, [hurt, gone]) = breaks(lens, model, size, name);
+    let leak = match &name[..2] {
+        "ME" => Some([0.35, 1.0, 0.95]),
+        "VC" => Some([0.45, 1.0, 0.30]),
+        _ => None,
+    };
+    let pictures = [(0.54, hurt), (0.68, gone)].map(|(k, selected)| {
+        // Its windows go dark, most of them once it is nearly gone.
+        let dark = model.doused_if_changed(if k > 0.6 { 0.85 } else { 0.55 }, seed);
+        let m = if dark.is_none() && model.leak == leak {
+            selected
+        } else {
+            drop(selected);
+            let mut dark = dark.unwrap_or_else(|| model.clone());
+            dark.leak = leak;
+            broken(lens, &dark, size.0 * size.1 == 1, k, seed)
+        };
+        wreck(lens, m, size, k, seed, name)
+    });
+    (seed, pictures)
 }
 
 /// A building of which the share `k` is lost, among its own rubble.
 fn wreck(
     lens: &Lens,
-    model: &Model,
+    mut m: Model,
     size: (i32, i32),
     k: f32,
     seed: i32,
     name: &str,
 ) -> [Picture; 2] {
-    // A small post must lose more of itself for the loss to be seen.
-    // Its windows go dark, most of them once it is nearly gone.
-    let mut dark = model.doused(if k > 0.6 { 0.85 } else { 0.55 }, seed);
-    dark.leak = match &name[..2] {
-        "ME" => Some([0.35, 1.0, 0.95]),
-        "VC" => Some([0.45, 1.0, 0.30]),
-        _ => None,
-    };
-    let mut m = broken(lens, &dark, size.0 * size.1 == 1, k, seed);
     let mut shadow = lens.shadow(&m);
     let bare = lens.body(&m);
     // No shadow of what no longer hangs there.
@@ -521,9 +593,8 @@ pub fn wrecks(side: usize) -> Vec<Picture> {
                 scope.spawn(move || {
                     let model = r.model(st, 0.0);
                     let name = format!("{code}{suffix}");
-                    let seed = breaks(lens, &model, r.size(), &name);
-                    [0.54, 0.68].map(|k| {
-                        let [body, mut p] = wreck(lens, &model, r.size(), k, seed, &name);
+                    let (_, views) = damage(lens, &model, r.size(), &name);
+                    views.map(|[body, mut p]| {
                         p.paste(&body, 0, 0);
                         p
                     })
@@ -548,16 +619,14 @@ fn building(
     let lens = building_lens(size);
     let at_rest = model(0.0);
     let whole = lens.body(&at_rest);
-    let seed = breaks(&lens, &at_rest, size, name);
-    let [hurt, hurt_shadow] = wreck(&lens, &at_rest, size, 0.54, seed, name);
-    let [gone, gone_shadow] = wreck(&lens, &at_rest, size, 0.68, seed, name);
+    let (seed, [[hurt, hurt_shadow], [gone, gone_shadow]]) = damage(&lens, &at_rest, size, name);
     let shadow = lens.shadow(&at_rest);
     let ar = |n: String, b: Vec<u8>| ("conquer.mix".to_owned(), n, b);
-    let views: Vec<Picture> = (0..PHASES)
-        .map(|i| lens.body(&model(i as f32 / PHASES as f32)))
-        .collect();
+    let mut views = Vec::with_capacity(PHASES);
+    views.push(whole);
+    views.extend((1..PHASES).map(|i| lens.body(&model(i as f32 / PHASES as f32))));
     let parts = moving(&views);
-    let whole = still(&whole, &parts, &views);
+    let whole = still(&views[0], &parts, &views);
     let sprite = sprite::shp_shadowed(
         vec![whole.clone(), hurt, whole, gone],
         vec![shadow.clone(), hurt_shadow, shadow, gone_shadow],
@@ -1055,4 +1124,195 @@ pub fn save(all: &Archives, dir: &Path) -> std::io::Result<Vec<(String, usize)>>
             .to_vec(),
     )?;
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn reference_broken(lens: &Lens, model: &Model, post: bool, k: f32, seed: i32) -> Model {
+        let lens = &rough(lens);
+        let area = |p: &Picture| p.px.iter().filter(|c| **c != 0).count() as f32;
+        let whole = lens.body(model);
+        let peak = |p: &Picture| p.px.iter().position(|c| *c != 0).unwrap_or(0) as i32 / p.w;
+        let mid = lens.h / 2;
+        let mut n = if k > 0.6 { 2 * HURT } else { HURT };
+        let least = if k > 0.6 { HURT + 1 } else { 1 };
+        let mut m = model.clone();
+        let mut more = true;
+        let before = (k > 0.6).then(|| lens.body(&reference_broken(lens, model, post, 0.54, seed)));
+        for _ in 0..20 {
+            m = model.clone();
+            lens.wound(&mut m, n, seed);
+            let left = lens.body(&m);
+            let low = (mid - peak(&left)) as f32 / (mid - peak(&whole)).max(1) as f32;
+            let lost = left.px.iter().zip(&whole.px).filter(|(a, b)| a != b);
+            let lost = lost.count() as f32 / area(&whole);
+            let kept = area(&left) / area(&whole);
+            let same = before.as_ref().is_some_and(|b| {
+                let new = left.px.iter().zip(&b.px).filter(|(a, b)| a != b).count();
+                (new as f32) < 0.29 * area(b)
+            });
+            let (over, under) = if k > 0.6 {
+                (
+                    kept < 0.66
+                        || !same
+                            && (low < if post { 0.40 } else { 0.55 }
+                                || kept < if post { 0.60 } else { 0.72 }
+                                || lost > if post { 0.66 } else { 0.58 }),
+                    (same && kept > 0.70)
+                        || lost < if post { 0.46 } else { 0.32 }
+                        || (post && kept > 0.84),
+                )
+            } else if post {
+                (lost > 0.44, lost < 0.26)
+            } else {
+                (lost > 0.36, lost < 0.17)
+            };
+            if over && n > least {
+                n -= 1;
+                more = false;
+            } else if more && under {
+                n += 1;
+            } else {
+                break;
+            }
+        }
+        m
+    }
+
+    fn reference_breaks(lens: &Lens, model: &Model, size: (i32, i32), name: &str) -> i32 {
+        let post = size.0 * size.1 == 1;
+        let count = |p: &Picture| p.px.iter().filter(|c| **c != 0).count() as f32;
+        let small = &rough(lens);
+        let whole = count(&small.body(model));
+        let worth = |seed: i32| {
+            let hurt = small.body(&reference_broken(lens, model, post, 0.54, seed));
+            let gone = small.body(&reference_broken(lens, model, post, 0.68, seed));
+            let new = hurt.px.iter().zip(&gone.px).filter(|(a, b)| a != b).count();
+            let kept = (count(&hurt) / whole).min(0.94);
+            kept + 1.2 * (new as f32 / whole).min(0.35)
+        };
+        let mut best = (f32::MIN, 0);
+        for seed in (0..4).map(|i| seed_of(name) + 31 * i) {
+            let w = worth(seed);
+            if w > best.0 {
+                best = (w, seed);
+            }
+        }
+        best.1
+    }
+
+    fn synthetic_building(size: (i32, i32)) -> Model {
+        let mut m = Model::new();
+        let (w, h) = (size.0 as f32, size.1 as f32);
+        m.slab(
+            V(0.1, 0.1, 0.0),
+            V(w - 0.2, h - 0.2, 0.95),
+            mat(0.55, 0.58, 0.62),
+        );
+        m.taper(
+            V(0.18, 0.18, 0.95),
+            V(w - 0.36, h - 0.36, 0.45),
+            [0.14; 4],
+            mat(0.35, 0.42, 0.52),
+        );
+        m.cone(
+            V(w * 0.65, h * 0.35, 0.95),
+            V(w * 0.65, h * 0.35, 1.75),
+            0.18,
+            0.10,
+            mat(0.65, 0.60, 0.54),
+        );
+        m.ball(
+            V(w * 0.35, h * 0.65, 1.35),
+            V(0.24, 0.24, 0.22),
+            mat(0.40, 0.52, 0.64),
+        );
+        m
+    }
+
+    #[test]
+    fn damage_selection_matches_uncached_reference() {
+        for (name, size) in [("MESYNTH", (2, 2)), ("MEPOST", (1, 1))] {
+            let post = size.0 * size.1 == 1;
+            let model = synthetic_building(size);
+            let lens = Lens::centred(160, 140);
+            let small = rough(&lens);
+            let whole = small.body(&model);
+            let quarter_whole = rough(&small).body(&model);
+
+            let (opt_seed, selected) = breaks(&lens, &model, size, name);
+            let ref_seed = reference_breaks(&lens, &model, size, name);
+            assert_eq!(opt_seed, ref_seed, "seed mismatch for {name}");
+
+            for seed in [opt_seed, opt_seed + 7, opt_seed + 31] {
+                for (i, k) in [0.54, 0.68].into_iter().enumerate() {
+                    let opt_m = broken(&lens, &model, post, k, seed);
+                    let ref_m = reference_broken(&lens, &model, post, k, seed);
+                    if seed == opt_seed {
+                        assert_eq!(selected[i].breaks(), ref_m.breaks());
+                        assert_eq!(lens.body(&selected[i]), lens.body(&ref_m));
+                    }
+                    assert_eq!(
+                        opt_m.breaks(),
+                        ref_m.breaks(),
+                        "breaks mismatch for {name} k={k} seed={seed}"
+                    );
+
+                    let opt_small = small.body(&opt_m);
+                    let ref_small = small.body(&ref_m);
+                    assert_eq!(
+                        opt_small.px, ref_small.px,
+                        "rough picture mismatch for {name} k={k} seed={seed}"
+                    );
+
+                    let (with_m, with_pic) = broken_with(
+                        &small,
+                        &model,
+                        &whole,
+                        (k > 0.6).then_some(&quarter_whole),
+                        post,
+                        k,
+                        seed,
+                    );
+                    assert_eq!(with_m.breaks(), ref_m.breaks());
+                    assert_eq!(with_pic.px, ref_small.px);
+
+                    let opt_full = lens.body(&opt_m);
+                    let ref_full = lens.body(&ref_m);
+                    assert_eq!(
+                        opt_full.px, ref_full.px,
+                        "full picture mismatch for {name} k={k} seed={seed}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn wrecks_match_fresh_search_with_and_without_lighting_changes() {
+        let size = (1, 1);
+        let lens = Lens::centred(120, 110);
+        let mut model = synthetic_building(size);
+        for name in ["CIVIL", "MEPOST", "KILAMP"] {
+            if name == "KILAMP" {
+                for i in 0..8 {
+                    model.ball(
+                        V(0.15 + i as f32 * 0.1, 0.61, 1.21),
+                        V(0.05, 0.05, 0.05),
+                        glow(1.0, 0.8, 0.45),
+                    );
+                }
+            }
+            let (seed, pictures) = damage(&lens, &model, size, name);
+            for (k, actual) in [0.54, 0.68].into_iter().zip(pictures) {
+                let mut dark = model.doused(if k > 0.6 { 0.85 } else { 0.55 }, seed);
+                assert_eq!(model.lamps() != dark.lamps(), name == "KILAMP");
+                dark.leak = (name == "MEPOST").then_some([0.35, 1.0, 0.95]);
+                let fresh = reference_broken(&lens, &dark, true, k, seed);
+                assert_eq!(actual, wreck(&lens, fresh, size, k, seed, name));
+            }
+        }
+    }
 }
