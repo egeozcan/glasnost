@@ -1431,6 +1431,8 @@ struct Kept {
     own: Option<OwnList>,
     /// Single-pass per-think summary of the house's owned objects.
     own_summary: Option<Arc<OwnSummary>>,
+    /// Tech counts include off-map objects omitted from the live roster.
+    presence: Option<Arc<tech::Presence>>,
     /// [`Script::field_refinery`] kept for the rest of a think.
     field_refinery: Option<bool>,
     /// [`Script::seen_enemies`] (design: own AI, #53 and #59).
@@ -1841,6 +1843,7 @@ impl Script {
         *self.placed.0.borrow_mut() = Some(Kept {
             roster,
             enemy_starts: if same_targets { k.enemy_starts } else { None },
+            presence: k.presence,
             buildable: k.buildable,
             limited: k.limited,
             own,
@@ -2421,13 +2424,33 @@ impl Script {
         found
     }
 
+    /// Share the simulation's counts only during an immutable think.
+    /// Standalone queries keep their direct, short-circuiting scans.
+    fn presence(&self, w: &World) -> Option<Arc<tech::Presence>> {
+        self.placed.thinking().then(|| {
+            self.placed.keep(
+                |m| &mut m.presence,
+                || Arc::new(tech::Presence::of(w, self.house)),
+            )
+        })
+    }
+
+    fn present_count(&self, w: &World, t: TypeRef) -> i32 {
+        self.presence(w).map_or_else(
+            || tech::present_count(w, self.house, t),
+            |p| p.present_count(w, t),
+        )
+    }
+
     /// Whether the house can build `t` now ([`tech::buildable`]), the
     /// answer kept for the rest of a think.
     pub(crate) fn buildable(&self, w: &World, t: TypeRef) -> bool {
         if let Some(yes) = self.placed.buildable(t) {
             return yes;
         }
-        let yes = tech::buildable(w, self.house, t);
+        let yes = self
+            .presence(w)
+            .map_or_else(|| tech::buildable(w, self.house, t), |p| p.buildable(w, t));
         self.placed.put_buildable(t, yes);
         yes
     }
@@ -2484,7 +2507,10 @@ impl Script {
             return yes;
         }
         // spec: S-0407 claims 13 and 16 *At issue* (design: own AI, #426: a candidate the sidebar would refuse at issue is not chosen)
-        let yes = tech::refused_at_issue(w, self.house, t);
+        let yes = self.presence(w).map_or_else(
+            || tech::refused_at_issue(w, self.house, t),
+            |p| p.refused_at_issue(w, t),
+        );
         self.placed.put_limited(t, yes);
         yes
     }
@@ -2494,7 +2520,10 @@ impl Script {
         if self.buildable(w, t) {
             return None;
         }
-        let blockers = tech::unmet_prerequisites(w, self.house, t)?;
+        let blockers = self.presence(w).map_or_else(
+            || tech::unmet_prerequisites(w, self.house, t),
+            |p| p.unmet_prerequisites(w, t),
+        )?;
         let mut options: Vec<Vec<u32>> =
             blockers.into_iter().map(|p| Self::meeting(w, p)).collect();
         // design: own AI (#49): a blocker that no building clears (an
@@ -2516,7 +2545,7 @@ impl Script {
                         kind: Kind::Building,
                         index,
                     };
-                    tech::present_count(w, self.house, b) == 0
+                    self.present_count(w, b) == 0
                 })
                 .collect();
             options.push(missing);
@@ -4463,7 +4492,7 @@ impl Script {
                 };
                 b.naval
                     && b.factory.is_some()
-                    && tech::present_count(w, self.house, t) == 0
+                    && self.present_count(w, t) == 0
                     && self.buildable(w, t)
                     && !self.placeable(w, t)
             })
@@ -5660,6 +5689,64 @@ mod handed_tests {
         f(s.placed.0.borrow().as_ref().expect("a think runs"))
     }
 
+    // spec: S-0407 claims 1, 4, 8, 9 and 16. The planning snapshot
+    // must count more than the live units supplied by the caller.
+    #[test]
+    fn planning_presence_matches_direct_queries_and_expires() {
+        use glasnost_sim::{deathmatch as dm, rules::Behaviour, testkit};
+        let mut rules = fixture::ruleset();
+        let plant = &mut rules.sim.buildings.get_mut("POWERPLANT").unwrap().econ;
+        plant.build_limit = Some(1);
+        plant.prerequisite = Some(vec!["REFINERY".into()]);
+        let mut w = testkit::game_with(&rules, 32, 1);
+        let yard = testkit::spawn(&mut w, Kind::Building, "YARD", 0, CellXY::new(25, 32), 0);
+        let id = testkit::spawn(
+            &mut w,
+            Kind::Building,
+            "POWERPLANT",
+            0,
+            CellXY::new(30, 32),
+            0,
+        );
+        let plant = tech::type_of(w.obj(id).unwrap());
+        let h = HouseId(0);
+        let s = Script::new(h, Plan::default());
+        let check = |w: &World| {
+            assert!(s.presence(w).is_none());
+            s.begin_think_with_own(Arc::default());
+            let counts = s.presence(w).unwrap();
+            for t in all_types(w) {
+                assert_eq!(s.buildable(w, t), tech::buildable(w, h, t), "{t:?}");
+                assert_eq!(s.at_limit(w, t), tech::refused_at_issue(w, h, t), "{t:?}");
+                assert_eq!(s.present_count(w, t), tech::present_count(w, h, t), "{t:?}");
+                assert_eq!(
+                    counts.unmet_prerequisites(w, t),
+                    tech::unmet_prerequisites(w, h, t),
+                    "{t:?}"
+                );
+            }
+            assert!(Arc::ptr_eq(&counts, &s.presence(w).unwrap()));
+            s.end_think();
+        };
+        w.obj_mut(id).unwrap().health = 0;
+        assert_eq!(tech::present_count(&w, h, plant), 1);
+        check(&w);
+        w.obj_mut(id).unwrap().on_map = false;
+        assert_eq!(tech::present_count(&w, h, plant), 0);
+        assert!(tech::refused_at_issue(&w, h, plant));
+        check(&w);
+        w.obj_mut(yard).unwrap().econ.secret = Some(plant);
+        assert!(tech::buildable(&w, h, plant));
+        check(&w);
+        w.obj_mut(yard).unwrap().beh.queued = Some(Behaviour::Selling);
+        assert!(!tech::buildable(&w, h, plant));
+        check(&w);
+        w.obj_mut(yard).unwrap().beh.queued = None;
+        w.obj_mut(yard).unwrap().econ.secret = None;
+        w.econ.settings.mode = dm::Mode::Deathmatch(vec![dm::Commander::default()]);
+        check(&w);
+    }
+
     /// A think's answers handed on (#543): those of the world and the house
     /// are kept, the plan's when the names match, and the script's own
     /// (its home and placements) and the think's flags start afresh; the
@@ -5718,6 +5805,7 @@ mod handed_tests {
         assert!(kept(&same, |k| {
             k.own.is_some()
                 && k.own_summary.is_some()
+                && k.presence.is_some()
                 && k.seen.is_some()
                 && k.known.is_some()
                 && k.blocked.is_some()
