@@ -2587,19 +2587,8 @@ fn cameo(d: &mut DrawList, r: Rect, c: &CameoView, hot: bool, hold_pct: Option<u
         None => {
             // Our placeholder: the type's name on a hatched card, a diagonal
             // line through every pixel whose x + y from the top left corner
-            // is a multiple of 6.
-            for k in (0..r.w + r.h).step_by(6) {
-                // design: render (#522): each line cut to the card, so none
-                // reaches the battlefield or a neighbouring cameo. Pixel i
-                // up the line is (r.x + k − r.h + 1 + i, r.bottom() − 1 − i).
-                let first = (r.h - 1 - k).max(0);
-                let last = (r.h - 1).min(r.w + r.h - 2 - k);
-                if first > last {
-                    continue;
-                }
-                let at = |i: i32| (r.x + k - r.h + 1 + i, r.bottom() - 1 - i);
-                d.line(at(first), at(last), colour::PANEL);
-            }
+            // is a multiple of 6, clipped strictly to the card (design: render (#522)).
+            d.hatch(r, 6, 0, colour::PANEL);
             d.text_centred(Rect::new(r.x, r.y + 4, r.w, 12), &c.name, colour::TEXT);
             if matches!(c.entry, Entry::Type(_)) {
                 d.text_centred(
@@ -3634,16 +3623,24 @@ mod tests {
             cameo(&mut d, r, &cameo_view(1), false, None);
             let mut drawn = std::collections::BTreeSet::new();
             for p in &d.prims {
-                let Prim::Line { from, to, .. } = *p else {
+                let Prim::Hatch {
+                    rect,
+                    step,
+                    phase,
+                    rgba,
+                } = *p
+                else {
                     continue;
                 };
-                let n = (to.0 - from.0).abs();
-                assert_eq!(n, (to.1 - from.1).abs(), "a diagonal");
-                let (sx, sy) = ((to.0 - from.0).signum(), (to.1 - from.1).signum());
-                for i in 0..=n {
-                    let (x, y) = (from.0 + sx * i, from.1 + sy * i);
-                    assert!(r.contains(Point::new(x, y)), "{r:?}: ({x}, {y}) outside");
-                    drawn.insert((x, y));
+                assert_eq!(rgba, colour::PANEL);
+                assert!(step > 0);
+                for y in rect.y..rect.bottom() {
+                    for x in rect.x..rect.right() {
+                        assert!(r.contains(Point::new(x, y)), "{r:?}: ({x}, {y}) outside");
+                        if (x - rect.x + y - rect.y).rem_euclid(step) == phase {
+                            drawn.insert((x, y));
+                        }
+                    }
                 }
             }
             let want: std::collections::BTreeSet<(i32, i32)> = (r.y..r.bottom())

@@ -86,6 +86,18 @@ pub enum Prim {
         /// Its colour.
         rgba: Rgba,
     },
+    /// Diagonal 45° hatching (slope −1) clipped strictly to `rect`: every pixel
+    /// `(x, y)` inside `rect` where `((x - rect.x) + (y - rect.y)).rem_euclid(step) == phase`.
+    Hatch {
+        /// The clipped destination rectangle.
+        rect: Rect,
+        /// Spacing in logical pixels between consecutive diagonal lines (`> 0`).
+        step: i32,
+        /// Phase remainder in `0..step`.
+        phase: i32,
+        /// Its colour.
+        rgba: Rgba,
+    },
     /// A list in logical pixels drawn at an interface scale (each of its
     /// primitives is clipped in logical pixels, then scaled).
     Layer {
@@ -357,6 +369,18 @@ impl DrawList {
     /// Adds a line.
     pub fn line(&mut self, from: (i32, i32), to: (i32, i32), rgba: Rgba) {
         self.prims.push(Prim::Line { from, to, rgba });
+    }
+
+    /// Adds diagonal 45° hatching clipped strictly to `rect`.
+    pub fn hatch(&mut self, rect: Rect, step: i32, phase: i32, rgba: Rgba) {
+        if !rect.is_empty() && step > 0 {
+            self.prims.push(Prim::Hatch {
+                rect,
+                step,
+                phase: phase.rem_euclid(step),
+                rgba,
+            });
+        }
     }
 
     /// Appends another list on top of this one.

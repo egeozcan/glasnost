@@ -55,13 +55,7 @@ pub fn view_safe(
     // A band of diagonal hatching behind the title: part of our own look.
     let band = Rect::new(0, h / 6, w, 44);
     d.fill(band, colour::PANEL);
-    for x in (-(band.h)..w).step_by(12) {
-        d.line(
-            (x, band.bottom() - 1),
-            (x + band.h - 1, band.y),
-            colour::RAISED,
-        );
-    }
+    d.hatch(band, 12, 11, colour::RAISED);
     d.fill(Rect::new(0, band.bottom(), w, 1), colour::ACCENT);
     d.text_centred(
         Rect::new(0, band.y, w, band.h),
@@ -127,13 +121,7 @@ fn view_compact(
     let band_h = if portrait { 52 } else { 38 };
     let band = Rect::new(0, band_y, w, band_h);
     d.fill(band, colour::PANEL);
-    for x in (-(band.h)..w).step_by(12) {
-        d.line(
-            (x, band.bottom() - 1),
-            (x + band.h - 1, band.y),
-            colour::RAISED,
-        );
-    }
+    d.hatch(band, 12, 11, colour::RAISED);
     d.fill(Rect::new(0, band.bottom(), w, 1), colour::ACCENT);
     d.text_centred_scaled(
         Rect::new(inner.x, band.y, inner.w, band.h),

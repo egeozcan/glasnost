@@ -1044,6 +1044,8 @@ pub struct GpuDraw {
     /// Screen pixels per view pixel and the target's size in screen
     /// pixels ([`GpuDraw::set_screen`]).
     screen: (u32, (u32, u32)),
+    /// Reusable quad buffer filled in place by [`super::paint::Painter::quads_into`].
+    quads: Vec<glasnost_render::batch2d::Quad>,
 }
 
 /// Host-clock times of one [`GpuDraw::prepare`]'s parts, in milliseconds,
@@ -1093,6 +1095,7 @@ impl GpuDraw {
             kept: 0,
             size: (1, 1),
             screen: (1, (1, 1)),
+            quads: Vec::new(),
         }
     }
 
@@ -1191,9 +1194,9 @@ impl GpuDraw {
         for (id, w, h, rgba) in &images.changed {
             self.batch.set_image(device, queue, *id, *w, *h, rgba);
         }
-        let quads = painter.quads(&list);
+        painter.quads_into(&list, &mut self.quads);
         self.size = size;
-        self.batch.prepare(device, queue, size, &quads);
+        self.batch.prepare(device, queue, size, &self.quads);
         self.laps.batch = self.lap() - batched;
     }
 
