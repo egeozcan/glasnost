@@ -547,8 +547,11 @@ fn kind_index(k: Kind) -> usize {
 /// buildings and which kinds have a qualifying factory, all from one walk
 /// of the objects (#395). A recheck answers every type from one of these
 /// instead of walking the objects once or more per type. Derived for one
-/// recheck and dropped: never saved, never hashed.
-struct Presence {
+/// recheck or planning pass and dropped. Only query with the unchanged
+/// world it came from. Never saved or hashed.
+#[derive(Debug)]
+pub struct Presence {
+    house: HouseId,
     on_map: BTreeMap<TypeRef, i32>,
     owned: BTreeMap<TypeRef, i32>,
     secrets: BTreeSet<TypeRef>,
@@ -557,7 +560,8 @@ struct Presence {
 }
 
 impl Presence {
-    fn of(w: &World, house: HouseId) -> Self {
+    /// Count all the house's objects, including off-map and zero-health objects.
+    pub fn of(w: &World, house: HouseId) -> Self {
         let mut on_map = BTreeMap::new();
         let mut owned = BTreeMap::new();
         let mut secrets = BTreeSet::new();
@@ -584,12 +588,33 @@ impl Presence {
             }
         }
         Presence {
+            house,
             on_map,
             owned,
             secrets,
             factories,
             qualifies_kind,
         }
+    }
+
+    /// [`unmet_prerequisites`] for this house in the same world.
+    pub fn unmet_prerequisites(&self, w: &World, t: TypeRef) -> Option<Vec<Prereq>> {
+        unmet_prerequisites_in(w, self.house, t, Some(self))
+    }
+
+    /// [`buildable`] for this house in the same world.
+    pub fn buildable(&self, w: &World, t: TypeRef) -> bool {
+        buildable_in(w, self.house, t, Some(self))
+    }
+
+    /// [`refused_at_issue`] for this house in the same world.
+    pub fn refused_at_issue(&self, w: &World, t: TypeRef) -> bool {
+        refused_at_issue_in(w, self.house, t, Some(self))
+    }
+
+    /// [`present_count`] for this house in the same world.
+    pub fn present_count(&self, w: &World, t: TypeRef) -> i32 {
+        present_count_in(w, self.house, t, Some(self))
     }
 }
 
@@ -764,6 +789,15 @@ fn conditions_refuse_in(w: &World, house: HouseId, t: TypeRef, p: Option<&Presen
 /// type anyway: what a player reads off the tech tree to know what to
 /// build next.
 pub fn unmet_prerequisites(w: &World, house: HouseId, t: TypeRef) -> Option<Vec<Prereq>> {
+    unmet_prerequisites_in(w, house, t, None)
+}
+
+fn unmet_prerequisites_in(
+    w: &World,
+    house: HouseId,
+    t: TypeRef,
+    counts: Option<&Presence>,
+) -> Option<Vec<Prereq>> {
     let f = tt(w, t)?;
     if other_conditions_refuse(w, house, t, f) {
         return None;
@@ -772,7 +806,7 @@ pub fn unmet_prerequisites(w: &World, house: HouseId, t: TypeRef) -> Option<Vec<
         f.prereq
             .iter()
             .copied()
-            .filter(|&p| !prereq_met(w, house, p, None))
+            .filter(|&p| !prereq_met(w, house, p, counts))
             .collect(),
     )
 }
@@ -971,10 +1005,6 @@ pub fn could_make(w: &World, b: &Object, t: TypeRef) -> bool {
 /// Whether the house has a factory building that could make `t` (claim 1
 /// (b): tech-tree condition, power and docks left out; not being sold or
 /// queued to be sold).
-fn factory_condition(w: &World, house: HouseId, t: TypeRef) -> bool {
-    factory_condition_in(w, house, t, None)
-}
-
 fn factory_condition_in(w: &World, house: HouseId, t: TypeRef, p: Option<&Presence>) -> bool {
     if let Some(p) = p {
         return p
@@ -1320,7 +1350,12 @@ pub fn offered(w: &World, house: HouseId, t: TypeRef) -> bool {
 /// conditions only: no icon is removed and no order given by it (S-0411
 /// claim 2).
 pub fn buildable(w: &World, house: HouseId, t: TypeRef) -> bool {
-    answer(w, house, t) != Answer::Refused && factory_condition(w, house, t)
+    buildable_in(w, house, t, None)
+}
+
+fn buildable_in(w: &World, house: HouseId, t: TypeRef, counts: Option<&Presence>) -> bool {
+    answer_in(w, house, t, true, counts) != Answer::Refused
+        && factory_condition_in(w, house, t, counts)
 }
 
 /// Whether an offered type is at limit for a house (S-0407 Terms, *offered*:
@@ -1341,14 +1376,19 @@ pub fn at_limit(w: &World, house: HouseId, t: TypeRef) -> bool {
 /// so an aircraft in flight counts like one on its pad. A resume of a held
 /// item is exempt; the caller tests that first.
 pub fn refused_at_issue(w: &World, house: HouseId, t: TypeRef) -> bool {
+    refused_at_issue_in(w, house, t, None)
+}
+
+fn refused_at_issue_in(w: &World, house: HouseId, t: TypeRef, counts: Option<&Presence>) -> bool {
     // spec: S-0407 claim 13 (our engine: not at limit by claim 9's answer when issued, also for a dock-bound aircraft type at its own limit; a design rule with no switch)
-    at_limit(w, house, t)
+    limit_answer_in(w, house, t, true, counts) == Answer::AtLimit
         // spec: S-0407 claim 16 *At issue* and F3 (the same test made at issue, with Q the line's copies then, 0 for an idle line; a dock-bound aircraft: D, present listed aircraft in flight or on a pad plus line copies, refused when D ≥ T)
-        || queue_refused(
+        || queue_refused_in(
             w,
             house,
             t,
             crate::econ::production::copies_in_line(w, house, t),
+            counts,
         )
 }
 
@@ -1445,6 +1485,16 @@ pub fn infiltrated_with(w: &mut World, house: HouseId, b: ObjectId, exclusions: 
 /// an item in its line is refused. `copies`: the type's copies in the line
 /// (item and queue).
 pub fn queue_refused(w: &World, house: HouseId, t: TypeRef, copies: i32) -> bool {
+    queue_refused_in(w, house, t, copies, None)
+}
+
+fn queue_refused_in(
+    w: &World,
+    house: HouseId,
+    t: TypeRef,
+    copies: i32,
+    counts: Option<&Presence>,
+) -> bool {
     let Some(f) = tt(w, t) else { return true };
     let q = w.rules().quirks;
     let l = f.limit;
@@ -1461,7 +1511,8 @@ pub fn queue_refused(w: &World, house: HouseId, t: TypeRef, copies: i32) -> bool
             let item = !q.queue_limit_counts_item_twice && in_production(w, house, t);
             // spec: S-0407 F3 (L > 0: refused when O + Q ≥ L)
             // spec: S-0407 F3 (signed 32-bit sums, wrapping modulo 2³², S-0205 claim 1)
-            owned_count(w, house, t).wrapping_add(copies.wrapping_sub(i32::from(item))) >= l
+            owned_count_in(w, house, t, counts).wrapping_add(copies.wrapping_sub(i32::from(item)))
+                >= l
         } else {
             // spec: S-0407 F3 (L ≤ 0: refused when L = −2³¹ or E + Q ≥ −L, the sum wrapping)
             l == i32::MIN || ever_built(w, house, t).wrapping_add(copies) >= -l
@@ -1471,7 +1522,7 @@ pub fn queue_refused(w: &World, house: HouseId, t: TypeRef, copies: i32) -> bool
         let r = &w.rules().econ.tech;
         // spec: S-0407 F3 and S-0501 F12 (D and T: exact non-negative integer count arithmetic, no wrapping)
         let count = |pt: TypeRef| {
-            i64::from(present_count(w, house, pt).max(0))
+            i64::from(present_count_in(w, house, pt, counts).max(0))
                 + i64::from(crate::econ::production::copies_in_line(w, house, pt).max(0))
         };
         // spec: S-0407 claim 16 (D: present pad aircraft plus their copies in the aircraft line)
