@@ -159,11 +159,16 @@ pub async fn run_job(job: Job) -> Done {
             if let Ok(s) = &r {
                 let set = local_voice_set(&s.play.game.world, s.play.local);
                 // spec: S-0701 claim 34 (each announcement a separate file, opened through the file lookup, never from the bank)
-                for name in speech.files(set) {
-                    if let Some(f) = glasnost_convert::inputs::read(&vfs, &name).await {
-                        voices.add_file_bytes(&name, &f.bytes);
+                let files = speech.files(set).into_iter().filter_map(|name| {
+                    let file = vfs.resolve(&name)?;
+                    Some((name, file))
+                });
+                vfs.visit_resolved(files, |name, result| {
+                    if let Ok(bytes) = result {
+                        voices.add_file_bytes(&name, &bytes);
                     }
-                }
+                })
+                .await;
             }
             Done::Started(vfs, Box::new(r), voices)
         }
