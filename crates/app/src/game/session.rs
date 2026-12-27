@@ -9,8 +9,10 @@
 //! borrows it by swapping it in for each call that
 //! reads it ([`Session::with_live`]).
 
-use glasnost_rules::layers::Layers;
+use std::cell::RefCell;
 use std::collections::BTreeMap;
+
+use glasnost_rules::layers::Layers;
 
 use glasnost_ai::game::Game;
 use glasnost_convert::kinds::Kind;
@@ -79,9 +81,9 @@ const ALT_ICON_SPRITES: u32 = 6000;
 /// by it too.
 pub use glasnost_net::start::content_hash;
 
-/// A scene stamp never handed out before in this process (design: render
-/// (#112); our own bookkeeping, not game state).
-fn next_stamp() -> u64 {
+/// A unique presentation stamp for a scene (#112) or a cached input.
+/// These stay on the client and are never part of game state.
+pub(super) fn next_stamp() -> u64 {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
@@ -173,10 +175,40 @@ impl Shadow {
     }
 }
 
-/// A game on a loaded map.
-pub struct Session {
+/// Inputs supplied at load time. Mutable access through [`Session`]
+/// invalidates cached names, countdowns and control-group digits.
+pub struct SessionResources {
     /// The map, its scene inputs and the live drawing state.
     pub loaded: Loaded,
+    /// The install's string table (S-0004 claim 17, S-0015), if available.
+    pub strings: Option<strings::StringTable>,
+    /// Each house's display colour by house index (the radar colours,
+    /// S-0410 claim 8), for the psychic sensor's intent-line end squares.
+    pub(crate) house_colours: Vec<[u8; 3]>,
+}
+
+impl std::ops::Deref for Session {
+    type Target = SessionResources;
+
+    fn deref(&self) -> &Self::Target {
+        &self.resources
+    }
+}
+
+impl std::ops::DerefMut for Session {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.name_cache.get_mut().rules = None;
+        *self.countdown_cache.get_mut() = None;
+        // Live::set_group_digits can change the digits without changing the bodies.
+        self.last_digits_key = None;
+        &mut self.resources
+    }
+}
+
+/// A game on a loaded map. Borrow its [`SessionResources`] through the
+/// session or take ownership with [`Session::into_resources`].
+pub struct Session {
+    resources: SessionResources,
     /// The scene (the live objects redrawn into it after every tick),
     /// read through [`Session::scene`] and changed only through
     /// [`Session::scene_mut`] and [`Session::with_live`].
@@ -272,9 +304,10 @@ pub struct Session {
     /// [`Session::begin_frame`] to [`Session::end_frame`]: each point's cell
     /// and object (with the view centre and battlefield area they were made
     /// for), made once and handed to the marks, the cursor, the tip and the
-    /// drawing. `None` outside a frame, where every pick is made afresh.
+    /// drawing. Empty outside a frame, where every pick is made afresh.
     // design: render (#120)
-    picks: Option<Vec<(Pick, Picked)>>,
+    picks: Vec<(Pick, Picked)>,
+    picking_frame: bool,
     /// Candidate geometry can outlive a frame. A body redraw drops it,
     /// while a status-only redraw keeps it (design: perf #555).
     pick_candidates: Option<PickCandidates>,
@@ -309,10 +342,6 @@ pub struct Session {
     /// The player's tooltip option (S-0111 claim 20), as the client's
     /// settings give it.
     pub tool_tips: bool,
-    /// The string table (S-0004 claim 17, S-0015): the install's
-    /// `ra2md.csf`, read once when the program starts and handed to each
-    /// game by the client; none in a game started without an install.
-    pub strings: Option<strings::StringTable>,
     /// The view's centre at the last name-tip update, to tell a moving view
     /// (S-0111 claim 20).
     tip_centre: (i32, i32),
@@ -354,6 +383,33 @@ pub struct Session {
     animator: cursor::Animator,
     /// The cursor frame drawn this frame and its hot spot.
     cursor_shown: Option<(u16, (i32, i32))>,
+    /// Active multi-frame cursor animation tracking `(last_frame, step_clock)`
+    /// for scheduling the next 64 ms advance without spinning idle frames.
+    cursor_anim: Option<(u16, i64)>,
+    /// Rows change with the world and with the install's names and colours.
+    /// Both drawing and the timer read the same grant-ordered rows.
+    countdown_cache: RefCell<Option<CountdownCache>>,
+    /// Real-time second (`clock_ms.div_euclid(1000)`) of the last drawn frame
+    /// that rendered a blinking `s == 0` superweapon countdown (S-0512 claim 18).
+    last_countdown_sec: Option<i64>,
+    /// Real-time dash step (`clock_ms.div_euclid(DASH_MS)`) of the last drawn
+    /// frame that rendered animated rally or psychic-intent dashes (S-0610 claim 11).
+    last_dash_step: Option<i64>,
+    /// Tooltip wait deadline (`moved_at + WAIT_MS`) mirrored from `pointer_at`
+    /// for demand-driven wakeups (cross-checked against `name_tip.due`).
+    tip_wait_until: Option<i64>,
+    /// Monotonic revision bumped whenever `register_art` re-registers icons.
+    art_rev: u64,
+    /// Pre-resolved per-type raw names, UTF-16/UTF-8 display names, and import
+    /// flags for O(1) lookup across HUD, watch, countdowns, and tips.
+    name_cache: RefCell<NameCache>,
+    /// Cached simulation-derived `HudModel` reused across frames between ticks.
+    hud_cache: RefCell<Option<HudModelCache>>,
+    /// Cached psychic sensor `intent_lines` between ticks (live dash `phase`
+    /// is always evaluated per frame).
+    intent_cache: RefCell<Option<IntentCache>>,
+    /// Key of the last `group_digits` map handed to `Live::set_group_digits`.
+    last_digits_key: Option<GroupDigitsKey>,
     /// Whether this frame hides the cursor, the system pointer included
     /// (an order block, S-0214 claim 35 (e)).
     cursor_hidden: bool,
@@ -369,9 +425,6 @@ pub struct Session {
     /// The interface's real-time clock, milliseconds (S-0214 claim 22: not
     /// simulation ticks).
     pub clock_ms: i64,
-    /// Each house's display colour by house index (the radar colours,
-    /// S-0410 claim 8), for the psychic sensor's intent-line end squares.
-    pub(crate) house_colours: Vec<[u8; 3]>,
     /// The last drawn sidebar's targets, in the interface's logical pixels.
     targets: Targets<HudHit>,
     pause_targets: Targets<PauseHit>,
@@ -404,11 +457,19 @@ pub struct Session {
 }
 
 /// Camera, actual battlefield area (including sidebar scaling) and
-/// live body drawing. A session can replace or remove the latter (#555).
-type PickView = ((i32, i32), Rect, Option<u64>);
+/// live body drawing and local player. A session can replace or remove
+/// the live drawing (#555).
+type PickView = ((i32, i32), Rect, Option<u64>, Option<HouseId>);
 
-/// One point in the frame and the view it was picked in (#120).
-type Pick = (Point, PickView);
+/// One lookup in a drawn frame (#120). Even between ticks, the current
+/// world and observer's sight must agree before a hit can be reused.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Pick {
+    pixel: Point,
+    view: PickView,
+    world_rev: u64,
+    sight_rev: u64,
+}
 
 /// What a pointer pick found: the cell and the object under the point.
 type Picked = (CellXY, Option<ObjectId>);
@@ -428,22 +489,249 @@ struct PickBody {
 }
 
 fn pick_bodies(w: &glasnost_sim::world::World) -> impl Iterator<Item = PickBody> {
-    w.objects.values().map(|o| PickBody {
-        id: o.id,
-        pos: o.pos,
-        kind: o.kind,
-        ty: o.type_index,
-        on_map: o.on_map,
-        form: o.econ.deploy.form,
-    })
+    // spec: S-0214 claim 24 (terrain objects are never screen candidates)
+    w.objects
+        .values()
+        .filter(|o| o.kind != SimKind::Terrain)
+        .map(|o| PickBody {
+            id: o.id,
+            pos: o.pos,
+            kind: o.kind,
+            ty: o.type_index,
+            on_map: o.on_map,
+            form: o.econ.deploy.form,
+        })
 }
 
 struct PickCandidates {
-    view: PickView,
+    last: Pick,
+    hit: Picked,
     tick: i32,
     rules: std::sync::Arc<glasnost_sim::rules::SimRules>,
     bodies: Vec<PickBody>,
     points: Vec<(ObjectId, Point)>,
+}
+
+/// Pre-resolved entry for one rules type: raw ID, import index, `UIName` label,
+/// resolved UTF-16 and UTF-8 display names, and tooltip-related import flags.
+struct CachedType {
+    raw: String,
+    import_idx: Option<usize>,
+    display_u16: Vec<u16>,
+    display_utf8: String,
+    invisible: bool,
+    invisible_in_game: bool,
+    has_turret_tooltips: bool,
+    use_own_name: bool,
+}
+
+#[derive(Default)]
+struct NameCache {
+    rules: Option<std::sync::Arc<glasnost_sim::rules::SimRules>>,
+    strings_rev: u64,
+    buildings: Vec<CachedType>,
+    infantry: Vec<CachedType>,
+    vehicles: Vec<CachedType>,
+    aircraft: Vec<CachedType>,
+    terrain: Vec<CachedType>,
+    superweapons: Vec<CachedType>,
+    tiberiums: Vec<CachedType>,
+    overlays: Vec<CachedType>,
+}
+
+impl NameCache {
+    fn kind_index(
+        import: &glasnost_convert::Import,
+        kind: Kind,
+    ) -> std::collections::HashMap<Vec<u8>, usize> {
+        let mut map = std::collections::HashMap::new();
+        if let Some(recs) = import.outcome.registries.get(&kind) {
+            map.reserve(recs.len());
+            for (i, rec) in recs.iter().enumerate() {
+                // spec: S-0003 claim 14 (ASCII case folding of A to Z only; first match wins, matching build::find_type)
+                map.entry(rec.name.to_ascii_lowercase()).or_insert(i);
+            }
+        }
+        map
+    }
+
+    fn build_entry(
+        import: &glasnost_convert::Import,
+        kind: Kind,
+        index: &std::collections::HashMap<Vec<u8>, usize>,
+        raw: String,
+        strings: Option<&strings::StringTable>,
+    ) -> CachedType {
+        let mut key = live::name_bytes(&raw);
+        key.make_ascii_lowercase();
+        let import_idx = index.get(&key).copied();
+        let (ui_label, invisible, invisible_in_game, has_turret_tooltips, use_own_name) =
+            match import_idx {
+                Some(i) => {
+                    // spec: S-0004 claim 17 and S-0111 Import mapping (UIName: the display-name label, as layered)
+                    let ui_label = strings::label(build::rule(import, kind, i, b"UIName"));
+                    let flag = |k: &[u8]| build::rule_bool(import, kind, i, k, false);
+                    // spec: S-0111 claim 21 and Import mapping (nothing for a type with the invisible flag: Invisible, absent no; a building type whose InvisibleInGame is yes also gets it)
+                    let invisible = flag(b"Invisible");
+                    let invisible_in_game = kind == Kind::Buildings && flag(b"InvisibleInGame");
+                    // spec: S-0111 Import mapping (HasTurretTooltips: the turret-tip flag, absent no) and claim 22 (any other turret-tip vehicle: claim 23)
+                    let has_turret_tooltips = kind == Kind::Vehicles && flag(b"HasTurretTooltips");
+                    // spec: S-0111 Import mapping (UseOwnName: the own-name flag, absent no)
+                    let use_own_name = kind == Kind::Infantry && flag(b"UseOwnName");
+                    (
+                        ui_label,
+                        invisible,
+                        invisible_in_game,
+                        has_turret_tooltips,
+                        use_own_name,
+                    )
+                }
+                // spec: S-0004 claim 17 (a type that never had a label has an empty display name)
+                None => (None, false, false, false, false),
+            };
+        let display_u16 = strings::resolve(strings, ui_label, &raw);
+        let display_utf8 = String::from_utf16_lossy(&display_u16);
+        CachedType {
+            raw,
+            import_idx,
+            display_u16,
+            display_utf8,
+            invisible,
+            invisible_in_game,
+            has_turret_tooltips,
+            use_own_name,
+        }
+    }
+
+    fn build_list<'a>(
+        import: &glasnost_convert::Import,
+        kind: Kind,
+        names: impl Iterator<Item = &'a str>,
+        strings: Option<&strings::StringTable>,
+    ) -> Vec<CachedType> {
+        let index = Self::kind_index(import, kind);
+        names
+            .map(|name| Self::build_entry(import, kind, &index, name.to_owned(), strings))
+            .collect()
+    }
+
+    fn ensure(
+        &mut self,
+        rules: &std::sync::Arc<glasnost_sim::rules::SimRules>,
+        import: &glasnost_convert::Import,
+        strings: Option<&strings::StringTable>,
+    ) {
+        let rules_match = self
+            .rules
+            .as_ref()
+            .is_some_and(|r| std::sync::Arc::ptr_eq(r, rules));
+        if !rules_match {
+            self.rules = Some(rules.clone());
+            self.strings_rev = self.strings_rev.wrapping_add(1);
+            self.buildings = Self::build_list(
+                import,
+                Kind::Buildings,
+                rules.buildings.iter().map(|b| b.name.as_str()),
+                strings,
+            );
+            self.infantry = Self::build_list(
+                import,
+                Kind::Infantry,
+                rules.infantry.iter().map(|u| u.name.as_str()),
+                strings,
+            );
+            self.vehicles = Self::build_list(
+                import,
+                Kind::Vehicles,
+                rules.vehicles.iter().map(|u| u.name.as_str()),
+                strings,
+            );
+            self.aircraft = Self::build_list(
+                import,
+                Kind::Aircraft,
+                rules.aircraft.iter().map(|u| u.name.as_str()),
+                strings,
+            );
+            self.terrain = Self::build_list(
+                import,
+                Kind::TerrainObjects,
+                rules.terrain.iter().map(|t| t.name.as_str()),
+                strings,
+            );
+            self.superweapons = Self::build_list(
+                import,
+                Kind::Superweapons,
+                rules.superweapons.types.iter().map(|t| t.name.as_str()),
+                strings,
+            );
+            self.tiberiums = Self::build_list(
+                import,
+                Kind::Tiberiums,
+                rules
+                    .econ
+                    .resource
+                    .tiberiums
+                    .iter()
+                    .map(|t| t.name.as_str()),
+                strings,
+            );
+            self.overlays = Self::build_list(
+                import,
+                Kind::Overlays,
+                rules.overlays.iter().map(|o| o.name.as_str()),
+                strings,
+            );
+        }
+    }
+
+    fn sim_entry(&self, kind: SimKind, index: u32) -> Option<&CachedType> {
+        let list = match kind {
+            SimKind::Building => &self.buildings,
+            SimKind::Infantry => &self.infantry,
+            SimKind::Vehicle => &self.vehicles,
+            SimKind::Aircraft => &self.aircraft,
+            SimKind::Terrain => &self.terrain,
+        };
+        list.get(index as usize)
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct HudCacheKey {
+    tick: i32,
+    world_rev: u64,
+    art_rev: u64,
+    local: Option<HouseId>,
+    tab: usize,
+    scroll: usize,
+    credits: i32,
+    flash: [Option<i32>; hud::TABS],
+    tool: Tool,
+}
+
+struct HudModelCache {
+    key: HudCacheKey,
+    model: hud::HudModel,
+}
+
+struct CountdownCache {
+    world_rev: u64,
+    rows: Vec<hud::CountdownRow>,
+    blinks: bool,
+}
+
+struct IntentCache {
+    viewer: Option<HouseId>,
+    world_rev: u64,
+    lines: Vec<glasnost_sim::psychic::IntentLine>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct GroupDigitsKey {
+    live_stamp: u64,
+    local: Option<HouseId>,
+    groups_rev: u64,
+    world_rev: u64,
 }
 
 /// Host-clock times of one step's parts, in milliseconds, for the
@@ -724,7 +1012,12 @@ impl Session {
         // design: render (#482): a radar made for a game that has run no tick has seen all of its history
         let radar_seen = (glasnost_sim::tick::ticks_run(&game.world) == 0).then_some(0);
         let mut s = Self {
-            loaded,
+            // spec: S-0015 (install::prepare reads the table once, the client attaches it at start)
+            resources: SessionResources {
+                loaded,
+                strings: None,
+                house_colours,
+            },
             scene,
             scene_stamp: next_stamp(),
             play: Play::new(game, local),
@@ -761,7 +1054,8 @@ impl Session {
             sidebar_art: None,
             buttons: hud::ButtonArt::default(),
             pointer: None,
-            picks: None,
+            picks: Vec::new(),
+            picking_frame: false,
             pick_candidates: None,
             #[cfg(test)]
             pick_work: (0, 0),
@@ -773,8 +1067,6 @@ impl Session {
             focus_tip: None,
             // spec: S-0111 claim 20 and Import mapping (the tooltip option is on unless the player's settings turn it off)
             tool_tips: true,
-            // spec: S-0015 State and ordering (the table is read once, at start-up, by the install: `install::prepare`; the client hands it to the game)
-            strings: None,
             tip_centre: (0, 0),
             scroll_moved: false,
             tip_rows: [None; 2],
@@ -791,13 +1083,22 @@ impl Session {
             status_row: None,
             animator: cursor::Animator::default(),
             cursor_shown: None,
+            cursor_anim: None,
+            countdown_cache: RefCell::new(None),
+            last_countdown_sec: None,
+            last_dash_step: None,
+            tip_wait_until: None,
+            art_rev: 0,
+            name_cache: RefCell::new(NameCache::default()),
+            hud_cache: RefCell::new(None),
+            intent_cache: RefCell::new(None),
+            last_digits_key: None,
             cursor_hidden: false,
             mods: Modifiers::default(),
             type_select: TypeSelect::default(),
             route: RouteMode::default(),
             last_group: None,
             clock_ms: 0,
-            house_colours,
             targets: Targets::new(),
             pause_targets: Targets::new(),
             ui: Scale::one((1024, 768)),
@@ -836,6 +1137,13 @@ impl Session {
         Ok(s)
     }
 
+    /// Consumes the session, so e.g. `session.into_resources().loaded`
+    /// moves out the loaded map as held by the session. The canonical
+    /// world and scene belong to the game and session and are dropped.
+    pub fn into_resources(self) -> SessionResources {
+        self.resources
+    }
+
     /// The scene the battlefield is drawn from.
     pub fn scene(&self) -> &Scene {
         &self.scene
@@ -865,6 +1173,8 @@ impl Session {
     ) -> Option<R> {
         // design: render (#120)
         self.forget_picks();
+        // The public callback may also edit the canonical world through Live.
+        self.play.game.invalidate();
         self.with_live_kept(f)
     }
 
@@ -878,18 +1188,41 @@ impl Session {
         let scene = &mut self.scene;
         let stamp = &mut self.scene_stamp;
         let route = self.route.held;
-        Self::live_parts(&mut self.loaded, &mut self.play, view, |live, inputs| {
-            *stamp = next_stamp();
-            // spec: S-0519 claim 27 (no strike line while the local player is in route mode, S-0213 claim 16)
-            live.route_mode = route;
-            f(live, inputs, scene)
-        })
+        Self::live_parts(
+            &mut self.resources.loaded,
+            &mut self.play,
+            view,
+            |live, inputs| {
+                *stamp = next_stamp();
+                // spec: S-0519 claim 27 (no strike line while the local player is in route mode, S-0213 claim 16)
+                live.route_mode = route;
+                f(live, inputs, scene)
+            },
+        )
     }
 
     /// [`Session::with_live`] for work that leaves the scene as it is.
     fn live_only<R>(&mut self, f: impl FnOnce(&mut Live, &Inputs) -> R) -> Option<R> {
         let view = self.view();
-        Self::live_parts(&mut self.loaded, &mut self.play, view, f)
+        Self::live_parts(&mut self.resources.loaded, &mut self.play, view, f)
+    }
+
+    /// Calls `f` with the live drawing state of `loaded` holding `world`,
+    /// for the battlefield view `view`.
+    fn live_world<R>(
+        loaded: &mut Loaded,
+        world: &mut glasnost_sim::world::World,
+        view: View,
+        f: impl FnOnce(&mut Live, &Inputs) -> R,
+    ) -> Option<R> {
+        let (inputs, live) = loaded.split();
+        let live = live?;
+        // spec: S-0316 claim 5 (the bolts' view test is on the battlefield view as drawn)
+        live.battlefield = Some((view.origin, view.size));
+        std::mem::swap(&mut live.world, world);
+        let r = f(live, &inputs);
+        std::mem::swap(&mut live.world, world);
+        Some(r)
     }
 
     /// Calls `f` with the live drawing state of `loaded` holding `play`'s
@@ -900,14 +1233,7 @@ impl Session {
         view: View,
         f: impl FnOnce(&mut Live, &Inputs) -> R,
     ) -> Option<R> {
-        let (inputs, live) = loaded.split();
-        let live = live?;
-        // spec: S-0316 claim 5 (the bolts' view test is on the battlefield view as drawn)
-        live.battlefield = Some((view.origin, view.size));
-        std::mem::swap(&mut live.world, &mut play.game.world);
-        let r = f(live, &inputs);
-        std::mem::swap(&mut live.world, &mut play.game.world);
-        Some(r)
+        Self::live_world(loaded, play.game.drawing_world(), view, f)
     }
 
     /// Hands the click's move-target markers to the live drawing state
@@ -928,7 +1254,7 @@ impl Session {
     /// Puts `game` in place of the game (a rejoining peer's game as a live
     /// peer sent it, M9 N5) and brings the drawing and the radar up to it.
     pub fn replace_game(&mut self, game: Game) {
-        let old = std::mem::replace(&mut self.play.game, game);
+        let old = self.play.game.replace(game);
         // The radar saw every tick of the game replaced.
         let whole = self.radar_seen == Some(glasnost_sim::tick::ticks_run(&old.world));
         let arrivals = self.radar.as_ref().map(|r| r.arrivals().clone());
@@ -1111,8 +1437,7 @@ impl Session {
     }
 
     /// Whether a tick's frame was put off and waits for
-    /// [`Session::draw_owed_frame`] (tests).
-    #[cfg(test)]
+    /// [`Session::draw_owed_frame`].
     pub(crate) fn frame_owed(&self) -> bool {
         self.frame_owed
     }
@@ -1227,19 +1552,53 @@ impl Session {
         (r.x, r.y)
     }
 
-    /// The superweapon countdown rows every player sees (S-0512 claim 18),
-    /// in grant order, with each house's colour.
-    pub fn countdown_rows(&self) -> Vec<hud::CountdownRow> {
-        let w = &self.play.game.world;
-        let types = &w.rules().superweapons.types;
+    /// Attaches the install's string table (S-0015) and eagerly populates the
+    /// pre-resolved display-name cache.
+    pub fn set_strings(&mut self, strings: Option<strings::StringTable>) {
+        self.strings = strings;
+        self.ensure_name_cache();
+    }
+
+    fn ensure_name_cache(&self) -> u64 {
+        let mut cache = self.name_cache.borrow_mut();
+        let rules = self
+            .play
+            .game
+            .world
+            .rules
+            .as_ref()
+            .expect("world has rules");
+        cache.ensure(rules, &self.loaded.import, self.strings.as_ref());
+        cache.strings_rev
+    }
+
+    /// Looks up a watch display name assuming [`Self::ensure_name_cache`] has
+    /// already been called for the current operation.
+    pub(super) fn cached_watch_name_ready(&self, t: TypeRef) -> String {
+        let cache = self.name_cache.borrow();
+        let Some(e) = cache.sim_entry(t.kind, t.index) else {
+            return String::new();
+        };
+        if e.display_utf8.is_empty() {
+            e.raw.clone()
+        } else {
+            e.display_utf8.clone()
+        }
+    }
+
+    fn format_countdown_rows(
+        &self,
+        rows: Vec<glasnost_sim::superweapons::charge::Row>,
+    ) -> Vec<hud::CountdownRow> {
+        let cache = self.name_cache.borrow();
         // spec: S-0512 claim 18 (every granted record with the countdown flag of a house that is not passive, seen by every player whatever the house and the alliances, in grant order)
-        glasnost_sim::superweapons::charge::countdown_rows(w)
-            .into_iter()
+        rows.into_iter()
             .map(|r| hud::CountdownRow {
                 // spec: S-0512 claim 18 and Import mapping (the row's display name: the type's UIName label as the string table resolves it), S-0004 claim 17 (a type with no label: an empty name)
-                name: types.get(r.sw as usize).map_or_else(String::new, |t| {
-                    String::from_utf16_lossy(&self.display_name(Kind::Superweapons, &t.name))
-                }),
+                name: cache
+                    .superweapons
+                    .get(r.sw as usize)
+                    .map_or_else(String::new, |e| e.display_utf8.clone()),
                 // spec: S-0512 claim 18 (the name in its house's colour)
                 colour: self
                     .house_colours
@@ -1249,6 +1608,36 @@ impl Session {
                 seconds: r.seconds,
             })
             .collect()
+    }
+
+    /// The superweapon countdown rows every player sees (S-0512 claim 18),
+    /// in grant order, with each house's colour.
+    pub fn countdown_rows(&self) -> Vec<hud::CountdownRow> {
+        self.countdowns().rows.clone()
+    }
+
+    fn countdowns(&self) -> std::cell::Ref<'_, CountdownCache> {
+        let world_rev = self.play.game.revision();
+        let mut slot = self.countdown_cache.borrow_mut();
+        if slot.as_ref().is_none_or(|c| c.world_rev != world_rev) {
+            let raw = glasnost_sim::superweapons::charge::countdown_rows(self.play.world());
+            let blinks = raw.iter().any(|r| r.seconds <= 0);
+            let rows = if raw.is_empty() {
+                Vec::new()
+            } else {
+                self.ensure_name_cache();
+                self.format_countdown_rows(raw)
+            };
+            *slot = Some(CountdownCache {
+                world_rev,
+                rows,
+                blinks,
+            });
+        }
+        drop(slot);
+        std::cell::Ref::map(self.countdown_cache.borrow(), |c| {
+            c.as_ref().expect("countdown rows populated")
+        })
     }
 
     /// The battlefield view's outline on the radar map (S-0410 claim 11),
@@ -1671,31 +2060,38 @@ impl Session {
     }
 
     /// Computes the active touch aiming banner `(item_name, valid_opt)`.
-    fn aim_banner_info(&self) -> Option<(String, Option<bool>)> {
+    fn aim_banner_info(&self, ensured_names: &mut Option<u64>) -> Option<(String, Option<bool>)> {
         if !self.compact.touch_ui || !self.tool_aims() {
             return None;
         }
         let cell = self.aim?;
+        ensured_names.get_or_insert_with(|| self.ensure_name_cache());
+        let cache = self.name_cache.borrow();
         match self.play.tool {
             Tool::Place(ty) => {
-                let raw = live::type_name(self.play.game.world.rules(), ty.kind, ty.index);
-                let disp = String::from_utf16_lossy(&self.display_name(Kind::Buildings, &raw));
-                let label = if disp.is_empty() { raw } else { disp };
+                let label = cache
+                    .sim_entry(ty.kind, ty.index)
+                    .map_or_else(String::new, |e| {
+                        if e.display_utf8.is_empty() {
+                            e.raw.clone()
+                        } else {
+                            e.display_utf8.clone()
+                        }
+                    });
                 let valid = self.play.preview(cell).map(|(_, ok)| ok).unwrap_or(false);
                 Some((label, Some(valid)))
             }
             Tool::Superweapon { sw, .. } => {
-                let raw = self
-                    .play
-                    .game
-                    .world
-                    .rules()
-                    .superweapons
-                    .types
-                    .get(sw as usize)
-                    .map_or_else(|| "Superweapon".to_owned(), |t| t.name.clone());
-                let disp = String::from_utf16_lossy(&self.display_name(Kind::Superweapons, &raw));
-                let label = if disp.is_empty() { raw } else { disp };
+                let label = cache.superweapons.get(sw as usize).map_or_else(
+                    || "Superweapon".to_owned(),
+                    |e| {
+                        if e.display_utf8.is_empty() {
+                            e.raw.clone()
+                        } else {
+                            e.display_utf8.clone()
+                        }
+                    },
+                );
                 Some((label, None))
             }
             _ => None,
@@ -1918,20 +2314,151 @@ impl Session {
 
     /// How many times the radar picture changed without a tick: a select
     /// group press started flashes (S-0410 claim 16) or a game was put in
-    /// place. With the tick number it says when the picture may differ from
-    /// the one last made (design: render (#523)).
+    /// place. Together with the tick and `Session::watch_radar_revision`,
+    /// it says when the picture may differ (design: render (#523)).
     pub fn radar_changes(&self) -> u64 {
         self.radar_changes
     }
 
+    /// A watch picture also reflects same-tick world and perspective edits.
+    pub(super) fn watch_radar_revision(&self) -> Option<(u64, u64)> {
+        self.play
+            .watching()
+            .then(|| (self.play.game.revision(), self.observer.sight_rev))
+    }
+
     /// The radar image (S-0410), RGBA of `hud::RADAR`.
     pub fn radar_rgba(&self) -> Option<Vec<u8>> {
-        let r = self.radar.as_ref()?;
+        let mut out = Vec::new();
+        self.radar_rgba_into(&mut out).then_some(out)
+    }
+
+    /// Writes [`Session::radar_rgba`] into `out`, reusing its allocation;
+    /// returns `false` when no radar is available.
+    pub(crate) fn radar_rgba_into(&self, out: &mut Vec<u8>) -> bool {
+        let Some(r) = self.radar.as_ref() else {
+            return false;
+        };
         let w = &self.play.game.world;
-        Some(match &self.observer.sight {
-            Some(s) => r.watch_rgba(w, s),
-            None => r.rgba(w, self.play.local),
+        match &self.observer.sight {
+            Some(s) => r.watch_rgba_into(w, s, self.watch_radar_revision(), out),
+            None => r.rgba_into(w, self.play.local, out),
+        }
+        true
+    }
+
+    fn watch_selected_key(&self, strings_rev: u64) -> Option<observer::SelectedKey> {
+        let w = &self.play.game.world;
+        let &id = self.play.selection.first()?;
+        let visible = self
+            .observer
+            .sight
+            .as_ref()
+            .is_none_or(|s| s.inspect(w, id));
+        let o = w.obj(id)?;
+        Some(observer::SelectedKey {
+            id,
+            visible,
+            health: o.health,
+            strength: glasnost_sim::combat::damage::strength(w, id),
+            owner: o.owner,
+            kind: o.kind,
+            type_index: o.type_index,
+            strings_rev,
         })
+    }
+
+    fn build_watch_selected(&self, key: Option<observer::SelectedKey>) -> Vec<String> {
+        let Some(k) = key.filter(|k| k.visible) else {
+            return Vec::new();
+        };
+        let w = &self.play.game.world;
+        let owner = k
+            .owner
+            .and_then(|h| w.houses.get(usize::from(h.0)))
+            .map_or_else(|| "No owner".to_string(), |h| h.name.clone());
+        vec![
+            self.watch_name(TypeRef {
+                kind: k.kind,
+                index: k.type_index,
+            }),
+            owner,
+            format!("Health {} / {}", k.health, k.strength),
+        ]
+    }
+
+    fn refresh_watch_cache_ensured(&self, strings_rev: u64) {
+        let w = &self.play.game.world;
+        let marker = self.watch_marker();
+        let key = observer::WatchCacheKey {
+            tick: w.tick,
+            ticks_run: ticks_run(w),
+            house: self.observer.house,
+            vision: self.observer.vision,
+            sight_rev: self.observer.sight_rev,
+            world_rev: self.play.game.revision(),
+            strings_rev,
+            radar_present: self.radar.is_some(),
+            marker,
+        };
+        let selected_key = self.watch_selected_key(strings_rev);
+        let zoom = self.zoom_panel();
+        let view_box = self.radar_view_box();
+
+        let mut slot = self.observer.watch_cache.borrow_mut();
+        if let Some(cache) = slot.as_mut()
+            && cache.key == key
+        {
+            cache.model.zoom = zoom;
+            cache.model.view_box = view_box;
+            if let Some(profile) = cache.model.profile.as_mut() {
+                profile.following = self.observer.following;
+                profile.page = self.observer.page;
+            }
+            if cache.selected_key != selected_key {
+                cache.model.selected = self.build_watch_selected(selected_key);
+                cache.selected_key = selected_key;
+            }
+            return;
+        }
+        drop(slot);
+
+        let colours = &self.house_colours;
+        let (houses, units) = watch::roster(
+            w,
+            self.observer.house,
+            |h| colours.get(usize::from(h.0)).copied().unwrap_or([255; 3]),
+            |h| self.observer.activity.current(h).map(|c| c.label),
+        );
+        let model = watch::WatchModel {
+            zoom,
+            // spec: S-0201 F1 (900 ticks per game minute, at any speed)
+            seconds: key.ticks_run / glasnost_sim::deathmatch::SECOND,
+            profile: self.watch_profile(units, marker),
+            houses,
+            view_box,
+            selected: self.build_watch_selected(selected_key),
+        };
+        *self.observer.watch_cache.borrow_mut() = Some(observer::WatchCache {
+            key,
+            selected_key,
+            model,
+        });
+    }
+
+    fn with_watch_model_ensured<R>(
+        &self,
+        strings_rev: u64,
+        f: impl FnOnce(&watch::WatchModel) -> R,
+    ) -> R {
+        self.refresh_watch_cache_ensured(strings_rev);
+        let slot = self.observer.watch_cache.borrow();
+        f(&slot.as_ref().expect("watch cache populated").model)
+    }
+
+    fn with_watch_model<R>(&self, f: impl FnOnce(&watch::WatchModel) -> R) -> R {
+        let strings_rev = self.ensure_name_cache();
+        self.with_watch_model_ensured(strings_rev, f)
     }
 
     /// The watch panel's model of a watch game ([`watch::view`]): each
@@ -1942,53 +2469,7 @@ impl Session {
     /// original): the selected object's lines are its type's name, its
     /// owner's name and its health against its strength.
     pub fn watch_model(&self) -> watch::WatchModel {
-        let w = &self.play.game.world;
-        let colours = &self.house_colours;
-        let (houses, units) = watch::roster(
-            w,
-            self.observer.house,
-            |h| colours.get(usize::from(h.0)).copied().unwrap_or([255; 3]),
-            |h| self.observer.activity.current(h).map(|c| c.label),
-        );
-        let selected = self
-            .play
-            .selection
-            .first()
-            .filter(|&&id| {
-                self.observer
-                    .sight
-                    .as_ref()
-                    .is_none_or(|s| s.inspect(w, id))
-            })
-            .and_then(|&id| w.obj(id).map(|o| (id, o)))
-            .map(|(id, o)| {
-                let owner = o
-                    .owner
-                    .and_then(|h| w.houses.get(usize::from(h.0)))
-                    .map_or_else(|| "No owner".to_string(), |h| h.name.clone());
-                vec![
-                    self.watch_name(TypeRef {
-                        kind: o.kind,
-                        index: o.type_index,
-                    }),
-                    owner,
-                    format!(
-                        "Health {} / {}",
-                        o.health,
-                        glasnost_sim::combat::damage::strength(w, id)
-                    ),
-                ]
-            })
-            .unwrap_or_default();
-        watch::WatchModel {
-            zoom: self.zoom_panel(),
-            // spec: S-0201 F1 (900 ticks per game minute, at any speed)
-            seconds: ticks_run(w) / glasnost_sim::deathmatch::SECOND,
-            profile: self.watch_profile(units),
-            houses,
-            view_box: self.radar_view_box(),
-            selected,
-        }
+        self.with_watch_model(Clone::clone)
     }
 
     /// The icon frame read for type `t` (palette indices), for checks.
@@ -2008,6 +2489,7 @@ impl Session {
     /// they go too
     /// (design: render (#103)).
     pub fn register_art(&mut self, painter: &mut Painter) {
+        self.art_rev = self.art_rev.wrapping_add(1);
         self.cursor_row = None;
         self.status_row = None;
         self.tip_rows = [None; 2];
@@ -2058,22 +2540,22 @@ impl Session {
     pub fn begin_frame(&mut self) {
         // design: render (#138) (the frame shows the ticks whose frames were put off)
         self.draw_owed_frame();
-        self.picks = Some(Vec::new());
+        self.picks.clear();
+        self.picking_frame = true;
     }
 
     /// Ends the drawn frame's pointer picks: from here on every pick is
     /// made afresh.
     // design: render (#120)
     pub fn end_frame(&mut self) {
-        self.picks = None;
+        self.picks.clear();
+        self.picking_frame = false;
     }
 
     /// Drops the frame's pointer picks made so far, for a scene that may
     /// have changed.
     fn forget_picks(&mut self) {
-        if let Some(p) = self.picks.as_mut() {
-            p.clear();
-        }
+        self.picks.clear();
         self.pick_candidates = None;
     }
 
@@ -2087,18 +2569,21 @@ impl Session {
             self.centre,
             self.map_rect(),
             self.loaded.live.as_ref().map(Live::body_stamp),
+            // spec: S-0214 claim 20 (only a player has the 500-object cap)
+            self.play.local,
         );
-        let key = (p, view);
-        if let Some(&(_, hit)) = self
-            .picks
-            .as_ref()
-            .and_then(|v| v.iter().find(|(k, _)| *k == key))
-        {
+        let key = Pick {
+            pixel: p,
+            view,
+            world_rev: self.play.game.revision(),
+            sight_rev: self.observer.sight_rev,
+        };
+        if let Some(&(_, hit)) = self.picks.iter().find(|(k, _)| *k == key) {
             return hit;
         }
-        let hit = self.pick(p, view);
-        if let Some(v) = self.picks.as_mut() {
-            v.push((key, hit));
+        let hit = self.pick(key);
+        if self.picking_frame {
+            self.picks.push((key, hit));
         }
         hit
     }
@@ -2151,12 +2636,22 @@ impl Session {
         })
     }
 
-    /// [`Session::under`] made afresh.
-    fn pick(&mut self, p: Point, view: PickView) -> (CellXY, Option<ObjectId>) {
+    /// Look up the hit for this frame, including an unmoved pointer.
+    fn pick(&mut self, key: Pick) -> Picked {
         #[cfg(test)]
         {
             self.pick_work.0 += 1;
         }
+        // spec: S-0214 claim 35 (e). The frame's lookup may answer
+        // immediately only if *all* its inputs still agree. This includes
+        // direct occupancy, shroud, height and cloak edits (#555).
+        if self.picking_frame
+            && let Some(cache) = &self.pick_candidates
+            && cache.last == key
+        {
+            return cache.hit;
+        }
+        let p = key.pixel;
         let (qx, qy) = self.world_point(p);
         // spec: S-0101 F8 (the probe reads each cell's height level): the world's cells, whose levels change in play (a collapsed pier), not the map file's (#83)
         let cells = &self.play.game.world.cells.grid;
@@ -2185,34 +2680,44 @@ impl Session {
         let cell = CellXY::new(cell.0, cell.1);
         // spec: S-0214 claim 35 (the clicked object is found among the screen candidates of the frame on screen, each tested at one point; our engine does not use the pixel drawn at the pointer or S-0102's depth rules) and F7 (points relative to the battlefield view's top-left corner)
         let pointer = self.map_grid().at(p);
-        // design: perf (#555). Only reuse the geometry. Each frame
-        // checks the pointer against current occupancy, shroud and cloak.
+        // design: perf (#555). Without watch sight, a same-tick edit
+        // preserving geometry needs only fresh hit and occupancy tests.
+        // Watch sight filters bodies before projection, so revealing a
+        // unit can add a point even when no object moved.
         let w = &self.play.game.world;
-        if self.picks.is_some()
-            && let Some(kept) = &self.pick_candidates
-            && kept.view == view
+        if self.picking_frame
+            && let Some(kept) = self.pick_candidates.as_ref()
+            && kept.last.view == key.view
+            && kept.last.sight_rev == key.sight_rev
             && kept.tick == w.tick
             && std::ptr::eq(kept.rules.as_ref(), w.rules())
-            && kept.bodies.iter().copied().eq(pick_bodies(w))
+            && (kept.last.world_rev == key.world_rev
+                || (self.observer.sight.is_none()
+                    && kept.bodies.iter().copied().eq(pick_bodies(w))))
         {
-            return (cell, self.clicked_object(pointer, cell, &kept.points));
+            let hit = (cell, self.clicked_object(pointer, cell, &kept.points));
+            let kept = self.pick_candidates.as_mut().expect("checked above");
+            kept.last = key;
+            kept.hit = hit;
+            return hit;
         }
         #[cfg(test)]
         {
             self.pick_work.1 += 1;
         }
         let points = self.screen_candidates();
-        let found = self.clicked_object(pointer, cell, &points);
-        if self.picks.is_some() {
+        let hit = (cell, self.clicked_object(pointer, cell, &points));
+        if self.picking_frame {
             self.pick_candidates = Some(PickCandidates {
-                view,
+                last: key,
+                hit,
                 tick: w.tick,
                 rules: w.rules_arc(),
                 bodies: pick_bodies(w).collect(),
                 points,
             });
         }
-        (cell, found)
+        hit
     }
 
     /// The clicked object at `pointer` (relative to the battlefield view's
@@ -2304,6 +2809,7 @@ impl Session {
             // spec: S-0111 claim 20 (every pointer movement, of any distance, hides a showing tip and starts the wait again; the one exception over the build-icon slots) and S-0411 claim 20 (Over the slots, no wait)
             let on_slot = self.slot_at(p).is_some();
             self.name_tip.moved(self.clock_ms, on_slot);
+            self.tip_wait_until = Some(self.clock_ms + name_tip::WAIT_MS);
         }
         self.pointer = Some(p);
     }
@@ -3920,12 +4426,14 @@ impl Session {
             // spec: S-0214 r101 claim 35 (e) (the cursor becomes the ordinary arrow and is then hidden, and it stays the arrow while hidden: an animated image after the block is a change of kind from the arrow, claim 22, and a kept image is the arrow)
             self.animator
                 .frame(cursor::Choice::Show(cursor::Frames::ARROW), self.clock_ms);
+            self.cursor_anim = None;
             self.cursor_hidden = true;
             return;
         }
         if self.cursor_art.is_none() || self.paused {
             // spec: S-0214 claim 22 (the system pointer replaces the cursor: the next image is a change of kind; #85)
             self.animator.other(None);
+            self.cursor_anim = None;
             return;
         }
         let Some(art) = self.cursor_art.as_ref() else {
@@ -3983,11 +4491,21 @@ impl Session {
             let Some(choice) = choice else {
                 // spec: S-0214 claim 22 (the system pointer replaces the cursor; #85)
                 self.animator.other(None);
+                self.cursor_anim = None;
                 return;
             };
             let (frames, frame) = self.animator.frame(choice, self.clock_ms);
             (frames, frame, self.animator.hot(frames, size.0, size.1))
         };
+        if frames.first < frames.last {
+            let clk = self.clock_ms.div_euclid(16);
+            self.cursor_anim = match self.cursor_anim {
+                Some((prev_f, prev_clk)) if prev_f == frame => Some((frame, prev_clk)),
+                _ => Some((frame, clk)),
+            };
+        } else {
+            self.cursor_anim = None;
+        }
         let Some(art) = self.cursor_art.as_ref() else {
             return;
         };
@@ -4034,16 +4552,32 @@ impl Session {
         }
         let hovered = self.hover_mark;
         self.update_name_tip();
-        let selection = self.play.selection.clone();
-        let digits = self.play.group_digits();
-        let stale = self.live_only(|live, _| {
-            let marks = live.set_marks(&selection, hovered);
-            // Making or changing a group changes no mark, but its digits.
-            let groups = live.set_group_digits(digits);
-            // spec: S-0111 claim 1 (status extras are culled against the battlefield view as drawn)
-            // design: render (#78) a view moved between ticks (a scroll, a radar click, a jump to a group) redraws the status extras in the frame it shows, not at the next tick
-            marks || groups || live.status_view_stale()
+        let digits_key = self.loaded.live.as_ref().map(|live| GroupDigitsKey {
+            live_stamp: live.body_stamp(),
+            local: self.play.local,
+            groups_rev: self.play.groups.revision(),
+            world_rev: self.play.game.revision(),
         });
+        let update_digits = digits_key.is_some() && self.last_digits_key != digits_key;
+        let digits = update_digits.then(|| self.play.group_digits());
+        let view = self.view();
+        let selection = &self.play.selection;
+        let stale = Self::live_world(
+            &mut self.resources.loaded,
+            self.play.game.drawing_world(),
+            view,
+            |live, _| {
+                let marks = live.set_marks(selection, hovered);
+                // Making or changing a group changes no mark, but its digits.
+                let groups = digits.is_some_and(|d| live.set_group_digits(d));
+                // spec: S-0111 claim 1 (status extras are culled against the battlefield view as drawn)
+                // design: render (#78) a view moved between ticks (a scroll, a radar click, a jump to a group) redraws the status extras in the frame it shows, not at the next tick
+                marks || groups || live.status_view_stale()
+            },
+        );
+        if update_digits {
+            self.last_digits_key = digits_key;
+        }
         // design: render (#112): only a redraw hands the scene out, so a frame with no new marks keeps the battlefield
         // spec: S-0214 claim 35. Status extras change no candidate or hit.
         if stale == Some(true) {
@@ -4202,19 +4736,23 @@ impl Session {
     fn icon_text(&self, e: hud::Entry) -> Option<Vec<u16>> {
         let local = self.play.local?;
         let w = &self.play.game.world;
+        self.ensure_name_cache();
+        let cache = self.name_cache.borrow();
         match e {
             hud::Entry::Type(t) => {
-                let kind = live::import_kind(t.kind)?;
-                let name = self.display_name(kind, &live::type_name(w.rules(), t.kind, t.index));
+                live::import_kind(t.kind)?;
+                let name = cache
+                    .sim_entry(t.kind, t.index)
+                    .map_or(&[][..], |entry| entry.display_u16.as_slice());
                 // spec: S-0411 claim 20 (the type's price for the local player's house: S-0404 claim 2's P, in its form in parts for a building whose cost pays for units that come with it; Every state the same: the whole price)
                 let price = glasnost_sim::econ::production::price(w, local, t);
                 let entry = self.entry(sidebar_tip::MONEY_FORMAT, sidebar_tip::MONEY_STAND_IN);
-                Some(sidebar_tip::icon_text(entry, &name, price))
+                Some(sidebar_tip::icon_text(entry, name, price))
             }
             hud::Entry::Superweapon(i) => {
-                let ty = w.rules().superweapons.types.get(i as usize)?;
+                let sw = cache.superweapons.get(i as usize)?;
                 // spec: S-0411 claim 20 (Text: for a superweapon icon the superweapon type's display name alone, with no price and with its spaces kept)
-                Some(self.display_name(Kind::Superweapons, &ty.name))
+                Some(sw.display_u16.clone())
             }
         }
     }
@@ -4322,11 +4860,13 @@ impl Session {
         let Some(o) = id.and_then(|id| w.obj(id)) else {
             return Vec::new();
         };
-        let Some(kind) = live::import_kind(o.kind).filter(|_| o.kind != SimKind::Terrain) else {
+        self.ensure_name_cache();
+        let cache = self.name_cache.borrow();
+        let Some(_kind) = live::import_kind(o.kind).filter(|_| o.kind != SimKind::Terrain) else {
             // spec: S-0111 claim 21 (any other pointer object, such as a terrain object: the display name of the resource kind of the pointer cell's resource overlay, S-0401; nothing without one)
             return glasnost_sim::econ::resource::resource_at(w, cell)
-                .and_then(|(t, _)| w.rules().econ.resource.tiberiums.get(t))
-                .map(|t| self.display_name(Kind::Tiberiums, &t.name))
+                .and_then(|(t, _)| cache.tiberiums.get(t))
+                .map(|e| e.display_u16.clone())
                 .unwrap_or_default();
         };
         let own = local.is_some() && o.owner == local;
@@ -4337,30 +4877,34 @@ impl Session {
             {
                 return Vec::new();
             }
-            let name = live::type_name(w.rules(), o.kind, o.type_index);
-            let idx = build::find_type(&self.loaded.import, kind, &live::name_bytes(&name));
-            let flag = |k: &[u8]| {
-                idx.is_some_and(|i| build::rule_bool(&self.loaded.import, kind, i, k, false))
-            };
             // spec: S-0111 claim 21 and Import mapping (nothing for a type with the invisible flag: Invisible, absent no; a building type whose InvisibleInGame is yes also gets it)
-            if flag(b"Invisible") || (o.kind == SimKind::Building && flag(b"InvisibleInGame")) {
+            if cache.sim_entry(o.kind, o.type_index).is_some_and(|e| {
+                e.invisible || (o.kind == SimKind::Building && e.invisible_in_game)
+            }) {
                 return Vec::new();
             }
         }
-        self.name_by_kind(o, own)
+        self.name_by_kind(&cache, o, own)
     }
 
     /// The name of claim 22 of S-0111 for object `o`, `own` when the local
-    /// player owns it.
-    fn name_by_kind(&self, o: &glasnost_sim::world::Object, own: bool) -> Vec<u16> {
+    /// player owns it. Assumes `cache` has already been validated for this query.
+    fn name_by_kind(
+        &self,
+        cache: &NameCache,
+        o: &glasnost_sim::world::Object,
+        own: bool,
+    ) -> Vec<u16> {
         let w = &self.play.game.world;
         let local = self
             .play
             .local
             .or_else(|| self.observer.sight.as_ref().map(|s| s.house));
         let own_name = || {
-            let kind = live::import_kind(o.kind).expect("every unit kind has an import kind");
-            self.display_name(kind, &live::type_name(w.rules(), o.kind, o.type_index))
+            cache
+                .sim_entry(o.kind, o.type_index)
+                .map(|e| e.display_u16.clone())
+                .unwrap_or_default()
         };
         match o.kind {
             // spec: S-0111 claim 22 (a building or an aircraft: its type's display name; a disguise does not change it)
@@ -4370,7 +4914,7 @@ impl Session {
                 // spec: S-0111 claim 22 (the disguise's display name when the unit is disguised and its owner does not ally the local player's house; not S-0516 claim 35's test)
                 let allies = own || w.allied(o.owner, local);
                 match o.cloak.disguise {
-                    Some(d) if !allies => self.disguise_name(d.what),
+                    Some(d) if !allies => self.disguise_name(cache, d.what),
                     _ => own_name(),
                 }
             }
@@ -4382,17 +4926,16 @@ impl Session {
                     return if d.house.is_none() {
                         Vec::new()
                     } else {
-                        self.disguise_name(d.what)
+                        self.disguise_name(cache, d.what)
                     };
                 }
-                let name = live::type_name(w.rules(), o.kind, o.type_index);
-                let import = &self.loaded.import;
-                let idx = build::find_type(import, Kind::Vehicles, &live::name_bytes(&name));
+                let turret_idx = cache
+                    .sim_entry(SimKind::Vehicle, o.type_index)
+                    .filter(|e| e.has_turret_tooltips)
+                    .and_then(|e| e.import_idx);
                 // spec: S-0111 Import mapping (HasTurretTooltips: the turret-tip flag, absent no) and claim 22 (any other turret-tip vehicle: claim 23)
-                match idx.filter(|&i| {
-                    build::rule_bool(import, Kind::Vehicles, i, b"HasTurretTooltips", false)
-                }) {
-                    Some(i) => self.turret_tip_text(o, i, own_name()),
+                match turret_idx {
+                    Some(i) => self.turret_tip_text(cache, o, i, own_name()),
                     // spec: S-0111 claim 22 (any other vehicle: its type's display name)
                     None => own_name(),
                 }
@@ -4404,6 +4947,7 @@ impl Session {
     /// type's display name is `name` (S-0111 claim 23).
     fn turret_tip_text(
         &self,
+        cache: &NameCache,
         o: &glasnost_sim::world::Object,
         idx: usize,
         name: Vec<u16>,
@@ -4416,24 +4960,23 @@ impl Session {
             // spec: S-0111 claim 23 (with no passenger, or a P that is not infantry, label A)
             None => self.fixed_label(TIP_LABEL_A),
             Some(p) => {
-                let pname = live::type_name(w.rules(), p.kind, p.type_index);
-                let pidx = build::find_type(import, Kind::Infantry, &live::name_bytes(&pname));
                 // spec: S-0111 Import mapping (UseOwnName: the own-name flag, absent no)
-                let u = pidx.is_some_and(|i| {
-                    build::rule_bool(import, Kind::Infantry, i, b"UseOwnName", false)
-                });
-                let p_name = || self.display_name(Kind::Infantry, &pname);
+                let (u, p_display) = cache
+                    .sim_entry(SimKind::Infantry, p.type_index)
+                    .map_or((false, Vec::new()), |e| {
+                        (e.use_own_name, e.display_u16.clone())
+                    });
                 // spec: S-0111 claim 23 (the selected turret index t, S-0105 claim 43, and for a rotating-barrel type by the gunner rules)
                 let shown = (w.tick - 1).max(0);
                 let t = build::tip_turret_index(w, o.id, shown, import.turret_tables.get(&idx));
                 // spec: S-0111 claim 23 (the modifier table: 0 label A; 1 P's name if u, else label B; 2 label C; 3 P's name; any other value, none included, P's name if u, else label A)
                 match t {
                     Some(0) => self.fixed_label(TIP_LABEL_A),
-                    Some(1) if u => p_name(),
+                    Some(1) if u => p_display,
                     Some(1) => self.fixed_label(TIP_LABEL_B),
                     Some(2) => self.fixed_label(TIP_LABEL_C),
-                    Some(3) => p_name(),
-                    _ if u => p_name(),
+                    Some(3) => p_display,
+                    _ if u => p_display,
                     _ => self.fixed_label(TIP_LABEL_A),
                 }
             }
@@ -4447,42 +4990,146 @@ impl Session {
 
     /// The display name of a disguise's type (S-0111 claim 22: that of the
     /// type it copies, which can be a terrain object's or an overlay's).
-    fn disguise_name(&self, what: Option<glasnost_sim::cloak::disguise::DisguiseAs>) -> Vec<u16> {
+    fn disguise_name(
+        &self,
+        cache: &NameCache,
+        what: Option<glasnost_sim::cloak::disguise::DisguiseAs>,
+    ) -> Vec<u16> {
         use glasnost_sim::cloak::disguise::DisguiseAs;
-        let r = self.play.game.world.rules();
-        let (kind, name) = match what {
-            Some(DisguiseAs::Infantry(i)) => {
-                (Kind::Infantry, live::type_name(r, SimKind::Infantry, i))
-            }
-            Some(DisguiseAs::Vehicle(i)) => {
-                (Kind::Vehicles, live::type_name(r, SimKind::Vehicle, i))
-            }
-            Some(DisguiseAs::Terrain(i)) => (
-                Kind::TerrainObjects,
-                live::type_name(r, SimKind::Terrain, i),
-            ),
-            Some(DisguiseAs::Overlay(i)) => match r.overlays.get(usize::from(i)) {
-                Some(ov) => (Kind::Overlays, ov.name.clone()),
-                None => return Vec::new(),
-            },
+        let entry = match what {
+            Some(DisguiseAs::Infantry(i)) => cache.sim_entry(SimKind::Infantry, i),
+            Some(DisguiseAs::Vehicle(i)) => cache.sim_entry(SimKind::Vehicle, i),
+            Some(DisguiseAs::Terrain(i)) => cache.sim_entry(SimKind::Terrain, i),
+            Some(DisguiseAs::Overlay(i)) => cache.overlays.get(usize::from(i)),
             // spec: S-0004 claim 17 (no type, so no label: empty text)
-            None => return Vec::new(),
+            None => None,
         };
-        self.display_name(kind, &name)
+        entry.map(|e| e.display_u16.clone()).unwrap_or_default()
     }
 
-    /// The display name of the type of `kind` named `name` (S-0004 claim
-    /// 17): the text its label in force resolves to; without a string
-    /// table read, the type's name stands in.
-    fn display_name(&self, kind: Kind, name: &str) -> Vec<u16> {
-        let import = &self.loaded.import;
-        let Some(i) = build::find_type(import, kind, &live::name_bytes(name)) else {
-            // spec: S-0004 claim 17 (a type that never had a label has an empty display name)
-            return Vec::new();
+    /// spec: S-0610 claims 10 and 11. Recheck the viewer and the revision
+    /// on every use. Any game write (including a same-tick edit) invalidates
+    /// sensor eligibility and endpoints. Dash phase stays on the host clock.
+    fn cached_intent_lines(&self) -> std::cell::Ref<'_, [glasnost_sim::psychic::IntentLine]> {
+        let viewer = self.play.local;
+        let world_rev = self.play.game.revision();
+        if self
+            .intent_cache
+            .borrow()
+            .as_ref()
+            .is_none_or(|c| c.world_rev != world_rev || c.viewer != viewer)
+        {
+            let lines = viewer.map_or_else(Vec::new, |h| {
+                glasnost_sim::psychic::intent_lines(self.play.world(), h)
+            });
+            *self.intent_cache.borrow_mut() = Some(IntentCache {
+                viewer,
+                world_rev,
+                lines,
+            });
+        }
+        std::cell::Ref::map(self.intent_cache.borrow(), |c| {
+            c.as_ref().expect("intent cache populated").lines.as_slice()
+        })
+    }
+
+    fn hud_cache_key(&self) -> HudCacheKey {
+        HudCacheKey {
+            tick: self.play.world().tick,
+            world_rev: self.play.game.revision(),
+            art_rev: self.art_rev,
+            local: self.play.local,
+            tab: self.play.tab,
+            scroll: self.play.scroll,
+            credits: self.play.credits.shown,
+            flash: self.play.flash_starts(),
+            tool: self.play.tool,
+        }
+    }
+
+    /// Whether any animated dashed lines (rally points or psychic intent lines)
+    /// are currently drawn on the battlefield.
+    pub(crate) fn has_active_dashes(&self) -> bool {
+        if !self.cached_intent_lines().is_empty() {
+            return true;
+        }
+        let w = &self.play.game.world;
+        self.play.selection.iter().any(|&id| {
+            let Some(o) = w.obj(id) else { return false };
+            if self.observer.sight.as_ref().is_some_and(|s| {
+                o.owner != Some(s.house) || o.guard_spot.is_some_and(|t| !s.target(w, t))
+            }) {
+                return false;
+            }
+            if o.owner != self.play.eye(id) || !targeting::holds_rally_point(w, id) {
+                return false;
+            }
+            match o.guard_spot {
+                Some(glasnost_sim::world::Target::Cell(_)) => true,
+                Some(glasnost_sim::world::Target::Object(t)) => w.obj(t).is_some(),
+                None => false,
+            }
+        })
+    }
+
+    /// Whether the session requires an immediate redraw (e.g. a deferred tick
+    /// frame waiting to be drawn).
+    pub(crate) fn needs_immediate_redraw(&self) -> bool {
+        self.frame_owed() || (!self.play.messages.is_empty() && !self.play.clock_started)
+    }
+
+    /// Earliest real-time deadline (host ms) at which a purely visual element
+    /// in the session changes without a new tick or input: animated cursor,
+    /// dashed rally/intent lines, `s == 0` superweapon countdown blink,
+    /// tooltip wait/expiry, or status message expiry.
+    pub(crate) fn next_visual_deadline_ms(&self, now_ms: i64) -> Option<i64> {
+        let mut best: Option<i64> = None;
+        let mut push = |t: i64| {
+            best = Some(match best {
+                Some(b) => b.min(t),
+                None => t,
+            });
         };
-        // spec: S-0004 claim 17 and S-0111 Import mapping (UIName: the display-name label, as layered)
-        let label = strings::label(build::rule(import, kind, i, b"UIName"));
-        strings::resolve(self.strings.as_ref(), label, name)
+        // spec: S-0213 claim 25 (status lines expire at display updates, even while paused or unfocused)
+        if !self.play.messages.is_empty() {
+            if !self.play.clock_started {
+                push(now_ms);
+            } else if let Some(min_until) = self.play.messages.iter().map(|m| m.until).min() {
+                push((min_until + 1) * super::play::CLOCK_MS);
+            }
+        }
+        // spec: S-0512 claim 18 (countdown at s = 0 blinks once per real second)
+        if self.countdowns().blinks {
+            push(
+                self.last_countdown_sec
+                    .map_or(now_ms, |sec| (sec + 1).saturating_mul(1000)),
+            );
+        }
+        let stand_still = !self.network && (self.paused || !self.focused);
+        if !stand_still {
+            // spec: S-0214 claim 22 (animated cursor advances every 4 * 16 = 64 ms)
+            if let Some((_, step_clk)) = self.cursor_anim {
+                push((step_clk + 4) * 16);
+            }
+            // spec: S-0610 claim 11 (dashed intent/rally lines advance every DASH_MS)
+            if self.has_active_dashes() {
+                push(
+                    self.last_dash_step
+                        .map_or(now_ms, |step| (step + 1).saturating_mul(DASH_MS)),
+                );
+            }
+            // spec: S-0111 claim 20, S-0411 claim 20 (tooltip wait and lifetime)
+            if self.tool_tips && !self.paused {
+                if let Some(shown) = self.name_tip.shown.as_ref() {
+                    push(shown.until);
+                } else if let Some(until) = self.tip_wait_until
+                    && self.name_tip.due(until)
+                {
+                    push(until);
+                }
+            }
+        }
+        best
     }
 
     /// The text of a fixed string-table entry `label` (S-0004 claim 17);
@@ -4673,7 +5320,8 @@ impl Session {
             brackets(&mut d, cx, cy, hw.max(8), hh.max(8));
         }
         // spec: S-0213 claim 20 (a factory's guard spot is its rally point); design: M8 A4 round 7 note 42 (no spec says what shows it: while one of our factories, cloning buildings or repair depots is selected, a dashed line from it to its rally point and a diamond on the point's cell)
-        let rally_phase = (self.clock_ms / DASH_MS).rem_euclid(2 * DASH) as i32;
+        let mut drew_dashes = false;
+        let rally_phase = self.clock_ms.div_euclid(DASH_MS).rem_euclid(2 * DASH) as i32;
         for &id in &self.play.selection {
             let Some(o) = w.obj(id) else { continue };
             if self.observer.sight.as_ref().is_some_and(|s| {
@@ -4693,6 +5341,7 @@ impl Session {
                 },
                 None => continue,
             };
+            drew_dashes = true;
             let level = w.cells.cell(cell).map_or(0, |x| i32::from(x.level));
             let (tx, ty) = cell_top(cell.x, cell.y);
             let (sx, sy) = world_to_screen(tx, ty - TERRAIN_LIFT * level);
@@ -4718,29 +5367,30 @@ impl Session {
             );
         }
         // spec: S-0610 claims 10 and 11 (the hostile-intent lines the local player's psychic sensors show: from the unit's firing point to its target's aim point or to its destination, a 3 × 3 square in the unit owner's house colour at both ends, the dashes moving with real time)
-        let phase = (self.clock_ms / DASH_MS).rem_euclid(2 * DASH) as i32;
+        let phase = self.clock_ms.div_euclid(DASH_MS).rem_euclid(2 * DASH) as i32;
         // design: watch mode (lead request 2026-11-02, an extra not in the original): no house's psychic sensors are the viewer's, so no intent line is shown
-        let intents = self
-            .play
-            .local
-            .map(|h| glasnost_sim::psychic::intent_lines(w, h))
-            .unwrap_or_default();
-        for l in intents {
-            let screen = |p: glasnost_sim::world::Pos| {
-                let (qx, qy) = project_lifted(p.x, p.y, p.z);
-                world_to_screen(qx, qy)
-            };
-            let (a, b) = (screen(l.from), screen(l.to));
-            let [r, g, bl] = l
-                .owner
-                .and_then(|h| self.house_colours.get(usize::from(h.0)))
-                .copied()
-                .unwrap_or([255, 255, 255]);
-            dashed(&mut d, a, b, phase, INTENT_INK, m);
-            for (x, y) in [a, b] {
-                let sq = Rect::new(x - 1, y - 1, 3, 3).intersect(&m);
-                if !sq.is_empty() {
-                    d.fill(sq, [r, g, bl, 255]);
+        {
+            let intents = self.cached_intent_lines();
+            if !intents.is_empty() {
+                drew_dashes = true;
+            }
+            for l in intents.iter() {
+                let screen = |p: glasnost_sim::world::Pos| {
+                    let (qx, qy) = project_lifted(p.x, p.y, p.z);
+                    world_to_screen(qx, qy)
+                };
+                let (a, b) = (screen(l.from), screen(l.to));
+                let [r, g, bl] = l
+                    .owner
+                    .and_then(|h| self.house_colours.get(usize::from(h.0)))
+                    .copied()
+                    .unwrap_or([255, 255, 255]);
+                dashed(&mut d, a, b, phase, INTENT_INK, m);
+                for (x, y) in [a, b] {
+                    let sq = Rect::new(x - 1, y - 1, 3, 3).intersect(&m);
+                    if !sq.is_empty() {
+                        d.fill(sq, [r, g, bl, 255]);
+                    }
                 }
             }
         }
@@ -4805,6 +5455,7 @@ impl Session {
             };
             status_font::draw(&mut d, font, &self.play.messages, status_m);
         }
+        self.last_dash_step = drew_dashes.then(|| self.clock_ms.div_euclid(DASH_MS));
         // The interface over the battlefield, in logical pixels at the
         // interface scale.
         let mut ui = DrawList::new();
@@ -4814,80 +5465,56 @@ impl Session {
             // design: readable text and display scale (lead's request 2026-11-10)
             ui.text_outlined(lm.x + 4, lm.bottom() - 13, f.clone(), colour::BAD, lm);
         }
-        ui.extend(hud::countdown_view(
-            &self.countdown_rows(),
-            lm,
-            self.clock_ms,
-        ));
-        // A shared handle: a copy of the rules each frame cost more than the
-        // rest of the draw list (M8 step C4).
-        let rules = self.play.game.world.rules_arc();
-        let name = |t: TypeRef| live::type_name(&rules, t.kind, t.index);
-        let ids = &self.icon_ids;
-        let icons = &self.icons;
+        let blinks = {
+            let timers = self.countdowns();
+            ui.extend(hud::countdown_view(&timers.rows, lm, self.clock_ms));
+            timers.blinks
+        };
+        self.last_countdown_sec = blinks.then(|| self.clock_ms.div_euclid(1000));
+        let mut ensured_names: Option<u64> = None;
         let local = self.play.local;
         let world = &self.play.game.world;
-        let (alt_ids, alt_icons) = (&self.alt_icon_ids, &self.alt_icons);
-        let art = |t: hud::Entry| {
-            // spec: S-0007 claim 25 (the alternate icon exactly when the type has one, is trainable and the local house has infiltrated the matching factory; chosen each time the sidebar shows the icon)
-            if let hud::Entry::Type(ty) = t
-                && local
-                    .is_some_and(|h| glasnost_sim::structures::spy::alternate_icon(world, h, ty))
-                && let (Some(&id), Some(img)) = (alt_ids.get(&ty), alt_icons.get(&ty))
-            {
-                return Some((id, 0, img.width() as i32, img.height() as i32));
-            }
-            let id = *ids.get(&t)?;
-            let img = icons.get(&t)?;
-            Some((id, 0, img.width() as i32, img.height() as i32))
-        };
         let pointer = self.pointer;
         let hover = pointer.map(|p| self.ui.to_ui(p));
         let (hud_list, mut targets) = if self.play.watching() {
             // design: watch mode (lead request 2026-11-02, an extra not in the original): the watch panel in the sidebar's place (or compact mobile watch overlay on phones)
             let radar = self.radar.is_some().then_some(RADAR_IMAGE);
+            let strings_rev = *ensured_names.get_or_insert_with(|| self.ensure_name_cache());
             if self.compact.use_compact(self.ui.ui) {
-                let (hl, ht, wm) = watch::view_compact(
-                    &self.watch_model(),
-                    self.ui.ui,
-                    radar,
-                    hover,
-                    self.compact,
-                    self.watch_scroll,
-                );
+                let (hl, ht, wm) = self.with_watch_model_ensured(strings_rev, |model| {
+                    watch::view_compact(
+                        model,
+                        self.ui.ui,
+                        radar,
+                        hover,
+                        self.compact,
+                        self.watch_scroll,
+                    )
+                });
                 self.watch_scroll_metrics = wm;
                 self.watch_scroll = wm.clamp(self.watch_scroll);
                 (hl, ht)
             } else {
                 self.watch_scroll_metrics = glasnost_ui::widget::ScrollMetrics::default();
-                watch::view(&self.watch_model(), self.ui.ui, radar, hover)
+                self.with_watch_model_ensured(strings_rev, |model| {
+                    watch::view(model, self.ui.ui, radar, hover)
+                })
             }
         } else {
             self.watch_scroll_metrics = glasnost_ui::widget::ScrollMetrics::default();
-            let populated_groups = (1..=4u8).fold(0u8, |mask, g| {
-                if !self.play.group(usize::from(g)).is_empty() {
-                    mask | (1 << (g - 1))
+            let (populated_groups, active_group) =
+                if self.compact.touch_ui || self.compact.use_compact(self.ui.ui) {
+                    self.play.quick_groups()
                 } else {
-                    mask
-                }
-            });
-            let active_group = if !self.play.selection.is_empty() {
-                (1..=4u8).find(|&g| {
-                    let grp = self.play.group(usize::from(g));
-                    !grp.is_empty()
-                        && grp.len() == self.play.selection.len()
-                        && grp.iter().all(|id| self.play.selection.contains(id))
-                })
-            } else {
-                None
-            };
-            let mut model = self.play.hud_model(&name, &art);
-            model.buttons = self.buttons;
-            model.scroll_pressed = self.scroll_pressed();
-            model.view_box = self.radar_view_box();
-            model.aim_banner = self.aim_banner_info();
-            model.hold_toast = self.hold_toast.clone();
-            model.compact = hud::CompactHud {
+                    (0, None)
+                };
+            let hud_key = self.hud_cache_key();
+            let buttons = self.buttons;
+            let scroll_pressed = self.scroll_pressed();
+            let view_box = self.radar_view_box();
+            let aim_banner = self.aim_banner_info(&mut ensured_names);
+            let hold_toast = self.hold_toast.clone();
+            let compact = hud::CompactHud {
                 has_selection: !self.play.selection.is_empty(),
                 tool_active: self.play.tool != Tool::Select,
                 box_select: self.compact.box_select && self.play.tool == Tool::Select,
@@ -4896,7 +5523,48 @@ impl Session {
                 active_group,
                 ..self.compact
             };
-            hud::view(&model, self.ui.ui, Some(RADAR_IMAGE), hover)
+            let mut slot = self.hud_cache.borrow_mut();
+            let need_rebuild = slot.as_ref().is_none_or(|c| c.key != hud_key);
+            if need_rebuild {
+                ensured_names.get_or_insert_with(|| self.ensure_name_cache());
+                let cache = self.name_cache.borrow();
+                let name = |t: TypeRef| {
+                    cache
+                        .sim_entry(t.kind, t.index)
+                        .map(|e| e.raw.clone())
+                        .unwrap_or_default()
+                };
+                let ids = &self.icon_ids;
+                let icons = &self.icons;
+                let (alt_ids, alt_icons) = (&self.alt_icon_ids, &self.alt_icons);
+                let art = |t: hud::Entry| {
+                    // spec: S-0007 claim 25 (the alternate icon exactly when the type has one, is trainable and the local house has infiltrated the matching factory; chosen each time the sidebar shows the icon)
+                    if let hud::Entry::Type(ty) = t
+                        && local.is_some_and(|h| {
+                            glasnost_sim::structures::spy::alternate_icon(world, h, ty)
+                        })
+                        && let (Some(&id), Some(img)) = (alt_ids.get(&ty), alt_icons.get(&ty))
+                    {
+                        return Some((id, 0, img.width() as i32, img.height() as i32));
+                    }
+                    let id = *ids.get(&t)?;
+                    let img = icons.get(&t)?;
+                    Some((id, 0, img.width() as i32, img.height() as i32))
+                };
+                let model = self.play.hud_model(&name, &art);
+                *slot = Some(HudModelCache {
+                    key: hud_key,
+                    model,
+                });
+            }
+            let model = &mut slot.as_mut().expect("hud cache populated").model;
+            model.buttons = buttons;
+            model.scroll_pressed = scroll_pressed;
+            model.view_box = view_box;
+            model.aim_banner = aim_banner;
+            model.hold_toast = hold_toast;
+            model.compact = compact;
+            hud::view(model, self.ui.ui, Some(RADAR_IMAGE), hover)
         };
         ui.extend(hud_list);
         if glasnost_sim::deathmatch::active(world) {
@@ -5787,6 +6455,204 @@ mod aim_tests {
             }
         }
     }
+
+    #[test]
+    #[ignore = "perf probe for perf/ui-app-loop"]
+    fn perf_probe_ui_app_loop() {
+        use glasnost_ai::fixture;
+        use glasnost_sim::econ::TypeRef;
+        use glasnost_sim::econ::shroud;
+        use glasnost_sim::econ::tech::Icon;
+        use glasnost_sim::rules::Kind as SKind;
+        use glasnost_sim::testkit;
+        use glasnost_ui::watch::Action;
+        use glasnost_ui::watch::Vision;
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        // 1. hud::model with 30 cameos and ~600 objects
+        let rules = fixture::rules();
+        let map = fixture::map();
+        let cat = fixture::catalogue();
+        let mut setup = fixture::setup(7);
+        setup.houses[0].ai = false;
+        let loaded = Loaded::bare(map.clone(), rules.clone(), cat.clone(), &setup).unwrap();
+        let mut s = Session::bare(loaded, "probe".into(), None).unwrap();
+        {
+            let w = &mut s.play.game.world;
+            for i in 0..300 {
+                let c = fixture::at((i % 20) - 10, (i / 20) - 7);
+                testkit::spawn(w, SKind::Vehicle, "GUNNER", (i % 2) as u8, c, 0);
+            }
+            for i in 0..300 {
+                let c = fixture::at((i % 20) - 10, (i / 20) - 7);
+                let tid = glasnost_sim::objects::create(w, SKind::Terrain, 0, None);
+                if let Some(o) = w.obj_mut(tid) {
+                    o.pos = glasnost_sim::world::Pos::centre(c, 0);
+                    o.on_map = true;
+                }
+            }
+            // Populate 30 cameos on tab 3 (units) + tab 0 (buildings)
+            let b_count = w.rules().buildings.len() as u32;
+            let v_count = w.rules().vehicles.len() as u32;
+            let icons = &mut w.houses[0].econ.tech.icons[0];
+            icons.clear();
+            for i in 0..30u32 {
+                let t = if i % 2 == 0 {
+                    TypeRef {
+                        kind: SKind::Building,
+                        index: i % b_count.max(1),
+                    }
+                } else {
+                    TypeRef {
+                        kind: SKind::Vehicle,
+                        index: i % v_count.max(1),
+                    }
+                };
+                icons.push(Icon { t, cost: 500 });
+            }
+        }
+        let rules_arc = s.play.game.world.rules_arc();
+        let name_fn = |t: TypeRef| live::type_name(&rules_arc, t.kind, t.index);
+        let art_fn = |_: hud::Entry| None;
+        let n = 200;
+        let t0 = Instant::now();
+        for _ in 0..n {
+            black_box(s.play.hud_model(&name_fn, &art_fn));
+        }
+        let us = t0.elapsed().as_secs_f64() * 1e6 / n as f64;
+        println!("PERF hud_model_30cameos_600objs: {us:.1} us/call");
+
+        // Warm the actual session's HUD cache and leave its inputs alone.
+        black_box(s.draw(DrawList::new()));
+        let hud_key = s.hud_cache_key();
+        let t0 = Instant::now();
+        for _ in 0..n {
+            black_box(s.draw(DrawList::new()));
+        }
+        let us = t0.elapsed().as_secs_f64() * 1e6 / n as f64;
+        assert!(s.hud_cache.borrow().as_ref().unwrap().key == hud_key);
+        println!("WARM session_draw_unchanged_30cameos_600objs: {us:.1} us/call");
+
+        // 2. group_digits with 40 grouped units across 4 groups
+        {
+            let own_ids: Vec<ObjectId> = s
+                .play
+                .game
+                .world
+                .objects
+                .values()
+                .filter(|o| o.owner == Some(HouseId(0)) && o.on_map && o.kind == SKind::Vehicle)
+                .take(40)
+                .map(|o| o.id)
+                .collect();
+            for g in 1..=4 {
+                s.play.selection = own_ids[(g - 1) * 10..g * 10].to_vec();
+                s.play.make_group(g);
+            }
+        }
+        let n = 1000;
+        let t0 = Instant::now();
+        for _ in 0..n {
+            black_box(s.play.group_digits());
+        }
+        let us = t0.elapsed().as_secs_f64() * 1e6 / n as f64;
+        println!("PERF play_group_digits_40units: {us:.1} us/call");
+
+        // 3. Session::pick stationary non-tick with 300 terrain + 300 vehicles
+        let p = s.map_rect().centre();
+        s.begin_frame();
+        let _ = s.under(p);
+        s.end_frame();
+        let n = 200;
+        let t0 = Instant::now();
+        for _ in 0..n {
+            s.begin_frame();
+            black_box(s.under(p));
+            s.end_frame();
+        }
+        let us = t0.elapsed().as_secs_f64() * 1e6 / n as f64;
+        println!("PERF session_pick_stationary_600objs: {us:.1} us/call");
+
+        // 4. Watch mode: watch_model & Radar::watch_rgba (Player + Fog)
+        setup.houses[0].ai = true;
+        let loaded_w = Loaded::bare(map, rules, cat, &setup).unwrap();
+        let mut sw = Session::bare(loaded_w, "probe-watch".into(), None).unwrap();
+        {
+            let w = &mut sw.play.game.world;
+            for i in 0..300 {
+                let c = fixture::at((i % 20) - 10, (i / 20) - 7);
+                testkit::spawn(w, SKind::Vehicle, "GUNNER", (i % 2) as u8, c, 0);
+            }
+            shroud::area_reveal(
+                w,
+                HouseId(0),
+                glasnost_sim::world::Pos::centre(fixture::at(0, 0), 0),
+                20,
+            );
+        }
+        sw.step();
+        sw.watch_number(1);
+        let n = 200;
+        let t0 = Instant::now();
+        for _ in 0..n {
+            black_box(sw.watch_model());
+        }
+        let us = t0.elapsed().as_secs_f64() * 1e6 / n as f64;
+        println!("PERF watch_model_300objs: {us:.1} us/call");
+
+        let n = 50;
+        let t0 = Instant::now();
+        for _ in 0..n {
+            black_box(sw.radar_rgba());
+        }
+        let us = t0.elapsed().as_secs_f64() * 1e6 / n as f64;
+        println!("PERF radar_watch_rgba_player_300objs: {us:.1} us/call");
+
+        sw.watch_action(Action::Vision(Vision::Fog), None);
+        let t0 = Instant::now();
+        for _ in 0..n {
+            black_box(sw.radar_rgba());
+        }
+        let us = t0.elapsed().as_secs_f64() * 1e6 / n as f64;
+        println!("PERF radar_watch_rgba_fog_300objs: {us:.1} us/call");
+
+        // spec: S-0410 claims 7 and 8. Move a shown vehicle between
+        // distinct pixels every sample, keeping the image allocation.
+        let unit = sw
+            .play
+            .world()
+            .objects
+            .values()
+            .find(|o| o.owner == Some(HouseId(0)) && o.on_map && o.kind == SKind::Vehicle)
+            .unwrap()
+            .id;
+        let positions = [-4, 4].map(|x| glasnost_sim::world::Pos::centre(fixture::at(x, 10), 0));
+        let mut rgba = Vec::new();
+        for (vision, label) in [(Vision::Player, "player"), (Vision::Fog, "fog")] {
+            sw.watch_action(Action::Vision(vision), None);
+            assert_eq!(
+                sw.observer.sight.as_ref().unwrap().fog(),
+                vision == Vision::Fog
+            );
+            sw.play.game.world.obj_mut(unit).unwrap().pos = positions[0];
+            let first = sw.radar_rgba().unwrap();
+            sw.play.game.world.obj_mut(unit).unwrap().pos = positions[1];
+            assert!(sw.radar_rgba_into(&mut rgba));
+            assert!(rgba != first, "{label} radar must show the move");
+            let capacity = rgba.capacity();
+            let t0 = Instant::now();
+            for i in 0..n {
+                sw.play.game.world.obj_mut(unit).unwrap().pos = positions[i % 2];
+                black_box(sw.radar_rgba_into(&mut rgba));
+                black_box(&rgba);
+            }
+            let us = t0.elapsed().as_secs_f64() * 1e6 / n as f64;
+            assert_eq!(rgba.len(), first.len());
+            assert_eq!(rgba.capacity(), capacity);
+            println!("WARM radar_rgba_into_{label}_moving_300objs: {us:.1} us/call");
+        }
+    }
 }
 
 /// The screen position of a route point's place, in battlefield pixels
@@ -5806,4 +6672,752 @@ fn place_screen(
     let (x, y) = glasnost_render::projection::cell_centre(c.x, c.y);
     let (qx, qy) = project_lifted(x, y, 0);
     (qx, qy - TERRAIN_LIFT * level)
+}
+
+#[cfg(test)]
+mod cache_and_deadline_tests {
+    use std::sync::Arc;
+
+    use glasnost_ai::fixture;
+    use glasnost_convert::inputs::{InputFile, Inputs};
+    use glasnost_convert::{ImportOptions, convert};
+    use glasnost_sim::econ::production::{Hold, Item, Line, LineKind};
+    use glasnost_sim::econ::tech::Icon;
+    use glasnost_sim::rules::{Behaviour, Kind as SKind, SimRules};
+    use glasnost_sim::testkit;
+    use glasnost_sim::world::Target;
+
+    use super::*;
+    use crate::game::play::GroupMark;
+
+    fn make_import(ini: &str) -> glasnost_convert::Import {
+        let base = InputFile {
+            name: "rules.ini".into(),
+            origin: "test".into(),
+            bytes: ini.as_bytes().to_vec(),
+        };
+        convert(
+            &Inputs {
+                base: Some(base),
+                ..Default::default()
+            },
+            &ImportOptions::default(),
+        )
+    }
+
+    fn bare_session(rules: Arc<SimRules>, watch: bool) -> Session {
+        let mut setup = fixture::setup(7);
+        setup.houses[0].ai = watch;
+        let loaded =
+            Loaded::bare(fixture::map(), rules, fixture::catalogue(), &setup).expect("bare load");
+        Session::bare(loaded, "test".into(), None).expect("bare session")
+    }
+
+    /// spec: S-0004 claim 17, S-0111 claims 21 and 22, S-0512 claim 18 (replacing the import
+    /// metadata or string table while keeping the same SimRules updates cached display names,
+    /// countdown labels, and tooltip visibility flags).
+    #[test]
+    fn name_cache_invalidates_on_import_and_string_changes() {
+        let mut rs = fixture::ruleset();
+        for t in rs.sim.superweapons.values_mut() {
+            t.show_timer = Some(true);
+        }
+        let rules = Arc::new(SimRules::new(&rs, "synthetic-name-cache"));
+        let mut s = bare_session(rules, false);
+        let me = s.play.me();
+        let at = fixture::at(0, 0);
+        glasnost_sim::econ::shroud::area_reveal(
+            &mut s.play.game.world,
+            me,
+            glasnost_sim::world::Pos::centre(at, 0),
+            6,
+        );
+        let enemy = testkit::spawn(&mut s.play.game.world, SKind::Vehicle, "GUNNER", 1, at, 0);
+        glasnost_sim::superweapons::charge::permanent_grant(&mut s.play.game.world, me, 0);
+
+        // Warm NameCache against the empty bare import.
+        assert_eq!(s.countdown_rows()[0].name, "");
+        assert!(s.name_tip_text(at, Some(enemy)).is_empty());
+
+        // Replace `loaded.import` while keeping the identical SimRules Arc.
+        s.loaded.import = make_import(
+            "[SuperWeaponTypes]\n0=MEGATON\n[VehicleTypes]\n0=GUNNER\n\
+             [MEGATON]\nUIName=Name:Strike\n\
+             [GUNNER]\nUIName=Name:Gunner\nInvisible=yes\n",
+        );
+        s.strings = Some(strings::StringTable::new(vec![
+            (
+                b"Name:Strike".to_vec(),
+                "First Strike".encode_utf16().collect(),
+            ),
+            (
+                b"Name:Gunner".to_vec(),
+                "Enemy Tank".encode_utf16().collect(),
+            ),
+        ]));
+        assert_eq!(s.countdown_rows()[0].name, "First Strike");
+        assert!(
+            s.name_tip_text(at, Some(enemy)).is_empty(),
+            "Invisible=yes hides enemy vehicle tip"
+        );
+
+        // Direct string mutation with identical labels and different text.
+        s.strings = Some(strings::StringTable::new(vec![
+            (
+                b"Name:Strike".to_vec(),
+                "Second Strike".encode_utf16().collect(),
+            ),
+            (
+                b"Name:Gunner".to_vec(),
+                "Renamed Tank".encode_utf16().collect(),
+            ),
+        ]));
+        assert_eq!(s.countdown_rows()[0].name, "Second Strike");
+
+        // Replace `loaded.import` again with the same type counts: clear UIName on MEGATON
+        // and remove Invisible=yes on GUNNER.
+        s.loaded.import = make_import(
+            "[SuperWeaponTypes]\n0=MEGATON\n[VehicleTypes]\n0=GUNNER\n\
+             [MEGATON]\n\
+             [GUNNER]\nUIName=Name:Gunner\n",
+        );
+        assert_eq!(s.countdown_rows()[0].name, "");
+        assert_eq!(
+            s.name_tip_text(at, Some(enemy)),
+            "Renamed Tank".encode_utf16().collect::<Vec<u16>>()
+        );
+
+        // Large string table (> 64 entries) updated through `set_strings`.
+        let mut big: Vec<(Vec<u8>, Vec<u16>)> = (0..80)
+            .map(|i| {
+                (
+                    format!("N:EXTRA_{i}").into_bytes(),
+                    format!("Extra {i}").encode_utf16().collect(),
+                )
+            })
+            .collect();
+        big.push((
+            b"Name:Gunner".to_vec(),
+            "Big Table Tank".encode_utf16().collect(),
+        ));
+        s.set_strings(Some(strings::StringTable::new(big.clone())));
+        assert_eq!(
+            s.name_tip_text(at, Some(enemy)),
+            "Big Table Tank".encode_utf16().collect::<Vec<u16>>()
+        );
+        // A direct table replacement with only the final text changed must
+        // invalidate the same cache, independent of the allocator or table size.
+        big.last_mut().unwrap().1 = "Updated".encode_utf16().collect();
+        s.strings = Some(strings::StringTable::new(big));
+        assert_eq!(
+            s.name_tip_text(at, Some(enemy)),
+            "Updated".encode_utf16().collect::<Vec<u16>>()
+        );
+    }
+
+    /// spec: S-0512 claim 18 (countdown time at s = 0 blinks once per real second; the
+    /// visual deadline is anchored to the last drawn second so exact-boundary and late
+    /// wakeups become due without an intervening simulation tick).
+    #[test]
+    fn countdown_blink_deadline_anchored_to_last_draw() {
+        let mut rs = fixture::ruleset();
+        for t in rs.sim.superweapons.values_mut() {
+            t.show_timer = Some(true);
+        }
+        let rules = Arc::new(SimRules::new(&rs, "synthetic-countdown-deadline"));
+        let mut s = bare_session(rules, false);
+        s.play.messages.clear();
+        let me = s.play.me();
+        glasnost_sim::superweapons::charge::permanent_grant(&mut s.play.game.world, me, 0);
+        let rec = &mut s.play.game.world.sw.houses[usize::from(me.0)].records[0];
+        rec.ready = true;
+        rec.running = false;
+        rec.remain = 0;
+
+        // Before drawing the blinking row, a redraw is due immediately.
+        assert_eq!(s.next_visual_deadline_ms(500), Some(500));
+
+        // Draw at t = 500 ms (second 0): next blink deadline is 1000 ms.
+        s.clock_ms = 500;
+        let _ = s.draw(DrawList::new());
+        assert_eq!(s.next_visual_deadline_ms(999), Some(1000));
+        // Exact boundary and late wakeup are both due without any simulation tick.
+        assert_eq!(s.next_visual_deadline_ms(1000), Some(1000));
+        assert_eq!(s.next_visual_deadline_ms(1250), Some(1000));
+
+        // Drawing at t = 1000 ms (second 1) advances the anchor to 2000 ms.
+        s.clock_ms = 1000;
+        let _ = s.draw(DrawList::new());
+        assert_eq!(s.next_visual_deadline_ms(1000), Some(2000));
+    }
+
+    /// spec: S-0610 claim 11 (animated dashed lines advance every DASH_MS; the deadline is
+    /// anchored to the last drawn step so exact-boundary and late wakeups become due without
+    /// an intervening simulation tick).
+    #[test]
+    fn dash_deadline_anchored_to_last_draw() {
+        let mut s = bare_session(fixture::rules(), false);
+        s.play.messages.clear();
+        let me = s.play.me();
+        let at = fixture::at(0, 0);
+        let rally_cell = fixture::at(3, 0);
+        let factory = testkit::spawn(
+            &mut s.play.game.world,
+            SKind::Building,
+            "FOUNDRY",
+            me.0,
+            at,
+            0,
+        );
+        s.play.game.world.obj_mut(factory).unwrap().guard_spot = Some(Target::Cell(rally_cell));
+        s.play.selection = vec![factory];
+        assert!(s.has_active_dashes());
+
+        // Before drawing the dashed line, a redraw is due immediately.
+        assert_eq!(s.next_visual_deadline_ms(20), Some(20));
+
+        // Draw at t = 20 ms (step 0): next dash deadline is DASH_MS (60 ms).
+        s.clock_ms = 20;
+        let _ = s.draw(DrawList::new());
+        assert_eq!(s.next_visual_deadline_ms(DASH_MS - 1), Some(DASH_MS));
+        // Exact boundary and late wakeup are both due without any simulation tick.
+        assert_eq!(s.next_visual_deadline_ms(DASH_MS), Some(DASH_MS));
+        assert_eq!(s.next_visual_deadline_ms(DASH_MS + 35), Some(DASH_MS));
+
+        // Drawing at t = DASH_MS (step 1) advances the anchor to 2 * DASH_MS.
+        s.clock_ms = DASH_MS;
+        let _ = s.draw(DrawList::new());
+        assert_eq!(s.next_visual_deadline_ms(DASH_MS), Some(2 * DASH_MS));
+    }
+
+    /// spec: S-0411 claims 3 and 7 (same-tick changes to queued types at equal queue length,
+    /// factory power switch / sale state, `ever_built` counts on existing keys, and object
+    /// ownership must invalidate the cached `HudModel`).
+    #[test]
+    fn hud_cache_tracks_same_tick_queue_factory_ever_built_and_owner_changes() {
+        let mut rs = fixture::ruleset();
+        rs.sim.vehicles.get_mut("GUNNER").unwrap().econ.build_limit = Some(-1);
+        let rules = Arc::new(SimRules::new(&rs, "synthetic-hud-cache"));
+        let mut s = bare_session(rules, false);
+        let me = s.play.me();
+        let factory = testkit::spawn(
+            &mut s.play.game.world,
+            SKind::Building,
+            "FOUNDRY",
+            me.0,
+            fixture::at(0, 0),
+            0,
+        );
+        let gunner = TypeRef {
+            kind: SKind::Vehicle,
+            index: s
+                .play
+                .game
+                .world
+                .rules()
+                .index_of(SKind::Vehicle, "GUNNER")
+                .unwrap(),
+        };
+        let miner = TypeRef {
+            kind: SKind::Vehicle,
+            index: s
+                .play
+                .game
+                .world
+                .rules()
+                .index_of(SKind::Vehicle, "MINER")
+                .unwrap(),
+        };
+        s.play.tab = 0;
+        let line_idx = {
+            let icons = &mut s.play.game.world.houses[usize::from(me.0)].econ.tech.icons[0];
+            icons.clear();
+            icons.push(Icon {
+                t: gunner,
+                cost: 700,
+            });
+            icons.push(Icon {
+                t: miner,
+                cost: 1000,
+            });
+            s.play.game.world.houses[usize::from(me.0)]
+                .econ
+                .tech
+                .ever_built
+                .insert(gunner, 0);
+            let idx = s.play.game.world.econ.lines.lines.len();
+            s.play.game.world.econ.lines.lines.push(Line {
+                house: me,
+                kind: LineKind::Ground,
+                item: None,
+                queue: vec![gunner],
+            });
+            idx
+        };
+
+        let check_matches_fresh = |s: &mut Session, label: &str| {
+            let _ = s.draw(DrawList::new());
+            let rules_arc = s.play.game.world.rules_arc();
+            let name = |t: TypeRef| live::type_name(&rules_arc, t.kind, t.index);
+            let art = |_: hud::Entry| None;
+            let fresh = s.play.hud_model(&name, &art);
+            let cache = s.hud_cache.borrow();
+            let cached = &cache.as_ref().expect("hud cache").model;
+            assert_eq!(cached.cameos, fresh.cameos, "{label}: cameos");
+            assert_eq!(cached.tabs, fresh.tabs, "{label}: tabs");
+            assert_eq!(cached.meter, fresh.meter, "{label}: meter");
+            fresh
+        };
+
+        let m0 = check_matches_fresh(&mut s, "initial");
+        assert_eq!(m0.cameos[0].queued, Some(1));
+        assert_eq!(m0.cameos[1].queued, None);
+        assert!(!m0.cameos[0].darkened);
+
+        // 1. Replace queued type at identical queue length on the same tick.
+        s.play.game.world.econ.lines.lines[line_idx].queue[0] = miner;
+        let m1 = check_matches_fresh(&mut s, "same-length queue replacement");
+        assert_eq!(m1.cameos[0].queued, None);
+        assert_eq!(m1.cameos[1].queued, Some(1));
+
+        // 2. Toggle `switched_off` on the factory on the same tick.
+        s.play
+            .game
+            .world
+            .obj_mut(factory)
+            .unwrap()
+            .econ
+            .building
+            .switched_off = true;
+        let m2 = check_matches_fresh(&mut s, "factory switched_off");
+        assert!(m2.cameos[0].darkened);
+        assert!(m2.cameos[1].darkened);
+        s.play
+            .game
+            .world
+            .obj_mut(factory)
+            .unwrap()
+            .econ
+            .building
+            .switched_off = false;
+        let m2b = check_matches_fresh(&mut s, "factory switched back on");
+        assert!(!m2b.cameos[0].darkened);
+
+        // 3. Mutate existing `ever_built` count (same map length) on the same tick.
+        *s.play.game.world.houses[usize::from(me.0)]
+            .econ
+            .tech
+            .ever_built
+            .get_mut(&gunner)
+            .unwrap() = 1;
+        let m3 = check_matches_fresh(&mut s, "ever_built count changed");
+        assert!(m3.cameos[0].darkened, "negative build limit hit");
+        assert!(!m3.cameos[1].darkened);
+
+        // 4. Transfer ownership of the factory on the same tick (same objects.len()).
+        s.play.game.world.obj_mut(factory).unwrap().owner = Some(HouseId(1));
+        let m4 = check_matches_fresh(&mut s, "factory ownership transferred");
+        assert!(m4.cameos[1].darkened, "no remaining switched-on factory");
+
+        // 5. Restore ownership, then mark the factory as being sold / queued to be sold.
+        s.play.game.world.obj_mut(factory).unwrap().owner = Some(me);
+        let m4b = check_matches_fresh(&mut s, "factory ownership restored");
+        assert!(!m4b.cameos[1].darkened);
+        s.play.game.world.obj_mut(factory).unwrap().beh.current = Some(Behaviour::Selling);
+        let m5 = check_matches_fresh(&mut s, "factory being_sold");
+        assert!(m5.cameos[1].darkened);
+        s.play.game.world.obj_mut(factory).unwrap().beh.current = Some(Behaviour::Guard);
+        let m5b = check_matches_fresh(&mut s, "factory no longer being_sold");
+        assert!(!m5b.cameos[1].darkened);
+        s.play.game.world.obj_mut(factory).unwrap().beh.queued = Some(Behaviour::Selling);
+        let m6 = check_matches_fresh(&mut s, "factory queued_to_be_sold");
+        assert!(m6.cameos[1].darkened);
+    }
+
+    /// spec: S-0214 claims 24 and 35, S-0516 claims 26 and 28.
+    /// A watched mobile hidden from body drawing has no candidate point.
+    #[test]
+    fn watch_pick_admits_a_unit_revealed_without_a_tick() {
+        use glasnost_sim::cloak::CloakState;
+        use glasnost_sim::world::{Layer, Pos};
+
+        let mut s = bare_session(fixture::rules(), true);
+        s.loaded.import = make_import("[VehicleTypes]\n0=GUNNER\n[GUNNER]\n");
+        let at = fixture::at(0, 0);
+        let w = &mut s.play.game.world;
+        let unit = testkit::spawn(w, SKind::Vehicle, "GUNNER", 1, at, 0);
+        // spec: S-0409 claim 17. Exploration without lasting sight.
+        glasnost_sim::econ::shroud::area_reveal(w, HouseId(0), Pos::centre(at, 0), 10);
+        s.step();
+        s.watch_number(1);
+
+        // spec: S-0101 F1 and F2. Lift the point over empty ground so
+        // claim 35 (c)'s occupancy fallback cannot find the unit.
+        let o = s.play.game.world.obj_mut(unit).unwrap();
+        o.pos.z = 1000;
+        o.cloak.state = CloakState::Cloaked;
+        let (x, y) = project_lifted(o.pos.x, o.pos.y, o.pos.z);
+        s.set_centre((x, y));
+        let origin = s.view().origin;
+        let (px, py) = s.map_grid().screen(x - origin.0, y - origin.1);
+        let p = Point::new(px, py);
+        s.begin_frame();
+        let (cell, hidden) = s.under(p);
+        assert_eq!(hidden, None);
+        assert!(s.play.world().cells.list(cell, Layer::Ground).is_empty());
+        s.play.game.world.obj_mut(unit).unwrap().cloak.state = CloakState::Uncloaked;
+        let revealed = s.under(p);
+        s.end_frame();
+        let fresh = s.under(p);
+        assert_eq!(fresh, (cell, Some(unit)));
+        assert_eq!(revealed, fresh);
+
+        // Refresh only sight, without the redraw of a profile change.
+        s.observer.vision = watch::Vision::Fog;
+        s.refresh_sight();
+        s.begin_frame();
+        assert_eq!(s.under(p), (cell, None));
+        s.observer.vision = watch::Vision::Player;
+        s.refresh_sight();
+        assert_eq!(s.under(p), fresh);
+        s.end_frame();
+    }
+
+    /// spec: S-0404, S-0414, S-0416 (same-tick mutations to object owner, health, house
+    /// credits, defeat state, and production progress/hold/queue must invalidate `WatchModel`).
+    #[test]
+    fn watch_cache_tracks_same_tick_sim_mutations() {
+        let mut s = bare_session(fixture::rules(), true);
+        let u1 = testkit::spawn(
+            &mut s.play.game.world,
+            SKind::Vehicle,
+            "GUNNER",
+            0,
+            fixture::at(0, 0),
+            0,
+        );
+        let u2 = testkit::spawn(
+            &mut s.play.game.world,
+            SKind::Vehicle,
+            "MINER",
+            0,
+            fixture::at(1, 0),
+            0,
+        );
+        let gunner = TypeRef {
+            kind: SKind::Vehicle,
+            index: s
+                .play
+                .game
+                .world
+                .rules()
+                .index_of(SKind::Vehicle, "GUNNER")
+                .unwrap(),
+        };
+        let miner = TypeRef {
+            kind: SKind::Vehicle,
+            index: s
+                .play
+                .game
+                .world
+                .rules()
+                .index_of(SKind::Vehicle, "MINER")
+                .unwrap(),
+        };
+        let line_idx = s.play.game.world.econ.lines.lines.len();
+        s.play.game.world.econ.lines.lines.push(Line {
+            house: HouseId(0),
+            kind: LineKind::Ground,
+            item: Some(Item {
+                t: gunner,
+                object: u1,
+                progress: 10,
+                owed: 0,
+                start_price: 700,
+                period: 1,
+                due: 1,
+                hold: Hold::None,
+                waiting: false,
+                remaining: 0,
+                done_tick: None,
+            }),
+            queue: vec![gunner],
+        });
+        s.watch_number(1);
+
+        let check_matches_fresh = |s: &Session, label: &str| {
+            let cached = s.watch_model();
+            let w = &s.play.game.world;
+            let colours = &s.house_colours;
+            let (fresh_houses, _) = watch::roster(
+                w,
+                s.observer.house,
+                |h| colours.get(usize::from(h.0)).copied().unwrap_or([255; 3]),
+                |h| s.observer.activity.current(h).map(|c| c.label),
+            );
+            let fresh_lines =
+                watch::production_lines(w, HouseId(0), |t| s.cached_watch_name_ready(t));
+            assert_eq!(cached.houses, fresh_houses, "{label}: houses");
+            assert_eq!(
+                cached.profile.as_ref().unwrap().lines,
+                fresh_lines,
+                "{label}: lines"
+            );
+            cached
+        };
+
+        let w0 = check_matches_fresh(&s, "initial");
+        let v0 = w0.houses[0].forces.vehicles;
+
+        // 1. Transfer object owner without advancing tick.
+        s.play.game.world.obj_mut(u1).unwrap().owner = Some(HouseId(1));
+        let w1 = check_matches_fresh(&s, "owner changed");
+        assert_eq!(w1.houses[0].forces.vehicles, v0 - 1);
+
+        // 2. Kill another object (`health = 0`) without advancing tick.
+        s.play.game.world.obj_mut(u2).unwrap().health = 0;
+        let w2 = check_matches_fresh(&s, "health zeroed");
+        assert_eq!(w2.houses[0].forces.vehicles, v0 - 2);
+
+        // 3. Mutate house credits without advancing tick.
+        let before_credits = w2.houses[0].credits;
+        s.play.game.world.houses[0].credits = before_credits + 777;
+        let w3 = check_matches_fresh(&s, "credits changed");
+        assert_eq!(w3.houses[0].credits, before_credits + 777);
+
+        // 4. Mark another house defeated without advancing tick.
+        s.play.game.world.houses[1].econ.result.defeated = true;
+        let w4 = check_matches_fresh(&s, "defeated changed");
+        assert!(w4.houses[1].defeated);
+
+        // 5. Mutate production item progress and hold without advancing tick.
+        {
+            let item = s.play.game.world.econ.lines.lines[line_idx]
+                .item
+                .as_mut()
+                .unwrap();
+            item.progress = 27;
+            item.hold = Hold::Player;
+        }
+        let w5 = check_matches_fresh(&s, "production progress & hold changed");
+        let l5 = &w5.profile.as_ref().unwrap().lines[0];
+        assert_eq!(l5.percent, 50);
+        assert_eq!(l5.status, Some("Held"));
+
+        // 6. Replace queued item type (same length) with `item = None` on the same tick.
+        {
+            let line = &mut s.play.game.world.econ.lines.lines[line_idx];
+            line.item = None;
+            line.queue[0] = miner;
+        }
+        let w6 = check_matches_fresh(&s, "queued type replaced");
+        assert_eq!(w6.profile.as_ref().unwrap().lines[0].name, "MINER");
+    }
+
+    /// spec: S-0610 claims 9, 10 and 11 (psychic sensor eligibility and enemy unit
+    /// targets/destinations are tested afresh when drawing, so same-tick changes never
+    /// expose obsolete intelligence).
+    #[test]
+    fn intent_cache_tracks_same_tick_target_dest_and_sensor_changes() {
+        let mut rs = fixture::ruleset();
+        rs.sim
+            .buildings
+            .get_mut("POWERPLANT")
+            .unwrap()
+            .econ
+            .psychic_detection_radius = Some(10);
+        let rules = Arc::new(SimRules::new(&rs, "synthetic-psychic-cache"));
+        let mut s = bare_session(rules, false);
+        let me = s.play.me();
+        let c0 = fixture::at(0, 0);
+        let c1 = fixture::at(2, 0);
+        let sensor = testkit::spawn(
+            &mut s.play.game.world,
+            SKind::Building,
+            "POWERPLANT",
+            me.0,
+            c0,
+            0,
+        );
+        let enemy = testkit::spawn(
+            &mut s.play.game.world,
+            SKind::Vehicle,
+            "GUNNER",
+            1,
+            fixture::at(4, 0),
+            0,
+        );
+
+        let assert_matches = |s: &Session, label: &str| {
+            let expected = glasnost_sim::psychic::intent_lines(&s.play.game.world, me);
+            let actual = s.cached_intent_lines().to_vec();
+            assert_eq!(actual, expected, "{label}");
+            actual
+        };
+
+        assert!(assert_matches(&s, "no intent initially").is_empty());
+
+        // Set in-range cell destination on the same tick.
+        s.play.game.world.obj_mut(enemy).unwrap().dest = Some(Target::Cell(c0));
+        let l1 = assert_matches(&s, "dest c0");
+        assert_eq!(l1.len(), 1);
+        assert!(!l1[0].to_target);
+
+        // Change destination to another in-range cell on the same tick.
+        s.play.game.world.obj_mut(enemy).unwrap().dest = Some(Target::Cell(c1));
+        let l2 = assert_matches(&s, "dest moved to c1");
+        assert_eq!(l2.len(), 1);
+        assert_ne!(l2[0].to, l1[0].to);
+
+        // Assign an attack target on the same tick (takes precedence over dest).
+        s.play.game.world.obj_mut(enemy).unwrap().target = Some(Target::Object(sensor));
+        let l3 = assert_matches(&s, "target assigned");
+        assert_eq!(l3.len(), 1);
+        assert!(l3[0].to_target);
+
+        // Switch off the psychic sensor on the same tick: lines vanish immediately.
+        s.play
+            .game
+            .world
+            .obj_mut(sensor)
+            .unwrap()
+            .econ
+            .building
+            .switched_off = true;
+        assert!(assert_matches(&s, "sensor switched_off").is_empty());
+
+        // Switch back on, then take the sensor off the map on the same tick.
+        s.play
+            .game
+            .world
+            .obj_mut(sensor)
+            .unwrap()
+            .econ
+            .building
+            .switched_off = false;
+        assert_eq!(assert_matches(&s, "sensor restored").len(), 1);
+        s.play.game.world.obj_mut(sensor).unwrap().on_map = false;
+        assert!(assert_matches(&s, "sensor off map").is_empty());
+    }
+
+    // Exercise Tracked from outside the play module, using the owned field types.
+    #[test]
+    fn tracked_fields_support_replacement_borrowed_iteration_and_ownership() {
+        let mut play = bare_session(fixture::rules(), false).play;
+        let mut replacement: Game = bare_session(fixture::rules(), false).play.game.into_inner();
+        let original_tick = play.world().tick;
+        replacement.world.tick = original_tick + 1;
+        let game_rev = play.game.revision();
+        let old: Game = play.game.replace(replacement);
+        assert_ne!(play.game.revision(), game_rev);
+        assert_eq!(old.world.tick, original_tick);
+        let game: Game = play.game.into_inner();
+        assert_eq!(game.world.tick, original_tick + 1);
+
+        let mark = GroupMark {
+            group: 1,
+            by: HouseId(0),
+        };
+        let id = ObjectId(1);
+        let empty = play.groups.replace(BTreeMap::from([(id, mark)]));
+        assert!(empty.is_empty());
+        let groups_rev = play.groups.revision();
+        let mut seen = Vec::new();
+        for (&key, &value) in &play.groups {
+            seen.push((key, value));
+        }
+        assert_eq!(seen, [(id, mark)]);
+        assert_eq!(play.groups.revision(), groups_rev);
+        for (_, value) in &mut play.groups {
+            value.group = 2;
+        }
+        assert_ne!(play.groups.revision(), groups_rev);
+        let groups: BTreeMap<ObjectId, GroupMark> = play.groups.into_inner();
+        assert_eq!(groups[&id].group, 2);
+    }
+
+    /// spec: S-0111 claim 17 (control-group digits must update when `loaded.live` is
+    /// edited or replaced, when `play.groups` is edited directly at equal length, and when
+    /// a member's `on_map` or ownership changes on the same tick).
+    #[test]
+    fn group_digits_cache_tracks_live_replacement_direct_edits_and_same_tick_changes() {
+        let mut s = bare_session(fixture::rules(), false);
+        let me = s.play.me();
+        let u1 = testkit::spawn(
+            &mut s.play.game.world,
+            SKind::Vehicle,
+            "GUNNER",
+            me.0,
+            fixture::at(0, 0),
+            0,
+        );
+        let u2 = testkit::spawn(
+            &mut s.play.game.world,
+            SKind::Vehicle,
+            "GUNNER",
+            me.0,
+            fixture::at(2, 0),
+            0,
+        );
+        let assert_live_digits =
+            |s: &mut Session, expected: BTreeMap<ObjectId, u8>, label: &str| {
+                s.update_marks();
+                assert!(s.last_digits_key.is_some(), "{label}: expected warm cache");
+                // Check the installed digits without invalidating the key for the next edit.
+                assert!(
+                    !s.resources
+                        .loaded
+                        .live
+                        .as_mut()
+                        .expect("live drawing")
+                        .set_group_digits(expected),
+                    "{label}: live drawing did not receive expected group digits"
+                );
+            };
+
+        s.play.selection = vec![u1];
+        s.play.make_group(1);
+        assert_live_digits(&mut s, BTreeMap::from([(u1, 1)]), "initial group 1");
+
+        // The live body stamp and both play revisions stay the same.
+        let warm = s.last_digits_key;
+        assert!(
+            s.loaded
+                .live
+                .as_mut()
+                .unwrap()
+                .set_group_digits(BTreeMap::new())
+        );
+        assert!(s.last_digits_key.is_none());
+        assert_live_digits(&mut s, BTreeMap::from([(u1, 1)]), "after direct live edit");
+        assert_eq!(s.last_digits_key, warm);
+
+        // Replace `loaded.live` inline with a fresh Live (same field address, new body_stamp).
+        let other = bare_session(fixture::rules(), false);
+        s.loaded.live = other.into_resources().loaded.live;
+        assert_live_digits(
+            &mut s,
+            BTreeMap::from([(u1, 1)]),
+            "after inline loaded.live replacement",
+        );
+
+        // Direct equal-length edit without going through make_group.
+        s.play.groups.clear();
+        s.play.groups.insert(u2, GroupMark { group: 2, by: me });
+        assert_live_digits(
+            &mut s,
+            BTreeMap::from([(u2, 2)]),
+            "after direct equal-length groups edit",
+        );
+
+        // Same-tick `on_map` change clears the digit.
+        s.play.game.world.obj_mut(u2).unwrap().on_map = false;
+        assert_live_digits(&mut s, BTreeMap::new(), "after on_map = false");
+
+        // Restore `on_map`, then transfer ownership on the same tick.
+        s.play.game.world.obj_mut(u2).unwrap().on_map = true;
+        assert_live_digits(&mut s, BTreeMap::from([(u2, 2)]), "after on_map restored");
+        s.play.game.world.obj_mut(u2).unwrap().owner = Some(HouseId(1));
+        assert_live_digits(&mut s, BTreeMap::new(), "after ownership transfer");
+    }
 }

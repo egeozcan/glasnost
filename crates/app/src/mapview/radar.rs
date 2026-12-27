@@ -80,8 +80,29 @@ impl FlashTimes {
 /// type's list position ([`super::load::Loaded::overlay_sprites`]).
 pub type OverlaySprites = BTreeMap<u8, Vec<glasnost_fmt::shp::ShpFrame>>;
 
+/// Session stamps for the canonical world and the observer's current sight.
+type WatchRevisions = (u64, u64);
+type FoundationOffsets = BTreeMap<(i32, i32), Vec<(i32, i32)>>;
+type WatchObjPixels = BTreeMap<ObjectId, (i32, i32, (i32, i32))>;
+
+/// Client-only upload identity. Replacing a radar must also invalidate the
+/// previous picture, even when both radars have seen the same ticks.
+fn next_picture_revision() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// One unique legal map cell referenced by the watch radar, paired with its
+/// grid index and last observed `(level, slope)`.
+struct GroundTrack {
+    cell: CellXY,
+    idx: usize,
+    ground: Option<(i8, u8)>,
+}
+
 /// The radar state of one game.
 pub struct Radar {
+    picture_revision: u64,
     grid: Grid,
     img: Image,
     terrain: Vec<Rgb>,
@@ -96,11 +117,24 @@ pub struct Radar {
     /// The neutral fallback colour (S-0410 claim 8, S-0516 claim 38).
     neutral: Rgb,
     /// The cell shown at each pixel of the image, row-major ([`minimap::pixel_cells`]).
-    cells: Vec<CellXY>,
+    cells: Arc<[CellXY]>,
     /// The `quirks.radar_pixel_cell_shift` that `cells` were worked out with.
     shift: bool,
+    /// Precomputed terrain colours at [`DISPLAY_BITS`], row-major (length `img.width * img.height`).
+    plain: Vec<RadarColour>,
+    /// Precomputed halved terrain colours at [`DISPLAY_BITS`], row-major.
+    halved: Vec<RadarColour>,
+    /// Cached relative pixel offsets from `(0, 0)` for each building foundation `(w, h)` (S-0410 F8).
+    foundation_offsets: RefCell<FoundationOffsets>,
+    /// Cached unclamped F4 radar pixels by object id & `(pos.x, pos.y)` so
+    /// stationary objects and buildings skip repeated softfloat projection.
+    watch_obj_pixels: RefCell<WatchObjPixels>,
+    /// Reusable pixel-colour scratch buffer for [`Radar::rgba_into`] / [`Radar::watch_rgba_into`].
+    scratch_pixels: RefCell<Vec<RadarColour>>,
     /// The layers of the last picture (render perf batch RP11, #137).
     kept: RefCell<Option<Layers>>,
+    /// The kept base layer of the last watch-perspective picture.
+    watch_kept: RefCell<Option<WatchLayers>>,
 }
 
 impl Radar {
@@ -164,7 +198,15 @@ impl Radar {
         let terrain = minimap::terrain_picture(&grid, &img, &points);
         let shift = w.rules().quirks.radar_pixel_cell_shift;
         let cells = minimap::pixel_cells(&grid, &img, shift);
+        let size = (img.width.max(0) * img.height.max(0)) as usize;
+        let mut plain: Vec<RadarColour> = terrain
+            .iter()
+            .map(|&t| minimap::radar_colour(t, DISPLAY_BITS))
+            .collect();
+        plain.resize(size, [0, 0, 0]);
+        let halved: Vec<RadarColour> = plain.iter().map(|&c| minimap::halved(c)).collect();
         Some(Self {
+            picture_revision: next_picture_revision(),
             grid,
             img,
             terrain,
@@ -173,15 +215,39 @@ impl Radar {
             flashes: BTreeMap::new(),
             colours,
             neutral,
-            cells,
+            cells: cells.into(),
             shift,
+            plain,
+            halved,
+            foundation_offsets: RefCell::new(BTreeMap::new()),
+            watch_obj_pixels: RefCell::new(BTreeMap::new()),
+            scratch_pixels: RefCell::new(Vec::new()),
             kept: RefCell::new(None),
+            watch_kept: RefCell::new(None),
         })
+    }
+
+    /// Changes when the radar's own picture inputs may have changed.
+    /// Drawing and warming the layer caches leave this revision alone.
+    pub(crate) fn picture_revision(&self) -> u64 {
+        self.picture_revision
+    }
+
+    /// S-0410 F3 depends on the current world's shift. A watch layer keeps
+    /// this mapping for as long as it keeps that world's rules.
+    fn cells_for(&self, w: &World) -> Arc<[CellXY]> {
+        let shift = w.rules().quirks.radar_pixel_cell_shift;
+        if shift == self.shift {
+            Arc::clone(&self.cells)
+        } else {
+            minimap::pixel_cells(&self.grid, &self.img, shift).into()
+        }
     }
 
     /// Observes the arrivals after a tick (S-0410 claim 8); a watch game
     /// (`None`) keeps none, as [`Radar::watch_pixels`] reads no arrival.
     pub fn observe(&mut self, w: &World, house: Option<HouseId>) {
+        self.picture_revision = next_picture_revision();
         match house {
             Some(h) => self.arrivals.observe(w, h, &self.grid, &self.img),
             None => self.arrivals = Arrivals::default(),
@@ -203,12 +269,14 @@ impl Radar {
     /// Puts `arrivals` in place of the radar's own (design: render (#482):
     /// those of a replayed history that met the game).
     pub fn adopt_arrivals(&mut self, arrivals: Arrivals) {
+        self.picture_revision = next_picture_revision();
         self.arrivals = arrivals;
     }
 
     /// Uses the rules' flash times (S-0410 claim 10 and Import mapping);
     /// a new radar has their absent values.
     pub fn set_flash_times(&mut self, times: FlashTimes) {
+        self.picture_revision = next_picture_revision();
         self.flash_times = times;
     }
 
@@ -219,6 +287,7 @@ impl Radar {
     /// Whoever owns the object, its countdown starts and runs; only the
     /// shown house's objects are drawn inverted (claim 10).
     pub fn count_flashes(&mut self, effects: &[Effect], w: &World) {
+        self.picture_revision = next_picture_revision();
         // spec: S-0410 claim 16 (a hit lands while its tick runs with the tick number n), S-0201 claim 1 (the tick number grows by 1 at the end of every tick but the final one, which the ticks run count)
         let n = glasnost_sim::tick::ticks_run(w) - 1;
         for e in effects {
@@ -237,6 +306,7 @@ impl Radar {
     /// is not a repeat, for the members of the group the local player owns
     /// on the map).
     pub fn start_flashes(&mut self, ids: &[ObjectId], w: &World) {
+        self.picture_revision = next_picture_revision();
         for &id in ids {
             // spec: S-0410 claim 16 (a press is handled between ticks, so a frame drawn before the next tick has t = C)
             self.flashes.insert(id, w.tick);
@@ -255,8 +325,10 @@ impl Radar {
     /// synthetic import gives every house one placeholder colour).
     #[cfg(test)]
     pub(crate) fn set_house_colours(&mut self, colours: Vec<Rgb>) {
+        self.picture_revision = next_picture_revision();
         self.colours = colours;
         *self.kept.borrow_mut() = None;
+        *self.watch_kept.borrow_mut() = None;
     }
 
     /// The terrain picture: each radar image pixel's colour before shroud
@@ -284,6 +356,7 @@ impl Radar {
     /// Ends every flash (design: render (#475): a game the radar did not
     /// see tick, whose hits it does not know).
     pub fn end_flashes(&mut self) {
+        self.picture_revision = next_picture_revision();
         self.flashes.clear();
     }
 
@@ -292,9 +365,16 @@ impl Radar {
     /// (S-0410 claim 1). With no house (a watch game) it is the whole map
     /// with every object, by [`Radar::watch_pixels`].
     pub fn rgba(&self, w: &World, house: Option<HouseId>) -> Vec<u8> {
-        self.rgba_by(w, house, |view| {
+        let mut out = Vec::new();
+        self.rgba_into(w, house, &mut out);
+        out
+    }
+
+    /// Writes [`Radar::rgba`] into `out`, reusing its allocation across ticks.
+    pub fn rgba_into(&self, w: &World, house: Option<HouseId>, out: &mut Vec<u8>) {
+        self.rgba_by_into(w, house, out, |view, buf| {
             if self.shift != w.rules().quirks.radar_pixel_cell_shift {
-                return minimap::compose(
+                *buf = minimap::compose(
                     w,
                     view,
                     &self.arrivals,
@@ -302,55 +382,68 @@ impl Radar {
                     &self.img,
                     &self.terrain,
                 );
+                return;
             }
             let mut kept = self.kept.borrow_mut();
             match kept.as_mut() {
                 Some(l) if l.fits(self, w, view) => l.update(self, w),
                 _ => *kept = Some(Layers::new(self, w, view)),
             }
-            kept.as_ref()
-                .map(|l| l.picture(self, w, view, &self.arrivals))
-                .unwrap_or_default()
-        })
+            if let Some(l) = kept.as_ref() {
+                l.picture_into(self, w, view, &self.arrivals, buf);
+            } else {
+                buf.clear();
+            }
+        });
     }
 
     /// [`Radar::rgba`] by the simulation's [`minimap::compose_kept`], with
     /// nothing kept between pictures: the equivalence tests' old form.
     #[cfg(test)]
     pub(crate) fn rgba_composed(&self, w: &World, house: Option<HouseId>) -> Vec<u8> {
-        self.rgba_by(w, house, |view| {
-            minimap::compose_kept(
+        let mut out = Vec::new();
+        self.rgba_by_into(w, house, &mut out, |view, buf| {
+            *buf = minimap::compose_kept(
                 w,
                 view,
                 &self.arrivals,
                 &self.grid,
                 &self.img,
                 &self.terrain,
-                &self.cells,
-            )
-        })
+                &self.cells_for(w),
+            );
+        });
+        out
     }
 
-    /// [`Radar::rgba`] with the radar image of a shown house composed by
+    /// Clears `out` to opaque black of [`SIZE`], reusing its capacity.
+    fn reset_rgba(out: &mut Vec<u8>) {
+        let (mw, mh) = SIZE;
+        let len = (mw * mh * 4) as usize;
+        out.resize(len, 0);
+        for px in out.as_chunks_mut::<4>().0 {
+            *px = [0, 0, 0, 255];
+        }
+    }
+
+    /// [`Radar::rgba_into`] with the radar image of a shown house composed by
     /// `compose`.
-    fn rgba_by(
+    fn rgba_by_into(
         &self,
         w: &World,
         house: Option<HouseId>,
-        compose: impl FnOnce(&View) -> Vec<RadarColour>,
-    ) -> Vec<u8> {
-        let (mw, mh) = SIZE;
-        let mut out = vec![0u8; (mw * mh * 4) as usize];
-        for px in out.as_chunks_mut::<4>().0 {
-            px[3] = 255;
-        }
+        out: &mut Vec<u8>,
+        compose: impl FnOnce(&View, &mut Vec<RadarColour>),
+    ) {
+        Self::reset_rgba(out);
         let Some(house) = house else {
-            let pixels = self.watch_pixels(w);
-            self.blit(&pixels, &mut out);
-            return out;
+            let mut buf = self.scratch_pixels.borrow_mut();
+            self.watch_picture_into(w, None, &mut buf);
+            self.blit(&buf, out);
+            return;
         };
         if !radar::available(w, house) {
-            return out;
+            return;
         }
         // spec: S-0410 claim 8 (a shown object in its owner's house colour)
         let colour = |h: HouseId| {
@@ -372,9 +465,9 @@ impl Radar {
             // spec: S-0410 claim 6 (the radar shares S-0110's quirks.shroud_on_flat_grid)
             on_flat_grid: glasnost_render::shroud::ShroudQuirks::default().shroud_on_flat_grid,
         };
-        let pixels = compose(&view);
-        self.blit(&pixels, &mut out);
-        out
+        let mut buf = self.scratch_pixels.borrow_mut();
+        compose(&view, &mut buf);
+        self.blit(&buf, out);
     }
 
     /// Copies the radar image's pixels into the RGBA map of [`SIZE`].
@@ -411,50 +504,101 @@ impl Radar {
     /// objects meet at one pixel, the one with the highest object id is
     /// shown (our order: the radar's arrival order is kept per house).
     pub fn watch_pixels(&self, w: &World) -> Vec<minimap::RadarColour> {
-        self.watch_picture(w, None)
+        let mut out = Vec::new();
+        self.watch_picture_into(w, None, &mut out);
+        out
     }
 
     /// design: watch mode. A perspective still has a radar without a
     /// radar building. No arrival or flash history crosses between players.
+    #[cfg(test)]
     pub(crate) fn watch_rgba(&self, w: &World, sight: &super::watch::Sight) -> Vec<u8> {
-        let mut out = vec![0; (SIZE.0 * SIZE.1 * 4) as usize];
-        for pixel in out.as_chunks_mut::<4>().0 {
-            pixel[3] = 255;
-        }
-        self.blit(&self.watch_picture(w, Some(sight)), &mut out);
+        let mut out = Vec::new();
+        self.watch_rgba_into(w, sight, None, &mut out);
         out
     }
 
-    fn watch_picture(&self, w: &World, sight: Option<&super::watch::Sight>) -> Vec<RadarColour> {
-        let mut out: Vec<minimap::RadarColour> = self
-            .terrain
-            .iter()
-            .enumerate()
-            .map(|(i, &t)| {
-                if let Some(s) = sight {
-                    let Some(&c) = self.cells.get(i) else {
-                        return [0; 3];
-                    };
-                    if !s.explored(w, c) {
-                        return [0; 3];
-                    }
-                    if !s.clear(w, c) {
-                        return minimap::radar_colour(t.map(|v| v / 2), DISPLAY_BITS);
-                    }
-                }
-                minimap::radar_colour(t, DISPLAY_BITS)
-            })
-            .collect();
-        let size = (self.img.width.max(0) * self.img.height.max(0)) as usize;
-        out.resize(size, [0, 0, 0]);
+    /// Writes `Radar::watch_rgba` into `out`, reusing its allocation and
+    /// cached watch base layer. A session supplies both the world and sight
+    /// revisions so an unchanged picture needs no ground or shroud checks.
+    /// Other callers omit the revisions and the layers check every input.
+    pub(crate) fn watch_rgba_into(
+        &self,
+        w: &World,
+        sight: &super::watch::Sight,
+        revisions: Option<WatchRevisions>,
+        out: &mut Vec<u8>,
+    ) {
+        Self::reset_rgba(out);
+        let mut buf = self.scratch_pixels.borrow_mut();
+        self.watch_picture_into(w, Some((sight, revisions)), &mut buf);
+        self.blit(&buf, out);
+    }
+
+    fn watch_picture_into(
+        &self,
+        w: &World,
+        sight: Option<(&super::watch::Sight, Option<WatchRevisions>)>,
+        out: &mut Vec<RadarColour>,
+    ) {
+        let mut watch_guard = self.watch_kept.borrow_mut();
+        if let Some((s, revisions)) = sight {
+            match watch_guard.as_mut() {
+                Some(wl) if wl.fits(self, w, s) => wl.update(self, w, s, revisions),
+                _ => *watch_guard = Some(WatchLayers::new(self, w, s, revisions)),
+            }
+            let wl = watch_guard.as_ref().expect("just initialized");
+            out.clear();
+            out.extend_from_slice(&wl.base);
+        } else {
+            out.clear();
+            out.extend_from_slice(&self.plain);
+        }
+        let wl = watch_guard.as_ref();
+        let mut offsets_map = self.foundation_offsets.borrow_mut();
+        let mut obj_px = self.watch_obj_pixels.borrow_mut();
+        if obj_px.len() > w.objects.len().saturating_mul(2).max(256) {
+            obj_px.retain(|id, _| w.objects.contains_key(id));
+        }
+
         // The objects in id order, a later one painting over an earlier.
         for o in w.objects.values() {
-            if !watch_listed(w, o) || sight.is_some_and(|s| !s.radar(w, o)) {
+            if !watch_listed(w, o) {
                 continue;
+            }
+            if let Some((s, _)) = sight {
+                if !s.radar(w, o) {
+                    continue;
+                }
+                let own = o.owner == Some(s.house);
+                // spec: S-0410 claim 7 (discovery, shroud point test, cloak, radar-invisible)
+                if own {
+                    if !shroud::discovered(w, s.house, o.id) {
+                        continue;
+                    }
+                } else {
+                    if !w.cells.usable(o.pos.cell())
+                        || shroud::point_shrouded_on(w, s.house, o.pos, true)
+                    {
+                        continue;
+                    }
+                    if glasnost_sim::combat::veterancy::has_ability(
+                        w,
+                        o.id,
+                        glasnost_sim::combat::data::Ability::RadarInvisible,
+                    ) {
+                        continue;
+                    }
+                }
+                // spec: S-0410 claim 7. Check type and ownership once here.
+                // The shroud of each covered pixel is tested below.
+                if !shown(w, s.house, o.id, false) {
+                    continue;
+                }
             }
             // spec: S-0410 claim 8 (a shown object in its owner's house colour; the neutral colour without an owner)
             // spec: S-0516 claim 38 (the apparent house for a disguise)
-            let owner = sight.map_or(o.owner, |s| {
+            let owner = sight.map_or(o.owner, |(s, _)| {
                 glasnost_sim::cloak::view::radar_house(w, o.id, Some(s.house))
             });
             let c = owner.map_or(self.neutral, |h| {
@@ -464,34 +608,51 @@ impl Radar {
                     .unwrap_or(NO_HOUSE_COLOUR)
             });
             let rc = minimap::radar_colour(c, DISPLAY_BITS);
-            let pixels = if let Some(s) = sight {
-                // spec: S-0410 claim 7 (discovery, cloak and radar-invisible types)
-                minimap::listed(w, s.house, o.id, &self.grid, &self.img)
-            } else if o.kind == Kind::Building {
-                // spec: S-0410 F8 (around the unclamped F4 pixel of its stored position)
-                let top = minimap::object_pixel(&self.grid, &self.img, o.pos.x, o.pos.y, false);
-                minimap::building_pixels(&self.img, top, o.foundation)
-            } else {
-                vec![minimap::object_pixel(
-                    &self.grid, &self.img, o.pos.x, o.pos.y, false,
-                )]
-            };
-            for (p, q) in pixels {
+            let mut paint = |p: i32, q: i32| {
                 // spec: S-0410 F8 (pixels outside the radar image are omitted, never clamped)
-                if (0..self.img.width).contains(&p) && (0..self.img.height).contains(&q) {
-                    let i = (q * self.img.width + p) as usize;
-                    if let Some(s) = sight
-                        && (!minimap::shown(w, s.house, o.id, (p, q), &self.grid, &self.img)
-                            || (o.owner != Some(s.house)
-                                && self.cells.get(i).is_none_or(|&c| !s.clear(w, c))))
-                    {
-                        continue;
-                    }
-                    out[i] = rc;
+                if !(0..self.img.width).contains(&p) || !(0..self.img.height).contains(&q) {
+                    return;
                 }
+                let i = (q * self.img.width + p) as usize;
+                if let Some((s, _)) = sight
+                    && o.owner != Some(s.house)
+                    && let Some(wl) = wl
+                    && (wl.shrouded[i] || !wl.clear[i])
+                {
+                    return;
+                }
+                out[i] = rc;
+            };
+            let raw_px = match obj_px.get(&o.id) {
+                Some(&(px_x, px_y, cached)) if px_x == o.pos.x && px_y == o.pos.y => cached,
+                _ => {
+                    let computed =
+                        minimap::object_pixel(&self.grid, &self.img, o.pos.x, o.pos.y, false);
+                    obj_px.insert(o.id, (o.pos.x, o.pos.y, computed));
+                    computed
+                }
+            };
+            if o.kind == Kind::Building {
+                // spec: S-0410 F8 (around the unclamped F4 pixel of its stored position)
+                let offsets = offsets_map
+                    .entry(o.foundation)
+                    .or_insert_with(|| minimap::building_pixels(&self.img, (0, 0), o.foundation));
+                for &(dp, dq) in offsets.iter() {
+                    paint(raw_px.0 + dp, raw_px.1 + dq);
+                }
+            } else {
+                let clamp = sight.is_some_and(|(s, _)| o.owner == Some(s.house));
+                let (p, q) = if clamp {
+                    (
+                        raw_px.0.clamp(0, self.img.width - 1),
+                        raw_px.1.clamp(0, self.img.height - 1),
+                    )
+                } else {
+                    raw_px
+                };
+                paint(p, q);
             }
         }
-        out
     }
 
     /// An issued order's position in the watch radar, within the image.
@@ -631,13 +792,80 @@ const POINT_CELL_RANGE: std::ops::RangeInclusive<i32> = 0..=511; // spec: S-0110
 /// The pixels that read each shroud state, by dense cell index (the last
 /// index is the state that the cells that are not legal share, S-0409
 /// claim 14): `of[starts[j]..starts[j + 1]]` for index *j*.
-#[derive(Default)]
 struct Readers {
     starts: Vec<u32>,
     of: Vec<u32>,
+    /// Pixels with a candidate that may wrap, recomposed every update.
+    volatile: Vec<u32>,
 }
 
 impl Readers {
+    /// Finds the pixels each shroud state is read by, and the pixels whose
+    /// candidates may wrap.
+    fn new(cells: &[CellXY], w: &World, on_flat_grid: bool, watch: bool) -> Self {
+        let shared = w.cells.grid.len();
+        let quirk = w.rules().quirks.shroud_negative_odd_pair;
+        let mut pairs: Vec<(u32, u32)> = Vec::new();
+        let mut volatile = Vec::new();
+        for (i, &c) in cells.iter().enumerate() {
+            // The observer also reads the pixel's own cell for explored
+            // and live fog, even when the point test reads another cell.
+            if watch {
+                pairs.push((w.cells.idx(c).unwrap_or(shared) as u32, i as u32));
+            }
+            if !w.cells.usable(c) {
+                continue;
+            }
+            let (a, b) = shroud::point_candidates_on(ground_centre(w, c), quirk, on_flat_grid);
+            for k in std::iter::once(a).chain(b) {
+                if !POINT_CELL_RANGE.contains(&k.x) || !POINT_CELL_RANGE.contains(&k.y) {
+                    volatile.push(i as u32);
+                    continue;
+                }
+                // spec: S-0409 claim 14 (a cell that is not legal reads the shared state)
+                let j = w.cells.idx(k).unwrap_or(shared);
+                pairs.push((j as u32, i as u32));
+            }
+        }
+        pairs.sort_unstable();
+        pairs.dedup();
+        volatile.dedup();
+        let mut starts = vec![0u32; shared + 2];
+        for &(j, _) in &pairs {
+            if let Some(s) = starts.get_mut(j as usize + 1) {
+                *s += 1;
+            }
+        }
+        for j in 1..starts.len() {
+            starts[j] += starts[j - 1];
+        }
+        Self {
+            volatile,
+            starts,
+            of: pairs.into_iter().map(|(_, i)| i).collect(),
+        }
+    }
+
+    /// Append the pixels affected by changed shroud marks (S-0409 claim 14)
+    /// and keep a copy for next time. Compare equal spans in bulk.
+    fn changed_marks(&self, marks: &mut Option<Vec<u8>>, now: Option<&[u8]>, again: &mut Vec<u32>) {
+        if let (Some(old), Some(now)) = (marks.as_mut(), now) {
+            const CHUNK: usize = 64; // nocite: our comparison's chunk of marks
+            for (k, (a, b)) in old.chunks_mut(CHUNK).zip(now.chunks(CHUNK)).enumerate() {
+                if a == b {
+                    continue;
+                }
+                for (j, (x, y)) in a.iter().zip(b).enumerate() {
+                    if x != y {
+                        again.extend_from_slice(self.of(k * CHUNK + j));
+                    }
+                }
+                a.copy_from_slice(b);
+            }
+        }
+        again.extend_from_slice(&self.volatile);
+    }
+
     fn of(&self, j: usize) -> &[u32] {
         match (self.starts.get(j), self.starts.get(j + 1)) {
             (Some(&a), Some(&b)) => &self.of[a as usize..b as usize],
@@ -764,10 +992,6 @@ struct Layers {
     /// Each pixel's cell's level and slope; none for a cell that is not legal.
     ground: Vec<Option<(i8, u8)>>,
     readers: Readers,
-    /// The pixels composed again every picture.
-    volatile: Vec<u32>,
-    /// Each pixel's terrain at the display's bits.
-    plain: Vec<RadarColour>,
     /// Each pixel's shroud test (S-0410 claim 6).
     shrouded: Vec<bool>,
     /// Each pixel's colour below the objects.
@@ -786,20 +1010,12 @@ impl Layers {
             footprint: *w.cells.grid.footprint(),
             shared: w.cells.grid.len(),
             marks: house_marks(w, h).map(<[u8]>::to_vec),
-            gaps: friendly_gap_cells(w, h),
+            gaps: friendly_gap_cells(w, h).unwrap_or_default(),
             ground: r.cells.iter().map(|&c| ground_of(w, c)).collect(),
-            readers: Readers::default(),
-            volatile: Vec::new(),
-            plain: (0..n)
-                .map(|i| {
-                    let t = r.terrain.get(i).copied().unwrap_or([0, 0, 0]);
-                    minimap::radar_colour(t, view.bits)
-                })
-                .collect(),
+            readers: Readers::new(&r.cells, w, view.on_flat_grid, false),
             shrouded: vec![false; n],
             base: vec![[0, 0, 0]; n],
         };
-        l.index(r, w);
         for i in 0..n {
             l.compose(r, w, i);
         }
@@ -814,46 +1030,7 @@ impl Layers {
             && self.footprint == *w.cells.grid.footprint()
             && self.shared == w.cells.grid.len()
             && self.marks.as_ref().map(Vec::len) == house_marks(w, view.house).map(<[u8]>::len)
-            && self.plain.len() == r.cells.len()
-    }
-
-    /// Finds the pixels each shroud state is read by, and the pixels whose
-    /// candidates may wrap.
-    fn index(&mut self, r: &Radar, w: &World) {
-        let quirk = w.rules().quirks.shroud_negative_odd_pair;
-        let mut pairs: Vec<(u32, u32)> = Vec::new();
-        self.volatile.clear();
-        for (i, &c) in r.cells.iter().enumerate() {
-            if !w.cells.usable(c) {
-                continue;
-            }
-            let (a, b) = shroud::point_candidates_on(ground_centre(w, c), quirk, self.on_flat_grid);
-            for k in std::iter::once(a).chain(b) {
-                if !POINT_CELL_RANGE.contains(&k.x) || !POINT_CELL_RANGE.contains(&k.y) {
-                    self.volatile.push(i as u32);
-                    continue;
-                }
-                // spec: S-0409 claim 14 (a cell that is not legal reads the shared state)
-                let j = w.cells.idx(k).unwrap_or(self.shared);
-                pairs.push((j as u32, i as u32));
-            }
-        }
-        pairs.sort_unstable();
-        pairs.dedup();
-        self.volatile.dedup();
-        let mut starts = vec![0u32; self.shared + 2];
-        for &(j, _) in &pairs {
-            if let Some(s) = starts.get_mut(j as usize + 1) {
-                *s += 1;
-            }
-        }
-        for j in 1..starts.len() {
-            starts[j] += starts[j - 1];
-        }
-        self.readers = Readers {
-            starts,
-            of: pairs.into_iter().map(|(_, i)| i).collect(),
-        };
+            && self.base.len() == r.cells.len()
     }
 
     /// Brings the layers up to the world: composes again the pixels whose
@@ -870,30 +1047,23 @@ impl Layers {
             }
         }
         if moved {
-            self.index(r, w);
+            self.readers = Readers::new(&r.cells, w, self.on_flat_grid, false);
         }
-        if let (Some(old), Some(now)) = (self.marks.as_mut(), house_marks(w, self.house)) {
-            const CHUNK: usize = 64; // nocite: our comparison's chunk of marks
-            for (k, (a, b)) in old.chunks_mut(CHUNK).zip(now.chunks(CHUNK)).enumerate() {
-                if a == b {
-                    continue;
+        self.readers
+            .changed_marks(&mut self.marks, house_marks(w, self.house), &mut again);
+        if let Some(gaps) = friendly_gap_cells(w, self.house) {
+            if gaps != self.gaps {
+                for &j in gaps.symmetric_difference(&self.gaps) {
+                    again.extend_from_slice(self.readers.of(j as usize));
                 }
-                for (j, (x, y)) in a.iter().zip(b).enumerate() {
-                    if x != y {
-                        again.extend_from_slice(self.readers.of(k * CHUNK + j));
-                    }
-                }
-                a.copy_from_slice(b);
+                self.gaps = gaps;
             }
-        }
-        let gaps = friendly_gap_cells(w, self.house);
-        if gaps != self.gaps {
-            for &j in gaps.symmetric_difference(&self.gaps) {
+        } else if !self.gaps.is_empty() {
+            for &j in &self.gaps {
                 again.extend_from_slice(self.readers.of(j as usize));
             }
-            self.gaps = gaps;
+            self.gaps.clear();
         }
-        again.extend_from_slice(&self.volatile);
         for i in again {
             self.compose(r, w, i as usize);
         }
@@ -903,24 +1073,31 @@ impl Layers {
     fn compose(&mut self, r: &Radar, w: &World, i: usize) {
         let c = r.cells[i];
         let shrouded = minimap::cell_shrouded_on(w, self.house, c, self.on_flat_grid);
-        let t = self.plain[i];
         self.shrouded[i] = shrouded;
         self.base[i] = if in_friendly_gap(w, c, &self.gaps, self.on_flat_grid) {
             // spec: S-0410 claim 6 (in a friendly gap field: the pixel's own terrain colour, halved)
-            minimap::halved(t)
+            r.halved[i]
         } else if shrouded {
             // spec: S-0410 claim 6 (shrouded: black)
             [0, 0, 0]
         } else {
-            t
+            r.plain[i]
         };
     }
 
     /// The picture: the kept colours with the objects on top (S-0410
-    /// claims 6 and 8).
-    fn picture(&self, r: &Radar, w: &World, view: &View, arrivals: &Arrivals) -> Vec<RadarColour> {
+    /// claims 6 and 8), written into `out`.
+    fn picture_into(
+        &self,
+        r: &Radar,
+        w: &World,
+        view: &View,
+        arrivals: &Arrivals,
+        out: &mut Vec<RadarColour>,
+    ) {
         let h = self.house;
-        let mut out = self.base.clone();
+        out.clear();
+        out.extend_from_slice(&self.base);
         let (iw, ih) = (r.img.width.max(0), r.img.height.max(0));
         // spec: S-0410 claim 8 (only a pixel some object is listed at can have a winner, among the objects listed there)
         let mut listed: Vec<(usize, (i32, usize), ObjectId)> = arrivals
@@ -953,7 +1130,166 @@ impl Layers {
             }
             out[i] = rc;
         }
-        out
+    }
+}
+
+/// Incremental base-layer cache for watch-perspective radar pictures
+/// (`Vision::Player` and `Vision::Fog`): tracks shroud marks, ground height
+/// changes, and optional fog sight bitmap so unchanged pixels are not
+/// re-evaluated every tick.
+struct WatchLayers {
+    house: HouseId,
+    rules: Arc<SimRules>,
+    footprint: Footprint,
+    shared: usize,
+    dummy: bool,
+    fog: bool,
+    revisions: Option<WatchRevisions>,
+    marks: Option<Vec<u8>>,
+    /// One F3 mapping shared by terrain, fog and object visibility.
+    cells: Arc<[CellXY]>,
+    /// Deduplicated legal cells referenced by `cells`, paired with their
+    /// grid index and last observed `(level, slope)`.
+    unique_ground: Vec<GroundTrack>,
+    readers: Readers,
+    explored: Vec<bool>,
+    shrouded: Vec<bool>,
+    clear: Vec<bool>,
+    base: Vec<RadarColour>,
+}
+
+impl WatchLayers {
+    fn new(
+        r: &Radar,
+        w: &World,
+        sight: &super::watch::Sight,
+        revisions: Option<WatchRevisions>,
+    ) -> Self {
+        let n = r.plain.len();
+        let h = sight.house;
+        let cells = r.cells_for(w);
+        let mut unique: Vec<(usize, CellXY)> = cells
+            .iter()
+            .filter_map(|&c| w.cells.idx(c).map(|idx| (idx, c)))
+            .collect();
+        unique.sort_unstable_by_key(|&(idx, _)| idx);
+        unique.dedup_by_key(|x| x.0);
+        let unique_ground = unique
+            .into_iter()
+            .map(|(idx, cell)| GroundTrack {
+                cell,
+                idx,
+                ground: ground_of(w, cell),
+            })
+            .collect();
+        let mut l = Self {
+            house: h,
+            rules: w.rules_arc(),
+            footprint: *w.cells.grid.footprint(),
+            shared: w.cells.grid.len(),
+            dummy: w.dummy_house(Some(h)),
+            fog: sight.fog(),
+            revisions,
+            marks: house_marks(w, h).map(<[u8]>::to_vec),
+            unique_ground,
+            readers: Readers::new(&cells, w, true, true),
+            cells,
+            explored: vec![false; n],
+            shrouded: vec![false; n],
+            clear: vec![false; n],
+            base: vec![[0, 0, 0]; n],
+        };
+        for i in 0..n {
+            l.compose_pixel(r, w, sight, i);
+        }
+        l
+    }
+
+    fn fits(&self, r: &Radar, w: &World, sight: &super::watch::Sight) -> bool {
+        self.house == sight.house
+            && std::ptr::eq(Arc::as_ptr(&self.rules), w.rules())
+            && self.footprint == *w.cells.grid.footprint()
+            && self.shared == w.cells.grid.len()
+            && self.dummy == w.dummy_house(Some(sight.house))
+            && self.marks.as_ref().map(Vec::len) == house_marks(w, sight.house).map(<[u8]>::len)
+            && self.base.len() == r.plain.len()
+    }
+
+    fn update(
+        &mut self,
+        r: &Radar,
+        w: &World,
+        sight: &super::watch::Sight,
+        revisions: Option<WatchRevisions>,
+    ) {
+        if revisions.is_some() && self.revisions == revisions {
+            return;
+        }
+        let mut again: Vec<u32> = Vec::new();
+        let mut moved = false;
+        for track in &mut self.unique_ground {
+            let g = ground_of(w, track.cell);
+            if g != track.ground {
+                track.ground = g;
+                again.extend_from_slice(self.readers.of(track.idx));
+                moved = true;
+            }
+        }
+        if moved {
+            self.readers = Readers::new(&self.cells, w, true, true);
+        }
+        self.readers
+            .changed_marks(&mut self.marks, house_marks(w, self.house), &mut again);
+        for i in again {
+            self.compose_pixel(r, w, sight, i as usize);
+        }
+
+        let new_fog = sight.fog();
+        let fog_changed = new_fog != self.fog;
+        let sight_may_differ = new_fog
+            && (revisions.is_none() || self.revisions.map(|r| r.1) != revisions.map(|r| r.1));
+        self.fog = new_fog;
+        self.revisions = revisions;
+
+        if fog_changed || sight_may_differ {
+            for i in 0..self.base.len() {
+                if !self.explored[i] {
+                    self.clear[i] = false;
+                    self.base[i] = [0, 0, 0];
+                    continue;
+                }
+                let cl = if new_fog {
+                    self.cells.get(i).is_some_and(|&c| sight.clear(w, c))
+                } else {
+                    true
+                };
+                self.clear[i] = cl;
+                self.base[i] = if cl { r.plain[i] } else { r.halved[i] };
+            }
+        }
+    }
+
+    fn compose_pixel(&mut self, r: &Radar, w: &World, sight: &super::watch::Sight, i: usize) {
+        let Some(&c) = self.cells.get(i) else {
+            self.explored[i] = false;
+            self.shrouded[i] = true;
+            self.clear[i] = false;
+            self.base[i] = [0, 0, 0];
+            return;
+        };
+        let exp = sight.explored(w, c);
+        let shr = minimap::cell_shrouded_on(w, self.house, c, true);
+        let cl = exp && sight.clear(w, c);
+        self.explored[i] = exp;
+        self.shrouded[i] = shr;
+        self.clear[i] = cl;
+        self.base[i] = if !exp {
+            [0, 0, 0]
+        } else if cl {
+            r.plain[i]
+        } else {
+            r.halved[i]
+        };
     }
 }
 
@@ -1000,18 +1336,19 @@ fn ground_centre(w: &World, c: CellXY) -> Pos {
 
 /// The cells covered by gap fields friendly to the house (S-0410 Terms):
 /// its own or an ally's (its side), or any field once it is defeated.
-fn friendly_gap_cells(w: &World, h: HouseId) -> BTreeSet<u32> {
+/// No generator means no set to construct and no need to test defeat.
+fn friendly_gap_cells(w: &World, h: HouseId) -> Option<BTreeSet<u32>> {
+    let mut fields = w.objects.values().filter_map(|o| o.econ.sight.gap.as_ref());
+    let first = fields.next()?;
     let defeated = victory::defeated(w, h);
     let mut out = BTreeSet::new();
-    for o in w.objects.values() {
+    for g in std::iter::once(first).chain(fields) {
         // spec: S-0410 Terms (a friendly gap field: the house's own or an ally's, any once the house is defeated)
-        if let Some(g) = &o.econ.sight.gap
-            && (defeated || w.allied(Some(h), g.owner))
-        {
+        if defeated || w.allied(Some(h), g.owner) {
             out.extend(g.cells.iter().copied());
         }
     }
-    out
+    Some(out)
 }
 
 /// Whether a cell lies in a friendly gap field (S-0410 claim 6).
@@ -1029,4 +1366,435 @@ fn in_friendly_gap(w: &World, c: CellXY, cells: &BTreeSet<u32>, on_flat_grid: bo
     let inside = |c: CellXY| w.cells.idx(c).is_some_and(|i| cells.contains(&(i as u32)));
     // spec: S-0410 claim 6 (for odd z the gap test needs both candidate cells in a friendly gap field)
     inside(a) && b.is_none_or(inside)
+}
+
+#[cfg(test)]
+mod watch_unit_tests {
+    use super::*;
+    use crate::mapview::watch::Sight;
+    use glasnost_sim::cloak::{
+        CloakState,
+        disguise::{Disguise, DisguiseAs},
+    };
+    use glasnost_sim::testkit;
+
+    /// Direct uncached reference implementation of watch radar composition
+    /// using `minimap::listed` + `minimap::shown` + per-pixel `s.explored`/`s.clear`.
+    fn reference_watch_rgba(r: &Radar, w: &World, sight: Option<&Sight>) -> Vec<u8> {
+        let cells = minimap::pixel_cells(&r.grid, &r.img, w.rules().quirks.radar_pixel_cell_shift);
+        let mut out = vec![0u8; (SIZE.0 * SIZE.1 * 4) as usize];
+        for px in out.as_chunks_mut::<4>().0 {
+            px[3] = 255;
+        }
+        let size = (r.img.width.max(0) * r.img.height.max(0)) as usize;
+        let mut buf: Vec<RadarColour> = (0..size)
+            .map(|i| {
+                let plain = r
+                    .terrain
+                    .get(i)
+                    .copied()
+                    .map_or([0, 0, 0], |t| minimap::radar_colour(t, DISPLAY_BITS));
+                let Some(s) = sight else { return plain };
+                let Some(&c) = cells.get(i) else {
+                    return [0, 0, 0];
+                };
+                if !s.explored(w, c) {
+                    [0, 0, 0]
+                } else if s.clear(w, c) {
+                    plain
+                } else {
+                    minimap::halved(plain)
+                }
+            })
+            .collect();
+        for o in w.objects.values() {
+            if !watch_listed(w, o) {
+                continue;
+            }
+            let pixels = if let Some(s) = sight {
+                if !s.radar(w, o) {
+                    continue;
+                }
+                minimap::listed(w, s.house, o.id, &r.grid, &r.img)
+            } else if o.kind == Kind::Building {
+                let top = minimap::object_pixel(&r.grid, &r.img, o.pos.x, o.pos.y, false);
+                minimap::building_pixels(&r.img, top, o.foundation)
+            } else {
+                vec![minimap::object_pixel(
+                    &r.grid, &r.img, o.pos.x, o.pos.y, false,
+                )]
+            };
+            let owner = sight.map_or(o.owner, |s| {
+                glasnost_sim::cloak::view::radar_house(w, o.id, Some(s.house))
+            });
+            let c = owner.map_or(r.neutral, |h| {
+                r.colours
+                    .get(usize::from(h.0))
+                    .copied()
+                    .unwrap_or(NO_HOUSE_COLOUR)
+            });
+            let rc = minimap::radar_colour(c, DISPLAY_BITS);
+            for (p, q) in pixels {
+                if !(0..r.img.width).contains(&p) || !(0..r.img.height).contains(&q) {
+                    continue;
+                }
+                let i = (q * r.img.width + p) as usize;
+                if let Some(s) = sight {
+                    if !minimap::shown(w, s.house, o.id, (p, q), &r.grid, &r.img) {
+                        continue;
+                    }
+                    if o.owner != Some(s.house) && cells.get(i).is_none_or(|&c| !s.clear(w, c)) {
+                        continue;
+                    }
+                }
+                buf[i] = rc;
+            }
+        }
+        r.blit(&buf, &mut out);
+        out
+    }
+
+    fn test_rules(shift: bool) -> glasnost_rules::schema::Ruleset {
+        let mut rules = testkit::ruleset();
+        rules
+            .registries
+            .entry("buildings".into())
+            .or_default()
+            .push("YARD".into());
+        let mut yard = glasnost_rules::sim::BuildingType {
+            strength: Some(500),
+            foundation: Some([2, 2]),
+            ..Default::default()
+        };
+        yard.econ.sight = Some(6);
+        rules.sim.buildings.insert("YARD".into(), yard);
+        rules.globals.quirks.radar_pixel_cell_shift = shift;
+        rules
+    }
+
+    // spec: S-0410 claims 6, 7 and 8, F3, F4 and F8 (pixel-cell mapping under quirks.radar_pixel_cell_shift on and off, shroud and terrain base colours, radar object visibility, building F8 pixel sets and mobile F4 pixels), S-0516 claims 27 and 38 (a cloaked enemy without sensor coverage is hidden on radar; a disguised enemy takes its disguise house's radar colour)
+    // design: watch mode (overview, player vision and live-fog perspectives with cached WatchLayers base, object-pixel and foundation caches, and watch_rgba_into buffer reuse match the direct uncached reference)
+    #[test]
+    fn watch_rgba_matches_reference_across_visions_entities_and_shift() {
+        for shift in [true, false] {
+            let rules = test_rules(shift);
+            let mut w = testkit::game_with(&rules, 40, 2);
+            let c0 = testkit::mid(40, 0, 0);
+            let c1 = testkit::mid(40, 4, 2);
+            let c2 = testkit::mid(40, -3, 3);
+            let c3 = testkit::mid(40, 2, -4);
+            let c4 = testkit::mid(40, -6, -5);
+            shroud::area_reveal(&mut w, HouseId(0), Pos::centre(c0, 0), 10);
+
+            let b_own = testkit::spawn(&mut w, Kind::Building, "YARD", 0, c0, 0);
+            let b_enemy = testkit::spawn(&mut w, Kind::Building, "YARD", 1, c1, 0);
+            let v_own = testkit::spawn(&mut w, Kind::Vehicle, "CART", 0, c2, 0);
+            let v_cloaked = testkit::spawn(&mut w, Kind::Vehicle, "CART", 1, c3, 0);
+            let v_disguised = testkit::spawn(&mut w, Kind::Vehicle, "CART", 1, c4, 0);
+            w.obj_mut(b_own).unwrap().foundation = (3, 3);
+            w.obj_mut(b_enemy).unwrap().foundation = (2, 2);
+            // spec: S-0516 claim 27 (cloaked enemy hidden on radar without sensor coverage)
+            w.obj_mut(v_cloaked).unwrap().cloak.state = CloakState::Cloaked;
+            // spec: S-0516 claim 38 (disguised enemy drawn in its disguise house's radar colour)
+            w.obj_mut(v_disguised).unwrap().cloak.disguise = Some(Disguise {
+                what: Some(DisguiseAs::Vehicle(0)),
+                house: Some(HouseId(0)),
+                since: 0,
+            });
+            testkit::run(&mut w, 1);
+            // Give active sight around c0 & c1 so Fog differs from Player.
+            let mut seen_cells = Vec::new();
+            for dy in -5..=5 {
+                for dx in -5..=5 {
+                    let cell = CellXY::new(c0.x + dx, c0.y + dy);
+                    if let Some(i) = w.cells.idx(cell) {
+                        seen_cells.push(i as u32);
+                    }
+                }
+            }
+            w.obj_mut(b_own).unwrap().econ.sight.sight = Some(shroud::Applied {
+                owner: Some(HouseId(0)),
+                houses: vec![HouseId(0)],
+                cells: seen_cells,
+            });
+            let _ = v_own;
+
+            let colours = vec![[220, 40, 40], [40, 120, 240]];
+            let tiles = BTreeMap::new();
+            let r = Radar::new(&w, Theater::Temperate, &tiles, colours, [180, 180, 180])
+                .expect("radar builds");
+
+            // design: watch mode (overview with no sight shows unshrouded terrain and every watch-listed object)
+            assert_eq!(r.rgba(&w, None), reference_watch_rgba(&r, &w, None));
+
+            // design: watch mode (player vision and live-fog perspectives, repeated calls with object move and sight change)
+            let s_player = Sight::new(&w, HouseId(0), false);
+            assert_eq!(
+                r.watch_rgba(&w, &s_player),
+                reference_watch_rgba(&r, &w, Some(&s_player))
+            );
+            // Move an enemy vehicle and ensure pixel cache follows.
+            w.obj_mut(v_disguised).unwrap().pos = Pos::centre(c1, 0);
+            assert_eq!(
+                r.watch_rgba(&w, &s_player),
+                reference_watch_rgba(&r, &w, Some(&s_player))
+            );
+
+            let s_fog = Sight::new(&w, HouseId(0), true);
+            let mut buf = Vec::new();
+            r.watch_rgba_into(&w, &s_fog, Some((1, 1)), &mut buf);
+            assert_eq!(buf, reference_watch_rgba(&r, &w, Some(&s_fog)));
+            let cap = buf.capacity();
+            // Second call reuses allocation with zero reallocations.
+            r.watch_rgba_into(&w, &s_fog, Some((1, 1)), &mut buf);
+            assert_eq!(buf.capacity(), cap);
+            assert_eq!(buf, reference_watch_rgba(&r, &w, Some(&s_fog)));
+        }
+    }
+
+    fn coloured_radar(w: &World) -> Radar {
+        let tiles = w
+            .cells
+            .grid
+            .iter()
+            .map(|(c, _)| (c, [128, 160, 192]))
+            .collect();
+        Radar::new(
+            w,
+            Theater::Temperate,
+            &tiles,
+            vec![[224, 40, 40], [40, 120, 240]],
+            [160; 3],
+        )
+        .unwrap()
+    }
+
+    // spec: S-0410 claims 6, 7 and 8, F3 and F4 (the world decides which
+    // cell the pixel tests). Design: watch fog also reads that cell.
+    #[test]
+    fn a_changed_shift_remaps_exploration_fog_and_enemy_pixels_together() {
+        let house = HouseId(0);
+        for shift in [false, true] {
+            let original = testkit::game_with(&test_rules(!shift), 40, 2);
+            let mut w = testkit::game_with(&test_rules(shift), 40, 2);
+            let mut reused = coloured_radar(&original);
+            let mut fresh = coloured_radar(&w);
+
+            // Either side of this cell boundary projects to the same F4
+            // pixel. Put the cart on the side the current F3 rule reads.
+            let cell = testkit::mid(40, i32::from(shift), 3);
+            let mut pos = Pos::centre(cell, 0);
+            pos.x += if shift { -64 } else { 64 };
+            pos.y -= 64;
+            let (x, y) = fresh.watch_marker(pos).unwrap();
+            assert_eq!(fresh.cell_at(&w, x, y), Some(cell));
+            assert_ne!(reused.cell_at(&original, x, y), Some(cell));
+            let at = ((y * SIZE.0 + x) * 4) as usize;
+            let check = |w: &World, fog: bool, expected: Rgb| {
+                let sight = Sight::new(w, house, fog);
+                let picture = reused.watch_rgba(w, &sight);
+                assert_eq!(&picture[at..at + 3], &expected, "shift {shift}, fog {fog}");
+                assert_eq!(picture, fresh.watch_rgba(w, &sight));
+            };
+            // Warm both mappings before changing a single shroud mark.
+            let original_sight = Sight::new(&original, house, false);
+            let before = reused.watch_rgba(&original, &original_sight);
+            check(&w, false, [0; 3]);
+            shroud::area_reveal(&mut w, house, pos, 2);
+            let idx = w.cells.idx(cell).unwrap();
+            let marks = &mut w.econ.shroud.houses[0].as_mut().unwrap().marks;
+            let explored = marks[idx];
+            marks.fill(0);
+            marks[idx] = explored;
+            // spec: S-0410 claim 9, F7 (tile channels halved). Watch fog
+            // halves the displayed terrain once more.
+            check(&w, false, [64, 80, 96]);
+            check(&w, true, [32, 40, 48]);
+
+            // The one explored cell acquires live sight of the enemy.
+            let id = testkit::spawn(&mut w, Kind::Vehicle, "CART", 1, cell, 0);
+            let cart = w.obj_mut(id).unwrap();
+            cart.pos = pos;
+            cart.econ.sight.sight = Some(shroud::Applied {
+                owner: Some(HouseId(1)),
+                houses: vec![house],
+                cells: vec![idx as u32],
+            });
+            check(&w, true, [40, 120, 240]);
+            assert_eq!(before, reused.watch_rgba(&original, &original_sight));
+
+            // Ordinary play's uncached fallback also uses the current F3.
+            w.houses[0].econ.radar.available = true;
+            let terrain = reused.rgba(&w, Some(house));
+            assert_eq!(&terrain[at..at + 3], &[64, 80, 96]);
+            assert_eq!(terrain, fresh.rgba(&w, Some(house)));
+            reused.observe(&w, Some(house));
+            fresh.observe(&w, Some(house));
+            let enemy = reused.rgba(&w, Some(house));
+            assert_eq!(&enemy[at..at + 3], &[40, 120, 240]);
+            assert_eq!(enemy, fresh.rgba(&w, Some(house)));
+        }
+    }
+
+    // spec: S-0410 claims 7, 8, 10 and 16. Design: changes to arrivals,
+    // flashes and colours can all require an upload between ticks.
+    #[test]
+    fn picture_revisions_distinguish_replacement_and_direct_edits_but_not_draws() {
+        let mut w = testkit::game_with(&test_rules(true), 40, 2);
+        let house = HouseId(0);
+        let id = testkit::spawn(&mut w, Kind::Vehicle, "CART", 0, testkit::mid(40, 0, 0), 0);
+        w.houses[0].econ.radar.available = true;
+        w.econ.shroud.houses[0]
+            .as_mut()
+            .unwrap()
+            .discovered
+            .insert(id);
+        let mut revisions = BTreeSet::new();
+        let mut draw = |r: &Radar| {
+            let revision = r.picture_revision();
+            assert!(revisions.insert(revision));
+            let picture = r.rgba(&w, Some(house));
+            assert_eq!(revision, r.picture_revision());
+            assert_eq!(picture, r.rgba_composed(&w, Some(house)));
+            picture
+        };
+        let mut r = coloured_radar(&w);
+        let terrain = draw(&r);
+        r.observe(&w, Some(house));
+        let normal = draw(&r);
+        assert_ne!(normal, terrain);
+        r.start_flashes(&[id], &w);
+        assert_eq!(draw(&r), normal);
+        r.set_flash_times(FlashTimes {
+            frame: 1,
+            combat: 2,
+        });
+        assert_ne!(draw(&r), normal);
+        r.end_flashes();
+        assert_eq!(draw(&r), normal);
+        r.count_flashes(&[], &w);
+        assert_eq!(draw(&r), normal);
+        r.set_house_colours(vec![[32, 224, 48]]);
+        assert_ne!(draw(&r), normal);
+        r.adopt_arrivals(Arrivals::default());
+        assert_eq!(draw(&r), terrain);
+        assert_eq!(draw(&coloured_radar(&w)), terrain);
+    }
+
+    // spec: S-0410 claims 1, 2, 6, 7 and 8 (an active powered radar building makes radar available in the house update; a friendly gap field halves its covered terrain pixels' channel values and removing the field restores the unhalved terrain, under quirks.radar_pixel_cell_shift on and off; render perf batch RP11, #137: Layers' no-gap fast path matches minimap::compose_kept across addition and removal)
+    #[test]
+    fn friendly_gap_fast_path_tracks_gap_addition_and_removal() {
+        for shift in [true, false] {
+            let mut rules = test_rules(shift);
+            // spec: S-0410 claim 1 (a powered radar building qualifies for radar)
+            let yard = rules.sim.buildings.get_mut("YARD").expect("YARD type");
+            yard.econ.radar = Some(true);
+            yard.econ.power = Some(100);
+            let mut w = testkit::game_with(&rules, 40, 2);
+            let c0 = testkit::mid(40, 0, 0);
+            shroud::area_reveal(&mut w, HouseId(0), Pos::centre(c0, 0), 12);
+            let b = testkit::spawn(&mut w, Kind::Building, "YARD", 0, c0, 0);
+            // spec: S-0410 claim 2 (a building entry schedules a radar recheck in the next house update)
+            testkit::run(&mut w, 1);
+            assert!(
+                radar::available(&w, HouseId(0)),
+                "house 0 radar must be available, shift {shift}"
+            );
+
+            // Non-black tile colours so unhalved terrain pixels are clearly non-black and
+            // strictly change when halved under S-0410 claim 6.
+            let tiles: BTreeMap<CellXY, Rgb> = w
+                .cells
+                .grid
+                .iter()
+                .map(|(c, _)| {
+                    let (x, y) = (c.x.rem_euclid(256), c.y.rem_euclid(256));
+                    let colour = [
+                        (80 + (x * 37) % 160) as u8,
+                        (80 + (y * 53) % 160) as u8,
+                        (80 + ((x + y) * 11) % 160) as u8,
+                    ];
+                    (c, colour)
+                })
+                .collect();
+            let house0_colour: Rgb = [220, 40, 40];
+            let house0_rc = minimap::radar_colour(house0_colour, DISPLAY_BITS);
+            let house0_px: [u8; 4] = [
+                (house0_rc[0] << (8 - DISPLAY_BITS.0[0])) as u8,
+                (house0_rc[1] << (8 - DISPLAY_BITS.0[1])) as u8,
+                (house0_rc[2] << (8 - DISPLAY_BITS.0[2])) as u8,
+                255,
+            ];
+            let mut r = Radar::new(
+                &w,
+                Theater::Temperate,
+                &tiles,
+                vec![house0_colour, [40, 120, 240]],
+                [180, 180, 180],
+            )
+            .expect("radar builds");
+            r.observe(&w, Some(HouseId(0)));
+
+            // spec: S-0410 claim 6 (no gap field -> unhalved terrain; Layers' no-gap fast path matches reference)
+            let before = r.rgba(&w, Some(HouseId(0)));
+            assert_eq!(
+                before,
+                r.rgba_composed(&w, Some(HouseId(0))),
+                "no gap field, shift {shift}"
+            );
+            assert!(
+                before
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .any(|&px| px != [0, 0, 0, 255] && px != house0_px),
+                "radar image must contain non-black terrain pixels, shift {shift}"
+            );
+            // Steady-state update with no gaps still matches.
+            assert_eq!(
+                r.rgba(&w, Some(HouseId(0))),
+                before,
+                "repeated no-gap update, shift {shift}"
+            );
+
+            // spec: S-0410 claim 6 (adding a friendly gap field halves covered terrain pixels)
+            let mut cells = Vec::new();
+            for dy in -3..=3 {
+                for dx in -3..=3 {
+                    if let Some(i) = w.cells.idx(CellXY::new(c0.x + dx, c0.y + dy)) {
+                        cells.push(i as u32);
+                    }
+                }
+            }
+            w.obj_mut(b).unwrap().econ.sight.gap = Some(shroud::Gap {
+                owner: Some(HouseId(0)),
+                houses: vec![HouseId(1)],
+                cells,
+                explored_at_start: Vec::new(),
+            });
+            let with_gap = r.rgba(&w, Some(HouseId(0)));
+            assert_eq!(
+                with_gap,
+                r.rgba_composed(&w, Some(HouseId(0))),
+                "with friendly gap field, shift {shift}"
+            );
+            assert_ne!(
+                with_gap, before,
+                "friendly gap field must halve covered terrain pixels, shift {shift}"
+            );
+
+            // spec: S-0410 claim 6 (removing the gap field invalidates halved pixels and restores plain terrain)
+            w.obj_mut(b).unwrap().econ.sight.gap = None;
+            let after = r.rgba(&w, Some(HouseId(0)));
+            assert_eq!(
+                after,
+                r.rgba_composed(&w, Some(HouseId(0))),
+                "after removing gap field, shift {shift}"
+            );
+            assert_eq!(
+                after, before,
+                "removing gap field must restore the exact unhalved image, shift {shift}"
+            );
+        }
+    }
 }

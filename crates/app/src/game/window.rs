@@ -27,7 +27,7 @@ use super::client::{Done, run_job};
 use super::native_jobs::{Finished, Loader};
 use super::play::Button;
 use super::pump::Pump;
-use super::session::{MAP_IMAGE, Session};
+use super::session::{MAP_IMAGE, RADAR_IMAGE, Session};
 use super::touch;
 use crate::Status;
 use crate::redraw::{Drawn, Hidden, now_ms};
@@ -1163,7 +1163,7 @@ impl GpuDraw {
         if let Some(s) = &mut client.session {
             s.watch_texture_limit(device.limits().max_texture_dimension_2d);
         }
-        let (list, images) = client.frame();
+        let (list, images, radar_changed) = client.prepare_frame();
         self.laps = DrawLaps {
             hud: self.lap() - start,
             ..DrawLaps::default()
@@ -1193,6 +1193,17 @@ impl GpuDraw {
         self.batch.upload_atlas(queue, &mut painter.atlas);
         for (id, w, h, rgba) in &images.changed {
             self.batch.set_image(device, queue, *id, *w, *h, rgba);
+        }
+        if radar_changed {
+            let (w, h) = glasnost_ui::hud::RADAR;
+            self.batch.set_image(
+                device,
+                queue,
+                RADAR_IMAGE,
+                w as u32,
+                h as u32,
+                &client.radar_sent,
+            );
         }
         painter.quads_into(&list, &mut self.quads);
         self.size = size;

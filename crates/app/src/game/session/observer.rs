@@ -1,10 +1,12 @@
 //! design: watch mode. The player being inspected is a camera subject,
 //! never a local player. This state belongs to this one client session.
 
+use std::cell::RefCell;
+
 use super::activity::{Activity, Cue};
 use super::{
-    DrawList, EdgeScroll, HouseId, HudHit, Modifiers, PauseHit, Point, Session, SimKind, TypeRef,
-    colour, live, project_lifted, victory,
+    DrawList, EdgeScroll, HouseId, HudHit, Modifiers, ObjectId, PauseHit, Point, Session, SimKind,
+    TypeRef, colour, project_lifted, victory,
 };
 use crate::mapview::watch::Sight;
 use glasnost_sim::world::{Pos, World};
@@ -17,6 +19,37 @@ pub(super) enum Press {
     Options(PauseHit),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct WatchCacheKey {
+    pub tick: i32,
+    pub ticks_run: i32,
+    pub house: Option<HouseId>,
+    pub vision: Vision,
+    pub sight_rev: u64,
+    pub world_rev: u64,
+    pub strings_rev: u64,
+    pub radar_present: bool,
+    pub marker: Option<Point>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct SelectedKey {
+    pub id: ObjectId,
+    pub visible: bool,
+    pub health: i32,
+    pub strength: i32,
+    pub owner: Option<HouseId>,
+    pub kind: SimKind,
+    pub type_index: u32,
+    pub strings_rev: u64,
+}
+
+pub(super) struct WatchCache {
+    pub key: WatchCacheKey,
+    pub selected_key: Option<SelectedKey>,
+    pub model: watch::WatchModel,
+}
+
 #[derive(Default)]
 pub(super) struct Observer {
     pub house: Option<HouseId>,
@@ -24,6 +57,8 @@ pub(super) struct Observer {
     pub following: bool,
     pub activity: Activity,
     pub sight: Option<Sight>,
+    /// Monotonic revision bumped whenever `sight` is replaced or cleared.
+    pub sight_rev: u64,
     // A defeat, resize or production update can replace a control before
     // the pointer comes up. A release must still be over the same action.
     pub pressed: Option<Press>,
@@ -31,7 +66,10 @@ pub(super) struct Observer {
     // Pressing a number with the pointer resting on the edge should
     // actually follow the player. A fresh pointer movement takes over.
     pub parked: Option<Point>,
-    page: usize,
+    pub(super) page: usize,
+    /// Cached simulation-derived watch model; cheap view fields (`zoom`,
+    /// `view_box`, `following`, `page`) refresh in O(1) between ticks.
+    pub(super) watch_cache: RefCell<Option<WatchCache>>,
 }
 
 fn home(w: &World, house: HouseId) -> Option<Pos> {
@@ -232,11 +270,12 @@ impl Session {
                 self.press_image = None;
             }
         }
-        if let Some(live) = &mut self.loaded.live {
+        if let Some(live) = &mut self.resources.loaded.live {
             live.set_watch_sight(sight.clone());
             live.set_marks(&self.play.selection, self.hover_mark);
         }
         self.observer.sight = sight;
+        self.observer.sight_rev = self.observer.sight_rev.wrapping_add(1);
     }
 
     fn follow_orders(&mut self) {
@@ -304,24 +343,23 @@ impl Session {
     }
 
     pub(super) fn watch_name(&self, t: TypeRef) -> String {
-        let raw = live::type_name(self.play.game.world.rules(), t.kind, t.index);
         // spec: S-0004 claim 17 (resolved type name where present)
-        let display = live::import_kind(t.kind)
-            .map(|k| self.display_name(k, &raw))
-            .unwrap_or_default();
-        if display.is_empty() {
-            raw
-        } else {
-            String::from_utf16_lossy(&display)
-        }
+        self.cached_watch_name_ready(t)
     }
 
-    pub(super) fn watch_profile(&self, units: Vec<(TypeRef, i32)>) -> Option<watch::Profile> {
-        let house = self.observer.house?;
-        let marker = self
-            .marker_position()
+    pub(super) fn watch_marker(&self) -> Option<Point> {
+        self.observer.house?;
+        self.marker_position()
             .and_then(|pos| self.radar.as_ref()?.watch_marker(pos))
-            .map(|(x, y)| Point::new(x, y));
+            .map(|(x, y)| Point::new(x, y))
+    }
+
+    pub(super) fn watch_profile(
+        &self,
+        units: Vec<(TypeRef, i32)>,
+        marker: Option<Point>,
+    ) -> Option<watch::Profile> {
+        let house = self.observer.house?;
         Some(watch::Profile {
             house,
             following: self.observer.following,

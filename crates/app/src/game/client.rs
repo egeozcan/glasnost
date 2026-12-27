@@ -228,6 +228,18 @@ struct TwoFingerPan {
     last_mid: Point,
 }
 
+/// Inputs to the radar picture, including edits between ticks and
+/// switching the watched player (design: render #523).
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct RadarKey {
+    tick: i32,
+    changes: u64,
+    picture: Option<u64>,
+    world: u64,
+    local: Option<HouseId>,
+    sight: u64,
+}
+
 /// The client.
 pub struct Client {
     /// The screens.
@@ -296,15 +308,13 @@ pub struct Client {
     pub setup_targets: Targets<SetupHit>,
     /// The end screen's targets of the last frame.
     pub end_targets: Targets<()>,
-    radar_tick: i32,
-    /// The session's [`Session::radar_changes`] when the radar picture was
-    /// last made: a change without a tick makes it again (design: render
-    /// (#523)).
-    radar_changes: u64,
-    /// The radar picture last sent to the device; a tick's picture equal
-    /// to it is not sent again, unless `radar_tick` is −1 (a new game or a
-    /// new device: the device's copy is not known) (design: render (#137)).
-    radar_sent: Vec<u8>,
+    /// Cleared on a new game or device to force the first upload.
+    radar_key: Option<RadarKey>,
+    /// The radar picture last sent to the device (design: render #137).
+    pub(super) radar_sent: Vec<u8>,
+    /// Alternates with `radar_sent` on a changed picture. The GPU borrows
+    /// the upload directly, so both RGBA allocations stay on the client.
+    radar_buf: Vec<u8>,
     cpu_images: BTreeMap<u32, CpuImage>,
     /// The multiplayer screen's fields.
     pub netform: NetForm,
@@ -462,9 +472,9 @@ impl Client {
             menu_targets: Targets::new(),
             setup_targets: Targets::new(),
             end_targets: Targets::new(),
-            radar_tick: -1,
-            radar_changes: 0,
+            radar_key: None,
             radar_sent: Vec::new(),
+            radar_buf: Vec::new(),
             cpu_images: BTreeMap::new(),
             netform: NetForm {
                 build: net::BUILD.into(),
@@ -969,7 +979,7 @@ impl Client {
                     Ok(mut s) => {
                         // spec: S-0015 State and ordering (the string table is read once, when the program starts; each game gets the install's copy)
                         if s.strings.is_none() {
-                            s.strings = self.install.as_ref().and_then(|i| i.strings.clone());
+                            s.set_strings(self.install.as_ref().and_then(|i| i.strings.clone()));
                         }
                         for p in &s.problems {
                             log::info!("game load: {p}");
@@ -991,7 +1001,7 @@ impl Client {
                         // spec: S-0202 claim 8 (the unsynchronised stream takes the game's seed)
                         self.unsync = Rng::new(s.play.game.replay().setup.seed);
                         self.pacer.reset();
-                        self.radar_tick = -1;
+                        self.radar_key = None;
                         self.game_serial += 1;
                         self.session = Some(s);
                         self.apply_settings();
@@ -2523,6 +2533,19 @@ impl Client {
     /// options menu and the notices over the battlefield are (the
     /// battlefield keeps its own pixels).
     pub fn frame(&mut self) -> (DrawList, FrameImages) {
+        let (list, mut images, radar_changed) = self.prepare_frame();
+        if radar_changed {
+            let (w, h) = glasnost_ui::hud::RADAR;
+            images
+                .changed
+                .push((RADAR_IMAGE, w as u32, h as u32, self.radar_sent.clone()));
+        }
+        (list, images)
+    }
+
+    /// Like [`Self::frame`], but the GPU can upload a changed radar
+    /// directly from `radar_sent`. The last return value tells it when.
+    pub(super) fn prepare_frame(&mut self) -> (DrawList, FrameImages, bool) {
         let scale = self.ui_scale();
         let size = scale.ui;
         let hover = self.pointer.map(|p| scale.to_ui(p));
@@ -2652,21 +2675,28 @@ impl Client {
                             let v = s.view();
                             changed.push((MAP_IMAGE, v.size.0, v.size.1, s.map_rgba()));
                         }
-                        let tick = s.play.game.world.tick;
-                        // design: render (#523): a tick, or a change without one (spec: S-0410 claim 16, a select group press shows t = C before the next tick)
-                        let changes = s.radar_changes();
-                        if (tick != self.radar_tick || changes != self.radar_changes)
-                            && let Some(rgba) = s.radar_rgba()
-                        {
+                        // spec: S-0410 claim 16. A group press can change
+                        // the picture before the next tick, as can a direct
+                        // edit to the radar, world or watched player's sight.
+                        let (world, sight) = s
+                            .watch_radar_revision()
+                            .unwrap_or_else(|| (s.play.game.revision(), 0));
+                        let key = RadarKey {
+                            tick: s.play.game.world.tick,
+                            changes: s.radar_changes(),
+                            picture: s.radar.as_ref().map(|r| r.picture_revision()),
+                            world,
+                            local: s.play.local,
+                            sight,
+                        };
+                        let mut radar_changed = false;
+                        if self.radar_key != Some(key) && s.radar_rgba_into(&mut self.radar_buf) {
                             // design: render (#137) (an unchanged picture is not sent again)
-                            if self.radar_tick == -1 || rgba != self.radar_sent {
-                                self.radar_sent.clear();
-                                self.radar_sent.extend_from_slice(&rgba);
-                                let (w, h) = glasnost_ui::hud::RADAR;
-                                changed.push((RADAR_IMAGE, w as u32, h as u32, rgba));
+                            if self.radar_key.is_none() || self.radar_buf != self.radar_sent {
+                                std::mem::swap(&mut self.radar_sent, &mut self.radar_buf);
+                                radar_changed = true;
                             }
-                            self.radar_tick = tick;
-                            self.radar_changes = changes;
+                            self.radar_key = Some(key);
                         }
                         let v = s.view();
                         self.painter
@@ -2676,7 +2706,7 @@ impl Client {
                         // The session scales its own interface layer.
                         let list = s.draw(overlay);
                         s.end_frame();
-                        return (list, FrameImages { changed });
+                        return (list, FrameImages { changed }, radar_changed);
                     }
                     None => {
                         // Loading the map.
@@ -2741,7 +2771,7 @@ impl Client {
         }
         let mut out = DrawList::new();
         out.scaled(scale, list);
-        (out, FrameImages { changed })
+        (out, FrameImages { changed }, false)
     }
 
     /// A new GPU device draws the frames from now on (the first, or one
@@ -2751,7 +2781,7 @@ impl Client {
     pub fn new_device(&mut self) {
         self.painter.dirty = true;
         self.painter.atlas.touch();
-        self.radar_tick = -1;
+        self.radar_key = None;
         self.previews.forget_upload();
     }
 
