@@ -18,13 +18,14 @@
 //! tick ([`commit`]).
 
 use std::collections::BTreeMap;
+use std::ops::Bound::{Included, Unbounded};
 
 use glasnost_num::{F64, Rounding};
 use glasnost_rules::schema::Ruleset;
 use serde::{Deserialize, Serialize};
 
 use crate::rules::Kind;
-use crate::world::{HouseId, HouseRole, ObjectId, Target, World};
+use crate::world::{HouseId, HouseRole, Object, ObjectId, Target, World};
 
 /// A house's result (S-0414 claim 7).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -656,6 +657,20 @@ fn swept_kind(k: Kind) -> bool {
     )
 }
 
+/// Stop the live search at the next leftover so a run of empty slots is
+/// crossed only once. Include that ID so a live object still wins a tie.
+fn sweep_candidates(w: &World, from: ObjectId) -> (Option<ObjectId>, Option<&Object>) {
+    // spec: S-0203 claim 13 (a), (c) and (f) (include leftovers from earlier hits and sweeps in this tick)
+    let left = crate::leftover::next(w, from);
+    // spec: S-0414 claim 15 (creation order across all four kinds)
+    let live = w
+        .objects
+        .range((Included(from), left.map_or(Unbounded, Included)))
+        .map(|(_, o)| o)
+        .find(|o| swept_kind(o.kind));
+    (left, live)
+}
+
 /// Destroys every infantry unit, vehicle, aircraft and building of the
 /// house (claims 5 and 15): one hit each of its current health with the
 /// demolition warhead, ignoring defences, with the no-escape marker and no
@@ -676,17 +691,9 @@ fn destroy_all(w: &mut World, h: HouseId) {
     let mut skip: usize = 0;
     loop {
         let from = place.map_or(ObjectId(0), |p| ObjectId(p.0 + 1));
-        // spec: S-0414 claim 15 (creation order across all four kinds; object numbers are given in creation order)
-        let next = w
-            .objects
-            .range(from..)
-            .map(|(_, o)| o)
-            .find(|o| swept_kind(o.kind))
-            .map(|o| (o.id, o.owner, o.health));
-        // spec: S-0203 claim 13 (a), (c) and (f) (the sweep finds the tick's leftovers of the four kinds at their places in creation order, whatever removed them: those of objects removed earlier in the sweep itself, by its death effects, or by an earlier sweep of the same house update included)
-        let left = crate::leftover::next(w, from);
+        let (left, next) = sweep_candidates(w, from);
         if let Some(l) = left
-            && next.is_none_or(|(id, _, _)| l < id)
+            && next.is_none()
         {
             place = Some(l);
             if skip > 0 {
@@ -711,7 +718,7 @@ fn destroy_all(w: &mut World, h: HouseId) {
             }
             continue;
         }
-        let Some((id, owner, health)) = next else {
+        let Some((id, owner, health)) = next.map(|o| (o.id, o.owner, o.health)) else {
             break;
         };
         place = Some(id);
@@ -881,5 +888,41 @@ fn drop_allied_targets(w: &mut World, house: HouseId) {
             // spec: S-0301 claim 4 (when the firer's target is cleared, its burst counter is set to 0)
             o.combat.burst = 0;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testkit;
+
+    // spec: S-0203 claim 13 (h) and S-0414 claim 15 (each leftover holds
+    // its place in creation order, including a consecutive removed prefix)
+    #[test]
+    fn sweep_stops_live_search_at_each_leftover_including_a_tie() {
+        let mut w = testkit::game_with(&testkit::ruleset(), testkit::SIZE, 1);
+        let infantry = w.rules().index_of(Kind::Infantry, "WALKER").unwrap();
+        let ids: Vec<_> = (0..512)
+            .map(|_| crate::objects::create(&mut w, Kind::Infantry, infantry, Some(HouseId(0))))
+            .collect();
+        let (removed, survivors) = ids.split_at(ids.len() / 2);
+        for &id in removed {
+            let o = w.objects.remove(&id).unwrap();
+            crate::leftover::keep(&mut w, o);
+        }
+        for &id in removed {
+            let (left, live) = sweep_candidates(&w, id);
+            assert_eq!(left, Some(id));
+            assert!(live.is_none());
+        }
+        let first = survivors[0];
+        let (left, live) = sweep_candidates(&w, first);
+        assert_eq!(left, None);
+        assert_eq!(live.unwrap().id, first);
+        let same = w.obj(first).unwrap().clone();
+        crate::leftover::keep(&mut w, same);
+        let (left, live) = sweep_candidates(&w, first);
+        assert_eq!(left, Some(first));
+        assert_eq!(live.unwrap().id, first);
     }
 }

@@ -831,3 +831,80 @@ pub fn countdown_rows(w: &World) -> Vec<Row> {
 pub fn get(w: &World, h: HouseId, i: u32) -> Option<Record> {
     record(w, h, i).cloned()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testkit;
+
+    // spec: S-0512 Terms and claims 3, 4 and 6 (an upgrade bypasses the
+    // auxiliary condition, and power comes only from qualifying suppliers)
+    #[test]
+    fn summary_matches_ordered_giving_with_auxiliary_and_upgrade() {
+        let mut r = testkit::combat_ruleset();
+        r.globals.quirks.superweapon_grant_suspends_by_house_power = false;
+        r.registries
+            .insert("superweapons".into(), vec!["PULSE".into()]);
+        r.sim.superweapons.insert(
+            "PULSE".into(),
+            glasnost_rules::sim_econ::SuperweaponType {
+                aux_building: Some("AUX".into()),
+                is_powered: Some(true),
+                ..Default::default()
+            },
+        );
+        for name in ["HOST", "MODULE", "AUX"] {
+            let b = r.sim.buildings["TOWER"].clone();
+            r.sim.buildings.insert(name.into(), b);
+            r.registries.get_mut("buildings").unwrap().push(name.into());
+        }
+        r.sim.buildings.get_mut("TOWER").unwrap().econ.super_weapon = Some("PULSE".into());
+        r.sim.buildings.get_mut("HOST").unwrap().econ.upgrades = Some(1);
+        let module = &mut r.sim.buildings.get_mut("MODULE").unwrap().econ;
+        module.powers_up_building = Some("HOST".into());
+        module.super_weapon2 = Some("PULSE".into());
+
+        let mut w = testkit::game_with(&r, testkit::SIZE, 1);
+        let h = HouseId(0);
+        let add = |w: &mut World, name: &str| {
+            let t = w.rules().index_of(Kind::Building, name).unwrap();
+            let id = crate::objects::create(w, Kind::Building, t, Some(h));
+            w.obj_mut(id).unwrap().on_map = true;
+            id
+        };
+        let check = |w: &World, except, expected: &[ObjectId]| {
+            let ids = giving(w, h, 0, except);
+            assert_eq!(ids, expected);
+            let summary = HouseSwSummary::of(w, h, except);
+            assert_eq!(summary.has_giving(w, 0), !ids.is_empty());
+            assert_eq!(
+                summary.has_powered_giving(w, 0),
+                ids.iter()
+                    .any(|&id| !w.obj(id).unwrap().econ.building.switched_off)
+            );
+        };
+        let own = add(&mut w, "TOWER");
+        check(&w, None, &[]);
+        let host = add(&mut w, "HOST");
+        let upgrade = w.rules().index_of(Kind::Building, "MODULE").unwrap();
+        let switches = &mut w.obj_mut(host).unwrap().econ.building;
+        switches.upgrades[0] = Some(upgrade);
+        switches.switched_off = true;
+        check(&w, None, &[host]);
+        check(&w, Some(host), &[]);
+        assert!(!crate::econ::power::low_power(&w, h));
+        grants(&mut w, h);
+        let rec = record(&w, h, 0).unwrap();
+        assert!(rec.granted && rec.suspended && !rec.running);
+
+        let aux = add(&mut w, "AUX");
+        check(&w, None, &[own, host]);
+        check(&w, Some(host), &[own]);
+        check(&w, Some(own), &[host]);
+        check(&w, Some(aux), &[host]);
+        availability(&mut w, h, None);
+        assert!(record(&w, h, 0).unwrap().running);
+        availability(&mut w, h, Some(aux));
+        assert!(record(&w, h, 0).unwrap().suspended);
+    }
+}

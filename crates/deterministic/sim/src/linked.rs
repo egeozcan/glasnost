@@ -118,8 +118,8 @@ pub fn recruit(w: &mut World, master: ObjectId) -> bool {
     // spec: S-0518 claim 3 (the nearest by F2; a tie goes to the one the house acquired first, S-0404 claim 7, Q-0985 answered by revision 3: the acquisition rank, not the object number; the number only completes the ordering, no two buildings share a rank)
     let best = w
         .objects
-        .keys()
-        .copied()
+        .iter()
+        .filter_map(|(&id, o)| (o.kind == Kind::Building).then_some(id))
         .filter(|&b| eligible(w, master, b, reach))
         .min_by_key(|&b| {
             (

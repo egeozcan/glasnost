@@ -25,9 +25,9 @@ const ABSENT: u32 = u32::MAX;
 // nocite: design: perf (distinct from ABSENT and all valid dense slot numbers)
 const STAGED: u32 = ABSENT - 1;
 
-/// Maximum `ObjectId` stored in the O(1) dense index table; larger IDs
-/// (for instance from synthetic tests or hostile saves) fall back to the
-/// ordered overflow map so `index_of` stays bounded (~4 MiB max).
+/// Exclusive ID limit for the O(1) dense index table. IDs at or above the
+/// limit use the ordered overflow map. At most 4 MiB of entries are
+/// initialized in `index_of`, whose reserved capacity can be larger.
 // nocite: design: perf (ObjectStore dense index bound, 1 << 20 entries)
 const DENSE_LIMIT: u32 = 1 << 20;
 
