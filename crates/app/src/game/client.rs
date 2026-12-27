@@ -1740,6 +1740,11 @@ impl Client {
             && self.touches.starts_gesture(id)
             && let Some(s) = self.session.as_mut()
         {
+            // A sole contact with this ID missed its release. Direct
+            // captures and ignored slots bypass the recogniser's reset.
+            if self.touches.active() {
+                self.touches = Touches::new();
+            }
             if s.play.watching() {
                 s.start_watch_touch(p, mods);
             } else if s.on_radar(p) && s.play.radar_aims().is_none() {
@@ -5062,33 +5067,39 @@ pub(super) mod idle_loop_tests {
         );
     }
 
+    fn direct_touch_game(radar: bool) -> (Client, Point) {
+        use super::access_tests::{session, session_mut, steps};
+        use glasnost_ui::hud::HudHit;
+        let mut c = started_client(4);
+        c.cpu_map = false;
+        c.resize((393, 852));
+        steps(&mut c, 400, |c| {
+            !glasnost_sim::orders::blocked(session(c).play.world())
+        });
+        let s = session_mut(&mut c);
+        let me = usize::from(s.play.me().0);
+        s.play.game.world.houses[me].econ.radar.free = true;
+        s.play.game.world.houses[me].econ.radar.available = true;
+        s.compact.radar_open = radar;
+        s.compact.box_select = !radar;
+        let _ = c.frame();
+        let s = session(&c);
+        let start = if radar {
+            s.hud_targets().rect_of(&HudHit::Radar).unwrap().centre()
+        } else {
+            s.map_rect().centre()
+        };
+        (c, start)
+    }
+
     // spec: S-0101 claims 12 and 13, S-0201 claims 9 and 16, S-0214
     // claim 34(f). A direct touch borrows the session pointer only while
     // captured. An ordinary mouse hover must survive the same focus change.
     #[test]
     fn focus_loss_clears_the_direct_touch_pointer_but_keeps_mouse_hover() {
-        use super::access_tests::{session, session_mut, steps};
-        use glasnost_ui::hud::HudHit;
+        use super::access_tests::{session, session_mut};
         for radar in [false, true] {
-            let mut c = started_client(4);
-            c.cpu_map = false;
-            c.resize((393, 852));
-            steps(&mut c, 400, |c| {
-                !glasnost_sim::orders::blocked(session(c).play.world())
-            });
-            let s = session_mut(&mut c);
-            let me = usize::from(s.play.me().0);
-            s.play.game.world.houses[me].econ.radar.free = true;
-            s.play.game.world.houses[me].econ.radar.available = true;
-            s.compact.radar_open = radar;
-            s.compact.box_select = !radar;
-            let _ = c.frame();
-            let s = session(&c);
-            let start = if radar {
-                s.hud_targets().rect_of(&HudHit::Radar).unwrap().centre()
-            } else {
-                s.map_rect().centre()
-            };
+            let (mut c, start) = direct_touch_game(radar);
             let edge = Point::new(0, c.size.1 / 2);
             let mods = Modifiers::default();
             c.touch(touch::Phase::Start, 1, start, 0, mods);
@@ -5116,6 +5127,69 @@ pub(super) mod idle_loop_tests {
             c.update(600);
             assert!(session(&c).centre().0 < before.0);
         }
+    }
+
+    // nocite: recovery after the host loses the end of an ordinary tap.
+    // A direct drag bypasses the recogniser on both start and release.
+    #[test]
+    fn reused_touch_id_for_direct_drags_releases_the_mouse_and_the_next_tap() {
+        use super::access_tests::session;
+        use glasnost_ui::hud::HudHit;
+        use touch::Phase;
+        let mods = Modifiers::default();
+        for radar in [true, false] {
+            let (mut c, start) = direct_touch_game(radar);
+            let s = session(&c);
+            let options = s.hud_targets().rect_of(&HudHit::Options).unwrap().centre();
+            let lost = if radar {
+                s.map_rect().centre()
+            } else {
+                options
+            };
+            // A genuine second finger still belongs to the first gesture.
+            c.touch(Phase::Start, 3, lost, 0, mods);
+            c.touch(Phase::Start, 4, start, 1, mods);
+            assert_eq!((c.touch_radar_id, c.touch_box_id), (None, None));
+            c.touch(Phase::End, 4, start, 2, mods);
+            assert!(c.touches.active());
+            c.touch(Phase::Cancel, 3, lost, 3, mods);
+
+            c.touch(Phase::Start, 1, lost, 5, mods);
+            assert!(c.touches.active());
+            c.touch(Phase::Start, 1, start, 10, mods);
+            assert_eq!(c.touch_radar_id, radar.then_some(1));
+            assert_eq!(c.touch_box_id, (!radar).then_some(1));
+            let end = Point::new(start.x + 20, start.y + 20);
+            c.touch(Phase::Move, 1, end, 20, mods);
+            c.touch(Phase::End, 1, end, 30, mods);
+            let resume = 30 + touch::MOUSE_QUIET_MS;
+            assert!(c.mouse_quiet(resume - 1));
+            assert!(!c.mouse_quiet(resume), "radar={radar}");
+            assert!(!session(&c).paused);
+            c.touch(Phase::Start, 2, options, resume, mods);
+            c.touch(Phase::End, 2, options, resume + 10, mods);
+            assert!(session(&c).paused, "a fresh tap opens Options");
+        }
+    }
+
+    // spec: S-0411 claims 2 and 18. The tap on a stale slot is ignored
+    // even if its ID was reused after a missed release.
+    #[test]
+    fn reused_touch_id_on_a_stale_slot_cannot_complete_the_old_tap() {
+        use super::access_tests::{session, session_mut};
+        let (mut c, icon) = compact_building();
+        let mods = Modifiers::default();
+        let at = session(&c).map_rect().centre();
+        c.touch(touch::Phase::Start, 1, at, 0, mods);
+        assert!(c.touches.active());
+        session_mut(&mut c).play.scroll += 1;
+        assert!(session(&c).on_cameo(icon));
+        assert!(session(&c).cameo_entry_at(icon).is_none());
+        c.touch(touch::Phase::Start, 1, icon, 10, mods);
+        assert!(!c.touches.active());
+        c.touch(touch::Phase::End, 1, at, 20, mods);
+        assert_eq!(c.touches.last_click_duration_ms(), None);
+        assert!(!c.mouse_quiet(20 + touch::MOUSE_QUIET_MS));
     }
 
     // At 100% in this portrait layout, the same pixel hits both the
