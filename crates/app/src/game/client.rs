@@ -19,6 +19,7 @@ use glasnost_audio::catalog::SoundCatalog;
 use glasnost_audio::events::{Audio, local_voice_set};
 use glasnost_audio::mixer::View as SoundView;
 use glasnost_audio::music::{Music, Phase as MusicPhase};
+use glasnost_audio::output::OutputState;
 use glasnost_audio::speech::SpeechCatalog;
 use glasnost_audio::stand::Stand;
 use glasnost_render::batch2d::CpuImage;
@@ -209,15 +210,53 @@ pub struct FrameImages {
     pub changed: Vec<(u32, u32, u32, Vec<u8>)>,
 }
 
-/// Active touch long-press on a build icon (triggers hold/cancel at 450 ms
-/// while the finger is still down, with live visual progress and haptics).
+/// A touch belongs to the build entry under the finger when it went down.
+/// Only an active entry arms a long press. Idle icons stay ordinary taps.
 #[derive(Clone, Copy, Debug)]
-struct CameoHold {
+struct CameoPress {
     id: u64,
-    idx: usize,
-    start_ms: i64,
+    /// Shown tab, icon index and entry under the original contact.
+    target: (usize, usize, glasnost_ui::hud::Entry),
     start: Point,
-    fired: bool,
+    hold_since: Option<i64>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum KeyboardButton {
+    Cancel,
+    Done,
+}
+
+/// The drawn keyboard belongs to one field. Edits within the field leave
+/// its buttons alone, even if an IME commits text while Send is held.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct KeyboardBar {
+    field: u8,
+    scale: Scale,
+    bar: Rect,
+    done: Rect,
+    cancel: Option<Rect>,
+}
+
+impl KeyboardBar {
+    fn button(&self, p: Point) -> Option<KeyboardButton> {
+        if self.cancel.is_some_and(|r| self.scale.rect(r).contains(p)) {
+            return Some(KeyboardButton::Cancel);
+        }
+        self.scale
+            .rect(self.done)
+            .contains(p)
+            .then_some(KeyboardButton::Done)
+    }
+}
+
+/// Inertia starts when the finger lifts. Its clock only advances while
+/// the fling is active, regardless of earlier idle or background updates.
+#[derive(Clone, Copy, Debug)]
+struct Fling {
+    /// Logical UI pixels per second.
+    velocity: f32,
+    last_ms: i64,
 }
 
 /// Active two-finger map pan while one-finger box-select mode is armed.
@@ -226,6 +265,24 @@ struct TwoFingerPan {
     a: (u64, Point),
     b: (u64, Point),
     last_mid: Point,
+}
+
+/// Inputs to the radar picture, including edits between ticks and
+/// switching the watched player (design: render #523).
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct RadarKey {
+    tick: i32,
+    changes: u64,
+    picture: Option<u64>,
+    world: u64,
+    local: Option<HouseId>,
+    sight: u64,
+}
+
+/// Device uploads and CPU snapshots retain their images independently.
+enum RadarTarget {
+    Device,
+    Snapshot,
 }
 
 /// The client.
@@ -286,9 +343,11 @@ pub struct Client {
     /// Distinguish a failed mount without a VFS from awaiting a folder.
     pub(super) mount_failed: bool,
     pacer: Pacer,
+    /// The skirmish deadline for which the visible window armed a timer.
+    tick_wait: Option<i64>,
     unsync: Rng,
     pointer: Option<Point>,
-    press: Option<Point>,
+    press: Option<(Button, Point)>,
     held: [bool; 4],
     /// The main menu's targets of the last frame.
     pub menu_targets: Targets<MenuHit>,
@@ -296,15 +355,15 @@ pub struct Client {
     pub setup_targets: Targets<SetupHit>,
     /// The end screen's targets of the last frame.
     pub end_targets: Targets<()>,
-    radar_tick: i32,
-    /// The session's [`Session::radar_changes`] when the radar picture was
-    /// last made: a change without a tick makes it again (design: render
-    /// (#523)).
-    radar_changes: u64,
-    /// The radar picture last sent to the device; a tick's picture equal
-    /// to it is not sent again, unless `radar_tick` is −1 (a new game or a
-    /// new device: the device's copy is not known) (design: render (#137)).
-    radar_sent: Vec<u8>,
+    /// Cleared on a new game or device to force the first upload.
+    radar_key: Option<RadarKey>,
+    /// The radar picture last sent to the device (design: render #137).
+    pub(super) radar_sent: Vec<u8>,
+    /// Alternates with `radar_sent` on a changed picture. The GPU borrows
+    /// the upload directly, so both RGBA allocations stay on the client.
+    radar_buf: Vec<u8>,
+    /// The picture in `cpu_images`, which can be newer or older than the device's.
+    cpu_radar_key: Option<RadarKey>,
     cpu_images: BTreeMap<u32, CpuImage>,
     /// The multiplayer screen's fields.
     pub netform: NetForm,
@@ -375,6 +434,19 @@ pub struct Client {
     last_screen: Option<std::mem::Discriminant<Screen>>,
     /// The announcements' captions (M8 step C3).
     pub captions: Captions,
+    /// Captions in the last frame sent to the device.
+    drawn_captions: Captions,
+    /// A snapshot drew visual work still due on the device.
+    snapshot_redraw_pending: bool,
+    /// Host time when audio was last serviced (`update` or `background_pump`).
+    last_audio_pump: Option<i64>,
+    /// Clock reading of the last gameplay cycle, held between ticks while
+    /// the device continues to receive samples.
+    play_audio_ms: Option<i64>,
+    /// Host time when `net_pump` was last run (`update` or `background_pump`).
+    last_net_pump: Option<i64>,
+    /// Last visible network state, including asynchronous link transitions.
+    network_view: Option<Box<NetworkView>>,
     /// The touch screen's gestures (`touch`; our own addition).
     touches: Touches,
     /// Whether this client has observed touch input (enables touch action
@@ -389,8 +461,8 @@ pub struct Client {
     two_finger_pan: Option<TwoFingerPan>,
     /// Active touch contact id for direct touch radar drag.
     touch_radar_id: Option<u64>,
-    /// Active touch long-press on a sidebar cameo.
-    cameo_hold: Option<CameoHold>,
+    /// Active touch on a sidebar cameo.
+    cameo_press: Option<CameoPress>,
     /// Brief toast shown after a cameo long-press fires (`(label, until_ms)`).
     hold_toast: Option<(String, i64)>,
     /// One-shot haptic pulse consumed by the host window (web `navigator.vibrate`).
@@ -402,20 +474,18 @@ pub struct Client {
     /// Deferred post-layout scroll request so the active typing field is
     /// revealed using the post-keyboard viewport and scroll limits.
     pub(super) pending_typing_scroll: bool,
-    /// Floating touch Done/Send button rect drawn above the keyboard while typing.
-    keyboard_done_rect: Option<Rect>,
-    /// Floating touch Cancel button rect drawn beside Send in in-game chat.
-    keyboard_cancel_rect: Option<Rect>,
+    /// The floating keyboard controls of the last frame.
+    keyboard: Option<KeyboardBar>,
+    /// Origin of the first contact, including direct radar and box drags.
+    touch_start: Option<(u64, Point)>,
     /// Whether desktop keyboard controls are expanded on compact Settings.
     pub(super) settings_show_keys: bool,
     /// Vertical scroll offset (logical pixels) for compact scrollable menus.
     screen_scroll: i32,
     /// Scroll bounds of the last drawn compact scrollable screen.
     scroll_metrics: ScrollMetrics,
-    /// Decaying fling inertia velocity (logical UI px/sec) after a touch scroll.
-    scroll_velocity: f32,
-    /// Host timestamp of the previous `update()` for fling integration.
-    scroll_last_ms: Option<i64>,
+    /// Momentum of the current menu, picker or Watch list.
+    fling: Option<Fling>,
     /// A touchpad's pixel fractions between swipe events.
     wheel_carry: Carry,
     /// A touchpad swipe's pixels toward the next icon-strip row.
@@ -455,6 +525,7 @@ impl Client {
             busy: false,
             mount_failed: false,
             pacer: Pacer::default(),
+            tick_wait: None,
             unsync: Rng::new(1),
             pointer: None,
             press: None,
@@ -462,9 +533,10 @@ impl Client {
             menu_targets: Targets::new(),
             setup_targets: Targets::new(),
             end_targets: Targets::new(),
-            radar_tick: -1,
-            radar_changes: 0,
+            radar_key: None,
             radar_sent: Vec::new(),
+            radar_buf: Vec::new(),
+            cpu_radar_key: None,
             cpu_images: BTreeMap::new(),
             netform: NetForm {
                 build: net::BUILD.into(),
@@ -502,25 +574,30 @@ impl Client {
             end_focus: Focus::new(),
             last_screen: None,
             captions: Captions::new(),
+            drawn_captions: Captions::new(),
+            snapshot_redraw_pending: false,
+            last_audio_pump: None,
+            play_audio_ms: None,
+            last_net_pump: None,
+            network_view: None,
             touches: Touches::new(),
             touch_seen: false,
             touch_box_id: None,
             touch_box_pos: Point::new(0, 0),
             two_finger_pan: None,
             touch_radar_id: None,
-            cameo_hold: None,
+            cameo_press: None,
             hold_toast: None,
             haptic_pulse: false,
             safe_insets: SafeArea::ZERO,
             keyboard_inset: 0,
             pending_typing_scroll: false,
-            keyboard_done_rect: None,
-            keyboard_cancel_rect: None,
+            keyboard: None,
+            touch_start: None,
             settings_show_keys: false,
             screen_scroll: 0,
             scroll_metrics: ScrollMetrics::default(),
-            scroll_velocity: 0.0,
-            scroll_last_ms: None,
+            fling: None,
             wheel_carry: Carry::default(),
             wheel_strip: Strip::default(),
             previews: maps::Previews::default(),
@@ -552,15 +629,35 @@ impl Client {
         self.typing()
     }
 
+    /// A blurred game still receives some captured and delayed events.
+    /// Keep processing genuine pointer positions and key releases.
+    pub(super) fn game_input_blocked(&self) -> bool {
+        // spec: S-0201 claims 9 and 16.
+        !self.focused && self.shell.screen == Screen::Game
+    }
+
+    /// Text delivered by the window's keyboard event.
+    pub(super) fn keyboard_text(&mut self, text: &str) {
+        if !self.game_input_blocked() {
+            self.typed(text);
+        }
+    }
+
     /// Sets device safe-area insets and soft keyboard bottom inset (in logical
-    /// UI pixels). When the on-screen keyboard rises while a text field is
-    /// focused, schedules a post-layout scroll so the field is revealed inside
-    /// the post-keyboard viewport.
+    /// UI pixels). When the on-screen keyboard rises while a text field on a
+    /// scrollable network screen is focused, schedules a post-layout scroll so
+    /// the field is revealed inside the post-keyboard viewport.
     pub fn set_insets(&mut self, safe: SafeArea, keyboard_inset: i32) {
         let prev_kb = self.keyboard_inset;
+        if self.cameo_press.is_some() && self.insets() != (safe, keyboard_inset.max(0)) {
+            self.cancel_game_gesture();
+        }
         self.safe_insets = safe;
         self.keyboard_inset = keyboard_inset.max(0);
-        if self.keyboard_inset > prev_kb && self.typing_text() {
+        self.check_keyboard_gesture();
+        if !self.typing_text() || !matches!(self.shell.screen, Screen::Multiplayer | Screen::Room) {
+            self.pending_typing_scroll = false;
+        } else if self.keyboard_inset > prev_kb {
             self.pending_typing_scroll = true;
         }
     }
@@ -568,25 +665,30 @@ impl Client {
     /// Returns the currently focused text input's `(field_tag, current_text)`
     /// for live synchronization with the mobile virtual keyboard bridge.
     pub fn active_text(&self) -> Option<(u8, String)> {
+        self.active_field()
+            .map(|(tag, text)| (tag, text.to_owned()))
+    }
+
+    fn active_field(&self) -> Option<(u8, &str)> {
         match self.shell.screen {
             Screen::Multiplayer => match self.netform.focus? {
-                NetField::Name => Some((1, self.netform.name.clone())),
-                NetField::Relay => Some((2, self.netform.relay.clone())),
-                NetField::Code => Some((3, self.netform.code.clone())),
+                NetField::Name => Some((1, &self.netform.name)),
+                NetField::Relay => Some((2, &self.netform.relay)),
+                NetField::Code => Some((3, &self.netform.code)),
             },
             Screen::Setup if self.shell.picker.open && self.shell.picker.typing => {
-                Some((4, self.shell.picker.query.search.clone()))
+                Some((4, &self.shell.picker.query.search))
             }
             Screen::Room => self
                 .net
                 .as_ref()
                 .filter(|n| n.typing)
-                .map(|n| (5, n.input.clone())),
+                .map(|n| (5, n.input.as_str())),
             Screen::Game => self
                 .net
                 .as_ref()
                 .filter(|n| n.typing)
-                .map(|n| (6, n.input.clone())),
+                .map(|n| (6, n.input.as_str())),
             _ => None,
         }
     }
@@ -615,7 +717,7 @@ impl Client {
     /// IME composition bridge so typing past a field's limit, mid-word
     /// autocorrect, or cursor edits can never drift against Rust state.
     pub fn set_mobile_text(&mut self, text: &str) {
-        if !self.typing_text() {
+        if self.game_input_blocked() || !self.typing_text() {
             return;
         }
         let clean: String = text.chars().filter(|c| !c.is_control()).collect();
@@ -654,7 +756,7 @@ impl Client {
     /// Applies an incremental mobile IME edit (`backspaces` removed from the
     /// end, then `text` appended) to the currently focused text input.
     pub fn apply_mobile_edit(&mut self, backspaces: usize, text: &str) {
-        if !self.typing_text() {
+        if self.game_input_blocked() || !self.typing_text() {
             return;
         }
         for _ in 0..backspaces {
@@ -714,14 +816,62 @@ impl Client {
         }
     }
 
-    /// Bottom inset directly below the touch keyboard action bar (logical px).
-    fn keyboard_bar_base(&self) -> i32 {
-        let kb = if self.typing_text() {
-            self.keyboard_inset
-        } else {
-            0
+    fn keyboard_layout(&self) -> Option<KeyboardBar> {
+        if !self.touch_seen {
+            return None;
+        }
+        let (field, _) = self.active_field()?;
+        let scale = self.ui_scale();
+        let (w, h) = scale.ui;
+        let safe = self.safe_insets;
+        let base = safe.bottom.max(self.keyboard_inset);
+        let bar = Rect::new(0, (h - base - 44).max(safe.top), w, 44);
+        let done = Rect::new(
+            (w - safe.right - 72 - 8).max(safe.left + 4),
+            bar.y + 4,
+            72,
+            36,
+        );
+        let cancel = (self.shell.screen == Screen::Game)
+            .then(|| Rect::new((done.x - 68 - 6).max(safe.left + 4), done.y, 68, done.h));
+        Some(KeyboardBar {
+            field,
+            scale,
+            bar,
+            done,
+            cancel,
+        })
+    }
+
+    fn keyboard_button(&self, p: Point) -> Option<KeyboardButton> {
+        self.keyboard.as_ref()?.button(p)
+    }
+
+    fn activate_keyboard(&mut self, button: KeyboardButton) {
+        match button {
+            KeyboardButton::Cancel => self.cancel_typing(),
+            KeyboardButton::Done => self.dismiss_typing(),
+        }
+    }
+
+    /// Retire a press covered by either layout, even on a round trip
+    /// between frames. Unrelated taps (including the first touch while
+    /// a field has keyboard focus) still reach their original controls.
+    fn check_keyboard_gesture(&mut self) {
+        if self.press.is_none() && self.touch_start.is_none() {
+            return;
+        }
+        let next = self.keyboard_layout();
+        let covered = |p| {
+            self.keyboard_button(p).is_some()
+                || next.as_ref().is_some_and(|k| k.button(p).is_some())
         };
-        self.safe_insets.bottom.max(kb)
+        if self.keyboard != next
+            && (self.press.is_some_and(|(_, p)| covered(p))
+                || self.touch_start.is_some_and(|(_, p)| covered(p)))
+        {
+            self.cancel_game_gesture();
+        }
     }
 
     /// Takes a pending short haptic pulse (triggered when cameo long-press
@@ -745,13 +895,13 @@ impl Client {
 
     /// Logical rect of the floating touch `Done`/`Send` button while typing.
     pub fn keyboard_done_rect(&self) -> Option<Rect> {
-        self.keyboard_done_rect
+        self.keyboard.map(|k| k.done)
     }
 
     /// Logical rect of the floating touch `Cancel` button beside `Send` while
     /// typing in-game chat.
     pub fn keyboard_cancel_rect(&self) -> Option<Rect> {
-        self.keyboard_cancel_rect
+        self.keyboard?.cancel
     }
 
     /// Discards the active in-game chat message and closes the chat input.
@@ -760,6 +910,7 @@ impl Client {
             n.input.clear();
             n.typing = false;
         }
+        self.pending_typing_scroll = false;
     }
 
     fn active_typing_rect(&self) -> Option<Rect> {
@@ -832,6 +983,9 @@ impl Client {
                 self.netform.focus = None;
             }
             _ => {}
+        }
+        if !self.typing_text() {
+            self.pending_typing_scroll = false;
         }
     }
 
@@ -969,7 +1123,7 @@ impl Client {
                     Ok(mut s) => {
                         // spec: S-0015 State and ordering (the string table is read once, when the program starts; each game gets the install's copy)
                         if s.strings.is_none() {
-                            s.strings = self.install.as_ref().and_then(|i| i.strings.clone());
+                            s.set_strings(self.install.as_ref().and_then(|i| i.strings.clone()));
                         }
                         for p in &s.problems {
                             log::info!("game load: {p}");
@@ -991,7 +1145,10 @@ impl Client {
                         // spec: S-0202 claim 8 (the unsynchronised stream takes the game's seed)
                         self.unsync = Rng::new(s.play.game.replay().setup.seed);
                         self.pacer.reset();
-                        self.radar_tick = -1;
+                        self.tick_wait = None;
+                        self.play_audio_ms = None;
+                        self.radar_key = None;
+                        self.cpu_radar_key = None;
                         self.game_serial += 1;
                         self.session = Some(s);
                         self.apply_settings();
@@ -1090,44 +1247,43 @@ impl Client {
     /// music left over from a game is stopped on a screen it does not belong
     /// to.
     fn screen_music(&mut self, now_ms: i64) {
+        if self.shell.screen == Screen::Settings && self.settings_from_game {
+            // spec: S-0703 claim 13 and S-0701 claim 30 (our engine's own settings screen opened from a game counts as the options menu: the music plays on with music-only passes, sound stands still, and lost focus stops both; runs even without a music database so sound playback still transitions stands)
+            // design: a network game's settings screen does not stand still for lost focus, as its game does not (S-0201 claim 16)
+            let stand = self.desired_game_stand();
+            if let (Some(stand), Some(a)) = (stand, self.audio.as_mut()) {
+                a.frame_in(now_ms, stand, &mut self.unsync);
+            }
+            return;
+        }
         let Some(a) = self.audio.as_mut() else {
             return;
         };
         let Some(phase) = a.music().map(Music::phase) else {
             return;
         };
-        let loading = self.session.is_none();
-        let networked = self.net.as_ref().is_some_and(|n| n.begin.is_some());
-        match &self.shell.screen {
-            // spec: S-0703 claim 13 and S-0701 claim 30 (our engine's own settings screen opened from a game counts as the options menu: the music plays on with music-only passes, sound stands still, and lost focus stops both)
-            Screen::Settings if self.settings_from_game => {
-                // design: a network game's settings screen does not stand still for lost focus, as its game does not (S-0201 claim 16)
-                let stand = if self.focused || networked {
-                    Stand::Menu
-                } else {
-                    Stand::Unfocused
-                };
-                a.frame_in(now_ms, stand, &mut self.unsync);
-            }
-            // A game loading: its loading track, with no audio pass.
-            Screen::Game if loading => a.menu_frame(),
-            Screen::Game => {}
-            // spec: S-0703 claim 12 (our engine: the end screen's score track, timed by the output, with no audio pass)
-            Screen::End(_) => a.menu_frame(),
-            // The menus: the menu track, if one started; music of a game
-            // left by a way that starts no menu track stops at once.
-            _ => {
-                if !matches!(phase, MusicPhase::Menu | MusicPhase::Off) {
-                    a.stop_music();
-                    if phase == MusicPhase::Loading {
-                        // A cancelled start can have an unpolled loading
-                        // voice. Drop its receiver and release its worker.
-                        a.set_music(None);
-                    }
-                }
-                a.menu_frame();
-            }
+        if self.shell.screen == Screen::Game && self.session.is_some() {
+            return;
         }
+        // spec: S-0703 claims 11 to 13. Off-game tracks are timed by the
+        // output. A permanently silent output can never finish a track.
+        // A browser waiting for a gesture can still play it later.
+        let leftover = !matches!(self.shell.screen, Screen::Game | Screen::End(_))
+            && !matches!(phase, MusicPhase::Menu | MusicPhase::Off);
+        if leftover || matches!(a.state(), OutputState::Silent(_)) {
+            if self.shell.screen == Screen::Game && self.busy && phase == MusicPhase::Loading {
+                // The in-flight job owns this screen. Its completion will
+                // replace the player and drop the reader without polling.
+                return;
+            }
+            a.stop_music();
+            if phase == MusicPhase::Loading {
+                // Drop an unpolled loading receiver and release its worker.
+                a.set_music(None);
+            }
+            return;
+        }
+        a.menu_frame();
     }
 
     /// A user gesture happened: the browser lets sound start now.
@@ -1219,7 +1375,12 @@ impl Client {
     }
 
     fn resize_view(&mut self, size: (i32, i32)) {
-        self.size = (size.0.max(64), size.1.max(64));
+        let size = (size.0.max(64), size.1.max(64));
+        if self.cameo_press.is_some() && self.size != size {
+            self.cancel_game_gesture();
+        }
+        self.size = size;
+        self.check_keyboard_gesture();
         let scale = self.ui_scale();
         if let Some(s) = self.session.as_mut() {
             s.resize(self.size, scale);
@@ -1262,6 +1423,9 @@ impl Client {
     /// The middle button went down or up (S-0111 claim 20: it only hides
     /// the name tip).
     pub fn middle_button(&mut self, p: Point) {
+        if self.game_input_blocked() {
+            return;
+        }
         let p = super::band::limited(p, self.size);
         self.pointer = Some(p);
         if self.shell.screen == Screen::Game
@@ -1275,7 +1439,7 @@ impl Client {
     pub(super) fn reset_scroll(&mut self) {
         self.screen_scroll = 0;
         self.scroll_metrics = ScrollMetrics::default();
-        self.scroll_velocity = 0.0;
+        self.fling = None;
     }
 
     /// Updates compact screen scroll bounds and clamps the offset.
@@ -1291,6 +1455,47 @@ impl Client {
                 .scroll_metrics
                 .clamp(self.screen_scroll.saturating_add(dy));
         }
+    }
+
+    fn advance_fling(&mut self, now_ms: i64) {
+        let Some(mut fling) = self.fling else {
+            return;
+        };
+        let elapsed = now_ms.saturating_sub(fling.last_ms);
+        if elapsed <= 0 {
+            return;
+        }
+        let dt = elapsed.min(64) as f32 / 1000.0;
+        let step = (fling.velocity * dt).round() as i32;
+        let (position, max) = if self.shell.screen == Screen::Game {
+            let Some(s) = self
+                .session
+                .as_mut()
+                .filter(|s| s.play.watching() && !s.paused)
+            else {
+                self.fling = None;
+                return;
+            };
+            s.scroll_watch(step);
+            (s.watch_scroll, s.watch_scroll_metrics.max_scroll())
+        } else if self.picker_scrolls() && glasnost_ui::geom::is_compact(self.ui_size()) {
+            self.scroll_picker_px(step);
+            (
+                self.shell.picker.scroll_px,
+                self.scroll_metrics.max_scroll(),
+            )
+        } else {
+            self.scroll_screen(step);
+            (self.screen_scroll, self.scroll_metrics.max_scroll())
+        };
+        fling.velocity *= 0.88_f32.powf(dt * 60.0);
+        fling.last_ms = now_ms;
+        let can_scroll = if fling.velocity > 0.0 {
+            position < max
+        } else {
+            position > 0
+        };
+        self.fling = (max > 0 && can_scroll && fling.velocity.abs() >= 15.0).then_some(fling);
     }
 
     /// Adjusts `screen_scroll` so that a focused control rect is visible inside
@@ -1313,6 +1518,9 @@ impl Client {
     /// A mouse-wheel event with the sign of its vertical delta (S-0411
     /// claim 18).
     pub fn wheel(&mut self, delta: i32) {
+        if self.game_input_blocked() {
+            return;
+        }
         if self.picker_scrolls() {
             self.picker_wheel(delta);
         } else if self.shell.screen == Screen::Game
@@ -1330,6 +1538,7 @@ impl Client {
                 return;
             }
             s.wheel(delta);
+            self.check_cameo_press();
         } else if self.scroll_metrics.max_scroll() > 0 && delta != 0 {
             self.scroll_screen(-delta.signum() * 36);
         }
@@ -1361,6 +1570,9 @@ impl Client {
     /// (lead's request 2026-11-10)). [`Client::wheel_event`] sends it only
     /// with the setting on.
     pub fn pixel_wheel(&mut self, d: (f64, f64)) {
+        if self.game_input_blocked() {
+            return;
+        }
         let (dx, dy) = self.wheel_carry.take(d);
         if self.picker_scrolls() {
             let rows = self.wheel_strip.add(dy, self.picker_pitch());
@@ -1401,6 +1613,71 @@ impl Client {
         self.touches.mouse_quiet(now_ms)
     }
 
+    fn clear_cameo_press(&mut self) {
+        if self.cameo_press.take().is_some()
+            && let Some(s) = self.session.as_mut()
+        {
+            s.set_hold_progress(None);
+        }
+    }
+
+    /// Check at the time of a strip change too. Switching away and back
+    /// before the next update must not revive the original touch.
+    fn check_cameo_press(&mut self) {
+        let Some(press) = self.cameo_press else {
+            return;
+        };
+        if !self.focused
+            || self.shell.screen != Screen::Game
+            || self
+                .session
+                .as_ref()
+                .and_then(|s| s.cameo_entry_at(press.start))
+                != Some(press.target)
+        {
+            self.touches.discard_gesture();
+            self.clear_cameo_press();
+        }
+    }
+
+    /// A frame and a release without an intervening frame use the same
+    /// target check and the same threshold. A fired or invalidated press
+    /// consumes the recogniser's tap too.
+    fn advance_cameo_press(&mut self, now_ms: i64, mods: Modifiers) {
+        const HOLD_MS: i64 = 450;
+        self.check_cameo_press();
+        let Some(press) = self.cameo_press else {
+            return;
+        };
+        let Some(since) = press.hold_since else {
+            return;
+        };
+        let (_, idx, entry) = press.target;
+        if let Some(s) = self.session.as_mut()
+            && let Some((on_hold, ready, true)) = s.cameo_entry_hold_state(entry)
+        {
+            let elapsed = now_ms.saturating_sub(since).max(0);
+            if elapsed < HOLD_MS {
+                let pct = (elapsed * 100 / HOLD_MS) as u8;
+                s.set_hold_progress(Some((idx, pct)));
+                return;
+            }
+            s.pointer_moved(press.start);
+            s.pointer_down(Button::Right, press.start);
+            let _ = s.pointer_up(Button::Right, press.start, mods);
+            s.pointer_left();
+            let toast = if on_hold || ready {
+                "Cancelled"
+            } else {
+                "On hold"
+            };
+            self.hold_toast = Some((toast.to_owned(), now_ms + 950));
+            self.haptic_pulse = true;
+        }
+        self.touches.discard_gesture();
+        self.clear_cameo_press();
+    }
+
     /// A touch screen's event for contact `id` at screen pixel `p` at host
     /// time `now_ms` (design: touch and touchpad scrolling (lead's request
     /// 2026-11-10)), whatever the touchpad setting. A drag on the
@@ -1409,18 +1686,87 @@ impl Client {
     /// click, delivered as the mouse's are, on every screen. A touch never
     /// leaves the pointer anywhere, so no edge scrolling starts from it.
     pub fn touch(&mut self, phase: touch::Phase, id: u64, p: Point, now_ms: i64, mods: Modifiers) {
+        if self.game_input_blocked() {
+            // spec: S-0201 claim 16. Suppress any emulated mouse events
+            // without starting a contact that might never get a release.
+            self.touches.keep_mouse_quiet(now_ms);
+            return;
+        }
+        self.check_keyboard_gesture();
+        let first = phase == touch::Phase::Start && self.touches.starts_gesture(id);
+        // The host cancels one contact at a time. Spoil the gesture and
+        // release just that ID. A recogniser Cancel would forget every finger.
+        let contact_phase = if phase == touch::Phase::Cancel {
+            self.touches.discard_gesture();
+            touch::Phase::End
+        } else {
+            phase
+        };
+        // Direct drags and rejected slots consume the action, but the
+        // recogniser still owns the physical contacts until they lift.
+        let captured = |touches: &mut Touches| {
+            touches.event(contact_phase, id, p, now_ms, touch::Region::Other, 1);
+            touches.discard_gesture();
+        };
         if phase == touch::Phase::Start {
             self.gesture();
             self.touch_seen = true;
             // Any new touch immediately stops an ongoing fling inertia scroll.
-            self.scroll_velocity = 0.0;
+            self.fling = None;
             if let Some(s) = self.session.as_mut() {
                 s.set_touch_ui(true);
+            }
+            // A floating key covers even a live build icon or a direct
+            // drag target. A second finger spoils the tap on either side.
+            let on_key = self.keyboard_button(p).is_some();
+            // A reused capture ID also retires its old drag before we
+            // decide what the new contact owns.
+            if on_key
+                || self.touch_radar_id == Some(id)
+                || self.touch_box_id == Some(id)
+                || self
+                    .two_finger_pan
+                    .is_some_and(|pan| pan.a.0 == id || pan.b.0 == id)
+            {
+                self.cancel_game_gesture();
+            } else if self
+                .touch_start
+                .is_some_and(|(_, at)| self.keyboard_button(at).is_some())
+            {
+                self.touches.discard_gesture();
+            }
+            if first {
+                self.touch_start = Some((id, p));
+            }
+            if on_key {
+                self.touches
+                    .event(contact_phase, id, p, now_ms, touch::Region::Other, 1);
+                if !first {
+                    self.touches.discard_gesture();
+                }
+                return;
+            }
+        } else if let Some((owner, at)) = self.touch_start {
+            if id == owner && contact_phase == touch::Phase::End {
+                self.touch_start = None;
+            }
+            if let Some(button) = self.keyboard_button(at) {
+                if id == owner && self.keyboard_button(p) != Some(button) {
+                    self.touches.discard_gesture();
+                }
+                let gesture =
+                    self.touches
+                        .event(contact_phase, id, p, now_ms, touch::Region::Other, 1);
+                if let Some(Gesture::Click(Button::Left, _)) = gesture {
+                    self.activate_keyboard(button);
+                    self.pointer_left();
+                }
+                return;
             }
         }
         // Active two-finger pan while box-select remains armed.
         if let Some(mut tfp) = self.two_finger_pan {
-            self.touches.keep_mouse_quiet(now_ms);
+            captured(&mut self.touches);
             match phase {
                 touch::Phase::Move => {
                     if id == tfp.a.0 {
@@ -1445,7 +1791,6 @@ impl Client {
                 }
                 touch::Phase::End | touch::Phase::Cancel if id == tfp.a.0 || id == tfp.b.0 => {
                     self.two_finger_pan = None;
-                    self.touches.discard_gesture();
                 }
                 _ => {}
             }
@@ -1453,7 +1798,7 @@ impl Client {
         }
         // Active direct touch radar drag (keeps camera tracking the finger over the radar).
         if let Some(rid) = self.touch_radar_id {
-            self.touches.keep_mouse_quiet(now_ms);
+            captured(&mut self.touches);
             if id == rid {
                 match phase {
                     touch::Phase::Move => {
@@ -1469,13 +1814,7 @@ impl Client {
                             self.session_event(e);
                         }
                     }
-                    touch::Phase::Cancel => {
-                        self.touch_radar_id = None;
-                        if let Some(s) = self.session.as_mut() {
-                            s.abandon_press();
-                            s.pointer_left();
-                        }
-                    }
+                    touch::Phase::Cancel => self.cancel_game_gesture(),
                     touch::Phase::Start => {}
                 }
             }
@@ -1484,7 +1823,7 @@ impl Client {
         // Active one-finger touch box-select drag (a second finger switches
         // seamlessly into two-finger map pan without disarming Select mode).
         if let Some(bid) = self.touch_box_id {
-            self.touches.keep_mouse_quiet(now_ms);
+            captured(&mut self.touches);
             if id != bid && phase == touch::Phase::Start {
                 self.touch_box_id = None;
                 if let Some(s) = self.session.as_mut() {
@@ -1519,81 +1858,66 @@ impl Client {
                             self.session_event(e);
                         }
                     }
-                    touch::Phase::Cancel => {
-                        self.touch_box_id = None;
-                        if let Some(s) = self.session.as_mut() {
-                            s.abandon_press();
-                            s.disarm_box_select();
-                            s.pointer_left();
-                        }
-                    }
+                    touch::Phase::Cancel => self.cancel_game_gesture(),
                     touch::Phase::Start => {}
                 }
             }
             return;
         }
-        // Live cameo long-press tracking (cancels if moved past slop; suppresses
-        // tap click if it already fired while held).
-        if let Some(hold) = self.cameo_hold
-            && hold.id == id
+        // A cameo press belongs to one contact. A repeated start after a
+        // missed release, another finger or a cancellation ends it.
+        if let Some(press) = self.cameo_press
+            && (press.id == id || matches!(phase, touch::Phase::Start | touch::Phase::Cancel))
         {
             match phase {
-                touch::Phase::Move => {
-                    let dx = i64::from(p.x) - i64::from(hold.start.x);
-                    let dy = i64::from(p.y) - i64::from(hold.start.y);
-                    let slop = i64::from(touch::SLOP);
+                touch::Phase::Move | touch::Phase::End => {
+                    let dx = i128::from(p.x) - i128::from(press.start.x);
+                    let dy = i128::from(p.y) - i128::from(press.start.y);
+                    let slop = i128::from(touch::SLOP);
                     if dx * dx + dy * dy > slop * slop {
-                        self.cameo_hold = None;
-                        if let Some(s) = self.session.as_mut() {
-                            s.set_hold_progress(None);
-                        }
+                        self.clear_cameo_press();
+                    } else if phase == touch::Phase::End {
+                        self.advance_cameo_press(now_ms, mods);
+                        self.clear_cameo_press();
                     }
                 }
-                touch::Phase::End | touch::Phase::Cancel => {
-                    self.cameo_hold = None;
-                    if let Some(s) = self.session.as_mut() {
-                        s.set_hold_progress(None);
-                    }
-                    if hold.fired {
-                        let _ = self
-                            .touches
-                            .event(phase, id, p, now_ms, touch::Region::Other, 1);
-                        return;
-                    }
-                }
-                touch::Phase::Start => {}
+                touch::Phase::Start | touch::Phase::Cancel => self.clear_cameo_press(),
             }
         }
-        if phase == touch::Phase::Start
+        if first
             && self.shell.screen == Screen::Game
-            && self.touches.starts_gesture(id)
             && let Some(s) = self.session.as_mut()
         {
             if s.play.watching() {
                 s.start_watch_touch(p, mods);
             } else if s.on_radar(p) && s.play.radar_aims().is_none() {
                 self.touch_radar_id = Some(id);
-                self.touches.keep_mouse_quiet(now_ms);
+                captured(&mut self.touches);
                 s.pointer_moved(p);
                 s.pointer_down(Button::Left, p);
                 return;
             } else if s.box_select_armed() && s.on_map(p) {
                 self.touch_box_id = Some(id);
                 self.touch_box_pos = p;
-                self.touches.keep_mouse_quiet(now_ms);
+                captured(&mut self.touches);
                 s.pointer_moved(p);
                 s.pointer_down(Button::Left, p);
                 return;
-            } else if let Some(idx) = s.cameo_index_at(p)
-                && s.cameo_hold_state(idx).is_some_and(|(_, _, active)| active)
-            {
-                self.cameo_hold = Some(CameoHold {
+            } else if let Some(target @ (_, _, entry)) = s.cameo_entry_at(p) {
+                let active = s
+                    .cameo_entry_hold_state(entry)
+                    .is_some_and(|(_, _, active)| active);
+                self.cameo_press = Some(CameoPress {
                     id,
-                    idx,
-                    start_ms: now_ms,
+                    target,
                     start: p,
-                    fired: false,
+                    hold_since: active.then_some(now_ms),
                 });
+            } else if s.on_cameo(p) {
+                // A stale slot between a strip change and its next draw.
+                self.touch_start = None;
+                captured(&mut self.touches);
+                return;
             }
         }
         let compact_picker = self.shell.screen == Screen::Setup
@@ -1631,10 +1955,15 @@ impl Client {
             }
             _ => (touch::Region::Other, 1),
         };
-        let gesture = self.touches.event(phase, id, p, now_ms, region, pitch);
+        let gesture = self
+            .touches
+            .event(contact_phase, id, p, now_ms, region, pitch);
         if let Some(vel) = self.touches.take_fling_velocity() {
             let pct = self.ui_scale().percent.max(1) as f32;
-            self.scroll_velocity = vel * 100.0 / pct;
+            self.fling = Some(Fling {
+                velocity: vel * 100.0 / pct,
+                last_ms: now_ms,
+            });
         }
         match gesture {
             Some(Gesture::Pan(d)) => {
@@ -1673,17 +2002,8 @@ impl Client {
                 }
             }
             Some(Gesture::Click(b, at)) => {
-                // Floating touch Cancel / Done / Send keyboard buttons take precedence.
-                let ui_at = self.ui_scale().to_ui(at);
-                if b == Button::Left && self.keyboard_cancel_rect.is_some_and(|r| r.contains(ui_at))
-                {
-                    self.cancel_typing();
-                    self.pointer_left();
-                    return;
-                }
-                if b == Button::Left && self.keyboard_done_rect.is_some_and(|r| r.contains(ui_at)) {
-                    self.dismiss_typing();
-                    self.pointer_left();
+                // Neither a map tap nor a two-finger midpoint presses a key.
+                if self.keyboard_button(at).is_some() {
                     return;
                 }
                 if self.shell.screen == Screen::Game
@@ -1702,43 +2022,9 @@ impl Client {
                     self.pointer_left();
                     return;
                 }
-                // Fallback if a synthetic touch held >= 450 ms without an intervening update().
-                // Only active/queued/ready build icons interpret a hold as pause/cancel;
-                // a slow press on an idle build icon starts construction normally.
-                let long_cameo = b == Button::Left
-                    && self.shell.screen == Screen::Game
-                    && self
-                        .touches
-                        .last_click_duration_ms()
-                        .is_some_and(|ms| ms >= 450)
-                    && self.session.as_ref().is_some_and(|s| {
-                        s.cameo_index_at(at)
-                            .and_then(|i| s.cameo_hold_state(i))
-                            .is_some_and(|(_, _, active)| active)
-                    });
-                let before_hold = if long_cameo {
-                    self.session
-                        .as_ref()
-                        .and_then(|s| s.cameo_index_at(at).and_then(|i| s.cameo_hold_state(i)))
-                } else {
-                    None
-                };
-                let b = if long_cameo { Button::Right } else { b };
                 self.pointer_moved(at);
                 self.pointer_down(b, at);
                 self.pointer_up(b, at, mods);
-                if long_cameo
-                    && let Some((on_hold, ready, active)) = before_hold
-                    && active
-                {
-                    let toast = if on_hold || ready {
-                        "Cancelled"
-                    } else {
-                        "On hold"
-                    };
-                    self.hold_toast = Some((toast.to_owned(), now_ms + 950));
-                    self.haptic_pulse = true;
-                }
                 // Check if compact HUD's Chat button was tapped.
                 if self.shell.screen == Screen::Game
                     && self.session.as_mut().is_some_and(Session::take_open_chat)
@@ -1768,16 +2054,25 @@ impl Client {
     /// press of another button while one is held may come with the pointer
     /// outside it).
     pub fn pointer_down(&mut self, b: Button, p: Point) {
+        if self.game_input_blocked() {
+            return;
+        }
         self.gesture();
         let p = super::band::limited(p, self.size);
         self.pointer = Some(p);
-        self.press = Some(p);
+        self.press = Some((b, p));
         // The pointer takes over from the keyboard: the focus marks go.
         self.menu_focus.shown = false;
         self.setup_focus.shown = false;
         self.net_focus.shown = false;
         self.settings_focus.shown = false;
         self.end_focus.shown = false;
+        if self.keyboard_button(p).is_some() {
+            if let Some(s) = self.session.as_mut() {
+                s.abandon_press();
+            }
+            return;
+        }
         if self.shell.screen == Screen::Game
             && let Some(s) = self.session.as_mut()
         {
@@ -1788,24 +2083,28 @@ impl Client {
     /// A button went up at screen pixel `p`, which may lie outside the
     /// window as in [`Client::pointer_moved`].
     pub fn pointer_up(&mut self, b: Button, p: Point, mods: Modifiers) {
+        if self.game_input_blocked() {
+            return;
+        }
         let at = super::band::limited(p, self.size);
         self.pointer = Some(at);
+        self.check_keyboard_gesture();
         let pressed = self.press.take();
         // The screens outside the game are laid out in the interface's
         // logical pixels.
         let q = self.ui_scale().to_ui(at);
-        if b == Button::Left
-            && pressed.is_some()
-            && self.keyboard_cancel_rect.is_some_and(|r| r.contains(q))
-        {
-            self.cancel_typing();
-            return;
-        }
-        if b == Button::Left
-            && pressed.is_some()
-            && self.keyboard_done_rect.is_some_and(|r| r.contains(q))
-        {
-            self.dismiss_typing();
+        let from = pressed.and_then(|(b, start)| self.keyboard_button(start).map(|key| (b, key)));
+        let to = self.keyboard_button(at);
+        if from.is_some() || to.is_some() {
+            if let Some(s) = self.session.as_mut() {
+                s.abandon_press();
+            }
+            if let Some((Button::Left, button)) = from
+                && b == Button::Left
+                && to == Some(button)
+            {
+                self.activate_keyboard(button);
+            }
             return;
         }
         match &self.shell.screen {
@@ -1813,9 +2112,15 @@ impl Client {
                 let Some(s) = self.session.as_mut() else {
                     return;
                 };
+                let was_paused = s.paused;
                 let e = s.pointer_up(b, p, mods);
                 let menu = s.paused;
                 let open_chat = s.take_open_chat();
+                if menu != was_paused {
+                    self.cancel_game_gesture();
+                } else {
+                    self.check_cameo_press();
+                }
                 self.session_event(e);
                 // design: net (#515): the options menu opened by a click closes the game's chat line, so that the menu's keys reach the menu
                 if menu && let Some(n) = self.net.as_mut() {
@@ -1865,25 +2170,46 @@ impl Client {
                 }
             }
         }
+        self.check_keyboard_gesture();
     }
 
-    /// A press from a watch match does not belong to the screen that
-    /// replaces it. Settings can also consume a held arrow's release.
-    fn cancel_watch_gesture(&mut self) {
-        if let Some(s) = self.session.as_mut()
-            && s.play.watching()
-        {
-            s.abandon_press();
-            self.held = [false; 4];
-            self.press = None;
+    /// A press belongs to the game or menu where it started. Drop both
+    /// the held action and any click the recogniser could emit on release.
+    fn cancel_game_gesture(&mut self) {
+        self.press = None;
+        self.touch_start = None;
+        self.fling = None;
+        self.clear_cameo_press();
+        let selecting = self.touch_box_id.take().is_some();
+        let radar = self.touch_radar_id.take().is_some();
+        self.two_finger_pan = None;
+        if !self.focused && self.touches.active() {
+            // The host can omit releases after a blur. Keep only the
+            // usual quiet period for emulated mouse events.
+            self.touches = Touches::new();
+            self.touches.keep_mouse_quiet(self.clock);
+        } else {
             self.touches.discard_gesture();
+        }
+        if let Some(s) = self.session.as_mut() {
+            s.abandon_press();
+            if selecting {
+                s.disarm_box_select();
+            }
+            if selecting || radar {
+                // Only these captures put a finger in the session's mouse
+                // position. A real mouse can still be resting at the edge.
+                s.pointer_left();
+            }
         }
     }
 
     /// What the client does after a gesture in the game.
     fn session_event(&mut self, e: SessionEvent) {
         if !matches!(e, SessionEvent::None) {
-            self.cancel_watch_gesture();
+            // Settings can consume a held arrow's release.
+            self.held = [false; 4];
+            self.cancel_game_gesture();
         }
         match e {
             SessionEvent::Leave => {
@@ -1946,9 +2272,7 @@ impl Client {
     /// A key went down or up.
     pub fn key(&mut self, k: Key, down: bool) {
         if down {
-            // design: watch mode. A late key event after a focus change
-            // must not open Options or activate its focused control.
-            if !self.focused && self.session.as_ref().is_some_and(|s| s.play.watching()) {
+            if self.game_input_blocked() {
                 return;
             }
             self.gesture();
@@ -1989,10 +2313,8 @@ impl Client {
         }
         // Text fields and the chat take their keys first; a letter typed
         // into one is no command.
-        if down && self.net_key(k) {
-            return;
-        }
-        if down && self.picker_key(k) {
+        if down && (self.net_key(k) || self.picker_key(k)) {
+            self.check_keyboard_gesture();
             return;
         }
         if self.shell.screen == Screen::Settings {
@@ -2007,6 +2329,7 @@ impl Client {
         if self.shell.screen != Screen::Game {
             if down && !self.busy {
                 self.menu_key(k);
+                self.check_keyboard_gesture();
             }
         } else if self.game_key(k, down) {
             return;
@@ -2050,7 +2373,9 @@ impl Client {
         });
         match binding {
             Some(Bound::Options) => {
-                s.open_options();
+                if !s.paused && s.open_options() {
+                    self.cancel_game_gesture();
+                }
             }
             Some(Bound::Command(c)) => s.key(c),
             Some(Bound::Cheer) if !s.paused => s.play.cheer(),
@@ -2138,6 +2463,9 @@ impl Client {
             };
             if down {
                 let e = s.pause_key(nav);
+                if !s.paused {
+                    self.cancel_game_gesture();
+                }
                 self.session_event(e);
             }
             return !arrow;
@@ -2158,6 +2486,11 @@ impl Client {
         };
         if down {
             s.sidebar_key(side);
+            if s.paused {
+                self.cancel_game_gesture();
+            } else {
+                self.check_cameo_press();
+            }
         }
         true
     }
@@ -2267,14 +2600,12 @@ impl Client {
     /// The window lost or gained the focus (S-0201 claim 9).
     pub fn focus(&mut self, on: bool) {
         self.focused = on;
-        // A watch shortcut can arrive before the first update with the
-        // new focus state. Gate all camera controls immediately.
-        if let Some(s) = self.session.as_mut()
-            && s.play.watching()
-        {
+        // A camera control can arrive before the next update.
+        if let Some(s) = self.session.as_mut() {
             s.focused = on;
         }
         if !on {
+            self.tick_wait = None;
             self.held = [false; 4];
             self.group_held = false;
             // The key-up of a held type-select key may not come back: the
@@ -2283,12 +2614,11 @@ impl Client {
             if let Some(s) = self.session.as_mut() {
                 s.type_select_cancel();
                 s.route_key(false);
-                if s.play.watching() {
-                    self.cancel_watch_gesture();
-                } else {
-                    s.abandon_press();
-                }
             }
+            // spec: S-0201 claim 16. A network pump can run immediately.
+            // Any screen can lose releases, including contacts still held
+            // after a disconnect has already removed the game.
+            self.cancel_game_gesture();
         }
     }
 
@@ -2298,52 +2628,33 @@ impl Client {
     /// 15); then sound and the end of the game.
     pub fn update(&mut self, now_ms: i64) {
         self.clock = now_ms;
-        // Integrate smooth fling-scroll momentum on compact scrollable menus, MapPicker, and Watch player list.
-        if self.scroll_velocity.abs() >= 15.0 {
-            let dt_ms = self
-                .scroll_last_ms
-                .map_or(16, |t| now_ms.saturating_sub(t))
-                .clamp(1, 64);
-            let dt = dt_ms as f32 / 1000.0;
-            let step = (self.scroll_velocity * dt).round() as i32;
-            let watch_scroll = self.shell.screen == Screen::Game
-                && self
-                    .session
-                    .as_ref()
-                    .is_some_and(|s| s.play.watching() && s.watch_scroll_metrics.max_scroll() > 0);
-            let compact_picker =
-                self.picker_scrolls() && glasnost_ui::geom::is_compact(self.ui_size());
-            if step != 0 {
-                let (before, after) = if watch_scroll {
-                    let s = self.session.as_mut().unwrap();
-                    let b = s.watch_scroll;
-                    s.scroll_watch(step);
-                    (b, s.watch_scroll)
-                } else if compact_picker {
-                    let b = self.shell.picker.scroll_px;
-                    self.scroll_picker_px(step);
-                    (b, self.shell.picker.scroll_px)
-                } else {
-                    let b = self.screen_scroll;
-                    self.scroll_screen(step);
-                    (b, self.screen_scroll)
-                };
-                if after == before {
-                    self.scroll_velocity = 0.0;
-                }
-            }
-            self.scroll_velocity *= 0.88_f32.powf(dt * 60.0);
-            if self.scroll_velocity.abs() < 15.0 {
-                self.scroll_velocity = 0.0;
+        // spec: S-0201 claims 2 to 4, S-0701 claim 30. A timer or an
+        // input redraw can deliver the awaited tick. An earlier frame
+        // keeps the wait, even if rendering it passes the deadline.
+        // Use the deadline for pacing and audio during ordinary latency.
+        // A delay of a full period starts a new cycle at host time.
+        let mut cycle_ms = now_ms;
+        if let Some(deadline) = self.tick_wait.take()
+            && self.sp_tick_deadline_ms() == Some(deadline)
+            && let Some(s) = &self.session
+        {
+            if now_ms < deadline {
+                self.tick_wait = Some(deadline);
+            } else if now_ms - deadline < ui_setup::period_ms(s.speed) {
+                self.pacer.waited(deadline - 1);
+                cycle_ms = deadline;
             }
         }
-        self.scroll_last_ms = Some(now_ms);
-        self.net_pump(now_ms);
+        self.advance_fling(now_ms);
+        self.pump_network(now_ms);
         self.screen_music(now_ms);
+        if self.shell.screen != Screen::Game || self.session.is_none() {
+            self.last_audio_pump = Some(now_ms);
+        }
         // design: map picker (lead's request 2026-11-13): the chosen map's preview is decoded here, not while a frame is drawn
         self.decode_preview();
         if self.shell.screen != Screen::Game {
-            self.cameo_hold = None;
+            self.check_cameo_press();
             return;
         }
         // Expire brief long-press confirmation toast and advance live cameo hold.
@@ -2354,47 +2665,13 @@ impl Client {
         {
             self.hold_toast = None;
         }
-        if let Some(mut hold) = self.cameo_hold
-            && !hold.fired
-            && let Some(s) = self.session.as_mut()
+        if self.session.as_mut().is_some_and(Session::take_open_chat)
+            && let Some(n) = self.net.as_mut()
         {
-            let before = s.cameo_hold_state(hold.idx);
-            if !before.is_some_and(|(_, _, active)| active) {
-                self.cameo_hold = None;
-                s.set_hold_progress(None);
-            } else {
-                let elapsed = now_ms.saturating_sub(hold.start_ms);
-                if elapsed >= 450 {
-                    s.pointer_moved(hold.start);
-                    s.pointer_down(Button::Right, hold.start);
-                    let _ = s.pointer_up(Button::Right, hold.start, self.mods);
-                    s.pointer_left();
-                    if let Some((on_hold, ready, true)) = before {
-                        let toast = if on_hold || ready {
-                            "Cancelled"
-                        } else {
-                            "On hold"
-                        };
-                        self.hold_toast = Some((toast.to_owned(), now_ms + 950));
-                        self.haptic_pulse = true;
-                    }
-                    hold.fired = true;
-                    s.set_hold_progress(None);
-                } else {
-                    let pct = ((elapsed * 100) / 450).clamp(0, 100) as u8;
-                    s.set_hold_progress(Some((hold.idx, pct)));
-                }
-                self.cameo_hold = Some(hold);
-            }
+            n.typing = true;
         }
-        if let Some(s) = self.session.as_mut() {
-            s.hold_toast = self.hold_toast.as_ref().map(|(t, _)| t.clone());
-            if s.take_open_chat()
-                && let Some(n) = self.net.as_mut()
-            {
-                n.typing = true;
-            }
-        }
+        self.check_keyboard_gesture();
+        self.advance_cameo_press(now_ms, self.mods);
         // A network game ticks only as its lockstep session says, also before
         // the session exists (a rejoin waiting for the game sent, M9 N5).
         let networked = self.net.as_ref().is_some_and(|n| n.begin.is_some());
@@ -2402,6 +2679,7 @@ impl Client {
         let Some(s) = self.session.as_mut() else {
             return;
         };
+        s.hold_toast = self.hold_toast.as_ref().map(|(t, _)| t.clone());
         s.orders_live = orders_live;
         s.clock_ms = now_ms;
         s.focused = self.focused;
@@ -2416,8 +2694,26 @@ impl Client {
         let active = networked || !s.paused;
         s.play.clock(now_ms, active);
         let ticked = if networked {
+            // A live lockstep wait returns before step_with_save touches
+            // the game. Catch-up also returns false after running ticks,
+            // and before_tick can apply a desync test edit on any try.
+            let revision = s.play.game.revision();
+            let tick = s.play.world().tick;
+            let catching_up = self.lockstep().is_some_and(|ls| ls.catching_up());
+            let applied = |c: &Client| c.net.as_ref()?.evidence.as_ref()?.applied();
+            let before = applied(self);
             // spec: S-0201 claims 15 and 16 (in a network game neither the options menu nor lost focus stops the ticks; the lockstep paces them, and lost focus slows no one, our engine's departure)
-            self.net_tick(now_ms)
+            let ran = self.net_tick(now_ms);
+            if !ran
+                && !catching_up
+                && applied(self) == before
+                && let Some(s) = self.session.as_mut()
+                && s.play.running()
+                && s.play.world().tick == tick
+            {
+                s.reuse_wait_deadlines(revision);
+            }
+            ran
         } else if !s.ticking() || !self.focused {
             // spec: S-0201 claims 8 and 9 (no cycle runs while the options menu is open or without focus)
             self.pacer.reset();
@@ -2464,37 +2760,20 @@ impl Client {
                 a.key(k);
             }
         }
+        let v = s.view();
+        let end = s.play.end();
         if let Some(a) = self.audio.as_mut() {
-            let v = s.view();
             a.set_view(SoundView {
                 origin: v.origin,
                 size: (v.size.0 as i32, v.size.1 as i32),
                 // spec: S-0701 F2 (the position's place on screen: S-0101's projection with its height)
                 project: glasnost_render::projection::project_lifted,
             });
-            let stand = if networked {
-                // design: a network game stands still neither for its options menu nor for lost focus (S-0201 claims 15 and 16: the ticks go on), so its audio stays play; S-0701 claim 30 covers a skirmish
-                Stand::Play
-            } else if !self.focused {
-                // spec: S-0701 claim 30 (lost focus is a full stand-still, for music as for sound, also while the options menu is open)
-                Stand::Unfocused
-            } else if s.paused {
-                // spec: S-0701 claim 30 and S-0703 claim 13 (the options menu of a skirmish is a stand-still for sound, while the music plays on with music-only passes)
-                Stand::Menu
-            } else {
-                Stand::Play
-            };
-            a.frame_in(now_ms, stand, &mut self.unsync);
-            // spec: S-0701 claim 26 (each started announcement's caption: its text key when nonempty, otherwise its entry's name)
-            for name in a.take_started() {
-                if self.settings.captions {
-                    self.captions.push(&name, now_ms);
-                }
-            }
         }
-        self.captions.update(now_ms);
-        if let Some(end) = s.play.end() {
-            self.cancel_watch_gesture();
+        self.pump_game_audio(now_ms, ticked.then_some(cycle_ms));
+        if let Some(end) = end {
+            self.held = [false; 4];
+            self.cancel_game_gesture();
             self.shell.game_over(end);
             if let Some(a) = self.audio.as_mut() {
                 // spec: S-0703 claim 12 and S-0701 claim 30 (our engine: the end screen opens at the end of the cycle that runs the end delay's final tick, after that cycle's audio pass; no music update after it; the score track starts)
@@ -2516,6 +2795,407 @@ impl Client {
         self.unseen = false;
     }
 
+    fn pump_network(&mut self, now_ms: i64) {
+        let screen = std::mem::discriminant(&self.shell.screen);
+        self.net_pump(now_ms);
+        if screen != std::mem::discriminant(&self.shell.screen) {
+            // A disconnect can replace the game or room before layout.
+            // No release belongs to the new screen, even on old targets.
+            self.held = [false; 4];
+            self.cancel_game_gesture();
+        }
+        self.last_net_pump = Some(now_ms);
+    }
+
+    fn pump_game_audio(&mut self, now_ms: i64, cycle_ms: Option<i64>) {
+        if let Some(stand) = self.desired_game_stand()
+            && let Some(a) = self.audio.as_mut()
+        {
+            // spec: S-0701 claim 30, S-0703 claims 10 and 13. Between
+            // fixed cycle timestamps, redraws and device feeds repeat the
+            // last reading, including while lockstep waits for peers. The
+            // mixer still passes on its first reading, and untimed ticks
+            // use host time. Sample completion still depends on rendering.
+            // Keep menu and focus transitions on the host clock so the
+            // audio clocks can exclude the corresponding stand-stills.
+            if stand != Stand::Play || a.stand() != Stand::Play {
+                self.play_audio_ms = Some(now_ms);
+            } else if cycle_ms.is_some() {
+                self.play_audio_ms = cycle_ms;
+            }
+            if let Some(at) = self.play_audio_ms {
+                a.frame_in(at, stand, &mut self.unsync);
+            }
+            // spec: S-0701 claim 26 (caption each started announcement)
+            for name in a.take_started() {
+                if self.settings.captions {
+                    self.captions.push(&name, now_ms);
+                }
+            }
+        }
+        self.last_audio_pump = Some(now_ms);
+        self.captions.update(now_ms);
+    }
+
+    /// Refreshes the client's and active session's host clock before an input
+    /// event arrives after an idle sleep (keeps tooltip waits, status-message
+    /// deadlines, type-select tap windows, and control-group double-tap
+    /// windows accurate). A skirmish can pause or resume between redraws.
+    pub fn sync_clock(&mut self, now_ms: i64) {
+        self.clock = now_ms;
+        if let Some(s) = self.session.as_mut() {
+            s.clock_ms = now_ms;
+            s.play.sync_status_clock(now_ms);
+            if self.shell.screen == Screen::Game && !s.network {
+                s.play.sync_skirmish_clock(now_ms, s.paused);
+            }
+        }
+    }
+
+    fn sp_tick_deadline_ms(&self) -> Option<i64> {
+        if self.shell.screen != Screen::Game {
+            return None;
+        }
+        if self.net.as_ref().is_some_and(|n| n.begin.is_some()) {
+            return None;
+        }
+        let s = self.session.as_ref()?;
+        if !s.ticking() || !self.focused {
+            return None;
+        }
+        // Host time starts at zero. Measuring from there preserves the
+        // absolute deadline even if the timer woke a little late.
+        Some(self.pacer.remaining(0, s.speed))
+    }
+
+    /// Record a visible wait before the tick falls due. An intervening
+    /// redraw request can keep that wait, but cannot create one after a
+    /// slow frame. Hiding or pausing the game cancels the wait.
+    pub(super) fn schedule_tick_wait(&mut self, now_ms: i64, visible: bool, pending: bool) {
+        self.tick_wait = self.sp_tick_deadline_ms().filter(|&deadline| {
+            visible && (self.tick_wait == Some(deadline) || (!pending && now_ms < deadline))
+        });
+    }
+
+    fn desired_game_stand(&self) -> Option<Stand> {
+        // spec: S-0201 claims 15 and 16. Network play continues through
+        // lost focus or an open options menu. A skirmish stands still
+        // for either (S-0701 claim 30 and S-0703 claim 13).
+        let networked = self.net.as_ref().is_some_and(|n| n.begin.is_some());
+        match &self.shell.screen {
+            Screen::Game => {
+                let s = self.session.as_ref()?;
+                Some(if networked {
+                    Stand::Play
+                } else if !self.focused {
+                    Stand::Unfocused
+                } else if s.paused {
+                    Stand::Menu
+                } else {
+                    Stand::Play
+                })
+            }
+            Screen::Settings if self.settings_from_game => Some(if self.focused || networked {
+                Stand::Menu
+            } else {
+                Stand::Unfocused
+            }),
+            _ => None,
+        }
+    }
+
+    fn audio_stand_dirty(&self) -> bool {
+        let (Some(a), Some(want)) = (self.audio.as_ref(), self.desired_game_stand()) else {
+            return false;
+        };
+        a.stand() != want
+    }
+
+    fn audio_needs_pump(&self) -> bool {
+        let Some(a) = self.audio.as_ref() else {
+            return false;
+        };
+        if let Some(want) = self.desired_game_stand() {
+            if a.stand() != want {
+                return true;
+            }
+            // spec: S-0703 claim 9. An empty database can stay Armed
+            // forever, but no music update can start a track.
+            let music = a.mixer().has_music()
+                || a.music()
+                    .is_some_and(|m| m.phase() != MusicPhase::Off && !m.database().is_empty());
+            return match want {
+                Stand::Unfocused => false,
+                // spec: S-0703 claims 10 and 13. Music-only passes continue
+                // in the in-game options and settings screens.
+                Stand::Menu => music,
+                Stand::Play => music || a.mixer().alive() > 0 || a.mixer().speaking(),
+            };
+        }
+        let Some(m) = a.music() else {
+            return a.mixer().has_music();
+        };
+        // Non-game/non-end screens need one pass of `screen_music` to stop any
+        // leftover game, loading, or score music (S-0703 claims 11 to 13).
+        if !matches!(self.shell.screen, Screen::Game | Screen::End(_))
+            && !matches!(m.phase(), MusicPhase::Menu | MusicPhase::Off)
+        {
+            return true;
+        }
+        if self.shell.screen == Screen::Game
+            && self.busy
+            && m.phase() == MusicPhase::Loading
+            && matches!(a.state(), OutputState::Silent(_))
+        {
+            return false;
+        }
+        a.mixer().has_music() || m.playing().is_some()
+    }
+
+    /// Whether the client needs another GPU frame immediately without waiting
+    /// for a timer or external event (pending job, active touch fling or
+    /// long-press, changed captions, deferred tick frame, or fast-speed
+    /// active skirmish).
+    pub fn needs_redraw(&self) -> bool {
+        if self.snapshot_redraw_pending
+            || self.job.is_some()
+            || self.pending_typing_scroll
+            || self.fling.is_some()
+            || self.cameo_press.is_some_and(|p| p.hold_since.is_some())
+        {
+            return true;
+        }
+        if self.shell.screen == Screen::Game
+            && let Some(s) = self.session.as_ref()
+        {
+            if self.captions != self.drawn_captions || s.needs_immediate_redraw() {
+                return true;
+            }
+            // At Fastest (8 ms) or speed 1 (16 ms), keep the vsync pipeline fed
+            // so ticks never miss a vblank on 60 Hz displays.
+            let networked = self.net.as_ref().is_some_and(|n| n.begin.is_some());
+            if !networked
+                && s.ticking()
+                && self.focused
+                && crate::mapview::live::period_ms(s.speed) <= 16
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn next_visual_deadline_ms(&self, now_ms: i64) -> Option<i64> {
+        if self.needs_redraw() {
+            return Some(now_ms);
+        }
+        let mut best: Option<i64> = None;
+        let mut push = |t: i64| {
+            best = Some(match best {
+                Some(b) => b.min(t),
+                None => t,
+            });
+        };
+        if self.shell.screen == Screen::Game
+            && let Some(s) = self.session.as_ref()
+        {
+            if let Some((_, until)) = self.hold_toast {
+                push(until);
+            }
+            if let Some(until) = self.captions.next_expiry() {
+                push(until);
+            }
+            if let Some(until) = self.network_view.as_ref().and_then(|n| n.chat_expiry) {
+                push(until);
+            }
+            if let Some(deadline) = self.sp_tick_deadline_ms() {
+                push(deadline);
+            }
+            if let Some(t) = s.next_visual_deadline_ms(now_ms) {
+                push(t);
+            }
+        }
+        best
+    }
+
+    fn next_audio_deadline_ms(&self, now_ms: i64) -> Option<i64> {
+        const AUDIO_PUMP_MS: i64 = 20;
+        if self.audio_stand_dirty() {
+            return Some(now_ms);
+        }
+        self.audio_needs_pump().then(|| {
+            self.last_audio_pump
+                .map_or(now_ms, |t| t.saturating_add(AUDIO_PUMP_MS))
+        })
+    }
+
+    /// A pending network redraw uses its own link timer. Audio must still
+    /// reach the device while the link waits for that frame.
+    pub(super) fn next_audio_wake_ms(&self, now_ms: i64) -> Option<u64> {
+        let next = self.next_audio_deadline_ms(now_ms)?;
+        Some(next.saturating_sub(now_ms).max(0) as u64)
+    }
+
+    fn next_background_deadline_ms(&self, now_ms: i64) -> Option<i64> {
+        let mut best = self.next_audio_deadline_ms(now_ms);
+        let mut push = |t: i64| {
+            best = Some(match best {
+                Some(b) => b.min(t),
+                None => t,
+            });
+        };
+        if let Some(wait) = self.net_wait_ms(now_ms) {
+            let net_session = self.session.as_ref().filter(|_| {
+                self.shell.screen == Screen::Game
+                    && self.net.as_ref().is_some_and(|n| n.begin.is_some())
+            });
+            if let Some(s) = net_session {
+                let period = crate::mapview::live::net_period_ms(s.speed).max(1);
+                let rem = self.pacer.remaining_for(now_ms, period).max(0);
+                let min_poll = self.last_net_pump.map_or(now_ms, |t| t.saturating_add(4));
+                let tick_due = (now_ms + rem).max(min_poll);
+                let keepalive = self.last_net_pump.map_or(now_ms, |t| t.saturating_add(50));
+                push(tick_due.min(keepalive));
+            } else {
+                let next = self
+                    .last_net_pump
+                    .map_or(now_ms, |t| t.saturating_add(wait as i64));
+                push(next);
+            }
+        }
+        best
+    }
+
+    /// Whether a visual update (tick, animation, tooltip, toast, status or
+    /// caption expiry) is already due at host time `now_ms`.
+    pub fn redraw_due(&self, now_ms: i64) -> bool {
+        self.next_visual_deadline_ms(now_ms)
+            .is_some_and(|t| t <= now_ms)
+    }
+
+    /// Whether lightweight background audio or network pumping is due at host
+    /// time `now_ms` without needing a GPU redraw first.
+    pub fn background_due(&self, now_ms: i64) -> bool {
+        self.next_background_deadline_ms(now_ms)
+            .is_some_and(|t| t <= now_ms)
+    }
+
+    /// Milliseconds until the client next needs either a GPU redraw or a
+    /// background audio/network pump; `None` when completely idle and silent
+    /// (allowing the event loop to sleep in `ControlFlow::Wait`).
+    pub fn next_wake_ms(&self, now_ms: i64) -> Option<u64> {
+        let visual = self.next_visual_deadline_ms(now_ms);
+        let bg = self.next_background_deadline_ms(now_ms);
+        let next = match (visual, bg) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }?;
+        Some(next.saturating_sub(now_ms).max(0) as u64)
+    }
+
+    /// Milliseconds until the client next needs lightweight background audio
+    /// or network pumping, excluding all visual redraw deadlines; `None` when
+    /// no background service is scheduled (used while the window is hidden so
+    /// overdue visual deadlines cannot wake the event loop every millisecond).
+    pub fn next_background_wake_ms(&self, now_ms: i64) -> Option<u64> {
+        let bg = self.next_background_deadline_ms(now_ms)?;
+        Some(bg.saturating_sub(now_ms).max(0) as u64)
+    }
+
+    /// Compare the link with what was shown, including an asynchronous
+    /// connecting/open transition between two wakes. Retain a copy only
+    /// when a displayed field changes. Music-only clients have no copy.
+    fn network_changed(&mut self) -> bool {
+        let Some(n) = self.net.as_ref() else {
+            return self.network_view.take().is_some();
+        };
+        // Detailed transfer progress is private to the rejoin assembler.
+        // Only a rejoin still waiting for its game needs the formatted text.
+        let rejoin = if matches!(n.intent, net::Intent::Rejoin(_))
+            && n.begin.is_some()
+            && n.lockstep.is_none()
+        {
+            self.net_banner()
+        } else {
+            None
+        };
+        let mut changed = self.network_view.is_none();
+        let seen = self.network_view.get_or_insert_with(Default::default);
+        changed |= remember(&mut seen.connecting, &n.connecting());
+        changed |= remember(&mut seen.status, &self.net_status);
+        changed |= remember(&mut seen.started, &n.begin.is_some());
+        if self.shell.screen == Screen::Room {
+            changed |= remember(&mut seen.room, &n.room);
+            changed |= remember(&mut seen.note, &n.note);
+        }
+        changed |= remember(&mut seen.chat, &n.chat);
+        changed |= remember(&mut seen.waiting, &n.waiting);
+        changed |= remember(&mut seen.refused, &n.refused);
+        changed |= remember(&mut seen.rejoin, &rejoin);
+        let lockstep = n
+            .lockstep
+            .as_ref()
+            .map(|ls| (ls.phase(), ls.catching_up().then(|| ls.ran())));
+        changed |= remember(&mut seen.lockstep, &lockstep);
+        changed
+    }
+
+    /// The inexpensive non-network inputs a background update can change.
+    fn background_view(&self) -> BackgroundView {
+        BackgroundView {
+            screen: std::mem::discriminant(&self.shell.screen),
+            busy: self.busy,
+            game: self.session.as_ref().map(|s| {
+                (
+                    s.play.world().tick,
+                    s.radar_changes(),
+                    s.play.messages.len(),
+                )
+            }),
+        }
+    }
+
+    /// Feed the output without polling the link or advancing lockstep.
+    pub(super) fn background_audio(&mut self, now_ms: i64) {
+        if self.shell.screen == Screen::Game && self.session.is_some() {
+            self.pump_game_audio(now_ms, None);
+        } else {
+            self.screen_music(now_ms);
+            self.last_audio_pump = Some(now_ms);
+        }
+    }
+
+    /// Runs lightweight background audio and network work at host time
+    /// `now_ms` without submitting a GPU frame. Returns `true` if visible
+    /// state changed and a GPU redraw is now warranted.
+    pub fn background_pump(&mut self, now_ms: i64) -> bool {
+        let before = self.background_view();
+
+        self.clock = now_ms;
+        let networked_game = self.shell.screen == Screen::Game
+            && self.session.is_some()
+            && self.net.as_ref().is_some_and(|n| n.begin.is_some());
+        if networked_game {
+            self.update_unseen(now_ms);
+        } else {
+            if self.net.is_some() {
+                self.pump_network(now_ms);
+            }
+            if self.shell.screen == Screen::Game
+                && let Some(s) = self.session.as_mut()
+                && (!self.focused || s.paused)
+            {
+                s.focused = self.focused;
+                self.pacer.reset();
+                self.tick_wait = None;
+                s.view_still();
+            }
+            self.background_audio(now_ms);
+        }
+
+        self.network_changed() || self.background_view() != before || self.redraw_due(now_ms)
+    }
+
     /// The frame's draw list, and the images that changed (the battlefield
     /// on the CPU when [`Client::cpu_map`], the radar when it moved on).
     /// The screens are laid out in the interface's logical pixels and
@@ -2523,6 +3203,45 @@ impl Client {
     /// options menu and the notices over the battlefield are (the
     /// battlefield keeps its own pixels).
     pub fn frame(&mut self) -> (DrawList, FrameImages) {
+        let (list, mut images, radar_changed) = self.prepare_frame();
+        if radar_changed {
+            let (w, h) = glasnost_ui::hud::RADAR;
+            images
+                .changed
+                .push((RADAR_IMAGE, w as u32, h as u32, self.radar_sent.clone()));
+        }
+        (list, images)
+    }
+
+    /// Like [`Self::frame`], but the GPU can upload a changed radar
+    /// directly from `radar_sent`. The last return value tells it when.
+    pub(super) fn prepare_frame(&mut self) -> (DrawList, FrameImages, bool) {
+        // Only a device frame acknowledges the network view and overlays.
+        self.network_changed();
+        if let Some(seen) = self.network_view.as_mut() {
+            // Same lifetime as client_net's CHAT_SHOWN_MS. Anchor to what
+            // was actually drawn, even if a background pump advances the
+            // host clock beyond a visible message's expiry.
+            seen.chat_expiry = (self.shell.screen == Screen::Game)
+                .then(|| {
+                    seen.chat
+                        .iter()
+                        .map(|(at, _)| at + 10_000)
+                        .find(|&until| until > self.clock)
+                })
+                .flatten();
+        }
+        let frame = self.prepare_frame_for(RadarTarget::Device);
+        self.snapshot_redraw_pending = false;
+        if self.shell.screen == Screen::Game && self.session.is_some() {
+            remember(&mut self.drawn_captions, &self.captions);
+        } else {
+            self.drawn_captions.clear();
+        }
+        frame
+    }
+
+    fn prepare_frame_for(&mut self, radar: RadarTarget) -> (DrawList, FrameImages, bool) {
         let scale = self.ui_scale();
         let size = scale.ui;
         let hover = self.pointer.map(|p| scale.to_ui(p));
@@ -2540,11 +3259,12 @@ impl Client {
             self.touch_box_id = None;
             self.two_finger_pan = None;
             self.touch_radar_id = None;
-            self.cameo_hold = None;
+            self.clear_cameo_press();
             self.hold_toast = None;
+            self.pending_typing_scroll = false;
         }
-        self.keyboard_done_rect = None;
-        self.keyboard_cancel_rect = None;
+        self.check_keyboard_gesture();
+        self.keyboard = self.keyboard_layout();
         let safe = self.effective_safe();
         let list = match &self.shell.screen {
             Screen::Menu => {
@@ -2586,7 +3306,8 @@ impl Client {
             }
             Screen::Setup => self.setup_frame(size, hover, &mut changed),
             Screen::Game => {
-                self.reset_scroll();
+                // Menu scroll was reset on entry. A Watch list fling
+                // belongs to this screen and survives drawing its frames.
                 let touch_ui = self.touch_seen
                     || size.0 < glasnost_ui::geom::MIN_UI.0
                     || (size.1 < glasnost_ui::geom::MIN_UI.1 && self.display().host_scale > 1.0);
@@ -2602,27 +3323,15 @@ impl Client {
                 );
                 self.net_overlay(&mut overlay, map);
                 self.captions.draw(&mut overlay, map);
-                if self.touch_seen && self.typing_text() {
-                    let kb_base = self.keyboard_bar_base();
-                    let bar_y = (size.1 - kb_base - 44).max(safe.top);
-                    let bar = Rect::new(0, bar_y, size.0, 44);
+                if let Some(KeyboardBar {
+                    bar,
+                    done: br,
+                    cancel: Some(cr),
+                    ..
+                }) = self.keyboard
+                {
                     overlay.fill(bar, [24, 27, 33, 246]);
                     overlay.fill(Rect::new(0, bar.y, size.0, 1), colour::ACCENT);
-                    let btn_w = 72;
-                    let cancel_w = 68;
-                    let btn_h = 36;
-                    let br = Rect::new(
-                        (size.0 - safe.right - btn_w - 8).max(safe.left + 4),
-                        bar.y + 4,
-                        btn_w,
-                        btn_h,
-                    );
-                    let cr = Rect::new(
-                        (br.x - cancel_w - 6).max(safe.left + 4),
-                        bar.y + 4,
-                        cancel_w,
-                        btn_h,
-                    );
                     overlay.text_left_med(
                         Rect::new(
                             safe.left + 10,
@@ -2637,8 +3346,6 @@ impl Client {
                     glasnost_ui::widget::button_quiet(&mut overlay, cr, "Cancel", hot_c, true);
                     let hot = hover.is_some_and(|p| br.contains(p));
                     glasnost_ui::widget::button_primary(&mut overlay, br, "Send", hot, true, 1);
-                    self.keyboard_cancel_rect = Some(cr);
-                    self.keyboard_done_rect = Some(br);
                 }
                 match self.session.as_mut() {
                     Some(s) => {
@@ -2652,21 +3359,55 @@ impl Client {
                             let v = s.view();
                             changed.push((MAP_IMAGE, v.size.0, v.size.1, s.map_rgba()));
                         }
-                        let tick = s.play.game.world.tick;
-                        // design: render (#523): a tick, or a change without one (spec: S-0410 claim 16, a select group press shows t = C before the next tick)
-                        let changes = s.radar_changes();
-                        if (tick != self.radar_tick || changes != self.radar_changes)
-                            && let Some(rgba) = s.radar_rgba()
-                        {
-                            // design: render (#137) (an unchanged picture is not sent again)
-                            if self.radar_tick == -1 || rgba != self.radar_sent {
-                                self.radar_sent.clear();
-                                self.radar_sent.extend_from_slice(&rgba);
+                        // spec: S-0410 claim 16. A group press can change
+                        // the picture before the next tick, as can a direct
+                        // edit to the radar, world or watched player's sight.
+                        let (world, sight) = s
+                            .watch_radar_revision()
+                            .unwrap_or_else(|| (s.play.game.revision(), 0));
+                        let key = RadarKey {
+                            tick: s.play.game.world.tick,
+                            changes: s.radar_changes(),
+                            picture: s.radar.as_ref().map(|r| r.picture_revision()),
+                            world,
+                            local: s.play.local,
+                            sight,
+                        };
+                        let mut radar_changed = false;
+                        if let RadarTarget::Snapshot = radar {
+                            if self.cpu_radar_key != Some(key) && s.radar.is_some() {
                                 let (w, h) = glasnost_ui::hud::RADAR;
-                                changed.push((RADAR_IMAGE, w as u32, h as u32, rgba));
+                                let image =
+                                    self.cpu_images.entry(RADAR_IMAGE).or_insert_with(|| {
+                                        CpuImage {
+                                            w,
+                                            h,
+                                            rgba: Vec::new(),
+                                        }
+                                    });
+                                if self.radar_key == Some(key) {
+                                    image.rgba.clone_from(&self.radar_sent);
+                                } else {
+                                    s.radar_rgba_into(&mut image.rgba);
+                                }
+                                self.cpu_radar_key = Some(key);
                             }
-                            self.radar_tick = tick;
-                            self.radar_changes = changes;
+                        } else if self.radar_key != Some(key) && s.radar.is_some() {
+                            // A snapshot may already have composed this view. Keep
+                            // the device's last upload intact for the pixel comparison.
+                            if self.cpu_radar_key == Some(key)
+                                && let Some(image) = self.cpu_images.get(&RADAR_IMAGE)
+                            {
+                                self.radar_buf.clone_from(&image.rgba);
+                            } else {
+                                s.radar_rgba_into(&mut self.radar_buf);
+                            }
+                            // design: render (#137) (an unchanged picture is not sent again)
+                            if self.radar_key.is_none() || self.radar_buf != self.radar_sent {
+                                std::mem::swap(&mut self.radar_sent, &mut self.radar_buf);
+                                radar_changed = true;
+                            }
+                            self.radar_key = Some(key);
                         }
                         let v = s.view();
                         self.painter
@@ -2676,7 +3417,8 @@ impl Client {
                         // The session scales its own interface layer.
                         let list = s.draw(overlay);
                         s.end_frame();
-                        return (list, FrameImages { changed });
+                        self.pending_typing_scroll = false;
+                        return (list, FrameImages { changed }, radar_changed);
                     }
                     None => {
                         // Loading the map.
@@ -2695,7 +3437,7 @@ impl Client {
             }
         };
         let mut list = list;
-        if self.touch_seen && self.typing_text() {
+        if let Some(KeyboardBar { bar, done: br, .. }) = self.keyboard {
             let (hint, label): (String, &str) = match self.shell.screen {
                 Screen::Room => ("Room chat".to_owned(), "Send"),
                 Screen::Setup if self.shell.picker.open && self.shell.picker.typing => {
@@ -2712,19 +3454,8 @@ impl Client {
                 },
                 _ => ("Text input".to_owned(), "Done"),
             };
-            let kb_base = self.keyboard_bar_base();
-            let bar_y = (size.1 - kb_base - 44).max(safe.top);
-            let bar = Rect::new(0, bar_y, size.0, 44);
             list.fill(bar, [24, 27, 33, 246]);
             list.fill(Rect::new(0, bar.y, size.0, 1), colour::ACCENT);
-            let btn_w = 72;
-            let btn_h = 36;
-            let br = Rect::new(
-                (size.0 - safe.right - btn_w - 8).max(safe.left + 4),
-                bar.y + 4,
-                btn_w,
-                btn_h,
-            );
             list.text_left_med(
                 Rect::new(
                     safe.left + 10,
@@ -2737,11 +3468,11 @@ impl Client {
             );
             let hot = hover.is_some_and(|p| br.contains(p));
             glasnost_ui::widget::button_primary(&mut list, br, label, hot, true, 1);
-            self.keyboard_done_rect = Some(br);
         }
         let mut out = DrawList::new();
         out.scaled(scale, list);
-        (out, FrameImages { changed })
+        self.pending_typing_scroll = false;
+        (out, FrameImages { changed }, false)
     }
 
     /// A new GPU device draws the frames from now on (the first, or one
@@ -2751,7 +3482,7 @@ impl Client {
     pub fn new_device(&mut self) {
         self.painter.dirty = true;
         self.painter.atlas.touch();
-        self.radar_tick = -1;
+        self.radar_key = None;
         self.previews.forget_upload();
     }
 
@@ -2787,10 +3518,19 @@ impl Client {
 
     /// The whole frame drawn on the CPU (tests and local snapshots).
     pub fn frame_rgba(&mut self) -> Vec<u8> {
-        // The CPU images are this path's own: the shown preview is sent
-        // again, whatever a GPU frame got before.
-        self.previews.forget_upload();
-        let (list, images) = self.frame();
+        // Drawing can advance animation deadlines, settle a deferred
+        // scene or reveal a field. Preserve a due device frame across
+        // any number of snapshots without waking an idle window.
+        self.snapshot_redraw_pending |= self.redraw_due(self.clock);
+        // A setup snapshot needs its own preview and cannot count as
+        // having uploaded that image to the device.
+        if self.shell.screen == Screen::Setup {
+            self.previews.forget_upload();
+        }
+        let (list, images, _) = self.prepare_frame_for(RadarTarget::Snapshot);
+        if self.shell.screen == Screen::Setup {
+            self.previews.forget_upload();
+        }
         for (id, w, h, rgba) in images.changed {
             self.cpu_images.insert(
                 id,
@@ -2827,6 +3567,38 @@ fn busy_veil(d: &mut DrawList, size: (i32, i32), status: &str) {
         status,
         colour::TEXT,
     );
+}
+
+/// Compare complete values so edits to a full chat or caption list
+/// stay visible without cloning unchanged data on every pump or frame.
+fn remember<T: Clone + Eq>(previous: &mut T, current: &T) -> bool {
+    if previous == current {
+        return false;
+    }
+    previous.clone_from(current);
+    true
+}
+
+#[derive(Default)]
+struct NetworkView {
+    connecting: bool,
+    status: (String, bool),
+    started: bool,
+    room: Option<glasnost_net::lobby::RoomView>,
+    note: Option<(String, bool)>,
+    chat: Vec<(i64, glasnost_ui::chat::Line)>,
+    chat_expiry: Option<i64>,
+    waiting: Option<String>,
+    refused: Option<String>,
+    rejoin: Option<String>,
+    lockstep: Option<(glasnost_net::Phase, Option<u32>)>,
+}
+
+#[derive(PartialEq, Eq)]
+struct BackgroundView {
+    screen: std::mem::Discriminant<Screen>,
+    busy: bool,
+    game: Option<(i32, u64, usize)>,
 }
 
 /// What a pressed key does in a running game.
@@ -2972,3 +3744,2990 @@ mod glow_tests;
 #[cfg(test)]
 #[path = "client_radar_tests.rs"]
 mod radar_tests;
+
+#[cfg(test)]
+pub(super) mod idle_loop_tests {
+    use super::*;
+    use crate::game::captions::CAPTION_MS;
+    use crate::game::play::{CLOCK_MS, MESSAGE_CLOCKS};
+    use crate::game::session::cache_and_deadline_tests::{blinking_countdown, select_rally};
+    use crate::game::status_font::StatusFont;
+    use glasnost_audio::events::Audio;
+    use glasnost_audio::mixer::{InstanceId, Mixer, Where};
+    use glasnost_audio::music::{
+        Load, MENU_TRACK, MemoryTracks, Music, MusicDatabase, MusicSettings, TrackSource,
+    };
+    use glasnost_audio::output::{NullOutput, Output, OutputState};
+    use glasnost_audio::stand::Stand;
+    use glasnost_fmt::pcm::Pcm;
+    use std::{cell::RefCell, rc::Rc};
+
+    struct PendingSource;
+    impl TrackSource for PendingSource {
+        fn open(&mut self, _k: usize) -> Load {
+            Load::Pending
+        }
+        fn poll(&mut self) -> Load {
+            Load::Pending
+        }
+    }
+
+    type Samples = Rc<RefCell<Vec<i16>>>;
+
+    #[derive(Default)]
+    struct RunningOutput {
+        waiting: bool,
+        samples: Samples,
+    }
+
+    impl Output for RunningOutput {
+        fn rate(&self) -> u32 {
+            8_000
+        }
+        fn pump(&mut self, mixer: &mut Mixer) {
+            if !self.waiting {
+                let mut block = [0; 400 * 2];
+                mixer.render(&mut block);
+                self.samples.borrow_mut().extend_from_slice(&block);
+            }
+        }
+        fn resume(&mut self) {
+            self.waiting = false;
+        }
+        fn state(&self) -> OutputState {
+            if self.waiting {
+                OutputState::WaitingForGesture
+            } else {
+                OutputState::Running
+            }
+        }
+    }
+
+    fn menu_db(entry: &str) -> MusicDatabase {
+        let mut warnings = Vec::new();
+        let ini = format!("[Themes]\n1={entry}\n[{entry}]\nNormal=no\n");
+        let doc = glasnost_ini::Document::parse(
+            ini.as_bytes(),
+            glasnost_ini::Quirks::default(),
+            &mut warnings,
+        );
+        MusicDatabase::from_ini(&doc)
+    }
+
+    fn running_audio() -> Audio {
+        Audio::new(Box::new(RunningOutput::default()))
+    }
+
+    fn recording_audio() -> (Audio, Samples) {
+        let output = RunningOutput::default();
+        let samples = Rc::clone(&output.samples);
+        (Audio::new(Box::new(output)), samples)
+    }
+
+    pub(in crate::game) fn menu_music_audio() -> Audio {
+        let db = menu_db(MENU_TRACK);
+        let avail = vec![true; db.len()];
+        let music = Music::new(db, avail, MusicSettings::default(), Box::new(PendingSource));
+        let mut audio = running_audio();
+        audio.set_music(Some(music));
+        audio.main_menu_music();
+        audio
+    }
+
+    fn ready_intro(audio: Audio) -> Audio {
+        intro(audio, 600)
+    }
+
+    pub(in crate::game) fn recorded_intro() -> (Audio, Samples) {
+        let (audio, samples) = recording_audio();
+        (intro(audio, 8_000), samples)
+    }
+
+    fn intro(mut audio: Audio, frames: usize) -> Audio {
+        let db = menu_db(MENU_TRACK);
+        let mut tracks = MemoryTracks::new();
+        tracks.insert(
+            0,
+            Pcm::synthetic_tone(8_000, 1, frames, 40, 8_000, 1).to_wav(),
+        );
+        let avail = tracks.present(db.len());
+        audio.set_music(Some(Music::new(
+            db,
+            avail,
+            MusicSettings::default(),
+            Box::new(tracks),
+        )));
+        audio.main_menu_music();
+        assert!(audio.mixer().has_music());
+        audio
+    }
+
+    fn minimal_install() -> Install {
+        let file = FileRef {
+            archive: glasnost_vfs::ArchiveId(0),
+            entry: glasnost_fmt::mix::MixEntry {
+                id: 1,
+                offset: 0,
+                size: 0,
+            },
+        };
+        Install {
+            setup: ui_setup::SetupRules {
+                money: 2000,
+                money_range: (1000, 5000, 100),
+                units: 3,
+                units_range: (1, 9),
+                bases: true,
+                flags: [false, true, true, true, true],
+                game_speed: 3,
+                countries: vec!["Alphaland".into(), "Betaland".into()],
+                colours: vec![[200, 0, 0, 255]; 8],
+            },
+            maps: vec![(
+                glasnost_convert::find::Listing {
+                    file,
+                    archive: "synthetic".into(),
+                    name: "synthetic".into(),
+                    theater: "x".into(),
+                    multiplayer: true,
+                },
+                ui_setup::MapEntry {
+                    label: "synthetic".into(),
+                    starts: 2,
+                },
+            )],
+            map_hashes: vec!["map-synthetic".into()],
+            map_info: Vec::new(),
+            rules_hash: glasnost_ai::fixture::rules().hash.clone(),
+            names: Default::default(),
+            sounds: None,
+            speech: None,
+            bank: Default::default(),
+            cursor_palette: Default::default(),
+            strings: None,
+            music: None,
+            summary: "synthetic".into(),
+        }
+    }
+
+    fn test_status_font() -> StatusFont {
+        let mut f = glasnost_fmt::fnt::Font::empty(2, 7, 9);
+        for c in 32u16..=126 {
+            let j = f.push_glyph(4, &["#########", "#", "#"]);
+            f.map_unit(c, Some(j));
+        }
+        StatusFont::new(f).expect("capital X is mapped")
+    }
+
+    fn started_client(speed: u8) -> Client {
+        let mut setup = glasnost_ai::fixture::setup(7);
+        setup.houses[0].ai = false;
+        started_client_with(speed, &setup)
+    }
+
+    fn started_client_with(speed: u8, setup: &glasnost_sim::world::GameSetup) -> Client {
+        let mut c = Client::new();
+        let rules = glasnost_ai::fixture::rules();
+        let map = glasnost_ai::fixture::map();
+        let cat = glasnost_ai::fixture::catalogue();
+        let loaded = crate::mapview::load::Loaded::bare(map, rules, cat, setup).unwrap();
+        let mut s = Session::bare(loaded, "idle-test".into(), None).unwrap();
+        s.speed = speed;
+        c.session = Some(s);
+        c.shell.screen = Screen::Game;
+        c
+    }
+
+    thread_local! {
+        static TEST_LINK_STATE: std::cell::RefCell<crate::game::link::LinkState> =
+            const { std::cell::RefCell::new(crate::game::link::LinkState::Connecting) };
+        static TEST_LINK_SENT: std::cell::RefCell<Option<Vec<u8>>> = const { std::cell::RefCell::new(None) };
+        static TEST_LINK_REPLY: std::cell::RefCell<Option<Vec<u8>>> = const { std::cell::RefCell::new(None) };
+    }
+
+    pub(in crate::game) fn take_relay_packet() -> Option<glasnost_net::lobby::ToRelay> {
+        use glasnost_net::lobby::wire;
+        TEST_LINK_SENT
+            .take()
+            .map(|bytes| wire::decode(&bytes).unwrap())
+    }
+
+    struct MockLink;
+
+    impl crate::game::link::Link for MockLink {
+        fn send(&mut self, bytes: Vec<u8>) {
+            TEST_LINK_SENT.set(Some(bytes));
+        }
+
+        fn recv(&mut self) -> Option<Vec<u8>> {
+            TEST_LINK_REPLY.take()
+        }
+
+        fn state(&self) -> crate::game::link::LinkState {
+            TEST_LINK_STATE.with(|s| s.borrow().clone())
+        }
+
+        fn close(&mut self) {}
+    }
+
+    fn connect_mock(_url: &str) -> Box<dyn crate::game::link::Link> {
+        Box::new(MockLink)
+    }
+
+    // spec: S-0009 claim 24. A snapshot only receives pixels for the CPU.
+    #[test]
+    fn setup_snapshot_does_not_consume_a_new_devices_preview_upload() {
+        let mut install = access_tests::install();
+        let map = glasnost_convert::map::synth::MapText {
+            ini: "[Preview]\nSize=0,0,1,1\n".into(),
+            preview: Some(vec![1, 2, 3]),
+            ..Default::default()
+        };
+        install
+            .map_info
+            .push(install::map_info_of(&glasnost_ini::Document::parse(
+                map.text().as_bytes(),
+                Default::default(),
+                &mut Vec::new(),
+            )));
+        let mut c = Client::new();
+        c.resize((800, 600));
+        c.done(Done::Prepared(Vfs::default(), Ok(Box::new(install))));
+        c.menu_press(MenuHit::Skirmish);
+        c.update(0);
+        let first = c.frame().1.changed;
+        assert_eq!(first, [(maps::PREVIEW_IMAGE, 1, 1, vec![1, 2, 3, 255])]);
+        c.new_device();
+        let _ = c.frame_rgba();
+        assert_eq!(c.cpu_images[&maps::PREVIEW_IMAGE].rgba, first[0].3);
+        assert_eq!(c.frame().1.changed, first);
+        assert!(c.frame().1.changed.is_empty());
+    }
+
+    // nocite: compact touch scrolling. The finger moves by 20 px in 10 ms,
+    // then rests for 80 ms, short enough for the release to start a fling.
+    fn release_scroll(c: &mut Client, start: Point, redraw_while_held: bool) {
+        let end = Point::new(start.x, start.y - 20);
+        c.touch(touch::Phase::Start, 1, start, 0, Modifiers::default());
+        c.touch(touch::Phase::Move, 1, end, 10, Modifiers::default());
+        c.update(10);
+        let _ = c.frame();
+        if redraw_while_held {
+            c.update(88);
+            let _ = c.frame();
+        }
+        c.touch(touch::Phase::End, 1, end, 90, Modifiers::default());
+        assert!(c.needs_redraw());
+    }
+
+    #[test]
+    fn compact_fling_counts_only_elapsed_time_since_release() {
+        for redraw_while_held in [false, true] {
+            let mut c = access_tests::client((360, 700), 100);
+            c.open_settings(false);
+            c.settings_show_keys = true;
+            let _ = c.frame();
+            assert!(c.scroll_metrics.max_scroll() > 200);
+            let start = c.scroll_metrics.viewport.centre();
+            release_scroll(&mut c, start, redraw_while_held);
+            assert_eq!(c.screen_scroll, 20);
+            c.update(92);
+            assert_eq!(c.screen_scroll, 24);
+            c.update(92);
+            assert_eq!(c.screen_scroll, 24, "no time passed");
+            let max = c.scroll_metrics.max_scroll();
+            c.screen_scroll = max - 1;
+            c.update(96);
+            assert_eq!(c.screen_scroll, max);
+            assert!(!c.needs_redraw(), "the edge stops the fling");
+        }
+    }
+
+    #[test]
+    fn watch_fling_keeps_moving_across_rendered_frames() {
+        use super::access_tests::{session, session_mut};
+        let mut setup = glasnost_ai::fixture::setup(7);
+        setup.houses.resize(8, setup.houses[0].clone());
+        for (i, h) in setup.houses.iter_mut().enumerate() {
+            h.ai = true;
+            h.start = Some((i % 4) as u32);
+        }
+        let mut c = started_client_with(4, &setup);
+        c.cpu_map = false;
+        c.resize((393, 852));
+        session_mut(&mut c).compact.drawer_open = true;
+        let _ = c.frame();
+        let metrics = session(&c).watch_scroll_metrics;
+        assert!(metrics.max_scroll() > 40);
+        release_scroll(&mut c, metrics.viewport.centre(), false);
+        let mut before = session(&c).watch_scroll;
+        for now in [92, 96] {
+            c.update(now);
+            let _ = c.frame();
+            let after = session(&c).watch_scroll;
+            assert!(before < after && after < metrics.max_scroll());
+            assert!(c.needs_redraw());
+            before = after;
+        }
+        let p = metrics.viewport.centre();
+        let mods = Modifiers::default();
+        c.touch(touch::Phase::Start, 2, p, 97, mods);
+        assert!(!c.needs_redraw(), "the next contact stops the fling");
+        let end = Point::new(p.x, p.y - 20);
+        c.touch(touch::Phase::Move, 2, end, 107, mods);
+        c.touch(touch::Phase::End, 2, end, 110, mods);
+        assert!(c.needs_redraw());
+        let at_blur = session(&c).watch_scroll;
+        c.focus(false);
+        c.update_unseen(120);
+        assert_eq!(session(&c).watch_scroll, at_blur);
+        assert!(!c.needs_redraw());
+        c.pointer_moved(p);
+        c.wheel_event(WheelDelta::Lines(-1.0));
+        assert_eq!(session(&c).watch_scroll, at_blur);
+        c.focus(true);
+        c.wheel_event(WheelDelta::Lines(-1.0));
+        assert!(session(&c).watch_scroll > at_blur);
+    }
+
+    // spec: S-0410 claim 1. Switching from an unpowered local radar to
+    // the observer overview changes the picture without a world edit.
+    #[test]
+    fn radar_uploads_the_new_local_view_once_without_a_tick() {
+        let mut c = super::access_tests::client((800, 600), 100);
+        super::access_tests::start_by_keyboard(&mut c);
+        assert!(c.session.as_ref().unwrap().play.local.is_some());
+        assert!(!c.prepare_frame().2);
+        assert!(
+            c.radar_sent
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|p| *p == [0, 0, 0, 255])
+        );
+        let s = c.session.as_mut().unwrap();
+        s.play.local = None;
+        let expected = s.radar_rgba().unwrap();
+        assert!(expected != c.radar_sent);
+        assert!(c.prepare_frame().2);
+        assert!(c.radar_sent == expected);
+        assert!(!c.prepare_frame().2);
+    }
+
+    // spec: S-0410 claims 1, 10 and 16. Direct radar edits bypass the
+    // session's group-press counter and can change a picture twice in one tick.
+    #[test]
+    fn ending_flashes_directly_uploads_the_restored_radar_once() {
+        use super::access_tests::{client, own, session_mut, start_by_keyboard};
+        use crate::mapview::radar::FlashTimes;
+        use glasnost_sim::rules::Kind;
+        let mut c = client((800, 600), 100);
+        start_by_keyboard(&mut c);
+        let vehicle = own(&c, Kind::Vehicle)[0];
+        let s = session_mut(&mut c);
+        let me = s.play.me();
+        let power = &mut s.play.game.world.houses[usize::from(me.0)].econ.radar;
+        power.free = true;
+        power.available = true;
+        s.radar.as_mut().unwrap().set_flash_times(FlashTimes {
+            frame: 1,
+            combat: 4,
+        });
+        s.step();
+        let normal = s.radar_rgba().unwrap();
+        let tick = s.play.world().tick;
+        let changes = s.radar_changes();
+        assert!(c.prepare_frame().2);
+        assert!(c.radar_sent == normal);
+
+        let s = session_mut(&mut c);
+        s.radar
+            .as_mut()
+            .unwrap()
+            .start_flashes(&[vehicle], s.play.world());
+        let inverted = s.radar_rgba().unwrap();
+        assert!(inverted != normal);
+        assert!(c.prepare_frame().2);
+        assert!(c.radar_sent == inverted);
+        assert!(!c.prepare_frame().2);
+
+        let s = session_mut(&mut c);
+        s.radar.as_mut().unwrap().end_flashes();
+        assert_eq!(s.play.world().tick, tick);
+        assert_eq!(s.radar_changes(), changes);
+        assert!(s.radar_rgba().unwrap() == normal);
+        assert!(c.prepare_frame().2);
+        assert!(c.radar_sent == normal);
+        assert!(!c.prepare_frame().2);
+    }
+
+    // spec: S-0410 claims 1 and 6. Design #439 changes the shroud for a
+    // dummy house. Only new pixels or a new device need another upload.
+    #[test]
+    fn player_radar_uploads_after_same_tick_removal_and_dummy_changes() {
+        use super::access_tests::{client, session, session_mut, start_by_keyboard};
+
+        let mut c = client((800, 600), 100);
+        start_by_keyboard(&mut c);
+        let s = session_mut(&mut c);
+        let me = s.play.me();
+        let house = usize::from(me.0);
+        let power = &mut s.play.game.world.houses[house].econ.radar;
+        power.free = true;
+        power.available = true;
+        s.step();
+        let tick = s.play.world().tick;
+        let check_upload = |c: &mut Client| {
+            let s = session(c);
+            assert_eq!(s.play.world().tick, tick);
+            let expected = s
+                .radar
+                .as_ref()
+                .unwrap()
+                .rgba_composed(s.play.world(), Some(me));
+            assert!(c.prepare_frame().2);
+            assert!(c.radar_sent == expected);
+            assert!(!c.prepare_frame().2);
+        };
+        check_upload(&mut c);
+        let normal = c.radar_sent.clone();
+
+        let radar = session_mut(&mut c).radar.take();
+        assert!(!c.prepare_frame().2);
+        session_mut(&mut c).radar = radar;
+        assert!(!c.prepare_frame().2);
+        assert!(c.radar_sent == normal);
+
+        let s = session_mut(&mut c);
+        let radar = s.radar.take();
+        s.play.game.world.houses[house].econ.setup.dummy = true;
+        assert!(!c.prepare_frame().2);
+        session_mut(&mut c).radar = radar;
+        check_upload(&mut c);
+        assert!(c.radar_sent != normal);
+        let s = session_mut(&mut c);
+        s.play.game.world.houses[house].econ.setup.dummy = false;
+        check_upload(&mut c);
+        assert!(c.radar_sent == normal);
+
+        // A device lost while the radar was absent has no retained image.
+        let radar = session_mut(&mut c).radar.take();
+        c.new_device();
+        assert!(!c.prepare_frame().2);
+        session_mut(&mut c).radar = radar;
+        check_upload(&mut c);
+    }
+
+    // spec: S-0410 claim 7. A watched player's radar still shows the
+    // new location when the world changes between two frames of one tick.
+    #[test]
+    fn watch_radar_uploads_a_same_tick_move_once() {
+        use glasnost_ai::fixture;
+        use glasnost_sim::{econ::shroud, rules::Kind, testkit, world::Pos};
+        let mut c = super::access_tests::client((800, 600), 100);
+        super::watch_tests::start_watch(&mut c);
+        let s = c.session.as_mut().unwrap();
+        let w = &mut s.play.game.world;
+        let id = testkit::spawn(w, Kind::Vehicle, "TRUCK", 1, fixture::at(-3, 0), 0);
+        shroud::area_reveal(w, HouseId(0), Pos::centre(fixture::at(0, 0), 0), 12);
+        s.watch_number(1);
+        assert!(s.watch_radar_revision().is_some());
+        let sent = |c: &mut Client| {
+            c.frame()
+                .1
+                .changed
+                .into_iter()
+                .find(|img| img.0 == RADAR_IMAGE)
+                .map(|img| img.3)
+        };
+        c.new_device();
+        let before = sent(&mut c).unwrap();
+        let s = c.session.as_mut().unwrap();
+        let changes = s.radar_changes();
+        s.play.game.world.obj_mut(id).unwrap().pos = Pos::centre(fixture::at(3, 0), 0);
+        assert_eq!(s.radar_changes(), changes);
+        let expected = s.radar_rgba().unwrap();
+        assert!(expected != before);
+        assert!(sent(&mut c).unwrap() == expected);
+        assert!(sent(&mut c).is_none());
+    }
+
+    // spec: S-0410 claims 1 and 6. The reference renderer and the device
+    // can ask for the same picture in either order (design #137, #523).
+    #[test]
+    fn cpu_snapshots_and_device_frames_keep_independent_radar_images() {
+        use super::access_tests::{client, session, session_mut};
+
+        let mut c = client((800, 600), 100);
+        super::watch_tests::start_watch(&mut c);
+        c.cpu_map = true;
+        let tick = session(&c).play.world().tick;
+        let overview = session(&c).radar_rgba().unwrap();
+        c.new_device();
+        let (_, images) = c.frame();
+        assert!(
+            images
+                .changed
+                .iter()
+                .any(|img| img.0 == RADAR_IMAGE && img.3 == overview)
+        );
+        let _ = c.frame_rgba();
+        assert!(c.cpu_images[&RADAR_IMAGE].rgba == overview);
+        assert!(!c.prepare_frame().2);
+
+        // Taking a snapshot after a device loss must leave the upload due.
+        c.new_device();
+        let _ = c.frame_rgba();
+        assert!(c.prepare_frame().2);
+        assert!(!c.prepare_frame().2);
+
+        // Only the snapshot sees the player. When the device next draws
+        // the overview its pixels are unchanged, despite two viewer edits.
+        let sent = c.radar_sent.as_ptr();
+        let spare = c.radar_buf.as_ptr();
+        session_mut(&mut c).watch_number(1);
+        let player = session(&c).radar_rgba().unwrap();
+        assert!(player != overview);
+        let _ = c.frame_rgba();
+        assert!(c.cpu_images[&RADAR_IMAGE].rgba == player);
+        assert!(c.radar_sent == overview);
+        session_mut(&mut c).watch_number(0);
+        assert!(!c.prepare_frame().2);
+        assert_eq!(c.radar_sent.as_ptr(), sent);
+        assert_eq!(c.radar_buf.as_ptr(), spare);
+        assert!(c.cpu_images[&RADAR_IMAGE].rgba == player);
+        let _ = c.frame_rgba();
+        assert!(c.cpu_images[&RADAR_IMAGE].rgba == overview);
+
+        // The same switch left in place does need one upload.
+        session_mut(&mut c).watch_number(1);
+        let _ = c.frame_rgba();
+        assert!(c.cpu_images[&RADAR_IMAGE].rgba == player);
+        assert!(c.prepare_frame().2);
+        assert_eq!(c.radar_sent.as_ptr(), spare);
+        assert!(c.radar_sent == player);
+        assert!(!c.prepare_frame().2);
+
+        session_mut(&mut c).watch_number(0);
+        assert!(c.prepare_frame().2);
+        assert_eq!(c.radar_sent.as_ptr(), sent);
+        let _ = c.frame_rgba();
+        assert!(c.cpu_images[&RADAR_IMAGE].rgba == overview);
+        assert!(!c.prepare_frame().2);
+        assert_eq!(session(&c).play.world().tick, tick);
+    }
+
+    // design: render (#137, #523). The GPU sees a changed picture by
+    // reference, including the forced upload after a device replacement.
+    #[test]
+    fn gpu_radar_reuses_both_pixel_buffers_across_uploads() {
+        let mut c = started_client(4);
+        c.cpu_map = false;
+        c.update(1_000);
+        let (_, images, send) = c.prepare_frame();
+        assert!(send);
+        assert!(images.changed.is_empty());
+        let first = c.radar_sent.as_ptr();
+        assert!(!c.prepare_frame().2);
+        c.new_device();
+        assert!(c.prepare_frame().2);
+        let second = c.radar_sent.as_ptr();
+        assert_ne!(first, second);
+        for expected in [first, second, first] {
+            c.new_device();
+            assert!(c.prepare_frame().2);
+            assert_eq!(expected, c.radar_sent.as_ptr());
+        }
+        c.new_device();
+        let (_, owned) = c.frame();
+        let (_, _, _, rgba) = owned
+            .changed
+            .iter()
+            .find(|img| img.0 == RADAR_IMAGE)
+            .unwrap();
+        assert_eq!(rgba, &c.radar_sent);
+    }
+
+    // nocite: our own demand-driven event-loop idle gating
+    #[test]
+    fn static_silent_menu_sleeps_indefinitely() {
+        let mut c = Client::new();
+        c.update(1_000);
+        let _ = c.frame();
+        assert!(!c.needs_redraw());
+        assert!(!c.redraw_due(1_000));
+        assert!(!c.background_due(1_000));
+        assert_eq!(c.next_wake_ms(1_000), None);
+        assert_eq!(c.next_background_wake_ms(1_000), None);
+    }
+
+    // spec: S-0703 claim 12 (menu track INTRO)
+    // nocite: our own background audio pump for off-game screens
+    #[test]
+    fn static_menu_with_music_pumps_without_gpu_redraws() {
+        let mut c = Client::new();
+        c.audio = Some(menu_music_audio());
+        assert_eq!(
+            c.audio.as_ref().unwrap().music().unwrap().playing(),
+            Some(0)
+        );
+        c.update(1_000);
+        let _ = c.frame();
+        assert!(!c.needs_redraw());
+        assert!(!c.redraw_due(1_000));
+        assert_eq!(c.next_wake_ms(1_000), Some(20));
+        assert!(!c.background_due(1_019));
+        assert!(c.background_due(1_020));
+        // Background pump services pending menu music and asks for zero GPU frames.
+        assert!(!c.background_pump(1_020));
+        assert_eq!(c.next_wake_ms(1_020), Some(20));
+    }
+
+    // spec: S-0703 claims 9, 11 and 12. Screen tracks depend on output
+    // completion and an empty in-game database can never make a pick.
+    #[test]
+    fn silent_menu_and_empty_game_music_do_not_schedule_wakes() {
+        let mut c = Client::new();
+        c.audio = Some(ready_intro(Audio::new(Box::new(NullOutput::new(
+            8_000, "test",
+        )))));
+        c.update(1_000);
+        assert_eq!(c.audio.as_ref().unwrap().music().unwrap().playing(), None);
+        assert_eq!(c.next_wake_ms(1_000), None);
+
+        let mut c = started_client(4);
+        let mut a = running_audio();
+        a.set_music(Some(Music::new(
+            menu_db(""),
+            vec![],
+            MusicSettings::default(),
+            Box::new(MemoryTracks::new()),
+        )));
+        let s = c.session.as_ref().unwrap();
+        a.start(s.play.world(), s.play.local);
+        c.audio = Some(a);
+        c.update(1_000);
+        c.session.as_mut().unwrap().paused = true;
+        c.shell.screen = Screen::Settings;
+        c.settings_from_game = true;
+        c.update(1_010);
+        let a = c.audio.as_ref().unwrap();
+        assert_eq!(a.stand(), Stand::Menu);
+        assert_eq!(a.music().unwrap().phase(), MusicPhase::Armed);
+        assert_eq!(c.next_wake_ms(1_010), None);
+    }
+
+    // spec: S-0703 claim 12. A browser can still play the menu track
+    // after an input gesture resumes the output.
+    #[test]
+    fn menu_music_waits_for_a_gesture_and_plays_to_completion() {
+        let mut c = Client::new();
+        c.audio = Some(ready_intro(Audio::new(Box::new(RunningOutput {
+            waiting: true,
+            ..Default::default()
+        }))));
+        c.update(1_000);
+        assert!(!c.background_pump(1_020));
+        assert!(c.audio.as_ref().unwrap().mixer().has_music());
+        c.gesture();
+        for t in [1_040, 1_060, 1_080] {
+            assert!(c.background_due(t));
+            assert!(!c.background_pump(t));
+        }
+        assert_eq!(c.next_wake_ms(1_080), None);
+    }
+
+    // spec: S-0703 claim 11. The load itself will replace this player.
+    // Cancelling the load drops the reader, even if its file never arrived.
+    #[test]
+    fn silent_loading_track_waits_for_the_map_and_releases_a_cancelled_reader() {
+        let mut c = Client::new();
+        let mut a = Audio::new(Box::new(NullOutput::new(8_000, "test")));
+        a.set_music(Some(Music::new(
+            menu_db(glasnost_audio::music::LOADING_TRACK),
+            vec![true],
+            MusicSettings::default(),
+            Box::new(PendingSource),
+        )));
+        a.loading_music();
+        c.audio = Some(a);
+        c.shell.screen = Screen::Game;
+        c.busy = true;
+        c.update(1_000);
+        assert_eq!(c.next_wake_ms(1_000), None);
+        c.shell.screen = Screen::Setup;
+        c.busy = false;
+        assert!(!c.background_pump(1_020));
+        assert!(c.audio.as_ref().unwrap().music().is_none());
+        assert_eq!(c.next_wake_ms(1_020), None);
+    }
+
+    // spec: S-0703 claims 8, 11, 12, 13 (menu/loading/score tracks: pending, playing, finished, failed, absent, and stopping leftover game music)
+    // nocite: our own background audio pump wake gating
+    #[test]
+    fn off_game_menu_music_pending_playing_finished_failed_and_absent() {
+        // 1. Playing track via MemoryTracks + RunningOutput pumps until finished, then sleeps.
+        let audio = ready_intro(running_audio());
+        assert_eq!(audio.music().unwrap().playing(), Some(0));
+
+        let mut c = Client::new();
+        c.audio = Some(audio);
+        c.update(1_000);
+        let _ = c.frame();
+        assert!(c.audio.as_ref().unwrap().mixer().has_music());
+        assert_eq!(c.next_wake_ms(1_000), Some(20));
+        // Second chunk finishes the 600-frame track in the mixer.
+        assert!(!c.background_pump(1_020));
+        assert!(!c.audio.as_ref().unwrap().mixer().has_music());
+        // Next pump runs screen_update(false), transitioning Music to State::Idle.
+        assert!(!c.background_pump(1_040));
+        assert_eq!(c.audio.as_ref().unwrap().music().unwrap().playing(), None);
+        assert_eq!(c.next_wake_ms(1_040), None);
+        assert_eq!(c.next_background_wake_ms(1_040), None);
+
+        // 2. Failed track (Load::Failed): Music::phase is Menu, playing() is None -> sleeps.
+        let db_fail = menu_db(MENU_TRACK);
+        let avail_fail = vec![false; db_fail.len()];
+        let mut audio_fail = Audio::new(Box::new(NullOutput::new(8_000, "test")));
+        audio_fail.set_music(Some(Music::new(
+            db_fail,
+            avail_fail,
+            MusicSettings::default(),
+            Box::new(MemoryTracks::new()),
+        )));
+        audio_fail.main_menu_music();
+        assert_eq!(audio_fail.music().unwrap().phase(), MusicPhase::Menu);
+        assert_eq!(audio_fail.music().unwrap().playing(), None);
+        let mut cf = Client::new();
+        cf.audio = Some(audio_fail);
+        cf.update(2_000);
+        assert_eq!(cf.next_wake_ms(2_000), None);
+
+        // 3. Absent INTRO entry: Music::phase is Menu, playing() is None -> sleeps.
+        let db_absent = menu_db("OTHER");
+        let mut audio_absent = Audio::new(Box::new(NullOutput::new(8_000, "test")));
+        audio_absent.set_music(Some(Music::new(
+            db_absent,
+            vec![true],
+            MusicSettings::default(),
+            Box::new(PendingSource),
+        )));
+        audio_absent.main_menu_music();
+        assert_eq!(audio_absent.music().unwrap().phase(), MusicPhase::Menu);
+        assert_eq!(audio_absent.music().unwrap().playing(), None);
+        let mut ca = Client::new();
+        ca.audio = Some(audio_absent);
+        ca.update(3_000);
+        assert_eq!(ca.next_wake_ms(3_000), None);
+
+        // 4. Leftover non-Menu music on Menu screen runs a one-shot stop, then sleeps.
+        let db_left = menu_db("LOADING");
+        let mut audio_left = Audio::new(Box::new(NullOutput::new(8_000, "test")));
+        audio_left.set_music(Some(Music::new(
+            db_left,
+            vec![false],
+            MusicSettings::default(),
+            Box::new(MemoryTracks::new()),
+        )));
+        audio_left.loading_music();
+        assert_eq!(audio_left.music().unwrap().phase(), MusicPhase::Loading);
+        assert_eq!(audio_left.music().unwrap().playing(), None);
+        let mut cl = Client::new();
+        cl.audio = Some(audio_left);
+        cl.last_audio_pump = Some(4_000);
+        assert_eq!(cl.next_wake_ms(4_000), Some(20));
+        assert!(!cl.background_pump(4_020));
+        assert!(cl.audio.as_ref().unwrap().music().is_none());
+        assert_eq!(cl.next_wake_ms(4_020), None);
+    }
+
+    // spec: S-0701 claim 30 (lost focus stops sound and music), S-0703 claim 13 (settings from game counts as options menu)
+    // nocite: our own idle-loop stand-transition pump
+    #[test]
+    fn settings_without_music_db_transitions_stand_and_sleeps_on_focus_loss() {
+        let mut c = started_client(4);
+        // Audio exists, but install had no music database (music() == None).
+        c.audio = Some(Audio::new(Box::new(NullOutput::new(48_000, "test"))));
+        assert!(c.audio.as_ref().unwrap().music().is_none());
+        c.update(1_000);
+        assert_eq!(c.audio.as_ref().unwrap().stand(), Stand::Play);
+
+        c.shell.screen = Screen::Settings;
+        c.settings_from_game = true;
+        // Losing focus on in-game Settings without a music DB must still transition
+        // audio to Stand::Unfocused rather than spinning on audio_stand_dirty().
+        c.focus(false);
+        assert!(c.background_due(1_010));
+        let _ = c.background_pump(1_010);
+        assert_eq!(c.audio.as_ref().unwrap().stand(), Stand::Unfocused);
+        assert!(!c.background_due(1_010));
+        assert_eq!(c.next_wake_ms(1_010), None);
+        assert_eq!(c.next_background_wake_ms(1_010), None);
+
+        // Regaining focus transitions cleanly to Stand::Menu and sleeps again.
+        c.focus(true);
+        assert!(c.background_due(1_020));
+        let _ = c.background_pump(1_020);
+        assert_eq!(c.audio.as_ref().unwrap().stand(), Stand::Menu);
+        assert_eq!(c.next_wake_ms(1_020), None);
+    }
+
+    // spec: S-0201 claims 8 and 9 (options menu and lost focus stop skirmish ticks), S-0701 claim 30 (Stand::Menu and Stand::Unfocused), S-0703 claim 13 (music plays on in options menu)
+    #[test]
+    fn paused_and_unfocused_skirmish_gate_redraws_and_preserve_music_stand() {
+        let mut c = started_client(4);
+        c.audio = Some(menu_music_audio());
+        c.update(1_000);
+        let _ = c.frame();
+
+        // Pause skirmish (options menu open): music plays on Stand::Menu without GPU redraws.
+        c.session.as_mut().unwrap().paused = true;
+        c.update(1_010);
+        let _ = c.frame();
+        assert_eq!(c.audio.as_ref().unwrap().stand(), Stand::Menu);
+        assert!(!c.needs_redraw());
+        assert!(!c.redraw_due(1_010));
+        assert_eq!(c.next_wake_ms(1_010), Some(20));
+        assert!(!c.background_pump(1_030));
+        assert_eq!(c.audio.as_ref().unwrap().stand(), Stand::Menu);
+
+        // Lose focus: background_pump applies Stand::Unfocused immediately, then sleeps.
+        c.focus(false);
+        assert!(c.background_due(1_035));
+        let _ = c.background_pump(1_035);
+        assert_eq!(c.audio.as_ref().unwrap().stand(), Stand::Unfocused);
+        assert!(!c.needs_redraw());
+        assert_eq!(c.next_wake_ms(1_035), None);
+
+        // Silent paused skirmish sleeps in ControlFlow::Wait with zero wakeups.
+        c.focus(true);
+        c.audio = None;
+        c.update(1_050);
+        let _ = c.frame();
+        assert!(!c.needs_redraw());
+        assert_eq!(c.next_wake_ms(1_050), None);
+    }
+
+    // spec: S-0701 claim 26. A public edit wakes a silent, paused game
+    // until the device receives the changed overlay, even across snapshots.
+    #[test]
+    fn direct_caption_push_and_clear_wake_an_idle_game_once() {
+        let mut c = started_client(4);
+        c.session.as_mut().unwrap().paused = true;
+        c.update(1_000);
+        let _ = c.frame();
+        assert_eq!(c.next_wake_ms(1_000), None);
+
+        c.captions.push("BETA", 1_000);
+        assert_eq!(c.next_wake_ms(1_000), Some(0));
+        assert!(c.background_pump(1_000));
+        let _ = c.frame_rgba();
+        assert!(c.redraw_due(1_000));
+        assert!(c.frame().0.texts().contains(&"BETA"));
+        assert!(!c.background_pump(1_000));
+        assert_eq!(c.next_wake_ms(1_000), Some(CAPTION_MS as u64));
+        assert_eq!(c.next_background_wake_ms(1_000), None);
+
+        c.captions.clear();
+        assert_eq!(c.next_wake_ms(1_000), Some(0));
+        assert!(c.background_pump(1_000));
+        assert!(!c.frame().0.texts().contains(&"BETA"));
+        assert!(!c.background_pump(1_000));
+        assert_eq!(c.next_wake_ms(1_000), None);
+    }
+
+    // spec: S-0701 claim 26. The oldest line is evicted at capacity,
+    // but host timestamps need not be in insertion order.
+    #[test]
+    fn replacing_a_full_caption_list_wakes_for_the_earliest_survivor() {
+        let mut c = started_client(4);
+        c.session.as_mut().unwrap().paused = true;
+        c.update(1_000);
+        c.captions.push("ONE", 0);
+        c.captions.push("TWO", 600);
+        c.captions.push("THREE", 300);
+        assert!(c.frame().0.texts().contains(&"ONE"));
+        assert_eq!(c.next_visual_deadline_ms(1_000), Some(CAPTION_MS));
+
+        c.captions.push("FOUR", 1_000);
+        assert!(c.redraw_due(1_000));
+        let (list, _) = c.frame();
+        assert!(!list.texts().contains(&"ONE"));
+        assert!(list.texts().contains(&"FOUR"));
+        assert_eq!(c.next_visual_deadline_ms(1_000), Some(CAPTION_MS + 300));
+        assert!(!c.background_pump(CAPTION_MS));
+        assert!(c.background_pump(CAPTION_MS + 300));
+        assert_eq!(c.captions.texts(), ["TWO", "FOUR"]);
+        assert!(!c.frame().0.texts().contains(&"THREE"));
+        assert_eq!(c.next_wake_ms(CAPTION_MS + 300), Some(300));
+        c.update(CAPTION_MS + 1_000);
+        let _ = c.frame();
+        assert_eq!(c.next_wake_ms(CAPTION_MS + 1_000), None);
+    }
+
+    // spec: S-0201 claims 2 to 4. A timer and its redraw can each arrive
+    // late. Small delays must not accumulate, with or without audio feeds.
+    #[test]
+    fn late_timer_redraws_keep_tick_phase_but_never_catch_up_after_a_stall() {
+        for audio in [false, true] {
+            let mut c = started_client(2);
+            c.cpu_map = false;
+            c.audio = audio.then(menu_music_audio);
+            let period = ui_setup::period_ms(2);
+            let mut now = 0;
+            c.update(now);
+            let _ = c.frame();
+            for cycle in 1..=12 {
+                let deadline = cycle * period;
+                if audio {
+                    now += 20;
+                    assert!(c.background_due(now));
+                    assert!(!c.background_pump(now));
+                }
+                assert_eq!(c.next_wake_ms(now), Some((deadline - now) as u64));
+                assert!(!c.redraw_due(deadline - 1));
+                assert!(c.redraw_due(deadline));
+                c.schedule_tick_wait(now, true, false);
+                c.schedule_tick_wait(deadline, true, true);
+                now = deadline + 1;
+                c.update(now);
+                let _ = c.frame();
+                assert_eq!(
+                    i64::from(c.session.as_ref().unwrap().play.world().tick),
+                    cycle + 1
+                );
+            }
+            // The timer fired, but the window withheld that frame.
+            c.schedule_tick_wait(now, true, false);
+            c.schedule_tick_wait(13 * period, true, true);
+            c.update(5_000);
+            assert_eq!(c.session.as_ref().unwrap().play.world().tick, 14);
+            assert_eq!(c.sp_tick_deadline_ms(), Some(5_000 + period));
+            c.update(5_001);
+            assert_eq!(c.session.as_ref().unwrap().play.world().tick, 14);
+        }
+    }
+
+    // spec: S-0201 claims 2 to 4 (tick pacing), S-0701 claim 26 (announcement captions)
+    // nocite: our own demand-driven wakeup deadlines and background-only wake API
+    #[test]
+    fn active_animations_deadlines_and_ticks_wake_promptly() {
+        let mut c = Client::new();
+        c.update(500);
+        assert_eq!(c.next_wake_ms(500), None);
+
+        // Fling velocity wakes immediately, but next_background_wake_ms ignores visual work.
+        c.fling = Some(Fling {
+            velocity: 120.0,
+            last_ms: 500,
+        });
+        assert!(c.needs_redraw());
+        assert_eq!(c.next_wake_ms(500), Some(0));
+        assert_eq!(c.next_background_wake_ms(500), None);
+        c.fling = None;
+
+        // Pending job wakes immediately.
+        c.job = Some(Job::Prepare(glasnost_vfs::Vfs::default()));
+        assert!(c.needs_redraw());
+        c.job = None;
+
+        // Slow-speed active skirmish sleeps until next tick deadline, fast speed stays hot.
+        let mut g = started_client(4); // 64 ms period
+        g.update(2_000);
+        let _ = g.frame();
+        assert!(!g.needs_redraw());
+        assert_eq!(g.next_wake_ms(2_000), Some(64));
+        assert_eq!(g.next_background_wake_ms(2_000), None);
+        assert!(!g.redraw_due(2_063));
+        assert!(g.redraw_due(2_064));
+
+        // Hold toast & caption deadlines wake on expiry.
+        g.session.as_mut().unwrap().paused = true;
+        g.update(2_070);
+        g.hold_toast = Some(("On hold".into(), 3_020));
+        assert_eq!(g.next_wake_ms(2_070), Some(950));
+        assert_eq!(g.next_background_wake_ms(2_070), None);
+        assert!(g.redraw_due(3_020));
+        g.hold_toast = None;
+
+        g.captions.push("UNIT READY", 2_070);
+        assert!(g.redraw_due(2_070));
+        assert!(g.frame().0.texts().contains(&"UNIT READY"));
+        assert_eq!(g.next_wake_ms(2_070), Some(CAPTION_MS as u64));
+        assert!(g.redraw_due(2_070 + CAPTION_MS));
+
+        // Speed 1 (16 ms) stays hot to keep vsync fed, while background wake stays None.
+        g.session.as_mut().unwrap().paused = false;
+        g.session.as_mut().unwrap().speed = 1;
+        assert!(g.needs_redraw());
+        assert_eq!(g.next_background_wake_ms(2_070), None);
+    }
+
+    // spec: S-0213 claim 25 (status lines expire at clock count + 480 on the 16 ms clock across pauses)
+    // nocite: our own idle-sleep clock synchronization before input
+    #[test]
+    fn paused_long_idle_status_message_does_not_expire_immediately() {
+        let mut c = started_client(4);
+        c.session.as_mut().unwrap().play.status_font = Some(test_status_font());
+        c.session.as_mut().unwrap().paused = true;
+        c.update(1_000);
+        let _ = c.frame();
+        assert_eq!(c.next_wake_ms(1_000), None);
+
+        // Sleep paused for > 10 s (longer than MESSAGE_CLOCKS * CLOCK_MS = 7,680 ms),
+        // then sync_clock before input creates a status message.
+        let woken = 15_000;
+        c.sync_clock(woken);
+        c.session.as_mut().unwrap().play.say("Marked.");
+        c.update(woken);
+        let msgs = &c.session.as_ref().unwrap().play.messages;
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].text(), "Marked.");
+        assert_eq!(msgs[0].until, woken.div_euclid(CLOCK_MS) + MESSAGE_CLOCKS);
+    }
+
+    // nocite: our own mobile keyboard inset scroll handling and demand-driven idle gating
+    #[test]
+    fn mobile_keyboard_insets_do_not_spin_on_setup_game_or_multiplayer() {
+        // 1. Setup map search: keyboard rise never sets pending_typing_scroll; sleeps after frame and dismissal.
+        let mut setup = Client::new();
+        setup.done(Done::Prepared(
+            Vfs::default(),
+            Ok(Box::new(minimal_install())),
+        ));
+        setup.menu_press(MenuHit::Skirmish);
+        assert_eq!(setup.shell.screen, Screen::Setup);
+        setup.shell.picker.open = true;
+        setup.shell.picker.typing = true;
+        assert!(setup.typing_text());
+        setup.set_insets(SafeArea::ZERO, 260);
+        assert!(!setup.pending_typing_scroll);
+        assert!(!setup.needs_redraw());
+        setup.update(1_000);
+        let _ = setup.frame();
+        assert!(!setup.needs_redraw());
+        assert_eq!(setup.next_wake_ms(1_000), None);
+        setup.shell.picker.typing = false;
+        setup.set_insets(SafeArea::ZERO, 0);
+        assert!(!setup.needs_redraw());
+        assert_eq!(setup.next_wake_ms(1_000), None);
+
+        // 2. Game chat: keyboard rise never sets pending_typing_scroll; defensive clear on frame.
+        TEST_LINK_STATE.with(|s| *s.borrow_mut() = crate::game::link::LinkState::Open);
+        let mut game = started_client(4);
+        game.direct = None;
+        game.connect = Some(connect_mock);
+        game.done(Done::Prepared(
+            Vfs::default(),
+            Ok(Box::new(minimal_install())),
+        ));
+        game.net_menu(NetHit::Host);
+        game.shell.screen = Screen::Game;
+        game.session.as_mut().unwrap().paused = true;
+        game.net.as_mut().unwrap().typing = true;
+        assert!(game.typing_text());
+        game.set_insets(SafeArea::ZERO, 240);
+        assert!(!game.pending_typing_scroll);
+        assert!(!game.needs_redraw());
+        game.update(1_000);
+        let _ = game.frame();
+        assert!(!game.pending_typing_scroll);
+        assert!(!game.needs_redraw());
+        game.net.as_mut().unwrap().typing = false;
+        game.set_insets(SafeArea::ZERO, 0);
+        game.net_leave();
+        assert_eq!(game.next_wake_ms(1_000), None);
+
+        // 3. Multiplayer field: keyboard rise schedules one scroll pass, frame consumes it, then sleeps.
+        let mut mp = Client::new();
+        mp.shell.screen = Screen::Multiplayer;
+        mp.netform.focus = Some(NetField::Code);
+        assert!(mp.typing_text());
+        mp.set_insets(SafeArea::ZERO, 240);
+        assert!(mp.pending_typing_scroll);
+        assert!(mp.needs_redraw());
+        mp.update(1_000);
+        let _ = mp.frame();
+        assert!(!mp.pending_typing_scroll);
+        assert!(!mp.needs_redraw());
+        assert_eq!(mp.next_wake_ms(1_000), None);
+        mp.netform.focus = None;
+        mp.set_insets(SafeArea::ZERO, 0);
+        assert!(!mp.pending_typing_scroll);
+        assert_eq!(mp.next_wake_ms(1_000), None);
+
+        // A snapshot can scroll a field into view before the device redraw.
+        mp.resize((852, 393));
+        mp.touch_seen = true;
+        mp.netform.focus = Some(NetField::Code);
+        mp.set_insets(SafeArea::ZERO, 200);
+        assert!(mp.pending_typing_scroll);
+        snapshot_repaint(&mut mp, 1_100);
+        let field = NetHit::Field(NetField::Code);
+        let rect = mp.net_targets.rect_of(&field).unwrap();
+        let vp = mp.scroll_metrics.viewport;
+        assert!(rect.y >= vp.y && rect.bottom() <= vp.bottom());
+        assert_eq!(mp.next_wake_ms(1_100), None);
+    }
+
+    fn hosting_client() -> Client {
+        let mut c = Client::new();
+        c.direct = None;
+        c.connect = Some(connect_mock);
+        c.done(Done::Prepared(
+            Vfs::default(),
+            Ok(Box::new(minimal_install())),
+        ));
+        c.shell.screen = Screen::Multiplayer;
+        c.net_menu(NetHit::Host);
+        c
+    }
+
+    // One human and one computer in a real lockstep session on the mock link.
+    pub(in crate::game) fn network_game() -> Client {
+        network_game_with_peer(false)
+    }
+
+    fn network_game_with_peer(human: bool) -> Client {
+        use glasnost_net::lobby::{FromRelay, Room, wire};
+        TEST_LINK_STATE.set(crate::game::link::LinkState::Open);
+        let mut c = hosting_client();
+        c.cpu_map = false;
+        let create = wire::decode(&TEST_LINK_SENT.take().unwrap()).unwrap();
+        let mut room = Room::create("SYNTH001".into(), 1, &create).unwrap();
+        c.net.as_mut().unwrap().room = Some(room.view(1));
+        let mut begin = room
+            .start(1, 7, Default::default())
+            .unwrap()
+            .begin_for(1)
+            .unwrap();
+        // spec: S-0201 claim 7. Position zero gives speed index six.
+        begin.setup.speed = 0;
+        if human {
+            begin.setup.slots[1].kind = ui_setup::SlotKind::Human;
+            begin.slots[1].kind = glasnost_net::SlotKind::Human;
+        }
+        TEST_LINK_REPLY.set(Some(wire::encode(&FromRelay::Begin(begin))));
+        c.update(0);
+        super::access_tests::run_start(&mut c);
+        assert!(c.net.as_ref().unwrap().lockstep.is_some());
+        c
+    }
+
+    // spec: S-0201 claims 15 and 16.
+    // Exchange both starts, then withhold the other human's first frame.
+    fn waiting_for_peer() -> (Client, glasnost_net::Session) {
+        use glasnost_net::{Config, Phase};
+        let mut c = network_game_with_peer(true);
+        let local = c.net.as_mut().unwrap().lockstep.as_mut().unwrap();
+        let mut peer =
+            glasnost_net::Session::new(Config::new(local.tick_ms()), local.info().clone(), 1, 0)
+                .unwrap();
+        for bytes in peer.poll(0) {
+            local.receive(0, &bytes);
+        }
+        for bytes in local.poll(0) {
+            peer.receive(0, &bytes);
+        }
+        assert_eq!(peer.phase(), Phase::Running);
+        assert_eq!(local.phase(), Phase::Running);
+        assert_eq!(local.waiting_for(), [1]);
+        (c, peer)
+    }
+
+    // Taking multiple snapshots can settle shared drawing state. The device
+    // still needs exactly one frame, then it can wait again.
+    fn snapshot_repaint(c: &mut Client, now: i64) -> DrawList {
+        c.sync_clock(now);
+        assert!(c.redraw_due(now));
+        for _ in 0..2 {
+            let _ = c.frame_rgba();
+            assert!(c.redraw_due(now), "snapshot consumed the wake at {now}");
+            assert_eq!(c.next_wake_ms(now), Some(0));
+        }
+        let list = c.frame().0;
+        assert!(!c.redraw_due(now));
+        list
+    }
+
+    // design: render (#138). A deferred tick is due even when its scene
+    // was composed for a CPU snapshot. An unchanged snapshot stays quiet.
+    #[test]
+    fn snapshots_keep_a_deferred_tick_due_but_do_not_wake_an_idle_game() {
+        use super::access_tests::{session, session_mut};
+        let mut c = started_client(4);
+        c.resize((640, 480));
+        c.update(0);
+        let _ = c.frame();
+        c.update_unseen(64);
+        assert!(session(&c).frame_owed());
+        snapshot_repaint(&mut c, 64);
+        assert_eq!(c.next_wake_ms(64), Some(64));
+        session_mut(&mut c).paused = true;
+        c.update(65);
+        let _ = c.frame();
+        for now in [65, 66, 20_000] {
+            c.sync_clock(now);
+            let _ = c.frame_rgba();
+            assert_eq!(c.next_wake_ms(now), None);
+        }
+    }
+
+    // spec: S-0512 claim 18. Check an exact blink and a late one.
+    #[test]
+    fn snapshots_keep_the_countdown_blink_due() {
+        let mut c = Client::new();
+        let mut s = blinking_countdown();
+        s.paused = true;
+        c.session = Some(s);
+        c.shell.screen = Screen::Game;
+        c.resize((640, 480));
+        c.sync_clock(500);
+        assert!(c.frame().0.texts().contains(&"0:00"));
+        c.sync_clock(999);
+        let _ = c.frame_rgba();
+        assert_eq!(c.next_wake_ms(999), Some(1));
+        assert!(!snapshot_repaint(&mut c, 1_000).texts().contains(&"0:00"));
+        assert_eq!(c.next_wake_ms(1_000), Some(1_000));
+        assert!(snapshot_repaint(&mut c, 2_035).texts().contains(&"0:00"));
+        assert_eq!(c.next_wake_ms(2_035), Some(965));
+    }
+
+    // spec: S-0610 claim 11, S-0201 claims 15 and 16. The normal
+    // four-millisecond link poll continues through the visual deadline.
+    #[test]
+    fn snapshots_keep_rally_dashes_due_during_a_peer_wait() {
+        let (mut c, _peer) = waiting_for_peer();
+        select_rally(access_tests::session_mut(&mut c));
+        c.update(20);
+        let _ = c.frame();
+        assert_eq!(c.next_visual_deadline_ms(20), Some(60));
+        for (now, next) in [(60, 120), (155, 180)] {
+            snapshot_repaint(&mut c, now);
+            assert_eq!(c.next_visual_deadline_ms(now), Some(next));
+            assert!(!c.background_pump(now));
+            assert_eq!(c.next_wake_ms(now), Some(4));
+        }
+    }
+
+    // spec: S-0214 claim 22, table C. A select cursor advances one
+    // frame, including on a later wake, while lockstep awaits a peer.
+    #[test]
+    fn snapshots_keep_an_animated_cursor_due() {
+        use super::access_tests::{own, session, session_mut};
+        let (mut c, _peer) = waiting_for_peer();
+        c.update(0);
+        let id = own(&c, glasnost_sim::rules::Kind::Vehicle)[0];
+        let s = session_mut(&mut c);
+        s.play.game.world.orders_blocked_through = s.play.world().tick - 1;
+        s.set_test_cursor(504, (8, 8));
+        let p = s.play.world().obj(id).unwrap().pos;
+        let me = s.play.me();
+        glasnost_sim::econ::shroud::area_reveal(&mut s.play.game.world, me, p, 8);
+        let (x, y) = glasnost_render::projection::project_lifted(p.x, p.y, p.z);
+        let (ox, oy) = s.view().origin;
+        let map = s.map_rect();
+        c.pointer_moved(Point::new(x - ox + map.x, y - oy + map.y));
+        let _ = c.frame();
+        let first = session(&c).cursor_frame().unwrap();
+        assert_eq!(c.next_visual_deadline_ms(0), Some(64));
+        snapshot_repaint(&mut c, 64);
+        assert_eq!(session(&c).cursor_frame(), Some(first + 1));
+        assert_eq!(c.next_visual_deadline_ms(64), Some(128));
+        snapshot_repaint(&mut c, 145);
+        assert_eq!(session(&c).cursor_frame(), Some(first + 2));
+        assert_eq!(c.next_visual_deadline_ms(145), Some(208));
+    }
+
+    // spec: S-0111 claim 20 and S-0411 claims 20 and 22.
+    #[test]
+    fn snapshots_keep_both_tooltip_deadlines_due() {
+        use super::access_tests::{session, session_mut};
+        use crate::game::name_tip::{LIFETIME_MS, WAIT_MS};
+        let (mut c, _peer) = waiting_for_peer();
+        let s = session_mut(&mut c);
+        s.play.game.world.orders_blocked_through = s.play.world().tick - 1;
+        s.play.status_font = Some(test_status_font());
+        let options = s.layout().options.centre();
+        c.pointer_moved(options);
+        let _ = c.frame();
+        assert_eq!(c.next_visual_deadline_ms(0), Some(WAIT_MS));
+        snapshot_repaint(&mut c, WAIT_MS);
+        let expiry = WAIT_MS + LIFETIME_MS;
+        assert_eq!(session(&c).name_tip_shown().unwrap().until, expiry);
+        assert_eq!(c.next_visual_deadline_ms(WAIT_MS), Some(expiry));
+        snapshot_repaint(&mut c, expiry + 1);
+        assert!(session(&c).name_tip_shown().is_none());
+        assert_eq!(c.next_visual_deadline_ms(expiry + 1), None);
+    }
+
+    // spec: S-0701 claim 26, S-0201 claims 15 and 16. Polling a stalled
+    // link more often than the audio feed must not defer caption expiry.
+    #[test]
+    fn direct_caption_expires_once_during_a_peer_wait() {
+        let (mut c, _peer) = waiting_for_peer();
+        c.captions.push("BETA", 0);
+        c.update(CAPTION_MS - 20);
+        assert!(c.frame().0.texts().contains(&"BETA"));
+        let banner = c.net_banner();
+        for now in (CAPTION_MS - 16..CAPTION_MS).step_by(4) {
+            assert!(c.background_due(now));
+            assert!(!c.background_pump(now));
+            assert_eq!(c.next_wake_ms(now), Some(4));
+        }
+        assert!(c.background_due(CAPTION_MS));
+        assert!(c.redraw_due(CAPTION_MS));
+        let repaint = c.background_pump(CAPTION_MS);
+        assert_eq!(c.net_banner(), banner);
+        assert_eq!(c.lockstep().unwrap().waiting_for(), [1]);
+        assert!(c.captions.texts().is_empty());
+        assert!(repaint, "the displayed caption expired");
+        assert!(c.redraw_due(CAPTION_MS));
+        assert!(!c.frame().0.texts().contains(&"BETA"));
+        assert!(!c.redraw_due(CAPTION_MS));
+        assert_eq!(c.next_wake_ms(CAPTION_MS), Some(4));
+        assert!(!c.background_pump(CAPTION_MS + 4));
+    }
+
+    // spec: S-0201 claims 15 and 16, S-0512 claim 18, S-0610 claim 11.
+    #[test]
+    fn client_peer_wait_reuses_only_current_deadline_inputs() {
+        use super::access_tests::{session, session_mut};
+        use glasnost_net::desync::Perturb;
+        let (mut c, mut peer) = waiting_for_peer();
+        c.update(0);
+        let _ = c.frame();
+        let counts = |c: &Client| {
+            let s = session(c);
+            (s.countdown_builds.get(), s.intent_builds.get())
+        };
+        let (timers, lines) = counts(&c);
+        assert!(timers > 0 && lines > 0);
+        let tick = session(&c).play.world().tick;
+        let stamp = session(&c).scene_stamp();
+        for now in (4..=100).step_by(4) {
+            assert!(c.background_due(now));
+            assert!(!c.background_pump(now));
+            assert_eq!(c.next_wake_ms(now), Some(4));
+            assert_eq!(session(&c).play.world().tick, tick);
+            assert_eq!(session(&c).scene_stamp(), stamp);
+        }
+        assert_eq!(counts(&c), (timers, lines));
+
+        // A public write before a wait still invalidates both caches.
+        session_mut(&mut c).play.game.world.houses[0].credits += 1;
+        c.background_pump(104);
+        assert_eq!(counts(&c), (timers + 1, lines + 1));
+        assert!(!session_mut(&mut c).step_by(|g| {
+            g.world.houses[0].credits += 1;
+            false
+        }));
+        c.background_pump(108);
+        assert_eq!(counts(&c), (timers + 2, lines + 2));
+
+        // Even a failed lockstep try can apply a desync test edit once.
+        let evidence = &mut c.net.as_mut().unwrap().evidence;
+        let edit = Perturb::Credits {
+            tick: 0,
+            house: 0,
+            by: 1,
+        };
+        *evidence = Some(evidence.take().unwrap().with_perturb(Some(edit)));
+        let credits = session(&c).play.world().houses[0].credits;
+        for now in [112, 116] {
+            c.background_pump(now);
+            assert_eq!(session(&c).play.world().houses[0].credits, credits + 1);
+            assert_eq!(counts(&c), (timers + 3, lines + 3));
+        }
+        for bytes in peer.poll(120) {
+            c.net
+                .as_mut()
+                .unwrap()
+                .lockstep
+                .as_mut()
+                .unwrap()
+                .receive(120, &bytes);
+        }
+        assert!(c.background_pump(120));
+        let _ = c.frame();
+        assert_eq!(c.lockstep().unwrap().ran(), 1);
+        assert_eq!(counts(&c), (timers + 4, lines + 4));
+    }
+
+    fn network_building() -> (Client, Point) {
+        use super::access_tests::{own, session, session_mut};
+        use glasnost_sim::rules::Kind;
+        use glasnost_ui::hud::HudHit;
+
+        fn play_until(c: &mut Client, done: impl Fn(&Client) -> bool) {
+            for _ in 0..400 {
+                if done(c) {
+                    return;
+                }
+                c.update(c.clock + ui_setup::net_period_ms(session(c).speed));
+            }
+            panic!("network setup did not finish");
+        }
+
+        // Move, deploy and start construction through the live lockstep.
+        let mut c = network_game();
+        play_until(&mut c, |c| {
+            !glasnost_sim::orders::blocked(session(c).play.world())
+        });
+        let unit = own(&c, Kind::Vehicle)[0];
+        let mut cell = session(&c).play.world().obj(unit).unwrap().pos.cell();
+        let mods = Modifiers::default();
+        session_mut(&mut c)
+            .play
+            .click_map(Button::Left, Some(unit), cell, mods);
+        cell.y += 2;
+        session_mut(&mut c)
+            .play
+            .click_map(Button::Left, None, cell, mods);
+        play_until(&mut c, |c| {
+            session(c).play.world().obj(unit).unwrap().pos.cell() == cell
+        });
+        access_tests::key(&mut c, Key::Char('d'));
+        play_until(&mut c, |c| session(c).cameo_hold_state(0).is_some());
+        session_mut(&mut c).play.cameo_click(0, Button::Left, false);
+        play_until(&mut c, |c| {
+            session(c)
+                .cameo_hold_state(0)
+                .is_some_and(|(_, _, active)| active)
+        });
+        let _ = c.frame();
+        let icon = session(&c)
+            .hud_targets()
+            .rect_of(&HudHit::Cameo(0))
+            .unwrap();
+        let at = c.ui_scale().rect(icon).centre();
+        (c, at)
+    }
+
+    // At 100% the compact chat controls overlap the first row of the
+    // expanded sidebar, or the map and open radar of a collapsed one.
+    fn chat_over_game(inset: i32, collapsed: bool) -> Client {
+        let (mut c, _) = network_building();
+        c.touch_seen = true;
+        c.resize((852, 393));
+        access_tests::session_mut(&mut c)
+            .compact
+            .landscape_collapsed = collapsed;
+        c.set_insets(SafeArea::ZERO, inset);
+        access_tests::key(&mut c, Key::Enter);
+        c.keyboard_text("draft");
+        assert_eq!(c.active_text(), Some((6, "draft".into())));
+        TEST_LINK_SENT.set(None);
+        c
+    }
+
+    fn unchanged_production(c: &mut Client, orders: usize) {
+        let s = access_tests::session(c);
+        assert!(s.play.outbox.as_ref().unwrap().is_empty());
+        assert_eq!(s.play.game.replay().orders.len(), orders);
+        assert_eq!(s.compact.hold_progress, None);
+        assert_eq!(s.hold_toast, None);
+        assert_eq!(c.hold_toast, None);
+        assert!(!c.take_haptic_pulse());
+    }
+
+    // spec: S-0411 claims 4 and 5. Cancel must never press the active
+    // production icon, whether the timer or the release sees 450 ms first.
+    #[test]
+    fn keyboard_cancel_owns_the_cameo_on_short_and_long_taps() {
+        use super::access_tests::session;
+        use touch::Phase;
+        let mods = Modifiers::default();
+        for (update, release) in [(0, 40), (449, 449), (449, 450), (450, 700)] {
+            let mut c = chat_over_game(200, false);
+            let at = c.keyboard_cancel_rect().unwrap().centre();
+            assert_eq!(at, Point::new(732, 171));
+            assert_eq!(session(&c).cameo_index_at(at), Some(0));
+            assert!(session(&c).cameo_hold_state(0).unwrap().2);
+            let orders = session(&c).play.game.replay().orders.len();
+            let start = c.clock;
+            c.touch(Phase::Start, 1, at, start, mods);
+            c.update(start + update);
+            assert_eq!(c.active_text(), Some((6, "draft".into())));
+            TEST_LINK_SENT.set(None);
+            c.touch(Phase::End, 1, at, start + release, mods);
+            assert!(!c.typing_text(), "update={update} release={release}");
+            assert!(c.net.as_ref().unwrap().input.is_empty());
+            assert_eq!(TEST_LINK_SENT.take(), None);
+            unchanged_production(&mut c, orders);
+            // A duplicate up cannot cancel a fresh draft or click through.
+            access_tests::key(&mut c, Key::Enter);
+            c.keyboard_text("next");
+            c.touch(Phase::End, 1, at, start + release + 1, mods);
+            assert_eq!(c.active_text(), Some((6, "next".into())));
+            unchanged_production(&mut c, orders);
+        }
+    }
+
+    #[test]
+    fn keyboard_cancel_rejects_spoilt_taps_and_accepts_a_retry_over_a_stale_icon() {
+        use super::access_tests::{session, session_mut};
+        use touch::Phase;
+        let mut c = chat_over_game(200, false);
+        let at = c.keyboard_cancel_rect().unwrap().centre();
+        let off = Point::new(at.x, 199);
+        assert!(session(&c).on_cameo(off));
+        assert!(!c.keyboard_cancel_rect().unwrap().contains(off));
+        let orders = session(&c).play.game.replay().orders.len();
+        let mods = Modifiers::default();
+        for spoil in ["drag", "cancel", "second", "move", "replace"] {
+            let start = c.clock + 100;
+            c.touch(Phase::Start, 1, at, start, mods);
+            match spoil {
+                "drag" => {
+                    c.touch(Phase::Move, 1, off, start + 10, mods);
+                    c.touch(Phase::Move, 1, at, start + 20, mods);
+                }
+                "cancel" => c.touch(Phase::Cancel, 1, at, start + 10, mods),
+                "second" => {
+                    c.touch(Phase::Start, 2, off, start + 10, mods);
+                    c.touch(Phase::End, 2, off, start + 20, mods);
+                }
+                "move" => {
+                    c.set_insets(SafeArea::ZERO, 240);
+                    let _ = c.frame();
+                    c.set_insets(SafeArea::ZERO, 200);
+                    let _ = c.frame();
+                }
+                _ => {
+                    c.key(Key::Escape, true);
+                    c.key(Key::Enter, true);
+                    c.keyboard_text("draft");
+                }
+            }
+            // Both contacts lift within the two-finger right-click window.
+            c.update(start + if spoil == "second" { 20 } else { 450 });
+            c.touch(Phase::End, 1, at, c.clock + 10, mods);
+            assert_eq!(c.active_text(), Some((6, "draft".into())), "{spoil}");
+            unchanged_production(&mut c, orders);
+        }
+        session_mut(&mut c).play.scroll += 1;
+        assert!(session(&c).on_cameo(at));
+        assert!(session(&c).cameo_entry_at(at).is_none());
+        c.touch(Phase::Start, 1, at, c.clock + 200, mods);
+        c.touch(Phase::End, 1, at, c.clock + 220, mods);
+        assert!(!c.typing_text());
+        assert!(!c.mouse_quiet(c.clock + 220 + touch::MOUSE_QUIET_MS));
+        unchanged_production(&mut c, orders);
+    }
+
+    // spec: S-0411 claims 4 and 5. Both pixels hit the same production
+    // icon, but only the first hits Cancel. The move is within tap slop.
+    #[test]
+    fn keyboard_cancel_rejects_a_one_pixel_exit_and_return() {
+        use super::access_tests::session;
+        use touch::Phase;
+        let mut c = chat_over_game(200, false);
+        let at = Point::new(732, 188);
+        let off = Point::new(732, 189);
+        assert!(c.keyboard_button(at) == Some(KeyboardButton::Cancel));
+        assert!(c.keyboard_button(off).is_none());
+        for p in [at, off] {
+            assert_eq!(session(&c).cameo_index_at(p), Some(0));
+        }
+        let orders = session(&c).play.game.replay().orders.len();
+        let mods = Modifiers::default();
+        c.touch(Phase::Start, 1, at, c.clock, mods);
+        c.touch(Phase::Move, 1, off, c.clock + 10, mods);
+        c.touch(Phase::Move, 1, at, c.clock + 20, mods);
+        c.touch(Phase::End, 1, at, c.clock + 30, mods);
+        assert_eq!(c.active_text(), Some((6, "draft".into())));
+        unchanged_production(&mut c, orders);
+        c.touch(Phase::Start, 2, at, c.clock + 40, mods);
+        c.touch(Phase::End, 2, at, c.clock + 50, mods);
+        assert!(!c.typing_text());
+        assert!(c.net.as_ref().unwrap().input.is_empty());
+        assert_eq!(TEST_LINK_SENT.take(), None);
+        unchanged_production(&mut c, orders);
+    }
+
+    // spec: S-0411 claims 4 and 5. Opening chat over a running hold
+    // retires it before the deadline, even without an intervening frame.
+    #[test]
+    fn keyboard_appearing_over_a_live_cameo_retires_its_timer_and_tap() {
+        use super::access_tests::{key, session};
+        use touch::Phase;
+        let mut c = chat_over_game(200, false);
+        let at = c.keyboard_cancel_rect().unwrap().centre();
+        key(&mut c, Key::Escape);
+        let orders = session(&c).play.game.replay().orders.len();
+        let start = c.clock;
+        let mods = Modifiers::default();
+        c.touch(Phase::Start, 1, at, start, mods);
+        c.update(start + 249);
+        assert!(session(&c).compact.hold_progress.is_some());
+        c.key(Key::Enter, true);
+        c.keyboard_text("new");
+        c.update(start + 450);
+        let _ = c.frame();
+        c.touch(Phase::End, 1, at, start + 451, mods);
+        assert_eq!(c.active_text(), Some((6, "new".into())));
+        unchanged_production(&mut c, orders);
+    }
+
+    pub(in crate::game) fn chat_over_direct_capture(radar: bool) -> Client {
+        let mut c = chat_over_game(240, true);
+        let s = access_tests::session_mut(&mut c);
+        let me = usize::from(s.play.me().0);
+        s.play.game.world.houses[me].econ.radar.free = true;
+        s.play.game.world.houses[me].econ.radar.available = true;
+        s.compact.radar_open = radar;
+        s.compact.box_select = !radar;
+        let _ = c.frame();
+        c
+    }
+
+    fn send_draft_once(c: &mut Client, id: u64, now: i64) {
+        use glasnost_net::lobby::{ToRelay, wire};
+        use touch::Phase;
+        let send = c.keyboard_done_rect().unwrap().centre();
+        let mods = Modifiers::default();
+        assert_eq!(c.active_text(), Some((6, "draft".into())));
+        assert_eq!(TEST_LINK_SENT.take(), None);
+        c.touch(Phase::Start, id, send, now, mods);
+        assert_eq!(TEST_LINK_SENT.take(), None);
+        c.touch(Phase::End, id, send, now + 10, mods);
+        assert_eq!(
+            wire::decode::<ToRelay>(&TEST_LINK_SENT.take().unwrap()).unwrap(),
+            ToRelay::Chat {
+                text: "draft".into()
+            }
+        );
+        assert!(!c.typing_text());
+        c.touch(Phase::End, id, send, now + 11, mods);
+        assert_eq!(TEST_LINK_SENT.take(), None);
+        assert!(!c.mouse_quiet(now + 11 + touch::MOUSE_QUIET_MS));
+    }
+
+    // The contact on the game and the one on Send spoil each other.
+    // Releasing either one cannot let the next finger send the draft.
+    fn check_interrupted_send(mut c: Client, game: Point, key_first: bool, key_up_first: bool) {
+        use super::access_tests::session;
+        use touch::Phase;
+        let send = c.keyboard_done_rect().unwrap().centre();
+        let orders = session(&c).play.game.replay().orders.len();
+        let mods = Modifiers::default();
+        let start = c.clock;
+        let finger = |key| if key { (2, send) } else { (1, game) };
+        let (first, at) = finger(key_first);
+        c.touch(Phase::Start, first, at, start, mods);
+        if !key_first {
+            let s = session(&c);
+            assert_eq!(c.touch_radar_id, s.on_radar(game).then_some(first));
+            assert_eq!(
+                c.touch_box_id,
+                (s.box_select_armed() && s.on_map(game)).then_some(first)
+            );
+            // Redraw the strip after a stale start.
+            let _ = c.frame();
+        }
+        let (second, at) = finger(!key_first);
+        c.touch(Phase::Start, second, at, start + 10, mods);
+        assert_eq!((c.touch_radar_id, c.touch_box_id), (None, None));
+        let before = c.probe();
+        let (lift, at) = finger(key_up_first);
+        c.touch(Phase::End, lift, at, start + 20, mods);
+        assert_eq!(take_relay_packet(), None);
+        assert_eq!(c.active_text(), Some((6, "draft".into())));
+        // A pointer leave, cancellation or duplicate release of a retry
+        // must not lose the other finger, even across ID reuse.
+        c.pointer_left();
+        for (delay, id, up) in [
+            (30, 3, Phase::End),
+            (50, lift, Phase::Cancel),
+            (70, 3, Phase::End),
+        ] {
+            c.touch(Phase::Start, id, send, start + delay, mods);
+            c.touch(up, id, send, start + delay + 10, mods);
+            c.touch(Phase::End, id, send, start + delay + 11, mods);
+            assert_eq!(take_relay_packet(), None, "retry at {delay}");
+            assert_eq!(c.active_text(), Some((6, "draft".into())));
+            assert!(c.mouse_quiet(start + delay + 11 + touch::MOUSE_QUIET_MS));
+        }
+        let (held, at) = finger(!key_up_first);
+        c.touch(Phase::End, held, at, start + 100, mods);
+        assert!(c.mouse_quiet(start + 99 + touch::MOUSE_QUIET_MS));
+        assert!(!c.mouse_quiet(start + 100 + touch::MOUSE_QUIET_MS));
+        assert_eq!(c.probe(), before);
+        unchanged_production(&mut c, orders);
+        send_draft_once(&mut c, held, start + 110);
+        unchanged_production(&mut c, orders);
+    }
+
+    // spec: S-0410 claim 11, S-0214 claim 18.
+    #[test]
+    fn keyboard_send_waits_for_an_interrupted_direct_drag() {
+        for radar in [true, false] {
+            let game = Point::new(if radar { 760 } else { 650 }, 80);
+            for key_first in [false, true] {
+                for key_up_first in [true, false] {
+                    let c = chat_over_direct_capture(radar);
+                    check_interrupted_send(c, game, key_first, key_up_first);
+                }
+            }
+        }
+    }
+
+    // spec: S-0411 claims 2 and 18.
+    #[test]
+    fn keyboard_send_waits_for_a_rejected_slot_after_scrolling() {
+        use super::access_tests::{session, session_mut};
+        let slot = Point::new(732, 179);
+        for key_first in [false, true] {
+            for key_up_first in [true, false] {
+                let mut c = chat_over_game(125, false);
+                let play = &mut session_mut(&mut c).play;
+                let me = usize::from(play.me().0);
+                let icons = &mut play.game.world.houses[me].econ.tech.icons[0];
+                icons.resize(3, icons[0]);
+                let _ = c.frame();
+                assert!(session(&c).cameo_entry_at(slot).is_some());
+                c.wheel(-1);
+                assert!(session(&c).on_cameo(slot));
+                assert!(session(&c).cameo_entry_at(slot).is_none());
+                check_interrupted_send(c, slot, key_first, key_up_first);
+            }
+        }
+    }
+
+    // spec: S-0201 claim 16, S-0410 claim 11, S-0214 claim 18.
+    // Radar ignores the second finger and box select turns into a pan.
+    // Neither may free that contact when the original finger is cancelled.
+    #[test]
+    fn cancelled_direct_drag_keeps_the_other_contact_until_blur_or_id_reuse() {
+        use touch::Phase;
+        let mods = Modifiers::default();
+        for radar in [true, false] {
+            for blur in [false, true] {
+                let mut c = chat_over_direct_capture(radar);
+                let game = Point::new(if radar { 760 } else { 650 }, 80);
+                let other = Point::new(520, 80);
+                let send = c.keyboard_done_rect().unwrap().centre();
+                let start = c.clock;
+                c.touch(Phase::Start, 1, game, start, mods);
+                assert!(c.mouse_quiet(start + touch::MOUSE_QUIET_MS));
+                c.touch(Phase::Start, 2, other, start + 10, mods);
+                assert_eq!(c.touch_radar_id, radar.then_some(1));
+                assert_eq!(c.two_finger_pan.is_some(), !radar);
+                c.touch(Phase::Cancel, 1, game, start + 20, mods);
+                assert!(c.touch_radar_id.is_none() && c.two_finger_pan.is_none());
+                c.touch(Phase::Start, 3, send, start + 30, mods);
+                c.touch(Phase::End, 3, send, start + 40, mods);
+                assert!(c.mouse_quiet(start + 40 + touch::MOUSE_QUIET_MS));
+                // No End for contact 2. A new Start of that ID can replace
+                // it, or focus loss can free every remaining contact.
+                if blur {
+                    c.sync_clock(start + 50);
+                    c.focus(false);
+                    c.focus(true);
+                    assert!(c.mouse_quiet(start + 49 + touch::MOUSE_QUIET_MS));
+                    assert!(!c.mouse_quiet(start + 50 + touch::MOUSE_QUIET_MS));
+                }
+                send_draft_once(&mut c, if blur { 4 } else { 2 }, start + 60);
+            }
+        }
+    }
+
+    // spec: S-0410 claim 11, S-0214 claim 18. Even a short Send must
+    // reach neither of the direct captures underneath it.
+    #[test]
+    fn keyboard_send_precedes_radar_and_armed_box_select() {
+        use super::access_tests::session;
+        use glasnost_net::lobby::{ToRelay, wire};
+        use touch::Phase;
+        let mods = Modifiers::default();
+        for radar in [true, false] {
+            let mut c = chat_over_direct_capture(radar);
+            let at = c.keyboard_done_rect().unwrap().centre();
+            assert_eq!(at, Point::new(808, 131));
+            let s = session(&c);
+            assert_eq!(s.on_radar(at), radar);
+            assert_eq!(s.box_select_armed() && s.on_map(at), !radar);
+            let orders = s.play.game.replay().orders.len();
+            let before = c.probe();
+            c.touch(Phase::Start, 1, at, c.clock, mods);
+            assert_eq!((c.touch_radar_id, c.touch_box_id), (None, None));
+            c.set_mobile_text("edited");
+            c.touch(Phase::End, 1, at, c.clock + 30, mods);
+            assert_eq!(
+                wire::decode::<ToRelay>(&TEST_LINK_SENT.take().unwrap()).unwrap(),
+                ToRelay::Chat {
+                    text: "edited".into()
+                }
+            );
+            assert!(!c.typing_text());
+            c.touch(Phase::End, 1, at, c.clock + 31, mods);
+            assert_eq!(TEST_LINK_SENT.take(), None);
+            // A mouse drag between the controls neither sends nor starts
+            // tracking the pointer on an open radar.
+            c.sync_clock(c.clock + 31 + touch::MOUSE_QUIET_MS);
+            assert!(!c.mouse_quiet(c.clock));
+            access_tests::key(&mut c, Key::Enter);
+            c.keyboard_text("next");
+            let cancel = c.keyboard_cancel_rect().unwrap().centre();
+            c.pointer_down(Button::Left, cancel);
+            c.pointer_up(Button::Left, at, mods);
+            c.pointer_moved(Point::new(600, 200));
+            assert_eq!(c.active_text(), Some((6, "next".into())));
+            assert_eq!(TEST_LINK_SENT.take(), None);
+            assert_eq!(c.probe(), before);
+            assert_eq!(session(&c).box_select_armed(), !radar);
+            unchanged_production(&mut c, orders);
+        }
+    }
+
+    // spec: S-0214 claim 18. No selection box may follow the mouse
+    // after clicking Cancel on a touch-enabled display.
+    #[test]
+    fn keyboard_mouse_click_does_not_leave_a_drag_or_send_a_map_press() {
+        use glasnost_ui::draw::Prim;
+        let mut c = chat_over_game(0, true);
+        let cancel = c.keyboard_cancel_rect().unwrap().centre();
+        let map = Point::new(600, 200);
+        assert_eq!(cancel, Point::new(732, 371));
+        assert!(access_tests::session(&c).on_map(cancel));
+        assert!(!c.mouse_quiet(c.clock));
+        c.pointer_down(Button::Left, map);
+        c.pointer_up(Button::Left, cancel, Modifiers::default());
+        assert!(c.typing_text());
+        c.pointer_moved(cancel);
+        let band = Prim::Frame {
+            rect: Rect::spanning(cancel, map),
+            rgba: colour::ACCENT,
+        };
+        assert!(!c.frame().0.prims.contains(&band));
+        access_tests::click_at(&mut c, cancel);
+        assert!(!c.typing_text());
+        c.pointer_moved(map);
+        assert!(!c.frame().0.prims.contains(&band));
+        let send = Point::new(808, 371);
+        for mouse in [true, false] {
+            let mods = Modifiers::default();
+            if mouse {
+                c.pointer_down(Button::Left, send);
+            } else {
+                c.touch(touch::Phase::Start, 1, send, c.clock, mods);
+            }
+            access_tests::key(&mut c, Key::Enter);
+            c.keyboard_text("draft");
+            assert_eq!(c.keyboard_done_rect().unwrap().centre(), send);
+            if mouse {
+                c.pointer_up(Button::Left, send, mods);
+            } else {
+                c.touch(touch::Phase::End, 1, send, c.clock + 40, mods);
+            }
+            assert_eq!(c.active_text(), Some((6, "draft".into())));
+            assert_eq!(TEST_LINK_SENT.take(), None);
+            access_tests::key(&mut c, Key::Escape);
+        }
+    }
+
+    #[test]
+    fn keyboard_done_stays_with_its_field_and_leaves_other_presses_alone() {
+        use touch::Phase;
+        let mut c = access_tests::client((852, 393), 100);
+        c.shell.screen = Screen::Multiplayer;
+        c.netform.focus = Some(NetField::Name);
+        let _ = c.frame();
+        let field = |c: &Client, f| c.net_targets.rect_of(&NetHit::Field(f)).unwrap().centre();
+        let relay = field(&c, NetField::Relay);
+        let mods = Modifiers::default();
+        // The first touch makes the toolbar visible while the tap is held.
+        c.touch(Phase::Start, 1, relay, 0, mods);
+        c.touch(Phase::End, 1, relay, 20, mods);
+        assert_eq!(c.netform.focus, Some(NetField::Relay));
+        let _ = c.frame();
+        let done = c.keyboard_done_rect().unwrap().centre();
+        c.touch(Phase::Start, 1, done, 30, mods);
+        access_tests::key(&mut c, Key::Enter);
+        c.touch(Phase::End, 1, done, 40, mods);
+        assert_eq!(c.netform.focus, Some(NetField::Code));
+        // A layout change pending a redraw cannot swallow an unrelated click.
+        c.set_insets(SafeArea::ZERO, 80);
+        let name = field(&c, NetField::Name);
+        access_tests::click_at(&mut c, name);
+        assert_eq!(c.netform.focus, Some(NetField::Name));
+        let _ = c.frame();
+        let done = c.keyboard_done_rect().unwrap().centre();
+        c.touch(Phase::Start, 1, done, 50, mods);
+        c.touch(Phase::Start, 1, done, 60, mods);
+        c.touch(Phase::End, 1, done, 70, mods);
+        assert_eq!(c.netform.focus, None);
+        assert!(!c.mouse_quiet(70 + touch::MOUSE_QUIET_MS));
+    }
+
+    // spec: S-0201 claim 16. Network ticks continue after focus loss, but
+    // neither the hold timer nor a later release can issue another order.
+    #[test]
+    fn focus_loss_cancels_the_build_icon_hold_and_its_release() {
+        use super::access_tests::session;
+        let (mut c, at) = network_building();
+        let mods = Modifiers::default();
+        let start = c.clock;
+        let orders = session(&c).play.game.replay().orders.len();
+        c.touch(touch::Phase::Start, 1, at, start, mods);
+        c.update(start + 250);
+        assert!(session(&c).compact.hold_progress.is_some());
+        let tick = session(&c).play.world().tick;
+        c.sync_clock(start + 300);
+        c.focus(false);
+        assert_eq!(session(&c).compact.hold_progress, None);
+        c.background_pump(start + 300);
+        c.background_pump(start + 460);
+        assert!(session(&c).play.world().tick > tick);
+        assert_eq!(session(&c).compact.hold_progress, None);
+        assert_eq!(session(&c).hold_toast, None);
+        assert!(!c.take_haptic_pulse());
+        assert!(c.mouse_quiet(start + 500));
+        c.focus(true);
+        c.touch(touch::Phase::End, 1, at, start + 510, mods);
+        assert_eq!(c.hold_toast, None);
+        assert!(!c.take_haptic_pulse());
+        assert!(session(&c).play.outbox.as_ref().unwrap().is_empty());
+        assert!(!c.mouse_quiet(start + 510 + touch::MOUSE_QUIET_MS));
+        let delay = c.net.as_ref().unwrap().lockstep.as_ref().unwrap().delay();
+        for _ in 0..=delay {
+            c.update(c.clock + ui_setup::net_period_ms(session(&c).speed));
+        }
+        assert_eq!(session(&c).play.game.replay().orders.len(), orders);
+
+        // A reused ID after a missing end also starts a fresh gesture.
+        let map = session(&c).map_rect().centre();
+        c.touch(touch::Phase::Start, 2, at, c.clock, mods);
+        assert!(c.cameo_press.is_some());
+        c.touch(touch::Phase::Start, 2, map, c.clock + 10, mods);
+        assert!(c.cameo_press.is_none());
+        c.touch(touch::Phase::Cancel, 2, map, c.clock + 20, mods);
+    }
+
+    // spec: S-0201 claim 16, S-0411 claims 4 and 5. Neither half of a
+    // right click may cross a focus loss, even without a CursorLeft.
+    #[test]
+    fn focus_loss_cancels_player_presses_and_blocks_sidebar_input() {
+        use super::access_tests::{key, session, session_mut};
+        use glasnost_ui::hud::HudHit;
+        let (mut c, at) = network_building();
+        let mods = Modifiers::default();
+        for refocus in [false, true] {
+            c.pointer_down(Button::Right, at);
+            c.focus(false);
+            if refocus {
+                c.focus(true);
+            }
+            c.pointer_up(Button::Right, at, mods);
+            c.focus(true);
+            assert!(session(&c).play.outbox.as_ref().unwrap().is_empty());
+        }
+        c.focus(false);
+        c.pointer_down(Button::Right, at);
+        c.focus(true);
+        c.pointer_up(Button::Right, at, mods);
+        assert!(session(&c).play.outbox.as_ref().unwrap().is_empty());
+
+        key(&mut c, Key::PageDown);
+        assert_eq!(session(&c).sidebar_focus(), Some(HudHit::Cameo(0)));
+        assert!(session(&c).cameo_hold_state(0).unwrap().2);
+        let play = &mut session_mut(&mut c).play;
+        let me = usize::from(play.me().0);
+        let icons = &mut play.game.world.houses[me].econ.tech.icons[0];
+        icons.resize(60, icons[0]);
+        c.focus(false);
+        c.key(Key::Backspace, true);
+        c.key(Key::Escape, true);
+        c.wheel_event(WheelDelta::Lines(-1.0));
+        c.pixel_wheel((0.0, -100.0));
+        assert!(session(&c).play.outbox.as_ref().unwrap().is_empty());
+        assert!(!session(&c).paused);
+        assert_eq!(session(&c).play.scroll, 0);
+        c.focus(true);
+        c.key(Key::Backspace, true);
+        assert_eq!(session(&c).play.outbox.as_ref().unwrap().len(), 1);
+        c.wheel(-1);
+        assert_eq!(session(&c).play.scroll, 1);
+    }
+
+    // spec: S-0201 claims 9, 15 and 16. The menu takes only fresh input.
+    #[test]
+    fn focus_loss_cancels_options_presses_and_blocks_game_chat() {
+        use super::access_tests::{key, session};
+        use glasnost_net::lobby::{ToRelay, wire};
+        use glasnost_ui::hud::PauseHit;
+        let mut c = network_game();
+        key(&mut c, Key::Escape);
+        let target = |c: &Client, hit| {
+            c.ui_scale()
+                .rect(session(c).pause_targets().rect_of(&hit).unwrap())
+                .centre()
+        };
+        let leave = target(&c, PauseHit::Leave);
+        for refocus in [false, true] {
+            c.pointer_down(Button::Left, leave);
+            c.focus(false);
+            if refocus {
+                c.focus(true);
+            }
+            c.pointer_up(Button::Left, leave, Modifiers::default());
+            c.focus(true);
+            assert_eq!(c.shell.screen, Screen::Game);
+            assert!(session(&c).paused);
+        }
+        let resume = target(&c, PauseHit::Resume);
+        access_tests::click_at(&mut c, resume);
+        assert!(!session(&c).paused);
+        key(&mut c, Key::Enter);
+        c.keyboard_text("draft");
+        TEST_LINK_SENT.set(None);
+        c.focus(false);
+        c.keyboard_text("late");
+        c.set_mobile_text("changed");
+        c.apply_mobile_edit(1, "!");
+        c.key(Key::Backspace, true);
+        c.key(Key::Enter, true);
+        c.key(Key::Enter, false);
+        assert_eq!(c.active_text(), Some((6, "draft".into())));
+        assert_eq!(TEST_LINK_SENT.take(), None);
+        c.focus(true);
+        c.keyboard_text("!");
+        c.key(Key::Enter, true);
+        assert_eq!(
+            wire::decode::<ToRelay>(&TEST_LINK_SENT.take().unwrap()).unwrap(),
+            ToRelay::Chat {
+                text: "draft!".into()
+            }
+        );
+    }
+
+    fn direct_touch_game(radar: bool) -> (Client, Point) {
+        use super::access_tests::{session, session_mut, steps};
+        use glasnost_ui::hud::HudHit;
+        let mut c = started_client(4);
+        c.cpu_map = false;
+        c.resize((393, 852));
+        steps(&mut c, 400, |c| {
+            !glasnost_sim::orders::blocked(session(c).play.world())
+        });
+        let s = session_mut(&mut c);
+        let me = usize::from(s.play.me().0);
+        s.play.game.world.houses[me].econ.radar.free = true;
+        s.play.game.world.houses[me].econ.radar.available = true;
+        s.compact.radar_open = radar;
+        s.compact.box_select = !radar;
+        let _ = c.frame();
+        let s = session(&c);
+        let start = if radar {
+            s.hud_targets().rect_of(&HudHit::Radar).unwrap().centre()
+        } else {
+            s.map_rect().centre()
+        };
+        (c, start)
+    }
+
+    // spec: S-0101 claims 12 and 13, S-0201 claims 9 and 16, S-0214
+    // claim 34(f). A direct touch borrows the session pointer only while
+    // captured. An ordinary mouse hover must survive the same focus change.
+    #[test]
+    fn focus_loss_clears_the_direct_touch_pointer_but_keeps_mouse_hover() {
+        use super::access_tests::{session, session_mut};
+        for radar in [false, true] {
+            let (mut c, start) = direct_touch_game(radar);
+            let edge = Point::new(0, c.size.1 / 2);
+            let mods = Modifiers::default();
+            c.touch(touch::Phase::Start, 1, start, 0, mods);
+            assert_eq!(c.touch_radar_id, radar.then_some(1));
+            assert_eq!(c.touch_box_id, (!radar).then_some(1));
+            c.touch(touch::Phase::Move, 1, edge, 20, mods);
+            c.focus(false);
+            c.focus(true);
+            // Give even a radar drag at its left limit room to scroll.
+            session_mut(&mut c).scroll((300, 0));
+            let before = session(&c).centre();
+            let tick = session(&c).play.world().tick;
+            for now in [100, 200, 300, 400, 500] {
+                if now == 300 {
+                    c.touch(touch::Phase::End, 1, edge, now, mods);
+                }
+                c.update(now);
+                assert_eq!(session(&c).centre(), before, "radar={radar} at {now}");
+            }
+            assert!(session(&c).play.world().tick >= tick + 4);
+            assert!(!session(&c).box_select_armed());
+            c.pointer_moved(edge);
+            c.focus(false);
+            c.focus(true);
+            c.update(600);
+            assert!(session(&c).centre().0 < before.0);
+        }
+    }
+
+    // nocite: recovery after the host loses the end of an ordinary tap.
+    // The replacement drag consumes the tap and releases its own contact.
+    #[test]
+    fn reused_touch_id_for_direct_drags_releases_the_mouse_and_the_next_tap() {
+        use super::access_tests::session;
+        use glasnost_ui::hud::HudHit;
+        use touch::Phase;
+        let mods = Modifiers::default();
+        for radar in [true, false] {
+            let (mut c, start) = direct_touch_game(radar);
+            let s = session(&c);
+            let options = s.hud_targets().rect_of(&HudHit::Options).unwrap().centre();
+            let lost = if radar {
+                s.map_rect().centre()
+            } else {
+                options
+            };
+            // A genuine second finger still belongs to the first gesture.
+            c.touch(Phase::Start, 3, lost, 0, mods);
+            c.touch(Phase::Start, 4, start, 1, mods);
+            assert_eq!((c.touch_radar_id, c.touch_box_id), (None, None));
+            c.touch(Phase::End, 4, start, 2, mods);
+            assert!(c.touches.active());
+            c.touch(Phase::Cancel, 3, lost, 3, mods);
+
+            c.touch(Phase::Start, 1, lost, 5, mods);
+            assert!(c.touches.active());
+            c.touch(Phase::Start, 1, start, 10, mods);
+            assert_eq!(c.touch_radar_id, radar.then_some(1));
+            assert_eq!(c.touch_box_id, (!radar).then_some(1));
+            let end = Point::new(start.x + 20, start.y + 20);
+            c.touch(Phase::Move, 1, end, 20, mods);
+            c.touch(Phase::End, 1, end, 30, mods);
+            let resume = 30 + touch::MOUSE_QUIET_MS;
+            assert!(c.mouse_quiet(resume - 1));
+            assert!(!c.mouse_quiet(resume), "radar={radar}");
+            assert!(!session(&c).paused);
+            c.touch(Phase::Start, 2, options, resume, mods);
+            c.touch(Phase::End, 2, options, resume + 10, mods);
+            assert!(session(&c).paused, "a fresh tap opens Options");
+        }
+    }
+
+    // spec: S-0411 claims 2 and 18. The tap on a stale slot is ignored
+    // even if its ID was reused after a missed release.
+    #[test]
+    fn reused_touch_id_on_a_stale_slot_cannot_complete_the_old_tap() {
+        use super::access_tests::{session, session_mut};
+        let (mut c, icon) = compact_building();
+        let mods = Modifiers::default();
+        let at = session(&c).map_rect().centre();
+        c.touch(touch::Phase::Start, 1, at, 0, mods);
+        assert!(c.touches.active());
+        session_mut(&mut c).play.scroll += 1;
+        assert!(session(&c).on_cameo(icon));
+        assert!(session(&c).cameo_entry_at(icon).is_none());
+        c.touch(touch::Phase::Start, 1, icon, 10, mods);
+        assert!(c.touches.active());
+        assert!(c.touch_start.is_none());
+        assert!(c.mouse_quiet(10 + touch::MOUSE_QUIET_MS));
+        c.touch(touch::Phase::End, 1, at, 20, mods);
+        assert!(!c.touches.active());
+        assert_eq!(c.touches.last_click_duration_ms(), None);
+        assert!(!c.mouse_quiet(20 + touch::MOUSE_QUIET_MS));
+
+        // Releasing on the rejected slot itself must also do nothing,
+        // even with no movement to disqualify the replacement tap.
+        c.touch(touch::Phase::Start, 1, at, 30, mods);
+        c.touch(touch::Phase::Start, 1, icon, 40, mods);
+        c.touch(touch::Phase::End, 1, icon, 50, mods);
+        assert_eq!(c.touches.last_click_duration_ms(), None);
+        assert!(!c.mouse_quiet(50 + touch::MOUSE_QUIET_MS));
+    }
+
+    // At 100% in this portrait layout, the same pixel hits both the
+    // active first build icon and Surrender when Options opens.
+    fn compact_building() -> (Client, Point) {
+        use super::access_tests::{deploy_base, session, session_mut, steps};
+        let mut c = access_tests::client((1024, 768), 100);
+        access_tests::start_by_keyboard(&mut c);
+        deploy_base(&mut c);
+        session_mut(&mut c).play.cameo_click(0, Button::Left, false);
+        steps(&mut c, 5, |c| session(c).cameo_hold_state(0).unwrap().2);
+        c.resize((320, 360));
+        session_mut(&mut c).compact.drawer_open = true;
+        let _ = c.frame();
+        let at = Point::new(52, 254);
+        assert_eq!(session(&c).cameo_index_at(at), Some(0));
+        (c, at)
+    }
+
+    // spec: S-0201 claims 8 and 15, S-0414 claim 11. Opening Options
+    // cannot turn a build action into a click on Surrender.
+    fn open_options_during_build_hold(release: i64) {
+        use super::access_tests::{key, session};
+        use glasnost_ui::hud::PauseHit;
+        let mods = Modifiers::default();
+        let (mut c, at) = compact_building();
+        let orders = session(&c).play.game.replay().orders.len();
+        c.touch(touch::Phase::Start, 1, at, 0, mods);
+        c.update(250);
+        assert!(session(&c).compact.hold_progress.is_some());
+        key(&mut c, Key::Escape);
+        assert_eq!(
+            session(&c).pause_targets().hit(at),
+            Some(PauseHit::Surrender)
+        );
+        assert_eq!(session(&c).compact.hold_progress, None);
+        assert!(!c.needs_redraw(), "the cancelled hold has no live timer");
+        if release > 450 {
+            c.update(450);
+            assert!(session(&c).paused);
+            assert_eq!(c.hold_toast, None);
+            assert!(!c.take_haptic_pulse());
+        }
+        c.touch(touch::Phase::End, 1, at, release, mods);
+        c.update(550);
+        assert!(session(&c).paused);
+        assert!(session(&c).leave_choices().contains(&PauseHit::Surrender));
+        assert_eq!(session(&c).play.game.replay().orders.len(), orders);
+        assert_eq!(session(&c).compact.hold_progress, None);
+        assert_eq!(session(&c).hold_toast, None);
+        assert!(!c.take_haptic_pulse());
+
+        let resume = session(&c)
+            .pause_targets()
+            .rect_of(&PauseHit::Resume)
+            .unwrap()
+            .centre();
+        c.touch(touch::Phase::Start, 2, resume, 600, mods);
+        c.touch(touch::Phase::End, 2, resume, 610, mods);
+        assert!(!session(&c).paused);
+        let _ = c.frame();
+        c.touch(touch::Phase::Start, 3, at, 700, mods);
+        c.update(1149);
+        assert!(!c.take_haptic_pulse());
+        if release != 450 {
+            c.update(1150);
+            assert!(c.take_haptic_pulse());
+        }
+        c.touch(touch::Phase::End, 3, at, 1150, mods);
+        assert_eq!(c.take_haptic_pulse(), release == 450);
+        assert_eq!(c.hold_toast.as_ref().unwrap().0, "On hold");
+        assert_eq!(session(&c).play.game.replay().orders.len(), orders + 1);
+    }
+
+    #[test]
+    fn options_cancels_the_build_hold_before_the_timer() {
+        open_options_during_build_hold(510);
+    }
+
+    #[test]
+    fn options_cancels_the_build_hold_before_release() {
+        open_options_during_build_hold(449);
+        open_options_during_build_hold(450);
+    }
+
+    // spec: S-0411 claims 2, 4, 5 and 18. The first slot on another
+    // tab or row is a different target, even before a redraw.
+    #[test]
+    fn a_build_hold_cannot_follow_a_tab_scroll_or_layout_change() {
+        use super::access_tests::{session, session_mut};
+        let mods = Modifiers::default();
+        for change in ["tab", "scroll", "resize", "replace"] {
+            let (mut c, at) = compact_building();
+            let orders = session(&c).play.game.replay().orders.len();
+            c.touch(touch::Phase::Start, 1, at, 0, mods);
+            c.update(250);
+            assert!(session(&c).compact.hold_progress.is_some());
+            let play = &mut session_mut(&mut c).play;
+            let me = usize::from(play.me().0);
+            let icons = &mut play.game.world.houses[me].econ.tech.icons;
+            let first = icons[0][0];
+            match change {
+                "tab" => {
+                    icons[1].insert(0, first);
+                    c.key(Key::PageDown, true);
+                    assert_eq!(session(&c).play.shown_tab(), 1);
+                    c.key(Key::PageUp, true);
+                    assert_eq!(session(&c).play.shown_tab(), 0);
+                    c.update(450);
+                }
+                "scroll" => {
+                    icons[0].resize(60, first);
+                    c.wheel(-1);
+                    assert_eq!(session(&c).play.scroll, 1);
+                }
+                "resize" => {
+                    c.resize((1024, 768));
+                    let _ = c.frame();
+                    c.update(450);
+                }
+                _ => {
+                    icons[0][0].t.index ^= 1;
+                    let _ = c.frame();
+                }
+            }
+            c.touch(touch::Phase::End, 1, at, 500, mods);
+            assert_eq!(
+                session(&c).play.game.replay().orders.len(),
+                orders,
+                "{change}"
+            );
+            assert_eq!(session(&c).compact.hold_progress, None, "{change}");
+            assert_eq!(c.hold_toast, None, "{change}");
+            assert!(!c.take_haptic_pulse(), "{change}");
+        }
+    }
+
+    // spec: S-0201 claim 16. The host can omit a release after focus
+    // loss. Only the ordinary mouse quiet period should survive it.
+    #[test]
+    fn focus_loss_cancels_contacts_even_when_their_releases_are_missing() {
+        let mut c = started_client(4);
+        let at = Point::new(100, 100);
+        let mods = Modifiers::default();
+        c.touch(touch::Phase::Start, 1, at, 0, mods);
+        c.sync_clock(100);
+        c.focus(false);
+        c.focus(true);
+        let resume = 100 + touch::MOUSE_QUIET_MS;
+        assert!(c.mouse_quiet(resume - 1));
+        assert!(!c.mouse_quiet(resume));
+        c.touch(touch::Phase::Start, 2, at, resume, mods);
+        c.touch(touch::Phase::End, 1, at, resume + 5, mods);
+        assert_eq!(c.touches.last_click_duration_ms(), None);
+        c.touch(touch::Phase::End, 2, at, resume + 10, mods);
+        assert_eq!(c.touches.last_click_duration_ms(), Some(10));
+        c.focus(false);
+        c.touch(touch::Phase::Start, 3, at, resume + 20, mods);
+        c.focus(true);
+        assert!(!c.mouse_quiet(resume + 20 + touch::MOUSE_QUIET_MS));
+    }
+
+    // A short shuffled track exposes an extra pass in the log and stream.
+    fn short_shuffled_music(c: &mut Client) -> Samples {
+        let (mut a, samples) = recording_audio();
+        let doc = glasnost_ini::Document::parse(
+            b"[Themes]\n0=FIRST\n1=SECOND\n",
+            Default::default(),
+            &mut Vec::new(),
+        );
+        let db = MusicDatabase::from_ini(&doc);
+        let mut tracks = MemoryTracks::new();
+        for i in 0..2 {
+            tracks.insert(i, Pcm::synthetic_tone(8_000, 1, 40, 40, 8_000, 1).to_wav());
+        }
+        a.set_music(Some(Music::new(
+            db,
+            vec![true; 2],
+            MusicSettings {
+                shuffle: true,
+                ..Default::default()
+            },
+            Box::new(tracks),
+        )));
+        let s = c.session.as_ref().unwrap();
+        a.start(s.play.world(), s.play.local);
+        c.audio = Some(a);
+        samples
+    }
+
+    // spec: S-0201 claims 2 to 4, S-0701 claim 30, S-0703 claims 6 and 10.
+    // At speed 2 a two-millisecond redraw delay crosses the mixer's strict
+    // 33 ms threshold. The same armed tick must still make the same picks.
+    #[test]
+    fn late_tick_redraw_preserves_shuffled_music_at_equal_feed_counts() {
+        let period = ui_setup::period_ms(2);
+        let run = |delivery| {
+            let mut c = started_client(2);
+            let samples = short_shuffled_music(&mut c);
+            c.update(0);
+            c.schedule_tick_wait(0, true, false);
+            c.background_pump(20);
+            c.update(delivery);
+            assert_eq!(c.session.as_ref().unwrap().play.world().tick, 2);
+            assert_eq!(c.last_audio_pump, Some(delivery));
+            assert_eq!(c.play_audio_ms, Some(period));
+            let log = c.audio.as_mut().unwrap().music_mut().unwrap().take_log();
+            assert_eq!(log.len(), 1);
+            let pcm = samples.take();
+            assert_eq!(pcm.len(), 3 * 400 * 2);
+            (log, c.unsync, pcm)
+        };
+        assert_eq!(run(period), run(period + 2));
+    }
+
+    // spec: S-0201 claims 2 to 4, S-0701 claim 30, S-0703 claims 6 and 10.
+    // An input redraw before a tick can finish on either side of its
+    // deadline. Both paths deliver the same armed tick at the same time.
+    #[test]
+    fn early_input_frame_keeps_the_armed_tick_for_late_delivery() {
+        let period = ui_setup::period_ms(2);
+        let run = |finished| {
+            let mut c = started_client(2);
+            c.cpu_map = false;
+            let samples = short_shuffled_music(&mut c);
+            c.update(0);
+            c.schedule_tick_wait(0, true, false);
+            c.background_pump(20);
+            c.update(30);
+            let _ = c.frame();
+            assert_eq!(c.session.as_ref().unwrap().play.world().tick, 1);
+            c.schedule_tick_wait(finished, true, c.redraw_due(finished));
+            c.update(34);
+            assert_eq!(c.session.as_ref().unwrap().play.world().tick, 2);
+            assert_eq!(c.sp_tick_deadline_ms(), Some(2 * period));
+            assert_eq!(c.last_audio_pump, Some(34));
+            assert_eq!(c.play_audio_ms, Some(period));
+            assert_eq!(c.tick_wait, None);
+            let log = c.audio.as_mut().unwrap().music_mut().unwrap().take_log();
+            let pcm = samples.take();
+            assert_eq!(log.len(), 1);
+            assert_eq!(pcm.len(), 4 * 400 * 2);
+            (log, c.unsync, pcm)
+        };
+        assert_eq!(run(period - 1), run(period));
+    }
+
+    // spec: S-0201 claims 2 to 4, 8 and 9, S-0701 claim 30.
+    #[test]
+    fn early_input_does_not_restore_cancelled_stale_or_unarmed_waits() {
+        for stop in [
+            "pause",
+            "focus",
+            "hide",
+            "speed",
+            "pending speed change",
+            "unarmed",
+        ] {
+            let mut c = started_client(if stop == "pending speed change" { 4 } else { 2 });
+            c.audio = Some(running_audio());
+            c.update(0);
+            c.schedule_tick_wait(0, true, stop == "unarmed");
+            c.update(20);
+            match stop {
+                "pause" => {
+                    c.session.as_mut().unwrap().paused = true;
+                    c.schedule_tick_wait(21, true, true);
+                    c.session.as_mut().unwrap().paused = false;
+                }
+                "focus" => {
+                    c.focus(false);
+                    c.focus(true);
+                }
+                "hide" => c.schedule_tick_wait(21, false, false),
+                "speed" => {
+                    c.session.as_mut().unwrap().speed = 4;
+                    c.update(22);
+                    c.session.as_mut().unwrap().speed = 2;
+                }
+                "pending speed change" => {
+                    // The slower cycle had an armed wait. An outstanding
+                    // redraw prevents arming the new, shorter cycle.
+                    c.session.as_mut().unwrap().speed = 2;
+                    c.schedule_tick_wait(22, true, true);
+                }
+                _ => {}
+            }
+            c.schedule_tick_wait(32, true, true);
+            c.update(34);
+            assert_eq!(c.play_audio_ms, Some(34), "{stop}");
+            assert_eq!(c.tick_wait, None);
+        }
+    }
+
+    // spec: S-0201 claims 2 to 4, S-0701 claim 30. Early redraws feed the
+    // device without advancing play. Stalls and unarmed updates (including
+    // benchmark frames) keep the timestamp supplied by the caller.
+    #[test]
+    fn gameplay_audio_uses_a_deadline_only_for_a_live_tick_wait() {
+        let period = ui_setup::period_ms(2);
+        for (now, arm, expected) in [
+            (period - 1, true, 0),
+            (2 * period, true, 2 * period),
+            (period + 2, false, period + 2),
+        ] {
+            let mut c = started_client(2);
+            c.audio = Some(running_audio());
+            c.update(0);
+            if arm {
+                c.schedule_tick_wait(0, true, false);
+            }
+            c.update(now);
+            assert_eq!(c.last_audio_pump, Some(now));
+            assert_eq!(c.play_audio_ms, Some(expected));
+        }
+    }
+
+    // spec: S-0701 claim 30, S-0703 claims 6 and 10. Compare feeds
+    // between fixed tick timestamps in both skirmish and lockstep.
+    #[test]
+    fn intermediate_audio_feeds_do_not_add_gameplay_music_picks() {
+        let run = |network, pump| {
+            let mut c = if network {
+                network_game()
+            } else {
+                started_client(6)
+            };
+            short_shuffled_music(&mut c);
+            c.update(0);
+            let after_tick = c.unsync.clone();
+            if pump {
+                for t in [20, 40, 60, 80] {
+                    c.background_pump(t);
+                }
+                assert_eq!(c.unsync, after_tick);
+            }
+            let period = if network {
+                ui_setup::net_period_ms(6)
+            } else {
+                ui_setup::period_ms(6)
+            };
+            c.update(period);
+            assert_eq!(c.session.as_ref().unwrap().play.world().tick, 2);
+            let log = c.audio.as_mut().unwrap().music_mut().unwrap().take_log();
+            assert_eq!(log.len(), 2);
+            assert_ne!(c.unsync, after_tick);
+            (log, c.unsync)
+        };
+        for network in [false, true] {
+            assert_eq!(run(network, false), run(network, true));
+        }
+    }
+
+    // spec: S-0701 claims 13 and 14. Two different 300-frame samples at
+    // pitch 100, both played in random order on every indefinite loop.
+    pub(in crate::game) fn recorded_loop(c: &mut Client) -> (InstanceId, Samples) {
+        let (mut audio, samples) = recording_audio();
+        let mut entry = glasnost_audio::catalog::SoundEntry::new("Pair", &["first", "second"]);
+        entry.control.all = true;
+        entry.control.random = true;
+        entry.control.looped = true;
+        let mut catalog = SoundCatalog::new();
+        catalog.insert(entry);
+        audio.set_catalog(catalog);
+        for (name, period) in [("first", 40), ("second", 20)] {
+            let pcm = Pcm::synthetic_tone(8_000, 1, 300, period, 8_000, 1);
+            assert!(audio.bank_mut().add_pcm(name, pcm));
+        }
+        let s = c.session.as_ref().unwrap();
+        audio.start(s.play.world(), s.play.local);
+        let id = audio.play_named(Some("Pair"), Where::Screen).unwrap();
+        c.audio = Some(audio);
+        (id, samples)
+    }
+
+    // spec: S-0701 claims 14 and 30. The second 400-frame feed crosses
+    // the 600-frame body boundary. Compare against continuous frames at
+    // equal sample counts. The current mixer advances loops in render(),
+    // so this does not establish claim 30's output-independent completion.
+    #[test]
+    fn interleaved_feeds_match_continuous_frames_for_a_random_loop() {
+        let run = |network, interleaved| {
+            let mut c = if network {
+                network_game()
+            } else {
+                started_client(6)
+            };
+            let (id, samples) = recorded_loop(&mut c);
+            c.update(0);
+            let mut streams = vec![c.unsync.clone()];
+            for t in [20, 40, 60, 80] {
+                if interleaved {
+                    if network {
+                        c.background_audio(t);
+                    } else {
+                        c.background_pump(t);
+                    }
+                } else {
+                    c.update(t);
+                }
+                streams.push(c.unsync.clone());
+            }
+            c.update(if network {
+                ui_setup::net_period_ms(6)
+            } else {
+                ui_setup::period_ms(6)
+            });
+            assert_eq!(c.session.as_ref().unwrap().play.world().tick, 2);
+            let mixer = c.audio.as_ref().unwrap().mixer();
+            assert!(mixer.is_playing(id));
+            assert_eq!(mixer.draws(id).unwrap().0, 100);
+            let pcm = samples.take();
+            assert_eq!(pcm.len(), 6 * 400 * 2);
+            assert!(pcm.iter().any(|&v| v != 0));
+            (streams, c.unsync, pcm)
+        };
+        for network in [false, true] {
+            assert_eq!(run(network, true), run(network, false));
+        }
+    }
+
+    // spec: S-0701 claim 26. The old match's caption cannot wake the
+    // loading screen while the client waits for a new copy of the map.
+    #[test]
+    fn disconnect_discards_caption_deadlines_before_rejoin_load() {
+        use glasnost_net::lobby::{FromRelay, wire};
+        let mut c = network_game();
+        let begin = c.net.as_ref().unwrap().begin.clone().unwrap();
+        c.captions.push("READY", 0);
+        assert!(c.frame().0.texts().contains(&"READY"));
+        assert_eq!(c.captions.next_expiry(), Some(CAPTION_MS));
+        TEST_LINK_STATE.set(crate::game::link::LinkState::Closed("test".into()));
+        assert!(c.background_pump(10));
+        assert_eq!(c.shell.screen, Screen::Multiplayer);
+        assert!(c.session.is_none());
+        assert!(c.captions.texts().is_empty());
+        assert_eq!(c.captions.next_expiry(), None);
+        TEST_LINK_STATE.set(crate::game::link::LinkState::Open);
+        c.net_menu(NetHit::Reconnect);
+        TEST_LINK_REPLY.set(Some(wire::encode(&FromRelay::Rejoined(begin))));
+        c.update(20);
+        assert!(c.job.take().is_some(), "the map load is in flight");
+        assert_eq!(c.shell.screen, Screen::Game);
+        let now = CAPTION_MS + 1;
+        c.update(now);
+        let _ = c.frame();
+        assert!(!c.redraw_due(now));
+        assert_eq!(c.next_wake_ms(now), c.net_wait_ms(now));
+    }
+
+    fn room_with_chat() -> Client {
+        use glasnost_net::lobby::{MapChoice, MemberView, Offered, RoomView};
+        use glasnost_ui::chat::Line;
+
+        TEST_LINK_STATE.with(|s| *s.borrow_mut() = crate::game::link::LinkState::Open);
+        let mut c = hosting_client();
+        c.shell.screen = Screen::Room;
+        let net = c.net.as_mut().unwrap();
+        net.room = Some(RoomView {
+            code: "SYNTH".into(),
+            you: 1,
+            host: 1,
+            build: "test".into(),
+            rules_hash: "test".into(),
+            offered: Offered {
+                countries: 2,
+                credits: (1000, 5000),
+                units: (1, 9),
+            },
+            map: MapChoice {
+                hash: "map-synthetic".into(),
+                label: "synthetic".into(),
+                starts: 2,
+            },
+            setup: ui_setup::Setup::new(&minimal_install().setup),
+            members: vec![MemberView {
+                id: 1,
+                row: 0,
+                name: "One".into(),
+                ready: false,
+            }],
+        });
+        net.chat.push((
+            1000,
+            Line {
+                who: "One".into(),
+                text: "hi".into(),
+                notice: false,
+            },
+        ));
+        c
+    }
+
+    // nocite: the relay's room and chat can change at an unchanged length
+    // while no user events or simulation ticks are driving a redraw.
+    #[test]
+    fn background_updates_notice_room_and_chat_edits_and_chat_expiry() {
+        let mut c = room_with_chat();
+        c.update(1000);
+        let _ = c.frame();
+        let _ = c.frame_rgba();
+        assert!(!c.background_pump(1050));
+        c.net.as_mut().unwrap().room.as_mut().unwrap().members[0].ready = true;
+        let _ = c.frame_rgba();
+        assert!(c.background_pump(1100));
+        let _ = c.frame();
+        assert!(!c.background_pump(1150));
+        c.net.as_mut().unwrap().chat[0].1.text = "ok".into();
+        assert!(c.background_pump(1200));
+
+        c.session = started_client(4).session;
+        c.session.as_mut().unwrap().paused = true;
+        c.shell.screen = Screen::Game;
+        c.update(1250);
+        let _ = c.frame();
+        assert!(!c.redraw_due(10999));
+        assert!(c.background_pump(11000), "a visible line expired");
+        let _ = c.frame();
+        assert!(!c.redraw_due(11001), "the expiry has been drawn");
+    }
+
+    // Both the previous Multiplayer targets and a new Reconnect button
+    // can be live at release time. Only a fresh press may use them.
+    fn disconnect_during_press(mut c: Client, action: NetHit, drawn: bool, touch: bool) {
+        use crate::game::link::LinkState;
+        use glasnost_net::lobby::{ToRelay, wire};
+        let mods = Modifiers::default();
+        c.net_targets = c.netform.view(c.ui_size(), "", false, false, None).1;
+        let _ = c.frame();
+        let target = if drawn { action } else { NetHit::Host };
+        let at = if target == NetHit::Reconnect {
+            Point::new(437, 416)
+        } else {
+            c.net_targets.rect_of(&NetHit::Host).unwrap().centre()
+        };
+        if touch {
+            c.touch(touch::Phase::Start, 1, at, 0, mods);
+            assert!(c.touches.active());
+        } else {
+            c.pointer_down(Button::Left, at);
+        }
+        TEST_LINK_STATE.set(LinkState::Closed("test".into()));
+        assert!(c.background_pump(10));
+        assert_eq!(c.shell.screen, Screen::Multiplayer);
+        TEST_LINK_STATE.set(LinkState::Open);
+        TEST_LINK_SENT.set(None);
+        if drawn {
+            let _ = c.frame();
+        }
+        assert_eq!(c.net_targets.hit(at), Some(target));
+        if touch {
+            c.touch(touch::Phase::End, 1, at, 20, mods);
+        } else {
+            c.pointer_up(Button::Left, at, mods);
+        }
+        assert!(
+            TEST_LINK_SENT.take().is_none(),
+            "{action:?} drawn={drawn} touch={touch}"
+        );
+        assert!(c.net.is_none());
+        let _ = c.frame();
+        let new = c.net_targets.rect_of(&action).unwrap().centre();
+        if touch {
+            c.touch(touch::Phase::Start, 2, new, 30, mods);
+            c.touch(touch::Phase::End, 2, new, 40, mods);
+        } else {
+            access_tests::click_at(&mut c, new);
+        }
+        let sent = wire::decode(&TEST_LINK_SENT.take().unwrap()).unwrap();
+        assert!(matches!(
+            (action, sent),
+            (NetHit::Reconnect, ToRelay::Rejoin { .. }) | (NetHit::Host, ToRelay::Create { .. })
+        ));
+    }
+
+    // nocite: network menu transitions.
+    #[test]
+    fn disconnect_cancels_game_and_room_presses_before_the_next_layout() {
+        for drawn in [true, false] {
+            for touch in [false, true] {
+                disconnect_during_press(network_game(), NetHit::Reconnect, drawn, touch);
+                disconnect_during_press(room_with_chat(), NetHit::Host, drawn, touch);
+            }
+        }
+    }
+
+    // spec: S-0201 claim 16, S-0410 claim 11, S-0214 claim 18.
+    // A disconnect spends the drag. Only blur permits a new tap without
+    // receiving the old finger's release, even after the game is gone.
+    #[test]
+    fn blur_after_disconnect_frees_reconnect_for_a_new_finger() {
+        use crate::game::link::LinkState;
+        use glasnost_net::lobby::ToRelay;
+        use touch::Phase;
+        let mods = Modifiers::default();
+        for radar in [true, false] {
+            for release_focused in [None, Some(false), Some(true)] {
+                let mut c = chat_over_direct_capture(radar);
+                let game = Point::new(if radar { 760 } else { 650 }, 80);
+                let start = c.clock;
+                c.touch(Phase::Start, 1, game, start, mods);
+                assert_eq!(c.touch_radar_id, radar.then_some(1));
+                assert_eq!(c.touch_box_id, (!radar).then_some(1));
+
+                TEST_LINK_STATE.set(LinkState::Closed("test".into()));
+                assert!(c.background_pump(start + 10));
+                assert_eq!(c.shell.screen, Screen::Multiplayer);
+                TEST_LINK_STATE.set(LinkState::Open);
+                c.set_insets(SafeArea::ZERO, 0);
+                let _ = c.frame();
+                c.scroll_screen(c.scroll_metrics.max_scroll());
+                let _ = c.frame();
+                assert!(c.session.is_none() && c.keyboard.is_none());
+                let button = c.net_targets.rect_of(&NetHit::Reconnect).unwrap();
+                let at = c.ui_scale().rect(button).centre();
+                c.touch(Phase::Start, 3, at, start + 20, mods);
+                c.touch(Phase::End, 3, at, start + 30, mods);
+                assert_eq!(take_relay_packet(), None);
+                let blur = start + 30 + touch::MOUSE_QUIET_MS;
+                assert!(c.mouse_quiet(blur));
+
+                let mut last_touch = blur;
+                for (focused, now) in [(false, blur), (true, blur + 10)] {
+                    c.sync_clock(now);
+                    c.focus(focused);
+                    if release_focused == Some(focused) {
+                        last_touch = now + 5;
+                        c.touch(Phase::End, 1, at, last_touch, mods);
+                    }
+                    assert_eq!(take_relay_packet(), None);
+                }
+                let ready = last_touch + touch::MOUSE_QUIET_MS;
+                assert!(c.mouse_quiet(ready - 1));
+                c.sync_clock(ready);
+                assert!(!c.mouse_quiet(ready));
+                c.touch(Phase::Start, 2, at, ready, mods);
+                assert_eq!(take_relay_packet(), None);
+                c.touch(Phase::End, 2, at, ready + 10, mods);
+                assert!(matches!(take_relay_packet(), Some(ToRelay::Rejoin { .. })));
+                c.touch(Phase::End, 2, at, ready + 11, mods);
+                assert_eq!(take_relay_packet(), None);
+            }
+        }
+    }
+
+    fn menu_settings_button() -> (Client, Point) {
+        let c = access_tests::client((393, 852), 100);
+        let settings = c.menu_targets.rect_of(&MenuHit::Settings).unwrap();
+        let at = c.ui_scale().rect(settings).centre();
+        (c, at)
+    }
+
+    // nocite: a captured release may arrive on either side of refocus.
+    #[test]
+    fn menu_blur_drops_late_touch_and_mouse_releases() {
+        use touch::Phase;
+        let mods = Modifiers::default();
+        for touch in [true, false] {
+            for release_focused in [false, true] {
+                let (mut c, at) = menu_settings_button();
+                if touch {
+                    c.touch(Phase::Start, 1, at, 0, mods);
+                } else {
+                    c.pointer_down(Button::Left, at);
+                }
+                c.sync_clock(100);
+                c.focus(false);
+                if release_focused {
+                    c.focus(true);
+                }
+                if touch {
+                    c.touch(Phase::End, 1, at, 150, mods);
+                } else {
+                    c.pointer_up(Button::Left, at, mods);
+                }
+                c.focus(true);
+                assert_eq!(
+                    c.shell.screen,
+                    Screen::Menu,
+                    "touch={touch} release_focused={release_focused}"
+                );
+            }
+        }
+    }
+
+    // nocite: an application blur can cost the menu its touch release.
+    #[test]
+    fn menu_blur_without_release_allows_a_fresh_touch_or_mouse_click() {
+        use touch::Phase;
+        let mods = Modifiers::default();
+        for touch in [true, false] {
+            let (mut c, at) = menu_settings_button();
+            c.touch(Phase::Start, 1, at, 0, mods);
+            c.sync_clock(100);
+            c.focus(false);
+            c.sync_clock(200);
+            c.focus(true);
+            assert_eq!(c.shell.screen, Screen::Menu);
+            if touch {
+                c.touch(Phase::Start, 2, at, 210, mods);
+                c.touch(Phase::End, 2, at, 220, mods);
+            } else {
+                let ready = 100 + touch::MOUSE_QUIET_MS;
+                assert!(c.mouse_quiet(ready - 1));
+                c.sync_clock(ready);
+                assert!(!c.mouse_quiet(ready));
+                access_tests::click_at(&mut c, at);
+            }
+            assert_eq!(c.shell.screen, Screen::Settings);
+        }
+    }
+
+    // nocite: room controls must not consume delayed button releases.
+    #[test]
+    fn room_blur_cancels_pending_click_without_silencing_the_mouse() {
+        use glasnost_net::lobby::ToRelay;
+        let mut c = room_with_chat();
+        let _ = c.frame();
+        let back = c.setup_targets.rect_of(&SetupHit::Back).unwrap();
+        let at = c.ui_scale().rect(back).centre();
+        assert!(matches!(take_relay_packet(), Some(ToRelay::Create { .. })));
+        c.pointer_down(Button::Left, at);
+        c.focus(false);
+        c.focus(true);
+        c.pointer_up(Button::Left, at, Modifiers::default());
+        assert_eq!(c.shell.screen, Screen::Room);
+        assert_eq!(take_relay_packet(), None);
+        assert!(!c.mouse_quiet(c.clock));
+        access_tests::click_at(&mut c, at);
+        assert_eq!(c.shell.screen, Screen::Multiplayer);
+        assert_eq!(take_relay_packet(), Some(ToRelay::Leave));
+    }
+
+    // nocite: a game chat line expires on the device's displayed clock.
+    #[test]
+    fn snapshots_leave_chat_expiry_due_until_a_device_frame() {
+        for now in [11_000, 11_250] {
+            let mut c = room_with_chat();
+            c.session = started_client(4).session;
+            c.session.as_mut().unwrap().paused = true;
+            c.shell.screen = Screen::Game;
+            c.update(1_250);
+            assert!(c.frame().0.texts().contains(&"One: hi"));
+            c.sync_clock(10_999);
+            let _ = c.frame_rgba();
+            assert!(!c.redraw_due(10_999));
+            assert!(!c.background_pump(10_999));
+            c.sync_clock(now);
+            assert!(c.redraw_due(now));
+            let _ = c.frame_rgba();
+            let _ = c.frame_rgba();
+            assert_eq!(c.network_view.as_ref().unwrap().chat_expiry, Some(11_000));
+            assert!(c.redraw_due(now));
+            assert!(c.background_pump(now));
+            assert!(!c.frame().0.texts().contains(&"One: hi"));
+            assert!(!c.redraw_due(now));
+            assert!(!c.background_pump(now + 50));
+        }
+    }
+
+    // nocite: our own multiplayer relay connection status and background network pump
+    #[test]
+    fn connecting_to_open_link_triggers_redraw_without_room_response() {
+        TEST_LINK_STATE.with(|s| *s.borrow_mut() = crate::game::link::LinkState::Connecting);
+        let mut c = hosting_client();
+        c.update(1_000);
+        let (list_connecting, _) = c.frame();
+        assert!(
+            list_connecting
+                .texts()
+                .iter()
+                .any(|t| t.contains("Connecting to the relay")),
+            "expected connecting status on frame"
+        );
+
+        // Still connecting: background_pump requests no redundant redraw.
+        assert!(!c.background_pump(1_050));
+
+        // Link completes handshake without a room response yet: must request redraw.
+        TEST_LINK_STATE.with(|s| *s.borrow_mut() = crate::game::link::LinkState::Open);
+        let _ = c.frame_rgba();
+        assert!(c.background_pump(1_100));
+        let (list_waiting, _) = c.frame();
+        assert!(
+            list_waiting
+                .texts()
+                .iter()
+                .any(|t| t.contains("Waiting for the relay")),
+            "expected waiting status after link opens"
+        );
+
+        // Once drawn, staying open with no messages requests no redundant redraw.
+        assert!(!c.background_pump(1_150));
+    }
+}

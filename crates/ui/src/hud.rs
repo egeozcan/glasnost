@@ -3,8 +3,10 @@
 //! icons of the shown tab.
 
 use glasnost_sim::econ::TypeRef;
-use glasnost_sim::econ::production;
+use glasnost_sim::econ::production::{self, Hold, Line, LineKind};
 use glasnost_sim::econ::sidebar;
+use glasnost_sim::econ::tech;
+use glasnost_sim::rules::Kind;
 use glasnost_sim::world::{HouseId, World};
 
 use crate::draw::{DrawList, colour};
@@ -530,6 +532,244 @@ pub fn tabs(w: &World, house: HouseId) -> [TabView; TABS] {
     tab_views(w, house, &all_entries(w, house))
 }
 
+// spec: S-0404 claim 1 (six independent production lines per house)
+fn line_slot(k: LineKind) -> usize {
+    match k {
+        LineKind::Infantry => 0,
+        LineKind::Ground => 1,
+        LineKind::Naval => 2,
+        LineKind::Aircraft => 3,
+        LineKind::Building => 4,
+        LineKind::Defence => 5,
+    }
+}
+
+// spec: S-0404 Terms (naval factory for naval vehicles, non-naval for every other producible kind)
+fn factory_slot(kind: Kind, naval: bool) -> Option<usize> {
+    match (kind, naval) {
+        (Kind::Infantry, false) => Some(0),
+        (Kind::Vehicle, false) => Some(1),
+        (Kind::Vehicle, true) => Some(2),
+        (Kind::Aircraft, false) => Some(3),
+        (Kind::Building, false) => Some(4),
+        _ => None,
+    }
+}
+
+/// Per-house production & factory summary computed in at most one pass
+/// over `w.objects` and `w.econ.lines` so [`model`] evaluates S-0411 claim 3
+/// darkening, S-0411 claim 8 icon states, and S-0411 claim 7 queue counts
+/// without scanning all world objects for every cameo.
+struct HouseSidebarSummary<'a> {
+    w: &'a World,
+    house: HouseId,
+    /// First matching production line of `house` per [`LineKind`] slot
+    /// (S-0404 claim 1).
+    lines: [Option<&'a Line>; 6], // spec: S-0404 claim 1 (six line kinds)
+    /// Union of owner country indices for switched-on active factories of
+    /// `house`, bucketed by [`factory_slot`], sorted & deduped
+    /// (S-0404 Terms, S-0407 claim 11).
+    factory_owners: [Vec<u32>; 5], // spec: S-0404 Terms (five factory-kind/naval buckets)
+    /// Owned counts for finite positive-limit types whose lines do not
+    /// decide darkening, sorted by `TypeRef` (S-0407 Terms, claim 9).
+    owned_counts: Vec<(TypeRef, i32)>,
+    /// All types currently in production on any line of `house`
+    /// (S-0407 claim 9, F2).
+    in_production: Vec<TypeRef>,
+}
+
+impl<'a> HouseSidebarSummary<'a> {
+    fn new(w: &'a World, house: HouseId, shown: &[Entry]) -> Self {
+        let mut lines: [Option<&'a Line>; 6] = [None; 6];
+        let mut in_production = Vec::new();
+        for l in &w.econ.lines.lines {
+            if l.house != house {
+                continue;
+            }
+            let slot = line_slot(l.kind);
+            if lines[slot].is_none() {
+                lines[slot] = Some(l);
+            }
+            if let Some(item) = &l.item {
+                in_production.push(item.t);
+            }
+        }
+
+        let mut summary = Self {
+            w,
+            house,
+            lines,
+            factory_owners: Default::default(),
+            owned_counts: Vec::new(),
+            in_production,
+        };
+        // A busy building or defence line settles the entire strip.
+        // A mixed strip needs only the unresolved types' factory kinds.
+        let mut needed = [false; 5];
+        for &e in shown {
+            let Entry::Type(t) = e else { continue };
+            if summary.line_darkened(t).is_some() {
+                continue;
+            }
+            let Some(slot) = summary.item_factory_slot(t) else {
+                continue;
+            };
+            needed[slot] = true;
+            // spec: S-0407 Terms, claim 9 & F2 (owned count applies to finite L > 0; dont_score and insignificant types are never counted)
+            if let Some(f) = w.rules().econ.tech.of(t)
+                && f.limit > 0
+                && f.limit < i32::MAX
+                && !f.dont_score
+                && !f.insignificant
+            {
+                summary.owned_counts.push((t, 0));
+            }
+        }
+        if needed.contains(&true) {
+            summary.collect_objects(needed);
+        }
+        summary
+    }
+
+    fn collect_objects(&mut self, needed: [bool; 5]) {
+        let owned_counts = &mut self.owned_counts;
+        owned_counts.sort_unstable_by_key(|&(t, _)| t);
+        owned_counts.dedup_by_key(|x| x.0);
+
+        let r = self.w.rules();
+        let need_counts = !owned_counts.is_empty();
+        for o in self.w.objects.values() {
+            if o.owner != Some(self.house) {
+                continue;
+            }
+            // spec: S-0407 Terms (owned count: objects of the house, on the map or not)
+            if need_counts {
+                let t = TypeRef {
+                    kind: o.kind,
+                    index: o.type_index,
+                };
+                if let Ok(idx) = owned_counts.binary_search_by_key(&t, |&(k, _)| k) {
+                    owned_counts[idx].1 += 1;
+                }
+            }
+            // spec: S-0411 claim 3, S-0404 Terms, S-0407 Terms (switched-on factory on the map, neither being sold nor queued to be sold)
+            if o.kind == Kind::Building
+                && o.on_map
+                && !o.econ.building.switched_off
+                && !tech::being_sold(o)
+                && !tech::queued_to_be_sold(o)
+                && let Some(br) = r.buildings.get(o.type_index as usize)
+                && let Some(fk) = br.factory
+                && let Some(slot) = factory_slot(fk.kind(), br.naval)
+                && needed[slot]
+                && let Some(bt) = r.econ.tech.buildings.get(o.type_index as usize)
+            {
+                self.factory_owners[slot].extend_from_slice(&bt.owners);
+            }
+        }
+        for owners in &mut self.factory_owners {
+            owners.sort_unstable();
+            owners.dedup();
+        }
+    }
+
+    fn line_of(&self, t: TypeRef) -> Option<&'a Line> {
+        let k = production::line_kind(self.w, t)?;
+        self.lines[line_slot(k)]
+    }
+
+    // spec: S-0404 Terms (naval factory for a naval vehicle, non-naval for every other item)
+    fn item_factory_slot(&self, t: TypeRef) -> Option<usize> {
+        factory_slot(
+            t.kind,
+            t.kind == Kind::Vehicle && production::naval(self.w, t),
+        )
+    }
+
+    // spec: S-0411 claim 3. An item's own icon stays lit. A busy building
+    // or defence line darkens its other icons. The remaining icons need
+    // factory and build-limit checks.
+    fn line_darkened(&self, t: TypeRef) -> Option<bool> {
+        let line = self.line_of(t)?;
+        if line.item.as_ref()?.t == t {
+            Some(false)
+        } else if matches!(line.kind, LineKind::Building | LineKind::Defence) {
+            Some(true)
+        } else {
+            None
+        }
+    }
+
+    /// Single-pass equivalent of [`sidebar::icon_state`] (S-0411 claim 8).
+    fn icon_state(&self, t: TypeRef) -> Option<sidebar::IconState> {
+        // spec: S-0411 Terms & claim 8 (state display of the icon whose line's item is of its type)
+        let i = self.line_of(t)?.item.as_ref().filter(|i| i.t == t)?;
+        Some(sidebar::IconState {
+            // spec: S-0411 Formulas (clock stage = progress + 1)
+            stage: i.progress + 1,
+            // spec: S-0411 claim 8 (ready while done; on hold while held and not done)
+            ready: i.done(),
+            on_hold: i.hold != Hold::None && !i.done(),
+        })
+    }
+
+    /// Single-pass equivalent of [`sidebar::queue_count`] (S-0411 claim 7).
+    fn queue_count(&self, t: TypeRef) -> Option<i32> {
+        let l = self.line_of(t)?;
+        let q = l.queue.iter().filter(|&&x| x == t).count() as i32;
+        // spec: S-0411 claim 7 & Formulas (shown count = q + i, shown exactly when q >= 1)
+        (q >= 1).then(|| q + i32::from(l.item.as_ref().is_some_and(|i| i.t == t)))
+    }
+
+    /// Single-pass equivalent of [`sidebar::darkened`] (S-0411 claim 3).
+    fn darkened(&self, t: TypeRef) -> bool {
+        if let Some(darkened) = self.line_darkened(t) {
+            return darkened;
+        }
+        let r = self.w.rules();
+        let Some(f) = r.econ.tech.of(t) else {
+            return true;
+        };
+        // spec: S-0411 claim 3, S-0404 Terms, S-0407 claim 9 & F2 (build-limit answer with production exception)
+        let l = f.limit;
+        let allowed = if l == i32::MAX {
+            // spec: S-0407 Import mapping (BuildLimit absent: 2³¹ − 1) and F2 (O < L: allowed)
+            true
+        } else if l > 0 {
+            // spec: S-0407 Terms (dont_score and insignificant types are never counted)
+            let owned = if f.dont_score || f.insignificant {
+                0
+            } else {
+                self.owned_counts
+                    .binary_search_by_key(&t, |&(k, _)| k)
+                    .map_or(0, |idx| self.owned_counts[idx].1)
+            };
+            if owned < l {
+                true
+            } else {
+                let in_prod = self.in_production.contains(&t);
+                // spec: S-0407 claim 9 & F2 (quirks.infantry_limit_exception_exact)
+                let exact = t.kind == Kind::Infantry && r.quirks.infantry_limit_exception_exact;
+                in_prod && (owned == l || !exact)
+            }
+        } else {
+            // spec: S-0407 claim 9 & F2 (L <= 0: refused when L == i32::MIN or ever_built >= -L)
+            l != i32::MIN && tech::ever_built(self.w, self.house, t) < -l
+        };
+        if !allowed {
+            return true;
+        }
+        let Some(slot) = self.item_factory_slot(t) else {
+            return true;
+        };
+        let owners = &self.factory_owners[slot];
+        // spec: S-0411 claim 3, S-0404 Terms and S-0407 claim 11 (switched-on factory and item owner countries intersect)
+        let switched_on =
+            !owners.is_empty() && f.owners.iter().any(|c| owners.binary_search(c).is_ok());
+        !switched_on
+    }
+}
+
 /// Reads the sidebar of `house` from the world. `credits` is the counter's
 /// shown value (S-0416); `name` and `art` give each type's name and icon.
 pub fn model(
@@ -559,23 +799,22 @@ pub fn model(
     use glasnost_sim::superweapons::charge::{self, Label};
     m.tabs = tab_views(w, house, &all);
     let types = &w.rules().superweapons.types;
-    m.cameos = all
-        .into_iter()
-        .nth(m.shown)
-        .unwrap_or_default()
+    let shown_entries = all.into_iter().nth(m.shown).unwrap_or_default();
+    let summary = HouseSidebarSummary::new(w, house, &shown_entries);
+    m.cameos = shown_entries
         .into_iter()
         .map(|e| match e {
             Entry::Type(t) => {
-                let state = sidebar::icon_state(w, house, t);
+                let state = summary.icon_state(t);
                 CameoView {
                     entry: e,
                     name: name(t),
                     price: production::price(w, house, t),
-                    darkened: sidebar::darkened(w, house, t),
+                    darkened: summary.darkened(t),
                     stage: state.map(|s| s.stage),
                     ready: state.is_some_and(|s| s.ready),
                     on_hold: state.is_some_and(|s| s.on_hold),
-                    queued: sidebar::queue_count(w, house, t),
+                    queued: summary.queue_count(t),
                     art: art(e),
                     charge: None,
                     state: None,
@@ -2371,19 +2610,8 @@ fn cameo(d: &mut DrawList, r: Rect, c: &CameoView, hot: bool, hold_pct: Option<u
         None => {
             // Our placeholder: the type's name on a hatched card, a diagonal
             // line through every pixel whose x + y from the top left corner
-            // is a multiple of 6.
-            for k in (0..r.w + r.h).step_by(6) {
-                // design: render (#522): each line cut to the card, so none
-                // reaches the battlefield or a neighbouring cameo. Pixel i
-                // up the line is (r.x + k − r.h + 1 + i, r.bottom() − 1 − i).
-                let first = (r.h - 1 - k).max(0);
-                let last = (r.h - 1).min(r.w + r.h - 2 - k);
-                if first > last {
-                    continue;
-                }
-                let at = |i: i32| (r.x + k - r.h + 1 + i, r.bottom() - 1 - i);
-                d.line(at(first), at(last), colour::PANEL);
-            }
+            // is a multiple of 6, clipped strictly to the card (design: render (#522)).
+            d.hatch(r, 6, 0, colour::PANEL);
             d.text_centred(Rect::new(r.x, r.y + 4, r.w, 12), &c.name, colour::TEXT);
             if matches!(c.entry, Entry::Type(_)) {
                 d.text_centred(
@@ -3418,16 +3646,24 @@ mod tests {
             cameo(&mut d, r, &cameo_view(1), false, None);
             let mut drawn = std::collections::BTreeSet::new();
             for p in &d.prims {
-                let Prim::Line { from, to, .. } = *p else {
+                let Prim::Hatch {
+                    rect,
+                    step,
+                    phase,
+                    rgba,
+                } = *p
+                else {
                     continue;
                 };
-                let n = (to.0 - from.0).abs();
-                assert_eq!(n, (to.1 - from.1).abs(), "a diagonal");
-                let (sx, sy) = ((to.0 - from.0).signum(), (to.1 - from.1).signum());
-                for i in 0..=n {
-                    let (x, y) = (from.0 + sx * i, from.1 + sy * i);
-                    assert!(r.contains(Point::new(x, y)), "{r:?}: ({x}, {y}) outside");
-                    drawn.insert((x, y));
+                assert_eq!(rgba, colour::PANEL);
+                assert!(step > 0);
+                for y in rect.y..rect.bottom() {
+                    for x in rect.x..rect.right() {
+                        assert!(r.contains(Point::new(x, y)), "{r:?}: ({x}, {y}) outside");
+                        if (x - rect.x + y - rect.y).rem_euclid(step) == phase {
+                            drawn.insert((x, y));
+                        }
+                    }
                 }
             }
             let want: std::collections::BTreeSet<(i32, i32)> = (r.y..r.bottom())
@@ -3435,6 +3671,310 @@ mod tests {
                 .filter(|&(x, y)| (x - r.x + y - r.y) % 6 == 0)
                 .collect();
             assert_eq!(drawn, want, "{r:?}: the hatching inside");
+        }
+    }
+
+    fn sidebar_rules() -> glasnost_rules::schema::Ruleset {
+        use glasnost_rules::sim::{BuildingType, UnitType};
+        use glasnost_sim::testkit;
+
+        let mut rs = testkit::ruleset();
+        rs.registries.insert(
+            "buildings".into(),
+            vec![
+                "YARD".into(),
+                "WFAC".into(),
+                "NAVY".into(),
+                "BARR".into(),
+                "BLD1".into(),
+                "BLD2".into(),
+                "DEF1".into(),
+                "LIMN".into(),
+            ],
+        );
+        rs.registries.insert(
+            "vehicles".into(),
+            vec!["TANK".into(), "SHIP".into(), "HERO".into(), "FREE".into()],
+        );
+        rs.registries
+            .insert("infantry".into(), vec!["INF1".into(), "INF2".into()]);
+        let mk_b =
+            |factory: Option<&str>, naval: bool, def: bool, owners: &[&str], limit: Option<i32>| {
+                let mut b = BuildingType {
+                    strength: Some(500),
+                    foundation: Some([1, 1]),
+                    owner: Some(owners.iter().map(|s| (*s).into()).collect()),
+                    factory: factory.map(str::to_owned),
+                    naval: Some(naval),
+                    defense: Some(def),
+                    tech_level: Some(1),
+                    cost: Some(100),
+                    ..Default::default()
+                };
+                b.econ.build_limit = limit;
+                b
+            };
+        rs.sim.buildings.insert(
+            "YARD".into(),
+            mk_b(Some("building"), false, false, &["Alphaland"], None),
+        );
+        rs.sim.buildings.insert(
+            "WFAC".into(),
+            mk_b(Some("vehicle"), false, false, &["Alphaland"], None),
+        );
+        rs.sim.buildings.insert(
+            "NAVY".into(),
+            mk_b(Some("vehicle"), true, false, &["Alphaland"], None),
+        );
+        rs.sim.buildings.insert(
+            "BARR".into(),
+            mk_b(Some("infantry"), false, false, &["Alphaland"], None),
+        );
+        rs.sim.buildings.insert(
+            "BLD1".into(),
+            mk_b(None, false, false, &["Alphaland"], None),
+        );
+        rs.sim
+            .buildings
+            .insert("BLD2".into(), mk_b(None, false, false, &["Betaland"], None));
+        rs.sim
+            .buildings
+            .insert("DEF1".into(), mk_b(None, false, true, &["Alphaland"], None));
+        rs.sim.buildings.insert(
+            "LIMN".into(),
+            mk_b(None, false, false, &["Alphaland"], Some(-1)),
+        );
+
+        let mk_u =
+            |naval: bool, owners: &[&str], limit: Option<i32>, dont_score: bool, insig: bool| {
+                let mut u = UnitType {
+                    strength: Some(200),
+                    owner: Some(owners.iter().map(|s| (*s).into()).collect()),
+                    tech_level: Some(1),
+                    cost: Some(100),
+                    ..Default::default()
+                };
+                u.combat.naval = Some(naval);
+                u.combat.dont_score = Some(dont_score);
+                u.combat.insignificant = Some(insig);
+                u.econ.build_limit = limit;
+                u
+            };
+        rs.sim.vehicles.insert(
+            "TANK".into(),
+            mk_u(false, &["Alphaland"], None, false, false),
+        );
+        rs.sim.vehicles.insert(
+            "SHIP".into(),
+            mk_u(true, &["Alphaland"], None, false, false),
+        );
+        rs.sim.vehicles.insert(
+            "HERO".into(),
+            mk_u(false, &["Alphaland"], Some(1), false, false),
+        );
+        rs.sim.vehicles.insert(
+            "FREE".into(),
+            mk_u(false, &["Alphaland"], Some(1), true, true),
+        );
+        rs.sim.infantry.insert(
+            "INF1".into(),
+            mk_u(false, &["Alphaland"], Some(1), false, false),
+        );
+        rs.sim.infantry.insert(
+            "INF2".into(),
+            mk_u(false, &["Betaland"], None, false, false),
+        );
+        rs
+    }
+
+    // spec: S-0411 claims 3 and 8. The busy line determines every
+    // building or defence icon, even when the item is on hold.
+    #[test]
+    fn busy_sidebar_strip_skips_factory_owners_and_counts() {
+        use glasnost_sim::testkit;
+
+        for defence in [false, true] {
+            let mut rs = sidebar_rules();
+            for name in ["BLD1", "BLD2"] {
+                let b = rs.sim.buildings.get_mut(name).unwrap();
+                b.defense = Some(defence);
+                b.owner = Some(vec!["Alphaland".into()]);
+                b.econ.build_limit = Some(1);
+            }
+            let mut w = testkit::game_with(&rs, 24, 2);
+            let h = HouseId(0);
+            testkit::spawn(&mut w, Kind::Building, "YARD", 0, testkit::mid(24, 0, 0), 0);
+            let [item, other] = ["BLD1", "BLD2"].map(|name| TypeRef {
+                kind: Kind::Building,
+                index: w.rules().index_of(Kind::Building, name).unwrap(),
+            });
+            assert!(!sidebar::darkened(&w, h, other));
+            production::build(&mut w, h, item);
+            production::hold(&mut w, h, item);
+            let s = HouseSidebarSummary::new(&w, h, &[Entry::Type(item), Entry::Type(other)]);
+            assert!(s.icon_state(item).unwrap().on_hold);
+            assert!(!s.darkened(item));
+            assert!(s.darkened(other));
+            assert!(s.owned_counts.is_empty());
+            assert!(s.factory_owners.iter().all(Vec::is_empty));
+        }
+    }
+
+    // spec: S-0411 claims 1, 3, 7 and 8, S-0407 claims 9 and 11.
+    // A ground item keeps its stage and queue while the naval icon
+    // still depends on both a factory and a finite limit.
+    #[test]
+    fn mixed_sidebar_strip_checks_only_unresolved_types() {
+        use glasnost_sim::testkit;
+
+        let mut rs = sidebar_rules();
+        rs.sim.vehicles.get_mut("TANK").unwrap().econ.build_limit = Some(3);
+        rs.sim.vehicles.get_mut("SHIP").unwrap().econ.build_limit = Some(1);
+        let mut w = testkit::game_with(&rs, 24, 2);
+        let h = HouseId(0);
+        testkit::spawn(&mut w, Kind::Building, "WFAC", 0, testkit::mid(24, 0, 0), 0);
+        let [tank, ship] = ["TANK", "SHIP"].map(|name| TypeRef {
+            kind: Kind::Vehicle,
+            index: w.rules().index_of(Kind::Vehicle, name).unwrap(),
+        });
+        production::build(&mut w, h, tank);
+        production::build(&mut w, h, tank);
+        let check = |w: &World, count, darkened| {
+            let s = HouseSidebarSummary::new(w, h, &[Entry::Type(tank), Entry::Type(ship)]);
+            assert_eq!(s.icon_state(tank).unwrap().stage, 1);
+            assert_eq!(s.queue_count(tank), Some(2));
+            assert!(!s.darkened(tank));
+            assert_eq!(s.darkened(ship), darkened);
+            assert_eq!(s.owned_counts, [(ship, count)]);
+            assert!(s.factory_owners[factory_slot(Kind::Vehicle, false).unwrap()].is_empty());
+        };
+        check(&w, 0, true);
+        testkit::spawn(&mut w, Kind::Building, "NAVY", 0, testkit::mid(24, 2, 0), 0);
+        check(&w, 0, false);
+        testkit::spawn(&mut w, Kind::Vehicle, "SHIP", 0, testkit::mid(24, 4, 0), 0);
+        check(&w, 1, true);
+
+        // Even with a synthetic duplicate, use the same first matching
+        // line as production::line_of for the item, queue and darkening.
+        let mut later = production::line_of(&w, h, tank).unwrap().clone();
+        later.item = None;
+        w.econ.lines.lines.push(later);
+        check(&w, 1, true);
+    }
+
+    // spec: S-0411 claims 3, 7 and 8 (darkening, queue counts, icon state), S-0404 Terms and
+    // claim 1 (production lines and factory could-make rules), S-0407 Terms, claims 9 and 11
+    // and F2 (build limits, production exception, dont_score/insignificant exclusion, owner
+    // countries)
+    #[test]
+    fn single_pass_darkened_matches_sidebar_darkened() {
+        use glasnost_sim::econ::production::{Item, Line};
+        use glasnost_sim::rules::Behaviour;
+        use glasnost_sim::testkit;
+
+        let mut rs = sidebar_rules();
+        // spec: S-0407 claim 9 & F2 (quirks.infantry_limit_exception_exact)
+        for exact in [true, false] {
+            rs.globals.quirks.infantry_limit_exception_exact = exact;
+            let mut w = testkit::game_with(&rs, 24, 2);
+            let h = HouseId(0);
+            let yard = testkit::spawn(&mut w, Kind::Building, "YARD", 0, testkit::mid(24, 0, 0), 0);
+            let wfac = testkit::spawn(&mut w, Kind::Building, "WFAC", 0, testkit::mid(24, 2, 0), 0);
+            let navy = testkit::spawn(&mut w, Kind::Building, "NAVY", 0, testkit::mid(24, 4, 0), 0);
+            let barr = testkit::spawn(&mut w, Kind::Building, "BARR", 0, testkit::mid(24, 6, 0), 0);
+            let _hero = testkit::spawn(&mut w, Kind::Vehicle, "HERO", 0, testkit::mid(24, 0, 2), 0);
+            let _free = testkit::spawn(&mut w, Kind::Vehicle, "FREE", 0, testkit::mid(24, 1, 2), 0);
+            let inf_obj =
+                testkit::spawn(&mut w, Kind::Infantry, "INF1", 0, testkit::mid(24, 2, 2), 0);
+            let _inf_obj2 =
+                testkit::spawn(&mut w, Kind::Infantry, "INF1", 0, testkit::mid(24, 3, 2), 0);
+
+            let all_types: Vec<TypeRef> = w.rules().econ.tech.all_types();
+            let entries: Vec<Entry> = all_types.iter().copied().map(Entry::Type).collect();
+
+            let check_all = |w: &World, label: &str| {
+                let s = HouseSidebarSummary::new(w, h, &entries);
+                for &t in &all_types {
+                    // spec: S-0411 claim 8 & Formulas (icon state: clock stage, ready, on hold)
+                    let st = s.icon_state(t);
+                    assert_eq!(st, sidebar::icon_state(w, h, t), "{label} icon_state {t:?}");
+                    // spec: S-0411 claim 7 & Formulas (queue count = q + i when q >= 1)
+                    assert_eq!(
+                        s.queue_count(t),
+                        sidebar::queue_count(w, h, t),
+                        "{label} queue {t:?}"
+                    );
+                    // spec: S-0411 claim 3 (darkening matches sidebar::darkened)
+                    assert_eq!(
+                        s.darkened(t),
+                        sidebar::darkened(w, h, t),
+                        "{label} darkened {t:?}"
+                    );
+                }
+            };
+
+            check_all(&w, "baseline");
+
+            // spec: S-0411 claim 3, S-0404 Terms, S-0407 Terms (switched-off, being-sold, and queued-to-be-sold factories do not satisfy darkening's switched-on factory check)
+            w.obj_mut(wfac).unwrap().econ.building.switched_off = true;
+            w.obj_mut(navy).unwrap().beh.current = Some(Behaviour::Selling);
+            w.obj_mut(barr).unwrap().beh.queued = Some(Behaviour::Selling);
+            check_all(&w, "disabled factories");
+
+            // spec: S-0411 claims 3, 7 and 8, S-0404 claim 1, S-0407 claim 9 & F2 (busy building line darkening, queue counts, held icon state, negative build limit via ever_built, and infantry production exception)
+            w.obj_mut(wfac).unwrap().econ.building.switched_off = false;
+            w.obj_mut(navy).unwrap().beh.current = None;
+            w.obj_mut(barr).unwrap().beh.queued = None;
+            let bld1 = TypeRef {
+                kind: Kind::Building,
+                index: 4,
+            };
+            let inf1 = TypeRef {
+                kind: Kind::Infantry,
+                index: 0,
+            };
+            let limn = TypeRef {
+                kind: Kind::Building,
+                index: 7,
+            };
+            w.houses[0].econ.tech.ever_built.insert(limn, 1);
+            w.econ.lines.lines.push(Line {
+                house: h,
+                kind: LineKind::Building,
+                item: Some(Item {
+                    t: bld1,
+                    object: yard,
+                    progress: 10,
+                    owed: 0,
+                    start_price: 100,
+                    period: 5,
+                    due: 10,
+                    hold: Hold::None,
+                    waiting: false,
+                    remaining: 0,
+                    done_tick: None,
+                }),
+                queue: vec![bld1],
+            });
+            w.econ.lines.lines.push(Line {
+                house: h,
+                kind: LineKind::Infantry,
+                item: Some(Item {
+                    t: inf1,
+                    object: inf_obj,
+                    progress: 20,
+                    owed: 0,
+                    start_price: 100,
+                    period: 5,
+                    due: 10,
+                    hold: Hold::Player,
+                    waiting: false,
+                    remaining: 0,
+                    done_tick: None,
+                }),
+                queue: vec![inf1, inf1],
+            });
+            check_all(&w, "active lines + negative limit");
         }
     }
 

@@ -299,7 +299,10 @@ impl Touches {
         if self.starts_gesture(id) {
             self.contacts.clear();
         } else {
-            self.contacts.retain(|c| c.id != id);
+            // Spent gestures only need live IDs. A two-finger tap still
+            // needs both start positions after the first finger lifts.
+            self.contacts
+                .retain(|c| c.id != id && (self.mode != Mode::Spent || c.down));
         }
         self.contacts.push(Contact {
             id,
@@ -516,6 +519,52 @@ impl Carry {
         self.rest = (rest(x), rest(y));
         (whole(x) as i32, whole(y) as i32)
     }
+}
+
+#[test]
+fn spent_gesture_bounds_contact_history_until_the_last_release() {
+    let p = Point::new(10, 20);
+    let mut now = 0;
+    let mut event = |t: &mut Touches, phase, id| {
+        now += 1;
+        t.event(phase, id, p, now, Region::Other, 1)
+    };
+    for (first, last) in [(1, 2), (2, 1)] {
+        let mut t = Touches::new();
+        event(&mut t, Phase::Start, 1);
+        t.discard_gesture();
+        let mut peak = 0;
+        for id in 2..=4097 {
+            event(&mut t, Phase::Start, id);
+            peak = peak.max(t.contacts.len());
+            assert_eq!(event(&mut t, Phase::End, id), None);
+        }
+        assert_eq!(peak, 2);
+
+        // Reuse a released ID, then repeat its Start without an intervening End.
+        event(&mut t, Phase::Start, 2);
+        event(&mut t, Phase::Start, 2);
+        assert_eq!(t.contacts.len(), 2);
+        assert_eq!(event(&mut t, Phase::End, first), None);
+        assert!(!t.starts_gesture(first));
+        assert!(t.starts_gesture(last));
+        assert!(t.mouse_quiet(i64::MAX));
+        assert_eq!(event(&mut t, Phase::End, last), None);
+        assert!(!t.active());
+        event(&mut t, Phase::Start, last);
+        assert_eq!(
+            event(&mut t, Phase::End, last),
+            Some(Gesture::Click(Button::Left, p))
+        );
+    }
+
+    let mut t = Touches::new();
+    event(&mut t, Phase::Start, 1);
+    t.discard_gesture();
+    event(&mut t, Phase::Start, 2);
+    assert_eq!(event(&mut t, Phase::Cancel, 2), None);
+    assert!(!t.active());
+    assert_eq!(event(&mut t, Phase::End, 1), None);
 }
 
 #[cfg(test)]

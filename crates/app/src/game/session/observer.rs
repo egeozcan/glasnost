@@ -1,13 +1,15 @@
 //! design: watch mode. The player being inspected is a camera subject,
 //! never a local player. This state belongs to this one client session.
 
+use std::cell::RefCell;
+
 use super::activity::{Activity, Cue};
 use super::{
-    DrawList, EdgeScroll, HouseId, HudHit, Modifiers, PauseHit, Point, Session, SimKind, TypeRef,
-    colour, live, project_lifted, victory,
+    DrawList, EdgeScroll, HouseId, HudHit, Modifiers, ObjectId, PauseHit, Point, Session, SimKind,
+    TypeRef, colour, project_lifted, victory,
 };
 use crate::mapview::watch::Sight;
-use glasnost_sim::world::{Pos, World};
+use glasnost_sim::world::{HouseRole, Pos, World};
 use glasnost_ui::watch::{self, Action, Vision};
 
 /// Opening Options can put Leave directly beneath a held finger.
@@ -17,13 +19,63 @@ pub(super) enum Press {
     Options(PauseHit),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct WatchCacheKey {
+    pub tick: i32,
+    pub ticks_run: i32,
+    pub house: Option<HouseId>,
+    pub vision: Vision,
+    pub sight_rev: u64,
+    pub world_rev: u64,
+    pub strings_rev: u64,
+    pub radar_present: bool,
+    pub marker: Option<Point>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct SelectedKey {
+    pub id: ObjectId,
+    pub visible: bool,
+    pub health: i32,
+    pub strength: i32,
+    pub owner: Option<HouseId>,
+    pub kind: SimKind,
+    pub type_index: u32,
+    pub strings_rev: u64,
+}
+
+pub(super) struct WatchCache {
+    pub key: WatchCacheKey,
+    pub selected_key: Option<SelectedKey>,
+    pub model: watch::WatchModel,
+}
+
+/// One active perspective per world revision. An immutable inspection or
+/// radar read can need this before the next frame installs it in Live.
+struct CachedSight {
+    world_rev: u64,
+    rev: u64,
+    sight: Sight,
+}
+
 #[derive(Default)]
 pub(super) struct Observer {
     pub house: Option<HouseId>,
     pub vision: Vision,
     pub following: bool,
     pub activity: Activity,
+    /// The snapshot installed in the live drawing.
     pub sight: Option<Sight>,
+    pub sight_rev: u64,
+    /// The local viewer installed in Live, including outside a profile.
+    live_local: Option<HouseId>,
+    /// Last world checked for a profile's eligibility. All vision has
+    /// no sight bitmap, but the watched player can still be defeated.
+    profile_world_rev: u64,
+    /// Outer None means no pending resource edit. Inner None means the
+    /// session had no Live before the edit.
+    pub(super) live_before_edit: Option<Option<u64>>,
+    sight_cache: RefCell<Option<CachedSight>>,
     // A defeat, resize or production update can replace a control before
     // the pointer comes up. A release must still be over the same action.
     pub pressed: Option<Press>,
@@ -31,7 +83,19 @@ pub(super) struct Observer {
     // Pressing a number with the pointer resting on the edge should
     // actually follow the player. A fresh pointer movement takes over.
     pub parked: Option<Point>,
-    page: usize,
+    pub(super) page: usize,
+    /// Cached simulation-derived watch model; cheap view fields (`zoom`,
+    /// `view_box`, `following`, `page`) refresh in O(1) between ticks.
+    pub(super) watch_cache: RefCell<Option<WatchCache>>,
+}
+
+impl Observer {
+    pub(super) fn new(live_local: Option<HouseId>) -> Self {
+        Self {
+            live_local,
+            ..Self::default()
+        }
+    }
 }
 
 fn home(w: &World, house: HouseId) -> Option<Pos> {
@@ -53,7 +117,14 @@ fn home(w: &World, house: HouseId) -> Option<Pos> {
 }
 
 fn active(w: &World, h: HouseId) -> bool {
-    watch::players(w).any(|p| p == h) && !victory::defeated(w, h)
+    // spec: S-0414 claims 5 and 7. Check the same player slot as
+    // watch::players without scanning the roster on each world edit.
+    w.houses.get(usize::from(h.0)).is_some_and(|p| {
+        p.role == HouseRole::Player
+            && !p.removed
+            && !p.econ.setup.observer
+            && !p.econ.result.defeated
+    })
 }
 
 impl Session {
@@ -187,37 +258,101 @@ impl Session {
         self.hover = None;
         self.hover_mark = None;
         self.lookup_image = None;
-        self.press_image = None;
         self.name_tip.off();
         self.forget_picks();
     }
 
     fn change_viewer(&mut self) {
-        self.draw_owed_frame();
         self.clear_inspection();
         self.refresh_sight();
-        self.with_live(|live, inputs, scene| live.redraw(inputs, scene));
+        self.redraw_watch();
         self.radar_changes += 1;
+    }
+
+    /// A public game edit can remove the subject before the next frame
+    /// closes its profile and clears the held controls.
+    pub(super) fn active_watch_house(&self) -> Option<HouseId> {
+        self.observer
+            .house
+            .filter(|&h| self.play.watching() && active(self.play.world(), h))
+    }
+
+    /// spec: S-0409 claims 2, 8 and 15. Active coverage is a bitmap of
+    /// applied sight and satellite coverage. Even within a tick, a world
+    /// edit can change it. Sight clones share the bitmap with Live.
+    pub(super) fn watch_sight(&self) -> (u64, Option<Sight>) {
+        let Some(house) = self
+            .active_watch_house()
+            .filter(|_| self.observer.vision != Vision::All)
+        else {
+            return (0, None);
+        };
+        let fog = self.observer.vision == Vision::Fog;
+        let world_rev = self.play.game.revision();
+        let mut slot = self.observer.sight_cache.borrow_mut();
+        if slot.as_ref().is_none_or(|s| {
+            s.world_rev != world_rev || s.sight.house != house || s.sight.fog() != fog
+        }) {
+            *slot = Some(CachedSight {
+                world_rev,
+                rev: super::next_stamp(),
+                sight: Sight::new(self.play.world(), house, fog),
+            });
+        }
+        let current = slot.as_ref().expect("watch sight populated");
+        (current.rev, Some(current.sight.clone()))
+    }
+
+    /// A frame or pick must use the same filtering for drawn bodies and
+    /// pointer candidates. A full redraw also settles a deferred frame.
+    pub(super) fn sync_watch_sight(&mut self) {
+        if self.refresh_viewer() {
+            self.redraw_watch();
+        }
+    }
+
+    /// Ticks and catch-up already redraw the scene. Install any changed
+    /// viewpoint first, without another draw or a second sight lookup.
+    pub(super) fn refresh_viewer(&mut self) -> bool {
+        let edit = self.observer.live_before_edit.take();
+        let replaced = edit
+            .is_some_and(|before| before != self.loaded.live.as_ref().map(super::Live::body_stamp));
+        let rev = self.play.game.revision();
+        let profile_changed = self.play.watching()
+            && self.observer.house.is_some()
+            && self.observer.profile_world_rev != rev
+            && (self.observer.vision != Vision::All || self.active_watch_house().is_none());
+        if replaced || self.observer.live_local != self.play.local || profile_changed {
+            self.refresh_sight();
+            return true;
+        }
+        self.observer.profile_world_rev = rev;
+        if edit.is_some() {
+            // set_viewer alone leaves the bodies and their stamp intact.
+            // Restore the viewer for future drawing without rebuilding
+            // the scene for unrelated edits such as a new string table.
+            self.install_viewer();
+        }
+        false
+    }
+
+    fn redraw_watch(&mut self) {
+        self.frame_owed = false;
+        self.with_live_redraw(|live, inputs, scene| live.redraw(inputs, scene));
     }
 
     /// Before another frame is drawn, including a tick with a deferred
     /// draw. Losing sight invalidates even a stationary pointer's marks.
     pub(super) fn refresh_sight(&mut self) {
-        if self
-            .observer
-            .house
-            .is_some_and(|h| !active(&self.play.game.world, h))
-        {
+        // A profile action can also force this installation before the
+        // next frame checks for a replacement.
+        self.observer.live_before_edit = None;
+        if self.play.watching() && self.observer.house != self.active_watch_house() {
             self.close_profile();
             self.clear_inspection();
         }
+        let (sight_rev, sight) = self.watch_sight();
         let w = &self.play.game.world;
-        let mode = self.observer.vision;
-        let sight = self
-            .observer
-            .house
-            .filter(|_| mode != Vision::All)
-            .map(|h| Sight::new(w, h, mode == Vision::Fog));
         if let Some(s) = &sight {
             self.play.selection.retain(|&id| s.inspect(w, id));
             if self
@@ -232,11 +367,26 @@ impl Session {
                 self.press_image = None;
             }
         }
-        if let Some(live) = &mut self.loaded.live {
-            live.set_watch_sight(sight.clone());
+        self.observer.live_local = self.play.local;
+        self.observer.profile_world_rev = self.play.game.revision();
+        self.observer.sight = sight;
+        self.observer.sight_rev = sight_rev;
+        self.install_viewer();
+        if let Some(live) = &mut self.resources.loaded.live {
             live.set_marks(&self.play.selection, self.hover_mark);
         }
-        self.observer.sight = sight;
+    }
+
+    fn install_viewer(&mut self) {
+        if let Some(live) = &mut self.resources.loaded.live {
+            if let Some(local) = self.play.local {
+                // spec: S-0513 claim 33. A public redraw can renew the
+                // body stamp without changing the source marker's viewer.
+                live.set_local_viewer(local);
+            } else {
+                live.set_watch_sight(self.observer.sight.clone());
+            }
+        }
     }
 
     fn follow_orders(&mut self) {
@@ -252,15 +402,15 @@ impl Session {
     }
 
     fn cue(&self) -> Option<Cue> {
-        self.observer.activity.current(self.observer.house?)
+        self.observer.activity.current(self.active_watch_house()?)
     }
 
     fn marker_position(&self) -> Option<Pos> {
         let c = self.cue()?;
         (c.cell_order
             || self
-                .observer
-                .sight
+                .watch_sight()
+                .1
                 .as_ref()
                 .is_none_or(|s| s.clear(self.play.world(), c.where_to.cell())))
         .then_some(c.where_to)
@@ -270,12 +420,14 @@ impl Session {
         if !self.observer.following {
             return;
         }
-        let Some(h) = self.observer.house else { return };
+        let Some(h) = self.active_watch_house() else {
+            return;
+        };
         let w = &self.play.game.world;
         let p = if let Some(c) = self.cue() {
             if self
-                .observer
-                .sight
+                .watch_sight()
+                .1
                 .as_ref()
                 .is_none_or(|s| s.clear(w, c.where_to.cell()))
             {
@@ -304,25 +456,23 @@ impl Session {
     }
 
     pub(super) fn watch_name(&self, t: TypeRef) -> String {
-        let raw = live::type_name(self.play.game.world.rules(), t.kind, t.index);
         // spec: S-0004 claim 17 (resolved type name where present)
-        let display = live::import_kind(t.kind)
-            .map(|k| self.display_name(k, &raw))
-            .unwrap_or_default();
-        if display.is_empty() {
-            raw
-        } else {
-            String::from_utf16_lossy(&display)
-        }
+        self.cached_watch_name_ready(t)
     }
 
-    pub(super) fn watch_profile(&self, units: Vec<(TypeRef, i32)>) -> Option<watch::Profile> {
-        let house = self.observer.house?;
-        let marker = self
-            .marker_position()
+    pub(super) fn watch_marker(&self) -> Option<Point> {
+        self.marker_position()
             .and_then(|pos| self.radar.as_ref()?.watch_marker(pos))
-            .map(|(x, y)| Point::new(x, y));
-        Some(watch::Profile {
+            .map(|(x, y)| Point::new(x, y))
+    }
+
+    pub(super) fn watch_profile(
+        &self,
+        house: HouseId,
+        units: Vec<(TypeRef, i32)>,
+        marker: Option<Point>,
+    ) -> watch::Profile {
+        watch::Profile {
             house,
             following: self.observer.following,
             vision: self.observer.vision,
@@ -333,7 +483,7 @@ impl Session {
                 .collect(),
             page: self.observer.page,
             lines: watch::production_lines(&self.play.game.world, house, |t| self.watch_name(t)),
-        })
+        }
     }
 
     /// Short corners around the issued position, clear of the object

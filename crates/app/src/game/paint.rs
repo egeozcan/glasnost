@@ -11,7 +11,7 @@ use glasnost_fmt::image::IndexedImage;
 use glasnost_render::batch2d::{self, Atlas, CpuImage, MODE_SOLID, Quad};
 use glasnost_ui::draw::{DrawList, Prim, Rgba};
 use glasnost_ui::font;
-use glasnost_ui::geom::Rect;
+use glasnost_ui::geom::{Rect, Scale};
 
 /// A registered sprite frame: its atlas region and palette row.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -19,6 +19,62 @@ struct SpriteFrame {
     region: [i32; 4],
     row: u32,
 }
+
+/// How a hatch can be tiled without changing the coverage of the
+/// original one-pixel lines under enclosing scales and clips.
+#[derive(Clone, Copy)]
+enum Tiling {
+    Plain,
+    /// A clip or integral transform already encloses these tiles.
+    Whole,
+    Fractional(i32),
+    Lines,
+}
+
+impl Tiling {
+    fn enter_layer(self, scale: &Scale) -> Self {
+        if scale.is_one() {
+            return self;
+        }
+        match (self, scale.percent) {
+            (Self::Plain, 125) => Self::Fractional(4),
+            (Self::Plain, 150) => Self::Fractional(2),
+            (Self::Plain, n) if n > 0 && n % 100 == 0 => Self::Whole,
+            // A tile is sampled only once. Lines round at every layer, and
+            // even a translation can shift the next layer's sampling period.
+            _ => Self::Lines,
+        }
+    }
+
+    fn enter_clip(self) -> Self {
+        match self {
+            Self::Plain | Self::Whole => Self::Whole,
+            _ => Self::Lines,
+        }
+    }
+
+    /// Nearest sampling repeats source widths 1,1,2,1 at 125% and 1,2 at
+    /// 150%. Scale::rect produces these sequences starting at logical
+    /// coordinate 1 (mod 4) and 0 (mod 2), respectively. Tile whole periods
+    /// there and draw the few leading and trailing pixels as narrow strips.
+    fn span(self, at: i32, available: i32) -> i32 {
+        if let Self::Fractional(period) = self {
+            if at.rem_euclid(period) != period / 2 - 1 {
+                return 1;
+            }
+            return (available / period * period).max(1);
+        }
+        available
+    }
+}
+
+/// Tile dimensions for the pre-baked diagonal hatch masks in the atlas.
+/// Both width and height are multiples of the step; an extra `step` columns
+/// allow any phase `0..step` to be selected by offsetting `src.x`.
+const HATCH6_W: i32 = 72;
+const HATCH6_H: i32 = 54;
+const HATCH12_W: i32 = 96;
+const HATCH12_H: i32 = 60;
 
 /// The atlas, palettes and images the quads refer to.
 pub struct Painter {
@@ -30,8 +86,15 @@ pub struct Painter {
     /// its own changed rows ([`Atlas::dirty`]), so a new sprite frame does
     /// not send the palettes again (design: render (#123)).
     pub dirty: bool,
-    glyphs: BTreeMap<char, [i32; 4]>,
-    med_glyphs: BTreeMap<char, [i32; 4]>,
+    /// Flat O(1) ASCII glyph lookup table; index 128 holds the `'?'` fallback
+    /// for non-ASCII characters, matching `font::ADVANCES`.
+    glyphs: [Option<[i32; 4]>; 129],
+    /// Flat O(1) ASCII medium-glyph lookup table; index 128 holds the `'?'` fallback.
+    med_glyphs: [Option<[i32; 4]>; 129],
+    /// Pre-baked step-6 diagonal hatch mask (`(HATCH6_W + 6) × HATCH6_H`).
+    hatch6: Option<[i32; 4]>,
+    /// Pre-baked step-12 diagonal hatch mask (`(HATCH12_W + 12) × HATCH12_H`).
+    hatch12: Option<[i32; 4]>,
     sprites: BTreeMap<(u32, u32), SpriteFrame>,
     /// Sprite frames the full atlas did not take (design: render (#103)).
     failed: BTreeSet<(u32, u32)>,
@@ -46,6 +109,20 @@ impl Default for Painter {
 
 fn r4(r: Rect) -> [i32; 4] {
     [r.x, r.y, r.w, r.h]
+}
+
+fn add_hatch_tile(atlas: &mut Atlas, tile_w: i32, tile_h: i32, step: i32) -> Option<[i32; 4]> {
+    let w = (tile_w + step) as u32;
+    let h = tile_h as u32;
+    let mut px = vec![0u8; (w * h) as usize];
+    for y in 0..tile_h {
+        for x in 0..(tile_w + step) {
+            if (x + y).rem_euclid(step) == 0 {
+                px[(y as u32 * w + x as u32) as usize] = 1;
+            }
+        }
+    }
+    atlas.add(w, h, &px)
 }
 
 /// Clips any quad (solid, 1:1 sprite/glyph, scaled glyph, or stretched image)
@@ -97,26 +174,49 @@ impl Painter {
     /// GPU atlas's side (design: render (#103)).
     pub fn with_side(side: u32) -> Self {
         let mut atlas = Atlas::new(side);
-        let mut glyphs = BTreeMap::new();
+        let mut glyphs = [None; 129];
         for g in font::glyphs() {
             if g.width == 0 {
                 continue;
             }
             let px: Vec<u8> = g.mask.iter().map(|&b| u8::from(b)).collect();
-            if let Some(r) = atlas.add(g.width as u32, font::GLYPH_ROWS as u32, &px) {
-                glyphs.insert(g.ch, r);
+            if let Some(r) = atlas.add(g.width as u32, font::GLYPH_ROWS as u32, &px)
+                && (g.ch as usize) < 128
+            {
+                glyphs[g.ch as usize] = Some(r);
             }
         }
-        let mut med_glyphs = BTreeMap::new();
+        let fallback = glyphs[b'?' as usize];
+        for (i, slot) in glyphs.iter_mut().enumerate() {
+            if i != b' ' as usize && slot.is_none() {
+                *slot = fallback;
+            }
+        }
+        glyphs[b' ' as usize] = None;
+
+        let mut med_glyphs = [None; 129];
         for g in font::med_glyphs() {
             if g.width == 0 {
                 continue;
             }
             let px: Vec<u8> = g.mask.iter().map(|&b| u8::from(b)).collect();
-            if let Some(r) = atlas.add(g.width as u32, font::MED_GLYPH_ROWS as u32, &px) {
-                med_glyphs.insert(g.ch, r);
+            if let Some(r) = atlas.add(g.width as u32, font::MED_GLYPH_ROWS as u32, &px)
+                && (g.ch as usize) < 128
+            {
+                med_glyphs[g.ch as usize] = Some(r);
             }
         }
+        let med_fallback = med_glyphs[b'?' as usize];
+        for (i, slot) in med_glyphs.iter_mut().enumerate() {
+            if i != b' ' as usize && slot.is_none() {
+                *slot = med_fallback;
+            }
+        }
+        med_glyphs[b' ' as usize] = None;
+
+        let hatch6 = add_hatch_tile(&mut atlas, HATCH6_W, HATCH6_H, 6);
+        let hatch12 = add_hatch_tile(&mut atlas, HATCH12_W, HATCH12_H, 12);
+
         let mut grey = [0u8; 1024];
         for i in 0..256 {
             grey[i * 4..i * 4 + 4].copy_from_slice(&[i as u8, i as u8, i as u8, 255]);
@@ -127,6 +227,8 @@ impl Painter {
             dirty: true,
             glyphs,
             med_glyphs,
+            hatch6,
+            hatch12,
             sprites: BTreeMap::new(),
             failed: BTreeSet::new(),
             images: BTreeMap::new(),
@@ -185,6 +287,18 @@ impl Painter {
     /// The quads of `list`, in order.
     pub fn quads(&self, list: &DrawList) -> Vec<Quad> {
         let mut out = Vec::new();
+        self.quads_into(list, &mut out);
+        out
+    }
+
+    /// Writes the quads of `list` into `out` (clearing `out` first) with zero
+    /// intermediate allocations for nested [`Prim::Layer`] and [`Prim::Clip`].
+    pub fn quads_into(&self, list: &DrawList, out: &mut Vec<Quad>) {
+        out.clear();
+        self.push_quads(list, out, Tiling::Plain);
+    }
+
+    fn push_quads(&self, list: &DrawList, out: &mut Vec<Quad>, tiling: Tiling) {
         for p in &list.prims {
             match p {
                 Prim::Fill { rect, rgba } => {
@@ -234,10 +348,10 @@ impl Painter {
                             (0, 1),
                             (1, 1),
                         ] {
-                            self.glyph_quads(&mut out, (x + dx, y + dy), text, *o, *clip);
+                            self.glyph_quads(out, (x + dx, y + dy), text, *o, *clip);
                         }
                     }
-                    self.glyph_quads(&mut out, (*x, *y), text, *rgba, *clip);
+                    self.glyph_quads(out, (*x, *y), text, *rgba, *clip);
                 }
                 Prim::TextMed {
                     x,
@@ -246,7 +360,7 @@ impl Painter {
                     rgba,
                     clip,
                 } => {
-                    self.med_glyph_quads(&mut out, (*x, *y), text, *rgba, *clip);
+                    self.med_glyph_quads(out, (*x, *y), text, *rgba, *clip);
                 }
                 Prim::Sprite {
                     id,
@@ -267,7 +381,13 @@ impl Painter {
                         out.push(Quad::image(*id, size, r4(*rect)));
                     }
                 }
-                Prim::Line { from, to, rgba } => batch2d::line_into(&mut out, *from, *to, *rgba),
+                Prim::Line { from, to, rgba } => batch2d::line_into(out, *from, *to, *rgba),
+                Prim::Hatch {
+                    rect,
+                    step,
+                    phase,
+                    rgba,
+                } => self.hatch_quads(out, *rect, *step, *phase, *rgba, tiling),
                 Prim::Layer { scale, list } => {
                     // Clipped in logical pixels, then each destination
                     // scaled; the sources stay, so the 2D batch's nearest
@@ -275,11 +395,16 @@ impl Painter {
                     // For unclipped glyphs at non-integer scales (e.g. 150%),
                     // derive glyph size directly from source dimensions so
                     // stroke weights stay uniform regardless of x/y parity.
-                    for mut q in self.quads(list) {
+                    let start = out.len();
+                    self.push_quads(list, out, tiling.enter_layer(scale));
+                    let mut write = start;
+                    for read in start..out.len() {
+                        let mut q = out[read];
                         let r = if q.mode_row == batch2d::MODE_GLYPH
                             && scale.percent % 100 != 0
                             && q.dst[2] == q.src[2]
                             && q.dst[3] == q.src[3]
+                            && !self.is_hatch(q.src)
                         {
                             Rect::new(
                                 scale.x(q.dst[0]),
@@ -292,34 +417,110 @@ impl Painter {
                         };
                         if !r.is_empty() {
                             q.dst = r4(r);
-                            out.push(q);
+                            out[write] = q;
+                            write += 1;
                         }
                     }
+                    out.truncate(write);
                 }
                 Prim::Clip { rect, list } => {
                     let c = r4(*rect);
-                    for q in self.quads(list) {
-                        if let Some(clipped) = clip_any(q, c) {
-                            out.push(clipped);
+                    let start = out.len();
+                    self.push_quads(list, out, tiling.enter_clip());
+                    let mut write = start;
+                    for read in start..out.len() {
+                        if let Some(clipped) = clip_any(out[read], c) {
+                            out[write] = clipped;
+                            write += 1;
                         }
                     }
+                    out.truncate(write);
                 }
             }
         }
-        out
+    }
+
+    /// Masks use glyph tinting but need the exact scaled edges of a fill.
+    fn is_hatch(&self, src: [i32; 4]) -> bool {
+        let inside = |r: [i32; 4]| {
+            (r[0]..r[0] + r[2]).contains(&src[0]) && (r[1]..r[1] + r[3]).contains(&src[1])
+        };
+        self.hatch6.is_some_and(inside) || self.hatch12.is_some_and(inside)
+    }
+
+    fn hatch_quads(
+        &self,
+        out: &mut Vec<Quad>,
+        rect: Rect,
+        step: i32,
+        phase: i32,
+        rgba: Rgba,
+        tiling: Tiling,
+    ) {
+        if rect.is_empty() || step <= 0 {
+            return;
+        }
+        let phase = phase.rem_euclid(step);
+        let tile = match step {
+            6 => self.hatch6.map(|r| (r, HATCH6_W, HATCH6_H)),
+            12 => self.hatch12.map(|r| (r, HATCH12_W, HATCH12_H)),
+            _ => None,
+        };
+        if let Some((base, tw, th)) = tile
+            && !matches!(tiling, Tiling::Lines)
+        {
+            let mut ty = 0;
+            while ty < rect.h {
+                let h = tiling.span(rect.y + ty, th.min(rect.h - ty));
+                let mut tx = 0;
+                while tx < rect.w {
+                    let w = tiling.span(rect.x + tx, tw.min(rect.w - tx));
+                    let sx_off = (tx + ty - phase).rem_euclid(step);
+                    let src = [base[0] + sx_off, base[1], w, h];
+                    out.push(Quad::glyph(rect.x + tx, rect.y + ty, src, rgba));
+                    tx += w;
+                }
+                ty += h;
+            }
+            return;
+        }
+        Self::hatch_lines(out, rect, step, phase, rgba);
+    }
+
+    fn hatch_lines(out: &mut Vec<Quad>, rect: Rect, step: i32, phase: i32, rgba: Rgba) {
+        if rect.is_empty() || step <= 0 {
+            return;
+        }
+        let phase = phase.rem_euclid(step);
+        let max_sum = rect.w + rect.h - 2;
+        let mut k = phase;
+        while k <= max_sum {
+            let x0 = (k - (rect.h - 1)).max(0);
+            let x1 = k.min(rect.w - 1);
+            if x0 <= x1 {
+                let y0 = k - x0;
+                let y1 = k - x1;
+                batch2d::line_into(
+                    out,
+                    (rect.x + x0, rect.y + y0),
+                    (rect.x + x1, rect.y + y1),
+                    rgba,
+                );
+            }
+            let Some(next) = k.checked_add(step) else {
+                break;
+            };
+            k = next;
+        }
     }
 
     /// The glyph quads of one line of `text` at `at`, in `rgba`, clipped.
     fn glyph_quads(&self, out: &mut Vec<Quad>, at: (i32, i32), text: &str, rgba: Rgba, clip: Rect) {
         let mut cx = at.0;
+        let c4 = r4(clip);
         for c in text.chars() {
-            if let Some(region) = self.glyphs.get(&c).or_else(|| self.glyphs.get(&'?'))
-                && c != ' '
-            {
-                out.extend(batch2d::clip(
-                    Quad::glyph(cx, at.1, *region, rgba),
-                    r4(clip),
-                ));
+            if let Some(region) = self.glyphs[(c as usize).min(128)] {
+                out.extend(batch2d::clip(Quad::glyph(cx, at.1, region, rgba), c4));
             }
             cx += font::advance(c);
         }
@@ -335,17 +536,10 @@ impl Painter {
         clip: Rect,
     ) {
         let mut cx = at.0;
+        let c4 = r4(clip);
         for c in text.chars() {
-            if let Some(region) = self
-                .med_glyphs
-                .get(&c)
-                .or_else(|| self.med_glyphs.get(&'?'))
-                && c != ' '
-            {
-                out.extend(batch2d::clip(
-                    Quad::glyph(cx, at.1, *region, rgba),
-                    r4(clip),
-                ));
+            if let Some(region) = self.med_glyphs[(c as usize).min(128)] {
+                out.extend(batch2d::clip(Quad::glyph(cx, at.1, region, rgba), c4));
             }
             cx += font::advance_med(c);
         }
@@ -366,6 +560,7 @@ impl Painter {
 mod tests {
     use super::*;
     use glasnost_ui::draw::colour;
+    use glasnost_ui::geom::Point;
 
     /// design: render (#123): a sprite frame changes the atlas and leaves
     /// the palettes as they were sent; a palette row marks the palettes.
@@ -486,7 +681,6 @@ mod tests {
 
     #[test]
     fn a_scaled_layer_enlarges_its_quads_after_clipping() {
-        use glasnost_ui::geom::Scale;
         let p = Painter::new();
         let mut inner = DrawList::new();
         inner.fill(Rect::new(10, 4, 5, 3), colour::PANEL);
@@ -567,5 +761,500 @@ mod tests {
             assert!(q.dst[1] + q.dst[3] <= clip.bottom(), "{q:?}");
         }
         assert!(d.texts().contains(&"Hi"));
+    }
+
+    // Verbatim original `menu.rs` diagonal line loop for a full-width band
+    // (step 12, phase 11).
+    fn push_old_menu_band(d: &mut DrawList, band: Rect, rgba: Rgba) {
+        for x in (-(band.h)..band.w).step_by(12) {
+            d.line(
+                (band.x + x, band.bottom() - 1),
+                (band.x + x + band.h - 1, band.y),
+                rgba,
+            );
+        }
+    }
+
+    // Clipped menu-band diagonal lines for arbitrary odd-origin rectangles
+    // inside a larger canvas.
+    fn push_old_menu_rect(d: &mut DrawList, band: Rect, rgba: Rgba) {
+        let mut lines = DrawList::new();
+        push_old_menu_band(&mut lines, band, rgba);
+        d.clipped(band, lines);
+    }
+
+    // Verbatim original `hud.rs` placeholder cameo diagonal line loop
+    // (step 6, phase 0), clipped strictly to `r`.
+    fn push_old_cameo(d: &mut DrawList, r: Rect, rgba: Rgba) {
+        for k in (0..r.w + r.h).step_by(6) {
+            let first = (r.h - 1 - k).max(0);
+            let last = (r.h - 1).min(r.w + r.h - 2 - k);
+            if first > last {
+                continue;
+            }
+            let at = |i: i32| (r.x + k - r.h + 1 + i, r.bottom() - 1 - i);
+            d.line(at(first), at(last), rgba);
+        }
+    }
+
+    // Two 2×1 cameos side by side. The first pixel must cover x=0..2
+    // after 150% then 200%, and x=7..9 after a translation then 150%.
+    fn nested_hatches() -> (DrawList, DrawList) {
+        let scale = |percent, x| Scale {
+            percent,
+            at: Point::new(x, 0),
+            ui: (10, 2),
+        };
+        let wrap = |ink: DrawList| {
+            let mut out = DrawList::new();
+            for (inner, outer) in [
+                (scale(150, 0), scale(200, 0)),
+                (scale(100, 5), scale(150, 0)),
+            ] {
+                let mut layer = DrawList::new();
+                layer.scaled(inner, ink.clone());
+                out.scaled(outer, layer);
+            }
+            out
+        };
+        let rect = Rect::new(0, 0, 2, 1);
+        let mut legacy = DrawList::new();
+        push_old_cameo(&mut legacy, rect, colour::PANEL);
+        let mut current = DrawList::new();
+        current.hatch(rect, 6, 0, colour::PANEL);
+        (wrap(legacy), wrap(current))
+    }
+
+    #[test]
+    fn nested_hatches_match_legacy_pixels() {
+        let p = Painter::new();
+        let (legacy, current) = nested_hatches();
+        let pixels = |list| p.reference(&p.quads(list), &BTreeMap::new(), (10, 2));
+        assert_eq!(pixels(&legacy), pixels(&current));
+    }
+
+    /// Hatch tiles (step 12 for menu bands, step 6 for placeholder cameos)
+    /// must produce byte-for-byte identical pixels to the original diagonal
+    /// `Prim::Line` loops on `Painter::reference` at 100% unscaled and at
+    /// 125%, 150%, and 200% `Prim::Layer` scales (including odd origins and
+    /// nested `Prim::Clip` rects), while keeping unclipped bands tiled.
+    #[test]
+    fn hatch_tiles_match_diagonal_lines_pixel_for_pixel() {
+        let p = Painter::new();
+        let empty = BTreeMap::new();
+
+        // 1. 100% unscaled: verbatim menu bands (desktop h=44, compact portrait
+        //    h=52, compact landscape h=38).
+        for (w, h, band_y, band_h) in [(256, 120, 20, 44), (180, 100, 12, 52), (220, 90, 0, 38)] {
+            let band = Rect::new(0, band_y, w, band_h);
+            let mut old = DrawList::new();
+            old.fill(Rect::new(0, 0, w, h), colour::BACKDROP);
+            old.fill(band, colour::PANEL);
+            push_old_menu_band(&mut old, band, colour::RAISED);
+
+            let mut new = DrawList::new();
+            new.fill(Rect::new(0, 0, w, h), colour::BACKDROP);
+            new.fill(band, colour::PANEL);
+            new.hatch(band, 12, 11, colour::RAISED);
+
+            let old_q = p.quads(&old);
+            let new_q = p.quads(&new);
+            assert!(
+                new_q.len() * 20 < old_q.len(),
+                "expected huge quad reduction: new={} old={}",
+                new_q.len(),
+                old_q.len()
+            );
+            assert_eq!(
+                p.reference(&old_q, &empty, (w, h)),
+                p.reference(&new_q, &empty, (w, h)),
+                "100% menu band {w}x{h} band_y={band_y} band_h={band_h}"
+            );
+        }
+
+        // 2. Real `Scale::fit` at actual 125%, 150%, and 200% (both even width
+        //    1600 with `at.x == 0` and odd width 1601 where 150%/200% have
+        //    `at.x == -1`) on full-width verbatim menu bands.
+        for (screen_w, screen_h) in [(1600, 1200), (1601, 1200)] {
+            for pct in [125, 150, 200] {
+                let scale = Scale::fit(pct, (screen_w, screen_h));
+                assert_eq!(
+                    scale.percent, pct,
+                    "Scale::fit({pct}, ({screen_w}, {screen_h})) must not down-snap"
+                );
+                let band = Rect::new(0, 10, scale.ui.0, 44);
+                let mut old_inner = DrawList::new();
+                old_inner.fill(Rect::new(0, 0, scale.ui.0, 120), colour::BACKDROP);
+                old_inner.fill(band, colour::PANEL);
+                push_old_menu_band(&mut old_inner, band, colour::RAISED);
+                let mut old = DrawList::new();
+                old.scaled(scale, old_inner);
+
+                let mut new_inner = DrawList::new();
+                new_inner.fill(Rect::new(0, 0, scale.ui.0, 120), colour::BACKDROP);
+                new_inner.fill(band, colour::PANEL);
+                new_inner.hatch(band, 12, 11, colour::RAISED);
+                let mut new = DrawList::new();
+                new.scaled(scale, new_inner);
+
+                let ref_size = (screen_w, 140);
+                assert_eq!(
+                    p.reference(&p.quads(&old), &empty, ref_size),
+                    p.reference(&p.quads(&new), &empty, ref_size),
+                    "Scale::fit({pct}%, {screen_w}x{screen_h}, at={:?}) menu band",
+                    scale.at
+                );
+            }
+        }
+
+        // 3. Unscaled (100%) and scaled (125%, 150%, 200%) comparison for odd
+        //    logical origins (including a negative one) across both cameos
+        //    (step 6, phase 0) and menu bands (step 12, phase 11), both direct
+        //    and inside a nested `Prim::Clip`.
+        let canvas = (232, 152);
+        let rects = [
+            Rect::new(-2, 2, 99, 55),
+            Rect::new(1, 0, 68, 52),
+            Rect::new(3, 5, 110, 67),
+            Rect::new(17, 11, 85, 58),
+        ];
+        let inner_clip = Rect::new(7, 9, 77, 43);
+        let scales = [
+            Scale::one(canvas),
+            Scale {
+                percent: 125,
+                at: Point::new(0, 0),
+                ui: (130, 90),
+            },
+            Scale {
+                percent: 150,
+                at: Point::new(0, 0),
+                ui: (130, 90),
+            },
+            Scale {
+                percent: 150,
+                at: Point::new(-1, 3),
+                ui: (130, 90),
+            },
+            Scale {
+                percent: 200,
+                at: Point::new(0, 0),
+                ui: (130, 90),
+            },
+            Scale {
+                percent: 200,
+                at: Point::new(-1, 3),
+                ui: (130, 90),
+            },
+        ];
+        let mut checked_boundary = false;
+        for scale in scales {
+            for r in rects {
+                for clip in [None, Some(inner_clip)] {
+                    let wrap = |inner: DrawList| {
+                        let clipped = match clip {
+                            Some(c) => {
+                                let mut w = DrawList::new();
+                                w.clipped(c, inner);
+                                w
+                            }
+                            None => inner,
+                        };
+                        let mut out = DrawList::new();
+                        out.scaled(scale, clipped);
+                        out
+                    };
+
+                    // Cameo (step 6, phase 0)
+                    let mut old_inner = DrawList::new();
+                    old_inner.fill(r, colour::RAISED);
+                    push_old_cameo(&mut old_inner, r, colour::PANEL);
+                    let mut new_inner = DrawList::new();
+                    new_inner.fill(r, colour::RAISED);
+                    new_inner.hatch(r, 6, 0, colour::PANEL);
+
+                    let old_px = p.reference(&p.quads(&wrap(old_inner)), &empty, canvas);
+                    let new_px = p.reference(&p.quads(&wrap(new_inner)), &empty, canvas);
+                    assert_eq!(
+                        old_px, new_px,
+                        "cameo {r:?} scale={} at={:?} clip={clip:?}",
+                        scale.percent, scale.at
+                    );
+
+                    // Pixel boundary check: at 150%, at=(0,0), unclipped,
+                    // logical (1, 0) expands to screen [1..3, 0..1], so screen
+                    // pixel (2, 0) must keep hatch coverage (`colour::PANEL`).
+                    if scale.percent == 150
+                        && scale.at == Point::new(0, 0)
+                        && r == Rect::new(1, 0, 68, 52)
+                        && clip.is_none()
+                    {
+                        let px2_0 = 2 * 4;
+                        assert_eq!(
+                            &new_px[px2_0..px2_0 + 4],
+                            &colour::PANEL,
+                            "150% step-6 phase-0 hatch at (1, 0) must cover screen pixel (2, 0)"
+                        );
+                        checked_boundary = true;
+                    }
+
+                    // Menu band (step 12, phase 11)
+                    let mut old_band = DrawList::new();
+                    old_band.fill(r, colour::PANEL);
+                    push_old_menu_rect(&mut old_band, r, colour::RAISED);
+                    let mut new_band = DrawList::new();
+                    new_band.fill(r, colour::PANEL);
+                    new_band.hatch(r, 12, 11, colour::RAISED);
+
+                    assert_eq!(
+                        p.reference(&p.quads(&wrap(old_band)), &empty, canvas),
+                        p.reference(&p.quads(&wrap(new_band)), &empty, canvas),
+                        "menu rect {r:?} scale={} at={:?} clip={clip:?}",
+                        scale.percent,
+                        scale.at
+                    );
+                }
+            }
+        }
+        assert!(checked_boundary);
+
+        // 4. Outer `Prim::Clip` wrapping a 200% `Prim::Layer` at odd screen
+        //    coordinates must also match the old diagonal lines pixel-for-pixel.
+        {
+            let s200 = Scale {
+                percent: 200,
+                at: Point::new(0, 0),
+                ui: (120, 80),
+            };
+            let r = Rect::new(1, 0, 80, 50);
+            let outer_clip = Rect::new(5, 3, 99, 61);
+            let mut old_inner = DrawList::new();
+            old_inner.fill(r, colour::RAISED);
+            push_old_cameo(&mut old_inner, r, colour::PANEL);
+            let mut old_scaled = DrawList::new();
+            old_scaled.scaled(s200, old_inner);
+            let mut old = DrawList::new();
+            old.clipped(outer_clip, old_scaled);
+
+            let mut new_inner = DrawList::new();
+            new_inner.fill(r, colour::RAISED);
+            new_inner.hatch(r, 6, 0, colour::PANEL);
+            let mut new_scaled = DrawList::new();
+            new_scaled.scaled(s200, new_inner);
+            let mut new = DrawList::new();
+            new.clipped(outer_clip, new_scaled);
+
+            assert_eq!(
+                p.reference(&p.quads(&old), &empty, (160, 100)),
+                p.reference(&p.quads(&new), &empty, (160, 100)),
+                "outer odd clip around 200% scaled hatch"
+            );
+        }
+
+        // 5. Whole and fractional scales both keep large bands tiled.
+        {
+            let band = Rect::new(0, 100, 1920, 44);
+            let mut old_band = DrawList::new();
+            push_old_menu_band(&mut old_band, band, colour::RAISED);
+            let mut new_band = DrawList::new();
+            new_band.hatch(band, 12, 11, colour::RAISED);
+
+            assert_eq!(p.quads(&old_band).len(), 7_216);
+            for (percent, limit) in [(100, 20), (125, 125), (150, 20), (200, 20), (300, 20)] {
+                let mut scaled = DrawList::new();
+                scaled.scaled(Scale::fit(percent, (5760, 3240)), new_band.clone());
+                let n = p.quads(&scaled).len();
+                assert!(n <= limit, "{percent}% drew {n} hatch quads");
+            }
+        }
+
+        // 6. `Painter::quads_into` matches `Painter::quads` and reuses buffer
+        //    capacity at actual 150% and 200% scales with nested `Prim::Clip`.
+        for pct in [150, 200] {
+            let scale = Scale::fit(pct, (1600, 1200));
+            assert_eq!(scale.percent, pct);
+            let mut inner = DrawList::new();
+            inner.fill(Rect::new(0, 0, 160, 60), colour::PANEL);
+            inner.hatch(Rect::new(0, 0, 160, 60), 12, 11, colour::RAISED);
+            inner.text(4, 4, "Hello é?", colour::TEXT, Rect::new(0, 0, 160, 60));
+            inner.text_med(4, 20, "Med é?", colour::ACCENT, Rect::new(0, 0, 160, 60));
+            let mut wrapped = DrawList::new();
+            wrapped.clipped(Rect::new(10, 5, 100, 40), inner);
+            let mut scaled = DrawList::new();
+            scaled.scaled(scale, wrapped);
+            let mut buf = Vec::new();
+            p.quads_into(&scaled, &mut buf);
+            assert_eq!(buf, p.quads(&scaled), "quads_into parity at {pct}%");
+            let cap = buf.capacity();
+            p.quads_into(&scaled, &mut buf);
+            assert_eq!(buf, p.quads(&scaled), "quads_into reuse at {pct}%");
+            assert_eq!(buf.capacity(), cap);
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn gpu_hatches_and_fallback_glyphs_match_legacy_pixels() {
+        use glasnost_render::gpu;
+        use glasnost_render::offscreen::{OFFSCREEN_FORMAT, render_rgba};
+
+        let required = std::env::var("GLASNOST_REQUIRE_GPU").is_ok_and(|v| v == "1");
+        let gpu = match gpu::shared_device() {
+            Ok(gpu) => gpu,
+            Err(gpu::SharedGpuError::NoAdapter(e)) if !required => {
+                eprintln!("skipping: {e} (set GLASNOST_REQUIRE_GPU=1 to make this fatal)");
+                return;
+            }
+            Err(e) => panic!("device opens: {e}"),
+        };
+        let (device, queue) = (&gpu.device, &gpu.queue);
+        let mut batch = batch2d::Batch2d::new(device, OFFSCREEN_FORMAT);
+        let mut p = Painter::with_side(batch.atlas_side());
+        batch.upload_atlas(queue, &mut p.atlas);
+        batch.set_palettes(device, queue, &p.palettes);
+
+        // Cross both tile seams. The legacy list spells out the expected
+        // fallback in each font, with another glyph to check its advance.
+        let band = Rect::new(1, 1, 111, 63);
+        let cameo = Rect::new(3, 67, 81, 57);
+        let (mut legacy, mut current) = nested_hatches();
+        push_old_menu_rect(&mut legacy, band, colour::RAISED);
+        push_old_cameo(&mut legacy, cameo, colour::PANEL);
+        current.hatch(band, 12, 11, colour::RAISED);
+        current.hatch(cameo, 6, 0, colour::PANEL);
+        for (list, text) in [(&mut legacy, "A?Z"), (&mut current, "AéZ")] {
+            list.text(13, 13, text, colour::TEXT, band);
+            list.text_med(13, 77, text, colour::ACCENT, cameo);
+        }
+
+        let (w, h) = (232, 256);
+        let mut quads = Vec::new();
+        for (percent, clip) in [
+            (100, None),
+            (125, None),
+            (150, None),
+            (200, None),
+            (200, Some(Rect::new(9, 7, 193, 233))),
+        ] {
+            let scale = Scale {
+                percent,
+                ..Scale::one((116, 128))
+            };
+            let wrap = |list: &DrawList| {
+                let mut scaled = DrawList::new();
+                scaled.scaled(scale, list.clone());
+                if let Some(rect) = clip {
+                    let mut clipped = DrawList::new();
+                    clipped.clipped(rect, scaled);
+                    return clipped;
+                }
+                scaled
+            };
+            let want = p.reference(
+                &p.quads(&wrap(&legacy)),
+                &BTreeMap::new(),
+                (w as i32, h as i32),
+            );
+            p.quads_into(&wrap(&current), &mut quads);
+            if clip.is_none() {
+                for width in [HATCH6_W, HATCH12_W] {
+                    assert!(
+                        quads.iter().any(|q| q.src[2] == width),
+                        "missing {width}px tile"
+                    );
+                }
+            }
+            batch.prepare(device, queue, (w, h), &quads);
+            let got = render_rgba(device, queue, w, h, |pass| batch.draw(pass));
+            assert_eq!(got.len(), want.len());
+            for (i, (g, e)) in got
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(want.as_chunks::<4>().0)
+                .enumerate()
+            {
+                assert_eq!(
+                    g,
+                    e,
+                    "{percent}% clip={clip:?} pixel ({}, {})",
+                    i as u32 % w,
+                    i as u32 / w
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "perf probe for perf/ui-app-loop"]
+    fn perf_probe_painter_quads() {
+        use glasnost_ui::{hud, menu};
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let p = Painter::new();
+        let probe = |label: &str, list: &DrawList| {
+            let mut q = p.quads(list);
+            let n = 200;
+            let t0 = Instant::now();
+            for _ in 0..n {
+                black_box(p.quads(list));
+            }
+            let us = t0.elapsed().as_secs_f64() * 1e6 / n as f64;
+            println!("PERF {label}: quads={} time={us:.1} us/call", q.len());
+
+            let capacity = q.capacity();
+            let t0 = Instant::now();
+            for _ in 0..n {
+                p.quads_into(list, &mut q);
+                black_box(&q);
+            }
+            let us = t0.elapsed().as_secs_f64() * 1e6 / n as f64;
+            assert_eq!(q.capacity(), capacity);
+            println!(
+                "WARM {label}_quads_into: quads={} time={us:.1} us/call",
+                q.len()
+            );
+        };
+        for (label, size) in [
+            ("menu_1024x768", (1024, 768)),
+            ("menu_1920x1080", (1920, 1080)),
+            ("menu_compact_393x852", (393, 852)),
+        ] {
+            let (list, _) = menu::view(size, "Install ready: 42 maps.", true, true, None);
+            probe(label, &list);
+        }
+
+        let mut tabs = [hud::TabView::default(); hud::TABS];
+        tabs[0].count = 12;
+        let cameos = (0..12)
+            .map(|i| hud::CameoView {
+                entry: hud::Entry::Type(glasnost_sim::econ::TypeRef {
+                    kind: glasnost_sim::rules::Kind::Building,
+                    index: i,
+                }),
+                name: format!("BLDG{i:02}"),
+                price: 500 + i as i32 * 100,
+                darkened: i % 3 == 0,
+                stage: (i == 0).then_some(27),
+                ready: false,
+                on_hold: false,
+                queued: (i == 1).then_some(3),
+                art: None,
+                charge: None,
+                state: None,
+            })
+            .collect();
+        let m = hud::HudModel {
+            credits: 12500,
+            power: (300, 150),
+            meter: [90, 0, 0],
+            tabs,
+            cameos,
+            radar: true,
+            ..Default::default()
+        };
+        let (hud_list, _) = hud::view(&m, (1024, 768), Some(2), None);
+        probe("hud_12_placeholder_cameos", &hud_list);
     }
 }

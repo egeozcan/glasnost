@@ -2818,6 +2818,14 @@ impl Live {
         self.watch_sight = sight;
     }
 
+    /// Restore the local player's view after watching or replacing a scene.
+    /// Going through overview would drop the same house's source marker.
+    pub(crate) fn set_local_viewer(&mut self, house: HouseId) {
+        // spec: S-0513 claim 33. Only a change of viewer ends its marker here.
+        self.set_viewer(Some(house));
+        self.watch_sight = None;
+    }
+
     fn watch_cell(&self, c: CellXY) -> bool {
         self.watch_sight
             .as_ref()

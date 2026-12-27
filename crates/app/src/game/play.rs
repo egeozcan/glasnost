@@ -8,7 +8,7 @@
 //! clicks and keys, `econ::sidebar` for the icons, `econ::placement` for
 //! placement); this module only routes them. Tests drive it headless.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, btree_map};
 
 use glasnost_ai::game::Game;
 use glasnost_audio::events::UiCue;
@@ -135,10 +135,92 @@ pub enum Reach {
     Map,
 }
 
+/// An input to the presentation caches. Even a direct edit through the
+/// public game or group map gets a fresh revision before the mutable
+/// reference escapes. The revision is client bookkeeping only. It never
+/// enters the game, a replay, or a save.
+///
+/// Use [`Self::replace`] to swap in a new value and [`Self::into_inner`]
+/// to take ownership of the value when done with the wrapper.
+pub struct Tracked<T> {
+    value: T,
+    revision: u64,
+}
+
+impl<T> Tracked<T> {
+    fn new(value: T) -> Self {
+        Self {
+            value,
+            revision: super::session::next_stamp(),
+        }
+    }
+
+    /// Invalidates the presentation caches and returns the previous value.
+    pub fn replace(&mut self, value: T) -> T {
+        self.invalidate();
+        std::mem::replace(&mut self.value, value)
+    }
+
+    /// Consumes the wrapper, returning the game or group map it holds.
+    pub fn into_inner(self) -> T {
+        self.value
+    }
+
+    pub(super) fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    pub(super) fn invalidate(&mut self) {
+        self.revision = super::session::next_stamp();
+    }
+}
+
+impl<T> std::ops::Deref for Tracked<T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        &self.value
+    }
+}
+
+impl<T> std::ops::DerefMut for Tracked<T> {
+    fn deref_mut(&mut self) -> &mut T {
+        self.invalidate();
+        &mut self.value
+    }
+}
+
+impl<'a, K, V> IntoIterator for &'a Tracked<BTreeMap<K, V>> {
+    type Item = (&'a K, &'a V);
+    type IntoIter = btree_map::Iter<'a, K, V>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
+impl<'a, K, V> IntoIterator for &'a mut Tracked<BTreeMap<K, V>> {
+    type Item = (&'a K, &'a mut V);
+    type IntoIter = btree_map::IterMut<'a, K, V>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter_mut()
+    }
+}
+
+impl Tracked<Game> {
+    /// The drawing temporarily swaps in the canonical world. A status
+    /// redraw returns it unchanged. Public callbacks that can change the
+    /// world invalidate the revision first (see `Session::with_live`).
+    pub(super) fn drawing_world(&mut self) -> &mut World {
+        &mut self.value.world
+    }
+}
+
 /// The local player's game.
 pub struct Play {
     /// The game.
-    pub game: Game,
+    pub game: Tracked<Game>,
     /// The local player's house; `None` in a watch game, a game of AI
     /// houses only that nobody at this machine plays (S-0412 Terms,
     /// *human participant*: a skirmish with none).
@@ -149,7 +231,7 @@ pub struct Play {
     /// S-0111 claim 17 draws them): an object is in one group at most, and
     /// the members of a group follow creation order. Interface state, not
     /// hashed.
-    pub groups: BTreeMap<ObjectId, GroupMark>,
+    pub groups: Tracked<BTreeMap<ObjectId, GroupMark>>,
     /// Whether an object was added to the selection, or the selection was
     /// cleared, since the last type-select tap (S-0214 claim 32: the next
     /// tap then sets the reach to *screen*).
@@ -204,7 +286,7 @@ pub struct Play {
     /// The tick that started each tab's flash (S-0411 claim 11).
     flash: [Option<i32>; hud::TABS],
     /// Active play time in 16-ms clock units, *E* of S-0414's result
-    /// duration, and the host time of the active interval's last frame.
+    /// duration, and the host time from which the next active interval counts.
     pub clock_units: i64,
     clock_last: Option<i64>,
     /// In a network game, the person's orders not yet handed to the
@@ -222,6 +304,20 @@ pub struct Play {
 
 fn icon_ready(w: &World, house: HouseId, t: TypeRef) -> bool {
     glasnost_sim::econ::sidebar::icon_state(w, house, t).is_some_and(|s| s.ready)
+}
+
+/// The control-group number `id` carries for `local` when it is currently a
+/// member of that group (S-0214 Terms and Edge cases): the mark belongs to
+/// `local` (or any house under `quirks.group_kept_on_owner_change`), and
+/// `id` is owned by `local` and on the map.
+fn own_group_member(w: &World, local: HouseId, id: ObjectId, m: GroupMark) -> Option<u8> {
+    // spec: S-0214 Edge cases (quirks.group_kept_on_owner_change: on, the number stays with the object whichever house gave it; off, a group belongs to the house that made it)
+    let kept = w.rules().quirks.group_kept_on_owner_change;
+    // spec: S-0214 Terms (a member is the local player's own at that moment and on the map: not carried and not inside a building)
+    ((kept || m.by == local)
+        && w.obj(id)
+            .is_some_and(|o| o.owner == Some(local) && o.on_map))
+    .then_some(m.group)
 }
 
 /// [`Play::eye`] for the played house `local`.
@@ -246,10 +342,10 @@ impl Play {
         let capture = crate::game::capture::Ring::new(&game);
         Self {
             capture,
-            game,
+            game: Tracked::new(game),
             local,
             selection: Vec::new(),
-            groups: BTreeMap::new(),
+            groups: Tracked::new(BTreeMap::new()),
             sel_reset: false,
             tool: Tool::Select,
             tab: 0,
@@ -297,6 +393,20 @@ impl Play {
         self.clock_last = Some(now_ms);
     }
 
+    /// spec: S-0414 claim 23, S-0201 claim 18. Count through the event that
+    /// may open Options. While paused, move only the starting point in case
+    /// this event resumes play before another input or redraw.
+    pub(super) fn sync_skirmish_clock(&mut self, now_ms: i64, paused: bool) {
+        if !self.clock_started {
+            return;
+        }
+        if paused {
+            self.clock_last = self.running().then_some(now_ms);
+        } else {
+            self.clock(now_ms, true);
+        }
+    }
+
     /// The world.
     pub fn world(&self) -> &World {
         &self.game.world
@@ -327,6 +437,11 @@ impl Play {
     /// Whether ticks may run: no failure and the game not over.
     pub fn running(&self) -> bool {
         self.failed.is_none() && self.outcome.is_none()
+    }
+
+    /// The tick that started each sidebar tab's flash (S-0411 claim 11).
+    pub(crate) fn flash_starts(&self) -> [Option<i32>; hud::TABS] {
+        self.flash
     }
 
     /// Sets the status lines' width budget from the battlefield view's
@@ -398,6 +513,18 @@ impl Play {
         }
         // spec: S-0213 claim 25 (removed when the count is strictly greater than the deadline, not at equality)
         self.messages.retain(|m| clock <= m.until);
+    }
+
+    /// Refreshes the presentation clock to host time `now_ms` before an input
+    /// event arrives after an idle sleep, without expiring existing lines yet
+    /// (S-0213 claim 25: lines expire at display updates, and a newly added
+    /// line takes the current 16 ms clock count as its start). Preserves the
+    /// `!clock_started` first-update time-base initialization.
+    pub(crate) fn sync_status_clock(&mut self, now_ms: i64) {
+        if self.clock_started {
+            // spec: S-0213 claim 25 (the 16 ms clock count)
+            self.status_clock = now_ms.div_euclid(CLOCK_MS);
+        }
     }
 
     /// Runs one tick: the AI thinks and the simulation steps
@@ -1126,18 +1253,12 @@ impl Play {
             return Vec::new();
         };
         let w = &self.game.world;
-        let kept = w.rules().quirks.group_kept_on_owner_change;
         self.groups
             .iter()
-            .filter(|(_, m)| usize::from(m.group) == g)
-            // spec: S-0214 Edge cases (quirks.group_kept_on_owner_change: on, the number stays with the object whichever house gave it; off, a group belongs to the house that made it)
-            .filter(|(_, m)| kept || m.by == local)
-            .map(|(&id, _)| id)
-            // spec: S-0214 Terms (a member is the local player's own at that moment and on the map: not carried and not inside a building)
-            .filter(|&id| {
-                w.obj(id)
-                    .is_some_and(|o| o.owner == Some(local) && o.on_map)
+            .filter(|&(&id, &m)| {
+                usize::from(m.group) == g && own_group_member(w, local, id, m).is_some()
             })
+            .map(|(&id, _)| id)
             .collect()
     }
 
@@ -1273,12 +1394,62 @@ impl Play {
     /// 17), for the drawing: only the local player's own members.
     pub fn group_digits(&self) -> BTreeMap<ObjectId, u8> {
         let mut out = BTreeMap::new();
-        for g in 0..GROUPS {
-            for id in self.group(g) {
-                out.insert(id, crate::mapview::combat::group_digit(g));
+        let Some(local) = self.local else {
+            return out;
+        };
+        if self.groups.is_empty() {
+            return out;
+        }
+        let w = &self.game.world;
+        for (&id, &m) in &self.groups {
+            if let Some(group) = own_group_member(w, local, id, m) {
+                let g = usize::from(group);
+                if g < GROUPS {
+                    out.insert(id, crate::mapview::combat::group_digit(g));
+                }
             }
         }
         out
+    }
+
+    /// Allocation-free single-pass summary of compact/touch quick-recall
+    /// control groups `1..=4`: `(populated_mask, active_group)`.
+    pub(crate) fn quick_groups(&self) -> (u8, Option<u8>) {
+        let Some(local) = self.local else {
+            return (0, None);
+        };
+        if self.groups.is_empty() {
+            return (0, None);
+        }
+        let w = &self.game.world;
+        let sel = &self.selection;
+        let sel_len = sel.len();
+        let mut counts = [0usize; 4];
+        let mut all_in_sel = [true; 4];
+        for (&id, &m) in &self.groups {
+            if !(1..=4).contains(&m.group) {
+                continue;
+            }
+            let Some(group) = own_group_member(w, local, id, m) else {
+                continue;
+            };
+            let idx = usize::from(group - 1);
+            counts[idx] += 1;
+            if sel_len > 0 && all_in_sel[idx] && !sel.contains(&id) {
+                all_in_sel[idx] = false;
+            }
+        }
+        let mut mask = 0u8;
+        let mut active = None;
+        for idx in 0..4 {
+            if counts[idx] > 0 {
+                mask |= 1 << idx;
+                if active.is_none() && sel_len > 0 && counts[idx] == sel_len && all_in_sel[idx] {
+                    active = Some(idx as u8 + 1);
+                }
+            }
+        }
+        (mask, active)
     }
 
     /// A key command for the selection (S-0213 table T2).
@@ -1560,3 +1731,152 @@ impl Play {
 #[cfg(test)]
 #[path = "play_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod group_unit_tests {
+    use super::*;
+    use glasnost_ai::fixture;
+    use glasnost_sim::rules::Kind as SimKind;
+    use glasnost_sim::testkit;
+
+    fn status_font() -> StatusFont {
+        let mut f = glasnost_fmt::fnt::Font::empty(2, 7, 9);
+        for c in 32u16..=126 {
+            let j = f.push_glyph(4, &["#########", "#", "#"]);
+            f.map_unit(c, Some(j));
+        }
+        StatusFont::new(f).expect("capital X is mapped")
+    }
+
+    #[test]
+    fn consuming_a_session_returns_its_loaded_map() {
+        use crate::game::session::Session;
+        use crate::mapview::load::Loaded;
+
+        let rules = fixture::rules();
+        let loaded = Loaded::bare(
+            fixture::map(),
+            rules.clone(),
+            fixture::catalogue(),
+            &fixture::setup(7),
+        )
+        .unwrap();
+        let session = Session::bare(loaded, "ownership".into(), None).unwrap();
+        let loaded: Loaded = session.into_resources().loaded;
+        assert!(std::sync::Arc::ptr_eq(
+            loaded.rules.as_ref().unwrap(),
+            &rules
+        ));
+    }
+
+    // spec: S-0111 claim 17 (control-group digits), S-0213 claim 22 (digits 1..=9 and 0 for group 10), S-0214 claim 33 (membership: local owner and on-map)
+    // nocite: our own compact/touch quick-recall summary for groups 1..=4
+    #[test]
+    fn single_pass_group_digits_and_quick_groups_match_reference() {
+        let rules = fixture::rules();
+        let map = fixture::map();
+        let mut setup = fixture::setup(7);
+        setup.houses[0].ai = false;
+        let game =
+            Game::new(rules, &map, "group-test", fixture::catalogue(), setup).expect("game builds");
+        let mut play = Play::new(game, Some(HouseId(0)));
+
+        // Empty groups fast-return.
+        assert!(play.group_digits().is_empty());
+        assert_eq!(play.quick_groups(), (0, None));
+
+        let mut ids = Vec::new();
+        {
+            let w = &mut play.game.world;
+            for i in 0..8 {
+                let c = fixture::at(i - 4, 0);
+                ids.push(testkit::spawn(w, SimKind::Vehicle, "GUNNER", 0, c, 0));
+            }
+        }
+
+        let rev0 = play.groups.revision();
+        play.selection = vec![ids[0], ids[1]];
+        play.make_group(1);
+        assert!(play.groups.revision() > rev0);
+
+        play.selection = vec![ids[2], ids[3]];
+        play.make_group(3);
+
+        // Group 0 displays digit 0 (group 10), outside quick-group mask 1..=4.
+        play.selection = vec![ids[4]];
+        play.make_group(0);
+
+        // Reference digits: owned, on-map, valid group, in id order.
+        let expected: BTreeMap<ObjectId, u8> = [
+            (ids[0], 1u8),
+            (ids[1], 1),
+            (ids[2], 3),
+            (ids[3], 3),
+            (ids[4], 0),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(play.group_digits(), expected);
+        assert_eq!(play.group(1), vec![ids[0], ids[1]]);
+        assert_eq!(play.group(3), vec![ids[2], ids[3]]);
+        assert_eq!(play.group(0), vec![ids[4]]);
+
+        // Mask bits 0 (group 1) and 2 (group 3) populated; active is None since group 0 is selected.
+        assert_eq!(play.quick_groups(), ((1 << 0) | (1 << 2), None));
+
+        // Selecting exact members of group 3 activates pill 3.
+        play.selection = vec![ids[3], ids[2]];
+        assert_eq!(play.quick_groups(), ((1 << 0) | (1 << 2), Some(3)));
+
+        // Taking an object off-map excludes it from group(), group_digits(), and quick_groups().
+        play.game.world.obj_mut(ids[0]).unwrap().on_map = false;
+        play.game.world.obj_mut(ids[1]).unwrap().on_map = false;
+        assert!(play.group(1).is_empty());
+        assert_eq!(play.quick_groups(), (1 << 2, Some(3)));
+        assert_eq!(
+            play.group_digits(),
+            [(ids[2], 3u8), (ids[3], 3), (ids[4], 0)]
+                .into_iter()
+                .collect()
+        );
+    }
+
+    // spec: S-0213 claim 25 (status lines expire at clock count + 480 on the 16 ms clock; lines added before the first update take its clock as their base)
+    #[test]
+    fn sync_status_clock_keeps_messages_alive_after_idle_sleep() {
+        let rules = fixture::rules();
+        let map = fixture::map();
+        let mut setup = fixture::setup(7);
+        setup.houses[0].ai = false;
+        let game =
+            Game::new(rules, &map, "clock-test", fixture::catalogue(), setup).expect("game builds");
+        let mut play = Play::new(game, Some(HouseId(0)));
+        play.status_font = Some(status_font());
+
+        // Before the first display update, sync_status_clock preserves !clock_started.
+        play.say("early");
+        play.sync_status_clock(1_000);
+        assert!(!play.clock_started);
+        assert_eq!(play.status_clock, 0);
+        play.update_messages(1_000);
+        assert!(play.clock_started);
+        assert_eq!(play.messages.len(), 1);
+        assert_eq!(
+            play.messages[0].until,
+            1_000_i64.div_euclid(CLOCK_MS) + MESSAGE_CLOCKS
+        );
+
+        // After an idle sleep longer than MESSAGE_CLOCKS * CLOCK_MS (7,680 ms),
+        // syncing before input stamps the new message at the woken host clock.
+        let woken = 20_000;
+        play.sync_status_clock(woken);
+        play.say("after-idle");
+        play.update_messages(woken);
+        assert_eq!(play.messages.len(), 1);
+        assert_eq!(play.messages[0].text(), "after-idle");
+        assert_eq!(
+            play.messages[0].until,
+            woken.div_euclid(CLOCK_MS) + MESSAGE_CLOCKS
+        );
+    }
+}
