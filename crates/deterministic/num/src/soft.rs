@@ -219,11 +219,107 @@ fn shr_jam(m: u128, s: u32) -> u128 {
     }
 }
 
+// nocite: IEEE 754 binary64 field layout masks
+const F64_SIGN_BIT: u64 = 1u64 << 63;
+const F64_MAG_MASK: u64 = !F64_SIGN_BIT;
+const F64_EXP_MASK: u64 = 0x7ff;
+const F64_FRAC_MASK: u64 = (1u64 << 52) - 1;
+const F64_HIDDEN_BIT: u64 = 1u64 << 52;
+const F64_INF_MAG: u64 = 0x7ff0_0000_0000_0000;
+const F64_MAX_FINITE_MAG: u64 = 0x7fef_ffff_ffff_ffff;
+
+// nocite: IEEE 754 binary32 field layout masks
+const F32_MAG_MASK: u32 = 0x7fff_ffff;
+const F32_INF_MAG: u32 = 0x7f80_0000;
+
 /// Extra bits kept below the operands in additions and divisions.
 // nocite: working precision of this implementation, not game behaviour
 const GUARD: u32 = 70;
 
-fn add_impl(f: Fmt, a: u64, b: u64, mode: Rounding) -> u64 {
+/// Fast `u64` addition for normal finite binary64 operands (and signed zeros),
+/// falling back to [`add_impl_slow`] for subnormals, infinities, NaNs and
+/// subnormal underflow.
+fn add_f64(a: u64, b: u64, mode: Rounding) -> u64 {
+    let mag_a = a & F64_MAG_MASK;
+    let mag_b = b & F64_MAG_MASK;
+    let exp_a = mag_a >> 52;
+    let exp_b = mag_b >> 52;
+
+    if exp_a.wrapping_sub(1) >= 0x7fe || exp_b.wrapping_sub(1) >= 0x7fe {
+        if mag_a == 0 {
+            if mag_b == 0 {
+                // -0.0 + -0.0 = -0.0; every other signed-zero sum is +0.0.
+                return a & b;
+            }
+            if exp_b < F64_EXP_MASK {
+                return b;
+            }
+        } else if mag_b == 0 && exp_a < F64_EXP_MASK {
+            return a;
+        }
+        return add_impl_slow(DOUBLE, a, b, mode);
+    }
+
+    let (sign_big, mag_big, exp_big, mag_small, exp_small) = if mag_a >= mag_b {
+        (a & F64_SIGN_BIT, mag_a, exp_a, mag_b, exp_b)
+    } else {
+        (b & F64_SIGN_BIT, mag_b, exp_b, mag_a, exp_a)
+    };
+    let same_sign = (a ^ b) & F64_SIGN_BIT == 0;
+    let d = exp_big - exp_small;
+
+    // 53-bit significands aligned to 56 bits: 53 significand + guard/round/sticky.
+    let a_big = ((mag_big & F64_FRAC_MASK) | F64_HIDDEN_BIT) << 3;
+    let m_small = (mag_small & F64_FRAC_MASK) | F64_HIDDEN_BIT;
+    let a_small = if d <= 3 {
+        m_small << (3 - d)
+    } else if d < 55 {
+        let s = d - 3;
+        let lost = m_small & ((1u64 << s) - 1);
+        (m_small >> s) | u64::from(lost != 0)
+    } else {
+        1
+    };
+
+    let (sig, exp_out) = if same_sign {
+        let sum = a_big + a_small;
+        if sum >= (1u64 << 56) {
+            let e = exp_big + 1;
+            if e >= F64_EXP_MASK {
+                return match mode {
+                    Rounding::TowardZero => sign_big | F64_MAX_FINITE_MAG,
+                    Rounding::Nearest => sign_big | F64_INF_MAG,
+                };
+            }
+            ((sum >> 1) | (sum & 1), e)
+        } else {
+            (sum, exp_big)
+        }
+    } else {
+        let diff = a_big - a_small;
+        if diff == 0 {
+            // Exact cancellation x + (-x) is +0.0 under both RN and RZ.
+            return 0;
+        }
+        let shift = u64::from(diff.leading_zeros() - 8);
+        if exp_big <= shift {
+            return add_impl_slow(DOUBLE, a, b, mode);
+        }
+        (diff << shift, exp_big - shift)
+    };
+
+    // sig is normalised in [2^55, 2^56) with 1 <= exp_out <= 0x7fe.
+    let q = sig >> 3;
+    let rem = sig & 7;
+    let round_up = mode == Rounding::Nearest && (rem + (q & 1) > 4);
+    // q carries the hidden bit at bit 52, so ((exp_out - 1) << 52) + q packs exp_out
+    // and frac, and adding 1 on carry increments exp_out (into 0x7ff = Inf under RN).
+    sign_big | (((exp_out - 1) << 52) + q + u64::from(round_up))
+}
+
+#[cold]
+#[inline(never)]
+fn add_impl_slow(f: Fmt, a: u64, b: u64, mode: Rounding) -> u64 {
     let (va, vb) = (decode(f, a), decode(f, b));
     match (va, vb) {
         (Val::NaN, _) | (_, Val::NaN) => f.quiet_nan(),
@@ -365,13 +461,25 @@ fn div_impl(f: Fmt, a: u64, b: u64, mode: Rounding) -> u64 {
     }
 }
 
+/// Monotone signed ordering key for a non-NaN binary64 value (`mag = bits & F64_MAG_MASK`).
+/// Maps both `-0.0` and `+0.0` to `0` while preserving exact numeric order on `[-Inf, +Inf]`.
+#[inline]
+fn order_key_f64(bits: u64, mag: u64) -> i64 {
+    if (bits as i64) < 0 {
+        -(mag as i64)
+    } else {
+        mag as i64
+    }
+}
+
 impl F64 {
     /// Positive zero.
     pub const ZERO: F64 = F64(0);
 
     /// Whether the value is a NaN.
+    #[inline]
     pub fn is_nan(self) -> bool {
-        decode(DOUBLE, self.0) == Val::NaN
+        (self.0 & F64_MAG_MASK) > F64_INF_MAG
     }
 
     /// Whether the sign bit is set.
@@ -419,12 +527,12 @@ impl F64 {
 
     /// `self + other`.
     pub fn add(self, other: F64, mode: Rounding) -> F64 {
-        F64(add_impl(DOUBLE, self.0, other.0, mode))
+        F64(add_f64(self.0, other.0, mode))
     }
 
     /// `self − other`.
     pub fn sub(self, other: F64, mode: Rounding) -> F64 {
-        F64(add_impl(DOUBLE, self.0, other.negated().0, mode))
+        F64(add_f64(self.0, other.negated().0, mode))
     }
 
     /// `self × other`.
@@ -449,14 +557,23 @@ impl F64 {
 
     /// The narrowing to single precision (S-0205 claim 5).
     pub fn to_f32(self, mode: Rounding) -> F32 {
-        match decode(DOUBLE, self.0) {
-            Val::NaN => F32(SINGLE.quiet_nan() as u32),
-            Val::Inf(n) => F32(SINGLE.infinity(n) as u32),
-            Val::Zero(n) => F32(SINGLE.zero(n) as u32),
-            Val::Finite { neg, m, e } => {
-                F32(round_pack(SINGLE, neg, u128::from(m) << 2, e - 2, mode) as u32)
+        let bits = self.0;
+        let sign = ((bits >> 32) as u32) & 0x8000_0000;
+        let exp = ((bits >> 52) & F64_EXP_MASK) as u32;
+        if (897..=1150).contains(&exp) {
+            let frac = bits & F64_FRAC_MASK;
+            let frac23 = (frac >> 29) as u32;
+            let mut mag = ((exp - 896) << 23) | frac23;
+            if mode == Rounding::Nearest {
+                let rem = frac & 0x1fff_ffff;
+                mag += u32::from(rem + u64::from(frac23 & 1) > 0x1000_0000);
             }
+            return F32(sign | mag);
         }
+        if (bits & F64_MAG_MASK) == 0 {
+            return F32(sign);
+        }
+        to_f32_slow(bits, mode)
     }
 
     /// Truncation toward zero to a whole number, as an `i128` (exact for
@@ -486,12 +603,26 @@ impl F64 {
     /// The conversion to an integer of S-0205 claim 7, common form: the
     /// value truncated toward zero and wrapped modulo 2^32 when its
     /// magnitude is below 2^63; 0 otherwise (infinities and NaN included).
+    #[inline]
     pub fn to_i32_common(self) -> i32 {
         // spec: S-0205 claim 7 (zero at 2^63 and above; truncate and wrap below)
-        let limit: i128 = 1 << 63;
-        match self.trunc_i128() {
-            Some(t) if t.abs() < limit && !self.at_least_2_63() => t as i32,
-            _ => 0,
+        let bits = self.0;
+        let biased_exp = (bits >> 52) & F64_EXP_MASK;
+        let exp = biased_exp.wrapping_sub(1023);
+        if exp >= 63 {
+            return 0;
+        }
+        let m = (bits & F64_FRAC_MASK) | F64_HIDDEN_BIT;
+        let mag = if exp <= 52 {
+            m >> (52 - exp)
+        } else {
+            m << (exp - 52)
+        };
+        let wrapped = mag as u32;
+        if (bits as i64) < 0 {
+            wrapped.wrapping_neg() as i32
+        } else {
+            wrapped as i32
         }
     }
 
@@ -505,21 +636,15 @@ impl F64 {
         }
     }
 
-    fn at_least_2_63(self) -> bool {
-        match decode(DOUBLE, self.0) {
-            // spec: S-0205 claim 7 (the zero threshold is 2^63)
-            Val::Finite { m, e, .. } => e + 64 - m.leading_zeros() as i32 > 63,
-            Val::Inf(_) | Val::NaN => true,
-            Val::Zero(_) => false,
-        }
-    }
-
     /// Exact numeric comparison (S-0205 claim 4); `None` when either is NaN.
+    #[inline]
     pub fn cmp_num(self, other: F64) -> Option<std::cmp::Ordering> {
-        if self.is_nan() || other.is_nan() {
+        let mag_a = self.0 & F64_MAG_MASK;
+        let mag_b = other.0 & F64_MAG_MASK;
+        if mag_a > F64_INF_MAG || mag_b > F64_INF_MAG {
             return None;
         }
-        Some(order_key(DOUBLE, self.0).cmp(&order_key(DOUBLE, other.0)))
+        Some(order_key_f64(self.0, mag_a).cmp(&order_key_f64(other.0, mag_b)))
     }
 
     /// `self < other`, exact.
@@ -598,15 +723,23 @@ impl F32 {
     }
 
     /// Whether the value is a NaN.
+    #[inline]
     pub fn is_nan(self) -> bool {
-        decode(SINGLE, u64::from(self.0)) == Val::NaN
+        (self.0 & F32_MAG_MASK) > F32_INF_MAG
     }
 }
 
-/// A key that orders non-NaN bit patterns numerically.
-fn order_key(f: Fmt, bits: u64) -> i128 {
-    let mag = i128::from(bits & !f.sign_bit());
-    if bits & f.sign_bit() != 0 { -mag } else { mag }
+#[cold]
+#[inline(never)]
+fn to_f32_slow(bits: u64, mode: Rounding) -> F32 {
+    match decode(DOUBLE, bits) {
+        Val::NaN => F32(SINGLE.quiet_nan() as u32),
+        Val::Inf(n) => F32(SINGLE.infinity(n) as u32),
+        Val::Zero(n) => F32(SINGLE.zero(n) as u32),
+        Val::Finite { neg, m, e } => {
+            F32(round_pack(SINGLE, neg, u128::from(m) << 2, e - 2, mode) as u32)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -806,6 +939,389 @@ mod tests {
                 (v as f64).to_bits(),
                 "{v}"
             );
+        }
+    }
+
+    /// Reference `to_i32_common` using `trunc_i128` + `decode`, matching the
+    /// pre-fast-path implementation bit-for-bit.
+    fn ref_to_i32_common(x: F64) -> i32 {
+        let limit: i128 = 1 << 63;
+        let at_least_2_63 = match decode(DOUBLE, x.0) {
+            Val::Finite { m, e, .. } => e + 64 - m.leading_zeros() as i32 > 63,
+            Val::Inf(_) | Val::NaN => true,
+            Val::Zero(_) => false,
+        };
+        match x.trunc_i128() {
+            Some(t) if t.abs() < limit && !at_least_2_63 => t as i32,
+            _ => 0,
+        }
+    }
+
+    // spec: S-0205 claims 4 and 5 (double-precision addition and subtraction under round-toward-zero and round-to-nearest)
+    #[allow(clippy::disallowed_types, clippy::float_arithmetic, clippy::float_cmp)]
+    #[test]
+    fn add_fast_path_matches_slow_and_host_matrix_and_fuzz() {
+        let check_pair = |a: u64, b: u64| {
+            for mode in [RZ, RN] {
+                let got = add_f64(a, b, mode);
+                let want = add_impl_slow(DOUBLE, a, b, mode);
+                assert_eq!(
+                    got, want,
+                    "add mismatch ({mode:?}): a={a:#018x}, b={b:#018x}"
+                );
+                // Also verify subtraction via F64::sub.
+                let got_sub = F64(a).sub(F64(b), mode).0;
+                let want_sub = add_impl_slow(DOUBLE, a, b ^ F64_SIGN_BIT, mode);
+                assert_eq!(
+                    got_sub, want_sub,
+                    "sub mismatch ({mode:?}): a={a:#018x}, b={b:#018x}"
+                );
+            }
+            let (xa, xb) = (f64::from_bits(a), f64::from_bits(b));
+            let host_sum = xa + xb;
+            let got_rn = F64(a).add(F64(b), RN);
+            if host_sum.is_nan() {
+                assert!(got_rn.is_nan(), "expected NaN for {a:#018x} + {b:#018x}");
+            } else {
+                assert_eq!(
+                    got_rn.0,
+                    host_sum.to_bits(),
+                    "host RN mismatch: a={a:#018x} ({xa:e}), b={b:#018x} ({xb:e})"
+                );
+            }
+        };
+
+        // Signed zeros, infinities, NaNs (including signaling/negative/payload NaNs),
+        // subnormals, normal boundaries, and max_finite.
+        let specials: [u64; 18] = [
+            0x0000_0000_0000_0000, // +0.0
+            0x8000_0000_0000_0000, // -0.0
+            0x0000_0000_0000_0001, // +min subnormal
+            0x8000_0000_0000_0001, // -min subnormal
+            0x000f_ffff_ffff_ffff, // +max subnormal
+            0x800f_ffff_ffff_ffff, // -max subnormal
+            0x0010_0000_0000_0000, // +min normal
+            0x8010_0000_0000_0000, // -min normal
+            0x001f_ffff_ffff_ffff, // exp=1 max frac
+            0x0020_0000_0000_0000, // exp=2 min frac
+            0x3ff0_0000_0000_0000, // +1.0
+            0xbff0_0000_0000_0000, // -1.0
+            0x7fef_ffff_ffff_ffff, // +max finite
+            0xffef_ffff_ffff_ffff, // -max finite
+            0x7ff0_0000_0000_0000, // +Inf
+            0xfff0_0000_0000_0000, // -Inf
+            0x7ff0_0000_0000_0001, // +sNaN
+            0xfff8_0000_0000_0042, // -qNaN with payload
+        ];
+        for &a in &specials {
+            for &b in &specials {
+                check_pair(a, b);
+            }
+        }
+
+        // Every critical exponent difference d in 0..=60, testing power-of-2 big
+        // (m_big = 2^52), big = 2^52 + 1, big = 2^53 - 1, and small fractions that
+        // hit exact ties, ties ± 1 bit, and odd/even q with sticky bits.
+        let big_fracs: [u64; 5] = [0, 1, 2, F64_FRAC_MASK - 1, F64_FRAC_MASK];
+        let small_fracs: [u64; 9] = [
+            0,
+            1,
+            2,
+            1 << 50,
+            (1 << 51) - 1,
+            1 << 51,
+            (1 << 51) + 1,
+            F64_FRAC_MASK - 1,
+            F64_FRAC_MASK,
+        ];
+        for exp_big in [1u64, 2, 3, 52, 53, 54, 55, 1023, 0x7fd, 0x7fe] {
+            for d in 0u64..=60 {
+                if exp_big <= d {
+                    continue;
+                }
+                let exp_small = exp_big - d;
+                for &fb in &big_fracs {
+                    for &fs in &small_fracs {
+                        let a_pos = (exp_big << 52) | fb;
+                        let b_pos = (exp_small << 52) | fs;
+                        for (sa, sb) in [
+                            (0u64, 0u64),
+                            (0, F64_SIGN_BIT),
+                            (F64_SIGN_BIT, 0),
+                            (F64_SIGN_BIT, F64_SIGN_BIT),
+                        ] {
+                            check_pair(a_pos | sa, b_pos | sb);
+                            check_pair(b_pos | sb, a_pos | sa);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Adversarial near-cancellation across subnormal boundary and normal range.
+        for exp in [1u64, 2, 10, 52, 53, 54, 1023] {
+            for shift in 0u32..=52 {
+                let delta = 1u64 << shift;
+                let a = (exp << 52) | (delta & F64_FRAC_MASK);
+                let b = F64_SIGN_BIT | (exp << 52);
+                check_pair(a, b);
+                check_pair(b, a);
+                // Exact cancellation -> +0.0.
+                check_pair(a, a ^ F64_SIGN_BIT);
+            }
+        }
+
+        // Pseudo-random fuzz across all exponent differences and special classes.
+        let mut g = Lcg(0xadd5_0f7f_10a7_0001);
+        for i in 0..200_000 {
+            let mut a = g.next();
+            let mut b = g.next();
+            let exps = match i % 6 {
+                0 => {
+                    // Close exponents (d in 0..=4) to hit cancellation & carry.
+                    let ea = ((a >> 52) & F64_EXP_MASK).clamp(1, 0x7fe);
+                    let eb = ea.saturating_sub(g.next() % 5).max(1);
+                    Some((ea, eb))
+                }
+                1 => {
+                    // Boundary d in 50..=58 (guard/round/sticky transition).
+                    let ea = ((a >> 52) & F64_EXP_MASK).clamp(60, 0x7fe);
+                    let eb = ea - (50 + (g.next() % 9));
+                    Some((ea, eb))
+                }
+                2 => {
+                    // Low exponents (1..=60) for subnormal cancellation fallback.
+                    Some((1 + (g.next() % 60), 1 + (g.next() % 60)))
+                }
+                3 => {
+                    // High exponents (0x7fc..=0x7fe) for overflow rounding.
+                    Some((0x7fc + (g.next() % 3), 0x7fc + (g.next() % 3)))
+                }
+                _ => None,
+            };
+            if let Some((ea, eb)) = exps {
+                let keep = F64_SIGN_BIT | F64_FRAC_MASK;
+                a = (a & keep) | (ea << 52);
+                b = (b & keep) | (eb << 52);
+            }
+            check_pair(a, b);
+        }
+    }
+
+    // spec: S-0205 claims 4 and 5 (narrowing from double to single precision under round-toward-zero and round-to-nearest)
+    #[allow(clippy::disallowed_types, clippy::float_arithmetic, clippy::float_cmp)]
+    #[test]
+    fn to_f32_fast_path_matches_slow_and_host_matrix() {
+        let check = |bits: u64| {
+            for mode in [RZ, RN] {
+                assert_eq!(
+                    F64(bits).to_f32(mode),
+                    to_f32_slow(bits, mode),
+                    "to_f32 mismatch ({mode:?}): bits={bits:#018x}"
+                );
+            }
+            let host = f64::from_bits(bits) as f32;
+            let got = F64(bits).to_f32(RN);
+            if host.is_nan() {
+                assert!(got.is_nan(), "expected NaN for {bits:#018x}");
+            } else {
+                assert_eq!(
+                    got.0,
+                    host.to_bits(),
+                    "to_f32 RN host mismatch: bits={bits:#018x}"
+                );
+            }
+        };
+
+        // Every critical exponent including subnormal, underflow/normal boundary (896/897),
+        // normal/overflow boundary (1150/1151), and Inf/NaN (2047).
+        let exps: [u64; 18] = [
+            0, 1, 872, 873, 874, 895, 896, 897, 898, 1022, 1023, 1024, 1149, 1150, 1151, 1152,
+            2046, 2047,
+        ];
+        // Test even/odd frac23 values (0, 1, 2, max-1, max) combined with every
+        // critical 29-bit remainder around 0, half (0x1000_0000), and max (0x1fff_ffff).
+        let frac23s: [u64; 5] = [0, 1, 2, 0x7f_fffe, 0x7f_ffff];
+        let rems: [u64; 7] = [
+            0,
+            1,
+            0x0fff_ffff,
+            0x1000_0000,
+            0x1000_0001,
+            0x1fff_fffe,
+            0x1fff_ffff,
+        ];
+        for sign in [0u64, F64_SIGN_BIT] {
+            for &exp in &exps {
+                for &f23 in &frac23s {
+                    for &rem in &rems {
+                        check(sign | (exp << 52) | (f23 << 29) | rem);
+                    }
+                }
+            }
+        }
+    }
+
+    // spec: S-0205 claim 7 (common-form conversion to integer: truncate and wrap below 2^63, zero at 2^63 and above)
+    #[test]
+    fn to_i32_common_matches_reference_at_every_exponent() {
+        let fracs: [u64; 8] = [
+            0,
+            1,
+            2,
+            (1 << 20) + 1,
+            1 << 51,
+            (1 << 51) | 1,
+            F64_FRAC_MASK - 1,
+            F64_FRAC_MASK,
+        ];
+        for sign in [0u64, F64_SIGN_BIT] {
+            for exp in 0u64..=2047 {
+                for &frac in &fracs {
+                    let x = F64(sign | (exp << 52) | frac);
+                    assert_eq!(
+                        x.to_i32_common(),
+                        ref_to_i32_common(x),
+                        "to_i32_common mismatch: bits={:#018x} (exp={exp})",
+                        x.0
+                    );
+                }
+            }
+        }
+        // Specific boundary values around 2^63: largest double below 2^63 is 2^63 - 1024.
+        let below_2_63 = F64((1085u64 << 52) | F64_FRAC_MASK);
+        let at_2_63 = F64(1086u64 << 52);
+        assert_eq!(below_2_63.to_i32_common(), -1024);
+        assert_eq!(below_2_63.negated().to_i32_common(), 1024);
+        assert_eq!(at_2_63.to_i32_common(), 0);
+        assert_eq!(at_2_63.negated().to_i32_common(), 0);
+    }
+
+    // spec: S-0205 claim 4 (exact numeric comparisons and NaN classification)
+    #[allow(clippy::disallowed_types)]
+    #[test]
+    fn cmp_num_and_is_nan_match_host_matrix() {
+        let vals: [u64; 22] = [
+            0xfff0_0000_0000_0000, // -Inf
+            0xffef_ffff_ffff_ffff, // -max finite
+            0xc000_0000_0000_0000, // -2.0
+            0xbff0_0000_0000_0000, // -1.0
+            0x8010_0000_0000_0000, // -min normal
+            0x800f_ffff_ffff_ffff, // -max subnormal
+            0x8000_0000_0000_0001, // -min subnormal
+            0x8000_0000_0000_0000, // -0.0
+            0x0000_0000_0000_0000, // +0.0
+            0x0000_0000_0000_0001, // +min subnormal
+            0x000f_ffff_ffff_ffff, // +max subnormal
+            0x0010_0000_0000_0000, // +min normal
+            0x3ff0_0000_0000_0000, // +1.0
+            0x4000_0000_0000_0000, // +2.0
+            0x7fef_ffff_ffff_ffff, // +max finite
+            0x7ff0_0000_0000_0000, // +Inf
+            0x7ff0_0000_0000_0001, // +sNaN
+            0x7ff8_0000_0000_0000, // +qNaN
+            0x7fff_ffff_ffff_ffff, // +max NaN
+            0xfff0_0000_0000_0001, // -sNaN
+            0xfff8_0000_0000_0000, // -qNaN
+            0xffff_ffff_ffff_ffff, // -max NaN
+        ];
+        for &a in &vals {
+            let fa = f64::from_bits(a);
+            assert_eq!(F64(a).is_nan(), fa.is_nan(), "F64::is_nan({a:#018x})");
+            for &b in &vals {
+                let fb = f64::from_bits(b);
+                assert_eq!(
+                    F64(a).cmp_num(F64(b)),
+                    fa.partial_cmp(&fb),
+                    "cmp_num({a:#018x}, {b:#018x})"
+                );
+            }
+        }
+
+        let f32_vals: [u32; 10] = [
+            0x0000_0000,
+            0x8000_0000,
+            0x7f7f_ffff,
+            0x7f80_0000,
+            0x7f80_0001,
+            0x7fff_ffff,
+            0xff7f_ffff,
+            0xff80_0000,
+            0xff80_0001,
+            0xffff_ffff,
+        ];
+        for bits in f32_vals {
+            assert_eq!(
+                F32(bits).is_nan(),
+                f32::from_bits(bits).is_nan(),
+                "F32::is_nan({bits:#010x})"
+            );
+        }
+    }
+
+    // spec: S-0205 claims 4 and 5 (deterministic canonical quiet NaN bit patterns on arithmetic and narrowing)
+    #[test]
+    fn nan_canonicalization_exact_bit_patterns() {
+        // nocite: IEEE 754 canonical quiet NaN bit patterns (binary64 and binary32)
+        const CANON_F64_QNAN: u64 = 0x7ff8_0000_0000_0000;
+        const CANON_F32_QNAN: u32 = 0x7fc0_0000;
+
+        let nans: [u64; 8] = [
+            0x7ff0_0000_0000_0001, // +sNaN (min payload)
+            0x7ff7_ffff_ffff_ffff, // +sNaN (max payload)
+            0xfff0_0000_0000_0001, // -sNaN (min payload)
+            0xfff7_ffff_ffff_ffff, // -sNaN (max payload)
+            0x7ff8_0000_0000_0000, // +qNaN (canonical)
+            0x7ff8_1234_5678_9abc, // +qNaN (payload)
+            0xfff8_0000_0000_0000, // -qNaN (zero payload)
+            0xffff_ffff_ffff_ffff, // -qNaN (all-ones payload)
+        ];
+        let others: [u64; 6] = [
+            0x0000_0000_0000_0000, // +0.0
+            0x8000_0000_0000_0000, // -0.0
+            0x3ff0_0000_0000_0000, // +1.0
+            0xbff0_0000_0000_0000, // -1.0
+            0x7ff0_0000_0000_0000, // +Inf
+            0xfff0_0000_0000_0000, // -Inf
+        ];
+
+        for mode in [RZ, RN] {
+            for &nan in &nans {
+                assert_eq!(
+                    F64(nan).to_f32(mode).0,
+                    CANON_F32_QNAN,
+                    "to_f32({nan:#018x}, {mode:?})"
+                );
+                for &other in others.iter().chain(nans.iter()) {
+                    assert_eq!(
+                        F64(nan).add(F64(other), mode).0,
+                        CANON_F64_QNAN,
+                        "add({nan:#018x}, {other:#018x}, {mode:?})"
+                    );
+                    assert_eq!(
+                        F64(other).add(F64(nan), mode).0,
+                        CANON_F64_QNAN,
+                        "add({other:#018x}, {nan:#018x}, {mode:?})"
+                    );
+                    assert_eq!(
+                        F64(nan).sub(F64(other), mode).0,
+                        CANON_F64_QNAN,
+                        "sub({nan:#018x}, {other:#018x}, {mode:?})"
+                    );
+                    assert_eq!(
+                        F64(other).sub(F64(nan), mode).0,
+                        CANON_F64_QNAN,
+                        "sub({other:#018x}, {nan:#018x}, {mode:?})"
+                    );
+                }
+            }
+
+            let pos_inf = F64(0x7ff0_0000_0000_0000);
+            let neg_inf = F64(0xfff0_0000_0000_0000);
+            assert_eq!(pos_inf.add(neg_inf, mode).0, CANON_F64_QNAN);
+            assert_eq!(neg_inf.add(pos_inf, mode).0, CANON_F64_QNAN);
+            assert_eq!(pos_inf.sub(pos_inf, mode).0, CANON_F64_QNAN);
+            assert_eq!(neg_inf.sub(neg_inf, mode).0, CANON_F64_QNAN);
         }
     }
 }
