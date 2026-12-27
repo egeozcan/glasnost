@@ -1049,7 +1049,7 @@ struct Known {
     foundation: Option<(i32, i32)>,
 }
 
-/// [`free_among`]'s answers over the map's coordinate square, for every gap
+/// [`free_among_footprint`]'s answers over the map's coordinate square, for every gap
 /// up to [`GAP`] and no object left out (design: own AI, #52 and #57: the
 /// placement searches asked the free-gap test of every known object for
 /// every cell they tried). A building blocks cell `k` at gap `g` exactly
@@ -1110,8 +1110,8 @@ impl Blocked {
         ok.then(|| (c.y * self.side + c.x) as usize)
     }
 
-    /// [`free_among`] with no object left out, when every cell lies in the
-    /// square; none when one does not (the caller asks [`free_among`]).
+    /// `free_among` with no object left out, when every cell lies in the
+    /// square; none when one does not (the caller asks `free_among`).
     #[cfg(test)]
     fn free(&self, cells: &[CellXY], gap: i32) -> Option<bool> {
         if !(0..=GAP).contains(&gap) {
@@ -1125,7 +1125,7 @@ impl Blocked {
         Some(free)
     }
 
-    /// Allocation-free [`Blocked::free`] directly over a building's foundation
+    /// Allocation-free `Blocked::free` directly over a building's foundation
     /// footprint (matching `placement::foundation_cells_of`, including the
     /// `(2, 1)` refinery skip).
     fn free_footprint(&self, p: &placement::PlaceType, top_left: CellXY, gap: i32) -> Option<bool> {
@@ -1169,7 +1169,7 @@ fn explored_with(w: &World, house: HouseId, p: &placement::PlaceType, top_left: 
     })
 }
 
-/// Allocation-free [`free_among`] over a building's foundation footprint.
+/// Allocation-free `free_among` over a building's foundation footprint.
 fn free_among_footprint(
     known: &[Known],
     p: &placement::PlaceType,
@@ -1615,8 +1615,18 @@ impl Script {
         *self.placed.0.borrow_mut() = Some(Kept::default());
     }
 
+    /// Standalone entry points own a fresh memo. A caller that already
+    /// started a think keeps its roster and answers through the handoff.
+    pub(crate) fn begin_think_if_idle(&self) -> bool {
+        if self.placed.thinking() {
+            return false;
+        }
+        self.begin_think();
+        true
+    }
+
     /// [`Script::begin_think`] with the house's own list already made: the
-    /// list [`Script::own`] would scan for, from [`own_by_house`]'s one pass
+    /// list [`Script::own`] would scan for, from one pass over all houses
     /// (design: own AI, AP1's seam: on a tick between thinks that scan was
     /// most of what `rebuild_yard`, which asks it first, cost).
     pub(crate) fn begin_think_with_own(&self, own: Arc<[ObjectId]>) {
@@ -2757,59 +2767,74 @@ impl Script {
     fn find_harvesters_wanted(&self, w: &World) -> usize {
         let mut centres = self.field_centres(w);
         centres.extend(self.home(w));
+        centres.sort_unstable_by_key(|c| (c.y, c.x));
+        centres.dedup();
+        // nocite: design. Bound work per centre by the local search square.
+        // A loaded home can be far outside the map. Reject distant cells
+        // before dist2 subtracts either coordinate.
+        let side = (2 * FIELD_REACH + 1) as usize;
+        let cached_ore = self
+            .placed
+            .0
+            .borrow()
+            .as_ref()
+            .and_then(|m| m.ore.clone())
+            .filter(|ore| ore.len() <= side * side);
         let reach = i64::from(FIELD_REACH) * i64::from(FIELD_REACH);
-        let cached_ore = self.placed.0.borrow().as_ref().and_then(|m| m.ore.clone());
-        let count =
-            if centres.is_empty() {
-                0
-            } else if let Some(ore) = cached_ore {
-                ore.iter()
-                    .filter(|&&(x, _)| centres.iter().any(|&c| dist2(x, c) <= reach))
-                    .count()
-            } else {
-                centres.sort_unstable_by_key(|c| (c.y, c.x));
-                centres.dedup();
-                if centres.len() == 1 {
-                    let c = centres[0];
-                    let mut found: usize = 0;
-                    for dy in -FIELD_REACH..=FIELD_REACH {
-                        for dx in -FIELD_REACH..=FIELD_REACH {
-                            if dx * dx + dy * dy <= FIELD_REACH * FIELD_REACH {
-                                let x = CellXY::new(c.x + dx, c.y + dy);
-                                if w.cells
-                                    .grid
-                                    .get(x)
-                                    .is_some_and(|cell| cell.overlay != glasnost_map::NO_OVERLAY)
-                                    && resource::resource_at(w, x).is_some()
-                                    && shroud::explored(w, self.house, x)
-                                {
-                                    found += 1;
-                                }
-                            }
+        let count = if centres.is_empty() {
+            0
+        } else if let Some(ore) = cached_ore {
+            ore.iter()
+                .filter(|&&(x, _)| {
+                    centres.iter().any(|&c| {
+                        x.x.abs_diff(c.x) <= FIELD_REACH as u32
+                            && x.y.abs_diff(c.y) <= FIELD_REACH as u32
+                            && dist2(x, c) <= reach
+                    })
+                })
+                .count()
+        } else if centres.len() == 1 {
+            let c = centres[0];
+            let mut found: usize = 0;
+            for dy in -FIELD_REACH..=FIELD_REACH {
+                for dx in -FIELD_REACH..=FIELD_REACH {
+                    if dx * dx + dy * dy <= FIELD_REACH * FIELD_REACH {
+                        let x = CellXY::new(c.x + dx, c.y + dy);
+                        if w.cells
+                            .grid
+                            .get(x)
+                            .is_some_and(|cell| cell.overlay != glasnost_map::NO_OVERLAY)
+                            && resource::resource_at(w, x).is_some()
+                            && shroud::explored(w, self.house, x)
+                        {
+                            found += 1;
                         }
                     }
-                    found
-                } else {
-                    let mut cells = std::collections::BTreeSet::new();
-                    for c in centres {
-                        for dy in -FIELD_REACH..=FIELD_REACH {
-                            for dx in -FIELD_REACH..=FIELD_REACH {
-                                if dx * dx + dy * dy <= FIELD_REACH * FIELD_REACH {
-                                    let x = CellXY::new(c.x + dx, c.y + dy);
-                                    if w.cells.grid.get(x).is_some_and(|cell| {
-                                        cell.overlay != glasnost_map::NO_OVERLAY
-                                    }) && resource::resource_at(w, x).is_some()
-                                        && shroud::explored(w, self.house, x)
-                                    {
-                                        cells.insert((x.y, x.x));
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    cells.len()
                 }
-            };
+            }
+            found
+        } else {
+            let mut cells = std::collections::BTreeSet::new();
+            for c in centres {
+                for dy in -FIELD_REACH..=FIELD_REACH {
+                    for dx in -FIELD_REACH..=FIELD_REACH {
+                        if dx * dx + dy * dy <= FIELD_REACH * FIELD_REACH {
+                            let x = CellXY::new(c.x + dx, c.y + dy);
+                            if w.cells
+                                .grid
+                                .get(x)
+                                .is_some_and(|cell| cell.overlay != glasnost_map::NO_OVERLAY)
+                                && resource::resource_at(w, x).is_some()
+                                && shroud::explored(w, self.house, x)
+                            {
+                                cells.insert((x.y, x.x));
+                            }
+                        }
+                    }
+                }
+            }
+            cells.len()
+        };
         let n = self.plan.harvesters as usize;
         if count == 0 && self.field_spent(w) {
             return 0;
@@ -3348,6 +3373,15 @@ impl Script {
     /// tools' benchmark, `glasnost_sim::probe`, M8 C4 part 6); `p` reads
     /// nothing and changes nothing.
     pub fn think_with<P: Probe>(&mut self, w: &World, p: &mut P) -> Vec<Order> {
+        let standalone = self.begin_think_if_idle();
+        let out = self.think_kept(w, p);
+        if standalone {
+            self.end_think();
+        }
+        out
+    }
+
+    fn think_kept<P: Probe>(&mut self, w: &World, p: &mut P) -> Vec<Order> {
         let on = p.on();
         let mut mark = |part: &'static str| {
             if on {
@@ -3621,6 +3655,7 @@ impl Script {
                         continue;
                     }
                     let t = Some(Target::Object(e));
+                    // spec: S-0308 claims 3 and 14, S-0301 claim 9
                     let (slot, wp) = weapon::would_use(w, id, t);
                     if wp.is_none()
                         || matches!(
@@ -4637,7 +4672,7 @@ impl Script {
     /// (the AI sees only its own house's shroud; fog is off in a skirmish,
     /// S-0409 claim 19), on the map. One scan a think, the list kept for
     /// the rest of it (design: own AI, #52 and #57: the scan was made for
-    /// every cell a spiral tested); [`free_among`] leaves out the object a
+    /// every cell a spiral tested); [`free_among_footprint`] leaves out the object a
     /// test does not count.
     fn known_objects(&self, w: &World) -> Arc<[Known]> {
         self.placed
@@ -5260,10 +5295,7 @@ mod place_cell_tests {
         ore.sort_by_key(|&c| (dist2(c, home), c.y, c.x));
         let reach = i64::from(FIELD_REACH) * i64::from(FIELD_REACH);
         let rich = |c: CellXY| {
-            ore.iter()
-                .filter(|&&o| dist2(o, c) <= reach)
-                .nth(CELLS_PER_HARVESTER - 1)
-                .is_some()
+            ore.iter().filter(|&&o| dist2(o, c) <= reach).count() >= CELLS_PER_HARVESTER
         };
         ore.iter()
             .copied()
@@ -5914,6 +5946,48 @@ mod income_tests {
             .map(|o| o.pos.cell())
             .expect("house 0 has an object");
         (w, CellXY::new(home.x + 4, home.y + 4))
+    }
+
+    // nocite: design. Sparse cached ore must agree with the local disk
+    // even when a loaded home is beyond signed subtraction range.
+    #[test]
+    fn cached_ore_is_far_from_an_off_map_home() {
+        let (w, _) = world();
+        for (home, ore) in [
+            (CellXY::new(i32::MIN + 50, 32), CellXY::new(60, 32)),
+            (CellXY::new(32, i32::MIN + 50), CellXY::new(32, 60)),
+        ] {
+            let mut s = Script::new(HouseId(0), fixture::plan());
+            s.home_cell = Some(home);
+            s.begin_think_with_own(Arc::from([]));
+            assert_eq!(s.home(&w), Some(home));
+            let local = s.find_harvesters_wanted(&w);
+            s.placed.0.borrow_mut().as_mut().unwrap().ore = Some(Arc::from([(ore, true)]));
+            assert_eq!(s.find_harvesters_wanted(&w), local);
+            s.end_think();
+        }
+    }
+
+    // nocite: design. Both public calls release their own answers and
+    // leave the caller's memo intact when they are part of a larger think.
+    #[test]
+    fn script_and_special_respect_the_callers_think() {
+        let (w, _) = world();
+        let mut standalone = Script::new(HouseId(0), fixture::plan());
+        let mut nested = standalone.clone();
+        let mut expected = standalone.think(&w);
+        assert!(!standalone.placed.thinking());
+        crate::special::Special::default().think(&standalone, &w, &mut expected);
+        assert!(!standalone.placed.thinking());
+
+        let roster = TickRoster::new(&w);
+        nested.begin_think_with_roster(Arc::clone(&roster));
+        let mut actual = nested.think(&w);
+        assert!(Arc::ptr_eq(&nested.tick_roster().unwrap(), &roster));
+        crate::special::Special::default().think(&nested, &w, &mut actual);
+        assert!(Arc::ptr_eq(&nested.tick_roster().unwrap(), &roster));
+        nested.end_think();
+        assert_eq!(actual, expected);
     }
 
     // design: own AI (#50): an item started and done between two thinks was paid for (S-0404 claim 4), so its price is no lost income

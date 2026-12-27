@@ -351,10 +351,12 @@ fn local_target(
             continue;
         }
         let target = Some(Target::Object(e.id));
+        // spec: S-0308 claims 3 and 14 (same slot for range and firing checks)
         let (slot, weapon) = weapon::would_use(w, id, target);
         if weapon.is_none() {
             continue;
         }
+        // spec: S-0307 claims 2–9 and 14 (range of the chosen weapon)
         let in_range = range::in_range(w, id, weapon, target, None);
         if !(in_range || engage) {
             continue;
@@ -369,6 +371,7 @@ fn local_target(
         if best.is_some_and(|b| key >= b) {
             continue;
         }
+        // spec: S-0301 claim 9 (lasting firing check)
         if matches!(
             glasnost_sim::combat::check::check_lasting(w, id, target, slot),
             glasnost_sim::combat::check::Answer::Illegal
@@ -800,7 +803,7 @@ mod tests {
 
     // spec: S-0307 claims 1–3 and F1, S-0308 claims 3 and 14, S-0301 claim 9
     #[test]
-    fn engaged_air_target_with_wrapped_secondary_range_wins_in_either_order() {
+    fn wrapped_secondary_range_wins_only_when_engaged_in_either_order() {
         let mut rules = crate::fixture::ruleset();
         rules.globals.quirks.negative_range_fields = true;
         rules.sim.general.economy.shroud = Some(false);
@@ -831,26 +834,31 @@ mod tests {
         let o = w.obj_mut(air).unwrap();
         o.pos.z = 300;
         o.health = 1;
-        let mut targets = contacts(&Script::new(HouseId(0), crate::fixture::plan()), &w);
-        assert_eq!(targets.len(), 2);
-        for id in [air, ground] {
-            assert!(crate::reach::Reach::of(&w, a).may(&w, id));
-            assert!(glasnost_sim::approach::in_range(&w, a, Target::Object(id)));
-            assert!(can_attack(&w, a, id));
-        }
-        for _ in 0..2 {
-            assert_eq!(
-                local_target(
-                    &w,
-                    a,
-                    &targets,
-                    AiDifficulty::Normal,
-                    Opening::Infantry,
-                    home
-                ),
-                Some(air)
-            );
-            targets.reverse();
+        // nocite: design: Raptor engages infantry-opening contacts within nine cells.
+        for (distance, expected) in [(8, air), (10, ground)] {
+            w.obj_mut(air).unwrap().pos.x =
+                glasnost_sim::world::Pos::centre(CellXY::new(home.x + distance, home.y), 0).x;
+            let mut targets = contacts(&Script::new(HouseId(0), crate::fixture::plan()), &w);
+            assert_eq!(targets.len(), 2);
+            for id in [air, ground] {
+                assert_eq!(crate::reach::Reach::of(&w, a).may(&w, id), id == ground);
+                assert!(glasnost_sim::approach::in_range(&w, a, Target::Object(id)));
+                assert!(can_attack(&w, a, id));
+            }
+            for _ in 0..2 {
+                assert_eq!(
+                    local_target(
+                        &w,
+                        a,
+                        &targets,
+                        AiDifficulty::Normal,
+                        Opening::Infantry,
+                        home
+                    ),
+                    Some(expected)
+                );
+                targets.reverse();
+            }
         }
     }
 }

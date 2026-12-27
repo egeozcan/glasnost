@@ -224,11 +224,9 @@ impl Special {
                 self.offer_use(crate::special::Use::Deploy, out);
             } else if firing
                 && !own_cell
-                && let Some(e) = {
-                    let targets = target_reach
-                        .get_or_insert_with(|| crate::reach::TargetReach::new(w, &enemies));
-                    self.retarget(id, targets, w)
-                }
+                // A settled deploy always ran the deployed range check above.
+                && let Some(targets) = target_reach.as_ref()
+                && let Some(e) = self.retarget(id, targets, w)
                 && let Some(orders) = click_if(w, script.house, id, e, &[Action::Attack])
             {
                 out.extend(orders);

@@ -183,6 +183,9 @@ impl Game {
         // orders do not change the objects (`scripted::TickRoster`). The
         // bench counts the pass in that first brain's AI time.
         let mut roster: Option<Arc<crate::scripted::TickRoster>> = None;
+        // The former per-house list was consumed by its first seat,
+        // even on a skipped Raptor tick. Loaded saves can repeat a seat.
+        let mut consumed = [false; u8::MAX as usize + 1];
         for b in &mut self.seats {
             let h = b.house();
             if victory::defeated(&self.world, h) || self.world.houses[usize::from(h.0)].removed {
@@ -211,6 +214,7 @@ impl Game {
                 }
                 continue;
             }
+            let repeated = std::mem::replace(&mut consumed[usize::from(h.0)], true);
             if !b.needs_tick(&self.world) {
                 continue;
             }
@@ -220,7 +224,11 @@ impl Game {
                 }
                 crate::scripted::TickRoster::new(&self.world)
             });
-            let orders = b.think_with_roster(&self.world, Arc::clone(roster), p);
+            let orders = if repeated {
+                b.think(&self.world, Some(Arc::from([])), p)
+            } else {
+                b.think_with_roster(&self.world, Arc::clone(roster), p)
+            };
             if on {
                 p.mark(Phase::Issue);
             }
@@ -769,6 +777,32 @@ mod tests {
                 "{strategy:?}"
             );
         }
+    }
+
+    #[test]
+    fn duplicate_saved_seat_receives_the_consumed_list() {
+        let mut g = Game::new(
+            fixture::rules(),
+            &fixture::map(),
+            "synthetic",
+            fixture::catalogue(),
+            fixture::setup(5),
+        )
+        .unwrap();
+        g.seats.truncate(1);
+        g.seats.push(g.seats[0].clone());
+        let mut g = Game::load(&g.save(), fixture::rules(), fixture::catalogue()).unwrap();
+        let h = g.seats[0].house();
+        while !crate::scripted::thinks_at(h, g.world.tick) {
+            g.step();
+        }
+        let mut expected = g.seats[1].clone();
+        expected.think(&g.world, Some(Arc::from([])), &mut ());
+        g.step();
+        assert_eq!(
+            postcard::to_allocvec(&g.seats[1]).unwrap(),
+            postcard::to_allocvec(&expected).unwrap()
+        );
     }
 
     /// Saves may carry house records beyond the representable owner IDs.

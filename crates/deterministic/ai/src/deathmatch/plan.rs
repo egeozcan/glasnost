@@ -386,13 +386,15 @@ fn together_with(
         return Vec::new();
     };
     let from = held.map_or(mid, |(c, _)| c);
-    let in_zone: Vec<(ObjectId, CellXY)> = match held {
+    // A busy army may never evaluate the caller-supplied radius. Keep
+    // that calculation lazy, and retain the original order for turns.
+    let in_zone = std::cell::LazyCell::new(|| match held {
         Some((at, r)) => targets
             .into_iter()
             .filter(|&(_, c)| dist2(at, c) <= r * r)
             .collect(),
         None => targets,
-    };
+    });
     let mut idle_targets = None;
     let mut out = Vec::new();
     let mut near = BTreeMap::new();
@@ -414,9 +416,11 @@ fn together_with(
                 && o.target.is_none()
                 && o.beh.current == Some(Behaviour::Move)
             {
-                let limit = dist2(here, dest);
+                // Use the same subtraction direction as idle(), including
+                // when a saved displacement is exactly i32::MIN.
+                let limit = dist2(dest, here);
                 let mut best: Option<((i64, i32, i32), CellXY)> = None;
-                for &(id, p) in &in_zone {
+                for &(id, p) in in_zone.iter() {
                     let d = dist2(here, p);
                     if d * TURN_FOR >= limit {
                         continue;
@@ -442,7 +446,7 @@ fn together_with(
         // Preserve the original order for moving units. Only idle units
         // need the centre-distance ordering, with object ID breaking ties.
         let sorted = idle_targets.get_or_insert_with(|| {
-            let mut targets = in_zone.clone();
+            let mut targets = (*in_zone).clone();
             targets.sort_unstable_by_key(|&(id, p)| (dist2(from, p), p.x, p.y, id));
             targets
         });
@@ -507,4 +511,37 @@ fn patient(w: &World, h: HouseId, script: &Script, p: Patience) -> Vec<Order> {
         .and_then(|c| c.home)
         .map(|home| (home, p.radius));
     together_with(w, script, ours, targets, held)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use glasnost_sim::testkit::{game_with, spawn};
+
+    #[test]
+    fn busy_army_skips_unused_radius_and_empty_turn_search() {
+        let mut w = game_with(&crate::fixture::ruleset(), 32, 1);
+        let at = CellXY::new(30, 32);
+        let actor = spawn(&mut w, Kind::Infantry, "WALKER", 0, at, 0);
+        let enemy = spawn(&mut w, Kind::Infantry, "WALKER", 1, at, 0);
+        let script = Script::new(HouseId(0), crate::fixture::plan());
+        let o = w.obj_mut(actor).unwrap();
+        o.beh.current = Some(Behaviour::Attack);
+        o.target = Some(Target::Object(enemy));
+        assert!(
+            together_with(
+                &w,
+                &script,
+                vec![actor],
+                vec![(enemy, at)],
+                Some((at, i64::MAX))
+            )
+            .is_empty()
+        );
+        let o = w.obj_mut(actor).unwrap();
+        o.beh.current = Some(Behaviour::Move);
+        o.target = None;
+        o.dest = Some(Target::Cell(CellXY::new(i32::MIN + at.x, at.y)));
+        assert!(together_with(&w, &script, vec![actor], vec![], None).is_empty());
+    }
 }

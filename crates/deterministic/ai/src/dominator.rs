@@ -404,16 +404,13 @@ fn worth(
             }
         });
     }
+    // spec: S-0303 claim 11, S-0612 claim 10. Every lethal hit sets
+    // wrecks, so only a possible chain needs hit membership checks.
+    let hit_ids = wrecks.then(|| hits.iter().map(|(o, _)| o.id).collect::<BTreeSet<_>>());
     for id in taken {
         let Some(o) = w.obj(id) else { continue };
         if takeable.contains(&id) {
-            // Every takeable object that `hit.on` can hit is in `seen` on the
-            // ground layer and not in air, so it is already present in `hits`.
-            let hit = hits.iter().find(|&&(ho, _)| ho.id == id).map(|&(_, d)| d);
-            // spec: S-0303 claim 11 (a death weapon a hit sets off runs in the middle of the detonation's hits)
-            let chained = wrecks && hit.is_some();
-            if chained || hit.is_some_and(|x| x >= o.health) {
-                // spec: S-0612 claim 10 (an object the area damage destroys is not taken over)
+            if hit_ids.as_ref().is_some_and(|ids| ids.contains(&id)) {
                 destroyed.insert(id);
                 continue;
             }
@@ -433,17 +430,22 @@ fn worth(
         }
     }
     for (o, dmg) in hits {
-        let part = object_loss(w, o, dmg);
         // spec: S-0612 claim 14 (own objects change no owner) and claim 9 (the area damage, of the imported amount and warhead)
         // design: own AI (#33): the damage to the allies' objects the sweep does not take is loss too, as the mutator counts it
-        if o.owner
-            .is_some_and(|x| x == house || (me.allied_with(x) && !ally_taken.contains(&o.id)))
-        {
-            loss += part;
-        }
+        let friendly = o
+            .owner
+            .is_some_and(|x| x == house || (me.allied_with(x) && !ally_taken.contains(&o.id)));
         // spec: S-0612 claims 9 and 10 (the area damage hurts the seen enemy objects that are not taken: buildings, which are never taken (claim 13), units the takeover tests refuse, and takeable units it destroys)
-        if seen.contains(&o.id) && (!takeable.contains(&o.id) || destroyed.contains(&o.id)) {
-            gain += part;
+        let enemy =
+            seen.contains(&o.id) && (!takeable.contains(&o.id) || destroyed.contains(&o.id));
+        if friendly || enemy {
+            let part = object_loss(w, o, dmg);
+            if friendly {
+                loss += part;
+            }
+            if enemy {
+                gain += part;
+            }
         }
     }
     (gain, loss, n)
@@ -871,6 +873,34 @@ mod aim_tests {
             seen.contains(&o.id) && (!takeable.contains(&o.id) || destroyed.contains(&o.id))
         });
         (gain, loss, n)
+    }
+
+    // spec: S-0303 claim 11, S-0612 claims 9 and 10
+    #[test]
+    fn dominator_counts_nonlethal_hits_as_destroyed_only_with_a_wreck() {
+        use glasnost_sim::testkit::{self, spawn};
+
+        let mut r = crate::fixture_m7b::ruleset();
+        r.sim.general.superweapons.dominator_damage = Some(1);
+        r.sim.general.superweapons.dominator_capture_range = Some(1);
+        let mut w = testkit::game_with(&r, 32, 1);
+        let house = HouseId(0);
+        let c = CellXY::new(32, 32);
+        let first = spawn(&mut w, Kind::Vehicle, "GUNNER", 1, c, 0);
+        let second = spawn(&mut w, Kind::Vehicle, "GUNNER", 1, CellXY::new(33, 32), 0);
+        let seen = BTreeSet::from([first, second]);
+        let takeable = takeable_from(&w, &seen);
+        for expected_count in [2, 0] {
+            if expected_count == 0 {
+                w.obj_mut(first).unwrap().health = 1;
+            }
+            let want = worth_as_before(&w, house, c, &takeable, &seen);
+            assert_eq!(want.2, expected_count);
+            assert_eq!(
+                worth(&w, &Aim::new(&w, house, &seen), c, &takeable, &seen),
+                want
+            );
+        }
     }
 
     // spec: S-0303 claim 7, S-0204 claim 5, S-0612 claims 9 and 10

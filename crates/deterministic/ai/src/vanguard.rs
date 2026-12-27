@@ -1775,7 +1775,7 @@ impl Vanguard {
         let mut assigned_dmg: BTreeMap<ObjectId, i64> = BTreeMap::new();
         // design: perf (#541) each enemy's score is taken once per call, not once per unit; it reads nothing the loop changes
         let mut scores: Vec<Option<(i64, bool)>> = vec![None; enemies.len()];
-        let target_reach = crate::reach::TargetReach::new(w, enemies);
+        let mut target_reach = None;
         for &id in army {
             if busy.contains(&id) || micro_acted.contains(&id) || self.micro_guard.contains_key(&id)
             {
@@ -1794,7 +1794,9 @@ impl Vanguard {
 
             // design: perf (#541) x-indexed spatial sift over enemies that may be in range
             let reach = crate::reach::Reach::of(w, id);
-            target_reach.for_each_candidate(&reach, |i, e, _| {
+            let targets =
+                target_reach.get_or_insert_with(|| crate::reach::TargetReach::new(w, enemies));
+            targets.for_each_candidate(&reach, |i, e, _| {
                 let Some(eo) = w.obj(e) else { return };
                 if !crate::reach::in_range_and_can_attack(w, id, e) {
                     return;

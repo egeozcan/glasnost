@@ -124,9 +124,8 @@ pub trait AiScript {
     fn house(&self) -> HouseId;
 
     /// The orders for the tick about to run, in the order to issue them.
-    /// `own` is the house's own objects when the caller has listed them
-    /// (`scripted::own_by_house`), else the script finds them; `p` is told
-    /// which part runs (the tools' benchmark) and changes nothing.
+    /// The caller can supply the house's objects in `own`. Otherwise the
+    /// script finds them. The benchmark probe `p` observes each part.
     fn think<P: Probe>(
         &mut self,
         view: &View<'_>,

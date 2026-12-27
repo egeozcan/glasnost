@@ -1379,6 +1379,14 @@ impl Brain {
     /// send them too); the first in cell order on equal counts. With
     /// `only`, that cell is the one block asked about.
     fn vehicle_block(&self, w: &World, min: usize, only: Option<CellXY>) -> Option<CellXY> {
+        // spec: S-0204 claim 2. Object cells come from lepton coordinates
+        // divided by 256, so no vehicle can neighbour a saved source at
+        // either integer limit. Reject it before expanding the block.
+        if let Some(c) = only
+            && (matches!(c.x, i32::MIN | i32::MAX) || matches!(c.y, i32::MIN | i32::MAX))
+        {
+            return None;
+        }
         let house = self.house();
         // Bucket own living on-map units by cell: `(movable_army_count, has_non_army)`.
         let mut by_cell: std::collections::BTreeMap<CellXY, (usize, bool)> =
@@ -4124,6 +4132,23 @@ mod defend_tests {
             intruded > 0 && raided > 0,
             "{intruded} intruded, {raided} raided"
         );
+    }
+}
+
+#[cfg(test)]
+mod chrono_tests {
+    use super::*;
+
+    // spec: S-0204 claim 2, S-0513 claim 4
+    #[test]
+    fn stored_source_at_coordinate_limits_holds_no_vehicles() {
+        let w = glasnost_sim::testkit::game_with(&crate::fixture_m7b::ruleset(), 32, 1);
+        let b = Brain::new(&w, &crate::fixture_m7b::map(), HouseId(0));
+        for edge in [i32::MIN, i32::MAX] {
+            for source in [CellXY::new(edge, 32), CellXY::new(32, edge)] {
+                assert_eq!(b.vehicle_block(&w, TELEPORT_MIN, Some(source)), None);
+            }
+        }
     }
 }
 

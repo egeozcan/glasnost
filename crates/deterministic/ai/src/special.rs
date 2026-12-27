@@ -472,6 +472,7 @@ impl Special {
         out: &mut Vec<Order>,
         p: &mut P,
     ) {
+        let standalone = script.begin_think_if_idle();
         let on = p.on();
         let mut mark = |part: &'static str| {
             if on {
@@ -558,6 +559,9 @@ impl Special {
         mark("ai:special:gunners");
         self.gunners(script, &own, w, out, &mut start);
         self.memory.offer(out.get(start..).unwrap_or_default());
+        if standalone {
+            script.end_think();
+        }
     }
 
     /// How many (unit, goal) pairs the brain has given up for now (an order

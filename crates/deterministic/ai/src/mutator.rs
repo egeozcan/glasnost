@@ -470,6 +470,25 @@ mod tests {
         }
     }
 
+    // spec: S-0611 claim 3, S-0303 claim 7
+    #[test]
+    fn unsorted_saved_allies_still_count_vehicle_blast_loss() {
+        let (mut w, s, c) = explosion();
+        let ally = HouseId(2);
+        w.houses.push(w.houses[0].clone());
+        w.houses[0].allies = vec![ally, s.house];
+        assert!(!w.houses[0].allied_with(ally));
+        let friend = spawn(&mut w, Kind::Vehicle, "GUNNER", 0, c, 0);
+        w.obj_mut(friend).unwrap().owner = Some(ally);
+        let blast = crate::dominator::Blast::ground(&w, c);
+        let warhead = w.rules().superweapons.mutation.explosion_warhead;
+        assert!(crate::dominator::blast_value(&w, blast, BLAST, warhead, |o| o.id == friend) > 0);
+        assert_eq!(best(&s, &w), None);
+        s.begin_think_with_roster(crate::scripted::TickRoster::new(&w));
+        assert_eq!(best(&s, &w), None);
+        s.end_think();
+    }
+
     // spec: S-0611 claim 3, S-0303 claim 7, S-0204 claim 5
     #[test]
     fn mutator_counts_friendly_damage_after_spatial_root_narrowing() {

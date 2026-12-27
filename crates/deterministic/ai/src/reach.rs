@@ -1,14 +1,10 @@
 //! A cheap first sift before S-0307's range test, for the AI loops that
 //! ask it of one unit against many seen enemies (#541, #544).
 //!
-//! [`Reach::of`] takes, once per unit, an upper bound on the range limit
-//! the test can compare against with any weapon the unit holds, and
-//! [`Reach::may`] answers `false` only when the target stands so far from
-//! the unit that the test must fail with every one of them. It never
-//! answers `false` where the full test passes; where a bound cannot be
-//! taken safely (an unlimited weapon, magnitudes that could wrap, an
-//! elevation rule that could grow without bound) it answers `true` and
-//! the full test decides, as before.
+//! [`Reach::of`] uses the longest weapon range to sift distant targets.
+//! Preserve that AI decision even when a shorter negative range wraps
+//! positive with the air bonus (S-0307 F1). Engaged Raptor contacts
+//! bypass this sift and are scored by the exact range test.
 
 use glasnost_map::CellXY;
 use glasnost_num::F64;
@@ -88,8 +84,7 @@ impl Reach {
         Reach(bound(w, id))
     }
 
-    /// Whether S-0307's range test of the unit against object `t`, with the
-    /// weapon it would choose, may pass; `false` only when it cannot.
+    /// Whether object `t` passes the longest-range sift (see module docs).
     pub(crate) fn may(&self, w: &World, t: ObjectId) -> bool {
         let Some(b) = &self.0 else { return true };
         let Some(o) = w.obj(t) else { return true };
@@ -191,20 +186,25 @@ impl TargetReach {
                 unbounded.push((idx, id, cell));
                 continue;
             };
-            let m = w.reference_point(id);
-            let (mx, my) = (i64::from(m.x), i64::from(m.y));
-            max_coord = max_coord.max(mx.abs()).max(my.abs());
+            let mut m = o.pos;
             let beta = if o.kind == Kind::Building {
                 let (fw, fh) = (i64::from(o.foundation.0), i64::from(o.foundation.1));
                 if fw.abs() > CELLS || fh.abs() > CELLS {
                     unbounded.push((idx, id, cell));
                     continue;
                 }
+                // Indexing also visits targets that a linear scan might skip.
+                // Match release arithmetic even at the coordinate limits.
+                // spec: S-0204 claim 4 (building reference point)
+                m.x = m.x.wrapping_add(128 * (o.foundation.0 - 1));
+                m.y = m.y.wrapping_add(128 * (o.foundation.1 - 1));
                 // spec: S-0307 claim 9 and Constants (β = 64 (W + H) for a building target)
                 (64 * (fw + fh)).max(0)
             } else {
                 0
             };
+            let (mx, my) = (i64::from(m.x), i64::from(m.y));
+            max_coord = max_coord.max(mx.abs()).max(my.abs());
             let level = plain_level(w, m.cell());
             max_beta = max_beta.max(beta);
             min_level = min_level.min(level);
@@ -305,9 +305,7 @@ fn bound(w: &World, id: ObjectId) -> Option<Bound> {
         if let Some(wp) = weapon::slot_weapon(w, id, i) {
             let x = r.combat.weapon(wp).range;
             // spec: S-0307 claim 2 (R₀ = −512 passes for every target)
-            // spec: S-0307 F1 (a negative range in any slot can wrap
-            // positive on addition of a negative airborne bonus)
-            if x == range::UNLIMITED || i64::from(x).abs() > BIG {
+            if x == range::UNLIMITED {
                 return None;
             }
             longest = Some(longest.map_or(i64::from(x), |m| m.max(i64::from(x))));
@@ -315,7 +313,7 @@ fn bound(w: &World, id: ObjectId) -> Option<Bound> {
     }
     let longest = longest?;
     let air = i64::from(tc.air_range_bonus);
-    if air.abs() > BIG {
+    if longest.abs() > BIG || air.abs() > BIG {
         return None;
     }
     // spec: S-0307 F1 (R_b = R₀ + a · [target airborne])
@@ -496,6 +494,20 @@ mod tests {
             passed > 0 && sifted > checked / 4,
             "{checked} {passed} {sifted}"
         );
+    }
+
+    // spec: S-0204 claim 4 (building reference point)
+    #[test]
+    fn indexing_an_unused_building_wraps_reference_coordinates() {
+        let mut w = testkit::game_with(&ruleset("2", false, (0, "0", "0")), 32, 1);
+        let c = testkit::mid(32, 0, 0);
+        let t = spawn(&mut w, Kind::Building, "TOWER", 1, c, 0);
+        let o = w.obj_mut(t).unwrap();
+        o.pos = Pos::new(i32::MAX, 0, 0);
+        o.foundation = (2, 1);
+        let cell = o.pos.cell();
+        let index = TargetReach::new(&w, &[(t, cell)]);
+        assert_eq!(index.entries[0].mx, i64::from(i32::MAX.wrapping_add(128)));
     }
 
     // spec: S-0307 claims 7–9 (reference points and range comparison)
