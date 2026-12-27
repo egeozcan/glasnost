@@ -113,36 +113,56 @@ const RING_ELEVEN: [(i32, i32); 60] = [
     (-11, 0),
 ];
 
-/// The cells of ring r in scan order (S-0303 table T1).
-pub fn ring(r: i32, ring_eleven_quirk: bool) -> Vec<(i32, i32)> {
+// spec: S-0303 table T1 (ring 1: only its first row in decreasing Δx)
+const RING_ONE: [(i32, i32); 8] = [
+    (1, -1),
+    (0, -1),
+    (-1, -1),
+    (-1, 0),
+    (1, 0),
+    (-1, 1),
+    (0, 1),
+    (1, 1),
+];
+
+/// The rings with a prescribed list of displacements (S-0303 table T1).
+fn fixed_ring(r: i32, ring_eleven_quirk: bool) -> Option<&'static [(i32, i32)]> {
+    // spec: S-0303 table T1 (centre, first ring and optional ring-11 list)
     match r {
-        0 => vec![(0, 0)],
-        // spec: S-0303 table T1 (ring 1: only its first row in decreasing Δx)
-        1 => vec![
-            (1, -1),
-            (0, -1),
-            (-1, -1),
-            (-1, 0),
-            (1, 0),
-            (-1, 1),
-            (0, 1),
-            (1, 1),
-        ],
-        // spec: S-0303 table T1 (ring 11: the original's list)
-        11 if ring_eleven_quirk => RING_ELEVEN.to_vec(),
-        _ => {
-            // spec: S-0303 table T1 (rings 2 to 10: increasing Δy, then increasing Δx)
-            let mut out = Vec::new();
-            for dy in -r..=r {
-                for dx in -r..=r {
-                    if ring_metric(dx, dy) == r {
-                        out.push((dx, dy));
-                    }
-                }
+        0 => Some(&[(0, 0)]),
+        1 => Some(&RING_ONE),
+        11 if ring_eleven_quirk => Some(&RING_ELEVEN),
+        _ => None,
+    }
+}
+
+/// Visits the cells of ring `r` in scan order (S-0303 table T1) without
+/// allocating.
+fn for_each_ring(r: i32, ring_eleven_quirk: bool, mut f: impl FnMut(i32, i32)) {
+    if let Some(fixed) = fixed_ring(r, ring_eleven_quirk) {
+        for &(dx, dy) in fixed {
+            f(dx, dy);
+        }
+        return;
+    }
+    // spec: S-0303 table T1 (rings 2 to 10: increasing Δy, then increasing Δx)
+    for dy in -r..=r {
+        for dx in -r..=r {
+            if ring_metric(dx, dy) == r {
+                f(dx, dy);
             }
-            out
         }
     }
+}
+
+/// The cells of ring r in scan order (S-0303 table T1).
+pub fn ring(r: i32, ring_eleven_quirk: bool) -> Vec<(i32, i32)> {
+    if let Some(fixed) = fixed_ring(r, ring_eleven_quirk) {
+        return fixed.to_vec();
+    }
+    let mut out = Vec::new();
+    for_each_ring(r, ring_eleven_quirk, |dx, dy| out.push((dx, dy)));
+    out
 }
 
 /// The double nearest 0.99 (S-0303 F2).
@@ -247,13 +267,13 @@ fn building_cell_distance(w: &World, p: Pos, c: CellXY, centre: CellXY) -> i32 {
 /// A wall hit (S-0303 claim 16, F4) on the wall of cell `c`.
 pub fn wall_hit(w: &mut World, c: CellXY, amount: i32, absolute: bool) {
     let rules = w.rules_arc();
-    let Some(cell) = w.cells.cell(c).cloned() else {
+    let Some(overlay) = w.cells.cell(c).map(|cell| cell.overlay) else {
         return;
     };
-    if cell.overlay == NO_OVERLAY {
+    if overlay == NO_OVERLAY {
         return;
     }
-    let Some(ov) = rules.overlays.get(usize::from(cell.overlay)).cloned() else {
+    let Some(ov) = rules.overlays.get(usize::from(overlay)) else {
         return;
     };
     if !ov.wall {
@@ -282,14 +302,18 @@ pub fn wall_hit(w: &mut World, c: CellXY, amount: i32, absolute: bool) {
 // spec: S-0303 F4 (neighbours when the new stage is L − 1 and L > 2)
 pub fn wall_success(w: &mut World, c: CellXY, absolute: bool) {
     let rules = w.rules_arc();
-    let Some(cell) = w.cells.cell(c).cloned() else {
+    let Some((overlay, overlay_data)) = w
+        .cells
+        .cell(c)
+        .map(|cell| (cell.overlay, cell.overlay_data))
+    else {
         return;
     };
-    let Some(ov) = rules.overlays.get(usize::from(cell.overlay)).cloned() else {
+    let Some(ov) = rules.overlays.get(usize::from(overlay)) else {
         return;
     };
     // spec: S-0303 F4 (success: v increases by 16, so s increases by 1)
-    let v = i32::from(cell.overlay_data) + 16;
+    let v = i32::from(overlay_data) + 16;
     let s = v / 16; // spec: S-0210 claim 8 (s = ⌊v / 16⌋)
     let l = ov.damage_levels;
     if let Some(g) = w.cells.grid.get_mut(c) {
@@ -302,7 +326,7 @@ pub fn wall_success(w: &mut World, c: CellXY, absolute: bool) {
             let same = w
                 .cells
                 .cell(n)
-                .is_some_and(|nc| nc.overlay == cell.overlay && nc.overlay_data / 16 == 0);
+                .is_some_and(|nc| nc.overlay == overlay && nc.overlay_data / 16 == 0);
             if same {
                 wall_hit(w, n, 200, false); // spec: S-0303 Constants (neighbour wall hit 200)
             }
@@ -396,15 +420,15 @@ pub(crate) fn detonate_in(w: &mut World, det: Detonation, chain: bool) -> Flow<D
     };
     let mut cells = Vec::new();
     for r in 0..=k {
-        for (dx, dy) in ring(r, q.spread_ring_eleven) {
-            cells.push(CellXY::new(centre.x + dx, centre.y + dy));
-        }
+        for_each_ring(r, q.spread_ring_eleven, |dx, dy| {
+            let c = CellXY::new(centre.x + dx, centre.y + dy);
+            if w.cells.idx(c).is_some() {
+                cells.push(c);
+            }
+        });
     }
     // spec: S-0303 State and ordering (every scanned cell has its resource reduction and wall hit before the first hit)
     for &c in &cells {
-        if w.cells.cell(c).is_none() {
-            continue;
-        }
         let ov = w
             .cells
             .cell(c)
@@ -441,7 +465,9 @@ pub(crate) fn detonate_in(w: &mut World, det: Detonation, chain: bool) -> Flow<D
     let mut nullified = false;
     // spec: S-0303 claim 6 (a detonation above the terrain at the centre of the centre cell also considers the tracked flying objects of the F7 search, before the scanned cells; quirks.ground_detonation_misses_aircraft off: every detonation)
     let cc = Pos::centre(centre, 0);
-    if p.z > w.surface_at(cc.x, cc.y) || !q.ground_detonation_misses_aircraft {
+    if !crate::combat::flying::search_empty(w)
+        && (p.z > w.surface_at(cc.x, cc.y) || !q.ground_detonation_misses_aircraft)
+    {
         let spread = h.spread.to_i32_common();
         for id in crate::combat::flying::candidates(w, centre, spread) {
             if w.obj(id).is_none() {
@@ -475,14 +501,15 @@ pub(crate) fn detonate_in(w: &mut World, det: Detonation, chain: bool) -> Flow<D
         }
     }
     // The objects that took a flying entry above.
-    let flying_found: std::collections::BTreeSet<ObjectId> = cands.iter().map(|c| c.id).collect();
+    let flying_found: std::collections::BTreeSet<ObjectId> =
+        if !q.flying_listed_double_hit && !cands.is_empty() {
+            cands.iter().map(|c| c.id).collect()
+        } else {
+            std::collections::BTreeSet::new()
+        };
     let mut building_first: std::collections::BTreeMap<ObjectId, usize> = Default::default();
     for &c in &cells {
-        if w.cells.cell(c).is_none() {
-            continue;
-        }
-        let list: Vec<ObjectId> = w.cells.list(c, layer).to_vec();
-        for id in list {
+        for &id in w.cells.list(c, layer) {
             let Some(o) = w.obj(id) else { continue };
             // spec: S-0303 claim 6 and Edge cases (quirks.flying_listed_double_hit on: an object found by both searches keeps both entries, unmerged; off: only its flying entry)
             if !q.flying_listed_double_hit && flying_found.contains(&id) {
@@ -730,5 +757,23 @@ fn exploding_overlay(w: &mut World, centre: CellXY, det: &Detonation) {
     if w.rng.percent() < 25 {
         // spec: S-0303 Constants (barrel particle chance 25 percent) and claim 19 (the particle system appears at P; S-0616 claim 1)
         crate::emitters::barrel_particle_system(w, det.point);
+    }
+}
+
+#[cfg(test)]
+mod ring_tests {
+    use super::*;
+
+    // spec: S-0303 table T1 (the public rings and the detonation visitor have the same order)
+    #[test]
+    fn fixed_rings_allocate_once_and_match_the_visitor() {
+        for r in [0, 1, 11] {
+            let cells = ring(r, true);
+            let mut visits = Vec::new();
+            for_each_ring(r, true, |dx, dy| visits.push((dx, dy)));
+            assert_eq!(cells, visits);
+            assert_eq!(cells.capacity(), cells.len());
+        }
+        assert_ne!(ring(11, true), ring(11, false));
     }
 }
