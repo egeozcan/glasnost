@@ -535,7 +535,7 @@ impl Viewport {
         self.record_input_source(client, false);
         options.sync_event_clock(client, now);
         // Track the pre-dispatch pixel so a settings change can refit it.
-        let p = if state.is_pressed() && client.focused && self.mouse_present {
+        let p = if state.is_pressed() && !client.game_input_blocked() && self.mouse_present {
             self.track_mouse(client)
         } else {
             self.position(client)
@@ -548,14 +548,10 @@ impl Viewport {
                 client.pointer_up(b, p, mods);
             }
         }
-        // The game samples the raw release pixel even after CursorLeft.
+        // The host can still deliver a captured release after CursorLeft.
         // Retire that pointer again when the last sample was still inside
         // (S-0214 claim 34 (a), (c), (f)).
-        if state == ElementState::Released
-            && client.focused
-            && self.hover.is_none()
-            && client.shell.screen == Screen::Game
-        {
+        if state == ElementState::Released && !client.game_input_blocked() && self.hover.is_none() {
             client.pointer_left();
         }
         true
@@ -3770,6 +3766,66 @@ mod tests {
             }
             assert!(clicks.next().is_none());
         }
+    }
+
+    /// design: non-game screens follow the same hover retirement on a captured
+    /// release after `CursorLeft` and the same stationary press tracking when
+    /// unfocused (S-0201 claims 9 and 16; S-0214 claim 34).
+    #[test]
+    fn non_game_screens_retire_captured_release_and_track_unfocused_press() {
+        use glasnost_ui::settings::{Row, SettingsHit};
+
+        let options = GameOptions::default();
+        let mut c = Client::new();
+        c.set_window((2560, 1600), 2.0);
+        c.shell.screen = Screen::Settings;
+        c.focus(true);
+        let mut pointer = Viewport {
+            window_size: (2560, 1600),
+            ..Default::default()
+        };
+        let baseline = c.frame().0;
+        let back_rect = c.settings_targets.rect_of(&SettingsHit::Back).unwrap();
+        let back_p = c.ui_scale().rect(back_rect).centre();
+        let back_at = Point::new(back_p.x * 2 + 1, back_p.y * 2 + 1);
+        pointer.moved(&mut c, (f64::from(back_at.x), f64::from(back_at.y)));
+        assert_ne!(c.frame().0, baseline);
+        assert!(pointer.mouse_input(
+            &mut c,
+            &options,
+            MouseButton::Right,
+            ElementState::Pressed,
+            Modifiers::default(),
+            0,
+        ));
+        pointer.left(&mut c);
+        assert!(pointer.mouse_input(
+            &mut c,
+            &options,
+            MouseButton::Right,
+            ElementState::Released,
+            Modifiers::default(),
+            10,
+        ));
+        assert_eq!(pointer.hover, None);
+        assert_eq!(c.frame().0, baseline);
+
+        // Unfocused non-game press after touch clears hover still restores
+        // hover tracking so a settings display-scale change refits the pointer.
+        let rect = c
+            .settings_targets
+            .rect_of(&SettingsHit::Step(Row::Display, 1))
+            .unwrap();
+        let p = c.ui_scale().rect(rect).centre();
+        let at = Point::new(p.x * 2 + 1, p.y * 2 + 1);
+        c.focus(false);
+        pointer.moved(&mut c, (f64::from(at.x), f64::from(at.y)));
+        pointer.record_input_source(&c, true);
+        assert_eq!(pointer.hover, None);
+        stationary_click(&mut pointer, &mut c, MouseButton::Left, 600);
+        assert_eq!(c.settings.display_scale, 1);
+        assert_eq!(pointer.position(&c), at);
+        assert_eq!(pointer.hover, Some(at));
     }
 
     /// design: the benchmark keeps its scripted 1:1 view and clock.
