@@ -490,12 +490,29 @@ pub fn normal_sum(w: &World, h: HouseId) -> i32 {
     counted_buildings(w, h).wrapping_add(on_map_sum(w, h))
 }
 
+/// Fast path (#392): whether the house's acquired buildings include a counted
+/// building. Falls back to `w.objects` in [`passes`] when false so off-map
+/// buildings (in production) and synthetic setups are still covered.
+fn has_acquired_counted_building(w: &World, h: HouseId) -> bool {
+    w.houses.get(usize::from(h.0)).is_some_and(|house| {
+        house
+            .econ
+            .acquired
+            .iter()
+            .any(|&id| w.obj(id).is_some_and(|o| counted_building(w, h, o)))
+    })
+}
+
 /// Whether the house passes its test (claims 2 and 3).
 pub fn passes(w: &World, h: HouseId) -> bool {
     if crate::econ::setup::short_game(w) {
         // spec: S-0414 claim 2 (a counted building or a vehicle of the first base-unit types)
-        w.objects.values().any(|o| counted_building(w, h, o))
-            || w.objects.values().any(|o| short_vehicle(w, h, o))
+        if has_acquired_counted_building(w, h) {
+            return true;
+        }
+        w.objects
+            .values()
+            .any(|o| counted_building(w, h, o) || short_vehicle(w, h, o))
     } else {
         // spec: S-0414 claim 3 (S ≠ 0; a negative S passes)
         // S = B + m with B ≥ 0 counted buildings (fewer than 2³¹) and m the
@@ -505,7 +522,10 @@ pub fn passes(w: &World, h: HouseId) -> bool {
         let m = on_map_sum(w, h);
         match m.cmp(&0) {
             std::cmp::Ordering::Greater => true,
-            std::cmp::Ordering::Equal => w.objects.values().any(|o| counted_building(w, h, o)),
+            std::cmp::Ordering::Equal => {
+                has_acquired_counted_building(w, h)
+                    || w.objects.values().any(|o| counted_building(w, h, o))
+            }
             std::cmp::Ordering::Less => normal_sum(w, h) != 0,
         }
     }

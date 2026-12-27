@@ -325,6 +325,9 @@ pub fn grinder_fate(w: &mut World, u: ObjectId) -> bool {
         // spec: S-0603 claim 14 (it queues eaten, without an immediate start)
         ob.beh.queue(Some(Behaviour::Eaten));
     }
+    // `mind::removing` can invoke `grinder_fate` during a removal while a
+    // census is active: forget the census so `removing` below sees this entrant.
+    crate::census::forget(w);
     true
 }
 
@@ -333,6 +336,9 @@ pub fn grinder_fate(w: &mut World, u: ObjectId) -> bool {
 /// 3).
 pub fn removing(w: &mut World, id: ObjectId) {
     if w.obj(id).is_none_or(|o| o.kind != Kind::Building) {
+        return;
+    }
+    if crate::census::none(w, crate::census::Held::Eaten) {
         return;
     }
     let bound: Vec<ObjectId> = w

@@ -105,7 +105,11 @@ fn eligible(w: &World, master: ObjectId, b: ObjectId, reach: i32) -> bool {
 /// supporter, returning true (no shot in this processing), or false when the
 /// master's own delayed shot starts.
 pub fn recruit(w: &mut World, master: ObjectId) -> bool {
-    let n = w.obj(master).map_or(0, |o| o.combat.support);
+    let Some(m) = w.obj(master) else {
+        return false;
+    };
+    let n = m.combat.support;
+    let owner = m.owner;
     let g = &w.rules().combat.general.prism;
     // spec: S-0518 claim 2 (only while the support count is below the cap)
     if n >= g.max {
@@ -113,26 +117,32 @@ pub fn recruit(w: &mut World, master: ObjectId) -> bool {
     }
     // spec: S-0518 Terms (support reach: the master's slot-1 weapon range, 0 without one)
     let reach = crate::combat::range::firer_weapon_range(w, master, 1);
+    let key = |b: ObjectId| {
+        (
+            distance(w, master, b),
+            w.obj(b).map_or(0, |o| o.combat.acquired),
+            b,
+        )
+    };
     // spec: S-0518 claim 3 (the nearest by F2; a tie goes to the one the house acquired first, S-0404 claim 7, Q-0985 answered by revision 3: the acquisition rank, not the object number; the number only completes the ordering, no two buildings share a rank)
-    let best = w
-        .objects
-        .keys()
-        .copied()
-        .filter(|&b| eligible(w, master, b, reach))
-        .min_by_key(|&b| {
-            (
-                distance(w, master, b),
-                w.obj(b).map_or(0, |o| o.combat.acquired),
-                b,
-            )
-        });
+    let best = match owner.and_then(|h| w.houses.get(usize::from(h.0))) {
+        Some(house) => house
+            .econ
+            .acquired
+            .iter()
+            .copied()
+            .filter(|&b| eligible(w, master, b, reach))
+            .min_by_key(|&b| key(b)),
+        None => w
+            .objects
+            .keys()
+            .copied()
+            .filter(|&b| eligible(w, master, b, reach))
+            .min_by_key(|&b| key(b)),
+    };
     let Some(s) = best else { return false };
     let to = crate::combat::position::fire_point(w, master, 0, 0);
-    let order = &w.update.order;
-    let before = match (
-        order.iter().position(|&x| x == s),
-        order.iter().position(|&x| x == master),
-    ) {
+    let before = match (w.update.position(s), w.update.position(master)) {
         (Some(ps), Some(pm)) => ps < pm,
         // design: #339 (a supporter or master not in the update order: no extra tick, as before)
         _ => false,

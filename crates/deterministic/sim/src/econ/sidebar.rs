@@ -60,12 +60,21 @@ fn line_has_item(w: &World, house: HouseId, t: TypeRef) -> bool {
 /// a free dock count.
 fn any_factory(w: &World, house: HouseId, t: TypeRef) -> bool {
     let docks = t.kind == Kind::Aircraft && w.rules().quirks.done_aircraft_click_cancels;
-    w.objects.values().any(|b| {
+    let matches = |b: &crate::world::Object| {
         b.owner == Some(house)
             && tech::could_make(w, b, t)
             // spec: S-0411 Edge cases (quirks.done_aircraft_click_cancels: an aircraft counts only buildings with a free dock)
             && (!docks || production::dock_free(w, b.id))
-    })
+    };
+    if w.houses.get(usize::from(house.0)).is_some_and(|h| {
+        h.econ
+            .acquired
+            .iter()
+            .any(|&id| w.obj(id).is_some_and(matches))
+    }) {
+        return true;
+    }
+    w.objects.values().any(matches)
 }
 
 /// The order a click on the icon of type `t` gives (claims 4 and 5). The
@@ -266,16 +275,27 @@ pub fn darkened(w: &World, house: HouseId, t: TypeRef) -> bool {
     if icon_item(w, house, t).is_some() {
         return false;
     }
-    // spec: S-0411 claim 3 (no switched-on factory building could make the type with the full tech-tree condition left out, the build-limit test retained)
-    let switched_on = w.objects.values().any(|b| {
-        b.owner == Some(house)
-            && !b.econ.building.switched_off
-            && tech::could_make_limit_only(w, b, t)
-    });
     // spec: S-0411 claim 3 (the three causes of a darkened icon)
-    (is_building_line(w, t) && line_has_item(w, house, t))
-        || !switched_on
-        || tech::at_limit(w, house, t)
+    if is_building_line(w, t) && line_has_item(w, house, t) {
+        return true;
+    }
+    // spec: S-0411 claim 3 (at limit, or the build-limit answer refuses every factory building)
+    if tech::limit_answer(w, house, t, true) != Answer::Allowed {
+        return true;
+    }
+    let switched_on = |b: &crate::world::Object| {
+        b.owner == Some(house) && !b.econ.building.switched_off && tech::could_make(w, b, t)
+    };
+    if w.houses.get(usize::from(house.0)).is_some_and(|h| {
+        h.econ
+            .acquired
+            .iter()
+            .any(|&id| w.obj(id).is_some_and(switched_on))
+    }) {
+        return false;
+    }
+    // spec: S-0411 claim 3 (no switched-on factory building could make the type with the full tech-tree condition left out, the build-limit test already checked above)
+    !w.objects.values().any(switched_on)
 }
 
 /// The house's icons (claim 2): its taken-up set, the types offered at the

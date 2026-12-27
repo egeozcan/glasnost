@@ -3499,6 +3499,11 @@ pub(crate) fn record_heading(w: &mut World, id: ObjectId, k: Option<ObjectId>) {
 /// aircraft that recorded it as the pad it was last heading for is left
 /// with no pad recorded.
 pub(crate) fn heading_pad_gone(w: &mut World, k: ObjectId) {
+    // No object of the aircraft kind anywhere: only aircraft record a
+    // heading pad (#402).
+    if crate::census::none(w, crate::census::Held::Aircraft) {
+        return;
+    }
     for o in w.objects.values_mut() {
         if let Some(a) = o.air.as_mut()
             && a.heading_pad == Some(k)
