@@ -312,6 +312,8 @@ fn bench_music_frames() {
     music.start_game(&[], None, None);
     let mut audio = crate::Audio::new(Box::new(Sink([0; 2 * 2880])));
     audio.set_music(Some(music));
+    // nocite: compare the rendered samples with the fixture at unity gain.
+    audio.mixer_mut().set_music_volume(crate::catalog::FULL);
     let mut rng = glasnost_sim::rng::Rng::new(1);
     let mut frames = [Duration::ZERO; 30];
     for (i, elapsed) in frames.iter_mut().enumerate() {
