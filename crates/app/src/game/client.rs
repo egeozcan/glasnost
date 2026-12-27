@@ -221,6 +221,35 @@ struct CameoPress {
     hold_since: Option<i64>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum KeyboardButton {
+    Cancel,
+    Done,
+}
+
+/// The drawn keyboard belongs to one field. Edits within the field leave
+/// its buttons alone, even if an IME commits text while Send is held.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct KeyboardBar {
+    field: u8,
+    scale: Scale,
+    bar: Rect,
+    done: Rect,
+    cancel: Option<Rect>,
+}
+
+impl KeyboardBar {
+    fn button(&self, p: Point) -> Option<KeyboardButton> {
+        if self.cancel.is_some_and(|r| self.scale.rect(r).contains(p)) {
+            return Some(KeyboardButton::Cancel);
+        }
+        self.scale
+            .rect(self.done)
+            .contains(p)
+            .then_some(KeyboardButton::Done)
+    }
+}
+
 /// Inertia starts when the finger lifts. Its clock only advances while
 /// the fling is active, regardless of earlier idle or background updates.
 #[derive(Clone, Copy, Debug)]
@@ -318,7 +347,7 @@ pub struct Client {
     tick_wait: Option<i64>,
     unsync: Rng,
     pointer: Option<Point>,
-    press: Option<Point>,
+    press: Option<(Button, Point)>,
     held: [bool; 4],
     /// The main menu's targets of the last frame.
     pub menu_targets: Targets<MenuHit>,
@@ -445,10 +474,10 @@ pub struct Client {
     /// Deferred post-layout scroll request so the active typing field is
     /// revealed using the post-keyboard viewport and scroll limits.
     pub(super) pending_typing_scroll: bool,
-    /// Floating touch Done/Send button rect drawn above the keyboard while typing.
-    keyboard_done_rect: Option<Rect>,
-    /// Floating touch Cancel button rect drawn beside Send in in-game chat.
-    keyboard_cancel_rect: Option<Rect>,
+    /// The floating keyboard controls of the last frame.
+    keyboard: Option<KeyboardBar>,
+    /// Origin of the first contact, including direct radar and box drags.
+    touch_start: Option<(u64, Point)>,
     /// Whether desktop keyboard controls are expanded on compact Settings.
     pub(super) settings_show_keys: bool,
     /// Vertical scroll offset (logical pixels) for compact scrollable menus.
@@ -563,8 +592,8 @@ impl Client {
             safe_insets: SafeArea::ZERO,
             keyboard_inset: 0,
             pending_typing_scroll: false,
-            keyboard_done_rect: None,
-            keyboard_cancel_rect: None,
+            keyboard: None,
+            touch_start: None,
             settings_show_keys: false,
             screen_scroll: 0,
             scroll_metrics: ScrollMetrics::default(),
@@ -625,6 +654,7 @@ impl Client {
         }
         self.safe_insets = safe;
         self.keyboard_inset = keyboard_inset.max(0);
+        self.check_keyboard_gesture();
         if !self.typing_text() || !matches!(self.shell.screen, Screen::Multiplayer | Screen::Room) {
             self.pending_typing_scroll = false;
         } else if self.keyboard_inset > prev_kb {
@@ -635,25 +665,30 @@ impl Client {
     /// Returns the currently focused text input's `(field_tag, current_text)`
     /// for live synchronization with the mobile virtual keyboard bridge.
     pub fn active_text(&self) -> Option<(u8, String)> {
+        self.active_field()
+            .map(|(tag, text)| (tag, text.to_owned()))
+    }
+
+    fn active_field(&self) -> Option<(u8, &str)> {
         match self.shell.screen {
             Screen::Multiplayer => match self.netform.focus? {
-                NetField::Name => Some((1, self.netform.name.clone())),
-                NetField::Relay => Some((2, self.netform.relay.clone())),
-                NetField::Code => Some((3, self.netform.code.clone())),
+                NetField::Name => Some((1, &self.netform.name)),
+                NetField::Relay => Some((2, &self.netform.relay)),
+                NetField::Code => Some((3, &self.netform.code)),
             },
             Screen::Setup if self.shell.picker.open && self.shell.picker.typing => {
-                Some((4, self.shell.picker.query.search.clone()))
+                Some((4, &self.shell.picker.query.search))
             }
             Screen::Room => self
                 .net
                 .as_ref()
                 .filter(|n| n.typing)
-                .map(|n| (5, n.input.clone())),
+                .map(|n| (5, n.input.as_str())),
             Screen::Game => self
                 .net
                 .as_ref()
                 .filter(|n| n.typing)
-                .map(|n| (6, n.input.clone())),
+                .map(|n| (6, n.input.as_str())),
             _ => None,
         }
     }
@@ -781,14 +816,62 @@ impl Client {
         }
     }
 
-    /// Bottom inset directly below the touch keyboard action bar (logical px).
-    fn keyboard_bar_base(&self) -> i32 {
-        let kb = if self.typing_text() {
-            self.keyboard_inset
-        } else {
-            0
+    fn keyboard_layout(&self) -> Option<KeyboardBar> {
+        if !self.touch_seen {
+            return None;
+        }
+        let (field, _) = self.active_field()?;
+        let scale = self.ui_scale();
+        let (w, h) = scale.ui;
+        let safe = self.safe_insets;
+        let base = safe.bottom.max(self.keyboard_inset);
+        let bar = Rect::new(0, (h - base - 44).max(safe.top), w, 44);
+        let done = Rect::new(
+            (w - safe.right - 72 - 8).max(safe.left + 4),
+            bar.y + 4,
+            72,
+            36,
+        );
+        let cancel = (self.shell.screen == Screen::Game)
+            .then(|| Rect::new((done.x - 68 - 6).max(safe.left + 4), done.y, 68, done.h));
+        Some(KeyboardBar {
+            field,
+            scale,
+            bar,
+            done,
+            cancel,
+        })
+    }
+
+    fn keyboard_button(&self, p: Point) -> Option<KeyboardButton> {
+        self.keyboard.as_ref()?.button(p)
+    }
+
+    fn activate_keyboard(&mut self, button: KeyboardButton) {
+        match button {
+            KeyboardButton::Cancel => self.cancel_typing(),
+            KeyboardButton::Done => self.dismiss_typing(),
+        }
+    }
+
+    /// Retire a press covered by either layout, even on a round trip
+    /// between frames. Unrelated taps (including the first touch while
+    /// a field has keyboard focus) still reach their original controls.
+    fn check_keyboard_gesture(&mut self) {
+        if self.press.is_none() && self.touch_start.is_none() {
+            return;
+        }
+        let next = self.keyboard_layout();
+        let covered = |p| {
+            self.keyboard_button(p).is_some()
+                || next.as_ref().is_some_and(|k| k.button(p).is_some())
         };
-        self.safe_insets.bottom.max(kb)
+        if self.keyboard != next
+            && (self.press.is_some_and(|(_, p)| covered(p))
+                || self.touch_start.is_some_and(|(_, p)| covered(p)))
+        {
+            self.cancel_game_gesture();
+        }
     }
 
     /// Takes a pending short haptic pulse (triggered when cameo long-press
@@ -812,13 +895,13 @@ impl Client {
 
     /// Logical rect of the floating touch `Done`/`Send` button while typing.
     pub fn keyboard_done_rect(&self) -> Option<Rect> {
-        self.keyboard_done_rect
+        self.keyboard.map(|k| k.done)
     }
 
     /// Logical rect of the floating touch `Cancel` button beside `Send` while
     /// typing in-game chat.
     pub fn keyboard_cancel_rect(&self) -> Option<Rect> {
-        self.keyboard_cancel_rect
+        self.keyboard?.cancel
     }
 
     /// Discards the active in-game chat message and closes the chat input.
@@ -1297,6 +1380,7 @@ impl Client {
             self.cancel_game_gesture();
         }
         self.size = size;
+        self.check_keyboard_gesture();
         let scale = self.ui_scale();
         if let Some(s) = self.session.as_mut() {
             s.resize(self.size, scale);
@@ -1608,6 +1692,12 @@ impl Client {
             self.touches.keep_mouse_quiet(now_ms);
             return;
         }
+        self.check_keyboard_gesture();
+        let first = phase == touch::Phase::Start
+            && self.touches.starts_gesture(id)
+            && self.touch_box_id.is_none_or(|other| other == id)
+            && self.touch_radar_id.is_none_or(|other| other == id)
+            && self.two_finger_pan.is_none();
         if phase == touch::Phase::Start {
             self.gesture();
             self.touch_seen = true;
@@ -1615,6 +1705,45 @@ impl Client {
             self.fling = None;
             if let Some(s) = self.session.as_mut() {
                 s.set_touch_ui(true);
+            }
+            // A floating key covers even a live build icon or a direct
+            // drag target. A second finger spoils the tap on either side.
+            let on_key = self.keyboard_button(p).is_some();
+            if on_key {
+                self.cancel_game_gesture();
+            } else if self
+                .touch_start
+                .is_some_and(|(_, at)| self.keyboard_button(at).is_some())
+            {
+                self.touches.discard_gesture();
+            }
+            if first {
+                self.touch_start = Some((id, p));
+            }
+            if on_key {
+                self.touches
+                    .event(phase, id, p, now_ms, touch::Region::Other, 1);
+                if !first {
+                    self.touches.discard_gesture();
+                }
+                return;
+            }
+        } else if let Some((owner, at)) = self.touch_start {
+            if phase == touch::Phase::Cancel || (id == owner && phase == touch::Phase::End) {
+                self.touch_start = None;
+            }
+            if let Some(button) = self.keyboard_button(at) {
+                if id == owner && self.keyboard_button(p) != Some(button) {
+                    self.touches.discard_gesture();
+                }
+                let gesture = self
+                    .touches
+                    .event(phase, id, p, now_ms, touch::Region::Other, 1);
+                if let Some(Gesture::Click(Button::Left, _)) = gesture {
+                    self.activate_keyboard(button);
+                    self.pointer_left();
+                }
+                return;
             }
         }
         // Active two-finger pan while box-select remains armed.
@@ -1738,9 +1867,8 @@ impl Client {
                 touch::Phase::Start | touch::Phase::Cancel => self.clear_cameo_press(),
             }
         }
-        if phase == touch::Phase::Start
+        if first
             && self.shell.screen == Screen::Game
-            && self.touches.starts_gesture(id)
             && let Some(s) = self.session.as_mut()
         {
             // A sole contact with this ID missed its release. Direct
@@ -1775,6 +1903,7 @@ impl Client {
                 });
             } else if s.on_cameo(p) {
                 // A stale slot between a strip change and its next draw.
+                self.touch_start = None;
                 self.touches.keep_mouse_quiet(now_ms);
                 return;
             }
@@ -1859,17 +1988,8 @@ impl Client {
                 }
             }
             Some(Gesture::Click(b, at)) => {
-                // Floating touch Cancel / Done / Send keyboard buttons take precedence.
-                let ui_at = self.ui_scale().to_ui(at);
-                if b == Button::Left && self.keyboard_cancel_rect.is_some_and(|r| r.contains(ui_at))
-                {
-                    self.cancel_typing();
-                    self.pointer_left();
-                    return;
-                }
-                if b == Button::Left && self.keyboard_done_rect.is_some_and(|r| r.contains(ui_at)) {
-                    self.dismiss_typing();
-                    self.pointer_left();
+                // Neither a map tap nor a two-finger midpoint presses a key.
+                if self.keyboard_button(at).is_some() {
                     return;
                 }
                 if self.shell.screen == Screen::Game
@@ -1926,13 +2046,19 @@ impl Client {
         self.gesture();
         let p = super::band::limited(p, self.size);
         self.pointer = Some(p);
-        self.press = Some(p);
+        self.press = Some((b, p));
         // The pointer takes over from the keyboard: the focus marks go.
         self.menu_focus.shown = false;
         self.setup_focus.shown = false;
         self.net_focus.shown = false;
         self.settings_focus.shown = false;
         self.end_focus.shown = false;
+        if self.keyboard_button(p).is_some() {
+            if let Some(s) = self.session.as_mut() {
+                s.abandon_press();
+            }
+            return;
+        }
         if self.shell.screen == Screen::Game
             && let Some(s) = self.session.as_mut()
         {
@@ -1948,22 +2074,23 @@ impl Client {
         }
         let at = super::band::limited(p, self.size);
         self.pointer = Some(at);
+        self.check_keyboard_gesture();
         let pressed = self.press.take();
         // The screens outside the game are laid out in the interface's
         // logical pixels.
         let q = self.ui_scale().to_ui(at);
-        if b == Button::Left
-            && pressed.is_some()
-            && self.keyboard_cancel_rect.is_some_and(|r| r.contains(q))
-        {
-            self.cancel_typing();
-            return;
-        }
-        if b == Button::Left
-            && pressed.is_some()
-            && self.keyboard_done_rect.is_some_and(|r| r.contains(q))
-        {
-            self.dismiss_typing();
+        let from = pressed.and_then(|(b, start)| self.keyboard_button(start).map(|key| (b, key)));
+        let to = self.keyboard_button(at);
+        if from.is_some() || to.is_some() {
+            if let Some(s) = self.session.as_mut() {
+                s.abandon_press();
+            }
+            if let Some((Button::Left, button)) = from
+                && b == Button::Left
+                && to == Some(button)
+            {
+                self.activate_keyboard(button);
+            }
             return;
         }
         match &self.shell.screen {
@@ -2029,12 +2156,14 @@ impl Client {
                 }
             }
         }
+        self.check_keyboard_gesture();
     }
 
     /// A press belongs to the game or menu where it started. Drop both
     /// the held action and any click the recogniser could emit on release.
     fn cancel_game_gesture(&mut self) {
         self.press = None;
+        self.touch_start = None;
         self.fling = None;
         self.clear_cameo_press();
         let selecting = self.touch_box_id.take().is_some();
@@ -2170,10 +2299,8 @@ impl Client {
         }
         // Text fields and the chat take their keys first; a letter typed
         // into one is no command.
-        if down && self.net_key(k) {
-            return;
-        }
-        if down && self.picker_key(k) {
+        if down && (self.net_key(k) || self.picker_key(k)) {
+            self.check_keyboard_gesture();
             return;
         }
         if self.shell.screen == Screen::Settings {
@@ -2188,6 +2315,7 @@ impl Client {
         if self.shell.screen != Screen::Game {
             if down && !self.busy {
                 self.menu_key(k);
+                self.check_keyboard_gesture();
             }
         } else if self.game_key(k, down) {
             return;
@@ -2474,7 +2602,10 @@ impl Client {
                 s.route_key(false);
             }
             // spec: S-0201 claim 16. A network pump can run immediately.
-            if self.shell.screen == Screen::Game || self.session.is_some() {
+            if self.shell.screen == Screen::Game
+                || self.session.is_some()
+                || self.keyboard.is_some()
+            {
                 self.cancel_game_gesture();
             }
         }
@@ -2523,15 +2654,13 @@ impl Client {
         {
             self.hold_toast = None;
         }
-        self.advance_cameo_press(now_ms, self.mods);
-        if let Some(s) = self.session.as_mut() {
-            s.hold_toast = self.hold_toast.as_ref().map(|(t, _)| t.clone());
-            if s.take_open_chat()
-                && let Some(n) = self.net.as_mut()
-            {
-                n.typing = true;
-            }
+        if self.session.as_mut().is_some_and(Session::take_open_chat)
+            && let Some(n) = self.net.as_mut()
+        {
+            n.typing = true;
         }
+        self.check_keyboard_gesture();
+        self.advance_cameo_press(now_ms, self.mods);
         // A network game ticks only as its lockstep session says, also before
         // the session exists (a rejoin waiting for the game sent, M9 N5).
         let networked = self.net.as_ref().is_some_and(|n| n.begin.is_some());
@@ -2539,6 +2668,7 @@ impl Client {
         let Some(s) = self.session.as_mut() else {
             return;
         };
+        s.hold_toast = self.hold_toast.as_ref().map(|(t, _)| t.clone());
         s.orders_live = orders_live;
         s.clock_ms = now_ms;
         s.focused = self.focused;
@@ -3122,8 +3252,8 @@ impl Client {
             self.hold_toast = None;
             self.pending_typing_scroll = false;
         }
-        self.keyboard_done_rect = None;
-        self.keyboard_cancel_rect = None;
+        self.check_keyboard_gesture();
+        self.keyboard = self.keyboard_layout();
         let safe = self.effective_safe();
         let list = match &self.shell.screen {
             Screen::Menu => {
@@ -3182,27 +3312,15 @@ impl Client {
                 );
                 self.net_overlay(&mut overlay, map);
                 self.captions.draw(&mut overlay, map);
-                if self.touch_seen && self.typing_text() {
-                    let kb_base = self.keyboard_bar_base();
-                    let bar_y = (size.1 - kb_base - 44).max(safe.top);
-                    let bar = Rect::new(0, bar_y, size.0, 44);
+                if let Some(KeyboardBar {
+                    bar,
+                    done: br,
+                    cancel: Some(cr),
+                    ..
+                }) = self.keyboard
+                {
                     overlay.fill(bar, [24, 27, 33, 246]);
                     overlay.fill(Rect::new(0, bar.y, size.0, 1), colour::ACCENT);
-                    let btn_w = 72;
-                    let cancel_w = 68;
-                    let btn_h = 36;
-                    let br = Rect::new(
-                        (size.0 - safe.right - btn_w - 8).max(safe.left + 4),
-                        bar.y + 4,
-                        btn_w,
-                        btn_h,
-                    );
-                    let cr = Rect::new(
-                        (br.x - cancel_w - 6).max(safe.left + 4),
-                        bar.y + 4,
-                        cancel_w,
-                        btn_h,
-                    );
                     overlay.text_left_med(
                         Rect::new(
                             safe.left + 10,
@@ -3217,8 +3335,6 @@ impl Client {
                     glasnost_ui::widget::button_quiet(&mut overlay, cr, "Cancel", hot_c, true);
                     let hot = hover.is_some_and(|p| br.contains(p));
                     glasnost_ui::widget::button_primary(&mut overlay, br, "Send", hot, true, 1);
-                    self.keyboard_cancel_rect = Some(cr);
-                    self.keyboard_done_rect = Some(br);
                 }
                 match self.session.as_mut() {
                     Some(s) => {
@@ -3310,7 +3426,7 @@ impl Client {
             }
         };
         let mut list = list;
-        if self.touch_seen && self.typing_text() {
+        if let Some(KeyboardBar { bar, done: br, .. }) = self.keyboard {
             let (hint, label): (String, &str) = match self.shell.screen {
                 Screen::Room => ("Room chat".to_owned(), "Send"),
                 Screen::Setup if self.shell.picker.open && self.shell.picker.typing => {
@@ -3327,19 +3443,8 @@ impl Client {
                 },
                 _ => ("Text input".to_owned(), "Done"),
             };
-            let kb_base = self.keyboard_bar_base();
-            let bar_y = (size.1 - kb_base - 44).max(safe.top);
-            let bar = Rect::new(0, bar_y, size.0, 44);
             list.fill(bar, [24, 27, 33, 246]);
             list.fill(Rect::new(0, bar.y, size.0, 1), colour::ACCENT);
-            let btn_w = 72;
-            let btn_h = 36;
-            let br = Rect::new(
-                (size.0 - safe.right - btn_w - 8).max(safe.left + 4),
-                bar.y + 4,
-                btn_w,
-                btn_h,
-            );
             list.text_left_med(
                 Rect::new(
                     safe.left + 10,
@@ -3352,7 +3457,6 @@ impl Client {
             );
             let hot = hover.is_some_and(|p| br.contains(p));
             glasnost_ui::widget::button_primary(&mut list, br, label, hot, true, 1);
-            self.keyboard_done_rect = Some(br);
         }
         let mut out = DrawList::new();
         out.scaled(scale, list);
@@ -5080,6 +5184,277 @@ pub(super) mod idle_loop_tests {
             .unwrap();
         let at = c.ui_scale().rect(icon).centre();
         (c, at)
+    }
+
+    // At 100% the compact chat controls overlap the first row of the
+    // expanded sidebar, or the map and open radar of a collapsed one.
+    fn chat_over_game(inset: i32, collapsed: bool) -> Client {
+        let (mut c, _) = network_building();
+        c.touch_seen = true;
+        c.resize((852, 393));
+        access_tests::session_mut(&mut c)
+            .compact
+            .landscape_collapsed = collapsed;
+        c.set_insets(SafeArea::ZERO, inset);
+        access_tests::key(&mut c, Key::Enter);
+        c.keyboard_text("draft");
+        assert_eq!(c.active_text(), Some((6, "draft".into())));
+        TEST_LINK_SENT.set(None);
+        c
+    }
+
+    fn unchanged_production(c: &mut Client, orders: usize) {
+        let s = access_tests::session(c);
+        assert!(s.play.outbox.as_ref().unwrap().is_empty());
+        assert_eq!(s.play.game.replay().orders.len(), orders);
+        assert_eq!(s.compact.hold_progress, None);
+        assert_eq!(s.hold_toast, None);
+        assert_eq!(c.hold_toast, None);
+        assert!(!c.take_haptic_pulse());
+    }
+
+    // spec: S-0411 claims 4 and 5. Cancel must never press the active
+    // production icon, whether the timer or the release sees 450 ms first.
+    #[test]
+    fn keyboard_cancel_owns_the_cameo_on_short_and_long_taps() {
+        use super::access_tests::session;
+        use touch::Phase;
+        let mods = Modifiers::default();
+        for (update, release) in [(0, 40), (449, 449), (449, 450), (450, 700)] {
+            let mut c = chat_over_game(200, false);
+            let at = c.keyboard_cancel_rect().unwrap().centre();
+            assert_eq!(at, Point::new(732, 171));
+            assert_eq!(session(&c).cameo_index_at(at), Some(0));
+            assert!(session(&c).cameo_hold_state(0).unwrap().2);
+            let orders = session(&c).play.game.replay().orders.len();
+            let start = c.clock;
+            c.touch(Phase::Start, 1, at, start, mods);
+            c.update(start + update);
+            assert_eq!(c.active_text(), Some((6, "draft".into())));
+            TEST_LINK_SENT.set(None);
+            c.touch(Phase::End, 1, at, start + release, mods);
+            assert!(!c.typing_text(), "update={update} release={release}");
+            assert!(c.net.as_ref().unwrap().input.is_empty());
+            assert_eq!(TEST_LINK_SENT.take(), None);
+            unchanged_production(&mut c, orders);
+            // A duplicate up cannot cancel a fresh draft or click through.
+            access_tests::key(&mut c, Key::Enter);
+            c.keyboard_text("next");
+            c.touch(Phase::End, 1, at, start + release + 1, mods);
+            assert_eq!(c.active_text(), Some((6, "next".into())));
+            unchanged_production(&mut c, orders);
+        }
+    }
+
+    #[test]
+    fn keyboard_cancel_rejects_spoilt_taps_and_accepts_a_retry_over_a_stale_icon() {
+        use super::access_tests::{session, session_mut};
+        use touch::Phase;
+        let mut c = chat_over_game(200, false);
+        let at = c.keyboard_cancel_rect().unwrap().centre();
+        let off = Point::new(at.x, 199);
+        assert!(session(&c).on_cameo(off));
+        assert!(!c.keyboard_cancel_rect().unwrap().contains(off));
+        let orders = session(&c).play.game.replay().orders.len();
+        let mods = Modifiers::default();
+        for spoil in ["drag", "cancel", "second", "move", "replace"] {
+            let start = c.clock + 100;
+            c.touch(Phase::Start, 1, at, start, mods);
+            match spoil {
+                "drag" => {
+                    c.touch(Phase::Move, 1, off, start + 10, mods);
+                    c.touch(Phase::Move, 1, at, start + 20, mods);
+                }
+                "cancel" => c.touch(Phase::Cancel, 1, at, start + 10, mods),
+                "second" => {
+                    c.touch(Phase::Start, 2, off, start + 10, mods);
+                    c.touch(Phase::End, 2, off, start + 20, mods);
+                }
+                "move" => {
+                    c.set_insets(SafeArea::ZERO, 240);
+                    let _ = c.frame();
+                    c.set_insets(SafeArea::ZERO, 200);
+                    let _ = c.frame();
+                }
+                _ => {
+                    c.key(Key::Escape, true);
+                    c.key(Key::Enter, true);
+                    c.keyboard_text("draft");
+                }
+            }
+            // Both contacts lift within the two-finger right-click window.
+            c.update(start + if spoil == "second" { 20 } else { 450 });
+            c.touch(Phase::End, 1, at, c.clock + 10, mods);
+            assert_eq!(c.active_text(), Some((6, "draft".into())), "{spoil}");
+            unchanged_production(&mut c, orders);
+        }
+        session_mut(&mut c).play.scroll += 1;
+        assert!(session(&c).on_cameo(at));
+        assert!(session(&c).cameo_entry_at(at).is_none());
+        c.touch(Phase::Start, 1, at, c.clock + 200, mods);
+        c.touch(Phase::End, 1, at, c.clock + 220, mods);
+        assert!(!c.typing_text());
+        assert!(!c.mouse_quiet(c.clock + 220 + touch::MOUSE_QUIET_MS));
+        unchanged_production(&mut c, orders);
+    }
+
+    // spec: S-0411 claims 4 and 5. Opening chat over a running hold
+    // retires it before the deadline, even without an intervening frame.
+    #[test]
+    fn keyboard_appearing_over_a_live_cameo_retires_its_timer_and_tap() {
+        use super::access_tests::{key, session};
+        use touch::Phase;
+        let mut c = chat_over_game(200, false);
+        let at = c.keyboard_cancel_rect().unwrap().centre();
+        key(&mut c, Key::Escape);
+        let orders = session(&c).play.game.replay().orders.len();
+        let start = c.clock;
+        let mods = Modifiers::default();
+        c.touch(Phase::Start, 1, at, start, mods);
+        c.update(start + 249);
+        assert!(session(&c).compact.hold_progress.is_some());
+        c.key(Key::Enter, true);
+        c.keyboard_text("new");
+        c.update(start + 450);
+        let _ = c.frame();
+        c.touch(Phase::End, 1, at, start + 451, mods);
+        assert_eq!(c.active_text(), Some((6, "new".into())));
+        unchanged_production(&mut c, orders);
+    }
+
+    // spec: S-0410 claim 11, S-0214 claim 18. Even a short Send must
+    // reach neither of the direct captures underneath it.
+    #[test]
+    fn keyboard_send_precedes_radar_and_armed_box_select() {
+        use super::access_tests::{session, session_mut};
+        use glasnost_net::lobby::{ToRelay, wire};
+        use touch::Phase;
+        let mods = Modifiers::default();
+        for radar in [true, false] {
+            let mut c = chat_over_game(240, true);
+            let s = session_mut(&mut c);
+            let me = usize::from(s.play.me().0);
+            s.play.game.world.houses[me].econ.radar.free = true;
+            s.play.game.world.houses[me].econ.radar.available = true;
+            s.compact.radar_open = radar;
+            s.compact.box_select = !radar;
+            let _ = c.frame();
+            let at = c.keyboard_done_rect().unwrap().centre();
+            assert_eq!(at, Point::new(808, 131));
+            let s = session(&c);
+            assert_eq!(s.on_radar(at), radar);
+            assert_eq!(s.box_select_armed() && s.on_map(at), !radar);
+            let orders = s.play.game.replay().orders.len();
+            let before = c.probe();
+            c.touch(Phase::Start, 1, at, c.clock, mods);
+            assert_eq!((c.touch_radar_id, c.touch_box_id), (None, None));
+            c.set_mobile_text("edited");
+            c.touch(Phase::End, 1, at, c.clock + 30, mods);
+            assert_eq!(
+                wire::decode::<ToRelay>(&TEST_LINK_SENT.take().unwrap()).unwrap(),
+                ToRelay::Chat {
+                    text: "edited".into()
+                }
+            );
+            assert!(!c.typing_text());
+            c.touch(Phase::End, 1, at, c.clock + 31, mods);
+            assert_eq!(TEST_LINK_SENT.take(), None);
+            // A mouse drag between the controls neither sends nor starts
+            // tracking the pointer on an open radar.
+            c.sync_clock(c.clock + 31 + touch::MOUSE_QUIET_MS);
+            assert!(!c.mouse_quiet(c.clock));
+            access_tests::key(&mut c, Key::Enter);
+            c.keyboard_text("next");
+            let cancel = c.keyboard_cancel_rect().unwrap().centre();
+            c.pointer_down(Button::Left, cancel);
+            c.pointer_up(Button::Left, at, mods);
+            c.pointer_moved(Point::new(600, 200));
+            assert_eq!(c.active_text(), Some((6, "next".into())));
+            assert_eq!(TEST_LINK_SENT.take(), None);
+            assert_eq!(c.probe(), before);
+            assert_eq!(session(&c).box_select_armed(), !radar);
+            unchanged_production(&mut c, orders);
+        }
+    }
+
+    // spec: S-0214 claim 18. No selection box may follow the mouse
+    // after clicking Cancel on a touch-enabled display.
+    #[test]
+    fn keyboard_mouse_click_does_not_leave_a_drag_or_send_a_map_press() {
+        use glasnost_ui::draw::Prim;
+        let mut c = chat_over_game(0, true);
+        let cancel = c.keyboard_cancel_rect().unwrap().centre();
+        let map = Point::new(600, 200);
+        assert_eq!(cancel, Point::new(732, 371));
+        assert!(access_tests::session(&c).on_map(cancel));
+        assert!(!c.mouse_quiet(c.clock));
+        c.pointer_down(Button::Left, map);
+        c.pointer_up(Button::Left, cancel, Modifiers::default());
+        assert!(c.typing_text());
+        c.pointer_moved(cancel);
+        let band = Prim::Frame {
+            rect: Rect::spanning(cancel, map),
+            rgba: colour::ACCENT,
+        };
+        assert!(!c.frame().0.prims.contains(&band));
+        access_tests::click_at(&mut c, cancel);
+        assert!(!c.typing_text());
+        c.pointer_moved(map);
+        assert!(!c.frame().0.prims.contains(&band));
+        let send = Point::new(808, 371);
+        for mouse in [true, false] {
+            let mods = Modifiers::default();
+            if mouse {
+                c.pointer_down(Button::Left, send);
+            } else {
+                c.touch(touch::Phase::Start, 1, send, c.clock, mods);
+            }
+            access_tests::key(&mut c, Key::Enter);
+            c.keyboard_text("draft");
+            assert_eq!(c.keyboard_done_rect().unwrap().centre(), send);
+            if mouse {
+                c.pointer_up(Button::Left, send, mods);
+            } else {
+                c.touch(touch::Phase::End, 1, send, c.clock + 40, mods);
+            }
+            assert_eq!(c.active_text(), Some((6, "draft".into())));
+            assert_eq!(TEST_LINK_SENT.take(), None);
+            access_tests::key(&mut c, Key::Escape);
+        }
+    }
+
+    #[test]
+    fn keyboard_done_stays_with_its_field_and_leaves_other_presses_alone() {
+        use touch::Phase;
+        let mut c = access_tests::client((852, 393), 100);
+        c.shell.screen = Screen::Multiplayer;
+        c.netform.focus = Some(NetField::Name);
+        let _ = c.frame();
+        let field = |c: &Client, f| c.net_targets.rect_of(&NetHit::Field(f)).unwrap().centre();
+        let relay = field(&c, NetField::Relay);
+        let mods = Modifiers::default();
+        // The first touch makes the toolbar visible while the tap is held.
+        c.touch(Phase::Start, 1, relay, 0, mods);
+        c.touch(Phase::End, 1, relay, 20, mods);
+        assert_eq!(c.netform.focus, Some(NetField::Relay));
+        let _ = c.frame();
+        let done = c.keyboard_done_rect().unwrap().centre();
+        c.touch(Phase::Start, 1, done, 30, mods);
+        access_tests::key(&mut c, Key::Enter);
+        c.touch(Phase::End, 1, done, 40, mods);
+        assert_eq!(c.netform.focus, Some(NetField::Code));
+        // A layout change pending a redraw cannot swallow an unrelated click.
+        c.set_insets(SafeArea::ZERO, 80);
+        let name = field(&c, NetField::Name);
+        access_tests::click_at(&mut c, name);
+        assert_eq!(c.netform.focus, Some(NetField::Name));
+        let _ = c.frame();
+        let done = c.keyboard_done_rect().unwrap().centre();
+        c.touch(Phase::Start, 1, done, 50, mods);
+        c.touch(Phase::Start, 1, done, 60, mods);
+        c.touch(Phase::End, 1, done, 70, mods);
+        assert_eq!(c.netform.focus, None);
+        assert!(!c.mouse_quiet(70 + touch::MOUSE_QUIET_MS));
     }
 
     // spec: S-0201 claim 16. Network ticks continue after focus loss, but
