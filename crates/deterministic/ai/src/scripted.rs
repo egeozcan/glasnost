@@ -2767,11 +2767,14 @@ impl Script {
     fn find_harvesters_wanted(&self, w: &World) -> usize {
         let mut centres = self.field_centres(w);
         centres.extend(self.home(w));
+        // spec: S-0009 claim 2. A loaded home can be far outside the map.
+        // Discard disks that cannot intersect the coordinate square before
+        // either subtracting coordinates or adding local offsets.
+        let bounds = -FIELD_REACH..=glasnost_map::geometry::MAX_COORDINATE + FIELD_REACH;
+        centres.retain(|c| bounds.contains(&c.x) && bounds.contains(&c.y));
         centres.sort_unstable_by_key(|c| (c.y, c.x));
         centres.dedup();
         // nocite: design. Bound work per centre by the local search square.
-        // A loaded home can be far outside the map. Reject distant cells
-        // before dist2 subtracts either coordinate.
         let side = (2 * FIELD_REACH + 1) as usize;
         let cached_ore = self
             .placed
@@ -2785,13 +2788,7 @@ impl Script {
             0
         } else if let Some(ore) = cached_ore {
             ore.iter()
-                .filter(|&&(x, _)| {
-                    centres.iter().any(|&c| {
-                        x.x.abs_diff(c.x) <= FIELD_REACH as u32
-                            && x.y.abs_diff(c.y) <= FIELD_REACH as u32
-                            && dist2(x, c) <= reach
-                    })
-                })
+                .filter(|&&(x, _)| centres.iter().any(|&c| dist2(x, c) <= reach))
                 .count()
         } else if centres.len() == 1 {
             let c = centres[0];
@@ -5948,7 +5945,7 @@ mod income_tests {
         (w, CellXY::new(home.x + 4, home.y + 4))
     }
 
-    // nocite: design. Sparse cached ore must agree with the local disk
+    // spec: S-0009 claim 2. Sparse cached ore must agree with the local disk
     // even when a loaded home is beyond signed subtraction range.
     #[test]
     fn cached_ore_is_far_from_an_off_map_home() {
@@ -5956,6 +5953,8 @@ mod income_tests {
         for (home, ore) in [
             (CellXY::new(i32::MIN + 50, 32), CellXY::new(60, 32)),
             (CellXY::new(32, i32::MIN + 50), CellXY::new(32, 60)),
+            (CellXY::new(i32::MAX, 32), CellXY::new(60, 32)),
+            (CellXY::new(32, i32::MIN), CellXY::new(32, 60)),
         ] {
             let mut s = Script::new(HouseId(0), fixture::plan());
             s.home_cell = Some(home);
