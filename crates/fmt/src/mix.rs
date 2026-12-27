@@ -568,8 +568,17 @@ impl MixWriter {
     /// Serialises the archive with its index in signed ID order.
     ///
     /// # Panics
-    /// If there are more than 65535 files or the body exceeds 4 GiB, or the
-    /// RSA key cannot wrap keys (a writer-side programming error).
+    /// Panics if:
+    /// - there are more than 65,535 files;
+    /// - the total body exceeds `u32::MAX` bytes (4 GiB - 1);
+    /// - `layout` is [`WriteLayout::Classic`] and the file list is empty;
+    /// - `layout` is [`WriteLayout::Encrypted`] and the RSA key cannot wrap
+    ///   keys (a writer-side programming error); or
+    /// - the total archive length exceeds `isize::MAX` (the contiguous
+    ///   `Vec<u8>` allocation limit, notably on 32-bit targets such as
+    ///   `wasm32`; use [`MixWriter::write_slices_to`] or
+    ///   [`MixWriter::write_slices_with`] to stream larger archives without
+    ///   that contiguous buffer limit).
     pub fn write(&self) -> Vec<u8> {
         self.write_ordered(IndexOrder::SignedAscending)
     }
@@ -577,55 +586,229 @@ impl MixWriter {
     /// Serialises the archive with its index in the given order.
     ///
     /// # Panics
-    /// As [`MixWriter::write`].
-    #[allow(clippy::expect_used)]
+    /// As [`MixWriter::write`] (format limits and the contiguous `Vec<u8>`
+    /// `isize::MAX` length limit; use [`MixWriter::write_slices_to`] or
+    /// [`MixWriter::write_slices_with`] to stream without that buffer limit).
     pub fn write_ordered(&self, order: IndexOrder) -> Vec<u8> {
-        let mut entries = Vec::with_capacity(self.files.len());
-        let mut body = Vec::new();
-        for (id, data) in &self.files {
-            entries.push(MixEntry {
-                id: *id,
-                offset: len_u32(body.len()),
-                size: len_u32(data.len()),
-            });
-            body.extend_from_slice(data);
+        write_borrowed(&self.layout, &self.files, order)
+    }
+
+    /// Consumes the writer and serialises the archive with its index in signed
+    /// ID order, dropping each entry's buffer as it is copied into the output.
+    ///
+    /// # Panics
+    /// As [`MixWriter::write`] (format limits and the contiguous `Vec<u8>`
+    /// `isize::MAX` length limit; use [`MixWriter::write_slices_to`] or
+    /// [`MixWriter::write_slices_with`] to stream without that buffer limit).
+    pub fn into_bytes(self) -> Vec<u8> {
+        self.into_bytes_ordered(IndexOrder::SignedAscending)
+    }
+
+    /// Consumes the writer and serialises the archive with its index in the
+    /// given order, dropping each entry's buffer as it is copied into the
+    /// output.
+    ///
+    /// # Panics
+    /// As [`MixWriter::write`] (format limits and the contiguous `Vec<u8>`
+    /// `isize::MAX` length limit; use [`MixWriter::write_slices_to`] or
+    /// [`MixWriter::write_slices_with`] to stream without that buffer limit).
+    pub fn into_bytes_ordered(self, order: IndexOrder) -> Vec<u8> {
+        let (mut out, _) = build_prefix(&self.layout, &self.files, order, Destination::Buffer);
+        for (_, data) in self.files {
+            out.extend_from_slice(&data);
         }
-        match order {
-            IndexOrder::SignedAscending => entries.sort_by_key(|e| (e.id as i32, e.offset)),
-            IndexOrder::UnsignedAscending => entries.sort(),
-            IndexOrder::AsGiven => {}
-        }
-        let mut header = Vec::new();
-        header.put_u16(len_u16(entries.len()));
-        header.put_u32(len_u32(body.len()));
-        for e in &entries {
-            header.put_u32(e.id);
-            header.put_u32(e.offset);
-            header.put_u32(e.size);
-        }
-        let mut out = Vec::new();
-        match &self.layout {
-            WriteLayout::Classic => {
-                assert!(!entries.is_empty(), "a classic MIX needs at least one file");
-                out.extend_from_slice(&header);
-            }
-            WriteLayout::Plain => {
-                out.put_u32(0);
-                out.extend_from_slice(&header);
-            }
-            WriteLayout::Encrypted { key, rsa, cipher } => {
-                out.put_u32(FLAG_ENCRYPTED);
-                out.extend_from_slice(&rsa.wrap_key(key).expect("synthetic key wraps"));
-                header.resize(round_to_block(header.len()), 0);
-                cipher
-                    .apply(key, &mut header, true)
-                    .expect("56-byte key is valid");
-                out.extend_from_slice(&header);
-            }
-        }
-        out.extend_from_slice(&body);
         out
     }
+
+    /// Serialises borrowed `(ID, contents)` slices with the index in signed ID
+    /// order, allocating the output buffer once without cloning payloads.
+    ///
+    /// # Panics
+    /// As [`MixWriter::write`] (format limits and the contiguous `Vec<u8>`
+    /// `isize::MAX` length limit; use [`MixWriter::write_slices_to`] or
+    /// [`MixWriter::write_slices_with`] to stream without that buffer limit).
+    pub fn write_slices(layout: &WriteLayout, files: &[(u32, &[u8])]) -> Vec<u8> {
+        Self::write_slices_ordered(layout, files, IndexOrder::SignedAscending)
+    }
+
+    /// Serialises borrowed `(ID, contents)` slices with the index in the given
+    /// order, allocating the output buffer once without cloning payloads.
+    ///
+    /// # Panics
+    /// As [`MixWriter::write`] (format limits and the contiguous `Vec<u8>`
+    /// `isize::MAX` length limit; use [`MixWriter::write_slices_to`] or
+    /// [`MixWriter::write_slices_with`] to stream without that buffer limit).
+    pub fn write_slices_ordered(
+        layout: &WriteLayout,
+        files: &[(u32, &[u8])],
+        order: IndexOrder,
+    ) -> Vec<u8> {
+        write_borrowed(layout, files, order)
+    }
+
+    /// Streams borrowed `(ID, contents)` slices directly to `writer` without
+    /// buffering the whole archive in memory. Returns the total bytes written.
+    ///
+    /// # Errors
+    /// Returns any I/O error from writing to `writer`.
+    ///
+    /// # Panics
+    /// Panics on format limits:
+    /// - more than 65,535 files;
+    /// - total body exceeding `u32::MAX` bytes (4 GiB - 1);
+    /// - an empty file list with [`WriteLayout::Classic`]; or
+    /// - an invalid RSA key wrap with [`WriteLayout::Encrypted`].
+    ///
+    /// Unlike the `Vec<u8>` writers (such as [`MixWriter::write`] and
+    /// [`MixWriter::write_slices_ordered`]), streaming does not allocate a
+    /// contiguous archive buffer, so any valid `u32::MAX` body is accepted
+    /// even on 32-bit targets such as `wasm32`.
+    pub fn write_slices_to<W: std::io::Write>(
+        layout: &WriteLayout,
+        files: &[(u32, &[u8])],
+        order: IndexOrder,
+        writer: &mut W,
+    ) -> std::io::Result<u64> {
+        let (prefix, total) = build_prefix(layout, files, order, Destination::Stream);
+        write_prefix_and_body(&prefix, files, writer)?;
+        Ok(total)
+    }
+
+    /// Builds and validates the archive prefix before calling `open(total_len)`
+    /// to obtain the destination writer, then streams the archive and flushes
+    /// it. Returns the total bytes written.
+    ///
+    /// Because the prefix is built before `open` runs, invalid inputs panic
+    /// without opening or creating any destination.
+    ///
+    /// # Errors
+    /// Returns any I/O error from `open`, writing, or flushing.
+    ///
+    /// # Panics
+    /// As [`MixWriter::write_slices_to`]: panics on format limits (more than
+    /// 65,535 files, total body exceeding `u32::MAX` bytes (4 GiB - 1), an
+    /// empty file list with [`WriteLayout::Classic`], or an invalid RSA key
+    /// wrap with [`WriteLayout::Encrypted`]), without the contiguous `Vec<u8>`
+    /// `isize::MAX` buffer limit.
+    pub fn write_slices_with<W: std::io::Write>(
+        layout: &WriteLayout,
+        files: &[(u32, &[u8])],
+        order: IndexOrder,
+        open: impl FnOnce(u64) -> std::io::Result<W>,
+    ) -> std::io::Result<u64> {
+        let (prefix, total) = build_prefix(layout, files, order, Destination::Stream);
+        let mut writer = open(total)?;
+        write_prefix_and_body(&prefix, files, &mut writer)?;
+        writer.flush()?;
+        Ok(total)
+    }
+}
+
+enum Destination {
+    Buffer,
+    Stream,
+}
+
+fn write_borrowed<T: AsRef<[u8]>>(
+    layout: &WriteLayout,
+    files: &[(u32, T)],
+    order: IndexOrder,
+) -> Vec<u8> {
+    let (mut out, _) = build_prefix(layout, files, order, Destination::Buffer);
+    for (_, data) in files {
+        out.extend_from_slice(data.as_ref());
+    }
+    out
+}
+
+/// Computes the total byte length for contiguous `Vec<u8>` archive writers,
+/// panicking if it exceeds Rust's `isize::MAX` allocation bound.
+#[allow(clippy::expect_used)]
+fn checked_vec_len(prefix_len: usize, body_size: u32) -> usize {
+    usize::try_from(body_size)
+        .ok()
+        .and_then(|body_len| prefix_len.checked_add(body_len))
+        .filter(|&total| total <= isize::MAX as usize)
+        .expect("MIX archive length exceeds contiguous Vec<u8> limit (isize::MAX)")
+}
+
+fn write_prefix_and_body<W: std::io::Write>(
+    prefix: &[u8],
+    files: &[(u32, &[u8])],
+    writer: &mut W,
+) -> std::io::Result<()> {
+    writer.write_all(prefix)?;
+    for &(_, data) in files {
+        writer.write_all(data)?;
+    }
+    Ok(())
+}
+
+/// Writes the prefix directly into the destination buffer and returns the
+/// full archive length. Streaming needs space only for the prefix, even when
+/// the full archive would exceed the contiguous allocation limit.
+#[allow(clippy::expect_used)]
+fn build_prefix<T: AsRef<[u8]>>(
+    layout: &WriteLayout,
+    files: &[(u32, T)],
+    order: IndexOrder,
+    destination: Destination,
+) -> (Vec<u8>, u64) {
+    let file_count = len_u16(files.len());
+    let mut entries = Vec::with_capacity(files.len());
+    let mut body_size = 0u32;
+    for (id, data) in files {
+        let size = len_u32(data.as_ref().len());
+        entries.push(MixEntry {
+            id: *id,
+            offset: body_size,
+            size,
+        });
+        body_size = body_size
+            .checked_add(size)
+            .expect("MIX body length exceeds the format's 32-bit size fields");
+    }
+    match order {
+        IndexOrder::SignedAscending => entries.sort_by_key(|e| (e.id as i32, e.offset)),
+        IndexOrder::UnsignedAscending => entries.sort(),
+        IndexOrder::AsGiven => {}
+    }
+    let plain_len = 6 + entries.len() * ENTRY_LEN;
+    let prefix_len = match layout {
+        WriteLayout::Classic => {
+            assert!(!entries.is_empty(), "a classic MIX needs at least one file");
+            plain_len
+        }
+        WriteLayout::Plain => 4 + plain_len,
+        WriteLayout::Encrypted { .. } => 4 + KEY_SOURCE_LEN + round_to_block(plain_len),
+    };
+    let mut out = Vec::with_capacity(match destination {
+        Destination::Buffer => checked_vec_len(prefix_len, body_size),
+        Destination::Stream => prefix_len,
+    });
+    match layout {
+        WriteLayout::Classic => {}
+        WriteLayout::Plain => out.put_u32(0),
+        WriteLayout::Encrypted { key, rsa, .. } => {
+            out.put_u32(FLAG_ENCRYPTED);
+            out.extend_from_slice(&rsa.wrap_key(key).expect("synthetic key wraps"));
+        }
+    }
+    let header_start = out.len();
+    out.put_u16(file_count);
+    out.put_u32(body_size);
+    for e in entries {
+        out.put_u32(e.id);
+        out.put_u32(e.offset);
+        out.put_u32(e.size);
+    }
+    if let WriteLayout::Encrypted { key, cipher, .. } = layout {
+        out.resize(prefix_len, 0);
+        cipher
+            .apply(key, &mut out[header_start..], true)
+            .expect("56-byte key is valid");
+    }
+    (out, wide(prefix_len) + u64::from(body_size))
 }
 
 /// A synthetic archive: invented files in each layout.
@@ -891,5 +1074,502 @@ mod tests {
             size: 1,
         };
         assert!(index.range(&past).is_err());
+    }
+
+    #[test]
+    fn zero_copy_and_consuming_writers_match_write_ordered() {
+        let mut key = [0u8; BLOWFISH_KEY_LEN];
+        SynthRng::new(99).fill(&mut key);
+        let layouts = [
+            WriteLayout::Classic,
+            WriteLayout::Plain,
+            WriteLayout::Encrypted {
+                key,
+                rsa: RsaKeyPair::synthetic(),
+                cipher: HeaderCipher::BigEndianWords,
+            },
+            WriteLayout::Encrypted {
+                key,
+                rsa: RsaKeyPair::synthetic(),
+                cipher: HeaderCipher::LittleEndianWords,
+            },
+        ];
+        let entries = files(77, 13);
+        let slices: Vec<(u32, &[u8])> = entries
+            .iter()
+            .map(|(id, data)| (*id, data.as_slice()))
+            .collect();
+        for layout in &layouts {
+            for order in [
+                IndexOrder::SignedAscending,
+                IndexOrder::UnsignedAscending,
+                IndexOrder::AsGiven,
+            ] {
+                let writer = MixWriter {
+                    layout: layout.clone(),
+                    files: entries.clone(),
+                };
+                let expected = writer.write_ordered(order);
+                assert_eq!(
+                    MixWriter::write_slices_ordered(layout, &slices, order),
+                    expected
+                );
+                let mut streamed = Vec::new();
+                let written =
+                    MixWriter::write_slices_to(layout, &slices, order, &mut streamed).unwrap();
+                assert_eq!(written, wide(expected.len()));
+                assert_eq!(streamed, expected);
+                let mut streamed_with = Vec::new();
+                let written_with = MixWriter::write_slices_with(layout, &slices, order, |total| {
+                    assert_eq!(total, wide(expected.len()));
+                    Ok(&mut streamed_with)
+                })
+                .unwrap();
+                assert_eq!(written_with, wide(expected.len()));
+                assert_eq!(streamed_with, expected);
+                assert_eq!(writer.into_bytes_ordered(order), expected);
+            }
+            assert_eq!(
+                MixWriter::write_slices(layout, &slices),
+                MixWriter {
+                    layout: layout.clone(),
+                    files: entries.clone(),
+                }
+                .into_bytes()
+            );
+        }
+    }
+
+    #[test]
+    fn writers_match_independent_format_layout() {
+        // Independently constructed expected bytes covering duplicate IDs,
+        // zero-length files (both mid-body and trailing), and signed-ID
+        // boundaries (0x0000_0000, 0x7FFF_FFFF, 0x8000_0000, 0xFFFF_FFFF).
+        let input: &[(u32, &[u8])] = &[
+            (0x7FFF_FFFF, b"max-pos"), // off 0,  len 7
+            (0x8000_0000, b""),        // off 7,  len 0 (duplicate + empty)
+            (0x8000_0000, b"min-neg"), // off 7,  len 7 (same offset as above)
+            (0x0000_0000, b"zero-a"),  // off 14, len 6
+            (0xFFFF_FFFF, b""),        // off 20, len 0 (duplicate + empty)
+            (0x0000_0000, b"zero-b"),  // off 20, len 6
+            (0xFFFF_FFFF, b"neg-one"), // off 26, len 7
+            (0x0000_0000, b""),        // off 33, len 0 (trailing empty)
+        ];
+        let body: &[u8] = b"max-posmin-negzero-azero-bneg-one";
+        assert_eq!(body.len(), 33);
+
+        type ExpectedEntry = (u32, u32, u32);
+        let expected_entries: [(IndexOrder, &[ExpectedEntry]); 3] = [
+            (
+                IndexOrder::AsGiven,
+                &[
+                    (0x7FFF_FFFF, 0, 7),
+                    (0x8000_0000, 7, 0),
+                    (0x8000_0000, 7, 7),
+                    (0x0000_0000, 14, 6),
+                    (0xFFFF_FFFF, 20, 0),
+                    (0x0000_0000, 20, 6),
+                    (0xFFFF_FFFF, 26, 7),
+                    (0x0000_0000, 33, 0),
+                ],
+            ),
+            (
+                IndexOrder::SignedAscending,
+                &[
+                    (0x8000_0000, 7, 0),
+                    (0x8000_0000, 7, 7),
+                    (0xFFFF_FFFF, 20, 0),
+                    (0xFFFF_FFFF, 26, 7),
+                    (0x0000_0000, 14, 6),
+                    (0x0000_0000, 20, 6),
+                    (0x0000_0000, 33, 0),
+                    (0x7FFF_FFFF, 0, 7),
+                ],
+            ),
+            (
+                IndexOrder::UnsignedAscending,
+                &[
+                    (0x0000_0000, 14, 6),
+                    (0x0000_0000, 20, 6),
+                    (0x0000_0000, 33, 0),
+                    (0x7FFF_FFFF, 0, 7),
+                    (0x8000_0000, 7, 0),
+                    (0x8000_0000, 7, 7),
+                    (0xFFFF_FFFF, 20, 0),
+                    (0xFFFF_FFFF, 26, 7),
+                ],
+            ),
+        ];
+
+        let mut key = [0u8; BLOWFISH_KEY_LEN];
+        for (i, b) in key.iter_mut().enumerate() {
+            *b = (i as u8).wrapping_mul(13).wrapping_add(5);
+        }
+        let rsa = RsaKeyPair::synthetic();
+        let layouts = [
+            (WriteLayout::Classic, MixKeys::default()),
+            (WriteLayout::Plain, MixKeys::default()),
+            (
+                WriteLayout::Encrypted {
+                    key,
+                    rsa: rsa.clone(),
+                    cipher: HeaderCipher::BigEndianWords,
+                },
+                synthetic_keys(HeaderCipher::BigEndianWords),
+            ),
+            (
+                WriteLayout::Encrypted {
+                    key,
+                    rsa: rsa.clone(),
+                    cipher: HeaderCipher::LittleEndianWords,
+                },
+                synthetic_keys(HeaderCipher::LittleEndianWords),
+            ),
+        ];
+
+        let owned_files: Vec<(u32, Vec<u8>)> =
+            input.iter().map(|&(id, d)| (id, d.to_vec())).collect();
+
+        for (order, entries) in expected_entries {
+            // Raw classic header: u16 count (8) + u32 body_size (33) + 8 * 12 = 102 bytes.
+            let mut raw_header = Vec::with_capacity(6 + entries.len() * 12);
+            raw_header.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+            raw_header.extend_from_slice(&(body.len() as u32).to_le_bytes());
+            for &(id, offset, size) in entries {
+                raw_header.extend_from_slice(&id.to_le_bytes());
+                raw_header.extend_from_slice(&offset.to_le_bytes());
+                raw_header.extend_from_slice(&size.to_le_bytes());
+            }
+            assert_eq!(raw_header.len(), 102);
+
+            for (layout, keys) in &layouts {
+                let mut expected = Vec::new();
+                let expected_body_offset: u64 = match layout {
+                    WriteLayout::Classic => {
+                        expected.extend_from_slice(&raw_header);
+                        102
+                    }
+                    WriteLayout::Plain => {
+                        expected.extend_from_slice(&0u32.to_le_bytes());
+                        expected.extend_from_slice(&raw_header);
+                        106
+                    }
+                    WriteLayout::Encrypted { key, rsa, cipher } => {
+                        expected.extend_from_slice(&FLAG_ENCRYPTED.to_le_bytes());
+                        expected.extend_from_slice(&rsa.wrap_key(key).unwrap());
+                        let mut padded = raw_header.clone();
+                        // 102 bytes padded to 8-byte Blowfish blocks -> 104 bytes.
+                        padded.extend_from_slice(&[0, 0]);
+                        assert_eq!(padded.len(), 104);
+                        match cipher {
+                            HeaderCipher::BigEndianWords => {
+                                let bf: Blowfish = Blowfish::new_from_slice(key).unwrap();
+                                for chunk in padded.as_chunks_mut::<8>().0 {
+                                    let mut block = Block::<Blowfish>::from(*chunk);
+                                    bf.encrypt_block(&mut block);
+                                    chunk.copy_from_slice(&block);
+                                }
+                            }
+                            HeaderCipher::LittleEndianWords => {
+                                let bf: BlowfishLE = BlowfishLE::new_from_slice(key).unwrap();
+                                for chunk in padded.as_chunks_mut::<8>().0 {
+                                    let mut block = Block::<BlowfishLE>::from(*chunk);
+                                    bf.encrypt_block(&mut block);
+                                    chunk.copy_from_slice(&block);
+                                }
+                            }
+                        }
+                        expected.extend_from_slice(&padded);
+                        4 + 80 + 104
+                    }
+                };
+                expected.extend_from_slice(body);
+
+                let writer = MixWriter {
+                    layout: layout.clone(),
+                    files: owned_files.clone(),
+                };
+                assert_eq!(writer.write_ordered(order), expected);
+                assert_eq!(
+                    MixWriter::write_slices_ordered(layout, input, order),
+                    expected
+                );
+                assert_eq!(writer.into_bytes_ordered(order), expected);
+
+                let mut to_buf = Vec::new();
+                let to_len = MixWriter::write_slices_to(layout, input, order, &mut to_buf).unwrap();
+                assert_eq!(to_len, expected.len() as u64);
+                assert_eq!(to_buf, expected);
+
+                let mut with_buf = Vec::new();
+                let with_len = MixWriter::write_slices_with(layout, input, order, |total| {
+                    assert_eq!(total, expected.len() as u64);
+                    Ok(&mut with_buf)
+                })
+                .unwrap();
+                assert_eq!(with_len, expected.len() as u64);
+                assert_eq!(with_buf, expected);
+
+                let parsed = MixArchive::new(&expected, keys).unwrap();
+                assert_eq!(parsed.index.body_offset, expected_body_offset);
+                assert_eq!(parsed.index.body_size, body.len() as u32);
+                assert!(parsed.index.has_duplicate_ids());
+                parsed
+                    .index
+                    .check_consistent(expected.len() as u64)
+                    .unwrap();
+                let got_entries: Vec<(u32, u32, u32)> = parsed
+                    .index
+                    .entries
+                    .iter()
+                    .map(|e| (e.id, e.offset, e.size))
+                    .collect();
+                assert_eq!(got_entries, entries);
+                for e in &parsed.index.entries {
+                    let start = e.offset as usize;
+                    let end = start + e.size as usize;
+                    assert_eq!(parsed.read(e).unwrap(), &body[start..end]);
+                }
+            }
+        }
+
+        // Empty Plain archive is 10 zero bytes: 4-byte flags + 2-byte count + 4-byte body size.
+        assert_eq!(
+            MixWriter::write_slices_ordered(&WriteLayout::Plain, &[], IndexOrder::AsGiven),
+            vec![0u8; 10]
+        );
+    }
+
+    #[test]
+    fn streaming_writer_handles_u32_max_body() {
+        // 65,535 * 65,537 == (2^16 - 1) * (2^16 + 1) == 2^32 - 1 == u32::MAX.
+        const COUNT: usize = u16::MAX as usize;
+        const CHUNK_LEN: usize = 65_537;
+        const EXPECTED_PREFIX_LEN: usize = 4 + 2 + 4 + COUNT * ENTRY_LEN;
+        const EXPECTED_TOTAL: u64 = EXPECTED_PREFIX_LEN as u64 + u32::MAX as u64;
+        assert_eq!(EXPECTED_TOTAL, 4_295_753_725);
+
+        let chunk = vec![0xA5u8; CHUNK_LEN];
+        let slices: Vec<(u32, &[u8])> = (0..COUNT).map(|i| (i as u32, chunk.as_slice())).collect();
+
+        let sink_len = MixWriter::write_slices_to(
+            &WriteLayout::Plain,
+            &slices,
+            IndexOrder::SignedAscending,
+            &mut std::io::sink(),
+        )
+        .unwrap();
+        assert_eq!(sink_len, EXPECTED_TOTAL);
+
+        struct PrefixCapture {
+            prefix: Vec<u8>,
+            limit: usize,
+            written: u64,
+        }
+        impl std::io::Write for PrefixCapture {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                if self.prefix.len() < self.limit {
+                    let take = (self.limit - self.prefix.len()).min(buf.len());
+                    self.prefix.extend_from_slice(&buf[..take]);
+                }
+                self.written += buf.len() as u64;
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let mut capture = PrefixCapture {
+            prefix: Vec::with_capacity(EXPECTED_PREFIX_LEN),
+            limit: EXPECTED_PREFIX_LEN,
+            written: 0,
+        };
+        let with_len = MixWriter::write_slices_with(
+            &WriteLayout::Plain,
+            &slices,
+            IndexOrder::AsGiven,
+            |total| {
+                assert_eq!(total, EXPECTED_TOTAL);
+                Ok(&mut capture)
+            },
+        )
+        .unwrap();
+        assert_eq!(with_len, EXPECTED_TOTAL);
+        assert_eq!(capture.written, EXPECTED_TOTAL);
+
+        let index = MixIndex::parse(&capture.prefix, &MixKeys::default()).unwrap();
+        assert_eq!(index.body_offset, EXPECTED_PREFIX_LEN as u64);
+        assert_eq!(index.body_size, u32::MAX);
+        assert_eq!(index.entries.len(), COUNT);
+        assert_eq!(
+            index.entries[0],
+            MixEntry {
+                id: 0,
+                offset: 0,
+                size: CHUNK_LEN as u32,
+            }
+        );
+        assert_eq!(
+            index.entries[COUNT - 1],
+            MixEntry {
+                id: (COUNT - 1) as u32,
+                offset: ((COUNT - 1) * CHUNK_LEN) as u32,
+                size: CHUNK_LEN as u32,
+            }
+        );
+        index.check_consistent(EXPECTED_TOTAL).unwrap();
+
+        // Overflowing u32::MAX by 1 byte panics before `open` is called.
+        let bigger = vec![0x5Au8; CHUNK_LEN + 1];
+        let mut overflow_slices = slices;
+        overflow_slices[COUNT - 1].1 = bigger.as_slice();
+        let mut opened = false;
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = MixWriter::write_slices_with(
+                &WriteLayout::Plain,
+                &overflow_slices,
+                IndexOrder::AsGiven,
+                |_| {
+                    opened = true;
+                    Ok(std::io::sink())
+                },
+            );
+        }));
+        assert!(res.is_err());
+        assert!(!opened);
+    }
+
+    #[test]
+    fn write_slices_with_validates_before_opening() {
+        let too_many: Vec<(u32, &[u8])> = (0..65_536u32).map(|i| (i, &[][..])).collect();
+        let mut opened = false;
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = MixWriter::write_slices_with(
+                &WriteLayout::Plain,
+                &too_many,
+                IndexOrder::AsGiven,
+                |_| {
+                    opened = true;
+                    Ok(std::io::sink())
+                },
+            );
+        }));
+        assert!(res.is_err());
+        assert!(!opened);
+
+        let mut classic_opened = false;
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = MixWriter::write_slices_with(
+                &WriteLayout::Classic,
+                &[],
+                IndexOrder::AsGiven,
+                |_| {
+                    classic_opened = true;
+                    Ok(std::io::sink())
+                },
+            );
+        }));
+        assert!(res.is_err());
+        assert!(!classic_opened);
+    }
+
+    #[test]
+    fn write_slices_with_flushes_and_propagates_flush_error() {
+        struct FlushTracker {
+            buf: Vec<u8>,
+            flushed: bool,
+            fail_flush: bool,
+        }
+        impl std::io::Write for FlushTracker {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.buf.extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                self.flushed = true;
+                if self.fail_flush {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::WriteZero,
+                        "simulated flush failure",
+                    ))
+                } else {
+                    Ok(())
+                }
+            }
+        }
+
+        let input: &[(u32, &[u8])] = &[(id_hash("a.bin"), b"payload")];
+        let mut ok_writer = FlushTracker {
+            buf: Vec::new(),
+            flushed: false,
+            fail_flush: false,
+        };
+        let written =
+            MixWriter::write_slices_with(&WriteLayout::Plain, input, IndexOrder::AsGiven, |_| {
+                Ok(&mut ok_writer)
+            })
+            .unwrap();
+        assert!(ok_writer.flushed);
+        assert_eq!(written, wide(ok_writer.buf.len()));
+
+        let err =
+            MixWriter::write_slices_with(&WriteLayout::Plain, input, IndexOrder::AsGiven, |_| {
+                Ok(FlushTracker {
+                    buf: Vec::new(),
+                    flushed: false,
+                    fail_flush: true,
+                })
+            })
+            .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::WriteZero);
+    }
+
+    #[test]
+    fn checked_vec_len_enforces_isize_max_bound() {
+        assert_eq!(checked_vec_len(10, 0), 10);
+        assert_eq!(checked_vec_len(10, 100), 110);
+        assert_eq!(checked_vec_len(isize::MAX as usize, 0), isize::MAX as usize);
+        assert_eq!(
+            checked_vec_len(isize::MAX as usize - 10, 10),
+            isize::MAX as usize
+        );
+
+        for (prefix_len, body_size) in [
+            (isize::MAX as usize, 1),
+            (isize::MAX as usize + 1, 0),
+            (usize::MAX, 1),
+        ] {
+            let res = std::panic::catch_unwind(|| checked_vec_len(prefix_len, body_size));
+            assert!(
+                res.is_err(),
+                "expected panic for prefix_len={prefix_len}, body_size={body_size}"
+            );
+        }
+    }
+
+    #[test]
+    fn empty_classic_archive_panics_for_all_writers() {
+        let empty = MixWriter {
+            layout: WriteLayout::Classic,
+            files: Vec::new(),
+        };
+        assert!(std::panic::catch_unwind(|| empty.write()).is_err());
+        assert!(std::panic::catch_unwind(|| empty.clone().into_bytes()).is_err());
+        assert!(
+            std::panic::catch_unwind(|| MixWriter::write_slices(&WriteLayout::Classic, &[]))
+                .is_err()
+        );
+        assert!(
+            std::panic::catch_unwind(|| {
+                let _ = MixWriter::write_slices_to(
+                    &WriteLayout::Classic,
+                    &[],
+                    IndexOrder::SignedAscending,
+                    &mut std::io::sink(),
+                );
+            })
+            .is_err()
+        );
     }
 }
