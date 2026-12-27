@@ -1693,11 +1693,21 @@ impl Client {
             return;
         }
         self.check_keyboard_gesture();
-        let first = phase == touch::Phase::Start
-            && self.touches.starts_gesture(id)
-            && self.touch_box_id.is_none_or(|other| other == id)
-            && self.touch_radar_id.is_none_or(|other| other == id)
-            && self.two_finger_pan.is_none();
+        let first = phase == touch::Phase::Start && self.touches.starts_gesture(id);
+        // The host cancels one contact at a time. Spoil the gesture and
+        // release just that ID. A recogniser Cancel would forget every finger.
+        let contact_phase = if phase == touch::Phase::Cancel {
+            self.touches.discard_gesture();
+            touch::Phase::End
+        } else {
+            phase
+        };
+        // Direct drags and rejected slots consume the action, but the
+        // recogniser still owns the physical contacts until they lift.
+        let captured = |touches: &mut Touches| {
+            touches.event(contact_phase, id, p, now_ms, touch::Region::Other, 1);
+            touches.discard_gesture();
+        };
         if phase == touch::Phase::Start {
             self.gesture();
             self.touch_seen = true;
@@ -1709,7 +1719,15 @@ impl Client {
             // A floating key covers even a live build icon or a direct
             // drag target. A second finger spoils the tap on either side.
             let on_key = self.keyboard_button(p).is_some();
-            if on_key {
+            // A reused capture ID also retires its old drag before we
+            // decide what the new contact owns.
+            if on_key
+                || self.touch_radar_id == Some(id)
+                || self.touch_box_id == Some(id)
+                || self
+                    .two_finger_pan
+                    .is_some_and(|pan| pan.a.0 == id || pan.b.0 == id)
+            {
                 self.cancel_game_gesture();
             } else if self
                 .touch_start
@@ -1722,23 +1740,23 @@ impl Client {
             }
             if on_key {
                 self.touches
-                    .event(phase, id, p, now_ms, touch::Region::Other, 1);
+                    .event(contact_phase, id, p, now_ms, touch::Region::Other, 1);
                 if !first {
                     self.touches.discard_gesture();
                 }
                 return;
             }
         } else if let Some((owner, at)) = self.touch_start {
-            if phase == touch::Phase::Cancel || (id == owner && phase == touch::Phase::End) {
+            if id == owner && contact_phase == touch::Phase::End {
                 self.touch_start = None;
             }
             if let Some(button) = self.keyboard_button(at) {
                 if id == owner && self.keyboard_button(p) != Some(button) {
                     self.touches.discard_gesture();
                 }
-                let gesture = self
-                    .touches
-                    .event(phase, id, p, now_ms, touch::Region::Other, 1);
+                let gesture =
+                    self.touches
+                        .event(contact_phase, id, p, now_ms, touch::Region::Other, 1);
                 if let Some(Gesture::Click(Button::Left, _)) = gesture {
                     self.activate_keyboard(button);
                     self.pointer_left();
@@ -1748,7 +1766,7 @@ impl Client {
         }
         // Active two-finger pan while box-select remains armed.
         if let Some(mut tfp) = self.two_finger_pan {
-            self.touches.keep_mouse_quiet(now_ms);
+            captured(&mut self.touches);
             match phase {
                 touch::Phase::Move => {
                     if id == tfp.a.0 {
@@ -1773,7 +1791,6 @@ impl Client {
                 }
                 touch::Phase::End | touch::Phase::Cancel if id == tfp.a.0 || id == tfp.b.0 => {
                     self.two_finger_pan = None;
-                    self.touches.discard_gesture();
                 }
                 _ => {}
             }
@@ -1781,7 +1798,7 @@ impl Client {
         }
         // Active direct touch radar drag (keeps camera tracking the finger over the radar).
         if let Some(rid) = self.touch_radar_id {
-            self.touches.keep_mouse_quiet(now_ms);
+            captured(&mut self.touches);
             if id == rid {
                 match phase {
                     touch::Phase::Move => {
@@ -1806,7 +1823,7 @@ impl Client {
         // Active one-finger touch box-select drag (a second finger switches
         // seamlessly into two-finger map pan without disarming Select mode).
         if let Some(bid) = self.touch_box_id {
-            self.touches.keep_mouse_quiet(now_ms);
+            captured(&mut self.touches);
             if id != bid && phase == touch::Phase::Start {
                 self.touch_box_id = None;
                 if let Some(s) = self.session.as_mut() {
@@ -1871,23 +1888,18 @@ impl Client {
             && self.shell.screen == Screen::Game
             && let Some(s) = self.session.as_mut()
         {
-            // A sole contact with this ID missed its release. Direct
-            // captures and ignored slots bypass the recogniser's reset.
-            if self.touches.active() {
-                self.touches = Touches::new();
-            }
             if s.play.watching() {
                 s.start_watch_touch(p, mods);
             } else if s.on_radar(p) && s.play.radar_aims().is_none() {
                 self.touch_radar_id = Some(id);
-                self.touches.keep_mouse_quiet(now_ms);
+                captured(&mut self.touches);
                 s.pointer_moved(p);
                 s.pointer_down(Button::Left, p);
                 return;
             } else if s.box_select_armed() && s.on_map(p) {
                 self.touch_box_id = Some(id);
                 self.touch_box_pos = p;
-                self.touches.keep_mouse_quiet(now_ms);
+                captured(&mut self.touches);
                 s.pointer_moved(p);
                 s.pointer_down(Button::Left, p);
                 return;
@@ -1904,7 +1916,7 @@ impl Client {
             } else if s.on_cameo(p) {
                 // A stale slot between a strip change and its next draw.
                 self.touch_start = None;
-                self.touches.keep_mouse_quiet(now_ms);
+                captured(&mut self.touches);
                 return;
             }
         }
@@ -1943,7 +1955,9 @@ impl Client {
             }
             _ => (touch::Region::Other, 1),
         };
-        let gesture = self.touches.event(phase, id, p, now_ms, region, pitch);
+        let gesture = self
+            .touches
+            .event(contact_phase, id, p, now_ms, region, pitch);
         if let Some(vel) = self.touches.take_fling_velocity() {
             let pct = self.ui_scale().percent.max(1) as f32;
             self.fling = Some(Fling {
@@ -2168,8 +2182,8 @@ impl Client {
         self.clear_cameo_press();
         let selecting = self.touch_box_id.take().is_some();
         let radar = self.touch_radar_id.take().is_some();
-        let panning = self.two_finger_pan.take().is_some();
-        if !self.focused && (self.touches.active() || selecting || radar || panning) {
+        self.two_finger_pan = None;
+        if !self.focused && self.touches.active() {
             // The host can omit releases after a blur. Keep only the
             // usual quiet period for emulated mouse events.
             self.touches = Touches::new();
@@ -5298,6 +5312,36 @@ pub(super) mod idle_loop_tests {
         unchanged_production(&mut c, orders);
     }
 
+    // spec: S-0411 claims 4 and 5. Both pixels hit the same production
+    // icon, but only the first hits Cancel. The move is within tap slop.
+    #[test]
+    fn keyboard_cancel_rejects_a_one_pixel_exit_and_return() {
+        use super::access_tests::session;
+        use touch::Phase;
+        let mut c = chat_over_game(200, false);
+        let at = Point::new(732, 188);
+        let off = Point::new(732, 189);
+        assert!(c.keyboard_button(at) == Some(KeyboardButton::Cancel));
+        assert!(c.keyboard_button(off).is_none());
+        for p in [at, off] {
+            assert_eq!(session(&c).cameo_index_at(p), Some(0));
+        }
+        let orders = session(&c).play.game.replay().orders.len();
+        let mods = Modifiers::default();
+        c.touch(Phase::Start, 1, at, c.clock, mods);
+        c.touch(Phase::Move, 1, off, c.clock + 10, mods);
+        c.touch(Phase::Move, 1, at, c.clock + 20, mods);
+        c.touch(Phase::End, 1, at, c.clock + 30, mods);
+        assert_eq!(c.active_text(), Some((6, "draft".into())));
+        unchanged_production(&mut c, orders);
+        c.touch(Phase::Start, 2, at, c.clock + 40, mods);
+        c.touch(Phase::End, 2, at, c.clock + 50, mods);
+        assert!(!c.typing_text());
+        assert!(c.net.as_ref().unwrap().input.is_empty());
+        assert_eq!(TEST_LINK_SENT.take(), None);
+        unchanged_production(&mut c, orders);
+    }
+
     // spec: S-0411 claims 4 and 5. Opening chat over a running hold
     // retires it before the deadline, even without an intervening frame.
     #[test]
@@ -5322,23 +5366,185 @@ pub(super) mod idle_loop_tests {
         unchanged_production(&mut c, orders);
     }
 
+    fn chat_over_direct_capture(radar: bool) -> Client {
+        let mut c = chat_over_game(240, true);
+        let s = access_tests::session_mut(&mut c);
+        let me = usize::from(s.play.me().0);
+        s.play.game.world.houses[me].econ.radar.free = true;
+        s.play.game.world.houses[me].econ.radar.available = true;
+        s.compact.radar_open = radar;
+        s.compact.box_select = !radar;
+        let _ = c.frame();
+        c
+    }
+
+    fn send_draft_once(c: &mut Client, id: u64, now: i64) {
+        use glasnost_net::lobby::{ToRelay, wire};
+        use touch::Phase;
+        let send = c.keyboard_done_rect().unwrap().centre();
+        let mods = Modifiers::default();
+        assert_eq!(c.active_text(), Some((6, "draft".into())));
+        assert_eq!(TEST_LINK_SENT.take(), None);
+        c.touch(Phase::Start, id, send, now, mods);
+        assert_eq!(TEST_LINK_SENT.take(), None);
+        c.touch(Phase::End, id, send, now + 10, mods);
+        assert_eq!(
+            wire::decode::<ToRelay>(&TEST_LINK_SENT.take().unwrap()).unwrap(),
+            ToRelay::Chat {
+                text: "draft".into()
+            }
+        );
+        assert!(!c.typing_text());
+        c.touch(Phase::End, id, send, now + 11, mods);
+        assert_eq!(TEST_LINK_SENT.take(), None);
+        assert!(!c.mouse_quiet(now + 11 + touch::MOUSE_QUIET_MS));
+    }
+
+    // The contact on the game and the one on Send spoil each other.
+    // Releasing either one cannot let the next finger send the draft.
+    fn check_interrupted_send(mut c: Client, game: Point, key_first: bool, key_up_first: bool) {
+        use super::access_tests::session;
+        use glasnost_net::lobby::{ToRelay, wire};
+        use touch::Phase;
+        let sent = || {
+            TEST_LINK_SENT
+                .take()
+                .map(|bytes| wire::decode::<ToRelay>(&bytes).unwrap())
+        };
+        let send = c.keyboard_done_rect().unwrap().centre();
+        let orders = session(&c).play.game.replay().orders.len();
+        let mods = Modifiers::default();
+        let start = c.clock;
+        let finger = |key| if key { (2, send) } else { (1, game) };
+        let (first, at) = finger(key_first);
+        c.touch(Phase::Start, first, at, start, mods);
+        if !key_first {
+            let s = session(&c);
+            assert_eq!(c.touch_radar_id, s.on_radar(game).then_some(first));
+            assert_eq!(
+                c.touch_box_id,
+                (s.box_select_armed() && s.on_map(game)).then_some(first)
+            );
+            // Redraw the strip after a stale start.
+            let _ = c.frame();
+        }
+        let (second, at) = finger(!key_first);
+        c.touch(Phase::Start, second, at, start + 10, mods);
+        assert_eq!((c.touch_radar_id, c.touch_box_id), (None, None));
+        let before = c.probe();
+        let (lift, at) = finger(key_up_first);
+        c.touch(Phase::End, lift, at, start + 20, mods);
+        assert_eq!(sent(), None);
+        assert_eq!(c.active_text(), Some((6, "draft".into())));
+        // A pointer leave, cancellation or duplicate release of a retry
+        // must not lose the other finger, even across ID reuse.
+        c.pointer_left();
+        for (delay, id, up) in [
+            (30, 3, Phase::End),
+            (50, lift, Phase::Cancel),
+            (70, 3, Phase::End),
+        ] {
+            c.touch(Phase::Start, id, send, start + delay, mods);
+            c.touch(up, id, send, start + delay + 10, mods);
+            c.touch(Phase::End, id, send, start + delay + 11, mods);
+            assert_eq!(sent(), None, "retry at {delay}");
+            assert_eq!(c.active_text(), Some((6, "draft".into())));
+            assert!(c.mouse_quiet(start + delay + 11 + touch::MOUSE_QUIET_MS));
+        }
+        let (held, at) = finger(!key_up_first);
+        c.touch(Phase::End, held, at, start + 100, mods);
+        assert!(c.mouse_quiet(start + 99 + touch::MOUSE_QUIET_MS));
+        assert!(!c.mouse_quiet(start + 100 + touch::MOUSE_QUIET_MS));
+        assert_eq!(c.probe(), before);
+        unchanged_production(&mut c, orders);
+        send_draft_once(&mut c, held, start + 110);
+        unchanged_production(&mut c, orders);
+    }
+
+    // spec: S-0410 claim 11, S-0214 claim 18.
+    #[test]
+    fn keyboard_send_waits_for_an_interrupted_direct_drag() {
+        for radar in [true, false] {
+            let game = Point::new(if radar { 760 } else { 650 }, 80);
+            for key_first in [false, true] {
+                for key_up_first in [true, false] {
+                    let c = chat_over_direct_capture(radar);
+                    check_interrupted_send(c, game, key_first, key_up_first);
+                }
+            }
+        }
+    }
+
+    // spec: S-0411 claims 2 and 18.
+    #[test]
+    fn keyboard_send_waits_for_a_rejected_slot_after_scrolling() {
+        use super::access_tests::{session, session_mut};
+        let slot = Point::new(732, 179);
+        for key_first in [false, true] {
+            for key_up_first in [true, false] {
+                let mut c = chat_over_game(125, false);
+                let play = &mut session_mut(&mut c).play;
+                let me = usize::from(play.me().0);
+                let icons = &mut play.game.world.houses[me].econ.tech.icons[0];
+                icons.resize(3, icons[0]);
+                let _ = c.frame();
+                assert!(session(&c).cameo_entry_at(slot).is_some());
+                c.wheel(-1);
+                assert!(session(&c).on_cameo(slot));
+                assert!(session(&c).cameo_entry_at(slot).is_none());
+                check_interrupted_send(c, slot, key_first, key_up_first);
+            }
+        }
+    }
+
+    // spec: S-0201 claim 16, S-0410 claim 11, S-0214 claim 18.
+    // Radar ignores the second finger and box select turns into a pan.
+    // Neither may free that contact when the original finger is cancelled.
+    #[test]
+    fn cancelled_direct_drag_keeps_the_other_contact_until_blur_or_id_reuse() {
+        use touch::Phase;
+        let mods = Modifiers::default();
+        for radar in [true, false] {
+            for blur in [false, true] {
+                let mut c = chat_over_direct_capture(radar);
+                let game = Point::new(if radar { 760 } else { 650 }, 80);
+                let other = Point::new(520, 80);
+                let send = c.keyboard_done_rect().unwrap().centre();
+                let start = c.clock;
+                c.touch(Phase::Start, 1, game, start, mods);
+                assert!(c.mouse_quiet(start + touch::MOUSE_QUIET_MS));
+                c.touch(Phase::Start, 2, other, start + 10, mods);
+                assert_eq!(c.touch_radar_id, radar.then_some(1));
+                assert_eq!(c.two_finger_pan.is_some(), !radar);
+                c.touch(Phase::Cancel, 1, game, start + 20, mods);
+                assert!(c.touch_radar_id.is_none() && c.two_finger_pan.is_none());
+                c.touch(Phase::Start, 3, send, start + 30, mods);
+                c.touch(Phase::End, 3, send, start + 40, mods);
+                assert!(c.mouse_quiet(start + 40 + touch::MOUSE_QUIET_MS));
+                // No End for contact 2. A new Start of that ID can replace
+                // it, or focus loss can free every remaining contact.
+                if blur {
+                    c.sync_clock(start + 50);
+                    c.focus(false);
+                    c.focus(true);
+                    assert!(c.mouse_quiet(start + 49 + touch::MOUSE_QUIET_MS));
+                    assert!(!c.mouse_quiet(start + 50 + touch::MOUSE_QUIET_MS));
+                }
+                send_draft_once(&mut c, if blur { 4 } else { 2 }, start + 60);
+            }
+        }
+    }
+
     // spec: S-0410 claim 11, S-0214 claim 18. Even a short Send must
     // reach neither of the direct captures underneath it.
     #[test]
     fn keyboard_send_precedes_radar_and_armed_box_select() {
-        use super::access_tests::{session, session_mut};
+        use super::access_tests::session;
         use glasnost_net::lobby::{ToRelay, wire};
         use touch::Phase;
         let mods = Modifiers::default();
         for radar in [true, false] {
-            let mut c = chat_over_game(240, true);
-            let s = session_mut(&mut c);
-            let me = usize::from(s.play.me().0);
-            s.play.game.world.houses[me].econ.radar.free = true;
-            s.play.game.world.houses[me].econ.radar.available = true;
-            s.compact.radar_open = radar;
-            s.compact.box_select = !radar;
-            let _ = c.frame();
+            let mut c = chat_over_direct_capture(radar);
             let at = c.keyboard_done_rect().unwrap().centre();
             assert_eq!(at, Point::new(808, 131));
             let s = session(&c);
@@ -5661,7 +5867,7 @@ pub(super) mod idle_loop_tests {
     }
 
     // nocite: recovery after the host loses the end of an ordinary tap.
-    // A direct drag bypasses the recogniser on both start and release.
+    // The replacement drag consumes the tap and releases its own contact.
     #[test]
     fn reused_touch_id_for_direct_drags_releases_the_mouse_and_the_next_tap() {
         use super::access_tests::session;
@@ -5717,10 +5923,21 @@ pub(super) mod idle_loop_tests {
         assert!(session(&c).on_cameo(icon));
         assert!(session(&c).cameo_entry_at(icon).is_none());
         c.touch(touch::Phase::Start, 1, icon, 10, mods);
-        assert!(!c.touches.active());
+        assert!(c.touches.active());
+        assert!(c.touch_start.is_none());
+        assert!(c.mouse_quiet(10 + touch::MOUSE_QUIET_MS));
         c.touch(touch::Phase::End, 1, at, 20, mods);
+        assert!(!c.touches.active());
         assert_eq!(c.touches.last_click_duration_ms(), None);
         assert!(!c.mouse_quiet(20 + touch::MOUSE_QUIET_MS));
+
+        // Releasing on the rejected slot itself must also do nothing,
+        // even with no movement to disqualify the replacement tap.
+        c.touch(touch::Phase::Start, 1, at, 30, mods);
+        c.touch(touch::Phase::Start, 1, icon, 40, mods);
+        c.touch(touch::Phase::End, 1, icon, 50, mods);
+        assert_eq!(c.touches.last_click_duration_ms(), None);
+        assert!(!c.mouse_quiet(50 + touch::MOUSE_QUIET_MS));
     }
 
     // At 100% in this portrait layout, the same pixel hits both the
