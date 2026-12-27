@@ -840,6 +840,63 @@ fn prefix_and_batch_policies_bound_transferred_bytes_across_layouts() {
 }
 
 #[test]
+fn web_map_probes_bridge_small_entries_within_one_bounded_window() {
+    // At 4 KiB spacing the first 32 probes fit. The 33rd starts a new
+    // window, and a single byte more spacing must break the run.
+    let mut body = vec![0; 34 * 4096 + 1];
+    let mut offsets: Vec<_> = (0..=32).map(|i| i * 4096).collect();
+    offsets.push(33 * 4096 + 1);
+    for (i, &offset) in offsets.iter().enumerate() {
+        body[offset..offset + 16].fill(i as u8);
+    }
+    let src = Rc::new(Counting {
+        inner: MemSource(plain(&[("body", body)])),
+        reads: RefCell::default(),
+    });
+    let mut vfs = Vfs::default();
+    let (archive, _) = pollster::block_on(vfs.mount_top("a.mix", src.clone())).unwrap();
+    let files: Vec<_> = offsets
+        .iter()
+        .rev()
+        .map(|&offset| FileRef {
+            archive,
+            entry: MixEntry {
+                id: 1,
+                offset: offset as u32,
+                size: 4096,
+            },
+        })
+        .collect();
+    for web in [false, true] {
+        src.reads.borrow_mut().clear();
+        // Exercise the public dispatch here and simulate the other target.
+        let got = if web == cfg!(target_arch = "wasm32") {
+            pollster::block_on(vfs.read_prefixes(&files, 16))
+        } else {
+            let locs = files.iter().map(|f| vfs.locate(f)).collect();
+            let policy = CoalescePolicy::archive_prefix(16, web);
+            pollster::block_on(vfs.read_coalesced(locs, Some(16), policy, |b| b.into_owned()))
+        };
+        assert_eq!(got.len(), files.len());
+        for (i, result) in got.into_iter().rev().enumerate() {
+            assert_eq!(result.unwrap(), [i as u8; 16]);
+        }
+        let lengths: Vec<_> = src.reads.borrow().iter().map(|&(_, n)| n).collect();
+        if web {
+            assert_eq!(lengths, [31 * 4096 + 16, 16, 16]);
+        } else {
+            assert_eq!(lengths, vec![16; files.len()]);
+        }
+    }
+    for max in [15, 17, 72, 1024] {
+        assert_eq!(
+            CoalescePolicy::archive_prefix(max, true).max_gap,
+            CoalescePolicy::prefix(max).max_gap
+        );
+    }
+}
+
+#[test]
 fn large_prefixes_and_whole_files_limit_gap_bytes_and_window_sizes() {
     let src = Rc::new(Counting {
         inner: MemSource(plain(&[("body", vec![7; 2 << 20])])),

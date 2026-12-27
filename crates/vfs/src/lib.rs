@@ -341,6 +341,18 @@ impl CoalescePolicy {
         bound_waste_to_covered: false,
     };
 
+    fn archive_prefix(max: u64, web: bool) -> Self {
+        // Map discovery probes 16 bytes per entry. On the web each File
+        // slice costs a promise, so allow up to 4 KiB per probe including
+        // the gap. Keep the 128 KiB window and the usual policy for the
+        // second sniff, resolved assets and native reads.
+        let mut policy = Self::prefix(max);
+        if web && max == 16 {
+            policy.max_gap = 4096 - max;
+        }
+        policy
+    }
+
     fn prefix(max: u64) -> Self {
         if max == 0 {
             Self {
@@ -572,16 +584,17 @@ impl Vfs {
     /// windows and returning results in exact input order. If a shared
     /// window fails, its entries fall back to individual reads so errors
     /// match calling [`Vfs::read_prefix`] on each entry alone.
+    /// On wasm32, 16-byte map probes can share a read across gaps up to
+    /// 4,080 bytes. Other short prefixes retain the 1 KiB spacing limit.
     pub async fn read_prefixes(
         &self,
         files: &[FileRef],
         max: u64,
     ) -> Vec<Result<Vec<u8>, MountError>> {
         let locs = files.iter().map(|f| self.locate(f)).collect();
-        self.read_coalesced(locs, Some(max), CoalescePolicy::prefix(max), |b| {
-            b.into_owned()
-        })
-        .await
+        let policy = CoalescePolicy::archive_prefix(max, cfg!(target_arch = "wasm32"));
+        self.read_coalesced(locs, Some(max), policy, |b| b.into_owned())
+            .await
     }
 
     /// Reads every file in `files`, coalescing neighbouring reads that share
