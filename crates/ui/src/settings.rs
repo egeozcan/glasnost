@@ -6,8 +6,8 @@
 //! `settings`).
 
 use crate::draw::{DrawList, colour};
-use crate::geom::{Point, Rect};
-use crate::widget::{self, Targets};
+use crate::geom::{self, Point, Rect, SafeArea};
+use crate::widget::{self, ScrollMetrics, Targets};
 
 /// A stepped value row.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -56,6 +56,8 @@ pub enum SettingsHit {
     Step(Row, i32),
     /// Start rebinding the binding at this index.
     Rebind(usize),
+    /// Toggle the collapsible desktop keyboard bindings section on touch.
+    ToggleKeys,
     /// Restore every setting to its default.
     Reset,
     /// Leave the screen.
@@ -74,6 +76,11 @@ pub struct Page<'a> {
     pub fixed: Vec<(String, String)>,
     /// A line about the last change (a refusal or a storage problem).
     pub note: &'a str,
+    /// Whether the user is on a touch/mobile screen (shows the touch guide
+    /// first and collapses desktop keybindings behind a disclosure toggle).
+    pub touch_mode: bool,
+    /// Whether desktop keybindings are currently expanded in `touch_mode`.
+    pub show_keys: bool,
 }
 
 fn label(r: Row) -> &'static str {
@@ -99,6 +106,32 @@ pub fn view(
     page: &Page<'_>,
     hover: Option<Point>,
 ) -> (DrawList, Targets<SettingsHit>) {
+    let (d, t, _) = view_scrolled(size, page, hover, 0);
+    (d, t)
+}
+
+/// Draws the settings screen with vertical `scroll` (used on compact
+/// viewports), returning scroll bounds alongside the draw list and targets.
+pub fn view_scrolled(
+    size: (i32, i32),
+    page: &Page<'_>,
+    hover: Option<Point>,
+    scroll: i32,
+) -> (DrawList, Targets<SettingsHit>, ScrollMetrics) {
+    view_safe(size, SafeArea::ZERO, page, hover, scroll)
+}
+
+/// Draws the settings screen with vertical `scroll` and device `safe` insets.
+pub fn view_safe(
+    size: (i32, i32),
+    safe: SafeArea,
+    page: &Page<'_>,
+    hover: Option<Point>,
+    scroll: i32,
+) -> (DrawList, Targets<SettingsHit>, ScrollMetrics) {
+    if geom::is_compact(size) {
+        return view_compact(size, safe.clamp_to(size), page, hover, scroll);
+    }
     let (w, h) = size;
     let mut d = DrawList::new();
     let mut t = Targets::new();
@@ -167,7 +200,308 @@ pub fn view(
     widget::button(&mut d, back, "Back", hot(back), true);
     t.push(back, SettingsHit::Back);
     d.text_centred(Rect::new(r.x, y + 30, pw, 14), page.note, colour::TEXT);
-    (d, t)
+    (d, t, ScrollMetrics::default())
+}
+
+const TOUCH_GUIDE: [(&str, &str); 6] = [
+    ("Tap", "Select unit or issue order"),
+    ("Drag", "Pan battlefield"),
+    ("2-finger tap", "Cancel or deselect"),
+    ("Select + drag", "Box-select units"),
+    ("Hold build icon", "Pause or cancel build"),
+    ("Drag radar", "Jump camera"),
+];
+
+fn view_compact(
+    size: (i32, i32),
+    safe: SafeArea,
+    page: &Page<'_>,
+    hover: Option<Point>,
+    scroll: i32,
+) -> (DrawList, Targets<SettingsHit>, ScrollMetrics) {
+    let (w, h) = size;
+    let mut d = DrawList::new();
+    let mut t = Targets::new();
+    d.fill(Rect::new(0, 0, w, h), colour::BACKDROP);
+    let outer = Rect::new(0, 0, w, h);
+    let header_bottom = widget::panel_safe(&mut d, outer, safe, Some("SETTINGS"), 2);
+    let has_note = !page.note.is_empty();
+    let footer_h = (if has_note { 72 } else { 56 }) + safe.bottom;
+    let vp_x = 1 + safe.left;
+    let vp_w = (w - 2 - safe.left - safe.right).max(120);
+    let viewport = Rect::new(
+        vp_x,
+        header_bottom,
+        vp_w,
+        (h - header_bottom - footer_h).max(40),
+    );
+    let bar_w = 6;
+    let pad = 10;
+    let inner_w = (viewport.w - pad * 2 - bar_w).max(120);
+    let x0 = viewport.x + pad;
+    let hot_in = |r: Rect| hover.is_some_and(|p| viewport.contains(p) && r.contains(p));
+    let hot = |r: Rect| hover.is_some_and(|p| r.contains(p));
+    let two_col = inner_w >= 540;
+
+    let row_h = if two_col { 34 } else { 38 };
+    let row_gap = 6;
+    let key_h = if two_col { 32 } else { 36 };
+    let key_gap = 6;
+    let hide_desktop_keys = page.touch_mode && !page.show_keys;
+    let visible_rows: Vec<(Row, &String)> = ROWS
+        .iter()
+        .zip(&page.values)
+        .filter(|&(row, _)| !(hide_desktop_keys && *row == Row::Touchpad))
+        .map(|(&r, v)| (r, v))
+        .collect();
+    let guide_h = if page.touch_mode {
+        22 + TOUCH_GUIDE.len() as i32 * 16 + 14
+    } else {
+        0
+    };
+    let toggle_h = if page.touch_mode { 40 + 10 } else { 0 };
+    let keys_section_h = if hide_desktop_keys {
+        0
+    } else {
+        26 + page.bindings.len() as i32 * (key_h + key_gap)
+            + 26
+            + if two_col {
+                page.fixed.len().div_ceil(2) as i32 * 15
+            } else {
+                page.fixed.len() as i32 * 15
+            }
+    };
+
+    let content_h = if two_col && !page.touch_mode {
+        let left_h = 8 + visible_rows.len() as i32 * (row_h + row_gap);
+        let right_h = 8 + 18 + page.bindings.len() as i32 * (key_h + key_gap);
+        let fixed_rows = page.fixed.len().div_ceil(2) as i32;
+        left_h.max(right_h) + 24 + fixed_rows * 15 + 12
+    } else if two_col {
+        let left_h = 8 + visible_rows.len() as i32 * (row_h + row_gap);
+        let right_h = 8 + guide_h + toggle_h;
+        left_h.max(right_h) + keys_section_h + 12
+    } else {
+        8 + visible_rows.len() as i32 * (row_h + row_gap) + guide_h + toggle_h + keys_section_h + 12
+    };
+    let metrics = ScrollMetrics {
+        viewport,
+        content_h,
+    };
+    let scroll = metrics.clamp(scroll);
+
+    let mut body = DrawList::new();
+    let y_start = viewport.y + 8 - scroll;
+
+    let draw_touch_guide = |body: &mut DrawList, x: i32, y: i32, gw: i32| -> i32 {
+        body.text_left(Rect::new(x, y, gw, 14), "TOUCH CONTROLS", colour::ACCENT);
+        let card_y = y + 16;
+        let card_h = TOUCH_GUIDE.len() as i32 * 16 + 10;
+        let card = Rect::new(x, card_y, gw, card_h);
+        body.fill(card, colour::PANEL);
+        body.frame(card, colour::EDGE);
+        let lw = (gw * 38 / 100).clamp(90, 128);
+        for (i, (gesture, desc)) in TOUCH_GUIDE.iter().enumerate() {
+            let ry = card_y + 5 + i as i32 * 16;
+            body.text_left(Rect::new(x + 8, ry, lw, 14), gesture, colour::ACCENT);
+            body.text_left(
+                Rect::new(x + 8 + lw, ry, (gw - lw - 14).max(0), 14),
+                desc,
+                colour::TEXT,
+            );
+        }
+        card.bottom() + 10
+    };
+
+    if two_col {
+        let col_w = (inner_w - 14) / 2;
+        let x1 = x0 + col_w + 14;
+        let mut y = y_start;
+        for (row, value) in &visible_rows {
+            let r = Rect::new(x0, y, col_w, row_h);
+            let (a, b) = widget::choice_touch(&mut body, r, label(*row), value, true, 1);
+            t.push_choice_scrolled(
+                a,
+                SettingsHit::Step(*row, -1),
+                b,
+                SettingsHit::Step(*row, 1),
+                viewport,
+            );
+            y += row_h + row_gap;
+        }
+        let left_end = y;
+        let mut ry = y_start;
+        if page.touch_mode {
+            ry = draw_touch_guide(&mut body, x1, ry, col_w);
+            let tb = Rect::new(x1, ry, col_w, 40);
+            let lbl = if page.show_keys {
+                "Keyboard controls (Hide)"
+            } else {
+                "Keyboard controls (Show)"
+            };
+            widget::button_quiet(&mut body, tb, lbl, hot_in(tb), true);
+            t.push_scrolled(tb, viewport, SettingsHit::ToggleKeys);
+            ry += 48;
+            if page.show_keys {
+                let mut ky = left_end.max(ry) + 6;
+                body.text_left(Rect::new(x0, ky, inner_w, 14), "KEYS", colour::ACCENT);
+                ky += 18;
+                for (i, (action, key)) in page.bindings.iter().enumerate() {
+                    let waiting = page.rebinding == Some(i);
+                    let br = Rect::new(x0, ky, inner_w, key_h);
+                    let text = if waiting {
+                        format!("{action}: press a key")
+                    } else {
+                        format!("{action}: {key}")
+                    };
+                    widget::button(&mut body, br, &text, waiting || hot_in(br), true);
+                    t.push_scrolled(br, viewport, SettingsHit::Rebind(i));
+                    ky += key_h + key_gap;
+                }
+                ky += 8;
+                body.text_left(Rect::new(x0, ky, inner_w, 14), "FIXED KEYS", colour::ACCENT);
+                ky += 18;
+                for (i, (action, key)) in page.fixed.iter().enumerate() {
+                    let col = (i % 2) as i32;
+                    let line = (i / 2) as i32;
+                    let fx = if col == 0 { x0 } else { x1 };
+                    body.text_left(
+                        Rect::new(fx, ky + line * 15, col_w, 13),
+                        &format!("{action}: {key}"),
+                        colour::DIM,
+                    );
+                }
+            }
+        } else {
+            body.text_left(Rect::new(x1, ry, col_w, 14), "KEYS", colour::ACCENT);
+            ry += 18;
+            for (i, (action, key)) in page.bindings.iter().enumerate() {
+                let waiting = page.rebinding == Some(i);
+                let br = Rect::new(x1, ry, col_w, key_h);
+                let text = if waiting {
+                    format!("{action}: press a key")
+                } else {
+                    format!("{action}: {key}")
+                };
+                widget::button(&mut body, br, &text, waiting || hot_in(br), true);
+                t.push_scrolled(br, viewport, SettingsHit::Rebind(i));
+                ry += key_h + key_gap;
+            }
+            let mut ky = left_end.max(ry) + 8;
+            body.text_left(Rect::new(x0, ky, inner_w, 14), "FIXED KEYS", colour::ACCENT);
+            ky += 18;
+            for (i, (action, key)) in page.fixed.iter().enumerate() {
+                let col = (i % 2) as i32;
+                let line = (i / 2) as i32;
+                let fx = if col == 0 { x0 } else { x1 };
+                body.text_left(
+                    Rect::new(fx, ky + line * 15, col_w, 13),
+                    &format!("{action}: {key}"),
+                    colour::DIM,
+                );
+            }
+        }
+    } else {
+        let mut y = y_start;
+        for (row, value) in &visible_rows {
+            let r = Rect::new(x0, y, inner_w, row_h);
+            let (a, b) = widget::choice_touch(&mut body, r, label(*row), value, true, 1);
+            t.push_choice_scrolled(
+                a,
+                SettingsHit::Step(*row, -1),
+                b,
+                SettingsHit::Step(*row, 1),
+                viewport,
+            );
+            y += row_h + row_gap;
+        }
+        if page.touch_mode {
+            y += 6;
+            y = draw_touch_guide(&mut body, x0, y, inner_w);
+            let tb = Rect::new(x0, y, inner_w, 40);
+            let lbl = if page.show_keys {
+                "Keyboard controls (Hide)"
+            } else {
+                "Keyboard controls (Show)"
+            };
+            widget::button_quiet(&mut body, tb, lbl, hot_in(tb), true);
+            t.push_scrolled(tb, viewport, SettingsHit::ToggleKeys);
+            y += 48;
+        }
+        if !hide_desktop_keys {
+            y += 4;
+            body.text_left(Rect::new(x0, y, inner_w, 14), "KEYS", colour::ACCENT);
+            y += 18;
+            for (i, (action, key)) in page.bindings.iter().enumerate() {
+                let waiting = page.rebinding == Some(i);
+                let br = Rect::new(x0, y, inner_w, key_h);
+                let text = if waiting {
+                    format!("{action}: press a key")
+                } else {
+                    format!("{action}: {key}")
+                };
+                widget::button(&mut body, br, &text, waiting || hot_in(br), true);
+                t.push_scrolled(br, viewport, SettingsHit::Rebind(i));
+                y += key_h + key_gap;
+            }
+            y += 8;
+            body.text_left(Rect::new(x0, y, inner_w, 14), "FIXED KEYS", colour::ACCENT);
+            y += 18;
+            for (action, key) in &page.fixed {
+                body.text_left(
+                    Rect::new(x0 + 4, y, inner_w - 4, 13),
+                    &format!("{action}: {key}"),
+                    colour::DIM,
+                );
+                y += 15;
+            }
+        }
+    }
+    d.clipped(viewport, body);
+    widget::scroll_fades(&mut d, metrics, scroll);
+    widget::scrollbar(
+        &mut d,
+        Rect::new(
+            viewport.right() - bar_w,
+            viewport.y + 2,
+            bar_w,
+            (viewport.h - 4).max(0),
+        ),
+        scroll,
+        viewport.h,
+        content_h,
+    );
+
+    let footer = Rect::new(
+        1,
+        viewport.bottom(),
+        (w - 2).max(0),
+        (h - viewport.bottom() - 1).max(0),
+    );
+    d.fill(footer, colour::PANEL);
+    d.fill(Rect::new(footer.x, footer.y, footer.w, 1), colour::EDGE);
+    let btn_y = if has_note {
+        d.text_centred(
+            Rect::new(x0, footer.y + 4, inner_w + bar_w, 14),
+            page.note,
+            colour::TEXT,
+        );
+        footer.y + 22
+    } else {
+        footer.y + 7
+    };
+    let foot_w = (viewport.w - 20).max(160);
+    let fx0 = viewport.x + 10;
+    let reset_w = (foot_w * 46 / 100).max(110);
+    let back_w = foot_w - reset_w - 10;
+    let reset = Rect::new(fx0, btn_y, reset_w, 42);
+    let back = Rect::new(fx0 + reset_w + 10, btn_y, back_w, 42);
+    widget::button_quiet(&mut d, reset, "Reset to defaults", hot(reset), true);
+    widget::button_quiet(&mut d, back, "Back", hot(back), true);
+    t.push(reset, SettingsHit::Reset);
+    t.push(back, SettingsHit::Back);
+
+    (d, t, metrics)
 }
 
 #[cfg(test)]
@@ -192,6 +526,8 @@ mod tests {
             rebinding: None,
             fixed: vec![("Options".into(), "Escape".into())],
             note: "",
+            touch_mode: false,
+            show_keys: false,
         }
     }
 
@@ -241,6 +577,34 @@ mod tests {
         for row in ROWS {
             let w = crate::font::text_width(label(row));
             assert!(w <= 290 * 2 / 5, "{row:?} is {w} pixels wide");
+        }
+    }
+
+    #[test]
+    fn compact_settings_keeps_all_targets_within_viewport_and_scrolls() {
+        let mut p = page();
+        p.bindings = (0..11)
+            .map(|i| (format!("Action {i}"), "K".into()))
+            .collect();
+        p.fixed = (0..16)
+            .map(|i| (format!("Fixed {i}"), "K".into()))
+            .collect();
+        for size in [(360, 700), (393, 733), (852, 333)] {
+            let (_, t, m) = view_scrolled(size, &p, None, 0);
+            assert!(m.max_scroll() > 0, "{size:?} should scroll");
+            for (r, _) in &t.list {
+                assert!(
+                    r.x >= 0 && r.y >= 0 && r.right() <= size.0 && r.bottom() <= size.1,
+                    "{size:?} {r:?}"
+                );
+            }
+            assert!(t.rect_of(&SettingsHit::Reset).is_some());
+            assert!(t.rect_of(&SettingsHit::Back).is_some());
+            assert!(t.rect_of(&SettingsHit::Step(Row::Sound, 1)).is_some());
+            // Scrolling reveals bindings further down while keeping sticky footer pinned.
+            let (_, t2, _) = view_scrolled(size, &p, None, m.max_scroll());
+            assert!(t2.rect_of(&SettingsHit::Back).is_some());
+            assert_eq!(t2.stops.len(), ROWS.len() + 11 + 2);
         }
     }
 }

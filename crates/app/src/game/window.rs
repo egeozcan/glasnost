@@ -108,6 +108,12 @@ enum GameEvent {
     Done(Box<Done>),
     #[cfg(target_arch = "wasm32")]
     Picked(Vec<PickedFile>),
+    #[cfg(target_arch = "wasm32")]
+    MobileSync(String),
+    #[cfg(target_arch = "wasm32")]
+    MobileKey(Key),
+    #[cfg(target_arch = "wasm32")]
+    InsetsChanged,
 }
 
 /// Opens the game window. Native: blocks until it closes. Web: starts the
@@ -177,8 +183,14 @@ pub fn run_game(options: GameOptions) -> Result<(), winit::error::EventLoopError
         pump: Pump::default(),
         probed: None,
         display_probed: String::new(),
+        insets_probed: String::new(),
+        text_probed: String::new(),
         hidden: Hidden::default(),
         recovery: Recovery::default(),
+        #[cfg(target_arch = "wasm32")]
+        touch_input: false,
+        #[cfg(target_arch = "wasm32")]
+        mobile_bridge: std::rc::Rc::new(MobileBridgeState::default()),
     };
     #[cfg(not(target_arch = "wasm32"))]
     {
@@ -231,10 +243,21 @@ struct GameApp {
     probed: Option<((i32, i32), usize)>,
     /// The display probe last published ([`publish_display`]).
     display_probed: String,
+    /// The insets probe last published ([`publish_insets`]).
+    insets_probed: String,
+    /// The active text probe last published ([`publish_text`]).
+    text_probed: String,
     /// Whether the window is hidden, so that it asks for no redraw (#99).
     hidden: Hidden,
     /// Rebuilds of a lost device or surface (design: render (#100)).
     recovery: Recovery,
+    /// Whether the most recent pointer/key interaction was touch (opens the
+    /// mobile virtual keyboard bridge when focusing canvas text fields).
+    #[cfg(target_arch = "wasm32")]
+    touch_input: bool,
+    /// Shared state for the live mobile IME composition bridge (`#glasnost-text`).
+    #[cfg(target_arch = "wasm32")]
+    mobile_bridge: std::rc::Rc<MobileBridgeState>,
 }
 
 impl GameApp {
@@ -313,6 +336,14 @@ impl GameApp {
         } else {
             self.client.set_window(physical, w.scale_factor());
         }
+        #[cfg(target_arch = "wasm32")]
+        self.sync_web_insets();
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn sync_web_insets(&mut self) {
+        let (safe, kb) = read_web_insets(&self.client);
+        self.client.set_insets(safe, kb);
     }
 
     /// The view pixel under a host position in physical pixels: the one
@@ -372,6 +403,20 @@ impl GameApp {
             #[cfg(not(target_arch = "wasm32"))]
             self.native_mount();
         }
+        #[cfg(target_arch = "wasm32")]
+        {
+            sync_mobile_text(
+                &self.mobile_bridge,
+                self.touch_input
+                    .then(|| self.client.active_text())
+                    .flatten(),
+                self.client.active_text_max_len(),
+                self.client.enter_key_hint(),
+            );
+            if self.client.take_haptic_pulse() {
+                web_vibrate(25);
+            }
+        }
         self.run_jobs(false);
     }
 
@@ -428,6 +473,8 @@ impl ApplicationHandler<GameEvent> for GameApp {
             crate::viewer::web::on_folder_picked(move |files| {
                 let _ = picked.send_event(GameEvent::Picked(files));
             });
+            install_mobile_text(proxy.clone(), self.mobile_bridge.clone());
+            install_web_insets(proxy.clone());
         }
         let backend = self.options.backend;
         let timing = self.options.bench.as_ref().map(|b| b.vsync);
@@ -484,6 +531,31 @@ impl ApplicationHandler<GameEvent> for GameApp {
             GameEvent::Done(d) => self.client.done(*d),
             #[cfg(target_arch = "wasm32")]
             GameEvent::Picked(files) => self.client.mount(files),
+            #[cfg(target_arch = "wasm32")]
+            GameEvent::MobileSync(text) => {
+                if self.options.probe
+                    && let Some(body) = web_sys::window()
+                        .and_then(|w| w.document())
+                        .and_then(|d| d.body())
+                {
+                    let _ = body.dataset().set("glasnostIme", &text);
+                }
+                self.client.set_mobile_text(&text);
+                self.after_input();
+            }
+            #[cfg(target_arch = "wasm32")]
+            GameEvent::MobileKey(k) => {
+                self.client.key(k, true);
+                self.client.key(k, false);
+                self.after_input();
+            }
+            #[cfg(target_arch = "wasm32")]
+            GameEvent::InsetsChanged => {
+                self.sync_web_insets();
+                if let Some(g) = &self.gfx {
+                    g.window.request_redraw();
+                }
+            }
         }
         self.run_jobs(false);
     }
@@ -511,6 +583,10 @@ impl ApplicationHandler<GameEvent> for GameApp {
                 self.fit_window();
             }
             WindowEvent::Focused(on) => {
+                #[cfg(target_arch = "wasm32")]
+                if !on && mobile_text_focused() {
+                    return;
+                }
                 self.client.focus(on);
                 if on {
                     self.wake();
@@ -551,6 +627,10 @@ impl ApplicationHandler<GameEvent> for GameApp {
             }
             // design: touch and touchpad scrolling (lead's request 2026-11-10): touches work whatever the touchpad setting
             WindowEvent::Touch(t) => {
+                #[cfg(target_arch = "wasm32")]
+                {
+                    self.touch_input = true;
+                }
                 use winit::event::TouchPhase as T;
                 let phase = match t.phase {
                     T::Started => touch::Phase::Start,
@@ -566,6 +646,10 @@ impl ApplicationHandler<GameEvent> for GameApp {
                 self.after_input();
             }
             WindowEvent::MouseInput { state, button, .. } => {
+                #[cfg(target_arch = "wasm32")]
+                {
+                    self.touch_input = false;
+                }
                 let b = match button {
                     MouseButton::Left => Button::Left,
                     MouseButton::Right => Button::Right,
@@ -587,6 +671,10 @@ impl ApplicationHandler<GameEvent> for GameApp {
                 self.after_input();
             }
             WindowEvent::KeyboardInput { event, .. } => {
+                #[cfg(target_arch = "wasm32")]
+                {
+                    self.touch_input = false;
+                }
                 let down = event.state == ElementState::Pressed;
                 // Auto-repeated key-downs are not new presses: holding an arrow
                 // first pressed during an order block must not become an
@@ -696,6 +784,22 @@ impl ApplicationHandler<GameEvent> for GameApp {
                 if self.options.probe {
                     publish_probe(&self.client, &mut self.probed);
                     publish_display(&self.client, &mut self.display_probed);
+                    publish_insets(&self.client, &mut self.insets_probed);
+                    publish_text(&self.client, &mut self.text_probed);
+                }
+                #[cfg(target_arch = "wasm32")]
+                {
+                    if self.client.take_haptic_pulse() {
+                        web_vibrate(25);
+                    }
+                    sync_mobile_text(
+                        &self.mobile_bridge,
+                        self.touch_input
+                            .then(|| self.client.active_text())
+                            .flatten(),
+                        self.client.active_text_max_len(),
+                        self.client.enter_key_hint(),
+                    );
                 }
                 let hide = self.client.draws_cursor();
                 if hide != self.cursor_hidden
@@ -1579,6 +1683,331 @@ fn publish_probe(client: &Client, last: &mut Option<((i32, i32), usize)>) {
         let _ = data.set("glasnostView", &view);
         let _ = data.set("glasnostSelected", &selected);
     }
+}
+
+/// Converts CSS pixels (from `env(safe-area-inset-*)` or `visualViewport`)
+/// into logical UI pixels for the client's current display factor and UI scale.
+#[cfg(any(target_arch = "wasm32", test))]
+pub(crate) fn css_to_ui(css: f64, host_scale: f64, factor: i32, ui_percent: i32) -> i32 {
+    if !css.is_finite() || css <= 0.0 {
+        return 0;
+    }
+    let dpr = if host_scale.is_finite() && host_scale > 0.0 {
+        host_scale
+    } else {
+        1.0
+    };
+    let fac = f64::from(factor.max(1));
+    let pct = f64::from(ui_percent.max(1));
+    ((css * dpr / fac) * 100.0 / pct).round().max(0.0) as i32
+}
+
+/// Mirrors the client's safe-area and keyboard insets into the page when
+/// `probe=1` (web only): `data-glasnost-insets` holds
+/// `<top>,<right>,<bottom>,<left> <keyboard>`.
+fn publish_insets(client: &Client, last: &mut String) {
+    let (s, kb) = client.insets();
+    let now = format!("{},{},{},{} {}", s.top, s.right, s.bottom, s.left, kb);
+    if now == *last {
+        return;
+    }
+    *last = now.clone();
+    #[cfg(target_arch = "wasm32")]
+    if let Some(body) = web_sys::window()
+        .and_then(|w| w.document())
+        .and_then(|d| d.body())
+    {
+        let _ = body.dataset().set("glasnostInsets", &now);
+    }
+}
+
+/// Id of the off-screen text input bridging mobile virtual keyboards to canvas fields.
+#[cfg(target_arch = "wasm32")]
+const MOBILE_TEXT_ID: &str = "glasnost-text";
+/// Id of the hidden probe element whose computed paddings carry CSS
+/// `env(safe-area-inset-*)`.
+#[cfg(target_arch = "wasm32")]
+const SAFE_PROBE_ID: &str = "glasnost-safe";
+
+#[cfg(target_arch = "wasm32")]
+fn parse_css_px(s: &str) -> f64 {
+    s.trim()
+        .strip_suffix("px")
+        .unwrap_or(s.trim())
+        .parse::<f64>()
+        .unwrap_or(0.0)
+}
+
+#[cfg(target_arch = "wasm32")]
+fn read_web_insets(client: &Client) -> (glasnost_ui::geom::SafeArea, i32) {
+    use glasnost_ui::geom::SafeArea;
+    let Some(win) = web_sys::window() else {
+        return (SafeArea::ZERO, 0);
+    };
+    let d = client.display();
+    let ui_pct = client.ui_scale().percent;
+    let to_ui = |css: f64| css_to_ui(css, d.host_scale, d.factor, ui_pct);
+
+    let mut safe = SafeArea::ZERO;
+    if let Some(el) = win
+        .document()
+        .and_then(|doc| doc.get_element_by_id(SAFE_PROBE_ID))
+        && let Ok(Some(style)) = win.get_computed_style(&el)
+    {
+        let prop = |name: &str| {
+            style
+                .get_property_value(name)
+                .ok()
+                .map_or(0.0, |v| parse_css_px(&v))
+        };
+        safe = SafeArea {
+            top: to_ui(prop("padding-top")),
+            right: to_ui(prop("padding-right")),
+            bottom: to_ui(prop("padding-bottom")),
+            left: to_ui(prop("padding-left")),
+        };
+    }
+
+    let mut kb_css = 0.0;
+    if let Ok(inner_h) = win.inner_height().map(|v| v.as_f64().unwrap_or(0.0))
+        && let Ok(vv) = js_sys::Reflect::get(&win, &"visualViewport".into())
+        && !vv.is_null()
+        && !vv.is_undefined()
+    {
+        let vv_h = js_sys::Reflect::get(&vv, &"height".into())
+            .ok()
+            .and_then(|v| v.as_f64())
+            .unwrap_or(inner_h);
+        let vv_top = js_sys::Reflect::get(&vv, &"offsetTop".into())
+            .ok()
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0);
+        let diff = (inner_h - vv_h - vv_top).max(0.0);
+        // Ignore tiny address-bar chrome shifts (< 60 CSS px); treat larger
+        // shrinkages as an active soft keyboard.
+        if diff >= 60.0 {
+            kb_css = diff;
+        }
+    }
+    (safe, to_ui(kb_css))
+}
+
+#[cfg(target_arch = "wasm32")]
+fn install_web_insets(proxy: EventLoopProxy<GameEvent>) {
+    use wasm_bindgen::JsCast;
+    use wasm_bindgen::closure::Closure;
+    let Some(win) = web_sys::window() else {
+        return;
+    };
+    let notify = |p: EventLoopProxy<GameEvent>| {
+        Closure::<dyn FnMut()>::new(move || {
+            let _ = p.send_event(GameEvent::InsetsChanged);
+        })
+    };
+    for ev in ["resize", "orientationchange"] {
+        let cb = notify(proxy.clone());
+        let _ = win.add_event_listener_with_callback(ev, cb.as_ref().unchecked_ref());
+        cb.forget();
+    }
+    if let Ok(vv) = js_sys::Reflect::get(&win, &"visualViewport".into())
+        && let Ok(target) = vv.dyn_into::<web_sys::EventTarget>()
+    {
+        for ev in ["resize", "scroll"] {
+            let cb = notify(proxy.clone());
+            let _ = target.add_event_listener_with_callback(ev, cb.as_ref().unchecked_ref());
+            cb.forget();
+        }
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn web_vibrate(ms: u32) {
+    let Some(win) = web_sys::window() else {
+        return;
+    };
+    let Ok(nav) = js_sys::Reflect::get(&win, &"navigator".into()) else {
+        return;
+    };
+    let Ok(func) = js_sys::Reflect::get(&nav, &"vibrate".into()) else {
+        return;
+    };
+    if let Some(f) = wasm_bindgen::JsCast::dyn_ref::<js_sys::Function>(&func) {
+        let _ = f.call1(&nav, &wasm_bindgen::JsValue::from(ms));
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn mobile_text_input() -> Option<web_sys::HtmlInputElement> {
+    use wasm_bindgen::JsCast;
+    web_sys::window()?
+        .document()?
+        .get_element_by_id(MOBILE_TEXT_ID)?
+        .dyn_into()
+        .ok()
+}
+
+#[cfg(target_arch = "wasm32")]
+fn mobile_text_focused() -> bool {
+    web_sys::window()
+        .and_then(|w| w.document())
+        .and_then(|d| d.active_element())
+        .is_some_and(|e| e.id() == MOBILE_TEXT_ID)
+}
+
+/// Mirrors the active text input's contents when `probe=1` (web only):
+/// `data-glasnost-text` holds the live text of the focused field.
+fn publish_text(client: &Client, last: &mut String) {
+    let now = client.active_text().map(|(_, s)| s).unwrap_or_default();
+    if now == *last {
+        return;
+    }
+    *last = now.clone();
+    #[cfg(target_arch = "wasm32")]
+    if let Some(body) = web_sys::window()
+        .and_then(|w| w.document())
+        .and_then(|d| d.body())
+    {
+        let _ = body.dataset().set("glasnostText", &now);
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+#[derive(Default)]
+struct MobileBridgeState {
+    composing: std::cell::Cell<bool>,
+    prev: std::cell::RefCell<String>,
+    field_tag: std::cell::Cell<u8>,
+}
+
+#[cfg(target_arch = "wasm32")]
+fn sync_mobile_text(
+    bridge: &MobileBridgeState,
+    active: Option<(u8, String)>,
+    max_len: Option<usize>,
+    hint: &str,
+) {
+    use wasm_bindgen::JsCast;
+    let Some(input) = mobile_text_input() else {
+        return;
+    };
+    let focused = mobile_text_focused();
+    if let Some((tag, rust_text)) = active {
+        let _ = input.set_attribute("enterkeyhint", hint);
+        if let Some(limit) = max_len {
+            let _ = input.set_attribute("maxlength", &limit.to_string());
+        } else {
+            let _ = input.remove_attribute("maxlength");
+        }
+        if !focused {
+            bridge.composing.set(false);
+            bridge.field_tag.set(tag);
+            *bridge.prev.borrow_mut() = rust_text.clone();
+            input.set_value(&rust_text);
+            let len = rust_text.encode_utf16().count() as u32;
+            let _ = input.set_selection_range(len, len);
+            let _ = input.focus();
+        } else if bridge.field_tag.get() != tag
+            || (!bridge.composing.get() && *bridge.prev.borrow() != rust_text)
+        {
+            // Sync field switches immediately, and external edits (e.g. Clear
+            // button) when not mid-composition so IME state is never disrupted.
+            bridge.composing.set(false);
+            bridge.field_tag.set(tag);
+            *bridge.prev.borrow_mut() = rust_text.clone();
+            input.set_value(&rust_text);
+            let len = rust_text.encode_utf16().count() as u32;
+            let _ = input.set_selection_range(len, len);
+        }
+    } else {
+        bridge.composing.set(false);
+        bridge.field_tag.set(0);
+        if focused {
+            let _ = input.blur();
+            if let Some(canvas) = web_sys::window()
+                .and_then(|w| w.document())
+                .and_then(|d| d.query_selector("canvas").ok().flatten())
+                .and_then(|e| e.dyn_into::<web_sys::HtmlElement>().ok())
+            {
+                let _ = canvas.focus();
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn install_mobile_text(proxy: EventLoopProxy<GameEvent>, bridge: std::rc::Rc<MobileBridgeState>) {
+    use wasm_bindgen::JsCast;
+    use wasm_bindgen::closure::Closure;
+    let Some(input) = mobile_text_input() else {
+        return;
+    };
+
+    let sync_value = |target: &web_sys::HtmlInputElement,
+                      b: &MobileBridgeState,
+                      p: &EventLoopProxy<GameEvent>| {
+        let cur = target.value();
+        let mut prev = b.prev.borrow_mut();
+        if *prev != cur {
+            *prev = cur.clone();
+            let _ = p.send_event(GameEvent::MobileSync(cur));
+        }
+    };
+
+    // Track IME composition without ever clearing `target.value` mid-word:
+    // every `input` event (including `isComposing == true`) sends the complete
+    // field value to Rust so Android keyboards mirror live and never drift past
+    // field length limits or during autocorrect / mid-string edits.
+    {
+        let b = bridge.clone();
+        let on_start = Closure::<dyn FnMut()>::new(move || b.composing.set(true));
+        let _ = input.add_event_listener_with_callback(
+            "compositionstart",
+            on_start.as_ref().unchecked_ref(),
+        );
+        on_start.forget();
+    }
+    {
+        let b = bridge.clone();
+        let target = input.clone();
+        let p = proxy.clone();
+        let on_end = Closure::<dyn FnMut()>::new(move || {
+            b.composing.set(false);
+            sync_value(&target, &b, &p);
+        });
+        let _ = input
+            .add_event_listener_with_callback("compositionend", on_end.as_ref().unchecked_ref());
+        on_end.forget();
+    }
+
+    let target = input.clone();
+    let p_in = proxy.clone();
+    let b_in = bridge.clone();
+    let on_input = Closure::<dyn FnMut(wasm_bindgen::JsValue)>::new(move |_ev| {
+        sync_value(&target, &b_in, &p_in);
+    });
+    input.set_oninput(Some(on_input.as_ref().unchecked_ref()));
+    on_input.forget();
+
+    let target_k = input.clone();
+    let on_key = Closure::<dyn FnMut(wasm_bindgen::JsValue)>::new(move |ev| {
+        let key = js_sys::Reflect::get(&ev, &"key".into())
+            .ok()
+            .and_then(|v| v.as_string());
+        match key.as_deref() {
+            Some("Enter") => {
+                let _ = proxy.send_event(GameEvent::MobileKey(Key::Enter));
+            }
+            Some("Escape") => {
+                let _ = proxy.send_event(GameEvent::MobileKey(Key::Escape));
+            }
+            Some("Backspace") if target_k.value().is_empty() => {
+                let _ = proxy.send_event(GameEvent::MobileKey(Key::Backspace));
+            }
+            _ => {}
+        }
+    });
+    input.set_onkeydown(Some(on_key.as_ref().unchecked_ref()));
+    on_key.forget();
 }
 
 /// Mirrors the display into the page when it changed (web only; the

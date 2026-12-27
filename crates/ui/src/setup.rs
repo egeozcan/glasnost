@@ -17,9 +17,10 @@ use glasnost_sim::world::{AiDifficulty, AiSeat, GameSetup};
 use serde::{Deserialize, Serialize};
 
 use crate::draw::{DrawList, Rgba, colour};
-use crate::geom::{Point, Rect};
+use crate::font;
+use crate::geom::{self, Point, Rect, SafeArea};
 use crate::mappick::{self, FilterKind, Shown};
-use crate::widget::{self, Targets};
+use crate::widget::{self, ScrollMetrics, Targets};
 
 /// The most player rows the screen shows: one human row and up to seven
 /// computer rows (S-0412 claim 15).
@@ -698,7 +699,40 @@ impl Setup {
         hover: Option<Point>,
         room: Option<&RoomFrame>,
     ) -> (DrawList, Targets<SetupHit>) {
-        self.draw(size, rules, maps, hover, room, None)
+        let (d, t, _, _) =
+            self.draw_scrolled(size, SafeArea::ZERO, rules, maps, hover, room, None, 0);
+        (d, t)
+    }
+
+    /// Draws the screen as a skirmish or network room with vertical `scroll`
+    /// (used on compact viewports), returning scroll bounds and any inline
+    /// room chat input box rectangle.
+    pub fn view_framed_scrolled(
+        &self,
+        size: (i32, i32),
+        rules: &SetupRules,
+        maps: &[MapEntry],
+        hover: Option<Point>,
+        room: Option<&RoomFrame>,
+        scroll: i32,
+    ) -> (DrawList, Targets<SetupHit>, ScrollMetrics, Option<Rect>) {
+        self.view_framed_safe(size, SafeArea::ZERO, rules, maps, hover, room, scroll)
+    }
+
+    /// Draws the screen as a skirmish or network room with vertical `scroll`
+    /// and device `safe` insets.
+    #[allow(clippy::too_many_arguments)]
+    pub fn view_framed_safe(
+        &self,
+        size: (i32, i32),
+        safe: SafeArea,
+        rules: &SetupRules,
+        maps: &[MapEntry],
+        hover: Option<Point>,
+        room: Option<&RoomFrame>,
+        scroll: i32,
+    ) -> (DrawList, Targets<SetupHit>, ScrollMetrics, Option<Rect>) {
+        self.draw_scrolled(size, safe, rules, maps, hover, room, None, scroll)
     }
 
     /// Draws the skirmish screen with the map picker's parts (design: map
@@ -713,10 +747,79 @@ impl Setup {
         hover: Option<Point>,
         list: &Listed<'_>,
     ) -> (DrawList, Targets<SetupHit>) {
-        self.draw(size, rules, maps, hover, None, Some(list))
+        let (d, t, _, _) = self.draw_scrolled(
+            size,
+            SafeArea::ZERO,
+            rules,
+            maps,
+            hover,
+            None,
+            Some(list),
+            0,
+        );
+        (d, t)
     }
 
-    fn draw(
+    /// Draws the skirmish screen with vertical `scroll` (used on compact
+    /// viewports), returning scroll bounds alongside the draw list and targets.
+    pub fn view_listed_scrolled(
+        &self,
+        size: (i32, i32),
+        rules: &SetupRules,
+        maps: &[MapEntry],
+        hover: Option<Point>,
+        list: &Listed<'_>,
+        scroll: i32,
+    ) -> (DrawList, Targets<SetupHit>, ScrollMetrics) {
+        self.view_listed_safe(size, SafeArea::ZERO, rules, maps, hover, list, scroll)
+    }
+
+    /// Draws the skirmish screen with vertical `scroll` and device `safe` insets.
+    #[allow(clippy::too_many_arguments)]
+    pub fn view_listed_safe(
+        &self,
+        size: (i32, i32),
+        safe: SafeArea,
+        rules: &SetupRules,
+        maps: &[MapEntry],
+        hover: Option<Point>,
+        list: &Listed<'_>,
+        scroll: i32,
+    ) -> (DrawList, Targets<SetupHit>, ScrollMetrics) {
+        let (d, t, m, _) =
+            self.draw_scrolled(size, safe, rules, maps, hover, None, Some(list), scroll);
+        (d, t, m)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_scrolled(
+        &self,
+        size: (i32, i32),
+        safe: SafeArea,
+        rules: &SetupRules,
+        maps: &[MapEntry],
+        hover: Option<Point>,
+        room: Option<&RoomFrame>,
+        list: Option<&Listed<'_>>,
+        scroll: i32,
+    ) -> (DrawList, Targets<SetupHit>, ScrollMetrics, Option<Rect>) {
+        if geom::is_compact(size) {
+            return self.draw_compact(
+                size,
+                safe.clamp_to(size),
+                rules,
+                maps,
+                hover,
+                room,
+                list,
+                scroll,
+            );
+        }
+        let (d, t) = self.draw_desktop(size, rules, maps, hover, room, list);
+        (d, t, ScrollMetrics::default(), None)
+    }
+
+    fn draw_desktop(
         &self,
         size: (i32, i32),
         rules: &SetupRules,
@@ -1054,6 +1157,919 @@ impl Setup {
         }
         (d, t)
     }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_compact(
+        &self,
+        size: (i32, i32),
+        safe: SafeArea,
+        rules: &SetupRules,
+        maps: &[MapEntry],
+        hover: Option<Point>,
+        room: Option<&RoomFrame>,
+        list: Option<&Listed<'_>>,
+        scroll: i32,
+    ) -> (DrawList, Targets<SetupHit>, ScrollMetrics, Option<Rect>) {
+        let (w, h) = size;
+        let mut d = DrawList::new();
+        let mut t = Targets::new();
+        d.fill(Rect::new(0, 0, w, h), colour::BACKDROP);
+        let outer = Rect::new(0, 0, w, h);
+        let dm = list.is_some_and(|l| l.deathmatch);
+        let title = if dm {
+            "DEATHMATCH"
+        } else {
+            room.map_or("SKIRMISH SETUP", |r| r.title.as_str())
+        };
+        let vp_x = 1 + safe.left;
+        let vp_w = (w - 2 - safe.left - safe.right).max(120);
+        let wide = vp_w >= 540;
+        let header_bottom = widget::panel_safe(&mut d, outer, safe, Some(title), 2);
+        let chat_typing = room.and_then(|r| r.chat.as_ref()).is_some_and(|c| c.typing);
+        let footer_h = if chat_typing {
+            safe.bottom
+        } else {
+            (if wide { 50 } else { 70 }) + safe.bottom
+        };
+        let viewport = Rect::new(
+            vp_x,
+            header_bottom,
+            vp_w,
+            (h - header_bottom - footer_h).max(40),
+        );
+        let bar_w = 6;
+        let pad = 10;
+        let inner_w = (viewport.w - pad * 2 - bar_w).max(120);
+        let x0 = viewport.x + pad;
+        let hot_in = |r: Rect| hover.is_some_and(|p| viewport.contains(p) && r.contains(p));
+        let hot = |r: Rect| hover.is_some_and(|p| r.contains(p));
+        let game_wide = room.is_none_or(|r| r.host);
+        let matched = list.is_none_or(|l| l.any);
+        let row_h = if wide { 34 } else { 38 };
+        let cell_h = if wide { 30 } else { 36 };
+        let cap_h = 11;
+        let field_h = cell_h + cap_h;
+        let gap = 6;
+
+        // First measure total content height to clamp scroll accurately.
+        let slot_count = rows(maps.get(self.map));
+        let card_height = |s: &Slot| -> i32 {
+            if s.kind == SlotKind::Closed {
+                return row_h;
+            }
+            let inner_rows = if wide {
+                2
+            } else if s.kind == SlotKind::Ai && !dm {
+                4
+            } else {
+                3
+            };
+            10 + inner_rows * field_h + (inner_rows - 1) * gap
+        };
+        let mut content_h = 8; // top padding
+        // Map section: label + choice + optional preview/buttons row
+        content_h += 14 + row_h + gap;
+        if list.is_some() {
+            content_h += if wide { 76 } else { 80 } + gap;
+        }
+        // Players section
+        content_h += 18;
+        for s in self.slots.iter().take(slot_count) {
+            content_h += card_height(s) + gap;
+        }
+        // Settings section
+        content_h += 18;
+        if dm {
+            let dm_info = format!(
+                "{} credits each / Construction vehicle only / No income",
+                glasnost_sim::deathmatch::BUDGET
+            );
+            let mut dm_lines = font::wrap(&dm_info, inner_w).len() as i32;
+            for line in [
+                "04:00 Build a base and train a ground army.",
+                "01:00 Scout report. Double one line's speed.",
+                "00:00 All buildings fall. Last army wins.",
+                "Choose connected land starts. No sea crossings.",
+            ] {
+                dm_lines += font::wrap(line, inner_w).len() as i32;
+            }
+            content_h += dm_lines * 13 + 6 + row_h + gap;
+        } else if wide {
+            // Credits + Units on row 1, Game speed on row 2
+            content_h += 2 * (row_h + gap);
+        } else {
+            // Credits, Units, Game speed stacked
+            content_h += 3 * (row_h + gap);
+        }
+        // Checkboxes
+        let checkbox_items: Vec<(bool, &str, SetupHit)> = FLAGS
+            .iter()
+            .filter(|_| !dm)
+            .map(|(f, name)| (self.flags[*f as usize], *name, SetupHit::Toggle(*f)))
+            .chain([(self.fixes, PLAY_FIXES_NAME, SetupHit::Fixes)])
+            .chain(
+                list.filter(|_| !dm)
+                    .map(|l| (l.dummy, DUMMY_NAME, SetupHit::Dummy)),
+            )
+            .collect();
+        let cb_cols = if wide {
+            3
+        } else if inner_w >= 340 {
+            2
+        } else {
+            1
+        };
+        if cb_cols == 1 {
+            content_h += checkbox_items.len() as i32 * (row_h + gap);
+        } else {
+            let mut col = 0;
+            for &(_, name, _) in &checkbox_items {
+                let full = cb_cols == 2 && font::text_width(name) + 34 > (inner_w - gap) / 2;
+                if full {
+                    if col > 0 {
+                        content_h += row_h + gap;
+                        col = 0;
+                    }
+                    content_h += row_h + gap;
+                } else {
+                    if col == 0 {
+                        content_h += row_h + gap;
+                    }
+                    col = (col + 1) % cb_cols;
+                }
+            }
+        }
+        // Optional inline room chat
+        let has_chat = room.and_then(|r| r.chat.as_ref()).is_some();
+        if has_chat {
+            content_h += 120 + gap;
+        }
+        content_h += 8;
+
+        let metrics = ScrollMetrics {
+            viewport,
+            content_h,
+        };
+        let scroll = metrics.clamp(scroll);
+
+        let mut body = DrawList::new();
+        let mut y = viewport.y + 8 - scroll;
+
+        // 1. Map section
+        body.text_left(Rect::new(x0, y, inner_w, 12), "MAP", colour::ACCENT);
+        y += 14;
+        let map_label = match maps.get(self.map) {
+            Some(m) if matched => format!("{} ({} starts)", m.label, m.starts),
+            Some(_) => "(no map matches)".to_owned(),
+            None => "(none)".to_owned(),
+        };
+        let map_r = Rect::new(x0, y, inner_w, row_h);
+        let map_en = if list.is_some() { matched } else { game_wide };
+        let (ma, mb) = widget::choice_touch(&mut body, map_r, "", &map_label, map_en, 1);
+        if map_en {
+            t.push_choice_scrolled(ma, SetupHit::Map(-1), mb, SetupHit::Map(1), viewport);
+        }
+        y += row_h + gap;
+
+        if let Some(l) = list {
+            let box_h = if wide { 76 } else { 80 };
+            let thumb_w = (inner_w * 42 / 100).clamp(112, 160);
+            let thumb = Rect::new(x0, y, thumb_w, box_h);
+            let (shown, empty) = if matched {
+                (l.shown, "No preview")
+            } else {
+                (Shown::NONE, "No map matches")
+            };
+            mappick::draw_preview(&mut body, thumb, &shown, empty);
+            if hot_in(thumb) {
+                body.frame(thumb, colour::ACCENT);
+            }
+            t.push_hit_clipped(thumb, viewport, SetupHit::OpenMaps);
+
+            let rx = thumb.right() + 8;
+            let rw = (x0 + inner_w - rx).max(80);
+            let bh = (box_h - gap) / 2;
+            let open = Rect::new(rx, y, rw, bh);
+            widget::button_scaled(&mut body, open, "Choose map", hot_in(open), true, 1);
+            t.push_scrolled(open, viewport, SetupHit::OpenMaps);
+
+            let toggle = Rect::new(rx, y + bh + gap, rw, box_h - bh - gap);
+            widget::button_quiet(
+                &mut body,
+                toggle,
+                if dm {
+                    "Deathmatch [ON]"
+                } else {
+                    "Deathmatch [OFF]"
+                },
+                hot_in(toggle),
+                true,
+            );
+            if dm {
+                body.frame(toggle, colour::ACCENT);
+            }
+            t.push_scrolled(toggle, viewport, SetupHit::Deathmatch);
+            y += box_h + gap;
+        }
+
+        // 2. Players section (cards)
+        y += 4;
+        body.text_left(Rect::new(x0, y, inner_w, 12), "PLAYERS", colour::ACCENT);
+        y += 14;
+
+        for (i, s) in self.slots.iter().enumerate().take(slot_count) {
+            let name = room.and_then(|r| r.names[i].as_deref());
+            let kind = match s.kind {
+                SlotKind::Human if room.is_some() => name.unwrap_or("Open"),
+                SlotKind::Human => "You",
+                SlotKind::Ai => "AI",
+                SlotKind::Closed => "Closed",
+            };
+            let kind_editable = match room {
+                None => true,
+                Some(f) => f.host && name.is_none(),
+            };
+            if s.kind == SlotKind::Closed {
+                let r = Rect::new(x0, y, inner_w, row_h);
+                if kind_editable {
+                    let (a, b) = widget::choice_touch(&mut body, r, "", kind, true, 1);
+                    t.push_choice_scrolled(
+                        a,
+                        SetupHit::Kind(i, -1),
+                        b,
+                        SetupHit::Kind(i, 1),
+                        viewport,
+                    );
+                } else {
+                    body.fill(r, colour::PANEL);
+                    body.frame(r, colour::EDGE);
+                    body.text_centred(r, kind, colour::DIM);
+                }
+                y += row_h + gap;
+                continue;
+            }
+
+            let ch = card_height(s);
+            let card = Rect::new(x0, y, inner_w, ch);
+            body.fill(card, colour::PANEL);
+            body.frame(card, colour::EDGE);
+            let swatch = s
+                .colour
+                .and_then(|c| rules.colours.get(c as usize))
+                .copied();
+            // Neutral slate stripe for Random so it is never mistaken for a chosen colour.
+            let stripe_ink = swatch.unwrap_or(colour::EDGE);
+            body.fill(
+                Rect::new(card.x + 1, card.y + 1, 4, (card.h - 2).max(0)),
+                stripe_ink,
+            );
+
+            let editable =
+                room.is_none_or(|f| f.mine == Some(i) || (f.host && s.kind == SlotKind::Ai));
+            let cx = card.x + 9;
+            let cw = (card.w - 14).max(80);
+            let mut cy = card.y + 4;
+
+            let country = s
+                .country
+                .and_then(|c| rules.countries.get(c))
+                .map_or("Random", String::as_str);
+            let colour_label = match swatch {
+                Some(rgb) => colour_name(rgb),
+                None => "Random",
+            };
+            let team = s.team.map_or("None".to_owned(), |c| format!("Team {c}"));
+            let start = s
+                .start
+                .map_or("Random".to_owned(), |c| format!("Start {}", c + 1));
+
+            let push_cell = |body: &mut DrawList,
+                             t: &mut Targets<SetupHit>,
+                             r: Rect,
+                             caption: &str,
+                             val: &str,
+                             en: bool,
+                             mk: fn(usize, i32) -> SetupHit| {
+                if !caption.is_empty() {
+                    body.text_left(Rect::new(r.x, r.y, r.w, cap_h), caption, colour::DIM);
+                }
+                let pr = Rect::new(r.x, r.y + cap_h, r.w, (r.h - cap_h).max(16));
+                let (a, b) = widget::choice_touch(body, pr, "", val, en, 1);
+                if en {
+                    t.push_choice_scrolled(a, mk(i, -1), b, mk(i, 1), viewport);
+                }
+            };
+            let push_colour = |body: &mut DrawList, t: &mut Targets<SetupHit>, r: Rect| {
+                body.text_left(Rect::new(r.x, r.y, r.w, cap_h), "Colour", colour::DIM);
+                let pr = Rect::new(r.x, r.y + cap_h, r.w, (r.h - cap_h).max(16));
+                let (a, b) =
+                    widget::choice_swatch_touch(body, pr, colour_label, swatch, editable, 1);
+                if editable {
+                    t.push_choice_scrolled(
+                        a,
+                        SetupHit::Colour(i, -1),
+                        b,
+                        SetupHit::Colour(i, 1),
+                        viewport,
+                    );
+                }
+            };
+
+            if wide {
+                // Row 1: Player | Country | Colour (+ room mark)
+                let w1 = (cw - 2 * gap) / 3;
+                let r_kind = Rect::new(cx, cy, w1, field_h);
+                if kind_editable {
+                    push_cell(
+                        &mut body,
+                        &mut t,
+                        r_kind,
+                        "Player",
+                        kind,
+                        true,
+                        SetupHit::Kind,
+                    );
+                } else {
+                    body.text_left(
+                        Rect::new(r_kind.x, r_kind.y, r_kind.w, cap_h),
+                        "Player",
+                        colour::DIM,
+                    );
+                    let pr = Rect::new(r_kind.x, r_kind.y + cap_h, r_kind.w, cell_h);
+                    let mine = room.is_none_or(|f| f.mine == Some(i));
+                    let ink = if mine { colour::ACCENT } else { colour::TEXT };
+                    body.fill(pr, colour::RAISED);
+                    body.frame(pr, colour::EDGE);
+                    let label = if let Some(f) = room {
+                        let mark = if f.host_row == Some(i) {
+                            " (Host)"
+                        } else if f.ready[i] {
+                            " (Ready)"
+                        } else {
+                            ""
+                        };
+                        format!("{kind}{mark}")
+                    } else {
+                        kind.to_owned()
+                    };
+                    body.text_left(pr, &label, ink);
+                }
+                let r_country = Rect::new(cx + w1 + gap, cy, w1, field_h);
+                push_cell(
+                    &mut body,
+                    &mut t,
+                    r_country,
+                    "Country",
+                    country,
+                    editable,
+                    SetupHit::Country,
+                );
+                let r_colour = Rect::new(cx + 2 * (w1 + gap), cy, cw - 2 * (w1 + gap), field_h);
+                push_colour(&mut body, &mut t, r_colour);
+                cy += field_h + gap;
+
+                // Row 2: Team | Start | Script | Difficulty
+                if dm {
+                    let half = (cw - gap) / 2;
+                    push_cell(
+                        &mut body,
+                        &mut t,
+                        Rect::new(cx, cy, half, field_h),
+                        "Start",
+                        &start,
+                        editable,
+                        SetupHit::Start,
+                    );
+                    if s.kind == SlotKind::Ai {
+                        body.text_centred(
+                            Rect::new(cx + half + gap, cy + cap_h, cw - half - gap, cell_h),
+                            "Deathmatch",
+                            colour::ACCENT,
+                        );
+                    }
+                } else if s.kind == SlotKind::Ai {
+                    let w4 = (cw - 3 * gap) / 4;
+                    let script = scripts::entry(s.ai.script).map_or("Default", |e| e.name);
+                    push_cell(
+                        &mut body,
+                        &mut t,
+                        Rect::new(cx, cy, w4, field_h),
+                        "Team",
+                        &team,
+                        editable,
+                        SetupHit::Team,
+                    );
+                    push_cell(
+                        &mut body,
+                        &mut t,
+                        Rect::new(cx + w4 + gap, cy, w4, field_h),
+                        "Start",
+                        &start,
+                        editable,
+                        SetupHit::Start,
+                    );
+                    push_cell(
+                        &mut body,
+                        &mut t,
+                        Rect::new(cx + 2 * (w4 + gap), cy, w4, field_h),
+                        "Script",
+                        script,
+                        editable,
+                        SetupHit::Script,
+                    );
+                    push_cell(
+                        &mut body,
+                        &mut t,
+                        Rect::new(cx + 3 * (w4 + gap), cy, cw - 3 * (w4 + gap), field_h),
+                        "Difficulty",
+                        s.ai.difficulty.name(),
+                        editable,
+                        SetupHit::Difficulty,
+                    );
+                } else {
+                    let half = (cw - gap) / 2;
+                    push_cell(
+                        &mut body,
+                        &mut t,
+                        Rect::new(cx, cy, half, field_h),
+                        "Team",
+                        &team,
+                        editable,
+                        SetupHit::Team,
+                    );
+                    push_cell(
+                        &mut body,
+                        &mut t,
+                        Rect::new(cx + half + gap, cy, cw - half - gap, field_h),
+                        "Start",
+                        &start,
+                        editable,
+                        SetupHit::Start,
+                    );
+                }
+            } else {
+                // Portrait compact card
+                let half = (cw - gap) / 2;
+                let right_w = cw - half - gap;
+                // Row 1: Player kind (or member name + ready mark) | Colour
+                let r_kind = Rect::new(cx, cy, half, field_h);
+                if kind_editable {
+                    push_cell(
+                        &mut body,
+                        &mut t,
+                        r_kind,
+                        "Player",
+                        kind,
+                        true,
+                        SetupHit::Kind,
+                    );
+                } else {
+                    body.text_left(
+                        Rect::new(r_kind.x, r_kind.y, r_kind.w, cap_h),
+                        "Player",
+                        colour::DIM,
+                    );
+                    let pr = Rect::new(r_kind.x, r_kind.y + cap_h, r_kind.w, cell_h);
+                    let mine = room.is_none_or(|f| f.mine == Some(i));
+                    let ink = if mine { colour::ACCENT } else { colour::TEXT };
+                    body.fill(pr, colour::RAISED);
+                    body.frame(pr, colour::EDGE);
+                    let badge = room.map(|f| {
+                        if f.host_row == Some(i) {
+                            ("Host", colour::ACCENT)
+                        } else if f.ready[i] {
+                            ("Ready", colour::GOOD)
+                        } else if name.is_some() {
+                            ("Wait", colour::DIM)
+                        } else {
+                            ("", colour::DIM)
+                        }
+                    });
+                    if let Some((mark, mink)) = badge.filter(|(m, _)| !m.is_empty()) {
+                        let mw = font::text_width(mark) + 8;
+                        body.text_left(
+                            Rect::new(pr.x + 2, pr.y, (pr.w - mw - 2).max(0), pr.h),
+                            kind,
+                            ink,
+                        );
+                        body.text_centred(Rect::new(pr.right() - mw, pr.y, mw, pr.h), mark, mink);
+                    } else {
+                        body.text_left(pr, kind, ink);
+                    }
+                }
+                let r_colour = Rect::new(cx + half + gap, cy, right_w, field_h);
+                push_colour(&mut body, &mut t, r_colour);
+                cy += field_h + gap;
+
+                // Row 2: Country | Team (or full-width Country in Deathmatch)
+                if dm {
+                    push_cell(
+                        &mut body,
+                        &mut t,
+                        Rect::new(cx, cy, cw, field_h),
+                        "Country",
+                        country,
+                        editable,
+                        SetupHit::Country,
+                    );
+                } else {
+                    push_cell(
+                        &mut body,
+                        &mut t,
+                        Rect::new(cx, cy, half, field_h),
+                        "Country",
+                        country,
+                        editable,
+                        SetupHit::Country,
+                    );
+                    push_cell(
+                        &mut body,
+                        &mut t,
+                        Rect::new(cx + half + gap, cy, right_w, field_h),
+                        "Team",
+                        &team,
+                        editable,
+                        SetupHit::Team,
+                    );
+                }
+                cy += field_h + gap;
+
+                // Row 3 (and Row 4 for standard AI): Start | Script / Difficulty
+                if s.kind == SlotKind::Ai && !dm {
+                    let script = scripts::entry(s.ai.script).map_or("Default", |e| e.name);
+                    push_cell(
+                        &mut body,
+                        &mut t,
+                        Rect::new(cx, cy, half, field_h),
+                        "Start",
+                        &start,
+                        editable,
+                        SetupHit::Start,
+                    );
+                    push_cell(
+                        &mut body,
+                        &mut t,
+                        Rect::new(cx + half + gap, cy, right_w, field_h),
+                        "Script",
+                        script,
+                        editable,
+                        SetupHit::Script,
+                    );
+                    cy += field_h + gap;
+                    push_cell(
+                        &mut body,
+                        &mut t,
+                        Rect::new(cx, cy, cw, field_h),
+                        "Difficulty",
+                        s.ai.difficulty.name(),
+                        editable,
+                        SetupHit::Difficulty,
+                    );
+                } else if s.kind == SlotKind::Ai && dm {
+                    push_cell(
+                        &mut body,
+                        &mut t,
+                        Rect::new(cx, cy, half, field_h),
+                        "Start",
+                        &start,
+                        editable,
+                        SetupHit::Start,
+                    );
+                    body.text_centred(
+                        Rect::new(cx + half + gap, cy + cap_h, right_w, cell_h),
+                        "Deathmatch",
+                        colour::ACCENT,
+                    );
+                } else {
+                    push_cell(
+                        &mut body,
+                        &mut t,
+                        Rect::new(cx, cy, cw, field_h),
+                        "Start",
+                        &start,
+                        editable,
+                        SetupHit::Start,
+                    );
+                }
+            }
+            y += ch + gap;
+        }
+
+        // 3. Game settings section
+        y += 4;
+        body.text_left(Rect::new(x0, y, inner_w, 12), "SETTINGS", colour::ACCENT);
+        y += 14;
+        let speed = format!("{} of 7", self.speed + 1);
+        let push_setting = |body: &mut DrawList,
+                            t: &mut Targets<SetupHit>,
+                            r: Rect,
+                            label: &str,
+                            value: &str,
+                            mk: fn(i32) -> SetupHit| {
+            let (a, b) = widget::choice_touch(body, r, label, value, game_wide, 1);
+            if game_wide {
+                t.push_choice_scrolled(a, mk(-1), b, mk(1), viewport);
+            }
+        };
+        if dm {
+            let dm_info = format!(
+                "{} credits each / Construction vehicle only / No income",
+                glasnost_sim::deathmatch::BUDGET
+            );
+            for line in font::wrap(&dm_info, inner_w) {
+                body.text_left(Rect::new(x0, y, inner_w, 12), &line, colour::TEXT);
+                y += 13;
+            }
+            for (idx, text) in [
+                "04:00 Build a base and train a ground army.",
+                "01:00 Scout report. Double one line's speed.",
+                "00:00 All buildings fall. Last army wins.",
+                "Choose connected land starts. No sea crossings.",
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let ink = if idx == 3 {
+                    colour::ACCENT
+                } else {
+                    colour::TEXT
+                };
+                for line in font::wrap(text, inner_w) {
+                    body.text_left(Rect::new(x0, y, inner_w, 12), &line, ink);
+                    y += 13;
+                }
+            }
+            y += 6;
+            push_setting(
+                &mut body,
+                &mut t,
+                Rect::new(x0, y, inner_w, row_h),
+                "Game speed",
+                &speed,
+                SetupHit::Speed,
+            );
+            y += row_h + gap;
+        } else if wide {
+            let half = (inner_w - gap) / 2;
+            push_setting(
+                &mut body,
+                &mut t,
+                Rect::new(x0, y, half, row_h),
+                "Credits",
+                &self.credits.to_string(),
+                SetupHit::Credits,
+            );
+            push_setting(
+                &mut body,
+                &mut t,
+                Rect::new(x0 + half + gap, y, inner_w - half - gap, row_h),
+                "Units",
+                &self.units.to_string(),
+                SetupHit::Units,
+            );
+            y += row_h + gap;
+            push_setting(
+                &mut body,
+                &mut t,
+                Rect::new(x0, y, half, row_h),
+                "Game speed",
+                &speed,
+                SetupHit::Speed,
+            );
+            y += row_h + gap;
+        } else {
+            push_setting(
+                &mut body,
+                &mut t,
+                Rect::new(x0, y, inner_w, row_h),
+                "Credits",
+                &self.credits.to_string(),
+                SetupHit::Credits,
+            );
+            y += row_h + gap;
+            push_setting(
+                &mut body,
+                &mut t,
+                Rect::new(x0, y, inner_w, row_h),
+                "Units",
+                &self.units.to_string(),
+                SetupHit::Units,
+            );
+            y += row_h + gap;
+            push_setting(
+                &mut body,
+                &mut t,
+                Rect::new(x0, y, inner_w, row_h),
+                "Game speed",
+                &speed,
+                SetupHit::Speed,
+            );
+            y += row_h + gap;
+        }
+
+        // Checkboxes
+        let mut col = 0;
+        let col_w = (inner_w - (cb_cols - 1) * gap) / cb_cols;
+        for (on, name, hit) in checkbox_items {
+            let full = cb_cols == 1 || (cb_cols == 2 && font::text_width(name) + 34 > col_w);
+            let r = if full {
+                if col > 0 {
+                    y += row_h + gap;
+                    col = 0;
+                }
+                let r = Rect::new(x0, y, inner_w, row_h);
+                y += row_h + gap;
+                r
+            } else {
+                let rx = x0 + col * (col_w + gap);
+                let rw = if col == cb_cols - 1 {
+                    x0 + inner_w - rx
+                } else {
+                    col_w
+                };
+                let r = Rect::new(rx, y, rw, row_h);
+                col += 1;
+                if col >= cb_cols {
+                    col = 0;
+                    y += row_h + gap;
+                }
+                r
+            };
+            widget::checkbox_touch(&mut body, r, name, on, hot_in(r), game_wide, 1);
+            if game_wide {
+                t.push_scrolled(r, viewport, hit);
+            }
+        }
+        if col > 0 {
+            y += row_h + gap;
+        }
+
+        // Optional inline room chat
+        let mut chat_field = None;
+        if let Some(chat) = room.and_then(|r| r.chat.as_ref()) {
+            let chat_r = Rect::new(x0, y, inner_w, 114);
+            let field = crate::chat::view(&mut body, chat_r, &chat.lines, &chat.input, chat.typing);
+            let vis = field.intersect(&viewport);
+            if !vis.is_empty() {
+                chat_field = Some(vis);
+            }
+        }
+
+        d.clipped(viewport, body);
+        widget::scroll_fades(&mut d, metrics, scroll);
+        widget::scrollbar(
+            &mut d,
+            Rect::new(
+                viewport.right() - bar_w,
+                viewport.y + 2,
+                bar_w,
+                (viewport.h - 4).max(0),
+            ),
+            scroll,
+            viewport.h,
+            content_h,
+        );
+
+        // 4. Sticky bottom bar (hidden while room chat keyboard toolbar is active)
+        if !chat_typing {
+            let footer = Rect::new(
+                1,
+                viewport.bottom(),
+                (w - 2).max(0),
+                (h - viewport.bottom() - 1).max(0),
+            );
+            d.fill(footer, colour::PANEL);
+            d.fill(Rect::new(footer.x, footer.y, footer.w, 1), colour::ACCENT);
+
+            let problem = self.effective(dm).problem(rules, maps);
+            let note = match (room.and_then(|f| f.note.as_ref()), &problem) {
+                (Some((text, bad)), _) => Some((text.clone(), *bad)),
+                _ if !matched => Some(("No map matches the search and filters".to_owned(), true)),
+                (None, Some(p)) => Some((p.to_string(), true)),
+                (None, None) if room.is_none() && self.watching() => Some((
+                    "Observer mode: pinch to zoom, tap a player to follow".into(),
+                    false,
+                )),
+                (None, None) if room.is_none() => {
+                    Some(("To watch a match, change You to AI.".into(), false))
+                }
+                (None, None) => None,
+            };
+            let (back_label, go_label, go_on) = match room {
+                None if self.watching() => ("Back", "Watch game", problem.is_none() && matched),
+                None => ("Back", "Start game", problem.is_none() && matched),
+                Some(f) => (
+                    "Leave",
+                    f.go.as_str(),
+                    f.go_enabled && (!f.host || problem.is_none()),
+                ),
+            };
+
+            let foot_left = viewport.x + 10;
+            let foot_right = viewport.right() - 10;
+            let foot_usable_h = (footer.h - safe.bottom).max(40);
+            let (back, go) = if wide {
+                let go_w = 160;
+                let back_w = 92;
+                let bh = 38.min((foot_usable_h - 8).max(32));
+                let by = footer.y + (foot_usable_h - bh) / 2;
+                let go = Rect::new(foot_right - go_w, by, go_w, bh);
+                let back = Rect::new(go.x - 8 - back_w, by, back_w, bh);
+                if let Some((text, bad)) = note {
+                    let ink = if bad { colour::BAD } else { colour::TEXT };
+                    let nw = (back.x - foot_left - 8).max(0);
+                    d.text_left(Rect::new(foot_left, by, nw, bh), &font::fit(&text, nw), ink);
+                }
+                (back, go)
+            } else {
+                if let Some((text, bad)) = note {
+                    let ink = if bad { colour::BAD } else { colour::TEXT };
+                    let nw = (foot_right - foot_left).max(0);
+                    d.text_centred(
+                        Rect::new(foot_left, footer.y + 4, nw, 14),
+                        &font::fit(&text, nw),
+                        ink,
+                    );
+                }
+                let by = footer.y + 21;
+                let bh = (foot_usable_h - 26).clamp(38, 44);
+                let fw = (foot_right - foot_left).max(160);
+                let back_w = (fw * 32 / 100).clamp(76, 118);
+                let go_w = fw - back_w - 8;
+                (
+                    Rect::new(foot_left, by, back_w, bh),
+                    Rect::new(foot_left + back_w + 8, by, go_w, bh),
+                )
+            };
+            let go_scale = if go.w >= 140 && go.h >= 34 { 2 } else { 1 };
+            widget::button_quiet(&mut d, back, back_label, hot(back), true);
+            widget::button_primary(&mut d, go, go_label, hot(go), go_on, go_scale);
+            t.push(back, SetupHit::Back);
+            if go_on {
+                t.push(go, SetupHit::Start_);
+            }
+        }
+        (d, t, metrics, chat_field)
+    }
+}
+
+/// Classifies an arbitrary RGBA house swatch into a readable human colour name
+/// (works for both standard and colour-blind palettes).
+fn colour_name([r, g, b, _]: [u8; 4]) -> &'static str {
+    let (ri, gi, bi) = (i32::from(r), i32::from(g), i32::from(b));
+    let max = ri.max(gi).max(bi);
+    let min = ri.min(gi).min(bi);
+    let delta = max - min;
+    if max < 48 {
+        return "Black";
+    }
+    if delta < 28 {
+        return if max > 200 { "White" } else { "Grey" };
+    }
+    // Hue in [0, 360) using integer arithmetic.
+    let hue = if max == ri {
+        ((gi - bi) * 60 / delta).rem_euclid(360)
+    } else if max == gi {
+        120 + (bi - ri) * 60 / delta
+    } else {
+        240 + (ri - gi) * 60 / delta
+    };
+    match hue {
+        0..=14 | 346..=359 => {
+            if min > 120 {
+                "Pink"
+            } else {
+                "Red"
+            }
+        }
+        15..=37 => "Orange",
+        38..=54 => "Gold",
+        55..=74 => "Yellow",
+        75..=154 => "Green",
+        155..=184 => "Teal",
+        185..=205 => "Cyan",
+        206..=255 => "Blue",
+        256..=295 => "Purple",
+        296..=345 => {
+            if min > 110 {
+                "Pink"
+            } else {
+                "Magenta"
+            }
+        }
+        _ => "Amber",
+    }
+}
+
+/// Chat rendered inside a compact network room view.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RoomChat {
+    /// Chat log lines, oldest first.
+    pub lines: Vec<crate::chat::Line>,
+    /// The line being typed.
+    pub input: String,
+    /// Whether the chat field is focused.
+    pub typing: bool,
 }
 
 /// How the setup screen shows a network room (our own layout): the
@@ -1079,6 +2095,8 @@ pub struct RoomFrame {
     /// A line in place of the setup's problem: a refusal, a missing map,
     /// what the room waits for; and whether it is bad.
     pub note: Option<(String, bool)>,
+    /// Chat shown inside a compact room view (ignored on desktop).
+    pub chat: Option<RoomChat>,
 }
 
 /// What the skirmish screen shows of the map picker ([`Setup::view_listed`]).
@@ -1707,6 +2725,7 @@ mod tests {
             go: "Ready".into(),
             go_enabled: true,
             note: None,
+            chat: None,
         };
         f.names[0] = Some("Ann".into());
         f.names[1] = Some("Bob".into());
@@ -1824,5 +2843,41 @@ mod tests {
         };
         assert!(!game_setup(&l, &sim, &r.countries, 7, 99).unwrap().dummy);
         assert!(!s.lobby(&r, &m).unwrap().dummy);
+    }
+
+    #[test]
+    fn compact_skirmish_setup_fills_screen_with_sticky_footer_and_scrolls() {
+        let r = rules();
+        let m = maps();
+        let s = Setup::new(&r);
+        let listed = Listed {
+            any: true,
+            shown: Shown::NONE,
+            dummy: false,
+            deathmatch: false,
+        };
+        for size in [(360, 700), (393, 733), (480, 933), (667, 320), (852, 333)] {
+            let (d, t, metrics) = s.view_listed_scrolled(size, &r, &m, None, &listed, 0);
+            assert!(d.texts().contains(&"SKIRMISH SETUP"), "{size:?}");
+            // Sticky Back and Start game are always in bounds and Start_ is the last focus stop.
+            let back = t.rect_of(&SetupHit::Back).expect("Back visible");
+            let go = t.rect_of(&SetupHit::Start_).expect("Start visible");
+            assert!(back.h >= 30 && go.h >= 30, "{size:?} {back:?} {go:?}");
+            assert_eq!(t.stops.last().map(|s| s.main), Some(SetupHit::Start_));
+            for (rect, _) in &t.list {
+                assert!(
+                    rect.x >= 0 && rect.y >= 0 && rect.right() <= size.0 && rect.bottom() <= size.1,
+                    "{size:?} out of bounds: {rect:?}"
+                );
+            }
+            // Top map selector and Choose map are reachable at scroll 0.
+            assert!(t.rect_of(&SetupHit::Map(1)).is_some());
+            assert!(t.rect_of(&SetupHit::OpenMaps).is_some());
+            // Scrolling to bottom reveals match settings/checkboxes while footer stays pinned.
+            let (_, t_end, _) =
+                s.view_listed_scrolled(size, &r, &m, None, &listed, metrics.max_scroll());
+            assert!(t_end.rect_of(&SetupHit::Fixes).is_some(), "{size:?}");
+            assert!(t_end.rect_of(&SetupHit::Start_).is_some(), "{size:?}");
+        }
     }
 }

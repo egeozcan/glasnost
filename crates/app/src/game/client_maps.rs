@@ -123,11 +123,27 @@ impl Client {
         let was_open = self.shell.picker.open;
         let e = self.shell.setup_list(hit, &i.setup, &mut self.map_list);
         if self.shell.picker.open != was_open {
-            // Another set of controls: the keyboard focus starts again.
+            // Another set of controls: the keyboard focus and scroll start again.
             self.setup_focus = Focus::new();
+            self.reset_scroll();
+            self.shell.picker.scroll_px = 0;
+            // On touch devices do not pop the soft keyboard immediately when
+            // opening the map list; the user taps the search field if desired.
+            if self.shell.picker.open && self.touch_seen {
+                self.shell.picker.typing = false;
+            }
         }
         self.keep_map_query();
         self.event(e);
+    }
+
+    /// Scrolls the compact map picker's list smoothly by `dy` logical pixels.
+    pub(super) fn scroll_picker_px(&mut self, dy: i32) {
+        if self.scroll_metrics.max_scroll() > 0 {
+            self.shell.picker.scroll_px = self
+                .scroll_metrics
+                .clamp(self.shell.picker.scroll_px.saturating_add(dy));
+        }
     }
 
     /// Text typed into the picker's search.
@@ -155,6 +171,11 @@ impl Client {
                 self.keep_map_query();
             }
             Key::Escape => self.setup_press(SetupHit::MapsDone),
+            // On touch, the mobile keyboard's Search/Enter action dismisses the
+            // keyboard while keeping the filtered map list open for selection.
+            Key::Enter if self.touch_seen && self.shell.picker.typing => {
+                self.shell.picker.typing = false;
+            }
             Key::Enter if free => self.setup_press(SetupHit::MapsDone),
             Key::Up if free => self.setup_press(SetupHit::Map(-1)),
             Key::Down if free => self.setup_press(SetupHit::Map(1)),
@@ -195,10 +216,8 @@ impl Client {
 
     /// A list row's height in the client's pixels.
     pub(super) fn picker_pitch(&self) -> i32 {
-        self.ui_scale()
-            .rect(Rect::new(0, 0, 1, mappick::ROW_H))
-            .h
-            .max(1)
+        let (_, row_h) = mappick::MapPicker::list_metrics(self.ui_size());
+        self.ui_scale().rect(Rect::new(0, 0, 1, row_h)).h.max(1)
     }
 
     /// Decodes the chosen map's preview when it is not kept yet (at most
@@ -256,16 +275,30 @@ impl Client {
         changed: &mut Vec<(u32, u32, u32, Vec<u8>)>,
     ) -> DrawList {
         let preview = self.preview_shown(changed);
+        let safe = self.effective_safe();
         let (Some(setup), Some(i)) = (self.shell.setup.as_ref(), self.install.as_ref()) else {
             return DrawList::new();
         };
         let marks = i.map_info.get(setup.map).and_then(|m| m.marks.as_ref());
         let shown = Shown { preview, marks };
         let (maps, facts, list) = self.map_list.rows(&self.shell.picker.query);
-        let (mut d, t) = if self.shell.picker.open {
-            self.shell
-                .picker
-                .view(size, maps, facts, setup.map, list, &shown, hover)
+        let (mut d, t, metrics) = if self.shell.picker.open {
+            let (rows, _) = mappick::MapPicker::list_metrics(size);
+            self.shell.picker.visible_rows = rows;
+            let keyboard_mode = self.touch_seen && self.shell.picker.typing;
+            let (d, t, metrics) = self.shell.picker.view_mobile(
+                size,
+                safe,
+                maps,
+                facts,
+                setup.map,
+                list,
+                &shown,
+                hover,
+                keyboard_mode,
+            );
+            self.shell.picker.scroll_px = metrics.clamp(self.shell.picker.scroll_px);
+            (d, t, metrics)
         } else {
             let listed = Listed {
                 any: !list.is_empty(),
@@ -273,14 +306,17 @@ impl Client {
                 dummy: self.shell.dummy,
                 deathmatch: self.shell.deathmatch,
             };
-            setup.view_listed(
+            setup.view_listed_safe(
                 size,
+                safe,
                 self.shown_setup_rules(&i.setup),
                 self.map_list.entries(),
                 hover,
                 &listed,
+                self.screen_scroll,
             )
         };
+        self.update_scroll_metrics(metrics);
         self.setup_focus.mark(&mut d, &t);
         if self.busy {
             busy_veil(&mut d, size, &self.status);

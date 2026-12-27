@@ -26,6 +26,10 @@ use glasnost_ui::geom::Point;
 
 use super::play::Button;
 
+/// How far, in view pixels, the distance between two fingers must change to
+/// step a pinch-to-zoom gesture.
+pub const PINCH_STEP_PX: i32 = 28;
+
 /// How far, in view pixels, a finger may move from where it touched down
 /// and still be a tap; past it, a drag.
 // design: touch and touchpad scrolling (lead's request 2026-11-10): a slop of about 10 view pixels
@@ -49,7 +53,10 @@ pub enum Region {
     Map,
     /// The game's sidebar: a vertical drag scrolls the icon strip.
     Bar,
-    /// Anything else (the menus, the options menu): a drag does nothing,
+    /// A compact scrollable screen (setup, settings, multiplayer, end): a
+    /// vertical drag scrolls the view pixel-by-pixel with the finger.
+    Scroll,
+    /// Anything else (the main menu, the options menu): a drag does nothing,
     /// taps click.
     Other,
 }
@@ -121,6 +128,12 @@ pub enum Gesture {
     /// 18's wheel delta: positive moves the strip's content down (toward
     /// its first row).
     Rows(i32),
+    /// Scroll a compact scrollable screen vertically by this many logical
+    /// pixels (positive scrolls down, revealing content further below).
+    Scroll(i32),
+    /// A two-finger pinch gesture: step `+1` (zoom in) or `-1` (zoom out)
+    /// anchored at the midpoint between the two contacts.
+    Pinch(i32, Point),
     /// A press and release of a button at a screen pixel.
     Click(Button, Point),
 }
@@ -140,8 +153,13 @@ enum Mode {
     Idle,
     /// One finger: a tap until it passes the slop, then a drag.
     One { region: Region, dragging: bool },
-    /// Two fingers: a tap if both lift soon, within the slop.
-    Two { since: i64, spoilt: bool },
+    /// Two fingers: a tap if both lift soon within the slop, or a pinch if
+    /// their distance changes by [`PINCH_STEP_PX`].
+    Two {
+        since: i64,
+        spoilt: bool,
+        last_dist: i32,
+    },
     /// Nothing more comes of these fingers; wait until all are up.
     Spent,
 }
@@ -153,12 +171,27 @@ pub struct Touches {
     mode: Mode,
     strip: Strip,
     last_event: Option<i64>,
+    last_click_ms: Option<i64>,
+    scroll_vel: f32,
+    scroll_sample: Option<(i32, i64)>,
+    pending_fling: Option<f32>,
 }
 
 impl Default for Touches {
     fn default() -> Self {
         Self::new()
     }
+}
+
+fn contact_dist(a: Point, b: Point) -> i32 {
+    let dx = i64::from(a.x) - i64::from(b.x);
+    let dy = i64::from(a.y) - i64::from(b.y);
+    ((dx * dx + dy * dy) as f64).sqrt().round() as i32
+}
+
+fn contact_midpoint(a: Point, b: Point) -> Point {
+    let mid = |u: i32, v: i32| (i64::from(u) + i64::from(v)).div_euclid(2) as i32;
+    Point::new(mid(a.x, b.x), mid(a.y, b.y))
 }
 
 fn past_slop(a: Point, b: Point) -> bool {
@@ -179,7 +212,22 @@ impl Touches {
             mode: Mode::Idle,
             strip: Strip::default(),
             last_event: None,
+            last_click_ms: None,
+            scroll_vel: 0.0,
+            scroll_sample: None,
+            pending_fling: None,
         }
+    }
+
+    /// Takes any fling scroll velocity (view pixels/second, positive = scroll
+    /// down) emitted when a [`Region::Scroll`] drag ended.
+    pub fn take_fling_velocity(&mut self) -> Option<f32> {
+        self.pending_fling.take()
+    }
+
+    /// How long the last one-finger tap was held, in milliseconds.
+    pub fn last_click_duration_ms(&self) -> Option<i64> {
+        self.last_click_ms
     }
 
     /// Whether a finger is down.
@@ -199,6 +247,13 @@ impl Touches {
         if self.active() {
             self.mode = Mode::Spent;
         }
+    }
+
+    /// Keeps emulated mouse events quiet during direct touch gestures
+    /// handled outside [`Touches::event`] (such as radar drag or touch
+    /// box-select).
+    pub(super) fn keep_mouse_quiet(&mut self, now_ms: i64) {
+        self.last_event = Some(now_ms);
     }
 
     /// Whether mouse events at host time `now_ms` are dropped: a finger is
@@ -225,17 +280,22 @@ impl Touches {
                 self.start(id, p, now_ms, region);
                 None
             }
-            Phase::Move => self.moved(id, p, pitch),
+            Phase::Move => self.moved(id, p, now_ms, pitch),
             Phase::End => self.end(id, p, now_ms),
             Phase::Cancel => {
                 self.contacts.clear();
                 self.mode = Mode::Idle;
+                self.scroll_vel = 0.0;
+                self.scroll_sample = None;
+                self.pending_fling = None;
                 None
             }
         }
     }
 
     fn start(&mut self, id: u64, p: Point, now_ms: i64, region: Region) {
+        self.scroll_vel = 0.0;
+        self.pending_fling = None;
         if self.starts_gesture(id) {
             self.contacts.clear();
         } else {
@@ -252,13 +312,14 @@ impl Touches {
         self.mode = match (self.mode, self.contacts.len()) {
             (_, 1) => {
                 self.strip = Strip::default();
+                self.scroll_sample = Some((p.y, now_ms));
                 Mode::One {
                     region,
                     dragging: false,
                 }
             }
             // A second finger on a first one that is still a tap: a
-            // two-finger tap, timed from the first finger down.
+            // two-finger tap (or a pinch if they spread/squeeze).
             (
                 Mode::One {
                     dragging: false, ..
@@ -267,6 +328,7 @@ impl Touches {
             ) => Mode::Two {
                 since: first_ms,
                 spoilt: false,
+                last_dist: contact_dist(self.contacts[0].at, self.contacts[1].at),
             },
             // A finger added to a drag is ignored; the drag goes on.
             (m @ Mode::One { dragging: true, .. }, _) => m,
@@ -275,7 +337,7 @@ impl Touches {
         };
     }
 
-    fn moved(&mut self, id: u64, p: Point, pitch: i32) -> Option<Gesture> {
+    fn moved(&mut self, id: u64, p: Point, now_ms: i64, pitch: i32) -> Option<Gesture> {
         let first = self.contacts.first().map(|c| c.id);
         let c = self.contacts.iter_mut().find(|c| c.id == id && c.down)?;
         let last = c.at;
@@ -304,12 +366,41 @@ impl Touches {
                         0 => None,
                         n => Some(Gesture::Rows(n)),
                     },
+                    Region::Scroll if d.1 != 0 => {
+                        if let Some((prev_y, prev_ms)) = self.scroll_sample {
+                            let dt = now_ms.saturating_sub(prev_ms);
+                            if (1..=120).contains(&dt) {
+                                let inst = -(p.y - prev_y) as f32 * 1000.0 / dt as f32;
+                                self.scroll_vel = if self.scroll_vel == 0.0 {
+                                    inst
+                                } else {
+                                    self.scroll_vel * 0.4 + inst * 0.6
+                                };
+                            }
+                        }
+                        self.scroll_sample = Some((p.y, now_ms));
+                        Some(Gesture::Scroll(d.1.saturating_neg()))
+                    }
                     _ => None,
                 }
             }
-            Mode::Two { spoilt, .. } => {
+            Mode::Two {
+                spoilt, last_dist, ..
+            } => {
                 if past_slop(start, p) {
                     *spoilt = true;
+                }
+                if self.contacts.len() == 2 && self.contacts[0].down && self.contacts[1].down {
+                    let cur = contact_dist(self.contacts[0].at, self.contacts[1].at);
+                    let delta = cur - *last_dist;
+                    if delta.abs() >= PINCH_STEP_PX {
+                        *spoilt = true;
+                        *last_dist = cur;
+                        return Some(Gesture::Pinch(
+                            delta.signum(),
+                            contact_midpoint(self.contacts[0].at, self.contacts[1].at),
+                        ));
+                    }
                 }
                 None
             }
@@ -323,24 +414,44 @@ impl Touches {
         c.down = false;
         let moved = past_slop(c.start, p);
         let start = c.start;
+        let held_ms = now_ms.saturating_sub(c.down_ms);
         let all_up = !self.active();
         let out = match self.mode {
             Mode::One {
                 dragging: false, ..
-            } if all_up && !moved => Some(Gesture::Click(Button::Left, start)),
-            Mode::Two { since, spoilt } => {
+            } if all_up && !moved => {
+                self.last_click_ms = Some(held_ms);
+                Some(Gesture::Click(Button::Left, start))
+            }
+            Mode::One {
+                region: Region::Scroll,
+                dragging: true,
+            } if all_up => {
+                if self
+                    .scroll_sample
+                    .is_some_and(|(_, t)| now_ms.saturating_sub(t) <= 100)
+                    && self.scroll_vel.abs() >= 120.0
+                {
+                    self.pending_fling = Some(self.scroll_vel.clamp(-2400.0, 2400.0));
+                }
+                None
+            }
+            Mode::Two {
+                since,
+                spoilt,
+                last_dist,
+            } => {
                 let spoilt = spoilt || moved || now_ms - since > TWO_FINGER_TAP_MS;
-                self.mode = Mode::Two { since, spoilt };
+                self.mode = Mode::Two {
+                    since,
+                    spoilt,
+                    last_dist,
+                };
                 match (all_up, spoilt, self.contacts.as_slice()) {
-                    (true, false, [a, b]) => {
-                        // In 64 bits, so two far points have their midpoint (#153).
-                        let mid =
-                            |u: i32, v: i32| (i64::from(u) + i64::from(v)).div_euclid(2) as i32;
-                        Some(Gesture::Click(
-                            Button::Right,
-                            Point::new(mid(a.start.x, b.start.x), mid(a.start.y, b.start.y)),
-                        ))
-                    }
+                    (true, false, [a, b]) => Some(Gesture::Click(
+                        Button::Right,
+                        contact_midpoint(a.start, b.start),
+                    )),
                     _ => None,
                 }
             }
@@ -349,6 +460,8 @@ impl Touches {
         if all_up {
             self.contacts.clear();
             self.mode = Mode::Idle;
+            self.scroll_vel = 0.0;
+            self.scroll_sample = None;
         }
         out
     }

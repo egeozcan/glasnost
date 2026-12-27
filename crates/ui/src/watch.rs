@@ -12,7 +12,7 @@ use crate::geom::Point;
 use crate::hud::ViewBox;
 
 mod panel;
-pub use panel::view;
+pub use panel::{compact_layout, view, view_compact};
 
 #[cfg(test)]
 mod tests;

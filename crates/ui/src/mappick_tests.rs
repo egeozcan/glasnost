@@ -611,3 +611,29 @@ fn the_index_reuses_rows_until_any_part_of_the_query_changes() {
     assert_eq!(list.rows(&q).2, [6]);
     assert_eq!(list.filters, filters);
 }
+
+#[test]
+fn compact_map_picker_keeps_all_controls_inside_portrait_and_landscape_screens() {
+    let (m, f) = sample();
+    let shown: Vec<usize> = (0..m.len()).collect();
+    let picker = MapPicker::default();
+    for size in [(360, 700), (393, 733), (480, 933), (667, 320), (852, 333)] {
+        let (d, t) = picker.view(size, &m, &f, 0, &shown, &Shown::NONE, None);
+        assert!(d.texts().contains(&"CHOOSE A MAP"), "{size:?}");
+        for (r, hit) in &t.list {
+            assert!(
+                r.x >= 0 && r.y >= 0 && r.right() <= size.0 && r.bottom() <= size.1,
+                "{size:?} {hit:?} out of bounds: {r:?}"
+            );
+        }
+        assert!(t.rect_of(&SetupHit::SearchField).is_some());
+        assert!(
+            t.rect_of(&SetupHit::Filter(FilterKind::Players, 1))
+                .is_some()
+        );
+        assert!(t.rect_of(&SetupHit::Filter(FilterKind::Sort, 1)).is_some());
+        assert!(t.rect_of(&SetupHit::PickMap(0)).is_some());
+        assert!(t.rect_of(&SetupHit::MapsDone).is_some());
+        assert_eq!(t.stops.last().map(|s| s.main), Some(SetupHit::MapsDone));
+    }
+}

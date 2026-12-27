@@ -42,6 +42,20 @@ pub enum Prim {
         /// Pixels outside are not drawn.
         clip: Rect,
     },
+    /// A line of text in the crisp 7×10 medium interface font, top-left at
+    /// `x, y` (1:1 logical pixels, uniform 1 px strokes).
+    TextMed {
+        /// Left column.
+        x: i32,
+        /// Top row of the glyph box.
+        y: i32,
+        /// The text (one line).
+        text: String,
+        /// Ink colour.
+        rgba: Rgba,
+        /// Pixels outside are not drawn.
+        clip: Rect,
+    },
     /// A palette-indexed sprite frame, top-left at `x, y`.
     Sprite {
         /// The sprite, as the client registered it.
@@ -80,7 +94,17 @@ pub enum Prim {
         /// The primitives.
         list: DrawList,
     },
+    /// A list whose primitives are clipped to `rect` (for scrollable views).
+    Clip {
+        /// The clip rectangle.
+        rect: Rect,
+        /// The primitives.
+        list: DrawList,
+    },
 }
+
+/// Medium text percentage (150% -> symmetric 11px tall capitals between 1× and 2×).
+pub const TEXT_MED_PCT: i32 = 150;
 
 /// A list of primitives.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -149,6 +173,65 @@ impl DrawList {
         self.text(x, y, t, rgba, rect);
     }
 
+    /// Adds text centred in `rect` at percentage scale `pct` (e.g. `100`, `150`,
+    /// `200`; `150` produces crisp symmetric 11 px tall glyphs on our 5×7 font).
+    pub fn text_centred_pct(&mut self, rect: Rect, text: &str, rgba: Rgba, pct: i32) {
+        let pct = pct.max(100);
+        if pct == 100 {
+            self.text_centred(rect, text, rgba);
+            return;
+        }
+        let avail = ((rect.w - 4) * 100 / pct).max(0);
+        let t = font::fit(text, avail);
+        let tw = (font::text_width(&t) * pct + 50) / 100;
+        let th = (7 * pct + 50) / 100;
+        let tx = rect.x + (rect.w - tw) / 2;
+        let ty = (rect.y + (rect.h - th) / 2).max(rect.y);
+        let clip_w = ((rect.right() - tx) * 100 / pct).max(0) + 1;
+        let clip_h = ((rect.bottom() - ty) * 100 / pct).max(0) + 1;
+        let mut inner = DrawList::new();
+        inner.text(0, 0, t, rgba, Rect::new(0, 0, clip_w, clip_h));
+        self.prims.push(Prim::Layer {
+            scale: Scale {
+                percent: pct,
+                at: crate::geom::Point::new(tx, ty),
+                ui: (clip_w, clip_h),
+            },
+            list: inner,
+        });
+    }
+
+    /// Adds medium 7×10 text clipped to `clip`.
+    pub fn text_med(&mut self, x: i32, y: i32, text: impl Into<String>, rgba: Rgba, clip: Rect) {
+        self.prims.push(Prim::TextMed {
+            x,
+            y,
+            text: text.into(),
+            rgba,
+            clip,
+        });
+    }
+
+    /// Adds text centred in `rect` in the native 7×10 medium bitmap face when
+    /// `rect` is tall enough (`>= 18`) and the text fits cleanly without
+    /// truncation; otherwise falls back to the 5×7 face.
+    pub fn text_centred_med(&mut self, rect: Rect, text: &str, rgba: Rgba) {
+        let w = font::text_width_med(text);
+        if rect.h >= 18 && w <= rect.w - 4 {
+            let x = rect.x + (rect.w - w) / 2;
+            let y = rect.y + (rect.h - font::MED_CAP_HEIGHT) / 2;
+            self.text_med(x, y, text, rgba, rect);
+        } else {
+            self.text_centred(rect, text, rgba);
+        }
+    }
+
+    /// Adds text centred in `rect`, drawn at whole-number scale `factor` (1 or
+    /// 2+; crisp pixel-exact enlargement for touch headers and buttons).
+    pub fn text_centred_scaled(&mut self, rect: Rect, text: &str, rgba: Rgba, factor: i32) {
+        self.text_centred_pct(rect, text, rgba, factor.max(1) * 100);
+    }
+
     /// [`DrawList::text_centred`] with an outline ([`DrawList::text_outlined`]).
     pub fn text_centred_outlined(&mut self, rect: Rect, text: &str, rgba: Rgba) {
         let (x, y, t) = centred(rect, text);
@@ -160,6 +243,91 @@ impl DrawList {
     pub fn text_left(&mut self, rect: Rect, text: &str, rgba: Rgba) {
         let (x, y, t) = left(rect, text);
         self.text(x, y, t, rgba, rect);
+    }
+
+    /// Adds text left-aligned in `rect` at percentage scale `pct`.
+    pub fn text_left_pct(&mut self, rect: Rect, text: &str, rgba: Rgba, pct: i32) {
+        let pct = pct.max(100);
+        if pct == 100 {
+            self.text_left(rect, text, rgba);
+            return;
+        }
+        let margin = (4 * pct + 50) / 100;
+        let avail = ((rect.w - margin - 2) * 100 / pct).max(0);
+        let t = font::fit(text, avail);
+        let th = (7 * pct + 50) / 100;
+        let tx = rect.x + margin;
+        let ty = (rect.y + (rect.h - th) / 2).max(rect.y);
+        let clip_w = ((rect.right() - tx) * 100 / pct).max(0) + 1;
+        let clip_h = ((rect.bottom() - ty) * 100 / pct).max(0) + 1;
+        let mut inner = DrawList::new();
+        inner.text(0, 0, t, rgba, Rect::new(0, 0, clip_w, clip_h));
+        self.prims.push(Prim::Layer {
+            scale: Scale {
+                percent: pct,
+                at: crate::geom::Point::new(tx, ty),
+                ui: (clip_w, clip_h),
+            },
+            list: inner,
+        });
+    }
+
+    /// Adds text left-aligned in `rect` in the native 7×10 medium bitmap face
+    /// when `rect` is tall enough (`>= 16`). If the text fits in medium it
+    /// draws uncut; if it overflows medium only, falls back to 5×7 if 5×7 fits
+    /// uncut, otherwise truncates cleanly in medium.
+    pub fn text_left_med(&mut self, rect: Rect, text: &str, rgba: Rgba) {
+        let avail = (rect.w - 6).max(0);
+        if rect.h >= 16 {
+            if font::text_width_med(text) <= avail {
+                let y = rect.y + (rect.h - font::MED_CAP_HEIGHT) / 2;
+                self.text_med(rect.x + 4, y, text, rgba, rect);
+                return;
+            }
+            if font::text_width(text) <= avail {
+                self.text_left(rect, text, rgba);
+                return;
+            }
+            let cut = font::fit_med(text, avail);
+            let y = rect.y + (rect.h - font::MED_CAP_HEIGHT) / 2;
+            self.text_med(rect.x + 4, y, cut, rgba, rect);
+        } else {
+            self.text_left(rect, text, rgba);
+        }
+    }
+
+    /// Adds text left-aligned in `rect` unconditionally in the native 7×10
+    /// medium bitmap face (cutting with `".."` when wider than `rect`), for
+    /// pre-trimmed input fields and headlines.
+    pub fn text_left_med_fit(&mut self, rect: Rect, text: &str, rgba: Rgba) {
+        let cut = font::fit_med(text, (rect.w - 6).max(0));
+        let y = rect.y + (rect.h - font::MED_CAP_HEIGHT) / 2;
+        self.text_med(rect.x + 4, y, cut, rgba, rect);
+    }
+
+    /// Adds text right-aligned in `rect` in the native 7×10 medium bitmap face
+    /// when `rect` is tall enough (`>= 16`) and the text fits cleanly.
+    pub fn text_right_med(&mut self, rect: Rect, text: &str, rgba: Rgba) {
+        let w = font::text_width_med(text);
+        if rect.h >= 16 && w <= rect.w - 6 {
+            let x = rect.right() - w - 4;
+            let y = rect.y + (rect.h - font::MED_CAP_HEIGHT) / 2;
+            self.text_med(x, y, text, rgba, rect);
+        } else {
+            let t = font::fit(text, rect.w - 4);
+            self.text(
+                rect.right() - font::text_width(&t) - 3,
+                rect.y + (rect.h - 7) / 2,
+                t,
+                rgba,
+                rect,
+            );
+        }
+    }
+
+    /// Adds text left-aligned in `rect` at whole-number scale `factor`.
+    pub fn text_left_scaled(&mut self, rect: Rect, text: &str, rgba: Rgba, factor: i32) {
+        self.text_left_pct(rect, text, rgba, factor.max(1) * 100);
     }
 
     /// [`DrawList::text_left`] with an outline ([`DrawList::text_outlined`]).
@@ -206,14 +374,21 @@ impl DrawList {
         }
     }
 
-    /// Every text string in the list, in order, scaled layers included (for
-    /// tests).
+    /// Adds `list` clipped to `rect`.
+    pub fn clipped(&mut self, rect: Rect, list: DrawList) {
+        if !rect.is_empty() && !list.prims.is_empty() {
+            self.prims.push(Prim::Clip { rect, list });
+        }
+    }
+
+    /// Every text string in the list, in order, scaled and clipped layers
+    /// included (for tests).
     pub fn texts(&self) -> Vec<&str> {
         let mut out = Vec::new();
         for p in &self.prims {
             match p {
-                Prim::Text { text, .. } => out.push(text.as_str()),
-                Prim::Layer { list, .. } => out.extend(list.texts()),
+                Prim::Text { text, .. } | Prim::TextMed { text, .. } => out.push(text.as_str()),
+                Prim::Layer { list, .. } | Prim::Clip { list, .. } => out.extend(list.texts()),
                 _ => {}
             }
         }

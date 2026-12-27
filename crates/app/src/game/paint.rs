@@ -8,7 +8,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use glasnost_fmt::image::IndexedImage;
-use glasnost_render::batch2d::{self, Atlas, CpuImage, Quad};
+use glasnost_render::batch2d::{self, Atlas, CpuImage, MODE_SOLID, Quad};
 use glasnost_ui::draw::{DrawList, Prim, Rgba};
 use glasnost_ui::font;
 use glasnost_ui::geom::Rect;
@@ -31,6 +31,7 @@ pub struct Painter {
     /// not send the palettes again (design: render (#123)).
     pub dirty: bool,
     glyphs: BTreeMap<char, [i32; 4]>,
+    med_glyphs: BTreeMap<char, [i32; 4]>,
     sprites: BTreeMap<(u32, u32), SpriteFrame>,
     /// Sprite frames the full atlas did not take (design: render (#103)).
     failed: BTreeSet<(u32, u32)>,
@@ -45,6 +46,44 @@ impl Default for Painter {
 
 fn r4(r: Rect) -> [i32; 4] {
     [r.x, r.y, r.w, r.h]
+}
+
+/// Clips any quad (solid, 1:1 sprite/glyph, scaled glyph, or stretched image)
+/// to `clip`, adjusting `src` proportionally when destination and source sizes
+/// differ. Returns `None` when nothing remains inside `clip`.
+fn clip_any(q: Quad, clip: [i32; 4]) -> Option<Quad> {
+    if !q.drawable() {
+        return None;
+    }
+    let [x, y, w, h] = q.dst;
+    let x0 = x.max(clip[0]);
+    let y0 = y.max(clip[1]);
+    let x1 = (x + w).min(clip[0] + clip[2]);
+    let y1 = (y + h).min(clip[1] + clip[3]);
+    if x1 <= x0 || y1 <= y0 {
+        return None;
+    }
+    if (q.mode_row & 255) == MODE_SOLID {
+        let mut out = q;
+        out.dst = [x0, y0, x1 - x0, y1 - y0];
+        return Some(out);
+    }
+    if q.src[2] == w && q.src[3] == h {
+        return batch2d::clip(q, clip);
+    }
+    let [sx, sy, sw, sh] = q.src;
+    let sx0 = sx + ((i64::from(x0 - x) * i64::from(sw)) / i64::from(w)) as i32;
+    let sy0 = sy + ((i64::from(y0 - y) * i64::from(sh)) / i64::from(h)) as i32;
+    let sx1 = sx + ((i64::from(x1 - x) * i64::from(sw) + i64::from(w) - 1) / i64::from(w)) as i32;
+    let sy1 = sy + ((i64::from(y1 - y) * i64::from(sh) + i64::from(h) - 1) / i64::from(h)) as i32;
+    let sx0 = sx0.clamp(sx, sx + sw - 1);
+    let sy0 = sy0.clamp(sy, sy + sh - 1);
+    let sx1 = sx1.clamp(sx0 + 1, sx + sw);
+    let sy1 = sy1.clamp(sy0 + 1, sy + sh);
+    let mut out = q;
+    out.dst = [x0, y0, x1 - x0, y1 - y0];
+    out.src = [sx0, sy0, sx1 - sx0, sy1 - sy0];
+    Some(out)
 }
 
 impl Painter {
@@ -68,6 +107,16 @@ impl Painter {
                 glyphs.insert(g.ch, r);
             }
         }
+        let mut med_glyphs = BTreeMap::new();
+        for g in font::med_glyphs() {
+            if g.width == 0 {
+                continue;
+            }
+            let px: Vec<u8> = g.mask.iter().map(|&b| u8::from(b)).collect();
+            if let Some(r) = atlas.add(g.width as u32, font::MED_GLYPH_ROWS as u32, &px) {
+                med_glyphs.insert(g.ch, r);
+            }
+        }
         let mut grey = [0u8; 1024];
         for i in 0..256 {
             grey[i * 4..i * 4 + 4].copy_from_slice(&[i as u8, i as u8, i as u8, 255]);
@@ -77,6 +126,7 @@ impl Painter {
             palettes: vec![grey],
             dirty: true,
             glyphs,
+            med_glyphs,
             sprites: BTreeMap::new(),
             failed: BTreeSet::new(),
             images: BTreeMap::new(),
@@ -189,6 +239,15 @@ impl Painter {
                     }
                     self.glyph_quads(&mut out, (*x, *y), text, *rgba, *clip);
                 }
+                Prim::TextMed {
+                    x,
+                    y,
+                    text,
+                    rgba,
+                    clip,
+                } => {
+                    self.med_glyph_quads(&mut out, (*x, *y), text, *rgba, *clip);
+                }
                 Prim::Sprite {
                     id,
                     frame,
@@ -213,11 +272,35 @@ impl Painter {
                     // Clipped in logical pixels, then each destination
                     // scaled; the sources stay, so the 2D batch's nearest
                     // sampling enlarges glyphs, sprites and images alike.
+                    // For unclipped glyphs at non-integer scales (e.g. 150%),
+                    // derive glyph size directly from source dimensions so
+                    // stroke weights stay uniform regardless of x/y parity.
                     for mut q in self.quads(list) {
-                        let r = scale.rect(Rect::new(q.dst[0], q.dst[1], q.dst[2], q.dst[3]));
+                        let r = if q.mode_row == batch2d::MODE_GLYPH
+                            && scale.percent % 100 != 0
+                            && q.dst[2] == q.src[2]
+                            && q.dst[3] == q.src[3]
+                        {
+                            Rect::new(
+                                scale.x(q.dst[0]),
+                                scale.y(q.dst[1]),
+                                (q.dst[2] * scale.percent / 100).max(1),
+                                (q.dst[3] * scale.percent / 100).max(1),
+                            )
+                        } else {
+                            scale.rect(Rect::new(q.dst[0], q.dst[1], q.dst[2], q.dst[3]))
+                        };
                         if !r.is_empty() {
                             q.dst = r4(r);
                             out.push(q);
+                        }
+                    }
+                }
+                Prim::Clip { rect, list } => {
+                    let c = r4(*rect);
+                    for q in self.quads(list) {
+                        if let Some(clipped) = clip_any(q, c) {
+                            out.push(clipped);
                         }
                     }
                 }
@@ -239,6 +322,32 @@ impl Painter {
                 ));
             }
             cx += font::advance(c);
+        }
+    }
+
+    /// The medium 7×10 glyph quads of one line of `text` at `at`, in `rgba`, clipped.
+    fn med_glyph_quads(
+        &self,
+        out: &mut Vec<Quad>,
+        at: (i32, i32),
+        text: &str,
+        rgba: Rgba,
+        clip: Rect,
+    ) {
+        let mut cx = at.0;
+        for c in text.chars() {
+            if let Some(region) = self
+                .med_glyphs
+                .get(&c)
+                .or_else(|| self.med_glyphs.get(&'?'))
+                && c != ' '
+            {
+                out.extend(batch2d::clip(
+                    Quad::glyph(cx, at.1, *region, rgba),
+                    r4(clip),
+                ));
+            }
+            cx += font::advance_med(c);
         }
     }
 
@@ -436,5 +545,27 @@ mod tests {
             &[0, 0, 0],
             "clipped column stays black"
         );
+    }
+
+    #[test]
+    fn clipped_list_cuts_solids_images_and_scaled_text_to_viewport() {
+        let mut p = Painter::new();
+        p.set_image_size(9, (4, 4));
+        let mut inner = DrawList::new();
+        inner.fill(Rect::new(0, 0, 40, 20), colour::PANEL);
+        inner.image(9, Rect::new(0, 0, 20, 20));
+        inner.text_centred_scaled(Rect::new(0, 0, 40, 20), "Hi", colour::TEXT, 2);
+        let mut d = DrawList::new();
+        let clip = Rect::new(5, 4, 10, 12);
+        d.clipped(clip, inner);
+        let qs = p.quads(&d);
+        assert!(!qs.is_empty());
+        for q in &qs {
+            assert!(q.dst[0] >= clip.x, "{q:?}");
+            assert!(q.dst[1] >= clip.y, "{q:?}");
+            assert!(q.dst[0] + q.dst[2] <= clip.right(), "{q:?}");
+            assert!(q.dst[1] + q.dst[3] <= clip.bottom(), "{q:?}");
+        }
+        assert!(d.texts().contains(&"Hi"));
     }
 }

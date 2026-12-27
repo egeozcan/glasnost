@@ -46,7 +46,7 @@ use glasnost_ui::chat::Line;
 use glasnost_ui::draw::{DrawList, colour};
 use glasnost_ui::geom::{Point, Rect};
 use glasnost_ui::netmenu::{NetField, NetHit};
-use glasnost_ui::setup::{MAX_SLOTS, MapEntry, RoomFrame, Setup, SetupHit, SlotKind};
+use glasnost_ui::setup::{MAX_SLOTS, MapEntry, RoomChat, RoomFrame, Setup, SetupHit, SlotKind};
 use glasnost_ui::shell::Screen;
 
 use super::{Client, Job};
@@ -491,7 +491,12 @@ impl Client {
     /// A click on a target of the multiplayer screen.
     pub(super) fn net_menu(&mut self, hit: NetHit) {
         match hit {
-            NetHit::Field(f) => self.netform.focus = Some(f),
+            NetHit::Field(f) => {
+                self.netform.focus = Some(f);
+                if self.touch_seen {
+                    self.pending_typing_scroll = true;
+                }
+            }
             NetHit::Back => {
                 self.net_leave();
                 self.netform.focus = None;
@@ -1473,6 +1478,9 @@ impl Client {
                 // The keyboard focus follows the field typed into.
                 if let Some(f) = self.netform.focus {
                     self.net_focus.at = Some(NetHit::Field(f));
+                    if self.touch_seen {
+                        self.pending_typing_scroll = true;
+                    }
                 }
                 true
             }
@@ -1526,6 +1534,9 @@ impl Client {
             n.typing = on_chat;
         }
         if on_chat {
+            if self.touch_seen {
+                self.pending_typing_scroll = true;
+            }
             return;
         }
         let Some(hit) = self.setup_targets.hit(p) else {
@@ -1697,41 +1708,94 @@ impl Client {
                 None
             }
         });
+        if glasnost_ui::geom::is_compact(size) {
+            frame.chat = Some(RoomChat {
+                lines: net.lines(),
+                input: net.input.clone(),
+                typing: net.typing,
+            });
+        }
         let rules = self.shown_setup_rules(&install.setup);
-        let (mut d, t) = setup.view_framed(size, rules, &maps, hover, Some(&frame));
+        let safe = self.effective_safe();
+        let (mut d, t, metrics, inline_chat) = setup.view_framed_safe(
+            size,
+            safe,
+            rules,
+            &maps,
+            hover,
+            Some(&frame),
+            self.screen_scroll,
+        );
         self.setup_targets = t;
-        let panel = Setup::panel_rect(size);
-        let y = panel.bottom() + 6;
-        let h = (size.1 - y - 6).min(160);
-        self.chat_field = if h >= 44 {
-            let lines = net.lines();
-            Some(glasnost_ui::chat::view(
-                &mut d,
-                Rect::new(panel.x, y, panel.w, h),
-                &lines,
-                &net.input,
-                net.typing,
-            ))
+        if glasnost_ui::geom::is_compact(size) {
+            self.chat_field = inline_chat;
         } else {
-            None
-        };
+            let panel = Setup::panel_rect(size);
+            let y = panel.bottom() + 6;
+            let h = (size.1 - y - 6).min(160);
+            self.chat_field = if h >= 44 {
+                let lines = net.lines();
+                Some(glasnost_ui::chat::view(
+                    &mut d,
+                    Rect::new(panel.x, y, panel.w, h),
+                    &lines,
+                    &net.input,
+                    net.typing,
+                ))
+            } else {
+                None
+            };
+        }
+        self.update_scroll_metrics(metrics);
+        if std::mem::take(&mut self.pending_typing_scroll) && self.reveal_active_typing_rect() {
+            let (Some(install), Some(_)) = (self.install.as_ref(), self.net.as_ref()) else {
+                return d;
+            };
+            let rules = self.shown_setup_rules(&install.setup);
+            let (d2, t2, m2, c2) = setup.view_framed_safe(
+                size,
+                safe,
+                rules,
+                &maps,
+                hover,
+                Some(&frame),
+                self.screen_scroll,
+            );
+            self.setup_targets = t2;
+            if glasnost_ui::geom::is_compact(size) {
+                self.chat_field = c2;
+            }
+            self.update_scroll_metrics(m2);
+            return d2;
+        }
         d
     }
 
     /// The network game's notices over the battlefield: chat, whom the game
     /// waits for, why it cannot start.
-    pub(super) fn net_overlay(&self, d: &mut DrawList) {
+    pub(super) fn net_overlay(&self, d: &mut DrawList, map: Rect) {
         let Some(net) = self.net.as_ref() else {
             return;
         };
         let (w, h) = self.ui_size();
+        let compact = glasnost_ui::geom::is_compact((w, h));
         let recent: Vec<Line> = net
             .chat
             .iter()
             .filter(|(at, _)| self.clock - at < CHAT_SHOWN_MS)
             .map(|(_, l)| l.clone())
             .collect();
-        let r = Rect::new(8, (h - 200).max(0), (w - 220).clamp(100, 520), 150);
+        let r = if compact {
+            let ch = 120.min(map.h.max(0));
+            Rect::new(
+                map.x + 8,
+                (map.bottom() - ch - 4).max(map.y),
+                (map.w - 16).clamp(100, 520),
+                ch,
+            )
+        } else {
+            Rect::new(8, (h - 200).max(0), (w - 220).clamp(100, 520), 150)
+        };
         glasnost_ui::chat::overlay(d, r, &recent, net.typing.then_some(net.input.as_str()));
         let banner = net
             .refused
@@ -1749,7 +1813,12 @@ impl Client {
                     .map(|_| "Waiting for the other players to load...".into())
             });
         if let Some(text) = banner {
-            let r = Rect::new((w - 420).max(0) / 2, 60, 420.min(w), 20);
+            let bw = 420.min(if compact { map.w } else { w });
+            let r = if compact {
+                Rect::new(map.x + (map.w - bw).max(0) / 2, map.y + 8, bw, 20)
+            } else {
+                Rect::new((w - bw).max(0) / 2, 60, bw, 20)
+            };
             d.fill(r, colour::VEIL);
             // design: readable text and display scale (lead's request 2026-11-10)
             d.text_centred_outlined(r, &text, colour::ACCENT);
@@ -1767,8 +1836,34 @@ impl Client {
         } else {
             self.net_status.clone()
         };
-        let (d, t) = self.netform.view(self.ui_size(), &status, bad, busy, hover);
+        let hide_footer = self.touch_seen && self.typing_text();
+        let (d, t, metrics) = self.netform.view_mobile(
+            self.ui_size(),
+            self.effective_safe(),
+            &status,
+            bad,
+            busy,
+            hover,
+            self.screen_scroll,
+            hide_footer,
+        );
         self.net_targets = t;
+        self.update_scroll_metrics(metrics);
+        if std::mem::take(&mut self.pending_typing_scroll) && self.reveal_active_typing_rect() {
+            let (d2, t2, m2) = self.netform.view_mobile(
+                self.ui_size(),
+                self.effective_safe(),
+                &status,
+                bad,
+                busy,
+                hover,
+                self.screen_scroll,
+                hide_footer,
+            );
+            self.net_targets = t2;
+            self.update_scroll_metrics(m2);
+            return d2;
+        }
         d
     }
 

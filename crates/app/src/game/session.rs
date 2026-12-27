@@ -384,6 +384,16 @@ pub struct Session {
     pause_focus: Focus<PauseHit>,
     /// The keyboard's placement or aiming cell, while the keyboard aims.
     aim: Option<CellXY>,
+    /// Compact and touch HUD chrome state (our own design; presentation only).
+    pub compact: hud::CompactHud,
+    /// Vertical scroll offset (logical px) for the compact Watch player list.
+    pub watch_scroll: i32,
+    /// Scroll bounds reported by the compact Watch player list.
+    pub watch_scroll_metrics: glasnost_ui::widget::ScrollMetrics,
+    /// Brief touch confirmation label shown after a cameo long-press triggers.
+    pub hold_toast: Option<String>,
+    /// Set by compact HUD's Chat button; consumed by [`super::client::Client`].
+    open_chat_requested: bool,
     /// Problems met while loading (shown in the log).
     pub problems: Vec<String>,
     /// A host clock in milliseconds, set only by the performance benchmark
@@ -794,6 +804,11 @@ impl Session {
             hud_focus: Focus::new(),
             pause_focus: Focus::new(),
             aim: None,
+            compact: hud::CompactHud::default(),
+            watch_scroll: 0,
+            watch_scroll_metrics: glasnost_ui::widget::ScrollMetrics::default(),
+            hold_toast: None,
+            open_chat_requested: false,
             problems: Vec::new(),
             lap_clock: None,
             laps: StepLaps::default(),
@@ -1250,7 +1265,37 @@ impl Session {
 
     /// The sidebar's layout in the interface's logical pixels.
     pub fn layout(&self) -> Layout {
-        Layout::with_buttons(self.ui.ui, &self.buttons)
+        if self.play.watching() {
+            if self.compact.use_compact(self.ui.ui) {
+                let (map, overlay_map, radar, bar) =
+                    watch::compact_layout(self.ui.ui, self.compact);
+                let zero = Rect::new(0, 0, 0, 0);
+                Layout {
+                    map,
+                    overlay_map,
+                    bar,
+                    radar,
+                    credits: zero,
+                    power: zero,
+                    modes: [zero; 3],
+                    tabs: [zero; hud::TABS],
+                    grid: zero,
+                    scroll: [zero; 2],
+                    options: zero,
+                    cols: 2,
+                }
+            } else {
+                Layout::with_buttons(self.ui.ui, &self.buttons)
+            }
+        } else {
+            Layout::for_view(self.ui.ui, &self.buttons, self.compact)
+        }
+    }
+
+    /// The unobstructed battlefield rectangle for logical overlays (notices,
+    /// captions, countdowns, Deathmatch banner).
+    pub fn overlay_map(&self) -> Rect {
+        self.layout().overlay_map
     }
 
     /// The scroll button (0 up, 1 down) whose press is in progress with
@@ -1278,7 +1323,11 @@ impl Session {
     /// scaled sidebar, at the battlefield's own pixel scale.
     pub fn map_rect(&self) -> Rect {
         let l = self.layout();
-        Rect::new(0, 0, self.ui.x(l.map.right()).max(0), self.screen.1)
+        if l.map.w == self.ui.ui.0 {
+            Rect::new(0, 0, self.screen.0, self.screen.1)
+        } else {
+            Rect::new(0, 0, self.ui.x(l.map.right()).max(0), self.screen.1)
+        }
     }
 
     /// Sets the window size and the interface scale. The client's first
@@ -1345,6 +1394,88 @@ impl Session {
         }
     }
 
+    /// Unobstructed battlefield rectangle in screen pixels for touch aiming
+    /// (excludes top bar, landscape sidebar, portrait dock/drawer, aiming
+    /// banner, open portrait radar, and bottom Place/Cancel pill row).
+    pub(crate) fn aim_safe_screen(&self) -> Rect {
+        let m = self.map_rect();
+        if !self.compact.use_compact(self.ui.ui) {
+            return m.inset(24);
+        }
+        let l = self.layout();
+        let mut vis_ui = l.overlay_map;
+        let portrait = glasnost_ui::geom::is_portrait(self.ui.ui);
+        if !portrait && self.compact.radar_open && !l.radar.is_empty() {
+            let left_w = l.radar.x - vis_ui.x - 8;
+            if left_w >= 160 {
+                vis_ui.w = left_w;
+            }
+        }
+        let top_clear = if self.compact.radar_open && portrait && !l.radar.is_empty() {
+            (l.radar.bottom() + 8 + 50 - vis_ui.y).max(54)
+        } else {
+            54
+        };
+        let bot_clear = 54;
+        let safe_ui = Rect::new(
+            vis_ui.x + 12,
+            vis_ui.y + top_clear,
+            (vis_ui.w - 24).max(24),
+            (vis_ui.h - top_clear - bot_clear).max(24),
+        );
+        self.ui.rect(safe_ui).intersect(&m)
+    }
+
+    /// The map cell at the centre of the unobstructed touch aiming region;
+    /// for building placement, prefers the nearest valid buildable cell inside
+    /// that region so the preview opens ready instead of blocked on top of the
+    /// base.
+    fn aim_safe_centre_cell(&mut self) -> CellXY {
+        let r = self.aim_safe_screen();
+        let centre = if r.is_empty() {
+            self.centre_cell()
+        } else {
+            self.under(r.centre()).0
+        };
+        if matches!(self.play.tool, Tool::Place(_))
+            && !self.play.preview(centre).is_some_and(|(_, ok)| ok)
+            && !r.is_empty()
+        {
+            let v = self.view();
+            let grid = self.map_grid();
+            let mut best: Option<(i32, CellXY)> = None;
+            for dy in -8..=8 {
+                for dx in -8..=8 {
+                    let cand = CellXY::new(centre.x + dx, centre.y + dy);
+                    if !self.play.preview(cand).is_some_and(|(_, ok)| ok) {
+                        continue;
+                    }
+                    let level = self
+                        .play
+                        .game
+                        .world
+                        .cells
+                        .cell(cand)
+                        .map_or(0, |x| i32::from(x.level));
+                    let (tx, ty) = cell_top(cand.x, cand.y);
+                    let (sx, sy) =
+                        grid.screen(tx - v.origin.0, ty + 15 - TERRAIN_LIFT * level - v.origin.1);
+                    if !r.contains(Point::new(sx, sy)) {
+                        continue;
+                    }
+                    let dist = dx * dx + dy * dy;
+                    if best.is_none_or(|(d, _)| dist < d) {
+                        best = Some((dist, cand));
+                    }
+                }
+            }
+            if let Some((_, cand)) = best {
+                return cand;
+            }
+        }
+        centre
+    }
+
     /// A touch drag's or touchpad swipe's pan of the view centre by `d`
     /// pixels (design: touch and touchpad scrolling (lead's request
     /// 2026-11-10)): limited by F5 as every request is, and held to edge
@@ -1359,6 +1490,30 @@ impl Session {
         if allowed {
             // spec: S-0101 claim 8 (every request is limited by F5)
             self.scroll(d);
+            // If a touch placement/aim target panned under the top bar, banner,
+            // sidebar, or Place bar, pull it back to the unobstructed centre so
+            // the player never loses sight of the preview.
+            if self.compact.touch_ui
+                && self.aiming()
+                && let Some(cell) = self.aim
+            {
+                let v = self.view();
+                let safe = self.aim_safe_screen();
+                let grid = self.map_grid();
+                let level = self
+                    .play
+                    .game
+                    .world
+                    .cells
+                    .cell(cell)
+                    .map_or(0, |x| i32::from(x.level));
+                let (tx, ty) = cell_top(cell.x, cell.y);
+                let (sx, sy) =
+                    grid.screen(tx - v.origin.0, ty + 15 - TERRAIN_LIFT * level - v.origin.1);
+                if !safe.contains(Point::new(sx, sy)) {
+                    self.aim = Some(self.aim_safe_centre_cell());
+                }
+            }
         }
         allowed
     }
@@ -1370,9 +1525,181 @@ impl Session {
         (Layout::row_pitch() * self.ui.percent / 100).max(1)
     }
 
-    /// Whether screen pixel `p` lies on the battlefield view.
+    /// Whether screen pixel `p` lies on the unobstructed battlefield view.
     pub fn on_map(&self, p: Point) -> bool {
         self.map_rect().contains(p)
+            && (self.targets.list.is_empty() || self.hud_at(p) == Some(HudHit::Map))
+    }
+
+    /// Whether screen pixel `p` lies on the active radar map.
+    pub fn on_radar(&self, p: Point) -> bool {
+        !self.paused && self.hud_at(p) == Some(HudHit::Radar)
+    }
+
+    /// Whether screen pixel `p` lies on a build icon (cameo).
+    pub fn on_cameo(&self, p: Point) -> bool {
+        self.cameo_index_at(p).is_some()
+    }
+
+    /// The cameo index under screen pixel `p`, if any.
+    pub fn cameo_index_at(&self, p: Point) -> Option<usize> {
+        if self.paused {
+            return None;
+        }
+        match self.hud_at(p) {
+            Some(HudHit::Cameo(n)) => Some(n),
+            _ => None,
+        }
+    }
+
+    /// Returns `(on_hold, ready, active)` for cameo `idx` on the shown tab,
+    /// used to distinguish `"On hold"` vs `"Cancelled"` after a touch long-press.
+    pub fn cameo_hold_state(&self, idx: usize) -> Option<(bool, bool, bool)> {
+        let local = self.play.local?;
+        let w = &self.play.game.world;
+        let entry = hud::entries(w, local, self.play.shown_tab())
+            .into_iter()
+            .nth(idx)?;
+        match entry {
+            hud::Entry::Type(t) => {
+                let st = glasnost_sim::econ::sidebar::icon_state(w, local, t);
+                let queued = glasnost_sim::econ::sidebar::queue_count(w, local, t).unwrap_or(0);
+                Some((
+                    st.is_some_and(|s| s.on_hold),
+                    st.is_some_and(|s| s.ready),
+                    st.is_some() || queued > 0,
+                ))
+            }
+            hud::Entry::Superweapon(_) => None,
+        }
+    }
+
+    /// Whether screen pixel `p` lies on the scrollable build icon drawer or
+    /// sidebar strip.
+    pub fn on_drawer(&self, p: Point) -> bool {
+        if self.compact.use_compact(self.ui.ui) {
+            self.compact.is_drawer_open(self.ui.ui) && self.layout().bar.contains(self.ui.to_ui(p))
+        } else {
+            !self.map_rect().contains(p)
+        }
+    }
+
+    /// Whether one-finger touch box-select mode is armed.
+    pub fn box_select_armed(&self) -> bool {
+        !self.paused
+            && !self.play.watching()
+            && self.compact.box_select
+            && self.play.tool == Tool::Select
+    }
+
+    /// Disarms one-finger touch box-select mode after a box gesture ends.
+    pub fn disarm_box_select(&mut self) {
+        self.compact.box_select = false;
+    }
+
+    /// Sets whether touch action controls are shown in the HUD.
+    pub fn set_touch_ui(&mut self, on: bool) {
+        self.compact.touch_ui = on;
+    }
+
+    /// Updates the safe-area insets applied to compact mobile HUD chrome.
+    pub fn set_safe_area(&mut self, safe: glasnost_ui::geom::SafeArea) {
+        self.compact.safe = safe;
+    }
+
+    /// Sets live touch long-press progress `(cameo_idx, percent 0..=100)`.
+    pub fn set_hold_progress(&mut self, progress: Option<(usize, u8)>) {
+        self.compact.hold_progress = progress;
+    }
+
+    /// Takes a pending request from the compact HUD's Chat button.
+    pub fn take_open_chat(&mut self) -> bool {
+        std::mem::take(&mut self.open_chat_requested)
+    }
+
+    /// Whether screen pixel `p` lies inside the scrollable compact Watch player
+    /// list viewport (when the list overflows).
+    pub fn watch_scroll_viewport_contains(&self, p: Point) -> bool {
+        !self.paused
+            && self.play.watching()
+            && self.watch_scroll_metrics.max_scroll() > 0
+            && self
+                .watch_scroll_metrics
+                .viewport
+                .contains(self.ui.to_ui(p))
+    }
+
+    /// Scrolls the compact Watch player list by `dy` logical pixels.
+    pub fn scroll_watch(&mut self, dy: i32) {
+        if self.watch_scroll_metrics.max_scroll() > 0 {
+            self.watch_scroll = self
+                .watch_scroll_metrics
+                .clamp(self.watch_scroll.saturating_add(dy));
+        }
+    }
+
+    /// Handles a touch tap on the battlefield while placing a building or
+    /// aiming a superweapon: tapping the map always repositions the visible
+    /// preview footprint / aim marker (allowing precise 1-cell adjustments),
+    /// while the explicit `Place` / `Fire` pill commits it.
+    pub fn touch_aim_tap(&mut self, p: Point) -> bool {
+        if !self.compact.touch_ui || !self.tool_aims() || !self.on_map(p) {
+            return false;
+        }
+        let (cell, _) = self.under(p);
+        match self.play.tool {
+            Tool::Place(_) | Tool::Superweapon { .. } => {
+                self.aim = Some(cell);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Commits the current touch building placement or superweapon target.
+    fn touch_confirm_aim(&mut self) {
+        if !self.tool_aims() {
+            return;
+        }
+        let cell = self.aim.unwrap_or_else(|| self.centre_cell());
+        self.play
+            .click_map(Button::Left, None, cell, Modifiers::default());
+        self.show_markers();
+        if !self.tool_aims() {
+            self.aim = None;
+        }
+    }
+
+    /// Computes the active touch aiming banner `(item_name, valid_opt)`.
+    fn aim_banner_info(&self) -> Option<(String, Option<bool>)> {
+        if !self.compact.touch_ui || !self.tool_aims() {
+            return None;
+        }
+        let cell = self.aim?;
+        match self.play.tool {
+            Tool::Place(ty) => {
+                let raw = live::type_name(self.play.game.world.rules(), ty.kind, ty.index);
+                let disp = String::from_utf16_lossy(&self.display_name(Kind::Buildings, &raw));
+                let label = if disp.is_empty() { raw } else { disp };
+                let valid = self.play.preview(cell).map(|(_, ok)| ok).unwrap_or(false);
+                Some((label, Some(valid)))
+            }
+            Tool::Superweapon { sw, .. } => {
+                let raw = self
+                    .play
+                    .game
+                    .world
+                    .rules()
+                    .superweapons
+                    .types
+                    .get(sw as usize)
+                    .map_or_else(|| "Superweapon".to_owned(), |t| t.name.clone());
+                let disp = String::from_utf16_lossy(&self.display_name(Kind::Superweapons, &raw));
+                let label = if disp.is_empty() { raw } else { disp };
+                Some((label, None))
+            }
+            _ => None,
+        }
     }
 
     /// Whether a view-arrow press or release made now is accepted (S-0213
@@ -2130,8 +2457,8 @@ impl Session {
             }
             return;
         }
-        let rows = self.layout().rows();
-        self.play.wheel_icons(delta, rows);
+        let l = self.layout();
+        self.play.wheel_icons_cols(delta, l.rows(), l.cols);
     }
 
     /// The sidebar target under a screen pixel.
@@ -2471,6 +2798,9 @@ impl Session {
             Some(hit @ HudHit::Overdrive(_)) if self.hud_at(p) == Some(hit) => {
                 self.hud_hit(hit, b, false)
             }
+            Some(hit @ HudHit::Touch(_)) if self.hud_at(p) == Some(hit) => {
+                self.hud_hit(hit, b, false)
+            }
             Some(hit @ (HudHit::Tab(_) | HudHit::Cameo(_) | HudHit::Mode(_) | HudHit::Options)) => {
                 self.hud_hit(hit, b, mods.force_select)
             }
@@ -2550,12 +2880,24 @@ impl Session {
     /// keyboard's press of the focused control).
     fn hud_hit(&mut self, hit: HudHit, b: Button, shift: bool) {
         if self.play.watching() && hit != HudHit::Options {
-            if b == Button::Left
-                && !shift
-                && self.mods == Modifiers::default()
-                && let HudHit::Watch(action) = hit
-            {
-                self.watch_action(action, None);
+            if b == Button::Left && !shift && self.mods == Modifiers::default() {
+                match hit {
+                    HudHit::Watch(action) => self.watch_action(action, None),
+                    HudHit::Touch(hud::TouchAction::ToggleDrawer) => {
+                        self.compact.toggle_drawer(self.ui.ui);
+                    }
+                    HudHit::Touch(hud::TouchAction::WatchOverflow) => {
+                        // Return to the player overview if a single profile was open,
+                        // open the sheet, and scroll directly to hidden players 5–8.
+                        self.watch_action(watch::Action::Overview, None);
+                        self.compact.drawer_open = true;
+                        self.watch_scroll = 4 * (48 + 6);
+                    }
+                    HudHit::Touch(hud::TouchAction::ToggleRadar) => {
+                        self.compact.radar_open = !self.compact.radar_open;
+                    }
+                    _ => {}
+                }
             }
             return;
         }
@@ -2566,17 +2908,107 @@ impl Session {
                         .issue(vec![glasnost_sim::orders::Order::Overdrive(boost)]);
                 }
             }
-            HudHit::Tab(i) => self.play.tab_click(i),
-            HudHit::Cameo(n) => self.play.cameo_click(n, b, shift),
-            HudHit::Scroll(d) => {
-                let rows = self.layout().rows();
-                self.play.scroll_icons(d, rows);
+            HudHit::Tab(i) => {
+                if self.compact.use_compact(self.ui.ui)
+                    && glasnost_ui::geom::is_portrait(self.ui.ui)
+                    && !self.play.watching()
+                {
+                    if self.compact.drawer_open && self.play.shown_tab() == i {
+                        self.compact.drawer_open = false;
+                    } else {
+                        self.compact.drawer_open = true;
+                        self.play.tab_click(i);
+                    }
+                } else {
+                    self.play.tab_click(i);
+                }
             }
-            HudHit::Mode(m) => self.play.mode_click(m),
+            HudHit::Cameo(n) => {
+                let before = self.play.tool;
+                self.play.cameo_click(n, b, shift);
+                if self.compact.use_compact(self.ui.ui) && self.play.tool != Tool::Select {
+                    if glasnost_ui::geom::is_portrait(self.ui.ui) {
+                        self.compact.drawer_open = false;
+                    }
+                    self.compact.box_select = false;
+                }
+                if self.compact.touch_ui && self.tool_aims() && self.play.tool != before {
+                    self.aim = Some(self.aim_safe_centre_cell());
+                }
+            }
+            HudHit::Scroll(d) => {
+                let l = self.layout();
+                self.play.scroll_icons_cols(d, l.rows(), l.cols);
+            }
+            HudHit::Mode(m) => {
+                self.play.mode_click(m);
+                if self.compact.use_compact(self.ui.ui) && self.play.tool != Tool::Select {
+                    if glasnost_ui::geom::is_portrait(self.ui.ui) {
+                        self.compact.drawer_open = false;
+                    }
+                    self.compact.box_select = false;
+                }
+            }
             HudHit::Options => {
                 self.open_options();
             }
-            HudHit::Map | HudHit::Radar | HudHit::Watch(_) => {}
+            HudHit::Touch(act) if b == Button::Left => match act {
+                hud::TouchAction::Panel => {}
+                hud::TouchAction::ToggleDrawer => {
+                    self.compact.toggle_drawer(self.ui.ui);
+                }
+                hud::TouchAction::ToggleRadar => {
+                    self.compact.radar_open = !self.compact.radar_open;
+                }
+                hud::TouchAction::ToggleBoxSelect => {
+                    self.compact.box_select = !self.compact.box_select;
+                }
+                hud::TouchAction::Confirm => {
+                    self.touch_confirm_aim();
+                }
+                hud::TouchAction::Cancel => {
+                    self.compact.box_select = false;
+                    self.compact.more_open = false;
+                    self.compact.group_assign = false;
+                    self.aim = None;
+                    if self.play.tool != Tool::Select {
+                        self.play.tool = Tool::Select;
+                    } else {
+                        self.play.clear_selection();
+                    }
+                }
+                hud::TouchAction::Deploy => self.key(KeyCommand::Deploy),
+                hud::TouchAction::Stop => self.key(KeyCommand::Stop),
+                hud::TouchAction::Guard => self.key(KeyCommand::Guard),
+                hud::TouchAction::Scatter => self.key(KeyCommand::Scatter),
+                hud::TouchAction::SelectType => {
+                    self.type_select_key(true);
+                    self.type_select_key(false);
+                }
+                hud::TouchAction::ToggleMore => {
+                    self.compact.more_open = !self.compact.more_open;
+                    if !self.compact.more_open {
+                        self.compact.group_assign = false;
+                    }
+                }
+                hud::TouchAction::ToggleGroupSet => {
+                    self.compact.group_assign = !self.compact.group_assign;
+                }
+                hud::TouchAction::Group(g) => {
+                    let cmd = if self.compact.group_assign {
+                        self.compact.group_assign = false;
+                        GroupCommand::Make
+                    } else {
+                        GroupCommand::Select
+                    };
+                    self.group_key(usize::from(g), cmd);
+                }
+                hud::TouchAction::OpenChat => {
+                    self.open_chat_requested = true;
+                }
+                hud::TouchAction::WatchOverflow => {}
+            },
+            HudHit::Touch(_) | HudHit::Map | HudHit::Radar | HudHit::Watch(_) => {}
         }
     }
 
@@ -2717,8 +3149,9 @@ impl Session {
             let count = hud::entries(w, local, self.play.shown_tab()).len();
             let next = if forward { n + 1 } else { n.wrapping_sub(1) };
             if next < count && self.targets.rect_of(&HudHit::Cameo(next)).is_none() {
-                let rows = self.layout().rows();
-                self.play.wheel_icons(if forward { -1 } else { 1 }, rows);
+                let l = self.layout();
+                self.play
+                    .wheel_icons_cols(if forward { -1 } else { 1 }, l.rows(), l.cols);
                 self.hud_focus.at = Some(HudHit::Cameo(next));
                 self.hud_focus.shown = true;
                 return;
@@ -3741,8 +4174,12 @@ impl Session {
         let local = self.play.local?;
         let w = &self.play.game.world;
         let es = hud::entries(w, local, self.play.shown_tab());
-        let rows = self.layout().rows();
-        let first = self.play.scroll.min(hud::max_scroll(es.len(), rows)) * 2;
+        let l = self.layout();
+        let first = self
+            .play
+            .scroll
+            .min(hud::max_scroll_cols(es.len(), l.rows(), l.cols))
+            * l.cols;
         Some((first, es))
     }
 
@@ -3798,10 +4235,11 @@ impl Session {
             ),
             Control::Scroll(k) => {
                 let (_, es) = self.shown_icons()?;
+                let l = self.layout();
                 // spec: S-0411 claim 22 (the scroll labels; while both buttons are disabled because all of the tab's icons fit, claim 18, the disabled line)
                 sidebar_tip::with_disabled(
                     self.fixed_label(sidebar_tip::SCROLL_LABELS[k]),
-                    !hud::overflows(es.len(), self.layout().rows()),
+                    !hud::overflows_cols(es.len(), l.rows(), l.cols),
                     &disabled(),
                 )
             }
@@ -3834,9 +4272,8 @@ impl Session {
             _ => return None,
         };
         let (first, _) = self.shown_icons()?;
-        let k = n
-            .checked_sub(first)
-            .filter(|&k| k < self.layout().rows() * 2)?;
+        let l = self.layout();
+        let k = n.checked_sub(first).filter(|&k| k < l.rows() * l.cols)?;
         self.icon_tip(k, now)
     }
 
@@ -4071,9 +4508,18 @@ impl Session {
             d.fill(grid.crop(r), [0, 0, 0, 255]);
         }
         let world_to_screen = |x: i32, y: i32| grid.screen(x - view.origin.0, y - view.origin.1);
+        // Ensure touch placement / superweapon aiming always has a visible
+        // target cell before drawing the preview footprint.
+        if self.compact.touch_ui && self.tool_aims() && self.aim.is_none() {
+            self.aim = Some(self.aim_safe_centre_cell());
+        }
+        if self.play.selection.is_empty() {
+            self.compact.more_open = false;
+            self.compact.group_assign = false;
+        }
         // Placement preview (S-0411 claim 10, S-0406): green where the
-        // building would be placed, red elsewhere; at the keyboard cell
-        // while the keyboard aims.
+        // building would be placed, red elsewhere; at the keyboard or touch
+        // aim cell while aiming.
         let aim = self.aim_cell();
         let at = match aim {
             Some(c) => Some(c),
@@ -4083,7 +4529,7 @@ impl Session {
                 .map(|p| self.under(p).0),
         };
         if let Some(c) = aim {
-            // Our own mark of the keyboard cell (M8 step C3).
+            // Our own mark of the keyboard/touch aim cell (M8 step C3).
             let level = self
                 .play
                 .game
@@ -4094,6 +4540,15 @@ impl Session {
             let (tx, ty) = cell_top(c.x, c.y);
             let (sx, sy) = world_to_screen(tx, ty - TERRAIN_LIFT * level);
             diamond(&mut d, sx, sy, AIM_INK, m);
+            if matches!(self.play.tool, Tool::Superweapon { .. }) {
+                let cy = sy + 15;
+                let ink = colour::ACCENT;
+                if m.contains(Point::new(sx, cy)) {
+                    d.line((sx - 18, cy), (sx + 18, cy), ink);
+                    d.line((sx, cy - 12), (sx, cy + 12), ink);
+                    d.frame(Rect::new(sx - 12, cy - 8, 24, 16).intersect(&m), ink);
+                }
+            }
         }
         if self.route.held
             && let Some(local) = self.play.local
@@ -4341,13 +4796,19 @@ impl Session {
         }
         if let Some(font) = &self.play.status_font {
             // The status lines keep the battlefield's pixels: S-0213 claim
-            // 25 fixes their width budget and places in screen pixels.
-            status_font::draw(&mut d, font, &self.play.messages, m);
+            // 25 fixes their width budget and places in screen pixels. On
+            // compact layouts keep them below the top status bar.
+            let status_m = if self.compact.use_compact(self.ui.ui) {
+                self.ui.rect(self.layout().overlay_map).intersect(&m)
+            } else {
+                m
+            };
+            status_font::draw(&mut d, font, &self.play.messages, status_m);
         }
         // The interface over the battlefield, in logical pixels at the
         // interface scale.
         let mut ui = DrawList::new();
-        let lm = self.layout().map;
+        let lm = self.layout().overlay_map;
         if let Some(f) = &self.play.failed {
             ui.fill(Rect::new(lm.x, lm.bottom() - 16, lm.w, 16), [0, 0, 0, 200]);
             // design: readable text and display scale (lead's request 2026-11-10)
@@ -4383,14 +4844,58 @@ impl Session {
         let pointer = self.pointer;
         let hover = pointer.map(|p| self.ui.to_ui(p));
         let (hud_list, mut targets) = if self.play.watching() {
-            // design: watch mode (lead request 2026-11-02, an extra not in the original): the watch panel in the sidebar's place
+            // design: watch mode (lead request 2026-11-02, an extra not in the original): the watch panel in the sidebar's place (or compact mobile watch overlay on phones)
             let radar = self.radar.is_some().then_some(RADAR_IMAGE);
-            watch::view(&self.watch_model(), self.ui.ui, radar, hover)
+            if self.compact.use_compact(self.ui.ui) {
+                let (hl, ht, wm) = watch::view_compact(
+                    &self.watch_model(),
+                    self.ui.ui,
+                    radar,
+                    hover,
+                    self.compact,
+                    self.watch_scroll,
+                );
+                self.watch_scroll_metrics = wm;
+                self.watch_scroll = wm.clamp(self.watch_scroll);
+                (hl, ht)
+            } else {
+                self.watch_scroll_metrics = glasnost_ui::widget::ScrollMetrics::default();
+                watch::view(&self.watch_model(), self.ui.ui, radar, hover)
+            }
         } else {
+            self.watch_scroll_metrics = glasnost_ui::widget::ScrollMetrics::default();
+            let populated_groups = (1..=4u8).fold(0u8, |mask, g| {
+                if !self.play.group(usize::from(g)).is_empty() {
+                    mask | (1 << (g - 1))
+                } else {
+                    mask
+                }
+            });
+            let active_group = if !self.play.selection.is_empty() {
+                (1..=4u8).find(|&g| {
+                    let grp = self.play.group(usize::from(g));
+                    !grp.is_empty()
+                        && grp.len() == self.play.selection.len()
+                        && grp.iter().all(|id| self.play.selection.contains(id))
+                })
+            } else {
+                None
+            };
             let mut model = self.play.hud_model(&name, &art);
             model.buttons = self.buttons;
             model.scroll_pressed = self.scroll_pressed();
             model.view_box = self.radar_view_box();
+            model.aim_banner = self.aim_banner_info();
+            model.hold_toast = self.hold_toast.clone();
+            model.compact = hud::CompactHud {
+                has_selection: !self.play.selection.is_empty(),
+                tool_active: self.play.tool != Tool::Select,
+                box_select: self.compact.box_select && self.play.tool == Tool::Select,
+                networked: self.network,
+                populated_groups,
+                active_group,
+                ..self.compact
+            };
             hud::view(&model, self.ui.ui, Some(RADAR_IMAGE), hover)
         };
         ui.extend(hud_list);
@@ -4407,7 +4912,14 @@ impl Session {
         if self.paused {
             let speed = self.speed_offered().then(|| self.menu_speed());
             let leaves = self.leave_choices();
-            let (p, t) = hud::pause_view(self.ui.ui, speed, self.network, &leaves, hover);
+            let (p, t) = hud::pause_view_safe(
+                self.ui.ui,
+                self.compact.safe,
+                speed,
+                self.network,
+                &leaves,
+                hover,
+            );
             ui.extend(p);
             self.pause_targets = t;
             self.pause_focus.mark(&mut ui, &self.pause_targets);

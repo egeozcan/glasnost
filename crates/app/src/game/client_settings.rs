@@ -79,6 +79,9 @@ impl Client {
                 };
                 self.settings_changed();
             }
+            SettingsHit::ToggleKeys => {
+                self.settings_show_keys = !self.settings_show_keys;
+            }
             SettingsHit::Back => self.close_settings(),
         }
     }
@@ -126,10 +129,16 @@ impl Client {
             (None, _) => {
                 // Our own keys (M8 step C3): the focus moves through the
                 // values, the bindings and the buttons.
-                if let Some(nav) = self.nav_of(k)
-                    && let Some(hit) = self.settings_focus.nav(&self.settings_targets, nav)
-                {
-                    self.settings_click(hit);
+                if let Some(nav) = self.nav_of(k) {
+                    let hit = self.settings_focus.nav(&self.settings_targets, nav);
+                    self.scroll_focus_into_view(
+                        self.settings_focus
+                            .target(&self.settings_targets)
+                            .and_then(|h| self.settings_targets.rect_of(&h)),
+                    );
+                    if let Some(hit) = hit {
+                        self.settings_click(hit);
+                    }
                 }
             }
         }
@@ -188,10 +197,19 @@ impl Client {
                 .map(|(a, k)| ((*a).to_owned(), (*k).to_owned()))
                 .collect(),
             note: &note,
+            touch_mode: self.touch_seen || glasnost_ui::geom::is_compact(self.ui_size()),
+            show_keys: self.settings_show_keys,
         };
-        let (mut d, t) = glasnost_ui::settings::view(self.ui_size(), &page, hover);
+        let (mut d, t, metrics) = glasnost_ui::settings::view_safe(
+            self.ui_size(),
+            self.effective_safe(),
+            &page,
+            hover,
+            self.screen_scroll,
+        );
         self.settings_focus.mark(&mut d, &t);
         self.settings_targets = t;
+        self.update_scroll_metrics(metrics);
         d
     }
 

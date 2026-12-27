@@ -3,18 +3,26 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <title>Glasnost: renderer demo</title>
   <style>
-    html, body { margin: 0; height: 100%; background: #08080c; color: #c8c8d0;
+    html, body { margin: 0; height: 100%; height: 100dvh; background: #08080c; color: #c8c8d0;
                  font: 13px/1.4 system-ui, sans-serif; overflow: hidden;
                  overscroll-behavior: none; }
     /* Touch and touchpad scrolling (our own design): the page hands every
        touch to the game, with no browser pan, zoom, text selection, callout
        or tap flash (iPad Safari included). */
-    canvas { display: block; width: 100vw; height: 100vh; outline: none;
+    canvas { display: block; width: 100vw; height: 100vh; height: 100dvh; outline: none;
              touch-action: none; user-select: none; -webkit-user-select: none;
              -webkit-touch-callout: none; -webkit-tap-highlight-color: transparent; }
+    /* Off-screen text bridge for mobile virtual keyboards (16px avoids iOS zoom). */
+    #glasnost-text { position: fixed; left: 0; top: 0; width: 1px; height: 1px;
+                     opacity: 0; font-size: 16px; border: 0; padding: 0;
+                     pointer-events: none; }
+    /* Zero-layout probe exposing CSS safe-area insets to the WASM layout. */
+    #glasnost-safe { position: fixed; inset: 0; pointer-events: none; visibility: hidden;
+                     padding: env(safe-area-inset-top, 0px) env(safe-area-inset-right, 0px)
+                              env(safe-area-inset-bottom, 0px) env(safe-area-inset-left, 0px); }
     #status { position: fixed; left: 12px; top: 10px; pointer-events: none; }
     #status b { color: #fff; }
     footer { position: fixed; left: 12px; right: 12px; bottom: 8px; font-size: 11px; opacity: .6; }
@@ -24,6 +32,10 @@
   <div id="status">Loading…</div>
   <!-- Folder picker for the asset viewer (?mode=viewer) and the game (?mode=game); their buttons click this. -->
   <input type="file" id="glasnost-folder" webkitdirectory multiple hidden>
+  <!-- Mobile virtual keyboard bridge for canvas text fields (multiplayer, map search, chat). -->
+  <input id="glasnost-text" type="text" inputmode="text" enterkeyhint="done" autocomplete="off"
+         autocorrect="off" autocapitalize="off" spellcheck="false" aria-hidden="true" tabindex="-1">
+  <div id="glasnost-safe" aria-hidden="true"></div>
   <footer>
     Glasnost M0 renderer demo: palette-indexed quad, procedural texture.
     Space switches the palette row. <code>?backend=webgl2</code> or

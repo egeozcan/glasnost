@@ -58,10 +58,15 @@ impl Captions {
     /// pixels), above the chat's place at its bottom left.
     pub fn draw(&self, d: &mut DrawList, map: Rect) {
         let n = self.shown.len() as i32;
+        let bottom = if map.h < 320 {
+            (map.bottom() - 44).max(map.y + n * 18 + 4)
+        } else {
+            map.bottom() - 230
+        };
         for (i, (text, _)) in self.shown.iter().enumerate() {
-            let t = font::fit(text, map.w - 40);
+            let t = font::fit(text, (map.w - 24).max(40));
             let w = font::text_width(&t) + 16;
-            let y = map.bottom() - 230 - (n - i as i32) * 18;
+            let y = (bottom - (n - i as i32) * 18).max(map.y + 4);
             let r = Rect::new(map.x + (map.w - w) / 2, y, w, 16);
             d.fill(r, [0, 0, 0, 190]);
             // design: readable text and display scale (lead's request 2026-11-10)

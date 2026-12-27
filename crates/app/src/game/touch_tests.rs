@@ -412,3 +412,54 @@ fn mouse_events_are_quiet_around_touches() {
     assert!(t.mouse_quiet(2000 + MOUSE_QUIET_MS - 1));
     assert!(!t.mouse_quiet(2000 + MOUSE_QUIET_MS));
 }
+
+/// Spreading or squeezing two fingers past [`PINCH_STEP_PX`] emits
+/// [`Gesture::Pinch`] anchored at their midpoint and spoils any two-finger tap.
+#[test]
+fn a_two_finger_spread_or_squeeze_emits_pinch() {
+    let mut t = Touches::new();
+    ev(&mut t, Phase::Start, 1, at(100, 100), 0, Region::Map);
+    ev(&mut t, Phase::Start, 2, at(200, 100), 10, Region::Map);
+    // Spread by 40 px (>= PINCH_STEP_PX = 28): zoom in (+1) at midpoint.
+    assert_eq!(
+        ev(&mut t, Phase::Move, 2, at(240, 100), 30, Region::Map),
+        Some(Gesture::Pinch(1, at(170, 100)))
+    );
+    // Squeeze back by 40 px: zoom out (-1) at midpoint.
+    assert_eq!(
+        ev(&mut t, Phase::Move, 2, at(200, 100), 50, Region::Map),
+        Some(Gesture::Pinch(-1, at(150, 100)))
+    );
+    // Lifting both does not emit a spurious right-click tap.
+    assert_eq!(
+        ev(&mut t, Phase::End, 1, at(100, 100), 60, Region::Map),
+        None
+    );
+    assert_eq!(
+        ev(&mut t, Phase::End, 2, at(200, 100), 70, Region::Map),
+        None
+    );
+}
+
+/// A fast drag on [`Region::Scroll`] produces fling velocity on release,
+/// whereas pausing before lifting produces none.
+#[test]
+fn scroll_region_emits_fling_velocity_on_fast_release() {
+    let mut t = Touches::new();
+    ev(&mut t, Phase::Start, 1, at(180, 400), 0, Region::Scroll);
+    ev(&mut t, Phase::Move, 1, at(180, 360), 20, Region::Scroll);
+    ev(&mut t, Phase::Move, 1, at(180, 310), 40, Region::Scroll);
+    ev(&mut t, Phase::End, 1, at(180, 310), 55, Region::Scroll);
+    let vel = t.take_fling_velocity().expect("fast swipe emits fling");
+    assert!(
+        vel > 200.0,
+        "expected positive downward scroll vel, got {vel}"
+    );
+    assert_eq!(t.take_fling_velocity(), None, "consumed once");
+
+    // Pausing > 100 ms before lifting suppresses fling.
+    ev(&mut t, Phase::Start, 2, at(180, 400), 200, Region::Scroll);
+    ev(&mut t, Phase::Move, 2, at(180, 320), 230, Region::Scroll);
+    ev(&mut t, Phase::End, 2, at(180, 320), 500, Region::Scroll);
+    assert_eq!(t.take_fling_velocity(), None);
+}
