@@ -197,6 +197,7 @@ impl TargetReach {
                 // Match release arithmetic even at the coordinate limits.
                 // spec: S-0204 claim 4 (building reference point)
                 m.x = m.x.wrapping_add(128 * (o.foundation.0 - 1));
+                // spec: S-0204 claim 4 (building reference point, y axis)
                 m.y = m.y.wrapping_add(128 * (o.foundation.1 - 1));
                 // spec: S-0307 claim 9 and Constants (β = 64 (W + H) for a building target)
                 (64 * (fw + fh)).max(0)
