@@ -345,9 +345,9 @@ impl Viewport {
         }
     }
 
-    /// The backing store can change before or after the ratio. Replay the
-    /// event at the current ratio, preserving ordinary fractional DPR input
-    /// exactly when the rounded extent already matches that axis.
+    /// The backing store can change before or after the ratio. Preserve
+    /// ordinary fractional DPR input exactly when the rounded extent
+    /// already matches that axis.
     fn window_point(&self, event: PointerEvent) -> (f64, f64) {
         #[cfg(any(target_arch = "wasm32", test))]
         if let (Some(web), Some(dpr)) = (&self.web, event.dpr) {
@@ -356,21 +356,21 @@ impl Viewport {
                 if pixels == 0 || span <= 0.0 || dpr <= 0.0 {
                     return v;
                 }
-                let v = if dpr == web.dpr {
-                    v
-                } else {
-                    // Division can put an integer CSS position just below
-                    // its pixel. Restore it only if it reproduces the exact
-                    // input at the old ratio, leaving subpixel input alone.
-                    let pos = v / dpr;
-                    let whole = pos.round();
-                    let pos = if whole * dpr == v { whole } else { pos };
+                let matches = span.round() == f64::from(pixels);
+                if matches && dpr == web.dpr {
+                    return v;
+                }
+                // Division can put an integer CSS position just below its
+                // pixel. Restore it only if it reproduces the exact input.
+                let pos = v / dpr;
+                let whole = pos.round();
+                let pos = if whole * dpr == v { whole } else { pos };
+                if matches {
                     pos * web.dpr
-                };
-                if span.round() != f64::from(pixels) {
-                    v * f64::from(pixels) / span
                 } else {
-                    v
+                    // Project CSS straight onto the retained backing. Going
+                    // through the current DPR twice can lose an edge pixel.
+                    project_axis(pos, css as u32, pixels)
                 }
             };
             return (
@@ -2649,21 +2649,24 @@ fn reconfigured_size(_configured: (u32, u32), inner: (u32, u32), max: u32) -> (u
     surface_size(inner, max)
 }
 
+/// Scale one axis only when its extent actually changes, preserving
+/// subpixel offsets exactly across equal extents.
+fn project_axis(v: f64, from: u32, to: u32) -> f64 {
+    if from == 0 || from == to {
+        v
+    } else {
+        v * f64::from(to) / f64::from(from)
+    }
+}
+
 /// A host position `p` in the window's physical pixels, as a position on
 /// a surface of `surface` pixels for a window of `window` (#150): scaled
 /// on each axis where the device limit made the surface smaller than the
 /// window, unchanged where they agree.
 fn surface_point(p: (f64, f64), window: (u32, u32), surface: (u32, u32)) -> (f64, f64) {
-    let axis = |v: f64, window: u32, surface: u32| {
-        if window == 0 || window == surface {
-            v
-        } else {
-            v * f64::from(surface) / f64::from(window)
-        }
-    };
     (
-        axis(p.0, window.0, surface.0),
-        axis(p.1, window.1, surface.1),
+        project_axis(p.0, window.0, surface.0),
+        project_axis(p.1, window.1, surface.1),
     )
 }
 
@@ -3113,6 +3116,47 @@ mod tests {
         }
     }
 
+    /// design: Game folder still starts at x = 560 when the browser
+    /// changes DPR before replacing the 1300 × 800 backing store.
+    #[test]
+    fn fractional_zoom_hits_the_button_edge_on_the_retained_backing() {
+        let layout = |dpr| WebViewport {
+            css_size: (1300, 800),
+            ..web(dpr)
+        };
+        for (x, hit) in [(560.0, true), (560.0_f64.next_down(), false)] {
+            let mut client = Client::new();
+            client.set_window((1300, 800), 1.0);
+            let mut pointer = Viewport {
+                window_size: (1300, 800),
+                web: Some(layout(1.0)),
+                ..Default::default()
+            };
+            pointer.moved(&mut client, (x, 436.0));
+            pointer.sync_web(&mut client, &GameOptions::default(), layout(1.1));
+            let _ = client.frame();
+
+            let raw = (x * 1.1, 436.0 * 1.1);
+            let expected = Point::new(x.floor() as i32, 436);
+            for fresh in [false, true] {
+                if fresh {
+                    pointer.moved(&mut client, raw);
+                }
+                for state in [ElementState::Pressed, ElementState::Released] {
+                    pointer.button(&mut client, Button::Left, state, Modifiers::default());
+                }
+                assert_eq!(std::mem::take(&mut client.pick_install), hit);
+                assert_eq!(pointer.hover, Some(expected));
+            }
+            let tap = pointer.touch(&client, raw);
+            for phase in [touch::Phase::Start, touch::Phase::End] {
+                client.touch(phase, 1, tap, 100, Modifiers::default());
+            }
+            assert_eq!(client.pick_install, hit);
+            assert_eq!(tap, expected);
+        }
+    }
+
     /// spec: S-0214 claim 34 (c), (f). Replaying a captured release after
     /// zoom preserves both an outside pixel and a genuine subpixel offset.
     #[test]
@@ -3128,8 +3172,12 @@ mod tests {
         pointer.moved(&mut client, raw);
         pointer.left(&mut client);
         assert_eq!(pointer.window_point(pointer.mouse), raw);
+        // The backing store can change before the ratio does. Even at
+        // this intermediate size the captured release stays at x = -63.
         pointer.window_size = (1280, 800);
-        client.set_window((1280, 800), 1.0);
+        client.set_window((1280, 800), 1.1);
+        assert_eq!(pointer.position(&client), Point::new(-63, 480));
+        assert_eq!(pointer.hover, None);
         pointer.sync_web(&mut client, &GameOptions::default(), web(1.0));
         assert_eq!(pointer.position(&client), Point::new(-63, 480));
         assert_eq!(pointer.window_point(pointer.mouse).1, 480.0_f64.next_up());
