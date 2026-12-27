@@ -110,30 +110,36 @@ fn search(w: &mut World, id: ObjectId, r_prime: i32) {
 // spec: S-0307 claim 25 (non-walking locomotors: destination only, no movement point, no reservation, no extra draw)
 fn shortcut(w: &mut World, id: ObjectId, p: Pos, c: glasnost_map::CellXY) {
     use crate::world::Layer;
-    let Some(o) = w.obj(id).cloned() else { return };
+    let Some((pos, layer, owner, walk_target)) = w
+        .obj(id)
+        .map(|o| (o.pos, o.layer, o.owner, o.walk.as_ref().map(|s| s.target)))
+    else {
+        return;
+    };
     if let Some(ob) = w.obj_mut(id) {
         // spec: S-0307 claim 22 (b) and S-0208 claim 21 (the destination becomes the cell of the target's reference point; the target is kept)
         ob.dest = Some(Target::Cell(c));
         // spec: S-0208 claim 21 (it walks to its walking target without an intervening path step into a neighbouring cell)
-        if o.walk.is_some() {
+        if walk_target.is_some() {
             ob.path.steps.clear();
         }
     }
-    let Some(walk) = o.walk.as_ref() else { return };
+    let Some(old_target) = walk_target else {
+        return;
+    };
     let q = w.rules().quirks;
     let oq = crate::objects::occ_quirks(w);
-    let own = o.pos.cell();
+    let own = pos.cell();
     // spec: S-0208 claim 21 (for the second choice the old reservation is released, so its own entry does not count as taken) and S-0209 claim 1
-    if let Some(old) = walk.target {
-        w.cells.clear_infantry(old.cell(), o.layer, id, oq);
+    if let Some(old) = old_target {
+        w.cells.clear_infantry(old.cell(), layer, id, oq);
     }
-    w.cells.clear_infantry(own, o.layer, id, oq);
+    w.cells.clear_infantry(own, layer, id, oq);
     if let Some(s) = w.obj_mut(id).and_then(|ob| ob.walk.as_mut()) {
         s.target = None;
     }
     // spec: S-0208 claim 21 (deck occupancy and the deck standing height when the cell carries a high bridge and the height exceeds the surface height at P by more than 312, strict; ground occupancy otherwise)
-    let deck =
-        w.high_bridge(own) && o.pos.z > w.surface_at(p.x, p.y).wrapping_add(DECK_CHOICE_ABOVE);
+    let deck = w.high_bridge(own) && pos.z > w.surface_at(p.x, p.y).wrapping_add(DECK_CHOICE_ABOVE);
     let layer = if deck { Layer::Deck } else { Layer::Ground };
     // spec: S-0208 claims 3, 4 and 21 (the walking target chosen again with P as the desired point)
     let class = crate::walk::position_class(p.x.rem_euclid(256), p.y.rem_euclid(256), true); // spec: S-0204 claim 2 (the position within the cell)
@@ -148,7 +154,7 @@ fn shortcut(w: &mut World, id: ObjectId, p: Pos, c: glasnost_map::CellXY) {
     let z = w.surface_at(x, y) + if deck { 416 } else { 0 };
     // spec: S-0208 claims 3 and 21 (the chosen walking target is reserved)
     let mark = crate::walk::position_class(u, v, q.top_position_counts_as_centre);
-    if let Some(h) = o.owner {
+    if let Some(h) = owner {
         w.cells.mark_infantry(own, layer, mark, id, h);
     }
     if let Some(s) = w.obj_mut(id).and_then(|ob| ob.walk.as_mut()) {
@@ -251,13 +257,26 @@ fn r_prime(w: &World, id: ObjectId, t: Target, f2: bool) -> i32 {
 
 /// The approach step (S-0215 claim 37) of an infantry unit or vehicle.
 pub fn step(w: &mut World, id: ObjectId) {
-    let Some(o) = w.obj(id).cloned() else { return };
+    let Some(o) = w.obj(id) else { return };
+    let (kind, type_index, target, owner, dest, seen) = (
+        o.kind,
+        o.type_index,
+        o.target,
+        o.owner,
+        o.dest,
+        o.beh.seen(),
+    );
+    let deployed = kind == Kind::Infantry
+        && o.infantry
+            .as_ref()
+            .and_then(|s| s.seq)
+            .is_some_and(Seq::is_deploy);
     // spec: S-0215 claim 37 (g) (buildings and aircraft never take the approach step)
-    if !matches!(o.kind, Kind::Infantry | Kind::Vehicle) {
+    if !matches!(kind, Kind::Infantry | Kind::Vehicle) {
         return;
     }
     // spec: S-0215 claim 37 (c) (no target: nothing)
-    let Some(t) = o.target else { return };
+    let Some(t) = target else { return };
     // spec: S-0215 claim 37 (c) (revision 88: a seized unit whose target is its own lifter takes the step as for any target; a destination it gives has no effect, S-0607 claim 9)
     // spec: S-0215 claim 37 (h) and S-0210 claim 11 (before the other parts: a crushing approach takes the target object itself as destination, and nothing else of the step happens)
     if crushing_approach(w, id) {
@@ -279,14 +298,9 @@ pub fn step(w: &mut World, id: ObjectId) {
     if crate::lift::gripped_unit(w, id).is_some_and(|g| t == Target::Object(g)) {
         return;
     }
-    let human = o.owner.is_some_and(|h| w.houses[usize::from(h.0)].human);
+    let human = owner.is_some_and(|h| w.houses[usize::from(h.0)].human);
     let rules = w.rules_arc();
-    let u = rules.unit(o.kind, o.type_index);
-    let deployed = o.kind == Kind::Infantry
-        && o.infantry
-            .as_ref()
-            .and_then(|s| s.seq)
-            .is_some_and(Seq::is_deploy);
+    let u = rules.unit(kind, type_index);
     if deployed {
         // spec: S-0215 claim 37 (g) (a deployed infantry unit takes no approach step; original only: one of a computer-controlled owner whose type fires when deployed undeploys when its target is out of range)
         if !human && u.is_some_and(|u| u.raw.deploy_fire.unwrap_or(false)) && !in_range(w, id, t) {
@@ -301,7 +315,7 @@ pub fn step(w: &mut World, id: ObjectId) {
             && !crate::structures::bunker::bunkered(w, id)
             && !draining(w, id);
         // spec: S-0215 claim 37 (d) (the keep-or-drop table by current behaviour, may approach and owner)
-        let keep = match o.beh.seen() {
+        let keep = match seen {
             Some(Behaviour::Sticky) => false,
             Some(Behaviour::Attack) => true,
             Some(Behaviour::AreaGuard) => may || human,
@@ -320,11 +334,11 @@ pub fn step(w: &mut World, id: ObjectId) {
         }
     }
     // spec: S-0215 claim 37 (f2) (a vehicle whose type deploys to fire, on a cell where its deploy test fails)
-    let f2 = o.kind == Kind::Vehicle
+    let f2 = kind == Kind::Vehicle
         && u.is_some_and(|u| u.vehicle.deploy_to_fire)
         && deploy_to_fire_refused(w, id);
     let in_air = crate::combat::weapon::in_air(w, id);
-    if let Some(d) = o.dest {
+    if let Some(d) = dest {
         // spec: S-0215 claim 37 (e) (the can-recalculate property: engine default yes, no key named)
         let can_recalculate = true;
         let mut cleared = false;

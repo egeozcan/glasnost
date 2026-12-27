@@ -6,7 +6,7 @@ use glasnost_map::CellXY;
 use super::{Cover, centre_cell, type_radius};
 use crate::combat::veterancy::type_combat;
 use crate::rules::Kind;
-use crate::world::{HouseId, ObjectId, World};
+use crate::world::{HouseId, Layer, ObjectId, World};
 
 /// Which per-house count a change goes to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -15,6 +15,26 @@ pub enum Coverage {
     Sensors,
     /// Disguise-detector coverage (claim 40).
     Detectors,
+}
+
+/// A repeatable, row-ordered sensor disc clamped to the coordinate square.
+/// The iterator owns the bounds so neither pass needs to borrow the cells.
+fn disc(
+    cells: &crate::cells::Cells,
+    centre: CellXY,
+    r: i32,
+) -> impl Iterator<Item = CellXY> + Clone + use<> {
+    let r = i64::from(r.max(0));
+    let side = i64::from(cells.footprint().coordinate_side());
+    let (cx, cy) = (i64::from(centre.x), i64::from(centre.y));
+    // spec: S-0516 Terms (−R ≤ dx, dy < R, dx² + dy² < R²), S-0009 claim 2 (coordinate square)
+    let dxs = (-r).max(-cx)..r.min(side - cx);
+    let dys = (-r).max(-cy)..r.min(side - cy);
+    dys.flat_map(move |dy| {
+        dxs.clone()
+            .filter(move |&dx| dx * dx + dy * dy < r * r)
+            .map(move |dx| CellXY::new((cx + dx) as i32, (cy + dy) as i32))
+    })
 }
 
 /// Adds `delta` to house `h`'s counts over the disc of radius `r` around
@@ -31,18 +51,20 @@ pub fn change(
     delta: i32,
     floor: bool,
 ) {
-    let mut cells = Vec::new();
-    for c in disc_on_map(w, centre, r) {
-        let map = match which {
-            Coverage::Sensors => &mut w.cloak.sensors,
-            Coverage::Detectors => &mut w.cloak.detectors,
-        };
+    let disc = disc(&w.cells, centre, r);
+    let map = match which {
+        Coverage::Sensors => &mut w.cloak.sensors,
+        Coverage::Detectors => &mut w.cloak.detectors,
+    };
+    let mut reevaluate = false;
+    for c in disc.clone() {
+        let Some(ci) = w.cells.idx(c) else { continue };
         let now = map.get(&(h.0, c)).copied().unwrap_or(0);
         let v = if floor && delta < 0 && now <= 0 {
-            // spec: S-0516 claim 22 and scenario CS18 part B (a mobile sensor's removal never takes a count below 0: counts lose one only where positive, so a count at or below 0 is left as it is, never raised)
+            // spec: S-0516 claim 22 and CS18 part B (a count at or below 0 is left unchanged)
             now
         } else if floor {
-            // spec: S-0516 claim 22 (a mobile sensor's removal never takes a count below 0)
+            // spec: S-0516 claim 22 (mobile sensor removal never takes a count below 0)
             now.saturating_add(delta).max(0)
         } else {
             now.saturating_add(delta)
@@ -52,47 +74,35 @@ pub fn change(
         } else {
             map.insert((h.0, c), v);
         }
-        cells.push(c);
+        reevaluate |= which == Coverage::Sensors && !w.cells.lists[ci][0].is_empty();
     }
-    if which == Coverage::Sensors {
-        for c in cells {
-            // spec: S-0516 claim 21 (each vehicle, infantry unit and aircraft of the cell's ground layer is re-evaluated)
-            super::machine::reevaluate_cell(w, c, true);
+    if !reevaluate {
+        return;
+    }
+    // spec: S-0516 claim 21 (ground-layer mobile objects only). Finish all
+    // counts before taking each cell's snapshot, as in machine::reevaluate_cell.
+    let mut inline = [ObjectId(0); 8]; // nocite: inline snapshot capacity, not a limit
+    let mut overflow = Vec::new();
+    for c in disc {
+        let ids = w.cells.list(c, Layer::Ground);
+        if ids.is_empty() {
+            continue;
         }
-    }
-}
-
-/// The map's cells of the sensor disc of radius `r` around `centre`, in
-/// the order of [`super::sensor_disc`] (rows of dy, each in increasing dx). Only
-/// the part of the disc's square that holds legal cells is walked, so a
-/// huge radius costs no more than the map (#170).
-fn disc_on_map(w: &World, centre: CellXY, r: i32) -> Vec<CellXY> {
-    let mut out = Vec::new();
-    if r <= 0 {
-        return out;
-    }
-    let r = i64::from(r);
-    let r2 = r * r;
-    let side = i64::from(w.cells.footprint().coordinate_side());
-    let (cx, cy) = (i64::from(centre.x), i64::from(centre.y));
-    // spec: S-0516 Terms (sensor disc: −R ≤ dx ≤ R − 1, −R ≤ dy ≤ R − 1, dx² + dy² < R²); only cells inside the coordinate square 0 … side − 1 can be on the map (S-0009 claim 2)
-    let (dx0, dx1) = ((-r).max(-cx), (r - 1).min(side - 1 - cx));
-    let (dy0, dy1) = ((-r).max(-cy), (r - 1).min(side - 1 - cy));
-    for dy in dy0..=dy1 {
-        for dx in dx0..=dx1 {
-            if dx * dx + dy * dy >= r2 {
-                continue;
-            }
-            let (Ok(x), Ok(y)) = (i32::try_from(cx + dx), i32::try_from(cy + dy)) else {
-                continue;
-            };
-            let c = CellXY::new(x, y);
-            if w.cells.idx(c).is_some() {
-                out.push(c);
+        let snapshot = if ids.len() <= inline.len() {
+            let buf = &mut inline[..ids.len()];
+            buf.copy_from_slice(ids);
+            &*buf
+        } else {
+            overflow.clear();
+            overflow.extend_from_slice(ids);
+            overflow.as_slice()
+        };
+        for &id in snapshot {
+            if w.obj(id).is_some_and(|o| o.kind.is_mobile()) {
+                super::machine::reevaluate(w, id);
             }
         }
     }
-    out
 }
 
 /// A mobile object's sensors-sight *R* (claim 22).
@@ -367,4 +377,66 @@ pub fn building_owner_changed(w: &mut World, id: ObjectId) {
     // spec: S-0516 Edge cases (sensor_building_activation_once off: coverage moves to the new owner on capture)
     deactivate(w, id);
     building_turn(w, id);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cloak::{CloakState, machine::CloakEvent, sensor_disc};
+    use crate::combat::effects::Effect;
+    use crate::testkit;
+
+    // spec: S-0516 Terms (strict disc boundary), S-0009 claim 2 (clipping to legal cells)
+    #[test]
+    fn bounded_disc_matches_the_ordered_displacements_at_map_edges() {
+        let w = testkit::game_with(&testkit::ruleset(), 16, 5);
+        for centre in [CellXY::new(0, 16), CellXY::new(16, 16), CellXY::new(29, 17)] {
+            for r in [-1, 0, 1, 5, 20] {
+                let legal = |&c: &CellXY| w.cells.idx(c).is_some();
+                let expected = sensor_disc(r)
+                    .into_iter()
+                    .map(|(x, y)| CellXY::new(centre.x + x, centre.y + y))
+                    .filter(legal)
+                    .collect::<Vec<_>>();
+                let actual = disc(&w.cells, centre, r).filter(legal);
+                assert_eq!(actual.clone().collect::<Vec<_>>(), expected);
+                assert_eq!(actual.collect::<Vec<_>>(), expected);
+            }
+        }
+    }
+
+    // spec: S-0516 claims 6, 21 and 22 (each mobile ground listing in order, even at the count floor)
+    #[test]
+    fn sensor_reevaluation_keeps_order_across_crowded_and_sparse_cells() {
+        let mut w = testkit::game_with(&testkit::combat_ruleset(), 16, 5);
+        let c = CellXY::new(16, 16);
+        let next = CellXY::new(17, 16);
+        let b = testkit::spawn(&mut w, Kind::Building, "TOWER", 1, next, 0);
+        w.obj_mut(b).unwrap().cloak.state = CloakState::Cloaked;
+        let mut ids = Vec::new();
+        for _ in 0..10 {
+            let id = testkit::spawn(&mut w, Kind::Infantry, "WALKER", 1, c, 0);
+            w.obj_mut(id).unwrap().cloak.state = CloakState::Cloaked;
+            ids.push(id);
+        }
+        ids.reverse();
+        let last = testkit::spawn(&mut w, Kind::Infantry, "WALKER", 1, next, 0);
+        w.obj_mut(last).unwrap().cloak.state = CloakState::Cloaked;
+        ids.push(last);
+        w.effects.clear();
+        change(&mut w, Coverage::Sensors, HouseId(0), c, 2, -1, true);
+        let got: Vec<_> = w
+            .effects
+            .iter()
+            .filter_map(|e| match e {
+                Effect::Cloak {
+                    id,
+                    event: CloakEvent::Reevaluated,
+                } => Some(*id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(got, ids);
+        assert!(w.cloak.sensors.is_empty());
+    }
 }

@@ -31,8 +31,87 @@ const FOOT_STRIDE: u32 = 10;
 const HOVER_STRIDE: u32 = 28;
 // spec: S-0207 table T1 (three intervals between samples, as above)
 const STRIDE: usize = 3;
+// design: C7-P7. An ordinary track stays within one cell of its first
+// step. Another track can reach two cells from its current cell.
+// spec: S-0207 claim 7 and tables T1, T2 (one or two steps)
+const REACH: i32 = 3;
+// nocite: stack capacity for materialized clearance samples (heading at FOOT_STRIDE produces at most 53 points)
+const SAMPLE_CAP: usize = 53;
 
 type XY = (i32, i32);
+type Bounds = (i32, i32, i32, i32);
+
+fn include(b: Bounds, (x, y): XY) -> Bounds {
+    (b.0.min(x), b.1.max(x), b.2.min(y), b.3.max(y))
+}
+
+/// Materialize samples once, retaining the exact sequence and extrema
+/// even if an unusual track exceeds the inline capacity.
+fn collect_samples<'a>(
+    mut iter: impl Iterator<Item = XY>,
+    buf: &'a mut [XY; SAMPLE_CAP],
+    heap: &'a mut Vec<XY>,
+) -> Option<(&'a [XY], Bounds)> {
+    let (x, y) = iter.next()?;
+    let mut bounds = (x, x, y, y);
+    buf[0] = (x, y);
+    let mut len = 1;
+    heap.clear();
+    for pt in iter {
+        bounds = include(bounds, pt);
+        if len < SAMPLE_CAP {
+            buf[len] = pt;
+            len += 1;
+        } else {
+            if heap.is_empty() {
+                heap.reserve(SAMPLE_CAP + 1);
+                heap.extend_from_slice(buf);
+            }
+            heap.push(pt);
+        }
+    }
+    let points = if heap.is_empty() {
+        &buf[..len]
+    } else {
+        heap.as_slice()
+    };
+    Some((points, bounds))
+}
+
+fn line_aabb(a: Pos, b: Pos) -> Bounds {
+    (a.x.min(b.x), a.x.max(b.x), a.y.min(b.y), a.y.max(b.y))
+}
+
+/// A conservative box for the remaining track, including any progress
+/// between points. If an offset cannot be represented, leave the original
+/// sample iterator to determine which offsets are actually needed.
+fn track_aabb(start: Pos, points: &Points, next: usize, target: XY) -> Option<Bounds> {
+    let mut bounds = include((start.x, start.x, start.y, start.y), target);
+    let mut add = |i| {
+        let (x, y, _) = points.get(i);
+        bounds = include(bounds, (target.0.checked_add(x)?, target.1.checked_add(y)?));
+        Some(())
+    };
+    if next < points.len() {
+        add(next)?;
+    }
+    // spec: S-0207 T1 and T2 (each axis is monotone except the bow of E,
+    // whose extremum is at the midpoint, also after rotation or reflection).
+    // S-0417 T1 and S-0606 T1 and T2 are monotone on both axes.
+    let middle = points.len() / 2;
+    if next < middle {
+        add(middle)?;
+    }
+    Some(bounds)
+}
+
+fn aabb_disjoint(a: Bounds, b: Bounds, gap: u32) -> bool {
+    let gap = i64::from(gap);
+    i64::from(b.1) + gap <= i64::from(a.0)
+        || i64::from(a.1) + gap <= i64::from(b.0)
+        || i64::from(b.3) + gap <= i64::from(a.2)
+        || i64::from(a.3) + gap <= i64::from(b.2)
+}
 
 /// The start, sampled track points and exact end. An in-flight track starts
 /// at the current position, including any progress between table points.
@@ -216,29 +295,148 @@ fn corner_blocked(w: &World, o: &Object, a: CellXY, b: CellXY, layer: Layer) -> 
 
 /// A pre-existing stack or a hover stopped off centre must be able to
 /// separate. While inside the allowance the move can only open the gap.
-fn separates(proposed: impl Iterator<Item = XY>, pos: Pos, gap: u32) -> bool {
+fn separates(proposed: &[XY], pos: Pos, gap: u32) -> bool {
     // design: C7-P7, S-0009 claim 46 and S-0503 claims 6 and 7.
     // Cap the squared distance at the clearance radius, so a return
     // into the footprint later in the same step also fails the test.
-    let mut distances = proposed.map(|(x, y)| {
+    let Some((&first, rest)) = proposed.split_first() else {
+        return false;
+    };
+    let dist2 = |(x, y): XY| {
         let dx = x.abs_diff(pos.x).min(gap);
         let dy = y.abs_diff(pos.y).min(gap);
         (dx * dx + dy * dy).min(gap * gap)
-    });
-    let Some(start) = distances.next() else {
-        return false;
     };
+    let start = dist2(first);
     if start == gap * gap {
         return false;
     }
     let mut last = start;
-    for next in distances {
+    for &pt in rest {
+        let next = dist2(pt);
         if next < last {
             return false;
         }
         last = next;
     }
     last > start
+}
+
+/// Whether peer `b` blocks the materialized trajectory `proposed` (with
+/// bounding box `bounds`) of mover `o`.
+fn peer_blocks(
+    o: &Object,
+    walking: bool,
+    own: u32,
+    proposed: &[XY],
+    bounds: Bounds,
+    b: &Object,
+) -> bool {
+    let foot = b.kind == Kind::Infantry;
+    let gap = own + if foot { WALKER } else { VEHICLE };
+    let gap2 = gap * gap;
+    let near = |(bx, by): XY| {
+        if bx.abs_diff(bx.clamp(bounds.0, bounds.1)) >= gap
+            || by.abs_diff(by.clamp(bounds.2, bounds.3)) >= gap
+        {
+            return false;
+        }
+        proposed.iter().any(|&(ax, ay)| {
+            let dx = ax.abs_diff(bx);
+            let dy = ay.abs_diff(by);
+            dx < gap && dy < gap && dx * dx + dy * dy < gap2
+        })
+    };
+    if let Some(tr) = b.drive.as_ref().and_then(|state| state.track.as_ref()) {
+        let points = tr.view();
+        let next = tr.next as usize;
+        !track_aabb(b.pos, &points, next, tr.target)
+            .is_some_and(|peer| aabb_disjoint(bounds, peer, gap))
+            && samples(b.pos, &points, next, tr.target).any(near)
+    } else if let Some(point) = b.hover.as_ref().and_then(|h| h.point) {
+        !aabb_disjoint(bounds, line_aabb(b.pos, point), gap)
+            && heading(b.pos, point, HOVER_STRIDE).any(near)
+    } else if let Some(point) = b.walk.as_ref().and_then(|s| s.target) {
+        !aabb_disjoint(bounds, line_aabb(b.pos, point), gap)
+            && heading(b.pos, point, FOOT_STRIDE).any(near)
+    } else {
+        (b.walk.is_some()
+            || b.hover.is_some()
+            || ((walking || o.hover.is_some()) && b.drive.is_some()))
+            && near((b.pos.x, b.pos.y))
+            && !separates(proposed, b.pos, gap)
+    }
+}
+
+/// Eligible neighbours in row, cell and listing order. Both one-off
+/// checks and repeated walker checks stop at the first blocker.
+fn peers<'a>(
+    w: &'a World,
+    o: &'a Object,
+    first: CellXY,
+) -> impl Iterator<Item = &'a Object> + Clone + 'a {
+    let crusher = o.kind != Kind::Infantry && occupancy::is_crusher(w, o.id);
+    let enter_target = match (o.beh.seen(), o.dest) {
+        (Some(Behaviour::Enter), Some(Target::Object(target))) => Some(target),
+        _ => None,
+    };
+    let side = i32::from(w.cells.footprint().coordinate_side());
+    let xs = (first.x - REACH).max(0)..=(first.x + REACH).min(side - 1);
+    let ys = (first.y - REACH).max(0)..=(first.y + REACH).min(side - 1);
+    ys.flat_map(move |y| xs.clone().map(move |x| CellXY::new(x, y)))
+        .flat_map(move |c| w.cells.list(c, o.layer))
+        .filter_map(move |&peer| {
+            if peer == o.id || enter_target == Some(peer) {
+                return None;
+            }
+            let b = w.obj(peer)?;
+            // spec: S-0209 claim 5 (VP17 and VP25), S-0210 claims 1 and 2
+            (matches!(b.kind, Kind::Vehicle | Kind::Infantry)
+                && !(crusher && occupancy::crushable_by(w, o.id, peer)))
+            .then_some(b)
+        })
+}
+
+/// Repeated foot paths to one cell. Cache the first peers inline. Probe
+/// the rest in listing order and only store them if a second path needs
+/// them, so even a clear first path through a crowd needs no peer buffer.
+pub(crate) fn walk_blockers<'a>(
+    w: &'a World,
+    o: &'a Object,
+    cell: CellXY,
+) -> impl FnMut(Pos, Pos) -> Option<ObjectId> + 'a {
+    let mut cached = [None; 8]; // nocite: inline peer capacity, not a limit
+    let mut overflow = Vec::new();
+    let mut rest = peers(w, o, cell).fuse();
+    let mut probed = false;
+    move |start, target| {
+        let mut slots = cached.iter_mut();
+        let mut probe = None;
+        let mut tail = 0;
+        let replay = std::iter::from_fn(|| {
+            if let Some(slot) = slots.next() {
+                if slot.is_none() {
+                    *slot = rest.next();
+                }
+                return *slot;
+            }
+            if !probed {
+                // Leave rest at the first peer beyond the inline prefix.
+                probe = Some(rest.clone());
+                probed = true;
+            }
+            if let Some(cursor) = &mut probe {
+                return cursor.next();
+            }
+            if tail == overflow.len() {
+                overflow.push(rest.next()?);
+            }
+            let peer = overflow[tail];
+            tail += 1;
+            Some(peer)
+        });
+        first_blocker(o, heading(start, target, FOOT_STRIDE), replay)
+    }
 }
 
 /// The first mover has priority until its remaining path clears ours.
@@ -248,73 +446,26 @@ fn intersects(
     w: &World,
     o: &Object,
     first: CellXY,
-    proposed: impl Iterator<Item = XY> + Clone,
+    proposed: impl Iterator<Item = XY>,
 ) -> Option<ObjectId> {
+    first_blocker(o, proposed, peers(w, o, first))
+}
+
+fn first_blocker<'a>(
+    o: &Object,
+    proposed: impl Iterator<Item = XY>,
+    mut peers: impl Iterator<Item = &'a Object>,
+) -> Option<ObjectId> {
+    let first = peers.next()?;
+    let mut buf = [(0, 0); SAMPLE_CAP];
+    let mut heap = Vec::new();
+    let (proposed, bounds) = collect_samples(proposed, &mut buf, &mut heap)?;
     let walking = o.kind == Kind::Infantry;
     let own = if walking { WALKER } else { VEHICLE };
-    let bounds = proposed
-        .clone()
-        .fold((o.pos.x, o.pos.x, o.pos.y, o.pos.y), |b, p| {
-            (b.0.min(p.0), b.1.max(p.0), b.2.min(p.1), b.3.max(p.1))
-        });
-    let crusher = !walking && occupancy::is_crusher(w, o.id);
-    // design: C7-P7. An ordinary track stays within one cell of its first
-    // step. Another track can reach two cells from its current cell.
-    // spec: S-0207 claim 7 and tables T1, T2 (one or two steps)
-    const REACH: i32 = 3;
-    for y in first.y - REACH..=first.y + REACH {
-        for x in first.x - REACH..=first.x + REACH {
-            for &peer in w.cells.list(CellXY::new(x, y), o.layer) {
-                if peer == o.id {
-                    continue;
-                }
-                let Some(b) = w.obj(peer) else { continue };
-                // spec: S-0209 claim 5 (VP17 and VP25), S-0210 claims 1 and 2
-                if !matches!(b.kind, Kind::Vehicle | Kind::Infantry)
-                    || (o.beh.seen() == Some(Behaviour::Enter)
-                        && o.dest == Some(Target::Object(peer)))
-                    || (crusher && occupancy::crushable_by(w, o.id, peer))
-                {
-                    continue;
-                }
-                let foot = b.kind == Kind::Infantry;
-                let gap = own + if foot { WALKER } else { VEHICLE };
-                let near = |(bx, by): XY| {
-                    if bx.abs_diff(bx.clamp(bounds.0, bounds.1)) >= gap
-                        || by.abs_diff(by.clamp(bounds.2, bounds.3)) >= gap
-                    {
-                        return false;
-                    }
-                    proposed.clone().any(|(ax, ay)| {
-                        let dx = ax.abs_diff(bx);
-                        let dy = ay.abs_diff(by);
-                        dx < gap && dy < gap && dx * dx + dy * dy < gap * gap
-                    })
-                };
-                if let Some(tr) = b.drive.as_ref().and_then(|state| state.track.as_ref()) {
-                    if samples(b.pos, &tr.view(), tr.next as usize, tr.target).any(&near) {
-                        return Some(peer);
-                    }
-                } else if let Some(point) = b.hover.as_ref().and_then(|h| h.point) {
-                    if heading(b.pos, point, HOVER_STRIDE).any(&near) {
-                        return Some(peer);
-                    }
-                } else if let Some(point) = b.walk.as_ref().and_then(|s| s.target) {
-                    if heading(b.pos, point, FOOT_STRIDE).any(&near) {
-                        return Some(peer);
-                    }
-                } else if (b.walk.is_some()
-                    || b.hover.is_some()
-                    || ((walking || o.hover.is_some()) && b.drive.is_some()))
-                    && near((b.pos.x, b.pos.y))
-                    && !separates(proposed.clone(), b.pos, gap)
-                {
-                    return Some(peer);
-                }
-            }
-        }
-    }
-    None
+    std::iter::once(first)
+        .chain(peers)
+        .find(|b| peer_blocks(o, walking, own, proposed, bounds, b))
+        .map(|b| b.id)
 }
 
 /// Wait out a normal crossing without discarding the route. A vehicle
@@ -329,5 +480,108 @@ pub(crate) fn wait_for_clearance(w: &mut World, id: ObjectId) {
         super::blocked_step(w, id);
     } else {
         super::wait(w, id);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testkit;
+
+    #[test]
+    fn inline_and_overflow_samples_keep_their_order_and_bounds() {
+        let mut buf = [(0, 0); SAMPLE_CAP];
+        let mut heap = Vec::new();
+        assert!(collect_samples(std::iter::empty(), &mut buf, &mut heap).is_none());
+        for len in [1, SAMPLE_CAP, SAMPLE_CAP + 1, SAMPLE_CAP + 2, SAMPLE_CAP] {
+            let input: Vec<XY> = (0..len as i32).map(|i| (i, -i)).collect();
+            let (points, bounds) =
+                collect_samples(input.iter().copied(), &mut buf, &mut heap).unwrap();
+            assert_eq!(points, input);
+            let last = len as i32 - 1;
+            assert_eq!(bounds, (0, last, -last, 0));
+            assert_eq!(heap.is_empty(), len <= SAMPLE_CAP);
+        }
+    }
+
+    // spec: S-0207 T1/T2, S-0417 T1 and S-0606 T1/T2. Include every point
+    // of every remaining suffix, even the ones between clearance samples.
+    #[test]
+    fn track_bounds_cover_each_turn_and_its_remaining_suffixes() {
+        let check = |points: Points| {
+            let start = Pos::new(0, 0, 0);
+            let target = (0, 0);
+            for next in 0..=points.len() {
+                let b = track_aabb(start, &points, next, target).unwrap();
+                for i in next..points.len() {
+                    let (x, y, _) = points.get(i);
+                    assert_eq!(include(b, (x, y)), b, "suffix {next}, point {i}");
+                }
+            }
+        };
+        for d in 0..8 {
+            for e in (0..8).map(Some).chain([None]) {
+                check(Points::Shape(tracks::shape(d, e).0));
+            }
+        }
+        check(Points::Owned(crate::econ::release::exit_track_points()));
+        for track in (1..=4)
+            .map(BunkerTrack::Entry)
+            .chain([BunkerTrack::Release])
+        {
+            check(Points::Owned(bunker::track_points(track)));
+        }
+    }
+
+    // spec: S-0208 table P, S-0209 claim 13, C7-P7 (clear first approach in a crowd)
+    #[test]
+    fn first_foot_path_is_clear_past_twelve_stationary_peers() {
+        let mut w = testkit::game_with(&testkit::ruleset(), 20, 7);
+        let here = CellXY::new(20, 20);
+        let next = CellXY::new(21, 20);
+        let id = testkit::spawn(&mut w, Kind::Infantry, "WALKER", 0, here, 0);
+        for x in 18..=23 {
+            for y in 18..=19 {
+                testkit::spawn(&mut w, Kind::Infantry, "WALKER", 0, CellXY::new(x, y), 0);
+            }
+        }
+        let o = w.obj(id).unwrap();
+        assert_eq!(peers(&w, o, next).count(), 12);
+        let target = Pos::centre(next, 0);
+        let upper = Pos::new(target.x + 64, target.y - 64, 0);
+        assert_eq!(walk_blockers(&w, o, next)(o.pos, upper), None);
+        assert!(!crate::walk::no_clear_approach(&w, id, next, Layer::Ground));
+    }
+
+    // spec: S-0209 claim 13 (listing order), S-0208 table P, C7-P7 (first crossing has priority)
+    #[test]
+    fn lazy_foot_checks_match_single_scans_before_and_after_the_inline_peers() {
+        let mut w = testkit::game_with(&testkit::ruleset(), 20, 7);
+        let here = CellXY::new(20, 20);
+        let next = CellXY::new(21, 20);
+        let id = testkit::spawn(&mut w, Kind::Infantry, "WALKER", 0, here, 0);
+        let early = testkit::spawn(&mut w, Kind::Infantry, "WALKER", 0, CellXY::new(21, 17), 0);
+        for x in 18..=23 {
+            for y in 18..=19 {
+                testkit::spawn(&mut w, Kind::Infantry, "WALKER", 0, CellXY::new(x, y), 0);
+            }
+        }
+        let target = Pos::centre(next, 0);
+        // Keep the first peer at the edge of the scan, with a path to the
+        // upper corner of the target cell. The lower corner misses it.
+        let upper = Pos::new(target.x + 64, target.y - 64, 0);
+        let lower = Pos::new(target.x + 64, target.y + 64, 0);
+        w.obj_mut(early).unwrap().walk.as_mut().unwrap().target = Some(upper);
+        // Both centre peers block both routes. The upper route must hit
+        // early first, the lower one the more recently listed centre peer.
+        let older = testkit::spawn(&mut w, Kind::Infantry, "WALKER", 0, next, 0);
+        let late = testkit::spawn(&mut w, Kind::Infantry, "WALKER", 0, next, 0);
+        assert_eq!(w.cells.list(next, Layer::Ground), &[late, older]);
+        let o = w.obj(id).unwrap();
+        let mut check = walk_blockers(&w, o, next);
+        for (end, expected) in [(upper, early), (lower, late), (lower, late), (upper, early)] {
+            assert_eq!(walk_blocker(&w, o, end), Some(expected));
+            assert_eq!(check(o.pos, end), Some(expected));
+        }
     }
 }

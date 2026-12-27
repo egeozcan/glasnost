@@ -482,19 +482,25 @@ pub fn classes(w: &World, a: ObjectId) -> Classes {
         return c;
     }
     // spec: S-0309 claim 5 (classes from the weapons in slots 0 and 1, or the weapon number's for a switching type)
-    let weapons: Vec<crate::combat::data::WeaponId> = if crate::combat::weapon::switching(w, a) {
-        crate::combat::weapon::slot_weapon(w, a, crate::combat::weapon::weapon_number(w, a))
-            .into_iter()
-            .collect()
-    } else {
-        [0, 1]
-            .iter()
-            .filter_map(|&i| crate::combat::weapon::slot_weapon(w, a, i))
-            .collect()
-    };
-    let armed = !weapons.is_empty();
-    for wp in &weapons {
-        if let Some(p) = r.combat.projectile_of(*wp) {
+    let weapons: [Option<crate::combat::data::WeaponId>; 2] =
+        if crate::combat::weapon::switching(w, a) {
+            [
+                crate::combat::weapon::slot_weapon(
+                    w,
+                    a,
+                    crate::combat::weapon::weapon_number(w, a),
+                ),
+                None,
+            ]
+        } else {
+            [
+                crate::combat::weapon::slot_weapon(w, a, 0),
+                crate::combat::weapon::slot_weapon(w, a, 1),
+            ]
+        };
+    let armed = weapons[0].is_some() || weapons[1].is_some();
+    for wp in weapons.into_iter().flatten() {
+        if let Some(p) = r.combat.projectile_of(wp) {
             if p.aa {
                 c.aircraft = true;
             }
@@ -606,16 +612,8 @@ fn radius(w: &World, a: ObjectId, kind: SearchKind) -> (i32, i32) {
 
 /// The cells of square ring r around c in the order of S-0309 F2.
 fn search_ring(c: glasnost_map::CellXY, r: i32) -> impl Iterator<Item = glasnost_map::CellXY> {
-    use glasnost_map::CellXY;
-    // spec: S-0309 F2 (rows y − r and y + r in pairs by column, then columns x − r and x + r in pairs by row)
-    let rows =
-        (c.x - r..=c.x + r).flat_map(move |x| [CellXY::new(x, c.y - r), CellXY::new(x, c.y + r)]);
-    let columns = (c.y - r + 1..=c.y + r - 1)
-        .flat_map(move |y| [CellXY::new(c.x - r, y), CellXY::new(c.x + r, y)]);
-    // Ring 0 is the centre alone: its one row pair is the centre twice, and
-    // it has no columns.
-    rows.chain(columns)
-        .take(if r == 0 { 1 } else { usize::MAX })
+    // spec: S-0309 F2 (ring zero visits the centre once)
+    crate::path::ring_cells(c, r, false)
 }
 
 /// The house that controls the open-topped transport searcher `a` rides
@@ -1173,14 +1171,26 @@ impl Searcher {
 }
 
 /// The object a visited cell offers (S-0309 claim 10).
+#[cfg(test)]
 fn offered(w: &World, s: Searcher, c: glasnost_map::CellXY) -> Option<ObjectId> {
+    let ao = w.obj(s.id)?;
+    let ci = w.cells.idx(c)?;
+    offered_in(w, s, ao.owner, &w.cells.lists[ci])
+}
+
+/// The object a visited cell offers (S-0309 claim 10), given the searcher's
+/// owner and the cell's `[ground, deck]` lists directly.
+fn offered_in(
+    w: &World,
+    s: Searcher,
+    a_owner: Option<HouseId>,
+    lists: &[Vec<ObjectId>; 2], // spec: S-0209 Terms (two cell layers: ground and bridge deck)
+) -> Option<ObjectId> {
     let a = s.id;
-    let ao = w.obj(a)?;
-    let deck = w.cells.list(c, crate::world::Layer::Deck);
-    let list = if !deck.is_empty() {
-        deck
+    let list = if !lists[1].is_empty() {
+        &lists[1]
     } else {
-        w.cells.list(c, crate::world::Layer::Ground)
+        &lists[0]
     };
     // One pass over the cell's objects other than the searcher and terrain:
     // the first one selected, else the last of them.
@@ -1191,7 +1201,7 @@ fn offered(w: &World, s: Searcher, c: glasnost_map::CellXY) -> Option<ObjectId> 
             continue;
         }
         // spec: S-0309 claim 10 (the first object the searcher selects)
-        let allied = w.allied(ao.owner, o.owner);
+        let allied = w.allied(a_owner, o.owner);
         let selected = if s.healer {
             allied && o.health < crate::combat::damage::strength(w, x)
         } else if let Some(h) = s.carrier
@@ -1211,6 +1221,93 @@ fn offered(w: &World, s: Searcher, c: glasnost_map::CellXY) -> Option<ObjectId> 
     }
     // spec: S-0309 claim 10 (none selected: the last of them, low confidence)
     last
+}
+
+/// A map-wide scan can draw from the world RNG. Snapshot only IDs that
+/// can pass the unconditional checks, in the world's original ID order.
+fn map_wide_ids(w: &World, a: ObjectId) -> Vec<ObjectId> {
+    let mut ids = Vec::with_capacity(w.objects.len().saturating_sub(1));
+    // spec: S-0309 claim 7 and table C (legal target, exists, self)
+    ids.extend(w.objects.iter().filter_map(|(&id, o)| {
+        (id != a && o.kind != Kind::Terrain && o.on_map && o.health > 0).then_some(id)
+    }));
+    ids
+}
+
+type Scored = (ObjectId, i32);
+
+/// Only distributed range and area searches need the ordered candidates
+/// to test and prune the fired-at list. A distributed hunt clears it.
+enum Candidates {
+    Best(Option<Scored>),
+    Hunt(Option<Scored>),
+    Distributed(Vec<Scored>),
+}
+
+impl Candidates {
+    fn new(distributed: bool, kind: SearchKind) -> Self {
+        if !distributed {
+            Self::Best(None)
+        } else if kind == SearchKind::MapWide {
+            Self::Hunt(None)
+        } else {
+            Self::Distributed(Vec::new())
+        }
+    }
+
+    // spec: S-0309 claim 17 (highest score, first considered on ties)
+    fn better(first: Scored, next: Scored) -> Scored {
+        if next.1 > first.1 { next } else { first }
+    }
+
+    fn consider(&mut self, id: ObjectId, score: i32) {
+        let next = (id, score);
+        match self {
+            Self::Best(best) | Self::Hunt(best) => {
+                *best = Some(best.map_or(next, |b| Self::better(b, next)));
+            }
+            Self::Distributed(all) => all.push(next),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        match self {
+            Self::Best(best) | Self::Hunt(best) => best.is_none(),
+            Self::Distributed(all) => all.is_empty(),
+        }
+    }
+
+    fn pick(self, w: &mut World, a: ObjectId) -> Option<ObjectId> {
+        let all = match self {
+            Self::Best(best) => return best.map(|(x, _)| x),
+            Self::Hunt(best) => {
+                // spec: S-0309 claim 20 and Edge cases (after both passes and
+                // all admission draws, clear history even if the pick is suppressed)
+                w.obj_mut(a)?.combat.fired_at.clear();
+                if w.rules().quirks.hunt_ignores_distributed_fire {
+                    return None;
+                }
+                return best.map(|(x, _)| x);
+            }
+            Self::Distributed(all) => all,
+        };
+        // The timer, target clear and candidate tests leave this list unchanged.
+        let fired_at = &mut w.obj_mut(a)?.combat.fired_at;
+        if let Some((pick, _)) = all
+            .iter()
+            .copied()
+            .filter(|(x, _)| !fired_at.contains(x))
+            .reduce(Self::better)
+        {
+            // spec: S-0309 claim 20 (best not on the list, keeping those of L in C)
+            fired_at.retain(|x| all.iter().any(|(c, _)| c == x));
+            return Some(pick);
+        } else {
+            // spec: S-0309 claim 20 (no new candidate, even an empty search clears the list)
+            fired_at.clear();
+        }
+        all.into_iter().reduce(Self::better).map(|(x, _)| x)
+    }
 }
 
 /// Runs an automatic search (S-0309 claims 4 to 17, 20). Returns the pick.
@@ -1242,12 +1339,6 @@ pub fn search(
     let distributed = rules
         .unit(a_kind, a_type)
         .is_some_and(|u| u.raw.distributed_fire.unwrap_or(false));
-    // Only a distributed-fire searcher reads its list of those fired at.
-    let fired_at = if distributed {
-        ao.combat.fired_at.clone()
-    } else {
-        Vec::new()
-    };
     // spec: S-0215 claim 33 and S-0309 claim 4 (every search restarts the targeting timer: N + U(0, 2), its first draw)
     let n = if seen == Some(Behaviour::AreaGuard) {
         rules.general.guard_area_targeting_delay
@@ -1303,11 +1394,12 @@ pub fn search(
     let c = classes(w, a);
     let s = Searcher::of(w, a);
     let uses_zone = a_kind.is_mobile() && a_kind != Kind::Aircraft;
-    let mut cands: Vec<(ObjectId, i32)> = Vec::new();
+    let mut candidates = Candidates::new(distributed, kind);
     if kind == SearchKind::MapWide {
-        let ids: Vec<ObjectId> = w.objects.keys().copied().collect();
+        let ids = map_wide_ids(w, a);
         // spec: S-0309 claim 7 (aircraft first when looking for aircraft, then ground-layer objects; allied ones only for a healer, every one with a friendly-row exception)
-        for pass in 0..2 {
+        let start_pass = if c.aircraft { 0 } else { 1 };
+        for pass in start_pass..2 {
             // spec: S-0212 claim 5 and S-0309 claim 7 (only the
             // ground-layer pass reads the current reach regions)
             let zone = pass == 1 && uses_zone;
@@ -1340,7 +1432,7 @@ pub fn search(
                 if admit(w, s, x, c, 0, kind, zone)
                     && let Some(value) = score(w, a, x, pass == 1)
                 {
-                    cands.push((x, value));
+                    candidates.consider(x, value);
                 }
             }
         }
@@ -1373,7 +1465,7 @@ pub fn search(
                 if admit(w, s, x, ca, big_r, kind, false)
                     && let Some(value) = score(w, a, x, false)
                 {
-                    cands.push((x, value));
+                    candidates.consider(x, value);
                 }
             }
         }
@@ -1399,7 +1491,10 @@ pub fn search(
             };
             for ring in 0..last {
                 for cell in search_ring(centre, ring) {
-                    if w.cells.cell(cell).is_none() {
+                    let Some(ci) = w.cells.idx(cell) else {
+                        continue;
+                    };
+                    if w.cells.lists[ci][0].is_empty() && w.cells.lists[ci][1].is_empty() {
                         continue;
                     }
                     // spec: S-0309 claim 11 (an area search skips a visited cell outside the searcher's zone region, the visited cell read for its deck when a bridge cell, compared as claim 7 gives)
@@ -1416,20 +1511,20 @@ pub fn search(
                             && admit(w, s, x, c, big_r, kind, false)
                             && let Some(value) = score(w, a, x, false)
                         {
-                            cands.push((x, value));
+                            candidates.consider(x, value);
                         }
                     };
                     if rules.quirks.search_one_object_per_cell {
-                        if let Some(x) = offered(w, s, cell) {
+                        if let Some(x) = offered_in(w, s, a_owner, &w.cells.lists[ci]) {
                             consider(w, x);
                         }
                     } else {
                         // spec: S-0309 Edge cases (every unit and building).
                         // Copy one id at a time: admit can draw from w.rng
                         // but cannot change either list.
-                        for layer in [crate::world::Layer::Ground, crate::world::Layer::Deck] {
-                            for i in 0..w.cells.list(cell, layer).len() {
-                                let x = w.cells.list(cell, layer)[i];
+                        for layer_idx in [0, 1] {
+                            for i in 0..w.cells.lists[ci][layer_idx].len() {
+                                let x = w.cells.lists[ci][layer_idx][i];
                                 if x != a && w.obj(x).is_some_and(|o| o.kind != Kind::Terrain) {
                                     consider(w, x);
                                 }
@@ -1438,51 +1533,13 @@ pub fn search(
                     }
                 }
                 // spec: S-0309 claim 9 (the last ring looked at: r₁ or r₂ when K is not empty, else n − 1)
-                if (ring == r1 || ring == r2) && !cands.is_empty() {
+                if (ring == r1 || ring == r2) && !candidates.is_empty() {
                     break;
                 }
             }
         }
     }
-    let pick = if distributed {
-        if kind == SearchKind::MapWide {
-            if let Some(ob) = w.obj_mut(a) {
-                ob.combat.fired_at.clear();
-            }
-            if rules.quirks.hunt_ignores_distributed_fire {
-                // spec: S-0309 claim 20 (a map-wide search picks nothing and empties the list, quirks.hunt_ignores_distributed_fire)
-                None
-            } else {
-                // spec: S-0309 Edge cases (hunt_ignores_distributed_fire off: claim 17 among the map-wide candidates, the list empty afterwards)
-                best_of(cands.iter().copied())
-            }
-        } else {
-            let list = fired_at;
-            let not_on: Vec<&(ObjectId, i32)> =
-                cands.iter().filter(|(x, _)| !list.contains(x)).collect();
-            // spec: S-0309 claim 20 (the best not on the list, keeping those of L in C; or the best of C and an empty list)
-            let (pick, keep) = if cands.is_empty() {
-                (None, Vec::new())
-            } else if !not_on.is_empty() {
-                let best = best_of(not_on.into_iter().copied());
-                let keep: Vec<ObjectId> = list
-                    .iter()
-                    .copied()
-                    .filter(|x| cands.iter().any(|(c, _)| c == x))
-                    .collect();
-                (best, keep)
-            } else {
-                (best_of(cands.iter().copied()), Vec::new())
-            };
-            if let Some(ob) = w.obj_mut(a) {
-                ob.combat.fired_at = keep;
-            }
-            pick
-        }
-    } else {
-        // spec: S-0309 claim 17 (the highest score; ties: the first considered)
-        best_of(cands.iter().copied())
-    };
+    let pick = candidates.pick(w, a);
     if pick.is_none()
         && limited_scan
         && let Some(ob) = w.obj_mut(a)
@@ -1494,16 +1551,6 @@ pub fn search(
         set_target_from_search(w, a, x, ctx, distributed, a_target);
     }
     pick
-}
-
-fn best_of(it: impl Iterator<Item = (ObjectId, i32)>) -> Option<ObjectId> {
-    let mut best: Option<(ObjectId, i32)> = None;
-    for (x, s) in it {
-        if best.is_none_or(|(_, b)| s > b) {
-            best = Some((x, s));
-        }
-    }
-    best.map(|(x, _)| x)
 }
 
 /// Sets a searched target (S-0309 claims 4 and 24).
@@ -1807,6 +1854,86 @@ mod offered_tests {
     use crate::testkit;
 
     const SIZE: i32 = 30;
+
+    // spec: S-0309 claim 7 and table C (an ordered snapshot of on-map, live, non-terrain peers)
+    #[test]
+    fn map_wide_snapshot_reserves_once_in_sparse_and_dense_scans() {
+        let mut r = testkit::combat_ruleset();
+        r.registries
+            .insert("terrain_objects".into(), vec!["BUSH".into()]);
+        r.sim.terrain_objects.insert(
+            "BUSH".into(),
+            glasnost_rules::sim::TerrainObjectType {
+                strength: Some(20),
+                ..Default::default()
+            },
+        );
+        for units in [12, 120] {
+            let mut w = testkit::game_with(&r, SIZE, 7);
+            let a = testkit::spawn(
+                &mut w,
+                Kind::Vehicle,
+                "CART",
+                0,
+                testkit::mid(SIZE, 0, 0),
+                0,
+            );
+            let mut want = Vec::new();
+            for i in 0..120 {
+                let c = testkit::mid(SIZE, i % 12 - 6, i / 12 + 1);
+                if i < units {
+                    want.push(testkit::spawn(&mut w, Kind::Vehicle, "CART", 1, c, 0));
+                } else {
+                    testkit::spawn(&mut w, Kind::Terrain, "BUSH", 1, c, 0);
+                }
+            }
+            let got = map_wide_ids(&w, a);
+            assert_eq!(got, want);
+            assert_eq!(got.capacity(), w.objects.len() - 1);
+        }
+    }
+
+    // spec: S-0309 claims 9, 17 and 20 (ties follow scan order, fired-at history retains its order)
+    #[test]
+    fn ordinary_and_distributed_picks_preserve_first_ties_and_history() {
+        let mut w = testkit::game_with(&testkit::combat_ruleset(), SIZE, 7);
+        let a = testkit::spawn(
+            &mut w,
+            Kind::Vehicle,
+            "CART",
+            0,
+            testkit::mid(SIZE, 0, 0),
+            0,
+        );
+        let [x, y, z, absent] = [9, 8, 7, 6].map(ObjectId);
+        for (distributed, kind, history, pick, kept) in [
+            (false, SearchKind::Range, vec![], Some(x), vec![]),
+            (false, SearchKind::MapWide, vec![x], Some(x), vec![x]),
+            (true, SearchKind::Range, vec![], Some(x), vec![]),
+            (
+                true,
+                SearchKind::Area,
+                vec![z, absent, x],
+                Some(y),
+                vec![z, x],
+            ),
+            (true, SearchKind::Area, vec![z, x, y], Some(x), vec![]),
+            (true, SearchKind::MapWide, vec![x], None, vec![]),
+        ] {
+            w.obj_mut(a).unwrap().combat.fired_at = history;
+            let mut candidates = Candidates::new(distributed, kind);
+            assert!(candidates.is_empty());
+            for (id, value) in [(x, 5), (y, 5), (z, 4), (x, 3)] {
+                candidates.consider(id, value);
+            }
+            assert!(!candidates.is_empty());
+            if distributed && kind == SearchKind::MapWide {
+                assert!(matches!(candidates, Candidates::Hunt(Some((id, 5))) if id == x));
+            }
+            assert_eq!(candidates.pick(&mut w, a), pick);
+            assert_eq!(w.obj(a).unwrap().combat.fired_at, kept);
+        }
+    }
 
     /// The offered object as it was found before the single pass: the
     /// cell's objects listed, then the first selected, else the last.

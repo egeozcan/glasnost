@@ -116,13 +116,21 @@ pub fn moved(w: &mut World, id: ObjectId) {
 /// The ordered sector set of the flying-object search around centre cell
 /// `c` with search radius `rho` cells (S-0303 F7).
 pub fn sector_set(w: &World, c: CellXY, rho: i32) -> Vec<Sector> {
+    let mut sectors = Vec::new();
+    visit_sectors(w, c, rho, |s| sectors.push(s));
+    sectors
+}
+
+/// Visit the F7 runs directly, so candidate searches do not materialize
+/// a second list of sector coordinates.
+fn visit_sectors(w: &World, c: CellXY, rho: i32, mut visit: impl FnMut(Sector)) {
     let size = sector_size(w);
     let sx = |x: i32| sigma(x, size);
     let sy = |y: i32| sigma(y, size);
     let (cx, cy) = (sx(c.x), sy(c.y));
     // spec: S-0303 F7 ("the sector (i + a, j + b)": each coordinate clamped to 0 … 19)
     let clamp = |i: i32, j: i32| (i.clamp(0, 19), j.clamp(0, 19));
-    let mut out = vec![(cx, cy)];
+    visit((cx, cy));
     // spec: S-0303 F7 (the four runs: east, north, south, west, each from its far sector inwards)
     // spec: S-0205 claim 1 (the cell ρ cells away: an integer result outside the range wraps; F7 states no clamp before σ)
     let e = sx(c.x.wrapping_add(rho)) - cx;
@@ -130,29 +138,39 @@ pub fn sector_set(w: &World, c: CellXY, rho: i32) -> Vec<Sector> {
     let s = sy(c.y.wrapping_add(rho)) - cy;
     let u = cx - sx(c.x.wrapping_sub(rho));
     for k in (1..=e).rev() {
-        out.push((cx + k, cy));
+        visit((cx + k, cy));
     }
     for k in (1..=n).rev() {
-        out.push((cx, cy - k));
+        visit((cx, cy - k));
     }
     for k in (1..=s).rev() {
-        out.push((cx, cy + k));
+        visit((cx, cy + k));
     }
     for k in (1..=u).rev() {
-        out.push((cx - k, cy));
+        visit((cx - k, cy));
     }
     // spec: S-0303 F7 (diagonal groups: north and west, south and west, north and east, south and east)
     for (a, b, dx, dy) in [(n, u, -1, -1), (s, u, -1, 1), (n, e, 1, -1), (s, e, 1, 1)] {
         for k in 1..=a.min(b) {
-            out.push(clamp(cx + k * dx, cy + k * dy));
+            visit(clamp(cx + k * dx, cy + k * dy));
         }
         if a > 1 && b > 1 {
             // spec: S-0303 F7 (the two extra sectors C + (2dₓ, d_y) and C + (dₓ, 2d_y))
-            out.push(clamp(cx + 2 * dx, cy + dy));
-            out.push(clamp(cx + dx, cy + 2 * dy));
+            visit(clamp(cx + 2 * dx, cy + dy));
+            visit(clamp(cx + dx, cy + 2 * dy));
         }
     }
-    out
+}
+
+/// A save can contain different memberships in the two indexes. Only
+/// the index used by this search can rule out all candidates.
+pub(super) fn search_empty(w: &World) -> bool {
+    // spec: S-0303 claim 11, F7 (sector order or global tracking order)
+    if w.rules().quirks.flying_search_sectors {
+        w.flying.sectors.is_empty()
+    } else {
+        w.flying.order.is_empty()
+    }
 }
 
 /// The candidates of the flying-object search (S-0303 claim 6, F7) for a
@@ -161,22 +179,126 @@ pub fn sector_set(w: &World, c: CellXY, rho: i32) -> Vec<Sector> {
 /// order, each once; with `quirks.flying_search_sectors` off every tracked
 /// object once, in the order of starting its current tracking period.
 pub fn candidates(w: &World, c: CellXY, spread_trunc: i32) -> Vec<ObjectId> {
+    if search_empty(w) {
+        return Vec::new();
+    }
     if !w.rules().quirks.flying_search_sectors {
         // spec: S-0303 Edge cases and claim 11 (quirks.flying_search_sectors off: every tracked flying object once, in the global order of starting the current tracking period; sector crossings do not reorder it)
         return w.flying.order.clone();
     }
     // spec: S-0303 F7 (ρ = max(trunc(S), 1) cells)
     let rho = spread_trunc.max(1);
-    let mut out: Vec<ObjectId> = Vec::new();
-    for s in sector_set(w, c, rho) {
+    let mut out = Vec::new();
+    let mut highest = None;
+    visit_sectors(w, c, rho, |s| {
         if let Some(list) = w.flying.sectors.get(&s) {
+            out.reserve(list.len());
             for &id in list {
-                // spec: S-0303 F7 (every tracked flying object of the set is a candidate exactly once)
-                if !out.contains(&id) {
-                    out.push(id);
+                // spec: S-0303 F7 (each tracked object once, in encounter
+                // order). Newly created flyers normally arrive in increasing
+                // ID order. A new maximum cannot be a duplicate. Preserve the
+                // original test for earlier IDs, including re-registrations.
+                if highest.is_none_or(|old| id > old) {
+                    highest = Some(id);
+                } else if out.contains(&id) {
+                    continue;
+                }
+                out.push(id);
+            }
+        }
+    });
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::combat::area::{Detonation, DetonationResult, detonate};
+    use crate::{rules::Kind, save, testkit, world::Pos};
+
+    // spec: S-0303 claims 6, 11 and 23, F7 (one flying entry, selected search order)
+    #[test]
+    fn loaded_sector_only_flyer_is_found_once_and_hit_only_in_sector_mode() {
+        for sectors in [false, true] {
+            let mut r = testkit::combat_ruleset();
+            r.globals.quirks.flying_search_sectors = sectors;
+            let mut w = testkit::game_with(&r, 20, 7);
+            let here = CellXY::new(20, 20);
+            let id = testkit::spawn(&mut w, Kind::Vehicle, "CART", 0, here, 0);
+            let point = Pos::centre(here, 100);
+            w.obj_mut(id).unwrap().pos = point;
+            w.cells.leave_both(here, id);
+            register(&mut w, id);
+            // Inject a disagreement and a repeated ID directly. Registering
+            // an already tracked ID would leave both indexes unchanged.
+            let s = sector(&w, here);
+            w.flying.sectors.get_mut(&s).unwrap().push(id);
+            w.flying.order.clear();
+            let mut loaded =
+                save::load(&save::save(&w), w.rules_arc(), testkit::catalogue()).unwrap();
+            assert_eq!(save::state_hash(&loaded), save::state_hash(&w));
+            let found = candidates(&loaded, here, 1);
+            if sectors {
+                assert_eq!(found, [id]);
+            } else {
+                assert!(found.is_empty());
+            }
+            let combat = &loaded.rules().combat;
+            let det = Detonation {
+                point,
+                damage: 10,
+                warhead: combat.weapon(combat.weapon_index["Gun"]).warhead,
+                source: None,
+                house: None,
+                resources: false,
+            };
+            let expected = if sectors {
+                DetonationResult::Hit
+            } else {
+                DetonationResult::Missed
+            };
+            assert_eq!(detonate(&mut loaded, det), expected);
+        }
+    }
+
+    // spec: S-0303 claims 6 and 11, F7 (sector and registration order)
+    #[test]
+    fn candidates_follow_tracking_order_through_crossings_and_reentry() {
+        for size in [8, 40] {
+            let mut r = testkit::ruleset();
+            r.globals.quirks.flying_search_sectors = true;
+            let mut w = testkit::game_with(&r, size, 7);
+            let here = CellXY::new(size, size);
+            let east = CellXY::new(size + 4, size);
+            let unit = |w: &mut World| testkit::spawn(w, Kind::Vehicle, "CART", 0, here, 0);
+            let a = unit(&mut w);
+            let b = unit(&mut w);
+            let d = unit(&mut w);
+            assert!(candidates(&w, here, 1).is_empty());
+            for id in [a, b, d, b] {
+                register(&mut w, id);
+            }
+            assert_eq!(candidates(&w, here, 1), [a, b, d]);
+            w.obj_mut(b).unwrap().pos = Pos::centre(east, 0);
+            moved(&mut w, b);
+            let same = sector(&w, here) == sector(&w, east);
+            let order = if same { [a, b, d] } else { [a, d, b] };
+            assert_eq!(candidates(&w, here, 4), order);
+            unregister(&mut w, a);
+            register(&mut w, a);
+            for centre in [here, east, CellXY::new(0, 0)] {
+                for radius in [1, 4, 80, i32::MAX] {
+                    let mut expected = Vec::new();
+                    for s in sector_set(&w, centre, radius) {
+                        for &id in w.flying.sectors.get(&s).into_iter().flatten() {
+                            if !expected.contains(&id) {
+                                expected.push(id);
+                            }
+                        }
+                    }
+                    assert_eq!(candidates(&w, centre, radius), expected);
                 }
             }
         }
     }
-    out
 }

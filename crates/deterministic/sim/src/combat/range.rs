@@ -382,9 +382,11 @@ pub fn approach_search(w: &mut World, id: ObjectId, r_prime: i32) -> Option<Appr
     let rules = w.rules_arc();
     let r = &*rules;
     let mode = r.mode;
-    let o = w.obj(id)?.clone();
-    let mut t = o.target?;
-    let u = r.unit(o.kind, o.type_index)?;
+    let (kind, type_index, mut t, pos, actor_layer) = {
+        let o = w.obj(id)?;
+        (o.kind, o.type_index, o.target?, o.pos, o.layer)
+    };
+    let u = r.unit(kind, type_index)?;
     if let Target::Cell(c) = t
         && destroyable_cliff(w, c)
     {
@@ -400,7 +402,7 @@ pub fn approach_search(w: &mut World, id: ObjectId, r_prime: i32) -> Option<Appr
     }
     // spec: S-0307 claim 22 (the close-range property)
     let close = u.raw.close_range.unwrap_or(false);
-    let infantry = o.kind == Kind::Infantry;
+    let infantry = kind == Kind::Infantry;
     let (_, weapon) = super::weapon::would_use(w, id, Some(t));
     // spec: S-0307 F4 (T: the target's reference point; the attacker's reference point)
     let tp = target_point(w, t);
@@ -448,7 +450,7 @@ pub fn approach_search(w: &mut World, id: ObjectId, r_prime: i32) -> Option<Appr
             Target::Cell(_) => tp,
         };
         let qc = Pos::centre(q.cell(), 0);
-        let own = o.pos.cell();
+        let own = pos.cell();
         // spec: S-0307 claim 22 (b) (d₀: from the centre of the attacker's cell to the centre of the cell holding q)
         let d0 = planar(w, Pos::centre(own, 0), qc);
         if d0 <= SHORTCUT_REACH {
@@ -457,7 +459,7 @@ pub fn approach_search(w: &mut World, id: ObjectId, r_prime: i32) -> Option<Appr
                 let (su, sv) = crate::walk::standing_point(p);
                 let (x, y) = (256 * own.x + su, 256 * own.y + sv); // spec: S-0208 table P (a standing position within the cell)
                 // spec: S-0208 claim 1 (the surface height there, 416 above on a bridge deck)
-                let z = w.surface_at(x, y) + if o.layer == Layer::Deck { 416 } else { 0 };
+                let z = w.surface_at(x, y) + if actor_layer == Layer::Deck { 416 } else { 0 };
                 let pt = Pos::new(x, y, z);
                 // spec: S-0307 claim 22 (b) (d₁ < d₀: the search ends at once, sent to P with the cell of T as destination; the target is kept)
                 if planar(w, pt, qc) < d0 {
@@ -479,17 +481,22 @@ pub fn approach_search(w: &mut World, id: ObjectId, r_prime: i32) -> Option<Appr
     let t_cell = tp.cell();
     let q = &r.quirks;
     // spec: S-0307 claim 22 (e) (an attacker in the ground layer has its own occupancy entry withdrawn during each clear-cell test)
-    let withdraw = close && o.layer == Layer::Ground;
-    let own_vehicle_cells: Vec<CellXY> = match o.drive.as_ref() {
-        // spec: S-0307 claim 22 (e) (the entry withdrawn is the one in the ground record: a claim the vehicle holds there, S-0209 claim 1)
-        Some(d) if o.kind == Kind::Vehicle => d
-            .claims
-            .iter()
-            .filter(|x| x.1 == Layer::Ground)
-            .map(|x| x.0)
-            .collect(),
-        _ => crate::teleport::mark_cell(w, id).into_iter().collect(),
+    let withdraw = close && actor_layer == Layer::Ground;
+    let own_vehicle_cells: Vec<CellXY> = if withdraw && kind == Kind::Vehicle {
+        match w.obj(id).and_then(|o| o.drive.as_ref()) {
+            // spec: S-0307 claim 22 (e) (the entry withdrawn is the one in the ground record: a claim the vehicle holds there, S-0209 claim 1)
+            Some(d) => d
+                .claims
+                .iter()
+                .filter(|x| x.1 == Layer::Ground)
+                .map(|x| x.0)
+                .collect(),
+            None => crate::teleport::mark_cell(w, id).into_iter().collect(),
+        }
+    } else {
+        Vec::new()
     };
+    let own_cell = pos.cell();
     let clear = |w: &World, cell: CellXY| -> bool {
         // spec: S-0307 claims 15 and 21 (winged class: the clear-cell test accepts without the region, occupancy, height, land or wall tests; the range, detour and primary usable-area tests still apply)
         if u.class == Some(glasnost_rules::sim::LocomotionClass::Winged) {
@@ -508,9 +515,7 @@ pub fn approach_search(w: &mut World, id: ObjectId, r_prime: i32) -> Option<Appr
                     *m = None;
                 }
             }
-            if o.kind == Kind::Vehicle
-                && layer == Layer::Ground
-                && own_vehicle_cells.contains(&cell)
+            if kind == Kind::Vehicle && layer == Layer::Ground && own_vehicle_cells.contains(&cell)
             {
                 rec.vehicles = rec.vehicles.saturating_sub(1);
             }
@@ -521,8 +526,8 @@ pub fn approach_search(w: &mut World, id: ObjectId, r_prime: i32) -> Option<Appr
             && crate::regions::same_region_read(
                 w,
                 u.zone,
-                o.pos.cell(),
-                o.layer == Layer::Deck,
+                own_cell,
+                actor_layer == Layer::Deck,
                 cell,
                 deck,
             )
@@ -556,7 +561,7 @@ pub fn approach_search(w: &mut World, id: ObjectId, r_prime: i32) -> Option<Appr
         Target::Cell(c) => w.high_bridge(c),
     };
     // spec: S-0307 claim 19 and S-0212 claim 7 (the attacker end on its movement layer)
-    let a_deck = o.layer == Layer::Deck;
+    let a_deck = actor_layer == Layer::Deck;
     let detour = |w: &World, cell: CellXY| -> bool {
         // spec: S-0307 claim 24 (a jumpjet: a clear primary, or the first qualifying alternative, is accepted without either inequality of claim 16)
         if crate::jump::is_jumpjet(w, id) {
@@ -571,7 +576,7 @@ pub fn approach_search(w: &mut World, id: ObjectId, r_prime: i32) -> Option<Appr
         e(cell, c_deck, t_cell, t_deck).is_some_and(|x| x <= cheb(cell, t_cell) + 8) // spec: S-0307 claim 16 (8 cells)
             || e(a_cell, a_deck, cell, c_deck).is_some_and(|x| x <= cheb(a_cell, cell) + 8) // spec: S-0307 claim 16 (8 cells)
     };
-    let deploy_to_fire_actor = o.kind == Kind::Vehicle && u.vehicle.deploy_to_fire;
+    let deploy_to_fire_actor = kind == Kind::Vehicle && u.vehicle.deploy_to_fire;
     let alternatives: &[(i32, i32)] = if q.approach_alternative_walk {
         &ALTERNATIVES
     } else {
@@ -646,7 +651,7 @@ pub fn approach_search(w: &mut World, id: ObjectId, r_prime: i32) -> Option<Appr
             }
             let chosen = if clear(w, cell) {
                 Some(cell)
-            } else if o.kind == Kind::Vehicle {
+            } else if kind == Kind::Vehicle {
                 // spec: S-0307 claim 16 (a vehicle: the first alternative that passes the range and clear-cell tests)
                 alternatives
                     .iter()

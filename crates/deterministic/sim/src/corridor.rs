@@ -388,6 +388,70 @@ fn coarse_threat(w: &World, lv: &SectorLevel, l: usize, q: u32, s: u32, h: House
     }
 }
 
+/// A reusable set of sector indices, cleared in constant time between
+/// searches except when the generation wraps. Never saved or hashed.
+#[derive(Debug, Default)]
+pub(crate) struct SectorMarks {
+    stamp: u32,
+    seen: Vec<u32>,
+}
+
+impl SectorMarks {
+    fn begin(&mut self, len: usize) {
+        if self.seen.len() < len {
+            self.seen.resize(len, 0);
+        }
+        if self.stamp == u32::MAX {
+            // Clear even the tail retained from a larger level.
+            self.seen.fill(0);
+            self.stamp = 0;
+        }
+        self.stamp += 1;
+    }
+
+    pub(crate) fn set_chain(&mut self, len: usize, chain: &[u32]) {
+        self.begin(len);
+        for &s in chain {
+            if let Some(slot) = self.seen[..len].get_mut(s as usize) {
+                *slot = self.stamp;
+            }
+        }
+    }
+
+    pub(crate) fn contains(&self, sector: u32) -> bool {
+        self.seen.get(sector as usize).copied() == Some(self.stamp)
+    }
+}
+
+/// Reusable per-level working memory for [`coarse_level`].
+#[derive(Debug, Default)]
+struct LevelScratch {
+    reached: SectorMarks,
+    recorded: Vec<F32>,
+    routes: Vec<(u32, u32)>,
+    heap: BinaryHeap<Route>,
+}
+
+impl LevelScratch {
+    fn begin(&mut self, len: usize) {
+        self.reached.begin(len);
+        if self.recorded.len() < len {
+            self.recorded.resize(len, F32::ZERO);
+        }
+        self.routes.clear();
+        self.heap.clear();
+    }
+}
+
+/// Reusable working memory of [`coarse_why`], held in
+/// [`crate::path::SearchScratch`]. Not game state: every level starts from a
+/// fresh generation stamp.
+#[derive(Debug, Default)]
+pub(crate) struct CoarseScratch {
+    level: LevelScratch,
+    upper: SectorMarks,
+}
+
 /// The coarse search of one level (S-0212 claim 13, F9): the chain of
 /// sectors from `start` to `dest`, or `None`.
 #[allow(clippy::too_many_arguments)]
@@ -400,6 +464,7 @@ fn coarse_level(
     allowed: &dyn Fn(u32) -> bool,
     closed: &BTreeSet<(u32, u32)>,
     threat: Option<Threat>,
+    scratch: &mut LevelScratch,
 ) -> Option<Vec<u32>> {
     let r = w.rules();
     let mode = r.mode;
@@ -408,22 +473,21 @@ fn coarse_level(
     if start == dest {
         return Some(vec![start]);
     }
-    let mut recorded: Vec<Option<F32>> = vec![None; lv.category.len()];
-    // Every route: (sector, its predecessor route).
-    let mut routes: Vec<(u32, u32)> = Vec::new();
-    let mut heap: BinaryHeap<Route> = BinaryHeap::new();
-    recorded[start as usize] = Some(F32::ZERO);
-    routes.push((start, NONE));
+    scratch.begin(lv.category.len());
+    let stamp = scratch.reached.stamp;
+    scratch.reached.seen[start as usize] = stamp;
+    scratch.recorded[start as usize] = F32::ZERO;
+    scratch.routes.push((start, NONE));
     // spec: S-0212 claim 12a (the route to the start's sector is recorded first)
-    heap.push(Route { cost: 0, seq: 0 });
-    while let Some(rt) = heap.pop() {
-        let (s, _) = routes[rt.seq as usize];
+    scratch.heap.push(Route { cost: 0, seq: 0 });
+    while let Some(rt) = scratch.heap.pop() {
+        let (s, _) = scratch.routes[rt.seq as usize];
         if s == dest {
             // spec: S-0212 claim 13 (the level's search ends when the pending route taken next is a route to the destination's sector; its chain is the corridor)
             let mut chain = Vec::new();
             let mut k = rt.seq;
             while k != NONE {
-                let (sec, pred) = routes[k as usize];
+                let (sec, pred) = scratch.routes[k as usize];
                 chain.push(sec);
                 k = pred;
             }
@@ -456,26 +520,30 @@ fn coarse_level(
                 .add(big_t, mode)
                 .add(lambda, mode)
                 .to_f32(mode);
-            let better = match recorded[t as usize] {
-                None => true,
+            let ti = t as usize;
+            let better = if scratch.reached.seen[ti] != stamp {
+                true
+            } else {
                 // spec: S-0212 F9 (a reached sector takes a new route only when strictly cheaper, an exact comparison)
-                Some(old) => cost.to_f64().lt(old.to_f64()),
+                cost.to_f64().lt(scratch.recorded[ti].to_f64())
             };
             if !better {
                 continue;
             }
             // spec: S-0212 claim 13 (at most 9999 routes pending)
-            if heap.len() >= 9999 {
+            if scratch.heap.len() >= 9999 {
                 // spec: S-0212 claim 13 (a route found at the limit is never pending; quirks.coarse_limit_records_cost)
                 if keep_cost {
-                    recorded[t as usize] = Some(cost);
+                    scratch.reached.seen[ti] = stamp;
+                    scratch.recorded[ti] = cost;
                 }
                 continue;
             }
-            recorded[t as usize] = Some(cost);
-            let seq = routes.len() as u32;
-            routes.push((t, rt.seq));
-            heap.push(Route { cost: cost.0, seq });
+            scratch.reached.seen[ti] = stamp;
+            scratch.recorded[ti] = cost;
+            let seq = scratch.routes.len() as u32;
+            scratch.routes.push((t, rt.seq));
+            scratch.heap.push(Route { cost: cost.0, seq });
         }
     }
     None
@@ -519,7 +587,8 @@ pub fn coarse_why(
     threat: Option<Threat>,
 ) -> Result<Chains, CoarseFail> {
     let mut chains: Chains = Default::default();
-    let mut upper: BTreeSet<u32> = BTreeSet::new();
+    let mut scratch = w.scratch.borrow_mut();
+    let cs = &mut scratch.coarse;
     for l in (0..LEVELS).rev() {
         let lv = secs.levels.get(l).ok_or(CoarseFail::NoChain)?;
         let s = lv.sector(w, start);
@@ -528,22 +597,25 @@ pub fn coarse_why(
             return Err(CoarseFail::NoChain);
         }
         let top = l == LEVELS - 1;
+        let upper = &cs.upper;
         let allowed = |x: u32| {
             let cat = lv.category[x as usize];
             // spec: S-0212 claim 13 (on a corridor only with zone answer yes; below level 2 only with the parent on the corridor above, or crushable)
             passability::zone_table(zone, cat) == Answer::Yes
-                && (top || upper.contains(&lv.parent[x as usize]) || cat == category::CRUSHABLE)
+                && (top || upper.contains(lv.parent[x as usize]) || cat == category::CRUSHABLE)
         };
         if !allowed(s) || !allowed(t) {
             return Err(CoarseFail::NoChain);
         }
-        let chain = coarse_level(w, lv, l, s, t, &allowed, &closed[l], threat)
+        let chain = coarse_level(w, lv, l, s, t, &allowed, &closed[l], threat, &mut cs.level)
             .ok_or(CoarseFail::NoChain)?;
         // spec: S-0212 Constants and departure D2 (a chain of more than 500 sectors: a failed coarse search)
         if chain.len() > 500 {
             return Err(CoarseFail::ChainLength);
         }
-        upper = chain.iter().copied().collect();
+        if l > 0 {
+            cs.upper.set_chain(lv.category.len(), &chain);
+        }
         chains[l] = chain;
     }
     Ok(chains)
@@ -587,8 +659,14 @@ pub fn exempt(w: &World, c: CellXY) -> bool {
 }
 
 /// The outcome-or-category condition of S-0212 claim 13a for cell `c`,
-/// entered by a step from cell `from`.
-fn free_condition(w: &World, unit: ObjectId, zone: MovementZone, from: CellXY, c: CellXY) -> bool {
+/// entered by a step from cell `from`, for a mover read once.
+fn free_condition(
+    w: &World,
+    mover: Option<&occupancy::Mover<'_>>,
+    zone: MovementZone,
+    from: CellXY,
+    c: CellXY,
+) -> bool {
     let Some(i) = w.cells.idx(c) else {
         return false;
     };
@@ -601,10 +679,13 @@ fn free_condition(w: &World, unit: ObjectId, zone: MovementZone, from: CellXY, c
     let usable = passability::zone_table(zone, w.cells.category[i]) == Answer::Yes;
     let level = level_of(w, c);
     // spec: S-0212 claim 13a (the entry outcome for the unit at the cell's own height level)
-    let clear = match w.obj(unit).map(|o| o.kind) {
-        Some(Kind::Infantry) => occupancy::infantry_outcome(w, unit, c, level) == Outcome::Clear,
-        Some(Kind::Aircraft) => true,
-        _ => occupancy::vehicle_outcome(w, unit, c, level) == Outcome::Clear,
+    let clear = match mover {
+        Some(mv) if mv.o.kind == Kind::Infantry => {
+            occupancy::infantry_outcome_of(w, mv, c, level) == Outcome::Clear
+        }
+        Some(mv) if mv.o.kind == Kind::Aircraft => true,
+        Some(mv) => occupancy::vehicle_outcome_of(w, mv, c, level) == Outcome::Clear,
+        None => false,
     };
     if w.rules().quirks.corridor_free_part_unusable_cells {
         // spec: S-0212 claim 13a (clear, or a category the unit's own zone cannot use; quirks.corridor_free_part_unusable_cells)
@@ -636,6 +717,7 @@ pub fn retry(
     if s == NONE {
         return false;
     }
+    let mover = occupancy::Mover::of(w, unit);
     let b = block_size(l);
     // The free part of S: from the progress cell, by steps inside S through
     // cells that meet the condition.
@@ -647,7 +729,7 @@ pub fn retry(
         for (dx, dy) in STEPS {
             let n = CellXY::new(c.x + dx, c.y + dy);
             let t = lv.sector(w, n);
-            if t == NONE || !free_condition(w, unit, zone, c, n) {
+            if t == NONE || !free_condition(w, mover.as_ref(), zone, c, n) {
                 continue;
             }
             if t == s {
@@ -716,6 +798,55 @@ mod build_tests {
     use super::*;
     use crate::testkit;
     use std::collections::BTreeMap;
+
+    // spec: S-0212 claims 7 and 13 (level-0 and upper corridor membership)
+    #[test]
+    fn sector_marks_forget_stale_chains_across_wrap_and_resize() {
+        let mut marks = SectorMarks::default();
+        marks.set_chain(8, &[0, 3, 7]);
+        marks.stamp = u32::MAX - 1;
+        for (len, chain) in [
+            (5, &[1, 2][..]),
+            (2, &[1, 7][..]), // stale tail and an out-of-level sector
+            (10, &[4, 9][..]),
+            (0, &[][..]),
+        ] {
+            marks.set_chain(len, chain);
+            let mut fresh = SectorMarks::default();
+            fresh.set_chain(len, chain);
+            for sector in (0..10).chain([NONE]) {
+                assert_eq!(marks.contains(sector), fresh.contains(sector));
+            }
+        }
+    }
+
+    // spec: S-0212 claim 13 (the same coarse chains with or without prior searches)
+    #[test]
+    fn reused_coarse_search_matches_fresh_levels_across_wrap() {
+        let w = testkit::game_with(&testkit::ruleset(), 30, 3);
+        let secs = &w.regions.sectors;
+        let closed = Closed::default();
+        let search =
+            |world: &World, a, b| coarse(world, secs, MovementZone::Normal, a, b, &closed).unwrap();
+        let a = CellXY::new(21, 30);
+        let b = CellXY::new(39, 30);
+        let fresh = w.clone();
+        let want = search(&fresh, a, b);
+        assert!(want.iter().all(|chain| chain.len() > 1));
+        {
+            let cs = &mut w.scratch.borrow_mut().coarse;
+            let n = secs.levels[0].category.len();
+            cs.level.begin(n);
+            cs.level.reached.seen.fill(1);
+            cs.level.reached.stamp = u32::MAX - 1;
+            cs.upper.set_chain(n, &[]);
+            cs.upper.seen.fill(1);
+            cs.upper.stamp = u32::MAX - 1;
+        }
+        assert_eq!(search(&w, a, b), want);
+        assert_eq!(search(&w, b, a), search(&w.clone(), b, a));
+        assert_eq!(search(&w, a, b), want);
+    }
 
     /// The sectors' build as it was before M8 C4 part 6 (maps by root and
     /// by pair of sectors).
