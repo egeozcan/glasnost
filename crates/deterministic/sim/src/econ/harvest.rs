@@ -528,7 +528,7 @@ fn state(w: &mut World, id: ObjectId) -> Option<&mut HarvestState> {
 
 /// A copy of a harvester's harvest state (the default when it has none).
 pub fn state_of(w: &World, id: ObjectId) -> HarvestState {
-    st(w, id)
+    st(w, id).cloned().unwrap_or_default()
 }
 
 /// A harvester forgets its remembered cell (claim 3), as an owner change
@@ -541,10 +541,8 @@ pub(crate) fn forget_remembered(w: &mut World, id: ObjectId) {
     }
 }
 
-fn st(w: &World, id: ObjectId) -> HarvestState {
-    w.obj(id)
-        .and_then(|o| o.econ.harvest.clone())
-        .unwrap_or_default()
+fn st(w: &World, id: ObjectId) -> Option<&HarvestState> {
+    w.obj(id)?.econ.harvest.as_ref()
 }
 
 /// The effective capacity *C* of a vehicle harvester (S-0402 Terms): the
@@ -568,7 +566,7 @@ fn zero_stalls(w: &World) -> bool {
 /// 1.0.
 pub fn full(w: &World, id: ObjectId) -> bool {
     let c = capacity(w, id);
-    let total = st(w, id).total();
+    let total = st(w, id).map_or(0, HarvestState::total); // spec: S-0402 F4 (an empty load)
     let m = w.rules().mode;
     // spec: S-0402 F4 (ratio = total / C, a double quotient; full when it equals 1.0)
     F64::from_i64(i64::from(total), m)
@@ -578,17 +576,21 @@ pub fn full(w: &World, id: ObjectId) -> bool {
 
 /// The step counter a processing in this tick sees.
 pub fn counter(w: &World, id: ObjectId) -> i32 {
-    st(w, id).counter.value(w.tick, zero_stalls(w))
+    // spec: S-0402 F6 (even the default period rises when zero_load_period_stalls is off)
+    st(w, id)
+        .map(|s| s.counter)
+        .unwrap_or_default()
+        .value(w.tick, zero_stalls(w))
 }
 
 /// The load of a harvester, bales per tiberium.
 pub fn load(w: &World, id: ObjectId) -> Vec<i32> {
-    st(w, id).load
+    st(w, id).map(|s| s.load.clone()).unwrap_or_default()
 }
 
 /// The harvest phase of a harvester.
 pub fn phase(w: &World, id: ObjectId) -> Phase {
-    st(w, id).phase
+    st(w, id).map(|s| s.phase).unwrap_or_default()
 }
 
 /// Whether a vehicle harvester's harvesting display is eligible (S-0402
@@ -689,53 +691,42 @@ fn zone(w: &World, id: ObjectId) -> Option<glasnost_rules::sim::MovementZone> {
     w.rules().unit(o.kind, o.type_index).map(|u| u.zone)
 }
 
-/// Whether the movement zone of `id` connects cell `a` with cell `b`
-/// (S-0212 claim 4).
-fn cells_connected(w: &mut World, id: ObjectId, a: CellXY, b: CellXY) -> bool {
-    let Some(z) = zone(w, id) else { return false };
-    crate::regions::ensure(w);
-    matches!(
-        (crate::regions::reach_in(w, a, z), crate::regions::reach_in(w, b, z)),
-        (crate::regions::Reach::Region(x), crate::regions::Reach::Region(y)) if x == y
-    )
-}
-
-/// Whether a harvester is connected to a refinery (S-0402 claim 8): the
-/// cell of its heading point (S-0207 Terms: the target of the track it is
-/// on; its own position when it has none) and the cell of the refinery's
-/// reference point lie in the same reach region for the movement zone of
-/// its type, read for the deck when it is on a bridge deck. A heading-point
-/// cell outside the usable area counts as connected to every refinery.
-fn connected(w: &mut World, id: ObjectId, refinery: ObjectId) -> bool {
-    let Some(z) = zone(w, id) else { return false };
-    let Some(o) = w.obj(id) else { return false };
-    let deck = o.layer == Layer::Deck;
-    // spec: S-0207 claim 29 (r92, Q-3353: S-0402 claim 8's connection test reads the heading point of S-0207 Terms, the track's target, or the vehicle's own position when it has none, as the vehicle scatter centre cell does; no point of the destination is taken) and S-0402 claim 8
-    let from = crate::scatter::vehicle_centre_cell(w, id).unwrap_or(o.pos.cell());
-    // spec: S-0402 claim 8 (a heading-point cell outside the usable area: connected to every refinery)
-    if !w.cells.usable(from) {
-        return true;
-    }
-    let to = w.reference_point(refinery).cell();
-    crate::regions::ensure(w);
-    use crate::regions::Reach;
-    // spec: S-0402 claim 8 (the same reach region, S-0212 claim 4, read for the deck when the harvester is on a bridge deck)
-    let a = crate::regions::reach_read(w, from, z, deck);
-    let b = crate::regions::reach_read(w, to, z, deck);
-    a == b && matches!(a, Reach::Region(_) | Reach::LoneDeck)
-}
-
 /// The ring search with range `range` from cell `from` (S-0402 claim 4).
 pub fn ring_search(w: &mut World, id: ObjectId, from: CellXY, range: i32) -> Option<CellXY> {
-    let reference = crate::occupancy::reference_level(w, id);
+    // spec: S-0402 claim 4 (the harvester's own cell, when its land type is tiberium, whatever the cell holds)
+    if w.cells.cell(from).is_some_and(|c| c.land == land::TIBERIUM) {
+        return Some(from);
+    }
+    let z = zone(w, id)?;
     // design: C7-P5 field cells (quirks.harvest_cell_shared off: the cells other units of the harvester's house are heading for)
-    let taken: BTreeSet<CellXY> = if w.rules().quirks.harvest_cell_shared {
+    let taken = if w.rules().quirks.harvest_cell_shared {
         BTreeSet::new()
     } else {
         heading_for(w, id)
     };
-    ring_search_with(w, from, range, &mut |w, c| {
-        acceptable(w, id, from, c, reference) && !taken.contains(&c)
+    // spec: S-0402 claim 4 (usable, height-aware, with land type tiberium)
+    let candidate = |w: &World, c| {
+        w.cells.cell(c).is_some_and(|x| x.land == land::TIBERIUM)
+            && w.cells.usable(c)
+            && !taken.contains(&c)
+    };
+    // Stop at the first cell needing a region test, then resume the same
+    // traversal with a single immutable mover and source region.
+    let mut cells = ring_cells(w, from, range);
+    let first = cells.find(|&(_, c)| candidate(w, c))?;
+    crate::regions::ensure(w);
+    let crate::regions::Reach::Region(source) = crate::regions::reach_in(w, from, z) else {
+        return None;
+    };
+    let reference = crate::occupancy::reference_level(w, id);
+    let mover = crate::occupancy::Mover::of(w, id)?;
+    first_ring_best(from, std::iter::once(first).chain(cells), |c| {
+        // spec: S-0402 claim 4 (connected by the movement zone and clear for a ground vehicle, S-0209 claim 5)
+        (candidate(w, c)
+            && crate::regions::reach_in(w, c, z) == crate::regions::Reach::Region(source)
+            && crate::occupancy::vehicle_outcome_of(w, &mover, c, reference)
+                == crate::occupancy::Outcome::Clear)
+            .then(|| resource::worth(w, c))
     })
 }
 
@@ -766,67 +757,64 @@ pub(crate) fn ring_search_with(
     if w.cells.cell(from).is_some_and(|c| c.land == land::TIBERIUM) {
         return Some(from);
     }
-    // Every caller's test rejects a cell that is not legal, with no effect,
-    // so the rings past the last that can hold a legal cell find nothing
-    // (#386).
-    let last = range.min(w.cells.ring_limit(from).saturating_add(1));
-    // spec: S-0402 claim 4 (rings k = 1 … R − 1; nothing when R ≤ 1)
-    for k in 1..last {
-        let mut best: Option<(i64, (i32, i32), CellXY)> = None;
-        for b in -k..=k {
-            // The cells of ring k in row b, by increasing a: the whole row
-            // at |b| = k, else its two ends (#386).
-            let step = if b.abs() == k { 1 } else { 2 * k };
-            for a in (-k..=k).step_by(usize::try_from(step).unwrap_or(usize::MAX)) {
-                let c = CellXY::new(from.x + a, from.y + b);
-                if !accept(w, c) {
-                    continue;
-                }
-                let worth = resource::worth(w, c);
-                // spec: S-0402 claim 4 (tie key: top (a, 0), bottom (a, 1), left (b, 2), right (b, 3); the smallest pair)
-                let mut key = (i32::MAX, i32::MAX);
-                if b == -k {
-                    key = key.min((a, 0));
-                }
-                if b == k {
-                    key = key.min((a, 1));
-                }
-                if a == -k {
-                    key = key.min((b, 2));
-                }
-                if a == k {
-                    key = key.min((b, 3));
-                }
-                let better = match best {
-                    None => true,
-                    // spec: S-0402 claim 4 (the acceptable cell of greatest worth; ties to the smallest tie key)
-                    Some((bw, bk, _)) => worth > bw || (worth == bw && key < bk),
-                };
-                if better {
-                    best = Some((worth, key, c));
-                }
-            }
-        }
-        if let Some((_, _, c)) = best {
-            // spec: S-0402 claim 4 (it stops at the first ring that holds an acceptable cell)
-            return Some(c);
-        }
-    }
-    None
+    first_ring_best(from, ring_cells(w, from, range), |c| {
+        accept(w, c).then(|| resource::worth(w, c))
+    })
 }
 
-/// An acceptable cell of the ring search (S-0402 claim 4).
-fn acceptable(w: &mut World, id: ObjectId, from: CellXY, c: CellXY, reference: i32) -> bool {
-    // spec: S-0402 claim 4 (in the usable area, height-aware; land type tiberium)
-    if !w.cells.usable(c) || w.cells.cell(c).is_none_or(|x| x.land != land::TIBERIUM) {
-        return false;
+/// Perimeter cells in scan order, through the last ring that could hold
+/// a legal cell. The iterator does not borrow the world.
+fn ring_cells(w: &World, from: CellXY, range: i32) -> impl Iterator<Item = (i32, CellXY)> + use<> {
+    let last = range.min(w.cells.ring_limit(from).saturating_add(1));
+    // spec: S-0402 claim 4 (rings k = 1 … R − 1; nothing when R ≤ 1)
+    (1..last).flat_map(move |k| {
+        (-k..=k).flat_map(move |b| {
+            // The whole row at |b| = k, else its two ends (#386).
+            let step = if b.abs() == k { 1 } else { 2 * k };
+            (-k..=k)
+                .step_by(usize::try_from(step).unwrap_or(usize::MAX))
+                .map(move |a| (k, CellXY::new(from.x + a, from.y + b)))
+        })
+    })
+}
+
+/// Choose by worth and tie key in the first nonempty ring. The caller
+/// supplies a worth only for acceptable cells.
+fn first_ring_best(
+    from: CellXY,
+    cells: impl Iterator<Item = (i32, CellXY)>,
+    mut worth: impl FnMut(CellXY) -> Option<i64>,
+) -> Option<CellXY> {
+    let mut best: Option<(i64, (i32, i32), CellXY)> = None;
+    let mut chosen_ring = None;
+    for (k, c) in cells {
+        // spec: S-0402 claim 4 (stop after the first ring holding an acceptable cell)
+        if chosen_ring.is_some_and(|ring| ring != k) {
+            break;
+        }
+        let Some(value) = worth(c) else { continue };
+        chosen_ring = Some(k);
+        let (a, b) = (c.x - from.x, c.y - from.y);
+        // spec: S-0402 claim 4 (a corner takes the smaller of its two edge keys)
+        let mut key = (i32::MAX, i32::MAX);
+        if b == -k {
+            key = key.min((a, 0));
+        }
+        if b == k {
+            key = key.min((a, 1));
+        }
+        if a == -k {
+            key = key.min((b, 2)); // spec: S-0402 claim 4 (left edge)
+        }
+        if a == k {
+            key = key.min((b, 3)); // spec: S-0402 claim 4 (right edge)
+        }
+        // spec: S-0402 claim 4 (greatest worth, ties to the smallest key)
+        if best.is_none_or(|(v, t, _)| value > v || (value == v && key < t)) {
+            best = Some((value, key, c));
+        }
     }
-    // spec: S-0402 claim 4 (the movement zone connects it with the harvester's cell)
-    if !cells_connected(w, id, from, c) {
-        return false;
-    }
-    // spec: S-0402 claim 4 (the entry outcome clear for a ground vehicle mover, S-0209 claim 5)
-    crate::occupancy::vehicle_outcome(w, id, c, reference) == crate::occupancy::Outcome::Clear
+    best.map(|(_, _, c)| c)
 }
 
 /// Whether the owner owns a building of one of the harvester's dock types
@@ -874,16 +862,16 @@ pub fn docking_cell(w: &World, refinery: ObjectId) -> Option<CellXY> {
 /// this tether (#185).
 pub(crate) fn tethered(w: &World, id: ObjectId) -> bool {
     // spec: S-0402 claims 10 and 11 and glossary tether link (the harvester and the refinery it docks with are tethered; S-0213 table T3 (b): an order that breaks off that contact ends the tether)
-    w.obj(id)
-        .and_then(|o| o.contact)
-        .is_some_and(|c| live_holders(w, c).contains(&id))
-        && st(w, id).tethered
+    w.obj(id).is_some_and(|o| {
+        o.econ.harvest.as_ref().is_some_and(|s| s.tethered)
+            && o.contact.is_some_and(|c| holders(w, c).contains(&id))
+    })
 }
 
 /// The harvesters docked with a refinery (S-0408 Terms): those holding a
 /// dock slot and contact with it.
 pub fn docked(w: &World, refinery: ObjectId) -> Vec<ObjectId> {
-    live_holders(w, refinery)
+    live_holders(w, refinery).collect()
 }
 
 /// Whether a refinery accepts a harvester (S-0402 claim 10); `waiting`: the
@@ -911,29 +899,36 @@ fn accepts(w: &World, refinery: ObjectId, harvester: ObjectId, waiting: bool) ->
     if waiting {
         return true;
     }
-    let slots = building(w, refinery).map_or(1, |x| x.slots);
-    let holders = live_holders(w, refinery);
     // spec: S-0402 claim 10 (a dock slot free or already held by that harvester)
-    holders.contains(&harvester) || (holders.len() as i32) < slots
+    let slots = building(w, refinery).map_or(1, |x| x.slots);
+    let mut held: usize = 0; // nocite: running count of live holders
+    for holder in live_holders(w, refinery) {
+        if holder == harvester {
+            return true;
+        }
+        held += 1;
+    }
+    (held as i32) < slots
+}
+
+/// Recorded slot holders, including any that have lost contact.
+fn holders(w: &World, refinery: ObjectId) -> &[ObjectId] {
+    w.obj(refinery)
+        .and_then(|b| b.econ.dock.as_ref())
+        .map_or(&[], |d| d.holders.as_slice())
 }
 
 /// The harvesters that hold a slot of a refinery and still hold contact.
-fn live_holders(w: &World, refinery: ObjectId) -> Vec<ObjectId> {
-    w.obj(refinery)
-        .and_then(|b| b.econ.dock.as_ref())
-        .map(|d| {
-            d.holders
-                .iter()
-                .copied()
-                .filter(|&h| w.obj(h).is_some_and(|x| x.contact == Some(refinery)))
-                .collect()
-        })
-        .unwrap_or_default()
+fn live_holders(w: &World, refinery: ObjectId) -> impl Iterator<Item = ObjectId> + '_ {
+    holders(w, refinery)
+        .iter()
+        .copied()
+        .filter(move |&h| w.obj(h).is_some_and(|x| x.contact == Some(refinery)))
 }
 
 /// The harvester takes contact with a refinery and holds a dock slot.
 fn take_contact(w: &mut World, harvester: ObjectId, refinery: ObjectId) {
-    let mut holders = live_holders(w, refinery);
+    let mut holders = docked(w, refinery);
     if !holders.contains(&harvester) {
         holders.push(harvester);
     }
@@ -1014,33 +1009,60 @@ fn distance_3d(w: &World, a: ObjectId, b: ObjectId) -> i64 {
     ) as i64
 }
 
-/// One level of the choice of claim 8: candidates (id, distance, primary)
-/// in order.
-fn pick(c: &[(ObjectId, i64, bool)]) -> Option<ObjectId> {
-    // spec: S-0402 claim 8 (P, the last primary building of the level; the nearest among P and everything after it; no primary: the nearest; ties to the earliest)
-    let from = c.iter().rposition(|x| x.2).unwrap_or(0);
-    let mut best: Option<(ObjectId, i64)> = None;
-    for &(id, d, _) in &c[from..] {
-        if best.is_none_or(|(_, bd)| d < bd) {
-            best = Some((id, d));
-        }
+/// Consider one (id, distance, primary) in order at either level of the choice.
+fn consider_refinery(best: &mut Option<(ObjectId, i64, bool)>, candidate: (ObjectId, i64, bool)) {
+    let (_, distance, primary) = candidate;
+    // spec: S-0402 claim 8 (each primary resets the choice; thereafter nearest, ties to the earliest)
+    if primary || best.is_none_or(|(_, d, _)| distance < d) {
+        *best = Some(candidate);
     }
-    best.map(|b| b.0)
 }
 
 /// The refinery choice of S-0402 claim 8 (`waiting`: the waiting choice of
 /// claim 9, which does not look at slots).
 pub fn choose_refinery(w: &mut World, id: ObjectId, waiting: bool) -> Option<ObjectId> {
-    let o = w.obj(id)?.clone();
-    let owner = o.owner?;
-    let docks = unit(w, id)?.docks.clone();
-    // spec: S-0402 Terms (the holding order: joined when put on the map for the owner, left when it ceases to exist or changes owner; econ::events keeps it)
-    let order = w.houses[usize::from(owner.0)].econ.acquired.clone();
-    let mut bests = Vec::new();
-    for &ty in &docks {
-        let mut cands = Vec::new();
+    let (kind, type_index, owner) = {
+        let o = w.obj(id)?;
+        (o.kind, o.type_index, o.owner?)
+    };
+    if kind != Kind::Vehicle {
+        return None;
+    }
+    let r = w.rules_arc();
+    let hu = r.econ.harvest.vehicles.get(type_index as usize)?;
+    if hu.docks.is_empty() {
+        return None;
+    }
+    let z = zone(w, id)?;
+    let o = w.obj(id)?;
+    let deck = o.layer == Layer::Deck;
+    // spec: S-0207 claim 29, S-0402 claim 8 (track target or current position, not the destination)
+    let from = crate::scatter::vehicle_centre_cell(w, id).unwrap_or(o.pos.cell());
+    let inside = w.cells.usable(from);
+    let mut source = None;
+    let mut connected = |w: &mut World, b| {
+        // spec: S-0402 claim 8 (outside the usable area every refinery is connected)
+        if !inside {
+            return true;
+        }
+        use crate::regions::{Reach, ensure, reach_read};
+        let a = *source.get_or_insert_with(|| {
+            ensure(w);
+            reach_read(w, from, z, deck)
+        });
+        // spec: S-0402 claim 8, S-0212 claim 4 (same reach region or two lone decks)
+        matches!(a, Reach::Region(_) | Reach::LoneDeck)
+            && a == reach_read(w, w.reference_point(b).cell(), z, deck)
+    };
+    // spec: S-0402 Terms (holding order). A region rebuild never changes it.
+    let house = usize::from(owner.0);
+    let count = w.houses[house].econ.acquired.len();
+    let mut best = None;
+    for &ty in &hu.docks {
+        let mut best_of_type = None;
         // spec: S-0402 claim 8 (within each dock type, the owner's candidates by holding order)
-        for &b in &order {
+        for i in 0..count {
+            let b = w.houses[house].econ.acquired[i];
             let Some(bo) = w.obj(b) else { continue };
             if bo.kind != Kind::Building
                 || bo.type_index != ty
@@ -1049,20 +1071,19 @@ pub fn choose_refinery(w: &mut World, id: ObjectId, waiting: bool) -> Option<Obj
             {
                 continue;
             }
+            let primary = bo.econ.building.primary;
             // spec: S-0402 claim 8 (connected by the movement zone, and accepting it)
-            if !connected(w, id, b) || !accepts(w, b, id, waiting) {
+            if !accepts(w, b, id, waiting) || !connected(w, b) {
                 continue;
             }
-            let primary = w.obj(b).is_some_and(|x| x.econ.building.primary);
-            cands.push((b, distance_sq(w, id, b), primary));
+            consider_refinery(&mut best_of_type, (b, distance_sq(w, id, b), primary));
         }
-        if let Some(best) = pick(&cands) {
-            let primary = w.obj(best).is_some_and(|x| x.econ.building.primary);
-            bests.push((best, distance_sq(w, id, best), primary));
+        // spec: S-0402 claim 8 (across types by dock list; a best counts as primary only if it is one)
+        if let Some(candidate) = best_of_type {
+            consider_refinery(&mut best, candidate);
         }
     }
-    // spec: S-0402 claim 8 (across types, the bests by the dock list; a best counts as primary only if it is one)
-    pick(&bests)
+    best.map(|(b, _, _)| b)
 }
 
 /// The standard delay of the current behaviour (S-0215 claim 6).
@@ -1095,7 +1116,7 @@ pub fn process_harvest(w: &mut World, id: ObjectId) -> i32 {
         }
         return 1;
     }
-    match st(w, id).phase {
+    match phase(w, id) {
         Phase::Seeking => seeking(w, id),
         Phase::Loading => loading(w, id),
         Phase::Returning => returning(w, id),
@@ -1121,10 +1142,9 @@ pub fn process_harvest(w: &mut World, id: ObjectId) -> i32 {
 /// or weed-flag building, to the cell of S-0212's nearby-cell search with
 /// claim 13's settings.
 fn step_off_refinery(w: &mut World, id: ObjectId) {
-    let Some(o) = w.obj(id).cloned() else {
+    let Some(c) = w.obj(id).map(|o| o.pos.cell()) else {
         return;
     };
-    let c = o.pos.cell();
     // spec: S-0402 claim 13 (a refinery-flag building, or a weed-flag building, Import mapping)
     let Some(b) = w
         .cells
@@ -1164,8 +1184,7 @@ fn seeking(w: &mut World, id: ObjectId) -> i32 {
     }
     // spec: S-0402 claim 17 (the seeking drop holds for a harvester whose current locomotor is the teleport locomotor at the test, whether or not its type has the teleporter flag; not for a flagged type moving by another locomotor, S-0417 claim 16)
     let drops = |w: &World| crate::teleport::is_teleporter(w, id);
-    let s = st(w, id);
-    if let Some(c) = s.remembered {
+    if let Some(c) = st(w, id).and_then(|s| s.remembered) {
         // spec: S-0402 claim 3 (a remembered cell: it drives there and forgets it; no search)
         if let Some(x) = state(w, id) {
             x.remembered = None;
@@ -1233,20 +1252,19 @@ fn loading(w: &mut World, id: ObjectId) -> i32 {
     if counter(w, id) < 9 {
         return 1;
     }
-    let Some(o) = w.obj(id).cloned() else {
+    let Some((has_dest, cell)) = w.obj(id).map(|o| (o.dest.is_some(), o.pos.cell())) else {
         return 1;
     };
     // spec: S-0402 claim 5 table (a destination: no step, it stays in loading)
-    if o.dest.is_some() {
+    if has_dest {
         return 1;
     }
-    let cell = o.pos.cell();
     if capacity(w, id) == 0 {
         // spec: S-0402 claim 5 table and Edge cases (capacity 0: no bale, counter unchanged; then counted as full)
         return now_full(w, id, cell);
     }
-    if full(w, id) || w.cells.cell(cell).is_none_or(|c| c.land != land::TIBERIUM) {
-        let was_full = full(w, id);
+    let was_full = full(w, id);
+    if was_full || w.cells.cell(cell).is_none_or(|c| c.land != land::TIBERIUM) {
         if let Some(x) = state(w, id) {
             // spec: S-0402 claim 5 table (a failure because full or off the field: counter 0, period 0 until the next processing in loading)
             x.counter.zero(t);
@@ -1385,12 +1403,15 @@ fn queueing_cell(w: &mut World, refinery: ObjectId) -> Option<CellXY> {
 /// matching row of claim 10's table applies. Every processing is followed
 /// by the next after the standard delay of *enter*.
 pub fn process_enter(w: &mut World, id: ObjectId) -> i32 {
-    let Some(o) = w.obj(id).cloned() else {
+    let Some((contact, dest, pos_cell, kind, type_index)) = w
+        .obj(id)
+        .map(|o| (o.contact, o.dest, o.pos.cell(), o.kind, o.type_index))
+    else {
         return 1;
     };
-    let refinery = match o.contact {
+    let refinery = match contact {
         Some(r) if w.obj(r).is_some() => Some(r),
-        _ => match o.dest {
+        _ => match dest {
             // spec: S-0402 claim 2 and Terms (an enter order on a refinery, a building of one of the harvester's dock types, starts docking directly; any other building is no refinery)
             Some(Target::Object(r)) if of_dock_type(w, id, r) && accepts(w, r, id, false) => {
                 take_contact(w, id, r);
@@ -1415,10 +1436,10 @@ pub fn process_enter(w: &mut World, id: ObjectId) -> i32 {
         repeated_dock_test(w, id);
         return standard(w, id);
     };
-    if o.pos.cell() != dc {
+    if pos_cell != dc {
         // spec: S-0402 claim 10 row 2 (not on the docking cell: its destination is set to it, an ordinary move)
         // spec: S-0402 claim 10 row 2 (revision 26: the docking cell is offered at each such processing; an unchanged offer is ignored unless pending destination refresh makes it effective, S-0207 claim 27, so it reaches the dock test again after a fallback)
-        if o.dest != Some(Target::Cell(dc)) || crate::refresh::pending(w, id) {
+        if dest != Some(Target::Cell(dc)) || crate::refresh::pending(w, id) {
             // spec: S-0402 claim 10a (the path computation on an offer of the docking cell waits for a running retry delay like any fresh search) and S-0212 claim 21 (r97: those offers are left to S-0402 claim 10a, so the change to the docking cell does not end the delay)
             let held = crate::path::running_delay(w, id);
             drive_to(w, id, Target::Cell(dc));
@@ -1437,10 +1458,7 @@ pub fn process_enter(w: &mut World, id: ObjectId) -> i32 {
     // spec: S-0402 claim 10 and Constants (the facing aimed at on the docking cell: exactly 16384)
     const DOCK_FACING: u16 = 16384;
     if w.body_facing(id) != DOCK_FACING {
-        let rate = w
-            .rules()
-            .unit(o.kind, o.type_index)
-            .map_or(0, |u| u.turn_rate);
+        let rate = w.rules().unit(kind, type_index).map_or(0, |u| u.turn_rate);
         if let Some(ob) = w.obj_mut(id) {
             // spec: S-0402 claim 10 row 3 (facing not exactly 16384: it turns its body on the spot towards 16384)
             ob.body.turn_to(DOCK_FACING, t, rate);
@@ -1546,10 +1564,10 @@ pub fn process_unload(w: &mut World, id: ObjectId) -> i32 {
     let stale = w.rules().quirks.stale_suspended_revert; // spec: S-0215 Edge cases (quirks.stale_suspended_revert)
     let t = w.tick;
     let zs = zero_stalls(w);
-    let Some(o) = w.obj(id).cloned() else {
+    let Some((start, no_contact_now)) = w.obj(id).map(|o| (o.beh.start_tick, o.contact.is_none()))
+    else {
         return 1;
     };
-    let start = o.beh.start_tick;
     if let Some(s) = state(w, id)
         && s.unload_start != Some(start)
     {
@@ -1557,11 +1575,10 @@ pub fn process_unload(w: &mut World, id: ObjectId) -> i32 {
         s.unloading = false;
         s.finishing = false;
     }
-    if o.contact.is_none() {
+    if no_contact_now {
         return no_contact(w, id);
     }
-    let s = st(w, id);
-    if !s.unloading {
+    let Some(s) = st(w, id).filter(|s| s.unloading) else {
         if !facing_east(w, id) {
             let rate = w
                 .obj(id)
@@ -1585,7 +1602,7 @@ pub fn process_unload(w: &mut World, id: ObjectId) -> i32 {
             crate::depot_anim::docking(w, b);
         }
         return standard(w, id);
-    }
+    };
     let Some(b) = west_building(w, id) else {
         if !s.finishing {
             // spec: S-0402 claim 11 (unloading, no building in the neighbouring cell: breaks off contact, harvest with an immediate start)
@@ -1693,11 +1710,11 @@ fn no_contact(w: &mut World, id: ObjectId) -> i32 {
 fn finish(w: &mut World, id: ObjectId) -> i32 {
     let stale = w.rules().quirks.stale_suspended_revert; // spec: S-0215 Edge cases (quirks.stale_suspended_revert)
     let t = w.tick;
-    let Some(o) = w.obj(id).cloned() else {
+    let Some((has_dest, queued)) = w.obj(id).map(|o| (o.dest.is_some(), o.beh.queued)) else {
         return 1;
     };
     leave_unloading(w, id);
-    if o.dest.is_some() && o.beh.queued.is_some_and(|b| b != Behaviour::Harvest) {
+    if has_dest && queued.is_some_and(|b| b != Behaviour::Harvest) {
         // spec: S-0402 claim 11 (finishing with a destination and a queued behaviour other than harvest: leaves the unloading state, stops if moving, starts the queued behaviour if ready; contact kept)
         if crate::occupancy::in_progress(w, id) {
             crate::drive::stop(w, id);
@@ -1801,11 +1818,14 @@ fn sale_scatter(w: &mut World, id: ObjectId) {
 pub fn grand_opening(w: &mut World, building: ObjectId) {
     use glasnost_rules::sim::LocomotionClass;
     let stale = w.rules().quirks.stale_suspended_revert; // spec: S-0215 Edge cases (quirks.stale_suspended_revert)
-    let Some(b) = w.obj(building).cloned() else {
+    let Some((owner, type_index, start_price, tl)) = w
+        .obj(building)
+        .map(|b| (b.owner, b.type_index, b.econ.start_price, b.pos.cell()))
+    else {
         return;
     };
-    let Some(owner) = b.owner else { return };
-    let Some(free) = super::production::free_unit(w, b.type_index) else {
+    let Some(owner) = owner else { return };
+    let Some(free) = super::production::free_unit(w, type_index) else {
         return;
     };
     let player = w
@@ -1813,9 +1833,9 @@ pub fn grand_opening(w: &mut World, building: ObjectId) {
         .get(usize::from(owner.0))
         .is_some_and(|h| h.role == HouseRole::Player);
     if player
-        && let Some(sp) = b.econ.start_price
+        && let Some(sp) = start_price
         && sp != 0
-        && sp <= super::sell::adjusted_cost(w, b.type_index)
+        && sp <= super::sell::adjusted_cost(w, type_index)
     {
         // spec: S-0402 claim 18 (a produced building of a player house whose start price is not 0 and not above the adjusted cost C gets none)
         return;
@@ -1825,7 +1845,6 @@ pub fn grand_opening(w: &mut World, building: ObjectId) {
     };
     // spec: S-0402 claim 18 (a new vehicle of the free unit's type, owned by the building's owner; the object creation draw)
     let unit = crate::objects::create(w, free.kind, free.index, Some(owner));
-    let tl = b.pos.cell();
     let refc = w.reference_point(building).cell();
     // spec: S-0402 claim 18 and Constants (the first place: the cell in step direction 4, map south, of the reference point's cell)
     let (dx, dy) = crate::regions::STEPS[4];
@@ -1978,11 +1997,11 @@ pub fn pay(w: &mut World, refinery: ObjectId, tib: usize, amount: i32) {
 /// *guard* (claim 13 for the neutral and special houses, claim 17 for a
 /// chrono miner of a player house). Returns whether one applied.
 pub fn guard_rule(w: &mut World, id: ObjectId) -> bool {
-    let Some(u) = unit(w, id).cloned() else {
+    let Some((harvester, teleporter)) = unit(w, id).map(|u| (u.harvester, u.teleporter)) else {
         return false;
     };
     // spec: S-0402 claim 14 and Import mapping (Harvester: claim 13's guard rows apply to a slave miner only when its type has the harvester flag, a field separate from the enslaves field; the weeder's row is a later revision's)
-    if !u.harvester {
+    if !harvester {
         return false;
     }
     let Some(owner) = w.obj(id).and_then(|o| o.owner) else {
@@ -1992,7 +2011,7 @@ pub fn guard_rule(w: &mut World, id: ObjectId) -> bool {
     let applies = if !h.human {
         // spec: S-0402 claim 13 (the computer-controlled rule, kept by the neutral and special houses and a test-only computer-controlled player house, glossary: a refinery of its dock types and no no-field record)
         owns_dock(w, id) && !h.econ.harvest.no_field
-    } else if u.teleporter {
+    } else if teleporter {
         // spec: S-0402 claim 17 (a chrono miner: a neighbouring building of its owner with the refinery flag, or full and still moving; every player house)
         let Some(c) = w.obj(id).map(|o| o.pos.cell()) else {
             return false;
@@ -2056,29 +2075,34 @@ pub fn wake_rule(
 /// Whether S-0402 claim 14's wake-up rule holds for a slave master in play
 /// ([`wake_rule`] is the rule itself).
 pub fn slave_wake_rule_holds(w: &mut World, id: ObjectId) -> bool {
-    let Some(g) = w.obj(id).and_then(|o| o.econ.group.clone()) else {
-        return false;
-    };
-    let Some(o) = w.obj(id).cloned() else {
+    let Some((group_state, last_rest, owner, here, start_tick)) = w.obj(id).and_then(|o| {
+        let g = o.econ.group.as_ref()?;
+        Some((
+            g.state,
+            g.last_rest,
+            o.owner,
+            o.pos.cell(),
+            o.beh.start_tick,
+        ))
+    }) else {
         return false;
     };
     let r = w.rules_arc();
     // spec: S-0402 claim 14 (the group at rest: no slave sent out since the group last came together)
-    let at_rest = g.state == super::slaves::GroupState::AtRest;
+    let at_rest = group_state == super::slaves::GroupState::AtRest;
     // spec: S-0402 claim 14 (who takes the owner alternative, Q-1990: in our engine the neutral and special houses and a test-only computer-controlled player house; a person's house and an AI house take the human-controlled alternatives, glossary *AI house*)
-    let computer = o.owner.is_some_and(|h| !w.houses[usize::from(h.0)].human);
-    let here = o.pos.cell();
+    let computer = owner.is_some_and(|h| !w.houses[usize::from(h.0)].human);
     let on_ore = w.cells.cell(here).is_some_and(|c| c.land == land::TIBERIUM);
     let range = r.econ.harvest.slave_short_scan;
     wake_rule(
         r.econ.harvest.kick_delay,
-        o.beh.start_tick,
+        start_tick,
         w.tick,
         at_rest,
         computer,
         on_ore,
         // spec: S-0402 claim 14 (s_g, the group's last-rest tick; initially 0, claim 21)
-        g.last_rest,
+        last_rest,
         r.quirks.slave_kick_delay_wraps,
         // spec: S-0402 claim 14 (the short-scan test: the ring search from the miner with the slave-miner short scan range)
         || ring_search(w, id, here, range).is_some(),
@@ -2103,6 +2127,112 @@ pub fn unload_is_harvesting(w: &World, id: ObjectId) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testkit;
+
+    // spec: S-0402 claim 5 and F6 (the default zero period, with both quirk settings)
+    #[test]
+    fn polling_without_harvest_state_uses_the_default_counter_schedule() {
+        let mut r = testkit::ruleset();
+        for stalls in [true, false] {
+            r.globals.quirks.zero_load_period_stalls = stalls;
+            // nocite: synthetic map, seed, placement and polling tick
+            let mut w = testkit::game_with(&r, 20, 7);
+            let id = testkit::spawn(&mut w, Kind::Vehicle, "CART", 0, CellXY::new(20, 20), 0);
+            w.tick = 11;
+            assert_eq!(counter(&w, id), if stalls { 0 } else { w.tick });
+            assert_eq!(phase(&w, id), Phase::Seeking);
+            assert!(load(&w, id).is_empty());
+            assert_eq!(state_of(&w, id), HarvestState::default());
+            assert!(st(&w, id).is_none());
+        }
+    }
+
+    // spec: S-0402 claim 4 (an empty search, then tied corners in the first eligible ring)
+    #[test]
+    fn field_search_defers_regions_and_breaks_corner_ties_by_edge() {
+        use glasnost_rules::sim::{LandRow, LandType};
+        let mut r = testkit::ruleset();
+        r.sim
+            .land_types
+            .insert(LandType::Tiberium, LandRow::default());
+        let mut w = testkit::game_with(&r, 20, 7);
+        let from = CellXY::new(20, 20);
+        let id = testkit::spawn(&mut w, Kind::Vehicle, "CART", 0, from, 0);
+        w.regions.dirty = true;
+        assert_eq!(ring_search(&mut w, id, from, 500), None);
+        assert!(w.regions.dirty);
+        let top_right = CellXY::new(21, 19);
+        let bottom_left = CellXY::new(19, 21);
+        for c in [top_right, bottom_left] {
+            w.cells.grid.get_mut(c).unwrap().land = land::TIBERIUM;
+        }
+        assert_eq!(ring_search(&mut w, id, from, 1), None);
+        assert!(w.regions.dirty);
+        // The bottom edge's (-1, 1) beats the right edge's (-1, 3).
+        assert_eq!(ring_search(&mut w, id, from, 3), Some(bottom_left));
+        assert!(!w.regions.dirty);
+        let found = ring_search_with(&mut w, from, 3, &mut |_, c| {
+            assert!((c.x - from.x).abs() <= 1 && (c.y - from.y).abs() <= 1);
+            c == top_right || c == bottom_left
+        });
+        assert_eq!(found, Some(bottom_left));
+    }
+
+    // spec: S-0402 claims 8 and 10 (only an accepting building of an owned dock type needs a region test)
+    #[test]
+    fn refinery_search_defers_regions_until_a_candidate_needs_them() {
+        let mut r = testkit::combat_ruleset();
+        r.sim.vehicles.get_mut("CART").unwrap().econ.dock = Some(vec!["TOWER".into()]);
+        let mut w = testkit::game_with(&r, 20, 7);
+        let id = testkit::spawn(&mut w, Kind::Vehicle, "CART", 0, CellXY::new(20, 20), 0);
+        let other = testkit::spawn(&mut w, Kind::Vehicle, "BUGGY", 0, CellXY::new(21, 20), 0);
+        w.regions.dirty = true;
+        assert_eq!(choose_refinery(&mut w, id, false), None);
+        assert!(w.regions.dirty);
+        let b = testkit::spawn(&mut w, Kind::Building, "TOWER", 0, CellXY::new(23, 20), 0);
+        w.regions.dirty = true;
+        assert_eq!(choose_refinery(&mut w, other, false), None);
+        assert!(w.regions.dirty);
+        w.obj_mut(b).unwrap().econ.building.switched_off = true;
+        for waiting in [false, true] {
+            assert_eq!(choose_refinery(&mut w, id, waiting), None);
+            assert!(w.regions.dirty);
+        }
+        w.obj_mut(b).unwrap().econ.building.switched_off = false;
+        assert_eq!(choose_refinery(&mut w, id, true), Some(b));
+        assert!(!w.regions.dirty);
+        assert_eq!(choose_refinery(&mut w, id, false), Some(b));
+    }
+
+    // spec: S-0402 claim 8, scenario H4 parts c and i (holding and dock-list ties, primary overrides)
+    #[test]
+    fn refinery_choice_keeps_first_ties_and_only_the_winners_primary_flag() {
+        let mut r = testkit::combat_ruleset();
+        r.registries
+            .get_mut("buildings")
+            .unwrap()
+            .push("MILL".into());
+        let mill = r.sim.buildings["TOWER"].clone();
+        r.sim.buildings.insert("MILL".into(), mill);
+        r.sim.vehicles.get_mut("CART").unwrap().econ.dock =
+            Some(vec!["TOWER".into(), "MILL".into()]);
+        // nocite: synthetic map, seed and placements, with one-cell foundations
+        let mut w = testkit::game_with(&r, 20, 7);
+        let id = testkit::spawn(&mut w, Kind::Vehicle, "CART", 0, CellXY::new(20, 20), 0);
+        // All three tie. TOWER comes first in the dock list even though MILL was placed first.
+        testkit::spawn(&mut w, Kind::Building, "MILL", 0, CellXY::new(20, 23), 0);
+        let first = testkit::spawn(&mut w, Kind::Building, "TOWER", 0, CellXY::new(23, 20), 0);
+        testkit::spawn(&mut w, Kind::Building, "TOWER", 0, CellXY::new(17, 20), 0);
+        assert_eq!(choose_refinery(&mut w, id, false), Some(first));
+        // The later primary mill supersedes the nearer mill and the primary tower.
+        let far = testkit::spawn(&mut w, Kind::Building, "MILL", 0, CellXY::new(20, 25), 0);
+        w.obj_mut(first).unwrap().econ.building.primary = true;
+        w.obj_mut(far).unwrap().econ.building.primary = true;
+        assert_eq!(choose_refinery(&mut w, id, false), Some(far));
+        // A closer mill wins its type but is not primary and is farther than the tower.
+        testkit::spawn(&mut w, Kind::Building, "MILL", 0, CellXY::new(20, 16), 0);
+        assert_eq!(choose_refinery(&mut w, id, false), Some(first));
+    }
 
     // spec: S-0402 claim 4 (rings k = 1 … R − 1 around the cell; it stops at the first ring that holds an acceptable cell)
     #[test]
