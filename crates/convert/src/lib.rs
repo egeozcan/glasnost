@@ -43,7 +43,8 @@ mod turrets_tests;
 #[cfg(test)]
 mod refs_tests;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex};
 
 use glasnost_ini::{Document, Quirks as IniQuirks};
 use glasnost_rules::jsonc::Node;
@@ -55,7 +56,7 @@ use inputs::{DigestCheck, InputFile, Inputs, Parsed};
 use layers::{GameKind, Layer, LayerQuirks, Outcome, Role, Warning};
 
 /// What to import.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct ImportOptions {
     /// Kind of game: decides the game-mode layer and the side order.
     pub game: GameKind,
@@ -81,6 +82,70 @@ pub struct ImportOptions {
     /// art lookup (S-0005 claim 13a). Default: the first country that has
     /// a side.
     pub country: Option<String>,
+    /// Whether to record per-value provenance and build `coverage.csv` rows
+    /// (needed for `rules explain`, viewer diagnostics and CLI reports).
+    /// Defaults to `true`.
+    pub diagnostics: bool,
+}
+
+impl Default for ImportOptions {
+    fn default() -> Self {
+        Self {
+            game: Default::default(),
+            mode_file: None,
+            mode: Default::default(),
+            map: None,
+            theater: None,
+            ini: Default::default(),
+            quirks: Default::default(),
+            art: Default::default(),
+            sim: Default::default(),
+            country: None,
+            diagnostics: true,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct CachedArtDoc {
+    doc: Arc<Document>,
+    // Callers can edit art_file.bytes in place. Keep the exact input of
+    // this parse, sharing its immutable snapshot across Import clones.
+    bytes: Arc<[u8]>,
+}
+
+/// Interior-mutable cache of the parsed art document under default INI quirks.
+/// Keeps `Import: Clone + Debug + Send + Sync` while updating the cache if
+/// `Import::art_file` is mutated or replaced, or if the import used non-default
+/// INI quirks.
+struct ArtDocCache(Mutex<Option<CachedArtDoc>>);
+
+impl ArtDocCache {
+    fn new(initial: Option<CachedArtDoc>) -> Self {
+        Self(Mutex::new(initial))
+    }
+
+    fn get(&self) -> Option<CachedArtDoc> {
+        self.0.lock().ok().and_then(|g| g.clone())
+    }
+
+    fn set(&self, entry: Option<CachedArtDoc>) {
+        if let Ok(mut g) = self.0.lock() {
+            *g = entry;
+        }
+    }
+}
+
+impl Clone for ArtDocCache {
+    fn clone(&self) -> Self {
+        Self::new(self.get())
+    }
+}
+
+impl std::fmt::Debug for ArtDocCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("ArtDocCache").field(&self.get()).finish()
+    }
 }
 
 /// The result of an import.
@@ -103,11 +168,47 @@ pub struct Import {
     pub arts: std::collections::BTreeMap<(kinds::Kind, usize), art::TypeArt>,
     /// The art database as read, for the art keys the renderer reads.
     pub art_file: Option<InputFile>,
+    /// Cached parse of `art_file` under default INI quirks, reused by
+    /// renderers and loaders and refreshed if `art_file` changes.
+    art_doc: ArtDocCache,
     /// Each vehicle type's turret table (S-0105 Terms, claim 43 and Import
     /// mapping), by registration index, as
     /// `quirks.turret_table_fixed_type_only` gives it; a type left out has
     /// an all-*none* table.
     pub turret_tables: std::collections::BTreeMap<usize, turrets::TurretTable>,
+}
+
+impl Import {
+    /// The art database as a parsed [`Document`] under default INI quirks
+    /// (empty when no art file was read). Reuses the cached document unless
+    /// [`Import::art_file`] was modified or replaced, in which case the new
+    /// parse is cached for subsequent calls.
+    pub fn art_document(&self) -> Arc<Document> {
+        let Some(f) = &self.art_file else {
+            return Arc::new(Document::empty(IniQuirks::default()));
+        };
+        if let Some(cached) = self.art_doc.get()
+            && cached.bytes.as_ref() == f.bytes.as_slice()
+        {
+            return cached.doc;
+        }
+        let doc = Arc::new(Document::parse(
+            &f.bytes,
+            IniQuirks::default(),
+            &mut Vec::new(),
+        ));
+        self.art_doc.set(Some(CachedArtDoc {
+            doc: Arc::clone(&doc),
+            bytes: Arc::from(f.bytes.as_slice()),
+        }));
+        doc
+    }
+
+    /// Replaces [`Import::art_file`] and clears any cached parsed document.
+    pub fn set_art_file(&mut self, file: Option<InputFile>) {
+        self.art_file = file;
+        self.art_doc.set(None);
+    }
 }
 
 /// Imports the rules and art of the install mounted in `vfs`, whose search
@@ -248,40 +349,54 @@ async fn look_up_art(
         asked: Default::default(),
     };
     let _ = art::lookup(&import.outcome, art_doc, theater, &files, &options.art);
-    let asked: Vec<Vec<u8>> = files.asked.borrow().iter().cloned().collect();
-    // design: perf (#572): each model's section count, by the exact name
-    // it was read under, so the voxel-animation pass below does not read
-    // and parse the same model again (None: unresolved, unread or rejected)
-    let mut models: BTreeMap<Vec<u8>, Option<usize>> = BTreeMap::new();
+    let asked = files.asked.take();
+    // design: perf (#572): retain the section count by exact model name so
+    // voxel animations can reuse the validation done for the first pass.
+    let mut models = BTreeMap::new();
+    let mut requests = Vec::new();
     for name in asked {
-        let ok = match files.vfs.resolve_bytes(&name) {
-            Some(r) => match files.vfs.read_resolved(&r).await {
-                Ok(bytes) if name.to_ascii_lowercase().ends_with(b".vxl") => {
-                    let limbs = glasnost_fmt::vxl::Vxl::parse(&bytes)
-                        .ok()
-                        .map(|v| v.limbs.len());
-                    models.insert(name.clone(), limbs);
-                    limbs.is_some()
-                }
-                Ok(bytes) => glasnost_fmt::hva::Hva::parse(&bytes).is_ok(),
-                Err(_) => false,
-            },
-            None => false,
-        };
-        files.valid.insert(name, ok);
+        if let Some(file) = vfs.resolve_bytes(&name) {
+            requests.push((name, file));
+        } else {
+            files.valid.insert(name, false);
+        }
     }
+    vfs.visit_resolved(requests, |name, result| {
+        let valid = match result {
+            Ok(bytes) if name.to_ascii_lowercase().ends_with(b".vxl") => {
+                let limbs = glasnost_fmt::vxl::Vxl::validate_limb_count(&bytes).ok();
+                models.insert(name.clone(), limbs);
+                limbs.is_some()
+            }
+            Ok(bytes) => glasnost_fmt::hva::Hva::parse(&bytes).is_ok(),
+            Err(_) => false,
+        };
+        files.valid.insert(name, valid);
+    })
+    .await;
     // Second pass with the files' validity known.
     let (mut arts, notes) = art::lookup(&import.outcome, art_doc, theater, &files, &options.art);
     // design: perf (#572): each sprite's frame count and canvas height, by
-    // file name, read and parsed once for the three passes below (None:
-    // unresolved, unread or rejected by the parse)
-    let mut sprites: BTreeMap<Vec<u8>, Option<(i32, i32)>> = BTreeMap::new();
+    // file name. Probes can include pixel bytes, but only headers are parsed.
+    let mut wanted_sprites: BTreeSet<Vec<u8>> = BTreeSet::new();
+    for a in arts.values() {
+        if let Some(f) = a.building_sprites.get("buildup") {
+            wanted_sprites.insert(f.clone());
+        }
+        if let Some(f) = a.middle_sprite.as_ref() {
+            wanted_sprites.insert(f.clone());
+        }
+        if let Some(f) = a.sprite.as_ref() {
+            wanted_sprites.insert(f.clone());
+        }
+    }
+    let sprites = load_sprite_facts(vfs, wanted_sprites).await;
     // spec: S-0108 claim 5 (the construction range is set when the build-up sprite is loaded: n = ⌊N_b / 2⌋ from its image-frame count)
     for a in arts.values_mut() {
         let Some(f) = a.building_sprites.get("buildup") else {
             continue;
         };
-        if let Some((frames, _)) = sprite_facts(vfs, &mut sprites, f).await {
+        if let Some((frames, _)) = sprites.get(f).copied().flatten() {
             a.buildup_frames = Some(frames);
         }
     }
@@ -290,7 +405,7 @@ async fn look_up_art(
         let Some(f) = a.middle_sprite.as_ref() else {
             continue;
         };
-        if let Some((frames, _)) = sprite_facts(vfs, &mut sprites, f).await {
+        if let Some((frames, _)) = sprites.get(f).copied().flatten() {
             a.middle_sprite_frames = Some(frames);
         }
     }
@@ -299,44 +414,53 @@ async fn look_up_art(
         let Some(f) = a.sprite.as_ref() else {
             continue;
         };
-        if let Some((frames, height)) = sprite_facts(vfs, &mut sprites, f).await {
+        if let Some((frames, height)) = sprites.get(f).copied().flatten() {
             a.sprite_frames = Some(frames);
             a.sprite_height = Some(height);
         }
     }
     // spec: S-0317 claim 23 (a piece draws one section of its own model; the importer warns for an index outside the model's sections)
+    let mut missing_voxels: BTreeSet<Vec<u8>> = BTreeSet::new();
+    for ((kind, _), a) in &arts {
+        if *kind == kinds::Kind::VoxelAnimations
+            && let Some(f) = a.voxels.get("body")
+            && !models.contains_key(f)
+        {
+            missing_voxels.insert(f.clone());
+        }
+    }
+    let requests = missing_voxels.into_iter().filter_map(|name| {
+        let file = vfs.resolve_bytes(&name)?;
+        Some((name, file))
+    });
+    vfs.visit_resolved(requests, |name, result| {
+        let limbs = result
+            .ok()
+            .and_then(|b| glasnost_fmt::vxl::Vxl::validate_limb_count(&b).ok());
+        models.insert(name, limbs);
+    })
+    .await;
     for ((kind, _), a) in arts.iter_mut() {
         if *kind != kinds::Kind::VoxelAnimations {
             continue;
         }
-        let Some(f) = a.voxels.get("body") else {
-            continue;
-        };
-        if let Some(known) = models.get(f) {
-            if let Some(n) = known {
-                a.voxel_sections = Some(*n);
-            }
-            continue;
-        }
-        let Some(r) = vfs.resolve_bytes(f) else {
-            continue;
-        };
-        if let Ok(bytes) = vfs.read_resolved(&r).await
-            && let Ok(vxl) = glasnost_fmt::vxl::Vxl::parse(&bytes)
+        if let Some(f) = a.voxels.get("body")
+            && let Some(Some(n)) = models.get(f)
         {
-            a.voxel_sections = Some(vxl.limbs.len());
+            a.voxel_sections = Some(*n);
         }
     }
     // spec: S-0005 claim 13 (the loading archives are released before play)
     vfs.finish_loading();
     let in_play = |n: &[u8]| vfs.resolve_bytes(n).is_some();
     art::note_vanishing_sprites(&mut arts, &in_play, &options.art);
-    emit::attach_art(
+    emit::attach_art_with(
         &mut import.tree,
         &mut import.provenance,
         &import.outcome,
         &arts,
         theater,
+        options.diagnostics,
     );
     import.arts = arts;
     let art_label = import
@@ -386,30 +510,137 @@ fn attach_sim(
     }
 }
 
-/// The frame count and canvas height of the sprite file `name`, once per
-/// name: `None` when it does not resolve, cannot be read or its parse
-/// rejects it.
-// design: perf (#572)
-async fn sprite_facts(
+/// Exact SHP header+frame-table length when `prefix` starts with a valid
+/// SHP-TS file header (`u16 0`, width, height, frame count).
+fn shp_table_bytes(prefix: &[u8], file_len: u64) -> Option<u64> {
+    if prefix.len() < glasnost_fmt::shp::HEADER_LEN || prefix[0] != 0 || prefix[1] != 0 {
+        return None;
+    }
+    let count = u64::from(u16::from_le_bytes([prefix[6], prefix[7]]));
+    let needed = (glasnost_fmt::shp::HEADER_LEN as u64)
+        .saturating_add(count.saturating_mul(glasnost_fmt::shp::FRAME_HEADER_LEN as u64));
+    (needed <= file_len).then_some(needed)
+}
+
+/// Parse only complete SHP frame tables. The ordinary parser still checks
+/// every frame's compression exactly as it does for a full sprite.
+fn sprite_facts(bytes: &[u8]) -> Option<(i32, i32)> {
+    let shp = glasnost_fmt::shp::Shp::parse(bytes).ok()?;
+    Some((i32::try_from(shp.frames.len()).ok()?, i32::from(shp.height)))
+}
+
+/// Read frame counts and canvas heights once per name (#572). A 1 KiB
+/// archive probe covers 42 frames. Loose files cannot share a window,
+/// so probe 4 KiB (170 frames) to avoid a second read more often. Shared
+/// windows can include pixels, but only headers are parsed. Request missing
+/// table bytes separately and retry a failed partial read with the whole file.
+async fn load_sprite_facts(
     vfs: &Vfs,
-    cache: &mut BTreeMap<Vec<u8>, Option<(i32, i32)>>,
-    name: &[u8],
-) -> Option<(i32, i32)> {
-    if let Some(known) = cache.get(name) {
-        return *known;
+    names: BTreeSet<Vec<u8>>,
+) -> BTreeMap<Vec<u8>, Option<(i32, i32)>> {
+    use glasnost_vfs::{MountError, Resolved, ResolvedRange};
+
+    let probe_len = |file: &Resolved| match file {
+        Resolved::Member(_) => 1024,
+        Resolved::Loose { .. } => 4096,
+    };
+    // Reserve half the 4 MiB output budget for retained prefixes (counting
+    // each overlapping entry separately), half for missing table bytes.
+    // Even the largest table (u16 frame count) fits in one suffix batch.
+    const HALF_BATCH_BYTES: u64 = 2 * 1024 * 1024;
+    const MAX_PREFIX: u64 = 16 * 1024;
+    const BATCH_COUNT: usize = (HALF_BATCH_BYTES / MAX_PREFIX) as usize;
+
+    let mut out = BTreeMap::new();
+    let mut requests = Vec::new();
+    for name in names {
+        if let Some(file) = vfs.resolve_bytes(&name) {
+            requests.push((name, file));
+        } else {
+            out.insert(name, None);
+        }
     }
-    let mut facts = None;
-    if let Some(r) = vfs.resolve_bytes(name)
-        && let Ok(bytes) = vfs.read_resolved(&r).await
-        && let Ok(shp) = glasnost_fmt::shp::Shp::parse(&bytes)
-    {
-        facts = Some((
-            i32::try_from(shp.frames.len()).unwrap_or(i32::MAX),
-            i32::from(shp.height),
-        ));
+
+    // Keep adjacent tables in the same batch even when their names are
+    // far apart. Invalid locations still get their individual read errors.
+    requests.sort_by_cached_key(|(_, file)| {
+        vfs.locate_resolved(file)
+            .map(|loc| (loc.source, loc.offset))
+            .map_err(|_| ())
+    });
+    let mut remaining = requests.into_iter().peekable();
+    while let Some((_, first)) = remaining.peek() {
+        let probe = probe_len(first);
+        let (names, files): (Vec<_>, Vec<_>) =
+            std::iter::from_fn(|| remaining.next_if(|(_, file)| probe_len(file) == probe))
+                .take(BATCH_COUNT)
+                .unzip();
+        let prefixes = vfs
+            .read_resolved_prefixes_adaptive(&files, probe, |_, bytes, len| {
+                shp_table_bytes(bytes, len).map(|n| n.min(MAX_PREFIX))
+            })
+            .await;
+        let mut suffixes = Vec::new();
+        let mut retry = Vec::new();
+        for ((name, file), result) in names.into_iter().zip(files).zip(prefixes) {
+            match result {
+                Ok(prefix) => {
+                    let offset = prefix.len() as u64;
+                    if let Some(needed) = shp_table_bytes(&prefix, file.len())
+                        && needed > offset
+                    {
+                        let range = ResolvedRange {
+                            file,
+                            offset,
+                            len: needed - offset,
+                        };
+                        suffixes.push((name, prefix, range));
+                    } else {
+                        out.insert(name, sprite_facts(&prefix));
+                    }
+                }
+                Err(MountError::Io(_)) if probe < file.len() => retry.push((name, file)),
+                Err(_) => {
+                    out.insert(name, None);
+                }
+            }
+        }
+
+        let mut suffixes = suffixes.into_iter().peekable();
+        while suffixes.peek().is_some() {
+            let mut budget = HALF_BATCH_BYTES;
+            let mut parts = Vec::new();
+            let mut ranges = Vec::new();
+            while let Some((name, prefix, range)) =
+                suffixes.next_if(|(_, _, r)| ranges.is_empty() || r.len <= budget)
+            {
+                budget = budget.saturating_sub(range.len);
+                parts.push((name, prefix));
+                ranges.push(range);
+            }
+            let tails = vfs.read_resolved_ranges(&ranges).await;
+            for (((name, mut prefix), range), result) in parts.into_iter().zip(ranges).zip(tails) {
+                match result {
+                    Ok(tail) => {
+                        prefix.extend_from_slice(&tail);
+                        drop(tail);
+                        out.insert(name, sprite_facts(&prefix));
+                    }
+                    Err(MountError::Io(_)) => retry.push((name, range.file)),
+                    Err(_) => {
+                        out.insert(name, None);
+                    }
+                }
+            }
+        }
+        // A custom source can reject short reads yet serve the whole file.
+        // Apply the same byte budget to both prefix and suffix failures.
+        vfs.visit_resolved(retry, |name, result| {
+            out.insert(name, result.ok().as_deref().and_then(sprite_facts));
+        })
+        .await;
     }
-    cache.insert(name.to_vec(), facts);
-    facts
+    out
 }
 
 /// The turret table of every vehicle type that has one with an entry set
@@ -452,7 +683,7 @@ pub fn convert(inputs: &Inputs, options: &ImportOptions) -> Import {
 struct Prepared {
     import: Import,
     map: Document,
-    art: Document,
+    art: Arc<Document>,
 }
 
 /// Layer the inputs and emit the common tree before art lookup and sim.
@@ -656,12 +887,23 @@ fn prepare(
     }));
     warnings.extend(outcome.warnings.iter().cloned());
 
-    let (tree, provenance) = emit::emit(&outcome, &record, &art);
+    let (tree, provenance) = emit::emit_with(&outcome, &record, &art, options.diagnostics);
     let turret_tables = turret_tables(&outcome, options.sim.turret_table_fixed_type_only);
     let base_doc = layers.first().map(|l| &l.doc);
-    let coverage = base_doc
-        .map(|b| coverage::rows(b, &art, &outcome))
-        .unwrap_or_default();
+    let coverage = if options.diagnostics {
+        base_doc
+            .map(|b| coverage::rows(b, &art, &outcome))
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let art = Arc::new(art);
+    let art_doc = ArtDocCache::new(art_file.as_ref().filter(|_| q == IniQuirks::default()).map(
+        |f| CachedArtDoc {
+            doc: Arc::clone(&art),
+            bytes: Arc::from(f.bytes.as_slice()),
+        },
+    ));
     let import = Import {
         outcome,
         tree,
@@ -671,6 +913,7 @@ fn prepare(
         warnings,
         arts: Default::default(),
         art_file,
+        art_doc,
         turret_tables,
     };
     let map = layers.pop().expect("the map layer is always last").doc;

@@ -48,7 +48,7 @@ pub struct Resolved {
     pub ids: Ids,
     /// Hash of the sim part (hexadecimal SHA-256).
     pub sim_rules_hash: String,
-    /// Hash of the render part (informational).
+    /// Hash of the render part (informational), or empty if disabled in [`ResolveOptions`].
     pub render_rules_hash: String,
 }
 
@@ -85,6 +85,22 @@ impl std::fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
+/// Options controlling optional diagnostic outputs of [`resolve_ruleset_with`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ResolveOptions {
+    /// Whether to compute the informational [`Resolved::render_rules_hash`].
+    /// `sim_rules_hash` is always computed.
+    pub render_rules_hash: bool,
+}
+
+impl Default for ResolveOptions {
+    fn default() -> Self {
+        Self {
+            render_rules_hash: true,
+        }
+    }
+}
+
 /// Runs the resolve pipeline (PLAN.md 4.6): an optional base tree with its
 /// history (the converter's output), then each patch layer in order, then
 /// inheritance and set operations, typed deserialization, validation, ID
@@ -92,6 +108,15 @@ impl std::error::Error for Error {}
 pub fn resolve_ruleset(
     base: Option<(Node, Provenance)>,
     layers: &[Source],
+) -> Result<Resolved, Error> {
+    resolve_ruleset_with(base, layers, ResolveOptions::default())
+}
+
+/// [`resolve_ruleset`] with explicit [`ResolveOptions`].
+pub fn resolve_ruleset_with(
+    base: Option<(Node, Provenance)>,
+    layers: &[Source],
+    options: ResolveOptions,
 ) -> Result<Resolved, Error> {
     let mut resolver = match base {
         Some((tree, provenance)) => Resolver::with_base(tree, provenance),
@@ -113,9 +138,14 @@ pub fn resolve_ruleset(
         return Err(Error::Invalid(problems));
     }
     let ids = validate::intern(&ruleset, &tree);
+    let render_rules_hash = if options.render_rules_hash {
+        hash::render_rules_hash(&tree)
+    } else {
+        String::new()
+    };
     Ok(Resolved {
         sim_rules_hash: hash::sim_rules_hash(&tree),
-        render_rules_hash: hash::render_rules_hash(&tree),
+        render_rules_hash,
         tree,
         ruleset,
         provenance,
