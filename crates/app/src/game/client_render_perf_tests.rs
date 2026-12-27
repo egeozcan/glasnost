@@ -422,6 +422,224 @@ fn render_perf_149_the_live_drawing_keeps_no_start_world() {
     assert_eq!(held(&c), (0, 0, 0), "and the drawing keeps none");
 }
 
+/// A synthetic vehicle and its selection bracket (S-0102 claims 19 and
+/// 21, S-0111 claim 3) outside the small view's scroll margin.
+fn network_resize_vehicle(s: &mut Session) -> ObjectId {
+    use crate::mapview::combat::{BRACKET_SPRITE, OVERLAY_PALETTE};
+    use glasnost_convert::{ImportOptions, art::TypeArt, convert, inputs, kinds::Kind as ArtKind};
+    use glasnost_fmt::{
+        image::IndexedImage,
+        shp::{ShpWriter, WriteFrame},
+    };
+
+    s.loaded.import = convert(
+        &inputs::Inputs {
+            base: Some(inputs::InputFile {
+                name: "rules.ini".into(),
+                origin: "test".into(),
+                bytes: b"[VehicleTypes]\n0=GUNNER\n[GUNNER]\n".to_vec(),
+            }),
+            ..Default::default()
+        },
+        &ImportOptions::default(),
+    );
+    let gunner = crate::mapview::build::find_type(&s.loaded.import, ArtKind::Vehicles, b"GUNNER")
+        .expect("the imported gunner");
+    s.loaded.import.arts.insert(
+        (ArtKind::Vehicles, gunner),
+        TypeArt {
+            image: b"TESTCAR".to_vec(),
+            sprite: Some(b"testcar.shp".to_vec()),
+            ..Default::default()
+        },
+    );
+    let sprite = |width: u16, height: u16| {
+        ShpWriter {
+            width,
+            height,
+            frames: (0..2)
+                .map(|_| WriteFrame {
+                    x: 0,
+                    y: 0,
+                    image: IndexedImage::new(
+                        width.into(),
+                        height.into(),
+                        vec![1; usize::from(width * height)],
+                    )
+                    .unwrap(),
+                    compression: 1,
+                })
+                .collect(),
+        }
+        .write()
+    };
+    s.loaded.assets.insert(b"testcar.shp", sprite(8, 8));
+    s.loaded.assets.insert(BRACKET_SPRITE, sprite(36, 10));
+    s.loaded.assets.insert(OVERLAY_PALETTE, vec![0; 768]);
+    let me = s.play.me();
+    testkit::spawn(
+        &mut s.play.game.world,
+        Kind::Vehicle,
+        "GUNNER",
+        me.0,
+        fixture::at(14, -14),
+        0,
+    )
+}
+
+/// spec: S-0201 claims 15 and 16, S-0316 claims 5, 9 and 13. A network
+/// tick may create a bolt while drawing is suppressed. A resize must not
+/// draw that tick or consume the bolt's shape draws until drawing resumes.
+/// The newly exposed vehicle still has its body under its status extras
+/// (S-0102 claim 1, S-0111 claims 1 and 3).
+#[test]
+fn network_resize_defers_the_stale_view_and_bolt_draws() {
+    use crate::mapview::live::sim_code;
+    use glasnost_render::{projection::project_lifted, scene::Group};
+    use glasnost_sim::combat::effects::Effect;
+    use glasnost_sim::world::Pos;
+
+    for (paused, focused) in [(true, true), (false, false)] {
+        let mut c = client((800, 600), 100);
+        start_by_keyboard_with(&mut c, fixture::rules());
+        let firer = own(&c, Kind::Vehicle)[0];
+        let s = session_mut(&mut c);
+        s.network = true;
+        let vehicle = network_resize_vehicle(s);
+        let middle = Pos::centre(fixture::at(0, 0), 0);
+        s.set_centre(project_lifted(middle.x, middle.y, middle.z));
+        assert!(s.focused && !s.paused);
+        s.step();
+        s.draw_owed_frame();
+        s.play.selection = vec![vehicle];
+        s.update_marks();
+        let old = s.view();
+        let p = s.play.world().obj(vehicle).unwrap().pos;
+        let (x, y) = project_lifted(p.x, p.y, p.z);
+        assert!(x - 4 > old.origin.0 + old.size.0 as i32 + 384);
+        let drawn = |s: &Session, group| {
+            s.scene()
+                .items
+                .iter()
+                .any(|i| i.object == Some(sim_code(vehicle)) && i.group == group)
+        };
+        let live = s.loaded.live.as_ref().unwrap();
+        let index = s.play.world().obj(vehicle).unwrap().type_index;
+        assert!(
+            live.import_index(Kind::Vehicle, index).is_some(),
+            "network vehicle type {index} missing from the drawing, unresolved types {:?}, frame owed {}, tick {}, full map {}",
+            live.undrawn_types,
+            live.owes_frame(),
+            s.play.world().tick,
+            live.keep_all_objects
+        );
+        assert!(
+            drawn(s, Group::Vehicles),
+            "the initial network frame keeps the gunner outside the scroll margin"
+        );
+        assert!(!drawn(s, Group::Status), "the status view is still narrow");
+        s.paused = paused;
+        s.focused = focused;
+        let tick = s.play.world().tick;
+        assert!(s.step_by(|game| {
+            game.step();
+            let from = Pos::centre(fixture::at(0, 0), 0);
+            game.world.effects.push(Effect::Bolt {
+                firer,
+                weapon: 0,
+                slot: 0,
+                burst: 0,
+                from,
+                to: Pos::centre(fixture::at(5, 3), 0),
+                building: None,
+                vehicle_on_map: false,
+            });
+            true
+        }));
+        assert!(s.play.world().tick > tick);
+        let live = s.loaded.live.as_ref().unwrap();
+        assert_eq!(live.bolt_counts().0, 1);
+        let stamp = live.body_stamp();
+        let rng = live.cosmetic().clone();
+        let size = (2400, 1600);
+        s.resize(size, Scale::fit(100, size));
+        s.begin_frame();
+        s.update_marks();
+        s.end_frame();
+        let live = s.loaded.live.as_ref().unwrap();
+        assert_eq!(live.body_stamp(), stamp);
+        assert_eq!(live.cosmetic(), &rng);
+        assert!(live.objects_view_stale());
+        let new = s.view();
+        assert!((new.origin.0..new.origin.0 + new.size.0 as i32).contains(&x));
+        assert!((new.origin.1..new.origin.1 + new.size.1 as i32).contains(&y));
+        assert!(
+            drawn(s, Group::Status),
+            "the enlarged view shows the bracket"
+        );
+        assert!(
+            drawn(s, Group::Vehicles),
+            "the kept frame supplies its body"
+        );
+
+        s.paused = false;
+        s.focused = true;
+        s.begin_frame();
+        s.update_marks();
+        s.end_frame();
+        let live = s.loaded.live.as_ref().unwrap();
+        assert_ne!(live.body_stamp(), stamp);
+        assert_ne!(live.cosmetic(), &rng, "the visible bolt needs shape draws");
+        assert!(!live.objects_view_stale());
+        assert!(drawn(s, Group::Status) && drawn(s, Group::Vehicles));
+
+        // spec: S-0316 claims 5 and 9. A camera jump within the same
+        // network tick reuses the already drawn bolt.
+        let rng = live.cosmetic().clone();
+        let size = (800, 600);
+        s.resize(size, Scale::fit(100, size));
+        s.with_live(|live, inputs, scene| live.redraw(inputs, scene));
+        let small = s.view();
+        s.scroll((1000, 0));
+        assert!(s.view().origin.0 - small.origin.0 > 384);
+        s.update_marks();
+        let live = s.loaded.live.as_ref().unwrap();
+        assert_eq!(live.cosmetic(), &rng);
+        assert!(!live.objects_view_stale());
+    }
+}
+
+/// spec: S-0214 claim 35 (e), S-0111 claim 3. After a jump beyond the
+/// scroll cushion the hover, cursor and hit test share the new scene.
+#[test]
+fn a_camera_jump_picks_once_after_rebuilding_the_bodies() {
+    let mut c = client((800, 600), 100);
+    start_by_keyboard_with(&mut c, fixture::rules());
+    // spec: S-0214 claim 35 (e). No hover lookup during an order block.
+    super::access_tests::steps(&mut c, 400, |c| {
+        !glasnost_sim::orders::blocked(session(c).play.world())
+    });
+    let s = c.session.as_mut().unwrap();
+    s.focused = true;
+    s.set_test_cursor(504, (8, 8));
+    s.scroll((-5000, -5000));
+    s.with_live(|live, inputs, scene| live.redraw(inputs, scene));
+    let before = s.loaded.live.as_ref().unwrap().body_stamp();
+    s.scroll((5000, 5000));
+    let map = s.map_rect();
+    let p = Point::new(map.x + map.w / 2, map.y + map.h / 2);
+    s.pointer_moved(p);
+    s.pick_work = (0, 0);
+    s.begin_frame();
+    s.update_marks();
+    assert_ne!(s.loaded.live.as_ref().unwrap().body_stamp(), before);
+    assert_eq!(s.pick_work, (1, 1));
+    s.update_cursor(&mut c.painter);
+    let _ = s.under(p);
+    assert_eq!(s.pick_work, (1, 1));
+    s.end_frame();
+}
+
 /// spec: S-0110 claims 3, 5, 7 and 9. A reload with the same pixels
 /// and offsets keeps the light and shares the newly loaded images.
 #[test]

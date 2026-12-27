@@ -164,7 +164,7 @@ fn mobile(w: &World, a: ObjectId, cart: usize) -> Mobile {
     Mobile {
         kind: Kind::Vehicles,
         idx: cart,
-        owner: b"Neutral".to_vec(),
+        owner: std::sync::Arc::from(b"Neutral".as_slice()),
         pos: (o.pos.x, o.pos.y, o.pos.z),
         body: o.body.value(w.tick),
         turret: o.turret.value(w.tick),

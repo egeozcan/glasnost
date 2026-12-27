@@ -145,7 +145,7 @@ fn mobile(kind: Kind) -> Mobile {
     Mobile {
         kind,
         idx: 0,
-        owner: b"Neutral".to_vec(),
+        owner: std::sync::Arc::from(b"Neutral".as_slice()),
         pos: (2 * 256 + 128, 3 * 256 + 128, 0),
         body: 8192,
         turret: 8192,
@@ -421,7 +421,7 @@ fn claim_16_own_animations_take_the_objects_named_palette() {
             stage: 0,
             end: 0,
             pos: (2 * 256 + 128, 3 * 256 + 128, 0),
-            carrier: Some((b"Neutral".to_vec(), 1000)),
+            carrier: Some((std::sync::Arc::from(b"Neutral".as_slice()), 1000)),
             named: of,
             z_adjust: None,
         };

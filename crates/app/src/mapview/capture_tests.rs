@@ -646,12 +646,26 @@ fn a_map_building_that_turns_spins_or_unloads_is_drawn_live() {
     }
 }
 
-/// A neutral HUTX placed by the map (a tech building, so that it holds
-/// still in the cell pass; with `occupiable`, of a type that can be
-/// occupied), drawn after four ticks: `f` is given the live game, its
-/// scene, the inputs, the building and its code in the cell pass.
+/// A neutral tech HUTX held in the cell pass. Only the import gets the
+/// occupiable flag so the tests can exercise a change from static to live.
 fn with_map_building(
     occupiable: bool,
+    f: impl FnOnce(&mut Live, &mut Scene, &Inputs, ObjectId, u32),
+) {
+    with_map_building_rules(occupiable, rules(true), |live, scene, inputs, b, code| {
+        assert!(
+            !items_of(scene, code).is_empty() && items_of(scene, sim_code(b)).is_empty(),
+            "held in the cell pass"
+        );
+        f(live, scene, inputs, b, code);
+    });
+}
+
+/// Draw the map's HUTX after four ticks with the given simulation rules.
+/// Pass the live game, scene, inputs, building ID and static code to `f`.
+fn with_map_building_rules(
+    occupiable: bool,
+    rules: Arc<SimRules>,
     f: impl FnOnce(&mut Live, &mut Scene, &Inputs, ObjectId, u32),
 ) {
     let extra = if occupiable {
@@ -674,7 +688,6 @@ fn with_map_building(
             raw: Vec::new(),
         },
     });
-    let rules = rules(true);
     let setup = setup();
     let world = glasnost_sim::load::new_game(rules.clone(), &map, testkit::catalogue(), &setup)
         .expect("the synthetic game loads");
@@ -715,11 +728,31 @@ fn with_map_building(
         live.step();
     }
     live.redraw(&inputs, &mut scene);
-    assert!(
-        !items_of(&scene, code).is_empty() && items_of(&scene, sim_code(b)).is_empty(),
-        "held in the cell pass"
-    );
     f(&mut live, &mut scene, &inputs, b, code);
+}
+
+/// spec: S-0108 claim 2. An occupiable building uses its live body frame.
+/// Removing the map binding must never bring back its static drawing.
+#[test]
+fn an_occupiable_map_building_stays_live_after_its_mapping_is_removed() {
+    let mut r = ruleset(true);
+    r.sim.buildings.get_mut("HUTX").unwrap().can_be_occupied = Some(true);
+    let rules = Arc::new(SimRules::new(&r, "synthetic-test"));
+    with_map_building_rules(true, rules, |live, scene, inputs, b, code| {
+        let drawn = items_of(scene, sim_code(b));
+        assert!(!drawn.is_empty());
+        assert!(items_of(scene, code).is_empty());
+
+        assert_eq!(live.building_ids.remove(&code), Some(b));
+        live.redraw(inputs, scene);
+        assert!(items_of(scene, code).is_empty());
+        assert_eq!(items_of(scene, sim_code(b)), drawn);
+
+        live.world.obj_mut(b).unwrap().on_map = false;
+        live.redraw(inputs, scene);
+        assert!(items_of(scene, code).is_empty());
+        assert!(items_of(scene, sim_code(b)).is_empty());
+    });
 }
 
 /// spec: S-0516 claim 28 (a building at fade levels 11 to 15: half see-through for its owner, not

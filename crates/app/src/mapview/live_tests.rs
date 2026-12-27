@@ -289,7 +289,7 @@ fn dynamic_pass_places_mobiles_at_their_projected_point() {
     let man = |pos, object| Mobile {
         kind: Kind::Infantry,
         idx: 0,
-        owner: b"Neutral".to_vec(),
+        owner: std::sync::Arc::from(b"Neutral".as_slice()),
         pos,
         body: 16384,
         turret: 16384,
@@ -426,7 +426,7 @@ fn sprite_bodies_in_the_air_and_on_a_deck_leave_the_cliff_fudge() {
     let unit = |kind: Kind, z: i32, above: i32, deck: bool| Mobile {
         kind,
         idx: 0,
-        owner: b"Neutral".to_vec(),
+        owner: std::sync::Arc::from(b"Neutral".as_slice()),
         pos: (6 * 256 + 128, 9 * 256 + 128, z),
         body: 16384,
         turret: 16384,
@@ -522,7 +522,7 @@ fn claim_22_a_sprite_turret_vehicle_shadow_only_at_height_0() {
         let car = Mobile {
             kind: Kind::Vehicles,
             idx: 0,
-            owner: b"Neutral".to_vec(),
+            owner: std::sync::Arc::from(b"Neutral".as_slice()),
             pos: (2 * 256 + 128, 3 * 256 + 128, z),
             body: 16384,
             turret: 16384,
@@ -607,7 +607,7 @@ fn harvesting_sprite_is_drawn_under_the_vehicle_body() {
     let car = |harvesting| Mobile {
         kind: Kind::Vehicles,
         idx: 0,
-        owner: b"Neutral".to_vec(),
+        owner: std::sync::Arc::from(b"Neutral".as_slice()),
         pos,
         body: 8192,
         turret: 8192,
@@ -2398,7 +2398,7 @@ fn live_building_items_quirks(
         &[LiveBuilding {
             idx: 0,
             cell,
-            owner: b"Neutral".to_vec(),
+            owner: std::sync::Arc::from(b"Neutral".as_slice()),
             health,
             facing: 0,
             anim: 0,
@@ -3696,7 +3696,7 @@ fn considered_aircraft_defaults_by_kind() {
         let m = Mobile {
             kind,
             idx: 0,
-            owner: b"Neutral".to_vec(),
+            owner: std::sync::Arc::from(b"Neutral".as_slice()),
             pos: (3 * 256 + 128, 3 * 256 + 128, 0),
             body: 16384,
             turret: 16384,
@@ -3793,7 +3793,7 @@ fn flying_aircraft_shadow_lies_on_the_ground() {
     let jet = |z| Mobile {
         kind: Kind::Aircraft,
         idx: 0,
-        owner: b"Neutral".to_vec(),
+        owner: std::sync::Arc::from(b"Neutral".as_slice()),
         pos: (3 * 256 + 128, 3 * 256 + 128, z),
         body: 16384,
         turret: 16384,
@@ -3990,7 +3990,7 @@ fn a_vehicle_shadow_lies_on_its_surface() {
         let m = Mobile {
             kind: Kind::Vehicles,
             idx: 0,
-            owner: b"Neutral".to_vec(),
+            owner: std::sync::Arc::from(b"Neutral".as_slice()),
             pos: (3 * 256 + 128, 3 * 256 + 128, z),
             body: 16384,
             turret: 16384,
@@ -4114,7 +4114,7 @@ fn alternative_body_replaces_the_main_body_without_a_docked_spawn() {
         let car = Mobile {
             kind: Kind::Vehicles,
             idx: 0,
-            owner: b"Neutral".to_vec(),
+            owner: std::sync::Arc::from(b"Neutral".as_slice()),
             pos: (2 * 256 + 128, 3 * 256 + 128, 0),
             body: 8192,
             turret: 8192,
@@ -4217,7 +4217,7 @@ fn multi_turret_draws_the_models_of_the_selected_index() {
         let car = Mobile {
             kind: Kind::Vehicles,
             idx: 0,
-            owner: b"Neutral".to_vec(),
+            owner: std::sync::Arc::from(b"Neutral".as_slice()),
             pos: (2 * 256 + 128, 3 * 256 + 128, 0),
             body: 8192,
             turret: 8192,
@@ -4411,7 +4411,7 @@ fn a_sprite_body_is_drawn_as_one_composed_image() {
         let car = Mobile {
             kind: Kind::Vehicles,
             idx: 0,
-            owner: b"Neutral".to_vec(),
+            owner: std::sync::Arc::from(b"Neutral".as_slice()),
             pos: (2 * 256 + 128, 3 * 256 + 128, 0),
             body: 0,
             turret,
@@ -4806,7 +4806,7 @@ fn aircraft_attitude_is_drawn() {
     let craft = |body, turret, attitude| Mobile {
         kind: Kind::Aircraft,
         idx: 0,
-        owner: b"Neutral".to_vec(),
+        owner: std::sync::Arc::from(b"Neutral".as_slice()),
         pos: (3 * 256 + 128, 3 * 256 + 128, 1500),
         body,
         turret,
@@ -5037,7 +5037,7 @@ fn claim_45_aircraft_draw_no_turret_or_barrel() {
     let craft = |kind: Kind, attitude: Attitude| Mobile {
         kind,
         idx: 0,
-        owner: b"Neutral".to_vec(),
+        owner: std::sync::Arc::from(b"Neutral".as_slice()),
         pos: (3 * 256 + 128, 3 * 256 + 128, 1500),
         body: 16384,
         turret: 20480,
@@ -5142,7 +5142,7 @@ fn a_disabled_voxel_vehicle_is_drawn_at_half_brightness() {
         let car = Mobile {
             kind: Kind::Vehicles,
             idx: 0,
-            owner: b"Neutral".to_vec(),
+            owner: std::sync::Arc::from(b"Neutral".as_slice()),
             pos: (2 * 256 + 128, 3 * 256 + 128, 0),
             body: 8192,
             turret: 8192,
@@ -6464,7 +6464,7 @@ fn protection_curtain_vehicle_rows() {
             let car = |protection| Mobile {
                 kind: Kind::Vehicles,
                 idx: 0,
-                owner: b"Neutral".to_vec(),
+                owner: std::sync::Arc::from(b"Neutral".as_slice()),
                 pos: (2 * 256 + 128, 3 * 256 + 128, 0),
                 body: 8192,
                 turret: 8192,
@@ -6523,7 +6523,7 @@ fn protection_building_body_rows() {
                 &[LiveBuilding {
                     idx: 0,
                     cell: glasnost_map::CellXY::new(2, 2),
-                    owner: b"Neutral".to_vec(),
+                    owner: std::sync::Arc::from(b"Neutral".as_slice()),
                     health: (1, 1),
                     facing: 0,
                     anim: 0,
@@ -6670,7 +6670,7 @@ fn hut(protection: Option<super::protection::Look>, unloading: Option<Unloading>
     LiveBuilding {
         idx: 0,
         cell: glasnost_map::CellXY::new(2, 2),
-        owner: b"Neutral".to_vec(),
+        owner: std::sync::Arc::from(b"Neutral".as_slice()),
         health: (1, 1),
         facing: 0,
         anim: 0,
@@ -6742,11 +6742,11 @@ fn hut_cells_shrouded(
 /// A running SLOTA slot animation displaced `y` pixels down.
 fn slot_a(y: i32) -> super::build::LiveSlot {
     super::build::LiveSlot {
-        def: super::slots::SlotDef {
+        def: std::sync::Arc::new(super::slots::SlotDef {
             normal: b"SLOTA".to_vec(),
             y,
             ..Default::default()
-        },
+        }),
         idx: 0,
         frame: 0,
         stage: 0,
@@ -7645,7 +7645,7 @@ fn plain_mobile(kind: Kind) -> Mobile {
     Mobile {
         kind,
         idx: 0,
-        owner: b"Neutral".to_vec(),
+        owner: std::sync::Arc::from(b"Neutral".as_slice()),
         pos: (2 * 256 + 128, 3 * 256 + 128, 0),
         body: 8192,
         turret: 8192,
@@ -10450,7 +10450,7 @@ fn voxel_mobile(kind: Kind, idx: usize, n: u32) -> Mobile {
     Mobile {
         kind,
         idx,
-        owner: b"Neutral".to_vec(),
+        owner: std::sync::Arc::from(b"Neutral".as_slice()),
         pos: (3 * 256 + 128, (3 + n as i32) * 256 + 128, 0),
         body: 8192,
         turret: 24576,
@@ -10523,7 +10523,7 @@ fn voxel_types_drawn_together_draw_as_each_alone() {
 fn a_mobile_drawn_again_follows_the_owner_colour_options() {
     with_voxel_types(|inputs| {
         let mut car = voxel_mobile(Kind::Vehicles, 0, 0);
-        car.owner = b"Americans".to_vec();
+        car.owner = std::sync::Arc::from(b"Americans".as_slice());
         let car = std::slice::from_ref(&car);
         let slot = |s: u8, colour_blind: bool| Options {
             slots: vec![(b"Americans".to_vec(), s)],
@@ -11294,6 +11294,25 @@ fn claim_9_a_building_light_follows_the_game() {
         dark,
         "out when the building leaves the map"
     );
+    // spec: S-0405 claim 9. An unmanned map building starts dark.
+    // Warm the membership lookup, then replace the ID at the same
+    // static index before the replacement's first redraw.
+    live.building_ids.insert(0, tower);
+    live.redraw(&inputs, &mut scene);
+    let other = testkit::mid(24, 5, 0);
+    let replacement = testkit::spawn(&mut live.world, SimKind::Building, "TOWER", 0, other, 0);
+    live.world
+        .obj_mut(replacement)
+        .unwrap()
+        .econ
+        .building
+        .manned = false;
+    assert_eq!(live.building_ids.insert(0, replacement), Some(tower));
+    live.redraw(&inputs, &mut scene);
+    assert!(
+        live.cell_light(other).is_some_and(|l| l.source_sum == 0),
+        "the replacement is a map building even though the count did not change"
+    );
 }
 
 /// A hit the lit building survives leaves its light and its cells' light as
@@ -11533,4 +11552,454 @@ fn a_height_change_updates_its_cell_on_that_tick() {
         );
         assert_eq!(live.cell_light(c), Some(after));
     }
+}
+
+#[test]
+fn objects_view_stale_and_padded_culling_preserve_visible_mobiles_and_picking() {
+    use glasnost_fmt::image::IndexedImage;
+    use glasnost_fmt::shp::{ShpWriter, WriteFrame};
+    use glasnost_render::scene::Group;
+    let mut assets = overlay_assets();
+    assets.insert(
+        b"cart.shp",
+        ShpWriter {
+            width: 8,
+            height: 8,
+            frames: vec![WriteFrame {
+                x: 0,
+                y: 0,
+                image: IndexedImage::new(8, 8, vec![1; 64]).unwrap(),
+                compression: 1,
+            }],
+        }
+        .write(),
+    );
+    let (mut live, mut scene, map, mut import, catalogue, cart, _walker) = pip_scale_live(&assets);
+    let cart_idx = import.outcome.registries[&Kind::Vehicles]
+        .iter()
+        .position(|t| t.name.eq_ignore_ascii_case(b"CART"))
+        .expect("CART registered");
+    import.arts.insert(
+        (Kind::Vehicles, cart_idx),
+        crate::mapview::tests::art_of("CART", "cart.shp"),
+    );
+    let palettes = PaletteState::at_program_start(None, None, PaletteQuirks::default());
+    let options = Options::default();
+    let inputs = Inputs {
+        map: &map,
+        import: &import,
+        catalogue: &catalogue,
+        palettes: &palettes,
+        assets: &assets,
+        options: &options,
+        rules: None,
+        cells: None,
+    };
+    let p = live.world.obj(cart).unwrap().pos;
+    let (ax, ay) = project_lifted(p.x, p.y, p.z);
+    let body_count = |scene: &Scene| {
+        scene
+            .items
+            .iter()
+            .filter(|i| i.group != Group::Status && i.object == Some(sim_code(cart)))
+            .count()
+    };
+
+    // Unbounded (`battlefield == None`): never culls and never stale.
+    live.battlefield = None;
+    live.redraw(&inputs, &mut scene);
+    let full_items = body_count(&scene);
+    assert!(full_items > 0, "unbounded redraw emits cart body");
+    assert!(!live.objects_view_stale());
+
+    // Place the viewport far beyond the scroll cushion: the cart is
+    // culled from scene items, while picking (`drawn_mobiles`) still keeps it.
+    let far_origin = (ax + 2000, ay + 2000);
+    live.battlefield = Some((far_origin, (400, 300)));
+    live.redraw(&inputs, &mut scene);
+    assert_eq!(body_count(&scene), 0, "far off-screen mobile culled");
+    assert!(
+        live.drawn_mobiles(&inputs).contains(&cart),
+        "picking list stays unculled"
+    );
+    assert!(!live.objects_view_stale());
+
+    // Moderate pan within OBJECT_SCROLL_MARGIN (384 px) does not mark stale.
+    live.battlefield = Some(((far_origin.0 - 200, far_origin.1), (400, 300)));
+    assert!(!live.objects_view_stale());
+
+    // Jumping back over the cart marks `objects_view_stale()` immediately.
+    live.battlefield = Some(((ax - 200, ay - 150), (400, 300)));
+    assert!(live.objects_view_stale());
+    live.redraw(&inputs, &mut scene);
+    assert!(!live.objects_view_stale());
+    assert_eq!(
+        body_count(&scene),
+        full_items,
+        "in-view redraw restores exact body items"
+    );
+}
+
+/// spec: S-0101 claim 6 and F4b, S-0109 claims 26 and 27. The animation
+/// anchor is 750 pixels below the view. Its shifted image is in view.
+#[test]
+fn a_shifted_animation_matches_the_unbounded_scene() {
+    use glasnost_render::scene::{Filter, Group, View};
+    use glasnost_sim::world::Pos;
+
+    let rules = format!("{RULES}[Animations]\n0=BOOMX\n[General]\nMoveFlash=BOOMX\n");
+    let art = format!("{}[BOOMX]\nYDrawOffset=-750\n", super::tests::ART);
+    let (mut import, catalogue, mut assets) = super::tests::context_full(&rules, &art);
+    import.arts.insert(
+        (Kind::Animations, 0),
+        super::tests::art_of("BOOMX", "boomx.shp"),
+    );
+    assets.insert(b"boomx.shp", shp((10, 10), 3, (2, 2), (4, 4)));
+    let map = testkit::map();
+    let pal = glasnost_fmt::pal::Palette6 {
+        colors: [[55; 3]; 256],
+    };
+    let palettes = PaletteState::at_program_start(Some(&pal), Some(&pal), PaletteQuirks::default());
+    let options = Options::default();
+    let inputs = Inputs {
+        map: &map,
+        import: &import,
+        catalogue: &catalogue,
+        palettes: &palettes,
+        assets: &assets,
+        options: &options,
+        rules: None,
+        cells: None,
+    };
+    let (mut built, painter) = build_parts(&inputs, true);
+    let mut live = Live::new(
+        &inputs,
+        &mut built,
+        painter,
+        (
+            testkit::new_game(5),
+            testkit::rules(),
+            testkit::setup(5),
+            Vec::new(),
+        ),
+    );
+    let pos = Pos::centre(glasnost_map::CellXY::new(5, 5), 0);
+    live.move_marker(pos);
+    let (x, y) = project_lifted(pos.x, pos.y, pos.z);
+    let view = View {
+        origin: (x - 10, y - 760),
+        size: (20, 20),
+        reference: glasnost_render::compose::DEPTH_REFERENCE,
+    };
+    let filter = Filter {
+        groups: vec![Group::Effects],
+        provisional: false,
+    };
+    let mut scene = built.scene;
+    live.redraw(&inputs, &mut scene);
+    let expected = scene.compose(&view, &filter, &Default::default());
+    assert!(expected.color.iter().any(|&v| v != 0));
+    live.battlefield = Some((view.origin, view.size));
+    live.redraw(&inputs, &mut scene);
+    assert_eq!(live.counts.anims_drawn, 1);
+    assert_eq!(scene.compose(&view, &filter, &Default::default()), expected);
+}
+
+/// spec: S-0101 F4b, S-0102 claim 21, S-0110 claims 5, 7 and 10. A tall
+/// enemy on raised ground reaches through a shroud edge far from its
+/// centre. A separate pan exposes pixels of the same sprite more than
+/// 640 pixels from the anchor without another redraw.
+#[test]
+fn a_tall_mobile_matches_unbounded_pixels_at_a_shroud_edge_and_after_a_pan() {
+    use super::cover::{self, CoverSprites};
+    use glasnost_fmt::image::IndexedImage;
+    use glasnost_fmt::shp::{ShpWriter, WriteFrame};
+    use glasnost_render::scene::{Filter, Group, View};
+    use glasnost_render::shroud::{FULL_COVER, ShroudQuirks};
+    use glasnost_sim::econ::shroud;
+    use glasnost_sim::world::Pos;
+
+    let rules = RULES.replace("1=CARX\n", "1=CARX\n2=CART\n");
+    let (mut import, catalogue, mut assets) = context_with(&rules);
+    // The body reaches 800 pixels above its anchor. Its separate shadow
+    // can still be in the view after even the body has left the cushion.
+    let frame = |y, h| WriteFrame {
+        x: 0,
+        y,
+        image: IndexedImage::new(8, h, vec![1; 8 * h as usize]).unwrap(),
+        compression: 1,
+    };
+    assets.insert(
+        b"cart.shp",
+        ShpWriter {
+            width: 8,
+            height: 2600,
+            frames: vec![frame(500, 1600), frame(0, 20)],
+        }
+        .write(),
+    );
+    let mut sprites = CoverSprites::default();
+    sprites.for_watch();
+    let diamond = sprites.shroud.as_ref().unwrap().frame(FULL_COVER).unwrap();
+    assets.insert(
+        cover::SHROUD_FILE,
+        ShpWriter {
+            width: 60,
+            height: 30,
+            frames: (0..=FULL_COVER)
+                .map(|piece| WriteFrame {
+                    x: 0,
+                    y: 0,
+                    image: if piece == FULL_COVER {
+                        diamond.image().clone()
+                    } else {
+                        glasnost_fmt::image::IndexedImage::new(60, 30, vec![254; 60 * 30]).unwrap()
+                    },
+                    compression: 1,
+                })
+                .collect(),
+        }
+        .write(),
+    );
+    let map = testkit::empty_map(40);
+    let idx = super::build::find_type(&import, Kind::Vehicles, b"CART").unwrap();
+    import.arts.insert(
+        (Kind::Vehicles, idx),
+        super::tests::art_of("CART", "cart.shp"),
+    );
+    let pal = glasnost_fmt::pal::Palette6 {
+        colors: [[55; 3]; 256],
+    };
+    let palettes = PaletteState::at_program_start(Some(&pal), Some(&pal), PaletteQuirks::default());
+    let options = Options::default();
+    let inputs = Inputs {
+        map: &map,
+        import: &import,
+        catalogue: &catalogue,
+        palettes: &palettes,
+        assets: &assets,
+        options: &options,
+        rules: None,
+        cells: None,
+    };
+    let mut world = testkit::game_with(&testkit::combat_ruleset(), 40, 3);
+    let cell = testkit::mid(40, 0, 0);
+    world.cells.grid.get_mut(cell).unwrap().level = 2;
+    let cart = testkit::spawn(
+        &mut world,
+        glasnost_sim::rules::Kind::Vehicle,
+        "CART",
+        0,
+        cell,
+        0,
+    );
+    let pos = Pos::centre(cell, 2 * glasnost_render::projection::LEVEL_LEPTONS);
+    world.obj_mut(cart).unwrap().pos = pos;
+    let rules = world.rules_arc();
+    let (mut built, painter) = build_parts(&inputs, true);
+    let mut live = Live::new(
+        &inputs,
+        &mut built,
+        painter,
+        (world, rules, testkit::setup(3), Vec::new()),
+    );
+    let mut scene = built.scene;
+    let viewer = HouseId(1);
+    live.set_viewer(Some(viewer));
+    let open = glasnost_map::CellXY::new(cell.x - 6, cell.y - 6);
+    shroud::area_reveal(&mut live.world, viewer, Pos::centre(open, 0), 1);
+    assert!(!shroud::explored(&live.world, viewer, cell));
+    let (x, y) = project_lifted(pos.x, pos.y, pos.z);
+    let filter = Filter {
+        groups: vec![Group::Vehicles],
+        provisional: false,
+    };
+    let view = View {
+        origin: (x - 8, y - 190),
+        size: (16, 200),
+        reference: glasnost_render::compose::DEPTH_REFERENCE,
+    };
+    let (sprites, _) = CoverSprites::load(&assets);
+    let alpha = cover::light_alpha(
+        &live.world,
+        viewer,
+        &view,
+        &sprites,
+        &ShroudQuirks::default(),
+    );
+    assert!(alpha.contains(&0) && alpha.contains(&127));
+    live.redraw(&inputs, &mut scene);
+    let full = scene.clone();
+    let render =
+        |s: &Scene| s.compose_lit(&view, &filter, &Default::default(), Some(alpha.clone()));
+    let expected = render(&full);
+    assert!(
+        expected
+            .color
+            .iter()
+            .zip(&alpha)
+            .any(|(&c, &a)| c != 0 && a == 127),
+        "unbounded cart visible above the shroud, items: {:?}",
+        full.items
+            .iter()
+            .filter(|i| i.object == Some(sim_code(cart)))
+            .collect::<Vec<_>>()
+    );
+    live.battlefield = Some((view.origin, view.size));
+    live.redraw(&inputs, &mut scene);
+    assert!(
+        render(&scene) == expected,
+        "the exposed top of the enemy is visible"
+    );
+
+    let pan = View {
+        origin: (x - 8, y - 820),
+        size: (16, 40),
+        ..view
+    };
+    let expected = full.compose(&pan, &filter, &Default::default());
+    assert!(expected.color.iter().any(|&v| v != 0));
+    live.set_viewer(None);
+    live.battlefield = Some(((pan.origin.0, pan.origin.1 - 240), pan.size));
+    live.redraw(&inputs, &mut scene);
+    live.battlefield = Some((pan.origin, pan.size));
+    assert!(!live.objects_view_stale());
+    assert!(scene.compose(&pan, &filter, &Default::default()) == expected);
+
+    let shadow = View {
+        origin: (x - 4, y - 1300),
+        size: (8, 20),
+        ..view
+    };
+    let expected = full
+        .items
+        .iter()
+        .find(|i| i.object == Some(sim_code(cart)) && i.group == Group::Shadows)
+        .expect("the unbounded scene draws a shadow");
+    assert_eq!((expected.x, expected.y), shadow.origin);
+    live.battlefield = Some((shadow.origin, shadow.size));
+    live.redraw(&inputs, &mut scene);
+    assert!(
+        scene.items.contains(expected),
+        "an isolated visible shadow survives"
+    );
+}
+
+/// spec: S-0105 claims 22, 26, 29 and 40. An offscreen pose must not
+/// become a cached miss. A sliver of either the body or a distant
+/// shadow entering the view must restore the unbounded drawing.
+#[test]
+fn culled_voxels_return_at_the_body_and_shadow_edges() {
+    with_voxel_types(|inputs| {
+        let mut rocking = voxel_mobile(Kind::Vehicles, 1, 0);
+        rocking.attitude = Attitude::Rocking {
+            pitch: 0.1f32.to_bits(),
+            roll: (-0.12f32).to_bits(),
+            drawn: true,
+        };
+        let mut aircraft = voxel_mobile(Kind::Aircraft, 0, 1);
+        aircraft.pos.2 = 7500;
+        aircraft.above = aircraft.pos.2;
+        aircraft.shadow = Some(ShadowAnchor {
+            ground: 0,
+            deck: true,
+        });
+        for mobile in [voxel_mobile(Kind::Vehicles, 1, 2), rocking, aircraft] {
+            let list = std::slice::from_ref(&mobile);
+            let (mut reference, mut full) = build_parts(inputs, true);
+            let (expected, _) = full.mobiles(inputs, &mut reference.scene, list);
+            let expected = &expected[0].items;
+            assert!(expected.iter().any(|i| i.paint == Paint::Shadow));
+            let look = drawn_look(&reference.scene, expected);
+            let (mut built, mut painter) = build_parts(inputs, true);
+            let scene = &mut built.scene;
+            let before = scene.images.len();
+            painter.object_view = Some([5000, 5000, 6000, 6000]);
+            let (far, _) = painter.mobiles(inputs, scene, list);
+            assert!(far[0].items.is_empty());
+            assert_eq!(
+                before,
+                scene.images.len(),
+                "no offscreen raster entered the scene"
+            );
+            painter.end_redraw(scene);
+            for item in expected {
+                let img = &reference.scene.images[item.image as usize];
+                let x = i64::from(item.x);
+                let y = i64::from(item.y);
+                for (left, top) in [
+                    (x, y),
+                    (
+                        x + i64::from(img.width()) - 1,
+                        y + i64::from(img.height()) - 1,
+                    ),
+                ] {
+                    painter.object_view = Some([left, top, left + 1, top + 1]);
+                    let (shown, _) = painter.mobiles(inputs, scene, list);
+                    assert_eq!(drawn_look(scene, &shown[0].items), look);
+                    painter.end_redraw(scene);
+                }
+            }
+            assert!(painter.object_view.is_none());
+            let (all, _) = painter.mobiles(inputs, scene, list);
+            assert_eq!(drawn_look(scene, &all[0].items), look);
+        }
+    });
+}
+
+/// design: render. Compare the same set of fresh rocking poses in
+/// range and off screen. Recreate the painter between workloads.
+#[test]
+#[ignore = "timing probe, run in release with --ignored --nocapture"]
+fn probe_voxel_mobiles() {
+    use std::{hint::black_box, time::Instant};
+
+    with_voxel_types(|inputs| {
+        let mut mobiles: Vec<_> = (0..96)
+            .map(|n| {
+                let mut m = voxel_mobile(Kind::Vehicles, 1, n);
+                m.pos = ((3 + (n % 8) as i32) * 256, (3 + n as i32 / 8) * 256, 0);
+                m
+            })
+            .collect();
+        for (rocking, offscreen) in [(true, false), (true, true), (false, false), (false, true)] {
+            let (built, mut painter) = build_parts(inputs, true);
+            let mut scene = built.scene;
+            let mut times = Vec::new();
+            let mut items = 0;
+            for frame in 0..36 {
+                for (n, m) in mobiles.iter_mut().enumerate() {
+                    m.attitude = if rocking {
+                        Attitude::Rocking {
+                            pitch: (0.1 + (n * 36 + frame) as f32 * 0.00005).to_bits(),
+                            roll: (-0.12f32).to_bits(),
+                            drawn: true,
+                        }
+                    } else {
+                        Attitude::None
+                    };
+                }
+                painter.object_view = Some(if offscreen {
+                    [2000, 2000, 3920, 3080]
+                } else {
+                    [-960, -540, 960, 540]
+                });
+                let start = Instant::now();
+                let (entries, _) = painter.mobiles(inputs, &mut scene, black_box(&mobiles));
+                painter.end_redraw(&mut scene);
+                let took = start.elapsed();
+                if frame >= 4 {
+                    times.push(took);
+                    items += entries.iter().map(|e| e.items.len()).sum::<usize>();
+                }
+            }
+            times.sort_unstable();
+            println!(
+                "96 {} vehicles, offscreen={offscreen}, {:.3} us median, {} items/frame",
+                if rocking { "rocking" } else { "settled" },
+                times[times.len() / 2].as_secs_f64() * 1e6,
+                items / times.len()
+            );
+        }
+    });
 }

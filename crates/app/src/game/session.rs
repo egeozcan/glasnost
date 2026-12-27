@@ -874,6 +874,9 @@ impl Session {
         &mut self,
         f: impl FnOnce(&mut Live, &Inputs, &mut Scene) -> R,
     ) -> Option<R> {
+        // spec: S-0201 claims 15 and 16. A resize can expose any part
+        // of a network frame while a new body drawing is suppressed.
+        self.loaded.live.as_mut()?.keep_all_objects = self.network;
         let view = self.view();
         let scene = &mut self.scene;
         let stamp = &mut self.scene_stamp;
@@ -4135,6 +4138,20 @@ impl Session {
     /// The selection and hover marks of the live drawing (S-0111 claim 3),
     /// updated before a frame is drawn.
     pub fn update_marks(&mut self) {
+        // spec: S-0201 claims 15 and 16. A network tick can advance the
+        // world without drawing it. Leave an out-of-date view pending too.
+        // spec: S-0214 claim 35 (e). A body redraw renews the pick inputs,
+        // so finish it before the frame's hover and cursor lookups.
+        let view = self.view();
+        if !(self.network && (self.paused || !self.focused))
+            && self.loaded.live.as_mut().is_some_and(|live| {
+                // Checking the bounds needs no world swap or scene mutation.
+                live.battlefield = Some((view.origin, view.size));
+                live.objects_view_stale()
+            })
+        {
+            self.with_live(|live, inputs, scene| live.redraw(inputs, scene));
+        }
         // spec: S-0214 r96 claim 35 (e) (a lookup is made while the pointer is over the battlefield view, outside a hold)
         let looked_up =
             !self.hover_held() && self.pointer.is_some_and(|p| self.map_rect().contains(p));
