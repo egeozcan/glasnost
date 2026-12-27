@@ -106,7 +106,7 @@ fn standing(w: &World, id: ObjectId) -> bool {
 fn enemy_in_range(
     w: &World,
     id: ObjectId,
-    targets: &crate::reach::TargetReach,
+    targets: &crate::reach::TargetReach<'_>,
     scratch: &mut Vec<(usize, ObjectId)>,
 ) -> bool {
     // design: perf (#544) x-indexed spatial sift over enemies that may be in range
@@ -159,7 +159,7 @@ impl Special {
         out: &mut Vec<Order>,
     ) {
         let enemies = script.seen_enemies(w);
-        let mut target_reach: Option<crate::reach::TargetReach> = None;
+        let mut target_reach: Option<crate::reach::TargetReach<'_>> = None;
         let mut scratch = Vec::new();
         for &id in own {
             let in_place = in_place_vehicle(w, id);
@@ -259,7 +259,7 @@ impl Special {
     fn retarget(
         &self,
         id: ObjectId,
-        targets: &crate::reach::TargetReach,
+        targets: &crate::reach::TargetReach<'_>,
         w: &World,
     ) -> Option<ObjectId> {
         let o = w.obj(id)?;

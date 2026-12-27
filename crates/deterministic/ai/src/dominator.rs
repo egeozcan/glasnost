@@ -196,7 +196,9 @@ pub(crate) struct BlastIndex<'w> {
 }
 
 impl<'w> BlastIndex<'w> {
-    /// Indexes `objects` (already filtered to on-map, live, non-terrain, non-air).
+    /// Indexes live, on-map, non-terrain objects. The Mutator includes
+    /// airborne candidates and leaves their exclusion to [`Hit::on`]
+    /// after the layer check.
     pub(crate) fn new(w: &'w World, objects: impl Iterator<Item = &'w Object>) -> Self {
         let mut entries = Vec::new();
         let mut unbounded = Vec::new();
@@ -390,27 +392,32 @@ fn worth(
     // The allied objects the sweep takes: counted whole, not again by the damage.
     let mut ally_taken: BTreeSet<ObjectId> = BTreeSet::new();
     let blast = Blast::ground(w, c);
-    // Single spatial pass over nearby objects: computes hits and whether any
-    // object is expected to be destroyed (`wrecks`) once instead of 3 full scans.
-    let mut hits: Vec<(&Object, i32)> = Vec::new();
-    let mut wrecks = false;
+    // nocite: design: preserve the ID-ordered, short-circuit wreck check.
+    // A taken ally or an unswept takeable enemy may need no distance
+    // calculation at all after the first wreck. Cache only hits we request.
+    let mut candidates = Vec::new();
     if let Some(hit) = aim.hit {
         aim.index.query(blast, hit.r, |o| {
-            if let Some(dmg) = hit.on(w, blast, o) {
-                if dmg >= o.health {
-                    wrecks = true;
-                }
-                hits.push((o, dmg));
-            }
+            candidates.push((o, std::cell::OnceCell::new()))
         });
     }
-    // spec: S-0303 claim 11, S-0612 claim 10. Every lethal hit sets
-    // wrecks, so only a possible chain needs hit membership checks.
-    let hit_ids = wrecks.then(|| hits.iter().map(|(o, _)| o.id).collect::<BTreeSet<_>>());
+    candidates.sort_unstable_by_key(|(o, _)| o.id);
+    let damage = |(o, cached): &(&Object, std::cell::OnceCell<Option<i32>>)| {
+        *cached.get_or_init(|| aim.hit.and_then(|hit| hit.on(w, blast, o)))
+    };
+    let wrecks = candidates
+        .iter()
+        .any(|entry| damage(entry).is_some_and(|dmg| dmg >= entry.0.health));
     for id in taken {
         let Some(o) = w.obj(id) else { continue };
         if takeable.contains(&id) {
-            if hit_ids.as_ref().is_some_and(|ids| ids.contains(&id)) {
+            // spec: S-0303 claim 11, S-0612 claim 10. Every lethal hit
+            // sets wrecks, so only a possible chain needs a hit check.
+            if wrecks
+                && candidates
+                    .binary_search_by_key(&id, |(o, _)| o.id)
+                    .is_ok_and(|i| damage(&candidates[i]).is_some())
+            {
                 destroyed.insert(id);
                 continue;
             }
@@ -429,7 +436,7 @@ fn worth(
             ally_taken.insert(id);
         }
     }
-    for (o, dmg) in hits {
+    for entry @ (o, _) in &candidates {
         // spec: S-0612 claim 14 (own objects change no owner) and claim 9 (the area damage, of the imported amount and warhead)
         // design: own AI (#33): the damage to the allies' objects the sweep does not take is loss too, as the mutator counts it
         let friendly = o
@@ -439,6 +446,7 @@ fn worth(
         let enemy =
             seen.contains(&o.id) && (!takeable.contains(&o.id) || destroyed.contains(&o.id));
         if friendly || enemy {
+            let Some(dmg) = damage(entry) else { continue };
             let part = object_loss(w, o, dmg);
             if friendly {
                 loss += part;
@@ -901,6 +909,40 @@ mod aim_tests {
                 want
             );
         }
+    }
+
+    // spec: S-0303 claim 7, S-0612 claims 9–13
+    #[test]
+    fn dominator_skips_taken_ally_damage_after_an_earlier_wreck() {
+        use glasnost_sim::testkit::{self, spawn};
+        use glasnost_sim::world::Target;
+
+        let mut r = crate::fixture_m7b::ruleset();
+        r.globals.quirks.dominator_sweep_from_nearest = false;
+        r.sim.general.superweapons.dominator_damage = Some(10000);
+        r.sim.general.superweapons.dominator_capture_range = Some(0);
+        let mut w = testkit::game_with(&r, 32, 1);
+        let house = HouseId(0);
+        let ally = HouseId(2);
+        w.houses.push(w.houses[0].clone());
+        w.houses[0].allies = vec![house, ally];
+        let c = CellXY::new(32, 32);
+        let enemy = spawn(&mut w, Kind::Infantry, "CROWD", 1, c, 0);
+        w.obj_mut(enemy).unwrap().health = 1;
+        w.obj_mut(enemy).unwrap().dest = Some(Target::Cell(CellXY::new(32, 33)));
+        let friend = spawn(&mut w, Kind::Infantry, "CROWD", 0, c, 0);
+        w.obj_mut(friend).unwrap().owner = Some(ally);
+        // Computing the spatial distance to this ally would overflow.
+        w.obj_mut(friend).unwrap().pos.z = i32::MIN;
+        let seen = BTreeSet::from([enemy]);
+        let takeable = takeable_from(&w, &seen);
+        assert!(takeable.is_empty());
+        assert!(glasnost_sim::domination::preview(&w, house, c).contains(&friend));
+        assert!(wrecks_as_before(&w, house, c, &seen));
+        assert_eq!(
+            worth(&w, &Aim::new(&w, house, &seen), c, &takeable, &seen),
+            worth_as_before(&w, house, c, &takeable, &seen)
+        );
     }
 
     // spec: S-0303 claim 7, S-0204 claim 5, S-0612 claims 9 and 10

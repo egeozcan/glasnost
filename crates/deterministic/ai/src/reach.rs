@@ -163,7 +163,8 @@ struct TargetEntry {
 /// radius `beta` once for all units in a loop.
 ///
 /// Conservatively yields every target for which [`Reach::may`] returns `true`.
-pub(crate) struct TargetReach {
+pub(crate) struct TargetReach<'a> {
+    targets: &'a [(ObjectId, CellXY)],
     entries: Vec<TargetEntry>,
     unbounded: Vec<(usize, ObjectId, CellXY)>,
     max_coord: i64,
@@ -171,10 +172,10 @@ pub(crate) struct TargetReach {
     min_level: i32,
 }
 
-impl TargetReach {
+impl<'a> TargetReach<'a> {
     /// Builds the spatial index for `targets` (preserving each item's original
     /// slice index `idx` for score-table lookups).
-    pub(crate) fn new(w: &World, targets: &[(ObjectId, CellXY)]) -> Self {
+    pub(crate) fn new(w: &World, targets: &'a [(ObjectId, CellXY)]) -> Self {
         let mut entries = Vec::with_capacity(targets.len());
         let mut unbounded = Vec::new();
         let mut max_coord = 0i64;
@@ -221,6 +222,7 @@ impl TargetReach {
         }
         entries.sort_unstable_by_key(|e| (e.mx, e.idx));
         Self {
+            targets,
             entries,
             unbounded,
             max_coord,
@@ -286,6 +288,9 @@ impl TargetReach {
     ) -> bool {
         // nocite: design: spatial order must not expose later targets to
         // exact tests (including height arithmetic) after the first match.
+        if reach.0.is_none() {
+            return self.targets.iter().any(|&(id, _)| pred(id));
+        }
         scratch.clear();
         self.for_each_candidate(reach, |idx, id, _| scratch.push((idx, id)));
         scratch.sort_unstable_by_key(|&(idx, _)| idx);
@@ -506,7 +511,8 @@ mod tests {
         o.pos = Pos::new(i32::MAX, 0, 0);
         o.foundation = (2, 1);
         let cell = o.pos.cell();
-        let index = TargetReach::new(&w, &[(t, cell)]);
+        let targets = [(t, cell)];
+        let index = TargetReach::new(&w, &targets);
         assert_eq!(index.entries[0].mx, i64::from(i32::MAX.wrapping_add(128)));
     }
 
@@ -531,7 +537,8 @@ mod tests {
                 w.obj_mut(t).unwrap().pos = Pos::new(sign * tx, sign * ty, 0);
                 let c = w.obj(t).unwrap().pos.cell();
                 let reach = Reach::of(&w, a);
-                let index = TargetReach::new(&w, &[(t, c)]);
+                let targets = [(t, c)];
+                let index = TargetReach::new(&w, &targets);
                 let mut got = Vec::new();
                 index.for_each_candidate(&reach, |idx, id, cell| got.push((idx, id, cell)));
                 assert_eq!(reach.may(&w, t), want);
@@ -550,12 +557,14 @@ mod tests {
         let west = testkit::mid(32, -1, 0);
         let first = spawn(&mut w, Kind::Vehicle, "BUGGY", 1, east, 0);
         let second = spawn(&mut w, Kind::Vehicle, "BUGGY", 1, west, 0);
-        let index = TargetReach::new(&w, &[(first, east), (second, west)]);
+        let targets = [(first, east), (second, west)];
+        let index = TargetReach::new(&w, &targets);
         let mut scratch = Vec::new();
         assert!(index.any_candidate(&Reach(None), &mut scratch, |id| {
             assert_eq!(id, first);
             true
         }));
+        assert_eq!(scratch.capacity(), 0);
     }
 
     /// `TargetReach` yields the exact same candidate set as `Reach::may`, and

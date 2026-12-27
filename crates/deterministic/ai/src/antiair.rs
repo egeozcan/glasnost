@@ -505,6 +505,8 @@ fn passed(counts: &mut [usize], n: &mut usize) {
 
 /// What the anti-air step sees now ([`Probe`]).
 pub fn probe(script: &Script, w: &World) -> Probe {
+    // nocite: design: share the house summary across candidates and build_type.
+    let standalone = script.begin_think_if_idle();
     let threats = drainers_in_air(script, w);
     let found = answers(script, w, &threats);
     let draining_on_ground = script
@@ -608,7 +610,7 @@ pub fn probe(script: &Script, w: &World) -> Probe {
             }
         }
     }
-    Probe {
+    let result = Probe {
         refused,
         units,
         defences,
@@ -621,7 +623,11 @@ pub fn probe(script: &Script, w: &World) -> Probe {
         },
         build: build_type(script, w),
         candidates: vec![hits.len(), lit.len(), start.len(), free],
+    };
+    if standalone {
+        script.end_think();
     }
+    result
 }
 
 /// The items on the house's lines that will answer one of `armours` in
