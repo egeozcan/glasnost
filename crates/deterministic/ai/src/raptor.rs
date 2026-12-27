@@ -735,6 +735,17 @@ fn primary_range(w: &World, t: TypeRef) -> i32 {
 }
 
 impl Raptor {
+    /// Whether this turn runs the plan in addition to placing finished buildings.
+    pub(crate) fn acts(schedule: Schedule, level: AiDifficulty) -> bool {
+        schedule.thinks
+            && (level != AiDifficulty::Easy
+                || schedule
+                    .tick
+                    .div_euclid(scripted::THINK_PERIOD)
+                    .rem_euclid(EASY_EVERY)
+                    == 0)
+    }
+
     pub(crate) fn think_input<P: Probe>(
         &mut self,
         view: &View<'_>,
@@ -744,13 +755,7 @@ impl Raptor {
         p: &mut P,
     ) -> Vec<Order> {
         let w = view.world();
-        let act = schedule.thinks
-            && (level != AiDifficulty::Easy
-                || schedule
-                    .tick
-                    .div_euclid(scripted::THINK_PERIOD)
-                    .rem_euclid(EASY_EVERY)
-                    == 0);
+        let act = Self::acts(schedule, level);
         let mut out = Vec::new();
         let s = self.base.script();
         s.begin_think_input(input);
@@ -800,6 +805,15 @@ mod tests {
     use super::*;
     use glasnost_rules::sim::{Decimal, ProjectileType, WeaponType};
     use glasnost_sim::testkit::{self, spawn};
+
+    #[test]
+    fn easy_runs_the_plan_every_third_turn() {
+        for (turn, expected) in [(0, true), (1, false), (2, false), (3, true)] {
+            let schedule = Schedule::of(HouseId(0), turn * scripted::THINK_PERIOD);
+            assert!(Raptor::acts(schedule, AiDifficulty::Hard));
+            assert_eq!(Raptor::acts(schedule, AiDifficulty::Easy), expected);
+        }
+    }
 
     // spec: S-0307 claims 1–3 and F1, S-0308 claims 3 and 14, S-0301 claim 9
     #[test]

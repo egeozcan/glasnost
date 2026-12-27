@@ -640,17 +640,13 @@ impl Special {
         if inside >= GARRISON_LIMIT {
             return;
         }
-        // Skip the building scan without an idle occupier. A saved move
-        // can point far outside the map, so defer its distance test until
-        // a building has room, as in the original assignment loop.
+        // spec: S-0508 claim 1. Check occupier type first. Idle checks
+        // can inspect distant saved targets or destinations, so keep them
+        // after the building and house capacity checks.
         let mut occupiers = own
             .iter()
             .filter_map(|&id| w.obj(id).map(|o| (id, o)))
             .filter(|&(id, o)| o.kind == Kind::Infantry && garrison::occupier(w, id))
-            .filter_map(|(id, o)| {
-                let deferred = matches!(o.dest, Some(Target::Cell(c)) if !w.cells.grid.footprint().is_legal(c));
-                (deferred || scripted::idle(w, id)).then_some((id, o, deferred))
-            })
             .peekable();
         if occupiers.peek().is_none() {
             return;
@@ -675,12 +671,12 @@ impl Special {
         // The occupants bound for the buildings do not change during the think.
         let bound: i32 = buildings.iter().map(|&b| en_route.get(b)).sum();
         let mut sent: Vec<(ObjectId, i32)> = Vec::new();
-        for (id, o, deferred) in occupiers {
+        for (id, o) in occupiers {
             let total = inside + i32::try_from(sent.len()).unwrap_or(i32::MAX) + bound;
             if total >= GARRISON_LIMIT {
                 break;
             }
-            if (deferred && !scripted::idle(w, id)) || !targeting::selectable(w, id) {
+            if !scripted::idle(w, id) || !targeting::selectable(w, id) {
                 continue;
             }
             let at: CellXY = o.pos.cell();
@@ -1312,6 +1308,27 @@ mod en_route_tests {
         let walker = w.obj_mut(id).unwrap();
         walker.beh.current = Some(Behaviour::Move);
         walker.dest = Some(Target::Cell(CellXY::new(i32::MIN, 32)));
+        assert!(garrison::occupier(&w, id));
+
+        let script = Script::new(HouseId(0), fixture::plan());
+        let mut orders = Vec::new();
+        Special::default().garrison(&script, &[id], Some(home), &w, &mut orders);
+        assert!(orders.is_empty());
+    }
+
+    // spec: S-0508 claim 1. Without buildings, skip guard target checks.
+    #[test]
+    fn garrison_skips_extreme_guard_target_without_buildings() {
+        use glasnost_sim::rules::Behaviour;
+        use glasnost_sim::testkit::{self, spawn};
+        let mut r = crate::fixture_m7a::base_ruleset();
+        r.sim.infantry.get_mut("WALKER").unwrap().occupier = Some(true);
+        let mut w = testkit::game_with(&r, 32, 1);
+        let home = CellXY::new(30, 32);
+        let id = spawn(&mut w, Kind::Infantry, "WALKER", 0, home, 0);
+        let walker = w.obj_mut(id).unwrap();
+        walker.beh.current = Some(Behaviour::Guard);
+        walker.target = Some(Target::Cell(CellXY::new(i32::MAX, 32)));
         assert!(garrison::occupier(&w, id));
 
         let script = Script::new(HouseId(0), fixture::plan());

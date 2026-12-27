@@ -1379,21 +1379,19 @@ impl Brain {
     /// send them too); the first in cell order on equal counts. With
     /// `only`, that cell is the one block asked about.
     fn vehicle_block(&self, w: &World, min: usize, only: Option<CellXY>) -> Option<CellXY> {
-        // spec: S-0204 claim 2. Object cells come from lepton coordinates
-        // divided by 256, so no vehicle can neighbour a saved source at
-        // either integer limit. Reject it before expanding the block.
-        if let Some(c) = only
-            && (matches!(c.x, i32::MIN | i32::MAX) || matches!(c.y, i32::MIN | i32::MAX))
-        {
-            return None;
-        }
         let house = self.house();
+        // spec: S-0513 claims 4, 34. For a saved source, preserve the
+        // original release-mode distance test even at i32::MIN displacement.
+        let in_block = |a: CellXY, c: CellXY| {
+            a.x.wrapping_sub(c.x).wrapping_abs() <= 1 && a.y.wrapping_sub(c.y).wrapping_abs() <= 1
+        };
+        let mut source_count = 0;
         // Bucket own living on-map units by cell: `(movable_army_count, has_non_army)`.
         let mut by_cell: std::collections::BTreeMap<CellXY, (usize, bool)> =
             std::collections::BTreeMap::new();
         for &id in self.script.world_own(w).iter() {
             let Some(o) = w.obj(id) else { continue };
-            if o.kind == Kind::Building {
+            if o.kind == Kind::Building || only.is_some_and(|c| !in_block(o.pos.cell(), c)) {
                 continue;
             }
             // design: own AI, S-0513 claims 4, 34 and 38. The landing
@@ -1404,22 +1402,40 @@ impl Brain {
                 && w.rules()
                     .unit(o.kind, o.type_index)
                     .is_some_and(|u| !glasnost_sim::naval::water_only(u));
-            let entry = by_cell.entry(o.pos.cell()).or_insert((0, false));
-            if !can_land {
-                entry.1 = true;
-            } else if !glasnost_sim::superweapons::protected(w, o.id) {
-                // design: own AI (#38) and S-0513 claim 34 (a protected object stays in place): a curtained vehicle is not counted
-                entry.0 += 1;
+            let moved = if only.is_some() {
+                if !can_land {
+                    return None;
+                }
+                &mut source_count
+            } else {
+                let (count, veto) = by_cell.entry(o.pos.cell()).or_default();
+                if !can_land {
+                    *veto = true;
+                    continue;
+                }
+                count
+            };
+            // spec: S-0513 claim 34. Protected vehicles stay in place.
+            if !glasnost_sim::superweapons::protected(w, o.id) {
+                *moved += 1;
             }
         }
-        let cells: Vec<CellXY> = match only {
-            Some(c) => vec![c],
-            None => by_cell
-                .iter()
-                .filter(|&(_, &(moved, _))| moved > 0)
-                .map(|(&c, _)| c)
-                .collect(),
-        };
+        // design: own AI (#38). Other houses' visible ground units veto a block.
+        let mut others = w.objects.values().filter(|o| {
+            o.on_map
+                && o.health > 0
+                && o.owner != Some(house)
+                && matches!(o.kind, Kind::Infantry | Kind::Vehicle)
+        });
+        if let Some(c) = only {
+            return (source_count >= min
+                && !others.any(|o| in_block(o.pos.cell(), c) && crate::in_view(w, house, o.id)))
+            .then_some(c);
+        }
+        let cells = by_cell
+            .iter()
+            .filter(|&(_, &(moved, _))| moved > 0)
+            .map(|(&c, _)| c);
         let mut passing: Vec<(usize, CellXY)> = Vec::new();
         let mut bounds: Option<(i32, i32, i32, i32)> = None;
         for c in cells {
@@ -1448,14 +1464,7 @@ impl Brain {
         let (x0, x1, y0, y1) = bounds?;
         // design: own AI (#38): another house's infantry or vehicle the house sees; not a building or an aircraft, which the block does not hold back
         let mut other_cells: std::collections::BTreeSet<CellXY> = std::collections::BTreeSet::new();
-        for o in w.objects.values() {
-            if !o.on_map
-                || o.health <= 0
-                || o.owner == Some(house)
-                || !matches!(o.kind, Kind::Infantry | Kind::Vehicle)
-            {
-                continue;
-            }
+        for o in others {
             let oc = o.pos.cell();
             if oc.x >= x0 - 1
                 && oc.x <= x1 + 1
@@ -4151,6 +4160,21 @@ mod chrono_tests {
         assert!(b.script.own(&w).is_empty());
         assert_eq!(b.vehicle_block(&w, 1, Some(source)), Some(source));
         b.script.end_think();
+    }
+
+    // spec: S-0513 claims 4, 34. The saved source uses wrapping distance.
+    #[test]
+    fn stored_source_preserves_min_displacement() {
+        let mut w = glasnost_sim::testkit::game_with(&crate::fixture_m7b::ruleset(), 32, 1);
+        for y in [32, 33] {
+            glasnost_sim::testkit::spawn(&mut w, Kind::Vehicle, "GUNNER", 0, CellXY::new(32, y), 0);
+        }
+        let b = Brain::new(&w, &crate::fixture_m7b::map(), HouseId(0));
+        let source = CellXY::new(i32::MIN + 32, 32);
+        assert_eq!(
+            b.vehicle_block(&w, TELEPORT_MIN, Some(source)),
+            Some(source)
+        );
     }
 
     // spec: S-0204 claim 2, S-0513 claim 4

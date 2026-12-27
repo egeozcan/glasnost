@@ -401,7 +401,7 @@ impl Seat {
         match &self.script {
             ScriptState::Raptor(_) => {
                 let h = self.house();
-                crate::scripted::thinks_at(h, w.tick)
+                crate::raptor::Raptor::acts(Schedule::of(h, w.tick), self.choice.difficulty)
                     || w.econ.lines.lines.iter().any(|l| {
                         l.house == h
                             && l.item.as_ref().is_some_and(|i| {
